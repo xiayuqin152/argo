@@ -1,0 +1,38 @@
+{
+ "repo": "/work/repo-a",
+ "notes": [
+  {
+   "id": "1d2ad7c70604d489-6952a910",
+   "repo": "/work/repo-a",
+   "path": "main.go",
+   "side": "new",
+   "startLine": 3,
+   "endLine": 4,
+   "anchor": {
+    "before": [
+     "package main"
+    ],
+    "selected": "func main() {",
+    "after": [
+     "}"
+    ]
+   },
+   "messages": [
+    {
+     "author": "user",
+     "body": "这里要处理错误",
+     "at": "2026-11-05T14:29:05.047129626Z"
+    }
+   ],
+   "status": "pending",
+   "outdated": false,
+   "sentToAgent": false,
+   "unread": false,
+   "created": "2026-11-05T14:29:05.047129626Z",
+   "updated": "2026-11-05T14:29:05.047129626Z"
+  }
+ ],
+ "viewed": {
+  "main.go": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+ }
+}

@@ -1,0 +1,7338 @@
+import { isImage } from './images-model.js';
+import { beginNavigation } from './navigation.js';
+import { CODEX_RULES_NOTE, codexRulesPrompt } from './agent-kit-model.js';
+import { hoverImage, leaveImage } from './images.js';
+import { openLocalPath, pathRoutes } from './file-links.js';
+import { openPathMenu, hoverPath, leavePath } from './path-menu.js';
+import { terminalCommitLinks } from './commit-links.js';
+import { answerable, answerMenuItems, openAnswer, copyAnswer } from './agent-answer.js';
+// Terminal area of the current context (docs/api.md v1.3/v1.5): herdr-style
+// tabs (＋ at the end) where each tab is an arbitrary split tree of panes.
+// Panes are typed ("terminal" now; "browser" is reserved for v1.6) and each
+// has a 30px header with the agent icon, name and directory. Terminals live in
+// loomd; panes attach over /api/terminals/{id}/io (v1.10 ack flow control,
+// snapshot, gap: termflow.js), reconnect with backoff and resume where they
+// were. Every context keeps its own tabs. Hidden terminals keep receiving
+// output; xterm instances are kept across workspaces up to an LRU budget
+// (termpool.js, default 40) and only the evicted ones are released.
+import { Terminal } from '/vendor/xterm/xterm.mjs';
+import { OverlayScrollbarFitAddon } from './term-fit.js';
+import { Unicode11Addon } from '/vendor/xterm/addon-unicode11.mjs';
+import { SearchAddon } from './termsrch-addon.js';
+import { h, icon, $$, bus, isMac, basename, cliLogo, cliLabel, scrollIntoStrip, debounce, soon, store, stamp, patchChildren, morph, timeTag } from './util.js';
+import { groupProfiles, lastCLI, rememberCLI, sourceLabel, profileSubtitle, profileTitle, cliLoad, checkoutNote, sameCheckoutText, levelBlocked, PERM_NOTE, PERM_NOTE_KEY, showPermNote } from './clis.js';
+import { AUTONOMY, levelOf } from './autonomy.js';
+import { stampName, taskRepos } from './taskrules.js';
+import { taskBrief, briefPrompt } from './taskflow-model.js';
+import { cachedProfiles, refreshProfiles } from './profiles-cache.js';
+import { closePaneText, closeTabText, closeNeedsConfirm, queueNote } from './close-text.js';
+import { earlyEnd, endReason } from './end-reason-model.js';
+import { api, apiFor, LiveSocket, ApiError, REQUEST_TIMEOUT_MS, terminalIoPath } from './api.js';
+import { activeHostID, clientFor, HostScopedMap, HostScopedSet, resourceKey, sameHostID } from './host-client.js';
+import { activeSlot, storageSlot } from './host-storage.js';
+import { app, saveUi, saveUiNow, ctxUi, saveSettings, focusRef, stillFocused, hostFocused } from './state.js';
+import { deferRender, dragStarted } from './press.js';
+import { webSearchHint } from './websearch-model.js';
+import { addCliDialog } from './add-cli.js';
+import { PASTE_IMAGE_TYPES, pasteImageHint } from './delivery-model.js';
+import { pastSlop, dropIndex, moveTo, edgeAt, splitEdgeAt, edgeBox, dockTree, rowDraggable, movePane, unsplitPanes, unsplitAll } from './tabdrag-model.js';
+import { sessionDropHostMatches } from './session-drop-model.js';
+import { installTile, confirmTileClose, isTileTab, untileTab, tileJoinButton, paintTileJoin, tileTabMenuItem } from './tile.js';
+import { trackPointer } from './pointer-drag.js';
+import { sameLogicalFocusTarget } from './focus.js';
+import { count, termStat, forgetTerm } from './perf.js';
+import { switchTimings } from './terminal-switch-timing.js';
+import { validTerminalList, sanitizeFloatingTerminal } from './layout-model.js';
+import { FloatingTerminal } from './floating-terminal.js';
+import { holdList, revisitList } from './revisit-model.js';
+import { paneHeadState, permissionMark, paneStateChip } from './panehead-model.js';
+import { createPaneCloseButton, PANE_CLOSE_SEL, paneCloseVisible, paneCloseTitle } from './pane-close.js';
+import { gitOpBadge } from './git-op.js';
+import { opText } from './git-op-model.js';
+import { contextMenu, confirmDialog, toast, closeMenu, noProjectState, modal, toastError, ctxMeter, paintCtxMeter } from './ui.js';
+import { statusText, statusShape } from './status-words.js';
+import { errorLine } from './error-model.js';
+import { failureContext } from './failure-diagnostics-model.js';
+import { splitEven, removeEven, equalizeAll } from './split-model.js';
+import { liveZoom, toggledZoom, paneZoomTitle, paneZoomHint, escRestoresZoom, ESC_OWNERS, HEAD_SKIP, ZOOM_HEADS, NOT_SPLIT as ZOOM_NOT_SPLIT } from './pane-zoom-model.js';
+import { recordClosed, recordKey, placementOf, reinsert, normalizeClosed, raceOfRun, groupClosed, rebuildTree, tidyRow, newClosedId, slotIndex, BATCH_WHY, reopenIndex } from './termclosed-model.js';
+import { exportSnapshot, exportFilename, MAX_EXPORT_LINES, prevOutputTail, bufferCut, cutNote, withCutNote } from './termexport-model.js';
+import { shortCwd } from './sessions-model.js';
+import { unmanagedTitle, agentRows, agentNameTags } from './sidebar-model.js';
+import { leadBadge } from './lead-badge-model.js';
+import { startClock } from './name-tags.js';
+import { whenText, fullText } from './time-text.js';
+import { remoteMark, remoteSignature } from './remote-mark.js';
+import { sshDrop, stillDropped, reconnectInput, dropText, latestCommand } from './ssh-drop-model.js';
+import { stripPasteMarkers, pasteDecision, pasteGuard, pasteLarge, pasteMatchesSelection, referenceFor, pickTarget, findPathTokens, findUrls, resolveTermPath } from './linkage.js';
+import { handleTerminalLink, isHttpUrl, terminalLinkHint, isLoopbackUrl, remoteLinkHint, remotePathHint } from './link-actions.js';
+import { optionForcesSelection, selectDragHint } from './term-select.js';
+import { openTabSearch } from './tabsearch.js';
+import { inNativeShell, terminalSignal, writeClipboardText, clipboardImage, canAskClipboardImage } from './bridge.js';
+import { parseOsc52, osc52Accepted, isControlV, InputHold, clipboardImageFile, pastedImages, tooManyImagesText, unsupportedImagesText } from './clip-model.js';
+import { terminalSignalMessage, commandDoneMessage, answersProgramStatus, PROGRAM_STATUS_REPLY, osc7Dir } from './termsignal-model.js';
+import { contextOf, contextRoots, contextExists, contextLabel, focusPaths } from './contexts.js';
+import { hasCap, CAP } from './caps.js';
+import { TermFlow } from './termflow.js';
+import { TermBatch } from './termbatch.js';
+import { TermPool, pressureBudget } from './termpool.js';
+import { nextBackground } from './termconnect-model.js';
+import { uiStatus, attention, isUnread, stateLabel } from './agentstate.js';
+import { markAgentSeen, markTerminalSeen } from './agent-seen.js';
+import { openBackground } from './bg-commands.js';
+import { usageHead, usageMetrics, usageTooltip, consumptionRows, cacheChip, cacheExpiryNote } from './usage.js';
+import { handedText } from './fork-model.js';
+import { linkUnknown, linkExhausted, linkDetail, newAttemptID } from './link.js';
+import { LinkNoticeGate, linkNotice, resyncNotice, RESYNC_NOTICE_MS } from './link-notice.js';
+import { WORD_SEPARATOR, cjkWordAt, tidyAgentCopy } from './termselect.js';
+import { manualReconnect } from './reconnect.js';
+import { frameBatcher, joinBytes, splitInput, orderedInput, INPUT_CHUNK, INPUT_HTTP_TIMEOUT_MS, INPUT_MAX } from './inputbatch.js';
+import { fmtBytes } from './drop-format.js';
+import { classifyInput, broadcastable, broadcastGroup, selectBroadcastTargets, shouldAutoStop, needsEnterConfirm, guardEnter, pasteForTarget, pasteRunsLines, isMouseReport, plainShell, missingBroadcastIds, broadcastTally, busyState, busyEnterNote } from './broadcast.js';
+import { shortcutOf, register, registerFloatingTerminalCommands, run as runCommand, get as getCommand } from './commands.js';
+import { marks as newMarks, newDot } from './whats-new.js';
+import { CommandBlocks, installCommandBlocks, isFailed } from './cmdblocks.js';
+import { installTermSearch, closeTerminalSearch, openTerminalSearch, openWorkspaceSearch } from './termsrch.js';
+import { HIGHLIGHT_LIMIT } from './termsrch-model.js';
+import { TermMask } from './termmask.js';
+import { installTermHints, closeTermHints } from './termhints.js';
+import { AgentChat } from './agent-chat.js';
+import { AgentRail } from './agentrail.js';
+import { logicalLines } from './agentrail-model.js';
+import { checkChip, locateCommandRow } from './checkchip-model.js';
+import { planChip, openPlan } from './agentplan.js';
+import { planOf, chipText } from './agentplan-model.js';
+import { continueChip } from './agentcontinue.js';
+import { interruptItem, interruptChip } from './interrupt.js';
+import { restartItem } from './restart.js';
+import { overlapSummary } from './overlap-model.js';
+import { unmanagedAgents as manualAgentsOf, askText, targetKey } from './manual-agents.js';
+import { takeoverOffer, takeoverHint, takeoverWhenIdle, takeoverConfirmText } from './takeover-model.js';
+import { createImeGuard, bindImeGuard } from './ime.js';
+import { noteFocus, forget, previousOf, landed } from './lastterm-model.js';
+import { tabIndexForDigit, digitForTab } from './tabkeys-model.js';
+import { agentNewline, isShiftEnter } from './shiftenter.js';
+import { stepTab, paneToward } from './panenav-model.js';
+import { createResizeGate } from './ptyresize.js';
+import { optionIsMetaFor, optionMetaOnKey } from './optionmeta.js';
+import { fontFamilyFor, clampFont, zoomStep, pinchSize, zoomHint } from './termfont.js';
+import { bindXtermTheme } from './term-scheme.js';
+import { editorBootGate } from './editor-boot-gate.js';
+import { agentNotifyItems, registerAgentNotifyCommands, workspaceLevel } from './agentnotify.js';
+import { agentBudgetItems, launchBudgetSummary, openBudgetPanel } from './agentbudget.js';
+import { createVisiblePoller, bindPageVisibility } from './polling.js';
+import { terminalCreatorLines } from './terminal-creator-model.js';
+
+// The ＋ menu lists recently started CLIs first (api.md v1.21).
+const RECENT_CLIS = () => activeSlot('loom.agent.recent');
+// Recently launched CLIs of the host on screen, most recent first (the ＋ menu's order).
+export const recentCLIs = () => store.get(RECENT_CLIS(), []);
+// useCLI puts `name` first in that list: the ＋ menu's order, 「再开一个」, the
+// task dialog's CLI and the status bar's default CLI all follow it.
+export function useCLI(name) {
+  store.set(RECENT_CLIS(), rememberCLI(store.get(RECENT_CLIS(), []), name));
+  bus.emit('recent-clis');
+}
+const SEEN = 'loom.seen';
+// Typing while HTTP fallback is also unreachable must never look accepted:
+// report the loss once per burst instead of one toast per byte chunk.
+let lostInputToastAt = 0;
+let WebglAddon = null;
+import('/vendor/xterm/addon-webgl.mjs').then((m) => { WebglAddon = m.WebglAddon; }, () => { /* DOM renderer */ });
+
+// WKWebView confirms a CJK candidate as: marked keydown (keyCode 229) →
+// compositionend → the same Enter redispatched without isComposing. xterm's
+// composition helper sees the redispatch as a real Enter and sends CR, so
+// confirming a candidate runs the line. The app-level guard (also used by the
+// composer, address bar and rename fields) owns that pending Enter.
+//
+// Reject it through xterm's own attachCustomKeyEventHandler: returning false
+// makes xterm ignore the event without cancelling propagation, so the page's
+// other keydown listeners (tests, dialogs, future shortcuts) still observe it.
+// The group's committed text still goes out through xterm's compositionend
+// path, and a later explicit Enter is not owned.
+//
+// The same handler turns Shift+Enter into the Agent CLI's newline sequence
+// (shiftenter.js); newline() returns null for plain shells. The keydown is
+// prevented so its keypress (which xterm would send as CR) never fires.
+//
+// xterm keeps one custom key handler per terminal, so the pane's own key
+// rule (`onKey`, true when it took the keydown: the ⌃V image paste) shares
+// it too, after the IME guard.
+// On the Mac, with 「左 Option 作为 Meta」, the Option keydown itself decides
+// whether the next Option+key is Meta (optionmeta.js).
+const termImeBound = new WeakSet();
+function bindTerminalIme(term, newline, onKey) {
+  const ta = term?.textarea;
+  if (!ta || termImeBound.has(term)) return;
+  termImeBound.add(term);
+  const guard = createImeGuard();
+  bindImeGuard(ta, guard);
+  term.attachCustomKeyEventHandler((e) => {
+    const meta = isMac ? optionMetaOnKey(app.settings.termOptionMeta, e) : null;
+    if (meta !== null && term.options.macOptionIsMeta !== meta) term.options.macOptionIsMeta = meta;
+    if (e.type === 'keydown' && guard.ownsKeyDown(e)) return false;
+    if (e.type === 'keydown' && onKey?.(e)) return false;
+    const nl = isShiftEnter(e) && newline();
+    if (!nl) return true;
+    if (e.type === 'keydown') { e.preventDefault(); term.input(nl, true); }
+    return false;
+  });
+}
+
+// TM-04: a divider drag (body.dragging) or window resize holds PTY resizes.
+let fontGesture = null; // the pane owning an explicit WebKit pinch gesture
+const resizeGate = createResizeGate({ isDragging: () => !!fontGesture || document.body.classList.contains('dragging') });
+window.addEventListener('blur', () => { fontGesture = null; resizeGate.dragEnded(); });
+
+// delivery.js (v1.22 #6) registers how an agent paste-as-reference is sent,
+// and its deliver() for other page text an Agent gets, so this module does not
+// import the delivery layer back.
+let agentPaste = null;
+export const setAgentPaste = (fn) => { agentPaste = fn; };
+// FT13-03: quickcommands.js owns typing a command into a shell (busy check,
+// paste rules) and registers the command block's 「重新运行」 here.
+let blockRerun = null;
+export const setBlockRerun = (fn) => { blockRerun = fn; };
+// FT126-01: automation.js owns 「失败自动回传」 and registers the block menu's
+// handoff entries ({on(), cached(pane), load(pane), set(pane, seq, on)}).
+let blockHandoff = null;
+export const setBlockHandoff = (h) => { blockHandoff = h; };
+let agentDeliver = null;
+export const setAgentDeliver = (fn) => { agentDeliver = fn; };
+// agents.js owns Agent-title writes and their cross-entry reply ordering.
+let agentRename = null;
+export const setAgentRename = (fn) => { agentRename = fn; };
+
+// FT18-02: the family comes from the setting (termfont.js keeps the default
+// list behind the user's own). FT38-03: ⌘= / ⌘- / pinch add a temporary
+// zoom on top of the font size setting, for this window and run only.
+let fontZoom = 0;
+const termFontSize = () => clampFont(app.settings.termFont + fontZoom);
+const enc = new TextEncoder();
+const isXtermMouseReport = (d) => typeof d === 'string' && isMouseReport(d);
+// FT34-04 (handed.js): (pane, data) → true when it keeps this input back.
+let inputHold = null;
+export const setInputHold = (fn) => { inputHold = fn; };
+
+const panes = new HostScopedMap();    // pane key ("terminal:<id>") -> pane
+const pendingSplits = new HostScopedMap(); // source pane -> in-flight visual placeholders
+let pendingNewTab = null;
+let pendingNewSerial = 0;
+const pendingNewTabs = new HostScopedMap();
+const spaces = new HostScopedMap();   // context key -> {el, tabEls: Map, order: [pane key] most-recent-first}
+const termCtx = new HostScopedMap();  // terminal id -> context key
+const recentTerms = new HostScopedMap(); // host -> 'all': {ws, ctx, id} focused most recently
+// perf_storm: every pane's stream output goes through one batch. An off-screen
+// pane is written in one batch every 100 ms; the pane on screen is written in
+// the task its bytes arrived in, so its echo does not wait. See termbatch.js.
+const termBatch = new TermBatch();
+// rAF stops in a hidden tab. Hand off queued output on both transitions so
+// replay-ready callbacks and later hidden output never wait for that frame.
+// Coming back, hand every pane what it is owed before the user looks at it.
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => { termBatch.flushAll(); if (!document.hidden) for (const p of panes.values()) p.sendViewerReady?.(); });
+}
+// A title event is the one stream message that touches the UI. A CLI can
+// change its title far more often than the user acts; one pane-header update
+// and one tab-strip rebuild per frame is enough, and unchanged titles are not
+// revisited at all.
+const titleUiSoon = soon(() => {
+  // Every host's panes: a parked host's pane keeps its title current too.
+  for (const host of panes.hosts()) for (const p of panes.bound(host).values()) if (p.titleDirty && !p.released) { p.titleDirty = false; p.update(); if (isFloating(p)) floating.paint(); }
+  const p = floating?.pane;
+  if (p?.titleDirty && !p.released) { p.titleDirty = false; p.update(); floating.paint(); }
+  renderTabs();
+}, 16);
+function noteTitle(pane, title) {
+  if (title === pane.info.title) return;
+  pane.refreshing?.abort();
+  pane.refreshing = null;
+  pane.info.title = title;
+  pane.titleDirty = true;
+  titleUiSoon();
+}
+// The Mac shell's window key state, pushed over the native bridge. Inside its
+// WKWebView a native child view (the browser pane) can hold the first
+// responder; the page then reports document.hasFocus() false although this
+// window is the one the user is working in. The shell's key state is the
+// honest "this client is active" signal for geometry ownership.
+let nativeWindowKey = null;
+// every live pane of every workspace; the evicted ones of the current
+// workspace are released (revived when shown), the others are dropped
+// One status poller per Argo worktree, shared by every pane showing it. The
+// terminal response carries the initial summary; a poller exists only while
+// the worktree is pending/running, so mounting ten panes with a finished
+// setup makes zero status requests.
+const setupWatch = new HostScopedMap();
+export function watchSetup(worktree, onChange) {
+  // A poller keeps asking the host it started on, whatever the page shows later.
+  const hostID = activeHostID();
+  const watches = setupWatch.bound(hostID);
+  let w = watches.get(worktree);
+  if (!w) {
+    w = { subs: new Set(), failures: 0, poller: null, unbindVisibility: null };
+    w.poller = createVisiblePoller({
+      load: () => apiFor(hostID).worktreeSetupStatus(worktree),
+      onData: (st) => {
+        if (!watches.has(worktree)) return null;
+        w.failures = 0;
+        for (const fn of [...w.subs]) fn(st);
+        if (st.state === 'pending' || st.state === 'running') return 1500;
+        w.poller.stop();
+        return null;
+      },
+      onError: () => {
+        if (!watches.has(worktree)) return null;
+        // A failed read (the page may be offline) keeps the last state and
+        // retries with a capped backoff; only a terminal state ends the poll.
+        w.failures++;
+        return Math.min(30000, 1500 * 2 ** (w.failures - 1));
+      },
+    });
+    w.unbindVisibility = bindPageVisibility(w.poller);
+    watches.set(worktree, w);
+  }
+  w.subs.add(onChange);
+  w.poller.start();
+  return () => {
+    w.subs.delete(onChange);
+    if (!w.subs.size) {
+      w.unbindVisibility();
+      if (watches.get(worktree) === w) watches.delete(worktree);
+    }
+  };
+}
+// The pool outlives workspace switches (parked panes keep their sockets), so its
+// keys name the host too.
+const poolKey = (id, hostID = activeHostID()) => resourceKey(hostID, 'terminal', id);
+const pool = new TermPool({ release: (p) => { if (panes.bound(p.hostID).get(p.key) === p) p.release(); else p.dispose(); } });
+let floating = null, floatingLoaded = false;
+const isFloating = (p) => floating?.owns(p) || false;
+const viewPanes = () => [...new Set([...panes.values(), ...(floating?.pane ? [floating.pane] : [])])];
+export const floatingTerminalState = () => sanitizeFloatingTerminal(floating?.state);
+export const floatTerminal = (id) => floating?.open(panes.get(termKey(id))) || false;
+function carryFloatingLayout() {
+  if (!floating || !app.wsId) return;
+  if (!floatingLoaded) {
+    floatingLoaded = true;
+    floating.restore(app.ui.floatingTerminal);
+  }
+  app.ui.floatingTerminal = floatingTerminalState();
+  saveUi();
+}
+// TM-06: WebGL contexts have their own, smaller budget. A page gets about 16
+// (Chromium then drops the oldest created, WebKit the least recently drawn,
+// and that pane stayed on the DOM renderer for good). The 12 most recently
+// shown panes keep theirs; a hidden pane past that gives its context back and
+// gets one again the next time it is shown. Keyed by pane key.
+export const WEBGL_MAX = 12;
+const webglPool = new TermPool({ max: WEBGL_MAX, release: (p) => p.dropWebgl() });
+let root, tabsEl, bodyEl, addBtn, moreBtn, codeBtn;
+let tabsSignature = ''; // what the strip last scrolled for (renderTabs)
+let workspaceState = 'idle'; // idle | loading | unknown | ready
+let workspaceIssue = null;    // {message, retry}
+// N4: workspaces this page left while shown → their terminal infos then.
+const visited = new HostScopedMap();
+// The current workspace is shown from `visited`; its list read is in flight.
+let settling = false;
+let settlingIds = new Set(); // the terminals it was drawn with
+let noticeEl = null;
+let blockMenu = () => null; // command-block menu, set by initTerminals
+let lastSelection = () => null; // (ctx) -> latest VS Code selection, set by main
+// One in-place tab rename at a time. The draft lives here (not in the input),
+// so a sidebar/agent re-render never loses what the user is typing.
+let renaming = null; // {id, key, pane, value, original, saving, error, focusPending, composing}
+
+export const setSelectionSource = (fn) => { lastSelection = fn; };
+const cur = () => app.ui.ctx;
+const T = () => ctxUi(cur());
+export const paneKey = (leaf) => `${leaf.k}:${leaf.id}`;
+const termKey = (id) => 'terminal:' + id;
+// A terminal record says which host owns its ptyd.
+const withHost = (info, hostID = info?.hostID || activeHostID()) => ({ ...info, hostID });
+
+// ---------- broadcast input (docs/api.md v1.37) ----------
+// Off after any page reload and never saved: a broadcast that silently came
+// back would send the next keystroke to terminals the user forgot about. The
+// switch is keyed by the stable tab id, not the tab object: a workspace switch
+// or terminal-list reload rebuilds the tab objects but keeps the same layout
+// ids, so the user's switch survives within this page session.
+let copyOnSelectSaid = false; // FT69-04
+const broadcasts = new HostScopedSet();        // tab.id
+const broadcastMeta = new HostScopedMap();     // tab.id -> {enterConfirmed, enterPending}
+const broadcastWs = new HostScopedMap();       // tab.id -> workspace id that owned it at start
+// Pane exclusions belong to the same host as the tab.
+const broadcastOut = new HostScopedMap();
+const activeTab = () => { const t = T(); return t?.tabs.find((x) => x.id === t.active) || null; };
+const tabPanes = (tab) => leafKeys(tab?.tree).map((k) => panes.get(k)).filter(Boolean);
+// A plain description keeps the pure selection rules (broadcast.js) usable.
+const paneBroadcastInfo = (p, tab = null) => ({ key: p.key, kind: p.kind, alive: p.info?.alive !== false, agent: !!p.agent, agentCli: !!p.info?.unmanaged?.engine, bracketedMode: p.bracketedMode, excluded: !!tab && !!broadcastOut.get(tab.id)?.has(p.key) });
+const allTabInfos = (tab) => tabPanes(tab).map((p) => paneBroadcastInfo(p, tab));
+const broadcastPanesOf = (tab) => broadcastGroup(allTabInfos(tab)).map((d) => panes.get(d.key)).filter(Boolean);
+export const broadcasting = (tab = activeTab()) => !!tab && broadcasts.has(tab.id);
+// UD-07: files VS Code could not save, per workspace (loomd's bridge count).
+const unsavedFiles = new Map(); // ws id -> count
+export function setUnsavedFiles(ws, n) {
+  if (!ws) return;
+  if (n > 0) unsavedFiles.set(ws, n); else unsavedFiles.delete(ws);
+  for (const p of panes.values()) if (p.ws === ws) p.setUnsavedHint?.(n);
+}
+// Participating terminals of the tab (source included): what 「广播 N 个终端」 means.
+export function broadcastCount(tab = activeTab()) { return broadcasting(tab) ? broadcastPanesOf(tab).length : 0; }
+// {count, total, note, tab}: 「广播 count/total 个终端」 and FT160-02's short note.
+export function broadcastSummary() {
+  const tab = activeTab();
+  if (!broadcasting(tab)) return null;
+  const note = broadcastMeta.get(tab.id)?.note || '';
+  return { ...broadcastTally(allTabInfos(tab)), note, tab };
+}
+function applyBroadcast(tab) {
+  if (!tab) return;
+  const on = broadcasts.has(tab.id);
+  for (const p of tabPanes(tab)) {
+    const info = paneBroadcastInfo(p, tab);
+    const eligible = on && plainShell(info);
+    p.el?.classList.toggle('bcast', eligible && !info.excluded);
+    p.setBroadcastHint?.(on && !!p.isAgentPane);
+    p.setBroadcastMember?.(eligible ? !info.excluded : null);
+  }
+  dedupeHeads(tab);
+}
+// FT160-01: take one plain shell out of (or back into) the tab's broadcast.
+// Down to one member, the broadcast stops as it does when panes close.
+export function setBroadcastMember(p, member) {
+  const tab = p && tabOf(p.ctx, p.key);
+  if (!tab || !broadcasts.has(tab.id) || !plainShell(paneBroadcastInfo(p))) return false;
+  const out = broadcastOut.get(tab.id) || new Set();
+  if (member) out.delete(p.key); else out.add(p.key);
+  broadcastOut.set(tab.id, out);
+  if (reconcileBroadcast(tab)) return true;
+  applyBroadcast(tab);
+  renderTabs();
+  bus.emit('broadcast-changed');
+  bus.emit('terminals-changed');
+  return true;
+}
+const broadcastMember = (p) => { const tab = p && tabOf(p.ctx, p.key); return !!tab && broadcasts.has(tab.id) && plainShell(paneBroadcastInfo(p)) ? !broadcastOut.get(tab.id)?.has(p.key) : null; };
+// FT160-02: an Enter that reached a target still running its previous command
+// is said for a few seconds in the status bar; nothing is held back.
+const BUSY_NOTE_MS = 5000;
+function noteBusyEnter(tab, targets) {
+  const meta = broadcastMeta.get(tab.id);
+  if (!meta) return;
+  const order = tabPanes(tab).map((p) => p.key);
+  const text = busyEnterNote(targets.map((t) => ({ n: order.indexOf(t.key) + 1, busy: busyState(t.blocks?.recs) })));
+  if (!text) return;
+  meta.note = text;
+  clearTimeout(meta.noteTimer);
+  meta.noteTimer = setTimeout(() => { if (meta.note === text) { meta.note = ''; bus.emit('broadcast-changed'); } }, BUSY_NOTE_MS);
+  bus.emit('broadcast-changed');
+}
+function reconcileBroadcast(tab) {
+  if (!tab || !broadcasts.has(tab.id)) return false;
+  const group = broadcastPanesOf(tab);
+  if (!shouldAutoStop(group.length, group.length - 1)) return false;
+  return stopBroadcast(tab, { message: '没有可接收广播的其它终端，已停止广播' });
+}
+// A switch whose tab no longer exists cannot be shown or stopped from its own
+// tab menu. Callers of this path are silent layout reconciliations (a terminal
+// list no longer contains the tab), so tell the user once.
+function pruneMissingBroadcasts() {
+  if (!broadcasts.size || !app.wsId) return;
+  const live = [];
+  for (const c of Object.values(app.ui.contexts || {})) for (const tab of c.tabs || []) if (tab?.id) live.push(tab.id);
+  const missing = missingBroadcastIds([...broadcasts].map((id) => ({ id, ws: broadcastWs.get(id) })), app.wsId, live);
+  for (const id of missing) {
+    broadcasts.delete(id);
+    clearTimeout(broadcastMeta.get(id)?.noteTimer);
+    broadcastMeta.delete(id);
+    broadcastWs.delete(id);
+    broadcastOut.delete(id);
+  }
+  if (!missing.length) return;
+  renderTabs();
+  bus.emit('broadcast-changed');
+  bus.emit('terminals-changed');
+  toast('广播已停止：原来的标签已不存在');
+}
+export function startBroadcast(tab = activeTab()) {
+  if (!tab?.tree) return false;
+  if (broadcasts.has(tab.id)) return true;
+  const group = broadcastPanesOf(tab);
+  if (group.length < 2) { toast('本标签没有其它可接收广播的终端', 'warn'); return false; }
+  broadcasts.add(tab.id);
+  broadcastWs.set(tab.id, app.wsId);
+  broadcastMeta.set(tab.id, { enterConfirmed: false, enterPending: false });
+  applyBroadcast(tab);
+  renderTabs();
+  bus.emit('broadcast-changed');
+  bus.emit('terminals-changed');
+  toast(`广播已开启：本标签 ${group.length} 个终端都会收到输入`);
+  return true;
+}
+export function stopBroadcast(tab = activeTab(), { message = '已停止广播' } = {}) {
+  if (!tab || !broadcasts.has(tab.id)) return false;
+  broadcasts.delete(tab.id);
+  clearTimeout(broadcastMeta.get(tab.id)?.noteTimer);
+  broadcastMeta.delete(tab.id);
+  broadcastWs.delete(tab.id);
+  broadcastOut.delete(tab.id);
+  applyBroadcast(tab);
+  renderTabs();
+  bus.emit('broadcast-changed');
+  bus.emit('terminals-changed');
+  if (message) toast(message);
+  return true;
+}
+export function toggleBroadcast(tab = activeTab()) {
+  return broadcasting(tab) ? stopBroadcast(tab) : startBroadcast(tab);
+}
+// Enter to more than eight receivers is confirmed once per broadcast session;
+// a paste that runs lines in `count` targets counts as one (FT59-01).
+// `true` means the input is held back for the answer (or was already held).
+// The answer sends to the receivers asked about that still take part then
+// (BG238-02, BG270-02).
+function guardBroadcastEnter(tab, src, sends, count, deliver) {
+  return guardEnter(broadcastMeta.get(tab.id), sends.map(([t]) => t), {
+    ask: () => confirmDialog('广播回车到很多终端？', `这次回车会同时发送到另外 ${count} 个终端。`, { ok: '继续广播', danger: true }),
+    live: () => broadcasts.has(tab.id) && panes.has(src.key),
+    now: () => src.broadcastTargets().targets,
+    cancel: () => stopBroadcast(tab, { message: '已取消，广播已停止' }),
+    send: (now) => deliver(sends, now),
+  }, count);
+}
+// What pasteGuard needs from a pane: an unopened xterm counts as 2004 off,
+// like pasteForTarget sends it.
+const pasteModes = (p) => ({ pane: p, bracketedMode: p.bracketedMode, alternate: p.term?.buffer.active.type === 'alternate' });
+// A paste confirmed in its source pane that named more than eight receivers
+// is that session's Enter confirmation too.
+function noteBroadcastConfirmed(tab, count) {
+  const meta = tab && broadcasts.has(tab.id) && broadcastMeta.get(tab.id);
+  if (meta && needsEnterConfirm(count)) meta.enterConfirmed = true;
+}
+
+// Identity of the unmanaged observation. Usage and cwd may change without
+// changing any Agent count, so they are deliberately absent.
+const unmanagedSignature = (u) => (u?.engine ? [u.engine, u.name || '', u.process || '', u.session?.id || '', u.title || '', u.state || '', u.stateText || '', u.unread, ...(u.waitingIDs || []), u.ask?.text || '', (u.ask?.options || []).join('\u0000')].join('|') : '');
+
+// ---------- split tree ----------
+const leaves = (n) => (!n ? [] : n.k ? [n] : [...leaves(n.a), ...leaves(n.b)]);
+const leafKeys = (n) => leaves(n).map(paneKey);
+function replaceLeaf(n, key, repl) {
+  if (n.k) return paneKey(n) === key ? repl : n;
+  return { ...n, a: replaceLeaf(n.a, key, repl), b: replaceLeaf(n.b, key, repl) };
+}
+function removeLeaf(n, key) {
+  if (!n) return null;
+  if (n.k) return paneKey(n) === key ? null : n;
+  const a = removeLeaf(n.a, key), b = removeLeaf(n.b, key);
+  if (!a) return b;
+  if (!b) return a;
+  return { ...n, a, b };
+}
+// saved layouts from before pane types: {t: id}
+function migrate(n) {
+  if (!n || typeof n !== 'object') return null;
+  if (n.t) return { k: 'terminal', id: n.t };
+  // The old 会话记录 history pane is gone. Drop its saved leaves through this
+  // existing restore cleanup; its PTY (a separate terminal leaf) is untouched.
+  if (n.k === 'agent-session' && n.view === 'history') return null;
+  if (n.k) return PANE_TYPES.has(n.k) ? n : null;
+  const a = migrate(n.a), b = migrate(n.b);
+  if (!a) return b;
+  if (!b) return a;
+  return { d: n.d === 'v' ? 'v' : 'h', r: typeof n.r === 'number' ? n.r : 0.5, a, b };
+}
+const tabOf = (ctx, key) => app.ui.contexts[ctx]?.tabs?.find((t) => leafKeys(t.tree).includes(key));
+// Persist a pane's own view state in its existing layout leaf. The pane and
+// tab lookup keep the write on the current host, workspace, context and run;
+// undefined removes just that field and every other layout field stays as is.
+export function savePaneLeaf(key, fields) {
+  const p = panes.get(key), tab = p && tabOf(p.ctx, key);
+  const leaf = tab && leaves(tab.tree).find((n) => paneKey(n) === key);
+  if (!leaf) return false;
+  for (const [field, value] of Object.entries(fields)) {
+    if (value === undefined) delete leaf[field];
+    else leaf[field] = value;
+  }
+  saveUiNow();
+  return true;
+}
+
+// ---------- pane types ----------
+// A pane type creates panes from a tree leaf: def.create(leaf, ctx). Panes
+// provide: kind, key, el, ctx, focus(), refit(), ensureOpen(), dispose(),
+// label(), status(), logo(), update(); optionally attention() and unread()
+// (agent state, v1.10). Optional def.addMenu {label, logo(), run()}
+// adds an item to the ＋ menu.
+export const PANE_TYPES = new Map();
+export function registerPaneType(kind, def) { PANE_TYPES.set(kind, def); }
+// Feature modules add buttons to a terminal pane's title bar: fn(pane) → Node | null.
+export const paneActions = [];
+// Notices shown in the visible part of an Agent pane's header (before 「改动」);
+// paneActions sit in the hover-only action group.
+export const paneChips = [];
+// Optional headers above a tab's existing pane tree. Headers never own PTYs.
+export const tabHeaders = [];
+function renderTabHeaders(el, tab, ctx) {
+  const nodes = tabHeaders.flatMap((fn) => fn(tab, ctx) || []);
+  let head = el.querySelector(':scope > .tab-headers');
+  el.classList.toggle('has-tab-headers', nodes.length > 0);
+  if (!nodes.length) { head?.remove(); return; }
+  if (!head) { head = h('div.tab-headers'); el.prepend(head); }
+  if (nodes.length !== head.children.length || nodes.some((n, i) => n !== head.children[i])) head.replaceChildren(...nodes);
+}
+export function refreshTabHeaders() {
+  for (const [ctx, s] of spaces) for (const el of s.tabEls.values()) if (el._tab) renderTabHeaders(el, el._tab, ctx);
+}
+// Feature modules (v1.29 quick commands) add rows to the ＋ menu. A provider
+// is called with {ws, ctx} before the menu opens and returns contextMenu
+// items (or a promise of them); failures leave the terminal menu usable.
+export const addMenuProviders = [];
+// Feature modules see every text pasted into a terminal (⌘V and the menu's
+// 「粘贴」) after it went in: fn(pane, text). FT59-07 (drop.js) offers to
+// upload a pasted Mac path.
+export const pasteWatchers = [];
+// Feature modules (v1.29 quick commands) also register a synchronous snapshot
+// for the menu's first frame. It returns their current rows, or null when that
+// feature has never been read. Kept separate from addMenuProviders so the ＋
+// menu does not need to import the feature module (which imports this one).
+export const addMenuSnapshots = [];
+
+// Feature modules extend terminal link detection here: a provider gets
+// {text, pane, ctx} and returns [{text, start, end, activate, hover, leave,
+// decorations?}] with character offsets into the logical (possibly wrapped)
+// line. The terminal turns them into clickable ranges (underlined unless the
+// link brings its own xterm decorations); offsets off the hovered row are
+// ignored. v1.22 item 13 uses this for LogIDs.
+const linkProviders = [];
+export function registerTerminalLinkProvider(fn) { linkProviders.push(fn); }
+
+// ---------- pane-head usage popover / more menu (T10) ----------
+let usagePop = null, usagePane = null, usageAnchor = null;
+function usageRows(u) {
+  const m = usageMetrics(u);
+  const row = (label, value, note, warn, title) => h('div.up-row', h('span.k', note ? [label, h('small', note)] : label), h('span.v' + (warn ? '.warn' : ''), { title }, value));
+  const spend = consumptionRows(m);
+  return [
+    m.model === null ? null : row('模型', m.model, '原生会话当前模型'),
+    row('上下文占用', m.percent === null ? (m.context || '—') : `${m.context || '—'} / ${m.window || '—'} · ${m.percent}%`, '当前上下文窗口', m.contextWarn, m.contextNote || undefined),
+    row('压缩', m.compactions === null ? (m.compactionNote ? '统计中' : '—') : `${m.compactions} 次`, '由 CLI 报告的压缩次数', false,
+      m.compactions === null && m.compactionNote ? m.compactionNote : undefined),
+    // Cumulative counters are their own rows, so the cache reads (the context
+    // read again on every request, far larger than the rest) are never taken
+    // for fresh input.
+    spend.length ? h('div.up-sub', '整个会话累计（不是当前上下文占用）') : row('累计消耗', '—', '整个会话累计，不是当前上下文占用', false, m.missingWhy),
+    ...spend.map((r) => row(r.label, r.value, r.note)),
+    row('缓存命中', m.cacheHit === null ? '—' : `${m.cacheHit}%${m.cacheCold ? ' · 未预热' : ''}${cacheExpiryNote(u)}`,
+      u?.cache ? `未命中 ${Number.isFinite(u.cache.misses) && u.cache.misses >= 0 ? u.cache.misses : '—'} 次${u.cache.missCause ? '，最近原因：' + u.cache.missCause : ''}${m.cacheNote ? '，' + m.cacheNote : ''}` : null,
+      false, m.cacheHit === null ? m.missingWhy : undefined),
+    row('5 小时额度', m.fiveHourText, null, m.fiveHourWarn, m.fiveHourTitle),
+    m.sevenDay === null ? null : row('7 天额度', m.sevenDayText, null, m.sevenDayWarn, m.sevenDayTitle),
+  ].filter(Boolean);
+}
+// Feature modules add actions under the popover's rows: fn(pane) → Node |
+// null, called on every refill (FT7-02 「现在压缩」).
+export const usagePopActions = [];
+function fillUsagePopover(pane) {
+  if (!usagePop) return;
+  const body = usagePop.querySelector('.up-body');
+  body.replaceChildren(...usageRows(pane.usageOf()), ...usagePopActions.map((fn) => fn(pane)).filter(Boolean));
+}
+function positionUsagePop(anchor) {
+  if (!usagePop) return;
+  const r = anchor.getBoundingClientRect();
+  const b = usagePop.getBoundingClientRect();
+  const left = Math.min(Math.max(8, r.left), window.innerWidth - b.width - 8);
+  let top = r.bottom + 6;
+  if (top + b.height > window.innerHeight - 8) top = Math.max(8, r.top - b.height - 6);
+  usagePop.style.left = `${left}px`;
+  usagePop.style.top = `${top}px`;
+}
+export function closeUsagePopover({ focus = false } = {}) {
+  if (!usagePop) return;
+  const anchor = usageAnchor;
+  usagePop.remove(); usagePop = null; usagePane = null; usageAnchor = null;
+  if (anchor) { anchor.setAttribute('aria-expanded', 'false'); if (focus && document.contains(anchor)) anchor.focus(); }
+}
+function toggleUsagePopover(pane, anchor) {
+  if (usagePop && usagePane === pane && usageAnchor === anchor) { closeUsagePopover(); return; }
+  closeUsagePopover();
+  usagePane = pane; usageAnchor = anchor;
+  usagePop = h('div.usage-pop', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '用量详情', tabindex: '-1' },
+    h('div.up-head', h('b', '用量'), h('span.hint', '上下文占用与累计消耗分开显示'),
+      h('button.icon-btn', { type: 'button', title: '关闭', 'aria-label': '关闭用量详情', onclick: () => closeUsagePopover({ focus: true }) }, icon('x'))),
+    h('div.up-body'));
+  document.body.append(usagePop);
+  fillUsagePopover(pane);
+  anchor.setAttribute('aria-expanded', 'true');
+  positionUsagePop(anchor);
+  usagePop.focus();
+}
+document.addEventListener('pointerdown', (e) => {
+  if (!usagePop) return;
+  if (usagePop.contains(e.target) || usageAnchor?.contains(e.target)) return;
+  closeUsagePopover();
+}, true);
+document.addEventListener('keydown', (e) => {
+  if (!usagePop || e.key !== 'Escape') return;
+  e.preventDefault(); e.stopPropagation();
+  closeUsagePopover({ focus: true });
+}, true);
+window.addEventListener('resize', () => { if (usagePop) positionUsagePop(usageAnchor); });
+bus.on('workspace', () => closeUsagePopover());
+
+// FT81-01: hand a CLI typed into a plain terminal to Argo. The menu offers
+// it only with a bound native session; while the CLI works or asks, the
+// entry waits for it to stop and prompts once (takeover-model.js).
+const takeoverHinted = new Set();
+function takeoverItem(pane) {
+  const offer = takeoverOffer(pane.agent ? null : pane.info.unmanaged);
+  if (!offer) return null;
+  return offer.kind === 'ready' ? { label: offer.label, icon: 'agents', onClick: () => takeOver(pane) }
+    : offer.kind === 'wait' ? { label: offer.label, title: '它停下后提示一次', onClick: () => { pane.takeoverArmed = true; toast('它停下后会提示你转为托管'); } }
+    : { label: offer.label, disabled: true, title: '只有认出原生会话的 Claude / Codex 能续接' };
+}
+function openTakeoverMenu(pane, anchor) {
+  const item = takeoverItem(pane);
+  if (!item) return;
+  const r = anchor.getBoundingClientRect();
+  contextMenu(r.left, r.bottom + 4, [item], { anchor, label: '未托管 Agent' });
+}
+let takingOver = false;
+async function takeOver(pane) {
+  const hostID = pane.hostID, ws = pane.ws;
+  const u = pane.info.unmanaged;
+  if (takingOver || pane.agent || takeoverOffer(u)?.kind !== 'ready') return;
+  const inSourceScope = () => activeHostID() === hostID && app.wsId === ws;
+  const valid = () => !pane.released && (pane.floating || (inSourceScope() && panes.get(pane.key) === pane));
+  const checkTarget = () => {
+    if (valid()) return true;
+    toast('页面或终端已切换，请回到原终端再转为托管', 'warn');
+    return false;
+  };
+  const name = cliLabel(u.name || u.engine);
+  if (!checkTarget()) return;
+  if (!(await confirmDialog(`把 ${name} 交给 Argo 托管？`, takeoverConfirmText(name, u.session.engine), { ok: '转为托管' }))) return;
+  if (!checkTarget()) return;
+  const hostApi = apiFor(hostID);
+  takingOver = true;
+  let info;
+  try {
+    info = await hostApi.takeOverTerminal(pane.id, { ws, context: pane.ctx, ...size() });
+  } catch (e) {
+    if (!valid() || !inSourceScope()) return;
+    if (e.status === 409 && e.body?.code === 'busy') {
+      pane.takeoverArmed = true;
+      toast(`${e.message}；它停下后会再提示你`, 'warn');
+    } else if (e.status === 409 && e.body?.terminal && focusTerminal(e.body.terminal)) toast('这个会话已在运行，已切到它的终端');
+    else toastError('转为托管失败：', e);
+    return;
+  } finally {
+    takingOver = false;
+  }
+  // Floating may keep the source request alive across views; the response must
+  // not be adopted or swapped into a replacement host/workspace.
+  if (!valid() || !inSourceScope()) { if (inSourceScope()) adoptTerminal(info); return; }
+  swapPaneTerminal(pane, info);
+  bus.emit('agents-changed');
+}
+// swapPaneTerminal puts terminal info where pane old is (same tab, same
+// split). Old's shell ends when loomd saw it alone in its foreground again
+// (oldTerminalFree); a wrapper script still running after the CLI keeps it,
+// in a tab of its own (BG133-02).
+function swapPaneTerminal(old, info) {
+  const hostApi = apiFor(activeHostID());
+  const ctx = old.ctx;
+  const tab = tabOf(ctx, old.key);
+  app.terms.set(info.id, info);
+  termCtx.set(info.id, ctx);
+  const p = PANE_TYPES.get('terminal').create({ k: 'terminal', id: info.id });
+  panes.set(p.key, p);
+  if (tab) {
+    tab.tree = replaceLeaf(tab.tree, old.key, { k: 'terminal', id: info.id });
+    if (tab.focus === old.key) tab.focus = p.key;
+  }
+  const s = spaces.get(ctx);
+  if (s) s.order = s.order.map((x) => (x === old.key ? p.key : x));
+  old.takeoverToast?.remove();
+  if (info.oldTerminalFree) {
+    old.dispose({ closed: true });
+    panes.delete(old.key);
+    app.terms.delete(old.id);
+    termCtx.delete(old.id);
+    hostApi.deleteTerminal(old.id).catch(() => { /* already gone */ });
+  } else {
+    ctxUi(ctx).tabs.push({ id: `tab-${old.id}-${Date.now().toString(36)}`, tree: { k: 'terminal', id: old.id }, focus: old.key });
+    if (s) s.order.push(old.key);
+    toast('原终端里还有程序在运行，未关闭；已移到新标签');
+  }
+  saveUiNow();
+  if (tab) reconcileBroadcast(tab);
+  renderContext(ctx);
+  renderTabs();
+  focusTerminal(info.id);
+  bus.emit('terminals-changed');
+}
+
+const answerSource = (pane) => ({ run: pane.agent?.run || 'unmanaged:' + pane.id, ws: pane.ws, terminal: pane.id, ctx: pane.ctx, ...(!pane.agent ? { session: pane.info.unmanaged?.session, hostID: activeHostID(), title: pane.label() } : {}) });
+
+// Entries other modules add to an Agent pane's 「会话操作」 menu: fn(pane)
+// returns a menu item or null (delivery.js: the screenshot, FT22-03).
+const paneMenuItems = [];
+export const addPaneMenuItem = (fn) => { paneMenuItems.push(fn); };
+function openPaneMenu(pane, anchor) {
+  const r = anchor.getBoundingClientRect();
+  anchor.setAttribute('aria-expanded', 'true');
+  const a = pane.card();
+  const members = Array.isArray(a?.members) ? a.members : [];
+  const leader = a?.leader === true;
+  const items = [interruptItem(a), restartItem(a)].filter(Boolean);
+  if (leader || members.length) {
+    items.push({ label: '团队', icon: 'agents',
+      onClick: () => bus.emit('agent-session-view', { run: pane.agent?.run, view: 'team' }) });
+  }
+  if ((pane.agent && answerable(a)) || (!pane.agent && pane.info.unmanaged?.session?.id)) items.push(...answerMenuItems(answerSource(pane)));
+  // FT81-01: a narrow pane hides the 「未托管」 tag; its entry stays here.
+  const takeover = takeoverItem(pane);
+  if (takeover) items.push(takeover);
+  for (const fn of paneMenuItems) { const it = fn(pane); if (it) items.push(it); }
+  const notify = agentNotifyItems(pane.agent?.run, pane.ws);
+  if (items.length && notify.length) items.push('-');
+  items.push(...notify);
+  if (pane.agent) { if (notify.length) items.push('-'); items.push(...agentBudgetItems(pane.agent.run, { anchor: pane.moreBtn })); }
+  if (!items.length) { anchor.setAttribute('aria-expanded', 'false'); return; }
+  contextMenu(r.left, r.bottom + 4, items, { anchor, label: '会话操作' });
+}
+
+function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
+
+class TerminalPane {
+  constructor(info) {
+    this.kind = 'terminal';
+    this.id = info.id;
+    // The pane, its socket and its requests belong to the host that created it;
+    // the bare terminal id is only used through this bound client.
+    this.hostID = info.hostID || activeHostID();
+    this.ws = info.ws || app.wsId;
+    this.key = termKey(info.id);
+    this.info = info;
+    this.opened = false;
+    this.wheel = { events: 0, sends: 0 };
+    this.wheelFrame = frameBatcher((all) => { this.wheel.sends++; this.sendNow(all); }, undefined, joinBytes);
+    this.probes = []; // bounded startup observations after Enter
+    this.logoEl = h('span.pane-logo', { style: { display: 'inline-flex' } });
+    this.st = h('span.st.sm', { 'aria-hidden': 'true' });
+    this.nameEl = h('span.nm');
+    // WOW-06: 「上游出错」「等你回答」「退出码 1」 beside the CLI name; a click
+    // opens the session info at its error or question block.
+    this.stateChip = h('button.pane-agent-state', { type: 'button', hidden: true, 'aria-label': '查看 Agent 状态详情',
+      onclick: () => bus.emit('agent-session-view', { run: this.agent?.run, view: this.stateChip.dataset.kind === 'waiting' ? 'ask' : 'error' }) });
+    // CLI-8: the CLI's current native model (a wrapper's real model).
+    this.modelEl = h('span.pane-model', { hidden: true });
+    this.tagEl = h('span.pane-tag', { hidden: true });
+    this.permEl = h('span.pane-perm', { hidden: true });
+    this.remoteEl = h('span.pane-remote', { hidden: true }); // FT66-01 「→ host」
+    // FT120-01: 「后台 N」 opens the background commands; FT81-01: the
+    // 「未托管」 tag opens 「转为托管」.
+    const tagAction = (e) => {
+      const key = e.type === 'keydown';
+      if (key && e.key !== 'Enter' && e.key !== ' ') return;
+      if (this.tagEl.classList.contains('background-state') && this.agent) {
+        if (key) { e.preventDefault(); e.stopPropagation(); }
+        openBackground(this.agent.run, this.label());
+        return;
+      }
+      if (this.agent || !this.info.unmanaged?.engine) return;
+      if (key) e.preventDefault();
+      openTakeoverMenu(this, this.tagEl);
+    };
+    this.tagEl.addEventListener('click', tagAction);
+    this.tagEl.addEventListener('keydown', tagAction);
+    this.dirEl = h('span.dir');
+    // FT30-01: 「rebase 中 3/7 · 2 个冲突」 while the pane's repository is mid-operation.
+    this.gitOpEl = h('span.pane-git-op', { hidden: true });
+    this.gitOpKey = '';
+    // Link state lives in the header: short text, full sentence on hover, and
+    // exhausted reconnects through the status bar's one entry (OR-021 r2).
+    this.linkChip = h('span.pane-link-state', { hidden: true, role: 'status' });
+    this.linkChip.addEventListener('click', () => { if (this.linkCurrent?.kind === 'exhausted') manualReconnect(this.hostID); });
+    this.linkChip.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (this.linkCurrent?.kind !== 'exhausted') return;
+      e.preventDefault(); manualReconnect(this.hostID);
+    });
+    this.linkGate = new LinkNoticeGate();
+    this.linkTimer = 0;
+    this.linkInfo = {};
+    this.linkCurrent = null;
+    this.stopChip = h('span.pane-interrupted', { hidden: true, role: 'status' }); // 「已打断 · 撤回…」 (interrupt.js)
+    this.usageFull = h('span.usage-full');
+    this.usageMini = h('span.usage-mini');
+    this.usageMeter = ctxMeter();
+    this.usageEl = h('button.pane-usage', { type: 'button', hidden: true, title: '用量详情', 'aria-label': '用量详情', 'aria-haspopup': 'dialog', 'aria-expanded': 'false',
+      onclick: (e) => toggleUsagePopover(this, e.currentTarget) }, this.usageFull, this.usageMini, this.usageMeter);
+    // FT29-03: the agent's last test/build/lint command; a click scrolls to
+    // its line in this terminal, like the user-message rail.
+    this.checkEl = h('button.pane-check', { type: 'button', hidden: true, 'aria-label': '最近一次测试或构建', onclick: () => this.jumpToCheck() });
+    // FT7-01: how long a waiting Agent's prompt cache stays warm.
+    this.cacheEl = h('span.pane-cache', { hidden: true });
+    this.changeBtn = h('button.pane-link', { type: 'button', hidden: true,
+      title: `审阅这个 Agent 的改动 (${shortcutOf('reviewAgent')})：开始工作时的提交 → 当前工作区，含共享的未提交改动`,
+      onclick: () => bus.emit('agent-review', { run: this.agent?.run }) }, icon('diff'), h('span', '改动'));
+    this.membersBtn = h('button.pane-link.pane-members', { type: 'button', hidden: true, title: '打开团队', 'aria-label': '打开团队', onclick: () => bus.emit('agent-session-view', { run: this.agent?.run, view: 'team' }) });
+    this.moreBtn = h('button.icon-btn.pane-more', { type: 'button', hidden: true, title: '会话操作', 'aria-label': '会话操作', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
+      onclick: (e) => openPaneMenu(this, e.currentTarget) }, icon('more'));
+    // 拆分窗格头部右侧的小 ×（pane-close.js）；点击就是关闭窗格 ⌘W 的同一个函数。
+    this.closeBtn = createPaneCloseButton(() => closePane(this.key));
+    this.banner = h('div.pane-banner', { hidden: true, role: 'status' });
+    // FT66-02 「到 host 的 ssh 已断开 · 重新连接」 (ssh-drop-model.js). Only
+    // while a dropped session is on offer; the click types, nothing else does.
+    this.sshEl = h('div.pane-ssh-drop', { hidden: true, role: 'group', 'aria-label': 'ssh 已断开' });
+    this.sshShown = null;
+    this.sshDismissed = '';
+    this.sshRetriedAfter = 0;
+    // FT110-02: with the banner focused, Enter is 「在此重新打开」.
+    this.banner.addEventListener('keydown', (e) => {
+      const action = this.banner.querySelector('.pane-reopen, .pane-agent-shell');
+      if (e.key !== 'Enter' || e.target !== this.banner || !action) return;
+      e.preventDefault();
+      action.click();
+    });
+    this.bcastHint = h('span.pane-bcast-hint', { hidden: true, title: '广播输入不会发送到这个终端' }, '不接收广播');
+    // FT160-01/02: a plain shell's broadcast switch, and whether it still runs
+    // the previous command while the tab broadcasts.
+    this.bcastBtn = h('button.pane-bcast', { type: 'button', hidden: true, onclick: () => { setBroadcastMember(this, this.bcastBtn.getAttribute('aria-pressed') !== 'true'); this.focus(); } }, '参与广播');
+    this.bcastBusy = h('span.pane-bcast-busy', { hidden: true, title: '广播的输入会进入正在运行的程序，或排在它后面执行' }, '忙：上一条还没结束');
+    this.unsavedHint = h('span.pane-unsaved', { hidden: true, role: 'status' });
+    this.host = h('div.xterm-host');
+    // TM-08: shown only while the user reads scrollback and output arrives
+    // below; back at the bottom (or on the alternate screen) it goes away.
+    this.newOut = h('button.term-newout', { type: 'button', hidden: true, title: '回到底部', 'aria-label': '有新输出，回到底部',
+      onclick: () => { this.scrollToBottom(); this.term?.focus(); } }, icon('chevronDown'), h('span', '新输出'));
+    // FT18-04: at the top of a full scrollback the oldest lines are gone from
+    // xterm; ptyd's replay (all-terminal search) may still have them.
+    this.topNote = h('button.term-topnote', { type: 'button', hidden: true, title: '在全部终端中搜索（查 ptyd 保留的最近 1 MiB 输出）',
+      onclick: () => openWorkspaceSearch() }, h('span', '更早的输出已不在终端里'), h('span.act', '在全部终端中搜索'));
+    this.host.append(this.newOut, this.topNote);
+    this.linkDown = null;
+    this.suppressMouseReports = false;
+    this.mouseReportCleanup = null;
+    // Broadcast input source (broadcast.js): xterm marks mouse reports as
+    // user input too, so the pane records which DOM gesture produced the next
+    // onData. Paste events are marked for the same reason.
+    this.inputSource = null;
+    // MAC-02: input typed while the shell answers a ⌃V waits behind it.
+    this.inputHold = new InputHold({
+      run: ({ d, user, source }) => this.takeInput(d, user, source),
+      settle: (answer) => this.settleControlV(answer),
+    });
+    this.clipNoted = false;
+    this.pointerHeld = false;
+    this.selectHint = ''; // FT69-03 hover text set while Option/Alt is held
+    this.pointerMove = null;
+    this.pointerUp = null;
+    this.head = h('div.pane-head', this.logoEl, this.st, this.bcastHint, this.bcastBtn, this.bcastBusy, this.nameEl, this.stateChip, this.modelEl, this.permEl, this.remoteEl, this.tagEl, this.dirEl, this.gitOpEl, this.linkChip, this.unsavedHint, this.stopChip, ...paneChips.map((fn) => fn(this)).filter(Boolean), this.cacheEl, this.usageEl, this.checkEl, this.changeBtn, this.membersBtn, this.moreBtn,
+        h('div.acts', ...paneActions.map((fn) => fn(this)).filter(Boolean)), this.closeBtn);
+    this.el = h('div.pane.pane-term', { dataset: { pane: this.key, term: this.id } },
+      this.head, this.sshEl, this.host, this.banner);
+    this.el.addEventListener('mousedown', (e) => {
+      if (e.target.closest('.agent-chat')) this.markSeen();
+      else if (!e.target.closest('button')) focusNextFrame(() => this.focus(), { valid: () => this.el.isConnected });
+    });
+    // The capture route is the single action route for terminal HTTP links.
+    // xterm's own linkifier remains responsible for hover/underline but its
+    // activate callbacks are no-ops. A link mousedown in a mouse-reporting TUI
+    // must not also send xterm's mouse report to the PTY.
+    this.host.addEventListener('mousedown', (ev) => {
+      this.markInputSource('mouse');
+      this.syncSelectMode(ev);
+      if (ev.button !== 0) return;
+      this.startPointerDrag(ev);
+      const downUrl = this.urlAtEvent(ev);
+      this.linkDown = { x: ev.clientX, y: ev.clientY, url: downUrl };
+      if (this.linkGestureAllowed(ev) && downUrl && this.term?._core?.coreMouseService?.areMouseEventsActive) {
+        // In a mouse-reporting TUI, stop xterm before it can send the press
+        // (and before it registers its document mouseup/move reporters).
+        this.suppressMouseReportsForGesture();
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        this.focus();
+      }
+    }, true);
+    this.host.addEventListener('mouseup', (ev) => this.activateMouseLink(ev), true);
+    // Before xterm's own mousemove (column-select cursor) sees the event.
+    this.host.addEventListener('mousemove', (ev) => this.syncSelectMode(ev), true);
+    this.el.addEventListener('paste', () => this.markInputSource('paste'), true);
+    this.el.addEventListener('paste', (e) => this.onPaste(e), true);
+    // FT69-01: right after xterm's own double-click selection (now stopping
+    // at Chinese punctuation; the same press, so nothing wider is drawn), a
+    // Han cell narrows it to the word.
+    this.host.addEventListener('mousedown', (e) => { if (e.detail === 2) this.selectCjkWord(e); });
+    // FT69-02: ⌘C / Ctrl+C on xterm's textarea; this runs before xterm's copy.
+    this.host.addEventListener('copy', (e) => {
+      const tidy = this.tidySelection();
+      if (tidy === null || !e.clipboardData) return;
+      e.clipboardData.setData('text/plain', tidy);
+      e.preventDefault();
+      e.stopPropagation();
+    }, true);
+    // One pane menu for every terminal pane (v1.41 output export plus the
+    // split/close actions a header-less pane has no buttons for). Command-block
+    // menus stop propagation first, so their rows keep their own actions. A
+    // full-screen program that tracks the mouse gets the right click itself
+    // (xterm has already reported it); Shift+right-click still opens the menu.
+    this.el.addEventListener('contextmenu', (e) => {
+      if (!this.host.contains(e.target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (this.term?._core?.coreMouseService?.areMouseEventsActive && !e.shiftKey) return;
+      focusNextFrame(() => this.focus(), { valid: () => this.el.isConnected });
+      openTerminalMenu(this, e.clientX, e.clientY);
+    });
+    this.el.addEventListener('pointerdown', () => bus.emit('terminal-will-focus', this.key), true); // v1.17: drop.js saves VS Code first
+    // FT38-03: a trackpad pinch zooms every terminal font of this window
+    // (WebKit gesture events; Chromium reports a pinch as wheel + ctrlKey).
+    // Mac only: elsewhere Ctrl+wheel is the user's, and goes to the program.
+    if (isMac) {
+      let start = 0, acc = 0;
+      this.host.addEventListener('gesturestart', (e) => { e.preventDefault(); start = termFontSize(); fontGesture = this; }, true);
+      this.host.addEventListener('gesturechange', (e) => { e.preventDefault(); if (start) zoomTerminals(0, this, pinchSize(start, e.scale)); }, true);
+      this.host.addEventListener('gestureend', (e) => { e.preventDefault(); start = 0; fontGesture = null; resizeGate.dragEnded(); }, true);
+      this.host.addEventListener('wheel', (e) => {
+        if (!e.ctrlKey) return;
+        e.preventDefault(); e.stopImmediatePropagation();
+        acc += e.deltaY;
+        const steps = Math.trunc(acc / 20);
+        if (!steps) return;
+        acc -= steps * 20;
+        zoomTerminals(0, this, termFontSize() - steps);
+      }, { capture: true, passive: false });
+    }
+    // v1.10: in the alternate screen, wheel input goes out once per animation frame
+    this.host.addEventListener('wheel', () => {
+      this.markInputSource('mouse'); // a wheel report is a mouse report
+      if (this.term?.buffer.active.type === 'alternate') { this.wheel.events++; this.batchInput(); }
+    }, { capture: true, passive: true });
+    this.cwdSoon = debounce(() => this.refreshCwd(), 600);
+    this.blocks = new CommandBlocks(this); // v1.22 command blocks
+    this.menu = blockMenu(this);
+    this.makeTerm();
+    // Managed Agent panes get the conversation rail; plain shells never do.
+    // The rail owns its own listeners and unsubscribes when the pane is not
+    // on screen (IntersectionObserver + visibilitychange).
+    this.rail = this.agent ? new AgentRail(this) : null;
+    // v1.43: a pane in an Argo worktree shows its initialisation state in the
+    // existing banner. Polling stops when the pane is gone or setup ends.
+    this.setupText = '';
+    this.setupTitle = '';
+    this.setupUnwatch = null;
+    this.chat = new AgentChat(this);
+    this.update();
+    // W1: do not connect here. A workspace switch creates a pane for every
+    // terminal it lists; the visible ones connect first (connectShown, or
+    // ensureOpen), the hidden ones one by one in the background afterwards
+    // (pumpBackground), so eight replays never compete with the one on screen.
+    // v1.43: the terminal response already carries the worktree summary. No
+    // per-pane status request while mounting; only a running worktree is
+    // polled, and panes in the same worktree share one poller.
+    this.applySetupSummary();
+  }
+  renderSetupSummary(st) {
+    this.setupText = '';
+    this.setupTitle = '';
+    if (st && (st.state === 'pending' || st.state === 'running')) {
+      this.setupText = `工作树初始化中…${st.portRange ? ` · 端口段 ${st.portRange}` : ''}`;
+      this.setupTitle = [st.command || '', st.error || ''].filter(Boolean).join('\n');
+    } else if (st && st.state === 'unknown') {
+      this.setupText = st.error || '工作树初始化状态未知';
+    } else if (st && st.state === 'failed') {
+      this.setupText = `工作树初始化失败：${st.error || '见日志'}`;
+      this.setupTitle = [st.command ? `命令：${st.command}` : '', st.exitCode !== null && st.exitCode !== undefined ? `退出码：${st.exitCode}` : '', st.error || ''].filter(Boolean).join('\n');
+    }
+    this.update();
+  }
+  applySetupSummary() {
+    this.unwatchSetup?.();
+    this.unwatchSetup = null;
+    if (this.released) { this.renderSetupSummary(null); return; }
+    const st = this.info.setup;
+    this.renderSetupSummary(st);
+    if (!st || (st.state !== 'pending' && st.state !== 'running')) return;
+    const key = st.worktree || this.info.cwdNow || this.info.cwd;
+    if (!key) return;
+    this.unwatchSetup = watchSetup(key, (next) => {
+      if (this.released) return;
+      this.info.setup = next;
+      this.renderSetupSummary(next);
+      if (next && next.state !== 'pending' && next.state !== 'running') {
+        this.unwatchSetup?.();
+        this.unwatchSetup = null;
+      }
+    });
+  }
+  makeTerm() {
+    this.fontMeasurementPending = false;
+    this.geometry = null;
+    this.syncing = true;
+    this.term = new Terminal({
+      allowProposedApi: true, wordSeparator: WORD_SEPARATOR, fontFamily: fontFamilyFor(app.settings.termFontFamily), fontSize: termFontSize(), lineHeight: app.settings.termLineHeight, cursorBlink: true,
+      scrollback: app.settings.termScrollback, macOptionIsMeta: optionIsMeta(), drawBoldTextInBrightColors: false, minimumContrastRatio: minContrast(), screenReaderMode: screenReader(),
+      // TM-03 / FT69-03: set per gesture by syncSelectMode (term-select.js).
+      macOptionClickForcesSelection: false,
+      // OSC 8 links are offered as links and routed through the same validation
+      // and menu as bare URLs. Unsafe schemes are rejected before any action.
+      linkHandler: {
+        // Hover/underline still come from xterm; action is capture-only so a
+        // provider callback cannot open the same gesture twice.
+        activate: () => false,
+        hover: (_ev, uri) => { this.host.title = this.urlHint(uri); },
+        leave: () => { this.host.title = ''; leaveImage(); },
+      },
+    });
+    this.unbindTermTheme = bindXtermTheme(this.term);
+    const term = this.term;
+    // Hidden panes parse output before reveal. xterm creates its native color
+    // service in open(), so open lazily before a color control reaches it.
+    // Return false to keep xterm's own queries, explicit colors and resets.
+    for (const osc of [4, 10, 11, 12, 104, 110, 111, 112]) {
+      term.parser.registerOscHandler(osc, () => {
+        if (this.term === term) this.openTerm();
+        return false;
+      });
+    }
+    this.fit = new OverlayScrollbarFitAddon();
+    this.term.loadAddon(this.fit);
+    this.term.loadAddon(new Unicode11Addon());
+    this.term.unicode.activeVersion = '11';
+    this.searchAddon = new SearchAddon({ highlightLimit: HIGHLIGHT_LIMIT }); // FT60-05
+    this.term.loadAddon(this.searchAddon);
+    // xterm's onData carries both human input and the terminal's automatic
+    // DA/DSR/color answers.  onUserInput fires synchronously only for the
+    // former (including paste and mouse-generated data), so it is the source
+    // marker used by the daemon's trust guard.  Binary input is mouse
+    // tracking, never an automatic text reply.
+    this.inputUserPending = false;
+    const coreService = this.term._core?.coreService;
+    this.inputOriginSupported = !!coreService?.onUserInput;
+    if (this.inputOriginSupported) {
+      coreService.onUserInput(() => { this.inputUserPending = true; });
+    } else {
+      // Fail closed: without xterm's user-input event we cannot distinguish a
+      // real keystroke/paste from an automatic DA/DSR reply. Treat every
+      // onData as user input so the daemon's trust guard cancels instead of
+      // guessing by bytes.
+      console.error('Argo: xterm onUserInput unavailable; startup trust auto-confirm disabled');
+    }
+    this.term.onData((d) => {
+      // Consume the input-origin marker even when this report is dropped:
+      // xterm's onUserInput fires for SGR mouse reports, and leaving it set
+      // would mislabel the next automatic DA/DSR reply as human input.
+      const user = !this.inputOriginSupported || this.inputUserPending;
+      this.inputUserPending = false;
+      const source = this.inputSource || 'keyboard';
+      // A click/drag on a link is an Argo gesture, not child-TUI input. Drop
+      // only xterm's mouse reports for that gesture; coordinates and mode are
+      // still owned by xterm for non-link areas.
+      if (this.suppressMouseReports && isXtermMouseReport(d)) return;
+      if (user && this.inputHold.push({ d, user, source })) return;
+      this.takeInput(d, user, source);
+    });
+    // The parser runs this before the DA1 query that follows the probe, so the
+    // answer reaches the CLI first, as its probe requires.
+    // FT110-02: the shell's own directory report. ptyd answers an ended
+    // terminal with its start directory, so this is what 在此重新打开 uses.
+    this.term.parser.registerOscHandler(7, (data) => {
+      const dir = osc7Dir(data);
+      if (dir) this.oscCwd = dir;
+      return false;
+    });
+    this.term.parser.registerOscHandler(7501, (data) => {
+      const managed = !!this.agent && this.agent.engine !== 'other';
+      if (answersProgramStatus(data, { live: !this.syncing, managed })) this.sendInput(enc.encode(PROGRAM_STATUS_REPLY), false);
+      return true;
+    });
+    this.term.onBinary((d) => {
+      // Classic X10/DEFAULT mouse encoding uses triggerBinaryEvent, so the
+      // same gesture suppression must cover onBinary too. The marker is
+      // consumed either way; non-dropped binary input keeps this pane's
+      // existing human-input semantics.
+      this.inputUserPending = false;
+      if (this.suppressMouseReports && isXtermMouseReport(d)) return;
+      const b = new Uint8Array(d.length);
+      for (let i = 0; i < d.length; i++) b[i] = d.charCodeAt(i) & 255;
+      this.sendInput(b, true);
+    });
+    // Reflow changes cell ranges even when the logical text is identical.
+    // Replace old precise covers synchronously; invalidate in-flight answers.
+    this.term.onResize(() => { this.mask.restart(); if (!this.syncing && !this.remoteResize) this.sendResize(); });
+    this.term.registerLinkProvider({ provideLinks: (y, cb) => this.provideLinks(y, cb) });
+    // MAC-01: OSC 52 is always consumed here; a query is never answered.
+    this.term.parser.registerOscHandler(52, (data) => { this.onOsc52(data); return true; });
+    // TM-08: one comparison per parsed write; the DOM changes only when the
+    // button's state does.
+    const scrolledUp = () => { const b = term.buffer.active; return b.type === 'normal' && b.viewportY < b.baseY; };
+    term.onWriteParsed(() => { if (!this.syncing && scrolledUp()) this.setNewOutput(true); this.mask.output(); });
+    // onScroll also fires for every output line; hints need the frame's final viewport.
+    term.onScroll(() => {
+      this.mask.scroll();
+      // Viewport dispatches user scrolls synchronously while handling the
+      // scrollbar. Output/resize syncs must not cancel a pending restoration.
+      if (this.term === term && term._core?._viewport?._isHandlingScroll && !scrolledUp()) this.readBack = false;
+      if (this.scrollStatusFrame) return;
+      this.scrollStatusFrame = requestAnimationFrame(() => {
+        this.scrollStatusFrame = 0;
+        if (this.term !== term || this.released) return;
+        const b = term.buffer.active, normal = b.type === 'normal';
+        if (!normal || b.viewportY >= b.baseY) this.setNewOutput(false);
+        this.setTopNote(normal && b.viewportY === 0 && b.baseY > 0 && b.length >= term.rows + term.options.scrollback);
+      });
+    });
+    term.buffer.onBufferChange(() => { this.setNewOutput(false); this.setTopNote(false); this.mask.restart(); });
+    // FT124-03: covers for credentials while presenting, for this xterm.
+    (this.mask ||= new TermMask(this)).restart();
+    // stream bytes go through the command blocks (v1.22), which interleave their marks
+    this.flow = new TermFlow({
+      write: (b, cb) => this.blocks.feed(b, cb),
+      // The old screen's queued bytes must not land after the reset; what
+      // follows is the replay for the new one.
+      reset: () => {
+        // 所有重建回放都保留阅读意图；gap 通知仍由 resync 单独负责。
+        // 未完成回放中的空画面不能覆盖意图；只由有效 ready 消费。
+        // 回看者落到新缓冲的首行，底部读者继续跟随最新输出。
+        this.readBack ||= scrolledUp();
+        if (this.geometry) { this.geometry.fit = null; this.geometry.remote = null; }
+        termBatch.drop(this);
+        // Cancel an unfinished escape sequence, then reset in parser order:
+        // old bytes already handed to xterm must finish before the new replay.
+        // Keep this binary so an unfinished UTF-8 character is cancelled too.
+        term.write(Uint8Array.of(0x18, 0x1b, 0x63)); // CAN + RIS
+        this.blocks.reset(); this.setNewOutput(false); this.setTopNote(false); this.mask.restart();
+      },
+      ack: (n) => this.sock?.sendJSON({ type: 'ack', n }),
+      resize: (cols, rows) => this.resizeScreen(cols, rows),
+      ended: () => { if (this.term === term && !this.released) this.refit(); },
+      failed: reason => {
+        if (this.term !== term || this.released) return;
+        this.showBanner(this.outputFailureMessage(reason));
+      },
+      ready: () => {
+        if (this.term !== term || this.released || !this.sock?.open) return;
+        this.inputGeometry().known = { cols: term.cols, rows: term.rows };
+        this.syncing = false; this.refit(); bgPump();
+        this.sendViewerReady();
+        if (this.geometry?.waiter) this.claimOnActivity();
+        const r = this.resync, readBack = this.readBack;
+        this.resync = null;
+        this.readBack = false;
+        if (readBack) term.scrollToTop();
+        if (r) this.showResync(r.dropped);
+      },
+    });
+    this.released = false;
+  }
+  // Only a parsed current snapshot, native color service and a live reply
+  // transport authorize startup. Empty replay must open xterm as well.
+  sendViewerReady() {
+    const v = this.viewerLaunch, socket = this.sock, term = this.term;
+    if (!v || v.sent || document.hidden || this.released || this.syncing || !socket?.open || v.socket !== socket || v.generation !== socket.generation || !term) return;
+    this.openTerm();
+    if (this.term !== term || !term.element || !this.inputOriginSupported) { this.showBanner('终端颜色应答尚未就绪，Codex未启动。'); return; }
+    this.inputQueue(true);
+    v.sent = socket.sendJSON({ type: 'viewer-ready', viewer: v.proof });
+  }
+  setNewOutput(on) {
+    if (this.newOut.hidden !== on) return;
+    // FT60-02: the tooltip names the shortcut (registered after the first panes).
+    if (on) { const k = shortcutOf('scrollTerminalBottom'); this.newOut.title = k ? `回到底部 (${k})` : '回到底部'; }
+    this.newOut.hidden = !on;
+  }
+  // A user's explicit bottom action supersedes a pending replay restoration,
+  // including when the replacement screen is still empty.
+  scrollToBottom() {
+    this.readBack = false;
+    this.term?.scrollToBottom();
+    this.setNewOutput(false);
+  }
+  setTopNote(on) { if (this.topNote.hidden === on) this.topNote.hidden = !on; }
+  // A short notice in the pane's corner (FT38-03 font zoom); one at a time.
+  showHint(text) {
+    clearTimeout(this.hintTimer);
+    if (!this.hintEl) { this.hintEl = h('div.term-hint', { role: 'status' }); this.host.append(this.hintEl); }
+    if (!this.hintEl.isConnected) this.host.append(this.hintEl);
+    this.hintEl.textContent = text;
+    this.hintEl.hidden = false;
+    this.hintTimer = setTimeout(() => { if (this.hintEl) this.hintEl.hidden = true; }, 1500);
+  }
+  // LRU eviction (termpool.js): free the xterm and the socket; revive() on demand
+  release() {
+    switchTimings.forget(this);
+    this.mountGeneration = (this.mountGeneration || 0) + 1;
+    // LRU 恢复会重建 xterm；把回看意图交给同一条回放完成路径。
+    const b = this.term?.buffer?.active;
+    if (b?.type === 'normal' && b.viewportY < b.baseY) this.readBack = true;
+    this.cancelGeometryInput();
+    this.cancelCwdObservation();
+    cancelAnimationFrame(this.raf);
+    cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0;
+    this.inputHold.drop();
+    this.endPointerDrag();
+    closeTerminalSearch(this);
+    closeTermHints(this);
+    this.flow?.closed();
+    this.sock?.close(); this.sock = null;
+    this.handoff?.close(); this.handoff = null;
+    this.blocks?.reset();
+    this.rail?.releaseTerm();
+    this.dropWebgl();
+    this.unbindTermTheme?.(); this.unbindTermTheme = null;
+    this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null;
+    this.opened = false; this.released = true;
+    this.chat?.cancelRead();
+    this.unwatchSetup?.();
+    this.unwatchSetup = null;
+    this.host.textContent = '';
+    this.setNewOutput(false);
+    this.setTopNote(false);
+    this.host.append(this.newOut, this.topNote);
+    // After flow.closed(): a pending replay was just queued and belongs to no
+    // screen any more.
+    termBatch.drop(this);
+  }
+  revive() {
+    if (!this.released) return;
+    this.makeTerm();
+    this.connect();
+  }
+  get ctx() { return isFloating(this) ? floating.state.ctx : termCtx.bound(this.hostID).get(this.id); }
+  get floating() { return isFloating(this); }
+  get agent() { return this.info.agent || null; }
+  get isAgentPane() { return !!this.agent || !!this.info?.unmanaged?.engine; }
+  get bracketedMode() { return !!this.term?.modes?.bracketedPasteMode; }
+  setBroadcastHint(on) { if (this.bcastHint) this.bcastHint.hidden = !on; }
+  // member: true / false while the tab broadcasts, null when the switch does not apply.
+  setBroadcastMember(member) {
+    if (!this.bcastBtn) return;
+    this.bcastBtn.hidden = member === null;
+    if (member !== null) {
+      this.bcastBtn.setAttribute('aria-pressed', String(member));
+      this.bcastBtn.textContent = member ? '参与广播' : '已排除';
+      this.bcastBtn.title = member ? '点击让这个终端不参与本次广播' : '这个终端不接收也不发出广播；点击重新参与';
+    }
+    this.paintBroadcastBusy();
+  }
+  blocksChanged() { this.paintBroadcastBusy(); }
+  paintBroadcastBusy() {
+    if (!this.bcastBusy) return;
+    const on = this.bcastBtn?.getAttribute('aria-pressed') === 'true' && !this.bcastBtn.hidden;
+    this.bcastBusy.hidden = !(on && busyState(this.blocks?.recs) === 'busy');
+  }
+  // UD-07: VS Code could not save n files before this Agent got the focus.
+  setUnsavedHint(n) {
+    const show = n > 0 && this.isAgentPane;
+    this.unsavedHint.hidden = !show;
+    const text = show ? `${n} 个文件未保存，Agent 读到的是旧内容` : '';
+    if (this.unsavedHint.textContent !== text) this.unsavedHint.textContent = text;
+    this.unsavedHint.title = show ? text + '。在编辑器里保存成功后，这条提示会消失。' : '';
+  }
+  // Input from this view's keyboard, paste or mouse (user), or xterm's own
+  // replies, on to the terminal and any broadcast group.
+  userInput(d, user = true, source = this.inputSource || 'keyboard') {
+    // Typing claims this view's grid. The input queue waits for its parser
+    // fence and resize send before handing the key/paste to that same socket.
+    if (user) this.claimOnActivity();
+    this.sendInput(enc.encode(d), user);
+    // FT37-02 latency-hint.js times from here: a key held behind a ⌃V
+    // (InputHold) counts from when it actually goes out.
+    if (user && source === 'keyboard') bus.emit('terminal-typed', { pane: this, data: d });
+    this.fanOut(d, { user, source });
+    if (d.includes('\r')) { this.cwdSoon(); this.observeStartup(); }
+  }
+  // A dismissible note under the header (FT33-01). It floats over the
+  // terminal so the PTY keeps its size; one at a time. action: {label, run}.
+  showNote(text, action = null) {
+    this.note?.remove();
+    const close = () => { const had = this.note?.contains(document.activeElement); this.note?.remove(); this.note = null; if (had) this.focus(); };
+    this.note = h('div.pane-note', { role: 'status' }, h('span', text),
+      action ? h('button.btn.sm', { type: 'button', onclick: () => { close(); action.run(); } }, action.label) : null,
+      h('button.btn.sm', { type: 'button', onclick: close }, '知道了'));
+    this.el.append(this.note);
+  }
+  // The workspace summary also owns the sidebar row, including when this
+  // pane is restored outside the active workspace. Terminal metadata has no
+  // members; keep that absence explicit until the summary is available.
+  card() { return (this.agent && app.agentsByWs.bound(this.hostID).get(this.ws)?.find((a) => a.run === this.agent.run)) || this.agent; }
+  // Usage evidence: a managed card's native summary, or the native accounting
+  // bound to a manually started CLI. null means unknown, never zero.
+  usageOf() { return this.agent ? this.card()?.usage : this.info.unmanaged?.usage; }
+  logo() { return this.agent ? cliLogo(this.agent.profile) : icon('terminal'); }
+  // One xterm onData report on its way to the PTY. FT34-04: typing into an
+  // Agent handed to a fork waits for a confirm (handed.js), a key held behind
+  // a ⌃V (MAC-02 InputHold) included.
+  takeInput(d, user, source) {
+    if (user && this.agent && !isXtermMouseReport(d) && inputHold?.(this, d)) return;
+    this.userInput(d, user, source);
+  }
+  // MAC-02: in an Agent terminal inside the Mac shell, ⌃V first asks the
+  // shell whether the Mac clipboard holds an image (Claude Code's image paste
+  // key). Other terminals, other keys and other shells keep xterm's ⌃V.
+  onKey(e) {
+    if (!isControlV(e) || !this.isAgentPane || !canAskClipboardImage()) return false;
+    e.preventDefault();
+    this.inputHold.decide(clipboardImage());
+    return true;
+  }
+  // An image goes the ⌘V image way (/api/paste-image, its path typed); no
+  // image sends the ⌃V byte xterm would have sent.
+  settleControlV(answer) {
+    if (this.released) return;
+    const file = clipboardImageFile(answer?.png);
+    if (file) { this.pasteImage(file); return; }
+    if (answer?.tooLarge) { toast('图片超过 10 MiB，没有粘贴', 'warn'); return; }
+    if (!answer?.none) {
+      const message = answer?.denied ? '未能读取剪贴板图片，请在当前 Argo 窗口重新按 Ctrl-V，或用 ⌘V 粘贴'
+        : answer?.reason === 'timeout' ? '读取剪贴板图片超时，请重试，或用 ⌘V 粘贴'
+        : '读取剪贴板图片失败，请重新复制图片后粘贴，或用 ⌘V 粘贴';
+      toast(message, 'warn');
+    }
+    this.scrollToBottom();
+    this.takeInput('\x16', true, 'keyboard');
+  }
+  // MAC-01: a program's OSC 52 clipboard write (osc52Accepted says which
+  // terminal may write). Queries and clears are ignored.
+  onOsc52(data) {
+    const req = parseOsc52(data);
+    if (req.kind === 'ignore') return;
+    const tab = tabOf(this.ctx, this.key);
+    const accepted = osc52Accepted({
+      replaying: this.syncing,
+      visible: isFloating(this) ? floating.visible(this) : visiblePane(this.key),
+      focusedPane: isFloating(this) ? this.el.contains(document.activeElement) : !!tab && (tab.focus || leafKeys(tab.tree)[0]) === this.key,
+      windowActive: document.hasFocus() || nativeWindowKey === true,
+    });
+    if (!accepted) { count('terminal.osc52Dropped'); return; }
+    if (req.kind === 'tooLarge') { this.noteClipTooLarge(); return; }
+    count('terminal.osc52Write');
+    writeClipboardText(req.text);
+  }
+  // Said once per pane, at the top of the pane, without moving the terminal.
+  noteClipTooLarge() {
+    if (this.clipNoted) return;
+    this.clipNoted = true;
+    const note = h('div.pane-clip-note', { role: 'status' }, '要复制的内容超过 1 MiB，没有写入剪贴板');
+    this.el.append(note);
+    setTimeout(() => note.remove(), 6000);
+  }
+  sendInput(b, user = true) {
+    // Native keys, raw paste and processed text share this acceptance point.
+    // A queued user action supersedes replay restoration even without scrolling;
+    // replies, empty writes and input refused by sendNow's size limit do not.
+    if (user && b.length && b.length <= INPUT_MAX) this.readBack = false;
+    if (user && this.wheelFrame.pending) { this.wheelFrame.push(b); return; }
+    this.sendNow(b, user);
+  }
+  // Resolves to whether every piece was handed to the socket or written.
+  sendNow(b, user = true) {
+    bgNoteInput();
+    if (b.length > INPUT_MAX) { toast('粘贴内容超过 8 MiB，没有发送', 'warn'); return Promise.resolve(false); }
+    // The socket when it is open, else the HTTP fallback; in typing order
+    // across both (PS-1, inputbatch.js orderedInput).
+    // FT59-06: the pieces of one paste are one group in the queue.
+    const parts = splitInput(b);
+    // DA/DSR replies must be able to finish a replay while human input waits
+    // for its geometry. Reuse the same bounded transport queue for replies;
+    // keyboard/paste bytes retain their original FIFO.
+    const queue = this.inputQueue(!user);
+    return parts.length > 1 ? queue.pushAll(parts, user) : queue.push(b, user);
+  }
+  // One FIFO per pane for keys, linkage writes and submits (BG1-13).
+  // Protocol replies have their own transport FIFO: even a reply queued
+  // before a disconnect must not end up behind a later geometry wait.
+  inputQueue(reply = false) {
+    const key = reply ? 'replyOrder' : 'inputOrder';
+    if (this[key]) return this[key];
+    const hostID = this.hostID, id = this.id;
+    return this[key] = orderedInput((p, u) => {
+      if (this.hostID !== hostID || this.id !== id) return false;
+      if (u) { this.claimOnActivity(); if (!this.geometryInputReady()) return false; }
+      return !!this.sock?.open && this.sock.sendInput(p, u);
+    }, async (p, u, signal) => {
+      try {
+        if (u && !this.geometryInputReady()) {
+          const g = this.geometry;
+          while (await this.waitForGeometry(g, signal)) {
+            // A resize or reconnect can happen between waking the waiter and
+            // this continuation. Recheck under the original queue timeout.
+            if (signal.aborted || this.geometry !== g || this.released) return false;
+            this.claimOnActivity();
+            if (this.sock?.open && this.geometryInputReady()) return this.sock.sendInput(p, u);
+          }
+          return false;
+        }
+        await apiFor(hostID).terminalInput(id, new TextDecoder().decode(p), u, { signal });
+        lostInputToastAt = 0;
+        return true;
+      } catch { return false; }
+    }, INPUT_CHUNK, INPUT_HTTP_TIMEOUT_MS, {
+      // HTTP input is not idempotent: retrying could type twice. Say it was
+      // not sent (or, timed out, may not have arrived) instead of silently
+      // dropping or duplicating it.
+      onLost: ({ aborted }) => {
+        if (Date.now() - lostInputToastAt < 5000) return;
+        lostInputToastAt = Date.now();
+        toast(aborted ? '终端输入请求超时，刚才的输入可能没有送达；请检查后再输入' : '连接中断，刚才的输入没有发送；恢复后请重新输入', 'err');
+      },
+      // FT59-06: a split paste stops at the refused piece; say how much of it
+      // the terminal really got.
+      onCut: ({ sent, total, aborted }) => {
+        lostInputToastAt = Date.now();
+        const why = aborted ? '终端输入请求超时' : '连接中断';
+        toast(sent ? `${why}，粘贴只发出了前 ${fmtBytes(sent)} / 共 ${fmtBytes(total)}，其余没有发送` : `${why}，粘贴没有发送（共 ${fmtBytes(total)}）`, 'err');
+      },
+    });
+  }
+  // OR-8: a wheel notch in an alternate-screen program opens a frame; all
+  // input until the next animation frame (the wheel's arrows or mouse
+  // reports and any key typed meanwhile, in order) goes out as one message.
+  batchInput() { if (!this.wheelFrame.pending) this.wheelFrame.push(new Uint8Array(0)); }
+  // A DOM gesture that xterm will turn into input. Cleared after the task so
+  // the onData it caused sees it and a later keystroke does not.
+  markInputSource(source) {
+    this.inputSource = source;
+    queueMicrotask(() => { if (this.inputSource === source) this.inputSource = null; });
+  }
+  // xterm attaches its drag listeners to the document, so a mouse report of a
+  // drag arrives outside this pane's element. Track the gesture while a
+  // button is down to keep marking it as mouse input.
+  startPointerDrag(down) {
+    this.endPointerDrag();
+    this.pointerHeld = true;
+    const term = this.term, selection = term?._core?._selectionService;
+    const selecting = !!this.host.querySelector('.xterm-screen')?.contains(down.target) && selection && (!term._core.coreMouseService.areMouseEventsActive || selection.shouldForceSelection(down));
+    this.pointerSelecting = selecting;
+    const before = JSON.stringify(term?.getSelectionPosition());
+    let moved = false;
+    this.pointerMove = (ev) => {
+      const pane = ev.target.closest?.('.pane');
+      if (!(ev.buttons & 1) || selecting && pane && pane !== this.el) { this.endPointerDrag(); return; }
+      moved ||= Math.abs(ev.clientX - down.clientX) > 2 || Math.abs(ev.clientY - down.clientY) > 2;
+      this.markInputSource('mouse');
+    };
+    this.pointerUp = (ev) => {
+      if (ev.button !== 0) return;
+      this.markInputSource('mouse');
+      const inside = this.host.contains(ev.target);
+      const copy = inside && selecting && term.hasSelection() && (moved || down.detail > 1 || before !== JSON.stringify(term.getSelectionPosition()));
+      this.endPointerDrag(!inside);
+      // Still in the release's trusted gesture: WebKit requires this for clipboard writes.
+      if (copy && app.settings.termCopyOnSelect) this.copyOnSelect();
+    };
+    document.addEventListener('mousemove', this.pointerMove, true);
+    document.addEventListener('mouseup', this.pointerUp, true);
+    if (selecting) {
+      this.pointerCancel = () => this.endPointerDrag();
+      this.pointerFocus = (ev) => { if (!this.el.contains(ev.target)) this.endPointerDrag(); };
+      this.pointerDown = (ev) => { if (!this.host.contains(ev.target)) this.endPointerDrag(); };
+      document.addEventListener('mousedown', this.pointerDown, true);
+      document.addEventListener('focusin', this.pointerFocus, true);
+      document.addEventListener('pointercancel', this.pointerCancel, true);
+      window.addEventListener('blur', this.pointerCancel);
+    }
+  }
+  endPointerDrag(cancelSelection = true) {
+    // The pinned xterm has no public cancel-drag API. Detach its document listeners
+    // and autoscroll timer without clearing the user's existing selection.
+    if (this.pointerSelecting && cancelSelection) this.term?._core?._selectionService?._removeMouseDownListeners();
+    this.pointerHeld = false;
+    this.pointerSelecting = false;
+    if (this.pointerMove) document.removeEventListener('mousemove', this.pointerMove, true);
+    if (this.pointerUp) document.removeEventListener('mouseup', this.pointerUp, true);
+    if (this.pointerDown) document.removeEventListener('mousedown', this.pointerDown, true);
+    if (this.pointerFocus) document.removeEventListener('focusin', this.pointerFocus, true);
+    if (this.pointerCancel) {
+      document.removeEventListener('pointercancel', this.pointerCancel, true);
+      window.removeEventListener('blur', this.pointerCancel);
+    }
+    this.pointerMove = null;
+    this.pointerUp = null;
+    this.pointerDown = null;
+    this.pointerFocus = null;
+    this.pointerCancel = null;
+  }
+  // The tab and the panes that get a copy of this pane's input; none for an
+  // Agent pane or a tab without broadcast.
+  broadcastTargets() {
+    if (isFloating(this)) return { tab: null, targets: [] };
+    if (this.isAgentPane) return { tab: null, targets: [] }; // typing into an agent pane is local
+    const tab = tabOf(this.ctx, this.key);
+    if (!tab || !broadcasts.has(tab.id)) return { tab: null, targets: [] };
+    return { tab, targets: selectBroadcastTargets(allTabInfos(tab), this.key).map((d) => panes.get(d.key)).filter(Boolean) };
+  }
+  // Copy keyboard/paste input to the tab's other plain shells (v1.37). The
+  // source pane has already sent its own copy; this only fans out.
+  fanOut(text, { user = true, source = 'keyboard' } = {}) {
+    if (!user) return;
+    const { tab, targets } = this.broadcastTargets();
+    if (!targets.length) return;
+    const kind = classifyInput(text, { user, source });
+    if (!broadcastable(kind)) return;
+    // `to`: a held Enter/paste goes out later, only to these (guardBroadcastEnter).
+    const deliver = (sends, to = null) => {
+      for (const [t, payload, bytes] of sends) {
+        if (to && !to.includes(t)) continue;
+        t.sendInput(bytes, true);
+        t.afterBroadcastInput(payload);
+      }
+    };
+    const sends = [];
+    let count = 0;
+    if (kind === 'paste') {
+      for (const t of targets) {
+        const payload = pasteForTarget(text, t);
+        if (!payload.length) continue;
+        const bytes = enc.encode(payload);
+        if (bytes.length > INPUT_MAX) continue; // the source already reported the refusal
+        sends.push([t, payload, bytes]);
+      }
+      count = sends.filter(([, payload]) => pasteRunsLines(payload)).length;
+    } else {
+      const bytes = enc.encode(text);
+      if (bytes.length > INPUT_MAX) return; // the source already reported the refusal
+      for (const t of targets) sends.push([t, text, bytes]);
+      if (text.includes('\r')) { count = sends.length; noteBusyEnter(tab, targets); }
+    }
+    if (count && guardBroadcastEnter(tab, this, sends, count, deliver)) return;
+    deliver(sends);
+  }
+  afterBroadcastInput(text) {
+    if (!/[\r\n]/.test(text)) return;
+    this.cwdSoon();
+    this.observeStartup();
+  }
+  connect() {
+    if (this.sock) return; // already connected (or waiting to reconnect); never two streams for one pane
+    // N8: a terminal this page just created comes with its first socket open.
+    const adopt = this.handoff;
+    this.handoff = null;
+    this.sock = new LiveSocket(() => terminalIoPath(this.id, this.flow?.since()), {
+      client: clientFor(this.hostID),
+      core: true,
+      adopt,
+      onOpen: () => {
+        this.viewerLaunch = null;
+        this.syncing = true;
+        this.showBanner(null);
+        this.flow?.open();
+        this.update();
+      },
+      onBinary: (b) => { const st = termStat(this.id, this.hostID); st.msgs++; st.bytes += b.byteLength; bgNoteOutput(this); if (!this.syncing && b.byteLength) floating?.noteOutput(this); this.flow?.data(b); },
+      onText: (m) => {
+        termStat(this.id, this.hostID).msgs++;
+        if (m.type === 'snapshot') {
+          this.viewerLaunch = m.viewer ? { proof: m.viewer, socket: this.sock, generation: this.sock.generation, sent: false } : null;
+          this.syncing = true;
+          if (!this.flow?.snapshot(m)) {
+            this.showBanner('终端服务不支持尺寸回放，请使用配套版本的 Argo / ptyd 后重新连接。');
+            this.sock.close();
+            return;
+          }
+          this.blocks.onSnapshot(m); // flow first: it may reset the view and blocks
+          this.updateSshDrop();
+          if (this.el?.offsetParent) editorBootGate.open(); // a visible terminal has its first screen
+        }
+        else if (m.type === 'viewer-request') { this.viewerLaunch = { proof: m.viewer, socket: this.sock, generation: this.sock.generation, sent: false }; this.sendViewerReady(); }
+        else if (m.type === 'viewer-started') { this.viewerLaunch = null; this.info.awaitingViewer = false; this.showBanner(null); }
+        else if (m.type === 'resize') this.resizeScreen(m.cols, m.rows);
+        else if (m.type === 'output-end') {
+          if (this.flow?.outputEndSupported) this.flow.end(m.end);
+        }
+        else if (m.type === 'output-error') this.flow?.fail(m.reason || 'invalid-boundary');
+        else if (m.type === 'gap') { // a fresh snapshot follows on the same stream (FT60-03: said once replayed)
+          this.resync = { dropped: (this.resync?.dropped || 0) + (Number(m.dropped) || 0) };
+          this.flow?.gap();
+        }
+        else if (m.type === 'block' && m.block) { this.blocks.onBlock(m.block); this.updateSshDrop(); } // v1.22 command blocks
+        else if (m.type === 'title' && typeof m.title === 'string') noteTitle(this, m.title);
+        else if (m.type === 'exit') {
+          const hadManual = unmanagedSignature(this.info.unmanaged) !== '';
+          this.info.alive = false; this.info.exitCode = m.code;
+          this.syncing = false;
+          this.searchAddon?.clearDecorations();
+          // Keep the last proof of a manual CLI for the reopen record: an
+          // exited unmanaged Agent can still be resumed by its native session.
+          this.info.unmanagedExited = this.info.unmanaged || this.info.unmanagedExited;
+          this.info.unmanaged = undefined;
+          this.update(); renderTabs();
+          reconcileBroadcast(tabOf(this.ctx, this.key));
+          // A manual CLI's terminal has no server-side agent event; the count
+          // must drop now, not at the next unrelated render.
+          if (hadManual) bus.emit('terminals-changed');
+          bus.emit('terminal-ended');
+        }
+      },
+      onState: (s, info = {}) => {
+        // A stream that failed or stopped no longer holds a background slot.
+        if (s !== 'connecting' && s !== 'open') bgPump();
+        // OR-11: a lost link is never shown as 「已退出」. The terminal keeps
+        // its server-side process; only an explicit exit/close ends it. The
+        // link notice is a header marker now, so it never covers output.
+        if (s === 'retry' || s === 'exhausted' || s === 'waiting-host') this.flow?.closed();
+        if (s === 'retry' || s === 'exhausted' || s === 'waiting-host' || s === 'connecting') this.linkInfo = info;
+        else this.linkInfo = {};
+        if (s === 'gone') { this.info.alive = false; this.linkInfo = {}; this.refreshLinkNotice(); this.showBanner('终端已不存在', true); bus.emit('terminal-ended'); return; }
+        this.refreshLinkNotice();
+      },
+    });
+  }
+  // Writes into xterm's queue: bytes (cb after they are parsed), or a
+  // command-block mark (cmdblocks.js), a function that runs after the bytes
+  // written before it. Flow control is TermFlow's (acks), not done here.
+  //
+  // perf_storm: the call only queues. termbatch.js hands the queue to xterm
+  // once per frame for a pane that is not on screen, and in the next task for
+  // the pane the user is looking at (its echo must not wait for a frame).
+  write(x, cb) {
+    if (!this.term) return;
+    this.writeVersion = (this.writeVersion || 0) + 1;
+    termBatch.push(this, x, cb);
+  }
+  writeStream(b, cb) {
+    if (!this.term) return;
+    const st = termStat(this.id, this.hostID);
+    st.writes++; st.writeBytes += b.length;
+    this.term.write(b, cb);
+  }
+  writeOp(fn, cb) {
+    if (!this.term) return;
+    this.term.write('', () => { fn(); cb?.(); });
+  }
+  isOnScreen() { return !this.released && !this.chat?.active && (isFloating(this) ? floating.visible(this) : visiblePane(this.key)); }
+  // The pane was revealed: its queued output is part of the screen the user
+  // is switching to, so write it before anything the reveal enqueues next.
+  flushOutbox() { termBatch.flushOwner(this); }
+  // Resize in the parser queue between bytes from the old/new PTY sizes.
+  // A replayed resize changes only xterm; it must never resize the PTY back.
+  resizeScreen(cols, rows) {
+    // A resumed connection keeps the queued bytes, including bytes on either
+    // side of this resize. Only a screen reset may invalidate their geometry.
+    const flow = this.flow, screenEpoch = flow.screenEpoch, term = this.term;
+    const g = this.inputGeometry(), remote = {};
+    g.remote = remote;
+    this.write(() => {
+      if (this.flow !== flow || flow.screenEpoch !== screenEpoch) return;
+      if (g.remote === remote) g.remote = null;
+      this.remoteResize = true;
+      try { term.resize(cols, rows); } finally { this.remoteResize = false; }
+      g.known = { cols, rows };
+      if (g.waiter) { this.claimOnActivity(); g.waiter?.check(); }
+    });
+  }
+  outputFailureMessage(reason = this.flow?.outputFailure) {
+    const message = {
+      'history-unavailable': '终端历史没有安全回放起点，无法恢复画面。',
+      'read-failed': '终端输出读取失败，历史尺寸适配已暂停。',
+      'aborted': '终端输出读取已中断，历史尺寸适配已暂停。',
+    };
+    return reason ? (message[reason] || '终端输出完成边界无效，历史尺寸适配已暂停。') : null;
+  }
+  showBanner(text, exit = false) {
+    // Process metadata refreshes and connection notices cannot erase an
+    // unresolved output failure. Only fresh replay clears its screen state.
+    text = this.outputFailureMessage() || text;
+    // An old ptyd cannot hand an exited Agent back to a shell in place. Keep
+    // that Agent's history and offer an ordinary terminal beside it instead.
+    // An update() repainting the same banner
+    // keeps its buttons (and the keyboard focus on them).
+    const actions = exit && !this.agent;
+    const agentShell = exit && canOpenExitedAgentShell(this);
+    const sig = text ? `${text}\u0000${actions}\u0000${agentShell}` : '';
+    if (sig && sig === this.bannerSig && !this.banner.hidden) return;
+    this.bannerSig = sig;
+    this.banner.hidden = !text;
+    this.banner.textContent = text || '';
+    this.banner.title = '';
+    this.banner.classList.remove('setup');
+    this.banner.classList.toggle('exit', exit);
+    if (actions || agentShell) {
+      this.banner.setAttribute('role', 'group');
+      this.banner.setAttribute('aria-label', `${text}；${agentShell ? '按 Enter 打开同目录终端，原 Agent 记录保留' : '按 Enter 在此重新打开'}`);
+      this.banner.tabIndex = 0;
+      this.banner.append(
+        agentShell
+          ? h('button.btn.sm.pane-agent-shell', { type: 'button', title: '新标签打开同目录的普通 shell，保留这个 Agent 的标签、输出和记录', onclick: () => openExitedAgentShell(this) }, '打开同目录终端')
+          : h('button.btn.sm.pane-reopen', { type: 'button', title: '在这个窗格、退出时的目录里新开一个终端，旧输出留在上方', onclick: () => reopenHere(this) }, '在此重新打开'),
+        h('button.btn.sm', { type: 'button', onclick: () => closePane(this.key) }, '关闭'));
+    } else {
+      this.banner.setAttribute('role', 'status');
+      this.banner.removeAttribute('aria-label');
+      this.banner.removeAttribute('tabindex');
+    }
+  }
+  // FT110-02: the ended shell's last output, read-only above the new one,
+  // until the user closes it (not kept across a reload).
+  showPrev({ text, cut }, code) {
+    this.prevEl?.remove();
+    this.prevEl = null;
+    if (!text) return;
+    const close = h('button.icon-btn', { type: 'button', 'aria-label': '关闭上次输出', title: '关闭上次输出',
+      onclick: () => { this.prevEl?.remove(); this.prevEl = null; this.refit(); this.focus(); } }, icon('x'));
+    const pre = h('pre', { tabindex: '0' }, text);
+    this.prevEl = h('section.pane-prev', { 'aria-label': '上次输出' },
+      h('div.pane-prev-head', h('span', `上次输出${code !== null && code !== undefined ? `（进程已退出，代码 ${code}）` : ''}${cut ? ` · 只保留最后 ${PREV_LINES} 行` : ''}`), close),
+      pre);
+    this.el.insertBefore(this.prevEl, this.host);
+    pre.scrollTop = pre.scrollHeight;
+    this.refit();
+  }
+  // The header marker replaces the floating unknown banner. Transient link
+  // loss waits LINK_NOTICE_DELAY_MS so a one-second jitter does not flash;
+  // exhausted (the user must act) is immediate.
+  refreshLinkNotice() {
+    const notice = linkNotice({
+      socket: this.sock?.state || 'idle',
+      everOpened: !!this.sock?.everOpened,
+      info: this.linkInfo,
+      unknown: linkUnknown(this.hostID),
+      exhausted: linkExhausted(this.hostID),
+      nativeMessage: linkDetail(this.hostID).message || '',
+    });
+    const gate = this.linkGate.update(notice);
+    clearTimeout(this.linkTimer); this.linkTimer = 0;
+    if (gate.show) { this.renderLinkNotice(notice); return; }
+    if (gate.dueAt) {
+      this.linkTimer = setTimeout(() => { this.linkTimer = 0; this.refreshLinkNotice(); }, Math.max(0, gate.dueAt - Date.now()));
+      // An already-visible marker keeps speaking while the outage continues.
+      if (this.linkCurrent && this.linkCurrent.kind !== 'resync') this.renderLinkNotice(notice);
+      else this.renderLinkNotice(this.resyncNote);
+      return;
+    }
+    this.renderLinkNotice(this.resyncNote);
+  }
+  // FT60-03: 「已重新同步」 where the link marker goes, for 10 s, and once in
+  // the pane's live region.
+  showResync(dropped) {
+    const notice = resyncNotice(dropped);
+    this.resyncNote = notice;
+    clearTimeout(this.resyncTimer);
+    this.resyncTimer = setTimeout(() => { this.resyncTimer = 0; this.resyncNote = null; this.refreshLinkNotice(); }, RESYNC_NOTICE_MS);
+    this.refreshLinkNotice();
+    this.blocks.live.textContent = notice.title;
+  }
+  renderLinkNotice(notice) {
+    const was = this.linkCurrent;
+    this.linkCurrent = notice;
+    // A header-less pane (a lone plain shell, an information-free split) has
+    // its marker carried by the tab instead (renderTabs).
+    if (was?.kind !== notice?.kind || was?.short !== notice?.short || was?.title !== notice?.title) renderTabs();
+    if (!notice) {
+      this.linkChip.hidden = true;
+      this.linkChip.textContent = '';
+      this.linkChip.title = '';
+      this.linkChip.removeAttribute('aria-label');
+      this.linkChip.classList.remove('clickable');
+      delete this.linkChip.dataset.kind;
+      this.linkChip.setAttribute('role', 'status');
+      this.linkChip.tabIndex = -1;
+      return;
+    }
+    this.linkChip.hidden = false;
+    this.linkChip.textContent = notice.short;
+    this.linkChip.dataset.kind = notice.kind; // colour only: unknown/waiting-host grey, retry warn, exhausted red
+    this.linkChip.title = notice.title;
+    this.linkChip.setAttribute('aria-label', notice.title);
+    const clickable = notice.kind === 'exhausted';
+    this.linkChip.classList.toggle('clickable', clickable);
+    this.linkChip.setAttribute('role', clickable ? 'button' : 'status');
+    this.linkChip.tabIndex = clickable ? 0 : -1;
+  }
+  // working|waiting|error|done|interrupted|idle for agents, 'unknown' while the
+  // link to the dev machine is unknown, 'exited', or null for a live shell
+  status() {
+    if (linkUnknown(this.hostID)) return 'unknown';
+    if (!this.info.alive) return 'exited';
+    if (this.agent) return uiStatus(this.card());
+    // v1.21: a hand-started CLI has a generic terminal state; a plain shell
+    // has none (null) and never shows a status dot.
+    return this.info.unmanaged?.engine ? (this.info.unmanaged.state || 'unknown') : null;
+  }
+  attention() { return this.agent && this.info.alive ? attention(this.card()) : -1; }
+  // FT66-01: what this pane's keyboard reaches when it is another machine.
+  remote() { return !this.agent && this.info.alive ? remoteMark(this.info.remote) : null; }
+  unread() { return this.agent ? isUnread(this.card()) : !!this.cmdNews || this.info.unmanaged?.unread === true; }
+  markSeen() { if (this.unread()) markSeen(this); }
+  label() {
+    const a = this.agent && this.card();
+    // A managed Agent is named by the Agent (rename goes to /api/agents), so
+    // its launch-time terminal title is never a second name. The server always
+    // projects a non-empty title (manual or automatic).
+    if (this.agent) return a?.title || this.info.title || basename(this.info.cwd);
+    // A plain terminal (including a manually started CLI) uses the same title
+    // as the sidebar: a user rename (`pinned`) first, then the native session
+    // title, then the terminal title. One Agent never shows two names.
+    if (this.info.unmanaged?.engine) return unmanagedTitle(this.info);
+    if (this.info.pinned && this.info.title) return this.info.title;
+    return this.info.unmanaged?.title || this.info.title || basename(this.info.cwd);
+  }
+  update() {
+    this.chat?.update();
+    const st = this.status();
+    // A manual CLI in a plain terminal is named by its engine, like a managed
+    // Agent is named by its profile; otherwise the header names the shell.
+    const um = !this.agent && this.info.alive && this.info.unmanaged;
+    const background = st === 'done' && this.card()?.backgroundCommands > 0;
+    const indicator = background ? 'background' : st;
+    this.st.className = 'st sm ' + (indicator ? stClass(indicator) : '');
+    this.st.hidden = !st;
+    patchChildren(this.st, stIcon(indicator).map((node) => stamp(node)));
+    this.setUnsavedHint(unsavedFiles.get(this.ws) || 0); // a shell can become an Agent pane
+    patchChildren(this.logoEl, [stamp(um ? cliLogo(um.name || um.engine, um.engine) : this.logo())]);
+    // herdr: the pane header names the program (agent CLI or shell); the tab carries the title
+    setText(this.nameEl, this.agent ? cliLabel(this.agent.profile) : um ? cliLabel(um.name || um.engine) : basename(this.info.command?.[0] || 'shell'));
+    this.nameEl.title = [this.label(), ...terminalCreatorLines(this.info)].join('\n');
+    const chip = this.agent && st !== 'unknown' ? paneStateChip(this.card(), this.info.alive) : null;
+    this.stateChip.hidden = !chip;
+    this.stateChip.dataset.kind = chip?.kind || '';
+    setText(this.stateChip, chip?.text || '');
+    this.stateChip.title = chip ? `${chip.title}\n点击查看会话信息` : '';
+    this.stateChip.setAttribute('aria-label', chip ? `${chip.title}，查看会话信息` : '查看 Agent 状态详情');
+    // A plain shell alone in its tab needs no header (the tab names it); agents and
+    // manual CLIs keep theirs for usage, review and session actions.
+    this.el.classList.toggle('pane-rich', !!this.agent || !!um);
+    // v1.10: an agent CLI typed by hand in a plain terminal (loomd: terminal.unmanaged)
+    const handed = !um && this.card()?.handedTo;
+    this.tagEl.hidden = !um && !background && !handed;
+    this.tagEl.classList.toggle('background-state', !!background);
+    this.tagEl.classList.toggle('handed-state', !!handed);
+    if (handed) {
+      setText(this.tagEl, `${handedText(handed)} · 发消息前会先确认`);
+      this.tagEl.title = `${handedText(handed)}，再给它发消息前会先确认`;
+    }
+    if (background) {
+      setText(this.tagEl, `后台 ${this.card().backgroundCommands}`);
+      this.tagEl.title = stateLabel(this.card()) + '：点开看是哪些命令、跑了多久、最近输出';
+    }
+    // FT120-01: the tag opens the list while it shows background commands.
+    if (um) {
+      setText(this.tagEl, um.stateText ? `未托管 · ${um.stateText}` : '未托管 Agent');
+      const native = um.title || (um.session?.id ? `会话 ${um.session.id.slice(0, 8)}` : '');
+      const detail = um.session
+        ? `已绑定原生${native ? '会话：' + native : '会话'}，${um.usage ? '用量可读' : '用量未知'}`
+        : '原生会话与用量未知';
+      const source = um.session && um.state ? '原生记录与终端信号' : '终端信号';
+      const ask = askText(um.ask);
+      this.tagEl.title = `${cliLabel(um.name || um.engine)} 手动启动。${detail}${um.stateText ? `。状态：${um.stateText}（${source}）` : ''}。${ask ? '\n' + ask : ''}`;
+      this.tagEl.setAttribute('role', 'button');
+      this.tagEl.tabIndex = 0;
+      this.tagEl.setAttribute('aria-haspopup', 'menu');
+      this.tagEl.title += '\n点击可转为托管';
+      const name = cliLabel(um.name || um.engine);
+      if (takeoverWhenIdle(this.takeoverArmed, um)) {
+        this.takeoverArmed = false;
+        this.takeoverToast = toast(`${name} 停下了，可以转为托管`, '', { action: { label: '转为托管', run: () => takeOver(this) } });
+      } else if (!this.chat?.active && takeoverHint(um, takeoverHinted, app.settings.takeoverHint !== false)) {
+        this.takeoverToast = toast(`${name} 是在终端里手动启动的，可以交给 Argo 托管（续接同一个会话）`, '', { action: { label: '转为托管', run: () => takeOver(this) } });
+      }
+    } else {
+      if (background) { this.tagEl.setAttribute('role', 'button'); this.tagEl.tabIndex = 0; }
+      else { this.tagEl.removeAttribute('role'); this.tagEl.removeAttribute('tabindex'); }
+      this.tagEl.removeAttribute('aria-haspopup');
+      this.takeoverArmed = false;
+      this.takeoverToast?.remove();
+    }
+    const rm = this.remote();
+    this.remoteEl.hidden = !rm;
+    setText(this.remoteEl, rm?.short || '');
+    this.remoteEl.title = rm?.title || '';
+    const dir = this.info.cwdNow || this.info.cwd;
+    setText(this.dirEl, shortPath(dir));
+    this.dirEl.title = dir;
+    this.updateGitOp();
+    this.updateAgentInfo();
+    const view = this.el.closest('.term-tabview');
+    if (view?._tab) dedupeHeads(view._tab);
+    this.el.setAttribute('aria-label', `${this.agent ? cliLabel(this.agent.profile) + ' Agent' : um ? cliLabel(um.name || um.engine) + '（未托管 Agent）' : '终端'}：${this.label()}，${shortPath(dir)}${this.permEl.hidden ? '' : '，权限' + this.permEl.textContent}${st === 'unknown' ? '，状态未知' : ''}`);
+    this.refreshLinkNotice();
+    this.updateSshDrop();
+    // While the native link is unknown the header marker carries the outage;
+    // do not turn a stale terminal record into 「已退出」 or replace a setup hint.
+    if (linkUnknown(this.hostID)) return;
+    if (!this.info.alive) this.showBanner(`进程已退出${this.info.exitCode !== null && this.info.exitCode !== undefined ? `（代码 ${this.info.exitCode}）` : ''}`, true);
+    else if (this.setupText) { this.showBanner(this.setupText); this.banner.title = this.setupTitle; this.banner.classList.add('setup'); }
+    else if (this.banner.classList.contains('setup')) {
+      // Do not erase a setup hint on an unrelated re-render while the terminal
+      // socket is still retrying or has stopped after 3/3.
+      const down = this.sock && ['retry', 'exhausted', 'waiting-host', 'connecting'].includes(this.sock.state);
+      if (!down) this.showBanner(null);
+    }
+  }
+  // The operation badge of the repository holding this pane's directory.
+  // Rebuilt only when its text changes; true when it did.
+  updateGitOp() {
+    const ctx = contextOf(app.ws, this.info.cwdNow || this.info.cwd || '');
+    const root = ctx ? ctx.slice('root:'.length) : '';
+    const op = root ? app.git.get(root)?.op : null;
+    const key = op ? root + '\0' + opText(op) : '';
+    if (key === this.gitOpKey) return false;
+    this.gitOpKey = key;
+    this.gitOpEl.replaceChildren(...(op ? [gitOpBadge([root], { run: this.agent?.run || (this.isAgentPane ? targetKey({ terminal: this.id }) : null) })] : []));
+    this.gitOpEl.hidden = !op;
+    return true;
+  }
+  // Pane-head usage and explicit session entries (T10). The usage entry
+  // appears only after the first report; a manually started CLI also needs a
+  // native session that proves its accounting.
+  updateAgentInfo() {
+    const a = this.card();
+    const on = !!this.agent;
+    // FT4-04: 「需确认」/「只读」 for a launch without full permission.
+    const perm = on ? permissionMark(a) : null;
+    this.permEl.hidden = !perm;
+    setText(this.permEl, perm?.text || '');
+    this.permEl.title = perm?.title || '';
+    this.permEl.dataset.level = perm?.level || '';
+    const usage = this.usageOf();
+    // Before the first usage report the header showed 「上下文 — · 压缩 —」,
+    // which reads like a read failure. Show the entry only once there is data;
+    // fields that are still unknown are omitted, not dashed (OR-020).
+    const head = usageHead(usage);
+    const showUsage = !!usage && head.known;
+    const model = usageMetrics(usage).model;
+    this.modelEl.hidden = !model;
+    setText(this.modelEl, model || '');
+    this.modelEl.title = model ? `模型：${model}（原生会话当前模型）` : '';
+    this.usageEl.hidden = !showUsage;
+    const chip = showUsage && on ? cacheChip(a) : null;
+    this.cacheEl.hidden = !chip;
+    if (chip) {
+      setText(this.cacheEl, chip.text);
+      this.cacheEl.title = chip.title;
+      this.cacheEl.classList.toggle('warn', chip.warn);
+      this.cacheEl.classList.toggle('cold', chip.cold);
+    }
+    this.changeBtn.hidden = !on || !hasCap(CAP.editor);
+    this.renderCheck(on ? a?.lastCheck : null);
+    this.moreBtn.hidden = !on && !(this.info.alive && this.info.unmanaged?.engine);
+    // Team navigation is available before the first usage report. Only the
+    // owning managed Agent's explicit leadership or members creates the entry.
+    const members = Array.isArray(a?.members) ? a.members : [];
+    this.membersBtn.hidden = !on || (a?.leader !== true && members.length === 0);
+    if (!this.membersBtn.hidden) {
+      patchChildren(this.membersBtn, [stamp(icon('agents')), stamp(h('span', '团队'))]);
+      this.membersBtn.title = '打开团队';
+      this.membersBtn.setAttribute('aria-label', '打开团队');
+    }
+    interruptChip(this.stopChip, this.agent?.run);
+    if (!showUsage) {
+      if (usagePop && usagePane === this) closeUsagePopover();
+      return;
+    }
+    setText(this.usageFull, head.text);
+    setText(this.usageMini, head.percent === null ? '用量' : `${head.percent}%`);
+    paintCtxMeter(this.usageMeter, head.percent, head.level);
+    const detail = usageTooltip(usage);
+    this.usageEl.title = detail;
+    this.usageEl.setAttribute('aria-label', '用量详情：' + (chip ? chip.text + '；' : '') + detail.replace(/\n/g, '；'));
+    this.usageEl.classList.toggle('warn', head.warn);
+    if (!on) {
+      if (usagePop && usagePane === this) fillUsagePopover(this);
+      return;
+    }
+    if (usagePop && usagePane === this) fillUsagePopover(this);
+  }
+  renderCheck(last, now = Date.now()) {
+    const chip = checkChip(last, now);
+    this.checkLast = chip ? last : null;
+    this.checkEl.hidden = !chip;
+    if (chip) checkPanes.add(this); else checkPanes.delete(this);
+    if (!chip) return;
+    if (this.checkEl.textContent !== chip.text) this.checkEl.textContent = chip.text;
+    this.checkEl.title = chip.title;
+    this.checkEl.setAttribute('aria-label', chip.title.replace(/\n/g, '；'));
+    this.checkEl.dataset.tone = chip.tone;
+    tickCheckChips();
+  }
+  // Scroll to the command's own line (Claude `● Bash(…)`, Codex `• Ran …`)
+  // in the normal buffer, never a guessed row.
+  jumpToCheck() {
+    const last = this.checkLast;
+    const buf = this.term?.buffer?.active;
+    if (!last || !buf) return;
+    if (buf.type !== 'normal') { toast('终端当前是全屏界面，无法定位这条命令', 'warn'); return; }
+    const row = locateCommandRow(logicalLines(buf), last.command);
+    if (row === null || !this.rail?.jumpTo(row)) toast('这条命令已不在终端的回滚记录中', 'warn');
+  }
+  // Released panes still receive CLI state through the sidebar's shared read.
+  cancelCwdObservation() {
+    this.refreshing?.abort();
+    this.refreshing = null; // release/dispose invalidates the in-flight owner
+    this.cwdSoon?.cancel();
+    for (const timer of this.probes || []) clearTimeout(timer);
+    this.probes = [];
+  }
+  // A submitted command can spend seconds in a wrapper before exec'ing the
+  // real CLI (the old 600 ms check missed it). Observe this terminal a bounded
+  // number of times after Enter; idle shells are never scanned on a timer.
+  observeStartup() {
+    if (this.released || this.agent) return; // managed Agent state is pushed by loomd
+    for (const timer of this.probes) clearTimeout(timer);
+    this.probes = [];
+    for (const ms of [1600, 4000, 8000]) {
+      this.probes.push(setTimeout(() => {
+        if (isFloating(this) || panes.get(this.key) === this) this.refreshCwd();
+      }, ms));
+    }
+  }
+  async refreshCwd() {
+    if (this.released || this.refreshing) return;
+    // A slow response may arrive after a workspace switch or after the pane was
+    // closed. Capture the scope before awaiting and never let that stale result
+    // touch the new workspace's terminal map or emit a current-scope event.
+    const ws = this.info.ws;
+    const key = this.key;
+    const hostID = this.hostID;
+    if (!isFloating(this) && (!hostFocused(hostID) || app.wsId !== ws || panes.get(key) !== this)) return;
+    const owner = this.refreshing = new AbortController();
+    try {
+      const t = await apiFor(hostID).terminal(this.id, { signal: owner.signal });
+      if (this.refreshing !== owner || this.released || (!isFloating(this) && (!hostFocused(hostID) || app.wsId !== ws || panes.get(key) !== this)) || t.ws !== ws) return;
+      this.observeTerminal(t);
+    } catch { /* gone */ }
+    finally { if (this.refreshing === owner) this.refreshing = null; }
+  }
+  // The sidebar's all-workspace read also observes CLIs started by an
+  // external writer or a wrapper that outlasted the startup probes. Reuse
+  // that read for panes and delivery targets rather than keeping two views.
+  observeTerminal(t, after = null) {
+    const current = hostFocused(this.hostID) && app.wsId === this.info.ws && panes.get(this.key) === this;
+    if ((!current && !isFloating(this)) || t.ws !== this.info.ws || t.id !== this.id) return;
+    // A complete observation supersedes the pending single-terminal read.
+    // Keep its owner check effective even if the transport finishes after abort.
+    this.refreshing?.abort();
+    this.refreshing = null;
+    const before = unmanagedSignature(this.info.unmanaged);
+    const beforeState = this.info.unmanaged?.state || '';
+    const wasAlive = this.info.alive;
+    const wasAgent = !!this.info.agent;
+    const beforeLabel = wasAgent ? null : this.label();
+    const beforeRemote = remoteSignature(this.info.remote);
+    const creatorSignature = (c) => JSON.stringify(c ? [c.execution, c.name, c.state, c.outcome, c.error] : null);
+    const beforeCreator = creatorSignature(this.info.creator);
+    Object.assign(this.info, t);
+
+    // Ordinary terminal snapshots omit a false pin after clearing a manual
+    // name. Replace that fact together with the current CLI observation.
+    if (!t.agent) this.info.pinned = t.pinned === true;
+    this.info.agent = t.agent;
+    this.info.unmanaged = t.unmanaged;
+    this.info.remote = t.remote;
+    this.info.remoteEnded = t.remoteEnded;
+    if (current) app.terms.set(this.id, this.info);
+    // A complete list installs every pane's identity before any observation
+    // renders or reconciles the group. Single-terminal observations run now.
+    const observed = () => {
+      if (wasAgent && !t.agent) {
+        this.inputHold.drop();
+        this.rail?.dispose();
+        this.rail = null;
+      }
+      this.applySetupSummary();
+      this.update();
+      if (isFloating(this)) floating.paint();
+      const nextState = t.unmanaged?.state || '';
+      if (nextState && nextState !== beforeState) this.notifyGenericState(t.unmanaged);
+      if (!current) return;
+      const manualLabelChanged = !t.agent && this.label() !== beforeLabel;
+      // Counts and the sidebar only need identity/liveness changes; usage grows
+      // without moving any Agent count. The tab label follows the native title
+      // (or the pinned user title), so it is re-rendered here too.
+      if (unmanagedSignature(t.unmanaged) === before && t.alive === wasAlive && wasAgent === !!t.agent && !manualLabelChanged) {
+        if (remoteSignature(t.remote) !== beforeRemote || creatorSignature(t.creator) !== beforeCreator) renderTabs(); // the tab's 「→ host」 and creator tooltip
+      } else {
+        renderTabs();
+        const tab = tabOf(this.ctx, this.key);
+        applyBroadcast(tab);
+        reconcileBroadcast(tab);
+        bus.emit('terminals-changed');
+      }
+    };
+    if (after) after.push(observed); else observed();
+  }
+  // FT66-02: offer 「重新连接」 for a dropped ssh session. Re-rendered only
+  // when the offer changes, so block and refresh traffic never flickers it.
+  blockList() { return [...this.blocks.recs.values()].map((r) => r.b); }
+  sshOpts() { return { retriedAfter: this.sshRetriedAfter, dismissed: this.sshDismissed }; }
+  updateSshDrop() {
+    const d = this.agent ? null : sshDrop(this.info, this.blockList(), this.sshOpts());
+    if ((d?.key || '') === (this.sshShown?.key || '')) return;
+    this.sshShown = d;
+    this.sshEl.hidden = !d;
+    if (!d) this.sshEl.replaceChildren();
+    else {
+      const t = dropText(d);
+      this.sshEl.title = t.title;
+      this.sshEl.setAttribute('aria-label', t.text);
+      this.sshEl.replaceChildren(icon('warn'), h('span.ssh-drop-text', t.text),
+        h('button.btn.sm', { type: 'button', onclick: () => this.reconnectSsh() }, '重新连接'),
+        h('button.icon-btn', { type: 'button', title: '不再提示', 'aria-label': '关闭 ssh 断开提示', onclick: () => { this.sshDismissed = d.key; this.updateSshDrop(); } }, icon('x')));
+    }
+    bus.emit('ssh-drops');
+  }
+  // Re-read the terminal, type the line only if the drop shown is still the
+  // state (stillDropped), and keep the offer when the write failed.
+  // expect: the offer the user confirmed (全部重连 lists them first); a
+  // different one since then is not typed.
+  async reconnectSsh(expect = null) {
+    const shown = this.sshShown;
+    if (!shown || this.sshBusy || (expect && shown.key !== expect)) return false;
+    this.sshBusy = true;
+    const key = this.key;
+    try {
+      let t;
+      try { t = await apiFor(this.hostID).terminal(this.id); } catch (e) { toastError('重新连接失败：', e, { context: failureContext({ hostID: this.hostID, workspace: this.info.ws, terminal: this.info.id }) }); return false; }
+      if (panes.get(key) !== this) return false;
+      Object.assign(this.info, t);
+      this.info.remote = t.remote; this.info.remoteEnded = t.remoteEnded;
+      const blocks = this.blockList();
+      if (!stillDropped(shown.key, this.info, blocks, this.sshOpts())) {
+        toast('终端状态已变化，没有重新连接', 'warn');
+        this.update();
+        return false;
+      }
+      if (!(await writeTo(this.id, reconnectInput(shown.line), this.hostID))) return false; // writeTo said why; the offer stays
+      this.sshDismissed = shown.key;
+      this.sshRetriedAfter = latestCommand(blocks)?.seq || 0;
+      this.updateSshDrop();
+      this.cwdSoon(); this.observeStartup(); // what an Enter typed here would do
+      return true;
+    } finally { this.sshBusy = false; }
+  }
+  // A manual CLI transition asks the shell for a fresh host snapshot. That
+  // snapshot owns its notification, including when no page is open.
+  notifyGenericState(u) {
+    const message = terminalSignalMessage(this.id, u, this.info.cwdNow || this.info.cwd || '', workspaceLevel(this.ws));
+    if (message) terminalSignal({ ...message, hostID: this.hostID });
+  }
+  // EX1-06: a plain shell's long command ended out of sight: the tab gets an
+  // unread mark in the result's color until the pane is focused, and the
+  // shell gets the D58 done signal.
+  commandDone(b) {
+    if (this.isAgentPane || (isFloating(this) ? floating.visible(this) : visiblePane(this.key))) return;
+    this.cmdNews = isFailed(b) ? 'fail' : 'ok';
+    renderTabs();
+    terminalSignal({ ...commandDoneMessage(this.id, b, this.info.cwdNow || this.info.cwd || ''), hostID: this.hostID });
+  }
+  // called whenever the pane is shown: it becomes the most recently used xterm
+  ensureOpen() {
+    if (!this.host.isConnected || !this.host.offsetWidth) return;
+    if (this.released) this.revive();
+    this.syncFont();
+    // A hidden pane's last frame of output may still be queued; it belongs on
+    // screen before the reveal continues.
+    this.flushOutbox();
+    const timing = switchTimings.pending(this);
+    switchTimings.mark(timing, 'outputFlushMs');
+    if (this.chat?.active) switchTimings.stop(timing, 'non-xterm-surface');
+    // W1: a pane the background queue has not reached yet is connected now,
+    // ahead of the queue, because the user is looking at it.
+    if (!this.sock) this.connect();
+    pool.touch(poolKey(this.id, this.hostID));
+    if (this.opened) { this.reattachWebgl(); return; }
+    this.openTerm();
+    this.opened = true;
+    this.attachWebgl();
+    this.refit();
+  }
+  // Parked panes miss settings events. A hidden xterm also retains its last
+  // valid DOM measurement when an option change measures zero. Refresh that
+  // cache once on reveal, before WebGL can draw, without measuring warm repeats.
+  syncFont() {
+    const options = this.term.options, fontSize = termFontSize(), fontFamily = fontFamilyFor(app.settings.termFontFamily);
+    const fontChanged = options.fontSize !== fontSize || options.fontFamily !== fontFamily;
+    const remeasure = this.term.element && !fontChanged && this.fontMeasurementPending && this.host.offsetHeight;
+    const lineChanged = options.lineHeight !== app.settings.termLineHeight;
+    if (options.fontSize !== fontSize) options.fontSize = fontSize;
+    if (options.fontFamily !== fontFamily) options.fontFamily = fontFamily;
+    if (lineChanged) options.lineHeight = app.settings.termLineHeight;
+    if (remeasure) {
+      const char = this.term._core._charSizeService;
+      char.measure();
+      this.fontMeasurementPending = !char.hasValidSize;
+    }
+    if (fontChanged || lineChanged || remeasure) this.refit();
+  }
+  // Renderer setup is shared by reveal and background color controls. Fitting
+  // and WebGL still belong to the visible pane; opening never resets its TUI.
+  openTerm() {
+    if (this.term.element) return;
+    this.term.open(this.host);
+    // DPR rounding can change cell height without resizing the CSS host.
+    const core = this.term._core;
+    core._register(core._coreBrowserService.onDprChange(() => this.refit()));
+    this.fontMeasurementPending = !core._charSizeService.hasValidSize;
+    // Registered after CharSizeService's listener: every font write has
+    // already measured. Hidden measurements can retain an older valid size.
+    core._register(core.optionsService.onMultipleOptionChange(['fontFamily', 'fontSize'], () => {
+      this.fontMeasurementPending = !this.host.isConnected || !this.host.offsetWidth || !this.host.offsetHeight || !core._charSizeService.hasValidSize;
+    }));
+    bindTerminalIme(this.term, () => agentNewline(this.agent, this.info?.unmanaged), (e) => this.onKey(e));
+    this.term.textarea?.addEventListener('focus', () => onFocus(this.key));
+    this.term.textarea?.setAttribute('aria-label', `终端：${this.label()}`);
+    if (!this.ro) { this.ro = new ResizeObserver(() => this.refit()); this.ro.observe(this.host); }
+  }
+  attachWebgl() {
+    if (!WebglAddon || this.gl || !this.opened || this.released) return;
+    try {
+      const gl = new WebglAddon();
+      // The browser took the context: DOM renderer until the pane is shown again.
+      gl.onContextLoss(() => { count('terminal.webglLost'); if (this.gl === gl) this.dropWebgl(); });
+      this.term.loadAddon(gl);
+      this.gl = gl;
+      this.webgl = true;
+      webglPool.add(poolKey(this.key, this.hostID), this);
+    } catch { this.webgl = false; }
+  }
+  // Over the WebGL budget, or the context was lost: back to the DOM renderer.
+  dropWebgl() {
+    const gl = this.gl;
+    this.gl = null; this.webgl = false;
+    webglPool.delete(poolKey(this.key, this.hostID));
+    try { gl?.dispose(); } catch { /* the terminal is being disposed */ }
+  }
+  // Shown again without a context: WebGL is attached right here, in the
+  // reveal's frame, and draws the rows synchronously. Measured with a CDP
+  // screencast (e2e-term-more): the DOM renderer that took over while the
+  // pane was hidden paints an empty first frame when shown, and swapping
+  // later (perf_w7w9: after one DOM frame, from a task) showed that empty
+  // frame; xterm's own first WebGL draw waits for its next render frame, so
+  // the draw is forced (RenderService _renderRows; pinned xterm 6, skipped if
+  // absent).
+  reattachWebgl() {
+    if (this.gl) { webglPool.touch(poolKey(this.key, this.hostID)); return; }
+    if (!WebglAddon || !this.host.offsetWidth) return;
+    count('terminal.webglAttached');
+    this.attachWebgl();
+    const render = this.term._core?._renderService;
+    if (this.gl && typeof render?._renderRows === 'function') render._renderRows(0, this.term.rows - 1);
+  }
+  // One PTY has one size for every view of the terminal (another browser
+  // window, the Mac shell, a restored page). Only the view the user is
+  // actually looking at and using owns that size: a background tab or an
+  // unfocused window must not reflow the terminal away from the width the
+  // focused view is reading. Those views keep the PTY's current grid instead
+  // of fitting to their own host (Orca: isRendererPtyResizeAuthoritative /
+  // shouldClaimRemoteDesktopViewport require visible + focused).
+  //
+  // In the Mac shell a native browser pane is a sibling view of the page, not
+  // another client: while it holds the first responder the page's
+  // document.hasFocus() is false but this window is still the active one. The
+  // shell pushes its key state over the native bridge; trusting it keeps the
+  // geometry with this client instead of dropping every refit until the page
+  // happens to be focused again (U146: a refit after the browser pane closed
+  // was dropped and the PTY kept the old split width).
+  canClaimGeometry() {
+    return document.visibilityState === 'visible' && (document.hasFocus() || nativeWindowKey === true);
+  }
+  measuredGrid() {
+    if (!this.term || !this.host.offsetWidth || !this.host.offsetHeight) return null;
+    let proposed;
+    try { proposed = this.fit.proposeDimensions(); } catch { return null; }
+    return proposed && [proposed.cols, proposed.rows].every((n) => Number.isSafeInteger(n) && n > 0) ? proposed : null;
+  }
+  // Request the measured grid after already received output. The parser grid
+  // follows server boundaries only when that peer advertises output-end.
+  // Once its final marker is parsed, history may reflow locally. Older peers
+  // retain the published local-fit behavior, including ended-history fitting.
+  // `now` bypasses the drag gate, never the parser fence.
+  applyMeasuredGrid(now = false) {
+    const proposed = this.measuredGrid();
+    if (!proposed || this.released) return false;
+    const g = this.inputGeometry(), flow = this.flow, epoch = flow?.epoch, term = this.term;
+    g.wanted = proposed;
+    if (this.syncing) return false; // retain the new measurement without disturbing replay
+    // Revealing a retained pane commonly measures the already-settled grid.
+    // No buffer geometry changes here: an empty parser fence would only hold
+    // subsequent input behind its background output. Still claim the PTY size
+    // on reveal and align a composer's sub-cell remainder after a layout change.
+    if (term.cols === proposed.cols && term.rows === proposed.rows && this.geometryInputReady()) {
+      this.alignComposerToGrid(proposed.cols);
+      if (this.canClaimGeometry() && (now ? (resizeGate.take(this), true) : resizeGate.allow(this))) this.sendResize();
+      // No parser boundary is observed on this fast path. Finish the partial
+      // diagnostic instead of leaving it pending or adding a fence for timing.
+      // A changed-grid observation already waiting for its frame stays intact.
+      const timing = switchTimings.pending(this);
+      if (timing?.outputParsedMs === null) switchTimings.stop(timing, 'same-grid-no-fence');
+      return true;
+    }
+    // Reuse a fence only while nothing has been written after it. Otherwise
+    // the latest refit belongs after those bytes and invalidates the old one.
+    if (g.fit && g.fit.version === this.writeVersion && g.fit.epoch === epoch) {
+      g.fit.now ||= now;
+      g.fit.switchSequence = switchTimings.pending(this)?.sequence;
+      return true;
+    }
+    const fit = g.fit = { version: this.writeVersion, epoch, now: now || !!g.fit?.now,
+      switchSequence: switchTimings.pending(this)?.sequence };
+    this.flushOutbox();
+    switchTimings.mark(switchTimings.pending(this), 'outputFlushMs');
+    this.writeOp(() => {
+      if (this.geometry !== g || g.fit !== fit) return;
+      g.fit = null;
+      if (this.released || this.term !== term || this.flow !== flow || flow?.epoch !== epoch || this.syncing || !this.canClaimGeometry()) return;
+      const current = this.measuredGrid();
+      if (!current) return;
+      // This existing parser fence follows the reveal's queued output. Observe
+      // it without adding a write, parser fence, resize or rendering request.
+      // Queued fences retain a primitive token, not an evicted timing record.
+      const pending = switchTimings.pending(this);
+      const timing = pending?.sequence === fit.switchSequence ? pending : null;
+      switchTimings.mark(timing, 'outputParsedMs');
+      g.wanted = current;
+      if (!flow?.outputFailure && (!flow?.outputEndSupported || flow.ended)) {
+        this.remoteResize = true;
+        try {
+          if (flow?.outputEndSupported) term.resize(current.cols, current.rows);
+          else this.fit.fit();
+        } finally { this.remoteResize = false; }
+        if (term.cols !== current.cols || term.rows !== current.rows) return;
+      }
+      this.alignComposerToGrid(current.cols);
+      if (fit.now ? (resizeGate.take(this), true) : resizeGate.allow(this)) this.sendResize(current);
+      // Sending a resize is not an observed inbound parser boundary. Keep
+      // unknown grid/frame phases partial; diagnostics must add no fence.
+      if (flow?.outputFailure) switchTimings.stop(timing, 'output-failed');
+      else if (term.cols !== current.cols || term.rows !== current.rows) switchTimings.stop(timing, 'server-grid-pending');
+      else switchTimings.afterGrid(timing, () => this.term === term && !this.released
+        && this.hostID === activeHostID() && this.ws === app.wsId
+        && !!this.el.offsetParent && document.visibilityState === 'visible');
+    });
+    return true;
+  }
+  inputGeometry() {
+    return this.geometry ||= { term: this.term, hostID: this.hostID, id: this.id, wanted: null, known: null, sent: null, waiter: null };
+  }
+  geometryInputReady() {
+    const g = this.geometry, wanted = g?.wanted;
+    if (!wanted) return true;
+    if (g.cancelled || g.fit || g.remote) return false;
+    const same = size => size?.cols === wanted.cols && size?.rows === wanted.rows;
+    // The HTTP fallback is still valid when the daemon's last reported size
+    // matches this view. A changed size needs a ready WS, resize then input.
+    if (!this.sock?.open) return same(g.known) && (!g.sent || same(g.sent));
+    if (this.released || g.term !== this.term || g.hostID !== this.hostID || g.id !== this.id) return false;
+    // Resize requests and user input share one ordered outbound stream. ptyd
+    // applies the request before accepting the next input frame. Its inbound
+    // resize event is an output boundary, not a request ack (same-size requests
+    // emit none, and consecutive requests may share one boundary).
+    // A later different server grid makes the next activity claim ours again.
+    const sized = this.flow?.outputEndSupported ? (!g.known || same(g.known)) : same(this.term);
+    return !this.syncing && sized && g.sent?.socket === this.sock && g.sent.generation === this.sock.generation && same(g.sent);
+  }
+  sendResize(grid = this.flow?.outputEndSupported ? this.measuredGrid() : this.term) {
+    if (!grid) return false;
+    const g = this.inputGeometry(), { cols, rows } = grid;
+    if (g.fit) return false; // never publish the old grid while its fit is queued
+    g.wanted = { cols, rows };
+    const socket = this.sock;
+    if (this.released || this.syncing || !socket?.open) return false;
+    if (!socket.sendJSON({ type: 'resize', cols, rows })) return false;
+    // An older daemon report cannot confirm a size changed by this send.
+    if (g.known?.cols !== cols || g.known?.rows !== rows) g.known = null;
+    g.sent = { socket, generation: socket.generation, cols, rows };
+    g.waiter?.check();
+    return true;
+  }
+  waitForGeometry(g, signal) {
+    // orderedInput serialises human input and owns this wait's timeout. Only
+    // one callback is retained here; no second queue of user bytes is kept.
+    return new Promise(resolve => {
+      const finish = ok => {
+        if (g.waiter !== waiter) return;
+        g.waiter = null;
+        signal.removeEventListener('abort', abort);
+        resolve(ok);
+      };
+      const abort = () => finish(false);
+      const waiter = { cancel: abort, check: () => {
+        if (signal.aborted || this.geometry !== g || g.cancelled || this.released || g.term !== this.term || g.hostID !== this.hostID || g.id !== this.id) { finish(false); return; }
+        if (this.sock?.open && this.geometryInputReady()) finish(true);
+      } };
+      g.waiter = waiter;
+      signal.addEventListener('abort', abort, { once: true });
+      waiter.check();
+    });
+  }
+  cancelGeometryInput() {
+    resizeGate.take(this);
+    const g = this.geometry;
+    if (!g) return;
+    g.cancelled = !!g.waiter || !this.geometryInputReady();
+    g.waiter?.cancel();
+    g.fit = null; g.remote = null;
+  }
+  // The grid stays left-aligned like Orca: a sub-cell remainder belongs wholly
+  // on the right. Only the external composer needs that remainder so its box
+  // ends on the same column as the terminal grid; xterm itself never shifts.
+  alignComposerToGrid(cols) {
+    const el = this.term?.element;
+    const composer = this.el?.querySelector(':scope > .dq-composer');
+    if (!el || !composer) return;
+    try {
+      const cs = getComputedStyle(el);
+      const content = el.getBoundingClientRect().width - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+      const cell = this.term._core?._renderService?.dimensions?.css?.cell?.width || 0;
+      if (!(cell > 0)) return;
+      const remainder = Math.max(0, content - cols * cell);
+      composer.style.setProperty('--term-right-remainder', remainder.toFixed(2) + 'px');
+    } catch { /* an unmeasurable pane keeps its last composer alignment */ }
+  }
+  // A view that is not visible/focused keeps the PTY's current grid, so it
+  // does not fight over the shared size. On real activity (key, paste, click,
+  // focus, reveal) it re-fits to its own host and claims that size. Input
+  // activity records the wanted grid immediately; its resize must precede
+  // the key bytes on the wire, after already received output has been parsed.
+  claimOnActivity() {
+    if (this.released || !this.term || !this.canClaimGeometry() || !this.opened) return;
+    const proposed = this.measuredGrid();
+    if (!proposed) return;
+    const g = this.inputGeometry();
+    g.wanted = proposed;
+    if (this.syncing) return;
+    // A sent request can authorize input while its inbound boundary is still
+    // in flight. Never infer the requested size from that older parser grid.
+    // An ended pane has no incoming resize to finish a previously sent claim.
+    // Its warm reveal must still fit locally when the retained grid differs.
+    const onGrid = proposed.cols === this.term.cols && proposed.rows === this.term.rows;
+    if (!g.fit && !g.remote && (onGrid || (this.flow?.outputEndSupported && !this.flow.ended && this.geometryInputReady()))) {
+      if (resizeGate.take(this) || !this.geometryInputReady()) this.sendResize(proposed);
+      return;
+    }
+    this.applyMeasuredGrid(true);
+  }
+  refit() {
+    count('terminal.refit');
+    // A floating resize previews the frame while the PTY keeps its grid.
+    // Refit once on release; fitting every pointer frame made WebKit spend
+    // those frames rewrapping a continuously writing terminal.
+    if (isFloating(this) && floating.resizing) return;
+    if (this.chat?.active || !this.opened || !this.host.offsetWidth || !this.host.offsetHeight) return;
+    if (!this.canClaimGeometry()) return;
+    cancelAnimationFrame(this.raf);
+    // Layout churn is coalesced into one frame; input requests its parser
+    // fence immediately instead of waiting for this frame.
+    this.raf = requestAnimationFrame(() => {
+      if (!this.term || !this.host.offsetWidth || !this.host.offsetHeight) return;
+      if (!this.canClaimGeometry()) return;
+      this.applyMeasuredGrid();
+    });
+  }
+  focusInput() { if (this.chat?.active) this.chat.focus(); else this.term?.focus(); onFocus(this.key); }
+  focus() { bus.emit('terminal-will-focus', this.key); this.ensureOpen(); pool.touch(poolKey(this.id, this.hostID)); this.focusInput(); this.refit(); }
+  // FT69-01: a program that reads the mouse gets the clicks (⌥ forces a
+  // selection on the Mac, like xterm's).
+  selectCjkWord(e) {
+    const t = this.term;
+    if (!t || e.button !== 0 || (t._core?.coreMouseService?.areMouseEventsActive && !(isMac && e.altKey))) return;
+    const r = this.host.querySelector('.xterm-screen')?.getBoundingClientRect();
+    if (!r?.width || !r.height) return;
+    const col = Math.floor((e.clientX - r.left) / (r.width / t.cols)), y = Math.floor((e.clientY - r.top) / (r.height / t.rows));
+    if (col < 0 || col >= t.cols || y < 0 || y >= t.rows) return;
+    const b = t.buffer.active, row = b.viewportY + y, line = b.getLine(row);
+    if (!line) return;
+    const cell = b.getNullCell(), cells = [];
+    for (let x = 0; x < t.cols; x++) { const c = line.getCell(x, cell); cells.push({ chars: c?.getChars() || '', width: c ? c.getWidth() : 1 }); }
+    const w = cjkWordAt(cells, col);
+    if (w) t.select(w.x, row, w.len);
+  }
+  copyOnSelect() {
+    const t = this.term;
+    if (!t?.hasSelection()) return;
+    const text = this.tidySelection() ?? t.getSelection();
+    if (!text) return;
+    navigator.clipboard.writeText(text).then(() => {
+      if (copyOnSelectSaid) return;
+      copyOnSelectSaid = true;
+      toast('已复制选中内容（选中后自动复制已打开，可在设置 › 终端里关掉）');
+    }, (e) => toast('复制失败：' + (e?.message || '浏览器不允许访问剪贴板'), 'warn'));
+  }
+  // FT69-02: an Agent pane's multi-line selection without the TUI layout, or
+  // null when copying it as is (a plain shell, one line, nothing to drop).
+  tidySelection() {
+    const t = this.term;
+    if (!this.agent || !t?.hasSelection()) return null;
+    const raw = t.getSelection(), tidy = tidyAgentCopy(raw, t.getSelectionPosition()?.start.x || 0);
+    return tidy === raw ? null : tidy;
+  }
+  // v1.10 截图粘贴, v1.5 「复制即引用」, v1.10 agent multi-line → bracketed
+  onPaste(e) {
+    // Only a paste into the xterm itself: the pane also holds the Agent
+    // composer (delivery.js), whose textarea takes its own pastes.
+    if (!this.host.contains(e.target)) return;
+    // FT22-02: every pasted image of a type loomd takes, one after the other.
+    const pick = pastedImages(e.clipboardData?.files);
+    if (pick.images.length) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (pick.dropped) toast(tooManyImagesText(pick.dropped), 'warn');
+      if (pick.unsupported) toast(unsupportedImagesText(pick.unsupported), 'warn');
+      this.pasteImages(pick.images, e.clipboardData?.getData('text/plain'));
+      return;
+    }
+    // AG-18: another image format alone used to paste nothing, silently.
+    const hint = pasteImageHint([...(e.clipboardData?.items || [])].filter((it) => it.kind === 'file').map((it) => it.type), !!e.clipboardData?.getData('text/plain'));
+    if (hint) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      toast(hint, 'warn');
+      return;
+    }
+    if (this.pasteText(e.clipboardData?.getData('text/plain'))) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }
+  // Pasted text from ⌘V or the pane menu's 「粘贴」. True when handled here;
+  // false leaves a ⌘V to xterm, which pastes it as is. Image batches opt into
+  // waiting for a confirmation; ordinary callers still get a boolean.
+  pasteText(text, { confirmed = false, wait = false, valid = () => true } = {}) {
+    if (!valid()) return true;
+    if (!confirmed && typeof text === 'string') for (const fn of pasteWatchers) fn(this, text);
+    const sel = this.ws === app.wsId && this.hostID === activeHostID() ? lastSelection(this.ctx) : null;
+    const cwd = this.info.cwdNow || this.info.cwd;
+    if (this.agent && agentPaste && pasteMatchesSelection(text, sel)) {
+      // 「复制即引用」 goes through delivery.js (v1.22 #6: queued while the
+      // Agent works); it registers the handler, which keeps this module free
+      // of that dependency.
+      agentPaste(this.id, referenceFor(sel, cwd), sel);
+      return true;
+    }
+    if (!confirmed) {
+      const large = this.confirmLarge(text, { wait, valid });
+      if (large) return large;
+    }
+    const clean = typeof text === 'string' ? stripPasteMarkers(text) : text;
+    // BG126-01: a broadcast paste reaches the targets too, each wrapped by its
+    // own mode (pasteForTarget), so each one is judged by that mode.
+    const tab = !isFloating(this) && !this.isAgentPane && tabOf(this.ctx, this.key);
+    const targets = tab && broadcasts.has(tab.id) ? selectBroadcastTargets(allTabInfos(tab), this.key).map((d) => panes.get(d.key)).filter(Boolean) : [];
+    const guard = pasteGuard(clean, { ...pasteModes(this), agent: this.isAgentPane, guard: app.settings.pasteGuard !== false }, targets.map(pasteModes));
+    if (guard?.trim !== undefined) { this.pasteRaw(guard.trim); return true; }
+    if (guard) {
+      const done = this.confirmPaste(clean, guard, tab, targets.length, { valid });
+      if (wait) return done.then(() => true);
+      done.catch((e) => toastError('粘贴文本失败：', e));
+      return true;
+    }
+    const out = pasteDecision(text, sel, { agent: !!this.agent, cwd, bracketedMode: this.bracketedMode });
+    if (out === null) {
+      // xterm pastes as is (and wraps it itself in 2004 mode), without removing
+      // an ESC[201~ in the text; such a paste goes through xterm sanitized.
+      if (clean !== text) { this.pasteRaw(clean); return true; }
+      return false;
+    }
+    this.sendInput(enc.encode(out));
+    this.fanOut(out, { user: true, source: 'paste' });
+    return true;
+  }
+  // TM-07: a paste over 1 MiB waits for a confirmation whatever the modes
+  // (its echo can flood the terminal); lines are FT59-01's confirmPaste. True
+  // when the paste is held (or dropped while another one is asked about).
+  confirmLarge(text, { wait = false, valid = () => true } = {}) {
+    if (this.pasteAsking) return wait ? this.pasteAsking.then(() => this.pasteText(text, { wait, valid })) : true;
+    const big = pasteLarge(text);
+    // Over the input limit the paste is refused anyway (sendNow says so).
+    if (!big || big.bytes > INPUT_MAX) return false;
+    const { targets } = this.broadcastTargets();
+    const copies = targets.length ? `广播中，还会发送到另外 ${targets.length} 个终端。` : '';
+    const size = `${(big.bytes / (1 << 20)).toFixed(1)} MiB`;
+    const done = modal({ title: `粘贴 ${size} 文本？`, center: true, body: h('p', `内容有 ${size}（${big.lines} 行），回显可能刷屏一段时间。${copies}`),
+      buttons: [{ label: '取消', value: false }, { label: '粘贴', value: true, primary: true }] }).then(async (yes) => {
+      this.pasteAsking = null;
+      if (yes !== true || this.released || !valid()) return true;
+      const handled = await this.pasteText(text, { confirmed: true, wait: true, valid });
+      if (!handled && !this.released && valid()) this.pasteRaw(text);
+      return true;
+    }).catch((e) => { toastError('粘贴文本失败：', e); return true; }).finally(() => {
+      if (this.pasteAsking === done) this.pasteAsking = null;
+    });
+    this.pasteAsking = done;
+    return wait ? done : true;
+  }
+  // xterm's own paste: CR line ends, wrapped by the mode in force right now,
+  // fanned out by onData like a native ⌘V.
+  pasteRaw(text) {
+    this.markInputSource('paste');
+    this.term.paste(text);
+  }
+  // FT59-01: a pane the paste reaches has no bracketed paste, so each line
+  // would run there as it arrives (g.runs: this pane and/or broadcast
+  // targets). The answer is applied to the panes as they are then: 2004 turned
+  // on meanwhile brackets the paste, an exited pane gets nothing.
+  async confirmPaste(text, g, tab, others, { valid = () => true } = {}) {
+    const more = g.lines - g.preview.length;
+    const here = g.runs.some((r) => r.pane === this);
+    const away = g.runs.filter((r) => r.pane !== this).map((r) => r.pane.label());
+    const names = away.length > 5 ? `${away.slice(0, 5).join('、')} 等 ${away.length} 个` : away.join('、');
+    const choice = await modal({
+      title: `粘贴 ${g.lines} 行到终端？`, center: true,
+      body: h('div',
+        h('p', (here ? `共 ${g.lines} 行，会逐行执行：这个终端里的程序没有开启括号粘贴，每行一到就运行。` : `共 ${g.lines} 行，这个终端里不会直接执行。`)
+          + (others ? `广播中，另外 ${others} 个终端也会收到` + (away.length ? `，其中 ${away.length} 个没开括号粘贴，会逐行执行：${names}。` : '。') : '')),
+        h('pre.paste-preview', { 'aria-label': `前 ${g.preview.length} 行` }, g.preview.join('\n') + (more > 0 ? `\n… 还有 ${more} 行` : ''))),
+      buttons: [
+        { label: '取消', value: null },
+        { label: '作为一行粘贴', value: 'one', primary: true },
+        { label: '逐行执行', value: 'run', danger: true },
+      ],
+    });
+    if (!choice || !valid()) return;
+    if (!this.term || this.info.alive === false) { toast('终端已退出，没有粘贴', 'warn'); return; }
+    if (choice === 'one') { this.pasteRaw(g.oneLine); return; }
+    noteBroadcastConfirmed(tab, others);
+    this.pasteRaw(text);
+  }
+  // Uploaded in paste order within each batch. Reserve the whole batch's
+  // delivery turn before awaiting: a later upload can finish first, but its
+  // paths and mixed text wait. Keep this outside orderedInput.run: image
+  // delivery itself uses that queue (writeTo / manual Agent quickSend).
+  async pasteImages(files, text = '') {
+    const hostID = this.hostID, wsID = this.info.ws, terminal = this.id, term = this.term;
+    const run = this.agent?.run || '', engine = this.agent?.engine || this.info.unmanaged?.engine || '', session = this.agent?.session || this.info.unmanaged?.session?.id || '';
+    const valid = () => !this.released && this.term === term && this.hostID === hostID && this.id === terminal && this.info.ws === wsID
+      && (this.agent?.run || '') === run && (this.agent?.engine || this.info.unmanaged?.engine || '') === engine && (this.agent?.session || this.info.unmanaged?.session?.id || '') === session
+      && this.info.alive !== false && (this.floating || (activeHostID() === hostID && app.wsId === wsID && panes.get(this.key) === this));
+    const checkTarget = () => {
+      if (valid()) return true;
+      toast('页面或终端已切换，图片和文字没有继续粘贴；请回到原终端重试', 'warn');
+      return false;
+    };
+    const previous = this.imagePasteTail;
+    let finish;
+    this.imagePasteTail = new Promise((resolve) => { finish = resolve; });
+    // Capture the authoritative native origin once, when this paste starts.
+    // The chat endpoint only returns an identity when its full server-side
+    // contract is valid. Later retries must never sample a replacement CLI.
+    const origin = this.isAgentPane ? (async () => {
+      try {
+        const page = await apiFor(hostID).terminalChat(terminal, { session });
+        const target = page.identity;
+        if (!target) throw Error(page.waiting || '无法确认原 Agent 会话身份');
+        if ((target.run || '') !== run || target.engine !== engine || session && target.session !== session) throw Error('原 Agent 会话已切换');
+        return { target: { ...target } };
+      } catch (e) { return { error: e.message }; }
+    })() : Promise.resolve({});
+    try {
+      for (const file of files) {
+        if (!file) continue;
+        if (file.size > 10 << 20) { toast('图片超过 10 MiB，没有粘贴', 'warn'); continue; }
+        if (!checkTarget()) return;
+        let path;
+        try {
+          const r = await apiFor(hostID).pasteImage(file);
+          if (typeof r?.path !== 'string' || !r.path) throw new Error('Argo 没有返回路径');
+          path = r.path + ' ';
+        } catch (e) { toastError('粘贴图片失败：', e); continue; }
+        await previous;
+        // The upload already succeeded. Do not strand its path when the target
+        // changed before delivery; recovery still requires an explicit action.
+        if (!valid()) {
+          const error = '页面、终端或 Agent 已切换';
+          this.recoverPastedMessage(path, error);
+          if (text) this.recoverPastedMessage(text, error);
+          return;
+        }
+        const result = await this.deliverPastedMessage(path, valid, origin);
+        if (result?.cancelled) {
+          if (text) this.recoverPastedMessage(text, result.error);
+          return;
+        }
+        if (!checkTarget()) return;
+      }
+      await previous;
+      // Keep text even when a single upload failed, in this batch's turn.
+      if (!text || !checkTarget()) return;
+      if (this.isAgentPane) {
+        await this.deliverPastedMessage(text, valid, origin);
+        checkTarget();
+      }
+      else {
+        const handled = await this.pasteText(text, { wait: true, valid });
+        if (!checkTarget()) return;
+        if (!handled) this.pasteRaw(text);
+        // Enqueue text and any earlier wheel/keyboard bytes before releasing this batch.
+        this.wheelFrame.flush();
+      }
+    } catch (e) {
+      toastError('粘贴图片失败：', e);
+    } finally {
+      await previous;
+      finish(); // every failure/cancellation releases later batches
+    }
+  }
+  // the image goes to loomd (PNG/JPEG/GIF/WebP ≤ 10 MiB), its path into the terminal.
+  // ⌘V and the phone's 「截这一帧给 Agent」 both come here. The path is page
+  // text, not keys: an Agent gets it through deliver() (queued while a dialog
+  // or work holds it, so a 1/y in the path never answers a prompt, D69); a
+  // plain terminal gets loomd's program write (BG222-01, BG235-01).
+  async pasteImage(file) {
+    if (file) return this.pasteImages([file]);
+  }
+  // This closure owns one uploaded path (or accompanying Agent text), never a
+  // content-derived identity. A fresh paste always creates a fresh attempt.
+  async deliverPastedMessage(text, valid, origin) {
+    const hostID = this.hostID, terminal = this.id, agent = this.isAgentPane, attempt = newAttemptID();
+    const { target, error: originError } = await origin;
+    if (agent && !target) {
+      this.recoverPastedMessage(text, originError);
+      return;
+    }
+    let sending = false, completed = false;
+    const send = async () => {
+      if (sending || completed) return;
+      if (!valid()) {
+        const error = '页面、终端或 Agent 已切换';
+        this.recoverPastedMessage(text, error);
+        return { cancelled: true, error };
+      }
+      sending = true;
+      let error = '';
+      try {
+        let ok;
+        if (agent) {
+          const result = await agentDeliver({ terminal, hostID, text, source: 'paste-image', attempt, target, valid });
+          ok = result.ok; error = result.error || '';
+        } else {
+          ok = await orderedWrite(terminal, (signal) => valid() ? apiFor(hostID).terminalWrite(terminal, text, { signal, attempt }) : false,
+            (e) => { error = e.message; return true; }, hostID);
+          if (ok && valid()) this.fanOut(text, { user: true, source: 'paste' });
+        }
+        if (ok) { completed = true; return; }
+      } catch (e) { error = e.message; }
+      finally { sending = false; }
+      toast(`图片粘贴消息未完成：${error || '请检查终端中的送达情况'} · ${text.replace(/\s+/g, ' ').slice(0, 100)}`, 'err', {
+        action: { label: '重试这条消息', run: retry },
+      });
+    };
+    const retry = async () => {
+      // Reserve a new batch turn at the explicit click. Never nest this in
+      // orderedInput.run: manual Agent delivery itself uses that input queue.
+      const previous = this.imagePasteTail;
+      let finish;
+      this.imagePasteTail = new Promise(resolve => { finish = resolve; });
+      try {
+        await previous;
+        if (activeHostID() !== hostID) { toast('消息所属主机已切换，消息未重试；请检查原终端中的送达情况', 'warn'); return; }
+        await send();
+      } finally { finish(); }
+    };
+    return send();
+  }
+  recoverPastedMessage(text, error) {
+    toast(`图片粘贴消息未发送：${error}；请确认原会话后重新粘贴 · ${text.replace(/\s+/g, ' ').slice(0, 100)}`, 'err', {
+      action: { label: '复制待发内容', run: () => copyText(text, '已复制待发内容，请确认会话后重新粘贴') },
+    });
+  }
+  // Resolve the raw http(s) URL under a mouse event from the xterm buffer.
+  // OSC 8 destinations come from the cell's URL id (never its visible label);
+  // bare URLs come from findUrls on the logical wrapped line.
+  urlAtEvent(ev) {
+    const screen = this.host.querySelector('.xterm-screen');
+    if (!screen || !this.term) return null;
+    const r = screen.getBoundingClientRect();
+    if (!r.width || !r.height) return null;
+    const col = Math.floor((ev.clientX - r.left) / (r.width / this.term.cols));
+    const vrow = Math.floor((ev.clientY - r.top) / (r.height / this.term.rows));
+    if (col < 0 || vrow < 0 || col >= this.term.cols || vrow >= this.term.rows) return null;
+    const buf = this.term.buffer.active;
+    const row = buf.viewportY + vrow;
+    const line = buf.getLine(row);
+    if (!line) return null;
+    const cell = line.getCell(col);
+    const urlId = cell?.extended?.urlId;
+    if (urlId) {
+      // The xterm OSC link service keeps the hidden destination for the id.
+      // It is private xterm state, so fail closed if the shape is unavailable.
+      const uri = this.term._core?._oscLinkService?.getLinkData(urlId)?.uri;
+      return isHttpUrl(uri) ? uri : null;
+    }
+    const { str, cells, onRow } = this.linkLine(row + 1);
+    const index = cells.findIndex((c) => c.x === col + 1 && c.y === row + 1);
+    if (index < 0) return null;
+    const found = findUrls(str).find((u) => onRow(u) && u.start <= index && index < u.end);
+    return found && isHttpUrl(found.url) ? found.url : null;
+  }
+  // FT69-03: Option+drag forces a selection only while the program reports
+  // the mouse; otherwise it is a column selection. Runs in the host's capture
+  // phase, before xterm reads the option on the same mousedown/mousemove.
+  syncSelectMode(ev) {
+    const mouse = !!this.term?._core?.coreMouseService?.areMouseEventsActive;
+    const force = optionForcesSelection(isMac, mouse);
+    if (this.term && this.term.options.macOptionClickForcesSelection !== force) this.term.options.macOptionClickForcesSelection = force;
+    if (ev.altKey) {
+      this.selectHint = selectDragHint(isMac, mouse);
+      this.host.title = this.selectHint;
+    } else if (this.selectHint) {
+      if (this.host.title === this.selectHint) this.host.title = '';
+      this.selectHint = '';
+    }
+  }
+  linkGestureAllowed(ev) {
+    if (ev.altKey) return false;
+    if (isMac && ev.ctrlKey) return false; // Ctrl+click is the Mac secondary click
+    const mod = isMac ? ev.metaKey : ev.ctrlKey;
+    // Shift-only stays a selection gesture (extend selection; off the Mac it
+    // also forces selection over a mouse-mode TUI). On the Mac that force is
+    // Option (macOptionClickForcesSelection), already refused above.
+    return !(ev.shiftKey && !mod);
+  }
+  // xterm has no mouseEventsRequireAlt option in the pinned version. Suppress
+  // only the mouse reports generated by this link gesture, then restore after
+  // the mouseup event dispatch. Shift-only, Alt, non-left, non-link and TUI
+  // gestures are untouched; a drag that starts on a link is also an Argo
+  // gesture and does not leak a mouse report into the child program.
+  suppressMouseReportsForGesture() {
+    if (this.suppressMouseReports) return;
+    this.suppressMouseReports = true;
+    const clear = () => {
+      if (this.mouseReportCleanup !== clear) return;
+      this.suppressMouseReports = false;
+      this.mouseReportCleanup = null;
+      document.removeEventListener('mouseup', onUp, true);
+      this.host.removeEventListener('mousemove', onMove, true);
+      window.removeEventListener('blur', onBlur, true);
+    };
+    // Clear after the event dispatch so xterm's document-level mouseup report
+    // is also suppressed; a microtask can run between listeners.
+    const onUp = () => setTimeout(clear, 0);
+    const onMove = (ev) => { if (this.suppressMouseReports) ev.stopImmediatePropagation(); };
+    const onBlur = () => clear();
+    this.mouseReportCleanup = clear;
+    document.addEventListener('mouseup', onUp, true);
+    this.host.addEventListener('mousemove', onMove, true);
+    window.addEventListener('blur', onBlur, true);
+  }
+  // Plain primary clicks and all direct modifier chords resolve the URL under
+  // the same pointer here. xterm does not activate links under Shift
+  // (selection), and its hover cache can be cleared by that same selection;
+  // resolving from the buffer keeps the menu/direct route deterministic.
+  // Alternate screen is not a reason to disable links: only actual mouse
+  // reporting is suppressed for the link gesture.
+  activateMouseLink(ev) {
+    const down = this.linkDown;
+    this.linkDown = null;
+    if (ev.altKey || ev.button !== 0 || !down || !this.linkGestureAllowed(ev)) return false;
+    // A drag is a selection, not a link gesture; no provider action runs.
+    if (Math.abs(ev.clientX - down.x) > 2 || Math.abs(ev.clientY - down.y) > 2) return false;
+    const url = this.urlAtEvent(ev);
+    // Down and up must resolve the same link; never reuse a stale hover or a
+    // neighbouring link when the pointer crosses a boundary.
+    if (!url || url !== down.url) return false;
+    return this.activateHttpLink(url, ev, { keepPropagation: true });
+  }
+  // Bare URLs and OSC 8 destinations converge here. The raw OSC payload/text
+  // (not the visible label) is the only destination; link-actions validates
+  // http(s), owns the plain-click menu and modifier routing.
+  // FT66-04: the host this pane's keyboard reaches now, '' when local.
+  remoteHost() { return this.remote() ? this.info.remote.host : ''; }
+  urlHint(url) {
+    const host = this.remoteHost();
+    return host && isLoopbackUrl(url) ? remoteLinkHint(host, { mac: isMac }) : terminalLinkHint({ native: inNativeShell(), mac: isMac, swap: !!app.settings.browserLinkSwap });
+  }
+  activateHttpLink(url, ev, extra = {}) {
+    return handleTerminalLink(url, ev, {
+      native: inNativeShell(), mac: isMac, swap: !!app.settings.browserLinkSwap,
+      ctx: this.ctx, key: this.key, hostID: this.hostID, remoteHost: this.remoteHost(),
+      focusTerminal: () => { this.focus(); return true; },
+      ...extra,
+    });
+  }
+  // Bounded logical-line context around row y (1-based): its text and the
+  // cell of each UTF-16 unit, plus whether a complete range touches row y.
+  linkLine(y) {
+    const buf = this.term.buffer.active, row = y - 1, radius = 22;
+    const lines = new Map();
+    const lineAt = (r) => {
+      if (!lines.has(r)) lines.set(r, buf.getLine(r));
+      return lines.get(r);
+    };
+    // Center the fixed context on the queried physical row, never on the
+    // configured scrollback. Cache probing and collection reads together.
+    let top = row, bottom = row;
+    for (let n = 0; n < radius && top > 0 && lineAt(top)?.isWrapped; n++) top--;
+    for (let n = 0; n < radius && bottom + 1 < buf.length && lineAt(bottom + 1)?.isWrapped; n++) bottom++;
+    const clippedStart = row - top === radius && top > 0 && !!lineAt(top)?.isWrapped;
+    const clippedEnd = bottom - row === radius && bottom + 1 < buf.length && !!lineAt(bottom + 1)?.isWrapped;
+    let str = '';
+    const cells = [];
+    for (let r = top; r <= bottom; r++) {
+      const line = lineAt(r);
+      if (!line) break;
+      for (let x = 0; x < this.term.cols; x++) {
+        const cell = line.getCell(x);
+        if (!cell || cell.getWidth() === 0) continue;
+        const ch = cell.getChars() || ' ';
+        for (let k = 0; k < ch.length; k++) cells.push({ x: x + 1, y: r + 1 });
+        str += ch;
+      }
+    }
+    const onRow = (t) => {
+      const a = cells[t.start], z = cells[t.end - 1], rawEnd = t.rawEnd ?? t.end;
+      if (!a || !z || a.y > y || z.y < y) return false;
+      // Observed characters beside a range are its own token delimiters. Only
+      // an untrimmed match crossing a clipped seam is incomplete, including
+      // when URL punctuation trimming moved the visible end away from it.
+      return !((clippedStart && t.start === 0) || (clippedEnd && rawEnd === str.length));
+    };
+    return { str, cells, onRow };
+  }
+  // Row y's links: `now` (URLs, module links) and `all`, a promise of the
+  // full list once the path tokens are checked (null when there are none).
+  lineLinks(y) {
+    const { str, cells, onRow } = this.linkLine(y);
+    const urls = findUrls(str).filter(onRow).map((u) => ({
+      text: u.url, range: { start: cells[u.start], end: cells[u.end - 1] }, decorations: { underline: true, pointerCursor: true },
+      activate: () => {}, // capture route owns actions; xterm only hovers/underlines
+      // EX1-08: what a plain click on it does, for the link hints.
+      press: (ev) => this.activateHttpLink(u.url, ev), copy: u.url,
+      hover: () => { this.host.title = this.urlHint(u.url); },
+      leave: () => { this.host.title = ''; leaveImage(); },
+    }));
+    const extra = [];
+    for (const fn of linkProviders) {
+      let links = [];
+      try { links = fn({ text: str, pane: this, ctx: this.ctx }) || []; } catch { links = []; }
+      for (const l of links) {
+        if (!l || !Number.isInteger(l.start) || !Number.isInteger(l.end)) continue;
+        const a = cells[l.start], z = cells[l.end - 1];
+        if (!a || !z || !onRow({ start: l.start, end: l.end })) continue;
+        extra.push({
+          text: l.text, range: { start: a, end: z }, decorations: l.decorations || { underline: true, pointerCursor: true },
+          activate: l.activate || (() => {}), hover: l.hover, leave: l.leave,
+          press: l.activate, copy: l.text, // a provider without activate is hover-only: no hint
+        });
+      }
+    }
+    const now = [...urls, ...extra];
+    const toks = findPathTokens(str.replace(/\s+$/, '')).filter(onRow);
+    // FT80-01: commit ids loomd confirms come with the path links.
+    const commits = terminalCommitLinks(this, str, cells, onRow);
+    if (!toks.length && !commits) return { now, all: null };
+    const paths = toks.length ? this.pathLinks(toks, cells) : Promise.resolve([]);
+    return { now, all: Promise.all([paths, commits || []]).then(([p, c]) => [...now, ...p, ...c]) };
+  }
+  // TM-14: URLs (and module links) answer at once; path links follow after
+  // one existence check for the whole line. xterm keeps a provider's latest
+  // reply for the line and re-checks the pointer on each reply (Linkifier
+  // _askForLink), so the second reply adds the paths. A second provider
+  // would not help: xterm's own OSC 8 provider answers [] first, and a link
+  // of a later provider then waits for every provider's reply.
+  provideLinks(y, cb) {
+    const { now, all } = this.lineLinks(y);
+    // xterm stores a late reply as the current line's, so it is only sent
+    // while this line is still the newest one asked about.
+    const ask = this.linkAsk = (this.linkAsk || 0) + 1;
+    cb(now.length ? [...now] : undefined);
+    all?.then((list) => { if (list.length > now.length && this.linkAsk === ask) cb(list); });
+  }
+  // Every link of row y once the path checks are done.
+  linksOf(y) { const { now, all } = this.lineLinks(y); return all || Promise.resolve(now); }
+  // Path tokens of a line that exist, as xterm links.
+  pathLinks(toks, cells) {
+    const mod = (ev) => (isMac ? ev.metaKey : ev.ctrlKey);
+    const base = this.info.cwdNow || this.info.cwd;
+    const files = toks.map((t) => {
+      const abs = resolveTermPath(t.path, base, app.home);
+      return abs ? { hostID: this.hostID, ws: this.ws, path: abs, terminal: this.id, ctx: this.ctx, line: t.line, column: t.col } : null;
+    });
+    return pathRoutes(files).then((routes) => toks.map((t, i) => {
+      const file = files[i], abs = file?.path, route = routes[i];
+      if (!route) return null;
+      return {
+        text: t.text,
+        range: { start: cells[t.start], end: cells[t.end - 1] },
+        decorations: { underline: true, pointerCursor: true },
+        // FT3-02: a plain click opens the file menu; ⌘/Ctrl+click is the default action.
+        activate: (ev) => { if (mod(ev)) openLocalPath(file); else openPathMenu(file, ev, route, () => this.focus()); },
+        press: (ev) => openPathMenu(file, ev, route, () => this.focus()), copy: t.text,
+        // FT31-02: a path with a line number shows a code peek instead of a tooltip.
+        hover: (ev) => {
+          // FT66-04: on another machine the path is only a same-named file
+          // here; say so, and show no peek or preview of the local file.
+          const host = this.remoteHost();
+          if (host) { this.host.title = remotePathHint(host, abs, { mac: isMac, line: t.line }); return; }
+          this.host.title = t.line && !isImage(abs) ? '' : `${isMac ? '⌘' : 'Ctrl'}+点击${route === 'preview' ? '预览' : '在 Argo 标签页打开'} ${abs}${t.line ? ':' + t.line : ''}，单击打开菜单`;
+          if (isImage(abs)) hoverImage(ev, file); else hoverPath(ev, file, route);
+        },
+        leave: () => { this.host.title = ''; leaveImage(); leavePath(); },
+      };
+    }).filter(Boolean));
+  }
+  // EX1-08: the links a click could open in the visible rows, for the link
+  // hints (termhints.js): OSC 8 destinations first (xterm's own provider
+  // answers a click before ours), then provideLinks row by row, the hover's
+  // own recognition. Never reads the scrollback outside the viewport. A row
+  // whose async check (path stat, commit probe) is still out after `wait` ms
+  // adds nothing. → {links, view: {top, bottom}} in 1-based buffer rows.
+  async visibleLinks(wait = 1500) {
+    const term = this.term;
+    if (!term) return { links: [], view: null };
+    const buf = term.buffer.active;
+    const view = { top: buf.viewportY + 1, bottom: Math.min(buf.length, buf.viewportY + term.rows) };
+    const osc = this.oscLinks(view);
+    let timer = 0;
+    const late = new Promise((resolve) => { timer = setTimeout(() => resolve([]), wait); });
+    const rows = [];
+    for (let y = view.top; y <= view.bottom; y++) {
+      rows.push(Promise.race([this.linksOf(y), late]));
+    }
+    const lists = await Promise.all(rows);
+    clearTimeout(timer);
+    return { links: [...osc, ...lists.flat()], view };
+  }
+  // OSC 8 links in the visible rows: one per run of cells with the same
+  // link id (a wrapped run continues on the next row); http(s) only, like
+  // the click (urlAtEvent).
+  oscLinks(view) {
+    const buf = this.term.buffer.active;
+    const service = this.term._core?._oscLinkService;
+    if (!service) return [];
+    const out = [];
+    let run = null;
+    for (let y = view.top; y <= view.bottom; y++) {
+      const line = buf.getLine(y - 1);
+      if (!line) continue;
+      if (run && !line.isWrapped) run = null;
+      for (let x = 0; x < this.term.cols; x++) {
+        const cell = line.getCell(x);
+        if (!cell || cell.getWidth() === 0) continue;
+        const id = cell.extended?.urlId || 0;
+        if (run && run.id === id) { run.link.range.end = { x: x + 1, y }; continue; }
+        run = null;
+        if (!id) continue;
+        const uri = service.getLinkData(id)?.uri;
+        if (!isHttpUrl(uri)) continue;
+        run = { id, link: { text: uri, range: { start: { x: x + 1, y }, end: { x: x + 1, y } }, press: (ev) => this.activateHttpLink(uri, ev), copy: uri } };
+        out.push(run.link);
+      }
+    }
+    return out;
+  }
+  dispose({ closed = false } = {}) { switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed }); this.cancelGeometryInput(); cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; this.inputHold.drop(); this.chat?.dispose(); this.mask?.dispose(); clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); }
+}
+registerPaneType('terminal', { create: (leaf) => {
+  const info = app.terms.get(leaf.id);
+  if (!info) return null;
+  const p = new TerminalPane(info);
+  pool.add(poolKey(info.id, p.hostID), p);
+  bgPump();
+  return p;
+} });
+
+// agent states (v1.10: working|waiting|error|done|interrupted|idle), team
+// member statuses (active|waiting|complete|error|stopped|pending) and pane
+// states (exited, unknown = link to the dev machine unknown) → indicator shape
+const STATUS_CLASS = { working: 'active', done: 'complete', background: 'complete', interrupted: 'interrupted', idle: 'idle',
+  active: 'active', running: 'active', pending: 'active', queued: 'active', waiting: 'waiting', complete: 'complete', error: 'error', stopped: 'idle', unknown: 'unknown', exited: 'exited' };
+export const stClass = (s) => STATUS_CLASS[s] || 'idle';
+export function stIcon(s) {
+  const shape = statusShape(stClass(s), s);
+  return shape ? [icon(shape)] : [];
+}
+// One status indicator element (Orca: spinner / question / check / pause / red triangle / grey dot).
+export function statusEl(s, { sm = false, label } = {}) {
+  return h('span.st' + (sm ? '.sm' : '') + '.' + stClass(s), { role: label ? 'img' : undefined, 'aria-label': label || undefined, 'aria-hidden': label ? undefined : 'true' }, ...stIcon(s));
+}
+export { statusText }; // the one table lives in status-words.js (FT112-01)
+export { stateLabel };
+
+export function shortPath(p) {
+  if (!p) return '';
+  const ws = app.ws;
+  let best = null;
+  for (const r of ws?.roots || []) if ((p === r.path || p.startsWith(r.path + '/')) && (!best || r.path.length > best.path.length)) best = r;
+  if (best) return (contextLabel(ws, 'root:' + best.path).name || best.name) + (p.length > best.path.length ? p.slice(best.path.length) : '');
+  return app.home && (p === app.home || p.startsWith(app.home + '/')) ? '~' + p.slice(app.home.length) : p;
+}
+
+// v1.10 「未读加粗，聚焦后清除」
+function markSeen(p) {
+  if (!p.agent) {
+    p.cmdNews = null;
+    if (p.info.unmanaged?.unread) markTerminalSeen(p.info, p.hostID);
+    renderTabs(); return;
+  }
+  const c = p.card();
+  if (!c) return;
+  if (c.state === 'done') p.rail?.armHint(); // FT2-05 「↑ 从本轮开头读」
+  markAgentSeen(c, p.hostID);
+  renderTabs();
+}
+function onFocus(key) {
+  const p = floating?.hasFocus() && floating.pane?.key === key ? floating.pane : panes.get(key);
+  if (isFloating(p)) {
+    p.el.classList.add('focused');
+    if (p.unread?.()) markSeen(p);
+    return;
+  }
+  const s = spaces.get(p?.ctx);
+  if (!s) return;
+  const shownTab = activeTab();
+  if (p.ctx === cur() && shownTab && zoomKey(shownTab) && zoomKey(shownTab) !== key) exitPaneZoom(shownTab, key); // focus went to a hidden pane: show it and hand the keyboard to it
+  s.order = [key, ...s.order.filter((x) => x !== key)];
+  if (p.kind === 'terminal') {
+    const recent = recentTerms.bound(p.hostID);
+    recent.set('all', noteFocus(recent.get('all') || [], { ws: p.ws, ctx: p.ctx, id: p.id }));
+  }
+  const tab = tabOf(p.ctx, key);
+  if (tab && tab.focus !== key) { tab.focus = key; saveUiNow(); renderTabs(); }
+  $$('.pane.focused', s.el).forEach((x) => x.classList.toggle('focused', x.dataset.pane === key));
+  p.el.classList.add('focused');
+  if (p.unread?.()) markSeen(p);
+  bus.emit('terminal-focus', key);
+}
+
+// ---------- command blocks (docs/api.md v1.22) ----------
+// The pane the shortcuts act on: the focused one, else the current tab's.
+export function focusedPane() {
+  if (floating?.hasFocus()) return floating.pane;
+  const side = panes.get(spaces.get(cur())?.order[0]);
+  // The native view owns the keyboard without moving the page's DOM focus.
+  if (side?.hasNativeFocus?.()) return side;
+  const key = document.activeElement?.closest?.('.pane')?.dataset?.pane;
+  if (key && panes.get(key)?.blocks) return panes.get(key);
+  const t = T();
+  const tab = t?.tabs.find((x) => x.id === t.active);
+  return (tab && panes.get(tab.focus || leafKeys(tab.tree)[0])) || null;
+}
+async function copyText(text, msg = '已复制') {
+  try { await navigator.clipboard.writeText(text); toast(msg); return true; }
+  catch { toast('复制失败：浏览器不允许访问剪贴板', 'err'); return false; }
+}
+
+// ---------- recently closed terminals + output export (docs/api.md v1.41) ----------
+// The list is page-owned, one localStorage key next to the workspace layout.
+// Only an explicit user close calls recordClosedPane (close button, shortcut,
+// menu, or closing a tab whose process already exited). Workspace switches,
+// restore and LRU eviction unload panes without ever reaching this path.
+const closedKey = (ws, hostID) => storageSlot('loom.closed', hostID, ws);
+const readClosed = (ws = app.wsId, hostID = activeHostID()) => (ws ? normalizeClosed(store.get(closedKey(ws, hostID), [])) : []);
+function writeClosed(list, ws = app.wsId, hostID = activeHostID()) { if (ws) store.set(closedKey(ws, hostID), list); }
+
+function closeRecordOf(p, key) {
+  const u = p.info?.unmanaged || p.info?.unmanagedExited;
+  const a = p.info?.agent;
+  const source = a ? a.source : u?.session?.source;
+  const card = a ? app.agents.get(a.run) : null;
+  const kind = a ? 'agent' : u?.engine ? 'unmanaged' : 'shell';
+  const tab = tabOf(p.ctx, key);
+  const cwd = p.info?.cwdNow || p.info?.cwd || '';
+  return {
+    kind, context: p.ctx || '', cwd, title: p.label(), pinned: p.info?.pinned === true, pane: key,
+    tabId: tab?.id || null, placement: tab ? placementOf(tab.tree, key) : null,
+    tabIndex: tab ? ctxUi(p.ctx).tabs.indexOf(tab) : null,
+    engine: a?.engine || u?.engine || '',
+    profile: a?.profile || u?.name || '',
+    session: a?.session || u?.session?.id || '',
+    ...(source ? { source } : {}),
+    run: a?.run || '',
+    // Leader mode is restorable through POST /api/sessions/{id}/resume. A fork
+    // or race membership is not: record it only so the reopen can say so.
+    leader: a?.leader === true || card?.leader === true,
+    fork: a?.fork || card?.fork?.run || '',
+    race: raceOfRun(app.agents.values(), a?.run || ''),
+    closedAt: new Date().toISOString(),
+  };
+}
+function recordClosedPane(p, key, rec = closeRecordOf(p, key), ws = app.wsId, hostID = p.hostID) {
+  writeClosed(recordClosed(readClosed(ws, hostID), rec), ws, hostID);
+}
+// A deleted workspace's ended terminals (FT15-01): records built from the
+// delete plan, kept under that workspace for when it is restored. Several
+// are one batch (FT46-01): one row, reopened together, one of the 20 places.
+export function recordClosedTerminals(ws, recs, hostID = activeHostID()) {
+  const batch = recs.length > 1 ? newClosedId() : '';
+  let list = readClosed(ws, hostID);
+  for (const rec of [...recs].reverse()) list = recordClosed(list, batch ? { ...rec, batch, why: 'workspace' } : rec);
+  writeClosed(list, ws, hostID);
+}
+// By entry id: members of one batch may share an identity key (two shells at
+// the same cwd). Records written before ids existed fall back to the key.
+function forgetClosed(rec, ws = app.wsId, hostID = activeHostID()) {
+  if (!ws) return;
+  const key = recordKey(rec);
+  writeClosed(readClosed(ws, hostID).filter((x) => (rec.id ? x.id !== rec.id : recordKey(x) !== key)), ws, hostID);
+}
+
+const closedKindLabel = (r) => (r.kind === 'shell' ? '终端' : r.kind === 'unmanaged' ? `${cliLabel(r.profile || r.engine)}（未托管）` : `${cliLabel(r.profile)} Agent`);
+
+// FT46-02: other pane kinds add their own 最近关闭 entries (browser.js: web
+// tabs) and take ⌘⇧T while one of their panes has the focus.
+const closedSections = [];
+const reopenHandlers = [];
+export const addClosedSection = (fn) => { closedSections.push(fn); };
+export const addReopenHandler = (fn) => { reopenHandlers.push(fn); };
+
+const closedRow = (rec, onclick) => h('button.list-row.session-row.closed-row', {
+  type: 'button', role: 'listitem', 'aria-label': `${rec.title || basename(rec.cwd)}，${shortCwd(rec.cwd)}，${whenText(rec.closedAt)}`,
+  title: `${rec.title || ''}\n${rec.cwd}\n关闭于 ${fullText(rec.closedAt)}`, onclick,
+},
+  h('span.closed-logo', rec.kind === 'shell' ? icon('terminal') : cliLogo(rec.profile || rec.engine, rec.engine)),
+  h('span.session-main', h('span.nm', rec.title || basename(rec.cwd)), h('span.sub', `${closedKindLabel(rec)} · ${shortCwd(rec.cwd)}`)),
+  timeTag(rec.closedAt, { cls: '.session-time' }));
+const batchName = (g) => `${g.recs.length} 个终端 · ${BATCH_WHY[g.why] || '批量关闭'}`;
+// The head of 最近关闭 as the empty-tab button names it.
+const closedHeadName = (g) => (g.recs.length > 1 ? batchName(g) : g.recs[0].title || basename(g.recs[0].cwd));
+
+// A batch is one row (reopen all) with a disclosure that lists its members,
+// each reopened on its own (FT46-01).
+function openRecentlyClosed() {
+  if (!app.wsId) return false;
+  const groups = groupClosed(readClosed());
+  let ctl = null;
+  const pick = (fn) => () => { ctl?.close(null); fn(); };
+  const extra = closedSections.map((fn) => fn(() => ctl?.close(null))).filter(Boolean);
+  if (!groups.length && !extra.length) { toast('没有最近关闭的终端'); return false; }
+  const rows = h('div.session-list', { role: 'list', 'aria-label': '最近关闭的终端' });
+  for (const g of groups) {
+    if (g.recs.length === 1) { rows.append(closedRow(g.recs[0], pick(() => reopenClosed(g.recs[0])))); continue; }
+    const names = g.recs.map((r) => r.title || basename(r.cwd)).join('、');
+    const members = h('div.closed-members', { role: 'list', hidden: true, 'aria-label': batchName(g) },
+      g.recs.map((r) => closedRow(r, pick(() => reopenClosed(r)))));
+    const toggle = h('button.icon-btn.closed-expand', {
+      type: 'button', 'aria-expanded': 'false', 'aria-label': `展开这 ${g.recs.length} 个`, title: '展开，单独重新打开其中一个',
+      onclick: () => {
+        const open = members.hidden;
+        members.hidden = !open;
+        toggle.setAttribute('aria-expanded', String(open));
+        toggle.setAttribute('aria-label', `${open ? '收起' : '展开'}这 ${g.recs.length} 个`);
+      },
+    }, icon('chevronDown'));
+    rows.append(h('div.closed-batch', { role: 'listitem' },
+      h('div.closed-batch-head',
+        h('button.list-row.session-row.closed-row', {
+          type: 'button', 'aria-label': `重新打开这 ${g.recs.length} 个：${names}，${whenText(g.recs[0].closedAt)}`,
+          title: `${names}\n关闭于 ${fullText(g.recs[0].closedAt)}`, onclick: pick(() => reopenBatch(g)),
+        },
+          h('span.closed-logo', icon('restore')),
+          h('span.session-main', h('span.nm', batchName(g)), h('span.sub', names)),
+          timeTag(g.recs[0].closedAt, { cls: '.session-time' })),
+        toggle),
+      members));
+  }
+  modal({
+    title: extra.length ? '最近关闭' : '最近关闭的终端',
+    body: extra.length ? h('div', groups.length ? rows : null, ...extra) : rows,
+    buttons: [{ label: '关闭', value: null }],
+    init: (c) => { ctl = c; },
+  });
+  return true;
+}
+
+// ⌘⇧T reopens the newest entry: a whole batch when it is one.
+function reopenLastClosed() {
+  const [g] = groupClosed(readClosed());
+  if (!g) { toast('没有最近关闭的终端'); return false; }
+  return g.recs.length > 1 ? reopenBatch(g) : reopenClosed(g.recs[0]);
+}
+
+// A pane for a terminal the server just created or resumed; false when the
+// page already shows it (rebuilt while the request ran, BH2-06).
+function adoptReopened(info, ctx) {
+  info = withHost(info);
+  if (panes.has(termKey(info.id))) return false;
+  app.terms.set(info.id, info);
+  termCtx.set(info.id, ctx);
+  const p = PANE_TYPES.get('terminal').create({ k: 'terminal', id: info.id });
+  panes.set(p.key, p);
+  return true;
+}
+
+function placeReopened(info, ctx, rec) {
+  // The terminal list may already show it: focus that pane, never a second copy.
+  if (!adoptReopened(info, ctx)) { focusTerminal(info.id); return; }
+  const key = termKey(info.id);
+  const c = ctxUi(ctx);
+  const tab = rec.tabId ? c.tabs.find((t) => t.id === rec.tabId) : null;
+  const tree = tab ? reinsert(tab.tree, rec.placement, { k: 'terminal', id: info.id }) : null;
+  if (tab && tree) { tab.tree = tree; tab.focus = key; c.active = tab.id; }
+  else {
+    // A batch member reopened on its own (expanded row, or a retry after a
+    // partial batch reopen) goes back to its recorded tab position.
+    const free = rec.slot && rec.tabId && !c.tabs.some((t) => t.id === rec.tabId);
+    const next = { id: free ? rec.tabId : 'tab-' + info.id, tree: { k: 'terminal', id: info.id }, focus: key };
+    c.tabs.splice(rec.slot ? slotIndex(c.tabs.map((t) => t.id), rec.slot.prev) : reopenIndex(rec, c.tabs.length), 0, next);
+    c.active = next.id;
+  }
+  saveUiNow();
+  renderContext(ctx);
+  renderTabs();
+  // focusTerminal switches context when the record belonged to another one.
+  focusTerminal(info.id);
+  bus.emit('terminals-changed');
+}
+
+const reopenCtx = (rec) => (rec.context && contextExists(app.ws, rec.context) ? rec.context : contextOf(app.ws, rec.cwd) || cur());
+// A shell is a new process in the recorded cwd (the old one is gone). An
+// Agent resumes its recorded native session in the recorded profile; when
+// that session is gone the user gets an explicit error and no empty session.
+// Resolves to {info} (the record is consumed: the server already created it,
+// even if the page moved on, so a shell is never offered twice), {running,
+// error} for a 409 naming the terminal that already runs it, or {error}.
+async function startReopen(rec, ws, ctx, hostID = activeHostID()) {
+  const hostApi = apiFor(hostID);
+  if (rec.kind !== 'shell' && !rec.session) {
+    return { missing: true, error: `${rec.kind === 'agent' ? '这个 Agent' : '这个未托管 Agent'}没有可恢复的原生会话` };
+  }
+  // Only a plain terminal's explicit user name is restored here. Managed
+  // Agents keep the resume API's trusted manifest inheritance; a saved
+  // automatic label (including old records without pinned) is never pinned.
+  const title = rec.kind !== 'agent' && rec.pinned === true
+    && typeof rec.title === 'string' && rec.title.trim() ? { title: rec.title } : {};
+  try {
+    const info = rec.kind === 'shell'
+      ? await hostApi.createTerminal({ ws, cwd: rec.cwd, context: ctx, ...title, ...size() })
+      : await hostApi.resumeSession(rec.session, {
+        // Cached display metadata is not a new launch choice. The server
+        // restores the trusted session's profile and LD mode together.
+        ws, engine: rec.engine, ...(rec.source ? { source: rec.source } : {}), profile: '', context: ctx, ...title, ...size(),
+      });
+    forgetClosed(rec, ws, hostID);
+    return { info: withHost(info, hostID) };
+  } catch (e) {
+    return { running: e.status === 409 ? e.body?.terminal || '' : '', error: errorLine(e), err: e };
+  }
+}
+
+// The list button and the shortcut can be pressed twice before the first
+// request returns; one reopen (or batch) at a time, never two shells.
+let reopening = false;
+async function reopenClosed(rec) {
+  // The host and workspace the reopen began on: every request goes to that
+  // host and the closed record is taken out of that place's list (S2/S3).
+  const focus = focusRef();
+  const ws = focus.wsID;
+  if (!ws || !rec || reopening) return false;
+  reopening = true;
+  try {
+    const ctx = reopenCtx(rec);
+    if (!ctx) { toast('原目录已不在这个工作区，无法重新打开', 'err'); return false; }
+    const r = await startReopen(rec, ws, ctx, focus.hostID);
+    if (r.missing) { toast(r.error + '，无法重新打开', 'warn'); return false; }
+    if (!stillFocused(focus)) return false;
+    if (!r.info) {
+      // Already running in another terminal: go there instead of a second CLI.
+      if (r.running && focusTerminal(r.running)) {
+        toast('这个会话已在运行，已切到它的终端');
+        forgetClosed(rec, ws, focus.hostID);
+        return true;
+      }
+      toastError(`${rec.kind === 'shell' ? '重新打开' : '恢复会话'}失败：`, r.err);
+      return false;
+    }
+    forgetClosed(rec, ws, focus.hostID);
+    if (!stillFocused(focus)) return false;
+    placeReopened(r.info, ctx, rec);
+    if (rec.kind !== 'shell') {
+      bus.emit('agents-changed');
+      // The resume API restores the native conversation, not the task/fork
+      // relationships; say so instead of silently presenting a standalone Agent.
+      if (rec.race || rec.fork) toast('已作为独立 Agent 恢复，不再属于同题比较/分叉');
+    }
+    return true;
+  } finally {
+    reopening = false;
+  }
+}
+
+// FT16-02: 「续接并送达」 in the queue dialog of an Agent whose terminal was
+// closed or exited: resume its session; the new run takes the queue over.
+export function resumeRun(run) {
+  const open = [...panes].find(([, p]) => p.kind === 'terminal' && p.info?.agent?.run === run);
+  const rec = readClosed().find((r) => r.run === run) || (open && closeRecordOf(open[1], open[0]));
+  if (!rec?.session) { toast('找不到这个 Agent 的原生会话，请从会话历史里续接', 'warn'); return Promise.resolve(false); }
+  return reopenClosed(rec);
+}
+
+// FT46-01: every member of a batch is created or resumed at once, then all
+// tabs are placed in one render: each recorded tab's split tree is rebuilt
+// with the terminals that came back (leaves that did not collapse away). A tab
+// that is still open (收拾 closed only some of its panes) gets its layout back
+// when it holds nothing the recorded tree did not; otherwise the reopened
+// panes form a new tab at the recorded position.
+async function reopenBatch(g) {
+  const focus = focusRef(), ws = focus.wsID;
+  if (!ws || reopening) return false;
+  reopening = true;
+  try {
+    const jobs = g.recs.map((rec) => ({ rec, ctx: reopenCtx(rec) }));
+    const results = await Promise.all(jobs.map((j) => (j.ctx ? startReopen(j.rec, ws, j.ctx, focus.hostID) : { error: '原目录已不在这个工作区' })));
+    if (!stillFocused(focus)) return false;
+    const opened = [], failed = [];
+    let already = 0;
+    jobs.forEach((j, i) => {
+      const r = results[i];
+      if (r.info) opened.push({ ...j, info: r.info });
+      else if (r.running && app.terms.has(r.running)) { forgetClosed(j.rec, ws, focus.hostID); already++; }
+      else failed.push(j.rec);
+    });
+    const tabs = new Map();
+    for (const o of opened) {
+      if (!adoptReopened(o.info, o.ctx)) continue;
+      const id = o.ctx + '\u0000' + (o.rec.tabId || o.rec.id);
+      if (!tabs.has(id)) tabs.set(id, { ctx: o.ctx, tabId: o.rec.tabId, slot: o.rec.slot, items: [] });
+      tabs.get(id).items.push(o);
+    }
+    const placed = [];
+    // Leftmost first, so each finds the tabs before it already back.
+    for (const t of [...tabs.values()].sort((a, b) => (a.slot?.prev.length ?? 1e9) - (b.slot?.prev.length ?? 1e9))) {
+      const c = ctxUi(t.ctx);
+      const map = new Map(t.items.map((o) => [o.rec.pane, { k: 'terminal', id: o.info.id }]));
+      const live = t.tabId ? c.tabs.find((x) => x.id === t.tabId) : null;
+      const recorded = new Set(t.slot ? leafKeys(t.slot.tree) : []);
+      const merge = live && leafKeys(live.tree).every((k) => recorded.has(k));
+      if (merge) for (const n of leaves(live.tree)) map.set(paneKey(n), n);
+      const tree = t.slot ? rebuildTree(t.slot.tree, map) : null;
+      const first = t.items[0].info.id;
+      if (merge) { live.tree = tree; live.focus = termKey(first); placed.push({ ctx: t.ctx, tab: live, term: first }); continue; }
+      // No recorded layout (or none of its leaves matched): one tab per terminal.
+      const trees = tree ? [tree] : t.items.map((o) => ({ k: 'terminal', id: o.info.id }));
+      const free = t.tabId && !c.tabs.some((x) => x.id === t.tabId);
+      const at = t.slot ? slotIndex(c.tabs.map((x) => x.id), t.slot.prev) : c.tabs.length;
+      trees.forEach((tr, i) => {
+        const id = tree ? first : tr.id;
+        const tab = { id: free && i === 0 ? t.tabId : 'tab-' + id, tree: tr, focus: termKey(id) };
+        c.tabs.splice(at + i, 0, tab);
+        placed.push({ ctx: t.ctx, tab, term: id });
+      });
+    }
+    if (placed.length) {
+      saveUiNow();
+      const owner = document.activeElement;
+      for (const ctx of new Set(placed.map((x) => x.ctx))) renderContext(ctx);
+      // One restored tab becomes the active one; several come back around the
+      // tab the user is on. Another context is switched to (focusTerminal).
+      const head = placed[0];
+      if (placed.length === 1 || head.ctx !== cur()) ctxUi(head.ctx).active = head.tab.id;
+      renderTabs();
+      const active = document.activeElement;
+      if (head.ctx !== cur() || placed.length === 1) focusTerminal(head.term);
+      else if (owner && (!active || active === document.body || active === owner)) {
+        // Rebuilding the current split re-parents the focused pane. Give the
+        // keyboard back only when that rebuild dropped it, as settleWorkspace does.
+        if (owner.isConnected && owner.getClientRects().length) { if (owner !== active) owner.focus({ preventScroll: true }); }
+        else focusActive();
+      }
+      bus.emit('terminals-changed');
+    }
+    if (opened.some((o) => o.rec.kind !== 'shell')) bus.emit('agents-changed');
+    const n = opened.length;
+    const bits = [n ? `已重新打开 ${n} 个终端` : '没有重新打开终端'];
+    if (already) bits.push(`${already} 个会话已在运行`);
+    if (failed.length) bits.push(`${failed.length} 个未能打开（${failed.map((r) => `「${r.title || basename(r.cwd)}」`).join('、')}），仍在「最近关闭」里`);
+    if (opened.some((o) => o.rec.race || o.rec.fork)) bits.push('同题比较/分叉成员已作为独立 Agent 恢复');
+    toast(bits.join('；'), failed.length ? 'warn' : undefined);
+    return n > 0;
+  } finally {
+    reopening = false;
+  }
+}
+
+// FT110-02 在此重新打开: a plain shell that ended starts again in its own
+// pane (same tab and split, swapPaneTerminal), in the directory it ended in;
+// its last output stays above the new prompt. Pressed twice before the
+// create returns, it still makes one shell.
+const PREV_LINES = 500;
+const reopeningHere = new WeakSet();
+function canOpenExitedAgentShell(p) {
+  const card = p?.agent && p.card();
+  const reason = endReason(card)?.key;
+  return p?.info?.alive === false && card?.terminal === p.id && Number.isInteger(card.exitCode) && (reason === 'exit' || reason === 'signal' || reason === 'oom');
+}
+async function openExitedAgentShell(p) {
+  if (!canOpenExitedAgentShell(p) || reopeningHere.has(p) || p.hostID !== activeHostID() || p.ws !== app.wsId) return false;
+  reopeningHere.add(p);
+  try { return !!await newTerminal(p.info.cwd, { source: p.id }); }
+  finally { reopeningHere.delete(p); }
+}
+async function reopenHere(p) {
+  const hostApi = apiFor(activeHostID());
+  if (!p || p.agent || p.info?.alive || reopeningHere.has(p)) return false;
+  const ws = app.wsId, ctx = p.ctx, key = p.key;
+  if (!ws || !tabOf(ctx, key)) return false;
+  reopeningHere.add(p);
+  try {
+    // Where it ended: its last OSC 7 report, else the last cwdNow the page
+    // read while it ran (after the exit ptyd says the start directory), else
+    // where it started. Outside this workspace's roots: where it started.
+    const inWs = (d) => !!d && !!contextOf(app.ws, d);
+    const cwd = [p.oscCwd, p.info?.cwdNow, p.info?.cwd].find(inWs) || defaultRoot(ctx);
+    const prev = prevOutputTail(paneOutput(p)?.text || '', PREV_LINES);
+    const code = p.info?.exitCode;
+    let info;
+    try { info = await hostApi.createTerminal({ ws, cwd, context: ctx, cols: p.term?.cols || 80, rows: p.term?.rows || 24 }); }
+    catch (e) { if (app.wsId === ws) toastError('重新打开失败：', e); return false; }
+    if (app.wsId !== ws || panes.get(key) !== p) { if (app.wsId === ws) adoptTerminal(info); return false; }
+    swapPaneTerminal(p, { ...info, oldTerminalFree: true });
+    panes.get(termKey(info.id))?.showPrev(prev, code);
+    return true;
+  } finally {
+    reopeningHere.delete(p);
+  }
+}
+
+function paneOutput(pane) {
+  const term = pane?.term;
+  if (!term) return null;
+  const buffer = term.buffer.active;
+  return { ...exportSnapshot(buffer, term.cols), alternate: buffer.type === 'alternate', cut: bufferCut(buffer, term.rows, term.options.scrollback) };
+}
+
+async function confirmLargeOutput(out, action) {
+  if (out.lines <= MAX_EXPORT_LINES) return true;
+  return confirmDialog('输出很长', `共 ${out.lines} 行，确定${action}？`, { ok: action });
+}
+
+async function copyAllOutput(pane) {
+  const out = paneOutput(pane);
+  if (!out?.text) { toast('终端没有可复制的输出'); return false; }
+  if (!(await confirmLargeOutput(out, '复制'))) return false;
+  return copyText(out.text, out.alternate ? '已复制当前屏幕（全屏程序只复制当前屏，不含回滚）' : out.cut ? `已复制，${cutNote(out.lines)}` : '已复制全部输出');
+}
+
+// Blob + <a download>. Chromium saves it directly; inside the Mac shell the
+// navigation becomes a WKDownload, whose existing NSSavePanel channel
+// (Loom/BrowserDownloads.swift) asks for the destination.
+export function downloadText(name, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+  const a = h('a', { href: url, download: name, rel: 'noopener' });
+  a.style.display = 'none';
+  // native-overlay-exempt: empty download link, clicked and removed synchronously.
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  return true;
+}
+
+async function saveAllOutput(pane) {
+  const out = paneOutput(pane);
+  if (!out?.text) { toast('终端没有可保存的输出'); return false; }
+  if (!(await confirmLargeOutput(out, '保存'))) return false;
+  const name = exportFilename(pane.label());
+  downloadText(name, out.cut ? withCutNote(out.text, out.lines) : out.text); // FT60-06
+  toast(`已保存 ${name}${out.alternate ? '（当前屏幕）' : out.cut ? `，${cutNote(out.lines)}` : ''}`);
+  return true;
+}
+
+// The menu's 「粘贴」 reads the clipboard itself (the browser may ask once);
+// images still need ⌘V, which carries the file.
+async function pasteFromMenu(pane) {
+  let text;
+  try { text = await navigator.clipboard.readText(); } catch (e) { toastError(`无法读取剪贴板（`, e, { kind: 'warn', suffix: '），请用 ⌘V 粘贴' }); return; }
+  if (!text) { toast('剪贴板里没有文本', 'warn'); return; }
+  pane.focus();
+  if (!pane.pasteText(text)) pane.pasteRaw(text);
+}
+// Feature modules add items after 「复制选中内容」 (quote.js: 「引用给 Agent」);
+// each fn(pane, selection) returns a menu item or null.
+export const terminalMenuExtras = [];
+function openTerminalMenu(pane, x, y) {
+  const selection = pane.term?.hasSelection() ? pane.term.getSelection() : '';
+  const tidy = selection ? pane.tidySelection() : null; // FT69-02
+  contextMenu(x, y, [
+    selection && { label: '复制选中内容', icon: 'copy', onClick: () => copyText(tidy ?? selection) },
+    tidy !== null && { label: '复制原样', icon: 'copy', title: '保留 TUI 的缩进、⏺ / ⎿ 标记和行尾空格', onClick: () => copyText(selection) },
+    selection && { label: '作为 JSON 查看', icon: 'code', onClick: () => import('./data-viewer.js').then((m) => m.viewJSON(selection, { copy: copyText })).catch((e) => toastError('打开 JSON 查看器失败：', e)) },
+    ...terminalMenuExtras.map((fn) => fn(pane, selection)),
+    pane.info.alive && navigator.clipboard?.readText && { label: '粘贴', icon: 'paste', onClick: () => pasteFromMenu(pane) },
+    { label: '复制全部输出', icon: 'copy', onClick: () => copyAllOutput(pane) },
+    { label: '保存输出为文件…', icon: 'file', onClick: () => saveAllOutput(pane) },
+    // FT160-01
+    broadcastMember(pane) !== null && { label: broadcastMember(pane) ? '本窗格不参与广播' : '本窗格重新参与广播', icon: 'send', onClick: () => setBroadcastMember(pane, !broadcastMember(pane)) },
+    answerable(pane.card()) && { label: '查看回答里的表格', icon: 'layout', title: '把 Agent 最近一条回答里的 Markdown 表格按原文显示，可复制为 TSV', onClick: () => openAnswer(answerSource(pane), { tables: true }) },
+    '-',
+    { label: isFloating(pane) ? '放回原位置' : '放入浮动终端', icon: 'terminal', onClick: () => isFloating(pane) ? floating.close() : floating.open(pane) },
+    !isFloating(pane) && { label: '向右拆分', icon: 'splitH', onClick: () => split(pane.key, 'h') },
+    !isFloating(pane) && { label: '向下拆分', icon: 'splitV', onClick: () => split(pane.key, 'v') },
+    !isFloating(pane) && splitRemoteItem(pane),
+    !isFloating(pane) && unsplitItems(activeTab(), pane.key)[0],
+    !isFloating(pane) && zoomItem(pane.key),
+    { label: '复制当前目录', icon: 'copy', onClick: () => copyText(pane.info.cwdNow || pane.info.cwd, '已复制当前目录') },
+    '-',
+    isFloating(pane) ? { label: '关闭浮层并放回终端', icon: 'restore', onClick: () => floating.close() } : { label: '关闭终端', icon: 'x', danger: true, onClick: () => closePane(pane.key) },
+  ].filter(Boolean), { label: '终端操作' });
+}
+
+// ---------- frame ----------
+export function initTerminals(area) {
+  root = area;
+  tabsEl = h('div.tabs', { role: 'tablist', 'aria-label': '终端标签' });
+  tabsEl.addEventListener('scroll', () => fadeTabs());
+  // ST-05: an ordinary mouse wheel scrolls the strip sideways (its scrollbar
+  // is hidden); a trackpad's own horizontal swipe is left alone.
+  tabsEl.addEventListener('wheel', (e) => {
+    if (!e.deltaY || Math.abs(e.deltaX) > Math.abs(e.deltaY) || tabsEl.scrollWidth <= tabsEl.clientWidth) return;
+    e.preventDefault();
+    tabsEl.scrollLeft += e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+  }, { passive: false });
+  // Any width change (window, sidebar or editor drag, a new tab) keeps the
+  // current tab in view. Next frame, not inside the callback: fadeTabs shows
+  // or hides the 「更多标签」 button, which resizes the strip again (WebKit
+  // reports that as a ResizeObserver loop error).
+  let stripFrame = 0;
+  new ResizeObserver(() => {
+    if (stripFrame) return;
+    stripFrame = requestAnimationFrame(() => { stripFrame = 0; scrollIntoStrip(tabsEl, tabsEl.querySelector('[aria-selected="true"]')); fadeTabs(); });
+  }).observe(tabsEl);
+  tabsEl.addEventListener('pointerleave', () => tabsEl.style.removeProperty('--tab-w'));
+  window.addEventListener('resize', () => fadeTabs());
+  addBtn = h('button.tab-new', { type: 'button', title: `新建终端、浏览器或 Agent (${shortcutOf('newTerminal')})；按住 ${isMac ? 'Option' : 'Alt'} 点击可选任意根目录`, 'aria-label': '新建终端、浏览器或 Agent', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
+    onclick: (e) => openAddMenu(e.currentTarget, { any: e.altKey }) }, icon('plus'));
+  moreBtn = h('button.tab-more', { type: 'button', hidden: true, title: '更多标签', 'aria-label': '更多标签', 'aria-haspopup': 'menu', onclick: (e) => openMoreTabs(e.currentTarget) }, icon('chevronDown'));
+  const tabbar = h('div.tabbar', tabsEl, moreBtn, addBtn, tileJoinButton(), h('div.fill'),
+    h('div.tools',
+      h('button.icon-btn', { type: 'button', title: '窗格布局', 'aria-label': '窗格布局', 'aria-haspopup': 'menu', onclick: (e) => {
+        const r = e.currentTarget.getBoundingClientRect();
+        contextMenu(r.left, r.bottom, [
+          { label: '向右拆分', icon: 'splitH', key: shortcutOf('splitTerminal'), onClick: () => splitFocused('h') },
+          { label: '向下拆分', icon: 'splitV', key: shortcutOf('splitTerminalDown'), onClick: () => splitFocused('v') },
+          { label: '均分窗格', icon: 'layout', onClick: () => { const tab = T()?.tabs.find((t) => t.id === T().active); if (tab) equalizeTab(tab); } },
+          zoomItem(layoutFocus()),
+          ...(activeTab() ? [...unsplitItems(activeTab(), layoutFocus()), '-', { label: '关闭窗格', icon: 'x', key: shortcutOf('closeTab'), danger: true, onClick: () => closeFocused() }] : []),
+        ]);
+      } }, icon('layout')),
+      codeBtn = h('button.icon-btn', { type: 'button', hidden: !hasCap(CAP.editor), title: `显示/隐藏编辑器 (${shortcutOf('toggleCode')})`, 'aria-label': 'VS Code', 'aria-pressed': 'true', onclick: () => bus.emit('toggle-code') }, icon('sidebarRight'))));
+  bus.on('code-visibility', (shown) => codeBtn.setAttribute('aria-pressed', String(!!shown)));
+  bus.on('caps', () => { codeBtn.hidden = !hasCap(CAP.editor); });
+  tabsEl.addEventListener('keydown', (e) => {
+    const tabs = T()?.tabs || [];
+    const i = tabs.findIndex((t) => t.id === T().active);
+    // ⌘⇧←/→ (Ctrl+Shift elsewhere): the keyboard way to move a tab (ST-07).
+    if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && e.shiftKey && (isMac ? e.metaKey : e.ctrlKey) && i >= 0) {
+      e.preventDefault();
+      const tab = tabs[i];
+      reorderTab(tab, i + (e.key === 'ArrowRight' ? 1 : -1));
+      tabsEl.querySelector(`[data-tab="${CSS.escape(tab.id)}"]`)?.focus();
+      return;
+    }
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const n = tabs[(i + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+      if (n) {
+        activate(n.id);
+        // N-8: arrow-key tab switching does not emit terminal-focus, so the
+        // shell would keep suppressing the previous run's notifications.
+        window.__loomPublishVisible?.();
+        tabsEl.querySelector(`[data-tab="${CSS.escape(n.id)}"]`)?.focus();
+      }
+    } else if ((e.key === 'Home' || e.key === 'End') && tabs.length && e.target.classList.contains('tab')) {
+      // ST-15: first / last tab, like every other tablist.
+      e.preventDefault();
+      const n = tabs[e.key === 'Home' ? 0 : tabs.length - 1];
+      activate(n.id);
+      window.__loomPublishVisible?.();
+      tabsEl.querySelector(`[data-tab="${CSS.escape(n.id)}"]`)?.focus();
+    } else if (e.key === 'Enter' || e.key === ' ') { if (e.target.classList.contains('tab')) { e.preventDefault(); focusActive(); } }
+    else if (e.key === 'Delete') {
+      // A strip drag can leave the keyboard on a tab it did not activate.
+      const t = tabs.find((tab) => tab.id === e.target.closest('.tab')?.dataset.tab);
+      if (t) { e.preventDefault(); closeTab(t.id); }
+    }
+    // A-02: the tab menu and rename without a mouse (the sidebar's ContextMenu / ⇧F10, F2).
+    else if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey) || e.key === 'F2') {
+      const el = e.target.closest('.tab');
+      const tab = el && tabs.find((t) => t.id === el.dataset.tab);
+      const p = tabLabelPane(tab);
+      if (!p) return;
+      e.preventDefault();
+      if (e.key === 'F2') { rename(p); return; }
+      const r = el.getBoundingClientRect();
+      tabMenu(r.left, r.bottom, tab, p);
+    }
+  });
+  bodyEl = h('div.term-body');
+  root.append(tabbar, bodyEl);
+  floating = new FloatingTerminal({
+    save: (state) => { app.ui.floatingTerminal = sanitizeFloatingTerminal(state); saveUiNow(); },
+    pin: (p, on) => on ? pool.pin(poolKey(p.id, p.hostID)) : pool.unpin(poolKey(p.id, p.hostID)),
+    // 窗格被搬进浮层后原 tabview 里只剩占位，小 × 的显隐要立刻重算。
+    layoutChanged: () => syncPaneCloseButtons(),
+    search: (p) => p && openTerminalSearch(p),
+    focus: () => { if (!focusActive()) addBtn?.focus(); },
+    dragEnded: () => resizeGate.dragEnded(),
+    returnPane: (p, state, focus) => {
+      if (p.hostID !== activeHostID() || p.ws !== app.wsId) return;
+      termCtx.set(p.id, state.ctx);
+      if (spaces.has(state.ctx)) renderContext(state.ctx);
+      if (focus && visiblePane(p.key)) p.focus();
+    },
+    resolve: async (state) => {
+      const info = await apiFor(state.hostID).terminal(state.id);
+      if (info.ws !== state.ws) throw new Error('终端已移动到其它工作区，请从原标签重新浮动');
+      let pane = pool.get(poolKey(state.id, state.hostID));
+      if (!pane) {
+        pane = new TerminalPane({ ...info, hostID: state.hostID });
+        pool.add(poolKey(state.id, state.hostID), pane);
+      }
+      return pane;
+    },
+  });
+  registerFloatingTerminalCommands(floating, focusedPane);
+  bus.on('workspace', carryFloatingLayout);
+  // An ssh session can drop without a keypress or server event. Manual CLIs
+  // use the sidebar's shared observation below so every view gets one state.
+  setInterval(() => {
+    if (document.hidden) return;
+    for (const p of panes.values()) {
+      if (p.kind === 'terminal' && p.info?.alive && !p.agent && p.info.remote) p.refreshCwd();
+    }
+  }, 3000);
+  bus.on('agent-terminals', (list, hostID) => {
+    if (!hostFocused(hostID)) return;
+    for (const t of list) {
+      const p = floating?.pane?.hostID === hostID && floating.pane.id === t.id ? floating.pane : t.ws === app.wsId ? panes.get(termKey(t.id)) : null;
+      // Managed panes normally use run events. A released Agent is the one
+      // exception: this read carries its transition to an ordinary shell.
+      if (p?.kind === 'terminal' && (!p.agent || !t.agent)) p.observeTerminal(t);
+    }
+  });
+  blockMenu = installCommandBlocks({
+    register, isMac,
+    focused: focusedPane,
+    focusRef,
+    targets: (p) => contextTerminals(p.ctx),
+    // delivery.js pulls in the Agent views; loaded on first use.
+    deliver: (o) => import('./delivery.js').then((m) => m.deliver(o)),
+    focusTerminal, toast, contextMenu,
+    copy: copyText,
+    // FT60-06: 「保存这条命令的输出…」 through the same download as the pane's.
+    save: (title, text) => { const name = exportFilename(title); downloadText(name, text); return name; },
+    rerun: (pane, command) => (blockRerun ? blockRerun(pane, command) : false),
+    handoff: {
+      on: () => !!blockHandoff?.on(),
+      cached: (pane) => blockHandoff?.cached(pane) || null,
+      load: (pane) => blockHandoff.load(pane),
+      set: (pane, seq, on) => blockHandoff.set(pane, seq, on),
+    },
+  });
+  installTermSearch({
+    register, isMac, focusedPane, paneOf, revealPane, toast,
+    openTerminalSearch,
+    isActivePane: (pane) => {
+      if (isFloating(pane)) return floating.hasFocus();
+      const tab = activeTab();
+      return pane.ctx === cur() && !!tab && panes.get(tab.focus || leafKeys(tab.tree)[0]) === pane;
+    },
+  });
+  installTermHints({ register, focusedPane, toast });
+  // FT19-01 平铺显示 / 均分窗格: layout-only edits of the current context's tabs.
+  installTile({
+    register, shortcutOf, paneKey, leafKeys, stopBroadcast, paneChips,
+    tabs: () => (workspaceState === 'ready' && cur() ? T() : null),
+    tabsOf: (ctx) => (workspaceState === 'ready' && app.ui.contexts[ctx]) || null,
+    cur: () => cur(),
+    want: (ctx) => bus.emit('want-context', ctx),
+    wsId: () => app.wsId,
+    pane: (k) => panes.get(k),
+    commit: (active) => {
+      const c = T();
+      c.active = active;
+      for (const t of c.tabs) reconcileBroadcast(t);
+      saveUiNow();
+      renderContext(cur());
+      if (active) activate(active);
+      focusActive();
+      bus.emit('terminals-changed');
+    },
+  });
+  // v1.37: broadcast input to the tab's other plain shells. The shortcut is
+  // a toggle; the two palette entries name the two directions explicitly.
+  // K-05: with a browser pane focused the key opens the inspector instead (browser.js browserInspect).
+  register('broadcastInput', {
+    title: '广播输入到本标签的所有终端', icon: 'send', category: '终端', key: 'Mod+Alt+I',
+    enabled: () => { if (getCommand('browserInspect')?.enabled?.()) return true; const tab = activeTab(); return !!tab?.tree && (broadcasting(tab) || broadcastPanesOf(tab).length >= 2); },
+    run: () => runCommand('browserInspect') || toggleBroadcast(),
+  });
+  // FT60-02: back to the newest output from anywhere in the scrollback.
+  // ⌘End as in Terminal.app and iTerm2 (Ctrl+End elsewhere; in a terminal
+  // the Ctrl+Alt alias, plain Ctrl+End stays the shell's).
+  register('scrollTerminalBottom', {
+    title: '滚到最底部', icon: 'chevronDown', category: '终端', key: 'Mod+End',
+    enabled: () => { const p = focusedPane(); return p?.kind === 'terminal' && !!p.term; },
+    run: () => { const p = focusedPane(); if (p?.kind !== 'terminal' || !p.term) return false; p.scrollToBottom(); return true; },
+  });
+  // FT160-01: one pane out of (or back into) the tab's broadcast.
+  register('excludeBroadcastPane', {
+    title: '本窗格不参与广播', icon: 'send', category: '终端',
+    enabled: () => broadcastMember(focusedPane()) === true,
+    run: () => setBroadcastMember(focusedPane(), false),
+  });
+  register('includeBroadcastPane', {
+    title: '本窗格重新参与广播', icon: 'send', category: '终端',
+    enabled: () => broadcastMember(focusedPane()) === false,
+    run: () => setBroadcastMember(focusedPane(), true),
+  });
+  register('stopBroadcast', {
+    title: '停止广播', icon: 'send', category: '终端',
+    enabled: () => broadcasting(),
+    run: () => stopBroadcast(),
+  });
+  // A-02: the tab menu's rename and reset, reachable from the palette.
+  register('renameTerminal', {
+    title: '重命名终端', icon: 'edit', category: '终端', // F2 on a focused tab
+    enabled: () => focusedPane()?.kind === 'terminal',
+    run: () => rename(focusedPane()),
+  });
+  register('showAgentPlan', {
+    title: '查看 Agent 的计划', icon: 'task', category: 'Agent',
+    enabled: () => !!agentPlan(focusedPane()),
+    run: () => showPlanOf(focusedPane()),
+  });
+  register('resetAgentState', {
+    title: '重置 Agent 状态', icon: 'refresh', category: 'Agent',
+    enabled: () => !!focusedPane()?.agent,
+    run: () => { const p = focusedPane(); if (!p?.agent) return false; bus.emit('agent-reset', p.agent.run); return true; },
+  });
+  // Keyboard entry point for the Agent conversation rail. The terminal owns
+  // Tab, so the command palette (Ctrl+Shift+P) is the reliable way to reach
+  // the rail without stealing any terminal key.
+  register('focusAgentRail', {
+    title: '聚焦 Agent 终端滚动定位', icon: 'agents', category: 'Agent',
+    enabled: () => {
+      const rail = focusedPane()?.rail;
+      return !!rail && rail.el.dataset.state === 'available' && rail.shown.length > 0;
+    },
+    run: () => {
+      const rail = focusedPane()?.rail;
+      if (!rail || rail.el.dataset.state !== 'available' || !rail.shown.length) return false;
+      rail.el.focus();
+      return true;
+    },
+  });
+  // v1.41. On non-Mac the second spec (Ctrl+Alt+Shift+T) is the displayed one,
+  // so ⌘⇧T and Ctrl+Alt+Shift+T both reopen without conflicting with Ctrl+Shift+T.
+  registerAgentNotifyCommands(() => focusedPane()?.agent?.run);
+  // FT130-01: the Agent on screen, renamed in its tab like a terminal.
+  register('renameAgent', {
+    title: '重命名当前 Agent', icon: 'edit', category: 'Agent',
+    enabled: () => !!tabLabelPane(activeTab())?.agent,
+    run: () => rename(tabLabelPane(activeTab())),
+  });
+  register('reopenClosedTerminal', {
+    title: '重新打开关闭的终端', icon: 'restore', category: '终端',
+    key: ['Mod+Shift+T', 'Mod+Ctrl+Shift+T'],
+    enabled: () => !!app.wsId,
+    run: () => reopenHandlers.some((fn) => fn()) || reopenLastClosed(),
+  });
+  register('recentlyClosed', {
+    title: '最近关闭的终端…', icon: 'clock', category: '终端',
+    enabled: () => !!app.wsId,
+    run: () => openRecentlyClosed(),
+  });
+  register('tidyContext', {
+    title: '收拾这个上下文…', icon: 'check', category: '终端',
+    enabled: () => !!cur(),
+    run: () => openTidy(),
+  });
+  register('viewAgentAnswer', {
+    title: '查看 Agent 本轮回答', icon: 'eye', category: 'Agent',
+    // A browser or phone pane has no card: nothing to show.
+    enabled: () => answerable(focusedPane()?.card?.()),
+    run: () => openAnswer(answerSource(focusedPane())),
+  });
+  register('copyAgentAnswer', {
+    title: '复制 Agent 最后的回答（Markdown）', icon: 'copy', category: 'Agent',
+    enabled: () => answerable(focusedPane()?.card?.()),
+    run: () => copyAnswer(focusedPane().agent.run),
+  });
+  register('copyTerminalOutput', {
+    title: '复制全部输出', icon: 'copy', category: '终端',
+    enabled: () => !!focusedPane()?.term,
+    run: () => copyAllOutput(focusedPane()),
+  });
+  register('saveTerminalOutput', {
+    title: '保存输出为文件…', icon: 'file', category: '终端',
+    enabled: () => !!focusedPane()?.term,
+    run: () => saveAllOutput(focusedPane()),
+  });
+}
+// A pointer closing tabs in a shrunk strip: the rest keep this width until
+// the pointer leaves the strip, so the next tab's × lands where this one was.
+function holdTabWidth() {
+  const w = tabsEl.querySelector('.tab')?.getBoundingClientRect().width;
+  if (w) tabsEl.style.setProperty('--tab-w', w + 'px');
+}
+function fadeTabs() {
+  if (!tabsEl) return;
+  tabsEl.classList.toggle('fade-start', tabsEl.scrollLeft > 2);
+  tabsEl.classList.toggle('fade-end', tabsEl.scrollLeft + tabsEl.clientWidth < tabsEl.scrollWidth - 2);
+  if (moreBtn) moreBtn.hidden = tabsEl.scrollWidth <= tabsEl.clientWidth + 2;
+}
+// FT67-02: terminal id → the sidebar's suffix for same-titled Agents of this
+// workspace, so a tab reads exactly like its sidebar row.
+export function workspaceTags() {
+  const terms = [...app.terms.values()].map((x) => (x.ws ? x : { ...x, ws: app.wsId }));
+  return agentNameTags(app.wsId, agentRows(app.wsId, app.agentsByWs.get(app.wsId) || [], terms), { cli: cliLabel, clock: startClock });
+}
+// An open terminal's name as its tab and sidebar row read it (title, plus the
+// FT67-02 suffix for a same-titled Agent); '' when it is not open here.
+export function terminalName(termId) {
+  const p = panes.get(termKey(termId));
+  if (!p) return '';
+  const tag = workspaceTags().get(p.id);
+  return tag ? `${p.label()} · ${tag}` : p.label();
+}
+// The strip hides its scrollbar, so an overflowing strip gets a list of every
+// tab with a query input. The list is rebuilt from live state on every refresh
+// (tabsearch.js subscribes to the same lifecycle events as renderTabs), so a
+// closed or renamed tab never leaves a stale row.
+function openMoreTabs(anchor) {
+  const t = T();
+  if (!t) return;
+  // ST-12: each entry says its state (dot, waiting/error words, 未读) in the
+  // strip's own order; Delete or Backspace on a focused row closes its tab.
+  // workspaceTags() walks every terminal and builds the Agent name table for
+  // the whole workspace: compute it once per row build, not once per tab
+  // (hundreds of tabs otherwise paid the full O(N) table N times per keystroke).
+  const buildRows = () => {
+    const tags = workspaceTags();
+    const cur = T();
+    return (cur?.tabs || []).map((tab) => {
+      const s = tabState(tab);
+      if (!s) return null;
+      const tag = s.p.kind === 'terminal' ? tags.get(s.p.id) || '' : '';
+      const words = [(s.st === 'waiting' || s.st === 'error') ? s.stText : '', s.unread ? '未读' : ''].filter(Boolean).join(' · ');
+      return {
+        id: tab.id,
+        title: s.p.label(),
+        type: s.p.kind === 'agent-session' ? 'agent' : s.p.kind === 'terminal' ? (s.p.isAgentPane ? 'agent' : 'shell') : '',
+        tag,
+        words,
+        active: tab.id === cur?.active,
+        logo: s.st ? statusEl(s.st, { sm: true }) : s.p.logo(),
+        onActivate: () => { activate(tab.id); focusActive(); },
+        // The same close path and confirmation as the strip's × button; the
+        // resulting terminals-changed event repaints the open list.
+        onDelete: () => closeTab(tab.id),
+      };
+    }).filter(Boolean);
+  };
+  openTabSearch(anchor, buildRows);
+}
+
+// What a tab shows about its panes: the pane it is named after, the status of
+// the pane that needs most attention, that status in words, and unread.
+// renderTabs and the 「更多标签」 list (ST-12) read the same answer.
+function tabState(tab) {
+  const keys = leafKeys(tab.tree);
+  const p = panes.get(tab.focus) || panes.get(keys[0]);
+  if (!p) return null;
+  const ps = keys.map((k) => panes.get(k)).filter(Boolean);
+  // attention()/unread() are optional for pane kinds other than terminals
+  const att = (x) => x?.attention?.() ?? -1;
+  const top = ps.reduce((b, x) => (att(x) > (b ? att(b) : -2) ? x : b), null);
+  const st = linkUnknown(p.hostID) ? 'unknown' : top?.status() || ps.map((x) => x.status()).find(Boolean) || null;
+  const stText = top?.agent && st === top.status() ? stateLabel(top.card()) : statusText(st);
+  return { keys, p, ps, st, stText, unread: ps.some((x) => !!x.unread?.()) };
+}
+function renderTabs() {
+  if (!tabsEl) return;
+  paintTileJoin();
+  // Agent state refreshes rebuild the strip; keep the pressed tab alive until
+  // its click has been dispatched.
+  if (deferRender(renderTabs)) return;
+  count('render.tabs');
+  const t = T();
+  if (renaming && panes.get(renaming.key || termKey(renaming.id)) !== renaming.pane) {
+    // Keep one owner for a retired team's pending composition-blur save.
+    // Esc or a new edit replaces it, invalidating every old input callback.
+    const owner = renaming.pane;
+    if (owner.kind !== 'agent-session' || !owner.disposed || !renaming.saveAfterComposition) renaming = null;
+  }
+  if (renaming) renaming.rendering = true; // removing the input must not count as a user blur
+  // A full re-render replaces the focused input; remember its selection so the
+  // draft keeps its caret instead of jumping to the end.
+  const focused = document.activeElement?.classList.contains('tab-rename')
+    ? { id: document.activeElement.dataset.renameId, start: document.activeElement.selectionStart, end: document.activeElement.selectionEnd }
+    : null;
+  // A live render replaces every tab node. Keep the keyboard on the same tab
+  // by its data-tab, not on the node that just went away.
+  const focusedTab = document.activeElement?.closest?.('.tab')?.dataset.tab || null;
+  // Native HTML5 drops need the target element to survive a live Agent update.
+  const dropTarget = tabsEl.querySelector('.tab.drop-before, .tab.drop-after');
+  // A rename input must survive too: replacing it ends the native IME candidate
+  // window and loses the guard's WebKit compositionend → redispatched Enter carry.
+  const currentRename = tabsEl.querySelector('.tab-rename');
+  const renameTarget = renaming && panes.get(renaming.key) === renaming.pane && currentRename?.dataset.renameId === renaming.id ? currentRename.closest('.tab') : null;
+  const liveTabs = new Map(); // existing tab → fresh contents, morphed after all rows are built
+  let restore = null;
+  if (!t) { tabsEl.textContent = ''; tabsSignature = ''; if (renaming) renaming.rendering = false; return; }
+  // Built aside, then patched in: a tab that looks the same keeps its element.
+  const next = [];
+  const sig = [t.active];
+  const tags = workspaceTags();
+  t.tabs.forEach((tab, i) => {
+    // one attention order for sidebar, tabs and badge (v1.10)
+    const state = tabState(tab);
+    if (!state) return;
+    const { keys, p, ps, st, stText } = state;
+    const agentPane = ps.find((x) => x.agent);
+    const agentLeader = agentPane ? app.agents.get(agentPane.agent.run)?.leader === true : false;
+    const sessionLabel = p.kind === 'agent-session' ? p.labelParts() : null;
+    const lead = p.kind === 'terminal' ? leadBadge(p.card()) : null;
+    const overlap = agentPane ? overlapSummary(app.agents.get(agentPane.agent.run)) : null;
+    const sel = tab.id === t.active && !(pendingNewTab?.selected && pendingNewTab.ctx === cur());
+    const bcast = broadcasts.has(tab.id);
+    const isUnread = state.unread;
+    // EX1-06: a plain shell's long command; an Agent's own news keeps its color.
+    const news = ps.some((x) => x.agent && x.unread?.()) ? null : ps.some((x) => x.cmdNews === 'fail') ? 'fail' : ps.some((x) => x.cmdNews) ? 'ok' : null;
+    // A pane without a header cannot show its own link marker; the tab shows
+    // it, so a lone plain shell still says its link is down (OR-021).
+    const links = ps.filter((x) => x.kind === 'terminal' && x.linkCurrent && x.el.classList.contains('headless')).map((x) => x.linkCurrent);
+    const link = links.find((n) => n.kind === 'exhausted') || links[0] || null;
+    const ren = canRename(p) && renaming?.pane === p ? renaming : null;
+    const tag = p.kind === 'terminal' ? tags.get(p.id) || '' : '';
+    const label = tag ? `${p.label()} · ${tag}` : p.label();
+    const rm = p.remote?.() || null; // the focused pane's: where typing goes
+    const creatorTitle = p.kind === 'terminal' ? terminalCreatorLines(p.info) : [];
+    if (ren && (ren.focusPending || (focused && focused.id === p.id))) restore = { id: p.id, select: ren.focusPending, start: focused?.start, end: focused?.end };
+    const el = h('div.tab' + (ren?.error ? '.rename-error' : ''), {
+      role: 'tab', tabindex: sel ? '0' : '-1', 'aria-selected': sel ? 'true' : 'false', dataset: { tab: tab.id }, class: isUnread ? 'unread' + (news ? ' cmd-' + news : '') : undefined,
+      'aria-label': `${label}${lead ? '，' + lead.title : ''}${rm ? '，' + rm.aria : ''}${st ? '，' + stText : ''}${link ? '，' + link.short : ''}${isUnread ? (news === 'fail' ? '，命令失败未查看' : news ? '，命令完成未查看' : '，未读') : ''}${bcast ? '，广播中' : ''}${keys.length > 1 ? `，${keys.length} 个窗格` : ''}${ren ? '，正在重命名' : ''}`,
+      title: `${label}${lead ? '\n' + lead.title : ''}\n${p.info?.cwdNow || p.info?.cwd || ''}${creatorTitle.length ? `\n${creatorTitle.join('\n')}` : ''}${digitForTab(i, t.tabs.length) ? `\n${shortcutOf('focusTab' + digitForTab(i, t.tabs.length))}` : ''}`,
+      onpointerdown: (e) => startTabDrag(e, e.currentTarget, tab),
+      onclick: (e) => {
+        if (e.target.closest('button, .tab-rename') || tabDragEnded()) return;
+        // Clicking an inactive tab re-renders the strip, so the second click of
+        // a double-click lands on a fresh element; detail === 2 still reaches us.
+        if (e.detail >= 2 && canRename(p)) { rename(p); return; }
+        activate(tab.id);
+        focusActive();
+      },
+      onauxclick: (e) => { if (e.button === 1) { e.preventDefault(); holdTabWidth(); closeTab(tab.id); } },
+      ondblclick: (e) => { if (!e.target.closest('button, .tab-rename') && !tabDragEnded() && canRename(p)) rename(p); },
+      oncontextmenu: (e) => { e.preventDefault(); tabMenu(e.clientX, e.clientY, tab, p); },
+    },
+      bcast ? h('span.bcast-badge', { title: '广播输入已开启：输入会发送到本标签的其它终端' }, '广播') : null,
+      // FT10-03: a tab has no room for the 「同改」 chip; its status button
+      // carries a dot and the sentence, and opens the pane that lists them.
+      st && agentPane ? h('button.st-btn' + (overlap ? '.overlap' : ''), { type: 'button', tabindex: '-1',
+        title: `${stText}：查看${agentLeader ? '团队会话' : 'Agent 会话信息'}${overlap ? '\n' + overlap.label : ''}`,
+        'aria-label': `查看${agentLeader ? '团队会话' : 'Agent 会话信息'}（${stText}${overlap ? '，' + overlap.label : ''}）`,
+        onclick: (e) => { e.stopPropagation(); bus.emit('open-agent', agentPane.agent.run); } }, statusEl(st)) : st ? statusEl(st) : null,
+      p.logo(),
+      lead ? h('span.agent-lead', { title: lead.title, 'aria-hidden': 'true' },
+        h('span.agent-lead-label', 'Lead'), h('span.agent-lead-count', lead.count ?? '?')) : null,
+      agentPane ? planChip(app.agents.get(agentPane.agent.run)?.plan, 'tab:' + agentPane.agent.run, () => app.agents.get(agentPane.agent.run)?.plan) : null,
+      agentPane ? continueChip(app.agents.get(agentPane.agent.run)?.continue) : null,
+      ren ? tabRenameInput(ren, p) : sessionLabel?.prefix
+        ? h('span.label.prefixed', h('span.label-prefix', sessionLabel.prefix), h('span.label-title', sessionLabel.name))
+        : tag ? h('span.label.tagged', h('span.label-title', p.label()), h('span.label-tag', '· ' + tag)) : h('span.label', p.label()),
+      rm && !ren ? h('span.tab-remote', { title: rm.title, 'aria-hidden': 'true' }, rm.short) : null,
+      link ? tabLinkState(link) : null,
+      keys.length > 1 ? h('span.n', { 'aria-hidden': 'true' }, `×${keys.length}`) : null,
+      isUnread ? icon('bell', 'bell') : null,
+      h('button.close', { type: 'button', tabindex: '-1', 'aria-label': '关闭标签', title: '关闭标签', onclick: (e) => { e.stopPropagation(); holdTabWidth(); closeTab(tab.id); } }, icon('x')));
+    if (ren) ren.focusPending = false;
+    // Everything that can move a tab in the strip. Only a change here needs
+    // scrollIntoStrip/fadeTabs, whose offsetLeft/scrollWidth reads force a
+    // layout; an output storm that changes no tab must not force one.
+    sig.push([label, rm?.short || '', st || '', link?.short || '', isUnread ? news || 1 : 0, bcast ? 1 : 0, keys.length].join(':'));
+    // What the tab's handlers captured beyond what it shows: its pane, tree and run.
+    let node = el;
+    if (dropTarget?.dataset.tab === tab.id) {
+      el.classList.add(dropTarget.classList.contains('drop-before') ? 'drop-before' : 'drop-after');
+    }
+    const live = dropTarget?.dataset.tab === tab.id ? dropTarget : renameTarget?.dataset.tab === tab.id ? renameTarget : null;
+    if (live) {
+      // Update the existing tab through the same morph handler/DOM channel used
+      // for drop targets. Its input and direct composition listeners stay put;
+      // only changed attributes, handlers and non-field children are patched.
+      liveTabs.set(live, el);
+      node = live;
+    }
+    next.push(stamp(node, tab.id, tab.focus, p.key, tab.tree, agentPane?.agent?.run ?? null));
+  });
+  for (const pending of pendingNewTabs.values()) {
+    if (pending.ctx !== cur()) continue;
+    next.push(h('div.tab', { role: 'tab', tabindex: '0', 'aria-selected': pending.selected ? 'true' : 'false',
+      dataset: { tab: pending.id }, 'aria-label': '正在新建终端',
+      onclick: () => { if (pendingNewTab) pendingNewTab.selected = false; pendingNewTab = pending; pending.selected = true; renderContext(pending.ctx); pending.input.focus(); } },
+      icon('terminal'), h('span.label', basename(pending.cwd))));
+    sig.push([pending.id, pending.selected ? 1 : 0].join(':'));
+  }
+  if (liveTabs.size) morph(tabsEl, [...tabsEl.childNodes].map((old) => liveTabs.get(old) || old));
+  patchChildren(tabsEl, next);
+  if (restore) {
+    const input = tabsEl.querySelector(`.tab-rename[data-rename-id="${CSS.escape(restore.id)}"]`);
+    // morph kept the composing input focused; focusing it or rewriting its
+    // selection here would itself disturb the native candidate window.
+    if (input && document.activeElement !== input) {
+      input.focus({ preventScroll: true });
+      if (restore.select) input.select();
+      else if (restore.start !== null && restore.start !== undefined) { try { input.setSelectionRange(restore.start, restore.end); } catch { /* number input? no */ } }
+    }
+  } else if (focusedTab) {
+    tabsEl.querySelector(`.tab[data-tab="${CSS.escape(focusedTab)}"]`)?.focus({ preventScroll: true });
+  }
+  if (renaming) renaming.rendering = false;
+  const nextSig = sig.join('|');
+  if (nextSig !== tabsSignature) {
+    tabsSignature = nextSig;
+    scrollIntoStrip(tabsEl, tabsEl.querySelector('[aria-selected="true"]'));
+    fadeTabs();
+  }
+  syncRenameLatest();
+}
+
+// FT67-03: a reused session that moved on to another task keeps its first
+// title. While an Agent's tab is being renamed, 「用最近一条指令」 under the
+// box (or ↓ in it) fills in the title loomd derives from the newest
+// instruction by the first prompt's rule; Enter still confirms. It is never
+// applied on its own. The strip clips its overflow, so the button floats.
+let renameLatestEl = null;
+function renameLatestTitle(ren) {
+  const p = ren && panes.get(termKey(ren.id));
+  const latest = p?.agent ? app.agents.get(p.agent.run)?.latestTitle || '' : '';
+  return latest && latest !== ren.original ? latest : '';
+}
+function syncRenameLatest() {
+  const latest = renaming && !renaming.saving ? renameLatestTitle(renaming) : '';
+  const input = latest ? tabsEl.querySelector(`.tab-rename[data-rename-id="${CSS.escape(renaming.id)}"]`) : null;
+  if (!input) { renameLatestEl?.remove(); renameLatestEl = null; return; }
+  if (!renameLatestEl) {
+    renameLatestEl = h('button.tab-rename-latest', { 'data-native-overlay': true,
+      type: 'button', tabindex: '-1', id: 'tab-rename-latest',
+      // The rename box keeps focus: a blur would save the draft.
+      onpointerdown: (e) => e.preventDefault(), onmousedown: (e) => e.preventDefault(),
+      onclick: () => useRenameLatest(),
+    }, '用最近一条指令', h('span.k', { 'aria-hidden': 'true' }, '↓'));
+    document.body.append(renameLatestEl);
+  }
+  renameLatestEl.title = latest;
+  renameLatestEl.setAttribute('aria-label', `用最近一条指令：${latest}（↓）`);
+  input.setAttribute('aria-describedby', 'tab-rename-latest');
+  const r = input.getBoundingClientRect();
+  Object.assign(renameLatestEl.style, { left: `${Math.round(r.left)}px`, top: `${Math.round(r.bottom + 4)}px` });
+}
+function useRenameLatest() {
+  const latest = renaming && !renaming.saving ? renameLatestTitle(renaming) : '';
+  const input = latest ? tabsEl.querySelector(`.tab-rename[data-rename-id="${CSS.escape(renaming.id)}"]`) : null;
+  if (!input) return false;
+  renaming.value = latest;
+  renaming.error = null;
+  input.value = latest;
+  input.removeAttribute('aria-invalid');
+  input.closest('.tab')?.classList.remove('rename-error');
+  input.focus({ preventScroll: true });
+  input.setSelectionRange(latest.length, latest.length);
+  return true;
+}
+
+// ---------- tab drag (D70, ST-07) ----------
+// Pointer events, not HTML5 drag and drop: no WebKit drag image, and press.js
+// keeps the pressed tab's node for the whole drag. Past DRAG_SLOP the tab
+// follows the pointer: over the strip it moves between the other tabs; over a
+// pane of the tab on screen it docks there as a split (the dragged tab's
+// panes join that tab). The order lives in the context's tabs, so it is
+// saved with the layout.
+let tabDragEndAt = -Infinity;
+// The click after a drag's pointerup belongs to the drag, not to the tab.
+const tabDragEnded = () => performance.now() - tabDragEndAt < 400;
+let dropMark = null; // the pane-half preview
+function startTabDrag(e, el, tab) {
+  if (e.button !== 0 || e.target.closest('button, .tab-rename')) return;
+  const x0 = e.clientX, y0 = e.clientY;
+  let drag = null;
+  // A press on a tab never selects text; WebKit would otherwise extend a
+  // selection into the neighbouring tabs and the pane head while it drags.
+  const noSelect = (ev) => ev.preventDefault();
+  document.addEventListener('selectstart', noSelect);
+  trackPointer(el, e, {
+    move: (ev) => {
+      if (!drag) {
+        if (!pastSlop(x0, y0, ev.clientX, ev.clientY)) return;
+        drag = { target: null };
+        dragStarted();
+        // The press before the slop may have started a text selection.
+        getSelection()?.removeAllRanges();
+        el.classList.add('tab-dragging');
+        document.body.classList.add('tab-drag');
+      }
+      const strip = tabsEl.getBoundingClientRect();
+      if (ev.clientX < strip.left + 24) tabsEl.scrollLeft -= 12;
+      else if (ev.clientX > strip.right - 24) tabsEl.scrollLeft += 12;
+      drag.target = tabDropTarget(tab, ev.clientX, ev.clientY);
+      showTabDrop(drag.target);
+    },
+    end: (ev) => {
+      document.removeEventListener('selectstart', noSelect);
+      if (!drag) return;
+      tabDragEndAt = performance.now();
+      el.classList.remove('tab-dragging');
+      document.body.classList.remove('tab-drag');
+      showTabDrop(null);
+      // Only a release drops; a cancel, a lost capture or a blur abandons it.
+      if (ev?.type === 'pointerup' && drag.target) dropTab(tab, drag.target);
+    },
+  });
+}
+function tabDropTarget(tab, x, y) {
+  const strip = tabsEl.getBoundingClientRect();
+  if (y >= strip.top - 8 && y <= strip.bottom + 8) {
+    const others = [...tabsEl.querySelectorAll('.tab')].filter((n) => n.dataset.tab !== tab.id);
+    const i = dropIndex(others.map((n) => n.getBoundingClientRect()), x);
+    return { kind: 'strip', beforeId: others[i]?.dataset.tab || null };
+  }
+  const into = activeTab();
+  if (!into || into === tab) return null;
+  for (const p of tabPanes(into)) {
+    const r = p.el.getBoundingClientRect();
+    if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+      const edge = edgeAt(r, x, y);
+      return { kind: 'pane', key: p.key, edge, box: edgeBox(r, edge) };
+    }
+  }
+  return null;
+}
+function showTabDrop(target) {
+  for (const n of tabsEl.querySelectorAll('.drop-before, .drop-after')) n.classList.remove('drop-before', 'drop-after');
+  if (target?.kind === 'strip') {
+    const before = target.beforeId && tabsEl.querySelector(`.tab[data-tab="${CSS.escape(target.beforeId)}"]`);
+    if (before) before.classList.add('drop-before');
+    else [...tabsEl.querySelectorAll('.tab:not(.tab-dragging)')].pop()?.classList.add('drop-after');
+  }
+  if (target?.kind !== 'pane') { dropMark?.remove(); dropMark = null; return; }
+  dropMark ||= document.body.appendChild(h('div.pane-drop', { 'data-native-overlay': true, 'aria-hidden': 'true' }));
+  const b = target.box;
+  Object.assign(dropMark.style, { left: b.left + 'px', top: b.top + 'px', width: b.width + 'px', height: b.height + 'px' });
+}
+
+// Native history rows use the same strip markers and pane-half overlay as a
+// dragged tab. A center drop opens a tab; the outer band docks on splitEdgeAt's
+// edge. Only the host that owns the transcript can receive the drop.
+export function sessionDropTarget(hostID, x, y) {
+  if (!tabsEl || !sessionDropHostMatches(hostID, activeHostID())) return null;
+  const strip = tabsEl.getBoundingClientRect();
+  if (x >= strip.left && x <= strip.right && y >= strip.top - 8 && y <= strip.bottom + 8) {
+    const tabs = [...tabsEl.querySelectorAll('.tab:not(.tab-dragging)')];
+    const i = dropIndex(tabs.map((n) => n.getBoundingClientRect()), x);
+    return { kind: 'strip', beforeId: tabs[i]?.dataset.tab || null, context: cur() || '' };
+  }
+  const into = activeTab();
+  for (const p of tabPanes(into)) {
+    if (!sessionDropHostMatches(hostID, activeHostID(), p.hostID || activeHostID())) continue;
+    const r = p.el.getBoundingClientRect();
+    if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+      const edge = splitEdgeAt(r, x, y);
+      return { kind: 'pane', tabId: into.id, key: p.key, nextTo: p.key, edge, box: edge ? edgeBox(r, edge) : r, context: p.ctx || cur() || '' };
+    }
+  }
+  return null;
+}
+export function showSessionDrop(target) {
+  if (!tabsEl) { dropMark?.remove(); dropMark = null; return; }
+  showTabDrop(target);
+}
+
+function reorderTab(tab, index) {
+  const c = T();
+  const next = c && moveTo(c.tabs, tab.id, index);
+  if (!next) return false;
+  c.tabs.splice(0, c.tabs.length, ...next);
+  saveUiNow();
+  renderTabs();
+  return true;
+}
+export function placePaneTabBefore(key, beforeId, ctx = cur()) {
+  // The tab may have opened in another context (a drop on that context's
+  // strip); look it up where it actually is instead of assuming cur().
+  const target = ctx || cur(), c = ctxUi(target), tab = tabOf(target, key);
+  if (!c || !tab) return false;
+  const rest = c.tabs.filter((t) => t !== tab);
+  const at = beforeId ? rest.findIndex((t) => t.id === beforeId) : -1;
+  return reorderTab(tab, at < 0 ? rest.length : at);
+}
+function dropTab(tab, target) {
+  const c = T();
+  if (!c?.tabs.includes(tab)) return;
+  if (target.kind === 'strip') {
+    const rest = c.tabs.filter((t) => t !== tab);
+    const at = target.beforeId ? rest.findIndex((t) => t.id === target.beforeId) : -1;
+    reorderTab(tab, at < 0 ? rest.length : at);
+    noteDetachedBrowsers([tab.tree], c.tabs);
+    saveUiNow();
+    return;
+  }
+  const into = activeTab(), intoTree = into?.tree;
+  const tree = into && into !== tab ? dockTree(into.tree, target.key, tab.tree, target.edge, paneKey) : null;
+  if (!tree) return;
+  stopBroadcast(tab, { message: '标签已并入另一个标签，广播已停止' });
+  c.tabs.splice(c.tabs.indexOf(tab), 1);
+  into.tree = tree;
+  into.focus = tab.focus || leafKeys(tab.tree)[0];
+  noteDetachedBrowsers([tab.tree, intoTree], c.tabs);
+  saveUiNow();
+  renderContext(cur());
+  applyBroadcast(into);
+  activate(into.id);
+  focusActive();
+  bus.emit('terminals-changed');
+}
+
+// ---------- sidebar row drag (FT31-03) ----------
+// A sidebar Agent/terminal row drags its terminal's pane, with the tab drag's
+// slop, previews and press.js guard: over a pane of the tab on screen it docks
+// on the nearest edge (its own tab included), over the strip it becomes a tab
+// at that place. Every live terminal of the context already sits in one of
+// its tabs, so the pane moves there and is never copied. A row of another
+// workspace or context is not draggable (rowDraggable); its click stays.
+let rowDragEndAt = -Infinity;
+// The click after a row drag's pointerup belongs to the drag (sidebar.js).
+export const rowDragEnded = () => performance.now() - rowDragEndAt < 400;
+export function startRowDrag(e, el, termId, { onDrag } = {}) {
+  if (e.button !== 0 || e.target.closest('button, input, a')) return false;
+  const key = termKey(termId);
+  if (!rowDraggable({ rowWs: el.dataset.ws, ws: app.wsId, paneCtx: panes.get(key)?.ctx, ctx: cur() })) return false;
+  const x0 = e.clientX, y0 = e.clientY;
+  let drag = null;
+  const noSelect = (ev) => ev.preventDefault();
+  document.addEventListener('selectstart', noSelect);
+  trackPointer(el, e, {
+    move: (ev) => {
+      if (!drag) {
+        if (!pastSlop(x0, y0, ev.clientX, ev.clientY)) return;
+        onDrag?.(); // the press's own feedback (N7) is undone before any drop target
+        drag = { target: null };
+        dragStarted();
+        getSelection()?.removeAllRanges();
+        el.classList.add('row-dragging');
+        document.body.classList.add('tab-drag');
+        // A pane alone in its tab moves that tab: show it as the dragged one.
+        const from = tabOf(cur(), key);
+        if (from?.tree.k) tabsEl.querySelector(`.tab[data-tab="${CSS.escape(from.id)}"]`)?.classList.add('tab-dragging');
+      }
+      drag.target = rowDropTarget(key, ev.clientX, ev.clientY);
+      if (drag.target?.kind === 'strip') {
+        const strip = tabsEl.getBoundingClientRect();
+        if (ev.clientX < strip.left + 24) tabsEl.scrollLeft -= 12;
+        else if (ev.clientX > strip.right - 24) tabsEl.scrollLeft += 12;
+      }
+      showTabDrop(drag.target);
+    },
+    end: (ev) => {
+      document.removeEventListener('selectstart', noSelect);
+      if (!drag) return;
+      rowDragEndAt = performance.now();
+      el.classList.remove('row-dragging');
+      document.body.classList.remove('tab-drag');
+      for (const n of tabsEl.querySelectorAll('.tab.tab-dragging')) n.classList.remove('tab-dragging');
+      showTabDrop(null);
+      if (ev?.type === 'pointerup' && drag.target) dropRow(key, drag.target);
+    },
+  });
+  return true;
+}
+function rowDropTarget(key, x, y) {
+  const strip = tabsEl.getBoundingClientRect();
+  if (x >= strip.left && x <= strip.right && y >= strip.top - 8 && y <= strip.bottom + 8) {
+    const from = tabOf(cur(), key);
+    const others = [...tabsEl.querySelectorAll('.tab')].filter((n) => !(from?.tree.k && n.dataset.tab === from.id));
+    const i = dropIndex(others.map((n) => n.getBoundingClientRect()), x);
+    return { kind: 'strip', beforeId: others[i]?.dataset.tab || null };
+  }
+  const into = activeTab();
+  for (const p of tabPanes(into)) {
+    const r = p.el.getBoundingClientRect();
+    if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+      if (p.key === key) return null; // onto itself
+      const edge = edgeAt(r, x, y);
+      return { kind: 'pane', tabId: into.id, key: p.key, edge, box: edgeBox(r, edge) };
+    }
+  }
+  return null;
+}
+function freshTabId(c, id, taken = []) {
+  let n = id, i = 2;
+  while (c.tabs.some((t) => t.id === n) || taken.includes(n)) n = `${id}-${i++}`;
+  return n;
+}
+// The tab a pane gets when it leaves a split for one of its own; `made` holds
+// the ids of tabs built in the same move (not in c.tabs yet).
+const newPaneTab = (c, made = []) => (leaf) => {
+  const tab = { id: freshTabId(c, 'tab-' + leaf.id, made), tree: leaf, focus: paneKey(leaf) };
+  made.push(tab.id);
+  return tab;
+};
+// Record the explicit independent choices only for browsers associated with
+// the source tab of a user-driven separation. This includes both the browser
+// moved out and one left behind; automatic migration never calls this helper.
+function noteDetachedBrowsers(beforeTrees, tabs) {
+  const keys = new Set(beforeTrees.filter(Boolean).flatMap((tree) => leafKeys(tree).filter((key) => key.startsWith('browser:'))));
+  for (const tab of tabs) {
+    if (tab.tree?.k !== 'browser' || !keys.has(paneKey(tab.tree))) continue;
+    const p = panes.get(paneKey(tab.tree));
+    if (p) p.st.detached = true;
+  }
+}
+
+// Puts a movePane / unsplitPanes tab list in the context and shows `show`
+// (a tab of that list). Tabs keep their objects: broadcast state, views and
+// callers hold them. `from` is the tab the panes left; it re-checks its
+// broadcast.
+function applyTabs(c, tabs, from, show, { reveal = true, ctx = cur() } = {}) {
+  const active = c.active, focused = new Map(c.tabs.map((t) => [t.id, t.focus])), movedFocus = show.focus;
+  const byId = new Map(c.tabs.map((t) => [t.id, t]));
+  const next = tabs.map((t) => (byId.has(t.id) ? Object.assign(byId.get(t.id), { tree: t.tree, focus: t.focus }) : t));
+  for (const t of c.tabs) if (!next.includes(t)) stopBroadcast(t, { message: '标签已并入另一个标签，广播已停止' });
+  const tab = byId.get(show.id) || show;
+  if (!reveal) {
+    // A background catalog/reload migration must not move the keyboard. If the
+    // old independent browser was active, its merged tab takes over visibility.
+    for (const t of next) if (focused.has(t.id)) t.focus = focused.get(t.id);
+    c.active = active === from?.id && !next.some((t) => t.id === from.id) ? show.id : active;
+    if (active === from?.id) tab.focus = movedFocus;
+  }
+  c.tabs.splice(0, c.tabs.length, ...next);
+  saveUiNow();
+  renderContext(ctx);
+  if (next.includes(from)) reconcileBroadcast(from);
+  applyBroadcast(tab);
+  if (reveal) { activate(tab.id); focusActive(); }
+  bus.emit('terminals-changed');
+  return tab;
+}
+
+// Restore one legacy borrowed-default browser into its terminal's real tree.
+// The structural guards deliberately exclude explicit detached layouts, custom
+// multi-pane tabs, other hosts/workspaces and panes already in that tree.
+export function restoreBorrowedBrowser(key, terminalKey) {
+  const p = panes.get(key), tp = panes.get(terminalKey);
+  if (!p || !tp || p.kind !== 'browser' || tp.kind !== 'terminal' || p.st.detached === true) return false;
+  const ctx = p.ctx;
+  if (tp.ctx !== ctx || p.hostID !== activeHostID() || tp.hostID !== activeHostID() || p.ws !== app.wsId) return false;
+  const c = ctxUi(ctx), from = tabOf(ctx, key), into = tabOf(ctx, terminalKey);
+  if (from?.tree?.k !== 'browser' || into?.tree?.k !== 'terminal' || from === into || leafKeys(into.tree).includes(key)) return false;
+  const m = movePane(c.tabs, key, { kind: 'pane', tabId: into.id, key: terminalKey, edge: 'right' }, { keyOf: paneKey, remove: removeEven, newTab: null });
+  if (!m) return false;
+  const prev = document.activeElement;
+  applyTabs(c, m.tabs, from, m.tab, { reveal: false, ctx });
+  if (prev && prev !== document.activeElement && document.contains(prev)) prev.focus();
+  return true;
+}
+function dropRow(key, target) {
+  const c = T();
+  const from = tabOf(cur(), key);
+  const m = c && movePane(c.tabs, key, target, { keyOf: paneKey, remove: removeEven, newTab: newPaneTab(c) });
+  if (!m) return false;
+  noteDetachedBrowsers([from.tree], m.tabs);
+  applyTabs(c, m.tabs, from, m.tab);
+  return true;
+}
+
+// ---------- 取消拆分 ----------
+// A pane leaves its split for a tab of its own right after the tab it was in
+// (tabdrag-model unsplitPanes, the sidebar row drag to the strip): only the
+// layout changes, so the shell, the page or the Agent session keeps running
+// and the other panes close up (removeEven). Putting a pane back is the tab
+// drag onto a pane, or the tab menu's 「拆分到当前标签…」 (dockTabInto).
+export const canUnsplit = (tab = activeTab()) => !!tab && !!cur() && leafKeys(tab.tree).length > 1;
+const NOT_SPLIT = '当前标签只有一个窗格';
+export function unsplitPane(key) {
+  const p = panes.get(key), ctx = cur();
+  const c = p && p.ctx === ctx ? T() : null;
+  const home = c && tabOf(ctx, key);
+  if (!home) return false;
+  if (leafKeys(home.tree).length < 2) { toast(NOT_SPLIT); return false; }
+  const r = unsplitPanes(c.tabs, home.id, [key], { keyOf: paneKey, remove: removeEven, newTab: newPaneTab(c) });
+  if (!r) return false;
+  noteDetachedBrowsers([home.tree], r.tabs);
+  applyTabs(c, r.tabs, home, r.moved[0]);
+  return true;
+}
+export function unsplitAllIn(tab) {
+  const ctx = cur(), c = T();
+  if (!c || !tab || !c.tabs.includes(tab)) return false;
+  const keys = leafKeys(tab.tree);
+  if (keys.length < 2) { toast(NOT_SPLIT); return false; }
+  const r = unsplitAll(c.tabs, tab.id, { keyOf: paneKey, remove: removeEven, newTab: newPaneTab(c, []) });
+  if (!r) return false;
+  // The tab on screen stays the one that holds the pane the user was on.
+  const focus = focusedPane()?.key || tab.focus;
+  const src = r.tabs.find((t) => t.id === tab.id);
+  noteDetachedBrowsers([tab.tree], r.tabs);
+  applyTabs(c, r.tabs, tab, [src, ...r.moved].find((t) => leafKeys(t.tree).includes(focus)) || src);
+  return true;
+}
+// The pane the commands and the layout menu act on: the focused one when it
+// is on screen, else the tab's.
+function layoutFocus() {
+  const tab = activeTab();
+  if (!tab) return null;
+  const shown = leafKeys(tab.tree);
+  const key = focusedPane()?.key;
+  return shown.includes(key) ? key : tab.focus && shown.includes(tab.focus) ? tab.focus : shown[0] || null;
+}
+export const unsplitFocused = () => { const key = layoutFocus(); return key ? unsplitPane(key) : false; };
+export const unsplitAllFocused = () => unsplitAllIn(activeTab());
+// 拆分到当前标签右侧 / 下方: the tab `tab` joins the tab on screen next to
+// its focused pane, as dragging it onto that pane's edge does.
+function dockTabInto(tab, edge) {
+  const into = activeTab();
+  if (!into || into === tab) return false;
+  const keys = leafKeys(into.tree), focus = layoutFocus();
+  dropTab(tab, { kind: 'pane', key: keys.includes(focus) ? focus : keys.includes(into.focus) ? into.focus : keys[0], edge });
+  return true;
+}
+const DOCK_WHY = '先切到要拆进去的标签，再右键这个标签';
+const dockItems = (tab) => {
+  const own = tab === activeTab();
+  return [['拆分到当前标签右侧', 'splitH', 'right'], ['拆分到当前标签下方', 'splitV', 'bottom']].map(([label, ic, edge]) => (
+    { label, icon: ic, disabled: own, title: own ? DOCK_WHY : '把这个标签的窗格并进当前标签，放在它聚焦窗格的' + (edge === 'right' ? '右侧' : '下方'), onClick: () => dockTabInto(tab, edge) }));
+};
+// The layout menu's and the tab menu's entries; `tab` and the pane are the
+// ones the menu stands for.
+const unsplitItems = (tab, key) => {
+  const split = canUnsplit(tab);
+  return [
+    { label: '取消拆分', icon: 'restore', disabled: !split, title: split ? '把这个窗格移到紧挨着的新标签；终端、网页和 Agent 会话都不中断' : NOT_SPLIT, onClick: () => unsplitPane(key) },
+    { label: '全部取消拆分', icon: 'restore', disabled: !split, title: split ? '这个标签的每个窗格各自成为一个标签，按从左到右、从上到下的顺序' : NOT_SPLIT, onClick: () => unsplitAllIn(tab) },
+  ];
+};
+
+// The tab's copy of a header-less pane's link marker: same short text, colour
+// and hover sentence; exhausted reconnects through the status bar's entry.
+function tabLinkState(n) {
+  const attrs = { dataset: { kind: n.kind }, title: n.title, 'aria-label': n.title };
+  if (n.kind !== 'exhausted') return h('span.pane-link-state.tab-link-state', { ...attrs, role: 'status' }, n.short);
+  return h('button.pane-link-state.tab-link-state.clickable', { ...attrs, type: 'button', tabindex: '-1',
+    onclick: (e) => { e.stopPropagation(); manualReconnect(); } }, n.short);
+}
+
+function space(ctx) {
+  let s = spaces.get(ctx);
+  if (!s) { s = { el: h('div.ctx-space', { dataset: { ctx }, hidden: ctx !== cur() }), tabEls: new Map(), order: [] }; spaces.set(ctx, s); bodyEl.append(s.el); } // a tab added in the background (loomd ui terminal new) stays out of sight
+  return s;
+}
+// ---------- pane zoom (temporary maximize) ----------
+// tab id → zoom state (pane-zoom-model.js). Only classes on the tab's existing
+// DOM change: the saved tree, the pane elements and their terminals stay as
+// they are, so a zoom costs one ResizeObserver refit of the zoomed pane and
+// none for the hidden ones (a hidden host measures 0 and refit skips it).
+const zoomed = new Map();
+function zoomKey(tab) {
+  const z = liveZoom(zoomed.get(tab?.id), leafKeys(tab?.tree));
+  if (!z || isFloating(panes.get(z.key))) { zoomed.delete(tab?.id); return null; }
+  return z.key;
+}
+// The split children on the path from the tab to the zoomed pane stay; their
+// siblings and the dividers between them are hidden by app.css (.zoomed).
+function applyZoom(ctx, tab, el) {
+  const key = zoomKey(tab);
+  const target = key && panes.get(key)?.el;
+  el.classList.remove('zoomed');
+  delete el.dataset.zoom;
+  el.querySelectorAll('.zoom-on').forEach((n) => n.classList.remove('zoom-on'));
+  if (!target || !el.contains(target)) { if (key) zoomed.delete(tab.id); return; }
+  for (let n = target; n && n !== el; n = n.parentElement) if (n.classList.contains('split-child')) n.classList.add('zoom-on');
+  el.classList.add('zoomed');
+  el.dataset.zoom = key;
+}
+export const zoomedPane = (tab = activeTab()) => (tab && cur() ? zoomKey(tab) : null);
+// Apply a zoom change to the tab on screen without rebuilding it. The keyboard
+// stays in the zoomed pane; when it was elsewhere (a menu, the bar) it goes to
+// the pane that is zoomed or was just restored. `handoffKey` names a pane that
+// is taking over the keyboard while a zoom is restored (onFocus → exitPaneZoom):
+// without it the restore would yank focus back to the formerly zoomed pane.
+function setZoom(ctx, tab, next, handoffKey = null) {
+  const el = space(ctx).tabEls.get(tab.id);
+  if (!el) return false;
+  const before = zoomKey(tab);
+  if (next) zoomed.set(tab.id, next); else zoomed.delete(tab.id);
+  applyZoom(ctx, tab, el);
+  renderTabHeaders(el, tab, ctx);
+  const handoff = !next && handoffKey && handoffKey !== before && panes.has(handoffKey) ? handoffKey : null;
+  const key = handoff || next?.key || before;
+  if (next && tab.focus !== key) { tab.focus = key; saveUiNow(); }
+  const p = panes.get(key);
+  // Only xterm's own focus: PaneTerminal.focus() also refits, and the
+  // ResizeObserver already does that once; a second refit in the next frame
+  // would send the same resize twice.
+  if (p && p.ctx === cur() && !el.hidden && !p.el.contains(document.activeElement)) { if (p.term) { p.term.focus(); onFocus(key); } else p.focus?.(); }
+  bus.emit('pane-zoom', { tab: tab.id, key: next?.key || null });
+  return true;
+}
+export function togglePaneZoom(key) {
+  const ctx = cur(), tab = activeTab();
+  if (!tab || !ctx) return false;
+  if (floating?.hasFocus()) { toast('先将浮动终端放回原位置，再放大窗格'); return false; }
+  const leaves = leafKeys(tab?.tree);
+  const at = key || focusedPane()?.key || tab.focus;
+  const target = leaves.includes(at) ? at : tab.focus && leaves.includes(tab.focus) ? tab.focus : leaves[0];
+  if (leaves.length < 2 && !zoomKey(tab)) { toast(ZOOM_NOT_SPLIT); return false; }
+  return setZoom(ctx, tab, toggledZoom(zoomed.get(tab.id), target, leaves));
+}
+export function exitPaneZoom(tab = activeTab(), handoffKey = null) {
+  const ctx = cur();
+  if (!tab || !ctx || !zoomKey(tab)) return false;
+  return setZoom(ctx, tab, null, handoffKey);
+}
+export const canZoomPane = () => { const tab = activeTab(); return !!tab && !!cur() && (leafKeys(tab?.tree).length > 1 || !!zoomKey(tab)); };
+// The menu row for 「放大 / 还原窗格」 on pane `key` of the tab on screen.
+const zoomItem = (key) => {
+  const on = !!zoomedPane(), ok = canZoomPane();
+  return { label: paneZoomTitle(on), icon: on ? 'restore' : 'maximize', key: shortcutOf('zoomPane'), disabled: !ok, title: ok ? paneZoomHint(on) : ZOOM_NOT_SPLIT, onClick: () => togglePaneZoom(key) };
+};
+// Double-click on a pane header (pane-zoom-model.js ZOOM_HEADS). Buttons,
+// chips and fields in the header keep their own meaning.
+function zoomFromHead(e, ctx, el) {
+  const head = e.target.closest?.(ZOOM_HEADS);
+  if (!head || e.target.closest(HEAD_SKIP) || !el.contains(head)) return;
+  const key = head.closest('.pane')?.dataset.pane;
+  const tab = el._tab;
+  if (!key || !tab || ctx !== cur() || tab.id !== ctxUi(ctx).active || !leafKeys(tab?.tree).includes(key)) return;
+  if (leafKeys(tab?.tree).length < 2 && !zoomKey(tab)) return;
+  e.preventDefault();
+  window.getSelection?.()?.removeAllRanges();
+  setZoom(ctx, tab, toggledZoom(zoomed.get(tab.id), key, leafKeys(tab?.tree)));
+}
+// A bar above a zoomed tab: says which pane is zoomed and restores it. It is a
+// tab header, not part of any pane head, so pane heads keep their own buttons.
+const zoomBars = new Map();
+tabHeaders.push((tab, ctx) => {
+  const key = zoomKey(tab);
+  if (!key) return [];
+  const p = panes.get(key);
+  let bar = zoomBars.get(tab.id);
+  if (!bar) {
+    const name = h('span.zoom-name');
+    const btn = h('button.btn.sm.zoom-restore', { type: 'button', title: paneZoomHint(true), 'aria-label': paneZoomTitle(true), onclick: () => exitPaneZoom() }, icon('restore'), '还原');
+    bar = { name, el: h('div.zoom-bar', { role: 'status', dataset: { zoomBar: '' } }, icon('maximize'), h('span.zoom-text', '已放大'), name, btn) };
+    zoomBars.set(tab.id, bar);
+  }
+  bar.name.textContent = p?.label?.() || '';
+  return [bar.el];
+});
+// A tab closed or the workspace left: nothing to hold on to.
+bus.on('terminals-changed', () => {
+  const ids = new Set();
+  for (const s of spaces.values()) for (const el of s.tabEls.values()) if (el._tab) ids.add(el._tab.id);
+  for (const id of [...zoomed.keys()]) if (!ids.has(id)) zoomed.delete(id);
+  for (const id of [...zoomBars.keys()]) if (!ids.has(id)) zoomBars.delete(id);
+});
+// Esc restores where it has no other owner (pane-zoom-model.js ESC_OWNERS): in
+// a terminal's screen it belongs to the program, so there ⌘⇧↩, the bar or a
+// double-click on the header restore.
+window.addEventListener('keydown', (e) => {
+  const tab = activeTab();
+  const zoomedKey = tab && cur() ? zoomKey(tab) : null;
+  if (!escRestoresZoom({ key: e.key, zoomed: zoomedKey, defaultPrevented: e.defaultPrevented, inside: !!e.target.closest?.(ESC_OWNERS) })) return;
+  e.preventDefault();
+  exitPaneZoom(tab);
+});
+
+// A request starts at this page's tab/context reveal handler, not at a remote
+// API call or a native input event. Only terminal leaves of this tab are named.
+function noteTabSwitch(tab, phase, reuse = false) {
+  if (document.visibilityState !== 'visible') return;
+  for (const key of leafKeys(tab?.tree)) {
+    if (!key.startsWith('terminal:')) continue;
+    const scope = { hostID: activeHostID(), ws: app.wsId, id: key.slice('terminal:'.length) };
+    if (phase === 'request') { if (!reuse || !switchTimings.pending(scope)) switchTimings.begin(scope); }
+    else switchTimings.mark(switchTimings.pending(scope), 'revealMs');
+  }
+}
+
+function renderTab(ctx, tab, syncCloseButtons = true) {
+  const s = space(ctx);
+  let el = s.tabEls.get(tab.id);
+  const revealing = ctx === cur() && tab.id === ctxUi(ctx).active && !(pendingNewTab?.selected && pendingNewTab.ctx === ctx);
+  if (revealing && (!el || el.hidden)) noteTabSwitch(tab, 'request', true);
+  if (!el) {
+    el = h('div.term-tabview', { role: 'tabpanel' });
+    el.addEventListener('dblclick', (e) => zoomFromHead(e, ctx, el));
+    s.tabEls.set(tab.id, el);
+    s.el.append(el);
+  }
+  // Keep an unchanged tree mounted, including its split containers. Check
+  // live pane instances and release generations, not just their saved IDs.
+  const mounted = el.parentNode === s.el && el._treeRoot?.parentNode === el
+    && mountedNode(tab, tab.tree, el._treeRoot);
+  if (mounted) for (const key of leafKeys(tab.tree)) panes.get(key).el.classList.toggle('focused', tab.focus === key);
+  else {
+    el.textContent = '';
+    el._treeRoot = tab.tree ? buildNode(tab, tab.tree) : null;
+    if (el._treeRoot) el.append(el._treeRoot);
+  }
+  el.classList.toggle('single', !!tab.tree?.k);
+  el._tab = tab;
+  applyZoom(ctx, tab, el);
+  renderTabHeaders(el, tab, ctx);
+  dedupeHeads(tab);
+  applyBroadcast(tab);
+  if (syncCloseButtons) syncPaneCloseButtons();
+  const hidden = tab.id !== ctxUi(ctx).active || !!(pendingNewTab?.selected && pendingNewTab.ctx === ctx);
+  if (el.hidden !== hidden) el.hidden = hidden;
+  if (!el.hidden) {
+    if (ctx === cur()) noteTabSwitch(tab, 'reveal');
+    if (ctx === cur()) bgPump(); // connects what is shown now, not on the next frame
+    requestAnimationFrame(() => { for (const k of leafKeys(tab.tree)) { panes.get(k)?.ensureOpen(); panes.get(k)?.refit(); } });
+  }
+}
+function mountedNode(tab, n, node) {
+  if (!n || !node) return false;
+  if (n.k) {
+    const p = panes.get(paneKey(n)), mount = node._paneMount;
+    return p && p.el === node && mount?.pane === p && mount.generation === p.mountGeneration
+      && !p.released && !isFloating(p)
+      && !(pendingSplits.get(p.key) || []).some(pending => pending.tab === tab);
+  }
+  const mount = node._splitMount, children = node.children;
+  return mount?.node === n && mount.d === n.d && mount.r === n.r && children.length === 3
+    && children[0] === mount.a && children[1] === mount.sash && children[2] === mount.b
+    && children[0].children.length === 1 && children[2].children.length === 1
+    && mountedNode(tab, n.a, children[0].children[0]) && mountedNode(tab, n.b, children[2].children[0]);
+}
+// 「3 分钟前」 on the check chips ages once a minute while any is shown; the
+// timer stops when none is.
+const checkPanes = new Set();
+let checkTimer = 0;
+function tickCheckChips() {
+  if (checkTimer || !checkPanes.size) return;
+  checkTimer = setInterval(() => {
+    for (const p of checkPanes) if (p.released) checkPanes.delete(p);
+    if (!checkPanes.size) { clearInterval(checkTimer); checkTimer = 0; return; }
+    if (document.hidden) return;
+    for (const p of checkPanes) p.renderCheck(p.checkLast);
+  }, 60_000);
+}
+// Split panes keep one compact header line without repeating what the tab or the
+// pane above already shows: the program name when it equals the tab title, the
+// directory when it equals the previous pane's. A header left with no
+// information at all is hidden (panehead-model.js); only the pane's 1px focus
+// line remains, and the terminal search bar moves to the pane's top edge.
+function dedupeHeads(tab) {
+  const ps = leafKeys(tab.tree).map((k) => panes.get(k)).filter((x) => x?.kind === 'terminal' && x.nameEl);
+  if (!ps.length) return;
+  const label = (panes.get(tab.focus) || ps[0]).label();
+  let prevDir = null;
+  let relink = false;
+  for (const x of ps) {
+    const state = paneHeadState({
+      paneCount: ps.length,
+      rich: x.el.classList.contains('pane-rich'),
+      name: x.nameEl.textContent,
+      label,
+      dir: x.dirEl.textContent,
+      prevDir,
+      status: !x.st.hidden,
+      tag: (!x.tagEl.hidden && !!x.tagEl.textContent.trim()) || !x.permEl.hidden,
+      remote: !x.remoteEl.hidden,
+      usage: !x.usageEl.hidden,
+      check: !x.checkEl.hidden,
+      change: !x.changeBtn.hidden,
+      members: !x.membersBtn.hidden,
+      bcast: !x.bcastBtn.hidden,
+      gitOp: !x.gitOpEl.hidden,
+    });
+    x.nameEl.hidden = state.hideName;
+    x.dirEl.hidden = state.hideDir;
+    if (x.el.classList.contains('headless') !== state.headless && x.linkCurrent) relink = true;
+    x.el.classList.toggle('headless', state.headless);
+    prevDir = x.dirEl.textContent;
+  }
+  if (relink) renderTabs(); // the link marker moves between the header and the tab
+}
+// 小 × 跟着窗格所在标签实际渲染出来的窗格数走（借来的浏览器窗格也在这个
+// tabview 的 DOM 里，一并计入）；浮动终端里的那个由 CSS 隐藏，浮层自己有
+// 「放回原位置」。每个 renderTab 后跑一次。
+function syncPaneCloseButtons() {
+  for (const view of document.querySelectorAll('.term-tabview')) {
+    const slots = view.querySelectorAll('.floating-terminal-slot').length;
+    const count = view.querySelectorAll('.pane').length - slots;
+    const show = paneCloseVisible({ paneCount: count });
+    for (const btn of view.querySelectorAll(PANE_CLOSE_SEL)) btn.hidden = !show;
+  }
+}
+function buildNode(tab, n) {
+  if (n.k) {
+    const p = panes.get(paneKey(n));
+    if (!p) return h('div.pane', h('div.ctx-empty', '窗格不可用'));
+    if (isFloating(p)) return floating.slot();
+    p.el.classList.toggle('focused', tab.focus === paneKey(n));
+    p.el._paneMount = { pane: p, generation: p.mountGeneration };
+    let node = p.el;
+    for (const pending of pendingSplits.get(p.key) || []) {
+      if (pending.tab !== tab) continue;
+      pending.a = h('div.split-child', { style: { flex: '0.5 1 0' } }, node);
+      pending.b = h('div.split-child', { style: { flex: '0.5 1 0' } }, pending.el);
+      pending.sash = h('div.pane-divider', { 'aria-hidden': 'true' });
+      node = pending.box = h('div.split.' + pending.dir, pending.a, pending.sash, pending.b);
+    }
+    return node;
+  }
+  const a = h('div.split-child', { style: { flex: `${n.r} 1 0` } }, buildNode(tab, n.a));
+  const b = h('div.split-child', { style: { flex: `${1 - n.r} 1 0` } }, buildNode(tab, n.b));
+  const sash = splitDivider(n, tab);
+  const box = h('div.split.' + n.d, a, sash, b);
+  box._splitMount = { node: n, d: n.d, r: n.r, a, sash, b };
+  bindSplitDivider(sash, n, a, b, box);
+  return box;
+}
+function splitDivider(n, tab) {
+  return h('div.pane-divider', { role: 'separator', tabindex: '0', title: '拖动调整大小，双击均分窗格', 'aria-orientation': n.d === 'h' ? 'vertical' : 'horizontal', 'aria-label': '调整终端拆分', 'aria-valuenow': Math.round(n.r * 100), 'aria-valuemin': 10, 'aria-valuemax': 90, ondblclick: () => equalizeTab(tab) });
+}
+function bindSplitDivider(sash, n, a, b, box) {
+  dragSash(sash, n.d === 'h', (ratio) => { n.r = ratio; a.style.flex = `${ratio} 1 0`; b.style.flex = `${1 - ratio} 1 0`; sash.setAttribute('aria-valuenow', Math.round(ratio * 100)); saveUi(); }, () => box.getBoundingClientRect(), () => saveUiNow(), () => n.r);
+}
+// generic draggable sash; horizontal = splits along x
+export function dragSash(sash, horizontal, apply, rect, done, current) {
+  sash.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    sash.classList.add('drag');
+    document.body.classList.add('dragging');
+    const r = rect();
+    trackPointer(sash, e, {
+      move: (ev) => {
+        const ratio = horizontal ? (ev.clientX - r.left) / r.width : (ev.clientY - r.top) / r.height;
+        apply(Math.min(0.9, Math.max(0.1, ratio)));
+      },
+      end: () => { sash.classList.remove('drag'); document.body.classList.remove('dragging'); done?.(); },
+    });
+  });
+  sash.addEventListener('keydown', (e) => {
+    const step = { ArrowLeft: -0.03, ArrowUp: -0.03, ArrowRight: 0.03, ArrowDown: 0.03 }[e.key];
+    if (!step || !current) return;
+    e.preventDefault();
+    apply(Math.min(0.9, Math.max(0.1, current() + step)));
+    done?.();
+  });
+}
+function renderEmpty(ctx) {
+  const s = space(ctx);
+  s.el.querySelector(':scope > .ctx-empty')?.remove();
+  if (ctxUi(ctx).tabs.length) return;
+  const { name } = contextLabel(app.ws, ctx);
+  const noRepos = focusPaths(app.ws).length === 0;
+  // ST-04: the last tab was just closed — offer it back.
+  const [closed] = groupClosed(readClosed());
+  s.el.append(h('div.ctx-empty', h('div',
+    h('h3', `「${name}」还没有终端`),
+    h('p', noRepos
+      ? '可以直接在项目共享目录启动终端或 Agent；也可以先添加这个工作区关注的仓库。'
+      : '新建的终端和 Agent 会直接在这个目录启动，不用 cd；关掉窗口、断开 SSH 都不会结束它们。'),
+    h('div.row',
+      h('button.btn.primary', { type: 'button', onclick: () => newTerminal() }, icon('terminal'), '新建终端'),
+      h('button.btn', { type: 'button', onclick: (e) => openAddMenu(e.currentTarget, { agentsOnly: true }) }, icon('agents'), '新建 Agent…'),
+      noRepos ? h('button.btn', { type: 'button', onclick: () => bus.emit('choose-focus', app.wsId) }, icon('folderPlus'), '添加仓库…') : null,
+      closed ? h('button.btn.reopen-closed', { type: 'button', title: `重新打开「${closedHeadName(closed)}」`, 'aria-label': `重新打开「${closedHeadName(closed)}」`, onclick: () => reopenLastClosed() }, icon('restore'), `重新打开（${shortcutOf('reopenClosedTerminal')}）`) : null),
+    // IA-06 empty-state guidance: the palette also finds every command and
+    // setting, and ⌘K finds Agents and terminals by name (UX-C02).
+    h('div.kbd-row', h('span', h('kbd', shortcutOf('newTerminal')), ' 新建终端'), h('span', h('kbd', shortcutOf('splitTerminal')), ' 拆分'),
+      h('span', h('kbd', shortcutOf('switchContext')), ' 切换上下文、找 Agent'), h('span', h('kbd', shortcutOf('commandPalette')), ' 命令与设置')))));
+}
+function renderContext(ctx, changedTabs = null) {
+  const s = space(ctx);
+  const t = ctxUi(ctx);
+  for (const [id, el] of s.tabEls) if (!t.tabs.some((x) => x.id === id)) { el.remove(); s.tabEls.delete(id); }
+  // Local pane edits identify the changed tabs directly. Other callers still
+  // reconcile every tab; a first visit also mounts any views not drawn yet.
+  for (const tab of t.tabs) {
+    if (!changedTabs || changedTabs.includes(tab) || !s.tabEls.has(tab.id)) renderTab(ctx, tab, false);
+    else {
+      const el = s.tabEls.get(tab.id);
+      const hidden = tab.id !== t.active || !!(pendingNewTab?.selected && pendingNewTab.ctx === ctx);
+      if (el.hidden !== hidden) el.hidden = hidden;
+    }
+  }
+  // Reconcile every view once, after the complete context update (including
+  // borrowed panes), instead of scanning all tabs again for each tab.
+  syncPaneCloseButtons();
+  for (const pending of pendingNewTabs.values()) if (pending.ctx === ctx) pending.el.hidden = !pending.selected;
+  renderEmpty(ctx);
+  if (ctx === cur()) renderTabs();
+}
+
+function activate(tabId) {
+  const t = T();
+  const tab = t.tabs.find((x) => x.id === tabId);
+  if (tab && (t.active !== tabId || pendingNewTab?.selected && pendingNewTab.ctx === cur())) noteTabSwitch(tab, 'request');
+  if (pendingNewTab?.ctx === cur()) { pendingNewTab.selected = false; pendingNewTab.el.hidden = true; }
+  t.active = tabId;
+  const s = space(cur());
+  for (const [id, el] of s.tabEls) el.hidden = id !== tabId;
+  if (tab && s.tabEls.get(tabId)?.hidden === false) noteTabSwitch(tab, 'reveal');
+  saveUiNow();
+  renderTabs();
+  if (tab) {
+    bgPump(); // a hidden tab the queue has not reached connects first
+    requestAnimationFrame(() => { for (const k of leafKeys(tab.tree)) { panes.get(k)?.ensureOpen(); panes.get(k)?.refit(); } });
+  }
+}
+// ---------- deferred focus ownership ----------
+// A deferred terminal focus only runs when the keyboard owner is unchanged
+// since the request (or focus is loose). A palette/dialog/composer/rename
+// input that took focus in between wins; a stale animation-frame callback must
+// not yank it back. This is the same "focus only if unclaimed" rule Orca uses
+// for its terminal tab surface, without enumerating every user input.
+// owner lets an async caller (rename save) keep the owner captured before the
+// await; valid rejects a callback whose pane/tab/context is already gone.
+let pendingFocusFrames = [];
+function focusNextFrame(fn, { owner, valid } = {}) {
+  for (const id of pendingFocusFrames) cancelAnimationFrame(id);
+  pendingFocusFrames = [];
+  const scheduled = document.activeElement;
+  const id = requestAnimationFrame(() => {
+    pendingFocusFrames = pendingFocusFrames.filter((x) => x !== id);
+    if (valid && !valid()) return;
+    const active = document.activeElement;
+    const loose = active === null || active === document.body || active === document.documentElement;
+    const replaced = active !== scheduled && !scheduled?.isConnected && sameLogicalFocusTarget(active, scheduled);
+    if (!replaced && (owner !== undefined ? active !== owner && !loose : active !== scheduled && !loose)) return;
+    fn();
+  });
+  pendingFocusFrames.push(id);
+}
+// True between a terminal focus request and its animation frame.
+export const terminalFocusPending = () => pendingFocusFrames.length > 0;
+function focusActive({ owner } = {}) {
+  const t = T();
+  const tab = t?.tabs.find((x) => x.id === t.active);
+  if (!tab) return false;
+  const p = panes.get(tab.focus || leafKeys(tab.tree)[0]);
+  // A double-click's first click schedules this; the rename input or any
+  // other control that takes focus in between wins over this stale request.
+  focusNextFrame(() => p?.focus(), { owner, valid: () => !!p?.el?.isConnected && p.ctx === cur() && T()?.active === tab.id });
+  return true;
+}
+export const focusCurrent = () => focusActive();
+// ST-04: with the last tab gone, the keyboard lands on 「新终端」 (Enter opens
+// one), not on the body.
+function focusEmpty(ctx, { owner } = {}) {
+  focusNextFrame(() => spaces.get(ctx)?.el.querySelector(':scope > .ctx-empty .btn.primary')?.focus(), { owner, valid: () => ctx === cur() && !ctxUi(ctx).tabs.length });
+}
+// Focus a terminal anywhere in the current workspace (switching context if needed).
+export function focusTerminal(id, { intent = beginNavigation(), valid = () => true } = {}) {
+  if (!intent() || !valid()) return false;
+  const key = termKey(id);
+  const p = panes.get(key);
+  if (!p) return false;
+  if (isFloating(p)) return floating.show();
+  const tab = tabOf(p.ctx, key);
+  if (!tab) return false;
+  const owner = document.activeElement;
+  if (p.ctx !== cur()) bus.emit('want-context', p.ctx, { intent });
+  tab.focus = key;
+  activate(tab.id);
+  renderTab(p.ctx, tab);
+  const current = () => intent() && valid() && !!p.el?.isConnected && p.ctx === cur() && T()?.active === tab.id;
+  if (!current()) return true;
+  const active = document.activeElement;
+  const loose = active === null || active === document.body || active === document.documentElement;
+  const replaced = active !== owner && !owner?.isConnected && sameLogicalFocusTarget(active, owner);
+  if (active !== owner && !loose && !replaced) return true;
+  // The next native key already belongs to this terminal. Hand off its
+  // mounted textarea now; keep warm output/refit work on the existing frame.
+  // A cold/released view must open now to establish its input owner first.
+  if (p.chat?.active || !p.term?.textarea?.isConnected) p.focus();
+  else {
+    p.focusInput();
+    focusNextFrame(() => p.focus(), { valid: current });
+  }
+  return true;
+}
+// API/CLI session launches create a PTY, not this window's tabs. Navigation
+// attaches that existing PTY through the same path as a history launch.
+export async function openTerminal(id, { hostID = activeHostID(), ws = app.wsId, context = null, requireAlive = false, valid = () => true, intent = beginNavigation() } = {}) {
+  const ui = app.ui, ctx = cur();
+  const current = () => intent() && stillFocused({ hostID, wsID: ws }) && app.ui === ui && cur() === ctx && valid();
+  if (!id || !ws || !current()) return false;
+  const pane = paneOf(id, hostID);
+  if (pane) {
+    if (pane.ws !== ws || !sameHostID(pane.hostID, hostID) || (context && pane.ctx !== context)) return false;
+    if (requireAlive && !pane.info.alive) { toast('这个终端已经退出；Agent 可从历史会话恢复', 'warn'); return false; }
+    if (focusTerminal(id, { intent, valid })) return true;
+  }
+  if (workspaceStatus() !== 'ready') { toast('终端列表尚未读取成功，请重试', 'warn'); return false; }
+  let info;
+  try { info = await apiFor(hostID).terminal(id); }
+  catch (e) {
+    if (!current()) return false;
+    if (e.status === 404) toast('这个终端已经关闭；Agent 可从历史会话恢复', 'warn');
+    else toastError('打开终端失败：', e);
+    return false;
+  }
+  if (!current()) return false;
+  if (!info || info.id !== id || typeof info.alive !== 'boolean') {
+    toast('读取到的终端信息无效，请重试', 'err');
+    return false;
+  }
+  if (info.ws !== ws || (info.hostID && !sameHostID(info.hostID, hostID))) {
+    toast('这个终端不属于目标主机或工作区', 'warn');
+    return false;
+  }
+  if (context && info.context !== context) { toast('这个终端的上下文已变化，请重新选择', 'warn'); return false; }
+  if (info.alive !== true) { toast('这个终端已经退出；Agent 可从历史会话恢复', 'warn'); return false; }
+  if (!adoptTerminal({ ...info, hostID }, { placement: 'tab' }) || !focusTerminal(id, { intent, valid })) {
+    toast('无法打开这个终端的标签', 'warn');
+    return false;
+  }
+  return true;
+}
+// N7: a press on a sidebar row of a terminal in the context on screen shows
+// its tab in the press's own frame; the click that follows focuses it
+// (focusTerminal). The strip is a press-deferred render (press.js), so only
+// its selected marks are moved here; the deferred render repaints it after the
+// press. Returns the undo for a press that ends without that click (a drag,
+// a release elsewhere), or null when nothing was changed.
+export function showOnPress(id) {
+  const key = termKey(id);
+  const p = panes.get(key);
+  const t = T();
+  if (!p || !t || p.ctx !== cur() || workspaceStatus() !== 'ready') return null;
+  if (pendingNewTab?.selected && pendingNewTab.ctx === cur()) return null; // activate() would drop the placeholder
+  const tab = tabOf(p.ctx, key);
+  if (!tab || t.active === tab.id) return null;
+  const prev = t.active;
+  const show = (tabId) => {
+    activate(tabId);
+    for (const el of tabsEl.querySelectorAll('.tab[data-tab]')) el.setAttribute('aria-selected', String(el.dataset.tab === tabId));
+  };
+  show(tab.id);
+  return () => { if (T() === t && t.active === tab.id && t.tabs.some((x) => x.id === prev)) show(prev); };
+}
+// The terminal the workspace view is showing: the active tab's focused pane.
+// The sidebar's current row follows this identity, not the DOM focus, so a
+// repaint or an Agent event cannot leave the highlight on a stale row.
+export function currentTerminalId(ctx = cur()) {
+  const t = ctxUi(ctx);
+  const tab = t?.tabs.find((x) => x.id === t.active);
+  const key = tab?.focus || leafKeys(tab?.tree)[0];
+  return key && key.startsWith('terminal:') ? key.slice('terminal:'.length) : null;
+}
+// UX-C03 「回到上一个终端」: the most recent other terminal than the one on
+// screen, with `from` (the one on screen, or null) for landedOn. A terminal of
+// this workspace that is no longer listed is skipped and forgotten; one of
+// another workspace is checked after its switch (focusTerminal).
+export function previousTerminal() {
+  const hostID = activeHostID();
+  const current = currentTerminalId();
+  const r = previousOf(recentTerms.get('all') || [], current, (x) => x.ws !== app.wsId || panes.has(termKey(x.id)));
+  recentTerms.set('all', r.list);
+  return r.target && { ...r.target, hostID, from: current ? { ws: app.wsId, ctx: cur(), id: current } : null };
+}
+// The switcher borrows this same MRU; titles and liveness come from the host's
+// current terminal metadata rather than snapshots stored at focus time.
+export const recentTerminals = (hostID = activeHostID()) => (recentTerms.bound(hostID).get('all') || []).map((x) => ({ ...x, hostID }));
+export function landedOn(from, { ws, ctx, id, hostID = activeHostID() }) {
+  const recent = recentTerms.bound(hostID);
+  recent.set('all', landed(recent.get('all') || [], from, { ws, ctx, id }));
+}
+export function forgetTerminal(id, hostID = activeHostID()) {
+  const recent = recentTerms.bound(hostID);
+  recent.set('all', forget(recent.get('all') || [], id));
+}
+// ⌘n: ⌘1–⌘8 the Nth tab of this context, ⌘9 the last (FT58-04).
+export function focusTab(n) {
+  const tabs = T()?.tabs || [];
+  const tab = tabs[tabIndexForDigit(n, tabs.length)];
+  if (!tab) return false;
+  activate(tab.id);
+  focusActive();
+  return true;
+}
+// ⌘⇧] / ⌘⇧[ and ⌃Tab / ⌃⇧Tab (MAC-08): the neighbouring tab, wrapping.
+export function cycleTab(step) {
+  const t = T();
+  if (!t) return false;
+  const next = stepTab(t.tabs.map((x) => x.id), t.active, step);
+  if (next && next !== t.active) activate(next);
+  focusActive();
+  return true;
+}
+// ⌘⌥←→↑↓ (MAC-08): focus the split pane on that side of the focused one in
+// the active tab. At the tab's edge nothing moves.
+export function focusPaneToward(dir) {
+  const t = T();
+  const tab = t?.tabs.find((x) => x.id === t.active);
+  if (!tab) return false;
+  exitPaneZoom(tab); // the neighbours are measured on the restored layout
+  const keys = leafKeys(tab.tree);
+  const owner = document.activeElement?.closest?.('.pane')?.dataset?.pane;
+  const from = keys.includes(owner) ? owner : (tab.focus || keys[0]);
+  const rects = keys.map((key) => {
+    const r = panes.get(key)?.el?.getBoundingClientRect();
+    return r ? { key, left: r.left, top: r.top, right: r.right, bottom: r.bottom } : null;
+  }).filter(Boolean);
+  const to = paneToward(rects, from, dir);
+  if (!to) return true;
+  tab.focus = to;
+  saveUiNow();
+  renderTab(cur(), tab);
+  focusActive();
+  return true;
+}
+
+// ---------- connecting hidden terminals (W1) ----------
+// A pane's io stream is not opened by its constructor. The visible tab's panes
+// connect first (connectShown, or ensureOpen), together with the next tab's
+// terminal (connectNext); the other hidden panes of every
+// workspace this page knows connect one at a time from this queue once those
+// are live, so a later switch to one of them shows its screen at once and its
+// title and exit keep following the stream, as they did when every terminal
+// connected on creation. A pane connects once per page load: a parked pane
+// keeps its socket across workspace switches (clearWorkspaceView), and only a
+// page reload or a pool eviction (termpool.js) ever connects it again. Pacing
+// rules: termconnect-model.js.
+const bg = { armed: false, timer: 0, at: 0, started: new Set(), deferFrom: 0, lastInputAt: -Infinity, lastOutputAt: -Infinity, shown: new Set(), shownAt: -Infinity };
+const termPane = (p) => p?.kind === 'terminal' && !p.released;
+// a stream that is still opening or replaying its first screen
+const streaming = (p) => { const st = p.sock?.state; return st === 'idle' || st === 'connecting' || st === 'retry' || (st === 'open' && !!p.syncing); };
+const shownPanes = () => [...new Set([...tabPanes(activeTab()).filter(p => !isFloating(p)), ...(floating?.pane && !floating.state.collapsed ? [floating.pane] : [])])].filter(termPane);
+// Panes still without a stream, in the order they should get one: the tabs
+// after the active one (the likeliest next switch), the rest of this
+// workspace, then parked panes of other workspaces.
+function bgQueue() {
+  const out = [], seen = new Set();
+  const add = (p) => { if (termPane(p) && !p.sock && !seen.has(p)) { seen.add(p); out.push(p); } };
+  const t = T();
+  const tabs = t?.tabs || [];
+  const at = tabs.findIndex((x) => x.id === t.active);
+  for (let k = 1; k <= tabs.length; k++) for (const p of tabPanes(tabs[(at + k) % tabs.length])) add(p);
+  for (const p of panes.values()) add(p);
+  // Parked panes of the host on screen only: a host the page left was retired
+  // (retireHost) and must not get its streams back in the background.
+  for (const p of pool.panes.values()) if ((p.hostID || activeHostID()) === activeHostID()) add(p);
+  return out;
+}
+const bgNoteInput = () => { bg.lastInputAt = performance.now(); };
+// The pane itself, not its key: `terminal:<id>` repeats between hosts.
+function bgNoteOutput(pane) {
+  if (!bg.armed) return;
+  const now = performance.now();
+  if (now - bg.shownAt > 100) { bg.shown = new Set(shownPanes()); bg.shownAt = now; }
+  if (bg.shown.has(pane)) bg.lastOutputAt = now;
+}
+function bgSchedule(ms) {
+  const at = performance.now() + ms;
+  if (bg.timer && bg.at <= at) return;
+  clearTimeout(bg.timer);
+  if (!bg.armed) { bg.armed = true; bg.deferFrom = performance.now(); }
+  bg.at = at;
+  bg.timer = setTimeout(bgRun, ms);
+}
+// Something changed that the queue cares about: a stream went live or failed,
+// a tab was shown, panes were created. Coalesced into one run. What is shown
+// may have changed, so the next output looks it up again instead of using the
+// set cached for the previous tab or workspace.
+const bgPump = () => { bg.shownAt = -Infinity; bgSchedule(0); };
+function bgRun() {
+  bg.timer = 0;
+  const late = Math.max(0, performance.now() - bg.at);
+  connectShown();
+  const shown = shownPanes();
+  for (const p of [...bg.started]) if (!streaming(p) || shown.includes(p)) bg.started.delete(p);
+  const queue = bgQueue();
+  if (!queue.length) {
+    bg.armed = false;
+    // Output only refreshes this cache while the queue is armed. Once done,
+    // it must not keep a subsequently closed visible pane and its DOM alive.
+    bg.shown.clear();
+    return;
+  }
+  const now = performance.now();
+  const d = nextBackground({
+    now, queued: queue.length, inflight: bg.started.size, visiblePending: shown.some(streaming),
+    lastInputAt: bg.lastInputAt, lastOutputAt: bg.lastOutputAt, deferFrom: bg.deferFrom, late,
+  });
+  bg.deferFrom = d.deferFrom;
+  if (d.start) {
+    bg.started.add(queue[0]);
+    queue[0].connect();
+    bgSchedule(0); // the next slot, one task later
+  } else bgSchedule(d.wait);
+}
+function connectShown() { for (const p of shownPanes()) if (!p.sock) p.connect(); }
+// The one hidden terminal that connects together with the visible ones: the
+// first of the tab after the active one, the likeliest next switch. Its
+// handshake queues right behind the visible tab's (Chrome opens WebSockets to
+// one host one at a time, in creation order, so created later it waits for
+// every socket the switch opens in between: the watchers, the editor), the
+// way it did when every terminal connected on creation. It counts as one of
+// the two background connections.
+function connectNext() {
+  const t = T();
+  const tabs = t?.tabs || [];
+  const at = tabs.findIndex((x) => x.id === t?.active);
+  if (tabs.length < 2 || at < 0) return;
+  const p = tabPanes(tabs[(at + 1) % tabs.length]).find((x) => termPane(x) && !x.sock);
+  if (!p) return;
+  bg.started.add(p);
+  p.connect();
+}
+// e2e: what is left to connect, and what is connecting right now
+export const backgroundConnections = () => ({ queued: bgQueue().length, inflight: [...bg.started].filter(streaming).length, armed: bg.armed });
+// Diagnostics (perf bench / e2e): how the output batch behaved.
+export const termBatchStats = () => ({ ...termBatch.stats, queued: termBatch.queued, panes: termBatch.size });
+export const liveTerminals = () => ({ live: pool.live().length, max: pool.max }); // FT65-05: live xterms
+
+// ---------- workspace / context switching ----------
+// Keep the previous workspace's terminal panes parked in the pool (their
+// sockets keep receiving output); only this workspace's DOM is rebuilt.
+function clearWorkspaceView() {
+  for (const pending of pendingNewTabs.values()) pending.el.remove();
+  pendingNewTabs.clear();
+  pendingNewTab = null;
+  for (const p of panes.values()) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) p.el.remove(); else p.dispose(); }
+  for (const s of spaces.values()) s.el.remove();
+  panes.clear(); spaces.clear(); termCtx.clear();
+}
+
+// The page is leaving a host (or the host was removed): tear its view down the
+// way a same-host workspace switch does, while it is still the active host so
+// every message about it still names it. Terminal panes park in the pool (their
+// sockets keep the output); other panes — the browser's native views — dispose.
+export function retireHost(hostID) {
+  const own = panes.bound(hostID);
+  for (const p of [...own.values()]) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) p.el.remove(); else p.dispose(); }
+  for (const s of [...spaces.bound(hostID).values()]) s.el.remove();
+  own.clear();
+  spaces.bound(hostID).clear();
+  termCtx.bound(hostID).clear();
+}
+
+// A host left the page's host list for good: its parked terminals are gone too
+// (their sockets would otherwise sit in the pool for a host nobody can reach).
+export function closeHost(hostID) {
+  if (floating?.state && sameHostID(floating.state.hostID, hostID)) floating.close({ focus: false });
+  retireHost(hostID);
+  recentTerms.bound(hostID).clear();
+  const prefix = hostID + '\u0000';
+  for (const key of [...pool.panes.keys()]) {
+    if (!key.startsWith(prefix)) continue;
+    const p = pool.panes.get(key);
+    if (p) p.dispose({ closed: true });
+    else pool.delete(key);
+  }
+}
+
+function renderWorkspaceNotice() {
+  if (!bodyEl) return;
+  if (workspaceState === 'ready') {
+    noticeEl?.remove();
+    noticeEl = null;
+    return;
+  }
+  const retry = workspaceIssue?.retry;
+  const pair = workspaceIssue?.pair;
+  const title = workspaceState === 'loading' ? '正在读取终端…'
+    : workspaceState === 'unknown' ? '终端状态未知' : '无法读取终端列表';
+  const text = workspaceIssue?.message
+    || '正在向远程确认终端列表。终端不会因为这个页面关闭或连接断开而结束。';
+  noticeEl ||= h('div.ws-notice');
+  noticeEl.setAttribute('aria-live', 'polite');
+  noticeEl.replaceChildren(h('div.ctx-empty.ws-state',
+    h('div',
+      h('h3', title),
+      h('p', text),
+      (pair || retry) ? h('div.row',
+        pair ? h('button.btn.primary', { type: 'button', onclick: () => pair() }, icon('server'), '重新配对') : null,
+        // Retry alone keeps the primary style it always had for the page host;
+        // next to 「重新配对」 it is the secondary action.
+        retry ? h('button.btn' + (pair ? '' : '.primary'), { type: 'button', onclick: () => retry() }, icon('refresh'), '重试') : null) : null)));
+  if (!noticeEl.isConnected) bodyEl.append(noticeEl);
+}
+// A workspace shown from `visited` is still being confirmed: callers that
+// wait for the list (a second switch, retry) see 'loading' until it lands.
+export const workspaceStatus = () => (settling ? 'loading' : workspaceState);
+export const workspaceSettling = () => settling;
+
+// The page leaves workspace `id` (any switch). Remember what it showed; a
+// failed or unread list leaves nothing to come back to.
+export function leaveWorkspace(id) {
+  settling = false;
+  if (!id) return;
+  if (workspaceState === 'ready') visited.set(id, [...app.terms.values()]);
+  else visited.delete(id);
+}
+// N4 (D62): draw a visited workspace from its live pool panes, with no round
+// trip and no loading text. Called after app.wsId/app.ui switched to `id`;
+// false keeps the loading state (revisit-model.js says when).
+// The pool keys a pane by its host (poolKey(id, hostID)); the model's live(id)
+// callback only gets the bare terminal id, so resolve the host from the info
+// rows the decision runs over (withHost stamped them), defaulting to the
+// active host. No bare-id fallback: a pane of another host must not match.
+// A released pane (LRU dropped its xterm/socket) still counts as present: it
+// keeps its slot and revives on demand instead of forcing the loading state.
+const hostOfIdFor = (infos) => new Map(infos.map((t) => [t.id, t.hostID || activeHostID()]));
+const presentFor = (infos) => {
+  const hostOfId = hostOfIdFor(infos);
+  return (id) => !!pool.get(poolKey(id, hostOfId.get(id) || activeHostID()));
+};
+const liveFor = (infos) => {
+  const hostOfId = hostOfIdFor(infos);
+  return (id) => { const p = pool.get(poolKey(id, hostOfId.get(id) || activeHostID())); return !!p && !p.released; };
+};
+const pooledInfo = (t) => pool.get(poolKey(t.id, t.hostID || activeHostID()))?.info || null;
+export function showVisited(id) {
+  const cached = visited.get(id);
+  const list = revisitList({ cached, contexts: app.ui.contexts, present: presentFor(cached || []) });
+  const infos = list && list.map(pooledInfo).filter(Boolean);
+  if (!list || !infos.length || !showWorkspace(infos)) return false;
+  settling = true;
+  settlingIds = new Set(list.map((t) => t.id));
+  return true;
+}
+
+// N5: draw a workspace from the list its hover prefetch read (≤ TTL_MS old)
+// and correct in place when the switch's own read answers, as a revisit does.
+// The visible panes connect now and take the prefetched io streams.
+export function showPrefetched(list) {
+  if (!showWorkspace(list)) return false;
+  settling = true;
+  settlingIds = new Set(list.map((t) => t.id));
+  return true;
+}
+// N5: a terminal that already has a pane keeps its own stream.
+export const hasPane = (id, hostID = activeHostID()) => { const p = pool.get(poolKey(id, hostID)); return !!p && !p.released && !!p.sock; };
+// FT63-01: the current workspace reads its list again (the event streams came
+// back, 「重新连接」, a restore). Drawn and with every pane live, it stays on
+// screen and the answer corrects it in place, as a revisit does; false keeps
+// the loading state (first read, last read failed, a pane was released).
+export function holdWorkspace() {
+  const terms = [...app.terms.values()];
+  const list = holdList({ ready: workspaceState === 'ready', terms, live: liveFor(terms) });
+  if (!list) return false;
+  settling = true;
+  settlingIds = new Set(list.map((t) => t.id));
+  return true;
+}
+
+// A failed read is shown as an unknown state, never as an empty workspace:
+// saved tabs and splits stay untouched until an authoritative list arrives.
+export function beginWorkspace({ state = 'loading', message = '', retry = null, pair = null } = {}) {
+  carryFloatingLayout();
+  settling = false;
+  workspaceState = state;
+  workspaceIssue = { message, retry, pair };
+  clearWorkspaceView();
+  emptyCtxEl?.remove(); emptyCtxEl = null;
+  if (tabsEl) tabsEl.textContent = '';
+  renderWorkspaceNotice();
+}
+
+// Called only with a successful, well-formed terminal list for app.wsId.
+export function showWorkspace(list) {
+  const valid = validTerminalList(list, app.wsId);
+  if (!valid) return false;
+  carryFloatingLayout();
+  if (settling) return settleWorkspace(valid);
+  clearWorkspaceView();
+  workspaceState = 'ready';
+  workspaceIssue = null;
+  renderWorkspaceNotice();
+  const hostID = activeHostID();
+  const stamped = valid.map((t) => withHost(t, hostID));
+  app.terms = new HostScopedMap(undefined, stamped.map((t) => [t.id, t]));
+  reconcile(stamped);
+  const observations = [];
+  for (const t of stamped) {
+    const old = pool.get(poolKey(t.id, hostID));
+    if (old) {
+      panes.set(old.key, old);
+      old.observeTerminal(t, observations);
+      continue;
+    }
+    panes.set(termKey(t.id), PANE_TYPES.get('terminal').create({ k: 'terminal', id: t.id }));
+  }
+  for (const observed of observations) observed();
+  // Membership can change even when every surviving pane's metadata is equal.
+  for (const c of Object.values(app.ui.contexts)) for (const tab of c.tabs) {
+    applyBroadcast(tab);
+    reconcileBroadcast(tab);
+  }
+  for (const id of [...pool.panes.keys()]) { const p = pool.get(id); if (p.released && panes.bound(p.hostID).get(p.key) !== p) p.dispose(); }
+  for (const [ctx, c] of Object.entries(app.ui.contexts)) for (const tab of c.tabs) for (const leaf of leaves(tab.tree)) {
+    if (leaf.k === 'terminal' || panes.has(paneKey(leaf))) continue;
+    const p = PANE_TYPES.get(leaf.k)?.create(leaf, ctx);
+    if (p) panes.set(p.key, p); else tab.tree = removeLeaf(tab.tree, paneKey(leaf));
+  }
+  tidyTabs();
+  saveUiNow();
+  // The visible tab's streams start before anything else the switch opens
+  // (watchers, editor, agents): the browser performs WebSocket handshakes to
+  // one host in the order they were created, so a visible terminal queued
+  // behind them waits for each. The next tab's terminal goes right behind it;
+  // the rest follows from the background queue.
+  connectShown();
+  connectNext();
+  bgPump();
+  return true;
+}
+function tidyTabs() {
+  for (const c of Object.values(app.ui.contexts)) {
+    c.tabs = c.tabs.filter((tab) => tab.tree);
+    for (const tab of c.tabs) if (!leafKeys(tab.tree).includes(tab.focus)) tab.focus = leafKeys(tab.tree)[0];
+    if (!c.tabs.some((tab) => tab.id === c.active)) c.active = c.tabs[0]?.id || null;
+  }
+}
+// N4: the list for a workspace shown from `visited` arrived. Correct it in
+// place: new terminals are added, gone ones taken away, and only the tabs
+// whose split tree changed are redrawn. Panes that stay keep their element,
+// so nothing flashes and the keyboard stays where it was.
+function settleWorkspace(list) {
+  settling = false;
+  // The panes were usable before the list landed. A terminal opened here in
+  // the meantime may be missing from it, and one closed here may still be in
+  // it; what the page did itself since then stands.
+  const listed = new Set(list.map((t) => t.id));
+  const valid = [
+    ...list.filter((t) => !settlingIds.has(t.id) || app.terms.has(t.id)),
+    ...[...app.terms.values()].filter((t) => !settlingIds.has(t.id) && !listed.has(t.id)),
+  ];
+  const sig = (tab) => JSON.stringify([tab.tree, tab.focus]);
+  const before = new Map(Object.entries(app.ui.contexts).map(([k, c]) => [k, { active: c.active, tabs: new Map(c.tabs.map((t) => [t.id, sig(t)])) }]));
+  const ids = new Set(valid.map((t) => t.id));
+  // Terminal panes the authoritative list confirmed left this host's view.
+  // They are dropped from the view map here and reclaimed from the pool below
+  // regardless of their released flag (a revived zombie has released=false).
+  const removedPanes = [];
+  for (const p of [...panes.values()]) {
+    if (p.kind === 'terminal' && !ids.has(p.id)) {
+      removedPanes.push(p);
+      p.el.remove(); panes.delete(p.key); termCtx.delete(p.id);
+    }
+  }
+  const hostID = activeHostID();
+  const stamped = valid.map((t) => withHost(t, hostID));
+  app.terms = new HostScopedMap(undefined, stamped.map((t) => [t.id, t]));
+  reconcile(stamped);
+  const observations = [];
+  for (const t of stamped) {
+    const old = pool.get(poolKey(t.id, t.hostID || hostID));
+    if (old) {
+      panes.set(old.key, old);
+      old.observeTerminal(t, observations);
+      continue;
+    }
+    panes.set(termKey(t.id), PANE_TYPES.get('terminal').create({ k: 'terminal', id: t.id }));
+  }
+  for (const observed of observations) observed();
+  // Reclaim every terminal the authoritative list confirmed gone from this
+  // host's view, not just still-released ones. A visible first frame runs
+  // ensureOpen -> revive, which flips released back to false before the 4004
+  // gone and the list answer arrive; gating only on released would leave that
+  // revived zombie pooled and remountable on the next revisit. The view loop
+  // above already scoped these to the current host/workspace, so terminals
+  // opened during the read (in ids) and other hosts' parked panes are safe.
+  for (const p of removedPanes) {
+    if (pool.get(poolKey(p.id, p.hostID)) === p) p.dispose({ closed: true });
+  }
+  // Pool-only released panes never mounted a view this settle (LRU evicted, no
+  // socket to learn the delete off-screen). Symmetric with showWorkspace's
+  // sweep; the removedPanes pass above already covered any that were mounted.
+  for (const id of [...pool.panes.keys()]) { const p = pool.get(id); if (p.released && panes.bound(p.hostID).get(p.key) !== p) p.dispose(); }
+  for (const c of Object.values(app.ui.contexts)) for (const tab of c.tabs) {
+    applyBroadcast(tab);
+    reconcileBroadcast(tab);
+  }
+  tidyTabs();
+  const owner = document.activeElement;
+  const ownerInArea = !!owner && !!bodyEl?.contains(owner);
+  let changed = before.size !== Object.keys(app.ui.contexts).length;
+  for (const [ctx, c] of Object.entries(app.ui.contexts)) {
+    const was = before.get(ctx);
+    const s = spaces.get(ctx);
+    // A layout changed before the list was asked for (restore.js puts restored
+    // terminals into their saved tabs) is already in `before`; what is drawn
+    // decides for those tabs.
+    const drawn = (tab) => {
+      if (!s) return true;
+      const el = s.tabEls.get(tab.id);
+      return !!el && leafKeys(tab.tree).every((k) => {
+        const p = panes.get(k);
+        return isFloating(p) || el.contains(p?.el || null);
+      });
+    };
+    const redraw = c.tabs.filter((tab) => was?.tabs.get(tab.id) !== sig(tab) || !drawn(tab));
+    const dropped = was ? [...was.tabs.keys()].filter((id) => !c.tabs.some((tab) => tab.id === id)) : [];
+    if (!redraw.length && !dropped.length && was?.active === c.active) continue;
+    changed = true;
+    if (!s) continue; // never drawn: showContext builds it from the layout
+    for (const id of dropped) { s.tabEls.get(id)?.remove(); s.tabEls.delete(id); }
+    for (const tab of redraw) renderTab(ctx, tab);
+    for (const [id, el] of s.tabEls) el.hidden = id !== c.active;
+    renderEmpty(ctx);
+  }
+  renderTabs();
+  // A redrawn tab re-parents its panes, which drops focus to <body>. Give it
+  // back to the element that had it; anything that took focus since keeps it.
+  // When that element left the screen (its tab was closed or another became
+  // active), the keyboard goes to the shown tab's pane.
+  const active = document.activeElement;
+  if (owner && (!active || active === document.body || active === owner)) {
+    if (owner.isConnected && owner.getClientRects().length) { if (owner !== active) owner.focus({ preventScroll: true }); }
+    else if (ownerInArea) focusActive();
+  }
+  saveUiNow();
+  connectShown();
+  connectNext();
+  bgPump();
+  if (changed) bus.emit('terminals-changed');
+  return true;
+}
+// Put every terminal in its context's tabs; keep saved layouts for the rest.
+function reconcile(list) {
+  bus.emit('terminal-layout-reconcile', { phase: 'before', hostID: app.hostId, wsID: app.wsId });
+  const ws = app.ws;
+  for (const t of list) {
+    let c = t.context && contextExists(ws, t.context) ? t.context : null;
+    if (!c) c = contextOf(ws, t.cwd) || app.ui.ctx;
+    if (c) termCtx.set(t.id, c);
+  }
+  const live = new Set(list.map((t) => termKey(t.id)));
+  let captured = false;
+  for (const [key, c] of Object.entries(app.ui.contexts)) {
+    c.tabs = (Array.isArray(c.tabs) ? c.tabs : []).map((tab) => ({ ...tab, tree: migrate(tab.tree) })).filter((tab) => tab.tree);
+    for (const tab of c.tabs) for (const k of leafKeys(tab.tree)) {
+      const id = k.slice(k.indexOf(':') + 1);
+      // Only terminal leaves are reconciled. Registered non-terminal panes
+      // (browser, team, history, …) stay in the layout and are recreated by
+      // PANE_TYPES below, so this read cannot clear another feature's pane.
+      if (k.startsWith('terminal:') && (!live.has(k) || termCtx.get(id) !== key)) {
+        if (!captured) { bus.emit('terminal-layout-prune'); captured = true; }
+        tab.tree = removeLeaf(tab.tree, k);
+      }
+    }
+    c.tabs = c.tabs.filter((tab) => tab.tree);
+    for (const tab of c.tabs) if (!leafKeys(tab.tree).includes(tab.focus)) tab.focus = leafKeys(tab.tree)[0];
+    if (!c.tabs.some((tab) => tab.id === c.active)) c.active = c.tabs[0]?.id || null;
+  }
+  for (const t of list) {
+    const key = termCtx.get(t.id);
+    if (!key) continue;
+    const c = ctxUi(key);
+    // An Agent started from a pending launch (FT72-02) takes its
+    // placeholder's slot, also after a reload.
+    if (t.launch && !c.tabs.some((tab) => leafKeys(tab.tree).includes(termKey(t.id)))) swapLaunchLeaf(c, t.launch, t.id);
+    if (!c.tabs.some((tab) => leafKeys(tab.tree).includes(termKey(t.id)))) c.tabs.push({ id: 'tab-' + t.id, tree: { k: 'terminal', id: t.id }, focus: termKey(t.id) });
+    if (!c.active) c.active = c.tabs[0].id;
+  }
+  // The layout may have dropped a whole tab (its terminals are gone). A
+  // broadcast switch on that tab can no longer be shown, so close it once.
+  pruneMissingBroadcasts();
+  bus.emit('terminal-layout-reconcile', { phase: 'after', hostID: app.hostId, wsID: app.wsId });
+}
+// Replace the placeholder leaf of launch `id` in context layout c by terminal
+// `term`; false when this layout has no such placeholder.
+function swapLaunchLeaf(c, id, term) {
+  const key = 'launch:' + id;
+  const tab = c.tabs.find((x) => leafKeys(x.tree).includes(key));
+  if (!tab) return false;
+  tab.tree = replaceLeaf(tab.tree, key, { k: 'terminal', id: term });
+  if (tab.focus === key) tab.focus = termKey(term);
+  return true;
+}
+// FT72-01: the Agent of a pending launch started. Its terminal replaces the
+// placeholder in place (same tab, same split slot); the keyboard moves with
+// it only when it was on the placeholder.
+export function launchStarted(id, info) {
+  const key = 'launch:' + id;
+  const old = panes.get(key);
+  if (!old || panes.has(termKey(info.id))) return false;
+  const ctx = old.ctx;
+  const c = ctxUi(ctx);
+  const tab = tabOf(ctx, key);
+  if (!tab) return false;
+  const hadFocus = !!old.el?.contains(document.activeElement);
+  app.terms.set(info.id, info);
+  termCtx.set(info.id, ctx);
+  const p = PANE_TYPES.get('terminal').create({ k: 'terminal', id: info.id });
+  panes.set(p.key, p);
+  swapLaunchLeaf(c, id, info.id);
+  old.dispose();
+  panes.delete(key);
+  const s = spaces.get(ctx);
+  if (s) s.order = s.order.map((x) => (x === key ? p.key : x));
+  saveUiNow();
+  renderContext(ctx);
+  if (hadFocus && ctx === cur() && T()?.active === tab.id) focusNextFrame(() => p.focus(), { valid: () => !!p.el?.isConnected && T()?.active === tab.id });
+  bus.emit('agents-changed');
+  bus.emit('terminals-changed');
+  return true;
+}
+// The pending launch is gone (cancelled here or elsewhere): drop its
+// placeholder without asking.
+export function dropLaunch(id) {
+  const key = 'launch:' + id;
+  const p = panes.get(key);
+  if (p) { p.gone = true; dropClosedPane(p, key); return true; }
+  // Not shown yet (layout only): forget the leaf.
+  for (const c of Object.values(app.ui.contexts || {})) for (const tab of c.tabs || []) {
+    if (!leafKeys(tab.tree).includes(key)) continue;
+    tab.tree = removeLeaf(tab.tree, key);
+    if (tab.focus === key) tab.focus = leafKeys(tab.tree)[0];
+  }
+  return false;
+}
+export function showContext(ctx) {
+  if (workspaceState !== 'ready') {
+    for (const s of spaces.values()) s.el.hidden = true;
+    if (tabsEl) tabsEl.textContent = '';
+    renderWorkspaceNotice();
+    return;
+  }
+  const state = ctx ? ctxUi(ctx) : null, tab = state?.tabs.find(t => t.id === state.active);
+  if (tab && spaces.get(ctx)?.el.hidden !== false) noteTabSwitch(tab, 'request');
+  for (const [k, s] of spaces) s.el.hidden = k !== ctx;
+  if (!ctx) { if (tabsEl) tabsEl.textContent = ''; renderNoDirectory(); return; }
+  emptyCtxEl?.remove();
+  space(ctx).el.hidden = false;
+  if (tab) noteTabSwitch(tab, 'reveal');
+  renderContext(ctx);
+}
+
+// Only reachable when a Project has no usable directory at all. It is not an
+// empty-focus state: an unfocused workspace still opens its Project default.
+let emptyCtxEl = null;
+function renderNoDirectory() {
+  noticeEl?.remove(); noticeEl = null;
+  if (!bodyEl) return;
+  if (!app.ws) { // no Project yet: nothing here can work except creating one
+    emptyCtxEl?.remove(); emptyCtxEl = h('div.ctx-empty.no-directory', { dataset: { noProject: '1' } }, noProjectState());
+    bodyEl.append(emptyCtxEl);
+    return;
+  }
+  if (emptyCtxEl?.dataset.noProject) { emptyCtxEl.remove(); emptyCtxEl = null; }
+  emptyCtxEl ||= h('div.ctx-empty.no-directory', h('div',
+    h('h3', '这个工作区没有可用目录'),
+    h('p', '项目的共享目录和已有会话都还在；添加一个目录后即可新建终端或 Agent。'),
+    h('div.row', h('button.btn.primary', { type: 'button', onclick: () => bus.emit('choose-focus', app.wsId) }, icon('folderPlus'), '添加仓库…'))));
+  if (!emptyCtxEl.isConnected) bodyEl.append(emptyCtxEl);
+}
+// terminals in a context (most recently focused first) for linkage targets
+export function contextTerminals(ctx) {
+  const s = spaces.get(ctx);
+  const inCtx = [...panes.values()].filter((p) => p.kind === 'terminal' && p.ctx === ctx);
+  const order = [...(s?.order || []).map((k) => panes.get(k)).filter((p) => p && p.ctx === ctx)];
+  const c = ctxUi(ctx);
+  const vis = c?.tabs.find((t) => t.id === c.active);
+  const visible = vis && panes.get(vis.focus);
+  if (visible && !order.includes(visible)) order.push(visible); // never focused yet: the visible one
+  for (const p of inCtx) if (!order.includes(p)) order.push(p);
+  return order.filter((p) => p.kind === 'terminal').map((p) => ({ id: p.id, agent: p.isAgentPane, alive: p.info.alive, cwd: p.info.cwdNow || p.info.cwd, bracketedMode: p.bracketedMode }));
+}
+export const targetTerminal = (ctx) => pickTarget(contextTerminals(ctx));
+
+// Manually started agent CLIs of this workspace, merged by terminal id with the
+// managed cards so the same terminal is never counted twice. ctx filters to
+// one context for the sidebar/tab surfaces; without it the whole workspace is
+// returned for the status bar. Shape (also documented for the sidebar):
+// {terminal, ws, context, cwd, engine, process, title, session, usage, state}.
+export function unmanagedAgents(ctx = null) {
+  const list = manualAgentsOf(app.terms, app.agents.values(), app.wsId);
+  if (!ctx) return list;
+  return list.filter((a) => (a.context || termCtx.get(a.terminal) || contextOf(app.ws, a.cwd)) === ctx);
+}
+
+export function refreshAgentState() {
+  for (const p of panes.values()) p.update();
+  renderTabs();
+  // the focused agent terminal is being looked at: its new output is seen
+  const a = document.activeElement?.closest?.('.pane')?.dataset.pane;
+  const fp = a && panes.get(a);
+  if (fp?.unread?.() && document.hasFocus()) markSeen(fp);
+}
+export function visiblePane(key) {
+  if (document.hidden) return false;
+  if (floating?.pane?.hostID === activeHostID() && floating.pane.key === key) return floating.visible(floating.pane);
+  const p = panes.get(key);
+  if (!p || p.ctx !== cur()) return false;
+  const tab = T()?.tabs.find((t) => t.id === T().active);
+  const zoom = zoomKey(tab); // panes hidden by a zoom are not on screen
+  return zoom ? zoom === key : leafKeys(tab?.tree).includes(key);
+}
+export const contextsWithTerminals = () => new Set([...panes.values()].map((p) => p.ctx).filter(Boolean));
+
+// ---------- create / split / close ----------
+function size() {
+  const s = spaces.get(cur());
+  const p = panes.get(s?.order[0]);
+  return p?.opened ? { cols: p.term.cols, rows: p.term.rows } : { cols: 100, rows: 30 };
+}
+export const defaultSize = size;
+function defaultRoot(ctx = cur()) {
+  const roots = contextRoots(app.ws, ctx);
+  const last = ctxUi(ctx)?.lastRoot;
+  return roots.includes(last) ? last : roots[0];
+}
+// focus:false (loomd ui terminal new) adds the tab without switching to it.
+// handoff: the open socket of a terminal this page just created (N8).
+export function addTab(info, ctx, { focus = true, handoff = null } = {}) {
+  info = withHost(info);
+  // A terminal that is already shown (a late reply after a page rebuild, A→B→A)
+  // is focused, never added twice (BH2-06). The reply is still applied: the
+  // terminal belongs to this workspace and the list may not have carried it.
+  if (panes.has(termKey(info.id))) {
+    handoff?.close(); // the shown pane has its own stream
+    if (focus) focusTerminal(info.id);
+    return info;
+  }
+  app.terms.set(info.id, info);
+  termCtx.set(info.id, ctx);
+  const p = PANE_TYPES.get('terminal').create({ k: 'terminal', id: info.id });
+  p.handoff = handoff;
+  panes.set(p.key, p);
+  const c = ctxUi(ctx);
+  const tab = { id: 'tab-' + info.id, tree: { k: 'terminal', id: info.id }, focus: p.key };
+  c.tabs.push(tab);
+  if (focus || !c.active) c.active = tab.id;
+  saveUiNow();
+  if (focus && ctx === cur()) {
+    renderEmpty(ctx);
+    focusTerminal(info.id); // activates and renders the new tab and strip
+  } else renderContext(ctx);
+  bus.emit('terminals-changed');
+  return info;
+}
+// source: a terminal whose current directory loomd uses instead of cwd when it
+// is still inside the workspace (the same rule as a split).
+export async function newTerminal(cwd = defaultRoot(), { source } = {}) {
+  const ctx = cur();
+  const ws = app.wsId;
+  if (!ws) return false;
+  if (!ctx) { bus.emit('choose-focus', ws); toast('先添加一个仓库目录，再新建终端', 'warn'); return false; }
+  if (!cwd) { toast('当前上下文没有目录', 'warn'); return false; }
+  const focus = focusRef();
+  let restoreFocus = false;
+  try {
+    const request = apiFor(focus.hostID).createTerminalIO({ ws, cwd, context: ctx, sourceTerminal: source, ...size() });
+    // Pending tabs are view-only: they never enter the saved layout, and a
+    // workspace rebuild discards them before its authoritative list arrives.
+    // The placeholder holds the keyboard: what is typed before the shell
+    // exists (Enter and Tab included) is handed to it in order, instead of
+    // going to the terminal that had the focus or being dropped.
+    const typed = { lines: '' };
+    const input = h('textarea.pending-input', { 'aria-label': '正在新建终端，可以先输入', spellcheck: 'false', autocomplete: 'off',
+      style: { position: 'absolute', left: '0', top: '0', width: '1px', height: '1px', opacity: '0', border: '0', padding: '0', resize: 'none' },
+      onkeydown: (e) => {
+        if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+        const key = { Enter: '\r', Tab: '\t' }[e.key];
+        if (!key) return;
+        e.preventDefault();
+        typed.lines += input.value + key;
+        input.value = '';
+      } });
+    const pending = { id: 'pending-' + (++pendingNewSerial), ctx, cwd, selected: true, input,
+      el: h('div.term-tabview', { role: 'tabpanel', tabindex: '-1', 'aria-label': '正在新建终端' },
+        h('div.pane.pane-term', { role: 'status', 'aria-label': '正在新建终端' }, h('div.xterm-host'), input)) };
+    if (pendingNewTab) pendingNewTab.selected = false;
+    pendingNewTabs.set(pending.id, pending);
+    pendingNewTab = pending;
+    const s = space(ctx);
+    s.el.append(pending.el);
+    for (const el of s.tabEls.values()) el.hidden = true;
+    for (const other of pendingNewTabs.values()) if (other !== pending && other.ctx === ctx) other.el.hidden = true;
+    if (ctx === cur()) renderTabs();
+    input.focus();
+    let created;
+    let completed = false;
+    try { created = await request; completed = true; }
+    finally {
+      restoreFocus = pending.el.contains(document.activeElement);
+      pending.el.remove();
+      pendingNewTabs.delete(pending.id);
+      if (pendingNewTab === pending) {
+        pendingNewTab = null;
+        if (!completed && stillFocused(focus)) renderContext(ctx);
+      } else if (!completed && stillFocused(focus)) renderTabs();
+    }
+    // Same workspace (including A→B→A): the terminal belongs here; addTab shows
+    // it once even if the rebuilt list already carries it. A different
+    // workspace drops the reply and the next list read shows the terminal.
+    const { info, socket: handoff } = created;
+    if (!stillFocused(focus)) { handoff.close(); return false; }
+    const added = addTab(info, ctx, { handoff });
+    const early = typed.lines + input.value;
+    if (early) panes.get(termKey(info.id))?.sendInput(enc.encode(early), true);
+    return added;
+  } catch (e) {
+    if (!stillFocused(focus)) return false;
+    if (restoreFocus && ctx === cur()) focusActive();
+    toastError('新建终端失败：', e, { context: failureContext({ hostID: focus.hostID, workspace: ws }) });
+    return false;
+  }
+}
+// UX-C04: Mod+T opens the new tab where the focused terminal of this context
+// is now, like a split. The request names the terminal and loomd reads its
+// current directory, so a cd the page has not seen yet still counts and no
+// extra round trip is added. Without a focused terminal: the context root.
+export function newTerminalFromFocused() {
+  const t = T();
+  const tab = t?.tabs.find((x) => x.id === t.active);
+  const p = tab && panes.get(tab.focus);
+  if (p?.kind !== 'terminal' || p.ctx !== cur()) return newTerminal();
+  return newTerminal(p.info?.cwd || defaultRoot(), { source: p.id });
+}
+// ctx: the context the Agent belongs to (default the current one); the new
+// task flow names the task it just created.
+// WF-01: a new terminal joins tab `tabId` as its rightmost column, every
+// column of a flat row equal (a root split gives it 1/(n+1)); the focus stays
+// where it is. Without that tab it opens its own, unfocused.
+function addTabColumn(info, ctx, tabId) {
+  info = withHost(info);
+  const tab = ctxUi(ctx).tabs.find((t) => t.id === tabId);
+  if (!tab || panes.has(termKey(info.id))) return addTab(info, ctx, { focus: false });
+  app.terms.set(info.id, info);
+  termCtx.set(info.id, ctx);
+  joinColumn(tab, ctx, PANE_TYPES.get('terminal').create({ k: 'terminal', id: info.id }), { k: 'terminal', id: info.id });
+  return info;
+}
+function joinColumn(tab, ctx, p, leaf) {
+  panes.set(p.key, p);
+  const n = leaves(tab.tree).length;
+  tab.tree = { d: 'h', r: n / (n + 1), a: tab.tree, b: leaf };
+  saveUiNow();
+  renderContext(ctx);
+  bus.emit('terminals-changed');
+}
+// The same for another pane kind (a pending launch's placeholder, FT72-01);
+// null when that tab is gone (the caller opens a tab of its own).
+export function addPaneColumn(leaf, ctx, tabId) {
+  const tab = ctxUi(ctx)?.tabs.find((t) => t.id === tabId);
+  const def = PANE_TYPES.get(leaf.k);
+  if (!tab || !def || panes.has(paneKey(leaf))) return null;
+  const p = def.create(leaf, ctx);
+  if (!p) return null;
+  joinColumn(tab, ctx, p, leaf);
+  return p;
+}
+// `tab`: join that tab as a column (addTabColumn) instead of opening a new one.
+// `batch` groups the launches of one action (a new task's repos) for the
+// FT72-03 summary of failed initialisations (launches.js).
+// note: {text, action?} shown once on the new pane's head (FT33-01); a launch
+// left pending for its worktree's initialisation has no pane yet and drops it.
+// `autonomy`: a lower permission level for this launch (FT8-03); full is the
+// default and is not sent.
+// The budget chosen for the next launch from the ＋ menu. A per-launch
+// choice like team mode and permission level, kept for the next launch until
+// changed; it is not a global setting.
+let launchBudget = null;
+// A compact per-session form, shared by create, history resume and restart.
+// Undefined means keep the recorded/default policy; null explicitly clears it.
+export async function codexContextDialog({ initial = null, action = '保存', title = 'Codex LD 上下文选项', navigationIntent = null } = {}) {
+  const fields = [
+    ['windowTokens', '上下文预算'], ['autoCompactTokens', '自动压缩阈值'],
+  ].map(([key, label]) => ({ key, label, input: h('input.text', {
+    type: 'text', inputmode: 'numeric', 'aria-label': `${label}（tokens）`,
+    value: initial?.[key] == null ? '' : String(initial[key]), placeholder: '继承默认', autocomplete: 'off',
+  }) }));
+  const error = h('p.hint', { role: 'alert' });
+  const body = h('div',
+    fields.map(({ label, input }) => h('label.form-row', h('span', `${label}（tokens）`), input)),
+    h('p.hint', '仅当前 Codex LD，恢复后保留；只在新进程生效。CLI 预算不能扩大模型或服务端能力。'),
+    h('p.hint', '留空使用 CLI / profile 默认；清空两项可恢复默认。'), error);
+  const ime = createImeGuard();
+  const unbind = bindImeGuard(body, ime);
+  const parse = () => {
+    if (ime.composing) return false;
+    const value = {};
+    for (const { key, label, input } of fields) {
+      const raw = input.value.trim();
+      if (!raw) continue;
+      if (!/^[0-9]+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) <= 0) {
+        error.textContent = `${label}须为 1–${Number.MAX_SAFE_INTEGER} 的整数（tokens）`;
+        input.focus(); return false;
+      }
+      value[key] = Number(raw);
+    }
+    const unchanged = fields.every(({ key, input }) => input.value.trim() === (initial?.[key] == null ? '' : String(initial[key])));
+    return unchanged ? {} : { codexContext: Object.keys(value).length ? value : null };
+  };
+  try {
+    return await modal({ title, body, center: true, navigationIntent, init: (ctl) => ctl.box.classList.add('codex-context-dialog'), buttons: [
+      { label: '取消', value: undefined },
+      { label: '清空并恢复默认', onClick: () => ime.composing ? false : { codexContext: null } },
+      { label: action, primary: true, onClick: parse },
+    ] });
+  } finally { unbind(); }
+}
+
+// An optional selection lifetime spans both the cold catalog and API preflight.
+// Task launches with an explicit ctx need not belong to the visible context.
+export async function newAgent(profile, cwd = defaultRoot(), { leader = false, prompt = '', ctx = cur(), tab = '', batch = null, note = null, autonomy = 'full', budget = null, codexContext = undefined, valid = () => true } = {}) {
+  const focus = focusRef();
+  const ws = focus.wsID;
+  if (!ws || !ctx || !cwd || !valid()) return false;
+  useCLI(profile);
+  // afterSetup (FT72-02): in a worktree whose initialisation has not
+  // succeeded, loomd keeps the launch and starts it itself; a placeholder
+  // tab stands in for the Agent until then (launches.js).
+  const body = { ws, cwd, profile, context: ctx, leader, afterSetup: true, ...size() };
+  if (autonomy !== 'full') body.autonomy = autonomy;
+  if (budget && (budget.minutes > 0 || budget.tokens > 0 || budget.cost > 0)) body.budget = budget;
+  if (prompt) body.prompt = prompt;
+  if (codexContext !== undefined) body.codexContext = codexContext;
+  // loomd announces a pending launch on the agents socket before this reply
+  // arrives; launches.js leaves this cwd's record to the reply meanwhile.
+  bus.emit('agent-request', { cwd, active: true });
+  try {
+    const profiles = cachedProfiles(focus.hostID) || await apiFor(focus.hostID).profiles();
+    if (!stillFocused(focus) || !valid()) return false;
+    const chosen = profiles.find((p) => p.name.toLowerCase() === profile.toLowerCase());
+    if (!chosen) throw new Error('Agent配置已变化，请刷新列表后重试。');
+    body.awaitViewer = chosen.engine === 'codex';
+    const res = await apiFor(focus.hostID).createAgent(body, { onDispatch: () => {
+      if (!stillFocused(focus) || !valid()) throw Object.assign(new Error('选择已过期，没有启动 Agent'), { notSent: true });
+    } });
+    if (budget) launchBudget = null; // the launch consumed the ＋ menu's choice
+    // Same workspace: addTab focuses an existing terminal instead of adding a
+    // second one; another workspace reads it from the list next time.
+    if (!stillFocused(focus)) return false;
+    // The placeholder joins `tab` like the Agent would (WF-01); the caller
+    // gets the launch id so later Agents of the same task can join its tab.
+    if (res?.pending) { bus.emit('launch-pending', { launch: res.launch, ctx, tab, batch }); return { pending: res.pending }; }
+    bus.emit('agents-changed');
+    const shown = tab ? addTabColumn(res, ctx, tab) : addTab(res, ctx);
+    // FT8-03: the first Agent started with full permission says so once;
+    // the pane shows one note at a time, so FT33-01's note comes after it.
+    const seen = store.get(SEEN, {});
+    if (showPermNote(seen, autonomy) && store.set(SEEN, { ...(seen && typeof seen === 'object' ? seen : {}), [PERM_NOTE_KEY]: true })) {
+      panes.get(termKey(res.id))?.showNote(PERM_NOTE);
+    } else if (note) panes.get(termKey(res.id))?.showNote(note.text, note.action);
+    return shown;
+  }
+  catch (e) {
+    if (!stillFocused(focus)) return false;
+    if (e.notSent && !valid()) return false;
+    if (e instanceof ApiError && e.body?.code === 'launch_pending') {
+      bus.emit('launch-duplicate', { id: e.body.pending, message: e.message });
+      return false;
+    }
+    toastError('启动 Agent 失败：', e, { context: failureContext({ hostID: focus.hostID, workspace: ws }) });
+    return false;
+  }
+  finally { bus.emit('agent-request', { cwd, active: false }); }
+}
+// v1.3: the new pane starts where the focused terminal is now (cwdNow), else its start cwd.
+// FT66-03: 「拆分并连到 host」 — a local shell next to an ssh/mosh/… pane that
+// types the same session's line (from loomd's argv, terminal.remote.line).
+// Only when the pane is on another machine now; ⌘D stays a plain split.
+function splitRemoteItem(p) {
+  const r = p.remote?.() && p.info.remote;
+  if (!r?.line) return null;
+  return { label: `拆分并连到 ${r.host}`, icon: 'splitH', title: `新窗格在本地 shell 里执行：${r.line}`, onClick: () => split(p.key, 'h', { connect: r.line }) };
+}
+async function split(key, dir, { connect = '' } = {}) {
+  const focus = focusRef(), hostID = focus.hostID, wsID = focus.wsID;
+  const hostApi = apiFor(hostID);
+  const ws = wsID;
+  if (!ws) return false;
+  const p = panes.get(key);
+  const ctx = p?.ctx;
+  let tab = tabOf(ctx, key);
+  if (!p || !tab) return false;
+  if (ctx === cur()) exitPaneZoom(tab); // the new pane is placed in place, beside this one: show them both
+  let cwd = p.info?.cwdNow && contextOf(app.ws, p.info.cwdNow) ? p.info.cwdNow : p.info?.cwd;
+  if (p.kind === 'terminal' && !cwd) {
+    try {
+      const t = await hostApi.terminal(p.id);
+      if (!stillFocused(focus) || panes.get(key) !== p) return false;
+      Object.assign(p.info, t); p.info.remote = t.remote; p.info.remoteEnded = t.remoteEnded; p.update(); if (t.cwdNow && contextOf(app.ws, t.cwdNow)) cwd = t.cwdNow;
+    } catch { /* use the context root */ }
+  }
+  cwd ||= defaultRoot(ctx);
+  const request = hostApi.createTerminalIO({ ws, cwd: p.kind === 'terminal' ? (p.info?.cwd || cwd) : cwd, context: ctx, sourceTerminal: p.kind === 'terminal' ? p.id : undefined, cols: p.term?.cols || 80, rows: p.term?.rows || 24 });
+  const pending = { tab, dir, el: h('div.pane.pane-term', { role: 'status', 'aria-label': '正在新建终端' }, h('div.xterm-host')) };
+  const waiting = pendingSplits.get(key) || [];
+  waiting.push(pending);
+  pendingSplits.set(key, waiting);
+  renderTab(ctx, tab);
+  const removePending = () => {
+    const rest = (pendingSplits.get(key) || []).filter((x) => x !== pending);
+    if (rest.length) pendingSplits.set(key, rest); else pendingSplits.delete(key);
+  };
+  let info, handoff;
+  try { ({ info, socket: handoff } = await request); }
+  catch (e) {
+    removePending();
+    if (!stillFocused(focus)) return false;
+    if (panes.get(key) === p && tabOf(ctx, key) === tab) renderTab(ctx, tab);
+    toastError('拆分失败：', e);
+    return false;
+  }
+  removePending();
+  if (!stillFocused(focus) || panes.get(key) !== p) { handoff.close(); return false; }
+  // A workspace rebuild may already have discovered this terminal while the
+  // create response was in flight. Reuse it, and otherwise use the rebuilt
+  // tab rather than the stale object captured before the request.
+  if (panes.has(termKey(info.id))) {
+    handoff.close();
+    if (tabOf(ctx, key) === tab && pending.box?.isConnected) renderTab(ctx, tab);
+    focusTerminal(info.id);
+    return true;
+  }
+  tab = tabOf(ctx, key);
+  if (!tab) { handoff.close(); return false; }
+  info = withHost(info);
+  app.terms.set(info.id, info);
+  termCtx.set(info.id, ctx);
+  const np = PANE_TYPES.get('terminal').create({ k: 'terminal', id: info.id });
+  np.handoff = handoff;
+  panes.set(np.key, np);
+  // FT110-01: a split in a same-direction row makes it n + 1 equal items.
+  // When that changes nothing but the source leaf, the placeholder's 50/50
+  // box is already the final layout and is taken over in place.
+  const leaf = { k: 'terminal', id: info.id };
+  const even = splitEven(tab.tree, key, dir, leaf);
+  const source = leaves(tab.tree).find((l) => paneKey(l) === key);
+  const splitTree = { d: dir, r: 0.5, a: source, b: leaf };
+  const plain = replaceLeaf(tab.tree, key, splitTree);
+  const inPlace = JSON.stringify(plain) === JSON.stringify(even);
+  tab.tree = inPlace ? plain : even;
+  tab.focus = np.key;
+  saveUiNow();
+  if (inPlace && pending.box?.isConnected && pending.el.isConnected && !(pendingSplits.get(key) || []).length && tabOf(ctx, np.key) === tab) {
+    // Keep the original xterm mounted: only the placeholder and its temporary
+    // divider change when the PTY arrives.
+    pending.el.replaceWith(np.el);
+    const sash = splitDivider(splitTree, tab);
+    pending.sash.replaceWith(sash);
+    bindSplitDivider(sash, splitTree, pending.a, pending.b, pending.box);
+    const view = space(ctx).tabEls.get(tab.id);
+    view?.classList.remove('single');
+    for (const k of leafKeys(tab.tree)) panes.get(k)?.el.classList.toggle('focused', k === np.key);
+    dedupeHeads(tab);
+    applyBroadcast(tab);
+    if (ctx !== cur()) bus.emit('want-context', ctx);
+    activate(tab.id);
+    focusNextFrame(() => np.focus(), { valid: () => !!np.el?.isConnected && np.ctx === cur() && T()?.active === tab.id });
+  } else {
+    focusTerminal(info.id);
+  }
+  // In typing order with whatever the user types next (orderedInput); the
+  // pty holds it until the new shell reads its first line.
+  if (connect) { np.sendNow(enc.encode(connect + '\r')); np.cwdSoon(); np.observeStartup(); }
+  bus.emit('terminals-changed');
+  return true;
+}
+// FT110-01 均分窗格 (command, tab menu, double-click on a divider): every
+// row and column of this tab only. The one equalize (FT156-03).
+function equalizeTab(tab) {
+  const ctx = panes.get(leafKeys(tab?.tree)[0])?.ctx;
+  if (!tab?.tree || !ctx) return false;
+  if (tab.tree.k) { toast('当前标签只有一个窗格'); return false; }
+  tab.tree = equalizeAll(tab.tree);
+  saveUiNow();
+  renderTab(ctx, tab);
+  return true;
+}
+export function equalizeFocused() {
+  const t = T();
+  return equalizeTab(t?.tabs.find((x) => x.id === t.active));
+}
+export function splitFocused(dir = 'h') {
+  if (floating?.hasFocus()) { toast('先将浮动终端放回原位置，再拆分窗格'); return false; }
+  const t = T();
+  const tab = t?.tabs.find((x) => x.id === t.active);
+  if (!tab) return newTerminal();
+  return split(tab.focus || leafKeys(tab.tree)[0], dir);
+}
+async function closePane(key, options = {}) {
+  const p = panes.get(key);
+  if (!p) return;
+  // Non-terminal panes coordinate their own beforeClose transactions, including
+  // follow-up closes when a browser directory removes a failed transaction's group.
+  if (p.kind !== 'terminal') return closePaneOnce(p, key, options);
+  // A close button and a tab/batch action can reach the same pane while its
+  // confirmation or DELETE is pending. Share the first action's result and
+  // history metadata; a replacement pane with the same key is a new action.
+  let closing = closingPanes.get(p);
+  if (!closing) {
+    // Failure, cancellation and rejection all release the instance for a retry.
+    closing = closePaneOnce(p, key, options).finally(() => closingPanes.delete(p));
+    closingPanes.set(p, closing);
+  }
+  return closing;
+}
+const closingPanes = new WeakMap();
+async function closePaneOnce(p, key, { ask = true, batch = null, focusOwner, emptyBrowser = false } = {}) {
+  // Capture the workspace before any await: a switch during the confirmation
+  // or the close request rebuilds app.ui, and the stale pane must not edit the
+  // new page. The same workspace coming back (A→B→A) takes the normal removal
+  // path below; the rebuilt list reuses the pool instance, so it is removed
+  // once and no dead pane stays behind.
+  const focus = focusRef();
+  const closedWs = focus.wsID;
+  const asked = ask && asksBeforeClose(p);
+  if (asked) {
+    // An Agent's conversation is in the session library and can be resumed;
+    // only a plain shell is truly unrecoverable (OR-013).
+    const { title, body, ok } = closePaneText(p.label(), !!p.agent, bgOf([p]), await queueNoteOf([p.agent?.run]));
+    if (!(await confirmDialog(title, body, { ok, danger: true }))) return;
+  }
+  // The page moved on while the dialog was open: keep the live terminal and
+  // leave its page state alone (a return to that workspace reads it back).
+  if (!stillFocused(focus) || panes.get(key) !== p) return;
+  // A pane kind whose close is an action that can fail (a pending launch's
+  // 取消启动, BG98-01) stays open when it does.
+  if (emptyBrowser) {
+    if (p.kind !== 'browser' || !p.canCloseEmpty?.()) return;
+  } else if (p.beforeClose && !(await p.beforeClose())) return;
+  if (!stillFocused(focus) || panes.get(key) !== p) return;
+  // Capture the reopen record before the tab tree and Agent data go away; it
+  // is stored only after the server accepted the close, under the host and
+  // workspace that owned the terminal even if the page switched while the call ran.
+  const closedRec = p.kind === 'terminal' ? closeRecordOf(p, key) : null;
+  if (closedRec && batch) Object.assign(closedRec, { batch: batch.id, why: batch.why, slot: batch.slots.get(closedRec.tabId) || null });
+  if (p.kind === 'terminal') {
+    bus.emit('terminal-close-start', { hostID: p.hostID, wsID: closedWs, id: p.id });
+    try { await apiFor(p.hostID).deleteTerminal(p.id); }
+    catch (e) {
+      if (!(e instanceof ApiError && e.status === 404)) {
+        bus.emit('terminal-close-failed', { hostID: p.hostID, wsID: closedWs, id: p.id });
+        if (stillFocused(focus)) toastError('关闭失败：', e);
+        return;
+      }
+    }
+    if (closedRec) recordClosedPane(p, key, closedRec, closedWs, p.hostID);
+    bus.emit('terminal-closed', { hostID: p.hostID, wsID: closedWs, id: p.id });
+    // Closed without a question (a shell at its prompt): say how to undo it.
+    if (ask && !asked && p.info?.alive) toast(`已关闭 · ${shortcutOf('reopenClosedTerminal')} 重新打开`);
+  }
+  if (!stillFocused(focus)) {
+    // Closed on the server while the page is elsewhere. Free the client pane
+    // (dispose also takes it out of its own host's pane table, S8) but do not
+    // touch the new place's layout or terminal map.
+    p.dispose({ closed: true });
+    forgetTerminal(p.id, p.hostID);
+    return !!closedRec;
+  }
+  if (panes.get(key) !== p) return !!closedRec; // a concurrent close already updated the page
+  dropClosedPane(p, key, { owner: focusOwner, automatic: emptyBrowser });
+  return !!closedRec;
+}
+// FT13-02 「重启」: the restarted Agent's new terminal takes the old pane's
+// place (same tab, same split, focus). False when this page does not show the
+// old one; the new terminal is then placed like any other on the next load.
+export function swapTerminal(oldId, info) {
+  const key = termKey(oldId);
+  const p = floating?.pane?.id === oldId && floating.pane.hostID === activeHostID() ? floating.pane : panes.get(key);
+  if (!p || !info?.id || panes.has(termKey(info.id))) return false;
+  const floated = floating?.owns(p);
+  if (floated) {
+    floating.replace(info.id);
+    if (p.ws !== app.wsId) {
+      p.dispose({ closed: true });
+      floating.resolve();
+      bus.emit('terminals-changed');
+      return true;
+    }
+  }
+  const ctx = p.ctx;
+  const tab = tabOf(ctx, key);
+  p.dispose({ closed: true });
+  panes.delete(key);
+  app.terms.delete(oldId);
+  termCtx.delete(oldId);
+  app.terms.set(info.id, info);
+  termCtx.set(info.id, ctx);
+  const leaf = { k: 'terminal', id: info.id };
+  const np = PANE_TYPES.get('terminal').create(leaf);
+  panes.set(np.key, np);
+  const s = spaces.get(ctx);
+  if (s) s.order = s.order.map((x) => (x === key ? np.key : x));
+  if (tab) {
+    tab.tree = replaceLeaf(tab.tree, key, leaf);
+    if (tab.focus === key) tab.focus = np.key;
+  }
+  saveUiNow();
+  renderContext(ctx);
+  renderTabs();
+  if (floated) floating.resolve();
+  else if (tab && tab.focus === np.key && ctx === cur()) focusTerminal(info.id);
+  bus.emit('terminals-changed');
+  return true;
+}
+// The terminal is gone on the server: remove its pane from the visible page.
+function dropClosedPane(p, key, { owner, automatic = false } = {}) {
+  const ctx = p.ctx;
+  const tab = tabOf(ctx, key);
+  // Background retirement may hand off a removed pane's keyboard, or claim
+  // loose focus. An existing dialog/search/composer keeps its keyboard.
+  const canRestoreFocus = () => {
+    const active = document.activeElement;
+    return active === null || active === document.body || active === document.documentElement || p.el.contains(active);
+  };
+  const restoreFocus = !automatic || canRestoreFocus();
+  p.dispose({ closed: true, automatic });
+  panes.delete(key);
+  forgetTerminal(p.id, p.hostID);
+  app.terms.delete(p.id);
+  termCtx.delete(p.id);
+  const s = spaces.get(ctx);
+  if (s) s.order = s.order.filter((x) => x !== key);
+  const c = ctxUi(ctx);
+  if (tab) {
+    // FT110-01: an equal row stays equal; a dragged one keeps its ratios.
+    tab.tree = removeEven(tab.tree, key);
+    if (!tab.tree) {
+      const i = c.tabs.indexOf(tab);
+      c.tabs.splice(i, 1);
+      broadcasts.delete(tab.id);
+      broadcastMeta.delete(tab.id);
+      broadcastWs.delete(tab.id);
+      if (c.active === tab.id) c.active = (c.tabs[i] || c.tabs[i - 1])?.id || null;
+    } else if (tab.focus === key) tab.focus = leafKeys(tab.tree)[0];
+  }
+  saveUiNow();
+  if (tab?.tree) reconcileBroadcast(tab);
+  const renderOwner = automatic ? document.activeElement : null;
+  renderContext(ctx, [tab, c.tabs.find((entry) => entry.id === c.active)]);
+  // Collapsing a split re-parents surviving inputs and blurs them to body.
+  // Restore that exact visible control, as in terminal-list reconciliation;
+  // do not replace/cancel deferred focus requests or a new keyboard owner.
+  const active = automatic ? document.activeElement : null;
+  if (renderOwner && renderOwner !== active && (!active || active === document.body || active === document.documentElement)
+    && renderOwner.isConnected && renderOwner.getClientRects().length) renderOwner.focus({ preventScroll: true });
+  // Rendering can establish a new owner synchronously; focusNextFrame also
+  // preserves owners that arrive before its deferred callback runs.
+  if (ctx === cur() && restoreFocus && (!automatic || canRestoreFocus()) && !focusActive({ owner })) focusEmpty(ctx, { owner });
+  // Closing these views does not change Agent state; other pane kinds retain the refresh.
+  if (p.kind !== 'agent-session' && p.kind !== 'transcript') bus.emit('agents-changed');
+  bus.emit('terminals-changed', { terminalListChanged: p.kind === 'terminal' });
+}
+// FT16-02: what is still queued for the Agents being closed. A card of this
+// page that shows none needs no request; a run without a card here (the
+// sidebar's other workspaces) is asked. `hostID` names the host the run lives
+// on: the overview's 全部主机 may close a terminal of another host.
+export async function queueNoteOf(runs, hostID = activeHostID()) {
+  const hostApi = apiFor(hostID);
+  let n = 0;
+  const texts = [];
+  for (const run of runs) {
+    const card = run && sameHostID(hostID, activeHostID()) ? app.agents.get(run) : null;
+    if (!run || (card && !card.queued)) continue;
+    try {
+      const v = await hostApi.queue(run);
+      const items = [...v.items, ...(v.later || [])];
+      n += items.length;
+      texts.push(...items.map((it) => it.text));
+    } catch { n += card?.queued || 0; }
+  }
+  return queueNote(n, texts);
+}
+// D70 (ST-08): a plain shell at its prompt closes without a question.
+// FT120-02: the background commands of the Agents among these panes.
+function bgOf(list) {
+  const cards = list.map((p) => (p?.agent ? p.card?.() : null)).filter((c) => c?.state === 'done' && c.backgroundCommands > 0);
+  return { count: cards.reduce((n, c) => n + c.backgroundCommands, 0), names: cards.flatMap((c) => c.backgroundNames || []) };
+}
+function asksBeforeClose(p) {
+  return closeNeedsConfirm({ alive: !!p?.info?.alive, agent: !!p.agent, cli: !!p.info?.unmanaged?.engine, recs: p.blocks?.recs });
+}
+const closeTab = (tabId) => closeTabs([tabId], 'tab');
+// FT46-01: the panes closed by one user action form one 最近关闭 batch when
+// more than one terminal goes. Each record carries the batch id and its tab's
+// layout from before the first close, so ⌘⇧T rebuilds the tabs and splits.
+// Resolves to how many terminals were recorded.
+async function closeBatch(keys, why) {
+  const focus = focusRef();
+  const targets = keys.map((key) => ({ key, pane: panes.get(key) }));
+  const terms = keys.filter((k) => panes.get(k)?.kind === 'terminal');
+  let batch = null;
+  if (terms.length > 1) {
+    const slots = new Map();
+    for (const k of terms) {
+      const ctx = panes.get(k).ctx;
+      const tab = tabOf(ctx, k);
+      const all = ctxUi(ctx).tabs;
+      if (tab && !slots.has(tab.id)) slots.set(tab.id, { tree: tab.tree, prev: all.slice(0, all.indexOf(tab)).map((x) => x.id).reverse() });
+    }
+    batch = { id: newClosedId(), why, slots };
+  }
+  // One close action keeps its original focus owner across every awaited
+  // pane close; a search or dialog that takes the keyboard in between wins.
+  const focusOwner = document.activeElement;
+  let n = 0;
+  for (const { key, pane } of targets) {
+    if (!stillFocused(focus)) break;
+    if (panes.get(key) === pane && await closePane(key, { ask: false, batch, focusOwner })) n++;
+  }
+  return n;
+}
+const batchClosedToast = (n) => toast(`已关闭 ${n} 个终端 · ${shortcutOf('reopenClosedTerminal')} 重新打开这 ${n} 个`);
+// One question for every tab being closed (ST-06 关闭其他/右侧), naming what
+// still runs; then each pane closes without asking again.
+async function closeTabs(ids, why) {
+  const tabs = ids.map((id) => T()?.tabs.find((t) => t.id === id)).filter(Boolean);
+  if (!tabs.length) return;
+  const keys = tabs.flatMap((tab) => leafKeys(tab.tree));
+  const live = keys.filter((k) => asksBeforeClose(panes.get(k)));
+  // AG-15: the question also names the messages still queued for them.
+  const queued = live.length ? await queueNoteOf(live.map((k) => panes.get(k).agent?.run)) : '';
+  const liveText = () => closeTabText(live.map((k) => `「${panes.get(k).label()}」`).join('、'), live.length, live.filter((k) => panes.get(k).agent).length, bgOf(live.map((k) => panes.get(k))), queued);
+  // FT19-01: a tile tab first asks whether its panes go back where they were.
+  const tiles = tabs.filter(isTileTab);
+  const tile = tiles.length ? await confirmTileClose(tiles, live.length ? liveText().body : '') : null;
+  if (tile === 'cancel') return;
+  if (tile === 'back') { const rest = tabs.filter((t) => !tiles.includes(t)); if (rest.length) await closeTabs(rest.map((t) => t.id)); return; }
+  if (live.length && tile !== 'end') {
+    const { title, body, ok } = liveText();
+    if (!(await confirmDialog(title, body, { ok, danger: true }))) return;
+  }
+  const silent = keys.some((k) => panes.get(k)?.info?.alive) && !live.length;
+  for (const tab of tabs) {
+    // Its panes disappear one by one; do not toast 「只剩一个终端」 mid-close.
+    const wasBroadcasting = broadcasts.delete(tab.id);
+    broadcastMeta.delete(tab.id);
+    broadcastWs.delete(tab.id);
+    if (wasBroadcasting) { applyBroadcast(tab); bus.emit('broadcast-changed'); }
+  }
+  const n = await closeBatch(keys, why);
+  if (n > 1) batchClosedToast(n);
+  else if (silent) toast(`已关闭 · ${shortcutOf('reopenClosedTerminal')} 重新打开`);
+}
+
+// FT15-02 收拾这个上下文…: every terminal of the current context in one
+// checklist, preselecting only what is safe to put away (tidyPreselect). The
+// user adds or removes rows; nothing closes without the button, and nothing
+// runs on a timer. A row whose state changed while the list was open (a shell
+// started a command, an Agent got a new result) is left open.
+function tidyState(p) {
+  const card = p.agent ? p.card() : null;
+  return tidyRow({
+    alive: !!p.info?.alive, agent: !!p.agent, cli: !!p.info?.unmanaged?.engine, status: p.status(), unread: !!p.unread?.(),
+    recs: p.blocks?.recs, background: card?.backgroundCommands, label: card ? stateLabel(card) : '',
+  });
+}
+function openTidy() {
+  const ctx = cur();
+  const c = ctx && ctxUi(ctx);
+  const keys = (c?.tabs || []).flatMap((t) => leafKeys(t.tree)).filter((k) => panes.get(k)?.kind === 'terminal');
+  if (!keys.length) { toast('这个上下文没有终端'); return false; }
+  const rows = keys.map((key) => {
+    const p = panes.get(key);
+    const st = tidyState(p);
+    const cb = h('input', { type: 'checkbox', checked: st.pick ? 'checked' : undefined, onchange: () => sync() });
+    const el = h('label.list-row.session-row.tidy-row', { role: 'listitem', dataset: { pane: key } }, cb,
+      h('span.closed-logo', p.agent || p.info?.unmanaged?.engine ? cliLogo(p.agent?.profile || p.info.unmanaged.name || p.info.unmanaged.engine, p.agent?.engine || p.info.unmanaged.engine) : icon('terminal')),
+      h('span.session-main', h('span.nm', p.label()), h('span.sub', shortCwd(p.info?.cwdNow || p.info?.cwd || ''))),
+      h('span.session-time' + (st.pick ? '' : '.tidy-busy'), st.text));
+    return { key, p, text: st.text, cb, el };
+  });
+  let okBtn = null;
+  const sync = () => {
+    const n = rows.filter((r) => r.cb.checked).length;
+    if (!okBtn) return;
+    okBtn.textContent = n ? `关闭 ${n} 个` : '关闭';
+    okBtn.disabled = !n;
+  };
+  return modal({
+    title: '收拾这个上下文',
+    body: h('div', h('p.tidy-note', '已勾选做完且看过的 Agent、停在提示符的终端。关闭的这一批可在「最近关闭」里整批重新打开。'),
+      h('div.session-list', { role: 'list', 'aria-label': '这个上下文的终端' }, rows.map((r) => r.el))),
+    buttons: [{ label: '取消', value: null }, { label: '关闭', value: true, danger: true }],
+    init: (ctl) => { okBtn = ctl.box.querySelector('footer .btn.danger'); sync(); },
+  }).then(async (go) => {
+    if (go !== true) return false;
+    const chosen = rows.filter((r) => r.cb.checked);
+    const keep = chosen.filter((r) => panes.get(r.key) === r.p && tidyState(r.p).text !== r.text);
+    const close = chosen.filter((r) => panes.get(r.key) === r.p && !keep.includes(r));
+    if (!close.length && !keep.length) return false;
+    // Rows checked by hand that still run: one question naming them, as
+    // closing their tabs would ask. 取消 closes nothing.
+    const live = close.filter((r) => tidyState(r.p).ask);
+    if (live.length) {
+      const names = live.map((r) => `「${r.p.label()}」`).join('、');
+      const { body, ok } = closeTabText(names, live.length, live.filter((r) => r.p.agent).length, bgOf(live.map((r) => r.p)));
+      if (!(await confirmDialog('关闭这些终端？', body, { ok, danger: true }))) return false;
+    }
+    const n = close.length ? await closeBatch(close.map((r) => r.key), 'tidy') : 0;
+    if (keep.length) toast(`${keep.map((r) => `「${r.p.label()}」`).join('、')}状态有变化，没有关闭${n ? `；已关闭 ${n} 个` : ''}`, 'warn');
+    else if (n > 1) batchClosedToast(n);
+    else if (n) toast(`已关闭 · ${shortcutOf('reopenClosedTerminal')} 重新打开`);
+    return n > 0;
+  });
+}
+// The sidebar's Agent menu: close a terminal this page shows, with the same
+// confirmation and 最近关闭 record as its tab. False: no pane here.
+// FT144-01: end a terminal without asking (the caller listed it and the user
+// chose to end it). Its pane goes the normal way when this page shows it.
+// true when it is gone (already gone counts).
+export async function endTerminal(id, { hostID = activeHostID(), failedFork = null } = {}) {
+  const hostApi = apiFor(hostID);
+  const key = termKey(id);
+  if (failedFork) {
+    // A failed run can leave behind a live shell, including new user work.
+    // Only a dead PTY of this exact run may bypass the ordinary close
+    // question. PTY ids name one incarnation; a restart gets a different id.
+    const focus = focusRef(), p = paneOf(id, hostID);
+    const matchesPane = () => paneOf(id, hostID) === p && (!p ||
+      (p.hostID === hostID && p.ws === failedFork.ws && (!p.agent || p.agent.run === failedFork.run)));
+    if (focus.hostID !== hostID || !failedFork.run || !failedFork.ws || !matchesPane()) return false;
+    const [info, card] = await Promise.all([hostApi.terminal(id), hostApi.agent(failedFork.run)]);
+    if (!stillFocused(focus) || !matchesPane() || info.id !== id || info.ws !== failedFork.ws || info.alive !== false ||
+        (info.agent && info.agent.run !== failedFork.run) || card.run !== failedFork.run || card.ws !== failedFork.ws || card.terminal !== id ||
+        !['done', 'error'].includes(card.state) || !earlyEnd(card) || !endReason(card)) return false;
+    if (p && focus.wsID === failedFork.ws && panes.get(key) === p) {
+      await closePane(key, { ask: false }); return !panes.bound(hostID).has(key);
+    }
+  } else if (panes.has(key)) { await closePane(key, { ask: false }); return !panes.has(key); }
+  try { await hostApi.deleteTerminal(id); return true; }
+  catch (e) { if (e instanceof ApiError && e.status === 404) return true; if (failedFork) throw e; return false; }
+}
+export function closeTerminal(id) {
+  if (!panes.has(termKey(id))) return false;
+  closePane(termKey(id));
+  return true;
+}
+export function closeFocused() {
+  if (floating?.hasFocus()) return floating.close();
+  const t = T();
+  const tab = t?.tabs.find((x) => x.id === t.active);
+  if (!tab) return false;
+  closePane(focusedPane()?.key || tab.focus || leafKeys(tab.tree)[0]);
+  return true;
+}
+// R-06: xterm lifts text below 4.5:1 against its cell background (VS Code's
+// default); ANSI black on the pane background is 1.11:1 otherwise.
+const minContrast = () => (app.settings.termMinContrast === false ? 1 : 4.5);
+// R-07: Option as Meta (readline ⌥B/⌥F/⌥D) is opt-in; off keeps ⌥ for special characters.
+const optionIsMeta = () => isMac && optionIsMetaFor(app.settings.termOptionMeta); // TM-09: 'left' is handled per key
+// FT61-04 ①: xterm's accessibility tree (rows a screen reader can read). Off by
+// default: a TUI that spins or redraws would be read out without end.
+const screenReader = () => app.settings.termScreenReader === true;
+export const terminalHasFocus = () => !!document.activeElement?.closest?.('#center .xterm, .floating-terminal .xterm');
+// A-01: a full-screen program (alternate screen) in the focused terminal owns the function keys.
+export function focusedTerminalIsFullScreen() {
+  const key = document.activeElement?.closest?.('.pane')?.dataset?.pane;
+  return (floating?.hasFocus() ? floating.pane : panes.get(key))?.term?.buffer?.active?.type === 'alternate';
+}
+// A-01: the keyboard onto the current tab of the strip (roving tabindex).
+export function focusTabStrip() {
+  const el = tabsEl?.querySelector('.tab[aria-selected="true"]') || tabsEl?.querySelector('.tab');
+  if (!el || el.offsetParent === null) return false;
+  el.focus();
+  return true;
+}
+
+// In-place rename (Orca-style): the tab's label becomes an input. Enter saves,
+// Esc reverts, blur saves; a failed save keeps the draft and the original title.
+function tabIdOf(p) {
+  return T()?.tabs.find((tab) => leafKeys(tab.tree).includes(p.key))?.id || null;
+}
+function focusTabEl(tabId, owner = document.activeElement) {
+  if (!tabId || !tabsEl) return;
+  const el = () => tabsEl.querySelector(`.tab[data-tab="${CSS.escape(tabId)}"]`);
+  focusNextFrame(() => el()?.focus(), {
+    owner,
+    valid: () => !!T()?.tabs.find((x) => x.id === tabId) && !!el()?.isConnected,
+  });
+}
+const canRename = (p) => !!p && (p.kind === 'terminal' || typeof p.rename === 'function');
+const renameTitle = (p) => typeof p.renameTitle === 'function' ? p.renameTitle() : p.label();
+function beginRename(p) {
+  if (!canRename(p)) return false;
+  if (renaming?.pane === p) {
+    tabsEl?.querySelector(`.tab-rename[data-rename-id="${CSS.escape(p.id)}"]`)?.focus();
+    return true;
+  }
+  const title = renameTitle(p);
+  renaming = { id: p.id, key: p.key, pane: p, value: title, original: title, saving: false, error: null, focusPending: true, composing: false, ime: createImeGuard() };
+  renderTabs();
+  return true;
+}
+function tabRenameInput(ren, p) {
+  const ime = ren.ime;
+  const input = h('input.tab-rename', {
+    type: 'text', value: ren.value, placeholder: '留空恢复自动标题', 'aria-label': `重命名${p.kind === 'browser' ? '浏览器' : p.agent ? ' Agent' : '终端'} ${ren.original}（留空恢复自动标题）`, 'aria-invalid': ren.error ? 'true' : undefined,
+    spellcheck: 'false', autocomplete: 'off', disabled: ren.saving || undefined, dataset: { renameId: p.id },
+    oninput: (e) => {
+      ren.value = e.target.value;
+      ren.error = null;
+      e.target.removeAttribute('aria-invalid');
+      e.target.closest('.tab')?.classList.remove('rename-error');
+    },
+    onclick: (e) => e.stopPropagation(),
+    ondblclick: (e) => e.stopPropagation(),
+    onpointerdown: (e) => e.stopPropagation(),
+    onblur: () => {
+      if (ren.rendering) return;
+      // A click/context menu may move focus before the IME has delivered its
+      // final input. Blur still saves, but only after compositionend settles.
+      if (ren.composing) { ren.saveAfterComposition = true; return; }
+      commitRename(p, { refocus: false, state: ren });
+    },
+    onkeydown: (e) => {
+      e.stopPropagation();
+      if (renaming !== ren) return;
+      // Candidate keys, and WebKit's unmarked redispatch after compositionend,
+      // belong to the IME; they must not save/close the rename.
+      if (ime.ownsKeyDown(e)) return;
+      if (e.key === 'Enter') { e.preventDefault(); commitRename(p, { refocus: true, state: ren }); }
+      else if (e.key === 'Escape') { e.preventDefault(); cancelRename(p, ren); }
+      else if (e.key === 'ArrowDown' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && useRenameLatest()) e.preventDefault();
+    },
+    oncompositionstart: () => { ren.composing = true; },
+    oncompositionend: (e) => {
+      ren.composing = false;
+      ren.value = e.target.value;
+      // Some engines dispatch the last input after compositionend. Let it land
+      // before a blur-initiated save reads the draft.
+      setTimeout(() => {
+        if (renaming !== ren || ren.composing || !ren.saveAfterComposition) return;
+        ren.saveAfterComposition = false;
+        commitRename(p, { refocus: false, state: ren });
+      }, 0);
+    },
+  });
+  bindImeGuard(input, ime);
+  return input;
+}
+function cancelRename(p, state = renaming) {
+  if (!state || renaming !== state || state.pane !== p) return false;
+  const focusOwner = document.activeElement;
+  renaming = null;
+  renderTabs();
+  focusTabEl(tabIdOf(p), focusOwner);
+  return true;
+}
+async function commitRename(p, { refocus = false, state = renaming } = {}) {
+  const st = state;
+  if (!st || renaming !== st || st.pane !== p || st.saving) return false;
+  // Keep the owner from the explicit action, not from after the async save:
+  // a palette/dialog/composer/other tab focused during the wait must win.
+  const focusOwner = document.activeElement;
+  const next = st.value.trim();
+  // An empty value is an explicit clear: it goes to the server and restores
+  // the automatic title. Only an unchanged draft is a no-op.
+  if (next === st.original) {
+    if (renaming !== st) return true;
+    renaming = null;
+    if (refocus) { renderTabs(); focusTabEl(tabIdOf(p), focusOwner); } // an explicit Enter/Esc may take the focus back
+    else setTimeout(() => { if (!renaming) renderTabs(); }, 0); // let a click on another tab finish first
+    return true;
+  }
+  st.saving = true;
+  st.error = null;
+  // Keep the strip (and the element the user just clicked) alive while the
+  // request runs; disabling this input is enough to stop a second commit.
+  const liveInput = renaming === st ? tabsEl?.querySelector(`.tab-rename[data-rename-id="${CSS.escape(p.id)}"]`) : null;
+  if (liveInput) liveInput.disabled = true;
+  try {
+    if (typeof p.rename === 'function') {
+      await p.rename(next);
+    } else if (p.agent) {
+      // The tab of an Agent is named by the Agent, so rename the Agent (the
+      // same thing the drawer's pencil does) instead of setting a terminal
+      // title that the tab would never show. The next Agent push carries the
+      // automatic title when the field was cleared.
+      await agentRename(p, next);
+    } else {
+      const info = await apiFor(p.hostID).renameTerminal(p.id, next);
+      // PUT owns title/pinned. The shared title path keeps the current CLI
+      // and applies the complete response's omitted false pin consistently.
+      applyTerminalTitle(p.hostID, p.id, info.title, info.pinned === true);
+    }
+    if (renaming !== st) return true;
+    renaming = null;
+    renderTabs();
+    if (refocus) focusTabEl(tabIdOf(p), focusOwner);
+    return true;
+  } catch (e) {
+    if (renaming !== st) {
+      if (p.kind === 'agent-session' && p.disposed) toastError('重命名失败：', e);
+      return false;
+    }
+    st.saving = false;
+    st.error = e?.message || String(e); // keep the draft and the original title
+    st.focusPending = refocus;
+    renderTabs();
+    toastError('重命名失败：', e);
+    return false;
+  }
+}
+function rename(p) { return beginRename(p); }
+// The pane a tab is named after (its label), the one its rename edits.
+function tabLabelPane(tab) {
+  return tab ? panes.get(tab.focus) || panes.get(leafKeys(tab.tree)[0]) || null : null;
+}
+// UN-L: the plan chip of an Agent pane, opened from the keyboard (tab menu,
+// palette). The tab's chip is the anchor; the sidebar row's is the fallback.
+const agentPlan = (p) => (p?.agent ? planOf({ plan: app.agents.get(p.agent.run)?.plan }) : null);
+function showPlanOf(p) {
+  if (!agentPlan(p)) return false;
+  const run = p.agent.run;
+  return openPlan(['tab:' + run, 'row:' + run], () => app.agents.get(run)?.plan);
+}
+function tabMenu(x, y, tab, p) {
+  const ids = (T()?.tabs || []).map((t) => t.id);
+  const others = ids.filter((id) => id !== tab.id);
+  const right = ids.slice(ids.indexOf(tab.id) + 1);
+  contextMenu(x, y, [
+    p.kind === 'terminal' ? { label: isFloating(p) ? '放回原位置' : '放入浮动终端', icon: 'terminal', onClick: () => isFloating(p) ? floating.close() : floating.open(p) } : null,
+    canRename(p) ? { label: '重命名', title: '在当前标签上直接编辑', icon: 'edit', onClick: () => rename(p) } : null,
+    { label: '向右拆分', icon: 'splitH', onClick: () => split(p.key, 'h') },
+    { label: '向下拆分', icon: 'splitV', onClick: () => split(p.key, 'v') },
+    p.kind === 'terminal' ? splitRemoteItem(p) : null,
+    { label: '均分窗格', icon: 'splitH', disabled: !!tab.tree?.k, onClick: () => equalizeTab(tab) },
+    ...unsplitItems(tab, p.key),
+    ...(tab === activeTab() ? [zoomItem(p.key)] : []),
+    ...dockItems(tab),
+    tileTabMenuItem(),
+    isTileTab(tab) ? { label: '放回原处', icon: 'restore', title: '把平铺的终端放回各自原来的标签', onClick: () => untileTab(tab) } : null,
+    { label: broadcasting(tab) ? '停止广播' : '广播输入到本标签的所有终端', icon: 'send',
+      title: broadcasting(tab) ? '停止把键盘输入和粘贴发送到本标签的其它终端' : '键盘输入和粘贴同时发送到本标签的其它普通终端；Agent 终端不接收',
+      disabled: !broadcasting(tab) && broadcastPanesOf(tab).length < 2,
+      onClick: () => toggleBroadcast(tab) },
+    '-',
+    p.agent ? { label: app.agents.get(p.agent.run)?.leader === true ? '查看团队会话' : '查看 Agent 会话信息', icon: 'agents', onClick: () => bus.emit('open-agent', p.agent.run) } : null,
+    p.agent ? interruptItem(app.agents.get(p.agent.run)) : null,
+    p.agent ? restartItem(app.agents.get(p.agent.run)) : null,
+    p.agent ? { label: '重置状态', icon: 'refresh', title: '把这个 Agent 显示为已完成，忽略之前的问题和卡住的运行状态', onClick: () => bus.emit('agent-reset', p.agent.run) } : null,
+    agentPlan(p) ? { label: `查看计划（${chipText(agentPlan(p))}）`, icon: 'task', onClick: () => showPlanOf(p) } : null,
+    '-',
+    p.kind === 'terminal' ? { label: '复制当前目录', icon: 'copy', onClick: () => copyText(p.info.cwdNow || p.info.cwd, '已复制当前目录') } : null,
+    { label: '重新打开关闭的终端', icon: 'restore', disabled: !readClosed().length, title: readClosed().length ? undefined : '没有最近关闭的终端', onClick: () => reopenLastClosed() },
+    { label: '收拾这个上下文…', icon: 'check', title: '列出这个上下文的终端，预选做完的 Agent 和空闲终端，确认后一起关闭', onClick: () => openTidy() },
+    '-',
+    { label: '关闭标签', icon: 'x', danger: true, onClick: () => closeTab(tab.id) },
+    { label: '关闭其他标签', icon: 'x', danger: true, disabled: others.length === 0, onClick: () => closeTabs(others, 'others') },
+    { label: '关闭右侧标签', icon: 'x', danger: true, disabled: right.length === 0, onClick: () => closeTabs(right, 'right') },
+  ].filter(Boolean), { label: '标签菜单' });
+}
+
+// FT33-01 ③: the note on an Agent started where others already write, with
+// a jump to the first of them (the daily review's open path: switch
+// workspace, then its live terminal; a task opens its process pane).
+function sameCheckoutNote(users) {
+  const text = sameCheckoutText(users);
+  if (!text) return null;
+  const a = users[0];
+  return { text, action: { label: '跳到它', run: () => bus.emit('digest-open', a.task ? { id: a.task, kind: 'task' } : { id: a.run, ws: a.ws }) } };
+}
+
+// ＋ menu: terminal or agent CLI in the context's directory. Multi-repo
+// contexts list their repos first (last used checked); Option/Alt+click lists
+// every root of the workspace.
+// cwd (FT12-03): launch in that directory of the current context; no repository choice.
+export async function openAddMenu(anchor = addBtn, { any = false, agentsOnly = false, cwd = null, leader: startLeader = false } = {}) {
+  const hostApi = apiFor(activeHostID());
+  const ctx = cur();
+  if (!ctx) return false;
+  const r = anchor?.getBoundingClientRect?.() || { left: innerWidth / 3, bottom: 80 };
+  const recent = store.get(RECENT_CLIS(), []);
+  const ws = app.ws;
+  const menuHost = activeHostID();
+  // The last successful catalog of this host (memory, then localStorage) and
+  // the cached quick-command rows paint the menu immediately; both refreshes
+  // then update the open menu in place (F4). null profiles means this page has
+  // never seen this host's catalog: paint a loading row, replaced by rows or
+  // an error (F5).
+  let profiles = cachedProfiles(menuHost);
+  let groups = profiles ? groupProfiles(profiles, recent) : [];
+  let profilesError = null;
+  let extras = [];
+  if (!agentsOnly) for (const snapshot of addMenuSnapshots) {
+    const rows = snapshot(ws?.projectId || '');
+    if (rows) extras.push(...rows);
+  }
+  // Team mode is chosen for this launch only. It is deliberately not stored
+  // as the next default: an ordinary Agent stays the default. 「新建团队
+  // Leader…」 opens the menu with it already ticked.
+  let leader = startLeader;
+  let codexContext;
+  // FT33-01/FT21-01: who works in each checkout and each CLI's load, read
+  // once from loomd after the menu paints; until it answers (or when it
+  // fails) the rows are as before. isolate (「在新工作树里启动」) is for this
+  // launch only; rescan is FT8-02's 「重新检测」: idle | running | none | err:<text>.
+  let hints = null;
+  let isolate = false;
+  let rescan = 'idle';
+  // FT77-03: a root whose rules are only in CLAUDE.md gets 「附上 CLAUDE.md」
+  // for Codex rows, unchecked; it appears once loomd has answered.
+  let attach = false;
+  const codexGap = () => codexRulesOf.get(chosen) || [];
+  // FT8-03: so is the permission level; the row says what the default is,
+  // and opens the lower levels in place.
+  let level = 'full';
+  let levelsOpen = false;
+  // FT117-01: in a task's worktree the Agent is told the task (requirement,
+  // the other repos' worktrees) unless this launch turns it off.
+  let withBrief = true;
+  const roots = cwd ? [cwd] : any ? ws.roots.map((x) => x.path) : contextRoots(ws, ctx);
+  let chosen = cwd || (any ? (defaultRoot(ctx) || roots[0]) : defaultRoot(ctx));
+  const name = (p) => { const x = ws.roots.find((y) => y.path === p); return !x ? basename(p) : any ? x.name : contextLabel(ws, 'root:' + p).name; };
+  const rescanProfiles = () => {
+    if (rescan === 'running') return;
+    rescan = 'running';
+    redraw();
+    refreshProfiles({ rescan: true }).then(
+      (list) => { profiles = list; groups = groupProfiles(list, recent); profilesError = null; rescan = groups.length ? 'idle' : 'none'; redraw(); },
+      (err) => { rescan = 'err:' + (err?.message || err); redraw(); },
+    );
+  };
+  const buildItems = () => {
+    const items = [];
+    if (roots.length > 1) {
+      items.push({ header: any ? '在哪个目录（全部根目录）' : '在哪个仓库' });
+      roots.forEach((p) => items.push({ label: name(p), sub: [app.git.get(p)?.branch || ws.roots.find((y) => y.path === p)?.git?.branch || '', checkoutNote(hints?.checkouts?.[p])].filter(Boolean).join(' · '), checked: p === chosen, keep: true,
+        onClick: () => { chosen = p; checkCodexRules(ws.id, p, redraw); redraw(); } }));
+      items.push('-');
+    }
+    const go = (fn) => () => { if (!any && !cwd) ctxUi(ctx).lastRoot = chosen; saveUiNow(); fn(); };
+    if (!agentsOnly) items.push({ label: '新建终端', icon: 'terminal', key: shortcutOf('newTerminal'), onClick: go(() => newTerminal(chosen)) });
+    if (!agentsOnly) for (const d of PANE_TYPES.values()) if (d.addMenu && (!d.addMenu.enabled || d.addMenu.enabled())) items.push({ label: d.addMenu.label, logo: d.addMenu.logo(), key: d.addMenu.key?.() || undefined, onClick: () => d.addMenu.run() });
+    if (!groups.length) {
+      items.push({ header: 'Agent' });
+      if (profiles === null && !profilesError) items.push({ label: '正在读取 Agent 列表…', disabled: true });
+      else {
+        // FT8-02: the empty state says what to do next.
+        if (profiles === null) items.push({ label: `读取 Agent 列表失败：${profilesError?.message || profilesError}`, disabled: true });
+        else items.push({ label: '添加 Agent CLI…', icon: 'plus', sub: '没有可用的 Agent CLI', title: 'CLI 装在非标准位置或只有包装脚本时，手动填它的命令',
+          onClick: () => addCliDialog().then((list) => { if (list) openAddMenu(anchor, { any, agentsOnly }); }) });
+        items.push({ label: '重新检测', icon: 'refresh', keep: true, title: '重新扫描 PATH 和包装脚本（刚装好 CLI 时用）',
+          sub: rescan === 'running' ? '正在检测…' : rescan === 'none' ? '仍没有发现 Agent CLI' : rescan.startsWith('err:') ? `检测失败：${rescan.slice(4)}` : '',
+          onClick: rescanProfiles });
+      }
+    }
+    const here = hints?.checkouts?.[chosen] || [];
+    const isolated = isolate && here.length > 0 && !any && taskRepos(ws).some((r) => r.path === chosen);
+    const brief = taskBrief(ws, chosen);
+    // One CLI row; 「再开一个」 is the same row under another label, so it
+    // obeys the chosen permission level too (FT8-03).
+    const agentRow = (p, label = cliLabel(p.name)) => {
+      const plain = p.engine !== 'claude' && p.engine !== 'codex';
+      const canLead = !plain;
+      const lowBlocked = levelBlocked(p, level);
+      const disabled = !p.available || (leader && !canLead) || !!lowBlocked;
+      // A row's subtitle only says what changes the choice; where the CLI
+      // came from is hover-only (OR-007).
+      // FT21-01: load and speed only when nothing blocks the row; FT101-01's
+      // web search note comes before them, the full wording in the title.
+      const blocked = profileSubtitle(p, leader, level, webSearchHint(p, app.settings.webSearchHint, { short: true }));
+      const search = webSearchHint(p, app.settings.webSearchHint);
+      const load = cliLoad(hints?.clis?.[p.name]);
+      const lead = leader && canLead;
+      const prompt = [p.engine === 'codex' && attach && codexGap().length ? codexRulesPrompt(codexGap()) : '', withBrief ? briefPrompt(brief) : ''].filter(Boolean).join('\n\n');
+      return { label, logo: cliLogo(p.name, p.engine), disabled,
+        sub: blocked || load.sub, warn: !blocked && load.warn,
+        title: !p.available ? `${cliLabel(p.name)} 在远程上不可用` : lowBlocked || [profileTitle(p, sourceLabel(p.source)), search, load.title].filter(Boolean).join(' · '),
+        onClick: go(() => (isolated
+          ? import('./tasks.js').then((m) => m.newTaskDialog(ws, { repos: [chosen], name: stampName('agent'), agent: { profile: p.name, leader: lead, autonomy: level, budget: launchBudget, ...(lead && p.engine === 'codex' && codexContext !== undefined ? { codexContext } : {}) } }))
+          : newAgent(p.name, chosen, { leader: lead, autonomy: level, prompt, note: sameCheckoutNote(here), budget: launchBudget, ...(lead && p.engine === 'codex' && codexContext !== undefined ? { codexContext } : {}) }))) };
+    };
+    if (groups.length) {
+      // FT33-01: another Agent already writes in this checkout. Off by
+      // default and never a refusal: on, the launch goes through the new-task
+      // dialog for this repository first.
+      items.push('-');
+      if (here.length && !any && taskRepos(ws).some((r) => r.path === chosen)) {
+        items.push({ label: '在新工作树里启动', icon: 'worktree', checked: isolate, keep: true,
+          sub: isolate ? '先建一个任务工作树，再在里面启动' : `${checkoutNote(here)} 在改`,
+          title: here.map((u) => u.title || '未命名').join('、'),
+          onClick: () => { isolate = !isolate; redraw(); } });
+      }
+      const lowered = level !== 'full';
+      const full = levelOf('full').label;
+      items.push({ label: '团队 Leader', icon: 'agents', checked: leader, keep: true, disabled: lowered, mark: newDot('cmd:newLeader'),
+        sub: lowered ? `需要「${full}」` : leader ? '启动后拆分任务、分派给团队' : '普通 Agent，不注入分工提示',
+        title: lowered ? `Leader 要用命令派发团队任务，只能以「${full}」启动` : '只对本次启动生效，不会改成以后新建 Agent 的默认',
+        onClick: () => { leader = !leader; if (leader) newMarks.used('cmd:newLeader'); redraw(); } });
+      if (leader && profiles?.some((p) => p.engine === 'codex' && p.available)) items.push({
+        label: 'Codex LD 上下文选项…', sub: codexContext ? '本次已设置' : '继承默认', keep: true,
+        title: '仅本次 Codex LD；恢复保留，不影响普通 Agent 或 worker',
+        onClick: async () => {
+          closeMenu('codex-context');
+          const picked = await codexContextDialog({ initial: codexContext });
+          if (!stillFocused({ hostID: menuHost, wsID: ws.id }) || cur() !== ctx) return;
+          if (picked && Object.hasOwn(picked, 'codexContext')) codexContext = picked.codexContext;
+          showMenu();
+        },
+      });
+      if (brief) {
+        items.push({ label: '附上任务说明', icon: 'file', checked: withBrief, checkbox: true, keep: true, sub: brief.sub,
+          title: `只对本次启动生效。第一条消息：\n${briefPrompt(brief)}`,
+          onClick: () => { withBrief = !withBrief; redraw(); } });
+      }
+      const now = levelOf(level);
+      items.push({ label: '启动权限', icon: 'lock', keep: true, sub: `${now.label} · ${now.short}`,
+        title: `${now.label}：${now.hint}。点开选更低的档，只对本次启动生效`,
+        onClick: () => { levelsOpen = !levelsOpen; redraw(); } });
+      if (levelsOpen) {
+        for (const l of AUTONOMY) {
+          items.push({ label: l.label, checked: l.id === level, keep: true, sub: l.short, title: l.hint,
+            disabled: leader && l.id !== 'full',
+            onClick: () => { level = l.id; levelsOpen = false; redraw(); } });
+        }
+      }
+      // Budget guard for this launch: the same panel the card menu opens.
+      // The menu closes while the panel is up; saving reopens it so the CLI
+      // choice is still one click away.
+      items.push({ label: '预算提醒', icon: 'bell', sub: launchBudgetSummary(launchBudget), keep: true,
+        title: '超过设置的时间、Token 或估算费用时提醒一次；只提醒，不停止 Agent',
+        onClick: () => {
+          closeMenu('budget');
+          openBudgetPanel({ initial: launchBudget, title: '新 Agent', anchor,
+            onSaved: (b) => {
+              launchBudget = b && (b.minutes > 0 || b.tokens > 0 || b.cost > 0) ? b : null;
+              toast(launchBudget ? `这次启动的预算提醒：${launchBudgetSummary(launchBudget)}` : '这次启动不设预算提醒');
+              if (stillFocused({ hostID: menuHost, wsID: ws.id }) && cur() === ctx) showMenu();
+            } });
+        } });
+      // FT43-01: the last CLI started from any group, one Enter away; the
+      // groups below keep their own order.
+      const again = lastCLI(profiles || [], recent);
+      if (again) items.push({ ...agentRow(again, `再开一个 ${cliLabel(again.name)}`), again: true });
+    }
+    for (const g of groups) {
+      items.push({ header: g.header });
+      for (const p of g.items) items.push(agentRow(p));
+    }
+    if (codexGap().length && groups.some((g) => g.items.some((p) => p.engine === 'codex'))) {
+      items.push('-', { header: CODEX_RULES_NOTE }, { label: '启动 Codex 时附上 CLAUDE.md', checked: attach, checkbox: true, keep: true,
+        title: `${CODEX_RULES_NOTE}（它只读 AGENTS.md）。勾选后，从这里启动的 Codex 第一条消息请它先读：\n${codexGap().join('\n')}`,
+        onClick: () => { attach = !attach; redraw(); } });
+    }
+    // CLI-9: a CLI detection did not recognise is one step away. Shown once
+    // the catalog answered, not while it loads or failed; an empty catalog
+    // already offers 「添加 Agent CLI…」 (FT8-02), so the same dialog is not
+    // listed twice.
+    if (profiles !== null && groups.length) {
+      items.push('-', { label: '没找到？添加 CLI…', icon: 'plus', title: 'PATH 里有但没被认出的 Agent CLI：手动添加，以后 ＋ 菜单就有它',
+        onClick: () => { closeMenu(); addCliDialog(); } });
+    }
+    if (!agentsOnly && extras.length) items.push('-', ...extras);
+    return items;
+  };
+  // What the open menu shows. Comparing avoids touching the DOM when neither
+  // refresh changed anything.
+  const signature = () => JSON.stringify([
+    chosen, leader, codexContext, isolate, rescan, level, levelsOpen, attach, codexGap(), withBrief, // the menu's own radio/checkbox state
+    taskBrief(ws, chosen)?.body || '',
+    hints,
+    profiles === null,
+    profilesError?.message || '',
+    groups.map((g) => [g.header, g.items.map((p) => [p.name, !!p.available, p.version || '', p.path || p.command || '', p.engine || '', p.fixedPermission || '', webSearchHint(p, app.settings.webSearchHint)])]),
+    extras.map((x) => (x && (x.label || x.header)) || '-'),
+  ]);
+  let menu = null;
+  let shown = '';
+  let shownExtras = null;
+  // FT43-01 cold focus: with no cached catalog the first paint has no Agent
+  // rows (a loading row), so the keyboard lands on the menu itself or the
+  // first non-Agent item. When the catalog answers it inserts the 「再开一个」
+  // anchor; move the focus there once — unless the user already moved it
+  // (a key or a click/pointer in the menu), in which case their choice is
+  // never stolen. A warm first paint already contains the anchor, so this
+  // does nothing (contextMenu's focusIndex opened on it).
+  let menuHadAgain = false;
+  let userMovedFocus = false;
+  // The menu's own state (root choice, Leader) is updated in place: the same
+  // menu element, the same focused button.
+  const redraw = () => {
+    if (!menu?.isConnected) return; // the user closed it: never reopen
+    const sig = signature();
+    // A fresh provider batch also replaces executable closures, even when
+    // every label (or every visible field) is unchanged.
+    if (sig === shown && extras === shownExtras) return;
+    shown = sig;
+    shownExtras = extras;
+    const items = buildItems();
+    menu._setItems(items);
+    const again = items.find((it) => it !== '-' && !it.header && !it.disabled && it.again);
+    if (again && !menuHadAgain && !userMovedFocus) {
+      const btn = [...menu.querySelectorAll('[role^="menuitem"]:not([aria-disabled])')].find((b) => b.dataset.itemLabel === again.label);
+      btn?.focus({ preventScroll: true });
+    }
+    menuHadAgain = menuHadAgain || !!again;
+  };
+  // The menu opens on 「再开一个」 when there is one, else on the chosen
+  // repository. focusIndex counts enabled buttons.
+  const firstFocus = (items) => {
+    const again = items.filter((it) => it !== '-' && !it.header && !it.disabled).findIndex((it) => it.again);
+    if (again >= 0) return again;
+    return roots.length > 1 ? Math.max(0, roots.indexOf(chosen)) : 0;
+  };
+  const showMenu = () => {
+    const first = buildItems();
+    menu = contextMenu(r.left, r.bottom + 4, first, { wide: true, anchor: anchor?.classList?.contains('tab-new') ? anchor : null, label: '新建', focusIndex: firstFocus(first) });
+    shown = signature();
+    shownExtras = extras;
+    menuHadAgain = first.some((it) => it !== '-' && !it.header && !it.disabled && it.again);
+    menu.addEventListener('keydown', () => { userMovedFocus = true; }, true);
+    menu.addEventListener('pointerdown', () => { userMovedFocus = true; }, true);
+  };
+  showMenu();
+  // Both refreshes start now and update the open menu as each settles; neither
+  // waits for the other (F5).
+  if (!agentsOnly) {
+    (async () => {
+      const out = [];
+      let loaded = false;
+      for (const provider of addMenuProviders) {
+        try {
+          const rows = await provider({ ws, ctx });
+          if (Array.isArray(rows)) { out.push(...rows); loaded = true; }
+        } catch (e) {
+          // Keep the rows painted from the snapshot rather than removing a
+          // working feature on a transient read failure.
+          console.warn('add menu provider', e);
+        }
+      }
+      if (loaded) { extras = out; redraw(); }
+    })();
+  }
+  checkCodexRules(ws.id, chosen, redraw);
+  refreshProfiles(menuHost).then(
+    (list) => { if (!hostFocused(menuHost)) return; profiles = list; groups = groupProfiles(list, recent); profilesError = null; redraw(); },
+    (err) => { if (!hostFocused(menuHost)) return; profilesError = err; redraw(); },
+  );
+  if (ws?.id) hostApi.launchHints(ws.id).then((x) => { hints = x; redraw(); }, () => { /* hints are extra; the rows stay as they are */ });
+  return true;
+}
+export const closeAddMenu = closeMenu;
+
+// FT66-02: the current workspace's panes offering 「重新连接」, for the
+// sidebar's 「N 个 ssh 已断开 · 全部重连」.
+export function sshDrops() {
+  return [...panes.values()].filter((p) => p.kind === 'terminal' && p.sshShown && p.info?.ws === app.wsId).map((p) => ({ id: p.id, host: p.sshShown.host }));
+}
+// BG145-01: every command that will run is listed and confirmed first.
+export async function reconnectAllSsh() {
+  const list = [...panes.values()].filter((p) => p.kind === 'terminal' && p.sshShown && p.info?.ws === app.wsId).map((p) => ({ p, shown: p.sshShown }));
+  if (!list.length) return;
+  const ok = await modal({
+    title: `全部重连 ${list.length} 个 ssh？`, center: true,
+    body: h('div', h('p', '将在各自窗格的本地 shell 里执行：'),
+      h('ul.ssh-reconnect-list', ...list.map(({ p, shown }) => h('li', h('span.ssh-reconnect-where', p.label()), h('code', shown.line))))),
+    buttons: [{ label: '取消', value: false }, { label: '全部重连', value: true, primary: true }],
+  }).then((v) => v === true);
+  if (!ok) return;
+  for (const { p, shown } of list) if (panes.get(p.key) === p) await p.reconnectSsh(shown.key);
+}
+
+// FT77-03: per root, the CLAUDE.md files a Codex started there would not
+// read, as loomd last answered; asked again each time a menu shows the root.
+const codexRulesOf = new Map();
+function checkCodexRules(ws, root, done) {
+  const hostApi = apiFor(ws.hostID || activeHostID());
+  hostApi.codexRules(ws, root).then((r) => {
+    const files = Array.isArray(r?.files) ? r.files : [];
+    if (JSON.stringify(files) === JSON.stringify(codexRulesOf.get(root) || [])) return;
+    codexRulesOf.set(root, files);
+    done();
+  }, () => {}); // a hint only: a failed read shows no row, the launch is unchanged
+}
+
+// ---------- linkage targets ----------
+// A file drop keeps the identity it started with, including a native rebind
+// and navigation away/back to equal host/workspace/context IDs.
+let dropContextGeneration = 0;
+for (const event of ['host', 'workspace', 'context']) bus.on(event, () => { dropContextGeneration++; });
+export function captureDropTarget(p) {
+  const hostID = p.hostID, ws = p.ws, terminal = p.id, ctx = p.ctx, term = p.term;
+  const pageWS = app.wsId; // a floating pane may belong to another workspace
+  const generation = dropContextGeneration;
+  const run = p.agent?.run || '', engine = p.agent?.engine || p.info.unmanaged?.engine || '';
+  const session = p.agent?.session || p.info.unmanaged?.session?.id || '';
+  const chatIdentity = p.chat?.identity;
+  const target = run && session ? { run, engine, session }
+    : !run && chatIdentity?.session && !chatIdentity.run && chatIdentity.engine === engine && chatIdentity.session === session ? { ...chatIdentity } : null;
+  if (p.isAgentPane && !target) { toast('正在等待原生会话身份，请稍后再拖入文件', 'warn'); return null; }
+  const valid = () => generation === dropContextGeneration && activeHostID() === hostID && app.wsId === pageWS && p.ws === ws
+    && paneOf(terminal, hostID) === p && !p.released && p.term === term && p.ctx === ctx && p.info.alive !== false
+    && (p.agent?.run || '') === run && (p.agent?.engine || p.info.unmanaged?.engine || '') === engine
+    && (p.agent?.session || p.info.unmanaged?.session?.id || '') === session
+    && (!!run || p.chat?.identity === chatIdentity);
+  return { hostID, ws, terminal, run, target, valid, agent: !!p.agent, cwd: p.info.cwdNow || p.info.cwd };
+}
+// Text the page writes on its own (a dropped path, a command into a terminal
+// it just created), never over the socket: the socket carries what the user
+// types. loomd refuses it for an Agent terminal (D69, BG196-03); messages to an
+// Agent go through delivery.js deliver(), queued and checked against dialogs.
+export async function writeTo(termId, data, hostID = activeHostID(), valid = () => true) {
+  const hostApi = apiFor(hostID);
+  return orderedWrite(termId, (signal) => valid() ? hostApi.terminalWrite(termId, data, { signal }) : false, undefined, hostID);
+}
+// Type a quick command into an existing terminal, Enter as a second write
+// when submit. Over HTTP, never the socket: loomd checks every write against
+// the Agent CLI in the terminal (BG20-03) and waits before the Enter (ED-1).
+// opts: {attempt, waitLink} for a whole command (FT37-01, api.js req).
+// Any failure, a refusal of loomd's guard included, is toasted here.
+export async function quickTo(termId, data, submit, { hostID = activeHostID(), ...opts } = {}) {
+  const hostApi = apiFor(hostID);
+  return orderedWrite(termId, (signal) => hostApi.terminalQuick(termId, data, submit, { ...opts, signal }), undefined, hostID);
+}
+// quickSend is quickTo for a caller that explains loomd's guard refusals
+// itself (quick commands, FT142-02 / BG205-01): those come back with their
+// code and loomd's message, untoasted; other failures are toasted as usual.
+// valid is an optional caller lifetime check at dequeue and dispatch, not a
+// host policy for ordinary writes. Other opts as quickTo's. → {ok, code, message, cancelled?}
+export async function quickSend(termId, data, submit, { hostID = activeHostID(), valid = () => true, onDispatch = null, ...opts } = {}) {
+  const hostApi = apiFor(hostID);
+  let refused = null, cancelled = false;
+  const ok = await orderedWrite(termId, (signal) => {
+    if (!valid()) { cancelled = true; refused = { notSent: true }; return false; }
+    return hostApi.terminalQuick(termId, data, submit, { ...opts, signal, onDispatch: () => {
+      if (!valid()) {
+        cancelled = true;
+        throw Object.assign(new Error('选择已过期，没有发送'), { notSent: true });
+      }
+      onDispatch?.();
+    } });
+  }, (e) => {
+    const code = e.code || e.body?.code || '';
+    refused = { code, status: e.status, message: e.message, notSent: !!e.notSent, unknown: !e.notSent };
+    return cancelled || !!code || refused.unknown;
+  }, hostID);
+  return { ok, unknown: !!refused?.unknown, notSent: !!refused?.notSent, status: refused?.status, code: refused?.code || '', message: refused?.message || '', ...(cancelled ? { cancelled: true } : {}) };
+}
+// One HTTP-only write in the pane's input order: behind the keys it still has
+// queued, ahead of the ones typed after it (BG1-13). loomd takes these under
+// its per-terminal submit lock, so they get the ordinary request timeout.
+// handled(e) true: the caller reports that failure, no toast here.
+function orderedWrite(termId, call, handled = () => false, hostID = activeHostID()) {
+  const send = async (signal) => {
+    try { return (await call(signal)) !== false; }
+    catch (e) {
+      if (handled(e)) return false;
+      if (signal?.aborted) toast('写入终端超时，可能没有送达；请检查后再试', 'err');
+      else toastError('写入终端失败：', e);
+      return false;
+    }
+  };
+  const p = paneOf(termId, hostID);
+  return p ? p.inputQueue().run(send, REQUEST_TIMEOUT_MS) : send(null);
+}
+// Put a non-terminal pane (leaf {k, id}) into a context: split next to pane
+// `nextTo`, or as a new tab. Without `focus` the keyboard focus stays where it
+// was (rebuilding the tab view would otherwise blur the focused terminal).
+// `share` is the part of the split the new pane gets (an even split by default).
+export function addPane(leaf, { ctx = cur(), nextTo = null, dir = 'h', share = 0.5, focus = true, edge = '' } = {}) {
+  const def = PANE_TYPES.get(leaf.k);
+  if (!def || !ctx) return null;
+  const c = ctxUi(ctx);
+  let tab = nextTo ? tabOf(ctx, nextTo) : null;
+  const docked = tab && edge ? dockTree(tab.tree, nextTo, leaf, edge, paneKey) : null;
+  if (tab && edge && !docked) return null;
+  const p = panes.get(paneKey(leaf)) || def.create(leaf, ctx);
+  if (!p) return null;
+  panes.set(p.key, p);
+  const prev = document.activeElement;
+  if (tab) {
+    const at = leaves(tab.tree).find((l) => paneKey(l) === nextTo);
+    tab.tree = docked || replaceLeaf(tab.tree, nextTo, { d: dir, r: 1 - share, a: at, b: leaf });
+    if (focus) { tab.focus = p.key; c.active = tab.id; }
+  } else {
+    tab = { id: `tab-${leaf.k}-${leaf.id}`, tree: leaf, focus: p.key };
+    c.tabs.push(tab);
+    if (focus || !c.active) c.active = tab.id;
+  }
+  saveUiNow();
+  renderContext(ctx, [tab]);
+  if (focus && ctx === cur()) focusNextFrame(() => p.focus(), { valid: () => !!p.el?.isConnected && p.ctx === cur() && T()?.active === tab.id });
+  else if (prev && prev !== document.activeElement && document.contains(prev)) prev.focus();
+  bus.emit('terminals-changed', { terminalListChanged: p.kind === 'terminal' });
+  return p;
+}
+// Move one pane of a split into its own top-level tab without changing its
+// session. Shared by terminal pairing; browser activity never calls this.
+export function separatePaneTab(key) {
+  const p = panes.get(key), tab = p && tabOf(p.ctx, key);
+  if (!tab || tab.tree.k) return false;
+  const leaf = leaves(tab.tree).find((l) => paneKey(l) === key), sourceTree = tab.tree;
+  tab.tree = removeEven(tab.tree, key);
+  if (tab.focus === key) tab.focus = leafKeys(tab.tree)[0];
+  ctxUi(p.ctx).tabs.push({ id: freshTabId(ctxUi(p.ctx), `tab-${leaf.k}-${leaf.id}`), tree: leaf, focus: key });
+  noteDetachedBrowsers([sourceTree], ctxUi(p.ctx).tabs);
+  saveUiNow();
+  renderContext(p.ctx);
+  return true;
+}
+// Show a terminal created elsewhere (a fork, v1.20): next to terminal
+// `nextTo` split right or down, or as a new tab of its context. Without
+// `focus` the keyboard focus stays where it was. A terminal already shown
+// keeps its placement; `focus` reveals its existing tab.
+export function adoptTerminal(info, { nextTo = null, placement = 'right', focus = false } = {}) {
+  info = withHost(info);
+  const key = termKey(info.id);
+  const existing = panes.get(key);
+  if (existing && (isFloating(existing) || tabOf(existing.ctx, key))) {
+    if (focus) revealPane(key, { focus });
+    return existing;
+  }
+  const src = nextTo ? (panes.get(nextTo) || panes.get(termKey(nextTo))) : null;
+  const ctx = src?.ctx || (info.context && contextExists(app.ws, info.context) ? info.context : contextOf(app.ws, info.cwd) || cur());
+  if (!ctx) return null;
+  app.terms.set(info.id, info);
+  termCtx.set(info.id, ctx);
+  // A saved tab can outlive its view. Reattach in its original slot rather
+  // than adding a second tab; an orphaned view is reused by addPane below.
+  if (tabOf(ctx, key)) {
+    const pane = existing || PANE_TYPES.get('terminal').create({ k: 'terminal', id: info.id });
+    if (!pane) return null;
+    panes.set(key, pane);
+    if (focus) revealPane(key, { focus });
+    return pane;
+  }
+  const split = placement !== 'tab' && src && tabOf(ctx, src.key);
+  const edge = ({ left: 'left', right: 'right', top: 'top', bottom: 'bottom', down: 'bottom' })[placement] || 'right';
+  return addPane({ k: 'terminal', id: info.id }, { ctx, nextTo: split ? src.key : null, dir: placement === 'down' ? 'v' : 'h', edge: split ? edge : '', focus });
+}
+// Reuse existing panes and tab moves; neither terminal is restarted or cloned.
+export function pairTerminals(authorID, reviewerID) {
+  const author = panes.get(termKey(authorID)), reviewer = panes.get(termKey(reviewerID));
+  if (!author || !reviewer || author.ctx !== reviewer.ctx || author.ws !== reviewer.ws) return false;
+  const ctx = author.ctx, c = ctxUi(ctx);
+  const existing = tabOf(ctx, author.key);
+  if (existing === tabOf(ctx, reviewer.key) && existing?.tree?.d === 'h' && existing.tree.a?.id === authorID && existing.tree.b?.id === reviewerID) return true;
+  const prev = document.activeElement;
+  separatePaneTab(author.key);
+  const into = tabOf(ctx, author.key), from = tabOf(ctx, reviewer.key);
+  const m = movePane(c.tabs, reviewer.key, { kind: 'pane', tabId: into.id, key: author.key, edge: 'right' }, { keyOf: paneKey, remove: removeEven, newTab: newPaneTab(c) });
+  if (!m) return false;
+  for (const t of [into, from]) stopBroadcast(t, { message: '对抗审阅使用独立输入，广播已停止' });
+  c.tabs.splice(0, c.tabs.length, ...m.tabs);
+  if (c.active === from?.id) c.active = into.id;
+  saveUiNow();
+  renderContext(ctx);
+  if (prev?.isConnected && prev !== document.activeElement) prev.focus();
+  return true;
+}
+// Show the tab holding pane `key` in its context (switching context if needed).
+export function revealPane(key, { focus = false, intent, valid = () => true } = {}) {
+  if (intent && !intent() || !valid()) return false;
+  if (floating?.pane?.hostID === activeHostID() && floating.pane.key === key) return floating.show();
+  const p = panes.get(key);
+  if (!p) return false;
+  if (p.ctx !== cur()) bus.emit('want-context', p.ctx, { intent });
+  const tab = tabOf(p.ctx, key);
+  if (!tab) return false;
+  if (focus) tab.focus = key;
+  activate(tab.id);
+  if (focus) focusNextFrame(() => p.focus(), { valid: () => (!intent || intent()) && valid() && !!p.el?.isConnected && p.ctx === cur() && T()?.active === tab.id });
+  return true;
+}
+export const tabOfPane = (key) => { const p = panes.get(key); return p ? tabOf(p.ctx, key) || null : null; };
+export const leafKeysOf = (tab) => leafKeys(tab?.tree);
+export { split as splitPane, closePane, onFocus as notePaneFocus, renderTabs as refreshTabs };
+export function refitAll() { for (const p of viewPanes()) p.refit(); }
+// TM-04: PTY resizes wait for the end of a drag / window resize (ptyresize.js).
+window.addEventListener('resize', () => resizeGate.windowResized());
+// Bubble phase: the divider's own pointerup (dragSash, main.js dragColumn) has
+// already cleared body.dragging when this runs.
+document.addEventListener('pointerup', () => resizeGate.dragEnded());
+// The view the user returns to re-claims the shared PTY size. Without this a
+// window that was refitted while another view owned the terminal would stay
+// at the other view's grid until its layout happened to change.
+window.addEventListener('focus', () => refitAll());
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') refitAll();
+  else switchTimings.hidden();
+});
+// The Mac shell reports whether its window is key (NativeBridge.windowFocus).
+// A window that is active but whose WKWebView lost the first responder to a
+// native pane never fires a DOM focus event, so this transition is what
+// retries the refit the native pane's own layout change could not claim.
+window.addEventListener('loom:native', (e) => {
+  if (e.detail?.type !== 'windowFocus') return;
+  const key = e.detail.key === true;
+  if (nativeWindowKey === key) return;
+  nativeWindowKey = key;
+  if (key) refitAll();
+});
+// The font size setting `px` plus this window's zoom (FT38-03).
+export function setFontSize(px = app.settings.termFont) {
+  const size = clampFont(px + fontZoom);
+  for (const p of viewPanes()) { if (p.term && p.term.options.fontSize !== size) { p.term.options.fontSize = size; p.refit(); } }
+}
+// FT38-03: change the zoom (dir +1/-1, 0 resets; or an absolute size from a
+// pinch) and show it in `pane` for a moment. A key press is one step and
+// resizes the PTY at once; a pinch is continuous, so its PTY resize waits for
+// the gesture to settle like a window resize (ptyresize.js). Holding a single
+// step would leave the shell at the old width while xterm already wrapped at
+// the new one: output in that window lost its wrapped row to readline's
+// SIGWINCH redraw.
+export function zoomTerminals(dir, pane = focusedPane(), size = null) {
+  const set = app.settings.termFont;
+  const next = size === null ? zoomStep(set, fontZoom, dir) : clampFont(size) - set;
+  if (next !== fontZoom) { if (size !== null) resizeGate.windowResized(); fontZoom = next; setFontSize(set); }
+  if (pane?.kind === 'terminal') pane.showHint(zoomHint(set, fontZoom));
+  return true;
+}
+// The keyboard is in a terminal pane (its xterm or its Agent composer).
+export function keyboardInTerminal() {
+  const p = focusedPane();
+  return p?.kind === 'terminal' && !!p.term && p.el.contains(document.activeElement) ? p : null;
+}
+export const terminalFontSize = termFontSize;
+export const allPanes = () => [...panes.values()];
+bus.on('settings', (s) => {
+  const view = viewPanes();
+  // Parked workspaces/hosts keep receiving output in the pool after leaving
+  // the view map. Trim those buffers too; a returning tab reuses its xterm.
+  // The view also contains task process panes, which are outside the pool.
+  for (const p of new Set([...pool.panes.values(), ...view])) {
+    if (p.term && p.term.options.scrollback !== s.termScrollback) p.term.options.scrollback = s.termScrollback;
+  }
+  for (const p of view) {
+    if (!p.term) continue;
+    if (p.term.options.lineHeight !== s.termLineHeight) { p.term.options.lineHeight = s.termLineHeight; p.refit(); }
+    const family = fontFamilyFor(s.termFontFamily);
+    if (p.term.options.fontFamily !== family) { p.term.options.fontFamily = family; p.refit(); }
+    if (p.term.options.macOptionIsMeta !== optionIsMeta()) p.term.options.macOptionIsMeta = optionIsMeta();
+    if (p.term.options.minimumContrastRatio !== minContrast()) p.term.options.minimumContrastRatio = minContrast();
+    if (p.term.options.screenReaderMode !== screenReader()) p.term.options.screenReaderMode = screenReader();
+  }
+  // 快捷键改派后，小 × 的悬停提示要显示新的「关闭窗格」快捷键。
+  const title = paneCloseTitle();
+  for (const btn of document.querySelectorAll(PANE_CLOSE_SEL)) btn.title = title;
+});
+export const termPool = pool; // e2e and settings: budget, live instances
+// MAC-11: the Mac shell forwards macOS memory pressure. Hidden terminals
+// beyond the lowered budget give back their xterm (their output stays in
+// ptyd and replays when shown); the budget returns at "normal".
+window.addEventListener('loom:native', (e) => {
+  if (e.detail?.type !== 'memoryPressure') return;
+  const level = e.detail.level;
+  if (!['normal', 'warning', 'critical'].includes(level)) return;
+  const before = pool.live().length;
+  pool.setMax(pressureBudget(level, { shown: shownPanes().length }));
+  if (level !== 'normal') console.info(`memory pressure ${level}: xterm budget ${pool.max}, released ${Math.max(0, before - pool.live().length)}`);
+});
+// A rename of a hand-started CLI made in another window. It arrives on the
+// existing Agent event push, so this window's tab and sidebar apply the same
+// server-resolved title (and pin state) without polling.
+export function applyTerminalTitle(hostID, id, title, pinned) {
+  const focused = hostFocused(hostID);
+  const info = focused ? app.terms.get(id) : null;
+  if (info) {
+    info.title = title;
+    if (typeof pinned === 'boolean') info.pinned = pinned;
+  }
+  const p = focused ? (floating?.pane?.hostID === hostID && floating.pane.id === id ? floating.pane : panes.get(termKey(id))) : null;
+  if (p) {
+    // Title observations supersede the pending GET just like complete ones.
+    p.refreshing?.abort();
+    p.refreshing = null;
+    p.info.title = title;
+    if (typeof pinned === 'boolean') p.info.pinned = pinned;
+    p.update();
+    if (isFloating(p)) floating.paint();
+    renderTabs();
+  }
+  bus.emit('terminal-title', { hostID, id, title, pinned });
+}
+// A git status answer can start or end a pane's operation badge.
+bus.on('git', () => {
+  for (const p of panes.values()) {
+    if (p.kind !== 'terminal' || !p.gitOpEl || !p.updateGitOp()) continue;
+    const view = p.el.closest('.term-tabview');
+    if (view?._tab) dedupeHeads(view._tab);
+  }
+});
+bus.on('terminal-renamed', (m) => { if (hostFocused(m.hostID)) applyTerminalTitle(m.hostID, m.terminal, m.title, m.pinned); });
+bus.on('file-dirty', () => renderTabs());
+export const paneOf = (termId, hostID = activeHostID()) => floating?.pane?.hostID === hostID && floating.pane.id === termId ? floating.pane : panes.bound(hostID).get(termKey(termId));

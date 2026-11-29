@@ -1,0 +1,823 @@
+{
+  "at": "2026-11-01T04:31:09.701Z",
+  "revision": "b1f3ede618796da7852d96e6a6d14b19ee009d3a",
+  "environment": {
+    "platform": "linux",
+    "arch": "x64",
+    "node": "v22.16.0",
+    "chromium": {
+      "protocolVersion": "1.3",
+      "product": "Chrome/156.0.8078.4",
+      "revision": "@f842f52ef39fd97b449eb27cff414bf05a98ddce",
+      "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36",
+      "jsVersion": "15.6.75"
+    },
+    "viewerChromium": "Chrome/156.0.8078.4"
+  },
+  "runDir": "<private-test-runs>/verify-scf4go",
+  "checks": [
+    {
+      "name": "sandbox remains enabled",
+      "status": "pass"
+    },
+    {
+      "name": "Chromium sandbox diagnostic",
+      "status": "pass",
+      "text": "Sandbox Status\nLayer 1 Sandbox\tNamespace\nPID namespaces\tYes\nNetwork namespaces\tYes\nSeccomp-BPF sandbox\tYes\nSeccomp-BPF sandbox supports TSYNC\tYes\nPtrace Protection with Yama LSM (Broker)\tNo\nPtrace Protection with Yama LSM (Non-broker)\tNo\n\nYou are adequately sandboxed."
+    },
+    {
+      "name": "missing token",
+      "status": "pass",
+      "httpStatus": 401
+    },
+    {
+      "name": "wrong token",
+      "status": "pass",
+      "httpStatus": 401
+    },
+    {
+      "name": "cross workspace token",
+      "status": "pass",
+      "httpStatus": 401
+    },
+    {
+      "name": "cross origin",
+      "status": "pass",
+      "httpStatus": 403
+    },
+    {
+      "name": "foreign Host",
+      "status": "pass",
+      "httpStatus": 403
+    },
+    {
+      "name": "viewer cannot invoke Agent eval/CDP",
+      "status": "pass"
+    },
+    {
+      "name": "unknown browser ops rejected",
+      "status": "pass"
+    },
+    {
+      "name": "cross workspace tab rejected",
+      "status": "pass"
+    },
+    {
+      "name": "unknown Agent argument rejected",
+      "status": "pass"
+    },
+    {
+      "name": "file URL rejected",
+      "status": "pass"
+    },
+    {
+      "name": "failed navigation closes its own target without a ghost tab",
+      "status": "pass"
+    },
+    {
+      "name": "same-document navigation URL persists",
+      "status": "pass"
+    },
+    {
+      "name": "Agent run ownership and current-tab isolation",
+      "status": "pass"
+    },
+    {
+      "name": "workspace storage isolation",
+      "status": "pass"
+    },
+    {
+      "name": "tab id/order/url/active/workspace persisted",
+      "status": "pass"
+    },
+    {
+      "name": "real DPR1/DPR2 PNG pixels",
+      "status": "pass",
+      "one": {
+        "sequence": 1,
+        "bytes": 67444,
+        "width": 960,
+        "height": 640,
+        "dpr": 1,
+        "captureMs": 77.87
+      },
+      "two": {
+        "sequence": 1,
+        "bytes": 160920,
+        "width": 1920,
+        "height": 1280,
+        "dpr": 2,
+        "captureMs": 154.54
+      },
+      "documentMetrics": {
+        "width": 960,
+        "height": 640,
+        "dpr": 2,
+        "font": true,
+        "small": "11px"
+      }
+    },
+    {
+      "name": "no ACK means no more encoded frames",
+      "status": "pass",
+      "httpStatus": 409,
+      "framesBefore": 2,
+      "framesAfter": 2
+    },
+    {
+      "name": "hidden frame endpoint stops while timer continues",
+      "status": "pass",
+      "beforeTick": 13,
+      "afterTick": 17,
+      "frames": 2
+    },
+    {
+      "name": "ACK resumes frames",
+      "status": "pass"
+    },
+    {
+      "name": "replaced viewer cannot send stale-tab input",
+      "status": "pass"
+    },
+    {
+      "name": "cross workspace viewer session rejected",
+      "status": "pass"
+    },
+    {
+      "name": "viewer forwards CDP Chinese composition and commits once",
+      "status": "pass",
+      "events": [
+        {
+          "type": "beforeinput",
+          "data": "Latin ",
+          "inputType": "insertText",
+          "composing": false,
+          "trusted": true
+        },
+        {
+          "type": "input",
+          "data": "Latin ",
+          "inputType": "insertText",
+          "composing": false,
+          "trusted": true
+        },
+        {
+          "type": "compositionstart",
+          "data": "",
+          "trusted": true
+        },
+        {
+          "type": "compositionupdate",
+          "data": "中文输入",
+          "trusted": true
+        },
+        {
+          "type": "beforeinput",
+          "data": "中文输入",
+          "inputType": "insertCompositionText",
+          "composing": true,
+          "trusted": true
+        },
+        {
+          "type": "input",
+          "data": "中文输入",
+          "inputType": "insertCompositionText",
+          "composing": true,
+          "trusted": true
+        },
+        {
+          "type": "compositionupdate",
+          "data": "中文输入",
+          "trusted": true
+        },
+        {
+          "type": "beforeinput",
+          "data": "中文输入",
+          "inputType": "insertCompositionText",
+          "composing": true,
+          "trusted": true
+        },
+        {
+          "type": "input",
+          "data": "中文输入",
+          "inputType": "insertCompositionText",
+          "composing": true,
+          "trusted": true
+        },
+        {
+          "type": "compositionupdate",
+          "data": "中文输入",
+          "trusted": true
+        },
+        {
+          "type": "beforeinput",
+          "data": "中文输入",
+          "inputType": "insertCompositionText",
+          "composing": true,
+          "trusted": true
+        },
+        {
+          "type": "input",
+          "data": "中文输入",
+          "inputType": "insertCompositionText",
+          "composing": true,
+          "trusted": true
+        },
+        {
+          "type": "compositionend",
+          "data": "中文输入",
+          "trusted": false
+        }
+      ],
+      "scope": "Linux Chromium CDP-generated composition; physical Mac IME untested"
+    },
+    {
+      "name": "viewer ASCII/backspace/Enter/form",
+      "status": "pass"
+    },
+    {
+      "name": "viewer takeover blocks Agent mutations",
+      "status": "pass"
+    },
+    {
+      "name": "viewer pixel backing matches CSS x DPR",
+      "status": "pass",
+      "viewport": {
+        "width": 1076,
+        "height": 788,
+        "dpr": 2
+      },
+      "width": 2152,
+      "height": 1576
+    },
+    {
+      "name": "viewer scroll",
+      "status": "pass",
+      "injectedCDPDeltaY": 400,
+      "viewerEvents": [
+        {
+          "target": "screen",
+          "x": 512,
+          "y": 567,
+          "dy": 200
+        }
+      ],
+      "remoteEvents": [
+        {
+          "x": 500,
+          "y": 450,
+          "dy": 100,
+          "trusted": true
+        }
+      ],
+      "scrollY": 200
+    },
+    {
+      "name": "page scale zoom retains DPR2",
+      "status": "pass",
+      "zoomMetrics": {
+        "dpr": 2,
+        "scale": 1.5,
+        "width": 1076,
+        "height": 788
+      }
+    },
+    {
+      "name": "real viewer visibilitychange stops captures while server timer runs",
+      "status": "pass",
+      "hiddenFrames": 12,
+      "framesAfter": 12,
+      "hiddenTick": 44,
+      "laterTick": 49
+    },
+    {
+      "name": "visible viewer resumes",
+      "status": "pass"
+    },
+    {
+      "name": "bundled DevTools attaches to same target",
+      "status": "pass",
+      "devtools": {
+        "id": "3CD33FFED0AB37A601B4B3CC452666F8",
+        "frontendAlias": "main",
+        "boot": "0e781d9d-210b-4c38-80a1-1be5bee51a39",
+        "url": "http://127.0.0.1:27107/fixture",
+        "title": "DevTools",
+        "hasHost": true
+      },
+      "serverTarget": "3CD33FFED0AB37A601B4B3CC452666F8"
+    },
+    {
+      "name": "disconnected viewer leaves same browser/target running and Agent can mutate DOM",
+      "status": "pass",
+      "beforeDisconnect": {
+        "boot": "0e781d9d-210b-4c38-80a1-1be5bee51a39",
+        "ticks": 61,
+        "target": "3CD33FFED0AB37A601B4B3CC452666F8",
+        "profile": "<private-test-runs>/verify-scf4go/server/profiles/alpha",
+        "pid": 1901196
+      },
+      "afterTicks": 66,
+      "frames": 17
+    },
+    {
+      "name": "reconnect observes same target/profile and disconnected DOM changes",
+      "status": "pass"
+    },
+    {
+      "name": "concurrent Agent runs type into their own exact targets",
+      "status": "pass"
+    },
+    {
+      "name": "all own HTTP/CDP listeners are loopback",
+      "status": "pass",
+      "listeners": [
+        "LISTEN 0      10         127.0.0.1:17123      0.0.0.0:*    users:((\"chrome\",pid=1901196,fd=76))         ",
+        "LISTEN 0      511        127.0.0.1:27107      0.0.0.0:*    users:((\"node\",pid=1901183,fd=21))           ",
+        "LISTEN 0      10         127.0.0.1:30887      0.0.0.0:*    users:((\"chrome\",pid=1901417,fd=78))         ",
+        "LISTEN 0      511        127.0.0.1:12701      0.0.0.0:*    users:((\"node\",pid=1901183,fd=28))           "
+      ]
+    },
+    {
+      "name": "browser network goes directly to server-side fixture",
+      "status": "pass",
+      "requests": 3,
+      "peer": "127.0.0.1",
+      "browserFlag": "--no-proxy-server"
+    },
+    {
+      "name": "server restart explicitly restores tab ids/order/urls/active/workspaces",
+      "status": "pass",
+      "tabs": {
+        "version": 1,
+        "nextTab": 6,
+        "workspaces": {
+          "alpha": {
+            "active": "t1",
+            "current": {
+              "alpha-first": "t1",
+              "alpha-second": "t5"
+            },
+            "tabs": [
+              {
+                "id": "t5",
+                "order": 0,
+                "url": "http://127.0.0.1:27107/fixture?second=1",
+                "owner": "agent:alpha-second"
+              },
+              {
+                "id": "t1",
+                "order": 1,
+                "url": "http://127.0.0.1:27107/fixture",
+                "owner": "agent:alpha-first"
+              }
+            ]
+          },
+          "beta": {
+            "active": "t2",
+            "current": {
+              "beta-first": "t2"
+            },
+            "tabs": [
+              {
+                "id": "t2",
+                "order": 0,
+                "url": "http://127.0.0.1:27107/fixture",
+                "owner": "agent:beta-first"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "restart reuses profile/storage and creates new JS process",
+      "status": "pass",
+      "oldTarget": "3CD33FFED0AB37A601B4B3CC452666F8",
+      "newTarget": "C6AD760C6F5E76E24EC5DEB4208EE83D",
+      "oldBoot": "0e781d9d-210b-4c38-80a1-1be5bee51a39",
+      "newBoot": "70b5fabd-5de6-48d3-b3e8-661ea5c07c7d",
+      "profile": "<private-test-runs>/verify-scf4go/server/profiles/alpha"
+    },
+    {
+      "name": "restart retains server profile IndexedDB",
+      "status": "pass",
+      "value": "durable-alpha"
+    },
+    {
+      "name": "all recorded own browser parent PIDs exited",
+      "status": "pass",
+      "pids": [
+        1901196,
+        1901417,
+        1901947,
+        1902569,
+        1902905,
+        1903089
+      ],
+      "alive": []
+    },
+    {
+      "name": "protected service listeners unchanged",
+      "status": "pass",
+      "before": [
+        "LISTEN 0      16384      127.0.0.1:3432       0.0.0.0:*    users:((\"loomd\",pid=3995124,fd=13))          ",
+        "LISTEN 0      511          0.0.0.0:6768       0.0.0.0:*    users:((\"orca-ide\",pid=2447274,fd=102))      ",
+        "LISTEN 0      16384              *:6780             *:*    users:((\"loomd\",pid=3995124,fd=14))          "
+      ],
+      "after": [
+        "LISTEN 0      16384      127.0.0.1:3432       0.0.0.0:*    users:((\"loomd\",pid=3995124,fd=13))          ",
+        "LISTEN 0      511          0.0.0.0:6768       0.0.0.0:*    users:((\"orca-ide\",pid=2447274,fd=102))      ",
+        "LISTEN 0      16384              *:6780             *:*    users:((\"loomd\",pid=3995124,fd=14))          "
+      ]
+    }
+  ],
+  "measurements": {
+    "sandbox": "Sandbox Status\nLayer 1 Sandbox\tNamespace\nPID namespaces\tYes\nNetwork namespaces\tYes\nSeccomp-BPF sandbox\tYes\nSeccomp-BPF sandbox supports TSYNC\tYes\nPtrace Protection with Yama LSM (Broker)\tNo\nPtrace Protection with Yama LSM (Non-broker)\tNo\n\nYou are adequately sandboxed.",
+    "retina": {
+      "one": {
+        "sequence": 1,
+        "bytes": 67444,
+        "width": 960,
+        "height": 640,
+        "dpr": 1,
+        "captureMs": 77.87
+      },
+      "two": {
+        "sequence": 1,
+        "bytes": 160920,
+        "width": 1920,
+        "height": 1280,
+        "dpr": 2,
+        "captureMs": 154.54
+      },
+      "documentMetrics": {
+        "width": 960,
+        "height": 640,
+        "dpr": 2,
+        "font": true,
+        "small": "11px"
+      }
+    },
+    "viewer": {
+      "frames": 5,
+      "bytes": 1035111,
+      "latencies": [
+        200.10000038146973,
+        195.69999980926514,
+        194,
+        350.5,
+        346.9000005722046,
+        346.69999980926514,
+        190.69999980926514,
+        189.4000005722046
+      ],
+      "decodePaintMs": [
+        44,
+        27.899999618530273,
+        30,
+        32.80000019073486,
+        30.199999809265137
+      ],
+      "pixelWidth": 2152,
+      "pixelHeight": 1576,
+      "dpr": 2,
+      "visible": true,
+      "session": "f0ed59ed-e231-4d90-9d52-67fc59ff8311",
+      "tab": "t1",
+      "viewport": {
+        "width": 1076,
+        "height": 788,
+        "dpr": 2
+      }
+    },
+    "scrollBefore": {
+      "scrollY": 0,
+      "hidden": false,
+      "focus": true,
+      "height": 788,
+      "dpr": 2,
+      "scale": 1,
+      "scrollHeight": 3250
+    },
+    "scroll": {
+      "injectedCDPDeltaY": 400,
+      "viewerEvents": [
+        {
+          "target": "screen",
+          "x": 512,
+          "y": 567,
+          "dy": 200
+        }
+      ],
+      "remoteEvents": [
+        {
+          "x": 500,
+          "y": 450,
+          "dy": 100,
+          "trusted": true
+        }
+      ],
+      "scrollY": 200
+    },
+    "devtools": {
+      "id": "3CD33FFED0AB37A601B4B3CC452666F8",
+      "frontendAlias": "main",
+      "boot": "0e781d9d-210b-4c38-80a1-1be5bee51a39",
+      "url": "http://127.0.0.1:27107/fixture",
+      "title": "DevTools",
+      "hasHost": true,
+      "targetId": "3CD33FFED0AB37A601B4B3CC452666F8"
+    },
+    "network": {
+      "requests": [
+        {
+          "url": "/echo?source=browser",
+          "remoteAddress": "127.0.0.1",
+          "at": 1793507470207,
+          "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36"
+        },
+        {
+          "url": "/echo?source=browser",
+          "remoteAddress": "127.0.0.1",
+          "at": 1793507470591,
+          "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36"
+        },
+        {
+          "url": "/echo?source=browser",
+          "remoteAddress": "127.0.0.1",
+          "at": 1793507470902,
+          "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36"
+        }
+      ],
+      "listeners": [
+        "LISTEN 0      10         127.0.0.1:17123      0.0.0.0:*    users:((\"chrome\",pid=1901196,fd=76))         ",
+        "LISTEN 0      511        127.0.0.1:27107      0.0.0.0:*    users:((\"node\",pid=1901183,fd=21))           ",
+        "LISTEN 0      10         127.0.0.1:30887      0.0.0.0:*    users:((\"chrome\",pid=1901417,fd=78))         ",
+        "LISTEN 0      511        127.0.0.1:12701      0.0.0.0:*    users:((\"node\",pid=1901183,fd=28))           "
+      ],
+      "publicSite": "not exercised; no special internal-site routing"
+    },
+    "streaming": {
+      "frames": 21,
+      "pngBytes": 4355145,
+      "acks": 18,
+      "capturesMs": [
+        77.86744500000009,
+        154.5368779999999,
+        109.55230900000015,
+        131.70527100000027,
+        119.37973200000033,
+        179.94567099999995,
+        143.617702,
+        137.68042400000013,
+        149.77702999999974,
+        139.84509200000048,
+        132.673538,
+        134.05272400000013,
+        142.82265800000005,
+        193.43052699999953,
+        152.52866799999993,
+        137.10667099999955,
+        157.46585200000027,
+        174.90024200000062,
+        153.2544769999995,
+        164.44718000000012,
+        146.8590320000003
+      ],
+      "viewerPaint": [
+        {
+          "decodePaintMs": 44,
+          "session": "f0ed59ed-e231-4d90-9d52-67fc59ff8311",
+          "frame": 1
+        },
+        {
+          "decodePaintMs": 27.899999618530273,
+          "session": "f0ed59ed-e231-4d90-9d52-67fc59ff8311",
+          "frame": 2
+        },
+        {
+          "decodePaintMs": 30,
+          "session": "f0ed59ed-e231-4d90-9d52-67fc59ff8311",
+          "frame": 3
+        },
+        {
+          "decodePaintMs": 32.80000019073486,
+          "inputToPaintMs": 194,
+          "session": "f0ed59ed-e231-4d90-9d52-67fc59ff8311",
+          "frame": 4
+        },
+        {
+          "decodePaintMs": 30.199999809265137,
+          "inputToPaintMs": 189.4000005722046,
+          "session": "f0ed59ed-e231-4d90-9d52-67fc59ff8311",
+          "frame": 5
+        },
+        {
+          "decodePaintMs": 45.89999961853027,
+          "inputToPaintMs": 377.5999994277954,
+          "session": "f0ed59ed-e231-4d90-9d52-67fc59ff8311",
+          "frame": 6
+        },
+        {
+          "decodePaintMs": 28.199999809265137,
+          "inputToPaintMs": 191,
+          "session": "f0ed59ed-e231-4d90-9d52-67fc59ff8311",
+          "frame": 7
+        },
+        {
+          "decodePaintMs": 27.899999618530273,
+          "session": "f0ed59ed-e231-4d90-9d52-67fc59ff8311",
+          "frame": 8
+        },
+        {
+          "decodePaintMs": 27.09999942779541,
+          "session": "f0ed59ed-e231-4d90-9d52-67fc59ff8311",
+          "frame": 9
+        },
+        {
+          "decodePaintMs": 27.90000057220459,
+          "inputToPaintMs": 1162.8000001907349,
+          "session": "f0ed59ed-e231-4d90-9d52-67fc59ff8311",
+          "frame": 10
+        },
+        {
+          "decodePaintMs": 34.69999980926514,
+          "session": "f0ed59ed-e231-4d90-9d52-67fc59ff8311",
+          "frame": 11
+        },
+        {
+          "decodePaintMs": 31.5,
+          "session": "f0ed59ed-e231-4d90-9d52-67fc59ff8311",
+          "frame": 12
+        },
+        {
+          "decodePaintMs": 28.699999809265137,
+          "session": "f0ed59ed-e231-4d90-9d52-67fc59ff8311",
+          "frame": 13
+        },
+        {
+          "decodePaintMs": 25.199999809265137,
+          "session": "f0ed59ed-e231-4d90-9d52-67fc59ff8311",
+          "frame": 14
+        },
+        {
+          "decodePaintMs": 38,
+          "session": "be083d6f-1048-4613-92cb-3d24802be5bb",
+          "frame": 1
+        },
+        {
+          "decodePaintMs": 26.799999237060547,
+          "session": "be083d6f-1048-4613-92cb-3d24802be5bb",
+          "frame": 2
+        },
+        {
+          "decodePaintMs": 29,
+          "session": "be083d6f-1048-4613-92cb-3d24802be5bb",
+          "frame": 3
+        }
+      ],
+      "inputs": 13
+    },
+    "restart": {
+      "tabs": {
+        "version": 1,
+        "nextTab": 6,
+        "workspaces": {
+          "alpha": {
+            "active": "t1",
+            "current": {
+              "alpha-first": "t1",
+              "alpha-second": "t5"
+            },
+            "tabs": [
+              {
+                "id": "t5",
+                "order": 0,
+                "url": "http://127.0.0.1:27107/fixture?second=1",
+                "owner": "agent:alpha-second"
+              },
+              {
+                "id": "t1",
+                "order": 1,
+                "url": "http://127.0.0.1:27107/fixture",
+                "owner": "agent:alpha-first"
+              }
+            ]
+          },
+          "beta": {
+            "active": "t2",
+            "current": {
+              "beta-first": "t2"
+            },
+            "tabs": [
+              {
+                "id": "t2",
+                "order": 0,
+                "url": "http://127.0.0.1:27107/fixture",
+                "owner": "agent:beta-first"
+              }
+            ]
+          }
+        }
+      },
+      "oldTarget": "3CD33FFED0AB37A601B4B3CC452666F8",
+      "newTarget": "C6AD760C6F5E76E24EC5DEB4208EE83D",
+      "oldBoot": "0e781d9d-210b-4c38-80a1-1be5bee51a39",
+      "newBoot": "70b5fabd-5de6-48d3-b3e8-661ea5c07c7d",
+      "profile": "<private-test-runs>/verify-scf4go/server/profiles/alpha"
+    }
+  },
+  "cleanup": [
+    {
+      "pid": 1901947,
+      "profile": "<private-test-runs>/verify-scf4go/viewer-one",
+      "code": 0,
+      "signal": null
+    },
+    {
+      "pid": 1902569,
+      "profile": "<private-test-runs>/verify-scf4go/viewer-two",
+      "code": 0,
+      "signal": null
+    },
+    {
+      "workspace": "alpha",
+      "pid": 1901196,
+      "profile": "<private-test-runs>/verify-scf4go/server/profiles/alpha",
+      "code": 0,
+      "signal": null
+    },
+    {
+      "workspace": "beta",
+      "pid": 1901417,
+      "profile": "<private-test-runs>/verify-scf4go/server/profiles/beta",
+      "code": 0,
+      "signal": null
+    },
+    {
+      "workspace": "alpha",
+      "pid": 1902905,
+      "profile": "<private-test-runs>/verify-scf4go/server/profiles/alpha",
+      "code": 0,
+      "signal": null
+    },
+    {
+      "workspace": "beta",
+      "pid": 1903089,
+      "profile": "<private-test-runs>/verify-scf4go/server/profiles/beta",
+      "code": 0,
+      "signal": null
+    },
+    {
+      "allRecordedBrowsers": [
+        {
+          "workspace": "alpha",
+          "pid": 1901196,
+          "profile": "<private-test-runs>/verify-scf4go/server/profiles/alpha"
+        },
+        {
+          "workspace": "beta",
+          "pid": 1901417,
+          "profile": "<private-test-runs>/verify-scf4go/server/profiles/beta"
+        },
+        {
+          "workspace": "viewer-one",
+          "pid": 1901947,
+          "profile": "<private-test-runs>/verify-scf4go/viewer-one"
+        },
+        {
+          "workspace": "viewer-two",
+          "pid": 1902569,
+          "profile": "<private-test-runs>/verify-scf4go/viewer-two"
+        },
+        {
+          "workspace": "alpha",
+          "pid": 1902905,
+          "profile": "<private-test-runs>/verify-scf4go/server/profiles/alpha"
+        },
+        {
+          "workspace": "beta",
+          "pid": 1903089,
+          "profile": "<private-test-runs>/verify-scf4go/server/profiles/beta"
+        }
+      ],
+      "alive": [],
+      "fixturePort": 27107,
+      "fixtureClosed": true
+    },
+    {
+      "privateTestProfilesRemoved": true,
+      "retained": "Only own logs/state/measurement receipts; no real credentials"
+    }
+  ],
+  "uncovered": [
+    "Physical Mac Retina display quality and WAN latency",
+    "Physical macOS Chinese IME/candidate positioning, native shortcuts and accessibility",
+    "Actual gateway TLS/pinning/pairing integration",
+    "Production operational sandbox/profile hardening, popup adoption and browser crash recovery",
+    "Public internet/site compatibility; fixture is a server-side generic HTTP site"
+  ],
+  "status": "pass",
+  "redactionNote": "Commit copy: private DevTools entry fields removed; local private run/profile path prefixes redacted. Measurements unchanged; originals retained under ignored .runs/."
+}

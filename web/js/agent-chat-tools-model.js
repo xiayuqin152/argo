@@ -1,0 +1,197 @@
+// Native tool arguments are data, never evaluated (including Codex code mode).
+import { chatDiffLines } from './agent-chat-model.js';
+const compact = (v, n = 100) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
+const object = (v) => v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+export function toolArgs(text) {
+  try { return object(JSON.parse(text)); } catch { return {}; }
+}
+const commandTools = ['bash', 'exec_command', 'commandexecution', 'shell', 'shell_command', '命令'];
+const isCommand = (key, args) => commandTools.includes(key) || key === 'exec' && !!(args.cmd || args.command);
+function outputOf(it, result, key, args) {
+  const raw = result?.output ?? result?.text ?? it.output ?? '';
+  const textResult = result && result.output === undefined;
+  // Claude Bash returns plain stdout; its native is_error is already Failed.
+  const command = key !== 'bash' && (isCommand(key, args) || key === 'write_stdin');
+  const mcp = /^(?:functions\.)?mcp(?:__|\.)/.test(it.name || '');
+  // The provider has normalized native objects into Output/Failed/Exit.
+  // Only serialized Codex command/MCP results still need envelope parsing;
+  // normalized Output and CommandExecution stdout are always plain data.
+  const parsed = textResult && (command || mcp) ? toolArgs(raw) : {};
+  let output = typeof parsed.output === 'string' ? parsed.output : Array.isArray(parsed.content)
+    ? parsed.content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n') : raw;
+  const error = parsed.error;
+  const hasError = !!error && (typeof error !== 'string' || !!error.trim());
+  if (hasError) {
+    const message = typeof error === 'string' ? error : typeof error.message === 'string' ? error.message : JSON.stringify(error);
+    output = output === raw && !('output' in parsed) && !Array.isArray(parsed.content) ? message : [output, message].filter(Boolean).join('\n');
+  }
+  let exit = [result?.exit, it.exit, parsed.metadata?.exit_code, parsed.exit_code].find(Number.isInteger) ?? null;
+  let scriptFailed = false;
+  if (textResult && !Object.keys(parsed).length) {
+    // Codex command metadata precedes Output; never scan the stdout below it.
+    // Claude's Exit code header is meaningful only on a native failed result.
+    const header = command && raw.match(/^(?:(?:Chunk ID: [^\r\n]+|Wall time: [^\r\n]+)\r?\n)*Process exited with code (-?\d+)(?:\r?\n|$)/)
+      || key === 'bash' && result.failed && raw.match(/^Exit code:? (-?\d+)(?:\r?\n|$)/);
+    if (header) {
+      exit ??= Number(header[1]);
+      output = raw.slice(header[0].length).replace(/^(?:Final output:|Output:)(?:\r?\n|$)/, '');
+    }
+    // A code-mode script's own outcome is separate from any command it prints.
+    scriptFailed = key === 'exec' && !command && /^Script failed(?:\r?\n|$)/.test(raw);
+  }
+  return { output, exit, failed: !!(it.failed || result?.failed || parsed.isError === true || hasError || scriptFailed || exit !== null && exit !== 0) };
+}
+// A deliberately small shell subset: classify only a single known read-only
+// executable with literal arguments. Operators/expansions keep the command
+// presentation; no shell code is executed or inferred from a substring.
+export function readonlyCommand(command) {
+  if (/[|;&<>$`*?\[\]{}~\n\r\\]/.test(command)) return null;
+  const tokens = command.match(/'[^']*'|"[^"]*"|[^\s'"]+/g) || [];
+  if (tokens.join(' ').replace(/\s+/g, ' ') !== command.trim().replace(/\s+/g, ' ')) return null;
+  const words = tokens.map((w) => /^['"]/.test(w) ? w.slice(1, -1) : w);
+  const exe = words.shift(); let paths = [], kind, pattern = '';
+  if (exe === 'cat' && words.length) {
+    paths = words.filter((w) => w !== '--');
+    if (paths.some((w) => w.startsWith('-'))) return null;
+    kind = 'read';
+  } else if (exe === 'sed' && words[0] === '-n' && /^\d+(?:,\d+)?p$/.test(words[1] || '') && words.length === 3 && !words[2].startsWith('-')) {
+    paths = [words[2]]; kind = 'read';
+  } else if ((exe === 'head' || exe === 'tail') && words[0] === '-n' && /^\d+$/.test(words[1] || '') && words.length === 3 && !words[2].startsWith('-')) {
+    paths = [words[2]]; kind = 'read';
+  } else if (exe === 'ls' && words.every((w) => !w.startsWith('-') || /^-[alhR1]+$/.test(w) || ['--', '--all', '--long'].includes(w))) {
+    paths = words.filter((w) => !w.startsWith('-')); kind = 'list';
+  } else if (exe === 'rg' || exe === 'grep') {
+    const args = [...words];
+    while (args[0]?.startsWith('-') && args[0] !== '--') {
+      if (!['-n', '-i', '-l', '-F', '-S', '--line-number', '--ignore-case', '--fixed-strings', '--files-with-matches'].includes(args.shift())) return null;
+    }
+    if (args[0] === '--') args.shift();
+    if (!args.length || args.some((w) => w.startsWith('-'))) return null;
+    pattern = args.shift(); paths = args; kind = 'search';
+  } else return null;
+  if (!paths.length && kind === 'read') return null;
+  const label = kind === 'read' ? `读取 ${paths.join('、')}` : kind === 'list' ? `列出 ${paths.join('、') || '目录'}` : `搜索 “${compact(pattern)}”`;
+  return { kind, paths, label, readonly: true };
+}
+function searchCount(info, args) {
+  if (info.kind !== 'search' || !info.done) return;
+  const count = info.output.match(/(?:Found|找到)\s*(\d+)\s*(?:total |匹配)?(?:matches|files|处|个)/i);
+  if (count) info.label += `（${count[1]} ${/files/i.test(count[0]) ? '个文件' : '处'}）`;
+  else if ((args.output_mode === 'content' || args.output_mode === 'files_with_matches') && info.output.trim()) info.label += `（${info.output.trim().split('\n').length} 项）`;
+}
+export function toolPresentation(it, result) {
+  const a = toolArgs(it.text), name = (it.name || '').split('.').pop(), key = it.name === 'web.run' ? 'web' : name.toLowerCase();
+  const info = { ...it, ...outputOf(it, result, key, a), kind: 'other', label: name || '工具', detail: '', paths: [], readonly: false, done: !!result || it.output !== undefined || it.exit !== undefined };
+  const invalid = () => ({ ...info, kind: 'other', label: `${name} · 参数格式无法识别`, readonly: false });
+  const path = a.file_path || a.path || a.file || '';
+  if (typeof path !== 'string') return invalid();
+  let patch = a.patch || a.input || it.diff || '';
+  if (typeof patch !== 'string') return invalid();
+  if (key === 'apply_patch' && !patch) patch = it.text;
+  if (['edit', 'write', 'multiedit', 'apply_patch', '文件改动'].includes(key)) {
+    info.kind = 'edit';
+    info.paths = path ? [path] : [...String(patch).matchAll(/^(?:\*\*\* (?:Update|Add|Delete) File: |\+\+\+ b\/)(.+)$/gm)].map((m) => m[1]);
+    info.paths = [...new Set(info.paths)];
+    info.diff = patch;
+    const lines = chatDiffLines(patch);
+    info.added = lines.filter((l) => l.kind === 'add').length;
+    info.removed = lines.filter((l) => l.kind === 'del').length;
+    info.hasDeletion = /^\*\*\* Delete File: /m.test(patch);
+    info.label = `${key === 'write' ? '写入' : '编辑'} ${info.paths.join('、') || '文件'}`;
+    info.verb = key === 'write' ? '写入' : '编辑';
+  } else if (isCommand(key, a)) {
+    info.kind = 'command';
+    if (Array.isArray(a.command) && a.command.some((c) => typeof c !== 'string')) return invalid();
+    info.command = Array.isArray(a.command) ? a.command.join(' ') : a.cmd || a.command || it.text;
+    if (typeof info.command !== 'string') return invalid();
+    info.label = `运行 ${compact(info.command, 180)}`;
+    info.detail = info.command;
+    const read = readonlyCommand(info.command);
+    if (read) { Object.assign(info, read); searchCount(info, a); }
+  } else if (key === 'exec') {
+    info.kind = 'command'; info.label = '执行 JavaScript'; info.detail = it.text;
+  } else if (['read', 'read_file', 'readfile', 'view_image', 'list_dir', 'ls', 'glob', 'grep', 'search'].includes(key)) {
+    info.kind = ['grep', 'search'].includes(key) ? 'search' : ['glob', 'ls', 'list_dir'].includes(key) ? 'list' : 'read';
+    info.readonly = true;
+    info.paths = path ? [path] : [];
+    const pattern = a.pattern || a.query || a.search_term || '';
+    info.label = info.kind === 'read' ? `读取 ${path || '文件'}` : info.kind === 'list' ? `列出 ${path || pattern || '目录'}` : `搜索 “${compact(pattern)}”`;
+    searchCount(info, a);
+    info.detail = [path, pattern, a.offset ? `从第 ${a.offset} 行` : '', a.limit ? `最多 ${a.limit} 行` : ''].filter(Boolean).join(' · ');
+  } else if (['askuserquestion', 'request_user_input', 'request_user_input_async'].includes(key)) {
+    if (!Array.isArray(a.questions) || a.questions.some((q) => !q || typeof q !== 'object' || typeof (q.question || q.title) !== 'string'
+      || q.options && (!Array.isArray(q.options) || q.options.some((o) => typeof o !== 'string' && (!o || typeof o.label !== 'string'))))) return invalid();
+    info.kind = 'question'; info.label = '询问你'; info.questions = a.questions;
+  } else if (['todowrite', 'update_plan'].includes(key)) {
+    info.kind = 'plan'; info.label = '更新计划'; info.steps = a.todos || a.plan || []; info.detail = a.explanation || '';
+    if (!Array.isArray(info.steps) || info.steps.some((s) => !s || typeof s !== 'object' || typeof (s.step || s.content) !== 'string') || typeof info.detail !== 'string') return invalid();
+  } else if (['websearch', 'webfetch', 'web', 'web_search', 'search_query', 'open'].includes(key)) {
+    const opened = Array.isArray(a.open) ? a.open.map((o) => o?.ref_id).join('、') : '';
+    info.kind = 'web'; info.label = `${a.url || a.ref_id || opened ? '浏览' : '搜索网页'} ${compact(a.query || a.url || a.ref_id || opened || (Array.isArray(a.search_query) ? a.search_query.map((q) => q?.search).join('、') : ''))}`;
+  } else {
+    // Unknown objects get a short scalar value, never their serialized JSON.
+    const scalar = Object.values(a).find((v) => typeof v === 'string' || typeof v === 'number');
+    const summary = scalar ?? (Object.keys(a).length ? Object.keys(a).join('、') : /^[\[{]/.test(it.text.trim()) ? '参数详情' : compact(it.text));
+    info.label += summary ? ` · ${compact(summary, 90)}` : '';
+  }
+  return info;
+}
+
+// Resolve only a reliable native absolute cwd. A relative path without one
+// stays unopenable instead of being guessed from the terminal's current cwd.
+export function resolveToolFile(it, path) {
+ if (/^(?:\/|[A-Za-z]:[\\/])/.test(path)) return { path, open: true };
+ const cwd = typeof it.cwd === 'string' ? it.cwd : '';
+ if (/^(?:\/|[A-Za-z]:[\\/])/.test(cwd)) return { path: `${cwd.replace(/[\\/]+$/, '')}/${path}`, open: true };
+ return { path, open: false };
+}
+
+// Pair before grouping: a native result may arrive in a later poll, or after
+// another call. It must update its own row instead of becoming assistant prose.
+export function projectChat(rows, previous) {
+  const results = new Map(), calls = new Set();
+  for (const it of rows) {
+    if (it.type === 'result' && it.call) results.set(it.call, it);
+    if (it.type === 'tool' && it.call) calls.add(it.call);
+  }
+  // Keep only this window's native identities. A replacement with the same
+  // ID still needs a fresh view, including when only its result changed.
+  const tools = new Map(), reads = new Map();
+  for (const group of previous?.groups || []) for (const child of group.children || []) {
+    if (child.kind === 'reads') reads.set(child.children[0], child);
+  }
+  const groups = []; let group;
+  for (const it of rows) {
+    if (it.type === 'result') continue;
+    if (it.type === 'message' && it.role === 'user') { groups.push({ ...it, kind: 'user' }); group = null; continue; }
+    if (!group) { group = { id: `turn:${it.id}`, kind: 'assistant', children: [] }; groups.push(group); }
+    let item = it;
+    if (it.type === 'tool') {
+      const result = results.get(it.call), cached = previous?.tools?.get(it);
+      item = cached && cached.result === result ? cached.view : toolPresentation(it, result);
+      tools.set(it, { result, view: item });
+    }
+    const last = group.children.at(-1);
+    if (item.readonly && (last?.readonly || last?.kind === 'reads')) {
+      if (last.kind === 'reads') last.children.push(item);
+      else group.children.splice(-1, 1, { id: `reads:${last.id}`, kind: 'reads', children: [last, item] });
+    } else group.children.push(item);
+  }
+  for (const group of groups) for (const [index, child] of (group.children || []).entries()) {
+    if (child.kind !== 'reads') continue;
+    const before = reads.get(child.children[0]);
+    if (before?.children.length === child.children.length && child.children.every((item, i) => item === before.children[i])) group.children[index] = before;
+  }
+  return { groups, tools, orphans: [...results.keys()].filter((id) => !calls.has(id)).length };
+}
+
+export function readRunLabel(items) {
+  if (items.every((it) => it.kind === 'read')) return `读取了 ${new Set(items.flatMap((it) => it.paths)).size || items.length} 个文件`;
+  return `读取与搜索 · ${items.length} 项`;
+}
+export function chatElapsed(since, now = Date.now()) {
+  const start = Date.parse(since);
+  if (!Number.isFinite(start)) return '计时中';
+  const sec = Math.max(0, Math.floor((now - start) / 1000));
+  return sec < 60 ? `${sec} 秒` : `${Math.floor(sec / 60)} 分 ${sec % 60} 秒`;
+}

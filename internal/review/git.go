@@ -1,0 +1,272 @@
+// Package review is the dev-machine side of Loom's native review
+// (docs/api.md v1.9, v1.11, v1.12): what to compare, diff statistics split
+// into production and test code, git grep in a compared version, local
+// discussion threads (notes) that can be sent to an Agent, and MR access
+// through an optional code-host backend (MRBackend). Every git command is read-only (GIT_OPTIONAL_LOCKS=0,
+// no checkout, no index writes); the exceptions are an explicitly requested
+// MR fetch, which only updates remote-tracking refs, and the review's
+// working-tree snapshots (since.go: 已看 content, review points, an Agent's
+// start), which write git objects only — no ref, index or work-tree change.
+package review
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"loom/internal/agent/providers"
+	"loom/internal/gitx"
+)
+
+// refPattern is the v1.1 ref rule (docs/api.md「接口增补」/api/git/show).
+var refPattern = regexp.MustCompile(`^[A-Za-z0-9._/@^~-]{1,100}$`)
+
+// ValidRef reports whether ref may be passed to git: v1.1 characters and
+// length, never starting with "-" (so it can not become an option).
+func ValidRef(ref string) bool {
+	return refPattern.MatchString(ref) && !strings.HasPrefix(ref, "-")
+}
+
+func checkRef(ref string) error {
+	if !ValidRef(ref) {
+		return invalid("引用 %q 不合法（只允许字母、数字和 ._/@^~-，不以 - 开头，最长 100）", ref)
+	}
+	return nil
+}
+
+// emptyTree is git's empty tree, the base of a repository without commits.
+const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+// isEmptyTree reports whether ref is the empty tree of repo's object format
+// (SHA-1 or SHA-256).
+func isEmptyTree(ctx context.Context, repo, ref string) bool {
+	out, err := gitx.Run(ctx, repo, []byte{}, "hash-object", "-t", "tree", "--stdin")
+	return err == nil && strings.TrimSpace(string(out)) == ref
+}
+
+// literalPaths makes every pathspec a literal path: Agent-changed file names
+// such as "app/[id]/page.tsx" or "a*.txt" contain glob characters, and a
+// leading ":" would otherwise be parsed as pathspec magic.
+const literalPaths = "--literal-pathspecs"
+
+func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	return gitx.Run(ctx, dir, nil, append([]string{literalPaths}, args...)...)
+}
+
+// gitEnv is git with env added (a private GIT_INDEX_FILE).
+func gitEnv(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
+	return gitx.RunEnv(ctx, dir, env, nil, append([]string{literalPaths}, args...)...)
+}
+
+// gitLine runs git and returns its trimmed output.
+func gitLine(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := git(ctx, dir, args...)
+	return strings.TrimSpace(string(out)), err
+}
+
+// commitOf resolves a validated ref to a commit id.
+func commitOf(ctx context.Context, repo, ref string) (string, error) {
+	if err := checkRef(ref); err != nil {
+		return "", err
+	}
+	sha, err := gitLine(ctx, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	if err != nil || sha == "" {
+		return "", invalid("找不到引用 %s", ref)
+	}
+	return sha, nil
+}
+
+// hasCommit reports whether the object exists locally as a commit.
+func hasCommit(ctx context.Context, repo, sha string) bool {
+	if !ValidRef(sha) {
+		return false
+	}
+	_, err := git(ctx, repo, "cat-file", "-e", sha+"^{commit}")
+	return err == nil
+}
+
+// Where a default base came from (DefaultBaseInfo.Source).
+const (
+	BaseTask       = "task"        // the ref an Argo task worktree started from
+	BaseTaskCommit = "task-commit" // that ref is gone: the commit it was then
+	BaseBranch     = "branch-base" // the start commit Argo recorded on the branch (WF-10)
+	BaseOrigin     = "origin"      // refs/remotes/origin/HEAD
+	BaseMain       = "main"
+	BaseMaster     = "master"
+)
+
+// DefaultBaseInfo is the base a review compares against when none is given.
+type DefaultBaseInfo struct {
+	Ref      string `json:"ref"` // a ref, or a commit (task-commit)
+	Source   string `json:"source"`
+	TaskBase string `json:"taskBase,omitempty"` // task-commit: the recorded ref that is gone
+	Label    string `json:"label"`              // the value and its source in user words
+}
+
+func (b DefaultBaseInfo) label() string {
+	switch b.Source {
+	case BaseTask:
+		return b.Ref + "（任务创建时的基准）"
+	case BaseTaskCommit:
+		return short(b.Ref) + "（任务创建时的基准 " + b.TaskBase + " 已不存在）"
+	case BaseBranch:
+		return "任务基线 " + short(b.Ref) + "（创建分支时记录的提交）"
+	case BaseOrigin:
+		return b.Ref + "（origin/HEAD）"
+	}
+	return b.Ref + "（默认分支）"
+}
+
+// DefaultBase is the ref DefaultBaseOf picks.
+func DefaultBase(ctx context.Context, repo string) (string, error) {
+	b, err := DefaultBaseOf(ctx, repo)
+	return b.Ref, err
+}
+
+// DefaultBaseOf is the base a review compares against when none is given
+// (FT71-01): for a checkout Argo created for a task, the ref the task
+// started from (compared at the merge base, it follows the task's merges of
+// that ref); else the start commit Argo recorded on the branch (WF-10,
+// branch.<b>.argoBase), or the task's recorded commit when its ref is gone;
+// otherwise the branch refs/remotes/origin/HEAD points to, else local main,
+// else master.
+func DefaultBaseOf(ctx context.Context, repo string) (DefaultBaseInfo, error) {
+	b, err := defaultBaseOf(ctx, repo)
+	b.Label = b.label()
+	return b, err
+}
+
+func defaultBaseOf(ctx context.Context, repo string) (DefaultBaseInfo, error) {
+	w := taskWorktreeOf(repo)
+	if w != nil && ValidRef(w.Base) && hasCommit(ctx, repo, w.Base) {
+		return DefaultBaseInfo{Ref: w.Base, Source: BaseTask}, nil
+	}
+	if sha := gitx.BranchBase(ctx, repo, currentBranch(ctx, repo)); sha != "" && hasCommit(ctx, repo, sha) {
+		return DefaultBaseInfo{Ref: sha, Source: BaseBranch}, nil
+	}
+	if w != nil && hasCommit(ctx, repo, w.BaseCommit) {
+		return DefaultBaseInfo{Ref: w.BaseCommit, Source: BaseTaskCommit, TaskBase: w.Base}, nil
+	}
+	if target, err := gitLine(ctx, repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD"); err == nil && target != "" {
+		name := strings.TrimPrefix(target, "refs/remotes/")
+		if ValidRef(name) {
+			if _, err := git(ctx, repo, "rev-parse", "--verify", "--quiet", target); err == nil {
+				return DefaultBaseInfo{Ref: name, Source: BaseOrigin}, nil
+			}
+		}
+	}
+	for _, b := range []string{"main", "master"} {
+		if _, err := git(ctx, repo, "show-ref", "--verify", "--quiet", "refs/heads/"+b); err == nil {
+			return DefaultBaseInfo{Ref: b, Source: b}, nil
+		}
+	}
+	return DefaultBaseInfo{}, invalid("找不到默认基准分支（origin/HEAD、main、master 都不存在），请指定 base")
+}
+
+// taskWorktreeOf is the newest Argo task worktree that is repo (paths
+// compared resolved), nil when there is none. A task that started on its
+// own branch (Base is the branch) records no base to compare against.
+func taskWorktreeOf(repo string) *providers.TaskWorktree {
+	tasks, _ := providers.ListTasksLenient() // a damaged record does not hide the others
+	want := resolvedPath(repo)
+	for _, t := range tasks { // newest first
+		w := t.Worktree
+		if w == nil || w.Path == "" || w.RemovedAt != nil || w.Base == "" || w.Base == w.Branch {
+			continue
+		}
+		if resolvedPath(w.Path) == want {
+			return w
+		}
+	}
+	return nil
+}
+
+func resolvedPath(p string) string {
+	p = filepath.Clean(p)
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		return real
+	}
+	return p
+}
+
+// currentBranch is the checked-out branch name, "" when detached.
+func currentBranch(ctx context.Context, repo string) string {
+	b, err := gitLine(ctx, repo, "symbolic-ref", "-q", "--short", "HEAD")
+	if err != nil {
+		return ""
+	}
+	return b
+}
+
+// streamGit runs a read-only git command and hands each NUL- or
+// newline-separated record to fn until fn returns false; the process is
+// killed once fn stops, so a huge output is never read in full.
+func streamGit(ctx context.Context, dir string, sep byte, fn func([]byte) bool, args ...string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", literalPaths}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	buf := make([]byte, 0, 64<<10)
+	chunk := make([]byte, 32<<10)
+	stopped := false
+	for !stopped {
+		n, rerr := out.Read(chunk)
+		buf = append(buf, chunk[:n]...)
+		for {
+			i := bytes.IndexByte(buf, sep)
+			if i < 0 {
+				break
+			}
+			if !fn(buf[:i]) {
+				stopped = true
+				break
+			}
+			buf = buf[i+1:]
+		}
+		if rerr != nil {
+			break
+		}
+		if len(buf) > 1<<20 { // one record over 1 MiB: drop it
+			buf = buf[:0]
+		}
+	}
+	if stopped {
+		cancel()
+		cmd.Wait()
+		return nil
+	}
+	if len(buf) > 0 {
+		fn(buf)
+	}
+	if err := cmd.Wait(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 && stderr.Len() == 0 {
+			return nil // git grep: no match
+		}
+		return &gitx.Error{Args: args, Err: err, Stderr: strings.TrimSpace(stderr.String())}
+	}
+	return nil
+}
+
+var errInvalid = errors.New("请求无效")
+
+func invalid(format string, args ...any) error {
+	return fmt.Errorf("%w：%s", errInvalid, fmt.Sprintf(format, args...))
+}

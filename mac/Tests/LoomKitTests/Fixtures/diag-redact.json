@@ -1,0 +1,14 @@
+{
+  "_comment": "FT27-01 诊断包：只放诊断包自己的规则（home 目录 → ~）和 Swift 移植要守住的 ASCII 词边界。凭据与一次性验证码的规则表在 redact.json（internal/redact，与 feat/notify-ctrl 共用）。Go internal/diag.Masker 与 Swift DiagMasker 都读这两份。按 D79：中文后面的关键词窗口把整个值遮掉（令牌后的 token=… 一起遮），值后面的中文标点结束值，后面的字原样保留。home 先换成 ~ 再走凭据规则，免得 home 连同后面的路径被高熵规则当成一个密钥遮掉。home 是 /Users/dev。",
+  "home": "/Users/dev",
+  "cases": [
+    {"name": "chinese before name", "in": "令牌token=abc123def", "out": "令牌***"},
+    {"name": "chinese before url", "in": "代理http://alice:S3cretPw@p:3128", "out": "代理http://alice:***@p:3128"},
+    {"name": "chinese after value", "in": "password=hunter22，然后", "out": "password=***，然后"},
+    {"name": "home path", "in": "open /Users/dev/.local/state/loom/token failed", "out": "open ~/.local/state/loom/token failed"},
+    {"name": "home itself", "in": "cwd=/Users/dev", "out": "cwd=~"},
+    {"name": "other user", "in": "/Users/dev2/x and /Users/developer", "out": "/Users/dev2/x and /Users/developer"},
+    {"name": "home before entropy", "in": "opened /Users/dev/n7W8lQ/proj", "out": "opened ~/n7W8lQ/proj"},
+    {"name": "harmless", "in": "gateway: listening on [::]:6780 (TLS 1.3)", "out": "gateway: listening on [::]:6780 (TLS 1.3)"}
+  ]
+}

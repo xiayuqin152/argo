@@ -1,0 +1,943 @@
+// Package supervise keeps `loomd serve --daemon` running (docs/api.md v1.22
+// #9). A supervisor process starts serve as its child, restarts it with
+// backoff when it panics, is killed or exits, and records each crash. After
+// a gateway upgrade serve exits with ExitUpgrade; the supervisor starts the
+// new binary and, when it does not answer its health check within
+// UpgradeGrace or exits UpgradeCrashes times within UpgradeWatch of passing
+// it, points the loomd link back at the previous binary and runs that
+// again. ptyd is a separate process that the supervisor only watches:
+// it never stops or restarts it, and reports its exit as its own alert.
+// Events reach serve (GET /api/supervise) and the Mac (a ui.notify) once
+// serve answers again.
+package supervise
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"loom/internal/logrotate"
+)
+
+// ExitUpgrade is serve's exit code after an upgrade installed a new
+// binary and wrote upgrade.json (EX_TEMPFAIL).
+const ExitUpgrade = 75
+
+// EnvSupervised tells serve the pid of its supervisor; serve removes it
+// from its environment so ptyd and terminals do not inherit it.
+const EnvSupervised = "LOOM_SUPERVISED"
+
+// Event kinds; the ones in alertKinds are pushed to the Mac.
+const (
+	KindCrash   = "crash"   // serve panicked, was killed or exited
+	KindUpgrade = "upgrade" // serve exited to run a new binary
+	// KindUpgradeRefused: the handover preflight refused the new binary.
+	KindUpgradeRefused = "upgrade-refused"
+	KindUpgraded       = "upgraded"  // the new binary passed its health check
+	KindRollback       = "rollback"  // the new binary failed; back to the previous one
+	KindPTYDExit       = "ptyd_exit" // ptyd exited (the terminals with it)
+	KindLogError       = "log_error" // writing loomd.log failed (ENOSPC …)
+	KindStartFail      = "start_failed"
+)
+
+var alertKinds = map[string]bool{KindCrash: true, KindRollback: true, KindPTYDExit: true, KindLogError: true}
+
+// Event is one record of the supervisor (state/supervise/events.jsonl).
+type Event struct {
+	ID       string    `json:"id"`
+	Time     time.Time `json:"time"`
+	Kind     string    `json:"kind"`
+	Message  string    `json:"message"`
+	Exe      string    `json:"exe,omitempty"`
+	PID      int       `json:"pid,omitempty"`
+	ExitCode *int      `json:"exitCode,omitempty"`
+	Signal   string    `json:"signal,omitempty"`
+	Uptime   float64   `json:"uptimeSeconds,omitempty"`
+	Tail     string    `json:"tail,omitempty"` // the end of loomd.log when serve ended
+	Notified bool      `json:"notified,omitempty"`
+}
+
+// Alert reports whether the event is pushed to the Mac.
+func (e Event) Alert() bool { return alertKinds[e.Kind] }
+
+// Status is what the supervisor reports to serve.
+type Status struct {
+	Supervisor int       `json:"supervisor"`
+	Since      time.Time `json:"since"`
+	Exe        string    `json:"exe"`
+	Serve      int       `json:"serve"`
+	Restarts   int       `json:"restarts"`
+	Rollbacks  int       `json:"rollbacks"`
+	PTYD       int       `json:"ptyd,omitempty"` // pid, 0 when not running
+	Events     []Event   `json:"events"`         // newest last, at most MaxEvents
+}
+
+// StartAttempts bounds the starts of a supervisor whose serve never
+// answered.
+const StartAttempts = 3
+
+// UpgradeCrashes exits of a new binary within UpgradeWatch of its first
+// health check roll the upgrade back; one exit is restarted on the new
+// binary. Only exits serve caused itself count (result.selfInflicted).
+const UpgradeCrashes = 2
+
+// BackupKeep bounds the rollback backups (StateDir/rollback-backups).
+const BackupKeep = 5
+
+// MaxEvents bounds the events kept in memory and reported.
+const MaxEvents = 50
+
+// Options of Run. Exe, Args, StateDir, Log and Health are required.
+type Options struct {
+	Exe      string   // the binary to run first
+	Args     []string // serve's arguments, e.g. serve --port N --token-file F
+	Env      []string // serve's environment (default os.Environ())
+	Dir      string
+	StateDir string // upgrade.json and events.jsonl
+	// Link is the loomd link an upgrade switched (~/.local/bin/loomd); a
+	// rollback points it back at the previous binary.
+	Link string
+	// Backup names the roots (state, config) whose files the new binary
+	// wrote are copied aside before a rollback (BG21-03); StateDir, Log and
+	// executables (unpacked helpers, not state) are never copied.
+	Backup map[string]string
+	// Skip are directories under Backup that are not state to copy: the
+	// user's own files (uploads, browser downloads, BG213-01) and the D68
+	// snapshots, rotated by their owner (BG226-02).
+	Skip []string
+	Log  *logrotate.Writer // loomd.log: serve's output and the supervisor's own lines
+	// LogOptions are the rotation bounds of Log (for reading its tail).
+	LogOptions logrotate.Options
+	Health     func(ctx context.Context) error
+	// PTYDPing returns ptyd's pid; nil does not watch ptyd.
+	PTYDPing func() (int, error)
+	// Preflight admits the binary of an upgrade handover (D68) with the
+	// confirmation code serve recorded; an error keeps the current binary.
+	Preflight func(exe, confirm string) error
+	// BeforeRollback makes the state readable by prev before a rollback
+	// starts it again (BG53-01), after the new binary's files were copied
+	// aside; it returns the note for the rollback event.
+	BeforeRollback func(prev string) string
+	// Report gives serve the status; Notify shows an alert on the Mac.
+	// Both run only while serve is healthy and may fail (no page open).
+	Report func(ctx context.Context, s Status) error
+	Notify func(ctx context.Context, e Event) error
+
+	StartTimeout time.Duration // first start: 15 s
+	UpgradeGrace time.Duration // a new binary's health check: 30 s
+	// UpgradeWatch follows a new binary's first health check: UpgradeCrashes
+	// exits inside it roll the upgrade back too (2 min).
+	UpgradeWatch  time.Duration
+	BackoffMin    time.Duration // 1 s
+	BackoffMax    time.Duration // 30 s
+	HealthyUptime time.Duration // backoff resets after this: 1 min
+	StopGrace     time.Duration // SIGTERM → SIGKILL: 5 s
+	HealthEvery   time.Duration // 200 ms
+	PTYDEvery     time.Duration // 3 s
+	NotifyEvery   time.Duration // 10 s
+}
+
+func (o *Options) defaults() {
+	set := func(d *time.Duration, v time.Duration) {
+		if *d <= 0 {
+			*d = v
+		}
+	}
+	set(&o.StartTimeout, 15*time.Second)
+	set(&o.UpgradeGrace, 30*time.Second)
+	set(&o.UpgradeWatch, 2*time.Minute)
+	set(&o.BackoffMin, time.Second)
+	set(&o.BackoffMax, 30*time.Second)
+	set(&o.HealthyUptime, time.Minute)
+	set(&o.StopGrace, 5*time.Second)
+	set(&o.HealthEvery, 200*time.Millisecond)
+	set(&o.PTYDEvery, 3*time.Second)
+	set(&o.NotifyEvery, 10*time.Second)
+	if o.Env == nil {
+		o.Env = os.Environ()
+	}
+}
+
+// Upgrade is upgrade.json, written by serve before it exits with
+// ExitUpgrade.
+type Upgrade struct {
+	Exe      string    `json:"exe"`
+	Previous string    `json:"previous"`
+	At       time.Time `json:"at"`
+	// Confirm is the user's confirmation code for the terminals the new
+	// binary strands (D68 preflight), "" when none was needed.
+	Confirm string `json:"confirm,omitempty"`
+}
+
+// UpgradeFile is where serve leaves upgrade.json.
+func UpgradeFile(stateDir string) string { return filepath.Join(stateDir, "upgrade.json") }
+
+// EventsFile is the supervisor's crash and upgrade record.
+func EventsFile(stateDir string) string { return filepath.Join(stateDir, "events.jsonl") }
+
+// EventsLog bounds events.jsonl.
+var EventsLog = logrotate.Options{MaxSize: 1 << 20, Files: 2}
+
+// WriteUpgrade is serve's side of an upgrade: it records the new binary
+// for the supervisor (atomically, mode 0600).
+func WriteUpgrade(stateDir string, u Upgrade) error {
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		return err
+	}
+	b, err := json.Marshal(u)
+	if err != nil {
+		return err
+	}
+	tmp := UpgradeFile(stateDir) + ".tmp"
+	if err := os.WriteFile(tmp, b, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, UpgradeFile(stateDir))
+}
+
+// takeUpgrade reads and removes upgrade.json; the new binary must be an
+// absolute path to an executable regular file.
+func takeUpgrade(stateDir string) (Upgrade, error) {
+	path := UpgradeFile(stateDir)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return Upgrade{}, err
+	}
+	os.Remove(path)
+	var u Upgrade
+	if err := json.Unmarshal(b, &u); err != nil {
+		return Upgrade{}, fmt.Errorf("upgrade.json：%w", err)
+	}
+	if !filepath.IsAbs(u.Exe) {
+		return Upgrade{}, fmt.Errorf("upgrade.json 的 exe %q 不是绝对路径", u.Exe)
+	}
+	info, err := os.Stat(u.Exe)
+	if err != nil {
+		return Upgrade{}, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+		return Upgrade{}, fmt.Errorf("%s 不是可执行文件", u.Exe)
+	}
+	return u, nil
+}
+
+// ReadEvents returns the recorded events, oldest first (for loomd status
+// when no supervisor runs).
+func ReadEvents(stateDir string, n int) ([]Event, error) {
+	lines, err := logrotate.Tail(EventsFile(stateDir), n, EventsLog)
+	if err != nil {
+		return nil, err
+	}
+	var out []Event
+	for _, l := range lines {
+		var e Event
+		if json.Unmarshal([]byte(l), &e) == nil {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+type supervisor struct {
+	o Options
+
+	upgradeAt time.Time // when the running upgrade switched binaries (Run only)
+
+	mu      sync.Mutex
+	status  Status
+	pending []string // ids of alerts not yet shown on the Mac
+	healthy bool     // the running serve answered
+}
+
+// Run supervises serve until ctx ends (then it stops serve and returns
+// nil). It returns an error only when serve never answered in
+// StartAttempts starts, so `serve --daemon` reports that failure instead
+// of a restart loop.
+func Run(ctx context.Context, o Options) error {
+	if o.Exe == "" || len(o.Args) == 0 || o.StateDir == "" || o.Log == nil || o.Health == nil {
+		return errors.New("supervise: Exe, Args, StateDir, Log and Health are required")
+	}
+	o.defaults()
+	if err := os.MkdirAll(o.StateDir, 0700); err != nil {
+		return err
+	}
+	s := &supervisor{o: o, status: Status{Supervisor: os.Getpid(), Since: time.Now().UTC(), Exe: o.Exe}}
+	o.Log.OnError(func(err error) {
+		s.record(Event{Kind: KindLogError, Message: err.Error()})
+	})
+	// A stale upgrade.json would make the next ExitUpgrade-less exit look
+	// like an upgrade.
+	os.Remove(UpgradeFile(o.StateDir))
+	watch, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	if o.PTYDPing != nil {
+		go s.watchPTYD(watch)
+	}
+	exe, prev := o.Exe, ""
+	m := modeFirst
+	backoff := o.BackoffMin
+	// Until a serve has answered once, StartAttempts starts in a row that
+	// never answer end the supervisor with the reason (`serve --daemon`
+	// reports it). Once one answered, it restarts serve for good.
+	everHealthy, failed := false, 0
+	// After a new binary first answers, its exits until watchUntil count
+	// towards UpgradeCrashes (BG6-01).
+	var watchUntil time.Time
+	crashes := 0
+	for {
+		r := s.runChild(ctx, exe, m)
+		if r.stopped {
+			return nil
+		}
+		if r.healthy {
+			everHealthy = true
+		}
+		if m == modeUpgrade && r.healthy {
+			watchUntil, crashes = r.healthyAt.Add(o.UpgradeWatch), 0
+		}
+		switch {
+		case m == modeUpgrade && !r.healthy:
+			s.rollback(exe, prev, r)
+			exe, m, watchUntil = prev, modeNormal, time.Time{}
+			continue
+		case !everHealthy:
+			if failed++; failed >= StartAttempts {
+				s.record(Event{Kind: KindStartFail, Message: fmt.Sprintf("serve 连续 %d 次启动失败：%s", failed, r.describe()), Exe: exe, PID: r.pid, ExitCode: r.code, Signal: r.signal, Tail: r.tail})
+				return fmt.Errorf("serve 启动失败：%s", r.describe())
+			}
+		}
+		if r.code != nil && *r.code == ExitUpgrade {
+			if u, err := takeUpgrade(o.StateDir); err == nil {
+				prevExe := exe
+				if isRegularExecutable(u.Previous) && (o.Link == "" || !sameLinkTarget(o.Link, u.Previous)) {
+					prevExe = filepath.Clean(u.Previous)
+				}
+				if o.Preflight != nil {
+					if err := o.Preflight(u.Exe, u.Confirm); err != nil {
+						// The handover is an upgrade entry too (D68): a binary
+						// that cannot read the state or would strand terminals
+						// is not started; the current one comes back.
+						if o.Link != "" && prevExe != u.Exe {
+							if target, rerr := os.Readlink(o.Link); rerr == nil && target == u.Exe {
+								_ = switchLink(o.Link, prevExe)
+							}
+						}
+						exe = prevExe
+						s.record(Event{Kind: KindUpgradeRefused, Message: fmt.Sprintf("拒绝切换到 %s：%v；继续运行 %s", u.Exe, err, prevExe), Exe: u.Exe, PID: r.pid})
+						m, backoff = modeNormal, o.BackoffMin
+						continue
+					}
+				}
+				s.record(Event{Kind: KindUpgrade, Message: fmt.Sprintf("升级到 %s，%s 内健康检查不通过、或通过后 %s 内退出 %d 次将回滚", u.Exe, o.UpgradeGrace, o.UpgradeWatch, UpgradeCrashes), Exe: u.Exe, PID: r.pid})
+				exe, prev, m, backoff, watchUntil = u.Exe, prevExe, modeUpgrade, o.BackoffMin, time.Time{}
+				s.upgradeAt = time.Now()
+				continue
+			} else {
+				s.logf("serve 以升级退出码结束，但 upgrade.json 不可用：%v", err)
+			}
+		}
+		if !watchUntil.IsZero() {
+			since := time.Since(watchUntil.Add(-o.UpgradeWatch)).Round(100 * time.Millisecond)
+			switch {
+			case time.Now().After(watchUntil):
+				watchUntil = time.Time{} // the new binary held up
+			case !r.selfInflicted():
+				r.note = fmt.Sprintf("通过健康检查 %s 后被外部结束（不计入回滚）", since)
+			default:
+				crashes++
+				r.note = fmt.Sprintf("通过健康检查 %s 后第 %d 次退出（观察期 %s 内退出 %d 次即回滚）", since, crashes, o.UpgradeWatch, UpgradeCrashes)
+				if crashes >= UpgradeCrashes {
+					s.rollback(exe, prev, r)
+					exe, m, watchUntil, backoff = prev, modeNormal, time.Time{}, o.BackoffMin
+					continue
+				}
+			}
+		}
+		s.record(Event{Kind: KindCrash, Message: "serve " + r.describe() + "，" + backoff.String() + " 后重启", Exe: exe, PID: r.pid, ExitCode: r.code, Signal: r.signal, Uptime: r.uptime.Seconds(), Tail: r.tail})
+		if r.uptime >= o.HealthyUptime {
+			backoff = o.BackoffMin
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(backoff):
+		}
+		s.mu.Lock()
+		s.status.Restarts++
+		s.mu.Unlock()
+		backoff = min(backoff*2, o.BackoffMax)
+		m = modeNormal
+		switch {
+		case !everHealthy:
+			m = modeFirst // still bounded by StartTimeout
+		case !watchUntil.IsZero():
+			m = modeWatch // still bounded by UpgradeGrace
+		}
+	}
+}
+
+type mode int
+
+const (
+	modeFirst mode = iota
+	modeNormal
+	modeUpgrade
+	modeWatch // a new binary restarted within its UpgradeWatch: not answering counts as an exit
+)
+
+type result struct {
+	stopped   bool // ctx ended; serve was stopped on purpose
+	healthy   bool // answered its health check at least once
+	pid       int
+	code      *int
+	signal    string
+	err       error // start failed
+	uptime    time.Duration
+	tail      string
+	timeout   bool // stopped for not answering in time
+	healthyAt time.Time
+	note      string // why an exit fails an upgrade, ahead of describe
+}
+
+// selfInflicted reports whether serve ended by its own fault: it could not
+// start or answer in time, exited non-zero (a Go panic exits 2) or got a
+// crash signal. SIGKILL (the OOM killer, kill -9), SIGTERM, SIGINT and
+// SIGHUP (pkill, a stop) and a clean exit come from outside and do not fail
+// an upgrade (BG21-03). A watch restart that does not answer counts once
+// like a crash, not as a rollback of its own (BG48-02).
+func (r result) selfInflicted() bool {
+	if r.err != nil || r.timeout {
+		return true
+	}
+	if r.code != nil {
+		return *r.code != 0
+	}
+	switch r.signal {
+	case "", syscall.SIGKILL.String(), syscall.SIGTERM.String(), syscall.SIGINT.String(), syscall.SIGHUP.String():
+		return false
+	}
+	return true
+}
+
+func (r result) describe() string {
+	if r.note != "" {
+		n := r.note
+		r.note = ""
+		return n + "：" + r.describe()
+	}
+	switch {
+	case r.err != nil:
+		return "无法启动：" + r.err.Error()
+	case r.timeout:
+		return "没有在时限内通过健康检查"
+	case r.signal != "":
+		return "被信号 " + r.signal + " 结束"
+	case r.code != nil:
+		return "退出（代码 " + strconv.Itoa(*r.code) + "）"
+	}
+	return "退出"
+}
+
+// runChild runs one serve until it exits, ctx ends, or (first start and
+// upgrade) it misses its health deadline. serve writes loomd.log itself
+// (its stdout and stderr are the log file, which it takes over with
+// rotation): it keeps running and logging when the supervisor dies.
+func (s *supervisor) runChild(ctx context.Context, exe string, m mode) result {
+	o := s.o
+	logFile, err := os.OpenFile(o.Log.Path(), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+	if err != nil {
+		return result{err: err}
+	}
+	devnull, err := os.Open(os.DevNull)
+	if err != nil {
+		logFile.Close()
+		return result{err: err}
+	}
+	cmd := exec.Command(exe, o.Args...)
+	cmd.Env = append(append([]string(nil), o.Env...), EnvSupervised+"="+strconv.Itoa(os.Getpid()))
+	cmd.Dir = o.Dir
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, logFile, logFile
+	started := time.Now()
+	err = cmd.Start()
+	logFile.Close()
+	devnull.Close()
+	if err != nil {
+		s.logf("无法启动 %s：%v", exe, err)
+		return result{err: err}
+	}
+	pid := cmd.Process.Pid
+	s.mu.Lock()
+	s.healthy = false
+	s.status.Serve, s.status.Exe = pid, exe
+	s.mu.Unlock()
+	s.logf("serve %d 已启动（%s）", pid, exe)
+
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	healthy := make(chan struct{})
+	probeCtx, stopProbe := context.WithCancel(ctx)
+	defer stopProbe()
+	go func() {
+		for {
+			hc, cancel := context.WithTimeout(probeCtx, 2*time.Second)
+			err := o.Health(hc)
+			cancel()
+			if err == nil {
+				close(healthy)
+				return
+			}
+			select {
+			case <-probeCtx.Done():
+				return
+			case <-time.After(o.HealthEvery):
+			}
+		}
+	}()
+	var deadline <-chan time.Time
+	switch m {
+	case modeFirst:
+		deadline = time.After(o.StartTimeout)
+	case modeUpgrade, modeWatch:
+		deadline = time.After(o.UpgradeGrace)
+	}
+	notify := time.NewTicker(o.NotifyEvery)
+	defer notify.Stop()
+	r := result{pid: pid}
+	finish := func(err error) result {
+		r.uptime = time.Since(started)
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			if ws, ok := exit.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				r.signal = ws.Signal().String()
+			} else {
+				c := exit.ExitCode()
+				r.code = &c
+			}
+		} else if err == nil {
+			c := 0
+			r.code = &c
+		}
+		r.tail = s.logTail(40)
+		s.mu.Lock()
+		s.healthy = false
+		s.status.Serve = 0
+		s.mu.Unlock()
+		return r
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			s.stop(cmd, done)
+			r.stopped = true
+			return r
+		case err := <-done:
+			return finish(err)
+		case <-healthy:
+			healthy, deadline = nil, nil
+			r.healthy, r.healthyAt = true, time.Now()
+			if m == modeUpgrade {
+				s.record(Event{Kind: KindUpgraded, Message: fmt.Sprintf("新版本 %s 已通过健康检查；%s 内退出 %d 次仍会回滚", exe, o.UpgradeWatch, UpgradeCrashes), Exe: exe, PID: pid})
+			}
+			s.mu.Lock()
+			s.healthy = true
+			s.mu.Unlock()
+			s.logf("serve %d 健康检查通过", pid)
+			s.flush(ctx)
+		case <-deadline:
+			s.logf("serve %d 在时限内没有通过健康检查，结束它", pid)
+			s.stop(cmd, done)
+			r = finish(nil)
+			r.code, r.timeout = nil, true
+			return r
+		case <-notify.C:
+			s.flush(ctx)
+		}
+	}
+}
+
+// logTail is the end of loomd.log (serve's last words and the
+// supervisor's own lines) for a crash record.
+func (s *supervisor) logTail(n int) string {
+	lines, err := logrotate.Tail(s.o.Log.Path(), n, s.o.LogOptions)
+	if err != nil {
+		return ""
+	}
+	return strings.Join(lines, "\n")
+}
+
+// stop ends serve: SIGTERM, SIGKILL after StopGrace. Only serve itself is
+// signalled; ptyd and the terminals run in their own sessions.
+func (s *supervisor) stop(cmd *exec.Cmd, done <-chan error) {
+	cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-done:
+	case <-time.After(s.o.StopGrace):
+		cmd.Process.Kill()
+		<-done
+	}
+}
+
+// rollback points the link back at prev when it still names the failed
+// binary (a newer upgrade or the user may have moved it since), and records
+// the failed binary's sha256 so the gateway does not install it again (IN-06).
+func (s *supervisor) rollback(failed, prev string, r result) {
+	if err := recordRolledBack(s.o.StateDir, failed, r.describe()); err != nil {
+		s.logf("记录已回滚的版本失败：%v", err)
+	}
+	msg := fmt.Sprintf("新版本 %s %s，已回滚到 %s", failed, r.describe(), prev)
+	if s.o.Link != "" {
+		if target, err := os.Readlink(s.o.Link); err != nil || target != failed {
+			msg += fmt.Sprintf("（%s 已不指向新版本，未改动）", s.o.Link)
+		} else if err := switchLink(s.o.Link, prev); err != nil {
+			msg += fmt.Sprintf("；切回 %s 失败：%v", s.o.Link, err)
+		}
+	}
+	msg += s.backupNewState()
+	if s.o.BeforeRollback != nil {
+		msg += s.o.BeforeRollback(prev)
+	}
+	s.mu.Lock()
+	s.status.Rollbacks++
+	s.mu.Unlock()
+	s.record(Event{Kind: KindRollback, Message: msg, Exe: failed, PID: r.pid, ExitCode: r.code, Signal: r.signal, Uptime: r.uptime.Seconds(), Tail: r.tail})
+}
+
+// backupNewState copies the files under o.Backup that changed since the
+// upgrade switched binaries (what the new one wrote) to
+// StateDir/rollback-backups/<time>/<root>/, before the previous binary
+// rewrites them without the fields it does not know, and keeps the newest
+// BackupKeep sets. A file that cannot be copied is named, not fatal: the
+// rollback goes on. It returns the note for the rollback message.
+func (s *supervisor) backupNewState() string {
+	if len(s.o.Backup) == 0 || s.upgradeAt.IsZero() {
+		return ""
+	}
+	base := filepath.Join(s.o.StateDir, "rollback-backups")
+	dest := filepath.Join(base, time.Now().UTC().Format("20060102T150405.000000000Z"))
+	own, _ := filepath.EvalSymlinks(s.o.StateDir)
+	skip := map[string]bool{}
+	for _, dir := range s.o.Skip {
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			skip[real] = true
+		}
+	}
+	logs := map[string]bool{} // the log is not state; the events keep its tail
+	for _, p := range logrotate.Files(s.o.Log.Path(), s.o.LogOptions) {
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			logs[real] = true
+		}
+	}
+	n := 0
+	var errs []string
+	names := make([]string, 0, len(s.o.Backup))
+	for name := range s.o.Backup {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		root, err := filepath.EvalSymlinks(s.o.Backup[name])
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err.Error())
+			}
+			continue
+		}
+		filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			switch {
+			case err != nil:
+				errs = append(errs, err.Error())
+				return nil
+			case d.IsDir() && (p == own || skip[p]):
+				return filepath.SkipDir
+			case !d.Type().IsRegular() || logs[p]:
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				errs = append(errs, err.Error())
+				return nil
+			}
+			if info.ModTime().Before(s.upgradeAt) || info.Mode().Perm()&0111 != 0 {
+				return nil
+			}
+			rel, _ := filepath.Rel(root, p)
+			if err := copyFile(p, filepath.Join(dest, name, rel)); err != nil {
+				errs = append(errs, err.Error())
+				return nil
+			}
+			n++
+			return nil
+		})
+	}
+	if entries, err := os.ReadDir(base); err == nil {
+		for _, e := range entries[:max(len(entries)-BackupKeep, 0)] {
+			os.RemoveAll(filepath.Join(base, e.Name()))
+		}
+	}
+	var note string
+	if n > 0 {
+		note = fmt.Sprintf("；新版本写过的 %d 个文件已备份到 %s", n, dest)
+	}
+	if len(errs) > 0 {
+		note += fmt.Sprintf("；%d 个文件没能备份：%s", len(errs), strings.Join(errs, "；"))
+	}
+	return note
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(dst)
+		return err
+	}
+	return out.Close()
+}
+
+func isRegularExecutable(p string) bool {
+	if p == "" || !filepath.IsAbs(p) {
+		return false
+	}
+	info, err := os.Lstat(p)
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0
+}
+
+func sameLinkTarget(link, target string) bool {
+	if filepath.Clean(link) == filepath.Clean(target) {
+		return true
+	}
+	li, lerr := os.Lstat(link)
+	ti, terr := os.Lstat(target)
+	return lerr == nil && terr == nil && os.SameFile(li, ti)
+}
+
+// switchLink points link at target by renaming a fresh symlink over it.
+func switchLink(link, target string) error {
+	if sameLinkTarget(link, target) {
+		return fmt.Errorf("refusing self-referential link %s -> %s", link, target)
+	}
+	tmp := fmt.Sprintf("%s.rollback-%d", link, os.Getpid())
+	os.Remove(tmp)
+	if err := os.Symlink(target, tmp); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, link); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// watchPTYD reports ptyd going away; it never starts or stops ptyd.
+func (s *supervisor) watchPTYD(ctx context.Context) {
+	last := 0
+	for {
+		pid, err := s.o.PTYDPing()
+		if err != nil {
+			pid = 0
+		}
+		switch {
+		case last > 0 && pid == 0:
+			s.record(Event{Kind: KindPTYDExit, Message: fmt.Sprintf("ptyd（pid %d）已退出，远程上的终端随之结束", last), PID: last})
+		case last > 0 && pid != last:
+			s.record(Event{Kind: KindPTYDExit, Message: fmt.Sprintf("ptyd（pid %d）已退出，现在运行的是新的 ptyd %d；之前的终端已结束", last, pid), PID: last})
+		}
+		last = pid
+		s.mu.Lock()
+		s.status.PTYD = pid
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(s.o.PTYDEvery):
+		}
+	}
+}
+
+// record logs, persists and queues an event.
+func (s *supervisor) record(e Event) {
+	e.Time = time.Now().UTC()
+	e.ID = fmt.Sprintf("supervise-%s-%d", e.Kind, e.Time.UnixNano())
+	s.logf("%s", e.Message) // serve's own last lines are in the log already
+	b, _ := json.Marshal(e)
+	if err := logrotate.Append(EventsFile(s.o.StateDir), append(b, '\n'), EventsLog); err != nil {
+		s.logf("记录事件失败：%v", err)
+		if e.Kind != KindLogError && logrotate.IsNoSpace(err) {
+			defer s.record(Event{Kind: KindLogError, Message: err.Error()})
+		}
+	}
+	s.mu.Lock()
+	s.status.Events = append(s.status.Events, e)
+	if n := len(s.status.Events); n > MaxEvents {
+		s.status.Events = s.status.Events[n-MaxEvents:]
+	}
+	if e.Alert() {
+		s.pending = append(s.pending, e.ID)
+	}
+	s.mu.Unlock()
+}
+
+// flush reports the status to serve and shows pending alerts on the Mac;
+// an alert stays pending until a page took it.
+func (s *supervisor) flush(ctx context.Context) {
+	s.mu.Lock()
+	if !s.healthy {
+		s.mu.Unlock()
+		return
+	}
+	st := s.snapshot()
+	var todo []Event
+	for _, id := range s.pending {
+		for _, e := range st.Events {
+			if e.ID == id {
+				todo = append(todo, e)
+			}
+		}
+	}
+	s.mu.Unlock()
+	if s.o.Report != nil {
+		rc, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if err := s.o.Report(rc, st); err != nil {
+			s.logf("向 serve 报告状态失败：%v", err)
+		}
+		cancel()
+	}
+	if s.o.Notify == nil {
+		return
+	}
+	for _, e := range todo {
+		nc, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := s.o.Notify(nc, e)
+		cancel()
+		if err != nil {
+			return // no page yet; try again on the next tick
+		}
+		s.mu.Lock()
+		s.pending = removeID(s.pending, e.ID)
+		for i := range s.status.Events {
+			if s.status.Events[i].ID == e.ID {
+				s.status.Events[i].Notified = true
+			}
+		}
+		s.mu.Unlock()
+	}
+}
+
+func removeID(ids []string, id string) []string {
+	out := ids[:0]
+	for _, v := range ids {
+		if v != id {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// snapshot copies the status; s.mu is held.
+func (s *supervisor) snapshot() Status {
+	st := s.status
+	st.Events = append([]Event(nil), s.status.Events...)
+	return st
+}
+
+func (s *supervisor) logf(format string, args ...any) {
+	fmt.Fprintf(s.o.Log, "%s supervise: %s\n", time.Now().Format(time.RFC3339), fmt.Sprintf(format, args...))
+}
+
+// RolledBack is one loomd binary the supervisor rolled back, kept in
+// rolledback.json across serve and supervisor restarts. The gateway names
+// these in its hello and refuses to install the same sha256 again, so a Mac
+// that still carries the broken build does not push it on every reconnect.
+type RolledBack struct {
+	SHA256 string    `json:"sha256"`
+	Exe    string    `json:"exe"`
+	Reason string    `json:"reason"`
+	At     time.Time `json:"at"`
+}
+
+// MaxRolledBack bounds rolledback.json; the oldest records go first.
+const MaxRolledBack = 16
+
+// RolledBackFile is the persistent list of rolled-back binaries.
+func RolledBackFile(stateDir string) string { return filepath.Join(stateDir, "rolledback.json") }
+
+// ReadRolledBack returns the recorded rolled-back binaries, oldest first; a
+// missing or unreadable file is an empty list.
+func ReadRolledBack(stateDir string) []RolledBack {
+	b, err := os.ReadFile(RolledBackFile(stateDir))
+	if err != nil {
+		return nil
+	}
+	var list []RolledBack
+	if json.Unmarshal(b, &list) != nil {
+		return nil
+	}
+	return list
+}
+
+// ClearRolledBack forgets every record (loomd rollbacks clear): the next
+// push of such a binary is installed and health-checked again.
+func ClearRolledBack(stateDir string) error {
+	if err := os.Remove(RolledBackFile(stateDir)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func recordRolledBack(stateDir, exe, reason string) error {
+	f, err := os.Open(exe)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	_, err = io.Copy(h, f)
+	f.Close()
+	if err != nil {
+		return err
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	list := []RolledBack{}
+	for _, r := range ReadRolledBack(stateDir) {
+		if r.SHA256 != sum {
+			list = append(list, r)
+		}
+	}
+	list = append(list, RolledBack{SHA256: sum, Exe: exe, Reason: reason, At: time.Now().UTC()})
+	if n := len(list); n > MaxRolledBack {
+		list = list[n-MaxRolledBack:]
+	}
+	b, err := json.Marshal(list)
+	if err != nil {
+		return err
+	}
+	tmp := RolledBackFile(stateDir) + ".tmp"
+	if err := os.WriteFile(tmp, b, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, RolledBackFile(stateDir))
+}

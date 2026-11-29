@@ -1,0 +1,9 @@
+{
+ "cli_capture": "tui_jsonl_probe.py (printf of out.jsonl, then Ctrl+O), 80x50",
+ "cols": 80,
+ "records": [
+  "{\"id\":1,\"ok\":true,\"msg\":\"first record is long enough to wrap in a narrow pane: alpha beta gamma delta epsilon zeta eta theta\"}",
+  "{\"id\":2,\"ok\":false}",
+  "{\"id\":3,\"ok\":true,\"tags\":[\"a\",\"b\"]}"
+ ]
+}

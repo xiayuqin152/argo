@@ -1,0 +1,23 @@
+.term-tabview.has-tab-headers { flex-direction: column; }
+.tab-headers { flex: none; min-width: 0; max-height: 48%; overflow: auto; border-bottom: 1px solid var(--border); }
+.debate-bar { padding: 7px 12px; background: var(--card); color: var(--foreground); font-size: var(--fs-md); }
+.debate-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.debate-progress { color: var(--foreground); }
+.debate-tokens { font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
+.debate-actions { margin-left: auto; display: flex; flex-wrap: wrap; gap: 5px; }
+.debate-hint { margin-top: 5px; color: var(--muted-foreground); overflow-wrap: anywhere; }
+.debate-disputes { margin-top: 5px; }
+.debate-disputes summary { cursor: pointer; }
+.debate-issue-list { max-height: 28vh; overflow: auto; }
+.debate-issue-list h4 { margin: 8px 0 4px; }
+.debate-issue { padding: 6px 0; border-bottom: 1px solid var(--border); }
+.debate-issue p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0; }
+.debate-issue button { margin-right: 6px; }
+.debate-fields { display: grid; gap: 10px; padding: 10px 0; }
+.debate-start > label, .debate-fields > label { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.debate-start > label:has(textarea) { display: block; }
+.debate-fields input.num { width: 140px; }
+.debate-check { justify-content: flex-start !important; }
+.debate-fields small { color: var(--muted-foreground); }
+.debate-brief { display: block; width: 100%; box-sizing: border-box; margin: 8px 0; padding: 8px; color: var(--foreground); background: var(--background); border: 1px solid var(--input); border-radius: 5px; resize: vertical; }
+.debate-error { color: var(--status-bad); white-space: pre-wrap; }

@@ -1,0 +1,1283 @@
+{
+ "_comment": "internal/redact 的共享脱敏表（D79）：BG78-02、BG108-01、BG114-01 报告里的全部样例、之前各轮的样例、next 上诊断包与页面带来的样例（source 以 next 开头）、能区分新旧规则的样例（BG403-01），以及不应被遮的正常句子（source=normal）。Go internal/redact、诊断包的 Swift DiagMasker 和页面的 web/js/redact.js 都读这份；home 目录规则另在 diag-redact.json。私钥块规则见 BG263-01（孤立 BEGIN 行不算块，未结束块只吞紧跟的密钥行）。",
+ "cases": [
+  {
+   "source": "BG114-01",
+   "name": "是 then colon",
+   "in": "密码是：hunter2pass",
+   "out": "密码是：***"
+  },
+  {
+   "source": "BG114-01",
+   "name": "为 then colon",
+   "in": "密码为：Xyz2026",
+   "out": "密码为：***"
+  },
+  {
+   "source": "BG114-01",
+   "name": "是 then backticks",
+   "in": "密码是 `Xyz@2026`",
+   "out": "密码是 `***`"
+  },
+  {
+   "source": "BG114-01",
+   "name": "space only",
+   "in": "密码 hunter2pass",
+   "out": "密码 ***"
+  },
+  {
+   "source": "BG114-01",
+   "name": "after another field",
+   "in": "账号 admin / 密码 Xyz@2026",
+   "out": "账号 admin / 密码 ***"
+  },
+  {
+   "source": "BG114-01",
+   "name": "改成",
+   "in": "密码改成 hunter2pass",
+   "out": "密码改成 ***"
+  },
+  {
+   "source": "BG114-01",
+   "name": "设为",
+   "in": "密码设为 hunter2pass",
+   "out": "密码设为 ***"
+  },
+  {
+   "source": "BG114-01",
+   "name": "就是",
+   "in": "密码就是 hunter2pass",
+   "out": "密码就是 ***"
+  },
+  {
+   "source": "BG114-01",
+   "name": "full-width parens",
+   "in": "密码（hunter2pass）",
+   "out": "密码（***）"
+  },
+  {
+   "source": "BG114-01",
+   "name": "password is",
+   "in": "the password is hunter2pass",
+   "out": "the password is ***"
+  },
+  {
+   "source": "BG114-01",
+   "name": "password is backticks",
+   "in": "password is `hunter2pass`",
+   "out": "password is `***`"
+  },
+  {
+   "source": "BG114-01",
+   "name": "token 是",
+   "in": "token 是 abcdef123456",
+   "out": "token 是 ***"
+  },
+  {
+   "source": "BG114-01",
+   "name": "value with &",
+   "in": "密码是 Abc&123xyz",
+   "out": "密码是 ***"
+  },
+  {
+   "source": "BG114-01",
+   "name": "value with ,",
+   "in": "密码是 Abc,123",
+   "out": "密码是 ***"
+  },
+  {
+   "source": "BG114-01",
+   "name": "FT79 question",
+   "in": "测试账号 admin，密码是 `Xyz@2026`，要我写进 .env 吗？",
+   "out": "测试账号 admin，密码是 `***`，要我写进 .env 吗？"
+  },
+  {
+   "source": "BG114-01",
+   "name": "words before the value",
+   "in": "the password for prod is Xyz2026",
+   "out": "the password for prod is ***"
+  },
+  {
+   "source": "BG108-01",
+   "name": "cn label full-width",
+   "in": "数据库密码：hunter2pass",
+   "out": "数据库密码：***"
+  },
+  {
+   "source": "BG108-01",
+   "name": "cn label spaced equals",
+   "in": "密码 = Abc12345",
+   "out": "密码 = ***"
+  },
+  {
+   "source": "BG108-01",
+   "name": "google api key",
+   "in": "key AIzaSyA1234567890abcdefghijklmnopqrstuv",
+   "out": "key ***"
+  },
+  {
+   "source": "BG108-01",
+   "name": "feishu tenant token",
+   "in": "tenant token t-g1044ghJKLMNOPqrstuvWXYZ0123456789ab",
+   "out": "tenant token ***"
+  },
+  {
+   "source": "BG108-01",
+   "name": "feishu user token",
+   "in": "Authorization 用 u-3RVi7rWv9C4Wn0P6Jd5Cz2l1h0bxlhI1hU00l4M020Lk 调用",
+   "out": "Authorization 用 *** 调用"
+  },
+  {
+   "source": "BG108-01",
+   "name": "npm token",
+   "in": "//registry.npmjs.org/:_authToken=npm_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 and npm_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+   "out": "//registry.npmjs.org/:_authToken=*** and ***"
+  },
+  {
+   "source": "BG108-01",
+   "name": "cn 凭证 验证码",
+   "in": "凭证：c3rt，验证码：482913，凭据=x1",
+   "out": "凭证：***，验证码：***，凭据=***"
+  },
+  {
+   "source": "BG108-01",
+   "name": "cn 是 为",
+   "in": "测试库账号 admin，密码是 Xyz@2026，令牌为 tok123。",
+   "out": "测试库账号 admin，密码是 ***，令牌为 ***。"
+  },
+  {
+   "source": "BG78-02",
+   "name": "prefixed pwd",
+   "in": "MYSQL_PWD=hunter2xyz mysql app",
+   "out": "MYSQL_PWD=*** mysql app"
+  },
+  {
+   "source": "BG78-02",
+   "name": "prefixed pass",
+   "in": "export DB_PASS=hunter2xyz",
+   "out": "export DB_PASS=***"
+  },
+  {
+   "source": "BG78-02",
+   "name": "prefixed auth",
+   "in": "REDIS_AUTH=hunter2xyz",
+   "out": "REDIS_AUTH=***"
+  },
+  {
+   "source": "BG78-02",
+   "name": "prefixed ak",
+   "in": "export X_AK=AKxyz123456",
+   "out": "export X_AK=***"
+  },
+  {
+   "source": "BG78-02",
+   "name": "full-width colon",
+   "in": "token：hunter2xyz",
+   "out": "token：***"
+  },
+  {
+   "source": "BG78-02",
+   "name": "chinese label",
+   "in": "数据库密码：hunter2，要不要用？",
+   "out": "数据库密码：***，要不要用？"
+  },
+  {
+   "source": "BG78-02",
+   "name": "redis-cli -a",
+   "in": "redis-cli -h r -a hunter2xyz ping",
+   "out": "redis-cli -h r -a *** ping"
+  },
+  {
+   "source": "BG78-02",
+   "name": "docker login -p",
+   "in": "docker login -u bob -p hunter2xyz reg",
+   "out": "docker login -u bob -p *** reg"
+  },
+  {
+   "source": "BG78-02",
+   "name": "passphrase",
+   "in": "echo 'passphrase: hunter2xyz'",
+   "out": "echo 'passphrase: ***'"
+  },
+  {
+   "source": "BG78-02",
+   "name": "chinese labels",
+   "in": "口令=abc123 令牌 ＝ t0k 密钥:k3y 秘钥：k4y 私钥：k5y",
+   "out": "口令=*** 令牌 ＝ *** 密钥:*** 秘钥：*** 私钥：***"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "bearer header",
+   "in": "curl -H 'Authorization: Bearer abc.def-123'",
+   "out": "curl -H 'Authorization: Bearer ***'"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "bare bearer",
+   "in": "用 Bearer eyAbc123xyz 重试，或者 bearer abcdefghijklmnop",
+   "out": "用 Bearer *** 重试，或者 bearer ***"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "cookie header",
+   "in": "Cookie: sessionid=1a2b; ttwid=9\n下一行",
+   "out": "Cookie: ***\n下一行"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "feishu t param",
+   "in": "打开 https://x.feishu.cn/docx/AbC?t=k9Zq&from=wiki 看",
+   "out": "打开 https://x.feishu.cn/docx/AbC?t=*** 看"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "query token",
+   "in": "GET /api?id=1&access_token=xyz#frag",
+   "out": "GET /api?id=1&access_token=***"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "query sign",
+   "in": "hook?timestamp=1&sign=QmFzZTY0",
+   "out": "hook?timestamp=1&sign=***"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "flag space",
+   "in": "env-test-cli --jwt-token eyJxx run",
+   "out": "env-test-cli --jwt-token *** run"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "flag equals",
+   "in": "tool --password=hunter2 --verbose",
+   "out": "tool --password=*** --verbose"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "quoted values with spaces",
+   "in": "sshpass -p \"a b c\" ssh h && --password 'x y' && password=\"p q\"",
+   "out": "sshpass -p \"***\" ssh h && --password '***' && password=\"***\""
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "env assignment",
+   "in": "export ARK_API_KEY=abcd1234 && go",
+   "out": "export ARK_API_KEY=*** && go"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "PGPASSWORD",
+   "in": "PGPASSWORD=hunter2 psql",
+   "out": "PGPASSWORD=*** psql"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "json field",
+   "in": "{\"app_secret\": \"s3cr3t\", \"name\": \"ok\"}",
+   "out": "{\"app_secret\": \"***\", \"name\": \"ok\"}"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "camel case",
+   "in": "githubToken: ghx123",
+   "out": "githubToken: ***"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "aws ak",
+   "in": "key AKIAIOSFODNN7EXAMPLE used",
+   "out": "key *** used"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "aws ak bare",
+   "in": "id AKIAIOSFODNN7EXAMPLE in the log",
+   "out": "id *** in the log"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "volc ak",
+   "in": "AKLTYWJjZGVmZ2hpamtsbW5v",
+   "out": "***"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "sk shape",
+   "in": "模型 key 是 sk-ant-api03-AbCdEfGhIjKlMnOp。",
+   "out": "模型 key 是 ***。"
+  },
+  {
+   "source": "work_summary (next)",
+   "name": "sk- key without mixed case",
+   "in": "> key sk-abcdefghijklmnopqrstu",
+   "out": "> key ***"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "github pat",
+   "in": "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz012345 leaked",
+   "out": "*** leaked"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "jwt shape",
+   "in": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIx.SflKxwRJSM 过期",
+   "out": "*** 过期"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "lark hook",
+   "in": "https://open.feishu.cn/open-apis/bot/v2/hook/2c0f1e5a-1d2e-4f00-9abc-0123456789ab",
+   "out": "https://open.feishu.cn/open-apis/bot/v2/hook/***"
+  },
+  {
+   "source": "BG263-01",
+   "name": "lone BEGIN keeps the lines after it",
+   "in": "x.go:28: -----BEGIN RSA PRIVATE KEY-----\nPASS\nok",
+   "out": "x.go:28: -----BEGIN PRIVATE KEY----- ***\nPASS\nok"
+  },
+  {
+   "source": "BG263-01",
+   "name": "unended block hides only its base64 lines",
+   "in": "-----BEGIN RSA PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\nMzEmHjm4gKlbBkO6Zo1qyRrTvNlpAzwEoq8WrPiTXqHkWxW9Sg2sEMWbGfZRtCnD\n$ make test\nPASS",
+   "out": "-----BEGIN PRIVATE KEY----- ***\n$ make test\nPASS"
+  },
+  {
+   "source": "BG263-01",
+   "name": "unended block cut inside a line",
+   "in": "-----BEGIN RSA PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\nMIIEvQIBADANBgkq",
+   "out": "-----BEGIN PRIVATE KEY----- ***"
+  },
+  {
+   "source": "BG263-01",
+   "name": "encrypted key headers and blank line",
+   "in": "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123ABCD\n\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\nPASS",
+   "out": "-----BEGIN PRIVATE KEY----- ***\nPASS"
+  },
+  {
+   "source": "BG263-01",
+   "name": "CRLF lines",
+   "in": "-----BEGIN RSA PRIVATE KEY-----\r\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\r\nPASS",
+   "out": "-----BEGIN PRIVATE KEY----- ***\r\nPASS"
+  },
+  {
+   "source": "BG263-01",
+   "name": "escaped newlines in JSON",
+   "in": "{\"pem\": \"-----BEGIN RSA PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\\nMzEmHjm4gKlbBkO6Zo1qyRrTvNlpAzwEoq8WrPiTXqHkWxW9Sg2sEMWbGfZRtCnD",
+   "out": "{\"pem\": \"-----BEGIN PRIVATE KEY----- ***"
+  },
+  {
+   "source": "BG263-01",
+   "name": "ended block between multibyte lines",
+   "in": "密钥：\n-----BEGIN RSA PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\nAB==\n-----END RSA PRIVATE KEY-----\n完成",
+   "out": "密钥：\n-----BEGIN PRIVATE KEY----- ***\n完成"
+  },
+  {
+   "source": "BG263-01",
+   "name": "multibyte line after a lone BEGIN",
+   "in": "-----BEGIN RSA PRIVATE KEY-----\n中文说明 PASS",
+   "out": "-----BEGIN PRIVATE KEY----- ***\n中文说明 PASS"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "pem",
+   "in": "a\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\nb",
+   "out": "a\n-----BEGIN PRIVATE KEY----- ***\nb"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "unterminated pem",
+   "in": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq",
+   "out": "-----BEGIN PRIVATE KEY----- ***"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "url password",
+   "in": "proxy http://alice:S3cretPw@192.0.2.1:3128 failed",
+   "out": "proxy http://alice:***@192.0.2.1:3128 failed"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "git url password",
+   "in": "git clone https://bob:hunter2pass@git.example.com/r.git",
+   "out": "git clone https://bob:***@git.example.com/r.git"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "proxy env url",
+   "in": "HTTPS_PROXY=http://u:pw123456@p:8080",
+   "out": "HTTPS_PROXY=http://u:***@p:8080"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "url password with slash",
+   "in": "https://bob:pa/ss@github.com/x.git",
+   "out": "https://bob:***@github.com/x.git"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "url password with @",
+   "in": "http://bob:p@ss@proxy:8080",
+   "out": "http://bob:***@proxy:8080"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "url password with @ later",
+   "in": "see https://u:p4ss@h/x?y=@z",
+   "out": "see https://u:***@h/x?y=@z"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "url then chinese",
+   "in": "代理 http://alice:S3cretPw@192.0.2.1:3128，连不上",
+   "out": "代理 http://alice:***@192.0.2.1:3128，连不上"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "curl -u",
+   "in": "curl -u admin:Passw0rd123 https://x",
+   "out": "curl -u admin:*** https://x"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "curl -u quoted",
+   "in": "curl -u 'admin:S3cret' https://x && curl --user \"admin:S3cret\" https://x",
+   "out": "curl -u 'admin:***' https://x && curl --user \"admin:***\" https://x"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "curl -u glued",
+   "in": "curl -uadmin:S3cret",
+   "out": "curl -uadmin:***"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "mysql -p",
+   "in": "mysql -uroot -pPassw0rd123 && mysql -uroot -p'S3cret' app && mysql -p\"S3cret\"",
+   "out": "mysql -uroot -p*** && mysql -uroot -p'***' app && mysql -p\"***\""
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "sshpass -p",
+   "in": "sshpass -p 'S3cret' ssh host",
+   "out": "sshpass -p '***' ssh host"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "docker login quoted",
+   "in": "docker login -p'hunter2' reg",
+   "out": "docker login -p'***' reg"
+  },
+  {
+   "source": "FT14-01/BG58-02/BG69-01",
+   "name": "numeric password",
+   "in": "密码：123456 与 password=123456",
+   "out": "密码：*** 与 password=***"
+  },
+  {
+   "source": "normal",
+   "name": "commit hashes",
+   "in": "提交 613e9e5d 和 4920226e94b1c0e1f2a3b4c5d6e7f8091a2b3c4d 已合入",
+   "out": "提交 613e9e5d 和 4920226e94b1c0e1f2a3b4c5d6e7f8091a2b3c4d 已合入"
+  },
+  {
+   "source": "normal",
+   "name": "uuids",
+   "in": "run 6f1c2b7a-1d2e-4f00-9abc-0123456789ab 已结束，RUN 6F1C2B7A-1D2E-4F00-9ABC-0123456789AB",
+   "out": "run 6f1c2b7a-1d2e-4f00-9abc-0123456789ab 已结束，RUN 6F1C2B7A-1D2E-4F00-9ABC-0123456789AB"
+  },
+  {
+   "source": "normal",
+   "name": "paths",
+   "in": "改了 internal/server/notify_level_test.go、mac/Tests/LoomKitTests/Fixtures/redact.json 和 src/components/LoginPageV2Container/index.tsx",
+   "out": "改了 internal/server/notify_level_test.go、mac/Tests/LoomKitTests/Fixtures/redact.json 和 src/components/LoginPageV2Container/index.tsx"
+  },
+  {
+   "source": "normal",
+   "name": "chinese sentence",
+   "in": "请输入密码后继续，令牌已过期，请重新登录；密码是否正确？令牌为空",
+   "out": "请输入密码后继续，令牌已过期，请重新登录；密码是否正确？令牌为空"
+  },
+  {
+   "source": "normal",
+   "name": "test output",
+   "in": "--- PASS: TestAgentNotifyWriteFailureKeepsOldLevel (0.14s) pass: 3 bypass=1",
+   "out": "--- PASS: TestAgentNotifyWriteFailureKeepsOldLevel (0.14s) pass: 3 bypass=1"
+  },
+  {
+   "source": "normal",
+   "name": "token counts",
+   "in": "Token：12,345（输入 8,000 · 输出 4,000）· 请求 12 次 · max_tokens=4096 · tokens=3 · token: 300",
+   "out": "Token：12,345（输入 8,000 · 输出 4,000）· 请求 12 次 · max_tokens=4096 · tokens=3 · token: 300"
+  },
+  {
+   "source": "normal",
+   "name": "english sentence",
+   "in": "press any key to continue, sign in with Google, design: ok · task: 2",
+   "out": "press any key to continue, sign in with Google, design: ok · task: 2"
+  },
+  {
+   "source": "normal",
+   "name": "ids and times",
+   "in": "time 2026-11-05T16:24:09.628207209Z run 20261106-002415-8dde7156 task t1105-182426-f3c87e78",
+   "out": "time 2026-11-05T16:24:09.628207209Z run 20261106-002415-8dde7156 task t1105-182426-f3c87e78"
+  },
+  {
+   "source": "normal",
+   "name": "cli flags",
+   "in": "echo x | docker login --password-stdin reg && git push -u origin feat/x && claude -p \"修一下\" && ssh -p2222 h && mysql -P 3306 -p",
+   "out": "echo x | docker login --password-stdin reg && git push -u origin feat/x && claude -p \"修一下\" && ssh -p2222 h && mysql -P 3306 -p"
+  },
+  {
+   "source": "normal",
+   "name": "urls",
+   "in": "修复 xx 客户 yy 广告位竞价异常，http://localhost:5173/@vite/client 和 https://user@host/x 都正常，https://example.com/files/Q_1a/report2026.pdf 也正常",
+   "out": "修复 xx 客户 yy 广告位竞价异常，http://localhost:5173/@vite/client 和 https://user@host/x 都正常，https://example.com/files/Q_1a/report2026.pdf 也正常"
+  },
+  {
+   "source": "normal",
+   "name": "prompt line",
+   "in": "Enter passphrase: \nnext line",
+   "out": "Enter passphrase: \nnext line"
+  },
+  {
+   "source": "normal",
+   "name": "kebab names",
+   "in": "t-shirt and t-some-long-component-name-for-the-sidebar and u-boot",
+   "out": "t-shirt and t-some-long-component-name-for-the-sidebar and u-boot"
+  },
+  {
+   "source": "normal",
+   "name": "identifiers",
+   "in": "TestSessionResumeAndForkKeepNotifyLevel in AgentNotificationsTests.swift, set t=3",
+   "out": "TestSessionResumeAndForkKeepNotifyLevel in AgentNotificationsTests.swift, set t=3"
+  },
+  {
+   "source": "normal",
+   "name": "mysql then claude",
+   "in": "mysql -h db app && ssh -p2222 h && claude -p \"fix it\" | redis-cli -h r -a",
+   "out": "mysql -h db app && ssh -p2222 h && claude -p \"fix it\" | redis-cli -h r -a"
+  },
+  {
+   "source": "BG127-01",
+   "name": "note in parens",
+   "in": "password (prod): hunter2",
+   "out": "password (prod): ***"
+  },
+  {
+   "source": "BG127-01",
+   "name": "note in full-width parens",
+   "in": "数据库密码（生产）：Abc12345",
+   "out": "数据库密码（生产）：***"
+  },
+  {
+   "source": "BG127-01",
+   "name": "word before the value",
+   "in": "the password of db01-prod is hunter2",
+   "out": "the password of *** is ***"
+  },
+  {
+   "source": "BG127-02",
+   "name": "=> connector",
+   "in": ":password => \"hunterpass\" and 'db_pass' => 'S3cret!'",
+   "out": ":password => \"***\" and 'db_pass' => '***'"
+  },
+  {
+   "source": "BG127-02",
+   "name": "-> connector",
+   "in": "token -> abcdefxyz and secret → qwertyuiop",
+   "out": "token -> *** and secret → ***"
+  },
+  {
+   "source": "BG127-03",
+   "name": "camel short keys",
+   "in": "\"appKey\": \"k8s9d0f1g2\", secretKey=hunter22, dbPwd: Abc12345",
+   "out": "\"appKey\": \"***\", secretKey=***, dbPwd: ***"
+  },
+  {
+   "source": "BG127-03",
+   "name": "camel and snake",
+   "in": "userPass=hunter2 accessKey=AKxyz12 redisAuth: s3cret x_token=abc",
+   "out": "userPass=*** accessKey=*** redisAuth: *** x_token=***"
+  },
+  {
+   "source": "BG127-04",
+   "name": "aws secret with slashes",
+   "in": "Secret: \nwJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+   "out": "Secret: \n***"
+  },
+  {
+   "source": "BG127-04",
+   "name": "slack hook token",
+   "in": "https://hooks.slack.com/services/T00000000/B00000000/AbCdEfGh1jKlMnOpQrSt",
+   "out": "https://hooks.slack.com/services/T00000000/B00000000/***"
+  },
+  {
+   "source": "BG127-05",
+   "name": "feishu hex token",
+   "in": "用 t-caecc734c2e3328a62489fe0648c4b98779515d3 调一下接口",
+   "out": "用 *** 调一下接口"
+  },
+  {
+   "source": "BG127-06",
+   "name": "numeric one-time token",
+   "in": "Your verification token is 482913, 2FA token: 731905",
+   "out": "Your verification token is ***, 2FA token: ***"
+  },
+  {
+   "source": "FT104-01",
+   "name": "otp github device",
+   "in": "打开 github.com/login/device，输入一次性验证码 ABCD-1234",
+   "out": "打开 github.com/login/device，输入一次性验证码 ***"
+  },
+  {
+   "source": "FT104-01",
+   "name": "otp one-time code",
+   "in": "! First copy your one-time code: WDJB-MJHT",
+   "out": "! First copy your one-time code: ***"
+  },
+  {
+   "source": "FT104-01",
+   "name": "otp user code",
+   "in": "Your user code is 8F3K-Q2ZP.",
+   "out": "Your user code is ***."
+  },
+  {
+   "source": "FT104-01",
+   "name": "otp device code query",
+   "in": "device code=ab12cd34&x=1",
+   "out": "device code=***"
+  },
+  {
+   "source": "FT104-01",
+   "name": "otp quoted",
+   "in": "Verification Code：「482915」",
+   "out": "Verification Code：「***」"
+  },
+  {
+   "source": "FT104-01",
+   "name": "otp 验证码为",
+   "in": "验证码为 7731，五分钟内有效",
+   "out": "验证码为 ***，五分钟内有效"
+  },
+  {
+   "source": "FT104-01",
+   "name": "otp glued",
+   "in": "验证码ABCDEF-12",
+   "out": "验证码***"
+  },
+  {
+   "source": "FT104-01",
+   "name": "otp after another code",
+   "in": "enter code: device code AB12-CD34-EF56 now",
+   "out": "enter code: device code *** now"
+  },
+  {
+   "source": "FT104-01",
+   "name": "otp underscore",
+   "in": "device code ab12_cd34",
+   "out": "device code ***"
+  },
+  {
+   "source": "FT104-01",
+   "name": "otp long",
+   "in": "user code ABCDEFGH-123456 too long",
+   "out": "user code *** too long"
+  },
+  {
+   "source": "FT104-01",
+   "name": "otp groups",
+   "in": "user code a1-b2-c3-d4",
+   "out": "user code ***"
+  },
+  {
+   "source": "normal",
+   "name": "otp words stay",
+   "in": "the verification code expired; device code flow is enabled; 验证码已发送到手机; one-time code 12",
+   "out": "the verification code expired; device code flow is enabled; 验证码已发送到手机; one-time code 12"
+  },
+  {
+   "source": "normal",
+   "name": "code identifiers",
+   "in": "useToken(cfg) and isAuthenticated() and getAuth() and func secretKeyFromEnv() in src/v2/utils/apiKeyHelper.ts",
+   "out": "useToken(cfg) and isAuthenticated() and getAuth() and func secretKeyFromEnv() in src/v2/utils/apiKeyHelper.ts"
+  },
+  {
+   "source": "normal",
+   "name": "repo paths",
+   "in": "see code.example.org/Ad/style_demand/merge_requests/123, https://github.com/coder/websocket/blob/v1.8.12/README.md and docs/AgentNotifications2Tests.md",
+   "out": "see code.example.org/Ad/style_demand/merge_requests/123, https://github.com/coder/websocket/blob/v1.8.12/README.md and docs/AgentNotifications2Tests.md"
+  },
+  {
+   "source": "normal",
+   "name": "token count context",
+   "in": "已提交 sk 相关改动，token 用量：409600，输入 token：5120，token: 300",
+   "out": "已提交 sk 相关改动，token 用量：409600，输入 token：5120，token: 300"
+  },
+  {
+   "source": "BG127-02",
+   "name": "angle brackets",
+   "in": "password: <S3cretPw>",
+   "out": "password: <***>"
+  },
+  {
+   "source": "BG114-01",
+   "name": "backticks with a space",
+   "in": "password is `hunter 2pass`",
+   "out": "password is `***`"
+  },
+  {
+   "source": "FT104-01",
+   "name": "otp word expired",
+   "in": "the verification code expired",
+   "out": "the verification code expired"
+  },
+  {
+   "source": "FT104-01",
+   "name": "otp word flow",
+   "in": "device code flow is enabled",
+   "out": "device code flow is enabled"
+  },
+  {
+   "source": "FT104-01",
+   "name": "otp 已发送",
+   "in": "验证码已发送到手机",
+   "out": "验证码已发送到手机"
+  },
+  {
+   "source": "FT104-01",
+   "name": "otp too short",
+   "in": "one-time code 12",
+   "out": "one-time code 12"
+  },
+  {
+   "source": "BG216",
+   "name": "otp space only short",
+   "in": "验证码 4821 请勿泄露",
+   "out": "验证码 *** 请勿泄露"
+  },
+  {
+   "source": "BG216",
+   "name": "otp bare digits",
+   "in": "verification code 4821.",
+   "out": "verification code ***."
+  },
+  {
+   "source": "BG216",
+   "name": "otp bare letters",
+   "in": "one-time code WDJB-MJHT ok",
+   "out": "one-time code *** ok"
+  },
+  {
+   "source": "trust_notice",
+   "name": "name before a masked value",
+   "in": "ANTHROPIC_AUTH_TOKEN=sk-ant-abcdefghijklmnopqrstuvwx",
+   "out": "ANTHROPIC_AUTH_TOKEN=***"
+  },
+  {
+   "source": "normal",
+   "name": "long name then =",
+   "in": "见 CLAUDE_CODE_USE_BEDROCK_FLAG= 空值",
+   "out": "见 CLAUDE_CODE_USE_BEDROCK_FLAG= 空值"
+  },
+  {
+   "source": "D79",
+   "name": "padded base64 without digits",
+   "in": "value AbCdEfGhIjKlMnOpQrStUv== end",
+   "out": "value *** end"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "bare bearer",
+   "in": "用 Bearer eyAbc123xyz 重试",
+   "out": "用 Bearer *** 重试"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "aws ak",
+   "in": "key AKIAIOSFODNN7EXAMPLE used",
+   "out": "key *** used"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "github pat",
+   "in": "ghp_abcdefghijklmnopqrstuvwxyz0123",
+   "out": "***"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "lark hook",
+   "in": "https://open.feishu.cn/open-apis/bot/v2/hook/0f1e-2d3c",
+   "out": "https://open.feishu.cn/open-apis/bot/v2/hook/***"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "mysql -p",
+   "in": "mysql -uroot -pPassw0rd123",
+   "out": "mysql -uroot -p***"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "curl --user=",
+   "in": "curl --user=admin:Passw0rd123 https://x",
+   "out": "curl --user=admin:*** https://x"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "mysqldump -p",
+   "in": "mysqldump -h db -P 3306 -pS3cret mydb",
+   "out": "mysqldump -h db -P 3306 -p*** mydb"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "mysql -P port",
+   "in": "mysql -P3306 -uroot -pS3cret",
+   "out": "mysql -P3306 -uroot -p***"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "sshpass -p",
+   "in": "sshpass -p hunter2 ssh host",
+   "out": "sshpass -p *** ssh host"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "plain",
+   "in": "Token：12,345 · tokens=3 · design: ok · task: 2 · 修复 xx 客户 yy 广告位",
+   "out": "Token：12,345 · tokens=3 · design: ok · task: 2 · 修复 xx 客户 yy 广告位"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "plain t",
+   "in": "set t=3 then",
+   "out": "set t=3 then"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "url without password",
+   "in": "ssh://git@code.example.com:22/r.git and https://user@host/x",
+   "out": "ssh://git@code.example.com:22/r.git and https://user@host/x"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "url with port",
+   "in": "http://[::1]:8080/api and http://h:3128/",
+   "out": "http://[::1]:8080/api and http://h:3128/"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "prompt flag",
+   "in": "claude -p \"修一下登录\" && mysql -P 3306 -p",
+   "out": "claude -p \"修一下登录\" && mysql -P 3306 -p"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "upstream push",
+   "in": "git push -u origin feat/x",
+   "out": "git push -u origin feat/x"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "port -p",
+   "in": "ssh -p2222 host && docker run -p8080:80 img",
+   "out": "ssh -p2222 host && docker run -p8080:80 img"
+  },
+  {
+   "source": "next (FT27-01/FT134-03)",
+   "name": "U+3000 is not a space",
+   "in": "token=abc　def 下一个",
+   "out": "token=*** 下一个"
+  },
+  {
+   "source": "next BG216-01",
+   "name": "otp 验证码是：",
+   "in": "您的验证码是：482915，请勿泄露",
+   "out": "您的验证码是：***，请勿泄露"
+  },
+  {
+   "source": "next BG216-01",
+   "name": "otp 验证码为: ",
+   "in": "验证码为: 7731",
+   "out": "验证码为: ***"
+  },
+  {
+   "source": "next BG216-01",
+   "name": "otp code is:",
+   "in": "Your one-time code is: WDJB-MJHT",
+   "out": "Your one-time code is: ***"
+  },
+  {
+   "source": "next BG216-01",
+   "name": "otp 是否 stays",
+   "in": "请确认验证码是否正确",
+   "out": "请确认验证码是否正确"
+  },
+  {
+   "source": "next BG216-01",
+   "name": "otp is: word stays",
+   "in": "the verification code is: expired",
+   "out": "the verification code is: expired"
+  },
+  {
+   "source": "normal",
+   "name": "path with an upper-case uuid",
+   "in": "open /tmp/7F3A9C2E-1B2C-4D5E-8F90-ABCDEF012345/u/a failed",
+   "out": "open /tmp/7F3A9C2E-1B2C-4D5E-8F90-ABCDEF012345/u/a failed"
+  },
+  {
+   "source": "normal",
+   "name": "path with a lower-case uuid",
+   "in": "cd /srv/data/home/u/.cache/7f3a9c2e-1b2c-4d5e-8f90-abcdef012345/Build/v2",
+   "out": "cd /srv/data/home/u/.cache/7f3a9c2e-1b2c-4d5e-8f90-abcdef012345/Build/v2"
+  },
+  {
+   "source": "port parity",
+   "name": "secretLike counts UTF-8 bytes like Go's len",
+   "in": "口令 第2版",
+   "out": "口令 ***"
+  },
+  {
+   "source": "end_reason_ux-merge",
+   "name": "padded base64 without digits",
+   "in": "basic QWxhZGRpbjpvcGVuIHNlc2FtZQ== ok",
+   "out": "basic *** ok"
+  },
+  {
+   "source": "end_reason_ux-merge",
+   "name": "sk- key without digits",
+   "in": "# 摘要\n> key sk-abcdefghijklmnopqrstu",
+   "out": "# 摘要\n> key ***"
+  },
+  {
+   "source": "end_reason_ux-merge",
+   "name": "slack token without digits",
+   "in": "用 xoxb-abcdefghijkl-mnop 发消息",
+   "out": "用 *** 发消息"
+  },
+  {
+   "source": "end_reason_ux-merge",
+   "name": "normal: task- and risk- words",
+   "in": "see task-abcdefghijklmnopqrstu and risk-free-abcdefghijklmnop",
+   "out": "see task-abcdefghijklmnopqrstu and risk-free-abcdefghijklmnop"
+  },
+  {
+   "source": "end_reason_ux-merge",
+   "name": "github and gitlab tokens without digits",
+   "in": "t ghp_abcdefghijklmnopqrstuvwxyz and glpat-abcdefghijklmnopqrstu",
+   "out": "t *** and ***"
+  },
+  {
+   "source": "end_reason_ux-merge",
+   "name": "cloudvendor AKLT key without digits",
+   "in": "ak AKLTabcdefghijklmnopqr ok",
+   "out": "ak *** ok"
+  },
+  {
+   "source": "end_reason_ux-merge",
+   "name": "normal: path with an upper-case UUID",
+   "in": "open /Users/dev/Library/Containers/3F2504E0-4F89-11D3-9A0C-0305E82C3301/Data/x failed",
+   "out": "open /Users/dev/Library/Containers/3F2504E0-4F89-11D3-9A0C-0305E82C3301/Data/x failed"
+  },
+  {
+   "source": "end_reason_ux-merge",
+   "name": "secret-like counts UTF-8 bytes (Go len)",
+   "in": "密码 新a1b2",
+   "out": "密码 ***"
+  },
+  {
+   "source": "end_reason_ux-merge",
+   "name": "normal: U+3000 before -u is not a space",
+   "in": "用户　-u admin:Secret1x",
+   "out": "用户　-u admin:Secret1x"
+  },
+  {
+   "source": "BG403-01",
+   "name": "base64url padded with -",
+   "in": "see Abcdefgh-Ijklmnop-Qrstuvwx= now",
+   "out": "see *** now"
+  },
+  {
+   "source": "BG403-01",
+   "name": "base64url padded with _",
+   "in": "tok AbCdEfGhIjKlMnOp_QrStUv== end",
+   "out": "tok *** end"
+  },
+  {
+   "source": "BG403-01",
+   "name": "normal: env name then empty value",
+   "in": "export MY_LONG_SETTING_NAME= x",
+   "out": "export MY_LONG_SETTING_NAME= x"
+  },
+  {
+   "source": "BG403-01",
+   "name": "bare JWT without digits",
+   "in": "eyJabcdefgh.abcdefghij.abcdefghij",
+   "out": "***"
+  },
+  {
+   "source": "BG403-01",
+   "name": "normal: path with a long non-random segment",
+   "in": "x /tmp2/ABCD-EFGH-IJKL-MNOP-QRST/u/a1 ok",
+   "out": "x /tmp2/ABCD-EFGH-IJKL-MNOP-QRST/u/a1 ok"
+  },
+  {
+   "source": "BG416-01",
+   "name": "curl -u stops at full-width comma",
+   "in": "用 curl -u admin:hunter2，然后重启服务",
+   "out": "用 curl -u admin:***，然后重启服务"
+  },
+  {
+   "source": "BG416-01",
+   "name": "curl --user stops at full-width full stop",
+   "in": "先跑 curl --user admin:hunter2。再看日志",
+   "out": "先跑 curl --user admin:***。再看日志"
+  },
+  {
+   "source": "BG416-01",
+   "name": "curl -u stops at the Chinese right after it",
+   "in": "curl -u admin:hunter2然后重启",
+   "out": "curl -u admin:***然后重启"
+  },
+  {
+   "source": "BG416-01",
+   "name": "curl -u stops at a 4-byte Han char (UTF-16 surrogate pair)",
+   "in": "curl -u admin:hunter2𠮷后文",
+   "out": "curl -u admin:***𠮷后文"
+  },
+  {
+   "source": "BG416-01",
+   "name": "curl -u cut right after a 4-byte emoji in the password",
+   "in": "curl -u admin:hunter🔑，然后",
+   "out": "curl -u admin:***，然后"
+  },
+  {
+   "source": "BG416-01",
+   "name": "curl -u keeps a Chinese name",
+   "in": "curl -u 张三:hunter2 https://x",
+   "out": "curl -u 张三:*** https://x"
+  },
+  {
+   "source": "BG416-01",
+   "name": "mysql -p stops at full-width comma",
+   "in": "mysql -uroot -phunter2，然后建表",
+   "out": "mysql -uroot -p***，然后建表"
+  },
+  {
+   "source": "BG416-01",
+   "name": "normal: mysql -p followed by Chinese only",
+   "in": "mysql -p，然后输入密码",
+   "out": "mysql -p，然后输入密码"
+  },
+  {
+   "source": "BG416-01",
+   "name": "curl -u keeps the closing curly quote",
+   "in": "运行“curl -u admin:hunter2”即可",
+   "out": "运行“curl -u admin:***”即可"
+  },
+  {
+   "source": "BG416-01",
+   "name": "mysql -p keeps the closing curly quote",
+   "in": "运行 ‘mysql -phunter2’ 即可",
+   "out": "运行 ‘mysql -p***’ 即可"
+  },
+  {
+   "source": "BG427-01",
+   "name": "base32 value after NAME=",
+   "in": "FOO=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+   "out": "FOO=***"
+  },
+  {
+   "source": "BG427-01",
+   "name": "export base32 seed keeps the name",
+   "in": "export MFA_SEED=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP && run",
+   "out": "export MFA_SEED=*** && run"
+  },
+  {
+   "source": "BG427-01",
+   "name": "mixed value after export keeps the name",
+   "in": "export X=aB3dE6gH9jK2mN5pQ8rS1tU4",
+   "out": "export X=***"
+  },
+  {
+   "source": "BG427-01",
+   "name": "base32 seed after a --flag=",
+   "in": "totp-cli --mfa-seed=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+   "out": "totp-cli --mfa-seed=***"
+  },
+  {
+   "source": "BG427-01",
+   "name": "short random value is judged with its name",
+   "in": "SESSION_ID_FOR_X=Ab3dEf6hIj9kLm",
+   "out": "***"
+  },
+  {
+   "source": "BG427-01",
+   "name": "normal: lower-case value after an upper-case name with digits",
+   "in": "S3_BUCKET_PREFIX=analyticslogsdailyexport",
+   "out": "S3_BUCKET_PREFIX=analyticslogsdailyexport"
+  },
+  {
+   "source": "BG433-01",
+   "name": "redis URL with empty user name",
+   "in": "REDIS_URL=redis://:S3cretPass@redis:6379/0",
+   "out": "REDIS_URL=redis://:***@redis:6379/0"
+  },
+  {
+   "source": "BG433-01",
+   "name": "amqp URL with empty user name",
+   "in": "连 amqp://:pw123456@mq/ 失败",
+   "out": "连 amqp://:***@mq/ 失败"
+  },
+  {
+   "source": "BG433-01",
+   "name": "normal: empty user and password",
+   "in": "redis://:@redis:6379",
+   "out": "redis://:@redis:6379"
+  },
+  {
+   "source": "BG434-01",
+   "name": "curl -H Authorization keeps the quote and the URL",
+   "in": "curl -H \"Authorization: Bearer abc.def-123\" https://x/y",
+   "out": "curl -H \"Authorization: Bearer ***\" https://x/y"
+  },
+  {
+   "source": "BG434-01",
+   "name": "wget --header= Basic",
+   "in": "wget --header='Authorization: Basic QWxhZGRpbjpvcGVu' https://x/f",
+   "out": "wget --header='Authorization: Basic ***' https://x/f"
+  },
+  {
+   "source": "BG434-01",
+   "name": "Proxy-Authorization then more flags",
+   "in": "curl -H 'Proxy-Authorization: Bearer abcdef123456' -x http://p:8080 https://x",
+   "out": "curl -H 'Proxy-Authorization: Bearer ***' -x http://p:8080 https://x"
+  },
+  {
+   "source": "BG434-01",
+   "name": "unquoted header: one token after the scheme",
+   "in": "Authorization: Bearer abc.def-123 然后重试",
+   "out": "Authorization: Bearer *** 然后重试"
+  },
+  {
+   "source": "BG434-01",
+   "name": "header token stops at a full-width comma",
+   "in": "Authorization: Bearer abc.def-123，然后重试",
+   "out": "Authorization: Bearer ***，然后重试"
+  },
+  {
+   "source": "BG434-01",
+   "name": "header token stops at the Chinese right after it",
+   "in": "Authorization: Basic QWxhZGRpbjpvcGVu然后重试",
+   "out": "Authorization: Basic ***然后重试"
+  },
+  {
+   "source": "BG434-01",
+   "name": "parameter list after the scheme is masked whole",
+   "in": "Authorization: Digest username=\"u\", response=\"6629fae49393a05397450978507c4ef1\"",
+   "out": "Authorization: Digest ***"
+  },
+  {
+   "source": "BG434-01",
+   "name": "unknown scheme: the header value up to its quote",
+   "in": "curl -H \"Authorization: Custom k=v1 sig9\" https://x",
+   "out": "curl -H \"Authorization: ***\" https://x"
+  },
+  {
+   "source": "BG434-01",
+   "name": "quoted Cookie header keeps the URL",
+   "in": "curl -H \"Cookie: sid=1a2b; t=9\" https://x",
+   "out": "curl -H \"Cookie: ***\" https://x"
+  },
+  {
+   "source": "BG434-01",
+   "name": "JSON Authorization value keeps the next field",
+   "in": "{\"Authorization\": \"Bearer abc.def-123\", \"x\": 1}",
+   "out": "{\"Authorization\": \"Bearer ***\", \"x\": 1}"
+  },
+  {
+   "source": "BG446-01",
+   "name": "mysql -p password starting with Chinese",
+   "in": "mysql -uroot -p密码1234 db",
+   "out": "mysql -uroot -p*** db"
+  },
+  {
+   "source": "BG446-01",
+   "name": "sshpass -p password starting with Chinese",
+   "in": "sshpass -p 中文密码abc",
+   "out": "sshpass -p ***"
+  },
+  {
+   "source": "BG446-01",
+   "name": "redis-cli -a password starting with Chinese",
+   "in": "redis-cli -a 你好123",
+   "out": "redis-cli -a ***"
+  },
+  {
+   "source": "BG446-01",
+   "name": "curl -u password all Chinese",
+   "in": "curl -u admin:密码是这个",
+   "out": "curl -u admin:***"
+  },
+  {
+   "source": "BG446-01",
+   "name": "curl -u Chinese name and password",
+   "in": "curl -u 张三:李四2024",
+   "out": "curl -u 张三:***"
+  },
+  {
+   "source": "BG446-01",
+   "name": "Chinese-first password still ends at a stop",
+   "in": "curl -u admin:密码1234，然后重启",
+   "out": "curl -u admin:***，然后重启"
+  },
+  {
+   "source": "BG446-01",
+   "name": "normal: empty password stays",
+   "in": "curl -u admin: https://x",
+   "out": "curl -u admin: https://x"
+  },
+  {
+   "source": "BG446-01",
+   "name": "normal: password empty before a stop stays",
+   "in": "用 curl -u admin:，然后输入",
+   "out": "用 curl -u admin:，然后输入"
+  },
+  {
+   "source": "BG440-01",
+   "name": "pass= config key",
+   "in": "pass=hunter2",
+   "out": "pass=***"
+  },
+  {
+   "source": "BG440-01",
+   "name": "PASS: config key",
+   "in": "PASS: hunter2",
+   "out": "PASS: ***"
+  },
+  {
+   "source": "BG440-01",
+   "name": "sk = with spaces",
+   "in": "sk = abc123",
+   "out": "sk = ***"
+  },
+  {
+   "source": "BG440-01",
+   "name": "ak= config key",
+   "in": "ak=hunter2",
+   "out": "ak=***"
+  },
+  {
+   "source": "BG440-01",
+   "name": "normal: pass as a verb",
+   "in": "pass the test",
+   "out": "pass the test"
+  },
+  {
+   "source": "BG440-01",
+   "name": "normal: sk inside a word before =",
+   "in": "mask=abc123x task: run2fast",
+   "out": "mask=abc123x task: run2fast"
+  }
+ ]
+}

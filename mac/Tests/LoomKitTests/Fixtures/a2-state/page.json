@@ -1,0 +1,175 @@
+{
+  "source": "A2 0cba2406 web/js",
+  "hostID": "6f1c2b3a-1d2e-4f50-8a9b-0c1d2e3f4a5b",
+  "localStorage": {
+    "loom.agent.recent": "[\"Codex\",\"Claude\"]",
+    "loom.closed.ws-alpha": "[{\"kind\":\"agent\",\"context\":\"task:alpha/fix-login\",\"cwd\":\"/home/u/alpha-wt/fix-login\",\"title\":\"Claude · 修登录\",\"tabId\":\"tab-3\",\"placement\":null,\"engine\":\"claude\",\"profile\":\"Claude\",\"session\":\"sess-1\",\"run\":\"run-7\",\"leader\":false,\"fork\":\"\",\"race\":\"\",\"closedAt\":\"2026-11-05T13:33:08.076Z\"},{\"kind\":\"shell\",\"context\":\"root:/home/u/alpha\",\"cwd\":\"/home/u/alpha/src\",\"title\":\"npm test\",\"tabId\":\"tab-1\",\"placement\":null,\"engine\":\"\",\"profile\":\"\",\"session\":\"\",\"run\":\"\",\"leader\":false,\"fork\":\"\",\"race\":\"\",\"closedAt\":\"2026-11-05T13:33:08.076Z\"}]",
+    "loom.ctxMru": "[\"ws-alpha|task:alpha/fix-login\",\"ws-alpha|root:/home/u/alpha\"]",
+    "loom.fork.recent": "[\"Claude\"]",
+    "loom.lastWs": "\"ws-alpha\"",
+    "loom.layout.lastWs.savedAt": "1793885588076",
+    "loom.layout.owner": "6f1c2b3a-1d2e-4f50-8a9b-0c1d2e3f4a5b",
+    "loom.layout.savedAt.ws-alpha": "1793885588074",
+    "loom.layout.savedAt.ws-beta": "1793885588076",
+    "loom.race.recent": "[\"race-2\"]",
+    "loom.restore.ws-alpha": "{\"root:/home/u/alpha\":{\"tabs\":[{\"id\":\"tab-1\",\"tree\":{\"dir\":\"h\",\"ratio\":0.42,\"a\":{\"k\":\"t1\"},\"b\":{\"k\":\"t2\"}},\"focus\":\"t2\"}],\"active\":\"tab-1\"}}",
+    "loom.review.cli": "\"Codex\"",
+    "loom.review.last": "{\"mode\":\"range\",\"base\":\"origin/master\",\"head\":\"HEAD\"}",
+    "loom.scheduled.notices": "{\"job-1\":1762300002000}",
+    "loom.seenHealthWarnings": "[\"disk-low\"]",
+    "loom.settings": "{\"termFont\":16,\"termLineHeight\":1.2,\"notify\":false,\"browserAutoOpen\":false,\"browserLinkSwap\":false,\"browserAgentTools\":true,\"phoneAgentTools\":true,\"confirmAgentEdits\":false,\"autoResume\":false,\"checkpointAuto\":false,\"checkpointAutoError\":\"\",\"usageIndicator\":false,\"continuePlan\":false,\"continuePlanLimit\":3}",
+    "loom.sidebar.projects.collapsed": "[\"proj-beta\"]",
+    "loom.sidebar.workspaces.collapsed": "[\"ws-beta\"]",
+    "loom.ws.ws-alpha": "{\"ctx\":\"root:/home/u/alpha\",\"contexts\":{\"root:/home/u/alpha\":{\"tabs\":[{\"id\":\"tab-1\",\"tree\":{\"dir\":\"h\",\"ratio\":0.42,\"a\":{\"k\":\"t1\"},\"b\":{\"k\":\"t2\"}},\"focus\":\"t2\",\"title\":\"构建\"},{\"id\":\"tab-2\",\"tree\":{\"k\":\"t3\"},\"focus\":\"t3\"}],\"active\":\"tab-1\",\"lastRoot\":\"/home/u/alpha\"},\"task:alpha/fix-login\":{\"tabs\":[{\"id\":\"tab-3\",\"tree\":{\"k\":\"t4\"},\"focus\":\"t4\"}],\"active\":\"tab-3\",\"lastRoot\":null}},\"sizes\":{\"sidebar\":312,\"code\":0.38},\"codeHidden\":false,\"codeFocused\":false,\"codeFocusRestore\":null,\"editorTabs\":{\"tabs\":[{\"id\":\"ed-a\",\"title\":\"alpha\",\"context\":\"root:/home/u/alpha\",\"roots\":[\"/home/u/alpha\"]},{\"id\":\"ed-b\",\"title\":\"fix-login\",\"context\":\"task:alpha/fix-login\",\"roots\":[\"/home/u/alpha-wt/fix-login\",\"/home/u/beta-wt/fix-login\"]}],\"active\":\"ed-b\",\"manual\":true},\"editorState\":1,\"sidebarHidden\":false,\"selected\":[\"/home/u/alpha\"],\"moreOpen\":false,\"collapsed\":[\"alpha/old-task\"],\"follow\":{\"run-7\":true}}",
+    "loom.ws.ws-beta": "{\"ctx\":\"root:/home/u/beta\",\"contexts\":{\"root:/home/u/beta\":{\"tabs\":[{\"id\":\"tab-9\",\"tree\":{\"k\":\"t9\"},\"focus\":\"t9\"}],\"active\":\"tab-9\",\"lastRoot\":\"/home/u/beta\"}},\"sizes\":{\"sidebar\":280,\"code\":0.46},\"codeHidden\":true,\"codeFocused\":false,\"codeFocusRestore\":null,\"editorTabs\":null,\"editorState\":1,\"sidebarHidden\":true,\"selected\":[],\"moreOpen\":false,\"collapsed\":[],\"follow\":{}}"
+  },
+  "layoutSaves": [
+    {
+      "merge": true,
+      "snapshot": {
+        "version": 1,
+        "hostID": "6f1c2b3a-1d2e-4f50-8a9b-0c1d2e3f4a5b",
+        "savedAt": 1793885588074,
+        "lastWs": null,
+        "workspaces": {
+          "ws-alpha": {
+            "savedAt": 1793885588074,
+            "ui": {
+              "ctx": "root:/home/u/alpha",
+              "contexts": {
+                "root:/home/u/alpha": {
+                  "tabs": [
+                    {
+                      "id": "tab-1",
+                      "tree": {
+                        "dir": "h",
+                        "ratio": 0.42,
+                        "a": {
+                          "k": "t1"
+                        },
+                        "b": {
+                          "k": "t2"
+                        }
+                      },
+                      "focus": "t2",
+                      "title": "构建"
+                    },
+                    {
+                      "id": "tab-2",
+                      "tree": {
+                        "k": "t3"
+                      },
+                      "focus": "t3"
+                    }
+                  ],
+                  "active": "tab-1",
+                  "lastRoot": "/home/u/alpha"
+                },
+                "task:alpha/fix-login": {
+                  "tabs": [
+                    {
+                      "id": "tab-3",
+                      "tree": {
+                        "k": "t4"
+                      },
+                      "focus": "t4"
+                    }
+                  ],
+                  "active": "tab-3",
+                  "lastRoot": null
+                }
+              },
+              "sizes": {
+                "sidebar": 312,
+                "code": 0.38
+              },
+              "codeHidden": false,
+              "codeFocused": false,
+              "codeFocusRestore": null,
+              "sidebarHidden": false,
+              "selected": [
+                "/home/u/alpha"
+              ],
+              "moreOpen": false,
+              "collapsed": [
+                "alpha/old-task"
+              ],
+              "follow": {
+                "run-7": true
+              },
+              "editorState": 1,
+              "editorTabs": {
+                "tabs": [
+                  {
+                    "id": "ed-a",
+                    "title": "alpha",
+                    "context": "root:/home/u/alpha",
+                    "roots": [
+                      "/home/u/alpha"
+                    ]
+                  },
+                  {
+                    "id": "ed-b",
+                    "title": "fix-login",
+                    "context": "task:alpha/fix-login",
+                    "roots": [
+                      "/home/u/alpha-wt/fix-login",
+                      "/home/u/beta-wt/fix-login"
+                    ]
+                  }
+                ],
+                "active": "ed-b",
+                "manual": true
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "merge": true,
+      "snapshot": {
+        "version": 1,
+        "hostID": "6f1c2b3a-1d2e-4f50-8a9b-0c1d2e3f4a5b",
+        "savedAt": 1793885588076,
+        "lastWs": "ws-alpha",
+        "workspaces": {
+          "ws-beta": {
+            "savedAt": 1793885588076,
+            "ui": {
+              "ctx": "root:/home/u/beta",
+              "contexts": {
+                "root:/home/u/beta": {
+                  "tabs": [
+                    {
+                      "id": "tab-9",
+                      "tree": {
+                        "k": "t9"
+                      },
+                      "focus": "t9"
+                    }
+                  ],
+                  "active": "tab-9",
+                  "lastRoot": "/home/u/beta"
+                }
+              },
+              "sizes": {
+                "sidebar": 280,
+                "code": 0.46
+              },
+              "codeHidden": true,
+              "codeFocused": false,
+              "codeFocusRestore": null,
+              "sidebarHidden": true,
+              "selected": [],
+              "moreOpen": false,
+              "collapsed": [],
+              "follow": {},
+              "editorState": 1
+            }
+          }
+        }
+      }
+    }
+  ]
+}

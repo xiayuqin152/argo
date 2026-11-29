@@ -1,0 +1,96 @@
+name: mac HTTP diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  intel-http:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain and Python path
+        run: |
+          set -euo pipefail
+          uname -m
+          sw_vers
+          if [ -d /Applications/Xcode_16.4.app/Contents/Developer ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          swift --version
+          type -a python3 || true
+          p="$(command -v python3 || true)"
+          echo "PATH python3: ${p:-<missing>}"
+          if [ -n "$p" ]; then
+            ls -l "$p"
+            file "$p"
+            readlink "$p" || true
+          fi
+          ls -l /usr/bin/python3 2>/dev/null || true
+          file /usr/bin/python3 2>/dev/null || true
+          xcrun --find python3 2>&1 || true
+      - name: Bounded Python startup and stages
+        shell: bash
+        run: |
+          set -euo pipefail
+          bounded() {
+            local seconds="$1"
+            shift
+            perl -e 'alarm shift; exec @ARGV' "$seconds" "$@"
+          }
+          set +e
+          bounded 5 python3 --version
+          echo "python3 --version rc=$?"
+          bounded 5 /usr/bin/python3 --version
+          echo "/usr/bin/python3 --version rc=$?"
+          bounded 5 python3 -c 'import sys; print(sys.executable); print(sys.version)'
+          echo "python3 sys.executable/version rc=$?"
+          bounded 5 python3 -c 'print("python-entry")'
+          echo "python3 -c print rc=$?"
+          set -e
+
+          stage="$RUNNER_TEMP/loom-python-stages.txt"
+          probe="$RUNNER_TEMP/loom-python-probe.py"
+          : > "$stage"
+          cat > "$probe" <<'PY'
+          import sys
+          stage = sys.argv[1]
+          def mark(text):
+              with open(stage, "a") as f:
+                  f.write(text + "\n")
+          mark("script-entry")
+          import http.server
+          mark("import-http.server")
+          import socketserver
+          mark("import-socketserver")
+          class Safe(http.server.ThreadingHTTPServer):
+              def server_bind(self):
+                  socketserver.TCPServer.server_bind(self)
+                  self.server_name = self.server_address[0]
+                  self.server_port = self.server_address[1]
+          mark("class-defined")
+          mark("before-safe-bind")
+          safe = Safe(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+          mark("safe-bound:" + str(safe.server_address[1]))
+          safe.server_close()
+          mark("safe-closed")
+          mark("before-vanilla-bind")
+          vanilla = http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+          mark("vanilla-bound:" + str(vanilla.server_address[1]))
+          vanilla.server_close()
+          mark("vanilla-closed")
+          PY
+          set +e
+          bounded 10 python3 "$probe" "$stage"
+          echo "stage probe rc=$?"
+          set -e
+          echo "--- python stages ---"
+          cat "$stage"
+      - name: Narrow HTTP tests
+        run: swift test --package-path mac --filter 'HealthTests|HostResourceFetchTests'

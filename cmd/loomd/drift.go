@@ -1,0 +1,381 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
+	"loom/internal/drift"
+	"loom/internal/paths"
+	"loom/internal/procid"
+	"loom/internal/server"
+	"loom/internal/statefile"
+	"loom/internal/vscode"
+)
+
+// stackArgs are the serve flags a restarted serve stack starts with.
+type stackArgs struct {
+	supervisor int    // pid, 0 when serve is not supervised
+	sdir       string // the supervisor's state (identity records)
+	port       int
+	tokenFile  string
+	local      bool
+	link       string
+}
+
+// newDrift is the 设置 › 关于 component board (UD-03): serve itself, its
+// supervisor (restartable with serve when nothing is in flight), ptyd
+// (restartable when it has no terminal), the editor's supervisor
+// (restartable when no editor window is open) and the Agent wrappers (never:
+// they end with their Agent).
+func (f *features) newDrift(args stackArgs) (*drift.Board, error) {
+	id, err := drift.NewProc()
+	if err != nil {
+		return nil, err
+	}
+	self := []int{os.Getpid()}
+	sources := []drift.Source{
+		{Name: "serve", Label: "Argo 服务", PIDs: func() []int { return self }},
+		{Name: "supervise", Label: "看护进程", PIDs: args.supervisorPIDs,
+			Why: "这个 Argo 不是由看护进程启动的",
+			Restart: &drift.Restarter{Idle: f.stackIdle, Run: func(context.Context) error { return spawnStackRestart(args) },
+				Why: "和 Argo 服务一起重启，页面和 Mac 会断开几秒后自动重连；终端和 Agent 不受影响"}},
+		{Name: "ptyd", Label: "终端守护进程", PIDs: f.ptydPIDs,
+			Restart: &drift.Restarter{Idle: f.ptydIdle, Run: f.restartPTYD,
+				Why: "没有终端时才重启，不会结束任何终端"}},
+		{Name: "agents", Label: "Agent 包装进程", PIDs: liveWrapperPIDs,
+			Why: "包装进程随 Agent 一起运行，不能单独重启；结束这个 Agent 并续接后，它会用新版本启动"},
+	}
+	if f.vscode != nil {
+		sources = append(sources, drift.Source{Name: "vscode", Label: "编辑器守护进程",
+			PIDs: func() []int { return pidList(vscode.SupervisorPID(f.vscode.Layout())) },
+			Restart: &drift.Restarter{Idle: f.editorIdle, Run: func(context.Context) error { return f.vscode.RestartIfIdle() },
+				Why: "没有打开的编辑器窗口时才重启；下次打开编辑器时用新版本启动"}})
+	}
+	return drift.New(id, drift.SelfLabel(server.Version, server.Commit), sources...), nil
+}
+
+// supervisorPIDs is the supervisor serve was started by, checked against
+// its recorded start time and executable on every call (BG60-02): after it
+// died its pid may name any other program.
+func (a stackArgs) supervisorPIDs() []int {
+	if a.supervisor <= 0 || verifySupervisorPID(a.supervisor, a.sdir) != nil {
+		return nil
+	}
+	return []int{a.supervisor}
+}
+
+func pidList(pid int) []int {
+	if pid <= 0 {
+		return nil
+	}
+	return []int{pid}
+}
+
+func (f *features) ptydPIDs() []int {
+	s := f.srv.Load()
+	if s == nil || s.PTY == nil {
+		return nil
+	}
+	pid, err := s.PTY.PingWithin(time.Second, time.Second)
+	if err != nil {
+		return nil
+	}
+	return pidList(pid)
+}
+
+func (f *features) ptydIdle() (bool, string) {
+	s := f.srv.Load()
+	if s == nil || s.PTY == nil {
+		return false, "Argo 尚未就绪"
+	}
+	list, err := s.PTY.List()
+	if err != nil {
+		return false, "读不到终端列表：" + err.Error()
+	}
+	if len(list) > 0 {
+		return false, fmt.Sprintf("还有 %d 个终端", len(list))
+	}
+	return true, ""
+}
+
+func (f *features) restartPTYD(context.Context) error {
+	s := f.srv.Load()
+	if s == nil || s.PTY == nil {
+		return errors.New("Argo 尚未就绪")
+	}
+	return s.PTY.RestartIfIdle(func(pid int) error {
+		if !isLoomdSubcommand(pid, "ptyd") {
+			return fmt.Errorf("pid %d 不是 argo ptyd", pid)
+		}
+		return syscall.Kill(pid, syscall.SIGTERM)
+	})
+}
+
+func (f *features) editorIdle() (bool, string) {
+	if n := f.vscode.OpenWindows(); n > 0 {
+		return false, fmt.Sprintf("%d 个编辑器窗口开着", n)
+	}
+	return true, ""
+}
+
+// stackIdle: nothing would notice serve going away for a few seconds. Agents
+// keep running in ptyd, but a working one may be in the middle of a browser
+// or task call to serve.
+func (f *features) stackIdle() (bool, string) {
+	s := f.srv.Load()
+	if s == nil {
+		return false, "Argo 尚未就绪"
+	}
+	b := busyOf(s.WorkingAgents, providers.ListTasksLenient)
+	if f.sched != nil {
+		b.scheduled = f.sched.Running()
+	}
+	if g := f.gateway.Load(); g != nil {
+		b.upgrading = g.Upgrading()
+	}
+	return b.idle()
+}
+
+// stackBusy is what a serve restart would interrupt; unknown are the lists
+// that could not be read.
+type stackBusy struct {
+	agents, tasks, scheduled int
+	upgrading                bool
+	unknown                  []string
+}
+
+// busyOf counts working Agents and running tasks. A list that cannot be
+// read makes the stack busy (BG60-01), even if what was read is empty.
+func busyOf(agents func() ([]server.WorkingAgent, error), tasks func() ([]providers.TaskMeta, error)) stackBusy {
+	var b stackBusy
+	list, err := agents()
+	if err != nil {
+		b.unknown = append(b.unknown, "读不到 Agent 状态（"+err.Error()+"）")
+	}
+	b.agents = len(list)
+	all, err := tasks()
+	if err != nil {
+		b.unknown = append(b.unknown, "读不到后台任务列表（"+err.Error()+"）")
+	}
+	for _, t := range all {
+		if !t.Ended() && t.Status != providers.TaskQueued {
+			b.tasks++
+		}
+	}
+	return b
+}
+
+func (b stackBusy) idle() (bool, string) {
+	busy := append([]string{}, b.unknown...)
+	if b.agents > 0 {
+		busy = append(busy, fmt.Sprintf("%d 个 Agent 在工作", b.agents))
+	}
+	if b.tasks > 0 {
+		busy = append(busy, fmt.Sprintf("%d 个后台任务在跑", b.tasks))
+	}
+	if b.scheduled > 0 {
+		busy = append(busy, fmt.Sprintf("%d 个定时任务在跑", b.scheduled))
+	}
+	if b.upgrading {
+		busy = append(busy, "正在升级 Argo")
+	}
+	return len(busy) == 0, strings.Join(busy, "、")
+}
+
+// liveWrapperPIDs are the `_agent` wrappers of live runs.
+func liveWrapperPIDs() []int {
+	runs, err := store.List()
+	if err != nil {
+		return nil
+	}
+	var out []int
+	for _, m := range runs {
+		rt, err := store.ReadWrapperProcess(m.ID)
+		if err != nil || rt.Exited != nil || rt.PID <= 0 || rt.ProcessStart == "" || procid.Start(rt.PID) != rt.ProcessStart {
+			continue
+		}
+		out = append(out, rt.PID)
+	}
+	return out
+}
+
+// spawnStackRestart starts `loomd _restart-stack` detached. The supervisor
+// and `loomd stop` signal serve's pid only, so the helper outlives serve.
+func spawnStackRestart(a stackArgs) error {
+	if a.supervisor <= 0 {
+		return errors.New("这个 Argo 不是由看护进程启动的")
+	}
+	if a.supervisorPIDs() == nil {
+		return errors.New("启动这个 Argo 的看护进程已不在运行")
+	}
+	exe, err := paths.Executable()
+	if err != nil {
+		return err
+	}
+	logPath, err := paths.State("loomd.log")
+	if err != nil {
+		return err
+	}
+	log, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	cmd := exec.Command(exe, append([]string{"_restart-stack"}, a.serveFlags()...)...)
+	cmd.Stdout, cmd.Stderr = log, log
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+
+func (a stackArgs) serveFlags() []string {
+	out := []string{"--port", strconv.Itoa(a.port), "--token-file", a.tokenFile}
+	if a.local {
+		out = append(out, "--local")
+	}
+	if a.link != "" {
+		out = append(out, "--link", a.link)
+	}
+	return out
+}
+
+// The steps of `_restart-stack`, vars for failure injection.
+var (
+	stopStack          = stopCommand
+	startStack         = func(a stackArgs) error { return serveCommand(append([]string{"--daemon"}, a.serveFlags()...)) }
+	stackSupervisorUp  = supervisorVerified
+	restartStackSettle = 500 * time.Millisecond // let serve answer the request that asked for this
+)
+
+// restartStackCommand is `loomd _restart-stack <serve flags>`: stop serve
+// and its supervisor, then start both again from this binary. Terminals
+// and Agents keep running in ptyd. serve --daemon reports a start that does
+// not answer; the supervisor it started keeps retrying on its own. A start
+// that fails before any supervisor runs leaves nobody to retry: it is
+// recorded for the next serve to show (BG60-05).
+func restartStackCommand(args []string) error {
+	f := flag.NewFlagSet("argo _restart-stack", flag.ContinueOnError)
+	port := f.Int("port", 0, "")
+	tokenFile := f.String("token-file", "", "")
+	local := f.Bool("local", false, "")
+	link := f.String("link", "", "")
+	if err := parseCommand(f, args); err != nil || *port <= 0 || *tokenFile == "" {
+		return usageError(errors.New("usage: argo _restart-stack --port N --token-file FILE [--local] [--link PATH]"))
+	}
+	time.Sleep(restartStackSettle)
+	fmt.Fprintf(os.Stderr, "%s restart-stack: 重启看护进程与 Argo 服务（UD-03）\n", time.Now().Format(time.RFC3339))
+	if err := stopStack(); err != nil {
+		// The old serve may still run: its health shows the record.
+		err = fmt.Errorf("restart-stack: 停止失败，没有重启：%w", err)
+		if rerr := recordStackRestart(err, false); rerr != nil {
+			fmt.Fprintf(os.Stderr, "restart-stack: 记录结果失败：%v\n", rerr)
+		}
+		return err
+	}
+	a := stackArgs{port: *port, tokenFile: *tokenFile, local: *local, link: *link}
+	err := startStack(a)
+	failed := err
+	if err != nil && stackSupervisorUp() {
+		// serve did not answer in time, but the supervisor it started is
+		// up and keeps retrying: a slow restart, not a failed one (BG91-01).
+		fmt.Fprintf(os.Stderr, "restart-stack: %v；看护进程在运行，由它继续重试\n", err)
+		failed = nil
+	}
+	if err != nil {
+		err = fmt.Errorf("restart-stack: 已停止，重新启动失败：%w", err)
+	}
+	if failed != nil {
+		failed = err
+	}
+	if rerr := recordStackRestart(failed, true); rerr != nil {
+		fmt.Fprintf(os.Stderr, "restart-stack: 记录结果失败：%v\n", rerr)
+	}
+	return err
+}
+
+func stackRestartFile() (string, error) { return paths.State("restart-stack-failed.json") }
+
+// supervisorVerified reports a running supervisor whose identity checks.
+func supervisorVerified() bool {
+	pid := supervisorRunning()
+	sdir, err := superviseDir()
+	return pid > 0 && err == nil && verifySupervisorPID(pid, sdir) == nil
+}
+
+// recordStackRestart keeps a failed restart for the next serve (stopped:
+// the stack was down when it failed); a successful one clears an older
+// record.
+func recordStackRestart(failed error, stopped bool) error {
+	path, err := stackRestartFile()
+	if err != nil {
+		return err
+	}
+	if failed == nil {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	b, err := json.Marshal(map[string]any{"at": time.Now().UTC(), "error": failed.Error(), "stopped": stopped})
+	if err != nil {
+		return err
+	}
+	return statefile.WriteAtomic(path, b)
+}
+
+// stackRestartWarning is the warning for a recorded failed restart, read
+// on every /api/health of a serve that outlived it (a failed stop). A record
+// that cannot be read or parsed is said so, not shown as an empty one.
+func stackRestartWarning() *statefile.Warning {
+	path, err := stackRestartFile()
+	if err != nil {
+		return nil
+	}
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	var r struct {
+		At      time.Time `json:"at"`
+		Error   string    `json:"error"`
+		Stopped bool      `json:"stopped"`
+	}
+	if err == nil {
+		err = json.Unmarshal(b, &r)
+	}
+	if err == nil && (r.At.IsZero() || r.Error == "") {
+		err = errors.New("缺少时间或原因")
+	}
+	if err != nil {
+		return &statefile.Warning{Component: "restart-stack", Reason: err.Error(),
+			Message: fmt.Sprintf("「空闲时重启」留下了失败记录，但读不出 %s（%v）；详情见 loomd.log", path, err)}
+	}
+	what := "没有完成"
+	if r.Stopped {
+		what = "停掉 Argo 后没能重新启动它"
+	}
+	return &statefile.Warning{Component: "restart-stack", Reason: r.Error,
+		Message: fmt.Sprintf("%s 的「空闲时重启」%s（%s）；详情见 loomd.log", r.At.Local().Format("2006-01-02 15:04:05"), what, r.Error)}
+}
+
+// takeStackRestartFailure is stackRestartWarning for a starting serve, shown
+// for its lifetime: the record is removed.
+func takeStackRestartFailure() *statefile.Warning {
+	w := stackRestartWarning()
+	if path, err := stackRestartFile(); err == nil && w != nil {
+		os.Remove(path)
+	}
+	return w
+}

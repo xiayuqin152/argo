@@ -1,0 +1,58 @@
+name: darwin-runtime
+
+# Focused native Darwin gate for the standalone local runtime. Kept separate
+# from mac.yml so the app build is not changed by the backend port.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  darwin-build:
+    runs-on: macos-15
+    env:
+      # The repository pins Tailcat's helper build to Go 1.27.1.
+      TAILCAT_GO: go
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.1"
+          cache-dependency-path: |
+            go.sum
+            tools/tailcat-helper/go.sum
+          cache: true
+      - name: Toolchain
+        run: |
+          uname -m
+          go version
+      - name: Cross-compile Darwin arm64 and amd64
+        run: |
+          for arch in arm64 amd64; do
+            echo "== darwin/$arch"
+            CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -buildvcs=false ./...
+          done
+      - name: Vet Darwin tests
+        run: CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet -buildvcs=false ./...
+      - name: Build bundled native argo with Tailcat
+        run: |
+          arch="$(go env GOARCH)"
+          TAILCAT_GO="$(command -v go)" CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" \
+            scripts/build-argo.sh "$RUNNER_TEMP/argo-darwin-$arch" -trimpath
+          file "$RUNNER_TEMP/argo-darwin-$arch"
+      - name: Process, peer-credential and platform tests
+        run: |
+          go test ./internal/paths ./internal/herdrcore ./internal/peercred ./internal/procid ./internal/logrotate ./internal/supervise -count=1
+          go test ./internal/logrotate -run '^TestAppendAcrossProcesses$' -count=10
+          go test ./internal/agent/providers -count=1 \
+            -run 'Test(CodexBinding|DetectManual|ForegroundProcesses|RunProcessAlive)'
+          go test ./internal/control ./internal/channel -count=1
+          go test ./internal/ptyd -count=1 -run 'Test(Peer|TerminalSurvivesClientsAndReplays|SocketPath)'
+          go test ./internal/restore ./internal/mac -count=1
+          go test ./internal/vscode -count=1 -run 'Test(BridgeSocketIsPrivate|Install|Extract|ReapVerified|UnverifiedServer|Orphan|ServerRecord)'
+          go test ./internal/hostres -count=1 -v -run '^TestDarwin'
+      - name: Real local daemon, PTY and lifecycle
+        run: go test ./cmd/loomd -count=1 -v -run 'Test(Local|IsServe|Stop|Start|Resolve|Recorded|TerminalsSurvive|Doctor|Restore|Production)'

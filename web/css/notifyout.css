@@ -1,0 +1,134 @@
+/* Off-machine notifications settings group (docs/api.md v1.39). Reuses the
+   settings form/switch look; only the new list and dialog need layout. */
+.nw-group .nw-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.nw-head h3 { margin: 0 0 2px; }
+.nw-head .settings-desc { margin: 0; }
+.nw-base { margin: 8px 0 10px; }
+.nw-base-row { display: flex; align-items: center; gap: 8px; }
+.nw-base-row input { flex: 1; min-width: 0; }
+.nw-list { display: flex; flex-direction: column; gap: 6px; }
+.nw-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--card);
+}
+.nw-row.on { border-color: color-mix(in srgb, var(--status-ok) 28%, var(--border)); }
+.nw-main { flex: 1 1 260px; min-width: 0; }
+.nw-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: var(--fs-lg); font-weight: 600; }
+.nw-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nw-kind {
+  flex: none;
+  padding: 0 6px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--muted-foreground);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+.nw-events, .nw-last {
+  margin-top: 2px;
+  font-size: var(--fs-md);
+  color: var(--muted-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nw-last.bad { color: var(--status-bad); }
+.nw-acts { flex: none; display: flex; align-items: center; gap: 4px; margin-left: auto; }
+.nw-switch {
+  flex: none;
+  padding: 0 8px;
+  height: 24px;
+  font: inherit;
+  font-size: var(--fs-sm);
+  color: var(--muted-foreground);
+  background: var(--secondary);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.nw-switch[aria-checked="true"] {
+  color: var(--status-ok);
+  border-color: color-mix(in srgb, var(--status-ok) 40%, var(--border));
+}
+.nw-empty { padding: 10px 2px; font-size: var(--fs-md); color: var(--muted-foreground); }
+/* The dialog body is 32 px narrower than .dialog; a fixed 560 px min-width
+   made the form overflow horizontally. Let the grid shrink (the input column
+   is already minmax(0, 1fr)). */
+.nw-dialog { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.nw-field { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 10px; align-items: start; }
+.nw-field > label { padding-top: 5px; font-size: var(--fs-md); color: var(--muted-foreground); }
+.nw-field input.text, .nw-field select {
+  width: 100%;
+  box-sizing: border-box;
+  height: 28px;
+  padding: 0 8px;
+  font-size: var(--fs-md);
+  border: 1px solid var(--input);
+  border-radius: var(--radius-sm);
+  background: var(--secondary);
+}
+.nw-secret { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.nw-secret input { width: 100%; box-sizing: border-box; }
+.nw-checks { display: flex; flex-wrap: wrap; gap: 4px 14px; padding-top: 5px; }
+.nw-opts { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding-top: 5px; }
+.nw-check { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-md); font-weight: 400; }
+.nw-dialog .hint { margin: 2px 0 0; }
+/* FT14-01 preview: the exact text the target receives. */
+.nw-preview-box { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.nw-preview {
+  margin: 0;
+  min-height: 52px;
+  max-height: 160px;
+  overflow: auto;
+  padding: 6px 8px;
+  font: var(--fs-sm)/1.5 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--foreground);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--secondary);
+}
+.nw-preview-err { color: var(--status-bad); font-size: var(--fs-md); }
+.nw-preview-err:empty { display: none; }
+
+/* feat/notify-outbox: per-record delivery history and manual retry. */
+.nw-history {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 46vh;
+  overflow: auto;
+  padding: 2px;
+}
+.nw-hist-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--secondary);
+}
+.nw-hist-row.ok { border-color: color-mix(in srgb, var(--status-ok) 28%, var(--border)); }
+.nw-hist-row.bad { border-color: color-mix(in srgb, var(--status-bad) 40%, var(--border)); }
+.nw-hist-main { flex: 1 1 auto; min-width: 0; }
+.nw-hist-title { font-size: var(--fs-md); font-weight: 600; overflow-wrap: anywhere; }
+.nw-hist-meta { margin-top: 2px; font-size: var(--fs-sm); color: var(--muted-foreground); }
+.nw-hist-err {
+  margin-top: 2px;
+  font-size: var(--fs-sm);
+  color: var(--status-bad);
+  overflow-wrap: anywhere;
+}

@@ -1,0 +1,206 @@
+// Offline counts through the production Chat renderer and Markdown parser.
+// Transport, observers, clock and generic DOM are private; no browser or CLI.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import vm from 'node:vm';
+import { createDOM } from './support/overlay-dom.mjs';
+import * as delivery from '../../js/delivery-model.js';
+import * as receipts from '../../js/agent-chat-model.js';
+import * as ime from '../../js/ime.js';
+import * as tools from '../../js/agent-chat-tools-model.js';
+import * as quotes from '../../js/agent-chat-quote.js';
+import { ChatWindow } from '../../js/agent-chat-window.js';
+import { parseMarkdown } from '../../js/markdown-model.js';
+import { chatSourceFile } from '../../js/chat-source-links-model.js';
+import { messageQuote } from '../../js/quote-model.js';
+import { MAX_CODE_CONTEXTS } from '../../js/code-context-model.js';
+
+const read = name => fs.readFileSync(new URL(`../../js/${name}`, import.meta.url), 'utf8');
+// Bind the same probe to a Git object for baseline/combination verification.
+const chatSource = process.env.ARGO_CHAT_RENDER_REF
+  ? execFileSync('git', ['show', `${process.env.ARGO_CHAT_RENDER_REF}:web/js/agent-chat.js`], { encoding: 'utf8', timeout: 10000 }) : read('agent-chat.js');
+const unmodule = text => text.replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
+const section = (text, from, to) => {
+  const a = text.indexOf(from), b = text.indexOf(to, a);
+  assert.ok(a >= 0 && b > a, from);
+  return text.slice(a, b);
+};
+const util = read('util.js');
+const helpers = unmodule(section(util, 'export function h(', '// put(el,'))
+  + section(util, 'function listen(', '\nconst OPAQUE')
+  + unmodule(section(util, 'export class Emitter', '\nexport const bus'));
+const rows = (count, from = 0) => Array.from({ length: count }, (_, n) => {
+  const i = from + n;
+  return { id: `row:${i}`, offset: i * 100, type: 'message', role: i % 4 === 0 ? 'user' : 'assistant', cwd: '/fixture',
+    text: `## Message ${i}\n\n[source](src/chat.js:42)\n\n\`\`\`js\n${'const example = 1;\n'.repeat(8)}\`\`\`` };
+});
+
+function fixture(t) {
+  const dom = createDOM(), { document, window, Node } = dom;
+  // Extend the established generic DOM adapter with native tree operations.
+  Node.prototype.insertBefore = function(node, before) {
+    if (node === before) return node;
+    node.remove();
+    const at = before == null ? this.childNodes.length : this.childNodes.indexOf(before);
+    assert.ok(at >= 0);
+    this.childNodes.splice(at, 0, node); node.parentNode = this; return node;
+  };
+  Node.prototype.replaceWith = function(node) { this.parentNode.insertBefore(node, this); this.remove(); };
+  Node.prototype.after = function(node) { this.parentNode.insertBefore(node, this.parentNode.childNodes[this.parentNode.childNodes.indexOf(this) + 1] || null); };
+  Object.defineProperty(Node.prototype, 'ownerDocument', { get: () => document });
+  Object.defineProperty(Node.prototype, 'childElementCount', { get() { return this.children.length; } });
+  document.head = document.createElement('head'); document.prepend(document.head);
+  document.getSelection = () => null;
+  window.localStorage = dom.storage;
+  const counts = { markdown: 0, nodes: 0 }, timers = new Map(), frames = new Map(), observers = new Set(), requests = [], copied = [], opened = [];
+  let clockID = 0, page = null;
+  for (const method of ['createElement', 'createTextNode']) {
+    const original = document[method];
+    document[method] = (...args) => { counts.nodes++; return original(...args); };
+  }
+  class Observer {
+    constructor(fn) { this.fn = fn; observers.add(this); }
+    observe() {}
+    disconnect() { observers.delete(this); }
+  }
+  const api = {
+    async terminalChat(id, query, signal) {
+      requests.push({ id, query, signal });
+      return structuredClone('after' in query ? { ...page, items: [], start: page.end } : page);
+    },
+    async agentApprovals() { return { items: [] }; },
+  };
+  const context = vm.createContext({ ...dom, ...delivery, ...receipts, ...ime, ...tools, ...quotes, ChatWindow, parseMarkdown, chatSourceFile, messageQuote, MAX_CODE_CONTEXTS,
+    console, AbortController, TextEncoder, URL, IntersectionObserver: Observer, ResizeObserver: Observer,
+    activeHostID: () => 'host', visiblePane: () => true, apiFor: () => api, approvalSnapshotVersion: () => 0,
+    app: { wsId: 'workspace', agents: { bound: () => new Map() } }, isMac: false, asset: value => value,
+    setTimeout: fn => { const id = ++clockID; timers.set(id, fn); return id; }, clearTimeout: id => timers.delete(id),
+    requestAnimationFrame: fn => { const id = ++clockID; frames.set(id, fn); return id; }, cancelAnimationFrame: id => frames.delete(id),
+    openLocalPath: file => opened.push(file), openExternal() {}, copyText: text => copied.push(text), toast() {},
+  });
+  vm.runInContext(`${helpers}\nglobalThis.bus = new Emitter();globalThis.icon = () => h('span');`, context);
+  const markdown = vm.runInContext(`${unmodule(read('session-markdown.js'))}\nrenderMarkdown;`, context);
+  context.renderMarkdown = (...args) => { counts.markdown++; return markdown(...args); };
+  vm.runInContext(unmodule(read('agent-chat-tools.js')), context);
+  vm.runInContext(unmodule(read('agent-chat-navigation.js')), context);
+  vm.runInContext(`${unmodule(chatSource)}\nglobalThis.Chat = AgentChat;`, context);
+  const pane = { hostID: 'host', ws: 'workspace', id: 'pane', key: 'terminal:pane', ctx: 'root:/fixture', info: { unmanaged: { engine: 'claude' } },
+    el: context.h('section'), head: context.h('header', context.h('div.acts')), host: context.h('div'), markSeen() {}, flushOutbox() {}, refit() {}, focus() {} };
+  pane.el.append(pane.head, pane.host); document.body.append(pane.el);
+  const chat = new context.Chat(pane);
+  chat.visible = true;
+  t.after(() => { if (!chat.disposed) chat.dispose(); assert.equal(timers.size, 0); assert.equal(frames.size, 0); assert.equal(observers.size, 0); });
+  const setPage = (items, more = {}) => {
+    page = { identity: { engine: 'claude', session: 'session' }, source: 'source', items, start: items[0]?.offset || 0, end: (items.at(-1)?.offset || 0) + 100, newer: false, ...more };
+  };
+  return { ...dom, chat, counts, timers, observers, requests, copied, opened, bus: context.bus, setPage,
+    resetCounts() { counts.markdown = counts.nodes = 0; },
+    messages: () => chat.list.querySelectorAll('.chat-message'),
+  };
+}
+
+test('returning to latest reuses an unchanged 300-message Markdown window', async t => {
+  const f = fixture(t); f.setPage(rows(300));
+  await f.chat.load('latest');
+  assert.equal(f.counts.markdown, 300);
+  const before = f.messages(); f.resetCounts();
+  f.chat.stuck = false;
+  await f.chat.latest();
+  t.diagnostic(JSON.stringify({ latestUnchanged: f.counts }));
+  assert.equal(f.counts.markdown, 0, 'unchanged messages do not repeat Markdown processing');
+  assert.deepEqual(f.messages(), before);
+  assert.equal(f.messages().length, receipts.CHAT_WINDOW);
+});
+
+test('an overlapping latest page renders only the new message and keeps copy/source actions', async t => {
+  const f = fixture(t); f.setPage(rows(300)); await f.chat.load('latest');
+  const before = new Map(f.messages().map(node => [node.dataset.id, node]));
+  f.resetCounts(); f.setPage(rows(300, 1)); f.chat.stuck = false;
+  await f.chat.latest();
+  t.diagnostic(JSON.stringify({ latestOverlap: f.counts }));
+  assert.equal(f.counts.markdown, 1);
+  assert.deepEqual(f.messages().map(node => node.dataset.id), rows(300, 1).map(row => row.id));
+  for (const node of f.messages().slice(0, -1)) assert.equal(node, before.get(node.dataset.id));
+  const kept = f.messages()[0];
+  kept.querySelector('.chat-copy').click();
+  kept.querySelector('.chat-source-link').click();
+  assert.equal(f.copied[0], rows(1, 1)[0].text);
+  assert.equal(f.opened[0].path, '/fixture/src/chat.js');
+  assert.equal(f.opened[0].hostID, 'host');
+});
+
+test('same-id revisions and reordered overlapping pages display current native content in order', async t => {
+  const f = fixture(t), initial = rows(12); f.setPage(initial); await f.chat.load('latest');
+  const before = new Map(f.messages().map(node => [node.dataset.id, node]));
+  const changed = { ...initial[5], text: 'Revised **native answer**' };
+  const next = [initial[8], initial[9], initial[10], initial[11], ...initial.slice(0, 5), changed, initial[6], initial[7]];
+  f.setPage(next); f.resetCounts(); await f.chat.load('latest');
+  assert.deepEqual(f.messages().map(node => node.dataset.id), next.map(row => row.id));
+  assert.equal(f.counts.markdown, 1);
+  assert.match(f.messages().find(node => node.dataset.id === changed.id).textContent, /Revised native answer/);
+  for (const node of f.messages().filter(node => node.dataset.id !== changed.id)) assert.equal(node, before.get(node.dataset.id));
+});
+
+test('overlapping reads retain expanded tool state, full output, scroll and keyboard focus', async t => {
+  const f = fixture(t), output = 'synthetic output\n'.repeat(400);
+  const items = [rows(1)[0], ...Array.from({ length: 3 }, (_, i) => [
+    { id: `call:${i}`, call: `call:${i}`, type: 'tool', name: 'Read', text: JSON.stringify({ file_path: `${i}.js` }), offset: 100 + i * 200 },
+    { id: `result:${i}`, call: `call:${i}`, type: 'result', text: output, offset: 200 + i * 200 },
+  ]).flat(), rows(1, 10)[0]];
+  f.setPage(items); await f.chat.load('latest');
+  f.chat.setActive(true); await f.chat.poll();
+  const activity = f.chat.list.querySelector('.chat-activity'); activity.open = true;
+  const run = f.chat.list.querySelector('.chat-tool'); run.open = true; f.dispatch(run, 'toggle');
+  const tools = run.querySelectorAll('.chat-tool'), tool = tools[1]; tool.open = true; f.dispatch(tool, 'toggle');
+  const box = tool.querySelector('[data-output="output"]'), all = box.querySelector('.chat-output-all'), pre = box.querySelector('pre');
+  all.click(); pre.scrollTop = 123; pre.scrollLeft = 17; all.focus();
+  assert.ok(f.document.activeElement === all, 'the visible output control is focused before reloading');
+  f.resetCounts(); f.setPage(items); await f.chat.load('latest');
+  assert.equal(f.chat.list.querySelector('.chat-activity'), activity); assert.equal(activity.open, true);
+  assert.equal(f.chat.list.querySelector('.chat-tool'), run); assert.equal(run.open, true);
+  assert.equal(run.querySelectorAll('.chat-tool')[1], tool); assert.equal(tool.open, true);
+  assert.equal(pre.textContent, output); assert.equal(pre.scrollTop, 123); assert.equal(pre.scrollLeft, 17);
+  assert.ok(f.document.activeElement === all, 'unchanged tool retains its focused output control'); assert.equal(f.counts.markdown, 0);
+  // A later native result still refreshes its view and preserves the controls.
+  f.setPage(items.map(item => item.id === 'result:1' ? { ...item, text: output + 'revised', failed: true } : item));
+  await f.chat.load('latest');
+  const updated = f.chat.list.querySelector('.chat-read-run').children[1];
+  assert.equal(updated.open, true); assert.match(updated.textContent, /失败/);
+  const updatedOutput = updated.querySelector('[data-output="output"]');
+  assert.equal(updatedOutput.querySelector('pre').textContent, output + 'revised');
+  assert.equal(updatedOutput.querySelector('pre').scrollTop, 123);
+  assert.ok(f.document.activeElement === updatedOutput.querySelector('.chat-output-all'), 'changed tool restores its focused output control');
+});
+
+for (const change of ['session', 'source']) test(`${change} replacement rebuilds same-id messages and retires old quote actions`, async t => {
+  const f = fixture(t), items = rows(8); f.setPage(items); await f.chat.load('latest');
+  const before = f.messages(), quote = before[0].querySelector('.chat-quote');
+  f.setPage(items, change === 'source' ? { source: 'replacement-source' } : { identity: { engine: 'claude', session: 'replacement-session' } });
+  f.resetCounts(); await f.chat.load('latest');
+  assert.equal(f.counts.markdown, 8);
+  for (const node of before) assert.equal(node.isConnected, false);
+  quote.click(); assert.equal(f.chat.attachments.length, 0);
+  f.messages()[0].querySelector('.chat-quote').click();
+  assert.equal(f.chat.attachments.length, 1);
+});
+
+test('view toggles and empty polls keep Markdown nodes, subscriptions and timers bounded; dispose removes global listeners', async t => {
+  const f = fixture(t); f.setPage(rows(300)); await f.chat.load('latest');
+  const before = f.messages(), subscriptions = () => [...f.bus.m.values()].reduce((n, set) => n + set.size, 0);
+  assert.equal(subscriptions(), 2);
+  f.resetCounts();
+  for (let i = 0; i < 12; i++) {
+    f.chat.setActive(false); assert.equal(f.timers.size, 0);
+    f.chat.setActive(true); await f.chat.poll();
+    for (let turn = 0; turn < 8; turn++) await Promise.resolve();
+    assert.equal(subscriptions(), 2); assert.ok(f.timers.size <= 1);
+  }
+  t.diagnostic(JSON.stringify({ viewToggles: 12, ...f.counts, subscriptions: subscriptions(), timers: f.timers.size }));
+  assert.equal(f.counts.markdown, 0); assert.deepEqual(f.messages(), before);
+  f.chat.dispose();
+  assert.equal(subscriptions(), 0); assert.equal(f.timers.size, 0); assert.equal(f.observers.size, 0);
+  assert.equal([...f.document.listeners.values(), ...f.window.listeners.values()].flat().length, 0);
+  assert.equal(f.chat.el.isConnected, false);
+});

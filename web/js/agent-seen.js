@@ -1,0 +1,48 @@
+// Apply exact read markers to every existing copy on the source host. A focus
+// switch during the request must never mark the same run id on another host.
+import { app } from './state.js';
+import { apiFor } from './api.js';
+import { activeHostID } from './host-client.js';
+import { bus } from './util.js';
+import { acknowledgeWaiting } from './agentstate.js';
+import { waitingSeenReceipt } from './waiting-seen-reads.js';
+
+function copies(run, hostID, card) {
+  const found = new Set(card ? [card] : []);
+  const live = app.agents.bound(hostID).get(run);
+  if (live) found.add(live);
+  for (const list of app.agentsByWs.bound(hostID).values()) {
+    for (const a of list) if (a.run === run) found.add(a);
+  }
+  if (hostID === activeHostID()) for (const t of app.terms.values()) if (t.agent?.run === run) found.add(t.agent);
+  return found;
+}
+
+export function questionAnswered(run, questionID, hostID) {
+  waitingSeenReceipt(hostID, [questionID])(true);
+  for (const a of copies(run, hostID)) acknowledgeWaiting(a, [questionID]);
+  bus.emit('agents');
+  bus.emit('agents-changed');
+}
+
+export function markAgentSeen(card, hostID = activeHostID()) {
+  const ids = [...(card.waitingIDs || [])];
+  const settled = waitingSeenReceipt(hostID, ids, card);
+  for (const a of copies(card.run, hostID, card)) {
+    if (a.state === 'waiting') acknowledgeWaiting(a, ids);
+    else if (a.state === card.state && a.stateStartedAt === card.stateStartedAt
+        && (a.state !== 'error' || a.errorAt === card.errorAt)) a.unread = false;
+  }
+  bus.emit('agent-seen', { run: card.run, hostID, waitingIDs: ids });
+  bus.emit('agents');
+  return apiFor(hostID).agentSeen(card.run, ids).then((value) => { settled(true); return value; }, () => { settled(false); bus.emit('agents-changed'); });
+}
+
+export function markTerminalSeen(info, hostID) {
+  const ids = [...(info.unmanaged?.waitingIDs || [])];
+  const settled = waitingSeenReceipt(hostID, ids);
+  for (const t of new Set([info, hostID === activeHostID() ? app.terms.get(info.id) : null])) acknowledgeWaiting(t?.unmanaged, ids);
+  bus.emit('terminal-seen', { hostID, id: info.id, waitingIDs: ids });
+  bus.emit('agents');
+  return apiFor(hostID).terminalSeen(info.id, ids).then((value) => { settled(true); return value; }, () => { settled(false); bus.emit('agents-changed'); });
+}

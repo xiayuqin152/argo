@@ -1,0 +1,142 @@
+[
+  {
+    "name": "claude-file-0",
+    "engine": "claude",
+    "text": "文件引用：@/work/English.txt",
+    "path": "/work/English.txt",
+    "filename": "English.txt"
+  },
+  {
+    "name": "claude-file-1",
+    "engine": "claude",
+    "text": "文件引用：@\"/work/中文 照片 \\\"样例\\\".png\"",
+    "path": "/work/中文 照片 \"样例\".png",
+    "filename": "中文 照片 \"样例\".png"
+  },
+  {
+    "name": "claude-file-2",
+    "engine": "claude",
+    "text": "文件引用：@/work/a\\b.txt",
+    "path": "/work/a\\b.txt",
+    "filename": "a\\b.txt"
+  },
+  {
+    "name": "claude-file-3",
+    "engine": "claude",
+    "text": "文件引用：@\"/work/space \\\\ \\\"quotes\\\" & <tag>.pdf\"",
+    "path": "/work/space \\ \"quotes\" & <tag>.pdf",
+    "filename": "space \\ \"quotes\" & <tag>.pdf"
+  },
+  {
+    "name": "claude-file-4",
+    "engine": "claude",
+    "text": "文件引用：@/work/用户/😃.txt",
+    "path": "/work/用户/😃.txt",
+    "filename": "😃.txt"
+  },
+  {
+    "name": "claude-image-5",
+    "engine": "claude",
+    "text": "请用 Read查看图片：@/work/English.txt",
+    "path": "/work/English.txt",
+    "filename": "English.txt"
+  },
+  {
+    "name": "claude-image-6",
+    "engine": "claude",
+    "text": "请用 Read查看图片：@\"/work/中文 照片 \\\"样例\\\".png\"",
+    "path": "/work/中文 照片 \"样例\".png",
+    "filename": "中文 照片 \"样例\".png"
+  },
+  {
+    "name": "claude-image-7",
+    "engine": "claude",
+    "text": "请用 Read查看图片：@/work/a\\b.txt",
+    "path": "/work/a\\b.txt",
+    "filename": "a\\b.txt"
+  },
+  {
+    "name": "claude-image-8",
+    "engine": "claude",
+    "text": "请用 Read查看图片：@\"/work/space \\\\ \\\"quotes\\\" & <tag>.pdf\"",
+    "path": "/work/space \\ \"quotes\" & <tag>.pdf",
+    "filename": "space \\ \"quotes\" & <tag>.pdf"
+  },
+  {
+    "name": "claude-image-9",
+    "engine": "claude",
+    "text": "请用 Read查看图片：@/work/用户/😃.txt",
+    "path": "/work/用户/😃.txt",
+    "filename": "😃.txt"
+  },
+  {
+    "name": "codex-file-10",
+    "engine": "codex",
+    "text": "文件引用：\"/work/English.txt\"",
+    "path": "/work/English.txt",
+    "filename": "English.txt"
+  },
+  {
+    "name": "codex-file-11",
+    "engine": "codex",
+    "text": "文件引用：\"/work/中文 照片 \\\"样例\\\".png\"",
+    "path": "/work/中文 照片 \"样例\".png",
+    "filename": "中文 照片 \"样例\".png"
+  },
+  {
+    "name": "codex-file-12",
+    "engine": "codex",
+    "text": "文件引用：\"/work/a\\\\b.txt\"",
+    "path": "/work/a\\b.txt",
+    "filename": "a\\b.txt"
+  },
+  {
+    "name": "codex-file-13",
+    "engine": "codex",
+    "text": "文件引用：\"/work/space \\\\ \\\"quotes\\\" & <tag>.pdf\"",
+    "path": "/work/space \\ \"quotes\" & <tag>.pdf",
+    "filename": "space \\ \"quotes\" & <tag>.pdf"
+  },
+  {
+    "name": "codex-file-14",
+    "engine": "codex",
+    "text": "文件引用：\"/work/用户/😃.txt\"",
+    "path": "/work/用户/😃.txt",
+    "filename": "😃.txt"
+  },
+  {
+    "name": "codex-image-15",
+    "engine": "codex",
+    "text": "请用图片查看工具查看图片：\"/work/English.txt\"",
+    "path": "/work/English.txt",
+    "filename": "English.txt"
+  },
+  {
+    "name": "codex-image-16",
+    "engine": "codex",
+    "text": "请用图片查看工具查看图片：\"/work/中文 照片 \\\"样例\\\".png\"",
+    "path": "/work/中文 照片 \"样例\".png",
+    "filename": "中文 照片 \"样例\".png"
+  },
+  {
+    "name": "codex-image-17",
+    "engine": "codex",
+    "text": "请用图片查看工具查看图片：\"/work/a\\\\b.txt\"",
+    "path": "/work/a\\b.txt",
+    "filename": "a\\b.txt"
+  },
+  {
+    "name": "codex-image-18",
+    "engine": "codex",
+    "text": "请用图片查看工具查看图片：\"/work/space \\\\ \\\"quotes\\\" & <tag>.pdf\"",
+    "path": "/work/space \\ \"quotes\" & <tag>.pdf",
+    "filename": "space \\ \"quotes\" & <tag>.pdf"
+  },
+  {
+    "name": "codex-image-19",
+    "engine": "codex",
+    "text": "请用图片查看工具查看图片：\"/work/用户/😃.txt\"",
+    "path": "/work/用户/😃.txt",
+    "filename": "😃.txt"
+  }
+]

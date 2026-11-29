@@ -1,0 +1,149 @@
+{
+  "comment": "FT18-01: an Agent's notification level applied to the host's two switches. loomd notify.Personal (internal/notify/levels_test.go) and LoomKit AgentNotificationSettings.applying (AgentNotificationsTests) both read this table. Unknown levels follow the switches.",
+  "cases": [
+    {
+      "level": "",
+      "needsYou": true,
+      "done": true,
+      "want": {
+        "needsYou": true,
+        "done": true
+      }
+    },
+    {
+      "level": "",
+      "needsYou": true,
+      "done": false,
+      "want": {
+        "needsYou": true,
+        "done": false
+      }
+    },
+    {
+      "level": "",
+      "needsYou": false,
+      "done": true,
+      "want": {
+        "needsYou": false,
+        "done": true
+      }
+    },
+    {
+      "level": "",
+      "needsYou": false,
+      "done": false,
+      "want": {
+        "needsYou": false,
+        "done": false
+      }
+    },
+    {
+      "level": "all",
+      "needsYou": true,
+      "done": true,
+      "want": {
+        "needsYou": true,
+        "done": true
+      }
+    },
+    {
+      "level": "all",
+      "needsYou": true,
+      "done": false,
+      "want": {
+        "needsYou": true,
+        "done": true
+      }
+    },
+    {
+      "level": "all",
+      "needsYou": false,
+      "done": true,
+      "want": {
+        "needsYou": true,
+        "done": true
+      }
+    },
+    {
+      "level": "all",
+      "needsYou": false,
+      "done": false,
+      "want": {
+        "needsYou": true,
+        "done": true
+      }
+    },
+    {
+      "level": "needs",
+      "needsYou": true,
+      "done": true,
+      "want": {
+        "needsYou": true,
+        "done": false
+      }
+    },
+    {
+      "level": "needs",
+      "needsYou": true,
+      "done": false,
+      "want": {
+        "needsYou": true,
+        "done": false
+      }
+    },
+    {
+      "level": "needs",
+      "needsYou": false,
+      "done": true,
+      "want": {
+        "needsYou": true,
+        "done": false
+      }
+    },
+    {
+      "level": "needs",
+      "needsYou": false,
+      "done": false,
+      "want": {
+        "needsYou": true,
+        "done": false
+      }
+    },
+    {
+      "level": "mute",
+      "needsYou": true,
+      "done": true,
+      "want": {
+        "needsYou": true,
+        "done": true
+      }
+    },
+    {
+      "level": "mute",
+      "needsYou": true,
+      "done": false,
+      "want": {
+        "needsYou": true,
+        "done": false
+      }
+    },
+    {
+      "level": "mute",
+      "needsYou": false,
+      "done": true,
+      "want": {
+        "needsYou": false,
+        "done": true
+      }
+    },
+    {
+      "level": "mute",
+      "needsYou": false,
+      "done": false,
+      "want": {
+        "needsYou": false,
+        "done": false
+      }
+    }
+  ]
+}

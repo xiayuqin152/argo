@@ -1,0 +1,79 @@
+/* 每日回顾 (v1.46): compact overlay + the settings group under 通知外发. */
+.dialog.dg-dialog { width: min(760px, 94vw); }
+.dg-wrap { min-width: 0; }
+.dg-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.dg-toolbar { display: flex; gap: 4px; }
+.dg-range { border: 1px solid var(--border); background: transparent; color: var(--muted-foreground); border-radius: 5px; padding: 2px 8px; font-size: var(--fs-sm); cursor: pointer; }
+.dg-range.on { background: color-mix(in oklab, var(--link) 14%, transparent); border-color: var(--link); color: var(--foreground); }
+.dg-actions { display: flex; gap: 6px; }
+.dg-status { font-size: var(--fs-sm); color: var(--muted-foreground); margin: 2px 0 8px; }
+.dg-body { max-height: 62vh; overflow: auto; padding-right: 2px; }
+.dg-ws { border: 1px solid var(--border); border-radius: 7px; margin-bottom: 8px; background: color-mix(in oklab, var(--foreground) 2%, transparent); }
+.dg-ws > summary { list-style: none; cursor: pointer; display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 6px 9px; }
+.dg-ws > summary::-webkit-details-marker { display: none; }
+.dg-ws-name { font-weight: 600; font-size: var(--fs-md); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dg-ws-counts { flex: none; font-size: var(--fs-sm); color: var(--muted-foreground); }
+.dg-ws-body { padding: 0 9px 7px; }
+.dg-section h4 { margin: 7px 0 3px; font-size: var(--fs-sm); color: var(--muted-foreground); font-weight: 600; }
+.dg-list { list-style: none; margin: 0; padding: 0; }
+.dg-row { display: flex; align-items: baseline; gap: 6px; min-width: 0; padding: 1px 0; font-size: var(--fs-md); }
+.dg-title { flex: 0 1 auto; max-width: 42%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dg-meta { flex: 1; min-width: 0; color: var(--muted-foreground); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dg-tag { flex: none; font-size: var(--fs-xs); line-height: 16px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--border); color: var(--muted-foreground); }
+.dg-tag.wait { color: var(--agent-question-text); border-color: currentColor; }
+.dg-tag.bad { color: var(--agent-error-text); border-color: currentColor; }
+.dg-tag.warn { color: var(--agent-working); border-color: currentColor; }
+.dg-tag.run { color: var(--link); border-color: currentColor; }
+.dg-tag.done { color: var(--muted-foreground); }
+.dg-tag.race { color: var(--link); border-color: currentColor; }
+.dg-usage, .dg-todos, .dg-notes { border-top: 1px solid var(--border); margin-top: 8px; padding-top: 7px; }
+.dg-usage h3, .dg-todos h3, .dg-notes h3 { margin: 0 0 5px; font-size: var(--fs-md); }
+.dg-metrics { display: flex; gap: 12px; flex-wrap: wrap; font-size: var(--fs-sm); color: var(--muted-foreground); margin-bottom: 5px; }
+.dg-usage-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.dg-usage-col h4 { margin: 0 0 3px; font-size: var(--fs-sm); font-weight: 600; }
+.dg-empty { color: var(--muted-foreground); font-size: var(--fs-sm); margin: 3px 0; }
+.dg-warnings { margin-top: 7px; font-size: var(--fs-sm); color: var(--muted-foreground); }
+.dg-settings { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 10px; }
+.dg-settings-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.dg-settings-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin: 8px 0; }
+.dg-settings-row select { max-width: 220px; min-width: 0; }
+.dg-field { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; }
+.dg-targets { display: flex; flex-direction: column; gap: 3px; }
+.dg-check { display: inline-flex; align-items: center; gap: 5px; font-size: var(--fs-sm); }
+.dg-check input.text { width: 64px; height: 26px; padding: 0 6px; font-variant-numeric: tabular-nums; }
+.dg-kind { color: var(--muted-foreground); font-size: var(--fs-xs); }
+.dg-last { font-size: var(--fs-sm); color: var(--muted-foreground); margin-top: 5px; }
+.dg-last.bad { color: var(--status-bad); }
+/* WF-19: rows open their Agent/task; the status-bar 「昨天没做完」 entry. */
+.dg-row.dg-link { cursor: pointer; border-radius: 4px; padding: 1px 3px; margin: 0 -3px; }
+.dg-row.dg-link:hover { background: color-mix(in oklab, var(--accent) 50%, transparent); }
+.dg-row.dg-link:focus-visible { outline: 2px solid var(--ring, var(--link)); outline-offset: -1px; }
+/* FT4-05: a command row sits under its Agent's row. */
+.dg-row.dg-effect { padding-left: 18px; }
+.dg-row.dg-effect .dg-when { flex: none; font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
+.sb-item.dg-hint { gap: 2px; padding: 0 2px; color: var(--status-warn); }
+.dg-hint button { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 4px; border: 0; border-radius: var(--radius-xs); background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.dg-hint button:hover { background: color-mix(in oklab, var(--accent) 50%, transparent); }
+.dg-hint .dg-hint-close { padding: 0 2px; color: var(--muted-foreground); }
+/* FT24-02 合入 and FT32-05 empty-state ranges. */
+.dg-merged { border-top: 1px solid var(--border); padding-top: 8px; margin-top: 8px; }
+.dg-merged h3 { margin: 0 0 4px; font-size: var(--fs-md); }
+.dg-merged-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.dg-merged-head .dg-ws-counts { margin-left: auto; }
+.dg-branch { height: 20px; padding: 0 6px; font-size: var(--fs-sm); font-family: var(--font-mono, monospace); }
+.dg-merged .dg-check { flex: 1 1 auto; min-width: 0; }
+.dg-merged .dg-check .dg-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dg-empty-state { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dg-empty-acts { display: inline-flex; gap: 6px; }
+/* FT148-01/03, FT142-03. */
+.dg-local { margin: 2px 0 4px; font-size: var(--fs-sm); color: var(--muted-foreground); }
+.dg-open > summary { font-size: var(--fs-sm); color: var(--muted-foreground); cursor: pointer; margin: 6px 0 2px; }
+.dg-answer { flex: none; height: 20px; padding: 0 6px; font-size: var(--fs-sm); margin-left: auto; }
+.dg-settings-row .dg-check { white-space: nowrap; }
+/* FT44-04 留给自己的话 (the user's own notes) and FT24-03 per-Agent usage. */
+.dg-self-notes { margin-bottom: 8px; }
+.dg-self-notes h3 { margin: 0 0 4px; font-size: var(--fs-md); }
+.dg-note { flex: 0 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: 3px; color: var(--foreground); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dg-note svg { flex: none; width: 11px; height: 11px; color: var(--muted-foreground); }
+.dg-usage-agents { margin-top: 7px; }
+.dg-usage-agents h4 { margin: 0 0 3px; font-size: var(--fs-sm); font-weight: 600; }

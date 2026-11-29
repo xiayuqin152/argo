@@ -1,0 +1,35 @@
+{
+  "at": "2026-11-01T04:45:43.564Z",
+  "command": "node prototypes/browser-server/verify-presence-close.mjs",
+  "scope": "one real SSE; no DPR/input/full-matrix or user browser access",
+  "receipt": {
+    "presenceConnected": true,
+    "heartbeatsBeforeClose": 1,
+    "agentCloseHTTP": 200,
+    "sseEOF": true,
+    "sseClose": true,
+    "serverResponseEnded": true,
+    "heartbeatTimerDestroyed": true,
+    "quietWindowMs": 2100,
+    "heartbeatsAfterQuietWindow": 1,
+    "sessionRemoved": true,
+    "ownerReferencesCleared": true,
+    "tabRemovedFromAPIStateAndCDP": true,
+    "runCurrentTabCleared": true
+  },
+  "cleanup": [
+    {
+      "pid": 2052834,
+      "code": 0,
+      "signal": null
+    },
+    {
+      "pid": 2053064,
+      "code": 0,
+      "signal": null
+    }
+  ],
+  "cleanupComplete": true,
+  "privateTestProfilesRemoved": true,
+  "status": "pass"
+}

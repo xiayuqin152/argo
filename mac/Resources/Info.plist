@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleDisplayName</key>
+	<string>Argo</string>
+	<key>CFBundleExecutable</key>
+	<string>Argo</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>dev.loom.Loom</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Argo</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>__VERSION__</string>
+	<key>CFBundleVersion</key>
+	<string>__BUILD__</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>dev.loom.Loom.attention</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>argo</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSSupportsAutomaticTermination</key>
+	<false/>
+	<key>NSSupportsSuddenTermination</key>
+	<false/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Argo 直连局域网或内网里的远程（Argo 网关）。</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>开启「Mac 能力」后，远程上的 Agent 可以读写你授权的文件夹（包括桌面）。</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>开启「Mac 能力」后，远程上的 Agent 可以读写你授权的文件夹（包括文稿）。</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>开启「Mac 能力」后，远程上的 Agent 可以读写你授权的文件夹（包括下载）。</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>开启「Mac 能力」后，远程上的 Agent 可以读写你授权的、位于移动磁盘上的文件夹。</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>开启「Mac 能力」后，远程上的 Agent 可以读写你授权的、位于网络磁盘上的文件夹。</string>
+	<key>NSServices</key>
+	<array>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>发给 Argo Agent</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>sendToAgent</string>
+			<key>NSPortName</key>
+			<string>Argo</string>
+			<key>NSSendTypes</key>
+			<array>
+				<string>public.utf8-plain-text</string>
+				<string>NSStringPboardType</string>
+			</array>
+		</dict>
+	</array>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+</dict>
+</plist>

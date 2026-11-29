@@ -1,0 +1,21 @@
+/* 设置 › 外部 App：自定义 App 的一行两个输入框和保存工具条。其余沿用
+   .set-row / .set-group / .btn。 */
+.oi-rows { display: flex; flex-direction: column; gap: 8px; margin: 8px 0 12px; }
+
+.oi-row { gap: 8px; }
+
+.oi-row .oi-label { flex: 0 1 220px; min-width: 130px; }
+
+.oi-row .oi-command { flex: 1 1 320px; min-width: 160px; font-family: var(--font-mono); }
+
+.oi-row > .btn { flex: none; }
+
+.oi-row small.warn { color: var(--status-warn); }
+
+.oi-state { flex: none; color: var(--muted-foreground); font-size: var(--fs-md); }
+
+.oi-state.ok { color: var(--status-ok); }
+
+.oi-toolbar { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+
+/* The menu's header row is supplied by .menu .mh; nothing extra needed. */

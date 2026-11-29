@@ -1,0 +1,289 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"loom/internal/agent/providers"
+	"loom/internal/rgdist/rgtest"
+	"loom/internal/workspace"
+	"loom/internal/workspace/workspacetest"
+)
+
+// writeLongClaudeSession writes n turns, each a question, an answer, a tool
+// call and its output, and returns the transcript path.
+func writeLongClaudeSession(t *testing.T, home, cwd, id string, n int) string {
+	t.Helper()
+	var b strings.Builder
+	line := func(v map[string]any) {
+		v["sessionId"], v["cwd"] = id, cwd
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(raw)
+		b.WriteByte('\n')
+	}
+	for i := 0; i < n; i++ {
+		// Native records of one turn are milliseconds apart; process()
+		// orders steps between messages by time.
+		at := func(ms int) string { return fmt.Sprintf("2026-11-01T10:%02d:%02d.%03dZ", i/60, i%60, ms) }
+		line(map[string]any{"type": "user", "timestamp": at(0), "uuid": fmt.Sprintf("u%d", i), "message": map[string]any{"role": "user", "content": fmt.Sprintf("问题 %d", i)}})
+		line(map[string]any{"type": "assistant", "timestamp": at(1), "uuid": fmt.Sprintf("t%d", i), "message": map[string]any{"role": "assistant", "content": []any{
+			map[string]any{"type": "tool_use", "id": fmt.Sprintf("call%d", i), "name": "Bash", "input": map[string]any{"command": fmt.Sprintf("make check%d", i)}},
+		}}})
+		line(map[string]any{"type": "user", "timestamp": at(2), "uuid": fmt.Sprintf("r%d", i), "message": map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": fmt.Sprintf("call%d", i), "content": strings.Repeat("输出", 500)},
+		}}})
+		line(map[string]any{"type": "assistant", "timestamp": at(3), "uuid": fmt.Sprintf("a%d", i), "message": map[string]any{"role": "assistant", "content": []any{
+			map[string]any{"type": "text", "text": fmt.Sprintf("回答 %d\n\n```go\nfmt.Println(%d)\n```", i, i)},
+		}}})
+	}
+	path := filepath.Join(home, ".claude", "projects", providers.ClaudeProjectPath(cwd), id+".jsonl")
+	write(t, path, b.String())
+	return path
+}
+
+func pageMessages(v sessionPageView) []string {
+	var out []string
+	for _, it := range v.Items {
+		if it.Type == "message" {
+			out = append(out, it.Text)
+		}
+	}
+	return out
+}
+
+// turnOrder is a writeLongClaudeSession message's position.
+func turnOrder(text string) int {
+	var i int
+	if _, err := fmt.Sscanf(text, "问题 %d", &i); err == nil {
+		return 2 * i
+	}
+	fmt.Sscanf(text, "回答 %d", &i)
+	return 2*i + 1
+}
+
+func TestSessionPageReadsFromTheEndAndPagesBack(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, home := newVaultBodyCacheServer(t)
+	root := sessionRoot(t, &env{home: home}, "api")
+	view, err := workspacetest.Create(s.WS, "page", []workspace.Root{{Path: root}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := view.ID
+	request := func(target string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, target, nil)
+		r.SetPathValue("id", strings.Split(r.URL.Path, "/")[3])
+		w := httptest.NewRecorder()
+		s.sessionPage(w, r)
+		return w
+	}
+	read := func(target string) sessionPageView {
+		t.Helper()
+		w := request(target)
+		var got sessionPageView
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+			t.Fatalf("transcript: %d %s", w.Code, w.Body)
+		}
+		return got
+	}
+	id := "5f0c6a7e-2222-4000-8000-000000000001"
+	writeLongClaudeSession(t, home, root, id, 60)
+	if err := s.sessions.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/sessions/" + id + "/transcript?engine=claude&ws=" + ws
+
+	last := read(base)
+	msgs := pageMessages(last)
+	if len(msgs) == 0 || !strings.HasPrefix(msgs[len(msgs)-1], "回答 59") || !strings.Contains(msgs[len(msgs)-1], "```go") {
+		t.Fatalf("last page ends with the last answer, Markdown kept: %q", msgs)
+	}
+	if !last.Older || last.Newer || last.Start == 0 || last.Context != "root:"+root || last.Title == "" {
+		t.Fatalf("last page: older=%v newer=%v start=%d context=%q title=%q", last.Older, last.Newer, last.Start, last.Context, last.Title)
+	}
+	// Tool calls fold into a steps block between the messages.
+	steps := 0
+	for i, it := range last.Items {
+		if it.Type == "steps" {
+			steps++
+			if i == 0 || last.Items[i-1].Type != "message" || last.Items[i-1].Role != "user" || !strings.Contains(it.Steps[0].Text, "make check") {
+				t.Fatalf("steps block %d: %+v", i, it)
+			}
+		}
+	}
+	if steps == 0 {
+		t.Fatalf("no steps block: %+v", last.Items)
+	}
+
+	older := read(base + fmt.Sprintf("&before=%d", last.Start))
+	om := pageMessages(older)
+	if len(om) == 0 || older.End != last.Start || !older.Newer {
+		t.Fatalf("older page: %q end %d (want %d)", om, older.End, last.Start)
+	}
+	if turnOrder(om[len(om)-1])+1 != turnOrder(msgs[0]) {
+		t.Fatalf("pages do not join: older ends %q, last starts %q", om[len(om)-1], msgs[0])
+	}
+	newer := read(base + fmt.Sprintf("&after=%d", older.End))
+	if got := pageMessages(newer); len(got) == 0 || got[0] != msgs[0] {
+		t.Fatalf("after joins the older page to the last one: %q vs %q", got, msgs[0])
+	}
+
+	for target, want := range map[string]int{
+		base + "&before=7":         http.StatusBadRequest,
+		base + "&before=-1":        http.StatusBadRequest,
+		base + "&before=0&after=0": http.StatusBadRequest,
+		"/api/sessions/" + id + "/transcript?engine=other&ws=" + ws: http.StatusBadRequest,
+		"/api/sessions/" + id + "/transcript":                       http.StatusBadRequest, // no ws
+		"/api/sessions/nope/transcript?ws=" + ws:                    http.StatusNotFound,
+		"/api/sessions/" + id + "/transcript?ws=nosuch":             http.StatusNotFound,
+	} {
+		if w := request(target); w.Code != want {
+			t.Fatalf("%s: %d %s, want %d", target, w.Code, w.Body, want)
+		}
+	}
+
+	// A session of another workspace is not readable through this one.
+	other := sessionRoot(t, &env{home: home}, "elsewhere")
+	outsideID := "5f0c6a7e-2222-4000-8000-000000000002"
+	writeLongClaudeSession(t, home, other, outsideID, 1)
+	if err := s.sessions.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if w := request("/api/sessions/" + outsideID + "/transcript?ws=" + ws); w.Code != http.StatusNotFound {
+		t.Fatalf("outside session: %d %s", w.Code, w.Body)
+	}
+}
+
+// A root saved through a symlink (/home/u → /srv/data/home/u) must own the
+// sessions the CLIs record under the resolved path: in the library, in the
+// workspace-scoped search and on the read-only page (S3, same as US-02).
+func TestSessionLibraryMatchesASymlinkedRoot(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	rg := rgtest.Require(t)
+	e := newEnv(t)
+	real := sessionRoot(t, e, "srvdata-api")
+	link := filepath.Join(e.home, "work", "api-link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	ws := e.workspace(link)
+	id := "5f0c6a7e-3333-4000-8000-000000000001"
+	writeClaudeSession(t, e.home, real+"/src", id, "排查 SYMNEEDLE", "软链会话")
+	outside := sessionRoot(t, e, "other")
+	writeClaudeSession(t, e.home, outside, "5f0c6a7e-3333-4000-8000-000000000002", "别处 SYMNEEDLE", "别处")
+
+	var list []sessionView
+	e.api(http.MethodGet, "/api/sessions?ws="+ws, nil, &list)
+	if len(list) != 1 || list[0].ID != id || list[0].Context != "root:"+link {
+		t.Fatalf("symlinked root lists the resolved cwd with the saved context: %+v", list)
+	}
+
+	e.s.RG = func() string { return rg }
+	var res struct {
+		Sessions []struct {
+			ID   string `json:"id"`
+			Kind string `json:"kind"`
+		} `json:"sessions"`
+	}
+	e.api(http.MethodGet, "/api/sessions/search?q=SYMNEEDLE&ws="+url.QueryEscape(ws), nil, &res)
+	if len(res.Sessions) != 1 || res.Sessions[0].ID != id || res.Sessions[0].Kind != "interactive" {
+		t.Fatalf("ws-scoped search: %+v", res.Sessions)
+	}
+	e.api(http.MethodGet, "/api/sessions/search?q=SYMNEEDLE", nil, &res)
+	if len(res.Sessions) != 2 {
+		t.Fatalf("search without ws covers every transcript: %+v", res.Sessions)
+	}
+	if w := e.do(http.MethodGet, "/api/sessions/search?q=SYMNEEDLE&ws=nosuch", nil, bearer); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown ws: %d %s", w.Code, w.Body)
+	}
+
+	var page sessionPageView
+	e.api(http.MethodGet, "/api/sessions/"+id+"/transcript?ws="+ws, nil, &page)
+	if got := pageMessages(page); len(got) != 2 || got[0] != "排查 SYMNEEDLE" || page.Context != "root:"+link {
+		t.Fatalf("page: %q context %q", got, page.Context)
+	}
+}
+
+// FT32-02: the library says where it looked, how many sessions each place
+// holds and how many belong elsewhere, and names a wrapper CLI that did not
+// declare its session directory.
+func TestSessionSourcesExplainAnEmptyLibrary(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"), `{"profiles":[`+
+		`{"name":"FakeWrap","engine":"claude","command":"fakewrap"},`+
+		`{"name":"FakeDeclared","engine":"codex","command":"fakedeclared","native_home":"`+filepath.Join(e.home, "declared")+`"},`+
+		`{"name":"FakeClaude","engine":"claude","command":"/opt/x/claude"}]}`)
+	empty := sessionRoot(t, e, "empty")
+	other := sessionRoot(t, e, "other")
+	ws := e.workspace(empty)
+	e.workspace(other)
+	writeClaudeSession(t, e.home, other, "5f0c6a7e-5555-4000-8000-000000000001", "别处", "别处")
+	writeClaudeSession(t, e.home, sessionRoot(t, e, "nowhere"), "5f0c6a7e-5555-4000-8000-000000000002", "无处", "无处")
+	var v sessionSourcesView
+	e.api(http.MethodGet, "/api/sessions/sources?ws="+ws, nil, &v)
+	dirs := map[string]int{}
+	for _, d := range v.Dirs {
+		dirs[d.Engine+" "+d.Path] = d.Sessions
+	}
+	want := map[string]int{"claude ~/.claude/projects": 2, "codex ~/.codex/sessions": 0, "codex ~/declared/sessions": 0}
+	for k, n := range want {
+		if got, ok := dirs[k]; !ok || got != n {
+			t.Fatalf("dirs %v, want %v", dirs, want)
+		}
+	}
+	if v.Here != 0 || v.Elsewhere != 1 || v.Unassigned != 1 {
+		t.Fatalf("split: here %d elsewhere %d unassigned %d", v.Here, v.Elsewhere, v.Unassigned)
+	}
+	var undeclared []string
+	for _, u := range v.Undeclared {
+		undeclared = append(undeclared, u.Profile)
+	}
+	if !slices.Contains(undeclared, "FakeWrap") || slices.Contains(undeclared, "FakeDeclared") || slices.Contains(undeclared, "FakeClaude") {
+		t.Fatalf("undeclared wrappers: %v", undeclared)
+	}
+	if w := e.do(http.MethodGet, "/api/sessions/sources", nil, bearer); w.Code != http.StatusBadRequest {
+		t.Fatalf("missing ws: %d", w.Code)
+	}
+}
+
+// ~ is shown for a path under home in either spelling of a symlinked home.
+func TestTildePath(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "srvdata", "u")
+	if err := os.MkdirAll(real, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "u")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{
+		filepath.Join(link, ".claude", "projects"): "~/.claude/projects",
+		filepath.Join(real, ".codex", "sessions"):  "~/.codex/sessions",
+		filepath.Join(base, "u2", ".claude"):       filepath.Join(base, "u2", ".claude"),
+		"/opt/x":                                   "/opt/x",
+	} {
+		if got := tildePath(path, link); got != want {
+			t.Errorf("tildePath(%q) = %q, want %q", path, got, want)
+		}
+	}
+}

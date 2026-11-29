@@ -1,0 +1,31 @@
+/* Budget guard: the pane-head chip and the menu-styled threshold panel.
+   Both themes use the shared tokens, so no separate dark overrides are needed. */
+.pane-budget {
+  flex: none; height: 18px; padding: 0 6px; box-sizing: border-box; max-width: 110px;
+  display: inline-flex; align-items: center; gap: 3px; overflow: hidden; white-space: nowrap;
+  color: var(--muted-foreground); background: none; font: inherit; font-size: var(--fs-sm);
+  border: 1px solid var(--input); border-radius: var(--radius-xs); cursor: pointer;
+}
+.pane-budget:hover { color: var(--foreground); border-color: var(--ring); }
+.pane-budget.warn { color: var(--status-warn); border-color: color-mix(in srgb, var(--status-warn) 45%, var(--border)); }
+@container pane (max-width: 420px) {
+  .pane-head .pane-budget { display: none; }
+}
+
+.budget-pop { position: fixed; width: 330px; max-width: calc(100vw - 16px); padding: 10px 12px 8px;
+  display: flex; flex-direction: column; gap: 8px; z-index: 80; }
+.budget-head { display: flex; align-items: center; gap: 8px; }
+.budget-head strong { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-sm); }
+.budget-notice { border: 1px solid color-mix(in srgb, var(--status-warn) 45%, var(--border)); border-radius: var(--radius-sm); padding: 6px 8px; display: flex; flex-direction: column; gap: 6px; }
+.budget-notice-text { color: var(--status-warn); font-size: var(--fs-sm); }
+.budget-notice-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+.budget-now { display: flex; flex-direction: column; gap: 2px; font-size: var(--fs-sm); color: var(--muted-foreground); }
+.budget-now-row { display: flex; justify-content: space-between; gap: 12px; }
+.budget-now-value { color: var(--foreground); font-variant-numeric: tabular-nums; }
+.budget-hint, .budget-help { margin: 0; color: var(--muted-foreground); font-size: var(--fs-xs); line-height: 1.45; }
+.budget-fields { display: flex; flex-direction: column; gap: 6px; }
+.budget-field { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); }
+.budget-label { flex: 0 0 72px; color: var(--muted-foreground); }
+.budget-input { flex: 1 1 auto; min-width: 0; }
+.budget-unit { flex: none; color: var(--muted-foreground); font-size: var(--fs-xs); min-width: 28px; }
+.budget-acts { display: flex; justify-content: flex-end; gap: 6px; }

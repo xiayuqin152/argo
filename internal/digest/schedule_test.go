@@ -1,0 +1,472 @@
+package digest
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type fakeSender struct {
+	mu      sync.Mutex
+	calls   [][3]string // title, markdown, plain
+	results []DeliveryState
+}
+
+func (f *fakeSender) SendDigest(targets []string, title, markdown, plain string) []DeliveryState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, [3]string{title, markdown, plain})
+	if f.results != nil {
+		return append([]DeliveryState{}, f.results...)
+	}
+	out := make([]DeliveryState, len(targets))
+	for i, id := range targets {
+		out[i] = DeliveryState{Target: id, OK: true, At: time.Now()}
+	}
+	return out
+}
+
+func (f *fakeSender) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func contentBuilder(w Window, ws string, _ map[string]string) (Report, error) {
+	// A schedule round is a change in the window; usage alone is not (FT148-04).
+	return Report{From: w.From, To: w.To, Timezone: w.Loc.String(), Usage: Usage{HasData: true, Total: 1},
+		Workspaces: []WorkspaceReport{{Name: "A", Schedules: []ScheduleRun{{ID: "r", Name: "日报", Status: "done", Plan: w.From}}}}}, nil
+}
+
+func emptyBuilder(w Window, ws string, _ map[string]string) (Report, error) {
+	return Report{From: w.From, To: w.To, Timezone: w.Loc.String()}, nil
+}
+
+func newTestService(t *testing.T, now *time.Time, build Builder, send Sender) *Service {
+	t.Helper()
+	dir := t.TempDir()
+	svc, err := New(Options{
+		ConfigFile:   filepath.Join(dir, "digest.json"),
+		StateFile:    filepath.Join(dir, "state.json"),
+		Now:          func() time.Time { return *now },
+		Loc:          loc(t),
+		Build:        build,
+		Send:         send,
+		TickInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc
+}
+
+func enable(t *testing.T, svc *Service, now time.Time) {
+	t.Helper()
+	if _, err := svc.Save(Config{Enabled: true, Time: "19:00", Targets: []string{"t1"}, OnlyWhenContent: true}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestScheduleSendsOnceAtPlanAndSurvivesRestart(t *testing.T) {
+	now := at(t, "2026-11-02T18:00:00+08:00")
+	send := &fakeSender{}
+	svc := newTestService(t, &now, contentBuilder, send)
+	enable(t, svc, now)
+	if s := svc.Settings(); s.NextPlan == nil || !s.NextPlan.Equal(at(t, "2026-11-02T19:00:00+08:00")) {
+		t.Fatalf("nextPlan = %v", s.NextPlan)
+	}
+	svc.Tick(at(t, "2026-11-02T18:59:00+08:00"))
+	if send.count() != 0 {
+		t.Fatal("sent before the plan")
+	}
+	svc.Tick(at(t, "2026-11-02T19:00:00+08:00"))
+	if send.count() != 1 {
+		t.Fatalf("sent %d times at the plan, want 1", send.count())
+	}
+	svc.Tick(at(t, "2026-11-02T19:00:30+08:00"))
+	if send.count() != 1 {
+		t.Fatal("sent twice in the same plan")
+	}
+	if s := svc.Settings(); s.LastSentPlan == nil || !s.LastSentPlan.Equal(at(t, "2026-11-02T19:00:00+08:00")) || !s.LastOK {
+		t.Fatalf("settings = %#v", s)
+	}
+
+	// A new process reading the same files must not resend the plan.
+	dir := filepath.Dir(svc.opts.ConfigFile)
+	restarted, err := New(Options{
+		ConfigFile: svc.opts.ConfigFile, StateFile: svc.opts.StateFile,
+		Now: func() time.Time { return at(t, "2026-11-02T19:05:00+08:00") }, Loc: loc(t),
+		Build: contentBuilder, Send: send,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dir
+	restarted.Tick(at(t, "2026-11-02T19:05:00+08:00"))
+	if send.count() != 1 {
+		t.Fatalf("restart resent: %d", send.count())
+	}
+
+	// The next day sends again.
+	now = at(t, "2026-11-03T19:00:00+08:00")
+	restarted.Tick(now)
+	if send.count() != 2 {
+		t.Fatalf("next day sent %d total, want 2", send.count())
+	}
+}
+
+func TestScheduleSkipsOfflinePlanAndNotesIt(t *testing.T) {
+	now := at(t, "2026-11-02T20:00:00+08:00")
+	send := &fakeSender{}
+	svc := newTestService(t, &now, contentBuilder, send)
+	configKind.Write(svc.opts.ConfigFile, Config{Version: 1, Enabled: true, Time: "19:00", Targets: []string{"t1"}, OnlyWhenContent: true})
+	stateKind.Write(svc.opts.StateFile, ScheduleState{Version: 1, NextPlan: timePtr(at(t, "2026-11-02T19:00:00+08:00"))})
+	restarted, err := New(Options{
+		ConfigFile: svc.opts.ConfigFile, StateFile: svc.opts.StateFile,
+		Now: func() time.Time { return now }, Loc: loc(t), Build: contentBuilder, Send: send,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.tick(now, true) // startup after the plan
+	if send.count() != 0 {
+		t.Fatal("a startup after the plan must not send late")
+	}
+	s := restarted.Settings()
+	if len(s.Missed) != 1 || !s.Missed[0].Equal(at(t, "2026-11-02T19:00:00+08:00")) {
+		t.Fatalf("missed = %#v", s.Missed)
+	}
+	if s.NextPlan == nil || !s.NextPlan.Equal(at(t, "2026-11-03T19:00:00+08:00")) {
+		t.Fatalf("nextPlan = %v", s.NextPlan)
+	}
+	report, err := restarted.Report(Window{From: at(t, "2026-11-02T00:00:00+08:00"), To: now, Loc: loc(t)}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(report.Markdown(), "因 Argo 未运行已跳过") {
+		t.Fatalf("missed note missing:\n%s", report.Markdown())
+	}
+	// A successful manual delivery mentions and clears the note.
+	if _, err := restarted.SendNow([]string{"t1"}, Window{From: at(t, "2026-11-02T00:00:00+08:00"), To: now, Loc: loc(t)}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if s := restarted.Settings(); len(s.Missed) != 0 {
+		t.Fatalf("missed was not cleared: %#v", s.Missed)
+	}
+}
+
+func TestScheduleLateRuntimeTickWithinGraceSends(t *testing.T) {
+	now := at(t, "2026-11-02T18:00:00+08:00")
+	send := &fakeSender{}
+	svc := newTestService(t, &now, contentBuilder, send)
+	enable(t, svc, now)
+	svc.Tick(at(t, "2026-11-02T19:05:00+08:00")) // a runtime tick delayed 5m
+	if send.count() != 1 {
+		t.Fatalf("delayed tick did not send: %d", send.count())
+	}
+}
+
+func TestScheduleMissedAfterGraceDuringRuntime(t *testing.T) {
+	now := at(t, "2026-11-02T18:00:00+08:00")
+	send := &fakeSender{}
+	svc := newTestService(t, &now, contentBuilder, send)
+	enable(t, svc, now)
+	svc.Tick(at(t, "2026-11-02T19:20:00+08:00")) // 20m late
+	if send.count() != 0 {
+		t.Fatal("a tick past the grace window must skip")
+	}
+	if s := svc.Settings(); len(s.Missed) != 1 {
+		t.Fatalf("missed = %#v", s.Missed)
+	}
+}
+
+func TestScheduleFailureIsVisible(t *testing.T) {
+	now := at(t, "2026-11-02T18:00:00+08:00")
+	send := &fakeSender{results: []DeliveryState{{Target: "t1", Name: "群", OK: false, Status: 500, Error: "boom"}}}
+	svc := newTestService(t, &now, contentBuilder, send)
+	enable(t, svc, now)
+	svc.Tick(at(t, "2026-11-02T19:00:00+08:00"))
+	s := svc.Settings()
+	if s.LastOK || !strings.Contains(s.LastError, "群") || !strings.Contains(s.LastError, "boom") {
+		t.Fatalf("failure not visible: %#v", s)
+	}
+	if len(s.LastResults) != 1 || s.LastResults[0].Status != 500 {
+		t.Fatalf("lastResults = %#v", s.LastResults)
+	}
+}
+
+func TestScheduleOnlyWhenContentSkipsEmpty(t *testing.T) {
+	now := at(t, "2026-11-02T18:00:00+08:00")
+	send := &fakeSender{}
+	svc := newTestService(t, &now, emptyBuilder, send)
+	enable(t, svc, now)
+	svc.Tick(at(t, "2026-11-02T19:00:00+08:00"))
+	if send.count() != 0 {
+		t.Fatal("empty review was sent")
+	}
+	s := svc.Settings()
+	if s.LastSkipped != "empty" || !s.LastOK {
+		t.Fatalf("settings = %#v", s)
+	}
+}
+
+func TestSaveValidatesTargetsAndClock(t *testing.T) {
+	now := at(t, "2026-11-02T18:00:00+08:00")
+	svc := newTestService(t, &now, contentBuilder, &fakeSender{})
+	if _, err := svc.Save(Config{Enabled: true, Time: "19:00", Targets: nil}); err == nil {
+		t.Fatal("enabled with no target must fail")
+	}
+	if _, err := svc.Save(Config{Enabled: false, Time: "25:00"}); err == nil {
+		t.Fatal("invalid clock must fail")
+	}
+	if _, err := svc.Save(Config{Enabled: true, Time: " 7:05 ", Targets: []string{"t1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if s := svc.Settings(); s.Time != "07:05" {
+		t.Fatalf("time = %q", s.Time)
+	}
+}
+
+func TestScheduleRestartWithUnadvancedCursorDoesNotMarkMissed(t *testing.T) {
+	now := at(t, "2026-11-02T19:01:00+08:00")
+	plan := at(t, "2026-11-02T19:00:00+08:00")
+	send := &fakeSender{}
+	svc := newTestService(t, &now, contentBuilder, send)
+	configKind.Write(svc.opts.ConfigFile, Config{Version: 1, Enabled: true, Time: "19:00", Targets: []string{"t1"}, OnlyWhenContent: true})
+	stateKind.Write(svc.opts.StateFile, ScheduleState{Version: 1, NextPlan: timePtr(plan), LastSentPlan: timePtr(plan)})
+	restarted, err := New(Options{
+		ConfigFile: svc.opts.ConfigFile, StateFile: svc.opts.StateFile,
+		Now: func() time.Time { return now }, Loc: loc(t), Build: contentBuilder, Send: send,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.tick(now, true)
+	if send.count() != 0 {
+		t.Fatal("a plan already sent must not be sent again")
+	}
+	if s := restarted.Settings(); len(s.Missed) != 0 {
+		t.Fatalf("an already-sent plan was marked missed: %#v", s.Missed)
+	}
+	if s := restarted.Settings(); s.NextPlan == nil || !s.NextPlan.Equal(at(t, "2026-11-03T19:00:00+08:00")) {
+		t.Fatalf("cursor was not advanced: %v", s.NextPlan)
+	}
+}
+
+func TestCorruptOrNewerDigestFilesDoNotBlockStartup(t *testing.T) {
+	for _, tc := range []struct {
+		name, config, state string
+	}{
+		{"config-json", `{"enabled":`, ""},
+		{"config-version", `{"version":99}`, ""},
+		{"state-json", "", `{"version":`},
+		{"state-version", "", `{"version":99}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg, state := filepath.Join(dir, "digest.json"), filepath.Join(dir, "digest-schedule.json")
+			if tc.config != "" {
+				if err := os.WriteFile(cfg, []byte(tc.config), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.state != "" {
+				if err := os.WriteFile(state, []byte(tc.state), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// D68: startup goes on; bad bytes are set aside, a newer
+			// build's file is left as it is (read-only).
+			svc, err := New(Options{ConfigFile: cfg, StateFile: state})
+			if err != nil {
+				t.Fatalf("New error = %v", err)
+			}
+			svc.Close()
+			for _, p := range []string{cfg, state} {
+				q, _ := filepath.Glob(p + ".invalid-*")
+				b, _ := os.ReadFile(p)
+				if strings.HasSuffix(tc.name, "json") && (p == cfg) == strings.HasPrefix(tc.name, "config") && len(q) != 1 {
+					t.Fatalf("%s not quarantined", p)
+				}
+				if strings.HasSuffix(tc.name, "version") && (p == cfg) == strings.HasPrefix(tc.name, "config") && string(b) != `{"version":99}` {
+					t.Fatalf("%s changed: %s", p, b)
+				}
+			}
+		})
+	}
+}
+
+// Both off-machine entries (the scheduled round and a manual send) carry the
+// requirement and 合入 counts only, never ledger wording or commit subjects.
+func TestOutboundSendsCarryCountsOnly(t *testing.T) {
+	withReq := func(w Window, ws string, _ map[string]string) (Report, error) {
+		return Build(Input{Window: w, Requirements: []Requirement{
+			{Run: "r1", ID: "1", Status: ReqDone, Summary: "私密原话", Evidence: "私密证据", Created: w.From, Updated: w.From},
+		}, Agents: []Agent{{ID: "a", Title: "发版", State: StateRunning, Started: w.From, Effects: []Effect{
+			{At: w.From, Kind: "external", What: "创建 MR", Command: "gh pr create --title 私密命令"},
+		}}}, Merged: []Merged{{Repo: "/r", Name: "r", Branch: "next", Total: 1, Groups: []MergedGroup{
+			{Type: "feat", Count: 1, Items: []MergedItem{{SHA: "a", Subject: "私密主题", Line: "- 私密主题"}}},
+		}}}}, w.To), nil
+	}
+	check := func(name, md string) {
+		t.Helper()
+		if !strings.Contains(md, "- 完成 1") || !strings.Contains(md, "- feat 1") || !strings.Contains(md, "**发版** · 创建 MR ×1") || strings.Contains(md, "私密") {
+			t.Fatalf("%s markdown:\n%s", name, md)
+		}
+	}
+	now := at(t, "2026-11-02T18:00:00+08:00")
+	send := &fakeSender{}
+	svc := newTestService(t, &now, withReq, send)
+	enable(t, svc, now)
+	svc.Tick(at(t, "2026-11-02T19:00:00+08:00"))
+	resp, err := svc.SendNow([]string{"t1"}, Window{From: at(t, "2026-11-02T00:00:00+08:00"), To: now, Loc: loc(t)}, "")
+	if err != nil || send.count() != 2 {
+		t.Fatalf("sends = %d, err %v", send.count(), err)
+	}
+	check("scheduled", send.calls[0][1])
+	check("manual", send.calls[1][1])
+	check("manual response", resp.Markdown)
+}
+
+// FT24-02: a branch choice is saved only after the config file is written;
+// a failed write leaves the old choice in use and a retry succeeds without
+// leftovers. The validator sees the exact repository and branch.
+func TestSetBranchValidatesPersistsAndSurvivesAFailedWrite(t *testing.T) {
+	now := at(t, "2026-11-02T18:00:00+08:00")
+	var seen []map[string]string
+	build := func(w Window, ws string, branches map[string]string) (Report, error) {
+		seen = append(seen, branches)
+		return Report{}, nil
+	}
+	svc := newTestService(t, &now, build, &fakeSender{})
+	var asked [][2]string
+	svc.opts.ValidBranch = func(repo, branch string) error {
+		asked = append(asked, [2]string{repo, branch})
+		if branch != "next" {
+			return errors.New("仓库里没有分支 " + branch)
+		}
+		return nil
+	}
+	for _, bad := range [][2]string{{"rel/path", "next"}, {"/r", "-x"}, {"/r", "a b"}, {"/r", "gone"}} {
+		if err := svc.SetBranch(bad[0], bad[1]); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("SetBranch(%q, %q) = %v, want ErrInvalid", bad[0], bad[1], err)
+		}
+	}
+	if !reflect.DeepEqual(asked, [][2]string{{"/r", "gone"}}) {
+		t.Fatalf("validator asked %v; malformed input must not reach git", asked)
+	}
+	if err := svc.SetBranch("/r/", "next"); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(svc.opts.ConfigFile)
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetBranch("/r", ""); err == nil {
+		t.Fatal("a failed write must be reported")
+	}
+	svc.report(Window{From: now.Add(-48 * time.Hour), To: now, Loc: loc(t)}, "")
+	if got := seen[len(seen)-1]; got["/r"] != "next" {
+		t.Fatalf("after a failed write branches = %v, want the saved choice", got)
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetBranch("/r", ""); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := readConfig(svc.opts.ConfigFile)
+	if err != nil || len(cfg.Branches) != 0 {
+		t.Fatalf("config = %+v, %v", cfg, err)
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp-") {
+			t.Fatalf("temp file left: %s", e.Name())
+		}
+	}
+	// Saving the schedule keeps the branch choices.
+	if err := svc.SetBranch("/r", "next"); err != nil {
+		t.Fatal(err)
+	}
+	enable(t, svc, now)
+	if cfg, _ := readConfig(svc.opts.ConfigFile); cfg.Branches["/r"] != "next" {
+		t.Fatalf("settings save dropped branches: %+v", cfg)
+	}
+}
+
+// TestScheduleFollowsTheUserZone covers US-07: the send time and 「今天」 are
+// read in the user's zone, and a zone change re-plans 19:00 in the new zone
+// without a catch-up round.
+func TestScheduleFollowsTheUserZone(t *testing.T) {
+	now := at(t, "2026-11-02T18:00:00+08:00")
+	zone := loc(t)
+	dir := t.TempDir()
+	send := &fakeSender{}
+	svc, err := New(Options{
+		ConfigFile: filepath.Join(dir, "digest.json"), StateFile: filepath.Join(dir, "state.json"),
+		Now: func() time.Time { return now }, Loc: time.UTC,
+		Location: func() *time.Location { return zone },
+		Build:    contentBuilder, Send: send, TickInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enable(t, svc, now)
+	if s := svc.Settings(); s.Timezone != "Asia/Shanghai" || !s.NextPlan.Equal(at(t, "2026-11-02T19:00:00+08:00")) {
+		t.Fatalf("settings in Shanghai: %s %v", s.Timezone, s.NextPlan)
+	}
+	// The user is in UTC now (10:00Z): the next 19:00 is 19:00Z, not 11:00Z.
+	zone = time.UTC
+	svc.Relocate()
+	want := time.Date(2026, 11, 2, 19, 0, 0, 0, time.UTC)
+	if s := svc.Settings(); s.Timezone != "UTC" || !s.NextPlan.Equal(want) {
+		t.Fatalf("settings in UTC: %s %v", s.Timezone, s.NextPlan)
+	}
+	svc.Tick(at(t, "2026-11-02T19:05:00+08:00"))
+	if send.count() != 0 {
+		t.Fatal("re-planning fired the old plan")
+	}
+	// A report window without from/to is today in the user's zone.
+	w, err := ParseWindow("", "", svc.loc(), now)
+	if err != nil || !w.From.Equal(time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("today: %+v %v", w, err)
+	}
+}
+
+// FT148-04: 「仅工作日」 plans 19:00 on Monday to Friday of the chosen zone:
+// Friday's send is followed by Monday's, with no weekend round and no
+// 「错过」 note for the skipped days. An unknown value is a 400.
+func TestScheduleWeekdaysSkipsTheWeekend(t *testing.T) {
+	now := at(t, "2026-11-06T18:00:00+08:00") // a Friday
+	send := &fakeSender{}
+	svc := newTestService(t, &now, contentBuilder, send)
+	if _, err := svc.Save(Config{Enabled: true, Time: "19:00", Targets: []string{"t1"}, Days: "weekdays"}); err != nil {
+		t.Fatal(err)
+	}
+	if s := svc.Settings(); s.Days != "weekdays" || !s.NextPlan.Equal(at(t, "2026-11-06T19:00:00+08:00")) {
+		t.Fatalf("friday: %s %v", s.Days, s.NextPlan)
+	}
+	svc.Tick(at(t, "2026-11-06T19:00:00+08:00"))
+	if s := svc.Settings(); send.count() != 1 || !s.NextPlan.Equal(at(t, "2026-11-09T19:00:00+08:00")) {
+		t.Fatalf("after friday: sent %d, next %v", send.count(), s.NextPlan)
+	}
+	for _, tick := range []string{"2026-11-07T19:00:00+08:00", "2026-11-08T19:00:00+08:00"} {
+		svc.Tick(at(t, tick))
+	}
+	if s := svc.Settings(); send.count() != 1 || len(s.Missed) != 0 {
+		t.Fatalf("weekend: sent %d, missed %v", send.count(), s.Missed)
+	}
+	svc.Tick(at(t, "2026-11-09T19:00:00+08:00"))
+	if send.count() != 2 {
+		t.Fatalf("monday: sent %d", send.count())
+	}
+	if _, err := svc.Save(Config{Enabled: true, Time: "19:00", Targets: []string{"t1"}, Days: "sometimes"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unknown days: %v", err)
+	}
+}

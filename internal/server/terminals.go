@@ -1,0 +1,1672 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"github.com/coder/websocket"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
+	"loom/internal/agent/state"
+	"loom/internal/apierr"
+	"loom/internal/control"
+	"loom/internal/paths"
+	"loom/internal/ptyd"
+	"loom/internal/redact"
+	"loom/internal/workspace"
+	"loom/internal/worktreesetup"
+)
+
+// agentMeta is what ptyd keeps for an agent terminal.
+type agentMeta struct {
+	Run string `json:"run"`
+	// statefile:discard-safe ptyd-terminals: ptyd preserves this opaque metadata; older servers ignore the launch guard.
+	Launch  string `json:"launch,omitempty"`
+	Profile string `json:"profile"`
+	Engine  string `json:"engine"`
+	Fork    string `json:"fork,omitempty"`   // the run this agent was forked from (v1.20)
+	Leader  bool   `json:"leader,omitempty"` // explicit team mode at launch
+}
+
+type terminalAgent struct {
+	Run     string `json:"run"`
+	Profile string `json:"profile"`
+	Engine  string `json:"engine"`
+	Session string `json:"session,omitempty"` // current native conversation, for reopening the closed terminal
+	Source  string `json:"source,omitempty"`
+	Fork    string `json:"fork,omitempty"`
+	Leader  bool   `json:"leader"`
+	// Created is the run manifest's creation time (OR-006): the sidebar's
+	// stable order key while the summary socket is still connecting.
+	Created    time.Time    `json:"created"`
+	Status     model.Status `json:"status"`
+	Ask        *askView     `json:"ask"`
+	WaitingIDs []string     `json:"waitingIDs"`
+	state.View
+}
+
+type terminalCreator struct {
+	Execution string `json:"execution"`
+	Name      string `json:"name"`
+	State     string `json:"state"`
+	Outcome   string `json:"outcome,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+type terminalView struct {
+	Scheduled *wakeSummary     `json:"scheduled,omitempty"`
+	ID        string           `json:"id"`
+	WS        string           `json:"ws"`
+	Title     string           `json:"title"`
+	CWD      string   `json:"cwd"`
+	CwdNow   string   `json:"cwdNow"`
+	Context  string   `json:"context"`
+	External bool     `json:"external,omitempty"`
+	Command  []string `json:"command"`
+	Cols      int              `json:"cols"`
+	Rows      int              `json:"rows"`
+	Alive     bool             `json:"alive"`
+	ExitCode  *int             `json:"exitCode"`
+	Created   time.Time        `json:"created"`
+	Creator   *terminalCreator `json:"creator,omitempty"`
+	Agent     *terminalAgent   `json:"agent,omitempty"`
+	// Pinned is true when Title is the user's own (create/rename) title. It is
+	// the authoritative signal for label priority; the text itself is never
+	// compared against program names.
+	Pinned bool `json:"pinned,omitempty"`
+	// Unmanaged is an agent CLI typed by hand in an ordinary terminal
+	// (v1.10 「未托管 Agent」, web/docs/misc.md); only when recognised.
+	Unmanaged *terminalUnmanaged `json:"unmanaged,omitempty"`
+	// Setup is the v1.43 initialisation summary of the Argo worktree that
+	// contains this terminal's cwd. It lets every pane render its banner from
+	// the terminal response instead of issuing one status request per pane.
+	Setup *worktreeSetupSummary `json:"setup,omitempty"`
+	// Remote is set while a plain terminal's foreground job is a session on
+	// another machine (FT66-01, remote.go).
+	Remote *terminalRemote `json:"remote,omitempty"`
+	// RemoteEnded is the last session once its process has gone (FT66-02).
+	RemoteEnded *terminalRemoteEnded `json:"remoteEnded,omitempty"`
+	// Launch is the pending launch (FT72-02) this Agent terminal replaced,
+	// for a few minutes after it started: the page puts the terminal into
+	// that placeholder's tab slot.
+	Launch string `json:"launch,omitempty"`
+}
+
+// worktreeSetupSummary is the small subset of worktreesetup.Status a terminal
+// pane needs. Full logs stay available from the status endpoint.
+type worktreeSetupSummary struct {
+	Worktree  string `json:"worktree,omitempty"`
+	State     string `json:"state"`
+	Port      int    `json:"port,omitempty"`
+	PortRange string `json:"portRange,omitempty"`
+	Command   string `json:"command,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+func setupSummaryFor(cwd string) *worktreeSetupSummary {
+	st, ok := worktreesetup.StatusForDir(cwd)
+	if !ok || st.State == worktreesetup.StateNone {
+		return nil
+	}
+	return &worktreeSetupSummary{
+		Worktree: st.Worktree, State: st.State, Port: st.Port,
+		PortRange: st.PortRange, Command: st.Command, Error: st.Error,
+	}
+}
+
+type terminalUnmanaged struct {
+	identity       terminalAgentIdentity
+	waitingCurrent []string
+	waitingAsks    []askView
+	Engine         string `json:"engine"`
+	// Name is the public display name of the recognised CLI (OpenCode,
+	// Gemini CLI, …); empty for a custom wrapper.
+	Name string `json:"name,omitempty"`
+	// Process is the foreground process that identified the engine (the CLI
+	// itself, not necessarily the job's leader).
+	Process string `json:"process,omitempty"`
+	// CWD is the CLI process's actual directory when readable.
+	CWD string `json:"cwd,omitempty"`
+	// Title is the CLI's own native title, when a native session is proven.
+	Title   string            `json:"title,omitempty"`
+	Session *unmanagedSession `json:"session,omitempty"`
+	Usage   *usageView        `json:"usage,omitempty"`
+	// Generic state (v1.21): waiting / working / done from terminal signals.
+	// Empty means no signal yet, not "idle".
+	State      string    `json:"state,omitempty"`
+	StateText  string    `json:"stateText,omitempty"`
+	StateAt    time.Time `json:"stateAt,omitzero"`
+	Attention  int       `json:"attention,omitempty"`
+	Unread     bool      `json:"unread"`
+	WaitingIDs []string  `json:"waitingIDs"`
+	// Ask is the bound session's pending question or permission request from
+	// its native records (cli_more 缺口 3); nil without one.
+	Ask *unmanagedAsk `json:"ask,omitempty"`
+	// Stuck is the bound session's 「疑似原地打转」 (the same action failing
+	// again and again) and Patrol its 「巡视」, read from the same native tool
+	// results as a managed Agent's; nil without one. Only a loop is reported
+	// here: a hand-started CLI has no hook, so a silent or long-open call says
+	// nothing about it.
+	Stuck    *stuckView            `json:"stuck,omitempty"`
+	Patrol   *patrolView           `json:"patrol,omitempty"`
+	Continue *terminalContinueView `json:"continue,omitempty"`
+}
+
+// unmanagedAsk is a hand-started CLI's open question, read-only: Loom does not
+// answer for a CLI it did not launch; the user answers in the terminal.
+type unmanagedAsk struct {
+	QuestionID string   `json:"questionID,omitempty"`
+	Kind       string   `json:"kind"` // question or permission
+	Text       string   `json:"text"`
+	Options    []string `json:"options,omitempty"`
+}
+
+// unmanagedSession is the provable native conversation behind a manually
+// started CLI. Binding says which read-only evidence established it.
+type unmanagedSession struct {
+	Engine   string                 `json:"engine"`
+	ID       string                 `json:"id,omitempty"`
+	Binding  string                 `json:"binding,omitempty"`
+	Source   string                 `json:"source,omitempty"`
+	Identity *terminalAgentIdentity `json:"identity,omitempty"`
+}
+
+// unmanagedOf recognises an agent CLI in the foreground of a plain terminal
+// and reports only what its process chain can prove. Without native evidence
+// the engine is still an unmanaged Agent; title/session/usage stay unknown
+// rather than being guessed from the directory.
+func (s *Server) unmanagedOf(info ptyd.Info) *terminalUnmanaged {
+	if !info.Alive || info.PID <= 0 {
+		return nil
+	}
+	return s.unmanagedFrom(info, providers.ForegroundProcesses(info.PID))
+}
+
+// unmanagedFrom is unmanagedOf on an already-read process list: the terminal
+// view reads it once for this and for terminal.remote.
+func (s *Server) unmanagedFrom(info ptyd.Info, procs []providers.ForegroundProcess) *terminalUnmanaged {
+	u, _ := s.unmanagedRead(info, procs)
+	return u
+}
+
+// unmanagedNative is what unmanagedRead read of the bound native session: the
+// session itself and its transcript's snapshot (nil until the first read of a
+// large transcript finished).
+type unmanagedNative struct {
+	Session providers.ManualSession
+	Snap    *model.Snapshot
+}
+
+// unmanagedRead is unmanagedFrom that also returns the native evidence, for
+// callers that read the conversation itself (the adversarial review). The
+// second result is nil without a proven session.
+func (s *Server) unmanagedRead(info ptyd.Info, procs []providers.ForegroundProcess) (*terminalUnmanaged, *unmanagedNative) {
+	engine, process := providers.UnmanagedProcessEngine(procs)
+	if engine == "" {
+		return nil, nil
+	}
+	u := &terminalUnmanaged{Engine: engine, Process: process, Name: providers.AgentDisplayName(process)}
+	if len(procs) > 0 {
+		u.CWD = procs[0].CWD
+	}
+	// Learn the command the user typed from the shell's own OSC 133;E line.
+	// ptyd records nothing when the shell did not report it; this never guesses.
+	if err := providers.LearnStartupCommand(engine, info.LastCommand); err != nil {
+		log.Printf("agent CLI usage: %v", err)
+	}
+	// A Darwin foreground process has no cwd until it is a confirmed
+	// candidate; read it lazily for that process only, never for the shell.
+	owner := ""
+	for _, p := range procs {
+		if e, _ := providers.UnmanagedProcessEngine([]providers.ForegroundProcess{p}); e == engine {
+			owner = signalOwner(p.PID, p.Start)
+			if p.Start != "" && providers.ProcessStart(p.PID) != p.Start {
+				break
+			}
+			if u.CWD == "" {
+				u.CWD = p.CWD
+			}
+			if u.CWD == "" {
+				u.CWD = providers.ProcessCWDForStart(p.PID, p.Start)
+			}
+			break
+		}
+	}
+	var native *model.Snapshot
+	var proven *unmanagedNative
+	now := time.Now()
+	if ms, ok := providers.DetectManualSession(engine, procs, s.managedNativeSessions(info.CwdNow)...); ok {
+		proven = &unmanagedNative{Session: ms}
+		if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) == ms.ProcessStart {
+			u.identity = ms.Identity()
+		}
+		if ms.CWD != "" {
+			u.CWD = ms.CWD
+		}
+		// Only an explicit native custom title is user input. Automatic native
+		// titles keep the legacy date cleanup; fallback cleanup stays unchanged.
+		u.Title = ms.Title
+		if !ms.TitleManual {
+			u.Title = model.WithoutAutoTitleDate(ms.Title)
+		}
+		u.Session = &unmanagedSession{Engine: ms.Engine, ID: ms.ID, Binding: ms.Binding, Source: sessionSourceOf(ms.Engine, providers.Binding{SessionID: ms.ID, Transcript: ms.Transcript})}
+		// Expose the same proven process that supplied this observation. A
+		// native ID alone can also belong to another process or native home.
+		if u.identity.Valid() {
+			u.Session.Identity = &u.identity
+		}
+		// Model metadata does not depend on token accounting. Without either,
+		// usage stays nil; zero token and window fields continue to mean unknown.
+		if ms.HasUsage || ms.Usage.Model != "" {
+			v := usage(ms.Usage)
+			u.Usage = &v
+		}
+		// The bound transcript is read by the managed parsers; until its first
+		// read finished the terminal signals stand alone.
+		if snap, ok := s.manualTails.SnapshotContext(s.ctx, ms); ok {
+			native = &snap
+			proven.Snap = native
+		}
+	}
+	seen := s.terminalSignals(info.ID, owner, true)
+	gs := genericTerminalState(info, seen, now)
+	if native != nil {
+		gs, u.Ask = manualTerminalState(*native, info, seen, gs, now)
+	}
+	recorded := native != nil && len(native.Agents) > 0 && !native.Agents[0].StatusAt.IsZero()
+	gs, u.Ask = s.manualInputState(engine, info, gs, u.Ask, recorded)
+	if recorded {
+		u.Stuck, u.Patrol = manualLoop(native.Agents[0], now)
+		if u.Stuck != nil && gs.State == state.Working {
+			gs.Attention = state.AttentionStuck // as a managed card: after error, before done-unread and working
+		}
+	}
+	u.State, u.StateText, u.StateAt, u.Attention = string(gs.State), gs.StateText, gs.StateAt, gs.Attention
+	u.waitingCurrent = s.manualWaitingIDs(info, u, owner, native)
+	u.WaitingIDs = s.terminalObservations.waiting(info.ID, u.waitingCurrent, nil)
+	u.Unread = len(u.WaitingIDs) > 0
+	if gs.State == state.Waiting {
+		u.Attention = state.Attention(state.Waiting, u.Unread, gs.StateAt, now)
+	}
+	u.Continue = s.wakes.continueView(info.ID, u.identity)
+	s.observeCompact(info.ID, u, now)
+	return u, proven
+}
+
+// A second managed CLI in this directory owns its own native session; its
+// new transcript must never be mistaken for a hand-started CLI's /clear.
+func (s *Server) managedNativeSessions(cwd string) []string {
+	if s.agents == nil {
+		return nil
+	}
+	s.agents.mu.Lock()
+	entries := make([]*agentRun, 0, len(s.agents.runs))
+	for _, entry := range s.agents.runs {
+		entries = append(entries, entry)
+	}
+	s.agents.mu.Unlock()
+	var ids []string
+	for _, entry := range entries {
+		entry.mu.Lock()
+		m := entry.manifest
+		entry.mu.Unlock()
+		if m.Profile.Engine == "claude" && (cwd == "" || paths.SameDir(m.CWD, cwd)) {
+			ids = append(ids, m.RootSessionID, providers.BindExplicit(m).SessionID)
+		}
+	}
+	return ids
+}
+
+func parseAgentMeta(raw json.RawMessage) *agentMeta {
+	if len(raw) == 0 {
+		return nil
+	}
+	var m agentMeta
+	if json.Unmarshal(raw, &m) != nil || m.Run == "" {
+		return nil
+	}
+	return &m
+}
+
+func agentOf(info ptyd.Info) *agentMeta {
+	return parseAgentMeta(info.Agent)
+}
+
+// endedAgentOf is the read-only run history of a terminal whose CLI exited
+// and which is now an ordinary shell. It is never an Agent delivery target.
+func endedAgentOf(info ptyd.Info) *agentMeta {
+	return parseAgentMeta(info.EndedAgent)
+}
+
+// AgentRunOf is the managed Agent run whose own terminal info is, or "".
+func AgentRunOf(info ptyd.Info) string {
+	if m := agentOf(info); m != nil {
+		return m.Run
+	}
+	return ""
+}
+
+func (s *Server) terminalView(info ptyd.Info) terminalView {
+	return s.terminalViewCached(info, nil, time.Now().Add(listLoadWait))
+}
+
+type externalWorkspaceEntry struct {
+	id    string
+	scope sessionScope
+}
+
+type externalWorkspaceMatcher struct {
+	entries []externalWorkspaceEntry
+}
+
+func (s *Server) newExternalWorkspaceMatcher() externalWorkspaceMatcher {
+	if s == nil || s.WS == nil {
+		return externalWorkspaceMatcher{}
+	}
+	list, err := s.WS.List()
+	if err != nil {
+		return externalWorkspaceMatcher{}
+	}
+	entries := make([]externalWorkspaceEntry, len(list))
+	for i, ws := range list {
+		entries[i] = externalWorkspaceEntry{id: ws.ID, scope: newSessionScope(ws)}
+	}
+	return externalWorkspaceMatcher{entries: entries}
+}
+
+func (m externalWorkspaceMatcher) matchDir(dir, preferredWS string) (wsID, ctxKey string) {
+	if dir == "" || len(m.entries) == 0 {
+		return "", ""
+	}
+	spellings := paths.Spellings(dir)
+	bestDepth := -1
+	for _, entry := range m.entries {
+		for _, r := range entry.scope.roots {
+			for _, sp := range spellings {
+				if !workspace.Within(sp, r.spelling) {
+					continue
+				}
+				depth := len(r.spelling)
+				if depth > bestDepth || (depth == bestDepth && preferredWS != "" && entry.id == preferredWS) {
+					bestDepth = depth
+					wsID = entry.id
+					ctxKey = "root:" + r.path
+				}
+			}
+		}
+	}
+	return wsID, ctxKey
+}
+
+func (m externalWorkspaceMatcher) resolve(info ptyd.Info, preferredWS string) ptyd.Info {
+	if !info.External || info.WS != "" {
+		return info
+	}
+	wsID, ctxKey := m.matchDir(info.CwdNow, preferredWS)
+	if wsID == "" && info.CWD != info.CwdNow {
+		wsID, ctxKey = m.matchDir(info.CWD, preferredWS)
+	}
+	if wsID != "" {
+		info.WS = wsID
+		if info.Context == "" {
+			info.Context = ctxKey
+		}
+	}
+	return info
+}
+
+func (s *Server) resolveExternalTerminal(info ptyd.Info, preferredWS string) ptyd.Info {
+	if !info.External || info.WS != "" {
+		return info
+	}
+	return s.newExternalWorkspaceMatcher().resolve(info, preferredWS)
+}
+
+// setupSummaryCache resolves at most one Argo worktree per listing. Terminals
+// often share a worktree but have different cwds (subdirectories), so a plain
+// cwd cache would still resolve once per terminal.
+type setupSummaryCache struct {
+	byDir      map[string]*worktreeSetupSummary
+	byWorktree map[string]*worktreeSetupSummary
+	creators   map[string]*terminalCreator
+}
+
+func newSetupSummaryCache() *setupSummaryCache {
+	return &setupSummaryCache{byDir: map[string]*worktreeSetupSummary{}, byWorktree: map[string]*worktreeSetupSummary{}, creators: map[string]*terminalCreator{}}
+}
+
+func (c *setupSummaryCache) forCwd(cwd string) *worktreeSetupSummary {
+	key := filepath.Clean(cwd)
+	if v, ok := c.byDir[key]; ok {
+		return v
+	}
+	for wt, v := range c.byWorktree {
+		if key == wt || strings.HasPrefix(key, wt+string(filepath.Separator)) {
+			c.byDir[key] = v
+			return v
+		}
+	}
+	v := setupSummaryFor(cwd)
+	c.byDir[key] = v
+	if v != nil && v.Worktree != "" {
+		c.byWorktree[v.Worktree] = v
+	}
+	return v
+}
+
+var readTerminalTask = providers.ReadTaskReadOnly
+
+// terminalCreatorView resolves each execution at most once per terminal list.
+// The PTY stores only the creation-time identity; current state comes from the
+// task record. A read failure is explicit unknown, never an invented status.
+func terminalCreatorView(stored *ptyd.TerminalCreator, cache *setupSummaryCache) *terminalCreator {
+	if stored == nil || stored.Execution == "" {
+		return nil
+	}
+	if cache != nil {
+		if v, ok := cache.creators[stored.Execution]; ok {
+			return v
+		}
+	}
+	v := &terminalCreator{Execution: stored.Execution, Name: model.OneLine(redact.Text(stored.Name)), State: "unknown"}
+	t, err := readTerminalTask(stored.Execution)
+	if err != nil {
+		v.Error = model.Clip(model.OneLine(redact.Text(err.Error())), 300)
+	} else {
+		if t.Status != "" {
+			v.State = t.Status
+		}
+		v.Outcome = t.Outcome
+		if name := model.OneLine(redact.Text(t.Name)); name != "" {
+			v.Name = name
+		}
+	}
+	if v.Name == "" {
+		v.Name = v.Execution
+	}
+	if cache != nil {
+		cache.creators[stored.Execution] = v
+	}
+	return v
+}
+
+// agentLoadingText is the state text of an Agent terminal whose native
+// transcript is still being read for the first time: a status the page already
+// shows for an Agent it knows nothing about yet (unknown, no state), plus this
+// text. The hub's event follows the read, and the page refreshes from it.
+const agentLoadingText = "正在读取"
+
+// terminalViewCached builds one view. A non-nil cache makes one listing call
+// resolve each Argo worktree only once instead of once per terminal. An Agent
+// whose first transcript read has not finished by wait is returned as 「正在读取」
+// instead of making the listing wait for it.
+func (s *Server) terminalViewCached(info ptyd.Info, cache *setupSummaryCache, wait time.Time) terminalView {
+	if info.External && info.WS == "" {
+		info = s.resolveExternalTerminal(info, "")
+	}
+	v := terminalView{Scheduled: s.wakes.summary(info.ID), ID: info.ID, WS: info.WS, Title: info.Title, Pinned: info.Pinned, CWD: info.CWD, CwdNow: info.CwdNow, Context: info.Context, External: info.External, Command: info.Command, Cols: info.Cols, Rows: info.Rows, Alive: info.Alive, ExitCode: info.ExitCode, Created: info.Created, Creator: terminalCreatorView(info.Creator, cache)}
+	if v.Command == nil {
+		v.Command = []string{}
+	}
+	if v.CwdNow == "" { // a ptyd from before cwdNow
+		v.CwdNow = v.CWD
+	}
+	if s.launches != nil {
+		v.Launch = s.launches.launchOf(info.ID)
+	}
+	if m := agentOf(info); m != nil {
+		a := &terminalAgent{Run: m.Run, Profile: m.Profile, Engine: m.Engine, Fork: m.Fork, Leader: m.Leader, Created: info.Created, Status: model.Unknown}
+		// What the manifest decides is filled before the transcript wait: a
+		// terminal still 「正在读取」 must already name its native session, or
+		// the web's recently-closed list cannot reopen it, and its created time
+		// is the sidebar's stable order key (OR-006). The manifest is
+		// authoritative (old launch metadata has no Leader); the launch-time
+		// metadata and the terminal's own creation time are the fallback when
+		// the run is unreadable.
+		if man, err := s.agents.manifest(m.Run); err == nil {
+			binding := providers.BindExplicit(man)
+			a.Session = binding.SessionID
+			a.Source = sessionSourceOf(man.Profile.Engine, binding)
+			a.Leader, a.Fork, a.Created = man.Leader, man.ForkRunID, man.Created
+			// Managed manual titles belong to the manifest, not the PTY pin,
+			// and must survive reads before the transcript has loaded.
+			v.Pinned = man.Title != ""
+			if v.Pinned {
+				v.Title = man.Title
+			}
+		}
+		if !s.agents.ensureLoadedBy(m.Run, wait) {
+			a.View = state.View{Text: agentLoadingText}
+		} else if team, err := s.agents.team(m.Run, info.ID); err == nil {
+			if !v.Pinned {
+				v.Title = team.Title
+			}
+			a.Status, a.View = team.Status, team.View
+			a.WaitingIDs = team.WaitingIDs
+			if len(team.Asks) > 0 {
+				ask := team.Asks[0]
+				a.Ask = &ask
+			}
+		}
+		v.Agent = a
+	} else if info.Alive && info.PID > 0 {
+		// One process-table read serves both: a recognised CLI owns the
+		// keyboard locally, so only a terminal without one can be remote.
+		procs := s.terminalObservations.foreground(info, providers.ForegroundProcesses)
+		if u := s.unmanagedFrom(info, procs); u != nil {
+			v.Unmanaged = u
+		} else {
+			r, proc := remoteOf(procs)
+			if r != nil {
+				r.Line = shellLine(reopenArgv(proc.Argv), typingShell(procs[0], info.Command) == "fish")
+			}
+			v.Remote = r
+			v.RemoteEnded = s.remotes.observe(info.ID, r, proc, time.Now())
+		}
+	}
+	cwd := v.CwdNow
+	if cwd == "" {
+		cwd = v.CWD
+	}
+	if cache != nil {
+		v.Setup = cache.forCwd(cwd)
+	} else {
+		v.Setup = setupSummaryFor(cwd)
+	}
+	return v
+}
+
+// listTerminals lists the terminals, optionally of one workspace (ws=) and
+// one UI context (context=).
+func (s *Server) listTerminals(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	ws, ctxName := q.Get("ws"), q.Get("context")
+	list, err := s.PTY.List()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	out := []terminalView{}
+	setupCache := newSetupSummaryCache()
+	matcher := s.newExternalWorkspaceMatcher()
+	wait := time.Now().Add(listLoadWait) // one wait for the whole listing
+	alive := make(map[string]bool, len(list))
+	for _, info := range list {
+		alive[info.ID] = info.Alive
+		if info.External && info.WS == "" {
+			info = matcher.resolve(info, ws)
+			if info.WS == "" {
+				continue
+			}
+		}
+		if (ws == "" || info.WS == ws) && (!q.Has("context") || info.Context == ctxName) {
+			out = append(out, s.terminalViewCached(info, setupCache, wait))
+		}
+	}
+	s.remotes.keep(alive)
+	s.terminalObservations.keep(alive)
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) getTerminal(w http.ResponseWriter, r *http.Request) {
+	info, err := s.PTY.Get(r.PathValue("id"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.terminalView(info))
+}
+
+// searchTerminals searches the replay buffers of every terminal of one
+// workspace, or (scope=all) of every workspace with ws's first. The daemon
+// does the matching; the page never downloads the buffers. q is a literal or
+// (regex=1) RE2 pattern; limit defaults to 100, is capped at 500 and is shared
+// by all searched workspaces. The request's context reaches ptyd: a page that
+// aborts (newer search, closed box) stops the scan.
+func (s *Server) searchTerminals(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	ws, err := s.workspaceOf(q.Get("ws"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	query := q.Get("q")
+	if query == "" {
+		fail(w, invalid("搜索词不能为空"))
+		return
+	}
+	if len(query) > ptyd.SearchMaxQuery {
+		fail(w, invalid("搜索词过长（最多 %d 字节）", ptyd.SearchMaxQuery))
+		return
+	}
+	if !utf8.ValidString(query) {
+		fail(w, invalid("搜索词不是有效的 UTF-8"))
+		return
+	}
+	isTrue := func(v string) bool { return v == "1" || v == "true" }
+	regex := isTrue(q.Get("regex"))
+	if regex {
+		if _, err := regexp.Compile(query); err != nil {
+			fail(w, invalid("正则表达式无效：%v", err))
+			return
+		}
+	}
+	limit := ptyd.SearchDefaultLimit
+	if raw := q.Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			fail(w, invalid("limit 必须是非负整数"))
+			return
+		}
+		limit = n
+	}
+	ids := []string{ws.ID}
+	switch q.Get("scope") {
+	case "", "ws":
+	case "all":
+		list, err := s.WS.List()
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		for _, other := range list {
+			if other.ID != ws.ID {
+				ids = append(ids, other.ID)
+			}
+		}
+	default:
+		fail(w, invalid("scope 只能是 ws 或 all"))
+		return
+	}
+	opts := ptyd.SearchOptions{ID: q.Get("id"), Query: query, Regex: regex, CaseSensitive: isTrue(q.Get("caseSensitive")), Limit: limit}
+	res, err := s.searchWorkspaces(r.Context(), ids, opts)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return // the page gave up on this search; nobody reads an answer
+		}
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// searchWorkspaces asks ptyd one workspace at a time, in order, each with
+// the whole limit, then shares the limit out across all of them coverage
+// first (ptyd.FairShare, FT168-01); the terminals stay grouped by workspace.
+// terminalsMatched is only reported when every ptyd answer carried it: an
+// older ptyd stops at the limit and cannot say how many terminals matched.
+// An older ptyd also ignores id, so the answer is filtered here too.
+func (s *Server) searchWorkspaces(ctx context.Context, ids []string, opts ptyd.SearchOptions) (ptyd.SearchResult, error) {
+	started := time.Now()
+	if err := ctx.Err(); err != nil {
+		return ptyd.SearchResult{}, err
+	}
+	if opts.Limit <= 0 {
+		opts.Limit = ptyd.SearchDefaultLimit
+	}
+	opts.Limit = min(opts.Limit, ptyd.SearchMaxLimit)
+
+	var extByWS map[string][]string
+	if list, err := s.PTY.List(); err == nil {
+		matcher := s.newExternalWorkspaceMatcher()
+		for _, info := range list {
+			if !info.External || info.WS != "" {
+				continue
+			}
+			resolved := matcher.resolve(info, "")
+			if resolved.WS == "" {
+				continue
+			}
+			if extByWS == nil {
+				extByWS = map[string][]string{}
+			}
+			extByWS[resolved.WS] = append(extByWS[resolved.WS], info.ID)
+		}
+	}
+
+	var all []ptyd.SearchTerminal
+	truncated, matched, known := false, 0, true
+	for _, id := range ids {
+		wsOpts := opts
+		wsOpts.WS = id
+		wsOpts.IncludeIDs = extByWS[id]
+		res, err := s.PTY.Search(ctx, wsOpts)
+		if err != nil {
+			return ptyd.SearchResult{}, err
+		}
+		for _, t := range res.Terminals {
+			if opts.ID == "" || t.ID == opts.ID {
+				if t.WS == "" {
+					t.WS = id
+				}
+				all = append(all, t)
+			}
+		}
+		truncated = truncated || res.Truncated
+		matched += res.TerminalsMatched
+		known = known && (res.TerminalsMatched > 0 || len(res.Terminals) == 0)
+	}
+	out, cut := ptyd.FairShare(all, opts.Limit)
+	if out == nil {
+		out = []ptyd.SearchTerminal{}
+	}
+	res := ptyd.SearchResult{Terminals: out, Truncated: truncated || cut, Ms: time.Since(started).Milliseconds()}
+	if known && opts.ID == "" {
+		res.TerminalsMatched = matched
+	}
+	return res, nil
+}
+
+type terminalRequest struct {
+	WS             string   `json:"ws"`
+	CWD            string   `json:"cwd"`
+	SourceTerminal string   `json:"sourceTerminal,omitempty"`
+	SplitDirection string   `json:"splitDirection,omitempty"`
+	UI             bool     `json:"ui,omitempty"`
+	Focus          bool     `json:"focus,omitempty"`
+	Command        []string `json:"command"`
+	Cols           int      `json:"cols"`
+	Rows           int      `json:"rows"`
+	Title          string   `json:"title"`
+	Context        string   `json:"context"`
+}
+
+// maxContext bounds a terminal's UI context string.
+const maxContext = 4096
+
+// checkContext validates the opaque context the UI attaches to a terminal.
+func checkContext(c string) error {
+	if len(c) > maxContext || !utf8.ValidString(c) || strings.ContainsFunc(c, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return invalid("context 过长或包含控制字符")
+	}
+	return nil
+}
+
+// terminalCWD checks that cwd is a directory inside the workspace.
+func (s *Server) terminalCWD(wsID, cwd string) (string, error) {
+	ws, err := s.workspaceOf(wsID)
+	if err != nil {
+		return "", err
+	}
+	return workspaceCWD(ws, cwd)
+}
+
+func workspaceCWD(ws workspace.Workspace, cwd string) (string, error) {
+	if cwd == "" && len(ws.Roots) > 0 {
+		cwd = ws.Path
+	}
+	res, err := ws.Resolve(cwd)
+	if err != nil {
+		return "", err
+	}
+	if !isDir(res.Real) {
+		return "", invalid("cwd 不是目录")
+	}
+	return res.Path, nil
+}
+
+func isDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+func (s *Server) createTerminal(w http.ResponseWriter, r *http.Request) {
+	var body terminalRequest
+	if err := decode(r, 1<<20, &body); err != nil {
+		fail(w, err)
+		return
+	}
+	if body.SplitDirection != "" {
+		if _, err := s.splitTerminalSource(body); err != nil {
+			fail(w, err)
+			return
+		}
+		if s.TerminalSplit == nil {
+			fail(w, invalid("终端拆分 UI 不可用"))
+			return
+		}
+		caller := cliCallerFrom(r.Context())
+		result, err := s.TerminalSplit(r.Context(), control.Caller{Run: caller.Run, Terminal: caller.Terminal}, body.SourceTerminal, body.SplitDirection)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
+	if body.UI {
+		cwd, err := s.terminalCWD(body.WS, body.CWD)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		if s.TerminalNew == nil {
+			fail(w, invalid("新建终端 UI 不可用"))
+			return
+		}
+		caller := cliCallerFrom(r.Context())
+		result, err := s.TerminalNew(r.Context(), control.Caller{Run: caller.Run, Terminal: caller.Terminal}, body.WS, cwd, body.Title, body.Focus)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
+	info, err := s.startTerminal(body, cliCallerFrom(r.Context()).Creator)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.terminalView(info))
+}
+
+// A CLI split creates a new shell through the page's existing split consumer.
+// Its source stays inside the same creation approval as an ordinary terminal.
+func (s *Server) splitTerminalSource(body terminalRequest) (ptyd.Info, error) {
+	if body.SplitDirection != "right" && body.SplitDirection != "down" {
+		return ptyd.Info{}, invalid("splitDirection 必须是 right 或 down")
+	}
+	if body.SourceTerminal == "" {
+		return ptyd.Info{}, invalid("拆分需要 sourceTerminal")
+	}
+	info, err := s.PTY.Get(body.SourceTerminal)
+	if err != nil {
+		return ptyd.Info{}, err
+	}
+	info = s.resolveExternalTerminal(info, body.WS)
+	if info.WS != body.WS {
+		return ptyd.Info{}, invalid("目标终端不在创建请求的工作区")
+	}
+	return info, nil
+}
+
+// startTerminal creates the terminal a POST or the create socket (N8) asks
+// for; its errors are the page's text (fail/statusOf).
+func (s *Server) startTerminal(body terminalRequest, creator *ptyd.TerminalCreator) (ptyd.Info, error) {
+	if err := checkContext(body.Context); err != nil {
+		return ptyd.Info{}, err
+	}
+	// The browser's last cwd can lag behind a recent cd or a foreground job.
+	// Resolve the source within this request instead of adding a network round
+	// trip. As with the old split GET, an unavailable/out-of-workspace current
+	// directory falls back to the supplied starting directory.
+	if body.SourceTerminal != "" {
+		source, err := s.PTY.Get(body.SourceTerminal)
+		if err == nil {
+			source = s.resolveExternalTerminal(source, body.WS)
+		}
+		if err == nil && source.WS == body.WS {
+			body.CWD = source.CWD
+			if source.CwdNow != "" {
+				if current, err := s.terminalCWD(body.WS, source.CwdNow); err == nil {
+					body.CWD = current
+				}
+			}
+		}
+	}
+	cwd, err := s.terminalCWD(body.WS, body.CWD)
+	if err != nil {
+		return ptyd.Info{}, err
+	}
+	if len(body.Command) > 0 && body.Command[0] == "" {
+		return ptyd.Info{}, invalid("command 不能为空")
+	}
+	return s.PTY.Create(ptyd.CreateSpec{WS: body.WS, WSName: s.workspaceName(body.WS), CWD: cwd, Command: body.Command, Env: s.terminalEnvFor(cwd), Cols: body.Cols, Rows: body.Rows, Title: body.Title, Context: body.Context, Creator: creator})
+}
+
+// createTerminalIO is POST /api/terminals and the new terminal's first io
+// socket in one upgrade (N8): a new or split terminal no longer waits for the
+// POST reply before it can open its stream. The query carries the POST
+// fields the page sends (ws, cwd, sourceTerminal, context, title, cols, rows)
+// and io's flow=1. The first text frame is {type:"created", terminal}; what
+// follows is terminalIO's stream from offset 0. A refusal is
+// {type:"error", status, error, detail?, code?} with POST's status and
+// body, then close code 4000+status with the text cut to fit the reason.
+//
+// The terminal belongs to the page only once the page acknowledges the
+// created frame ({type:"created"}). A socket that ends before that (the
+// page went away while the PTY was starting) closes the terminal, so none is
+// left that no page knows about. POST stays for the CLI and for a page from
+// an older loomd that is still open across an upgrade.
+func (s *Server) createTerminalIO(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	conn, err := accept(w, r)
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+	body := terminalRequest{WS: q.Get("ws"), CWD: q.Get("cwd"), SourceTerminal: q.Get("sourceTerminal"), Context: q.Get("context"), Title: q.Get("title")}
+	var info ptyd.Info
+	var stream *ptyd.Stream
+	err = func() error {
+		for _, f := range []struct {
+			name string
+			dst  *int
+		}{{"cols", &body.Cols}, {"rows", &body.Rows}} {
+			if v := q.Get(f.name); v != "" {
+				n, err := strconv.Atoi(v)
+				if err != nil || n < 0 {
+					return invalid("%s 无效", f.name)
+				}
+				*f.dst = n
+			}
+		}
+		info, err = s.startTerminal(body, nil)
+		if err != nil {
+			return err
+		}
+		stream, _, err = s.PTY.AttachWith(info.ID, ptyd.AttachOptions{Flow: q.Get("flow") == "1"})
+		return err
+	}()
+	if err != nil {
+		if info.ID != "" {
+			s.PTY.Kill(info.ID)
+		}
+		// POST's answer: fail's status and apierr body (507 for a refused
+		// disk write, as apierr.WriteBody does), plus type and status.
+		status, err := statusOf(err)
+		b := apierr.BodyOf(err)
+		if apierr.IsDisk(b.Code) {
+			status = http.StatusInsufficientStorage
+		}
+		frame := apierr.Fields(b)
+		frame["type"], frame["status"] = "error", status
+		if sendJSON(r.Context(), conn, frame) == nil {
+			conn.Close(websocket.StatusCode(4000+status), closeReason(b.Error))
+		}
+		return
+	}
+	var acked atomic.Bool
+	defer func() {
+		if !acked.Load() {
+			s.PTY.Kill(info.ID)
+		}
+	}()
+	defer stream.Close()
+	if sendJSON(r.Context(), conn, map[string]any{"type": "created", "terminal": s.terminalView(info)}) != nil {
+		return
+	}
+	s.pipeTerminal(r.Context(), conn, stream, info.ID, func() { acked.Store(true) })
+}
+
+// closeReason is text cut to the 123 bytes a WebSocket close reason holds,
+// at a rune boundary.
+func closeReason(text string) string {
+	const max = 123
+	if len(text) <= max {
+		return text
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut]
+}
+
+func (s *Server) renameTerminal(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Title *string `json:"title"`
+	}
+	if err := decode(r, 1<<16, &body); err != nil {
+		fail(w, err)
+		return
+	}
+	if body.Title == nil {
+		fail(w, invalid("缺少 title"))
+		return
+	}
+	id := r.PathValue("id")
+	info, err := s.PTY.Get(id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if meta := agentOf(info); meta != nil {
+		// Managed tabs and history use the Agent's manual override, not the
+		// PTY pin. Follow the same validation, storage and events as renameAgent.
+		title := strings.TrimSpace(*body.Title)
+		if title != "" && (model.OneLine(title) != title || len([]rune(title)) > 200) {
+			fail(w, invalid("标题不能包含换行或控制字符，且不超过 200 字"))
+			return
+		}
+		m, err := s.agents.rename(meta.Run, title)
+		if err != nil {
+			agentFail(w, err)
+			return
+		}
+		s.agents.renamedSource(m.ID)
+		view := s.terminalView(info)
+		// Project the Agent's accepted title without creating a second PTY
+		// override. Clearing resolves the current native/prompt fallback.
+		view.Title, view.Pinned = m.Title, m.Title != ""
+		if !view.Pinned {
+			team, err := s.agents.team(m.ID, info.ID)
+			if err != nil {
+				agentFail(w, err)
+				return
+			}
+			view.Title = team.Title
+		}
+		_ = s.PTY.SyncTitle(info.ID, view.Title)
+		writeJSON(w, http.StatusOK, view)
+		return
+	}
+	if err := s.PTY.Rename(id, *body.Title); err != nil {
+		fail(w, err)
+		return
+	}
+	info, err = s.PTY.Get(id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	info = s.resolveExternalTerminal(info, "")
+	// A hand-started CLI has no Agent run, so the client cannot learn about
+	// this rename from the Agent revision stream alone. The events socket is
+	// workspace-scoped and already open in every window; send the resolved
+	// title there so sidebars and tabs in other clients change immediately.
+	pinned := info.Pinned
+	s.agents.publish(agentEvent{Terminal: info.ID, WS: info.WS, Title: info.Title, Pinned: &pinned})
+	writeJSON(w, http.StatusOK, s.terminalView(info))
+}
+
+// applyHerdrAppTitleEvent mirrors a tab rename originating in Herdr App / Persona
+// iOS into Argo without echoing back to herdr-core's doc.set.
+func (s *Server) applyHerdrAppTitleEvent(ev ptyd.Event) {
+	if s.PTY == nil || ev.ID == "" {
+		return
+	}
+	info, err := s.PTY.Get(ev.ID)
+	if err != nil {
+		return
+	}
+	info = s.resolveExternalTerminal(info, "")
+	title := strings.TrimSpace(ev.Title)
+	if title != "" && (model.OneLine(title) != title || len([]rune(title)) > 200) {
+		return
+	}
+	if meta := agentOf(info); meta != nil {
+		m, err := s.agents.rename(meta.Run, title)
+		if err != nil {
+			return
+		}
+		s.agents.renamedSource(m.ID)
+		return
+	}
+	pinned := info.Pinned
+	s.agents.publish(agentEvent{Terminal: info.ID, WS: info.WS, Title: info.Title, Pinned: &pinned})
+}
+
+func (s *Server) deleteTerminal(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	expected, err := terminalResourceIdentity(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	// Read the run before the terminal is gone: closing the terminal ends the
+	// run and the browser hub then closes the tabs it owned (OR-025).
+	info, infoErr := s.PTY.Get(id)
+	if ptyd.NotFound(infoErr) {
+		// DELETE is idempotent: a terminal another path already removed has
+		// reached the requested state. An approved Agent replay that races the
+		// terminal's own exit/close must therefore succeed, not record a 404
+		// failure. Run the local cleanup the live path would have run.
+		s.terminalObservations.remove(id)
+		s.dropSubmitLock(id)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	if infoErr != nil {
+		fail(w, infoErr)
+		return
+	}
+	if expected.present {
+		if err := s.verifyTerminalResource(info, expected); err != nil {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
+	}
+	if expected.present {
+		err = s.PTY.KillVerified(info.ID, expected.pid, expected.start, expected.orphan)
+	} else {
+		err = s.PTY.Kill(info.ID)
+	}
+	if err != nil {
+		if ptyd.IdentityChanged(err) {
+			writeError(w, http.StatusConflict, errors.New("终端身份已变化，请刷新后重试"))
+			return
+		}
+		if ptyd.NotFound(err) {
+			// A concurrent delete won the race between Get and Kill. The
+			// requested end state already holds; finish local cleanup.
+			s.terminalObservations.remove(id)
+			s.dropSubmitLock(id)
+			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			return
+		}
+		fail(w, err)
+		return
+	}
+	s.terminalObservations.remove(id)
+	s.dropSubmitLock(id)
+	info = s.resolveExternalTerminal(info, "")
+	s.agentTerminalEnded(info, true)
+	if s.OnTerminalClosed != nil {
+		s.OnTerminalClosed(info.WS, info.ID)
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// inputTerminal types data into a terminal. submit presses Enter after it
+// as a second write, after the wait the CLI in the foreground needs between
+// a paste and its Enter (Timing.enterDelay; ED-1: one write turns Gemini
+// CLI's Enter into a newline). guard (implied by submit) is a quick command:
+// none of its writes may answer an Agent CLI's dialog (D69, BG12-01,
+// BG20-03), quickWrite checks before each. program marks text the page
+// writes on its own (writeTo: a dropped path, a command into a terminal it
+// just created), not keys the user types: it is refused for a terminal whose
+// foreground is an Agent CLI, whose messages go through the queue (deliver)
+// or a quick command, both checked against dialogs (D69, BG196-03).
+type terminalInput struct {
+	Target    *terminalAgentIdentity `json:"target,omitempty"`
+	Data      *string                `json:"data"`
+	User      *bool                  `json:"user"`
+	Submit    bool                   `json:"submit"`
+	Guard     bool                   `json:"guard"`
+	Program   bool                   `json:"program"`
+	automatic bool
+	origin    terminalAgentIdentity
+	waitAfter time.Time
+	errorAt   time.Time // automatic upstream retry; zero for ordinary wakes
+	compact   bool      // 「现在压缩」 of a hand-started CLI (terminal_compact.go)
+}
+
+func (s *Server) inputTerminal(w http.ResponseWriter, r *http.Request) {
+	var body terminalInput
+	if err := decode(r, 1<<20, &body); err != nil {
+		fail(w, err)
+		return
+	}
+	if body.Data == nil {
+		fail(w, invalid("缺少 data"))
+		return
+	}
+	err := s.writeTerminalInput(r.PathValue("id"), body)
+	// A dialog seen tells the page what was typed (FT142-02): "dialog"
+	// nothing, the command may still go later; "dialog_enter" the paste,
+	// without Enter. Any other refusal of the guard is "guard" (BG205-01);
+	// the page shows error as it is either way.
+	var refused refusal
+	if errors.As(err, &refused) {
+		body := map[string]string{"error": refused.Error(), "code": "guard"}
+		if refused.dialog {
+			body["code"] = "dialog"
+			if refused.stage == errAgentWaitingEnter {
+				body["code"] = "dialog_enter"
+			}
+		}
+		writeJSON(w, http.StatusConflict, body)
+		return
+	}
+	if err != nil {
+		var held errHeld
+		if errors.As(err, &held) || errors.Is(err, errProgramInput) {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
+		var remote *ptyd.RemoteError
+		if errors.As(err, &remote) && remote.Code() == "terminal_exited" {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// writeTerminalInput is shared by page input and deferred origin messages.
+// The submit lock covers both the state check and the existing read-before-write guards.
+func (s *Server) writeTerminalInput(id string, body terminalInput) error {
+	user := body.User == nil || *body.User
+	write := func(data []byte, _ error) error {
+		return s.PTY.InputOrigin(id, data, user)
+	}
+	engine := ""
+	var pending *compactPending
+	if body.Submit || body.Guard || body.Program || body.automatic || body.Target != nil {
+		// One submit at a time per terminal, from the paste to its Enter
+		// (BG57-02), and none while its CLI is taken over (BG138-01).
+		defer s.lockSubmit(id)()
+		if s.isAdopting(id) {
+			return errHeld{"这个终端里的 CLI 正在转为托管，没有发送"}
+		}
+		// Capture this semantic input's target once under the submit lock.
+		// Plain HTTP data is the keyboard fallback and stays raw, like WS.
+		info, err := s.PTY.Get(id)
+		if err != nil {
+			return err
+		}
+		if agentOf(info) != nil {
+			write = func(data []byte, _ error) error {
+				return s.writeAgentInput(info, data, user)
+			}
+		}
+		var cli *noHookCLI
+		if body.automatic && !info.Alive {
+			return errWakeClosed
+		}
+		if m := agentOf(info); m != nil {
+			if body.automatic {
+				man, err := s.agents.manifest(m.Run)
+				if err != nil {
+					return err
+				}
+				if !body.origin.Matches(managedOrigin(man)) {
+					return errWakeOrigin
+				}
+				v, err := s.agents.team(m.Run, id)
+				if err != nil {
+					return err
+				}
+				if v.State != state.Done || len(v.Asks) > 0 || !s.composerIdle(id, man.Profile) {
+					return errHeld{"源 Agent 正忙、有草稿或在等你，条件结果继续等待"}
+				}
+			}
+			engine = m.Engine
+			if noHooks(m.Engine) {
+				p, err := s.runProfile(m.Run)
+				if err != nil {
+					return err
+				}
+				cli = &noHookCLI{kind: providers.ComposerKind(p), name: profileName(p), engine: m.Engine, managed: &info}
+			}
+		} else if u := s.unmanagedOf(info); u != nil {
+			engine = u.Engine
+			if body.automatic && !body.origin.Matches(u.identity) {
+				return errWakeOrigin
+			}
+			if body.compact {
+				if why := compactHold(u); why != "" {
+					return errHeld{why}
+				}
+			}
+			if body.automatic && !body.waitAfter.IsZero() && !u.StateAt.After(body.waitAfter) {
+				return errHeld{"上一条消息还在等待 Agent 接收，下一轮结束后送达"}
+			}
+			if body.automatic && body.errorAt.IsZero() && (u.State != string(state.Done) || u.Ask != nil) {
+				return errHeld{"Agent 正忙或在等你回答，定时消息继续等待"}
+			}
+			if body.automatic && !body.errorAt.IsZero() {
+				u, native := s.unmanagedRead(info, providers.ForegroundProcesses(info.PID))
+				if !terminalContinueCurrent(u, native, body.errorAt) {
+					return errHeld{"Agent 已继续或在等你，已停止自动续跑"}
+				}
+			}
+			if body.automatic {
+				if why := s.pageDraftHold(id); why != "" {
+					if !body.errorAt.IsZero() {
+						why = automaticInputUnavailable
+					}
+					return errHeld{why}
+				}
+			}
+			if body.automatic && !s.composerIdle(id, model.Profile{Engine: u.Engine, Command: u.Process}) {
+				if body.compact {
+					return errHeld{compactDraftHeld}
+				}
+				return errHeld{automaticInputUnavailable}
+			}
+			if noHooks(u.Engine) {
+				// Typed by hand it is the same CLI with the same dialogs: the
+				// same checks; an unreadable one gets the paste only (BG57-02).
+				p := model.Profile{Name: u.Name, Engine: u.Engine, Command: u.Process}
+				cli = &noHookCLI{kind: providers.ComposerKind(p), name: profileName(p), engine: u.Engine, byHand: true}
+			}
+		}
+		if body.automatic && engine == "" {
+			return errWakeClosed
+		}
+		if engine != "" && body.Program {
+			return errProgramInput
+		}
+		if cli != nil {
+			// A CLI without hooks: its recognised input box (BG32-01).
+			draft := strings.TrimSuffix(strings.TrimPrefix(*body.Data, pasteStart), pasteEnd)
+			write = func(data []byte, stage error) error {
+				return s.writeNoHook(*cli, id, data, user, stage, draft)
+			}
+		} else if engine != "" {
+			write = func(data []byte, waiting error) error { return s.quickWrite(info, engine, data, user, waiting) }
+		}
+	}
+	if body.automatic {
+		guarded := write
+		write = func(data []byte, stage error) error {
+			// Recheck before both paste and Enter while still holding the
+			// submit lock: the CLI may exit or /resume during enterDelay.
+			info, err := s.PTY.Get(id)
+			if err != nil {
+				return guardRefusal(stage, "无法核对原 Agent 身份（"+err.Error()+"）")
+			}
+			var u *terminalUnmanaged
+			if m := agentOf(info); m != nil {
+				if body.compact {
+					return guardRefusal(stage, compactMovedWhy)
+				}
+				man, err := s.agents.manifest(m.Run)
+				if err != nil {
+					return err
+				}
+				if !body.origin.Matches(managedOrigin(man)) {
+					return errWakeOrigin
+				}
+			} else {
+				u = s.unmanagedOf(info)
+				if u == nil || !body.origin.Matches(u.identity) {
+					if body.compact {
+						return guardRefusal(stage, compactMovedWhy)
+					}
+					return errWakeOrigin
+				}
+			}
+			if why := s.pageDraftHold(id); why != "" {
+				if !body.errorAt.IsZero() {
+					why = automaticInputUnavailable
+				}
+				return guardRefusal(stage, why)
+			}
+			if body.compact && stage == errAgentWaiting {
+				// The first lock-time checks may have gone stale while the user
+				// typed directly into the terminal. Recheck the fresh native state
+				// and empty composer now, before the paste, not before its Enter.
+				if why := compactHold(u); why != "" {
+					return errHeld{why}
+				}
+				if !s.composerIdle(id, model.Profile{Engine: u.Engine, Command: u.Process}) {
+					return errHeld{compactDraftHeld}
+				}
+				p, why := s.beginCompact(id, u, time.Now())
+				if why != "" {
+					return errHeld{why}
+				}
+				pending = p
+			}
+			if !body.errorAt.IsZero() {
+				u, native := s.unmanagedRead(info, providers.ForegroundProcesses(info.PID))
+				if !terminalContinueCurrent(u, native, body.errorAt) {
+					return guardRefusal(stage, "原上游错误已不再等待续跑")
+				}
+				if stage == errAgentWaiting && !s.composerIdle(id, model.Profile{Engine: u.Engine, Command: u.Process}) {
+					return guardRefusal(stage, "Agent 输入框有内容或有对话框，已停止自动续跑")
+				}
+			}
+			err = guarded(data, stage)
+			if pending != nil {
+				s.noteCompactWrite(id, pending, stage, err)
+			}
+			return err
+		}
+	}
+	if body.Target != nil {
+		guarded := write
+		write = func(data []byte, stage error) error {
+			if err := s.verifyChatTarget(id, *body.Target); err != nil {
+				return guardRefusal(stage, err.Error())
+			}
+			if stage == errAgentWaiting {
+				if err := s.waitChatDraft(id, *body.Target); err != nil {
+					return err
+				}
+			}
+			return guarded(data, stage)
+		}
+	}
+	err := write([]byte(*body.Data), errAgentWaiting)
+	if err == nil && body.Submit {
+		if !s.sleep(s.timing.enterDelay(engine)) {
+			return errors.New("Argo 正在退出")
+		}
+		err = write([]byte("\r"), errAgentWaitingEnter)
+	}
+	return err
+}
+
+const automaticInputUnavailable = "Agent 输入框有内容、对话框或尚未空闲，没有自动写入"
+
+// quickWrite writes one part of a quick command into a terminal whose
+// foreground is an Agent CLI of engine, unless that write could answer a
+// dialog; then it returns a refusal for stage (errAgentWaiting before
+// the paste, errAgentWaitingEnter before the Enter). The screen decides for
+// every CLI: no dialog on it, and for Claude Code / Codex the cursor in their
+// input box (Codex approvals and CLIs typed by hand leave no native record).
+// A managed run is also checked against its native record, under the hook's
+// lock.
+func (s *Server) quickWrite(info ptyd.Info, engine string, data []byte, user bool, stage error) error {
+	atInput := func() error {
+		if err := s.screenTakesInput(info.ID, engine, stage); err != nil {
+			return err
+		}
+		if agentOf(info) != nil {
+			return s.writeAgentInput(info, data, user)
+		}
+		return s.PTY.InputOrigin(info.ID, data, user)
+	}
+	if m := agentOf(info); m != nil {
+		// The input time before this send: the paste is not an answer.
+		return s.writeUnlessWaiting(m.Run, info.ID, info.InputAt, dialogRefusal(stage), atInput)
+	}
+	return atInput()
+}
+
+// screenTakesInput reads terminal id's screen before a quick command types
+// into the Agent CLI of engine at stage: a dialog on it is a dialog refusal
+// (text or an Enter typed now could answer it, D69); for Claude Code / Codex
+// the cursor off their input box, or a screen ptyd cannot give, is a guard
+// refusal in loomd's words (BG205-01).
+func (s *Server) screenTakesInput(id, engine string, stage error) error {
+	screen, err := resumeScreen(s, id)
+	if err != nil {
+		return guardRefusal(stage, "读不到终端画面（"+err.Error()+"）")
+	}
+	if providers.DialogShown(engine, screen.Lines) {
+		return dialogRefusal(stage)
+	}
+	if (engine == "claude" || engine == "codex") && !providers.ComposerAtPrompt(engine, screen.Lines, screen.CursorY) {
+		return guardRefusal(stage, "Agent 没有停在输入框上")
+	}
+	return nil
+}
+
+// dialogOnScreen reports a dialog of engine's CLI on terminal id's screen,
+// for writers that already follow the run's state (the message queue, 「续跑」)
+// and only need the dialogs native records do not show (Codex approvals).
+// A screen ptyd cannot give (a ptyd from before the screen op) is no dialog
+// seen: those writers keep their state rules alone, as before.
+func (s *Server) dialogOnScreen(id, engine string) bool {
+	screen, err := resumeScreen(s, id)
+	return err == nil && providers.DialogShown(engine, screen.Lines)
+}
+
+// errProgramInput refuses a raw page write into an Agent CLI (BG196-03).
+var errProgramInput = errors.New("Agent 终端不接受页面直接写入；请用「发给 Agent」发送")
+
+// closeTerminalGone is the WebSocket close code for a terminal that does not
+// exist (the page's LiveSocket treats 4004 as final).
+const closeTerminalGone websocket.StatusCode = 4004
+
+// terminalIO bridges a WebSocket to the terminal: binary frames are output
+// (server → page) and input (page → server); text frames carry control
+// JSON. ?flow=1 turns on acknowledgement flow control ({type:"ack", n} from
+// the page); ?since=N resumes a view that already shows the stream up to
+// offset N. The page gets {type:"snapshot"} (with "blocks"), {type:"gap"},
+// {type:"title"}, {type:"block"} (command blocks, ptyd/blocks.go) and
+// {type:"exit"}; it sends {type:"resize"} and {type:"ack"}.
+func (s *Server) terminalIO(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	opts := ptyd.AttachOptions{Flow: q.Get("flow") == "1"}
+	if v := q.Get("since"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			fail(w, invalid("since 无效"))
+			return
+		}
+		opts.Since = &n
+	}
+	stream, _, err := s.PTY.AttachWith(r.PathValue("id"), opts)
+	if err != nil {
+		if ptyd.NotFound(err) {
+			// Upgrade first so the page sees a close code (4004: gone, no
+			// reconnect) instead of a bare HTTP 404 it counts as a failed link.
+			if conn, aerr := accept(w, r); aerr == nil {
+				conn.Close(closeTerminalGone, "terminal not found")
+			}
+			return
+		}
+		fail(w, err)
+		return
+	}
+	defer stream.Close()
+	conn, err := accept(w, r)
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+	s.pipeTerminal(r.Context(), conn, stream, r.PathValue("id"), nil)
+}
+
+// pipeTerminal runs an attached stream over the page's socket until either
+// side ends. created, when set, is called on the page's {type:"created"}
+// (createTerminalIO's acknowledgement).
+func (s *Server) pipeTerminal(parent context.Context, conn *websocket.Conn, stream *ptyd.Stream, id string, created func()) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	go func() {
+		defer cancel()
+		inputUser := true
+		for {
+			kind, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			if kind == websocket.MessageBinary {
+				if stream.SetInputOrigin(inputUser) != nil || stream.Write(data) != nil {
+					return
+				}
+				inputUser = true
+				continue
+			}
+			var msg struct {
+				Type   string            `json:"type"`
+				User   *bool             `json:"user"`
+				Cols   int               `json:"cols"`
+				Rows   int               `json:"rows"`
+				N      int               `json:"n"`
+				Viewer *ptyd.ViewerReady `json:"viewer"`
+			}
+			if json.Unmarshal(data, &msg) != nil {
+				continue
+			}
+			switch {
+			case msg.Type == "input-origin":
+				inputUser = msg.User == nil || *msg.User
+			case msg.Type == "resize":
+				err = stream.Resize(msg.Cols, msg.Rows)
+			case msg.Type == "viewer-ready":
+				err = stream.ViewerReady(msg.Viewer)
+			case msg.Type == "ack" && msg.N > 0 && msg.N <= 1<<30:
+				err = stream.Ack(msg.N)
+			case msg.Type == "created" && created != nil:
+				created()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		<-ctx.Done()
+		stream.Close() // unblocks Next
+	}()
+	for {
+		data, ev, err := stream.Next()
+		if err != nil {
+			if ctx.Err() == nil {
+				// A terminal that was closed is gone for good (4004); anything
+				// else (ptyd restarting) is a link the page may retry.
+				if _, gerr := s.PTY.Get(id); ptyd.NotFound(gerr) {
+					conn.Close(closeTerminalGone, "terminal not found")
+				} else {
+					conn.Close(websocket.StatusGoingAway, "terminal closed")
+				}
+			}
+			return
+		}
+		wctx, wcancel := context.WithTimeout(ctx, 30*time.Second)
+		if ev != nil {
+			if msg := pageEvent(ev); msg != nil {
+				b, _ := json.Marshal(msg)
+				err = conn.Write(wctx, websocket.MessageText, b)
+			}
+		} else {
+			err = conn.Write(wctx, websocket.MessageBinary, data)
+		}
+		wcancel()
+		if err != nil {
+			return
+		}
+	}
+}
+
+// pageEvent is the page's form of a ptyd stream event; nil for events the
+// page does not get.
+func pageEvent(ev *ptyd.Event) any {
+	switch ev.Type {
+	case "exit":
+		code := 0
+		if ev.Code != nil {
+			code = *ev.Code
+		}
+		return map[string]any{"type": "exit", "code": code}
+	case "output-end":
+		return map[string]any{"type": "output-end", "end": ev.End}
+	case "output-error":
+		return map[string]any{"type": "output-error", "reason": ev.Reason}
+	case "title":
+		return map[string]any{"type": "title", "title": ev.Title}
+	case "snapshot":
+		blocks := ev.Blocks
+		if blocks == nil {
+			blocks = []ptyd.Block{}
+		}
+		return map[string]any{"type": "snapshot", "modes": ev.Modes, "cols": ev.Cols, "rows": ev.Rows, "sizes": ev.Sizes, "offset": ev.Offset, "end": ev.End, "prefix": ev.Prefix, "resume": ev.Resume, "blocks": blocks, "viewer": ev.Viewer, "outputEndSupported": ev.OutputEndSupported}
+	case "resize":
+		return map[string]any{"type": "resize", "cols": ev.Cols, "rows": ev.Rows}
+	case "viewer-started":
+		return map[string]any{"type": "viewer-started", "at": ev.At}
+	case "viewer-request":
+		return map[string]any{"type": "viewer-request", "viewer": ev.Viewer}
+	case "gap":
+		return map[string]any{"type": "gap", "dropped": ev.Dropped}
+	case "block": // v1.22 command blocks
+		if ev.Block == nil {
+			return nil
+		}
+		return map[string]any{"type": "block", "block": ev.Block}
+	}
+	return nil
+}

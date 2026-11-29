@@ -1,0 +1,159 @@
+package tailtransport
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"loom/internal/control"
+	"loom/internal/paths"
+)
+
+// Code is an explicit credential delivery envelope, never a URL or status field.
+// Pair holds the existing argo1 code only for a new pairing; switching a saved
+// host uses the fingerprint without issuing a new device token.
+type Code struct {
+	Address     string `json:"address"`
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	Fingerprint string `json:"fingerprint"`
+	Pair        string `json:"pair,omitempty"`
+}
+
+func (c Code) Encode() string {
+	b, _ := json.Marshal(c)
+	return "argotc1:" + base64.RawURLEncoding.EncodeToString(b)
+}
+
+type Status struct {
+	Enabled bool   `json:"enabled"`
+	Running bool   `json:"running"`
+	Error   string `json:"error,omitempty"`
+}
+type Manager struct {
+	mu        sync.Mutex
+	dir       string
+	port      int
+	helper    func(string) (string, error)
+	child     *Child
+	address   string
+	lastError string
+	closed    bool
+}
+
+func New(dir string, port int) *Manager {
+	return &Manager{dir: filepath.Join(dir, "tailcat"), port: port, helper: Helper}
+}
+func (m *Manager) StartSaved() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, err := os.Stat(filepath.Join(m.dir, "enabled")); err == nil {
+		if err = m.start(context.Background()); err != nil {
+			m.lastError = err.Error()
+		}
+	}
+}
+func (m *Manager) start(ctx context.Context) error {
+	if m.closed {
+		return errors.New("Tailcat manager closed")
+	}
+	if m.child != nil {
+		select {
+		case <-m.child.Done():
+			m.child = nil
+			m.address = ""
+		default:
+			return nil
+		}
+	}
+	if err := paths.PrivateDir(m.dir); err != nil {
+		return err
+	}
+	exe, err := m.helper(m.dir)
+	if err != nil {
+		return err
+	}
+	child, r, err := Start(ctx, exe, Config{Mode: "serve", Port: m.port, KeyFile: filepath.Join(m.dir, "identity.json")})
+	if err != nil {
+		return err
+	}
+	m.child = child
+	m.address = r.Address
+	m.lastError = ""
+	return nil
+}
+func (m *Manager) status() Status {
+	enabled := false
+	if _, err := os.Stat(filepath.Join(m.dir, "enabled")); err == nil {
+		enabled = true
+	}
+	running := m.child != nil
+	if running {
+		select {
+		case <-m.child.Done():
+			running = false
+			m.lastError = "Tailcat helper exited; use argo tailcat enable to retry"
+		default:
+		}
+	}
+	return Status{Enabled: enabled, Running: running, Error: m.lastError}
+}
+func (m *Manager) Register(ctl *control.Server) {
+	ctl.Handle("gateway.tailcat", func(ctx context.Context, r control.Request) (any, error) {
+		var p struct {
+			Action string `json:"action"`
+		}
+		if err := json.Unmarshal(r.Params, &p); err != nil {
+			return nil, errors.New("invalid Tailcat action")
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		switch p.Action {
+		case "enable":
+			if err := m.start(ctx); err != nil {
+				m.lastError = err.Error()
+				return nil, err
+			}
+			if err := os.WriteFile(filepath.Join(m.dir, "enabled"), []byte("enabled\n"), 0600); err != nil {
+				m.child.Close()
+				m.child = nil
+				return nil, err
+			}
+		case "disable":
+			if err := os.Remove(filepath.Join(m.dir, "enabled")); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			if m.child != nil {
+				m.child.Close()
+				m.child = nil
+			}
+			m.address = ""
+			m.lastError = ""
+		case "address":
+			if !m.status().Running {
+				return nil, errors.New("Tailcat is not running; use argo tailcat enable")
+			}
+			return struct {
+				Address string `json:"address"`
+			}{m.address}, nil
+		case "status":
+		default:
+			return nil, errors.New("unknown Tailcat action")
+		}
+		return m.status(), nil
+	})
+}
+func (m *Manager) Close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closed = true
+	if m.child != nil {
+		m.child.Close()
+		m.child = nil
+	}
+	m.address = ""
+}

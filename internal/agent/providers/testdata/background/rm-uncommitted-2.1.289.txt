@@ -1,0 +1,3 @@
+kept 2c63c69d — its worktree is still at “/tmp/bgprobe.K2z4/.claude/worktrees/effervescent-enchanting-flurry”
+  The worktree has uncommitted changes. Deleting it would lose them.
+  commit or stash them and run 'claude rm 2c63c69d' again, or delete the session from 'claude agents' (ctrl+x twice) to discard them

@@ -1,0 +1,28 @@
+/* Fork an agent (docs/api.md v1.20): dialog, pane button, sidebar child rows, drawer section. */
+.fork-dialog .fork-prompt { height: auto; min-height: 64px; padding: 8px 10px; line-height: 1.5; resize: vertical; font-family: inherit; }
+.fork-dialog .fork-submit-hint { margin: 4px 0 0; }
+.fork-dialog .fork-cols { display: grid; grid-template-columns: 1fr 160px; gap: 12px; }
+.fork-dialog .fork-cols .form-row { margin: 4px 0; }
+.fork-dialog .fork-cols.one { grid-template-columns: 1fr; }
+.fork-dialog .fork-ctx, .fork-dialog .fork-hand, .fork-dialog .fork-handoff-choices { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 4px 0 2px; }
+.fork-dialog .fork-ctx-opt { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.fork-dialog .fork-ctx-note { display: block; margin: 0 0 2px; }
+.fork-dialog .fork-ctx-note[hidden], .fork-dialog .fork-ctx[hidden] { display: none; }
+.fork-dialog select.text { padding: 0 6px; }
+.fork-dialog .fork-mode { margin: 2px 0 6px; }
+.fork-dialog .fork-mode[data-mode="native"]::before { content: "原生上下文 · "; color: var(--foreground); }
+.fork-dialog .fork-mode[data-mode="handoff"]::before { content: "交接文本 · "; color: var(--foreground); }
+.fork-dialog .fork-note { border-top: 1px solid var(--border); padding-top: 8px; }
+.fork-sec { margin: 6px 0 2px; }
+.fork-sec .fork-src { color: var(--muted-foreground); }
+.fork-sec .fork-src svg, .fork-drawer-btn svg { width: 13px; height: 13px; }
+.fork-dialog .fork-preview { margin: 4px 0 6px; border: 1px solid var(--border); border-radius: var(--radius); padding: 4px 8px; }
+.fork-dialog .fork-preview[hidden], .fork-dialog .fork-hand[hidden], .fork-dialog .fork-handoff-context[hidden] { display: none; }
+.fork-dialog .fork-preview summary { cursor: pointer; color: var(--muted-foreground); }
+.fork-dialog .fork-context-hint { margin: 4px 0 8px; }
+.fork-dialog .fork-pv-text { max-height: 180px; overflow: auto; margin: 4px 0; padding: 6px 8px; background: var(--surface-field); border-radius: var(--radius); font: var(--fs-md)/1.45 var(--font-mono); white-space: pre-wrap; word-break: break-word; }
+.fork-dialog .fork-hand-label { color: var(--muted-foreground); }
+/* FT34-04: an Agent handed to a fork steps back. */
+.agent-row.handed .agent-title { color: var(--muted-foreground); }
+.agent-row .agent-handed { flex: none; font-size: var(--fs-sm); color: var(--muted-foreground); white-space: nowrap; }
+.pane-tag.handed-state { color: var(--muted-foreground); }

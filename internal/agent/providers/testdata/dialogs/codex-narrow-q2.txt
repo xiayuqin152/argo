@@ -1,0 +1,39 @@
+
+  >_ OpenAI Codex (v0.163.0-alpha.5)
+     /tmp/probe-cwd
+
+
+› please ask me a question
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  Question 2/2 (1 unanswered)
+  Should the new behaviour sit behind a feature flag that
+  is off by default until the rollout is complete?
+
+  › 1. yes                guarded
+    2. no                 always on
+    3. None of the above  Optionally, add details in notes
+                          (tab)
+
+  tab to add notes | enter to submit all
+  ←/→ to navigate questions | esc to interrupt

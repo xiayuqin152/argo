@@ -1,0 +1,1625 @@
+package ptyd
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"loom/internal/acceptloop"
+	"loom/internal/agent/providers"
+	"loom/internal/hostenv"
+	"loom/internal/paths"
+	"loom/internal/peercred"
+	"loom/internal/procid"
+	"loom/internal/userscope"
+)
+
+// ReplaySize is how much recent output each terminal keeps for reattach.
+const ReplaySize = 1 << 20
+
+// killGrace is how long a hung-up process group gets before SIGKILL.
+var killGrace = 3 * time.Second
+
+// Server owns the terminals.
+type Server struct {
+	mu        sync.Mutex
+	terms     map[string]*terminal
+	subs      map[chan Event]struct{}
+	listener  net.Listener
+	closed    bool
+	closeOnce sync.Once
+	closeDone chan struct{}
+	wg        sync.WaitGroup
+	uid       int
+	lockFile  *os.File
+	socket    string
+	baseEnv   []string
+	loginArgv []string
+	backend   ptyBackend
+	persist   *persister // the on-disk terminal list (manifest.go); nil until Listen
+	// searchGate, when set by a test, runs before each terminal of a search
+	// is scanned (with the terminal's workspace), standing in for a slow buffer.
+	searchGate func(ctx context.Context, ws string)
+}
+
+// NewServer returns a server with no terminals.
+func NewServer() *Server {
+	// ChildEnvironment also drops the launching terminal's identity
+	// (hostenv): a ptyd started from an Orca or Herdr pane must not hand that
+	// pane's session or HC_* coordinates to every terminal.
+	env := hostenv.StripHC(providers.ChildEnvironment(os.Environ()))
+	kept := env[:0]
+	for _, e := range env {
+		key, _, _ := strings.Cut(e, "=")
+		switch key {
+		case "TERM", "COLORTERM", "NO_COLOR", "LOOM_TERMINAL_ID", "LOOM_CONTEXT", "LOOM_USER_ZDOTDIR":
+		default:
+			kept = append(kept, e)
+		}
+	}
+	hcb := newHCBackend("")
+	s := &Server{
+		terms:     map[string]*terminal{},
+		subs:      map[chan Event]struct{}{},
+		uid:       os.Getuid(),
+		baseEnv:   append(kept, "TERM_PROGRAM="+hostenv.Program),
+		loginArgv: []string{LoginShell(), "-l"},
+		backend:   hcb,
+	}
+	hcb.BindServer(s)
+	return s
+}
+
+// terminalScope is why terminals start unscoped on this host, "" when each
+// gets its own scope; a variable so a test can probe again.
+var terminalScope = userscope.Unavailable
+
+// SocketPath is the private, length-bounded daemon socket.
+func SocketPath() (string, error) {
+	dir, err := paths.StateDir()
+	if err != nil {
+		return "", err
+	}
+	return paths.EnsureSocketPath(filepath.Join(dir, SocketName))
+}
+
+// LoginShell is the user's login shell from the passwd database, then
+// $SHELL, then /bin/sh.
+func LoginShell() string {
+	if f, err := os.Open("/etc/passwd"); err == nil {
+		defer f.Close()
+		uid := fmt.Sprint(os.Getuid())
+		scanner := bufio.NewScanner(f)
+		for scanner.Scan() {
+			fields := strings.Split(scanner.Text(), ":")
+			if len(fields) >= 7 && fields[2] == uid && fields[6] != "" {
+				if _, err := os.Stat(fields[6]); err == nil {
+					return fields[6]
+				}
+			}
+		}
+	}
+	if sh := os.Getenv("SHELL"); filepath.IsAbs(sh) {
+		return sh
+	}
+	return "/bin/sh"
+}
+
+// ErrRunning means another ptyd already serves the socket.
+var ErrRunning = errors.New("ptyd is already running")
+
+// daemonLockWait bounds the wait for a lock descriptor that a just-forked
+// child inherited and has not closed at exec yet.
+const daemonLockWait = 2 * time.Second
+
+// Listen takes the daemon lock and listens on socket. The directory must be
+// private (0700) and the socket is made 0600.
+func (s *Server) Listen(socket string) error {
+	dir := filepath.Dir(socket)
+	if err := paths.PrivateSocketDir(dir); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(socket+".lock", os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(daemonLockWait)
+	for {
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			lock.Close()
+			return err
+		}
+		// A child forked while this descriptor was open shares the lock
+		// until it execs (O_CLOEXEC closes it then), so flock can fail for
+		// a moment after the previous daemon closed its own descriptor. A
+		// live daemon always has its socket in place; while the socket is
+		// absent, wait for that inherited description instead of leaving
+		// the restart convinced that another daemon is serving.
+		if _, statErr := os.Lstat(socket); statErr == nil || !time.Now().Before(deadline) {
+			lock.Close()
+			return ErrRunning
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Holding the lock, any socket file left is stale.
+	if err := os.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
+		lock.Close()
+		return err
+	}
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		lock.Close()
+		return err
+	}
+	if err := os.Chmod(socket, 0600); err != nil {
+		ln.Close()
+		lock.Close()
+		return err
+	}
+	s.mu.Lock()
+	s.listener, s.lockFile, s.socket = ln, lock, socket
+	if s.backend != nil {
+		s.backend.BindServer(s)
+	}
+	if hcb, ok := s.backend.(*hcBackend); ok {
+		hcb.setInstanceID(instanceIDForSocket(socket))
+	}
+	s.mu.Unlock()
+	s.startPersist(socket)
+	return nil
+}
+
+// Serve accepts clients until Close or CloseDetach.
+func (s *Server) Serve() error {
+	for {
+		conn, err := acceptloop.Next(s.listener, "ptyd")
+		if err != nil {
+			// Only a closed listener gets here; an accept failure never
+			// ends the daemon (it would kill every terminal).
+			s.mu.Lock()
+			done := s.closeDone
+			s.mu.Unlock()
+			if done != nil {
+				<-done
+			}
+			return nil
+		}
+		uc, ok := conn.(*net.UnixConn)
+		if !ok {
+			conn.Close()
+			continue
+		}
+		if err := checkPeer(uc, s.uid); err != nil {
+			log.Printf("ptyd: refused a client: %v", err)
+			conn.Close()
+			continue
+		}
+		peer := peercred.PeerProcess(uc)
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.handle(uc, peer)
+		}()
+	}
+}
+
+// Close stops listening and ends every terminal (tests and shutdown).
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		ln := s.listener
+		terms := make([]*terminal, 0, len(s.terms))
+		for _, t := range s.terms {
+			terms = append(terms, t)
+		}
+		s.mu.Unlock()
+		s.stopPersist() // the list keeps the terminals this shutdown ends
+		if ln != nil {
+			ln.Close()
+		}
+		for _, t := range terms {
+			if !t.meta.External {
+				t.hangup()
+			}
+		}
+		for _, t := range terms {
+			if !t.meta.External {
+				<-t.killDone
+				select {
+				case <-t.exited:
+				case <-time.After(killGrace + time.Second):
+				}
+			}
+			t.close()
+		}
+		if s.backend != nil {
+			s.backend.Close()
+		}
+		if s.socket != "" {
+			os.Remove(s.socket)
+		}
+		if s.lockFile != nil {
+			s.lockFile.Close()
+		}
+	})
+}
+
+// CloseDetach flushes the live manifest and stops listening without hanging up
+// or killing any underlying herdr-core terminal, allowing a replacement ptyd
+// to readopt every live terminal with zero terminal loss.
+func (s *Server) CloseDetach() {
+	s.closeOnce.Do(func() {
+		_ = s.flushPersist()
+		s.mu.Lock()
+		s.closed = true
+		ln := s.listener
+		terms := make([]*terminal, 0, len(s.terms))
+		for _, t := range s.terms {
+			terms = append(terms, t)
+		}
+		s.mu.Unlock()
+		s.stopPersist()
+		if ln != nil {
+			ln.Close()
+		}
+		for _, t := range terms {
+			t.detaching.Store(true)
+			t.close()
+		}
+		if s.backend != nil {
+			s.backend.CloseDetach()
+		}
+		if s.socket != "" {
+			os.Remove(s.socket)
+		}
+		if s.lockFile != nil {
+			s.lockFile.Close()
+		}
+	})
+}
+
+// checkPeer requires the connecting process to be the same user. The
+// platform implementation is shared by every local control surface.
+func checkPeer(conn *net.UnixConn, uid int) error {
+	if err := peercred.Check(conn, uid); err != nil {
+		return fmt.Errorf("ptyd: %w", err)
+	}
+	return nil
+}
+
+func taskPeer(peer peercred.Process) error {
+	if !peer.Alive() {
+		return errors.New("发起连接的进程已退出或无法核实，ptyd 拒绝连接")
+	}
+	level, from, err := providers.TaskCapOf(peer.PID, "")
+	if err != nil {
+		return err
+	}
+	if !peer.Alive() {
+		return errors.New("发起连接的进程已退出或无法核实，ptyd 拒绝连接")
+	}
+	if level != "" && level != providers.AutonomyFull {
+		return fmt.Errorf("后台任务 %s（自主级别 %s）不能直接连接 ptyd 操作终端", from, level)
+	}
+	return nil
+}
+
+func (s *Server) handle(conn net.Conn, peer peercred.Process) {
+	defer conn.Close()
+	var hello Request
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if err := readJSON(conn, &hello); err != nil {
+		return
+	}
+	conn.SetReadDeadline(time.Time{})
+	if hello.Op != "hello" || hello.Version != Version {
+		WriteJSON(conn, Response{Error: fmt.Sprintf("protocol version %d required", Version), Version: Version})
+		return
+	}
+	// Freeze the caller's task capability before accepting any ptyd
+	// operation, including raw attach input (BG492-02). Never judge an
+	// exited peer as an unrestricted user (BG492-01).
+	if err := taskPeer(peer); err != nil {
+		WriteJSON(conn, errResponse(err))
+		return
+	}
+	if err := WriteJSON(conn, Response{OK: true, Version: Version, PID: os.Getpid(), AwaitViewer: true, DocEvents: true}); err != nil {
+		return
+	}
+	var next []byte // a byte the search watcher read ahead
+	for {
+		var req Request
+		var r io.Reader = conn
+		if next != nil {
+			r, next = io.MultiReader(bytes.NewReader(next), conn), nil
+		}
+		if err := readJSON(r, &req); err != nil {
+			return
+		}
+		switch req.Op {
+		case "attach":
+			s.attach(conn, req)
+			return
+		case "await-viewer":
+			WriteJSON(conn, s.awaitViewer(conn, req, peer))
+			return
+		case "subscribe":
+			s.subscribe(conn)
+			return
+		case "detach-shutdown":
+			if err := s.flushPersist(); err != nil {
+				WriteJSON(conn, errResponse(err))
+				return
+			}
+			s.mu.Lock()
+			if s.closeDone == nil {
+				s.closeDone = make(chan struct{})
+				done := s.closeDone
+				s.mu.Unlock()
+				_ = WriteJSON(conn, Response{OK: true})
+				_ = conn.Close()
+				go func() {
+					defer close(done)
+					s.CloseDetach()
+				}()
+				return
+			}
+			s.mu.Unlock()
+			_ = WriteJSON(conn, Response{OK: true})
+			return
+		}
+		var resp Response
+		switch {
+		case req.Op == "release-agent", req.Op == "release-agent-safe":
+			resp = s.releaseAgent(req, peer)
+		case req.Op == "viewer-started":
+			resp = s.viewerStarted(req, peer)
+		case req.Op == "search":
+			var gone bool
+			if resp, next, gone = s.searchWatched(conn, req); gone {
+				return
+			}
+		case req.Op == "create" || req.Op == "create-await-viewer":
+			resp = s.createRequest(req, peer)
+		default:
+			resp = s.request(req)
+		}
+		if err := WriteJSON(conn, resp); err != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) lookup(id string) (*terminal, error) {
+	s.mu.Lock()
+	t := s.terms[id]
+	backend := s.backend
+	closed := s.closed
+	s.mu.Unlock()
+	if t == nil && !closed && backend != nil && strings.HasPrefix(id, externalTermIDPrefix) {
+		backend.SyncExternal(s, id)
+		s.mu.Lock()
+		t = s.terms[id]
+		s.mu.Unlock()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t == nil || t.removing {
+		return nil, errors.New("terminal not found")
+	}
+	return t, nil
+}
+
+func errResponse(err error) Response { return Response{Error: err.Error()} }
+
+// Observation replies from a closing daemon must not look authoritative:
+// its manifest was frozen before the terminals were hung up.
+func (s *Server) observationResponse(resp Response) Response {
+	s.mu.Lock()
+	closing := s.closed
+	s.mu.Unlock()
+	if closing {
+		return errResponse(ErrUnavailable)
+	}
+	return resp
+}
+
+// creatorForPeer prevents a task connected directly to ptyd from forging the
+// display-only creator in CreateSpec. An unowned loomd may still pass the
+// server-verified creator of the original CLI peer or a restore record.
+func creatorForPeer(peer int, supplied *TerminalCreator, resolve func(int) (providers.TaskMeta, bool, error)) (*TerminalCreator, error) {
+	task, owned, err := resolve(peer)
+	if err != nil {
+		return nil, fmt.Errorf("确认终端创建任务失败，未创建终端：%w", err)
+	}
+	if owned {
+		return &TerminalCreator{Execution: task.ID, Name: task.Name}, nil
+	}
+	return supplied, nil
+}
+
+func (s *Server) createRequest(req Request, peer peercred.Process) Response {
+	if req.Spec == nil {
+		return errResponse(errors.New("spec is required"))
+	}
+	creator, err := creatorForPeer(peer.PID, req.Spec.Creator, providers.TaskExecutionFromPeer)
+	if err != nil {
+		return errResponse(err)
+	}
+	req.Spec.Creator = creator
+	req.Spec.AwaitViewer = req.Op == "create-await-viewer"
+	t, err := s.create(*req.Spec)
+	if err != nil {
+		return errResponse(err)
+	}
+	info := t.info()
+	return Response{OK: true, Terminal: &info}
+}
+
+func (s *Server) request(req Request) Response {
+	switch req.Op {
+	case "file-grant":
+		return s.fileGrant(req)
+	case "list":
+		s.mu.Lock()
+		backend := s.backend
+		closed := s.closed
+		s.mu.Unlock()
+		if !closed && backend != nil {
+			backend.SyncExternal(s, "")
+		}
+		// info() takes the terminal's lock and looks at the process; the
+		// server's lock (every lookup needs it) is only held to copy the set.
+		s.mu.Lock()
+		terms := make([]*terminal, 0, len(s.terms))
+		for _, t := range s.terms {
+			if !t.removing {
+				terms = append(terms, t)
+			}
+		}
+		s.mu.Unlock()
+		list := make([]Info, 0, len(terms))
+		for _, t := range terms {
+			list = append(list, t.info())
+		}
+		// Close freezes the live manifest before hanging up children. A list
+		// racing that shutdown must not expose those hangups as CLI failures.
+		sortInfos(list)
+		return s.observationResponse(Response{OK: true, Terminals: list})
+	case "get":
+		t, err := s.lookup(req.ID)
+		if err != nil {
+			return s.observationResponse(errResponse(err))
+		}
+		info := t.info()
+		return s.observationResponse(Response{OK: true, Terminal: &info})
+	case "screen":
+		t, err := s.lookup(req.ID)
+		if err != nil {
+			return s.observationResponse(errResponse(err))
+		}
+		screen := t.screen()
+		return s.observationResponse(Response{OK: true, Screen: &screen})
+	case "input":
+		t, err := s.lookup(req.ID)
+		if err != nil {
+			return errResponse(err)
+		}
+		user := req.User == nil || *req.User
+		var inputErr error
+		if user {
+			inputErr = t.input(req.Data)
+		} else {
+			inputErr = t.inputAuto(req.Data)
+		}
+		if inputErr != nil {
+			return errResponse(inputErr)
+		}
+		return Response{OK: true}
+	case "input-agent":
+		t, err := s.lookup(req.ID)
+		if err != nil {
+			return errResponse(err)
+		}
+		if err := t.inputAgent(req.Run, req.Launch, req.Data, req.User == nil || *req.User); err != nil {
+			return errResponse(err)
+		}
+		return Response{OK: true}
+	case "resize":
+		t, err := s.lookup(req.ID)
+		if err != nil {
+			return errResponse(err)
+		}
+		if err := t.resize(req.Cols, req.Rows); err != nil {
+			return errResponse(err)
+		}
+		return Response{OK: true}
+	case "rename":
+		t, err := s.lookup(req.ID)
+		if err != nil {
+			return errResponse(err)
+		}
+		title := cleanTitle(req.Title)
+		t.mu.Lock()
+		t.meta.Title, t.pinned = title, title != ""
+		if title == "" {
+			t.meta.Title = t.autoTitle
+		}
+		title = t.meta.Title
+		t.titleSig = titleSignature(title)
+		t.queueLocked(Event{Type: "title", Title: title})
+		sess := t.session()
+		t.mu.Unlock()
+		if sess != nil {
+			sess.OnRename(title)
+		}
+		s.publish(Event{Type: "title", ID: t.meta.ID, Title: title})
+		return Response{OK: true}
+	case "sync-title":
+		t, err := s.lookup(req.ID)
+		if err != nil {
+			return errResponse(err)
+		}
+		t.mu.Lock()
+		sess := t.session()
+		t.mu.Unlock()
+		if sess != nil {
+			sess.OnRename(cleanTitle(req.Title))
+		}
+		return Response{OK: true}
+	case "sync-ws-name":
+		if s.backend != nil {
+			s.backend.SyncWorkspaceName(s, req.WS, req.Title, req.Folders)
+		}
+		return Response{OK: true}
+	case "kill":
+		t, err := s.lookup(req.ID)
+		if err != nil {
+			return errResponse(err)
+		}
+		s.remove(t)
+		return Response{OK: true}
+	case "kill-verified":
+		t, err := s.lookup(req.ID)
+		if err != nil {
+			return errResponse(err)
+		}
+		if err := t.verifyKill(req.PID, req.Start, req.NoClients); err != nil {
+			return errResponse(err)
+		}
+		s.remove(t)
+		return Response{OK: true}
+	}
+	return errResponse(fmt.Errorf("unknown op %q", req.Op))
+}
+
+func sortInfos(list []Info) {
+	for i := 1; i < len(list); i++ {
+		for j := i; j > 0 && list[j].Created.Before(list[j-1].Created); j-- {
+			list[j], list[j-1] = list[j-1], list[j]
+		}
+	}
+}
+
+func newTerminalID() string {
+	b := make([]byte, 6)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return "t" + hex.EncodeToString(b)
+}
+
+func clampSize(cols, rows int) (int, int) {
+	if cols < 2 || cols > 1000 {
+		cols = 80
+	}
+	if rows < 1 || rows > 1000 {
+		rows = 24
+	}
+	return cols, rows
+}
+
+// terminalEnvironment is the one environment boundary for a new terminal and
+// for an Agent terminal returning to a shell. The caller's entries precede the
+// terminal's own color declarations and identity; inherited colour/launcher
+// markers are removed.
+func (s *Server) terminalEnvironment(id, context string, extra []string) []string {
+	env := append(append([]string(nil), s.baseEnv...), extra...)
+	env = append(env, "TERM=xterm-256color", "COLORTERM=truecolor", "LOOM_TERMINAL_ID="+id, "LOOM_CONTEXT="+context)
+	env = providers.ColorEnvironment(env)
+	return hostenv.DropBlank(env)
+}
+
+// integratedLogin returns the same login-shell invocation as Create with no
+// explicit command. argv remains the public Command recorded for restore.
+func (s *Server) integratedLogin(argv, env []string) ([]string, []string) {
+	command := append([]string(nil), argv...)
+	if dir, err := shellIntegration(); err != nil {
+		log.Printf("ptyd: shell integration unavailable: %v", err)
+	} else {
+		command, env = integrateShell(dir, command, env)
+	}
+	return command, env
+}
+
+func (s *Server) create(spec CreateSpec) (*terminal, error) {
+	viewer, err := viewerSpec(spec)
+	if err != nil {
+		return nil, err
+	}
+	if !filepath.IsAbs(spec.CWD) {
+		return nil, errors.New("cwd must be absolute")
+	}
+	if info, err := os.Stat(spec.CWD); err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("cwd %s is not a directory", spec.CWD)
+	}
+	argv := spec.Command
+	if len(argv) == 0 {
+		argv = s.loginArgv
+	}
+	for _, e := range spec.Env {
+		if key, _, ok := strings.Cut(e, "="); !ok || key == "" {
+			return nil, fmt.Errorf("invalid environment entry %q", e)
+		}
+	}
+	if strings.IndexByte(spec.Context, 0) >= 0 {
+		return nil, errors.New("context contains NUL")
+	}
+	cols, rows := clampSize(spec.Cols, spec.Rows)
+	trust, err := newTrustObserver(spec.Trust, argv, spec.Agent, spec.CWD, cols, rows)
+	if err != nil {
+		return nil, err
+	}
+	id := newTerminalID()
+	env := s.terminalEnvironment(id, spec.Context, spec.Env)
+	isLoginShell := len(spec.Command) == 0
+	command := append([]string(nil), argv...)
+	if isLoginShell {
+		command, env = s.integratedLogin(argv, env)
+	}
+	if resolved, ok := resolveExecInEnv(command[0], spec.CWD, env); ok {
+		command[0] = resolved
+	}
+	cmd := exec.Command(command[0], command[1:]...)
+	cmd.Dir = spec.CWD
+	cmd.Env = env
+	// Its own systemd user scope (FT57-03, D75): what the terminal leaves
+	// running after `nohup … &`, setsid or a subshell that exited stays in
+	// it, so loomd can still tell which terminal a listener came from.
+	why := terminalScope()
+	if why == "" {
+		why = userscope.Wrap(cmd, userscope.TerminalUnit(id))
+	}
+	if why != "" {
+		log.Printf("ptyd: terminal %s unscoped: %s", id, why)
+	}
+	runArgv := append([]string(nil), cmd.Args...)
+	auto := cleanTitle(spec.AutoTitle)
+	if auto == "" {
+		auto = filepath.Base(argv[0])
+	}
+	title := cleanTitle(spec.Title)
+	displayTitle := title
+	if displayTitle == "" {
+		displayTitle = auto
+	}
+
+	// Publish this wrapper under the same lookup lock before its first RPC.
+	locked := false
+	if viewer != nil {
+		s.mu.Lock()
+		locked = true
+	}
+	defer func() {
+		if locked {
+			s.mu.Unlock()
+		}
+	}()
+
+	if s.backend == nil {
+		hcb := newHCBackend("")
+		hcb.BindServer(s)
+		s.backend = hcb
+	}
+	sess, err := s.backend.Start(sessionStartSpec{
+		ID:         id,
+		WS:         spec.WS,
+		WSName:     spec.WSName,
+		Context:    spec.Context,
+		CWD:        spec.CWD,
+		Title:      displayTitle,
+		OrigArgv0:  argv[0],
+		Command:    runArgv,
+		Env:        env,
+		Cols:       cols,
+		Rows:       rows,
+		Agent:      spec.Agent,
+		LoginShell: isLoginShell,
+	})
+	if err != nil {
+		if trust != nil {
+			trust.close()
+		}
+		return nil, err
+	}
+
+	pid := sess.PID()
+	t := &terminal{
+		server: s,
+		meta: Info{
+			ID: id, WS: spec.WS, HCAddr: sess.HCAddr(), CWD: spec.CWD, Command: append([]string(nil), argv...),
+			Cols: cols, Rows: rows, Alive: true, Created: time.Now().UTC(), PID: pid, Agent: spec.Agent, EndedAgent: spec.EndedAgent,
+			Title: title, Context: spec.Context, Creator: spec.Creator,
+		},
+		wsName:     strings.TrimSpace(spec.WSName),
+		shellEnv:   append([]string(nil), spec.ShellEnv...),
+		autoTitle:  auto,
+		pinned:     title != "",
+		sess:       sess,
+		loginShell: isLoginShell,
+		replay:     newRing(ReplaySize),
+		vt:         newVT(),
+		trust:      trust,
+		viewer:     viewer,
+		clients:    map[*client]struct{}{},
+		exited:     make(chan struct{}),
+		killDone:   make(chan struct{}),
+		readDone:   make(chan struct{}),
+		inq:        make(chan queuedInput, inputQueueLen),
+	}
+	t.vt.Resize(cols, rows)
+	if t.meta.Title == "" {
+		t.meta.Title = auto
+	}
+	if t.trust != nil {
+		t.trust.term = t
+		t.meta.StartupTrust = TrustPending
+	}
+	if viewer != nil {
+		viewer.start = procid.Start(pid)
+		t.meta.AwaitingViewer = true
+		t.meta.ViewerDeadline = time.Now().UTC().Add(ViewerWaitTimeout)
+	}
+	t.titleSig = titleSignature(t.meta.Title)
+	t.cond = sync.NewCond(&t.mu)
+	sess.BindTerminal(t)
+	if !locked {
+		s.mu.Lock()
+		locked = true
+	}
+	if s.closed {
+		s.mu.Unlock()
+		locked = false
+		fgDone := t.hangupForeground()
+		<-sess.Hangup(pid, t.exited, fgDone)
+		_ = sess.Close()
+		if trust != nil {
+			trust.close()
+		}
+		return nil, errors.New("ptyd is shutting down")
+	}
+	s.terms[t.meta.ID] = t
+	s.mu.Unlock()
+	locked = false
+	go t.readLoop()
+	go t.waitLoop()
+	go t.inputLoop()
+	s.publish(Event{Type: "created", ID: t.meta.ID})
+	return t, nil
+}
+
+func resolveExecInEnv(prog, cwd string, env []string) (string, bool) {
+	if prog == "" || strings.ContainsRune(prog, filepath.Separator) {
+		return "", false
+	}
+	pathVal := lookupEnv(env, "PATH")
+	if pathVal == "" {
+		return "", false
+	}
+	for _, dir := range filepath.SplitList(pathVal) {
+		if dir == "" {
+			dir = cwd
+		} else if !filepath.IsAbs(dir) && cwd != "" {
+			dir = filepath.Join(cwd, dir)
+		}
+		cand := filepath.Join(dir, prog)
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Mode()&0111 != 0 {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+// releaseAgent converts a live Agent terminal to an ordinary login shell.
+// Only the terminal's own _agent incarnation may do it: a CLI child, another
+// Agent, or an API client cannot detach somebody else's Agent identity. The
+// returned argv/env are executed by that wrapper in the same PTY and cwd.
+func (s *Server) releaseAgent(req Request, peer peercred.Process) Response {
+	t, err := s.lookup(req.ID)
+	if err != nil {
+		return errResponse(err)
+	}
+	// The same lock covers guarded Agent writes and the whole handoff. An
+	// accepted write that the CLI did not consume must be discarded before a
+	// shell can inherit the terminal; a later Agent write must be refused.
+	t.inputMu.Lock()
+	t.mu.Lock()
+	if !t.meta.Alive || len(t.meta.Agent) == 0 || t.meta.PID != peer.PID || peer.Start == "" || procid.Start(peer.PID) != peer.Start {
+		t.mu.Unlock()
+		t.inputMu.Unlock()
+		return errResponse(errTerminalIdentityChanged)
+	}
+	sess := t.session()
+	if sess == nil {
+		t.mu.Unlock()
+		t.inputMu.Unlock()
+		return errResponse(fmt.Errorf("清理 Agent 未消费的终端输入失败，没有续接 shell：%w", os.ErrClosed))
+	}
+	if err := sess.FlushInput(); err != nil {
+		t.mu.Unlock()
+		t.inputMu.Unlock()
+		return errResponse(fmt.Errorf("清理 Agent 未消费的终端输入失败，没有续接 shell：%w", err))
+	}
+	argv := append([]string(nil), s.loginArgv...)
+	env := s.terminalEnvironment(t.meta.ID, t.meta.Context, t.shellEnv)
+	command, env := s.integratedLogin(argv, env)
+	t.meta.EndedAgent = t.meta.Agent
+	t.meta.Agent = nil
+	t.meta.Command = argv
+	t.loginShell = true
+	t.inputHandoff++ // cancel the unwritten remainder of every in-flight input
+	t.mu.Unlock()
+	t.inputMu.Unlock()
+	sess.OnReleaseAgent()
+	if t.trust != nil {
+		t.trust.close()
+	}
+	// The next ptyd must offer a shell, never restart the CLI. Unlike ordinary
+	// coalesced metadata writes, this transition is acknowledged only once the
+	// restore list has it; a failed write refuses the handoff explicitly.
+	if err := s.flushPersist(); err != nil {
+		return errResponse(fmt.Errorf("保存 Agent 退出后的 shell 状态失败：%w", err))
+	}
+	return Response{OK: true, Command: command, Env: env}
+}
+
+var errTerminalIdentityChanged = errors.New("terminal identity changed")
+
+// verifyKill binds a resource action to the terminal's current shell. The
+// process start check distinguishes pid reuse; NoClients protects an orphan
+// that gained an attached window after the confirmation was shown.
+func (t *terminal) verifyKill(pid int, start string, noClients bool) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if pid <= 0 || start == "" || !t.meta.Alive || t.meta.PID != pid || procid.Start(pid) != start || noClients && len(t.clients) != 0 {
+		return errTerminalIdentityChanged
+	}
+	return nil
+}
+
+// remove ends a terminal and forgets it once its process has exited.
+func (s *Server) remove(t *terminal) {
+	s.mu.Lock()
+	if t.removing {
+		s.mu.Unlock()
+		return
+	}
+	t.removing = true
+	s.mu.Unlock()
+	t.hangup()
+	go func() {
+		<-t.killDone
+		<-t.exited
+		s.mu.Lock()
+		delete(s.terms, t.meta.ID)
+		s.mu.Unlock()
+		t.close()
+		s.publish(Event{Type: "removed", ID: t.meta.ID})
+	}()
+}
+
+func (s *Server) publish(ev Event) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.changedLocked() // created, removed, title, exit
+	for ch := range s.subs {
+		select {
+		case ch <- ev:
+		default: // a subscriber that fell behind refetches the list
+			if ev.Type == "command_failed" {
+				delete(s.subs, ch)
+				close(ch) // a lost failure must surface as a broken subscription
+			}
+		}
+	}
+}
+
+func (s *Server) subscribe(conn net.Conn) {
+	ch := make(chan Event, 256)
+	s.mu.Lock()
+	s.subs[ch] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.subs, ch)
+		s.mu.Unlock()
+	}()
+	if err := WriteJSON(conn, Response{OK: true}); err != nil {
+		return
+	}
+	gone := make(chan struct{})
+	go func() {
+		io.Copy(io.Discard, conn)
+		close(gone)
+	}()
+	for {
+		select {
+		case <-gone:
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			if err := WriteJSON(conn, ev); err != nil {
+				return
+			}
+		}
+	}
+}
+
+type terminal struct {
+	server *Server
+
+	mu            sync.Mutex
+	meta          Info
+	wsName        string
+	shellEnv      []string
+	autoTitle     string
+	pinned        bool       // renamed by the user; OSC titles no longer apply
+	removing      bool       // guarded by server.mu
+	cond          *sync.Cond // on mu: output, acknowledgements, clients leaving
+	readerWaiting bool       // readLoop waits for flow-controlled clients
+	replay        *ring
+	outputTimes   outputTimes
+	vt            *vt
+	titleSig      string   // the announced title without spinner glyphs
+	oscCwd        string   // the shell's latest OSC 7 directory
+	blocks        blockLog // command blocks (blocks.go)
+	clients       map[*client]struct{}
+	closedClients bool
+	closing       atomic.Bool
+	detaching     atomic.Bool
+
+	// Generic agent status signals (docs/api.md v1.21). They are estimates for
+	// agents without native hooks; claude/codex keep their precise state.
+	outputAt    time.Time
+	inputAt     time.Time
+	titleAt     time.Time
+	notifyAt    time.Time
+	bellAt      time.Time
+	lastCommand string
+
+	sess         ptySession
+	pauseMu      sync.Mutex
+	outputPaused bool
+	loginShell   bool
+	ptmx        *os.File
+	cmd         *exec.Cmd
+	exited      chan struct{}
+	killDone    chan struct{}
+	readDone    chan struct{}
+	outputDone  bool   // guarded by mu; normal reader EOF, independently of Alive
+	outputError string // mutually exclusive with outputDone: abort or read failure
+	killOnce    sync.Once
+
+	// writeMu orders complete messages. Startup confirmation only tries this
+	// lock: it must never wait for input while holding the trust observer lock.
+	// inputMu makes each nonblocking part atomic with handoff. Poll waits hold
+	// neither inputMu nor mu, so handoff can cancel a pending paste.
+	writeMu      sync.Mutex
+	inputMu      sync.Mutex
+	inputHandoff uint64 // guarded by inputMu; changes only at Agent → shell
+	userInput    atomic.Bool
+	inq          chan queuedInput // input of attached clients, written by inputLoop
+	startupStage int              // 0 none, 1 Down sent, 2 Enter sent
+	trust        *trustObserver
+	viewer       *viewerLaunch // ephemeral; never restored into an existing CLI
+	cwdCache     cwdCache
+	cwd          cwdLookup // foreground-directory lookup; zero value = platform defaults
+}
+
+var (
+	errTerminalExited    = errors.New("terminal has exited")
+	errInputAlreadyStart = errors.New("terminal input already started")
+	errStartupStage      = errors.New("startup trust stage mismatch")
+	errSnapshotStale     = errors.New("startup trust snapshot changed")
+)
+
+// info is the terminal with its current working directory: while the
+// terminal's own process (the shell) is in the foreground, the directory it
+// last reported with OSC 7; otherwise, or without OSC 7, that of the
+// foreground process group's leader (what the shell or the program running
+// in it has cd'ed to); else the start directory.
+func (t *terminal) info() Info {
+	t.mu.Lock()
+	info := t.infoLocked()
+	alive := t.meta.Alive
+	osc := t.oscCwd
+	t.mu.Unlock()
+	info.CwdNow = info.CWD
+	if alive {
+		pgrp := t.foregroundGroup()
+		if osc != "" && pgrp == info.PID && isDirectory(osc) {
+			info.CwdNow = osc
+		} else if dir := t.foregroundCwd(pgrp); dir != "" {
+			info.CwdNow = dir
+		}
+	}
+	return info
+}
+
+// cwdLookup overrides, for one terminal, how its foreground process directory
+// is read: procCwd itself, whether reading another process's directory costs a
+// subprocess (lsof on Darwin), and the cache TTL. The zero value keeps the
+// production defaults, so every terminal created by the server is unchanged.
+type cwdLookup struct {
+	proc   func(pgrp int) string
+	costly bool
+	ttl    time.Duration
+}
+
+func (l cwdLookup) resolve() (func(pgrp int) string, bool, time.Duration) {
+	if l.proc == nil {
+		return procCwd, runtime.GOOS == "darwin", 5 * time.Second
+	}
+	return l.proc, l.costly, l.ttl
+}
+
+// cwdCache is a terminal's last foreground-process directory.
+type cwdCache struct {
+	mu         sync.Mutex
+	valid      bool
+	refreshing bool
+	pgrp       int
+	dir        string
+	at         time.Time
+}
+
+// foregroundCwd is the directory of the foreground group's leader. Where that
+// is costly it is looked up at once only when the foreground group changed;
+// otherwise the cached directory is returned and, once older than cwdCacheTTL,
+// refreshed in the background (a `cd` shows up one refresh later), so neither
+// list nor the manifest writer ever waits for a lsof.
+func (t *terminal) foregroundCwd(pgrp int) string {
+	proc, costly, ttl := t.cwd.resolve()
+	if !costly {
+		return proc(pgrp)
+	}
+	c := &t.cwdCache
+	c.mu.Lock()
+	if c.valid && c.pgrp == pgrp {
+		dir := c.dir
+		if time.Since(c.at) >= ttl && !c.refreshing {
+			c.refreshing = true
+			go func() {
+				fresh := proc(pgrp)
+				c.mu.Lock()
+				if c.pgrp == pgrp {
+					c.dir, c.at = fresh, time.Now()
+				}
+				c.refreshing = false
+				c.mu.Unlock()
+			}()
+		}
+		c.mu.Unlock()
+		return dir
+	}
+	c.mu.Unlock()
+	dir := proc(pgrp)
+	c.mu.Lock()
+	c.valid, c.pgrp, c.dir, c.at = true, pgrp, dir, time.Now()
+	c.mu.Unlock()
+	return dir
+}
+
+func isDirectory(dir string) bool {
+	st, err := os.Stat(dir)
+	return err == nil && st.IsDir()
+}
+
+func (t *terminal) session() ptySession {
+	if t.sess != nil {
+		return t.sess
+	}
+	if t.ptmx != nil {
+		return newPipeSession(t.ptmx, t.cmd)
+	}
+	return nil
+}
+
+func (t *terminal) closeSession() error {
+	if t.sess != nil {
+		return t.sess.Close()
+	}
+	if t.ptmx != nil {
+		return t.ptmx.Close()
+	}
+	return nil
+}
+
+// foregroundGroup is the PTY's foreground process group (tcgetpgrp / TPGID), 0
+// when unknown.
+func (t *terminal) foregroundGroup() int {
+	sess := t.session()
+	if sess == nil {
+		return 0
+	}
+	return sess.ForegroundPGRP()
+}
+
+// procCwd reads the foreground group leader's working directory. Linux uses
+// /proc/<pid>/cwd; Darwin uses a bounded lsof for that already-confirmed
+// process, so `cd` is correct even when OSC 7 is unavailable.
+func procCwd(pgrp int) string {
+	if pgrp <= 0 {
+		return ""
+	}
+	return procid.Cwd(pgrp)
+}
+
+func (t *terminal) infoLocked() Info {
+	info := t.meta
+	info.Clients = len(t.clients)
+	info.Pinned = t.pinned
+	info.Command = append([]string(nil), t.meta.Command...)
+	info.OutputAt, info.InputAt, info.TitleAt = t.outputAt, t.inputAt, t.titleAt
+	info.NotifyAt, info.BellAt, info.LastCommand = t.notifyAt, t.bellAt, t.lastCommand
+	if t.meta.ExitCode != nil {
+		code := *t.meta.ExitCode
+		info.ExitCode = &code
+	}
+	return info
+}
+
+func (t *terminal) readLoop() {
+	defer close(t.readDone)
+	buf := make([]byte, frameMax)
+	firstChunk := true
+	for {
+		t.waitReaders()
+		sess := t.session()
+		if sess == nil {
+			t.finishOutput(os.ErrClosed)
+			return
+		}
+		n, err := sess.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			isInitialRedraw := firstChunk && chunk[0] == 0x18
+			firstChunk = false
+			t.mu.Lock()
+			now := time.Now()
+			t.outputAt = now
+			t.replay.Write(chunk)
+			t.viewerOutputLocked(chunk)
+			t.outputTimes.record(t.replay.End()-int64(n), t.replay.End(), now)
+			t.vt.Feed(chunk)
+			if t.vt.hasNotify {
+				t.notifyAt = now
+			}
+			if t.vt.hasBell {
+				t.bellAt = now
+			}
+			t.vt.Prune(t.replay.Start())
+			cdDone := false
+			if t.vt.cwd != "" && t.vt.cwd != t.oscCwd {
+				t.oscCwd, cdDone = t.vt.cwd, true
+			}
+			marks := t.vt.marks
+			if isInitialRedraw && t.loginShell && t.vt.cwd != "" && len(marks) == 0 && len(t.blocks.list) == 0 {
+				marks = []oscMark{{kind: 'A', off: t.replay.End(), cwd: t.vt.lastCwd}}
+			}
+			failures := t.applyMarksLocked(marks)
+			t.blocks.prune(t.replay.Start())
+			title, changed := t.vt.title, false
+			if t.vt.hasTitle && !t.pinned && title != "" {
+				if sig := titleSignature(title); sig != t.titleSig {
+					t.titleSig, t.meta.Title, changed = sig, title, true
+					t.titleAt = now
+					t.queueAtLocked(t.vt.titleEnd, Event{Type: "title", Title: title})
+				}
+			}
+			end := t.replay.End()
+			needPauseSync := t.allStoppedLocked()
+			t.cond.Broadcast()
+			t.mu.Unlock()
+			if needPauseSync {
+				t.syncOutputPaused()
+			}
+			if t.trust != nil {
+				t.trust.observe(t, chunk, end)
+			}
+			for _, ev := range failures {
+				t.server.publish(ev)
+			}
+			if changed {
+				t.server.publish(Event{Type: "title", ID: t.meta.ID, Title: title})
+			} else if cdDone {
+				t.server.changed()
+			}
+		}
+		if err != nil {
+			t.finishOutput(err)
+			return
+		}
+	}
+}
+
+func (t *terminal) waitLoop() {
+	code := 0
+	if sess := t.session(); sess != nil {
+		code = sess.Wait()
+	}
+	if t.detaching.Load() {
+		close(t.exited)
+		return
+	}
+	if !t.meta.External {
+		t.endGroup()
+	}
+	// Let the last output reach the buffer before announcing the exit;
+	// a background process still holding the PTY may keep it open.
+	select {
+	case <-t.readDone:
+	case <-time.After(200 * time.Millisecond):
+	}
+	if t.trust != nil {
+		t.trust.close()
+	}
+	t.mu.Lock()
+	detachedExternal := t.meta.External && t.closedClients
+	if !detachedExternal {
+		t.recordExitLocked(code)
+	}
+	t.mu.Unlock()
+	close(t.exited)
+	if !detachedExternal {
+		t.server.publish(Event{Type: "exit", ID: t.meta.ID, Code: &code})
+	}
+}
+
+// Process exit and output completion are independent: waitLoop's grace period
+// may end while flow control or a remaining PTY writer still holds the reader.
+// Whichever finishes second queues the final marker, after all accepted bytes.
+func (t *terminal) recordExitLocked(code int) {
+	t.meta.Alive = false
+	t.meta.ExitCode = &code
+	t.queueLocked(Event{Type: "exit", Code: &code})
+	if t.outputDone {
+		t.queueLocked(t.outputEndEventLocked())
+	}
+}
+
+func (t *terminal) finishOutput(readErr error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.outputDone || t.outputError != "" {
+		return
+	}
+	switch {
+	case t.closedClients || t.closing.Load():
+		t.outputError = "aborted"
+	case errors.Is(readErr, io.EOF), runtime.GOOS == "linux" && errors.Is(readErr, syscall.EIO):
+		// Linux PTY masters report slave hangup as EIO. Other read errors,
+		// including our own descriptor close, do not prove complete output.
+		t.outputDone = true
+	default:
+		t.outputError = "read-failed"
+	}
+	if t.outputError != "" {
+		t.queueLocked(Event{Type: "output-error", Reason: t.outputError})
+	} else if !t.meta.Alive {
+		t.queueLocked(t.outputEndEventLocked())
+	}
+	t.cond.Broadcast()
+}
+
+func (t *terminal) outputEndEventLocked() Event {
+	end := t.replay.End()
+	return Event{Type: "output-end", End: &end}
+}
+
+// endGroup hangs up what the terminal's process left behind in its process
+// group once the leader is gone (a job that ignores SIGHUP, a daemon that
+// outlived the shell), then kills it after killGrace. It runs right at the
+// exit, while the group's members still keep the id from being reused;
+// hangup cannot do it later (the id may name another group by then).
+func (t *terminal) endGroup() {
+	pid := t.meta.PID
+	if syscall.Kill(-pid, 0) != nil {
+		return
+	}
+	syscall.Kill(-pid, syscall.SIGHUP)
+	time.AfterFunc(killGrace, func() { syscall.Kill(-pid, syscall.SIGKILL) })
+}
+
+// hangup sends SIGHUP to the process group, then SIGKILL after killGrace.
+func (t *terminal) hangup() {
+	t.cancelViewer() // closing must revoke startup before signalling the wrapper
+	t.killOnce.Do(func() {
+		pid := t.meta.PID
+		select {
+		case <-t.exited:
+			if sess := t.session(); sess != nil {
+				<-sess.Hangup(0, t.exited, nil)
+			}
+			close(t.killDone)
+			return
+		default:
+		}
+		foregroundDone := t.hangupForeground()
+		sess := t.session()
+		if sess == nil {
+			close(t.killDone)
+			return
+		}
+		sessDone := sess.Hangup(pid, t.exited, foregroundDone)
+		go func() {
+			<-sessDone
+			close(t.killDone)
+		}()
+	})
+}
+
+// An interactive shell gives the foreground job its own process group.
+// Capture its members before hanging up the shell: afterwards they may be
+// reparented. The shell exiting must not cancel this group's kill grace.
+func (t *terminal) hangupForeground() <-chan struct{} {
+	done := make(chan struct{})
+	pgid := t.foregroundGroup()
+	var members []procid.Info
+	if pgid > 0 && pgid != t.meta.PID {
+		for _, pid := range procid.Tree(t.meta.PID) {
+			if p, ok := procid.Stat(pid); ok && !p.Zombie && p.PGID == pgid {
+				members = append(members, p)
+			}
+		}
+	}
+	if len(members) == 0 {
+		close(done)
+		return done
+	}
+	syscall.Kill(-pgid, syscall.SIGHUP)
+	go func() {
+		defer close(done)
+		deadline := time.Now().Add(killGrace)
+		for {
+			alive := false
+			for _, p := range members {
+				if current, ok := procid.Stat(p.PID); ok && !current.Zombie && current.Start == p.Start && current.PGID == pgid {
+					alive = true
+					break
+				}
+			}
+			if !alive {
+				return
+			}
+			if time.Now().After(deadline) {
+				syscall.Kill(-pgid, syscall.SIGKILL)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	return done
+}
+
+// close releases the PTY and disconnects the attached clients once they
+// have what is left to send (the exit), or after closeGrace.
+func (t *terminal) close() {
+	// Mark closing and close the underlying session first so any in-flight
+	// blocking RPC or reconnect cancels immediately without waiting for t.mu,
+	// while finishOutput still classifies the forced close as "aborted".
+	t.closing.Store(true)
+	_ = t.closeSession()
+	t.mu.Lock()
+	t.closedClients = true
+	for c := range t.clients {
+		time.AfterFunc(closeGrace, func() {
+			t.mu.Lock()
+			t.dropLocked(c)
+			t.mu.Unlock()
+		})
+	}
+	t.cond.Broadcast()
+	t.mu.Unlock()
+}
+
+// closeGrace bounds how long a removed terminal's clients keep the stream.
+const closeGrace = time.Second
+
+func (t *terminal) detach(c *client) {
+	t.mu.Lock()
+	t.dropLocked(c)
+	delete(t.clients, c)
+	t.mu.Unlock()
+	t.syncOutputPaused()
+}
+
+// inputQueueLen bounds the frames of attached clients waiting for the PTY.
+const inputQueueLen = 256
+
+type queuedInput struct {
+	data    []byte
+	user    bool
+	handoff uint64
+}
+
+// enqueueInput hands a client's input frame to inputLoop and returns at once,
+// so a write the program is slow to accept (a big paste into something that
+// echoes it) never keeps readClient from reading that client's acks and
+// resizes. Order is kept: one queue, one writer. The frame counts as user input
+// from here on, as the startup confirmation must not follow a key already
+// accepted.
+func (t *terminal) enqueueInput(data []byte, user bool) {
+	t.inputMu.Lock()
+	handoff := t.inputHandoff
+	if user {
+		t.userInput.Store(true)
+	}
+	t.inputMu.Unlock()
+	select {
+	case t.inq <- queuedInput{data: data, user: user, handoff: handoff}:
+	case <-t.exited:
+	}
+}
+
+func (t *terminal) inputLoop() {
+	for {
+		select {
+		case in := <-t.inq:
+			t.writeInputAt(in.data, in.user, in.handoff, nil)
+		case <-t.exited:
+			return
+		}
+	}
+}
+
+func (t *terminal) input(data []byte) error {
+	return t.writeInput(data, true, nil)
+}
+
+// inputAuto is terminal-generated input (DA/DSR/color replies from the real
+// xterm viewer). It reaches the CLI but does not count as a user/model
+// interaction and never cancels the startup trust protocol.
+func (t *terminal) inputAuto(data []byte) error {
+	return t.writeInput(data, false, nil)
+}
+
+// inputAgent binds every partial write to the captured launch. PID/start
+// alone is insufficient: exec'ing the shell retains both.
+func (t *terminal) inputAgent(run, launch string, data []byte, user bool) error {
+	return t.writeInput(data, user, func() error {
+		var current struct {
+			Run    string `json:"run"`
+			Launch string `json:"launch"`
+		}
+		if run == "" || launch == "" || json.Unmarshal(t.meta.Agent, &current) != nil || current.Run != run || current.Launch != launch {
+			return errTerminalIdentityChanged
+		}
+		return nil
+	})
+}
+
+func (t *terminal) writeInput(data []byte, user bool, check func() error) error {
+	t.inputMu.Lock()
+	handoff := t.inputHandoff
+	t.inputMu.Unlock()
+	return t.writeInputAt(data, user, handoff, check)
+}
+
+func (t *terminal) writeInputAt(data []byte, user bool, handoff uint64, check func() error) error {
+	sess := t.session()
+	if sess == nil {
+		return os.ErrClosed
+	}
+	return sess.WriteInput(t, data, user, handoff, check)
+}
+
+// startupInput is the daemon-side atomic staged confirmation. Its snapshot
+// and write share inputMu with ordinary input and the Agent → shell handoff.
+func (t *terminal) startupInput(stage int, data []byte, path, run string, outputEnd int64, cols, rows int) error {
+	sess := t.session()
+	if sess == nil {
+		return os.ErrClosed
+	}
+	return sess.WriteStartup(t, stage, data, path, run, outputEnd, cols, rows)
+}
+
+func (t *terminal) resize(cols, rows int) error {
+	if cols < 2 || cols > 1000 || rows < 1 || rows > 1000 {
+		return errors.New("invalid size")
+	}
+	t.mu.Lock()
+	if !t.meta.Alive {
+		t.mu.Unlock()
+		return nil
+	}
+	if t.meta.Cols == cols && t.meta.Rows == rows {
+		t.mu.Unlock()
+		return nil
+	}
+	sess := t.session()
+	t.mu.Unlock()
+	if sess == nil {
+		return os.ErrClosed
+	}
+	if err := sess.Resize(cols, rows); err != nil {
+		return err
+	}
+	tr := t.trust
+	if tr != nil {
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+	}
+	t.mu.Lock()
+	if !t.meta.Alive || (t.meta.Cols == cols && t.meta.Rows == rows) {
+		t.mu.Unlock()
+		return nil
+	}
+	t.meta.Cols, t.meta.Rows = cols, rows
+	t.vt.Resize(cols, rows)
+	t.queueLocked(Event{Type: "resize", Cols: cols, Rows: rows})
+	t.mu.Unlock()
+	if tr != nil {
+		// Do not feed or evaluate the old screen at the new boundary; wait for
+		// real output after the resize.
+		tr.resizeLocked(cols, rows)
+	}
+	return nil
+}
+
+func (t *terminal) applyExternalResize(cols, rows int) {
+	if cols < 2 || cols > 1000 || rows < 1 || rows > 1000 {
+		return
+	}
+	tr := t.trust
+	if tr != nil {
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+	}
+	t.mu.Lock()
+	if !t.meta.Alive || (t.meta.Cols == cols && t.meta.Rows == rows) {
+		t.mu.Unlock()
+		return
+	}
+	t.meta.Cols, t.meta.Rows = cols, rows
+	t.vt.Resize(cols, rows)
+	t.queueLocked(Event{Type: "resize", Cols: cols, Rows: rows})
+	t.mu.Unlock()
+	if tr != nil {
+		tr.resizeLocked(cols, rows)
+	}
+}

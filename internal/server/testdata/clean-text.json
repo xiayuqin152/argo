@@ -1,0 +1,85 @@
+{
+ "_comment": "FT59-05: shared cases for loomd cleanQueueText (queue_test.go) and the page's cleanText (web/dev/test/delivery.test.mjs). [name, in, want].",
+ "cases": [
+  [
+   "CI colour codes go whole, not as [31m remnants",
+   "\u001b[0;32mINFO\u001b[0m build ok \u001b[1;31mFAIL\u001b[m",
+   "INFO build ok FAIL"
+  ],
+  [
+   "a pasted end-of-paste marker cannot survive in any form",
+   "a\u001b[201~b",
+   "ab"
+  ],
+  [
+   "CSI with private, intermediate and odd final bytes",
+   "x\u001b[?25ly\u001b[2 qz\u001b[38;5;196m!",
+   "xyz!"
+  ],
+  [
+   "8-bit CSI",
+   "c131mred",
+   "c1red"
+  ],
+  [
+   "OSC title / hyperlink, BEL and ST terminated",
+   "\u001b]0;title\u0007see \u001b]8;;https://x.test/a\u001b\\link\u001b]8;;\u001b\\ end",
+   "see link end"
+  ],
+  [
+   "DCS / APC strings",
+   "a\u001bPq#0;2;0;0;0\u001b\\b\u001b_hidden\u001b\\c",
+   "abc"
+  ],
+  [
+   "two-byte and charset ESC sequences",
+   "\u001b(Bplain\u001b7 \u001b=keys\u001b8",
+   "plain keys"
+  ],
+  [
+   "an unterminated OSC drops only its introducer",
+   "keep \u001b]0;no end",
+   "keep 0;no end"
+  ],
+  [
+   "a lone ESC at the end",
+   "tail\u001b",
+   "tail"
+  ],
+  [
+   "a \\r progress bar keeps its last state per line",
+   "pip\r 10%|#     |\r 55%|###   |\r100%|######|\nnext",
+   "100%|######|\nnext"
+  ],
+  [
+   "a trailing \\r before the newline keeps the last drawn text",
+   "Downloading 3/3\r\nDone 3/3\r\n",
+   "Downloading 3/3\nDone 3/3\n"
+  ],
+  [
+   "\\r then nothing on the line keeps the last non-empty part",
+   "50%\r100%\r\nok",
+   "100%\nok"
+  ],
+  [
+   "CRLF is a newline, not an overwrite",
+   "x\r\ny\r\nz",
+   "x\ny\nz"
+  ],
+  [
+   "coloured progress bar: colours first, then the overwrite",
+   "\u001b[32m 1/3\u001b[0m\r\u001b[32m 3/3\u001b[0m\n",
+   " 3/3\n"
+  ],
+  [
+   "tabs and newlines stay; other controls and DEL go",
+   "tab\tok\nbell\u0007\b",
+   "tab\tok\nbell"
+  ],
+  [
+   "text and multibyte characters are untouched",
+   "中文 @a.go 😀 *.log [x]?",
+   "中文 @a.go 😀 *.log [x]?"
+  ]
+ ]
+}

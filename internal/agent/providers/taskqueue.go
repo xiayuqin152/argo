@@ -1,0 +1,1091 @@
+package providers
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	"loom/internal/hostres"
+)
+
+// v1.25 item 3: background tasks share a global concurrency limit (default
+// 10) and may have per-CLI limits. A task over either limit waits as
+// TaskQueued and is started by the first finishing task (or by any `loomd
+// task` command). Configuration lives in ~/.config/loom/config.json:
+//
+//	{"tasks": {"limit": 10, "limits": {"claude": 4, "mycli": 2}, "maxLoad": 0.7,
+//	           "checks": 2, "checkWait": "30m", "ageAfter": "15m", "admitGap": "20s"}}
+//
+// "limits" keys match a task's CLI command or its engine, case-insensitively.
+// "maxLoad" (UD-01 step 4, default off) holds new tasks while the 1-minute
+// load average per CPU is at or above it; running tasks are never affected.
+// A queued task records why it waits in QueueReason/QueueMessage.
+//
+// "maxCPU" and "maxMem" (FT25-02, 0–1, default 0.75 and 0.50: the user's
+// 「CPU 75% 以下、内存 50% 以下」) are the dispatch limits. The machine
+// monitor and the status bar draw them as their 「偏高」 line, and admission
+// now enforces the same numbers (FT20-02): a new task waits while the
+// sampled CPU busy share or the real used memory (total − available, not
+// including page cache) is at or above them. The sample is hostres.ReadUsage,
+// the monitor's own counters; it is not the load average. A task queued for
+// either reason is woken by the same 30 s queue waker, and a machine that
+// cannot be sampled queues new work with an explicit reason instead of
+// starting blind. Each admission drops the sample, so a batch never starts
+// on one reading taken before its first task. Running tasks are never
+// affected.
+// FT109-01: the queue starts high-priority tasks first (--priority high, or
+// a role's default); a normal task queued for ageAfter counts as high. With
+// maxLoad on, two admissions are at least admitGap apart, so the 1-minute
+// load can show the last one before the gate lets the next in: freed slots
+// are handed out one by one, not all at once.
+// FT115-01: an Argo check is admitted the same way, with its own limit
+// "checks" (taskcheck_queue.go).
+const (
+	defaultTaskLimit  = 10
+	defaultCheckLimit = 2
+	defaultAgeAfter   = 15 * time.Minute
+	defaultAdmitGap   = 20 * time.Second
+	defaultCheckWait  = 30 * time.Minute
+	DefaultMaxCPU     = 0.75
+	DefaultMaxMem     = 0.50
+	// Passive upstream gate defaults: hinting is always on, automatic task
+	// admission control is opt-in.
+	DefaultUpstreamErrors   = 5
+	DefaultUpstreamSessions = 3
+	DefaultUpstreamHold     = 10 * time.Minute
+	// taskStartupGrace keeps a just-created task counted while its runner is
+	// being spawned (the runner publishes its PID under the task lock).
+	taskStartupGrace = 2 * time.Second
+)
+
+// Queue reasons (TaskMeta.QueueReason). A per-CLI limit is "limit:" plus the
+// CLI command or engine the configured limit matched, e.g. "limit:mycli".
+const (
+	QueueAfter      = "after"
+	QueueBackoff    = "backoff" // an automatic continuation waits after an upstream failure
+	QueueLimitTotal = "limit:total"
+	QueueLoad       = "load"
+	QueueGap        = "gap" // the last admission was less than admitGap ago
+	// QueueCPU and QueueMem: the machine's sampled CPU busy share or used
+	// memory is at or above tasks.maxCPU / tasks.maxMem (FT20-02).
+	QueueCPU = "cpu"
+	QueueMem = "mem"
+	// QueueSample: the machine cannot be sampled, so new work waits instead
+	// of starting blind; the queue waker retries every taskLoadRecheck.
+	QueueSample = "sample"
+	// QueueUpstream: passive native errors have triggered the opt-in upstream
+	// admission gate; no new background task starts during the hold.
+	QueueUpstream = "upstream"
+	// QueueCheck: an Argo check is running in the task's directory (BG55-02).
+	QueueCheck = "check"
+)
+
+// Task priorities (TaskMeta.Priority); "" is normal.
+const PriorityHigh = "high"
+
+// normalPriority checks a --priority / role value and stores normal as "".
+func normalPriority(p string) (string, error) {
+	switch strings.TrimSpace(p) {
+	case "", "normal":
+		return "", nil
+	case PriorityHigh:
+		return PriorityHigh, nil
+	}
+	return "", fmt.Errorf("优先级 %q 不合法（high 或 normal）", p)
+}
+
+// Upstream modes shared by admission and the script gate.
+const (
+	UpstreamOpen     = "open"
+	UpstreamHold     = "hold"
+	UpstreamRecovery = "recovery"
+)
+
+// UpstreamGate is one passive admission decision. Recovery allows Limit
+// background tasks rather than restoring the whole pool at once.
+type UpstreamGate struct {
+	Allowed bool      `json:"allowed"`
+	Mode    string    `json:"mode"`
+	Reason  string    `json:"reason,omitempty"`
+	Limit   int       `json:"limit"`
+	WaitSec int64     `json:"waitSec"`
+	RetryAt time.Time `json:"retryAt,omitzero"`
+}
+
+var upstreamGate = func() (UpstreamGate, error) { return UpstreamGate{Allowed: true, Mode: UpstreamOpen, Limit: 1}, nil }
+
+// SetUpstreamGate connects the native usage index to admission without an
+// import cycle. The daemon installs it at startup; tests install a fixture.
+func SetUpstreamGate(fn func() (UpstreamGate, error)) { upstreamGate = fn }
+
+// TaskLoad is one reading of the machine's load for admission.
+type TaskLoad struct {
+	One  float64 // 1-minute load average
+	CPUs int
+}
+
+// readTaskLoad is replaced by tests.
+var readTaskLoad = func() (TaskLoad, error) {
+	l, err := hostres.ReadLoad()
+	return TaskLoad{One: l.One, CPUs: runtime.NumCPU()}, err
+}
+
+// TaskUsage is one reading of the machine for admission: CPU busy and
+// memory used, in percent (hostres.ReadUsage).
+type TaskUsage struct {
+	CPU, Mem float64
+}
+
+// readTaskUsage is replaced by tests.
+var readTaskUsage = func() (TaskUsage, error) {
+	u, err := hostres.ReadUsage()
+	if err != nil {
+		return TaskUsage{}, err
+	}
+	return TaskUsage{CPU: u.CPUPercent, Mem: u.MemPercent}, nil
+}
+
+// TaskLimits is the parsed "tasks" section of config.json.
+type TaskLimits struct {
+	Total int
+	Per   map[string]int
+	// MaxLoad is the load average per CPU at which new tasks wait; 0 is off.
+	MaxLoad float64
+	// MaxCPU and MaxMem are the dispatch limits (share of all CPUs busy, of
+	// memory used), 0–1. LoadTaskLimits always fills them (defaults
+	// DefaultMaxCPU/DefaultMaxMem), so admission enforces them for every
+	// config; only a zero-value TaskLimits built by a test has them off.
+	MaxCPU, MaxMem float64
+	// Checks is how many Argo checks run at once (FT115-01).
+	Checks int
+	// AgeAfter turns a normal queued task high; 0 never.
+	AgeAfter time.Duration
+	// AdmitGap is the least time between two admissions while MaxLoad is on;
+	// 0 is off.
+	AdmitGap time.Duration
+	// CheckWait is how long a check may wait for its slot before it gives
+	// up (BG192-01); 0 waits without a limit.
+	CheckWait time.Duration
+	// Upstream enables the passive error gate. Errors and Sessions are the
+	// multi-session burst threshold; UpstreamHold is both the hold and recovery
+	// window. It is off by default.
+	Upstream         bool
+	UpstreamErrors   int
+	UpstreamSessions int
+	UpstreamHold     time.Duration
+}
+
+// LimitFor returns the per-CLI limit that applies to t and whether it was
+// matched by the engine rather than the exact command.
+func (l TaskLimits) LimitFor(t TaskMeta) (limit int, byEngine bool, ok bool) {
+	for k, v := range l.Per {
+		if strings.EqualFold(k, t.CLI) {
+			return v, false, true
+		}
+	}
+	for k, v := range l.Per {
+		if strings.EqualFold(k, t.Engine) {
+			return v, true, true
+		}
+	}
+	return 0, false, false
+}
+
+// Fits reports whether one more t may start given the active tasks.
+func (l TaskLimits) Fits(active []TaskMeta, t TaskMeta) bool {
+	reason, _ := l.limitHold(active, t)
+	return reason == ""
+}
+
+// limitHold is why the concurrency limits keep t queued, or "" when it fits.
+func (l TaskLimits) limitHold(active []TaskMeta, t TaskMeta) (reason, message string) {
+	if l.Total > 0 && len(active) >= l.Total {
+		return QueueLimitTotal, fmt.Sprintf("等总名额（已运行 %d/%d）", len(active), l.Total)
+	}
+	limit, byEngine, ok := l.LimitFor(t)
+	if !ok {
+		return "", ""
+	}
+	same := 0
+	for _, a := range active {
+		if byEngine && strings.EqualFold(a.Engine, t.Engine) || !byEngine && strings.EqualFold(a.CLI, t.CLI) {
+			same++
+		}
+	}
+	if same < limit {
+		return "", ""
+	}
+	key := t.CLI
+	if byEngine {
+		key = t.Engine
+	}
+	return "limit:" + key, fmt.Sprintf("等 %s 名额（已运行 %d/%d）", key, same, limit)
+}
+
+// loadHold is why the load keeps new tasks queued, or "" when it allows them.
+func (l TaskLimits) loadHold(load TaskLoad) (reason, message string) {
+	if l.MaxLoad <= 0 || load.CPUs <= 0 || load.One/float64(load.CPUs) < l.MaxLoad {
+		return "", ""
+	}
+	return QueueLoad, fmt.Sprintf("负载 %.1f/%d 超过阈值 %.2f", load.One, load.CPUs, l.MaxLoad)
+}
+
+// usageHold is why the sampled CPU or memory keeps new work queued, or ""
+// when both are below their dispatch limits (the same numbers the monitor
+// draws as the 「派活上限」 line). At the limit counts as over.
+func (l TaskLimits) usageHold(u TaskUsage) (reason, message string) {
+	if l.MaxCPU > 0 && u.CPU >= l.MaxCPU*100 {
+		return QueueCPU, fmt.Sprintf("CPU 占用 %.1f%% 超过派活上限 %s", u.CPU, LoadText(l.MaxCPU))
+	}
+	if l.MaxMem > 0 && u.Mem >= l.MaxMem*100 {
+		return QueueMem, fmt.Sprintf("内存占用 %.1f%% 超过派活上限 %s", u.Mem, LoadText(l.MaxMem))
+	}
+	return "", ""
+}
+
+// admission reads the load and CPU/memory sample at most once per queue
+// decision, and only when the limits let a task otherwise start; admitted
+// drops the sample again, so the next admission of the same decision reads
+// the machine after the task just started. It runs under the queue lock,
+// which also orders the admissions admitGap spaces out.
+type admission struct {
+	limits TaskLimits
+	load   *TaskLoad
+	usage  *TaskUsage
+	// usageRead caches a failed sample until an admission: every task still
+	// waiting in the same decision gets the same explicit reason instead of
+	// a second read.
+	usageRead bool
+	usageErr  error
+	// upstreamRead caches one passive gate decision per admission, just like
+	// the CPU/memory sample; admitted drops it for the next task.
+	upstreamRead bool
+	upstream     *UpstreamGate
+	upstreamErr  error
+	last         *time.Time // the last admission, read once
+}
+
+func (a *admission) upstreamStatus() (UpstreamGate, error) {
+	if !a.upstreamRead {
+		a.upstreamRead = true
+		gate, err := upstreamGate()
+		if err != nil {
+			a.upstreamErr = err
+		} else {
+			a.upstream = &gate
+		}
+	}
+	if a.upstreamErr != nil {
+		return UpstreamGate{}, a.upstreamErr
+	}
+	return *a.upstream, nil
+}
+
+func (a *admission) hold(active []TaskMeta, t TaskMeta) (reason, message string, err error) {
+	if t.NotBefore != nil && time.Now().Before(*t.NotBefore) {
+		return QueueBackoff, fmt.Sprintf("上游中断，%s 后自动续跑（第 %d/%d 次）", t.NotBefore.Local().Format("15:04:05"), t.AutoRound, t.AutoLimit), nil
+	}
+	if reason, message = a.limits.limitHold(active, t); reason != "" {
+		return reason, message, nil
+	}
+	gate, err := a.upstreamStatus()
+	if err != nil {
+		return "", "", err
+	}
+	if gate.Mode == UpstreamRecovery && len(active) >= gate.Limit {
+		return QueueUpstream, gate.Reason, nil
+	}
+	return a.gate()
+}
+
+// gate is the machine-wide part of admission, shared by tasks and checks:
+// the load (when tasks.maxLoad is on), then the sampled CPU and memory, then
+// the spacing after the last admission (a load that is still low may not
+// show it yet).
+func (a *admission) gate() (reason, message string, err error) {
+	upstream, err := a.upstreamStatus()
+	if err != nil {
+		return "", "", err
+	}
+	if upstream.Mode == UpstreamHold {
+		return QueueUpstream, upstream.Reason, nil
+	}
+	if a.limits.MaxLoad > 0 {
+		if a.load == nil {
+			load, lerr := readTaskLoad()
+			if lerr != nil {
+				return "", "", fmt.Errorf("tasks.maxLoad 已开启，但%w", lerr)
+			}
+			a.load = &load
+		}
+		if reason, message = a.limits.loadHold(*a.load); reason != "" {
+			return reason, message, nil
+		}
+	}
+	if a.limits.MaxCPU > 0 || a.limits.MaxMem > 0 {
+		if !a.usageRead {
+			a.usageRead = true
+			usage, uerr := readTaskUsage()
+			if uerr != nil {
+				a.usageErr = uerr
+			} else {
+				a.usage = &usage
+			}
+		}
+		if a.usageErr != nil {
+			return QueueSample, fmt.Sprintf("无法采样 CPU/内存占用，暂不放行：%v", a.usageErr), nil
+		}
+		if reason, message = a.limits.usageHold(*a.usage); reason != "" {
+			return reason, message, nil
+		}
+	}
+	if a.limits.MaxLoad > 0 {
+		if since := time.Since(a.lastAdmitted()); a.limits.AdmitGap > 0 && since < a.limits.AdmitGap {
+			return QueueGap, fmt.Sprintf("上一次放行在 %s 前，两次放行至少隔 %s（等负载读数跟上）", since.Round(time.Second), a.limits.AdmitGap), nil
+		}
+	}
+	return "", "", nil
+}
+
+// admitted records an admission (a task or check start) for the spacing and
+// drops the CPU/memory sample, so the next admission in this decision reads
+// the machine again: a batch must not start on one reading from before the
+// first task. The task has started by then: a record that cannot be written
+// is logged and the time is kept for the rest of this decision, never an
+// error that would end the drain (BG192-02). Other processes (the queue
+// waker, a finishing runner) read only the file: while it cannot be written
+// they do not see this admission, so the spacing is best-effort then; the
+// limits and maxLoad still hold.
+func (a *admission) admitted() {
+	a.usage, a.usageRead, a.usageErr = nil, false, nil
+	a.upstream, a.upstreamRead, a.upstreamErr = nil, false, nil
+	if a.limits.MaxLoad <= 0 || a.limits.AdmitGap <= 0 {
+		return
+	}
+	now := time.Now()
+	a.last = &now
+	if err := writeAdmitted(now); err != nil {
+		fmt.Fprintln(os.Stderr, "argo task: record admission:", err)
+	}
+}
+
+func writeAdmitted(now time.Time) error {
+	path, err := admittedPath()
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(now.UTC().Format(time.RFC3339Nano)), 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func (a *admission) lastAdmitted() time.Time {
+	if a.last == nil {
+		var last time.Time
+		if path, err := admittedPath(); err == nil {
+			if b, err := os.ReadFile(path); err == nil {
+				last, _ = time.Parse(time.RFC3339Nano, strings.TrimSpace(string(b)))
+			}
+		}
+		a.last = &last
+	}
+	return *a.last
+}
+
+// admittedPath is tasks/.admitted, the time of the last admission.
+func admittedPath() (string, error) {
+	dir, err := TasksDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, ".admitted"), nil
+}
+
+// queueRank orders queued work: 0 for high priority (or a normal task that
+// waited ageAfter), 1 for normal.
+func (l TaskLimits) queueRank(priority string, since, now time.Time) int {
+	if priority == PriorityHigh || l.AgeAfter > 0 && now.Sub(since) >= l.AgeAfter {
+		return 0
+	}
+	return 1
+}
+
+func defaultTaskLimits() TaskLimits {
+	return TaskLimits{Total: defaultTaskLimit, Per: map[string]int{}, MaxCPU: DefaultMaxCPU, MaxMem: DefaultMaxMem, Checks: defaultCheckLimit, AgeAfter: defaultAgeAfter, AdmitGap: defaultAdmitGap, CheckWait: defaultCheckWait,
+		UpstreamErrors: DefaultUpstreamErrors, UpstreamSessions: DefaultUpstreamSessions, UpstreamHold: DefaultUpstreamHold}
+}
+
+// LoadTaskLimits reads the "tasks" section; a missing section is the default.
+func LoadTaskLimits() (TaskLimits, error) {
+	out := defaultTaskLimits()
+	path, err := ConfigPath()
+	if err != nil {
+		return out, err
+	}
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return out, nil
+	}
+	if err != nil {
+		return out, err
+	}
+	var top struct {
+		Tasks json.RawMessage `json:"tasks"`
+	}
+	if len(strings.TrimSpace(string(b))) > 0 {
+		if err := json.Unmarshal(b, &top); err != nil {
+			return out, fmt.Errorf("读取 %s 失败：%v", path, err)
+		}
+	}
+	return parseTaskLimits(path, top.Tasks)
+}
+
+// parseTaskLimits reads a raw "tasks" section of the config file at path
+// (named in errors) over the defaults.
+func parseTaskLimits(path string, raw json.RawMessage) (TaskLimits, error) {
+	out := defaultTaskLimits()
+	if len(raw) == 0 || string(raw) == "null" {
+		return out, nil
+	}
+	var cfg struct {
+		Limit     *int           `json:"limit"`
+		Limits    map[string]int `json:"limits"`
+		MaxLoad   *float64       `json:"maxLoad"`
+		MaxCPU    *float64       `json:"maxCPU"`
+		MaxMem    *float64       `json:"maxMem"`
+		Checks    *int           `json:"checks"`
+		AgeAfter  *string        `json:"ageAfter"`
+		AdmitGap  *string        `json:"admitGap"`
+		CheckWait *string        `json:"checkWait"`
+		Upstream  *bool          `json:"upstream"`
+		Errors    *int           `json:"upstreamErrors"`
+		Sessions  *int           `json:"upstreamSessions"`
+		Hold      *string        `json:"upstreamHold"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return out, fmt.Errorf("%s 里的 \"tasks\" 格式不对：%v", path, err)
+	}
+	if cfg.Limit != nil {
+		if *cfg.Limit < 1 {
+			return out, fmt.Errorf("%s 里的 tasks.limit 必须是正整数", path)
+		}
+		out.Total = *cfg.Limit
+	}
+	if cfg.MaxLoad != nil {
+		if *cfg.MaxLoad < 0 {
+			return out, fmt.Errorf("%s 里的 tasks.maxLoad 不能是负数（0 表示不检查负载）", path)
+		}
+		out.MaxLoad = *cfg.MaxLoad
+	}
+	for _, f := range []struct {
+		name string
+		v    *float64
+		out  *float64
+	}{{"maxCPU", cfg.MaxCPU, &out.MaxCPU}, {"maxMem", cfg.MaxMem, &out.MaxMem}} {
+		if f.v == nil {
+			continue
+		}
+		if *f.v <= 0 || *f.v > 1 {
+			return out, fmt.Errorf("%s 里的 tasks.%s 必须在 0 到 1 之间（例如 0.75 表示 75%%）", path, f.name)
+		}
+		*f.out = *f.v
+	}
+	if cfg.Checks != nil {
+		if *cfg.Checks < 1 {
+			return out, fmt.Errorf("%s 里的 tasks.checks 必须是正整数", path)
+		}
+		out.Checks = *cfg.Checks
+	}
+	for _, d := range []struct {
+		name string
+		in   *string
+		out  *time.Duration
+	}{{"ageAfter", cfg.AgeAfter, &out.AgeAfter}, {"admitGap", cfg.AdmitGap, &out.AdmitGap}, {"checkWait", cfg.CheckWait, &out.CheckWait}} {
+		if d.in == nil {
+			continue
+		}
+		v, err := time.ParseDuration(strings.TrimSpace(*d.in))
+		if err != nil || v < 0 {
+			return out, fmt.Errorf("%s 里的 tasks.%s 必须是时长，例如 \"15m\"、\"20s\"（\"0s\" 表示关闭）", path, d.name)
+		}
+		*d.out = v
+	}
+	if cfg.Upstream != nil {
+		out.Upstream = *cfg.Upstream
+	}
+	if cfg.Errors != nil {
+		if *cfg.Errors < 1 {
+			return out, fmt.Errorf("%s 里的 tasks.upstreamErrors 必须是正整数", path)
+		}
+		out.UpstreamErrors = *cfg.Errors
+	}
+	if cfg.Sessions != nil {
+		if *cfg.Sessions < 1 {
+			return out, fmt.Errorf("%s 里的 tasks.upstreamSessions 必须是正整数", path)
+		}
+		out.UpstreamSessions = *cfg.Sessions
+	}
+	if cfg.Hold != nil {
+		v, err := time.ParseDuration(strings.TrimSpace(*cfg.Hold))
+		if err != nil || v <= 0 {
+			return out, fmt.Errorf("%s 里的 tasks.upstreamHold 必须是正时长，例如 \"10m\"", path)
+		}
+		out.UpstreamHold = v
+	}
+	seen := map[string]string{}
+	for name, limit := range cfg.Limits {
+		if strings.TrimSpace(name) == "" {
+			return out, fmt.Errorf("%s 里的 tasks.limits 不能有空键", path)
+		}
+		if limit < 1 {
+			return out, fmt.Errorf("%s 里的 tasks.limits[%q] 必须是正整数", path, name)
+		}
+		lower := strings.ToLower(name)
+		if prev, ok := seen[lower]; ok {
+			return out, fmt.Errorf("%s 里的 tasks.limits 键 %q 与 %q 重复", path, name, prev)
+		}
+		seen[lower] = name
+		out.Per[name] = limit
+	}
+	return out, nil
+}
+
+// lockQueue serialises queue decisions across runner processes with a file
+// lock in the tasks directory and returns its release. Closing the file drops
+// the flock; the caller must keep it only for the critical section.
+func lockQueue() (release func(), err error) {
+	dir, err := TasksDir()
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, ".queue.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() { f.Close() }, nil
+}
+
+// withQueueLock runs fn under lockQueue.
+func withQueueLock(fn func() error) error {
+	release, err := lockQueue()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return fn()
+}
+
+// taskActive reports whether a task still occupies a concurrency slot. A
+// runner that died without recording a terminal state stops counting after
+// the startup grace, so it cannot block the queue forever.
+func taskActive(t TaskMeta, now time.Time) bool {
+	if t.Ended() || (t.Status != TaskStarting && t.Status != TaskRunning) {
+		return false
+	}
+	if taskOwnerAlive(t) {
+		return true
+	}
+	return now.Sub(t.Created) < taskStartupGrace
+}
+
+func activeTasks(tasks []TaskMeta, now time.Time) []TaskMeta {
+	active := make([]TaskMeta, 0, len(tasks))
+	for _, t := range tasks {
+		if taskActive(t, now) {
+			active = append(active, t)
+		}
+	}
+	return active
+}
+
+// DrainQueue starts queued tasks in creation order while a slot is free.
+// It is safe to call from any loomd process and from a finishing runner.
+// When the load, a CPU/memory sample or a backoff holds a task back it makes
+// sure a queue waker is running.
+func DrainQueue() error {
+	return withQueueLock(func() error {
+		held, _, err := drainQueueLocked()
+		if err != nil {
+			// A failed drain still leaves a waker for a task that only time
+			// releases; it retries the drain (TA-1).
+			if recorded := timeHeldRecorded(); recorded != nil {
+				return errors.Join(err, ensureQueueWaker(*recorded))
+			}
+			return err
+		}
+		if held == nil {
+			return nil
+		}
+		return ensureQueueWaker(*held)
+	})
+}
+
+// A stop writer may exit before reaching the direct parent. Follow only
+// verified automatic edges in the queue-locked snapshot, stopping at a manual
+// continuation or a changed identity.
+func automaticAncestorCancelled(t TaskMeta, byID map[string]TaskMeta) bool {
+	for {
+		parent := byID[t.Prev]
+		if !isAutomaticSuccessor(parent, t) {
+			return false
+		}
+		if parent.StopRequested || parent.AutoError == autoCancelled {
+			return true
+		}
+		t = parent
+	}
+}
+
+// drainQueueLocked returns a task that only time can release (the load, a
+// CPU/memory sample or an automatic continuation's backoff), if any, and
+// when to look again.
+func drainQueueLocked() (*TaskMeta, time.Time, error) {
+	tasks, err := ListTasks()
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	var queued []TaskMeta
+	prerequisites := map[string]bool{}
+	for _, t := range tasks {
+		if t.Status == TaskQueued && !t.Ended() {
+			queued = append(queued, t)
+			for _, id := range t.After {
+				prerequisites[id] = true
+			}
+		}
+	}
+	if len(queued) == 0 {
+		return nil, time.Time{}, nil
+	}
+	// 前置的 runner 消失后，不会再有收尾 runner 触发 drain。
+	// 在依赖与名额决策前先收敛它；下面的 QueueAfter 定时复查会持续观察。
+	for i := range tasks {
+		t := &tasks[i]
+		if !prerequisites[t.ID] || t.Ended() || t.Status == TaskQueued {
+			continue
+		}
+		fresh, err := RefreshTask(t.ID)
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		*t = fresh
+	}
+	// Only a queue needs the limits: a runner finishing on a machine whose
+	// config cannot be read must not block on it.
+	limits, err := LoadTaskLimits()
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	admit := admission{limits: limits}
+	var held *TaskMeta
+	var wake time.Time
+	now := time.Now()
+	active := activeTasks(tasks, now)
+	byID := make(map[string]TaskMeta, len(tasks))
+	checking := map[string]string{} // directory → task whose Argo check runs there
+	for _, t := range tasks {
+		byID[t.ID] = t
+		if t.Ended() && HasCheck(t) && !CheckSettled(t) {
+			checking[filepath.Clean(t.Workdir)] = t.ID
+		}
+	}
+	sort.SliceStable(queued, func(i, j int) bool {
+		ri, rj := limits.queueRank(queued[i].Priority, queued[i].Created, now), limits.queueRank(queued[j].Priority, queued[j].Created, now)
+		return ri < rj || ri == rj && queued[i].Created.Before(queued[j].Created)
+	})
+	for _, t := range queued {
+		if t.StopRequested || automaticAncestorCancelled(t, byID) {
+			if _, err := updateTask(t.ID, func(cur *TaskMeta) bool {
+				if cur.Ended() {
+					return false
+				}
+				finished := time.Now().UTC()
+				cur.StopRequested = true
+				cur.Status, cur.Finished, cur.PID, cur.RunnerPID = TaskCancelled, &finished, 0, 0
+				cur.QueueReason, cur.QueueMessage = "", ""
+				return true
+			}); err != nil {
+				return nil, time.Time{}, err
+			}
+			continue
+		}
+		// Dependencies gate a queued task. A terminal prerequisite that is not
+		// reported_done turns this task into a blocked queue item; its descendants
+		// see that blocked outcome in turn.
+		if t.BlockedReason != "" {
+			continue
+		}
+		reason, message := "", ""
+		if len(t.After) > 0 {
+			ready, blocked := afterState(t, byID)
+			if blocked != "" {
+				updated, err := updateTask(t.ID, func(cur *TaskMeta) bool {
+					if cur.Ended() || cur.Status != TaskQueued || cur.BlockedReason != "" {
+						return false
+					}
+					cur.BlockedReason = blocked
+					cur.QueueReason, cur.QueueMessage = "", ""
+					return true
+				})
+				if err != nil {
+					return nil, time.Time{}, err
+				}
+				byID[updated.ID] = updated
+				continue
+			}
+			if !ready {
+				reason, message = QueueAfter, "等前置任务完成："+strings.Join(pendingAfter(t, byID), ", ")
+			}
+		}
+		// A check must not share its checkout with a new CLI round (BG55-02);
+		// the check's runner drains the queue when it ends.
+		if id := checking[filepath.Clean(t.Workdir)]; reason == "" && id != "" {
+			reason, message = QueueCheck, "等任务 "+id+" 的 Argo 复核结束"
+		}
+		// Every queued task is checked, even after the global limit is
+		// reached, so each one records why it waits. A per-CLI limit may
+		// still let a later task of another CLI start.
+		if reason == "" {
+			if reason, message, err = admit.hold(active, t); err != nil {
+				return nil, time.Time{}, err
+			}
+		}
+		if reason != "" {
+			if at := timedHold(t, reason, &admit); !at.IsZero() {
+				if held == nil {
+					held = &t
+				}
+				if wake.IsZero() || at.Before(wake) {
+					wake = at
+				}
+			}
+			if err := noteQueueReason(t, reason, message); err != nil {
+				return nil, time.Time{}, err
+			}
+			continue
+		}
+		started, err := claimAndSpawn(t)
+		if err != nil {
+			// Record the failure and continue with the next queued task;
+			// one broken launch must not wedge the whole queue.
+			_ = failTask(t, err)
+			continue
+		}
+		active = append(active, started)
+		admit.admitted()
+	}
+	return held, wake, nil
+}
+
+// timedHold is when a task held for reason should be looked at again, or zero
+// when another task's end or a command releases it.
+func timedHold(t TaskMeta, reason string, a *admission) time.Time {
+	switch reason {
+	case QueueAfter, QueueLoad, QueueCPU, QueueMem, QueueSample:
+		return time.Now().Add(taskLoadRecheck)
+	case QueueBackoff:
+		return *t.NotBefore
+	case QueueGap:
+		return a.lastAdmitted().Add(a.limits.AdmitGap)
+	case QueueUpstream:
+		gate, err := a.upstreamStatus()
+		if err == nil && !gate.RetryAt.IsZero() {
+			return gate.RetryAt
+		}
+		return time.Now().Add(taskLoadRecheck)
+	}
+	return time.Time{}
+}
+
+// pendingAfter lists the prerequisites that have not reported_done yet.
+func pendingAfter(t TaskMeta, byID map[string]TaskMeta) []string {
+	var out []string
+	for _, id := range t.After {
+		if byID[id].Outcome != OutcomeReportedDone {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// noteQueueReason records why a queued task still waits; it writes only
+// when the reason changed.
+func noteQueueReason(t TaskMeta, reason, message string) error {
+	if t.QueueReason == reason && t.QueueMessage == message {
+		return nil
+	}
+	_, err := updateTask(t.ID, func(cur *TaskMeta) bool {
+		if cur.Ended() || cur.Status != TaskQueued || cur.QueueReason == reason && cur.QueueMessage == message {
+			return false
+		}
+		cur.QueueReason, cur.QueueMessage = reason, message
+		return true
+	})
+	return err
+}
+
+// tryDrainLock takes the queue waker's lock without waiting; ok is false
+// when another waker holds it.
+func tryDrainLock() (f *os.File, ok bool, err error) {
+	dir, err := TasksDir()
+	if err != nil {
+		return nil, false, err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, false, err
+	}
+	f, err = os.OpenFile(filepath.Join(dir, ".drain.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, false, err
+	}
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		f.Close()
+		return nil, false, nil
+	}
+	if err != nil {
+		f.Close()
+		return nil, false, err
+	}
+	return f, true, nil
+}
+
+// ensureQueueWaker starts `loomd task _drain` (RunQueueWaker) unless one is
+// running. It runs under the queue lock, and a waker decides to exit under
+// the same lock, so a task the load holds back always has a waker that
+// will see it. Two wakers started back to back settle on one: the second
+// cannot take the lock and exits.
+func ensureQueueWaker(t TaskMeta) error {
+	f, ok, err := tryDrainLock()
+	if err != nil || !ok {
+		return err
+	}
+	f.Close() // the waker takes it again
+	dir, err := TasksDir()
+	if err != nil {
+		return err
+	}
+	executable, err := taskExecutable(t)
+	if err != nil {
+		return err
+	}
+	log, err := os.OpenFile(filepath.Join(dir, ".drain.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	waker := exec.Command(executable, "task", "_drain")
+	inScope(waker, runnerScopeUnit("drain"))
+	waker.Dir = dir
+	waker.Stdout, waker.Stderr = log, log
+	waker.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := waker.Start(); err != nil {
+		return fmt.Errorf("启动排队检查进程失败：%w", err)
+	}
+	go func() { _ = waker.Wait() }() // see spawnTaskRunner
+	return nil
+}
+
+// RunQueueWaker is `loomd task _drain`: while the load, a CPU/memory sample
+// or a backoff holds a queued task back, it drains the queue again when the
+// earliest of them is due (at most taskLoadRecheck apart). It exits once
+// nothing waits for time or the tasks directory is gone. A failed round (a
+// record being rewritten, a config written in place) is logged and retried
+// while a task is still recorded as waiting for time (TA-1). Only one runs
+// per tasks directory.
+func RunQueueWaker() error {
+	f, ok, err := tryDrainLock()
+	if err != nil || !ok {
+		return err
+	}
+	dir, err := TasksDir()
+	if err != nil {
+		f.Close()
+		return err
+	}
+	for {
+		// withQueueLock would recreate a removed tasks directory.
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			f.Close()
+			return nil
+		}
+		done := false
+		wake := time.Now().Add(taskLoadRecheck)
+		err := withQueueLock(func() error {
+			held, at, err := drainQueueLocked()
+			if err != nil {
+				held = timeHeldRecorded()
+			} else {
+				wake = at
+			}
+			// Give the lock up while still holding the queue lock, so a task
+			// queued right after this decision starts a new waker.
+			if held == nil {
+				done = true
+				f.Close()
+			}
+			return err
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, time.Now().Format(time.RFC3339), "argo task _drain:", err)
+		}
+		if done {
+			return err
+		}
+		time.Sleep(min(max(time.Until(wake), 50*time.Millisecond), taskLoadRecheck))
+	}
+}
+
+// timeHeldRecorded finds a readable queued task whose recorded reason only
+// time can release; it is what keeps a waker alive when a drain fails.
+func timeHeldRecorded() *TaskMeta {
+	tasks, _ := ListTasksLenient() // the broken records are the drain's error
+	for i, t := range tasks {
+		if t.Status == TaskQueued && !t.Ended() && (t.QueueReason == QueueAfter || t.QueueReason == QueueLoad || t.QueueReason == QueueBackoff || t.QueueReason == QueueGap || t.QueueReason == QueueCPU || t.QueueReason == QueueMem || t.QueueReason == QueueSample || t.QueueReason == QueueUpstream) {
+			return &tasks[i]
+		}
+	}
+	return nil
+}
+
+// claimAndSpawn marks a queued task pending and starts its runner. It runs
+// under the queue lock, so two processes cannot claim the same task.
+func claimAndSpawn(t TaskMeta) (TaskMeta, error) {
+	// Interactive writers may have arrived while this task was queued.
+	if !t.ForceShared && t.Origin != TaskOriginSchedule {
+		if err := checkInteractiveWriters(t); err != nil {
+			return t, err
+		}
+	}
+	scopeProbe() // before Dispatched starts the StartTimeout clock, as in StartTaskSpec
+	t, err := updateTask(t.ID, func(cur *TaskMeta) bool {
+		if cur.Ended() || cur.Status != TaskQueued {
+			return false
+		}
+		now := time.Now().UTC()
+		cur.Status, cur.Dispatched = TaskStarting, &now
+		cur.QueueReason, cur.QueueMessage = "", ""
+		return true
+	})
+	if err != nil {
+		return t, err
+	}
+	if t.Status != TaskStarting {
+		return t, nil
+	}
+	return spawnTaskRunner(t)
+}
+
+// afterState decides whether a dependent task may run. reported_done is the
+// only success; a terminal prerequisite with any other outcome blocks the
+// dependent task with an explicit reason. Running/queued prerequisites wait.
+func afterState(t TaskMeta, byID map[string]TaskMeta) (ready bool, blocked string) {
+	waiting := false
+	for _, id := range t.After {
+		dep, ok := byID[id]
+		if !ok {
+			return false, fmt.Sprintf("前置任务 %s 不存在，本任务不运行", id)
+		}
+		switch dep.Outcome {
+		case OutcomeReportedDone:
+		case OutcomeRunning, "":
+			waiting = true
+		case OutcomeFailed, OutcomeCancelled:
+			return false, fmt.Sprintf("前置任务 %s 已 %s，本任务不运行", id, dep.Outcome)
+		case OutcomeBlocked:
+			return false, fmt.Sprintf("前置任务 %s 已阻塞，本任务不运行", id)
+		case OutcomePartial, OutcomeUnreported, OutcomeProtocolError:
+			return false, fmt.Sprintf("前置任务 %s 未 reported_done（%s），本任务不运行", id, dep.Outcome)
+		case OutcomeUnsupported:
+			return false, fmt.Sprintf("前置任务 %s 使用不支持的协议，本任务不运行", id)
+		default:
+			waiting = true
+		}
+	}
+	return !waiting, ""
+}
+
+// validateTaskAfter rejects unknown, duplicate and cyclic prerequisites. A
+// task can only depend on executions that already exist, but an existing
+// graph may already contain a cycle; walking from next catches it.
+func validateTaskAfter(tasks []TaskMeta, next TaskMeta) error {
+	byID := make(map[string]TaskMeta, len(tasks)+1)
+	for _, t := range tasks {
+		byID[t.ID] = t
+	}
+	key := next.ID
+	if key == "" {
+		key = "\x00next"
+	}
+	seen := map[string]bool{}
+	graph := map[string][]string{}
+	for _, t := range tasks {
+		graph[t.ID] = t.After
+	}
+	graph[key] = next.After
+	for _, id := range next.After {
+		if id == "" {
+			return errors.New("--after 不能为空")
+		}
+		if seen[id] {
+			return fmt.Errorf("--after 重复：%s", id)
+		}
+		seen[id] = true
+		if id == next.ID && next.ID != "" {
+			return fmt.Errorf("任务不能依赖自己：%s", id)
+		}
+		if _, ok := byID[id]; !ok {
+			return fmt.Errorf("前置任务 %s 不存在", id)
+		}
+	}
+	state := map[string]int{}
+	var visit func(string) error
+	visit = func(id string) error {
+		switch state[id] {
+		case 1:
+			return fmt.Errorf("依赖成环：%s", id)
+		case 2:
+			return nil
+		}
+		state[id] = 1
+		for _, dep := range graph[id] {
+			if _, ok := graph[dep]; !ok {
+				continue // a missing node is reported by afterState, not a cycle
+			}
+			if err := visit(dep); err != nil {
+				return err
+			}
+		}
+		state[id] = 2
+		return nil
+	}
+	return visit(key)
+}

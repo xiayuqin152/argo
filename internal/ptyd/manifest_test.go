@@ -1,0 +1,297 @@
+package ptyd
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// daemonAt runs a daemon process (this test binary) on a given socket.
+func daemonAt(t *testing.T, socket string, env ...string) (*Client, *exec.Cmd) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe)
+	home := filepath.Join(filepath.Dir(filepath.Dir(socket)), "home")
+	hcSocket := filepath.Join(filepath.Dir(socket), "hc.sock")
+	if err := os.MkdirAll(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Env = append(os.Environ(), "LOOM_PTYD_TEST_SOCKET="+socket, "ARGO_HC_SOCKET="+hcSocket, "HOME="+home, "XDG_STATE_HOME="+home+"/.state", "XDG_CONFIG_HOME="+home+"/.config", "XDG_CACHE_HOME="+home+"/.cache")
+	cmd.Env = append(cmd.Env, env...)
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cmd.Process.Signal(syscall.SIGKILL)
+		cmd.Wait()
+		stopTestHCSocket(hcSocket)
+	})
+	c := &Client{Socket: socket}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if pid, err := c.Ping(); err == nil && pid == cmd.Process.Pid {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("daemon did not start")
+		}
+	}
+	return c, cmd
+}
+
+// waitManifest polls the live list until cond holds.
+func waitManifest(t *testing.T, p RestorePaths, what string, cond func([]ManifestEntry) bool) []ManifestEntry {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f, err := readManifest(p.Manifest)
+		if err == nil && cond(f.Terminals) {
+			return f.Terminals
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("terminal list never got %s: %+v (%v)", what, f.Terminals, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func ids(list []ManifestEntry) string {
+	var out []string
+	for _, e := range list {
+		out = append(out, e.ID)
+	}
+	return strings.Join(out, ",")
+}
+
+func compact(raw json.RawMessage) string {
+	var b strings.Builder
+	var v any
+	if json.Unmarshal(raw, &v) != nil {
+		return "invalid"
+	}
+	out, _ := json.Marshal(v)
+	b.Write(out)
+	return b.String()
+}
+
+func gone(pid int) bool {
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if !alive(pid) {
+			return true
+		}
+	}
+	return false
+}
+
+// The whole-machine restart: ptyd is killed with SIGKILL and every process
+// it started is gone too. The next ptyd offers exactly the terminals that
+// had not ended by themselves, with what is needed to reopen them.
+func TestTerminalsLeftOpenByAKilledPtydAreOffered(t *testing.T) {
+	t.Parallel()
+	dir := shortTemp(t)
+	socket := filepath.Join(dir, "state", SocketName)
+	p := PathsFor(socket)
+	work := filepath.Join(dir, "work")
+	sub := filepath.Join(work, "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is needed for the OSC 7 cwd")
+	}
+	c, daemon := daemonAt(t, socket, "LOOM_PTYD_TEST_SHELL="+bash)
+
+	shell, err := c.Create(CreateSpec{WS: "w1", CWD: work, Context: "root:/w", Title: "build"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentMeta := json.RawMessage(`{"run":"20261031-120000-abcd","profile":"Claude","engine":"claude"}`)
+	agent, err := c.Create(CreateSpec{WS: "w1", CWD: work, Command: []string{"sleep", "600"}, Agent: agentMeta, Context: "task:x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exited, err := c.Create(CreateSpec{WS: "w1", CWD: work, Command: []string{"sh", "-c", "exit 0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed, err := c.Create(CreateSpec{WS: "w1", CWD: work, Command: []string{"sleep", "600"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Kill(closed.ID); err != nil {
+		t.Fatal(err)
+	}
+	// cd in the shell: the list follows the shell's OSC 7 directory.
+	if err := c.Input(shell.ID, []byte("cd sub\n")); err != nil {
+		t.Fatal(err)
+	}
+	live := waitManifest(t, p, "the two open terminals with the new cwd", func(list []ManifestEntry) bool {
+		return ids(list) == shell.ID+","+agent.ID && list[0].CwdNow == sub
+	})
+	for _, e := range live {
+		if e.ID == exited.ID || e.ID == closed.ID {
+			t.Fatalf("a terminal that ended normally is listed: %+v", e)
+		}
+	}
+	if info, err := os.Stat(p.Manifest); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("terminal list mode: %v %v", info, err)
+	}
+
+	// Power cut: SIGKILL ptyd, then everything it started.
+	if err := daemon.Process.Signal(syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	daemon.Wait()
+	for _, pid := range []int{shell.PID, agent.PID} {
+		syscall.Kill(-pid, syscall.SIGKILL)
+		if !gone(pid) {
+			t.Fatalf("process %d survived", pid)
+		}
+	}
+
+	c2, second := daemonAt(t, socket)
+	list, err := c2.List()
+	if err != nil || len(list) != 0 {
+		t.Fatalf("the new ptyd must start empty: %v %v", list, err)
+	}
+	pending, err := Restorable(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids(pending) != shell.ID+","+agent.ID {
+		t.Fatalf("offered %s, want %s,%s", ids(pending), shell.ID, agent.ID)
+	}
+	s, a := pending[0], pending[1]
+	if s.WS != "w1" || s.Context != "root:/w" || s.CWD != work || s.CwdNow != sub || s.Title != "build" || !s.Pinned || len(s.Agent) != 0 {
+		t.Fatalf("shell entry: %+v", s)
+	}
+	if a.Context != "task:x" || compact(a.Agent) != compact(agentMeta) || a.Pinned {
+		t.Fatalf("agent entry: %+v", a)
+	}
+	if _, err := os.Stat(p.Manifest); !os.IsNotExist(err) {
+		t.Fatalf("the claimed list must be gone: %v", err)
+	}
+	if info, err := os.Stat(p.Restore); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("restore list mode: %v %v", info, err)
+	}
+
+	// Another crash before the user acted: still offered once, not twice.
+	second.Process.Signal(syscall.SIGKILL)
+	second.Wait()
+	daemonAt(t, socket)
+	if pending, err = Restorable(p); err != nil || ids(pending) != shell.ID+","+agent.ID {
+		t.Fatalf("after a second crash: %s %v", ids(pending), err)
+	}
+
+	if err := UpdateRestorable(p, func([]ManifestEntry) []ManifestEntry { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(p.Restore); !os.IsNotExist(err) {
+		t.Fatalf("an empty restore list removes the file: %v", err)
+	}
+}
+
+// A shutdown of ptyd (SIGTERM at reboot, Close) ends its terminals but does
+// not count as them ending: the list stays for the next start.
+func TestShutdownKeepsTheList(t *testing.T) {
+	t.Parallel()
+	dir := shortTemp(t)
+	socket := filepath.Join(dir, "state", SocketName)
+	p := PathsFor(socket)
+	s := NewServer()
+	s.loginArgv = []string{"/bin/sh"}
+	if err := s.Listen(socket); err != nil {
+		t.Fatal(err)
+	}
+	go s.Serve()
+	term, err := s.create(CreateSpec{WS: "w1", CWD: dir, Command: []string{"sleep", "600"}})
+	if err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	waitManifest(t, p, "the terminal", func(list []ManifestEntry) bool { return ids(list) == term.meta.ID })
+	s.Close()
+	// Close stops the manifest writer; the last write already holds the list.
+	f, err := readManifest(p.Manifest)
+	if err != nil || ids(f.Terminals) != term.meta.ID {
+		t.Fatalf("after shutdown the list is %+v (%v)", f.Terminals, err)
+	}
+
+	s2 := NewServer()
+	if err := s2.Listen(socket); err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	pending, err := Restorable(p)
+	if err != nil || ids(pending) != term.meta.ID {
+		t.Fatalf("offered %s (%v)", ids(pending), err)
+	}
+}
+
+// A child forked while the daemon lock is open inherits its open file
+// description until it execs (O_CLOEXEC closes it then). That transient
+// reference must not make a restarted daemon think another one still serves
+// the socket after the previous daemon closed its own descriptor.
+func TestListenWaitsForAnInheritedLockDescriptor(t *testing.T) {
+	t.Parallel()
+	dir := shortTemp(t)
+	socket := filepath.Join(dir, "state", SocketName)
+	s := NewServer()
+	if err := s.Listen(socket); err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command("/bin/sh", "-c", "sleep 0.3")
+	child.ExtraFiles = []*os.File{s.lockFile} // same description; no CLOEXEC on the child's copy
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer child.Wait()
+	s.Close()
+	s2 := NewServer()
+	if err := s2.Listen(socket); err != nil {
+		t.Fatalf("restart while an inherited lock descriptor is alive: %v", err)
+	}
+	s2.Close()
+}
+
+func TestBrokenListIsSetAsideNotOffered(t *testing.T) {
+	t.Parallel()
+	dir := shortTemp(t)
+	socket := filepath.Join(dir, "state", SocketName)
+	p := PathsFor(socket)
+	if err := os.MkdirAll(filepath.Dir(socket), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.Manifest, []byte(`{"version":1,"terminals":[{"id":`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := NewServer()
+	if err := s.Listen(socket); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if pending, err := Restorable(p); err != nil || len(pending) != 0 {
+		t.Fatalf("offered %+v (%v)", pending, err)
+	}
+	if _, err := os.Stat(p.Manifest + ".bad"); err != nil {
+		t.Fatalf("broken list not kept aside: %v", err)
+	}
+}
+
+func TestPathsFor(t *testing.T) {
+	t.Parallel()
+	p := PathsFor("/s/loom/ptyd-v1.sock")
+	if p.Manifest != "/s/loom/ptyd-v1-terminals.json" || p.Restore != "/s/loom/ptyd-v1-restore.json" || p.Lock != "/s/loom/ptyd-v1-restore.lock" {
+		t.Fatalf("%+v", p)
+	}
+}

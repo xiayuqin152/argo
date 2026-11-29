@@ -1,0 +1,4 @@
+{
+ "cli_capture": "tui_json_probe*.py, 60x50",
+ "document": "{\"msg\":\"the quick brown fox jumps over the lazy dog, then naps; 敏捷的棕色狐狸 跳过了 懒狗 again-and-again (twice) until 5 pm. the quick brown fox jumps over the lazy dog, then naps; 敏捷的棕色狐狸 跳过了 懒狗 again-and-again (twice) until 5 pm. the quick brown fox jumps over the lazy dog, then naps; 敏捷的棕色狐狸 跳过了 懒狗 again-and-again (twice) until 5 pm.\",\"n\":1}"
+}

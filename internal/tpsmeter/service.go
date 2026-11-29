@@ -1,0 +1,470 @@
+package tpsmeter
+
+import (
+	"context"
+	"errors"
+	"log"
+	"os"
+	"sync"
+	"time"
+
+	"loom/internal/agent/providers"
+	"loom/internal/usagestats"
+)
+
+// Frame is the live push message, at most once per tick and only when a
+// value changed: an idle meter sends one 0 and then nothing.
+type Frame struct {
+	Type string `json:"type"` // "tps"
+	T    int64  `json:"t"`    // Unix milliseconds
+	// Rate, Estimated, InFlight, Stalled and StalledAfter are Sample's:
+	// the bar reads Rate (completed output only, FT162-01).
+	Rate         float64 `json:"rate"`
+	Estimated    float64 `json:"estimated"`
+	InFlight     int     `json:"inFlight"`
+	Stalled      int     `json:"stalled,omitempty"`
+	StalledAfter float64 `json:"stalledAfter,omitempty"`
+	// Error ends the feed: the transcripts cannot be watched. A later
+	// subscription tries again.
+	Error string `json:"error,omitempty"`
+}
+
+// Options configures the service; every field is injectable for tests.
+type Options struct {
+	// Homes lists the native homes to read; nil uses the usage statistics'
+	// discovery.
+	Homes func() []usagestats.Home
+	// Watch subscribes the transcript roots on the process's one file
+	// watcher and reports changed paths until stop is called. It returns
+	// once the watches are in place, so a write after it returns is seen.
+	Watch func(roots []string, changed func(paths []string)) (stop func(), err error)
+	Now   func() time.Time
+	// Tick is the push cadence (1 s).
+	Tick time.Duration
+	// Gateway is the optional calibration source; nil means none.
+	Gateway *Gateway
+	// Agents lists the Argo Agents by native session (AgentKey) for the per
+	// Agent lines; nil names every line by CLI and directory.
+	Agents func() (map[string]AgentRef, error)
+}
+
+// AgentRef is an Argo Agent as the per Agent lines name it.
+type AgentRef struct{ Name, Run string }
+
+// AgentKey is the Agents map key of a native session.
+func AgentKey(engine, session string) string { return engine + "\x00" + session }
+
+// Service tails the recently written transcripts into a Meter while someone
+// subscribes, and answers history requests. With no subscriber it runs no
+// goroutine, holds no watch and reads nothing; a history request reads what
+// was appended since the last read, once.
+type Service struct {
+	opts Options
+	now  func() time.Time
+	tick time.Duration
+
+	// ioMu serializes transcript reads and guards the tail state.
+	ioMu   sync.Mutex
+	files  map[string]*tailFile
+	synced time.Time // when the files were last caught up
+
+	mu      sync.Mutex
+	meter   *Meter
+	subs    map[*subscriber]struct{}
+	dirty   map[string]bool
+	last    Frame
+	hasLast bool
+	stop    chan struct{} // non-nil while the tail runs
+	done    chan struct{}
+	closed  bool
+	stats   TailStats
+}
+
+type tailFile struct {
+	path, engine, cli string
+	scanner           *providers.RateScanner
+}
+
+type subscriber struct{ send func(Frame) }
+
+// TailStats counts the tail's work (tests and the performance budget).
+type TailStats struct {
+	Files     int   // transcripts being tailed
+	BytesRead int64 // transcript bytes read, backward search included
+	Reads     int   // file reads that found appended bytes or reset
+	Ticks     int
+}
+
+// New returns a stopped service.
+func New(opts Options) *Service {
+	if opts.Homes == nil {
+		opts.Homes = usagestats.DiscoverHomes
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.Tick <= 0 {
+		opts.Tick = time.Second
+	}
+	return &Service{opts: opts, now: opts.Now, tick: opts.Tick, files: map[string]*tailFile{},
+		meter: NewMeter(), subs: map[*subscriber]struct{}{}, dirty: map[string]bool{}}
+}
+
+// Subscribe delivers frames to send until cancel is called. send must not
+// block; it is called with the service's lock held. The first subscriber
+// starts the tail; its first frame follows the backfill. A later subscriber
+// gets the current frame at once.
+func (s *Service) Subscribe(send func(Frame)) (cancel func()) {
+	sub := &subscriber{send: send}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return func() {}
+	}
+	s.subs[sub] = struct{}{}
+	if s.stop == nil {
+		s.stop, s.done = make(chan struct{}), make(chan struct{})
+		s.hasLast = false
+		go s.run(s.stop, s.done)
+	} else if s.hasLast {
+		send(s.last)
+	}
+	var once sync.Once
+	return func() { once.Do(func() { s.unsubscribe(sub) }) }
+}
+
+func (s *Service) unsubscribe(sub *subscriber) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.subs, sub)
+	if len(s.subs) == 0 {
+		s.stopLocked()
+	}
+}
+
+func (s *Service) stopLocked() {
+	if s.stop != nil {
+		close(s.stop)
+		s.stop = nil
+	}
+}
+
+// Close stops the tail; later subscriptions receive nothing.
+func (s *Service) Close() {
+	s.mu.Lock()
+	s.closed = true
+	s.subs = map[*subscriber]struct{}{}
+	s.stopLocked()
+	done := s.done
+	s.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+// Stopped returns a channel closed once no tail goroutine runs (tests).
+func (s *Service) Stopped() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done == nil {
+		c := make(chan struct{})
+		close(c)
+		return c
+	}
+	return s.done
+}
+
+// Stats reports the tail's counters.
+func (s *Service) Stats() TailStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stats
+}
+
+func (s *Service) run(stop, done chan struct{}) {
+	defer close(done)
+	homes := s.opts.Homes()
+	var roots []string
+	for _, h := range homes {
+		root := usagestats.TranscriptRoot(h.Engine, h.Path)
+		if info, err := os.Stat(root); err == nil && info.IsDir() {
+			roots = append(roots, root)
+		}
+	}
+	if len(roots) > 0 && s.opts.Watch != nil {
+		unwatch, err := s.opts.Watch(roots, s.changed)
+		if err != nil {
+			log.Printf("tps: 无法监听 transcript 目录：%v", err)
+			s.fail(stop, "无法监听 transcript 目录："+err.Error())
+			return
+		}
+		defer unwatch()
+	}
+	s.catchUp(homes, true, nil)
+	s.emit()
+	ticker := time.NewTicker(s.tick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			s.catchUp(homes, false, s.takeDirty())
+			s.emit()
+		}
+	}
+}
+
+// fail ends the current subscribers' feed and lets the next subscription
+// start over. stop is the failing tail's; a newer tail is left alone.
+func (s *Service) fail(stop chan struct{}, msg string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stop != stop {
+		return
+	}
+	f := Frame{Type: "tps", T: s.now().UnixMilli(), Error: msg}
+	for sub := range s.subs {
+		sub.send(f)
+	}
+	s.subs = map[*subscriber]struct{}{}
+	s.stopLocked()
+}
+
+func (s *Service) changed(paths []string) {
+	s.mu.Lock()
+	for _, p := range paths {
+		s.dirty[p] = true
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) takeDirty() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.dirty) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.dirty))
+	for p := range s.dirty {
+		out = append(out, p)
+	}
+	s.dirty = map[string]bool{}
+	return out
+}
+
+func (s *Service) emit() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	s.stats.Ticks++
+	r := s.meter.Rate(now)
+	f := Frame{Type: "tps", T: now.UnixMilli(), Rate: round1(r.Rate), Estimated: round1(r.Estimated), InFlight: r.InFlight,
+		Stalled: r.Stalled, StalledAfter: r.StalledAfter}
+	if prev := s.last; s.hasLast && f.Rate == prev.Rate && f.Estimated == prev.Estimated && f.InFlight == prev.InFlight &&
+		f.Stalled == prev.Stalled && f.StalledAfter == prev.StalledAfter {
+		return
+	}
+	s.last, s.hasLast = f, true
+	for sub := range s.subs {
+		sub.send(f)
+	}
+}
+
+// catchUp reads what was appended. discover lists every transcript and
+// tracks those written within Retention (a start, or a history request with
+// no tail running); otherwise only the changed paths are read.
+func (s *Service) catchUp(homes []usagestats.Home, discover bool, paths []string) {
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	now := s.now()
+	cutoff := now.Add(-Retention)
+	if s.synced.Before(cutoff) {
+		// Nothing read for longer than the history holds: start fresh from
+		// each file's recent tail instead of reading all that was appended.
+		s.files = map[string]*tailFile{}
+		s.mu.Lock()
+		s.meter = NewMeter()
+		s.mu.Unlock()
+	}
+	var targets []*tailFile
+	if discover {
+		for _, h := range homes {
+			for _, path := range usagestats.ListTranscripts(h.Engine, h.Path) {
+				info, err := os.Stat(path)
+				if err != nil || info.ModTime().Before(cutoff) {
+					delete(s.files, path)
+					continue
+				}
+				if tf := s.track(h, path, cutoff); tf != nil {
+					targets = append(targets, tf)
+				}
+			}
+		}
+	} else {
+		for _, path := range paths {
+			if h, ok := homeOf(homes, path); ok {
+				if tf := s.track(h, path, cutoff); tf != nil {
+					targets = append(targets, tf)
+				}
+			}
+		}
+	}
+	for _, tf := range targets {
+		s.read(tf, now, cutoff)
+	}
+	s.synced = now
+	s.mu.Lock()
+	s.meter.Prune(now)
+	s.stats.Files = len(s.files)
+	s.mu.Unlock()
+}
+
+func homeOf(homes []usagestats.Home, path string) (usagestats.Home, bool) {
+	for _, h := range homes {
+		if usagestats.IsTranscript(usagestats.TranscriptRoot(h.Engine, h.Path), path) {
+			return h, true
+		}
+	}
+	return usagestats.Home{}, false
+}
+
+// track returns the tail of path, starting a new one at its recent part.
+func (s *Service) track(h usagestats.Home, path string, cutoff time.Time) *tailFile {
+	if tf := s.files[path]; tf != nil {
+		return tf
+	}
+	offset, n, err := backfillOffset(path, h.Engine, cutoff)
+	s.addRead(n, false)
+	if err != nil {
+		return nil
+	}
+	tf := &tailFile{path: path, engine: h.Engine, cli: h.Label, scanner: providers.NewRateScanner(h.Engine, path, offset)}
+	s.files[path] = tf
+	return tf
+}
+
+func (s *Service) read(tf *tailFile, now, cutoff time.Time) {
+	before := tf.scanner.Offset()
+	events, err := tf.scanner.Read()
+	reset := errors.Is(err, providers.ErrNativeUsageReset)
+	if reset {
+		// Truncated or replaced: forget what this file contributed and read
+		// its recent part again.
+		s.mu.Lock()
+		s.meter.Drop(tf.path)
+		s.mu.Unlock()
+		offset, n, berr := backfillOffset(tf.path, tf.engine, cutoff)
+		s.addRead(n, false)
+		if berr != nil {
+			delete(s.files, tf.path)
+			return
+		}
+		tf.scanner = providers.NewRateScanner(tf.engine, tf.path, offset)
+		before = offset
+		events, err = tf.scanner.Read()
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		delete(s.files, tf.path)
+		return
+	}
+	read := tf.scanner.Offset() - before
+	s.addRead(read, read > 0 || reset)
+	if len(events) == 0 {
+		return
+	}
+	s.mu.Lock()
+	s.meter.Apply(tf.path, tf.cli, events, now)
+	s.mu.Unlock()
+}
+
+func (s *Service) addRead(n int64, counted bool) {
+	s.mu.Lock()
+	s.stats.BytesRead += n
+	if counted {
+		s.stats.Reads++
+	}
+	s.mu.Unlock()
+}
+
+// Sources answers from the meter for the window ending now, reading what
+// was appended first when no tail runs (as History does).
+func (s *Service) Sources(window time.Duration) []SourceStat {
+	s.mu.Lock()
+	running := s.stop != nil
+	s.mu.Unlock()
+	if !running {
+		s.catchUp(s.opts.Homes(), true, nil)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	return s.meter.Sources(now.Add(-window), now)
+}
+
+// HistoryQuery selects a history.
+type HistoryQuery struct {
+	Range time.Duration
+	Step  time.Duration
+	Dim   Dimension
+	// Models includes native per-model usage on the same time grid. The
+	// panel requests it; status-bar-only polls avoid the extra aggregation.
+	Models bool
+	// Since, when after now − Range, starts the buckets there instead (the
+	// curve patches only its recent part).
+	Since time.Time
+}
+
+// History answers from the meter. With no tail running it first reads
+// what was appended since the last read. The gateway calibration, when on,
+// is sampled after the meter's lock is released.
+func (s *Service) History(ctx context.Context, q HistoryQuery) History {
+	s.mu.Lock()
+	running := s.stop != nil
+	s.mu.Unlock()
+	if !running {
+		s.catchUp(s.opts.Homes(), true, nil)
+	}
+	agents, agentsErr := s.agentLookup(q.Dim)
+	s.mu.Lock()
+	now := s.now()
+	from := now.Add(-q.Range)
+	if q.Since.After(from) {
+		from = q.Since
+	}
+	h := s.meter.history(from, now, q.Step, q.Dim, agents, q.Models)
+	s.mu.Unlock()
+	if agentsErr != nil {
+		h.AgentsError = "读取 Agent 记录失败，按目录分线：" + agentsErr.Error()
+	}
+	if s.opts.Gateway != nil {
+		h.Gateway = s.opts.Gateway.Speeds(ctx)
+	}
+	return h
+}
+
+// agentLookup maps a tailed transcript to its Argo Agent through the
+// transcript's native session id (FT162-02).
+func (s *Service) agentLookup(dim Dimension) (AgentLookup, error) {
+	if dim != DimAgent || s.opts.Agents == nil {
+		return nil, nil
+	}
+	refs, err := s.opts.Agents()
+	if err != nil {
+		return nil, err
+	}
+	s.ioMu.Lock()
+	engines := make(map[string]string, len(s.files))
+	for path, tf := range s.files {
+		engines[path] = tf.engine
+	}
+	s.ioMu.Unlock()
+	return func(path string) (string, string, bool) {
+		engine, ok := engines[path]
+		if !ok {
+			return "", "", false
+		}
+		ref, ok := refs[AgentKey(engine, usagestats.SessionOf(engine, path))]
+		return ref.Name, ref.Run, ok
+	}, nil
+}

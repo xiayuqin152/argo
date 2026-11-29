@@ -1,0 +1,156 @@
+/* Image comparison viewer shared by Argo's page (checkpoint file diff) and
+   the loom-bridge webview (review / HEAD diff). Byte-identical copy in
+   vscode-ext/loom-bridge/image-diff.css; a test guards the drift. Colours
+   read the page's tokens when present and fall back to neutral dark values
+   the webview maps from its own --vscode-* theme. */
+
+.imgdiff {
+  --imgdiff-line: var(--border, #ffffff12);
+  --imgdiff-height: min(56vh, 480px);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: var(--imgdiff-height);
+  border: 1px solid var(--imgdiff-line);
+  border-radius: 8px;
+  background: var(--card, #171717);
+  color: var(--foreground, #fafafa);
+  overflow: hidden;
+}
+.imgdiff, .imgdiff * { box-sizing: border-box; }
+.imgdiff-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--imgdiff-line);
+  flex-wrap: wrap;
+}
+.imgdiff-modes { display: flex; gap: 2px; padding: 2px; border-radius: 6px; background: var(--secondary, #262626); }
+.imgdiff-mode {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 4px;
+  font-size: var(--fs-md);
+  color: var(--muted-foreground, #a1a1a1);
+}
+.imgdiff-mode:hover:not(:disabled) { color: var(--foreground, #fafafa); }
+.imgdiff-mode[aria-pressed='true'] { background: var(--accent, #404040); color: var(--foreground, #fafafa); }
+.imgdiff-mode:disabled { opacity: 0.45; cursor: default; }
+.imgdiff-mode:focus-visible,
+.imgdiff-zoom-btn:focus-visible,
+.imgdiff-scroll:focus-visible { outline: 2px solid var(--ring, #a1a1a1); outline-offset: -1px; }
+.imgdiff-zoom { display: flex; align-items: center; gap: 4px; margin-left: auto; }
+.imgdiff-zoom-btn {
+  height: 24px;
+  min-width: 24px;
+  padding: 0 7px;
+  border-radius: 4px;
+  font-size: var(--fs-md);
+  color: var(--muted-foreground, #a1a1a1);
+}
+.imgdiff-zoom-btn:hover { background: var(--accent-half, #2c2c2c); color: var(--foreground, #fafafa); }
+.imgdiff-zoom-label {
+  min-width: 42px;
+  text-align: center;
+  font-size: var(--fs-md);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground, #a1a1a1);
+}
+.imgdiff-status {
+  flex-basis: 100%;
+  min-height: 14px;
+  font-size: var(--fs-sm);
+  line-height: 14px;
+  color: var(--muted-foreground, #a1a1a1);
+  overflow-wrap: anywhere;
+}
+.imgdiff-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
+
+/* 并排：两列各自滚动，滚动位置同步；缩放同步。 */
+.imgdiff-side { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; height: 100%; padding: 8px; }
+.imgdiff-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  border-radius: 4px;
+  background: var(--background, #0a0a0a);
+  overflow: hidden;
+}
+.imgdiff-pane figcaption {
+  flex: none;
+  padding: 4px 8px;
+  font-size: var(--fs-sm);
+  color: var(--muted-foreground, #a1a1a1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.imgdiff-scroll { flex: 1; min-height: 0; overflow: auto; display: flex; align-items: flex-start; justify-content: flex-start; }
+.imgdiff-scroll > .imgdiff-missing { margin: auto; }
+.imgdiff-img { display: block; max-width: none; }
+.imgdiff-missing {
+  padding: 16px;
+  font-size: var(--fs-md);
+  text-align: center;
+  color: var(--muted-foreground, #a1a1a1);
+}
+
+/* 叠加滑块：两张图左上对齐叠放，右侧图按分隔线裁切。 */
+.imgdiff-overlay-wrap { display: flex; flex-direction: column; gap: 6px; height: 100%; padding: 8px; min-height: 0; overflow: auto; }
+.imgdiff-overlay-stack {
+  position: relative;
+  flex: 0 0 auto;
+  margin: auto;
+  max-width: 100%;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--background, #0a0a0a);
+  touch-action: none;
+  cursor: ew-resize;
+}
+.imgdiff-layer-before, .imgdiff-layer-after { position: absolute; left: 0; top: 0; }
+.imgdiff-layer-after { will-change: clip-path; }
+.imgdiff-divider { position: absolute; top: 0; bottom: 0; width: 0; border-left: 2px solid #fff; box-shadow: 0 0 0 1px #0006; pointer-events: none; transform: translateX(-1px); }
+.imgdiff-divider-handle {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 20px;
+  height: 20px;
+  margin: -10px 0 0 -10px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 4px #0009;
+}
+.imgdiff-tag {
+  position: absolute;
+  top: 6px;
+  max-width: calc(50% - 12px);
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: #000a;
+  color: #fff;
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+.imgdiff-tag-before { left: 6px; }
+.imgdiff-tag-after { right: 6px; }
+.imgdiff-range { flex: 0 0 auto; width: 100%; min-height: 18px; accent-color: var(--link); }
+
+/* 差异高亮：只有切到这个方式才创建画布；像素按预览分辨率分块计算。 */
+.imgdiff-diff { display: flex; height: 100%; padding: 8px; overflow: auto; }
+.imgdiff-diff-scroll { margin: auto; }
+.imgdiff-diff canvas { display: block; background: var(--background, #0a0a0a); border-radius: 2px; }
+.imgdiff-progress { margin: auto; font-size: var(--fs-md); color: var(--muted-foreground, #a1a1a1); }
+
+@media (max-width: 720px) {
+  .imgdiff-side { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
+}

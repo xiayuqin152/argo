@@ -1,0 +1,734 @@
+import Foundation
+import XCTest
+@testable import LoomKit
+
+final class AppUpdateTests: XCTestCase {
+    private let sha = String(repeating: "a", count: 64)
+
+    private func manifest(arch: String = "amd64", build: String = "101", version: String = "0.1.0",
+                          commit: String? = "abc123def456", size: Int64 = 1024,
+                          sha256: String? = nil,
+                          file: String = "Argo-macos-amd64-x.zip") -> AppUpdateManifest {
+        AppUpdateManifest(arch: arch, build: build, version: version, commit: commit,
+                          size: size, sha256: sha256 ?? sha, publishedAt: "2026-11-04T12:00:00Z", file: file)
+    }
+
+    private let offerHost = UUID(uuidString: "33333333-3333-3333-3333-333333333333")!
+
+    private func offer(_ build: String, host: String = "SG", version: String = "0.1.0") -> AppUpdateOffer {
+        AppUpdateOffer(hostID: offerHost, hostName: host,
+                       manifest: manifest(build: build, version: version))
+    }
+
+    // MARK: Manifest
+
+    func testExplicitHostOfferCanDownloadWithoutBecomingABackgroundProvider() {
+        let automatic = offer("101")
+        XCTAssertTrue(automatic.allowsDownload(providerEnabled: true))
+        XCTAssertFalse(automatic.allowsDownload(providerEnabled: false), "turning a provider off revokes background offers")
+        let selected = AppUpdateOffer(hostID: offerHost, hostName: "SG", manifest: manifest(), explicitlyRequested: true)
+        XCTAssertTrue(selected.allowsDownload(providerEnabled: false), "the user chose this remote and confirms this download")
+        XCTAssertFalse(offer("102", host: "other").allowsDownload(providerEnabled: false), "a manual choice does not authorize another offer")
+    }
+
+    func testManifestAcceptsThePublishedShape() {
+        XCTAssertNil(manifest().validate(arch: "amd64"))
+        XCTAssertNil(manifest(arch: "arm64", commit: nil, file: "Argo-macos-arm64.zip").validate(arch: "arm64"))
+    }
+
+    func testManifestRejectsUntrustedFields() {
+        let cases: [(String, AppUpdateManifest)] = [
+            ("arch", manifest(arch: "arm64")),
+            ("build", manifest(build: "101.a")),
+            ("empty build", manifest(build: "")),
+            ("four components", manifest(build: "1.2.3.4")),
+            ("version", manifest(version: " ")),
+            ("control in version", manifest(version: "0.1\u{0007}")),
+            ("commit", manifest(commit: "abc def")),
+            ("sha short", AppUpdateManifest(arch: "amd64", build: "1", version: "0.1", commit: nil,
+                                            size: 1, sha256: "abc", publishedAt: "2026-11-04T12:00:00Z",
+                                            file: "a.zip")),
+            ("sha upper", AppUpdateManifest(arch: "amd64", build: "1", version: "0.1", commit: nil,
+                                            size: 1, sha256: String(repeating: "A", count: 64),
+                                            publishedAt: "2026-11-04T12:00:00Z", file: "a.zip")),
+            ("size", manifest(size: 0)),
+            ("oversize", manifest(size: AppUpdateManifest.maxBytes + 1)),
+            ("date", AppUpdateManifest(arch: "amd64", build: "1", version: "0.1", commit: nil,
+                                       size: 1, sha256: sha, publishedAt: "yesterday", file: "a.zip")),
+            ("path", manifest(file: "../escape.zip")),
+            ("not zip", manifest(file: "Argo.dmg")),
+            ("empty file", manifest(file: "")),
+        ]
+        for (name, value) in cases {
+            XCTAssertNotNil(value.validate(arch: "amd64"), name)
+        }
+    }
+
+    // MARK: Version comparison
+
+    func testBuildComparisonIsNumericPerComponent() {
+        XCTAssertTrue(AppUpdateVersion.isNewer("10", than: "9"))
+        XCTAssertTrue(AppUpdateVersion.isNewer("1000", than: "999"))
+        XCTAssertTrue(AppUpdateVersion.isNewer("2", than: "1.9"))
+        XCTAssertTrue(AppUpdateVersion.isNewer("1.10", than: "1.9"))
+        XCTAssertTrue(AppUpdateVersion.isNewer("1.2.10", than: "1.2.9"))
+        XCTAssertFalse(AppUpdateVersion.isNewer("9", than: "10"))
+        XCTAssertFalse(AppUpdateVersion.isNewer("1.0", than: "1"))
+        XCTAssertFalse(AppUpdateVersion.isNewer("1.2", than: "1.2.0"))
+        XCTAssertFalse(AppUpdateVersion.isNewer("abc", than: "1"))
+        XCTAssertFalse(AppUpdateVersion.isNewer("2", than: "not a build"))
+    }
+
+    func testShortVersionComparisonIsNumeric() {
+        XCTAssertTrue(AppUpdateVersion.isNewerVersion("0.10.0", than: "0.9.0"))
+        XCTAssertTrue(AppUpdateVersion.isNewerVersion("1.0", than: "0.99.99"))
+        XCTAssertFalse(AppUpdateVersion.isNewerVersion("0.9.0", than: "0.10.0"))
+        XCTAssertTrue(AppUpdateVersion.isNewerVersion("beta", than: "alpha"))
+    }
+
+    func testValidBuildAndCommit() {
+        XCTAssertTrue(AppUpdateVersion.valid("1"))
+        XCTAssertTrue(AppUpdateVersion.valid("1.2.3"))
+        XCTAssertFalse(AppUpdateVersion.valid("1."))
+        XCTAssertFalse(AppUpdateVersion.valid(".1"))
+        XCTAssertFalse(AppUpdateVersion.valid(""))
+        XCTAssertTrue(AppUpdateVersion.validCommit("557ac640"))
+        XCTAssertFalse(AppUpdateVersion.validCommit("has space"))
+        XCTAssertFalse(AppUpdateVersion.validCommit(""))
+    }
+
+    // MARK: Offer choice
+
+    func testNewestOfferWins() {
+        let offers = [offer("110", host: "B"), offer("120", host: "A"), offer("105", host: "C")]
+        guard case .offer(let best) = AppUpdatePick.decide(offers, currentBuild: "100") else {
+            return XCTFail("expected one offer")
+        }
+        XCTAssertEqual(best.manifest.build, "120")
+        XCTAssertEqual(best.hostName, "A")
+    }
+
+    func testOfferAtOrBelowCurrentBuildIsIgnored() {
+        let offers = [offer("100"), offer("99")]
+        XCTAssertEqual(AppUpdatePick.decide(offers, currentBuild: "100"), .none)
+    }
+
+    func testSameBuildPrefersHigherShortVersion() {
+        let a = AppUpdateOffer(hostID: UUID(), hostName: "A", manifest: manifest(build: "120", version: "0.2.0"))
+        let b = AppUpdateOffer(hostID: UUID(), hostName: "B", manifest: manifest(build: "120", version: "0.1.9"))
+        guard case .offer(let best) = AppUpdatePick.decide([b, a], currentBuild: "100") else {
+            return XCTFail("equal commits are not a conflict")
+        }
+        XCTAssertEqual(best.hostName, "A")
+    }
+
+    // MARK: D50 Q2: one build, different commits
+
+    private func offer(_ build: String, host: String, commit: String?) -> AppUpdateOffer {
+        AppUpdateOffer(hostID: UUID(), hostName: host,
+                       manifest: manifest(build: build, commit: commit))
+    }
+
+    func testSameTopBuildWithDifferentCommitsIsAConflict() {
+        let offers = [
+            offer("150", host: "SG 远程", commit: "abc1234def"),
+            offer("150", host: "S2 远程", commit: "def5678abc"),
+            offer("140", host: "old", commit: "zzz9999"),
+        ]
+        guard case .conflict(let conflicted) = AppUpdatePick.decide(offers, currentBuild: "100") else {
+            return XCTFail("expected a conflict")
+        }
+        XCTAssertEqual(conflicted.map(\.hostName), ["S2 远程", "SG 远程"], "deterministic host order")
+        XCTAssertTrue(conflicted.allSatisfy { $0.manifest.build == "150" })
+        if case .offer = AppUpdatePick.decide(offers, currentBuild: "100") {
+            XCTFail("a conflict never yields an installable offer")
+        }
+    }
+
+    func testSameBuildAndCommitIsStillAnOffer() {
+        let offers = [
+            offer("150", host: "B", commit: "abc1234"),
+            offer("150", host: "A", commit: "ABC1234"),
+        ]
+        guard case .offer(let best) = AppUpdatePick.decide(offers, currentBuild: "100") else {
+            return XCTFail("one commit (case-insensitive) is not a conflict")
+        }
+        XCTAssertEqual(best.hostName, "A")
+    }
+
+    func testConflictTextNamesEveryHostAndItsCommit() {
+        let offers = [offer("150", host: "SG 远程", commit: "abc1234def"),
+                      offer("150", host: "S2 远程", commit: "def5678abc")]
+        let text = AppUpdateConflict.message(offers)
+        XCTAssertTrue(text.contains("这几台远程发布了同一个 build 但提交不同，请在其中一台重新发布后再更新。"), text)
+        XCTAssertTrue(text.contains("SG 远程：build 150，提交 abc1234"), text)
+        XCTAssertTrue(text.contains("S2 远程：build 150，提交 def5678"), text)
+    }
+
+    func testConflictIsNotAnInstallablePhase() {
+        var flow = AppUpdateFlow()
+        XCTAssertTrue(flow.apply(.checkStarted))
+        let offers = [offer("150", host: "A", commit: "aaa1111"), offer("150", host: "B", commit: "bbb2222")]
+        XCTAssertTrue(flow.apply(.foundConflict(offers)))
+        XCTAssertEqual(flow.phase, .conflict(offers))
+        XCTAssertNil(flow.pendingOffer)
+        XCTAssertFalse(flow.busy)
+        XCTAssertFalse(flow.apply(.confirmationStarted), "there is nothing to confirm")
+        XCTAssertTrue(flow.apply(.checkStarted), "a republish can be checked again")
+    }
+
+    // MARK: K-2: same build/commit, different sha256
+
+    private func packagedOffer(_ build: String, host: String, commit: String, sha: String) -> AppUpdateOffer {
+        AppUpdateOffer(hostID: UUID(), hostName: host,
+                       manifest: manifest(build: build, commit: commit, sha256: String(repeating: sha, count: 64)))
+    }
+
+    func testSameBuildSameCommitDifferentShaFallsBackAfterARejection() {
+        let a = packagedOffer("150", host: "A", commit: "abc1234", sha: "a")
+        let b = packagedOffer("150", host: "B", commit: "abc1234", sha: "b")
+        let offers = [b, a]
+        guard case .offer(let first) = AppUpdatePick.decide(offers, currentBuild: "100") else {
+            return XCTFail("same commit is not a conflict")
+        }
+        XCTAssertEqual(first.hostName, "A", "deterministic first source")
+        let rejectedA = AppUpdatePackageKey(hostID: a.hostID, sha256: a.manifest.sha256)
+        guard case .offer(let second) = AppUpdatePick.decide(offers, currentBuild: "100", rejected: [rejectedA]) else {
+            return XCTFail("the other source of the same build must be tried")
+        }
+        XCTAssertEqual(second.hostName, "B")
+        let rejectedB = AppUpdatePackageKey(hostID: b.hostID, sha256: b.manifest.sha256)
+        guard case .allRejected(let left) = AppUpdatePick.decide(offers, currentBuild: "100", rejected: [rejectedA, rejectedB]) else {
+            return XCTFail("all sources rejected must be reported")
+        }
+        XCTAssertEqual(Set(left.map(\.hostName)), ["A", "B"])
+    }
+
+    func testAllRejectedMessageNamesTheBuildAndHosts() {
+        let offers = [packagedOffer("150", host: "A", commit: "abc1234", sha: "a"),
+                      packagedOffer("150", host: "B", commit: "abc1234", sha: "b")]
+        let text = AppUpdateRejection.message(offers)
+        XCTAssertTrue(text.contains("这几台远程提供的 build 150 都不是由当前 Argo 的签名者签名的，请在签名一致的远程上重新发布。"), text)
+        XCTAssertTrue(text.contains("A：build 150，提交 abc1234"), text)
+        XCTAssertTrue(text.contains("B：build 150，提交 abc1234"), text)
+    }
+
+    func testRejectedPhaseIsNotInstallableAndStillAllowsRecheck() {
+        let offers = [packagedOffer("150", host: "A", commit: "abc1234", sha: "a")]
+        var flow = AppUpdateFlow()
+        XCTAssertTrue(flow.apply(.checkStarted))
+        XCTAssertTrue(flow.apply(.foundRejected(offers)))
+        XCTAssertEqual(flow.phase, .rejected(offers))
+        XCTAssertNil(flow.pendingOffer)
+        XCTAssertFalse(flow.busy)
+        XCTAssertFalse(flow.apply(.confirmationStarted))
+        XCTAssertTrue(flow.apply(.checkStarted), "a republish can be checked again")
+    }
+
+    /// K-2: a signature rejection is classified separately so the controller
+    /// can remember the exact (host, sha256) and try the next source.
+    func testSignatureRejectionIsClassifiedAndCarriesTheReason() {
+        let wrong = AppUpdateSignatureRejected(reason: "新版本的签名者与当前 Argo 不同，已拒绝。旧版本保持不变。")
+        XCTAssertEqual(AppUpdateErrorClassifier.classify(wrong),
+                       .signatureRejected("新版本的签名者与当前 Argo 不同，已拒绝。旧版本保持不变。"))
+    }
+
+    // MARK: C1-03: the reconfirm flag belongs to one call
+
+    private var someOffer: AppUpdateOffer { offer("150", host: "SG", commit: "abc1234") }
+
+    /// A stale-package requeue carries `reconfirm` on its own intent. If that
+    /// check returns early, the next automatic check is a fresh `.automatic`
+    /// intent and must never open the install sheet.
+    func testAutomaticCheckNeverReopensTheConfirmationSheet() {
+        let requeued = AppUpdateCheckIntent(manual: true, reconfirm: true)
+        XCTAssertTrue(AppUpdateConfirmationPolicy.opensSheet(
+            for: requeued, decision: .offer(someOffer)))
+        XCTAssertFalse(AppUpdateConfirmationPolicy.opensSheet(
+            for: .automatic, decision: .offer(someOffer)),
+            "a dropped requeue cannot leak into a later automatic check")
+        XCTAssertFalse(AppUpdateConfirmationPolicy.opensSheet(
+            for: AppUpdateCheckIntent(manual: true), decision: .offer(someOffer)),
+            "a plain manual check only updates the menu row")
+        XCTAssertTrue(AppUpdateConfirmationPolicy.opensSheet(
+            for: AppUpdateCheckIntent(manual: true), decision: .conflict([someOffer, someOffer])))
+        XCTAssertFalse(AppUpdateConfirmationPolicy.opensSheet(
+            for: .automatic, decision: .none))
+    }
+
+    /// The controller must not keep the flag in instance state. This is the
+    /// exact regression the reviewer found; the source check fails if a
+    /// `reconfirmAfterCheck` variable comes back.
+    func testTheControllerHasNoStickyReconfirmationState() throws {
+        let mac = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let candidates = [
+            mac.appendingPathComponent("Sources/Loom/AppUpdateCenter.swift"),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("Sources/Loom/AppUpdateCenter.swift"),
+        ]
+        guard let source = candidates.lazy.compactMap({ try? String(contentsOf: $0, encoding: .utf8) }).first else {
+            throw XCTSkip("AppUpdateCenter.swift not found next to the test bundle")
+        }
+        XCTAssertFalse(source.contains("reconfirmAfterCheck"),
+                       "reconfirm must travel as a check()/runCheck() parameter, not as instance state")
+        XCTAssertTrue(source.contains("func check(manual: Bool, reconfirm: Bool = false, requestedHost: UUID? = nil)"), source)
+        XCTAssertTrue(source.contains("AppUpdateConfirmationPolicy.opensSheet"), source)
+    }
+
+    // MARK: C1-04: cancel is not a failure
+
+    func testCancellingADownloadReturnsToIdleWithoutFailure() {
+        var flow = AppUpdateFlow()
+        flow.apply(.checkStarted)
+        flow.apply(.found(someOffer))
+        flow.apply(.confirmationStarted)
+        flow.apply(.confirmed)
+        flow.apply(.downloadStarted)
+        XCTAssertTrue(flow.apply(.installCancelled))
+        XCTAssertEqual(flow.phase, .idle)
+        XCTAssertNil(flow.pendingOffer)
+        XCTAssertFalse(flow.busy)
+    }
+
+    func testCancellingDuringVerificationAlsoReturnsToIdle() {
+        var flow = AppUpdateFlow()
+        flow.apply(.checkStarted)
+        flow.apply(.found(someOffer))
+        flow.apply(.confirmationStarted)
+        flow.apply(.confirmed)
+        flow.apply(.downloadStarted)
+        flow.apply(.downloadFinished)
+        XCTAssertEqual(flow.phase, .verifying(manifest: someOffer.manifest))
+        XCTAssertTrue(flow.apply(.installCancelled))
+        XCTAssertEqual(flow.phase, .idle)
+    }
+
+    /// Once the replacement starts the button is gone; a late cancellation
+    /// cannot move the state backwards.
+    func testCancellationIsIgnoredOnceReplacing() {
+        var flow = AppUpdateFlow()
+        flow.apply(.checkStarted)
+        flow.apply(.found(someOffer))
+        flow.apply(.confirmationStarted)
+        flow.apply(.confirmed)
+        flow.apply(.downloadStarted)
+        flow.apply(.downloadFinished)
+        flow.apply(.verifySucceeded)
+        XCTAssertEqual(flow.phase, .installing(manifest: someOffer.manifest))
+        XCTAssertFalse(flow.apply(.installCancelled))
+        XCTAssertEqual(flow.phase, .installing(manifest: someOffer.manifest))
+    }
+
+    func testCancellationIsClassifiedSeparatelyFromFailure() {
+        XCTAssertEqual(AppUpdateErrorClassifier.classify(CancellationError()), .cancelled)
+        XCTAssertEqual(AppUpdateErrorClassifier.classify(AppUpdateStalePackage()), .stalePackage)
+        let relaunch = AppUpdateRelaunchFailure(reason: "权限不足")
+        XCTAssertEqual(AppUpdateErrorClassifier.classify(relaunch),
+                       .relaunchFailed(relaunch.errorDescription ?? ""))
+        XCTAssertEqual(AppUpdateErrorClassifier.classify(GatewayError.network("断开")),
+                       .failed(GatewayError.network("断开").localizedDescription))
+    }
+
+    // MARK: Flow
+
+    func testFlowRunsTheWholeInstallInOrder() {
+        var flow = AppUpdateFlow()
+        XCTAssertTrue(flow.apply(.checkStarted))
+        XCTAssertTrue(flow.apply(.found(offer("150"))))
+        XCTAssertEqual(flow.pendingOffer?.manifest.build, "150")
+        XCTAssertFalse(flow.apply(.downloadStarted), "found alone must never download")
+        XCTAssertTrue(flow.apply(.confirmationStarted))
+        XCTAssertTrue(flow.busy, "checks are blocked while the confirmation is open")
+        XCTAssertFalse(flow.apply(.downloadStarted), "only confirmed may download")
+        XCTAssertTrue(flow.apply(.confirmed))
+        XCTAssertTrue(flow.apply(.downloadStarted))
+        XCTAssertTrue(flow.apply(.downloadProgress(0.5)))
+        XCTAssertEqual(flow.phase, .downloading(manifest: offer("150").manifest, progress: 0.5))
+        XCTAssertTrue(flow.apply(.downloadFinished))
+        XCTAssertFalse(flow.blocksTermination)
+        XCTAssertTrue(flow.apply(.verifySucceeded))
+        XCTAssertTrue(flow.blocksTermination, "quitting while the bundle is being moved must be refused")
+        XCTAssertTrue(flow.apply(.installSucceeded))
+        guard case .relaunching = flow.phase else { return XCTFail("phase \(flow.phase)") }
+        XCTAssertTrue(flow.busy)
+        XCTAssertFalse(flow.blocksTermination, "after the move the app may quit and relaunch")
+        XCTAssertTrue(flow.apply(.reset))
+        XCTAssertEqual(flow.phase, .idle)
+    }
+
+    func testFlowIgnoresOutOfOrderEvents() {
+        var flow = AppUpdateFlow()
+        XCTAssertFalse(flow.apply(.downloadStarted))
+        XCTAssertFalse(flow.apply(.downloadProgress(0.4)))
+        XCTAssertTrue(flow.apply(.checkStarted))
+        XCTAssertFalse(flow.apply(.downloadStarted))
+        XCTAssertFalse(flow.apply(.checkStarted), "a second check while one is running")
+        XCTAssertTrue(flow.apply(.found(offer("150"))))
+        XCTAssertTrue(flow.apply(.checkStarted), "a later check may refresh an offer")
+        XCTAssertTrue(flow.apply(.found(offer("150"))))
+        XCTAssertFalse(flow.apply(.downloadStarted))
+        XCTAssertTrue(flow.apply(.confirmationStarted))
+        XCTAssertTrue(flow.apply(.confirmed))
+        XCTAssertTrue(flow.apply(.downloadStarted))
+        XCTAssertFalse(flow.apply(.checkedUpToDate(Date())), "a late check reply must not overwrite downloading")
+        XCTAssertTrue(flow.apply(.downloadFinished))
+        XCTAssertTrue(flow.apply(.failed("sha256 不一致")))
+        XCTAssertEqual(flow.phase, .failed("sha256 不一致"))
+        XCTAssertFalse(flow.apply(.verifySucceeded), "a finished update cannot advance from failed")
+        XCTAssertTrue(flow.apply(.checkStarted), "a failed update can be retried")
+    }
+
+    func testProgressIsClamped() {
+        var flow = AppUpdateFlow()
+        flow.apply(.checkStarted)
+        flow.apply(.found(offer("150")))
+        flow.apply(.confirmationStarted)
+        flow.apply(.confirmed)
+        flow.apply(.downloadStarted)
+        flow.apply(.downloadProgress(-2))
+        XCTAssertEqual(flow.phase, .downloading(manifest: offer("150").manifest, progress: 0))
+        flow.apply(.downloadProgress(9))
+        XCTAssertEqual(flow.phase, .downloading(manifest: offer("150").manifest, progress: 1))
+    }
+
+    // MARK: Bundle validation
+
+    private func facts(actualID: String? = "dev.loom.Loom",
+                       actualBuild: String? = "150", actualVersion: String? = "0.1.0") -> AppUpdateBundleFacts {
+        AppUpdateBundleFacts(expectedBundleID: "dev.loom.Loom", actualBundleID: actualID,
+                             expectedVersion: "0.1.0", actualVersion: actualVersion,
+                             expectedBuild: "150", actualBuild: actualBuild)
+    }
+
+    func testFoundNeverStartsDownloadingUntilConfirmed() {
+        var flow = AppUpdateFlow()
+        XCTAssertTrue(flow.apply(.checkStarted))
+        XCTAssertTrue(flow.apply(.found(offer("150"))))
+        XCTAssertEqual(flow.phase, .available(offer("150")))
+        XCTAssertFalse(flow.apply(.downloadStarted))
+        XCTAssertTrue(flow.apply(.confirmationStarted))
+        XCTAssertEqual(flow.phase, .confirming(offer("150")))
+        XCTAssertTrue(flow.busy)
+        XCTAssertTrue(flow.apply(.confirmed))
+        XCTAssertEqual(flow.phase, .confirmed(offer("150")))
+        XCTAssertTrue(flow.apply(.downloadStarted))
+    }
+
+    func testCancelReturnsToAvailableWithNoSideEffects() {
+        var flow = AppUpdateFlow()
+        flow.apply(.checkStarted)
+        flow.apply(.found(offer("150")))
+        XCTAssertTrue(flow.apply(.confirmationStarted))
+        XCTAssertTrue(flow.apply(.cancelled))
+        XCTAssertEqual(flow.phase, .available(offer("150")))
+        XCTAssertEqual(flow.pendingOffer, offer("150"))
+        XCTAssertFalse(flow.busy)
+        XCTAssertFalse(flow.apply(.downloadStarted), "a cancelled confirmation cannot install")
+    }
+
+    func testFailedCheckKeepsTheExistingOffer() {
+        var flow = AppUpdateFlow()
+        flow.apply(.checkStarted)
+        flow.apply(.found(offer("150")))
+        XCTAssertTrue(flow.apply(.checkStarted))
+        XCTAssertTrue(flow.apply(.checkFailed("SG：连接超时")))
+        XCTAssertEqual(flow.phase, .failed("SG：连接超时"))
+        XCTAssertEqual(flow.pendingOffer, offer("150"), "the menu entry must survive a failed check")
+        XCTAssertFalse(flow.busy)
+    }
+
+    func testDefinitiveEmptyCheckClearsTheOffer() {
+        var flow = AppUpdateFlow()
+        flow.apply(.checkStarted)
+        flow.apply(.found(offer("150")))
+        flow.apply(.checkStarted)
+        XCTAssertTrue(flow.apply(.checkedUpToDate(Date())))
+        XCTAssertNil(flow.pendingOffer)
+    }
+
+    func testCheckResultOnlyCountsDefinitiveAnswers() {
+        var result = AppUpdateCheckResult(failures: ["SG：连接超时"])
+        XCTAssertFalse(result.definitive, "a timeout is not an answer")
+        XCTAssertEqual(result.decide(currentBuild: "100"), .none)
+
+        let host = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
+        result.answeredHosts.insert(host) // a 404: definitive, no package
+        XCTAssertTrue(result.definitive)
+        XCTAssertEqual(result.publishedPackages, 0)
+        XCTAssertEqual(result.decide(currentBuild: "100"), .none)
+
+        result.publishedPackages += 1
+        result.offers.append(AppUpdateOffer(hostID: host, hostName: "SG", manifest: manifest(build: "150")))
+        guard case .offer(let best) = result.decide(currentBuild: "100") else {
+            return XCTFail("expected an offer")
+        }
+        XCTAssertEqual(best.manifest.build, "150")
+        XCTAssertEqual(result.decide(currentBuild: "150"), .none, "equal build is not newer")
+    }
+
+    func testRetryPolicyBacksOffAndResets() {
+        var policy = AppUpdateRetryPolicy()
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertEqual(policy.failed(now: t0), 30)
+        XCTAssertFalse(policy.ready(at: t0.addingTimeInterval(29)))
+        XCTAssertTrue(policy.ready(at: t0.addingTimeInterval(30)))
+        XCTAssertEqual(policy.failed(now: t0), 60)
+        XCTAssertEqual(policy.failed(now: t0), 120)
+        XCTAssertEqual(policy.failures, 3)
+        policy.succeeded()
+        XCTAssertEqual(policy.failures, 0)
+        XCTAssertTrue(policy.ready(at: t0))
+    }
+
+    func testPartialProviderFailureRetainsOnlyAnUnansweredQueriedOffer() {
+        let previous = offer("150")
+        let other = UUID()
+        var partial = AppUpdateCheckResult(answeredHosts: [other], failures: ["SG：连接超时"])
+        partial.retainUnanswered(previous, queriedHosts: [offerHost, other])
+        XCTAssertEqual(partial.decide(currentBuild: "100"), .offer(previous))
+
+        var withdrawn = AppUpdateCheckResult(answeredHosts: [offerHost, other])
+        withdrawn.retainUnanswered(previous, queriedHosts: [offerHost, other])
+        XCTAssertEqual(withdrawn.decide(currentBuild: "100"), .none, "a definitive 404 withdraws that provider's old offer")
+
+        var removed = AppUpdateCheckResult(answeredHosts: [other])
+        removed.retainUnanswered(previous, queriedHosts: [other])
+        XCTAssertEqual(removed.decide(currentBuild: "100"), .none, "a disabled or removed source is not retained")
+
+        let replacement = offer("160")
+        var answered = AppUpdateCheckResult(answeredHosts: [offerHost], offers: [replacement])
+        answered.retainUnanswered(previous, queriedHosts: [offerHost])
+        XCTAssertEqual(answered.offers, [replacement])
+    }
+
+    func testSettingsCheckRequestsAnUpdateConfirmation() throws {
+        let source = try LoomSource.read("LoomWindow.swift")
+        let handler = try LoomSource.slice(source, from: "case \"checkAppUpdate\":", to: "case \"hostMetrics\":")
+        XCTAssertTrue(handler.contains("check(manual: true, reconfirm: true, requestedHost:"), "the settings button must present the found update")
+    }
+
+    func testDigestMatchesAndRejects() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("app-update-digest-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("abc")
+        try Data("abc".utf8).write(to: file)
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        XCTAssertTrue(try AppUpdateDigest.matches(file: file, expected: abc))
+        XCTAssertTrue(try AppUpdateDigest.matches(file: file, expected: abc.uppercased()))
+        XCTAssertFalse(try AppUpdateDigest.matches(file: file, expected: String(repeating: "0", count: 64)))
+        XCTAssertFalse(try AppUpdateDigest.matches(file: file, expected: "not-a-digest"))
+        let other = dir.appendingPathComponent("other")
+        try Data("abd".utf8).write(to: other)
+        XCTAssertFalse(try AppUpdateDigest.matches(file: other, expected: abc))
+        XCTAssertEqual(try AppUpdateDigest.digest(file: file), abc)
+    }
+
+    func testConfirmationTextNamesAllFiveFacts() {
+        let offer = AppUpdateOffer(hostID: UUID(), hostName: "SG 远程",
+                                   manifest: manifest(build: "150", version: "0.2.0"))
+        let text = offer.confirmationText
+        for want in ["版本：0.2.0", "build 150", "提交：abc123def456", "来自：SG 远程", "包大小："] {
+            XCTAssertTrue(text.contains(want), "missing \(want) in \(text)")
+        }
+    }
+
+    func testDownloadRequestPinsTheConfirmedManifest() throws {
+        let endpoint = try AppUpdateEndpoint(port: 3430, token: "token")
+        let m = manifest(build: "150")
+        let request = endpoint.downloadRequest(m)
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "If-Match"), "\"\(m.sha256)\"")
+        let url = try XCTUnwrap(request.url?.absoluteString)
+        XCTAssertTrue(url.contains("/api/app/download"))
+        XCTAssertTrue(url.contains("arch=amd64"))
+    }
+
+    func testBundleValidationAcceptsTheMatchingBundle() {
+        XCTAssertNil(AppUpdateBundleValidator.failure(facts()))
+    }
+
+    func testBundleValidationRejectsWrongFacts() {
+        XCTAssertNotNil(AppUpdateBundleValidator.failure(facts(actualID: "com.evil.Argo")))
+        XCTAssertNotNil(AppUpdateBundleValidator.failure(facts(actualID: nil)))
+        XCTAssertNotNil(AppUpdateBundleValidator.failure(facts(actualBuild: "149")))
+        XCTAssertNotNil(AppUpdateBundleValidator.failure(facts(actualBuild: nil)))
+        XCTAssertNotNil(AppUpdateBundleValidator.failure(facts(actualVersion: "0.2.0")))
+        var wrongArch = facts()
+        wrongArch = AppUpdateBundleFacts(expectedBundleID: wrongArch.expectedBundleID,
+                                         actualBundleID: wrongArch.actualBundleID,
+                                         expectedVersion: wrongArch.expectedVersion,
+                                         actualVersion: wrongArch.actualVersion,
+                                         expectedBuild: wrongArch.expectedBuild,
+                                         actualBuild: wrongArch.actualBuild,
+                                         expectedArch: "arm64",
+                                         executableArchitectures: ["amd64"])
+        XCTAssertNotNil(AppUpdateBundleValidator.failure(wrongArch))
+    }
+
+    // MARK: Install decision
+
+    private func makeBundle(_ dir: URL, _ marker: String) throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(marker.utf8).write(to: dir.appendingPathComponent("version"))
+    }
+
+    private func marker(_ dir: URL) -> String? {
+        (try? Data(contentsOf: dir.appendingPathComponent("version"))).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    /// S-6: the old and the new bundle are swapped by one atomic replacement.
+    /// The old bundle is the backup, and only the backup is moved to the Trash.
+    /// Reverting to `trash current` + `move staged` leaves the replace hook
+    /// uncalled, which fails this test.
+    func testReplacementIsOneAtomicCallAndOnlyTheBackupGoesToTheTrash() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("argo-install-" + UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let current = base.appendingPathComponent("Argo.app", isDirectory: true)
+        let newApp = base.appendingPathComponent("Downloaded.app", isDirectory: true)
+        try makeBundle(current, "old")
+        try makeBundle(newApp, "new")
+
+        final class Calls: @unchecked Sendable {
+            var verify: [URL] = []
+            var replace: [(current: URL, staged: URL, backupName: String)] = []
+            var trash: [URL] = []
+            var order: [String] = []
+        }
+        let calls = Calls()
+        let fm = FileManager.default
+        let hooks = AppUpdateReplacementHooks(
+            verify: { url in
+                calls.verify.append(url)
+                calls.order.append("verify")
+            },
+            replace: { currentURL, staged, backupName in
+                calls.replace.append((currentURL, staged, backupName))
+                calls.order.append("replace")
+                let backup = currentURL.deletingLastPathComponent().appendingPathComponent(backupName)
+                try fm.moveItem(at: currentURL, to: backup)
+                try fm.moveItem(at: staged, to: currentURL)
+                // Real FileManager semantics: without this option the backup
+                // is deleted on success (K-1). Removing the option from
+                // `replaceOptions` therefore fails the trash assertions below.
+                if !AppUpdateInstaller.replaceOptions.contains(.withoutDeletingBackupItem) {
+                    try fm.removeItem(at: backup)
+                }
+            },
+            trash: { url in
+                calls.trash.append(url)
+                calls.order.append("trash")
+                try fm.removeItem(at: url)
+            })
+        let result = try AppUpdateInstaller.install(newApp: newApp, over: current, hooks: hooks)
+
+        XCTAssertTrue(AppUpdateInstaller.replaceOptions.contains(.withoutDeletingBackupItem),
+                      "K-1: replaceItemAt must keep the backup for the Trash")
+        XCTAssertEqual(calls.verify.count, 1, "the staged copy is validated before the swap (K-7)")
+        XCTAssertTrue(calls.verify.first?.path.contains("/.argo-update-") ?? false)
+        XCTAssertEqual(calls.order, ["verify", "replace", "trash"], "verify happens before the atomic swap")
+        XCTAssertEqual(calls.replace.count, 1, "one replaceItemAt-style call swaps the bundles")
+        XCTAssertEqual(marker(current), "new", "the install location holds the new bundle")
+        XCTAssertEqual(calls.trash.count, 1)
+        XCTAssertEqual(calls.trash.first?.lastPathComponent, calls.replace.first?.backupName,
+                       "only the old bundle's backup is moved away; the running app was never trashed first")
+        XCTAssertEqual(calls.trash.first?.lastPathComponent.hasPrefix("Argo-旧版本-"), true)
+        XCTAssertEqual(calls.trash.first?.lastPathComponent.hasSuffix(".app"), true)
+        XCTAssertNil(result.backupNotTrashed)
+        guard let trashed = calls.trash.first else { return XCTFail("no backup reached the Trash") }
+        XCTAssertFalse(fm.fileExists(atPath: trashed.path))
+    }
+
+    /// A Trash that refuses the old copy does not undo a completed install.
+    func testBackupTrashFailureIsReportedWithoutFailingTheInstall() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("argo-install-" + UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let current = base.appendingPathComponent("Argo.app", isDirectory: true)
+        let newApp = base.appendingPathComponent("Downloaded.app", isDirectory: true)
+        try makeBundle(current, "old")
+        try makeBundle(newApp, "new")
+        let fm = FileManager.default
+        let hooks = AppUpdateReplacementHooks(
+            verify: { _ in },
+            replace: { currentURL, staged, backupName in
+                let backup = currentURL.deletingLastPathComponent().appendingPathComponent(backupName)
+                try fm.moveItem(at: currentURL, to: backup)
+                try fm.moveItem(at: staged, to: currentURL)
+            },
+            trash: { _ in throw LoomError.message("Trash 不可写") })
+        let result = try AppUpdateInstaller.install(newApp: newApp, over: current, hooks: hooks)
+        XCTAssertEqual(marker(current), "new")
+        guard let leftover = result.backupNotTrashed else { return XCTFail("the leftover backup must be reported") }
+        XCTAssertTrue(leftover.contains("Argo-旧版本-"))
+        XCTAssertTrue(fm.fileExists(atPath: leftover), "the old copy is kept when the Trash refuses it")
+    }
+
+    func testResidualStagingDirectoriesAreRemovedAtLaunch() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("argo-residual-" + UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let fm = FileManager.default
+        try fm.createDirectory(at: base, withIntermediateDirectories: true)
+        let staging = base.appendingPathComponent(".argo-update-" + UUID().uuidString, isDirectory: true)
+        let unrelated = base.appendingPathComponent(".keep-me", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        try fm.createDirectory(at: unrelated, withIntermediateDirectories: true)
+
+        XCTAssertEqual(AppUpdateInstaller.removeResidualStaging(in: base), [])
+        XCTAssertFalse(fm.fileExists(atPath: staging.path))
+        XCTAssertTrue(fm.fileExists(atPath: unrelated.path), "only .argo-update-* is residue")
+    }
+
+    // MARK: S-5 / S-13
+
+    /// The newest published build may still be older than this Mac; the check
+    /// must be able to name it instead of claiming 「已是最新」.
+    func testLatestPublishedFindsTheHighestBuildEvenWhenItIsOlder() {
+        let offers = [offer("1206", host: "A"), offer("1264", host: "B"), offer("900", host: "C")]
+        XCTAssertEqual(AppUpdatePick.latestPublished(offers)?.manifest.build, "1264")
+        XCTAssertEqual(AppUpdatePick.decide(offers, currentBuild: "2000"), .none)
+        XCTAssertNil(AppUpdatePick.latestPublished([]))
+    }
+
+    /// An installed build whose relaunch failed is not offered again, while a
+    /// strictly newer published build still is.
+    func testInstalledBuildIsNotOfferedAgain() {
+        let same = [offer("1300")]
+        XCTAssertEqual(AppUpdatePick.decide(same, currentBuild: "1200", installedBuild: "1300"), .none)
+        let newer = [offer("1300"), offer("1400")]
+        guard case .offer(let withInstalled) = AppUpdatePick.decide(newer, currentBuild: "1200", installedBuild: "1300"),
+              case .offer(let without) = AppUpdatePick.decide(newer, currentBuild: "1200") else {
+            return XCTFail("expected an offer")
+        }
+        XCTAssertEqual(withInstalled.manifest.build, "1400")
+        XCTAssertEqual(without.manifest.build, "1400")
+    }
+
+    /// S-13: install succeeded, relaunch failed -> a separate terminal state.
+    func testRelaunchFailureIsInstalledAndKeepsTheBuildOutOfTheMenu() {
+        var flow = AppUpdateFlow()
+        XCTAssertTrue(flow.apply(.checkStarted))
+        XCTAssertTrue(flow.apply(.found(offer("1300"))))
+        XCTAssertTrue(flow.apply(.confirmationStarted))
+        XCTAssertTrue(flow.apply(.confirmed))
+        XCTAssertTrue(flow.apply(.downloadStarted))
+        XCTAssertTrue(flow.apply(.downloadFinished))
+        XCTAssertTrue(flow.apply(.verifySucceeded))
+        XCTAssertTrue(flow.apply(.installSucceeded))
+        XCTAssertTrue(flow.apply(.relaunchFailed("权限不足")))
+        guard case .installed(let manifest, let reason) = flow.phase else {
+            return XCTFail("expected the separate installed state, got \(flow.phase)")
+        }
+        XCTAssertEqual(manifest.build, "1300")
+        XCTAssertEqual(reason, "权限不足")
+        XCTAssertEqual(flow.installedBuild, "1300")
+        XCTAssertNil(flow.pendingOffer, "the same build is not offered again")
+        XCTAssertFalse(flow.busy)
+        // A check cannot move this back to an offer while the old process runs.
+        XCTAssertFalse(flow.apply(.checkStarted))
+        XCTAssertFalse(flow.apply(.found(offer("1300"))))
+    }
+}

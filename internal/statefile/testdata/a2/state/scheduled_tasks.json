@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "items": [
+    {
+      "id": "20261105-222844-314b001e",
+      "name": "每日检查",
+      "cron": "* * * * *",
+      "projectId": "p",
+      "workspaceId": "w",
+      "dir": "/tmp/work",
+      "mode": "agent",
+      "cli": "fake",
+      "autonomy": "readonly",
+      "prompt": "检查一遍",
+      "enabled": true,
+      "created": "2026-11-02T10:30:00Z",
+      "updated": "2026-11-02T10:30:00Z"
+    },
+    {
+      "id": "20261105-222844-54e73799",
+      "name": "周报",
+      "cron": "* * * * *",
+      "projectId": "p",
+      "workspaceId": "w",
+      "dir": "/tmp/work",
+      "mode": "agent",
+      "cli": "fake",
+      "autonomy": "readonly",
+      "prompt": "检查一遍",
+      "enabled": false,
+      "created": "2026-11-02T10:30:00Z",
+      "updated": "2026-11-02T10:30:00Z"
+    }
+  ],
+  "runs": [],
+  "cursors": {
+    "20261105-222844-314b001e": "2026-11-02T10:30:00Z"
+  },
+  "notices": []
+}

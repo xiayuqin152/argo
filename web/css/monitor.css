@@ -1,0 +1,155 @@
+/* 「监控」 popover (D71) with the machine tab (U164), and the shared SVG
+ * chart (web/js/chart.js). Dark and compact like the usage popover: the
+ * series wear --data-1/2/3, text stays in text tokens, levels use --status-*. */
+
+.monitor-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  display: flex;
+  justify-content: flex-start;
+  align-items: flex-end;
+  padding: 0 8px calc(var(--statusbar-h) + 6px);
+}
+/* A confirmation opened by the monitor is a later sibling in #overlays.
+ * Yield to its .backdrop (z-index 900) so the monitor cannot intercept clicks. */
+.monitor-backdrop:has(~ .backdrop) { z-index: 850; }
+.monitor-panel {
+  width: min(1040px, calc(100vw - 16px));
+  /* 固定高度而非随内容自适应：切换 host 时面板尺寸恒定；内容区 .monitor-body 自行滚动 */
+  height: min(640px, calc(100vh - var(--titlebar-h) - var(--statusbar-h) - 18px));
+  display: flex;
+  flex-direction: column;
+  background: var(--popover);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-floating);
+  overflow: hidden;
+  outline: none;
+  container: monitor / inline-size;
+}
+.monitor-head { display: flex; align-items: center; gap: 8px; padding: 7px 10px 6px 14px; border-bottom: 1px solid var(--border); }
+.monitor-head h2 { margin: 0; font-size: var(--fs-lg); font-weight: 600; }
+.monitor-fill { flex: 1; }
+.monitor-tabs { display: flex; gap: 2px; margin-left: 6px; }
+.monitor-tab { height: 22px; padding: 0 8px; border-radius: var(--radius-xs); color: var(--muted-foreground); font-size: var(--fs-md); }
+.monitor-tab[aria-selected="true"] { background: var(--secondary); color: var(--foreground); }
+.monitor-hosttitle { color: var(--muted-foreground); font-size: var(--fs-md); min-width: 0; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.monitor-host { height: 22px; max-width: 220px; background: var(--secondary); color: var(--foreground); border: 1px solid var(--input); border-radius: var(--radius-xs); font: inherit; font-size: var(--fs-md); padding: 0 4px; }
+.monitor-body { flex: 1; min-height: 0; padding: 8px 12px 12px; overflow-y: auto; font-size: var(--fs-md); }
+
+.hm-statusbar { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
+.hm-statusbar .hm-status { flex: 1; min-width: 0; margin: 0; }
+.hm-status { color: var(--muted-foreground); font-size: var(--fs-sm); margin: 0 0 8px; min-height: 15px; }
+.hm-ranges { display: flex; gap: 2px; flex: none; }
+.hm-range { height: 20px; padding: 0 7px; border-radius: var(--radius-xs); color: var(--muted-foreground); font-size: var(--fs-sm); }
+.hm-range[aria-pressed="true"] { background: var(--secondary); color: var(--foreground); }
+.hm-range:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.hm-status.err { color: var(--status-bad); }
+
+.hm-kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+@container monitor (max-width: 860px) { .hm-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@container monitor (max-width: 480px) { .hm-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.hm-kpi, .hm-chart, .hm-rtt { background: var(--pane); border: 1px solid var(--border); border-radius: var(--radius-md); min-width: 0; }
+.hm-kpi { padding: 7px 10px 6px; display: flex; flex-direction: column; }
+.hm-kpi-label { color: var(--muted-foreground); font-size: var(--fs-sm); }
+.hm-kpi-value { font-size: 20px; line-height: 1.25; font-weight: 600; letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hm-kpi-value[data-level="warn"] { color: var(--status-warn); }
+.hm-kpi-value[data-level="bad"] { color: var(--status-bad); }
+.hm-kpi.unsupported .hm-kpi-value { color: var(--status-unknown); font-size: 15px; line-height: 25px; }
+/* WOW-07: the texts fit one line at the six-column width; a narrower card
+ * wraps to a second line rather than cutting. The grid stretches the cards of
+ * a row to one height and the sparkline sits at the bottom, so the six still
+ * line up. */
+.hm-kpi-sub { color: var(--muted-foreground); font-size: var(--fs-sm); line-height: 15px; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-variant-numeric: tabular-nums; }
+/* Third line: room to the dispatch limit (FT25-02), the disk's mount point
+ * (FT47-01), IOPS. Every card keeps it so the sparklines stay aligned. */
+.hm-kpi-extra { color: var(--muted-foreground); font-size: var(--fs-sm); line-height: 15px; min-height: 15px; margin-bottom: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.hm-spark { height: 26px; margin-top: auto; }
+
+.hm-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+@container monitor (max-width: 640px) { .hm-charts { grid-template-columns: minmax(0, 1fr); } }
+/* The chart frame has fixed rows, so the card keeps its height before and
+ * after the first draw. */
+.hm-chart { padding: 7px 10px 6px; position: relative; }
+.hm-chart h3 { margin: 0 0 2px; font-size: var(--fs-md); font-weight: 600; }
+.hm-rtt { margin-top: 8px; padding: 7px 10px 6px; }
+.hm-rtt h3 { margin: 0 0 2px; font-size: var(--fs-md); font-weight: 600; }
+.hm-rtt-note { color: var(--muted-foreground); font-size: var(--fs-sm); margin-top: 2px; }
+.hm-rtt-note.warn { color: var(--status-warn); }
+.hm-empty { position: absolute; left: 50px; right: 12px; top: 50%; text-align: center; color: var(--muted-foreground); font-size: var(--fs-sm); pointer-events: none; }
+
+.hm-details { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 8px; font-size: var(--fs-sm); color: var(--muted-foreground); }
+.hm-detail { display: inline-flex; gap: 5px; cursor: default; }
+.hm-detail b { color: var(--foreground); font-weight: 500; font-variant-numeric: tabular-nums; }
+
+/* ---------- chart.js ---------- */
+.chart { position: relative; border-radius: var(--radius-xs); }
+.chart:focus { outline: none; }
+.chart:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.chart-head { display: flex; align-items: center; gap: 10px; height: 15px; line-height: 15px; overflow: hidden; font-size: var(--fs-sm); color: var(--muted-foreground); }
+.chart-legend { display: flex; flex-wrap: wrap; gap: 2px 10px; }
+.chart-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+.chart-key { display: inline-block; width: 12px; height: 2px; border-radius: 1px; flex: none; }
+.chart-unit { margin-left: auto; font-size: var(--fs-xs); }
+/* The top tick label is centred on the top gridline; the margin keeps it
+ * clear of the legend row. */
+.chart-frame { display: grid; grid-template-columns: 36px minmax(0, 1fr); grid-template-rows: 118px 15px; margin-top: 8px; }
+.chart-y, .chart-x { position: relative; font-size: var(--fs-xs); color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.chart-y span { position: absolute; right: 6px; transform: translateY(-50%); white-space: nowrap; }
+.chart-x span { position: absolute; top: 2px; transform: translateX(-50%); white-space: nowrap; }
+.chart-plot { position: relative; min-width: 0; touch-action: none; }
+.chart-plot > svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; display: block; }
+.chart-grid { stroke: var(--border); stroke-width: 1; }
+.chart-base { stroke: var(--input); stroke-width: 1; }
+.chart-ref { stroke: var(--muted-foreground); stroke-width: 1; stroke-dasharray: 4 3; opacity: .8; }
+.chart-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart-area { stroke: none; opacity: .12; }
+.chart-refs span { position: absolute; right: 2px; transform: translateY(-100%); font-size: var(--fs-xs); color: var(--muted-foreground); padding-bottom: 1px; }
+.chart-cross { position: absolute; top: 0; bottom: 0; width: 1px; margin-left: -.5px; background: var(--muted-foreground); opacity: .7; pointer-events: none; }
+.chart-dots, .chart-marks { position: absolute; inset: 0; pointer-events: none; }
+.chart.mini .chart-dot { width: 5px; height: 5px; box-shadow: none; }
+.chart-dot { position: absolute; width: 8px; height: 8px; border-radius: 50%; transform: translate(-50%, -50%); box-shadow: 0 0 0 2px var(--pane); }
+.chart-tip { position: absolute; top: 2px; z-index: 2; transform: translateX(10px); padding: 5px 8px; background: var(--secondary); border: 1px solid var(--input); border-radius: var(--radius-sm); box-shadow: var(--shadow-floating); font-size: var(--fs-sm); white-space: nowrap; pointer-events: none; }
+.chart-tip.flip { transform: translateX(calc(-100% - 10px)); }
+.chart-tip-time { color: var(--muted-foreground); margin-bottom: 2px; font-variant-numeric: tabular-nums; }
+.chart-tip-row { display: flex; align-items: center; gap: 6px; line-height: 16px; }
+.chart-tip-row b { color: var(--foreground); font-weight: 600; font-variant-numeric: tabular-nums; }
+.chart-tip-row span { color: var(--muted-foreground); }
+.chart-tip-note { margin-top: 3px; padding-top: 3px; border-top: 1px solid var(--border); color: var(--muted-foreground); max-width: 320px; white-space: normal; }
+.chart.mini, .chart.mini .chart-plot { height: 100%; }
+
+/* ---------- 「资源」 tab (U166) ---------- */
+.rs-total { display: flex; gap: 16px; align-items: baseline; margin: 0 0 8px; color: var(--muted-foreground); font-size: var(--fs-md); }
+.rs-total b { color: var(--foreground); font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; margin-left: 2px; }
+.rs-list { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--pane); }
+.rs-row + .rs-row { border-top: 1px solid var(--border); }
+.rs-toggle, .rs-item { display: grid; grid-template-columns: 14px minmax(0, 1fr) 120px 64px 76px; align-items: center; gap: 8px; width: 100%; min-height: 30px; padding: 0 10px; text-align: left; }
+.rs-toggle:hover { background: color-mix(in oklab, var(--accent) 40%, transparent); }
+.rs-toggle:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+.rs-caret { color: var(--muted-foreground); font-size: var(--fs-xs); }
+.rs-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rs-project { color: var(--muted-foreground); font-size: var(--fs-sm); margin-left: 8px; }
+.rs-spark { height: 18px; display: block; }
+.rs-num { text-align: right; font-variant-numeric: tabular-nums; }
+.rs-items { padding-bottom: 4px; }
+.rs-item { grid-template-columns: 56px minmax(0, 1fr) 120px 64px 76px 52px; min-height: 28px; padding-left: 32px; font-size: var(--fs-sm); color: var(--muted-foreground); }
+.rs-item .rs-num { color: var(--foreground); }
+.rs-end { padding: 2px 7px; white-space: nowrap; }
+.rs-orphans:empty { display: none; }
+.rs-orphan-box { margin: 0 0 8px; border: 1px solid var(--status-warn); border-radius: var(--radius-md); background: var(--pane); }
+.rs-orphan-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; }
+.rs-orphan-note { margin-top: 3px; color: var(--muted-foreground); font-size: var(--fs-sm); }
+.rs-orphan-item { border-top: 1px solid var(--border); }
+.rs-end-targets { max-height: 40vh; overflow: auto; padding-left: 22px; overflow-wrap: anywhere; }
+.rs-kind { color: var(--muted-foreground); }
+.rs-none { position: static; padding: 14px; }
+.rs-notes { margin-top: 6px; color: var(--muted-foreground); font-size: var(--fs-sm); }
+.rs-space { display: flex; align-items: center; gap: 10px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); font-size: var(--fs-sm); color: var(--muted-foreground); }
+.rs-space-line { flex: 1; min-width: 0; }
+.rs-space-actions { display: flex; gap: 6px; }
+.rs-space-actions svg { width: 12px; height: 12px; }
+.rs-argo { display: flex; align-items: center; gap: 10px; margin-top: 8px; font-size: var(--fs-sm); color: var(--muted-foreground); }
+.rs-argo:empty { display: none; }
+.rs-argo-line { flex: 1; min-width: 0; display: flex; gap: 8px; align-items: baseline; }
+.rs-argo-parts { color: var(--foreground); }

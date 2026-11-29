@@ -1,0 +1,108 @@
+/* Light appearance (设置 › 外观 › 暗色 / 亮色 / 跟随系统).
+ *
+ * Tokens only: app.css :root is the dark set and the contract; this file gives
+ * every token that differs its light value, under html[data-theme='light']
+ * (appearance.js and the blocking /js/appearance-boot.js set the attribute).
+ * The structure and the color roles are app.css's (OR-008): grey layers for
+ * surfaces, and the same four roles that never borrow each other's tokens, now
+ * on light surfaces:
+ *   brand        the Argo mark only (favicon.svg), no UI surface.
+ *   data         chart series, diff +/-, cost, search matches (--data-*).
+ *   status       agent state (--agent-*) and system state (--status-*).
+ *   interaction  selection rail, focus ring, links (--link), destructive.
+ * Light steps are the dark ones darkened until they clear the same contrast on
+ * the light surfaces (web/dev/test/contrast.test.mjs computes both sets).
+ */
+:root[data-theme='light'] {
+  color-scheme: light;
+  /* layers: pane cards are the brightest, the canvas between them and the raised
+     sidebar column are a step darker, chrome sits between */
+  --background: #f1f1f3;
+  --card: #fafafa;
+  --popover: #ffffff;
+  --worktree-sidebar: #eeeef0;
+  --worktree-sidebar-accent: #e0e0e4;
+  --worktree-sidebar-ring: #8b8b93;
+  --editor-surface: #ffffff;
+  --pane: #ffffff;
+  --secondary: #efeff2;
+  --message-user-bg: #d4d4d8;
+  --accent: #e4e4e8;
+  --border: #00000017;
+  --input: #0000002e;
+  --ring: #6b6b73;
+  /* text */
+  --foreground: #171717;
+  --muted-foreground: #585860;
+  --sidebar-current: #52525b;
+  --sidebar-current-muted: #50505a;
+  --accent-half: #f2f2f4;
+  --primary: #171717;
+  --primary-foreground: #fafafa;
+  /* interaction */
+  --destructive: #b42318;
+  --link: #475569;
+  /* status: agent */
+  --agent-working: #783d00;
+  --agent-question: #d9480f;
+  --agent-question-text: #802b05;
+  --agent-done: #005b46;
+  --agent-error: #b42318;
+  --agent-error-text: #7e160f;
+  --agent-idle: #75757e;
+  /* status: system */
+  --status-ok: #32680c;
+  --status-warn: #494700;
+  --status-bad: #b52116;
+  --status-unknown: #535353;
+  /* data */
+  --data-series: #0f766e;
+  --data-1: #2563c9;
+  --data-2: #c2410c;
+  --data-3: #0d7a57;
+  --data-add: #116b32;
+  --data-del: #b42318;
+  --data-match: #e3efc0;
+  /* things app.css used to spell as literals */
+  --on-status-warn: #ffffff;
+  --dim-model: 100%;
+  --dim-time: 100%;
+  --dim-idle: 100%;
+  --primary-hover: #404040;
+  --pane-divider-hover: #a1a1aa;
+  --scrim: #00000052;
+  --wash: rgba(0, 0, 0, .05);
+  --shadow-floating: 0 10px 24px #00000024;
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, .14);
+  --shadow-note: 0 2px 8px rgba(0, 0, 0, .12);
+  --shadow-pop: 0 8px 24px #00000026;
+  --shadow-menu: 0 6px 24px #00000024;
+  --shadow-edge: 0 4px 12px rgba(0, 0, 0, .14);
+  --image-stage: #e9e9ec;
+  --hl-kw: #8250df;
+  --hl-str: #116329;
+  --hl-num: #0550ae;
+  --hl-com: #6e7781;
+  --hl-tag: #116329;
+  --hl-attr: #0550ae;
+}
+/* FT38-01 for the light set: 「增加对比度」 darkens the ring, idle dot,
+   separators and secondary text (same targets as app.css's dark block). */
+@media (prefers-contrast: more) {
+  :root[data-theme='light'] {
+    --ring: #3f3f46;
+    --agent-idle: #5f5f68;
+    --border: #00000080;
+    --muted-foreground: #3f3f46;
+  }
+}
+/* The marks drawn on a light terminal canvas (whatever the appearance). */
+:root[data-term-mode='light'] {
+  --mark-prompt: #4271ae;
+  --mark-run: #b7791f;
+  --mark-ok: #4d7c0f;
+  --mark-fail: #c82829;
+  --mark-sel: rgba(66, 113, 174, .18);
+  --mark-run-wash: rgba(183, 121, 31, .12);
+  --mark-fail-wash: rgba(200, 40, 41, .14);
+}

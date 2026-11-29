@@ -1,0 +1,7 @@
+3:1 constant MAX_RETRY []
+4:1 variable default_name []
+6:7 class TmaxDegradeConfGenerator []
+11:5 field version [TmaxDegradeConfGenerator]
+13:9 method __init__ [TmaxDegradeConfGenerator]
+20:15 method get_tmax [TmaxDegradeConfGenerator]
+25:5 function gen []

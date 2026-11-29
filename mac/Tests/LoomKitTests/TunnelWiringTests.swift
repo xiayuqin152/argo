@@ -1,0 +1,269 @@
+import Foundation
+import XCTest
+@testable import LoomKit
+
+/// Wiring guards for Tunnel.swift. The parts that need Network.framework run
+/// only on macOS; these read the source so the two invariants that cannot be
+/// expressed as a pure unit stay covered on Linux too:
+///
+/// - every local stream except the warm pool's reserved opens goes through
+///   the one gate, and
+/// - a new control hello closes the streams of older generations.
+final class TunnelWiringTests: XCTestCase {
+    private var source: String { read("Tunnel.swift") }
+
+    private func read(_ name: String) -> String { read(relative: "Sources/LoomKit/\(name)") }
+
+    private func read(relative path: String) -> String {
+        let mac = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // LoomKitTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // mac
+        return (try? String(contentsOf: mac.appendingPathComponent(path), encoding: .utf8)) ?? ""
+    }
+
+    func testEveryLocalStreamButTheWarmPoolOpensThroughTheGate() {
+        let calls = source.split(separator: "\n").map(String.init).filter {
+            $0.contains("openStream(") && !$0.contains("private func openStream")
+        }
+        XCTAssertEqual(calls.count, 2,
+                       "only the shared gate and the warm pool may open a stream; found:\n\(calls.joined(separator: "\n"))")
+        XCTAssertTrue(calls.contains { $0.contains("log: .warm") },
+                      "the warm pool's reserved opens are the one ungated path")
+        XCTAssertTrue(calls.contains { $0.contains("log: kind") },
+                      "every other open must come from openGated")
+    }
+
+    func testANewControlHelloClosesTheStreamsOfOlderGenerations() {
+        let lines = source.split(separator: "\n").map(String.init)
+        guard let start = lines.firstIndex(where: { $0.contains("case .hello(let h)") }) else {
+            return XCTFail("Tunnel no longer handles hello")
+        }
+        guard let end = lines[(start + 1)...].firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("case .") }) else {
+            return XCTFail("cannot find the end of the hello case")
+        }
+        let body = lines[start..<end]
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+            .joined(separator: "\n")
+        XCTAssertTrue(body.contains("splices.closeSuspect()"),
+                      "a successful hello closes the streams that were suspect at the drop")
+        XCTAssertFalse(body.contains("generation"),
+                       "the close must not compare control generations: streams opened after the drop are new")
+        XCTAssertFalse(body.contains("transport"),
+                       "the close must not be limited to the tailcat transport")
+    }
+
+    /// listen(), listenForward() and the to-mac channel listener must all use
+    /// the one noDelay helper; a bare NWParameters.tcp there turns Nagle back on.
+    func testEveryLoopbackListenerUsesTheNoDelayParameters() {
+        let channels = read("TunnelChannels.swift")
+        for (name, text) in [("Tunnel.swift", source), ("TunnelChannels.swift", channels)] {
+            XCTAssertFalse(text.contains("NWParameters.tcp"),
+                           "\(name) must build loopback listeners through LoopbackListener")
+        }
+        let tunnelUses = source.components(separatedBy: "LoopbackListener.parameters(port:").count - 1
+        let channelUses = channels.components(separatedBy: "LoopbackListener.parameters(port:").count - 1
+        XCTAssertEqual(tunnelUses, 2, "the HTTP/SOCKS listener and the port-forward listener")
+        XCTAssertEqual(channelUses, 1, "the to-mac channel listener")
+    }
+
+    /// Wake and a network that comes back start a new round; a foreground
+    /// probe and a path that stayed satisfied only probe.
+    func testWakeAndNetworkRecoveryAreTheOnlyNewRoundTriggers() {
+        let lines = source.split(separator: "\n").map(String.init)
+        guard let start = lines.firstIndex(where: { $0.contains("private func watchNetwork()") }),
+              let end = lines[(start + 1)...].firstIndex(where: { $0 == "    }" }) else {
+            return XCTFail("cannot find watchNetwork")
+        }
+        let watch = lines[start..<end].joined(separator: "\n")
+        XCTAssertTrue(watch.contains("didWakeNotification"), "a wake must be observed")
+        XCTAssertTrue(watch.contains("lastPathSatisfied == false"), "a wake before the network is back is deferred")
+        XCTAssertTrue(watch.contains("probeNow(external: false)"),
+                      "the tunnel wake only probes; the app monitor owns the round")
+        XCTAssertTrue(watch.contains("probeNow(external: previous == false)"),
+                      "satisfied → satisfied still probes; only false → true starts a round")
+
+        guard let probeStart = lines.firstIndex(where: { $0.contains("public func probe()") }),
+              let probeEnd = lines[(probeStart + 1)...].firstIndex(where: { $0 == "    }" }) else {
+            return XCTFail("cannot find probe()")
+        }
+        let probe = lines[probeStart..<probeEnd].joined(separator: "\n")
+        XCTAssertTrue(probe.contains("probeNow(external: false)"),
+                      "the window foreground probe must not reset the budget")
+    }
+
+    /// The 30 s gate must count sleep, and a refused event must be redeemed
+    /// once when it matures.
+    func testTheExternalGateUsesAContinuousClockAndRedeemsBlockedEvents() {
+        let cycle = read("ReconnectCycle.swift")
+        XCTAssertTrue(cycle.contains("MonotonicClock.now()"),
+                      "the external gate must use a clock that includes sleep")
+        XCTAssertTrue(cycle.contains("ContinuousClock"))
+        let code = cycle.split(separator: "\n")
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+            .joined(separator: "\n")
+        XCTAssertFalse(code.contains("systemUptime"),
+                       "systemUptime stops during sleep; a pre-sleep round would block the wake")
+        XCTAssertTrue(cycle.contains("onOwedExternalRound"))
+        let lines = cycle.split(separator: "\n").map(String.init)
+        guard let start = lines.firstIndex(where: { $0.contains("public func restartAfterExternalEvent") }) else {
+            return XCTFail("cannot find restartAfterExternalEvent")
+        }
+        let body = lines[start..<min(start + 16, lines.count)].joined(separator: "\n")
+        XCTAssertTrue(body.contains("oweExternalRound"))
+    }
+
+    /// The control hello is the other recovery boundary: the notification and
+    /// Mac capability streams must get a new round even if no wake happened.
+    func testANewControlHelloRestartsTheDependentStreams() {
+        let host = read(relative: "Sources/Loom/HostSession.swift")
+        let lines = host.split(separator: "\n").map(String.init)
+        guard let start = lines.firstIndex(where: { $0.contains("tunnel.onHello = {") }),
+              let end = lines[(start + 1)...].firstIndex(where: { $0 == "        }" }) else {
+            return XCTFail("cannot find the tunnel.onHello block")
+        }
+        let body = lines[start..<end].joined(separator: "\n")
+        XCTAssertTrue(body.contains("restartStreamsAfterExternalEvent(linkRecovered: true)"),
+                      "a new control hello must start a round for the stopped streams (D53)")
+        XCTAssertTrue(body.contains("onLinkRecovered?()"),
+                      "the app-level registration channel must hear about the new hello")
+    }
+
+    /// Wake/network events must reach the registration channel and every
+    /// session, including hosts whose tunnel was torn down after exhaustion.
+    func testWakeAndNetworkEventsReachRegistrationAndEverySession() {
+        let center = read(relative: "Sources/Loom/HostSessionCenter.swift")
+        XCTAssertTrue(center.contains("ExternalRecoveryMonitor("),
+                      "the app must keep observing wake/network after a Tunnel is gone")
+        let lines = center.split(separator: "\n").map(String.init)
+        guard let start = lines.firstIndex(where: { $0.contains("private func externalRecoveryEvent()") }),
+              let end = lines[(start + 1)...].firstIndex(where: { $0 == "    }" }) else {
+            return XCTFail("cannot find HostSessionCenter.externalRecoveryEvent")
+        }
+        let body = lines[start..<end].joined(separator: "\n")
+        XCTAssertTrue(body.contains("registration.externalRecoveryEvent()"))
+        XCTAssertTrue(body.contains("session.externalRecoveryEvent()"))
+    }
+
+    /// The notification stream must not spend its budget while the tunnel link
+    /// is still down (G3); the Mac capability bridge already had this guard.
+    func testTheAttentionStreamHasTheSameLinkGuardAsMacCap() {
+        let attention = read(relative: "Sources/Loom/AttentionHost.swift")
+        XCTAssertTrue(attention.contains("private var linkAvailable = true"))
+        XCTAssertTrue(attention.contains("func link(_ live: Bool)"))
+        XCTAssertTrue(attention.contains("guard linkAvailable"), "no external restart while the link is down")
+        XCTAssertTrue(attention.contains("recovery.needsRound"))
+        let center = read(relative: "Sources/Loom/AttentionCenter.swift")
+        XCTAssertTrue(center.contains("hosts[host]?.link(live)"))
+
+        let bridge = read(relative: "Sources/Loom/MacCap/MacCapHostBridge.swift")
+        XCTAssertTrue(bridge.contains("recovery.needsRound"))
+    }
+
+    /// The app-level monitor must use the shared policy: a wake without a
+    /// network waits for the path, and a path that stayed satisfied probes.
+    func testTheMonitorUsesTheExternalEventPolicy() {
+        let monitor = read("ExternalRecoveryMonitor.swift")
+        XCTAssertTrue(monitor.contains("ExternalEventPolicy"))
+        XCTAssertTrue(monitor.contains("onPathChanged"))
+        let center = read(relative: "Sources/Loom/HostSessionCenter.swift")
+        XCTAssertTrue(center.contains("onPathChanged:"))
+        XCTAssertTrue(center.contains("pathChangedEvent()"))
+    }
+}
+
+// MARK: Round 6: H1/H2 wiring and diagnostics
+
+extension TunnelWiringTests {
+    private func body(_ source: String, from start: String, end: String) -> String? {
+        let lines = source.split(separator: "\n").map(String.init)
+        guard let first = lines.firstIndex(where: { $0.contains(start) }),
+              let last = lines[(first + 1)...].firstIndex(where: { $0 == end }) else { return nil }
+        return lines[first..<last].joined(separator: "\n")
+    }
+
+    /// H1: the probe failure must keep `upSince`, so a control that was healthy
+    /// for more than 30 s still resets the budget like a heartbeat timeout.
+    func testProbeFailureKeepsTheStableLinkEvidence() {
+        guard let probe = body(source, from: "private func probeNow(external: Bool)", end: "    }") else {
+            return XCTFail("cannot find probeNow")
+        }
+        XCTAssertTrue(probe.contains("externalArm.arm()"), "a wake while the control looks alive arms the event")
+        XCTAssertFalse(probe.contains("upSince = nil"), "H1: a probe timeout must not erase the 30 s stable evidence")
+    }
+
+    /// H1/H2: the claim happens in controlDown, before recordFailure.
+    func testAFailedProbeOrAttemptClaimsTheArmedEvent() {
+        guard let down = body(source, from: "private func controlDown(_ error: GatewayError,", end: "    }") else {
+            return XCTFail("cannot find controlDown")
+        }
+        let claim = down.range(of: "externalArm.claim(reconnectCycle)")?.lowerBound
+        let record = down.range(of: "reconnectCycle.recordFailure()")?.lowerBound
+        XCTAssertNotNil(claim, "the armed event must be claimed")
+        XCTAssertNotNil(record)
+        if let claim, let record { XCTAssertLessThan(claim, record, "claim before recordFailure") }
+    }
+
+    /// The hello and pong branches are Mac-only dispatch; their shared
+    /// semantics live in `ExternalEventArm.healthy()` and are behavior-tested
+    /// on Linux. These two checks make deleting either branch red.
+    func testHelloAndPongEachClearTheArm() {
+        guard let hello = body(source, from: "case .hello(let h):", end: "        case .ping(let id):"),
+              let pong = body(source, from: "case .pong(let id):", end: "        case .open(let stream, let channel):") else {
+            return XCTFail("cannot find the hello/pong cases")
+        }
+        XCTAssertTrue(hello.contains("externalArm.healthy()"), "hello must clear the arm")
+        XCTAssertTrue(pong.contains("externalArm.healthy()"), "pong must clear the arm")
+    }
+
+    /// The AppKit session must forward the cycle's owed callback, use the
+    /// LoomKit decisions and classify `.failed` before starting a round.
+    func testTheAppSessionUsesTheLoomKitDecisions() {
+        let host = read(relative: "Sources/Loom/HostSession.swift")
+        XCTAssertTrue(host.contains("core.onOwedExternalRound ="),
+                      "deleting this line would make the whole owed mechanism a no-op")
+        XCTAssertTrue(host.contains("retryable: RecoveryFailure.isRetryable(error)"),
+                      "only network/timeout failures may get an external round")
+        XCTAssertTrue(host.contains("core.claimsPendingRound(pendingExternalRound)"),
+                      "the pending event must be claimed by the failed pass")
+        XCTAssertTrue(host.contains("core.externalRoundDecision(hasTunnel:"),
+                      "the tunnel/in-flight decision lives in HostSessionCore")
+        guard let forward = body(host, from: "private func forwardExternalRound()", end: "    }"),
+              let claim = body(host, from: "private func claimPendingExternalRound()", end: "    }") else {
+            return XCTFail("cannot find the session recovery methods")
+        }
+        XCTAssertTrue(forward.contains("decision.recordPending"), "R2: remember the event while a pass is in flight")
+        XCTAssertTrue(forward.contains("case .forwardToTunnel"), "R2: still forward to a live tunnel")
+        XCTAssertTrue(claim.contains("connectTask = nil"), "the old pass must end before the new round starts")
+        guard let failure = body(host, from: "} catch is CancellationError {", end: "    }") else {
+            return XCTFail("cannot find the runRemote failure path")
+        }
+        XCTAssertTrue(failure.contains("claimPendingExternalRound()"),
+                      "the failed pass must claim the pending external event")
+    }
+
+    /// H4: at grace expiry the policy decides from the live path status; the
+    /// behavior is tested on Linux, the monitor only forwards the status.
+    func testTheWakeGraceForwardsTheLivePathToThePolicy() {
+        let monitor = read("ExternalRecoveryMonitor.swift")
+        XCTAssertTrue(monitor.contains("wakeGraceExpired"),
+                      "the expiry path must ask the policy with the live currentPath")
+        XCTAssertTrue(monitor.contains("currentPath.status == .satisfied"))
+        XCTAssertTrue(monitor.contains("didWake"), "the real-machine checklist needs a didWake line")
+    }
+
+    /// Diagnostics: every recovery decision the real-machine checklist reads
+    /// has a timestamped, cycle-labelled line and no per-second emission.
+    func testRecoveryDiagnosticsAreTimestampedAndLabelled() {
+        let cycle = read("ReconnectCycle.swift")
+        XCTAssertTrue(cycle.contains("Argo 恢复[%@]: 门限拒绝"))
+        XCTAssertTrue(cycle.contains("Argo 恢复[%@]: owed 兑现"))
+        XCTAssertTrue(cycle.contains("MonotonicClock.now()"))
+        XCTAssertTrue(cycle.contains("label: \"registration\"") == false, "the label is passed by the caller")
+        let monitor = read("ExternalRecoveryMonitor.swift")
+        XCTAssertTrue(monitor.contains("Argo 恢复: didWake"))
+        XCTAssertTrue(monitor.contains("Argo 恢复: path="))
+        XCTAssertTrue(monitor.contains("lastLoggedSatisfied"), "path updates must be deduplicated")
+        XCTAssertTrue(source.contains("Argo 恢复[%@]: armed 认领"))
+    }
+}

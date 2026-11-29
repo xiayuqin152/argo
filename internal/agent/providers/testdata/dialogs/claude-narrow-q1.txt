@@ -1,0 +1,28 @@
+
+ ▐▛███▛█   Claude Code v2.1.289
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   /tmp/probe-cwd
+
+▎ Auto mode is now Claude Code's default permission mode.
+▎ Auto mode lets Claude handle permission prompts
+▎ automatically. Claude checks each tool call for risky
+▎ actions and prompt injection before executing, runs the
+▎ ones it assesses as lower-risk, and blocks the rest.
+▎ https://code.claude.com/docs/en/permission-modes
+
+❯ please ask me a question
+────────────────────────────────────────────────────────────
+←  ☐ Module  ☐ Flag  ✔ Submit  →
+
+│ Which module should change first, given that the API layer
+│ and the page both read the same configuration file?
+
+❯ 1. api
+     the API layer
+  2. web
+     the page
+  3. Type something.
+────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · Tab/Arrow keys to navigate · Esc to cancel

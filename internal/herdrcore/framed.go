@@ -1,0 +1,1255 @@
+package herdrcore
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+// Binary multiplexed frame constants after `hello {"framed": true}`.
+// Wire header: [channel: uint32 LE][kind: uint8][length: uint32 LE] (9 bytes).
+const (
+	FrameHeaderSize = 9
+	MaxFrameSize    = 16 << 20 // 16 MiB maximum frame payload
+	maxInputChunk   = 64 << 10 // 64 KiB chunking for large terminal writes
+
+	FrameData           uint8 = 0
+	FrameCredit         uint8 = 1
+	FrameClose          uint8 = 2
+	FrameResize         uint8 = 3
+	FrameFocus          uint8 = 4
+	FrameFacts          uint8 = 5
+	FrameAutomaticInput uint8 = 6
+
+	reconnectMinBackoff = 25 * time.Millisecond
+	reconnectMaxBackoff = 250 * time.Millisecond
+	reconnectWindow     = 5 * time.Second
+)
+
+type rawFrame struct {
+	channel uint32
+	kind    uint8
+	payload []byte
+}
+
+type channelSink interface {
+	deliver(f rawFrame)
+	disconnect(err error)
+}
+
+type pendingRPC struct {
+	ch chan rpcEnvelope
+}
+
+type framedConn struct {
+	conn   net.Conn
+	br     *bufio.Reader
+	hello  HelloResult
+	seq    *atomic.Int64
+	closed atomic.Bool
+	done   chan struct{}
+
+	writeMu sync.Mutex
+
+	mu           sync.Mutex
+	pending      map[string]*pendingRPC
+	pendingOpens int
+	stashed      map[uint32][]rawFrame
+	channels     map[uint32]channelSink
+	closeErr     error
+
+	onDisconnect func(*framedConn, error)
+}
+
+func newFramedConn(conn net.Conn, br *bufio.Reader, hello HelloResult, seq *atomic.Int64, onDisconnect func(*framedConn, error)) *framedConn {
+	fc := &framedConn{
+		conn:         conn,
+		br:           br,
+		hello:        hello,
+		seq:          seq,
+		done:         make(chan struct{}),
+		pending:      map[string]*pendingRPC{},
+		stashed:      map[uint32][]rawFrame{},
+		channels:     map[uint32]channelSink{},
+		onDisconnect: onDisconnect,
+	}
+	go fc.readLoop()
+	return fc
+}
+
+func (fc *framedConn) writeFrame(channel uint32, kind uint8, payload []byte) error {
+	if len(payload) > MaxFrameSize {
+		return fmt.Errorf("herdr-core frame payload %d exceeds max %d", len(payload), MaxFrameSize)
+	}
+	if fc.closed.Load() {
+		return fc.errOrDisconnected()
+	}
+	var hdr [FrameHeaderSize]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], channel)
+	hdr[4] = kind
+	binary.LittleEndian.PutUint32(hdr[5:9], uint32(len(payload)))
+
+	fc.writeMu.Lock()
+	if fc.closed.Load() {
+		fc.writeMu.Unlock()
+		return fc.errOrDisconnected()
+	}
+	_, err := fc.conn.Write(hdr[:])
+	if err == nil && len(payload) > 0 {
+		_, err = fc.conn.Write(payload)
+	}
+	fc.writeMu.Unlock()
+	if err != nil {
+		fc.shutdown(wrapDisconnectErr(err))
+		return fc.errOrDisconnected()
+	}
+	return nil
+}
+
+func (fc *framedConn) errOrDisconnected() error {
+	fc.mu.Lock()
+	err := fc.closeErr
+	fc.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return ErrDisconnected
+}
+
+func (fc *framedConn) readLoop() {
+	for {
+		var hdr [FrameHeaderSize]byte
+		if _, err := io.ReadFull(fc.br, hdr[:]); err != nil {
+			fc.shutdown(wrapDisconnectErr(err))
+			return
+		}
+		channel := binary.LittleEndian.Uint32(hdr[0:4])
+		kind := hdr[4]
+		length := binary.LittleEndian.Uint32(hdr[5:9])
+		if length > MaxFrameSize {
+			fc.shutdown(fmt.Errorf("herdr-core frame of %d bytes exceeds %d", length, MaxFrameSize))
+			return
+		}
+		var payload []byte
+		if length > 0 {
+			payload = make([]byte, length)
+			if _, err := io.ReadFull(fc.br, payload); err != nil {
+				fc.shutdown(wrapDisconnectErr(err))
+				return
+			}
+		}
+		fc.dispatch(rawFrame{channel: channel, kind: kind, payload: payload})
+	}
+}
+
+func (fc *framedConn) dispatch(f rawFrame) {
+	if f.channel == 0 {
+		if f.kind != FrameData {
+			return
+		}
+		var env rpcEnvelope
+		if err := json.Unmarshal(f.payload, &env); err != nil {
+			return
+		}
+		if env.Method != "" {
+			return
+		}
+		rawID := string(bytes.TrimSpace(env.ID))
+		fc.mu.Lock()
+		waiter := fc.pending[rawID]
+		if waiter != nil {
+			delete(fc.pending, rawID)
+		}
+		fc.mu.Unlock()
+		if waiter != nil {
+			waiter.ch <- env
+		}
+		return
+	}
+
+	fc.mu.Lock()
+	sink := fc.channels[f.channel]
+	if sink == nil && fc.pendingOpens > 0 {
+		// CRITICAL wire rule (b): during terminal.attach / events.subscribe,
+		// the server may emit RESIZE/DATA frames on the newly allocated channel
+		// BEFORE the channel-0 JSON-RPC reply arrives. Stash them in exact order!
+		fc.stashed[f.channel] = append(fc.stashed[f.channel], f)
+		fc.mu.Unlock()
+		return
+	}
+	if sink != nil && f.kind == FrameClose {
+		delete(fc.channels, f.channel)
+	}
+	fc.mu.Unlock()
+
+	if sink != nil {
+		sink.deliver(f)
+	}
+}
+
+func (fc *framedConn) shutdown(err error) {
+	if !fc.closed.CompareAndSwap(false, true) {
+		return
+	}
+	if err == nil {
+		err = ErrDisconnected
+	}
+	_ = fc.conn.Close()
+
+	fc.mu.Lock()
+	fc.closeErr = err
+	sinks := make([]channelSink, 0, len(fc.channels))
+	for ch, s := range fc.channels {
+		sinks = append(sinks, s)
+		delete(fc.channels, ch)
+	}
+	clear(fc.stashed)
+	clear(fc.pending)
+	fc.mu.Unlock()
+
+	close(fc.done)
+	for _, s := range sinks {
+		s.disconnect(err)
+	}
+	if fc.onDisconnect != nil {
+		fc.onDisconnect(fc, err)
+	}
+}
+
+func (fc *framedConn) call(ctx context.Context, timeout time.Duration, method string, params, out any) error {
+	_, err := fc.callOpeningChannel(ctx, timeout, method, params, out, nil)
+	return err
+}
+
+// callOpeningChannel executes a channel-0 RPC while stashing early frames for
+// any newly created channel, then invokes install(out) under fc.mu with the
+// stashed frames for that channel before new frames can overtake them.
+func (fc *framedConn) callOpeningChannel(
+	ctx context.Context,
+	timeout time.Duration,
+	method string,
+	params any,
+	out any,
+	install func() (uint32, func(stashed []rawFrame) channelSink),
+) (channelSink, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("herdr-core %s: %w", method, err)
+	}
+	if timeout <= 0 {
+		timeout = defaultCallTimeout
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	id := fc.seq.Add(1)
+	idStr := strconv.FormatInt(id, 10)
+	req, err := marshalRequest(id, method, params)
+	if err != nil {
+		return nil, err
+	}
+
+	waiter := &pendingRPC{ch: make(chan rpcEnvelope, 1)}
+	fc.mu.Lock()
+	if fc.closed.Load() {
+		err := fc.closeErr
+		fc.mu.Unlock()
+		if err == nil {
+			err = ErrDisconnected
+		}
+		return nil, err
+	}
+	fc.pending[idStr] = waiter
+	if install != nil {
+		fc.pendingOpens++
+	}
+	fc.mu.Unlock()
+
+	cleanupPending := func() {
+		fc.mu.Lock()
+		delete(fc.pending, idStr)
+		if install != nil {
+			fc.pendingOpens--
+			if fc.pendingOpens == 0 {
+				clear(fc.stashed)
+			}
+		}
+		fc.mu.Unlock()
+	}
+
+	if err := fc.writeFrame(0, FrameData, req); err != nil {
+		cleanupPending()
+		return nil, err
+	}
+
+	select {
+	case env := <-waiter.ch:
+		if err := env.decode(out); err != nil {
+			if install != nil {
+				fc.mu.Lock()
+				fc.pendingOpens--
+				if fc.pendingOpens == 0 {
+					clear(fc.stashed)
+				}
+				fc.mu.Unlock()
+			}
+			return nil, err
+		}
+		if install == nil {
+			return nil, nil
+		}
+		chID, builder := install()
+		fc.mu.Lock()
+		early := fc.stashed[chID]
+		delete(fc.stashed, chID)
+		fc.pendingOpens--
+		if fc.pendingOpens == 0 {
+			clear(fc.stashed)
+		}
+		sink := builder(early)
+		// If early frames already ended with FrameClose, do not leave channel registered.
+		closedInEarly := false
+		for _, ef := range early {
+			if ef.kind == FrameClose {
+				closedInEarly = true
+				break
+			}
+		}
+		if !closedInEarly && !fc.closed.Load() {
+			fc.channels[chID] = sink
+		}
+		closedNow := fc.closed.Load()
+		closeErr := fc.closeErr
+		fc.mu.Unlock()
+		if closedNow && !closedInEarly {
+			sink.disconnect(closeErr)
+		}
+		return sink, nil
+
+	case <-fc.done:
+		cleanupPending()
+		return nil, fc.errOrDisconnected()
+
+	case <-cctx.Done():
+		cleanupPending()
+		return nil, fmt.Errorf("herdr-core %s: %w", method, cctx.Err())
+	}
+}
+
+func (fc *framedConn) unregisterChannel(ch uint32, expected channelSink) {
+	fc.mu.Lock()
+	if cur, ok := fc.channels[ch]; ok && cur == expected {
+		delete(fc.channels, ch)
+	}
+	fc.mu.Unlock()
+}
+
+func wrapDisconnectErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if isTransientDisconnect(err) {
+		return fmt.Errorf("%w: %v", ErrDisconnected, err)
+	}
+	return err
+}
+
+func isTransientDisconnect(err error) bool {
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED)
+}
+
+// FramedClient maintains a persistent multiplexed binary framed connection to
+// herdr-core and transparently reconnects with fast backoff (25ms..250ms up to 5s)
+// across planned hot restarts (`hc update` / `server.restart`).
+type FramedClient struct {
+	base         *Client
+	clientCtx    context.Context
+	clientCancel context.CancelFunc
+
+	mu            sync.Mutex
+	active        *framedConn
+	connecting    chan struct{}
+	connectErr    error
+	everConnected atomic.Bool
+	closed        atomic.Bool
+	reconnectGen  atomic.Uint64
+}
+
+// NewFramedClient creates a persistent multiplexed framed client using opts.
+func NewFramedClient(opts ClientOptions) (*FramedClient, error) {
+	base, err := NewClient(opts)
+	if err != nil {
+		return nil, err
+	}
+	cctx, ccancel := context.WithCancel(context.Background())
+	return &FramedClient{base: base, clientCtx: cctx, clientCancel: ccancel}, nil
+}
+
+// Connect establishes (or waits for) the underlying framed connection.
+func (fc *FramedClient) Connect(ctx context.Context) (*HelloResult, error) {
+	conn, err := fc.ensureConn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	h := conn.hello
+	return &h, nil
+}
+
+// ReconnectGeneration increments each time an established framed connection is established.
+func (fc *FramedClient) ReconnectGeneration() uint64 {
+	return fc.reconnectGen.Load()
+}
+
+// Close shuts down the framed client and closes any active connection.
+func (fc *FramedClient) Close() error {
+	fc.closed.Store(true)
+	if fc.clientCancel != nil {
+		fc.clientCancel()
+	}
+	fc.mu.Lock()
+	cur := fc.active
+	fc.active = nil
+	fc.mu.Unlock()
+	if cur != nil {
+		cur.shutdown(net.ErrClosed)
+	}
+	return nil
+}
+
+func (fc *FramedClient) onConnDisconnect(dead *framedConn, err error) {
+	fc.mu.Lock()
+	if fc.active == dead {
+		fc.active = nil
+	}
+	shouldBgReconnect := !fc.closed.Load() && fc.everConnected.Load() && errors.Is(err, ErrDisconnected)
+	fc.mu.Unlock()
+
+	if shouldBgReconnect {
+		// Kick off fast background reconnect immediately so callers re-attaching
+		// or re-subscribing find the connection ready or already mid-backoff.
+		go func() {
+			parent := fc.clientCtx
+			if parent == nil {
+				parent = context.Background()
+			}
+			rctx, cancel := context.WithTimeout(parent, reconnectWindow)
+			defer cancel()
+			_, _ = fc.ensureConn(rctx)
+		}()
+	}
+}
+
+func (fc *FramedClient) ensureConn(ctx context.Context) (*framedConn, error) {
+	for {
+		if fc.closed.Load() {
+			return nil, net.ErrClosed
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		fc.mu.Lock()
+		if fc.active != nil && !fc.active.closed.Load() {
+			conn := fc.active
+			fc.mu.Unlock()
+			return conn, nil
+		}
+		if fc.connecting != nil {
+			wait := fc.connecting
+			fc.mu.Unlock()
+			select {
+			case <-wait:
+				fc.mu.Lock()
+				conn := fc.active
+				cerr := fc.connectErr
+				fc.mu.Unlock()
+				if conn != nil && !conn.closed.Load() {
+					return conn, nil
+				}
+				if cerr != nil {
+					return nil, cerr
+				}
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		wait := make(chan struct{})
+		fc.connecting = wait
+		fc.connectErr = nil
+		wasConnected := fc.everConnected.Load()
+		fc.mu.Unlock()
+
+		conn, err := fc.dialFramedWithResilience(ctx, wasConnected)
+
+		fc.mu.Lock()
+		closedAfterDial := fc.closed.Load()
+		if closedAfterDial {
+			err = net.ErrClosed
+		} else if err == nil {
+			fc.active = conn
+			fc.everConnected.Store(true)
+			fc.reconnectGen.Add(1)
+		}
+		fc.connectErr = err
+		fc.connecting = nil
+		close(wait)
+		fc.mu.Unlock()
+
+		if closedAfterDial {
+			if conn != nil {
+				conn.shutdown(net.ErrClosed)
+			}
+			return nil, net.ErrClosed
+		}
+		if err != nil {
+			return nil, err
+		}
+		return conn, nil
+	}
+}
+
+func (fc *FramedClient) dialFramedWithResilience(ctx context.Context, wasConnected bool) (*framedConn, error) {
+	if !wasConnected {
+		rawConn, br, helloRes, err := fc.base.dialAndHandshake(ctx, true, fc.base.AutoStart)
+		if err == nil {
+			return newFramedConn(rawConn, br, *helloRes, &fc.base.seq, fc.onConnDisconnect), nil
+		}
+		if !fc.base.AutoStart || !errors.Is(err, ErrDisconnected) {
+			return nil, err
+		}
+		// Fall through to the bounded reconnect/auto-start loop when the daemon
+		// was mid-shutdown or mid-restart right as our initial dial connected.
+	}
+
+	// Hot-restart resilience (rule h): we were previously connected and the
+	// connection dropped (e.g. during hc update or server.restart). Poll with
+	// fast backoff 25ms..250ms up to 5s before giving up; never spawn a duplicate
+	// server while busy, and let the replacement core come up cleanly.
+	deadline := time.Now().Add(reconnectWindow)
+	backoff := reconnectMinBackoff
+	startedFallback := false
+	start := time.Now()
+	var lastErr error
+
+	for {
+		rawConn, br, helloRes, err := fc.base.dialAndHandshake(ctx, true, false)
+		if err == nil {
+			return newFramedConn(rawConn, br, *helloRes, &fc.base.seq, fc.onConnDisconnect), nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(err, ErrBusy) {
+			return nil, err
+		}
+		var rpcErr *Error
+		if errors.As(err, &rpcErr) && rpcErr.Kind != "unavailable" {
+			return nil, err
+		}
+		// If AutoStart is enabled and the socket stayed absent past the typical
+		// hot-restart handoff window, allow one serialized EnsureServer.
+		if fc.base.AutoStart && !startedFallback && errors.Is(err, ErrNoSocket) && time.Since(start) >= 400*time.Millisecond {
+			startedFallback = true
+			_ = fc.base.EnsureServer(ctx)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return nil, lastErr
+		}
+		sleep := backoff
+		if rem := time.Until(deadline); sleep > rem {
+			sleep = rem
+		}
+		timer := time.NewTimer(sleep)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > reconnectMaxBackoff {
+			backoff = reconnectMaxBackoff
+		}
+	}
+}
+
+func isIdempotentRPC(method string) bool {
+	switch method {
+	case "hello", "server.status", "terminal.list", "terminal.get", "terminal.read", "doc.get":
+		return true
+	default:
+		return false
+	}
+}
+
+// Call executes one JSON-RPC 2.0 request over channel 0 of the framed connection.
+func (fc *FramedClient) Call(ctx context.Context, timeout time.Duration, method string, params, out any) error {
+	conn, err := fc.ensureConn(ctx)
+	if err != nil {
+		return err
+	}
+	err = conn.call(ctx, timeout, method, params, out)
+	if err != nil && errors.Is(err, ErrDisconnected) && isIdempotentRPC(method) && ctx.Err() == nil {
+		conn2, rerr := fc.ensureConn(ctx)
+		if rerr != nil {
+			return rerr
+		}
+		return conn2.call(ctx, timeout, method, params, out)
+	}
+	return err
+}
+
+// ServerStatus calls server.status on channel 0.
+func (fc *FramedClient) ServerStatus(ctx context.Context) (*StatusResult, error) {
+	var out StatusResult
+	if err := fc.Call(ctx, defaultCallTimeout, "server.status", struct{}{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ServerRestart calls server.restart on channel 0.
+func (fc *FramedClient) ServerRestart(ctx context.Context, environment map[string]string) (*StopResult, error) {
+	var params any = struct{}{}
+	if len(environment) > 0 {
+		params = map[string]any{"environment": environment}
+	}
+	var out StopResult
+	if err := fc.Call(ctx, defaultCallTimeout, "server.restart", params, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// HotRestart delegates to the underlying Client's zero-drop HotRestart; the
+// FramedClient will automatically reconnect on its next operation (or in background).
+func (fc *FramedClient) HotRestart(ctx context.Context, newBin string) (bool, error) {
+	return fc.base.HotRestart(ctx, newBin)
+}
+
+// ServerStop calls server.stop on channel 0.
+func (fc *FramedClient) ServerStop(ctx context.Context) (*StopResult, error) {
+	var out StopResult
+	if err := fc.Call(ctx, defaultCallTimeout, "server.stop", struct{}{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TerminalRun calls terminal.run on channel 0.
+func (fc *FramedClient) TerminalRun(ctx context.Context, params RunParams) (*Terminal, error) {
+	timeout := defaultRunTimeout
+	if params.Wait && params.Timeout != nil && *params.Timeout > 0 {
+		timeout = time.Duration(*params.Timeout*float64(time.Second)) + 10*time.Second
+	}
+	var out Terminal
+	if err := fc.Call(ctx, timeout, "terminal.run", params, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TerminalList calls terminal.list on channel 0.
+func (fc *FramedClient) TerminalList(ctx context.Context, params ListParams) (*ListResult, error) {
+	var out ListResult
+	if err := fc.Call(ctx, defaultListTimeout, "terminal.list", params, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TerminalGet calls terminal.get on channel 0.
+func (fc *FramedClient) TerminalGet(ctx context.Context, terminal string) (*Terminal, error) {
+	var out Terminal
+	if err := fc.Call(ctx, defaultCallTimeout, "terminal.get", map[string]any{"terminal": terminal}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TerminalRead calls terminal.read on channel 0.
+func (fc *FramedClient) TerminalRead(ctx context.Context, terminal string, lines int) (*ReadResult, error) {
+	if lines < 0 {
+		lines = 0
+	}
+	var out ReadResult
+	if err := fc.Call(ctx, defaultCallTimeout, "terminal.read", map[string]any{"terminal": terminal, "lines": lines}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TerminalLabel calls terminal.label on channel 0.
+func (fc *FramedClient) TerminalLabel(ctx context.Context, terminal string, labels map[string]string) (*Terminal, error) {
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	var out Terminal
+	if err := fc.Call(ctx, defaultCallTimeout, "terminal.label", map[string]any{"terminal": terminal, "labels": labels}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TerminalKill calls terminal.kill on channel 0.
+func (fc *FramedClient) TerminalKill(ctx context.Context, terminal string) (*Terminal, error) {
+	var out Terminal
+	if err := fc.Call(ctx, defaultKillTimeout, "terminal.kill", map[string]any{"terminal": terminal}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TerminalRm calls terminal.rm on channel 0.
+func (fc *FramedClient) TerminalRm(ctx context.Context, terminal string) (*RemoveResult, error) {
+	var out RemoveResult
+	if err := fc.Call(ctx, defaultCallTimeout, "terminal.rm", map[string]any{"terminal": terminal}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// DocGet calls doc.get on channel 0.
+func (fc *FramedClient) DocGet(ctx context.Context, name string) (*DocGetResult, error) {
+	var out DocGetResult
+	if err := fc.Call(ctx, defaultListTimeout, "doc.get", map[string]any{"name": name}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// DocSet calls doc.set on channel 0.
+func (fc *FramedClient) DocSet(ctx context.Context, name string, value any, version uint64) (*DocSetResult, error) {
+	var out DocSetResult
+	if err := fc.Call(ctx, defaultCallTimeout, "doc.set", map[string]any{"name": name, "value": value, "version": version}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// AttachEvent represents one server-to-client frame on an attached terminal channel.
+type AttachEvent struct {
+	Kind  uint8
+	Data  []byte          // Kind == FrameData
+	Cols  uint16          // Kind == FrameResize
+	Rows  uint16          // Kind == FrameResize
+	Facts json.RawMessage // Kind == FrameFacts
+	Close *CloseInfo      // Kind == FrameClose
+}
+
+// Attachment is an active multiplexed terminal.attach channel.
+type Attachment struct {
+	Result AttachResult
+
+	conn         *framedConn
+	manualCredit bool
+
+	mu         sync.Mutex
+	queue      []AttachEvent
+	readBuf    []byte
+	notify     chan struct{}
+	closed     bool
+	serverDone bool
+	discErr    error
+}
+
+// Attach opens a multiplexed terminal stream via terminal.attach, replaying any
+// early RESIZE/DATA frames sent before the channel-0 AttachResult arrived.
+func (fc *FramedClient) Attach(ctx context.Context, params AttachParams) (*Attachment, error) {
+	for attempt := range 2 {
+		conn, err := fc.ensureConn(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var res AttachResult
+		sink, err := conn.callOpeningChannel(ctx, defaultCallTimeout, "terminal.attach", params, &res, func() (uint32, func(stashed []rawFrame) channelSink) {
+			return res.Channel, func(stashed []rawFrame) channelSink {
+				att := &Attachment{
+					Result:       res,
+					conn:         conn,
+					manualCredit: params.ManualCredit,
+					notify:       make(chan struct{}, 1),
+				}
+				for _, f := range stashed {
+					att.deliver(f)
+				}
+				return att
+			}
+		})
+		if err != nil {
+			if attempt == 0 && errors.Is(err, ErrDisconnected) && ctx.Err() == nil {
+				continue
+			}
+			return nil, err
+		}
+		return sink.(*Attachment), nil
+	}
+	return nil, ErrDisconnected
+}
+
+func (a *Attachment) deliver(f rawFrame) {
+	ev, ok := decodeAttachFrame(f)
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	if a.closed || a.serverDone {
+		a.mu.Unlock()
+		return
+	}
+	a.queue = append(a.queue, ev)
+	if ev.Kind == FrameClose {
+		a.serverDone = true
+	}
+	a.signalLocked()
+	a.mu.Unlock()
+}
+
+func decodeAttachFrame(f rawFrame) (AttachEvent, bool) {
+	switch f.kind {
+	case FrameData:
+		return AttachEvent{Kind: FrameData, Data: f.payload}, true
+	case FrameResize:
+		if len(f.payload) < 4 {
+			return AttachEvent{}, false
+		}
+		return AttachEvent{
+			Kind: FrameResize,
+			Cols: binary.LittleEndian.Uint16(f.payload[0:2]),
+			Rows: binary.LittleEndian.Uint16(f.payload[2:4]),
+		}, true
+	case FrameFacts:
+		return AttachEvent{Kind: FrameFacts, Facts: json.RawMessage(f.payload)}, true
+	case FrameClose:
+		var info CloseInfo
+		if len(f.payload) > 0 {
+			_ = json.Unmarshal(f.payload, &info)
+		}
+		return AttachEvent{Kind: FrameClose, Close: &info}, true
+	default:
+		return AttachEvent{}, false
+	}
+}
+
+func (a *Attachment) disconnect(err error) {
+	a.mu.Lock()
+	if !a.closed && !a.serverDone && a.discErr == nil {
+		if err == nil {
+			err = ErrDisconnected
+		}
+		a.discErr = err
+		a.signalLocked()
+	}
+	a.mu.Unlock()
+}
+
+func (a *Attachment) signalLocked() {
+	select {
+	case a.notify <- struct{}{}:
+	default:
+	}
+}
+
+// Next returns the next AttachEvent in exact wire order. Unless ManualCredit was
+// set on AttachParams, Next automatically sends a CREDIT(kind=1, uint32 LE) frame
+// for consumed FrameData bytes. After a FrameClose event is returned, subsequent
+// calls return io.EOF; if the framed connection drops mid-stream, Next returns
+// ErrDisconnected once queued frames are drained.
+func (a *Attachment) Next(ctx context.Context) (AttachEvent, error) {
+	for {
+		a.mu.Lock()
+		if len(a.queue) > 0 {
+			ev := a.queue[0]
+			a.queue[0] = AttachEvent{}
+			a.queue = a.queue[1:]
+			if len(a.queue) > 0 || a.serverDone || a.discErr != nil || a.closed {
+				a.signalLocked()
+			}
+			a.mu.Unlock()
+			if ev.Kind == FrameData && len(ev.Data) > 0 && !a.manualCredit {
+				_ = a.Credit(uint32(len(ev.Data)))
+			}
+			return ev, nil
+		}
+		if a.closed || a.serverDone {
+			a.mu.Unlock()
+			return AttachEvent{}, io.EOF
+		}
+		if a.discErr != nil {
+			err := a.discErr
+			a.mu.Unlock()
+			return AttachEvent{}, err
+		}
+		a.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return AttachEvent{}, ctx.Err()
+		case <-a.notify:
+		}
+	}
+}
+
+// Read implements io.Reader over DATA(kind=0) bytes, sending CREDIT(kind=1)
+// strictly as bytes are copied into p. Control frames (RESIZE/FACTS) are skipped,
+// and server FrameClose terminates Read with io.EOF.
+func (a *Attachment) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for {
+		a.mu.Lock()
+		if len(a.readBuf) > 0 {
+			n := copy(p, a.readBuf)
+			a.readBuf = a.readBuf[n:]
+			a.mu.Unlock()
+			if n > 0 && !a.manualCredit {
+				_ = a.Credit(uint32(n))
+			}
+			return n, nil
+		}
+		a.mu.Unlock()
+
+		ev, err := a.NextWithManualCredit(context.Background())
+		if err != nil {
+			return 0, err
+		}
+		switch ev.Kind {
+		case FrameData:
+			if len(ev.Data) == 0 {
+				continue
+			}
+			n := copy(p, ev.Data)
+			if n < len(ev.Data) {
+				a.mu.Lock()
+				a.readBuf = append(a.readBuf[:0], ev.Data[n:]...)
+				a.mu.Unlock()
+			}
+			if n > 0 && !a.manualCredit {
+				_ = a.Credit(uint32(n))
+			}
+			return n, nil
+		case FrameClose:
+			return 0, io.EOF
+		}
+	}
+}
+
+// TryNextDataWithManualCredit pops the next queued event ONLY if it is a
+// FrameData already buffered in memory (never blocking and never overtaking
+// RESIZE/FACTS/CLOSE boundaries).
+func (a *Attachment) TryNextDataWithManualCredit() ([]byte, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.queue) == 0 || a.queue[0].Kind != FrameData {
+		return nil, false
+	}
+	ev := a.queue[0]
+	a.queue[0] = AttachEvent{}
+	a.queue = a.queue[1:]
+	if len(a.queue) > 0 || a.serverDone || a.discErr != nil || a.closed {
+		a.signalLocked()
+	}
+	return ev.Data, true
+}
+
+// NextWithManualCredit pops the next AttachEvent without sending automatic credit.
+func (a *Attachment) NextWithManualCredit(ctx context.Context) (AttachEvent, error) {
+	for {
+		a.mu.Lock()
+		if len(a.queue) > 0 {
+			ev := a.queue[0]
+			a.queue[0] = AttachEvent{}
+			a.queue = a.queue[1:]
+			if len(a.queue) > 0 || a.serverDone || a.discErr != nil || a.closed {
+				a.signalLocked()
+			}
+			a.mu.Unlock()
+			return ev, nil
+		}
+		if a.closed || a.serverDone {
+			a.mu.Unlock()
+			return AttachEvent{}, io.EOF
+		}
+		if a.discErr != nil {
+			err := a.discErr
+			a.mu.Unlock()
+			return AttachEvent{}, err
+		}
+		a.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return AttachEvent{}, ctx.Err()
+		case <-a.notify:
+		}
+	}
+}
+
+// Credit sends a CREDIT(kind=1, uint32 LE) flow-control frame for n consumed bytes.
+func (a *Attachment) Credit(n uint32) error {
+	if n == 0 {
+		return nil
+	}
+	var buf [4]byte
+	binary.LittleEndian.PutUint32(buf[:], n)
+	return a.conn.writeFrame(a.Result.Channel, FrameCredit, buf[:])
+}
+
+// WriteInput writes terminal input bytes:
+//   - user == true (human keystrokes/paste): sends DATA(kind=0).
+//   - user == false (programmatic/DA/DSR/agent input): sends AUTOMATIC_INPUT(kind=6)
+//     when AttachResult.AutomaticInput is true so herdr-core's 60s human draft_wait
+//     is never triggered; falls back to DATA(kind=0) otherwise.
+func (a *Attachment) WriteInput(data []byte, user bool) error {
+	if len(data) == 0 {
+		return nil
+	}
+	kind := FrameData
+	if !user && a.Result.AutomaticInput {
+		kind = FrameAutomaticInput
+	}
+	for len(data) > 0 {
+		chunk := data
+		if len(chunk) > maxInputChunk {
+			chunk = data[:maxInputChunk]
+		}
+		if err := a.conn.writeFrame(a.Result.Channel, kind, chunk); err != nil {
+			return err
+		}
+		data = data[len(chunk):]
+	}
+	return nil
+}
+
+// Resize sends a RESIZE(kind=3, cols uint16 LE, rows uint16 LE) frame.
+func (a *Attachment) Resize(cols, rows uint16) error {
+	var buf [4]byte
+	binary.LittleEndian.PutUint16(buf[0:2], cols)
+	binary.LittleEndian.PutUint16(buf[2:4], rows)
+	return a.conn.writeFrame(a.Result.Channel, FrameResize, buf[:])
+}
+
+// Focus sends a FOCUS(kind=4, 1 byte) frame.
+func (a *Attachment) Focus(focused bool) error {
+	var b byte
+	if focused {
+		b = 1
+	}
+	return a.conn.writeFrame(a.Result.Channel, FrameFocus, []byte{b})
+}
+
+// Close detaches this channel by sending CLOSE(kind=2) once.
+func (a *Attachment) Close() error {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil
+	}
+	a.closed = true
+	alreadyServerDone := a.serverDone
+	a.signalLocked()
+	a.mu.Unlock()
+
+	a.conn.unregisterChannel(a.Result.Channel, a)
+	if alreadyServerDone || a.conn.closed.Load() {
+		return nil
+	}
+	return a.conn.writeFrame(a.Result.Channel, FrameClose, nil)
+}
+
+// Subscription is a multiplexed events.subscribe stream over a FramedClient.
+type Subscription struct {
+	Result SubscribeResult
+
+	conn *framedConn
+	chID uint32
+
+	mu            sync.Mutex
+	buf           bytes.Buffer
+	events        []Event
+	pendingCredit uint32
+	notify        chan struct{}
+	closed        bool
+	serverDone    bool
+	discErr       error
+}
+
+// Subscribe opens a multiplexed events.subscribe channel on the FramedClient.
+func (fc *FramedClient) Subscribe(ctx context.Context, params SubscribeParams) (*Subscription, error) {
+	for attempt := range 2 {
+		conn, err := fc.ensureConn(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var res SubscribeResult
+		sink, err := conn.callOpeningChannel(ctx, defaultCallTimeout, "events.subscribe", params, &res, func() (uint32, func(stashed []rawFrame) channelSink) {
+			var chID uint32
+			if res.Channel != nil {
+				chID = *res.Channel
+			}
+			return chID, func(stashed []rawFrame) channelSink {
+				sub := &Subscription{
+					Result: res,
+					conn:   conn,
+					chID:   chID,
+					notify: make(chan struct{}, 1),
+				}
+				for _, f := range stashed {
+					sub.deliver(f)
+				}
+				return sub
+			}
+		})
+		if err != nil {
+			if attempt == 0 && errors.Is(err, ErrDisconnected) && ctx.Err() == nil {
+				continue
+			}
+			return nil, err
+		}
+		return sink.(*Subscription), nil
+	}
+	return nil, ErrDisconnected
+}
+
+func (s *Subscription) deliver(f rawFrame) {
+	s.mu.Lock()
+	if s.closed || s.serverDone {
+		s.mu.Unlock()
+		return
+	}
+	switch f.kind {
+	case FrameData:
+		s.pendingCredit += uint32(len(f.payload))
+		_, _ = s.buf.Write(f.payload)
+		for {
+			data := s.buf.Bytes()
+			nl := bytes.IndexByte(data, '\n')
+			if nl < 0 {
+				break
+			}
+			line := bytes.TrimRight(data[:nl], "\r")
+			if len(line) > 0 {
+				var env rpcEnvelope
+				if json.Unmarshal(line, &env) == nil {
+					if ev, ok := decodeNotificationEvent(env); ok {
+						s.events = append(s.events, ev)
+					}
+				}
+			}
+			s.buf.Next(nl + 1)
+		}
+	case FrameClose:
+		s.serverDone = true
+	}
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+	s.mu.Unlock()
+}
+
+func (s *Subscription) flushCredit(n uint32) {
+	if n == 0 || s.chID == 0 || s.conn.closed.Load() {
+		return
+	}
+	var buf [4]byte
+	binary.LittleEndian.PutUint32(buf[:], n)
+	_ = s.conn.writeFrame(s.chID, FrameCredit, buf[:])
+}
+
+func (s *Subscription) disconnect(err error) {
+	s.mu.Lock()
+	if !s.closed && !s.serverDone && s.discErr == nil {
+		if err == nil {
+			err = ErrDisconnected
+		}
+		s.discErr = err
+		select {
+		case s.notify <- struct{}{}:
+		default:
+		}
+	}
+	s.mu.Unlock()
+}
+
+// Next returns the next Event on the subscription, io.EOF on server CLOSE, or
+// ErrDisconnected if the framed connection dropped (e.g. during a hot restart).
+func (s *Subscription) Next(ctx context.Context) (Event, error) {
+	for {
+		s.mu.Lock()
+		credit := s.pendingCredit
+		s.pendingCredit = 0
+		if len(s.events) > 0 {
+			ev := s.events[0]
+			s.events[0] = Event{}
+			s.events = s.events[1:]
+			if len(s.events) > 0 || s.serverDone || s.discErr != nil || s.closed {
+				select {
+				case s.notify <- struct{}{}:
+				default:
+				}
+			}
+			s.mu.Unlock()
+			s.flushCredit(credit)
+			return ev, nil
+		}
+		if s.closed || s.serverDone {
+			s.mu.Unlock()
+			return Event{}, io.EOF
+		}
+		if s.discErr != nil {
+			err := s.discErr
+			s.mu.Unlock()
+			return Event{}, err
+		}
+		s.mu.Unlock()
+		s.flushCredit(credit)
+
+		select {
+		case <-ctx.Done():
+			return Event{}, ctx.Err()
+		case <-s.notify:
+		}
+	}
+}
+
+// Close closes the subscription channel on the framed connection.
+func (s *Subscription) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	alreadyDone := s.serverDone
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+	s.mu.Unlock()
+
+	s.conn.unregisterChannel(s.chID, s)
+	if alreadyDone || s.conn.closed.Load() || s.chID == 0 {
+		return nil
+	}
+	return s.conn.writeFrame(s.chID, FrameClose, nil)
+}

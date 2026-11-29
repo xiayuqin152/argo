@@ -1,0 +1,864 @@
+package ptyd
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"loom/internal/apierr"
+	"loom/internal/hostenv"
+)
+
+// Client talks to the daemon. Calls dial independently unless an API Server
+// owns an observation session for list/get/screen. Mutations and streams
+// always make their own connection and hello.
+type Client struct {
+	Socket string
+	Spawn  func() error
+	// OnRemoved runs after Kill has removed a terminal. The API server uses
+	// this single lifecycle hook to reap per-terminal state for every caller.
+	OnRemoved func(id string)
+
+	spawnMu sync.Mutex
+	// gate: Create holds it shared, RestartIfIdle exclusively, so no
+	// terminal is created while an idle daemon is being replaced.
+	gate          sync.RWMutex
+	observationMu sync.Mutex
+	observation   *observation
+}
+
+// ErrUnavailable means no daemon answers on the socket.
+var ErrUnavailable = errors.New("终端守护进程 ptyd 未运行")
+
+// ErrNoAnswer means a connected daemon stopped answering mid-request (EOF, a
+// read or write timeout, a closed connection). It is kept apart from
+// ErrUnavailable: the daemon may still own terminals, so callers that treat
+// "not running" as "no terminals" must not take this for it.
+var ErrNoAnswer = errors.New("终端服务没响应")
+
+func noAnswer(err error) error { return fmt.Errorf("%w：%w", ErrNoAnswer, err) }
+
+// busyError: a daemon accepted the connection but did not answer in time.
+// It is alive (busy, stopped, swapping), not gone: never start another one
+// for it (Orca killed every agent by taking "no answer" for "dead").
+type busyError struct{ err error }
+
+func (e *busyError) Error() string { return "ptyd 没有响应：" + e.err.Error() }
+func (e *busyError) Unwrap() error { return e.err }
+
+// dialWithin bounds both the connect and the daemon's hello.
+func (c *Client) dialWithin(dial, hello time.Duration) (net.Conn, Response, error) {
+	return c.dialWithinContext(context.Background(), dial, hello)
+}
+
+func (c *Client) dialWithinContext(ctx context.Context, dial, hello time.Duration) (net.Conn, Response, error) {
+	conn, err := (&net.Dialer{Timeout: dial}).DialContext(ctx, "unix", c.Socket)
+	if err != nil {
+		return nil, Response{}, err
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	conn.SetDeadline(time.Now().Add(hello))
+	if err := WriteJSON(conn, Request{Op: "hello", Version: Version}); err != nil {
+		conn.Close()
+		return nil, Response{}, &busyError{err}
+	}
+	var reply Response
+	if err := readJSON(conn, &reply); err != nil {
+		conn.Close()
+		return nil, Response{}, &busyError{err}
+	}
+	if !reply.OK {
+		conn.Close()
+		return nil, reply, fmt.Errorf("ptyd: %s", reply.Error)
+	}
+	if err := ctx.Err(); err != nil {
+		conn.Close()
+		return nil, Response{}, err
+	}
+	conn.SetDeadline(time.Time{})
+	return conn, reply, nil
+}
+
+func (c *Client) dial() (net.Conn, error) {
+	conn, _, err := c.dialDaemon()
+	return conn, err
+}
+
+// dialDaemon retains the identity from the same connection's handshake.
+func (c *Client) dialDaemon() (net.Conn, Response, error) {
+	return c.dialDaemonContext(context.Background())
+}
+
+func (c *Client) dialDaemonContext(ctx context.Context) (net.Conn, Response, error) {
+	dial := func() (net.Conn, Response, error) { return c.dialWithinContext(ctx, 2*time.Second, 5*time.Second) }
+	conn, hello, err := dial()
+	if err != nil && ctx.Err() != nil {
+		return nil, Response{}, ctx.Err()
+	}
+	var busy *busyError
+	if err == nil || c.Spawn == nil || errors.As(err, &busy) {
+		if err != nil {
+			return nil, Response{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+		return conn, hello, nil
+	}
+	c.spawnMu.Lock()
+	defer c.spawnMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, Response{}, err
+	}
+	if conn, hello, err := dial(); err == nil {
+		return conn, hello, nil // another call started it meanwhile
+	} else if errors.As(err, &busy) {
+		return nil, Response{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	if err := c.Spawn(); err != nil {
+		return nil, Response{}, fmt.Errorf("启动 ptyd 失败：%w", err)
+	}
+	var last error
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if err := ctx.Err(); err != nil {
+			return nil, Response{}, err
+		}
+		conn, hello, err := dial()
+		if err == nil {
+			return conn, hello, nil
+		}
+		last = err
+	}
+	return nil, Response{}, fmt.Errorf("%w: %v", ErrUnavailable, last)
+}
+
+// Ping connects without spawning and returns the daemon's pid.
+func (c *Client) Ping() (int, error) {
+	return c.PingWithin(2*time.Second, 5*time.Second)
+}
+
+// PingWithin is Ping with its own limits for the connect and for the hello. A
+// daemon that accepted the connection and does not answer (stopped, swapping,
+// swamped) is reported after `hello`, not after the default five seconds:
+// callers that sit in a request path (GET /api/health) cannot wait that long.
+func (c *Client) PingWithin(dial, hello time.Duration) (int, error) {
+	conn, reply, err := c.dialWithin(dial, hello)
+	if err != nil {
+		return 0, err
+	}
+	conn.Close()
+	return reply.PID, nil
+}
+
+// Ensure makes sure a daemon runs, starting one when needed.
+func (c *Client) Ensure() error {
+	conn, err := c.dial()
+	if err != nil {
+		return err
+	}
+	return conn.Close()
+}
+
+func (c *Client) call(req Request) (Response, error) {
+	return c.callContext(context.Background(), req)
+}
+
+// callContext is call bound to ctx: when ctx ends the connection is closed
+// and the call returns ctx's error.
+func (c *Client) callContext(ctx context.Context, req Request) (Response, error) {
+	if err := ctx.Err(); err != nil {
+		return Response{}, err
+	}
+	conn, hello, err := c.dialDaemonContext(ctx)
+	if err != nil {
+		return Response{}, err
+	}
+	defer conn.Close()
+	return exchange(ctx, conn, hello.PID, req)
+}
+
+// exchange is one complete request/response, never a replay of a mutation.
+func exchange(ctx context.Context, conn net.Conn, pid int, req Request) (Response, error) {
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	deadline := time.Now().Add(15 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	conn.SetDeadline(deadline)
+	defer conn.SetDeadline(time.Time{})
+	if err := WriteJSON(conn, req); err != nil {
+		if ctx.Err() != nil {
+			return Response{}, ctx.Err()
+		}
+		return Response{}, noAnswer(err)
+	}
+	var resp Response
+	if err := readJSON(conn, &resp); err != nil {
+		if ctx.Err() != nil {
+			return Response{}, ctx.Err()
+		}
+		return Response{}, noAnswer(err)
+	}
+	if !resp.OK {
+		if resp.Error == ErrUnavailable.Error() {
+			return resp, ErrUnavailable
+		}
+		return resp, &RemoteError{Msg: resp.Error}
+	}
+	resp.PID = pid
+	return resp, nil
+}
+
+// observation owns one actual hello-authorized socket, not an authority for
+// future connections. ioGate serializes whole frames; mu lets Close interrupt
+// an in-flight read/dial without waiting for that IO lock.
+type observation struct {
+	ioGate    chan struct{}
+	mu        sync.Mutex
+	ctx       context.Context
+	cancel    context.CancelFunc
+	closed    bool
+	epoch     uint64
+	conn      net.Conn
+	pid       int
+	socket    string
+	docEvents bool
+}
+
+// Observe eagerly opens the API Server's sole read-only session. The owner
+// must call the returned close function. Closing it leaves this shared
+// Client's independent calls usable (notably the test daemon's cleanup).
+func (c *Client) Observe() (func(), error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	o := &observation{ctx: ctx, cancel: cancel, ioGate: make(chan struct{}, 1)}
+	c.observationMu.Lock()
+	if c.observation != nil {
+		c.observationMu.Unlock()
+		cancel()
+		return nil, errors.New("ptyd observation already has an owner")
+	}
+	c.observation = o
+	c.observationMu.Unlock()
+	close := func() {
+		o.mu.Lock()
+		o.closed = true
+		o.dropLocked()
+		o.mu.Unlock()
+		cancel()
+		c.observationMu.Lock()
+		if c.observation == o {
+			c.observation = nil
+		}
+		c.observationMu.Unlock()
+	}
+	o.ioGate <- struct{}{}
+	_, _, err := o.connect(ctx, c)
+	<-o.ioGate
+	if err != nil {
+		close()
+		return nil, err
+	}
+	return close, nil
+}
+
+// dropLocked ends this connection generation. A dial already in flight may
+// not install a connection from before a restart/close invalidation.
+func (o *observation) dropLocked() {
+	o.epoch++
+	if o.conn != nil {
+		o.conn.Close()
+	}
+	o.conn, o.pid = nil, 0
+}
+
+// connect is called with ioGate held; every replacement performs a real hello.
+func (o *observation) connect(ctx context.Context, c *Client) (net.Conn, int, error) {
+	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
+		return nil, 0, context.Canceled
+	}
+	if o.conn != nil && o.socket != c.Socket {
+		o.dropLocked()
+	}
+	if o.conn != nil {
+		conn, pid := o.conn, o.pid
+		o.mu.Unlock()
+		return conn, pid, nil
+	}
+	epoch, socket := o.epoch, c.Socket
+	o.mu.Unlock()
+	dialCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(o.ctx, cancel)
+	defer stop()
+	defer cancel()
+	conn, hello, err := c.dialDaemonContext(dialCtx)
+	if err != nil {
+		return nil, 0, err
+	}
+	if hello.Version != Version || hello.PID <= 0 {
+		conn.Close()
+		return nil, 0, noAnswer(errors.New("ptyd returned an invalid hello"))
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed || o.epoch != epoch || c.Socket != socket {
+		conn.Close()
+		return nil, 0, noAnswer(errors.New("ptyd observation was closed or invalidated"))
+	}
+	o.conn, o.pid, o.socket, o.docEvents = conn, hello.PID, socket, hello.DocEvents
+	return conn, hello.PID, nil
+}
+
+// SupportsDocEvents reports whether the observed ptyd advertised daemon-wide
+// event streaming (e.g. herdr-app title sync) in its hello handshake.
+func (c *Client) SupportsDocEvents() bool {
+	if c == nil {
+		return false
+	}
+	o := c.observationSession()
+	if o == nil {
+		return false
+	}
+	o.mu.Lock()
+	ok := o.docEvents
+	o.mu.Unlock()
+	return ok
+}
+
+func (c *Client) observationSession() *observation {
+	c.observationMu.Lock()
+	defer c.observationMu.Unlock()
+	return c.observation
+}
+
+func (c *Client) invalidateObservation() {
+	if o := c.observationSession(); o != nil {
+		o.mu.Lock()
+		o.dropLocked()
+		o.mu.Unlock()
+	}
+}
+
+func (c *Client) observe(req Request) (Response, error) {
+	return c.observeContext(context.Background(), req)
+}
+
+func (c *Client) observeContext(ctx context.Context, req Request) (Response, error) {
+	if o := c.observationSession(); o != nil {
+		return o.call(ctx, c, req)
+	}
+	return c.callContext(ctx, req)
+}
+
+func (o *observation) call(ctx context.Context, c *Client, req Request) (Response, error) {
+	select {
+	case o.ioGate <- struct{}{}:
+	case <-ctx.Done():
+		return Response{}, ctx.Err()
+	case <-o.ctx.Done():
+		return Response{}, o.ctx.Err()
+	}
+	defer func() { <-o.ioGate }()
+	if err := ctx.Err(); err != nil {
+		return Response{}, err
+	}
+	conn, pid, err := o.connect(ctx, c)
+	if err != nil {
+		return Response{}, err
+	}
+	resp, err := exchange(ctx, conn, pid, req)
+	o.mu.Lock()
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	} else if o.closed || o.conn != conn {
+		err = noAnswer(errors.New("ptyd observation was closed or invalidated"))
+	}
+	o.mu.Unlock()
+	if err == nil && (req.Op == "get" && (resp.Terminal == nil || resp.Terminal.ID != req.ID) || req.Op == "screen" && resp.Screen == nil) {
+		err = noAnswer(errors.New("ptyd returned an invalid observation"))
+	}
+	var remote *RemoteError
+	if err != nil && (!errors.As(err, &remote) || remote.Msg == "") {
+		o.mu.Lock()
+		o.dropLocked()
+		o.mu.Unlock()
+	}
+	// Never return old data or replay after uncertain IO. The next read will
+	// establish a new connection, with the original admission checks.
+	if err != nil {
+		return Response{}, err
+	}
+	return resp, nil
+}
+
+// RemoteError is an error the daemon reported. The wire carries only the
+// text (the protocol stays as it is: a running ptyd is never restarted for
+// a loomd upgrade), so the summary and code are derived here, in loomd, from
+// the daemon's fixed messages.
+type RemoteError struct{ Msg string }
+
+func (e *RemoteError) Error() string { return e.Msg }
+
+// The daemon's create failures (server.go create, os/exec and pty.Start).
+var (
+	remoteCWD        = regexp.MustCompile(`^cwd (.+) is not a directory$`)
+	remoteNotFound   = regexp.MustCompile(`^exec: "(.+)": executable file not found in \$PATH$`)
+	remoteForkExec   = regexp.MustCompile(`^fork/exec (.+): (permission denied|no such file or directory)$`)
+	remoteChdir      = regexp.MustCompile(`^chdir (.+): (?:no such file or directory|not a directory)$`)
+	remoteBadRequest = regexp.MustCompile(`^(?:cwd must be absolute|invalid environment entry .*|context contains NUL)$`)
+)
+
+// Code is the stable machine code of the daemon's reply.
+func (e *RemoteError) Code() string {
+	if code := apierr.DiskCodeInText(e.Msg); code != "" {
+		return code // apierr writes the summary (FT47-02)
+	}
+	switch {
+	case e.Msg == "terminal not found":
+		return "terminal_not_found"
+	case e.Msg == "terminal has exited":
+		return "terminal_exited"
+	case remoteCWD.MatchString(e.Msg), remoteChdir.MatchString(e.Msg):
+		return "cwd_missing"
+	case remoteNotFound.MatchString(e.Msg):
+		return "exec_not_found"
+	case remoteForkExec.MatchString(e.Msg):
+		if remoteForkExec.FindStringSubmatch(e.Msg)[2] == "permission denied" {
+			return "exec_permission"
+		}
+		return "exec_not_found"
+	case remoteBadRequest.MatchString(e.Msg):
+		return "ptyd_rejected"
+	}
+	return "ptyd_error"
+}
+
+// Summary is the Chinese description of the reply; the text itself stays in
+// the error response's detail.
+func (e *RemoteError) Summary() string {
+	switch e.Code() {
+	case "terminal_not_found":
+		return "终端不存在"
+	case "terminal_exited":
+		return "终端已退出，请重新打开"
+	case "cwd_missing":
+		m := remoteCWD.FindStringSubmatch(e.Msg)
+		if m == nil {
+			m = remoteChdir.FindStringSubmatch(e.Msg)
+		}
+		return "工作目录 " + m[1] + " 已不存在"
+	case "exec_not_found":
+		if m := remoteNotFound.FindStringSubmatch(e.Msg); m != nil {
+			return "找不到命令 " + m[1] + "，确认已经安装并在 PATH 里"
+		}
+		return "找不到程序 " + remoteForkExec.FindStringSubmatch(e.Msg)[1]
+	case "exec_permission":
+		return "没有执行权限：" + remoteForkExec.FindStringSubmatch(e.Msg)[1]
+	case "ptyd_rejected":
+		return "终端服务拒绝了这个请求"
+	}
+	return "终端服务报错"
+}
+
+// NotFound reports whether err says the terminal does not exist.
+func NotFound(err error) bool {
+	var r *RemoteError
+	return errors.As(err, &r) && r.Msg == "terminal not found"
+}
+
+// List returns every terminal, oldest first.
+func (c *Client) List() ([]Info, error) {
+	terms, _, err := c.ListWithPID()
+	return terms, err
+}
+
+// ListWithPID binds a terminal listing to the ptyd that answered it. A
+// separate Ping could race a restart and misattribute the old terminals.
+func (c *Client) ListWithPID() ([]Info, int, error) {
+	resp, err := c.observe(Request{Op: "list"})
+	if err != nil {
+		return nil, 0, err
+	}
+	if resp.Terminals == nil {
+		resp.Terminals = []Info{}
+	}
+	return resp.Terminals, resp.PID, nil
+}
+
+// Get returns one terminal.
+func (c *Client) Get(id string) (Info, error) {
+	info, _, err := c.GetWithPID(id)
+	return info, err
+}
+
+// GetContext reads metadata within the caller's lifetime, including queued IO.
+func (c *Client) GetContext(ctx context.Context, id string) (Info, error) {
+	resp, err := c.observeContext(ctx, Request{Op: "get", ID: id})
+	if err != nil {
+		return Info{}, err
+	}
+	return *resp.Terminal, nil
+}
+
+// GetWithPID binds a terminal observation to its daemon's handshake.
+func (c *Client) GetWithPID(id string) (Info, int, error) {
+	resp, err := c.observe(Request{Op: "get", ID: id})
+	if err != nil {
+		return Info{}, 0, err
+	}
+	return *resp.Terminal, resp.PID, nil
+}
+
+// Screen is the terminal's current screen. A ptyd started before this existed
+// answers with an unknown-op error.
+func (c *Client) Screen(id string) (Screen, error) {
+	return c.ScreenContext(context.Background(), id)
+}
+
+// ScreenContext is Screen bound to the caller's lifetime.
+func (c *Client) ScreenContext(ctx context.Context, id string) (Screen, error) {
+	resp, err := c.observeContext(ctx, Request{Op: "screen", ID: id})
+	if err != nil {
+		return Screen{}, err
+	}
+	if resp.Screen == nil {
+		return Screen{}, errors.New("ptyd 没有返回屏幕")
+	}
+	return *resp.Screen, nil
+}
+
+// ErrHasTerminals: RestartIfIdle found live terminals.
+var ErrHasTerminals = errors.New("ptyd 里还有运行中的终端")
+
+// RestartIfIdle replaces a daemon that has no terminals (UD-03): it is
+// stopped and, when the client can spawn one, started again from the
+// caller's binary. With terminals it does nothing and returns
+// ErrHasTerminals. Terminal creation through this client waits for it, so
+// a terminal cannot appear between the check and the stop.
+func (c *Client) RestartIfIdle(stop func(pid int) error) error {
+	c.gate.Lock()
+	defer c.gate.Unlock()
+	list, pid, err := c.ListWithPID()
+	if err != nil {
+		return err
+	}
+	ownedCount := 0
+	for _, t := range list {
+		if !t.External {
+			ownedCount++
+		}
+	}
+	if ownedCount > 0 {
+		return fmt.Errorf("%w（%d 个）", ErrHasTerminals, ownedCount)
+	}
+	c.invalidateObservation()
+	defer c.invalidateObservation()
+	if err := stop(pid); err != nil {
+		return err
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		now, err := c.PingWithin(time.Second, time.Second)
+		if err != nil || now != pid {
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("ptyd（pid %d）10 秒内没有退出", pid)
+		}
+	}
+	if c.Spawn == nil {
+		return nil
+	}
+	return c.Ensure()
+}
+
+// Create starts a terminal.
+func (c *Client) Create(spec CreateSpec) (Info, error) {
+	c.gate.RLock()
+	defer c.gate.RUnlock()
+	// The daemon may predate hostenv and still hold the terminal it was
+	// started from (D56); the caller's own entries come later and win.
+	spec.Env = append(hostenv.Overrides(LoginShell(), hostenv.OwnBrowser()), spec.Env...)
+	if spec.ShellEnv != nil {
+		spec.ShellEnv = append(hostenv.Overrides(LoginShell(), hostenv.OwnBrowser()), spec.ShellEnv...)
+	}
+	op := "create"
+	if spec.AwaitViewer {
+		if err := c.RequireViewer(); err != nil {
+			return Info{}, err
+		}
+		op = "create-await-viewer"
+	}
+	resp, err := c.call(Request{Op: op, Spec: &spec})
+	if err != nil {
+		if spec.AwaitViewer && strings.Contains(err.Error(), `unknown op "create-await-viewer"`) {
+			return Info{}, ErrViewerUnsupported
+		}
+		return Info{}, err
+	}
+	return *resp.Terminal, nil
+}
+
+// Input writes ordinary user/model input to a terminal.
+func (c *Client) Input(id string, data []byte) error {
+	return c.InputOrigin(id, data, true)
+}
+
+// InputOrigin writes input and records whether it is ordinary user/model
+// input. false is for terminal-generated replies (DA/DSR/color) that must not
+// cancel a startup trust confirmation.
+func (c *Client) InputOrigin(id string, data []byte, user bool) error {
+	_, err := c.call(Request{Op: "input", ID: id, Data: data, User: &user})
+	return err
+}
+
+// ErrAgentInputUnsupported is an older daemon's explicit refusal of guarded input.
+var ErrAgentInputUnsupported = errors.New("终端服务版本旧，自动投递暂停；可手动在终端输入，终端服务下次重启后生效")
+
+// InputAgent never falls back to ordinary input: an older daemon can keep
+// terminals alive across upgrades without understanding launch guards.
+func (c *Client) InputAgent(id, run, launch string, data []byte, user bool) error {
+	_, err := c.call(Request{Op: "input-agent", ID: id, Run: run, Launch: launch, Data: data, User: &user})
+	if err != nil && strings.Contains(err.Error(), `unknown op "input-agent"`) {
+		return ErrAgentInputUnsupported
+	}
+	return err
+}
+
+// Resize changes a terminal's size.
+func (c *Client) Resize(id string, cols, rows int) error {
+	_, err := c.call(Request{Op: "resize", ID: id, Cols: cols, Rows: rows})
+	return err
+}
+
+// Rename sets a terminal's title; an empty title returns to automatic titles.
+func (c *Client) Rename(id, title string) error {
+	_, err := c.call(Request{Op: "rename", ID: id, Title: title})
+	return err
+}
+
+// SyncTitle propagates an externally managed title (such as an Agent manual
+// title) to the underlying herdr-core layout/where label without pinning PTY title.
+func (c *Client) SyncTitle(id, title string) error {
+	_, err := c.call(Request{Op: "sync-title", ID: id, Title: title})
+	return err
+}
+
+// SyncWorkspaceName updates cached workspace names on live terminals and syncs
+// the matching herdr-app space name and terminal "where" labels.
+func (c *Client) SyncWorkspaceName(ws, wsName string, folders []string) error {
+	_, err := c.call(Request{Op: "sync-ws-name", WS: ws, Title: wsName, Folders: folders})
+	return err
+}
+
+// DetachShutdown asks a running ptyd to flush its manifest and shut down
+// without hanging up or killing any live herdr-core terminals so a replacement
+// ptyd can immediately readopt them with zero terminal loss. Never auto-spawns.
+func (c *Client) DetachShutdown() error {
+	conn, hello, err := c.dialWithin(2*time.Second, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	c.invalidateObservation()
+	_, err = exchange(context.Background(), conn, hello.PID, Request{Op: "detach-shutdown"})
+	return err
+}
+
+// ReleaseAgent turns id's own Agent terminal into a login shell. The daemon
+// accepts this only from the terminal's current _agent process, and returns
+// the exact integrated argv/environment for that process to exec.
+func (c *Client) ReleaseAgent(id string) (argv, env []string, err error) {
+	resp, err := c.call(Request{Op: "release-agent-safe", ID: id})
+	if err != nil {
+		if strings.Contains(err.Error(), `unknown op "release-agent-safe"`) {
+			// A ptyd started by an older Argo keeps running across upgrades.
+			return nil, nil, errors.New("终端服务来自旧版 Argo，暂不能安全返回 shell；可打开同目录终端，终端服务下次重启后生效")
+		}
+		return nil, nil, err
+	}
+	if len(resp.Command) == 0 {
+		return nil, nil, errors.New("ptyd 没有返回登录 shell")
+	}
+	return resp.Command, resp.Env, nil
+}
+
+// Kill ends a terminal and forgets it.
+func (c *Client) Kill(id string) error {
+	_, err := c.call(Request{Op: "kill", ID: id})
+	if err == nil && c.OnRemoved != nil {
+		c.OnRemoved(id)
+	}
+	return err
+}
+
+// KillVerified ends id only while its shell is still the observed
+// pid/start incarnation. noClients also refuses a terminal that has gained a
+// window since an orphan listing. The distinct op fails closed on older ptyd.
+func (c *Client) KillVerified(id string, pid int, start string, noClients bool) error {
+	_, err := c.call(Request{Op: "kill-verified", ID: id, PID: pid, Start: start, NoClients: noClients})
+	if err == nil && c.OnRemoved != nil {
+		c.OnRemoved(id)
+	}
+	return err
+}
+
+// IdentityChanged reports kill-verified's refusal to end a changed terminal.
+func IdentityChanged(err error) bool {
+	var r *RemoteError
+	return errors.As(err, &r) && r.Msg == "terminal identity changed"
+}
+
+// Stream is an attached terminal.
+type Stream struct {
+	conn net.Conn
+	wmu  sync.Mutex
+	stop func() bool
+}
+
+// AttachOptions are the optional parts of an attach.
+type AttachOptions struct {
+	Flow  bool   // acknowledge output with Stream.Ack
+	Since *int64 // resume after this stream offset when still buffered
+}
+
+// Attach connects to a terminal's output: the replay first, then live.
+func (c *Client) Attach(id string) (*Stream, Info, error) {
+	return c.AttachWith(id, AttachOptions{})
+}
+
+// AttachWith attaches with flow control or resumption.
+func (c *Client) AttachWith(id string, opts AttachOptions) (*Stream, Info, error) {
+	return c.AttachWithContext(context.Background(), id, opts)
+}
+
+// AttachWithContext binds both the handshake and returned stream to ctx.
+func (c *Client) AttachWithContext(ctx context.Context, id string, opts AttachOptions) (*Stream, Info, error) {
+	conn, _, err := c.dialDaemonContext(ctx)
+	if err != nil {
+		return nil, Info{}, err
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	fail := func(err error) (*Stream, Info, error) {
+		stop()
+		conn.Close()
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return nil, Info{}, err
+	}
+	conn.SetDeadline(time.Now().Add(15 * time.Second))
+	if err := WriteJSON(conn, Request{Op: "attach", ID: id, Flow: opts.Flow, Since: opts.Since}); err != nil {
+		return fail(noAnswer(err))
+	}
+	var resp Response
+	if err := readJSON(conn, &resp); err != nil {
+		return fail(noAnswer(err))
+	}
+	conn.SetDeadline(time.Time{})
+	if !resp.OK {
+		return fail(&RemoteError{Msg: resp.Error})
+	}
+	if ctx.Err() != nil {
+		return fail(ctx.Err())
+	}
+	return &Stream{conn: conn, stop: stop}, *resp.Terminal, nil
+}
+
+// Next returns the next message: raw output (data) or an event.
+func (s *Stream) Next() (data []byte, ev *Event, err error) {
+	kind, payload, err := ReadFrame(s.conn)
+	if err != nil {
+		return nil, nil, err
+	}
+	if kind == FrameData {
+		return payload, nil, nil
+	}
+	var e Event
+	if err := json.Unmarshal(payload, &e); err != nil {
+		return nil, nil, err
+	}
+	return nil, &e, nil
+}
+
+// Write sends input.
+func (s *Stream) Write(p []byte) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return WriteFrame(s.conn, FrameData, p)
+}
+
+// SetInputOrigin marks the origin of the next data frame on this attach
+// stream. The daemon defaults to user input; the web viewer explicitly marks
+// terminal-generated DA/DSR/color replies as false.
+func (s *Stream) SetInputOrigin(user bool) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return WriteJSON(s.conn, Event{Type: "input-origin", User: &user})
+}
+
+// Resize asks for a new size.
+func (s *Stream) Resize(cols, rows int) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return WriteJSON(s.conn, Event{Type: "resize", Cols: cols, Rows: rows})
+}
+
+// Ack acknowledges n bytes of output processed (flow control).
+func (s *Stream) Ack(n int) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return WriteJSON(s.conn, Event{Type: "ack", N: n})
+}
+
+// Close detaches; the terminal keeps running.
+func (s *Stream) Close() error {
+	if s.stop != nil {
+		s.stop()
+	}
+	return s.conn.Close()
+}
+
+// Subscribe streams daemon-wide events until ctx ends or the daemon goes
+// away; the channel is closed then.
+func (c *Client) Subscribe(ctx context.Context) (<-chan Event, error) {
+	conn, hello, err := c.dialDaemonContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// exchange 为建流握手设置时限，并在 ctx 结束时关闭 conn；
+	// 收到 OK 后，其延迟清理会移除 deadline，交还给流式读取。
+	if _, err := exchange(ctx, conn, hello.PID, Request{Op: "subscribe"}); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("subscribe: %w", err)
+	}
+	ch := make(chan Event, 64)
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	if err := ctx.Err(); err != nil {
+		stop()
+		conn.Close()
+		return nil, err
+	}
+	go func() {
+		defer stop()
+		defer conn.Close()
+		defer close(ch)
+		for {
+			var ev Event
+			if err := readJSON(conn, &ev); err != nil {
+				return
+			}
+			select {
+			case ch <- ev:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return ch, nil
+}

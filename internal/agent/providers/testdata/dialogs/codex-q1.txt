@@ -1,0 +1,39 @@
+
+  >_ OpenAI Codex (v0.163.0-alpha.5)
+     /tmp/probe-cwd
+
+
+› please ask me a question
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  Question 1/2 (2 unanswered)
+  Which module should change?
+
+  › 1. api                the API layer
+    2. web                the page
+    3. None of the above  Optionally, add details in notes (tab)
+
+  tab to add notes | enter to submit answer | ←/→ to navigate questions | esc to interrupt

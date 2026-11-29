@@ -1,0 +1,26 @@
+package main
+
+import (
+	"os"
+	"testing"
+
+	"loom/internal/loginenv"
+	"loom/internal/testisolate"
+)
+
+// Keep the package default HOME/XDG private through shared-build cleanup too.
+func TestMain(m *testing.M) {
+	// The doctor's login-shell snapshot ends with `<this binary> _env`
+	// (loginenv); answer it as loomd does instead of running the tests.
+	if len(os.Args) > 1 && os.Args[1] == "_env" {
+		loginenv.Dump(os.Stdout)
+		os.Exit(0)
+	}
+	os.Exit(testisolate.Main(func() int { return runTests(m) }))
+}
+
+func runTests(m *testing.M) int {
+	code := m.Run()
+	removeSharedBuild()
+	return code
+}

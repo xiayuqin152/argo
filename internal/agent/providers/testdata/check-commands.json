@@ -1,0 +1,5 @@
+{
+  "_doc": "Commands both rule implementations classify the same way: vscode-ext/loom-bridge/diagnostic-parser.js checkCommand (which terminal blocks get diagnostics) and providers.CheckLabel (FT29-03, the pane's last test/build/lint). CheckLabel is stricter about command structure (echo go test is no check); those cases live in checkcmd_test.go only.",
+  "check": ["go test ./...", "go build ./cmd/x", "go vet ./...", "CC=clang make -j4", "python3 -m pytest", "npm run lint", "pnpm test", "/usr/bin/golangci-lint run", "cd src && clang++ a.cc", "cmake --build build", "ctest", "eslint src", "ninja -C out"],
+  "other": ["ls", "echo hello", "git status", "go mod tidy", "npm install", "cat Makefile"]
+}

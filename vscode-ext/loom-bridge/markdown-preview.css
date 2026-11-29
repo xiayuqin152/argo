@@ -1,0 +1,7 @@
+.loom-mermaid-count { margin: 0 0 1.2em; padding: .6em .8em; border-left: 3px solid var(--vscode-textLink-foreground, #0969da); color: var(--vscode-descriptionForeground, #57606a); }
+.loom-mermaid { overflow-x: auto; white-space: pre-wrap; }
+.loom-mermaid-ready { background: transparent; text-align: center; white-space: normal; }
+.loom-mermaid svg { max-width: 100%; height: auto; }
+.loom-mermaid-error { color: var(--vscode-errorForeground, #b42318); white-space: pre-wrap; margin-bottom: 1em; }
+@media print { .loom-mermaid-ready { break-inside: avoid; } }
+.loom-drift { margin-left: .2em; font-size: .8em; color: var(--vscode-editorWarning-foreground, #9a6700); }

@@ -1,0 +1,876 @@
+package review
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
+	"loom/internal/control"
+	"loom/internal/gitx"
+	"loom/internal/paths"
+	"loom/internal/workspace"
+)
+
+// Service is the review feature of loomd serve: HTTP routes (Register),
+// control methods for the agent CLI (RegisterControl), and the event
+// stream the page and the VS Code bridge listen on.
+type Service struct {
+	WS    *workspace.Store
+	Notes *Notes
+	// MR is the optional code-host backend of MR review (nil: no MR review).
+	MR  MRBackend
+	Exe string // loomd, for read-only answer tasks
+	// Open delivers an 「打开审阅视图」 request to the Loom client. nil uses
+	// the review event stream; either way, no listener means the Mac app is
+	// not connected (control.CodeDisconnected).
+	Open func(ctx context.Context, ev Event) error
+	// StartTask starts a background task (startReadonlyTask by default).
+	StartTask func(cli, name, workdir, prompt, executable string) (providers.TaskMeta, error)
+	// OnAgentReply is told when an Agent answers a note through `loomd review
+	// reply` (WF-08: the page notes it once on that Agent's pane head).
+	OnAgentReply func(run string, n Note)
+
+	hub hub
+
+	sendMu       sync.Mutex
+	pendingSends map[string]pendingSend // requestId → delivery prepared, not sent yet
+
+	submitMu   sync.Mutex
+	submitting map[string]bool // MR URL → a submit is running
+}
+
+// New returns the service with the notes store in the state directory.
+func New(ws *workspace.Store, exe string) (*Service, error) {
+	notes, err := OpenNotes()
+	if err != nil {
+		return nil, err
+	}
+	return &Service{WS: ws, Notes: notes, Exe: exe, StartTask: startReadonlyTask}, nil
+}
+
+// Event is one message on GET /api/review/events.
+type Event struct {
+	Type string `json:"type"` // open | notes | resync
+	WS   string `json:"ws,omitempty"`
+	Repo string `json:"repo,omitempty"`
+	// open
+	Spec  *Spec     `json:"spec,omitempty"`
+	Title string    `json:"title,omitempty"`
+	MR    *MROpened `json:"mr,omitempty"`
+	From  string    `json:"from,omitempty"` // agent:<run> that asked
+	// notes
+	ID     string `json:"id,omitempty"`
+	Change string `json:"change,omitempty"` // created | replied | updated | deleted | sent
+}
+
+type hub struct {
+	mu   sync.Mutex
+	subs map[chan Event]string // → ws filter ("" = all)
+}
+
+func (h *hub) subscribe(ws string) (chan Event, func()) {
+	ch := make(chan Event, 32)
+	h.mu.Lock()
+	if h.subs == nil {
+		h.subs = map[chan Event]string{}
+	}
+	h.subs[ch] = ws
+	h.mu.Unlock()
+	return ch, func() {
+		h.mu.Lock()
+		delete(h.subs, ch)
+		h.mu.Unlock()
+	}
+}
+
+// publish sends ev to the listeners of its workspace and returns how many
+// took that event. A full listener is drained and told to resync instead of
+// silently losing state transitions.
+func (h *hub) publish(ev Event) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for ch, ws := range h.subs {
+		if ws != "" && ev.WS != "" && ws != ev.WS {
+			continue
+		}
+		select {
+		case ch <- ev:
+			n++
+		default:
+			for full := true; full; {
+				select {
+				case <-ch:
+				default:
+					full = false
+				}
+			}
+			ch <- Event{Type: "resync", WS: ev.WS}
+		}
+	}
+	return n
+}
+
+func (s *Service) open(ctx context.Context, ev Event) error {
+	if s.Open != nil {
+		return s.Open(ctx, ev)
+	}
+	if s.hub.publish(ev) == 0 {
+		return control.Disconnected("审阅视图")
+	}
+	return nil
+}
+
+// SubscribeNotes delivers thread changes (type "notes") until cancel. After
+// an overflow it delivers type "resync": the consumer must re-read all notes.
+func (s *Service) SubscribeNotes() (<-chan Event, func()) {
+	return s.hub.subscribe("")
+}
+
+func (s *Service) notify(ws, repo, id, change string) {
+	s.hub.publish(Event{Type: "notes", WS: ws, Repo: repo, ID: id, Change: change})
+}
+
+// repoIn resolves p (any path in a repository) to the repository's top
+// level, which must itself lie inside one of the workspace's roots.
+func repoIn(ws workspace.Workspace, p string) (string, error) {
+	if p == "" {
+		return "", invalid("缺少 repo")
+	}
+	r, err := ws.Resolve(p)
+	if err != nil {
+		return "", err
+	}
+	dir := r.Real
+	if info, err := os.Stat(dir); err == nil && !info.IsDir() {
+		dir = filepath.Dir(dir)
+	}
+	top := gitx.Toplevel(dir)
+	if top == "" {
+		return "", invalid("%s 不在 git 仓库里", p)
+	}
+	rt, err := ws.Resolve(top)
+	if err != nil {
+		return "", err // the repository reaches outside the workspace
+	}
+	return rt.Real, nil
+}
+
+// wsRepos lists the distinct repositories of the workspace's roots.
+func wsRepos(ws workspace.Workspace) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, root := range ws.Roots {
+		top, err := repoIn(ws, root.Path)
+		if err != nil || seen[top] {
+			continue
+		}
+		seen[top] = true
+		out = append(out, top)
+	}
+	return out
+}
+
+// noteInWS checks that a note's repository belongs to the workspace.
+func noteInWS(ws workspace.Workspace, n Note) error {
+	if _, err := repoIn(ws, n.Repo); err != nil {
+		return workspace.ErrForbidden
+	}
+	return nil
+}
+
+// maxFileBytes bounds a file read to anchor or relocate notes.
+const maxFileBytes = 4 << 20
+
+var fullSha = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
+// fileLines reads a repo-relative file at ref ("" = working tree, read
+// through the workspace check so a symlink can not leave the roots).
+func fileLines(ctx context.Context, ws workspace.Workspace, repo, ref, path string) ([]string, error) {
+	if err := checkRelPath(path); err != nil {
+		return nil, err
+	}
+	var b []byte
+	if ref == "" {
+		r, err := ws.Resolve(filepath.Join(repo, path))
+		if err != nil {
+			return nil, err
+		}
+		f, err := paths.OpenRegular(r.Real, os.O_RDONLY, 0)
+		if errors.Is(err, paths.ErrNotRegular) {
+			return nil, invalid("%s 不是普通文件", path)
+		}
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		if b, err = io.ReadAll(io.LimitReader(f, maxFileBytes+1)); err != nil {
+			return nil, err
+		}
+	} else {
+		sha, err := commitOf(ctx, repo, ref)
+		if err != nil {
+			return nil, err
+		}
+		if b, err = git(ctx, repo, "cat-file", "blob", sha+":"+path); err != nil {
+			return nil, os.ErrNotExist
+		}
+	}
+	if len(b) > maxFileBytes {
+		return nil, invalid("文件超过 4 MiB")
+	}
+	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n"), nil
+}
+
+// anchorOf takes the selected lines and 3 lines of context on each side.
+func anchorOf(lines []string, start, end int) (Anchor, error) {
+	if start < 1 || end < start || end > len(lines) {
+		return Anchor{}, invalid("行号超出文件范围（共 %d 行）", len(lines))
+	}
+	a := Anchor{Selected: strings.Join(lines[start-1:end], "\n"), Before: []string{}, After: []string{}}
+	a.Before = append(a.Before, lines[max(0, start-4):start-1]...)
+	a.After = append(a.After, lines[end:min(len(lines), end+3)]...)
+	return a, nil
+}
+
+// createNote fills the anchor from the file and stores the thread.
+func (s *Service) createNote(ctx context.Context, ws workspace.Workspace, repo string, in NewNote, author, cli string) (Note, error) {
+	if err := in.check(); err != nil {
+		return Note{}, err
+	}
+	// A note for an MR keeps the commit its lines are on (RP-4): a symbolic
+	// ref resolved at publish time could name another version.
+	if in.MR != "" && in.Ref != "" {
+		sha, err := commitOf(ctx, repo, in.Ref)
+		if err != nil {
+			return Note{}, err
+		}
+		in.Ref = sha
+	}
+	lines, err := fileLines(ctx, ws, repo, in.Ref, in.Path)
+	if err != nil {
+		return Note{}, err
+	}
+	if in.Anchor, err = anchorOf(lines, in.StartLine, in.EndLine); err != nil {
+		return Note{}, err
+	}
+	n, err := s.Notes.Create(repo, in, author, cli)
+	if err == nil {
+		s.notify(ws.ID, repo, n.ID, "created")
+	}
+	return n, err
+}
+
+// listNotes relocates the working-tree and symbolic-ref notes, then lists.
+func (s *Service) listNotes(ctx context.Context, ws workspace.Workspace, repo, path string, open bool) ([]Note, error) {
+	type key struct{ ref, path string }
+	cache := map[key][]string{}
+	_, err := s.Notes.relocate(repo, func(ref, p string) ([]string, bool) {
+		if fullSha.MatchString(ref) || (path != "" && p != path) {
+			return nil, false
+		}
+		k := key{ref, p}
+		if lines, ok := cache[k]; ok {
+			return lines, lines != nil
+		}
+		lines, err := fileLines(ctx, ws, repo, ref, p)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				cache[k] = nil
+				return nil, false
+			}
+			lines = []string{} // deleted: every note on it is outdated
+		}
+		cache[k] = lines
+		return lines, true
+	})
+	if err != nil {
+		return nil, err
+	}
+	list, err := s.Notes.List(repo, path, open)
+	if err == nil {
+		markTouched(ctx, repo, list)
+	}
+	return list, err
+}
+
+// SendRequest is POST /api/review/notes/send. Terminal delivery is confirmed
+// separately through POST /api/review/notes/send/confirm with the same RequestID.
+type SendRequest struct {
+	WS          string   `json:"ws"`
+	IDs         []string `json:"ids"`
+	Mode        string   `json:"mode"`   // ask (default) | fix
+	Target      string   `json:"target"` // terminal (default: the page writes Text) | new
+	CLI         string   `json:"cli"`    // target new: the CLI of the read-only task
+	Instruction string   `json:"instruction,omitempty"`
+	RequestID   string   `json:"requestId,omitempty"`
+	// To is who the page delivers the text to (RV-04); kept on the threads
+	// as their follow-up target. A read-only task records its CLI.
+	To *SentTo `json:"to,omitempty"`
+}
+
+// SendResult is the prepared text for the target terminal, or the started task.
+type SendResult struct {
+	Text string              `json:"text"`
+	Task *providers.TaskMeta `json:"task,omitempty"`
+	IDs  []string            `json:"ids"`
+}
+
+const (
+	sendConfirmTTL  = 10 * time.Minute
+	maxPendingSends = 100
+)
+
+type pendingSend struct {
+	ws      string
+	repo    string
+	ids     []string
+	to      *SentTo
+	fix     *sentFix
+	expires time.Time
+}
+
+func (s *Service) send(ctx context.Context, ws workspace.Workspace, req SendRequest) (SendResult, error) {
+	if len(req.IDs) == 0 || len(req.IDs) > 100 {
+		return SendResult{}, invalid("需要 1 到 100 条评论")
+	}
+	notes := make([]Note, 0, len(req.IDs))
+	for _, id := range req.IDs {
+		n, err := s.Notes.Get(id)
+		if err != nil {
+			return SendResult{}, err
+		}
+		if err := noteInWS(ws, n); err != nil {
+			return SendResult{}, err
+		}
+		notes = append(notes, n)
+	}
+	var text string
+	switch req.Mode {
+	case "", SendAsk:
+		parts := make([]string, len(notes))
+		for i, n := range notes {
+			parts[i] = AskText(n)
+		}
+		text = strings.Join(parts, "\n\n")
+	case SendFix:
+		text = FixText(notes, req.Instruction)
+	default:
+		return SendResult{}, invalid("mode 只能是 ask 或 fix")
+	}
+	// One send goes to one repository's Agent (RV-02): the extension groups
+	// comments by repository and picks a target for each group.
+	repo := notes[0].Repo
+	for _, n := range notes {
+		if n.Repo != repo {
+			return SendResult{}, invalid("一次发送的评论必须在同一个仓库，请按仓库分别发给各自的 Agent")
+		}
+	}
+	res := SendResult{Text: text, IDs: req.IDs}
+	terminal := req.Target == "" || req.Target == "terminal"
+	switch req.Target {
+	case "", "terminal":
+		if req.RequestID == "" || len(req.RequestID) > 128 {
+			return SendResult{}, invalid("终端发送需要 1 到 128 字符的 requestId")
+		}
+	case "new":
+		if req.CLI == "" {
+			return SendResult{}, invalid("新开只读解答需要指定 cli")
+		}
+		t, err := s.StartTask(req.CLI, "解答评论 "+notes[0].Path, repo, ReadOnlyPrefix+text, s.Exe)
+		if err != nil {
+			return SendResult{}, invalid("启动只读解答失败：%v", err)
+		}
+		res.Task = &t
+	default:
+		return SendResult{}, invalid("target 只能是 terminal 或 new")
+	}
+	to := req.To
+	if err := to.check(); err != nil {
+		return SendResult{}, err
+	}
+	if req.Target == "new" {
+		to = &SentTo{CLI: req.CLI, Name: "只读解答（" + req.CLI + "）"}
+	}
+	var fix *sentFix
+	if req.Mode == SendFix {
+		// RV-01: what the user handed over is the state 「上次审阅之后」
+		// starts from; FT71-03: each thread remembers where its lines were.
+		// The snapshot is taken before delivery, but recorded only after it.
+		fix = s.fixPoint(ctx, repo, notes)
+	}
+	p := pendingSend{ws: ws.ID, repo: repo, ids: append([]string(nil), req.IDs...), to: to, fix: fix}
+	if terminal {
+		if err := s.holdSend(req.RequestID, p); err != nil {
+			return SendResult{}, err
+		}
+		return res, nil
+	}
+	// A successfully started read-only task is already the delivery receipt.
+	if err := s.completeSend(p); err != nil {
+		return SendResult{}, err
+	}
+	return res, nil
+}
+
+func (s *Service) pruneSendsLocked(now time.Time) {
+	for id, p := range s.pendingSends {
+		if !now.Before(p.expires) {
+			delete(s.pendingSends, id)
+		}
+	}
+}
+
+func (s *Service) holdSend(requestID string, p pendingSend) error {
+	now := time.Now()
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	s.pruneSendsLocked(now)
+	if _, exists := s.pendingSends[requestID]; exists {
+		return invalid("requestId 已用于另一项待确认发送")
+	}
+	if len(s.pendingSends) >= maxPendingSends {
+		return invalid("等待投递确认的发送过多，请稍后重试")
+	}
+	if s.pendingSends == nil {
+		s.pendingSends = map[string]pendingSend{}
+	}
+	p.expires = now.Add(sendConfirmTTL)
+	s.pendingSends[requestID] = p
+	return nil
+}
+
+func (s *Service) completeSend(p pendingSend) error {
+	if err := s.Notes.MarkSent(p.ids, p.to, p.fix); err != nil {
+		return err
+	}
+	if p.fix != nil && p.fix.point.Commit != "" {
+		if err := s.Notes.SetSince(p.repo, p.fix.point); err != nil {
+			log.Printf("review: review point of %s: %v", p.repo, err)
+		}
+	}
+	for _, id := range p.ids {
+		s.notify(p.ws, p.repo, id, "sent")
+	}
+	return nil
+}
+
+func (s *Service) confirmSend(ws workspace.Workspace, requestID string) error {
+	if requestID == "" || len(requestID) > 128 {
+		return invalid("需要有效的 requestId")
+	}
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	s.pruneSendsLocked(time.Now())
+	p, ok := s.pendingSends[requestID]
+	if !ok || p.ws != ws.ID {
+		return invalid("发送确认不存在或已过期，请重新发送")
+	}
+	if err := s.completeSend(p); err != nil {
+		return err
+	}
+	delete(s.pendingSends, requestID)
+	return nil
+}
+
+// viewedNow returns the paths whose recorded blob is still the current
+// one at ref ("" = working tree).
+func (s *Service) viewedNow(ctx context.Context, ws workspace.Workspace, repo, ref string) ([]string, error) {
+	marks, err := s.Notes.Viewed(repo)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, 0, len(marks))
+	for p := range marks {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	cur := blobsOf(ctx, ws, repo, ref, paths)
+	out := []string{}
+	for _, p := range paths {
+		if b, ok := cur[p]; ok && b == marks[p] {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// blobsOf is blobOf for many paths with one git process per 500 paths
+// (RV-06: the view asks on every save, and a process per viewed file was
+// the cost of a large review). Paths it can not read are missing from the
+// result; a path git can not take on one line goes through blobOf.
+func blobsOf(ctx context.Context, ws workspace.Workspace, repo, ref string, paths []string) map[string]string {
+	out := map[string]string{}
+	var sha string
+	if ref != "" {
+		var err error
+		if sha, err = commitOf(ctx, repo, ref); err != nil {
+			return out
+		}
+	}
+	batch := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if checkRelPath(p) != nil {
+			continue
+		}
+		if strings.ContainsAny(p, "\n\r") {
+			if b, err := blobOf(ctx, ws, repo, ref, p); err == nil {
+				out[p] = b
+			}
+			continue
+		}
+		if ref == "" && !regularIn(ws, repo, p) {
+			continue
+		}
+		batch = append(batch, p)
+	}
+	for len(batch) > 0 {
+		chunk := batch[:min(len(batch), 500)]
+		batch = batch[len(chunk):]
+		if ref != "" {
+			treeBlobs(ctx, repo, sha, chunk, out)
+		} else if err := worktreeBlobs(ctx, repo, chunk, out); err != nil {
+			// A file went away while git read the list: ask one by one.
+			for _, p := range chunk {
+				if b, err := blobOf(ctx, ws, repo, "", p); err == nil {
+					out[p] = b
+				}
+			}
+		}
+	}
+	return out
+}
+
+// regularIn: path is a regular working-tree file inside the workspace.
+func regularIn(ws workspace.Workspace, repo, path string) bool {
+	full := filepath.Join(repo, path)
+	if _, err := ws.Resolve(full); err != nil {
+		return false
+	}
+	info, err := os.Lstat(full)
+	return err == nil && info.Mode().IsRegular()
+}
+
+// treeBlobs reads the blob ids of paths in commit sha (ls-tree -z).
+func treeBlobs(ctx context.Context, repo, sha string, paths []string, out map[string]string) {
+	b, err := git(ctx, repo, append([]string{"ls-tree", "-z", "--full-tree", sha, "--"}, paths...)...)
+	if err != nil {
+		return
+	}
+	for _, rec := range strings.Split(string(b), "\x00") {
+		meta, p, ok := strings.Cut(rec, "\t")
+		f := strings.Fields(meta)
+		if ok && len(f) == 3 && f[1] == "blob" {
+			out[p] = f[2]
+		}
+	}
+}
+
+// worktreeBlobs hashes working-tree files as `git hash-object -- path`
+// does (same clean filters), all in one process.
+func worktreeBlobs(ctx context.Context, repo string, paths []string, out map[string]string) error {
+	b, err := gitx.Run(ctx, repo, []byte(strings.Join(paths, "\n")+"\n"), "hash-object", "--stdin-paths")
+	if err != nil {
+		return err
+	}
+	ids := strings.Fields(string(b))
+	if len(ids) != len(paths) {
+		return fmt.Errorf("hash-object: %d ids for %d paths", len(ids), len(paths))
+	}
+	for i, p := range paths {
+		out[p] = ids[i]
+	}
+	return nil
+}
+
+// blobOf is the blob id of path at ref, or of the working-tree file
+// (regular files inside the workspace only).
+func blobOf(ctx context.Context, ws workspace.Workspace, repo, ref, path string) (string, error) {
+	if err := checkRelPath(path); err != nil {
+		return "", err
+	}
+	if ref != "" {
+		sha, err := commitOf(ctx, repo, ref)
+		if err != nil {
+			return "", err
+		}
+		return gitLine(ctx, repo, "rev-parse", "--verify", "--quiet", sha+":"+path)
+	}
+	full := filepath.Join(repo, path)
+	if _, err := ws.Resolve(full); err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(full)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", invalid("不是普通文件")
+	}
+	return gitLine(ctx, repo, "hash-object", "--", path)
+}
+
+// MROpened is the result of opening an MR for review.
+type MROpened struct {
+	Ref       MRRef           `json:"ref"`
+	Info      MRInfo          `json:"info"`
+	Raw       json.RawMessage `json:"raw"` // the backend's MR as it printed it
+	Identity  string          `json:"identity,omitempty"`
+	Repo      string          `json:"repo"` // local checkout, "" when none matches
+	Remote    string          `json:"remote,omitempty"`
+	Spec      *Spec           `json:"spec,omitempty"` // kind mr, for /api/review/files
+	NeedFetch bool            `json:"needFetch"`
+	Fetched   bool            `json:"fetched"`
+}
+
+// errMRMoved refuses to publish on an outdated MR view.
+var errMRMoved = errors.New("MR 已更新（head 变了），请刷新后再发布")
+
+// openMR reads the MR, finds its local checkout among the workspace's
+// repositories (or checks the given one) and, only when fetch is set,
+// fetches the source and target branches into remote-tracking refs.
+func (s *Service) openMR(ctx context.Context, ws workspace.Workspace, ref MRRef, repo string, fetch bool) (MROpened, error) {
+	b, err := s.mr()
+	if err != nil {
+		return MROpened{}, err
+	}
+	// Opening an MR is an explicit user action: read the current head even if
+	// a read cache has a snapshot from a moment ago.
+	res, err := readMR(ctx, b, ref, MRReadGet, true)
+	if err != nil {
+		return MROpened{}, err
+	}
+	raw, info := res.Raw, res.Info
+	out := MROpened{Ref: ref, Raw: raw, Info: info, Identity: res.Identity}
+	candidates := wsRepos(ws)
+	if repo != "" {
+		top, err := repoIn(ws, repo)
+		if err != nil {
+			return out, err
+		}
+		candidates = []string{top}
+	}
+	best, bestScore := "", -1
+	for _, top := range candidates {
+		remote := mrRemote(ctx, top, ref)
+		if remote == "" {
+			continue
+		}
+		score := 0
+		if b := currentBranch(ctx, top); b != "" && b == out.Info.SourceBranch {
+			score = 2
+		} else if filepath.Base(top) == "main" {
+			score = 1
+		}
+		if score > bestScore {
+			best, bestScore, out.Remote = top, score, remote
+		}
+	}
+	if best == "" {
+		if repo != "" {
+			return out, invalid("%s 的 git remote 不是 %s", repo, ref.Repo)
+		}
+		return out, nil // no local checkout: the view shows the MR without a diff
+	}
+	out.Repo = best
+	if fetch {
+		if err := fetchMR(ctx, best, out.Remote, out.Info); err != nil {
+			return out, err
+		}
+		out.Fetched = true
+	}
+	head, base := out.Info.HeadCommit, out.Info.BaseCommit
+	if base == "" && out.Info.TargetBranch != "" {
+		base = out.Remote + "/" + out.Info.TargetBranch
+	}
+	if !ValidRef(head) || !ValidRef(base) || !hasCommit(ctx, best, head) || !hasCommit(ctx, best, base) {
+		out.NeedFetch = true
+		return out, nil
+	}
+	out.Spec = &Spec{Kind: KindMR, Base: base, Head: head}
+	return out, nil
+}
+
+// mrRemote is the name of the repository's remote that is the MR's.
+func mrRemote(ctx context.Context, top string, ref MRRef) string {
+	b, err := git(ctx, top, "config", "--get-regexp", `^remote\..*\.url$`)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		key, u, ok := strings.Cut(line, " ")
+		if !ok || !matchesMR(u, ref) {
+			continue
+		}
+		name := strings.TrimSuffix(strings.TrimPrefix(key, "remote."), ".url")
+		if ValidRef(name) && !strings.Contains(name, "/") {
+			return name
+		}
+	}
+	return ""
+}
+
+// fetchMR runs git fetch <remote> <source> <target>: it only updates
+// remote-tracking refs, never the working tree or the index.
+func fetchMR(ctx context.Context, top, remote string, info MRInfo) error {
+	args := []string{"fetch", "--no-tags", "--", remote}
+	for _, b := range []string{info.SourceBranch, info.TargetBranch} {
+		if b == "" {
+			continue
+		}
+		if !gitx.ValidBranch(b) {
+			return invalid("MR 分支名 %q 不合法", b)
+		}
+		args = append(args, b)
+	}
+	if len(args) == 4 {
+		return invalid("MR 信息里没有分支，无法拉取")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if _, err := git(ctx, top, args...); err != nil {
+		return invalid("拉取 MR 提交失败：%v", err)
+	}
+	return nil
+}
+
+// checkMRHead refuses when the MR head is no longer head. This is a write
+// guard, so it always asks the backend for the current remote state; it
+// returns the MR as just read.
+func (s *Service) checkMRHead(ctx context.Context, ref MRRef, head string) (MRInfo, error) {
+	b, err := s.mr()
+	if err != nil {
+		return MRInfo{}, err
+	}
+	res, err := readMR(ctx, b, ref, MRReadGet, true)
+	if err != nil {
+		return MRInfo{}, err
+	}
+	cur := res.Info.HeadCommit
+	if cur == "" {
+		return res.Info, invalid("无法确认 MR 的 head 提交，拒绝发布")
+	}
+	if head == "" || cur != head {
+		return res.Info, errMRMoved
+	}
+	return res.Info, nil
+}
+
+// checkNoteOnMR refuses a note that was not written on this MR's current
+// diff (RV-14): it must belong to the MR and sit on the version whose line
+// numbers the MR uses, the head for the new side and the merge base the MR
+// diff starts from for the old side. Lines of any other version (the
+// working tree, an older head) would land on other lines of the MR. It
+// returns the note's position pinned to those two versions (RP-2).
+func checkNoteOnMR(ctx context.Context, n Note, ref MRRef, info MRInfo) (Position, error) {
+	where := noteWhere(n)
+	if n.MR == nil || n.MR.URL != ref.URL {
+		return Position{}, invalid("评论 %s 不是在这个 MR 上写的，不能发布到 MR", where)
+	}
+	if n.Ref == "" {
+		return Position{}, invalid("评论 %s 写在工作区上，不是 MR 的版本，行号对不上，不能发布到 MR", where)
+	}
+	got, err := commitOf(ctx, n.Repo, n.Ref)
+	if err != nil {
+		return Position{}, invalid("评论 %s 所在的版本 %s 在本地找不到，不能发布到 MR", where, short(n.Ref))
+	}
+	head, err := commitOf(ctx, n.Repo, info.HeadCommit)
+	if err != nil {
+		return Position{}, invalid("本地没有 MR 当前的 head %s，评论 %s 不能发布，请先拉取 MR 提交", short(info.HeadCommit), where)
+	}
+	base := info.BaseCommit
+	if base == "" {
+		remote := mrRemote(ctx, n.Repo, ref)
+		if remote == "" || info.TargetBranch == "" {
+			return Position{}, invalid("无法确认 MR 的 base 版本，评论 %s 不能发布", where)
+		}
+		base = remote + "/" + info.TargetBranch
+	}
+	sha, err := commitOf(ctx, n.Repo, base)
+	if err != nil {
+		return Position{}, invalid("本地没有 MR 的 base 版本，评论 %s 不能发布，请先拉取 MR 提交", where)
+	}
+	start, err := mergeBase(ctx, n.Repo, sha, head)
+	if err != nil {
+		return Position{}, invalid("无法确认 MR 的 base 版本，评论 %s 不能发布", where)
+	}
+	want, side := head, "head"
+	if n.Side == SideOld {
+		want, side = start, "base"
+	}
+	if got != want {
+		return Position{}, invalid("评论 %s 写在 %s 上，不是 MR 现在的 %s %s，行号对不上，不能发布到 MR", where, short(got), side, short(want))
+	}
+	in := Inline{Path: n.Path, Side: n.Side, StartLine: n.StartLine, EndLine: n.EndLine}
+	return Position{Inline: in, OldCommit: start, NewCommit: head}, nil
+}
+
+// noteWhere names a note in messages: path:start[-end].
+func noteWhere(n Note) string {
+	where := n.Path + ":" + strconv.Itoa(n.StartLine)
+	if n.EndLine != n.StartLine {
+		where += "-" + strconv.Itoa(n.EndLine)
+	}
+	return where
+}
+
+// findWorkspace picks the workspace for an agent CLI call: the run's own
+// workspace when it has one, else the first one containing path. The
+// repository must lie inside it.
+func (s *Service) findWorkspace(run, path string) (workspace.Workspace, string, error) {
+	if run != "" {
+		if m, err := store.Manifest(run); err == nil && m.WorkspaceID != "" {
+			if ws, err := s.WS.Get(m.WorkspaceID); err == nil {
+				top, err := repoIn(ws, path)
+				if err != nil {
+					return ws, "", errors.New("该路径不在 Agent 所属的 Argo 工作区内：" + path)
+				}
+				return ws, top, nil
+			}
+		}
+	}
+	list, err := s.WS.List()
+	if err != nil {
+		return workspace.Workspace{}, "", err
+	}
+	for _, ws := range list {
+		if top, err := repoIn(ws, path); err == nil {
+			return ws, top, nil
+		}
+	}
+	return workspace.Workspace{}, "", errors.New("该路径不在任何 Argo 工作区内：" + path)
+}
+
+// cliName is the CLI an Agent run uses, for the author label.
+func cliName(run string) string {
+	if run == "" {
+		return ""
+	}
+	m, err := store.Manifest(run)
+	if err != nil {
+		return ""
+	}
+	if m.Profile.Name != "" {
+		return m.Profile.Name
+	}
+	return filepath.Base(m.Profile.Command)
+}
+
+// startReadonlyTask starts the read-only answer of a review question
+// (「新开只读解答」): autonomy readonly (api.md v1.23), not full.
+func startReadonlyTask(cli, name, workdir, prompt, executable string) (providers.TaskMeta, error) {
+	return providers.StartTaskSpec(providers.TaskSpec{CLI: cli, Name: name, Workdir: workdir, Prompt: prompt, Autonomy: providers.AutonomyReadonly}, executable)
+}

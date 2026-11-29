@@ -1,0 +1,18 @@
+/* Review & comments entries (web/js/review.js). Loaded by review.js itself so
+ * app.css stays untouched; uses only app.css tokens. */
+
+/* dialogs */
+.rv-form select.text { appearance: auto; color: var(--foreground); }
+.rv-form select.text:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+.rv-form code { font: var(--fs-md) var(--font-mono); color: var(--foreground); }
+.rv-pick label.disabled { cursor: default; opacity: .55; }
+.rv-pick label > div { flex: 1; min-width: 0; }
+.rv-pick label select { margin-top: 8px; }
+.rv-pick label:has(input:not(:checked)) select { opacity: .7; }
+
+/* agent drawer button sits next to 「跟随」 */
+.rv-agent { margin-left: auto; }
+/* FT71-03: 你发的 N 条评论：… line in the Agent session pane */
+.rv-sent { display: flex; align-items: center; flex-wrap: wrap; row-gap: 2px; }
+.rv-sent > .i { margin-right: 4px; }
+.rv-sent .rv-sent-open { margin: 0 2px; }

@@ -1,0 +1,183 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseRichMarkdown, richSchema, safeDestination } from '../../js/rich-markdown-model.js';
+import { EditorState, Fragment, setBlockType, wrapInList, addRowAfter, addColumnAfter, deleteRow, deleteColumn, TextSelection } from '../../vendor/rich-markdown/rich-markdown.mjs';
+
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const fixtures = [
+  '', '\ufeff# BOM\r\n\r\n最后一行没有换行', '# ATX ##\n\nSetext\n======\n\n',
+  '* first\n  + nested\n    3) ordered\n    7) next\n* [X] done\n* [ ] todo\n',
+  '| left    | right | center |\r\n| :------ | ----: | :----: |\r\n| a\\|b | `x|y` | **bold** |\r\n',
+  '~~~~~js\nconst str = "```";\n\n~~~~~\n\n````mermaid\ngraph LR\n A --> B\n````\n',
+  '$$\n\\frac{a}{b}\n$$\n\nMath $x^2$ and **__marked__** text.\n',
+  '---\ntitle: "Do not touch"\nvalue: [a, b]\n---\n\n<div class="x">\n<script>alert(1)</script>\n</div>\n\n[ref]: ./a.md "title"\n\nA [reference][ref], ![img](./image.png "x"), <span>HTML</span>.\n',
+  '+++\ntitle = "toml"\n+++\n\n- paragraph\n\n  wrapped paragraph\n  continuation\n\n> quoted\n> continuation\n',
+  '```go no-serialize=1\ncode\n```\n\n    indented code\n\n```open\nnot closed\n',
+  '| short | ragged |\n| --- | --- |\n| one |\n',
+  '# a\n\nText  \nwith break and &amp; entity, [link](a.md), ~~strike~~ and ``a`b``.\n',
+];
+
+function replaceText(model, needle, value) {
+  let at, marks;
+  model.doc.descendants((n, pos) => { if (at === undefined && n.isText && n.text.includes(needle)) { at = pos + n.text.indexOf(needle); marks = n.marks; } });
+  assert.notEqual(at, undefined, `missing rich text: ${needle}`);
+  return EditorState.create({ doc: model.doc }).tr.replaceWith(at, at + needle.length, richSchema.text(value, marks)).doc;
+}
+test('Markdown round trips and local editing', async (t) => {
+  await t.test('adversarial syntax is byte-exact, including BOM/CRLF/trailing whitespace', () => {
+    for (const source of fixtures) {
+      const model = parseRichMarkdown(source);
+      assert.equal(model.serialize(), source);
+      const copy = richSchema.nodeFromJSON(model.doc.toJSON());
+      assert.equal(model.serialize(copy), source, 'a recreated PM document retains provenance');
+    }
+  });
+  await t.test('real docs/*.md parse, serialize, and retain the untouched suffix after a heading edit', () => {
+    const files = fs.readdirSync(path.join(repo, 'docs')).filter((n) => n.endsWith('.md'));
+    assert.ok(files.length >= 9, 'use real repository documentation');
+    for (const file of files) {
+      const source = fs.readFileSync(path.join(repo, 'docs', file), 'utf8'), model = parseRichMarkdown(source);
+      assert.equal(model.serialize(), source, file);
+      let heading;
+      model.doc.forEach((n, pos) => { if (!heading && n.type.name === 'heading' && n.content.size) heading = { n, pos }; });
+      if (!heading) continue;
+      const r = model.records.get(heading.n.attrs.origin), at = heading.pos + heading.n.nodeSize - 1;
+      const state = EditorState.create({ doc: model.doc });
+      const output = model.serialize(state.tr.insertText(' edited', at).doc);
+      assert.equal(output, source.slice(0, r.inlineEnd) + ' edited' + source.slice(r.inlineEnd), file + ' untouched bytes');
+      assert.equal(parseRichMarkdown(output).doc.firstChild.type.name, model.doc.firstChild.type.name, file + ' reparses');
+    }
+  });
+  await t.test('nested bullets, original numbering, task case, table alignment and code fences survive a text edit', () => {
+    const source = '# Title ##\r\n\r\n* one\r\n  + nested\r\n  + [X] done\r\n* two\r\n\r\n7) seven\r\n9) nine\r\n\r\n| A   | B |\r\n|:----|--:|\r\n| x | y |\r\n\r\n~~~~js\r\nconst n = 1;\r\n~~~~\r\n';
+    for (const [from, to] of [['Title', 'Title!'], ['nested', 'nested!'], ['nine', 'nine!'], ['x', 'x!'], ['const n = 1;', 'const n = 2;']]) {
+      const model = parseRichMarkdown(source);
+      assert.equal(model.serialize(replaceText(model, from, to)), source.replace(from, to), from);
+    }
+  });
+  await t.test('a BOM is outside every editable source range, including fences and HTML', () => {
+    const source = '\ufeff---\r\na: 1\r\n---\r\n\r\n# Title\r\n\r\n```mermaid\r\ngraph LR\r\n A --> B\r\n```\r\n\r\n<div>complete</div>\r\n';
+    const model = parseRichMarkdown(source);
+    assert.deepEqual(model.doc.content.content.map((n) => n.type.name), ['source_block', 'heading', 'code_block', 'source_block']);
+    assert.equal(model.doc.lastChild.textContent, '<div>complete</div>');
+    assert.equal(model.doc.firstChild.textContent, '---\r\na: 1\r\n---');
+    assert.equal(model.serialize(replaceText(model, 'Title', 'Title!')), source.replace('Title', 'Title!'));
+    assert.equal(model.serialize(replaceText(model, 'A --> B', 'A --> C')), source.replace('A --> B', 'A --> C'));
+  });
+  await t.test('document BOM survives empty input, first-block deletion and full replacement', () => {
+    const BOM = String.fromCharCode(0xfeff), bomCount = (text) => text.split(BOM).length - 1;
+    for (const source of [BOM, BOM + '\r\n\r\n', '\r\n\r\n']) {
+      const model = parseRichMarkdown(source), state = EditorState.create({ doc: model.doc });
+      assert.equal(model.serialize(), source, 'no-edit bytes');
+      const output = model.serialize(state.tr.insertText('x', 1).doc);
+      const bom = source.startsWith(BOM) ? BOM : '';
+      assert.equal(output, bom + 'x' + source.slice(bom.length), 'first input keeps document affixes');
+      assert.equal(bomCount(output), bom ? 1 : 0);
+    }
+    const first = parseRichMarkdown(BOM + '# Title\r\n\r\nlast');
+    let state = EditorState.create({ doc: first.doc });
+    const withoutFirst = first.serialize(state.tr.delete(0, state.doc.firstChild.nodeSize).doc);
+    assert.equal(withoutFirst, BOM + '\r\n\r\nlast');
+    assert.equal(bomCount(withoutFirst), 1);
+
+    const all = parseRichMarkdown(BOM + '# Title\r\n');
+    state = EditorState.create({ doc: all.doc });
+    state = state.apply(state.tr.delete(0, state.doc.content.size));
+    state = state.apply(state.tr.insertText('new', 1));
+    const refilled = all.serialize(state.doc);
+    assert.equal(refilled, BOM + 'new\r\n');
+    assert.equal(bomCount(refilled), 1);
+
+    const inline = parseRichMarkdown('A' + BOM + 'B\r\n');
+    assert.equal(inline.serialize(replaceText(inline, 'B', 'C')), 'A' + BOM + 'C\r\n', 'non-leading U+FEFF stays inline content');
+  });
+  await t.test('unchanged inline delimiters and link destinations survive edits in the same paragraph', () => {
+    const source = 'Hello __bold__ and *em*, [link](<a.md> "title"), trailing word.\n\nKeep this.\n';
+    for (const [from, to] of [['word', 'word!'], ['bold', 'bold!'], ['em', 'em!'], ['link', 'link!']]) {
+      const model = parseRichMarkdown(source);
+      assert.equal(model.serialize(replaceText(model, from, to)), source.replace(from, to), from);
+    }
+  });
+  await t.test('HTML, front matter, references and unsupported container continuations remain source blocks', () => {
+    const source = '---\na: 1\n---\n\n<div onclick="evil()">raw</div>\n\nText [x][r].\n\n[r]: /x\n';
+    const model = parseRichMarkdown(source);
+    assert.deepEqual(model.doc.content.content.map((n) => n.type.name), ['source_block', 'source_block', 'source_block', 'source_block']);
+    assert.equal(model.serialize(replaceText(model, 'a: 1', 'a: 2')), source.replace('a: 1', 'a: 2'));
+    const wrapped = parseRichMarkdown('- hello\n  continuation\n');
+    assert.equal(wrapped.doc.firstChild.type.name, 'source_block');
+  });
+  await t.test('task toggles preserve markers, spacing and unrelated bytes', () => {
+    const source = '+ [X] Done\n+ [ ] Todo\n', model = parseRichMarkdown(source);
+    let pos, attrs;
+    model.doc.descendants((n, p) => { if (n.type.name === 'list_item' && n.attrs.checked === false) { pos = p; attrs = n.attrs; } });
+    const state = EditorState.create({ doc: model.doc });
+    assert.equal(model.serialize(state.tr.setNodeMarkup(pos, null, { ...attrs, checked: true }).doc), source.replace('[ ]', '[x]'));
+    const simple = parseRichMarkdown('*   item\n'), item = simple.doc.firstChild.firstChild;
+    const add = EditorState.create({ doc: simple.doc }).tr.setNodeMarkup(1, null, { ...item.attrs, checked: false }).doc;
+    assert.equal(simple.serialize(add), '*   [ ] item\n');
+    const remove = state.tr.setNodeMarkup(pos, null, { ...attrs, checked: null }).doc;
+    assert.equal(model.serialize(remove), source.replace('[ ] ', ''));
+  });
+  await t.test('a fence collision grows the edited fence and reparses as one code block', () => {
+    const model = parseRichMarkdown('```js\na\n```\n\n# Keep\n');
+    const output = model.serialize(replaceText(model, 'a', 'a\n```\nb'));
+    assert.match(output, /^````js/);
+    const after = parseRichMarkdown(output);
+    assert.equal(after.doc.firstChild.textContent, 'a\n```\nb');
+    assert.ok(output.endsWith('\n\n# Keep\n'));
+  });
+  await t.test('editing a code line retains the untouched mixed line endings inside its fence', () => {
+    const source = '# CRLF\r\n\r\n~~~~js\nfirst\nsecond\r\nthird\n~~~~\r\n';
+    const model = parseRichMarkdown(source);
+    assert.equal(model.serialize(replaceText(model, 'second', 'second!')), source.replace('second', 'second!'));
+  });
+  await t.test('new headings, nested list serialization and editable GFM table commands produce Markdown', () => {
+    let model = parseRichMarkdown('Hello\n'), state = EditorState.create({ doc: model.doc });
+    setBlockType(richSchema.nodes.heading, { level: 2 })(state, (tr) => { state = state.apply(tr); });
+    assert.equal(model.serialize(state.doc), '## Hello\n');
+    model = parseRichMarkdown('Hello\n'); state = EditorState.create({ doc: model.doc });
+    wrapInList(richSchema.nodes.bullet_list)(state, (tr) => { state = state.apply(tr); });
+    assert.equal(parseRichMarkdown(model.serialize(state.doc)).doc.firstChild.type.name, 'bullet_list');
+    model = parseRichMarkdown('| A | B | C |\n|:---|---:|:---:|\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n');
+    state = EditorState.create({ doc: model.doc });
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 4)));
+    for (const command of [addRowAfter, addColumnAfter, deleteRow, deleteColumn]) {
+      assert.equal(command(state, (tr) => { state = state.apply(tr); }), true);
+      const parsed = parseRichMarkdown(model.serialize(state.doc));
+      assert.equal(parsed.doc.firstChild.type.name, 'table');
+    }
+    assert.equal(state.doc.firstChild.childCount, 3);
+    assert.equal(state.doc.firstChild.firstChild.childCount, 3);
+  });
+  await t.test('unsafe destinations remain inert source, while workspace/https/mail links are accepted', () => {
+    for (const s of ['javascript:alert(1)', 'data:text/html,x', '//evil/x', 'a\u0000b', 'https://x/\nevil']) assert.equal(safeDestination(s), false, s);
+    for (const s of ['../img/x.png', '#anchor', '/docs/x.md', 'https://example.com/x', 'mailto:a@b.com']) assert.equal(safeDestination(s), true, s);
+    assert.equal(parseRichMarkdown('[x](javascript:alert%281%29)').doc.firstChild.type.name, 'source_block');
+  });
+  await t.test('inserting list items preserves existing bullet symbols and intentional numbering', () => {
+    for (const [source, expected] of [['* one\n* two\n', '* one\n* new\n* two\n'], ['7) one\n9) two\n', '7) one\n8) new\n9) two\n']]) {
+      const model = parseRichMarkdown(source), list = model.doc.firstChild;
+      const added = richSchema.node('list_item', null, richSchema.node('paragraph', null, richSchema.text('new')));
+      const next = list.copy(Fragment.fromArray([list.firstChild, added, list.lastChild]));
+      assert.equal(model.serialize(model.doc.copy(Fragment.from(next))), expected);
+    }
+  });
+  await t.test('table row/column edits keep surviving cell padding and delimiter alignment bytes', () => {
+    const source = '| A   | B |\r\n|:----|--:|\r\n| x | y |\r\n';
+    const model = parseRichMarkdown(source); let state = EditorState.create({ doc: model.doc });
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 4)));
+    addRowAfter(state, (tr) => { state = state.apply(tr); });
+    let text = model.serialize(state.doc);
+    assert.ok(text.startsWith('| A   | B |\r\n|:----|--:|\r\n'), text);
+    assert.ok(text.endsWith('| x | y |\r\n'), text);
+    addColumnAfter(state, (tr) => { state = state.apply(tr); });
+    text = model.serialize(state.doc);
+    assert.match(text, /\|:----\|---\|--:\|\r\n/);
+    assert.match(text, /\| A   \|  \| B \|/);
+    assert.match(text, /\| x \|  \| y \|/);
+    assert.equal(parseRichMarkdown(text).doc.firstChild.firstChild.childCount, 3);
+  });
+});

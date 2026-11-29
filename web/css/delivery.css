@@ -1,0 +1,153 @@
+/* Agent message delivery (web/js/delivery.js, docs/api.md v1.22 #6):
+ * the 「排队 N 条」 badge, the queue dialog and the multi-line composer.
+ * Loaded by delivery.js itself; uses only app.css tokens. */
+
+/* sidebar row / pane header / drawer badge */
+.dq-badge { flex: none; display: inline-flex; align-items: center; gap: 3px; height: 18px; padding: 0 5px;
+  border: 1px solid var(--border); border-radius: 9px; background: var(--secondary); color: var(--status-warn);
+  font: 500 var(--fs-sm)/16px var(--app-font-family); letter-spacing: 0; cursor: pointer; white-space: nowrap; }
+.dq-badge:hover { background: color-mix(in srgb, var(--foreground) 10%, var(--secondary)); }
+.dq-badge svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.8; }
+.dq-badge:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
+.t-row[aria-selected="true"] .dq-badge { color: var(--status-warn); }
+.pane-head .dq-badge { height: 16px; padding: 0 4px; }
+
+/* queue dialog */
+.dq-dialog { display: flex; flex-direction: column; gap: 8px; min-width: 0; max-height: 60vh; } /* .dialog is already min(560px, 94vw) */
+.dq-hold { margin: 0; color: var(--muted-foreground); font-size: var(--fs-md); min-height: 16px; }
+.dq-list { list-style: none; margin: 0; padding: 0; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.dq-empty { color: var(--muted-foreground); font-size: var(--fs-lg); padding: 8px 2px; }
+.dq-item { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--border);
+  border-radius: var(--radius-md); background: var(--secondary); }
+.dq-text { font: var(--fs-md)/1.45 var(--font-mono); white-space: pre-wrap; word-break: break-word; max-height: 108px; overflow: auto; }
+.dq-meta { display: flex; gap: 8px; color: var(--muted-foreground); font-size: var(--fs-sm); }
+.dq-pasted { color: var(--status-warn); }
+.dq-src { color: var(--foreground); }
+.dq-parked { color: var(--status-warn); }
+.dq-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+.dq-edit { height: auto; min-height: 60px; padding: 8px 10px; resize: vertical; font: var(--fs-md)/1.45 var(--font-mono); }
+.dq-check { display: inline-flex; align-items: center; gap: 6px; color: var(--muted-foreground); font-size: var(--fs-md); }
+
+/* FT37-02: one line under an Agent pane on a slow link (latency-hint.js). */
+.latency-hint { flex: none; display: flex; align-items: center; gap: 6px; padding: 3px 6px 3px 8px;
+  border-top: 1px solid var(--border); background: var(--pane); color: var(--muted-foreground); font-size: var(--fs-md); }
+.latency-hint .lh-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.latency-hint .lh-close { flex: none; }
+
+/* Composer under an Agent pane: one compact, growable input box. The native
+ * TUI input above stays visible and owns its own keys. Its left/right inset
+ * matches the terminal's 4px padding. On the right it also includes the
+ * sub-cell remainder, so the box ends in the same column as the xterm rows. */
+.dq-composer { position: relative; flex: none; display: flex; flex-direction: column; gap: 3px;
+  padding: 4px; padding-right: calc(4px + var(--term-right-remainder, 0px));
+  border-top: 1px solid var(--border); background: var(--pane); }
+.dq-composer.drop-target { background: color-mix(in srgb, var(--ring) 12%, var(--pane)); }
+/* One border owns the reference chip, textarea, close button and actions. */
+.dq-box { position: relative; display: flex; flex-direction: column; gap: 2px; padding: 4px 6px 3px;
+  border: 1px solid var(--input); border-radius: var(--radius-md); background: var(--secondary); }
+.dq-box:focus-within { border-color: var(--ring); }
+.dq-box-main { display: flex; flex-wrap: nowrap; align-items: flex-start; gap: 4px; min-width: 0; padding-right: 18px; }
+.dq-input { flex: 1 1 8em; width: auto; min-width: 5em; min-height: 22px; max-height: 200px; resize: none; padding: 2px 2px;
+  border: 0; border-radius: 0; background: transparent; color: var(--foreground); font: var(--fs-md)/1.5 var(--font-mono); }
+.dq-input:focus-visible { outline: none; }
+.dq-close { position: absolute; top: 2px; right: 2px; z-index: 1; width: 20px; height: 20px; }
+.dq-close svg { width: 13px; height: 13px; }
+.dq-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.dq-row .btn { flex: none; }
+.dq-notice { flex: 1 1 auto; min-width: 0; color: var(--muted-foreground); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dq-notice:empty { display: none; }
+.dq-notice[data-kind="warn"] { color: var(--status-warn); }
+.dq-notice[data-kind="err"] { color: var(--status-bad); }
+/* FT44-03: the cold-cache line beside the send button, one line, cut at the end. */
+.dq-cold { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; gap: 2px; color: var(--status-warn); font-size: var(--fs-sm); white-space: nowrap; }
+.dq-cold[hidden] { display: none; }
+.dq-cold-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.dq-cold-slim { flex: none; }
+.dq-size { flex: none; color: var(--muted-foreground); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dq-size[data-kind="warn"] { color: var(--status-warn); }
+.dq-rich { flex: 0 1 auto; min-width: 0; display: inline-flex; align-items: center; color: var(--muted-foreground); font-size: var(--fs-sm); white-space: nowrap; overflow: hidden; }
+.dq-rich[hidden] { display: none; }
+/* Last sent message summary: time, real delivery state, first lines, the
+ * reference it carried, and retry/queue actions. Persists until the next send
+ * or a manual collapse. */
+.dq-last { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 2px 4px; border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--foreground) 4%, transparent); color: var(--muted-foreground); font-size: var(--fs-sm); }
+.dq-last[hidden] { display: none; }
+.dq-last-time { flex: none; font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
+.dq-status { flex: 0 1 auto; min-width: 0; color: var(--foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dq-status[data-kind="warn"] { color: var(--status-warn); }
+.dq-status[data-kind="err"] { color: var(--status-bad); }
+.dq-last-text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--foreground); }
+.dq-last-ref { flex: 0 1 auto; min-width: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--muted-foreground); }
+.dq-last-act { flex: none; padding: 0 4px; border: 0; background: transparent; color: var(--foreground);
+  font: 500 var(--fs-sm) var(--app-font-family); text-decoration: underline; cursor: pointer; }
+.dq-last-act:hover { color: var(--link); }
+.dq-last-hide { flex: none; margin-left: auto; width: 18px; height: 18px; }
+.dq-last-hide svg { width: 12px; height: 12px; }
+/* FT89-02: a pasted resume command in a fresh Agent — one line above the
+ * input: what session it names, then 在这里接着 / 照原样发送 (or why not). */
+.dq-resume { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 2px 4px; border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--foreground) 6%, transparent); color: var(--foreground); font-size: var(--fs-sm); }
+.dq-resume[hidden] { display: none; }
+.dq-resume[data-kind="missing"] { background: transparent; color: var(--muted-foreground); }
+.dq-resume-text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dq-resume-why { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--status-warn); }
+.dq-resume .btn { flex: none; font-size: var(--fs-sm); padding: 1px 6px; line-height: 14px; }
+.dq-resume-cli { flex: 0 1 auto; min-width: 0; max-width: 12em; font-size: var(--fs-sm); padding: 0 4px; height: 18px; }
+.dq-compact { gap: 2px; padding: 2px 4px; padding-right: calc(4px + var(--term-right-remainder, 0px)); }
+.dq-compact .dq-box { gap: 1px; padding: 2px 5px 1px; }
+.dq-compact .dq-box-main { gap: 3px; }
+.dq-compact .dq-input { min-height: 20px; font-size: var(--fs-md); }
+.dq-compact .dq-row { gap: 4px; }
+.dq-compact .dq-row .btn { font-size: var(--fs-sm); padding: 1px 5px; line-height: 14px; }
+.dq-compact .dq-last { padding: 1px 3px; font-size: var(--fs-xs); gap: 4px; }
+.dq-compact .dq-resume { padding: 1px 3px; gap: 4px; }
+.dq-complete { position: absolute; left: 4px; right: calc(4px + var(--term-right-remainder, 0px)); bottom: calc(100% + 4px); z-index: 5; margin: 0;
+  padding: 4px; list-style: none; max-height: 180px; overflow: auto; border: 1px solid var(--border);
+  border-radius: var(--radius-md); background: var(--popover); box-shadow: var(--shadow-pop); }
+.dq-complete li { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: var(--radius-sm);
+  font: var(--fs-md) var(--font-mono); cursor: pointer; }
+.dq-complete li[aria-selected="true"] { background: var(--accent); }
+.dq-complete svg { width: 13px; height: 13px; flex: none; }
+.dq-complete li.dq-cut { color: var(--muted-foreground); cursor: default; }
+.dq-complete .dq-slash { flex: none; }
+/* FT177-01: the 会话 group after the files. */
+.dq-complete li.dq-group { color: var(--muted-foreground); cursor: default; font-family: system-ui, sans-serif; font-size: var(--fs-sm); padding-top: 6px; border-top: 1px solid var(--border); border-radius: 0; }
+.dq-complete .dq-sess { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: system-ui, sans-serif; }
+.dq-complete .dq-slash-desc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); font-family: system-ui, sans-serif; }
+/* AG-02: the composer toggle marks a kept draft with a small dot. */
+.dq-toggle { position: relative; }
+.dq-toggle.has-draft::after { content: ''; position: absolute; top: 3px; right: 3px; width: 5px; height: 5px;
+  border-radius: 50%; background: var(--status-warn); }
+.dq-hold .dq-answer { margin-left: 6px; }
+/* AG-05: with several reference chips the row wraps, so the input keeps a
+ * usable width instead of being squeezed beside five chips. */
+.dq-box-main:has(.ac-pin) { flex-wrap: wrap; }
+/* FT23-02: 「稍后 ▾」 and the scheduled rows of the queue dialog. */
+.dq-later-btn { display: inline-flex; align-items: center; gap: 2px; }
+.dq-later-btn svg { width: 10px; height: 10px; }
+.dq-at { color: var(--foreground); font-variant-numeric: tabular-nums; }
+/* FT22-01: image chips beside the reference chips; hovering one shows the
+ * picture larger above it. */
+.dq-images { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.dq-image { position: relative; max-width: 14em; }
+.dq-thumb { flex: none; width: 18px; height: 16px; object-fit: cover; border-radius: 2px; margin-right: 2px; }
+.dq-zoom { display: none; position: absolute; left: 0; bottom: calc(100% + 4px); z-index: 20; padding: 3px;
+  border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--popover, var(--secondary)); box-shadow: var(--shadow-floating); }
+.dq-zoom img { display: block; max-width: 240px; max-height: 240px; }
+.dq-image:hover .dq-zoom { display: block; }
+.dq-box-main:has(.dq-image) { flex-wrap: wrap; }
+/* FT76-03: where Enter goes while the Agent waits on a question. */
+.dq-answer-to { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 0 2px; font-size: var(--fs-sm); color: var(--foreground);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dq-answer-to[data-mode="terminal"] { color: var(--muted-foreground); }
+/* FT172-01: 「只讨论」 switch in the composer row and its pane-head tag. */
+.dq-discuss { flex: none; font-size: var(--fs-sm); gap: 4px; }
+.dq-discuss .knob { width: 22px; height: 12px; }
+.dq-discuss .knob::after { width: 8px; height: 8px; }
+.dq-discuss-tag { flex: none; height: 18px; padding: 0 6px; line-height: 16px; border: 1px solid var(--status-warn); border-radius: var(--radius-xs); color: var(--status-warn); font-size: var(--fs-sm); }
+.dq-discuss-tag[hidden] { display: none; }
+.dq-discuss:has(> input:checked) .knob::after { transform: translateX(10px); }
+/* FT126-04: an automation message's origin, a link when Loom knows where. */
+button.dq-origin { padding: 0; border: 0; background: none; color: var(--foreground); font: inherit; cursor: pointer; text-decoration: underline dotted; }

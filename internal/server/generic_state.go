@@ -1,0 +1,281 @@
+package server
+
+// Generic agent state from terminal signals (docs/api.md v1.21 revision).
+// Agents without native hooks (engine "other" and manually started CLIs) get a
+// basic working / waiting / done state from what their terminal emits:
+//
+//   - the CLI's own OSC 7501 status, when it reports one, wins (UX-C01,
+//     program_status.go);
+//   - OSC 9/99/777 notify and BEL are attention/completion signals (OSC 9;4
+//     is progress, not a notification);
+//   - OSC 0/2 title changes are activity;
+//   - output within a few seconds is activity;
+//   - silence for a while means idle.
+//
+// This never touches claude/codex managed runs: their native hooks are exact.
+// A manual claude/codex with a bound transcript is decided by its records
+// first (manualTerminalState below).
+
+import (
+	"fmt"
+	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
+	"loom/internal/agent/state"
+	"loom/internal/ptyd"
+)
+
+const (
+	genericActive    = 3 * time.Second  // output this recent is still "working"
+	genericTitle     = 5 * time.Second  // a title change this recent is activity
+	genericSignalFor = 30 * time.Minute // a notify/bell remains actionable
+)
+
+// terminalState is the generic state shown for an unmanaged terminal.
+type terminalState struct {
+	State     state.State `json:"state,omitempty"`
+	StateText string      `json:"stateText,omitempty"`
+	StateAt   time.Time   `json:"stateAt,omitzero"`
+	Attention int         `json:"attention,omitempty"`
+}
+
+// genericTerminalState derives a state from ptyd's read-only signals and
+// what loomd read from the terminal's output (seen; ignored unless seen.ok).
+func genericTerminalState(info ptyd.Info, seen termSignals, now time.Time) terminalState {
+	if seen.ok {
+		if st, ok := programState(seen.status); ok {
+			return st
+		}
+		// An older ptyd also records OSC 9;4 progress as notifyAt.
+		info.NotifyAt = seen.notifyAt
+	}
+	lastInput := info.InputAt
+	lastActive := later(info.OutputAt, info.TitleAt)
+	if info.NotifyAt.After(lastInput) && !info.NotifyAt.Before(info.BellAt) && now.Sub(info.NotifyAt) < genericSignalFor {
+		return terminalState{State: state.Waiting, StateText: "等你回答", StateAt: info.NotifyAt, Attention: 5}
+	}
+	if info.BellAt.After(lastInput) && info.BellAt.After(info.NotifyAt) && now.Sub(info.BellAt) < genericSignalFor {
+		return terminalState{State: state.Done, StateText: "已完成", StateAt: info.BellAt, Attention: 0}
+	}
+	if !lastActive.IsZero() && (now.Sub(info.OutputAt) < genericActive || now.Sub(info.TitleAt) < genericTitle) {
+		return terminalState{State: state.Working, StateText: "运行中", StateAt: lastActive, Attention: 1}
+	}
+	if !lastActive.IsZero() {
+		return terminalState{State: state.Done, StateText: "空闲", StateAt: lastActive, Attention: 0}
+	}
+	return terminalState{}
+}
+
+// programState maps an OSC 7501 report. Text and attention match the
+// generic signals so the sidebar and the shell's notifications read the same.
+func programState(p termStatus) (terminalState, bool) {
+	switch p.State {
+	case "working":
+		return terminalState{State: state.Working, StateText: "运行中", StateAt: p.At, Attention: 1}, true
+	case "blocked":
+		return terminalState{State: state.Waiting, StateText: "等你回答", StateAt: p.At, Attention: 5}, true
+	case "done":
+		return terminalState{State: state.Done, StateText: "已完成", StateAt: p.At}, true
+	case "idle":
+		return terminalState{State: state.Done, StateText: "空闲", StateAt: p.At}, true
+	}
+	return terminalState{}, false
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// manualTerminalState is the state of a hand-started claude/codex whose
+// transcript is bound (cli_more 缺口 3): the native records decide, as for a
+// managed run, and the terminal signals only add what the records cannot
+// show. A permission prompt writes nothing to the transcript, so a
+// notification or BEL after the latest record of a turn that is still running
+// (and after the user's last input) is that prompt: 「等你回答」, never
+// 「已完成」. A BEL after a finished turn (Claude's idle reminder) keeps the
+// turn's own state. Records that prove nothing yet (a CLI before its first
+// prompt) leave the generic state.
+func manualTerminalState(snap model.Snapshot, info ptyd.Info, seen termSignals, generic terminalState, now time.Time) (terminalState, *unmanagedAsk) {
+	if len(snap.Agents) == 0 {
+		return generic, nil
+	}
+	lead := snap.Agents[0]
+	native := state.Of(snap, time.Time{}, now)
+	switch native.State {
+	case state.Waiting:
+		var ask *unmanagedAsk
+		for _, a := range snap.Agents {
+			if a.Ask != nil && !a.Status.Ended() {
+				ask = &unmanagedAsk{Kind: a.Ask.Kind, Text: a.Ask.Text, Options: a.Ask.Options}
+				break
+			}
+		}
+		return terminalState{State: state.Waiting, StateText: state.Text(native), StateAt: native.At, Attention: 5}, ask
+	case state.Working:
+		last := later(later(lead.StatusAt, lead.ActivityAt), lead.Seen)
+		notify := info.NotifyAt
+		if seen.ok {
+			notify = seen.notifyAt
+		}
+		signal := later(notify, info.BellAt)
+		if st, ok := programState(seen.status); seen.ok && ok && st.State == state.Waiting {
+			return st, nil // the CLI itself reports that it is blocked on the user
+		}
+		if signal.After(last) && signal.After(info.InputAt) && now.Sub(signal) < genericSignalFor {
+			return terminalState{State: state.Waiting, StateText: "等你回答", StateAt: signal, Attention: 5}, nil
+		}
+		return terminalState{State: state.Working, StateText: state.Text(native), StateAt: native.At, Attention: 1}, nil
+	case state.Error:
+		return terminalState{State: state.Error, StateText: state.Text(native), StateAt: native.At, Attention: state.Attention(state.Error, false, native.At, now)}, nil
+	}
+	if native.At.IsZero() {
+		return generic, nil // no turn recorded yet
+	}
+	if !native.Interrupted {
+		if question := endsAsking(lead); question != "" {
+			return terminalState{State: state.Waiting, StateText: "等你回答", StateAt: native.At, Attention: 5}, &unmanagedAsk{Kind: "question", Text: question}
+		}
+	}
+	return terminalState{State: state.Done, StateText: state.Text(native), StateAt: native.At}, nil
+}
+
+// manualLoop is a hand-started CLI's 「疑似原地打转」 and 「巡视」 at now, from
+// the tool results its native transcript recorded. Of the stuck suspicions
+// only a loop applies: without hooks, a silent CLI or a call open for long is
+// the user's own waiting, not evidence.
+func manualLoop(lead model.Agent, now time.Time) (*stuckView, *patrolView) {
+	var stuck *stuckView
+	if s := state.Stuckness(lead, now); s.Suspected && s.Reason == "loop" {
+		stuck = newStuckView(s, "")
+	}
+	return stuck, newPatrolView(lead, now)
+}
+
+// manualInputState reconciles a stale native/OSC state with the CLI after
+// user input. CLIs can draw Working before flushing the next transcript
+// record, and an OSC blocked/done report stays in the stream reader until
+// replaced. Input alone is not an answer: navigating or pasting into a
+// permission dialog must keep waiting. Use the same read-only screen and
+// prompt recognisers as delivery, at the shared source of every manual view.
+func (s *Server) manualInputState(engine string, info ptyd.Info, current terminalState, ask *unmanagedAsk, recorded bool) (terminalState, *unmanagedAsk) {
+	if engine != "claude" && engine != "codex" {
+		return current, ask
+	}
+	if ask != nil && !info.InputAt.After(current.StateAt) {
+		return current, ask // a recorded question has not received any input
+	}
+	// A fresh native completion/error wins over a screen still being drawn.
+	// Generic silence is different: a quiet CLI can still show Working.
+	if current.State != state.Waiting && !info.InputAt.After(current.StateAt) && (recorded || current.State != state.Done) {
+		return current, ask
+	}
+	screen, err := s.manualScreen(info)
+	if err != nil {
+		return current, ask
+	}
+	if providers.DialogShown(engine, screen.Lines) || engine == "claude" && providers.ClaudePermissionShown(screen.Lines) {
+		return terminalState{State: state.Waiting, StateText: "等你回答", StateAt: current.StateAt, Attention: 5}, ask
+	}
+	if providers.ComposerRunning(engine, screen.Lines, screen.CursorY) {
+		// A stream replay dates its old OSC report by OutputAt, which may
+		// already include this turn's spinner. The current screen wins even
+		// when that reconstructed timestamp is newer than the user's input.
+		at := info.InputAt
+		if at.IsZero() {
+			at = info.OutputAt
+		}
+		return terminalState{State: state.Working, StateText: "运行中", StateAt: at, Attention: 1}, nil
+	}
+	// A notification-only CLI may finish without writing a native record or
+	// clearing its old OSC status. An empty, idle input box ends that wait.
+	// A recorded question stays pending until a running turn or new records
+	// prove the answer was submitted (merely editing its draft is not enough).
+	if current.State == state.Waiting && info.InputAt.After(current.StateAt) && ask == nil && providers.ComposerIdle(engine, screen.Lines, screen.CursorX, screen.CursorY) {
+		return terminalState{State: state.Done, StateText: "空闲", StateAt: info.OutputAt}, nil
+	}
+	return current, ask
+}
+
+// silentOther refines a managed CLI without hooks whose terminal went quiet
+// (BG14-01). Quiet is not proof of an idle CLI: an approval dialog waits
+// silently too. A CLI whose screen Loom recognises (Gemini CLI) is 「等你回答」
+// while its dialog is up; one it cannot recognise is 「状态未知」, never
+// 「空闲」. A screen that cannot be read changes nothing.
+func (s *Server) silentOther(info ptyd.Info, p model.Profile, gs terminalState) terminalState {
+	if gs.State != state.Done || !info.Alive {
+		return gs
+	}
+	kind := providers.ComposerKind(p)
+	if kind == "" {
+		if gs.StateText == "空闲" {
+			gs.StateText = "状态未知"
+		}
+		return gs
+	}
+	screen, err := resumeScreen(s, info.ID)
+	if err != nil {
+		return gs
+	}
+	if providers.ComposerBlocked(kind, screen.Lines) {
+		return terminalState{State: state.Waiting, StateText: "等你回答", StateAt: gs.StateAt, Attention: 5}
+	}
+	return gs
+}
+
+// noHookWait is why Loom may not type a message into the CLI without hooks
+// in terminal id now ("" at its empty input box): every delivery into such a
+// CLI asks this right before its paste (BG14-01 queue, BG32-01 terminal
+// input). kind is providers.ComposerKind, name the CLI's display name.
+//
+// settle, for the look right before a write, waits up to noHookDraftWait for
+// the box to empty: the CLI clears it only when it has drawn the previous
+// message's Enter, which may lag the write (two sends in a row). A dialog
+// refuses at once.
+func (s *Server) noHookWait(kind, name, id string, settle bool) string {
+	if kind == "" {
+		return fmt.Sprintf("Argo 认不出 %s 的输入框，不替它输入（它没有 hook，可能停在审批框上）；请在终端里直接输入", name)
+	}
+	deadline := time.Now().Add(noHookDraftWait)
+	for {
+		screen, err := resumeScreen(s, id)
+		if err != nil {
+			return "读不到终端屏幕，没有写入"
+		}
+		if providers.ComposerIdle(kind, screen.Lines, screen.CursorX, screen.CursorY) {
+			return ""
+		}
+		if !settle || providers.ComposerBlocked(kind, screen.Lines) || time.Now().After(deadline) || !s.sleep(50*time.Millisecond) {
+			return fmt.Sprintf("%s 没停在空输入框上（可能在等你批准），回到输入框后再送达", name)
+		}
+	}
+}
+
+// noHookDraftWait bounds how long the Enter check waits for a pasted draft
+// to show in the CLI's input box: the CLI renders the paste after it reads
+// it, which under load may take longer than the paste-to-Enter delay.
+const noHookDraftWait = time.Second
+
+// noHookEnterWait is why the Enter after draft may not go to the CLI
+// without hooks in terminal id ("" once draft shows in its input box). A
+// dialog on screen refuses at once; a draft that does not show within
+// noHookDraftWait refuses too.
+func (s *Server) noHookEnterWait(kind, name, id, draft string) string {
+	refused := fmt.Sprintf("已粘贴到 %s，但它的输入框不在了（可能弹出了审批框），没有按回车", name)
+	deadline := time.Now().Add(noHookDraftWait)
+	for {
+		screen, err := resumeScreen(s, id)
+		if err != nil || providers.ComposerBlocked(kind, screen.Lines) {
+			return refused
+		}
+		if providers.ComposerOpen(kind, screen.Lines, screen.CursorY, draft) {
+			return ""
+		}
+		if time.Now().After(deadline) || !s.sleep(50*time.Millisecond) {
+			return refused
+		}
+	}
+}

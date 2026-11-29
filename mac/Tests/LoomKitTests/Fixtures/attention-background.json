@@ -1,0 +1,35 @@
+{
+  "comment": "FT149-02: /api/attention with Claude background jobs of two workspaces, first one waiting for an answer, then failed. internal/server TestBackgroundWatchFeedsAttentionAcrossWorkspaces checks the live JSON has these fields, counts and states (run ids mapped to the role names here); AgentNotificationsTests decodes both and requires a waiting notice (attach-only kind) and then an error notice for bg-ask.",
+  "blocked": {
+    "waiting": [
+      { "unread": true, "questionID": "q-bg-ask", "run": "bg-ask", "terminal": "bg-ask", "ws": "ws-a", "workspace": "支付",
+        "title": "排查 PPE", "agent": "", "name": "", "kind": "background", "question": "等你回答（input needed），接入后台会话后回答", "options": [] }
+    ],
+    "errors": 0,
+    "working": 1,
+    "agents": [
+      { "run": "bg-ask", "terminal": "bg-ask", "ws": "ws-a", "workspace": "支付", "title": "排查 PPE", "label": "Claude Code",
+        "profile": "Claude Code", "state": "waiting", "interrupted": false, "stateText": "后台会话等你回答", "unread": true,
+        "stateStartedAt": "2026-11-06T01:20:44.326000000Z", "backgroundCommands": 0, "context": "root:/work/a" },
+      { "run": "bg-run", "terminal": "bg-run", "ws": "ws-b", "workspace": "loom", "title": "修测试", "label": "Claude Code",
+        "profile": "Claude Code", "state": "working", "interrupted": false, "stateText": "后台运行中", "unread": false,
+        "stateStartedAt": "2026-11-06T01:20:40.100000000Z", "backgroundCommands": 0, "context": "root:/work/b" }
+    ],
+    "unreadable": [], "races": []
+  },
+  "failed": {
+    "waiting": [],
+    "errors": 1,
+    "working": 1,
+    "agents": [
+      { "run": "bg-ask", "terminal": "bg-ask", "ws": "ws-a", "workspace": "支付", "title": "排查 PPE", "label": "Claude Code",
+        "profile": "Claude Code", "state": "error", "interrupted": false, "stateText": "后台会话出错", "unread": false,
+        "stateStartedAt": "2026-11-06T01:22:10.500000000Z", "errorAt": "2026-11-06T01:22:10.500000000Z",
+        "error": "后台会话已失败，接入或查看最近输出了解原因", "backgroundCommands": 0, "context": "root:/work/a" },
+      { "run": "bg-run", "terminal": "bg-run", "ws": "ws-b", "workspace": "loom", "title": "修测试", "label": "Claude Code",
+        "profile": "Claude Code", "state": "working", "interrupted": false, "stateText": "后台运行中", "unread": false,
+        "stateStartedAt": "2026-11-06T01:20:40.100000000Z", "backgroundCommands": 0, "context": "root:/work/b" }
+    ],
+    "unreadable": [], "races": []
+  }
+}

@@ -1,0 +1,28 @@
+/* Agent composer add-ons (web/js/multisend.js): the 发送对象 chip and the
+ * ; snippet list (styled as the @ completion list it sits beside). */
+.ms-to { display: inline-flex; align-items: center; gap: 3px; color: var(--muted-foreground); }
+.ms-to[hidden] { display: none; }
+.ms-to svg { width: 12px; height: 12px; flex: none; }
+.ms-to.ms-many { color: var(--foreground); border-color: var(--ring); }
+.ms-snippets li { font-family: var(--app-font-family); }
+.ms-sn-name { flex: none; color: var(--foreground); }
+.ms-sn-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); font: var(--fs-sm) var(--font-mono); }
+/* FT102-01: a choice beyond this Agent is loud, with a one-click clear. */
+.ms-to.ms-many { background: color-mix(in srgb, var(--ring) 22%, var(--secondary)); font-weight: 600; }
+.ms-clear { width: 18px; height: 18px; margin-left: -4px; }
+.ms-clear[hidden] { display: none; }
+.ms-clear svg { width: 11px; height: 11px; }
+.dq-composer:has(.ms-many) .dq-send { box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring) 60%, transparent); }
+/* FT102-02: one row per target under the last-send line. */
+.ms-detail { list-style: none; margin: 0; padding: 2px 4px; display: flex; flex-direction: column; gap: 1px; font-size: var(--fs-sm); }
+.ms-detail[hidden] { display: none; }
+.ms-detail li { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.ms-detail-go { flex: 0 1 auto; min-width: 0; padding: 0 2px; border: 0; background: transparent; color: var(--foreground); font: inherit; text-align: left;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.ms-detail-go:hover:not(:disabled) { color: var(--link); text-decoration: underline; }
+.ms-detail-go:disabled { color: var(--muted-foreground); cursor: default; }
+.ms-detail li[data-kind="failed"] .ms-detail-go { color: var(--status-bad); }
+.ms-detail li[data-kind="queued"] .ms-detail-go { color: var(--status-warn); }
+/* FT136-01: the note that each target reads references from its own place. */
+.ms-refnote { flex: none; color: var(--muted-foreground); font-size: var(--fs-sm); cursor: help; text-decoration: underline dotted; }
+.ms-refnote[hidden] { display: none; }

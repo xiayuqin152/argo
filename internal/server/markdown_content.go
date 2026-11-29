@@ -1,0 +1,464 @@
+package server
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
+	"loom/internal/workspace"
+	vscodeext "loom/vscode-ext"
+)
+
+const markdownMaxBytes = 1 << 20
+
+// A file has one save transaction at a time, including through different
+// workspace aliases. External writers are checked again after staging bytes.
+var markdownSaveMu sync.Mutex
+
+type markdownSnapshot struct {
+	Text     string `json:"text"`
+	Revision string `json:"revision"`
+}
+
+func markdownRevision(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Server) markdownPath(r *http.Request) (workspace.Resolved, error) {
+	ws, err := s.workspaceOf(r.URL.Query().Get("ws"))
+	if err != nil {
+		return workspace.Resolved{}, err
+	}
+	p := r.URL.Query().Get("path")
+	ext := strings.ToLower(filepath.Ext(p))
+	if !filepath.IsAbs(p) || len(p) > 4096 || strings.ContainsAny(p, "\x00\r\n") || (ext != ".md" && ext != ".markdown") {
+		return workspace.Resolved{}, invalid("只支持工作区内的 Markdown 文件")
+	}
+	return ws.Resolve(p)
+}
+
+type markdownReader interface {
+	io.ReaderAt
+	Stat() (os.FileInfo, error)
+}
+
+func readMarkdown(f markdownReader) (markdownSnapshot, os.FileInfo, error) {
+	st, err := f.Stat()
+	if err != nil {
+		return markdownSnapshot{}, nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return markdownSnapshot{}, nil, workspace.ErrForbidden
+	}
+	if st.Size() > markdownMaxBytes {
+		return markdownSnapshot{}, nil, invalid("Markdown 编辑上限为 1 MiB")
+	}
+	b, err := io.ReadAll(io.NewSectionReader(f, 0, markdownMaxBytes+1))
+	if err != nil {
+		return markdownSnapshot{}, nil, err
+	}
+	if len(b) > markdownMaxBytes || !utf8.Valid(b) || strings.IndexByte(string(b), 0) >= 0 {
+		return markdownSnapshot{}, nil, invalid("只支持不超过 1 MiB 的 UTF-8 Markdown 文本")
+	}
+	return markdownSnapshot{Text: string(b), Revision: markdownRevision(b)}, st, nil
+}
+
+func (s *Server) markdownContent(w http.ResponseWriter, r *http.Request) {
+	res, err := s.markdownPath(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	f, err := openDownload(res.Real, true)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	defer f.Close()
+	current, _, err := readMarkdown(f)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, current)
+}
+
+// readMarkdownAt never follows a swapped final symlink. The parent directory
+// descriptor was opened component-by-component with O_NOFOLLOW.
+func readMarkdownAt(parent *os.File, name string) (markdownSnapshot, os.FileInfo, error) {
+	f, err := openMarkdownAt(parent, name, unix.O_RDONLY)
+	if err != nil {
+		return markdownSnapshot{}, nil, err
+	}
+	defer f.Close()
+	return readMarkdown(f)
+}
+
+func openMarkdownAt(parent *os.File, name string, flags int) (*os.File, error) {
+	fd, err := unix.Openat(int(parent.Fd()), name, flags|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			return nil, workspace.ErrForbidden
+		}
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
+// Identity includes the metadata a save must preserve. In particular, a hard
+// link created while staging must not be severed by the single-link exchange.
+func sameMarkdownFile(a, b os.FileInfo) bool {
+	x, y := a.Sys().(*syscall.Stat_t), b.Sys().(*syscall.Stat_t)
+	return os.SameFile(a, b) && a.Mode() == b.Mode() && x.Uid == y.Uid && x.Gid == y.Gid && x.Nlink == y.Nlink
+}
+
+// Recovery files stay private. Only a single-link replacement receives the
+// target's ownership and full mode, before that replacement can be installed.
+func stageMarkdown(parent *os.File, name, text string, metadata os.FileInfo) (err error) {
+	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer func() {
+		err = errors.Join(err, f.Close())
+		if err != nil {
+			unix.Unlinkat(int(parent.Fd()), name, 0)
+		}
+	}()
+	if _, err = io.WriteString(f, text); err != nil {
+		return err
+	}
+	if metadata != nil {
+		st, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		want, got := metadata.Sys().(*syscall.Stat_t), st.Sys().(*syscall.Stat_t)
+		if want.Uid != got.Uid || want.Gid != got.Gid {
+			if err := f.Chown(int(want.Uid), int(want.Gid)); err != nil {
+				return fmt.Errorf("无法保留 Markdown 文件的所有者：%w", err)
+			}
+		}
+		// chown and writing can clear set-id bits; chmod must be last.
+		if err := f.Chmod(metadata.Mode()); err != nil {
+			return err
+		}
+	} else if err := f.Chmod(0600); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+type markdownChanged struct {
+	current  markdownSnapshot
+	recovery string
+	original string
+}
+
+func (e *markdownChanged) Error() string {
+	message := "磁盘文件已更改，请先合并、覆盖或放弃草稿"
+	if e.original != "" {
+		message += "；保存草稿保留在 " + e.recovery + "；保存前的内容保留在 " + e.original
+	} else if e.recovery != "" {
+		message += "；回滚期间的另一份磁盘更新已保留在 " + e.recovery
+	}
+	return message
+}
+
+func markdownConflict(w http.ResponseWriter, current markdownSnapshot) {
+	writeMarkdownConflict(w, &markdownChanged{current: current})
+}
+
+func writeMarkdownConflict(w http.ResponseWriter, e *markdownChanged) {
+	writeJSON(w, http.StatusConflict, map[string]any{"error": e.Error(), "code": "file_changed", "current": e.current, "recovery": e.recovery})
+}
+
+// Exchange first, then inspect the actual file displaced by that atomic
+// operation. A second pre-rename read alone cannot protect an external write
+// between the comparison and rename. On a mismatch, exchange back. If the
+// public path changed during rollback too, keep those additional bytes in
+// temp and return its recovery path instead of silently deleting them.
+func installMarkdown(parent *os.File, name, temp, expected, candidate string, metadata os.FileInfo) (keepTemp bool, err error) {
+	if err := exchangeMarkdownFiles(parent, name, temp); err != nil {
+		return false, err
+	}
+	previous, st, readErr := readMarkdownAt(parent, temp)
+	if readErr == nil && previous.Revision == expected && sameMarkdownFile(metadata, st) && st.Sys().(*syscall.Stat_t).Nlink == 1 {
+		return false, nil
+	}
+	recovery := filepath.Join(parent.Name(), temp)
+	if err := exchangeMarkdownFiles(parent, name, temp); err != nil {
+		return true, fmt.Errorf("保存冲突，回滚失败：%w；被替换的磁盘文件保留在 %s", err, recovery)
+	}
+	staged, _, stageErr := readMarkdownAt(parent, temp)
+	keepTemp = stageErr != nil || staged.Revision != candidate
+	if !keepTemp {
+		recovery = ""
+	}
+	current, _, currentErr := readMarkdownAt(parent, name)
+	if currentErr != nil {
+		if keepTemp {
+			return true, fmt.Errorf("磁盘内容已恢复但无法读取：%w；另一份更新保留在 %s", currentErr, recovery)
+		}
+		return false, currentErr
+	}
+	return keepTemp, &markdownChanged{current: current, recovery: recovery}
+}
+
+// A linked inode cannot be replaced by rename: every other name would keep
+// the old bytes. These are the actual durable file operations, also allowing
+// the failure paths to be tested with a real file and injected I/O errors.
+type markdownLinkedFile interface {
+	markdownReader
+	io.WriterAt
+	Fd() uintptr
+	Truncate(int64) error
+	Chmod(os.FileMode) error
+	Sync() error
+}
+
+func installLinkedMarkdown(parent *os.File, name, temp string, f markdownLinkedFile, expected markdownSnapshot, metadata os.FileInfo, text string) (keepTemp bool, err error) {
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return false, fmt.Errorf("无法锁定 Markdown 文件，请稍后保存：%w", err)
+	}
+	defer unix.Flock(int(f.Fd()), unix.LOCK_UN)
+	check := func(revision string) (markdownSnapshot, error) {
+		current, st, err := readMarkdown(f)
+		if err != nil {
+			return current, err
+		}
+		public, publicSt, err := readMarkdownAt(parent, name)
+		if err != nil {
+			return current, err
+		}
+		if current.Revision != revision || public.Revision != revision || !sameMarkdownFile(metadata, st) || !sameMarkdownFile(metadata, publicSt) {
+			return public, &markdownChanged{current: public}
+		}
+		return current, nil
+	}
+	if _, err := check(expected.Revision); err != nil {
+		return false, err
+	}
+	original := temp + "-original"
+	if err := stageMarkdown(parent, original, expected.Text, nil); err != nil {
+		return false, err
+	}
+	keepOriginal := false
+	defer func() {
+		if !keepOriginal {
+			unix.Unlinkat(int(parent.Fd()), original, 0)
+		}
+	}()
+	// Both the draft (temp) and original must survive a process/device failure
+	// before modifying any alias. No automatic rollback can safely overwrite a
+	// file that an uncooperative external writer may now be changing.
+	if err := parent.Sync(); err != nil {
+		return false, err
+	}
+	if _, err := check(expected.Revision); err != nil {
+		return false, err
+	}
+	recover := func(cause error) (bool, error) {
+		keepOriginal = true
+		draftPath, originalPath := filepath.Join(parent.Name(), temp), filepath.Join(parent.Name(), original)
+		var changed *markdownChanged
+		if errors.As(cause, &changed) {
+			changed.recovery, changed.original = draftPath, originalPath
+			return true, changed
+		}
+		return true, fmt.Errorf("保存未完成；保存草稿保留在 %s；保存前的内容保留在 %s：%w", draftPath, originalPath, cause)
+	}
+	if _, err := f.WriteAt([]byte(text), 0); err != nil {
+		return recover(err)
+	}
+	if err := f.Truncate(int64(len(text))); err != nil {
+		return recover(err)
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return recover(err)
+	}
+	// A write can clear set-id bits. Preserve those bits without undoing a
+	// concurrent change of owner or ordinary permissions.
+	before, after := metadata.Sys().(*syscall.Stat_t), st.Sys().(*syscall.Stat_t)
+	if st.Mode().Perm() != metadata.Mode().Perm() || before.Uid != after.Uid || before.Gid != after.Gid {
+		current, _, readErr := readMarkdownAt(parent, name)
+		if readErr != nil {
+			return recover(readErr)
+		}
+		return recover(&markdownChanged{current: current})
+	}
+	if st.Mode() != metadata.Mode() {
+		if err := f.Chmod(metadata.Mode()); err != nil {
+			return recover(err)
+		}
+	}
+	if err := f.Sync(); err != nil {
+		return recover(err)
+	}
+	if _, err := check(markdownRevision([]byte(text))); err != nil {
+		return recover(err)
+	}
+	return false, nil
+}
+
+func (s *Server) saveMarkdownContent(w http.ResponseWriter, r *http.Request) {
+	res, err := s.markdownPath(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	var body struct {
+		Text *string `json:"text"`
+	}
+	if err := decodeStrict(r, 6*markdownMaxBytes+1024, &body); err != nil {
+		fail(w, err)
+		return
+	}
+	if body.Text == nil || len(*body.Text) > markdownMaxBytes || !utf8.ValidString(*body.Text) || strings.IndexByte(*body.Text, 0) >= 0 {
+		fail(w, invalid("需要不超过 1 MiB 的 UTF-8 Markdown text"))
+		return
+	}
+	expected := r.Header.Get("If-Match")
+	if expected == "" || expected == "*" {
+		writeError(w, http.StatusPreconditionRequired, errors.New("需要 If-Match 携带读取文件时的 revision；覆盖也需指定已查看的磁盘版本"))
+		return
+	}
+	markdownSaveMu.Lock()
+	defer markdownSaveMu.Unlock()
+	parent, err := openCanonicalPath(filepath.Dir(res.Real))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	defer parent.Close()
+	name := filepath.Base(res.Real)
+	current, st, err := readMarkdownAt(parent, name)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if current.Revision != expected {
+		markdownConflict(w, current)
+		return
+	}
+	if current.Text == *body.Text {
+		writeJSON(w, http.StatusOK, current)
+		return
+	}
+	if st.Mode().Perm()&0222 == 0 {
+		writeError(w, http.StatusForbidden, errors.New("Markdown 文件为只读，无法保存"))
+		return
+	}
+	// Opening without truncate checks actual write permission (including ACLs),
+	// and pins the inode for the linked-file path. Directory writability alone
+	// must not allow replacing a file the daemon cannot write.
+	f, err := openMarkdownAt(parent, name, unix.O_RDWR)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			writeError(w, http.StatusForbidden, fmt.Errorf("Markdown 文件不可写，无法保存：%w", err))
+		} else {
+			fail(w, err)
+		}
+		return
+	}
+	defer f.Close()
+	opened, openedSt, err := readMarkdown(f)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if opened.Revision != expected || !sameMarkdownFile(st, openedSt) {
+		markdownConflict(w, opened)
+		return
+	}
+	linked := st.Sys().(*syscall.Stat_t).Nlink > 1
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		fail(w, err)
+		return
+	}
+	temp := ".argo-markdown-" + hex.EncodeToString(random[:])
+	keepTemp := false
+	var stageMetadata os.FileInfo
+	if !linked {
+		stageMetadata = st
+	}
+	if err := stageMarkdown(parent, temp, *body.Text, stageMetadata); err != nil {
+		fail(w, err)
+		return
+	}
+	defer func() {
+		if !keepTemp {
+			unix.Unlinkat(int(parent.Fd()), temp, 0)
+		}
+	}()
+	latest, latestSt, err := readMarkdownAt(parent, name)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if latest.Revision != expected || !sameMarkdownFile(st, latestSt) {
+		markdownConflict(w, latest)
+		return
+	}
+	// Resolve the public path again: a symlink retargeted while staging must
+	// not save into the old target under a different identity.
+	resolved, err := s.markdownPath(r)
+	if err != nil || resolved.Real != res.Real {
+		if err == nil {
+			err = workspace.ErrForbidden
+		}
+		fail(w, err)
+		return
+	}
+	if linked {
+		keepTemp, err = installLinkedMarkdown(parent, name, temp, f, current, st, *body.Text)
+	} else {
+		keepTemp, err = installMarkdown(parent, name, temp, expected, markdownRevision([]byte(*body.Text)), st)
+	}
+	if err != nil {
+		var changed *markdownChanged
+		if errors.As(err, &changed) {
+			writeMarkdownConflict(w, changed)
+		} else if errors.Is(err, unix.EWOULDBLOCK) {
+			writeError(w, http.StatusConflict, err)
+		} else {
+			fail(w, err)
+		}
+		return
+	}
+	if err := parent.Sync(); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, markdownSnapshot{Text: *body.Text, Revision: markdownRevision([]byte(*body.Text))})
+}
+
+// The file editor and loom-bridge share the exact vendored Mermaid release.
+// This serves its already-embedded bytes; no second copy or CDN is needed.
+func (s *Server) markdownMermaid(w http.ResponseWriter, r *http.Request) {
+	b, err := vscodeext.LoomBridge.ReadFile("loom-bridge/mermaid.min.js")
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=0, must-revalidate")
+	w.Write(b)
+}

@@ -1,0 +1,303 @@
+/* Team orchestration (docs/api.md v1.23): role table in settings, task cards
+   in the Agents drawer, the read-only transcript pane. Text colors are the
+   app.css tokens checked by contrast.test.mjs. */
+
+.tc-report-comparison { margin-block: 12px; min-width: 0; }
+.tc-report-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 12px; }
+.tc-report-side, .tc-report-step { min-width: 0; overflow-wrap: anywhere; }
+.tc-report-comparison pre { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
+.tc-report-pair { border-top: 1px solid var(--border); padding-block: 8px; }
+.tc-report-comparison h4, .tc-report-comparison h5 { margin-block: 8px 4px; }
+.tc-report-comparison button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+
+.role-table { width: 100%; border-collapse: collapse; font-size: var(--fs-md); }
+.role-table th { text-align: left; font-weight: 500; color: var(--muted-foreground); padding: 2px 4px 4px; }
+.role-table td { padding: 3px 4px; vertical-align: middle; }
+.role-table input, .role-table select { width: 100%; height: 26px; background: var(--secondary); border: 1px solid var(--input); border-radius: var(--radius-sm); padding: 0 6px; }
+.role-table input[aria-invalid="true"], .role-table select[aria-invalid="true"] { border-color: var(--status-bad); }
+.role-table td.nm { width: 16%; min-width: 96px; }
+.role-table td.cli { width: 23%; min-width: 160px; }
+.role-table td.au { width: 19%; min-width: 110px; }
+.role-table td.ds { min-width: 140px; }
+.role-table td.ck { width: 18%; min-width: 120px; }
+.role-table td.ck input { font-family: var(--font-mono); }
+.role-table td.x { width: 28px; }
+.fixed-permission { margin-inline-start: 4px; padding: 0 5px; border: 1px solid currentColor; border-radius: var(--radius-sm); font-size: var(--fs-sm); color: var(--status-warn); }
+.permission-problem { margin-top: 4px; font-size: var(--fs-sm); color: var(--status-bad); overflow-wrap: anywhere; }
+/* Narrow windows: one role = two rows (name · CLI · level · delete, then purpose · check). */
+@media (max-width: 1100px) {
+  .role-table, .role-table tbody, .role-table tr, .role-table td { display: block; }
+  .role-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .role-table tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) minmax(0, 1fr) 28px; gap: 4px; padding: 6px 0; border-bottom: 1px solid var(--border); }
+  .role-table td { min-width: 0 !important; width: auto !important; padding: 0; }
+  .role-table td.ds { grid-column: 1 / 3; grid-row: 2; }
+  .role-table td.ck { grid-column: 3 / -1; grid-row: 2; }
+  .role-table td.x { grid-column: 4; grid-row: 1; }
+}
+.team-actions { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
+.model-tier { border-bottom: 1px solid var(--border); padding: 8px 0; }
+.model-tier summary { cursor: pointer; overflow-wrap: anywhere; }
+.model-tier-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 8px; margin: 10px 0; }
+.model-tier-fields label { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.model-tier-fields input, .model-tier-fields select { width: 100%; min-width: 0; height: 28px; background: var(--secondary); color: var(--foreground); border: 1px solid var(--input); border-radius: var(--radius-sm); padding: 0 6px; }
+.team-msg { font-size: var(--fs-md); color: var(--muted-foreground); }
+.team-msg.err { color: var(--status-bad); }
+.team-msg.warn { color: var(--status-warn); }
+.team-note { font-size: var(--fs-md); color: var(--muted-foreground); margin: 4px 0 8px; line-height: 1.5; }
+.team-note.warn { color: var(--status-warn); }
+
+.cli-list { display: flex; flex-direction: column; gap: 2px; }
+.cli-actions { display: flex; justify-content: flex-end; margin: 0 0 4px; }
+.cli-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-height: 30px; font-size: var(--fs-md); }
+.cli-row.hidden { opacity: .55; }
+.cli-row .nm { flex: none; min-width: 110px; }
+/* A long command must not push the ping/hide buttons out of the settings
+   column: the row wraps, and the command itself ellipsizes first. */
+.cli-row .cmd { color: var(--muted-foreground); font: var(--fs-sm) var(--font-mono); flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cli-row .home { color: var(--muted-foreground); font: var(--fs-sm) var(--font-mono); flex: 1 1 280px; min-width: 200px; overflow-wrap: anywhere; }
+.cli-row .src { flex: none; font-size: var(--fs-sm); color: var(--muted-foreground); border: 1px solid var(--border); border-radius: 9999px; padding: 0 6px; line-height: 16px; }
+.cli-row .res { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); }
+.cli-row .res.ok { color: var(--status-ok); }
+.cli-row .res.bad { color: var(--status-bad); }
+
+.task-card { margin: 0 0 6px 30px; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-md); font-size: var(--fs-md); display: flex; flex-direction: column; gap: 4px; }
+.task-card.detail { margin: 0 0 10px; }
+.task-card .tc-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.tc-badge { border-radius: 9999px; padding: 0 7px; line-height: 18px; font-size: var(--fs-sm); background: var(--secondary); color: var(--muted-foreground); }
+.tc-badge.ok { color: var(--status-ok); }
+.tc-badge.warn { color: var(--status-warn); }
+.tc-badge.bad, .tc-badge.error { color: var(--status-bad); }
+.tc-badge.active { color: var(--foreground); }
+.tc-badge.complete { color: var(--status-ok); }
+.task-card .tc-sum { line-height: 1.5; white-space: pre-wrap; }
+.task-card .tc-err { color: var(--status-bad); line-height: 1.5; word-break: break-word; }
+/* Protocol errors keep the original wrapping line and an inline copy action. */
+.task-card .tc-protocol-error .err-view { display: inline; }
+.task-card .tc-protocol-error .err-summary::after { content: '：'; }
+.task-card .tc-protocol-error .err-detail { color: inherit; }
+.task-card .tc-protocol-error .err-raw { display: inline; margin: 0; max-height: none; overflow: visible; white-space: normal; word-break: inherit; font: inherit; color: inherit; }
+.task-card .tc-protocol-error .err-actions { display: inline; margin-left: 4px; white-space: nowrap; }
+.task-card .tc-protocol-error .err-copy { height: 1.5em; padding: 0 4px; vertical-align: baseline; }
+.task-card .tc-hint { color: var(--status-warn); }
+.task-card .tc-hint.ok { color: var(--status-ok); }
+.task-card .tc-hint.bad { color: var(--status-bad); }
+/* FT29-05: the latest mutation check, toned by its verdict. */
+.task-card .tc-mutation { line-height: 1.5; word-break: break-word; }
+.task-card .tc-mutation.ok { color: var(--status-ok); }
+.task-card .tc-mutation.bad { color: var(--status-bad); }
+.task-card .tc-mutation.warn { color: var(--status-warn); }
+.task-card .tc-mutation.active { color: var(--muted-foreground); }
+.task-card .tc-list { display: flex; flex-direction: column; gap: 1px; }
+.task-card .tc-list .list-row { min-height: 22px; padding: 1px 6px; }
+.task-card .tc-v { display: flex; gap: 6px; font: var(--fs-md) var(--font-mono); }
+.task-card .tc-v .ok { color: var(--status-ok); }
+.task-card .tc-v .bad { color: var(--status-bad); }
+.task-card .tc-v .cmd { min-width: 0; word-break: break-all; }
+/* FT29-02: what the execution's own process says, after the worker's claim. */
+.task-card .tc-vx { flex: none; font-size: var(--fs-sm); color: var(--muted-foreground); }
+.task-card .tc-vx.ok { color: var(--status-ok); }
+.task-card .tc-vx.warn { color: var(--status-warn); }
+.task-card .tc-vx.bad { color: var(--status-bad); }
+/* FT29-01: Argo's check badge opens the check.log tail inside the card. */
+button.tc-badge.tc-check { cursor: pointer; }
+button.tc-badge.tc-check:hover { background: var(--accent); }
+.tc-confirm pre { margin: 6px 0; padding: 6px 8px; background: var(--secondary); border-radius: var(--radius-sm); font: var(--fs-md)/1.45 var(--font-mono); white-space: pre-wrap; word-break: break-all; }
+.task-card .tc-check-log pre { margin: 0; max-height: 200px; overflow: auto; padding: 4px 6px; background: var(--secondary); border-radius: var(--radius-sm); font: var(--fs-sm)/1.45 var(--font-mono); white-space: pre-wrap; word-break: break-all; }
+/* FT115-02: a failed check's last lines on the card, without opening the log */
+.task-card .tc-check-fail pre { margin: 0; padding: 4px 6px; border-left: 2px solid var(--status-bad); background: var(--secondary); border-radius: var(--radius-sm); font: var(--fs-sm)/1.45 var(--font-mono); white-space: pre-wrap; word-break: break-all; }
+.dialog.check-fix-dialog { width: min(720px, 94vw); }
+.check-fix-dialog textarea.text { height: auto; min-height: 16em; padding: 6px 8px; resize: vertical; font: var(--fs-md)/1.45 var(--font-mono); white-space: pre-wrap; box-sizing: border-box; }
+.task-card .tc-chain { display: flex; flex-wrap: wrap; gap: 6px; }
+.task-card .tc-chain button { color: var(--link); font-size: var(--fs-md); text-decoration: underline; }
+.task-card .tc-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.tr-pane .pane-head .ro { font-size: var(--fs-sm); color: var(--muted-foreground); border: 1px solid var(--border); border-radius: var(--radius-xs); padding: 0 4px; }
+
+/* v1.33 requirement ledger: a compact pill in the team header and its dialog. */
+.asp-title-row { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; }
+.asp-title-row .asp-title { margin: 0; }
+.ledger-pill { border: 1px solid var(--border); border-radius: 9999px; padding: 1px 9px; font-size: var(--fs-md); line-height: 18px; color: var(--muted-foreground); background: var(--secondary); }
+.ledger-pill:hover { color: var(--foreground); }
+.ledger-list { display: flex; flex-direction: column; gap: 6px; max-height: min(60vh, 520px); overflow: auto; margin: 8px 0; }
+.ledger-row { border: 1px solid var(--border); border-radius: var(--radius-md); padding: 5px 8px; display: flex; flex-direction: column; gap: 5px; }
+.ledger-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ledger-sum { flex: 1; min-width: 0; font-size: var(--fs-md); line-height: 1.45; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ledger-id { flex: none; color: var(--muted-foreground); font: var(--fs-sm) var(--font-mono); }
+.ledger-status { flex: none; font-size: var(--fs-md); max-width: 92px; }
+/* FT159-01/02: 定位原话 and the split box under a ledger row */
+.ledger-extra:empty { display: none; }
+.ledger-extra { display: flex; flex-direction: column; gap: 5px; }
+.ledger-split.text { height: auto; min-height: 5em; padding: 5px 8px; resize: vertical; font-size: var(--fs-md); line-height: 1.45; }
+.ledger-split-acts { display: flex; gap: 6px; }
+.ledger-fields { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.ledger-fields:empty { display: none; }
+.ledger-fields .text { font-size: var(--fs-md); min-width: 120px; flex: 1; }
+.ledger-hint { font-size: var(--fs-sm); color: var(--status-warn); }
+.ledger-hint:empty { display: none; }
+.ledger-hint.err { color: var(--status-bad); }
+.ledger-dispatch { display: flex; flex-direction: column; gap: 10px; padding: 12px; margin-top: 10px; border: 1px solid var(--border); border-radius: var(--radius-md); }
+.ledger-dispatch h3, .ledger-dispatch p { margin: 0; }
+.ledger-dispatch ul { max-height: 150px; overflow: auto; margin: 0; padding-left: 20px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ledger-dispatch label { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.ledger-dispatch textarea { width: 100%; }
+.ledger-dispatch select { max-width: 100%; }
+.ledger-dispatch-receipt { overflow-wrap: anywhere; }
+.ledger-dispatch-receipt:empty { display: none; }
+.ledger-assignment { align-self: flex-start; max-width: 100%; white-space: normal; text-align: left; }
+
+/* UT-13: a team member's task is one fixed-height line in the list. */
+.task-card.compact { display: flex; flex-direction: row; align-items: center; gap: 6px; height: 26px; padding: 0 8px; overflow: hidden; white-space: nowrap; cursor: pointer; }
+.task-card.compact .tc-line { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted-foreground); }
+.task-card.compact .tc-line.warn { color: var(--status-warn); }
+.task-card.compact .tc-line.bad { color: var(--status-bad); }
+.task-card.compact .btn.sm { height: 20px; flex: none; }
+.task-card.compact .tc-id { flex: none; font: var(--fs-sm) var(--font-mono); color: var(--muted-foreground); }
+/* FT89-01: task limits and the 「提醒 LD 补满」 reminder in the team header */
+.keep-full { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.keep-full:empty { display: none; }
+.kf-bar { display: flex; align-items: center; gap: 6px; font-size: var(--fs-md); color: var(--status-warn); }
+.kf-chip { font-size: var(--fs-sm); padding: 0 5px; border: 1px solid var(--border); border-radius: 8px; background: transparent; color: inherit; cursor: pointer; white-space: nowrap; }
+/* FT176-01: the limits pill opens the limits form */
+button.kf-cap { border: 0; font-family: inherit; cursor: pointer; }
+button.kf-cap:hover { color: var(--foreground); }
+.limits-dialog .limits-row { display: grid; grid-template-columns: minmax(0, 1fr) 72px 24px; gap: 6px; align-items: center; margin: 4px 0; }
+.limits-dialog .form-row input { width: 96px; }
+/* FT150-02: a Leader running with an older lead prompt */
+.asp-title-row { flex-wrap: wrap; }
+.lead-stale-box { order: 9; flex-basis: 100%; font-size: var(--fs-md); display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+/* 主 Agent 提示词 (FT77-02) */
+.lead-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--fs-md); }
+.lead-acts { display: inline-flex; gap: 6px; }
+.lead-dialog { width: min(820px, 92vw); }
+.lead-text { width: 100%; box-sizing: border-box; font-family: var(--font-mono, monospace); font-size: var(--fs-md); line-height: 1.5; resize: vertical; }
+
+/* LD workspace: the outline remains usable while details load independently. */
+.agent-session-body:has(> .team-workspace) { padding: 0; overflow: hidden; }
+.team-workspace { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.team-toolbar { display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--border); flex: none; }
+.team-heading, .team-filters { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.team-filters > .btn.sm { height: 28px; justify-content: center; }
+.team-heading h2 { font-size: var(--fs-lg); margin: 0; font-weight: 550; }
+.team-count { font-size: var(--fs-sm); white-space: nowrap; color: var(--muted-foreground); }
+.team-count.running { color: var(--agent-working); }
+.team-count.waiting { color: var(--agent-question-text); }
+.team-compact-count { display: none; flex: 0 0 36px; width: 36px; text-align: center; overflow: hidden; text-overflow: ellipsis; }
+.team-search { width: 190px; min-width: 0; height: 28px; font-size: var(--fs-md); }
+.team-state-filter { flex: none; width: 96px; height: 28px; padding: 0 6px; font-size: var(--fs-md); }
+.team-view-mode { flex: none; width: 82px; height: 28px; padding: 0 6px; font-size: var(--fs-md); }
+.team-columns { display: grid; grid-template-columns: minmax(280px, 42%) minmax(0, 1fr); flex: 1; min-height: 0; }
+.team-outline { overflow-y: auto; min-width: 0; border-right: 1px solid var(--border); padding: 8px; }
+.team-outline-label { color: var(--muted-foreground); font-size: var(--fs-sm); padding: 12px 10px 6px; }
+.team-report-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.team-report-actions label { font-size: var(--fs-md); }
+.team-report-hit { border-bottom: 1px solid var(--border); padding: 10px 2px; overflow-wrap: anywhere; }
+.team-report-open { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; width: 100%; text-align: start; color: var(--foreground); background: none; border: 0; padding: 4px 0; cursor: pointer; }
+.team-report-open:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.team-report-match { margin-top: 6px; font-size: var(--fs-md); white-space: pre-wrap; }
+.team-report-match .btn { margin-inline-start: 6px; }
+.team-model-group { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; padding: 6px 10px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--fs-sm); text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.team-model-group:hover { background: var(--secondary); color: var(--foreground); }
+.team-model-group:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+.team-model-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.team-task { display: flex; gap: 6px; align-items: flex-start; padding: 9px 10px; border: 1px solid transparent; border-radius: var(--radius-sm); cursor: pointer; min-width: 0; }
+.team-task:hover { background: var(--secondary); }
+.team-task[aria-selected="true"] { border-color: var(--border); background: var(--secondary); box-shadow: inset 2px 0 var(--ring); }
+.team-task:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+.team-disclosure { flex: 0 0 16px; width: 16px; padding: 0; border: 0; background: transparent; color: var(--muted-foreground); line-height: 20px; text-align: center; }
+button.team-disclosure { cursor: pointer; }
+.team-task-copy { min-width: 0; flex: 1; }
+.team-task-name { display: block; font-size: var(--fs-md); line-height: 1.5; overflow-wrap: anywhere; white-space: normal; }
+.team-task-meta { display: flex; flex-wrap: wrap; gap: 2px 10px; font-size: var(--fs-sm); line-height: 1.5; margin-top: 2px; color: var(--muted-foreground); }
+.team-task-model { color: var(--foreground); overflow-wrap: anywhere; }
+.team-task-match { display: block; color: var(--agent-question-text); font-size: var(--fs-sm); line-height: 1.5; }
+.team-task-state.running, .team-task-state.starting { color: var(--agent-working); }
+.team-task-state.waiting { color: var(--agent-question-text); }
+.team-task-state.complete { color: var(--agent-done); }
+.team-task-state.bad, .team-task-state.error { color: var(--status-bad); }
+.team-task-state.warn { color: var(--status-warn); }
+.team-history-toggle { display: block; padding: 12px 10px; width: 100%; text-align: left; background: transparent; border: 0; color: var(--muted-foreground); font: inherit; cursor: pointer; }
+.team-history-toggle:hover { color: var(--foreground); }
+.team-selection { overflow: auto; padding: 22px 24px 40px; min-width: 0; }
+.team-detail-find { position: absolute; z-index: 6; width: 340px; border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: var(--shadow-edge); }
+::highlight(team-detail-hit) { background-color: var(--data-match); color: var(--foreground); }
+::highlight(team-detail-active) { background-color: var(--ring); color: var(--background); }
+.team-detail-heading { margin-bottom: 16px; }
+.team-eyebrow { color: var(--muted-foreground); font-size: var(--fs-sm); }
+.team-detail-heading h2 { font-size: var(--fs-xl); line-height: 1.45; font-weight: 550; margin: 0 0 8px; overflow-wrap: anywhere; }
+.team-detail-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.team-detail-id { display: inline-flex; align-items: center; gap: 2px; min-width: 0; color: var(--muted-foreground); font-size: var(--fs-sm); }
+.team-detail-id-text { font: var(--fs-sm) var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 320px; }
+.team-id-copy { width: 22px; height: 22px; align-self: center; }
+.team-id-copy svg { width: 13px; height: 13px; }
+.team-detail-section { margin: 0 0 16px; }
+.team-detail-section h3 { margin: 0 0 8px; font-size: var(--fs-md); color: var(--muted-foreground); font-weight: 500; }
+.team-detail-section p { margin: 0; font-size: var(--fs-md); line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.team-result-heading { margin: 0 0 8px; font-size: var(--fs-md); font-weight: 600; }
+.team-detail-note, .team-member-usage, .team-round-history { margin: 16px 0; font-size: var(--fs-md); color: var(--muted-foreground); }
+.team-round-history summary, .team-member-usage summary, .team-detail-note summary { cursor: pointer; }
+.team-detail-note p { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; color: var(--foreground); }
+.team-member-process ul { padding-left: 20px; overflow-wrap: anywhere; line-height: 1.65; }
+.team-selection .task-card.detail { padding: 10px 12px; gap: 8px; overflow-wrap: anywhere; }
+.team-selection .tc-attention { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.team-selection .tc-execution, .team-selection .tc-files { font-size: var(--fs-sm); color: var(--muted-foreground); }
+.team-selection .tc-execution summary, .team-selection .tc-files summary { cursor: pointer; }
+.team-selection .tc-execution .tc-head, .team-selection .tc-files .tc-list { margin-top: 8px; }
+.team-selection .tc-v { flex-wrap: wrap; }
+.team-round-history button { margin: 8px 8px 0 0; }
+.team-empty { color: var(--muted-foreground); padding: 8px 10px; font-size: var(--fs-md); }
+.team-load-error { padding: 8px 10px; border: 1px solid var(--status-warn); border-radius: var(--radius-sm); color: var(--status-warn); margin-bottom: 16px; font-size: var(--fs-md); }
+.team-load-error button { margin-left: 8px; }
+/* Worker board: the workspace board's lanes/cards, driven by execution facts. */
+.team-layout-switch { flex: none; }
+.team-columns:has(> .team-board-wrap) { grid-template-columns: minmax(0, 3fr) minmax(300px, 2fr); }
+.team-board-wrap { overflow: auto; }
+.team-board-lead { max-width: 100%; margin: 0 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Reflow all five lanes within the outline; even the last row fills its width. */
+.team-board { display: flex; flex-wrap: wrap; min-width: 0; min-height: 0; align-content: start; }
+.team-lane { flex: 1 1 212px; }
+.team-lane .ov-lane-head { height: auto; min-height: 24px; flex-wrap: wrap; }
+.team-lane .ov-lane-count { flex: none; }
+.team-lane[data-lane="waiting"] { --ws-status-color: var(--agent-question-text); }
+.team-lane[data-lane="running"] { --ws-status-color: var(--agent-working); }
+.team-lane[data-lane="attention"] { --ws-status-color: var(--status-bad); }
+.team-lane[data-lane="reported"] { --ws-status-color: var(--status-ok); }
+.team-lane[data-lane="ended"] { --ws-status-color: var(--muted-foreground); }
+.team-worker-card { cursor: pointer; transition: none; }
+.team-worker-card[aria-current="true"] { border-color: var(--ring); background: var(--accent); box-shadow: inset 2px 0 var(--ring); }
+.team-worker-card:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
+.team-worker-name { display: block; flex: none; white-space: normal; overflow: visible; overflow-wrap: anywhere; line-height: 1.45; }
+.team-worker-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; font-size: var(--fs-sm); }
+.team-worker-round { margin-left: auto; flex: none; color: var(--muted-foreground); font-size: var(--fs-xs); white-space: nowrap; }
+.team-worker-meta { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 2px 8px; padding-top: 6px; border-top: 1px solid var(--border); min-width: 0; color: var(--muted-foreground); font-size: var(--fs-sm); line-height: 1.45; }
+.team-worker-cli { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.team-worker-cli .logo { width: 12px; height: 12px; flex: none; }
+.team-worker-cli > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.team-worker-model { grid-column: 1 / -1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--foreground); }
+.team-worker-level { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+.team-worker-flag.bad, .team-worker-flag.error { color: var(--status-bad); }
+.team-worker-flag.warn { color: var(--status-warn); }
+.team-worker-progress { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; color: var(--muted-foreground); font-size: var(--fs-md); line-height: 1.45; }
+.team-worker-progress.bad { color: var(--status-bad); }
+.team-worker-progress.warn { color: var(--status-warn); }
+.team-worker-result { align-self: flex-start; padding: 1px 5px; border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--muted-foreground); font-size: var(--fs-xs); }
+
+@container pane (max-width: 850px) {
+  .team-columns { grid-template-columns: minmax(230px, 42%) minmax(0, 1fr); }
+  .team-selection { padding: 16px; }
+}
+@container pane (max-width: 540px) {
+  .team-columns { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(150px, 40%) minmax(0, 1fr); }
+  .team-outline { border-right: 0; border-bottom: 1px solid var(--border); }
+}
+/* The existing pane container follows split width independently of viewport. */
+@container pane (max-width: 600px) {
+  .team-toolbar { flex-wrap: nowrap; overflow-x: auto; gap: 4px; padding: 10px 4px; }
+  .team-heading { display: none; }
+  .team-compact-count { display: block; }
+  .team-filters { flex: 1 1 0; gap: 4px; }
+  .team-search { min-width: 32px; }
+}
+@container pane (max-width: 850px) {
+  .team-columns:has(> .team-board-wrap) { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(260px, 55%) minmax(0, 1fr); }
+  .team-board-wrap { border-right: 0; border-bottom: 1px solid var(--border); }
+}

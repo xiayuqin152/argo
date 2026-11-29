@@ -1,0 +1,19 @@
+[
+  {
+    "id": "upstream-refresh",
+    "match": "(?i)(no (?:other )?eligible upstream account|refresh_required)",
+    "description": "重连本地模型网关上游（示例）",
+    "command": [
+      "gateway-recover-upstream"
+    ]
+  },
+  {
+    "id": "dns-flush",
+    "match": "(?i)(ENOTFOUND|EAI_AGAIN|getaddrinfo|name resolution)",
+    "description": "清空本地 DNS 缓存（Linux 示例）",
+    "command": [
+      "resolvectl",
+      "flush-caches"
+    ]
+  }
+]

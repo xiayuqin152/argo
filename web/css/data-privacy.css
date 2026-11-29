@@ -1,0 +1,15 @@
+/* Settings › 数据与隐私 (FT14-02). Reuses the settings rows; only the size
+   column, the path line and the group heads need layout. */
+.dp-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+.dp-head h3 { margin: 0; }
+.dp-group + .dp-group { margin-top: 12px; }
+.dp-group-title { margin: 0 0 4px; font-size: var(--fs-md); font-weight: 500; color: var(--muted-foreground); }
+.dp-row { align-items: flex-start; }
+.dp-row .lbl { min-width: 0; }
+.dp-path { font-family: var(--font-mono); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.dp-error { color: var(--status-bad); }
+.dp-size, .dp-state { flex: none; min-width: 64px; text-align: right; font-size: var(--fs-md); font-variant-numeric: tabular-nums; padding-top: 2px; }
+.dp-state { color: var(--muted-foreground); }
+.dp-state[data-state="已开启"] { color: var(--foreground); }
+.dp-state[data-state="未能读取"] { color: var(--status-bad); }
+.dp-note { margin-top: 4px; }

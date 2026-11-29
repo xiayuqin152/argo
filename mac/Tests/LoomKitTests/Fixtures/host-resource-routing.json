@@ -1,0 +1,12 @@
+{
+  "pageHostID": "9af8dbd6-c0df-4474-a5cd-92ce22eea77e",
+  "remoteHostID": "c12b8cde-684f-4896-bfef-f2ca118cca8d",
+  "directory": [
+    { "id": "9af8dbd6-c0df-4474-a5cd-92ce22eea77e", "kind": "local", "state": "online", "name": "本地" },
+    { "id": "c12b8cde-684f-4896-bfef-f2ca118cca8d", "kind": "remote", "state": "online", "name": "开发机" }
+  ],
+  "resources": [
+    { "id": "9af8dbd6-c0df-4474-a5cd-92ce22eea77e", "name": "本地", "current": true, "connected": true, "local": true },
+    { "id": "c12b8cde-684f-4896-bfef-f2ca118cca8d", "name": "开发机", "current": false, "connected": true, "local": false }
+  ]
+}

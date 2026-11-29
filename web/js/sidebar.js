@@ -1,0 +1,2025 @@
+import { scheduledText } from './agent-wakes.js';
+import { terminalContinueText } from './terminal-continue-model.js';
+// Project → Workspace → Agent navigation. Root/task contexts retain their
+// identities and are available on demand in the directory picker and Cmd+K.
+import { h, icon, $$, bus, store, isMac, cliLabel, cliLogo, debounce, soon, stamp, patchChildren, timeTag, basename } from './util.js';
+import { fullText, whenText } from './time-text.js';
+import { hasCap, CAP } from './caps.js';
+import { api, apiFor, ApiError } from './api.js';
+import { app, saveUiNow, refreshProjectViews, hostFocused, isFocusedWs, stampHost, whileRemovingRoots } from './state.js';
+import { activeHostID, HostScopedMap, pageHostID, sameHostID } from './host-client.js';
+import { beginNavigation, navigationIntent } from './navigation.js';
+import { hostViews, hostView, catalogOf, catalogIssue, hostAction, retryCatalog, appendCatalog, noteCatalog, loadCatalog } from './hosts.js';
+import { ageText, ambiguousProjectNames, stateText } from './hosts-model.js';
+import { authFailed } from './host-auth.js';
+import { inNativeShell } from './bridge.js';
+import { activeSlot, storageSlot } from './host-storage.js';
+import { buildTree, rootKey, allContexts, searchContexts, focusPaths, focusFilter as treeFocus, contextDetail, repoHintFolders, repoHintText, directoryRows, switcherContexts, switcherKey, CTX_MRU_KEY } from './contexts.js';
+import { modal, pickFolder, contextMenu, confirmDialog, toast, promptDialog, toastError } from './ui.js';
+import { agentsByContext, renameAgentDialog } from './agents.js';
+import { openPlan } from './agentplan.js';
+import { showError } from './error-detail.js';
+import { gitOpBadge } from './git-op.js';
+import { opsOf, opText } from './git-op-model.js';
+import { sparseRoots, sparseLabel, sparseTitle } from './sparse-model.js';
+import { planOf, chipLabel, chipText } from './agentplan-model.js';
+import { continueChip } from './agentcontinue.js';
+import { contextsWithTerminals, statusEl, focusTerminal, openTerminal, terminalFocusPending, currentTerminalId, closeTerminal, queueNoteOf, sshDrops, reconnectAllSsh, workspaceSettling, paneOf, startRowDrag, rowDragEnded, recordClosedTerminals, showOnPress, applyTerminalTitle } from './terminals.js';
+import { deleteText, closedRecords, deletedRow, deleteNotices } from './wsdelete-model.js';
+import { projectRootRemovalText } from './project-root-model.js';
+import { shortcutOf } from './commands.js';
+import { uiStatus, stateLabel, attention, asking, wakeupOf } from './agentstate.js';
+import { riskyTip } from './effects-model.js';
+import { agentRows, sidebarGroupItem, agentBusy, agentWaiting, agentDisplayStatus, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, rowTitle, agentNameTags, tagsByRun, taggedName, selectsOnPress, rowWord, rowAge, rowModel, topicParts, nextRowTick, enterTarget, justStarted } from './sidebar-model.js';
+import { leadBadge, workerCounts } from './lead-badge-model.js';
+import { setRunTags } from './agent-name.js';
+import { cacheSoonText } from './usage.js';
+import { startClock } from './name-tags.js';
+import { handedText } from './fork-model.js';
+import { closePaneText } from './close-text.js';
+import { idleAgents, retireConfirmed } from './retire-model.js';
+import { interruptItem } from './interrupt.js';
+import { restartItem } from './restart.js';
+import { taskMenuItems, workspaceTaskItems, retireTasksDialog } from './tasks.js';
+import { withNew } from './whats-new.js';
+import { createImeGuard, bindImeGuard } from './ime.js';
+import { setupMenuItems } from './worktreesetup.js';
+import { withBackgroundAgents, backgroundControls, backgroundRow } from './background.js';
+import { deferRender } from './press.js';
+import { captureFocusTarget, findFocusTarget } from './focus.js';
+import { count } from './perf.js';
+import { errorLine } from './error-model.js';
+import { endReason, earlyEnd } from './end-reason-model.js';
+import { pendingText } from './restore-model.js';
+import { HOOK_FAILURE_TEXT, RESTART_LABEL, hookFailureTitle, saidParts, runningWorkflows, workflowLine } from './agent-insight-model.js';
+import { askText, unmanagedAgents } from './manual-agents.js';
+import { acknowledgeWaiting } from './agentstate.js';
+import { requirementLine } from './taskflow-model.js';
+import { answerable, answerMenuItems } from './agent-answer.js';
+import { initBgTasks } from './bgtasks.js';
+import { agentNotifyItems, workspaceNotifyItems } from './agentnotify.js';
+import { agentBudgetItems } from './agentbudget.js';
+import { awayTip } from './away.js';
+import { openSettings } from './settings.js';
+import { openWorkspaceDetails } from './workspace-notes.js';
+import { hasDetails, detailsText } from './workspace-notes-model.js';
+import { workspaceStatusItems, workspaceStatusMark, setWorkspaceStatus } from './workspace-status.js';
+import { workspaceStatusLabel, newWorkspaceStatusHint } from './workspace-status-model.js';
+import { openInAppItems } from './open-in-app.js';
+import { workspaceLineage, visibleLineage } from './workspace-lineage-model.js';
+import { initWorkspaceLineage, workspaceLineageItems } from './workspace-lineage.js';
+import { orderedProjects, pinnedItems } from './project-layout-model.js';
+import { workspacePinItems } from './project-layout.js';
+import { repoImportPanel } from './repo-import.js';
+import { externalSessionsGroup } from './external-sessions.js';
+
+let el, treeEl, searchEl, hooks, projectCountEl;
+let loadError = null;
+// Until the first Project/Workspace list answers, an empty list is not 「暂无项目」:
+// a slow first read showed that empty state (and a 0 count) for a round trip.
+let listsRead = false;
+bus.on('workspace-lists', () => { listsRead = true; });
+let q = '';
+let focusKey = null;
+let renaming = null;
+let renameRenderPending = false;
+let groups = new Map(); // project id -> {key, drawn, nodes}: last render's rows of that project (W8)
+const groupSig = (v) => { try { return JSON.stringify(v); } catch { return null; } };
+// The rows each cached group now has in the tree. Outside render() on
+// purpose: a closure in render() over the placed nodes would put them in the
+// scope every row handler of that render keeps, and a kept group's handlers
+// then hold the previous render's rows, which hold theirs (soak-web: +4
+// detached rows per workspace switch, int45).
+function keptGroups(next, placed) {
+  const kept = new Map();
+  for (const [id, g] of next) kept.set(id, { key: g.key, drawn: g.drawn, nodes: placed.slice(g.start, g.end) });
+  return kept;
+}
+let navSeq = 0;
+// Every workspace's terminals, used only to render Agent rows. The active
+// workspace's terminal lifecycle stays owned by terminals.js.
+const agentTerminalCache = new HostScopedMap(); // 'all' -> every workspace's terminals, per host
+let terminalMissed = false;
+let terminalSeq = 0;
+let terminalRead = null;
+bus.on('terminal-will-focus', () => { navSeq++; });
+bus.on('terminal-focus', () => { navSeq++; pickedAgent = null; });
+bus.on('workspace', () => { pickedAgent = null; });
+bus.on('host', () => { pickedAgent = null; });
+let pickedAgent = null; // a sidebar selection independent from the visible terminal
+// The Agent an Agent-row click is taking the view to: the tree shows it as
+// the current row until the focus lands (any focus event ends it), so the
+// row pressed (N7) does not hand the mark to its workspace for the switch.
+let landing = null; // { ws, id, seq }
+const landingOn = () => (landing && landing.seq === navSeq && landing.ws === app.wsId ? landing.id : null);
+// N7: a left press on a Workspace or Agent row selects it in the press's own
+// frame and an Agent row of the context on screen shows its pane
+// (showOnPress); the click then runs the row's action, whose render takes
+// over. Only attributes change: the tree is press-deferred (press.js) and its
+// order held under the pointer (OR-006). A press that ends without that click
+// (a drag, a release elsewhere, a cancel) puts the marks and the pane back.
+let pressed = null; // { row, was: [[row, aria-selected]], undo }
+function pressSelect(e) {
+  const r = e.target.closest('.t-row');
+  if (!r || !r.matches('.agent-row, .ws-row') || !selectsOnPress(e) || e.target.closest('.row-actions, button, input, a, .tw')) return;
+  if (r.classList.contains('ws-row') && r.dataset.ws === app.wsId) return; // its click changes no current row
+  unpress();
+  const all = rows();
+  const was = all.map((x) => [x, x.getAttribute('aria-selected')]);
+  for (const x of all) x.setAttribute('aria-selected', String(x === r));
+  // The rows now differ from what the last render built: a cached project the
+  // next render finds unchanged (W8) must not hand these nodes back.
+  groups = new Map();
+  for (const card of treeEl.querySelectorAll('.ws-card')) delete card._sidebarKey;
+  for (const x of all) delete x._sidebarKey;
+  // B5: 点侧栏 Agent 行默认只选中、不跳转主视图（设置「侧栏点击跟随」默认关）；
+  // 显式开启后才恢复自动跟随切换到该 Agent 终端。
+  const undo = app.settings.sidebarFollowOnPress && r.dataset.kind === 'agent' && r.dataset.ws === app.wsId ? showOnPress(r.dataset.id.slice('agent:'.length)) : null;
+  pressed = { row: r, was, undo };
+}
+function unpress() {
+  const p = pressed;
+  pressed = null;
+  if (!p) return;
+  p.undo?.();
+  for (const [x, v] of p.was) if (x.isConnected) x.setAttribute('aria-selected', v);
+}
+// Collapsed project / workspace ids are the focused host's own: the same id on
+// another host is another row. Each host's set is read from its storage key once.
+const COLLAPSED_PROJECTS = 'loom.sidebar.projects.collapsed';
+const COLLAPSED_WORKSPACES = 'loom.sidebar.workspaces.collapsed';
+const collapsedSets = new Map(); // host-scoped storage key -> Set
+function collapsedOf(base, hostID = activeHostID()) {
+  const key = storageSlot(base, hostID);
+  let set = collapsedSets.get(key);
+  if (!set) { set = new Set(store.get(key, [])); collapsedSets.set(key, set); }
+  return set;
+}
+const collapsedProjects = (hostID) => collapsedOf(COLLAPSED_PROJECTS, hostID);
+const collapsedWorkspaces = (hostID) => collapsedOf(COLLAPSED_WORKSPACES, hostID);
+const saveCollapsed = (hostID = activeHostID()) => store.set(storageSlot(COLLAPSED_PROJECTS, hostID), [...collapsedProjects(hostID)]);
+const saveCollapsedWorkspaces = (hostID = activeHostID()) => store.set(storageSlot(COLLAPSED_WORKSPACES, hostID), [...collapsedWorkspaces(hostID)]);
+const rows = () => $$('.t-row', treeEl);
+// ST-02: while the pointer is over the sidebar, Agent rows keep the order
+// they were drawn in (wsId -> row keys); `moved` says a newer order waits.
+let hold = null;
+const HOLD_IDLE = 1500; // a resting pointer is not aiming any more
+let holdTimer = 0;
+function releaseHold() {
+  clearTimeout(holdTimer);
+  const moved = hold?.moved;
+  hold = null;
+  if (moved) renderSoon();
+}
+function holdRows(wsId, items) {
+  if (!hold) return items;
+  const next = heldOrder(items, hold.order.get(wsId));
+  if (next.some((it, i) => it !== items[i])) hold.moved = true;
+  hold.order.set(wsId, next.map((it) => it.terminalId));
+  return next;
+}
+// The order on screen when the pointer arrives is the one to keep, even if
+// the next render is the first to see a new state.
+function startHold() {
+  const order = new Map();
+  for (const r of treeEl.querySelectorAll('.agent-row[data-kind="agent"]')) {
+    if (!order.has(r.dataset.ws)) order.set(r.dataset.ws, []);
+    order.get(r.dataset.ws).push(r.dataset.id.slice('agent:'.length));
+  }
+  return { order, moved: false };
+}
+
+export function initSidebar(node, hk) {
+  el = node; hooks = hk;
+  initWorkspaceLineage({ reveal: revealWorkspace, pick: (...args) => hooks.pick(...args) });
+  // An explicit sidebar action cancels an unfinished composition before its
+  // blur can save phonetic text. Keep the DOM until the click is delivered.
+  el.addEventListener('pointerdown', (e) => {
+    if (renaming?.composing && !e.target.closest('.ws-rename')) renaming.cancelOnBlur = true;
+  }, true);
+  el.addEventListener('pointermove', (e) => {
+    if (e.pointerType === 'touch') return;
+    hold ||= startHold();
+    clearTimeout(holdTimer);
+    holdTimer = setTimeout(releaseHold, HOLD_IDLE);
+  });
+  el.addEventListener('pointerleave', releaseHold);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && wordTimer === 0) render(); });
+  // Rows without a menu, the gaps between them and the header must not open
+  // the WebView's own menu; text fields keep theirs (copy/paste).
+  el.addEventListener('contextmenu', (e) => { if (!e.target.closest('input, textarea')) e.preventDefault(); });
+  el.addEventListener('click', () => {
+    const draft = renaming;
+    if (draft?.cancelOnBlur) queueMicrotask(() => {
+      if (renaming === draft) { renaming = null; render(); }
+    });
+  }, true); // row actions stop bubbling; repaint after their click is delivered
+  searchEl = h('input', { type: 'search', placeholder: '筛选项目、工作区与 Agent', 'aria-label': '筛选项目、工作区与 Agent', spellcheck: 'false',
+    oninput: () => { q = searchEl.value.trim(); render(); },
+    onkeydown: (e) => {
+      if (e.key === 'Escape' && searchEl.value) { e.preventDefault(); e.stopPropagation(); searchEl.value = ''; q = ''; render(); }
+      if (e.key === 'ArrowDown') { e.preventDefault(); rows()[0]?.focus(); }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        // ST-10: the matching Agent, unless a workspace's own name matched.
+        const rs = rows();
+        rs[enterTarget(rs.map((r) => ({ kind: r.classList.contains('agent-row') ? 'agent' : r.classList.contains('ws-row') ? 'ws' : '', nameHit: r.classList.contains('name-hit') })))]?.click();
+      }
+    } });
+  treeEl = h('div.sb-tree', { role: 'tree', 'aria-label': '项目、工作区与 Agent' });
+  treeEl.addEventListener('keydown', onTreeKey);
+  // FT31-03: an Agent row of this workspace and context drags its pane into
+  // the layout; the click that follows the drag's release opens nothing.
+  treeEl.addEventListener('pointerdown', (e) => {
+    pressSelect(e);
+    const r = e.target.closest('.agent-row[data-kind="agent"]');
+    if (r) startRowDrag(e, r, r.dataset.id.slice('agent:'.length), { onDrag: unpress });
+  });
+  treeEl.addEventListener('click', (e) => {
+    // The pressed row's own click keeps what the press showed.
+    if (pressed?.row.contains(e.target)) pressed = null; else unpress();
+    if (rowDragEnded()) { e.stopPropagation(); e.preventDefault(); }
+  }, true);
+  // A click follows its pointerup in the same task; still pressed after that
+  // task, the press ended without one.
+  document.addEventListener('pointerup', () => { const p = pressed; if (p) setTimeout(() => { if (pressed === p) unpress(); }); }, true);
+  document.addEventListener('pointercancel', unpress, true);
+  window.addEventListener('blur', unpress);
+  // N5: a mouse resting on another workspace's row or Agent row prefetches it
+  // (main.js). Moving between a row's own children is not leaving it.
+  treeEl.addEventListener('pointerover', (e) => {
+    if (e.pointerType === 'touch') return;
+    const t = prefetchTarget(e.target.closest?.('.t-row'));
+    if (t) hooks.prefetch?.(t); else hooks.prefetchLeave?.();
+  });
+  treeEl.addEventListener('pointerout', (e) => {
+    const to = e.relatedTarget?.closest?.('.t-row');
+    if (!to || !treeEl.contains(to)) hooks.prefetchLeave?.();
+  });
+  treeEl.addEventListener('focusin', (e) => {
+    const r = e.target.closest('.t-row');
+    if (r) { focusKey = r.dataset.id; for (const x of rows()) x.tabIndex = x === r ? 0 : -1; }
+  });
+  projectCountEl = h('span.count-pill', { 'aria-hidden': 'true' });
+  el.append(
+    h('div.sb-search', icon('search'), searchEl),
+    h('nav.sb-nav', { 'aria-label': '全局导航' },
+      h('button.sb-nav-item', { type: 'button', onclick: () => bus.emit('run', 'overview') }, icon('layout'), h('span', '总览')),
+      h('button.sb-nav-item', { type: 'button', onclick: () => bus.emit('run', 'activityTimeline') }, icon('clock'), h('span', '时间线')),
+      h('button.sb-nav-item', { type: 'button', onclick: () => bus.emit('run', 'skillsCenter') }, icon('files'), h('span', '技能中心')),
+      h('button.sb-nav-item', { type: 'button', onclick: () => bus.emit('run', 'readonlyConsult') }, icon('agents'), h('span', '只读会诊')),
+      h('button.sb-nav-item', { type: 'button', onclick: () => bus.emit('run', 'sessionLibrary') }, icon('clock'), h('span', '历史会话')),
+      h('button.sb-nav-item', { type: 'button', onclick: () => openSettings('automation') }, icon('clock'), h('span', '自动化'))),
+    h('div.sb-head', h('span.sb-title', '项目'), projectCountEl,
+      h('button.icon-btn', { type: 'button', title: '筛选项目与 Agent', 'aria-label': '筛选项目与 Agent', onclick: () => searchEl.focus() }, icon('search')),
+      h('button.icon-btn', { type: 'button', title: '新建项目', 'aria-label': '新建项目', onclick: () => newProject() }, icon('folderPlus')),
+      h('button.icon-btn', { type: 'button', title: '新建工作区', 'aria-label': '新建工作区', onclick: () => newWorkspace() }, icon('plus'))),
+    awayTip(),
+    treeEl,
+    externalSessionsGroup(),
+    h('div.sb-foot',
+      h('button.icon-btn', { type: 'button', title: `总览 (${shortcutOf('overview')})`, 'aria-label': '总览', onclick: () => bus.emit('run', 'overview') }, icon('layout')),
+      h('button.icon-btn', { type: 'button', title: `设置 (${shortcutOf('settingsPanel')})`, 'aria-label': '设置', onclick: () => bus.emit('run', 'settingsPanel') }, icon('settings')),
+      h('span.fill'),
+      h('button.icon-btn', { type: 'button', title: '浏览工作区文件', 'aria-label': '浏览工作区文件', onclick: () => bus.emit('run', 'workspaceFiles') }, icon('files')),
+      h('button.icon-btn', { type: 'button', title: '选择工作目录', 'aria-label': '选择工作目录', onclick: () => openDirectories(app.ws) }, icon('folder')),
+      h('button.icon-btn', { type: 'button', title: `切换上下文 (${shortcutOf('switchContext')})`, 'aria-label': '切换上下文', onclick: () => bus.emit('run', 'switchContext') }, icon('search'))));
+  // A hidden page reads nothing; the shared request entry checks visibility
+  // for lifecycle events, direct calls and in-flight rereads alike.
+  const refresh = debounce(() => refreshAgentTerminals(), 350);
+  // W3: an Agent event no longer triggers a second full /api/terminals read.
+  // The event's own /api/agents response already carries state/unread/attention
+  // and is rendered in place; the terminal list only changes on the events
+  // below (its own lifecycle) or the 20 s fallback.
+  // Local file/browser panes change the layout without changing this server
+  // list. Other listeners still receive their layout notification.
+  bus.on('terminals-changed', (change) => { if (change?.terminalListChanged !== false) refresh(); });
+  bus.on('workspace', refresh);
+  // FT106-02: folder-only projects are offered the repositories inside them.
+  const hints = debounce(() => refreshRepoHints(), 800);
+  bus.on('workspace', hints);
+  bus.on('workspace-updated', hints);
+  bus.on('choose-project-repos', (id) => { const p = app.projects.find((x) => x.id === id); if (p) chooseProjectRepos(p); });
+  hints();
+
+  bus.on('workspace-updated', refresh);
+  // WN: a saved note/link updates this row's marker without a terminals read.
+  bus.on('workspace-details', () => render());
+  bus.on('workspace-layout', () => render());
+  // The visible terminal is the sidebar's one current row. Follow focus
+  // changes (Agent click, tab switch, pane click) without waiting for the
+  // next terminal-list refresh.
+  bus.on('terminal-focus', () => renderSoon());
+  // A rename of a hand-started CLI arrives on the existing Agent event push.
+  // Apply it in place so the sidebar row changes at once, without a fetch and
+  // without waiting for the 20 s fallback refresh.
+  bus.on('terminal-title', ({ hostID, id, title, pinned }) => {
+    if (!hostFocused(hostID)) return;
+    const t = (agentTerminalCache.get('all') || []).find((x) => x.id === id);
+    if (!t) return;
+    t.title = title;
+    if (typeof pinned === 'boolean') t.pinned = pinned;
+    renderSoon();
+  });
+  bus.on('terminal-seen', ({ hostID, id, waitingIDs }) => {
+    const t = (agentTerminalCache.bound(hostID).get('all') || []).find((x) => x.id === id);
+    acknowledgeWaiting(t?.unmanaged, waitingIDs);
+    if (hostFocused(hostID)) renderSoon();
+  });
+  bus.on('agent-seen', ({ hostID, run, waitingIDs }) => {
+    for (const t of agentTerminalCache.bound(hostID).get('all') || []) if (t.agent?.run === run) acknowledgeWaiting(t.agent, waitingIDs);
+    if (hostFocused(hostID)) renderSoon();
+  });
+  setInterval(refresh, 20000);
+  // Manual CLIs have no run events. One shared read keeps their headers,
+  // tabs, sidebar and counts current, including input from another client.
+  // Ordinary shells retain the slower lifecycle fallback above. Stop the
+  // fast timer while hidden. Resume only a missed read or a recognised CLI;
+  // an unchanged shell-only page has nothing to refresh on visibility alone.
+  const refreshManual = () => {
+    if (agentTerminals().some((t) => t.alive && !t.agent && t.unmanaged?.engine)) refresh();
+  };
+  let manualTimer = null;
+  const observeVisibility = () => {
+    if (manualTimer !== null) clearInterval(manualTimer);
+    manualTimer = null;
+    if (document.hidden) return;
+    if (terminalMissed || agentTerminals().some((t) => t.alive && !t.agent && t.unmanaged?.engine)) refreshAgentTerminals();
+    manualTimer = setInterval(refreshManual, 1000);
+  };
+  document.addEventListener('visibilitychange', observeVisibility);
+  refreshAgentTerminals();
+  observeVisibility();
+  bus.on('ssh-drops', () => renderSoon());
+  bus.on('restore-pending', () => renderSoon());
+  initBgTasks();
+}
+export const focusFilter = () => { searchEl?.focus(); searchEl?.select(); };
+// Every workspace's terminals as last read (⌘K finds Agents and terminals in them).
+export const agentTerminals = () => agentTerminalCache.get('all') || [];
+// A-01: the keyboard onto the tree's current row (its roving tabindex=0), else the filter.
+export function focusTree() {
+  const r = rows().find((x) => x.tabIndex === 0) || rows()[0];
+  const target = r || searchEl;
+  if (!target || target.offsetParent === null) return false;
+  target.focus();
+  return true;
+}
+export function setLoadError(message, retry = null) { loadError = message ? { message, retry } : null; render(); }
+
+// GET /api/terminals without ws returns every workspace's terminal, including
+// managed agent metadata and recognised unmanaged CLIs. A failed read keeps
+// the previous rows instead of inventing an empty workspace.
+export async function refreshAgentTerminals() {
+  if (document.hidden) { terminalMissed = true; return; }
+  terminalMissed = false;
+  const hostID = activeHostID();
+  // An event arriving during a GET must cause one read after it finishes.
+  // Otherwise HTTP in-flight dedupe gives the newest event an old snapshot.
+  if (terminalRead?.hostID === hostID) { terminalRead.pending = true; return terminalRead.promise; }
+  const my = ++terminalSeq, read = { hostID, pending: false };
+  terminalRead = read;
+  read.promise = (async () => {
+    do {
+      read.pending = false;
+      try {
+        const list = await apiFor(hostID).allTerminals();
+        if (my !== terminalSeq) return;
+        if (!Array.isArray(list)) return;
+        const observed = stampHost(list, hostID);
+        const cache = agentTerminalCache.bound(hostID);
+        if (JSON.stringify(cache.get('all')) === JSON.stringify(observed)) continue;
+        cache.set('all', observed);
+        bus.emit('agent-terminals', observed, hostID);
+        if (hostFocused(hostID) && treeEl) renderSoon();
+      } catch { /* the next agents/terminals/bus tick retries */ }
+    } while (read.pending && my === terminalSeq && !document.hidden);
+    if (read.pending && my === terminalSeq && document.hidden) terminalMissed = true;
+  })();
+  try { await read.promise; } finally { if (terminalRead === read) terminalRead = null; }
+}
+
+export function currentTree(ws = app.ws, { query = '', includeRetired = false, focus = true } = {}) {
+  const isCur = ws?.id === app.wsId;
+  const paths = focus ? treeFocus(ws) : new Set((ws?.roots || []).map((r) => r.path));
+  return buildTree(ws, {
+    selected: new Set(isCur ? app.ui.selected : []), agents: isCur ? withBackgroundAgents(agentsByContext(), ws) : new Map(),
+    busy: isCur ? contextsWithTerminals() : new Set(), git: isCur ? app.git : new Map(), q: query, includeRetired, focus: paths,
+  });
+}
+
+// Feature extensions remain available in the on-demand directory menu.
+const ext = { menu: [], badge: [], done: [], agentMenu: [] };
+// done(ws, task) → true: the task's work is finished (FT39-03, MRs merged).
+// agentMenu(ws, item, title) → items for a managed Agent row's menu.
+export function extendSidebar({ menu, badge, done, agentMenu } = {}) { if (menu) ext.menu.push(menu); if (badge) ext.badge.push(badge); if (done) ext.done.push(done); if (agentMenu) ext.agentMenu.push(agentMenu); }
+// Agent pane/delivery modules keep their existing extension contract. The
+// navigation shows aggregate states; the full Agent list belongs to overview.
+const agentExtras = [];
+// `nav` extras also show on the navigation's own Agent rows: the short-lived
+// 「正在用 Mac/手机」 badge (PM-03), which must be visible without opening a list.
+const navExtras = [];
+export const addAgentRowExtra = (fn, { nav = false } = {}) => { agentExtras.push(fn); if (nav) navExtras.push(fn); };
+// What the nav extras show on these rows: an input of the W8 group key, so a
+// badge that comes or goes rebuilds its project's rows.
+const navExtraSig = (items) => navExtras.length ? items.map((it) => it.run ? navExtras.map((fn) => fn({ ...it.agent, run: it.run })?.label ?? null) : null) : null;
+// A badge source changed without an Agent event (a Mac/phone operation began
+// or ended): an open activity list repaints its rows.
+export const refreshAgentExtras = () => bus.emit('agent-extras');
+
+function activity(ws) {
+  const managed = app.agentsByWs.get(ws.id) || [];
+  const list = [...managed, ...unmanagedAgents(agentTerminals(), managed, ws.id)];
+  const waiting = list.filter(agentWaiting).length;
+  const active = list.filter(agentBusy).length;
+  const errors = list.filter((a) => agentDisplayStatus(a) === 'error').length;
+  const queued = list.reduce((n, a) => n + (a.queued || 0), 0);
+  const label = [waiting && `${waiting} 等你回答`, active && `${active} 运行中`, errors && `${errors} 出错`, queued && `${queued} 排队`].filter(Boolean).join('，');
+  return { waiting, active, errors, queued, label };
+}
+// FT63-04: terminals a dead ptyd left in another workspace (restore.js reads
+// them all); the current workspace has the restore bar instead.
+const restoreWaiting = (ws) => (ws.id === app.wsId ? 0 : app.restorePending.get(ws.id)?.n || 0);
+// Project rows only raise what needs the user; totals live on the workspace rows.
+function projectBadge(a) {
+  return a.waiting ? h('span.needs-you', String(a.waiting), h('span.ny-word', ' 等你回答')) : a.errors ? statusEl('error', { sm: true }) : null;
+}
+// UD-05: 「退役空闲超过 24 小时的 Agent」. The list comes first (every entry
+// checked, the user can untick); only a confirmed entry that is still idle
+// when the button is pressed is closed. Nothing retires on its own.
+const liveCardOf = (run) => { for (const list of app.agentsByWs.values()) { const a = list.find((x) => x.run === run); if (a) return a; } return null; };
+export async function retireIdleAgents() {
+  const wsName = (id) => app.workspaces.find((w) => w.id === id)?.name || '';
+  const list = idleAgents(app.agentsByWs, wsName);
+  if (!list.length) { toast('没有空闲超过 24 小时的 Agent'); return false; }
+  const boxes = list.map((it) => h('input', { type: 'checkbox', checked: true, 'aria-label': `${it.title}，${it.workspace}，空闲 ${it.days} 天` }));
+  const body = h('div.retire-list',
+    h('p', '关闭这些 Agent 的终端会结束它们的进程；对话保存在会话库，可随时续接。'),
+    h('ul', { role: 'list' }, ...list.map((it, i) => h('li', h('label.check', boxes[i], h('span.nm', it.title), h('span.sub', `${it.workspace} · 空闲 ${it.days} 天`))))));
+  const ok = await modal({ title: `退役 ${list.length} 个空闲 Agent？`, body,
+    buttons: [{ label: '取消', value: false }, { label: '退役所选', value: true, danger: true }] });
+  if (ok !== true) return false;
+  const chosen = list.filter((_, i) => boxes[i].checked);
+  if (!chosen.length) return false;
+  const r = await retireConfirmed(chosen, { current: liveCardOf, close: (id) => api.deleteTerminal(id) });
+  refreshAgentTerminals();
+  bus.emit('agents-changed');
+  const parts = [`已退役 ${r.closed.length} 个`, r.skipped.length && `${r.skipped.length} 个已不再空闲，未关闭`, r.failed.length && `${r.failed.length} 个关闭失败：${r.failed[0].error}`].filter(Boolean);
+  toast(parts.join('；'), r.failed.length ? 'err' : r.skipped.length ? 'warn' : undefined);
+  return true;
+}
+export function revealWorkspace(id) {
+  const cancelled = !!(renaming?.composing || renaming?.cancelOnBlur);
+  if (cancelled) renaming = null;
+  const ws = app.workspaces.find((w) => w.id === id);
+  const entry = ws && workspaceLineage(app.workspaces).find((e) => e.id === id);
+  let changed = false;
+  if (ws) {
+    // A cross-project child is drawn under its root's Project, and every
+    // collapsed ancestor must open for explicit navigation to reveal the row.
+    for (const projectID of new Set([ws.projectId, entry?.rootProjectId].filter(Boolean))) {
+      if (collapsedProjects().delete(projectID)) changed = true;
+    }
+    for (const workspaceID of new Set([id, ...(entry?.ancestorIds || [])])) {
+      if (collapsedWorkspaces().delete(workspaceID)) changed = true;
+    }
+  }
+  if (changed) { saveCollapsed(); saveCollapsedWorkspaces(); }
+  // Explicit navigation (palette/overview/new workspace) must reveal its row.
+  if (ws && q) { q = ''; if (searchEl) searchEl.value = ''; changed = true; }
+  if (changed || cancelled) render();
+}
+function toggleProject(id, hostID = activeHostID()) {
+  if (renaming?.composing || renaming?.cancelOnBlur) renaming = null;
+  const set = collapsedProjects(hostID);
+  if (set.has(id)) set.delete(id); else set.add(id);
+  saveCollapsed(hostID); render();
+}
+// EX1-01: row text changes by time alone (the time column 「5m」, 「疑似卡住」).
+// One timeout for the next such moment of the drawn rows; none while the page
+// is hidden (it redraws when it is shown again).
+let wordTimer = 0;
+// ST-20: the Agent rows each workspace had last render (terminal ids).
+const seenRows = new HostScopedMap();
+function scheduleWordTick(items) {
+  clearTimeout(wordTimer);
+  wordTimer = 0;
+  if (typeof document !== 'undefined' && document.hidden) return;
+  const t = nextRowTick(items);
+  if (t !== null) wordTimer = setTimeout(render, Math.max(1000, t - Date.now() + 50));
+}
+export function render() {
+  if (!treeEl) return;
+  // Never replace the row under a pressed pointer: the browser would then
+  // dispatch no click. Re-run after the click has been delivered.
+  if (deferRender(render)) return;
+  count('render.sidebar');
+  if (renaming?.composing || renaming?.cancelOnBlur) { renameRenderPending = true; return; }
+  renameRenderPending = false;
+  const active = document.activeElement;
+  const renameFocus = active?.matches('.ws-rename') ? { id: active.dataset.renameWs, start: active.selectionStart, end: active.selectionEnd } : null;
+  const hadFocus = treeEl.contains(document.activeElement);
+  // Keep the row *and* the action inside it: closing a menu/dialog restores
+  // focus to the row's button, and the refresh render that follows must put it
+  // back on that button, not move it up to the row.
+  const innerFocus = hadFocus && !renameFocus ? captureFocusTarget(active) : null;
+  // Replacing a focused input fires blur in Chromium. As with terminal tab
+  // rename, a render is not a user request to save the draft.
+  if (renaming) renaming.rendering = true;
+  // The rows are built aside and patched into the tree below, so a row that
+  // looks the same keeps its element (hover, focus, animation).
+  const out = [];
+  if (loadError) out.push(h('div.sb-empty', loadError.message,
+    loadError.retry ? h('div', h('button.btn.sm', { type: 'button', onclick: () => loadError.retry() }, icon('refresh'), '重试')) : null));
+  const needle = q.toLocaleLowerCase();
+  // One host: the sidebar is what it always was. Several: every host's projects
+  // follow each other in the host order, remote workspaces carry a host mark,
+  // and a host that is not up (or has nothing yet) gets a row saying so.
+  const views = hostViews();
+  const multi = views.length > 1;
+  const lists = views.map((view) => {
+    const focused = view.id === activeHostID();
+    const cat = focused ? { projects: app.projects, workspaces: app.workspaces } : catalogOf(view.id);
+    return { view, focused, cat, projects: cat?.projects || [], workspaces: cat?.workspaces || [] };
+  });
+  if (!lists.some((l) => l.view.id === activeHostID())) lists.unshift({ view: { id: activeHostID(), name: '本地', kind: 'local', state: 'online', online: true }, focused: true, cat: null, projects: app.projects, workspaces: app.workspaces });
+  // Exactly one sidebar row is current: the Agent being viewed, or its
+  // Workspace when the view shows no Agent. Identity comes from the visible
+  // terminal, so an Agent event or a repaint recomputes the same answer.
+  const currentAgent = pickedAgent?.host === activeHostID() ? pickedAgent.id : app.wsId ? landingOn() || currentTerminalId() : null;
+  const tagged = multi ? ambiguousProjectNames(new Map(lists.map((l) => [l.view.id, l.projects]))) : new Set();
+  const projectCount = String(lists.reduce((n, l) => n + l.projects.length, 0));
+  if (projectCountEl.textContent !== projectCount) projectCountEl.textContent = projectCount;
+  const cards = new Map([...treeEl.children].filter((n) => n.dataset.wsCard).map((n) => [`${n.dataset.wsCardHost}|${n.dataset.wsCard}`, n]));
+  const nextGroups = new Map();
+  const drawnItems = [];
+  let hostRows = 0;
+  for (const list of lists) {
+    const row = multi ? hostStatusRow(list) : null;
+    if (row) { out.push(row); hostRows++; }
+    renderProjects(list, { multi, needle, tagged, out, currentAgent, nextGroups, drawnItems, cards });
+  }
+  if (!lists.some((l) => l.projects.length) && !loadError && !hostRows) out.push(h('div.sb-empty', '新建的项目会列在这里；在主区新建即可。'));
+  const rowsOf = (n) => n.classList.contains('t-row') ? [n] : [...n.querySelectorAll('.t-row')];
+  const rs = out.flatMap((n) => n._sidebarChildren ? n._sidebarChildren.flatMap(rowsOf) : rowsOf(n));
+  if (needle && !rs.length) out.push(h('div.sb-empty', '没有匹配的项目、工作区或 Agent'));
+  const keep = rs.find((r) => r.dataset.id === focusKey) || rs.find((r) => r.getAttribute('aria-selected') === 'true') || rs[0];
+  for (const r of rs) r.tabIndex = r === keep ? 0 : -1;
+  // Cache the nodes that are in the tree now: a row equal to the one shown
+  // keeps the shown element, not the one just built.
+  const stable = out.map((node) => {
+    const children = node._sidebarChildren;
+    delete node._sidebarChildren;
+    const card = node.dataset.wsCard && cards.get(`${node.dataset.wsCardHost}|${node.dataset.wsCard}`);
+    if (!card || card === node) {
+      if (children) patchChildren(node, children);
+      return node;
+    }
+    // The kept card takes the fresh card's own attributes (active, lineage
+    // depth and parent, its indent style), writing only those that changed.
+    for (const { name, value } of node.attributes) if (card.getAttribute(name) !== value) card.setAttribute(name, value);
+    for (const { name } of [...card.attributes]) if (!node.hasAttribute(name)) card.removeAttribute(name);
+    card._sig = node._sig;
+    card._sidebarKey = node._sidebarKey;
+    // Assign the roving tab stop above before comparing fresh/current rows.
+    // Changing a summary must not discard unchanged Agent descendants.
+    const next = children || [...node.childNodes];
+    const placed = patchChildren(card, next);
+    for (let i = 0; i < placed.length; i++) placed[i]._sidebarKey = next[i]._sidebarKey;
+    return card;
+  });
+  groups = keptGroups(nextGroups, patchChildren(treeEl, stable));
+  scheduleWordTick(drawnItems);
+  if (renameFocus) {
+    const input = treeEl.querySelector(`.ws-rename[data-rename-ws="${CSS.escape(renameFocus.id)}"]`);
+    if (input && !input.disabled) { input.focus({ preventScroll: true }); input.setSelectionRange(renameFocus.start, renameFocus.end); }
+  } else if (hadFocus && !treeEl.contains(document.activeElement) && !terminalFocusPending()) {
+    // A terminal focus is on its way (the user just clicked an Agent row): it
+    // runs only if nobody else took focus since the request, and a freshly
+    // focused new row would count as someone else. Leave focus loose instead.
+    (findFocusTarget(innerFocus, treeEl) || keep)?.focus();
+  }
+  if (renaming) renaming.rendering = false;
+}
+// A remote host that is not up, whose projects could not be read, or that has
+// none yet says so in one row above its projects: its state, how old the
+// cached projects shown below it are, and the one action that helps.
+function hostStatusRow({ view, cat, focused, projects }) {
+  if (view.kind !== 'remote') return null;
+  const issue = catalogIssue(view.id);
+  const denied = authFailed(view.id);
+  const loaded = !!cat;
+  let state, action = null;
+  if (!view.online) {
+    state = stateText(view);
+    const at = catalogOf(view.id)?.fetchedAt; // the focused host's lists are app's own, their age is the saved catalog's
+    if (at && projects.length) state += ` · 项目为${ageText(at)}的缓存`;
+    if (view.action) action = { label: view.action.label, run: () => hostAction(view.action.op, view.id) };
+  } else if (denied) {
+    // The dev machine refused the shell's credential. The page's token dialog
+    // would be the wrong next step; pairing that machine again is right (M1).
+    state = '这台远程拒绝了 Argo 的凭据，请重新配对';
+    action = { label: '重新配对', run: () => hostAction('pair', view.id) };
+  } else if (issue) {
+    state = issue.exhausted ? `${issue.message}（自动重试已停止 ${issue.failures}/${issue.max}）` : `${issue.message}，稍后自动重试`;
+    action = { label: '重试', run: () => retryCatalog(view.id) };
+  } else if (!loaded && !focused) {
+    state = '正在读取项目…';
+  } else if (!projects.length) {
+    state = '已连接 · 还没有项目';
+    action = { label: '新建项目', run: () => newProject({ hostID: view.id }) };
+  } else return null;
+  return stamp(h('div.host-row' + (view.online && !issue && !denied ? '' : '.down'), {
+    role: 'group', 'aria-label': `${view.name}：${state}`, dataset: { host: view.id, hostRow: '1', id: `host:${view.id}` }, title: view.message || undefined,
+  }, icon('server', 'ic'), h('span.nm', view.name), h('span.host-state', state),
+  action ? h('button.btn.sm.host-action', { type: 'button', 'aria-label': `${view.name}：${action.label}`, onclick: action.run }, action.label) : null),
+  view.id, action ? action.label : null, view.action?.op ?? null, denied ? 'denied' : null);
+}
+
+// Pinned is a compact jump list, not a second copy of each Workspace's Agents
+// or counts. Its rows have distinct DOM ids; selection stays on the original row.
+// Only pinned records enter this forest, so an unpinned parent/child never adds
+// an extra row here. Pinned descendants still indent and collapse by lineage.
+function renderPinned({ view, focused, projects, workspaces }, { multi, needle, out }) {
+  if (!focused) return;
+  const projectOf = (id) => projects.find((p) => p.id === id);
+  const items = pinnedItems(workspaces, app.projectLayout.pinnedWorkspaces).filter((ws) => !needle || ws.name.toLocaleLowerCase().includes(needle) || (projectOf(ws.projectId)?.name || '').toLocaleLowerCase().includes(needle));
+  if (!items.length) return;
+  const shown = visibleLineage(workspaceLineage(items), collapsedWorkspaces(view.id), !!needle);
+  out.push(h('div.pinned-head', { 'aria-hidden': 'true' }, icon('pin'), h('span', '已固定'), h('span.count-pill', String(items.length))));
+  for (const entry of shown) {
+    const ws = entry.ws, project = projectOf(ws.projectId), a = activity(ws);
+    const status = a.waiting ? 'waiting' : a.errors ? 'error' : a.active ? 'working' : a.queued ? 'queued' : null;
+    const open = !collapsedWorkspaces(view.id).has(ws.id) || !!needle;
+    const pinnedRow = row({
+      sig: ['pinned', view.id, ws, project?.name || '', entry.depth, entry.childIds, open],
+      id: multi ? `pinned-ws:${view.id}:${ws.id}` : `pinned-ws:${ws.id}`, host: multi ? view.id : null, ws: ws.id, lvl: 1 + entry.depth, cls: 'ws-row pinned-ws-row' + (entry.hasChildren ? ' has-children' : ''), expanded: entry.hasChildren ? open : undefined,
+      label: [ws.name, ws.status && `人工状态 ${workspaceStatusLabel(ws.status)}`, '已固定', entry.hasChildren && `${entry.childIds.length} 个直接子工作区`, project?.name].filter(Boolean).join('，'),
+      title: `${ws.name}\n已固定到顶部${project ? `\n${project.name}` : ''}`,
+      kids: [statusEl(status || 'idle'), icon('pin', 'ic'), h('div.ws-identity', workspaceName(ws, view.id)), workspaceStatusMark(ws), project ? h('span.br', project.name) : null],
+      onClick: (e) => { revealWorkspace(ws.id); hooks.pick(ws.id, null, view.id, { focus: !!e?.detail }); },
+      onToggle: entry.hasChildren ? () => toggleWorkspace(ws.id) : null,
+      menu: (x, y) => wsMenu(x, y, ws),
+    });
+    pinnedRow.dataset.lineageDepth = String(entry.depth);
+    out.push(pinnedRow);
+  }
+}
+
+// The projects of one host with their workspaces. The focused host also shows
+// its Agents and what needs the user; another host's rows are what its catalog
+// last said, and opening one moves the page to that host first.
+function renderProjects({ view, focused, projects, workspaces }, { multi, needle, tagged, out, currentAgent, nextGroups, drawnItems, cards }) {
+  const hostID = view.id;
+  const remote = multi && view.kind === 'remote';
+  const rid = (kind, id) => (multi ? `${kind}:${hostID}:${id}` : `${kind}:${id}`);
+  renderPinned({ view, focused, projects, workspaces }, { multi, needle, out });
+  const pinned = new Set(focused ? app.projectLayout.pinnedWorkspaces : []);
+  const lineage = workspaceLineage(workspaces);
+  const ownByProject = new Map(), lineageByProject = new Map();
+  for (const ws of workspaces) {
+    const list = ownByProject.get(ws.projectId);
+    if (list) list.push(ws); else ownByProject.set(ws.projectId, [ws]);
+  }
+  for (const entry of lineage) {
+    const list = lineageByProject.get(entry.rootProjectId);
+    if (list) list.push(entry); else lineageByProject.set(entry.rootProjectId, [entry]);
+  }
+  // Keep the saved display order while removing the old group layer entirely.
+  for (const project of orderedProjects(projects, focused ? app.projectLayout.groups : [])) {
+    const ownMembers = ownByProject.get(project.id) || [];
+    const members = lineageByProject.get(project.id) || [];
+    const projectHit = !!needle && project.name.toLocaleLowerCase().includes(needle);
+    const hostSig = [multi, view.kind, view.name, tagged.has(project.name.trim().toLocaleLowerCase())];
+    const decorated = members.map((entry) => {
+      const ws = entry.ws;
+      const items = focused ? holdRows(ws.id, agentItems(ws)) : [];
+      const wsHit = !needle || ws.name.toLocaleLowerCase().includes(needle);
+      const hits = needle && !projectHit && !wsHit ? items.filter((it) => matchesAgent(it, needle)) : items;
+      return { entry, ws, items, wsHit, hits };
+    });
+    const matched = needle && !projectHit ? decorated.filter((d) => d.wsHit || d.hits.length) : decorated;
+    const open = !collapsedProjects(hostID).has(project.id) || !!needle;
+    // Finish automatic expansion before deriving visibility or cache keys:
+    // both the project and its cards must describe the state actually drawn.
+    const current = focused && open && matched.find((d) => d.ws.id === app.wsId);
+    if (current && collapsedWorkspaces(hostID).has(current.ws.id) && visibleLineage([current.entry], collapsedWorkspaces(hostID), !!needle).length && justStarted(seenRows.get(current.ws.id), current.items)) {
+      collapsedWorkspaces(hostID).delete(current.ws.id); saveCollapsedWorkspaces();
+    }
+    const visibleIDs = new Set(visibleLineage(matched.map((d) => d.entry), collapsedWorkspaces(hostID), !!needle).map((entry) => entry.id));
+    const shown = matched.filter((d) => visibleIDs.has(d.ws.id));
+    if (needle && !projectHit && !shown.length) continue;
+    const containsActive = focused && members.some((entry) => entry.ws.id === app.wsId);
+    const containsPicked = focused && members.some((entry) => entry.ws.id === pickedAgent?.ws);
+    // Navigation selection is an input only where its Workspace is drawn. The
+    // active Project also reads whether an Agent elsewhere suppresses its row.
+    const navigationSig = containsActive || containsPicked
+      ? [containsActive ? app.wsId : null, currentAgent, pickedAgent?.ws || null]
+      : [null, null, null];
+    // W8: a project whose rows would come out the same keeps last render's
+    // nodes without building them again. The key is everything the rows below
+    // read (a new kind of row must add its inputs here); a rename in progress
+    // always rebuilds (its input holds state).
+    // FT106-02: the repository hint arrives asynchronously; it is part of the group.
+    const hintSig = [repoHints.get(project.id)?.sig ?? null, repoHints.get(project.id)?.repos.length ?? 0, hintsOff.has(project.id)];
+    // FT129-03: the cache hint changes with time alone, so its text is an input.
+    // Member snapshots have a stable identity; do not serialize all historical
+    // executions just to discover that this group is unchanged. Other card
+    // fields stay live (seen receipts can change them in place). Activity counts
+    // managed Agents without a terminal, which have no item of their own.
+    for (const d of decorated) {
+      const { entry, ws, items, wsHit, hits } = d;
+      d.key = !focused || renaming?.id === ws.id ? null : groupSig([needle, projectHit, navigationSig, hostSig,
+        ws, pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), items.map(sidebarGroupItem), navExtraSig(items), items.map(rowCacheText), items.map((it) => [rowWord(it)?.text || '', rowAge(it), rowModel(it)]), wsHit, hits.length, collapsedWorkspaces(hostID).has(ws.id), activity(ws),
+        focused && ws.id === app.wsId && !needle ? sshDrops() : null,
+        // FT30-01: the row's operation badge (git status, current workspace only).
+        focused && ws.id === app.wsId ? opsOf(app.git, ws.roots.map((r) => r.path)).map((x) => [x.root, opText(x.op)]) : null,
+        focused && ws.id === app.wsId ? sparseRoots(app.git, ws.roots.map((r) => r.path)) : null, restoreWaiting(ws)]);
+    }
+    const groupKey = !focused || decorated.some((d) => d.key === null) ? null : groupSig([project, open, needle, projectHit, navigationSig, hostSig, hintSig, decorated.map((d) => d.key)]);
+    const cached = groupKey !== null && groups.get(`${hostID}|${project.id}`);
+    if (cached && cached.key === groupKey) { drawnItems.push(...cached.drawn); nextGroups.set(`${hostID}|${project.id}`, { key: groupKey, drawn: cached.drawn, start: out.length, end: out.push(...cached.nodes) }); count('patch.sidebarGroupKept'); continue; }
+    const groupStart = out.length;
+    const drawnStart = drawnItems.length;
+    const summary = members.map((entry) => focused ? activity(entry.ws) : { waiting: 0, active: 0, errors: 0, queued: 0 }).reduce((a, b) => ({ waiting: a.waiting + b.waiting, active: a.active + b.active, errors: a.errors + b.errors, queued: a.queued + b.queued }), { waiting: 0, active: 0, errors: 0, queued: 0 });
+    out.push(row({
+      sig: [hostID, focused, project],
+      id: rid('project', project.id), host: multi ? hostID : null, lvl: 0, cls: 'project-row' + (containsActive ? ' contains-active' : ''), expanded: open,
+      label: [project.name, `${ownMembers.length} 个工作区`, containsActive && '包含当前工作区', summary.waiting && `${summary.waiting} 等你回答`, summary.active && `${summary.active} 运行中`, summary.errors && `${summary.errors} 出错`, summary.queued && `${summary.queued} 排队`].filter(Boolean).join('，'),
+      title: `${project.name}\n${project.path}`, onClick: () => toggleProject(project.id, hostID), onToggle: () => toggleProject(project.id, hostID),
+      kids: [h('span.project-ico', { 'aria-hidden': 'true' }, icon('folder')), h('span.nm', project.name), tagged.has(project.name.trim().toLocaleLowerCase()) ? h('span.host-tag', { title: `位于 ${view.name}` }, view.name) : null,
+        projectBadge(summary)],
+      menu: focused ? (x, y) => projectMenu(x, y, project) : null,
+      actions: focused ? h('div.row-actions',
+        h('button.icon-btn.project-add', { type: 'button', tabindex: '-1', title: `新建工作区（项目菜单 ${MENU_KEY}）`, 'aria-label': `在 ${project.name} 中新建工作区`, onclick: (e) => { e.stopPropagation(); newWorkspace(project.id); } }, icon('plus')),
+        h('button.icon-btn.row-more', { type: 'button', tabindex: '-1', title: `项目操作 (${MENU_KEY})`, 'aria-label': `${project.name}：项目操作`, 'aria-haspopup': 'menu', onclick: (e) => { e.stopPropagation(); const b = e.currentTarget.getBoundingClientRect(); projectMenu(b.left, b.bottom, project); } }, icon('more'))) : null,
+    }));
+    if (!open) { if (groupKey !== null) nextGroups.set(`${hostID}|${project.id}`, { key: groupKey, drawn: drawnItems.slice(drawnStart), start: groupStart, end: out.length }); continue; }
+    const hint = focused ? repoHintRow(project) : null;
+    if (hint) out.push(hint);
+    if (!ownMembers.length && focused) out.push(h('div.project-empty', h('button.btn.sm', { type: 'button', onclick: () => newWorkspace(project.id) }, icon('plus'), '添加工作区')));
+    for (const { entry, ws, items, wsHit, hits, key } of shown) {
+      const a = focused ? activity(ws) : { waiting: 0, active: 0, errors: 0, queued: 0 };
+      // Focus only narrows requirement/editor navigation; an empty focus is
+      // shown as one compact "add repository" action on the selected row.
+      const focus = focusPaths(ws);
+      const unfocused = focus.length === 0;
+      seenRows.bound(hostID).set(ws.id, new Set(items.map((it) => it.terminalId)));
+      const workspaceOpen = !collapsedWorkspaces(hostID).has(ws.id) || !!needle;
+      const agentOpen = items.length > 0 && workspaceOpen;
+      const visible = needle && !projectHit && !wsHit ? hits : items;
+      const previous = cards.get(`${hostID}|${ws.id}`);
+      // Keep unchanged workspaces before allocating their rows. This cache is
+      // carried by the mounted card, so removed/hidden cards retain no history.
+      if (key !== null && previous?._sidebarKey === key) {
+        if (agentOpen) drawnItems.push(...visible);
+        out.push(previous); count('patch.sidebarWorkspaceKept'); continue;
+      }
+      const agentCurrent = agentOpen && focused && ws.id === app.wsId && !!currentAgent && visible.some((it) => it.terminalId === currentAgent);
+      const wsStatus = a.waiting ? 'waiting' : a.errors ? 'error' : a.active ? 'working' : a.queued ? 'queued' : null;
+      // FT30-01: git status is read for the current workspace only.
+      const opRoots = focused && ws.id === app.wsId ? ws.roots.map((r) => r.path) : [];
+      const ops = opsOf(app.git, opRoots);
+      // 2026-11: a partial (sparse) checkout is named on the workspace card.
+      // app.git holds the roots whose status was read (the tree's rows).
+      const sparse = focused && ws.id === app.wsId ? sparseRoots(app.git, ws.roots.map((r) => r.path)) : [];
+      const toRestore = restoreWaiting(ws);
+      const wsDirectoryName = basename(ws.path) || ws.path;
+      const cardRows = [];
+      cardRows.push(row({
+        sig: [hostID, focused, ws, entry.depth],
+        id: rid('ws', ws.id), host: multi ? hostID : null, ws: ws.id, lvl: 1 + entry.depth, cls: 'ws-row' + (entry.hasChildren ? ' has-children' : '') + (fresh.has(ws.id) ? ' fresh' : '') + (items.some((it) => it.unread) ? ' unread' : ''), selected: focused && ws.id === app.wsId && !agentCurrent && !pickedAgent,
+        expanded: (items.length || entry.hasChildren) ? workspaceOpen : undefined,
+        label: [ws.name, ws.status && `人工状态 ${workspaceStatusLabel(ws.status)}`, hasDetails(ws.details) && detailsText(ws.details), entry.hasChildren && `${entry.childIds.length} 个直接子工作区`, unfocused && '尚未添加仓库', items.length && `${items.length} 个 Agent`, a.label, ...ops.map((x) => opText(x.op)), sparse.length && sparseLabel(sparse), toRestore && pendingText(toRestore)].filter(Boolean).join('，'),
+        title: [ws.name, `关注仓库：${focus.length} 个`, ws.roots.filter((r) => !r.linked && !r.external).map((r) => r.path).join('\n')].filter(Boolean).join('\n'),
+        kids: [statusEl(wsStatus || 'idle'), icon(view.kind === 'remote' ? 'server' : 'terminal', 'ic'),
+          h('div.ws-identity', { ondblclick: focused ? (e) => { e.preventDefault(); e.stopPropagation(); if (!e.target.closest('input')) renameWorkspace(ws); } : undefined, title: focused ? '双击重命名工作区' : undefined }, workspaceName(ws, hostID)),
+          workspaceStatusMark(ws),
+          pinned.has(ws.id) ? h('span.ws-pin', { title: '已固定到顶部', role: 'img', 'aria-label': '已固定到顶部' }, icon('pin')) : null,
+          hasDetails(ws.details) ? h('span.ws-detail-mark', { title: detailsText(ws.details), 'aria-hidden': 'true' }, icon('file')) : null,
+          ops.length ? gitOpBadge(opRoots, { compact: true }) : null,
+          sparse.length ? h('span.ws-sparse', { title: sparseTitle(sparse) }, sparseLabel(sparse)) : null,
+          a.waiting ? h('span.needs-you', `${a.waiting} 等你回答`) : null,
+          toRestore ? h('span.count-pill.restore-pending', { title: `上次有 ${toRestore} 个终端/Agent 待恢复，点击切过去恢复` }, pendingText(toRestore)) : null,
+        ],
+        // FT58-03: a pointer click goes to work (the keyboard into the
+        // terminal); Enter while browsing the tree (a click with detail 0)
+        // keeps the keyboard in the sidebar.
+        onClick: (e) => { revealWorkspace(ws.id); hooks.pick(ws.id, null, hostID, { focus: !!e?.detail }); },
+        onToggle: (items.length || entry.hasChildren) ? () => toggleWorkspace(ws.id) : null,
+        menu: focused ? (x, y) => wsMenu(x, y, ws) : null,
+        actions: focused ? h('div.row-actions',
+          h('button.icon-btn.ws-focus', { type: 'button', tabindex: '-1', title: `${unfocused ? '添加仓库' : '管理关注仓库'}（工作区菜单 ${MENU_KEY}）`, 'aria-label': `${ws.name}：${unfocused ? '添加仓库' : '管理关注仓库'}`, onclick: (e) => { e.stopPropagation(); openFocusPicker(ws); } }, icon(unfocused ? 'folderPlus' : 'folderOpen')),
+          h('button.icon-btn.row-more', { type: 'button', tabindex: '-1', title: `工作区操作 (${MENU_KEY})`, 'aria-label': `${ws.name}：工作区操作`, 'aria-haspopup': 'menu', onclick: (e) => { e.stopPropagation(); const b = e.currentTarget.getBoundingClientRect(); wsMenu(b.left, b.bottom, ws); } }, icon('more'))) : null,
+      }));
+      cardRows.push(stamp(h('div.ws-meta',
+        h('span.ws-host-pill', { title: view.name }, view.kind === 'remote' ? '远程' : '本地'), h('span', { title: ws.path }, wsDirectoryName)), view.name, view.kind, ws.path));
+      if (items.length) cardRows.push(stamp(h('button.ws-agents-toggle', {
+        type: 'button', 'aria-label': `${agentOpen ? '收起' : '展开'} ${items.length} 个 Agent`, 'aria-expanded': String(agentOpen),
+        dataset: { key: `agents:${rid('ws', ws.id)}` },
+        onclick: () => toggleWorkspace(ws.id),
+      }, h('span', `${items.length} agents`), icon('chevron')), items.length, agentOpen));
+      if (focused && ws.id === app.wsId && !needle) cardRows.push(...sshDropRows(ws));
+      const previousRows = new Map([...(previous?.querySelectorAll('.agent-row') || [])].map((r) => [r.dataset.id, r]));
+      if (agentOpen) for (const item of visible) {
+        drawnItems.push(item);
+        const selected = focused && (pickedAgent?.ws === ws.id || ws.id === app.wsId) && item.terminalId === currentAgent;
+        cardRows.push(agentRowEl(ws, item, 2 + entry.depth, selected, previousRows.get(`agent:${item.terminalId}`)));
+      }
+      const card = stamp(h('div.ws-card', { role: 'presentation', dataset: { wsCard: ws.id, wsCardHost: hostID, active: String(focused && ws.id === app.wsId), lineageDepth: String(entry.depth), parent: ws.parentId || '' }, style: { '--lineage-depth': entry.depth } }),
+        hostID, ws, focused && ws.id === app.wsId, cardRows.map((r) => r._sig));
+      card._sidebarKey = key;
+      // Some children already belong to the mounted card. Keep them attached
+      // until render assigns tab stops and patchChildren places the final list.
+      card._sidebarChildren = cardRows;
+      out.push(card);
+    }
+    if (groupKey !== null) nextGroups.set(`${hostID}|${project.id}`, { key: groupKey, drawn: drawnItems.slice(drawnStart), start: groupStart, end: out.length });
+  }
+}
+// The small server glyph every workspace of a remote host carries; the host's
+// name is its tooltip and its accessible name.
+const hostMark = (view) => h('span.host-mark', { title: `位于 ${view.name}`, role: 'img', 'aria-label': `位于 ${view.name}` }, icon('server'));
+// ---------- FT106-02: repositories inside a folder-only project ----------
+const repoHints = new Map(); // project id → {sig, repos}
+const hintsOff = new Set(store.get('loom.sidebar.repoHint.off', []));
+async function refreshRepoHints() {
+  const hostApi = apiFor(activeHostID());
+  for (const p of app.projects) {
+    const folders = hintsOff.has(p.id) ? [] : repoHintFolders(p);
+    const sig = folders.join('\n');
+    if (!folders.length) { if (repoHints.delete(p.id)) renderSoon(); continue; }
+    if (repoHints.get(p.id)?.sig === sig) continue;
+    const entry = { sig, repos: [] };
+    repoHints.set(p.id, entry);
+    for (const f of folders) {
+      try { entry.repos.push(...((await hostApi.browse(f, { repos: true }))?.repos || [])); } catch { /* unreadable folder: nothing to offer */ }
+    }
+    if (repoHints.get(p.id) === entry) renderSoon();
+  }
+}
+// Every workspace of the project that already shows its folder shows the
+// repositories too (D65: a focused repository brings its worktrees).
+async function addReposToProject(p, paths) {
+  const hostApi = apiFor(activeHostID());
+  const folders = new Set(repoHintFolders(p));
+  const { selectedRoots } = await hostApi.addProjectRoots(p.id, paths);
+  for (const ws of app.workspaces.filter((w) => w.projectId === p.id && focusPaths(w).some((f) => folders.has(f)))) {
+    await hostApi.updateWorkspace(ws.id, { focus: [...new Set([...focusPaths(ws), ...selectedRoots])] });
+  }
+  await refreshProjectViews();
+  return selectedRoots;
+}
+export async function chooseProjectRepos(p) {
+  const folders = repoHintFolders(p);
+  const paths = await pickFolder({ title: `选择要加入「${p.name}」的仓库`, start: folders[0] || p.path, multi: true });
+  if (!paths?.length) return;
+  try { const added = await addReposToProject(p, paths); toast(`已加入 ${added.length} 个目录`); }
+  catch (e) { toastError('加入失败：', e); }
+}
+function repoHintRow(p) {
+  const hint = repoHints.get(p.id);
+  if (!hint?.repos.length || hintsOff.has(p.id) || !repoHintFolders(p).length) return null;
+  const n = hint.repos.length;
+  const all = async () => {
+    try { await addReposToProject(p, hint.repos.map((r) => r.path)); toast(`已加入 ${n} 个仓库`); }
+    catch (e) { toastError('加入失败：', e); }
+  };
+  const off = () => { hintsOff.add(p.id); store.set('loom.sidebar.repoHint.off', [...hintsOff]); render(); };
+  return stamp(h('div.project-repo-hint', { role: 'note', style: { '--lvl': 1 }, title: hint.repos.map((r) => r.path).join('\n') },
+    icon('repo'), h('span.nm', repoHintText(n)),
+    h('span.project-repo-hint-acts',
+      h('button.btn.sm', { type: 'button', onclick: (e) => { e.stopPropagation(); all(); } }, '加入全部'),
+      h('button.btn.sm', { type: 'button', onclick: (e) => { e.stopPropagation(); chooseProjectRepos(p); } }, '选择…'),
+      h('button.btn.sm', { type: 'button', onclick: (e) => { e.stopPropagation(); off(); } }, '不再提示'))),
+  p.id, hint.sig, n);
+}
+
+// What events call: a burst of Agent/terminal changes rebuilds the tree once.
+export const renderSoon = soon(() => render());
+
+// FT66-02: several panes lost their ssh at once (lid closed, network
+// changed): one row says so and reconnects them all; one pane alone has its
+// own banner only. Nothing reconnects without the click.
+function sshDropRows(ws) {
+  const drops = sshDrops();
+  if (drops.length < 2) return [];
+  const hosts = [...new Set(drops.map((d) => d.host))].join('、');
+  return [row({
+    sig: [ws.id, drops.map((d) => d.id).join()], id: 'sshdrops:' + ws.id, ws: ws.id, lvl: 2, cls: 'ssh-drops-row',
+    label: `${drops.length} 个 ssh 已断开（${hosts}），打开第一个`, title: `已断开：${hosts}\n「全部重连」在各自的本地 shell 里重新执行断开前的 ssh 命令`,
+    kids: [icon('warn', 'ic'), h('span.nm', `${drops.length} 个 ssh 已断开`)],
+    onClick: () => focusTerminal(drops[0].id),
+    actions: h('div.row-actions', h('button.btn.sm', { type: 'button', 'aria-label': `全部重连 ${drops.length} 个 ssh`, onclick: (e) => { e.stopPropagation(); reconnectAllSsh(); } }, '全部重连')),
+  })];
+}
+
+function agentItems(ws) {
+  const rows = agentRows(ws.id, app.agentsByWs.get(ws.id) || [], agentTerminalCache.get('all') || []);
+  const tags = agentNameTags(ws.id, rows, { cli: cliLabel, clock: startClock });
+  for (const r of rows) r.nameTag = tags.get(r.terminalId) || '';
+  setRunTags(ws.id, tagsByRun(rows, tags));
+  return rows;
+}
+const agentTitle = (item) => rowTitle(item, cliLabel);
+const liveCard = (run) => { for (const list of app.agentsByWs.values()) { const a = list.find((x) => x.run === run); if (a) return a; } return null; };
+// FT129-03: a waiting row says when its prompt cache goes cold (≤ 5 min).
+const rowCacheText = (item) => item.managed ? cacheSoonText(item.status, item.agent?.usage?.cache?.expiresAt) : '';
+// Only explicit aliases shorten a reported model; unrecognised IDs stay exact.
+const SIDEBAR_MODELS = {
+  'gpt-6.1-sol': '6.1 sol', 'gpt-6-astra': 'astra',
+  'claude-opus-4-1': 'opus 4.1', 'claude-opus-4-5': 'opus 4.5',
+  'claude-opus-4-6': 'opus 4.6', 'claude-sonnet-4-5': 'sonnet 4.5',
+  'claude-sonnet-4-6': 'sonnet 4.6', 'claude-sonnet-5-5': 'sonnet 5.5',
+  'claude-haiku-4-5': 'haiku 4.5',
+};
+function agentRowEl(ws, item, lvl, selected = false, previous = null) {
+  const key = groupSig([ws, sidebarGroupItem(item), lvl, selected, rowCacheText(item), rowWord(item)?.text || '', rowAge(item), navExtraSig([item])]);
+  if (key !== null && previous?._sidebarKey === key) { count('patch.sidebarAgentKept'); return previous; }
+  const title = agentTitle(item);
+  const parts = titleParts(title);
+  const topic = topicParts(parts.topic);
+  const managed = item.managed;
+  const stamp = fullText(item.at);
+  // UD-02: an ended Agent says why in one short word; the sentence is in the
+  // tooltip. UD-09: a fork that never started says so instead and offers a
+  // retry with the same context.
+  const early = managed ? earlyEnd(item.agent) : null;
+  const end = early || (managed ? endReason(item.agent) : null);
+  const extra = item.run ? navExtras.map((fn) => fn({ ...item.agent, run: item.run })).filter(Boolean) : [];
+  // FT68-01: the run's own status hook fails, so the state shown may be stale.
+  const hook = managed ? item.agent?.hookFailure : null;
+  // FT97-01: what it said last this turn, in the tooltip only.
+  const said = managed ? saidParts(item.agent?.said, item.status === 'working') : null;
+  // Keep workflow progress in the complete row description.
+  const run = managed ? runningWorkflows(item.agent?.workflows)[0] : null;
+  const tag = item.nameTag || '';
+  const word = rowWord(item);
+  const cache = rowCacheText(item);
+  const model = item.model || '';
+  const modelText = Object.hasOwn(SIDEBAR_MODELS, model) ? SIDEBAR_MODELS[model] : model || 'unknown';
+  const engine = cliLabel(item.engine || item.profile) || 'Agent';
+  const age = rowAge(item);
+  const plan = planOf({ plan: item.agent?.plan });
+  const lead = leadBadge(item.agent);
+  const workers = lead ? workerCounts(item.agent) : null;
+  // Keep the existing detail formatters, without competing with the name.
+  const details = [
+    cache, item.status === 'done' && item.agent?.backgroundCommands > 0 ? `后台 ${item.agent.backgroundCommands} 个命令` : '',
+    item.handed ? handedText(item.agent.handedTo) : '', riskyTip(item.agent?.risky),
+    run && workflowLine(run).title, scheduledText(item.scheduled),
+    terminalContinueText(item.terminalContinue),
+    managed && asking(item.agent) ? item.agent.endsAsking : '',
+    managed && wakeupOf(item.agent) ? stateLabel(item.agent) : '',
+    plan && chipLabel(plan), continueChip(item.agent?.continue || liveCard(item.run)?.continue),
+    ...extra.map((x) => x.label),
+  ].map((x) => typeof x === 'string' ? x : x?.title || x?.textContent).filter(Boolean);
+  const status = [item.stateText || '状态未知', word?.text, age && `状态已持续 ${age}`].filter(Boolean).join('，');
+  const aria = [title, tag, engine, model || '模型未知', lead?.title, status, ...details, hook && HOOK_FAILURE_TEXT, end?.long, stamp, !managed && '手动启动'].filter(Boolean).join('，');
+  const titleNode = h('span.nm.agent-title' + (tag ? '.tagged' : ''),
+    parts.type ? h('span.agent-title-field', parts.type) : null,
+    parts.type ? h('span.agent-title-sep', ' | ') : null,
+    h('span.agent-title-topic', h('span.agent-title-lead', topic.lead), topic.tail ? h('span.agent-title-tail', topic.tail) : null),
+    tag ? h('span.agent-title-tag', '· ' + tag) : null);
+  const node = row({
+    sig: agentRowSig(ws.id, item), id: `agent:${item.terminalId}`, ws: ws.id, kind: 'agent', lvl, cls: 'agent-row' + (managed ? '' : ' unmanaged') + (item.terminalContinue ? ' has-terminal-continue' : '') + (item.unread ? ' unread' : '') + (item.handed ? ' handed' : ''),
+    selected,
+    label: aria,
+    title: [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, lead?.title, status, ...details, ...(managed ? childRunLines(item.agent) : []), said?.text, managed ? '' : askText(item.ask), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean).join('\n'),
+    kids: [statusEl(item.status === 'done' && item.agent?.backgroundCommands > 0 ? 'background' : (item.status || 'unknown'), { sm: true, label: status }),
+      cliLogo(item.profile || item.engine, item.engine),
+      titleNode, h('span.agent-model', { title: model || '模型未知' }, modelText),
+      managed && lead ? h('button.agent-team-entry', {
+        type: 'button', tabindex: '-1', title: `查看团队：${title}\n${lead.title}\n${status}`, 'aria-label': `查看团队：${title}，${lead.title}，${status}`,
+        onclick: (e) => { e.stopPropagation(); openTeam(ws, item); },
+      }, icon('agents'), h('span.agent-team-count', { 'aria-hidden': 'true' }, workers ? workers.running > 99 ? '99+' : workers.running : '?')) : null],
+    onClick: (e) => {
+      if (!app.settings.sidebarFollowOnPress && e?.detail === 1) {
+        pickedAgent = { host: activeHostID(), ws: ws.id, id: item.terminalId };
+        render();
+        return;
+      }
+      pickedAgent = null;
+      openAgentRow(ws, item);
+    },
+    menu: (x, y) => agentMenu(x, y, ws, item, title),
+    noMore: true,
+  });
+  node._sidebarKey = key;
+  return node;
+}
+
+// Open the existing team pane at its root even if it last showed a member.
+async function openTeam(ws, item) {
+  const seq = ++navSeq;
+  const intent = beginNavigation();
+  try { await hooks.pick(ws.id, item.context || null, ws.hostID, { intent }); }
+  catch (e) { toastError('打开团队失败：', e); return; }
+  if (seq !== navSeq || !intent() || !isFocusedWs(ws)) return;
+  bus.emit('agent-session-view', { run: item.run, view: 'team', member: null, intent });
+}
+
+const RETRY_FORK = '用同样的上下文重试';
+// ST-03: what the Agent's tab menu offers, from its sidebar row, rename
+// included (FT130-01 supersedes U137's tab-only rename).
+function agentMenu(x, y, ws, item, title) {
+  const card = item.managed ? liveCard(item.run) || item.agent : null;
+  const plan = planOf({ plan: liveCard(item.run)?.plan || item.agent?.plan });
+  const there = async (fn) => {
+    if (app.wsId !== ws.id) {
+      try { await hooks.pick(ws.id, item.context || null); }
+      catch (e) { toastError('打开工作区失败：', e); return; }
+      if (app.wsId !== ws.id) return;
+    }
+    fn();
+  };
+  contextMenu(x, y, [
+    { header: title },
+    { label: '打开', icon: 'terminal', onClick: () => openAgentRow(ws, item) },
+    card && earlyEnd(card) ? { label: RETRY_FORK, icon: 'branch', onClick: () => bus.emit('fork-retry', { card }) } : null,
+    card ? { label: card.leader === true ? '查看团队会话' : '查看 Agent 会话信息', icon: 'agents', onClick: () => there(() => bus.emit('open-agent', item.run)) } : null,
+    card ? { label: '重置状态', icon: 'refresh', title: '把这个 Agent 显示为已完成，忽略之前的问题和卡住的运行状态', onClick: () => bus.emit('agent-reset', item.run) } : null,
+    card ? interruptItem(card) : null,
+    // A failed status hook has its own restart entry (FT68-01, below); one
+    // restart per menu.
+    card && !card.hookFailure ? restartItem(card) : null,
+    card?.hookFailure ? { label: RESTART_LABEL, icon: 'refresh', title: HOOK_FAILURE_TEXT, onClick: () => there(() => bus.emit('agent-restart-keep', item.run)) } : null,
+    ...(answerable(card) ? answerMenuItems({ run: item.run, ws: ws.id, terminal: item.terminalId, ctx: item.context }) : []),
+    { label: '重命名…', icon: 'edit', onClick: () => renameAgentRow(item, card, title) },
+    // UN-L: the row's plan chip is not a Tab stop; this is its keyboard way in.
+    plan ? { label: `查看计划（${chipText(plan)}）`, icon: 'task', onClick: () => openPlan(['row:' + item.run], () => liveCard(item.run)?.plan) } : null,
+    { label: '复制标题', icon: 'copy', onClick: () => copy(title, '已复制标题') },
+    ...(item.managed ? ['-', ...agentNotifyItems(item.run, ws.id)] : []),
+    ...(item.managed ? ['-', ...agentBudgetItems(item.run, { x, y })] : []),
+    ...(item.run ? ext.agentMenu.flatMap((fn) => fn(ws, item, title) || []) : []),
+    '-',
+    { label: '关闭终端', icon: 'x', danger: true, onClick: () => closeAgentTerminal(ws, item, title) },
+  ].filter(Boolean), { label: `${title} 菜单` });
+}
+// A managed Agent is renamed (PUT /api/agents/{run}), like its tab; a
+// hand-started CLI row shows its terminal's title, so that is what changes.
+async function renameAgentRow(item, card, title) {
+  const hostID = activeHostID(), hostApi = apiFor(hostID);
+  if (card) { if (await renameAgentDialog(card)) render(); return; }
+  const next = await promptDialog('重命名', { value: title, label: '标题（留空恢复自动标题）' });
+  if (next == null) return;
+  try {
+    const info = await hostApi.renameTerminal(item.terminalId, next);
+    applyTerminalTitle(hostID, item.terminalId, info.title, info.pinned === true);
+    toast('已重命名');
+  } catch (e) { toastError('重命名失败：', e); }
+}
+// A terminal this page has open closes through the tab's path (confirm,
+// 最近关闭 record). One in another workspace has no pane here: confirm and
+// close it on the server.
+export async function closeAgentTerminal(ws, item, title) {
+  const hostID = ws.hostID || activeHostID();
+  const hostApi = apiFor(hostID);
+  // A same-id workspace on another host is not this page's pane.
+  if (sameHostID(hostID, activeHostID()) && ws.id === app.wsId && closeTerminal(item.terminalId)) return;
+  const card = item.agent;
+  const bg = card?.state === 'done' ? { count: card.backgroundCommands || 0, names: card.backgroundNames || [] } : null;
+  const { title: q, body, ok } = closePaneText(title, item.managed, bg, item.managed ? await queueNoteOf([item.run], hostID) : '');
+  if (!(await confirmDialog(q, body, { ok, danger: true }))) return;
+  try { await hostApi.deleteTerminal(item.terminalId); }
+  catch (e) { if (e.status !== 404) { toastError('关闭失败：', e); return; } }
+  refreshAgentTerminals();
+  bus.emit('agents-changed');
+}
+async function openAgentRow(ws, item) {
+  const seq = ++navSeq;
+  landing = { ws: ws.id, id: item.terminalId, seq };
+  let landed = false;
+  try {
+    const local = sameHostID(ws.hostID || activeHostID(), activeHostID());
+    const nav = hooks.pick(ws.id, item.context || null, ws.hostID);
+    // N4: a revisited workspace is drawn with its live panes before the list
+    // read ends; the Agent's terminal takes the keyboard now.
+    const early = isFocusedWs(ws) && workspaceSettling() && focusTerminal(item.terminalId);
+    const ui = local ? app.ui : null, ctx = app.ui.ctx;
+    try { await nav; }
+    catch (e) { toastError('打开 Agent 失败：', e); return; }
+    if (seq !== navSeq || !isFocusedWs(ws) || (ui && (app.ui !== ui || app.ui.ctx !== ctx))) return;
+    // The existing terminal is the destination; never open a new session page.
+    landed = early ? !!paneOf(item.terminalId) : await openTerminal(item.terminalId, { hostID: ws.hostID, ws: ws.id, valid: () => seq === navSeq });
+  } finally {
+    // Not landed (failed, gone, or overtaken): the tree stops showing this
+    // Agent as the destination.
+    if (!landed && landing?.seq === seq) { landing = null; renderSoon(); }
+  }
+}
+// N5: what hovering row `r` would prefetch, or null (this workspace, other rows).
+function prefetchTarget(r) {
+  const ws = r?.dataset.ws, id = r?.dataset.id || '';
+  if (!ws || ws === app.wsId) return null;
+  if (id.startsWith('agent:')) return { key: id, ws, terminal: id.slice('agent:'.length) };
+  if (id.startsWith('ws:')) return { key: id, ws };
+  return null;
+}
+function toggleWorkspace(id) {
+  if (renaming?.composing || renaming?.cancelOnBlur) renaming = null;
+  if (collapsedWorkspaces().has(id)) collapsedWorkspaces().delete(id); else collapsedWorkspaces().add(id);
+  saveCollapsedWorkspaces(); render();
+}
+
+// `sig` is what the row's handlers captured that the DOM does not show (patchChildren keeps the row only if it matches).
+// A-06: a row's inline buttons are not Tab stops (one stop per tree, ARIA
+// tree pattern); each one is also in the row's menu (ContextMenu / ⇧F10).
+const MENU_KEY = isMac ? '⇧F10' : 'Shift+F10';
+function row({ sig, id, ctx, ws, host, lvl, kind, cls, selected, expanded, label, kids, onClick, onToggle, menu, noMore, actions, title }) {
+  const more = !actions && menu && !noMore ? h('div.row-actions',
+    h('button.icon-btn.row-more', { type: 'button', tabindex: '-1', title: `更多操作 (${MENU_KEY})`, 'aria-label': `${label}：更多操作`, 'aria-haspopup': 'menu',
+      onclick: (e) => { e.stopPropagation(); const b = e.currentTarget.getBoundingClientRect(); menu(b.left, b.bottom); } }, icon('more'))) : null;
+  const r = h('div.t-row', {
+    role: 'treeitem', tabindex: '-1', 'aria-level': String(lvl + 1), 'aria-selected': selected ? 'true' : 'false', 'aria-label': label, title,
+    'aria-expanded': expanded === undefined ? undefined : String(!!expanded), dataset: { id, ...(ctx ? { ctx } : {}), ...(ws ? { ws } : {}), ...(host ? { host } : {}), ...(kind ? { kind } : {}) }, style: { '--lvl': lvl },
+    onclick: (e) => { if (e.target.closest('.row-actions, button, input')) return; navSeq++; if (e.target.closest('.tw')) { (onToggle || onClick)?.(); return; } onClick?.(e); },
+    oncontextmenu: menu ? (e) => { e.preventDefault(); menu(e.clientX, e.clientY); } : undefined,
+  },
+    h('span.tw', { 'aria-hidden': 'true' }, expanded === undefined ? null : icon('chevron')), ...kids, actions || more);
+  if (cls) r.classList.add(...cls.split(/[\s.]+/).filter(Boolean));
+  r._toggle = onToggle || (expanded !== undefined ? onClick : null);
+  r._menu = menu;
+  return sig === undefined ? r : stamp(r, sig);
+}
+
+function keyContextMenu(e, anchor, open) {
+  if (!open || !(e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey))) return false;
+  e.preventDefault();
+  const b = anchor.getBoundingClientRect(); open(b.left + 24, b.bottom);
+  return true;
+}
+
+function onTreeKey(e) {
+  const entry = e.target.closest('.agent-team-entry');
+  if (entry && (e.key === 'ArrowLeft' || e.key === 'Escape')) {
+    e.preventDefault(); entry.closest('.t-row').focus(); return;
+  }
+  if (e.target.closest('button, input, a')) return; // inline actions keep their own keyboard behavior
+  const rs = rows();
+  const r = e.target.closest('.t-row');
+  if (!r) return;
+  const i = rs.indexOf(r);
+  const lvl = +r.getAttribute('aria-level');
+  const exp = r.getAttribute('aria-expanded');
+  const go = (x) => { if (x) { e.preventDefault(); x.focus(); } };
+  switch (e.key) {
+    case 'ArrowDown': go(rs[i + 1]); break;
+    case 'ArrowUp': if (i === 0) { e.preventDefault(); searchEl.focus(); } else go(rs[i - 1]); break;
+    case 'Home': go(rs[0]); break;
+    case 'End': go(rs[rs.length - 1]); break;
+    case 'ArrowRight':
+      e.preventDefault();
+      if (exp === 'false') { focusKey = r.dataset.id; r._toggle?.(); } else if (exp === 'true') go(rs[i + 1]);
+      else go(r.querySelector('.agent-team-entry'));
+      break;
+    case 'ArrowLeft': {
+      e.preventDefault();
+      if (exp === 'true') { focusKey = r.dataset.id; r._toggle?.(); break; }
+      for (let j = i - 1; j >= 0; j--) if (+rs[j].getAttribute('aria-level') < lvl) { rs[j].focus(); break; }
+      break;
+    }
+    case 'Enter': case ' ': e.preventDefault(); focusKey = r.dataset.id; r.click(); break;
+    case 'ContextMenu': case 'F10':
+      keyContextMenu(e, r, r._menu);
+      break;
+  }
+}
+
+function ctxMenu(x, y, ws, it) {
+  const cur = ws.id === app.wsId;
+  const trunk = it.kind === 'main' || it.kind === 'repo';
+  const pinned = cur && app.ui.selected.includes(it.path);
+  // 「在 Mac 上打开」 this repository/directory in a Mac app.
+  const external = openInAppItems({ hostID: activeHostID(), paths: [it.path], isDir: true });
+  contextMenu(x, y, [
+    { header: it.name },
+    { label: '新建终端', icon: 'terminal', onClick: () => hooks.newTerminal(ws.id, it.key) },
+    { label: '新建 Agent…', icon: 'agents', onClick: () => hooks.newAgent(ws.id, it.key) },
+    hasCap(CAP.editor) ? { label: '在 VS Code 中打开', icon: 'code', onClick: () => hooks.openCode(ws.id, it.key) } : null,
+    ...(external.length ? ['-', ...external] : []),
+    '-',
+    { label: it.roots.length > 1 ? '复制路径（全部仓库）' : '复制路径', icon: 'copy', onClick: () => copy(it.path || it.roots.join('\n')) },
+    trunk && cur ? { label: pinned ? '移出已选仓库' : '加入已选仓库（排在前面）', icon: 'pin', onClick: () => {
+      const s = new Set(app.ui.selected);
+      if (pinned) s.delete(it.path); else s.add(it.path);
+      app.ui.selected = [...s]; saveUiNow(); render();
+    } } : null,
+    ...taskMenuItems(ws, it),
+    ...setupMenuItems(ws, it),
+    ...ext.menu.flatMap((fn) => fn(ws, it) || []),
+  ].filter(Boolean), { label: `${it.name} 菜单` });
+}
+async function copy(text, done = '已复制路径') {
+  try { await navigator.clipboard.writeText(text); toast(done); }
+  catch { toast('复制失败：浏览器不允许访问剪贴板', 'warn'); }
+}
+function projectMenu(x, y, p) {
+  const members = app.workspaces.filter((w) => w.projectId === p.id).length;
+  const empty = !members;
+  contextMenu(x, y, [
+    { header: p.name },
+    { label: '新建工作区…', icon: 'plus', onClick: () => newWorkspace(p.id) },
+    { label: '项目目录…', icon: 'folder', onClick: () => projectDirectories(p) },
+    { label: '编辑项目…', icon: 'edit', onClick: () => editProject(p) },
+    { label: collapsedProjects().has(p.id) ? '展开项目' : '折叠项目', icon: 'chevron', onClick: () => toggleProject(p.id) },
+    { label: '复制默认路径', icon: 'copy', onClick: () => copy(p.path) },
+    '-',
+    // ST-18: a disabled entry says why.
+    { label: '删除空项目…', icon: 'trash', danger: true, disabled: !empty, title: empty ? undefined : `先删除项目里的 ${members} 个工作区`, sub: empty ? undefined : `${members} 个工作区`, onClick: async () => {
+      if (!(await confirmDialog(`删除项目「${p.name}」？`, '只删除空项目记录，目录保留。', { ok: '删除', danger: true }))) return;
+      const hostID = activeHostID();
+      try {
+        await apiFor(hostID).deleteProject(p.id);
+        if (!hostFocused(hostID)) return; // deleted there; this page shows another host now
+        app.projects = app.projects.filter((x) => x.id !== p.id);
+        collapsedProjects().delete(p.id); saveCollapsed();
+        hooks.workspacesChanged(null); // the zero-project screen also drops the editor column
+      } catch (e) { toastError('删除项目失败：', e); }
+    } },
+  ], { label: `${p.name} 项目菜单` });
+}
+function wsMenu(x, y, w) {
+  const focus = focusPaths(w);
+  const tasks = workspaceTaskItems(w).filter(Boolean);
+  // The workspace's focused repositories (else all of them) as Mac-app targets;
+  // dependencies often span several repositories, which VS Code opens as one
+  // multi-root window and Zed opens one project of.
+  const external = openInAppItems({ hostID: activeHostID(), isDir: true,
+    paths: focus.length ? focus : (w.roots || []).map((r) => r.path).filter(Boolean) });
+  contextMenu(x, y, [
+    { header: w.name },
+    // ST-18 groups: repositories and directories / sessions / checkpoints /
+    // tasks / edit / notify level / delete.
+    { label: focus.length ? '管理关注仓库…' : '添加仓库…', icon: 'folderOpen', onClick: () => openFocusPicker(w) },
+    { label: '选择工作目录…', icon: 'folder', onClick: () => openDirectories(w) },
+    ...(external.length ? ['-', ...external, '-'] : ['-']),
+    withNew('cmd:activeSessions', { label: '活动会话…', icon: 'agents', onClick: () => openActivities(w) }),
+    '-',
+    { label: '创建检查点', icon: 'restore', onClick: () => import('./checkpoints.js').then((m) => m.createManualCheckpoint(w)).catch((e) => toastError('创建检查点失败：', e)) },
+    { label: '检查点…', icon: 'diff', onClick: () => import('./checkpoints.js').then((m) => m.openCheckpoints(w)).catch((e) => toastError('打开检查点失败：', e)) },
+    ...(tasks.length ? ['-', ...tasks] : []),
+    '-',
+    { label: '工作区详情…', icon: 'file', onClick: () => openWorkspaceDetails(w, { x, y }) },
+    ...workspaceStatusItems(w),
+    ...workspaceLineageItems(w),
+    '-',
+    { label: '重命名工作区…', icon: 'edit', onClick: () => renameWorkspace(w) },
+    { label: '复制路径', icon: 'copy', onClick: () => copy(w.roots.filter((r) => !r.linked && !r.external).map((r) => r.path).join('\n')) },
+    '-',
+    ...workspaceNotifyItems(w),
+    '-',
+    { label: '删除工作区…', icon: 'trash', danger: true, onClick: () => deleteWorkspace(w) },
+    '-',
+    ...workspacePinItems(w),
+  ].filter(Boolean), { label: `${w.name} 工作区菜单` });
+}
+
+// FT15-01: the confirmation lists what deleting ends and what moves to the
+// backup (the server's plan). A plan that changed meanwhile (409 with a
+// fresh plan) is shown again instead of deleting something unconfirmed.
+async function deleteWorkspace(w) {
+  const hostID = w.hostID || activeHostID(), hostApi = apiFor(hostID), intent = navigationIntent();
+  let plan;
+  try { plan = await hostApi.deletePlan(w.id); }
+  catch (e) { toastError('读取工作区内容失败：', e); return; }
+  for (;;) {
+    // A plan read that finishes after navigation must not open its old confirmation
+    // over newer UI. An accepted delete still completes on its host.
+    if (!hostFocused(hostID) || !intent()) return;
+    const { title, body, ok } = deleteText(w.name, plan);
+    // Bind this operation's intent so the real confirm click/keypress does not
+    // begin a newer navigation: a 409 must loop back and re-show the fresh plan.
+    if (!(await confirmDialog(title, body, { ok, danger: true, navigationIntent: intent }))) return;
+    let res;
+    try { res = await hostApi.deleteWorkspace(w.id, { plan: plan.token, close: plan.terminals.length > 0 }); }
+    catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.body?.plan) { plan = e.body.plan; continue; }
+      toastError('删除失败：', e);
+      return;
+    }
+    if (plan.terminals.length) recordClosedTerminals(w.id, closedRecords(plan), hostID);
+    bus.emit('workspace-deleted', { hostID, wsID: w.id });
+    if (hostFocused(hostID)) {
+      const detached = app.workspaces.filter((x) => x.parentId === w.id).map((x) => ({ ...x, parentId: '' }));
+      app.workspaces = app.workspaces.filter((x) => x.id !== w.id).map((x) => x.parentId === w.id ? { ...x, parentId: '' } : x);
+      // Keep the layout history: terminal IDs and contexts still belong to
+      // this workspace even after its navigation record is removed.
+      hooks.workspacesChanged(null, w.id);
+      for (const child of detached) bus.emit('workspace-updated', { ws: child });
+    } else {
+      const cat = catalogOf(hostID);
+      if (cat) noteCatalog(hostID, cat.projects, cat.workspaces.filter((x) => x.id !== w.id).map((x) => x.parentId === w.id ? { ...x, parentId: '' } : x));
+    }
+    for (const n of deleteNotices(w.name, res)) toast(n.text, n.kind);
+    return;
+  }
+}
+
+// 恢复已删除的工作区 (FT15-01): the backups, newest first.
+export async function openDeletedWorkspaces() {
+  const hostID = activeHostID(), hostApi = apiFor(hostID), intent = navigationIntent();
+  let list;
+  try { list = (await hostApi.deletedWorkspaces()).filter((b) => !b.restored); }
+  catch (e) { toastError('读取已删除的工作区失败：', e); return false; }
+  // A list read that finishes after navigation must not open its old modal.
+  if (!hostFocused(hostID) || !intent()) return false;
+  if (!list.length) { toast('没有可恢复的工作区'); return false; }
+  let ctl = null;
+  const rows = h('div.session-list', { role: 'list', 'aria-label': '已删除的工作区' });
+  for (const b of list) {
+    const { title, detail, restorable } = deletedRow(b);
+    const main = h('span.session-main', h('span.nm', title), h('span.sub', detail));
+    // BG175-01: an unreadable backup is never purged; it is shown with
+    // why and where, for the user to deal with. Copying its path is all
+    // the row does.
+    if (!restorable) {
+      rows.append(h('button.list-row.session-row', {
+        type: 'button', role: 'listitem', 'aria-label': `${title}，${detail}，复制路径`,
+        title: '复制备份目录路径', onclick: () => copy(b.path),
+      }, main));
+      continue;
+    }
+    rows.append(h('button.list-row.session-row', {
+      type: 'button', role: 'listitem', 'aria-label': `${title}，${detail}，删除于 ${whenText(b.deletedAt)}`,
+      onclick: async () => {
+        // The restore belongs to this click and the list's source host. Once
+        // submitted it completes there, but only its living intent may navigate.
+        const intent = navigationIntent();
+        ctl?.close(null);
+        try {
+          const { workspace, warnings } = await hostApi.restoreWorkspace(b.name);
+          const ws = { ...workspace, hostID };
+          if (hostFocused(hostID)) {
+            app.workspaces.push(ws); hooks.workspacesChanged(ws);
+          } else {
+            const cat = catalogOf(hostID);
+            if (cat) noteCatalog(hostID, cat.projects, [...cat.workspaces, ws]);
+          }
+          if (intent()) {
+            if (hostFocused(hostID)) revealWorkspace(ws.id);
+            hooks.pick(ws.id, null, hostID, { intent });
+            toast(`已恢复「${ws.name}」`);
+          } else {
+            toast(`已恢复「${ws.name}」`, '', { action: { label: '打开', run: () => hooks.pick(ws.id, null, hostID) } });
+          }
+          for (const msg of warnings || []) toast(msg, 'err');
+        } catch (e) { toastError('恢复失败：', e); }
+      },
+    }, main, timeTag(b.deletedAt, { cls: '.session-time' })));
+  }
+  modal({ title: '恢复已删除的工作区', body: rows, buttons: [{ label: '关闭', value: null }], init: (c) => { ctl = c; } });
+  return true;
+}
+
+// A small on-demand activity view keeps background-session attachment and
+// delivery badges reachable without repeating the complete Agent list.
+export async function openActivities(ws) {
+  if (!ws) return;
+  if (app.wsId !== ws.id) {
+    try { await hooks.pick(ws.id, null); }
+    catch (e) { toastError('打开会话失败：', e); return; }
+  }
+  if (!isFocusedWs(ws)) return;
+  let ctl;
+  const controls = h('div'), list = h('div');
+  const paint = () => {
+    if (deferRender(paint)) return;
+    const active = document.activeElement;
+    const row = list.contains(active) ? active.closest('[data-run]') : null;
+    const focus = row && { run: row.dataset.run, index: [...row.querySelectorAll('button, a, [role="button"]')].indexOf(active) };
+    const backgroundCtl = backgroundControls();
+    if (backgroundCtl && backgroundCtl.parentElement !== controls) controls.replaceChildren(backgroundCtl);
+    if (!backgroundCtl) controls.replaceChildren();
+    list.replaceChildren();
+    const items = allContexts(currentTree(ws, { includeRetired: true, focus: false }), { earlier: true }).flatMap((it) => (it.agents || []).map((a) => ({ a, ctx: it.key })));
+    const unique = [...new Map(items.map((it) => [it.a.run, it])).values()];
+    const managed = unique.filter(({ a }) => !a.background).sort((x, y) => attention(y.a) - attention(x.a)).slice(0, 3);
+    for (const { a, ctx } of managed) {
+      const extra = agentExtras.map((fn) => fn(a)).filter(Boolean);
+      for (const { node } of extra) if (node.matches('button, a, [role="button"]')) node.tabIndex = 0;
+      list.append(h('div.directory-entry.activity-entry', { dataset: { run: a.run } }, h('button.directory-option', { type: 'button',
+        'aria-label': `${a.title || a.profile}，${stateLabel(a)}${extra.map((x) => '，' + x.label).join('')}`,
+        onclick: async () => {
+          ctl.close(null);
+          const seq = ++navSeq;
+          const targetWs = a.ws || ws.id;
+          try { await hooks.pick(targetWs, ctx); }
+          catch (e) { toastError('打开会话失败：', e); return; }
+          if (seq !== navSeq || !hostFocused(ws.hostID || activeHostID()) || app.wsId !== targetWs || app.ui.ctx !== ctx) return;
+          await openTerminal(a.terminal, { hostID: ws.hostID, ws: targetWs, valid: () => seq === navSeq });
+        } }, icon('agents'), h('span.directory-label', a.title || a.profile), statusEl(uiStatus(a), { sm: true })), ...extra.map((x) => x.node)));
+    }
+    for (const { a } of unique.filter(({ a }) => a.background)) {
+      const entry = backgroundRow(a, 0);
+      entry.dataset.run = a.run;
+      entry.setAttribute('role', 'group');
+      entry.removeAttribute('aria-level'); entry.removeAttribute('aria-selected');
+      list.append(entry);
+    }
+    if (!unique.length) list.append(h('div.none', '当前没有活动会话'));
+    if (focus) [...list.children].find(e => e.dataset.run === focus.run)?.querySelectorAll('button, a, [role="button"]')[focus.index]?.focus();
+  };
+  const body = h('div', controls, list, h('button.btn.sm', { type: 'button', onclick: () => { ctl.close(null); bus.emit('run', 'overview'); } }, '查看所有 Agent'));
+  paint();
+  const offAgents = bus.on('agents', paint);
+  const offExtras = bus.on('agent-extras', paint);
+  const offWorkspace = bus.on('workspace', () => ctl?.close(null));
+  try {
+    await modal({ title: `活动会话 · ${ws.name}`, body, buttons: [{ label: '关闭', value: null }], init: (c) => { ctl = c; } });
+  } finally { offAgents(); offExtras(); offWorkspace(); }
+}
+
+// Root/task operations are deliberately on demand, with the original context
+// keys and extension menus (Git review, task operations, MR links, etc.).
+// retired: start with 「显示已退役任务」 on (FT144-01: a task retired with its
+// Agents still running).
+export async function openDirectories(ws, { retired = false } = {}) {
+  if (!ws) return;
+  let ctl;
+  const focus = focusPaths(ws);
+  const emptyFocus = focus.length === 0;
+  const list = h('div.directory-list', { role: 'group', 'aria-label': '工作目录' });
+  const history = h('input', { type: 'checkbox', 'aria-label': '显示已退役任务', checked: retired || undefined, onchange: () => paint() });
+  const input = h('input.text', { type: 'search', 'aria-label': '筛选工作目录', placeholder: '筛选目录、任务或分支', oninput: () => paint() });
+  // A single-repository task is one row (W-04, like ⌘K); it opens whichever
+  // of its two contexts was used last. FT58-03: a directory picked here is
+  // where the user goes to type: the keyboard goes to its terminal, not back
+  // to the button that opened this.
+  const choose = (it) => { navSeq++; ctl.close(null, { restoreFocus: false }); hooks.pick(ws.id, switcherKey(it, ws.id, store.get(activeSlot(CTX_MRU_KEY), [])), { focus: true }); };
+  let earlierOpen = false; // D65: idle tasks start folded in 「更早」
+  let doneOpen = false; // FT39-03: finished tasks start folded too
+  const head = h('div.directory-focus-head',
+    h('button.btn.sm', { type: 'button', onclick: () => { ctl.close(null); openFocusPicker(ws); } }, icon('folderOpen'), emptyFocus ? '添加仓库…' : '管理关注仓库…'),
+    h('span.hint', focus.length ? `已关注 ${focus.length} 个项目目录` : '尚未添加仓库'));
+  const focusProjectRoot = async (root) => {
+    try {
+      const updated = await updateWorkspaceFocus(ws, [...new Set([...focusPaths(ws), root.path])]);
+      navSeq++; ctl.close(null, { restoreFocus: false });
+      hooks.pick(updated.id, rootKey(root.path), { focus: true });
+    } catch (e) { toastError('选择关注仓库失败：', e); }
+  };
+  const paint = () => {
+    if (deferRender(paint)) return;
+    // A workspace event rebuilds the list; keep the keyboard on the same
+    // directory by its data-ctx/data-root instead of the replaced node.
+    const active = document.activeElement;
+    const focusOption = active && list.contains(active) ? active.closest('.directory-option') : null;
+    const focusKey = focusOption ? focusOption.dataset.ctx || focusOption.dataset.root || null : null;
+    const refocus = () => {
+      if (!focusKey) return;
+      const again = [...list.querySelectorAll('.directory-option')].find((e) => (e.dataset.ctx || e.dataset.root) === focusKey);
+      again?.focus({ preventScroll: true });
+    };
+    list.textContent = '';
+    if (emptyFocus) {
+      list.append(h('div.focus-empty',
+        h('p', '这个工作区还没有关注仓库。'),
+        h('p.hint', '选择这个工作区使用的仓库；已有终端和编辑器不受影响。')));
+      // Saved directories only: linked worktrees come with their repository.
+      for (const root of ws.roots.filter((r) => !r.linked && !r.external)) {
+        const kind = root.kind === 'worktree' ? 'task' : root.kind === 'folder' ? 'folder' : 'repo';
+        list.append(h('div.directory-entry',
+          h('button.directory-option', { type: 'button', dataset: { root: root.path }, title: root.path,
+            'aria-label': `关注项目目录 ${root.name}`,
+            onclick: () => focusProjectRoot(root) },
+          icon(kind), h('span.directory-label', h('span', root.name), h('small', root.path))),
+          h('button.btn.sm', { type: 'button', onclick: () => focusProjectRoot(root) }, '关注并打开')));
+      }
+      if (!ws.roots.length) list.append(h('div.none', '项目还没有目录，请先在项目菜单中添加。'));
+      refocus();
+      return;
+    }
+    const q = input.value.trim();
+    const tree = currentTree(ws, { includeRetired: history.checked });
+    // A query searches 「更早」 too; without one it stays folded below.
+    // FT39-03: a finished task (an extension says so: every MR merged) with no
+    // Agent and no terminal folds into 「已全部合入」; a query still finds it.
+    const terms = contextsWithTerminals();
+    const quiet = (t) => !t.retired && [t, ...t.children].every((x) => !x.agents?.length && !terms.has(x.key));
+    const done = q ? [] : tree.tasks.filter((t) => quiet(t) && ext.done.some((fn) => fn(ws, t)));
+    const doneKeys = new Set(done.flatMap((t) => [t.key, ...t.children.map((c) => c.key)]));
+    // W-04: a single-repository task is one row (switcherContexts).
+    const matches = searchContexts(switcherContexts(tree, { earlier: !!q }), q).filter(({ it }) => !doneKeys.has(it.key));
+    const entry = (it) => {
+      const badges = ext.badge.map((fn) => fn(ws, it)).filter(Boolean);
+      const title = [it.requirement ? '需求：' + requirementLine(it.requirement, 120) : '', it.path || it.roots.join('\n'), it.branch].filter(Boolean).join('\n');
+      list.append(h('div.directory-entry',
+        h('button.directory-option', { type: 'button', dataset: { ctx: it.key, ws: ws.id }, title,
+          'aria-label': [it.name, it.retired ? '已退役' : '', it.branch, ...badges.map((b) => b.label)].filter(Boolean).join('，'),
+          'aria-pressed': String(ws.id === app.wsId && (it.keys || [it.key]).includes(app.ui.ctx)), onclick: () => choose(it),
+          onkeydown: (e) => keyContextMenu(e, e.currentTarget, (x, y) => ctxMenu(x, y, ws, it)),
+          oncontextmenu: (e) => { e.preventDefault(); ctxMenu(e.clientX, e.clientY, ws, it); } },
+        icon(it.kind === 'task' ? 'task' : 'folder'), h('span.directory-label', h('span', it.name), h('small', contextDetail(it))), ...badges.map((b) => b.el)),
+        h('button.icon-btn', { type: 'button', title: '目录操作', 'aria-label': `${it.name}：目录操作`, 'aria-haspopup': 'menu', onclick: (e) => { const b = e.currentTarget.getBoundingClientRect(); ctxMenu(b.left, b.bottom, ws, it); } }, icon('more'))));
+    };
+    for (const { it } of matches) entry(it);
+    if (done.length) {
+      list.append(h('button.directory-earlier.directory-done', { type: 'button', 'aria-expanded': String(doneOpen),
+        title: '每个仓库的 MR 都已合入、没有 Agent 和终端的任务；不会自动退役',
+        onclick: () => { doneOpen = !doneOpen; paint(); } }, icon(doneOpen ? 'chevronDown' : 'chevron'), `已全部合入（${done.length}）`));
+      if (doneOpen) {
+        for (const it of switcherContexts({ main: [], more: [], tasks: done })) entry(it);
+        list.append(h('div.directory-done-act', h('button.btn.sm', { type: 'button', onclick: () => retireTasksDialog(ws, done.map((t) => t.name)) }, `退役这些任务…`)));
+      }
+    }
+    if (!q && tree.earlier.length) {
+      list.append(h('button.directory-earlier', { type: 'button', 'aria-expanded': String(earlierOpen),
+        title: '14 天没有提交或检出，或分支已合入且一天没动的任务；有 Agent 或终端的不在这里',
+        onclick: () => { earlierOpen = !earlierOpen; paint(); } }, icon(earlierOpen ? 'chevronDown' : 'chevron'), `更早（${tree.earlier.length}）`));
+      if (earlierOpen) for (const it of switcherContexts({ main: [], more: [], tasks: tree.earlier })) entry(it);
+    }
+    if (!matches.length && !done.length && !(!q && tree.earlier.length)) list.append(h('div.none', '关注仓库里没有匹配的目录，可用上方「管理关注仓库…」调整。'));
+    refocus();
+  };
+  // A picker: 「显示已退役任务」 and the filter only steer the list, so closing
+  // it never asks 「放弃已填的内容？」 (FT54-01).
+  const body = h('div', { dataset: { draft: 'off' } }, head, ...(emptyFocus ? [] : [h('label.directory-retired', history, ' 显示已退役任务'), input]), list);
+  body.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      const opts = $$('.directory-option', list), i = opts.indexOf(document.activeElement);
+      const next = e.key === 'ArrowDown' ? opts[Math.min(i + 1, opts.length - 1)] : i <= 0 ? (emptyFocus ? null : input) : opts[i - 1];
+      if (next) { e.preventDefault(); next.focus(); }
+    } else if (e.key === 'Enter' && e.target === input && !e.isComposing) { e.preventDefault(); list.querySelector('.directory-option')?.click(); }
+  });
+  paint();
+  // A task retired or extended from this dialog's own menu changes the workspace
+  // under it: the list follows, it does not keep the task as it was.
+  const offUpdated = bus.on('workspace-updated', () => { ws = app.workspaces.find((w) => w.id === ws.id) || ws; paint(); });
+  const offNotes = bus.on('self-notes', paint); // a task note's mark (FT44-04)
+  try {
+    await modal({ title: `选择工作目录 · ${ws.name}`, body, buttons: [{ label: '关闭', value: null }], init: (c) => { ctl = c; } });
+  } finally { offUpdated(); offNotes(); }
+}
+
+// Persist one workspace's focused Project directories. Other workspaces keep
+// their own selection; Project membership and sessions are untouched.
+async function updateWorkspaceFocus(ws, paths) {
+  const hostID = ws.hostID || activeHostID();
+  const updated = await apiFor(hostID).updateWorkspace(ws.id, { focus: paths });
+  if (!hostFocused(hostID)) return updated;
+  const i = app.workspaces.findIndex((w) => w.id === ws.id);
+  if (i >= 0) app.workspaces[i] = updated;
+  bus.emit('workspace-updated', { ws: updated });
+  return updated;
+}
+
+// Explicit "关注仓库" picker: only the Project's registered directory pool is
+// listed; adding a folder uses the OS picker and never scans children.
+export async function openFocusPicker(ws = app.ws) {
+  if (!ws) return false;
+  const hostApi = apiFor(ws.hostID || activeHostID()); // the workspace's own host (L1)
+  const target = () => app.workspaces.find((w) => w.id === ws.id) || ws;
+  const selected = new Set(focusPaths(target()));
+  const list = h('div.directory-list.focus-list', { role: 'group', 'aria-label': '项目目录' });
+  const err = h('div.error-text', { role: 'alert' });
+  // W-02: hundreds of directories need a filter; 「全选筛选结果」 checks what it shows.
+  const filter = h('input.text', { type: 'search', 'aria-label': '筛选项目目录', placeholder: '筛选目录或路径', oninput: () => paint() });
+  let saving = false, shown = [];
+  const paint = () => {
+    const current = target();
+    list.replaceChildren();
+    // Saved directories: a repository's linked worktrees come with it (D65).
+    const linked = new Map();
+    for (const r of current.roots) if (r.linked) linked.set(r.linked, (linked.get(r.linked) || 0) + 1);
+    shown = directoryRows(current.roots.filter((r) => !r.linked && !r.external), filter.value);
+    for (const root of shown) {
+      const checked = selected.has(root.path);
+      const n = linked.get(root.path) || 0;
+      const box = h('input', { type: 'checkbox', checked: checked || undefined, 'aria-label': `关注 ${root.name}` });
+      box.addEventListener('change', () => { if (box.checked) selected.add(root.path); else selected.delete(root.path); });
+      list.append(h('label.directory-entry.focus-row', { dataset: { root: root.path } }, box,
+        icon(root.kind === 'worktree' ? 'task' : root.kind === 'folder' ? 'folder' : 'repo'),
+        h('span.directory-label', h('span', root.name), h('small', root.path)),
+        h('span.kind', { title: n ? `关注后它的 ${n} 个 worktree 一起出现，按名字归成任务` : undefined },
+          root.missing ? '已不存在' : root.kind === 'worktree' ? 'worktree' : root.kind === 'folder' ? '普通目录' : n ? `仓库 · ${n} 个 worktree` : '仓库')));
+    }
+    if (!current.roots.length) list.append(h('div.none', '项目还没有目录，请先用「添加目录…」加入。'));
+    else if (!shown.length) list.append(h('div.none', '没有匹配的目录'));
+    add.disabled = saving;
+  };
+  const add = h('button.btn', { type: 'button', onclick: async () => {
+    const current = target();
+    const paths = await pickFolder({ title: '添加项目目录并关注', start: current.path, multi: true });
+    if (!paths?.length) return;
+    saving = true; err.textContent = ''; paint();
+    try {
+      const { selectedRoots } = await hostApi.addProjectRoots(current.projectId, paths);
+      await refreshProjectViews();
+      for (const root of selectedRoots) selected.add(root);
+      paint();
+    } catch (e) { showError(err, e); }
+    finally { saving = false; paint(); }
+  } }, icon('folderPlus'), '添加目录…');
+  const clear = h('button.btn.sm', { type: 'button', onclick: () => { selected.clear(); paint(); } }, '清空');
+  const all = h('button.btn.sm', { type: 'button', onclick: () => { for (const r of shown) selected.add(r.path); paint(); } }, '全选筛选结果');
+  paint();
+  const result = await modal({
+    title: `关注仓库 · ${ws.name}`,
+    body: h('div',
+      h('p.hint', '选择这个工作区使用的仓库。项目和已有会话不受影响。'),
+      filter, list,
+      h('div.focus-actions', add, all, clear), err),
+    buttons: [{ label: '取消', value: null }, { label: '保存关注', primary: true, onClick: async (ctl) => {
+      const btn = ctl.box.querySelector('footer .btn.primary');
+      err.textContent = ''; btn.disabled = true; saving = true;
+      try { await updateWorkspaceFocus(target(), [...selected]); return true; }
+      catch (e) { showError(err, e); return false; }
+      finally { saving = false; paint(); btn.disabled = false; }
+    } }],
+  });
+  return result === true;
+}
+
+// A directory removal is two requests around one explicit confirmation. A
+// changed plan closes this dialog and opens the fresh server plan; an ordinary
+// failure stays in place with its error and keyboard focus.
+async function removeProjectDirectory(hostApi, project, path) {
+  let plan;
+  try { plan = await hostApi.projectRootRemovalPlan(project.id, path); }
+  catch (e) { return { removed: false, error: e }; }
+  for (;;) {
+    const text = projectRootRemovalText(plan);
+    const err = h('div.error-text', { role: 'alert' });
+    const body = h('div.root-removal-plan', ...text.body.map((line) => h('p', line)), err);
+    const buttons = [{ label: text.blocked ? '关闭' : '取消', value: null }];
+    if (!text.blocked) buttons.push({ label: text.ok, danger: true, onClick: async (ctl) => {
+      const btn = ctl.box.querySelector('footer .btn.danger');
+      btn.disabled = true; err.textContent = '';
+      try {
+        await whileRemovingRoots([path], () => hostApi.removeProjectRoot(project.id, path, plan.token));
+        // The registration write succeeded. A view refresh failure is not a
+        // reason to retry that write; the next worktrees frame also re-reads.
+        try { await refreshProjectViews(); }
+        catch (e) { toastError('解除登记已保存，但刷新项目目录失败：', e); }
+        return true;
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 409 && e.body?.plan) return { changed: e.body.plan };
+        showError(err, e); return false;
+      } finally { btn.disabled = false; btn.focus(); }
+    } });
+    const result = await modal({ title: text.title, body, buttons, center: true });
+    if (result?.changed) { plan = result.changed; continue; }
+    return { removed: result === true, error: null };
+  }
+}
+
+export async function projectDirectories(project) {
+  if (!project) return;
+  const hostApi = apiFor(project.hostID || activeHostID()); // the project's own host (L1)
+  const list = h('div.directory-list'), err = h('div.error-text', { role: 'alert' });
+  const filter = h('input.text', { type: 'search', 'aria-label': '筛选项目目录', placeholder: '筛选目录或路径', oninput: () => paint() });
+  let saving = false;
+  const current = () => app.projects.find(p => p.id === project.id);
+  const paint = () => {
+    const p = current();
+    list.replaceChildren();
+    // Project roots carry no view fields; a workspace of the project says which are gone.
+    const missing = new Set((app.workspaces.find((w) => w.projectId === p?.id)?.roots || []).filter((r) => r.missing).map((r) => r.path));
+    for (const root of directoryRows((p?.roots || []).map((r) => ({ ...r, missing: missing.has(r.path) })), filter.value)) {
+      const isDefault = root.path === p.path;
+      list.append(h('div.directory-entry.project-directory', { dataset: { root: root.path } },
+        h('span.directory-label', h('span', root.path), h('small', [isDefault ? '默认目录' : '项目共享目录', root.missing ? '已不存在' : ''].filter(Boolean).join(' · '))),
+        h('button.btn.sm', { type: 'button', disabled: isDefault || saving, 'aria-label': `设为默认目录 ${root.path}`, onclick: async () => {
+          saving = true; err.textContent = ''; paint();
+          try { await hostApi.updateProject(p.id, { path: root.path }); await refreshProjectViews(); }
+          catch (e) { showError(err, e); }
+          finally { saving = false; paint(); }
+        } }, isDefault ? '当前默认' : '设为默认'),
+        h('button.btn.sm', { type: 'button', disabled: saving, 'aria-label': `解除登记 ${root.path}`, title: '只解除项目登记，不删除目录或 Git', onclick: async () => {
+          const roots = p.roots || [];
+          const index = roots.findIndex((r) => r.path === root.path);
+          const nextFocus = roots[index + 1]?.path || roots[index - 1]?.path || '';
+          saving = true; err.textContent = '';
+          for (const button of $$('button', list)) button.disabled = true;
+          add.disabled = true;
+          const outcome = await removeProjectDirectory(hostApi, p, root.path);
+          saving = false;
+          if (outcome.error) showError(err, outcome.error);
+          paint();
+          const targetRoot = outcome.removed ? nextFocus : root.path;
+          const row = $$('.project-directory', list).find((x) => x.dataset.root === targetRoot);
+          (row?.querySelector('button[aria-label^="解除登记"]') || add).focus();
+          if (outcome.removed) toast('已解除登记；目录、文件和 Git 未改动');
+        } }, '解除登记…')));
+    }
+    add.disabled = saving;
+  };
+  const add = h('button.btn', { type: 'button', onclick: async () => {
+    const p = current();
+    const paths = await pickFolder({ title: '添加项目共享目录', start: p.path, multi: true });
+    if (!paths?.length) return;
+    saving = true; err.textContent = ''; paint();
+    try { await hostApi.addProjectRoots(p.id, paths); await refreshProjectViews(); }
+    catch (e) { showError(err, e); }
+    finally { saving = false; paint(); }
+  } }, icon('folderPlus'), '添加目录…');
+  paint();
+  await modal({ title: `项目目录 · ${project.name}`, body: h('div',
+    h('p.hint', '所有工作区共用这些目录。不会扫描子目录；解除登记不会删除目录或 Git。'), filter, list, add, err),
+    buttons: [{ label: '关闭', value: null }] });
+}
+
+// All editors await persistence before changing application state. A failed
+// save leaves the dialog/draft and existing navigation records intact.
+function saveButton(label, err, save) {
+  return { label, primary: true, onClick: async (ctl) => {
+    const btn = ctl.box.querySelector('footer .btn.primary');
+    err.textContent = ''; btn.disabled = true;
+    try { return await save(); }
+    catch (e) { showError(err, e); return false; }
+    finally { btn.disabled = false; }
+  } };
+}
+const ADD_HOST = '__add-host__';
+
+// The place a new project goes: the focused host when a workspace is open there,
+// otherwise this Mac's own host. A host that is down stays selected (its state
+// is shown); the choice never changes on its own.
+function defaultProjectHost(preferred) {
+  const views = hostViews();
+  const ok = (id) => !!id && views.some((v) => v.id === id);
+  if (ok(preferred)) return preferred;
+  if (app.wsId && ok(activeHostID())) return activeHostID();
+  return pageHostID();
+}
+// FT135-02: a create that finished after 「后台继续」 must not pull the user
+// out of what they went back to: the new row shows (highlighted for a
+// moment) and the toast offers 「打开」. With the dialog open it opens at once.
+const FRESH_MS = 6000;
+const fresh = new Set();
+function land(ws, late, done, hostID = ws.hostID || activeHostID(), intent = navigationIntent()) {
+  // A foreground receipt may auto-open only while its click still owns
+  // navigation. A stale one uses the same explicit-open notice as a background one.
+  if (!late && hostFocused(hostID) && intent()) {
+    revealWorkspace(ws.id); hooks.pick(ws.id, null, hostID, { intent }); return;
+  }
+  if (hostFocused(hostID)) {
+    fresh.add(ws.id);
+    render();
+    setTimeout(() => { fresh.delete(ws.id); if (hostFocused(hostID)) render(); }, FRESH_MS);
+  }
+  toast(done, '', { action: { label: '打开', run: () => {
+    if (hostFocused(hostID)) {
+      if (!app.workspaces.some((w) => w.id === ws.id)) { toast(`工作区「${ws.name}」已经不存在了`, 'warn'); return; }
+      revealWorkspace(ws.id);
+    }
+    hooks.pick(ws.id, null, hostID);
+  } } });
+}
+
+export async function newProject({ hostID: preferred } = {}) {
+  let target = defaultProjectHost(preferred);
+  const name = h('input.text', { id: 'np-name', 'aria-label': '项目名称', placeholder: '项目名称' });
+  const path = h('input.text.code', { id: 'np-path', 'aria-label': '项目默认路径', placeholder: '选择默认目录', spellcheck: 'false' });
+  const err = h('div.error-text', { role: 'alert' });
+  const created = async (result, late = false) => {
+    if (result?.created) {
+      for (let i = 0; i < result.created.length; i++) {
+        await created({ hostID: result.hostID, ...result.created[i], intent: result.intent }, late || i < result.created.length - 1);
+      }
+      return;
+    }
+    if (!result?.workspace) return;
+    const hostID = result.hostID;
+    if (hostFocused(hostID)) {
+      app.projects.push(stampHost([result.project], hostID)[0]);
+      app.workspaces.push(stampHost([result.workspace], hostID)[0]);
+      hooks.workspacesChanged(result.workspace);
+    } else appendCatalog(hostID, result.project, result.workspace);
+    // A foreground receipt may auto-open only while its click still owns
+    // navigation. Otherwise it uses the same explicit-open notice as a background one.
+    if (!late && result.intent()) { hooks.pick(result.workspace.id, null, hostID, { intent: result.intent }); return; }
+    fresh.add(result.workspace.id); render();
+    setTimeout(() => { fresh.delete(result.workspace.id); render(); }, FRESH_MS);
+    toast(`已创建项目「${result.project.name}」`, '',
+      { action: { label: '打开', run: () => hooks.pick(result.workspace.id, null, hostID) } });
+  };
+  // Each host keeps its own typed path: an absolute path of one machine means
+  // nothing on another.
+  const drafts = new Map();
+  const choose = h('button.btn.sm', { type: 'button' }, icon('folder'), '选择…');
+  const pathLabel = h('label', { for: 'np-path' }, '默认目录');
+  const pathHint = h('div.hint');
+  const importer = repoImportPanel({ path, getApi: () => apiFor(target), onMode: (mode) => {
+    pathLabel.textContent = mode === 'existing' ? '默认目录' : '父目录';
+    path.setAttribute('aria-label', mode === 'existing' ? '项目默认路径' : '目标父目录');
+    path.placeholder = mode === 'existing' ? '选择默认目录' : '选择父目录';
+    pathHint.textContent = mode === 'existing' ? '只加入所选目录；不会自动导入子仓库。创建项目时同时创建默认工作区。'
+      : '目录位于所选宿主上；创建项目时同时创建默认工作区。';
+  } });
+  const hostState = h('div.host-pick-state', { role: 'status' });
+  const select = h('select.text', { id: 'np-host', 'aria-label': '项目所在位置' });
+  const known = new Set(hostViews().map((v) => v.id));
+  const showHost = hostViews().length > 1 || inNativeShell();
+  const fillHosts = () => {
+    select.replaceChildren(...hostViews().map((v) => h('option', { value: v.id }, `${v.name} · ${stateText(v)}`)),
+      ...(inNativeShell() ? [h('option', { value: ADD_HOST }, '＋ 配对新远程…')] : []));
+    select.value = target;
+  };
+  const refreshTarget = () => {
+    const view = hostView(target);
+    const usable = !!view?.online;
+    choose.disabled = !usable;
+    hostState.replaceChildren();
+    if (!usable && view) {
+      hostState.append(`${view.name}${stateText(view)}，连接后才能选择目录和创建项目。`);
+      if (view.action) hostState.append(h('button.btn.sm', { type: 'button', onclick: () => hostAction(view.action.op, view.id) }, view.action.label));
+    }
+  };
+  choose.addEventListener('click', async () => {
+    const view = hostView(target);
+    if (!view?.online) return;
+    const where = view.kind === 'remote' ? `选择 ${view.name} 上的项目默认目录` : '选择项目默认目录';
+    const p = await pickFolder({ title: where, start: path.value, hostID: target });
+    if (p) { path.value = p; path.dispatchEvent(new Event('input', { bubbles: true })); }
+  });
+  select.addEventListener('change', () => {
+    if (select.value === ADD_HOST) { select.value = target; hostAction('add'); return; }
+    drafts.set(target, path.value);
+    target = select.value;
+    path.value = drafts.get(target) || '';
+    importer.reset();
+    err.textContent = '';
+    refreshTarget();
+  });
+  // A host that appears while the dialog is open (just paired) is the one the
+  // user wants; any other change only refreshes the shown state.
+  const offHosts = bus.on('hosts', () => {
+    const fresh = hostViews().find((v) => !known.has(v.id));
+    hostViews().forEach((v) => known.add(v.id));
+    if (fresh) { drafts.set(target, path.value); target = fresh.id; path.value = ''; importer.reset(); }
+    else if (!hostView(target)) { drafts.set(target, path.value); target = pageHostID(); path.value = drafts.get(target) || ''; importer.reset(); }
+    fillHosts(); refreshTarget();
+  });
+  fillHosts(); refreshTarget();
+  let result;
+  try {
+    result = await modal({ title: '新建项目', onLate: (r) => created(r, true),
+      onDispose: () => importer.dispose(),
+      body: h('div',
+        showHost ? h('div.form-row', h('label', { for: 'np-host' }, '位置'), select, hostState) : null,
+        h('div.form-row', h('label', { for: 'np-name' }, '项目名称'), name),
+        importer.source,
+        h('div.form-row', pathLabel, h('div.path-field', path, choose), pathHint), importer.body, err),
+      buttons: [{ label: '取消', value: null }, saveButton('创建', err, async () => {
+        // The host is fixed here, at the click: a late change in the dialog or a
+        // focus move cannot send the write to another machine.
+        const hostID = target, intent = navigationIntent();
+        const view = hostView(hostID);
+        if (!view?.online) throw new Error(`${view?.name || '该宿主'}尚未连接，连接后才能创建项目`);
+        const hostApi = apiFor(hostID);
+        const paths = importer.paths();
+        if (importer.mode === 'existing') return { hostID, ...(await hostApi.createProject({ name: name.value.trim(), path: paths[0] })), intent };
+        return { hostID, ...(await hostApi.importRepositories({ name: name.value.trim(), paths, separate: importer.separate })), intent };
+      })],
+    });
+  } catch (error) {
+    importer.dispose();
+    throw error;
+  } finally { offHosts(); }
+  await created(result);
+  return true;
+}
+export async function editProject(project) {
+  const name = h('input.text', { id: 'ep-name', 'aria-label': '项目名称', value: project.name });
+  const path = h('select.text', { id: 'ep-path', 'aria-label': '项目默认路径' }, ...(project.roots || []).map(r => h('option', { value: r.path }, r.path)));
+  path.value = project.path;
+  const err = h('div.error-text', { role: 'alert' });
+  const saved = async (updated) => {
+    if (!updated?.id) return;
+    try { await refreshProjectViews(); render(); }
+    catch (e) { toastError('项目已保存，刷新失败：', e); }
+  };
+  const updated = await modal({ title: '编辑项目', onLate: saved,
+    body: h('div', h('div.form-row', h('label', { for: 'ep-name' }, '项目名称'), name),
+      h('div.form-row', h('label', { for: 'ep-path' }, '默认目录'), path,
+        h('div.hint', '从项目已登记目录中选择默认值。所有工作区共用目录；现有终端与编辑器保持原样。')), err),
+    buttons: [{ label: '取消', value: null }, saveButton('保存', err, () => apiFor(project.hostID || activeHostID()).updateProject(project.id, { name: name.value.trim(), path: path.value }))],
+  });
+  await saved(updated);
+}
+function workspaceName(ws, hostID = activeHostID()) {
+  const draft = renaming?.id === ws.id && renaming.hostID === hostID ? renaming : null;
+  if (!draft) return h('span.nm', ws.name);
+  const errorId = 'ws-rename-error-' + ws.id;
+  const error = h('span.ws-rename-error', { id: errorId, role: 'alert' }, draft.error || '');
+  const ime = createImeGuard();
+  const input = h('input.ws-rename', { 'aria-label': '工作区名称', value: draft.value, spellcheck: 'false', autocomplete: 'off',
+    disabled: draft.saving || undefined, dataset: { renameWs: ws.id }, 'aria-invalid': draft.error ? 'true' : undefined, 'aria-describedby': errorId,
+    oninput: (e) => { draft.value = e.target.value; draft.error = ''; error.textContent = ''; e.target.removeAttribute('aria-invalid'); },
+    onclick: (e) => e.stopPropagation(), ondblclick: (e) => e.stopPropagation(), onpointerdown: (e) => { draft.cancelOnBlur = false; e.stopPropagation(); },
+    oncompositionstart: () => { draft.composing = true; },
+    oncompositionend: (e) => {
+      draft.composing = false; draft.value = e.target.value;
+      // The browser delivers the final input event after compositionend.
+      setTimeout(() => {
+        if (renaming !== draft || draft.composing || draft.cancelOnBlur) return;
+        if (draft.saveAfterComposition) { draft.saveAfterComposition = false; commitWorkspaceRename(ws, draft); }
+        else if (renameRenderPending) render();
+      }, 0);
+    },
+    onblur: () => {
+      if (draft.rendering || draft.cancelOnBlur) return;
+      if (draft.composing) { draft.saveAfterComposition = true; return; }
+      commitWorkspaceRename(ws, draft);
+    },
+    onkeydown: (e) => {
+      e.stopPropagation();
+      // IME candidate keys and WebKit's post-composition redispatch must not
+      // save or cancel the workspace rename.
+      if (ime.ownsKeyDown(e)) return;
+      if (e.isComposing || e.keyCode === 229 || draft.composing) return;
+      if (e.key === 'Enter') { e.preventDefault(); commitWorkspaceRename(ws, draft, { refocus: true }); }
+      else if (e.key === 'Escape') { e.preventDefault(); renaming = null; render(); ownRow(ws.id)?.focus(); }
+    },
+  });
+  bindImeGuard(input, ime);
+  return h('span.ws-rename-wrap', input, error);
+}
+const ownRow = (id) => rows().find((r) => r.dataset.ws === id && (!r.dataset.host || r.dataset.host === activeHostID()));
+function focusWorkspaceRow(id) {
+  requestAnimationFrame(() => {
+    const active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement) ownRow(id)?.focus();
+  });
+}
+async function commitWorkspaceRename(ws, draft, { refocus = false } = {}) {
+  if (renaming !== draft || draft.saving) return;
+  const name = draft.value.trim();
+  if (!name || name === ws.name) {
+    renaming = null;
+    // A blur must let the user's click reach its target before repainting.
+    if (refocus) { render(); focusWorkspaceRow(ws.id); }
+    else setTimeout(render, 0);
+    return;
+  }
+  draft.saving = true; draft.error = '';
+  const input = treeEl.querySelector(`.ws-rename[data-rename-ws="${CSS.escape(ws.id)}"]`);
+  if (input) input.disabled = true;
+  try {
+    const hostID = ws.hostID || activeHostID();
+    const updated = await apiFor(hostID).updateWorkspace(ws.id, { name }); // the workspace's own host (L1)
+    Object.assign(ws, updated, { hostID });
+    if (renaming === draft) renaming = null;
+    if (hostFocused(hostID)) {
+      bus.emit('workspace-updated', { ws });
+      if (refocus) focusWorkspaceRow(ws.id);
+    }
+  } catch (e) {
+    draft.saving = false; draft.error = errorLine(e);
+    if (renaming === draft) render();
+    toastError('重命名失败：', e);
+  }
+}
+export function renameWorkspace(ws) {
+  if (renaming?.id !== ws.id || renaming.hostID !== activeHostID()) renaming = { id: ws.id, hostID: activeHostID(), value: ws.name, saving: false, error: '' };
+  revealWorkspace(ws.id);
+  render();
+  const input = treeEl.querySelector(`.ws-rename[data-rename-ws="${CSS.escape(ws.id)}"]`);
+  input?.focus(); input?.select();
+}
+// `status`: the manual status the new workspace starts with (a board lane's ＋,
+// workspace-status-model.js laneAddProject); `stay`: that caller is the board,
+// which stays open, so the workspace is not opened (the notice offers 打开) and
+// the project can be chosen here.
+export async function newWorkspace(projectId = app.ws?.projectId, { status = '', stay = false } = {}) {
+  if (!app.projects.length) return newProject();
+  const project = app.projects.find(p => p.id === projectId) || app.projects[0];
+  const picker = stay && app.projects.length > 1 ? h('select.text', { id: 'nw-project', 'aria-label': '项目' }, ...app.projects.map((p) => h('option', { value: p.id }, p.name))) : null;
+  if (picker) picker.value = project.id;
+  const target = () => app.projects.find((p) => p.id === picker?.value) || project;
+  const name = h('input.text', { id: 'nw-name', 'aria-label': '工作区名称', placeholder: '工作区名称' });
+  const err = h('div.error-text', { role: 'alert' });
+  let submission = null;
+  const created = async (result, late = false) => {
+    if (!result?.id) return;
+    const { hostID, intent } = submission;
+    const ws = { ...result, hostID };
+    if (hostFocused(hostID)) {
+      app.workspaces.push(ws); hooks.workspacesChanged(ws);
+    } else {
+      const cat = catalogOf(hostID);
+      if (cat) noteCatalog(hostID, cat.projects, [...cat.workspaces, ws]);
+    }
+    if (status) await setWorkspaceStatus(ws, status, hostID);
+    land(ws, late || stay, `已创建工作区「${ws.name}」`, hostID, intent);
+  };
+  const result = await modal({ title: '新建工作区', onLate: (r) => created(r, true), body: h('div',
+    picker ? null : h('p', project.name),
+    // The name comes first in the DOM: the dialog starts on its first field.
+    h('div.form-row', h('label', { for: 'nw-name' }, '工作区名称'), name),
+    picker ? h('div.form-row', h('label', { for: 'nw-project' }, '项目'), picker) : null,
+    h('p.hint', '共用项目目录，会话与布局独立。'),
+    status ? h('p.hint', newWorkspaceStatusHint(status)) : null, err),
+    buttons: [{ label: '取消', value: null }, saveButton('创建', err, () => {
+      const selected = target();
+      // The host and the navigation generation are fixed at the click: a late
+      // focus move cannot send the write elsewhere or let the receipt navigate.
+      submission = { hostID: selected.hostID || activeHostID(), intent: navigationIntent() };
+      return apiFor(submission.hostID).createWorkspace({ projectId: selected.id, name: name.value.trim() });
+    })],
+  });
+  await created(result);
+  return true;
+}

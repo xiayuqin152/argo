@@ -1,0 +1,356 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { CHAT_WINDOW } from '../../js/agent-chat-model.js';
+import { draftKey, loadDrafts } from '../../js/delivery-model.js';
+import { projectChat } from '../../js/agent-chat-tools-model.js';
+import { ChatWindow } from '../../js/agent-chat-window.js';
+// Most cases stub leaf rendering; the detached-window contract uses the real
+// projection and renderer with lightweight nodes, without constructing a pane.
+class RenderNode {
+  constructor(selector = '') { this.selector = selector; this.children = []; this.dataset = {}; this.textContent = ''; }
+  append(...nodes) { for (const node of nodes) { if (!(node instanceof RenderNode)) continue; node.parent = this; this.children.push(node); } }
+  replaceChildren(...nodes) { for (const node of this.children) node.parent = null; this.children = []; this.append(...nodes); }
+  matches(selector) { return selector.startsWith('.') ? this.selector.split('.').slice(1).includes(selector.slice(1)) : this.selector.split('.')[0] === selector; }
+  querySelectorAll(selector) { return this.children.flatMap(node => [...(node.matches(selector) ? [node] : []), ...node.querySelectorAll(selector)]); }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  replaceWith(node) { const i = this.parent.children.indexOf(this); this.parent.children.splice(i, 1, node); node.parent = this.parent; this.parent = null; }
+  remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; }
+}
+const h = (selector, ...children) => { const node = new RenderNode(selector); node.append(...children); return node; };
+const source = fs.readFileSync(new URL('../../js/agent-chat.js', import.meta.url), 'utf8')
+  .replace(/^import .*;\n/gm, '').replace('export class AgentChat', 'class AgentChat').replace('export function', 'function');
+const context = { window: { removeEventListener() {} }, document: { querySelector: () => true, removeEventListener() {} }, CHAT_WINDOW, ChatWindow, draftKey, loadDrafts, projectChat, h, icon: () => new RenderNode(), AbortController, clearTimeout, setTimeout };
+vm.runInNewContext(`${source}\nglobalThis.AgentChat = AgentChat;`, context);
+const identity = { session: 'one', engine: 'claude' };
+const blocks = (n, offset = 0, prefix = 'Block') => Array.from({ length: n }, (_, i) => ({ id: `${prefix}${i}`, text: `${prefix}${i}`, offset, type: 'message', role: 'assistant' }));
+const page = (items, start = 0, end = 100, newer = false, who = identity) => ({ items, start, end, newer, identity: who });
+const chats = [];
+test.afterEach(() => { for (const c of chats.splice(0)) { c.disposed = true; c.cancelRead(); } });
+function chat(read, render = false) {
+  const c = Object.create(context.AgentChat.prototype);
+  Object.assign(c, { p: { id: 'fixture' }, items: new Map(), pending: [], seq: 0, stuck: true, start: 0, end: 0, mode: 'latest',
+    scroller: { scrollTop: 17, getBoundingClientRect: () => ({ top: 0 }) }, list: { querySelectorAll: () => [] }, navigation: { reset() {} }, earlier: {}, next: {}, jump: {}, notice: { textContent: '' }, sendBtn: {}, modelBtn: { setAttribute() {} }, stopBtn: {}, input: {}, approvalItems: new Map(), approvals: { replaceChildren() {} },
+    calls: [], bottoms: 0, renders: [], api: { async terminalChat(id, q = {}) { c.calls.push(q); return read(q, c.calls.length); } } });
+  c.windowPage = new ChatWindow();
+  for (const method of ['saveDraft', 'restoreDraft', 'renderPending', 'renderQuestion', 'renderApprovals', 'updateComposer']) c[method] = () => {};
+  if (render) {
+    c.list = new RenderNode('div.chat-list'); c.empty = {}; c.emptyTitle = {}; c.emptyText = {};
+    c.itemNode = row => { const node = new RenderNode('article.chat-message'); node.textContent = row.text; return node; };
+    const renderItems = context.AgentChat.prototype.renderItems;
+    c.renderItems = function (...args) { this.renders.push([...this.items.keys()]); return renderItems.apply(this, args); };
+  } else c.renderItems = () => c.renders.push([...c.items.keys()]);
+  c.bottom = () => { c.bottoms++; c.stuck = true; c.scroller.scrollTop = 999; };
+  chats.push(c);
+  return c;
+}
+const ids = (c) => [...c.items.keys()];
+const rendered = (c) => c.list.querySelectorAll('.chat-message').map(node => ({ id: node.dataset.id, text: node.textContent }));
+
+test('301 blocks at byte zero: Block0 remains reachable with a bounded DOM', async () => {
+  const c = chat(() => page(blocks(301)));
+  await c.load('latest');
+  assert.equal(c.items.size, 300);
+  assert.equal(c.earlier.hidden, false);
+  await c.load('before');
+  assert.deepEqual(ids(c), ['Block0']);
+  assert.equal(c.earlier.hidden, true);
+  assert.equal(c.next.hidden, false);
+  assert.equal(c.mode, 'history');
+  assert.equal(c.calls.length, 1, 'same-record navigation stays local');
+  await c.load('after');
+  assert.deepEqual(ids(c), blocks(301).slice(1).map(x => x.id));
+  assert.equal(c.mode, 'latest');
+});
+
+test('nonzero-offset oversized record is exhausted before requesting older records', async () => {
+  const c = chat(q => q.before === 50 ? page(blocks(1, 0, 'Older'), 0, 50, true) : page(blocks(601, 50), 50, 100));
+  await c.load('latest');
+  const seen = new Set(ids(c));
+  await c.load('before'); ids(c).forEach(id => seen.add(id));
+  await c.load('before'); ids(c).forEach(id => seen.add(id));
+  assert.equal(seen.size, 601);
+  assert.equal(c.calls.length, 1);
+  await c.load('before');
+  assert.equal(c.calls.at(-1).before, 50);
+  assert.deepEqual(ids(c), ['Older0']);
+});
+
+test('forward server pages show their first blocks then walk locally through every block', async () => {
+  const c = chat(q => 'after' in q ? page(blocks(901, 100), 100, 200) : page(blocks(1), 0, 100, true));
+  await c.load('latest');
+  await c.load('after');
+  assert.deepEqual(ids(c), blocks(901, 100).slice(0, 300).map(x => x.id));
+  const seen = new Set(ids(c));
+  while (!c.next.hidden) { await c.load('after'); ids(c).forEach(id => seen.add(id)); }
+  assert.equal(seen.size, 901);
+  assert.equal(c.calls.length, 2);
+  assert.equal(c.items.size, 1);
+  assert.equal(c.mode, 'latest');
+});
+
+test('tail rollover retains the entire record containing its clipped first block', async () => {
+  const c = chat(q => 'after' in q ? page(blocks(4, 100, 'New'), 100, 200) : page(blocks(299)));
+  await c.load('latest'); await c.load('tail');
+  assert.equal(c.items.size, 300);
+  assert.equal(c.earlier.hidden, false);
+  await c.load('before');
+  assert.deepEqual(ids(c), ['Block0', 'Block1', 'Block2']);
+  assert.equal(c.calls.length, 2);
+  await c.load('after');
+  assert.equal(ids(c).at(-1), 'New3');
+});
+
+test('history and a scrolled-up latest view are stable while new tail records arrive', async () => {
+  const c = chat(q => 'after' in q ? page(blocks(301, 100, 'New'), 100, 200) : page(blocks(601)));
+  await c.load('latest'); await c.load('before');
+  const history = ids(c), calls = c.calls.length, bottoms = c.bottoms;
+  c.active = c.visible = true; c.canPoll = () => true;
+  await c.poll();
+  clearTimeout(c.timer);
+  assert.deepEqual(ids(c), history); assert.equal(c.calls.length, calls); assert.equal(c.bottoms, bottoms);
+  await c.latest(); c.stuck = false; c.scroller.scrollTop = 43;
+  const latest = ids(c), end = c.end, bottomCount = c.bottoms;
+  await c.load('tail');
+  assert.deepEqual(ids(c), latest); assert.equal(c.end, end);
+  assert.equal(c.scroller.scrollTop, 43); assert.equal(c.bottoms, bottomCount); assert.equal(c.jump.hidden, false);
+});
+
+test('latest completion preserves the detached reading window and scan cursor', async () => {
+  const oldRows = blocks(300), newRows = [...oldRows, ...blocks(1, 100, 'New')];
+  let release, phase = 'initial';
+  const c = chat(() => {
+    if (phase === 'pending') return new Promise(resolve => { release = resolve; });
+    if (phase === 'tail') return page(blocks(1, 100, 'New'), 100, 200);
+    return phase === 'follow' ? page(newRows, 0, 200) : page(oldRows);
+  }, true);
+  await c.load('latest');
+  const visible = ids(c), renderedBefore = rendered(c), readingNode = c.list.querySelectorAll('.chat-message')[0];
+  assert.equal(renderedBefore.length, 300); assert.equal(renderedBefore[0].id, 'Block0');
+  phase = 'pending'; const loading = c.latest();
+  c.stuck = false; c.scroller.scrollTop = 0;
+  const bottoms = c.bottoms, renders = c.renders.length;
+  release(page(newRows, 0, 200)); await loading;
+  assert.deepEqual(ids(c), visible); assert.deepEqual(rendered(c), renderedBefore);
+  assert.equal(c.list.querySelectorAll('.chat-message')[0], readingNode);
+  assert.equal(c.scroller.scrollTop, 0); assert.equal(c.stuck, false);
+  assert.equal(c.bottoms, bottoms); assert.equal(c.renders.length, renders); assert.equal(c.jump.hidden, false);
+  assert.equal(c.end, 100); assert.equal(c.windowPage.end, 100); assert.equal(c.tailEnd, 100);
+  phase = 'tail'; await c.load('tail');
+  assert.equal(c.calls.at(-1).after, 100); assert.deepEqual(ids(c), visible);
+  assert.deepEqual(rendered(c), renderedBefore); assert.equal(c.end, 100); assert.equal(c.tailEnd, 200);
+  phase = 'follow'; await c.latest();
+  assert.equal(rendered(c).length, 300); assert.equal(rendered(c)[0].id, 'Block1');
+  assert.equal(rendered(c).at(-1).id, 'New0'); assert.equal(c.end, 200);
+  assert.equal(c.scroller.scrollTop, 999); assert.equal(c.stuck, true);
+});
+
+test('session replacement restores follow-bottom after a detached latest view', async () => {
+  let fresh = false;
+  const c = chat(() => fresh ? page(blocks(2, 0, 'Fresh'), 0, 20, false, { session: 'two', engine: 'claude' }) : page(blocks(4)));
+  await c.load('latest'); c.stuck = false; c.scroller.scrollTop = 43;
+  fresh = true; await c.load('latest');
+  assert.equal(c.scroller.scrollTop, 999); assert.equal(c.stuck, true);
+  assert.equal(c.identity.session, 'two'); assert.equal(c.items.has('Fresh1'), true);
+});
+
+test('history replacement keeps its top anchor', async () => {
+  const c = chat(() => page(blocks(601)));
+  await c.load('latest'); c.stuck = false; c.scroller.scrollTop = 43;
+  await c.load('before');
+  assert.equal(c.scroller.scrollTop, 0); assert.equal(c.stuck, false); assert.equal(c.mode, 'history');
+});
+
+test('detached polling scans new pages once without advancing the displayed cursor', async () => {
+  const c = chat(q => q.after === 100 ? page(blocks(901, 100, 'New'), 100, 200, true)
+    : q.after === 200 ? page([], 200, 250, true)
+    : q.after === 250 ? page(blocks(2, 250, 'Last'), 250, 300)
+    : q.after === 300 ? page([], 300, 300) : page(blocks(4)));
+  c.active = c.visible = true;
+  await c.load('latest'); c.stuck = false;
+  const visible = ids(c), top = c.scroller.scrollTop;
+  for (let i = 0; i < 4; i++) await c.poll();
+  assert.deepEqual(c.calls.slice(1).map(q => q.after), [100, 200, 250, 300]);
+  assert.deepEqual(ids(c), visible);
+  assert.equal(c.end, 100); assert.equal(c.windowPage.end, 100);
+  assert.equal(c.scroller.scrollTop, top); assert.equal(c.jump.hidden, false);
+  c.stuck = true;
+  for (let i = 0; i < 3; i++) await c.poll();
+  assert.deepEqual(c.calls.slice(-3).map(q => q.after), [100, 200, 250]);
+  assert.equal(c.end, 300);
+  assert.equal(ids(c).at(-1), 'Last1');
+  assert.equal(c.windowPage.items.filter(it => it.id.startsWith('New')).length, 901);
+});
+
+test('an in-flight scanned page never skips undisplayed records when following resumes', async t => {
+  for (const detachAgain of [false, true]) await t.test(detachAgain ? 'scrolls back up before the response' : 'remains at the bottom', async () => {
+    let release, waiting = false;
+    const c = chat(q => {
+      if (q.after === 200 && !waiting) { waiting = true; return new Promise(resolve => { release = resolve; }); }
+      return q.after === 100 ? page(blocks(2, 100, 'First'), 100, 200, true) : page(blocks(4));
+    });
+    c.active = c.visible = true;
+    await c.load('latest'); c.stuck = false; await c.poll();
+    const pending = c.poll(); c.stuck = true;
+    if (detachAgain) c.stuck = false;
+    release(page(blocks(2, 200, 'Second'), 200, 300)); await pending;
+    assert.equal(c.end, 100); assert.deepEqual(ids(c), blocks(4).map(it => it.id));
+    c.stuck = true; await c.poll();
+    assert.equal(c.calls.at(-1).after, 100);
+    assert.equal(c.end, 200); assert.equal(ids(c).at(-1), 'First1');
+  });
+});
+
+test('jumping to latest cancels a scanned response without restoring its old cursor', async () => {
+  let release, replaced = false;
+  const c = chat(q => {
+    if (q.after === 200) return new Promise(resolve => { release = resolve; });
+    if (q.after === 100) return page(blocks(3, 100, 'Pending'), 100, 200);
+    return replaced ? page(blocks(2, 0, 'Current'), 0, 50) : page(blocks(4));
+  });
+  c.active = c.visible = true;
+  await c.load('latest'); c.stuck = false; await c.poll();
+  const scanned = c.poll(); replaced = true; await c.latest();
+  release(page(blocks(2, 200, 'Stale'), 200, 300)); await scanned;
+  assert.deepEqual(ids(c), ['Current0', 'Current1']); assert.equal(c.end, 50);
+  c.stuck = false; await c.poll();
+  assert.equal(c.calls.at(-1).after, 50);
+  assert.deepEqual(ids(c), ['Current0', 'Current1']);
+});
+
+test('409 on the scanned cursor clears pending history and polls the current native session', async () => {
+  let phase = 'old';
+  const c = chat(q => {
+    if (phase === 'truncated') throw Object.assign(Error('truncated'), { status: 409 });
+    if (phase === 'fresh') return page(blocks(2, 0, 'Fresh'), 0, 50, false, { session: 'two' });
+    return 'after' in q ? page(blocks(3, 100, 'New'), 100, 200) : page(blocks(4));
+  });
+  c.active = c.visible = true;
+  await c.load('latest'); c.stuck = false; await c.poll();
+  phase = 'truncated'; await c.poll();
+  assert.equal(c.calls.at(-1).after, 200);
+  assert.equal(c.identity, null); assert.equal(c.windowPage.end, 0); assert.equal(c.items.size, 0);
+  phase = 'fresh'; await c.poll();
+  assert.deepEqual({ ...c.calls.at(-1) }, {});
+  assert.deepEqual(ids(c), ['Fresh0', 'Fresh1']); assert.equal(c.end, 50);
+});
+
+test('view visibility and history navigation preserve the native polling cursor contract', async () => {
+  const c = chat(q => 'after' in q ? page(blocks(3, 100, 'New'), 100, 200) : page(blocks(601)));
+  c.active = c.visible = true;
+  await c.load('latest'); c.stuck = false; await c.poll();
+  const calls = c.calls.length;
+  c.active = false; await c.poll(); assert.equal(c.calls.length, calls);
+  c.active = true; c.visible = false; await c.poll(); assert.equal(c.calls.length, calls);
+  c.visible = true; await c.poll(); assert.equal(c.calls.at(-1).after, 200);
+  assert.equal(c.end, 100);
+  await c.load('before'); assert.equal(c.mode, 'history');
+  await c.load('after'); assert.equal(c.mode, 'latest');
+  c.stuck = true; await c.poll(); assert.equal(c.calls.at(-1).after, 100);
+  await c.latest(); assert.deepEqual({ ...c.calls.at(-1) }, {});
+});
+
+test('sending while detached resumes from displayed records without skipping pending replies', async () => {
+  Object.assign(context, { activeHostID: () => 'fixture-host', cleanText: value => value, newAttemptID: () => 'attempt', LINK_WAIT_MS: 0, chatReceiptStatus: () => 'sent' });
+  const deliveries = [];
+  context.setChatDelivery(async request => { deliveries.push(request.text); return { ok: true }; });
+  const c = chat(q => 'after' in q ? page(blocks(3, 100, 'New'), 100, 200) : page(blocks(4)));
+  c.active = c.visible = true; c.p.hostID = 'fixture-host';
+  c.attachments = []; c.focus = c.resizeInput = c.renderAttachments = () => {};
+  await c.load('latest'); c.stuck = false; await c.poll();
+  c.input.value = 'follow this reply'; c.sendBtn.disabled = false;
+  let resumed; const poll = c.poll.bind(c); c.poll = () => resumed = poll();
+  await c.send(); await resumed;
+  assert.deepEqual(deliveries, ['follow this reply']);
+  assert.equal(c.calls.at(-1).after, 100);
+  assert.equal(c.end, 200); assert.equal(ids(c).at(-1), 'New2');
+  assert.equal(c.input.value, '');
+});
+
+test('409 clears old local pages and resets history polling to the new session', async () => {
+  let phase = 'old';
+  const c = chat(() => {
+    if (phase === 'conflict') throw Object.assign(Error('changed'), { status: 409 });
+    return phase === 'old' ? page(blocks(901)) : page(blocks(2, 0, 'Fresh'), 0, 50, false, { session: 'two' });
+  });
+  await c.load('latest'); await c.load('before');
+  phase = 'conflict'; await c.load('latest');
+  assert.equal(c.identity, null); assert.equal(c.items.size, 0);
+  assert.deepEqual(c.renders.at(-1), []);
+  assert.equal(c.earlier.hidden, true); assert.equal(c.next.hidden, true);
+  assert.equal(c.mode, 'latest');
+  phase = 'new'; await c.load('before');
+  assert.deepEqual(ids(c), ['Fresh0', 'Fresh1']);
+  assert.equal(c.calls.at(-1).session, undefined);
+  assert.equal(c.earlier.hidden, true);
+});
+
+test('identity replacement invalidates cached blocks even on a tail response', async () => {
+  let fresh = false;
+  const c = chat(() => fresh ? page(blocks(1, 0, 'Fresh'), 0, 20, false, { session: 'two' }) : page(blocks(601)));
+  await c.load('latest'); fresh = true; c.stuck = false; await c.load('tail');
+  assert.deepEqual(ids(c), ['Fresh0']);
+  assert.equal(c.earlier.hidden, true); assert.equal(c.end, 20);
+});
+
+test('stale asynchronous responses cannot repopulate a cancelled read', async () => {
+  let finish;
+  const c = chat(() => new Promise(resolve => { finish = resolve; }));
+  const loading = c.load('latest'); c.cancelRead();
+  finish(page(blocks(901))); await loading;
+  assert.equal(c.items.size, 0); assert.equal(c.identity, undefined);
+});
+
+test('empty polls preserve the final partial local page and scroll position', async () => {
+  let empty = false;
+  const c = chat(q => empty ? page([], 200, 220) : 'after' in q ? page(blocks(901, 100), 100, 200) : page(blocks(1, 0, 'Older'), 0, 100, true));
+  await c.load('latest');
+  await c.load('after'); await c.load('after'); await c.load('after'); await c.load('after');
+  assert.equal(c.items.size, 1);
+  const visible = ids(c), top = c.scroller.scrollTop;
+  empty = true; await c.load('tail');
+  assert.deepEqual(ids(c), visible); assert.equal(c.scroller.scrollTop, top);
+  assert.equal(c.end, 220);
+});
+
+test('polling evicts complete old records and retains only a visible boundary record', () => {
+  const w = new ChatWindow();
+  w.read(page(blocks(901)), 'latest');
+  w.read(page(blocks(301, 100, 'Next'), 100, 200), 'tail');
+  assert.equal(w.start, 100);
+  assert.equal(w.items.length, 301, 'the preceding oversized record has been evicted');
+  for (let i = 2; i < 1002; i++) w.read(page(blocks(2, i * 100, `Tail${i}-`), i * 100, (i + 1) * 100), 'tail');
+  assert.equal(w.visible.length, 300);
+  assert.ok(w.items.length <= 301, 'cached whole-record prefix does not accumulate pages');
+  assert.ok(w.start > 0);
+});
+
+test('exact seek reaches a middle block at byte zero and ignores repeated text', async () => {
+  const items = blocks(901).map(it => ({ ...it, text: 'repeated' }));
+  const c = chat(() => page(items));
+  await c.load('latest');
+  await c.locateMessage(items[400], 'repeated');
+  assert.deepEqual({ ...c.calls.at(-1) }, { around: 0, session: identity.session });
+  assert.equal(c.mode, 'history'); assert.equal(c.items.size, 300);
+  assert.ok(c.items.has('Block400')); assert.equal(ids(c)[0], 'Block300');
+  assert.equal(c.windowPage.seek('Block400', 1), false);
+  assert.equal(c.windowPage.seek('missing', 0), false);
+});
+
+test('history location, latest return and around 409 all rearm polling', async () => {
+  let conflict = false;
+  const c = chat(q => {
+    if ('around' in q && conflict) throw Object.assign(Error('changed'), { status: 409 });
+    return page(blocks(601));
+  });
+  c.active = c.visible = true;
+  await c.load('latest'); await c.locateMessage(blocks(601)[30]);
+  assert.ok(c.timer); assert.equal(c.mode, 'history');
+  const historyTimer = c.timer;
+  await c.latest();
+  assert.notEqual(c.timer, historyTimer); assert.ok(!c.timer._destroyed);
+  conflict = true; await c.locateMessage(blocks(601)[30]);
+  assert.equal(c.identity, null); assert.equal(c.mode, 'latest');
+  assert.ok(!c.timer._destroyed, '409 schedules a fresh latest read');
+});

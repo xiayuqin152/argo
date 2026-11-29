@@ -1,0 +1,399 @@
+package extmgr
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"loom/internal/agent/providers"
+	"loom/internal/control"
+	"loom/internal/review"
+	"loom/internal/worktrees"
+)
+
+// TestExtMgrHelperDaemon is invoked as a subprocess by TestDummyExtensionE2E
+// when ARGO_EXT_TEST_HELPER=1 is set.
+func TestExtMgrHelperDaemon(t *testing.T) {
+	if os.Getenv("ARGO_EXT_TEST_HELPER") != "1" {
+		return
+	}
+	sock := os.Getenv("ARGO_EXT_SOCKET")
+	if sock == "" {
+		t.Fatal("ARGO_EXT_SOCKET missing")
+	}
+	_ = os.Remove(sock)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ln.Close()
+		_ = os.Remove(sock)
+	}()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /_ext/health", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
+	mux.HandleFunc("GET /_ext/capabilities", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"capabilities": []string{"example-corp"}})
+	})
+	mux.HandleFunc("GET /_ext/doctor-tools", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"tools": []string{"example-cli"}})
+	})
+	mux.HandleFunc("GET /_ext/check-login", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "cli": "/usr/local/bin/example-cli"})
+	})
+	mux.HandleFunc("GET /_ext/vscode-env", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"env": []string{"EXAMPLE_EXT=1"}})
+	})
+	mux.HandleFunc("POST /_ext/vscode/call", func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"echo": req["method"]}})
+	})
+	mux.HandleFunc("POST /_ext/worktree/protection", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Paths []string `json:"paths"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		res := map[string]worktrees.Protection{}
+		for _, p := range req.Paths {
+			res[p] = worktrees.Protection{Reasons: []worktrees.KeepReason{{Kind: "link", Label: "open MR on code.example.com"}}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"worktrees": res})
+	})
+	mux.HandleFunc("POST /_ext/scrub-title", func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Text string }
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		_ = json.NewEncoder(w).Encode(map[string]any{"text": strings.ReplaceAll(req.Text, "code.example.com", "[redacted]")})
+	})
+	mux.HandleFunc("POST /_ext/control", func(w http.ResponseWriter, r *http.Request) {
+		var req control.Request
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"method": req.Method, "ok": true}})
+	})
+	mux.HandleFunc("POST /_ext/mr", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Op    string       `json:"op"`
+			Input string       `json:"input"`
+			Ref   review.MRRef `json:"ref"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Op {
+		case "enabled":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "enabled": true})
+		case "parse":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"ref": review.MRRef{
+					Host:   "code.example.com",
+					Repo:   "acme/service",
+					Number: 42,
+					URL:    "https://code.example.com/acme/service/merge_requests/42",
+				},
+			})
+		case "get", "read":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":       true,
+				"raw":      json.RawMessage(`{"id":42,"title":"Example MR"}`),
+				"info":     review.MRInfo{Title: "Example MR", SourceBranch: "feat/demo", TargetBranch: "main"},
+				"identity": "alice@example.com",
+			})
+		case "identity":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "identity": "alice@example.com"})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		}
+	})
+	mux.HandleFunc("GET /api/acme/ping", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"pong": "legacy-prefix"})
+	})
+	mux.HandleFunc("GET /api/ext/example-corp/ping", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"pong": "standard-prefix"})
+	})
+	mux.HandleFunc("GET /api/acme/cleanup/mac", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"pending":  []map[string]any{{"id": "c1", "version": 1, "domains": []string{"code.example.com"}, "browserData": true, "browserTabs": true, "keychain": false}},
+			"receipts": []any{},
+		})
+	})
+	mux.HandleFunc("POST /api/acme/cleanup/mac/ack", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	})
+
+	_ = http.Serve(ln, mux)
+}
+
+func TestDummyExtensionE2E(t *testing.T) {
+	if os.Getenv("ARGO_EXT_TEST_HELPER") == "1" {
+		return
+	}
+	providers.ClearCLIRules()
+	t.Cleanup(providers.ClearCLIRules)
+	t.Cleanup(func() {
+		providers.SetCommandReader(nil)
+		providers.SetLeadPromptExtra(nil)
+	})
+
+	extRoot := t.TempDir()
+	extDir := filepath.Join(extRoot, "example-corp")
+	if err := os.MkdirAll(filepath.Join(extDir, "web", "js"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(extDir, "web", "css"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(extDir, "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(extDir, "vscode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, "web", "js", "entry.js"), []byte("export function activate() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, "web", "css", "theme.css"), []byte(".example { color: red; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, "prompts", "lead.txt"), []byte("Use example-cli for code.example.com tasks.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, "vscode", "index.js"), []byte("module.exports = { activate() {} };\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, "cli_rules.json"), []byte(`{"clis":[{"binary":"example-cli","help_text":"看 example-cli 帮助","rules":[{"path":["mr","status"],"text":"查示例 MR"}]}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a tiny wrapper script that sets ARGO_EXT_TEST_HELPER=1 and execs this test binary.
+	helperScript := filepath.Join(extDir, "run-helper.sh")
+	script := "#!/bin/sh\nexport ARGO_EXT_TEST_HELPER=1\nexec \"" + os.Args[0] + "\" -test.run=^TestExtMgrHelperDaemon$\n"
+	if err := os.WriteFile(helperScript, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	manifest := Manifest{
+		ID:      "example-corp",
+		Name:    "Example Corp Extension",
+		Version: "1.0.0",
+		Runtime: RuntimeSpec{
+			Commands: map[string][]string{"default": {helperScript}},
+		},
+		Contributes: Contributes{
+			API:                  &APISpec{Prefixes: []string{"/api/acme/"}},
+			CapabilitiesEndpoint: "/_ext/capabilities",
+			Control: &ControlSpec{
+				Prefixes:            []string{"example."},
+				TaskReadonlyMethods: []string{"example.status", "example.mr.status"},
+			},
+			MRBackend:           true,
+			WorktreeProtection:  true,
+			TitleScrubber:       true,
+			DoctorToolsEndpoint: "/_ext/doctor-tools",
+			CredentialChecks:    []CredentialCheck{{CLI: "example-cli", Endpoint: "/_ext/check-login", Label: "example-cli 凭据"}},
+			DomainCleanup: &DomainCleanupSpec{
+				StatePath: "/api/acme/cleanup/mac",
+				AckPath:   "/api/acme/cleanup/mac/ack",
+			},
+			Web: &WebSpec{
+				Dir:    "web",
+				Entry:  "js/entry.js",
+				Styles: []WebStyleDef{{Path: "css/theme.css", Cap: "example-corp"}},
+			},
+			VSCode: &VSCodeSpec{
+				Dir:         "vscode",
+				Entry:       "index.js",
+				EnvEndpoint: "/_ext/vscode-env",
+			},
+			CLIRules:     "cli_rules.json",
+			AgentPrompts: &AgentPromptsSpec{LeadAppendFile: "prompts/lead.txt"},
+		},
+	}
+	mb, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, ManifestFile), mb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewFromDir(extRoot)
+	if err != nil {
+		t.Fatalf("NewFromDir: %v", err)
+	}
+	defer mgr.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// 1. Capabilities, doctor tools, credential checks, title scrubber, lead prompt, VSCode env & bridge call
+	if caps := mgr.Capabilities(); len(caps) != 1 || caps[0] != "example-corp" {
+		t.Fatalf("Capabilities = %v", caps)
+	}
+	if tools := mgr.DoctorTools(); len(tools) != 1 || tools[0] != "example-cli" {
+		t.Fatalf("DoctorTools = %v", tools)
+	}
+	if cred, ok := mgr.CheckCredential(ctx, "example-cli"); !ok || !cred.OK {
+		t.Fatalf("CheckCredential = %+v, %v", cred, ok)
+	}
+	if scrubbed := mgr.ScrubTitle("review code.example.com PR"); scrubbed != "review [redacted] PR" {
+		t.Fatalf("ScrubTitle = %q", scrubbed)
+	}
+	if extra := mgr.LeadPromptExtra(); !strings.Contains(extra, "code.example.com") {
+		t.Fatalf("LeadPromptExtra = %q", extra)
+	}
+	if env := mgr.VSCodeEnv(); !strings.Contains(strings.Join(env, "\n"), "EXAMPLE_EXT=1") || !strings.Contains(strings.Join(env, "\n"), "ARGO_VSCODE_EXTENSIONS=") {
+		t.Fatalf("VSCodeEnv = %v", env)
+	}
+	if res, err := mgr.VSCodeCall(ctx, "example-corp", "mr.status", nil, []string{"/repo"}); err != nil || res.(map[string]any)["echo"] != "mr.status" {
+		t.Fatalf("VSCodeCall = %v, %v", res, err)
+	}
+
+	// 2. Worktree protection
+	wp := mgr.WorktreeProtection(ctx, []string{"/tmp/wt1"})
+	if len(wp["/tmp/wt1"].Reasons) != 1 || wp["/tmp/wt1"].Reasons[0].Kind != "link" {
+		t.Fatalf("WorktreeProtection = %+v", wp)
+	}
+
+	// 3. HTTP proxy (standard + legacy prefix), web assets, and generic /api/cleanup/mac
+	mux := http.NewServeMux()
+	mgr.Register(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	for _, tc := range []struct{ path, want string }{
+		{"/api/ext/example-corp/ping", "standard-prefix"},
+		{"/api/acme/ping", "legacy-prefix"},
+		{"/ext/example-corp/js/entry.js", "export function activate"},
+		{"/api/cleanup/mac?client=c1", "code.example.com"},
+	} {
+		resp, err := http.Get(ts.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || !strings.Contains(string(b), tc.want) {
+			t.Fatalf("GET %s -> %d %q, want %q", tc.path, resp.StatusCode, string(b), tc.want)
+		}
+	}
+	ackResp, err := http.Post(ts.URL+"/api/cleanup/mac/ack", "application/json", bytes.NewBufferString(`{"id":"c1","client":"host1"}`))
+	if err != nil || ackResp.StatusCode != 200 {
+		t.Fatalf("POST /api/cleanup/mac/ack: %v %v", ackResp, err)
+	}
+	ackResp.Body.Close()
+
+	// 4. Web boot entries, importmap, and stylesheets
+	if imp := mgr.ImportMapEntries(); !strings.Contains(imp["/ext/example-corp/js/entry.js"], "?v=") {
+		t.Fatalf("ImportMapEntries = %v", imp)
+	}
+	if styles := mgr.WebStyles(); len(styles) != 1 || styles[0].Cap != "example-corp" {
+		t.Fatalf("WebStyles = %+v", styles)
+	}
+	if boots := mgr.WebBootEntries(); len(boots) != 1 || boots[0].ID != "example-corp" {
+		t.Fatalf("WebBootEntries = %+v", boots)
+	}
+
+	// 5. MRBackend bridge
+	mr := mgr.MRBackend()
+	if !mr.Enabled() {
+		t.Fatal("MRBackend.Enabled() = false")
+	}
+	ref, err := mr.ParseMR("https://code.example.com/acme/service/merge_requests/42")
+	if err != nil || ref.Number != 42 || ref.Host != "code.example.com" {
+		t.Fatalf("ParseMR = %+v, %v", ref, err)
+	}
+	_, info, err := mr.Get(ctx, ref)
+	if err != nil || info.Title != "Example MR" || info.SourceBranch != "feat/demo" {
+		t.Fatalf("Get = %+v, %v", info, err)
+	}
+
+	// 6. Control methods bridge
+	if methods := mgr.TaskReadonlyMethods(); len(methods) != 2 {
+		t.Fatalf("TaskReadonlyMethods = %v", methods)
+	}
+	ctrlSrv := control.NewServer()
+	mgr.RegisterControl(ctrlSrv)
+	ctrlSock := filepath.Join(t.TempDir(), "ctrl.sock")
+	if err := ctrlSrv.Listen(ctrlSock); err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlSrv.Close()
+	t.Setenv("XDG_STATE_HOME", filepath.Dir(ctrlSock))
+	// Call via socket directly using control.CallSocket or matching control.sock name
+	ctrlSock2 := filepath.Join(t.TempDir(), "control.sock")
+	ctrlSrv2 := control.NewServer()
+	mgr.RegisterControl(ctrlSrv2)
+	if err := ctrlSrv2.Listen(ctrlSock2); err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlSrv2.Close()
+	// Verify prefix forwarding over Unix socket
+	conn, err := net.Dial("unix", ctrlSock2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte(`{"id":1,"method":"example.status"}` + "\n"))
+	var ctrlResp struct {
+		Result map[string]any `json:"result"`
+		Error  string         `json:"error"`
+	}
+	if err := json.NewDecoder(conn).Decode(&ctrlResp); err != nil || ctrlResp.Error != "" || ctrlResp.Result["method"] != "example.status" {
+		t.Fatalf("control call = %+v, err=%v", ctrlResp, err)
+	}
+}
+
+func TestDiscoverPrefersArgoDirOverLoomDir(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", xdg)
+	t.Setenv(EnvDir, "")
+	if err := os.Unsetenv(EnvDir); err != nil {
+		t.Fatal(err)
+	}
+
+	writeExt := func(brand, subdir, id, version string) string {
+		dir := filepath.Join(xdg, brand, "extensions", subdir)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(Manifest{ID: id, Name: id, Version: version})
+		if err := os.WriteFile(filepath.Join(dir, ManifestFile), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	argoAlpha := writeExt("argo", "alpha", "alpha", "2.0.0")
+	_ = writeExt("loom", "alpha", "alpha", "1.0.0")
+	loomBeta := writeExt("loom", "beta", "beta", "1.0.0")
+
+	got, err := Discover()
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("Discover len = %d (%+v), want 2", len(got), got)
+	}
+	if got[0].Manifest.ID != "alpha" || got[0].Manifest.Version != "2.0.0" || got[0].Dir != argoAlpha {
+		t.Fatalf("alpha = %+v, want argo/extensions v2.0.0", got[0])
+	}
+	if got[1].Manifest.ID != "beta" || got[1].Dir != loomBeta {
+		t.Fatalf("beta = %+v, want loom/extensions v1.0.0", got[1])
+	}
+}

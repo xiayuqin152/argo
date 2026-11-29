@@ -1,0 +1,819 @@
+package providers
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/state"
+	"loom/internal/agent/store"
+)
+
+// hookRun creates a claude run with a launch id, the environment its hooks
+// get, and a snapshot whose lead is that run's root session.
+func hookRun(t *testing.T, id string) model.Manifest {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	m := model.Manifest{ID: id, RootSessionID: "root", Profile: model.Profile{Engine: "claude"}, LaunchID: "launch-1"}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_RUN_ID", id)
+	t.Setenv("LOOM_LAUNCH_ID", "launch-1")
+	return m
+}
+
+func hook(t *testing.T, payload map[string]any) {
+	t.Helper()
+	b, _ := json.Marshal(payload)
+	if err := ReceiveHook(strings.NewReader(string(b))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func team(m model.Manifest, agents ...model.Agent) model.Snapshot {
+	s := model.Snapshot{Agents: append([]model.Agent{{ID: "root", Status: model.Active}}, agents...)}
+	readHooks(m, &s)
+	return s
+}
+
+func events(t *testing.T, m model.Manifest) []HookEvent {
+	t.Helper()
+	dir, _ := store.Dir(m.ID)
+	h := &hookLog{}
+	if err := h.read(filepath.Join(dir, "events.jsonl")); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return h.events
+}
+
+// Regression: hooks recorded Stop as waiting, so every finished agent was
+// counted as 「等你回答」.
+func TestStopIsDoneNotWaiting(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "stop-run")
+	hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "root"})
+	hook(t, map[string]any{"hook_event_name": "Stop", "session_id": "root"})
+	s := team(m)
+	if s.Agents[0].Status != model.Done {
+		t.Fatalf("Stop → %s, want done", s.Agents[0].Status)
+	}
+	if r := state.Of(s, time.Time{}, time.Now()); r.State != state.Done || r.Interrupted {
+		t.Fatalf("state = %+v", r)
+	}
+}
+
+func TestPermissionAndQuestionHooksWaitUntilAnswered(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "ask-run")
+	hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "root"})
+	hook(t, map[string]any{"hook_event_name": "PreToolUse", "session_id": "root", "tool_name": "Bash", "tool_input": map[string]any{"command": "rm -rf build"}})
+	hook(t, map[string]any{"hook_event_name": "PermissionRequest", "session_id": "root", "tool_name": "Bash", "tool_input": map[string]any{"command": "rm -rf build"}})
+	s := team(m)
+	if a := s.Agents[0].Ask; a == nil || a.Kind != "permission" || a.Text != "⚠ 危险：递归删除 · 要执行：rm -rf build" || a.Risk != "destructive" {
+		t.Fatalf("ask = %+v", s.Agents[0].Ask)
+	}
+	if r := state.Of(s, time.Time{}, time.Now()); r.State != state.Waiting {
+		t.Fatalf("PermissionRequest → %s", r.State)
+	}
+	time.Sleep(2 * time.Millisecond)
+	// The next tool call means the user answered.
+	hook(t, map[string]any{"hook_event_name": "PreToolUse", "session_id": "root", "tool_name": "Read", "tool_input": map[string]any{"file_path": "/x"}})
+	s = team(m)
+	if s.Agents[0].Ask != nil || state.Of(s, time.Time{}, time.Now()).State != state.Working {
+		t.Fatalf("answered permission still waits: %+v", s.Agents[0].Ask)
+	}
+	time.Sleep(2 * time.Millisecond)
+	hook(t, map[string]any{"hook_event_name": "PreToolUse", "session_id": "root", "tool_name": "AskUserQuestion", "tool_input": map[string]any{"questions": []any{map[string]any{"question": "用哪个方案？", "multiSelect": true, "options": []any{map[string]any{"label": "A"}, map[string]any{"label": "B"}}}, map[string]any{"question": "第二问"}}}})
+	s = team(m)
+	// WF-09: the reply keys depend on multiSelect and the question count.
+	if a := s.Agents[0].Ask; a == nil || a.Kind != "question" || a.Text != "用哪个方案？（另有 1 个问题）" || !slices.Equal(a.Options, []string{"A", "B"}) || !a.Multi || a.Questions != 2 {
+		t.Fatalf("question = %+v", s.Agents[0].Ask)
+	}
+	// Review WF-1: the hook path records the preview dialog too.
+	time.Sleep(2 * time.Millisecond)
+	hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "root"})
+	time.Sleep(2 * time.Millisecond)
+	hook(t, map[string]any{"hook_event_name": "PreToolUse", "session_id": "root", "tool_name": "AskUserQuestion", "tool_input": map[string]any{"questions": []any{map[string]any{"question": "看哪个样式？", "options": []any{map[string]any{"label": "A", "preview": "a"}, map[string]any{"label": "B", "preview": "b"}}}}}})
+	if a := team(m).Agents[0].Ask; a == nil || a.Text != "看哪个样式？" || !a.Preview || a.Multi {
+		t.Fatalf("preview question = %+v", a)
+	}
+	if state.Of(s, time.Time{}, time.Now()).State != state.Waiting {
+		t.Fatal("AskUserQuestion is not waiting")
+	}
+	time.Sleep(2 * time.Millisecond)
+	hook(t, map[string]any{"hook_event_name": "Notification", "session_id": "root", "notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"})
+	if s = team(m); state.Of(s, time.Time{}, time.Now()).State != state.Waiting {
+		t.Fatal("Notification(permission) is not waiting")
+	}
+}
+
+// FT4-01, the order Claude Code 2.1.289 sends (perm_detail probe):
+// PreToolUse with the call id, PermissionRequest with tool_input and cwd but
+// no id, and ~6 s later a Notification that only says "Claude needs your
+// permission". The notification must not replace the request's text.
+func TestPermissionTextSurvivesItsNotification(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "perm-detail")
+	cwd := t.TempDir()
+	hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "root"})
+	hook(t, map[string]any{"hook_event_name": "PreToolUse", "session_id": "root", "tool_name": "Bash", "tool_use_id": "toolu_1", "tool_input": map[string]any{"command": "git push --force origin feat/x"}})
+	hook(t, map[string]any{"hook_event_name": "PermissionRequest", "session_id": "root", "cwd": cwd, "permission_mode": "default", "tool_name": "Bash",
+		"tool_input":             map[string]any{"command": "git push --force origin feat/x", "description": "Force push branch"},
+		"permission_suggestions": []any{map[string]any{"type": "addRules", "behavior": "allow", "destination": "localSettings"}}})
+	asked := team(m).Agents[0].Ask
+	time.Sleep(2 * time.Millisecond)
+	hook(t, map[string]any{"hook_event_name": "Notification", "session_id": "root", "notification_type": "permission_prompt", "message": "Claude needs your permission"})
+	want := "⚠ 危险：强制推送 · 要执行：git push --force origin feat/x"
+	s := team(m)
+	// The same request keeps its time, so its question identity (and the Mac
+	// notification) does not change when the notification arrives.
+	if a := s.Agents[0].Ask; a == nil || asked == nil || !a.At.Equal(asked.At) || a.Kind != "permission" || a.Text != want || a.Risk != "destructive" || state.Of(s, time.Time{}, time.Now()).State != state.Waiting {
+		t.Fatalf("ask = %+v", a)
+	}
+	// Approved: the next request is another call; its text replaces the first.
+	time.Sleep(2 * time.Millisecond)
+	hook(t, map[string]any{"hook_event_name": "PostToolUse", "session_id": "root", "tool_name": "Bash", "tool_use_id": "toolu_1"})
+	if a := team(m).Agents[0].Ask; a != nil {
+		t.Fatalf("answered request still waits: %+v", a)
+	}
+	time.Sleep(2 * time.Millisecond)
+	hook(t, map[string]any{"hook_event_name": "PermissionRequest", "session_id": "root", "cwd": cwd, "tool_name": "Write", "tool_input": map[string]any{"file_path": filepath.Join(cwd, "a.go"), "content": "x"}})
+	if a := team(m).Agents[0].Ask; a == nil || a.Text != "要写入：a.go" || a.Risk != "" {
+		t.Fatalf("second request = %+v", a)
+	}
+}
+
+// Without a PermissionRequest hook (older Claude Code) the notification is
+// the request; it says what the open call does, in Chinese.
+func TestPermissionNotificationAloneNamesTheOpenCall(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "perm-notice")
+	hook(t, map[string]any{"hook_event_name": "PreToolUse", "session_id": "root", "tool_name": "Bash", "tool_use_id": "toolu_1", "tool_input": map[string]any{"command": "go test ./internal/x"}})
+	hook(t, map[string]any{"hook_event_name": "Notification", "session_id": "root", "notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"})
+	if a := team(m).Agents[0].Ask; a == nil || a.Kind != "permission" || a.Text != "等你批准：跑测试 ./internal/x" {
+		t.Fatalf("ask = %+v", a)
+	}
+	for message, want := range map[string]string{
+		"Claude needs your permission to use Bash": "等你批准使用 Bash",
+		"Claude needs your permission":             "等你批准权限",
+		"Worker x needs approval":                  "Worker x needs approval",
+	} {
+		if got := notificationText(&model.Agent{}, message); got != want {
+			t.Errorf("notificationText(%q) = %q, want %q", message, got, want)
+		}
+	}
+}
+
+func TestStopFailureIsUpstreamError(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "fail-run")
+	hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "root"})
+	hook(t, map[string]any{"hook_event_name": "StopFailure", "session_id": "root", "error": "rate_limit", "error_details": "429 Too Many Requests"})
+	s := team(m)
+	r := state.Of(s, time.Time{}, time.Now())
+	if r.State != state.Error || !r.Upstream || state.Text(r) != "上游出错" {
+		t.Fatalf("StopFailure → %+v %q", r, state.Text(r))
+	}
+	if !strings.Contains(s.Agents[0].Entries[len(s.Agents[0].Entries)-1].Text, "429") {
+		t.Fatalf("error entry: %+v", s.Agents[0].Entries)
+	}
+	// A new prompt starts over.
+	time.Sleep(2 * time.Millisecond)
+	hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "root"})
+	if s = team(m); s.Agents[0].Upstream || state.Of(s, time.Time{}, time.Now()).State != state.Working {
+		t.Fatalf("after a new prompt: %+v", s.Agents[0])
+	}
+}
+
+func TestStopFailureClassifiesOnlyServiceErrorsAsUpstream(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	cases := []struct {
+		kind     string
+		upstream bool
+	}{
+		{"rate_limit", true}, {"overloaded", true}, {"server_error", true}, {"unknown", true},
+		{"authentication_failed", false}, {"billing_error", false}, {"invalid_request", false},
+		{"model_not_found", false}, {"max_output_tokens", false},
+	}
+	for i, tc := range cases {
+		m := hookRun(t, fmt.Sprintf("fail-%d", i))
+		hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "root"})
+		hook(t, map[string]any{"hook_event_name": "StopFailure", "session_id": "root", "error": tc.kind, "error_details": "detail-" + tc.kind})
+		s := team(m)
+		r := state.Of(s, time.Time{}, time.Now())
+		want := "出错"
+		if tc.upstream {
+			want = "上游出错"
+		}
+		if tc.kind == "model_not_found" {
+			want = "模型不可用" // FT100-02: says why
+		}
+		if r.State != state.Error || r.Upstream != tc.upstream || state.Text(r) != want {
+			t.Fatalf("%s → %+v %q", tc.kind, r, state.Text(r))
+		}
+		entries := s.Agents[0].Entries
+		if len(entries) == 0 || !strings.Contains(entries[len(entries)-1].Text, tc.kind) {
+			t.Fatalf("%s: the reason is missing from the error entry: %+v", tc.kind, entries)
+		}
+	}
+}
+
+func TestLaunchFenceDropsOtherLaunchesAndSessionStartSources(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "fence-run")
+	t.Setenv("LOOM_LAUNCH_ID", "launch-0") // an earlier start of the CLI
+	hook(t, map[string]any{"hook_event_name": "Stop", "session_id": "root"})
+	t.Setenv("LOOM_LAUNCH_ID", "")
+	hook(t, map[string]any{"hook_event_name": "Stop", "session_id": "root"})
+	if got := events(t, m); len(got) != 0 {
+		t.Fatalf("events of another launch were kept: %+v", got)
+	}
+	t.Setenv("LOOM_LAUNCH_ID", "launch-1")
+	transcript := filepath.Join(t.TempDir(), "root.jsonl")
+	hook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": "root", "transcript_path": transcript, "source": "compact"})
+	dir, _ := store.Dir(m.ID)
+	if _, err := os.Stat(filepath.Join(dir, "binding.json")); !os.IsNotExist(err) {
+		t.Fatal("SessionStart(compact) bound the session")
+	}
+	for _, source := range []string{"startup", "resume", "clear"} {
+		hook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": "root", "transcript_path": transcript, "source": source})
+	}
+	if got := events(t, m); len(got) != 3 {
+		t.Fatalf("SessionStart events = %d, want 3", len(got))
+	}
+	var b Binding
+	if store.Read(m.ID, "binding.json", &b) != nil || b.Transcript != transcript {
+		t.Fatalf("binding = %+v", b)
+	}
+	// Runs from before launch ids accept every event.
+	old := model.Manifest{ID: "old-run", RootSessionID: "root", Profile: model.Profile{Engine: "claude"}}
+	if err := store.Create(old); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_RUN_ID", old.ID)
+	hook(t, map[string]any{"hook_event_name": "Stop", "session_id": "root"})
+	if len(events(t, old)) != 1 {
+		t.Fatal("a run without launch id dropped its events")
+	}
+}
+
+func TestObserverRegistersV126Hooks(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "v126-hooks")
+	if _, err := LaunchArgs(m, "/example/bin/argo"); err != nil {
+		t.Fatal(err)
+	}
+	dir, _ := store.Dir(m.ID)
+	var cfg struct {
+		Hooks map[string]any `json:"hooks"`
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "observer", "hooks", "hooks.json"))
+	if err != nil || json.Unmarshal(b, &cfg) != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []string{"PreCompact", "PostCompact", "SessionEnd", "CwdChanged", "PermissionDenied", "Elicitation", "TaskCreated", "TeammateIdle"} {
+		if cfg.Hooks[e] == nil {
+			t.Fatalf("observer does not register %s: %s", e, b)
+		}
+	}
+}
+
+func TestCompactionHooksShowCompacting(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "compact-run")
+	hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "root"})
+	hook(t, map[string]any{"hook_event_name": "PreCompact", "session_id": "root", "trigger": "auto"})
+	s := team(m)
+	if !s.Agents[0].Compacting {
+		t.Fatal("PreCompact did not mark the agent compacting")
+	}
+	if r := state.Of(s, time.Time{}, time.Now()); r.State != state.Working {
+		t.Fatalf("compacting state = %+v", r)
+	}
+	time.Sleep(2 * time.Millisecond)
+	hook(t, map[string]any{"hook_event_name": "PostCompact", "session_id": "root", "trigger": "auto"})
+	s = team(m)
+	if s.Agents[0].Compacting {
+		t.Fatal("PostCompact left the agent compacting")
+	}
+}
+
+func TestSessionEndEndsTheWholeRun(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "end-run")
+	hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "root"})
+	hook(t, map[string]any{"hook_event_name": "SubagentStart", "session_id": "root", "agent_id": "w1", "agent_type": "worker"})
+	hook(t, map[string]any{"hook_event_name": "SessionEnd", "session_id": "root", "reason": "prompt_input_exit"})
+	s := team(m)
+	for _, a := range s.Agents {
+		if a.Status != model.Done {
+			t.Fatalf("%s = %s after SessionEnd", a.ID, a.Status)
+		}
+	}
+	if r := state.Of(s, time.Time{}, time.Now()); r.State != state.Done || r.Interrupted {
+		t.Fatalf("SessionEnd → %+v", r)
+	}
+}
+
+func TestCwdChangedUpdatesAgentCwd(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "cwd-run")
+	hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "root"})
+	hook(t, map[string]any{"hook_event_name": "CwdChanged", "session_id": "root", "old_cwd": "/repo", "new_cwd": "/repo/sub"})
+	s := team(m)
+	if s.Agents[0].Cwd != "/repo/sub" {
+		t.Fatalf("cwd = %q", s.Agents[0].Cwd)
+	}
+}
+
+func TestElicitationWaitsForUser(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "elicit-run")
+	hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "root"})
+	hook(t, map[string]any{"hook_event_name": "Elicitation", "session_id": "root", "mcp_server_name": "db", "message": "连接哪个数据库？"})
+	s := team(m)
+	if a := s.Agents[0].Ask; a == nil || a.Kind != "question" || a.Text != "连接哪个数据库？" {
+		t.Fatalf("elicitation ask = %+v", s.Agents[0].Ask)
+	}
+	if r := state.Of(s, time.Time{}, time.Now()); r.State != state.Waiting {
+		t.Fatalf("Elicitation → %s", r.State)
+	}
+}
+
+func TestObserverRegistersStateHooksAndNeverTouchesUserSettings(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "plugin-run")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	settings := filepath.Join(home, ".claude", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(settings), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settings, []byte(`{"hooks":{"Stop":[]},"model":"user-choice"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sum := func() string {
+		b, err := os.ReadFile(settings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("%x", sha256.Sum256(b))
+	}
+	before := sum()
+	args, err := LaunchArgs(m, "/example/bin/argo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "Stop", "StopFailure"} {
+		hook(t, map[string]any{"hook_event_name": e, "session_id": "root", "source": "startup"})
+	}
+	if sum() != before {
+		t.Fatal("~/.claude/settings.json changed")
+	}
+	if slices.Contains(args, "--settings") || !slices.Contains(args, "--plugin-dir") {
+		t.Fatalf("args = %q", args)
+	}
+	dir, _ := store.Dir(m.ID)
+	var cfg struct {
+		Hooks map[string]any `json:"hooks"`
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "observer", "hooks", "hooks.json"))
+	if err != nil || json.Unmarshal(b, &cfg) != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []string{"PermissionRequest", "PreToolUse", "StopFailure", "Stop", "Notification", "SessionStart"} {
+		if cfg.Hooks[e] == nil {
+			t.Fatalf("observer does not register %s: %s", e, b)
+		}
+	}
+}
+
+func TestInterruptedEvidenceSettlesTheWholeRun(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "int-run")
+	hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "root"})
+	hook(t, map[string]any{"hook_event_name": "SubagentStart", "session_id": "root", "agent_id": "w1", "agent_type": "worker"})
+	hook(t, map[string]any{"hook_event_name": "SubagentStart", "session_id": "root", "agent_id": "w2", "agent_type": "worker"})
+	hook(t, map[string]any{"hook_event_name": "SubagentStop", "session_id": "root", "agent_id": "w2"})
+	if s := team(m); state.Of(s, time.Time{}, time.Now()).State != state.Working {
+		t.Fatal("not working before the interruption")
+	}
+	time.Sleep(2 * time.Millisecond)
+	if err := MarkInterrupted(m.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	s := team(m)
+	for _, a := range s.Agents {
+		if a.Status != model.Done {
+			t.Fatalf("%s = %s after interruption", a.ID, a.Status)
+		}
+	}
+	if !s.Agents[0].Interrupted || !agentByID(&s, "w1").Interrupted || agentByID(&s, "w2").Interrupted {
+		t.Fatalf("interrupted marks: %+v", s.Agents)
+	}
+	if r := state.Of(s, time.Time{}, time.Now()); r.State != state.Done || !r.Interrupted || state.Text(r) != "已中断" {
+		t.Fatalf("state = %+v", r)
+	}
+	if err := MarkInterrupted("20990101-000000-deadbeef", time.Now()); err == nil {
+		t.Fatal("interrupting an unknown run succeeded")
+	}
+	// The reserved event cannot come from a hook.
+	b, _ := json.Marshal(map[string]any{"hook_event_name": interruptedEvent})
+	if ReceiveHook(strings.NewReader(string(b))) == nil {
+		t.Fatal("a hook forged the interruption event")
+	}
+}
+
+func TestQuietMemberLetsTheLeadFallBack(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	lead := model.Agent{ID: "root", Status: model.Done, StatusAt: now.Add(-10 * time.Minute)}
+	busy := model.Agent{ID: "w", ParentID: "root", Status: model.Active, StatusAt: now.Add(-20 * time.Minute), Seen: now.Add(-time.Minute)}
+	if r := state.Of(model.Snapshot{Agents: []model.Agent{lead, busy}}, time.Time{}, now); r.State != state.Working {
+		t.Fatalf("live member: %s", r.State)
+	}
+	busy.Seen = now.Add(-state.ChildTTL - time.Second)
+	if r := state.Of(model.Snapshot{Agents: []model.Agent{lead, busy}}, time.Time{}, now); r.State != state.Done {
+		t.Fatalf("member quiet for 5 minutes: %s", r.State)
+	}
+}
+
+func TestTombstonesAreCapped(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	s := model.Snapshot{Agents: []model.Agent{{ID: "root", Status: model.Active}}}
+	for i := range 200 {
+		s.Agents = append(s.Agents, model.Agent{ID: fmt.Sprint("dead", i), ParentID: "root", Status: model.Done, StatusAt: base.Add(time.Duration(i) * time.Second)})
+	}
+	s.Agents = append(s.Agents, model.Agent{ID: "live", ParentID: "root", Status: model.Active})
+	pruneTombstones(&s, nil, "")
+	if len(s.Agents) != 1+maxTombstones+1 || s.Agents[0].ID != "root" || s.Agents[len(s.Agents)-1].ID != "live" {
+		t.Fatalf("kept %d agents", len(s.Agents))
+	}
+	if agentByID(&s, "dead199") == nil || agentByID(&s, "dead71") != nil || agentByID(&s, "dead72") == nil {
+		t.Fatal("pruned the newest tombstones instead of the oldest")
+	}
+}
+
+func TestClaudeAPIErrorRecordIsUpstreamError(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "root.jsonl")
+	writeLines(t, path,
+		object{"type": "user", "timestamp": "2026-01-01T00:00:01Z", "message": object{"role": "user", "content": "do it"}},
+		object{"type": "assistant", "timestamp": "2026-01-01T00:00:02Z", "isApiErrorMessage": true, "message": object{"role": "assistant", "content": []any{object{"type": "text", "text": "API Error: 503 upstream overloaded"}}}})
+	s := model.Snapshot{Agents: []model.Agent{{ID: "root"}}}
+	if err := parseClaude(path, &s.Agents[0], &s, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	if r := state.Of(s, time.Time{}, time.Now()); r.State != state.Error || !r.Upstream {
+		t.Fatalf("API error record → %+v (%s)", r, s.Agents[0].Status)
+	}
+}
+
+func TestCodexAbortIsInterruptedAndRateLimitIsUpstream(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	writeLines(t, path, codexMeta("root", "", ""),
+		native("event_msg", object{"type": "task_started", "turn_id": "t1"}, 1),
+		native("event_msg", object{"type": "turn_aborted", "turn_id": "t1"}, 2))
+	c := newCodexCollector(model.Agent{ID: "root", Name: "Lead", Status: model.Unknown})
+	if err := c.parse(path, "root"); err != nil {
+		t.Fatal(err)
+	}
+	if a := c.agents["root"]; a.Status != model.Done || !a.Interrupted {
+		t.Fatalf("turn_aborted → %+v", a)
+	}
+	// A failed turn ends with task_complete{error}; there is no event_msg:error.
+	writeLines(t, path, codexMeta("root", "", ""),
+		native("event_msg", object{"type": "task_started", "turn_id": "t2"}, 3),
+		native("event_msg", object{"type": "task_complete", "last_agent_message": nil,
+			"error": object{"message": "exceeded retry limit, last status: 429 Too Many Requests", "codex_error_info": "other"}}, 4))
+	c = newCodexCollector(model.Agent{ID: "root", Name: "Lead", Status: model.Unknown})
+	if err := c.parse(path, "root"); err != nil {
+		t.Fatal(err)
+	}
+	if a := c.agents["root"]; a.Status != model.Failed || !a.Upstream || a.Quota {
+		t.Fatalf("task_complete 429 → %+v", a)
+	}
+}
+
+func TestCodexFailedTurnEndsAsAErrorNotDone(t *testing.T) {
+	t.Parallel()
+	// Real Codex 0.163 task_complete error payloads (local rollout samples,
+	// with the URL host replaced).
+	cases := []struct {
+		name     string
+		message  string
+		info     any
+		upstream bool
+		quota    bool
+		text     string
+	}{
+		{
+			name:     "usage_limit_exceeded",
+			message:  "You’ve hit your usage limit. Upgrade to Pro, visit the usage settings to purchase more credits or try again at 10:10 PM.",
+			info:     "usage_limit_exceeded",
+			upstream: true, quota: true, text: "额度用尽",
+		},
+		{
+			name:     "503 no eligible upstream account",
+			message:  "unexpected status 503 Service Unavailable: no eligible upstream account is currently available, url: http://127.0.0.1:9001/v1/responses",
+			info:     object{"http_connection_failed": object{"http_status_code": 503}},
+			upstream: true, quota: false, text: "上游出错",
+		},
+		{
+			name:     "stream disconnected",
+			message:  "stream disconnected before completion: Our servers are currently overloaded. Please try again later.",
+			info:     "other",
+			upstream: true, quota: false, text: "上游出错",
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "rollout.jsonl")
+			writeLines(t, path, codexMeta("root", "", ""),
+				native("event_msg", object{"type": "task_started", "turn_id": "t1"}, 1),
+				native("event_msg", object{"type": "task_complete", "last_agent_message": nil,
+					"error": object{"message": tc.message, "codex_error_info": tc.info}}, 2))
+			c := newCodexCollector(model.Agent{ID: "root", Name: "Lead", Status: model.Unknown})
+			if err := c.parse(path, "root"); err != nil {
+				t.Fatal(err)
+			}
+			a := c.agents["root"]
+			if a.Status != model.Failed || a.Upstream != tc.upstream || a.Quota != tc.quota {
+				t.Fatalf("task_complete{error} → status=%s upstream=%v quota=%v", a.Status, a.Upstream, a.Quota)
+			}
+			if len(a.Entries) == 0 || a.Entries[len(a.Entries)-1].Role != "error" || !strings.Contains(a.Entries[len(a.Entries)-1].Text, tc.message) {
+				t.Fatalf("no error entry with the native message: %+v", a.Entries)
+			}
+			// The card state is error, not a completion, so no 「完成了」.
+			r := state.Of(model.Snapshot{Agents: []model.Agent{*a}}, time.Time{}, time.Now())
+			if r.State != state.Error || r.Quota != tc.quota || state.Text(r) != tc.text {
+				t.Fatalf("state = %+v %q", r, state.Text(r))
+			}
+		})
+	}
+}
+
+func TestCodexSuccessfulTaskCompleteStaysDone(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	writeLines(t, path, codexMeta("root", "", ""),
+		native("event_msg", object{"type": "task_started", "turn_id": "t1"}, 1),
+		native("event_msg", object{"type": "task_complete", "last_agent_message": "done"}, 2))
+	c := newCodexCollector(model.Agent{ID: "root", Name: "Lead", Status: model.Unknown})
+	if err := c.parse(path, "root"); err != nil {
+		t.Fatal(err)
+	}
+	if a := c.agents["root"]; a.Status != model.Done || a.Upstream || a.Quota || len(a.Entries) != 0 {
+		t.Fatalf("successful task_complete → %+v", a)
+	}
+}
+
+func TestUnmanagedEngineByForegroundProcess(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for in, want := range map[string]string{"claude": "claude", "/usr/local/bin/codex": "codex", "opencode": "other", "bash": "", "": "", "vim": ""} {
+		if got := UnmanagedEngine(in); got != want {
+			t.Fatalf("UnmanagedEngine(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A failed Codex turn is not the end of the run: the next turn starts (the user
+// types, or 「继续」 is sent), works and completes. The card goes error → working
+// → done, with no trace of the earlier failure on the state.
+func TestCodexFailedTurnThenNextTurnEndsDone(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	writeLines(t, path, codexMeta("root", "", ""),
+		native("event_msg", object{"type": "task_started", "turn_id": "t1"}, 1),
+		native("event_msg", object{"type": "task_complete", "last_agent_message": nil,
+			"error": object{"message": "You’ve hit your usage limit.", "codex_error_info": "usage_limit_exceeded"}}, 2))
+	c := newCodexCollector(model.Agent{ID: "root", Name: "Lead", Status: model.Unknown})
+	var track state.Tracker
+	shown := func(at time.Time) state.View {
+		t.Helper()
+		if err := c.parse(path, "root"); err != nil {
+			t.Fatal(err)
+		}
+		snap := model.Snapshot{Agents: []model.Agent{*c.agents["root"]}}
+		return track.Update(state.Of(snap, time.Time{}, at), at)
+	}
+	appendTo := func(lines ...object) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		for _, l := range lines {
+			if err := json.NewEncoder(f).Encode(l); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	base := time.Date(2026, 1, 1, 0, 1, 0, 0, time.UTC)
+
+	if v := shown(base); v.State != state.Error || !v.Quota || v.Text != "额度用尽" {
+		t.Fatalf("failed turn: %+v", v)
+	}
+	// The next turn starts: error gives way at once (working shows without debounce).
+	appendTo(native("event_msg", object{"type": "task_started", "turn_id": "t2"}, 10))
+	if v := shown(base.Add(time.Second)); v.State != state.Working || v.Quota || v.Upstream || v.Text != "运行中" {
+		t.Fatalf("next turn started: %+v", v)
+	}
+	appendTo(call("c1", "exec_command", object{"cmd": "go test ./..."}, 11),
+		native("response_item", object{"type": "function_call_output", "call_id": "c1", "output": "ok"}, 12))
+	if v := shown(base.Add(2 * time.Second)); v.State != state.Working {
+		t.Fatalf("next turn working: %+v", v)
+	}
+	// It completes; done shows after the working → done debounce.
+	appendTo(native("event_msg", object{"type": "task_complete", "last_agent_message": "all green"}, 13))
+	if v := shown(base.Add(3 * time.Second)); v.State != state.Working || !v.Settling {
+		t.Fatalf("done must wait out the debounce: %+v", v)
+	}
+	v := shown(base.Add(3*time.Second + state.Debounce))
+	if v.State != state.Done || v.Quota || v.Upstream || v.Text != "已完成" || v.Attention == 4 {
+		t.Fatalf("after the next turn completed the card is not done: %+v", v)
+	}
+	if a := c.agents["root"]; a.Status != model.Done || a.Quota || a.Upstream {
+		t.Fatalf("the agent kept the failed turn's marks: status=%s upstream=%v quota=%v", a.Status, a.Upstream, a.Quota)
+	}
+}
+
+// WF-09: both native question records keep what the reply keys need.
+func TestAskRecordsMultiSelectAndQuestionCount(t *testing.T) {
+	at := time.Now()
+	one := object{"questions": []any{object{"question": "a?", "options": []any{object{"label": "x"}}}}}
+	if a := claudeAsk(one, at); a == nil || a.Multi || a.Questions != 1 {
+		t.Fatalf("claude single = %+v", a)
+	}
+	multi := object{"questions": []any{object{"question": "a?", "multiSelect": true, "options": []any{object{"label": "x"}}}, object{"question": "b?"}}}
+	if a := claudeAsk(multi, at); a == nil || !a.Multi || a.Questions != 2 {
+		t.Fatalf("claude multi = %+v", a)
+	}
+	// Review WF-1: Claude switches to its preview dialog when any option of a
+	// single-select question has a preview key (even an empty one).
+	preview := object{"questions": []any{object{"question": "a?", "options": []any{object{"label": "x"}, object{"label": "y", "preview": ""}}}}}
+	if a := claudeAsk(preview, at); a == nil || !a.Preview || a.Multi {
+		t.Fatalf("claude preview = %+v", a)
+	}
+	multiPreview := object{"questions": []any{object{"question": "a?", "multiSelect": true, "options": []any{object{"label": "x", "preview": "p"}}}}}
+	if a := claudeAsk(multiPreview, at); a == nil || a.Preview || !a.Multi {
+		t.Fatalf("a multiSelect question keeps the checkbox dialog: %+v", a)
+	}
+	if a := claudeAsk(one, at); a == nil || a.Preview {
+		t.Fatalf("no preview key = %+v", a)
+	}
+	codex := object{"questions": []any{object{"title": "a?", "options": []any{"x", "y"}}, object{"title": "b?"}, object{"title": "c?"}}}
+	if a := codexAsk(codex, at); a == nil || a.Multi || a.Questions != 3 || !slices.Equal(a.Options, []string{"x", "y"}) {
+		t.Fatalf("codex = %+v", a)
+	}
+}
+
+// BG1-02 (measured on Claude Code 2.1.289): an assistant message with Bash
+// then AskUserQuestion is written to the transcript at once, so the lead's
+// Ask is that question, while the terminal shows Bash's permission dialog
+// first ("1" there approves). A worker's permission prompt lands in the
+// lead's terminal the same way. Such a permission is recorded beside the
+// question; the question's own PermissionRequest is not.
+func TestPermissionBesideAQuestionIsRecorded(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "beside")
+	before := time.Now().Add(-time.Second)
+	lead := func() model.Snapshot {
+		s := model.Snapshot{Agents: []model.Agent{{ID: "root", Status: model.Waiting, Seen: before,
+			Ask: &model.Ask{ID: "toolu_ask", Kind: "question", Text: "Which?", Options: []string{"A", "B"}, At: before}}}}
+		readHooks(m, &s)
+		return s
+	}
+	hook(t, map[string]any{"hook_event_name": "PermissionRequest", "session_id": "root", "tool_name": "AskUserQuestion"})
+	if a := lead().Agents[0]; a.Ask == nil || a.Ask.Kind != "question" || a.Permission != nil {
+		t.Fatalf("the question's own permission request is that question: %+v %+v", a.Ask, a.Permission)
+	}
+	time.Sleep(2 * time.Millisecond)
+	hook(t, map[string]any{"hook_event_name": "PermissionRequest", "session_id": "root", "tool_name": "Bash", "tool_input": map[string]any{"command": "touch x"}})
+	if a := lead().Agents[0]; a.Ask == nil || a.Ask.Kind != "question" || a.Permission == nil || !strings.Contains(a.Permission.Text, "touch x") {
+		t.Fatalf("Bash permission beside the question: %+v %+v", a.Ask, a.Permission)
+	}
+	time.Sleep(2 * time.Millisecond)
+	hook(t, map[string]any{"hook_event_name": "PostToolUse", "session_id": "root", "tool_name": "Bash", "tool_response": map[string]any{}})
+	if a := lead().Agents[0]; a.Permission != nil {
+		t.Fatalf("an answered permission stays pending: %+v", a.Permission)
+	}
+	time.Sleep(2 * time.Millisecond)
+	hook(t, map[string]any{"hook_event_name": "Notification", "session_id": "root", "notification_type": "worker_permission_prompt", "message": "worker needs permission"})
+	if a := lead().Agents[0]; a.Permission == nil {
+		t.Fatal("a worker's permission prompt in the lead terminal is not recorded")
+	}
+}
+
+// FT76-02: each option keeps the note Claude/Codex wrote under it, in
+// option order ("" where one has none), clipped to 200 characters.
+func TestAskKeepsOptionNotes(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	at := time.Now()
+	long := strings.Repeat("长", 250)
+	claude := object{"questions": []any{object{"question": "超时怎么办？", "options": []any{
+		object{"label": "重试", "description": "再请求一次"}, object{"label": "降级"}, object{"label": "报错", "description": long}}}}}
+	a := claudeAsk(claude, at)
+	if a == nil || !slices.Equal(a.OptionNotes[:2], []string{"再请求一次", ""}) || len([]rune(a.OptionNotes[2])) > 201 || len(a.OptionNotes) != 3 {
+		t.Fatalf("claude notes = %q", a.OptionNotes)
+	}
+	codex := object{"questions": []any{object{"title": "选哪个？", "options": []any{"甲", object{"label": "乙", "description": "第二个"}}}}}
+	if c := codexAsk(codex, at); c == nil || !slices.Equal(c.OptionNotes, []string{"", "第二个"}) {
+		t.Fatalf("codex notes = %+v", c)
+	}
+	if b := claudeAsk(object{"questions": []any{object{"question": "q?", "options": []any{object{"label": "x"}}}}}, at); b == nil || b.OptionNotes != nil {
+		t.Fatalf("no descriptions = %q", b.OptionNotes)
+	}
+	m := hookRun(t, "notes")
+	hook(t, map[string]any{"hook_event_name": "PreToolUse", "session_id": "root", "tool_name": "AskUserQuestion", "tool_input": claude})
+	if h := team(m).Agents[0].Ask; h == nil || len(h.OptionNotes) != 3 || h.OptionNotes[0] != "再请求一次" {
+		t.Fatalf("hook path notes = %+v", h)
+	}
+}
+
+// FT76-04: a request with several questions keeps every one of them, in
+// order, with its own options, notes, multiSelect and preview.
+func TestAskKeepsEveryQuestion(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	at := time.Now()
+	in := object{"questions": []any{
+		object{"question": "改哪个模块？", "options": []any{object{"label": "api", "description": "接口层"}, object{"label": "web"}}},
+		object{"question": "测试放哪？", "multiSelect": true, "options": []any{object{"label": "单测"}, object{"label": "e2e"}}},
+		object{"question": "看哪个样式？", "options": []any{object{"label": "A", "preview": "a"}}},
+	}}
+	want := []model.AskItem{
+		{Text: "改哪个模块？", Options: []string{"api", "web"}, OptionNotes: []string{"接口层", ""}},
+		{Text: "测试放哪？", Options: []string{"单测", "e2e"}, Multi: true},
+		{Text: "看哪个样式？", Options: []string{"A"}, Preview: true},
+	}
+	if a := claudeAsk(in, at); a == nil || !reflect.DeepEqual(a.Items, want) || a.Text != "改哪个模块？（另有 2 个问题）" {
+		t.Fatalf("claude items = %+v", a)
+	}
+	if a := claudeAsk(object{"questions": []any{in["questions"].([]any)[0]}}, at); a == nil || a.Items != nil {
+		t.Fatalf("one question keeps no item list: %+v", a)
+	}
+	codex := object{"questions": []any{object{"title": "一？", "options": []any{"甲"}}, object{"title": "二？", "options": []any{object{"label": "乙", "description": "说明"}}}}}
+	if c := codexAsk(codex, at); c == nil || len(c.Items) != 2 || c.Items[1].Text != "二？" || c.Items[1].OptionNotes[0] != "说明" {
+		t.Fatalf("codex items = %+v", c)
+	}
+	m := hookRun(t, "items")
+	hook(t, map[string]any{"hook_event_name": "PreToolUse", "session_id": "root", "tool_name": "AskUserQuestion", "tool_input": in})
+	if h := team(m).Agents[0].Ask; h == nil || !reflect.DeepEqual(h.Items, want) {
+		t.Fatalf("hook path items = %+v", h)
+	}
+}

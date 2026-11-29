@@ -1,0 +1,156 @@
+package sessions
+
+import (
+	"context"
+	"encoding/json"
+	"unicode/utf8"
+
+	"loom/internal/redact"
+)
+
+// invalidUTF8JSONBytes matches the active Go toolchain's encoding/json byte
+// length for an invalid UTF-8 byte (6 for � in Go <=1.25, 3 for U+FFFD in Go >=1.26).
+var invalidUTF8JSONBytes = func() int {
+	b, _ := json.Marshal("\xff")
+	return len(b) - 2
+}()
+
+// BoundedJSONString returns a UTF-8 preview fitting an encoded JSON string
+// budget (including HTML escaping). cap must be at least 8 bytes.
+// Whole credentials are masked before cutting a prefix. Fitting strings stay
+// unchanged, including their original masking and truncation semantics.
+func BoundedJSONString(s string, cap int) (string, bool) {
+	return boundedChatString(s, cap)
+}
+
+func boundedChatString(s string, cap int) (string, bool) {
+	text, cut, _ := boundedChatStringWithSpans(s, cap, nil)
+	return text, cut
+}
+
+func boundedChatStringWithSpans(s string, cap int, spans [][2]int) (string, bool, [][2]int) {
+	p := BoundedJSONText{original: s, originalSpans: spans}
+	text, cut, mapped, _ := p.bound(context.Background(), cap)
+	return text, cut, mapped
+}
+
+// BoundedJSONText reuses one display string's complete masking and JSON size
+// across response budget passes. Keep it local to one response; it is mutable
+// and never mutates or replaces the original text.
+type BoundedJSONText struct {
+	original, masked           string
+	originalBytes, maskedBytes int
+	originalSpans, maskedSpans [][2]int
+}
+
+func NewBoundedJSONText(s string) *BoundedJSONText {
+	return &BoundedJSONText{original: s}
+}
+
+// Bound has BoundedJSONString's semantics, with cancellation and reusable
+// preparation. cap must be at least 8 bytes. A canceled call returns no text.
+func (p *BoundedJSONText) Bound(ctx context.Context, cap int) (string, bool, error) {
+	text, cut, _, err := p.bound(ctx, cap)
+	return text, cut, err
+}
+
+func (p *BoundedJSONText) bound(ctx context.Context, cap int) (string, bool, [][2]int, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, nil, err
+	}
+	if p.originalBytes == 0 {
+		n, err := jsonStringBytes(ctx, p.original)
+		if err != nil {
+			return "", false, nil, err
+		}
+		p.originalBytes = n
+	}
+	if p.originalBytes <= cap {
+		return p.original, false, p.originalSpans, nil
+	}
+	if p.maskedBytes == 0 {
+		// Mask the whole credential before a prefix can make it unrecognizable.
+		s, spans, err := redact.TextWithSpansContext(ctx, p.original, p.originalSpans)
+		if err != nil {
+			return "", false, nil, err
+		}
+		n, err := jsonStringBytes(ctx, s)
+		if err != nil {
+			return "", false, nil, err
+		}
+		p.masked, p.maskedSpans, p.maskedBytes = s, spans, n
+	}
+	if p.maskedBytes <= cap {
+		return p.masked, true, p.maskedSpans, nil
+	}
+	text, err := jsonStringPrefix(ctx, p.masked, cap)
+	return text, true, p.maskedSpans, err
+}
+
+// These counts match encoding/json's default HTML escaping. Count bytes
+// directly instead of allocating full JSON and repeatedly encoding prefixes.
+func jsonRuneBytes(r rune) int {
+	switch r {
+	case '"', '\\', '\b', '\f', '\n', '\r', '\t':
+		return 2
+	case '<', '>', '&', '\u2028', '\u2029':
+		return 6
+	}
+	if r < 0x20 {
+		return 6
+	}
+	return utf8.RuneLen(r)
+}
+
+func jsonStringBytes(ctx context.Context, s string) (int, error) {
+	n, check := 2, 0 // quotes
+	for i := 0; i < len(s); {
+		if i >= check {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			check = i + 4096
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			n += invalidUTF8JSONBytes
+		} else {
+			n += jsonRuneBytes(r)
+		}
+		i += size
+	}
+	return n, ctx.Err()
+}
+
+func jsonStringPrefix(ctx context.Context, s string, cap int) (string, error) {
+	// Retain the existing candidate boundary, including invalid UTF-8 input.
+	end := min(len(s), cap)
+	for end < len(s) && end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	n, used, check, invalid := 0, 5, 0, false // quotes + ellipsis
+	for n < end {
+		if n >= check {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			check = n + 4096
+		}
+		r, size := utf8.DecodeRuneInString(s[n:end])
+		cost := jsonRuneBytes(r)
+		if used+cost > cap {
+			break
+		}
+		used += cost
+		n += size
+		invalid = invalid || r == utf8.RuneError && size == 1
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	text := s[:n]
+	if invalid {
+		text = string([]rune(text)) // same normalization as the original prefix
+	}
+	return text + "…", nil
+}

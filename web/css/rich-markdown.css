@@ -1,0 +1,41 @@
+.file-source-input { display: block; width: 100%; min-height: 100%; resize: none; border: 0; border-radius: 0; padding: 18px 24px 48px; background: var(--surface-canvas); color: var(--foreground); font: var(--fs-md)/1.65 var(--font-mono); tab-size: 4; outline-offset: -2px; }
+.file-find-row { flex-wrap: wrap; }
+.file-find-row .file-replace { width: 140px; }
+.file-conflict { padding: 8px 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; border-block: 1px solid var(--border); background: var(--secondary); color: var(--foreground); }
+.file-conflict[hidden], .file-replace[hidden], .file-find-row button[hidden], .file-actions button[hidden] { display: none; }
+.file-actions button[aria-pressed=true] { background: var(--secondary); }
+.rich-markdown-editor { min-height: 100%; color: var(--foreground); background: var(--surface-canvas); }
+.rmd-toolbar { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 6px 12px; background: var(--surface-canvas); border-bottom: 1px solid var(--border); }
+.rmd-toolbar button { min-width: 28px; }
+.rmd-document { position: relative; max-width: 1000px; min-height: 400px; margin: 0 auto; padding: 24px 32px 64px; font: var(--fs-lg)/1.8 var(--app-font-family); white-space: pre-wrap; overflow-wrap: anywhere; outline: none; }
+.rmd-document h1, .rmd-document h2, .rmd-document h3, .rmd-document h4, .rmd-document h5, .rmd-document h6 { line-height: 1.4; margin: 1em 0 .5em; }
+.rmd-document h1 { font-size: calc(var(--fs-lg) * 1.8); } .rmd-document h2 { font-size: calc(var(--fs-lg) * 1.5); } .rmd-document h3 { font-size: calc(var(--fs-lg) * 1.2); }
+.rmd-document p { margin: .5em 0; }
+.rmd-document a { color: var(--primary); text-decoration: underline; cursor: pointer; }
+.rmd-document ul, .rmd-document ol { padding-left: 28px; }
+.rmd-document .rmd-task { list-style: none; position: relative; }
+.rmd-task > input { position: absolute; top: .6em; left: -22px; accent-color: var(--primary); }
+.rmd-list-content > p { margin: .2em 0; }
+.rmd-code-block { border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; margin: 12px 0; }
+.rmd-block-label { font: var(--fs-sm)/1.5 var(--app-font-family); padding: 4px 10px; color: var(--muted-foreground); background: var(--secondary); user-select: none; }
+.rmd-code-block pre { margin: 0; padding: 12px; white-space: pre-wrap; font: var(--fs-md)/1.65 var(--font-mono); }
+.rmd-document code { font-family: var(--font-mono); }
+.rmd-preserved { border-style: dashed; }
+.rmd-block-preview { padding: 12px; border-top: 1px solid var(--border); white-space: normal; overflow: auto; }
+.rmd-block-preview[hidden] { display: none; }
+.rmd-block-preview svg { display: block; max-width: 100%; height: auto; margin: auto; }
+.rmd-image { max-width: 100%; max-height: 500px; object-fit: contain; }
+.rmd-image-off { color: var(--muted-foreground); }
+.rmd-document blockquote { margin-left: 0; padding-left: 16px; border-left: 3px solid var(--border); color: var(--muted-foreground); }
+.rmd-document table { border-collapse: collapse; table-layout: fixed; width: 100%; margin: 16px 0; }
+.rmd-document th, .rmd-document td { position: relative; border: 1px solid var(--border); min-width: 40px; padding: 5px 10px; vertical-align: top; }
+.rmd-document th { background: var(--secondary); font-weight: 600; }
+.rmd-document .selectedCell::after { content: ''; position: absolute; inset: 0; background: var(--accent); opacity: .35; pointer-events: none; }
+.rmd-document .ProseMirror-selectednode { outline: 2px solid var(--ring); }
+.rmd-document .ProseMirror-hideselection *::selection { background: transparent; }
+.rmd-search-hit { background: var(--secondary); outline: 1px solid var(--ring); }
+.rmd-menu { position: fixed; z-index: 10000; width: 230px; max-height: min(400px, 70vh); overflow: auto; padding: 4px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-canvas); color: var(--foreground); box-shadow: var(--shadow-menu); }
+.rmd-menu button { display: block; width: 100%; border: 0; border-radius: var(--radius-md); background: transparent; color: inherit; font: var(--fs-md)/1.5 var(--app-font-family); padding: 6px 10px; text-align: left; cursor: pointer; }
+.rmd-menu button.selected { background: var(--secondary); }
+.rmd-menu button:focus-visible { outline: 2px solid var(--ring); }
+@media (max-width: 680px) { .file-bar { flex-wrap: wrap; } .file-actions { flex-wrap: wrap; } .rmd-document { padding: 16px 18px 48px; } }

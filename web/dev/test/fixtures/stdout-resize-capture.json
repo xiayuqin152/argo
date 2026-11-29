@@ -1,0 +1,76 @@
+{
+  "source": "Real ptyd/Python stdout and Bash --noprofile --norc captures: t1116-034235-6f9ffa50 product-chain-v3, plus t1116-030953-312d18d9 readline capture; reused and audited by t1116-041207-575506c4 and t1116-045220-0a5606be. No paid CLI.",
+  "stdout": {
+    "raw": "HISTORY0-hhhhhhhhhhhhhhhh\r\nHISTORY1-hhhhhhhhhhhhhhhh\r\nHISTORY2-hhhhhhhhhhhhhhhh\r\nabcdefghijklmnopqrstuvwxy!NEXT\r\nDONE\r\n",
+    "sizes": [
+      {
+        "offset": 106,
+        "cols": 10,
+        "rows": 4
+      },
+      {
+        "offset": 119,
+        "cols": 20,
+        "rows": 4
+      }
+    ],
+    "expected": "HISTORY0-hhhhhhhhhhhhhhhh\nHISTORY1-hhhhhhhhhhhhhhhh\nHISTORY2-hhhhhhhhhhhhhhhh\nabcdefghijklmnopqrstuvwxy!NEXT\nDONE"
+  },
+  "bash": {
+    "raw": "\u001b[?2004hp$ echo readline-ok\r\u001b[K\rp$ echo readline-ok\r\n\u001b[?2004l\rreadline-ok\r\n\u001b[?2004hp$ ",
+    "redraw": "\r\u001b[K\rp$ echo readline-ok"
+  },
+  "bashEvents": [
+    {
+      "write": "\u001b[?2004hp$ "
+    },
+    {
+      "write": "echo ABCDEFGHIJKLMNOPQRSTUV"
+    },
+    {
+      "resize": 10
+    },
+    {
+      "write": "\r\u001b[K\r\u001b[A\u001b[K\rp$ echo ABCDEFGHIJKLMNOPQRSTUV \r"
+    },
+    {
+      "write": "\u001b[A\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\bzUV\u001b[A\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C"
+    },
+    {
+      "resize": 27
+    },
+    {
+      "write": "\r\r\n\r\u001b[K\r\u001b[A\u001b[K\r\u001b[A\u001b[K\r\u001b[A\u001b[K\rp$ echo ABCDEFGHIJKLMNOPQRSTzUV\b\b"
+    },
+    {
+      "write": "\u001b[C\u001b[C!"
+    },
+    {
+      "write": "\r\n\u001b[?2004l\rABCDEFGHIJKLMNOPQRSTzUV!\r\n\u001b[?2004hp$ "
+    },
+    {
+      "write": "echo readline-ok"
+    },
+    {
+      "resize": 13
+    },
+    {
+      "write": "\r\u001b[K\rp$ echo readline-ok"
+    },
+    {
+      "write": "\u001b[A\b\b\b#echo readline-ok\u001b[A\b\b\b"
+    },
+    {
+      "resize": 20
+    },
+    {
+      "write": "\r\r\n\r\u001b[K\r\u001b[A\u001b[K\rp$ #echo readline-ok \u001b[A\u001b[C\u001b[C\u001b[C"
+    },
+    {
+      "write": "\r\n\r\u001b[A\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[C\u001b[Kk\r\n\u001b[?2004l\r\u001b[?2004hp$ "
+    },
+    {
+      "write": "exit\r\n\u001b[?2004l\rexit\r\n"
+    }
+  ]
+}

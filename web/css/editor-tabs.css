@@ -1,0 +1,29 @@
+.code-bar .code-dir { gap: 4px; }
+.code-tabs { display: flex; align-items: center; min-width: 0; flex: 1; overflow-x: auto; scrollbar-width: none; height: 100%; }
+.code-tab-wrap { flex: none; display: flex; align-items: center; max-width: min(190px, 100%); height: 28px; border-radius: var(--radius-sm); }
+.code-tab-wrap:has([aria-selected="true"]) { background: var(--secondary); }
+.code-tab { min-width: 32px; padding: 5px 5px 5px 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-md); color: var(--muted-foreground); }
+.code-tab[aria-selected="true"] { color: var(--foreground); }
+.code-tab:focus-visible, .code-tab-rename:focus { outline: var(--ring-w) solid var(--ring); outline-offset: -2px; }
+.code-bar .code-tab-close { flex: none; width: 20px; height: 22px; }
+.code-tab-close svg { width: 12px; height: 12px; }
+.code-tab-rename { width: 130px; height: 24px; border: 1px solid var(--input); background: var(--background); color: var(--foreground); padding: 2px 5px; font: var(--fs-md) var(--app-font-family); }
+.code-bar .code-review-scope { flex: 0 1 auto; max-width: 40%; }
+.code-bar .code-more { display: none; }
+
+/* WOW-10: the review bar stays one line at any width. The tabs keep their
+   own width up to half the bar (then scroll); the scope label takes the rest
+   and ellipsizes (its title has all of it). A narrow column folds 「代码」,
+   reload and focus mode into ⋯ (vscode.js barMenu). */
+.review-active .code-tabs { flex: 0 0 auto; max-width: 50%; }
+@container code (max-width: 420px) {
+  .code-bar .code-back, .code-bar .code-reload, .code-bar .code-focus-toggle { display: none; }
+  .code-bar .code-more { display: grid; }
+}
+
+/* Host offline / editor-origin changed: a top bar, not a full overlay, so the
+   editor stays readable and its text selectable. Only the button takes pointer
+   events. */
+.editor-notice { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 2; display: flex; align-items: center; gap: 8px; max-width: calc(100% - 32px); padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--secondary); color: var(--foreground); font-size: var(--fs-md); line-height: 1.4; pointer-events: none; box-shadow: var(--shadow-edge); }
+.editor-notice span { min-width: 0; }
+.editor-notice button { pointer-events: auto; flex: none; }

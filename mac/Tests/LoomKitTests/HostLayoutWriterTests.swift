@@ -1,0 +1,318 @@
+import Dispatch
+import Foundation
+import XCTest
+@testable import LoomKit
+
+/// perf_audit M6: the page saves its layout on every sidebar click and sash drag.
+/// Only the saved workspace's record travels (`merge`), and the shell validates,
+/// merges, encodes and writes it off the main thread, with the flush barrier
+/// keeping its meaning: when it completes, every save sent before it is on disk.
+final class HostLayoutWriterTests: XCTestCase {
+    private var dir: URL!
+    private var store: HostLayoutStore!
+    private let host = UUID(uuidString: "11111111-2222-4333-8444-555555555555")!
+    private let other = UUID(uuidString: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")!
+    private let writerQueue = DispatchQueue(label: "test.layout.writer")
+    private let callbacks = DispatchQueue(label: "test.layout.callbacks")
+
+    override func setUp() {
+        super.setUp()
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("loom-layout-writer-\(UUID().uuidString)", isDirectory: true)
+        store = HostLayoutStore(directory: dir)
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(at: dir)
+        super.tearDown()
+    }
+
+    private func ui(_ ctx: String, hidden: Bool = false) -> [String: Any] {
+        let tab: [String: Any] = ["id": "tab-1", "focus": "terminal:t1",
+                                  "tree": ["k": "terminal", "id": "t1"] as [String: Any]]
+        return ["ctx": ctx, "contexts": [ctx: ["tabs": [tab], "active": "tab-1"] as [String: Any]] as [String: Any],
+                "sizes": ["sidebar": 260, "code": 0.4] as [String: Any], "codeHidden": hidden]
+    }
+
+    private func snapshot(_ workspaces: [String: (at: Int, ui: [String: Any])], host: UUID? = nil,
+                          savedAt: Int = 100, lastWs: String? = "w1") -> [String: Any] {
+        var out: [String: Any] = [
+            "version": 1, "hostID": (host ?? self.host).uuidString.lowercased(), "savedAt": savedAt,
+            "workspaces": workspaces.mapValues { ["savedAt": $0.at, "ui": $0.ui] as [String: Any] } as [String: Any],
+        ]
+        if let lastWs { out["lastWs"] = lastWs }
+        return out
+    }
+
+    private func writer(failures: XCTestExpectation? = nil, queue: DispatchQueue? = nil) -> HostLayoutWriter {
+        HostLayoutWriter(store: store, queue: queue ?? writerQueue, callbackQueue: callbacks) { failures?.fulfill() }
+    }
+
+    /// Waits for the barrier and hands back what it reported.
+    private func flush(_ writer: HostLayoutWriter) -> Bool {
+        let done = expectation(description: "barrier")
+        var reported = false
+        writer.barrier { ok in reported = ok; done.fulfill() }
+        wait(for: [done], timeout: 10)
+        return reported
+    }
+
+    private func record(_ host: UUID? = nil) -> [String: Any]? { store.record(hostID: host ?? self.host) }
+
+    private func workspaces(_ record: [String: Any]?) -> [String: [String: Any]] {
+        (record?["workspaces"] as? [String: Any])?.compactMapValues { $0 as? [String: Any] } ?? [:]
+    }
+
+    private func ctx(_ record: [String: Any]?, _ ws: String) -> String? {
+        (workspaces(record)[ws]?["ui"] as? [String: Any])?["ctx"] as? String
+    }
+
+    // MARK: merge
+
+    func testAMergeSaveReplacesOnlyTheWorkspacesItCarries() {
+        let w = writer()
+        w.save(hostID: host, snapshot: snapshot(["w1": (10, ui("root:/a")), "w2": (20, ui("root:/b")), "w3": (30, ui("root:/c"))], savedAt: 30), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(Set(workspaces(record()).keys), ["w1", "w2", "w3"])
+
+        w.save(hostID: host, snapshot: snapshot(["w2": (40, ui("root:/b2", hidden: true))], savedAt: 40, lastWs: "w2"), merge: true)
+        XCTAssertTrue(flush(w))
+        let r = record()
+        XCTAssertEqual(ctx(r, "w1"), "root:/a", "an untouched workspace keeps its record")
+        XCTAssertEqual(ctx(r, "w3"), "root:/c")
+        XCTAssertEqual(ctx(r, "w2"), "root:/b2")
+        XCTAssertEqual((workspaces(r)["w2"]?["ui"] as? [String: Any])?["codeHidden"] as? Bool, true)
+        XCTAssertEqual(workspaces(r)["w2"]?["savedAt"] as? Int, 40)
+        XCTAssertEqual(r?["lastWs"] as? String, "w2")
+        XCTAssertEqual(r?["savedAt"] as? Int, 40)
+    }
+
+    func testAMergeSaveWithoutALastWorkspaceKeepsTheStoredOne() {
+        let w = writer()
+        w.save(hostID: host, snapshot: snapshot(["w1": (10, ui("root:/a"))], lastWs: "w1"), merge: true)
+        w.save(hostID: host, snapshot: snapshot(["w2": (20, ui("root:/b"))], lastWs: nil), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(record()?["lastWs"] as? String, "w1")
+    }
+
+    func testASaveWithoutMergeStillReplacesTheWholeSnapshot() {
+        // What a page that does not know `layout.patch` sends: its complete set.
+        let w = writer()
+        w.save(hostID: host, snapshot: snapshot(["w1": (10, ui("root:/a")), "w2": (20, ui("root:/b"))]), merge: true)
+        w.save(hostID: host, snapshot: snapshot(["w2": (30, ui("root:/b2"))]), merge: false)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(Set(workspaces(record()).keys), ["w2"])
+        XCTAssertEqual(ctx(record(), "w2"), "root:/b2")
+    }
+
+    func testSavesApplyInTheOrderTheyWereReceived() {
+        let w = writer()
+        w.save(hostID: host, snapshot: snapshot(["w1": (10, ui("root:/a"))]), merge: false)
+        w.save(hostID: host, snapshot: snapshot(["w2": (20, ui("root:/b"))]), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(Set(workspaces(record()).keys), ["w1", "w2"], "a whole snapshot, then a merge")
+
+        w.save(hostID: host, snapshot: snapshot(["w3": (30, ui("root:/c"))]), merge: true)
+        w.save(hostID: host, snapshot: snapshot(["w9": (40, ui("root:/z"))]), merge: false)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(Set(workspaces(record()).keys), ["w9"], "a merge, then a whole snapshot: the later one wins")
+    }
+
+    func testTwoHostsKeepTheirOwnFiles() {
+        let w = writer()
+        w.save(hostID: host, snapshot: snapshot(["w1": (10, ui("root:/a"))]), merge: true)
+        w.save(hostID: other, snapshot: snapshot(["w1": (10, ui("root:/other"))], host: other), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(ctx(record(host), "w1"), "root:/a")
+        XCTAssertEqual(ctx(record(other), "w1"), "root:/other")
+    }
+
+    func testAMergeOntoAMissingOrCorruptFileStartsFromTheSave() throws {
+        let w = writer()
+        w.save(hostID: host, snapshot: snapshot(["w1": (10, ui("root:/a"))]), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(Set(workspaces(record()).keys), ["w1"], "no file yet")
+
+        let file = dir.appendingPathComponent("\(host.uuidString.lowercased()).json")
+        try Data("{ not json".utf8).write(to: file)
+        w.save(hostID: host, snapshot: snapshot(["w2": (20, ui("root:/b"))]), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(Set(workspaces(record()).keys), ["w2"], "a corrupt file is replaced, never half-merged")
+    }
+
+    // MARK: the flush barrier
+
+    func testASaveNeverWaitsForTheDisk() {
+        // The writer's queue is stuck; save() must still return at once, and the
+        // barrier must not complete until the queue runs.
+        let gate = DispatchSemaphore(value: 0)
+        writerQueue.async { gate.wait() }
+        let w = writer()
+        let started = Date()
+        for i in 0..<200 { w.save(hostID: host, snapshot: snapshot(["w\(i)": (i, ui("root:/\(i)"))]), merge: true) }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.0, "200 saves queue without touching the disk")
+        XCTAssertNil(record(), "nothing has been written while the queue is stuck")
+        let done = expectation(description: "barrier")
+        var reported: Bool?
+        w.barrier { reported = $0; done.fulfill() }
+        callbacks.sync {}
+        XCTAssertNil(reported, "the barrier waits for the writes before it")
+        gate.signal()
+        wait(for: [done], timeout: 10)
+        XCTAssertEqual(reported, true)
+        XCTAssertEqual(workspaces(record()).count, 200)
+    }
+
+    func testSavingManyWorkspacesThenFlushingLeavesTheSnapshotComplete() {
+        // Quit right after a burst of saves: the barrier is the last thing the page sends.
+        let w = writer()
+        let seed = Dictionary(uniqueKeysWithValues: (0..<60).map { ("w\($0)", (at: 1, ui: ui("root:/old/\($0)"))) })
+        w.save(hostID: host, snapshot: snapshot(seed, savedAt: 1), merge: true)
+        for round in 1...5 {
+            for i in 0..<60 where i % 3 == round % 3 {
+                w.save(hostID: host, snapshot: snapshot(["w\(i)": (round * 100 + i, ui("root:/r\(round)/\(i)"))], savedAt: round * 100 + i, lastWs: "w\(i)"), merge: true)
+            }
+        }
+        let done = expectation(description: "barrier")
+        var onDisk: [String: Any]?
+        var ok = false
+        w.barrier { reported in ok = reported; onDisk = self.record(); done.fulfill() }
+        wait(for: [done], timeout: 10)
+        XCTAssertTrue(ok)
+        XCTAssertEqual(workspaces(onDisk).count, 60, "every workspace is in the snapshot the barrier saw")
+        // The last round that touched each workspace is the one on disk.
+        for i in 0..<60 {
+            let last = (1...5).filter { $0 % 3 == i % 3 }.max()
+            XCTAssertEqual(ctx(onDisk, "w\(i)"), last.map { "root:/r\($0)/\(i)" } ?? "root:/old/\(i)", "w\(i)")
+        }
+        XCTAssertEqual(onDisk?["lastWs"] as? String, "w59", "the last save named w59")
+    }
+
+    func testABacklogIsOneWrite() {
+        let gate = DispatchSemaphore(value: 0)
+        writerQueue.async { gate.wait() }
+        let w = writer()
+        for i in 0..<100 { w.save(hostID: host, snapshot: snapshot(["w\(i % 10)": (i, ui("root:/\(i)"))], savedAt: i), merge: true) }
+        let done = expectation(description: "barrier")
+        var writes = -1
+        w.barrier { _ in writes = w.writes; done.fulfill() }
+        gate.signal()
+        wait(for: [done], timeout: 10)
+        XCTAssertEqual(writes, 1, "100 queued saves cost one write")
+        XCTAssertEqual(workspaces(record()).count, 10)
+        XCTAssertEqual(ctx(record(), "w0"), "root:/90")
+    }
+
+    // MARK: validation and failure
+
+    func testARejectedSaveKeepsTheFileAndTheBarrierReportsIt() {
+        let failed = expectation(description: "the page is told")
+        failed.expectedFulfillmentCount = 3
+        let w = writer(failures: failed)
+        w.save(hostID: host, snapshot: snapshot(["w1": (10, ui("root:/a"))]), merge: true)
+        XCTAssertTrue(flush(w))
+        let good = record()
+
+        w.save(hostID: host, snapshot: snapshot(["w1": (20, ui("root:/evil"))], host: other), merge: true)          // another host's
+        XCTAssertFalse(flush(w), "the barrier reports the failed save")
+        w.save(hostID: host, snapshot: snapshot(["bad/id": (20, ui("root:/evil"))]), merge: true)                    // not a workspace id
+        XCTAssertFalse(flush(w))
+        w.save(hostID: host, snapshot: ["version": 2, "hostID": host.uuidString, "savedAt": 1, "workspaces": [:] as [String: Any]], merge: false)  // wrong version
+        XCTAssertFalse(flush(w))
+        wait(for: [failed], timeout: 10)
+        XCTAssertEqual(NSDictionary(dictionary: record() ?? [:]), NSDictionary(dictionary: good ?? [:]), "the stored layout is untouched")
+
+        w.save(hostID: host, snapshot: snapshot(["w2": (30, ui("root:/b"))]), merge: true)
+        XCTAssertFalse(flush(w), "an unrelated merge cannot clear rejected saves")
+        w.save(hostID: host, snapshot: record()!, merge: false)
+        XCTAssertTrue(flush(w), "a successful replacement clears the failures")
+        XCTAssertEqual(Set(workspaces(record()).keys), ["w1", "w2"])
+    }
+
+    func testAMergeThatWouldHoldTooManyWorkspacesIsRefused() {
+        let failed = expectation(description: "the page is told")
+        let w = writer(failures: failed)
+        let full = Dictionary(uniqueKeysWithValues: (0..<HostLayoutStore.maxWorkspaces).map { ("w\($0)", (at: 1, ui: ["ctx": "r", "contexts": [String: Any]()] as [String: Any])) })
+        w.save(hostID: host, snapshot: snapshot(full), merge: true)
+        XCTAssertTrue(flush(w))
+        w.save(hostID: host, snapshot: snapshot(["one-too-many": (2, ui("root:/x"))]), merge: true)
+        XCTAssertFalse(flush(w))
+        wait(for: [failed], timeout: 10)
+        XCTAssertEqual(workspaces(record()).count, HostLayoutStore.maxWorkspaces)
+        XCTAssertNil(workspaces(record())["one-too-many"])
+        // Replacing an existing workspace at the limit is not "one too many".
+        w.save(hostID: host, snapshot: snapshot(["w5": (3, ui("root:/y"))]), merge: true)
+        XCTAssertFalse(flush(w), "the rejected workspace remains unsaved")
+        XCTAssertEqual(ctx(record(), "w5"), "root:/y")
+        w.save(hostID: host, snapshot: record()!, merge: false)
+        XCTAssertTrue(flush(w))
+    }
+
+    func testAMergedSnapshotOverTheByteLimitIsRefusedAndTheOldFileStays() {
+        let failed = expectation(description: "the page is told")
+        let w = writer(failures: failed)
+        // Each workspace carries ~40 KB of layout (strings stay under the 8 KB sanitizer limit).
+        func big(_ n: Int) -> [String: Any] {
+            let ids = (0..<8).map { _ in String(repeating: "x", count: 5000) + "\(n)" }
+            return ["ctx": "root:/big", "contexts": ["root:/big": ["tabs": [[String: Any]](), "pad": ids] as [String: Any]] as [String: Any]]
+        }
+        for n in 0..<24 { w.save(hostID: host, snapshot: snapshot(["w\(n)": (n, big(n))]), merge: true) }
+        XCTAssertTrue(flush(w))
+        let good = record()
+        XCTAssertLessThanOrEqual((try? Data(contentsOf: dir.appendingPathComponent("\(host.uuidString.lowercased()).json")).count) ?? .max, HostLayoutStore.maxBytes)
+        // One backlog, so the drain folds all of it into a single snapshot and writes once.
+        let gate = DispatchSemaphore(value: 0)
+        writerQueue.async { gate.wait() }
+        for n in 24..<48 { w.save(hostID: host, snapshot: snapshot(["w\(n)": (n, big(n))]), merge: true) }
+        gate.signal()
+        XCTAssertFalse(flush(w), "past 1 MiB the write is refused")
+        wait(for: [failed], timeout: 10)
+        XCTAssertEqual(NSDictionary(dictionary: record() ?? [:]), NSDictionary(dictionary: good ?? [:]))
+    }
+
+    func testTheMergeKeepsTheSanitizerRules() {
+        let w = writer()
+        var u = ui("root:/a")
+        u["token"] = "secret"
+        var contexts = u["contexts"] as! [String: Any]
+        contexts["root:/a"] = ["tabs": [[String: Any]](), "scrollback": "private output", "active": NSNull()] as [String: Any]
+        u["contexts"] = contexts
+        w.save(hostID: host, snapshot: snapshot(["w1": (10, u)]), merge: true)
+        XCTAssertTrue(flush(w))
+        let text = String(decoding: (try? Data(contentsOf: dir.appendingPathComponent("\(host.uuidString.lowercased()).json"))) ?? Data(), as: UTF8.self)
+        XCTAssertFalse(text.contains("private output"))
+        XCTAssertFalse(text.contains("secret"))
+        XCTAssertEqual(ctx(record(), "w1"), "root:/a", "the layout itself is kept")
+    }
+    func testFailureOnOneHostIsNotClearedByAnotherHostsSuccess() {
+        let w = writer()
+        w.save(hostID: host, snapshot: snapshot(["w1": (1, ui("root:/wrong"))], host: other), merge: false)
+        w.save(hostID: other, snapshot: snapshot(["w1": (2, ui("root:/other"))], host: other), merge: false)
+        XCTAssertFalse(flush(w), "B succeeding cannot acknowledge A's rejected write")
+        XCTAssertNil(record(host))
+        XCTAssertEqual(ctx(record(other), "w1"), "root:/other")
+        w.save(hostID: host, snapshot: snapshot(["w1": (3, ui("root:/fixed"))]), merge: false)
+        XCTAssertTrue(flush(w), "only a successful retry for A clears A's failure")
+    }
+
+    func testRejectedReplacementDoesNotDiscardAnEarlierQueuedMerge() {
+        let gate = DispatchSemaphore(value: 0)
+        writerQueue.async { gate.wait() }
+        let w = writer()
+        w.save(hostID: host, snapshot: snapshot(["w1": (1, ui("root:/kept"))]), merge: true)
+        w.save(hostID: host, snapshot: snapshot(["w1": (2, ui("root:/invalid"))], host: other), merge: false)
+        gate.signal()
+        XCTAssertFalse(flush(w))
+        XCTAssertEqual(ctx(record(), "w1"), "root:/kept", "the valid earlier save survives")
+    }
+
+    func testAnotherWorkspaceCannotClearAFailedSaveOnTheSameHost() {
+        let w = writer()
+        w.save(hostID: host, snapshot: snapshot(["w1": (1, ui("root:/invalid"))], host: other), merge: true)
+        w.save(hostID: host, snapshot: snapshot(["w2": (2, ui("root:/good"))]), merge: true)
+        XCTAssertFalse(flush(w), "w2 does not repair w1's rejected save")
+        XCTAssertEqual(ctx(record(), "w2"), "root:/good")
+        w.save(hostID: host, snapshot: snapshot(["w1": (3, ui("root:/retry"))]), merge: true)
+        XCTAssertTrue(flush(w), "the failed workspace was successfully retried")
+    }
+
+}

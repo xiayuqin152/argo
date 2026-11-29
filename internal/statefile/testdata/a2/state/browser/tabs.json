@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "next": 3,
+  "nextRef": 0,
+  "revision": 1,
+  "tabs": [
+    {
+      "id": "t1",
+      "ws": "ws-1",
+      "order": 0,
+      "url": "https://example.com/",
+      "title": "Example",
+      "loading": false,
+      "canGoBack": false,
+      "canGoForward": false,
+      "owner": "user",
+      "active": true,
+      "takeover": false,
+      "created": "2026-11-04T10:00:00Z"
+    },
+    {
+      "id": "t2",
+      "ws": "ws-1",
+      "order": 1,
+      "url": "http://127.0.0.1:3000/",
+      "title": "本地服务",
+      "loading": false,
+      "canGoBack": false,
+      "canGoForward": false,
+      "owner": "agent:20261104-100000-a1b2c3d4",
+      "context": "c1",
+      "active": false,
+      "takeover": false,
+      "created": "2026-11-04T10:01:00Z"
+    }
+  ],
+  "current": {
+    "ws-1/c1": "t2"
+  },
+  "active": {
+    "ws-1": "t1"
+  },
+  "origins": {}
+}

@@ -1,0 +1,473 @@
+package sessions
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
+)
+
+func boundedIdentity() model.TerminalAgentIdentity {
+	return model.TerminalAgentIdentity{Engine: "claude", Run: "test-run", Session: "native-session"}
+}
+
+func boundedPage(t *testing.T, engine, path, cursor, direction string) BoundedChatPage {
+	t.Helper()
+	identity := boundedIdentity()
+	identity.Engine = engine
+	p, err := ReadBoundedChatPage(context.Background(), engine, path, cursor, direction, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire bytes.Buffer
+	if err := json.NewEncoder(&wire).Encode(p); err != nil {
+		t.Fatal(err)
+	}
+	if wire.Len() > 1<<20 || !json.Valid(wire.Bytes()) || !p.Bounded || p.ByteLimit != 1<<20 {
+		t.Fatalf("wire bound/marker: bytes=%d bounded=%v limit=%d", wire.Len(), p.Bounded, p.ByteLimit)
+	}
+	return p
+}
+
+func walkBounded(t *testing.T, engine, path string, forward bool) ([]BoundedChatItem, int) {
+	t.Helper()
+	cursor, direction := "", "before"
+	if forward {
+		cursor, direction = "0:0", "after"
+	}
+	var all []BoundedChatItem
+	seen := map[string]bool{}
+	for pages := 1; pages <= 1000; pages++ {
+		p := boundedPage(t, engine, path, cursor, direction)
+		if forward && p.Start != cursor || !forward && cursor != "" && p.End != cursor {
+			t.Fatalf("disconnected span: cursor=%s span=%s/%s", cursor, p.Start, p.End)
+		}
+		for _, item := range p.Items {
+			if seen[item.Cursor] {
+				t.Fatalf("duplicate block %s", item.Cursor)
+			}
+			seen[item.Cursor] = true
+		}
+		if forward {
+			all = append(all, p.Items...)
+		} else {
+			all = append(p.Items, all...)
+		}
+		if forward && !p.Newer || !forward && !p.Older {
+			return all, pages
+		}
+		next := p.Start
+		if forward {
+			next = p.End
+		}
+		if next == cursor {
+			t.Fatalf("page did not advance: %s", cursor)
+		}
+		cursor = next
+	}
+	t.Fatal("pagination did not terminate")
+	return nil, 0
+}
+
+func TestBoundedChatLargeUserHistoryAndTail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "native.jsonl")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoder := json.NewEncoder(f)
+	text := strings.Repeat("u", 256<<10)
+	for i := range 70 {
+		if err := encoder.Encode(map[string]any{"type": "user", "uuid": fmt.Sprintf("u-%02d", i), "message": map[string]any{"content": text}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, forward := range []bool{false, true} {
+		items, pages := walkBounded(t, "claude", path, forward)
+		if pages < 2 || len(items) != 70 {
+			t.Fatalf("history forward=%v: %d blocks in %d pages", forward, len(items), pages)
+		}
+		for i, item := range items {
+			if item.ID != fmt.Sprintf("u-%02d", i) || item.Role != "user" || !item.Truncated || !slices.Contains(item.TruncatedFields, "text") || !strings.HasPrefix(text, strings.TrimSuffix(item.Text, "…")) {
+				t.Fatalf("block %d: id=%s role=%s truncated=%v fields=%v", i, item.ID, item.Role, item.Truncated, item.TruncatedFields)
+			}
+		}
+	}
+	tail := boundedPage(t, "claude", path, "", "before")
+	poll := boundedPage(t, "claude", path, tail.End, "after")
+	if len(poll.Items) != 0 || poll.Start != poll.End || poll.Newer {
+		t.Fatalf("complete tail poll: %+v", poll)
+	}
+	appendFile(t, path, `{"type":"user","uuid":"appended","message":{"content":"new tail"}}`+"\n")
+	poll = boundedPage(t, "claude", path, tail.End, "after")
+	if len(poll.Items) != 1 || poll.Items[0].ID != "appended" || poll.Newer {
+		t.Fatalf("appended tail was not reachable: %+v", poll)
+	}
+}
+
+func TestBoundedChatSingle901BlockRecordBothDirections(t *testing.T) {
+	for _, prefix := range []string{"", "\n{\"type\":\"progress\"}\n"} {
+		path := filepath.Join(t.TempDir(), "native.jsonl")
+		blocks := make([]any, 901)
+		for i := range blocks {
+			blocks[i] = map[string]any{"type": "text", "text": fmt.Sprintf("Block%03d", i)}
+		}
+		record := claudeBlocks("assistant", "2026-11-15T00:00:00Z", blocks...)
+		record["uuid"] = "multi"
+		writeFile(t, path, prefix+claudeJSONL(t, record)+"\n")
+		for _, forward := range []bool{false, true} {
+			items, pages := walkBounded(t, "claude", path, forward)
+			if len(items) != 901 || pages < 4 {
+				t.Fatalf("901-block record: forward=%v blocks=%d pages=%d", forward, len(items), pages)
+			}
+			for i, item := range items {
+				if item.Text != fmt.Sprintf("Block%03d", i) || item.ID != fmt.Sprintf("multi:%d", i) || item.Cursor != fmt.Sprintf("%d:%d", len(prefix), i) || item.Offset != int64(len(prefix)) || item.Truncated {
+					t.Fatalf("block %d lost/changed: %+v", i, item)
+				}
+			}
+		}
+		at := fmt.Sprintf("%d:450", len(prefix))
+		around := boundedPage(t, "claude", path, at, "around")
+		if around.Items[0].ID != "multi:450" || around.Start != at {
+			t.Fatalf("around block: %+v", around)
+		}
+		before := boundedPage(t, "claude", path, at, "before")
+		if before.Items[len(before.Items)-1].ID != "multi:449" || before.End != at {
+			t.Fatalf("exclusive before block: %+v", before)
+		}
+	}
+}
+
+func TestBoundedChatOversizedRecordAndToolMetadata(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "claude.jsonl")
+	// This record exceeds the legacy 8 MiB limit and must still yield its block.
+	huge := claudeBlocks("user", "2026-11-15T00:00:00Z", map[string]any{"type": "text", "text": strings.Repeat("x", maxRecord+1024)}, map[string]any{"type": "text", "text": "reachable after huge text"})
+	large := strings.Repeat("m", 70<<10)
+	tool := claudeBlocks("assistant", large, map[string]any{"type": "tool_use", "id": large, "name": large, "input": map[string]any{"value": strings.Repeat("<&界", 30<<10)}})
+	tool["uuid"], tool["cwd"] = large, "/"+large
+	result := claudeBlocks("user", "2026-11-15T00:00:01Z", map[string]any{"type": "tool_result", "tool_use_id": "call", "content": strings.Repeat("o", 1<<20), "is_error": true}, map[string]any{"type": "text", "text": "reachable after huge result"})
+	writeFile(t, path, claudeJSONL(t, huge, tool, result))
+	for _, forward := range []bool{false, true} {
+		items, _ := walkBounded(t, "claude", path, forward)
+		if len(items) != 5 || !items[0].Truncated || items[1].Text != "reachable after huge text" || !items[3].Truncated || !items[3].Failed || items[4].Text != "reachable after huge result" {
+			t.Fatalf("oversized blocks skipped/lost: forward=%v count=%d", forward, len(items))
+		}
+		for _, name := range []string{"id", "name", "call", "at", "cwd", "text"} {
+			if !slices.Contains(items[2].TruncatedFields, name) {
+				t.Fatalf("unmarked large metadata %s: %v", name, items[2].TruncatedFields)
+			}
+		}
+	}
+	path = filepath.Join(t.TempDir(), "codex.jsonl")
+	content := strings.Repeat("界<&>\u2028\u2029\"", 20<<10)
+	writeFile(t, path, claudeJSONL(t,
+		map[string]any{"type": "response_item", "payload": map[string]any{"type": "custom_tool_call", "id": "patch", "name": "apply_patch", "call_id": "c", "input": content}},
+		map[string]any{"type": "response_item", "payload": map[string]any{"type": "custom_tool_call_output", "id": "out", "call_id": "c", "output": map[string]any{"output": content, "metadata": map[string]any{"exit_code": 17}}}},
+		map[string]any{"type": "response_item", "payload": map[string]any{"type": "message", "id": "next", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "next block"}}}},
+	))
+	items, _ := walkBounded(t, "codex", path, true)
+	if len(items) != 3 || !slices.Contains(items[0].TruncatedFields, "text") || !slices.Contains(items[0].TruncatedFields, "diff") || !slices.Contains(items[1].TruncatedFields, "output") || !items[1].Failed || items[1].Exit == nil || *items[1].Exit != 17 || items[2].Text != "next block" {
+		t.Fatalf("tool semantics/continuation lost: count=%d", len(items))
+	}
+}
+
+func TestBoundedChatJSONEscapingAndMaskBeforeCut(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "unicode.jsonl")
+	text := strings.Repeat("界<&>\u2028\u2029\"", 5000)
+	var data strings.Builder
+	for i := range 35 {
+		data.WriteString(claudeJSONL(t, claudeRecord("user", text, fmt.Sprint(i))))
+	}
+	writeFile(t, path, data.String())
+	for _, forward := range []bool{false, true} {
+		items, pages := walkBounded(t, "claude", path, forward)
+		if len(items) != 35 || pages < 2 {
+			t.Fatalf("Unicode pages: %d blocks in %d pages", len(items), pages)
+		}
+		for _, item := range items {
+			encoded, _ := json.Marshal(item.Text)
+			if len(encoded) > 64<<10 || !utf8.ValidString(item.Text) || !strings.HasPrefix(text, strings.TrimSuffix(item.Text, "…")) || !item.Truncated || !bytes.Contains(encoded, []byte(`\u003c`)) {
+				t.Fatalf("Unicode/HTML byte accounting: bytes=%d truncated=%v", len(encoded), item.Truncated)
+			}
+		}
+	}
+	secret := "sk-abcdefghijkLMNOPQRST0123456789"
+	text = strings.Repeat("z", (64<<10)-12) + " " + secret + strings.Repeat(" ", 100)
+	writeFile(t, path, claudeJSONL(t, claudeRecord("user", text, "masked")))
+	p := boundedPage(t, "claude", path, "0:0", "after")
+	if len(p.Items) != 1 || !p.Items[0].Truncated || strings.Contains(p.Items[0].Text, "sk-") {
+		t.Fatal("new byte cut exposed a credential prefix")
+	}
+}
+
+func TestBoundedChatEmptyScanPagesAndPartialTail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "empty.jsonl")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Real 64 MiB scan boundaries, without allocating giant padding strings or
+	// decoding irrelevant native progress records. Both directions must advance.
+	chunk := strings.Repeat("p", 1<<20)
+	padding := func() {
+		t.Helper()
+		if _, err := f.WriteString(`{"type":"progress","padding":"`); err != nil {
+			t.Fatal(err)
+		}
+		for range 64 {
+			if _, err := f.WriteString(chunk); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := f.WriteString("\"}\n\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	padding()
+	if _, err := f.WriteString(claudeJSONL(t, claudeRecord("user", "middle", "middle"))); err != nil {
+		t.Fatal(err)
+	}
+	padding()
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p := boundedPage(t, "claude", path, "0:0", "after")
+	if len(p.Items) != 0 || !p.Newer || p.End == "0:0" || p.Skipped != 0 {
+		t.Fatalf("empty forward page didn't advance: %+v", p)
+	}
+	p = boundedPage(t, "claude", path, p.End, "after")
+	if len(p.Items) != 1 || p.Items[0].Text != "middle" {
+		t.Fatal("middle block unreachable after empty forward page")
+	}
+	p = boundedPage(t, "claude", path, "", "before")
+	if len(p.Items) != 0 || !p.Older || p.Start == p.End || p.Skipped != 0 {
+		t.Fatalf("empty backward page didn't advance: %+v", p)
+	}
+	p = boundedPage(t, "claude", path, p.Start, "before")
+	if len(p.Items) != 1 || p.Items[0].Text != "middle" {
+		t.Fatal("middle block unreachable after empty backward page")
+	}
+	path = filepath.Join(t.TempDir(), "partial.jsonl")
+	writeFile(t, path, "\n{\"type\":\"progress\"}\n")
+	p = boundedPage(t, "claude", path, "0:0", "after")
+	end := p.End
+	appendFile(t, path, `{"type":"user","uuid":"partial","message":{"content":"completed later"}}`)
+	p = boundedPage(t, "claude", path, end, "after")
+	if p.End != end || len(p.Items) != 0 {
+		t.Fatal("incomplete JSONL line was consumed")
+	}
+	appendFile(t, path, "\n")
+	p = boundedPage(t, "claude", path, end, "after")
+	if len(p.Items) != 1 || p.Items[0].ID != "partial" || p.End == end {
+		t.Fatal("completed trailing line was lost")
+	}
+}
+
+func TestBoundedChatInvalidCursorsAndCancellation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "native.jsonl")
+	line := claudeJSONL(t, claudeBlocks("assistant", "now", map[string]any{"type": "text", "text": "a"}, map[string]any{"type": "text", "text": "b"}))
+	writeFile(t, path, line+`{"type":"user"`)
+	for _, raw := range []string{"0", "-1:0", "0:-1", "+0:0", "0:1:2", "0:x", "1:0", "0:2", fmt.Sprintf("%d:1", len(line)), fmt.Sprintf("%d:0", len(line)+1), "9223372036854775808:0", "0:9999999999999999999999"} {
+		_, err := ReadBoundedChatPage(context.Background(), "claude", path, raw, "after", boundedIdentity())
+		if !errors.Is(err, ErrBadCursor) {
+			t.Fatalf("invalid cursor %q: %v", raw, err)
+		}
+	}
+	p := boundedPage(t, "claude", path, "0:0", "before")
+	if len(p.Items) != 0 || p.Older || p.Start != "0:0" || p.End != "0:0" {
+		t.Fatalf("before BOF opened tail: %+v", p)
+	}
+	p = boundedPage(t, "claude", path, fmt.Sprintf("%d:0", len(line)), "around")
+	if len(p.Items) != 2 {
+		t.Fatal("around EOF did not open tail")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ReadBoundedChatPage(ctx, "claude", path, "0:0", "after", boundedIdentity()); !errors.Is(err, context.Canceled) {
+		t.Fatal("cancelled read continued", err)
+	}
+}
+
+func TestBoundedChatIdentityEnvelopeAndEmptyCursorGrowth(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "native.jsonl")
+	line := claudeJSONL(t, claudeRecord("user", "visible", "now"))
+	writeFile(t, path, line)
+	p := boundedPage(t, "claude", path, "0:0", "after")
+	var wire bytes.Buffer
+	if err := json.NewEncoder(&wire).Encode(p); err != nil {
+		t.Fatal(err)
+	}
+	identity := boundedIdentity()
+	padding := `{"type":"progress","padding":"` + strings.Repeat("p", 4000) + "\"}\n"
+	// Fill the exact observed wire boundary after size grows, accounting for
+	// the change from newer:false to newer:true (one byte). Advancing end over
+	// the empty record would then overflow an otherwise valid full page.
+	digits := len(fmt.Sprint(len(line)+len(padding))) - len(fmt.Sprint(len(line)))
+	identity.Session = strings.Repeat("s", (1<<20)-wire.Len()+len(identity.Session)-digits+1)
+	appendFile(t, path, padding)
+	p, err := ReadBoundedChatPage(context.Background(), "claude", path, "0:0", "after", identity)
+	if err != nil || len(p.Items) != 1 || p.Items[0].Text != "visible" || !p.Newer || p.End != fmt.Sprintf("%d:0", len(line)) {
+		t.Fatalf("empty span overran full envelope: items=%d end=%s newer=%v err=%v", len(p.Items), p.End, p.Newer, err)
+	}
+	wire.Reset()
+	if err := json.NewEncoder(&wire).Encode(p); err != nil || wire.Len() > 1<<20 {
+		t.Fatalf("identity/cursor bytes not counted: %d %v", wire.Len(), err)
+	}
+	p, err = ReadBoundedChatPage(context.Background(), "claude", path, p.End, "after", identity)
+	if err != nil || len(p.Items) != 0 || p.Newer || p.Start == p.End {
+		t.Fatalf("empty record unreachable at full envelope: err=%v", err)
+	}
+	identity.Session = strings.Repeat("s", 1<<20)
+	if _, err := ReadBoundedChatPage(context.Background(), "claude", path, "0:0", "after", identity); err == nil {
+		t.Fatal("oversized native-session identity was silently shortened or emitted")
+	}
+	writeFile(t, path, claudeJSONL(t, claudeRecord("user", strings.Repeat("u", 70<<10), "now")))
+	identity.Session = strings.Repeat("s", 1000000)
+	p, err = ReadBoundedChatPage(context.Background(), "claude", path, "0:0", "after", identity)
+	if err != nil || len(p.Items) != 1 || !p.Items[0].Truncated || len(p.Items[0].Text) >= 48<<10 {
+		t.Fatalf("first block did not fit large identity envelope: %v", err)
+	}
+}
+
+func TestBoundedChatLargeSharedMetadataManyBlocks(t *testing.T) {
+	const count = 10000
+	path := filepath.Join(t.TempDir(), "shared.jsonl")
+	blocks := make([]any, count)
+	for i := range blocks {
+		blocks[i] = map[string]any{"type": "text", "text": "x"}
+	}
+	record := map[string]any{"type": "assistant", "uuid": strings.Repeat("i", 1<<20), "message": map[string]any{"content": blocks}}
+	line := claudeJSONL(t, record)
+	writeFile(t, path, line)
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	first := boundedPage(t, "claude", path, "0:0", "after")
+	runtime.ReadMemStats(&after)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	// Only run the fixed projection. This conservative allocation allowance
+	// includes decoding, shared-field masking and the actual encoded page;
+	// the old 10+ GiB expansion is never deliberately executed as a negative.
+	if allocated > 128<<20 || len(first.Items) != 300 {
+		t.Fatalf("shared metadata expanded outside the page: allocated=%d items=%d", allocated, len(first.Items))
+	}
+	t.Logf("source=%d bytes, blocks=%d, first-page allocated=%d bytes, items=%d", len(line), count, allocated, len(first.Items))
+	for _, forward := range []bool{false, true} {
+		cursor, direction, expected := "", "before", count
+		if forward {
+			cursor, direction, expected = "0:0", "after", 0
+		}
+		for pages := 1; ; pages++ {
+			p := boundedPage(t, "claude", path, cursor, direction)
+			for step := range p.Items {
+				i := step
+				if !forward {
+					i = len(p.Items) - step - 1
+					expected--
+				}
+				item := p.Items[i]
+				if item.Cursor != "0:"+strconv.Itoa(expected) || item.Text != "x" || item.Offset != 0 || !item.Truncated || !slices.Contains(item.TruncatedFields, "id") {
+					t.Fatalf("lost/repeated/unmarked shared block: forward=%v expected=%d cursor=%s fields=%v", forward, expected, item.Cursor, item.TruncatedFields)
+				}
+				if forward {
+					expected++
+				}
+			}
+			if forward && !p.Newer || !forward && !p.Older {
+				if forward && expected != count || !forward && expected != 0 || pages < 2 {
+					t.Fatalf("shared record incomplete: forward=%v expected=%d pages=%d", forward, expected, pages)
+				}
+				break
+			}
+			next := p.Start
+			if forward {
+				next = p.End
+			}
+			if next == cursor || pages > count/100 {
+				t.Fatal("shared record page failed to advance")
+			}
+			cursor = next
+		}
+	}
+}
+
+func TestBoundedChatProjectionMatchesLegacyFilteredBlocks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "filters.jsonl")
+	writeFile(t, path, claudeJSONL(t,
+		claudeBlocks("assistant", "2026-11-15T00:00:00Z",
+			map[string]any{"type": "text", "text": ""}, map[string]any{"type": "text", "text": "visible"},
+			map[string]any{"type": "image"}, map[string]any{"type": "thinking", "thinking": "check"},
+			map[string]any{"type": "thinking", "thinking": ""},
+			map[string]any{"type": "tool_use", "name": "Write", "id": "call", "input": map[string]any{"file_path": "/work/a", "content": "one\ntwo\n"}},
+			map[string]any{"type": "tool_result", "tool_use_id": "call", "content": "", "is_error": true}),
+		claudeBlocks("user", "2026-11-15T00:00:01Z", map[string]any{"type": "text", "text": "# AGENTS.md\ninstructions"}, map[string]any{"type": "text", "text": "real user"}),
+		map[string]any{"type": "assistant", "isSidechain": true, "uuid": "hidden", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "sidechain"}}}},
+		map[string]any{"type": "assistant", "isMeta": true, "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "meta"}}}},
+		map[string]any{"type": "assistant", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "fallback ID"}}}},
+		claudeRecord("assistant", "string content", "2026-11-15T00:00:02Z"),
+	))
+	legacy, err := ReadChatPageAfter(context.Background(), "claude", path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []providers.ChatItem
+	for _, record := range legacy.Records {
+		want = append(want, record.Chat...)
+	}
+	if len(want) < 5 {
+		t.Fatal("fixture did not exercise projected native blocks")
+	}
+	wireWant, _ := json.Marshal(want)
+	for _, forward := range []bool{false, true} {
+		items, _ := walkBounded(t, "claude", path, forward)
+		got := make([]providers.ChatItem, len(items))
+		for i, item := range items {
+			if item.Truncated {
+				t.Fatal("short native block unexpectedly truncated")
+			}
+			got[i] = item.ChatItem
+		}
+		wireGot, _ := json.Marshal(got)
+		if !bytes.Equal(wireGot, wireWant) {
+			t.Fatalf("lazy projection changed legacy filtering/native IDs: forward=%v\ngot %s\nwant %s", forward, wireGot, wireWant)
+		}
+	}
+}
+
+func TestBoundedChatSharedProjectionCancellation(t *testing.T) {
+	block := map[string]any{"type": "text", "text": "x"}
+	blocks := make([]any, 1000000)
+	for i := range blocks {
+		blocks[i] = block
+	}
+	// The native array already exists, so cancellation here exercises the
+	// block-indexing stage rather than the JSON reader's existing ctx checks.
+	record := map[string]any{"type": "assistant", "uuid": strings.Repeat("i", 1<<20), "message": map[string]any{"content": blocks}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	timer := time.AfterFunc(time.Millisecond, cancel)
+	defer timer.Stop()
+	started := time.Now()
+	if _, err := newBoundedChatRecord(ctx, "claude", record); !errors.Is(err, context.Canceled) {
+		t.Fatalf("shared projection ignored cancellation: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("shared projection cancellation took %s", elapsed)
+	}
+}

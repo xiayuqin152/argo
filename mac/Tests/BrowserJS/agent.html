@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>Loom 浏览器测试页</title>
+<style>#menu{display:none}#hover:hover+#menu,#menu:hover{display:block}.tall{height:2400px}</style></head>
+<body>
+<h1>Agent 测试页</h1>
+<p>中文文本：你好，世界</p>
+<button id="b1" onclick="log('click b1 ' + event.isTrusted)">提交</button>
+<label>姓名 <input id="name" value="旧值" oninput="log('input ' + this.value)"></label>
+<label>城市 <select id="city" onchange="log('change ' + this.value)"><option value="bj">北京</option><option value="cq">重庆</option></select></label>
+<a href="#anchor" id="link">一个链接</a>
+<div id="hover">悬停菜单</div><ul id="menu"><li><a href="#m1">菜单项</a></li></ul>
+<div id="host"></div>
+<iframe id="frame" srcdoc="<button id='inner' onclick=&quot;parent.log('click inner ' + event.isTrusted)&quot;>框内按钮</button>" style="border:4px solid #888;padding:6px;width:300px;height:80px"></iframe>
+<div class="tall"></div>
+<button id="far" onclick="log('click far ' + event.isTrusted)">底部按钮</button>
+<script>
+window.events = [];
+function log(e) { window.events.push(e); }
+const root = document.getElementById('host').attachShadow({ mode: 'open' });
+root.innerHTML = '<button id="shadow" onclick="log(\'click shadow \' + event.isTrusted)">影子按钮</button>';
+</script>
+</body></html>

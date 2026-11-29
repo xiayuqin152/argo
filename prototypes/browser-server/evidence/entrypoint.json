@@ -1,0 +1,54 @@
+{
+  "status": "pass",
+  "command": "node prototypes/browser-server/run.mjs --state prototypes/browser-server/.runs/entrypoint-review",
+  "launches": 2,
+  "fixturePorts": [
+    34401,
+    34401
+  ],
+  "persistedTabsEqual": true,
+  "cleanup": [
+    {
+      "at": "2026-11-01T04:26:56.346Z",
+      "serverPid": 1869255,
+      "browsers": [
+        {
+          "workspace": "alpha",
+          "pid": 1869266,
+          "profile": "<private-test-runs>/entrypoint-review/profiles/alpha",
+          "code": 0,
+          "signal": null
+        },
+        {
+          "workspace": "beta",
+          "pid": 1869446,
+          "profile": "<private-test-runs>/entrypoint-review/profiles/beta",
+          "code": 0,
+          "signal": null
+        }
+      ]
+    },
+    {
+      "at": "2026-11-01T04:27:00.368Z",
+      "serverPid": 1869896,
+      "browsers": [
+        {
+          "workspace": "alpha",
+          "pid": 1869913,
+          "profile": "<private-test-runs>/entrypoint-review/profiles/alpha",
+          "code": 0,
+          "signal": null
+        },
+        {
+          "workspace": "beta",
+          "pid": 1870082,
+          "profile": "<private-test-runs>/entrypoint-review/profiles/beta",
+          "code": 0,
+          "signal": null
+        }
+      ]
+    }
+  ],
+  "privateProfilesRemoved": true,
+  "redactionNote": "Commit copy: private DevTools entry fields removed; local private run/profile path prefixes redacted. Measurements unchanged; originals retained under ignored .runs/."
+}

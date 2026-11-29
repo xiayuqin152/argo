@@ -1,0 +1,12 @@
+/* Drop files on terminals (docs/api.md v1.17): hover overlay and upload progress. */
+.drop-overlay { position: fixed; z-index: 1050; pointer-events: none; display: grid; place-items: center; border-radius: var(--radius);
+  background: color-mix(in srgb, var(--ring) 14%, transparent); outline: 2px dashed var(--ring); outline-offset: -2px; }
+.drop-overlay[hidden] { display: none; }
+.drop-label { background: var(--popover); color: var(--foreground); border: 1px solid var(--border); border-radius: var(--radius-md);
+  padding: 8px 14px; font-size: var(--fs-lg); box-shadow: var(--shadow-floating); max-width: calc(100% - 24px); text-align: center; }
+.drop-overlay.small { place-items: start center; overflow: visible; }
+.drop-overlay.small .drop-label { transform: translateY(calc(100% + 30px)); white-space: nowrap; max-width: none; font-size: var(--fs-md); padding: 5px 10px; }
+.t-row.drop-target, .agent-session-pane.drop-target { background: color-mix(in srgb, var(--ring) 18%, transparent); }
+.drop-progress { position: fixed; left: 50%; bottom: 40px; transform: translateX(-50%); z-index: 1100; display: flex; align-items: center; gap: 10px;
+  background: var(--popover); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 8px 12px; font-size: var(--fs-md); box-shadow: var(--shadow-floating); }
+.drop-progress progress { width: 140px; accent-color: var(--ring); }

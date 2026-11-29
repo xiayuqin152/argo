@@ -1,0 +1,33 @@
+{
+  "comment": "FT74-01/FT79-01: /api/attention with one done run whose turn ended with a question (asking) and one run whose CLI was killed by SIGKILL (endReason, endText, endUnseen; its state is error). internal/server TestAttentionCarriesAskingAndUnexpectedEnds checks the live JSON has these fields, counts and states; AgentNotificationsTests decodes it, posts 「在问你」 and 「意外退出了」 (not 「出错了」) from it and counts both in the badge.",
+  "previous": {
+    "waiting": [],
+    "errors": 0,
+    "agents": [
+      { "run": "run-killed", "terminal": "term-killed", "ws": "ws-1", "workspace": "支付", "title": "跑全量测试", "label": "Fake CC",
+        "profile": "Fake CC", "state": "working", "interrupted": false, "stateText": "运行中", "unread": false,
+        "stateStartedAt": "2026-11-05T19:57:10.000000000Z", "backgroundCommands": 0 },
+      { "run": "run-asking", "terminal": "term-asking", "ws": "ws-1", "workspace": "支付", "title": "改一下登录", "label": "Fake CC",
+        "profile": "Fake CC", "state": "working", "interrupted": false, "stateText": "运行中", "unread": false,
+        "stateStartedAt": "2026-11-05T19:58:16.000000000Z", "backgroundCommands": 0 }
+    ],
+    "unreadable": []
+  },
+  "snapshot": {
+    "waiting": [],
+    "errors": 1,
+    "agents": [
+      { "run": "run-killed", "terminal": "term-killed", "ws": "ws-1", "workspace": "支付", "title": "跑全量测试", "label": "Fake CC",
+        "profile": "Fake CC", "state": "error", "interrupted": false, "stateText": "出错", "unread": true,
+        "stateStartedAt": "2026-11-05T19:58:18.901141678Z", "errorAt": "2026-11-05T19:58:18.901141678Z", "backgroundCommands": 0, "created": "2026-11-05T19:58:10.000000000Z",
+        "endReason": "signal:9", "exitCode": 137, "endText": "Agent 进程被信号 9（SIGKILL）结束；当时内存压力 0%（近 60 秒 full avg60），可用内存 42%", "endUnseen": true },
+      { "run": "run-asking", "terminal": "term-asking", "ws": "ws-1", "workspace": "支付", "title": "改一下登录", "label": "Fake CC",
+        "profile": "Fake CC", "state": "done", "interrupted": false, "stateText": "已完成", "unread": true,
+        "stateStartedAt": "2026-11-05T19:58:17.293527842Z", "backgroundCommands": 0, "created": "2026-11-05T19:58:10.000000000Z",
+        "asking": "要我 push 到 !1651 跑 CI 吗？" }
+    ],
+    "unreadable": [],
+    "races": [],
+    "working": 0
+  }
+}

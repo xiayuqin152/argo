@@ -1,0 +1,1424 @@
+package sessions
+
+// External sessions (UD-01): native conversations that run outside Argo, or
+// ended there recently, which the user may choose to look at. This file only
+// reads: Claude Code's own process registry (<home>/sessions/<pid>.json), the
+// user's own /proc entries and the record files. It never signals a process,
+// writes a native file. Selected launch-environment keys label a confirmed
+// same-user process's terminal host; they never establish session identity.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
+	"loom/internal/binname"
+	"loom/internal/paths"
+	"loom/internal/procid"
+)
+
+// RecentlyEnded is how long a conversation without a live process stays in
+// the external list after its last record.
+const RecentlyEnded = 30 * time.Minute
+
+// External is one conversation outside Argo.
+type External struct {
+	Engine string `json:"engine"` // claude | codex
+	// CLI is the command the conversation runs under: a wrapper the user
+	// knows it by (a wrapper name), else the engine's own CLI. An
+	// ended row has no process to look at and carries the engine.
+	CLI   string `json:"cli"`
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	CWD   string `json:"cwd,omitempty"`
+	// Live is true while a CLI process provably runs this conversation.
+	Live bool   `json:"live"`
+	Host string `json:"host,omitempty"`
+	// Evidence names what established the row: "claude-registry" (Claude's
+	// own process registry), "process-fd" / "argv-session" / "new-transcript"
+	// (providers.BindManualSession) or "transcript" (an ended record file).
+	Evidence string `json:"evidence"`
+	PID      int    `json:"pid,omitempty"`
+	// Status and WaitingFor come from the native registry or the existing
+	// providers transcript parser, empty when the source has none.
+	// Claude Code 2.1.289 writes busy (a turn or delegated
+	// work runs), idle, waiting (a dialog needs the user; WaitingFor says
+	// which: "permission prompt", "dialog open", "input needed", "worker
+	// request", "sandbox request", "goal proposal") and accepts shell, which
+	// its own list shows as working.
+	Status     string    `json:"status,omitempty"`
+	WaitingFor string    `json:"waitingFor,omitempty"`
+	StatusAt   time.Time `json:"statusAt,omitzero"`
+	// Entrypoint is how Claude was started: cli (a terminal), sdk-cli
+	// (claude -p), sdk-ts, …
+	Entrypoint string    `json:"entrypoint,omitempty"`
+	Created    time.Time `json:"created,omitzero"`
+	Updated    time.Time `json:"updated,omitzero"`
+	// EndedAt is when this observer saw a previously live process disappear.
+	// It is memory-only; old transcript mtimes do not erase a fresh exit.
+	EndedAt    time.Time `json:"endedAt,omitzero"`
+	EndedError string    `json:"endedError,omitempty"`
+	// The native turn is a transient projection, never persisted or counted
+	// as Argo work. Registry Status remains the CLI's unmodified state.
+	TurnState   string    `json:"turnState,omitempty"`
+	TurnAt      time.Time `json:"turnAt,omitzero"`
+	Interrupted bool      `json:"interrupted,omitempty"`
+	Reply       string    `json:"reply,omitempty"`
+	ReplyAt     time.Time `json:"replyAt,omitzero"`
+	ReadError   string    `json:"readError,omitempty"`
+	// Inferred from the bound Claude transcript's latest assistant usage.
+	// A positive ephemeral_1h_* counter selects 1h, otherwise 5m. These
+	// estimates are memory-only and are not a server-reported cache expiry.
+	CacheExpiresAt  time.Time `json:"cacheExpiresAt,omitzero"`
+	CacheTokens     int       `json:"cacheTokens,omitempty"`
+	CacheTTLSeconds int       `json:"cacheTTLSeconds,omitempty"`
+	ContextTokens   int       `json:"-"`
+	ContextWindow   int       `json:"-"`
+	UsageSource     string    `json:"-"`
+	// Home and Transcript are for the daemon only, as in Session.
+	Home            string `json:"-"`
+	Transcript      string `json:"-"`
+	ProcessStart    string `json:"-"`
+	MetadataVersion uint64 `json:"-"`
+	recordPath      string
+}
+
+// ExternalReport is one observation. The counts make a source this build
+// cannot read visible instead of silently dropping it.
+type ExternalReport struct {
+	// Observation orders snapshots built under Live.mu, independent of cold I/O.
+	Observation uint64 `json:"-"`
+	// Supported is false where processes cannot be listed (only Linux can).
+	Supported bool       `json:"supported"`
+	Sessions  []External `json:"sessions"`
+	// Unrecognized counts Claude registry files whose format this build
+	// does not know (a missing pid/sessionId/cwd/kind/procStart, or an
+	// unknown kind or status).
+	Unrecognized int `json:"unrecognized"`
+	// Unbound counts, per engine, live CLI process trees outside Argo whose
+	// conversation no evidence proves (for Claude typically a custom
+	// CLAUDE_CONFIG_DIR that no profile declares as native_home).
+	Unbound map[string]int `json:"unbound,omitempty"`
+}
+
+// The process sources; tests replace them with a synthetic table.
+var (
+	listPIDs    = procid.PIDs
+	listPIDsIn  = procid.PIDsBetween
+	lastPID     = procid.LastPID
+	readProcess = procid.Read
+	exists      = procid.Exists
+	startedAt   = procid.Started
+	bindSession = providers.BindManualSession
+	processEnv  = procid.Env
+)
+
+// Live is the long-lived external-session source: the record index plus a
+// process table carried between rounds, so a round does not re-read every
+// process of a machine with thousands. It is safe for concurrent use; rounds
+// build process snapshots one at a time; cold metadata reads may overlap.
+type Live struct {
+	ix     *Index
+	ctx    context.Context
+	cancel context.CancelFunc
+	calls  sync.WaitGroup
+	closed bool
+	// Automation observes only native homes explicitly read by this index.
+	// The sidebar keeps its broader discovery of outside record files.
+	inHomes bool
+
+	mu     sync.Mutex
+	argoHC func(hcID, cwd string, shellPID int) bool
+	procs  map[int]liveProc
+	agents map[int]bool // agent CLI processes seen in the last round
+	round  int
+	// step is /proc's position-per-pid offset from the last full listing;
+	// cursors are LastPID at the previous two rounds, newest first.
+	step    int64
+	cursors [2]int
+	// touched and bound carry a live row's record read and binding between
+	// rounds; see touch and bind.
+	touched map[string]touchedRecord
+	bound   map[string]boundTree
+	ended   []Session // the index's recent sessions at the last idle look
+	// registry is Claude's registry files as last read.
+	registry map[string]registryFile
+	recent   map[sessionKey]External
+	// Codex has no Claude-style process registry. Reuse the same bounded,
+	// incremental native parser that supplies hand-started terminal state.
+	tails providers.ManualTails
+}
+
+type touchedRecord struct {
+	session Session
+	ok      bool
+	loading bool
+	version uint64
+}
+
+type boundTree struct {
+	session providers.ManualSession
+	ok      bool
+}
+
+type liveProc struct {
+	info   procid.Info
+	ok     bool   // false: gone or a zombie when first read
+	engine string // claude | codex when this process is an agent CLI
+	host   string // lazy display label, scoped to this process incarnation
+	// young is until when the process is re-read every round: procYoung
+	// after its start.
+	young time.Time
+}
+
+const (
+	// procRotation spreads the re-reading of unchanged processes: each round
+	// re-reads one in procRotation of them, so a process that exec'd into an
+	// agent CLI long after it started is seen, and one that exited leaves
+	// the table, within procRotation rounds (2 min at the expanded group's
+	// 5 s).
+	procRotation = 24
+	// procYoung is how long a process is re-read every round after it
+	// started: a fork is usually followed by an exec (or a setuid) within it.
+	procYoung = 10 * time.Second
+	// recordRotation spreads the two per-row lookups of a live session, once
+	// every recordRotation rounds (1 min at 5 s), each row on its own turn:
+	// its library entry is looked up again (see touch), and its CLI process
+	// tree re-bound. A re-bind reads every open descriptor of the CLI (Codex
+	// holds about 90) and the rollout's first record; on the dev machine 22
+	// Codex CLIs cost 2.5 ms each. In between the last result stands; a
+	// Codex /new is seen within recordRotation rounds.
+	recordRotation = 12
+)
+
+// NewLive returns a source over ix.
+func NewLive(ix *Index) *Live {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Live{ix: ix, ctx: ctx, cancel: cancel, procs: map[int]liveProc{}, touched: map[string]touchedRecord{}, bound: map[string]boundTree{}, registry: map[string]registryFile{}}
+}
+
+// Close cancels and joins both observations and their native parsers.
+func (l *Live) Close() {
+	l.cancel()
+	l.tails.Close()
+	l.mu.Lock()
+	l.closed = true
+	l.mu.Unlock()
+	l.calls.Wait()
+}
+
+// NewLiveInHomes keeps foreign copies of a session ID from shadowing a
+// configured native home's conversation in an automation observer.
+func NewLiveInHomes(ix *Index) *Live {
+	l := NewLive(ix)
+	l.inHomes = true
+	return l
+}
+
+// SetArgoHCTerminal configures a predicate reporting whether a live herdr-core
+// terminal (identified by HC_TERMINAL_ID, cwd, or shell PID) is already
+// displayed as an Argo workspace terminal and should therefore be excluded
+// from External Sessions rather than duplicated.
+func (l *Live) SetArgoHCTerminal(fn func(hcID, cwd string, shellPID int) bool) {
+	l.mu.Lock()
+	l.argoHC = fn
+	l.mu.Unlock()
+}
+
+// turn reports a key's turn of the record rotation in this round.
+func (l *Live) turn(key string) bool {
+	h := fnv.New32a()
+	h.Write([]byte(key))
+	return int(h.Sum32()%recordRotation) == l.round%recordRotation
+}
+
+// touch finds a live row's library entry. A file the index already holds is
+// taken as last read there (looked up again on the file's turn of the record
+// rotation); only a file it holds nothing to show for is read, with Touch.
+// Reading every live transcript's new bytes each round would cost more than
+// the rest of the round together (68 live CLIs on the dev machine: ~20 ms of
+// parsing), and only titles would change; the index's own scans bring those.
+// In between, the file's mtime still moves Updated. A scan in progress is not
+// waited for: the row keeps its last entry, or has none yet.
+type touchTask struct {
+	engine, id, home, path string
+	cached                 bool
+	version                uint64
+}
+
+// touch reads only the index's published entry while Live.mu is held. A cold
+// read is queued for the caller's lock-free phase, not started here: every
+// proven registry/process row can be published before titles catch up.
+func (l *Live) touch(engine, id, home, path string, used map[string]bool, cold *[]touchTask) (Session, bool, uint64) {
+	used[path] = true
+	t, cached := l.touched[path]
+	if t.loading {
+		return t.session, t.ok, t.version
+	}
+	if !cached || l.turn(path) {
+		s, ok, busy := l.ix.peek(path)
+		if busy {
+			return t.session, t.ok, t.version
+		}
+		if !ok {
+			t.loading = true
+			l.touched[path] = t
+			*cold = append(*cold, touchTask{engine: engine, id: id, home: home, path: path, cached: cached, version: uint64(l.round)})
+			return t.session, t.ok, t.version
+		}
+		t, cached = touchedRecord{session: s, ok: ok, version: uint64(l.round)}, true
+		l.touched[path] = t
+	}
+	if !cached {
+		return Session{}, false, 0
+	}
+	if info, err := os.Stat(path); err == nil && info.ModTime().After(t.session.Updated) {
+		t.session.Updated = info.ModTime()
+	}
+	return t.session, t.ok, t.version
+}
+
+// finishTouch publishes a cold result into the existing cache. A failed first
+// read is retried by the next observation; an earlier good entry is preserved.
+func (l *Live) finishTouch(task touchTask, session Session, ok, success bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !success && !task.cached {
+		delete(l.touched, task.path)
+		return
+	}
+	t := l.touched[task.path]
+	if success {
+		t.session, t.ok, t.version = session, ok, task.version
+		key := sessionKey{task.engine, task.id}
+		if row, found := l.recent[key]; ok && found && row.Home == task.home && row.recordPath == task.path && row.MetadataVersion < task.version {
+			l.ix.enrich(&row, session)
+			row.MetadataVersion = task.version
+			l.recent[key] = row
+		}
+	}
+	t.loading = false
+	l.touched[task.path] = t
+}
+
+// bind is providers.BindManualSession for one CLI process tree, reused while
+// the tree's processes are the same ones, except on the tree's turn of the
+// record rotation. A pid is the same process while it stays in the table: an
+// exit removes it (refresh) before the pid can be allocated again.
+func (l *Live) bind(g agentTree, used map[string]bool) (providers.ManualSession, bool) {
+	var key strings.Builder
+	key.WriteString(g.engine)
+	fg := make([]providers.ForegroundProcess, 0, len(g.members))
+	for _, p := range g.members {
+		fmt.Fprintf(&key, " %d", p.PID)
+		fg = append(fg, providers.ForegroundProcess{PID: p.PID, Name: p.Name, Argv: p.Argv, Start: p.Start})
+	}
+	k := key.String()
+	used[k] = true
+	if b, ok := l.bound[k]; ok && !l.turn(k) {
+		return b.session, b.ok
+	}
+	m, ok := bindSession(g.engine, fg)
+	l.bound[k] = boundTree{session: m, ok: ok}
+	return m, ok
+}
+
+// refresh updates the process table. Listing all of /proc costs about as much
+// as the rest of a round together (2300 pids: 3 ms idle, 12 ms at load 60), so
+// a round lists only the pids allocated since the round before last: Linux
+// allocates pids cyclically, LastPID tells where the allocation is, and
+// PIDsBetween reads just that range of the directory. The round before last,
+// not the last, because a pid is allocated a moment before its process
+// appears in /proc. The first round, a wrap of the pid space, or a /proc whose
+// positions are not uniform per pid fall back to the full listing.
+//
+// Of the known processes, young ones are re-read every round, every other
+// one on its turn of the rotation; hot pids (registered Claude CLIs and the
+// agent processes of the previous round) are in addition checked for still
+// existing every round. A process gone at a re-read or check leaves the
+// table.
+func (l *Live) refresh(now time.Time, hot map[int]bool, c providers.ProcessClassifier) (procTable, bool) {
+	last, lastOK := lastPID()
+	bound := l.cursors[1]
+	full := l.step == 0 || !lastOK || bound == 0 || last < l.cursors[0]
+	var fresh []int
+	if !full {
+		pids, ok := listPIDsIn(bound, last, l.step)
+		if ok {
+			fresh = pids
+		} else {
+			full = true
+		}
+	}
+	if full {
+		listing, ok := listPIDs()
+		if !ok {
+			return procTable{}, false
+		}
+		l.step, fresh = listing.Step, listing.PIDs
+		present := make(map[int]bool, len(fresh))
+		for _, pid := range fresh {
+			present[pid] = true
+		}
+		for pid := range l.procs {
+			if !present[pid] {
+				delete(l.procs, pid)
+			}
+		}
+	}
+	if lastOK {
+		l.cursors = [2]int{last, l.cursors[0]}
+	} else {
+		l.cursors = [2]int{}
+	}
+
+	uid := uint32(os.Getuid())
+	// argv is read for a process that may be an agent CLI (or ptyd), again
+	// only when its name changed (an exec) or on its rotation turn: reading
+	// /proc/<pid>/cmdline takes the target's mm lock, which a busy Node CLI
+	// holds often.
+	read := func(pid int, cur liveProc, turn bool) liveProc {
+		same := false
+		p, ok := readProcess(pid, func(p procid.Info) bool {
+			same = !turn && cur.ok && cur.info.Argv != nil && p.Name == cur.info.Name
+			return !same && (binname.Is(p.Name) || p.Name == "herdr-core" || p.Name == "hc" || c.MayBeAgent(p.Name) || isShell(p.Name))
+		})
+		if same {
+			p.Argv = cur.info.Argv
+		}
+		if cur.info.Start != p.Start || cur.info.Name != p.Name {
+			cur.host = ""
+		}
+		cur.info, cur.ok, cur.engine = p, ok, ""
+		if cur.young.IsZero() {
+			// Another user's process has no start to tell its age by; it is
+			// re-read on its rotation turn only.
+			cur.young = now
+			if started, ok := startedAt(p.Start); ok {
+				cur.young = started.Add(procYoung)
+			}
+		}
+		if ok && p.UID == uid && c.MayBeAgent(p.Name) {
+			if e, _ := c.Engine(providers.ForegroundProcess{PID: p.PID, Name: p.Name, Argv: p.Argv}); e == "claude" || e == "codex" {
+				cur.engine = e
+			}
+		}
+		return cur
+	}
+	added := map[int]bool{}
+	for _, pid := range fresh {
+		if _, known := l.procs[pid]; !known {
+			l.procs[pid] = read(pid, liveProc{}, true)
+			added[pid] = true
+		}
+	}
+	for pid, cur := range l.procs {
+		turn := pid%procRotation == l.round%procRotation
+		if added[pid] || !(hot[pid] || now.Before(cur.young) || turn) {
+			continue
+		}
+		if hot[pid] && !turn && !now.Before(cur.young) {
+			// A known CLI: is it still there? Within a rotation its pid
+			// cannot be reused (allocation is cyclic over pid_max).
+			if !exists(pid) {
+				delete(l.procs, pid)
+			}
+			continue
+		}
+		if cur = read(pid, cur, turn); !cur.ok {
+			delete(l.procs, pid) // exited, or a zombie: not alive either way
+			continue
+		}
+		l.procs[pid] = cur
+	}
+
+	var live []procid.Info
+	engines := map[int]string{}
+	for pid, cur := range l.procs {
+		if cur.ok && cur.info.UID == uid {
+			live = append(live, cur.info)
+			if cur.engine != "" {
+				engines[pid] = cur.engine
+			}
+		}
+	}
+	t := newProcTable(live)
+	t.engines = engines
+	return t, true
+}
+
+// claudeRegistration is one <home>/sessions/<pid>.json written by Claude Code
+// (2.1.289). Pointers tell a missing field from an empty one. The file is not
+// a public interface, so every field this code relies on is checked.
+type claudeRegistration struct {
+	PID             *int    `json:"pid"`
+	SessionID       *string `json:"sessionId"`
+	CWD             *string `json:"cwd"`
+	Kind            *string `json:"kind"`
+	ProcStart       *string `json:"procStart"`
+	Status          *string `json:"status"`
+	WaitingFor      string  `json:"waitingFor"`
+	Entrypoint      string  `json:"entrypoint"`
+	StartedAt       float64 `json:"startedAt"`
+	UpdatedAt       float64 `json:"updatedAt"`
+	StatusUpdatedAt float64 `json:"statusUpdatedAt"`
+}
+
+// Claude Code's own accepted values (its registry reader drops others).
+var (
+	claudeKinds    = map[string]bool{"interactive": true, "bg": true, "daemon": true, "daemon-worker": true}
+	claudeStatuses = map[string]bool{"busy": true, "shell": true, "idle": true, "waiting": true}
+)
+
+type liveClaude struct {
+	reg  claudeRegistration
+	home string
+}
+
+// registryFile is one registry file as last read, by size and mtime.
+type registryFile struct {
+	size int64
+	mod  time.Time
+	reg  claudeRegistration
+	ok   bool
+}
+
+// readClaudeRegistry reads one home's registry. Entries are returned whether
+// or not their process is alive; bad lists the pids of unrecognized files. A
+// file whose size and mtime are those cache holds is not read again (Claude
+// rewrites its file on every status change), except on the file's turn of
+// the record rotation: two rewrites of the same size within one mtime tick
+// would otherwise hide the second. cache may be nil.
+func readClaudeRegistry(home string, cache map[string]registryFile, used map[string]bool, turn func(string) bool) (entries []liveClaude, bad []int) {
+	dir := filepath.Join(home, "sessions")
+	names, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, nil
+	}
+	for _, e := range names {
+		name := e.Name()
+		stem, ok := strings.CutSuffix(name, ".json")
+		if !ok || e.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(stem)
+		if err != nil || strconv.Itoa(pid) != stem {
+			continue // Claude Code itself only reads canonical <pid>.json
+		}
+		path := filepath.Join(dir, name)
+		info, err := e.Info()
+		if err != nil {
+			continue // removed between list and stat: the process exited
+		}
+		f, cached := cache[path]
+		if !cached || f.size != info.Size() || !f.mod.Equal(info.ModTime()) || turn(path) {
+			r, ok, err := readClaudeRegistration(path, pid)
+			if err != nil {
+				continue
+			}
+			f = registryFile{size: info.Size(), mod: info.ModTime(), reg: r, ok: ok}
+			if cache != nil {
+				cache[path] = f
+			}
+		}
+		if used != nil {
+			used[path] = true
+		}
+		if !f.ok {
+			bad = append(bad, pid)
+			continue
+		}
+		entries = append(entries, liveClaude{reg: f.reg, home: home})
+	}
+	return entries, bad
+}
+
+// Both the incremental observer and final delivery read the same native
+// registry schema. Final delivery deliberately bypasses the observer cache.
+func readClaudeRegistration(path string, pid int) (r claudeRegistration, ok bool, err error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return r, false, err
+	}
+	ok = json.Unmarshal(b, &r) == nil && validRegistration(r, pid)
+	return r, ok, nil
+}
+
+// CurrentStatus reads only the bound process's own native registry record.
+// An absent registry allows older FD-bound CLIs; a present but unprovable record
+// refuses delivery rather than treating it as an idle conversation.
+func CurrentStatus(s Session, pid int, start string) (string, time.Time, error) {
+	if s.Engine != "claude" {
+		return "", time.Time{}, nil
+	}
+	home := providers.ClaudeProcessHome(providers.ForegroundProcess{PID: pid, Start: start}, s.CWD)
+	if home == "" {
+		return "", time.Time{}, errors.New("无法核实原生会话登记来源")
+	}
+	r, ok, err := readClaudeRegistration(filepath.Join(home, "sessions", strconv.Itoa(pid)+".json"), pid)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", time.Time{}, nil
+	}
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if !ok || *r.ProcStart != start || *r.SessionID != s.ID || !paths.SameDir(*r.CWD, s.CWD) || procid.Start(pid) != start {
+		return "", time.Time{}, errors.New("原生会话登记已变化，无法确认当前状态")
+	}
+	status := ""
+	if r.Status != nil {
+		status = *r.Status
+	}
+	return status, millis(r.StatusUpdatedAt), nil
+}
+
+func validRegistration(r claudeRegistration, pid int) bool {
+	if r.PID == nil || *r.PID != pid || r.SessionID == nil || !safeID(*r.SessionID) ||
+		r.CWD == nil || !filepath.IsAbs(*r.CWD) || r.Kind == nil || !claudeKinds[*r.Kind] ||
+		r.ProcStart == nil || *r.ProcStart == "" {
+		return false
+	}
+	return r.Status == nil || claudeStatuses[*r.Status]
+}
+
+func millis(v float64) time.Time {
+	if v <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(int64(v))
+}
+
+type sessionKey struct{ engine, id string }
+
+// External observes the conversations outside Argo. owned lists the native
+// sessions Argo itself owns (providers.ArgoSessions): an active owner hides a
+// live row, any owner hides an ended one. Ended rows come from the index as
+// it was last scanned; this call never lists a record directory. A CLI that
+// loomd started (startedByArgo) is not external, nor one in the foreground of
+// an Argo terminal: the sidebar already shows it as that terminal's agent.
+func cloneExternalReport(rep ExternalReport) ExternalReport {
+	out := rep
+	out.Sessions = append([]External(nil), rep.Sessions...)
+	if rep.Unbound != nil {
+		out.Unbound = make(map[string]int, len(rep.Unbound))
+		for engine, count := range rep.Unbound {
+			out.Unbound[engine] = count
+		}
+	}
+	return out
+}
+
+// EnrichFrom merges only newer metadata for the same proven process/session.
+// State and episode identity always belong to the receiving observation.
+func (rep ExternalReport) EnrichFrom(older ExternalReport) ExternalReport {
+	rep = cloneExternalReport(rep)
+	for i := range rep.Sessions {
+		e := &rep.Sessions[i]
+		for _, s := range older.Sessions {
+			if s.MetadataVersion <= e.MetadataVersion || s.Engine != e.Engine || s.ID != e.ID || s.PID != e.PID || s.ProcessStart != e.ProcessStart || s.Home != e.Home || s.recordPath != e.recordPath {
+				continue
+			}
+			e.Title, e.Transcript = s.Title, s.Transcript
+			if e.CWD == "" {
+				e.CWD = s.CWD
+			}
+			if !s.Created.IsZero() && (e.Created.IsZero() || s.Created.Before(e.Created)) {
+				e.Created = s.Created
+			}
+			if s.Updated.After(e.Updated) {
+				e.Updated = s.Updated
+			}
+			e.MetadataVersion = s.MetadataVersion
+		}
+	}
+	return rep
+}
+
+// External observes the conversations outside Argo. owned lists the native
+// sessions Argo itself owns (providers.ArgoSessions): an active owner hides a
+// live row, any owner hides an ended one. Ended rows come from the index as
+// it was last scanned; this call never lists a record directory. A CLI that
+// loomd started (startedByArgo) is not external, nor one in the foreground of
+// an Argo terminal: the sidebar already shows it as that terminal's agent.
+//
+// The optional publish callback runs after all registry/process-proven rows
+// are built, before any cold Touch. Cold enrichment then runs sequentially
+// without Live.mu, so other observations can still return their known rows.
+func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now time.Time, publish ...func(ExternalReport)) (ExternalReport, error) {
+	parentCtx := ctx
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(l.ctx, cancel)
+	defer func() { stop(); cancel() }()
+	l.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		l.mu.Unlock()
+		return ExternalReport{}, err
+	}
+	if l.closed || l.ctx.Err() != nil {
+		l.mu.Unlock()
+		return ExternalReport{}, context.Canceled
+	}
+	l.calls.Add(1)
+	defer l.calls.Done()
+	l.round++
+	ix := l.ix
+	argoHC := l.argoHC
+	rep := ExternalReport{Observation: uint64(l.round), Sessions: []External{}}
+	ix.mu.Lock()
+	claudeHomes, codexHomes := ix.homes()
+	ix.mu.Unlock()
+	type registry struct {
+		home    string
+		entries []liveClaude
+		bad     []int
+	}
+	var registries []registry
+	hot := map[int]bool{}
+	registryNow := map[string]bool{}
+	touchedNow, boundNow := map[string]bool{}, map[string]bool{}
+	locked := true
+	unlock := func() {
+		if !locked {
+			return
+		}
+		for k := range l.registry {
+			if !registryNow[k] {
+				delete(l.registry, k)
+			}
+		}
+		for k := range l.touched {
+			if !touchedNow[k] && !l.touched[k].loading {
+				delete(l.touched, k)
+			}
+		}
+		for k := range l.bound {
+			if !boundNow[k] {
+				delete(l.bound, k)
+			}
+		}
+		l.mu.Unlock()
+		locked = false
+	}
+	defer unlock()
+	for _, home := range claudeHomes {
+		entries, bad := readClaudeRegistry(home, l.registry, registryNow, l.turn)
+		registries = append(registries, registry{home, entries, bad})
+		for _, c := range entries {
+			hot[*c.reg.PID] = true
+		}
+		for _, pid := range bad {
+			hot[pid] = true
+		}
+	}
+	for pid := range l.agents {
+		hot[pid] = true
+	}
+	classify := providers.NewProcessClassifier()
+	table, ok := l.refresh(now, hot, classify)
+	if !ok {
+		return rep, fmt.Errorf("无法读取进程列表，请稍后重试")
+	}
+	rep.Supported = true
+	active, known := map[sessionKey]bool{}, map[sessionKey]bool{}
+	for _, o := range owned {
+		k := sessionKey{o.Engine, o.ID}
+		known[k] = true
+		if o.Active {
+			active[k] = true
+		}
+	}
+
+	var cold []touchTask
+	seen := map[sessionKey]bool{}
+	add := func(e External) {
+		if l.inHomes && e.Live {
+			homes := claudeHomes
+			if e.Engine == "codex" {
+				homes = codexHomes
+			}
+			if !slices.Contains(homes, e.Home) {
+				return
+			}
+		}
+		k := sessionKey{e.Engine, e.ID}
+		if seen[k] || active[k] {
+			return
+		}
+		seen[k] = true
+		if e.Live {
+			p := table.byPID[e.PID]
+			e.ProcessStart = p.Start
+			cur := l.procs[e.PID]
+			if cur.host == "" {
+				cur.host = table.hostOf(ctx, p, e.Engine, e.Entrypoint)
+				l.procs[e.PID] = cur
+			}
+			e.Host = cur.host
+		}
+		rep.Sessions = append(rep.Sessions, e)
+	}
+
+	// 1. Claude's registry: the CLI's own record of its live sessions.
+	registered := map[int]bool{}
+	for _, reg := range registries {
+		home, entries, bad := reg.home, reg.entries, reg.bad
+		rep.Unrecognized += len(bad)
+		for _, pid := range bad {
+			// Counted once, as unrecognized, not again as an unbound process.
+			if _, alive := table.byPID[pid]; alive {
+				registered[pid] = true
+			}
+		}
+		for _, c := range entries {
+			r := c.reg
+			p, alive := table.byPID[*r.PID]
+			if !alive || p.Start != *r.ProcStart {
+				continue // exited, or the pid now belongs to another process
+			}
+			registered[p.PID] = true
+			if *r.Kind != "interactive" || table.inArgoTerminal(p, func() string { return *r.CWD }, argoHC) || table.startedByArgo(p) {
+				continue // --bg jobs are Argo's background group
+			}
+			e := External{
+				Engine: "claude", CLI: table.cliOf(p, "claude", classify), ID: *r.SessionID, CWD: *r.CWD, Live: true, Evidence: "claude-registry",
+				PID: p.PID, ProcessStart: p.Start, WaitingFor: r.WaitingFor, StatusAt: millis(r.StatusUpdatedAt),
+				Entrypoint: r.Entrypoint, Created: millis(r.StartedAt), Updated: millis(r.UpdatedAt), Home: home,
+			}
+			if r.Status != nil {
+				e.Status = *r.Status
+			}
+			if e.Status != "waiting" {
+				e.WaitingFor = ""
+			}
+			// Claude writes the transcript under the launch cwd's project
+			// directory; a session that has not written yet has none.
+			path := filepath.Join(home, "projects", providers.ClaudeProjectPath(e.CWD), e.ID+".jsonl")
+			e.recordPath = path
+			if s, ok, version := l.touch("claude", e.ID, home, path, touchedNow, &cold); ok && s.ID == e.ID {
+				ix.enrich(&e, s)
+				e.MetadataVersion = version
+			}
+			add(e)
+		}
+	}
+
+	// 2. Every other agent CLI process tree, bound only by its own evidence.
+	spelled := map[string]string{} // indexedPath's resolved homes, this round
+	trees := table.agentTrees()
+	l.agents = map[int]bool{}
+	for _, group := range trees {
+		for _, p := range group.members {
+			l.agents[p.PID] = true
+		}
+	}
+	var codexStates []struct {
+		row     int
+		session providers.ManualSession
+	}
+	for _, group := range trees {
+		if group.registered(registered) || table.inArgoTerminal(group.top, func() string { return procid.Cwd(group.top.PID) }, argoHC) || table.startedByArgo(group.top) {
+			continue
+		}
+		m, ok := l.bind(group, boundNow)
+		if !ok || !safeID(m.ID) {
+			if !group.interactive() {
+				continue
+			}
+			if rep.Unbound == nil {
+				rep.Unbound = map[string]int{}
+			}
+			rep.Unbound[group.engine]++
+			continue
+		}
+		e := External{Engine: m.Engine, CLI: table.cliOf(group.top, m.Engine, classify), ID: m.ID, CWD: m.CWD, Live: true, Evidence: m.Binding, PID: group.top.PID, ProcessStart: group.top.Start}
+		if home := recordHome(m.Engine, m.Transcript); home != "" {
+			homes := claudeHomes
+			if m.Engine == "codex" {
+				homes = codexHomes
+			}
+			home, path := indexedPath(homes, home, m.Transcript, spelled)
+			e.Home, e.Transcript, e.recordPath = home, path, path
+			if s, ok, version := l.touch(m.Engine, m.ID, home, path, touchedNow, &cold); ok && s.ID == m.ID {
+				ix.enrich(&e, s)
+				e.MetadataVersion = version
+			}
+		} else {
+			e.Transcript = m.Transcript
+		}
+		row := len(rep.Sessions)
+		add(e)
+		if m.Engine == "codex" && len(rep.Sessions) > row {
+			codexStates = append(codexStates, struct {
+				row     int
+				session providers.ManualSession
+			}{row, m})
+		}
+	}
+	// Project ready native state before publication. Cold native parsers have
+	// their own bounded owner and do not block the first observation.
+	for _, state := range codexStates {
+		if snap, ready := l.tails.SnapshotContext(parentCtx, state.session); ready && len(snap.Agents) == 1 {
+			e, a := &rep.Sessions[state.row], snap.Agents[0]
+			e.StatusAt = a.StatusAt
+			switch {
+			case a.Ask != nil:
+				e.Status, e.WaitingFor, e.StatusAt = "waiting", a.Ask.Text, a.Ask.At
+			case a.Status == model.Active:
+				e.Status = "busy"
+			case a.Status == model.Done || a.Status.Ended():
+				e.Status = "idle"
+			}
+		}
+	}
+
+	// 3. Recently ended, from the index's published state; the last round's
+	// while a scan holds it.
+	if recent, busy := ix.recent(now.Add(-RecentlyEnded)); !busy {
+		l.ended = recent
+	}
+	for _, s := range l.ended {
+		if now.Sub(s.Updated) > RecentlyEnded {
+			continue
+		}
+		k := sessionKey{s.Engine, s.ID}
+		if seen[k] || known[k] {
+			continue
+		}
+		add(External{
+			Engine: s.Engine, CLI: s.Engine, ID: s.ID, Title: s.Title, CWD: s.CWD, Evidence: "transcript",
+			Created: s.Created, Updated: s.Updated, Home: s.Home, Transcript: s.Transcript,
+		})
+	}
+	// Remember only sessions with process evidence. An index row alone is
+	// not proof that an exit happened during this observer's lifetime.
+	if l.recent == nil {
+		l.recent = map[sessionKey]External{}
+	}
+	liveNow := map[sessionKey]bool{}
+	for _, row := range rep.Sessions {
+		if row.Live {
+			key := sessionKey{row.Engine, row.ID}
+			liveNow[key] = true
+			l.recent[key] = row
+		}
+	}
+	for key, old := range l.recent {
+		if known[key] {
+			delete(l.recent, key)
+			continue
+		} // resumed/adopted by Argo
+		if liveNow[key] {
+			continue
+		}
+		if old.EndedAt.IsZero() {
+			if current, alive := table.byPID[old.PID]; alive && current.Start == old.ProcessStart {
+				// /clear or rebinding in a still-running CLI is not a process exit.
+				delete(l.recent, key)
+				continue
+			}
+			old.EndedAt = now
+			old.Live = false
+			old.PID = 0
+			l.recent[key] = old
+		}
+		if now.Sub(old.EndedAt) > RecentlyEnded {
+			delete(l.recent, key)
+			continue
+		}
+		// Keep the actual CLI/home/record identity, even if the library's last
+		// scan did not include this file or it was idle longer than 30 minutes.
+		if i := slices.IndexFunc(rep.Sessions, func(r External) bool { return r.Engine == key.engine && r.ID == key.id }); i >= 0 {
+			rep.Sessions[i] = old
+		} else {
+			rep.Sessions = append(rep.Sessions, old)
+		}
+	}
+	sortSessions := func() {
+		sort.SliceStable(rep.Sessions, func(i, j int) bool {
+			a, b := rep.Sessions[i], rep.Sessions[j]
+			if a.Live != b.Live {
+				return a.Live
+			}
+			if !a.Updated.Equal(b.Updated) {
+				return a.Updated.After(b.Updated)
+			}
+			if a.Engine != b.Engine {
+				return a.Engine < b.Engine
+			}
+			return a.ID < b.ID
+		})
+	}
+	sortSessions()
+	unlock()
+	if len(publish) > 0 && publish[0] != nil {
+		publish[0](cloneExternalReport(rep))
+	}
+	for i, task := range cold {
+		s, ok, err := ix.Touch(ctx, task.engine, task.home, task.path)
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err == nil {
+			err = l.ctx.Err()
+		}
+		if err != nil {
+			for _, pending := range cold[i:] {
+				l.finishTouch(pending, Session{}, false, false)
+			}
+			return rep, err
+		}
+		l.finishTouch(task, s, ok, true)
+		if ok && s.ID == task.id {
+			for row := range rep.Sessions {
+				if e := &rep.Sessions[row]; e.Engine == task.engine && e.ID == task.id {
+					ix.enrich(e, s)
+					e.MetadataVersion = task.version
+				}
+			}
+		}
+	}
+	sortSessions()
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
+	if err := l.ctx.Err(); err != nil {
+		return rep, err
+	}
+	return rep, nil
+}
+
+// enrich fills a live row from its index entry: the library's title and the
+// record times.
+func (ix *Index) enrich(e *External, s Session) {
+	e.Title, e.Transcript = s.Title, s.Transcript
+	if e.CWD == "" {
+		e.CWD = s.CWD
+	}
+	if !s.Created.IsZero() && (e.Created.IsZero() || s.Created.Before(e.Created)) {
+		e.Created = s.Created
+	}
+	if s.Updated.After(e.Updated) {
+		e.Updated = s.Updated
+	}
+}
+
+// recordHome is the native home a record file belongs to: <home>/projects/
+// <dir>/<id>.jsonl for Claude, <home>/sessions/…/<file>.jsonl for Codex.
+func recordHome(engine, path string) string {
+	if path == "" {
+		return ""
+	}
+	switch engine {
+	case "claude":
+		home := filepath.Dir(filepath.Dir(filepath.Dir(path)))
+		if recordOf(engine, home, path) {
+			return home
+		}
+	case "codex":
+		for dir := filepath.Dir(path); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+			if filepath.Base(dir) == "sessions" {
+				if home := filepath.Dir(dir); recordOf(engine, home, path) {
+					return home
+				}
+				return ""
+			}
+		}
+	}
+	return ""
+}
+
+// indexedPath spells a record path the way the index does. An open
+// descriptor names the resolved file (/real/home/u/.codex/...), while the
+// index lists its homes as configured (/home/u/.codex, a symlink); without
+// this the same transcript would be read again, from its first byte, under a
+// second key. A home of none of the index's homes is kept as it is.
+// resolved memoizes EvalSymlinks per home for one round.
+func indexedPath(homes []string, home, path string, resolved map[string]string) (string, string) {
+	realOf := func(dir string) string {
+		r, ok := resolved[dir]
+		if !ok {
+			r, _ = filepath.EvalSymlinks(dir) // "" when it cannot be resolved
+			resolved[dir] = r
+		}
+		return r
+	}
+	real := realOf(home)
+	rel, err := filepath.Rel(home, path)
+	if real == "" || err != nil {
+		return home, path
+	}
+	for _, h := range homes {
+		if h == home {
+			return home, path
+		}
+		if realOf(h) == real {
+			return h, filepath.Join(h, rel)
+		}
+	}
+	return home, path
+}
+
+type procTable struct {
+	byPID    map[int]procid.Info
+	children map[int][]int
+	engines  map[int]string // pid → claude | codex, for agent CLI processes
+}
+
+func newProcTable(procs []procid.Info) procTable {
+	t := procTable{byPID: make(map[int]procid.Info, len(procs)), children: map[int][]int{}}
+	for _, p := range procs {
+		t.byPID[p.PID] = p
+	}
+	for _, p := range procs {
+		if _, ok := t.byPID[p.PPID]; ok && p.PPID != p.PID {
+			t.children[p.PPID] = append(t.children[p.PPID], p.PID)
+		}
+	}
+	return t
+}
+
+// isPtyd recognises Argo's terminal daemon (`loomd ptyd`, internal/ptyd).
+func isPtyd(p procid.Info) bool {
+	return binname.Is(p.Name) && len(p.Argv) == 2 && p.Argv[1] == "ptyd"
+}
+
+func isHerdrHolder(p procid.Info) bool {
+	return p.Name == "herdr-core" || p.Name == "hc"
+}
+
+// inArgoTerminal reports a process in the foreground job of a terminal shown
+// in an Argo workspace: either a ptyd child, an Argo-created terminal running
+// on herdr-core (LOOM_TERMINAL_ID), or an unowned herdr-core terminal
+// (HC_TERMINAL_ID) matched to an Argo workspace via argoHC. A background job
+// of the same terminal, or a herdr-core session outside Argo workspaces, stays
+// external.
+func (t procTable) inArgoTerminal(p procid.Info, cwdOf func() string, argoHC func(hcID, cwd string, shellPID int) bool) bool {
+	if p.TPGID <= 0 || p.PGID != p.TPGID {
+		return false
+	}
+	shellPID := 0
+	if p.PID == p.Session {
+		shellPID = p.PID
+	}
+	cur := p
+	for depth := 0; depth < 64; depth++ {
+		parent, ok := t.byPID[cur.PPID]
+		if !ok || parent.PID == cur.PID {
+			break
+		}
+		if isPtyd(parent) {
+			return cur.Session == p.Session
+		}
+		if isHerdrHolder(parent) {
+			if cur.Session != 0 && p.Session != 0 && cur.Session != p.Session {
+				return false
+			}
+			shellPID = cur.PID
+			break
+		}
+		if cur.PID == p.Session && shellPID == 0 {
+			shellPID = cur.PID
+		}
+		pname := strings.ToLower(parent.Name)
+		if strings.HasPrefix(pname, "tmux") || pname == "screen" || strings.HasPrefix(pname, "screen-") {
+			return false
+		}
+		cur = parent
+	}
+	env, ok := processEnv(p.PID, p.Start, "LOOM_TERMINAL_ID", "HC_TERMINAL_ID", "TMUX", "STY")
+	if !ok || env["TMUX"] != "" || env["STY"] != "" {
+		return false
+	}
+	if env["LOOM_TERMINAL_ID"] != "" {
+		return true
+	}
+	if hcID := env["HC_TERMINAL_ID"]; hcID != "" && argoHC != nil {
+		cwd := ""
+		if cwdOf != nil {
+			cwd = cwdOf()
+		}
+		return argoHC(hcID, cwd, shellPID)
+	}
+	return false
+}
+
+// cliOf names the CLI p runs as (FT113-01), from argv only: the wrapper that
+// started it when its parent is a known CLI of the same engine (wrapper
+// scripts run claude without exec, so the script stays its parent); else a
+// known CLI named in its --settings path (a wrapper that exec'd claude with
+// a settings file of its own, e.g. /run/user/1001/mycli/settings.X.json);
+// else p's own CLI name; else the engine.
+func (t procTable) cliOf(p procid.Info, engine string, c providers.ProcessClassifier) string {
+	if parent, ok := t.byPID[p.PPID]; ok {
+		if e, name := c.Engine(providers.ForegroundProcess{PID: parent.PID, Name: parent.Name, Argv: parent.Argv}); e == engine && name != "" {
+			return name
+		}
+	}
+	if name := settingsCLI(p.Argv, engine, c); name != "" {
+		return name
+	}
+	if e, name := c.Engine(providers.ForegroundProcess{PID: p.PID, Name: p.Name, Argv: p.Argv}); e == engine && name != "" {
+		return name
+	}
+	return engine
+}
+
+// settingsCLI is the known CLI of engine that a --settings path names: a
+// word of the file name or of its directory's name, the file first. Words
+// split at punctuation; a hyphenated command (my-cli) matches whole.
+func settingsCLI(argv []string, engine string, c providers.ProcessClassifier) string {
+	path := ""
+	for i, a := range argv {
+		if a == "--settings" && i+1 < len(argv) {
+			path = argv[i+1]
+		} else if v, ok := strings.CutPrefix(a, "--settings="); ok {
+			path = v
+		}
+	}
+	if path == "" {
+		return ""
+	}
+	for _, name := range []string{filepath.Base(path), filepath.Base(filepath.Dir(path))} {
+		words := strings.FieldsFunc(name, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_')
+		})
+		for _, w := range words {
+			for _, part := range append([]string{w}, strings.FieldsFunc(w, func(r rune) bool { return r == '-' || r == '_' })...) {
+				if c.Known(part, engine) {
+					return part
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// startedByArgo reports a CLI that loomd itself started: its nearest ancestor
+// that is a loomd process or an agent CLI is a loomd other than ptyd (an
+// Argo run's wrapper, a task runner, serve's own `claude agents --json`).
+// A CLI started by another agent CLI, or by a shell in an Argo terminal, is
+// not; for the terminal, inArgoTerminal decides.
+func (t procTable) startedByArgo(p procid.Info) bool {
+	cur := p
+	for depth := 0; depth < 64; depth++ {
+		parent, ok := t.byPID[cur.PPID]
+		if !ok || parent.PID == cur.PID {
+			return false
+		}
+		if t.engines[parent.PID] != "" {
+			return false
+		}
+		if binname.Is(parent.Name) {
+			return !isPtyd(parent)
+		}
+		cur = parent
+	}
+	return false
+}
+
+// agentTree is one CLI: the topmost process of an engine and every process of
+// the same engine below it (a node/shell wrapper and the CLI it runs).
+type agentTree struct {
+	engine  string
+	top     procid.Info
+	members []procid.Info
+}
+
+func (g agentTree) registered(pids map[int]bool) bool {
+	for _, p := range g.members {
+		if pids[p.PID] {
+			return true
+		}
+	}
+	return false
+}
+
+func (t procTable) agentTrees() []agentTree {
+	engineOf := t.engines
+	var out []agentTree
+	for pid, engine := range engineOf {
+		if t.underSameEngine(pid, engine, engineOf) {
+			continue
+		}
+		g := agentTree{engine: engine, top: t.byPID[pid]}
+		queue := []int{pid}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if engineOf[cur] == engine {
+				g.members = append(g.members, t.byPID[cur])
+			}
+			queue = append(queue, t.children[cur]...)
+		}
+		sort.Slice(g.members, func(i, j int) bool { return g.members[i].PID < g.members[j].PID })
+		out = append(out, g)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].top.PID < out[j].top.PID })
+	return out
+}
+
+func (t procTable) underSameEngine(pid int, engine string, engineOf map[int]string) bool {
+	cur := t.byPID[pid]
+	for depth := 0; depth < 64; depth++ {
+		parent, ok := t.byPID[cur.PPID]
+		if !ok || parent.PID == cur.PID {
+			return false
+		}
+		if engineOf[parent.PID] == engine {
+			return true
+		}
+		cur = parent
+	}
+	return false
+}
+
+// Owner is a live CLI process that runs a native session.
+type Owner struct {
+	PID   int
+	Start string // process incarnation read with the session binding
+	// Evidence is how the process was tied to the session, as External's.
+	Evidence string
+	// Where it runs (providers.Owner*), and for an Argo terminal the
+	// terminal's shell (ptyd.Info.PID), so a caller can jump there.
+	Where string
+	Shell int
+}
+
+// SessionOwner finds a live CLI process that runs engine's session id right
+// now, from the same evidence External uses (Claude's registry with its
+// start identity, a process tree bound by BindManualSession) but without
+// External's exclusions: whichever program holds the session, a second CLI
+// must not write to the same transcript. It reads /proc afresh, no cache.
+// Where processes cannot be listed it reports no owner. Processes skip names
+// (nil: none) are passed over. Each CLI process is judged on its own
+// evidence and reported by its own pid: CLIs nested under another CLI of the
+// same engine are one agent tree (two Argo terminals whose ptyd runs inside
+// a Claude Code session), and passing over one of them must not pass over
+// the other, nor report the tree's top (BG199-01).
+func (ix *Index) SessionOwner(engine, id string, skip func(pid int) bool) (Owner, bool) {
+	if skip == nil {
+		skip = func(int) bool { return false }
+	}
+	c := providers.NewProcessClassifier()
+	live := NewLive(ix)
+	defer live.Close()
+	table, ok := live.refresh(time.Now(), nil, c)
+	if !ok || id == "" {
+		return Owner{}, false
+	}
+	if engine == "claude" {
+		ix.mu.Lock()
+		homes, _ := ix.homes()
+		ix.mu.Unlock()
+		for _, home := range homes {
+			entries, _ := readClaudeRegistry(home, nil, nil, func(string) bool { return true })
+			for _, e := range entries {
+				r := e.reg
+				if *r.SessionID != id {
+					continue
+				}
+				if p, alive := table.byPID[*r.PID]; alive && p.Start == *r.ProcStart && !skip(p.PID) {
+					return table.owner(p, "claude-registry"), true
+				}
+			}
+		}
+	}
+	for _, g := range table.agentTrees() {
+		if g.engine != engine {
+			continue
+		}
+		for _, p := range g.members {
+			if skip(p.PID) {
+				continue
+			}
+			fg := []providers.ForegroundProcess{{PID: p.PID, Name: p.Name, Argv: p.Argv, Start: p.Start}}
+			if m, ok := bindSession(engine, fg); ok && m.ID == id {
+				return table.owner(p, m.Binding), true
+			}
+		}
+	}
+	return Owner{}, false
+}
+
+func init() { providers.RegisterExternalSessionOwner(externalOwner) }
+
+// externalOwner is SessionOwner over the homes the session library reads (the
+// CLIs' defaults, profile native_home directories) plus the session's own.
+func externalOwner(engine, home, id string, skip func(pid int) bool) (providers.ExternalSessionError, bool) {
+	ix := New(Options{})
+	if profiles, err := providers.SnapshotProfiles(); err == nil {
+		for _, p := range profiles {
+			if p.NativeHome != "" {
+				ix.AddHome(p.Engine, p.NativeHome)
+			}
+		}
+	}
+	ix.AddHome(engine, home)
+	o, ok := ix.SessionOwner(engine, id, skip)
+	return providers.ExternalSessionError{PID: o.PID, Where: o.Where, Shell: o.Shell, Evidence: o.Evidence}, ok
+}
+
+// owner says where p runs, nearest evidence first: an Argo terminal (any
+// process below one of ptyd's shells, a run wrapper's CLI included), a CLI
+// loomd started outside a terminal (startedByArgo), an orphan
+// adopted by init or the user's systemd (its terminal or wrapper died:
+// nobody can exit it there).
+func (t procTable) owner(p procid.Info, evidence string) Owner {
+	o := Owner{PID: p.PID, Start: p.Start, Evidence: evidence}
+	switch shell, inTerminal := t.argoShell(p); {
+	case inTerminal:
+		o.Where, o.Shell = providers.OwnerArgoTerminal, shell
+	case t.startedByArgo(p):
+		o.Where = providers.OwnerArgo
+	case t.adopted(p):
+		o.Where = providers.OwnerOrphan
+	default:
+		o.Where = providers.OwnerExternal
+	}
+	return o
+}
+
+// adopted reports a process whose parent is init or the user's systemd, the
+// subreaper that adopts a process whose parent died.
+func (t procTable) adopted(p procid.Info) bool {
+	if p.PPID == 1 {
+		return true
+	}
+	parent, ok := t.byPID[p.PPID]
+	return ok && parent.Name == "systemd"
+}
+
+// argoShell is the shell of the Argo terminal p runs in: its ancestor that
+// is a child of ptyd or an Argo-owned herdr-core holder.
+func (t procTable) argoShell(p procid.Info) (int, bool) {
+	cur := p
+	for depth := 0; depth < 64; depth++ {
+		parent, ok := t.byPID[cur.PPID]
+		if !ok || parent.PID == cur.PID {
+			break
+		}
+		if isPtyd(parent) {
+			return cur.PID, true
+		}
+		if isHerdrHolder(parent) {
+			if env, ok := processEnv(p.PID, p.Start, "LOOM_TERMINAL_ID", "TMUX", "STY"); ok && env["LOOM_TERMINAL_ID"] != "" && env["TMUX"] == "" && env["STY"] == "" {
+				return cur.PID, true
+			}
+			return 0, false
+		}
+		cur = parent
+	}
+	return 0, false
+}

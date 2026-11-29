@@ -1,0 +1,265 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import * as model from '../../js/sidebar-model.js';
+import * as states from '../../js/agentstate.js';
+import * as times from '../../js/time-text.js';
+import * as insight from '../../js/agent-insight-model.js';
+import { HostScopedMap } from '../../js/host-client.js';
+import { workspaceLineage, visibleLineage } from '../../js/workspace-lineage-model.js';
+import { orderedProjects, pinnedItems } from '../../js/project-layout-model.js';
+import { leadBadge, workerCounts } from '../../js/lead-badge-model.js';
+import { cliIcon } from '../../js/clis.js';
+import { CLI_BRAND_PATHS } from '../../js/cli-brand-icons.js';
+import { statusShape } from '../../js/status-words.js';
+import { startClock } from '../../js/name-tags.js';
+import { cacheSoonText } from '../../js/usage.js';
+import { riskyTip } from '../../js/effects-model.js';
+import { terminalContinueText } from '../../js/terminal-continue-model.js';
+import { earlyEnd, endReason } from '../../js/end-reason-model.js';
+import { askText, unmanagedAgents } from '../../js/manual-agents.js';
+import { captureFocusTarget, findFocusTarget } from '../../js/focus.js';
+import { sparseRoots, sparseLabel, sparseTitle } from '../../js/sparse-model.js';
+import { hasDetails, detailsText } from '../../js/workspace-notes-model.js';
+import { createDOM } from './support/overlay-dom.mjs';
+
+const read = name => fs.readFileSync(new URL(`../../js/${name}`, import.meta.url), 'utf8');
+const script = source => source.replace(/^import [^;]*;\n/gm, '').replace(/^export \{[^\n]*\n/gm, '').replace(/^export /gm, '');
+const terminalSource = read('terminals.js');
+const statusSource = terminalSource.slice(terminalSource.indexOf('const STATUS_CLASS = {'), terminalSource.indexOf('export { statusText }'));
+const noop = () => null;
+
+// The existing DOM fixture and complete production util/sidebar scripts run in
+// one isolated page. Only platform APIs and unrelated views are substituted.
+function page({ workspaces = 4, sessions = 6 } = {}) {
+  const dom = createDOM(), counts = {}, timers = new Map(), calls = [], removed = [];
+  let nextTimer = 0, created = 0;
+  // patchChildren needs DOM equality, attributes and sibling insertion; the
+  // overlay fixture's original consumers only needed append/remove/focus.
+  Object.defineProperty(dom.Node.prototype, 'attributes', { get() {
+    const attrs = new Map(this.attrs);
+    for (const [key, value] of Object.entries(this.dataset)) attrs.set('data-' + key.replace(/[A-Z]/g, c => '-' + c.toLowerCase()), value);
+    return [...attrs].map(([name, value]) => ({ name, value }));
+  } });
+  dom.Node.prototype.hasAttribute = function(name) { return this.getAttribute(name) !== null; };
+  dom.Node.prototype.isEqualNode = function(other) {
+    return this.nodeType === other.nodeType && this.tagName === other.tagName && this._text === other._text
+      && this.innerHTML === other.innerHTML && this.attributes.length === other.attributes.length
+      && this.attributes.every(({ name, value }) => other.getAttribute(name) === value)
+      && this.childNodes.length === other.childNodes.length && this.childNodes.every((n, i) => n.isEqualNode(other.childNodes[i]));
+  };
+  dom.Node.prototype.insertBefore = function(node, cursor) {
+    if (node === cursor) return node;
+    node.remove();
+    const at = cursor ? this.childNodes.indexOf(cursor) : this.childNodes.length;
+    assert.ok(at >= 0);
+    this.childNodes.splice(at, 0, node); node.parentNode = this;
+    return node;
+  };
+  const remove = dom.Node.prototype.remove;
+  dom.Node.prototype.remove = function() { if (this.isConnected) removed.push(this); return remove.call(this); };
+  const createElement = dom.document.createElement;
+  dom.document.createElement = tag => { created++; return createElement(tag); };
+  dom.document.createElementNS = (_ns, tag) => dom.document.createElement(tag);
+  dom.document.hidden = false;
+  const app = {
+    wsId: 'w0', settings: { sidebarFollowOnPress: true }, projectLayout: { groups: [], pinnedWorkspaces: [] },
+    projects: [{ id: 'p', name: 'Project', path: '/repo' }], workspaces: [], agentsByWs: new Map(),
+    git: new Map(), restorePending: new Map(), ui: { ctx: 'root:/repo', selected: [] },
+  };
+  for (let w = 0; w < workspaces; w++) {
+    const ws = { id: `w${w}`, projectId: 'p', name: `Workspace ${w}`, path: `/repo/w${w}`, roots: [] };
+    app.workspaces.push(ws);
+    app.agentsByWs.set(ws.id, Array.from({ length: sessions }, (_, s) => ({
+      run: `run-${w}-${s}`, terminal: `term-${w}-${s}`, ws: ws.id, title: `Session ${s}`, profile: 'codex', engine: 'codex',
+      state: 'working', created: '2026-11-01T00:00:00Z', usage: { model: 'gpt-6.1-sol' },
+    })));
+  }
+  app.ws = app.workspaces[0];
+  const sandbox = { ...dom, ...model, ...states, ...times, ...insight, app, console,
+    navigator: { platform: 'Linux' }, localStorage: dom.storage,
+    HostScopedMap: class extends HostScopedMap { constructor() { super(() => 'host'); } },
+    activeHostID: () => 'host', hostFocused: () => true, stampHost: rows => rows,
+    hostViews: () => [{ id: 'host', name: 'Local', kind: 'local', online: true }],
+    workspaceLineage, visibleLineage, orderedProjects, pinnedItems, leadBadge, workerCounts,
+    cliIcon, CLI_BRAND_PATHS, statusShape, startClock, cacheSoonText, riskyTip, terminalContinueText, earlyEnd, endReason,
+    askText, unmanagedAgents, captureFocusTarget, findFocusTarget,
+    count: key => { counts[key] = (counts[key] || 0) + 1; },
+    hydratePageState: noop, mirrorWrite: noop, deferRender: () => false,
+    setTimeout: (fn, ms) => { const id = ++nextTimer; timers.set(id, { fn, ms }); return id; }, clearTimeout: id => timers.delete(id),
+    setInterval: (fn, ms) => { const id = ++nextTimer; timers.set(id, { fn, ms }); return id; }, clearInterval: id => timers.delete(id),
+    storageSlot: (base, host) => `${base}:${host}`, setRunTags: noop,
+    currentTerminalId: () => 'term-0-0', terminalFocusPending: () => false, sshDrops: () => [],
+    rowDragEnded: () => false, startRowDrag: noop, showOnPress: noop,
+    sameHostID: (a, b) => a === b, isFocusedWs: ws => ws.id === app.wsId, workspaceSettling: () => false,
+    openTerminal: async (id, options) => { calls.push(['open', id, options.ws]); return true; },
+    focusPaths: ws => ws.roots.map(root => root.path), opsOf: () => [], sparseRoots, sparseLabel, sparseTitle,
+    hasDetails, detailsText, workspaceStatusMark: noop,
+    planOf: noop, continueChip: noop, scheduledText: noop,
+    initWorkspaceLineage: noop, initBgTasks: noop, awayTip: noop, shortcutOf: () => '',
+    externalSessionsGroup: () => dom.document.createElement('details'),
+    apiFor: () => ({ allTerminals: async () => [] }),
+    openFocusPicker: noop,
+  };
+  const context = vm.createContext(sandbox);
+  vm.runInContext(script(read('util.js')) + '\n' + script(statusSource) + '\n' + script(read('sidebar.js')) + `
+    this.fixture = {
+      init: () => { const node = h('aside'); document.body.append(node); initSidebar(node, { pick: (...args) => calls.push(args) }); },
+      render, getTree: () => treeEl, bus,
+      collapse: id => toggleWorkspace(id), setQuery: value => { q = value; render(); },
+      terminals: rows => agentTerminalCache.set('all', rows),
+    };
+  `, Object.assign(context, { calls }), { filename: 'sidebar-render.fixture.js' });
+  const fixture = sandbox.fixture;
+  fixture.init();
+  fixture.render();
+  const reset = () => { created = 0; removed.length = 0; for (const key of Object.keys(counts)) delete counts[key]; };
+  return { ...dom, ...fixture, app, counts, calls, timers, removed, reset,
+    get created() { return created; },
+    row: terminal => fixture.getTree().querySelector(`[data-id="agent:${terminal}"]`),
+    card: ws => fixture.getTree().querySelector(`[data-ws-card="${ws}"]`),
+  };
+}
+
+test('one session update builds only its workspace, preserving unrelated rows and listeners', () => {
+  const costs = [];
+  for (const workspaces of [4, 32]) {
+    const p = page({ workspaces });
+    const unrelated = p.row('term-1-2'), logo = unrelated.querySelector('.logo');
+    unrelated.focus();
+    const listeners = unrelated.listeners.get('click').length;
+    p.reset();
+    p.app.agentsByWs.get('w0')[0].state = 'waiting';
+    p.render();
+    costs.push({ created: p.created, detached: p.removed.length, swapped: p.counts['patch.swapped'] || 0, moved: p.counts['patch.moved'] || 0 });
+    assert.equal(p.row('term-1-2'), unrelated);
+    assert.equal(p.document.activeElement, unrelated);
+    assert.equal(unrelated.querySelector('.logo'), logo);
+    assert.equal(unrelated.listeners.get('click').length, listeners);
+    assert.equal(logo.dataset.cli, 'codex');
+    assert.match(p.row('term-0-0').getAttribute('aria-label'), /等你回答/);
+  }
+  console.log('sidebar one-session element allocations:', JSON.stringify(costs));
+  assert.deepEqual(costs[1], costs[0], 'one session update must not allocate DOM for unrelated workspaces');
+});
+
+test('one session update does not rebuild its unchanged sibling sessions', () => {
+  const costs = [];
+  for (const sessions of [6, 192]) {
+    const p = page({ workspaces: 1, sessions });
+    const sibling = p.row('term-0-1');
+    sibling.focus(); p.reset();
+    p.app.agentsByWs.get('w0')[0].state = 'waiting';
+    p.render(); costs.push({ created: p.created, detached: p.removed.length, swapped: p.counts['patch.swapped'] || 0, moved: p.counts['patch.moved'] || 0 });
+    assert.equal(p.row('term-0-1'), sibling);
+    assert.equal(p.removed.includes(sibling), false, 'unchanged sessions must stay attached during construction and patching');
+    assert.equal(p.document.activeElement, sibling);
+  }
+  console.log('sidebar sibling-session element allocations:', JSON.stringify(costs));
+  assert.deepEqual(costs[1], costs[0], 'one session update must not allocate DOM for unchanged sibling sessions');
+});
+
+test('identical snapshots allocate no rows and collapse survives unrelated session updates', () => {
+  const p = page();
+  p.collapse('w1');
+  const toggle = p.card('w1').querySelector('.ws-agents-toggle');
+  toggle.focus();
+  p.reset(); p.render();
+  assert.equal(p.created, 0);
+  p.app.agentsByWs.get('w0')[0].state = 'waiting';
+  p.render();
+  assert.equal(p.card('w1').querySelector('.ws-agents-toggle'), toggle);
+  assert.equal(p.document.activeElement, toggle);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(p.row('term-1-0'), null);
+  p.setQuery('Session 2');
+  assert.equal(p.getTree().querySelectorAll('.agent-row').length, 4, 'search reveals matching sessions in collapsed workspaces');
+  p.setQuery('');
+  assert.equal(p.row('term-1-2'), null, 'clearing search restores the saved collapse');
+});
+
+test('same-titled session replacement retains exact run, terminal, workspace and CLI identity', async () => {
+  const p = page();
+  const first = p.row('term-0-0'), unrelated = p.row('term-1-0');
+  first.focus();
+  p.app.agentsByWs.get('w0')[0] = { ...p.app.agentsByWs.get('w0')[0], run: 'replacement', engine: 'claude', profile: 'claude' };
+  p.render();
+  const replaced = p.row('term-0-0');
+  assert.notEqual(replaced, first);
+  assert.equal(p.row('term-1-0'), unrelated);
+  assert.equal(replaced.querySelector('.logo').dataset.cli, 'claude');
+  assert.equal(p.document.activeElement, replaced);
+  assert.equal(replaced.dataset.ws, 'w0');
+  assert.deepEqual(JSON.parse(replaced._sig), [['w0', 'term-0-0', '', 'replacement']]);
+  assert.equal(replaced.listeners.get('click').length, 1);
+  replaced.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(p.calls.map(args => Array.from(args).slice(0, 3)), [['w0', null, undefined], ['open', 'term-0-0', 'w0']]);
+});
+
+test('consecutive observations keep a single listener and prune removed workspace nodes', () => {
+  const p = page(), stable = p.row('term-0-1');
+  const listeners = [...p.bus.m].map(([name, handlers]) => [name, handlers.size]);
+  for (let i = 0; i < 12; i++) {
+    p.app.agentsByWs.set('w0', p.app.agentsByWs.get('w0').map((a, j) => ({ ...a, state: j === 0 && i % 2 === 0 ? 'waiting' : 'working', updated: `tick-${i}` })));
+    p.render();
+    assert.equal(p.row('term-0-1'), stable);
+    assert.equal(stable.listeners.get('click').length, 1);
+    assert.deepEqual([...p.bus.m].map(([name, handlers]) => [name, handlers.size]), listeners);
+    p.reset(); p.render();
+    assert.equal(p.created, 0, 'the next identical observation keeps the whole project');
+  }
+  const ws = p.app.workspaces.pop(), removed = p.card(ws.id);
+  p.render();
+  assert.equal(removed.isConnected, false);
+  assert.equal(p.card(ws.id), null);
+  p.app.workspaces.push(ws);
+  p.render();
+  assert.notEqual(p.card(ws.id), removed);
+  assert.equal(p.row('term-3-0').listeners.get('click').length, 1);
+});
+
+test('new sessions, workspace details and sparse metadata invalidate only their card', () => {
+  const p = page(), stable = p.row('term-1-0');
+  p.collapse('w0');
+  p.app.agentsByWs.get('w0').push({ ...p.app.agentsByWs.get('w0')[0], run: 'new-run', terminal: 'new-term', created: new Date().toISOString() });
+  p.render();
+  assert.ok(p.row('new-term'), 'a newly started session reveals the collapsed current workspace');
+  p.app.workspaces[0].details = { notes: true, links: 2 };
+  p.app.workspaces[0].roots = [{ path: '/repo' }];
+  p.render();
+  assert.match(p.card('w0').querySelector('.ws-detail-mark').getAttribute('title'), /有备注，2 个链接/);
+  p.app.git.set('/repo', { sparse: ['src', 'docs'] });
+  p.render();
+  assert.equal(p.card('w0').querySelector('.ws-sparse').textContent, '部分检出：src、docs');
+  assert.equal(p.row('term-1-0'), stable);
+});
+
+test('manual CLI observations preserve exact terminal identity and update their logo', async () => {
+  const p = page({ workspaces: 2, sessions: 0 });
+  await Promise.resolve(); // finish the initial terminal-list observation
+  const rows = [0, 1].map(w => ({ id: `manual-${w}`, ws: `w${w}`, alive: true, title: 'Same title',
+    unmanaged: { engine: 'codex', state: 'working' } }));
+  p.terminals(rows); p.render();
+  const sibling = p.row('manual-1');
+  rows[0].unmanaged = { engine: 'claude', state: 'waiting' };
+  p.terminals(rows); p.render();
+  const changed = p.row('manual-0');
+  assert.equal(p.row('manual-1'), sibling);
+  assert.equal(changed.querySelector('.logo').dataset.cli, 'claude');
+  assert.match(changed.getAttribute('aria-label'), /手动启动/);
+  changed.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(p.calls.at(-1)[1], 'manual-0');
+  assert.equal(p.calls.at(-1)[2], 'w0');
+});
+
+test('a temporary press cannot leave a cached selection on the wrong session', () => {
+  const p = page();
+  p.dispatch(p.row('term-0-1'), 'pointerdown', { pointerType: 'mouse', button: 0 });
+  assert.equal(p.row('term-0-1').getAttribute('aria-selected'), 'true');
+  p.render();
+  assert.equal(p.row('term-0-0').getAttribute('aria-selected'), 'true');
+  assert.equal(p.row('term-0-1').getAttribute('aria-selected'), 'false');
+});

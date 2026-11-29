@@ -1,0 +1,144 @@
+package server
+
+// 「打断」 (FT13-01): POST /api/agents/{run}/interrupt stops the Agent's
+// running turn the way the user would in its terminal — its CLI's interrupt
+// key (interruptKey: Esc for Claude Code and Codex; the Claude Code wrappers
+// are engine claude and run the same binary, measured with a wrapper CLI in
+// the interrupt_agent report). The CLI keeps running.
+//
+//	POST /api/agents/{run}/interrupt → interruptResult
+//
+// The key is written only while the run is working and its prompt is not
+// already empty (Esc on an idle Claude prompt opens its rewind menu, on Codex
+// it starts message editing). On a permission dialog that is still on
+// screen, Esc declines; it never approves (D69). Messages queued at that
+// moment are held (queueDoc.HeldAt) until the user sends again — from Argo or
+// a prompt in the terminal itself — so neither they nor automatic ones
+// joining them (SCM/CI failure reports) restart the stopped Agent; after a
+// /clear they are parked rather than sent into the new conversation.
+
+import (
+	"log"
+	"net/http"
+	"time"
+
+	"loom/internal/agent/state"
+	"loom/internal/agent/store"
+	"loom/internal/ptyd"
+)
+
+// interruptResult says what 「打断」 did. Sent is whether the key was written;
+// Stopped whether the turn ended (or the prompt came back) within
+// interruptWait. Reason explains Sent=false (not_working, idle) or
+// Stopped=false (timeout). TurnStartedAt is when the interrupted turn began:
+// the page looks for that turn's automatic checkpoint with it.
+type interruptResult struct {
+	Run           string      `json:"run"`
+	WS            string      `json:"ws"`
+	Sent          bool        `json:"sent"`
+	Stopped       bool        `json:"stopped"`
+	Reason        string      `json:"reason,omitempty"`
+	State         state.State `json:"state"`
+	Interrupted   bool        `json:"interrupted"`
+	TurnStartedAt time.Time   `json:"turnStartedAt,omitzero"`
+	Held          int         `json:"held"` // queued messages now held
+}
+
+// interruptInput is the PTY write, replaceable in tests to inject a failure.
+var interruptInput = func(s *Server, info ptyd.Info, data []byte) error {
+	if agentOf(info) != nil {
+		return s.writeAgentInput(info, data, true)
+	}
+	return s.PTY.Input(info.ID, data)
+}
+
+func (s *Server) agentInterrupt(w http.ResponseWriter, r *http.Request) {
+	res, err := s.interruptAgent(r.PathValue("run"))
+	if err != nil {
+		queueFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// interruptAgent decides and writes under the run's queue lock, the same lock
+// every queued or composer write takes, so nothing is pasted between the
+// check and the key, and two clicks write one key.
+func (s *Server) interruptAgent(run string) (interruptResult, error) {
+	h := s.queue
+	q, err := h.get(run)
+	if err != nil {
+		return interruptResult{}, err
+	}
+	defer h.release(run, q)
+	terms, err := s.agentTerminals()
+	if err != nil {
+		return interruptResult{}, err
+	}
+	t, err := h.targetOf(run, terms)
+	if err != nil {
+		return interruptResult{}, err
+	}
+	if t.hold != "" {
+		return interruptResult{}, errHeld{t.hold + "，没有发送打断键"}
+	}
+	key := interruptKey(t.engine)
+	if key == "" {
+		return interruptResult{}, errHeld{"这个 CLI 的打断键还没有核对过，请在它的终端里打断"}
+	}
+	m, err := store.Manifest(run)
+	if err != nil {
+		return interruptResult{}, errNoAgent
+	}
+	res := interruptResult{Run: run, WS: t.info.WS, State: t.view.State, Interrupted: t.view.Interrupted}
+	q.mu.Lock()
+	if q.interrupting {
+		q.mu.Unlock()
+		return interruptResult{}, errHeld{"正在打断这个 Agent，稍候"}
+	}
+	if t.view.State != state.Working {
+		q.mu.Unlock()
+		res.Reason = "not_working"
+		return res, nil
+	}
+	if s.composerIdle(t.info.ID, m.Profile) {
+		q.mu.Unlock()
+		res.Reason = "idle"
+		return res, nil
+	}
+	if err := interruptInput(s, t.info, []byte(key)); err != nil {
+		q.mu.Unlock()
+		return interruptResult{}, err
+	}
+	res.Sent, res.TurnStartedAt = true, t.view.StateStartedAt
+	q.interrupting = true
+	// Only messages already queued are held (BG38-01): with none, a later
+	// automatic one reaches the stopped Agent like any idle one.
+	if res.Held = pendingCount(q.doc.Items); res.Held > 0 {
+		q.doc.HeldAt, q.doc.HeldSession = time.Now().UTC(), t.session
+		if err := q.save(run); err != nil {
+			// The key is written; the hold still applies until loomd restarts.
+			log.Printf("queue: 保存打断后的暂停状态失败：%v", err)
+		}
+	}
+	q.mu.Unlock()
+	defer func() {
+		q.mu.Lock()
+		q.interrupting = false
+		q.mu.Unlock()
+		h.kick(run)
+	}()
+	deadline := time.Now().Add(interruptWait)
+	for {
+		fresh, err := h.targetOf(run, terms)
+		if err == nil && (fresh.hold != "" || fresh.view.State != state.Working || s.composerIdle(fresh.info.ID, m.Profile)) {
+			res.Stopped, res.State, res.Interrupted = true, fresh.view.State, fresh.view.Interrupted
+			return res, nil
+		}
+		if time.Now().After(deadline) {
+			res.Reason = "timeout"
+			return res, nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}

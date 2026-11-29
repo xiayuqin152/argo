@@ -1,0 +1,567 @@
+package providers
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"loom/internal/agent/model"
+)
+
+// CLI is an agent CLI found on the user's PATH (api.md v1.21): the public
+// commands of the agent catalog, wrappers around them (recognised from their
+// content), shell aliases/functions that name one, and commands learned from
+// actual use. No private wrapper name is special-cased.
+type CLI struct {
+	Name      string `json:"name"`
+	Engine    string `json:"engine"` // claude, codex or other
+	Command   string `json:"command"`
+	Path      string `json:"path"`
+	Version   string `json:"version"`
+	Available bool   `json:"available"`
+	// Source says how the CLI was found: path, wrapper, alias, usage or
+	// config. The UI labels these.
+	Source string `json:"source,omitempty"`
+	// Alias marks an entry that only exists in the login shell; launching it
+	// must go through $SHELL -ilc so the alias or function expands.
+	Alias bool `json:"alias,omitempty"`
+	// Links are the other commands that resolve to the same file (symlink
+	// aliases such as fake-claude → fake-cc). The list shows the file once,
+	// under Command, but a terminal can run it under any of these names, so
+	// process recognition knows them too.
+	Links []string `json:"links,omitempty"`
+	real  string   // Path with symlinks resolved
+}
+
+const (
+	probeTimeout  = 3 * time.Second
+	probeParallel = 4
+	probeOutput   = 64 << 10
+	scriptMax     = 256 << 10
+	rescanEvery   = time.Minute
+)
+
+// excludedCLI reports backup copies and helper scripts that are never agent
+// entry points: foo.bak*, foo.old, foo-real, foo-task, foo.wrapper*, …
+func excludedCLI(name string) bool {
+	if strings.HasPrefix(name, ".") || strings.HasSuffix(name, "~") {
+		return true
+	}
+	for _, s := range []string{".bak", ".wrapper", ".orig", ".swp", ".disabled"} {
+		if strings.Contains(name, s) {
+			return true
+		}
+	}
+	for _, s := range []string{".old", "-real", "-task"} {
+		if strings.HasSuffix(name, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// CLIDirs are the directories searched for agent CLIs, in order: PATH, then
+// ~/.local/bin. LOOM_CLI_PATH (colon-separated) replaces both.
+func CLIDirs() []string {
+	list := filepath.SplitList(os.Getenv("LOOM_CLI_PATH"))
+	if len(list) == 0 {
+		list = filepath.SplitList(os.Getenv("PATH"))
+		if home, err := os.UserHomeDir(); err == nil {
+			list = append(list, filepath.Join(home, ".local", "bin"))
+		}
+	}
+	seen := map[string]bool{}
+	var dirs []string
+	for _, d := range list {
+		if d = filepath.Clean(d); filepath.IsAbs(d) && !seen[d] {
+			seen[d] = true
+			dirs = append(dirs, d)
+		}
+	}
+	return dirs
+}
+
+// Candidate is a file that passed screening.
+type Candidate struct {
+	Command string
+	Path    string
+	Hint    string // engine from the script's content, else from the name
+	// Source is path for a public command found on PATH and wrapper for a
+	// script recognised by what it invokes.
+	Source string
+	// Native is an official CLI itself (a binary or the npm-installed node
+	// script): the only candidates ever run (`--version`). Wrappers are judged
+	// by their content and other engines by name, without running them — a
+	// script like agy may start local services before it execs anything.
+	Native bool
+	real   string
+	size   int64
+	mtime  int64
+}
+
+// ScreenCLIs lists the candidates in dirs without running anything: the
+// first executable of each name (as the shell would pick it) that is a public
+// catalog command, or a script that invokes one directly, through an official
+// package, or through another recognised wrapper.
+func ScreenCLIs(dirs []string) []Candidate {
+	seen := map[string]bool{}
+	var out []Candidate
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if seen[name] {
+				continue
+			}
+			path := filepath.Join(dir, name)
+			info, err := os.Stat(path)
+			if err != nil || !info.Mode().IsRegular() || info.Mode()&0111 == 0 {
+				continue
+			}
+			seen[name] = true
+			if excludedCLI(name) {
+				continue
+			}
+			hint, source, native, ok := screenCLI(dirs, name, path, info.Size())
+			if !ok {
+				continue
+			}
+			real, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				continue
+			}
+			if source == "" {
+				source = "path"
+			}
+			out = append(out, Candidate{Command: name, Path: path, Hint: hint, Source: source, Native: native, real: real, size: info.Size(), mtime: info.ModTime().UnixNano()})
+		}
+	}
+	return out
+}
+
+// screenCLI reads (never runs) a file: its engine hint, how it was found,
+// whether it is an official CLI, and whether it is a candidate at all.
+func screenCLI(dirs []string, name, path string, size int64) (hint, source string, native, ok bool) {
+	spec, known := agentCommandSpec(name)
+	// Only the two fully integrated engines are probed with --version. Other
+	// public CLIs are identified by name/content; running every agent binary
+	// on the PATH would make a miss-triggered refresh slow and is not needed.
+	self := known && (name == "claude" || name == "codex")
+	hint, source = spec.Engine, "path"
+	var head []byte
+	if size <= scriptMax { // larger files are binaries, not wrapper scripts
+		if f, err := os.Open(path); err == nil {
+			head, _ = io.ReadAll(io.LimitReader(f, scriptMax))
+			f.Close()
+		}
+	}
+	if !bytes.HasPrefix(head, []byte("#!")) {
+		// A binary (or too big to be a wrapper script). The public command is
+		// the official CLI itself; an unknown binary is not an agent.
+		return hint, source, self, known
+	}
+	shebang, _, _ := bytes.Cut(head, []byte("\n"))
+	if self && bytes.Contains(shebang, []byte("node")) {
+		return hint, source, true, true // the npm-installed CLI itself
+	}
+	// A shell script named like a public CLI may be the vendor installer or a
+	// user wrapper; only its content decides. It is never run.
+	if engine, _, matched := analyzeWrapper(path, dirs, 0, map[string]bool{}); matched {
+		return engine, "wrapper", false, true
+	}
+	return hint, source, false, known
+}
+
+// probeCLI runs an official CLI itself (never a wrapper) as `<path>
+// --version` with no other arguments, no terminal and an empty stdin, in its
+// own session, killed with everything it started after probeTimeout. "Claude
+// Code" in the output is the claude engine and "codex-cli" is codex; any
+// other successful run keeps the candidate's catalog engine.
+func probeCLI(path string) (engine, version string, ok bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--version")
+	cmd.Env = ChildEnvironment(os.Environ())
+	if home, err := os.UserHomeDir(); err == nil {
+		cmd.Dir = home
+	}
+	var out limitedBuffer
+	cmd.Stdout, cmd.Stderr = &out, &out // stdin stays /dev/null
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = time.Second
+	err := cmd.Run()
+	text := model.Clean(out.String())
+	for _, line := range strings.Split(text, "\n") {
+		if line = model.OneLine(line); line != "" {
+			version = model.Clip(line, 80)
+			break
+		}
+	}
+	switch {
+	case strings.Contains(text, "Claude Code"):
+		return "claude", version, true
+	case strings.Contains(text, "codex-cli"):
+		return "codex", version, true
+	case err == nil:
+		return "other", version, true
+	}
+	return "", "", false
+}
+
+type limitedBuffer struct {
+	bytes.Buffer
+	limit int // 0 uses probeOutput
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	limit := b.limit
+	if limit == 0 {
+		limit = probeOutput
+	}
+	if room := limit - b.Len(); room > 0 {
+		b.Buffer.Write(p[:min(len(p), room)])
+	}
+	return len(p), nil
+}
+
+// The probe cache: ~/.cache/loom/clis.json, by path, valid while the file
+// behind the path keeps its target, size and mtime.
+type cliCacheEntry struct {
+	Real    string `json:"real"`
+	Size    int64  `json:"size"`
+	MTime   int64  `json:"mtime"`
+	Engine  string `json:"engine"`
+	Version string `json:"version"`
+	OK      bool   `json:"ok"`
+	Hint    string `json:"hint"`
+	Source  string `json:"source,omitempty"`
+	Native  bool   `json:"native,omitempty"` // probed with --version
+}
+
+// cliCacheVersion 3: public catalog commands may be probed; entries carry the
+// discovery source.
+const cliCacheVersion = 3
+
+type cliCache struct {
+	Version int                      `json:"version"`
+	Entries map[string]cliCacheEntry `json:"entries"`
+}
+
+func cliCachePath() (string, error) {
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "loom", "clis.json"), nil
+}
+
+func readCLICache(path string) map[string]cliCacheEntry {
+	var c cliCache
+	if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &c) == nil && c.Version == cliCacheVersion && c.Entries != nil {
+		return c.Entries
+	}
+	return map[string]cliCacheEntry{}
+}
+
+func writeCLICache(path string, entries map[string]cliCacheEntry) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(cliCache{Version: cliCacheVersion, Entries: entries}, "", " ")
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".clis-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err := f.Chmod(0600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+func (e cliCacheEntry) matches(c Candidate) bool {
+	return e.Real == c.real && e.Size == c.size && e.MTime == c.mtime
+}
+
+// buildCLIs turns probed candidates into the CLI list: one per real file
+// (fake-claude → fake-cc is listed once), known names first in their order,
+// then by name.
+func buildCLIs(cands []Candidate, entries map[string]cliCacheEntry) []CLI {
+	type ranked struct {
+		CLI
+		rank int
+	}
+	byReal := map[string]ranked{}
+	named := map[string][]string{} // real file → every command that names it
+	for _, c := range cands {
+		e, ok := entries[c.Path]
+		if !ok || !e.matches(c) {
+			continue
+		}
+		named[c.real] = append(named[c.real], c.Command)
+		rank, name, _, _ := knownCLI(c.Command)
+		source := e.Source
+		if source == "" {
+			source = c.Source
+		}
+		r := ranked{CLI: CLI{Name: name, Engine: e.Engine, Command: c.Command, Path: c.Path, Version: e.Version, Available: e.OK, Source: source, real: c.real}, rank: rank}
+		if !e.OK {
+			r.Engine = c.Hint
+			if r.Engine == "" {
+				r.Engine = "other"
+			}
+		}
+		if old, ok := byReal[c.real]; ok && (old.rank < r.rank || old.rank == r.rank && (len(old.Command) < len(r.Command) || len(old.Command) == len(r.Command) && old.Command < r.Command)) {
+			continue
+		}
+		byReal[c.real] = r
+	}
+	list := make([]ranked, 0, len(byReal))
+	for real, r := range byReal {
+		for _, command := range named[real] {
+			if command != r.Command {
+				r.Links = append(r.Links, command)
+			}
+		}
+		slices.Sort(r.Links)
+		list = append(list, r)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].rank != list[j].rank {
+			return list[i].rank < list[j].rank
+		}
+		return list[i].Command < list[j].Command
+	})
+	out := make([]CLI, len(list))
+	for i, r := range list {
+		out[i] = r.CLI
+	}
+	return out
+}
+
+// RefreshCLIs screens dirs and probes the candidates whose cache entry is
+// missing or stale, at most probeParallel at a time, then rewrites the cache.
+func RefreshCLIs(dirs []string, cachePath string) ([]CLI, error) {
+	cands := ScreenCLIs(dirs)
+	old := readCLICache(cachePath)
+	// The login-shell scan is the slowest independent source; run it beside
+	// the file probes so a refresh takes max(probe, shell), not their sum.
+	extras := make(chan [][]CLI, 1)
+	go func() { extras <- discoveredExtras(dirs) }()
+	entries := make(map[string]cliCacheEntry, len(cands))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, probeParallel)
+	var toProbe []Candidate
+	for _, c := range cands {
+		if e, ok := old[c.Path]; ok && e.matches(c) && e.Native == c.Native {
+			entries[c.Path] = e
+			continue
+		}
+		if !c.Native {
+			// judged from its content or name; not run, no version
+			entries[c.Path] = cliCacheEntry{Real: c.real, Size: c.size, MTime: c.mtime, Engine: c.Hint, OK: c.Hint != "", Hint: c.Hint, Source: c.Source}
+			continue
+		}
+		toProbe = append(toProbe, c)
+	}
+	// Start the probes only after the sequential map writes above: the probe
+	// goroutines share the map (under mu), so no writer may run beside them.
+	for _, c := range toProbe {
+		wg.Add(1)
+		go func(c Candidate) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			engine, version, ok := probeCLI(c.Path)
+			if ok && engine == "other" && c.Hint != "" {
+				engine = c.Hint
+			}
+			mu.Lock()
+			entries[c.Path] = cliCacheEntry{Real: c.real, Size: c.size, MTime: c.mtime, Engine: engine, Version: version, OK: ok, Hint: c.Hint, Source: c.Source, Native: true}
+			mu.Unlock()
+		}(c)
+	}
+	wg.Wait()
+	clis := buildCLIs(cands, entries)
+	// Shell aliases/functions and commands learned from real use are not files;
+	// they are merged after the cache and never matter for PATH probing.
+	e := <-extras
+	clis = mergeExtraCLIs(clis, e...)
+	return clis, writeCLICache(cachePath, entries)
+}
+
+// discoveredExtras lists the non-file sources: login-shell aliases/functions
+// and commands observed being used to start an agent in a terminal.
+func discoveredExtras(dirs []string) [][]CLI {
+	aliases, _ := discoverShellCLIs(dirs)
+	return [][]CLI{aliases, learnedCLIs()}
+}
+
+// mergeExtraCLIs appends the extra sources, skipping a command that a PATH or
+// wrapper entry already provides. A name seen by more than one source keeps
+// the earlier (stronger) source: PATH > wrapper > alias > usage.
+func mergeExtraCLIs(base []CLI, groups ...[]CLI) []CLI {
+	seen := map[string]bool{}
+	for _, c := range base {
+		seen[c.Command] = true
+	}
+	out := base
+	for _, group := range groups {
+		for _, c := range group {
+			if c.Command == "" || seen[c.Command] {
+				continue
+			}
+			seen[c.Command] = true
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// cachedCLIs is the cache as it stands, for the entries whose files have not
+// changed; it runs nothing.
+func cachedCLIs(cachePath string) []CLI {
+	entries := readCLICache(cachePath)
+	var cands []Candidate
+	for path, e := range entries {
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		real, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			continue
+		}
+		cands = append(cands, Candidate{Command: filepath.Base(path), Path: path, Hint: e.Hint, Source: e.Source, Native: e.Native, real: real, size: info.Size(), mtime: info.ModTime().UnixNano()})
+	}
+	return buildCLIs(cands, entries)
+}
+
+// The detector serves the last result and refreshes in the background, so
+// no request waits for a probe.
+var detector struct {
+	sync.Mutex
+	key      string
+	clis     []CLI
+	scanned  time.Time
+	running  bool
+	finished chan struct{}
+}
+
+// cachedDetectedCLIs only reads a matching in-memory or on-disk snapshot.
+// In particular, a cold or stale snapshot does not schedule a refresh.
+func cachedDetectedCLIs() []CLI {
+	cachePath, err := cliCachePath()
+	if err != nil {
+		return nil
+	}
+	key := strings.Join(CLIDirs(), string(filepath.ListSeparator)) + "|" + cachePath
+	detector.Lock()
+	if detector.key == key {
+		clis := append([]CLI(nil), detector.clis...)
+		detector.Unlock()
+		return clis
+	}
+	detector.Unlock()
+	return cachedCLIs(cachePath)
+}
+
+// DetectedCLIs returns the agent CLIs found so far and starts a background
+// refresh when the last one is older than rescanEvery.
+func DetectedCLIs() []CLI {
+	dirs := CLIDirs()
+	cachePath, err := cliCachePath()
+	if err != nil {
+		return nil
+	}
+	key := strings.Join(dirs, string(filepath.ListSeparator)) + "|" + cachePath
+	detector.Lock()
+	defer detector.Unlock()
+	if detector.key != key {
+		detector.key, detector.clis, detector.scanned, detector.running = key, cachedCLIs(cachePath), time.Time{}, false
+	}
+	if !detector.running && time.Since(detector.scanned) >= rescanEvery {
+		detector.running = true
+		done := make(chan struct{})
+		detector.finished = done
+		go func() {
+			defer close(done)
+			clis, err := RefreshCLIs(dirs, cachePath)
+			detector.Lock()
+			defer detector.Unlock()
+			if detector.key == key {
+				detector.clis, detector.scanned, detector.running = clis, time.Now(), false
+			}
+			if err != nil {
+				log.Printf("agent CLI cache: %v", err)
+			}
+		}()
+	}
+	return append([]CLI(nil), detector.clis...)
+}
+
+// WaitDetectedCLIs waits for any in-flight background CLI detection pass to
+// finish without starting a new one.
+func WaitDetectedCLIs() {
+	detector.Lock()
+	done := detector.finished
+	detector.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+// DetectCLIsNow waits for a fresh detection pass; one already running counts
+// (task start looks a CLI up again right after its own first read started it).
+func DetectCLIsNow() {
+	detector.Lock()
+	detector.scanned = time.Time{}
+	detector.Unlock()
+	DetectedCLIs()
+	detector.Lock()
+	done := detector.finished
+	detector.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+// RescanCLIs waits for a pass that starts after the call (FT8-02
+// 「重新检测」): one already running may have listed the directories before a
+// CLI was installed, so it is waited out first, not reused.
+func RescanCLIs() {
+	detector.Lock()
+	running, done := detector.running, detector.finished
+	detector.Unlock()
+	if running && done != nil {
+		<-done
+	}
+	DetectCLIsNow()
+}

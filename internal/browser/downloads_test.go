@@ -1,0 +1,392 @@
+package browser
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"loom/internal/paths"
+)
+
+// Agent downloads (v1.42) over the fake Mac host: the host reports the
+// download, then streams the file to POST /api/browser/downloads.
+func downloadEnv(t *testing.T) (*brokerEnv, *fakeHost, Tab, string) {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
+	e := newBrokerEnv(t)
+	f := e.dial(t)
+	t.Cleanup(func() { f.conn.CloseNow() })
+	e.waitReady(t, f)
+	f.grant("w1")
+	tab, _ := sessionOpenPage(t, e, f, mustCaller("w1", "r1"), "https://a.test/", false)
+	dir, err := paths.BrowserDownloads("w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e, f, tab, dir
+}
+
+func (e *brokerEnv) postDownload(t *testing.T, epoch, tab, id, name, body string, edit func(*http.Request)) (int, map[string]any) {
+	t.Helper()
+	q := url.Values{"ws": {"w1"}, "tab": {tab}, "id": {id}, "epoch": {epoch}, "name": {name}}
+	req, err := http.NewRequest("POST", e.srv.URL+"/api/browser/downloads?"+q.Encode(), strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+brokerToken)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	if edit != nil {
+		edit(req)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func (e *brokerEnv) downloads(t *testing.T, args string) map[string]any {
+	t.Helper()
+	v, err := e.h.Do(context.Background(), mustCaller("w1", "r1"), Params{Op: "downloads", Args: json.RawMessage(args)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(v)
+	var out map[string]any
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
+func TestAgentDownloadStoredPrivatelyWithItsName(t *testing.T) {
+	e, f, tab, dir := downloadEnv(t)
+	// a download the Agent did not cause stays on the Mac: no record
+	f.send(map[string]any{"type": "download", "tab": tab.ID, "id": "d0", "name": "user.pdf", "state": "inProgress"})
+	f.send(map[string]any{"type": "download", "agent": true, "tab": tab.ID, "id": "d1", "name": "report.csv", "state": "inProgress", "receivedBytes": 3, "totalBytes": 9})
+	waitFor(t, func() bool { return len(e.downloads(t, `{}`)["downloads"].([]any)) == 1 })
+	got := e.downloads(t, `{}`)["downloads"].([]any)[0].(map[string]any)
+	if got["state"] != "downloading" || got["name"] != "report.csv" || got["receivedBytes"] != 3.0 {
+		t.Fatalf("in progress %+v", got)
+	}
+
+	status, out := e.postDownload(t, f.epoch, tab.ID, "d1", "report.csv", "a,b\n1,2\n", nil)
+	want := filepath.Join(dir, tab.ID, "report.csv")
+	if status != 200 || out["path"] != want || out["size"] != 8.0 || out["seq"] != 1.0 {
+		t.Fatalf("store %d %+v", status, out)
+	}
+	if b, err := os.ReadFile(want); err != nil || string(b) != "a,b\n1,2\n" {
+		t.Fatalf("file %q %v", b, err)
+	}
+	for p, mode := range map[string]os.FileMode{want: 0600, filepath.Dir(want): 0700 | os.ModeDir, dir: 0700 | os.ModeDir} {
+		if st, err := os.Stat(p); err != nil || st.Mode() != mode {
+			t.Errorf("%s mode %v %v", p, st.Mode(), err)
+		}
+	}
+	// same name again (no progress event first): numbered, never replaced;
+	// a hostile name stays one element of the tab directory.
+	status, out = e.postDownload(t, f.epoch, tab.ID, "d2", "report.csv", "second", nil)
+	if status != 200 || out["path"] != filepath.Join(dir, tab.ID, "report (1).csv") {
+		t.Fatalf("clash %d %+v", status, out)
+	}
+	status, out = e.postDownload(t, f.epoch, tab.ID, "d3", "../../‮evil.sh", "x", nil)
+	if status != 200 || out["path"] != filepath.Join(dir, tab.ID, "evil.sh") {
+		t.Fatalf("hostile name %d %+v", status, out)
+	}
+	list := e.downloads(t, `{"since":1}`)
+	items := list["downloads"].([]any)
+	if len(items) != 2 || list["last"] != 3.0 || items[0].(map[string]any)["state"] != "completed" {
+		t.Fatalf("since 1: %+v", list)
+	}
+	text := Format("downloads", list)
+	if !strings.Contains(text, "#2 "+tab.ID+" 已完成 report (1).csv 6 B "+filepath.Join(dir, tab.ID, "report (1).csv")) {
+		t.Fatalf("format %q", text)
+	}
+	if text := Format("downloads", e.downloads(t, `{"since":3}`)); text != "（没有 Agent 下载）\n" {
+		t.Fatalf("empty %q", text)
+	}
+}
+
+func waitFor(t *testing.T, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out")
+		}
+	}
+}
+
+// A write whose page starts a download says so; downloads --wait returns
+// when it finished.
+func TestAgentDownloadHintAndWait(t *testing.T) {
+	e, f, tab, _ := downloadEnv(t)
+	done := make(chan any, 1)
+	go func() {
+		v, err := e.h.Do(context.Background(), mustCaller("w1", "r1"), Params{Op: "click", Tab: tab.ID, Args: json.RawMessage(`{"ref":"e3"}`)})
+		if err != nil {
+			done <- err
+			return
+		}
+		done <- v
+	}()
+	cmd := f.nextCommand()
+	f.send(map[string]any{"type": "download", "agent": true, "tab": tab.ID, "id": "d7", "name": "导出.xlsx", "state": "inProgress"})
+	f.reply(idOf(t, cmd), map[string]any{"page": map[string]any{"url": "https://a.test/", "title": "A", "navigated": false}})
+	v := <-done
+	m, ok := v.(map[string]any)
+	if !ok {
+		t.Fatal(v)
+	}
+	b, _ := json.Marshal(m)
+	var out map[string]any
+	_ = json.Unmarshal(b, &out)
+	if text := Format("click", out); !strings.Contains(text, "页面开始下载 导出.xlsx（argo browser downloads --since 0 --wait 30）") {
+		t.Fatalf("hint %q", text)
+	}
+
+	waited := make(chan map[string]any, 1)
+	go func() { waited <- e.downloads(t, `{"wait":10,"since":0}`) }()
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case got := <-waited:
+		t.Fatalf("returned while downloading: %+v", got)
+	default:
+	}
+	if status, _ := e.postDownload(t, f.epoch, tab.ID, "d7", "导出.xlsx", "xlsx", nil); status != 200 {
+		t.Fatal(status)
+	}
+	select {
+	case got := <-waited:
+		items := got["downloads"].([]any)
+		if len(items) != 1 || items[0].(map[string]any)["state"] != "completed" || got["timedOut"] != nil {
+			t.Fatalf("waited %+v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait did not return after the download finished")
+	}
+	// nothing new: --wait ends after its time, saying so
+	got := e.downloads(t, `{"wait":0.2,"since":1}`)
+	if got["timedOut"] != true || Format("downloads", got) != "[等待 0.2 秒没有新的下载]\n" {
+		t.Fatalf("timeout %+v %q", got, Format("downloads", got))
+	}
+	// a failure the Mac reports is listed with its reason
+	f.send(map[string]any{"type": "download", "agent": true, "tab": tab.ID, "id": "d8", "name": "big.iso", "state": "inProgress"})
+	f.send(map[string]any{"type": "download", "agent": true, "tab": tab.ID, "id": "d8", "name": "big.iso", "state": "failed", "error": "超过 200 MiB"})
+	got = e.downloads(t, `{"wait":5,"since":1}`)
+	if text := Format("downloads", got); !strings.Contains(text, "#2 "+tab.ID+" 失败 big.iso：超过 200 MiB") {
+		t.Fatalf("failed %q", text)
+	}
+	// refused before it started: only the failure arrives
+	f.send(map[string]any{"type": "download", "agent": true, "tab": tab.ID, "id": "d9", "name": "huge.iso", "state": "failed", "error": "超过 200 MiB"})
+	got = e.downloads(t, `{"wait":5,"since":2}`)
+	if text := Format("downloads", got); text != "#3 "+tab.ID+" 失败 huge.iso：超过 200 MiB\n" {
+		t.Fatalf("refused %q", text)
+	}
+}
+
+// After a revoke or a grant for another workspace no Agent download is
+// accepted; running ones are failed; another connection's epoch is refused.
+func TestAgentDownloadNeedsTheCurrentGrant(t *testing.T) {
+	e, f, tab, dir := downloadEnv(t)
+	if status, out := e.postDownload(t, "e_other", tab.ID, "d1", "a.txt", "x", nil); status != 409 || out["code"] != "control_revoked" {
+		t.Fatalf("other epoch %d %+v", status, out)
+	}
+	if status, out := e.postDownload(t, f.epoch, "t999", "d1", "a.txt", "x", nil); status != 404 || out["code"] != "tab_not_found" {
+		t.Fatalf("other tab %d %+v", status, out)
+	}
+	for name, edit := range map[string]func(*http.Request){
+		"no bearer":   func(r *http.Request) { r.Header.Del("Authorization") },
+		"query token": func(r *http.Request) { r.URL.RawQuery += "&t=" + brokerToken },
+	} {
+		if status, _ := e.postDownload(t, f.epoch, tab.ID, "d1", "a.txt", "x", edit); status != 401 && status != 403 {
+			t.Errorf("%s: %d", name, status)
+		}
+	}
+	f.send(map[string]any{"type": "download", "agent": true, "tab": tab.ID, "id": "d2", "name": "slow.bin", "state": "inProgress"})
+	waitFor(t, func() bool { return len(e.downloads(t, `{}`)["downloads"].([]any)) == 1 })
+	f.send(map[string]any{"type": "grant", "token": "g_other", "workspace": "w2"})
+	f.readType("grantState")
+	list := e.downloads(t, `{}`)["downloads"].([]any)
+	if d := list[0].(map[string]any); d["state"] != "failed" || !strings.Contains(d["error"].(string), "授权已撤销或已切换 workspace") {
+		t.Fatalf("running download after switch %+v", d)
+	}
+	if status, out := e.postDownload(t, f.epoch, tab.ID, "d3", "late.txt", "x", nil); status != 403 || out["code"] != "control_required" {
+		t.Fatalf("after switch %d %+v", status, out)
+	}
+	f.send(map[string]any{"type": "revoke", "token": "g_other", "reason": "user"})
+	f.readType("grantState")
+	if status, _ := e.postDownload(t, f.epoch, tab.ID, "d4", "late.txt", "x", nil); status != 403 {
+		t.Fatalf("after revoke %d", status)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(dir, tab.ID)); len(entries) != 0 {
+		t.Fatalf("files written without a grant: %v", entries)
+	}
+}
+
+// Size limits: one file over 200 MiB, a workspace over 1 GiB; a body
+// shorter than its Content-Length is discarded.
+func TestAgentDownloadLimits(t *testing.T) {
+	e, f, tab, dir := downloadEnv(t)
+	q := url.Values{"ws": {"w1"}, "tab": {tab.ID}, "id": {"d1"}, "epoch": {f.epoch}, "name": {"huge.bin"}}
+	conn, err := net.Dial("tcp", strings.TrimPrefix(e.srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "POST /api/browser/downloads?%s HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\nContent-Length: %d\r\n\r\n", q.Encode(), brokerToken, MaxDownloadFileBytes+1)
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second)) // refused from the header alone, before any body
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("no answer to an oversized download without its body: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	conn.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge || !strings.Contains(string(body), "超过 200 MiB") {
+		t.Fatalf("too big %d %s", resp.StatusCode, body)
+	}
+
+	if err := paths.PrivateDir(filepath.Join(dir, "t9")); err != nil {
+		t.Fatal(err)
+	}
+	full, err := os.Create(filepath.Join(dir, "t9", "earlier.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := full.Truncate(MaxDownloadTotalBytes - 4); err != nil { // sparse
+		t.Fatal(err)
+	}
+	full.Close()
+	status, out := e.postDownload(t, f.epoch, tab.ID, "d2", "five.txt", "12345", nil)
+	if status != http.StatusInsufficientStorage || !strings.Contains(fmt.Sprint(out["error"]), "Agent 下载目录已满") {
+		t.Fatalf("over the workspace cap %d %+v", status, out)
+	}
+	if status, _ := e.postDownload(t, f.epoch, tab.ID, "d3", "four.txt", "1234", nil); status != 200 {
+		t.Fatalf("at the cap %d", status)
+	}
+
+	conn, err = net.Dial("tcp", strings.TrimPrefix(e.srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.Set("id", "d4")
+	q.Set("name", "short.txt")
+	fmt.Fprintf(conn, "POST /api/browser/downloads?%s HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\nContent-Length: 10\r\n\r\nabc", q.Encode(), brokerToken)
+	conn.(*net.TCPConn).CloseWrite()
+	io.Copy(io.Discard, conn)
+	conn.Close()
+	waitFor(t, func() bool {
+		for _, d := range e.downloads(t, `{"since":3}`)["downloads"].([]any) {
+			if d.(map[string]any)["state"] == "failed" {
+				return true
+			}
+		}
+		return false
+	})
+	if _, err := os.Stat(filepath.Join(dir, tab.ID, "short.txt")); !os.IsNotExist(err) {
+		t.Fatalf("a short body was kept: %v", err)
+	}
+	entries, _ := os.ReadDir(filepath.Join(dir, tab.ID))
+	for _, en := range entries {
+		if strings.HasPrefix(en.Name(), ".part-") {
+			t.Fatalf("temp file left: %s", en.Name())
+		}
+	}
+}
+
+// Files older than DownloadKeep go when the list is read; a deleted
+// workspace's files move into its backup and back on restore (FT15-01).
+func TestAgentDownloadCleanup(t *testing.T) {
+	e, f, tab, dir := downloadEnv(t)
+	if status, _ := e.postDownload(t, f.epoch, tab.ID, "d1", "keep.txt", "new", nil); status != 200 {
+		t.Fatal(status)
+	}
+	old := filepath.Join(dir, tab.ID, "old.txt")
+	if err := os.WriteFile(old, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-DownloadKeep - time.Hour)
+	if err := os.Chtimes(old, past, past); err != nil {
+		t.Fatal(err)
+	}
+	e.downloads(t, `{}`)
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatalf("old download kept: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, tab.ID, "keep.txt")); err != nil {
+		t.Fatal(err)
+	}
+	odd := filepath.Join(dir, tab.ID, "报表*?[1].csv") // glob characters and multibyte: moved as is
+	if err := os.WriteFile(odd, []byte("ab"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if sum, err := e.h.Summary(context.Background(), "w1"); err != nil || sum.Count != 2 || sum.Bytes != 5 {
+		t.Fatalf("summary %+v %v", sum, err)
+	}
+	backup := t.TempDir()
+	if err := e.h.BackupData("w1", backup, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("workspace downloads kept: %v", err)
+	}
+	if got := e.downloads(t, `{}`)["downloads"].([]any); len(got) != 0 {
+		t.Fatalf("records kept %+v", got)
+	}
+	if err := e.h.RestoreData("w1", backup); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, tab.ID, "keep.txt")); err != nil || string(b) != "new" {
+		t.Fatalf("restored download %q %v", b, err)
+	}
+	if b, err := os.ReadFile(odd); err != nil || string(b) != "ab" {
+		t.Fatalf("restored odd name %q %v", b, err)
+	}
+	if err := e.h.RestoreData("w1", backup); err != nil {
+		t.Fatalf("restoring an empty backup: %v", err)
+	}
+}
+
+func TestDownloadsArgs(t *testing.T) {
+	for _, tc := range []struct{ args, msg string }{
+		{`{"wait":301}`, "wait 应为 0..300 秒"},
+		{`{"wait":-1}`, "wait 应为 0..300 秒"},
+		{`{"since":1.5}`, "since 应为非负整数序号"},
+		{`{"limit":3}`, `downloads 不接受参数 "limit"`},
+	} {
+		if _, err := checkArgs("downloads", ops["downloads"], json.RawMessage(tc.args)); err == nil || !strings.Contains(err.Error(), tc.msg) {
+			t.Errorf("%s → %v", tc.args, err)
+		}
+	}
+	if !ops["downloads"].readOnly || batchNeedsGrant([]Params{{Op: "downloads"}, {Op: "tabs"}}) {
+		t.Fatal("downloads is server-local")
+	}
+}
+
+// A download still being written blocks the backup: its file would land in
+// a directory that moved away.
+func TestDownloadBackupRefusesWhileWriting(t *testing.T) {
+	e, _, _, dir := downloadEnv(t)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	e.h.mu.Lock()
+	e.h.dl.reserved["w1"] = 10
+	e.h.mu.Unlock()
+	if err := e.h.BackupData("w1", t.TempDir(), "b1"); err == nil {
+		t.Fatal("backup moved a directory being written to")
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("downloads moved: %v", err)
+	}
+}

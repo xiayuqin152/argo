@@ -1,0 +1,28 @@
+/* feat/custom-shortcuts: 设置 › 键盘快捷键。贴入口的行内列表与捕获态，
+   不使用屏幕中央模态框；冲突选择是行内 popover。 */
+.sc-row { flex-wrap: nowrap; }
+.sc-row .sc-title { font-weight: 500; }
+.sc-key-cell { flex: none; display: flex; align-items: center; gap: 8px; }
+.sc-key-cell .key { display: inline-flex; align-items: center; min-width: 72px; justify-content: center; }
+.sc-key-cell .key kbd { white-space: nowrap; }
+.sc-empty { color: var(--muted-foreground); font-size: var(--fs-md); font-style: italic; }
+.sc-warn { flex: none; color: var(--status-warn); font-size: var(--fs-sm); border: 1px solid currentColor; border-radius: var(--radius-xs); padding: 0 5px; }
+.sc-cat-head { margin: 14px 0 4px; font-size: var(--fs-md); font-weight: 600; color: var(--muted-foreground); }
+.sc-cat-head:first-of-type { margin-top: 4px; }
+.sc-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.sc-toolbar-note { color: var(--muted-foreground); font-size: var(--fs-md); }
+.sc-capture {
+  display: inline-flex; align-items: center; gap: 8px; min-width: 180px; justify-content: center;
+  border: 1px dashed var(--primary); border-radius: var(--radius-md); padding: 4px 10px;
+  color: var(--primary); background: color-mix(in srgb, var(--primary) 8%, transparent);
+}
+.sc-capture-text { font-size: var(--fs-md); }
+.sc-hint { color: var(--muted-foreground); font-size: var(--fs-sm); white-space: nowrap; }
+.sc-conflict-pop {
+  position: absolute; right: 0; top: calc(100% + 4px); z-index: 1500; width: 300px; max-width: calc(100vw - 32px);
+  display: flex; flex-direction: column; gap: 8px; padding: 10px;
+}
+.sc-row { position: relative; }
+.sc-conflict-line { display: flex; align-items: baseline; gap: 8px; font-size: var(--fs-md); }
+.sc-conflict-line strong { white-space: nowrap; }
+.sc-conflict-btns { display: flex; justify-content: flex-end; gap: 8px; }

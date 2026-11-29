@@ -1,0 +1,22 @@
+[
+  {
+    "name": "dev-3000",
+    "kind": "to-mac",
+    "port": 3000,
+    "created": "2026-11-05T14:28:42.423809132Z",
+    "conns": 0,
+    "state": "",
+    "bytesIn": 0,
+    "bytesOut": 0
+  },
+  {
+    "name": "mac-5",
+    "kind": "from-mac",
+    "target": "127.0.0.1:5",
+    "created": "2026-11-05T14:28:42.423426453Z",
+    "conns": 0,
+    "state": "",
+    "bytesIn": 0,
+    "bytesOut": 0
+  }
+]

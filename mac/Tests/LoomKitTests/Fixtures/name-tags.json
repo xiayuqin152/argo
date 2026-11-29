@@ -1,0 +1,55 @@
+{
+  "comment": "FT67-02: the same-title suffix rule. web/dev/test/name-tags.test.mjs (web/js/name-tags.js) and AgentNameTagsTests (LoomKit AgentNameTags) run every case here; want lists only the keys that get a suffix.",
+  "contexts": [
+    ["task:feat-a", "feat-a"],
+    ["root:/w/repos/loom/worktrees/feat-b", "feat-b"],
+    ["root:/w/repos/loom/main/", "main"],
+    ["root:/", ""],
+    ["", ""],
+    ["feat-c", ""]
+  ],
+  "cases": [
+    { "name": "unique titles", "items": [
+        { "key": "a", "group": "ws", "title": "修复 | 登录页 500", "place": "feat-a", "cli": "Claude Code", "time": "10:02" },
+        { "key": "b", "group": "ws", "title": "功能 | 导出", "place": "feat-a", "cli": "Claude Code", "time": "10:02" }],
+      "want": {} },
+    { "name": "worktree first", "items": [
+        { "key": "a", "group": "ws", "title": "修复 | 登录页 500", "place": "feat-a", "cli": "Claude Code", "time": "10:02" },
+        { "key": "b", "group": "ws", "title": "修复 | 登录页 500", "place": "feat-b", "cli": "Codex", "time": "10:30" }],
+      "want": { "a": "feat-a", "b": "feat-b" } },
+    { "name": "same worktree, CLI next", "items": [
+        { "key": "a", "group": "ws", "title": "修复 | 登录页 500", "place": "feat-a", "cli": "Claude Code", "time": "10:02" },
+        { "key": "b", "group": "ws", "title": "修复 | 登录页 500", "place": "feat-a", "cli": "Codex", "time": "10:30" }],
+      "want": { "a": "Claude Code", "b": "Codex" } },
+    { "name": "same worktree and CLI, start time", "items": [
+        { "key": "a", "group": "ws", "title": "修复 | 登录页 500", "place": "feat-a", "cli": "dscc", "time": "10:02" },
+        { "key": "b", "group": "ws", "title": "修复 | 登录页 500", "place": "feat-a", "cli": "dscc", "time": "10:30" }],
+      "want": { "a": "10:02", "b": "10:30" } },
+    { "name": "worktree alone is not enough", "items": [
+        { "key": "a", "group": "ws", "title": "评审", "place": "feat-a", "cli": "Claude Code", "time": "10:02" },
+        { "key": "b", "group": "ws", "title": "评审", "place": "feat-a", "cli": "Codex", "time": "10:02" },
+        { "key": "c", "group": "ws", "title": "评审", "place": "feat-b", "cli": "Claude Code", "time": "10:02" }],
+      "want": { "a": "feat-a · Claude Code", "b": "feat-a · Codex", "c": "feat-b · Claude Code" } },
+    { "name": "unknown worktree on one side", "items": [
+        { "key": "a", "group": "ws", "title": "审查对象", "place": "", "cli": "dscc", "time": "" },
+        { "key": "b", "group": "ws", "title": "审查对象", "place": "feat-a", "cli": "dscc", "time": "" }],
+      "want": { "b": "feat-a" } },
+    { "name": "other workspace is not a clash", "items": [
+        { "key": "a", "group": "ws-1", "title": "修复 | 登录页 500", "place": "feat-a", "cli": "Claude Code", "time": "10:02" },
+        { "key": "b", "group": "ws-2", "title": "修复 | 登录页 500", "place": "feat-b", "cli": "Codex", "time": "10:30" }],
+      "want": {} },
+    { "name": "only the clashing pair", "items": [
+        { "key": "a", "group": "ws", "title": "title_skip", "place": "feat-a", "cli": "dscc", "time": "09:00" },
+        { "key": "b", "group": "ws", "title": "title_skip", "place": "feat-a", "cli": "Codex", "time": "09:00" },
+        { "key": "c", "group": "ws", "title": "gw_ban", "place": "feat-a", "cli": "dscc", "time": "09:00" }],
+      "want": { "a": "dscc", "b": "Codex" } },
+    { "name": "empty title", "items": [
+        { "key": "a", "group": "ws", "title": "", "place": "feat-a", "cli": "dscc", "time": "" },
+        { "key": "b", "group": "ws", "title": "", "place": "feat-b", "cli": "dscc", "time": "" }],
+      "want": {} },
+    { "name": "nothing tells them apart", "items": [
+        { "key": "a", "group": "ws", "title": "修复", "place": "feat-a", "cli": "dscc", "time": "10:02" },
+        { "key": "b", "group": "ws", "title": "修复", "place": "feat-a", "cli": "dscc", "time": "10:02" }],
+      "want": {} }
+  ]
+}

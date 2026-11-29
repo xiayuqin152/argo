@@ -1,0 +1,14 @@
+.image-hover{position:fixed;z-index:2000;pointer-events:none;border:1px solid var(--border);border-radius:8px;padding:6px;background:var(--popover);box-shadow:var(--shadow-floating);max-width:240px;max-height:190px}
+.image-hover img{display:block;max-width:228px;max-height:178px;object-fit:contain}
+.message-images{display:flex;gap:8px;flex-wrap:wrap;white-space:normal;margin-top:6px}
+.message-images:empty{display:none}
+.image-thumb{border:1px solid var(--border);background:transparent;padding:3px;border-radius:5px;cursor:zoom-in;max-width:200px}
+.image-thumb img{display:block;max-width:190px;max-height:140px;object-fit:contain}
+.image-unavailable{min-width:100px;min-height:40px}
+.image-dialog{width:min(1000px,95vw)!important;max-width:95vw!important}
+.image-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.image-viewport{overflow:auto;max-height:70vh;text-align:left;min-height:80px;background:var(--image-stage)}
+.image-full{display:block;margin:auto;max-width:100%;height:auto;cursor:grab;vertical-align:middle}
+.artifact-frame{border:0;width:100%;height:65vh}
+/* FilePane HTML fills .file-body; other artifact previews keep 65vh. */
+.artifact-frame.file-html{height:100%}

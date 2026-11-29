@@ -1,0 +1,18 @@
+/* A staged editor reference lives inside the composer's own border
+ * (delivery.js .dq-box-main), on the first line beside the textarea. */
+.ac-chip { flex: 0 1 auto; display: inline-flex; align-items: center; gap: 2px; min-width: 0; max-width: 60%;
+  height: 22px; padding: 1px 2px 1px 6px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--secondary); font: var(--fs-sm) var(--app-font-family); }
+.ac-name { flex: 1 1 auto; min-width: 0; display: flex; overflow: hidden; white-space: nowrap; text-align: left;
+  padding: 0; color: var(--foreground); }
+.ac-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ac-range { flex: none; color: var(--muted-foreground); }
+.ac-dirty { flex: none; color: var(--status-warn); }
+.ac-clear { flex: none; width: 18px; height: 18px; }
+.ac-clear svg { width: 12px; height: 12px; }
+/* AG-12: whom the reference goes to, shown when the context has several
+ * Agents; a click moves it. */
+.ac-to { flex: 0 20 auto; min-width: 1.4em; max-width: 6em; padding: 0 3px; border: 0; border-radius: var(--radius-sm); background: transparent;
+  color: var(--muted-foreground); font: var(--fs-sm)/16px var(--app-font-family); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.ac-to:hover { color: var(--foreground); background: color-mix(in srgb, var(--foreground) 8%, transparent); }
+.ac-to:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }

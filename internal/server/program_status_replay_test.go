@@ -1,0 +1,206 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"loom/internal/ptyd"
+)
+
+// fakeSignalPTYD speaks the subset of the ptyd protocol readSignals needs:
+// hello, an attach whose replay already contains the CLI's question while the
+// attach Info still predates it (the load-induced ordering: the reader
+// attaches only after the question was printed), and a current get.
+type fakeSignalPTYD struct {
+	ln          net.Listener
+	attachInfo  ptyd.Info // stale snapshot returned together with attach
+	currentInfo ptyd.Info // current values returned by get at replay finish
+	replay      []byte
+	end         int64
+
+	gets      chan struct{}
+	snapshots chan struct{}
+	conns     map[net.Conn]bool
+	mu        sync.Mutex
+	closed    bool
+	wg        sync.WaitGroup
+}
+
+func newFakeSignalPTYD(t *testing.T, attachInfo, currentInfo ptyd.Info, replay []byte) *fakeSignalPTYD {
+	t.Helper()
+	socket := filepath.Join(t.TempDir(), "ptyd.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeSignalPTYD{
+		ln:          ln,
+		attachInfo:  attachInfo,
+		currentInfo: currentInfo,
+		replay:      replay,
+		end:         int64(len(replay)),
+		gets:        make(chan struct{}, 8),
+		snapshots:   make(chan struct{}, 8),
+		conns:       map[net.Conn]bool{},
+	}
+	f.wg.Add(1)
+	go f.serve()
+	t.Cleanup(func() {
+		f.mu.Lock()
+		f.closed = true
+		for conn := range f.conns {
+			conn.Close()
+		}
+		f.mu.Unlock()
+		ln.Close()
+		f.wg.Wait()
+	})
+	return f
+}
+
+func (f *fakeSignalPTYD) serve() {
+	defer f.wg.Done()
+	for {
+		conn, err := f.ln.Accept()
+		if err != nil {
+			return
+		}
+		f.mu.Lock()
+		if f.closed {
+			f.mu.Unlock()
+			conn.Close()
+			return
+		}
+		f.conns[conn] = true
+		f.wg.Add(1)
+		f.mu.Unlock()
+		go f.handle(conn)
+	}
+}
+
+func (f *fakeSignalPTYD) handle(conn net.Conn) {
+	defer f.wg.Done()
+	defer conn.Close()
+	defer func() { f.mu.Lock(); delete(f.conns, conn); f.mu.Unlock() }()
+	if _, _, err := ptyd.ReadFrame(conn); err != nil { // hello request
+		return
+	}
+	if ptyd.WriteJSON(conn, ptyd.Response{OK: true, Version: ptyd.Version, PID: 4242}) != nil {
+		return
+	}
+	for {
+		_, b, err := ptyd.ReadFrame(conn)
+		if err != nil {
+			return
+		}
+		var req ptyd.Request
+		if json.Unmarshal(b, &req) != nil {
+			return
+		}
+		switch req.Op {
+		case "attach":
+			if ptyd.WriteJSON(conn, ptyd.Response{OK: true, Terminal: &f.attachInfo}) != nil {
+				return
+			}
+			f.mu.Lock()
+			end := f.end
+			f.mu.Unlock()
+			from := int64(0)
+			if req.Since != nil && *req.Since >= 0 && *req.Since <= end {
+				from = *req.Since
+			}
+			snap := ptyd.Event{Type: "snapshot", Offset: from, End: &end}
+			if ptyd.WriteJSON(conn, snap) != nil {
+				return
+			}
+			select {
+			case f.snapshots <- struct{}{}:
+			default:
+			}
+			if ptyd.WriteFrame(conn, ptyd.FrameData, f.replay[from:]) != nil {
+				return
+			}
+			// Keep the stream open like a live terminal until the test ends.
+			for {
+				if _, _, err := ptyd.ReadFrame(conn); err != nil {
+					return
+				}
+			}
+		case "get":
+			f.gets <- struct{}{}
+			info := f.currentInfo
+			if ptyd.WriteJSON(conn, ptyd.Response{OK: true, Terminal: &info}) != nil {
+				return
+			}
+		}
+	}
+}
+
+// A reader that attaches after the CLI asked its question must date the
+// signals found in the replay from the daemon's current Info, not from the
+// stale Info captured at attach. Before the fix the stale zero NotifyAt wiped
+// the notification and the stale OutputAt predated the user's input, so a
+// waiting CLI was reported as 空闲/done under load.
+func TestReadSignalsReplayUsesCurrentInfo(t *testing.T) {
+	base := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	attachInfo := ptyd.Info{ID: "term-1", Alive: true, OutputAt: base, InputAt: base}
+	currentInfo := ptyd.Info{
+		ID:       "term-1",
+		Alive:    true,
+		OutputAt: base.Add(time.Second),
+		InputAt:  base.Add(2 * time.Second),
+		NotifyAt: base.Add(time.Second),
+	}
+	// An OSC 7501 blocked report followed by an OSC 9 notification, both
+	// already buffered when the reader attaches.
+	replay := []byte("\x1b]7501;state=blocked:app=claude-code\x1b\\\x1b]9;needs you\x07")
+	fake := newFakeSignalPTYD(t, attachInfo, currentInfo, replay)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	s := &Server{
+		PTY:         &ptyd.Client{Socket: fake.ln.Addr().String()},
+		ctx:         ctx,
+		cancel:      cancel,
+		signalWatch: map[string]*signalWatch{},
+	}
+
+	seen := s.terminalSignals("term-1", "", true)
+	if !seen.ok {
+		t.Fatal("replay signals never became ready")
+	}
+	if seen.status.State != "blocked" {
+		t.Fatalf("replay status = %q, want blocked", seen.status.State)
+	}
+	if !seen.status.At.Equal(currentInfo.OutputAt) {
+		t.Fatalf("blocked status At = %s, want current OutputAt %s", seen.status.At, currentInfo.OutputAt)
+	}
+	if !seen.notifyAt.Equal(currentInfo.NotifyAt) {
+		t.Fatalf("replay notifyAt = %s, want current NotifyAt %s", seen.notifyAt, currentInfo.NotifyAt)
+	}
+
+	// The fresh values come from a get issued when the replay finishes.
+	select {
+	case <-fake.gets:
+	case <-time.After(2 * time.Second):
+		t.Fatal("finishReplay did not refresh the terminal info")
+	}
+
+	cancel()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s.signalMu.Lock()
+		_, alive := s.signalWatch["term-1"]
+		s.signalMu.Unlock()
+		if !alive {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("readSignals goroutine did not stop after context cancel")
+}

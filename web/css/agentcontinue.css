@@ -1,0 +1,32 @@
+/* v1.45 automatic continuation: compact status text in the existing agent
+   row / tab-strip status position, plus the drawer's per-run switch. */
+.continue-chip {
+  flex: none; display: inline-flex; align-items: center; height: 14px; padding: 0 4px; margin: 0 1px; box-sizing: border-box;
+  font: var(--fs-xs)/1 var(--font-mono); font-variant-numeric: tabular-nums; color: var(--muted-foreground);
+  border: 1px solid color-mix(in srgb, var(--muted-foreground) 35%, var(--border)); border-radius: var(--radius-xs);
+  white-space: nowrap;
+}
+.continue-chip.warn { color: var(--agent-question-text); border-color: color-mix(in srgb, var(--agent-question) 45%, var(--border)); }
+.continue-chip.bad { color: var(--agent-error); border-color: color-mix(in srgb, var(--agent-error) 45%, var(--border)); }
+.tab .continue-chip { margin: 0 2px 0 0; }
+.t-row .continue-chip { margin-left: 2px; }
+
+.dr-continue { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--fs-sm); }
+.dr-continue .dc-switches { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.dr-continue .dc-label { color: var(--muted-foreground); }
+.dr-continue .dc-name { color: var(--muted-foreground); margin-right: 4px; }
+.dr-continue .dc-note { color: var(--muted-foreground); }
+.dr-continue .dc-auto { align-self: flex-start; padding: 0; border: 0; background: none; font: inherit; color: var(--muted-foreground); cursor: pointer; }
+.dr-continue .dc-auto:hover { color: var(--foreground); text-decoration: underline; }
+.dr-continue .dc-auto:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; border-radius: var(--radius-xs); }
+.dr-continue .dc-auto-list { display: flex; flex-direction: column; gap: 2px; max-height: 160px; overflow: auto; margin: 0; padding: 0; list-style: none; }
+.dr-continue .dc-auto-list li { display: flex; gap: 6px; align-items: baseline; min-width: 0; }
+.dr-continue .dc-auto-list .when { flex: none; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.dr-continue .dc-auto-row { display: flex; flex-direction: column; gap: 3px; }
+.dr-continue .dc-auto-list[hidden] { display: none; }
+
+.terminal-continue { display: inline-flex; align-items: center; gap: 4px; color: var(--agent-error); font-size: var(--fs-sm); }
+.t-row.agent-row.has-terminal-continue { height: auto; min-height: var(--density-row); flex-wrap: wrap; padding-top: 3px; padding-bottom: 3px; }
+.agent-row .terminal-continue { order: 20; flex: 1 0 100%; min-width: 0; max-width: 100%; flex-wrap: wrap; padding: 2px 0; }
+.agent-row .terminal-continue > span { flex: 0 0 100%; white-space: normal; overflow-wrap: anywhere; }
+.ov-cell > .terminal-continue { padding: 6px 10px; flex-wrap: wrap; }

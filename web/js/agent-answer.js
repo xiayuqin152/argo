@@ -1,0 +1,364 @@
+// 「本轮回答」 (FT2-01) and 「复制回答 Markdown」 (FT2-02): an on-demand,
+// read-only layer over GET /api/agents/{run}/answer, opened from the pane's
+// 会话操作 menu, an Agent row's menu or the command palette; 「查看计划」
+// (FT76-01) shows a waiting plan in the same layer. Esc closes it;
+// nothing stays on screen. The copy is the native Markdown, not the TUI's
+// hard-wrapped rendering.
+import { h, icon, bus } from './util.js';
+import { api } from './api.js';
+import { activeHostID } from './host-client.js';
+import { app } from './state.js';
+import { displayName } from './agent-name.js';
+import { modal, toast, toastError } from './ui.js';
+import { openExternal } from './bridge.js';
+import { openLocalPath, pathRoute } from './file-links.js';
+import { parseMarkdown } from './markdown-model.js';
+import { autoLabel } from './agentrail-model.js';
+import { answerable, pathSegments, processSummary, answerTables, turnCache, locateHit } from './agent-answer-model.js';
+import { tableView } from './table-view.js';
+import { copyText, copyLater } from './clipboard.js';
+import { findCommitTokens, probeCommits, openCommitMenu, commitHint } from './commit-links.js';
+import { timeNodes } from './time-hints.js';
+import { answerQuote } from './quote-model.js';
+import { chooseQuoteTarget } from './quote-to.js';
+
+export { answerable };
+
+// External sources are tied to the host/workspace where they were opened.
+// A delayed read must never place one host's answer into another host's draft.
+export function checkAnswerSource(src) {
+  if (src.hostID && (src.hostID !== activeHostID() || src.ws !== app.wsId)) throw new Error('主机或工作区已切换，请重新打开回答');
+}
+export async function readAnswer(src, pick = {}) {
+  checkAnswerSource(src);
+  const v = src.session && !src.run?.startsWith('unmanaged:')
+   ? await api.sessionAnswer(src.session.id, { ws: src.ws, engine: src.session.engine, external: src.external ? '1' : undefined })
+   : await api.agentAnswer(src.run, { ...pick, session: src.session?.id });
+  checkAnswerSource(src);
+  return v;
+}
+
+
+// Path links are probed before the layer opens, so no underline appears late.
+const MAX_PROBES = 60;
+
+// src: { run, ws, terminal, ctx } of the Agent the menu was opened on.
+export function answerMenuItems(src) {
+  return [
+    { label: '查看本轮回答', icon: 'eye', onClick: () => openAnswer(src) },
+    { label: '复制回答 Markdown', icon: 'copy', onClick: () => copyAnswer(src) },
+    { label: '转给其他 Agent…', icon: 'send', title: '把这条回答作为引用放进另一个 Agent 的输入框；补一句再发，不会自动发送', onClick: (ev) => forwardAnswer(src, { x: ev?.clientX, y: ev?.clientY }) },
+  ];
+}
+
+// FT2-03: the latest answer (its native Markdown, FT2-02) goes to another
+// Agent of the context as a reference chip, from 「〈A 的标题〉· 最后回答」.
+// view: the answer the layer shows (its turn), else the latest is read.
+export async function forwardAnswer(src, { view = null, x, y, anchor = null } = {}) {
+  let v = view;
+  if (!v) {
+    try { v = await readAnswer(src); } catch (e) { toastError('读取回答失败：', e); return; }
+  }
+  try { checkAnswerSource(src); } catch (e) { toastError('转交失败：', e); return; }
+  const r = answerQuote({ source: src.title || (app.agents.get(src.run) ? displayName(src.run) : 'Agent'), text: v?.text, turn: v?.turn && v.turn < v.turns ? v.turn : 0 });
+  if (r.error) { toast(r.error, 'warn'); return; }
+  chooseQuoteTarget(r.quote, { ctx: src.ctx || app.ui.ctx, exclude: src.terminal, x, y, anchor, title: '转给哪个 Agent' });
+}
+
+// tables: only the answer's tables (FT41-01, 「查看回答里的表格」).
+// turn / prompt pick an earlier turn (FT93-01, a conclusion's jump); none is the latest.
+// hit: a session full-text match in that turn (FT10-02); the layer opens
+// scrolled to it, the hit marked.
+export async function openAnswer(src, { tables = false, turn, prompt, hit = null, caseSensitive = false } = {}) {
+  let v;
+  try { v = await readAnswer(src, { turn, prompt }); } catch (e) { toastError('读取回答失败：', e); return; }
+  const found = tables ? answerTables(v.text) : null;
+  if (found && !found.length) { toast(v.text ? '最近一条回答里没有表格' : '这一轮还没有回答', 'warn'); return; }
+  let ctl;
+  // Each turn is shown with its links probed, so nothing underlines late.
+  const prepare = async (view) => ({ view, link: await linkContext(src, [view.text, ...view.process.map((it) => it.text || '')], () => ctl?.close(null)) });
+  let cur = await prepare(v);
+  try { checkAnswerSource(src); } catch (e) { toastError('读取回答失败：', e); return; }
+  const link = cur.link;
+  const title = src.title || (app.agents.get(src.run) ? displayName(src.run) : '');
+  if (found) {
+    const body = h('div.answer', ...found.map((t) => tableView(t, (c) => inlineNodes(c, link))));
+    await modal({ title: `回答里的表格（${found.length}）${title ? ' · ' + title : ''}`, body, init: (c) => { ctl = c; c.box.classList.add('answer-dialog'); } });
+    return;
+  }
+  const body = h('div.answer');
+  const titleOf = (view) => `${view.turn && view.turn < view.turns ? `第 ${view.turn} 轮回答` : '本轮回答'}${title ? ' · ' + title : ''}`;
+  // Stepping keeps the shown turn until the next one is ready (no loading
+  // state); the turn before the shown one is fetched ahead.
+  const fetchTurn = turnCache((n) => readAnswer(src, { turn: n }).then(prepare), (p) => p.view.turn >= p.view.turns);
+  const prefetch = (view) => { if (view.turn > 1) fetchTurn(view.turn - 1).catch(() => {}); };
+  let seq = 0;
+  const go = async (n) => {
+    if (!n || n < 1 || n > cur.view.turns || n === cur.view.turn) return;
+    clearHit();
+    const mine = ++seq;
+    let next;
+    try { next = await fetchTurn(n); } catch (e) { if (mine === seq) toastError('读取这一轮回答失败：', e); return; }
+    if (mine !== seq || !ctl) return;
+    const nav = document.activeElement?.dataset?.nav;
+    cur = next;
+    show();
+    body.closest('.body')?.scrollTo(0, 0);
+    const again = body.querySelector(`[data-nav="${nav}"]:not(:disabled)`) || body.querySelector('[data-nav]:not(:disabled)');
+    if (nav && again) again.focus();
+    prefetch(cur.view);
+  };
+  const keep = async (button) => {
+    const view = cur.view, part = selectedPart(body);
+    try {
+      const l = await api.addConclusion(src.run, { turn: view.turn, prompt: view.prompt.nativeId, at: view.at || undefined, question: view.prompt.by === 'argo' ? autoLabel(view.prompt) : view.prompt.text || '', text: part || view.text, part: !!part });
+      toast(`${part ? '已把选中部分记为结论' : '已记为结论'}（共 ${l.items.length} 条）`);
+      bus.emit('agent-conclusions', { run: src.run, items: l.items });
+      if (button.isConnected) button.replaceChildren(icon('check'), '已记为结论');
+    } catch (e) { toastError('记为结论失败：', e); }
+  };
+  const show = () => {
+    const view = cur.view;
+    const keepBtn = h('button.btn.answer-keep', {
+      type: 'button', hidden: !!src.session, disabled: !view.text || !view.prompt?.nativeId || !view.turn,
+      title: '把这一轮回答记为结论；先选中回答里的一段文字，就只记选中部分',
+      onclick: (e) => keep(e.currentTarget),
+    }, icon('pin'), selectedPart(body) ? '记选中部分' : '记为结论');
+    const copy = h('button.btn.answer-copy', { type: 'button', disabled: !view.text, onclick: () => copyText(view.text, '已复制回答 Markdown') }, icon('copy'), '复制 Markdown');
+    const forward = h('button.btn.answer-forward', { type: 'button', disabled: !view.text, title: '把这条回答作为引用放进另一个 Agent 的输入框；不会自动发送',
+      onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); ctl?.close(null); void forwardAnswer(src, { view, x: r.left, y: r.bottom }); } }, icon('send'), '转给其他 Agent…');
+    const nav = view.turns > 1 ? h('div.answer-nav', { role: 'group', 'aria-label': '切换回合' },
+      h('button.btn.sm', { type: 'button', 'data-nav': 'prev', disabled: view.turn <= 1, title: '上一轮 (←)', onclick: () => go(view.turn - 1) }, '上一轮'),
+      h('span.answer-turn', { 'aria-live': 'polite' }, `${view.turn}/${view.turns}`),
+      h('button.btn.sm', { type: 'button', 'data-nav': 'next', disabled: view.turn >= view.turns, title: '下一轮 (→)', onclick: () => go(view.turn + 1) }, '下一轮')) : null;
+    const note = !view.text || view.final ? null
+      : view.turn < view.turns ? '这一轮在这段回答之后还有步骤，这是它最后一段回答' : 'Agent 还在继续，这是目前最后一段回答';
+    body.replaceChildren(...[
+      h('div.answer-head', promptLine(view.prompt), nav, keepBtn, copy, forward),
+      view.process.length ? h('details.answer-process', h('summary', processSummary(view.process)), ...view.process.map((it, i) => processItem(it, cur.link, i))) : null,
+      note ? h('div.answer-note', note) : null,
+      view.text ? h('div.answer-body.md', ...renderMarkdown(view.text, cur.link)) : h('p.answer-empty', '这一轮还没有回答')].filter(Boolean));
+    const head = ctl?.box.querySelector('header h2');
+    if (head) head.textContent = titleOf(view);
+  };
+  show();
+  // 「记为结论」 says whether it keeps only the selected part.
+  const onSelection = () => {
+    const btn = body.querySelector('.answer-keep');
+    if (!btn || btn.disabled) return;
+    const label = selectedPart(body) ? '记选中部分' : '记为结论';
+    if (btn.lastChild?.textContent !== label) btn.replaceChildren(icon('pin'), label);
+  };
+  const onKey = (e) => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); go(cur.view.turn + (e.key === 'ArrowLeft' ? -1 : 1)); }
+  };
+  document.addEventListener('selectionchange', onSelection);
+  const at = hit ? locateHit(cur.view, hit, { caseSensitive }) : null;
+  if (hit && !at) toast('这一轮里没有找到那条消息，已打开这一轮', 'warn');
+  await modal({ title: titleOf(cur.view), body, init: (c) => {
+    ctl = c; c.box.classList.add('answer-dialog'); c.box.addEventListener('keydown', onKey); prefetch(cur.view);
+    if (at) requestAnimationFrame(() => revealHit(body, at, caseSensitive));
+  } });
+  ctl = null;
+  clearHit();
+  document.removeEventListener('selectionchange', onSelection);
+}
+
+// FT10-02: revealHit opens the part locateHit found (unfolding the process
+// for one of its messages), scrolls the layer to the first occurrence of the
+// hit there and marks it: a CSS highlight where the engine has one, the
+// part's outline always.
+function revealHit(body, at, caseSensitive) {
+  const el = at.where === 'prompt' ? body.querySelector('.answer-prompt')
+    : at.where === 'answer' ? body.querySelector('.answer-body')
+      : body.querySelector(`.answer-process [data-item="${at.index}"]`);
+  if (!el) return false;
+  const fold = el.closest('details');
+  if (fold) fold.open = true;
+  el.classList.add('answer-hit');
+  const range = textRange(el, at.term, caseSensitive);
+  const box = body.closest('.body') || body;
+  const rect = (range || el).getBoundingClientRect();
+  box.scrollTop += rect.top - box.getBoundingClientRect().top - box.clientHeight / 3;
+  if (range && globalThis.CSS?.highlights && globalThis.Highlight) CSS.highlights.set('answer-hit', new Highlight(range));
+  return true;
+}
+
+function clearHit() { globalThis.CSS?.highlights?.delete('answer-hit'); }
+
+// textRange is the first occurrence of term in el's text, across inline
+// elements (a hit half in **bold**), or null.
+function textRange(el, term, caseSensitive) {
+  const fold = (s) => (caseSensitive ? s : s.toLowerCase());
+  const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  let all = '';
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) { nodes.push({ n, at: all.length }); all += n.data; }
+  const start = fold(all).indexOf(fold(term));
+  if (start < 0) return null;
+  const end = start + term.length;
+  const place = (i, isEnd) => {
+    const k = nodes.findLastIndex((x) => (isEnd ? x.at < i : x.at <= i));
+    return k < 0 ? null : [nodes[k].n, i - nodes[k].at];
+  };
+  const a = place(start, false), b = place(end, true);
+  if (!a || !b) return null;
+  const range = document.createRange();
+  range.setStart(...a);
+  range.setEnd(...b);
+  return range;
+}
+
+// promptLine is the turn's message: the user's own, or Argo's automatic one
+// (FT50-01) shown by its label.
+function promptLine(p) {
+  if (p?.by === 'argo') return h('div.answer-prompt', { title: p.error || '' }, h('span.argo-tag', autoLabel(p)));
+  return p ? h('div.answer-prompt', { title: p.text }, h('span.answer-you', '你'), oneLine(p.text)) : h('div.answer-prompt');
+}
+
+// selectedPart is the text the user selected inside the shown answer, or ''.
+function selectedPart(body) {
+  const sel = document.getSelection();
+  const answer = body.querySelector('.answer-body');
+  if (!sel || sel.isCollapsed || !answer || !answer.contains(sel.anchorNode) || !answer.contains(sel.focusNode)) return '';
+  return sel.toString().trim();
+}
+
+// FT76-01 「查看计划」: the plan a waiting ExitPlanMode call asks to approve,
+// read again from the native record by its call id, in the same Markdown
+// layer. Approval stays in the terminal (D69): the layer only leads there.
+// src: { run, ws, terminal, ctx, plan, toTerminal }.
+export async function openPlan(src) {
+  let v;
+  try { v = await api.agentPlan(src.run, src.plan); } catch (e) { toastError('读取计划失败：', e); return; }
+  let ctl;
+  const link = await linkContext(src, [v.text], () => ctl?.close(null));
+  const title = app.agents.get(src.run) ? displayName(src.run) : '';
+  const copy = h('button.btn.answer-copy', { type: 'button', onclick: () => copyText(v.text, '已复制计划 Markdown') }, icon('copy'), '复制 Markdown');
+  const body = h('div.answer',
+    h('div.answer-head', h('div.answer-prompt', '等你批准这份计划；批准、拒绝或修改都在终端里'), copy),
+    h('div.answer-body.md', ...renderMarkdown(v.text, link)));
+  await modal({ title: title ? `计划 · ${title}` : '计划', body,
+    buttons: src.terminal ? [{ label: '去终端批准', primary: true, onClick: () => { src.toTerminal?.(); } }] : [],
+    init: (c) => { ctl = c; c.box.classList.add('answer-dialog'); } });
+}
+
+// Links in a layer's Markdown: local paths that exist and commit ids loomd
+// confirms (FT80-01), probed before the layer opens so nothing underlines late.
+async function linkContext(src, texts, close) {
+  const info = app.terms.get(src.terminal);
+  const cwd = info?.cwdNow || info?.cwd || '';
+  const run = info?.agent?.run;
+  const commitSrc = { ws: src.ws, dir: cwd, ctx: src.ctx, leave: close, ...(run ? { run } : {}) };
+  const [routes, commits] = src.ws === app.wsId
+    ? await Promise.all([probePaths(texts, cwd, src), probeCommits(commitSrc, texts.flatMap((t) => findCommitTokens(t).map((c) => c.text)))])
+    : [new Map(), new Map()];
+  return { cwd, ctx: src.ctx, routes, commits, commitSrc, open: (file) => { close(); openLocalPath({ ws: src.ws, terminal: src.terminal, ctx: src.ctx, ...file }); } };
+}
+
+// The menu and palette copy runs inside the click: WebKit refuses a clipboard
+// write after an await, so the text goes to the clipboard as a promise.
+export async function copyAnswer(source) {
+  const src = typeof source === 'string' ? { run: source } : source;
+  const text = readAnswer(src).then((v) => { if (!v.text) throw new Error('这一轮还没有回答'); return v.text; });
+  try { await copyLater(text); toast('已复制回答 Markdown'); }
+  catch (e) { toastError('复制回答失败：', e); }
+}
+
+
+const oneLine = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+
+async function probePaths(texts, cwd, src) {
+  const routes = new Map();
+  const files = new Set();
+  for (const text of texts) for (const seg of pathSegments(text, cwd, app.home)) if (seg.abs) files.add(seg.abs);
+  await Promise.all([...files].slice(0, MAX_PROBES).map(async (path) => {
+    const route = await pathRoute({ ws: src.ws, terminal: src.terminal, path });
+    if (route) routes.set(path, route);
+  }));
+  return routes;
+}
+
+function processItem(it, link, i) {
+  if (it.type === 'steps') {
+    return h('ul.answer-steps', ...(it.steps || []).map((s) => h('li', { title: s.Text }, h('span.answer-tool', s.Role), ' ', oneLine(s.Text))));
+  }
+  return h('div.answer-msg', { dataset: { item: String(i) } }, h('div.answer-role', it.role === 'user' ? '你' : it.label || 'Agent'), h('div.md', ...renderMarkdown(it.text || '', link)));
+}
+
+// Feature modules turn spans of plain answer text into links (FT80-02: a
+// bare 「!1651」 MR number). fn(text, {cwd, ctx}) → [{start, end, title,
+// open(ev)}]; overlapping or broken results are dropped.
+const textLinkers = [];
+export function registerAnswerTextLinks(fn) { textLinkers.push(fn); }
+function linkedText(text, link) {
+  const spans = [];
+  for (const fn of textLinkers) {
+    try { spans.push(...(fn(text, { cwd: link.cwd, ctx: link.ctx }) || [])); } catch (e) { reportError(e); }
+  }
+  spans.sort((a, b) => a.start - b.start);
+  const out = [];
+  let at = 0;
+  for (const sp of spans) {
+    if (!Number.isInteger(sp.start) || !(sp.end > sp.start) || sp.start < at || sp.end > text.length) continue;
+    if (sp.start > at) out.push(...timeNodes(text.slice(at, sp.start)));
+    out.push(h('a.answer-link', { href: '#', title: sp.title || '', onclick: (e) => { e.preventDefault(); sp.open(e); } }, text.slice(sp.start, sp.end)));
+    at = sp.end;
+  }
+  if (at < text.length || !out.length) out.push(...timeNodes(text.slice(at)));
+  return out;
+}
+
+// Text nodes only; local paths that exist become links through the same
+// route as a terminal path link, confirmed commit ids open the commit menu,
+// zoned times get a hover hint (FT91-01).
+function withPaths(text, link) {
+  return pathSegments(text, link.cwd, app.home).flatMap((seg) => {
+    const route = seg.abs && link.routes.get(seg.abs);
+    if (!route) return withCommits(seg.text, link);
+    return h('a.answer-path', { href: '#', title: `${route === 'preview' ? '预览' : '在 VS Code 中打开'} ${seg.abs}`,
+      onclick: (e) => { e.preventDefault(); link.open({ path: seg.abs, line: seg.line, column: seg.col }); } }, seg.text);
+  });
+}
+
+function withCommits(text, link) {
+  const out = [];
+  let at = 0;
+  for (const t of link.commits.size ? findCommitTokens(text) : []) {
+    const c = link.commits.get(t.text);
+    if (!c) continue;
+    if (t.start > at) out.push(...linkedText(text.slice(at, t.start), link));
+    out.push(h('a.answer-commit', { href: '#', title: `${commitHint(c)}，单击打开菜单`,
+      onclick: (e) => { e.preventDefault(); openCommitMenu(c, e, link.commitSrc, () => e.target.focus()); } }, t.text));
+    at = t.end;
+  }
+  if (at < text.length || !out.length) out.push(...linkedText(text.slice(at), link));
+  return out;
+}
+
+function inlineNodes(nodes, link) {
+  return nodes.flatMap((n) => {
+    switch (n.type) {
+      case 'code': return [h('code', ...withPaths(n.text, link))];
+      case 'strong': return [h('strong', ...inlineNodes(n.children, link))];
+      case 'em': return [h('em', ...inlineNodes(n.children, link))];
+      case 'link': return [h('a', { href: n.href, rel: 'noopener noreferrer', target: '_blank', onclick: (e) => { e.preventDefault(); openExternal(n.href); } }, ...inlineNodes(n.children, link))];
+      default: return withPaths(n.text, link);
+    }
+  });
+}
+
+function renderMarkdown(text, link) {
+  return parseMarkdown(text).map(function block(b) {
+    switch (b.type) {
+      case 'code': return h('pre.md-code', h('code', b.text));
+      case 'heading': return h(`div.md-h.md-h${Math.min(b.level, 4)}`, { role: 'heading', 'aria-level': String(Math.min(b.level + 2, 6)) }, ...inlineNodes(b.inline, link));
+      case 'list': return h(b.ordered ? 'ol' : 'ul', b.ordered && b.start !== 1 ? { start: String(b.start) } : {}, ...b.items.map((it) => h('li', ...inlineNodes(it, link))));
+      case 'quote': return h('blockquote', ...b.blocks.map(block));
+      case 'table': return tableView(b, (c) => inlineNodes(c, link));
+      case 'rule': return h('hr');
+      default: return h('p', ...inlineNodes(b.inline, link));
+    }
+  });
+}

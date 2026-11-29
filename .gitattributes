@@ -1,0 +1,4 @@
+internal/server/testdata/*.bin binary
+internal/ptyd/testdata/*.bin binary
+# npm darkreader@4.9.134 is published with CRLF; keep upstream bytes intact.
+mac/Resources/browser/darkreader.js whitespace=cr-at-eol

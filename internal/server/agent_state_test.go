@@ -1,0 +1,364 @@
+package server
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
+	"loom/internal/agent/state"
+	"loom/internal/agent/store"
+	"loom/internal/ptyd"
+)
+
+// cardOf is the run's card in /api/agents. A run whose first read is still in
+// flight after firstLoadWait is left out of the listing and announced by an
+// event when the read ends (listAgents), so a loaded machine can answer with
+// no card at all: the card is waited for, not assumed.
+func cardOf(t *testing.T, e *env, ws, run string) agentCard {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var cards []agentCard
+		e.api(http.MethodGet, "/api/agents?ws="+ws, nil, &cards)
+		for _, c := range cards {
+			if c.Run == run {
+				return c
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no card for %s in %+v", run, cards)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitCard polls the run's card until ok accepts it.
+func waitCard(t *testing.T, e *env, ws, run string, ok func(agentCard) bool) agentCard {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		c := cardOf(t, e, ws, run)
+		if ok(c) {
+			return c
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("card never matched: %+v", c.View)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func sendHook(t *testing.T, m map[string]any) {
+	t.Helper()
+	b, _ := json.Marshal(m)
+	if err := providers.ReceiveHook(strings.NewReader(string(b))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A corrupted attention.json is not the same as an absent one: the cooldown
+// and the per-error mark would silently restart from zero. The read error is
+// kept on the run, automatic continuation refuses to type, and the caller gets
+// the real cause with an actionable next step.
+func TestCorruptAttentionMarksAreVisibleAndPauseAutoContinue(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	c := e.s.continues
+	_, _ = c.updateSettings(boolPtr(true), nil, nil)
+	run := "run-marks"
+	testRun(t, run)
+	dir, err := store.Dir(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, marksFile), []byte(`{"seen_at":`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e.s.agents.forget(map[string]bool{}) // force the next read from the corrupt file
+	r, err := e.s.agents.entry(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.marksErr == nil {
+		t.Fatal("the corrupt attention.json was swallowed")
+	}
+	msg := marksErrorMessage(r.manifest.ID, r.marksErr)
+	if !strings.Contains(msg, marksFile) || !strings.Contains(msg, "argo state restore runs") || !strings.Contains(msg, "自动续跑已暂停") {
+		t.Fatalf("message = %q", msg)
+	}
+
+	// Plan continuation must not write the PTY; the failure is reported.
+	plan := &model.Plan{Items: []model.PlanItem{{Text: "a", Status: model.PlanPending}}, Done: 0, Total: 1}
+	t0 := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+	writes := stubContinue(t, ptyd.Info{ID: "term-marks", Alive: true}, nil, doneView(t0, plan), nil)
+	var notices []string
+	e.s.ContinueNotice = func(ws, run, status, body string) { notices = append(notices, status+":"+body) }
+	c.handleDone("ws1", run)
+	if len(*writes) != 0 {
+		t.Fatalf("an unreadable attention.json still wrote %q", *writes)
+	}
+	if len(notices) != 1 || !strings.Contains(notices[0], marksFile) {
+		t.Fatalf("notices = %q", notices)
+	}
+	st, err := c.stateFor(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Plan.Status != "failed" || !strings.Contains(st.Plan.Reason, marksFile) {
+		t.Fatalf("state = %+v", st.Plan)
+	}
+
+	// An absent file is still the normal first-run case.
+	run2 := "run-no-marks"
+	testRun(t, run2)
+	r2, err := e.s.agents.entry(run2)
+	if err != nil || r2.marksErr != nil {
+		t.Fatalf("absent marks: err=%v marksErr=%v", err, r2.marksErr)
+	}
+}
+
+func TestAgentStatesThroughTheAPI(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{LoadEvery: 10 * time.Millisecond, PollEvery: 50 * time.Millisecond})
+	fakeAgent(t, e)
+	bin := filepath.Dir(e.s.Exe)
+	write(t, filepath.Join(bin, "fakecc"), "#!/bin/sh\necho \"fake-agent launch=$LOOM_LAUNCH_ID\"\nexec sleep 60\n")
+	write(t, filepath.Join(bin, "fakeexit"), "#!/bin/sh\necho bye\n")
+	os.Chmod(filepath.Join(bin, "fakeexit"), 0755)
+	write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"), `{"profiles":[{"name":"Fake CC","engine":"claude","command":"fakecc"},{"name":"Fake Exit","engine":"claude","command":"fakeexit"}]}`)
+	// The user's global Claude settings must survive the whole launch.
+	settings := filepath.Join(e.home, ".claude", "settings.json")
+	write(t, settings, `{"hooks":{},"model":"mine"}`)
+	sum := func() [32]byte {
+		b, err := os.ReadFile(settings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sha256.Sum256(b)
+	}
+	before := sum()
+
+	a, _ := e.repos()
+	ws := e.workspace(a)
+	var term terminalView
+	e.api(http.MethodPost, "/api/agents", map[string]any{"ws": ws, "cwd": a, "profile": "Fake CC"}, &term)
+	run := term.Agent.Run
+	m, err := store.Manifest(run)
+	if err != nil || m.LaunchID == "" {
+		t.Fatalf("manifest launch id: %+v %v", m, err)
+	}
+	conn, _, err := e.dial("/api/terminals/"+term.ID+"/io", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	readScreen(t, conn, "fake-agent launch="+m.LaunchID)
+
+	if c := cardOf(t, e, ws, run); c.State != state.Done || c.Text != "空闲" || c.Unread || c.Attention != 0 {
+		t.Fatalf("new card: %+v", c.View)
+	}
+	t.Setenv("LOOM_RUN_ID", run)
+	t.Setenv("LOOM_LAUNCH_ID", m.LaunchID)
+	sendHook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": m.RootSessionID, "source": "startup"})
+	sendHook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": m.RootSessionID})
+	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Working && c.Attention == 1 })
+
+	// CwdChanged follows into the summary and both detail views.
+	moved := filepath.Join(a, "sub")
+	sendHook(t, map[string]any{"hook_event_name": "CwdChanged", "session_id": m.RootSessionID, "old_cwd": a, "new_cwd": moved})
+	waitCard(t, e, ws, run, func(c agentCard) bool { return c.CWD == moved })
+	var movedTeam teamView
+	e.api(http.MethodGet, "/api/agents/"+run, nil, &movedTeam)
+	var movedMember memberDetail
+	e.api(http.MethodGet, "/api/agents/"+run+"/members/"+m.RootSessionID, nil, &movedMember)
+	if movedTeam.CWD != moved || movedMember.CWD != moved {
+		t.Fatalf("cwd: team=%q member=%q, want %q", movedTeam.CWD, movedMember.CWD, moved)
+	}
+
+	// Stop is done, after the 1.5 s debounce, and unread until seen.
+	sendHook(t, map[string]any{"hook_event_name": "Stop", "session_id": m.RootSessionID})
+	stopped := time.Now()
+	c := waitCard(t, e, ws, run, func(c agentCard) bool { return c.State != state.Working })
+	if time.Since(stopped) < state.Debounce-100*time.Millisecond {
+		t.Fatalf("done shown after %s", time.Since(stopped))
+	}
+	if c.State != state.Done || c.Status == "waiting" || !c.Unread || c.Attention != 2 || c.Text != "已完成" {
+		t.Fatalf("after Stop: status=%s %+v", c.Status, c.View)
+	}
+	var team teamView
+	e.api(http.MethodPost, "/api/agents/"+run+"/seen", nil, &team)
+	if team.Unread || team.State != state.Done {
+		t.Fatalf("seen: %+v", team.View)
+	}
+
+	// A permission request is waiting at once; reset clears it.
+	sendHook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": m.RootSessionID})
+	time.Sleep(5 * time.Millisecond)
+	sendHook(t, map[string]any{"hook_event_name": "PermissionRequest", "session_id": m.RootSessionID, "tool_name": "Bash", "tool_input": map[string]any{"command": "make deploy"}})
+	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Waiting && c.Attention == 5 && c.Ask != nil })
+	// A late event of another launch is dropped.
+	t.Setenv("LOOM_LAUNCH_ID", "stale")
+	sendHook(t, map[string]any{"hook_event_name": "StopFailure", "session_id": m.RootSessionID, "error": "rate_limit"})
+	time.Sleep(50 * time.Millisecond)
+	if c := cardOf(t, e, ws, run); c.State != state.Waiting {
+		t.Fatalf("stale launch changed the state: %+v", c.View)
+	}
+	e.api(http.MethodPost, "/api/agents/"+run+"/reset", nil, &team)
+	if team.State != state.Done || team.Unread {
+		t.Fatalf("reset: %+v", team.View)
+	}
+	if c := cardOf(t, e, ws, run); c.State != state.Done {
+		t.Fatalf("card after reset: %+v", c.View)
+	}
+	var marks agentMarks
+	if err := store.Read(run, marksFile, &marks); err != nil || marks.ResetAt.IsZero() || marks.SeenAt.IsZero() {
+		t.Fatalf("marks: %+v %v", marks, err)
+	}
+	t.Setenv("LOOM_LAUNCH_ID", m.LaunchID)
+	time.Sleep(5 * time.Millisecond)
+	sendHook(t, map[string]any{"hook_event_name": "StopFailure", "session_id": m.RootSessionID, "error": "server_error", "error_details": "503"})
+	c = waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Error })
+	if c.Text != "上游出错" || c.Attention != 4 {
+		t.Fatalf("StopFailure: %+v", c.View)
+	}
+
+	// Access control and unknown runs.
+	if w := e.do(http.MethodPost, "/api/agents/"+run+"/reset", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("reset without token: %d", w.Code)
+	}
+	for _, bad := range []string{"..%2F..%2Fetc", "20990101-000000-deadbeef"} {
+		if w := e.do(http.MethodPost, "/api/agents/"+bad+"/reset", nil, bearer); w.Code != http.StatusNotFound {
+			t.Fatalf("reset %s: %d", bad, w.Code)
+		}
+	}
+
+	// A PTY that exits without a native stop settles as done(interrupted).
+	var gone terminalView
+	e.api(http.MethodPost, "/api/agents", map[string]any{"ws": ws, "cwd": a, "profile": "Fake Exit"}, &gone)
+	t.Setenv("LOOM_RUN_ID", gone.Agent.Run)
+	gm, _ := store.Manifest(gone.Agent.Run)
+	t.Setenv("LOOM_LAUNCH_ID", gm.LaunchID)
+	sendHook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": gm.RootSessionID})
+	c = waitCard(t, e, ws, gone.Agent.Run, func(c agentCard) bool { return c.State == state.Done && c.Interrupted })
+	if c.Text != "已中断" {
+		t.Fatalf("exited PTY: %+v", c.View)
+	}
+	if sum() != before {
+		t.Fatal("~/.claude/settings.json changed")
+	}
+}
+
+func TestCompactingAndAgentCwdInViews(t *testing.T) {
+	t.Parallel()
+	lead := model.Agent{ID: "root", Status: model.Active, Compacting: true, Cwd: "/repo/sub"}
+	snap := model.Snapshot{Agents: []model.Agent{lead, {ID: "w", ParentID: "root", Status: model.Active, Cwd: "/repo/other", Compacting: true}}}
+	if text, tone := memberNow(snap, lead, "claude", time.Now()); text != "压缩中" || tone != toneActive {
+		t.Fatalf("compacting now = %q %q", text, tone)
+	}
+	v := buildTeam(model.Manifest{ID: "run", CWD: "/repo"}, "term", snap, time.Now(), "")
+	if v.CWD != "/repo/sub" || !v.Compacting {
+		t.Fatalf("team follows agent cwd/compaction: %+v", v)
+	}
+	if len(v.Members) != 1 || v.Members[0].CWD != "/repo/other" || !v.Members[0].Compacting {
+		t.Fatalf("member cwd/compaction: %+v", v.Members)
+	}
+}
+
+func TestSummarizeAndDetailCarryAgentCwd(t *testing.T) {
+	t.Parallel()
+	snap := model.Snapshot{Agents: []model.Agent{
+		{ID: "root", Status: model.Active, Cwd: "/ws/b"},
+		{ID: "w", ParentID: "root", Status: model.Active, Cwd: "/ws/c"},
+	}}
+	m := model.Manifest{ID: "run", CWD: "/ws/a"}
+	v := buildTeam(m, "term", snap, time.Now(), "")
+	if v.CWD != "/ws/b" {
+		t.Fatalf("team cwd = %q", v.CWD)
+	}
+	if card := summarize(v); card.CWD != "/ws/b" {
+		t.Fatalf("card cwd = %q", card.CWD)
+	}
+	d, ok := buildMember(m, snap, "w")
+	if !ok || d.CWD != "/ws/c" {
+		t.Fatalf("member cwd = %q", d.CWD)
+	}
+}
+
+func TestAgentEventSentDropsIdenticalRevisions(t *testing.T) {
+	sent := agentEventSent{}
+	ev := agentEvent{Run: "r", WS: "w", Revision: "rev1", State: "done"}
+	if sent.duplicate(ev) {
+		t.Fatal("first state event treated as duplicate")
+	}
+	sent.record(ev)
+	if !sent.duplicate(ev) {
+		t.Fatal("identical revision would be pushed again")
+	}
+	if sent.duplicate(agentEvent{Run: "r", WS: "w", Revision: "rev2", State: "done"}) {
+		t.Fatal("a changed revision was dropped")
+	}
+	if sent.duplicate(agentEvent{Run: "r", WS: "w", Revision: "rev1", State: "working"}) {
+		t.Fatal("a changed state on the same revision was dropped")
+	}
+	// Bare signals, removals and PTY restarts are never deduplicated.
+	if sent.duplicate(agentEvent{Run: "r", WS: "w"}) {
+		t.Fatal("a bare change signal was dropped")
+	}
+	if sent.duplicate(agentEvent{Run: "r", WS: "w", Removed: true}) {
+		t.Fatal("a removal was dropped")
+	}
+	if sent.duplicate(agentEvent{Run: "r", WS: "w", ptyRestarted: true}) {
+		t.Fatal("a PTY restart was dropped")
+	}
+	sent.record(agentEvent{Run: "r", WS: "w", Removed: true})
+	if len(sent) != 0 {
+		t.Fatalf("removal left state behind: %+v", sent)
+	}
+	if sent.duplicate(ev) {
+		t.Fatal("a state after removal was dropped")
+	}
+}
+
+// FT118-04: /clear shows on the card and the session view as `cleared`.
+func TestClearedReachesTheCard(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{LoadEvery: 10 * time.Millisecond, PollEvery: time.Hour})
+	fakeAgent(t, e)
+	a, _ := e.repos()
+	ws := e.workspace(a)
+	var term terminalView
+	e.api(http.MethodPost, "/api/agents", map[string]any{"ws": ws, "cwd": a, "profile": "Fake CC"}, &term)
+	run := term.Agent.Run
+	m, err := store.Manifest(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_RUN_ID", run)
+	t.Setenv("LOOM_LAUNCH_ID", m.LaunchID)
+	sendHook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": m.RootSessionID, "source": "startup"})
+	if c := cardOf(t, e, ws, run); c.Cleared != nil {
+		t.Fatalf("cleared before /clear: %v", c.Cleared)
+	}
+	const fresh = "6a1f0c2e-2222-4333-8444-955566667777"
+	sendHook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": fresh, "source": "clear",
+		"transcript_path": filepath.Join(e.home, ".claude", "projects", "p", fresh+".jsonl")})
+	c := waitCard(t, e, ws, run, func(c agentCard) bool { return c.Cleared != nil })
+	var v teamView
+	e.api(http.MethodGet, "/api/agents/"+run, nil, &v)
+	if v.Cleared == nil || !v.Cleared.Equal(*c.Cleared) {
+		t.Fatalf("session view cleared = %v, card %v", v.Cleared, c.Cleared)
+	}
+}

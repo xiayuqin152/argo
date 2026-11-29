@@ -1,0 +1,490 @@
+// The page's copy of internal/redact (D79) for text the page itself keeps
+// beyond a reload: 「最近的提示」 in sessionStorage (FT134-03). It has to work
+// with loomd unreachable, which is exactly when those notices matter, so it
+// cannot ask loomd. Same rules, same order, same mask, held to the same
+// cases: mac/Tests/LoomKitTests/Fixtures/redact.json, which Go and the Mac
+// shell read too. Callers mask before they shorten.
+//
+// A line-for-line port of redact.go: positions are UTF-16 indexes where Go
+// has byte offsets, which changes nothing for the ASCII tests; secretLike
+// counts UTF-8 bytes as Go's len does.
+export const MASK = '***';
+
+// Go's \s is [\t\n\f\r ] only; JS \s also matches U+3000 and NBSP, which
+// would end a value early (the probe in the FT134-03 report found it).
+const S = '[\\t\\n\\f\\r ]';
+const NS = '\\t\\n\\f\\r ';
+// Go's (?i:mysql): JS has no scoped flag, and -p must stay case-sensitive (-P is a port).
+const ci = (w) => w.replace(/[a-z]/g, (c) => `[${c}${c.toUpperCase()}]`);
+
+export function redactText(s) {
+  if (!s) return s;
+  s = maskPEM(s);
+  for (const [re, repl] of STRUCTURAL) s = s.replace(re, repl);
+  // One-time codes last (FT104-01, BG216-01), as redact.Text does.
+  return maskOneTimeCodes(highEntropy(keywordWindow(s)));
+}
+
+// ---------- rule 1: the keyword window ----------
+
+const KEYWORD = /(密码|口令|密钥|秘钥|私钥|令牌|凭证|凭据|验证码)|(password|passwd|passphrase|token|secret|credentials?|apikey|authorization|signature|cookie|bearer|sessionid|session_id|(?:verification|one-time|device|user)[ \t]+code)|(pwd|pass|key|auth|ak|sk|sign|jwt|ticket|sid|t)/gi;
+const CONNECTORS = ['设置为', '就是', '改成', '改为', '设为', '换成', '=>', '->', '→', '是', '为', '：', '＝', ':', '='];
+const STOPS = '\n\r，。；！？、）】」』';
+const MAX_WORDS = 4;
+const COUNT_WORDS = ['用量', '输入', '输出', '消耗', '累计', '上下文', 'usage', 'context', 'input', 'output'];
+
+const code = (s, i) => s.charCodeAt(i);
+const isAlnum = (c) => (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+const runeAt = (s, i) => String.fromCodePoint(s.codePointAt(i));
+const runeSize = (s, i) => (s.codePointAt(i) > 0xffff ? 2 : 1);
+const utf8Len = (v) => { let n = 0; for (const ch of v) { const c = ch.codePointAt(0); n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4; } return n; };
+const indexAny = (s, chars) => { for (let i = 0; i < s.length; i++) if (chars.includes(s[i])) return i; return -1; };
+
+function keywordWindow(s) {
+  const spans = [];
+  let cursor = 0, pos = 0;
+  while (pos < s.length) {
+    KEYWORD.lastIndex = pos;
+    const m = KEYWORD.exec(s);
+    if (!m) break;
+    const a = m.index, b = a + m[0].length;
+    if (a < cursor || !isKeyword(s, m, a, b)) {
+      // A rejected match must not swallow the start of the next one:
+      // "accessKey" first matches "sK".
+      pos = a + runeSize(s, a);
+      continue;
+    }
+    const found = valueAfter(s, s.slice(a, b).toLowerCase(), a, b);
+    spans.push(...found);
+    pos = b;
+    if (found.length) { cursor = found[found.length - 1].b; pos = cursor; }
+  }
+  return maskSpans(s, spans);
+}
+
+function maskSpans(s, spans) {
+  let out = '', cursor = 0;
+  for (const sp of spans) {
+    if (sp.a < cursor) continue;
+    out += s.slice(cursor, sp.a) + MASK;
+    cursor = sp.b;
+  }
+  return out + s.slice(cursor);
+}
+
+// internal/redact keyAssign: "=" (either width), or ":" before a
+// secret-looking value ("PASS: TestName", "pass: 3" are test output).
+function keyAssign(s, b) {
+  const p = skipSpaces(s, b);
+  if (p >= s.length) return false;
+  const r = s[p];
+  if (r === '=' || r === '＝') return true;
+  if (r !== ':' && r !== '：') return false;
+  const [start, end] = valueSpan(s, skipSpaces(s, p + 1));
+  return secretLike(s.slice(start, end));
+}
+
+function isKeyword(s, m, a, b) {
+  if (m[1] !== undefined) return true; // Chinese
+  if (continuesWord(s, b)) return false;
+  if (m[2] !== undefined) return true; // long English word or code label
+  const kw = s.slice(a, b).toLowerCase();
+  const prev = a > 0 ? code(s, a - 1) : 0;
+  const camel = prev >= 97 && prev <= 122 && code(s, a) >= 65 && code(s, a) <= 90;
+  // Also as a config key of its own: pass=x, sk = x (BG440-01).
+  if (kw === 'pass' || kw === 'ak' || kw === 'sk') return prev === 95 || prev === 45 || camel || (!isAlnum(prev) && keyAssign(s, b));
+  if (kw === 't') return (prev === 63 || prev === 38) && b < s.length && s[b] === '=';
+  return !isAlnum(prev) || camel;
+}
+
+function continuesWord(s, i) {
+  if (i >= s.length) return false;
+  if (isAlnum(code(s, i))) return true;
+  return (s[i] === '-' || s[i] === '_') && i + 1 < s.length && isAlnum(code(s, i + 1));
+}
+
+function valueAfter(s, kw, a, b) {
+  let pos = b;
+  if (pos < s.length && (s[pos] === '"' || s[pos] === "'")) pos++;
+  if (kw === 'authorization' || kw === 'cookie') {
+    const p = skipSpaces(s, pos);
+    if (p < s.length && s[p] === ':') {
+      const found = headerValue(s, a, skipSpaces(s, p + 1));
+      if (found.length) return found;
+    }
+  }
+  const flag = startsWithDash(s, a) || kw === 'bearer';
+  const found = [];
+  let explicit = false;
+  let counting = kw.endsWith('token') && countContext(s, a);
+  for (let words = 0; words < MAX_WORDS; words++) {
+    [pos, explicit] = skipConnectors(s, pos, flag, explicit);
+    if (pos >= s.length || STOPS.includes(runeAt(s, pos))) break;
+    const r = runeAt(s, pos);
+    if (r === '(' || r === '（') {
+      const p = paren(s, pos);
+      if (!p) break;
+      if (connectorAt(s, skipSpaces(s, p.after))) {
+        const rest = valueAfter(s, kw, a, p.after);
+        if (rest.length) return found.concat(rest);
+      }
+      const v = s.slice(p.inner.a, p.inner.b);
+      if (secretLike(v) || (explicit && hasASCIIAlnum(v) && words === 0)) found.push(p.inner);
+      return found;
+    }
+    const [start, end, nextPos] = valueSpan(s, pos);
+    let next = nextPos;
+    const v = s.slice(start, end);
+    if (countWord(v)) {
+      counting = true; // "token 用量：4096"
+    } else if (v === '' || !hasASCIIAlnum(v)) {
+      // A Chinese word ("密码后继续", "令牌为空") or a lone symbol.
+    } else if (kw.endsWith('token') && isNumber(v) && (counting || isCount(v))) {
+      return found; // a count: Token：12,345, token 用量 4096, token: 300
+    } else if (explicit && (words === 0 || secretLike(v))) {
+      return found.concat({ a: start, b: end });
+    } else if (secretLike(v)) {
+      found.push({ a: start, b: end });
+    }
+    if (next === pos) next = pos + runeSize(s, pos);
+    pos = next; explicit = false;
+  }
+  return found;
+}
+
+function paren(s, pos) {
+  const open = runeAt(s, pos);
+  const closer = open === '（' ? '）' : ')';
+  const from = pos + open.length;
+  let line = s.slice(from);
+  const nl = indexAny(line, '\r\n');
+  if (nl >= 0) line = line.slice(0, nl);
+  const e = line.indexOf(closer);
+  if (e < 0) return null;
+  const inner = { a: from, b: from + e };
+  return { inner, after: inner.b + closer.length };
+}
+
+const isCount = (v) => v.includes(',') || v.length <= 3;
+
+function countContext(s, a) {
+  let line = s.slice(0, a);
+  const nl = Math.max(line.lastIndexOf('\r'), line.lastIndexOf('\n'));
+  if (nl >= 0) line = line.slice(nl + 1);
+  line = line.toLowerCase();
+  return COUNT_WORDS.some((w) => line.includes(w));
+}
+
+const countWord = (v) => COUNT_WORDS.some((w) => w.toLowerCase() === v.toLowerCase());
+
+function skipSpaces(s, i) {
+  while (i < s.length && (s[i] === ' ' || s[i] === '\t')) i++;
+  return i;
+}
+
+function skipConnectors(s, pos, flag, explicit) {
+  while (pos < s.length) {
+    if (s[pos] === ' ' || s[pos] === '\t') {
+      pos++;
+      if (flag) explicit = true;
+      continue;
+    }
+    const c = CONNECTORS.find((x) => s.startsWith(x, pos));
+    if (c) { pos += c.length; explicit = true; continue; }
+    if (hasWord(s, pos, 'is')) { pos += 2; explicit = true; continue; }
+    return [pos, explicit];
+  }
+  return [pos, explicit];
+}
+
+const connectorAt = (s, pos) => CONNECTORS.some((c) => s.startsWith(c, pos)) || hasWord(s, pos, 'is');
+
+const hasWord = (s, pos, w) => s.length > pos + w.length && s.slice(pos, pos + w.length).toLowerCase() === w && (s[pos + w.length] === ' ' || s[pos + w.length] === '\t');
+
+const CLOSERS = { '`': '`', "'": "'", '"': '"', '「': '」', '『': '』', '“': '”', '‘': '’' };
+
+// internal/redact headerValue (BG434-01): a known scheme word stays and one
+// token68 credential after it is masked alone; anything else up to the
+// value's end, which is the quote it is written in or the end of the line.
+const AUTH_SCHEME = /^(?:bearer|basic|digest|negotiate|ntlm|token|apikey|aws4-hmac-sha256)[ \t]+/i;
+const TOKEN68 = /^[A-Za-z0-9._~+/-]+=*/;
+function headerValue(s, a, p) {
+  let end = s.length;
+  const nl = indexAny(s.slice(p), '\r\n');
+  if (nl >= 0) end = p + nl;
+  let n = a;
+  while (n > 0 && (isAlnum(code(s, n - 1)) || s[n - 1] === '-')) n--;
+  let q = '';
+  if (p < end && (s[p] === '"' || s[p] === "'")) q = s[p++];
+  else if (n > 0 && (s[n - 1] === '"' || s[n - 1] === "'")) q = s[n - 1];
+  const i = q ? s.slice(p, end).indexOf(q) : -1;
+  if (i >= 0) end = p + i;
+  const m = AUTH_SCHEME.exec(s.slice(p, end));
+  if (m && m[0].length < end - p) {
+    p += m[0].length;
+    const t = p + (TOKEN68.exec(s.slice(p, end))?.[0].length ?? 0);
+    if (t > p && (t === end || s[t] === ' ' || s[t] === '\t' || code(s, t) >= 0x80)) return [{ a: p, b: t }];
+  }
+  return p < end ? [{ a: p, b: end }] : [];
+}
+
+function valueSpan(s, pos) {
+  const r = runeAt(s, pos);
+  const closer = CLOSERS[r];
+  if (closer) {
+    const inner = pos + r.length;
+    let line = s.slice(inner);
+    const nl = indexAny(line, '\r\n');
+    if (nl >= 0) line = line.slice(0, nl);
+    const e = line.indexOf(closer);
+    if (e >= 0) return [inner, inner + e, inner + e + closer.length];
+    pos = inner;
+  }
+  let end = pos;
+  while (end < s.length) {
+    const ch = runeAt(s, end);
+    if (ch === ' ' || ch === '\t' || ch === '"' || ch === "'" || ch === '`' || ch === '<' || ch === '>' || ch === ')' || STOPS.includes(ch) || '：＝（【「『“‘'.includes(ch)) break;
+    end += ch.length;
+  }
+  const next = end;
+  while (end > pos && '.,;:!?]}'.includes(s[end - 1])) end--; // sentence punctuation after the value stays
+  return [pos, end, next];
+}
+
+function secretLike(v) {
+  if (utf8Len(v) < 6) return false;
+  for (let i = 0; i < v.length; i++) {
+    const c = code(v, i);
+    if ((c >= 48 && c <= 57) || (c >= 0x21 && c <= 0x7e && !isAlnum(c) && !'-_.()[]{}'.includes(v[i]))) return true;
+  }
+  return false;
+}
+
+const isNumber = (v) => /^[0-9]/.test(v) && /^[0-9,._]*$/.test(v);
+
+const hasASCIIAlnum = (v) => /[A-Za-z0-9]/.test(v);
+
+function startsWithDash(s, a) {
+  let i = a;
+  while (i > 0 && (isAlnum(code(s, i - 1)) || s[i - 1] === '-' || s[i - 1] === '_')) i--;
+  return i < a && s[i] === '-';
+}
+
+// ---------- rule 2: high-entropy strings ----------
+
+const ENTROPY = /[A-Za-z0-9_+=./-]{20,}/g;
+// internal/redact assignment (BG427-01): a key-length value after a leading
+// NAME= is judged alone.
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_.-]*=/;
+const NAME_SEGMENT = /^(?:[a-z0-9._-]+|[A-Z]?[a-z][a-z0-9]*(?:[A-Z][a-z0-9]+)*[A-Z]{0,4}(?:\.[a-z0-9]+)?|[A-Z0-9_]{1,12}(?:\.[A-Za-z0-9]+)?|)$/;
+const HUMP = /[A-Z]?[a-z0-9]+|[A-Z]+/g;
+const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+function nameLike(seg) {
+  if (UUID.test(seg)) return true;
+  if (!NAME_SEGMENT.test(seg)) return false;
+  const humps = seg.split('.')[0].match(HUMP) || [];
+  const short = humps.filter((h) => h.length <= 2).length;
+  return humps.length < 3 || short * 3 <= humps.length;
+}
+
+function highEntropy(s) {
+  const spans = [];
+  for (const m of s.matchAll(ENTROPY)) {
+    let [a, b] = trimRun(s, m.index, m.index + m[0].length);
+    const n = ASSIGNMENT.exec(s.slice(a, b));
+    if (n) {
+      const [va, vb] = trimRun(s, a + n[0].length, b);
+      if (vb - va >= 20) [a, b] = [va, vb];
+    }
+    if (b - a < 20) continue;
+    if (!s.slice(a, b).includes('/')) {
+      if (random(s.slice(a, b))) spans.push({ a, b });
+      continue;
+    }
+    const segs = [];
+    // long: a segment of 20+ characters that is not random (a long name)
+    // makes the run a path, never one base64 key.
+    let names = true, long = false;
+    for (let i = a; i <= b;) {
+      let e = s.slice(i, b).indexOf('/');
+      if (e < 0) e = b - i;
+      const seg = s.slice(i, i + e);
+      const name = nameLike(seg);
+      if (seg.length >= 20 && !name) {
+        if (random(seg)) segs.push({ a: i, b: i + e });
+        else long = true;
+      }
+      if (!name) names = false;
+      i += e + 1;
+    }
+    const url = a >= 3 && s.slice(a - 3, a) === '://';
+    if (segs.length) spans.push(...segs);
+    else if (!names && !url && !long && random(s.slice(a, b))) spans.push({ a, b });
+  }
+  return maskSpans(s, spans);
+}
+
+function trimRun(s, a, b) {
+  while (a < b && '._-/'.includes(s[a])) a++;
+  while (b > a && '._-/'.includes(s[b - 1])) b--;
+  return [a, b];
+}
+
+const SHORT_PREFIX = /^[A-Za-z]{1,4}-/;
+const PADDED_BASE64 = /^[A-Za-z0-9+/_-]+={1,2}$/;
+const ENV_NAME = /^(?:[A-Z][A-Z0-9_]*|[a-z][a-z0-9_]*)=$/;
+const HEX = /^[0-9a-fA-F]*$/;
+
+function random(c) {
+  const p = c.match(SHORT_PREFIX);
+  if (p) {
+    const rest = c.slice(p[0].length);
+    if (rest.length >= 32 && HEX.test(rest)) return true;
+  }
+  let upper = 0, lower = 0, digit = 0, other = 0;
+  for (let i = 0; i < c.length; i++) {
+    const ch = code(c, i);
+    if (ch >= 65 && ch <= 90) upper++;
+    else if (ch >= 97 && ch <= 122) lower++;
+    else if (ch >= 48 && ch <= 57) digit++;
+    else other++;
+  }
+  if (HEX.test(c)) return c.length > 40; // a commit hash is at most 40 hex digits
+  if (upper > 0 && lower > 0 && digit > 0) return true;
+  if (lower === 0 && other === 0 && upper > 0 && digit > 0) return true; // base32 / AWS-style keys
+  // Padded base64 or base64url; a one-case name before a single = is an
+  // assignment (NAME_TOKEN=***), not padding (BG403-01).
+  return upper + lower > 0 && PADDED_BASE64.test(c) && !ENV_NAME.test(c);
+}
+
+// ---------- structural forms ----------
+
+const VALUE = `('[^']*'|"[^"]*"|[^${NS}'"]+)`;
+const quoted = (v) => v.length >= 2 && (v[0] === "'" || v[0] === '"') && v[v.length - 1] === v[0];
+// Where a bare value's secret ends (BG416-01): at a clause stop, a closing
+// curly quote or a Chinese character (「curl -u admin:hunter2，然后重启」);
+// the sentence after stays. A secret that starts with a Chinese character
+// (-p密码1234) is Chinese itself and runs to the stop (BG446-01).
+const HAN = /\p{Script=Han}/u;
+function secretEnd(v) {
+  const han = !HAN.test(String.fromCodePoint(v.codePointAt(0) ?? 32));
+  let i = 0;
+  for (const ch of v) {
+    if (STOPS.includes(ch) || '”’'.includes(ch) || (han && HAN.test(ch))) return i;
+    i += ch.length;
+  }
+  return i;
+}
+
+function maskValue(v) {
+  if (quoted(v)) return v[0] + MASK + v[0];
+  const i = secretEnd(v);
+  return i > 0 ? MASK + v.slice(i) : v;
+}
+
+function maskUserPass(v) {
+  let q = '', inner = v;
+  if (quoted(v)) { q = v[0]; inner = v.slice(1, -1); }
+  const i = inner.indexOf(':');
+  const pass = inner.slice(i + 1);
+  const end = q ? pass.length : secretEnd(pass);
+  if (i < 0 || end === 0) return v; // a name only, or no password after the colon
+  return q + inner.slice(0, i) + ':' + MASK + pass.slice(end) + q;
+}
+
+function maskURLPassword(whole, scheme, rest) {
+  let at = -1;
+  for (let i = rest.length - 1; i >= 0; i--) {
+    if (rest[i] !== '@') continue;
+    if (/[?#]/.test(rest.slice(0, i))) continue;
+    at = i;
+    break;
+  }
+  if (at < 0) return whole;
+  const userinfo = rest.slice(0, at);
+  const c = userinfo.indexOf(':');
+  if (c < 0) return whole;
+  const name = userinfo.slice(0, c), pass = userinfo.slice(c + 1);
+  if (!pass || name.includes('/')) return whole; // the name may be empty: redis://:pw@host (BG433-01)
+  const slash = pass.indexOf('/');
+  if (slash >= 0 && /^[0-9]*$/.test(pass.slice(0, slash))) return whole;
+  return scheme + name + ':' + MASK + rest.slice(at);
+}
+
+const keepPrefix = (whole, prefix, v) => prefix + maskValue(v);
+const tool = (names, flag) => new RegExp(`(\\b(?:${names.map(ci).join('|')})\\b[^\\n|&;]*?${S}${flag})${VALUE}`, 'g');
+
+const STRUCTURAL = [
+  [new RegExp(`\\b([a-z][a-z0-9+.-]*://)([^${NS}'"<>]+)`, 'gi'), maskURLPassword],
+  [/(\/open-apis\/bot\/v2\/hook\/)[\w-]+/g, '$1' + MASK],
+  [/\bsk-[A-Za-z0-9_-]{16,}/g, MASK],
+  [/\bxox[abprs]-[\w-]{10,}/g, MASK],
+  [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,})/g, MASK],
+  [/\bAKLT[A-Za-z0-9_-]{16,}/g, MASK],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, MASK],
+  [/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g, MASK],
+  [new RegExp(`(${S}(?:-u${S}*|--user(?:${S}+|=)))${VALUE}`, 'g'), (whole, prefix, v) => prefix + maskUserPass(v)],
+  [tool(['mysql', 'mysqldump', 'mysqladmin', 'mariadb'], '-p'), keepPrefix],
+  [tool(['sshpass'], `-p${S}*`), keepPrefix],
+  [tool(['redis-cli'], `-a${S}*`), keepPrefix],
+  [new RegExp(`(\\b${ci('docker')}${S}+${ci('login')}\\b[^\\n|&;]*?${S}-p${S}*)${VALUE}`, 'g'), keepPrefix],
+];
+
+// A labelled one-time code (otp.go): up to three joiners after the label
+// ("验证码是：", BG216-01), then 4–12 letters or digits in up to three "-"
+// groups, with a digit or no lower-case letter.
+const ONE_TIME = /(验证码|\b(?:verification|one-time|device|user)[ \t]+code\b)((?:[ \t]*(?:[:=：＝]|\bis\b|[是为])){0,3}[ \t]*[「“"']?)([A-Za-z0-9_]+(?:-[A-Za-z0-9_]+){0,2})(-?)/gi;
+
+function maskOneTimeCodes(s) {
+  return s.replace(ONE_TIME, (m, label, sep, v, tail) => {
+    const n = v.length - (v.match(/[-_]/g) || []).length;
+    if (tail || n < 4 || n > 12 || (!/\d/.test(v) && v.toUpperCase() !== v)) return m;
+    return label + sep + MASK + tail;
+  });
+}
+
+// A PEM private key block (maskPEM in redact.go, BG263-01): BEGIN to its
+// END, or with no END after it BEGIN and the key lines that follow it.
+const PEM_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/g;
+const PEM_END = /-----END [A-Z ]*PRIVATE KEY-----/g;
+const PEM_MASK = '-----BEGIN PRIVATE KEY----- ' + MASK;
+const PEM_LINE = 16;
+const BASE64 = /^[A-Za-z0-9+/=]*$/;
+
+function maskPEM(s) {
+  const begins = [...s.matchAll(PEM_BEGIN)];
+  if (!begins.length) return s;
+  const ends = [...s.matchAll(PEM_END)];
+  let out = '', last = 0, e = 0;
+  for (const b of begins) {
+    if (b.index < last) continue;
+    const after = b.index + b[0].length;
+    while (e < ends.length && ends[e].index < after) e++;
+    out += s.slice(last, b.index) + PEM_MASK;
+    last = e < ends.length ? ends[e].index + ends[e][0].length : after + pemBody(s.slice(after));
+    if (last === after && s.startsWith(' ' + MASK, last)) last += 1 + MASK.length;
+  }
+  return out + s.slice(last);
+}
+
+// pemBody in redact.go, without the open answer only the terminal reader needs.
+function pemBody(s) {
+  let n = 0, body = false, short = false;
+  for (let i = 0; ;) {
+    const br = ['\r\n', '\n', '\\r\\n', '\\n'].find(x => s.startsWith(x, i));
+    if (!br) return n;
+    const j = i + br.length;
+    const x = s.slice(j).search(/[\r\n\\]/);
+    const end = x < 0 ? s.length : j + x;
+    const line = s.slice(j, end), rest = s.slice(end), final = rest === '' || rest === '\r';
+    if (line === '') { /* blank */ }
+    else if (short) return n;
+    else if (line.startsWith('Proc-Type:') || line.startsWith('DEK-Info:')) n = end;
+    else if (line.length >= PEM_LINE && BASE64.test(line)) { n = end; body = true; }
+    else if (BASE64.test(line) && (final || body)) short = !final;
+    else return n;
+    if (final) return n;
+    i = end;
+  }
+}

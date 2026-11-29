@@ -1,0 +1,516 @@
+package sessions
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"loom/internal/rgdist/rgtest"
+)
+
+func searchRG(t *testing.T) string { return rgtest.Require(t) }
+
+func claudeJSONL(t *testing.T, records ...any) string {
+	t.Helper()
+	var b strings.Builder
+	for _, record := range records {
+		raw, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(raw)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func claudeRecord(role, text, at string) map[string]any {
+	return map[string]any{
+		"type": role, "cwd": "/work/proj", "timestamp": at,
+		"uuid":    "uuid-" + role + "-" + strings.ReplaceAll(at, ":", ""),
+		"message": map[string]any{"role": role, "content": text},
+	}
+}
+
+func claudeBlocks(role, at string, blocks ...any) map[string]any {
+	return map[string]any{
+		"type": role, "cwd": "/work/proj", "timestamp": at,
+		"uuid":    "uuid-" + role + "-" + strings.ReplaceAll(at, ":", ""),
+		"message": map[string]any{"role": role, "content": blocks},
+	}
+}
+
+func writeClaudeSession(t *testing.T, home, id string, body string) string {
+	t.Helper()
+	path := filepath.Join(home, ".claude", "projects", "-work-proj", id+".jsonl")
+	writeFile(t, path, body)
+	return path
+}
+
+func search(t *testing.T, ix *Index, q string, engine string, regex, caseSensitive bool) SearchResult {
+	t.Helper()
+	res, err := ix.Search(context.Background(), SearchOptions{
+		Query: q, Engine: engine, Regex: regex, CaseSensitive: caseSensitive, RG: searchRG(t),
+	})
+	if err != nil {
+		t.Fatalf("search %q: %v", q, err)
+	}
+	return res
+}
+
+func roles(matches []SearchMatch) []string {
+	out := make([]string, len(matches))
+	for i, m := range matches {
+		out[i] = m.Role
+	}
+	return out
+}
+
+// Tool calls, tool results, system records, thinking and harness-injected user
+// turns contain the same keyword on purpose: only real conversation text may
+// become a snippet.
+func TestSearchKeepsOnlyUserAndAssistantText(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	writeClaudeSession(t, home, "5f0c6a7e-0000-4000-8000-000000000101", claudeJSONL(t,
+		claudeRecord("user", "请查 NEEDLE429 的根因", "2026-10-31T10:00:00Z"),
+		claudeBlocks("assistant", "2026-10-31T10:00:01Z",
+			map[string]any{"type": "thinking", "thinking": "thinking NEEDLE429 secret"},
+			map[string]any{"type": "text", "text": "NEEDLE429 来自上游限流"}),
+		claudeBlocks("assistant", "2026-10-31T10:00:02Z",
+			map[string]any{"type": "tool_use", "id": "t1", "name": "Bash", "input": map[string]any{"command": "grep NEEDLE429 log"}}),
+		claudeBlocks("user", "2026-10-31T10:00:03Z",
+			map[string]any{"type": "tool_result", "tool_use_id": "t1", "content": "tool NEEDLE429 output"}),
+		map[string]any{"type": "system", "timestamp": "2026-10-31T10:00:04Z", "content": "system NEEDLE429"},
+		map[string]any{"type": "user", "timestamp": "2026-10-31T10:00:05Z", "isMeta": true, "message": map[string]any{"content": "meta NEEDLE429"}},
+		map[string]any{"type": "user", "timestamp": "2026-10-31T10:00:06Z", "isSidechain": true, "message": map[string]any{"content": "side NEEDLE429"}},
+		map[string]any{"type": "user", "timestamp": "2026-10-31T10:00:07Z", "message": map[string]any{"content": "<system-reminder>NEEDLE429</system-reminder>"}},
+	))
+	res := search(t, ix, "needle429", "", false, false)
+	if len(res.Sessions) != 1 {
+		t.Fatalf("sessions: %+v", res.Sessions)
+	}
+	matches := res.Sessions[0].Matches
+	if got := strings.Join(roles(matches), ","); got != "assistant,user" {
+		t.Fatalf("roles = %s (%+v)", got, matches)
+	}
+	for _, m := range matches {
+		low := strings.ToLower(m.Snippet)
+		for _, forbidden := range []string{"thinking", "tool", "system", "meta", "side"} {
+			if strings.Contains(low, forbidden) {
+				t.Fatalf("snippet leaked %q traffic: %q", forbidden, m.Snippet)
+			}
+		}
+		if !strings.Contains(low, "needle429") {
+			t.Fatalf("snippet lost the hit: %q", m.Snippet)
+		}
+	}
+	if res.Skipped != 0 || res.Truncated {
+		t.Fatalf("unexpected flags: %+v", res)
+	}
+}
+
+func TestSearchSnippetRangesUseRuneOffsetsAndCentreTheHit(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	prefix := strings.Repeat("甲", 100)
+	suffix := strings.Repeat("乙", 100)
+	text := prefix + "限流根因" + "中间" + "限流根因" + suffix
+	writeClaudeSession(t, home, "5f0c6a7e-0000-4000-8000-000000000102", claudeJSONL(t,
+		claudeRecord("user", text, "2026-10-31T11:00:00Z"),
+		claudeRecord("assistant", "价格 a+b(c) 规则", "2026-10-31T11:00:01Z"),
+	))
+	res := search(t, ix, "限流根因", "", false, false)
+	if len(res.Sessions) != 1 || len(res.Sessions[0].Matches) != 1 {
+		t.Fatalf("sessions: %+v", res.Sessions)
+	}
+	m := res.Sessions[0].Matches[0]
+	if !strings.Contains(m.Snippet, "…") {
+		t.Fatalf("a centred snippet in a long message needs ellipses: %q", m.Snippet)
+	}
+	runes := []rune(m.Snippet)
+	if len(runes) > SearchSnippetRunes+2 {
+		t.Fatalf("snippet is %d runes: %q", len(runes), m.Snippet)
+	}
+	if len(m.Ranges) != 2 {
+		t.Fatalf("both occurrences inside the window must be highlighted: %+v %q", m.Ranges, m.Snippet)
+	}
+	for _, r := range m.Ranges {
+		if r[0] < 0 || r[1] > len(runes) || r[0] >= r[1] {
+			t.Fatalf("range %v outside %d runes", r, len(runes))
+		}
+		if got := string(runes[r[0]:r[1]]); got != "限流根因" {
+			t.Fatalf("range %v decodes to %q, want 限流根因", r, got)
+		}
+	}
+
+	// Fixed strings must be literal even when they contain regex syntax.
+	lit := search(t, ix, "a+b(c)", "", false, false)
+	if len(lit.Sessions) != 1 || lit.Sessions[0].Matches[0].Snippet == "" {
+		t.Fatalf("literal search: %+v", lit.Sessions)
+	}
+	rx := search(t, ix, `a\+b\(c\)`, "", true, false)
+	if len(rx.Sessions) != 1 || len(rx.Sessions[0].Matches) != 1 {
+		t.Fatalf("regex search: %+v", rx.Sessions)
+	}
+	if _, err := ix.Search(context.Background(), SearchOptions{Query: "(", Regex: true, RG: searchRG(t)}); !errors.Is(err, ErrBadPattern) {
+		t.Fatalf("invalid regex error = %v", err)
+	}
+}
+
+func TestSearchCodexUsesOnlyUserAndAgentMessages(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	id := "0199aaaa-0000-7000-8000-000000000103"
+	path := filepath.Join(home, ".codex", "sessions", "2026", "10", "31", "rollout-"+id+".jsonl")
+	writeFile(t, path, claudeJSONL(t,
+		map[string]any{"type": "session_meta", "timestamp": "2026-10-31T12:00:00Z", "payload": map[string]any{"id": id, "cwd": "/work/proj"}},
+		map[string]any{"type": "response_item", "timestamp": "2026-10-31T12:00:01Z", "payload": map[string]any{"type": "message", "id": "u1", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "codex NEEDLE codex_keyword"}}}},
+		map[string]any{"type": "response_item", "timestamp": "2026-10-31T12:00:02Z", "payload": map[string]any{"type": "message", "id": "a1", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "assistant NEEDLE codex_keyword"}}}},
+		// The same assistant message is also written as an event_msg; the id
+		// must keep one snippet.
+		map[string]any{"type": "event_msg", "timestamp": "2026-10-31T12:00:03Z", "payload": map[string]any{"type": "item_completed", "item": map[string]any{"type": "AgentMessage", "id": "a1", "content": []any{map[string]any{"type": "output_text", "text": "assistant NEEDLE codex_keyword"}}}}},
+		map[string]any{"type": "response_item", "timestamp": "2026-10-31T12:00:04Z", "payload": map[string]any{"type": "function_call", "name": "shell", "arguments": `{"cmd":"codex_keyword"}`}},
+		map[string]any{"type": "response_item", "timestamp": "2026-10-31T12:00:05Z", "payload": map[string]any{"type": "function_call_output", "output": "codex_keyword"}},
+		map[string]any{"type": "response_item", "timestamp": "2026-10-31T12:00:06Z", "payload": map[string]any{"type": "reasoning", "summary": []any{map[string]any{"text": "codex_keyword"}}}},
+		map[string]any{"type": "response_item", "timestamp": "2026-10-31T12:00:07Z", "payload": map[string]any{"type": "message", "id": "d1", "role": "developer", "content": "codex_keyword"}},
+		map[string]any{"type": "response_item", "timestamp": "2026-10-31T12:00:08Z", "payload": map[string]any{"type": "message", "id": "u2", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "<environment_context>codex_keyword</environment_context>"}}}},
+		map[string]any{"type": "event_msg", "timestamp": "2026-10-31T12:00:09Z", "payload": map[string]any{"type": "user_message", "message": "codex_keyword"}},
+	))
+	res := search(t, ix, "CODEX_KEYWORD", "codex", false, false)
+	if len(res.Sessions) != 1 {
+		t.Fatalf("sessions: %+v", res.Sessions)
+	}
+	m := res.Sessions[0].Matches
+	if got := strings.Join(roles(m), ","); got != "assistant,user" {
+		t.Fatalf("roles = %s (%+v)", got, m)
+	}
+	if len(m) != 2 {
+		t.Fatalf("the duplicated AgentMessage must not add a snippet: %+v", m)
+	}
+	if res := search(t, ix, "codex_keyword", "claude", false, false); len(res.Sessions) != 0 {
+		t.Fatalf("engine filter: %+v", res.Sessions)
+	}
+	if res := search(t, ix, "CODEX_KEYWORD", "codex", false, true); len(res.Sessions) != 0 {
+		t.Fatalf("case-sensitive search matched: %+v", res.Sessions)
+	}
+}
+
+func TestSearchSkipsOversizedLines(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	huge := strings.Repeat("x", maxSearchLine) + "OVERSIZE"
+	writeClaudeSession(t, home, "5f0c6a7e-0000-4000-8000-000000000104", claudeJSONL(t,
+		claudeRecord("user", "small prompt", "2026-10-31T13:00:00Z"),
+		claudeRecord("assistant", huge, "2026-10-31T13:00:01Z"),
+	))
+	res := search(t, ix, "OVERSIZE", "", false, false)
+	if len(res.Sessions) != 0 {
+		t.Fatalf("oversized line became a snippet: %+v", res.Sessions)
+	}
+	if res.Skipped != 1 {
+		t.Fatalf("skipped = %d, want 1", res.Skipped)
+	}
+}
+
+func TestSearchTimeoutReturnsPartialAndReapsRipgrep(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	path := writeClaudeSession(t, home, "5f0c6a7e-0000-4000-8000-000000000105", claudeJSONL(t,
+		claudeRecord("user", "timeout NEEDLE", "2026-10-31T14:00:00Z"),
+	))
+	line, err := json.Marshal(claudeRecord("user", "timeout NEEDLE", "2026-10-31T14:00:00Z"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	event, err := json.Marshal(map[string]any{
+		"type": "match",
+		"data": map[string]any{
+			"path": map[string]any{"text": path}, "lines": map[string]any{"text": string(line) + "\n"},
+			"line_number": float64(1), "absolute_offset": float64(0),
+			"submatches": []any{},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "rg.pid")
+	t.Setenv("LOOM_SEARCH_PID_FILE", pidFile)
+	script := filepath.Join(t.TempDir(), "slow-rg")
+	body := fmt.Sprintf("#!/bin/sh\necho $$ > \"$LOOM_SEARCH_PID_FILE\"\nprintf '%%s\\n' '%s'\nexec sleep 30\n", event)
+	if err := os.WriteFile(script, []byte(body), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+	res, err := ix.Search(ctx, SearchOptions{Query: "NEEDLE", RG: script})
+	if err != nil {
+		t.Fatalf("timeout search: %v", err)
+	}
+	if !res.Truncated {
+		t.Fatalf("timeout must set truncated: %+v", res)
+	}
+	if len(res.Sessions) != 1 || len(res.Sessions[0].Matches) != 1 {
+		t.Fatalf("partial result: %+v", res.Sessions)
+	}
+
+	pid := waitPID(t, pidFile)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ripgrep child %d is still alive after the timeout", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestSearchCancelReturnsCancelledAndReapsRipgrep(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	writeClaudeSession(t, home, "5f0c6a7e-0000-4000-8000-000000000106", claudeJSONL(t,
+		claudeRecord("user", "cancel NEEDLE", "2026-10-31T15:00:00Z"),
+	))
+	pidFile := filepath.Join(t.TempDir(), "rg.pid")
+	t.Setenv("LOOM_SEARCH_PID_FILE", pidFile)
+	script := filepath.Join(t.TempDir(), "slow-rg")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho $$ > \"$LOOM_SEARCH_PID_FILE\"\nexec sleep 30\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		cancel()
+	}()
+	_, err := ix.Search(ctx, SearchOptions{Query: "NEEDLE", RG: script})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel error = %v", err)
+	}
+	pid := waitPID(t, pidFile)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ripgrep child %d is still alive after cancellation", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func waitPID(t *testing.T, path string) int {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		b, err := os.ReadFile(path)
+		if err == nil {
+			var pid int
+			if _, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%d", &pid); err == nil && pid > 0 {
+				return pid
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the search child did not start: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestAddHomeIncludesProfileNativeHome(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	writeClaudeSession(t, home, "5f0c6a7e-0000-4000-8000-000000000107", claudeJSONL(t,
+		claudeRecord("user", "默认目录", "2026-10-31T16:00:00Z"),
+	))
+	extra := filepath.Join(t.TempDir(), "wrapper-claude")
+	writeFile(t, filepath.Join(extra, "projects", "-p", "sid.jsonl"), claudeJSONL(t,
+		claudeRecord("user", "包装目录", "2026-10-31T16:00:01Z"),
+	))
+	ix.AddHome("claude", extra)
+	list, err := ix.List(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("profile native_home was not indexed: %+v", list)
+	}
+}
+
+func TestSearchOrdersSessionsByUpdatedAndCoversBothEngines(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	mkClaude := func(id, at string) string {
+		return writeClaudeSession(t, home, id, claudeJSONL(t,
+			claudeRecord("user", "ORDER_NEEDLE happens here", at),
+		))
+	}
+	olderClaude := mkClaude("5f0c6a7e-0000-4000-8000-000000000111", "2026-10-31T10:00:00Z")
+	newerClaude := mkClaude("5f0c6a7e-0000-4000-8000-000000000112", "2026-10-31T10:00:00Z")
+	codexID := "0199aaaa-0000-7000-8000-000000000113"
+	codexPath := filepath.Join(home, ".codex", "sessions", "2026", "10", "31", "rollout-a.jsonl")
+	writeFile(t, codexPath, claudeJSONL(t,
+		map[string]any{"type": "session_meta", "timestamp": "2026-10-31T10:00:00Z", "payload": map[string]any{"id": codexID, "cwd": "/work/proj"}},
+		map[string]any{"type": "response_item", "timestamp": "2026-10-31T10:00:01Z", "payload": map[string]any{"type": "message", "id": "m0", "role": "user", "content": "请排查 codex 构建"}},
+		map[string]any{"type": "response_item", "timestamp": "2026-10-31T10:00:02Z", "payload": map[string]any{"type": "message", "id": "m1", "role": "assistant", "content": "ORDER_NEEDLE from codex"}},
+	))
+	olderCodex := filepath.Join(home, ".codex", "sessions", "2026", "10", "31", "rollout-b.jsonl")
+	writeFile(t, olderCodex, claudeJSONL(t,
+		map[string]any{"type": "session_meta", "timestamp": "2026-10-30T10:00:00Z", "payload": map[string]any{"id": "0199aaaa-0000-7000-8000-000000000114", "cwd": "/work/proj"}},
+		map[string]any{"type": "response_item", "timestamp": "2026-10-30T10:00:01Z", "payload": map[string]any{"type": "message", "id": "m2", "role": "user", "content": "unrelated"}},
+	))
+	base := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	for path, at := range map[string]time.Time{
+		olderClaude: base.Add(2 * time.Hour),
+		newerClaude: base.Add(3 * time.Hour),
+		codexPath:   base.Add(1 * time.Hour),
+		olderCodex:  base,
+	} {
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res := search(t, ix, "ORDER_NEEDLE", "", false, false)
+	if len(res.Sessions) != 3 {
+		t.Fatalf("sessions: %+v", res.Sessions)
+	}
+	if res.Sessions[0].ID != "5f0c6a7e-0000-4000-8000-000000000112" ||
+		res.Sessions[1].ID != "5f0c6a7e-0000-4000-8000-000000000111" || res.Sessions[2].ID != codexID {
+		t.Fatalf("order: %+v", []string{res.Sessions[0].ID, res.Sessions[1].ID, res.Sessions[2].ID})
+	}
+	if res.Sessions[2].Engine != "codex" {
+		t.Fatalf("codex session: %+v", res.Sessions[2])
+	}
+}
+
+// A single transcript line can be arbitrarily large. The reader must cap what
+// it buffers; the old json.Decoder allocated the entire rg event first.
+func TestReadRGLineCapsTheBufferedLine(t *testing.T) {
+	big := strings.Repeat("x", 1<<20)
+	r := bufio.NewReaderSize(strings.NewReader(big+"\nnext\n"), 4096)
+	line, tooLong, err := readRGLine(r, 64<<10)
+	if err != nil || !tooLong || len(line) != 0 {
+		t.Fatalf("oversized line: len=%d tooLong=%v err=%v", len(line), tooLong, err)
+	}
+	line, tooLong, err = readRGLine(r, 64<<10)
+	if err != nil || tooLong || string(line) != "next\n" {
+		t.Fatalf("next line: %q tooLong=%v err=%v", line, tooLong, err)
+	}
+}
+
+func TestRGBatchesStayWithinArgvLimits(t *testing.T) {
+	paths := make([]string, 0, 4000)
+	long := strings.Repeat("d", 200)
+	for i := 0; i < 4000; i++ {
+		paths = append(paths, fmt.Sprintf("/tmp/%s/path-%04d-%s.jsonl", long, i, strings.Repeat("f", 200)))
+	}
+	batches := rgBatches(paths)
+	if len(batches) < 2 {
+		t.Fatalf("4000 long paths produced %d rg invocation(s)", len(batches))
+	}
+	seen := 0
+	for _, b := range batches {
+		if len(b) == 0 || len(b) > rgBatchMaxFiles {
+			t.Fatalf("batch size %d", len(b))
+		}
+		bytes := 0
+		for _, p := range b {
+			bytes += len(p) + 1
+		}
+		if bytes > rgBatchMaxBytes {
+			t.Fatalf("batch bytes %d > %d", bytes, rgBatchMaxBytes)
+		}
+		seen += len(b)
+	}
+	if seen != len(paths) {
+		t.Fatalf("batches cover %d of %d paths", seen, len(paths))
+	}
+}
+
+// The old single invocation would pass every path at once. With more sessions
+// than one batch may hold, rg is called repeatedly and results merge.
+func TestSearchSplitsRGInvocations(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	const sessions = rgBatchMaxFiles + 40
+	for i := 0; i < sessions; i++ {
+		id := fmt.Sprintf("5f0c6a7e-0000-4000-8000-%012d", i)
+		writeClaudeSession(t, home, id, claudeJSONL(t, claudeRecord("user", "batch needle", "2026-10-31T13:00:00Z")))
+	}
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls")
+	rg := filepath.Join(dir, "rg")
+	script := "#!/bin/sh\nn=0\nfor a in \"$@\"; do case \"$a\" in *.jsonl) n=$((n+1));; esac; done\necho \"$n\" >> " + log + "\nexit 1\n"
+	if err := os.WriteFile(rg, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ix.Search(context.Background(), SearchOptions{Query: "batch needle", RG: rg}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := strings.Fields(string(raw))
+	if len(calls) < 2 {
+		t.Fatalf("rg was called %d time(s), want at least 2", len(calls))
+	}
+	for _, n := range calls {
+		var count int
+		fmt.Sscanf(n, "%d", &count)
+		if count <= 0 || count > rgBatchMaxFiles {
+			t.Fatalf("one invocation received %s paths", n)
+		}
+	}
+}
+
+// A batch that exits 2 because a transcript vanished must not fail the search
+// when another batch already matched (the pre-batching contract).
+func TestSearchIgnoresExit2FromABatchWithoutMatches(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	for i := 0; i < rgBatchMaxFiles+1; i++ {
+		id := fmt.Sprintf("5f0c6a7e-0000-4000-8000-%012d", i)
+		writeClaudeSession(t, home, id, claudeJSONL(t, claudeRecord("user", "batch exit2 needle", "2026-10-31T13:00:00Z")))
+	}
+	dir := t.TempDir()
+	lineFile := filepath.Join(dir, "line.json")
+	line, _ := json.Marshal(claudeRecord("user", "batch exit2 needle", "2026-10-31T13:00:00Z"))
+	if err := os.WriteFile(lineFile, line, 0600); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "first")
+	rg := filepath.Join(dir, "rg")
+	script := "#!/bin/sh\nfirst=\nfor a in \"$@\"; do case \"$a\" in *.jsonl) [ -z \"$first\" ] && first=$a;; esac; done\n" +
+		"if [ ! -f " + marker + " ] && [ -n \"$first\" ]; then\n  : > " + marker + "\n  esc=$(sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g' " + lineFile + ")\n" +
+		"  printf '{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"%s\"},\"lines\":{\"text\":\"%s\"}}}\\n' \"$first\" \"$esc\"\nfi\nexit 2\n"
+	if err := os.WriteFile(rg, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ix.Search(context.Background(), SearchOptions{Query: "batch exit2 needle", RG: rg})
+	if err != nil {
+		t.Fatalf("search failed on a vanished file in a later batch: %v", err)
+	}
+	if len(res.Sessions) != 1 || len(res.Sessions[0].Matches) == 0 {
+		t.Fatalf("match from the first batch was lost: %+v", res)
+	}
+}
+
+func TestRGMatchPath(t *testing.T) {
+	cases := []struct {
+		input, path string
+		ok          bool
+	}{
+		{`{"type":"match","data":{"path":{"text":"/a/quoted\"name"},"lines":{"text":"large"}}}`, `/a/quoted"name`, true},
+		{`{"data":{"lines":{"text":"first"},"path":{"text":"/later"}},"type":"match"}`, `/later`, true},
+		{`{"type":"begin","data":{"path":{"text":"/a"}}}`, "", false},
+		{`{"type":"match","data":{"other":1}}`, "", false},
+	}
+	for _, c := range cases {
+		got, ok := rgMatchPath([]byte(c.input))
+		if got != c.path || ok != c.ok {
+			t.Errorf("rgMatchPath(%s) = %q, %v; want %q, %v", c.input, got, ok, c.path, c.ok)
+		}
+	}
+}

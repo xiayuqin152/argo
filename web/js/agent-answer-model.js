@@ -1,0 +1,112 @@
+// Pure rules of the 「本轮回答」 layer (FT2-01), apart from the DOM so node
+// can test them.
+import { whenText } from './time-text.js';
+import { findPathTokens, resolveTermPath } from './linkage.js';
+import { parseMarkdown } from './markdown-model.js';
+
+// Only Claude and Codex runs have the native transcript the answer is read from.
+export const answerable = (card) => !!card?.run && (card.engine === 'claude' || card.engine === 'codex');
+
+// pathSegments splits text into plain runs and local path candidates, the
+// tokens the terminal's link provider would underline. abs is null when the
+// path cannot be resolved without a cwd.
+export function pathSegments(text, cwd, home) {
+  const s = String(text || '');
+  const out = [];
+  let at = 0;
+  for (const t of findPathTokens(s)) {
+    if (t.start < at) continue;
+    if (t.start > at) out.push({ text: s.slice(at, t.start) });
+    out.push({ text: s.slice(t.start, t.end), abs: resolveTermPath(t.path, cwd, home), line: t.line, col: t.col });
+    at = t.end;
+  }
+  if (at < s.length) out.push({ text: s.slice(at) });
+  return out;
+}
+
+// processSummary is the one folded line for the turn before its answer.
+export function processSummary(items) {
+  const messages = (items || []).filter((it) => it.type === 'message').length;
+  const steps = (items || []).reduce((n, it) => n + (it.type === 'steps' ? (it.steps || []).length : 0), 0);
+  return ['过程', messages && `${messages} 条消息`, steps && `${steps} 个工具调用`].filter(Boolean).join(' · ');
+}
+
+// ---------- tables in the answer (FT41-01) ----------
+
+// answerTables is every pipe table of an answer, in order, as the Markdown
+// parser reads it ({head, rows, source}); a table in a code fence is code.
+export function answerTables(text) {
+  const out = [];
+  const walk = (blocks) => { for (const b of blocks) { if (b.type === 'table') out.push(b); else if (b.type === 'quote') walk(b.blocks); } };
+  walk(parseMarkdown(text));
+  return out;
+}
+
+// ---------- conclusions (FT93-01) ----------
+
+const line = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+
+// conclusionsMarkdown is 「复制全部」: one list item per conclusion, the
+// question on its first line and the answer below it, indented so a
+// multi-line answer (its own lists and code included) stays in the item.
+export function conclusionsMarkdown(items) {
+  return (items || []).map((c) => {
+    const answer = String(c.text || '').replace(/\r\n?/g, '\n').trim().split('\n')
+      .map((l, i) => (i === 0 || !l ? l : '  ' + l)).join('\n');
+    return `- 问：${line(c.question) || `第 ${c.turn} 轮`}\n  答：${answer}`;
+  }).join('\n');
+}
+
+// conclusionPreview is a conclusion's answer as one plain line for its list
+// row: Markdown marks dropped, the words kept.
+export const conclusionPreview = (text) => line(String(text || '').replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, '').replace(/[*_`|]+/g, ''));
+
+// conclusionClock is a conclusion's time in the list: HH:MM today, with the
+// date on other days.
+export function conclusionClock(at, now = new Date()) {
+  return whenText(at, now);
+}
+
+// ---------- stepping through turns (FT93-01) ----------
+
+// turnCache wraps fetch(n) for the answer layer's 上一轮/下一轮. A fetch in
+// flight is shared; a result for which latest(v) holds (the latest turn:
+// still growing, and the only one that learns about new turns) and a failed
+// fetch are not kept, so the next step reads them again.
+export function turnCache(read, latest) {
+  const kept = new Map();
+  return (n) => {
+    if (kept.has(n)) return kept.get(n);
+    const p = read(n);
+    kept.set(n, p);
+    p.then((v) => { if (latest(v)) kept.delete(n); }, () => kept.delete(n));
+    return p;
+  };
+}
+
+// FT10-02: where a full-text hit of the session search is in one turn's
+// layer: the turn's prompt, a message of its process (index into
+// view.process) or the answer. The search snippet is the message's first hit
+// with control characters as spaces and "…" at a cut end, so the message is
+// the one holding the snippet (or, when the layer's copy is clipped, the
+// hit's text); term is the hit, which is the first one in that message.
+// null: no part of this turn holds it.
+export function locateHit(view, match, { caseSensitive = false } = {}) {
+  const chars = Array.from(String(match?.snippet || ''));
+  const r = (match?.ranges || [])[0];
+  if (!view || !r) return null;
+  const term = chars.slice(r[0], r[1]).join('');
+  if (!term.trim()) return null;
+  const core = chars.join('').replace(/^…/, '').replace(/…$/, '');
+  const user = match.role === 'user';
+  const parts = [];
+  if (user && view.prompt) parts.push({ where: 'prompt', index: -1, text: view.prompt.text });
+  (view.process || []).forEach((it, index) => {
+    if (it.type === 'message' && (it.role === 'user') === user) parts.push({ where: 'process', index, text: it.text });
+  });
+  if (!user) parts.push({ where: 'answer', index: -1, text: view.text });
+  const plain = (s) => String(s || '').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
+  const fold = (s) => (caseSensitive ? s : s.toLowerCase());
+  const found = parts.find((p) => plain(p.text).includes(core)) || parts.find((p) => fold(plain(p.text)).includes(fold(term)));
+  return found ? { where: found.where, index: found.index, term } : null;
+}

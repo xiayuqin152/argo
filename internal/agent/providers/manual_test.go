@@ -1,0 +1,941 @@
+package providers
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"loom/internal/paths"
+	"loom/internal/procid"
+)
+
+// A shell CLI's short-lived command substitutions inherit its transcript fd
+// and argv. They must not replace the owning CLI's process identity; two
+// independent CLIs on the same native conversation remain ambiguous.
+func TestManualSessionKeepsOwningProcessAcrossInheritedDescriptors(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			cwd, dir := t.TempDir(), t.TempDir()
+			id := "11111111-2222-4333-8444-555555555555"
+			path := filepath.Join(dir, "native.jsonl")
+			if engine == "claude" {
+				writeLines(t, path, object{"sessionId": id, "cwd": cwd, "type": "ai-title", "aiTitle": "fixture"})
+			} else {
+				writeLines(t, path, object{"type": "session_meta", "payload": object{"id": id, "cwd": cwd}})
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			bin := filepath.Join(dir, engine)
+			if err := os.WriteFile(bin, []byte("#!/bin/bash\n(printf '%s\\n' \"$BASHPID\"; read -r line <&4) &\nwait\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			start := func() (ForegroundProcess, ForegroundProcess) {
+				t.Helper()
+				reader, writer, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.Command(bin)
+				cmd.Dir, cmd.ExtraFiles = cwd, []*os.File{f, reader}
+				stdout, err := cmd.StdoutPipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				reader.Close()
+				t.Cleanup(func() { writer.Close(); cmd.Process.Kill(); cmd.Wait() })
+				line, err := bufio.NewReader(stdout).ReadString('\n')
+				if err != nil {
+					t.Fatal(err)
+				}
+				child, err := strconv.Atoi(strings.TrimSpace(line))
+				if err != nil {
+					t.Fatal(err)
+				}
+				observed := func(pid int) ForegroundProcess {
+					t.Helper()
+					p, ok := procid.Stat(pid)
+					if !ok {
+						t.Fatalf("missing fixture process %d", pid)
+					}
+					return ForegroundProcess{PID: pid, PPID: p.PPID, Start: p.Start, Name: p.Name, Argv: procid.Args(pid)}
+				}
+				return observed(cmd.Process.Pid), observed(child)
+			}
+			parent, child := start()
+			if child.PPID != parent.PID {
+				t.Fatalf("fixture must prove ancestry: parent=%+v child=%+v", parent, child)
+			}
+			for _, procs := range [][]ForegroundProcess{{parent, child}, {child, parent}} {
+				s, ok := DetectManualSession(engine, procs)
+				if !ok || s.ID != id || s.PID != parent.PID || s.ProcessStart != parent.Start {
+					t.Fatalf("inherited descriptor replaced the owner: %+v, %v (parent %d child %d)", s, ok, parent.PID, child.PID)
+				}
+				if s, ok := BindManualSession(engine, procs); !ok || s.PID != parent.PID {
+					t.Fatalf("read-only binding selected the helper: %+v, %v", s, ok)
+				}
+			}
+			other, _ := start()
+			if s, ok := DetectManualSession(engine, []ForegroundProcess{parent, other}); ok {
+				t.Fatalf("independent owners of one native id must be ambiguous: %+v", s)
+			}
+		})
+	}
+}
+
+func TestDetectManualClaudeSessionFromProcessRecord(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	// The observed CLI uses a different config directory from loomd.
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	cwd, config := t.TempDir(), t.TempDir()
+	cmd := exec.Command("sleep", "30")
+	cmd.Dir = cwd
+	cmd.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR="+config)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	pid := cmd.Process.Pid
+	start := procid.Start(pid)
+	a, b := "11111111-2222-4333-8444-555555555555", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	procs := []ForegroundProcess{{PID: pid, Start: start, Name: "claude", Argv: []string{"claude"}}}
+	manualConfigTranscript(t, config, cwd, a, "live-record-title", "live-record-model")
+	path := filepath.Join(config, "sessions", fmt.Sprint(pid)+".json")
+	record := map[string]any{"pid": pid, "procStart": claudeRecordStart(t, pid), "sessionId": a, "cwd": cwd, "kind": "interactive", "status": "idle", "startedAt": time.Now().UnixMilli(), "version": "2.1.289"}
+	save := func() {
+		t.Helper()
+		data, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save()
+	s, ok := DetectManualSession("claude", procs)
+	if !ok || s.ID != a || s.PID != pid || s.ProcessStart != start || s.Binding != "process-session-file" || !paths.SameDir(s.CWD, cwd) ||
+		s.Title != "live-record-title" || s.Usage.Model != "live-record-model" {
+		t.Fatalf("CLI without session argv/fd must bind its own registry: %+v %v", s, ok)
+	}
+	// A registry update, as /clear or /resume does, overrides stale launch argv.
+	record["sessionId"] = b
+	save()
+	procs[0].Argv = []string{"claude", "--session-id", a}
+	if s, ok := BindManualSession("claude", procs); !ok || s.ID != b || s.Binding != "process-session-file" {
+		t.Fatalf("current registry must override stale argv: %+v %v", s, ok)
+	}
+	procs[0].Argv = []string{"claude"}
+	for _, tc := range []struct {
+		key   string
+		value any
+	}{
+		{"procStart", "another-process-incarnation"}, {"pid", pid + 1}, {"cwd", t.TempDir()}, {"sessionId", ""},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			old := record[tc.key]
+			record[tc.key] = tc.value
+			save()
+			if s, ok := DetectManualSession("claude", procs); ok {
+				t.Fatalf("invalid %s record became evidence: %+v", tc.key, s)
+			}
+			record[tc.key] = old
+		})
+	}
+	save()
+	procs[0].Start = "different-incarnation"
+	if s, ok := DetectManualSession("claude", procs); ok {
+		t.Fatalf("stale process observation became evidence: %+v", s)
+	}
+	procs[0].Start = start
+	if err := os.WriteFile(path, []byte(`{"pid":`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if s, ok := DetectManualSession("claude", procs); ok {
+		t.Fatalf("partial record became evidence: %+v", s)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if s, ok := DetectManualSession("claude", procs); ok {
+		t.Fatalf("missing record became evidence: %+v", s)
+	}
+}
+
+func TestManualClaudeProcessRecordUsesProcessHome(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir()) // daemon's configuration is unrelated
+	cwd, home := t.TempDir(), t.TempDir()
+	cmd := exec.Command("sleep", "30")
+	cmd.Dir = cwd
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "CLAUDE_CONFIG_DIR=") && !strings.HasPrefix(entry, "HOME=") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	cmd.Env = append(cmd.Env, "HOME="+home)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	pid, session := cmd.Process.Pid, "11111111-2222-4333-8444-555555555555"
+	path := filepath.Join(home, ".claude", "sessions", fmt.Sprint(pid)+".json")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(map[string]any{"pid": pid, "procStart": claudeRecordStart(t, pid), "sessionId": session, "cwd": cwd})
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	procs := []ForegroundProcess{{PID: pid, Start: procid.Start(pid), Name: "claude", Argv: []string{"claude"}}}
+	if s, ok := BindManualSession("claude", procs); !ok || s.ID != session || s.Binding != "process-session-file" {
+		t.Fatalf("default config must use the child's HOME: %+v %v", s, ok)
+	}
+}
+
+func TestManualClaudeProcessRecordAndDescriptorMustAgree(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	cwd, config := t.TempDir(), t.TempDir()
+	const a, b = "11111111-2222-4333-8444-555555555555", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	path := manualTranscript(t, config, cwd, a)
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	cmd := exec.Command("sleep", "30")
+	cmd.Dir, cmd.Env, cmd.ExtraFiles = cwd, append(os.Environ(), "CLAUDE_CONFIG_DIR="+config), []*os.File{f}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	pid := cmd.Process.Pid
+	procs := []ForegroundProcess{{PID: pid, Start: procid.Start(pid), Name: "claude", Argv: []string{"claude", "--session-id", b}}}
+	recordPath := filepath.Join(config, "sessions", fmt.Sprint(pid)+".json")
+	if err := os.MkdirAll(filepath.Dir(recordPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{a, b} {
+		data, _ := json.Marshal(map[string]any{"pid": pid, "procStart": claudeRecordStart(t, pid), "sessionId": id, "cwd": cwd})
+		if err := os.WriteFile(recordPath, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		s, ok := DetectManualSession("claude", procs)
+		if id == a && (!ok || s.ID != a || s.Binding != "process-fd") {
+			t.Fatalf("matching live evidence must override stale argv: %+v %v", s, ok)
+		}
+		if id == b && ok {
+			t.Fatalf("conflicting live evidence must not select either session: %+v", s)
+		}
+	}
+}
+
+// Produce the actual native record format. On Darwin use the same ps output
+// Claude records, independently of the kernel-to-format conversion under test.
+func claudeRecordStart(t *testing.T, pid int) string {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		return procid.Start(pid)
+	}
+	cmd := exec.Command("/bin/ps", "-o", "lstart=", "-p", fmt.Sprint(pid))
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "TZ=UTC")
+	b, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func TestInterpreterClassification(t *testing.T) {
+	t.Parallel()
+	c := ProcessClassifier{commands: map[string]string{"claude": "claude", "codex": "codex"}}
+	for _, tc := range []struct {
+		name string
+		kind interpreterKind
+	}{
+		{"node", interpreterNode}, {"nodejs", interpreterNode}, {" /usr/bin/NodeJS.EXE ", interpreterNode},
+		{"python", interpreterPython}, {"python3", interpreterPython}, {"/usr/bin/python3.13", interpreterPython},
+		{"bash", interpreterShell}, {"dash", interpreterShell}, {"sh", interpreterShell}, {"zsh", interpreterShell}, {"ksh", interpreterShell},
+		{"python-wrapper", interpreterUnknown}, {"python3-config", interpreterUnknown}, {"node-helper", interpreterUnknown}, {"vim", interpreterUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyInterpreter(tc.name); got != tc.kind {
+				t.Fatalf("interpreter kind = %v, want %v", got, tc.kind)
+			}
+			want := tc.kind != interpreterUnknown
+			if isInterpreterProcess(tc.name) != want || c.MayBeAgent(tc.name) != want {
+				t.Fatalf("interpreter prefilter disagrees with parser for %q", tc.name)
+			}
+		})
+	}
+	for _, name := range []string{"node", "nodejs", "/usr/bin/nodejs", "/usr/bin/nodejs.exe"} {
+		p := ForegroundProcess{Name: filepath.Base(name), Argv: []string{name, "--require", "tsx", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"}}
+		if got, _ := c.Engine(p); got != "claude" {
+			t.Errorf("%s official entrypoint = %q, want claude", name, got)
+		}
+		p.Argv = []string{name, "-e", "console.log('claude')", "/tmp/claude"}
+		if got, _ := c.Engine(p); got != "" {
+			t.Errorf("%s inline data identified as %q", name, got)
+		}
+	}
+}
+
+func TestUnmanagedNodejsProcess(t *testing.T) {
+	t.Parallel()
+	node, err := exec.LookPath("nodejs")
+	if err != nil {
+		t.Skip("nodejs not installed")
+	}
+	path := filepath.Join(t.TempDir(), "node_modules", "@anthropic-ai", "claude-code", "cli.js")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("setInterval(() => {}, 1000);"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(node, path)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	var info procid.Info
+	for end := time.Now().Add(time.Second); ; {
+		var ok bool
+		info, ok = procid.Stat(cmd.Process.Pid)
+		if ok && len(info.Argv) > 1 && info.Argv[1] == path {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("nodejs process not observed: %+v", info)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	p := ForegroundProcess{PID: info.PID, PPID: info.PPID, Name: info.Name, Argv: info.Argv, Start: info.Start}
+	c := NewProcessClassifier()
+	engine, _ := c.Engine(p)
+	t.Logf("comm=%q argv0=%q MayBeAgent=%v engine=%q", info.Name, info.Argv[0], c.MayBeAgent(info.Name), engine)
+	if engine != "claude" || !c.MayBeAgent(info.Name) {
+		t.Fatal("nodejs official Claude entrypoint was not recognised")
+	}
+}
+
+func TestUnmanagedProcessEngineFollowsWrapperChain(t *testing.T) {
+	t.Parallel()
+	// The real user chain: shell -> node wrapper -> codex-native. The job's
+	// leader is node and its argv[1] is codex-real (excluded as a helper), so
+	// only the deeper native process identifies the engine.
+	procs := []ForegroundProcess{
+		{PID: 10, Name: "node", Argv: []string{"node", "/home/u/.local/bin/codex-real", "--no-daemon"}},
+		{PID: 11, Name: "codex", Argv: []string{"/home/u/.nvm/bin/codex", "--no-daemon"}},
+	}
+	if engine, process := UnmanagedProcessEngine(procs); engine != "codex" || process != "codex" {
+		t.Fatalf("wrapper chain = %q %q", engine, process)
+	}
+
+	// A shell wrapper whose own name is not an agent: its child is.
+	procs = []ForegroundProcess{
+		{PID: 20, Name: "run-agent", Argv: []string{"/bin/sh", "/home/u/bin/run-agent"}},
+		{PID: 21, Name: "claude", Argv: []string{"claude", "--resume", "x"}},
+	}
+	if engine, _ := UnmanagedProcessEngine(procs); engine != "claude" {
+		t.Fatalf("shell wrapper = %q", engine)
+	}
+}
+
+// ~/.local/bin/trae-claude is a symlink to the wrapper traecc: the CLI list
+// shows the file once, but a terminal that runs either name is the same Agent,
+// also while the wrapper script is still the foreground process (before its
+// claude child exists).
+func TestUnmanagedProcessEngineRecognisesSymlinkAliases(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newCLIFixture(t)
+	f.nodeScript("claude", `console.log("2.1.0 (Claude Code)")`+"\n")
+	f.script("traecc", "exec claude \"$@\"\n")
+	f.script("traecodex", "exec codex \"$@\"\n")
+	for alias, target := range map[string]string{"trae-claude": "traecc", "trae-codex": "traecodex"} {
+		if err := os.Symlink(filepath.Join(f.dir, target), filepath.Join(f.dir, alias)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	DetectCLIsNow()
+
+	for _, c := range []struct{ name, engine string }{
+		{"traecc", "claude"}, {"trae-claude", "claude"}, {"traecodex", "codex"}, {"trae-codex", "codex"},
+	} {
+		if got := UnmanagedEngine(c.name); got != c.engine {
+			t.Errorf("UnmanagedEngine(%s) = %q, want %q", c.name, got, c.engine)
+		}
+		// The wrapper script as the shell started it: bash <path of the name typed>.
+		procs := []ForegroundProcess{{PID: 7, Name: "bash", Argv: []string{"bash", filepath.Join(f.dir, c.name)}}}
+		if engine, process := UnmanagedProcessEngine(procs); engine != c.engine || process != c.name {
+			t.Errorf("UnmanagedProcessEngine(%s) = %q %q", c.name, engine, process)
+		}
+		classifier := NewProcessClassifier()
+		if !classifier.Known(c.name, c.engine) {
+			t.Errorf("classifier does not know %s as %s", c.name, c.engine)
+		}
+		if engine, process := classifier.Engine(procs[0]); engine != c.engine || process != c.name {
+			t.Errorf("classifier(%s) = %q %q", c.name, engine, process)
+		}
+	}
+	// A symlink that is not an agent stays unknown.
+	if got := UnmanagedEngine("ls-alias"); got != "" {
+		t.Errorf("unrelated name = %q", got)
+	}
+}
+
+func TestUnmanagedProcessEngineRejectsNonIdentityArguments(t *testing.T) {
+	t.Parallel()
+	// An interpreter's prompt text can name another agent; it is not argv[0]
+	// and not the script entrypoint, so it must never become an identity.
+	procs := []ForegroundProcess{
+		{PID: 1, Name: "node", Argv: []string{"node", "-e", "compare opencode vs claude"}},
+	}
+	if engine, process := UnmanagedProcessEngine(procs); engine != "" || process != "" {
+		t.Fatalf("prompt text identified %q %q", engine, process)
+	}
+	// Only the interpreter's real script/module argument is an entrypoint;
+	// a data path after it is not an engine.
+	for _, argv := range [][]string{
+		{"python3", "/tmp/helper.py", "/tmp/claude"},
+		{"node", "/tmp/helper.js", "--config", "/tmp/claude"},
+		{"node", "/opt/node_modules/@openai/codex/node_modules/helper/bin/utility.js"},
+		{"node", "/opt/node_modules/@anthropic-ai/claude-code/node_modules/helper/cli.js"},
+		{"bash", "/tmp/helper.sh", "/tmp/claude"},
+		{"sh", "-c", "claude"},
+		{"python3", "-c", "print('claude')"},
+		{"node", "-e", "console.log('claude')"},
+		// Real option arities: the value is not the script.
+		{"python3", "-W", "/tmp/claude", "/tmp/helper.py"},
+		{"python3", "-X", "dev", "/tmp/helper.py", "/tmp/claude"},
+		{"node", "--icu-data-dir", "/tmp/claude", "/tmp/helper.js"},
+		{"node", "--icu-data-dir=/tmp/claude", "/tmp/helper.js"},
+		// Unknown options have unprovable value boundaries: do not guess that
+		// the next non-flag token is the script.
+		{"node", "--unknown-option", "/tmp/claude", "/tmp/helper.js"},
+		{"python3", "--unknown-option", "/tmp/claude", "/tmp/helper.py"},
+		{"bash", "--unknown-option", "/tmp/claude", "/tmp/helper.sh"},
+	} {
+		procs = []ForegroundProcess{{PID: 2, Name: filepath.Base(argv[0]), Argv: argv}}
+		if engine, process := UnmanagedProcessEngine(procs); engine != "" || process != "" {
+			t.Fatalf("%v identified %q %q", argv, engine, process)
+		}
+	}
+	// The real entrypoint still identifies the CLI, including python -m,
+	// known options with separated/attached values, combined flags and `--`.
+	for _, tc := range []struct {
+		argv   []string
+		engine string
+	}{
+		{[]string{"node", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"}, "claude"},
+		{[]string{"node", "/opt/node_modules/@anthropic-ai/claude-code/node_modules/@openai/codex/bin/codex.js"}, "codex"},
+		{[]string{"python3", "-m", "codex"}, "codex"},
+		{[]string{"python3", "-W", "ignore", "-m", "codex"}, "codex"},
+		{[]string{"node", "-r", "tsx", "/opt/tools/claude"}, "claude"},
+		{[]string{"node", "--require=tsx", "/opt/tools/claude"}, "claude"},
+		{[]string{"node", "--require=", "/opt/tools/claude"}, "claude"},
+		{[]string{"node", "--icu-data-dir", "/tmp/x", "/opt/tools/claude"}, "claude"},
+		{[]string{"node", "--", "/opt/tools/claude"}, "claude"},
+		{[]string{"node", "--inspect", "/opt/tools/claude"}, "claude"},
+		{[]string{"bash", "-eu", "/opt/tools/claude"}, "claude"},
+		{[]string{"bash", "-o", "pipefail", "/opt/tools/claude"}, "claude"},
+		{[]string{"bash", "--noprofile", "/opt/tools/claude", "--flag"}, "claude"},
+	} {
+		procs = []ForegroundProcess{{PID: 3, Name: filepath.Base(tc.argv[0]), Argv: tc.argv}}
+		if engine, _ := UnmanagedProcessEngine(procs); engine != tc.engine {
+			t.Fatalf("%v = %q, want %q", tc.argv, engine, tc.engine)
+		}
+	}
+}
+
+func TestManualUsageAndTitleFromCLIRecords(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	claude := filepath.Join(dir, "claude.jsonl")
+	writeLines(t, claude,
+		object{"type": "user", "sessionId": "s1", "cwd": dir, "message": object{"content": "hi"}},
+		object{"type": "assistant", "sessionId": "s1", "cwd": dir, "timestamp": "2026-11-01T00:00:01Z",
+			"message": object{"usage": object{"input_tokens": 10.0, "cache_creation_input_tokens": 20.0, "cache_read_input_tokens": 30.0, "output_tokens": 5.0}}},
+		object{"type": "ai-title", "sessionId": "s1", "aiTitle": "手动 Claude"},
+	)
+	if u, ok := manualUsage("claude", claude); !ok || u.Context != 60 || u.Compactions != 0 || u.CompactionNote != "" {
+		t.Fatalf("claude usage = %+v %v", u, ok)
+	}
+	if title := manualClaudeTitle(claude); title != "手动 Claude" {
+		t.Fatalf("claude title = %q", title)
+	}
+	// A later summary record must not overwrite the user's custom title.
+	renamed := filepath.Join(dir, "renamed.jsonl")
+	writeLines(t, renamed,
+		object{"type": "ai-title", "sessionId": "s3", "cwd": dir, "aiTitle": "AI 标题"},
+		object{"type": "custom-title", "sessionId": "s3", "cwd": dir, "customTitle": "用户命名"},
+		object{"type": "summary", "sessionId": "s3", "cwd": dir, "summary": "摘要标题"},
+	)
+	if title := manualClaudeTitle(renamed); title != "用户命名" {
+		t.Fatalf("title precedence = %q, want custom-title", title)
+	}
+	// A custom title can be anywhere in an existing long conversation, well
+	// outside both the head and the latest usage tail.
+	long := filepath.Join(dir, "long.jsonl")
+	padding := object{"type": "progress", "data": strings.Repeat("x", int(manualTailBytes)+1)}
+	longTitle := "保留早期自定义中文标题并随原生更新完整显示 👩‍💻"
+	writeLines(t, long, padding,
+		object{"type": "custom-title", "customTitle": longTitle}, padding,
+		object{"type": "system", "subtype": "compact_boundary"},
+		object{"type": "ai-title", "aiTitle": "后来的 AI 标题"},
+		object{"type": "summary", "summary": "后来的摘要"})
+	if title := manualClaudeTitle(long); title != longTitle {
+		t.Fatalf("long transcript lost custom title: %q", title)
+	}
+	if u, _ := manualUsage("claude", long); u.Compactions != 1 {
+		t.Fatalf("shared metadata pass compactions: %d", u.Compactions)
+	}
+	appendRecord := func(record object) {
+		t.Helper()
+		f, err := os.OpenFile(long, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := json.NewEncoder(f).Encode(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendRecord(object{"type": "ai-title", "aiTitle": "再次更新 AI 标题"})
+	if title := manualClaudeTitle(long); title != longTitle {
+		t.Fatalf("append overwrote earlier custom title: %q", title)
+	}
+	if u, _ := manualUsage("claude", long); u.Compactions != 1 {
+		t.Fatalf("append recounted old compactions: %d", u.Compactions)
+	}
+	appendRecord(object{"type": "custom-title", "customTitle": "新的原生自定义标题"})
+	if title := manualClaudeTitle(long); title != "新的原生自定义标题" {
+		t.Fatalf("appended custom title not followed: %q", title)
+	}
+	// Replacing a transcript must also discard the old title state.
+	writeLines(t, long, object{"type": "ai-title", "aiTitle": "替换后的标题"})
+	for i := 0; i < 2; i++ {
+		if title := manualClaudeTitle(long); title == "替换后的标题" {
+			break
+		} else if i == 1 {
+			t.Fatalf("replaced transcript kept stale title: %q", title)
+		}
+	}
+	if u, _ := manualUsage("claude", long); u.Compactions != 0 {
+		t.Fatalf("replaced transcript kept old compactions: %d", u.Compactions)
+	}
+	// No accounting record: unknown, not zero.
+	bare := filepath.Join(dir, "bare.jsonl")
+	writeLines(t, bare, object{"type": "user", "sessionId": "s2", "cwd": dir, "message": object{"content": "hi"}})
+	if u, ok := manualUsage("claude", bare); ok || u.Context != 0 {
+		t.Fatalf("bare usage = %+v %v", u, ok)
+	}
+
+	codex := filepath.Join(dir, "codex.jsonl")
+	writeLines(t, codex,
+		object{"type": "session_meta", "payload": object{"id": "c1", "cwd": dir}},
+		object{"type": "event_msg", "timestamp": "2026-11-01T00:00:01Z", "payload": object{"type": "token_count",
+			"info": object{"last_token_usage": object{"total_tokens": 1234.0}, "model_context_window": 8000.0}}},
+	)
+	if u, ok := manualUsage("codex", codex); !ok || u.Context != 1234 || u.Window != 8000 {
+		t.Fatalf("codex usage = %+v %v", u, ok)
+	}
+}
+
+func TestManualClaudeTitleSource(t *testing.T) {
+	t.Parallel()
+	raw := "1101 | 修复 | 同形标题"
+	for _, tc := range []struct {
+		name, kind, field string
+		manual            bool
+	}{
+		{name: "custom-title", kind: "custom-title", field: "customTitle", manual: true},
+		{name: "ai-title", kind: "ai-title", field: "aiTitle"},
+		{name: "summary", kind: "summary", field: "summary"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "title.jsonl")
+			writeLines(t, path, object{"type": tc.kind, tc.field: raw})
+			entry := manualAnalysis("claude", path)
+			if entry.title != raw || entry.titleManual != tc.manual {
+				t.Fatalf("title=%q manual=%v, want %q manual=%v", entry.title, entry.titleManual, raw, tc.manual)
+			}
+		})
+	}
+}
+
+func TestManualTitleReader(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "bounded.jsonl")
+	writeLines(t, path,
+		object{"type": "ai-title", "aiTitle": "AI 标题"},
+		object{"type": "system", "subtype": "compact_boundary"},
+		object{"type": "custom-title", "customTitle": "用户的原生标题"},
+		object{"type": "summary", "summary": "后来的摘要"})
+	r := &manualTitleReader{file: jsonlFile{path: path, maxOffset: 1}}
+	_, _, count, _ := r.read()
+	if count.Known {
+		t.Fatal("a bounded prefix was reported as the complete metadata")
+	}
+	var title string
+	for i := 0; i < 4 && !count.Known; i++ {
+		title, _, count, _ = r.read()
+	}
+	if !count.Known || count.Count != 1 || title != "用户的原生标题" {
+		t.Fatalf("bounded scan: title=%q compactions=%+v", title, count)
+	}
+	if title, _, count, err := r.read(); err != nil || !count.Known || count.Count != 1 || title != "用户的原生标题" {
+		t.Fatalf("unchanged scan recounted history: %q %+v %v", title, count, err)
+	}
+	appendText := func(text string) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.WriteString(text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendText(`{"type":"custom-title","customTitle":"新的完整标题"`)
+	if title, _, _, _ := r.read(); title != "用户的原生标题" {
+		t.Fatalf("partial title was consumed: %q", title)
+	}
+	appendText("}\n")
+	if title, _, count, err := r.read(); err != nil || title != "新的完整标题" || count.Count != 1 {
+		t.Fatalf("completed appended title: %q %+v %v", title, count, err)
+	}
+	// Several windows can request this same previously uncached transcript
+	// together. They share one metadata offset and never double-count it.
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			e := manualAnalysis("claude", path)
+			if e.title != "新的完整标题" || e.usage.Compactions != 1 {
+				t.Errorf("concurrent metadata: title=%q compactions=%d", e.title, e.usage.Compactions)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+}
+
+func TestDetectManualClaudeSessionFromArgv(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	config := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", config)
+	cwd := t.TempDir()
+	id := "11111111-2222-3333-4444-555555555555"
+	path := filepath.Join(config, "projects", ClaudeProjectPath(cwd), id+".jsonl")
+	writeLines(t, path,
+		object{"type": "user", "sessionId": id, "cwd": cwd, "message": object{"content": "hi"}},
+		object{"type": "assistant", "sessionId": id, "cwd": cwd, "timestamp": "2026-11-01T00:00:01Z",
+			"message": object{"usage": object{"input_tokens": 10.0, "output_tokens": 5.0}}},
+		object{"type": "custom-title", "sessionId": id, "customTitle": "DSCC 任务"},
+	)
+	procs := []ForegroundProcess{{PID: manualConfigProcess(t, cwd, config, ""), Name: "claude", CWD: cwd,
+		Argv: []string{"claude", "--session-id", id}}}
+	s, ok := DetectManualSession("claude", procs)
+	if !ok || s.ID != id || s.Binding != "argv-session" || s.Title != "DSCC 任务" || !s.HasUsage || s.Usage.Context != 10 {
+		t.Fatalf("argv session = %+v %v", s, ok)
+	}
+}
+
+func TestDetectManualSessionDoesNotGuessFromDirectory(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	config := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", config)
+	cwd := t.TempDir()
+	id := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	// A brand-new record in exactly this cwd must not be bound to a CLI that
+	// passed no session id and holds no transcript descriptor.
+	writeLines(t, filepath.Join(config, "projects", ClaudeProjectPath(cwd), id+".jsonl"),
+		object{"type": "user", "sessionId": id, "cwd": cwd, "message": object{"content": "hi"}})
+	procs := []ForegroundProcess{{PID: 1 << 30, Name: "claude", CWD: cwd, Argv: []string{"claude"}}}
+	if s, ok := DetectManualSession("claude", procs); ok {
+		t.Fatalf("bound without evidence: %+v", s)
+	}
+}
+
+func TestDetectManualCodexSessionFromProcessFD(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	cwd := t.TempDir()
+	id := "01a191b3-fd10-7ea1-8ee9-e6ed6176714c"
+	path := filepath.Join(home, "sessions", "2026", "11", "01", "rollout-"+id+".jsonl")
+	writeLines(t, path,
+		object{"type": "session_meta", "payload": object{"id": id, "cwd": cwd}},
+		object{"type": "event_msg", "timestamp": "2026-11-01T00:00:01Z", "payload": object{"type": "token_count",
+			"info": object{"last_token_usage": object{"total_tokens": 4321.0}, "model_context_window": 258400.0}}},
+	)
+	mustWrite(t, filepath.Join(home, "session_index.jsonl"),
+		`{"id":"`+id+`","thread_name":"手动 Codex"}`+"\n")
+	// The test process's own open descriptor stands in for the CLI holding its
+	// rollout file; processFDs reads the same /proc entry the daemon would.
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	// The cache and transcript are keyed by path, so a fresh cwd avoids any
+	// earlier test's cached entry for this file.
+	procs := []ForegroundProcess{{PID: os.Getpid(), Name: "codex", CWD: cwd}}
+	s, ok := DetectManualSession("codex", procs)
+	if !ok || s.ID != id || s.Binding != "process-fd" || s.Title != "手动 Codex" || !s.HasUsage || s.Usage.Context != 4321 {
+		t.Fatalf("codex fd session = %+v %v", s, ok)
+	}
+
+	// A second, different root rollout makes the binding ambiguous (Codex can
+	// have several sessions open during compaction); no session is guessed.
+	second := filepath.Join(home, "sessions", "2026", "11", "01", "rollout-second.jsonl")
+	writeLines(t, second, object{"type": "session_meta", "payload": object{"id": "second-id", "cwd": cwd}})
+	f2, err := os.OpenFile(second, os.O_RDWR|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f2.Close()
+	if s, ok := DetectManualSession("codex", procs); ok {
+		t.Fatalf("ambiguous codex sessions bound: %+v", s)
+	}
+}
+
+func TestDetectManualSessionRejectsChangedStartIdentity(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	cwd := t.TempDir()
+	// The process is alive and holds a rollout file, but the recorded start
+	// token does not match this incarnation. No evidence may be associated.
+	path := filepath.Join(home, "sessions", "2026", "11", "02", "rollout-wrong.jsonl")
+	writeLines(t, path, object{"type": "session_meta", "payload": object{"id": "wrong-id", "cwd": cwd}})
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	procs := []ForegroundProcess{{PID: os.Getpid(), Name: "codex", CWD: cwd, Start: "not-this-process"}}
+	if s, ok := DetectManualSession("codex", procs); ok {
+		t.Fatalf("bound across a changed start identity: %+v", s)
+	}
+}
+
+// A process started after the transcripts it will not own, so file birth times
+// separate "existed before" from "created by this CLI".
+func startedProcess(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	return cmd.Process.Pid
+}
+
+func manualTranscript(t *testing.T, config, cwd, id string) string {
+	t.Helper()
+	path := filepath.Join(config, "projects", ClaudeProjectPath(cwd), id+".jsonl")
+	writeLines(t, path, object{"type": "user", "sessionId": id, "cwd": cwd, "message": object{"content": "hi"}})
+	return path
+}
+
+// Audit #7: `--resume SRC --fork-session` is a new session, not SRC.
+func TestManualClaudeForkSessionIsNotBoundToItsSource(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	config := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", config)
+	cwd := t.TempDir()
+	const src, forked = "11111111-aaaa-4aaa-8aaa-111111111111", "22222222-bbbb-4bbb-8bbb-222222222222"
+	manualTranscript(t, config, cwd, src)
+	time.Sleep(50 * time.Millisecond)
+	pid := startedProcess(t)
+	time.Sleep(50 * time.Millisecond)
+	procs := []ForegroundProcess{{PID: pid, Name: "claude", CWD: cwd, Argv: []string{"claude", "--resume", src, "--fork-session"}}}
+	if s, ok := DetectManualSession("claude", procs); ok {
+		t.Fatalf("a fork was bound before it has a session: %+v", s)
+	}
+	manualTranscript(t, config, cwd, forked)
+	s, ok := DetectManualSession("claude", procs)
+	if !ok || s.ID != forked || s.Binding != "new-transcript" {
+		t.Fatalf("fork session = %+v %v", s, ok)
+	}
+	// without --fork-session the same argv is the source's own session
+	procs[0].Argv = []string{"claude", "--resume", src}
+	if s, ok := DetectManualSession("claude", procs); !ok || s.ID != forked {
+		t.Fatalf("resume after a newer session = %+v %v", s, ok)
+	}
+}
+
+func TestManualClaudeArgvIdMustMatchTheTranscript(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	config := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", config)
+	cwd := t.TempDir()
+	const id, other = "11111111-aaaa-4aaa-8aaa-111111111111", "33333333-cccc-4ccc-8ccc-333333333333"
+	path := filepath.Join(config, "projects", ClaudeProjectPath(cwd), id+".jsonl")
+	writeLines(t, path, object{"type": "user", "sessionId": other, "cwd": cwd, "message": object{"content": "hi"}})
+	procs := []ForegroundProcess{{PID: startedProcess(t), Name: "claude", CWD: cwd, Argv: []string{"claude", "--resume", id}}}
+	if s, ok := DetectManualSession("claude", procs); ok {
+		t.Fatalf("bound to a transcript of another session: %+v", s)
+	}
+}
+
+// A /clear in a manual Claude moves it to a new session.
+func TestManualClaudeFollowsClearToTheNewSession(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	config := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", config)
+	cwd := t.TempDir()
+	const first, second = "11111111-aaaa-4aaa-8aaa-111111111111", "44444444-dddd-4ddd-8ddd-444444444444"
+	manualTranscript(t, config, cwd, first)
+	pid := startedProcess(t)
+	procs := []ForegroundProcess{{PID: pid, Name: "claude", CWD: cwd, Argv: []string{"claude", "--session-id", first}}}
+	if s, ok := DetectManualSession("claude", procs); !ok || s.ID != first || s.Binding != "argv-session" {
+		t.Fatalf("before /clear = %+v %v", s, ok)
+	}
+	time.Sleep(50 * time.Millisecond)
+	manualTranscript(t, config, cwd, second)
+	if s, ok := DetectManualSession("claude", procs); !ok || s.ID != second || s.Binding != "new-transcript" {
+		t.Fatalf("after /clear = %+v %v", s, ok)
+	}
+	// Starting a managed reviewer in the same cwd creates a second native
+	// transcript too. Proven ownership excludes it from /clear discovery.
+	if s, ok := DetectManualSession("claude", procs, second); !ok || s.ID != first || s.Binding != "argv-session" {
+		t.Fatalf("reviewer transcript stole author: %+v %v", s, ok)
+	}
+}
+
+func manualConfigTranscript(t *testing.T, config, cwd, id, title, model string) {
+	t.Helper()
+	path := filepath.Join(config, "projects", ClaudeProjectPath(cwd), id+".jsonl")
+	writeLines(t, path,
+		object{"type": "user", "sessionId": id, "cwd": cwd, "message": object{"content": "synthetic fixture"}},
+		object{"type": "assistant", "sessionId": id, "cwd": cwd, "message": object{"id": "message-" + id, "model": model, "usage": object{"input_tokens": 10, "output_tokens": 2}}},
+		object{"type": "custom-title", "sessionId": id, "customTitle": title},
+	)
+}
+
+func manualConfigProcess(t *testing.T, cwd, config, home string) int {
+	t.Helper()
+	cmd := exec.Command("sleep", "30")
+	cmd.Dir = cwd
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "CLAUDE_CONFIG_DIR=") && !strings.HasPrefix(entry, "HOME=") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	if config != "" {
+		cmd.Env = append(cmd.Env, "CLAUDE_CONFIG_DIR="+config)
+	}
+	if home != "" {
+		cmd.Env = append(cmd.Env, "HOME="+home)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	return cmd.Process.Pid
+}
+
+func TestManualClaudeArgvUsesObservedProcessConfig(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	daemonConfig := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", daemonConfig)
+	cwd, childConfig := t.TempDir(), t.TempDir()
+	const id = "11111111-2222-4333-8444-555555555555"
+	manualConfigTranscript(t, daemonConfig, cwd, id, "daemon-wrong-title", "daemon-wrong-model")
+	manualConfigTranscript(t, childConfig, cwd, id, "child-title", "child-model")
+	pid := manualConfigProcess(t, cwd, childConfig, "")
+	procs := []ForegroundProcess{{PID: pid, Name: "claude", CWD: cwd, Argv: []string{"claude", "--session-id", id}}}
+	s, ok := DetectManualSession("claude", procs)
+	if !ok || s.ID != id || s.Binding != "argv-session" || s.Title != "child-title" || s.Usage.Model != "child-model" || !s.HasUsage {
+		t.Fatalf("argv must use only the observed process config: %+v %v", s, ok)
+	}
+}
+
+func TestManualClaudeClearUsesObservedProcessConfig(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	daemonConfig := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", daemonConfig)
+	cwd, childConfig := t.TempDir(), t.TempDir()
+	const first, second = "11111111-aaaa-4aaa-8aaa-111111111111", "44444444-dddd-4ddd-8ddd-444444444444"
+	manualConfigTranscript(t, daemonConfig, cwd, first, "daemon-stale-title", "daemon-stale-model")
+	manualConfigTranscript(t, childConfig, cwd, first, "child-first-title", "child-first-model")
+	time.Sleep(50 * time.Millisecond)
+	pid := manualConfigProcess(t, cwd, childConfig, "")
+	procs := []ForegroundProcess{{PID: pid, Name: "claude", CWD: cwd, Argv: []string{"claude", "--session-id", first}}}
+	before, ok := DetectManualSession("claude", procs)
+	if !ok || before.ID != first || before.Binding != "argv-session" || before.Title != "child-first-title" || before.Usage.Model != "child-first-model" {
+		t.Fatalf("before /clear must use the child config: %+v %v", before, ok)
+	}
+	time.Sleep(50 * time.Millisecond)
+	manualConfigTranscript(t, childConfig, cwd, second, "child-second-title", "child-second-model")
+	after, ok := DetectManualSession("claude", procs)
+	if !ok || after.ID != second || after.Binding != "new-transcript" || after.Title != "child-second-title" || after.Usage.Model != "child-second-model" {
+		t.Fatalf("after /clear must follow only the child config: %+v %v", after, ok)
+	}
+}
+
+func TestManualClaudeArgvUsesDefaultProcessHome(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	daemonConfig := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", daemonConfig)
+	cwd, childHome := t.TempDir(), t.TempDir()
+	const id = "11111111-2222-4333-8444-555555555555"
+	manualConfigTranscript(t, daemonConfig, cwd, id, "daemon-wrong-title", "daemon-wrong-model")
+	manualConfigTranscript(t, filepath.Join(childHome, ".claude"), cwd, id, "child-default-title", "child-default-model")
+	pid := manualConfigProcess(t, cwd, "", childHome)
+	procs := []ForegroundProcess{{PID: pid, Name: "claude", CWD: cwd, Argv: []string{"claude", "--session-id", id}}}
+	s, ok := DetectManualSession("claude", procs)
+	if !ok || s.ID != id || s.Binding != "argv-session" || s.Title != "child-default-title" || s.Usage.Model != "child-default-model" {
+		t.Fatalf("default config must remain the child HOME/.claude: %+v %v", s, ok)
+	}
+}

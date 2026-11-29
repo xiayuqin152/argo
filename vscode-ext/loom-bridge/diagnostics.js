@@ -1,0 +1,101 @@
+'use strict';
+
+const fs = require('fs/promises');
+const path = require('path');
+const { parseOutput, checkCommand } = require('./diagnostic-parser');
+const { PtydCommandSource } = require('./command-source');
+
+function within(file, root) {
+  const rel = path.relative(root, file);
+  return rel === '' || (rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel));
+}
+
+// Resolve even a not-yet-created file through its nearest existing parent.
+async function realPath(file) {
+  try { return await fs.realpath(file); }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    // A dangling symlink has an unknown destination, so never append to it.
+    try { await fs.lstat(file); throw new Error(`悬空符号链接：${file}`); }
+    catch (e) { if (e.code !== 'ENOENT') throw e; }
+    const parent = path.dirname(file);
+    if (parent === file) throw error;
+    return path.join(await realPath(parent), path.basename(file));
+  }
+}
+
+class Diagnostics {
+  constructor(vscode, { uriFor, log }, source) {
+    this.vscode = vscode; this.uriFor = uriFor; this.log = log;
+    this.collection = vscode.languages.createDiagnosticCollection('loom-commands');
+    this.results = new Map(); this.revisions = new Map(); this.disposed = false;
+    this.origins = new Map(); // terminal -> {seq, command} of the block its results came from (FT12-01)
+    this.source = source;
+    source?.start({ onOutput: (item) => this.accept(item).catch((e) => log(`命令诊断：${e.message}`)),
+      onRemove: (id) => this.remove(id), onError: (e) => log(`命令块数据源：${e.message}`) });
+  }
+  async accept({ terminal, block, output, truncated }) {
+    if (this.disposed || !path.isAbsolute(block.cwd || '')) return;
+    const parsed = parseOutput(output, block.cwd, { exit: block.exit });
+    if (!parsed.length && !checkCommand(block.command)) return;
+    const revision = (this.revisions.get(terminal) || 0) + 1;
+    this.revisions.set(terminal, revision);
+    const folders = this.vscode.workspace.workspaceFolders || [];
+    const roots = await Promise.all(folders.map((f) => fs.realpath(f.uri.fsPath)));
+    const allowed = new Map();
+    const items = [];
+    for (const item of parsed) {
+      if (!allowed.has(item.path)) {
+        try { allowed.set(item.path, await realPath(item.path)); }
+        catch (e) { this.log(`诊断路径 ${item.path}：${e.message}`); allowed.set(item.path, null); }
+      }
+      const real = allowed.get(item.path);
+      if (real && roots.some((r) => within(real, r))) items.push(item);
+    }
+    if (this.disposed || this.revisions.get(terminal) !== revision) return;
+    if (truncated) this.log(`命令诊断：${terminal} #${block.seq} 的输出已超出 ptyd 的 1 MiB 窗口，解析保留部分`);
+    this.results.set(terminal, items); this.origins.set(terminal, { seq: block.seq, command: block.command || '' });
+    this.publish();
+  }
+  remove(id) { this.revisions.set(id, (this.revisions.get(id) || 0) + 1); this.results.delete(id); this.origins.delete(id); this.publish(); }
+  // FT12-01: the terminal and command block a published error came from.
+  originOf(file, line, message) {
+    for (const [terminal, items] of this.results) {
+      if (items.some((i) => i.path === file && i.line === line && i.message === message)) return { terminal, ...this.origins.get(terminal) };
+    }
+    return null;
+  }
+  clear() {
+    for (const [id, revision] of this.revisions) this.revisions.set(id, revision + 1);
+    this.results.clear(); this.origins.clear(); this.publish();
+  }
+  publish() {
+    if (this.disposed) return;
+    const byPath = new Map(), seen = new Set();
+    for (const items of this.results.values()) for (const item of items) {
+      const key = JSON.stringify(item); if (seen.has(key)) continue; seen.add(key);
+      const range = new this.vscode.Range(item.line - 1, item.column - 1, item.line - 1, item.column);
+      const diagnostic = new this.vscode.Diagnostic(range, item.message,
+        item.severity === 'warning' ? this.vscode.DiagnosticSeverity.Warning : this.vscode.DiagnosticSeverity.Error);
+      diagnostic.source = 'Argo'; if (item.code) diagnostic.code = item.code;
+      if (!byPath.has(item.path)) byPath.set(item.path, []);
+      byPath.get(item.path).push(diagnostic);
+    }
+    this.collection.clear();
+    this.collection.set([...byPath].map(([p, list]) => [this.uriFor(p), list]));
+  }
+  dispose() { this.disposed = true; this.source?.dispose(); this.collection.dispose(); }
+}
+
+function activate(context, vscode, deps) {
+  const socketPath = process.env.LOOM_PTYD_SOCKET;
+  if (!socketPath) return;
+  // A shell can cd between roots after its creation. Observe its blocks and
+  // scope diagnostics by their real paths instead of its initial directory.
+  const source = new PtydCommandSource(socketPath);
+  const diagnostics = new Diagnostics(vscode, deps, source);
+  context.subscriptions.push(diagnostics, vscode.workspace.onDidChangeWorkspaceFolders(() => diagnostics.clear()));
+  return diagnostics;
+}
+
+module.exports = { Diagnostics, activate, within, realPath };

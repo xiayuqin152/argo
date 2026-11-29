@@ -1,0 +1,103 @@
+package index
+
+import (
+	"os"
+	"testing"
+	"time"
+)
+
+func TestIdleReleaseIgnoresStatusAndBackgroundInvalidation(t *testing.T) {
+	cold, hot := t.TempDir(), t.TempDir()
+	writeFiles(t, cold, map[string]string{"a.go": "package p\nfunc Kept() {}\n"})
+	writeFiles(t, hot, map[string]string{"a.go": "package p\nfunc Hot() {}\n"})
+	m := newTestManager(t, "")
+	build(t, m, cold, hot)
+	m.mu.Lock()
+	m.roots[cold].lastUsed = time.Now().Add(-31 * time.Minute)
+	m.mu.Unlock()
+	_ = m.Status([]string{cold})
+	_ = m.Invalidate(cold)
+	waitRoots(t, m, cold)
+	m.releaseIdle(time.Now())
+	status := m.Status([]string{cold, hot})
+	if status[0].State != StateIdle || status[1].State != StateReady {
+		t.Fatalf("idle release: %+v", status)
+	}
+	if _, err := os.Stat(cachePath(m.cfg.cacheDir, cold)); err != nil {
+		t.Fatal(err)
+	}
+	_ = m.Invalidate(cold)
+	if st := m.Status([]string{cold})[0]; st.State != StateIdle {
+		t.Fatal("background notification resurrected an idle index")
+	}
+	build(t, m, cold)
+	if !has(names(m, cold), "Kept") {
+		t.Fatal("released cache could not reload")
+	}
+}
+
+func TestIdleSweepRunsAndEnsureRenewsUsage(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{"a.go": "package p\nfunc Live() {}\n"})
+	m, err := NewManager(Options{CacheDir: t.TempDir(), IdleTimeout: 100 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	build(t, m, root)
+	for i := 0; i < 4; i++ {
+		time.Sleep(40 * time.Millisecond)
+		if err := m.Ensure(root); err != nil {
+			t.Fatal(err)
+		}
+		if m.Status([]string{root})[0].State == StateIdle {
+			t.Fatal("recent use was released")
+		}
+	}
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if m.Status([]string{root})[0].State == StateIdle {
+			return
+		}
+	}
+	t.Fatal("idle sweeper did not release the root")
+}
+
+func TestEnsureWaitsForReleaseSave(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{"a.go": "package p\nfunc Before() {}\n"})
+	m := newTestManager(t, "")
+	build(t, m, root)
+	r, _ := m.runner(root, false)
+	r.idx.opMu.Lock() // hold retirement at its final save
+	released := make(chan error, 1)
+	go func() { released <- m.Release(root) }()
+	for {
+		m.mu.Lock()
+		retiring := r.retired != nil
+		m.mu.Unlock()
+		if retiring {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	ensured := make(chan error, 1)
+	go func() { ensured <- m.Ensure(root) }()
+	select {
+	case err := <-ensured:
+		r.idx.opMu.Unlock()
+		t.Fatalf("Ensure raced retirement: %v", err)
+	case <-time.After(10 * time.Millisecond):
+	}
+	writeFiles(t, root, map[string]string{"a.go": "package p\nfunc AfterRelease() {}\n"})
+	r.idx.opMu.Unlock()
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-ensured; err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, root)
+	if got := names(m, root); !has(got, "AfterRelease") || has(got, "Before") {
+		t.Fatalf("new generation lost changes: %v", got)
+	}
+}

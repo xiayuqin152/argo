@@ -1,0 +1,150 @@
+import AppKit
+import LoomKit
+
+/// The host's channel operations and saved intent. Byte forwarding stays in
+/// Tunnel; authorization and audit stay on the Mac host request path.
+@MainActor
+final class MacCapChannels {
+    private let service: MacCapChannelService
+    private let hostName: () -> String
+    private let policy: () -> MacCapHostPolicy
+    private let audit: (String, MacCapChannelSpec, MacCapError?) -> Void
+    private var restoring: Task<Void, Never>?
+    private var revision = 0
+    private var pending: [String: MacCapChannelSpec] = [:]
+    private var cancelled: Set<String> = []
+    private var synchronized = false
+
+    init(hostID: UUID, hostName: @escaping () -> String, transport: any MacCapChannelTransport,
+         policy: @escaping () -> MacCapHostPolicy,
+         audit: @escaping (String, MacCapChannelSpec, MacCapError?) -> Void) {
+        service = MacCapChannelService(host: hostID, transport: transport)
+        self.hostName = hostName
+        self.policy = policy
+        self.audit = audit
+    }
+
+    func run(_ request: MacCapRequest) async throws -> [String: Any] {
+        if request.op.name == "channel.close" {
+            let name = try MacCapChannelSpec.name(request)
+            if pending[name] != nil { cancelled.insert(name) }
+            try service.close(name)
+            return [:]
+        }
+        let spec = try MacCapChannelSpec(request)
+        let resolved = try await open(spec) {
+            guard spec.tcp != 0 else { return }
+            let card = MacCapCard(title: "允许绑定远程 TCP 端口？",
+                                  detail: spec.tcpConfirmation(host: self.hostName(), caller: request.caller), choices: [
+                .init(title: "拒绝", value: "deny", isDestructive: true),
+                .init(title: "允许", value: "allow", isDefault: true),
+            ], timeout: MacCapLimits.askTimeout)
+            let answer = await withTaskCancellationHandler { await card.result } onCancel: {
+                Task { @MainActor in card.dismiss() }
+            }
+            guard answer == "allow" else { throw MacCapError(.denied, "用户未允许远程 TCP 端口绑定") }
+        }
+        return resolved.kind == .toMac ? ["localPort": resolved.listenPort] : [:]
+    }
+
+    @discardableResult private func open(_ spec: MacCapChannelSpec, confirmation: (() async throws -> Void)? = nil) async throws -> MacCapChannelSpec {
+        guard pending[spec.name] == nil else { throw MacCapError(.unavailable, "通道 \(spec.name) 正在打开或恢复，请稍后重试") }
+        let rev = revision
+        pending[spec.name] = spec
+        defer { pending[spec.name] = nil; cancelled.remove(spec.name) }
+        func check() throws {
+            guard rev == revision, !cancelled.contains(spec.name), policy().enabled, !Task.isCancelled else {
+                throw MacCapError(.aborted, "端口通道已关闭")
+            }
+        }
+        try check()
+        try await confirmation?()
+        try check()
+        if spec.kind == .adb { _ = try await MacCapPhone.startServer() }
+        if spec.kind == .hdc { try await MacCapPhone.checkHDC() }
+        if spec.kind == .usbmux { try MacCapPhone.checkUSBMux() }
+        try check()
+        return try await service.open(spec)
+    }
+
+    func synchronize(_ current: [MacCapChannelSpec]) throws {
+        // Apply the first frame synchronously, before the bridge handles any
+        // later live requests. A delayed restore must not overwrite their state.
+        let candidates = try service.reconcile(current) { spec, error in audit("channel.close", spec, error) }
+        synchronized = true
+        restore(candidates)
+    }
+
+    private func restore(_ candidates: [MacCapChannelSpec]) {
+        let previous = restoring
+        previous?.cancel()
+        restoring = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            do {
+                let started = ProcessInfo.processInfo.systemUptime
+                var pendingRestore = candidates
+                while !pendingRestore.isEmpty {
+                    var retry: [MacCapChannelSpec] = []
+                    for spec in pendingRestore {
+                        guard !Task.isCancelled else { return }
+                        // Recheck both saved intent and grants after every delay.
+                        guard try service.saved().contains(spec), spec.canRestore(policy: policy()) else { continue }
+                        do {
+                            let resolved = try await open(spec)
+                            audit("channel.open", resolved, nil)
+                        } catch {
+                            let failure = error as? MacCapError ?? MacCapError(.failed, error.localizedDescription)
+                            audit("channel.open", spec, failure)
+                            if ChannelListenerRetry.restoreDelay(error: failure, elapsed: ProcessInfo.processInfo.systemUptime - started) != nil {
+                                retry.append(spec)
+                            }
+                        }
+                    }
+                    guard !retry.isEmpty else { return }
+                    try await Task.sleep(nanoseconds: UInt64(ChannelListenerRetry.interval * 1_000_000_000))
+                    pendingRestore = retry
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                NSLog("Argo 通道恢复失败（%@）：%@", hostName(), error.localizedDescription)
+            }
+        }
+    }
+
+    func suspend() {
+        synchronized = false
+        revision += 1
+        restoring?.cancel()
+        service.suspend()
+    }
+
+    func revoke() {
+        suspend()
+        service.revoke()
+    }
+
+    /// A phone (adb/hdc/usbmux) channel of this host is approved and saved.
+    /// Unreadable saved channels are logged and offered as closable, so the
+    /// menu never hides a channel it could not read (BG72-04).
+    var hasPhone: Bool {
+        do {
+            return try service.saved().contains { $0.needsPhone }
+        } catch {
+            NSLog("Argo 读取已保存的通道失败（%@）：%@", hostName(), error.localizedDescription)
+            return true
+        }
+    }
+
+    func revokePhone() {
+        restoring?.cancel()
+        for (name, spec) in pending where spec.needsPhone { cancelled.insert(name) }
+        do {
+            for spec in try service.saved() where spec.needsPhone { try service.close(spec.name) }
+            if synchronized { restore(try service.saved()) }
+        } catch {
+            NSLog("Argo 手机通道关闭失败（%@）：%@", hostName(), error.localizedDescription)
+        }
+    }
+}

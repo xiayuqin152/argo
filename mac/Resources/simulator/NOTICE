@@ -1,0 +1,15 @@
+Argo iOS Simulator input
+
+Portions of MacSimulatorInput.swift and SimulatorProtocol.swift are adapted from
+serve-sim 0.1.47 by Evan Bacon, licensed under the Apache License, Version 2.0.
+Source: https://github.com/EvanBacon/serve-sim
+Revision: 1930e6c21c2b5cb11943f52cfb0b58acad4c7663
+Original files: packages/serve-sim/Sources/SimNative/HIDInjector.swift,
+packages/serve-sim/Sources/SimNative/FrameCapture.swift,
+packages/serve-sim/Sources/SimNative/SimFrameworks.swift,
+packages/serve-sim/src/text-to-keys.ts.
+
+Argo adapts only the device-scoped CoreSimulator HID primitives and US keyboard
+mapping, and adds lease validation, cancellation, error propagation and bounds.
+No serve-sim binary, JavaScript runtime or Orca runtime is shipped.
+The Apache-2.0 license is provided alongside this notice.

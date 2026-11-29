@@ -1,0 +1,277 @@
+package configxfer
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func entry(key, value string, paths ...string) Entry {
+	return Entry{Key: key, Label: key, Value: json.RawMessage(value), Paths: paths}
+}
+
+func TestPlanAndChosen(t *testing.T) {
+	dir := t.TempDir()
+	odd := filepath.Join(dir, "re[p]o*?") // glob characters are plain names here
+	if err := os.Mkdir(odd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	current := []Entry{entry("same", `{"a":1,"b":"二"}`), entry("differs", `{"a":1}`), entry("blocked", `1`)}
+	incoming := []Entry{
+		entry("new", `true`),
+		entry("same", "{ \"b\": \"二\", \"a\": 1 }"), // other formatting, same content
+		entry("differs", `{"a":2}`),
+		entry("gone", `1`, filepath.Join(dir, "missing")),
+		entry("odd", `1`, odd),
+		entry("blocked", `2`),
+	}
+	exists := func(p string) bool { _, err := os.Stat(p); return err == nil }
+	skip := func(e Entry) string {
+		if e.Key == "blocked" {
+			return "已跳过：不行"
+		}
+		return ""
+	}
+	got := map[string]Item{}
+	for _, it := range Plan(incoming, current, exists, skip, nil) {
+		got[it.Key] = it
+	}
+	want := map[string]string{"new": StatusNew, "same": StatusSame, "differs": StatusDiffers, "gone": StatusSkipped, "odd": StatusNew, "blocked": StatusSkipped}
+	for k, st := range want {
+		if got[k].Status != st {
+			t.Errorf("%s: %s, want %s (%s)", k, got[k].Status, st, got[k].Reason)
+		}
+	}
+	if !strings.Contains(got["gone"].Reason, "路径不存在") || string(got["differs"].Current) != `{"a":1}` {
+		t.Fatalf("reason/current: %+v %+v", got["gone"], got["differs"])
+	}
+	items := Plan(incoming, current, exists, skip, nil)
+	if c := Chosen(items, false); len(c) != 2 || !c["new"] || !c["odd"] {
+		t.Fatalf("skip same names: %v", c)
+	}
+	if c := Chosen(items, true); len(c) != 3 || !c["differs"] {
+		t.Fatalf("overwrite: %v", c)
+	}
+}
+
+func TestToken(t *testing.T) {
+	a := []Entry{entry("x", `{"a":1,"b":2}`), entry("y", `1`)}
+	b := []Entry{entry("y", `1`), entry("x", `{"b":2,"a":1}`)}
+	if Token(a) != Token(b) {
+		t.Fatal("token depends on order or formatting")
+	}
+	if Token(a) == Token([]Entry{entry("x", `{"a":1,"b":3}`), entry("y", `1`)}) {
+		t.Fatal("token ignores a value change")
+	}
+}
+
+func TestSecretFilters(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"export GITHUB_TOKEN=abc", true},
+		{`curl -H "Authorization: Bearer abcdefghijkl" x`, true},
+		{"sk-0123456789abcdefghij", true},
+		{"git clone https://u:p4ss@example.com/r", true},
+		{`{"password": "x"}`, true},
+		{"make test && npm run 构建", false},
+		{"echo token 令牌说明", false},
+		{"https://example.com/a", false},
+	} {
+		if got := SecretText(tc.text); got != tc.want {
+			t.Errorf("SecretText(%q) = %v", tc.text, got)
+		}
+	}
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"--api-key", "abc"}, true},
+		{[]string{"--token=abc"}, true},
+		{[]string{"-c", "model_provider.api_key=sk-0123456789abcdefghij"}, true},
+		{[]string{"--model", "opus", "--dangerously-skip-permissions"}, false},
+		{[]string{"--max-tokens", "100"}, false},
+	} {
+		if got := SecretArgs(tc.args); got != tc.want {
+			t.Errorf("SecretArgs(%q) = %v", tc.args, got)
+		}
+	}
+}
+
+func TestSecretURL(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{"query access token", "https://metrics.example/metrics?access_token=query-secret-123", true},
+		{"query api key", "https://h.example/m?api_key=abc", true},
+		{"query hyphen key", "https://h.example/m?X-API-Key=abc", true},
+		{"query password", "http://h.example/m?password=p", true},
+		{"query cookie", "https://h.example/m?cookie=sid%3D1", true},
+		{"query authorization", "https://h.example/m?authorization=Bearer%20x", true},
+		{"bare key parameter", "https://h.example/m?key=AIza123", true},
+		{"second parameter is the secret", "https://h.example/m?timeout=3&secret=s", true},
+		{"userinfo password", "https://user:pw-XYZ@h.example:7890/m", true},
+		{"userinfo name only", "https://user@h.example/m", true},
+		{"camelCase access token", "https://gw.example/metrics?accessToken=abc", true},
+		{"camelCase auth token", "https://gw.example/metrics?authToken=abc", true},
+		{"camelCase refresh token", "https://gw.example/metrics?refreshToken=abc", true},
+		{"camelCase client secret", "https://gw.example/metrics?clientSecret=abc", true},
+		{"camelCase session token", "https://gw.example/metrics?sessionToken=abc", true},
+		{"camelCase api key", "https://gw.example/metrics?apiKey=abc", true},
+		{"acronym then word", "https://gw.example/metrics?APIKey=abc", true},
+		{"camelCase after a plain parameter", "https://gw.example/metrics?timeout=3&accessToken=abc", true},
+		{"presigned URL signature", "https://gw.example/metrics?X-Amz-Signature=abc", true},
+		{"fragment access token", "https://gw.example/metrics#access_token=abc", true},
+		{"fragment camelCase token", "https://gw.example/metrics#accessToken=abc&token_type=bearer", true},
+		{"fragment after a clean query", "https://gw.example/metrics?format=prometheus#id_token=abc", true},
+		{"clean url", "https://gw.example.com/metrics", false},
+		{"clean query parameters", "https://h.example/m?timeout=3&format=prometheus", false},
+		{"token-like word is not a credential", "https://h.example/m?tokenize=1&keychain=2", false},
+		{"camelCase words that only contain a credential word", "https://h.example/m?tokenizerName=1&keyboardLayout=2&monkeyPatch=3&secretary=4&signal=5&designer=6", false},
+		{"clean fragment", "https://h.example/m#section-2", false},
+		{"clean fragment parameters", "https://h.example/m#tab=metrics&tokenize=1", false},
+		{"empty url", "", false},
+		{"relative path", "/metrics?access_token=x", false},
+		{"garbage", "://not a url", false},
+	} {
+		if got := SecretURL(tc.raw); got != tc.want {
+			t.Errorf("%s: SecretURL(%q) = %v, want %v", tc.name, tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestRedactURL(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"userinfo password", "https://oauth2:TOKEN@host.example/repo.git", "https://host.example/repo.git"},
+		{"userinfo name only", "https://user@host.example/m", "https://host.example/m"},
+		{"query token keeps others", "https://h.example/m?timeout=3&access_token=secret", "https://h.example/m?timeout=3"},
+		{"fragment keeps ordinary parameter", "https://h.example/m#section=docs&access_token=abc", "https://h.example/m#section=docs"},
+		{"fragment token-type shares the SecretURL vocabulary", "https://h.example/m#access_token=abc&token_type=bearer", "https://h.example/m"},
+		{"fragment token alone", "https://h.example/m#token=abc&format=prometheus", "https://h.example/m#format=prometheus"},
+		{"clean url unchanged", "https://h.example/m?timeout=3#section-2", "https://h.example/m?timeout=3#section-2"},
+		{"relative path unchanged", "/data/u/repo", "/data/u/repo"},
+		{"empty unchanged", "", ""},
+		{"garbage unchanged", "://not a url", "://not a url"},
+	} {
+		if got := RedactURL(tc.raw); got != tc.want {
+			t.Errorf("%s: RedactURL(%q) = %q, want %q", tc.name, tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestCamelWords(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want []string
+	}{
+		{"accessToken", []string{"access", "Token"}},
+		{"clientSecret", []string{"client", "Secret"}},
+		{"APIKey", []string{"API", "Key"}},
+		{"apiKEY", []string{"api", "KEY"}},
+		{"oauth2Token", []string{"oauth2", "Token"}},
+		{"token", []string{"token"}},
+		{"ACCESSTOKEN", []string{"ACCESSTOKEN"}},
+	} {
+		if got := camelWords(tc.in); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("camelWords(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func backups(t *testing.T, root string) []string {
+	t.Helper()
+	list, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, d := range list {
+		out = append(out, d.Name())
+	}
+	return out
+}
+
+func TestBackupCopiesKeepsFiveAndLeavesNothingOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "backups")
+	a := filepath.Join(dir, "a.json")
+	if err := os.WriteFile(a, []byte("{\"a\":\"多字节\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "absent.json")
+	start := time.Date(2026, 11, 6, 1, 2, 3, 0, time.UTC)
+	got, err := Backup(root, []string{a, missing}, map[string][]byte{"page.json": []byte(`{"x":1}`)}, start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(got, "a.json")); string(b) != "{\"a\":\"多字节\"}\n" {
+		t.Fatalf("copy: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(got, "page.json")); string(b) != `{"x":1}` {
+		t.Fatalf("page: %q", b)
+	}
+	var m struct {
+		Files []struct {
+			Path   string
+			Absent bool
+		}
+	}
+	b, _ := os.ReadFile(filepath.Join(got, "manifest.json"))
+	if json.Unmarshal(b, &m) != nil || len(m.Files) != 2 || !m.Files[1].Absent || m.Files[1].Path != missing {
+		t.Fatalf("manifest: %s", b)
+	}
+
+	// A file that cannot be read fails the backup and leaves no directory.
+	if _, err := Backup(root, []string{dir}, nil, start.Add(time.Second)); err == nil {
+		t.Fatal("a directory read as a file did not fail")
+	}
+	if names := backups(t, root); len(names) != 1 {
+		t.Fatalf("failed backup left %v", names)
+	}
+
+	for i := 2; i <= 7; i++ {
+		if _, err := Backup(root, []string{a}, nil, start.Add(time.Duration(i)*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names := backups(t, root)
+	if len(names) != BackupKeep || !strings.HasPrefix(names[0], "20261106T010503") {
+		t.Fatalf("kept %v", names)
+	}
+}
+
+func TestValidate(t *testing.T) {
+	for _, m := range []Machine{
+		{Sections: map[string][]Entry{"x": {entry("", `1`)}}},
+		{Sections: map[string][]Entry{"x": {entry("k", `1`), entry("k", `2`)}}},
+		{Sections: map[string][]Entry{"x": {entry("k", `{`)}}},
+		{Sections: map[string][]Entry{"x": {entry("k", `1`, "relative/path")}}},
+	} {
+		if m.Validate() == nil {
+			t.Errorf("accepted %+v", m)
+		}
+	}
+}
+
+func TestChangesByField(t *testing.T) {
+	got := Changes(json.RawMessage(`{"item":{"command":"a","cwd":{"kind":"p"}},"x":[1],"gone":true}`),
+		json.RawMessage(`{"item":{"command":"b","cwd":{"kind":"p"}},"x":[2],"y":"新"}`))
+	var paths []string
+	for _, c := range got {
+		paths = append(paths, c.Path)
+	}
+	if strings.Join(paths, ",") != "gone,item.command,x,y" || string(got[1].Incoming) != `"b"` {
+		t.Fatalf("changes: %+v", got)
+	}
+}

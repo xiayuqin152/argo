@@ -1,0 +1,257 @@
+package review
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/store"
+	"loom/internal/workspace"
+	"loom/internal/workspace/workspacetest"
+)
+
+// rootEnv is a WorkspaceKit-style workspace root that is no git repository:
+// repos/pack/main, repos/style/main with a worktree repos/style/worktrees/exp,
+// and repos/idle/main the Agent never touches.
+type rootEnv struct {
+	*testEnv
+	root, pack, style, exp, idle string
+}
+
+func newRootEnv(t *testing.T) *rootEnv {
+	base := isolate(t)
+	root := filepath.Join(base, "home/ws")
+	// The setup's commits are older than any busy time of the tests.
+	old := time.Now().Add(-2 * time.Hour).Format(time.RFC3339)
+	t.Setenv("GIT_COMMITTER_DATE", old)
+	t.Setenv("GIT_AUTHOR_DATE", old)
+	e := &rootEnv{root: root,
+		pack: newRepo(t, filepath.Join(root, "repos/pack/main")), style: newRepo(t, filepath.Join(root, "repos/style/main")),
+		idle: newRepo(t, filepath.Join(root, "repos/idle/main"))}
+	e.exp = filepath.Join(root, "repos/style/worktrees/exp")
+	run(t, e.style, "worktree", "add", "-q", "-b", "exp", e.exp)
+	os.Unsetenv("GIT_COMMITTER_DATE")
+	os.Unsetenv("GIT_AUTHOR_DATE")
+	ws := workspace.OpenAt(filepath.Join(base, "config/loom/workspaces.json"))
+	r, err := workspace.MakeRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := workspacetest.Create(ws, "w", []workspace.Root{r})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := New(ws, "/bin/false")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	svc.Register(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	e.testEnv = &testEnv{base: base, repo: e.pack, ws: w, svc: svc, srv: srv}
+	return e
+}
+
+// FT174-01: an Agent working at a workspace root that is no repository
+// gets its review candidates from what it wrote: each file's repository
+// (a worktree counts as its own checkout), with the files it changed there,
+// most first. Relative edit paths count from its cwd. A repository whose
+// HEAD got a commit while it worked counts too (FT175-01's set).
+func TestAgentReposOfAWorkspaceRootAgent(t *testing.T) {
+	e := newRootEnv(t)
+	now := time.Now()
+	store.Create(model.Manifest{Version: 1, ID: "run-a", Created: now.Add(-time.Hour), CWD: e.root})
+	turn := now.Add(-10 * time.Minute)
+	var changes []model.Change
+	for _, rel := range []string{"a.go", "b.go", "c.go"} {
+		p := filepath.Join(e.exp, rel)
+		write(t, p, "package exp\n")
+		changes = append(changes, model.Change{Path: p, At: turn.Add(time.Minute)})
+	}
+	write(t, filepath.Join(e.pack, "idl/x.thrift"), "struct X {}\n")
+	changes = append(changes, model.Change{Path: "repos/pack/main/idl/x.thrift", At: turn.Add(time.Minute)}) // relative to its cwd
+	changes = append(changes, model.Change{Path: filepath.Join(e.root, "notes.txt"), At: turn})              // in no repository
+	fakeSnapshots(t, map[string]model.Snapshot{"run-a": {Agents: []model.Agent{{
+		Status: model.Active, UserTurns: []model.Entry{{Time: turn}}, Changes: changes, Seen: now,
+	}}}})
+	// style/main got a commit during its turn (it committed from there);
+	// the review counts a committed file under 「随提交进入」 (RF-2), so the
+	// candidate shows 0 files but is listed.
+	write(t, filepath.Join(e.style, "cron.go"), "package style\n")
+	run(t, e.style, "add", "cron.go")
+	run(t, e.style, "commit", "-qm", "cron")
+
+	var got struct {
+		Repos []AgentRepo `json:"repos"`
+	}
+	if code := e.do(t, "GET", "/api/review/agent-repos?"+q("ws", e.ws.ID, "run", "run-a"), nil, &got); code != 200 {
+		t.Fatalf("agent-repos %d", code)
+	}
+	want := []AgentRepo{{Repo: e.exp, Name: "style/exp", Files: 3}, {Repo: e.pack, Name: "pack/main", Files: 1}, {Repo: e.style, Name: "style/main", Files: 0, Commits: true}}
+	if len(got.Repos) != len(want) {
+		t.Fatalf("repos %+v, want %+v", got.Repos, want)
+	}
+	for i := range want {
+		if got.Repos[i] != want[i] {
+			t.Fatalf("repo %d: %+v, want %+v", i, got.Repos[i], want[i])
+		}
+	}
+	if code := e.do(t, "GET", "/api/review/agent-repos?"+q("ws", e.ws.ID, "run", "../x"), nil, nil); code != http.StatusBadRequest {
+		t.Fatalf("bad run: %d", code)
+	}
+	// The review of one of them takes the relative edit record as an edit
+	// record (not a command change found by time).
+	c, err := Resolve(context.Background(), e.pack, Spec{Kind: KindAgent, Run: "run-a"})
+	if err != nil || len(c.Paths) != 1 || c.Paths[0] != "idl/x.thrift" || len(c.Shell) != 0 {
+		t.Fatalf("pack review: %v %+v", err, c.Paths)
+	}
+}
+
+// FT174-01 ②: Claude's PreToolUse hook for a file edit snapshots that
+// file's repository before the first edit of the run there (one record per
+// repository, the start one kept); the Agent review then starts from it
+// and leaves the user's earlier change out. Other tools and a second edit
+// take no snapshot.
+func TestEditHookSnapshotsTheRepositoryFirst(t *testing.T) {
+	e := newRootEnv(t)
+	now := time.Now()
+	store.Create(model.Manifest{Version: 1, ID: "run-a", Created: now.Add(-time.Hour), CWD: e.root})
+	fakeSnapshots(t, map[string]model.Snapshot{"run-a": {Agents: []model.Agent{{Status: model.Active, Seen: now}}}})
+	RecordAgentStart(context.Background(), "run-a", e.style) // a launch record of another repository stays
+	write(t, filepath.Join(e.pack, "README.md"), "the user's own edit\n")
+	hook := func(tool, path string) {
+		t.Helper()
+		b, _ := json.Marshal(map[string]any{"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": map[string]any{"file_path": path}})
+		RecordEditBase(context.Background(), "run-a", b)
+	}
+	hook("Read", filepath.Join(e.idle, "src/app.go"))
+	hook("Write", filepath.Join(e.pack, "gen/new/x.go")) // a file in a directory that does not exist yet
+	write(t, filepath.Join(e.pack, "gen/new/x.go"), "package x\n")
+	write(t, filepath.Join(e.pack, "src/app.go"), "package app // agent\n")
+	hook("Edit", filepath.Join(e.pack, "src/app.go"))
+	var bases agentBases
+	if err := store.Read("run-a", agentBaseFile, &bases); err != nil {
+		t.Fatal(err)
+	}
+	all := bases.list()
+	if len(all) != 2 || all[0].Repo != e.style || all[1].Repo != e.pack || all[1].Why != BaseEdit {
+		t.Fatalf("records %+v", all)
+	}
+	fakeSnapshots(t, map[string]model.Snapshot{"run-a": {Agents: []model.Agent{{Status: model.Active, Seen: now,
+		Changes: []model.Change{{Path: filepath.Join(e.pack, "gen/new/x.go")}, {Path: filepath.Join(e.pack, "src/app.go")}}}}}})
+	c, err := Resolve(context.Background(), e.pack, Spec{Kind: KindAgent, Run: "run-a"})
+	if err != nil || c.Inferred != InferredEdit {
+		t.Fatalf("resolve %v %+v", err, c)
+	}
+	files, _, err := Files(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := statusList(files); len(got) != 2 || got[0] != "? gen/new/x.go" && got[0] != "A gen/new/x.go" || got[1] != "M src/app.go" {
+		t.Fatalf("files %v: the user's README edit is before the snapshot", got)
+	}
+	if _, err := os.Stat(filepath.Join(e.idle, ".git")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// FT174-02: what an Agent at a workspace root left at the root itself: the
+// files of its cwd's first level created in its busy time and in no other
+// Agent's (birth time; the modification time where the filesystem has
+// none), with their sizes. Deleting takes one listed file at a time and is
+// refused for anything else.
+func TestLooseFilesOfAWorkspaceRootAgent(t *testing.T) {
+	e := newRootEnv(t)
+	now := time.Now()
+	turn := now.Add(-10 * time.Minute)
+	store.Create(model.Manifest{Version: 1, ID: "run-a", Created: now.Add(-time.Hour), CWD: e.root})
+	store.Create(model.Manifest{Version: 1, ID: "run-b", Created: now.Add(-time.Hour), CWD: e.pack})
+	fakeSnapshots(t, map[string]model.Snapshot{
+		"run-a": {Agents: []model.Agent{{Status: model.Active, UserTurns: []model.Entry{{Time: turn}}, Seen: now}}},
+		// run-b, in a repository below the root, worked from -8 to -7 min.
+		"run-b": {Agents: []model.Agent{{Status: model.Done, UserTurns: []model.Entry{{Time: now.Add(-8 * time.Minute)}}, Seen: now.Add(-7 * time.Minute)}}},
+	})
+	births := map[string]time.Time{}
+	file := func(name, body string, born time.Time) {
+		write(t, filepath.Join(e.root, name), body)
+		births[filepath.Join(e.root, name)] = born
+	}
+	file("main.gcno", "0123456789", now.Add(-5*time.Minute))           // its build
+	file("Base.LogID", "", now.Add(-4*time.Minute))                    // a mistyped redirect
+	file("AGENTS.md", "# ws\n", now.Add(-2*time.Hour))                 // older than the run, edited since
+	file("other.txt", "b's\n", now.Add(-7*time.Minute-30*time.Second)) // in run-b's turn
+	write(t, filepath.Join(e.root, "sub/deep.txt"), "x")               // not the first level
+	births[filepath.Join(e.root, "sub")] = now.Add(-3 * time.Minute)
+	os.Symlink(filepath.Join(e.root, "main.gcno"), filepath.Join(e.root, "link"))
+	births[filepath.Join(e.root, "link")] = now.Add(-3 * time.Minute)
+	defer func(f func(string) (time.Time, bool)) { birthOf = f }(birthOf)
+	birthOf = func(p string) (time.Time, bool) { at, ok := births[p]; return at, ok }
+
+	var got LooseFiles
+	if code := e.do(t, "GET", "/api/review/agent-loose?"+q("ws", e.ws.ID, "run", "run-a"), nil, &got); code != 200 {
+		t.Fatalf("agent-loose %d", code)
+	}
+	names := []string{}
+	for _, f := range got.Files {
+		names = append(names, fmt.Sprintf("%s:%d", f.Name, f.Size))
+	}
+	if got.Dir != e.root || strings.Join(names, ",") != "Base.LogID:0,main.gcno:10" {
+		t.Fatalf("loose files %q in %s", names, got.Dir)
+	}
+	del := func(name string) int {
+		t.Helper()
+		return e.do(t, "POST", "/api/review/agent-loose/delete", map[string]any{"ws": e.ws.ID, "run": "run-a", "name": name}, nil)
+	}
+	if code := del("main.gcno"); code != 200 {
+		t.Fatalf("delete listed: %d", code)
+	}
+	if _, err := os.Stat(filepath.Join(e.root, "main.gcno")); !os.IsNotExist(err) {
+		t.Fatal("the listed file is still there")
+	}
+	for _, name := range []string{"other.txt", "AGENTS.md", "link", "sub"} {
+		if code := del(name); code != http.StatusConflict {
+			t.Fatalf("delete %s (not listed): %d", name, code)
+		}
+	}
+	for _, name := range []string{"../x", "sub/deep.txt", ""} {
+		if code := del(name); code != http.StatusBadRequest {
+			t.Fatalf("delete %q: %d", name, code)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(e.root, "other.txt")); err != nil {
+		t.Fatal("a refused delete removed the file")
+	}
+	// An Agent whose cwd is a repository: nothing (its files are the review's).
+	store.Create(model.Manifest{Version: 1, ID: "run-c", Created: now.Add(-time.Hour), CWD: e.pack})
+	fakeSnapshots(t, map[string]model.Snapshot{"run-c": {Agents: []model.Agent{{Status: model.Active, UserTurns: []model.Entry{{Time: turn}}, Seen: now}}}})
+	if code := e.do(t, "GET", "/api/review/agent-loose?"+q("ws", e.ws.ID, "run", "run-c"), nil, &got); code != 200 || len(got.Files) != 0 {
+		t.Fatalf("repository cwd: %d %+v", code, got)
+	}
+}
+
+// Merge of FT10-03 with FT174-01: the same-file hints take when a run began
+// working from its start snapshot; a snapshot taken before an edit is later
+// than that and not counted, so loomd falls back to the launch time.
+func TestAgentStartedAtSkipsEditSnapshots(t *testing.T) {
+	e := newRootEnv(t)
+	now := time.Now()
+	store.Create(model.Manifest{Version: 1, ID: "run-a", Created: now.Add(-time.Hour), CWD: e.root})
+	b, _ := json.Marshal(map[string]any{"hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": map[string]any{"file_path": filepath.Join(e.pack, "x.go")}})
+	RecordEditBase(context.Background(), "run-a", b)
+	if at, ok := AgentStartedAt("run-a"); ok {
+		t.Fatalf("an edit snapshot counted as the start: %v", at)
+	}
+	RecordAgentStart(context.Background(), "run-a", e.style)
+	if at, ok := AgentStartedAt("run-a"); !ok || at.Before(now.Add(-time.Minute)) {
+		t.Fatalf("start snapshot: %v %v", at, ok)
+	}
+}

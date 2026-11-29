@@ -1,0 +1,261 @@
+package gateway
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	"loom/internal/statefile"
+)
+
+// Device is one paired Mac. Only the SHA-256 of its token is stored.
+type Device struct {
+	ID       string    `json:"id"`
+	Name     string    `json:"name"`
+	Hash     string    `json:"hash"` // hex SHA-256 of the device token
+	Created  time.Time `json:"created"`
+	LastSeen time.Time `json:"lastSeen,omitzero"`
+	// Addrs are the source addresses (ipKey) the device authenticated from,
+	// most recent first, at most MaxDeviceAddrs. The gateway treats them as
+	// known device addresses from its next start on (knownAddrs), before the
+	// device has authenticated again.
+	Addrs []DeviceAddr `json:"addrs,omitempty"`
+}
+
+// DeviceAddr is one address a device authenticated from and when it last
+// did.
+type DeviceAddr struct {
+	Addr string    `json:"addr"`
+	Last time.Time `json:"last"`
+}
+
+// MaxDeviceAddrs is how many recent addresses a device keeps: enough for
+// office, home, phone tethering and a VPN or two.
+const MaxDeviceAddrs = 8
+
+// noteAddr moves ip to the front of the device's addresses with time now.
+func (dev *Device) noteAddr(ip string, now time.Time) {
+	if ip == "" {
+		return
+	}
+	key := ipKey(ip)
+	out := []DeviceAddr{{Addr: key, Last: now.UTC()}}
+	for _, a := range dev.Addrs {
+		if a.Addr != key && len(out) < MaxDeviceAddrs {
+			out = append(out, a)
+		}
+	}
+	dev.Addrs = out
+}
+
+type deviceFile struct {
+	Version int      `json:"version"`
+	Devices []Device `json:"devices"`
+}
+
+// devicesKind is devices.json (D68); A2 wrote it without a version. An
+// unreadable table stays in place and every connection fails as a server
+// error (never as an auth failure, which would make the Mac drop its
+// pairing), until the file is restored (loomd state restore gateway).
+var devicesKind = statefile.Register(statefile.Kind{
+	Text: statefile.NoText,
+	Name: "gateway-devices", Class: "gateway", Label: "已配对设备表",
+	Root: statefile.ConfigRoot, Glob: "gateway/devices.json", Current: 1, Legacy: 1,
+	Steps: []statefile.Step{{From: 0, Up: statefile.SameShape}}, InPlace: true,
+})
+
+// Devices is devices.json (0600) in the gateway directory. Every call reads
+// the file afresh under an flock, so `loomd devices revoke` run while serve
+// is down (or up) is seen by the next connection.
+type Devices struct {
+	path string
+}
+
+// ErrNoDevice is returned for an unknown device id.
+var ErrNoDevice = errors.New("没有这个设备")
+
+func newDevices(dir string) *Devices { return &Devices{path: filepath.Join(dir, "devices.json")} }
+
+// OpenDevices opens the device table in the gateway directory dir (see
+// Dir), for the CLI.
+func OpenDevices(dir string) *Devices { return newDevices(dir) }
+
+func (d *Devices) lock() (func(), error) {
+	f, err := os.OpenFile(d.path+".lock", os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() { f.Close() }, nil
+}
+
+func (d *Devices) read() (deviceFile, error) {
+	var df deviceFile
+	if err := checkPrivateFile(d.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return df, err
+	}
+	doc, err := devicesKind.Load(d.path)
+	if err != nil || doc.Data == nil {
+		return df, err
+	}
+	if err := json.Unmarshal(doc.Data, &df); err != nil {
+		return deviceFile{}, &statefile.UnreadableError{Kind: devicesKind, Path: d.path, Err: err}
+	}
+	return df, nil
+}
+
+func (d *Devices) write(df deviceFile) error {
+	df.Version = devicesKind.Current
+	return devicesKind.Write(d.path, df)
+}
+
+func (d *Devices) update(fn func(*deviceFile) error) error {
+	unlock, err := d.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	df, err := d.read()
+	if err != nil {
+		return err
+	}
+	if err := fn(&df); err != nil {
+		return err
+	}
+	return d.write(df)
+}
+
+func hashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// Add issues a new device: a random id and a 256-bit token, returned once.
+func (d *Devices) Add(name string, now time.Time) (Device, string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return Device{}, "", err
+	}
+	idRaw := make([]byte, 6)
+	if _, err := rand.Read(idRaw); err != nil {
+		return Device{}, "", err
+	}
+	token := base64.RawURLEncoding.EncodeToString(raw)
+	dev := Device{ID: "d" + hex.EncodeToString(idRaw), Name: cleanName(name), Hash: hashToken(token), Created: now.UTC()}
+	err := d.update(func(df *deviceFile) error {
+		df.Devices = append(df.Devices, dev)
+		return nil
+	})
+	if err != nil {
+		return Device{}, "", err
+	}
+	return dev, token, nil
+}
+
+// cleanName keeps a device name printable and short.
+func cleanName(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(s))
+	if r := []rune(s); len(r) > 64 {
+		s = string(r[:64])
+	}
+	if s == "" {
+		s = "Mac"
+	}
+	return s
+}
+
+// Verify reports whether token belongs to device id. The comparison of the
+// hashes is constant-time. An error means the device table itself could not be
+// read (permissions, damaged JSON, I/O): that is a server-side problem, not a
+// bad credential, and callers must not tell the Mac its device was revoked.
+func (d *Devices) Verify(id, token string) (Device, bool, error) {
+	if id == "" || token == "" {
+		return Device{}, false, nil
+	}
+	df, err := d.read()
+	if err != nil {
+		return Device{}, false, err
+	}
+	want := hashToken(token)
+	for _, dev := range df.Devices {
+		if dev.ID == id {
+			if subtle.ConstantTimeCompare([]byte(dev.Hash), []byte(want)) == 1 {
+				return dev, true, nil
+			}
+			return Device{}, false, nil
+		}
+	}
+	return Device{}, false, nil
+}
+
+// Touch records when and from which address a device last opened its
+// control stream.
+func (d *Devices) Touch(id, addr string, now time.Time) error {
+	return d.update(func(df *deviceFile) error {
+		for i := range df.Devices {
+			if df.Devices[i].ID == id {
+				df.Devices[i].LastSeen = now.UTC()
+				df.Devices[i].noteAddr(addr, now)
+			}
+		}
+		return nil
+	})
+}
+
+// NoteAddr records that a device authenticated (or paired) from addr.
+func (d *Devices) NoteAddr(id, addr string, now time.Time) error {
+	return d.update(func(df *deviceFile) error {
+		for i := range df.Devices {
+			if df.Devices[i].ID == id {
+				df.Devices[i].noteAddr(addr, now)
+			}
+		}
+		return nil
+	})
+}
+
+// List returns the devices by creation time, without their hashes.
+func (d *Devices) List() ([]Device, error) {
+	df, err := d.read()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Device, len(df.Devices))
+	for i, dev := range df.Devices {
+		dev.Hash = ""
+		out[i] = dev
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Created.Before(out[j].Created) })
+	return out, nil
+}
+
+// Revoke removes a device; its token stops working at once.
+func (d *Devices) Revoke(id string) error {
+	return d.update(func(df *deviceFile) error {
+		for i, dev := range df.Devices {
+			if dev.ID == id {
+				df.Devices = append(df.Devices[:i], df.Devices[i+1:]...)
+				return nil
+			}
+		}
+		return ErrNoDevice
+	})
+}

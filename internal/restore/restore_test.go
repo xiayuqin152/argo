@@ -1,0 +1,682 @@
+package restore
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"loom/internal/workspace/workspacetest"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
+	"loom/internal/ptyd"
+	"loom/internal/testisolate"
+	"loom/internal/workspace"
+)
+
+// The restore launches through the same path as create/resume/fork: the
+// manifest it hands over resumes the native session, args come from LaunchArgs.
+func TestResumeLaunch(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
+	claude := model.Manifest{ID: "r1", Profile: model.Profile{Engine: "claude", Command: "claude"}, RootSessionID: "sid-1", Resume: true, ForkSourceID: "src"}
+	claude.Leader, claude.LeadPrompt = true, &model.LeadPromptSnapshot{Text: "saved restore LD template", Source: providers.LeadCustom}
+	if err := store.Create(claude); err != nil {
+		t.Fatal(err)
+	}
+	// even a run that was itself a resume or a fork resumes its own session
+	args, err := providers.LaunchArgs(resumeLaunch(claude, "sid-1", "/w"), "/bin/argo")
+	if !strings.Contains(strings.Join(args, " "), claude.LeadPrompt.Text) {
+		t.Fatal("restore lost its LD prompt snapshot")
+	}
+	if err != nil || !strings.Contains(strings.Join(args, " "), "--resume sid-1 ") || strings.Contains(strings.Join(args, " "), "--fork-session") {
+		t.Fatalf("claude resume: %v %q", err, args)
+	}
+	// no session to resume: a fresh start in place under the same id
+	args, err = providers.LaunchArgs(resumeLaunch(claude, "", "/w"), "/bin/argo")
+	if err != nil || !strings.Contains(strings.Join(args, " "), "--session-id sid-1 ") {
+		t.Fatalf("claude fresh: %v %q", err, args)
+	}
+	codex := model.Manifest{ID: "r2", Profile: model.Profile{Engine: "codex", Command: "codex"}}
+	codex.Leader, codex.LeadPrompt = true, claude.LeadPrompt
+	if err := store.Create(codex); err != nil { // a Codex launch records its kit in the run (FT68-02)
+		t.Fatal(err)
+	}
+	args, err = providers.LaunchArgs(resumeLaunch(codex, "cx-1", "/w"), "/bin/argo")
+	if !strings.Contains(strings.Join(args, " "), codex.LeadPrompt.Text) {
+		t.Fatal("Codex restore lost its LD prompt snapshot")
+	}
+	if err != nil || len(args) < 2 || strings.Join(args[len(args)-2:], " ") != "resume cx-1" {
+		t.Fatalf("codex: %v %q", err, args)
+	}
+	if got := resumeLaunch(codex, "cx-1", "/w"); got.CWD != "/w" || !got.Resume {
+		t.Fatalf("launch manifest = %+v", got)
+	}
+}
+
+// Audit #1: after /clear the run is on a new native session; a restore resumes
+// that one, not the session the run was launched with.
+func TestRestoreFollowsTheClearedSession(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	m := model.Manifest{Version: 1, ID: store.NewID(), CWD: t.TempDir(), Profile: model.Profile{Engine: "claude"}, RootSessionID: "old"}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	transcript := filepath.Join(home, "projects", "p", "new.jsonl")
+	if err := os.MkdirAll(filepath.Dir(transcript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(transcript, []byte(`{"type":"user"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(m.ID, "binding.json", map[string]string{"session_id": "new", "transcript_path": transcript}); err != nil {
+		t.Fatal(err)
+	}
+	sid, ok := session(m)
+	if !ok || sid != "new" {
+		t.Fatalf("session = %q %v, want the cleared-to session", sid, ok)
+	}
+	m.Profile.Command = "claude"
+	args, err := providers.LaunchArgs(resumeLaunch(m, sid, "/w"), "/bin/argo")
+	if err != nil || !strings.Contains(strings.Join(args, " "), "--resume new ") {
+		t.Fatalf("args = %v %v", args, err)
+	}
+}
+
+func TestCheckContext(t *testing.T) {
+	if err := checkContext("ctx-a"); err != nil {
+		t.Fatal(err)
+	}
+	// An empty context is the terminals outside any context.
+	if err := checkContext(""); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []string{"a\nb", "a\x00b", "a\x7fb", string([]byte{0xff, 0xfe}), strings.Repeat("x", 4097)} {
+		if err := checkContext(c); err == nil {
+			t.Fatalf("accepted %q", c)
+		}
+	}
+}
+
+func TestDirInStaysInTheWorkspace(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	sub := filepath.Join(root, "sub")
+	outside := filepath.Join(base, "outside")
+	for _, d := range []string{sub, outside} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ws := workspace.Workspace{ID: "w", Roots: []workspace.Root{{Path: root, Kind: workspace.KindFolder}}}
+	if got, err := dirIn(ws, sub); err != nil || got != sub {
+		t.Fatalf("inside: %q %v", got, err)
+	}
+	for _, d := range []string{outside, filepath.Join(root, "missing"), "relative"} {
+		if _, err := dirIn(ws, d); err == nil {
+			t.Fatalf("accepted %q", d)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "file"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dirIn(ws, filepath.Join(root, "file")); err == nil {
+		t.Fatal("a file was accepted as a cwd")
+	}
+	// A symlink under the root that points outside is not a way out.
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Skipf("symlinks: %v", err)
+	}
+	if _, err := dirIn(ws, filepath.Join(root, "escape")); err == nil {
+		t.Fatal("a symlink escaped the workspace")
+	}
+}
+
+func TestAgentOf(t *testing.T) {
+	for _, raw := range []string{"", "not json", `{"run":""}`} {
+		if agentOf(ptyd.ManifestEntry{Agent: json.RawMessage(raw)}) != nil {
+			t.Fatalf("accepted %q", raw)
+		}
+	}
+	a := agentOf(ptyd.ManifestEntry{Agent: json.RawMessage(`{"run":"r1","profile":"Claude","engine":"claude"}`)})
+	if a == nil || a.Run != "r1" || a.Profile != "Claude" || a.Engine != "claude" {
+		t.Fatalf("%+v", a)
+	}
+}
+
+func TestSession(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	cwd := filepath.Join(t.TempDir(), "proj")
+	if err := os.MkdirAll(cwd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	m := model.Manifest{Version: 1, ID: store.NewID(), CWD: cwd, Profile: model.Profile{Engine: "claude"}, RootSessionID: "sid-1"}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	transcript := filepath.Join(home, "projects", providers.ClaudeProjectPath(cwd), "sid-1.jsonl")
+	if err := os.MkdirAll(filepath.Dir(transcript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(transcript, []byte(`{"type":"user"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if sid, ok := session(m); !ok || sid != "sid-1" {
+		t.Fatalf("claude: %q %v", sid, ok)
+	}
+	// An empty transcript means the session never got a first message.
+	if err := os.WriteFile(transcript, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if sid, ok := session(m); ok || sid != "" {
+		t.Fatalf("empty transcript: %q %v", sid, ok)
+	}
+
+	// Codex records its session in binding.json, discovered by the observer.
+	cx := model.Manifest{Version: 1, ID: store.NewID(), CWD: cwd, Profile: model.Profile{Engine: "codex"}}
+	if err := store.Create(cx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(cx.ID, "binding.json", map[string]string{"session_id": "cx-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if sid, ok := session(cx); !ok || sid != "cx-1" {
+		t.Fatalf("codex: %q %v", sid, ok)
+	}
+	if err := store.Write(cx.ID, "binding.json", map[string]string{"session_id": ""}); err != nil {
+		t.Fatal(err)
+	}
+	if sid, ok := session(cx); ok || sid != "" {
+		t.Fatalf("codex without session: %q %v", sid, ok)
+	}
+}
+
+// Dedup key: agents with the same cwd and native session (a re-offered entry,
+// or two entries of one session) collapse to one; runs without a session are
+// kept apart by run id.
+func TestDedupKey(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	cwd := filepath.Join(t.TempDir(), "proj")
+	if err := os.MkdirAll(cwd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	mk := func(cwd, sid string) model.Manifest {
+		m := model.Manifest{Version: 1, ID: store.NewID(), CWD: cwd, Profile: model.Profile{Engine: "claude"}, RootSessionID: sid}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		if sid != "" {
+			p := filepath.Join(home, "projects", providers.ClaudeProjectPath(cwd), sid+".jsonl")
+			if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(`{"type":"user"}`+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return m
+	}
+	a := mk(cwd, "sid-1")
+	b := mk(cwd, "sid-1") // another run, same cwd and session
+	c := mk(cwd, "sid-2")
+	d := mk(filepath.Join(cwd, "sub"), "sid-1")
+	e := mk(cwd, "")
+	if err := os.MkdirAll(filepath.Join(cwd, "sub"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	key := func(run string) string { return dedupKey(ptyd.ManifestEntry{}, &agentMeta{Run: run}) }
+	if key(a.ID) != key(b.ID) {
+		t.Fatalf("same cwd+session: %q != %q", key(a.ID), key(b.ID))
+	}
+	if key(a.ID) == key(c.ID) || key(a.ID) == key(d.ID) || key(a.ID) == key(e.ID) {
+		t.Fatalf("different sessions/cwds collapsed: %q %q %q", key(c.ID), key(d.ID), key(e.ID))
+	}
+}
+
+// newTestService returns a service whose restore list is an isolated file and
+// whose workspace store holds w roots.
+func newTestService(t *testing.T, root string) (*Service, *workspace.Store, ptyd.RestorePaths) {
+	t.Helper()
+	dir := t.TempDir()
+	paths := ptyd.RestorePaths{
+		Manifest: filepath.Join(dir, "ptyd-v1-terminals.json"),
+		Restore:  filepath.Join(dir, "ptyd-v1-restore.json"),
+		Lock:     filepath.Join(dir, "ptyd-v1-restore.lock"),
+	}
+	st := workspace.OpenAt(filepath.Join(dir, "workspaces.json"))
+	var mu sync.Mutex // the server's manifest lock stand-in
+	withManifest := func(run string, fn func() error) error { mu.Lock(); defer mu.Unlock(); return fn() }
+	return New(Options{WS: st, Paths: paths, WithManifest: withManifest}), st, paths
+}
+
+func do(t *testing.T, s *Service, body io.Reader) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, "/api/restore", body)
+	w := httptest.NewRecorder()
+	s.restore(w, r)
+	return w
+}
+
+func TestRestoreRequestValidation(t *testing.T) {
+	s, _, _ := newTestService(t, t.TempDir())
+	for name, body := range map[string]string{
+		"empty":      `{}`,
+		"bad json":   `{"ws":`,
+		"too large":  `{"ws":"` + strings.Repeat("x", 1<<16) + `"}`,
+		"unknown ws": `{"ws":"nope"}`,
+		"missing ws": `{"ids":["t1"]}`,
+		"null body":  `null`,
+	} {
+		if w := do(t, s, strings.NewReader(body)); w.Code != http.StatusBadRequest && name != "unknown ws" {
+			t.Fatalf("%s: %d %s", name, w.Code, w.Body)
+		}
+	}
+	// An unknown workspace is a 404 once the request itself is valid.
+	if w := do(t, s, strings.NewReader(`{"ws":"nope"}`)); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown ws: %d %s", w.Code, w.Body)
+	}
+}
+
+// The POST acts only on entries already in the restore list and only on those
+// of its workspace: an id of another workspace or an id nobody offered is
+// refused, and neither cwd nor command can come from the request.
+func TestRestoreOnlyTouchesListedEntries(t *testing.T) {
+	s, st, paths := newTestService(t, t.TempDir())
+	rootA, rootB := t.TempDir(), t.TempDir()
+	wsA, err := workspacetest.Create(st, "a", []workspace.Root{{Path: rootA, Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsB, err := workspacetest.Create(st, "b", []workspace.Root{{Path: rootB, Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ptyd.UpdateRestorable(paths, func([]ptyd.ManifestEntry) []ptyd.ManifestEntry {
+		return []ptyd.ManifestEntry{
+			{ID: "a1", WS: wsA.ID, CWD: rootA, Context: "ctx"},
+			{ID: "b1", WS: wsB.ID, CWD: rootB},
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"unknown id":   `{"ws":"` + wsA.ID + `","ids":["not-offered"]}`,
+		"other ws id":  `{"ws":"` + wsA.ID + `","ids":["b1"]}`,
+		"no ids of ws": `{"ws":"` + wsA.ID + `","ids":["b1","not-offered"]}`,
+		"injected cwd": `{"ws":"` + wsA.ID + `","ids":["not-offered"],"cwd":"/etc","command":["sh","-c","touch /tmp/x"]}`,
+	} {
+		if w := do(t, s, strings.NewReader(body)); w.Code != http.StatusNotFound {
+			t.Fatalf("%s: %d %s", name, w.Code, w.Body)
+		}
+	}
+	pending, err := ptyd.Restorable(paths)
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("a refused request changed the list: %+v %v", pending, err)
+	}
+	// BG231-01: 「忽略」 names the terminals the bar showed; without them
+	// nothing is dismissed, and one filed after the bar was drawn stays.
+	for _, body := range []string{`{"ws":"` + wsA.ID + `","dismiss":true}`, `{"ws":"` + wsA.ID + `","ids":[],"dismiss":true}`} {
+		if w := do(t, s, strings.NewReader(body)); w.Code != http.StatusBadRequest {
+			t.Fatalf("dismiss without ids %s: %d %s", body, w.Code, w.Body)
+		}
+	}
+	if err := ptyd.UpdateRestorable(paths, func(list []ptyd.ManifestEntry) []ptyd.ManifestEntry {
+		return append(list, ptyd.ManifestEntry{ID: "a2", WS: wsA.ID, CWD: rootA})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Dismissed int `json:"dismissed"`
+	}
+	w := do(t, s, strings.NewReader(`{"ws":"`+wsA.ID+`","ids":["a1"],"dismiss":true}`))
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Dismissed != 1 {
+		t.Fatalf("dismiss: %d %s", w.Code, w.Body)
+	}
+	if pending, err = ptyd.Restorable(paths); err != nil || len(pending) != 2 || pending[0].ID != "b1" || pending[1].ID != "a2" {
+		t.Fatalf("after dismiss: %+v %v", pending, err)
+	}
+}
+
+// BG263-02: 「忽略」 names what the bar showed, and another window may have
+// restored or dismissed one of them between the bar being drawn and the
+// click. The rest are still dismissed and the missing ones come back as gone;
+// another workspace's entry counts as gone and stays untouched.
+func TestDismissSkipsEntriesGoneSinceTheBar(t *testing.T) {
+	s, st, paths := newTestService(t, t.TempDir())
+	root := t.TempDir()
+	wsA, err := workspacetest.Create(st, "a", []workspace.Root{{Path: root, Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := func(list ...ptyd.ManifestEntry) {
+		t.Helper()
+		if err := ptyd.UpdateRestorable(paths, func([]ptyd.ManifestEntry) []ptyd.ManifestEntry { return list }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The bar showed a1, a2 and a3; a2 was handled elsewhere before the click.
+	set(ptyd.ManifestEntry{ID: "a1", WS: wsA.ID, CWD: root}, ptyd.ManifestEntry{ID: "a3", WS: wsA.ID, CWD: root},
+		ptyd.ManifestEntry{ID: "b1", WS: "other", CWD: root})
+	var got struct {
+		Dismissed int      `json:"dismissed"`
+		Gone      []string `json:"gone"`
+	}
+	w := do(t, s, strings.NewReader(`{"ws":"`+wsA.ID+`","ids":["a1","a2","b1"],"dismiss":true}`))
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Dismissed != 1 || !reflect.DeepEqual(got.Gone, []string{"a2", "b1"}) {
+		t.Fatalf("dismiss: %d %s", w.Code, w.Body)
+	}
+	pending, err := ptyd.Restorable(paths)
+	if err != nil || len(pending) != 2 || pending[0].ID != "a3" || pending[1].ID != "b1" {
+		t.Fatalf("after dismiss: %+v %v", pending, err)
+	}
+	// Everything shown is gone: nothing to do, still not an error.
+	w = do(t, s, strings.NewReader(`{"ws":"`+wsA.ID+`","ids":["a1"],"dismiss":true}`))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"dismissed":0,"gone":["a1"]`) {
+		t.Fatalf("all gone: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestListFiltersByWorkspace(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
+	s, st, paths := newTestService(t, t.TempDir())
+	root := t.TempDir()
+	wsA, err := workspacetest.Create(st, "a", []workspace.Root{{Path: root, Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsB, err := workspacetest.Create(st, "b", []workspace.Root{{Path: root, Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := model.Manifest{Version: 1, ID: store.NewID(), CWD: root, Profile: model.Profile{Name: "Claude", Engine: "claude"}}
+	if err := store.Create(run); err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := json.Marshal(agentMeta{Run: run.ID, Profile: "Claude", Engine: "claude"})
+	if err := ptyd.UpdateRestorable(paths, func([]ptyd.ManifestEntry) []ptyd.ManifestEntry {
+		return []ptyd.ManifestEntry{
+			{ID: "s1", WS: wsA.ID, CWD: root, Context: "ctx"},
+			{ID: "a1", WS: wsA.ID, CWD: root, Agent: meta},
+			{ID: "b1", WS: wsB.ID, CWD: root},
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	read := func(query string) listView {
+		w := httptest.NewRecorder()
+		s.list(w, httptest.NewRequest(http.MethodGet, "/api/restore"+query, nil))
+		var v listView
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &v) != nil {
+			t.Fatalf("list %q: %d %s", query, w.Code, w.Body)
+		}
+		return v
+	}
+	v := read("?ws=" + wsA.ID)
+	if v.Count != 2 || v.Agents != 1 || v.Shells != 1 || len(v.Terminals) != 2 {
+		t.Fatalf("%+v", v)
+	}
+	for _, e := range v.Terminals {
+		if e.WS != wsA.ID {
+			t.Fatalf("another workspace leaked: %+v", e)
+		}
+	}
+	// FT63-04: the sidebar counts every workspace from one read without ws;
+	// each entry names its workspace.
+	all := read("")
+	byWS := map[string]int{}
+	for _, e := range all.Terminals {
+		byWS[e.WS]++
+	}
+	if all.Count != 3 || byWS[wsA.ID] != 2 || byWS[wsB.ID] != 1 {
+		t.Fatalf("without ws: %+v", all)
+	}
+}
+
+func TestResultJSONShape(t *testing.T) {
+	// The documented shape the page reads must not drift.
+	res := result{
+		Restored: []Restored{{From: "from", ID: "id", Kind: "agent", Resumed: true}},
+		Skipped:  []Skipped{{From: "b", Reason: "duplicate", Of: "a"}},
+		Failed:   []Failed{{From: "c", Error: "原因"}},
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"restored"`, `"from":"from"`, `"resumed":true`, `"skipped"`, `"reason":"duplicate"`, `"failed"`, `"error":"原因"`} {
+		if !bytes.Contains(b, []byte(want)) {
+			t.Fatalf("%s missing in %s", want, b)
+		}
+	}
+}
+
+// err_proto / audit S57: a reopen that the daemon cannot start reports a
+// Chinese summary; the daemon's own text is the detail.
+func TestFailedItemSplitsTheLaunchError(t *testing.T) {
+	got := failedItem("c", &ptyd.RemoteError{Msg: "fork/exec /u/bin/claude: permission denied"})
+	want := Failed{From: "c", Error: "没有执行权限：/u/bin/claude", Detail: "fork/exec /u/bin/claude: permission denied", Code: "exec_permission"}
+	if got != want {
+		t.Fatalf("got %+v want %+v", got, want)
+	}
+}
+
+// Audit #6: a restored agent starts through the shared launch path, with the
+// CLI the profile detected (not only what PATH finds).
+func TestReopenAgentUsesTheSharedLaunch(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
+	t.Setenv("PATH", testisolate.Path())
+	root := t.TempDir()
+	s, st, _ := newTestService(t, root)
+	ws, err := workspacetest.Create(st, "w", []workspace.Root{{Path: root, Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := filepath.Join(t.TempDir(), "wrapped-claude") // outside PATH, like ~/.local/bin
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	m := model.Manifest{Version: 1, ID: store.NewID(), CWD: root, LaunchID: "old", Profile: model.Profile{Name: "Wrapped", Command: "wrapped-claude", Path: cli, Engine: "claude"}, RootSessionID: "sid-1"}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	var gotCLI string
+	var got model.Manifest
+	s.o.Launch = func(lm model.Manifest, c, w, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
+		gotCLI, got = c, lm
+		return ptyd.Info{ID: "t1"}, nil
+	}
+	info, _, err := s.reopenAgent(ws, ptyd.ManifestEntry{ID: "e1", WS: ws.ID, CWD: root}, &agentMeta{Run: m.ID}, 80, 24, nil)
+	if err != nil || info.ID != "t1" {
+		t.Fatalf("reopen: %v %+v", err, info)
+	}
+	if gotCLI != cli || got.ID != m.ID || got.LaunchID == "old" || got.CWD != root {
+		t.Fatalf("launch cli=%q manifest=%+v", gotCLI, got)
+	}
+	if saved, _ := store.Manifest(m.ID); saved.LaunchID != got.LaunchID {
+		t.Fatalf("saved launch id %q != launched %q", saved.LaunchID, got.LaunchID)
+	}
+}
+
+// cli_more 缺口 6: an Agent of another engine (Gemini CLI) is restored by its
+// original command: there is no native session to resume, and the restore
+// says so (resumed false).
+func TestReopenOtherEngineStartsItsCommandAgain(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
+	t.Setenv("PATH", testisolate.Path())
+	root := t.TempDir()
+	s, st, _ := newTestService(t, root)
+	ws, err := workspacetest.Create(st, "w", []workspace.Root{{Path: root, Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := filepath.Join(t.TempDir(), "gemini")
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	m := model.Manifest{Version: 1, ID: store.NewID(), CWD: root, LaunchID: "old", Profile: model.Profile{Name: "Gemini CLI", Command: "gemini", Path: cli, Engine: "other", Args: []string{"--yolo"}}}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	var got model.Manifest
+	var gotCLI string
+	s.o.Launch = func(lm model.Manifest, c, w, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
+		gotCLI, got = c, lm
+		return ptyd.Info{ID: "t2"}, nil
+	}
+	info, resumed, err := s.reopenAgent(ws, ptyd.ManifestEntry{ID: "e2", WS: ws.ID, CWD: root}, &agentMeta{Run: m.ID, Engine: "other"}, 80, 24, nil)
+	if err != nil || info.ID != "t2" || resumed {
+		t.Fatalf("reopen: %v %+v resumed=%v", err, info, resumed)
+	}
+	if gotCLI != cli || got.ID != m.ID || got.Resume || got.RootSessionID != "" || got.Profile.Args[0] != "--yolo" {
+		t.Fatalf("launch cli=%q manifest=%+v", gotCLI, got)
+	}
+}
+
+// BG226-01: the new launch id is written under the manifest lock the purge
+// and a rename hold, into the file as it is then. A purge holding the lock
+// across its read and write neither loses its title nor puts the old launch
+// id back, so the new CLI's hooks are not taken for late events.
+func TestReopenAgentWritesTheLaunchUnderTheManifestLock(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
+	root := t.TempDir()
+	s, st, _ := newTestService(t, root)
+	ws, err := workspacetest.Create(st, "w", []workspace.Root{{Path: root, Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := model.Manifest{Version: 1, ID: store.NewID(), CWD: root, LaunchID: "old", Title: "修 http://x.in/a", Profile: model.Profile{Name: "C", Command: "sh", Path: "/bin/sh", Engine: "other"}}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var locked []string
+	s.o.WithManifest = func(run string, fn func() error) error {
+		mu.Lock()
+		defer mu.Unlock()
+		locked = append(locked, run)
+		return fn()
+	}
+	launched := make(chan model.Manifest, 1)
+	s.o.Launch = func(lm model.Manifest, c, w, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
+		launched <- lm
+		return ptyd.Info{ID: "t1"}, nil
+	}
+	// The purge: read, (the resume runs), write back with the title cleaned.
+	mu.Lock()
+	purged, _ := store.Manifest(m.ID)
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := s.reopenAgent(ws, ptyd.ManifestEntry{ID: "e1", WS: ws.ID, CWD: root}, &agentMeta{Run: m.ID}, 80, 24, nil)
+		done <- err
+	}()
+	select {
+	case <-launched:
+		t.Error("launched while the purge held the manifest lock")
+	case <-time.After(200 * time.Millisecond):
+	}
+	purged.Title = "修 [已清理]"
+	if err := store.Write(m.ID, "manifest.json", purged); err != nil {
+		t.Fatal(err)
+	}
+	mu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var got model.Manifest
+	select {
+	case got = <-launched:
+	default: // already taken above (the test failed there)
+	}
+	saved, _ := store.Manifest(m.ID)
+	if saved.LaunchID == "old" || (got.ID != "" && saved.LaunchID != got.LaunchID) || saved.Title != "修 [已清理]" {
+		t.Fatalf("saved %+v, launched %q", saved, got.LaunchID)
+	}
+	if len(locked) != 1 || locked[0] != m.ID {
+		t.Fatalf("manifest lock taken for %v", locked)
+	}
+}
+
+// 「切换 CLI」: a restart that names a profile starts the run on that CLI and
+// records it with the new launch; a launch that fails puts both the launch id
+// and the profile back, so the retry starts from the run as it was.
+func TestReopenAgentOnAnotherProfile(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
+	t.Setenv("PATH", testisolate.Path())
+	root := t.TempDir()
+	s, st, _ := newTestService(t, root)
+	ws, err := workspacetest.Create(st, "w", []workspace.Root{{Path: root, Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := func(name string) string {
+		p := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	from, to := script("claude-a"), script("claude-b")
+	m := model.Manifest{Version: 1, ID: store.NewID(), CWD: root, LaunchID: "old", RootSessionID: "sid-1", NativeHome: t.TempDir(),
+		Profile: model.Profile{Name: "A", Command: "claude-a", Path: from, Engine: "claude"}}
+	// An explicit profile switch resumes an existing native conversation.
+	transcript := providers.ClaudeTranscriptPath(m.NativeHome, root, m.RootSessionID)
+	if err := os.MkdirAll(filepath.Dir(transcript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(transcript, []byte("{\"type\":\"user\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	target := model.Profile{Name: "B", Command: "claude-b", Path: to, Engine: "claude", Args: []string{"--model", "x"}}
+	entry := ptyd.ManifestEntry{ID: "e1", WS: ws.ID, CWD: root}
+
+	var gotCLI string
+	var got model.Manifest
+	fail := errors.New("没能启动")
+	s.o.Launch = func(lm model.Manifest, c, w, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
+		gotCLI, got = c, lm
+		return ptyd.Info{}, fail
+	}
+	if _, _, err := s.reopenAgent(ws, entry, &agentMeta{Run: m.ID}, 80, 24, &target); !errors.Is(err, fail) {
+		t.Fatalf("failed launch: %v", err)
+	}
+	if gotCLI != to || got.Profile.Name != "B" || got.Profile.Args[1] != "x" {
+		t.Fatalf("the failed attempt started cli=%q profile=%+v", gotCLI, got.Profile)
+	}
+	if saved, _ := store.Manifest(m.ID); saved.Profile.Name != "A" || saved.LaunchID != "old" {
+		t.Fatalf("a failed launch left profile %q launch %q, want A and old", saved.Profile.Name, saved.LaunchID)
+	}
+
+	s.o.Launch = func(lm model.Manifest, c, w, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
+		gotCLI, got = c, lm
+		return ptyd.Info{ID: "t1"}, nil
+	}
+	if _, _, err := s.reopenAgent(ws, entry, &agentMeta{Run: m.ID}, 80, 24, &target); err != nil {
+		t.Fatalf("reopen on B: %v", err)
+	}
+	if saved, _ := store.Manifest(m.ID); saved.Profile.Name != "B" || saved.Profile.Command != "claude-b" || saved.LaunchID == "old" || saved.LaunchID != got.LaunchID {
+		t.Fatalf("saved %+v, launched %q", saved.Profile, got.LaunchID)
+	}
+
+	// No profile named: the manifest's own, as before.
+	if _, _, err := s.reopenAgent(ws, entry, &agentMeta{Run: m.ID}, 80, 24, nil); err != nil || got.Profile.Name != "B" || gotCLI != to {
+		t.Fatalf("plain reopen after the switch: %v cli=%q profile=%+v", err, gotCLI, got.Profile)
+	}
+}

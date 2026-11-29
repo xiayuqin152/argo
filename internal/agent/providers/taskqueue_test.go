@@ -1,0 +1,405 @@
+package providers
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"loom/internal/testisolate"
+)
+
+func writeTaskConfig(t *testing.T, body string) {
+	t.Helper()
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(body), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	var profiles map[string]any
+	_ = json.Unmarshal([]byte(taskTestConfig), &profiles)
+	cfg["profiles"] = profiles["profiles"]
+	data, _ := json.Marshal(cfg)
+	body = string(data)
+	dir := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadTaskLimits(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	limits, err := LoadTaskLimits()
+	if err != nil || limits.Total != defaultTaskLimit || len(limits.Per) != 0 {
+		t.Fatalf("default: %+v %v", limits, err)
+	}
+	writeTaskConfig(t, `{"tasks":{"limit":4,"limits":{"claude":2,"dscc":1}}}`)
+	limits, err = LoadTaskLimits()
+	if err != nil || limits.Total != 4 || limits.Per["claude"] != 2 || limits.Per["dscc"] != 1 {
+		t.Fatalf("configured: %+v %v", limits, err)
+	}
+	if n, byEngine, ok := limits.LimitFor(TaskMeta{CLI: "gemcc", Engine: "claude"}); !ok || n != 2 || !byEngine {
+		t.Fatalf("engine limit: %d %v %v", n, byEngine, ok)
+	}
+	if n, byEngine, ok := limits.LimitFor(TaskMeta{CLI: "dscc", Engine: "claude"}); !ok || n != 1 || byEngine {
+		t.Fatalf("command limit must win over engine: %d %v %v", n, byEngine, ok)
+	}
+	engineOnly := TaskLimits{Total: 10, Per: map[string]int{"claude": 2}}
+	active := []TaskMeta{{CLI: "gemcc", Engine: "claude"}, {CLI: "dscc", Engine: "claude"}}
+	if engineOnly.Fits(active, TaskMeta{CLI: "mycc", Engine: "claude"}) {
+		t.Fatal("engine limit counted only one CLI")
+	}
+	if !engineOnly.Fits(active[:1], TaskMeta{CLI: "mycc", Engine: "claude"}) {
+		t.Fatal("engine limit rejected below the limit")
+	}
+	for _, bad := range []string{
+		`{"tasks":{"limit":0}}`,
+		`{"tasks":{"limit":-1}}`,
+		`{"tasks":{"limits":{"claude":0}}}`,
+		`{"tasks":{"limits":{"claude":1,"CLAUDE":2}}}`,
+		`{"tasks":{"limit":"many"}}`,
+	} {
+		writeTaskConfig(t, bad)
+		if _, err := LoadTaskLimits(); err == nil {
+			t.Errorf("accepted broken config %s", bad)
+		}
+	}
+}
+
+func TestTaskQueueStartsWhenASlotFrees(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	writeTaskConfig(t, `{"tasks":{"limit":1}}`)
+	release := testisolate.NewGate(t)
+	// The first task blocks until the test releases it, so the second one
+	// stays queued long enough to inspect.
+	taskTestScript(t, filepath.Join(dir, "dscc"), `input=$(cat)
+if printf "%s\n" "$input" | grep -qx one; then
+  `+release.Command()+` || exit $?
+fi
+printf "%s\n" "$input"`)
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_TASK_TEST_RUNNER", "1")
+	t.Setenv("TASK_TEST_EXECUTABLE", binary)
+	runner := taskTestScript(t, filepath.Join(dir, "runner"), `exec "$TASK_TEST_EXECUTABLE" -test.run='^TestTaskRunnerProcess$' -- "$@"`)
+	var ids []string
+	t.Cleanup(func() {
+		release.Release()
+		for _, id := range ids {
+			if err := StopTask(id); err != nil {
+				t.Error(err)
+			}
+		}
+		for _, id := range ids {
+			meta, err := waitTask(id, 4*time.Second)
+			if err != nil {
+				t.Error(err)
+			}
+			if meta.RunnerPID > 0 {
+				if err := waitAdmissionTestActor(meta.RunnerPID); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+		awaitNoWaker(t)
+	})
+
+	first, err := StartTaskSpec(TaskSpec{CLI: "dscc", Autonomy: AutonomyReadonly, Name: "first", Workdir: dir, Prompt: "one"}, runner)
+	if first.ID != "" {
+		ids = append(ids, first.ID)
+	}
+	if err != nil || first.Status != TaskStarting || first.RunnerPID <= 0 {
+		t.Fatalf("first: %+v %v", first, err)
+	}
+	second, err := StartTaskSpec(TaskSpec{CLI: "dscc", Autonomy: AutonomyReadonly, Name: "second", Workdir: dir, Prompt: "two"}, runner)
+	if second.ID != "" {
+		ids = append(ids, second.ID)
+	}
+	if err != nil || second.Status != "queued" || second.RunnerPID != 0 || second.Finished != nil {
+		t.Fatalf("second must queue: %+v %v", second, err)
+	}
+	// WaitTask on a queued task must not converge it as a lost runner.
+	current, err := waitTask(second.ID, 100*time.Millisecond)
+	if err == nil || current.Status != "queued" {
+		t.Fatalf("queued task was reconciled: %+v %v", current, err)
+	}
+	release.Release()
+	done, err := waitTask(first.ID, 10*time.Second)
+	if err != nil || done.Status != TaskDone {
+		log, _ := os.ReadFile(filepath.Join(mustTaskDir(t, first.ID), "runner.log"))
+		t.Fatalf("first did not finish: %+v %v\n%s", done, err, log)
+	}
+	// The finishing runner drains the queue by itself.
+	done, err = waitTask(second.ID, 10*time.Second)
+	if err != nil || done.Status != TaskDone || done.PID <= 0 {
+		log, _ := os.ReadFile(filepath.Join(mustTaskDir(t, second.ID), "runner.log"))
+		t.Fatalf("queued task was not started: %+v %v\n%s", done, err, log)
+	}
+}
+
+func TestTaskRetriesRateLimitThenSucceeds(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	old := taskRetryBase
+	taskRetryBase = 5 * time.Millisecond
+	t.Setenv("LOOM_TEST_TASK_RETRY_BASE", taskRetryBase.String())
+	t.Cleanup(func() { taskRetryBase = old })
+	dir := taskTestEnvironment(t)
+	counter := filepath.Join(dir, "attempts")
+	taskTestScript(t, filepath.Join(dir, "dscc"), `n=$(cat "$COUNTER" 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > "$COUNTER"
+if [ "$n" -le 1 ]; then
+  echo "API Error: 429 Too Many Requests" >&2
+  exit 1
+fi
+echo "recovered"`)
+	t.Setenv("COUNTER", counter)
+	meta := TaskMeta{ID: "retry", CLI: "dscc", Engine: "claude", Autonomy: AutonomyReadonly, SessionID: "old-session", Workdir: dir, Status: TaskStarting, Created: time.Now()}
+	writeTaskFixture(t, meta, "prompt")
+	if err := RunTask(meta.ID); err != nil {
+		t.Fatal(err)
+	}
+	current, err := ReadTask(meta.ID)
+	if err != nil || current.Status != TaskDone || current.Attempts != 1 || current.Finished == nil {
+		t.Fatalf("retry did not recover: %+v %v", current, err)
+	}
+	if current.SessionID == "old-session" {
+		t.Fatal("retry reused the failed Claude session id")
+	}
+	if b, _ := os.ReadFile(filepath.Join(mustTaskDir(t, meta.ID), "output.md")); strings.TrimSpace(string(b)) != "recovered" {
+		t.Fatalf("output: %q", b)
+	}
+}
+
+func TestTaskRetryBudgetAndNonRetryable(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, tc := range []struct {
+		name     string
+		body     string
+		attempts int
+	}{
+		{"exhausted", `echo "API Error: 529 overloaded" >&2; exit 1`, maxTaskRetries},
+		{"notRetryable", `echo "API Error: 500 internal" >&2; exit 1`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := taskRetryBase
+			taskRetryBase = 5 * time.Millisecond
+			t.Setenv("LOOM_TEST_TASK_RETRY_BASE", taskRetryBase.String())
+			t.Cleanup(func() { taskRetryBase = old })
+			dir := taskTestEnvironment(t)
+			taskTestScript(t, filepath.Join(dir, "dscc"), tc.body)
+			meta := TaskMeta{ID: "retry", CLI: "dscc", Engine: "claude", Autonomy: AutonomyReadonly, SessionID: "s", Workdir: dir, Status: TaskStarting, Created: time.Now()}
+			writeTaskFixture(t, meta, "prompt")
+			if err := RunTask(meta.ID); err != nil {
+				t.Fatal(err)
+			}
+			current, err := ReadTask(meta.ID)
+			if err != nil || current.Status != "failed" || current.Attempts != tc.attempts || current.Finished == nil || current.RetryAt != nil {
+				t.Fatalf("retry budget: %+v %v", current, err)
+			}
+		})
+	}
+}
+
+func TestStopQueuedTaskDoesNotLaunch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	dir := writeTaskFixture(t, TaskMeta{ID: "queued", CLI: "dscc", Engine: "claude", Name: "q", Workdir: "/tmp", Status: "queued", Created: time.Now()}, "prompt")
+	if err := StopTask("queued"); err != nil {
+		t.Fatal(err)
+	}
+	if err := DrainQueue(); err != nil {
+		t.Fatal(err)
+	}
+	current, err := ReadTask("queued")
+	if err != nil || current.Status != TaskCancelled || current.Finished == nil || current.RunnerPID != 0 {
+		t.Fatalf("stopped queued task: %+v %v", current, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "runner.log")); !os.IsNotExist(err) {
+		t.Fatalf("stopped queued task started a runner: %v", err)
+	}
+}
+
+// A waiter must never see a retried 429 as finished: `loomd task wait`
+// returns on the first terminal state it reads.
+func TestTaskRetryNeverShowsFailedToWaiters(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	old := taskRetryBase
+	taskRetryBase = 50 * time.Millisecond
+	t.Setenv("LOOM_TEST_TASK_RETRY_BASE", taskRetryBase.String())
+	t.Cleanup(func() { taskRetryBase = old })
+	dir := taskTestEnvironment(t)
+	counter := filepath.Join(dir, "attempts")
+	t.Setenv("COUNTER", counter)
+	taskTestScript(t, filepath.Join(dir, "dscc"), `n=$(cat "$COUNTER" 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > "$COUNTER"
+if [ "$n" -le 2 ]; then
+  echo "API Error: 429 Too Many Requests" >&2
+  exit 1
+fi
+echo "recovered"`)
+	meta := TaskMeta{ID: "noflap", CLI: "dscc", Engine: "claude", Autonomy: AutonomyReadonly, SessionID: "s", Workdir: dir, Status: TaskStarting, Created: time.Now()}
+	writeTaskFixture(t, meta, "prompt")
+	done := make(chan error, 1)
+	go func() { done <- RunTask(meta.ID) }()
+	var seen []string
+	for {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range seen {
+				if s == "failed" {
+					t.Fatalf("a waiter saw the retried task as failed: %v", seen)
+				}
+			}
+			if cur, _ := ReadTask(meta.ID); cur.Status != TaskDone || cur.Attempts != 2 {
+				t.Fatalf("final: %+v", cur)
+			}
+			return
+		default:
+		}
+		if cur, err := ReadTask(meta.ID); err == nil && (len(seen) == 0 || seen[len(seen)-1] != cur.Status) {
+			seen = append(seen, cur.Status)
+		}
+	}
+}
+
+// Codex 容量不足与限流一样走完整后台重试：第一轮失败不落地为终态，
+// 第二轮恢复后任务完成。
+func TestTaskRetriesCodexCapacity(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	old := taskRetryBase
+	taskRetryBase = time.Millisecond
+	t.Setenv("LOOM_TEST_TASK_RETRY_BASE", taskRetryBase.String())
+	t.Cleanup(func() { taskRetryBase = old })
+	dir := taskTestEnvironment(t)
+	counter := filepath.Join(dir, "attempts")
+	t.Setenv("COUNTER", counter)
+	taskTestScript(t, filepath.Join(dir, "codex"), `n=$(cat "$COUNTER" 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > "$COUNTER"
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  cat <<'EOF'
+{"type":"thread.started","thread_id":"capacity-thread"}
+{"type":"turn.failed","error":{"message":"Selected model is at capacity. Please try a different model."}}
+EOF
+  exit 1
+fi
+cat <<'EOF'
+{"type":"thread.started","thread_id":"capacity-thread"}
+{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}
+EOF`)
+	meta := TaskMeta{ID: "codex-capacity-retry", CLI: "codex", Engine: "codex", Autonomy: AutonomyReadonly, SessionID: "capacity-thread", Workdir: dir, Status: TaskStarting, Created: time.Now()}
+	writeTaskFixture(t, meta, "prompt")
+	if err := RunTask(meta.ID); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := ReadTask(meta.ID)
+	if err != nil || cur.Status != TaskDone || cur.Attempts != 1 {
+		t.Fatalf("容量错误后的任务：%+v, %v", cur, err)
+	}
+	if attempts, _ := os.ReadFile(counter); strings.TrimSpace(string(attempts)) != "2" {
+		t.Fatalf("CLI 执行次数 = %q，想要 2", attempts)
+	}
+}
+
+// Only an upstream error counts: a codex transcript that merely mentions 429
+// or "overloaded" in tool output must not re-run the whole task.
+func TestRateLimitedTaskIgnoresTranscriptNoise(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	dir := writeTaskFixture(t, TaskMeta{ID: "noise", CLI: "codex", Engine: "codex", Workdir: "/tmp", Status: "failed", Created: time.Now()}, "prompt")
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("events.jsonl", `{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"main.go:429: overloaded function f; HTTP 429 Too Many Requests handler"}}`+"\n"+
+		`{"type":"turn.failed","error":{"message":"exit status 2"}}`+"\n")
+	write("output.md", "fixed the 429 handler")
+	write("stderr.log", "")
+	if retryableTaskFailure(TaskMeta{ID: "noise", Engine: "codex"}) {
+		t.Fatal("transcript noise counted as a rate limit")
+	}
+	write("events.jsonl", `{"type":"error","message":"unexpected status 429 Too Many Requests"}`+"\n")
+	if !retryableTaskFailure(TaskMeta{ID: "noise", Engine: "codex"}) {
+		t.Fatal("codex 429 error event not detected")
+	}
+}
+
+// A queued task has no runner by design; waiting on it past the lost-runner
+// grace must leave it queued, not converge it to failed.
+func TestWaitKeepsQueuedTaskPastRunnerGrace(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	writeTaskConfig(t, `{"tasks":{"limit":1}}`)
+	now := time.Now()
+	writeTaskFixture(t, TaskMeta{ID: "busy", CLI: "dscc", Engine: "claude", Workdir: "/tmp", Status: "running", RunnerPID: os.Getpid(), Created: now}, "p")
+	writeTaskFixture(t, TaskMeta{ID: "waiting", CLI: "dscc", Engine: "claude", Workdir: "/tmp", Status: "queued", Created: now}, "p")
+	current, err := waitTask("waiting", 2500*time.Millisecond)
+	if err == nil || current.Status != "queued" || current.Finished != nil {
+		t.Fatalf("queued task changed while waiting: %+v %v", current, err)
+	}
+}
+
+// A task may wait in the concurrency queue longer than the startup timeout.
+// Its startup clock begins when dispatched, while retry backoff retains a slot.
+func TestQueueDispatchAndRetryPreserveTaskLifecycle(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	now := time.Now()
+	for _, tc := range []struct {
+		name              string
+		dispatched, retry *time.Time
+	}{
+		{"dispatched", &now, nil}, {"backoff", nil, &now},
+	} {
+		meta := TaskMeta{ID: tc.name, Status: TaskStarting, Created: now.Add(-time.Hour), Dispatched: tc.dispatched, RetryAt: tc.retry, RunnerPID: os.Getpid()}
+		writeTaskFixture(t, meta, "prompt")
+		since := time.Time{}
+		got, err := reconcileTask(meta, &since)
+		if err != nil || got.Status != TaskStarting {
+			t.Fatalf("%s: %+v %v", tc.name, got, err)
+		}
+	}
+	dir := writeTaskFixture(t, TaskMeta{ID: "resume-retry", Status: TaskFailed}, "prompt")
+	if err := os.WriteFile(filepath.Join(dir, "stderr.log"), []byte("429 Too Many Requests"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	meta := TaskMeta{ID: "resume-retry", Engine: "claude", Resume: true, SessionID: "native-session", Autonomy: AutonomyReadonly}
+	if !planTaskRetry(&meta) || meta.SessionID != "native-session" || !meta.Resume || meta.Autonomy != AutonomyReadonly {
+		t.Fatalf("retry lost continuation: %+v", meta)
+	}
+}

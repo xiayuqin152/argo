@@ -1,0 +1,224 @@
+import Foundation
+import XCTest
+@testable import LoomKit
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+// Adopt only this fixture's escaped children so the test can reap them after
+// killing the exact PID. No process-name cleanup or long-lived orphan remains.
+@_silgen_name("prctl")
+private func runTestPrctl(_ option: Int32, _ a2: UInt, _ a3: UInt, _ a4: UInt, _ a5: UInt) -> Int32
+
+private func runTestStart(_ pid: pid_t) -> String? {
+    guard let stat = try? String(contentsOfFile: "/proc/\(pid)/stat"), let end = stat.lastIndex(of: ")") else { return nil }
+    let fields = stat[stat.index(after: end)...].split(separator: " ")
+    return fields.count > 19 ? String(fields[19]) : nil
+}
+
+#endif
+
+private final class RunCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var outputs: [String: Data] = [:]
+    func put(_ stream: String, _ data: Data) { lock.lock(); outputs[stream, default: Data()].append(data); lock.unlock() }
+    func text(_ stream: String) -> String { lock.lock(); defer { lock.unlock() }; return String(decoding: outputs[stream] ?? Data(), as: UTF8.self) }
+}
+
+final class MacCapRunTests: XCTestCase {
+    func testComputerControlCannotApproveOwnNativeCards() throws {
+        XCTAssertThrowsError(try MacCapInputGate.authorizeExternalTarget(123, hostPid: 123)) { error in
+            XCTAssertEqual((error as? MacCapError)?.code, .denied)
+        }
+        XCTAssertThrowsError(try MacCapInputGate.authorizeExternalTarget(nil, hostPid: 123))
+        XCTAssertNoThrow(try MacCapInputGate.authorizeExternalTarget(456, hostPid: 123))
+    }
+    /// SEC-L3: an exact rule allows only its arguments; a prefix rule (and
+    /// one saved before `exact` existed) still allows appending, and says so.
+    func testExactRuleRefusesAppendedArguments() throws {
+        let path = URL(fileURLWithPath: "/bin/echo").resolvingSymlinksInPath().path
+        let exact = [MacCapToolRule(path: path, prefix: ["simctl", "list"], exact: true)]
+        XCTAssertEqual(try MacCapToolRule.resolve("echo", args: ["simctl", "list"], rules: exact), path)
+        for args in [["simctl", "list", "-c", "import os"], ["simctl"], []] {
+            XCTAssertThrowsError(try MacCapToolRule.resolve("echo", args: args, rules: exact), "\(args)")
+        }
+        let old = try JSONDecoder().decode(MacCapToolRule.self, from: Data(#"{"path":"\#(path)","prefix":["simctl"]}"#.utf8))
+        XCTAssertFalse(old.exact)
+        XCTAssertEqual(try MacCapToolRule.resolve("echo", args: ["simctl", "x"], rules: [old]), path)
+        XCTAssertNil(exact[0].risk)
+        XCTAssertEqual(old.risk, "允许以这些参数开头、后面任意追加的参数")
+        for interpreter in ["/usr/bin/python3", "/usr/bin/python3.12", "/bin/sh", "/usr/bin/osascript"] {
+            XCTAssertTrue(MacCapToolRule(path: interpreter).risk?.contains("运行任意程序") == true, interpreter)
+        }
+        XCTAssertEqual(try JSONDecoder().decode(MacCapToolRule.self, from: JSONEncoder().encode(exact[0])), exact[0])
+    }
+
+    func testWhitelistIsEmptyAndPrefixUsesWholeArguments() throws {
+        let path = URL(fileURLWithPath: "/bin/echo").resolvingSymlinksInPath().path
+        XCTAssertThrowsError(try MacCapToolRule.resolve("echo", args: [], rules: []))
+        let rules = [MacCapToolRule(path: path, prefix: ["safe"])]
+        XCTAssertEqual(try MacCapToolRule.resolve("echo", args: ["safe", "$(touch /tmp/no)"], rules: rules), path)
+        for args in [[], ["safely"], ["safe\0bad"]] { XCTAssertThrowsError(try MacCapToolRule.resolve("echo", args: args, rules: rules)) }
+        XCTAssertThrowsError(try MacCapToolRule.resolve("/bin/sh", args: ["safe"], rules: rules))
+    }
+
+    func testAllowAllResolvesInstalledToolsAndCanBeRestrictedAgain() throws {
+        var policy = MacCapHostPolicy()
+        let path = URL(fileURLWithPath: "/bin/echo").resolvingSymlinksInPath().path
+        XCTAssertEqual(try MacCapToolRule.resolve("echo", args: [], rules: policy.toolRules, allowAll: policy.allowAllTools), path)
+        XCTAssertEqual(try MacCapToolRule.resolve("/bin/echo", args: [], rules: [], allowAll: true), path)
+        policy.allowAllTools = false
+        XCTAssertThrowsError(try MacCapToolRule.resolve("echo", args: [], rules: policy.toolRules, allowAll: policy.allowAllTools)) { error in
+            XCTAssertEqual((error as? MacCapError)?.code, .denied)
+        }
+        for allowAll in [true, false] {
+            for args in [["bad\0arg"], [String(repeating: "x", count: 65537)], Array(repeating: "", count: 257)] {
+                XCTAssertThrowsError(try MacCapToolRule.resolve("echo", args: args, rules: [], allowAll: allowAll)) { error in
+                    XCTAssertEqual((error as? MacCapError)?.code, .usage)
+                }
+            }
+            XCTAssertThrowsError(try MacCapToolRule.resolve("echo\0bad", args: [], rules: [], allowAll: allowAll))
+        }
+        XCTAssertThrowsError(try MacCapToolRule.resolve("./echo", args: [], rules: [], allowAll: true))
+        XCTAssertThrowsError(try MacCapToolRule.resolve("/bin", args: [], rules: [], allowAll: true))
+    }
+
+    func testAllowAllUsesOrderedAbsoluteSearchDirectories() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = dir.appendingPathComponent("first"), second = dir.appendingPathComponent("second")
+        for folder in [first, second] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let name = "argo-tool-\(UUID().uuidString)"
+        try FileManager.default.createSymbolicLink(atPath: first.appendingPathComponent(name).path, withDestinationPath: "/bin/echo")
+        try FileManager.default.createSymbolicLink(atPath: second.appendingPathComponent(name).path, withDestinationPath: "/usr/bin/true")
+        let search = ":.:relative:\(first.path):\(second.path)"
+        XCTAssertEqual(try MacCapToolRule.resolve(name, args: [], rules: [], allowAll: true, searchPath: search), URL(fileURLWithPath: "/bin/echo").resolvingSymlinksInPath().path)
+        XCTAssertEqual(try MacCapToolRule.resolve(second.appendingPathComponent(name).path, args: [], rules: [], allowAll: true, searchPath: search), URL(fileURLWithPath: "/usr/bin/true").resolvingSymlinksInPath().path)
+        try FileManager.default.removeItem(at: first.appendingPathComponent(name))
+        try FileManager.default.removeItem(at: second.appendingPathComponent(name))
+        XCTAssertThrowsError(try MacCapToolRule.resolve(name, args: [], rules: [], allowAll: true, searchPath: search)) { error in
+            XCTAssertEqual((error as? MacCapError)?.code, .notFound)
+        }
+    }
+
+    func testArgumentArrayIsLiteralAndOutputIsStreamed() async throws {
+        let policy = MacCapHostPolicy()
+        XCTAssertEqual(MacCapPolicyEngine.decide(.tools, policy: policy), .allow)
+        let args = ["$(printf injected)", "a;b", "空 格"]
+        let path = try MacCapToolRule.resolve("echo", args: args, rules: policy.toolRules, allowAll: policy.allowAllTools)
+        let output = RunCapture()
+        let code = try await MacCapProcess().run(path: path, args: args, timeout: 2) { stream, bytes in output.put(stream, bytes) }
+        XCTAssertEqual(code, 0)
+        XCTAssertEqual(output.text("stdout"), "$(printf injected) a;b 空 格\n")
+    }
+    func testStdoutStderrAndExitCode() async throws {
+        let output = RunCapture()
+        // Shell is only this test fixture; the production runner receives an
+        // executable path plus argv, and never inserts a shell.
+        let code = try await MacCapProcess().run(path: "/bin/sh", args: ["-c", "printf out; printf err >&2; exit 7"], timeout: 2) { stream, bytes in output.put(stream, bytes) }
+        XCTAssertEqual(code, 7)
+        XCTAssertEqual(output.text("stdout"), "out"); XCTAssertEqual(output.text("stderr"), "err")
+    }
+    func testCancellationKillsSpawnedProcessGroup() async throws {
+        let output = RunCapture()
+        let process = MacCapProcess()
+        let job = Task { try await process.run(path: "/bin/sh", args: ["-c", "echo $$; exec sleep 30"], timeout: 10) { stream, data in output.put(stream, data) } }
+        for _ in 0..<100 { if !output.text("stdout").isEmpty { break }; try await Task.sleep(nanoseconds: 10_000_000) }
+        let pid = try XCTUnwrap(Int32(output.text("stdout").trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertEqual(getpgid(pid), pid)
+        job.cancel()
+        do { _ = try await job.value; XCTFail("cancel succeeded") } catch let e as MacCapError { XCTAssertEqual(e.code, .aborted) }
+        XCTAssertEqual(kill(pid, 0), -1)
+    }
+    func testCancellationAlsoEndsDescendantHoldingOutputPipe() async throws {
+        let output = RunCapture()
+        let process = MacCapProcess()
+        let job = Task { try await process.run(path: "/bin/sh", args: ["-c", "sleep 2 & echo $$ $!; wait"], timeout: 5) { stream, data in output.put(stream, data) } }
+        for _ in 0..<100 { if output.text("stdout").contains(" ") { break }; try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(output.text("stdout").contains(" "), "fixture started parent and descendant")
+        let start = Date()
+        job.cancel()
+        do { _ = try await job.value; XCTFail("cancel succeeded") } catch let e as MacCapError { XCTAssertEqual(e.code, .aborted) }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1, "descendant kept stdout pipe open after cancellation")
+    }
+
+    #if os(Linux)
+    func testEscapedDescendantCannotKeepRunOutputOpen() async throws {
+        var previous: Int32 = 0
+        let get = withUnsafeMutablePointer(to: &previous) { runTestPrctl(37, UInt(bitPattern: $0), 0, 0, 0) }
+        XCTAssertEqual(get, 0)
+        XCTAssertEqual(runTestPrctl(36, 1, 0, 0, 0), 0)
+        defer { _ = runTestPrctl(36, UInt(previous), 0, 0, 0) }
+        for mode in ["exit", "cancel", "timeout"] {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let pidFile = dir.appendingPathComponent("escaped.pid").path
+            let output = RunCapture()
+            let process = MacCapProcess()
+            let script = "setsid /bin/sh -c 'echo $$ > \"\(pidFile)\"; exec sleep 30' & echo ready; " + (mode == "exit" ? "exit 7" : "wait")
+            let job = Task { try await process.run(path: "/bin/sh", args: ["-c", script], timeout: mode == "timeout" ? 0.25 : 10) { stream, data in output.put(stream, data) } }
+            var child: pid_t?
+            for _ in 0..<100 {
+                if let text = try? String(contentsOfFile: pidFile), let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) { child = pid; break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            guard let child, let identity = runTestStart(child) else { job.cancel(); _ = try? await job.value; XCTFail("setsid fixture did not start"); return }
+            XCTAssertEqual(getsid(child), child, "fixture must escape the leader's session/group")
+            let cleanup: @Sendable () -> Void = {
+                if runTestStart(child) == identity { _ = kill(child, SIGKILL) }
+            }
+            // Makes the old unbounded implementation fail in two seconds,
+            // instead of leaving a 30-second process behind on a red test.
+            let watchdog = DispatchWorkItem(block: cleanup)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2, execute: watchdog)
+            defer {
+                watchdog.cancel(); cleanup()
+                var status: Int32 = 0
+                while waitpid(child, &status, 0) < 0 && errno == EINTR {}
+                XCTAssertNil(runTestStart(child), "owned escaped child was not reaped")
+            }
+            let start = Date()
+            if mode == "cancel" { job.cancel() }
+            do {
+                let code = try await job.value
+                XCTAssertEqual(mode, "exit"); XCTAssertEqual(code, 7)
+            } catch let error as MacCapError {
+                XCTAssertEqual(error.code, mode == "timeout" ? .timeout : .aborted)
+                XCTAssertTrue(error.message.contains("有子进程仍持有输出"), error.message)
+            }
+            XCTAssertLessThan(Date().timeIntervalSince(start), 1.2, "\(mode): escaped stdout kept the request open")
+            XCTAssertEqual(output.text("stdout"), "ready\n")
+            XCTAssertTrue(process.outputWarning?.contains("有子进程仍持有输出") == true, "\(mode): output truncation must be visible")
+        }
+    }
+    #endif
+
+    func testExecutionTimeoutAlsoReleasesBlockedOutputCredit() async throws {
+        let relay = MacCapRunRelay()
+        let process = MacCapProcess(onStop: { relay.cancel() })
+        let start = Date()
+        do {
+            _ = try await process.run(path: "/bin/echo", args: ["output"], timeout: 0.05) { stream, data in
+                try relay.emit(stream: stream, data: data) { _, _, _ in }
+            }
+            XCTFail("timeout succeeded")
+        } catch let error as MacCapError { XCTAssertEqual(error.code, .timeout) }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+    }
+
+    func testTimeoutAndRelayCreditCancellation() async throws {
+        do { _ = try await MacCapProcess().run(path: "/bin/sleep", args: ["30"], timeout: 0.05) { _, _ in }; XCTFail("timeout succeeded") }
+        catch let e as MacCapError { XCTAssertEqual(e.code, .timeout) }
+        let relay = MacCapRunRelay()
+        let sent = expectation(description: "first chunk")
+        let done = expectation(description: "cancel reader")
+        DispatchQueue.global().async {
+            do { try relay.emit(stream: "stdout", data: Data([1])) { _, _, _ in sent.fulfill() }; XCTFail("credit ignored") } catch {}
+            done.fulfill()
+        }
+        await fulfillment(of: [sent], timeout: 1)
+        relay.cancel()
+        await fulfillment(of: [done], timeout: 1)
+    }
+}

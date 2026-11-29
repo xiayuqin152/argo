@@ -1,0 +1,279 @@
+package providers
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"loom/internal/agent/ledger"
+	"loom/internal/agent/model"
+	"loom/internal/agent/store"
+)
+
+func claudeUserRecord(uuid, text string, second int, extra object) object {
+	r := object{
+		"type": "user", "uuid": uuid,
+		"timestamp": time.Date(2026, 1, 1, 0, 0, second, 0, time.UTC).Format(time.RFC3339),
+		"message":   object{"role": "user", "content": text},
+	}
+	for k, v := range extra {
+		r[k] = v
+	}
+	return r
+}
+
+func TestClaudeUserTurnsOnlyRealPromptsAndRepeatedTextKeepsBothIDs(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "root.jsonl")
+	writeLines(t, path,
+		claudeUserRecord("u1", "hello", 1, nil),
+		claudeUserRecord("u2", "<system-reminder>injected context</system-reminder>", 2, nil),
+		claudeUserRecord("u3", "This session is being continued from a previous conversation", 3, object{"isCompactSummary": true}),
+		claudeUserRecord("u4", "meta prompt", 4, object{"isMeta": true}),
+		claudeUserRecord("u5", "<command-name>/compact</command-name>", 5, nil),
+		claudeUserRecord("u6", "hello", 6, nil),
+		object{"type": "assistant", "uuid": "a1", "timestamp": time.Date(2026, 1, 1, 0, 0, 7, 0, time.UTC).Format(time.RFC3339),
+			"message": object{"role": "assistant", "content": "assistant reply"}},
+		object{"type": "user", "uuid": "u7", "timestamp": time.Date(2026, 1, 1, 0, 0, 8, 0, time.UTC).Format(time.RFC3339),
+			"toolUseResult": object{"stdout": "ok"},
+			"message":       object{"role": "user", "content": []any{object{"type": "tool_result", "tool_use_id": "t1", "content": "tool output"}}}},
+	)
+	a := model.Agent{ID: "root"}
+	if err := parseClaude(path, &a, nil, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.UserTurns) != 2 {
+		t.Fatalf("user turns = %d, want 2: %#v", len(a.UserTurns), a.UserTurns)
+	}
+	if a.UserTurns[0].NativeID != "u1" || a.UserTurns[1].NativeID != "u6" {
+		t.Fatalf("native ids = %q, %q", a.UserTurns[0].NativeID, a.UserTurns[1].NativeID)
+	}
+	// Identical text is two user turns; stable native IDs keep them distinct.
+}
+
+func TestCodexUserTurnsExcludeHarnessContext(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	writeLines(t, path,
+		codexMeta("root", "", ""),
+		native("response_item", object{"type": "message", "id": "m1", "role": "user",
+			"content": []any{object{"type": "input_text", "text": "real prompt"}}}, 1),
+		native("response_item", object{"type": "message", "id": "m2", "role": "user",
+			"content": []any{object{"type": "input_text", "text": "<environment_context><cwd>/x</cwd></environment_context>"}}}, 2),
+		native("response_item", object{"type": "message", "id": "m3", "role": "user",
+			"content": []any{object{"type": "input_text", "text": "<user_instructions>rules</user_instructions>"}}}, 3),
+		native("response_item", object{"type": "message", "id": "m4", "role": "assistant",
+			"phase": "final_answer", "content": []any{object{"type": "output_text", "text": "reply"}}}, 4),
+		native("response_item", object{"type": "message", "id": "m5", "role": "user",
+			"content": []any{object{"type": "input_text", "text": "real prompt"}}}, 5),
+	)
+	c := newCodexCollector(model.Agent{ID: "root"})
+	if err := c.parse(path, "root"); err != nil {
+		t.Fatal(err)
+	}
+	a := c.agents["root"]
+	if len(a.UserTurns) != 2 {
+		t.Fatalf("user turns = %d, want 2: %#v", len(a.UserTurns), a.UserTurns)
+	}
+	if a.UserTurns[0].NativeID != "m1" || a.UserTurns[1].NativeID != "m5" {
+		t.Fatalf("native ids = %q, %q", a.UserTurns[0].NativeID, a.UserTurns[1].NativeID)
+	}
+}
+
+func TestUnknownLeadingTagStaysRealUserContent(t *testing.T) {
+	t.Parallel()
+	if isHarnessInjectedUserText("<user_query>find the bug</user_query>") {
+		t.Fatal("unknown tag was classified as harness machinery")
+	}
+	if !isHarnessInjectedUserText("  <system-reminder>x</system-reminder>") {
+		t.Fatal("known system reminder was not filtered")
+	}
+}
+
+func TestClaudeMultiTextUserRecordIsOneTurnWithRealBlocksAndImages(t *testing.T) {
+	t.Parallel()
+	const pngData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
+	path := filepath.Join(t.TempDir(), "root.jsonl")
+	record := object{
+		"type": "user", "uuid": "multi",
+		"timestamp": time.Date(2026, 1, 1, 0, 0, 1, 0, time.UTC).Format(time.RFC3339),
+		"message": object{"role": "user", "content": []any{
+			object{"type": "text", "text": "<system-reminder>injected first</system-reminder>"},
+			object{"type": "text", "text": "first real block"},
+			object{"type": "image", "source": object{"type": "base64", "data": pngData}},
+			object{"type": "text", "text": "second real block"},
+		}},
+	}
+	writeLines(t, path, record)
+	a := model.Agent{ID: "root"}
+	if err := parseClaude(path, &a, nil, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.UserTurns) != 1 {
+		t.Fatalf("user turns = %d: %#v", len(a.UserTurns), a.UserTurns)
+	}
+	got := a.UserTurns[0]
+	if got.Text != "first real block\nsecond real block" {
+		t.Fatalf("merged text = %q", got.Text)
+	}
+	if len(got.Images) != 1 || got.Images[0].Type != "image/png" {
+		t.Fatalf("user images = %+v", got.Images)
+	}
+	// A full replay of the same record is idempotent: no appended fragments.
+	if err := parseClaude(path, &a, nil, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.UserTurns) != 1 || a.UserTurns[0].Text != got.Text || len(a.UserTurns[0].Images) != 1 {
+		t.Fatalf("replay changed the turn: %#v", a.UserTurns)
+	}
+}
+
+// FT50-01: the 「继续」 Argo typed is marked from the run's record, the same
+// text the user typed later stays theirs, and only theirs reaches the ledger.
+func TestLoadMarksArgoTurnsAndKeepsThemOutOfTheLedger(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	writeLines(t, path,
+		claudeUserRecord("u1", "修 handler", 1, nil),
+		claudeUserRecord("u2", "继续", 11, nil),
+		claudeUserRecord("u3", "继续", 40, nil),
+	)
+	m := model.Manifest{Version: 1, ID: "auto-lead", Profile: model.Profile{Engine: "claude"}, RootSessionID: "s", Transcript: path, Leader: true, Created: time.Now()}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 1, 1, 0, 0, 10, 0, time.UTC)
+	if err := store.AppendAutoInput(m.ID, model.AutoInput{At: at, Text: "继续", Reason: model.AutoErrorResume, Error: "API Error: 503"}); err != nil {
+		t.Fatal(err)
+	}
+	s := Load(m)
+	turns := s.Agents[0].UserTurns
+	if len(turns) != 3 || turns[0].Auto != nil || turns[1].Auto == nil || turns[1].Auto.Error != "API Error: 503" || turns[2].Auto != nil {
+		t.Fatalf("turns = %+v", turns)
+	}
+	if len(s.AutoInputs) != 1 {
+		t.Fatalf("auto inputs = %+v", s.AutoInputs)
+	}
+	l, err := ledger.Load(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, it := range l.Items {
+		ids = append(ids, it.NativeID)
+	}
+	if strings.Join(ids, ",") != "u1,u3" {
+		t.Fatalf("ledger items = %v, want u1,u3", ids)
+	}
+}
+
+// BG87-01: a long run's oldest automatic 「继续」 stays Argo's: no record is
+// pushed out by later ones, so the rail and the ledger never take it back as
+// the user's.
+func TestEveryArgoTurnStaysMarkedAfterManyContinues(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	const n = 51
+	lines := []any{claudeUserRecord("u0", "跑完整个迁移", 0, nil)}
+	at := func(i int) time.Time {
+		return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(i) * time.Minute)
+	}
+	for i := 1; i <= n; i++ {
+		r := claudeUserRecord(fmt.Sprintf("c%d", i), "继续", 0, nil)
+		r["timestamp"] = at(i).Add(time.Second).Format(time.RFC3339)
+		lines = append(lines, r)
+	}
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	writeLines(t, path, lines...)
+	m := model.Manifest{Version: 1, ID: "long-lead", Profile: model.Profile{Engine: "claude"}, RootSessionID: "s", Transcript: path, Leader: true, Created: time.Now()}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= n; i++ {
+		if err := store.AppendAutoInput(m.ID, model.AutoInput{At: at(i), Text: "继续", Reason: model.AutoErrorResume}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := Load(m)
+	for _, turn := range s.Agents[0].UserTurns[1:] {
+		if turn.Auto == nil {
+			t.Fatalf("turn %s is shown as the user's", turn.NativeID)
+		}
+	}
+	if l, err := ledger.Load(m.ID); err != nil || len(l.Items) != 1 || l.Items[0].NativeID != "u0" {
+		t.Fatalf("ledger = %+v %v, want only u0", l.Items, err)
+	}
+}
+
+// An unreadable record cannot tell Argo's turns from the user's, so the
+// ledger is not fed with unmarked 「继续」 until it is readable again.
+func TestUnreadableAutoRecordPausesTheLedger(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	writeLines(t, path, claudeUserRecord("u1", "修 handler", 1, nil), claudeUserRecord("u2", "继续", 11, nil))
+	m := model.Manifest{Version: 1, ID: "broken-lead", Profile: model.Profile{Engine: "claude"}, RootSessionID: "s", Transcript: path, Leader: true, Created: time.Now()}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	dir, _ := store.Dir(m.ID)
+	if err := os.WriteFile(filepath.Join(dir, store.AutoInputsFile), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := Load(m)
+	if !slices.ContainsFunc(s.Warnings, func(w string) bool { return strings.Contains(w, "需求台账") }) {
+		t.Fatalf("warnings = %q", s.Warnings)
+	}
+	if l, err := ledger.Load(m.ID); err != nil || len(l.Items) != 0 {
+		t.Fatalf("ledger = %+v %v, want nothing while the record is unreadable", l.Items, err)
+	}
+	if err := os.Remove(filepath.Join(dir, store.AutoInputsFile)); err != nil {
+		t.Fatal(err)
+	}
+	Load(m)
+	if l, _ := ledger.Load(m.ID); len(l.Items) != 2 {
+		t.Fatalf("ledger after repair = %+v", l.Items)
+	}
+}
+
+// The loader parses the record again when it changes: a write after the last
+// poll marks the turn it produced on the next one.
+func TestLoaderReadsANewAutoRecord(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	writeLines(t, path, claudeUserRecord("c1", "继续", 11, nil))
+	m := model.Manifest{Version: 1, ID: "poll-lead", Profile: model.Profile{Engine: "claude"}, RootSessionID: "s", Transcript: path, Created: time.Now()}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	at := func(s int) time.Time { return time.Date(2026, 1, 1, 0, 0, s, 0, time.UTC) }
+	if err := store.AppendAutoInput(m.ID, model.AutoInput{At: at(10), Text: "继续", Reason: model.AutoErrorResume}); err != nil {
+		t.Fatal(err)
+	}
+	var loader Loader
+	if s := loader.Load(m); s.Agents[0].UserTurns[0].Auto == nil {
+		t.Fatal("first write not marked")
+	}
+	if err := store.AppendAutoInput(m.ID, model.AutoInput{At: at(40), Text: "继续", Reason: model.AutoPlanContinue}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.NewEncoder(f).Encode(claudeUserRecord("c2", "继续", 41, nil)); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	s, _ := loader.Refresh(m)
+	if turns := s.Agents[0].UserTurns; len(turns) != 2 || turns[1].Auto == nil || turns[1].Auto.Reason != model.AutoPlanContinue {
+		t.Fatalf("turns after a new write = %+v", turns)
+	}
+}

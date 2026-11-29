@@ -1,0 +1,379 @@
+package herdrcore
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func encodeTestFrame(ch uint32, kind uint8, payload []byte) []byte {
+	buf := make([]byte, FrameHeaderSize+len(payload))
+	binary.LittleEndian.PutUint32(buf[0:4], ch)
+	buf[4] = kind
+	binary.LittleEndian.PutUint32(buf[5:9], uint32(len(payload)))
+	copy(buf[FrameHeaderSize:], payload)
+	return buf
+}
+
+func readTestFrame(r io.Reader) (uint32, uint8, []byte, error) {
+	var hdr [FrameHeaderSize]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, 0, nil, err
+	}
+	ch := binary.LittleEndian.Uint32(hdr[0:4])
+	kind := hdr[4]
+	n := binary.LittleEndian.Uint32(hdr[5:9])
+	var payload []byte
+	if n > 0 {
+		payload = make([]byte, n)
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return 0, 0, nil, err
+		}
+	}
+	return ch, kind, payload, nil
+}
+
+// TestFramedBufferedHelloBytesAndEarlyAttachFrames verifies wire rules (a), (b),
+// (c), (d), and (e) deterministically:
+//   - (a) Bytes written immediately after hello's '\n' in the same packet are preserved.
+//   - (b) RESIZE and DATA frames arriving BEFORE the channel-0 AttachResult are stashed and replayed in order.
+//   - (c) CREDIT(kind=1, u32 LE) is sent only when the caller consumes DATA.
+//   - (d) WriteInput(user=true) sends DATA(0) and WriteInput(user=false) sends AUTOMATIC_INPUT(6).
+//   - (e) Resize(3), Focus(4), and server Close(2) exit JSON decode accurately.
+func TestFramedBufferedHelloBytesAndEarlyAttachFrames(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "hc-wire-unit-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "hc.sock")
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	creditCh := make(chan uint32, 4)
+	clientFrames := make(chan rawFrame, 8)
+	serverErr := make(chan error, 1)
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer conn.Close()
+
+		br := bufio.NewReader(conn)
+		helloLine, err := br.ReadBytes('\n')
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		var helloReq struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if err := json.Unmarshal(helloLine, &helloReq); err != nil {
+			serverErr <- err
+			return
+		}
+
+		// Wait for the client's first channel-0 request after switching to framed?
+		// Actually client waits for hello response BEFORE sending attach!
+		// To test rule (a) (bytes buffered past '\n' of hello reply), coalesce an
+		// unsolicited frame on ch=99 immediately in the SAME Write() as hello's '\n'!
+		helloReply := `{"jsonrpc":"2.0","id":` + string(bytes.TrimSpace(helloReq.ID)) + `,"result":{"generation":1,"version":"0.1.22","core":{"id":"c1","name":"mock"},"framed":true,"methods":["hello","terminal.attach"],"features":["framed","attach","automatic_input"]}}` + "\n"
+		coalescedDummy := encodeTestFrame(99, FrameData, []byte("buffered-past-newline"))
+		if _, err := conn.Write(append([]byte(helloReply), coalescedDummy...)); err != nil {
+			serverErr <- err
+			return
+		}
+
+		// Read terminal.attach request on channel 0.
+		ch, kind, payload, err := readTestFrame(br)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if ch != 0 || kind != FrameData {
+			serverErr <- errors.New("expected channel 0 attach request")
+			return
+		}
+		var attReq struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if err := json.Unmarshal(payload, &attReq); err != nil || attReq.Method != "terminal.attach" {
+			serverErr <- errors.New("unexpected method: " + attReq.Method)
+			return
+		}
+
+		// Rule (b): Send early RESIZE(ch=7) and early DATA(ch=7) BEFORE sending (0,0) AttachResult!
+		var resizePayload [4]byte
+		binary.LittleEndian.PutUint16(resizePayload[0:2], 132)
+		binary.LittleEndian.PutUint16(resizePayload[2:4], 43)
+		earlyResize := encodeTestFrame(7, FrameResize, resizePayload[:])
+		earlyData := encodeTestFrame(7, FrameData, []byte("early-paint:"))
+		attRespJSON := `{"jsonrpc":"2.0","id":` + string(bytes.TrimSpace(attReq.ID)) + `,"result":{"channel":7,"automatic_input":true,"resize_notifications":true,"terminal":{"address":"t7","labels":{},"argv":["/bin/sh"],"cwd":"/tmp","state":"live","created_ms":1,"screen":"exact","cols":132,"rows":43}}}`
+		attResp := encodeTestFrame(0, FrameData, []byte(attRespJSON))
+		liveData := encodeTestFrame(7, FrameData, []byte("live-tail"))
+		if _, err := conn.Write(bytes.Join([][]byte{earlyResize, earlyData, attResp, liveData}, nil)); err != nil {
+			serverErr <- err
+			return
+		}
+
+		// Collect frames from client: 2 credits + DATA + AUTOMATIC_INPUT + RESIZE + FOCUS, then send server CLOSE.
+		for range 6 {
+			fch, fkind, fpay, err := readTestFrame(br)
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			if fkind == FrameCredit && len(fpay) == 4 {
+				creditCh <- binary.LittleEndian.Uint32(fpay)
+			} else {
+				clientFrames <- rawFrame{channel: fch, kind: fkind, payload: fpay}
+			}
+		}
+
+		closeJSON := `{"exit_code":9,"signal":null,"reason":"exited","finished_ms":1700000000123}`
+		if _, err := conn.Write(encodeTestFrame(7, FrameClose, []byte(closeJSON))); err != nil {
+			serverErr <- err
+			return
+		}
+		serverErr <- nil
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	fc, err := NewFramedClient(ClientOptions{Socket: sockPath, AutoStart: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fc.Close()
+
+	att, err := fc.Attach(ctx, AttachParams{
+		Terminal:            "t7",
+		Cols:                80,
+		Rows:                24,
+		ResizeNotifications: true,
+	})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	if !att.Result.AutomaticInput || att.Result.Channel != 7 {
+		t.Fatalf("unexpected AttachResult: %+v", att.Result)
+	}
+
+	// No credit should have been sent before Next() consumes DATA.
+	select {
+	case c := <-creditCh:
+		t.Fatalf("premature CREDIT(%d) sent before caller consumed DATA", c)
+	default:
+	}
+
+	ev1, err := att.Next(ctx)
+	if err != nil || ev1.Kind != FrameResize || ev1.Cols != 132 || ev1.Rows != 43 {
+		t.Fatalf("ev1 = %+v, err=%v; want RESIZE 132x43", ev1, err)
+	}
+	ev2, err := att.Next(ctx)
+	if err != nil || ev2.Kind != FrameData || string(ev2.Data) != "early-paint:" {
+		t.Fatalf("ev2 = %+v, err=%v; want DATA 'early-paint:'", ev2, err)
+	}
+	if got := <-creditCh; got != uint32(len("early-paint:")) {
+		t.Fatalf("credit 1 = %d, want %d", got, len("early-paint:"))
+	}
+
+	ev3, err := att.Next(ctx)
+	if err != nil || ev3.Kind != FrameData || string(ev3.Data) != "live-tail" {
+		t.Fatalf("ev3 = %+v, err=%v; want DATA 'live-tail'", ev3, err)
+	}
+	if got := <-creditCh; got != uint32(len("live-tail")) {
+		t.Fatalf("credit 2 = %d, want %d", got, len("live-tail"))
+	}
+
+	if err := att.WriteInput([]byte("human"), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := att.WriteInput([]byte("auto"), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := att.Resize(100, 50); err != nil {
+		t.Fatal(err)
+	}
+	if err := att.Focus(true); err != nil {
+		t.Fatal(err)
+	}
+
+	f1 := <-clientFrames
+	if f1.channel != 7 || f1.kind != FrameData || string(f1.payload) != "human" {
+		t.Fatalf("human input frame = %+v", f1)
+	}
+	f2 := <-clientFrames
+	if f2.channel != 7 || f2.kind != FrameAutomaticInput || string(f2.payload) != "auto" {
+		t.Fatalf("auto input frame = %+v, want kind=%d", f2, FrameAutomaticInput)
+	}
+	f3 := <-clientFrames
+	if f3.channel != 7 || f3.kind != FrameResize || binary.LittleEndian.Uint16(f3.payload[0:2]) != 100 || binary.LittleEndian.Uint16(f3.payload[2:4]) != 50 {
+		t.Fatalf("resize frame = %+v", f3)
+	}
+	f4 := <-clientFrames
+	if f4.channel != 7 || f4.kind != FrameFocus || len(f4.payload) != 1 || f4.payload[0] != 1 {
+		t.Fatalf("focus frame = %+v", f4)
+	}
+
+	evClose, err := att.Next(ctx)
+	if err != nil || evClose.Kind != FrameClose || evClose.Close == nil {
+		t.Fatalf("close event = %+v, err=%v", evClose, err)
+	}
+	if evClose.Close.ExitCode == nil || *evClose.Close.ExitCode != 9 || evClose.Close.Reason != "exited" || evClose.Close.FinishedMs == nil || *evClose.Close.FinishedMs != 1700000000123 {
+		t.Fatalf("decoded CloseInfo = %+v", evClose.Close)
+	}
+	if _, err := att.Next(ctx); !errors.Is(err, io.EOF) {
+		t.Fatalf("Next after Close = %v, want io.EOF", err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatalf("mock server error: %v", err)
+	}
+}
+
+func TestBusySocketNeverSpawnsDuplicateServer(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "hc-busy-unit-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "busy.sock")
+
+	// Listener accepts connections and stalls without answering hello.
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				<-done
+				_ = conn.Close()
+			}(c)
+		}
+	}()
+
+	var startCalls atomic.Int32
+	client, err := NewClient(ClientOptions{
+		Socket:       sockPath,
+		AutoStart:    true,
+		HelloTimeout: 120 * time.Millisecond,
+		StartFunc: func(ctx context.Context, bin, sock string, owned bool) error {
+			startCalls.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if _, err := client.ServerStatus(ctx); !errors.Is(err, ErrBusy) {
+		t.Fatalf("ServerStatus on stalled socket = %v, want ErrBusy", err)
+	}
+	if err := client.EnsureServer(ctx); !errors.Is(err, ErrBusy) {
+		t.Fatalf("EnsureServer on stalled socket = %v, want ErrBusy", err)
+	}
+	if got := startCalls.Load(); got != 0 {
+		t.Fatalf("StartFunc called %d times on busy socket, want 0", got)
+	}
+
+	// Read-only probe (AutoStart: false) on missing socket returns ErrNoSocket without starting.
+	missingSock := filepath.Join(sockDir, "missing.sock")
+	roClient, err := NewClient(ClientOptions{
+		Socket:    missingSock,
+		AutoStart: false,
+		StartFunc: func(ctx context.Context, bin, sock string, owned bool) error {
+			startCalls.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := roClient.ServerStatus(ctx); !errors.Is(err, ErrNoSocket) {
+		t.Fatalf("read-only ServerStatus on missing socket = %v, want ErrNoSocket", err)
+	}
+	if got := startCalls.Load(); got != 0 {
+		t.Fatalf("StartFunc called %d times on read-only probe, want 0", got)
+	}
+}
+
+func TestBuildServerStartEnvSanitization(t *testing.T) {
+	t.Setenv("HERDR_SOCKET_PATH", "/bad/herdr.sock")
+	t.Setenv("ORCA_PANE_KEY", "pane-1")
+	t.Setenv("LOOM_RUN_ID", "run-123")
+	t.Setenv("CLAUDECODE", "1")
+	t.Setenv("CLAUDE_CONFIG_DIR", "/bad/claude")
+	t.Setenv("CODEX_HOME", "/bad/codex")
+	t.Setenv("HC_TERMINAL_ID", "t99")
+
+	sock := filepath.Join(t.TempDir(), "owned.sock")
+	ownedEnv, err := buildServerStartEnv(sock, true)
+	if err != nil {
+		t.Fatalf("buildServerStartEnv(owned=true): %v", err)
+	}
+	envMap := map[string]string{}
+	for _, kv := range ownedEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	for _, forbidden := range []string{"HERDR_SOCKET_PATH", "ORCA_PANE_KEY", "LOOM_RUN_ID", "CLAUDECODE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "HC_TERMINAL_ID"} {
+		if v, exists := envMap[forbidden]; exists {
+			t.Errorf("forbidden variable %s=%q leaked into server start env", forbidden, v)
+		}
+	}
+	if envMap["HC_SOCKET"] != sock || envMap["HC_SESSION"] != "argo" {
+		t.Fatalf("owned env HC_SOCKET=%q HC_SESSION=%q", envMap["HC_SOCKET"], envMap["HC_SESSION"])
+	}
+	if envMap["XDG_RUNTIME_DIR"] == "" {
+		t.Fatal("owned env missing XDG_RUNTIME_DIR")
+	}
+	cfgToml, err := os.ReadFile(filepath.Join(envMap["XDG_CONFIG_HOME"], "herdr-core", "config.toml"))
+	if err != nil || !strings.Contains(string(cfgToml), "notes = false") {
+		t.Fatalf("owned config.toml = %q, err=%v; want notes = false", cfgToml, err)
+	}
+
+	// Shared (!owned) strips LocalRuntime's ~/Library/Application Support/Argo/runtime XDG paths.
+	argoRun := filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "Argo", "runtime", "run")
+	t.Setenv("XDG_RUNTIME_DIR", argoRun)
+	sharedEnv, err := buildServerStartEnv("/Users/alice/.local/state/herdr-core/default/default.sock", false)
+	if err != nil {
+		t.Fatalf("buildServerStartEnv(owned=false): %v", err)
+	}
+	for _, kv := range sharedEnv {
+		if strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") {
+			t.Fatalf("Argo LocalRuntime XDG_RUNTIME_DIR leaked into shared herdr-core env: %s", kv)
+		}
+	}
+}

@@ -1,0 +1,998 @@
+import Foundation
+#if canImport(Darwin)
+import Darwin
+import CryptoKit
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
+// MARK: - Paths
+
+/// Private state tree for the app-owned local runtime. Only the child loomd
+/// process and its PTYs receive these XDG roots; HOME and the user's CLI
+/// configs (CLAUDE_CONFIG_DIR/CODEX_HOME) stay untouched.
+public struct LocalRuntimePaths: Sendable, Equatable {
+    public let runtime: URL
+    public let config: URL
+    public let data: URL
+    public let state: URL
+    public let cache: URL
+    public let run: URL
+    public let link: URL
+
+    public init(runtimeRoot: URL) {
+        runtime = runtimeRoot.standardizedFileURL
+        config = runtime.appendingPathComponent("config", isDirectory: true)
+        data = runtime.appendingPathComponent("data", isDirectory: true)
+        state = runtime.appendingPathComponent("state", isDirectory: true)
+        cache = runtime.appendingPathComponent("cache", isDirectory: true)
+        run = runtime.appendingPathComponent("run", isDirectory: true)
+        link = runtime.appendingPathComponent("bin/argo", isDirectory: false)
+    }
+
+    public var bin: URL { runtime.appendingPathComponent("bin", isDirectory: true) }
+    public var tokenFile: URL { state.appendingPathComponent("loom/token", isDirectory: false) }
+
+    /// Production base: ~/Library/Application Support/Argo/runtime.
+    public static func applicationSupport(fileManager: FileManager = .default) -> LocalRuntimePaths {
+        let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return LocalRuntimePaths(runtimeRoot: base.appendingPathComponent("Argo/runtime", isDirectory: true))
+    }
+
+    public func ensure(fileManager: FileManager = .default) throws {
+        guard runtime.path.hasPrefix("/") else {
+            throw LocalRuntimeError.path("本地运行路径必须是绝对路径")
+        }
+        let home = NSHomeDirectory()
+        for forbidden in [home + "/.config", home + "/.local/share", home + "/.local/state"] {
+            if runtime.path == forbidden || runtime.path.hasPrefix(forbidden + "/") {
+                throw LocalRuntimeError.path("本地运行路径不能使用用户的 CLI 状态目录：\(forbidden)")
+            }
+        }
+        let dirs = [runtime, config, data, state, cache, run, bin]
+        for dir in dirs {
+            try rejectUnsafe(dir)
+            try fileManager.createDirectory(at: dir, withIntermediateDirectories: true,
+                                            attributes: [.posixPermissions: 0o700])
+            try rejectUnsafe(dir)
+            do {
+                try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            } catch {
+                throw LocalRuntimeError.path("无法设置本地运行目录权限：\(dir.path)：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// lstat, not fileExists: never chmod through an unexpected symlink.
+    private func rejectUnsafe(_ dir: URL) throws {
+        var info = stat()
+        guard lstat(dir.path, &info) == 0 else { return }
+        guard (info.st_mode & S_IFMT) == S_IFDIR else {
+            throw LocalRuntimeError.path("本地运行路径不是真实目录：\(dir.path)")
+        }
+        guard info.st_uid == getuid() else {
+            throw LocalRuntimeError.path("本地运行路径属于其他用户：\(dir.path)")
+        }
+    }
+
+    /// Child-process environment. It never changes HOME, CLAUDE_CONFIG_DIR,
+    /// CODEX_HOME, or the user's shell startup files.
+    public func environment(base: [String: String]) -> [String: String] {
+        var env = base
+        env["XDG_CONFIG_HOME"] = config.path
+        env["XDG_DATA_HOME"] = data.path
+        env["XDG_STATE_HOME"] = state.path
+        env["XDG_CACHE_HOME"] = cache.path
+        env["XDG_RUNTIME_DIR"] = run.path
+        return env
+    }
+}
+
+// MARK: - Bundle
+
+public protocol LocalRuntimeFileHashing: Sendable {
+    func sha256(_ file: URL) async throws -> String
+}
+
+/// Resources/local verified against its manifest before any install/start.
+public struct LocalRuntimeBundle: Sendable {
+    public let root: URL
+    public let manifest: Manifest
+    public let binary: URL
+    public let arch: Arch
+
+    public static func key(arch: Arch) -> String { "darwin-\(arch.rawValue)/argo" }
+
+    public static func load(resources: URL?, arch: Arch,
+                            hasher: any LocalRuntimeFileHashing,
+                            fileManager: FileManager = .default) async throws -> LocalRuntimeBundle {
+        guard let resources else { throw LocalRuntimeError.manifest("Argo.app 缺少 Resources 目录") }
+        let root = resources.appendingPathComponent("local", isDirectory: true)
+        let manifestURL = root.appendingPathComponent("manifest.json", isDirectory: false)
+        guard let data = try? Data(contentsOf: manifestURL) else {
+            throw LocalRuntimeError.manifest("安装包缺少本地运行组件（local/manifest.json）")
+        }
+        let manifest: Manifest
+        do { manifest = try JSONDecoder().decode(Manifest.self, from: data) }
+        catch { throw LocalRuntimeError.manifest("本地运行组件 manifest 无法解析：\(error.localizedDescription)") }
+        guard let loomd = manifest.loomd, let version = loomd.version, !version.isEmpty,
+              let commit = loomd.commit, !commit.isEmpty,
+              let ptyd = loomd.ptyd, ptyd > 0 else {
+            throw LocalRuntimeError.manifest("本地 manifest 缺少 argo version/commit/ptyd")
+        }
+        let key = key(arch: arch)
+        guard let declared = manifest.file(key) else {
+            throw LocalRuntimeError.manifest("本地 manifest 没有当前架构（darwin-\(arch.rawValue)）的 Argo")
+        }
+        let binary = root.appendingPathComponent(key, isDirectory: false)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: binary.path, isDirectory: &isDir), !isDir.boolValue else {
+            throw LocalRuntimeError.manifest("安装包缺少本地 Argo：\(key)")
+        }
+        guard let declaredSize = declared.size else {
+            throw LocalRuntimeError.manifest("本地 manifest 缺少 argo size")
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: binary.path)
+        guard let actual = (attrs?[.size] as? NSNumber)?.int64Value, actual == declaredSize else {
+            throw LocalRuntimeError.manifest("本地 Argo 大小不符（\((attrs?[.size] as? NSNumber)?.int64Value ?? -1) != \(declaredSize)）")
+        }
+        let hash: String
+        do { hash = try await hasher.sha256(binary) }
+        catch { throw LocalRuntimeError.manifest("无法校验本地 Argo：\(error.localizedDescription)") }
+        guard hash.lowercased() == declared.sha256.lowercased() else {
+            throw LocalRuntimeError.manifest("本地 argo SHA-256 与 manifest 不符")
+        }
+        return LocalRuntimeBundle(root: root, manifest: manifest, binary: binary, arch: arch)
+    }
+
+    public var version: String? { manifest.loomd?.version }
+    public var commit: String? { manifest.loomd?.commit }
+    public var ptyd: Int? { manifest.loomd?.ptyd }
+    public var buildNumber: Int { manifest.loomd?.buildNumber ?? 0 }
+}
+
+// MARK: - Status / commands
+
+public struct LoomdStatus: Decodable, Sendable, Equatable {
+    public struct Serve: Decodable, Sendable, Equatable {
+        public var running: Bool?
+        public var verified: Bool?
+        public var pid: Int?
+        public var port: Int?
+        public var mode: String?
+        public var version: String?
+        public var commit: String?
+        public var build: Int?
+        public var start: String?
+        public var bound: String?
+        public var reason: String?
+    }
+    public struct Supervisor: Decodable, Sendable, Equatable {
+        public var running: Bool?
+        public var verified: Bool?
+        public var pid: Int?
+        public var start: String?
+        public var reason: String?
+    }
+    public struct PTYD: Decodable, Sendable, Equatable {
+        public var running: Bool?
+        public var verified: Bool?
+        public var pid: Int?
+    }
+    public var schema: Int?
+    public var serve: Serve?
+    public var supervisor: Supervisor?
+    public var ptyd: PTYD?
+    public var gateway: String?
+    public var tailcat: String?
+
+    public var verifiedLocal: Bool {
+        guard schema == 1, let serve, serve.running == true, serve.verified == true,
+              serve.mode == "local", let port = serve.port, (1...65535).contains(port),
+              let pid = serve.pid, pid > 0,
+              let start = serve.start, !start.isEmpty,
+              let version = serve.version, !version.isEmpty,
+              let commit = serve.commit, !commit.isEmpty else { return false }
+        return serve.bound == "127.0.0.1:\(port)"
+    }
+}
+
+public struct LocalRuntimeCommandResult: Sendable, Equatable {
+    public var exitCode: Int32
+    public var stdout: String
+    public var stderr: String
+    public init(exitCode: Int32, stdout: String, stderr: String) {
+        self.exitCode = exitCode; self.stdout = stdout; self.stderr = stderr
+    }
+}
+
+public protocol LocalRuntimeCommandRunning: Sendable {
+    func run(executable: URL, arguments: [String], environment: [String: String],
+             timeout: TimeInterval) async throws -> LocalRuntimeCommandResult
+}
+
+public struct LocalRuntimeEndpoint: Sendable, Equatable {
+    public var port: Int
+    public var token: String
+    public var status: LoomdStatus
+    public var health: Health.Info
+    public var version: String?
+    public var commit: String?
+    public init(port: Int, token: String, status: LoomdStatus, health: Health.Info,
+                version: String?, commit: String?) {
+        self.port = port; self.token = token; self.status = status; self.health = health
+        self.version = version; self.commit = commit
+    }
+}
+
+/// Identity of one verified local serve incarnation. Token rotation is part of
+/// identity because dependent clients hold that credential; pid/start changes
+/// also mean a new server epoch even when the port is unchanged.
+public struct LocalRuntimeConnectionIdentity: Equatable, Sendable {
+    public let pid: Int
+    public let start: String
+    public let port: Int
+    public let token: String
+
+    public init?(endpoint: LocalRuntimeEndpoint) {
+        guard let serve = endpoint.status.serve,
+              let pid = serve.pid, pid > 0,
+              let start = serve.start, !start.isEmpty else { return nil }
+        self.pid = pid
+        self.start = start
+        self.port = endpoint.port
+        self.token = endpoint.token
+    }
+}
+
+extension LocalRuntimeEndpoint {
+    public var connectionIdentity: LocalRuntimeConnectionIdentity? {
+        LocalRuntimeConnectionIdentity(endpoint: self)
+    }
+}
+
+/// Tracks whether a healthy local probe is the same verified serve identity.
+/// Only a changed identity or an explicit invalidation may rebind dependent
+/// clients; an unchanged 15 s probe leaves file/attention/MacCap/browser
+/// connections and grants alone.
+public struct LocalRuntimeConnectionTracker: Equatable, Sendable {
+    public private(set) var identity: LocalRuntimeConnectionIdentity?
+
+    public init() {}
+
+    /// Returns true when the caller must (re)bind dependent clients.
+    public mutating func verified(_ endpoint: LocalRuntimeEndpoint) -> Bool {
+        let next = endpoint.connectionIdentity
+        let changed = next != identity
+        identity = next
+        return changed
+    }
+
+    /// Called when verified status/health fails. Returns true if a previous
+    /// identity existed; dependents must be torn down regardless.
+    @discardableResult
+    public mutating func invalidate() -> Bool {
+        let had = identity != nil
+        identity = nil
+        return had
+    }
+}
+
+/// Credential the loaded local web page authenticated with. The page's HTTP
+/// and WebSocket auth uses an HttpOnly cookie established by the token-bearing
+/// navigation, not the native `self.token`; a transient failure with the same
+/// credential can recover without touching the page, while a new token or port
+/// needs one fresh navigation to replace that cookie.
+public struct LocalRuntimePageCredential: Equatable, Sendable {
+    public let port: Int
+    public let token: String
+
+    public init(port: Int, token: String) {
+        self.port = port
+        self.token = token
+    }
+
+    public func requiresReauth(for endpoint: LocalRuntimeEndpoint) -> Bool {
+        requiresReauth(port: endpoint.port, token: endpoint.token)
+    }
+
+    /// The page cookie belongs to one origin (port) and one token; the remote
+    /// tunnel's reconnect checks the same pair (MAC-04).
+    public func requiresReauth(port: Int, token: String) -> Bool {
+        self.port != port || self.token != token
+    }
+}
+
+public enum LocalRuntimeError: LocalizedError, Equatable, Sendable {
+    case path(String)
+    case manifest(String)
+    case commandFailed(command: String, status: Int32, stderr: String)
+    case timedOut(String)
+    case cancelled(String)
+    case wrongMode(String)
+    case unknownOwner(String)
+    case invalidStatus(String)
+    case token(String)
+    case health(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .path(let s), .manifest(let s), .wrongMode(let s),
+             .unknownOwner(let s), .invalidStatus(let s), .token(let s), .health(let s):
+            return s
+        case .timedOut(let command):
+            return "本地运行命令超时：\(command)"
+        case .cancelled(let command):
+            return "本地运行命令已取消：\(command)"
+        case .commandFailed(let command, let status, let stderr):
+            let detail = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "本地运行命令失败（\(command)，退出码 \(status)）" + (detail.isEmpty ? "" : "：\(String(detail.prefix(4000)))")
+        }
+    }
+}
+
+// MARK: - Local runtime starter
+
+public actor LocalRuntimeStarter {
+    public typealias HealthProbe = @Sendable (Int, String) async -> Health.Info?
+    public typealias PortChooser = @Sendable (_ preferred: Int?) -> Int
+
+    private let paths: LocalRuntimePaths
+    private let bundle: LocalRuntimeBundle
+    private let runner: any LocalRuntimeCommandRunning
+    private let healthProbe: HealthProbe
+    private let portChooser: PortChooser
+    private let excludedPorts: [Int]
+    private let commandTimeout: TimeInterval
+    private let startTimeout: TimeInterval
+
+    public init(paths: LocalRuntimePaths, bundle: LocalRuntimeBundle,
+                runner: any LocalRuntimeCommandRunning,
+                healthProbe: @escaping HealthProbe,
+                excludedPorts: [Int] = [],
+                portChooser: @escaping PortChooser = { preferred in
+                    if let preferred, (1...65535).contains(preferred), Ports.isFree(preferred) { return preferred }
+                    return Ports.pick(excluding: preferred.map { [$0] } ?? [])
+                },
+                commandTimeout: TimeInterval = 60,
+                startTimeout: TimeInterval = 25) {
+        self.paths = paths
+        self.bundle = bundle
+        self.runner = runner
+        self.healthProbe = healthProbe
+        self.portChooser = portChooser
+        self.excludedPorts = excludedPorts
+        self.commandTimeout = commandTimeout
+        self.startTimeout = startTimeout
+    }
+
+    public func start(preferredPort: Int?, baseEnvironment: [String: String],
+                      confirmUpgrade: (@Sendable (String) async -> Bool)? = nil,
+                      progress: (@Sendable (String) -> Void)? = nil) async throws -> LocalRuntimeEndpoint {
+        try paths.ensure(fileManager: .default)
+        let env = paths.environment(base: baseEnvironment)
+        progress?("正在检查本地运行组件…")
+        try await ensureInstalled(environment: env, confirmUpgrade: confirmUpgrade, progress: progress)
+        var status = try await readStatus(environment: env)
+
+        if status.verifiedLocal {
+            if versionMatches(status) {
+                return try await endpoint(status, environment: env)
+            }
+            progress?("正在升级本地运行环境…")
+            try await stop(environment: env)
+            let port = status.serve?.port ?? portChooser(preferredPort)
+            try await startDaemon(port: port, environment: env, progress: progress)
+            status = try await waitForStatus(port: port, environment: env)
+            return try await endpoint(status, environment: env)
+        }
+
+        guard let serve = status.serve else {
+            return try await startFresh(preferredPort: preferredPort, forcePort: false,
+                                        environment: env, progress: progress)
+        }
+        if serve.verified == true, serve.mode != "local" {
+            throw LocalRuntimeError.wrongMode("检测到非本地模式的 Argo（端口 \(serve.port.map(String.init) ?? "未知")）；拒绝把它当作 Argo 本地运行时，也不会发送访问口令。")
+        }
+        if serve.verified == false {
+            let reason = serve.reason ?? ""
+            if reason.isEmpty || reason == "process_gone" {
+                return try await startFresh(preferredPort: serve.port ?? preferredPort,
+                                            forcePort: status.supervisor?.running == true,
+                                            environment: env, progress: progress)
+            }
+            throw LocalRuntimeError.unknownOwner("本地 Argo 状态无法验证（\(reason)）；拒绝探测口令、结束未知进程或回退到远程。请检查后重试。")
+        }
+        if serve.running != true {
+            return try await startFresh(preferredPort: serve.port ?? preferredPort,
+                                        forcePort: status.supervisor?.running == true,
+                                        environment: env, progress: progress)
+        }
+        throw LocalRuntimeError.unknownOwner("本地 Argo 状态不完整；拒绝复用未知监听者。")
+    }
+
+    /// Used only by the supported local upgrade/integration path. It never
+    /// stops ptyd and never touches user terminals.
+    public func stop(environment: [String: String]) async throws {
+        let env = paths.environment(base: environment)
+        guard FileManager.default.fileExists(atPath: paths.link.path) else { return }
+        let result = try await run(paths.link, ["stop"], env, timeout: 30)
+        guard result.exitCode == 0 else {
+            throw LocalRuntimeError.commandFailed(command: "argo stop", status: result.exitCode, stderr: result.stderr)
+        }
+    }
+
+    /// Read-only monitor probe: verified local status first, then token/health.
+    /// It never installs, starts, stops, or kills anything.
+    public func probe(port: Int? = nil, baseEnvironment: [String: String]) async throws -> LocalRuntimeEndpoint {
+        try paths.ensure(fileManager: .default)
+        let env = paths.environment(base: baseEnvironment)
+        let status = try await readStatus(environment: env)
+        guard status.verifiedLocal, port == nil || status.serve?.port == port else {
+            throw LocalRuntimeError.invalidStatus("本地 Argo 状态未通过 role/start/port 验证")
+        }
+        return try await endpoint(status, environment: env)
+    }
+
+    // MARK: internals
+
+    private struct InstallPreflightReply: Decodable {
+        let ok: Bool?
+        let code: String?
+        let error: String?
+        let terminals: [GatewayReply.StrandedTerminal]?
+        let confirm: String?
+    }
+
+    private func ensureInstalled(environment: [String: String],
+                                 confirmUpgrade: (@Sendable (String) async -> Bool)?,
+                                 progress: (@Sendable (String) -> Void)?) async throws {
+        var needInstall = !FileManager.default.fileExists(atPath: paths.link.path)
+        if !needInstall {
+            if let version = try? await linkVersion(environment: environment) {
+                needInstall = version.version != bundle.version
+                    || version.commit != bundle.commit
+                    || version.ptyd != bundle.ptyd
+                    || version.buildNumber != bundle.buildNumber
+            } else {
+                needInstall = true
+            }
+        }
+        guard needInstall else { return }
+        progress?("正在安装本地 Argo…")
+        var confirmTerminals: String?
+        for _ in 0..<2 {
+            var args = ["install", "--link", paths.link.path, "--json"]
+            if let code = confirmTerminals {
+                args += ["--confirm-terminals", code]
+            }
+            let result = try await run(bundle.binary, args, environment, timeout: commandTimeout)
+            if result.exitCode == 0, FileManager.default.fileExists(atPath: paths.link.path) {
+                return
+            }
+            if let data = result.stdout.data(using: .utf8),
+               let reply = try? JSONDecoder().decode(InstallPreflightReply.self, from: data),
+               reply.code == "ptyd_mismatch",
+               let code = reply.confirm, !code.isEmpty, code != confirmTerminals {
+                guard let confirmUpgrade else {
+                    throw LocalRuntimeError.commandFailed(
+                        command: "argo install --link",
+                        status: result.exitCode,
+                        stderr: reply.error ?? result.stderr)
+                }
+                let labels = (reply.terminals ?? []).map(\.label)
+                let body = labels.isEmpty
+                    ? (reply.error ?? "升级本地 Argo 会切换终端守护进程协议，当前运行中的本地终端将无法接回。")
+                    : PtydUpgradeNotice.informativeText(stranded: labels, isLocal: true)
+                guard await confirmUpgrade(body) else {
+                    throw LocalRuntimeError.cancelled("已取消本地 Argo 升级，现有本地终端保持不变。")
+                }
+                confirmTerminals = code
+                continue
+            }
+            throw LocalRuntimeError.commandFailed(command: "argo install --link",
+                                                  status: result.exitCode, stderr: result.stderr)
+        }
+    }
+
+    private func linkVersion(environment: [String: String]) async throws -> LoomdVersion {
+        let result = try await run(paths.link, ["version", "--json"], environment, timeout: 10)
+        guard result.exitCode == 0, let data = result.stdout.data(using: .utf8),
+              let version = try? JSONDecoder().decode(LoomdVersion.self, from: data) else {
+            throw LocalRuntimeError.invalidStatus("无法读取本地 Argo 版本")
+        }
+        return version
+    }
+
+    private func startFresh(preferredPort: Int?, forcePort: Bool = false,
+                            environment: [String: String],
+                            progress: (@Sendable (String) -> Void)?) async throws -> LocalRuntimeEndpoint {
+        let forced = forcePort ? preferredPort : nil
+        var port = forced ?? portChooser(preferredPort)
+        if forced == nil, excludedPorts.contains(port) {
+            port = Ports.pick(excluding: excludedPorts + (preferredPort.map { [$0] } ?? []))
+        }
+        guard (1...65535).contains(port) else {
+            throw LocalRuntimeError.path("没有可用的本地回环端口")
+        }
+        try await startDaemon(port: port, environment: environment, progress: progress)
+        let status = try await waitForStatus(port: port, environment: environment)
+        return try await endpoint(status, environment: environment)
+    }
+
+    private func startDaemon(port: Int, environment: [String: String],
+                             progress: (@Sendable (String) -> Void)?) async throws {
+        progress?("正在启动本地运行环境（端口 \(port)）…")
+        let result = try await run(paths.link,
+                                   ["serve", "--local", "--daemon", "--port", String(port),
+                                    "--link", paths.link.path],
+                                   environment, timeout: commandTimeout)
+        guard result.exitCode == 0 else {
+            throw LocalRuntimeError.commandFailed(command: "argo serve --local --daemon",
+                                                  status: result.exitCode, stderr: result.stderr)
+        }
+    }
+
+    private func waitForStatus(port: Int, environment: [String: String]) async throws -> LoomdStatus {
+        let deadline = Date().addingTimeInterval(startTimeout)
+        var lastReason: String?
+        while Date() < deadline, !Task.isCancelled {
+            let status = try await readStatus(environment: environment)
+            if status.verifiedLocal, status.serve?.port == port { return status }
+            if let serve = status.serve {
+                lastReason = serve.reason
+                if serve.verified == true, serve.mode != nil, serve.mode != "local" {
+                    throw LocalRuntimeError.wrongMode("本地启动后检测到非本地模式；拒绝发送访问口令。")
+                }
+                if serve.verified == false,
+                   let reason = serve.reason,
+                   ["identity_mismatch", "unverified", "status_unreadable"].contains(reason) {
+                    throw LocalRuntimeError.unknownOwner("本地 Argo 状态身份无法验证（\(reason)）；拒绝探测或结束未知进程。")
+                }
+                if serve.verified == true, let actual = serve.port, actual != port {
+                    throw LocalRuntimeError.unknownOwner("本地 Argo 已在端口 \(actual) 运行（请求 \(port)）；未确认身份前不发送口令。")
+                }
+            }
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+        throw LocalRuntimeError.invalidStatus("本地 Argo 在 \(Int(startTimeout)) 秒内没有通过状态验证"
+            + (lastReason.map { "（\($0)）" } ?? ""))
+    }
+
+    private func readStatus(environment: [String: String]) async throws -> LoomdStatus {
+        let result = try await run(paths.link, ["status", "--json"], environment, timeout: 10)
+        guard result.exitCode == 0 else {
+            throw LocalRuntimeError.commandFailed(command: "argo status --json",
+                                                  status: result.exitCode, stderr: result.stderr)
+        }
+        guard let data = result.stdout.data(using: .utf8),
+              let status = try? JSONDecoder().decode(LoomdStatus.self, from: data) else {
+            throw LocalRuntimeError.invalidStatus("argo status --json 返回了无法解析的状态")
+        }
+        guard status.schema == 1 else {
+            throw LocalRuntimeError.invalidStatus("argo status schema 不是 1")
+        }
+        return status
+    }
+
+    private func endpoint(_ status: LoomdStatus, environment: [String: String]) async throws -> LocalRuntimeEndpoint {
+        guard status.verifiedLocal, let serve = status.serve, let port = serve.port else {
+            throw LocalRuntimeError.invalidStatus("本地 Argo 未通过 role/start/port 验证")
+        }
+        let token = try readToken()
+        guard let health = await healthProbe(port, token),
+              health.has("serve.local") else {
+            throw LocalRuntimeError.health("本地 Argo 健康检查没有证明 serve.local 能力；拒绝把它当作 Argo 本地运行时。")
+        }
+        return LocalRuntimeEndpoint(port: port, token: token, status: status, health: health,
+                                    version: serve.version, commit: serve.commit)
+    }
+
+    private func readToken() throws -> String {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: paths.tokenFile.path),
+              let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue else {
+            throw LocalRuntimeError.token("本地访问口令文件不存在或无法读取")
+        }
+        guard (mode & 0o077) == 0 else {
+            throw LocalRuntimeError.token("本地访问口令文件权限不是 0600；拒绝读取。")
+        }
+        guard attrs[.type] as? FileAttributeType == .typeRegular,
+              (attrs[.ownerAccountID] as? NSNumber)?.intValue == Int(getuid()) else {
+            throw LocalRuntimeError.token("本地访问口令不是当前用户拥有的普通文件；拒绝读取。")
+        }
+        guard let data = try? Data(contentsOf: paths.tokenFile), !data.isEmpty, data.count <= 4096,
+              let text = String(data: data, encoding: .utf8) else {
+            throw LocalRuntimeError.token("本地访问口令文件不存在或无法读取")
+        }
+        let token = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty, !token.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            throw LocalRuntimeError.token("本地访问口令格式不合法")
+        }
+        return token
+    }
+
+    private func versionMatches(_ status: LoomdStatus) -> Bool {
+        guard let serve = status.serve else { return false }
+        return serve.version == bundle.version && serve.commit == bundle.commit
+            && (serve.build ?? 0) == bundle.buildNumber
+    }
+
+    private func run(_ executable: URL, _ arguments: [String], _ environment: [String: String],
+                     timeout: TimeInterval) async throws -> LocalRuntimeCommandResult {
+        do {
+            return try await runner.run(executable: executable, arguments: arguments,
+                                        environment: environment, timeout: timeout)
+        } catch let error as LocalRuntimeError {
+            throw error
+        } catch {
+            throw LocalRuntimeError.commandFailed(command: executable.lastPathComponent,
+                                                  status: -1, stderr: error.localizedDescription)
+        }
+    }
+}
+
+// MARK: - Login-shell PATH
+
+public struct LocalShellPathResult: Sendable, Equatable {
+    public var ok: Bool
+    public var path: String?
+    public var segments: [String]
+    public var reason: String
+
+    public init(ok: Bool, path: String?, segments: [String], reason: String) {
+        self.ok = ok; self.path = path; self.segments = segments; self.reason = reason
+    }
+}
+
+/// Bounded login-shell PATH extraction. The child sees only the user's shell
+/// environment; Argo's own process environment and shell startup files are not
+/// modified. A timeout terminates only the owned probe process.
+public struct LocalShellPathHydrator: Sendable {
+    public static let marker = "__ARGO_SHELL_PATH__"
+    private static let ansi = try! NSRegularExpression(pattern: "\u{001B}\\[[0-9;?]*[A-Za-z]")
+
+    private let runner: any LocalRuntimeCommandRunning
+    private let timeout: TimeInterval
+
+    public init(runner: any LocalRuntimeCommandRunning, timeout: TimeInterval = 20) {
+        self.runner = runner
+        self.timeout = timeout
+    }
+
+    public func hydrate(baseEnvironment: [String: String]) async -> LocalShellPathResult {
+        let shell = baseEnvironment["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh"
+        var env = baseEnvironment
+        env["ARGO_SHELL_PATH_PROBE"] = "1"
+        let command = "printf '%s' '\(Self.marker)'; printf '%s' \"$PATH\"; printf '%s' '\(Self.marker)'"
+        let result: LocalRuntimeCommandResult
+        do {
+            result = try await runner.run(executable: URL(fileURLWithPath: shell),
+                                          arguments: ["-ilc", command], environment: env,
+                                          timeout: timeout)
+        } catch let error as LocalRuntimeError {
+            switch error {
+            case .timedOut:
+                return LocalShellPathResult(ok: false, path: nil, segments: [], reason: "timeout")
+            case .cancelled:
+                return LocalShellPathResult(ok: false, path: nil, segments: [], reason: "cancelled")
+            default:
+                return LocalShellPathResult(ok: false, path: nil, segments: [], reason: "spawn_error")
+            }
+        } catch {
+            return LocalShellPathResult(ok: false, path: nil, segments: [], reason: "spawn_error")
+        }
+        let combined = result.stdout + "\n" + result.stderr
+        let cleaned = Self.ansi.stringByReplacingMatches(in: combined,
+                                                         range: NSRange(combined.startIndex..., in: combined),
+                                                         withTemplate: "")
+        guard let first = cleaned.range(of: Self.marker),
+              let second = cleaned.range(of: Self.marker, range: first.upperBound..<cleaned.endIndex) else {
+            return LocalShellPathResult(ok: false, path: nil, segments: [], reason: "empty_path")
+        }
+        let raw = cleaned[first.upperBound..<second.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        var seen = Set<String>()
+        let segments = raw.split(separator: ":", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !segments.isEmpty else {
+            return LocalShellPathResult(ok: false, path: nil, segments: [], reason: "empty_path")
+        }
+        return LocalShellPathResult(ok: true, path: segments.joined(separator: ":"),
+                                    segments: segments, reason: "none")
+    }
+}
+
+#if canImport(Darwin)
+// MARK: - Darwin command runner / hasher
+
+/// Runs one owned child process with a hard timeout. Timeout/cancel signals
+/// only that child (and its direct process), never a guessed PID or unrelated
+/// process. stdout/stderr are bounded for diagnostics.
+public final class DarwinLocalCommandRunner: LocalRuntimeCommandRunning, @unchecked Sendable {
+    public init() {}
+
+    public func run(executable: URL, arguments: [String], environment: [String: String],
+                    timeout: TimeInterval) async throws -> LocalRuntimeCommandResult {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
+        let outPipe = Pipe(), errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+
+        let state = CommandRunState(outPipe: outPipe, errPipe: errPipe)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard state.install(continuation) else { return }
+                state.spawn(process, command: executable.lastPathComponent, timeout: timeout)
+            }
+        } onCancel: {
+            state.cancel(command: executable.lastPathComponent)
+        }
+    }
+}
+
+/// One owned child lifecycle. All reads, final drain, source cancellation and
+/// handle close happen on one serial queue; cancellation, spawn and terminal
+/// completion share the state lock. No readability callback can race the final
+/// drain and no wait depends on EOF from a descendant-held FD.
+private final class CommandRunState: @unchecked Sendable {
+    private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "argo.local-command.io")
+    private var continuation: CheckedContinuation<LocalRuntimeCommandResult, Error>?
+    private var pending: Result<LocalRuntimeCommandResult, Error>?
+    private var process: Process?
+    private var timer: DispatchWorkItem?
+    private var finished = false
+    private var out = Data(), err = Data()
+    private let outPipe: Pipe
+    private let errPipe: Pipe
+    private var sources: [DispatchSourceRead] = []
+    private var handles: [FileHandle] = []
+
+    init(outPipe: Pipe, errPipe: Pipe) {
+        self.outPipe = outPipe
+        self.errPipe = errPipe
+    }
+
+    /// Returns false when cancellation already supplied a result.
+    func install(_ continuation: CheckedContinuation<LocalRuntimeCommandResult, Error>) -> Bool {
+        lock.lock()
+        if let pending {
+            self.pending = nil
+            lock.unlock()
+            resume(continuation, pending)
+            return false
+        }
+        self.continuation = continuation
+        lock.unlock()
+        return true
+    }
+
+    func spawn(_ process: Process, command: String, timeout: TimeInterval) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        self.process = process
+        let outHandle = outPipe.fileHandleForReading
+        let errHandle = errPipe.fileHandleForReading
+        handles = [outHandle, errHandle]
+        guard setNonBlocking(outHandle), setNonBlocking(errHandle) else {
+            lock.unlock()
+            finish(.failure(LocalRuntimeError.commandFailed(
+                command: command, status: -1, stderr: "无法设置本地命令非阻塞管道")))
+            return
+        }
+        let outSource = DispatchSource.makeReadSource(fileDescriptor: outHandle.fileDescriptor,
+                                                      queue: ioQueue)
+        let errSource = DispatchSource.makeReadSource(fileDescriptor: errHandle.fileDescriptor,
+                                                      queue: ioQueue)
+        sources = [outSource, errSource]
+        outSource.setEventHandler { [self] in self.readAvailable(outHandle, isOut: true) }
+        errSource.setEventHandler { [self] in self.readAvailable(errHandle, isOut: false) }
+        outSource.resume(); errSource.resume()
+        process.terminationHandler = { [self] exited in
+            ioQueue.async { self.processExited(status: exited.terminationStatus) }
+        }
+        do {
+            try process.run()
+        } catch {
+            lock.unlock()
+            finish(.failure(LocalRuntimeError.commandFailed(
+                command: command, status: -1, stderr: error.localizedDescription)))
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in self?.timedOut(command) }
+        timer = work
+        lock.unlock()
+        DispatchQueue.global().asyncAfter(deadline: .now() + max(0.1, timeout), execute: work)
+    }
+
+    private func setNonBlocking(_ handle: FileHandle) -> Bool {
+        let fd = handle.fileDescriptor
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else { return false }
+        return true
+    }
+
+    private var isFinished: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return finished
+    }
+
+    /// Runs only on ioQueue. Reads only currently available bytes (never waits
+    /// for EOF), checks the terminal transition after every chunk, and caps one
+    /// dispatch to the existing 1 MiB diagnostic budget. A descendant
+    /// continuously writing an inherited FD cannot monopolize the serial queue.
+    private func readAvailable(_ handle: FileHandle, isOut: Bool) {
+        let limit = 1 << 20
+        var total = 0
+        var buffer = [UInt8](repeating: 0, count: 1 << 16)
+        while total < limit {
+            if isFinished { return }
+            let count = read(handle.fileDescriptor, &buffer, buffer.count)
+            guard count > 0 else { break }
+            let data = Data(buffer[0..<count])
+            if isOut { appendOut(data) } else { appendErr(data) }
+            total += count
+        }
+    }
+
+    private func processExited(status: Int32) {
+        lock.lock()
+        let done = finished
+        lock.unlock()
+        guard !done else { return }
+        for source in sources {
+            source.setEventHandler {}
+            source.cancel()
+        }
+        sources.removeAll()
+        if handles.count >= 2 {
+            readAvailable(handles[0], isOut: true)
+            readAvailable(handles[1], isOut: false)
+        }
+        finish(.success(LocalRuntimeCommandResult(
+            exitCode: status, stdout: outString, stderr: errString)))
+    }
+
+    private func appendOut(_ data: Data) {
+        lock.lock()
+        if out.count < 1 << 20 { out.append(data.prefix(1 << 20 - out.count)) }
+        lock.unlock()
+    }
+    private func appendErr(_ data: Data) {
+        lock.lock()
+        if err.count < 1 << 20 { err.append(data.prefix(1 << 20 - err.count)) }
+        lock.unlock()
+    }
+    private var outString: String {
+        lock.lock(); defer { lock.unlock() }
+        return String(decoding: out, as: UTF8.self)
+    }
+    private var errString: String {
+        lock.lock(); defer { lock.unlock() }
+        return String(decoding: err, as: UTF8.self)
+    }
+
+    private func timedOut(_ command: String) {
+        finish(.failure(LocalRuntimeError.timedOut(command)), terminate: true)
+    }
+
+    func cancel(command: String) {
+        finish(.failure(LocalRuntimeError.cancelled(command)), terminate: true)
+    }
+
+    func finish(_ result: Result<LocalRuntimeCommandResult, Error>, terminate: Bool = false) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        finished = true
+        let continuation = self.continuation
+        self.continuation = nil
+        timer?.cancel(); timer = nil
+        let process = self.process
+        self.process = nil
+        if continuation == nil { pending = result }
+        lock.unlock()
+
+        process?.terminationHandler = nil
+        if terminate, process?.isRunning == true {
+            process?.terminate()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
+                if process?.isRunning == true { kill(process!.processIdentifier, SIGKILL) }
+            }
+        }
+        ioQueue.async { [self] in
+            for source in sources {
+                source.setEventHandler {}
+                source.cancel()
+            }
+            sources.removeAll()
+            for handle in handles { try? handle.close() }
+            handles.removeAll()
+            if let continuation { resume(continuation, result) }
+        }
+    }
+
+    private func resume(_ continuation: CheckedContinuation<LocalRuntimeCommandResult, Error>,
+                        _ result: Result<LocalRuntimeCommandResult, Error>) {
+        switch result {
+        case .success(let value): continuation.resume(returning: value)
+        case .failure(let error): continuation.resume(throwing: error)
+        }
+    }
+}
+
+public struct DarwinLocalFileHasher: LocalRuntimeFileHashing {
+    public init() {}
+    public func sha256(_ file: URL) async throws -> String {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while true {
+            let data = try handle.read(upToCount: 1 << 20) ?? Data()
+            if data.isEmpty { break }
+            hash.update(data: data)
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+#endif
+
+/// Viewer-side local runtime health cycle. The backend supervisor owns daemon
+/// restarts; this state only decides when the viewer stops probing and asks the
+/// user to retry. Failures are consecutive; any successful verified probe
+/// resets the count, and a manual reconnect starts a fresh generation.
+public struct LocalRuntimeWatchState: Equatable, Sendable {
+    public enum Event: Equatable, Sendable {
+        case live
+        case failure(count: Int)
+        case exhausted
+    }
+
+    public let maxFailures: Int
+    public private(set) var failures = 0
+    public private(set) var exhausted = false
+    public private(set) var generation = 0
+
+    public init(maxFailures: Int = 3) {
+        self.maxFailures = max(1, maxFailures)
+    }
+
+    @discardableResult
+    public mutating func begin() -> Int {
+        generation += 1
+        failures = 0
+        exhausted = false
+        return generation
+    }
+
+    @discardableResult
+    public mutating func manualRetry() -> Int {
+        begin()
+    }
+
+    public mutating func stop() {
+        generation += 1
+    }
+
+    public mutating func success(generation: Int) -> Event? {
+        guard generation == self.generation, !exhausted else { return nil }
+        failures = 0
+        return .live
+    }
+
+    public mutating func failure(generation: Int) -> Event? {
+        guard generation == self.generation, !exhausted else { return nil }
+        failures += 1
+        if failures >= maxFailures {
+            exhausted = true
+            return .exhausted
+        }
+        return .failure(count: failures)
+    }
+
+    public func isCurrent(_ generation: Int) -> Bool { generation == self.generation }
+}

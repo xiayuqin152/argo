@@ -1,0 +1,32 @@
+{
+  "version": 3,
+  "projects": [
+    {
+      "id": "60e4801dfe796dc2",
+      "name": "样例项目",
+      "path": "/tmp/tmp.FlVM5aGLCO/out/fixture/repo-a",
+      "roots": [
+        {
+          "path": "/tmp/tmp.FlVM5aGLCO/out/fixture/repo-a",
+          "name": "repo-a",
+          "repo": "",
+          "kind": "folder"
+        }
+      ]
+    }
+  ],
+  "workspaces": [
+    {
+      "id": "e4650f25092f338a",
+      "projectId": "60e4801dfe796dc2",
+      "name": "默认",
+      "updated": "2026-11-05T14:29:07.187118296Z"
+    },
+    {
+      "id": "8e87f3cb844cf98d",
+      "projectId": "60e4801dfe796dc2",
+      "name": "第二个工作区",
+      "updated": "2026-11-05T14:29:07.195257775Z"
+    }
+  ]
+}

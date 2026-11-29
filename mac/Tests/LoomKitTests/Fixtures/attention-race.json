@@ -1,0 +1,16 @@
+{
+  "comment": "FT56-03: /api/attention while a two-member race runs (before) and once it settled (after). internal/server TestAttentionRaceSettlesOnceWithItsWorkspace checks the live JSON has these race fields and values (workspace id mapped to ws-1); AgentNotificationsTests decodes both and requires exactly one notice, on `after`, targeting the comparison.",
+  "before": {
+    "waiting": [], "errors": 0, "agents": [], "unreadable": [], "working": 0,
+    "races": [
+      { "id": "race-1", "ws": "ws-1", "workspace": "test", "settled": false }
+    ]
+  },
+  "after": {
+    "waiting": [], "errors": 0, "agents": [], "unreadable": [], "working": 0,
+    "races": [
+      { "id": "race-1", "ws": "ws-1", "workspace": "test", "settled": true,
+        "title": "同题对比 race-1：2 个都做完了，1 个检查通过", "body": "可以对比了；检查：失败 1" }
+    ]
+  }
+}

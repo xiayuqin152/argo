@@ -1,0 +1,48 @@
+name: tailcat
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'tools/tailcat-helper/**'
+      - 'internal/tailtransport/**'
+      - 'internal/gateway/**'
+      - 'cmd/loomd/**'
+      - 'scripts/*tailcat*'
+      - 'scripts/build-argo.sh'
+      - '.github/workflows/tailcat.yml'
+permissions:
+  contents: read
+jobs:
+  private-relay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+          cache-dependency-path: |
+            go.sum
+            tools/tailcat-helper/go.sum
+      - name: Populate pinned module cache
+        run: |
+          go mod download
+          (cd tools/tailcat-helper && go mod download)
+      - name: Test private Tailcat relay and gateway
+        run: |
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          mkdir -p "$work/home" "$work/config" "$work/state" "$work/data" "$work/cache" "$work/tmp" "$work/fakebin"
+          for cli in claude codex mywrap1 mywrap2; do
+            printf '#!/bin/sh\nexit 1\n' > "$work/fakebin/$cli"
+            chmod 700 "$work/fakebin/$cli"
+          done
+          export GOMODCACHE="$(go env GOMODCACHE)" GOTOOLCHAIN=local GOPROXY=off GOCACHE="$work/gocache"
+          export HOME="$work/home" XDG_CONFIG_HOME="$work/config" XDG_STATE_HOME="$work/state" XDG_DATA_HOME="$work/data" XDG_CACHE_HOME="$work/cache" TMPDIR="$work/tmp"
+          for key in ${!LOOM_@} CLAUDE_CONFIG_DIR CODEX_HOME; do unset "$key"; done
+          export PATH="$work/fakebin:$PATH"
+          scripts/test-tailcat.sh
+          go test ./scripts
+          go test ./internal/tailtransport
+          go vet ./scripts ./internal/tailtransport

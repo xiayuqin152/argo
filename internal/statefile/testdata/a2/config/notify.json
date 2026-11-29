@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "publicUrl": "https://dev.example.com",
+  "targets": [
+    {
+      "id": "nt_442438090755a26b7f",
+      "name": "飞书群",
+      "kind": "lark",
+      "url": "https://open.feishu.cn/open-apis/bot/v2/hook/x",
+      "secret": "s3cret",
+      "events": [
+        "agent.question",
+        "task.done"
+      ],
+      "includeBody": false,
+      "onlyWhenAway": true,
+      "enabled": true
+    },
+    {
+      "id": "nt_bc322bde7c618ef356",
+      "name": "本机",
+      "kind": "json",
+      "url": "http://127.0.0.1:9/hook",
+      "events": [
+        "agent.question",
+        "task.done"
+      ],
+      "includeBody": false,
+      "onlyWhenAway": true,
+      "enabled": true
+    }
+  ]
+}

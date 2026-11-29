@@ -1,0 +1,347 @@
+// Pure model for the Workspace → Agent rows in the left sidebar. One row per
+// opened terminal: loomd's managed agent summaries win, and a plain terminal
+// whose foreground process is a recognised agent CLI (terminal.unmanaged) is
+// shown as an unmanaged Agent. Terminals with an ordinary shell are never
+// invented as Agents. Deduplication is by terminal id, so an Agent's metadata
+// and its terminal never produce two rows.
+import { handedText } from './fork-model.js';
+import { uiStatus, attention, isUnread, isNeedsYou, stateLabel } from './agentstate.js';
+import { isStuck, busySeconds, stuckAt } from './usage.js';
+import { nameTags, contextName } from './name-tags.js';
+import { spanText } from './agent-insight-model.js';
+import { targetKey } from './manual-agents.js';
+import { nativeMembers, memberSnapshotKey } from './agent-members-model.js';
+
+const ZERO = (t) => !t || Number.isNaN(Date.parse(t)) || Date.parse(t) < Date.UTC(2000, 0, 1);
+const TITLE_TYPES = new Set(['功能', '设计', '修复', '优化', '发布', '探索', '文档', '研究', '评审']);
+
+// Display parts for the documented automatic title form:
+//   类型 | 主题
+// The exact text stays in the row's aria-label/title; these spans exist only
+// so a narrow row can keep the type visible while giving the topic the rest of
+// the width (and drop the separator instead of the fields). Manual titles that
+// do not match the form remain one topic span, unchanged. A legacy MMDD date
+// is never shown: loomd strips it before the title reaches the browser.
+export function titleParts(title) {
+  const s = typeof title === 'string' ? title : '';
+  const fields = s.split(' | ');
+  if (fields.length === 2 && TITLE_TYPES.has(fields[0]) && fields[1].trim()) {
+    return { type: fields[0], topic: fields[1] };
+  }
+  return { type: '', topic: s };
+}
+
+// One display title for a terminal that is not a managed Agent. A user rename
+// (`pinned`) wins, then the proven native session title, then the terminal
+// title. The tab and the sidebar both use this, so one Agent never shows two
+// names. A manual CLI with no evidence stays explicit instead of invented.
+// A legacy MMDD date on an automatic terminal title is dropped on display; a
+// pinned manual name keeps exactly what the user typed.
+function withoutAutoTitleDate(s) {
+  const f = String(s || '').split(' | ');
+  return f.length === 3 && (/^\d{4}$/.test(f[0]) || f[0] === '未命名') && TITLE_TYPES.has(f[1]) && f[2].trim()
+    ? `${f[1]} | ${f.slice(2).join(' | ')}`
+    : s;
+}
+
+export function unmanagedTitle(t) {
+  if (!t) return '未命名会话';
+  if (t.pinned && t.title) return t.title;
+  return t.unmanaged?.title || withoutAutoTitleDate(t.title) || '未命名会话';
+}
+
+// Managed children are authoritative statuses from snap.Agents. Counting a
+// child as busy only while its status is active and it has not ended avoids
+// fake spinners for idle/queued or stale/ended children. `pending` is queued,
+// not processing, so it does not spin.
+const runningChild = (m) => !m?.task && m?.status === 'active' && ZERO(m.ended);
+const childActive = (a) => nativeMembers(a).some(runningChild);
+const childWaiting = (a) => nativeMembers(a).some((m) => m?.status === 'waiting' && ZERO(m.ended));
+
+// One display status for an owning Agent. A live child keeps the spinner on
+// that row even when the root turn has already completed, but an explicit
+// waiting-user state always wins and stops the spinner; error stays explicit.
+export function agentDisplayStatus(a) {
+  const own = uiStatus(a);
+  if (own === 'waiting' || childWaiting(a)) return 'waiting';
+  if (own === 'error') return 'error';
+  if (own === 'working' || childActive(a)) return 'working';
+  return own;
+}
+
+// FT70-04: how long each running child has run, longest first, from its
+// started (no request of its own).
+function childRuns(a, now) {
+  return nativeMembers(a).filter(runningChild).map((m) => {
+    const t = Date.parse(m.started || '');
+    return { name: m.name || m.id, ms: t > 0 ? Math.max(0, now - t) : null };
+  }).sort((x, y) => (y.ms ?? -1) - (x.ms ?? -1));
+}
+// childRunLines: the tooltip's 「名字 · 已 12 分钟」 lines.
+export const childRunLines = (a, now = Date.now()) => childRuns(a, now).map((c) => (c.ms === null ? c.name : `${c.name} · 已 ${spanText(c.ms)}`));
+
+export function agentDisplayText(a, now = Date.now()) {
+  const own = uiStatus(a);
+  if (own === 'waiting') return stateLabel(a);
+  if (childWaiting(a)) return '子 Agent 等你回答';
+  if (own === 'error' || own === 'working') return stateLabel(a);
+  const runs = childRuns(a, now);
+  if (runs.length) return `${runs.length} 个子 Agent 运行中${runs[0].ms === null ? '' : ` · 最久 ${spanText(runs[0].ms)}`}`;
+  return stateLabel(a);
+}
+
+// OR-023: the short word at the end of a sidebar Agent row. Only the states
+// that may need the user say why (「等你回答」「额度用尽」「上游出错」); running,
+// done and idle rows stay a dot and a title. How long a row has been in its
+// state is the time column (rowAge), not a word.
+const MIN = 60e3, HOUR = 3600e3, DAY = 86400e3;
+// 「12 分」「1 小时 5 分」: minutes, never seconds, so a row changes at most
+// once a minute (ST-09: a redraw replaces the hovered row).
+function minutesText(ms) {
+  const m = Math.floor(ms / MIN);
+  if (m < 60) return `${m} 分`;
+  const h = Math.floor(m / 60), r = m % 60;
+  return r ? `${h} 小时 ${r} 分` : `${h} 小时`;
+}
+const stuckSince = (a, now) => {
+  const t = a?.stuck?.suspected ? Date.parse(a.stuck.since) : NaN;
+  if (Number.isFinite(t)) return t;
+  return now - busySeconds(a?.busy, now) * 1000;
+};
+// A managed row's stuck state is on its Agent summary; a hand-started CLI's
+// (a loop only) on its terminal's unmanaged block, kept as stuckAgent.
+const stuckAgent = (row) => (row?.managed ? row.agent : row?.stuckAgent);
+const stuckNow = (row, now) => {
+  const a = stuckAgent(row);
+  return !!a && row.status === 'working' && uiStatus(a) === 'working' && isStuck(a, now);
+};
+
+// The one short word at the end of a managed Agent row, with its tone:
+//   waiting / error → its state text (OR-023);
+//   working and suspected stuck → 「疑似卡住 N 分」 (EX1-01, the drawer's rule).
+// Nothing else, so ordinary rows stay a dot, a title and the time column.
+export function rowWord(row, now = Date.now()) {
+  if (!row) return null;
+  if (row.status === 'waiting' || row.status === 'error') return row.stateText ? { text: row.stateText, tone: row.status } : null;
+  return stuckNow(row, now) ? { text: `疑似卡住 ${minutesText(Math.max(0, now - stuckSince(stuckAgent(row), now)))}`, tone: 'stuck' } : null;
+}
+
+// Orca's formatShortTimeAgo: 「now」 under a minute, then 「5m」「3h」「2d」.
+export function shortAgo(ms) {
+  if (!(ms >= MIN)) return 'now';
+  if (ms < HOUR) return `${Math.floor(ms / MIN)}m`;
+  if (ms < DAY) return `${Math.floor(ms / HOUR)}h`;
+  return `${Math.floor(ms / DAY)}d`;
+}
+// The time column of a row: how long ago its state began (managed) or its
+// terminal last signalled (hand-started); '' when the row has no time.
+export const rowAge = (row, now = Date.now()) => (ZERO(row?.at) ? '' : shortAgo(now - Date.parse(row.at)));
+// The model column: only a running row names the model its last call used.
+export const rowModel = (row) => (row?.status === 'working' ? row.model || '' : '');
+
+// The summary half of 「标题 - 摘要」 is drawn one step dimmer (Orca): the row's
+// text stays one string, only the span that carries it changes.
+export function topicParts(topic) {
+  const s = typeof topic === 'string' ? topic : '';
+  const i = s.indexOf(' - ');
+  return i > 0 ? { lead: s.slice(0, i), tail: s.slice(i) } : { lead: s, tail: '' };
+}
+
+// When the next row text changes by time alone: a row's next 「5m」→「6m」
+// (every minute under an hour, hourly under a day, then daily) and a suspected
+// stuck row's next minute. null if none, so the page keeps its one attention
+// timer and never redraws by the second.
+export function nextRowTick(rows, now = Date.now()) {
+  let next = null;
+  const take = (t) => { if (t > now && (next === null || t < next)) next = t; };
+  for (const row of rows || []) {
+    if (!ZERO(row?.at)) {
+      const at = Date.parse(row.at), age = Math.max(0, now - at);
+      const unit = age < HOUR ? MIN : age < DAY ? HOUR : DAY;
+      take(at + unit * (Math.floor(age / unit) + 1));
+    }
+    const a = row?.managed ? row.agent : null;
+    if (a && row.status === 'working' && uiStatus(a) === 'working') {
+      // The open call turns 「疑似卡住」 at its own threshold (wait_aware: a declared wait + 1 min).
+      if (a.busy && !a.busy.untimed && !isStuck(a, now)) take(now + (stuckAt(a.busy) - busySeconds(a.busy, now)) * 1000);
+      if (isStuck(a, now)) { const s = stuckSince(a, now); take(s + MIN * (Math.floor((now - s) / MIN) + 1)); }
+    }
+  }
+  return next;
+}
+
+// ST-10: what Enter in the sidebar filter opens. A workspace whose own name
+// matched wins; otherwise the first matching Agent; otherwise the first row.
+// rows: [{kind: 'project'|'ws'|'agent'|…, nameHit}] in display order.
+export function enterTarget(rows) {
+  const list = rows || [];
+  let i = list.findIndex((r) => r.kind === 'ws' && r.nameHit);
+  if (i < 0) i = list.findIndex((r) => r.kind === 'agent');
+  if (i < 0) i = list.findIndex((r) => r.kind === 'ws');
+  return i < 0 ? (list.length ? 0 : -1) : i;
+}
+
+export const agentBusy = (a) => agentDisplayStatus(a) === 'working';
+// isNeedsYou covers an unread lead question, including done-asking. Keep the
+// sidebar's existing promotion for an unread owner with an unfinished waiting child.
+export const agentWaiting = (a) => isNeedsYou(a) || (agentDisplayStatus(a) === 'waiting' && a.unread !== false);
+
+// One display row. `agent` is a managed summary (GET /api/agents) or, for a
+// not-yet-summarised managed terminal, the terminal's embedded agent state.
+// Both carry the run manifest's creation time.
+function managedRow(a, terminalId, now = Date.now()) {
+  // The row's time (tooltip, waiting order): when the state began, else when
+  // the run was created. Never `updated`: it moves on every summary refresh,
+  // and a tooltip that changes each refresh replaces the hovered row (ST-09).
+  const at = !ZERO(a.stateStartedAt) ? a.stateStartedAt : (!ZERO(a.created) ? a.created : '');
+  const status = agentDisplayStatus(a);
+  return {
+    key: 'run:' + (a.run || terminalId), run: a.run || '',
+    terminalId, managed: true, agent: a, scheduled: a.scheduled || null,
+    profile: a.profile || '', engine: a.engine || '',
+    titleSource: a.title || a.profile || a.engine || 'Agent',
+    context: a.context || '', at, createdAt: a.created || '',
+    model: a.usage?.model || '',
+    // FT34-04: handed to a fork; a question or an error still says so.
+    status, stateText: a.handedTo && status !== 'waiting' && status !== 'error' ? handedText(a.handedTo) : agentDisplayText(a, now),
+    handed: !!a.handedTo,
+    // A waiting child is as actionable as a waiting lead; a busy child keeps
+    // a completed lead above ordinary idle rows.
+    attention: Math.max(attention(a), status === 'waiting' && a.unread !== false ? 5 : status === 'working' ? 1 : 0),
+    unread: isUnread(a),
+  };
+}
+
+function unmanagedRow(t) {
+  const u = t.unmanaged || {};
+  const status = u.state || 'unknown';
+  return {
+    key: 'term:' + t.id, run: '',
+    terminalId: t.id, managed: false, agent: null, scheduled: t.scheduled || null,
+    terminalContinue: u.continue || null,
+    profile: u.name || u.engine || '', engine: u.engine || '',
+    // The same title the tab shows: a user-assigned title first, then the
+    // manual worker's proven native session title, then the terminal title.
+    titleSource: unmanagedTitle(t),
+    // `at` is the terminal's last state signal, else when it was started.
+    context: t.context || '', at: ZERO(u.stateAt) ? t.created || '' : u.stateAt, createdAt: t.created || '',
+    model: u.usage?.model || '',
+    // v1.21: generic terminal signals give a basic state; without one it is
+    // explicitly unknown, never "working".
+    status, stateText: u.stateText || '未托管，状态未知',
+    // cli_more 缺口 3: the bound transcript's open question (read-only).
+    ask: u.ask || null,
+    stuckAgent: u.stuck ? { state: status, stuck: u.stuck } : null,
+    attention: status === 'waiting' && u.unread !== false ? 5 : status === 'working' ? 1 : 0, unread: u.unread === true,
+  };
+}
+
+// managed: agent summaries for one workspace (GET /api/agents).
+// terminals: GET /api/terminals for every workspace (may be empty while loading).
+export function agentRows(wsId, managed = [], terminals = [], now = Date.now()) {
+  const byTerminal = new Map();
+  // Creation time is the stable order key. State timestamps, read markers and
+  // the terminal list's arrival all move while the user clicks through rows,
+  // so none of them may reorder it (OR-006). Every managed summary carries the
+  // run manifest's created time; a row must not fall back to `updated`, which
+  // changes on a state refresh or when opening the Agent marks it seen.
+  for (const a of managed) {
+    if (!a || !a.terminal) continue;
+    byTerminal.set(a.terminal, managedRow(a, a.terminal, now));
+  }
+  for (const t of terminals) {
+    if (!t || t.ws !== wsId || !t.alive) continue;
+    if (t.agent?.run) {
+      // The summary socket may still be connecting; show the terminal's own
+      // managed metadata rather than hiding an opened Agent.
+      if (!byTerminal.has(t.id)) byTerminal.set(t.id, managedRow({ ...t.agent, terminal: t.id, context: t.context }, t.id, now));
+      continue;
+    }
+    if (t.unmanaged?.engine && !byTerminal.has(t.id)) byTerminal.set(t.id, unmanagedRow(t));
+  }
+  // Rows stay in the order the user created them (U172): oldest first, a new
+  // Agent at the end. No state pins a row to the top; the row's own state mark
+  // and ⌃⌘J / ⌃⌥Space (D81) point at the ones that need the user.
+  const time = (r) => Date.parse(r.createdAt) || 0;
+  return [...byTerminal.values()].sort((a, b) =>
+    (time(a) - time(b))
+    || a.titleSource.localeCompare(b.titleSource, 'zh-CN'));
+}
+
+// Sidebar cache input only: keep the real card (including every historical
+// execution) on the row and its handlers. Top-level state remains live; the
+// immutable members payload is represented by its small publication identity.
+export const sidebarGroupItem = (item) => !item.agent ? item : {
+  ...item, agent: { ...item.agent, members: memberSnapshotKey(item.agent.members) },
+};
+
+// The title a row shows (sidebar and tab). cli maps a profile/engine name to
+// its display label; the page passes util.js cliLabel.
+export function rowTitle(item, cli = (s) => s) {
+  return item.managed ? (item.agent?.title || cli(item.profile) || 'Agent') : (item.titleSource || cli(item.profile));
+}
+
+// FT67-02: terminal id → the suffix that tells same-titled Agents of one
+// workspace apart (name-tags.js). clock renders a start time as HH:MM.
+export function agentNameTags(wsId, rows, { cli = (s) => s, clock = () => '' } = {}) {
+  return nameTags(rows.map((r) => ({
+    key: r.terminalId, group: wsId, title: rowTitle(r, cli), place: contextName(r.context),
+    cli: cli(r.profile || r.engine) || '', time: ZERO(r.createdAt) ? '' : clock(r.createdAt),
+  })));
+}
+
+// FT137-02: the same suffixes keyed by run, for the places that name an
+// Agent by its run (multi-send menu and results, the answer title, the team
+// view); taggedName is how a title and its suffix read together. A
+// hand-started CLI has no run: it is keyed by manual-agents targetKey.
+export function tagsByRun(rows, tags) {
+  const out = new Map();
+  for (const r of rows) { const t = tags.get(r.terminalId); if (t) out.set(targetKey({ run: r.run, terminal: r.terminalId }), t); }
+  return out;
+}
+export const taggedName = (title, tag) => (tag ? `${title} · ${tag}` : title);
+
+// Search a row by the Agent title, its engine/profile name and (for legacy
+// unmanaged rows) the terminal title. Callers also match the workspace/project.
+export function matchesAgent(row, needle) {
+  const q = (needle || '').trim().toLocaleLowerCase();
+  if (!q) return true;
+  return [row.titleSource, row.profile, row.engine, row.nameTag].some((s) => s && String(s).toLocaleLowerCase().includes(q));
+}
+
+// What an Agent row's handlers capture beyond what the row shows (ST-09):
+// opening it needs the workspace, terminal and context, the plan chip and
+// the menu find the live card by run. Everything else on the summary
+// (`updated`, usage, members…) either shows in the row's DOM, which
+// patchChildren compares anyway, or nowhere; a change there must not
+// replace the row under the pointer (U147).
+export const agentRowSig = (wsId, item) => [wsId, item.terminalId, item.context, item.run];
+
+// The order the rows had while the pointer is over the sidebar (ST-02). A row
+// that changes state (turns 「等你回答」) would otherwise jump to the top and
+// push the row the user is aiming at down by one. Known rows keep their held
+// place, new rows go to the end of their workspace, gone rows drop out; the
+// new order applies once the pointer leaves or rests.
+// `held` lists terminal ids, the identity the drawn rows carry.
+export function heldOrder(items, held) {
+  if (!held) return items;
+  const at = new Map(held.map((k, i) => [k, i]));
+  const kept = items.filter((it) => at.has(it.terminalId)).sort((a, b) => at.get(a.terminalId) - at.get(b.terminalId));
+  return [...kept, ...items.filter((it) => !at.has(it.terminalId))];
+}
+
+// ST-20: a collapsed current workspace opens once when an Agent was just
+// started in it, so the new row is visible; rows that merely appear (a page
+// load, a slow summary) or were started a while ago never override the
+// user's collapse. `seen` is the terminal ids drawn last time (undefined on
+// the first look at this workspace).
+export const FRESH_ROW_MS = 2 * 60e3;
+export function justStarted(seen, items, now = Date.now()) {
+  if (!seen) return false;
+  return (items || []).some((it) => !seen.has(it.terminalId) && now - Date.parse(it.createdAt || '') < FRESH_ROW_MS);
+}
+
+// N7: a press that may select its row at once: the primary button of a mouse
+// or pen without a modifier (a modified click, a right/middle press and a
+// touch, which may become a scroll, are left to their own handlers).
+export const selectsOnPress = (e) => e.button === 0 && e.pointerType !== 'touch' && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey;

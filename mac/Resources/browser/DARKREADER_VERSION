@@ -1,0 +1,4 @@
+Dark Reader 4.9.134 (MIT)
+dynamic theme: npm darkreader@4.9.134, darkreader.js
+native-dark detector: github.com/darkreader/darkreader tag v4.9.134, src/inject/detector.ts
+detector bundle: esbuild 0.25.11

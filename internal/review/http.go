@@ -1,0 +1,942 @@
+package review
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"maps"
+	"net/http"
+	"os"
+	"slices"
+	"time"
+
+	"loom/internal/apierr"
+	"loom/internal/workspace"
+)
+
+// Register adds /api/review/* (docs: see the package README in the
+// integrator notes). The mux sits behind loomd's auth guard.
+func (s *Service) Register(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/review/files", s.httpFiles)
+	mux.HandleFunc("GET /api/review/grep", s.httpGrep)
+	mux.HandleFunc("GET /api/review/default-base", s.httpDefaultBase)
+	mux.HandleFunc("GET /api/review/agent-repos", s.httpAgentRepos)
+	mux.HandleFunc("GET /api/review/agent-loose", s.httpLoose)
+	mux.HandleFunc("POST /api/review/agent-loose/delete", s.httpLooseDelete)
+	mux.HandleFunc("GET /api/review/events", s.httpEvents)
+	mux.HandleFunc("GET /api/review/viewed", s.httpViewed)
+	mux.HandleFunc("POST /api/review/viewed", s.httpSetViewed)
+
+	mux.HandleFunc("GET /api/review/notes", s.httpNotes)
+	mux.HandleFunc("POST /api/review/notes", s.httpCreateNote)
+	mux.HandleFunc("POST /api/review/notes/send", s.httpSend)
+	mux.HandleFunc("POST /api/review/notes/send/confirm", s.httpConfirmSend)
+	mux.HandleFunc("GET /api/review/sent", s.httpSent)
+	mux.HandleFunc("GET /api/review/notes/{id}", s.httpNote)
+	mux.HandleFunc("PUT /api/review/notes/{id}", s.httpUpdateNote)
+	mux.HandleFunc("DELETE /api/review/notes/{id}", s.httpDeleteNote)
+	mux.HandleFunc("POST /api/review/notes/{id}/reply", s.httpReply)
+	mux.HandleFunc("POST /api/review/notes/{id}/send", s.httpSendOne)
+
+	mux.HandleFunc("POST /api/review/mr/open", s.httpMROpen)
+	mux.HandleFunc("GET /api/review/mr/get", s.mrRead("get"))
+	mux.HandleFunc("GET /api/review/mr/files", s.mrRead("files"))
+	mux.HandleFunc("GET /api/review/mr/comments", s.mrRead("comments"))
+	mux.HandleFunc("GET /api/review/mr/file-review", s.mrRead("file-review"))
+	mux.HandleFunc("POST /api/review/mr/file-review", s.httpMRFileReview)
+	mux.HandleFunc("POST /api/review/mr/submit", s.httpMRSubmit)
+	mux.HandleFunc("POST /api/review/mr/reply", s.httpMRReply)
+	mux.HandleFunc("POST /api/review/mr/resolve", s.httpMRResolve)
+}
+
+// withIdentity adds the server-verified account scope to an MR read object so
+// the extension can discard a previous account's display. extcli answers are
+// JSON objects; an unexpected shape is returned unchanged rather than guessed.
+func withIdentity(raw json.RawMessage, identity string) json.RawMessage {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil || obj == nil {
+		return raw
+	}
+	b, err := json.Marshal(identity)
+	if err != nil {
+		return raw
+	}
+	obj["identity"] = b
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("review: write response: %v", err)
+	}
+}
+
+// fail maps an error to its status with a Chinese message.
+func fail(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	extra := map[string]any{}
+	switch {
+	case errors.Is(err, workspace.ErrForbidden):
+		status, err = http.StatusForbidden, apierr.Wrap(err, "forbidden", "拒绝访问：路径不在工作区内")
+	case errors.Is(err, workspace.ErrNotFound), errors.Is(err, ErrNoNote):
+		status = http.StatusNotFound
+	case errors.Is(err, os.ErrNotExist):
+		status = http.StatusNotFound
+	case errors.Is(err, errInvalid), errors.Is(err, workspace.ErrInvalid):
+		status = http.StatusBadRequest
+	case errors.Is(err, errMRMoved), errors.Is(err, errMRConflict), errors.Is(err, ErrIdentityChanged), errors.Is(err, errNotListed):
+		status = http.StatusConflict
+		if errors.Is(err, ErrIdentityChanged) {
+			extra["identity"] = "1"
+		}
+	case errors.Is(err, ErrNoMR):
+		status = http.StatusNotFound
+	case errors.Is(err, ErrBackendUnavailable):
+		status = http.StatusServiceUnavailable
+	case errors.Is(err, ErrBackendFailed):
+		status = http.StatusBadGateway
+	}
+	if status == http.StatusInternalServerError {
+		log.Printf("review: %v", err)
+	}
+	apierr.WriteBody(w, status, apierr.BodyOf(err), extra)
+}
+
+func decode(r *http.Request, limit int64, v any) error {
+	b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		return invalid("读取请求失败")
+	}
+	if int64(len(b)) > limit {
+		return invalid("请求体过大")
+	}
+	if err := json.Unmarshal(b, v); err != nil {
+		return invalid("JSON 格式错误：%v", err)
+	}
+	return nil
+}
+
+func (s *Service) ws(id string) (workspace.Workspace, error) {
+	if id == "" {
+		return workspace.Workspace{}, invalid("缺少 ws 参数")
+	}
+	return s.WS.Get(id)
+}
+
+// wsRepo reads ws= and repo= and checks the repository.
+func (s *Service) wsRepo(r *http.Request) (workspace.Workspace, string, error) {
+	q := r.URL.Query()
+	ws, err := s.ws(q.Get("ws"))
+	if err != nil {
+		return ws, "", err
+	}
+	top, err := repoIn(ws, q.Get("repo"))
+	return ws, top, err
+}
+
+func specOf(r *http.Request) Spec {
+	q := r.URL.Query()
+	return Spec{Kind: q.Get("kind"), Base: q.Get("base"), Head: q.Get("head"), Mode: q.Get("mode"), Committed: q.Get("committed") == "1" || q.Get("committed") == "true", Run: q.Get("run")}
+}
+
+type filesResponse struct {
+	Compare   Compare  `json:"compare"`
+	Files     []File   `json:"files"`
+	Totals    Totals   `json:"totals"`
+	Unchanged []string `json:"unchanged,omitempty"`
+}
+
+func (s *Service) httpFiles(w http.ResponseWriter, r *http.Request) {
+	_, top, err := s.wsRepo(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	c, err := s.resolve(r.Context(), top, specOf(r))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	files, totals, err := Files(r.Context(), c)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	resp := filesResponse{Compare: c, Files: files, Totals: totals}
+	if q := r.URL.Query().Get("unchanged"); q == "1" || q == "true" {
+		if resp.Unchanged, err = Unchanged(r.Context(), c, files); err != nil {
+			fail(w, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// httpDefaultBase is the base a branch comparison of repo uses when none is
+// given, with its source (FT71-01): the compare dialog's placeholder.
+func (s *Service) httpDefaultBase(w http.ResponseWriter, r *http.Request) {
+	_, top, err := s.wsRepo(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	b, err := DefaultBaseOf(r.Context(), top)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, b)
+}
+
+func (s *Service) httpGrep(w http.ResponseWriter, r *http.Request) {
+	_, top, err := s.wsRepo(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	res, err := Grep(r.Context(), top, r.URL.Query().Get("ref"), r.URL.Query().Get("q"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// httpEvents streams Events as server-sent events (ws= filters).
+func (s *Service) httpEvents(w http.ResponseWriter, r *http.Request) {
+	ws := r.URL.Query().Get("ws")
+	if ws != "" {
+		if _, err := s.WS.Get(ws); err != nil {
+			fail(w, err)
+			return
+		}
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		fail(w, errors.New("不支持事件流"))
+		return
+	}
+	ch, cancel := s.hub.subscribe(ws)
+	defer cancel()
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprint(w, ": ok\n\n")
+	flusher.Flush()
+	ping := time.NewTicker(25 * time.Second)
+	defer ping.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ping.C:
+			fmt.Fprint(w, ": ping\n\n")
+		case ev := <-ch:
+			b, _ := json.Marshal(ev)
+			fmt.Fprintf(w, "data: %s\n\n", b)
+		}
+		flusher.Flush()
+	}
+}
+
+func (s *Service) httpViewed(w http.ResponseWriter, r *http.Request) {
+	ws, top, err := s.wsRepo(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	ref := r.URL.Query().Get("ref")
+	if ref != "" {
+		if err := checkRef(ref); err != nil {
+			fail(w, err)
+			return
+		}
+	}
+	list, err := s.viewedNow(r.Context(), ws, top, ref)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"paths": list})
+}
+
+func (s *Service) httpSetViewed(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		WS     string `json:"ws"`
+		Repo   string `json:"repo"`
+		Ref    string `json:"ref"`
+		Path   string `json:"path"`
+		Viewed bool   `json:"viewed"`
+	}
+	if err := decode(r, 64<<10, &req); err != nil {
+		fail(w, err)
+		return
+	}
+	ws, err := s.ws(req.WS)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	top, err := repoIn(ws, req.Repo)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if err := checkRelPath(req.Path); err != nil {
+		fail(w, err)
+		return
+	}
+	blob := ""
+	if req.Viewed {
+		if blob, err = blobOf(r.Context(), ws, top, req.Ref, req.Path); err != nil {
+			fail(w, err)
+			return
+		}
+	}
+	if err := s.Notes.SetViewed(top, req.Path, blob); err != nil {
+		fail(w, err)
+		return
+	}
+	if req.Viewed && req.Ref == "" {
+		// RV-01: the review point's snapshot also stores the viewed content
+		// in the object store, which a later point puts back for a file
+		// changed since. The mark is stored; a failed snapshot keeps the
+		// previous point.
+		if err := s.markReviewed(r.Context(), top, SinceViewed); err != nil {
+			log.Printf("review: review point of %s: %v", top, err)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"path": req.Path, "viewed": req.Viewed, "blob": blob})
+}
+
+func (s *Service) httpNotes(w http.ResponseWriter, r *http.Request) {
+	ws, top, err := s.wsRepo(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	path := r.URL.Query().Get("path")
+	if path != "" {
+		if err := checkRelPath(path); err != nil {
+			fail(w, err)
+			return
+		}
+	}
+	open := r.URL.Query().Get("open") == "1" || r.URL.Query().Get("open") == "true"
+	list, err := s.listNotes(r.Context(), ws, top, path, open)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if onto := r.URL.Query().Get("onto"); onto != "" {
+		mapped, err := notesOnto(r.Context(), ws, top, onto, list)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, mapped)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Service) httpCreateNote(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		WS   string `json:"ws"`
+		Repo string `json:"repo"`
+		NewNote
+	}
+	if err := decode(r, 256<<10, &req); err != nil {
+		fail(w, err)
+		return
+	}
+	ws, err := s.ws(req.WS)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	top, err := repoIn(ws, req.Repo)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if req.MR != "" {
+		_, ref, err := s.parseMR(req.MR)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		req.MR = ref.URL
+	}
+	n, err := s.createNote(r.Context(), ws, top, req.NewNote, AuthorUser, "")
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, n)
+}
+
+// noteFor loads {id} and checks it against ws= (query or body).
+func (s *Service) noteFor(r *http.Request, wsID string) (workspace.Workspace, Note, error) {
+	ws, err := s.ws(wsID)
+	if err != nil {
+		return ws, Note{}, err
+	}
+	n, err := s.Notes.Get(r.PathValue("id"))
+	if err != nil {
+		return ws, n, err
+	}
+	return ws, n, noteInWS(ws, n)
+}
+
+func (s *Service) httpNote(w http.ResponseWriter, r *http.Request) {
+	_, n, err := s.noteFor(r, r.URL.Query().Get("ws"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, n)
+}
+
+func (s *Service) httpUpdateNote(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		WS string `json:"ws"`
+		Patch
+	}
+	if err := decode(r, 256<<10, &req); err != nil {
+		fail(w, err)
+		return
+	}
+	ws, n, err := s.noteFor(r, req.WS)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if l := req.Patch.Reanchor; l != nil {
+		// RV-08: the user picked the lines of the current code this thread
+		// is about; the anchor is taken from the file as it is now.
+		lines, err := fileLines(r.Context(), ws, n.Repo, n.Ref, n.Path)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		a, err := anchorOf(lines, l.StartLine, l.EndLine)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		if n, err = s.Notes.Reanchor(n.ID, l.StartLine, l.EndLine, a); err != nil {
+			fail(w, err)
+			return
+		}
+	}
+	n, err = s.Notes.Update(n.ID, req.Patch)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	s.notify(ws.ID, n.Repo, n.ID, "updated")
+	writeJSON(w, http.StatusOK, n)
+}
+
+func (s *Service) httpDeleteNote(w http.ResponseWriter, r *http.Request) {
+	ws, n, err := s.noteFor(r, r.URL.Query().Get("ws"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if err := s.Notes.Delete(n.ID); err != nil {
+		fail(w, err)
+		return
+	}
+	s.notify(ws.ID, n.Repo, n.ID, "deleted")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Service) httpReply(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		WS   string `json:"ws"`
+		Body string `json:"body"`
+	}
+	if err := decode(r, 256<<10, &req); err != nil {
+		fail(w, err)
+		return
+	}
+	ws, n, err := s.noteFor(r, req.WS)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	n, err = s.Notes.Reply(n.ID, AuthorUser, "", req.Body)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	s.notify(ws.ID, n.Repo, n.ID, "replied")
+	writeJSON(w, http.StatusOK, n)
+}
+
+func (s *Service) httpSend(w http.ResponseWriter, r *http.Request) {
+	var req SendRequest
+	if err := decode(r, 64<<10, &req); err != nil {
+		fail(w, err)
+		return
+	}
+	s.doSend(w, r, req)
+}
+
+func (s *Service) httpSendOne(w http.ResponseWriter, r *http.Request) {
+	var req SendRequest
+	if err := decode(r, 64<<10, &req); err != nil {
+		fail(w, err)
+		return
+	}
+	req.IDs = []string{r.PathValue("id")}
+	s.doSend(w, r, req)
+}
+
+func (s *Service) doSend(w http.ResponseWriter, r *http.Request, req SendRequest) {
+	ws, err := s.ws(req.WS)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	res, err := s.send(r.Context(), ws, req)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Service) httpConfirmSend(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		WS        string `json:"ws"`
+		RequestID string `json:"requestId"`
+	}
+	if err := decode(r, 4<<10, &req); err != nil {
+		fail(w, err)
+		return
+	}
+	ws, err := s.ws(req.WS)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if err := s.confirmSend(ws, req.RequestID); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"confirmed": true})
+}
+
+// MR routes.
+
+func (s *Service) httpMROpen(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		WS    string `json:"ws"`
+		MR    string `json:"mr"`
+		Repo  string `json:"repo"`
+		Fetch bool   `json:"fetch"`
+	}
+	if err := decode(r, 16<<10, &req); err != nil {
+		fail(w, err)
+		return
+	}
+	ws, err := s.ws(req.WS)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	_, ref, err := s.parseMR(req.MR)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	out, err := s.openMR(r.Context(), ws, ref, req.Repo, req.Fetch)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Service) mrRead(what string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		b, ref, err := s.parseMR(r.URL.Query().Get("mr"))
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		refresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
+		res, err := readMR(r.Context(), b, ref, MRReadKind(what), refresh)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, withIdentity(res.Raw, res.Identity))
+	}
+}
+
+func (s *Service) httpMRFileReview(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		MR     string   `json:"mr"`
+		Files  []string `json:"files"`
+		Viewed bool     `json:"viewed"`
+	}
+	if err := decode(r, 256<<10, &req); err != nil {
+		fail(w, err)
+		return
+	}
+	b, ref, err := s.parseMR(req.MR)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	raw, err := b.SetFileReview(r.Context(), ref, req.Files, req.Viewed)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, raw)
+}
+
+// mrPost is the body of the MR write routes. An inline comment only comes
+// from checked notes (submit); there is no path that publishes a body at
+// given line numbers (RP-1).
+type mrPost struct {
+	WS       string   `json:"ws"`
+	MR       string   `json:"mr"`
+	Head     string   `json:"head"` // MR head the user reviewed; must still be current
+	Notes    []string `json:"notes"`
+	Body     string   `json:"body"` // submit: review text; reply: the reply
+	Thread   string   `json:"thread"`
+	Resolved bool     `json:"resolved"`
+}
+
+func (s *Service) mrBody(w http.ResponseWriter, r *http.Request) (mrPost, MRBackend, MRRef, bool) {
+	var req mrPost
+	b, err := s.mr()
+	if err != nil {
+		fail(w, err)
+		return req, nil, MRRef{}, false
+	}
+	if err := decode(r, 256<<10, &req); err != nil {
+		fail(w, err)
+		return req, nil, MRRef{}, false
+	}
+	ref, err := b.ParseMR(req.MR)
+	if err != nil {
+		fail(w, err)
+		return req, nil, ref, false
+	}
+	return req, b, ref, true
+}
+
+// errMRConflict is an MR state that refuses the write (409).
+var errMRConflict = errors.New("MR 状态冲突")
+
+func conflict(format string, args ...any) error {
+	return fmt.Errorf("%w：%s", errMRConflict, fmt.Sprintf(format, args...))
+}
+
+// mrNote is a stored note in the caller's workspace.
+func (s *Service) mrNote(wsID, id string) (Note, error) {
+	ws, err := s.ws(wsID)
+	if err != nil {
+		return Note{}, err
+	}
+	n, err := s.Notes.Get(id)
+	if err != nil {
+		return n, err
+	}
+	return n, noteInWS(ws, n)
+}
+
+// httpMRSubmit publishes the chosen notes in one review: 「提交评审」 and
+// a single 「发布到 MR」 (the page lists them and asks first). Publish makes
+// every draft of the account on the MR public, so:
+//   - one submit per MR at a time; another one meanwhile gets 409 (BG1-01);
+//   - before any write, the MR head and each note's version are checked
+//     and no draft outside this review may be on the MR (RV-14, RP-3);
+//   - every draft is pinned to the checked head and merge base (RP-2);
+//   - after the drafts, the head and the draft set are checked again;
+//   - a failure removes this review's drafts, so a retry sends each
+//     comment once. When the outcome can not be read back the note keeps
+//     its draft id and the next submit settles it from what the MR shows.
+//
+// Once started it runs to the end even if the caller gives up (the bridge's
+// timeout): a cut-short review would leave its drafts behind (BG1-06).
+func (s *Service) httpMRSubmit(w http.ResponseWriter, r *http.Request) {
+	req, b, ref, ok := s.mrBody(w, r)
+	if !ok {
+		return
+	}
+	if len(req.Notes) == 0 || len(req.Notes) > 100 {
+		fail(w, invalid("需要 1 到 100 条评论"))
+		return
+	}
+	if !s.lockMR(ref.URL) {
+		fail(w, conflict("这个 MR 正在提交评审，请等它结束后刷新"))
+		return
+	}
+	defer s.unlockMR(ref.URL)
+	res, err := s.submit(context.WithoutCancel(r.Context()), b, ref, req)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// submitResult names the notes published now and those an earlier review
+// had already published.
+type submitResult struct {
+	Published []string `json:"published"`
+	Already   []string `json:"already"`
+}
+
+func (s *Service) lockMR(url string) bool {
+	s.submitMu.Lock()
+	defer s.submitMu.Unlock()
+	if s.submitting == nil {
+		s.submitting = map[string]bool{}
+	}
+	if s.submitting[url] {
+		return false
+	}
+	s.submitting[url] = true
+	return true
+}
+
+func (s *Service) unlockMR(url string) {
+	s.submitMu.Lock()
+	delete(s.submitting, url)
+	s.submitMu.Unlock()
+}
+
+// posted reports whether the MR shows n as a published comment: same text
+// at the same lines.
+func posted(b MRBackend, l MRListing, n Note) bool {
+	body := b.SentBody(n.Messages[0].Body)
+	for _, c := range l.Posted {
+		if c.Body == body && c.Path == n.Path && c.Side == n.Side && c.StartLine == n.StartLine && c.EndLine == n.EndLine {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) submit(ctx context.Context, b MRBackend, ref MRRef, req mrPost) (submitResult, error) {
+	res := submitResult{Published: []string{}, Already: []string{}}
+	seen := map[string]bool{}
+	var notes []Note
+	for _, id := range req.Notes {
+		if seen[id] {
+			return res, invalid("评论 %s 在列表里重复", id)
+		}
+		seen[id] = true
+		n, err := s.mrNote(req.WS, id)
+		if err != nil {
+			return res, err
+		}
+		notes = append(notes, n)
+	}
+	info, err := s.checkMRHead(ctx, ref, req.Head)
+	if err != nil {
+		return res, err
+	}
+	list, err := b.List(ctx, ref)
+	if err != nil {
+		return res, err
+	}
+	onMR := map[string]bool{}
+	for _, d := range list.Drafts {
+		onMR[d.ID] = true
+	}
+	// Settle drafts an earlier review left with an unknown outcome (BG1-07):
+	// still on the MR: removed and drafted again below; shown as a posted
+	// comment: it was published; neither: it is gone, so it is sent again.
+	var batch []Note
+	for _, n := range notes {
+		if n.MR != nil && n.MR.DraftID != "" {
+			id := n.MR.DraftID
+			switch {
+			case onMR[id]:
+				if err := b.DeleteDraft(ctx, ref, id); err != nil {
+					return res, err
+				}
+				delete(onMR, id)
+			case posted(b, list, n):
+				s.Notes.SetMR(n.ID, func(m *MRLink) { m.Published, m.Draft, m.DraftID = true, false, "" })
+				res.Already = append(res.Already, n.ID)
+				continue
+			}
+			s.Notes.SetMR(n.ID, func(m *MRLink) { m.Draft, m.DraftID = false, "" })
+			n.MR.Draft, n.MR.DraftID = false, ""
+		}
+		batch = append(batch, n)
+	}
+	if len(onMR) > 0 {
+		return res, conflict("MR 上有 %d 条不在这次列表里的草稿（例如在 Codebase 网页上写的），提交会把它们一起公开；请先在 Codebase 上发布或删除它们", len(onMR))
+	}
+	// Every note is checked before the first write: one note off the MR's
+	// versions, outdated or already published refuses the whole review.
+	pos := make([]Position, len(batch))
+	for i, n := range batch {
+		if n.MR != nil && n.MR.Published {
+			return res, invalid("评论 %s 已发布到 MR，不能重复发布", noteWhere(n))
+		}
+		if n.Outdated {
+			return res, invalid("评论 %s 已过时（代码已改动），不能发布到 MR", noteWhere(n))
+		}
+		if pos[i], err = checkNoteOnMR(ctx, n, ref, info); err != nil {
+			return res, err
+		}
+	}
+	if len(batch) == 0 {
+		return res, nil
+	}
+	drafted := map[string]string{} // note id → draft id
+	keep := func(note, draft string) {
+		drafted[note] = draft
+		s.Notes.SetMR(note, func(m *MRLink) { m.URL, m.Head, m.Draft, m.DraftID = ref.URL, info.HeadCommit, true, draft })
+	}
+	// rollback removes this review's drafts; a draft the host did not
+	// confirm removing keeps its id on the note for the next submit.
+	rollback := func() {
+		for note, id := range drafted {
+			if b.DeleteDraft(ctx, ref, id) == nil {
+				s.Notes.SetMR(note, func(m *MRLink) { m.Draft, m.DraftID = false, "" })
+			}
+		}
+	}
+	for i, n := range batch {
+		id, err := b.Draft(ctx, ref, n.Messages[0].Body, pos[i])
+		if err != nil {
+			// The draft may exist although the call failed: adopt it by its
+			// text so the rollback removes it too.
+			if l, lerr := b.List(ctx, ref); lerr == nil {
+				body := b.SentBody(n.Messages[0].Body)
+				for _, d := range l.Drafts {
+					if d.Body == body && !slices.Contains(slices.Collect(maps.Values(drafted)), d.ID) {
+						keep(n.ID, d.ID)
+						break
+					}
+				}
+			}
+			rollback()
+			return res, err
+		}
+		keep(n.ID, id)
+	}
+	if err := s.checkDrafts(ctx, b, ref, info.HeadCommit, drafted); err != nil {
+		rollback()
+		return res, err
+	}
+	if pubErr := b.Publish(ctx, ref, req.Body); pubErr != nil {
+		return res, s.afterPublishError(ctx, b, ref, batch, drafted, pubErr, &res)
+	}
+	for _, n := range batch {
+		s.Notes.SetMR(n.ID, func(m *MRLink) { m.Published, m.Draft, m.DraftID = true, false, "" })
+		res.Published = append(res.Published, n.ID)
+	}
+	return res, nil
+}
+
+// afterPublishError reads back what a failed publish did, note by note: a
+// draft still on the MR was not published and is removed; a comment the MR
+// shows was; anything else keeps its draft id for the next submit.
+func (s *Service) afterPublishError(ctx context.Context, b MRBackend, ref MRRef, batch []Note, drafted map[string]string, pubErr error, res *submitResult) error {
+	l, err := b.List(ctx, ref)
+	if err != nil {
+		return fmt.Errorf("%w（无法确认评论是否已发布；再次提交会先核对，不会重复发布）", pubErr)
+	}
+	still := map[string]bool{}
+	for _, d := range l.Drafts {
+		still[d.ID] = true
+	}
+	unknown := 0
+	for _, n := range batch {
+		id := drafted[n.ID]
+		switch {
+		case still[id]:
+			if b.DeleteDraft(ctx, ref, id) == nil {
+				s.Notes.SetMR(n.ID, func(m *MRLink) { m.Draft, m.DraftID = false, "" })
+			}
+		case posted(b, l, n):
+			s.Notes.SetMR(n.ID, func(m *MRLink) { m.Published, m.Draft, m.DraftID = true, false, "" })
+			res.Published = append(res.Published, n.ID)
+		default:
+			unknown++
+		}
+	}
+	if len(res.Published) == len(batch) {
+		return nil
+	}
+	if unknown > 0 {
+		return fmt.Errorf("%w（%d 条评论无法确认是否已发布；再次提交会先核对，不会重复发布）", pubErr, unknown)
+	}
+	return pubErr
+}
+
+// checkDrafts is the check between drafting and publishing: the MR head is
+// still the checked one and the account's drafts on the MR are exactly
+// this review's, so publish makes nothing else public.
+func (s *Service) checkDrafts(ctx context.Context, b MRBackend, ref MRRef, head string, drafted map[string]string) error {
+	if _, err := s.checkMRHead(ctx, ref, head); err != nil {
+		return err
+	}
+	l, err := b.List(ctx, ref)
+	if err != nil {
+		return err
+	}
+	ours := map[string]bool{}
+	for _, id := range drafted {
+		ours[id] = true
+	}
+	for _, d := range l.Drafts {
+		if !ours[d.ID] {
+			return conflict("提交过程中 MR 上出现了不在这次列表里的草稿，已撤回本次草稿，请刷新后再提交")
+		}
+	}
+	if len(l.Drafts) != len(ours) {
+		return conflict("MR 上找不到本次创建的全部草稿，已撤回本次草稿，请刷新后再提交")
+	}
+	return nil
+}
+
+func (s *Service) httpMRReply(w http.ResponseWriter, r *http.Request) {
+	req, b, ref, ok := s.mrBody(w, r)
+	if !ok {
+		return
+	}
+	raw, err := b.Reply(r.Context(), ref, req.Thread, req.Body)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, raw)
+}
+
+func (s *Service) httpMRResolve(w http.ResponseWriter, r *http.Request) {
+	req, b, ref, ok := s.mrBody(w, r)
+	if !ok {
+		return
+	}
+	raw, err := b.Resolve(r.Context(), ref, req.Thread, req.Resolved)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, raw)
+}

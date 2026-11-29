@@ -1,0 +1,10 @@
+/bin/
+/mac/build/
+/web/node_modules/
+/dist/
+/loomd
+/argo
+/ptyd
+/mac/.build/
+__pycache__/
+*.pyc

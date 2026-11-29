@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "global": [
+    {
+      "id": "ef600b1d40458e12",
+      "name": "构建",
+      "kind": "shell",
+      "command": "make build",
+      "appendEnter": true,
+      "cwd": {
+        "kind": "project"
+      },
+      "target": "current"
+    }
+  ],
+  "projects": {
+    "proj-1": [
+      {
+        "id": "8c33d010f79673ca",
+        "name": "审阅",
+        "kind": "agent",
+        "appendEnter": false,
+        "cli": "claude",
+        "prompt": "看一下改动",
+        "cwd": {
+          "kind": "path",
+          "path": "/work/repo-a"
+        },
+        "target": "new"
+      }
+    ]
+  }
+}

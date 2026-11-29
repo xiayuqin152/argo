@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Server Chromium · isolated prototype</title><link rel="stylesheet" href="viewer.css">
+<header><strong>Server Chromium · PNG 远程画面</strong><select id="tabs" aria-label="标签页"></select>
+<button id="refresh">刷新 tabs</button><button id="takeover">交还 Agent</button>
+<label>页面缩放 <select id="zoom"><option value="1">100%</option><option value="1.5">150%</option><option value="2">200%</option></select></label>
+<button id="pause">暂停画面</button><output id="status" aria-live="polite">连接中</output></header>
+<p>此处显示 server 浏览器的无损像素；网页 DOM 在 server。点击后输入，支持组合文本转发。隐藏本页会停止帧请求，浏览器继续运行。</p>
+<div id="stage"><canvas id="screen" aria-label="远程浏览器画面"></canvas><textarea id="ime" aria-label="远程网页键盘与中文输入"></textarea></div>
+<pre id="error" role="alert"></pre><script type="module" src="viewer.js"></script></html>

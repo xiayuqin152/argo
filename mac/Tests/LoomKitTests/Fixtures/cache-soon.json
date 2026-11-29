@@ -1,0 +1,19 @@
+{
+  "comment": "FT129-03: the 「缓存 N 分」 hint of the sidebar's waiting rows (web/js/usage.js cacheSoonText) and the shell's 「等你回答」 panel (LoomKit CacheSoon). Only a waiting Agent, only while 0 < left ≤ 5 min; whole minutes rounded up like the pane head (cacheChip). web/dev/test/cache-soon.test.mjs and CacheSoonTests run every case.",
+  "now": "2026-11-06T10:00:00Z",
+  "cases": [
+    { "name": "2 min left", "state": "waiting", "expiresAt": "2026-11-06T10:02:00Z", "want": "缓存 2 分" },
+    { "name": "rounded up", "state": "waiting", "expiresAt": "2026-11-06T10:01:00.001Z", "want": "缓存 2 分" },
+    { "name": "last second", "state": "waiting", "expiresAt": "2026-11-06T10:00:01Z", "want": "缓存 1 分" },
+    { "name": "exactly 5 min", "state": "waiting", "expiresAt": "2026-11-06T10:05:00Z", "want": "缓存 5 分" },
+    { "name": "just over 5 min", "state": "waiting", "expiresAt": "2026-11-06T10:05:00.001Z", "want": "" },
+    { "name": "an hour", "state": "waiting", "expiresAt": "2026-11-06T11:00:00Z", "want": "" },
+    { "name": "expired now", "state": "waiting", "expiresAt": "2026-11-06T10:00:00Z", "want": "" },
+    { "name": "expired before", "state": "waiting", "expiresAt": "2026-11-06T09:58:00Z", "want": "" },
+    { "name": "working", "state": "working", "expiresAt": "2026-11-06T10:02:00Z", "want": "" },
+    { "name": "done", "state": "done", "expiresAt": "2026-11-06T10:02:00Z", "want": "" },
+    { "name": "no expiry", "state": "waiting", "expiresAt": "", "want": "" },
+    { "name": "unparsable", "state": "waiting", "expiresAt": "soon", "want": "" },
+    { "name": "zero time", "state": "waiting", "expiresAt": "0001-01-01T00:00:00Z", "want": "" }
+  ]
+}

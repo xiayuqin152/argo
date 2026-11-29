@@ -1,0 +1,110 @@
+/* Right-panel mode tabs (files / Agent session history) and the history
+   panel. Everything uses the appearance tokens; the panel is a sibling of the
+   file explorer inside #files, so one width and one collapse rule serve both. */
+#files { container-type: inline-size; container-name: files; }
+.right-panel-tabs { display: flex; align-items: center; gap: 2px; flex: none; min-height: 32px; padding: 2px 6px; border-bottom: 1px solid var(--border); background: var(--surface-canvas); }
+.right-panel-tab { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 26px; padding: 0; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--muted-foreground); cursor: pointer; }
+.right-panel-tab:hover { background: var(--accent); color: var(--foreground); }
+.right-panel-tab[aria-selected="true"] { background: var(--secondary); color: var(--foreground); }
+.right-panel-tab svg { width: 15px; height: 15px; }
+.right-panel-tab:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+#files > .files-pane-body, #files > .agent-history-pane-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+#files > [hidden] { display: none; }
+
+.ahp { flex: 1; min-height: 0; display: flex; flex-direction: column; color: var(--foreground); font-size: var(--fs-md); }
+.ahp-head { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 4px 6px; flex: none; padding: 6px 8px 5px; border-bottom: 1px solid var(--border); }
+.ahp-head-copy { flex: 1 1 128px; min-width: 0; }
+.ahp-title { margin: 0; font-size: var(--fs-lg); font-weight: 600; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ahp-sub { display: flex; align-items: center; gap: 2px; min-width: 0; color: var(--muted-foreground); font-size: var(--fs-sm); line-height: 1.5; }
+.ahp-sub > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ahp-sub-dot { flex: none; }
+.ahp-manage { flex: none; padding: 0; border: 0; background: none; color: var(--link); font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; }
+.ahp-manage:hover { text-decoration-thickness: 2px; }
+.ahp-manage:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; border-radius: var(--radius-xs); }
+.ahp-head-acts { display: flex; align-items: center; gap: 2px; flex: none; }
+.ahp-host { max-width: 118px; height: 24px; padding: 0 2px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-field); color: var(--foreground); font: inherit; font-size: var(--fs-sm); }
+.ahp-icon { width: 24px; height: 24px; }
+.ahp-icon svg { width: 14px; height: 14px; }
+
+.ahp-scope { display: flex; flex: none; margin: 6px 8px 0; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
+.ahp-scope-btn { flex: 1; min-width: 0; height: 26px; padding: 0 4px; border: 0; background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--fs-sm); cursor: pointer; }
+.ahp-scope-btn + .ahp-scope-btn { border-left: 1px solid var(--border); }
+.ahp-scope-btn:hover:not(:disabled) { background: var(--accent); color: var(--foreground); }
+.ahp-scope-btn[aria-pressed="true"] { background: var(--secondary); color: var(--foreground); font-weight: 600; }
+.ahp-scope-btn:disabled { opacity: .55; cursor: default; }
+.ahp-scope-btn:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -2px; }
+
+.ahp-search-row { display: flex; gap: 4px; flex: none; padding: 6px 8px 2px; }
+.ahp-search { flex: 1; min-width: 0; }
+.ahp-body-btn { flex: none; height: 26px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--fs-sm); cursor: pointer; }
+.ahp-body-btn:hover { color: var(--foreground); background: var(--accent); }
+.ahp-body-btn[aria-pressed="true"] { background: var(--secondary); color: var(--foreground); border-color: var(--ring); }
+.ahp-body-btn:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
+
+.ahp-count-row { display: flex; align-items: center; gap: 6px; flex: none; padding: 5px 10px 6px; }
+.ahp-count { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); font-size: var(--fs-sm); }
+.ahp-sort { display: inline-flex; align-items: center; gap: 2px; flex: none; padding: 1px 3px; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--fs-sm); cursor: pointer; }
+.ahp-sort:hover { color: var(--foreground); background: var(--accent); }
+.ahp-sort svg { width: 12px; height: 12px; }
+.ahp-sort:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
+.ahp-banner { flex: none; margin: 0 8px 4px; padding: 4px 6px; border: 1px solid color-mix(in srgb, var(--status-bad) 45%, var(--border)); border-radius: var(--radius-sm); color: var(--status-bad); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+
+.ahp-body { flex: 1; min-height: 0; overflow: auto; padding-bottom: 8px; }
+.ahp-list { display: flex; flex-direction: column; }
+.ahp-group { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 5px; width: 100%; height: 28px; padding: 0 8px; border: 0; border-top: 1px solid var(--border); background: color-mix(in srgb, var(--secondary) 45%, var(--surface-canvas)); color: var(--foreground); font: inherit; font-size: var(--fs-sm); font-weight: 600; text-align: left; cursor: pointer; }
+.ahp-list > .ahp-group:first-child { border-top: 0; }
+.ahp-group:hover { background: var(--secondary); }
+.ahp-group:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -2px; }
+.ahp-group svg { flex: none; width: 12px; height: 12px; color: var(--muted-foreground); }
+.ahp-group-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ahp-group-count { flex: none; padding: 0 5px; border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--muted-foreground); font-size: var(--fs-xs); font-weight: 500; line-height: 15px; }
+
+.ahp-row { --ahp-row-bg: var(--surface-canvas); display: flex; flex-direction: column; gap: 2px; padding: 6px 8px 7px; border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent); background: var(--ahp-row-bg); cursor: pointer; }
+.ahp-row:hover, .ahp-row:focus-visible, .ahp-row:focus-within { --ahp-row-bg: var(--accent); }
+.ahp-row.selected { --ahp-row-bg: var(--secondary); }
+.ahp-row:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -2px; }
+.ahp-row-head { position: relative; display: flex; align-items: flex-start; gap: 4px; min-width: 0; }
+.ahp-row-title { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ahp-row-acts { position: absolute; top: -2px; right: -4px; display: flex; gap: 1px; flex: none; padding-left: 8px; background: var(--ahp-row-bg); opacity: 0; pointer-events: none; }
+.ahp-row:hover .ahp-row-acts, .ahp-row:focus-within .ahp-row-acts { opacity: 1; pointer-events: auto; }
+.ahp-row-act { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: var(--radius-xs); background: var(--ahp-row-bg); color: var(--muted-foreground); cursor: pointer; }
+.ahp-row-act:hover:not(:disabled) { background: var(--secondary); color: var(--foreground); }
+.ahp-row-act:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+.ahp-row-act:disabled { opacity: .4; cursor: default; }
+.ahp-row-act svg { width: 13px; height: 13px; }
+.ahp-row-preview { color: var(--muted-foreground); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ahp-row-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 4px; min-width: 0; color: var(--muted-foreground); font-size: var(--fs-xs); white-space: nowrap; }
+.ahp-row-cli { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.ahp-row-cli .logo, .ahp-row-cli svg { flex: none; width: 13px; height: 13px; }
+.ahp-row-cli-name { max-width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ahp-row-dot { flex: none; }
+.ahp-when { flex: none; font-variant-numeric: tabular-nums; }
+.ahp-ws { flex: 0 1 auto; margin-left: auto; min-width: 0; max-width: 60%; padding: 0 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 1px solid var(--border); border-radius: var(--radius-xs); font-size: var(--fs-xs); line-height: 15px; }
+
+.ahp-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 18px 12px; color: var(--muted-foreground); }
+.ahp-empty-title { color: var(--foreground); font-size: var(--fs-lg); font-weight: 600; overflow-wrap: anywhere; }
+.ahp-empty .hint { margin: 0; font-size: var(--fs-sm); line-height: 1.55; }
+.ahp-empty[role="alert"] .ahp-empty-title { color: var(--status-bad); }
+
+.ahp-foot { flex: none; padding: 6px 8px; border-top: 1px solid var(--border); }
+.ahp-foot .btn { width: 100%; }
+.ahp-foot .btn[hidden] { display: none; }
+
+.ahp-location { max-height: 240px; overflow: auto; font-size: var(--fs-sm); }
+.ahp-location .selected { color: var(--foreground); font-weight: 600; }
+.ahp-location-path { font-family: var(--font-mono); overflow-wrap: anywhere; }
+
+/* Touch and keyboard-only pointers have no hover: keep the row actions
+   visible (they are still buttons, not hover-only overlays). */
+@media (hover: none) {
+  .ahp-row-acts { opacity: 1; pointer-events: auto; }
+}
+
+/* The panel can be dragged down to 220 px; the header's second line and the
+   host picker are the first things to give way, never the search or the rows. */
+@container files (max-width: 252px) {
+  .ahp-head-copy { flex-basis: 100%; }
+  .ahp-head-acts { width: 100%; justify-content: flex-end; }
+  .ahp-host { max-width: 92px; }
+  .ahp-row-cli-name { max-width: 64px; }
+}

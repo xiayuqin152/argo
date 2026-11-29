@@ -1,0 +1,173 @@
+package providers
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"loom/internal/gitx"
+)
+
+// Merging a task branch into an integration worktree (UT-10): the LD merges
+// worker branches in its own checkout of the repository (for example
+// integrate/argo-next), not in the main checkout.
+
+// checkMergeInto verifies that into is a checkout of repo's repository on a
+// branch, clean, and not the workdir of an unfinished writer task. It
+// returns the checkout's top level and branch.
+func checkMergeInto(repo, into string) (string, string, error) {
+	abs, err := filepath.Abs(into)
+	if err != nil {
+		return "", "", err
+	}
+	top := gitx.Toplevel(abs)
+	if top == "" {
+		return "", "", raceInvalid("%s 不是 git 检出", into)
+	}
+	if real, err := filepath.EvalSymlinks(top); err == nil {
+		top = real
+	}
+	common := func(dir string) string {
+		out, err := gitTrim(dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		if err != nil {
+			return ""
+		}
+		if real, err := filepath.EvalSymlinks(out); err == nil {
+			return real
+		}
+		return out
+	}
+	if c := common(top); c == "" || c != common(repo) {
+		return "", "", raceInvalid("%s 不是仓库 %s 的检出", top, repo)
+	}
+	branch, err := gitTrim(top, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if err != nil || branch == "" {
+		return "", "", raceConflict("目标 %s 没有检出分支（detached HEAD），没有可以合并进去的分支", top)
+	}
+	if dirty, err := gitTrim(top, "status", "--porcelain", "--untracked-files=all"); err != nil {
+		return "", "", fmt.Errorf("读取目标 %s 的状态失败：%v", top, err)
+	} else if dirty != "" {
+		return "", "", raceConflict("目标 %s 有未提交改动，先提交或清理", top)
+	}
+	tasks, err := ListTasks()
+	if err != nil {
+		return "", "", err
+	}
+	for _, t := range tasks {
+		if t.Ended() || t.Autonomy == AutonomyReadonly || t.WriteRoot == "" || !pathsOverlap(t.WriteRoot, top) {
+			continue
+		}
+		return "", "", raceConflict("目标 %s 正被任务 %s（%s）写入，等它结束再合并", top, t.ID, t.Status)
+	}
+	return top, branch, nil
+}
+
+// mergeBranch merges the local branch --no-ff into the checkout at path. A
+// conflict is aborted, so the checkout is as it was, and named with its
+// files. The branch is passed as refs/heads/<branch>: git resolves a short
+// name to a same-named tag first (BG62-03).
+func mergeBranch(path, branch, msg, manual string) (string, error) {
+	_, err := gitx.Run(context.Background(), path, nil, "merge", "--no-ff", "-m", msg, "--end-of-options", "refs/heads/"+branch)
+	if err == nil {
+		return gitTrim(path, "rev-parse", "HEAD")
+	}
+	unmerged, _ := gitTrim(path, "diff", "--name-only", "--diff-filter=U")
+	note := ""
+	if _, e := gitTrim(path, "rev-parse", "-q", "--verify", "MERGE_HEAD"); e == nil {
+		if _, e := gitx.Run(context.Background(), path, nil, "merge", "--abort"); e != nil {
+			note = fmt.Sprintf("；git merge --abort 也失败了（%v），请在 %s 手动 git merge --abort", e, path)
+		} else {
+			note = "，已执行 git merge --abort，" + path + " 恢复原样"
+		}
+	}
+	if unmerged != "" {
+		return "", raceConflict("合并 %s 冲突%s。冲突文件：%s。什么都没有记录；手动合并：%s", branch, note, strings.Join(strings.Fields(unmerged), ", "), manual)
+	}
+	return "", fmt.Errorf("合并 %s 失败%s：%v。手动合并：%s", branch, note, err, manual)
+}
+
+// TaskMergeResult is what `loomd task merge` did.
+type TaskMergeResult struct {
+	Family string `json:"family"`
+	Branch string `json:"branch"`
+	Into   string `json:"into"`
+	Target string `json:"target"` // the branch checked out in Into
+	Commit string `json:"commit"`
+}
+
+// MergeTask merges the family of id into the integration checkout into and
+// records the family as merged (UT-09). The family's latest round must have
+// ended and its worktree must hold no uncommitted work.
+func MergeTask(id, into string) (TaskMergeResult, error) {
+	t, err := ReadTask(id)
+	if err != nil {
+		return TaskMergeResult{}, err
+	}
+	family := FamilyID(t)
+	tasks, err := ListTasks()
+	if err != nil {
+		return TaskMergeResult{}, err
+	}
+	rounds := TaskFamilies(tasks)[family]
+	last := rounds[len(rounds)-1]
+	if !last.Ended() {
+		return TaskMergeResult{}, raceConflict("任务 %s 的最新一轮 %s 还在 %s，结束后再合并", family, last.ID, last.Status)
+	}
+	var w *TaskWorktree
+	for _, r := range rounds {
+		if r.Worktree != nil {
+			w = r.Worktree
+		}
+	}
+	if w == nil {
+		return TaskMergeResult{}, raceInvalid("任务 %s 没有工作树，没有可合并的分支", family)
+	}
+	if w.RemovedAt == nil {
+		if dirty, err := gitTrim(w.Path, "status", "--porcelain", "--untracked-files=all"); err != nil {
+			return TaskMergeResult{}, fmt.Errorf("读取任务工作树状态失败：%v", err)
+		} else if dirty != "" {
+			return TaskMergeResult{}, raceConflict("任务工作树 %s 还有未提交改动，先在那里提交", w.Path)
+		}
+	}
+	unlock, err := LockWorktreeMutation(w.Repo)
+	if err != nil {
+		return TaskMergeResult{}, err
+	}
+	defer unlock()
+	top, target, err := checkMergeInto(w.Repo, into)
+	if err != nil {
+		return TaskMergeResult{}, err
+	}
+	if filepath.Clean(top) == filepath.Clean(w.Path) {
+		return TaskMergeResult{}, raceInvalid("目标就是任务自己的工作树")
+	}
+	if n, err := gitTrim(top, "rev-list", "--count", "HEAD..refs/heads/"+w.Branch); err != nil {
+		return TaskMergeResult{}, fmt.Errorf("读取分支 %s 失败：%v", w.Branch, err)
+	} else if n == "0" {
+		return TaskMergeResult{}, raceConflict("分支 %s 已经都在 %s 里，没有可合并的内容", w.Branch, target)
+	}
+	head, _ := gitTrim(top, "rev-parse", "--verify", "--quiet", "refs/heads/"+w.Branch)
+	manual := fmt.Sprintf("git -C %s merge --no-ff refs/heads/%s", top, w.Branch) // not a same-named tag (BG74-02)
+	commit, err := mergeBranch(top, w.Branch, fmt.Sprintf("Merge %s (task %s)", w.Branch, family), manual)
+	if err != nil {
+		return TaskMergeResult{}, err
+	}
+	out := TaskMergeResult{Family: family, Branch: w.Branch, Into: top, Target: target, Commit: commit}
+	err = withTaskLock(family, func() error {
+		r, err := ReadTaskReview(family)
+		if err != nil {
+			return err
+		}
+		if r == nil {
+			r = &TaskReview{}
+		}
+		r.State, r.Head, r.Merge, r.Into, r.At = ReviewMerged, head, commit, top, time.Now().UTC()
+		return writeTaskReview(family, *r)
+	})
+	if err != nil {
+		return out, fmt.Errorf("已把 %s 合并到 %s（%s），但写入审查记录失败：%w", w.Branch, top, commit, err)
+	}
+	return out, nil
+}

@@ -1,0 +1,28 @@
+{"type": "session_meta", "timestamp": "2026-11-10T06:04:01.372Z", "payload": {"id": "root-session", "cwd": "/repo"}}
+{"type": "turn_context", "timestamp": "2026-11-10T06:04:01.495Z", "payload": {"model": "test-model"}}
+{"type": "event_msg", "timestamp": "2026-11-10T06:04:14.497Z", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 24109, "cached_input_tokens": 0, "cache_write_input_tokens": 0, "output_tokens": 309, "reasoning_output_tokens": 0, "total_tokens": 24418}, "last_token_usage": {"input_tokens": 24109, "cached_input_tokens": 0, "cache_write_input_tokens": 0, "output_tokens": 309, "reasoning_output_tokens": 0, "total_tokens": 24418}, "model_context_window": 475000}}}
+{"type": "turn_context", "timestamp": "2026-11-10T06:21:17.058Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T06:51:55.129Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T06:57:56.773Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T07:23:12.706Z", "payload": {"model": "test-model"}}
+{"type": "event_msg", "timestamp": "2026-11-10T07:23:12.711Z", "payload": {"type": "item_completed", "item": {"type": "ContextCompaction", "id": "compaction-1"}}}
+{"type": "turn_context", "timestamp": "2026-11-10T07:44:54.934Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T09:13:22.192Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T09:42:36.047Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T11:18:37.030Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T11:22:51.499Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T11:29:08.387Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T11:44:06.422Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T11:49:12.817Z", "payload": {"model": "test-model"}}
+{"type": "event_msg", "timestamp": "2026-11-10T11:49:12.824Z", "payload": {"type": "item_completed", "item": {"type": "ContextCompaction", "id": "compaction-2"}}}
+{"type": "turn_context", "timestamp": "2026-11-10T12:29:53.165Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T12:32:57.737Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T12:40:30.224Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T12:53:05.367Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T13:00:29.070Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T13:03:19.097Z", "payload": {"model": "test-model"}}
+{"type": "event_msg", "timestamp": "2026-11-10T13:03:19.103Z", "payload": {"type": "item_completed", "item": {"type": "ContextCompaction", "id": "compaction-3"}}}
+{"type": "turn_context", "timestamp": "2026-11-10T13:09:13.976Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T14:13:30.313Z", "payload": {"model": "test-model"}}
+{"type": "turn_context", "timestamp": "2026-11-10T14:34:17.366Z", "payload": {"model": "test-model"}}
+{"type": "event_msg", "timestamp": "2026-11-10T14:34:39.778Z", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 108406665, "cached_input_tokens": 105400832, "cache_write_input_tokens": 0, "output_tokens": 221205, "reasoning_output_tokens": 112572, "total_tokens": 108627870}, "last_token_usage": {"input_tokens": 85606, "cached_input_tokens": 0, "cache_write_input_tokens": 0, "output_tokens": 604, "reasoning_output_tokens": 516, "total_tokens": 86210}, "model_context_window": 475000}}}

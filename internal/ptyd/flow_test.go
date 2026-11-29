@@ -1,0 +1,1318 @@
+package ptyd
+
+import (
+	"bytes"
+	"encoding/json"
+	"math/rand"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode/utf8"
+)
+
+// tap reads a stream in the background, keeping the events, the output
+// since the latest snapshot (its tail) and the mode-restore prefixes.
+type tap struct {
+	s   *Stream
+	ack bool
+
+	mu        sync.Mutex
+	events    []Event
+	tail      []byte // output after the latest snapshot, at most tapKeep
+	sinceSnap int64  // bytes after the latest snapshot
+	total     int64
+	maxFrame  int
+	frames    int
+	prefixes  [][]byte
+	expect    int // prefix bytes still expected
+	err       error
+	done      chan struct{}
+}
+
+const tapKeep = 2 << 20
+
+func newTap(s *Stream, ack bool) *tap {
+	tp := &tap{s: s, ack: ack, done: make(chan struct{})}
+	go tp.run()
+	return tp
+}
+
+func (tp *tap) run() {
+	defer close(tp.done)
+	for {
+		data, ev, err := tp.s.Next()
+		tp.mu.Lock()
+		if err != nil {
+			tp.err = err
+			tp.mu.Unlock()
+			return
+		}
+		if ev != nil {
+			tp.events = append(tp.events, *ev)
+			if ev.Type == "snapshot" {
+				tp.tail, tp.sinceSnap, tp.expect = nil, 0, ev.Prefix
+			}
+			tp.mu.Unlock()
+			continue
+		}
+		tp.frames++
+		tp.maxFrame = max(tp.maxFrame, len(data))
+		if tp.expect > 0 {
+			if len(data) != tp.expect {
+				tp.err = &RemoteError{Msg: "prefix frame of " + strconv.Itoa(len(data)) + " bytes, want " + strconv.Itoa(tp.expect)}
+				tp.mu.Unlock()
+				return
+			}
+			tp.prefixes = append(tp.prefixes, data)
+			tp.expect = 0
+		} else {
+			tp.total += int64(len(data))
+			tp.sinceSnap += int64(len(data))
+			tp.tail = append(tp.tail, data...)
+			if len(tp.tail) > tapKeep {
+				tp.tail = append([]byte(nil), tp.tail[len(tp.tail)-tapKeep/2:]...)
+			}
+		}
+		tp.mu.Unlock()
+		if tp.ack {
+			if err := tp.s.Ack(len(data)); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// wait polls until cond holds (under the tap's lock).
+func (tp *tap) wait(t *testing.T, what string, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(timeout); ; time.Sleep(10 * time.Millisecond) {
+		tp.mu.Lock()
+		ok, err := cond(), tp.err
+		tp.mu.Unlock()
+		if ok {
+			return
+		}
+		if err != nil {
+			t.Fatalf("%s: stream ended: %v", what, err)
+		}
+		if time.Now().After(deadline) {
+			tp.mu.Lock()
+			defer tp.mu.Unlock()
+			t.Fatalf("%s: timed out; events %+v, tail %q", what, tp.events, clip(tp.tail))
+		}
+	}
+}
+
+func (tp *tap) count(kind string) int {
+	n := 0
+	for _, ev := range tp.events {
+		if ev.Type == kind {
+			n++
+		}
+	}
+	return n
+}
+
+func (tp *tap) snapshot() Event {
+	for i := len(tp.events) - 1; i >= 0; i-- {
+		if tp.events[i].Type == "snapshot" {
+			return tp.events[i]
+		}
+	}
+	return Event{}
+}
+
+func clip(b []byte) string {
+	if len(b) > 300 {
+		return string(b[:150]) + "…" + string(b[len(b)-150:])
+	}
+	return string(b)
+}
+
+func rss(pid int) int {
+	b, _ := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, "VmRSS:"); ok {
+			kb, _ := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(v), " kB"))
+			return kb
+		}
+	}
+	return 0
+}
+
+// A 50 MB flood: a fast client gets every byte without a gap; a slow one
+// (with or without flow control) is not disconnected, gets a gap and
+// catches up with the tail; a new attach shows the end of the output.
+func TestFloodSlowClientsStayFastClientUnaffected(t *testing.T) {
+	t.Parallel()
+	c, daemon := startDaemon(t)
+	cwd := shortTemp(t)
+	const size = 50_000_000
+	info, err := c.Create(CreateSpec{CWD: cwd, Command: []string{"/bin/sh", "-c", "stty -echo; read go; head -c " + strconv.Itoa(size) + " /dev/zero | tr '\\0' x; echo; echo FLOOD-DONE; sleep 60"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attach := func(flow bool) *Stream {
+		s, _, err := c.AttachWith(info.ID, AttachOptions{Flow: flow})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	}
+	fast := newTap(attach(true), true)
+	slowFlow, slowRaw := attach(true), attach(false)
+	time.Sleep(200 * time.Millisecond) // let the shell turn echo off
+	start := time.Now()
+	if err := c.Input(info.ID, []byte("go\n")); err != nil {
+		t.Fatal(err)
+	}
+	done := func(tp *tap) func() bool {
+		return func() bool { return bytes.Contains(tp.tail, []byte("FLOOD-DONE")) }
+	}
+	fast.wait(t, "fast client", 60*time.Second, done(fast))
+	t.Logf("fast client: %d bytes in %v, %d frames, largest %d", fast.total, time.Since(start), fast.frames, fast.maxFrame)
+	if n := fast.count("gap"); n != 0 || fast.total < size {
+		t.Fatalf("fast client: %d gaps, %d bytes", n, fast.total)
+	}
+	if fast.maxFrame > frameMax {
+		t.Fatalf("frame of %d bytes", fast.maxFrame)
+	}
+	if kb := rss(daemon.Process.Pid); kb == 0 || kb > 120<<10 {
+		t.Fatalf("ptyd RSS %d kB after the flood", kb)
+	}
+	// The slow clients start reading only now.
+	for name, tp := range map[string]*tap{"slow flow client": newTap(slowFlow, true), "slow client without flow": newTap(slowRaw, false)} {
+		tp.wait(t, name, 20*time.Second, done(tp))
+		if tp.count("gap") == 0 || tp.total >= size {
+			t.Fatalf("%s: %d gaps, %d bytes", name, tp.count("gap"), tp.total)
+		}
+		if tp.err != nil {
+			t.Fatalf("%s disconnected: %v", name, tp.err)
+		}
+	}
+	// A reattach after the gap shows the screen: the tail from a safe point.
+	again := newTap(attach(true), true)
+	again.wait(t, "reattach", 10*time.Second, done(again))
+	again.mu.Lock()
+	defer again.mu.Unlock()
+	snap := again.snapshot()
+	if snap.Resume || snap.Offset <= size-ReplaySize || again.sinceSnap > ReplaySize {
+		t.Fatalf("reattach snapshot %+v, %d bytes", snap, again.sinceSnap)
+	}
+	if !bytes.HasPrefix(again.tail, []byte("xxxx")) || !bytes.HasSuffix(bytes.TrimRight(again.tail, "\r\n"), []byte("FLOOD-DONE")) {
+		t.Fatalf("reattach screen %q", clip(again.tail))
+	}
+}
+
+// While the only client does not acknowledge, the PTY is not read (the
+// program blocks), for at most flowStall; then reading resumes.
+func TestUnacknowledgedClientPausesThePTYAtMostFlowStall(t *testing.T) {
+	t.Parallel()
+	c, _ := startDaemon(t)
+	cwd := shortTemp(t)
+	marker := filepath.Join(cwd, "done")
+	info, err := c.Create(CreateSpec{CWD: cwd, Command: []string{"/bin/sh", "-c", "stty -echo; read go; head -c 4000000 /dev/zero | tr '\\0' y; touch done; sleep 60"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := c.AttachWith(info.ID, AttachOptions{Flow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	tp := newTap(s, false)
+	time.Sleep(200 * time.Millisecond)
+	start := time.Now()
+	c.Input(info.ID, []byte("go\n"))
+	time.Sleep(2 * time.Second)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("the program was not held back")
+	}
+	tp.mu.Lock()
+	got := tp.total
+	tp.mu.Unlock()
+	if got > flowHigh+frameMax {
+		t.Fatalf("%d bytes sent without acknowledgement", got)
+	}
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Since(start) > 15*time.Second {
+			t.Fatal("reading never resumed")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if d := time.Since(start); d < flowStall-time.Second {
+		t.Fatalf("resumed after %v", d)
+	}
+	// Acknowledging again: a gap and the tail, on the same connection.
+	tp.mu.Lock()
+	n := tp.total
+	tp.mu.Unlock()
+	s.Ack(int(n))
+	tp.ack = false
+	tp.wait(t, "gap after acknowledging", 5*time.Second, func() bool { return tp.count("gap") == 1 })
+}
+
+// Output written in many small pieces arrives merged.
+func TestSmallWritesAreMergedIntoFrames(t *testing.T) {
+	t.Parallel()
+	c, _ := startDaemon(t)
+	cwd := shortTemp(t)
+	info, err := c.Create(CreateSpec{CWD: cwd, Command: []string{"/bin/bash", "-c", "stty -echo; read go; for i in $(seq 1 400); do printf a; done; echo; echo MERGE-DONE; sleep 30"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := c.AttachWith(info.ID, AttachOptions{Flow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	tp := newTap(s, true)
+	time.Sleep(200 * time.Millisecond)
+	tp.mu.Lock()
+	before := tp.frames
+	tp.mu.Unlock()
+	c.Input(info.ID, []byte("go\n"))
+	tp.wait(t, "merged output", 10*time.Second, func() bool { return bytes.Contains(tp.tail, []byte("MERGE-DONE")) })
+	tp.mu.Lock()
+	frames := tp.frames - before
+	tp.mu.Unlock()
+	if frames > 100 {
+		t.Fatalf("400 writes arrived in %d frames", frames)
+	}
+	t.Logf("400 writes in %d frames", frames)
+}
+
+// A full-screen program (alternate screen, bracketed paste, application
+// cursor keys, SGR mouse, hidden cursor) and a reattach after its setup
+// sequences left the replay buffer: the snapshot reports the modes and the
+// prefix restores them; the replay starts on a character boundary.
+func TestModeSnapshotRestoresAFullScreenProgram(t *testing.T) {
+	t.Parallel()
+	c, _ := startDaemon(t)
+	cwd := shortTemp(t)
+	script := filepath.Join(cwd, "fullscreen.sh")
+	os.WriteFile(script, []byte(`stty -echo
+printf 'main-screen-line\n'
+read a
+printf '\033[?1049h\033[?2004h\033[?1h\033[?1000h\033[?1006h\033[?25l'
+L=$(printf '中文\033[31mred\033[0m😀 %0500d' 0)
+yes "$L" | head -n 3000
+printf 'VIM-SCREEN-READY\n'
+read b
+printf '\033[?1049l\033[?2004l\033[?1l\033[?1000l\033[?1006l\033[?25h'
+printf 'BACK-ON-MAIN\n'
+sleep 60
+`), 0600)
+	info, err := c.Create(CreateSpec{CWD: cwd, Command: []string{"/bin/sh", script}, Cols: 120, Rows: 40})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _, _ := c.Attach(info.ID)
+	readUntil(t, first, "main-screen-line")
+	first.Close()
+	c.Input(info.ID, []byte("\n"))
+
+	s, _, err := c.AttachWith(info.ID, AttachOptions{Flow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := newTap(s, true)
+	tp.wait(t, "alternate screen", 10*time.Second, func() bool { return bytes.Contains(tp.tail, []byte("VIM-SCREEN-READY")) })
+	s.Close()
+	<-tp.done
+
+	s, _, err = c.AttachWith(info.ID, AttachOptions{Flow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp = newTap(s, true)
+	tp.wait(t, "reattach in the alternate screen", 10*time.Second, func() bool { return bytes.Contains(tp.tail, []byte("VIM-SCREEN-READY")) })
+	tp.mu.Lock()
+	snap := tp.snapshot()
+	want := map[string]bool{"1049": true, "1047": false, "47": false, "1": true, "25": false, "1000": true, "1002": false, "1003": false, "1006": true, "2004": true}
+	for k, v := range want {
+		if snap.Modes[k] != v {
+			t.Fatalf("modes %v, want %v", snap.Modes, want)
+		}
+	}
+	if snap.Cols != 120 || snap.Rows != 40 || snap.Resume {
+		t.Fatalf("snapshot %+v", snap)
+	}
+	if len(tp.prefixes) != 1 || string(tp.prefixes[0]) != "\x1b[?1049h\x1b[?1h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h" {
+		t.Fatalf("prefix %q", tp.prefixes)
+	}
+	replay := tp.tail
+	if !utf8.Valid(replay) || bytes.Contains(replay, []byte("main-screen-line")) {
+		t.Fatalf("replay not on a boundary or too long: %q", clip(replay))
+	}
+	if v := newVT(); true {
+		v.Feed(tp.prefixes[0])
+		v.Feed(replay)
+		if !v.Safe() || v.modes.Map()["1049"] != true {
+			t.Fatalf("replay leaves the parser mid-sequence or on the wrong screen")
+		}
+	}
+	tp.mu.Unlock()
+	s.Close()
+	<-tp.done
+
+	// The program leaves the alternate screen. A snapshot is captured at
+	// attach time, while the exit sequence and BACK-ON-MAIN arrive as live
+	// bytes afterwards: the two must be read in order. First prove that a
+	// client applying the attach snapshot's prefix and then the live bytes
+	// recovers the default modes (the attach may legitimately start in the
+	// alternate screen), then attach again after observing BACK-ON-MAIN and
+	// require the new snapshot itself to be the post-leave state.
+	c.Input(info.ID, []byte("\n"))
+	s, _, err = c.AttachWith(info.ID, AttachOptions{Flow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp = newTap(s, true)
+	tp.wait(t, "back on the main screen", 10*time.Second, func() bool { return bytes.Contains(tp.tail, []byte("BACK-ON-MAIN")) })
+	tp.mu.Lock()
+	early := tp.snapshot()
+	prefixes := append([][]byte(nil), tp.prefixes...)
+	live := append([]byte(nil), tp.tail...)
+	tp.mu.Unlock()
+	client := newVT()
+	for _, p := range prefixes {
+		client.Feed(p)
+	}
+	client.Feed(live)
+	if !client.Safe() {
+		t.Fatalf("attach bytes leave the parser mid-sequence")
+	}
+	recovered := client.modes.Map()
+	for k, v := range recovered {
+		if v != (k == "25" || k == "7" || k == "12") { // the defaults: cursor, wrap, blink
+			t.Fatalf("client did not recover the default modes after leaving: %v (attach snapshot %v)", recovered, early.Modes)
+		}
+	}
+	// In the racing order the attach snapshot is still the alternate screen;
+	// the live bytes after it are what return the client to the main screen.
+	t.Logf("attach snapshot modes %v; client recovered %v from prefix+live bytes", early.Modes, recovered)
+	s.Close()
+	<-tp.done
+
+	s, _, err = c.AttachWith(info.ID, AttachOptions{Flow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	tp = newTap(s, true)
+	tp.wait(t, "reattached main screen", 10*time.Second, func() bool { return tp.count("snapshot") > 0 })
+	tp.mu.Lock()
+	defer tp.mu.Unlock()
+	snap = tp.snapshot()
+	for k, v := range snap.Modes {
+		if v != (k == "25" || k == "7" || k == "12") { // the defaults: cursor, wrap, blink
+			t.Fatalf("modes after leaving: %v", snap.Modes)
+		}
+	}
+}
+
+// A view that keeps its screen resumes after the offset it has.
+func TestAttachSinceResumesWithoutReplay(t *testing.T) {
+	t.Parallel()
+	c, _ := startDaemon(t)
+	cwd := shortTemp(t)
+	info, err := c.Create(CreateSpec{CWD: cwd, Command: []string{"/bin/sh"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, _ := c.AttachWith(info.ID, AttachOptions{Flow: true})
+	tp := newTap(s, true)
+	c.Input(info.ID, []byte("echo first-$((1+1))\n"))
+	tp.wait(t, "first", 5*time.Second, func() bool { return bytes.Contains(tp.tail, []byte("first-2")) })
+	time.Sleep(100 * time.Millisecond)
+	tp.mu.Lock()
+	offset := tp.snapshot().Offset + tp.sinceSnap
+	tp.mu.Unlock()
+	s.Close()
+	<-tp.done
+	c.Input(info.ID, []byte("echo second-$((1+2))\n"))
+
+	s, _, err = c.AttachWith(info.ID, AttachOptions{Flow: true, Since: &offset})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	tp = newTap(s, true)
+	tp.wait(t, "second", 5*time.Second, func() bool { return bytes.Contains(tp.tail, []byte("second-3")) })
+	tp.mu.Lock()
+	defer tp.mu.Unlock()
+	snap := tp.snapshot()
+	if !snap.Resume || snap.Offset != offset || len(tp.prefixes) != 0 || bytes.Contains(tp.tail, []byte("first-2")) {
+		t.Fatalf("resume: %+v %q", snap, tp.tail)
+	}
+	// An offset no longer (or never) buffered gets a full snapshot.
+	bad := offset + 1<<30
+	s2, _, err := c.AttachWith(info.ID, AttachOptions{Since: &bad})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	out, events := readUntil(t, s2, "second-3")
+	if len(events) == 0 || events[0].Type != "snapshot" || events[0].Resume || events[0].Offset != 0 || !strings.Contains(out, "first-2") {
+		t.Fatalf("bad since: %+v %q", events, out)
+	}
+}
+
+// Every checkpoint is a safe boundary with the right modes, whatever the
+// chunking, and Restore reproduces a mode set.
+func TestCheckpointsAreSafeBoundaries(t *testing.T) {
+	t.Parallel()
+	pieces := []string{"plain ", "中", "😀", "é", "\x1b[31m", "\x1b[0m", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?2004h", "\x1b[?2004l",
+		"\x1b[?1;1000h", "\x1b[?1l", "\x1b[?25l", "\x1b[?25h", "\x1b]0;tï\x07", "\x1b]7;file:///tmp\x1b\\", "\x1bPq#0;1\x1b\\", "\x1b(B", "\r\n", "\x1bc"}
+	rng := rand.New(rand.NewSource(1))
+	var data []byte
+	for len(data) < 400<<10 {
+		data = append(data, pieces[rng.Intn(len(pieces))]...)
+	}
+	v := newVT()
+	for rest := data; len(rest) > 0; {
+		n := min(len(rest), 1+rng.Intn(5000))
+		v.Feed(rest[:n])
+		rest = rest[n:]
+	}
+	if len(v.cps) < 20 {
+		t.Fatalf("%d checkpoints", len(v.cps))
+	}
+	for _, cp := range v.cps {
+		fresh := newVT()
+		fresh.Feed(data[:cp.off])
+		if !fresh.Safe() || fresh.modes != cp.modes {
+			t.Fatalf("checkpoint %d: safe %v modes %v/%v", cp.off, fresh.Safe(), fresh.modes, cp.modes)
+		}
+		if cp.off < int64(len(data)) && data[cp.off]&0xc0 == 0x80 {
+			t.Fatalf("checkpoint %d splits a character", cp.off)
+		}
+		r := newVT()
+		r.Feed(cp.modes.Restore())
+		if r.modes != cp.modes {
+			t.Fatalf("restore %q gives %v, want %v", cp.modes.Restore(), r.modes, cp.modes)
+		}
+	}
+	v.Prune(200 << 10)
+	if cp := v.ReplayPoint(200 << 10); cp.off < 200<<10 || cp.off > 200<<10+checkpointEvery+64 {
+		t.Fatalf("replay point %d", cp.off)
+	}
+	// A buffer with no boundary at all replays nothing.
+	w := newVT()
+	w.Feed([]byte("\x1b]0;"))
+	w.Feed(bytes.Repeat([]byte("z"), 3*checkpointEvery))
+	w.Prune(10)
+	if cp := w.ReplayPoint(10); cp.off != w.pos {
+		t.Fatalf("replay point inside an OSC: %d", cp.off)
+	}
+}
+
+func TestAttachWithNoSafeCheckpointWaitsForBoundary(t *testing.T) {
+	term := &terminal{replay: newRing(ReplaySize), vt: newVT(), clients: make(map[*client]struct{}), meta: Info{Alive: true}}
+	term.cond = sync.NewCond(&term.mu)
+	output := append([]byte("\x1b]0;"), bytes.Repeat([]byte("z"), ReplaySize)...)
+	term.mu.Lock()
+	for p := output; len(p) > 0; {
+		n := min(len(p), 32<<10)
+		term.replay.Write(p[:n])
+		term.vt.Feed(p[:n])
+		term.vt.Prune(term.replay.Start())
+		p = p[n:]
+	}
+	term.mu.Unlock()
+	s := &Server{terms: map[string]*terminal{"id": term}}
+	server, viewer := net.Pipe()
+	deadline := time.Now().Add(5 * time.Second)
+	server.SetDeadline(deadline)
+	viewer.SetDeadline(deadline)
+	done := make(chan struct{})
+	go func() { defer close(done); s.attach(server, Request{ID: "id"}) }()
+	defer func() {
+		viewer.Close()
+		server.Close()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("attach did not exit after closing its fixture sockets")
+		}
+	}()
+	var response Response
+	if err := readJSON(viewer, &response); err != nil || !response.OK {
+		t.Fatalf("attach response: %+v, %v", response, err)
+	}
+	// Complete the OSC and some valid text, then begin an unfinished CSI. A
+	// real checkpoint now exists even though the current stream is unsafe.
+	term.mu.Lock()
+	live := []byte("z\x07中\x1b[")
+	term.replay.Write(live)
+	term.vt.Feed(live)
+	term.vt.Prune(term.replay.Start())
+	term.cond.Broadcast()
+	term.mu.Unlock()
+	var snapshot Event
+	for {
+		kind, data, err := ReadFrame(viewer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kind == FrameJSON {
+			var ev Event
+			if json.Unmarshal(data, &ev) != nil {
+				t.Fatal(err)
+			}
+			if ev.Type == "snapshot" {
+				snapshot = ev
+			}
+			continue
+		}
+		if bytes.Contains(data, []byte("z")) || !bytes.Contains(data, []byte("中")) {
+			t.Fatalf("output begins inside the unfinished sequence: %q", data)
+		}
+		if snapshot.Offset != int64(len(output)+len("z\x07")) {
+			t.Fatalf("snapshot is not the real checkpoint: %+v", snapshot)
+		}
+		break
+	}
+}
+
+func TestAttachWithNoSafeCheckpointDeliversExit(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		removed bool
+		suffix  string
+		resync  bool
+	}{
+		{"natural-exit", false, "", false},
+		{"removed-same-offset-control", true, "", false},
+		{"removed-after-unsafe-suffix", true, "z", false},
+		{"resync-natural-exit", false, "", true},
+		{"resync-removed-after-unsafe-suffix", true, "z", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			term := &terminal{replay: newRing(ReplaySize), vt: newVT(), clients: make(map[*client]struct{}), meta: Info{Alive: true}}
+			term.cond = sync.NewCond(&term.mu)
+			output := append([]byte("\x1b]0;"), bytes.Repeat([]byte("z"), ReplaySize)...)
+			feed := func() {
+				term.mu.Lock()
+				defer term.mu.Unlock()
+				for p := output; len(p) > 0; {
+					n := min(len(p), 32<<10)
+					term.replay.Write(p[:n])
+					term.vt.Feed(p[:n])
+					term.vt.Prune(term.replay.Start())
+					p = p[n:]
+				}
+				term.cond.Broadcast()
+			}
+			if !tc.resync {
+				feed()
+			}
+			s := &Server{terms: map[string]*terminal{"id": term}}
+			server, viewer := net.Pipe()
+			deadline := time.Now().Add(5 * time.Second)
+			server.SetDeadline(deadline)
+			viewer.SetDeadline(deadline)
+			done := make(chan struct{})
+			go func() { defer close(done); s.attach(server, Request{ID: "id"}) }()
+			defer func() {
+				viewer.Close()
+				server.Close()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Error("attach did not exit after closing its fixture sockets")
+				}
+			}()
+			var response Response
+			if err := readJSON(viewer, &response); err != nil || !response.OK {
+				t.Fatalf("attach response: %+v, %v", response, err)
+			}
+			if tc.resync {
+				// The initial snapshot is blocked in net.Pipe until read below.
+				// Evict its checkpoint first, then let the writer enter resync.
+				feed()
+				var initial Event
+				if err := readJSON(viewer, &initial); err != nil || initial.Type != "snapshot" || initial.Offset != 0 {
+					t.Fatalf("initial snapshot: %+v, %v", initial, err)
+				}
+				viewer.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+				if _, _, err := ReadFrame(viewer); err == nil {
+					t.Fatal("resync emitted output before a real checkpoint")
+				} else if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
+					t.Fatal(err)
+				}
+				term.mu.Lock()
+				for c := range term.clients {
+					if !c.awaitBoundary || !c.resync {
+						term.mu.Unlock()
+						t.Fatal("fixture did not reach resync waiting for a checkpoint")
+					}
+				}
+				term.mu.Unlock()
+			}
+			term.mu.Lock()
+			if tc.suffix != "" {
+				live := []byte(tc.suffix)
+				term.replay.Write(live)
+				term.vt.Feed(live)
+				term.vt.Prune(term.replay.Start())
+			}
+			code := 17
+			term.meta.Alive, term.meta.ExitCode = false, &code
+			term.outputDone = true // this fixture represents a fully drained exit
+			term.queueLocked(Event{Type: "exit", Code: &code})
+			term.closedClients = tc.removed
+			term.cond.Broadcast()
+			term.mu.Unlock()
+			viewer.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+			for {
+				kind, data, err := ReadFrame(viewer)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if kind == FrameData {
+					t.Fatalf("unsafe raw suffix emitted before exit: %q", data)
+				}
+				var ev Event
+				if json.Unmarshal(data, &ev) != nil {
+					t.Fatal(err)
+				}
+				if ev.Type == "snapshot" {
+					t.Fatalf("published a snapshot without a real checkpoint: %+v", ev)
+				}
+				if ev.Type == "exit" {
+					if ev.Code == nil || *ev.Code != code {
+						t.Fatalf("wrong exit: %+v", ev)
+					}
+					break
+				}
+			}
+			var failure Event
+			if err := readJSON(viewer, &failure); err != nil || failure.Type != "output-error" || failure.Reason != "history-unavailable" {
+				t.Fatalf("unsafe attach/resync must explicitly report unavailable history: %+v, %v", failure, err)
+			}
+		})
+	}
+}
+
+func TestRealPTYExitWithoutSafeCheckpoint(t *testing.T) {
+	c, _ := startDaemon(t)
+	info, err := c.Create(CreateSpec{CWD: shortTemp(t), Command: []string{"/bin/sh", "-c", "printf '\\033]0;'; head -c " + strconv.Itoa(ReplaySize) + " /dev/zero | tr '\\0' z"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Let the replay wrap before attaching. The initial reader drains enough
+	// bytes to prove that the old checkpoint is no longer retained.
+	warm, _, err := c.AttachWith(info.ID, AttachOptions{Flow: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for read := int64(0); read < ReplaySize; {
+		data, ev, err := warm.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev != nil && (ev.Type == "exit" || ev.Type == "output-error") {
+			// Replay already wrapped past checkpoint 0 before warm attached.
+			break
+		}
+		read += int64(len(data))
+	}
+	warm.Close()
+	s, _, err := c.AttachWith(info.ID, AttachOptions{Flow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			data, ev, err := s.Next()
+			if err != nil {
+				t.Errorf("real PTY exit was not delivered: %v", err)
+				return
+			}
+			if ev != nil && ev.Type == "exit" {
+				return
+			}
+			if len(data) > 0 {
+				t.Errorf("real PTY emitted an unfinished OSC suffix: %q", data)
+				return
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("real PTY exit was not delivered")
+	}
+}
+
+func TestResyncWithNoCheckpointWithholdsSnapshot(t *testing.T) {
+	term := &terminal{replay: newRing(ReplaySize), vt: newVT(), clients: make(map[*client]struct{}), meta: Info{Alive: true}}
+	term.cond = sync.NewCond(&term.mu)
+	s := &Server{terms: map[string]*terminal{"id": term}}
+	server, viewer := net.Pipe()
+	deadline := time.Now().Add(5 * time.Second)
+	server.SetDeadline(deadline)
+	viewer.SetDeadline(deadline)
+	done := make(chan struct{})
+	go func() { defer close(done); s.attach(server, Request{ID: "id", Flow: true}) }()
+	defer func() {
+		viewer.Close()
+		server.Close()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("attach did not exit after closing its fixture sockets")
+		}
+	}()
+	var response Response
+	if err := readJSON(viewer, &response); err != nil || !response.OK {
+		t.Fatalf("attach response: %+v, %v", response, err)
+	}
+	var initial Event
+	if err := readJSON(viewer, &initial); err != nil || initial.Type != "snapshot" || initial.Offset != 0 {
+		t.Fatalf("initial snapshot: %+v, %v", initial, err)
+	}
+	unfinished := append([]byte("\x1b[?1049h\x1b]0;"), bytes.Repeat([]byte("z"), ReplaySize)...)
+	term.mu.Lock()
+	for p := unfinished; len(p) > 0; {
+		n := min(len(p), 32<<10)
+		term.replay.Write(p[:n])
+		term.vt.Feed(p[:n])
+		term.vt.Prune(term.replay.Start())
+		p = p[n:]
+	}
+	term.cond.Broadcast()
+	term.mu.Unlock()
+	viewer.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	if _, _, err := ReadFrame(viewer); err == nil {
+		t.Fatal("resync published a snapshot or prefix without a real checkpoint")
+	} else if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
+		t.Fatal(err)
+	}
+	viewer.SetReadDeadline(deadline)
+	term.mu.Lock()
+	live := []byte("z\x07中\x1b[")
+	term.replay.Write(live)
+	term.vt.Feed(live)
+	term.vt.Prune(term.replay.Start())
+	term.cond.Broadcast()
+	term.mu.Unlock()
+	var snapshot Event
+	for {
+		kind, data, err := ReadFrame(viewer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kind == FrameJSON {
+			var ev Event
+			if json.Unmarshal(data, &ev) != nil {
+				t.Fatal(err)
+			}
+			if ev.Type == "snapshot" {
+				snapshot = ev
+				if snapshot.Offset == int64(len(unfinished)) {
+					t.Fatalf("resync published a synthetic cursor: %+v", snapshot)
+				}
+				if snapshot.Offset != int64(len(unfinished)+len("z\x07")) || snapshot.Prefix == 0 {
+					t.Fatalf("resync did not publish the real checkpoint and mode prefix: %+v", snapshot)
+				}
+				break
+			}
+			continue
+		}
+		t.Fatalf("unexpected data before the valid snapshot: %q", data)
+	}
+	term.mu.Lock()
+	for c := range term.clients {
+		if c.unacked != snapshot.Prefix {
+			t.Fatalf("ACK window reset before the valid prefix: got %d want %d", c.unacked, snapshot.Prefix)
+		}
+	}
+	term.mu.Unlock()
+	kind, prefix, err := ReadFrame(viewer)
+	if err != nil || kind != FrameData || len(prefix) != snapshot.Prefix || !bytes.Contains(prefix, []byte("\x1b[?1049h")) {
+		t.Fatalf("valid snapshot prefix: kind=%c bytes=%d err=%v", kind, len(prefix), err)
+	}
+	kind, data, err := ReadFrame(viewer)
+	if err != nil || kind != FrameData || bytes.Contains(data, []byte("z")) || !bytes.Contains(data, []byte("中")) {
+		t.Fatalf("valid resync output: kind=%c data=%q err=%v", kind, data, err)
+	}
+}
+
+func TestViewerReadyWaitsForRealSnapshot(t *testing.T) {
+	term := &terminal{replay: newRing(ReplaySize), vt: newVT(), clients: make(map[*client]struct{}), meta: Info{Alive: true}, viewer: &viewerLaunch{run: "run", launch: "launch", waiting: true}}
+	term.cond = sync.NewCond(&term.mu)
+	s := &Server{terms: map[string]*terminal{"id": term}}
+	server, viewer := net.Pipe()
+	deadline := time.Now().Add(5 * time.Second)
+	server.SetDeadline(deadline)
+	viewer.SetDeadline(deadline)
+	done := make(chan struct{})
+	go func() { defer close(done); s.attach(server, Request{ID: "id", Flow: true}) }()
+	defer func() {
+		viewer.Close()
+		server.Close()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("attach did not exit after closing its fixture sockets")
+		}
+	}()
+	var response Response
+	if err := readJSON(viewer, &response); err != nil || !response.OK {
+		t.Fatalf("attach response: %+v, %v", response, err)
+	}
+	var initial Event
+	if err := readJSON(viewer, &initial); err != nil || initial.Type != "snapshot" || initial.Viewer == nil {
+		t.Fatalf("initial viewer snapshot: %+v, %v", initial, err)
+	}
+	unfinished := append([]byte("\x1b]0;"), bytes.Repeat([]byte("z"), ReplaySize)...)
+	term.mu.Lock()
+	for p := unfinished; len(p) > 0; {
+		n := min(len(p), 32<<10)
+		term.replay.Write(p[:n])
+		term.vt.Feed(p[:n])
+		term.vt.Prune(term.replay.Start())
+		p = p[n:]
+	}
+	term.cond.Broadcast()
+	term.mu.Unlock()
+	viewer.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	if _, _, err := ReadFrame(viewer); err == nil {
+		t.Fatal("viewer proof was published without a real checkpoint")
+	} else if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
+		t.Fatal(err)
+	}
+	viewer.SetReadDeadline(deadline)
+	term.mu.Lock()
+	live := []byte("z\x07中")
+	term.replay.Write(live)
+	term.vt.Feed(live)
+	term.vt.Prune(term.replay.Start())
+	term.cond.Broadcast()
+	term.mu.Unlock()
+	for {
+		kind, data, err := ReadFrame(viewer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kind == FrameData {
+			t.Fatalf("unexpected data before viewer-ready snapshot: %q", data)
+		}
+		var ev Event
+		if json.Unmarshal(data, &ev) != nil {
+			t.Fatal(err)
+		}
+		if ev.Type == "snapshot" {
+			if ev.Viewer == nil || ev.Viewer.Run != "run" || ev.Viewer.Launch != "launch" || ev.Viewer.Connection == "" {
+				t.Fatalf("valid snapshot lacks viewer proof: %+v", ev)
+			}
+			term.mu.Lock()
+			var attached *client
+			for attached = range term.clients {
+			}
+			term.mu.Unlock()
+			term.readyViewer(attached, ev.Viewer)
+			term.mu.Lock()
+			if !attached.viewerReady {
+				t.Fatal("viewer proof was not accepted with its valid snapshot")
+			}
+			term.mu.Unlock()
+			break
+		}
+	}
+}
+
+func TestRingReadAt(t *testing.T) {
+	t.Parallel()
+	r := newRing(8)
+	r.Write([]byte("abcdef"))
+	if r.Start() != 0 || r.End() != 6 || string(r.ReadAt(2, 3)) != "cde" {
+		t.Fatal(r.Start(), r.End(), string(r.ReadAt(2, 3)))
+	}
+	r.Write([]byte("ghijk")) // holds "defghijk", offsets 3..11
+	if r.Start() != 3 || string(r.ReadAt(3, 100)) != "defghijk" || string(r.ReadAt(9, 1)) != "j" || r.ReadAt(2, 1) != nil || r.ReadAt(11, 5) != nil {
+		t.Fatal(r.Start(), string(r.ReadAt(3, 100)))
+	}
+}
+
+func TestTitleSignatureIgnoresSpinners(t *testing.T) {
+	t.Parallel()
+	for _, tc := range [][2]string{{"⠋ claude", "⠙ claude"}, {"✳ Fix the bug", "✶ Fix the bug"}, {"◐ build", "◓  build"}, {"· task", "✻ task"}} {
+		if titleSignature(tc[0]) != titleSignature(tc[1]) {
+			t.Fatalf("%q and %q differ", tc[0], tc[1])
+		}
+	}
+	if titleSignature("⠋ claude") == titleSignature("⠋ codex") {
+		t.Fatal("different titles share a signature")
+	}
+}
+
+// Spinner frames in OSC titles are not announced; real changes are.
+func TestSpinnerTitlesAreDebounced(t *testing.T) {
+	t.Parallel()
+	c, _ := startDaemon(t)
+	cwd := shortTemp(t)
+	info, err := c.Create(CreateSpec{CWD: cwd, Command: []string{"/bin/bash", "-c", `stty -echo; read go; for f in ⠋ ⠙ ⠹ ⠸; do printf '\033]0;%s claude\007' $f; sleep 0.05; done; printf '\033]0;✳ done\007'; echo T-END; sleep 30`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, _ := c.Attach(info.ID)
+	defer s.Close()
+	time.Sleep(200 * time.Millisecond)
+	c.Input(info.ID, []byte("go\n"))
+	out, events := readUntil(t, s, "T-END")
+	var titles []string
+	for _, ev := range events {
+		if ev.Type == "title" {
+			titles = append(titles, ev.Title)
+		}
+	}
+	if strings.Join(titles, "|") != "⠋ claude|✳ done" {
+		t.Fatalf("titles %q", titles)
+	}
+	// The stream itself carries only what the program wrote.
+	if strings.Count(out, "\x1b]0;") != 5 {
+		t.Fatalf("title sequences in the stream: %q", out)
+	}
+}
+
+// bash gets Loom's rc file: the user's login files run first and are not
+// touched, the prompt reports OSC 7 and OSC 133, cwdNow follows OSC 7 (the
+// logical path, not /proc's resolved one), and LOOM_TERMINAL_ID and
+// LOOM_CONTEXT are set.
+func TestBashShellIntegration(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("no bash")
+	}
+	base := shortTemp(t)
+	home, state := filepath.Join(base, "home"), filepath.Join(base, "state")
+	os.MkdirAll(home, 0700)
+	profile := "export LOOM_TEST_PROFILE=sourced\nPS1='$ '\n"
+	os.WriteFile(filepath.Join(home, ".bash_profile"), []byte(profile), 0600)
+	c, _ := startDaemon(t, "HOME="+home, "XDG_STATE_HOME="+state, "LOOM_PTYD_TEST_SHELL=/bin/bash", "LOOM_TERMINAL_ID=stale", "LOOM_CONTEXT=stale")
+	dir := filepath.Join(base, "work")
+	os.MkdirAll(filepath.Join(dir, "real"), 0755)
+	os.Symlink("real", filepath.Join(dir, "link"))
+	info, err := c.Create(CreateSpec{CWD: dir, Context: "root:" + dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := c.Attach(info.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.Write([]byte("echo \"P=$LOOM_TEST_PROFILE I=$LOOM_TERMINAL_ID C=$LOOM_CONTEXT\"\n"))
+	out, _ := readUntil(t, s, "P=sourced I="+info.ID+" C=root:"+dir)
+	s.Write([]byte("cd link; echo cd-$((2+3))\n"))
+	out2, _ := readUntil(t, s, "cd-5")
+	out += out2
+	for _, seq := range []string{"\x1b]133;A\x07", "\x1b]133;C\x07", "\x1b]133;D;0\x07", "\x1b]7;file://"} {
+		if !strings.Contains(out, seq) {
+			t.Fatalf("no %q in %q", seq, out)
+		}
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		got, err := c.Get(info.ID)
+		if err == nil && strings.HasSuffix(got.CwdNow, "/link") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cwdNow %q, want …/link (OSC 7)", got.CwdNow)
+		}
+	}
+	// Nothing was written to the user's home; the rc files are private.
+	entries, _ := os.ReadDir(home)
+	if len(entries) != 1 {
+		t.Fatalf("home: %v", entries)
+	}
+	if b, _ := os.ReadFile(filepath.Join(home, ".bash_profile")); string(b) != profile {
+		t.Fatal("the user's profile changed")
+	}
+	for _, d := range []string{"shell", "shell/bash"} {
+		if st, err := os.Stat(filepath.Join(state, "loom", d)); err != nil || st.Mode().Perm() != 0700 {
+			t.Fatalf("%s: %v %v", d, st, err)
+		}
+	}
+	if out, err := exec.Command("bash", "-n", filepath.Join(state, "loom", "shell", "bash", "rc.bash")).CombinedOutput(); err != nil {
+		t.Fatalf("rc.bash: %v %s", err, out)
+	}
+	// An explicit command gets the variables but no rc file.
+	cmd, err := c.Create(CreateSpec{CWD: dir, Command: []string{"/bin/bash", "-c", "echo \"I=$LOOM_TERMINAL_ID C=$LOOM_CONTEXT\"; echo \"$PROMPT_COMMAND\" | grep -c __loom; sleep 5"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, _, _ := c.Attach(cmd.ID)
+	defer s2.Close()
+	readUntil(t, s2, "I="+cmd.ID+" C=\r\n0")
+}
+
+func TestZshIntegrationEnvironment(t *testing.T) {
+	t.Parallel()
+	argv, env := integrateShell("/state/shell", []string{"/usr/bin/zsh", "-l"}, []string{"HOME=/home/u", "PATH=/bin"})
+	if strings.Join(argv, " ") != "/usr/bin/zsh -l" || lookupEnv(env, "ZDOTDIR") != "/state/shell/zsh" || lookupEnv(env, "LOOM_USER_ZDOTDIR") != "/home/u" {
+		t.Fatalf("%v %v", argv, env)
+	}
+	_, env = integrateShell("/state/shell", []string{"/bin/zsh", "-l"}, []string{"HOME=/home/u", "ZDOTDIR=/home/u/.zsh"})
+	if lookupEnv(env, "LOOM_USER_ZDOTDIR") != "/home/u/.zsh" {
+		t.Fatal(env)
+	}
+	if argv, _ := integrateShell("/s", []string{"/bin/fish", "-l"}, nil); strings.Join(argv, " ") != "/bin/fish -l" {
+		t.Fatal(argv)
+	}
+	files := shellFiles()
+	if !strings.Contains(files["zsh/.zshrc"], "add-zsh-hook precmd __loom_precmd") || !strings.Contains(files["zsh/.zlogin"], "ZDOTDIR=$LOOM_USER_ZDOTDIR") {
+		t.Fatal("zsh files")
+	}
+	if zsh, err := exec.LookPath("zsh"); err == nil {
+		for name, content := range files {
+			if strings.HasPrefix(name, "zsh/") {
+				if out, err := exec.Command(zsh, "-n", "-c", content).CombinedOutput(); err != nil {
+					t.Fatalf("%s: %v %s", name, err, out)
+				}
+			}
+		}
+	}
+}
+
+func TestOSC7Path(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]string{
+		"file://host/tmp/a%20b":   "/tmp/a b",
+		"file://host/tmp/sub\x00": "/tmp/sub",
+		"file:///tmp/x/../y":      "/tmp/y",
+		"file://h/tmp/50%":        "/tmp/50%",
+		"http://h/tmp":            "",
+		"file://host":             "",
+		"file://h/tmp/\x01":       "",
+	} {
+		if got := osc7Path(in); got != want {
+			t.Fatalf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestVTGeometryReplay(t *testing.T) {
+	t.Parallel()
+	v := newVT()
+	v.Resize(160, 40)
+	v.Feed([]byte("abc"))
+	v.Resize(79, 49)
+	v.Feed([]byte("def"))
+	v.Resize(100, 30)
+	g, sizes := v.GeometryFrom(0)
+	if g.Cols != 160 || g.Rows != 40 || len(sizes) != 2 || sizes[0] != (Geometry{Offset: 3, Cols: 79, Rows: 49}) || sizes[1].Offset != 6 {
+		t.Fatalf("initial geometry: %+v %+v", g, sizes)
+	}
+	g, sizes = v.GeometryFrom(3)
+	if g.Cols != 79 || g.Rows != 49 || len(sizes) != 1 || sizes[0].Cols != 100 {
+		t.Fatalf("resume geometry: %+v %+v", g, sizes)
+	}
+	v.Prune(4)
+	if len(v.sizes) != 2 || v.sizes[0].Offset != 3 {
+		t.Fatalf("pruned geometry: %+v", v.sizes)
+	}
+	v.Resize(120, 35) // no output between these resizes: one boundary keeps the latest size
+	if len(v.sizes) != 2 || v.sizes[0].Cols != 79 || v.sizes[1].Cols != 120 || v.sizes[1].Offset != 6 {
+		t.Fatalf("same-offset geometry: %+v", v.sizes)
+	}
+}
+
+func TestClientQueueResizeOrdering(t *testing.T) {
+	t.Parallel()
+	c := &client{}
+	c.queueLocked(10, Event{Type: "title", Title: "x"})
+	for n := 0; n < maxEvents+3; n++ {
+		c.queueLocked(12, Event{Type: "resize", Cols: 80 + n, Rows: 24})
+	}
+	if len(c.events) != 2 || c.events[0].ev.Type != "title" || c.events[1].off != 12 || c.events[1].ev.Cols != 80+maxEvents+2 {
+		t.Fatalf("resize coalescing at one boundary: %+v", c.events)
+	}
+}
+
+// A big paste into a program that echoes it must not keep the daemon from
+// reading the client's acknowledgements: the PTY write blocks until the program
+// has read, the program blocks until its output is read, and that output is
+// held back by flow control until the acks arrive (audit #2: a 5 s flowStall).
+func TestBigPasteIntoEchoDoesNotStallOnItsOwnAcks(t *testing.T) {
+	t.Parallel()
+	c, _ := startDaemon(t)
+	info, err := c.Create(CreateSpec{CWD: shortTemp(t), Command: []string{"cat"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := c.AttachWith(info.ID, AttachOptions{Flow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	tp := newTap(s, true)
+	start := time.Now()
+	if err := s.Write(bytes.Repeat([]byte("abcdefghi\n"), 30000)); err != nil { // 300 KB
+		t.Fatal(err)
+	}
+	tp.wait(t, "echo of the paste", 4*time.Second, func() bool { return tp.total >= 600000 })
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("paste echoed after %v, want under 1s", d)
+	}
+}
+
+// Modes a program set once at startup and that have scrolled out of the replay
+// buffer come back with the attach prefix (audit #7: 1004 focus reports, 7
+// autowrap and the other tracked modes were forgotten).
+func TestTrackedModesCoverFocusWrapAndMouseEncodings(t *testing.T) {
+	t.Parallel()
+	v := newVT()
+	v.Feed([]byte("\x1b[?1049h\x1b[?1004h\x1b[?7l\x1b[?2004h\x1b[?1007h\x1b[?1005h\x1b[?1015h\x1b[?1016h\x1b[?2026h\x1b[?66h\x1b[?12l"))
+	m := v.modes.Map()
+	for _, k := range []string{"1049", "1004", "2004", "1007", "1005", "1015", "1016", "2026", "66"} {
+		if !m[k] {
+			t.Errorf("mode %s not tracked as on: %v", k, m)
+		}
+	}
+	for _, k := range []string{"7", "12"} {
+		if m[k] {
+			t.Errorf("mode %s should be off: %v", k, m)
+		}
+	}
+	restore := string(v.modes.Restore())
+	for _, want := range []string{"\x1b[?1004h", "\x1b[?7l", "\x1b[?12l", "\x1b[?2026h", "\x1b[?66h"} {
+		if !strings.Contains(restore, want) {
+			t.Errorf("restore %q lacks %q", restore, want)
+		}
+	}
+	// A reset brings the defaults back, DECSTR keeps the wrap on.
+	v.Feed([]byte("\x1b[!p"))
+	if m := v.modes.Map(); !m["7"] || m["66"] {
+		t.Errorf("after DECSTR: %v", m)
+	}
+}
+
+// The window must stay below half the replay buffer (a stopped client never
+// makes the others overrun it) yet far above the old 100 KiB that capped
+// throughput at window/RTT (audit #4); the page acknowledges in 32 KiB steps.
+func TestFlowWindowBounds(t *testing.T) {
+	t.Parallel()
+	if flowHigh >= ReplaySize/2 || flowLow >= flowHigh || flowLow < 128<<10 || flowHigh < 256<<10 {
+		t.Fatalf("flowHigh=%d flowLow=%d ReplaySize=%d", flowHigh, flowLow, ReplaySize)
+	}
+}
+
+// A reattach that cannot resume replays only the tail of the output; a program
+// in the alternate screen is asked (SIGWINCH) to repaint, a normal-buffer one
+// is not (it would print its last reply again) (audit #3).
+func TestNonResumeAttachInAltScreenAsksForARepaint(t *testing.T) {
+	t.Parallel()
+	c, _ := startDaemon(t)
+	// The program enters the alternate screen only after a trigger, so the
+	// first attach is guaranteed to happen while it is still on the normal
+	// screen; timing the process start against the attach was a race.
+	script := func(alt string) []string {
+		return []string{"/bin/sh", "-c", `read go; printf '` + alt + `'; trap 'echo WINCH-GOT' WINCH; echo ready; while :; do sleep 0.05; done`}
+	}
+	attach := func(id string, opts AttachOptions) *tap {
+		s, _, err := c.AttachWith(id, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return newTap(s, true)
+	}
+	inWait := func(tp *tap) int { return bytes.Count(tp.tail, []byte("WINCH-GOT")) } // wait holds tp.mu
+	count := func(tp *tap) int {
+		tp.mu.Lock()
+		defer tp.mu.Unlock()
+		return inWait(tp)
+	}
+
+	alt, err := c.Create(CreateSpec{CWD: shortTemp(t), Command: script(`\033[?1049h`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := attach(alt.ID, AttachOptions{Flow: true})
+	if n := count(first); n != 0 { // the program is still waiting for the trigger
+		t.Fatalf("first attach got %d repaint requests", n)
+	}
+	if err := c.Input(alt.ID, []byte("go\n")); err != nil {
+		t.Fatal(err)
+	}
+	first.wait(t, "alt screen up", 5*time.Second, func() bool { return bytes.Contains(first.tail, []byte("ready")) })
+
+	// a second page that cannot resume: another repaint request
+	second := attach(alt.ID, AttachOptions{Flow: true})
+	second.wait(t, "repaint for a non-resume attach", 5*time.Second, func() bool { return inWait(second) >= 1 })
+
+	// a resuming one, from where the second one is now: none
+	time.Sleep(300 * time.Millisecond)
+	second.mu.Lock()
+	end := second.snapshot().Offset + second.sinceSnap
+	second.mu.Unlock()
+	third := attach(alt.ID, AttachOptions{Flow: true, Since: &end})
+	time.Sleep(500 * time.Millisecond)
+	if n := count(third); n != 0 {
+		t.Fatalf("a resumed view got %d repaint requests", n)
+	}
+
+	// normal screen: none
+	normal, err := c.Create(CreateSpec{CWD: shortTemp(t), Command: script(``)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := attach(normal.ID, AttachOptions{Flow: true})
+	if err := c.Input(normal.ID, []byte("go\n")); err != nil {
+		t.Fatal(err)
+	}
+	n.wait(t, "normal terminal up", 5*time.Second, func() bool { return bytes.Contains(n.tail, []byte("ready")) })
+	time.Sleep(500 * time.Millisecond)
+	if got := count(n); got != 0 {
+		t.Fatalf("normal buffer got %d repaint requests", got)
+	}
+}
+
+// U175: the user's ~/.local/bin is on a terminal shell's PATH even when the
+// login files set PATH afresh without it (Debian's /etc/profile, an rc that
+// assigns PATH), for bash and zsh.
+func TestShellIntegrationKeepsToolDirs(t *testing.T) {
+	t.Parallel()
+	base := shortTemp(t)
+	home, dir := filepath.Join(base, "home"), filepath.Join(base, "shell")
+	local := filepath.Join(home, ".local", "bin")
+	os.MkdirAll(local, 0700)
+	os.WriteFile(filepath.Join(local, "argo-tool"), []byte("#!/bin/sh\n"), 0700)
+	os.WriteFile(filepath.Join(home, ".bash_profile"), []byte("PATH=/usr/bin:/bin\n"), 0600)
+	os.WriteFile(filepath.Join(home, ".zshrc"), []byte("PATH=/usr/bin:/bin\n"), 0600)
+	if err := writeShellFiles(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, shell := range []string{"bash", "zsh"} {
+		bin, err := exec.LookPath(shell)
+		if err != nil {
+			t.Logf("no %s", shell)
+			continue
+		}
+		argv, env := integrateShell(dir, []string{bin, "-l"}, []string{"HOME=" + home, "PATH=/usr/bin:/bin", "TERM=dumb"})
+		cmd := exec.Command(argv[0], append(argv[1:], "-c", `printf '<%s>' "$(command -v argo-tool)"`)...)
+		cmd.Env, cmd.Dir = env, home
+		out, _ := cmd.Output()
+		if want := "<" + filepath.Join(local, "argo-tool") + ">"; !strings.Contains(string(out), want) {
+			t.Errorf("%s: %q, want %s", shell, out, want)
+		}
+	}
+}

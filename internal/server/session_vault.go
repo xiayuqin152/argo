@@ -1,0 +1,883 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
+	"loom/internal/ptyd"
+	"loom/internal/sessions"
+	"loom/internal/workspace"
+)
+
+type vaultRow struct {
+	sessions.Session
+	Source         string `json:"source"`
+	Favorite       bool   `json:"favorite"`
+	WS             string `json:"ws"`
+	WSName         string `json:"wsName"`
+	Project        string `json:"project"`
+	ProjectName    string `json:"projectName"`
+	Context        string `json:"context"`
+	Profile        string `json:"profile,omitempty"`
+	ProfileMissing string `json:"profileMissing,omitempty"`
+	// ResumeProfiles names the engine's CLIs a native resume/fork of this
+	// session would find (providers.CheckNativeHome): the page marks the
+	// others 「会话目录不同」 instead of offering a launch that cannot find
+	// the conversation. Always present; an empty list means none matches.
+	ResumeProfiles []string               `json:"resumeProfiles"`
+	Matches        []sessions.SearchMatch `json:"matches,omitempty"`
+	Run            string                 `json:"run,omitempty"`
+	EndReason      string                 `json:"endReason,omitempty"`
+	ExitCode       *int                   `json:"exitCode,omitempty"`
+	Ended          time.Time              `json:"ended,omitzero"`
+}
+
+// Only end-filtered queries read launch runtime metadata. Missing current
+// launch records are unknown; damaged/unreadable records fail the query.
+func vaultReadEnd(row *vaultRow, run model.Manifest) error {
+	rt, err := store.ReadLaunchRuntime(run)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var note model.EndNote
+	if rt.EndTime().IsZero() && rt.LaunchID != "" {
+		note, err = store.ReadEndNote(run)
+		if err != nil {
+			return err
+		}
+	}
+	if reason, at := rt.End(note); !at.IsZero() {
+		row.Run, row.EndReason, row.ExitCode, row.Ended = run.ID, reason, rt.ExitCode, at
+	}
+	return nil
+}
+
+func vaultEndedLess(a, b vaultRow) bool {
+	if !a.Ended.Equal(b.Ended) {
+		return a.Ended.After(b.Ended)
+	}
+	if a.Engine != b.Engine {
+		return a.Engine < b.Engine
+	}
+	if a.ID != b.ID {
+		return a.ID < b.ID
+	}
+	return a.Source < b.Source
+}
+
+type vaultOption struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type vaultScope struct {
+	ws    workspace.Workspace
+	roots []scopeRoot
+}
+
+func vaultScopes(list []workspace.Workspace) []vaultScope {
+	out := make([]vaultScope, 0, len(list))
+	for _, ws := range list {
+		out = append(out, vaultScope{ws, newSessionScope(ws).roots})
+	}
+	return out
+}
+
+// vaultOwner chooses the deepest matching root across all workspaces. An
+// ancestor project can never steal a session from a nested worktree.
+func vaultOwner(cwd string, scopes []vaultScope) (workspace.Workspace, string) {
+	var owner workspace.Workspace
+	context, depth := "", 0
+	for _, scope := range scopes {
+		ws := scope.ws
+		for _, root := range scope.roots {
+			if workspace.Within(cwd, root.spelling) && cwd != "" && len(root.spelling) > depth {
+				owner, context, depth = ws, "root:"+root.path, len(root.spelling)
+			}
+		}
+	}
+	return owner, context
+}
+
+// attributedVaultRows decorates every indexed session with its workspace
+// owner and display title. The owner lookup is the revision-pinned prefix
+// index (O(path depth) per session), so a refresh no longer scans every root
+// of every workspace for every session. Profile/run decoration is added
+// afterwards, only for the page that is returned.
+func (s *Server) attributedVaultRows(idx *vaultIndex, list []sessions.Session, runs map[string]model.Manifest) []vaultRow {
+	out := make([]vaultRow, 0, len(list))
+	for _, sess := range list {
+		owner, context := idx.owner(sess.CWD)
+		projectName := idx.projectName[owner.ID]
+		project, name := vaultProject(owner, projectName)
+		run, hasRun := runs[sessionHomeKey(sess.Engine, sess.ID, sess.Home)]
+		sess.Title = displaySessionTitle(sess, run, hasRun, sessionWorker{}, name)
+		out = append(out, vaultRow{
+			Session: sess, WS: owner.ID, WSName: workspaceLabel(projectName, owner.Name),
+			Project: project, ProjectName: name, Context: context,
+		})
+	}
+	return out
+}
+
+// decorateVaultPage fills the CLI profile fields of the returned rows only.
+// The native-home lookup is memoized across rows that share a home.
+func (s *Server) decorateVaultPage(rows []vaultRow, profiles []model.Profile, runs map[string]model.Manifest) {
+	homes := map[sessionHome][]string{} // rows commonly share a home
+	for i := range rows {
+		sess := rows[i].Session
+		home := sessionHome{engine: sess.Engine, home: sess.Home}
+		usable, seen := homes[home]
+		if !seen {
+			usable = sessionHomeProfiles(profiles, sess.Engine, sess.Home)
+			homes[home] = usable
+		}
+		rows[i].ResumeProfiles = usable
+		run, hasRun := runs[sessionHomeKey(sess.Engine, sess.ID, sess.Home)]
+		rows[i].Profile, rows[i].ProfileMissing = originProfile(profiles, sess.Engine, sess.Home, run, hasRun)
+	}
+}
+
+// vaultFilterOptions returns the project filter (real projects first, then
+// the standalone-workspace and 「其他」 buckets that actually occur in the
+// rows) and the workspace filter, matching the pre-index option order.
+func vaultFilterOptions(idx *vaultIndex, rows []vaultRow) (projects, workspaces []vaultOption) {
+	projects = append(projects, idx.projects...)
+	workspaces = append(workspaces, idx.workspaces...)
+	seen := map[string]bool{}
+	for _, p := range projects {
+		seen[p.ID] = true
+	}
+	for _, row := range rows {
+		if !seen[row.Project] {
+			projects = append(projects, vaultOption{ID: row.Project, Name: row.ProjectName})
+			seen[row.Project] = true
+		}
+	}
+	return projects, workspaces
+}
+
+func vaultInt(r *http.Request, key string, def, max int) (int, error) {
+	raw := r.URL.Query().Get(key)
+	if raw == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || n > max || key == "limit" && n == 0 {
+		return 0, invalid("%s 超出范围", key)
+	}
+	return n, nil
+}
+func vaultCutoff(r *http.Request, now time.Time) (time.Time, error) {
+	older, err := vaultInt(r, "older", 0, 3650)
+	if err != nil || older == 0 {
+		return time.Time{}, err
+	}
+	return now.AddDate(0, 0, -older), nil
+}
+
+func vaultMatches(v vaultRow, r *http.Request, query bool, cutoff time.Time) bool {
+	q := r.URL.Query()
+	if q.Get("favorites") == "1" && !v.Favorite {
+		return false
+	}
+	if engine := q.Get("engine"); engine != "" && engine != v.Engine {
+		return false
+	}
+	if project := q.Get("project"); project != "" && project != v.Project {
+		return false
+	}
+	if ws := q.Get("ws"); ws != "" && ws != v.WS {
+		return false
+	}
+	if !cutoff.IsZero() && (v.Updated.IsZero() || v.Updated.After(cutoff)) {
+		return false
+	}
+	if q.Get("hideEmpty") != "0" && v.Empty {
+		return false
+	}
+	if q.Get("who") == "mine" && v.Kind == sessions.KindHeadless {
+		return false
+	}
+	if query {
+		text := strings.ToLower(strings.TrimSpace(q.Get("q")))
+		return text == "" || strings.Contains(strings.ToLower(v.Title+"\n"+v.FirstPrompt+"\n"+v.RecentPrompt+"\n"+v.CWD+"\n"+v.ID), text)
+	}
+	return true
+}
+
+func (s *Server) vaultTaskScope(r *http.Request) (*sessionScope, error) {
+	task := r.URL.Query().Get("task")
+	if task == "" {
+		return nil, nil
+	}
+	if r.URL.Query().Get("ws") == "" {
+		return nil, invalid("当前任务筛选需要工作区")
+	}
+	ws, err := s.workspaceOf(r.URL.Query().Get("ws"))
+	if err != nil {
+		return nil, err
+	}
+	taskWS := workspace.Workspace{}
+	for _, root := range ws.Roots {
+		if root.Worktree == task {
+			taskWS.Roots = append(taskWS.Roots, root)
+		}
+	}
+	scope := newSessionScope(taskWS)
+	return &scope, nil
+}
+
+func validateVaultQuery(r *http.Request) error {
+	if end := r.URL.Query().Get("end"); end != "" && end != "any" && end != "exit" {
+		return invalid("end 只能是 any 或 exit")
+	}
+	if f := r.URL.Query().Get("favorites"); f != "" && f != "0" && f != "1" {
+		return invalid("favorites 只能是 0 或 1")
+	}
+	if len(r.URL.Query().Get("q")) > 2048 {
+		return invalid("搜索词最多 2048 字节")
+	}
+	if e := r.URL.Query().Get("engine"); e != "" && e != "claude" && e != "codex" {
+		return invalid("engine 只能是 claude 或 codex")
+	}
+	return nil
+}
+
+func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
+	if err := validateVaultQuery(r); err != nil {
+		fail(w, err)
+		return
+	}
+	q := r.URL.Query()
+	endFilter := q.Get("end")
+	limit, err := vaultInt(r, "limit", 100, 200)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	offset, err := vaultInt(r, "offset", 0, 1000000)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	cutoff, err := vaultCutoff(r, time.Now())
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	s.addProfileHomes()
+	s.sessions.Refresh(s.ctx, q.Get("refresh") == "1")
+	list, status := s.sessions.Snapshot()
+	gen := status.Generation
+	attribution, err := s.vaultDecorator().index()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	runs, err := newestRunsBySession()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	// Attribution and display titles run over the full snapshot; the expensive
+	// profile/run decoration runs only over the returned page below.
+	rows := s.attributedVaultRows(attribution, list, runs)
+	favorites, err := s.sessions.Favorites()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	decorateVaultFavorites(rows, favorites)
+	// The existing current-task filter applies before both paging and rg.
+	taskScope, err := s.vaultTaskScope(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	filtered := []vaultRow{}
+	body := q.Get("body") == "1" && strings.TrimSpace(q.Get("q")) != ""
+	for _, row := range rows {
+		if vaultMatches(row, r, !body, cutoff) && (taskScope == nil || taskScope.context(row.CWD) != "") {
+			if endFilter != "" {
+				if run, ok := runs[sessionHomeKey(row.Engine, row.ID, row.Home)]; ok {
+					if err := vaultReadEnd(&row, run); err != nil {
+						fail(w, err)
+						return
+					}
+				}
+				if row.Ended.IsZero() || row.EndReason == model.EndPTYDLost || endFilter == "exit" && (row.EndReason != model.EndExit || row.ExitCode == nil || *row.ExitCode != 0) {
+					continue
+				}
+			}
+			filtered = append(filtered, row)
+		}
+	}
+	if endFilter != "" {
+		sort.Slice(filtered, func(i, j int) bool { return vaultEndedLess(filtered[i], filtered[j]) })
+	}
+	projects, workspaces := vaultFilterOptions(attribution, rows)
+	truncated := false
+	if body {
+		if s.RG == nil || s.RG() == "" {
+			s.dependencyUnavailable(w, "rg")
+			return
+		}
+		select {
+		case s.sessionSearchSlots <- struct{}{}:
+			defer func() { <-s.sessionSearchSlots }()
+		default:
+			writeError(w, http.StatusTooManyRequests, errors.New("正在进行的会话搜索过多"))
+			return
+		}
+		key := vaultBodyKey{
+			favorites: q.Get("favorites"), favoritesRevision: favorites.Revision,
+			query: q.Get("q"), engine: q.Get("engine"), project: q.Get("project"), ws: q.Get("ws"),
+			who: q.Get("who"), task: q.Get("task"), hideEmpty: q.Get("hideEmpty"), older: q.Get("older"),
+		}
+		// The cache belongs to the attribution that produced filtered. A
+		// concurrent workspace edit must not stamp old scope with its revision.
+		rev := attribution.revision
+		profiles, err := providers.Profiles()
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		// Reuse body results only from a stable, successful scan. While a scan
+		// is pending or failed, a late search can replace the cache with old
+		// snippets under the same generation. A publish changes the generation
+		// and invalidates those entries; an explicit refresh always searches.
+		force := q.Get("refresh") == "1"
+		// Run-end records change independently of the transcript index. Only
+		// the default query may read or write its existing body-result cache.
+		if endFilter == "" {
+			if cached := s.vaultDecorator().bodyCache(gen, attribution, key, offset, limit); !force && !status.Scanning && status.Error == "" && cached != nil {
+				page := s.serveBodyHits(filtered, cached, offset, limit)
+				s.decorateVaultPage(page, profiles, runs)
+				writeJSON(w, http.StatusOK, map[string]any{"sessions": page, "total": cached.total, "offset": offset, "nextOffset": nextOffset(cached.total, offset, limit), "scan": status, "truncated": cached.truncated, "projects": projects, "workspaces": workspaces})
+				return
+			}
+		}
+		allowed := map[string]bool{}
+		for _, row := range filtered {
+			allowed[row.Source] = true
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), sessionSearchTimeout)
+		defer cancel()
+		var less func(sessions.SearchSession, sessions.SearchSession) bool
+		if endFilter != "" {
+			byID := map[string]vaultRow{}
+			for _, row := range filtered {
+				byID[row.Source] = row
+			}
+			less = func(a, b sessions.SearchSession) bool {
+				return vaultEndedLess(byID[a.Source], byID[b.Source])
+			}
+		}
+		searchLimit := limit
+		if endFilter == "" {
+			searchLimit = 200
+		}
+		result, err := s.sessions.Search(ctx, sessions.SearchOptions{Query: q.Get("q"), Limit: searchLimit, Offset: offset, Cached: true, RG: s.RG(), Include: func(sess sessions.Session) bool { return allowed[sessions.SessionSource(sess)] }, Less: less})
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		markAutoMatches(&result)
+		entry := &vaultBodyEntry{gen: gen, rev: rev, attribution: attribution, key: key, start: offset, total: result.Total, truncated: result.Truncated}
+		for _, hit := range result.Sessions {
+			entry.hits = append(entry.hits, vaultBodyHit{source: hit.Source, matches: hit.Matches})
+		}
+		if endFilter == "" {
+			s.vaultDecorator().storeBodyCache(entry)
+		}
+		page := s.serveBodyHits(filtered, entry, offset, limit)
+		s.decorateVaultPage(page, profiles, runs)
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": page, "total": result.Total, "offset": offset, "nextOffset": nextOffset(result.Total, offset, limit), "scan": status, "truncated": result.Truncated, "projects": projects, "workspaces": workspaces})
+		return
+	}
+	total := len(filtered)
+	end := min(total, offset+limit)
+	page := filtered[min(offset, total):end]
+	profiles, err := providers.Profiles()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	s.decorateVaultPage(page, profiles, runs)
+	next := 0
+	if end < total {
+		next = end
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": page, "total": total, "offset": offset, "nextOffset": next, "scan": status, "truncated": truncated, "projects": projects, "workspaces": workspaces})
+}
+
+// serveBodyHits re-resolves a cached body search's hits against the current
+// filtered rows. The generations match, so every hit still has a row.
+func (s *Server) serveBodyHits(filtered []vaultRow, cached *vaultBodyEntry, offset, limit int) []vaultRow {
+	byID := map[string]vaultRow{}
+	for _, row := range filtered {
+		byID[row.Source] = row
+	}
+	start := min(max(offset-cached.start, 0), len(cached.hits))
+	end := min(start+limit, len(cached.hits))
+	out := make([]vaultRow, 0, end-start)
+	for _, hit := range cached.hits[start:end] {
+		row := byID[hit.source]
+		row.Matches = hit.matches
+		out = append(out, row)
+	}
+	return out
+}
+
+// nextOffset mirrors the search result pagination for a cached body entry.
+func nextOffset(total, offset, limit int) int {
+	end := min(total, offset+limit)
+	if end < total {
+		return end
+	}
+	return 0
+}
+
+// vaultDecorator lazily creates the history Vault's attribution and body
+// caches. Test servers built as struct literals share the same lazy path.
+func (s *Server) vaultDecorator() *vaultDecorator {
+	s.vaultOnce.Do(func() {
+		if s.vault == nil {
+			s.vault = &vaultDecorator{s: s}
+		}
+	})
+	return s.vault
+}
+
+func (s *Server) vaultSession(r *http.Request) (sessions.Session, error) {
+	q := r.URL.Query()
+	found, ok, err := s.lookupSessionReadOnly(r.Context(), q.Get("engine"), r.PathValue("id"), q.Get("profile"), q.Get("source"))
+	if err != nil {
+		return sessions.Session{}, err
+	}
+	if !ok {
+		return sessions.Session{}, os.ErrNotExist
+	}
+	return found, nil
+}
+
+type vaultDetails struct {
+	FirstPromptTruncated  bool   `json:"firstPromptTruncated,omitempty"`
+	RecentPromptTruncated bool   `json:"recentPromptTruncated,omitempty"`
+	TerminalWS            string `json:"terminalWS,omitempty"`
+	vaultRow
+	LatestTurns         []vaultTurn `json:"latestTurns"`
+	LogPath             string      `json:"logPath"`
+	LogBytes            int64       `json:"logBytes"`
+	Terminal            string      `json:"terminal"`
+	Deletable           bool        `json:"deletable"`
+	DeleteBlockedReason string      `json:"deleteBlockedReason"`
+	ResumeCommand       string      `json:"resumeCommand"`
+	ResumeError         string      `json:"resumeError"`
+	PreviewTruncated    bool        `json:"previewTruncated"`
+}
+type vaultTurn struct {
+	Role string `json:"role"`
+	Text string `json:"text"`
+}
+
+func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request) {
+	sess, err := s.vaultSession(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	row, err := s.vaultRowForSession(sess)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	path, err := sessions.LocalRecord(sess)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	page, err := sessions.ReadPage(r.Context(), sess.Engine, path, 0, 6)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	entries, _ := page.Entries()
+	// The index keeps a compact one-line preview. Detail/copy preserve the
+	// actual prompt's newlines without reading the whole transcript. The
+	// index also skips oversized records, so it cannot identify a missing edge.
+	const promptRunes = 16384
+	head, err := sessions.ReadPageAfter(r.Context(), sess.Engine, path, 0, 1)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	row.FirstPrompt, row.RecentPrompt = "", ""
+	firstTruncated := head.Skipped > 0 || head.End < head.Size
+	if head.Skipped == 0 {
+		firstEntries, _ := head.Entries()
+		for _, e := range firstEntries {
+			if e.Role == "user" {
+				row.FirstPrompt = model.Clip(e.Text, promptRunes)
+				firstTruncated = e.Truncated || utf8.RuneCountInString(e.Text) > promptRunes
+				break
+			}
+		}
+	}
+	recentTruncated := page.Skipped > 0 || page.Start > 0
+recentPrompt:
+	for i := len(page.Records) - 1; i >= 0; i-- {
+		rec := page.Records[i]
+		if rec.Offset < page.SkippedEnd {
+			// A skipped record follows every remaining candidate. Do not
+			// rename an older readable prompt as the physical latest one.
+			break
+		}
+		for j := len(rec.Entries) - 1; j >= 0; j-- {
+			e := rec.Entries[j]
+			if e.Role == "user" {
+				row.RecentPrompt = model.Clip(e.Text, promptRunes)
+				recentTruncated = e.Truncated || utf8.RuneCountInString(e.Text) > promptRunes
+				break recentPrompt
+			}
+		}
+	}
+	turns := []vaultTurn{}
+	previewTruncated := page.Start > 0 || page.Skipped > 0
+	for _, e := range entries {
+		if e.Role == "user" || e.Role == "assistant" {
+			previewTruncated = previewTruncated || e.Truncated || utf8.RuneCountInString(e.Text) > 2000
+			turns = append(turns, vaultTurn{e.Role, model.Clip(e.Text, 2000)})
+		}
+	}
+	if len(turns) > 6 {
+		turns = turns[len(turns)-6:]
+		previewTruncated = true
+	}
+	terminal, holderErr := s.sessionHolderReadOnly(r.Context(), sess)
+	deletable := holderErr == nil
+	reason := ""
+	if holderErr != nil {
+		reason = providers.SessionBusyMessage(holderErr)
+	}
+	indexed, _ := s.sessions.Snapshot()
+	for _, other := range indexed {
+		if other.Engine == sess.Engine && other.ID == sess.ID && sessions.SessionSource(other) != sessions.SessionSource(sess) {
+			deletable, reason = false, "会话 ID 有多个物理来源，只允许删除唯一来源的会话"
+			break
+		}
+	}
+	command, pErr := s.nativeResumeCommand(sess, r.URL.Query().Get("profile"))
+	writeJSON(w, http.StatusOK, vaultDetails{vaultRow: row, FirstPromptTruncated: firstTruncated, RecentPromptTruncated: recentTruncated, LatestTurns: turns, LogPath: sess.Transcript, LogBytes: page.Size, Terminal: terminal.ID, TerminalWS: terminal.WS, Deletable: deletable, DeleteBlockedReason: reason, ResumeCommand: command, ResumeError: errorString(pErr), PreviewTruncated: previewTruncated})
+}
+
+// sessionHolderReadOnly observes ownership for details/show. agentTerminals
+// reconciles exited PTYs, and entry initializes run state; neither belongs in
+// a detail read. Reuse a cached manifest/source pair, or read only the manifest
+// when the hub has not seen the run. Poll and execution keep their normal paths.
+func (s *Server) sessionHolderReadOnly(ctx context.Context, sess sessions.Session) (ptyd.Info, error) {
+	var list []ptyd.Info
+	if s.PTY != nil {
+		// No Spawn or subsequent Get: use one observation even if the daemon
+		// disappears after it answers. History must not start a missing daemon.
+		observer := &ptyd.Client{Socket: s.PTY.Socket}
+		var err error
+		list, err = observer.List()
+		if err != nil {
+			return ptyd.Info{}, err
+		}
+	}
+	for _, info := range list {
+		meta := agentOf(info)
+		if !info.Alive || meta == nil {
+			continue
+		}
+		run := liveRun{ws: info.WS, terminal: info.ID}
+		var e *agentRun
+		if s.agents != nil {
+			s.agents.mu.Lock()
+			e = s.agents.runs[meta.Run]
+			s.agents.mu.Unlock()
+		}
+		if e != nil {
+			e.mu.Lock()
+			run.m = e.manifest
+			if len(e.snap.Agents) > 0 {
+				run.source = e.snap.Agents[0].Source
+			}
+			e.mu.Unlock()
+		} else {
+			var err error
+			run.m, _, err = store.ManifestReadOnlyLimited(meta.Run, 1<<20)
+			if err != nil {
+				return ptyd.Info{}, err
+			}
+		}
+		matches, err := run.matches(sess)
+		if err != nil {
+			return ptyd.Info{}, err
+		}
+		if matches {
+			return info, providers.ErrTaskSessionBusy
+		}
+	}
+	err := providers.SessionBusyReadOnly(ctx, sess.Engine, sess.Home, sess.ID)
+	var held providers.ExternalSessionError
+	if errors.As(err, &held) && held.Where == providers.OwnerArgoTerminal {
+		id := ptyd.TerminalOfShell(list, held.Shell)
+		for _, info := range list {
+			if info.ID == id {
+				return info, err
+			}
+		}
+	}
+	return ptyd.Info{}, err
+}
+
+// vaultRowForSession decorates one session through the same revision-pinned
+// attribution index and profile rules as the history list.
+func (s *Server) vaultRowForSession(sess sessions.Session) (vaultRow, error) {
+	attribution, err := s.vaultDecorator().index()
+	if err != nil {
+		return vaultRow{}, err
+	}
+	runs, err := newestRunsBySession()
+	if err != nil {
+		return vaultRow{}, err
+	}
+	rows := s.attributedVaultRows(attribution, []sessions.Session{sess}, runs)
+	favorites, err := s.sessions.FavoritesReadOnly()
+	if err != nil {
+		return vaultRow{}, err
+	}
+	decorateVaultFavorites(rows, favorites)
+	profiles, err := providers.SnapshotProfiles()
+	if err != nil {
+		return vaultRow{}, err
+	}
+	s.decorateVaultPage(rows, profiles, runs)
+	return rows[0], nil
+}
+func errorString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func (s *Server) sessionLog(w http.ResponseWriter, r *http.Request) {
+	sess, err := s.vaultSession(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	path, err := sessions.LocalRecord(sess)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	f, err := openDownload(path, false)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	// The file tab always asks for a bounded byte range, including 50+ MB logs.
+	if r.Header.Get("Range") == "" && st.Size() > 1<<20 {
+		writeError(w, http.StatusRequestEntityTooLarge, errors.New("大日志请使用字节范围读取"))
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	w.Header().Set("Cache-Control", "private, no-store")
+	http.ServeContent(w, r, filepath.Base(path), st.ModTime(), io.NewSectionReader(f, 0, st.Size()))
+}
+
+func (s *Server) sessionDeleteGuard(sess sessions.Session) func() (func(), error) {
+	return func() (func(), error) {
+		release, err := providers.LockTaskLaunch()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := s.sessionHolder(sess); err != nil {
+			release()
+			return nil, err
+		}
+		return release, nil
+	}
+}
+
+func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Engine  string `json:"engine"`
+		Source  string `json:"source"`
+		Confirm bool   `json:"confirm"`
+	}
+	if err := decode(r, 4096, &body); err != nil {
+		fail(w, err)
+		return
+	}
+	if !body.Confirm || body.Source == "" || body.Engine != "claude" && body.Engine != "codex" {
+		fail(w, invalid("删除本地会话需要明确 engine、source 和 confirm:true"))
+		return
+	}
+	q := r.URL.Query()
+	q.Set("engine", body.Engine)
+	q.Set("source", body.Source)
+	r.URL.RawQuery = q.Encode()
+	sess, err := s.vaultSession(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if body.Source != sessions.SessionSource(sess) {
+		writeError(w, http.StatusConflict, sessions.ErrDeleteSourceChanged)
+		return
+	}
+	// Wait for a running scan before taking the cross-process launch lock:
+	// a cold scan can take minutes, and blocking `task start` and resume
+	// launches on it is unnecessary. The scan gate stays held through the
+	// check and the removal, so no scan can rewrite the record states.
+	entry, err := s.sessions.Delete(r.Context(), sess.Engine, sess.ID, body.Source, s.sessionDeleteGuard(sess))
+	if err != nil {
+		if errors.Is(err, sessions.ErrDeleteSourceChanged) {
+			writeError(w, http.StatusConflict, err)
+		} else if errors.Is(err, providers.ErrTaskSessionBusy) {
+			writeSessionBusy(w, err, "")
+		} else {
+			fail(w, err)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "trash": entry.Token, "expiresAt": entry.ExpiresAt})
+}
+
+func (s *Server) listSessionTrash(w http.ResponseWriter, r *http.Request) {
+	limit, err := vaultInt(r, "limit", sessions.TrashPageDefault, sessions.TrashPageMax)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	offset, err := vaultInt(r, "offset", 0, 1000000)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	page, err := s.sessions.ListTrash(offset, limit)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *Server) restoreSessionTrash(w http.ResponseWriter, r *http.Request) {
+	entry, err := s.sessions.Restore(r.Context(), r.PathValue("token"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			err = fmt.Errorf("回收站记录不存在或已过期：%w", err)
+		}
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"restored": true, "id": entry.ID, "engine": entry.Engine})
+}
+
+// sessionLocation reveals only the log's own directory or the recorded cwd.
+// It never accepts a caller path and never follows directory entry symlinks.
+func (s *Server) sessionLocation(w http.ResponseWriter, r *http.Request) {
+	sess, err := s.vaultSession(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	log, err := sessions.LocalRecord(sess)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	dir := filepath.Dir(log)
+	switch r.URL.Query().Get("kind") {
+	case "", "log":
+	case "cwd":
+		if !filepath.IsAbs(sess.CWD) {
+			fail(w, invalid("会话没有工作目录"))
+			return
+		}
+		dir, err = filepath.EvalSymlinks(sess.CWD)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+	default:
+		fail(w, invalid("kind 只能是 log 或 cwd"))
+		return
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(201)
+	if err != nil && !errors.Is(err, io.EOF) {
+		fail(w, err)
+		return
+	}
+	truncated := len(entries) > 200
+	if truncated {
+		entries = entries[:200]
+	}
+	type item struct {
+		Name     string `json:"name"`
+		Dir      bool   `json:"dir"`
+		Selected bool   `json:"selected"`
+	}
+	items := make([]item, 0, min(200, len(entries)+1))
+	if r.URL.Query().Get("kind") != "cwd" {
+		items = append(items, item{filepath.Base(log), false, true})
+	}
+	for _, e := range entries {
+		if filepath.Join(dir, e.Name()) == log && len(items) > 0 && items[0].Selected {
+			continue
+		}
+		if len(items) == 200 {
+			truncated = true
+			break
+		}
+		items = append(items, item{e.Name(), e.IsDir(), filepath.Join(dir, e.Name()) == log})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Selected != items[j].Selected {
+			return items[i].Selected
+		}
+		if items[i].Dir != items[j].Dir {
+			return items[i].Dir
+		}
+		return items[i].Name < items[j].Name
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"path": dir, "items": items, "truncated": truncated, "logPath": sess.Transcript})
+}

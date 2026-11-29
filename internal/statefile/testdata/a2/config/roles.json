@@ -1,0 +1,16 @@
+{
+  "roles": [
+    {
+      "name": "tester",
+      "cli": "Claude Code",
+      "desc": "专门跑测试",
+      "autonomy": "workspace"
+    },
+    {
+      "name": "reviewer",
+      "cli": "Codex",
+      "desc": "只读审查",
+      "autonomy": "readonly"
+    }
+  ]
+}

@@ -1,0 +1,151 @@
+package state
+
+import (
+	"testing"
+	"time"
+
+	"loom/internal/agent/model"
+)
+
+var t0 = time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
+
+func at(s float64) time.Time { return t0.Add(time.Duration(s * float64(time.Second))) }
+
+func TestWorkingToDoneIsDebouncedWaitingAndErrorAreImmediate(t *testing.T) {
+	var tr Tracker
+	if v := tr.Update(Result{State: Working, At: at(0)}, at(0)); v.State != Working || !v.StateStartedAt.Equal(at(0)) {
+		t.Fatalf("start: %+v", v)
+	}
+	if v := tr.Update(Result{State: Done, At: at(1)}, at(1)); v.State != Working || !v.Settling {
+		t.Fatalf("done shown before 1.5s: %+v", v)
+	}
+	// Working again inside the window cancels the pending done.
+	if v := tr.Update(Result{State: Working, At: at(0)}, at(2)); v.State != Working || v.Settling {
+		t.Fatalf("bounce: %+v", v)
+	}
+	tr.Update(Result{State: Done, At: at(3)}, at(3))
+	if v := tr.Update(Result{State: Done, At: at(3)}, at(4.4)); v.State != Working {
+		t.Fatalf("done at 1.4s: %+v", v)
+	}
+	v := tr.Update(Result{State: Done, At: at(3)}, at(4.5))
+	if v.State != Done || !v.StateStartedAt.Equal(at(3)) || !v.Unread || v.Attention != 2 || v.Text != "已完成" {
+		t.Fatalf("done at 1.5s: %+v", v)
+	}
+	tr.Update(Result{State: Working, At: at(5)}, at(5))
+	if v := tr.Update(Result{State: Waiting, At: at(6)}, at(6)); v.State != Waiting || v.Attention != 5 || v.Text != "等你回答" {
+		t.Fatalf("waiting: %+v", v)
+	}
+	tr.Update(Result{State: Working, At: at(7)}, at(7))
+	if v := tr.Update(Result{State: Error, Upstream: true, At: at(8)}, at(8)); v.State != Error || v.Attention != 4 || v.Text != "上游出错" {
+		t.Fatalf("error: %+v", v)
+	}
+}
+
+func TestSeenUnreadAndAttentionOrder(t *testing.T) {
+	var tr Tracker
+	tr.Update(Result{State: Done, At: at(0)}, at(0))
+	if v := tr.Update(Result{State: Done, At: at(0)}, at(1)); !v.Unread || v.Attention != 2 {
+		t.Fatalf("unseen done: %+v", v)
+	}
+	if v := tr.Update(Result{State: Done, At: at(0)}, t0.Add(UnreadFor+time.Second)); v.Attention != 0 || !v.Unread {
+		t.Fatalf("unseen done after 30 minutes ranks as idle: %+v", v)
+	}
+	tr.Seen(at(2))
+	if v := tr.Update(Result{State: Done, At: at(0)}, at(3)); v.Unread || v.Attention != 0 {
+		t.Fatalf("seen: %+v", v)
+	}
+	var idle Tracker
+	if v := idle.Update(Result{State: Done}, at(0)); v.Unread || v.Text != "空闲" || v.Attention != 0 {
+		t.Fatalf("idle: %+v", v)
+	}
+	if rank := Attention(Waiting, false, at(0), at(0)); rank != 0 {
+		t.Fatalf("viewed waiting question still ranks as a reminder: %d", rank)
+	}
+	order := []int{Attention(Waiting, true, at(0), at(0)), Attention(Error, false, at(0), at(0)), Attention(Done, true, at(0), at(0)), Attention(Working, false, at(0), at(0)), Attention(Done, false, at(0), at(0))}
+	for i := 1; i < len(order); i++ {
+		if order[i] >= order[i-1] {
+			t.Fatalf("attention order %v", order)
+		}
+	}
+}
+
+func TestResetIgnoresEarlierEvidence(t *testing.T) {
+	stuck := model.Snapshot{Agents: []model.Agent{{ID: "root", Status: model.Active, StatusAt: at(0), Ask: &model.Ask{Kind: "question", At: at(1)}}}}
+	var tr Tracker
+	if v := tr.Update(Of(stuck, tr.ResetAt, at(2)), at(2)); v.State != Waiting {
+		t.Fatalf("before reset: %+v", v)
+	}
+	tr.Reset(at(3))
+	v := tr.Update(Of(stuck, tr.ResetAt, at(4)), at(4))
+	if v.State != Done || v.Unread || !v.StateStartedAt.Equal(at(3)) {
+		t.Fatalf("after reset: %+v", v)
+	}
+	// New evidence counts again.
+	stuck.Agents[0].StatusAt = at(5)
+	if v := tr.Update(Of(stuck, tr.ResetAt, at(5)), at(5)); v.State != Working {
+		t.Fatalf("new prompt after reset: %+v", v)
+	}
+}
+
+func TestOfMapsNativeStatuses(t *testing.T) {
+	cases := []struct {
+		lead model.Agent
+		want State
+		text string
+	}{
+		{model.Agent{Status: model.Active, StatusAt: at(1)}, Working, "运行中"},
+		{model.Agent{Status: model.Done, StatusAt: at(1)}, Done, "已完成"},
+		{model.Agent{Status: model.Done, StatusAt: at(1), Interrupted: true}, Done, "已中断"},
+		{model.Agent{Status: model.Stopped, StatusAt: at(1)}, Done, "已中断"},
+		{model.Agent{Status: model.Failed, StatusAt: at(1)}, Error, "出错"},
+		{model.Agent{Status: model.Failed, StatusAt: at(1), Upstream: true}, Error, "上游出错"},
+		{model.Agent{Status: model.Unknown}, Done, "空闲"},
+		// A question of an agent that ended cannot be answered.
+		{model.Agent{Status: model.Stopped, StatusAt: at(1), Ask: &model.Ask{At: at(0)}}, Done, "已中断"},
+	}
+	for i, c := range cases {
+		r := Of(model.Snapshot{Agents: []model.Agent{c.lead}}, time.Time{}, at(2))
+		if r.State != c.want || Text(r) != c.text {
+			t.Fatalf("case %d: %+v %q", i, r, Text(r))
+		}
+	}
+	// A member's question makes the run wait.
+	s := model.Snapshot{Agents: []model.Agent{{Status: model.Active, StatusAt: at(1)}, {ParentID: "x", Status: model.Active, Ask: &model.Ask{At: at(1)}}}}
+	if Of(s, time.Time{}, at(2)).State != Waiting {
+		t.Fatal("member question is not waiting")
+	}
+}
+
+func TestDetachedTaskMembersDoNotOccupyLeadCLI(t *testing.T) {
+	for _, kind := range []string{"task:dscc", "task:gemcc", "external:gemcc", "external:altcc", "worker"} {
+		t.Run(kind, func(t *testing.T) {
+			s := model.Snapshot{Agents: []model.Agent{
+				{ID: "lead", Status: model.Done, StatusAt: at(2)},
+				{ID: "member", Kind: kind, Status: model.Active, StatusAt: at(1)},
+			}}
+			want := Done
+			if kind == "worker" {
+				want = Working
+			}
+			if got := Of(s, time.Time{}, at(3)); got.State != want {
+				t.Fatalf("idle CLI with running member: %+v, want %s", got, want)
+			}
+			s.Agents[0].Status = model.Active
+			if got := Of(s, time.Time{}, at(3)); got.State != Working {
+				t.Fatalf("working CLI: %+v", got)
+			}
+			s.Agents[1].Ask = &model.Ask{At: at(2)}
+			if kind == "worker" {
+				want = Waiting
+			} else {
+				want = Working
+			}
+			if got := Of(s, time.Time{}, at(3)); got.State != want {
+				t.Fatalf("member question: %+v, want %s", got, want)
+			}
+			if s.Agents[1].Status != model.Active {
+				t.Fatal("state derivation changed member card")
+			}
+		})
+	}
+}

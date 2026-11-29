@@ -1,0 +1,1398 @@
+package sessions
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"loom/internal/agent/providers"
+	"loom/internal/procid"
+	"loom/internal/testisolate"
+)
+
+// fakeProcesses replaces the process table for one test. The returned map
+// may be changed between rounds.
+func fakeProcesses(t *testing.T, procs ...procid.Info) map[int]procid.Info {
+	t.Helper()
+	table := map[int]procid.Info{}
+	for _, p := range procs {
+		p.UID = uint32(os.Getuid())
+		table[p.PID] = p
+	}
+	oldList, oldRead, oldExists := listPIDs, readProcess, exists
+	exists = func(pid int) bool { _, ok := table[pid]; return ok }
+	listPIDs = func() (procid.Listing, bool) {
+		var l procid.Listing
+		for pid := range table {
+			l.PIDs = append(l.PIDs, pid)
+		}
+		return l, true // no Step: every round is a full listing
+	}
+	readProcess = func(pid int, _ func(procid.Info) bool) (procid.Info, bool) {
+		p, ok := table[pid]
+		return p, ok
+	}
+	t.Cleanup(func() { listPIDs, readProcess, exists = oldList, oldRead, oldExists })
+	return table
+}
+
+// onlyProcesses keeps the real /proc but only the given pids, so a test never
+// binds the user's own CLIs.
+func onlyProcesses(t *testing.T, pids ...int) {
+	t.Helper()
+	old := listPIDs
+	listPIDs = func() (procid.Listing, bool) { return procid.Listing{PIDs: pids}, true }
+	t.Cleanup(func() { listPIDs = old })
+}
+
+// register writes a Claude registry entry the way Claude Code 2.1.289 does
+// (field set of a real ~/.claude/sessions/<pid>.json, values replaced).
+func register(t *testing.T, home string, pid int, fields map[string]any) {
+	t.Helper()
+	entry := map[string]any{
+		"pid": pid, "sessionId": "", "cwd": "/work/repo", "startedAt": 1793876309758,
+		"procStart": "", "version": "2.1.289", "peerProtocol": 1,
+		"peerFeatures": []string{"notify_idle"}, "kind": "interactive", "entrypoint": "cli",
+		"pidDomain": "linux:x:pid:[4026531836]", "messagingSocketPath": "/run/user/1/cc-socks/1.sock",
+		"name": "repo-1", "nameSource": "derived", "nameSince": 1793876309758,
+		"updatedAt": 1793876310577, "status": "busy", "statusUpdatedAt": 1793876310577,
+	}
+	for k, v := range fields {
+		if v == nil {
+			delete(entry, k)
+		} else {
+			entry[k] = v
+		}
+	}
+	b, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(home, "sessions", fmt.Sprintf("%d.json", pid)), string(b))
+}
+
+func liveRecord(t *testing.T, home, cwd, id, title string) string {
+	t.Helper()
+	path := filepath.Join(home, "projects", providers.ClaudeProjectPath(cwd), id+".jsonl")
+	writeFile(t, path, ""+
+		`{"type":"user","sessionId":"`+id+`","cwd":"`+cwd+`","timestamp":"2026-11-05T10:00:00Z","message":{"role":"user","content":"看看这个仓库"}}`+"\n"+
+		`{"type":"ai-title","sessionId":"`+id+`","aiTitle":"`+title+`"}`+"\n")
+	return path
+}
+
+func byID(rep ExternalReport) map[string]External {
+	out := map[string]External{}
+	for _, s := range rep.Sessions {
+		out[s.ID] = s
+	}
+	return out
+}
+
+const (
+	sidBusy    = "11111111-0000-4000-8000-000000000001"
+	sidWaiting = "11111111-0000-4000-8000-000000000002"
+	sidIdle    = "11111111-0000-4000-8000-000000000003"
+	sidReused  = "11111111-0000-4000-8000-000000000004"
+	sidBg      = "11111111-0000-4000-8000-000000000005"
+	sidOwned   = "11111111-0000-4000-8000-000000000006"
+	sidPane    = "11111111-0000-4000-8000-000000000007"
+	sidPaneBg  = "11111111-0000-4000-8000-000000000008"
+)
+
+func TestExternalClaudeRegistry(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	claude := filepath.Join(home, ".claude")
+	cwd := "/work/repo"
+	path := liveRecord(t, claude, cwd, sidBusy, "登录失败排查")
+	register(t, claude, 101, map[string]any{"sessionId": sidBusy, "procStart": "s101", "status": "busy", "entrypoint": "sdk-cli"})
+	register(t, claude, 102, map[string]any{"sessionId": sidWaiting, "procStart": "s102", "status": "waiting", "waitingFor": "permission prompt"})
+	// A session that has not written its transcript yet is still live.
+	register(t, claude, 103, map[string]any{"sessionId": sidIdle, "procStart": "s103", "status": "idle", "waitingFor": "stale"})
+	// The pid now belongs to another process: not this session any more.
+	register(t, claude, 104, map[string]any{"sessionId": sidReused, "procStart": "old-start"})
+	// --bg jobs belong to Argo's background group.
+	register(t, claude, 105, map[string]any{"sessionId": sidBg, "procStart": "s105", "kind": "bg"})
+	register(t, claude, 106, map[string]any{"sessionId": sidOwned, "procStart": "s106"})
+	// A process that exited leaves its file behind.
+	register(t, claude, 107, map[string]any{"sessionId": "11111111-0000-4000-8000-000000000009", "procStart": "s107"})
+	// Unrecognized formats are counted, never guessed.
+	register(t, claude, 110, map[string]any{"sessionId": "11111111-0000-4000-8000-00000000000a", "procStart": "s110", "kind": nil})
+	register(t, claude, 111, map[string]any{"sessionId": "11111111-0000-4000-8000-00000000000b", "procStart": "s111", "status": "thinking"})
+	register(t, claude, 112, map[string]any{"sessionId": "--dangerous", "procStart": "s112"})
+	register(t, claude, 113, map[string]any{"sessionId": "11111111-0000-4000-8000-00000000000c", "procStart": nil})
+	register(t, claude, 114, map[string]any{"sessionId": "11111111-0000-4000-8000-00000000000d", "procStart": "s114", "pid": 999})
+	writeFile(t, filepath.Join(claude, "sessions", "115.json"), "{not json")
+	writeFile(t, filepath.Join(claude, "sessions", "0116.json"), "{}") // Claude ignores non-canonical names
+	writeFile(t, filepath.Join(claude, "sessions", "101.f8eb.key"), "secret")
+
+	var procs []procid.Info
+	for _, pid := range []int{101, 102, 103, 104, 105, 106, 110, 111, 112, 113, 114} {
+		procs = append(procs, procid.Info{PID: pid, PPID: 1, PGID: pid, TPGID: pid, Session: pid, Name: "claude", Start: fmt.Sprintf("s%d", pid)})
+	}
+	fakeProcesses(t, procs...)
+
+	owned := []providers.ArgoSession{{Engine: "claude", ID: sidOwned, Active: true}}
+	rep, err := src.External(context.Background(), owned, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Supported || rep.Unrecognized != 6 {
+		t.Fatalf("report: supported=%v unrecognized=%d", rep.Supported, rep.Unrecognized)
+	}
+	got := byID(rep)
+	if len(got) != 3 {
+		t.Fatalf("sessions: %+v", rep.Sessions)
+	}
+	busy := got[sidBusy]
+	if !busy.Live || busy.Evidence != "claude-registry" || busy.Status != "busy" || busy.PID != 101 ||
+		busy.Entrypoint != "sdk-cli" || busy.Title != "登录失败排查" || busy.Transcript != path || busy.CWD != cwd || busy.Home != claude {
+		t.Fatalf("busy row: %+v", busy)
+	}
+	if w := got[sidWaiting]; w.Status != "waiting" || w.WaitingFor != "permission prompt" || w.Title != "" || w.Transcript != "" {
+		t.Fatalf("waiting row: %+v", w)
+	}
+	if i := got[sidIdle]; i.Status != "idle" || i.WaitingFor != "" {
+		t.Fatalf("idle row keeps a waitingFor: %+v", i)
+	}
+	// The reused pid's process is some other Claude CLI whose session no
+	// evidence proves; the unrecognized files are counted once, above.
+	if len(rep.Unbound) != 1 || rep.Unbound["claude"] != 1 {
+		t.Fatalf("unbound: %v", rep.Unbound)
+	}
+
+	// An owner that is no longer running does not hide a live session: the
+	// user resumed an ended Argo conversation in their own terminal.
+	owned[0].Active = false
+	rep, err = src.External(context.Background(), owned, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := byID(rep)[sidOwned]; !ok {
+		t.Fatalf("inactive owner hid a live session: %+v", rep.Sessions)
+	}
+}
+
+// A CLI in the foreground of an Argo terminal is that terminal's agent in the
+// sidebar; a background job in the same terminal is not.
+func TestExternalSkipsArgoTerminalForeground(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	claude := filepath.Join(home, ".claude")
+	register(t, claude, 20, map[string]any{"sessionId": sidPane, "procStart": "s20"})
+	register(t, claude, 30, map[string]any{"sessionId": sidPaneBg, "procStart": "s30"})
+	register(t, claude, 40, map[string]any{"sessionId": sidBusy, "procStart": "s40"})
+	fakeProcesses(t,
+		procid.Info{PID: 10, PPID: 1, PGID: 10, Session: 10, Name: "argo", Argv: []string{"/opt/argo", "ptyd"}, Start: "s10"},
+		procid.Info{PID: 11, PPID: 10, PGID: 11, Session: 11, TPGID: 20, Name: "bash", Start: "s11"},
+		procid.Info{PID: 20, PPID: 11, PGID: 20, Session: 11, TPGID: 20, Name: "claude", Start: "s20"},
+		procid.Info{PID: 30, PPID: 11, PGID: 30, Session: 11, TPGID: 20, Name: "claude", Start: "s30"},
+		// A foreground CLI in a terminal of something else than ptyd.
+		procid.Info{PID: 39, PPID: 1, PGID: 39, Session: 39, TPGID: 40, Name: "tmux: server", Argv: []string{"tmux"}, Start: "s39"},
+		procid.Info{PID: 40, PPID: 39, PGID: 40, Session: 39, TPGID: 40, Name: "claude", Start: "s40"},
+	)
+	rep, err := src.External(context.Background(), nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := byID(rep)
+	if _, ok := got[sidPane]; ok || len(got) != 2 || !got[sidPaneBg].Live || !got[sidBusy].Live {
+		t.Fatalf("sessions: %+v", rep.Sessions)
+	}
+}
+
+// codexScript is a fake Codex CLI: a shell script named codex (so comm and
+// the interpreter's script argument both say codex) that holds its rollout
+// open on fd 3, the evidence BindManualSession reads from /proc.
+func codexScript(t *testing.T, dir, rollout string) *exec.Cmd {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "codex")
+	body := "#!/bin/sh\nsleep 60\n"
+	if rollout != "" {
+		body = "#!/bin/sh\nexec 3<\"$1\"\nsleep 60\n"
+	}
+	if err := os.WriteFile(bin, []byte(body), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin, rollout)
+	cmd.Dir = dir
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	return cmd
+}
+
+func waitHolds(t *testing.T, pid int, path string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if slices.Contains(procid.FDs(pid), path) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("pid %d never opened %s", pid, path)
+}
+
+func TestExternalCodexBoundByOpenRollout(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process listing is Linux-only")
+	}
+	ix, home, _ := newIndex(t)
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	cwd, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "019a5f00-0000-7000-8000-000000000001"
+	rollout := filepath.Join(home, ".codex", "sessions", "2026", "11", "05", "rollout-2026-11-05T10-00-00-"+id+".jsonl")
+	writeFile(t, rollout, ""+
+		`{"timestamp":"2026-11-05T10:00:00Z","type":"session_meta","payload":{"id":"`+id+`","cwd":"`+cwd+`"}}`+"\n"+
+		`{"timestamp":"2026-11-05T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"修一下构建"}]}}`+"\n")
+	// An idle CLI keeps an old rollout open without a registry heartbeat.
+	oldRecord := time.Now().Add(-4 * time.Hour)
+	if err := os.Chtimes(rollout, oldRecord, oldRecord); err != nil {
+		t.Fatal(err)
+	}
+	bound := codexScript(t, cwd, rollout)
+	waitHolds(t, bound.Process.Pid, rollout)
+	unbound := codexScript(t, cwd, "")
+	onlyProcesses(t, bound.Process.Pid, unbound.Process.Pid)
+
+	rep, err := src.External(context.Background(), nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, ok := byID(rep)[id]
+	if !ok || len(rep.Sessions) != 1 {
+		t.Fatalf("sessions: %+v", rep.Sessions)
+	}
+	if !s.Live || s.Engine != "codex" || s.Evidence != "process-fd" || s.PID != bound.Process.Pid ||
+		s.Title != "修一下构建" || s.Transcript != rollout || s.Home != filepath.Join(home, ".codex") || s.Status != "" {
+		t.Fatalf("codex row: %+v", s)
+	}
+	if !s.Updated.Before(time.Now().Add(-RecentlyEnded)) || !s.StatusAt.IsZero() {
+		t.Fatalf("idle Codex fixture must carry old activity without a heartbeat: %+v", s)
+	}
+	if rep.Unbound["codex"] != 0 {
+		t.Fatalf("unbound: %v", rep.Unbound)
+	}
+
+	// The same CLI under an active Argo task is Argo's, not external.
+	rep, err = src.External(context.Background(), []providers.ArgoSession{{Engine: "codex", ID: id, Active: true}}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := byID(rep)[id]; ok {
+		t.Fatalf("owned codex session listed: %+v", rep.Sessions)
+	}
+}
+
+func TestAutomationHomesDoNotLetAForeignCopyShadowTheSession(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	sid := "019a5f00-0000-7000-8000-000000000099"
+	local := filepath.Join(home, ".codex", "sessions", "2026", "11", "12", "rollout-"+sid+".jsonl")
+	foreign := filepath.Join(t.TempDir(), ".codex", "sessions", "2026", "11", "12", "rollout-"+sid+".jsonl")
+	for _, file := range []string{local, foreign} {
+		writeFile(t, file, `{"type":"session_meta","payload":{"id":"`+sid+`","cwd":"/work/project"}}`+"\n"+`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"finish"}]}}`+"\n")
+	}
+	fakeProcesses(t, procid.Info{PID: 101, PPID: 1, PGID: 101, TPGID: 101, Name: "codex", Argv: []string{"codex"}, Start: "s101"}, procid.Info{PID: 102, PPID: 1, PGID: 102, TPGID: 102, Name: "codex", Argv: []string{"codex"}, Start: "s102"})
+	old := bindSession
+	t.Cleanup(func() { bindSession = old })
+	bindSession = func(engine string, procs []providers.ForegroundProcess) (providers.ManualSession, bool) {
+		file := local
+		if procs[0].PID == 101 {
+			file = foreign
+		}
+		return providers.ManualSession{Engine: engine, ID: sid, CWD: "/work/project", Transcript: file, Binding: "process-fd"}, true
+	}
+	rep, err := NewLiveInHomes(ix).External(context.Background(), nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row := byID(rep)[sid]; !row.Live || row.PID != 102 || row.Transcript != local {
+		t.Fatalf("foreign native home shadowed the configured conversation: %+v", row)
+	}
+	// Sidebar discovery retains its existing broad view.
+	rep, err = NewLive(ix).External(context.Background(), nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row := byID(rep)[sid]; row.PID != 101 || row.Transcript != foreign {
+		t.Fatalf("unscoped sidebar discovery changed: %+v", row)
+	}
+}
+
+func TestExternalRecentlyEnded(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	claude := filepath.Join(home, ".claude")
+	recent := "22222222-0000-4000-8000-000000000001"
+	old := "22222222-0000-4000-8000-000000000002"
+	argo := "22222222-0000-4000-8000-000000000003"
+	live := "22222222-0000-4000-8000-000000000004"
+	for _, id := range []string{recent, old, argo, live} {
+		liveRecord(t, claude, "/work/repo", id, "会话 "+id[len(id)-1:])
+	}
+	now := time.Now()
+	stale := now.Add(-2 * RecentlyEnded)
+	if err := os.Chtimes(filepath.Join(claude, "projects", providers.ClaudeProjectPath("/work/repo"), old+".jsonl"), stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	register(t, claude, 50, map[string]any{"sessionId": live, "procStart": "s50"})
+	fakeProcesses(t, procid.Info{PID: 50, PPID: 1, PGID: 50, Name: "claude", Start: "s50"})
+	if err := ix.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Any Argo owner, even an ended one, keeps its conversation out of the
+	// ended rows: it is in Argo's own history.
+	rep, err := src.External(context.Background(), []providers.ArgoSession{{Engine: "claude", ID: argo}}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := byID(rep)
+	if len(got) != 2 {
+		t.Fatalf("sessions: %+v", rep.Sessions)
+	}
+	if e := got[recent]; e.Live || e.Evidence != "transcript" || e.Title != "会话 1" {
+		t.Fatalf("ended row: %+v", e)
+	}
+	if !got[live].Live || rep.Sessions[0].ID != live {
+		t.Fatalf("live row must come first, once: %+v", rep.Sessions)
+	}
+}
+
+func TestExternalProcessListFailure(t *testing.T) {
+	ix, _, _ := newIndex(t)
+	old := listPIDs
+	listPIDs = func() (procid.Listing, bool) { return procid.Listing{}, false }
+	t.Cleanup(func() { listPIDs = old })
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	rep, err := src.External(context.Background(), nil, time.Now())
+	if err == nil || rep.Supported || len(rep.Sessions) != 0 {
+		t.Fatalf("report = %+v, %v", rep, err)
+	}
+}
+
+// Touch updates one record file and nothing else: a second transcript in the
+// same home stays unknown until a scan lists the directory.
+func TestTouchReadsOneFileWithoutListing(t *testing.T) {
+	ix, home, cache := newIndex(t)
+	claude := filepath.Join(home, ".claude")
+	a := liveRecord(t, claude, "/work/repo", sidBusy, "第一个")
+	liveRecord(t, claude, "/work/repo", sidIdle, "第二个")
+	ctx := context.Background()
+	s, ok, err := ix.Touch(ctx, "claude", claude, a)
+	if err != nil || !ok || s.ID != sidBusy || s.Title != "第一个" || s.Messages != 1 || s.Transcript != a {
+		t.Fatalf("touch = %+v %v %v", s, ok, err)
+	}
+	ix.mu.Lock()
+	all := ix.sessions()
+	ix.mu.Unlock()
+	if len(all) != 1 || all[0].ID != sidBusy {
+		t.Fatalf("touch listed the directory: %+v", all)
+	}
+
+	appendFile(t, a, `{"type":"user","sessionId":"`+sidBusy+`","cwd":"/work/repo","timestamp":"2026-11-05T10:05:00Z","message":{"role":"user","content":"再看一下"}}`+"\n")
+	if s, ok, _ = ix.Touch(ctx, "claude", claude, a); !ok || s.Messages != 2 {
+		t.Fatalf("incremental touch = %+v %v", s, ok)
+	}
+
+	// Only the home's own record layout is accepted.
+	for _, bad := range []string{
+		filepath.Join(home, "elsewhere.jsonl"),
+		filepath.Join(claude, "sessions", "101.jsonl"),
+		filepath.Join(claude, "projects", "x", "y", "z.jsonl"),
+		filepath.Join(claude, "projects", "..", "projects", "x.jsonl"),
+	} {
+		writeFile(t, bad, `{"type":"user","sessionId":"x","message":{"content":"hi"}}`+"\n")
+		if _, ok, err := ix.Touch(ctx, "claude", claude, bad); ok || err != nil {
+			t.Fatalf("touch accepted %s", bad)
+		}
+	}
+
+	// The next scan persists what Touch read, even when the scan itself
+	// finds nothing new: Touch has already read every record file.
+	if _, ok, err := ix.Touch(ctx, "claude", claude, filepath.Join(claude, "projects", providers.ClaudeProjectPath("/work/repo"), sidIdle+".jsonl")); !ok || err != nil {
+		t.Fatalf("touch second: %v %v", ok, err)
+	}
+	if err := ix.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(cache, "index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c cacheFile
+	if err := json.Unmarshal(b, &c); err != nil || c.Files[a] == nil || c.Files[a].Messages != 2 {
+		t.Fatalf("cache after scan: %v %+v", err, c.Files[a])
+	}
+}
+
+func TestRecordHome(t *testing.T) {
+	for _, tc := range []struct{ engine, path, want string }{
+		{"claude", "/h/.claude/projects/-w/x.jsonl", "/h/.claude"},
+		{"claude", "/h/.claude/x.jsonl", ""},
+		{"codex", "/h/.codex/sessions/2026/11/05/rollout-x.jsonl", "/h/.codex"},
+		{"codex", "/h/.codex/archived_sessions/rollout-x.jsonl", ""},
+		{"codex", "", ""},
+	} {
+		if got := recordHome(tc.engine, tc.path); got != tc.want {
+			t.Errorf("recordHome(%s, %s) = %q, want %q", tc.engine, tc.path, got, tc.want)
+		}
+	}
+}
+
+// Between full listings a round reads only the pids allocated since the round
+// before last; a wrap of the pid space brings the full listing back.
+func TestLiveListsOnlyNewPIDs(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	claude := filepath.Join(home, ".claude")
+	table := map[int]procid.Info{}
+	put := func(pid int, sid string) {
+		table[pid] = procid.Info{PID: pid, PPID: 1, PGID: pid, Name: "claude", UID: uint32(os.Getuid()), Start: fmt.Sprintf("s%d", pid)}
+		if sid != "" {
+			register(t, claude, pid, map[string]any{"sessionId": sid, "procStart": fmt.Sprintf("s%d", pid)})
+		}
+	}
+	cursor, full, above := 0, 0, []int{}
+	oldList, oldIn, oldLast, oldRead, oldExists := listPIDs, listPIDsIn, lastPID, readProcess, exists
+	t.Cleanup(func() {
+		listPIDs, listPIDsIn, lastPID, readProcess, exists = oldList, oldIn, oldLast, oldRead, oldExists
+	})
+	exists = func(pid int) bool { _, ok := table[pid]; return ok }
+	listPIDs = func() (procid.Listing, bool) {
+		full++
+		l := procid.Listing{Step: 258}
+		for pid := range table {
+			l.PIDs = append(l.PIDs, pid)
+		}
+		return l, true
+	}
+	listPIDsIn = func(min, max int, step int64) ([]int, bool) {
+		above = append(above, min, max)
+		var out []int
+		for pid := range table {
+			if pid > min && pid <= max {
+				out = append(out, pid)
+			}
+		}
+		return out, step == 258
+	}
+	lastPID = func() (int, bool) { return cursor, true }
+	readProcess = func(pid int, _ func(procid.Info) bool) (procid.Info, bool) {
+		p, ok := table[pid]
+		return p, ok
+	}
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	now := time.Now()
+	round := func() map[string]External {
+		t.Helper()
+		now = now.Add(5 * time.Second)
+		rep, err := src.External(context.Background(), nil, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return byID(rep)
+	}
+
+	// Pids chosen off the rotation's turn in the rounds that check them.
+	put(101, sidBusy)
+	cursor = 101
+	round() // first: full
+	cursor = 111
+	round() // no cursor from the round before last yet: full
+	if full != 2 || len(above) != 0 {
+		t.Fatalf("full=%d above=%v", full, above)
+	}
+	// A CLI that started since: found by reading only from the cursor of
+	// the round before last (101) to the current one (131).
+	put(121, sidIdle)
+	cursor = 131
+	if got := round(); !got[sidIdle].Live || !got[sidBusy].Live {
+		t.Fatalf("new CLI missed: %+v", got)
+	}
+	if full != 2 || len(above) != 2 || above[0] != 101 || above[1] != 131 {
+		t.Fatalf("full=%d above=%v", full, above)
+	}
+	// A registered CLI stops being live at once; its exit stays available
+	// for the new recently-ended observation window.
+	delete(table, 101)
+	if got := round(); got[sidBusy].Live || got[sidBusy].EndedAt.IsZero() || !got[sidIdle].Live {
+		t.Fatalf("CLI exit did not retain the observed transition: %+v", got)
+	}
+	// The pid space wrapped: new pids are low again, and only a full
+	// listing sees them.
+	put(5, sidWaiting)
+	cursor = 6
+	if got := round(); !got[sidWaiting].Live || full != 3 {
+		t.Fatalf("after wrap: full=%d %+v", full, got)
+	}
+
+	// A known process that exec'd into an agent CLI after its young window
+	// is seen on its turn of the rotation.
+	table[7] = procid.Info{PID: 7, PPID: 1, PGID: 7, Name: "bash", UID: uint32(os.Getuid()), Start: "s7"}
+	cursor = 8
+	for i := 0; i < 3; i++ {
+		round()
+	}
+	table[7] = procid.Info{PID: 7, PPID: 1, PGID: 7, TPGID: 7, Name: "claude", UID: uint32(os.Getuid()), Start: "s7"}
+	seen := -1
+	for i := 0; i < procRotation && seen < 0; i++ {
+		rep, err := src.External(context.Background(), nil, now.Add(time.Duration(i+1)*5*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Unbound["claude"] == 1 {
+			seen = i
+		}
+	}
+	if seen < 0 {
+		t.Fatalf("exec'd CLI not seen within %d rounds", procRotation)
+	}
+}
+
+// A live row's entry comes from the index: a file it does not hold yet is
+// read once, later changes arrive with the index's scans and are looked up
+// on the file's turn of the record rotation. The file's mtime moves Updated
+// every round.
+func TestLiveTakesRecordsFromTheIndex(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	claude := filepath.Join(home, ".claude")
+	path := liveRecord(t, claude, "/work/repo", sidBusy, "第一版")
+	register(t, claude, 60, map[string]any{"sessionId": sidBusy, "procStart": "s60"})
+	fakeProcesses(t, procid.Info{PID: 60, PPID: 1, PGID: 60, Name: "claude", Start: "s60"})
+	now := time.Now()
+	row := func() External {
+		t.Helper()
+		now = now.Add(5 * time.Second)
+		rep, err := src.External(context.Background(), nil, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return byID(rep)[sidBusy]
+	}
+	// Never scanned: the first round reads the file itself.
+	if e := row(); e.Title != "第一版" {
+		t.Fatalf("first round: %+v", e)
+	}
+	appendFile(t, path, `{"type":"custom-title","sessionId":"`+sidBusy+`","customTitle":"改名了"}`+"\n")
+	later := time.Now().Add(time.Minute)
+	if err := os.Chtimes(path, later, later); err != nil {
+		t.Fatal(err)
+	}
+	// Without a scan no round reads the new bytes.
+	for i := 0; i < recordRotation; i++ {
+		if e := row(); e.Title != "第一版" || !e.Updated.Equal(later) {
+			t.Fatalf("round %d before a scan: %+v", i, e)
+		}
+	}
+	if err := ix.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// After it, the file's turn picks the new title up.
+	seen := false
+	for i := 0; i < recordRotation && !seen; i++ {
+		seen = row().Title == "改名了"
+	}
+	if !seen {
+		t.Fatalf("scanned title not looked up within %d rounds", recordRotation)
+	}
+}
+
+// A round does not wait for a running scan.
+func TestLiveDoesNotWaitForAScan(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	claude := filepath.Join(home, ".claude")
+	liveRecord(t, claude, "/work/repo", sidBusy, "第一版")
+	register(t, claude, 60, map[string]any{"sessionId": sidBusy, "procStart": "s60"})
+	fakeProcesses(t, procid.Info{PID: 60, PPID: 1, PGID: 60, Name: "claude", Start: "s60"})
+	gate := ix.scanSlot()
+	<-gate // a scan holds the index
+	type result struct {
+		rep ExternalReport
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		rep, err := src.External(context.Background(), nil, time.Now())
+		done <- result{rep, err}
+	}()
+	var rep ExternalReport
+	var err error
+	select {
+	case r := <-done:
+		rep, err = r.rep, r.err
+	case <-time.After(2 * time.Second):
+		gate <- struct{}{} // let the stuck round finish
+		<-done
+		t.Fatal("the round waited for the scan")
+	}
+	gate <- struct{}{}
+	// The live row is there, without a title until the index is free.
+	if e := byID(rep)[sidBusy]; err != nil || !e.Live || e.Title != "" {
+		t.Fatalf("row during a scan: %+v %v", e, err)
+	}
+	if rep, _ = src.External(context.Background(), nil, time.Now()); byID(rep)[sidBusy].Title != "第一版" {
+		t.Fatalf("row after the scan: %+v", rep.Sessions)
+	}
+}
+
+// A CLI tree's binding is reused while its processes are the same, and redone
+// on its turn of the rotation or when the tree changes.
+func TestLiveRebindsOnRotationOrChange(t *testing.T) {
+	ix, _, _ := newIndex(t)
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	id := "019a5f00-0000-7000-8000-0000000000aa"
+	table := fakeProcesses(t, procid.Info{PID: 61, PPID: 1, PGID: 61, Name: "codex", Start: "s61"})
+	calls := 0
+	old := bindSession
+	bindSession = func(engine string, procs []providers.ForegroundProcess) (providers.ManualSession, bool) {
+		calls++
+		return providers.ManualSession{Engine: engine, ID: id, Binding: "process-fd"}, true
+	}
+	t.Cleanup(func() { bindSession = old })
+	now := time.Now()
+	for i := 0; i <= recordRotation; i++ {
+		rep, err := src.External(context.Background(), nil, now.Add(time.Duration(i)*5*time.Second))
+		if err != nil || !byID(rep)[id].Live {
+			t.Fatalf("round %d: %+v %v", i, rep, err)
+		}
+	}
+	// The first round binds; of the next recordRotation, only the tree's
+	// turn does.
+	if calls != 2 {
+		t.Fatalf("binds over %d rounds = %d, want 2", recordRotation+1, calls)
+	}
+	// The tree changes (a child process joins): bound again.
+	table[62] = procid.Info{PID: 62, PPID: 61, PGID: 61, Name: "codex", UID: uint32(os.Getuid()), Start: "s62"}
+	calls = 0
+	if _, err := src.External(context.Background(), nil, now.Add(time.Hour)); err != nil || calls != 1 {
+		t.Fatalf("changed tree not re-bound: calls=%d %v", calls, err)
+	}
+}
+
+// Young is measured from the process's start: an old process seen for the
+// first time is not re-read every round, a new one is.
+func TestLiveReReadsOnlyYoungProcesses(t *testing.T) {
+	ix, _, _ := newIndex(t)
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	table := fakeProcesses(t,
+		procid.Info{PID: 49, PPID: 1, PGID: 49, Name: "bash", Start: "old"},
+		procid.Info{PID: 73, PPID: 1, PGID: 73, Name: "bash", Start: "new"},
+	)
+	now := time.Now()
+	old := startedAt
+	startedAt = func(start string) (time.Time, bool) {
+		switch start {
+		case "old":
+			return now.Add(-time.Hour), true
+		case "new":
+			return now, true
+		}
+		return time.Time{}, false
+	}
+	// Another user's process: only its pid and uid are read.
+	table[85] = procid.Info{PID: 85, UID: uint32(os.Getuid()) + 1}
+	t.Cleanup(func() { startedAt = old })
+	reads := map[int]int{}
+	read := readProcess
+	readProcess = func(pid int, f func(procid.Info) bool) (procid.Info, bool) {
+		reads[pid]++
+		return read(pid, f)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := src.External(context.Background(), nil, now.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 49, 73 and 85 are off the rotation's turn in round 2 (49%24=1 is
+	// round 1's turn, when all are first read anyway).
+	if reads[49] != 1 || reads[73] != 2 || reads[85] != 1 {
+		t.Fatalf("reads = %v", reads)
+	}
+	_ = table
+}
+
+// An agent CLI's argv is read when it is first seen, when its name changed
+// (an exec) and on its rotation turn, not every round it is re-read.
+func TestLiveReadsArgvOncePerName(t *testing.T) {
+	ix, _, _ := newIndex(t)
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	now := time.Now()
+	table := fakeProcesses(t, procid.Info{PID: 50, PPID: 1, PGID: 50, Name: "bash", Argv: []string{"bash"}, Start: "s50"})
+	argv := 0
+	readProcess = func(pid int, f func(procid.Info) bool) (procid.Info, bool) {
+		p, ok := table[pid]
+		if !ok {
+			return p, false
+		}
+		if f(p) {
+			argv++
+		} else {
+			p.Argv = nil
+		}
+		return p, true
+	}
+	// Young: re-read every round for procYoung.
+	old := startedAt
+	startedAt = func(string) (time.Time, bool) { return now, true }
+	t.Cleanup(func() { startedAt = old })
+	round := func() {
+		t.Helper()
+		now = now.Add(time.Second)
+		if _, err := src.External(context.Background(), nil, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Four rounds: the first reads it, the second is its turn (50%24 == 2),
+	// the third and fourth reuse the argv.
+	for i := 0; i < 4; i++ {
+		round()
+	}
+	if argv != 2 || src.procs[50].info.Argv == nil {
+		t.Fatalf("argv reads = %d, proc = %+v", argv, src.procs[50])
+	}
+	// The shell exec's the CLI: same pid and start, a new name.
+	table[50] = procid.Info{PID: 50, PPID: 1, PGID: 50, Name: "codex", Argv: []string{"codex", "resume"}, UID: uint32(os.Getuid()), Start: "s50"}
+	round()
+	if argv != 3 || len(src.procs[50].info.Argv) != 2 || src.procs[50].engine != "codex" {
+		t.Fatalf("exec'd CLI's argv not read: %d %+v", argv, src.procs[50])
+	}
+}
+
+// A CLI's open descriptor names the resolved file; the index resolves a
+// symlinked home the same way (homes dedupe), so the transcript is one entry,
+// read once.
+func TestExternalCodexUnderASymlinkedHome(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process listing is Linux-only")
+	}
+	_, _, cache := newIndex(t)
+	base := t.TempDir()
+	real := filepath.Join(base, "data", "u")
+	link := filepath.Join(base, "home-u")
+	if err := os.MkdirAll(real, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	cwd, _ := filepath.EvalSymlinks(t.TempDir())
+	id := "019a5f00-0000-7000-8000-000000000002"
+	rel := filepath.Join("sessions", "2026", "11", "05", "rollout-"+id+".jsonl")
+	writeFile(t, filepath.Join(real, ".codex", rel), ""+
+		`{"timestamp":"2026-11-05T10:00:00Z","type":"session_meta","payload":{"id":"`+id+`","cwd":"`+cwd+`"}}`+"\n"+
+		`{"timestamp":"2026-11-05T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"经由链接"}]}}`+"\n")
+	ix := New(Options{ClaudeHomes: []string{filepath.Join(link, ".claude")}, CodexHomes: []string{filepath.Join(link, ".codex")}, CacheDir: cache})
+	if err := ix.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	cmd := codexScript(t, cwd, filepath.Join(link, ".codex", rel))
+	waitHolds(t, cmd.Process.Pid, filepath.Join(real, ".codex", rel))
+	onlyProcesses(t, cmd.Process.Pid)
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	rep, err := src.External(context.Background(), nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := byID(rep)[id]
+	if !s.Live || s.Title != "经由链接" || s.Transcript != filepath.Join(real, ".codex", rel) || s.Home != filepath.Join(real, ".codex") {
+		t.Fatalf("row: %+v", s)
+	}
+	ix.mu.Lock()
+	n := len(ix.states)
+	ix.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("index entries = %d, want the one transcript once", n)
+	}
+}
+
+// A registry file is read again when its size or mtime changed, or on its
+// turn of the record rotation.
+func TestLiveRereadsChangedRegistryFiles(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	claude := filepath.Join(home, ".claude")
+	register(t, claude, 62, map[string]any{"sessionId": sidBusy, "procStart": "s62", "status": "busy"})
+	fakeProcesses(t, procid.Info{PID: 62, PPID: 1, PGID: 62, Name: "claude", Start: "s62"})
+	status := func() string {
+		t.Helper()
+		rep, err := src.External(context.Background(), nil, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return byID(rep)[sidBusy].Status
+	}
+	if got := status(); got != "busy" {
+		t.Fatalf("status = %q", got)
+	}
+	path := filepath.Join(claude, "sessions", "62.json")
+	// Make the next round not the file's turn, so only the change reads it.
+	src.round++
+	for src.turn(path) {
+		src.round++
+	}
+	src.round--
+	register(t, claude, 62, map[string]any{"sessionId": sidBusy, "procStart": "s62", "status": "waiting", "waitingFor": "permission prompt"})
+	if got := status(); got != "waiting" {
+		t.Fatalf("rewritten file not read: %q", got)
+	}
+	// A rewrite of the same size within one mtime tick: the cached entry
+	// stands until the file's turn.
+	info, _ := os.Stat(path)
+	register(t, claude, 62, map[string]any{"sessionId": sidBusy, "procStart": "s62", "status": "waitinG", "waitingFor": "permission prompt"})
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	stale := 0
+	for ; stale < recordRotation && status() == "waiting"; stale++ {
+	}
+	// "waitinG" is not a status Claude knows: the file now counts as
+	// unrecognized, and the row is gone.
+	if stale == recordRotation {
+		t.Fatalf("same-size rewrite not read within %d rounds", recordRotation)
+	}
+	if stale == 0 && !src.turn(path) {
+		t.Fatal("unchanged file read off its turn")
+	}
+}
+
+// A CLI loomd itself started is Argo's: a task runner's, a run wrapper's, or
+// serve's own management command. One that such a CLI started in turn is not.
+func TestExternalSkipsCLIsLoomdStarted(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	claude := filepath.Join(home, ".claude")
+	register(t, claude, 82, map[string]any{"sessionId": sidBusy, "procStart": "s82"})
+	register(t, claude, 91, map[string]any{"sessionId": sidIdle, "procStart": "s91"})
+	register(t, claude, 93, map[string]any{"sessionId": sidWaiting, "procStart": "s93", "entrypoint": "sdk-cli"})
+	fakeProcesses(t,
+		procid.Info{PID: 70, PPID: 1, PGID: 70, Name: "argo", Argv: []string{"/opt/argo", "serve"}, Start: "s70"},
+		procid.Info{PID: 71, PPID: 70, PGID: 71, Name: "claude", Argv: []string{"claude", "agents", "--json"}, Start: "s71"},
+		procid.Info{PID: 80, PPID: 1, PGID: 80, Name: "argo", Argv: []string{"/opt/argo", "task", "_run", "t1"}, Start: "s80"},
+		procid.Info{PID: 81, PPID: 80, PGID: 81, Name: "bash", Argv: []string{"bash", "/x/dscc"}, Start: "s81"},
+		procid.Info{PID: 82, PPID: 81, PGID: 81, Name: "claude", Argv: []string{"claude", "-p"}, Start: "s82"},
+		procid.Info{PID: 89, PPID: 1, PGID: 89, Name: "argo", Argv: []string{"/opt/argo", "ptyd"}, Start: "s89"},
+		procid.Info{PID: 90, PPID: 89, PGID: 90, Session: 90, Name: "argo", Argv: []string{"/opt/argo", "_agent"}, Start: "s90"},
+		procid.Info{PID: 91, PPID: 90, PGID: 90, Session: 90, Name: "claude", Argv: []string{"claude"}, Start: "s91"},
+		procid.Info{PID: 92, PPID: 91, PGID: 92, Session: 90, Name: "bash", Argv: []string{"bash", "-c", "x"}, Start: "s92"},
+		procid.Info{PID: 93, PPID: 92, PGID: 92, Session: 90, Name: "claude", Argv: []string{"claude", "-p"}, Start: "s93"},
+	)
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	rep, err := src.External(context.Background(), nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := byID(rep)
+	if len(got) != 1 || !got[sidWaiting].Live || rep.Unbound != nil {
+		t.Fatalf("sessions: %+v unbound: %v", rep.Sessions, rep.Unbound)
+	}
+}
+
+// SessionOwner ties a session to a live CLI by Claude's registry (with its
+// start identity), wherever that CLI runs, and says where that is: an Argo
+// terminal (with its shell, for a jump), a process loomd started, another application, an orphan whose terminal or wrapper is gone, or elsewhere.
+func TestSessionOwnerFromTheRegistry(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	claude := filepath.Join(home, ".claude")
+	sid := func(n int) string { return fmt.Sprintf("33333333-0000-4000-8000-%012d", n) }
+	for _, pid := range []int{41, 42, 44, 45, 47, 51, 61} {
+		register(t, claude, pid, map[string]any{"sessionId": sid(pid), "procStart": fmt.Sprintf("s%d", pid)})
+	}
+	register(t, claude, 43, map[string]any{"sessionId": sid(43), "procStart": "old"})
+	fakeProcesses(t,
+		procid.Info{PID: 30, PPID: 1, PGID: 30, Name: "external-editor", Start: "s30"},
+		procid.Info{PID: 31, PPID: 30, PGID: 31, Name: "bash", Start: "s31"},
+		procid.Info{PID: 41, PPID: 31, PGID: 41, Name: "claude", Start: "s41"},
+		// An Argo terminal: its foreground CLI and a background job.
+		procid.Info{PID: 10, PPID: 1, PGID: 10, Name: "argo", Argv: []string{"argo", "ptyd"}, Start: "s10"},
+		procid.Info{PID: 11, PPID: 10, PGID: 11, Session: 11, TPGID: 42, Name: "bash", Start: "s11"},
+		procid.Info{PID: 42, PPID: 11, PGID: 42, Session: 11, TPGID: 42, Name: "claude", Start: "s42"},
+		procid.Info{PID: 45, PPID: 11, PGID: 45, Session: 11, TPGID: 42, Name: "claude", Start: "s45"},
+		// The registered pid now belongs to another process.
+		procid.Info{PID: 43, PPID: 1, PGID: 43, Name: "claude", Start: "new"},
+		// Its wrapper was killed; init, or the user's systemd, adopted the CLI.
+		procid.Info{PID: 44, PPID: 1, PGID: 44, Name: "claude", Start: "s44"},
+		procid.Info{PID: 46, PPID: 1, PGID: 46, Name: "systemd", Start: "s46"},
+		procid.Info{PID: 47, PPID: 46, PGID: 47, Name: "claude", Start: "s47"},
+		// A task runner's CLI.
+		procid.Info{PID: 50, PPID: 1, PGID: 50, Name: "argo", Argv: []string{"argo", "task", "_run", "t1"}, Start: "s50"},
+		procid.Info{PID: 51, PPID: 50, PGID: 50, Name: "claude", Start: "s51"},
+		// A plain terminal elsewhere (tmux).
+		procid.Info{PID: 60, PPID: 1, PGID: 60, Name: "tmux: server", Start: "s60"},
+		procid.Info{PID: 61, PPID: 60, PGID: 61, Name: "claude", Start: "s61"},
+	)
+	for _, tc := range []struct {
+		engine, id string
+		want       Owner
+		ok         bool
+	}{
+		{"claude", sid(41), Owner{PID: 41, Start: "s41", Evidence: "claude-registry", Where: providers.OwnerExternal}, true},
+		{"claude", sid(42), Owner{PID: 42, Start: "s42", Evidence: "claude-registry", Where: providers.OwnerArgoTerminal, Shell: 11}, true},
+		{"claude", sid(45), Owner{PID: 45, Start: "s45", Evidence: "claude-registry", Where: providers.OwnerArgoTerminal, Shell: 11}, true},
+		{"claude", sid(44), Owner{PID: 44, Start: "s44", Evidence: "claude-registry", Where: providers.OwnerOrphan}, true},
+		{"claude", sid(47), Owner{PID: 47, Start: "s47", Evidence: "claude-registry", Where: providers.OwnerOrphan}, true},
+		{"claude", sid(51), Owner{PID: 51, Start: "s51", Evidence: "claude-registry", Where: providers.OwnerArgo}, true},
+		{"claude", sid(61), Owner{PID: 61, Start: "s61", Evidence: "claude-registry", Where: providers.OwnerExternal}, true},
+		{"claude", sid(43), Owner{}, false},
+		{"codex", sid(41), Owner{}, false},
+		{"claude", sid(99), Owner{}, false},
+	} {
+		if got, ok := ix.SessionOwner(tc.engine, tc.id, nil); ok != tc.ok || got != tc.want {
+			t.Errorf("SessionOwner(%s, %s) = %+v %v, want %+v %v", tc.engine, tc.id, got, ok, tc.want, tc.ok)
+		}
+	}
+	// BG186-01: a registered CLI the caller is about to end is passed over.
+	if got, ok := ix.SessionOwner("claude", sid(42), func(pid int) bool { return pid == 42 }); ok {
+		t.Errorf("skipped registered CLI: %+v", got)
+	}
+}
+
+// Without a registry entry, the CLI's own evidence binds it: a Codex rollout
+// it holds open, a Claude --resume id in its argv.
+func TestSessionOwnerFromProcessEvidence(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process listing is Linux-only")
+	}
+	ix, home, _ := newIndex(t)
+	cwd, _ := filepath.EvalSymlinks(t.TempDir())
+	codexID := "019a5f00-0000-7000-8000-000000000003"
+	rollout := filepath.Join(home, ".codex", "sessions", "2026", "11", "06", "rollout-"+codexID+".jsonl")
+	writeFile(t, rollout, `{"type":"session_meta","payload":{"id":"`+codexID+`","cwd":"`+cwd+`"}}`+"\n")
+	codex := codexScript(t, cwd, rollout)
+	waitHolds(t, codex.Process.Pid, rollout)
+
+	liveRecord(t, filepath.Join(home, ".claude"), cwd, sidBusy, "在终端里")
+	bin := filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf 'ready\\n'\nsleep 60\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	claude := exec.Command(bin, "--resume", sidBusy)
+	claude.Dir = cwd
+	ready, err := claude.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := claude.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { claude.Process.Kill(); claude.Wait() })
+	// onlyProcesses freezes the process table. Fork has completed when Start
+	// returns; the shell's ready event proves its argv was installed by exec.
+	if line, err := bufio.NewReader(ready).ReadString('\n'); err != nil || line != "ready\n" {
+		t.Fatalf("fake Claude not ready: %q %v", line, err)
+	}
+	onlyProcesses(t, codex.Process.Pid, claude.Process.Pid)
+
+	if got, ok := ix.SessionOwner("codex", codexID, nil); !ok || got.PID != codex.Process.Pid || got.Evidence != "process-fd" {
+		t.Fatalf("codex owner = %+v %v", got, ok)
+	}
+	if got, ok := ix.SessionOwner("claude", sidBusy, nil); !ok || got.PID != claude.Process.Pid || got.Evidence != "argv-session" {
+		t.Fatalf("claude owner = %+v %v", got, ok)
+	}
+	if _, ok := ix.SessionOwner("codex", "019a5f00-0000-7000-8000-0000000000ff", nil); ok {
+		t.Fatal("an unknown session has an owner")
+	}
+	// BG186-01: the processes a takeover is about to end are passed over.
+	for _, p := range []*exec.Cmd{codex, claude} {
+		skip := func(pid int) bool { return pid == p.Process.Pid }
+		for engine, id := range map[string]string{"codex": codexID, "claude": sidBusy} {
+			got, ok := ix.SessionOwner(engine, id, skip)
+			if held := (engine == "codex") != (p == codex); ok != held || (ok && skip(got.PID)) {
+				t.Fatalf("skip %d: %s owner = %+v %v", p.Process.Pid, engine, got, ok)
+			}
+		}
+	}
+}
+
+// BG199-01: CLIs nested under a CLI of the same engine (two Argo terminals
+// whose ptyd runs inside a Claude Code session) are one agent tree. Passing
+// over one terminal's CLI keeps the other's: the owner is the member that
+// carries the session, never the tree's top.
+func TestSessionOwnerInANestedTree(t *testing.T) {
+	ix, _, _ := newIndex(t)
+	const id = "44444444-0000-4000-8000-000000000001"
+	fakeProcesses(t,
+		procid.Info{PID: 10, PPID: 1, PGID: 10, Name: "claude", Argv: []string{"claude", "--resume", "44444444-0000-4000-8000-0000000000ff"}, Start: "s10"},
+		procid.Info{PID: 11, PPID: 10, PGID: 11, Name: "bash", Start: "s11"},
+		procid.Info{PID: 12, PPID: 11, PGID: 12, Name: "claude", Argv: []string{"claude", "--session-id", id}, Start: "s12"},
+		procid.Info{PID: 13, PPID: 10, PGID: 13, Name: "bash", Start: "s13"},
+		procid.Info{PID: 14, PPID: 13, PGID: 14, Name: "claude", Argv: []string{"claude", "--session-id", id}, Start: "s14"},
+	)
+	// The CLI's own argv binds it; a list of several processes is what a
+	// caller must not need for the owner's pid.
+	old := bindSession
+	bindSession = func(engine string, procs []providers.ForegroundProcess) (providers.ManualSession, bool) {
+		if engine != "claude" || len(procs) != 1 {
+			t.Errorf("bind %s %+v", engine, procs)
+			return providers.ManualSession{}, false
+		}
+		if a := procs[0].Argv; len(a) == 3 && a[1] == "--session-id" {
+			return providers.ManualSession{Engine: engine, ID: a[2], Binding: "argv-session"}, true
+		}
+		return providers.ManualSession{}, false
+	}
+	t.Cleanup(func() { bindSession = old })
+	ours := func(pid int) bool { return pid == 11 || pid == 12 }
+	for _, tc := range []struct {
+		name string
+		skip func(int) bool
+		want int
+	}{
+		{"nothing passed over", nil, 12},
+		{"this terminal passed over", ours, 14},
+		{"both passed over", func(pid int) bool { return pid >= 11 }, 0},
+	} {
+		got, ok := ix.SessionOwner("claude", id, tc.skip)
+		if ok != (tc.want != 0) || got.PID != tc.want || (ok && got.Evidence != "argv-session") {
+			t.Errorf("%s: owner %+v %v, want pid %d", tc.name, got, ok, tc.want)
+		}
+	}
+}
+
+// FT113-01: a live row names the CLI it runs under, from argv only: the
+// wrapper script that is its parent, else the known CLI its --settings path
+// names, else its own CLI; an ended row has no process and keeps the engine.
+func TestExternalNamesTheCLI(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	config := filepath.Join(t.TempDir(), "config")
+	t.Setenv("XDG_CONFIG_HOME", config)
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	writeFile(t, filepath.Join(config, "loom", "config.json"), `{"profiles":[`+
+		`{"name":"My CC","engine":"claude","command":"mycc"},`+
+		`{"name":"Trae CC","engine":"claude","command":"trae-cc"},`+
+		`{"name":"My Codex","engine":"codex","command":"mycodex"}]}`)
+	claude := filepath.Join(home, ".claude")
+	sid := func(n int) string { return fmt.Sprintf("44444444-0000-4000-8000-%012d", n) }
+	shell := procid.Info{PID: 90, PPID: 1, PGID: 90, Name: "zsh", Argv: []string{"-zsh"}, Start: "s90"}
+	procs := []procid.Info{shell,
+		{PID: 100, PPID: 90, PGID: 100, Name: "bash", Argv: []string{"bash", "/home/u/.local/bin/mycc", "--resume"}, Start: "s100"},
+		{PID: 107, PPID: 90, PGID: 107, Name: "bash", Argv: []string{"bash", "/home/u/.local/bin/mycodex"}, Start: "s107"},
+		{PID: 108, PPID: 107, PGID: 107, Name: "codex", Argv: []string{"codex"}, Start: "s108"},
+	}
+	for _, tc := range []struct {
+		pid    int
+		parent int
+		argv   []string
+		want   string
+	}{
+		{101, 100, []string{"claude", "--settings", "/tmp/x.json"}, "mycc"},                          // wrapper still its parent
+		{102, 90, []string{"claude", "--settings", "/run/user/1001/mycc/settings.Ab3.json"}, "mycc"}, // exec'd wrapper, settings dir
+		{103, 90, []string{"claude", "--settings=/tmp/trae-cc.settings.json"}, "trae-cc"},            // = form, hyphenated name
+		{104, 90, []string{"claude", "--settings", "/home/u/notes/s.json"}, "claude"},                // a path naming no CLI
+		{105, 90, []string{"claude"}, "claude"},                                                      // typed by hand
+		{109, 107, []string{"claude"}, "claude"},                                                     // parent is another engine's wrapper
+	} {
+		procs = append(procs, procid.Info{PID: tc.pid, PPID: tc.parent, PGID: tc.pid, Name: "claude", Argv: tc.argv, Start: fmt.Sprintf("s%d", tc.pid)})
+		register(t, claude, tc.pid, map[string]any{"sessionId": sid(tc.pid), "procStart": fmt.Sprintf("s%d", tc.pid)})
+	}
+	fakeProcesses(t, procs...)
+	old := bindSession
+	bindSession = func(engine string, fg []providers.ForegroundProcess) (providers.ManualSession, bool) {
+		if engine != "codex" || len(fg) != 2 || fg[0].PID != 107 {
+			t.Errorf("bind %s %+v", engine, fg)
+		}
+		return providers.ManualSession{Engine: "codex", ID: sid(107), Binding: "process-fd"}, true
+	}
+	t.Cleanup(func() { bindSession = old })
+	ended := sid(200)
+	liveRecord(t, claude, "/work/repo", ended, "结束了")
+	if err := ix.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	rep, err := src.External(context.Background(), nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := byID(rep)
+	for id, want := range map[string]string{sid(101): "mycc", sid(102): "mycc", sid(103): "trae-cc", sid(104): "claude", sid(105): "claude", sid(109): "claude", sid(107): "mycodex", ended: "claude"} {
+		if got[id].CLI != want {
+			t.Errorf("%s: cli %q, want %q (%+v)", id, got[id].CLI, want, got[id])
+		}
+	}
+}
+
+// coldRecordReader holds one cold record read until the test releases it or
+// its context ends. It uses the Index's existing recordReader seam.
+type coldRecordReader struct {
+	ctx     context.Context
+	file    *os.File
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *coldRecordReader) Read(p []byte) (int, error) {
+	r.once.Do(func() { close(r.started) })
+	select {
+	case <-r.release:
+		return r.file.Read(p)
+	case <-r.ctx.Done():
+		return 0, r.ctx.Err()
+	}
+}
+
+// A registry proves the row and its waiting state before the title's cold
+// transcript read finishes. The first publication must contain that real row;
+// enrichment follows it, and cancellation still returns and permits a retry.
+func TestExternalPublishesProvenRowsBeforeColdEnrichment(t *testing.T) {
+	for _, cancelCold := range []bool{false, true} {
+		t.Run(map[bool]string{false: "publish then enrich", true: "cancel and retry"}[cancelCold], func(t *testing.T) {
+			ix, home, _ := newIndex(t)
+			claude := filepath.Join(home, ".claude")
+			cwd := "/work/repo"
+			liveRecord(t, claude, cwd, sidWaiting, "完整标题")
+			register(t, claude, 101, map[string]any{"sessionId": sidWaiting, "procStart": "s101", "status": "waiting", "waitingFor": "permission prompt"})
+			fakeProcesses(t, procid.Info{PID: 101, PPID: 1, PGID: 101, Session: 101, Name: "claude", Start: "s101"})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			started, release := make(chan struct{}), make(chan struct{})
+			oldReader := recordReader
+			recordReader = func(f *os.File) io.Reader {
+				return &coldRecordReader{ctx: ctx, file: f, started: started, release: release}
+			}
+			var unblockOnce sync.Once
+			unblock := func() { unblockOnce.Do(func() { close(release) }) }
+
+			src := NewLive(ix)
+			t.Cleanup(func() {
+				unblock()
+				cancel()
+				src.Close()
+				recordReader = oldReader
+			})
+			first := make(chan ExternalReport, 1)
+			type result struct {
+				rep ExternalReport
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				rep, err := src.External(ctx, nil, time.Now(), func(rep ExternalReport) { first <- rep })
+				done <- result{rep, err}
+			}()
+			var initial ExternalReport
+			select {
+			case initial = <-first:
+			case <-time.After(time.Second):
+				unblock()
+				got := <-done
+				t.Fatalf("no real first frame while cold read was blocked (final error %v)", got.err)
+			}
+			if len(initial.Sessions) != 1 || initial.Sessions[0].ID != sidWaiting || initial.Sessions[0].Status != "waiting" || initial.Sessions[0].Title != "" {
+				t.Fatalf("first frame lost the proven waiting row: %+v", initial.Sessions)
+			}
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("cold enrichment did not start")
+			}
+			if os.Getenv("LOOM_TEST_COLD_ASSERTION_FAILURE") == "1" {
+				// The cleanup regression runs this original assertion against
+				// a changed fixture while the actual cold reader is blocked.
+				register(t, claude, 101, map[string]any{"sessionId": sidWaiting, "procStart": "s101", "status": "busy"})
+			}
+			// The cold read is still blocked. Another observation must not
+			// wait for Live.mu or start a second reader for the same path.
+			secondDone := make(chan result, 1)
+			go func() {
+				rep, err := src.External(context.Background(), nil, time.Now())
+				secondDone <- result{rep, err}
+			}()
+			select {
+			case second := <-secondDone:
+				if second.err != nil || len(second.rep.Sessions) != 1 || second.rep.Sessions[0].Status != "waiting" {
+					t.Fatalf("concurrent observation lost the proven row: %+v %v", second.rep.Sessions, second.err)
+				}
+			case <-time.After(time.Second):
+				unblock()
+				<-done
+				<-secondDone
+				t.Fatal("concurrent observation waited for the cold read")
+			}
+			if cancelCold {
+				cancel()
+				var got result
+				select {
+				case got = <-done:
+				case <-time.After(time.Second):
+					t.Fatal("cold read did not return after cancellation")
+				}
+				// Index.update keeps the previous published entry on a cancelled
+				// read. The contract here is prompt return and a later complete
+				// retry, not a new error from the existing Touch API.
+				t.Logf("cancelled cold read returned err=%v", got.err)
+				recordReader = oldReader
+				got.rep, got.err = src.External(context.Background(), nil, time.Now())
+				if got.err != nil || len(got.rep.Sessions) != 1 || got.rep.Sessions[0].Title != "完整标题" || got.rep.Sessions[0].Status != "waiting" {
+					t.Fatalf("retry did not complete the same waiting row: %+v %v", got.rep.Sessions, got.err)
+				}
+				return
+			}
+			unblock()
+			got := <-done
+			if got.err != nil || len(got.rep.Sessions) != 1 || got.rep.Sessions[0].Title != "完整标题" || got.rep.Sessions[0].Status != "waiting" {
+				t.Fatalf("enrichment did not preserve the waiting row: %+v %v", got.rep.Sessions, got.err)
+			}
+			if initial.Sessions[0].Title != "" {
+				t.Fatal("cold enrichment mutated the published snapshot")
+			}
+		})
+	}
+}
+
+func TestExternalColdAssertionCleanup(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestExternalPublishesProvenRowsBeforeColdEnrichment$/^publish_then_enrich$", "-test.count=1", "-test.timeout=5s", "-test.v")
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	env, scope, err := testisolate.TrackEnv(append(os.Environ(), "LOOM_TEST_COLD_ASSERTION_FAILURE=1"), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := scope.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	cmd.Env = env
+	cmd.WaitDelay = 10 * time.Second
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("cold assertion cleanup did not return normally: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "concurrent observation lost the proven row:") || strings.Contains(string(out), "panic: test timed out") {
+		t.Fatalf("child did not finish the original cold assertion failure: %s", out)
+	}
+}
+
+func TestLiveCloseJoinsObservations(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	claude := filepath.Join(home, ".claude")
+	liveRecord(t, claude, "/work/repo", sidWaiting, "title")
+	register(t, claude, 101, map[string]any{"sessionId": sidWaiting, "procStart": "s101", "status": "waiting"})
+	fakeProcesses(t, procid.Info{PID: 101, Name: "claude", Start: "s101"})
+	src := NewLive(ix)
+	defer src.Close()
+	gateHeld, release := make(chan struct{}), make(chan struct{})
+	var unblock sync.Once
+	defer func() { unblock.Do(func() { close(release) }) }()
+	done := make(chan error, 1)
+	go func() {
+		_, err := src.External(context.Background(), nil, time.Now(), func(ExternalReport) {
+			gate := ix.scanSlot()
+			<-gate
+			close(gateHeld)
+			<-release
+			gate <- struct{}{}
+		})
+		done <- err
+	}()
+	select {
+	case <-gateHeld:
+	case <-time.After(3 * time.Second):
+		t.Fatal("observation did not reach callback")
+	}
+	closed := make(chan struct{})
+	go func() { src.Close(); close(closed) }()
+	<-src.ctx.Done()
+	// A callback remains part of the observation until it actually returns.
+	select {
+	case <-closed:
+		t.Error("Close returned before admitted observation")
+	default:
+	}
+	unblock.Do(func() { close(release) })
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not join cancelled observation")
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("observation not cancelled: %v", err)
+	}
+	if _, err := src.External(context.Background(), nil, time.Now()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("closed Live admitted observation: %v", err)
+	}
+}
+
+func TestLiveObservationIdentityPrecedesCallback(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	claude := filepath.Join(home, ".claude")
+	liveRecord(t, claude, "/work/repo", sidWaiting, "title")
+	register(t, claude, 101, map[string]any{"sessionId": sidWaiting, "procStart": "s101", "status": "waiting"})
+	fakeProcesses(t, procid.Info{PID: 101, Name: "claude", Start: "s101"})
+	src := NewLive(ix)
+	blocked, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	published := make(chan ExternalReport, 2)
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer func() { unblock(); <-done; src.Close() }()
+	go func() {
+		_, err := src.External(context.Background(), nil, time.Now(), func(rep ExternalReport) { close(blocked); <-release; published <- rep })
+		done <- err
+	}()
+	select {
+	case <-blocked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("old callback not reached")
+	}
+	register(t, claude, 101, map[string]any{"sessionId": sidWaiting, "procStart": "s101", "status": "idle", "statusUpdatedAt": 2000})
+	newer, err := src.External(context.Background(), nil, time.Now(), func(rep ExternalReport) { published <- rep })
+	if err != nil {
+		t.Fatal(err)
+	}
+	unblock()
+	b, a := <-published, <-published
+	if b.Observation <= a.Observation || b.Observation != newer.Observation || b.Sessions[0].Status != "idle" || a.Sessions[0].Status != "waiting" {
+		t.Fatalf("callback timing changed real observation identity: old=%+v new=%+v", a, b)
+	}
+}
+
+func TestLivePreservesCancelledContextError(t *testing.T) {
+	ix, _, _ := newIndex(t)
+	src := NewLive(ix)
+	defer src.Close()
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, expire := context.WithDeadline(context.Background(), time.Unix(0, 0))
+	defer expire()
+	for _, ctx := range []context.Context{cancelled, expired} {
+		if _, err := src.External(ctx, nil, time.Now()); !errors.Is(err, ctx.Err()) {
+			t.Fatalf("context error changed: got %v want %v", err, ctx.Err())
+		}
+	}
+}

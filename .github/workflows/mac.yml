@@ -1,0 +1,228 @@
+name: mac
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            swift_arch: arm64
+            runner: macos-15
+            artifact: Argo-macos-arm64
+          - arch: amd64
+            swift_arch: x86_64
+            # Current macOS 15 x64 label (actions/runner-images). Do not
+            # fall back to retired labels; a missing runner fails explicitly.
+            runner: macos-15-intel
+            artifact: Argo-macos-amd64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.1"
+          cache-dependency-path: |
+            go.sum
+            tools/tailcat-helper/go.sum
+          cache: true
+      - name: Toolchain
+        run: |
+          if [ -d /Applications/Xcode_16.4.app/Contents/Developer ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          swift --version
+          go version
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Set Playwright paths
+        run: |
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/pw-browsers" >> "$GITHUB_ENV"
+          echo "NODE_PATH=$RUNNER_TEMP/pw/node_modules" >> "$GITHUB_ENV"
+      - name: Install Playwright Chromium
+        run: |
+          mkdir -p "$RUNNER_TEMP/pw"
+          cd "$RUNNER_TEMP/pw"
+          npm init -y >/dev/null
+          npm install playwright@1.64.1 --no-audit --no-fund
+          ./node_modules/.bin/playwright install chromium
+          ./node_modules/.bin/playwright --version
+      - name: Test LoomKit
+        run: swift test --package-path mac
+      - name: Build thin app and installers
+        env:
+          LOOM_ARCH: ${{ matrix.arch }}
+          LOOM_SIGNING: adhoc
+          LOOM_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+        run: |
+          # Same monotonic source as a local build (fetch-depth: 0 above), so
+          # a CI package and a local package share one build sequence.
+          LOOM_BUILD="$(git rev-list --count HEAD)" LOOM_VERSION="${LOOM_VERSION#v}" mac/build.sh
+      - name: Check app and bundled payload
+        run: |
+          set -euo pipefail
+          app=mac/build/Argo.app
+          arch="${{ matrix.arch }}"
+          swift_arch="${{ matrix.swift_arch }}"
+          lipo_archs="$(lipo -archs "$app/Contents/MacOS/Argo")"
+          case " $lipo_archs " in *" $swift_arch "*) ;; *) echo "Argo arch: $lipo_archs" >&2; exit 1;; esac
+          lipo_archs="$(lipo -archs "$app/Contents/Resources/tailcat/darwin-$arch/argo-tailcat")"
+          case " $lipo_archs " in *" $swift_arch "*) ;; *) echo "tailcat arch: $lipo_archs" >&2; exit 1;; esac
+          lipo_archs="$(lipo -archs "$app/Contents/Resources/local/darwin-$arch/argo")"
+          case " $lipo_archs " in *" $swift_arch "*) ;; *) echo "local argo arch: $lipo_archs" >&2; exit 1;; esac
+          codesign --verify --strict "$app"
+          if go version -m "$app/Contents/Resources/local/darwin-$arch/argo" | grep -q 'tailcatbundle'; then
+            echo "local argo must not embed the remote Tailcat helper" >&2
+            exit 1
+          fi
+          if ! go version -m "$app/Contents/Resources/local/darwin-$arch/argo" | grep -q 'herdrcorebundle'; then
+            echo "local argo must embed the herdr-core seed" >&2
+            exit 1
+          fi
+          python3 - "$app" "$arch" <<'PY'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          app, arch = Path(sys.argv[1]), sys.argv[2]
+          res = app / "Contents/Resources"
+
+          def digest(path):
+              data = path.read_bytes()
+              return len(data), hashlib.sha256(data).hexdigest()
+
+          remote = json.loads((res / "remote/manifest.json").read_text())
+          assert remote["loomd"]["version"], "remote manifest lacks version"
+          assert set(remote["files"]) == {"linux-amd64/argo", "linux-arm64/argo"}, remote["files"]
+          for name, entry in remote["files"].items():
+              size, sha = digest(res / "remote" / name)
+              assert size == entry["size"] and sha == entry["sha256"], name
+
+          tailcat = json.loads((res / "tailcat/manifest.json").read_text())
+          assert set(tailcat) == {f"darwin-{arch}/argo-tailcat"}, tailcat
+          for name, entry in tailcat.items():
+              size, sha = digest(res / "tailcat" / name)
+              assert size == entry["size"] and sha == entry["sha256"], name
+          assert (res / "tailcat/licenses/modules.json").is_file()
+
+          local = json.loads((res / "local/manifest.json").read_text())
+          assert set(local["files"]) == {f"darwin-{arch}/argo"}, local["files"]
+          for name, entry in local["files"].items():
+              size, sha = digest(res / "local" / name)
+              assert size == entry["size"] and sha == entry["sha256"], name
+          assert local["loomd"]["version"] and local["loomd"]["commit"]
+          assert local["loomd"]["ptyd"] is not None
+
+          print(json.dumps({"remote": remote, "tailcat": tailcat, "local": local}, indent=2))
+          PY
+      - name: Size report
+        run: |
+          python3 scripts/package-size-report.py mac/build/Argo.app --top 20
+          python3 scripts/package-size-report.py "dist/Argo-macos-${{ matrix.arch }}.zip" \
+            --json --out "size-${{ matrix.arch }}.json"
+          python3 scripts/package-size-report.py "dist/Argo-macos-${{ matrix.arch }}.dmg" --top 5
+      - name: Darwin host resources tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/hostres-darwin-tests.log"
+          CGO_ENABLED=0 go test ./internal/hostres -count=1 -v -run '^TestDarwin' 2>&1 | tee "$log"
+          if ! grep -q '^--- PASS: TestDarwin' "$log"; then
+            echo "no passing TestDarwin hostres test ran; backend 9f87c30 dependency is missing" >&2
+            exit 1
+          fi
+          if grep -q 'SKIP: TestDarwin' "$log"; then
+            echo "TestDarwin hostres test was skipped; refusing zero-work green" >&2
+            exit 1
+          fi
+      - name: Darwin local runtime integration
+        env:
+          ARGO_LOCAL_LOOMD: ${{ github.workspace }}/mac/build/Argo.app/Contents/Resources/local/darwin-${{ matrix.arch }}/argo
+        run: |
+          set -euo pipefail
+          if [ -z "${ARGO_LOCAL_LOOMD:-}" ] || [ ! -f "$ARGO_LOCAL_LOOMD" ] || [ ! -x "$ARGO_LOCAL_LOOMD" ]; then
+            echo "ARGO_LOCAL_LOOMD is missing or not executable: ${ARGO_LOCAL_LOOMD:-<unset>}" >&2
+            exit 1
+          fi
+          log="$RUNNER_TEMP/argo-local-integration.log"
+          xunit="$RUNNER_TEMP/argo-local-integration.xunit.xml"
+          rm -f "$log" "$xunit"
+          if ! swift test --package-path mac --parallel --num-workers 1 \
+              --filter LocalRuntimeDarwinIntegrationTests \
+              --xunit-output "$xunit" 2>&1 | tee "$log"; then
+            echo "LocalRuntimeDarwinIntegrationTests failed; see $log" >&2
+            exit 1
+          fi
+          if [ ! -f "$xunit" ]; then
+            echo "swift test did not produce $xunit; cannot prove the integration cases ran" >&2
+            exit 1
+          fi
+          python3 - "$xunit" "$log" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          def local(tag):
+              return tag.rsplit("}", 1)[-1]
+
+          root = ET.parse(sys.argv[1]).getroot()
+          cases = [e for e in root.iter() if local(e.tag) == "testcase"]
+          integration = [e for e in cases if "LocalRuntimeDarwinIntegrationTests" in (e.get("classname") or "")]
+          if len(integration) < 1:
+              raise SystemExit(f"expected at least one LocalRuntimeDarwinIntegrationTests case, ran {len(integration)}")
+          expected = {
+              "testProductionStartTerminalReattachAndRestart",
+          }
+          names = {e.get("name") for e in integration}
+          missing = expected - names
+          if missing:
+              raise SystemExit("expected integration cases did not run: " + ", ".join(sorted(missing)))
+          failures = [e.get("name") or "<unnamed>" for e in integration
+                      if any(local(c.tag) == "failure" for c in e)]
+          if failures:
+              raise SystemExit("integration cases failed: " + ", ".join(failures))
+          skipped = [e.get("name") or "<unnamed>" for e in integration
+                     if e.get("skipped") in ("true", "1") or any(local(c.tag) == "skipped" for c in e)]
+          if skipped:
+              raise SystemExit("requested integration tests were skipped in xunit: " + ", ".join(skipped))
+          # Swift 6.1's XCTest xunit writer has no skipped element; reject the
+          # XCTest skip line as well so a skipped case cannot look like success.
+          log = open(sys.argv[2], errors="replace").read()
+          skipped_lines = [
+              line for line in log.splitlines()
+              if "LocalRuntimeDarwinIntegrationTests" in line and "' skipped" in line
+          ]
+          if skipped_lines:
+              raise SystemExit("requested integration tests were skipped: " + skipped_lines[0])
+          print(f"LocalRuntimeDarwinIntegrationTests: {len(integration)} executed cases, expected one present")
+          PY
+      - name: Upload local integration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Argo-local-evidence-${{ matrix.arch }}
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/argo-local-integration.log
+            ${{ runner.temp }}/argo-local-integration.xunit.xml
+            ${{ runner.temp }}/hostres-darwin-tests.log
+            size-${{ matrix.arch }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          if-no-files-found: error
+          path: |
+            dist/Argo-macos-${{ matrix.arch }}.dmg
+            dist/Argo-macos-${{ matrix.arch }}.zip
+            size-${{ matrix.arch }}.json

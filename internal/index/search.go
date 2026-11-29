@@ -1,0 +1,366 @@
+package index
+
+import (
+	"container/heap"
+	"context"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+// Match is a symbol located in a root; it is the element of /api/symbols
+// and /api/definition. Path is absolute.
+type Match struct {
+	Name      string `json:"name"`
+	Kind      Kind   `json:"kind"`
+	Path      string `json:"path"`
+	Line      int    `json:"line"`
+	Column    int    `json:"column"`
+	Container string `json:"container"`
+	Root      string `json:"root"`
+	Lang      Lang   `json:"lang"`
+	Score     int    `json:"score,omitempty"`
+}
+
+// charMask has one bit per letter (case-folded), digit and '_' present in
+// s, plus one bit for any non-ASCII byte. A name can match a query only if
+// its mask covers the query's mask.
+func charMask(s string) uint64 {
+	var m uint64
+	for i := 0; i < len(s); i++ {
+		c := lowerByte(s[i])
+		switch {
+		case c >= 'a' && c <= 'z':
+			m |= 1 << (c - 'a')
+		case c >= '0' && c <= '9':
+			m |= 1 << (26 + c - '0')
+		case c == '_':
+			m |= 1 << 36
+		case c >= 0x80:
+			m |= 1 << 37
+		}
+	}
+	return m
+}
+
+func isUpper(c byte) bool { return c >= 'A' && c <= 'Z' }
+func isLower(c byte) bool { return c >= 'a' && c <= 'z' }
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+// isBoundary reports whether name[i] starts a word: the first character,
+// after a separator, a lower→upper camel hump, the last capital of an
+// acronym before a lower-case letter ("HTTPServer" at 'S'), or a
+// letter/digit transition.
+func isBoundary(name string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	p, c := name[i-1], name[i]
+	switch {
+	case p == '_' || p == '-' || p == '.' || p == ':' || p == '/' || p == ' ' || p == '$' || p == '~':
+		return true
+	case isLower(p) && isUpper(c):
+		return true
+	case isUpper(p) && isUpper(c) && i+1 < len(name) && isLower(name[i+1]):
+		return true
+	case isDigit(p) != isDigit(c) && (isDigit(p) || isDigit(c)):
+		return true
+	}
+	return false
+}
+
+func lowerByte(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+// The fold helpers compare a name with an already lower-cased query,
+// folding ASCII letters only.
+
+func hasPrefixFold(s, ql string) bool {
+	if len(s) < len(ql) {
+		return false
+	}
+	for i := 0; i < len(ql); i++ {
+		if lowerByte(s[i]) != ql[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func indexFold(s, ql string) int {
+	for i := 0; i+len(ql) <= len(s); i++ {
+		if hasPrefixFold(s[i:], ql) {
+			return i
+		}
+	}
+	return -1
+}
+
+func indexByteFold(s string, from int, c byte) int {
+	for i := from; i < len(s); i++ {
+		if lowerByte(s[i]) == c {
+			return i
+		}
+	}
+	return -1
+}
+
+func isSubsequenceFold(ql, s string) bool {
+	j := 0
+	for i := 0; i < len(s) && j < len(ql); i++ {
+		if lowerByte(s[i]) == ql[j] {
+			j++
+		}
+	}
+	return j == len(ql)
+}
+
+// fuzzyScore scores name against the query q (ql is q lower-cased).
+// Exact > prefix > word-start substring > subsequence (all case-insensitive); within
+// a class, word-boundary hits, consecutive runs, matching case and short
+// names score higher.
+func fuzzyScore(name, q, ql string) (int, bool) {
+	n, m := len(name), len(ql)
+	if m == 0 || m > n {
+		return 0, false
+	}
+	short := 64 - min(n, 64) // shorter names score higher
+	if n == m && hasPrefixFold(name, ql) {
+		s := 10000 + short
+		if name == q {
+			s += 1000
+		}
+		return s, true
+	}
+	if hasPrefixFold(name, ql) {
+		s := 8000 + short
+		if strings.HasPrefix(name, q) {
+			s += 500
+		}
+		if isBoundary(name, m) {
+			s += 300 // "GetAd" in "GetAdInfo" beats "GetAddress"
+		}
+		return s, true
+	}
+	// A substring starting at a word boundary ("Ad" in "GetAdInfo"); a
+	// mid-word substring scores like any other subsequence, so "get_ad_list"
+	// beats "TargetAdGetter" for "GetAd".
+	if i := indexFold(name, ql); i >= 0 && isBoundary(name, i) {
+		s := 5000 + short - min(i, 32)
+		if strings.Contains(name, q) {
+			s += 200
+		}
+		return s, true
+	}
+	if !isSubsequenceFold(ql, name) {
+		return 0, false
+	}
+	s := 1000 + short
+	pos, prev := 0, -1
+	for k := 0; k < m; k++ {
+		c := ql[k]
+		j := indexByteFold(name, pos, c)
+		if !isBoundary(name, j) && j != prev+1 {
+			// Prefer a later word start that still leaves the rest matchable.
+			for b := j + 1; b < n; b++ {
+				if lowerByte(name[b]) == c && isBoundary(name, b) && isSubsequenceFold(ql[k+1:], name[b+1:]) {
+					j = b
+					break
+				}
+			}
+		}
+		if isBoundary(name, j) {
+			s += 60
+		}
+		if j == prev+1 {
+			s += 30
+		} else if prev >= 0 {
+			s -= min(j-prev-1, 15)
+		}
+		if name[j] == q[k] {
+			s += 2
+		}
+		prev, pos = j, j+1
+	}
+	return s, true
+}
+
+type hit struct {
+	score int
+	snap  int // index into the searched snapshot list
+	file  *fileData
+	sym   *entry
+}
+
+// better orders hits: higher score, shorter name, name, path, line.
+func better(a, b hit) bool {
+	if a.score != b.score {
+		return a.score > b.score
+	}
+	if len(a.sym.name) != len(b.sym.name) {
+		return len(a.sym.name) < len(b.sym.name)
+	}
+	if a.sym.name != b.sym.name {
+		return a.sym.name < b.sym.name
+	}
+	if a.file.path != b.file.path {
+		return a.file.path < b.file.path
+	}
+	if a.snap != b.snap {
+		return a.snap < b.snap
+	}
+	return a.sym.line < b.sym.line
+}
+
+// topK is a min-heap on "better" holding the best k hits.
+type topK struct {
+	k    int
+	hits []hit
+}
+
+func (t *topK) Len() int           { return len(t.hits) }
+func (t *topK) Less(i, j int) bool { return better(t.hits[j], t.hits[i]) }
+func (t *topK) Swap(i, j int)      { t.hits[i], t.hits[j] = t.hits[j], t.hits[i] }
+func (t *topK) Push(x any)         { t.hits = append(t.hits, x.(hit)) }
+func (t *topK) Pop() any {
+	h := t.hits[len(t.hits)-1]
+	t.hits = t.hits[:len(t.hits)-1]
+	return h
+}
+
+func (t *topK) offer(h hit) {
+	if len(t.hits) < t.k {
+		heap.Push(t, h)
+		return
+	}
+	if better(h, t.hits[0]) {
+		t.hits[0] = h
+		heap.Fix(t, 0)
+	}
+}
+
+type rootSnap struct {
+	root string
+	snap *snapshot
+}
+
+// searchSymbols runs the fuzzy query over the snapshots in parallel.
+// A query "Qual.name" or "Qual::name" also requires the container to
+// contain "qual" (case-insensitive).
+func searchSymbols(ctx context.Context, snaps []rootSnap, query string, limit int) ([]Match, error) {
+	query = strings.TrimSpace(query)
+	if query == "" || limit <= 0 {
+		return nil, nil
+	}
+	qual := ""
+	if i := strings.LastIndex(query, "::"); i > 0 && i+2 < len(query) {
+		qual, query = query[:i], query[i+2:]
+	} else if i := strings.LastIndexByte(query, '.'); i > 0 && i+1 < len(query) {
+		qual, query = query[:i], query[i+1:]
+	}
+	ql := strings.ToLower(query)
+	qualLower := strings.ToLower(qual)
+	qmask := charMask(ql)
+
+	// Chunks of files with roughly equal symbol counts.
+	type chunk struct {
+		snap     int
+		from, to int
+	}
+	var chunks []chunk
+	const chunkSyms = 16 << 10
+	for si, rs := range snaps {
+		from, n := 0, 0
+		for fi, f := range rs.snap.files {
+			n += len(f.syms)
+			if n >= chunkSyms {
+				chunks = append(chunks, chunk{si, from, fi + 1})
+				from, n = fi+1, 0
+			}
+		}
+		if from < len(rs.snap.files) {
+			chunks = append(chunks, chunk{si, from, len(rs.snap.files)})
+		}
+	}
+	workers := min(runtime.GOMAXPROCS(0), 16, max(1, len(chunks)))
+	var next atomic.Int64
+	results := make([]*topK, workers)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		t := &topK{k: limit}
+		results[w] = t
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			qualOK := map[string]bool{}
+			for {
+				ci := int(next.Add(1) - 1)
+				if ci >= len(chunks) || ctx.Err() != nil {
+					return
+				}
+				c := chunks[ci]
+				for _, f := range snaps[c.snap].snap.files[c.from:c.to] {
+					for k := range f.syms {
+						e := &f.syms[k]
+						if e.mask&qmask != qmask || len(e.name) < len(ql) {
+							continue
+						}
+						s, ok := fuzzyScore(e.name, query, ql)
+						if !ok {
+							continue
+						}
+						if qual != "" {
+							in, seen := qualOK[e.container]
+							if !seen {
+								in = strings.Contains(strings.ToLower(e.container), qualLower)
+								qualOK[e.container] = in
+							}
+							if !in {
+								continue
+							}
+						}
+						t.offer(hit{score: s, snap: c.snap, file: f, sym: e})
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var all []hit
+	for _, t := range results {
+		all = append(all, t.hits...)
+	}
+	sort.Slice(all, func(i, j int) bool { return better(all[i], all[j]) })
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	out := make([]Match, len(all))
+	for i, h := range all {
+		out[i] = toMatch(snaps[h.snap].root, h.file, h.sym)
+		out[i].Score = h.score
+	}
+	return out, nil
+}
+
+func toMatch(root string, f *fileData, e *entry) Match {
+	return Match{
+		Name:      e.name,
+		Kind:      e.kind,
+		Path:      filepath.Join(root, filepath.FromSlash(f.path)),
+		Line:      int(e.line),
+		Column:    int(e.col),
+		Container: e.container,
+		Root:      root,
+		Lang:      f.lang,
+	}
+}

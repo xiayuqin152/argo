@@ -1,0 +1,10 @@
+.bg-controls { padding: 8px 12px; border-bottom: 1px solid var(--border); }
+.bg-controls label { display: flex; align-items: center; gap: 8px; color: var(--muted-foreground); font-size: var(--fs-sm); }
+.bg-controls select { flex: 1; min-width: 0; max-width: 170px; padding: 3px; background: var(--secondary); color: var(--foreground); border: 1px solid var(--input); border-radius: var(--radius-xs); }
+.bg-message { margin-top: 5px; max-height: 7em; overflow: auto; font-size: var(--fs-sm); color: var(--muted-foreground); overflow-wrap: anywhere; }
+.bg-message[role=alert] { color: var(--status-bad); }
+.bg-controls > button { margin-top: 5px; }
+.bg-row .bg-status { font-size: var(--fs-xs); color: var(--muted-foreground); flex-shrink: 0; }
+.bg-row .btn { padding: 1px 5px; min-height: 22px; font-size: var(--fs-sm); }
+.bg-row .bg-more { padding: 1px 4px; }
+.bg-refusal { max-height: 16em; overflow: auto; margin: 6px 0 0; padding: 6px 8px; background: var(--secondary); border-radius: var(--radius-xs); font-size: var(--fs-sm); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }

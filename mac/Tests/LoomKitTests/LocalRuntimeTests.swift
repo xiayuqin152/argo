@@ -1,0 +1,872 @@
+import Foundation
+import XCTest
+@testable import LoomKit
+
+private struct RecordedCall: Sendable, Equatable {
+    var executable: String
+    var arguments: [String]
+    var environment: [String: String]
+    var timeout: TimeInterval
+}
+
+private final class RecordingRunner: LocalRuntimeCommandRunning, @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var calls: [RecordedCall] = []
+    var handler: @Sendable (RecordedCall) async throws -> LocalRuntimeCommandResult
+
+    init(handler: @escaping @Sendable (RecordedCall) async throws -> LocalRuntimeCommandResult) {
+        self.handler = handler
+    }
+
+    func run(executable: URL, arguments: [String], environment: [String: String],
+             timeout: TimeInterval) async throws -> LocalRuntimeCommandResult {
+        let call = RecordedCall(executable: executable.path, arguments: arguments,
+                                environment: environment, timeout: timeout)
+        lock.lock(); calls.append(call); lock.unlock()
+        return try await handler(call)
+    }
+
+    var snapshot: [RecordedCall] {
+        lock.lock(); defer { lock.unlock() }
+        return calls
+    }
+}
+
+private struct StaticHasher: LocalRuntimeFileHashing {
+    var hash: String
+    func sha256(_ file: URL) async throws -> String { hash }
+}
+
+private actor RuntimeTransition {
+    private var installed = false, stopped = false, started = false
+    var snapshot: (installed: Bool, stopped: Bool, started: Bool) { (installed, stopped, started) }
+    func didInstall() { installed = true }
+    func didStop() { stopped = true }
+    func didStart() { started = true }
+}
+
+private final class RuntimeFixture {
+    let root: URL
+    let resources: URL
+    let bundleRoot: URL
+    let binary: URL
+    let hash = String(repeating: "a", count: 64)
+    let version = "0.1.0"
+    let commit = "abc123"
+
+    init(arch: Arch = .arm64, declarationArch: Arch? = nil, build: Int? = nil) throws {
+        root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("argo-local-runtime-\(UUID().uuidString)", isDirectory: true)
+        resources = root.appendingPathComponent("resources", isDirectory: true)
+        bundleRoot = resources.appendingPathComponent("local", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundleRoot, withIntermediateDirectories: true)
+        let dir = bundleRoot.appendingPathComponent(arch.darwinDir, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        binary = dir.appendingPathComponent("argo")
+        let payload = Data("#!/bin/sh\nexit 0\n".utf8)
+        try payload.write(to: binary)
+        let key = "\(arch.darwinDir)/argo"
+        let manifest = Manifest(loomd: LoomdVersion(version: version, commit: commit, ptyd: 1, build: build),
+                                files: [key: .init(sha256: hash, size: Int64(payload.count))])
+        let data = try JSONEncoder().encode(manifest)
+        try data.write(to: bundleRoot.appendingPathComponent("manifest.json"))
+        if let declarationArch {
+            // A valid file for the wrong runtime arch is caught by load(arch:).
+            let wrong = Manifest(loomd: manifest.loomd,
+                                 files: ["\(declarationArch.darwinDir)/argo": .init(sha256: hash, size: Int64(payload.count))])
+            try JSONEncoder().encode(wrong).write(to: bundleRoot.appendingPathComponent("manifest.json"))
+        }
+    }
+
+    func bundle(arch: Arch = .arm64) async throws -> LocalRuntimeBundle {
+        try await LocalRuntimeBundle.load(resources: resources, arch: arch,
+                                          hasher: StaticHasher(hash: hash))
+    }
+
+    func paths() -> LocalRuntimePaths {
+        LocalRuntimePaths(runtimeRoot: root.appendingPathComponent("runtime", isDirectory: true))
+    }
+
+    func makeToken(_ paths: LocalRuntimePaths, token: String = "tok-secret") throws {
+        let dir = paths.tokenFile.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        try Data(token.utf8).write(to: paths.tokenFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: paths.tokenFile.path)
+    }
+
+    deinit { try? FileManager.default.removeItem(at: root) }
+}
+
+private func statusJSON(running: Bool, verified: Bool, port: Int?, mode: String = "local",
+                        reason: String? = nil, version: String = "0.1.0", commit: String = "abc123",
+                        supervisorRunning: Bool = false, build: Int? = nil) -> String {
+    var serve: [String: Any] = ["running": running, "verified": verified,
+                                "pid": 12_345, "start": "1760000000.123456"]
+    if let port {
+        serve["port"] = port
+        serve["bound"] = "127.0.0.1:\(port)"
+    }
+    serve["mode"] = mode
+    serve["version"] = version
+    serve["commit"] = commit
+    if let build { serve["build"] = build }
+    if let reason { serve["reason"] = reason }
+    let doc: [String: Any] = [
+        "schema": 1,
+        "serve": serve,
+        "supervisor": ["running": supervisorRunning, "verified": supervisorRunning],
+        "ptyd": ["running": false, "verified": false],
+        "gateway": "disabled",
+        "tailcat": "disabled",
+    ]
+    return String(decoding: try! JSONSerialization.data(withJSONObject: doc), as: UTF8.self)
+}
+
+final class LocalRuntimeBundleTests: XCTestCase {
+    func testManifestArchAndHashAreVerified() async throws {
+        let fixture = try RuntimeFixture()
+        let bundle = try await fixture.bundle()
+        XCTAssertEqual(bundle.version, "0.1.0")
+        XCTAssertEqual(bundle.binary.lastPathComponent, "argo")
+
+        do {
+            _ = try await LocalRuntimeBundle.load(resources: fixture.resources, arch: .amd64,
+                                                   hasher: StaticHasher(hash: fixture.hash))
+            XCTFail("wrong arch must fail")
+        } catch let error as LocalRuntimeError {
+            XCTAssertTrue(error.localizedDescription.contains("darwin-amd64"))
+        }
+    }
+
+    func testWrongHashFails() async throws {
+        let fixture = try RuntimeFixture()
+        do {
+            _ = try await LocalRuntimeBundle.load(resources: fixture.resources, arch: .arm64,
+                                                   hasher: StaticHasher(hash: String(repeating: "b", count: 64)))
+            XCTFail("wrong hash must fail")
+        } catch let error as LocalRuntimeError {
+            XCTAssertTrue(error.localizedDescription.contains("SHA-256"))
+        }
+    }
+
+    func testIncompleteManifestCommitOrSizeIsRejected() async throws {
+        let fixture = try RuntimeFixture()
+        let manifestURL = fixture.bundleRoot.appendingPathComponent("manifest.json")
+        let raw = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as! [String: Any]
+        var withoutCommit = raw
+        var loomd = withoutCommit["loomd"] as! [String: Any]
+        loomd.removeValue(forKey: "commit")
+        withoutCommit["loomd"] = loomd
+        try JSONSerialization.data(withJSONObject: withoutCommit).write(to: manifestURL)
+        do {
+            _ = try await LocalRuntimeBundle.load(resources: fixture.resources, arch: .arm64,
+                                                   hasher: StaticHasher(hash: fixture.hash))
+            XCTFail("missing commit must fail")
+        } catch let error as LocalRuntimeError {
+            XCTAssertTrue(error.localizedDescription.contains("version/commit/ptyd"))
+        }
+
+        var withoutSize = raw
+        var files = withoutSize["files"] as! [String: Any]
+        let key = "\(Arch.arm64.darwinDir)/argo"
+        var file = files[key] as! [String: Any]
+        file.removeValue(forKey: "size")
+        files[key] = file
+        withoutSize["files"] = files
+        try JSONSerialization.data(withJSONObject: withoutSize).write(to: manifestURL)
+        do {
+            _ = try await LocalRuntimeBundle.load(resources: fixture.resources, arch: .arm64,
+                                                   hasher: StaticHasher(hash: fixture.hash))
+            XCTFail("missing size must fail")
+        } catch let error as LocalRuntimeError {
+            XCTAssertTrue(error.localizedDescription.contains("size"))
+        }
+    }
+
+    func testRuntimeRootRejectsSymlink() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("argo-runtime-symlink-\(UUID().uuidString)", isDirectory: true)
+        let target = base.appendingPathComponent("target", isDirectory: true)
+        let link = base.appendingPathComponent("link", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        XCTAssertThrowsError(try LocalRuntimePaths(runtimeRoot: link).ensure())
+    }
+
+}
+
+final class LocalRuntimeStarterTests: XCTestCase {
+    private func checkBuildTransition(installedBuild: Int?, runningBuild: Int?, targetBuild: Int,
+                                      install: Bool, restart: Bool) async throws {
+        let fixture = try RuntimeFixture(build: targetBuild)
+        let paths = fixture.paths()
+        try fixture.makeToken(paths)
+        try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data().write(to: paths.link)
+        let bundle = try await fixture.bundle()
+        let transition = RuntimeTransition()
+        let runner = RecordingRunner { call in
+            let state = await transition.snapshot
+            if call.arguments == ["version", "--json"] {
+                let value = LoomdVersion(version: fixture.version, commit: fixture.commit,
+                                         ptyd: 1, build: installedBuild)
+                return LocalRuntimeCommandResult(exitCode: 0,
+                    stdout: String(decoding: try JSONEncoder().encode(value), as: UTF8.self), stderr: "")
+            }
+            if call.arguments == ["install", "--link", paths.link.path, "--json"] {
+                XCTAssertTrue(install)
+                XCTAssertEqual(call.executable, bundle.binary.path)
+                await transition.didInstall()
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0,
+                    stdout: statusJSON(running: true, verified: true, port: 34567,
+                                       build: state.started ? targetBuild : runningBuild), stderr: "")
+            }
+            if call.arguments == ["stop"] {
+                XCTAssertTrue(restart)
+                XCTAssertEqual(state.installed, install)
+                await transition.didStop()
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            if call.arguments == ["serve", "--local", "--daemon", "--port", "34567", "--link", paths.link.path] {
+                XCTAssertTrue(state.stopped)
+                await transition.didStart()
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            XCTFail("unexpected runtime command: \(call.arguments)")
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "unexpected command")
+        }
+        let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
+            healthProbe: { _, _ in
+                let state = await transition.snapshot
+                XCTAssertEqual(state.started, restart)
+                return Health.Info(capabilities: ["serve.local"])
+            }, portChooser: { _ in XCTFail("upgrade must preserve the page port"); return 9999 })
+        let endpoint = try await starter.start(preferredPort: nil, baseEnvironment: [:])
+        let state = await transition.snapshot
+        XCTAssertEqual(state.installed, install, "the installed binary and the running process need independent build checks")
+        XCTAssertEqual(state.stopped, restart)
+        XCTAssertEqual(state.started, restart)
+        XCTAssertEqual(endpoint.port, 34567)
+        XCTAssertEqual(endpoint.status.serve?.build ?? 0, targetBuild)
+        XCTAssertFalse(runner.snapshot.contains { $0.arguments.contains("ptyd") }, "local upgrade must preserve terminals")
+    }
+
+    func testSameCommitNewBuildInstallsAndRestartsLocalPageService() async throws {
+        try await checkBuildTransition(installedBuild: 3699, runningBuild: 3699,
+                                       targetBuild: 3701, install: true, restart: true)
+    }
+
+    func testCurrentLinkStillRestartsOlderRunningBuild() async throws {
+        try await checkBuildTransition(installedBuild: 3701, runningBuild: 3699,
+                                       targetBuild: 3701, install: false, restart: true)
+    }
+
+    func testOldLinkIsUpdatedWithoutRestartingCurrentBuild() async throws {
+        try await checkBuildTransition(installedBuild: 3699, runningBuild: 3701,
+                                       targetBuild: 3701, install: true, restart: false)
+    }
+
+    func testSameBuildReusesLocalServiceAndUnnumberedBuildStillUpgrades() async throws {
+        try await checkBuildTransition(installedBuild: 3701, runningBuild: 3701,
+                                       targetBuild: 3701, install: false, restart: false)
+        try await checkBuildTransition(installedBuild: nil, runningBuild: nil,
+                                       targetBuild: 3701, install: true, restart: true)
+    }
+
+    func testExplicitOlderBundleReplacesNewerLocalBuild() async throws {
+        try await checkBuildTransition(installedBuild: 3701, runningBuild: 3701,
+                                       targetBuild: 3699, install: true, restart: true)
+    }
+
+    func testFreshStartInstallsPassesLinkAndUsesVerifiedStatusBeforeToken() async throws {
+        let fixture = try RuntimeFixture()
+        let paths = fixture.paths()
+        try fixture.makeToken(paths)
+        let bundle = try await fixture.bundle()
+        let link = paths.link
+        var installed = false
+        var started = false
+        var healthCalls = 0
+        let runner = RecordingRunner { call in
+            if call.executable == bundle.binary.path, call.arguments.starts(with: ["install"]) {
+                try FileManager.default.createDirectory(at: link.deletingLastPathComponent(),
+                                                        withIntermediateDirectories: true)
+                try Data().write(to: link)
+                installed = true
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: "ok\n", stderr: "")
+            }
+            if call.arguments == ["serve", "--local", "--daemon", "--port", "34567", "--link", link.path] {
+                XCTAssertTrue(installed)
+                started = true
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(
+                    exitCode: 0,
+                    stdout: started ? statusJSON(running: true, verified: true, port: 34567)
+                                    : statusJSON(running: false, verified: false, port: nil, reason: "process_gone"),
+                    stderr: "")
+            }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "unexpected \(call.arguments)")
+        }
+        let starter = LocalRuntimeStarter(
+            paths: paths, bundle: bundle, runner: runner,
+            healthProbe: { port, token in
+                healthCalls += 1
+                XCTAssertEqual(port, 34567)
+                XCTAssertEqual(token, "tok-secret")
+                return Health.Info(version: "0.1.0", capabilities: ["serve.local"])
+            },
+            portChooser: { _ in 34567 })
+        let endpoint = try await starter.start(preferredPort: 34567,
+                                               baseEnvironment: ["HOME": "/tmp/test-home", "PATH": "/usr/bin"])
+        XCTAssertEqual(endpoint.port, 34567)
+        XCTAssertEqual(endpoint.token, "tok-secret")
+        XCTAssertEqual(healthCalls, 1)
+        let calls = runner.snapshot
+        XCTAssertTrue(calls.contains { $0.arguments.starts(with: ["install", "--link"]) })
+        XCTAssertTrue(calls.contains { $0.arguments.contains("--local") && $0.arguments.contains("--daemon") })
+        XCTAssertFalse(calls.contains { $0.arguments.joined().contains("tok-secret") })
+        XCTAssertTrue(calls.allSatisfy { $0.environment["XDG_STATE_HOME"] == paths.state.path })
+        XCTAssertEqual(calls.first?.timeout ?? 0, 60)
+    }
+
+    func testVerifiedReuseDoesNotInstallStartOrProbeAnotherListener() async throws {
+        let fixture = try RuntimeFixture()
+        let paths = fixture.paths()
+        try fixture.makeToken(paths)
+        try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data().write(to: paths.link)
+        let bundle = try await fixture.bundle()
+        var startCalls = 0
+        let runner = RecordingRunner { call in
+            if call.arguments == ["version", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
+            }
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0,
+                    stdout: statusJSON(running: true, verified: true, port: 34567), stderr: "")
+            }
+            if call.arguments.first == "serve" { startCalls += 1 }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "unexpected")
+        }
+        let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
+                                          healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                                          portChooser: { _ in 34567 })
+        let endpoint = try await starter.start(preferredPort: 9999, baseEnvironment: [:])
+        XCTAssertEqual(endpoint.port, 34567)
+        XCTAssertEqual(startCalls, 0)
+        XCTAssertFalse(runner.snapshot.contains { $0.arguments.first == "install" })
+        XCTAssertFalse(runner.snapshot.contains { $0.arguments.first == "stop" },
+                       "reuse/viewer startup must never stop the local daemon")
+        let probed = try await starter.probe(port: 34567, baseEnvironment: [:])
+        XCTAssertEqual(probed.token, "tok-secret")
+    }
+
+    func testUnknownOwnerAndWrongModeAreRefusedBeforeTokenOrStart() async throws {
+        let fixture = try RuntimeFixture()
+        let paths = fixture.paths()
+        try fixture.makeToken(paths)
+        try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data().write(to: paths.link)
+        let bundle = try await fixture.bundle()
+        for status in [
+            statusJSON(running: false, verified: false, port: 34567, reason: "identity_mismatch"),
+            statusJSON(running: true, verified: true, port: 34567, mode: "default"),
+        ] {
+            var startCalls = 0
+            var healthCalls = 0
+            let runner = RecordingRunner { call in
+                if call.arguments == ["version", "--json"] {
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
+                }
+                if call.arguments == ["status", "--json"] {
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: status, stderr: "")
+                }
+                if call.arguments.first == "serve" { startCalls += 1 }
+                return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "unexpected")
+            }
+            let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
+                                              healthProbe: { _, _ in healthCalls += 1; return nil },
+                                              portChooser: { _ in 34567 })
+            do {
+                _ = try await starter.start(preferredPort: 34567, baseEnvironment: [:])
+                XCTFail("unknown/wrong mode must fail")
+            } catch {
+                XCTAssertTrue(error is LocalRuntimeError)
+            }
+            XCTAssertEqual(startCalls, 0)
+            XCTAssertEqual(healthCalls, 0)
+        }
+    }
+
+    func testStartTimeoutAndHealthCapabilityFailureAreExplicit() async throws {
+        let fixture = try RuntimeFixture()
+        let paths = fixture.paths()
+        try fixture.makeToken(paths)
+        try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data().write(to: paths.link)
+        let bundle = try await fixture.bundle()
+        let runner = RecordingRunner { call in
+            if call.arguments == ["version", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
+            }
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0,
+                    stdout: statusJSON(running: false, verified: false, port: nil, reason: "process_gone"), stderr: "")
+            }
+            if call.arguments.first == "serve" { throw LocalRuntimeError.timedOut("argo serve") }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "")
+        }
+        let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
+                                          healthProbe: { _, _ in nil }, portChooser: { _ in 34567 })
+        do {
+            _ = try await starter.start(preferredPort: 34567, baseEnvironment: [:])
+            XCTFail("timeout must fail")
+        } catch let error as LocalRuntimeError {
+            if case .timedOut = error {} else { XCTFail("expected timeout, got \(error)") }
+        }
+    }
+
+
+    func testSupervisorRestartForcesRecordedPort() async throws {
+        let fixture = try RuntimeFixture()
+        let paths = fixture.paths()
+        try fixture.makeToken(paths)
+        try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data().write(to: paths.link)
+        let bundle = try await fixture.bundle()
+        var started = false
+        var chose: [Int?] = []
+        let runner = RecordingRunner { call in
+            if call.arguments == ["version", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
+            }
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: started
+                    ? statusJSON(running: true, verified: true, port: 34567)
+                    : statusJSON(running: false, verified: false, port: 34567,
+                                 reason: "process_gone", supervisorRunning: true), stderr: "")
+            }
+            if call.arguments.starts(with: ["serve", "--local", "--daemon", "--port"]) {
+                XCTAssertEqual(call.arguments[4], "34567")
+                started = true
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            if call.arguments.first == "stop" { XCTFail("restart must not stop the supervisor") }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "")
+        }
+        let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
+                                          healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                                          portChooser: { preferred in chose.append(preferred); return 9999 })
+        let endpoint = try await starter.start(preferredPort: nil, baseEnvironment: [:])
+        XCTAssertEqual(endpoint.port, 34567)
+        XCTAssertTrue(chose.isEmpty, "a verified restarting supervisor keeps its recorded port")
+    }
+
+    func testVersionUpgradeInstallsStopsThenStartsWithLink() async throws {
+        let fixture = try RuntimeFixture()
+        let paths = fixture.paths()
+        try fixture.makeToken(paths)
+        try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data().write(to: paths.link)
+        let bundle = try await fixture.bundle()
+        var installed = false, stopped = false, started = false
+        let runner = RecordingRunner { call in
+            if call.arguments == ["version", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.0.9","commit":"old","ptyd":1}"#, stderr: "")
+            }
+            if call.arguments.starts(with: ["install", "--link"]) {
+                installed = true
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: "ok", stderr: "")
+            }
+            if call.arguments == ["status", "--json"] {
+                if !started {
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: statusJSON(
+                        running: true, verified: true, port: 34567, version: "0.0.9", commit: "old"), stderr: "")
+                }
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: statusJSON(
+                    running: true, verified: true, port: 34567), stderr: "")
+            }
+            if call.arguments == ["stop"] {
+                stopped = true
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: "stopped", stderr: "")
+            }
+            if call.arguments.starts(with: ["serve", "--local", "--daemon"]) {
+                XCTAssertTrue(installed && stopped)
+                started = true
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "")
+        }
+        let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
+                                          healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                                          portChooser: { _ in 34567 })
+        let endpoint = try await starter.start(preferredPort: 34567, baseEnvironment: [:])
+        XCTAssertEqual(endpoint.version, "0.1.0")
+        XCTAssertTrue(installed && stopped && started)
+    }
+
+    func testProbeDetectsRuntimeDeathAndRecovery() async throws {
+        let fixture = try RuntimeFixture()
+        let paths = fixture.paths()
+        try fixture.makeToken(paths)
+        try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data().write(to: paths.link)
+        let bundle = try await fixture.bundle()
+        var verified = true
+        let runner = RecordingRunner { call in
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: verified
+                    ? statusJSON(running: true, verified: true, port: 34567)
+                    : statusJSON(running: false, verified: false, port: 34567, reason: "process_gone"), stderr: "")
+            }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "")
+        }
+        let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
+                                          healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                                          portChooser: { _ in 34567 })
+        let live = try await starter.probe(port: 34567, baseEnvironment: [:])
+        XCTAssertEqual(live.port, 34567)
+        verified = false
+        do {
+            _ = try await starter.probe(port: 34567, baseEnvironment: [:])
+            XCTFail("dead runtime must fail the monitor probe")
+        } catch {}
+        verified = true
+        let recovered = try await starter.probe(port: 34567, baseEnvironment: [:])
+        XCTAssertEqual(recovered.port, 34567)
+    }
+
+    func testProbeRequiresVerifiedLocalStatusBeforeToken() async throws {
+        let fixture = try RuntimeFixture()
+        let paths = fixture.paths()
+        try fixture.makeToken(paths)
+        try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data().write(to: paths.link)
+        let bundle = try await fixture.bundle()
+        var healthCalls = 0
+        let runner = RecordingRunner { call in
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: statusJSON(
+                    running: false, verified: false, port: 34567, reason: "identity_mismatch"), stderr: "")
+            }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "")
+        }
+        let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
+                                          healthProbe: { _, _ in healthCalls += 1; return Health.Info(capabilities: ["serve.local"]) })
+        do {
+            _ = try await starter.probe(port: 34567, baseEnvironment: [:])
+            XCTFail("unverified local status must not be probed")
+        } catch let error as LocalRuntimeError {
+            if case .invalidStatus = error {} else { XCTFail("expected invalidStatus, got \(error)") }
+        }
+        XCTAssertEqual(healthCalls, 0)
+    }
+
+    func testMalformedStatusAndMissingCapabilityAreExplicit() async throws {
+        let fixture = try RuntimeFixture()
+        let paths = fixture.paths()
+        try fixture.makeToken(paths)
+        try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data().write(to: paths.link)
+        let bundle = try await fixture.bundle()
+        let malformed = RecordingRunner { call in
+            if call.arguments == ["version", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
+            }
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: "not json", stderr: "")
+            }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "")
+        }
+        let first = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: malformed,
+                                        healthProbe: { _, _ in nil }, portChooser: { _ in 34567 })
+        do {
+            _ = try await first.start(preferredPort: 34567, baseEnvironment: [:])
+            XCTFail("malformed status must fail")
+        } catch let error as LocalRuntimeError {
+            if case .invalidStatus = error {} else { XCTFail("expected invalidStatus, got \(error)") }
+        }
+
+        let reuse = RecordingRunner { call in
+            if call.arguments == ["version", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
+            }
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: statusJSON(running: true, verified: true, port: 34567), stderr: "")
+            }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "")
+        }
+        let second = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: reuse,
+                                         healthProbe: { _, _ in Health.Info(capabilities: ["other"]) },
+                                         portChooser: { _ in 34567 })
+        do {
+            _ = try await second.start(preferredPort: 34567, baseEnvironment: [:])
+            XCTFail("missing serve.local must fail")
+        } catch let error as LocalRuntimeError {
+            if case .health = error {} else { XCTFail("expected health, got \(error)") }
+        }
+    }
+
+    func testTokenPermissionsAreEnforcedBeforeHealth() async throws {
+        let fixture = try RuntimeFixture()
+        let paths = fixture.paths()
+        try fixture.makeToken(paths)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: paths.tokenFile.path)
+        try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data().write(to: paths.link)
+        let bundle = try await fixture.bundle()
+        var healthCalls = 0
+        let runner = RecordingRunner { call in
+            if call.arguments == ["version", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
+            }
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: statusJSON(running: true, verified: true, port: 34567), stderr: "")
+            }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "")
+        }
+        let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
+                                          healthProbe: { _, _ in healthCalls += 1; return Health.Info(capabilities: ["serve.local"]) },
+                                          portChooser: { _ in 34567 })
+        do {
+            _ = try await starter.start(preferredPort: 34567, baseEnvironment: [:])
+            XCTFail("0644 token must be refused")
+        } catch let error as LocalRuntimeError {
+            if case .token = error {} else { XCTFail("expected token error, got \(error)") }
+        }
+        XCTAssertEqual(healthCalls, 0)
+    }
+
+    func testPathsKeepHomeAndCLIConfigsAndPrivateXDG() {
+        let paths = LocalRuntimePaths(runtimeRoot: URL(fileURLWithPath: "/tmp/argo-runtime"))
+        let base = ["HOME": "/Users/alice", "CLAUDE_CONFIG_DIR": "/Users/alice/.claude",
+                    "CODEX_HOME": "/Users/alice/.codex", "PATH": "/usr/bin"]
+        let env = paths.environment(base: base)
+        XCTAssertEqual(env["HOME"], "/Users/alice")
+        XCTAssertEqual(env["CLAUDE_CONFIG_DIR"], "/Users/alice/.claude")
+        XCTAssertEqual(env["CODEX_HOME"], "/Users/alice/.codex")
+        XCTAssertEqual(env["XDG_CONFIG_HOME"], "/tmp/argo-runtime/config")
+        XCTAssertEqual(env["XDG_DATA_HOME"], "/tmp/argo-runtime/data")
+        XCTAssertEqual(env["XDG_STATE_HOME"], "/tmp/argo-runtime/state")
+        XCTAssertEqual(env["XDG_CACHE_HOME"], "/tmp/argo-runtime/cache")
+        XCTAssertEqual(env["XDG_RUNTIME_DIR"], "/tmp/argo-runtime/run")
+    }
+
+}
+
+final class LocalShellPathHydratorTests: XCTestCase {
+    func testMarkersPreservePathOrderAndStripANSI() async {
+        let runner = RecordingRunner { call in
+            LocalRuntimeCommandResult(
+                exitCode: 0,
+                stdout: "\u{1B}[31mbanner\u{1B}[0m\n__ARGO_SHELL_PATH__/usr/local/bin:/usr/bin:/usr/local/bin:/opt/tool__ARGO_SHELL_PATH__\n",
+                stderr: "")
+        }
+        let result = await LocalShellPathHydrator(runner: runner).hydrate(
+            baseEnvironment: ["SHELL": "/bin/zsh", "PATH": "/usr/bin", "HOME": "/Users/test"])
+        XCTAssertTrue(result.ok)
+        XCTAssertEqual(result.path, "/usr/local/bin:/usr/bin:/opt/tool")
+        XCTAssertEqual(result.segments, ["/usr/local/bin", "/usr/bin", "/opt/tool"])
+        XCTAssertEqual(runner.snapshot.first?.arguments.first, "-ilc")
+        XCTAssertEqual(runner.snapshot.first?.environment["ARGO_SHELL_PATH_PROBE"], "1")
+        XCTAssertEqual(runner.snapshot.first?.environment["HOME"], "/Users/test")
+    }
+
+    func testTimeoutAndMalformedOutputFailWithoutChangingBaseEnvironment() async {
+        let timeout = RecordingRunner { _ in throw LocalRuntimeError.timedOut("/bin/zsh") }
+        let result = await LocalShellPathHydrator(runner: timeout).hydrate(
+            baseEnvironment: ["SHELL": "/bin/zsh", "PATH": "/usr/bin"])
+        XCTAssertFalse(result.ok)
+        XCTAssertEqual(result.reason, "timeout")
+
+        let malformed = RecordingRunner { _ in
+            LocalRuntimeCommandResult(exitCode: 0, stdout: "no markers here", stderr: "")
+        }
+        let bad = await LocalShellPathHydrator(runner: malformed).hydrate(
+            baseEnvironment: ["SHELL": "/bin/zsh", "PATH": "/usr/bin"])
+        XCTAssertFalse(bad.ok)
+        XCTAssertEqual(bad.reason, "empty_path")
+    }
+}
+
+final class LocalRuntimeWatchStateTests: XCTestCase {
+    func testThreeConsecutiveFailuresExhaustAndSuccessResets() {
+        var watch = LocalRuntimeWatchState()
+        let gen = watch.begin()
+        XCTAssertEqual(watch.failure(generation: gen), .failure(count: 1))
+        XCTAssertEqual(watch.success(generation: gen), .live)
+        XCTAssertEqual(watch.failures, 0)
+        XCTAssertEqual(watch.failure(generation: gen), .failure(count: 1))
+        XCTAssertEqual(watch.failure(generation: gen), .failure(count: 2))
+        XCTAssertEqual(watch.failure(generation: gen), .exhausted)
+        XCTAssertTrue(watch.exhausted)
+        XCTAssertNil(watch.failure(generation: gen), "no fourth automatic failure")
+        let retried = watch.manualRetry()
+        XCTAssertFalse(watch.exhausted)
+        XCTAssertEqual(watch.failures, 0)
+        XCTAssertEqual(watch.failure(generation: retried), .failure(count: 1))
+    }
+
+    func testStaleGenerationCannotMarkTheNewConnection() {
+        var watch = LocalRuntimeWatchState()
+        let old = watch.begin()
+        let new = watch.manualRetry()
+        XCTAssertNotEqual(old, new)
+        XCTAssertNil(watch.success(generation: old))
+        XCTAssertNil(watch.failure(generation: old))
+        XCTAssertEqual(watch.failures, 0)
+        XCTAssertEqual(watch.success(generation: new), .live)
+        watch.stop()
+        XCTAssertNil(watch.success(generation: new), "stopped generation rejects late completions")
+    }
+}
+
+final class LocalRuntimeConnectionTrackerTests: XCTestCase {
+    private func endpoint(pid: Int, start: String, port: Int, token: String) throws -> LocalRuntimeEndpoint {
+        let doc: [String: Any] = [
+            "schema": 1,
+            "serve": ["running": true, "verified": true, "pid": pid, "start": start,
+                      "port": port, "mode": "local", "version": "0.1.0", "commit": "abc123",
+                      "bound": "127.0.0.1:\(port)"],
+            "supervisor": ["running": false, "verified": false],
+            "ptyd": ["running": true, "verified": true, "pid": pid + 1],
+        ]
+        let status = try JSONDecoder().decode(LoomdStatus.self,
+            from: JSONSerialization.data(withJSONObject: doc))
+        return LocalRuntimeEndpoint(port: port, token: token, status: status,
+                                    health: Health.Info(capabilities: ["serve.local"]),
+                                    version: "0.1.0", commit: "abc123")
+    }
+
+    func testHealthyProbeDoesNothingAndReplacementRebindsOnce() throws {
+        var tracker = LocalRuntimeConnectionTracker()
+        let original = try endpoint(pid: 100, start: "s1", port: 34567, token: "t1")
+        XCTAssertTrue(tracker.verified(original))
+        XCTAssertFalse(tracker.verified(try endpoint(pid: 100, start: "s1", port: 34567, token: "t1")),
+                       "unchanged healthy 15s probe must not rebind/revoke")
+        XCTAssertTrue(tracker.verified(try endpoint(pid: 201, start: "s2", port: 34567, token: "t1")),
+                      "replaced pid/start must rebind")
+        XCTAssertFalse(tracker.verified(try endpoint(pid: 201, start: "s2", port: 34567, token: "t1")))
+        XCTAssertTrue(tracker.verified(try endpoint(pid: 201, start: "s2", port: 34567, token: "t2")),
+                      "token rotation must rebind")
+        XCTAssertTrue(tracker.verified(try endpoint(pid: 201, start: "s2", port: 34568, token: "t2")),
+                      "port change must rebind")
+        XCTAssertTrue(tracker.invalidate(), "failed verification stops old holders")
+        XCTAssertFalse(tracker.invalidate(), "repeated failure is idempotent")
+        XCTAssertTrue(tracker.verified(original), "recovery binds exactly once")
+        XCTAssertFalse(tracker.verified(original))
+    }
+
+    func testPageCredentialReauthOnlyForPortOrTokenChange() throws {
+        let page = LocalRuntimePageCredential(port: 34567, token: "t1")
+        XCTAssertFalse(page.requiresReauth(
+            for: try endpoint(pid: 100, start: "s1", port: 34567, token: "t1")),
+            "same-credential transient recovery keeps the page cookie/layout")
+        XCTAssertFalse(page.requiresReauth(
+            for: try endpoint(pid: 201, start: "s2", port: 34567, token: "t1")),
+            "a same-credential serve replacement still needs no page reauth")
+        XCTAssertTrue(page.requiresReauth(
+            for: try endpoint(pid: 100, start: "s1", port: 34567, token: "t2")),
+            "token rotation must navigate once to replace the HttpOnly cookie")
+        XCTAssertTrue(page.requiresReauth(
+            for: try endpoint(pid: 100, start: "s1", port: 34568, token: "t1")),
+            "a port change is a new page origin")
+    }
+
+    func testFailedProbeRecoveryRebindsButSameCredentialPageDoesNotReauth() throws {
+        let original = try endpoint(pid: 100, start: "s1", port: 34567, token: "t1")
+        let page = LocalRuntimePageCredential(port: original.port, token: original.token)
+        var tracker = LocalRuntimeConnectionTracker()
+        XCTAssertTrue(tracker.verified(original))
+        XCTAssertTrue(tracker.invalidate(), "failure tears down native holders")
+        XCTAssertTrue(tracker.verified(original), "recovery binds a fresh ungranted epoch")
+        XCTAssertFalse(page.requiresReauth(for: original),
+                       "the surviving page cookie still matches the recovered credential")
+    }
+
+    func testOldGenerationCannotClearWatchOrIdentity() {
+        var watch = LocalRuntimeWatchState()
+        let old = watch.begin()
+        let new = watch.manualRetry()
+        XCTAssertNil(watch.success(generation: old))
+        XCTAssertNil(watch.failure(generation: old))
+        XCTAssertEqual(watch.success(generation: new), .live)
+        watch.stop()
+        XCTAssertFalse(watch.isCurrent(new))
+    }
+}
+
+final class LocalHostPersistenceTests: XCTestCase {
+    func testLocalHostRoundTripsWithoutPairingFieldsAndOldHostsRemainRemote() throws {
+        let local = LoomHost.local(id: UUID(uuidString: "11111111-1111-1111-1111-111111111111")!)
+        XCTAssertTrue(local.isLocal)
+        XCTAssertFalse(local.isPaired)
+        XCTAssertEqual(local.gatewayLabel, "本地")
+        XCTAssertNoThrow(try local.validate())
+        let decoded = try JSONDecoder().decode(LoomHost.self, from: JSONEncoder().encode(local))
+        XCTAssertEqual(decoded, local)
+        XCTAssertEqual(decoded.runtime, .local)
+
+        let old = try JSONDecoder().decode(LoomHost.self, from: Data(
+            #"{"id":"22222222-2222-2222-2222-222222222222","name":"remote","address":"host","fingerprint":"","deviceID":""}"#.utf8))
+        XCTAssertEqual(old.runtime, .remote)
+    }
+
+
+    func testLocalWorkspaceLayoutUsesStableHostID() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("argo-local-layout-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let local = LoomHost.local(id: UUID(uuidString: "44444444-4444-4444-4444-444444444444")!)
+        let store = HostLayoutStore(directory: dir)
+        let ui: [String: Any] = [
+            "ctx": "root:/Users/alice/project",
+            "contexts": ["root:/Users/alice/project": ["tabs": [] as [Any]]],
+        ]
+        let snapshot: [String: Any] = [
+            "version": 1,
+            "hostID": local.id.uuidString.lowercased(),
+            "savedAt": 1,
+            "lastWs": "w1",
+            "workspaces": ["w1": ["savedAt": 1, "ui": ui]],
+        ]
+        XCTAssertTrue(store.save(hostID: local.id, snapshot: snapshot))
+        let reopened = HostLayoutStore(directory: dir)
+        let record = try XCTUnwrap(reopened.record(hostID: local.id))
+        let workspaces = record["workspaces"] as? [String: Any]
+        let ws = workspaces?["w1"] as? [String: Any]
+        let loadedUI = ws?["ui"] as? [String: Any]
+        XCTAssertEqual(loadedUI?["ctx"] as? String, "root:/Users/alice/project",
+                       "workspace/layout consumers use the stable local host UUID")
+    }
+
+    func testEnsureLocalKeepsTheSameUUIDAcrossPersistence() throws {
+        var hosts: [LoomHost] = []
+        let made = LocalHostIdentity.ensureLocal(in: &hosts,
+            makeID: { UUID(uuidString: "33333333-3333-3333-3333-333333333333")! })
+        XCTAssertTrue(made.created)
+        XCTAssertEqual(LocalHostIdentity.local(in: hosts)?.id, made.host.id)
+        var reloaded = try JSONDecoder().decode([LoomHost].self, from: JSONEncoder().encode(hosts))
+        let again = LocalHostIdentity.ensureLocal(in: &reloaded)
+        XCTAssertFalse(again.created)
+        XCTAssertEqual(again.host.id, made.host.id)
+        XCTAssertEqual(reloaded.filter(\.isLocal).count, 1)
+    }
+}

@@ -1,0 +1,843 @@
+package desktop
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"loom/internal/auth"
+)
+
+const (
+	mainToken = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	tokenA    = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	tokenB    = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	localID   = "00000000-0000-0000-0000-000000000001"
+	hostA     = "00000000-0000-0000-0000-000000000002"
+	hostB     = "00000000-0000-0000-0000-000000000003"
+)
+
+type harness struct {
+	t      testing.TB
+	d      *Router
+	srv    *httptest.Server
+	client *http.Client
+	ctx    context.Context
+	native *websocket.Conn
+	local  atomic.Int64
+	// sessions are the browser sessions of both guards (main UI page cookie).
+	sessions *auth.Sessions
+}
+
+// pageCookie is a valid main UI page cookie, as GET /?t= would set it.
+func (h *harness) pageCookie() string {
+	h.t.Helper()
+	id, err := h.sessions.Issue()
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return auth.CookieName(strings.TrimPrefix(h.srv.URL, "http://")) + "=" + id
+}
+
+func newHarness(t testing.TB, options Options) *harness {
+	t.Helper()
+	options.Token = mainToken
+	options.Capabilities = func() []string { return []string{"serve.local", "projects"} }
+	h := &harness{t: t, d: New(options)}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	h.ctx = ctx
+	h.client = &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 3 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	h.sessions = auth.MemorySessions(mainToken)
+	leaf := auth.New(mainToken, h.sessions).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.local.Add(1)
+		writeJSON(w, 200, map[string]string{"owner": "local", "path": r.URL.Path})
+	}))
+	h.srv = httptest.NewServer(h.d.Handler(h.sessions, leaf))
+	t.Cleanup(func() {
+		h.d.Close()
+		h.srv.Close()
+		h.client.CloseIdleConnections()
+		cancel()
+	})
+	return h
+}
+
+func (h *harness) dial(path string, header http.Header) (*websocket.Conn, *http.Response, error) {
+	h.t.Helper()
+	return websocket.Dial(h.ctx, "ws"+strings.TrimPrefix(h.srv.URL, "http")+path,
+		&websocket.DialOptions{HTTPHeader: header, HTTPClient: h.client})
+}
+
+func (h *harness) connect() {
+	h.t.Helper()
+	c, _, err := h.dial(prefix+"/register", http.Header{"Authorization": {"Bearer " + mainToken}, "Origin": {h.srv.URL}})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.native = c
+	h.t.Cleanup(func() { c.CloseNow() })
+}
+
+func (h *harness) command(m message) reply {
+	h.t.Helper()
+	b, err := json.Marshal(m)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if err := h.native.Write(h.ctx, websocket.MessageText, b); err != nil {
+		h.t.Fatal(err)
+	}
+	return h.receive()
+}
+
+func (h *harness) receive() reply {
+	h.t.Helper()
+	_, b, err := h.native.Read(h.ctx)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var out reply
+	if err := json.Unmarshal(b, &out); err != nil {
+		h.t.Fatal(err)
+	}
+	return out
+}
+
+func (h *harness) bindLocal() {
+	h.t.Helper()
+	if h.native == nil {
+		h.connect()
+	}
+	out := h.command(message{Op: "register", HostID: localID, Name: "本地", Kind: "local", Endpoint: strings.TrimPrefix(h.srv.URL, "http://"), Bearer: mainToken})
+	if !out.OK {
+		h.t.Fatal(out.Message)
+	}
+}
+
+func (h *harness) bind(id, target, token string) {
+	h.t.Helper()
+	out := h.command(message{Op: "register", HostID: id, Kind: "remote", Name: "远程 " + id[len(id)-1:],
+		Endpoint: strings.TrimPrefix(target, "http://"), Bearer: token, Capabilities: []string{"projects", "terminals.flow"}})
+	if !out.OK {
+		h.t.Fatal(out.Message)
+	}
+}
+
+func (h *harness) request(method, target string, header http.Header) (*http.Response, []byte) {
+	h.t.Helper()
+	if strings.HasPrefix(target, "/") {
+		target = h.srv.URL + target
+	}
+	r, err := http.NewRequestWithContext(h.ctx, method, target, nil)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	r.Header = header.Clone()
+	if r.Header == nil {
+		r.Header = make(http.Header)
+		r.Header.Set("Authorization", "Bearer "+mainToken)
+	}
+	resp, err := h.client.Do(r)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return resp, body
+}
+
+func (h *harness) checkFault(path string, status int, code, id string) {
+	h.t.Helper()
+	r, b := h.request("GET", path, nil)
+	var out fault
+	if err := json.Unmarshal(b, &out); err != nil || r.StatusCode != status || out.Code != code || out.HostID != id || out.Message == "" {
+		h.t.Fatalf("%s: status=%d fault=%+v err=%v, want %d/%s/%s", path, r.StatusCode, out, err, status, code, id)
+	}
+}
+
+func upstream(t testing.TB, token string, handler http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	s := httptest.NewServer(auth.New(token, auth.MemorySessions(token)).Embed("/vscode/").Wrap(handler))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func TestSelfAndExplicitLocalRoute(t *testing.T) {
+	h := newHarness(t, Options{})
+	_, body := h.request("GET", prefix, nil)
+	var hosts []Host
+	if err := json.Unmarshal(body, &hosts); err != nil || len(hosts) != 1 || hosts[0].ID != "self" || hosts[0].Kind != "local" || hosts[0].State != "online" {
+		t.Fatalf("initial directory: %s %v", body, err)
+	}
+	h.checkFault(prefix+"/", 400, "host_missing", "")
+	h.checkFault(prefix+"/self/projects", 404, "host_unknown", "self")
+	h.checkFault(prefix+"/"+hostA+"/projects", 404, "host_unknown", hostA)
+	if h.local.Load() != 0 {
+		t.Fatal("unregistered host fell back to local")
+	}
+	h.bindLocal()
+	r, body := h.request("GET", prefix+"/"+localID+"/projects", nil)
+	if r.StatusCode != 200 || !bytes.Contains(body, []byte(`"path":"/api/projects"`)) || h.local.Load() != 1 {
+		t.Fatalf("local dispatch: %d %s hits=%d", r.StatusCode, body, h.local.Load())
+	}
+	_, body = h.request("GET", prefix, nil)
+	if bytes.Contains(body, []byte(`"self"`)) || bytes.Contains(body, []byte(mainToken)) || !bytes.Contains(body, []byte(localID)) || !bytes.Contains(body, []byte(`"capabilities"`)) {
+		t.Fatalf("declared local directory: %s", body)
+	}
+	_, body = h.request("GET", prefix+"/"+localID+"/projects", http.Header{})
+	if !bytes.Contains(body, []byte("口令")) || h.local.Load() != 1 {
+		t.Fatal("local route bypassed existing authentication")
+	}
+}
+
+func TestRegistrationRequiresNativeBearer(t *testing.T) {
+	h := newHarness(t, Options{})
+	for _, tc := range []struct {
+		name, query string
+		header      http.Header
+	}{
+		{"cookie", "", http.Header{"Cookie": {h.pageCookie()}}},
+		{"query", "?t=" + mainToken, http.Header{}},
+		{"wrong bearer", "", http.Header{"Authorization": {"Bearer " + tokenA}}},
+		{"bearer with query", "?t=" + mainToken, http.Header{"Authorization": {"Bearer " + mainToken}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.header.Set("Origin", h.srv.URL)
+			c, resp, err := h.dial(prefix+"/register"+tc.query, tc.header)
+			if c != nil {
+				c.CloseNow()
+			}
+			if err == nil || resp == nil || resp.StatusCode != 401 {
+				t.Fatalf("registration accepted non-native credential: err=%v response=%v", err, resp)
+			}
+		})
+	}
+	h.connect()
+	h.bindLocal()
+	for _, target := range []string{"http://127.0.0.1:1234", "localhost:1234", "203.0.113.10:1234", "0.0.0.0:1234", "example.com:1234", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:01234", "127.0.0.1:1234/path", "user@127.0.0.1:1234"} {
+		out := h.command(message{Op: "register", HostID: hostA, Name: "bad", Kind: "remote", Endpoint: target, Bearer: tokenA})
+		if out.OK || out.Message == "" {
+			t.Errorf("unsafe endpoint accepted: %s", target)
+		}
+	}
+	for _, m := range []message{
+		{Op: "register", HostID: "not-a-uuid", Kind: "remote", Name: "bad", Endpoint: "127.0.0.1:1234", Bearer: tokenA},
+		{Op: "register", HostID: hostA, Kind: "remote", Name: "bad", Endpoint: "127.0.0.1:1234", Bearer: "bad"},
+		{Op: "register", HostID: hostA, Kind: "local", Name: "bad", Endpoint: "127.0.0.1:1234", Bearer: mainToken},
+	} {
+		if out := h.command(m); out.OK {
+			t.Fatal("invalid host declaration accepted")
+		}
+	}
+}
+
+func TestRegistrationRequiresExactOrigin(t *testing.T) {
+	h := newHarness(t, Options{})
+	for _, origin := range []string{"", "http://127.0.0.1:1", "https://" + strings.TrimPrefix(h.srv.URL, "http://")} {
+		t.Run(origin, func(t *testing.T) {
+			header := http.Header{"Authorization": {"Bearer " + mainToken}}
+			if origin != "" {
+				header.Set("Origin", origin)
+			}
+			c, resp, err := h.dial(prefix+"/register", header)
+			if c != nil {
+				c.CloseNow()
+			}
+			if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("registration accepted origin %q: err=%v response=%v", origin, err, resp)
+			}
+		})
+	}
+	h.bindLocal() // exact Origin plus Bearer succeeds
+}
+
+func TestRemoteRoutingHeadersAndBusinessErrors(t *testing.T) {
+	h := newHarness(t, Options{})
+	h.bindLocal()
+	type seen struct {
+		owner, host, path, query string
+		header                   http.Header
+	}
+	requests := make(chan seen, 32)
+	makeUpstream := func(owner, token string) *httptest.Server {
+		return upstream(t, token, func(w http.ResponseWriter, r *http.Request) {
+			requests <- seen{owner, r.Host, r.URL.Path, r.URL.RawQuery, r.Header.Clone()}
+			if r.URL.Path == "/api/missing" {
+				w.Header().Set("X-Business", owner)
+				w.WriteHeader(404)
+				io.WriteString(w, `{"error":"upstream_missing"}`)
+				return
+			}
+			if r.URL.Path == "/api/failing" {
+				w.WriteHeader(503)
+				io.WriteString(w, `{"error":"business_failure"}`)
+				return
+			}
+			if r.URL.Path == "/api/unauthorized" {
+				w.WriteHeader(401)
+				io.WriteString(w, `{"error":"denied"}`)
+				return
+			}
+			w.Header().Add("Set-Cookie", "remote=secret; HttpOnly")
+			w.Header().Add("Set-Cookie", "other=secret")
+			writeJSON(w, 200, map[string]string{"owner": owner, "projectId": "p1", "wsId": "w1", "terminal": "t1", "path": "/same/repo"})
+		})
+	}
+	a, b := makeUpstream("A", tokenA), makeUpstream("B", tokenB)
+	h.bind(hostA, a.URL, tokenA)
+	h.bind(hostB, b.URL, tokenB)
+	for _, tc := range []struct{ id, owner, address, token string }{{hostA, "A", a.URL, tokenA}, {hostB, "B", b.URL, tokenB}} {
+		for _, leaf := range []string{"projects", "workspaces/w1", "terminals/t1/input"} {
+			header := http.Header{"Authorization": {"Bearer " + mainToken}, "Cookie": {"main=secret; other=secret"},
+				"Forwarded": {"for=secret"}, "X-Forwarded-For": {"secret"}, "X-Forwarded-Host": {"secret"},
+				"X-Forwarded-Proto": {"secret"}, "X-Forwarded-Custom": {"secret"}, "Origin": {h.srv.URL}, "X-Keep": {"yes"}}
+			r, body := h.request("POST", prefix+"/"+tc.id+"/"+leaf+"?q=keep&t="+mainToken, header)
+			var data map[string]string
+			if err := json.Unmarshal(body, &data); err != nil || r.StatusCode != 200 || data["owner"] != tc.owner || data["projectId"] != "p1" || data["wsId"] != "w1" || data["terminal"] != "t1" || data["path"] != "/same/repo" {
+				t.Fatalf("cross-host result: %d %s %v", r.StatusCode, body, err)
+			}
+			got := <-requests
+			address := strings.TrimPrefix(tc.address, "http://")
+			if got.owner != tc.owner || got.host != address || got.path != "/api/"+leaf || got.query != "q=keep" ||
+				got.header.Get("Authorization") != "Bearer "+tc.token || got.header.Get("Origin") != tc.address || got.header.Get("X-Keep") != "yes" {
+				t.Fatal("target, path, query or authentication header was not rewritten correctly")
+			}
+			for name := range got.header {
+				if strings.EqualFold(name, "Cookie") || strings.EqualFold(name, "Forwarded") || strings.HasPrefix(strings.ToLower(name), "x-forwarded-") {
+					t.Fatalf("client header leaked upstream: %s", name)
+				}
+			}
+			if len(r.Header.Values("Set-Cookie")) != 0 {
+				t.Fatal("upstream Set-Cookie leaked to main UI")
+			}
+		}
+	}
+	if h.local.Load() != 0 {
+		t.Fatal("a remote request executed locally")
+	}
+	for _, tc := range []struct {
+		path, body string
+		status     int
+	}{{"missing", `{"error":"upstream_missing"}`, 404}, {"failing", `{"error":"business_failure"}`, 503}} {
+		r, body := h.request("GET", prefix+"/"+hostA+"/"+tc.path, nil)
+		<-requests
+		if r.StatusCode != tc.status || string(body) != tc.body || (tc.status == 404 && r.Header.Get("X-Business") != "A") {
+			t.Fatalf("business status/body not preserved: %d %s", r.StatusCode, body)
+		}
+	}
+	// A dev machine's own 401 is marked so the page can tell it from the local
+	// router refusing the page's token (N8); a page-host 401 never passes here.
+	r401, body401 := h.request("GET", prefix+"/"+hostA+"/unauthorized", nil)
+	<-requests
+	if r401.StatusCode != 401 || string(body401) != `{"error":"denied"}` || r401.Header.Get("X-Loom-Remote-Host") != hostA {
+		t.Fatalf("remote 401 not preserved/marked: %d %q header=%q", r401.StatusCode, body401, r401.Header.Get("X-Loom-Remote-Host"))
+	}
+	_, directory := h.request("GET", prefix, nil)
+	for _, secret := range []string{tokenA, tokenB, "endpoint", a.URL, b.URL} {
+		if bytes.Contains(directory, []byte(secret)) {
+			t.Fatal("public host directory contains upstream secrets")
+		}
+	}
+	for _, rest := range []string{"hosts/register", "hosts", "hosts/" + hostB + "/projects", "x/../hosts/register"} {
+		r, _ := h.request("GET", prefix+"/"+hostA+"/"+rest, nil)
+		if r.StatusCode != 400 {
+			t.Fatalf("nested desktop path %s accepted: %d", rest, r.StatusCode)
+		}
+	}
+	select {
+	case got := <-requests:
+		t.Fatalf("registration/desktop namespace was proxied: %s", got.path)
+	default:
+	}
+}
+
+func TestProxyRedirectsStayWithinHost(t *testing.T) {
+	h := newHarness(t, Options{})
+	h.bindLocal()
+	a := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", r.URL.Query().Get("target"))
+		w.WriteHeader(302)
+	})
+	h.bind(hostA, a.URL, tokenA)
+	for _, value := range []string{"https://evil.example/", a.URL + "/api/projects", "//evil.example/api/projects", "/api/hosts/" + hostB + "/projects", "../../api/hosts/register", "/", "/vscode/"} {
+		h.checkFault(prefix+"/"+hostA+"/redirect?target="+url.QueryEscape(value), 502, "host_redirect_rejected", hostA)
+	}
+	for _, tc := range []struct{ target, want string }{
+		{"/api/projects?q=1&t=secret", prefix + "/" + hostA + "/projects?q=1"},
+		{"projects?q=2", prefix + "/" + hostA + "/projects?q=2"},
+	} {
+		r, _ := h.request("GET", prefix+"/"+hostA+"/redirect?target="+url.QueryEscape(tc.target), nil)
+		if r.StatusCode != 302 || r.Header.Get("Location") != tc.want {
+			t.Fatalf("relative redirect: %d %q, want %q", r.StatusCode, r.Header.Get("Location"), tc.want)
+		}
+	}
+}
+
+func echoSocket(w http.ResponseWriter, r *http.Request) {
+	c, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer c.CloseNow()
+	for {
+		typ, b, err := c.Read(r.Context())
+		if err != nil {
+			return
+		}
+		if bytes.Equal(b, []byte("close")) {
+			c.Close(websocket.StatusCode(4001), "宿主关闭")
+			return
+		}
+		if err := c.Write(r.Context(), typ, b); err != nil {
+			return
+		}
+	}
+}
+
+func (h *harness) terminal(id string) *websocket.Conn {
+	h.t.Helper()
+	c, _, err := h.dial(prefix+"/"+id+"/terminals/t1/io", http.Header{"Authorization": {"Bearer " + mainToken}, "Origin": {h.srv.URL}})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.t.Cleanup(func() { c.CloseNow() })
+	return c
+}
+
+func TestProxyBinaryWebSocketAndCloseCode(t *testing.T) {
+	h := newHarness(t, Options{})
+	h.bindLocal()
+	a := upstream(t, tokenA, echoSocket)
+	b := upstream(t, tokenB, echoSocket)
+	h.bind(hostA, a.URL, tokenA)
+	h.bind(hostB, b.URL, tokenB)
+	for _, id := range []string{hostA, hostB} {
+		c := h.terminal(id)
+		payload := []byte{0, 255, 128, 1, 2, 13, 10, 0}
+		if err := c.Write(h.ctx, websocket.MessageBinary, payload); err != nil {
+			t.Fatal(err)
+		}
+		typ, got, err := c.Read(h.ctx)
+		if err != nil || typ != websocket.MessageBinary || !bytes.Equal(got, payload) {
+			t.Fatalf("binary relay: type=%v bytes=%v error=%v", typ, got, err)
+		}
+		if err := c.Write(h.ctx, websocket.MessageText, []byte("close")); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = c.Read(h.ctx)
+		if websocket.CloseStatus(err) != 4001 || !strings.Contains(err.Error(), "宿主关闭") {
+			t.Fatalf("close frame was changed: %v", err)
+		}
+	}
+}
+
+func TestSSEAndDownloadFlushBeforeCompletion(t *testing.T) {
+	for _, mode := range []string{"sse", "download"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newHarness(t, Options{})
+			h.bindLocal()
+			release := make(chan struct{}, 2)
+			defer close(release)
+			first := "data: one\n\n"
+			if mode == "download" {
+				first = "ab"
+			}
+			a := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) {
+				if mode == "sse" {
+					w.Header().Set("Content-Type", "text/event-stream")
+				} else {
+					w.Header().Set("Content-Length", strconv.Itoa(len(first)+(1<<20)))
+				}
+				io.WriteString(w, first)
+				http.NewResponseController(w).Flush()
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+				if mode == "sse" {
+					io.WriteString(w, "data: two\n\n")
+				} else {
+					io.CopyN(w, strings.NewReader(strings.Repeat("x", 1<<20)), 1<<20)
+				}
+				http.NewResponseController(w).Flush()
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			})
+			h.bind(hostA, a.URL, tokenA)
+			r, _ := http.NewRequestWithContext(h.ctx, "GET", h.srv.URL+prefix+"/"+hostA+"/"+mode, nil)
+			r.Header.Set("Authorization", "Bearer "+mainToken)
+			resp, err := h.client.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			got := make([]byte, len(first))
+			if _, err := io.ReadFull(resp.Body, got); err != nil || string(got) != first {
+				t.Fatalf("first stream chunk was buffered until completion: %q %v", got, err)
+			}
+			// A second event/chunk must also arrive independently of EOF.
+			release <- struct{}{}
+			if mode == "sse" {
+				if resp.Header.Get("Content-Type") != "text/event-stream" {
+					t.Fatal("SSE content type changed")
+				}
+				second := make([]byte, len("data: two\n\n"))
+				if _, err := io.ReadFull(resp.Body, second); err != nil || string(second) != "data: two\n\n" {
+					t.Fatalf("second SSE record buffered until EOF: %q %v", second, err)
+				}
+			} else {
+				second := make([]byte, 1<<20)
+				if _, err := io.ReadFull(resp.Body, second); err != nil || !bytes.Equal(second, bytes.Repeat([]byte("x"), 1<<20)) {
+					t.Fatalf("large download truncated/corrupted: %v", err)
+				}
+			}
+			release <- struct{}{}
+			if tail, err := io.ReadAll(resp.Body); err != nil || len(tail) != 0 {
+				t.Fatalf("stream completion: tail=%d err=%v", len(tail), err)
+			}
+		})
+	}
+}
+
+func TestHostErrorsNeverFallBack(t *testing.T) {
+	h := newHarness(t, Options{Timeout: 40 * time.Millisecond})
+	h.bindLocal()
+	slow := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+	h.bind(hostA, slow.URL, tokenA)
+	h.checkFault(prefix+"/"+hostA+"/slow", 504, "host_timeout", hostA)
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := ln.Addr().String()
+	ln.Close()
+	h.bind(hostB, "http://"+address, tokenB)
+	h.checkFault(prefix+"/"+hostB+"/projects", 502, "host_unreachable", hostB)
+	if out := h.command(message{Op: "offline", HostID: hostB}); !out.OK {
+		t.Fatal(out.Message)
+	}
+	h.checkFault(prefix+"/"+hostB+"/projects", 503, "host_offline", hostB)
+	if out := h.command(message{Op: "unregister", HostID: hostB}); !out.OK {
+		t.Fatal(out.Message)
+	}
+	h.checkFault(prefix+"/"+hostB+"/projects", 404, "host_unknown", hostB)
+	if h.local.Load() != 0 {
+		t.Fatal("host failure executed local handler")
+	}
+}
+
+func TestOneDeadlineCoversDialAndResponseHeaders(t *testing.T) {
+	h := newHarness(t, Options{Timeout: 100 * time.Millisecond})
+	h.bindLocal()
+	a := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(60 * time.Millisecond):
+			io.WriteString(w, "late headers")
+		case <-r.Context().Done():
+		}
+	})
+	h.bind(hostA, a.URL, tokenA)
+	h.d.mu.Lock()
+	rt := h.d.hosts[hostA]
+	h.d.mu.Unlock()
+	dial := rt.transport.DialContext
+	// Simulate a slow Tunnel dial without using external addresses. Each
+	// individual stage fits 100 ms; their combined duration exceeds it.
+	rt.transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		select {
+		case <-time.After(60 * time.Millisecond):
+			return dial(ctx, network, address)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	h.checkFault(prefix+"/"+hostA+"/projects", 504, "host_timeout", hostA)
+}
+
+func TestStreamOutlivesHeaderDeadline(t *testing.T) {
+	h := newHarness(t, Options{Timeout: 50 * time.Millisecond})
+	h.bindLocal()
+	a := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: before\n\n")
+		http.NewResponseController(w).Flush()
+		select {
+		case <-time.After(100 * time.Millisecond):
+			io.WriteString(w, "data: after\n\n")
+		case <-r.Context().Done():
+		}
+	})
+	h.bind(hostA, a.URL, tokenA)
+	r, body := h.request("GET", prefix+"/"+hostA+"/events", nil)
+	if r.StatusCode != 200 || string(body) != "data: before\n\ndata: after\n\n" {
+		t.Fatalf("header deadline interrupted established stream: %d %q", r.StatusCode, body)
+	}
+}
+
+func TestDisconnectRevokesStreamsAndOldPort(t *testing.T) {
+	h := newHarness(t, Options{})
+	h.bindLocal()
+	streamGone := make(chan struct{})
+	a := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/io") {
+			echoSocket(w, r)
+			return
+		}
+		if r.URL.Path == "/api/events" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: ready\n\n")
+			http.NewResponseController(w).Flush()
+			<-r.Context().Done()
+			close(streamGone)
+		}
+	})
+	h.bind(hostA, a.URL, tokenA)
+	c := h.terminal(hostA)
+	if err := c.Write(h.ctx, websocket.MessageBinary, []byte("ready")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.Read(h.ctx); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := http.NewRequestWithContext(h.ctx, "GET", h.srv.URL+prefix+"/"+hostA+"/events", nil)
+	r.Header.Set("Authorization", "Bearer "+mainToken)
+	resp, err := h.client.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	reader := bufio.NewReader(resp.Body)
+	if line, err := reader.ReadString('\n'); err != nil || line != "data: ready\n" {
+		t.Fatalf("stream start: %q %v", line, err)
+	}
+	h.native.CloseNow()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		r, body := h.request("GET", prefix+"/"+hostA+"/projects", nil)
+		if r.StatusCode == 404 && bytes.Contains(body, []byte(`"code":"host_unknown"`)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("route survived registration disconnect: %d %s", r.StatusCode, body)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, time.Second)
+	defer cancel()
+	if _, _, err := c.Read(ctx); err == nil || ctx.Err() != nil {
+		t.Fatal("proxied WebSocket survived native disconnect")
+	}
+	streamResult := make(chan error, 1)
+	go func() { _, err := io.ReadAll(reader); streamResult <- err }()
+	select {
+	case err := <-streamResult:
+		if err == nil {
+			t.Fatal("SSE stream ended as success after native disconnect")
+		}
+	case <-ctx.Done():
+		t.Fatal("SSE stream survived native disconnect")
+	}
+	select {
+	case <-streamGone:
+	case <-ctx.Done():
+		t.Fatal("upstream stream was not canceled")
+	}
+	address := a.Listener.Addr().String()
+	a.Close()
+	ln, err := net.Listen("tcp4", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hits atomic.Int64
+	oldPort := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) })}
+	go oldPort.Serve(ln)
+	t.Cleanup(func() { oldPort.Close() })
+	for i := 0; i < 4; i++ {
+		h.checkFault(prefix+"/"+hostA+"/projects", 404, "host_unknown", hostA)
+	}
+	if hits.Load() != 0 || h.local.Load() != 0 {
+		t.Fatalf("old endpoint/local received revoked request: old=%d local=%d", hits.Load(), h.local.Load())
+	}
+}
+
+func TestNativeSessionOwnership(t *testing.T) {
+	h := newHarness(t, Options{})
+	h.connect()
+	if out := h.command(message{Op: "register", HostID: hostA, Name: "remote first", Kind: "remote", Endpoint: "127.0.0.1:1234", Bearer: tokenA}); out.OK {
+		t.Fatal("remote registration preceded local host declaration")
+	}
+	h.bindLocal()
+	a := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "A") })
+	b := upstream(t, tokenB, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "B") })
+	h.bind(hostA, a.URL, tokenA)
+	first := h.native
+	second, _, err := h.dial(prefix+"/register", http.Header{"Authorization": {"Bearer " + mainToken}, "Origin": {h.srv.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.CloseNow()
+	h.native = second
+	if out := h.command(message{Op: "unregister", HostID: hostA}); out.OK {
+		t.Fatal("one native session revoked another session's host")
+	}
+	if out := h.command(message{Op: "register", HostID: hostA, Name: "stolen", Kind: "remote", Endpoint: strings.TrimPrefix(b.URL, "http://"), Bearer: tokenB}); out.OK {
+		t.Fatal("one native session replaced another session's host")
+	}
+	h.bind(hostB, b.URL, tokenB)
+	second.CloseNow()
+	deadline := time.Now().Add(time.Second)
+	for {
+		r, _ := h.request("GET", prefix+"/"+hostB+"/projects", nil)
+		if r.StatusCode == 404 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("closed native session retained its host")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	r, body := h.request("GET", prefix+"/"+hostA+"/projects", nil)
+	if r.StatusCode != 200 || string(body) != "A" {
+		t.Fatal("closing one native session revoked another session's host")
+	}
+	h.native = first
+}
+
+func TestConcurrentRoutingAndReplacement(t *testing.T) {
+	h := newHarness(t, Options{})
+	h.bindLocal()
+	a := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "A") })
+	b := upstream(t, tokenB, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "B") })
+	h.bind(hostA, a.URL, tokenA)
+	var wg sync.WaitGroup
+	errors := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				r, _ := http.NewRequestWithContext(h.ctx, "GET", h.srv.URL+prefix+"/"+hostA+"/projects", nil)
+				r.Header.Set("Authorization", "Bearer "+mainToken)
+				resp, err := h.client.Do(r)
+				if err != nil {
+					errors <- err
+					return
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+		}()
+	}
+	for i := 0; i < 5; i++ {
+		h.bind(hostA, b.URL, tokenB)
+		h.bind(hostA, a.URL, tokenA)
+	}
+	wg.Wait()
+	close(errors)
+	for err := range errors {
+		t.Error(err)
+	}
+	h.bind(hostA, b.URL, tokenB)
+	resp, body := h.request("GET", prefix+"/"+hostA+"/projects", nil)
+	if resp.StatusCode != 200 || string(body) != "B" || h.local.Load() != 0 {
+		t.Fatalf("replacement did not select latest host: %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestRequestIsNotReplayed(t *testing.T) {
+	h := newHarness(t, Options{})
+	h.bindLocal()
+	var hits atomic.Int64
+	a := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/prime" {
+			io.WriteString(w, "prime a reusable upstream connection")
+			return
+		}
+		hits.Add(1)
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			conn.Close() // the write happened; the response was lost
+		}
+	})
+	h.bind(hostA, a.URL, tokenA)
+	for _, method := range []string{"POST", "GET", "HEAD", "OPTIONS"} {
+		t.Run(method, func(t *testing.T) {
+			if r, _ := h.request("GET", prefix+"/"+hostA+"/prime", nil); r.StatusCode != 200 {
+				t.Fatal("prime request failed")
+			}
+			before := hits.Load()
+			r, body := h.request(method, prefix+"/"+hostA+"/terminals", http.Header{
+				"Authorization": {"Bearer " + mainToken}, "Idempotency-Key": {"still-must-not-replay"},
+			})
+			if r.StatusCode != 502 || hits.Load() != before+1 {
+				t.Fatalf("%s replayed after lost response: status=%d count=%d body=%s", method, r.StatusCode, hits.Load()-before, body)
+			}
+		})
+	}
+}
+
+// F4 (uxload1): a local serve wraps the leaf API with the desktop router, so
+// the embedded VS Code's requests pass two guards. The workbench's own
+// WebSocket upgrades carry the editor key in their path, and both guards must
+// mark /vscode/ as embedded; otherwise the outer guard asks for the page key
+// and every workbench socket is 401 while the same path's GETs are 200.
+func TestEditorWebSocketPassesTheDesktopGuard(t *testing.T) {
+	const host = "127.0.0.1:3430"
+	sessions := auth.MemorySessions(mainToken)
+	leaf := auth.New(mainToken, sessions).Embed(Embedded).Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	handler := New(Options{Token: mainToken}).Handler(sessions, leaf)
+	cookie, err := sessions.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	upgrade := func(path, query, key string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, path+"?"+query, nil)
+		r.Host = host
+		r.Header.Set("Connection", "Upgrade")
+		r.Header.Set("Upgrade", "websocket")
+		r.Header.Set("Origin", "http://"+host)
+		r.AddCookie(&http.Cookie{Name: auth.CookieName(host), Value: cookie})
+		if key != "" {
+			r.Header.Set(auth.PageKeyHeader, key)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	editor := "/vscode/~" + sessions.EditorKey(cookie) + "/stable/socket"
+	if w := upgrade(editor, "", ""); w.Code != http.StatusOK {
+		t.Fatalf("editor WebSocket through the desktop guard: %d %s", w.Code, w.Body.String())
+	}
+	// The page key is not the editor key, and a socket outside the embedded
+	// application still needs the page key in pk: the prefix only changes
+	// which key is read, never whether one is.
+	page := "/vscode/~" + sessions.PageKey(cookie) + "/stable/socket"
+	if w := upgrade(page, "", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("editor WebSocket with only the page key: %d %s", w.Code, w.Body.String())
+	}
+	if w := upgrade("/api/terminals/t1/io", "", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("plain socket without the page key: %d %s", w.Code, w.Body.String())
+	}
+}

@@ -1,0 +1,104 @@
+import { h } from './util.js';
+import { openLocalPath } from './file-links.js';
+import { copyText } from './clipboard.js';
+import { chatDiffLines } from './agent-chat-model.js';
+import { resolveToolFile } from './agent-chat-tools-model.js';
+import { readRunLabel } from './agent-chat-tools-model.js';
+
+function outputView(text, label = '输出', key = 'output', saved) {
+  const limit = 4000, all = saved?.all || false;
+  const pre = h('pre.chat-tool-text', { tabindex: '0', 'aria-label': label, dataset: { chatFocus: `text:${key}` } }, all ? text : text.slice(0, limit));
+  const box = h('div.chat-output', { dataset: { output: key } }, pre);
+  if (text.length > limit) box.append(h('button.btn.sm.chat-output-all', { type: 'button', onclick: (e) => {
+    const all = e.currentTarget.getAttribute('aria-expanded') !== 'true';
+    pre.textContent = all ? text : text.slice(0, limit);
+    e.currentTarget.setAttribute('aria-expanded', String(all));
+    e.currentTarget.textContent = all ? '收起输出' : `查看全部（${text.length.toLocaleString()} 字）`;
+  }, 'aria-expanded': String(all), dataset: { chatFocus: `all:${key}` } }, all ? '收起输出' : `查看全部（${text.length.toLocaleString()} 字）`));
+  return box;
+}
+function lazy(details, fill, saved) {
+  const mount = () => { if (!details.chatFilled) { details.chatFilled = true; fill(); } };
+  details.addEventListener('toggle', () => { if (details.open) mount(); });
+  if (saved?.open) details.open = true;
+  if (saved?.filled || saved?.open) mount();
+  return details;
+}
+function rememberView(node) {
+  const views = new Map();
+  for (const tool of [node, ...node.querySelectorAll('.chat-tool')]) {
+    const outputs = new Map([...tool.querySelectorAll('.chat-output')].filter((box) => box.closest('.chat-tool') === tool).map((box) => {
+      const pre = box.querySelector('pre');
+      return [box.dataset.output, { all: box.querySelector('.chat-output-all')?.getAttribute('aria-expanded') === 'true', top: pre.scrollTop, left: pre.scrollLeft }];
+    }));
+    views.set(tool.dataset.id, { open: tool.open, filled: tool.chatFilled, raw: tool.querySelector('.chat-raw')?.open, outputs });
+  }
+  const active = document.activeElement;
+  return { views, focus: node.contains(active) && active.dataset.chatFocus ? { tool: active.closest('.chat-tool').dataset.id, key: active.dataset.chatFocus } : null };
+}
+export function chatToolNode(it, pane, previous) {
+  const saved = previous ? rememberView(previous) : null;
+  const node = toolNode(it, pane, saved?.views);
+  node.chatRestoreFocus = () => {
+    if (!saved) return;
+    for (const box of node.querySelectorAll('.chat-output')) {
+      const view = saved.views.get(box.closest('.chat-tool').dataset.id)?.outputs.get(box.dataset.output);
+      if (view) { const pre = box.querySelector('pre'); pre.scrollTop = view.top; pre.scrollLeft = view.left; }
+    }
+    if (saved.focus) [...node.querySelectorAll('[data-chat-focus]')].find((el) => el.dataset.chatFocus === saved.focus.key && el.closest('.chat-tool').dataset.id === saved.focus.tool)?.focus({ preventScroll: true });
+  };
+  return node;
+}
+function toolNode(it, pane, views) {
+  const saved = views?.get(it.id), output = (text, label, key = 'output') => outputView(text, label, key, saved?.outputs.get(key));
+  const summary = h('summary', { dataset: { chatFocus: 'summary' } });
+  const details = h('details.chat-tool', { dataset: { type: it.type || it.kind, tool: it.kind, id: it.id } }, summary);
+  if (it.kind === 'reads') {
+    summary.append(h('span.chat-tool-label', readRunLabel(it.children)));
+    if (it.children.some((c) => c.failed)) summary.append(h('span.chat-tool-failure', '有失败'));
+    return lazy(details, () => details.append(h('div.chat-read-run', ...it.children.map((c) => toolNode(c, pane, views)))), saved);
+  }
+  if (it.type === 'thinking') {
+    summary.append('思考');
+    return lazy(details, () => details.append(output(it.text, '思考内容', 'thinking')), saved);
+  }
+  if (it.kind === 'edit' && it.paths.length) {
+    summary.append(h('span', it.verb + ' '));
+    for (const [i, path] of it.paths.entries()) {
+      const target = resolveToolFile(it, path);
+      if (i) summary.append('、');
+      if (target.open) {
+        summary.append(h('button.chat-file', { type: 'button', title: `在 Argo 打开 ${path}`, dataset: { chatFocus: `file:${path}` }, onclick: (e) => {
+          e.preventDefault(); e.stopPropagation();
+          openLocalPath({ hostID: pane.hostID, ws: pane.ws, terminal: pane.id, ctx: pane.ctx, path: target.path });
+        } }, path));
+      } else {
+        summary.append(h('span.chat-file-name', path));
+        summary.append(h('button.chat-file-copy', { type: 'button', title: '无法确定工具调用目录，仅复制路径', dataset: { chatFocus: `copy:${path}` }, onclick: () => copyText(path) }, '复制'));
+        summary.append(h('small.chat-file-unresolved', '目录未知'));
+      }
+    }
+    summary.append(it.hasDeletion ? h('span.chat-diff-stat', '含删除文件') : h('span.chat-diff-stat', h('span.chat-added', `+${it.added}`), ' ', h('span.chat-removed', `−${it.removed}`)));
+  } else {
+    let label = it.label;
+    if (it.kind === 'plan') label = `计划 · ${it.steps.filter((s) => s.status === 'completed').length}/${it.steps.length} 已完成`;
+    if (it.kind === 'question') label = `询问你 · ${it.questions[0]?.question || it.questions[0]?.title || '问题与选项'}`;
+    summary.append(h('span.chat-tool-label', label));
+  }
+  if (it.exit !== null && it.exit !== undefined) summary.append(h('span.chat-exit', `退出 ${it.exit}`));
+  if (it.failed) summary.append(h('span.chat-tool-failure', '失败'));
+  else if (it.done) summary.append(h('span.chat-tool-done', '已返回'));
+  return lazy(details, () => {
+    const body = h('div.chat-tool-body');
+    if (it.diff) body.append(h('pre.chat-diff', { tabindex: '0', 'aria-label': '文件改动 diff', dataset: { chatFocus: 'diff' } }, ...chatDiffLines(it.diff).map((l) => h('div', { dataset: { kind: l.kind } }, l.text || ' '))));
+    if (it.kind === 'question') for (const q of it.questions) body.append(h('div.chat-question-detail', h('p', q.question || q.title),
+      h('ul', ...(q.options || []).map((o) => h('li', typeof o === 'string' ? o : `${o.label}${o.description ? ' · ' + o.description : ''}`)))));
+    if (it.kind === 'plan') body.append(h('ul.chat-plan', ...it.steps.map((s) => h('li', { dataset: { status: s.status } },
+      h('span', { 'aria-label': s.status === 'completed' ? '已完成' : s.status === 'in_progress' ? '进行中' : '未开始' }, s.status === 'completed' ? '✓' : s.status === 'in_progress' ? '◉' : '○'), ' ', s.step || s.content))));
+    if (it.detail) body.append(output(it.detail, '调用详情', 'detail'));
+    if (it.output) body.append(output(it.output));
+    if (it.kind === 'other') body.append(h('details.chat-raw', { open: saved?.raw }, h('summary', { dataset: { chatFocus: 'raw' } }, '原始参数'), output(it.text, '原始参数', 'raw')));
+    if (!body.childElementCount) body.append(h('p.chat-tool-empty', it.done ? '工具已返回，没有文本输出' : '等待原生工具结果…'));
+    details.append(body);
+  }, saved);
+}

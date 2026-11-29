@@ -1,0 +1,315 @@
+package providers
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"time"
+
+	"encoding/json"
+)
+
+type object map[string]any
+
+func obj(v any) object {
+	switch m := v.(type) {
+	case object:
+		return m
+	case map[string]any:
+		return m
+	default:
+		return nil
+	}
+}
+func str(v any) string { s, _ := v.(string); return s }
+func arr(v any) []any  { a, _ := v.([]any); return a }
+func nested(v any, keys ...string) any {
+	for _, k := range keys {
+		v = obj(v)[k]
+	}
+	return v
+}
+func when(v any) time.Time { t, _ := time.Parse(time.RFC3339Nano, str(v)); return t }
+
+const maxRecord = 8 * 1024 * 1024
+
+var errTruncated = errors.New("原生记录被截断或替换")
+
+// jsonlFile reads a growing native JSONL file incrementally. Only
+// newline-terminated records are consumed; a partially written tail is read
+// again by the next call. Problems stay reported for the file's lifetime. No
+// native session file is changed or repaired.
+type jsonlFile struct {
+	ctx         context.Context
+	reader      func(context.Context, *os.File) io.Reader
+	maxSize     int               // zero uses maxRecord; Claude image records allow 32 MiB
+	acceptLarge func(object) bool // only validated image records exceed the generic cap
+	// trim, when set, may cut a kept record before it is decoded (a Codex
+	// command's output, FT48-02).
+	trim           func([]byte) []byte
+	path           string
+	offset         int64
+	bad, oversized int
+	identity       os.FileInfo // the file read so far; a replaced file is read again
+	// eof is independent of parse warnings: a completed scan can retain bad
+	// or oversized-record warnings without becoming unfinished work.
+	eof bool
+	// mark, when set, runs after each record is applied (LoadTurns).
+	mark func()
+	// deadline, when positive, bounds one readRecords call. Complete lines
+	// already advanced offset, so a later call continues where it stopped;
+	// the caller gets errScanDeadline alongside the records read so far.
+	deadline time.Duration
+	// maxOffset, when positive, bounds how far one readRecords call reaches.
+	// Same stop semantics as deadline: the offset stays at a complete line.
+	maxOffset int64
+}
+
+// errScanDeadline marks a time-bounded read that stopped at a complete line
+// before EOF. It is not a parse failure: the offset is usable and the next
+// call reads the rest.
+var errScanDeadline = errors.New("原生记录扫描达到时间上限")
+
+// errScanLimit is the byte-bounded counterpart of errScanDeadline.
+var errScanLimit = errors.New("原生记录扫描达到大小上限")
+
+// read visits the records appended since the previous call. keep, when set,
+// sees the leading bytes of each record and can skip it without decoding.
+func (f *jsonlFile) read(keep func([]byte) bool, visit func(object)) error {
+	return f.readRecords(keep, func(line []byte) error {
+		if f.trim != nil {
+			line = f.trim(line)
+		}
+		var record object
+		if err := json.Unmarshal(line, &record); err != nil {
+			return err
+		}
+		if int64(len(line)) > maxRecord && f.acceptLarge != nil && !f.acceptLarge(record) {
+			f.oversized++
+			return nil
+		}
+		visit(record)
+		if f.mark != nil {
+			f.mark()
+		}
+		return nil
+	})
+}
+
+// readRecords also permits typed JSON decoding, preserving 64-bit OTLP token
+// counters instead of rounding them through map[string]any's float64 values.
+func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error) error {
+	f.eof = false
+	if f.ctx != nil {
+		if err := f.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	limit := f.maxSize
+	if limit == 0 {
+		limit = maxRecord
+	}
+	// Most polls find nothing new: one stat answers that without opening.
+	if f.identity != nil {
+		if info, err := os.Stat(f.path); err == nil && info.Size() == f.offset && os.SameFile(f.identity, info) {
+			f.eof = true
+			return f.err()
+		}
+	}
+	file, err := os.Open(f.path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() < f.offset || f.identity != nil && !os.SameFile(f.identity, info) {
+		return errTruncated
+	}
+	f.identity = info
+	if info.Size() == f.offset {
+		f.eof = true
+		return f.err()
+	}
+	if _, err := file.Seek(f.offset, io.SeekStart); err != nil {
+		return err
+	}
+	// A poll usually finds a few KiB appended; the buffer follows that
+	// instead of allocating 256 KiB per read (longer records take the
+	// ErrBufferFull path below at any buffer size).
+	var source io.Reader = file
+	if f.reader != nil {
+		source = f.reader(f.ctx, file)
+	}
+	r := bufio.NewReaderSize(source, int(min(max(info.Size()-f.offset, 4<<10), 256<<10)))
+	var long bytes.Buffer
+	started := time.Now()
+	limitOffset := int64(-1)
+	if f.maxOffset > 0 {
+		limitOffset = f.offset + f.maxOffset
+	}
+	for {
+		if f.ctx != nil {
+			if err := f.ctx.Err(); err != nil {
+				return err
+			}
+		}
+		line, readErr := r.ReadSlice('\n')
+		if f.ctx != nil && f.ctx.Err() != nil {
+			return f.ctx.Err()
+		}
+		size := int64(len(line))
+		skip := keep != nil && !keep(line)
+		oversized := false
+		if readErr == bufio.ErrBufferFull {
+			long.Reset()
+			if !skip {
+				long.Write(line)
+			}
+			for readErr == bufio.ErrBufferFull {
+				if f.ctx != nil {
+					if err := f.ctx.Err(); err != nil {
+						return err
+					}
+				}
+				line, readErr = r.ReadSlice('\n')
+				if f.ctx != nil && f.ctx.Err() != nil {
+					return f.ctx.Err()
+				}
+				size += int64(len(line))
+				if skip || oversized {
+					continue
+				}
+				if long.Len()+len(line) > limit {
+					oversized = true
+					long.Reset()
+					continue
+				}
+				long.Write(line)
+			}
+			line = long.Bytes()
+		}
+		if readErr == io.EOF {
+			f.eof = true
+			return f.err()
+		}
+		if readErr != nil {
+			return readErr
+		}
+		f.offset += size
+		switch {
+		case skip:
+		case oversized:
+			f.oversized++
+		case len(bytes.TrimSpace(line)) > 0:
+			if visit(line) != nil {
+				f.bad++
+			}
+		}
+		if f.maxOffset > 0 && f.offset >= limitOffset && f.offset < info.Size() {
+			return errScanLimit
+		}
+		if f.deadline > 0 && time.Since(started) >= f.deadline && f.offset < info.Size() {
+			return errScanDeadline
+		}
+	}
+}
+
+func (f *jsonlFile) err() error {
+	if f.oversized > 0 {
+		return fmt.Errorf("原生记录中有 %d 条超过 8 MiB，已跳过", f.oversized)
+	}
+	if f.bad > 0 {
+		return fmt.Errorf("原生记录中有 %d 条格式损坏，已跳过", f.bad)
+	}
+	return nil
+}
+
+// leadingTypes returns a record's "type" and the types of nested objects,
+// reading only the scalar fields that precede them. descend names the object
+// holding the next type once the current one is known, or "" to stop. A level
+// that cannot be reached this way is missing, so callers decode the record.
+func leadingTypes(b []byte, descend func(types []string) string) []string {
+	types := []string{""}
+	i := skipSpace(b, 0)
+	if i >= len(b) || b[i] != '{' {
+		return types
+	}
+	i++
+	for {
+		i = skipSpace(b, i)
+		if i < len(b) && b[i] == ',' {
+			i = skipSpace(b, i+1)
+		}
+		key, next, ok := plainString(b, i)
+		if !ok {
+			return types
+		}
+		i = skipSpace(b, next)
+		if i >= len(b) || b[i] != ':' {
+			return types
+		}
+		i = skipSpace(b, i+1)
+		if i >= len(b) {
+			return types
+		}
+		switch b[i] {
+		case '"':
+			value, next, ok := plainString(b, i)
+			if !ok {
+				return types
+			}
+			if string(key) == "type" {
+				types[len(types)-1] = string(value)
+				if descend(types) == "" {
+					return types
+				}
+			}
+			i = next
+		case '{':
+			if types[len(types)-1] == "" || string(key) != descend(types) {
+				return types
+			}
+			types = append(types, "")
+			i++
+		case '[':
+			return types
+		default: // number, true, false or null
+			j := i
+			for j < len(b) && b[j] != ',' && b[j] != '}' && !isSpace(b[j]) {
+				j++
+			}
+			if j == i || j >= len(b) {
+				return types
+			}
+			i = j
+		}
+	}
+}
+
+// plainString reads a JSON string without escapes starting at b[i].
+func plainString(b []byte, i int) ([]byte, int, bool) {
+	if i >= len(b) || b[i] != '"' {
+		return nil, i, false
+	}
+	j := bytes.IndexAny(b[i+1:], "\"\\")
+	if j < 0 || b[i+1+j] != '"' {
+		return nil, i, false
+	}
+	return b[i+1 : i+1+j], i + 2 + j, true
+}
+
+func isSpace(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+func skipSpace(b []byte, i int) int {
+	for i < len(b) && isSpace(b[i]) {
+		i++
+	}
+	return i
+}

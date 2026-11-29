@@ -1,0 +1,19 @@
+{
+  "comment": "FT74-01: the sentence that says why an Agent ended. web/js/end-reason-model.js endReason().long (sidebar and history tooltips) and loomd's endText (attention snapshot, the Mac shell's 「意外退出了」 notice body) both produce exactly these; web/dev/test/end-reason-model.test.mjs and internal/server TestEndTextMatchesThePage read this file.",
+  "cases": [
+    { "endReason": "exit", "exitCode": 0, "long": "Agent 自己退出（退出码 0）" },
+    { "endReason": "exit", "exitCode": 3, "long": "Agent 自己退出（退出码 3）" },
+    { "endReason": "exit", "long": "Agent 自己退出（退出码 0）" },
+    { "endReason": "signal:11", "exitCode": 139, "long": "Agent 进程被信号 11（SIGSEGV）结束" },
+    { "endReason": "signal:42", "exitCode": 170, "long": "Agent 进程被信号 42结束" },
+    { "endReason": "signal:9", "exitCode": 137, "endMemory": { "fullAvg60": 0, "availablePercent": 80.04 }, "long": "Agent 进程被信号 9（SIGKILL）结束；当时内存压力 0%（近 60 秒 full avg60），可用内存 80%" },
+    { "endReason": "oom", "exitCode": 137, "endMemory": { "fullAvg60": 12.345, "availablePercent": 3.21 }, "long": "内存不足，被系统结束（信号 9）；当时内存压力 12%（近 60 秒 full avg60），可用内存 3.2%" },
+    { "endReason": "oom", "exitCode": 137, "endMemory": { "availablePercent": 9.96 }, "long": "内存不足，被系统结束（信号 9）；当时可用内存 10%" },
+    { "endReason": "oom", "long": "内存不足，被系统结束（信号 9）" },
+    { "endReason": "ptyd_lost", "long": "升级换了终端守护进程协议，这个 Agent 还在旧的 ptyd 里运行，Argo 接不回来" },
+    { "endReason": "ptyd_restart", "long": "终端守护进程 ptyd 重启，Agent 随之结束" },
+    { "endReason": "user_close", "long": "你关闭了这个 Agent 的终端" },
+    { "endReason": "hangup", "long": "终端被挂断，Argo 没有记录原因" },
+    { "endReason": "", "exitCode": 129, "long": "" }
+  ]
+}

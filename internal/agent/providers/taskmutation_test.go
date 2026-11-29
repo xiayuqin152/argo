@@ -1,0 +1,322 @@
+package providers
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"loom/internal/slots"
+)
+
+// Which changed paths count as tests: by the path's own name, so a symlink
+// called tests is code, and * ? [ in a name are just characters.
+// Mutations: drop the tests/ rule, or match "tests" without its slash → red.
+func TestMutationTestPath(t *testing.T) {
+	for p, want := range map[string]bool{
+		"pkg/a_test.go": true, "web/x.test.mjs": true, "test_a.py": true, "tests/run.sh": true, "a/tests/b.c": true,
+		"pkg/testdata/f.json": true, "a*_test.go": true,
+		"src/a.go": false, "contests/a.go": false, "tests": false, "src/test.go": false, "[x].go": false, "testsuite/a.go": false,
+	} {
+		if got := mutationTestPath(p); got != want {
+			t.Errorf("%q: %v, want %v", p, got, want)
+		}
+	}
+}
+
+// mutationRepo is a repository whose branch feat fixes impl/v?.txt, edits a
+// file literally named :!fix* (as a pathspec: every other path, the tests
+// included), adds impl/new[1].txt, repoints a symlink and adds two tests:
+// tests/check.sh (passes only with the fix) and fix_test.sh. The worktree
+// is recorded through a symlink, the workdir resolved (macOS /tmp).
+type mutationRepo struct{ repo, wt, base, seen, runner string }
+
+func newMutationRepo(t *testing.T) mutationRepo {
+	t.Helper()
+	dir := taskTestEnvironment(t)
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_TASK_TEST_RUNNER", "1")
+	t.Setenv("TASK_TEST_EXECUTABLE", binary)
+	r := mutationRepo{repo: newGitRepo(t), seen: filepath.Join(dir, "seen")}
+	r.runner = taskTestScript(t, filepath.Join(dir, "runner"), `exec "$TASK_TEST_EXECUTABLE" -test.run='^TestTaskRunnerProcess$' -- "$@"`)
+	t.Setenv("MUTATION_SEEN", r.seen)
+	write := func(root, name, body string) {
+		t.Helper()
+		p := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil || os.WriteFile(p, []byte(body), 0600) != nil {
+			t.Fatal(name, err)
+		}
+	}
+	write(r.repo, "impl/v?.txt", "bug\n")
+	write(r.repo, ":!fix*", "old\n")
+	if err := os.Symlink("impl/v?.txt", filepath.Join(r.repo, "link")); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, r.repo, "add", "-A")
+	gitFixture(t, r.repo, "commit", "-qm", "base")
+	r.base = gitFixture(t, r.repo, "rev-parse", "HEAD")
+	real := filepath.Join(t.TempDir(), "wt")
+	gitFixture(t, r.repo, "worktree", "add", "-q", "-b", "feat", real)
+	write(real, "impl/v?.txt", "fixed\n")
+	write(real, ":!fix*", "new\n")
+	write(real, "impl/new[1].txt", "added\n")
+	write(real, "fix_test.sh", "")
+	write(real, "tests/check.sh", `{ cat 'impl/v?.txt'; readlink link; cat ':!fix*'; ls impl; test -e fix_test.sh && echo kept; } > "$MUTATION_SEEN"
+grep -q fixed 'impl/v?.txt'
+`)
+	os.Remove(filepath.Join(real, "link"))
+	if err := os.Symlink("elsewhere", filepath.Join(real, "link")); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, real, "add", "-A")
+	gitFixture(t, real, "commit", "-qm", "fix")
+	r.wt = filepath.Join(t.TempDir(), "wt-link")
+	if err := os.Symlink(real, r.wt); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func (r mutationRepo) task(t *testing.T, id, command string) {
+	t.Helper()
+	done := time.Now()
+	real, _ := filepath.EvalSymlinks(r.wt)
+	writeTaskFixture(t, TaskMeta{
+		ID: id, CLI: "dscc", Engine: "claude", Workdir: real, Status: TaskDone, Created: done, Finished: &done, Outcome: OutcomeReportedDone,
+		CheckSpec: &TaskCheckSpec{Command: command, Source: CheckSourceTask},
+		Worktree:  &TaskWorktree{Repo: r.repo, Branch: "feat", Base: "master", BaseCommit: r.base, Path: r.wt},
+	}, "p")
+}
+
+// run confirms what the dialog offers and waits for the result.
+func (r mutationRepo) run(t *testing.T, id string) *TaskMutation {
+	t.Helper()
+	offer := OfferMutation(mustRead(t, id))
+	if offer.Reason != "" {
+		t.Fatalf("offer: %+v", offer)
+	}
+	if _, err := StartTaskMutation(id, offer.Command, offer.Commit, r.runner); err != nil {
+		t.Fatal(err)
+	}
+	var m *TaskMutation
+	awaitTaskCondition(t, func() bool { m = MutationView(mustRead(t, id)); return m.State != MutationRunning })
+	return m
+}
+
+// noLeftover: neither the temporary directory nor git's record of it stays.
+func (r mutationRepo) noLeftover(t *testing.T, id string) {
+	t.Helper()
+	tree, _ := TaskFile(id, "mutation-tree")
+	if _, err := os.Lstat(tree); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("temporary worktree left: %v", err)
+	}
+	if list := gitFixture(t, r.repo, "worktree", "list", "--porcelain"); strings.Contains(list, "mutation-tree") {
+		t.Fatalf("git still lists it:\n%s", list)
+	}
+}
+
+// The check runs on the branch's commit with every non-test change back at
+// the base: the fixed file, the literal :!fix*, the added file and the
+// symlink return; the tests stay. Failing there means the tests are effective.
+// Mutations: drop --literal-pathspecs (:!fix* takes the tests away), resolve
+// no symlinks in mutationDir, or report a failed check as green → red.
+func TestTaskMutationRunsTheCheckWithoutTheFix(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	r := newMutationRepo(t)
+	r.task(t, "mut", "sh tests/check.sh")
+	m := r.run(t, "mut")
+	if m.State != MutationRed || m.ExitCode == nil || *m.ExitCode != 1 || m.RevertedTotal != 4 || len(m.Tests) != 2 || m.SlotNote == "" {
+		t.Fatalf("result: %+v", m)
+	}
+	seen, _ := os.ReadFile(r.seen)
+	if want := "bug\nimpl/v?.txt\nold\nv?.txt\nkept\n"; string(seen) != want {
+		t.Fatalf("the check saw %q, want %q", seen, want)
+	}
+	r.noLeftover(t, "mut")
+	if got := MutationText(m); !strings.Contains(got, "测试有效") {
+		t.Fatalf("text %q", got)
+	}
+	r.task(t, "green", "true")
+	if m := r.run(t, "green"); m.State != MutationGreen || !strings.Contains(MutationText(m), "可能是假绿") {
+		t.Fatalf("a check that ignores the fix: %+v", m)
+	}
+}
+
+// A failure at any stage records an error and leaves nothing behind; the
+// next run works. A runner that died mid-run leaves its tree, which reads as
+// an error and is removed by the next run. Only the run's own git record
+// goes: an unrelated stale worktree of the user stays listed.
+// Mutations: skip the removal in finish, or prune all worktree records → red.
+func TestTaskMutationLeavesNothingBehind(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	r := newMutationRepo(t)
+	stale := filepath.Join(t.TempDir(), "stale")
+	gitFixture(t, r.repo, "worktree", "add", "-q", "--detach", stale)
+	os.RemoveAll(stale) // e.g. on a disk that is not mounted now
+	r.task(t, "mut", "sh tests/check.sh")
+	for _, stage := range []string{"worktree", "baseline", "revert", "check"} {
+		t.Setenv("LOOM_TASK_TEST_MUTATION_FAULT", stage)
+		if m := r.run(t, "mut"); m.State != MutationError || !strings.Contains(m.Error, "injected failure at "+stage) {
+			t.Fatalf("%s: %+v", stage, m)
+		}
+		r.noLeftover(t, "mut")
+	}
+	t.Setenv("LOOM_TASK_TEST_MUTATION_FAULT", "")
+	tree, _ := TaskFile("mut", "mutation-tree")
+	gitFixture(t, r.repo, "worktree", "add", "-q", "--detach", tree, r.base)
+	if _, err := updateTask("mut", func(m *TaskMeta) bool {
+		m.Mutation = &TaskMutation{State: MutationRunning, Command: "sh tests/check.sh", RunnerPID: exitedTaskPID(t)}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if m := MutationView(mustRead(t, "mut")); m.State != MutationError || !strings.Contains(m.Error, "runner 已退出") {
+		t.Fatalf("dead runner: %+v", m)
+	}
+	if m := r.run(t, "mut"); m.State != MutationRed {
+		t.Fatalf("after a crash: %+v", m)
+	}
+	r.noLeftover(t, "mut")
+	if list := gitFixture(t, r.repo, "worktree", "list", "--porcelain"); !strings.Contains(list, stale) {
+		t.Fatalf("the user's stale worktree record was pruned:\n%s", list)
+	}
+}
+
+// BG496-01: the temporary tree is a fresh checkout, without what git
+// ignores (node_modules, .venv) or the worktree's setup. A check that does
+// not pass there even with the fix proves nothing, and neither does a run
+// killed by a signal: both are 「没有结论」, never 「测试有效」.
+// Mutations: skip the baseline, or count a signal as red → red.
+func TestTaskMutationNeedsAPassingBaseline(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	r := newMutationRepo(t)
+	real, _ := filepath.EvalSymlinks(r.wt)
+	if err := os.WriteFile(filepath.Join(r.repo, ".git", "info", "exclude"), []byte("deps/\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(real, "deps"), 0700); err != nil || os.WriteFile(filepath.Join(real, "deps", "ok"), nil, 0600) != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ id, command, why string }{
+		{"deps", "test -f deps/ok && sh tests/check.sh", "保留修复时 check 也没有通过"},
+		{"signal", "grep -q fixed 'impl/v?.txt' || kill -KILL $$", "被信号"},
+		{"child-signal", "grep -q fixed 'impl/v?.txt' || sh -c 'kill -KILL $$'", "信号"},
+	} {
+		r.task(t, c.id, c.command)
+		m := r.run(t, c.id)
+		if m.State != MutationInconclusive || !strings.Contains(m.Error, c.why) || strings.Contains(MutationText(m), "测试有效") {
+			t.Fatalf("%s: %+v", c.id, m)
+		}
+		r.noLeftover(t, c.id)
+	}
+	if m := MutationView(mustRead(t, "deps")); m.Baseline == nil || m.Baseline.ExitCode == nil || *m.Baseline.ExitCode != 1 {
+		t.Fatalf("baseline not recorded: %+v", m.Baseline)
+	}
+}
+
+// What the dialog showed must still hold when the user confirms: the
+// command, the branch's commit, an ended task, no run in progress. The
+// greyed-out reasons say why it cannot run at all.
+// Mutations: drop the commit or the command comparison → red.
+func TestStartTaskMutationRefusesAChangedTask(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	r := newMutationRepo(t)
+	r.task(t, "mut", "sh tests/check.sh")
+	offer := OfferMutation(mustRead(t, "mut"))
+	refused := func(why, command, commit string) {
+		t.Helper()
+		if _, err := StartTaskMutation("mut", command, commit, r.runner); !errors.Is(err, ErrMutationRefused) {
+			t.Fatalf("%s: %v", why, err)
+		}
+		if m := mustRead(t, "mut").Mutation; m != nil {
+			t.Fatalf("%s: recorded %+v", why, m)
+		}
+	}
+	refused("another command", "true", offer.Commit)
+	real, _ := filepath.EvalSymlinks(r.wt)
+	gitFixture(t, real, "commit", "-q", "--allow-empty", "-m", "later")
+	refused("the branch moved after the dialog opened", offer.Command, offer.Commit)
+	offer = OfferMutation(mustRead(t, "mut"))
+	for name, edit := range map[string]func(*TaskMeta){
+		"continued": func(m *TaskMeta) { m.Status, m.Finished = TaskRunning, nil },
+		"in progress": func(m *TaskMeta) {
+			m.Mutation = &TaskMutation{State: MutationRunning, RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid())}
+		},
+	} {
+		before := mustRead(t, "mut")
+		if _, err := updateTask("mut", func(m *TaskMeta) bool { edit(m); return true }); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := StartTaskMutation("mut", offer.Command, offer.Commit, r.runner); !errors.Is(err, ErrMutationRefused) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		writeTaskFixture(t, before, "p")
+	}
+	for want, edit := range map[string]func(*TaskMeta){
+		"没有 check": func(m *TaskMeta) { m.CheckSpec = &TaskCheckSpec{Source: CheckSourceOff} },
+		"没有 base":  func(m *TaskMeta) { m.Worktree = nil },
+	} {
+		m := mustRead(t, "mut")
+		edit(&m)
+		if why := MutationUnavailable(m); !strings.Contains(why, want) {
+			t.Errorf("%s: %q", want, why)
+		}
+	}
+}
+
+// With slots.heavy defined the run waits for a place (FT20-04) and says so,
+// then holds it while it runs.
+// Mutation: skip acquireMutationSlot → red.
+func TestTaskMutationTakesTheHeavySlot(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	r := newMutationRepo(t)
+	config := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json")
+	if err := os.WriteFile(config, []byte(strings.TrimSuffix(taskTestConfig, "}")+`,"slots":{"heavy":{"max":1}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	other, err := slots.Acquire(context.Background(), slots.Request{Name: MutationSlot, Command: []string{"other"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := r.seen + ".gate"
+	r.task(t, "mut", `while [ ! -e "$MUTATION_SEEN.gate" ]; do sleep 0.05; done; grep -q fixed 'impl/v?.txt'`)
+	offer := OfferMutation(mustRead(t, "mut"))
+	if _, err := StartTaskMutation("mut", offer.Command, offer.Commit, r.runner); err != nil {
+		t.Fatal(err)
+	}
+	awaitTaskCondition(t, func() bool { m := mustRead(t, "mut").Mutation; return m.QueueMessage != "" })
+	if m := mustRead(t, "mut").Mutation; m.Started != nil || !strings.Contains(MutationText(m), "等重活名额 heavy") {
+		t.Fatalf("started while the slot was taken: %+v", m)
+	}
+	other.Release()
+	awaitTaskCondition(t, func() bool { m := mustRead(t, "mut").Mutation; return m.Started != nil })
+	held := func() bool {
+		st, err := slots.List()
+		return err == nil && len(st) == 1 && len(st[0].Holders) == 1 && strings.Join(st[0].Holders[0].Command, " ") == "argo task _mutate mut"
+	}
+	awaitTaskCondition(t, held) // while its check runs
+	if err := os.WriteFile(gate, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var m *TaskMutation
+	awaitTaskCondition(t, func() bool { m = MutationView(mustRead(t, "mut")); return m.State != MutationRunning })
+	if m.State != MutationRed || m.Slot != MutationSlot || m.SlotNote != "" {
+		t.Fatalf("result: %+v", m)
+	}
+}

@@ -1,0 +1,8 @@
+{
+  "gateway": {
+    "listen": "0.0.0.0:7443"
+  },
+  "network": {
+    "mode": "direct"
+  }
+}

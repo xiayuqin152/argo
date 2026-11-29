@@ -1,0 +1,532 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"loom/internal/agent/providers"
+	"loom/internal/agent/state"
+	"loom/internal/ptyd"
+	"loom/internal/workspace"
+)
+
+// Match the observed Codex 0.163 contract: the native receiver writes a user
+// response_item and a UserMessage event to its own rollout. Argo only reads it.
+func mobileNativeTranscript(t *testing.T, c *codexAgent) {
+	t.Helper()
+	t.Setenv("MOBILE_NATIVE_TRANSCRIPT", c.transcript)
+	const record = `  python3 - "$@" <<'PY'
+import datetime, json, os, sys
+args = dict(arg.split('=', 1) for arg in sys.argv[1:] if '=' in arg)
+text, thread = args['--message'], args['--thread']
+at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+with open(os.environ['MOBILE_NATIVE_TRANSCRIPT'], 'a') as f:
+    for record in [
+        {'type': 'response_item', 'payload': {'type': 'message', 'id': 'native-message', 'role': 'user', 'content': [{'type': 'input_text', 'text': text}]}},
+        {'type': 'event_msg', 'payload': {'type': 'item_completed', 'thread_id': thread, 'item': {'type': 'UserMessage', 'id': 'native-event', 'content': [{'type': 'text', 'text': text}]}}},
+    ]:
+        record['timestamp'] = at
+        f.write(json.dumps(record)+'\n')
+PY
+`
+	script := strings.Replace(codexAgentScript, `  if [ -n "$QUEUE_FAIL" ]`, record+`  if [ -n "$QUEUE_FAIL" ]`, 1)
+	writeExec(t, filepath.Join(filepath.Dir(c.e.s.Exe), "fakecodex"), script)
+}
+
+func mobileChatIdentity(t *testing.T, c *codexAgent) (string, terminalAgentIdentity, int64) {
+	t.Helper()
+	terminal, err := c.e.s.agentTerminal(c.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page struct {
+		Identity terminalAgentIdentity
+		End      int64
+	}
+	c.e.api(http.MethodGet, "/api/terminals/"+terminal.ID+"/chat", nil, &page)
+	if page.Identity.Run != c.run || page.Identity.Session != c.thread {
+		t.Fatalf("phone conversation identity: %+v", page.Identity)
+	}
+	return terminal.ID, page.Identity, page.End
+}
+
+func assertMobileChat(t *testing.T, c *codexAgent, terminal, text string, after int64) {
+	t.Helper()
+	for _, query := range []string{"", "?bounded=1", fmt.Sprintf("?after=%d", after)} {
+		var page struct {
+			Identity terminalAgentIdentity
+			Items    []providers.ChatItem
+		}
+		c.e.api(http.MethodGet, "/api/terminals/"+terminal+"/chat"+query, nil, &page)
+		if page.Identity.Run != c.run || page.Identity.Session != c.thread {
+			t.Fatalf("desktop read changed conversation: %+v", page.Identity)
+		}
+		count := 0
+		for _, item := range page.Items {
+			if item.Role == "user" && item.Text == text {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("desktop chat%s: user message count=%d, items=%+v", query, count, page.Items)
+		}
+	}
+}
+
+func TestMobileNativeMessageVisibleInSameConversation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, mode := range []string{"idle", "working", "queued"} {
+		t.Run(mode, func(t *testing.T) {
+			c := startCodexAgent(t, true, func(tm *Timing) { tm.QueueEvery = time.Hour })
+			mobileNativeTranscript(t, c)
+			c.working()
+			if mode == "idle" {
+				c.done()
+				c.waitState("done")
+			} else if mode == "queued" {
+				c.ask()
+				c.waitState("waiting")
+			} else {
+				c.waitState("working")
+			}
+			terminal, identity, boundary := mobileChatIdentity(t, c)
+			text := "synthetic mobile " + mode
+			result := c.post(map[string]any{"text": text, "submit": true, "source": "ios", "when": "auto", "target": identity})
+			if mode == "queued" {
+				if result.Delivered || result.Item == nil || len(c.nativeCalls()) != 0 || c.ptyInput() != "" {
+					t.Fatalf("waiting message incorrectly delivered: %+v", result)
+				}
+				c.record("response_item", map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "<send_user_message_question_reply>synthetic answer</send_user_message_question_reply>"}}})
+				c.done()
+				c.waitState("done")
+				c.e.s.queue.deliverAll()
+			} else if result.Delivered || result.Item == nil || !result.Item.nativeAccepted() || result.Item.Text != text {
+				t.Fatalf("native acceptance not returned: %+v", result)
+			}
+			c.waitNative(text)
+			c.e.s.queue.deliverAll()
+			if calls := c.nativeCalls(); len(calls) != 1 || !strings.Contains(calls[0], "--thread="+c.thread) || strings.Count(calls[0], text) != 1 {
+				t.Fatalf("native Agent input: %q", calls)
+			}
+			if v := c.queue(); c.ptyInput() != "" || len(v.Items) != 1 || !v.Items[0].nativeAccepted() || v.Items[0].Text != text || v.Pending != 0 || v.NativeHistory != 1 {
+				t.Fatalf("native instruction was pasted or its read-only body disappeared: %+v", v)
+			}
+			assertMobileChat(t, c, terminal, text, boundary)
+		})
+	}
+}
+
+// A queue process can accept the instruction before its final acknowledgement
+// fails. Neither the delivery loop nor Send now may inject that instruction a
+// second time while its outcome is unknown.
+func TestMobileNativeUnknownNeverResubmits(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	c := startCodexAgent(t, true)
+	mobileNativeTranscript(t, c)
+	t.Setenv("QUEUE_FAIL", "synthetic acknowledgement lost after accepting")
+	c.working()
+	c.waitState("working")
+	terminal, identity, boundary := mobileChatIdentity(t, c)
+	const text = "synthetic mobile instruction with uncertain native receipt"
+	result := c.post(map[string]any{"text": text, "submit": true, "source": "ios", "when": "auto", "target": identity})
+	if result.Delivered || result.Item == nil {
+		t.Fatalf("unknown native receipt reported as delivered: %+v", result)
+	}
+	c.waitNative(text)
+	// Cross the old first retry deadline and poll repeatedly.
+	time.Sleep(1600 * time.Millisecond)
+	if calls := c.nativeCalls(); len(calls) != 1 || !strings.Contains(calls[0], "--thread="+c.thread) || strings.Count(calls[0], text) != 1 {
+		t.Fatalf("original native instruction was submitted more than once: %q", calls)
+	}
+	queue := c.queue()
+	if len(queue.Items) != 1 || !strings.Contains(queue.Hold, "未知") {
+		t.Fatalf("uncertain delivery must remain visible as unknown: %+v", queue)
+	}
+	path := "/api/agents/" + c.run + "/queue/" + result.Item.ID
+	if w := c.e.do(http.MethodPost, path+"/send", nil, bearer); w.Code != http.StatusConflict {
+		t.Fatalf("Send now must not duplicate uncertain input: %d %s", w.Code, w.Body)
+	}
+	if input := c.ptyInput(); input != "" {
+		t.Fatalf("uncertain native delivery was also pasted: %q", input)
+	}
+	assertMobileChat(t, c, terminal, text, boundary)
+	if w := c.e.do(http.MethodPut, path, map[string]any{"text": text}, bearer); w.Code != http.StatusConflict {
+		t.Fatalf("editing must not clear the unknown result: %d %s", w.Code, w.Body)
+	}
+	// Reopen the persisted queue as after a server restart. The unknown
+	// instruction must keep its status even without transient failure metadata.
+	q, err := c.e.s.queue.get(c.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	q.doc.Native = nil
+	if err := q.save(c.run); err != nil {
+		t.Fatal(err)
+	}
+	q.loaded = false
+	q.mu.Unlock()
+	c.e.s.queue.release(c.run, q)
+	c.e.s.queue.deliverAll()
+	if q := c.queue(); len(q.Items) != 1 || q.Items[0].DeliveryUnknown == "" || len(c.nativeCalls()) != 1 {
+		t.Fatalf("reload lost unknown receipt: %+v", q)
+	}
+}
+
+func TestMobileReceiptTracksItsMessageAfterEarlierDelivery(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	c := startCodexAgent(t, true, func(tm *Timing) { tm.QueueEvery = time.Hour })
+	script := strings.Replace(codexAgentScript, `  if [ -n "$QUEUE_FAIL" ]`, `  case "$*" in *unknown*) echo 'synthetic unknown receipt' >&2; exit 1;; esac
+  if [ -n "$QUEUE_FAIL" ]`, 1)
+	writeExec(t, filepath.Join(filepath.Dir(c.e.s.Exe), "fakecodex"), script)
+	c.working()
+	c.ask()
+	c.waitState("waiting")
+	_, identity, _ := mobileChatIdentity(t, c)
+	first := c.post(map[string]any{"text": "earlier mobile message", "submit": true, "source": "ios", "target": identity})
+	if first.Delivered || first.Item == nil {
+		t.Fatalf("first message must wait: %+v", first)
+	}
+	c.record("response_item", map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "<send_user_message_question_reply>synthetic answer</send_user_message_question_reply>"}}})
+	c.done()
+	c.waitState("done")
+	result := c.post(map[string]any{"text": "second mobile message unknown", "submit": true, "source": "ios", "target": identity})
+	if result.Delivered || result.Item == nil || result.Item.ID == first.Item.ID || result.Item.DeliveryUnknown == "" || !strings.Contains(result.Queue.Hold, "未知") {
+		t.Fatalf("earlier delivery falsely acknowledged the new message: %+v", result)
+	}
+	if calls := c.nativeCalls(); len(calls) != 2 || c.ptyInput() != "" {
+		t.Fatalf("expected one attempt per distinct instruction: native=%q PTY=%q", calls, c.ptyInput())
+	}
+}
+
+func TestMobileRejectedNativeIdentityHasNoInput(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	c := startCodexAgent(t, true, func(tm *Timing) { tm.QueueEvery = time.Hour })
+	c.working()
+	c.waitState("working")
+	terminal, identity, _ := mobileChatIdentity(t, c)
+	identity.Session = "synthetic-obsolete-thread"
+	w := c.e.do(http.MethodPost, "/api/agents/"+c.run+"/queue", map[string]any{"text": "synthetic rejected message", "submit": true, "source": "ios", "target": identity}, bearer)
+	if w.Code != http.StatusConflict || len(c.nativeCalls()) != 0 || c.ptyInput() != "" {
+		t.Fatalf("rejected identity entered Agent input: %d %s", w.Code, w.Body)
+	}
+	var page struct{ Items []providers.ChatItem }
+	c.e.api(http.MethodGet, "/api/terminals/"+terminal+"/chat", nil, &page)
+	for _, item := range page.Items {
+		if item.Text == "synthetic rejected message" {
+			t.Fatal("rejected input appeared as a delivered message")
+		}
+	}
+	if raw, err := os.ReadFile(c.transcript); err != nil || strings.Contains(string(raw), "synthetic rejected message") {
+		t.Fatalf("rejected text written to native transcript: %q %v", raw, err)
+	}
+}
+
+func TestMobileClaudePTYMessageVisibleInSameTerminal(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, mode := range []string{"idle", "queued"} {
+		t.Run(mode, func(t *testing.T) {
+			e := notificationEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: time.Hour, QueueEvery: time.Hour, EnterDelay: time.Millisecond})
+			// The receiving CLI records and echoes its actual PTY input. Argo
+			// supplies only the original paste and Enter; no echo input exists.
+			writeExec(t, filepath.Join(filepath.Dir(e.s.Exe), "fakecc"), "#!/bin/sh\nstty raw -echo\nprintf notify-ready\nexec tee \"$HOME/input-$LOOM_RUN_ID\"\n")
+			root, _ := e.repos()
+			ws := e.workspace(root)
+			terminal, manifest := notificationAgent(t, e, ws, root)
+			identity := managedOrigin(manifest)
+			if identity.Run != manifest.ID || identity.Session != manifest.RootSessionID {
+				t.Fatalf("Claude identity before phone send: %+v", identity)
+			}
+			notificationHook(t, manifest, "UserPromptSubmit", nil)
+			if mode == "idle" {
+				notificationHook(t, manifest, "Stop", nil)
+				waitCard(t, e, ws, manifest.ID, func(c agentCard) bool { return c.State == state.Done })
+			} else {
+				waitCard(t, e, ws, manifest.ID, func(c agentCard) bool { return c.State == state.Working })
+			}
+			stubScreen(t, idleScreen, nil)
+			conn, _, err := e.dial("/api/terminals/"+terminal.ID+"/io", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.CloseNow()
+			readScreen(t, conn, "notify-ready")
+			text := "synthetic Claude mobile " + mode
+			var result DeliverResult
+			e.api(http.MethodPost, "/api/agents/"+manifest.ID+"/queue", map[string]any{"text": text, "submit": true, "source": "ios", "target": identity}, &result)
+			if mode == "queued" {
+				input, err := os.ReadFile(filepath.Join(e.home, "input-"+manifest.ID))
+				if result.Delivered || result.Item == nil || err != nil || len(input) != 0 {
+					t.Fatalf("working Claude received queued input: %+v %q %v", result, input, err)
+				}
+				notificationHook(t, manifest, "Stop", nil)
+				waitCard(t, e, ws, manifest.ID, func(c agentCard) bool { return c.State == state.Done })
+				e.s.queue.deliverAll()
+			} else if !result.Delivered {
+				t.Fatalf("idle Claude did not receive message: %+v", result)
+			}
+			want := ps + text + pe + "\r"
+			waitNotificationInput(t, e, manifest.ID, want)
+			output, _ := readScreen(t, conn, text)
+			if strings.Count(output, text) != 1 {
+				t.Fatalf("desktop terminal stream user message: %q", output)
+			}
+			e.s.queue.deliverAll()
+			waitNotificationInput(t, e, manifest.ID, want)
+			if current := managedOrigin(manifest); !identity.Matches(current) || len(getQueue(t, e, manifest.ID).Items) != 0 {
+				t.Fatalf("Claude delivery changed identity or remained queued: %+v", current)
+			}
+		})
+	}
+}
+
+// The proxy forwards to a real private ptyd, then drops the selected input
+// acknowledgement after the daemon committed it. Other reads and streams use
+// the unchanged protocol, including the desktop terminal subscription.
+func mobileLostPTYAck(t *testing.T, socket, stage string, inputs *atomic.Int32) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ack.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	connections := map[net.Conn]bool{}
+	var workers sync.WaitGroup
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			connections[client] = true
+			mu.Unlock()
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				defer client.Close()
+				defer func() { mu.Lock(); delete(connections, client); mu.Unlock() }()
+				upstream, err := net.Dial("unix", socket)
+				if err != nil {
+					return
+				}
+				defer upstream.Close()
+				for {
+					kind, data, err := ptyd.ReadFrame(client)
+					if err != nil {
+						return
+					}
+					var request ptyd.Request
+					if json.Unmarshal(data, &request) != nil {
+						return
+					}
+					if stage == "partial" && request.Op == "input-agent" {
+						request.Data = request.Data[:len(request.Data)/2]
+						data, _ = json.Marshal(request)
+					}
+					if ptyd.WriteFrame(upstream, kind, data) != nil {
+						return
+					}
+					kind, reply, err := ptyd.ReadFrame(upstream)
+					if err != nil {
+						return
+					}
+					if request.Op == "input-agent" {
+						inputs.Add(1)
+						if stage == "partial" {
+							ptyd.WriteJSON(client, ptyd.Response{Error: "synthetic PTY partial write failure"})
+							return
+						}
+						if stage == "paste" && string(request.Data) != "\r" || stage == "enter" && string(request.Data) == "\r" {
+							return
+						}
+					}
+					if ptyd.WriteFrame(client, kind, reply) != nil {
+						return
+					}
+					if request.Op == "attach" || request.Op == "subscribe" {
+						done := make(chan struct{})
+						go func() { io.Copy(upstream, client); upstream.Close(); close(done) }()
+						io.Copy(client, upstream)
+						client.Close()
+						<-done
+						return
+					}
+				}
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		listener.Close()
+		mu.Lock()
+		for connection := range connections {
+			connection.Close()
+		}
+		mu.Unlock()
+		workers.Wait()
+	})
+	return path
+}
+
+func TestMobilePTYUnknownNeverResubmits(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, test := range []struct{ stage, delivery string }{{"paste", "queued"}, {"enter", "queued"}, {"paste", "direct"}, {"enter", "direct"}, {"enter", "explicit"}, {"partial", "queued"}, {"partial", "direct"}} {
+		t.Run(test.stage+"-"+test.delivery, func(t *testing.T) {
+			var inputs atomic.Int32
+			timing := Timing{LoadEvery: time.Millisecond, PollEvery: time.Hour, QueueEvery: time.Hour, EnterDelay: time.Millisecond}
+			e := newEnvUsing(t, func(token string, ws *workspace.Store, client *ptyd.Client, web fs.FS, exe string, extras ...Registrar) (*Server, error) {
+				proxy := &ptyd.Client{Socket: mobileLostPTYAck(t, client.Socket, test.stage, &inputs)}
+				return newServer(timing, token, ws, proxy, web, exe, extras...)
+			})
+			fakeAgent(t, e)
+			writeExec(t, filepath.Join(filepath.Dir(e.s.Exe), "fakecc"), "#!/bin/sh\nstty raw -echo\nprintf notify-ready\nexec tee \"$HOME/input-$LOOM_RUN_ID\"\n")
+			root, _ := e.repos()
+			ws := e.workspace(root)
+			terminal, manifest := notificationAgent(t, e, ws, root)
+			identity := managedOrigin(manifest)
+			notificationHook(t, manifest, "UserPromptSubmit", nil)
+			if test.delivery == "direct" {
+				notificationHook(t, manifest, "Stop", nil)
+				waitCard(t, e, ws, manifest.ID, func(c agentCard) bool { return c.State == state.Done })
+			} else {
+				waitCard(t, e, ws, manifest.ID, func(c agentCard) bool { return c.State == state.Working })
+			}
+			conn, _, err := e.dial("/api/terminals/"+terminal.ID+"/io", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.CloseNow()
+			readScreen(t, conn, "notify-ready")
+			stubScreen(t, idleScreen, nil)
+			const text = "synthetic phone instruction with lost PTY acknowledgement"
+			var result DeliverResult
+			e.api(http.MethodPost, "/api/agents/"+manifest.ID+"/queue", map[string]any{"text": text, "source": "ios", "submit": true, "target": identity}, &result)
+			if result.Delivered || result.Item == nil {
+				t.Fatalf("uncertain message was acknowledged as delivered: %+v", result)
+			}
+			if test.delivery != "direct" {
+				if inputs.Load() != 0 {
+					t.Fatalf("working message must remain queued: %+v", result)
+				}
+				notificationHook(t, manifest, "Stop", nil)
+				waitCard(t, e, ws, manifest.ID, func(c agentCard) bool { return c.State == state.Done })
+				if test.delivery == "explicit" {
+					if w := e.do(http.MethodPost, "/api/agents/"+manifest.ID+"/queue/"+result.Item.ID+"/send", nil, bearer); w.Code == http.StatusOK {
+						t.Fatalf("unknown explicit send returned success: %s", w.Body)
+					}
+				} else {
+					e.s.queue.deliverAll()
+				}
+			}
+			want, writes := ps+text+pe, int32(1)
+			if test.stage == "enter" {
+				want, writes = want+"\r", 2
+			} else if test.stage == "partial" {
+				want = want[:len(want)/2]
+			}
+			waitNotificationInput(t, e, manifest.ID, want)
+			readScreen(t, conn, strings.TrimPrefix(strings.TrimSuffix(want, pe+"\r"), ps))
+			e.s.queue.deliverAll()
+			e.s.queue.deliverAll()
+			if inputs.Load() != writes {
+				t.Fatalf("uncertain PTY input was submitted again: writes=%d want=%d", inputs.Load(), writes)
+			}
+			q := getQueue(t, e, manifest.ID)
+			if len(q.Items) != 1 || q.Items[0].DeliveryUnknown == "" || !strings.Contains(q.Hold, "未知") {
+				t.Fatalf("PTY outcome must remain unknown: %+v", q)
+			}
+			path := "/api/agents/" + manifest.ID + "/queue/" + result.Item.ID + "/send"
+			if w := e.do(http.MethodPost, path, nil, bearer); w.Code != http.StatusConflict || inputs.Load() != writes {
+				t.Fatalf("manual send repeated uncertain PTY input: %d %s", w.Code, w.Body)
+			}
+		})
+	}
+}
+
+func TestMobileClaudeReplyVisibleAndNeverRepeated(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, lost := range []bool{false, true} {
+		t.Run(map[bool]string{false: "acknowledged", true: "unknown"}[lost], func(t *testing.T) {
+			var inputs atomic.Int32
+			timing := Timing{LoadEvery: time.Millisecond, PollEvery: time.Hour, QueueEvery: time.Hour, EnterDelay: time.Millisecond}
+			e := newEnvUsing(t, func(token string, ws *workspace.Store, client *ptyd.Client, web fs.FS, exe string, extras ...Registrar) (*Server, error) {
+				if lost {
+					client = &ptyd.Client{Socket: mobileLostPTYAck(t, client.Socket, "paste", &inputs)}
+				}
+				return newServer(timing, token, ws, client, web, exe, extras...)
+			})
+			fakeAgent(t, e)
+			writeExec(t, filepath.Join(filepath.Dir(e.s.Exe), "fakecc"), "#!/bin/sh\nstty raw -echo\nprintf notify-ready\nexec tee \"$HOME/input-$LOOM_RUN_ID\"\n")
+			root, _ := e.repos()
+			ws := e.workspace(root)
+			terminal, manifest := notificationAgent(t, e, ws, root)
+			identity := managedOrigin(manifest)
+			askQuestion(t, manifest, "synthetic-phone-question")
+			question := waitingQuestion(t, e, manifest.ID)
+			if question.Terminal != terminal.ID || question.Run != manifest.ID {
+				t.Fatalf("phone question changed target: %+v", question)
+			}
+			conn, _, err := e.dial("/api/terminals/"+terminal.ID+"/io", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.CloseNow()
+			readScreen(t, conn, "notify-ready")
+			const text = "synthetic phone custom reply"
+			path := "/api/agents/" + manifest.ID + "/reply"
+			w := e.do(http.MethodPost, path, replyBody(question, text), bearer)
+			if lost {
+				if w.Code == http.StatusOK || inputs.Load() != 1 || !strings.Contains(w.Body.String(), "终端服务没响应") {
+					t.Fatalf("reply with lost receipt reported success: %d %s", w.Code, w.Body)
+				}
+			} else {
+				var receipt map[string]string
+				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &receipt) != nil || receipt["status"] != "sent" || receipt["id"] != question.QuestionID {
+					t.Fatalf("reply receipt: %d %s", w.Code, w.Body)
+				}
+			}
+			want := "3" + ps + text + pe + "\r"
+			waitNotificationInput(t, e, manifest.ID, want)
+			output, _ := readScreen(t, conn, text)
+			if strings.Count(output, text) != 1 {
+				t.Fatalf("desktop reply text: %q", output)
+			}
+			if w := e.do(http.MethodPost, path, replyBody(question, text), bearer); w.Code != http.StatusConflict {
+				t.Fatalf("repeated question reply accepted: %d %s", w.Code, w.Body)
+			}
+			e.s.queue.deliverAll()
+			waitNotificationInput(t, e, manifest.ID, want)
+			if !identity.Matches(managedOrigin(manifest)) || len(getQueue(t, e, manifest.ID).Items) != 0 || lost && inputs.Load() != 1 {
+				t.Fatal("reply changed conversation, was queued, or entered Agent input twice")
+			}
+		})
+	}
+}

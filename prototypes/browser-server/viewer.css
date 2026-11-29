@@ -1,0 +1,7 @@
+:root { font:13px system-ui,sans-serif; color:#dce5f0; background:#172334; }
+body { margin:12px; } header { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+button,select { font:inherit; padding:6px; } p { color:#b5c8dd; }
+#stage { position:relative; overflow:hidden; background:white; width:960px; height:640px; }
+#screen { display:block; width:960px; height:640px; }
+#ime { position:absolute; left:0; top:0; width:2px; height:24px; opacity:0.02; padding:0; border:0; resize:none; pointer-events:none; }
+#status { font-variant-numeric:tabular-nums; } #error { color:#ffadad; white-space:pre-wrap; }

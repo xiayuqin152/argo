@@ -1,0 +1,1 @@
+{"grants":{"clipboard":"ask","files":"session","tools":"ask"},"fileRoots":["~\/work","\/Volumes\/data"],"toolRules":[{"prefix":["simctl"],"path":"\/usr\/bin\/xcrun"}],"enabled":true}

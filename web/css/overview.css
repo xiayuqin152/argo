@@ -1,0 +1,123 @@
+/* 「总览」cross-workspace Agent card wall (docs/api.md v1.22 #14). */
+#overview { position: absolute; inset: 0; z-index: 15; display: flex; flex-direction: column;
+  background: var(--background); }
+#overview[hidden] { display: none; }
+.ov-head { height: var(--tabbar-h); flex: none; display: flex; align-items: center; gap: 10px;
+  padding: 0 6px 0 14px; background: var(--card); border-bottom: 1px solid var(--border); min-width: 0; }
+.ov-head h2 { margin: 0; font-size: var(--fs-lg); font-weight: 600; flex: none; }
+.ov-head .fill { flex: 1; }
+.ov-summary { display: flex; align-items: center; gap: 10px; font-size: var(--fs-md); color: var(--muted-foreground); min-width: 0; overflow: hidden; }
+.ov-count { white-space: nowrap; }
+.ov-seen-slot { flex: none; display: inline-flex; } /* FT51-02: outside the clipped counts */
+.ov-seen-slot:empty { display: none; }
+.ov-head > .btn.sm { height: 28px; justify-content: center; }
+.ov-count.waiting { color: var(--agent-question-text); }
+.ov-count.error { color: var(--agent-error); }
+.ov-body { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 18px 28px; }
+/* OVF: project / state / MR chips. They wrap on a narrow window instead of
+   pushing the head or the wall out; the clear button stays at the end. */
+.ov-filters { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px;
+  padding: 5px 18px; background: var(--card); border-bottom: 1px solid var(--border); }
+.ov-facet { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.ov-facet-name { font-size: var(--fs-sm); color: var(--muted-foreground); white-space: nowrap; }
+.ov-chip { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; box-sizing: border-box;
+  border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--foreground);
+  font: inherit; font-size: var(--fs-sm); white-space: nowrap; cursor: pointer; }
+.ov-chip:hover { background: color-mix(in srgb, var(--foreground) 7%, transparent); }
+.ov-chip[aria-pressed="true"] { background: var(--accent); border-color: var(--muted-foreground); }
+.ov-chip:focus-visible, .ov-clear:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
+.ov-chip-n { color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.ov-chip[aria-pressed="true"] .ov-chip-n { color: inherit; opacity: .8; }
+.ov-clear { display: inline-flex; align-items: center; gap: 3px; height: 20px; margin-left: auto; padding: 0 8px;
+  border: 1px solid var(--border); border-radius: var(--radius-xs); background: transparent; color: var(--muted-foreground);
+  font: inherit; font-size: var(--fs-sm); white-space: nowrap; cursor: pointer; }
+.ov-clear:hover { background: var(--accent); color: var(--foreground); }
+.ov-clear svg { width: 11px; height: 11px; }
+/* OVF-ALL: host-scope selector and the per-host status rows. A host that is
+   offline, failed or cut short is one line above the wall; the cards of the
+   other hosts stay where they are. */
+.ov-scope { flex: none; }
+.ov-hosts { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+.ov-host-row { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 6px 10px;
+  border: 1px solid color-mix(in srgb, var(--agent-error) 40%, var(--border)); border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--agent-error) 7%, var(--card)); font-size: var(--fs-md); color: var(--foreground); }
+.ov-host-row.offline { border-color: var(--border); background: color-mix(in srgb, var(--foreground) 4%, var(--card)); }
+.ov-host-row.partial { border-color: color-mix(in srgb, var(--agent-question) 40%, var(--border)); background: color-mix(in srgb, var(--agent-question) 7%, var(--card)); }
+.ov-host-name { flex: none; font-weight: 600; white-space: nowrap; }
+.ov-host-reason { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); }
+.ov-host-retry { flex: none; height: 20px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-xs);
+  background: transparent; color: var(--foreground); font: inherit; font-size: var(--fs-sm); cursor: pointer; }
+.ov-host-retry:hover, .ov-host-retry:focus-visible { background: var(--accent); }
+.ov-group + .ov-group { margin-top: 22px; }
+.ov-ws { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; min-width: 0; }
+.ov-ws .fill { flex: 1; }
+.ov-ws-detail { display: inline-flex; align-items: center; gap: 3px; height: 20px; padding: 0 8px;
+  border: 1px solid var(--border); border-radius: var(--radius-xs); background: transparent; color: var(--muted-foreground);
+  font: inherit; font-size: var(--fs-sm); white-space: nowrap; cursor: pointer; }
+.ov-ws-detail:hover, .ov-ws-detail:focus-visible { background: var(--accent); color: var(--foreground); }
+.ov-ws-detail svg { width: 11px; height: 11px; }
+.ov-ws-name { font-size: var(--fs-md); font-weight: 600; letter-spacing: .02em; color: var(--foreground);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-ws-count { font-size: var(--fs-md); color: var(--muted-foreground); flex: none; }
+.ov-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(232px, 1fr)); gap: 10px; }
+.ov-card { display: flex; flex-direction: column; gap: 7px; min-width: 0; text-align: left; cursor: pointer;
+  background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 11px 12px 10px;
+  color: var(--foreground); transition: border-color .14s var(--ease), background .14s var(--ease); }
+.ov-card:hover { background: color-mix(in srgb, var(--foreground) 5%, var(--card)); border-color: color-mix(in srgb, var(--foreground) 20%, var(--border)); }
+.ov-card:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+.ov-card[data-state="waiting"] { border-color: color-mix(in srgb, var(--agent-question) 45%, var(--border)); }
+.ov-card[data-state="error"] { border-color: color-mix(in srgb, var(--agent-error) 45%, var(--border)); }
+.ov-card-top { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.ov-card-title { flex: 1; min-width: 0; font-size: var(--fs-lg); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-state { flex: none; display: inline-flex; align-items: center; gap: 5px; font-size: var(--fs-sm); color: var(--muted-foreground); white-space: nowrap; }
+.ov-state i { width: 7px; height: 7px; border-radius: 50%; background: var(--agent-idle); }
+.ov-state.waiting { color: var(--agent-question-text); }
+.ov-state.waiting i { background: var(--agent-question); }
+.ov-state.error { color: var(--agent-error); }
+.ov-state.error i { background: var(--agent-error); }
+.ov-state.working i { background: var(--agent-working); }
+.ov-card[data-attention="2"] .ov-state.done i { background: var(--agent-done); }
+.ov-where { font-size: var(--fs-md); color: var(--muted-foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-now { font-size: var(--fs-md); color: var(--muted-foreground); line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.ov-ask { font-size: var(--fs-md); color: var(--agent-question-text); line-height: 1.45; border-left: 2px solid var(--agent-question);
+  padding-left: 8px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.ov-ask-when { font-size: var(--fs-sm); color: var(--muted-foreground); }
+.ov-card-foot { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); color: var(--muted-foreground); min-width: 0; }
+.ov-card-foot > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-card-foot .ov-open { margin-left: auto; display: inline-flex; align-items: center; gap: 2px; flex: none; opacity: 0; transition: opacity .14s var(--ease); }
+.ov-card-foot .ov-open svg { width: 12px; height: 12px; }
+.ov-card:hover .ov-open, .ov-card:focus-visible .ov-open { opacity: 1; }
+.ov-empty { height: 100%; display: grid; place-content: center; justify-items: center; gap: 6px;
+  text-align: center; color: var(--muted-foreground); padding: 24px; }
+.ov-empty svg { width: 28px; height: 28px; opacity: .7; }
+.ov-empty h3 { margin: 4px 0 0; font-size: var(--fs-xl); font-weight: 600; color: var(--foreground); }
+.ov-empty p { margin: 0; font-size: var(--fs-md); line-height: 1.6; max-width: 420px; }
+.ov-filter { flex: 0 1 200px; min-width: 90px; height: 28px; border-radius: var(--radius-sm); border: 1px solid var(--input); background: var(--surface-field);
+  color: var(--foreground); padding: 0 8px; font-size: var(--fs-md); }
+.ov-filter::placeholder { color: var(--muted-foreground); }
+.ov-filter:focus-visible, .ov-sort:focus-visible, .ov-scope:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+.ov-sort, .ov-scope { flex: none; height: 28px; font-size: var(--fs-md); background: var(--secondary); color: var(--foreground); border: 1px solid var(--input); border-radius: var(--radius-sm); padding: 0 4px; }
+.ov-key { flex: none; min-width: 14px; text-align: center; font-size: var(--fs-sm); line-height: 14px; border-radius: var(--radius-xs);
+  color: var(--muted-foreground); border: 1px solid var(--border); }
+.ov-clock { font-size: var(--fs-md); color: var(--muted-foreground); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-card[data-stuck] .ov-clock { color: var(--agent-working); }
+.ov-card[data-stuck] { border-color: color-mix(in srgb, var(--agent-working) 45%, var(--border)); }
+.ov-usage { font-size: var(--fs-sm); color: var(--muted-foreground); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-empty .btn { margin-top: 6px; }
+.ov-empty .btn svg { width: 14px; height: 14px; opacity: 1; }
+.ov-empty .ov-why { font-size: var(--fs-md); }
+/* 「打断」 (FT13-01): shown on hover/focus like 「打开终端」, beside it. */
+.ov-cell { position: relative; min-width: 0; display: flex; }
+.ov-cell > .ov-card { flex: 1; }
+.ov-cell.can-stop .ov-card-foot .ov-open { margin-right: 58px; }
+.ov-stop { position: absolute; right: 9px; bottom: 7px; display: inline-flex; align-items: center; gap: 3px; height: 20px; padding: 0 6px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); color: var(--foreground); font-size: var(--fs-sm);
+  cursor: pointer; opacity: 0; transition: opacity .14s var(--ease); }
+.ov-stop svg { width: 11px; height: 11px; }
+.ov-stop:hover { background: color-mix(in srgb, var(--foreground) 8%, var(--card)); }
+.ov-stop:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.ov-cell:hover .ov-stop, .ov-stop:focus-visible, .ov-cell:focus-within .ov-stop { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .ov-card, .ov-card-foot .ov-open, .ov-stop { transition: none; } }
+.ov-away { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; color: var(--foreground); }
+.ov-away-clear { height: 20px; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-xs); background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.ov-away-clear:hover { background: var(--accent); }

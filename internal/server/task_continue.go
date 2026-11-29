@@ -1,0 +1,78 @@
+package server
+
+import (
+	"errors"
+	"net/http"
+
+	"loom/internal/agent/providers"
+)
+
+// taskContinuable says whether 「在新 Agent 里接着问」 (FT55-03) is offered on
+// background task t, and why not when it has ended without being
+// continuable. A running task (or one its runner is about to continue
+// automatically) gets neither: the button only appears once it ended.
+func taskContinuable(t providers.TaskMeta) (ok bool, why string) {
+	switch {
+	case !t.Ended() || t.AutoPending:
+		return false, ""
+	case t.SessionID == "":
+		return false, "这个任务没有记下原生会话，不能接着问"
+	case t.Engine != "claude" && t.Engine != "codex":
+		return false, "这个任务的 CLI 不支持接着问"
+	}
+	return true, ""
+}
+
+// continueTask is POST /api/tasks/{id}/continue (FT55-03): an interactive
+// Agent that starts from an ended background task's native session (a
+// scheduled round's, say). It is the history library's native fork of that
+// session, in the task's directory, with the task's CLI, at the task's
+// permission level: everything but the workspace (checked like a history
+// fork) comes from the task record, so the page cannot widen it.
+func (s *Server) continueTask(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		AwaitViewer bool   `json:"awaitViewer,omitempty"`
+		WS          string `json:"ws"`
+		Cols        int    `json:"cols"`
+		Rows        int    `json:"rows"`
+	}
+	if err := decode(r, 4096, &body); err != nil {
+		fail(w, err)
+		return
+	}
+	t, err := providers.RefreshTask(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, errors.New("没有这个后台任务"))
+		return
+	}
+	if ok, why := taskContinuable(t); !ok {
+		if why == "" {
+			why = "任务还在运行，结束后才能接着问"
+		}
+		writeError(w, http.StatusConflict, errors.New(why))
+		return
+	}
+	plan, refused := s.prepareSession(r.Context(), sessionAction{
+		AwaitViewer: body.AwaitViewer, WS: body.WS, Engine: t.Engine, Profile: t.Profile, Mode: "native", Cols: body.Cols, Rows: body.Rows,
+	}, t.SessionID, true)
+	if refused != nil {
+		refused.write(w)
+		return
+	}
+	// The task's level, never wider than a later run of the session left it
+	// (prepareSession's FT8-03 carry; "" there is full).
+	level := t.Autonomy
+	if plan.m.Autonomy != "" {
+		level = providers.StricterAutonomy(level, plan.m.Autonomy)
+	}
+	if plan.m.Autonomy, err = s.launchAutonomy(plan.m.Profile, plan.m.CWD, level); err != nil {
+		fail(w, invalid("%s", err.Error()))
+		return
+	}
+	info, refused := s.launchPlan(plan)
+	if refused != nil {
+		refused.write(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.terminalView(info))
+}

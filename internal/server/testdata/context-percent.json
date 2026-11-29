@@ -1,0 +1,16 @@
+{
+  "comment": "Expected context share (percent used) and warning level per source. Read by internal/server/agent_usage_test.go and web/dev/test/usage.test.mjs. Codex: openai/codex codex-rs/protocol/src/protocol.rs TokenUsage::percent_of_context_window_remaining (BASELINE_TOKENS 12000; rust-v0.163.0-alpha.5), shown by the TUI as 100 - left. Claude Code: context_window.used_percentage counts input tokens only (https://code.claude.com/docs/en/statusline).",
+  "cases": [
+    { "name": "the user's real Codex session: Codex shows 13%, the raw ratio is 16%", "source": "codex", "context": 73898, "window": 475000, "percent": 13, "level": 0 },
+    { "name": "other sources keep the raw ratio", "source": "statusline", "context": 73898, "window": 475000, "percent": 16, "level": 0 },
+    { "name": "Claude Code's documented example: 15500 input-side tokens of 200000 is 8%", "source": "statusline", "context": 15500, "window": 200000, "percent": 8, "level": 0 },
+    { "name": "Codex context below the baseline is zero used", "source": "codex", "context": 500, "window": 475000, "percent": 0, "level": 0 },
+    { "name": "Codex context equal to the baseline is zero used", "source": "codex", "context": 12000, "window": 475000, "percent": 0, "level": 0 },
+    { "name": "Codex left share rounds first: left 86.5 -> 87, used 13 (not 14)", "source": "codex", "context": 12027, "window": 12200, "percent": 13, "level": 0 },
+    { "name": "Codex window not above the baseline: nothing left, 100% used", "source": "codex", "context": 12000, "window": 12000, "percent": 100, "level": 2 },
+    { "name": "Codex over 80% of the effective window is the warning level", "source": "codex", "context": 400000, "window": 475000, "percent": 84, "level": 1 },
+    { "name": "Codex at 95% of the effective window is the near-limit level", "source": "codex", "context": 452000, "window": 475000, "percent": 95, "level": 2 },
+    { "name": "Codex context past the window clamps at 100%", "source": "codex", "context": 600000, "window": 475000, "percent": 100, "level": 2 },
+    { "name": "raw ratio rounds half up", "source": "statusline", "context": 805, "window": 1000, "percent": 81, "level": 1 }
+  ]
+}

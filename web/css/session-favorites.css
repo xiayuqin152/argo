@@ -1,0 +1,7 @@
+.session-favorite { flex: none; font-size: var(--fs-lg); line-height: 1; }
+.session-favorite[aria-pressed="true"] { color: var(--status-warn); }
+.ahp-favorite-mark { margin-right: 4px; color: var(--status-warn); }
+.ahp-favorites { flex: none; padding: 1px 4px; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--muted-foreground); font: inherit; font-size: var(--fs-sm); cursor: pointer; white-space: nowrap; }
+.ahp-favorites:hover { background: var(--accent); color: var(--foreground); }
+.ahp-favorites[aria-pressed="true"] { background: var(--secondary); border-color: var(--ring); color: var(--foreground); }
+.ahp-favorites:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }

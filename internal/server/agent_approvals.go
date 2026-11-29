@@ -1,0 +1,666 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/argocli"
+	"loom/internal/auth"
+	"loom/internal/events"
+	"loom/internal/paths"
+	"loom/internal/ptyd"
+	"loom/internal/redact"
+	"loom/internal/statefile"
+)
+
+const (
+	approvalPending  = "pending"
+	approvalApproved = "approved"
+	approvalRejected = "rejected"
+	approvalExecuted = "executed"
+	approvalFailed   = "failed"
+)
+
+// agentApproval is both the pending request and its audit trail. Body is kept
+// private in the state file; API views never return the request body.
+type agentApproval struct {
+	ID       string                `json:"id"`
+	Run      string                `json:"run"`
+	Terminal string                `json:"terminal,omitempty"`
+	Origin   terminalAgentIdentity `json:"origin,omitzero"`
+	// statefile:discard-safe agent-approvals: 旧版丢弃 creator 仅少显示创建任务，不改变审批决定、调用方身份、权限或终端清理。
+	Creator       *ptyd.TerminalCreator `json:"creator,omitempty"`
+	FeedbackError string                `json:"feedbackError,omitempty"`
+	Workspace     string                `json:"workspace"`
+	Method        string                `json:"method"`
+	Path          string                `json:"path"`
+	Pattern       string                `json:"pattern"`
+	Capability    argocli.Capability    `json:"capability"`
+	Summary       string                `json:"summary"`
+	Status        string                `json:"status"`
+	Body          json.RawMessage       `json:"body,omitempty"`
+	IfMatch       string                `json:"ifMatch,omitempty"`
+	CreatedAt     time.Time             `json:"createdAt"`
+	DecidedAt     time.Time             `json:"decidedAt,omitzero"`
+	FinishedAt    time.Time             `json:"finishedAt,omitzero"`
+	HTTPStatus    int                   `json:"httpStatus,omitempty"`
+	Result        json.RawMessage       `json:"result,omitempty"`
+	Error         string                `json:"error,omitempty"`
+}
+
+type agentApprovalView struct {
+	ID            string             `json:"id"`
+	Run           string             `json:"run"`
+	Terminal      string             `json:"terminal,omitempty"`
+	Workspace     string             `json:"workspace"`
+	Method        string             `json:"method"`
+	Path          string             `json:"path"`
+	Pattern       string             `json:"pattern"`
+	Capability    argocli.Capability `json:"capability"`
+	Summary       string             `json:"summary"`
+	Details       string             `json:"details"`
+	Status        string             `json:"status"`
+	CreatedAt     time.Time          `json:"createdAt"`
+	DecidedAt     time.Time          `json:"decidedAt,omitzero"`
+	FinishedAt    time.Time          `json:"finishedAt,omitzero"`
+	HTTPStatus    int                `json:"httpStatus,omitempty"`
+	Result        json.RawMessage    `json:"result,omitempty"`
+	Error         string             `json:"error,omitempty"`
+	FeedbackError string             `json:"feedbackError,omitempty"`
+}
+
+func approvalView(a agentApproval) agentApprovalView {
+	return agentApprovalView{ID: a.ID, Run: a.Run, Terminal: a.Terminal, Workspace: a.Workspace, Method: a.Method, Path: a.Path, Pattern: a.Pattern, Capability: a.Capability, Summary: a.Summary, Details: approvalDetails(a), Status: a.Status, CreatedAt: a.CreatedAt, DecidedAt: a.DecidedAt, FinishedAt: a.FinishedAt, HTTPStatus: a.HTTPStatus, Result: a.Result, Error: a.Error, FeedbackError: a.FeedbackError}
+}
+
+const approvalDetailsLimit = 1200
+
+// approvalDetails is the user-facing, redacted form of the exact stored
+// request. It works for every route: only the separate friendly Summary is
+// route-specific. Mask before clipping so a shortened credential cannot slip
+// through the redaction rules.
+func approvalDetails(a agentApproval) string {
+	u, err := url.Parse(a.Path)
+	if err != nil || u == nil {
+		return model.Clip(redact.Text(a.Method+" "+a.Path), approvalDetailsLimit)
+	}
+	var out strings.Builder
+	out.WriteString(a.Method)
+	out.WriteByte(' ')
+	out.WriteString(u.Path)
+	if u.RawQuery != "" {
+		q := u.Query()
+		for key, values := range q {
+			for i, value := range values {
+				values[i] = model.Clip(redact.Text(value), 160)
+			}
+			if len(values) > 4 {
+				values = append(values[:4], "…")
+			}
+			q[key] = values
+		}
+		out.WriteString("\nquery: ")
+		out.WriteString(q.Encode())
+	}
+	if len(bytes.TrimSpace(a.Body)) != 0 {
+		out.WriteString("\nbody: ")
+		out.Write(boundedApprovalBody(a.Body))
+	}
+	return model.Clip(redact.Text(out.String()), approvalDetailsLimit)
+}
+
+// boundedApprovalBody preserves top-level fields while bounding every string,
+// array and nested object. A long prompt or command cannot push the other
+// parameters out of the user's view.
+func boundedApprovalBody(body []byte) []byte {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return body
+	}
+	out, err := json.MarshalIndent(boundedApprovalValue(value, 0), "", "  ")
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+func boundedApprovalValue(value any, depth int) any {
+	switch value := value.(type) {
+	case string:
+		return model.Clip(redact.Text(value), 160)
+	case map[string]any:
+		if depth >= 4 {
+			return model.Clip(redact.Text(fmt.Sprint(value)), 160)
+		}
+		keys := make([]string, 0, len(value))
+		for key := range value {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		out := map[string]any{}
+		for i, key := range keys {
+			if i == 32 {
+				out["…"] = fmt.Sprintf("另有 %d 个字段", len(keys)-i)
+				break
+			}
+			out[key] = boundedApprovalValue(value[key], depth+1)
+		}
+		return out
+	case []any:
+		out := make([]any, 0, min(len(value), 16)+1)
+		for i, item := range value {
+			if i == 16 {
+				out = append(out, fmt.Sprintf("另有 %d 项", len(value)-i))
+				break
+			}
+			out = append(out, boundedApprovalValue(item, depth+1))
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+type approvalFile struct {
+	Version int              `json:"version"`
+	Items   []*agentApproval `json:"items"`
+}
+
+var approvalState = statefile.Register(statefile.Kind{
+	Text: statefile.UserText, Name: "agent-approvals", Class: "agent-approvals", Label: "Agent 操作审批与审计",
+	Root: statefile.StateRoot, Glob: "agent-approvals.json", Current: 2,
+	Steps: []statefile.Step{{From: 1, Up: upgradeAgentApprovals}},
+})
+
+func upgradeAgentApprovals(b []byte) ([]byte, error) {
+	var f approvalFile
+	if err := json.Unmarshal(b, &f); err != nil {
+		return nil, err
+	}
+	for _, item := range f.Items {
+		if item != nil {
+			item.FeedbackError = "旧版审批缺少原 Agent 会话身份，结果不自动回传；审批审计保留"
+		}
+	}
+	return json.Marshal(f)
+}
+
+type agentApprovals struct {
+	server *Server
+	path   string
+	now    func() time.Time
+
+	mu      sync.Mutex
+	items   []*agentApproval
+	subs    map[*approvalSubscription]bool
+	loadErr error
+	untext  func()
+}
+
+func openAgentApprovals(server *Server) (*agentApprovals, error) {
+	path, err := paths.State("agent-approvals.json")
+	if err != nil {
+		return nil, err
+	}
+	a := &agentApprovals{server: server, path: path, now: time.Now, subs: map[*approvalSubscription]bool{}}
+	a.mu.Lock()
+	err = a.reloadLocked()
+	a.mu.Unlock()
+	var ro *statefile.ReadOnlyError
+	if err != nil && !errors.As(err, &ro) {
+		return nil, err
+	}
+	a.untext = statefile.OnTextRewritten(a.reload)
+	return a, nil
+}
+
+func (a *agentApprovals) reload() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_ = a.reloadLocked()
+}
+
+func (a *agentApprovals) reloadLocked() error {
+	doc, err := approvalState.Load(a.path)
+	if err == nil && doc.ReadOnly {
+		err = &statefile.ReadOnlyError{Kind: approvalState, Path: a.path, Version: doc.From}
+	}
+	if err == nil && doc.Data != nil {
+		var f approvalFile
+		if err = json.Unmarshal(doc.Data, &f); err == nil {
+			a.items = f.Items
+		}
+	} else if err == nil {
+		a.items = nil
+	}
+	a.loadErr = err
+	if err != nil {
+		a.items = nil
+	}
+	return err
+}
+
+func (a *agentApprovals) close() {
+	if a.untext != nil {
+		a.untext()
+	}
+}
+
+func newApprovalID() (string, error) {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func (a *agentApprovals) saveLocked() error {
+	if a.loadErr != nil {
+		return a.loadErr
+	}
+	return approvalState.Write(a.path, approvalFile{Version: approvalState.Current, Items: a.items})
+}
+
+func (a *agentApprovals) create(p argocli.Request, route argocli.Route, caller cliCaller) (agentApproval, error) {
+	var origin terminalAgentIdentity
+	feedbackError := ""
+	var bindErr error
+	if caller.Run != "" {
+		origin, bindErr = a.server.captureManagedOrigin(caller.Run)
+	} else {
+		origin, bindErr = a.server.captureTerminalOrigin(caller.Terminal, caller.Peer)
+	}
+	if bindErr != nil {
+		// Approval of the operation does not require a deliverable reply.
+		feedbackError = "无法确认原会话，结果不自动回传：" + bindErr.Error()
+	}
+	id, err := newApprovalID()
+	if err != nil {
+		return agentApproval{}, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	item := &agentApproval{ID: id, Run: caller.Run, Terminal: caller.Terminal, Origin: origin, Creator: caller.Creator, FeedbackError: feedbackError, Workspace: caller.Workspace, Method: p.Method, Path: p.Path, Pattern: route.Pattern, Capability: route.Capability, Summary: a.server.approvalSummary(p, route), Status: approvalPending, Body: append(json.RawMessage(nil), p.Body...), IfMatch: p.IfMatch, CreatedAt: a.now().UTC()}
+	a.items = append(a.items, item)
+	if err := a.saveLocked(); err != nil {
+		a.items = a.items[:len(a.items)-1]
+		return agentApproval{}, err
+	}
+	a.publishLocked(*item)
+	return *item, nil
+}
+
+func (s *Server) approvalSummary(p argocli.Request, route argocli.Route) string {
+	switch route.Pattern {
+	case "POST /api/terminals":
+		var body terminalRequest
+		_ = json.Unmarshal(p.Body, &body)
+		if body.SplitDirection != "" {
+			return "拆分并新建终端：" + model.OneLine(body.SourceTerminal) + " → " + model.OneLine(body.SplitDirection)
+		}
+		return "打开可见终端标签：" + model.Clip(model.OneLine(firstText(body.Title, body.CWD)), 160)
+	case "POST /api/skills/install":
+		var body struct {
+			Review  string
+			Reviews []string
+		}
+		_ = json.Unmarshal(p.Body, &body)
+		if len(body.Reviews) != 0 {
+			roots := []string{}
+			if store, err := skillStore(); err == nil {
+				for _, id := range body.Reviews {
+					if review, err := store.ReadReview(id); err == nil {
+						roots = append(roots, review.Target.Root)
+					}
+				}
+			}
+			return fmt.Sprintf("批量安装技能「argo-cli」到 %d 个 CLI 技能目录：%s", len(body.Reviews), model.Clip(strings.Join(roots, "、"), 500))
+		}
+		if store, err := skillStore(); err == nil {
+			if review, err := store.ReadReview(body.Review); err == nil {
+				action := "安装"
+				if review.Action == "rollback" {
+					action = "回滚"
+				}
+				return fmt.Sprintf("%s技能「%s」到 %s", action, review.Package.Name, review.Target.Root)
+			}
+		}
+		return "安装或回滚技能（预览 " + body.Review + "）"
+	case "POST /api/skills/uninstall":
+		var req skillUninstallRequest
+		_ = json.Unmarshal(p.Body, &req)
+		target, _, _, err := s.skillTarget(req.Target)
+		if err == nil {
+			return fmt.Sprintf("卸载技能「%s」：删除 %s、该技能的版本备份和未应用预览", req.Name, filepath.Join(target.Root, req.Name))
+		}
+		return "卸载技能「" + req.Name + "」及其版本备份和未应用预览"
+	case "POST /api/skills/rollback":
+		return "准备技能回滚预览：" + p.Path
+	case "PUT /api/worktree-setup":
+		var body struct {
+			Repo            string   `json:"repo"`
+			SharedConfirmed []string `json:"sharedConfirmed"`
+		}
+		_ = json.Unmarshal(p.Body, &body)
+		if len(body.SharedConfirmed) != 0 {
+			return "确认工作树 " + body.Repo + " 的共享路径：" + model.Clip(strings.Join(body.SharedConfirmed, "、"), 500)
+		}
+		return "修改工作树初始化路径复制/共享配置：" + body.Repo
+	case "POST /api/doctor/cli-env/fix":
+		var body struct {
+			File string `json:"file"`
+		}
+		_ = json.Unmarshal(p.Body, &body)
+		// The check fixes the user's Claude settings.json or Codex config.toml.
+		key, backup := "env.PATH", "settings.json.bak"
+		if filepath.Base(body.File) == "config.toml" {
+			key, backup = "shell_environment_policy.set.PATH", "config.toml.bak"
+		}
+		return "修改 " + body.File + " 的 " + key + "：把其中的 $PATH 等写法换成登录 shell 的实际值（只改这一个键，先备份为 " + backup + "）"
+
+	case "POST /api/runtime/herdr-core/update":
+		var body struct {
+			Version string `json:"version"`
+			Force   bool   `json:"force"`
+		}
+		_ = json.Unmarshal(p.Body, &body)
+		target := strings.TrimSpace(body.Version)
+		if target == "" {
+			target = "最新版本"
+		}
+		if body.Force {
+			return "强制更新并热重启终端运行时 herdr-core 至 " + model.Clip(model.OneLine(target), 64)
+		}
+		return "更新并热重启终端运行时 herdr-core 至 " + model.Clip(model.OneLine(target), 64)
+	case "POST /api/agents/ping":
+		var body struct {
+			CLI string `json:"cli"`
+		}
+		_ = json.Unmarshal(p.Body, &body)
+		return "测试 CLI「" + model.Clip(model.OneLine(body.CLI), 80) + "」能否联通：向它的模型发一条 pong 请求，会消耗一次额度"
+	case "DELETE /api/sessions/{id}":
+		return "删除本地会话 " + strings.TrimPrefix(p.Path, "/api/sessions/") + "（确认后移入 Argo 回收站，保留 7 天）"
+	case "POST /api/sessions/cleanup-plans/{plan}/execute":
+		var body struct {
+			Items []json.RawMessage `json:"items"`
+		}
+		_ = json.Unmarshal(p.Body, &body)
+		return fmt.Sprintf("批量清理 %d 个历史会话（确认后移入 Argo 回收站，保留 7 天）", len(body.Items))
+	default:
+		return p.Method + " " + p.Path
+	}
+}
+
+func (a *agentApprovals) findLocked(id string) (*agentApproval, int) {
+	for i, item := range a.items {
+		if item.ID == id {
+			return item, i
+		}
+	}
+	return nil, -1
+}
+
+func (a *agentApprovals) get(id string) (agentApproval, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	item, _ := a.findLocked(id)
+	if item == nil {
+		return agentApproval{}, os.ErrNotExist
+	}
+	return *item, nil
+}
+
+func (a *agentApprovals) pending() []agentApprovalView {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := []agentApprovalView{}
+	for _, item := range a.items {
+		if item.Status == approvalPending {
+			out = append(out, approvalView(*item))
+		}
+	}
+	return out
+}
+
+// inWindow returns every approval (pending and decided) created inside the
+// half-open window [from, to). The approval store is an on-disk audit trail,
+// so this is an on-demand read of existing records, not new collection. It
+// powers the cross-Agent activity timeline (feat/activity-timeline).
+func (a *agentApprovals) inWindow(from, to time.Time) []agentApprovalView {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := []agentApprovalView{}
+	for _, item := range a.items {
+		if !from.IsZero() && item.CreatedAt.Before(from) {
+			continue
+		}
+		if !to.IsZero() && !item.CreatedAt.Before(to) {
+			continue
+		}
+		out = append(out, approvalView(*item))
+	}
+	return out
+}
+
+func (a *agentApprovals) decide(id string, approve bool) (agentApproval, error) {
+	a.mu.Lock()
+	item, _ := a.findLocked(id)
+	if item == nil {
+		a.mu.Unlock()
+		return agentApproval{}, os.ErrNotExist
+	}
+	if item.Status != approvalPending {
+		status := item.Status
+		a.mu.Unlock()
+		return agentApproval{}, invalid("审批 %s 已是 %s 状态", id, status)
+	}
+	before := *item
+	item.DecidedAt = a.now().UTC()
+	if approve {
+		item.Status = approvalApproved
+	} else {
+		item.Status = approvalRejected
+		item.FinishedAt = item.DecidedAt
+		item.Error = "用户已拒绝"
+	}
+	if err := a.saveLocked(); err != nil {
+		*item = before
+		a.mu.Unlock()
+		return agentApproval{}, err
+	}
+	out := *item
+	a.publishLocked(out)
+	a.mu.Unlock()
+	a.server.approvalFeedback(out)
+	return out, nil
+}
+
+func (a *agentApprovals) finish(item agentApproval, response argocli.Response, executeErr error) (agentApproval, error) {
+	a.mu.Lock()
+	stored, _ := a.findLocked(item.ID)
+	if stored == nil {
+		a.mu.Unlock()
+		return agentApproval{}, os.ErrNotExist
+	}
+	before := *stored
+	stored.FinishedAt = a.now().UTC()
+	stored.HTTPStatus = response.Status
+	stored.Result = append(json.RawMessage(nil), response.Body...)
+	stored.Status = approvalExecuted
+	if executeErr != nil || response.Status < 200 || response.Status >= 300 {
+		stored.Status = approvalFailed
+	}
+	if executeErr != nil {
+		stored.Error = executeErr.Error()
+	} else if stored.Status == approvalFailed {
+		stored.Error = "操作执行失败（HTTP " + fmt.Sprint(response.Status) + "）"
+	}
+	if err := a.saveLocked(); err != nil {
+		*stored = before
+		a.mu.Unlock()
+		return agentApproval{}, fmt.Errorf("操作已执行，保存审批结果失败：%w", err)
+	}
+	out := *stored
+	a.publishLocked(out)
+	a.mu.Unlock()
+	a.server.approvalFeedback(out)
+	return out, nil
+}
+
+// stopFeedback keeps the disposition in the same audit as the decision. Queued
+// feedback calls it too: the binding can change long after the user decided.
+func (a *agentApprovals) stopFeedback(id string, reason error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, it := range a.items {
+		if it.ID != id || it.FeedbackError != "" {
+			continue
+		}
+		it.FeedbackError = "结果不自动回传：" + reason.Error()
+		if err := a.saveLocked(); err != nil {
+			log.Printf("approval %s: save feedback disposition: %v", id, err)
+		}
+		a.publishLocked(*it)
+		return
+	}
+}
+
+// approvalFeedback uses only the server-generated summary and a fixed status.
+// Body, Result and raw errors never become instructions to the requesting Agent.
+func (s *Server) approvalFeedback(item agentApproval) {
+	word := map[string]string{approvalApproved: "已批准", approvalRejected: "已拒绝", approvalExecuted: "已执行", approvalFailed: "执行失败"}[item.Status]
+	if word == "" {
+		return
+	}
+	if !item.Origin.Valid() || item.FeedbackError != "" {
+		if item.FeedbackError == "" {
+			s.approvals.stopFeedback(item.ID, errWakeOrigin)
+		}
+		log.Printf("approval %s feedback discarded: originating session unavailable (%s); approval audit retained", item.ID, item.FeedbackError)
+		return
+	}
+	summary := model.Clip(strings.Join(strings.Fields(redact.Text(item.Summary)), " "), 200)
+	text := "审批 " + item.ID + " " + word + "：" + summary
+	if _, err := s.deliverOrigin(item.Run, item.Terminal, item.Origin, text, "approval", time.Time{}, &QueueOrigin{Kind: "approval", Ref: item.ID}); err != nil {
+		s.approvals.stopFeedback(item.ID, err)
+	}
+}
+
+func (s *Server) listAgentApprovals(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"items": s.approvals.pending()})
+}
+
+func (s *Server) readAgentApproval(w http.ResponseWriter, r *http.Request) {
+	item, err := s.approvals.get(r.PathValue("id"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	caller := cliCallerFrom(r.Context())
+	if caller.Agent || caller.Run != "" || caller.Terminal != "" {
+		if !caller.Agent || (item.Run != "" && caller.Run != item.Run) || (item.Run == "" && (caller.Run != "" || caller.Terminal == "" || caller.Terminal != item.Terminal)) {
+			writeError(w, http.StatusForbidden, errors.New("只能查询自己提交的审批"))
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, approvalView(item))
+}
+
+func (s *Server) rejectAgentApproval(w http.ResponseWriter, r *http.Request) {
+	if !auth.BrowserSession(r) {
+		writeError(w, http.StatusForbidden, errors.New("只有网页里的用户可以拒绝 Agent 请求"))
+		return
+	}
+	item, err := s.approvals.decide(r.PathValue("id"), false)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, approvalView(item))
+}
+
+func (s *Server) approveAgentApproval(w http.ResponseWriter, r *http.Request) {
+	if !auth.BrowserSession(r) {
+		writeError(w, http.StatusForbidden, errors.New("只有网页里的用户可以批准 Agent 请求"))
+		return
+	}
+	item, err := s.approvals.decide(r.PathValue("id"), true)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	response, executeErr := s.executeApproval(r.Context(), item)
+	item, finishErr := s.approvals.finish(item, response, executeErr)
+	if finishErr != nil {
+		fail(w, finishErr)
+		return
+	}
+	// The approved operation's non-2xx result is data for both the page and the
+	// polling Agent; the approval transition itself succeeded and is audited.
+	writeJSON(w, http.StatusOK, approvalView(item))
+}
+
+func (s *Server) executeApproval(ctx context.Context, item agentApproval) (argocli.Response, error) {
+	request := argocli.Request{Method: item.Method, Path: item.Path, Body: item.Body, IfMatch: item.IfMatch}
+	r, handler, route, err := s.prepareCLIRequest(ctx, s.apiMux, request)
+	if err != nil {
+		return argocli.Response{}, err
+	}
+	if route.Pattern != item.Pattern || route.Capability != item.Capability {
+		return argocli.Response{}, errors.New("审批对应的路由能力已变化，拒绝执行")
+	}
+	caller := cliCaller{Run: item.Run, Terminal: item.Terminal, Workspace: item.Workspace, Agent: true, Creator: item.Creator}
+	return s.dispatchCLIRequest(r, request, handler, route, caller)
+}
+
+type approvalSubscription struct {
+	owner *agentApprovals
+	sink  events.Sink
+}
+
+func (s *approvalSubscription) Close() {
+	s.owner.mu.Lock()
+	delete(s.owner.subs, s)
+	s.owner.mu.Unlock()
+}
+func (s *approvalSubscription) Inbound(json.RawMessage) {}
+
+type approvalFeed struct{ owner *agentApprovals }
+
+func (f approvalFeed) Open(req events.Request, sink events.Sink) (events.Subscription, error) {
+	sub := &approvalSubscription{owner: f.owner, sink: sink}
+	f.owner.mu.Lock()
+	f.owner.subs[sub] = true
+	for _, item := range f.owner.items {
+		if item.Status == approvalPending {
+			b, _ := json.Marshal(approvalView(*item))
+			sink.Send(b)
+		}
+	}
+	f.owner.mu.Unlock()
+	return sub, nil
+}
+
+func (a *agentApprovals) publishLocked(item agentApproval) {
+	b, _ := json.Marshal(approvalView(item))
+	for sub := range a.subs {
+		sub.sink.Send(b)
+	}
+}

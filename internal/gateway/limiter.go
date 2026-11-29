@@ -1,0 +1,277 @@
+package gateway
+
+import (
+	"net"
+	"sync"
+	"time"
+)
+
+// Failure limits per source IP (docs/api.md v1.14): more than 20 failures
+// within a minute bans the address for 10 minutes. Failed TLS handshakes are
+// counted apart, only for addresses no paired device uses (a Mac's own flaky
+// network fails handshakes), against a higher limit: a stranger holding
+// silent connections fails 16 handshakes every headerTimeout (96 a minute).
+const (
+	FailWindow   = time.Minute
+	FailLimit    = 20
+	TLSFailLimit = 60
+	BanTime      = 10 * time.Minute
+)
+
+// ipKey is what failures are counted under: an IPv4 address as is, an IPv6
+// address by its /64 (one subscriber owns a whole /64 and can rotate within
+// it for free).
+func ipKey(ip string) string {
+	a := net.ParseIP(ip)
+	if a == nil {
+		return ip
+	}
+	if v4 := a.To4(); v4 != nil {
+		return v4.String()
+	}
+	return a.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
+type ipState struct {
+	fails  []time.Time
+	tls    []time.Time // failed TLS handshakes of a stranger
+	banned time.Time   // banned until
+}
+
+// limiter counts failed attempts (bad header, bad credentials, wrong
+// pairing secret) per source IP.
+type limiter struct {
+	mu  sync.Mutex
+	ips map[string]*ipState
+}
+
+func newLimiter() *limiter { return &limiter{ips: map[string]*ipState{}} }
+
+// banned reports whether ip is banned at now.
+func (l *limiter) banned(ip string, now time.Time) bool {
+	ip = ipKey(ip)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.ips[ip]
+	return s != nil && now.Before(s.banned)
+}
+
+// fail records one failure and reports whether it banned ip.
+func (l *limiter) fail(ip string, now time.Time) bool {
+	return l.count(ip, now, func(s *ipState) *[]time.Time { return &s.fails }, FailLimit)
+}
+
+// failTLS records a stranger's failed TLS handshake and reports whether it
+// banned ip.
+func (l *limiter) failTLS(ip string, now time.Time) bool {
+	return l.count(ip, now, func(s *ipState) *[]time.Time { return &s.tls }, TLSFailLimit)
+}
+
+func (l *limiter) count(ip string, now time.Time, list func(*ipState) *[]time.Time, limit int) bool {
+	ip = ipKey(ip)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.ips[ip]
+	if s == nil {
+		s = &ipState{}
+		l.ips[ip] = s
+	}
+	times := list(s)
+	cut := now.Add(-FailWindow)
+	kept := (*times)[:0]
+	for _, t := range *times {
+		if t.After(cut) {
+			kept = append(kept, t)
+		}
+	}
+	*times = append(kept, now)
+	if len(*times) > limit {
+		s.banned = now.Add(BanTime)
+		s.fails, s.tls = nil, nil
+		return true
+	}
+	return false
+}
+
+// bannedUntil is the end of ip's ban, zero when it is not banned at now.
+func (l *limiter) bannedUntil(ip string, now time.Time) time.Time {
+	ip = ipKey(ip)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if s := l.ips[ip]; s != nil && now.Before(s.banned) {
+		return s.banned
+	}
+	return time.Time{}
+}
+
+// unban lifts ip's ban and forgets its failures; it reports whether ip was
+// banned at now.
+func (l *limiter) unban(ip string, now time.Time) bool {
+	ip = ipKey(ip)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.ips[ip]
+	if s == nil || !now.Before(s.banned) {
+		return false
+	}
+	delete(l.ips, ip)
+	return true
+}
+
+// prune drops addresses with no recent failure and no ban.
+func (l *limiter) prune(now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cut := now.Add(-FailWindow)
+	for ip, s := range l.ips {
+		recent := len(s.fails) > 0 && s.fails[len(s.fails)-1].After(cut) ||
+			len(s.tls) > 0 && s.tls[len(s.tls)-1].After(cut)
+		if !recent && !now.Before(s.banned) {
+			delete(l.ips, ip)
+		}
+	}
+}
+
+// Connections that have not authenticated yet (TLS handshake and header) are
+// bounded: nothing about them is trusted, and each costs a goroutine and two
+// file descriptors for up to headerTimeout. No address may hold more than
+// MaxHandshakesPerIP. Addresses no paired device has authenticated from share
+// MaxHandshakes-ReservedHandshakes, so a crowd of strangers cannot take the
+// slots a paired Mac needs to reconnect.
+const (
+	MaxHandshakes      = 256
+	MaxHandshakesPerIP = 16
+	ReservedHandshakes = 64
+)
+
+type handshakeGate struct {
+	mu        sync.Mutex
+	total     int
+	strangers int // slots held by addresses that are not known device addresses
+	perIP     map[string]int
+}
+
+func newHandshakeGate() *handshakeGate {
+	return &handshakeGate{perIP: map[string]int{}}
+}
+
+// acquire reserves a slot for ip; known says a paired device has
+// authenticated from ip. ok is false when a limit is reached. release is
+// idempotent.
+func (g *handshakeGate) acquire(ip string, known bool) (release func(), ok bool) {
+	key := ipKey(ip)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.total >= MaxHandshakes || g.perIP[key] >= MaxHandshakesPerIP {
+		return nil, false
+	}
+	if !known && g.strangers >= MaxHandshakes-ReservedHandshakes {
+		return nil, false
+	}
+	g.total++
+	if !known {
+		g.strangers++
+	}
+	g.perIP[key]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			g.total--
+			if !known {
+				g.strangers--
+			}
+			if g.perIP[key]--; g.perIP[key] <= 0 {
+				delete(g.perIP, key)
+			}
+		})
+	}, true
+}
+
+// KnownAddrTTL is how long an address stays known after a device last used
+// it: a public exit used once does not give everyone behind it the reserved
+// slots for good.
+const KnownAddrTTL = 30 * 24 * time.Hour
+
+// knownAddrs are the addresses (ipKey) paired devices have authenticated
+// from in the last KnownAddrTTL, by device: each device's recent addresses in
+// devices.json (loaded at Start, MaxDeviceAddrs per device) and every address
+// a device authenticates or pairs from while the gateway runs (also written
+// to devices.json). A known address is never closed at accept for a ban, so a
+// Mac behind a shared exit address keeps working while a noisy neighbour is
+// banned, and it may use the reserved pre-auth slots. It still has to
+// authenticate. Revoking a device drops the addresses only it used.
+type knownAddrs struct {
+	mu sync.Mutex
+	m  map[string]map[string]time.Time // ipKey → device id → last use
+}
+
+// add records that device used ip at last (a later time wins).
+func (k *knownAddrs) add(ip, device string, last time.Time) {
+	if ip == "" {
+		return
+	}
+	key := ipKey(ip)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.m == nil {
+		k.m = map[string]map[string]time.Time{}
+	}
+	if k.m[key] == nil {
+		k.m[key] = map[string]time.Time{}
+	}
+	if last.After(k.m[key][device]) {
+		k.m[key][device] = last
+	}
+}
+
+func fresh(last, now time.Time) bool { return now.Sub(last) < KnownAddrTTL }
+
+func (k *knownAddrs) has(ip string, now time.Time) bool {
+	key := ipKey(ip)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for _, last := range k.m[key] {
+		if fresh(last, now) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasDevice reports whether device is known at ip at now.
+func (k *knownAddrs) hasDevice(ip, device string, now time.Time) bool {
+	key := ipKey(ip)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	last, ok := k.m[key][device]
+	return ok && fresh(last, now)
+}
+
+func (k *knownAddrs) removeDevice(device string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for key, devs := range k.m {
+		delete(devs, device)
+		if len(devs) == 0 {
+			delete(k.m, key)
+		}
+	}
+}
+
+// prune drops the uses older than KnownAddrTTL.
+func (k *knownAddrs) prune(now time.Time) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for key, devs := range k.m {
+		for dev, last := range devs {
+			if !fresh(last, now) {
+				delete(devs, dev)
+			}
+		}
+		if len(devs) == 0 {
+			delete(k.m, key)
+		}
+	}
+}

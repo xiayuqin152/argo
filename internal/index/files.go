@@ -1,0 +1,352 @@
+package index
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"strings"
+
+	"loom/internal/configfile"
+	"loom/internal/gitx"
+)
+
+// listing is the set of candidate files of a root, as root-relative paths
+// with forward slashes.
+type listing struct {
+	paths     []string
+	blobs     map[string]string // stage-0 regular files, from git ls-files -s
+	truncated bool              // more than maxFiles candidates existed
+}
+
+func isGitRoot(root string) bool {
+	_, err := os.Lstat(filepath.Join(root, ".git"))
+	return err == nil
+}
+
+// listFiles lists the indexable files under root: "git ls-files" (tracked
+// plus untracked-but-not-ignored) when root holds a .git entry, otherwise a
+// directory walk that skips hidden directories, node_modules and nested git
+// checkouts (those are roots of their own). Only files with a known
+// language are returned. pathspec restricts git listings (nil: all).
+func listFiles(ctx context.Context, root string, maxFiles int, pathspec []string) (listing, error) {
+	if isGitRoot(root) {
+		return gitListFiles(ctx, root, maxFiles, pathspec)
+	}
+	if len(pathspec) == 0 {
+		return walkFiles(ctx, root, "", maxFiles)
+	}
+	var out listing
+	for _, p := range pathspec {
+		l, err := walkFiles(ctx, root, p, maxFiles-len(out.paths))
+		if err != nil {
+			return out, err
+		}
+		out.paths = append(out.paths, l.paths...)
+		out.truncated = out.truncated || l.truncated
+	}
+	return out, nil
+}
+
+func gitListFiles(ctx context.Context, root string, maxFiles int, pathspec []string) (listing, error) {
+	// -t tags each record (H cached, S skip-worktree, ? untracked): files
+	// outside a partial checkout's directory set are in the index but not on
+	// disk, so they are not candidates.
+	args := []string{"-c", "core.quotepath=off", "ls-files", "-s", "-t", "-z", "--cached", "--others", "--exclude-standard"}
+	if len(pathspec) > 0 {
+		args = append(args, "--")
+		for _, p := range pathspec {
+			// Literal pathspecs: file names with glob characters must not expand.
+			args = append(args, ":(literal)"+p)
+		}
+	}
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = root
+	// GIT_OPTIONAL_LOCKS=0 keeps git from refreshing (and locking) the index
+	// of the user's checkout while they work in it.
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return listing{}, err
+	}
+	if err := cmd.Start(); err != nil {
+		return listing{}, fmt.Errorf("git ls-files: %w", err)
+	}
+	out := listing{blobs: map[string]string{}}
+	seen := map[string]bool{}
+	r := bufio.NewReaderSize(stdout, 1<<16)
+	for {
+		p, err := r.ReadString(0)
+		if len(p) > 0 && p[len(p)-1] == 0 {
+			p = p[:len(p)-1]
+		}
+		if len(p) > 2 && p[1] == ' ' {
+			if p[0] == 'S' {
+				if err != nil {
+					break
+				}
+				continue // skip-worktree: the file is not on disk
+			}
+			p = p[2:]
+		}
+		p, blob := stagedPath(p)
+		if p != "" && !seen[p] && LangOf(p) != "" && !skipComponent(p) {
+			seen[p] = true // --cached lists unmerged files once per stage
+			if len(out.paths) >= maxFiles {
+				out.truncated = true
+				break
+			}
+			out.paths = append(out.paths, p)
+			if blob != "" {
+				out.blobs[p] = blob
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	if out.truncated {
+		_, _ = io.Copy(io.Discard, r)
+	}
+	if err := cmd.Wait(); err != nil {
+		if ctx.Err() != nil {
+			return listing{}, ctx.Err()
+		}
+		return listing{}, fmt.Errorf("git ls-files in %s: %v: %s", root, err, strings.TrimSpace(stderr.String()))
+	}
+	return out, nil
+}
+
+// skipComponent reports whether a relative path runs through node_modules.
+func skipComponent(p string) bool {
+	return p == "node_modules" || strings.HasPrefix(p, "node_modules/") || strings.Contains(p, "/node_modules/")
+}
+
+func walkFiles(ctx context.Context, root, sub string, maxFiles int) (listing, error) {
+	var out listing
+	// WalkDir does not descend into a symlinked start (a root under macOS
+	// /tmp, or added through a link): walk the directory it names.
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
+	start := root
+	if sub != "" {
+		start = filepath.Join(root, filepath.FromSlash(sub))
+	}
+	errStop := errors.New("stop")
+	err := filepath.WalkDir(start, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if p == start && errors.Is(err, fs.ErrNotExist) {
+				return fs.SkipAll
+			}
+			return nil // unreadable entries are skipped, not fatal
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if p == root {
+				return nil
+			}
+			if strings.HasPrefix(name, ".") || name == "node_modules" {
+				return fs.SkipDir
+			}
+			if _, err := os.Lstat(filepath.Join(p, ".git")); err == nil {
+				return fs.SkipDir // nested checkout: indexed as its own root
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() || strings.HasPrefix(name, ".") || LangOf(name) == "" {
+			return nil
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return nil
+		}
+		if len(out.paths) >= maxFiles {
+			out.truncated = true
+			return errStop
+		}
+		out.paths = append(out.paths, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil && err != errStop {
+		return listing{}, err
+	}
+	return out, nil
+}
+
+const binarySniff = 8 << 10
+
+// readSource reads a candidate file. ok is false for files that are not
+// regular, larger than maxSize, or binary (a NUL byte in the first 8 KiB).
+func readSource(path string, maxSize int64) (content []byte, info os.FileInfo, ok bool, err error) {
+	info, err = os.Lstat(path)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxSize {
+		return nil, info, false, nil
+	}
+	content, err = os.ReadFile(path)
+	if err != nil {
+		return nil, info, false, err
+	}
+	if int64(len(content)) > maxSize {
+		return nil, info, false, nil
+	}
+	sniff := content
+	if len(sniff) > binarySniff {
+		sniff = sniff[:binarySniff]
+	}
+	if bytes.IndexByte(sniff, 0) >= 0 {
+		return nil, info, false, nil
+	}
+	return content, info, true, nil
+}
+
+// gitHeadFingerprint identifies the checked-out commit of a git root
+// without running git: the HEAD file plus the ref it points to (loose ref
+// in the worktree's or the common git dir, else packed-refs metadata). It
+// returns "" for non-git roots. Linked worktrees (".git" file with
+// "gitdir:") are supported.
+func gitHeadFingerprint(root string) string {
+	gitDir := filepath.Join(root, ".git")
+	info, err := os.Lstat(gitDir)
+	if err != nil {
+		return ""
+	}
+	if !info.IsDir() {
+		b, err := os.ReadFile(gitDir)
+		if err != nil {
+			return ""
+		}
+		line := strings.TrimSpace(string(b))
+		if !strings.HasPrefix(line, "gitdir:") {
+			return ""
+		}
+		gitDir = strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+		if !filepath.IsAbs(gitDir) {
+			gitDir = filepath.Join(root, gitDir)
+		}
+	}
+	head, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	h := strings.TrimSpace(string(head))
+	ref, ok := strings.CutPrefix(h, "ref:")
+	if !ok {
+		return h // detached HEAD: the commit itself
+	}
+	ref = strings.TrimSpace(ref)
+	dirs := []string{gitDir}
+	if c, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		common := strings.TrimSpace(string(c))
+		if !filepath.IsAbs(common) {
+			common = filepath.Join(gitDir, common)
+		}
+		dirs = append(dirs, common)
+	}
+	for _, d := range dirs {
+		if v, err := os.ReadFile(filepath.Join(d, filepath.FromSlash(ref))); err == nil {
+			return h + "@" + strings.TrimSpace(string(v))
+		}
+	}
+	for _, d := range dirs {
+		if st, err := os.Stat(filepath.Join(d, "packed-refs")); err == nil {
+			return fmt.Sprintf("%s@packed:%d:%d", h, st.ModTime().UnixNano(), st.Size())
+		}
+	}
+	return h
+}
+
+// listGenerated lists the indexable files of the git-ignored directories
+// include names (WF-12): an entry with a "/" is a root-relative directory,
+// one without matches an ignored directory of that name at any depth. Only
+// directories git itself reports as ignored are walked (the rest is in the
+// ordinary listing already), with walkFiles' skip rules, at most limit files.
+func listGenerated(ctx context.Context, root string, include []string, limit int) (listing, error) {
+	var out listing
+	if limit <= 0 {
+		return out, nil
+	}
+	for _, dir := range gitx.IgnoredDirs(ctx, root) {
+		rel, err := filepath.Rel(root, dir)
+		if err != nil {
+			continue
+		}
+		rel = filepath.ToSlash(rel)
+		if !includes(include, rel) {
+			continue
+		}
+		l, err := walkFiles(ctx, root, rel, limit-len(out.paths))
+		if err != nil {
+			return out, err
+		}
+		out.paths = append(out.paths, l.paths...)
+		if l.truncated {
+			out.truncated = true
+			break
+		}
+	}
+	return out, nil
+}
+
+func includes(include []string, rel string) bool {
+	for _, in := range include {
+		if strings.Contains(in, "/") {
+			if rel == in {
+				return true
+			}
+		} else if path.Base(rel) == in {
+			return true
+		}
+	}
+	return false
+}
+
+// checkInclude refuses entries that are not plain relative directories.
+func checkInclude(include []string) error {
+	for _, in := range include {
+		c := path.Clean(in)
+		if in == "" || c != in || c == "." || path.IsAbs(c) || c == ".." || strings.HasPrefix(c, "../") || strings.ContainsAny(c, "*?[\\") {
+			return fmt.Errorf("index.include 里的 %q 不是相对目录（例如 kitex_gen 或 api/gen-cpp，不支持通配符）", in)
+		}
+	}
+	return nil
+}
+
+// LoadInclude reads index.include from config.json: a list of git-ignored
+// directories to index anyway (WF-12). Missing means none.
+func LoadInclude() ([]string, error) {
+	cfg, _, err := configfile.Read()
+	if err != nil {
+		return nil, err
+	}
+	raw, ok := cfg["index"]
+	if !ok || string(raw) == "null" {
+		return nil, nil
+	}
+	var v struct {
+		Include []string `json:"include"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, fmt.Errorf("config.json 里的 \"index\" 格式不对：%v", err)
+	}
+	if err := checkInclude(v.Include); err != nil {
+		return nil, err
+	}
+	return v.Include, nil
+}

@@ -1,0 +1,848 @@
+package supervise
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"loom/internal/logrotate"
+)
+
+// TestHelperServe is the fake serve: the supervisor runs this test binary.
+// FAKE_PLAN lists what each start does (by start number, the last entry
+// repeats): ok (answer health until SIGTERM), panic (answer health, then
+// panic), late (answer health, panic after 1.5 s), upgrade (answer
+// health, then hand over FAKE_UPGRADE_EXE), killed / term (answer health,
+// then SIGKILL / SIGTERM itself), silent (never answer), fail (exit 1 at
+// once). Each start appends the path it was run as to FAKE_DIR/exes. A
+// panic with FAKE_WRITE set first writes state there as a new loomd would.
+func TestHelperServe(t *testing.T) {
+	plan := os.Getenv("FAKE_PLAN")
+	if plan == "" {
+		t.Skip("helper process")
+	}
+	dir := os.Getenv("FAKE_DIR")
+	starts := filepath.Join(dir, "starts")
+	f, _ := os.OpenFile(starts, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+	fmt.Fprintf(f, "%d\n", os.Getpid())
+	f.Close()
+	f, _ = os.OpenFile(filepath.Join(dir, "exes"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+	fmt.Fprintln(f, os.Args[0])
+	f.Close()
+	b, _ := os.ReadFile(starts)
+	n := strings.Count(string(b), "\n")
+	steps := strings.Split(plan, ",")
+	step := steps[min(n, len(steps))-1]
+	fmt.Printf("fake serve %d start %d: %s\n", os.Getpid(), n, step)
+	if os.Getenv(EnvSupervised) == "" {
+		fmt.Println("not supervised")
+		os.Exit(9)
+	}
+	switch step {
+	case "fail":
+		fmt.Println("fake serve: cannot start")
+		os.Exit(1)
+	case "silent":
+		select {}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:"+os.Getenv("FAKE_PORT"))
+	if err != nil {
+		fmt.Println("listen:", err)
+		os.Exit(1)
+	}
+	// panic and upgrade happen only after a health check was answered.
+	hit := make(chan struct{})
+	var once sync.Once
+	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, os.Getpid())
+		once.Do(func() { close(hit) })
+	}))
+	switch step {
+	case "panic", "late", "upgrade", "killed", "term":
+		<-hit
+	}
+	switch step {
+	case "panic":
+		if w := os.Getenv("FAKE_WRITE"); w != "" {
+			os.MkdirAll(filepath.Join(w, "new"), 0700)
+			os.WriteFile(filepath.Join(w, "new", "pin*?[1].json"), []byte(`{"pinned":true}`), 0600)
+			os.WriteFile(filepath.Join(w, "locked.json"), []byte("x"), 0)
+			os.WriteFile(filepath.Join(w, "new", "helper"), []byte("#!/bin/sh\n"), 0700) // unpacked, not state
+		}
+		time.Sleep(300 * time.Millisecond)
+		panic("fake serve boom")
+	case "killed", "term":
+		time.Sleep(300 * time.Millisecond)
+		sig := syscall.SIGKILL
+		if step == "term" {
+			sig = syscall.SIGTERM
+		}
+		syscall.Kill(os.Getpid(), sig)
+		select {}
+	case "late":
+		time.Sleep(1500 * time.Millisecond)
+		panic("fake serve late boom")
+	case "upgrade":
+		time.Sleep(300 * time.Millisecond)
+		ln.Close()
+		if err := WriteUpgrade(os.Getenv("FAKE_STATE"), Upgrade{Exe: os.Getenv("FAKE_UPGRADE_EXE"), Confirm: os.Getenv("FAKE_UPGRADE_CONFIRM")}); err != nil {
+			fmt.Println(err)
+			os.Exit(1)
+		}
+		os.Exit(ExitUpgrade)
+	}
+	select {} // ok: until SIGTERM
+}
+
+type fixture struct {
+	t      *testing.T
+	dir    string
+	state  string
+	port   int
+	log    *logrotate.Writer
+	o      Options
+	cancel context.CancelFunc
+	done   chan error
+
+	mu       sync.Mutex
+	notified []Event
+	reports  []Status
+}
+
+const (
+	testPortLow  = 2000
+	testPortHigh = 9900
+	testPortStep = 200
+)
+
+var (
+	testPortDir  = filepath.Join(os.TempDir(), "loom-test-ports-"+strconv.Itoa(os.Getuid()))
+	testPortOnce sync.Once
+	testPortLo   int
+	testPortNext atomic.Int32
+	testPortErr  string
+	testPortFile *os.File // holds this process's chunk flock for its lifetime
+)
+
+// reserveTestPorts takes one disjoint port chunk for this process, using the
+// same files as cmd/loomd's helper so the packages never share a chunk.
+func reserveTestPorts() {
+	if err := os.MkdirAll(testPortDir, 0700); err != nil {
+		testPortErr = err.Error()
+		return
+	}
+	for lo := testPortLow; lo+testPortStep <= testPortHigh; lo += testPortStep {
+		file, err := os.OpenFile(filepath.Join(testPortDir, "chunk-"+strconv.Itoa(lo)), os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			testPortErr = err.Error()
+			return
+		}
+		if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			file.Close()
+			continue
+		}
+		testPortFile = file
+		testPortLo = lo
+		return
+	}
+	testPortErr = "没有可用的测试端口段"
+}
+
+// freePort is a port from this process's reserved chunk, not a kernel :0 port.
+// A :0 port is in the ephemeral range, so another test process can be handed
+// the same port between this call and the fake serve's later bind; the chunk
+// is below that range, where :0 never allocates.
+func freePort(t *testing.T) int {
+	t.Helper()
+	testPortOnce.Do(reserveTestPorts)
+	if testPortErr != "" {
+		t.Fatal(testPortErr)
+	}
+	for i := 0; i < testPortStep; i++ {
+		port := testPortLo + int(testPortNext.Add(1))%testPortStep
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			continue
+		}
+		ln.Close()
+		return port
+	}
+	t.Fatalf("没有可用的测试端口（%d-%d）", testPortLo, testPortLo+testPortStep)
+	return 0
+}
+
+// The fake serve binds its port only after the supervisor has started it, so
+// the port must never come from the kernel's ephemeral allocator.
+func TestFreePortIsOutsideTheEphemeralRange(t *testing.T) {
+	b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
+	if err != nil {
+		t.Skipf("no kernel port range: %v", err)
+	}
+	fields := strings.Fields(string(b))
+	if len(fields) != 2 {
+		t.Skipf("unexpected port range %q", b)
+	}
+	lo, err1 := strconv.Atoi(fields[0])
+	hi, err2 := strconv.Atoi(fields[1])
+	if err1 != nil || err2 != nil {
+		t.Skipf("unexpected port range %q", b)
+	}
+	port := freePort(t)
+	if port >= lo && port <= hi {
+		t.Fatalf("fixture port %d is in the kernel ephemeral range %d-%d; another listener can take it before the fake serve binds", port, lo, hi)
+	}
+}
+
+func newFixture(t *testing.T, plan string, extra ...string) *fixture {
+	dir := t.TempDir()
+	f := &fixture{t: t, dir: dir, state: filepath.Join(dir, "state"), port: freePort(t)}
+	log, err := logrotate.Open(filepath.Join(dir, "loomd.log"), logrotate.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { log.Close() })
+	f.log = log
+	env := append(os.Environ(), "FAKE_PLAN="+plan, "FAKE_DIR="+dir, "FAKE_PORT="+strconv.Itoa(f.port), "FAKE_STATE="+f.state)
+	f.o = Options{
+		Exe:      os.Args[0],
+		Args:     []string{"-test.run=^TestHelperServe$"},
+		Env:      append(env, extra...),
+		StateDir: f.state,
+		Log:      log,
+		Health: func(ctx context.Context) error {
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/", f.port), nil)
+			resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}).Do(req)
+			if err != nil {
+				return err
+			}
+			resp.Body.Close()
+			return nil
+		},
+		Report: func(_ context.Context, s Status) error {
+			f.mu.Lock()
+			f.reports = append(f.reports, s)
+			f.mu.Unlock()
+			return nil
+		},
+		Notify: func(_ context.Context, e Event) error {
+			f.mu.Lock()
+			f.notified = append(f.notified, e)
+			f.mu.Unlock()
+			return nil
+		},
+		StartTimeout:  10 * time.Second,
+		UpgradeGrace:  2 * time.Second,
+		UpgradeWatch:  10 * time.Second,
+		BackoffMin:    100 * time.Millisecond,
+		BackoffMax:    400 * time.Millisecond,
+		StopGrace:     2 * time.Second,
+		HealthEvery:   50 * time.Millisecond,
+		PTYDEvery:     50 * time.Millisecond,
+		NotifyEvery:   100 * time.Millisecond,
+		HealthyUptime: time.Minute,
+	}
+	return f
+}
+
+func (f *fixture) start() {
+	ctx, cancel := context.WithCancel(context.Background())
+	f.cancel, f.done = cancel, make(chan error, 1)
+	go func() { f.done <- Run(ctx, f.o) }()
+	f.t.Cleanup(f.stop)
+}
+
+func (f *fixture) stop() {
+	if f.cancel == nil {
+		return
+	}
+	f.cancel()
+	select {
+	case <-f.done:
+	case <-time.After(10 * time.Second):
+		f.t.Error("supervisor did not stop")
+	}
+	f.cancel = nil
+}
+
+func (f *fixture) starts() []int {
+	b, _ := os.ReadFile(filepath.Join(f.dir, "starts"))
+	var out []int
+	for _, l := range strings.Fields(string(b)) {
+		n, _ := strconv.Atoi(l)
+		out = append(out, n)
+	}
+	return out
+}
+
+func (f *fixture) events(t *testing.T) []Event {
+	t.Helper()
+	ev, err := ReadEvents(f.state, 100)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return ev
+}
+
+func (f *fixture) waitFor(what string, timeout time.Duration, ok func() bool) {
+	f.t.Helper()
+	deadline := time.Now().Add(timeout)
+	for !ok() {
+		if time.Now().After(deadline) {
+			log, _ := os.ReadFile(filepath.Join(f.dir, "loomd.log"))
+			f.t.Fatalf("timed out waiting for %s; log:\n%s", what, log)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+}
+
+// up reports whether the supervisor saw the latest serve pass its health
+// check (it reports to serve then).
+func (f *fixture) up(n int) bool {
+	s := f.starts()
+	if len(s) != n {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.reports) > 0 && f.reports[len(f.reports)-1].Serve == s[n-1]
+}
+
+func (f *fixture) exes() []string {
+	b, _ := os.ReadFile(filepath.Join(f.dir, "exes"))
+	return strings.Fields(string(b))
+}
+
+func kinds(ev []Event) []string {
+	var out []string
+	for _, e := range ev {
+		out = append(out, e.Kind)
+	}
+	return out
+}
+
+func alive(pid int) bool { return pid > 0 && syscall.Kill(pid, 0) == nil }
+
+// sleeper stands in for ptyd: a separate process the supervisor must
+// never stop.
+func sleeper(t *testing.T) *exec.Cmd {
+	cmd := exec.Command("sleep", "60")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	return cmd
+}
+
+func TestPanicRestartsAndPTYDIsLeftAlone(t *testing.T) {
+	f := newFixture(t, "panic,ok")
+	ptyd := sleeper(t)
+	exited := make(chan struct{})
+	go func() { ptyd.Process.Wait(); close(exited) }()
+	f.o.PTYDPing = func() (int, error) {
+		select {
+		case <-exited:
+			return 0, errors.New("no ptyd")
+		default:
+			return ptyd.Process.Pid, nil
+		}
+	}
+	f.start()
+	f.waitFor("restart after the panic", 10*time.Second, func() bool {
+		return f.up(2)
+	})
+	ev := f.events(t)
+	if len(ev) != 1 || ev[0].Kind != KindCrash || ev[0].ExitCode == nil || *ev[0].ExitCode != 2 || !strings.Contains(ev[0].Tail, "panic: fake serve boom") {
+		t.Fatalf("crash record: %+v", ev)
+	}
+	// ptyd ran through the crash and the restart; no alert for it.
+	if !alive(ptyd.Process.Pid) {
+		t.Fatal("ptyd stand-in died")
+	}
+	// The crash reaches the Mac once serve answers again.
+	f.waitFor("crash notification", 5*time.Second, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(f.notified) == 1 && f.notified[0].Kind == KindCrash && len(f.reports) > 0
+	})
+	// ptyd going away is its own alert; serve keeps running.
+	ptyd.Process.Kill()
+	f.waitFor("ptyd alert", 5*time.Second, func() bool {
+		k := kinds(f.events(t))
+		return len(k) == 2 && k[1] == KindPTYDExit
+	})
+	serve := f.starts()[1]
+	if !alive(serve) || len(f.starts()) != 2 {
+		t.Fatalf("serve was touched for a ptyd exit: starts %v", f.starts())
+	}
+	f.stop()
+	if alive(serve) {
+		t.Fatal("serve still runs after the supervisor stopped")
+	}
+}
+
+func TestKilledServeRestartsWithBackoff(t *testing.T) {
+	f := newFixture(t, "ok")
+	f.start()
+	f.waitFor("first start", 10*time.Second, func() bool { return f.up(1) })
+	for i := 0; i < 2; i++ {
+		pid := f.starts()[i]
+		syscall.Kill(pid, syscall.SIGKILL)
+		f.waitFor("restart", 10*time.Second, func() bool {
+			return f.up(i + 2)
+		})
+	}
+	ev := f.events(t)
+	if len(ev) != 2 || ev[0].Signal != "killed" || !strings.Contains(ev[0].Message, "100ms 后重启") || !strings.Contains(ev[1].Message, "200ms 后重启") {
+		t.Fatalf("events: %+v", ev)
+	}
+}
+
+// A serve that never comes up ends the supervisor with the reason instead
+// of a restart loop.
+func TestFirstStartFailureIsReturned(t *testing.T) {
+	f := newFixture(t, "fail")
+	err := Run(context.Background(), f.o)
+	if err == nil || !strings.Contains(err.Error(), "退出（代码 1）") {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.starts()) != StartAttempts {
+		t.Fatalf("starts %v, want %d", f.starts(), StartAttempts)
+	}
+	ev := f.events(t)
+	if k := kinds(ev); strings.Join(k, ",") != "crash,crash,start_failed" || !strings.Contains(ev[2].Tail, "cannot start") {
+		t.Fatalf("events: %+v", ev)
+	}
+}
+
+func writeScript(t *testing.T, path, body string) {
+	t.Helper()
+	os.MkdirAll(filepath.Dir(path), 0755)
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testUpgradeRollback(t *testing.T, script string, within time.Duration) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "bin", "9.9-bad", "argo")
+	writeScript(t, bad, script)
+	f := newFixture(t, "upgrade,ok", "FAKE_UPGRADE_EXE="+bad)
+	// The link as the gateway leaves it after an upgrade: at the new binary.
+	link := filepath.Join(dir, "argo")
+	if err := os.Symlink(bad, link); err != nil {
+		t.Fatal(err)
+	}
+	f.o.Link = link
+	f.start()
+	f.waitFor("upgrade record", 10*time.Second, func() bool {
+		for _, e := range f.events(t) {
+			if e.Kind == KindUpgrade {
+				return true
+			}
+		}
+		return false
+	})
+	upgraded := time.Now()
+	f.waitFor("rollback", within+5*time.Second, func() bool {
+		return f.up(2)
+	})
+	if d := time.Since(upgraded); d > within+3*time.Second {
+		t.Fatalf("rollback took %s", d)
+	}
+	if target, _ := os.Readlink(link); target != os.Args[0] {
+		t.Fatalf("link → %s, want the previous binary %s", target, os.Args[0])
+	}
+	k := kinds(f.events(t))
+	if strings.Join(k, ",") != "upgrade,rollback" {
+		t.Fatalf("events %v", k)
+	}
+	f.waitFor("rollback notification", 5*time.Second, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(f.notified) == 1 && f.notified[0].Kind == KindRollback
+	})
+	f.mu.Lock()
+	last := f.reports[len(f.reports)-1]
+	f.mu.Unlock()
+	if last.Rollbacks != 1 || last.Exe != os.Args[0] {
+		t.Fatalf("status %+v", last)
+	}
+	if _, err := os.Stat(UpgradeFile(f.state)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("upgrade.json left behind: %v", err)
+	}
+	// IN-06: the failed binary is remembered by content, with the reason.
+	body, _ := os.ReadFile(bad)
+	sum := sha256.Sum256(body)
+	rb := ReadRolledBack(f.state)
+	if len(rb) != 1 || rb[0].SHA256 != hex.EncodeToString(sum[:]) || rb[0].Exe != bad || rb[0].Reason == "" {
+		t.Fatalf("rolled-back record %+v", rb)
+	}
+}
+
+// The record keeps one entry per sha (newest reason last) and at most
+// MaxRolledBack entries; clear forgets all of them.
+func TestRolledBackRecordIsBoundedAndClearable(t *testing.T) {
+	state, dir := t.TempDir(), t.TempDir()
+	write := func(i int) string {
+		p := filepath.Join(dir, fmt.Sprintf("Argo-%d", i))
+		os.WriteFile(p, []byte(fmt.Sprintf("binary %d", i)), 0755)
+		return p
+	}
+	first := write(0)
+	if err := recordRolledBack(state, first, "退出（代码 1）"); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordRolledBack(state, first, "没有在时限内通过健康检查"); err != nil {
+		t.Fatal(err)
+	}
+	if rb := ReadRolledBack(state); len(rb) != 1 || rb[0].Reason != "没有在时限内通过健康检查" {
+		t.Fatalf("same sha twice: %+v", rb)
+	}
+	for i := 1; i <= MaxRolledBack; i++ {
+		recordRolledBack(state, write(i), "退出")
+	}
+	rb := ReadRolledBack(state)
+	if len(rb) != MaxRolledBack || rb[0].Exe != filepath.Join(dir, "Argo-1") {
+		t.Fatalf("bounded list: %d, oldest %s", len(rb), rb[0].Exe)
+	}
+	if info, err := os.Stat(RolledBackFile(state)); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("mode %v %v", info, err)
+	}
+	if err := ClearRolledBack(state); err != nil || ReadRolledBack(state) != nil {
+		t.Fatalf("clear: %v %+v", err, ReadRolledBack(state))
+	}
+	if err := ClearRolledBack(state); err != nil {
+		t.Fatalf("clear twice: %v", err)
+	}
+}
+
+// A new binary that exits at once is rolled back right away.
+func TestUpgradeToCrashingBinaryRollsBack(t *testing.T) {
+	testUpgradeRollback(t, `echo "new argo: bad config" >&2; exit 1`, 0)
+}
+
+// A new binary that runs but never answers is rolled back after
+// UpgradeGrace (30 s in loomd; 2 s here).
+func TestUpgradeToSilentBinaryRollsBackAfterGrace(t *testing.T) {
+	testUpgradeRollback(t, `exec sleep 60`, 2*time.Second)
+}
+
+// A new binary that passes its health check but keeps crashing inside
+// UpgradeWatch is rolled back too (BG6-01); ptyd is never touched.
+func TestUpgradeWatchRollsBackACrashingBinary(t *testing.T) {
+	for _, c := range []struct {
+		name, plan string
+		watch      time.Duration
+		exes       string // which binary each start ran
+		kinds      string
+		rollback   string // in the rollback message
+	}{
+		{"two crashes", "upgrade,panic,panic,ok", 0, "old,new,new,old", "upgrade,upgraded,crash,rollback", "第 2 次退出"},
+		{"crash, then silent", "upgrade,panic,silent,ok", 0, "old,new,new,old", "upgrade,upgraded,crash,rollback", "没有在时限内通过健康检查"},
+		{"one crash", "upgrade,panic,ok", 0, "old,new,new", "upgrade,upgraded,crash", ""},
+		{"crashes after the watch", "upgrade,late,late,ok", 500 * time.Millisecond, "old,new,new,new", "upgrade,upgraded,crash,crash", ""},
+		{"upgrade again", "upgrade,upgrade,ok", 0, "old,new,new", "upgrade,upgraded,upgrade,upgraded", ""},
+		// The OOM killer, pkill or a stop: not the new binary's fault.
+		{"external kills", "upgrade,killed,term,ok", 0, "old,new,new,new", "upgrade,upgraded,crash,crash", ""},
+		// After an outside kill, a restart that is slow to answer counts once
+		// (BG48-02); after a crash of its own it is the second failure.
+		{"kill, then slow restart", "upgrade,killed,silent,ok", 0, "old,new,new,new", "upgrade,upgraded,crash,crash", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			newExe := filepath.Join(dir, "bin", "9.9-new", "argo")
+			os.MkdirAll(filepath.Dir(newExe), 0700)
+			if err := os.Symlink(os.Args[0], newExe); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(dir, "argo")
+			if err := os.Symlink(newExe, link); err != nil {
+				t.Fatal(err)
+			}
+			f := newFixture(t, c.plan, "FAKE_UPGRADE_EXE="+newExe)
+			f.o.Link = link
+			if c.watch > 0 {
+				f.o.UpgradeWatch = c.watch
+			}
+			ptyd := sleeper(t)
+			f.o.PTYDPing = func() (int, error) { return ptyd.Process.Pid, nil }
+			want := strings.Split(c.exes, ",")
+			f.start()
+			f.waitFor("the last start up", 20*time.Second, func() bool { return f.up(len(want)) })
+			got := f.exes()
+			for i, e := range got {
+				if e == os.Args[0] {
+					got[i] = "old"
+				} else if e == newExe {
+					got[i] = "new"
+				}
+			}
+			if strings.Join(got, ",") != c.exes {
+				t.Fatalf("starts ran %v, want %s", got, c.exes)
+			}
+			ev := f.events(t)
+			if k := strings.Join(kinds(ev), ","); k != c.kinds {
+				t.Fatalf("events %s, want %s", k, c.kinds)
+			}
+			wantLink := newExe
+			if c.rollback != "" {
+				wantLink = os.Args[0]
+				if m := ev[len(ev)-1].Message; !strings.Contains(m, c.rollback) || !strings.Contains(m, "已回滚到 "+os.Args[0]) {
+					t.Fatalf("rollback message %q", m)
+				}
+			}
+			if target, _ := os.Readlink(link); target != wantLink {
+				t.Fatalf("link → %s, want %s", target, wantLink)
+			}
+			if left, _ := filepath.Glob(link + ".rollback-*"); len(left) > 0 || !alive(ptyd.Process.Pid) {
+				t.Fatalf("left behind %v, ptyd alive %v", left, alive(ptyd.Process.Pid))
+			}
+		})
+	}
+}
+
+// Before the previous binary runs again, what the new one wrote under the
+// backup roots is copied aside (BG21-03): the previous binary may drop
+// fields it does not know when it rewrites them.
+func TestRollbackBacksUpWhatTheNewBinaryWrote(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "state")
+	link := filepath.Join(dir, "state-link") // the roots may be reached by a symlink
+	os.MkdirAll(root, 0700)
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(root, "old.json")
+	os.WriteFile(old, []byte("{}"), 0600)
+	hour := time.Now().Add(-time.Hour)
+	os.Chtimes(old, hour, hour)
+	newExe := filepath.Join(dir, "bin", "9.9-new", "argo")
+	os.MkdirAll(filepath.Dir(newExe), 0700)
+	if err := os.Symlink(os.Args[0], newExe); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(link, "supervise") // inside a root: never copied
+	f := newFixture(t, "upgrade,panic,panic,ok", "FAKE_UPGRADE_EXE="+newExe, "FAKE_WRITE="+root, "FAKE_STATE="+state)
+	f.state, f.o.StateDir = state, state
+	f.o.Backup = map[string]string{"state": link}
+	// BG213-01: user files under the state root (uploads) are no state: a
+	// rollback does not copy them, however new.
+	uploads := filepath.Join(root, "uploads")
+	os.MkdirAll(uploads, 0700)
+	os.WriteFile(filepath.Join(uploads, "screenshot.png"), []byte("png"), 0600)
+	later := time.Now().Add(time.Hour)
+	os.Chtimes(filepath.Join(uploads, "screenshot.png"), later, later)
+	f.o.Skip = []string{filepath.Join(link, "uploads")}
+	backups := filepath.Join(root, "supervise", "rollback-backups")
+	for i := 0; i < 5; i++ {
+		os.MkdirAll(filepath.Join(backups, fmt.Sprintf("20200101T00000%dZ", i)), 0700)
+	}
+	f.start()
+	f.waitFor("rollback", 20*time.Second, func() bool { return f.up(4) })
+	ev := f.events(t)
+	msg := ev[len(ev)-1].Message
+	entries, _ := os.ReadDir(backups)
+	if len(entries) != 5 || entries[0].Name() != "20200101T000001Z" {
+		t.Fatalf("backups %v, want the newest 5", entries)
+	}
+	got := filepath.Join(state, "rollback-backups", entries[4].Name())
+	var files []string
+	filepath.WalkDir(got, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			rel, _ := filepath.Rel(got, p)
+			files = append(files, rel)
+		}
+		return nil
+	})
+	if strings.Join(files, ",") != "state/new/pin*?[1].json" {
+		t.Fatalf("backed up %v", files)
+	}
+	if b, _ := os.ReadFile(filepath.Join(got, "state", "new", "pin*?[1].json")); string(b) != `{"pinned":true}` {
+		t.Fatalf("copy %q", b)
+	}
+	if ev[len(ev)-1].Kind != KindRollback || !strings.Contains(msg, "1 个文件已备份到 "+got) || !strings.Contains(msg, "locked.json") {
+		t.Fatalf("rollback message %q", msg)
+	}
+}
+
+// A rollback leaves a link alone that no longer names the failed binary.
+func TestRollbackKeepsAMovedLink(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "bad")
+	writeScript(t, bad, "exit 1")
+	f := newFixture(t, "upgrade,ok", "FAKE_UPGRADE_EXE="+bad)
+	link := filepath.Join(dir, "argo")
+	os.Symlink("/somewhere/else", link)
+	f.o.Link = link
+	f.start()
+	f.waitFor("rollback", 10*time.Second, func() bool { return f.up(2) })
+	if target, _ := os.Readlink(link); target != "/somewhere/else" {
+		t.Fatalf("link moved to %s", target)
+	}
+	ev := f.events(t)
+	if !strings.Contains(ev[len(ev)-1].Message, "已不指向新版本，未改动") {
+		t.Fatalf("rollback message %q", ev[len(ev)-1].Message)
+	}
+}
+
+// upgrade.json must name an absolute executable; anything else is a plain
+// crash and serve restarts on the same binary.
+func TestUpgradeFileIsValidated(t *testing.T) {
+	dir := t.TempDir()
+	notExec := filepath.Join(dir, "data")
+	os.WriteFile(notExec, []byte("x"), 0644)
+	cwd, _ := os.Getwd()
+	relExec, err := filepath.Rel(cwd, os.Args[0]) // exists and runs, but relative
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, exe := range []string{relExec, notExec, filepath.Join(dir, "missing")} {
+		os.MkdirAll(dir, 0700)
+		if err := WriteUpgrade(dir, Upgrade{Exe: exe}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := takeUpgrade(dir); err == nil {
+			t.Fatalf("accepted %s", exe)
+		}
+		if _, err := os.Stat(UpgradeFile(dir)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("upgrade.json not consumed")
+		}
+	}
+	f := newFixture(t, "upgrade,ok", "FAKE_UPGRADE_EXE=relative/argo")
+	f.start()
+	f.waitFor("restart on the same binary", 10*time.Second, func() bool {
+		return f.up(2)
+	})
+	if k := kinds(f.events(t)); strings.Join(k, ",") != "crash" {
+		t.Fatalf("events %v", k)
+	}
+}
+
+// A full disk under events.jsonl is reported as such, not swallowed.
+func TestEventWriteNoSpaceIsReported(t *testing.T) {
+	if _, err := os.Stat("/dev/full"); err != nil {
+		t.Skip("no /dev/full")
+	}
+	f := newFixture(t, "ok")
+	os.MkdirAll(f.state, 0700)
+	if err := os.Symlink("/dev/full", EventsFile(f.state)); err != nil {
+		t.Fatal(err)
+	}
+	s := &supervisor{o: f.o}
+	s.o.defaults()
+	s.record(Event{Kind: KindCrash, Message: "x"})
+	k := kinds(s.status.Events)
+	if strings.Join(k, ",") != "crash,log_error" || !strings.Contains(s.status.Events[1].Message, "ENOSPC") {
+		t.Fatalf("events %+v", s.status.Events)
+	}
+	if len(s.pending) != 2 {
+		t.Fatalf("alerts pending %v", s.pending)
+	}
+}
+
+// A local/private rollback link must never touch the user's CLI link.
+func TestRollbackUsesOnlyConfiguredPrivateLink(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "bad")
+	writeScript(t, bad, "exit 1")
+	f := newFixture(t, "upgrade,ok", "FAKE_UPGRADE_EXE="+bad)
+	private := filepath.Join(dir, "private", "bin", "argo")
+	if err := os.MkdirAll(filepath.Dir(private), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(bad, private); err != nil {
+		t.Fatal(err)
+	}
+	userLink := filepath.Join(dir, "home", ".local", "bin", "argo")
+	if err := os.MkdirAll(filepath.Dir(userLink), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/usr/bin/true", userLink); err != nil {
+		t.Fatal(err)
+	}
+	f.o.Link = private
+	f.start()
+	f.waitFor("rollback", 10*time.Second, func() bool { return f.up(2) })
+	if target, err := os.Readlink(private); err != nil || target != os.Args[0] {
+		t.Fatalf("private link → %q %v, want %q", target, err, os.Args[0])
+	}
+	if target, err := os.Readlink(userLink); err != nil || target != "/usr/bin/true" {
+		t.Fatalf("user link changed → %q %v", target, err)
+	}
+}
+
+// D68: the handover is an upgrade entry. A binary the preflight refuses is
+// never started; the current one comes back, and the refusal is recorded.
+func TestHandoverPreflightRefusalKeepsTheCurrentBinary(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "bin", "9.9-new", "argo")
+	writeScript(t, bad, `echo "must not start" >&2; exit 1`)
+	f := newFixture(t, "upgrade,ok", "FAKE_UPGRADE_EXE="+bad, "FAKE_UPGRADE_CONFIRM=abc123")
+	var got []string
+	var mu sync.Mutex
+	f.o.Preflight = func(exe, confirm string) error {
+		mu.Lock()
+		got = append(got, exe, confirm)
+		mu.Unlock()
+		return errors.New("读不了这台机器上的状态")
+	}
+	f.start()
+	f.waitFor("current binary back", 10*time.Second, func() bool { return f.up(2) })
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 || got[0] != bad || got[1] != "abc123" {
+		t.Fatalf("preflight saw %v", got)
+	}
+	ev := f.events(t)
+	if k := kinds(ev); strings.Join(k, ",") != KindUpgradeRefused {
+		t.Fatalf("events %v", k)
+	}
+	if !strings.Contains(ev[0].Message, "读不了这台机器上的状态") {
+		t.Fatalf("message %q", ev[0].Message)
+	}
+}
+
+// BG53-01: a rollback makes the state readable by the previous binary before
+// that binary starts again, and the rollback event says what was put back.
+func TestRollbackPreparesTheStateBeforeThePreviousBinaryStarts(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "bin", "9.9-bad", "argo")
+	writeScript(t, bad, `exit 1`)
+	f := newFixture(t, "upgrade,ok", "FAKE_UPGRADE_EXE="+bad)
+	var calls []string
+	var startsAtCall int
+	f.o.BeforeRollback = func(prev string) string {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		calls = append(calls, prev)
+		startsAtCall = len(f.starts())
+		return "；换回 1 个文件"
+	}
+	f.start()
+	f.waitFor("rollback", 10*time.Second, func() bool { return f.up(2) })
+	f.mu.Lock()
+	got, at := append([]string{}, calls...), startsAtCall
+	f.mu.Unlock()
+	if len(got) != 1 || got[0] != os.Args[0] || at != 1 {
+		t.Fatalf("BeforeRollback calls %v with %d earlier starts of the previous binary, want once with 1", got, at)
+	}
+	ev := f.events(t)
+	if last := ev[len(ev)-1]; last.Kind != KindRollback || !strings.Contains(last.Message, "换回 1 个文件") {
+		t.Fatalf("rollback event %+v", last)
+	}
+}

@@ -1,0 +1,413 @@
+name: release
+
+on:
+  push:
+    branches:
+      - master
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional version override (e.g. 1.0.44); leave blank to auto-increment'
+        required: false
+        type: string
+      notes:
+        description: 'Optional release notes (plain text, shown in Argo update confirmation)'
+        required: false
+        type: string
+      publish_release:
+        description: 'Publish GitHub Release (set false for dry-run build and artifact upload only)'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: argo-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      build: ${{ steps.meta.outputs.build }}
+      tag: ${{ steps.meta.outputs.tag }}
+      publish_release: ${{ steps.meta.outputs.publish_release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Privacy release gate
+        run: |
+          if [ -f scripts/privacy_check.py ]; then
+            python3 scripts/privacy_check.py
+          else
+            echo "scripts/privacy_check.py not present; skipping optional privacy script"
+          fi
+
+      - name: Compute monotonic release version and build
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          FULL_REF: ${{ github.ref }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          prev_dir="$RUNNER_TEMP/prev-release"
+          mkdir -p "$prev_dir"
+          gh release download --repo "$GITHUB_REPOSITORY" \
+            --pattern 'Argo-macos-arm64.json' --dir "$prev_dir" 2>/dev/null || true
+
+          python3 - "$prev_dir/Argo-macos-arm64.json" <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          manifest_path = Path(sys.argv[1])
+          floor_version = "1.0.43"
+          floor_build = 5200
+
+          def parse_ver(value):
+              parts = value.strip().split(".")
+              if not (1 <= len(parts) <= 4) or not all(p.isdigit() for p in parts):
+                  return None
+              return tuple(int(p) for p in parts)
+
+          def pad(v, n):
+              return v + (0,) * (n - len(v))
+
+          def ver_gt(a, b):
+              n = max(len(a), len(b))
+              return pad(a, n) > pad(b, n)
+
+          def bump_ver(value):
+              parts = [int(p) for p in value.strip().split(".")]
+              parts[-1] += 1
+              return ".".join(str(p) for p in parts)
+
+          prev_version = None
+          prev_build = 0
+          if manifest_path.is_file():
+              try:
+                  data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                  v = str(data.get("version", "")).strip()
+                  if parse_ver(v) is not None:
+                      prev_version = v
+                  b = str(data.get("build", "")).strip()
+                  if b.isdigit():
+                      prev_build = int(b)
+                  elif b and b.split(".")[0].isdigit():
+                      prev_build = int(b.split(".")[0])
+              except Exception as exc:
+                  print(f"warning: could not parse previous manifest: {exc}", file=sys.stderr)
+
+          git_count = int(subprocess.check_output(["git", "rev-list", "--count", "HEAD"], text=True).strip())
+          build = max(floor_build + 1, prev_build + 1, git_count)
+
+          base_version = floor_version
+          if prev_version and ver_gt(parse_ver(prev_version), parse_ver(floor_version)):
+              base_version = prev_version
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          full_ref = os.environ.get("FULL_REF", "")
+          ref_name = os.environ.get("REF_NAME", "")
+          input_version = os.environ.get("INPUT_VERSION", "").strip()
+          input_publish = os.environ.get("INPUT_PUBLISH", "").strip().lower()
+
+          publish_release = "true"
+          if event_name == "workflow_dispatch" and input_publish == "false":
+              publish_release = "false"
+
+          if event_name == "workflow_dispatch" and input_version:
+              version = input_version.lstrip("v")
+              tag_candidate = f"v{version}"
+          elif full_ref.startswith("refs/tags/v"):
+              version = ref_name.lstrip("v")
+              tag_candidate = ref_name
+          else:
+              version = bump_ver(base_version)
+              tag_candidate = f"v{version}"
+
+          if not re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", version):
+              raise SystemExit(f"invalid version: {version!r}")
+
+          tag = tag_candidate
+          if not full_ref.startswith("refs/tags/v"):
+              existing = subprocess.run(
+                  ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+              ).returncode == 0
+              if not existing:
+                  existing = subprocess.run(
+                      ["gh", "release", "view", tag, "--repo", os.environ["GITHUB_REPOSITORY"]],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                  ).returncode == 0
+              if existing:
+                  tag = f"v{version}-b{build}"
+
+          out = Path(os.environ["GITHUB_OUTPUT"])
+          with out.open("a", encoding="utf-8") as f:
+              f.write(f"version={version}\n")
+              f.write(f"build={build}\n")
+              f.write(f"tag={tag}\n")
+              f.write(f"publish_release={publish_release}\n")
+
+          print(f"Prepared release: version={version} build={build} tag={tag} publish={publish_release}")
+          print(f"Previous manifest: version={prev_version} build={prev_build} git_count={git_count}")
+          PY
+
+  build:
+    needs: prepare
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.1"
+          cache-dependency-path: |
+            go.sum
+            tools/tailcat-helper/go.sum
+          cache: true
+
+      - name: Toolchain
+        run: |
+          if [ -d /Applications/Xcode_16.4.app/Contents/Developer ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          swift --version
+          go version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Test LoomKit
+        run: swift test --package-path mac
+
+      - name: Prepare signing PEM
+        env:
+          LOOM_LOCAL_SIGNING_PEM: ${{ secrets.LOOM_LOCAL_SIGNING_PEM }}
+          PUBLISH_RELEASE: ${{ needs.prepare.outputs.publish_release }}
+        run: |
+          set -euo pipefail
+          pem_path="$RUNNER_TEMP/loom-local-signing.pem"
+          if [ -z "${LOOM_LOCAL_SIGNING_PEM:-}" ]; then
+            if [ "$PUBLISH_RELEASE" = "true" ]; then
+              echo "error: secrets.LOOM_LOCAL_SIGNING_PEM is required when publishing a release" >&2
+              exit 1
+            fi
+            echo "SIGNING_MODE=adhoc" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          python3 - "$pem_path" <<'PY'
+          import base64
+          import os
+          import sys
+
+          raw = os.environ["LOOM_LOCAL_SIGNING_PEM"].strip()
+          if "BEGIN CERTIFICATE" in raw and "PRIVATE KEY" in raw:
+              data = (raw + "\n").encode("utf-8")
+          else:
+              data = base64.b64decode(raw)
+          text = data.decode("utf-8", errors="replace")
+          if "BEGIN CERTIFICATE" not in text or "PRIVATE KEY" not in text:
+              raise SystemExit("LOOM_LOCAL_SIGNING_PEM must contain both certificate and private key")
+          fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          try:
+              os.write(fd, data)
+          finally:
+              os.close(fd)
+          PY
+          chmod 600 "$pem_path"
+          echo "SIGNING_MODE=local" >> "$GITHUB_ENV"
+
+      - name: Build Argo.app (arm64)
+        env:
+          LOOM_ARCH: arm64
+          LOOM_SIGNING: ${{ env.SIGNING_MODE }}
+          LOOM_SIGN_PEM: ${{ env.SIGNING_MODE == 'local' && format('{0}/loom-local-signing.pem', runner.temp) || '' }}
+          LOOM_TRUST_SYSTEM_KEYCHAIN: "1"
+          LOOM_VERSION: ${{ needs.prepare.outputs.version }}
+          LOOM_BUILD: ${{ needs.prepare.outputs.build }}
+          LOOM_PUBLISH_UPDATE: "0"
+        run: mac/build.sh
+
+      - name: Verify signature, designated requirement and clean ZIP
+        run: |
+          set -euo pipefail
+          app="mac/build/Argo.app"
+          zip="dist/Argo-macos-arm64.zip"
+          codesign --verify --strict --deep "$app"
+          if [ "$SIGNING_MODE" = "local" ]; then
+            dr="$(codesign -d -r - "$app" 2>&1)"
+            echo "$dr"
+            printf '%s\n' "$dr" | grep -q 'dev\.loom\.Loom' || {
+              echo "error: designated requirement missing dev.loom.Loom" >&2
+              exit 1
+            }
+            printf '%s\n' "$dr" | grep -qi 'ff38a50ab7c04efa7cb773844353a8c01f0ecaa6' || {
+              echo "error: designated requirement missing expected certificate hash" >&2
+              exit 1
+            }
+          fi
+          python3 - "$zip" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              bad = [n for n in zf.namelist()
+                     if n.startswith("__MACOSX/") or "/__MACOSX/" in n
+                     or any(part.startswith("._") for part in n.split("/"))]
+              if bad:
+                  raise SystemExit(f"unexpected AppleDouble entries in ZIP: {bad[:5]}")
+              print(f"ZIP clean: {len(zf.namelist())} entries")
+          PY
+
+      - name: Generate and verify Argo-macos-arm64.json
+        env:
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          state_home="$RUNNER_TEMP/appupdate"
+          mkdir -p "$state_home"
+          chmod 700 "$state_home"
+          publish_args=(app publish dist/Argo-macos-arm64.zip --arch arm64)
+          if [ -n "${INPUT_NOTES:-}" ]; then
+            printf '%s\n' "$INPUT_NOTES" > "$RUNNER_TEMP/release-notes.txt"
+            publish_args+=(--notes "$RUNNER_TEMP/release-notes.txt")
+          fi
+          XDG_STATE_HOME="$state_home" go run ./cmd/loomd "${publish_args[@]}"
+          XDG_STATE_HOME="$state_home" go run ./cmd/loomd app verify --arch arm64
+
+          python3 - "$state_home/loom/app-updates/Argo-macos-arm64.json" "dist/Argo-macos-arm64.zip" "dist/Argo-macos-arm64.json" "$SIGNING_MODE" <<'PY'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          src, zip_path, dst, signing_mode = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
+          manifest = json.loads(src.read_text(encoding="utf-8"))
+          expected_signer = "8b9c67d335824a3e44ea5406449d47fae54a232d4860bbbcbfba52bdd3d4fba5"
+          if signing_mode == "local":
+              got_signer = manifest.get("signer", "")
+              if got_signer != expected_signer:
+                  raise SystemExit(f"unexpected manifest signer: got {got_signer!r}, want {expected_signer!r}")
+
+          zip_bytes = zip_path.read_bytes()
+          if manifest.get("size") != len(zip_bytes):
+              raise SystemExit(f"manifest size mismatch: {manifest.get('size')} != {len(zip_bytes)}")
+          got_sha = hashlib.sha256(zip_bytes).hexdigest()
+          if manifest.get("sha256") != got_sha:
+              raise SystemExit(f"manifest sha256 mismatch: {manifest.get('sha256')} != {got_sha}")
+
+          manifest["file"] = "Argo-macos-arm64.zip"
+          dst.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+          print(dst.read_text(encoding="utf-8"))
+          PY
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Argo-macos-arm64
+          if-no-files-found: error
+          path: |
+            dist/Argo-macos-arm64.zip
+            dist/Argo-macos-arm64.dmg
+            dist/Argo-macos-arm64.json
+
+      - name: Shred signing PEM
+        if: always()
+        run: |
+          pem_path="$RUNNER_TEMP/loom-local-signing.pem"
+          if [ -f "$pem_path" ]; then
+            python3 - "$pem_path" <<'PY'
+          import os, sys
+          p = sys.argv[1]
+          size = os.path.getsize(p)
+          with open(p, "r+b") as f:
+              f.write(b"\x00" * size)
+              f.flush()
+              os.fsync(f.fileno())
+          PY
+            rm -f "$pem_path"
+          fi
+
+  release:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.publish_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Argo-macos-*
+          merge-multiple: true
+          path: dist
+
+      - name: Validate release assets
+        run: |
+          set -euo pipefail
+          python3 - dist/Argo-macos-arm64.json dist/Argo-macos-arm64.zip <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+
+          manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          data = Path(sys.argv[2]).read_bytes()
+          expected_signer = "8b9c67d335824a3e44ea5406449d47fae54a232d4860bbbcbfba52bdd3d4fba5"
+          assert manifest.get("file") == "Argo-macos-arm64.zip", manifest.get("file")
+          assert manifest.get("signer") == expected_signer, manifest.get("signer")
+          assert manifest.get("size") == len(data), (manifest.get("size"), len(data))
+          assert manifest.get("sha256") == hashlib.sha256(data).hexdigest(), "sha256 mismatch"
+          print(f"Release assets verified: v{manifest['version']} build {manifest['build']} ({len(data)} bytes)")
+          PY
+
+      - name: Publish GitHub Release atomically
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD: ${{ needs.prepare.outputs.build }}
+          FULL_REF: ${{ github.ref }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          create_args=(
+            release create "$TAG"
+            dist/Argo-macos-*
+            --repo "$GITHUB_REPOSITORY"
+            --draft
+            --title "Argo v${VERSION} (build ${BUILD})"
+          )
+          case "$FULL_REF" in
+            refs/tags/*) ;;
+            *) create_args+=(--target "$GITHUB_SHA") ;;
+          esac
+          if [ -n "${INPUT_NOTES:-}" ]; then
+            printf '%s\n' "$INPUT_NOTES" > "$RUNNER_TEMP/release-body.md"
+            create_args+=(--notes-file "$RUNNER_TEMP/release-body.md")
+          else
+            create_args+=(--generate-notes)
+          fi
+
+          gh "${create_args[@]}"
+          gh release edit "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft=false \
+            --latest

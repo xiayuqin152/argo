@@ -1,0 +1,9 @@
+{
+ "cli_capture": "tui_jsonl_probe_codex.py (printf of out.jsonl), 80x50; the first record is cut with …",
+ "cols": 80,
+ "records": [
+  null,
+  "{\"id\":2,\"ok\":false}",
+  "{\"id\":3,\"ok\":true,\"tags\":[\"a\",\"b\"]}"
+ ]
+}

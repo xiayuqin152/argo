@@ -1,0 +1,87 @@
+package providers
+
+import (
+	"loom/internal/agent/model"
+	"loom/internal/agent/store"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// Directory names Claude Code 2.1.289 itself reports: `claude purge --dry-run
+// <path>` found a directory of exactly this name for each path (a private
+// CLAUDE_CONFIG_DIR, no model call). Covers non-ASCII letters, an emoji (two
+// UTF-16 units) and the 200-character cut with its hash suffix.
+var claudeProjectVectors = [][2]string{
+	{"/tmp/argo-audit-agents/purge/seg00_用户é/seg01_用户é/seg02_用户é/seg03_用户é/seg04_用户é/seg05_用户é/seg06_用户é/seg07_用户é/seg08_用户é/seg09_用户é/seg10_用户é/seg11_用户é/seg12_用户é/seg13_用户é/seg14_用户é/seg15_用户é/seg16_用户é/seg17_用户é/seg18_用户é/seg19_用户é/seg20_用户é/seg21_用户é/seg22_用户é/seg23_用户é/seg24_用户é/seg25_用户é/seg26_用户é/seg27_用户é/seg28_用户é/seg29_用户é", "-tmp-argo-audit-agents-purge-seg00-----seg01-----seg02-----seg03-----seg04-----seg05-----seg06-----seg07-----seg08-----seg09-----seg10-----seg11-----seg12-----seg13-----seg14-----seg15-----seg16-----s-pt3jjk"},
+	{"/tmp/argo-audit-agents/purge/ascii000/ascii001/ascii002/ascii003/ascii004/ascii005/ascii006/ascii007/ascii008/ascii009/ascii010/ascii011/ascii012/ascii013/ascii014/ascii015/ascii016/ascii017/ascii018/ascii019/ascii020/ascii021/ascii022/ascii023/ascii024/ascii025/ascii026/ascii027/ascii028/ascii029/ascii030/ascii031/ascii032/ascii033/ascii034/ascii035/ascii036/ascii037/ascii038/ascii039", "-tmp-argo-audit-agents-purge-ascii000-ascii001-ascii002-ascii003-ascii004-ascii005-ascii006-ascii007-ascii008-ascii009-ascii010-ascii011-ascii012-ascii013-ascii014-ascii015-ascii016-ascii017-ascii018--ylu4o3"},
+	{"/tmp/argo-audit-agents/purge/emoji😀00/emoji😀01/emoji😀02/emoji😀03/emoji😀04/emoji😀05/emoji😀06/emoji😀07/emoji😀08/emoji😀09/emoji😀10/emoji😀11/emoji😀12/emoji😀13/emoji😀14/emoji😀15/emoji😀16/emoji😀17/emoji😀18/emoji😀19/emoji😀20/emoji😀21/emoji😀22/emoji😀23/emoji😀24/emoji😀25/emoji😀26/emoji😀27/emoji😀28/emoji😀29", "-tmp-argo-audit-agents-purge-emoji--00-emoji--01-emoji--02-emoji--03-emoji--04-emoji--05-emoji--06-emoji--07-emoji--08-emoji--09-emoji--10-emoji--11-emoji--12-emoji--13-emoji--14-emoji--15-emoji--16-e-vcu7b2"},
+	{"/tmp/argo-audit-agents/purge/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/用户", "-tmp-argo-audit-agents-purge-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-rzzr4o"},
+	{"/tmp/argo-audit-agents/purge/xxxxxxxxxxxxxxxxxxxx0/xxxxxxxxxxxxxxxxxxxx1/xxxxxxxxxxxxxxxxxxxx2/xxxxxxxxxxxxxxxxxxxx3/xxxxxxxxxxxxxxxxxxxx4/xxxxxxxxxxxxxxxxxxxx5/xxxxxxxxxxxxxxxxxxxx6/xxxxxxxxxxxxxxxxxxxx7/xxxxxxxxxxxxxxxxxxxx8/xxxxxxxxxxxxxxxxxxxx9/xxxxxxxxxxxxxxxxxxxx10/xxxxxxxxxxxxxxxxxxxx11", "-tmp-argo-audit-agents-purge-xxxxxxxxxxxxxxxxxxxx0-xxxxxxxxxxxxxxxxxxxx1-xxxxxxxxxxxxxxxxxxxx2-xxxxxxxxxxxxxxxxxxxx3-xxxxxxxxxxxxxxxxxxxx4-xxxxxxxxxxxxxxxxxxxx5-xxxxxxxxxxxxxxxxxxxx6-xxxxxxxxxxxxxxxxx-g8qt4v"},
+}
+
+// Audit #9.
+func TestClaudeProjectPathMatchesClaudeCode(t *testing.T) {
+	t.Parallel()
+	for _, v := range claudeProjectVectors {
+		if got := ClaudeProjectPath(v[0]); got != v[1] {
+			t.Errorf("ClaudeProjectPath(%q)\n got %q\nwant %q", v[0], got, v[1])
+		}
+	}
+	for path, want := range map[string]string{
+		"/data/用户/项目é": "-data-------",
+		"/a/b-c_d.e":   "-a-b-c-d-e",
+		"/x😀y":         "-x--y",
+	} {
+		if got := ClaudeProjectPath(path); got != want {
+			t.Errorf("ClaudeProjectPath(%q) = %q, want %q", path, got, want)
+		}
+	}
+}
+
+// A session whose id is known is found wherever Claude Code put it.
+func TestClaudeTranscriptPathFindsAKnownSession(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	id := "11111111-2222-3333-4444-555555555555"
+	cwd := "/data/用户/项目"
+	// stored under a directory name the guess would not produce
+	stored := filepath.Join(home, "projects", "some-other-spelling", id+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(stored), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stored, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ClaudeTranscriptPath(home, cwd, id); got != stored {
+		t.Fatalf("found %q, want %q", got, stored)
+	}
+	// not written yet: where Claude Code will create it
+	if got, want := ClaudeTranscriptPath(home, cwd, "22222222-0000-0000-0000-000000000000"), filepath.Join(home, "projects", ClaudeProjectPath(cwd), "22222222-0000-0000-0000-000000000000.jsonl"); got != want {
+		t.Fatalf("unwritten = %q, want %q", got, want)
+	}
+}
+
+// A run in a directory with a non-ASCII name reads its transcript and can be
+// forked even before any hook reported the transcript path.
+func TestClaudeRunInANonASCIIDirectoryIsObserved(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	home := t.TempDir()
+	id := "11111111-2222-3333-4444-555555555555"
+	cwd := "/data/用户/项目"
+	transcript := filepath.Join(home, "projects", ClaudeProjectPath(cwd), id+".jsonl")
+	writeLines(t, transcript, claudePrompt("2026-11-01T10:00:00Z", "hello"), claudeAssistant("2026-11-01T10:00:02Z", "end_turn", object{"type": "text", "text": "hi"}))
+	m := model.Manifest{Version: 1, ID: "nonascii", CWD: cwd, NativeHome: home, Profile: model.Profile{Engine: "claude"}, RootSessionID: id}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	if s := Load(m); s.Source != transcript || !s.Observed {
+		t.Fatalf("Load source=%q observed=%v", s.Source, s.Observed)
+	}
+	if f, err := ForkManifest(m); err != nil || f.ForkSourceID != id {
+		t.Fatalf("fork: %+v %v", f, err)
+	}
+}

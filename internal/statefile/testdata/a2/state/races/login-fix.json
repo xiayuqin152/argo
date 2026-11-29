@@ -1,0 +1,23 @@
+{
+  "id": "login-fix",
+  "repo": "/work/repo-a",
+  "base": "main",
+  "base_commit": "0123456789abcdef0123456789abcdef01234567",
+  "created": "2026-11-04T10:00:00Z",
+  "members": [
+    {
+      "name": "a",
+      "cli": "claude",
+      "task": "login-fix-a",
+      "branch": "race/login-fix-a",
+      "path": "/work/repo-a-wt/a"
+    },
+    {
+      "name": "b",
+      "cli": "codex",
+      "task": "login-fix-b",
+      "branch": "race/login-fix-b",
+      "path": "/work/repo-a-wt/b"
+    }
+  ]
+}

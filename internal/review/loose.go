@@ -1,0 +1,196 @@
+package review
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
+	"loom/internal/gitx"
+	"loom/internal/workspace"
+)
+
+// Files an Agent at a workspace root left at the root itself (FT174-02):
+// build outputs, the empty files of a mistyped redirect. They are in no
+// repository, so no review lists them. When the Agent's cwd is in no git
+// repository, the regular files of the cwd's first level (no directories,
+// no symlinks) created in its busy time are listed, unless another Agent
+// whose directory overlaps the cwd was busy then too or names the file in
+// its edit records. Created is the birth time; on a filesystem without one,
+// the modification time. Nothing is cleaned up automatically: the user
+// deletes one listed file at a time, and a file that is no longer listed
+// (changed since, or not the Agent's) is refused.
+
+// birthOf is providers.FileBirth; tests replace it.
+var birthOf = providers.FileBirth
+
+// LooseFile is one file of LooseFiles.
+type LooseFile struct {
+	Name string    `json:"name"`
+	Size int64     `json:"size"`
+	At   time.Time `json:"at"` // created (or modified, see above)
+}
+
+// LooseFiles is GET /api/review/agent-loose: Dir is the Agent's cwd, ""
+// when it is in a repository (then Files is empty).
+type LooseFiles struct {
+	Dir   string      `json:"dir"`
+	Files []LooseFile `json:"files"`
+}
+
+var errNotListed = errors.New("这个文件已不在列表里（之后改动过，或不是这个 Agent 留下的），没有删除")
+
+func looseFiles(ctx context.Context, ws workspace.Workspace, run string) (LooseFiles, error) {
+	out := LooseFiles{Files: []LooseFile{}}
+	m, err := store.Manifest(run) // validates the id
+	if err != nil {
+		return out, invalid("找不到 Agent %s", run)
+	}
+	if m.CWD == "" {
+		return out, nil
+	}
+	r, err := ws.Resolve(m.CWD)
+	if err != nil {
+		return out, err
+	}
+	dir := r.Real
+	if gitx.Toplevel(dir) != "" {
+		return out, nil
+	}
+	out.Dir = dir
+	snap, ok := snapshotOf(m, 0)
+	if !ok {
+		return out, invalid("读不到 Agent %s 的记录", run)
+	}
+	now := time.Now()
+	mine := runSpans(m, snap, true, now)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return out, err
+	}
+	var cands []LooseFile
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue // gone meanwhile
+		}
+		at, ok := birthOf(filepath.Join(dir, e.Name()))
+		if !ok {
+			at = info.ModTime()
+		}
+		if covers(mine, at) {
+			cands = append(cands, LooseFile{Name: e.Name(), Size: info.Size(), At: at.UTC()})
+		}
+	}
+	if len(cands) == 0 {
+		return out, nil
+	}
+	others, edited := othersAround(m, dir, now)
+	for _, f := range cands {
+		if !covers(others, f.At) && !edited[f.Name] {
+			out.Files = append(out.Files, f)
+		}
+	}
+	sort.Slice(out.Files, func(i, j int) bool { return out.Files[i].Name < out.Files[j].Name })
+	return out, nil
+}
+
+// othersAround are the busy spans of the other runs whose directory
+// overlaps dir, and the names of dir's first level their edit records name.
+// A run without native records gives no evidence of when it worked and is
+// left out (cli_more 缺口 6, as in command changes).
+func othersAround(m model.Manifest, dir string, now time.Time) ([]span, map[string]bool) {
+	edited := map[string]bool{}
+	runs, err := store.List()
+	if err != nil {
+		return []span{{time.Time{}, now.Add(busySlack)}}, edited // unknown: all time
+	}
+	var out []span
+	deadline := now.Add(othersWait)
+	for _, o := range runs {
+		if o.ID == m.ID || o.Demo || o.Created.After(now) || !nativeRecords(o) || !overlaps(o.CWD, dir) {
+			continue
+		}
+		snap, ok := snapshotOf(o, max(time.Until(deadline), time.Millisecond))
+		out = append(out, runSpans(o, snap, ok, now)...)
+		paths, _ := agentPaths(dir, o.CWD, snap)
+		for _, p := range paths {
+			if !strings.Contains(p, "/") {
+				edited[p] = true
+			}
+		}
+	}
+	return out, edited
+}
+
+func (s *Service) httpLoose(w http.ResponseWriter, r *http.Request) {
+	ws, err := s.ws(r.URL.Query().Get("ws"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	run := r.URL.Query().Get("run")
+	if !sentToID.MatchString(run) {
+		fail(w, invalid("run 不合法"))
+		return
+	}
+	list, err := looseFiles(r.Context(), ws, run)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+// httpLooseDelete is POST /api/review/agent-loose/delete {ws, run, name}:
+// removes one file the list shows now.
+func (s *Service) httpLooseDelete(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		WS   string `json:"ws"`
+		Run  string `json:"run"`
+		Name string `json:"name"`
+	}
+	if err := decode(r, 4<<10, &req); err != nil {
+		fail(w, err)
+		return
+	}
+	if !sentToID.MatchString(req.Run) {
+		fail(w, invalid("run 不合法"))
+		return
+	}
+	if req.Name == "" || req.Name == "." || req.Name == ".." || strings.ContainsAny(req.Name, "/\x00") {
+		fail(w, invalid("文件名不合法"))
+		return
+	}
+	ws, err := s.ws(req.WS)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	list, err := looseFiles(r.Context(), ws, req.Run)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	for _, f := range list.Files {
+		if f.Name == req.Name {
+			if err := os.Remove(filepath.Join(list.Dir, f.Name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				fail(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"removed": f.Name})
+			return
+		}
+	}
+	fail(w, errNotListed)
+}

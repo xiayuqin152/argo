@@ -1,0 +1,124 @@
+/* Workspace checkpoints popup (docs/api.md v1.29). On-demand dialogs only;
+ * no permanent panel. Compact rows: time/trigger, repositories and counts. */
+.dialog.ck-wide { width: min(720px, 94vw); }
+.dialog.ck-narrow { width: min(420px, 94vw); }
+.ck-dialog { display: flex; flex-direction: column; gap: 8px; }
+.ck-dialog p { margin: 2px 0; }
+.ck-dialog .hint { color: var(--muted-foreground); font-size: var(--fs-md); line-height: 1.5; }
+
+.ck-list { display: flex; flex-direction: column; gap: 6px; max-height: 52vh; overflow-y: auto; }
+.ck-row {
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+  background: var(--secondary); border: 1px solid var(--border); border-radius: 10px;
+}
+.ck-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ck-time { font-size: var(--fs-lg); font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.ck-trigger {
+  font-size: var(--fs-sm); font-weight: 500; padding: 0 6px; border-radius: 999px;
+  color: var(--muted-foreground); background: var(--accent-half); border: 1px solid var(--border);
+}
+.ck-trigger[data-trigger="restore"] { color: var(--status-warn); }
+.ck-meta { font-size: var(--fs-md); color: var(--muted-foreground); display: flex; gap: 6px; min-width: 0; }
+.ck-repos { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ck-note { font-size: var(--fs-md); color: var(--muted-foreground); }
+.ck-skipped { font-size: var(--fs-md); color: var(--status-warn); }
+.ck-actions { display: flex; gap: 6px; flex: none; }
+.ck-empty { color: var(--muted-foreground); font-size: var(--fs-lg); padding: 18px 4px; text-align: center; }
+
+.ck-summary { font-size: var(--fs-lg); }
+.ck-repo { border-top: 1px solid var(--border); padding-top: 8px; margin-top: 2px; }
+.ck-repo-head { display: flex; align-items: center; gap: 8px; font-size: var(--fs-lg); }
+.ck-repo-head strong { flex: none; }
+.ck-repo-head .btn { margin-left: auto; }
+.ck-group-label { font-size: var(--fs-md); color: var(--muted-foreground); margin: 6px 0 3px; }
+.ck-files { display: flex; flex-direction: column; gap: 2px; }
+.ck-file {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 22px;
+  padding: 1px 6px; border: 0; border-radius: 5px; background: transparent;
+  color: var(--foreground); font-size: var(--fs-md); text-align: left;
+}
+.ck-file:hover, .ck-file:focus { background: var(--accent-half); }
+.ck-file.ck-file-skip { cursor: default; }
+.ck-file.ck-file-skip:hover { background: transparent; }
+.ck-file-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.ck-file-skip .ck-file-path { flex: 1; }
+.ck-skip-reason { flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); font-size: var(--fs-md); }
+.ck-warning {
+  padding: 8px 10px; border-radius: 8px; font-size: var(--fs-md); line-height: 1.55;
+  color: var(--status-warn); background: color-mix(in oklab, var(--status-warn) 14%, transparent);
+  border: 1px solid color-mix(in oklab, var(--status-warn) 40%, transparent);
+}
+.ck-warning ul { margin: 4px 0 0; padding-left: 18px; }
+.ck-plan-note { margin: 0; font-size: var(--fs-lg); color: var(--foreground); }
+.ck-plan-note.warn { color: var(--status-warn); }
+.ck-auto-error { color: var(--status-warn); font-size: var(--fs-md); margin: 6px 0 0; }
+.ck-origin { color: var(--foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ck-check { display: flex; align-items: flex-start; gap: 6px; font-size: var(--fs-lg); cursor: pointer; }
+.ck-check input { margin-top: 2px; }
+.ck-usage { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; border-top: 1px solid var(--border); padding-top: 6px; }
+.ck-usage > div { flex-basis: 100%; }
+.ck-tell { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; border-top: 1px solid var(--border); padding-top: 8px; }
+.ck-delta { font-size: var(--fs-sm); font-weight: 500; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.ck-pinned { color: var(--foreground); }
+.ck-cost { flex: none; }
+.ck-undoes { color: var(--muted-foreground); }
+.ck-empty-auto { margin-top: 6px; display: inline-flex; align-items: center; gap: 6px; color: var(--foreground); font-size: var(--fs-md); }
+.ck-empty .hint { margin-top: 6px; }
+.ck-repo-head input { margin: 0; }
+.ck-file > input, .ck-dir > input { flex: none; margin: 0; }
+.ck-file-name {
+  flex: 1; min-width: 0; display: flex; padding: 0; border: 0; background: transparent;
+  color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.ck-file-name:hover .ck-file-path, .ck-file-name:focus-visible .ck-file-path { text-decoration: underline; }
+.ck-dir { color: var(--muted-foreground); }
+.ck-dir-files { padding-left: 18px; display: flex; flex-direction: column; gap: 2px; }
+.ck-diff { margin: 2px 0 4px 24px; }
+.ck-diff pre {
+  margin: 0; max-height: 280px; overflow: auto; padding: 6px 8px; border-radius: 6px;
+  background: var(--background); border: 1px solid var(--border);
+  font: var(--fs-sm)/1.45 var(--font-mono); white-space: pre;
+}
+.ck-dl-add { color: var(--data-add); }
+.ck-dl-del { color: var(--data-del); }
+.ck-dl-hunk { color: var(--muted-foreground); }
+.ck-dialog > .error-text:empty { display: none; }
+.ck-prune-list { margin: 2px 0 0; padding-left: 18px; font-size: var(--fs-md); color: var(--muted-foreground); }
+.ck-auto-off { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: var(--fs-md); color: var(--status-warn); }
+.ck-empty-acts { margin-top: 8px; display: inline-flex; gap: 6px; }
+.ck-untracked-toggle { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; text-decoration: underline dotted; }
+.ck-untracked .ck-files { margin-top: 4px; }
+.ck-untracked .ck-file { justify-content: space-between; }
+/* D73: the one-time prompt in an Agent pane head; the text gives way first. */
+.pane-ck-hint { display: inline-flex; align-items: center; gap: 4px; min-width: 0; flex: 0 1 auto; font-size: var(--fs-sm); color: var(--muted-foreground); }
+.pane-ck-hint-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+/* Time travel uses an ordinary tab. The existing list only picks the pair. */
+.ck-snapshot-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.ck-snapshot-picker label { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 120px; overflow: hidden; }
+.ck-snapshot-picker select { width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ck-snapshot-picker .btn { flex: none; }
+.ck-compare-pane { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; padding: 14px; background: var(--background); color: var(--foreground); }
+.ck-compare-pane > p { margin: 0; }
+.ck-compare-pane .hint { font-size: var(--fs-md); color: var(--muted-foreground); line-height: 1.5; }
+.ck-compare-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.ck-compare-toolbar .ck-snapshot-picker { flex: 1; }
+.ck-compare-toolbar strong { font-size: var(--fs-lg); }
+.ck-compare-status { font-size: var(--fs-md); }
+.ck-compare-status:empty, .ck-compare-pane > .error-text:empty { display: none; }
+.ck-compare-scroll { flex: 1; overflow: auto; min-height: 80px; }
+.ck-compare-endpoints { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.ck-compare-endpoint { flex: 1 1 220px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere; font-size: var(--fs-md); line-height: 1.6; background: var(--secondary); }
+.ck-compare-endpoint b { font-size: var(--fs-lg); }
+.ck-compare-turn { color: var(--muted-foreground); }
+.ck-compare-repo { padding: 10px 0; border-top: 1px solid var(--border); }
+.ck-compare-repo > summary { cursor: pointer; font-size: var(--fs-lg); font-weight: 600; }
+.ck-compare-repo > .hint, .ck-compare-refs { overflow-wrap: anywhere; }
+.ck-compare-diff { margin-top: 10px; }
+.ck-compare-diff-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-md); }
+.ck-compare-diff pre { margin: 6px 0; padding: 10px; max-height: 340px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--secondary); color: var(--foreground); font: var(--fs-sm)/1.5 var(--font-mono); white-space: pre; }
+.ck-compare-handoff { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--border); padding-top: 10px; font-size: var(--fs-md); }
+.ck-compare-handoff > label { display: flex; flex-direction: column; gap: 6px; }
+.ck-compare-handoff textarea { width: 100%; min-height: 60px; resize: vertical; }
+.ck-compare-target { display: flex; flex-wrap: wrap; gap: 8px; }
+.ck-compare-target select { flex: 1; min-width: 140px; }

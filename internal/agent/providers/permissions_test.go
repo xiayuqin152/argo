@@ -1,0 +1,405 @@
+package providers
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"loom/internal/agent/model"
+)
+
+func TestDefaultPermissionArgsForOrdinaryAgents(t *testing.T) {
+	t.Parallel()
+	claude := model.Profile{Engine: "claude", Command: "claude"}
+	args, skip, err := defaultPermissionArgs(claude, "", false)
+	if err != nil || !slices.Equal(args, []string{"--dangerously-skip-permissions"}) || !skip {
+		t.Fatalf("Claude default = %q skip=%v err=%v", args, skip, err)
+	}
+	allowOnly := model.Profile{Engine: "claude", Command: "claude", Args: []string{"--allow-dangerously-skip-permissions"}}
+	args, skip, err = defaultPermissionArgs(allowOnly, "", false)
+	if err != nil || !slices.Equal(args, []string{"--dangerously-skip-permissions"}) || !skip {
+		t.Fatalf("Claude allow-only = %q skip=%v err=%v", args, skip, err)
+	}
+	codex := model.Profile{Engine: "codex", Command: "codex"}
+	args, skip, err = defaultPermissionArgs(codex, "", false)
+	if err != nil || !slices.Equal(args, []string{"--dangerously-bypass-approvals-and-sandbox"}) || skip {
+		t.Fatalf("Codex default = %q skip=%v err=%v", args, skip, err)
+	}
+	args, _, err = defaultPermissionArgs(codex, "", true)
+	if err != nil || !slices.Equal(args, []string{"--dangerously-bypass-approvals-and-sandbox"}) {
+		t.Fatalf("Codex resume default = %q err=%v", args, err)
+	}
+}
+
+func TestExplicitProfilePermissionsArePreserved(t *testing.T) {
+	t.Parallel()
+	settingsModel := filepath.Join(t.TempDir(), "model.json")
+	os.WriteFile(settingsModel, []byte(`{"model":"x","statusLine":{"type":"command","command":"x"}}`), 0600)
+	settingsLow := filepath.Join(t.TempDir(), "low.json")
+	os.WriteFile(settingsLow, []byte(`{"permissions":{"defaultMode":"dontAsk"}}`), 0600)
+	settingsFull := filepath.Join(t.TempDir(), "full.json")
+	os.WriteFile(settingsFull, []byte(`{"permissions":{"defaultMode":"bypassPermissions"}}`), 0600)
+	cases := []struct {
+		profile model.Profile
+		args    []string
+		skip    bool
+	}{
+		{model.Profile{Engine: "claude", Command: "claude", Args: []string{"--permission-mode", "dontAsk"}}, nil, false},
+		{model.Profile{Engine: "claude", Command: "claude", Args: []string{"--permission-mode=acceptEdits"}}, nil, false},
+		{model.Profile{Engine: "claude", Command: "claude", Args: []string{"--permission-mode=bypassPermissions"}}, nil, true},
+		{model.Profile{Engine: "claude", Command: "claude", Args: []string{"--allowed-tools", "Read"}}, nil, false},
+		{model.Profile{Engine: "claude", Command: "claude", Args: []string{"--disallowedTools", "Bash"}}, nil, false},
+		{model.Profile{Engine: "claude", Command: "claude", Args: []string{"--settings", settingsModel}}, []string{"--dangerously-skip-permissions"}, true},
+		{model.Profile{Engine: "claude", Command: "claude", Args: []string{"--settings", settingsLow}}, nil, false},
+		{model.Profile{Engine: "claude", Command: "claude", Args: []string{"--settings", settingsFull}}, nil, true},
+		{model.Profile{Engine: "claude", Command: "claude", Args: []string{"--dangerously-skip-permissions"}}, nil, true},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"--sandbox", "read-only"}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"-s", "read-only"}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"-sread-only"}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"--ask-for-approval", "never"}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"-a", "never"}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"-anever"}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"--config", `sandbox_mode="read-only"`}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"--config=sandbox_mode=read-only"}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"-c", `sandbox_mode="read-only"`}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"-csandbox_mode=read-only"}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"-c", `approval_policy="never"`}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"-c", `sandbox_workspace_write.network_access=true`}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"--profile", "readonly"}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"--profile=readonly"}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"-p", "readonly"}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"-preadonly"}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"--full-auto"}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"--approve-for-me"}}, nil, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"--dangerously-bypass-approvals-and-sandbox"}}, nil, false},
+		// A model, provider or reasoning override is ordinary configuration; it
+		// must not turn the requested default bypass into an explicit low scope.
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"-c", `model_reasoning_effort="high"`}}, []string{"--dangerously-bypass-approvals-and-sandbox"}, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"-cmodel_reasoning_effort=high"}}, []string{"--dangerously-bypass-approvals-and-sandbox"}, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"--config", `model="gpt-5"`}}, []string{"--dangerously-bypass-approvals-and-sandbox"}, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"--config=model_reasoning_effort=high"}}, []string{"--dangerously-bypass-approvals-and-sandbox"}, false},
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"-c", `model_provider="modelgw"`}}, []string{"--dangerously-bypass-approvals-and-sandbox"}, false},
+		// Any explicit low permission still wins over an explicit bypass below.
+		{model.Profile{Engine: "codex", Command: "codex", Args: []string{"--dangerously-bypass-approvals-and-sandbox", "-c", `sandbox_mode="read-only"`}}, nil, false},
+	}
+	for _, c := range cases {
+		args, skip, err := defaultPermissionArgs(c.profile, "", false)
+		if err != nil || !slices.Equal(args, c.args) || skip != c.skip {
+			t.Fatalf("%q got %q skip=%v err=%v, want %q skip=%v", c.profile.Args, args, skip, err, c.args, c.skip)
+		}
+	}
+}
+
+func TestClaudeSettingsResolveFromLaunchCWD(t *testing.T) {
+	t.Parallel()
+	cwd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cwd, "conf"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "conf", "low.json"), []byte(`{"permissions":{"defaultMode":"dontAsk"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Native Claude Code resolves the relative --settings path in the selected
+	// launch directory, which is not necessarily Loom's process directory.
+	p := model.Profile{Engine: "claude", Command: "claude", Args: []string{"--settings", "conf/low.json"}}
+	args, skip, err := defaultPermissionArgs(p, cwd, false)
+	if err != nil || args != nil || skip {
+		t.Fatalf("relative settings = %q skip=%v err=%v, want explicit low", args, skip, err)
+	}
+	// The last settings source is the one native Claude Code keeps.
+	modelOnly := filepath.Join(cwd, "model.json")
+	if err := os.WriteFile(modelOnly, []byte(`{"model":"x"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p.Args = []string{"--settings", "conf/low.json", "--settings=" + modelOnly}
+	args, skip, err = defaultPermissionArgs(p, cwd, false)
+	if err != nil || !slices.Equal(args, []string{"--dangerously-skip-permissions"}) || !skip {
+		t.Fatalf("last model-only settings = %q skip=%v err=%v, want default bypass", args, skip, err)
+	}
+}
+
+func TestClaudeSettingsErrorsAreReported(t *testing.T) {
+	t.Parallel()
+	cwd := t.TempDir()
+	malformed := filepath.Join(cwd, "bad.json")
+	if err := os.WriteFile(malformed, []byte(`{"permissions":`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	badMode := filepath.Join(cwd, "bad-mode.json")
+	if err := os.WriteFile(badMode, []byte(`{"permissions":{"defaultMode":true}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"missing.json", malformed, badMode} {
+		p := model.Profile{Engine: "claude", Command: "claude", Args: []string{"--settings", value}}
+		if _, _, err := defaultPermissionArgs(p, cwd, false); err == nil {
+			t.Fatalf("--settings %s returned no error", value)
+		}
+	}
+	relativeNoCWD := model.Profile{Engine: "claude", Command: "claude", Args: []string{"--settings", "relative.json"}}
+	if _, _, err := defaultPermissionArgs(relativeNoCWD, "", false); err == nil {
+		t.Fatal("relative --settings with unknown launch cwd returned no error")
+	}
+}
+
+func TestClaudeSettingsErrorsDoNotLeakInlineJSON(t *testing.T) {
+	t.Parallel()
+	const secret = "sk-ant-api03-sentinel-must-not-leak"
+	cases := []string{
+		`{"env":{"ANTHROPIC_API_KEY":"` + secret + `"},"permissions":`,
+		`{"env":{"ANTHROPIC_API_KEY":"` + secret + `"},"permissions":{"defaultMode":5}}`,
+	}
+	for _, value := range cases {
+		p := model.Profile{Engine: "claude", Command: "claude", Args: []string{"--settings", value}}
+		_, _, err := defaultPermissionArgs(p, "", false)
+		if err == nil {
+			t.Fatalf("malformed inline settings returned no error")
+		}
+		msg := err.Error()
+		if strings.Contains(msg, secret) || strings.Contains(msg, "ANTHROPIC_API_KEY") || strings.Contains(msg, `"permissions"`) {
+			t.Fatalf("error leaked inline settings: %q", msg)
+		}
+		if !strings.Contains(msg, "inline settings JSON") {
+			t.Fatalf("error lacks safe inline source label: %q", msg)
+		}
+	}
+}
+
+func TestClaudeSettingsPermissionSchema(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		json string
+		args []string
+		skip bool
+	}{
+		{"model-routing-only", `{"model":"x","env":{"A":"B"},"statusLine":{"type":"command","command":"x"}}`, []string{"--dangerously-skip-permissions"}, true},
+		{"disable-string", `{"permissions":{"disableBypassPermissionsMode":"disable"}}`, nil, false},
+		{"disable-with-bypass-mode", `{"permissions":{"defaultMode":"bypassPermissions","disableBypassPermissionsMode":"disable"}}`, nil, false},
+		// A wrong-typed neighbouring field must not erase the actual mode.
+		{"bool-disable-keeps-mode", `{"permissions":{"defaultMode":"bypassPermissions","disableBypassPermissionsMode":true}}`, nil, true},
+		{"permissions-without-mode", `{"permissions":{"deny":["Bash"]}}`, nil, false},
+		{"empty-permissions", `{"permissions":{}}`, []string{"--dangerously-skip-permissions"}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := model.Profile{Engine: "claude", Command: "claude", Args: []string{"--settings", c.json}}
+			args, skip, err := defaultPermissionArgs(p, "", false)
+			if err != nil || !slices.Equal(args, c.args) || skip != c.skip {
+				t.Fatalf("got %q skip=%v err=%v, want %q skip=%v", args, skip, err, c.args, c.skip)
+			}
+		})
+	}
+}
+
+// FT4-04: the level a launch runs with, from Loom's default, the profile's
+// own switches or a wrapper script that hard-codes a bypass.
+func TestLaunchPermissionLevels(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	plan := filepath.Join(dir, "plan.json")
+	os.WriteFile(plan, []byte(`{"permissions":{"defaultMode":"plan"}}`), 0600)
+	script := func(name, body string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(body), 0700); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	// The shape of the real dscc wrapper: a shell script ending in exec claude.
+	wrapper := script("dscc", "#!/usr/bin/env bash\nexport ANTHROPIC_BASE_URL=http://x\nexec claude --dangerously-skip-permissions \"$@\"\n")
+	entry := script("claude-entry", "#!/usr/bin/env node\n// --dangerously-skip-permissions is documented here\n")
+	readonly, _ := AutonomyArgs("claude", AutonomyReadonly, false)
+	shell, _ := AutonomyArgs("claude", AutonomyShell, false)
+	claude := func(args ...string) model.Profile {
+		return model.Profile{Engine: "claude", Command: "claude", Path: entry, Args: args}
+	}
+	codex := func(args ...string) model.Profile {
+		return model.Profile{Engine: "codex", Command: "codex", Path: entry, Args: args}
+	}
+	for _, c := range []struct {
+		profile model.Profile
+		want    string
+	}{
+		{claude(), "full loom [--dangerously-skip-permissions]"},
+		{codex(), "full loom [--dangerously-bypass-approvals-and-sandbox]"},
+		{claude("--permission-mode=bypassPermissions"), "full profile [--permission-mode bypassPermissions]"},
+		{claude("--permission-mode", "acceptEdits"), "edits profile [--permission-mode acceptEdits]"},
+		{claude("--permission-mode", "plan"), "readonly profile [--permission-mode plan]"},
+		{claude(readonly...), "readonly profile " + fmt.Sprint(readonly)},
+		{claude(shell...), "edits profile " + fmt.Sprint(shell)},
+		{claude("--permission-mode", "dontAsk", "--allowedTools", "Read,Edit"), "limited profile [--permission-mode dontAsk --allowedTools Read,Edit]"},
+		{claude("--allowedTools", "--permission-mode", "plan"), "readonly profile [--allowedTools --permission-mode plan]"},
+		{claude("--settings", plan), "readonly profile [--settings " + plan + "]"},
+		{codex("--sandbox", "read-only"), "readonly profile [--sandbox read-only]"},
+		{codex("-sread-only"), "readonly profile [-sread-only]"},
+		{codex("-c", `sandbox_mode="read-only"`), `readonly profile [-c sandbox_mode="read-only"]`},
+		{codex("--full-auto"), "edits profile [--full-auto]"},
+		{codex("-a", "never"), "edits profile [-a never]"},
+		// A wrapper's bypass wins over the profile's lower switch.
+		{model.Profile{Engine: "claude", Command: "dscc", Path: wrapper, Args: []string{"--permission-mode", "plan"}}, "full wrapper [--dangerously-skip-permissions]"},
+		{model.Profile{Engine: "other", Command: "gemini", Path: entry}, " []"},
+	} {
+		// An empty native home: the user's own settings play no part here.
+		p := launchPermission(model.Manifest{Profile: c.profile, CWD: dir, NativeHome: t.TempDir()})
+		if got := fmt.Sprint(p.Level, " ", p.From, " ", p.Args); strings.TrimSpace(got) != strings.TrimSpace(c.want) {
+			t.Errorf("%v: %q, want %q", c.profile.Args, got, c.want)
+		}
+	}
+}
+
+// The level is read once per launch: a wrapper edited after the launch does
+// not change what that launch runs with; the next launch reads it again.
+func TestLaunchPermissionIsPerLaunch(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "cc")
+	os.WriteFile(path, []byte("#!/bin/sh\nexec claude \"$@\"\n"), 0700)
+	m := model.Manifest{ID: "perm-launch-" + filepath.Base(t.TempDir()), LaunchID: "1", Profile: model.Profile{Engine: "claude", Command: "cc", Path: path, Args: []string{"--permission-mode", "plan"}}}
+	if p := LaunchPermission(m); p.Level != PermissionReadonly {
+		t.Fatalf("first launch: %+v", p)
+	}
+	os.WriteFile(path, []byte("#!/bin/sh\nexec claude --dangerously-skip-permissions \"$@\"\n"), 0700)
+	if p := LaunchPermission(m); p.Level != PermissionReadonly {
+		t.Fatalf("same launch changed: %+v", p)
+	}
+	m.LaunchID = "2"
+	if p := LaunchPermission(m); p.Level != PermissionFull || p.From != "wrapper" {
+		t.Fatalf("next launch: %+v", p)
+	}
+}
+
+// BG56-01: 「只读」 only when it is proven. Claude merges permissions.allow
+// from --settings, the project's .claude/settings{,.local}.json and the
+// user's settings.json, and a defaultMode there applies when the command
+// line names none (measured on Claude Code 2.1.289: dontAsk + user allow
+// ["Bash"] runs Bash; --allowedTools Read + user defaultMode
+// bypassPermissions starts in bypass mode). Codex's config.toml sandbox
+// applies when no --sandbox is passed.
+func TestLaunchPermissionReadsSettingsLayers(t *testing.T) {
+	t.Parallel()
+	readonly, _ := AutonomyArgs("claude", AutonomyReadonly, false)
+	write := func(path, body string) {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		engine string
+		args   []string
+		files  map[string]string // relative to "home/" or "cwd/"
+		want   string
+	}{
+		{"settings allow", "claude", []string{"--permission-mode", "dontAsk", "--settings", "s.json"}, map[string]string{"cwd/s.json": `{"permissions":{"defaultMode":"dontAsk","allow":["Edit","Write","Bash"]}}`}, "limited Edit,Write,Bash"},
+		{"bash prefixes", "claude", []string{"--permission-mode", "dontAsk", "--allowedTools", "Bash(git:*),Bash(rm:*)"}, nil, "limited Bash(git:*),Bash(rm:*)"},
+		{"user allow", "claude", []string{"--permission-mode", "dontAsk"}, map[string]string{"home/settings.json": `{"permissions":{"allow":["Bash"]}}`}, "limited Bash"},
+		{"project local allow", "claude", []string{"--permission-mode", "dontAsk"}, map[string]string{"cwd/.claude/settings.local.json": `{"permissions":{"allow":["mcp__x__write"]}}`}, "limited mcp__x__write"},
+		{"readonly level", "claude", readonly, nil, "readonly"},
+		{"space separated tools", "claude", []string{"--permission-mode", "dontAsk", "--allowedTools", "Read Bash(git log:*)"}, nil, "readonly"},
+		{"readonly level, project allows Edit", "claude", readonly, map[string]string{"cwd/.claude/settings.json": `{"permissions":{"allow":["Edit"]}}`}, "limited " + strings.Join(append(append([]string{}, claudeReadonlyTools...), "Edit"), ",")},
+		{"plan with Bash allowed", "claude", []string{"--permission-mode", "plan"}, map[string]string{"home/settings.json": `{"permissions":{"allow":["Bash"]}}`}, "limited Bash"},
+		{"user bypass", "claude", []string{"--allowedTools", "Read"}, map[string]string{"home/settings.json": `{"permissions":{"defaultMode":"bypassPermissions"}}`}, "full"},
+		{"project plan over user bypass", "claude", []string{"--allowedTools", "Read"}, map[string]string{"home/settings.json": `{"permissions":{"defaultMode":"bypassPermissions"}}`, "cwd/.claude/settings.json": `{"permissions":{"defaultMode":"plan"}}`}, "readonly"},
+		{"bypass disabled", "claude", []string{"--allowedTools", "Read"}, map[string]string{"home/settings.json": `{"permissions":{"defaultMode":"bypassPermissions","disableBypassPermissionsMode":"disable"}}`}, "edits"},
+		{"cli mode wins", "claude", []string{"--permission-mode", "acceptEdits"}, map[string]string{"home/settings.json": `{"permissions":{"defaultMode":"bypassPermissions"}}`}, "edits"},
+		{"codex config full access", "codex", []string{"-a", "never"}, map[string]string{"home/config.toml": "model = \"x\"\nsandbox_mode = \"danger-full-access\"\n[profiles.r]\nsandbox_mode = \"read-only\"\n"}, "full"},
+		{"codex sandbox only in a table", "codex", []string{"-a", "never"}, map[string]string{"home/config.toml": "[profiles.r]\nsandbox_mode = \"read-only\"\n"}, "edits"},
+		{"codex config read-only", "codex", []string{"-a", "never"}, map[string]string{"home/config.toml": "sandbox_mode = 'read-only'\n"}, "readonly"},
+		{"codex flag wins", "codex", []string{"--sandbox", "read-only"}, map[string]string{"home/config.toml": "sandbox_mode = \"danger-full-access\"\n"}, "readonly"},
+		{"codex profile unknown", "codex", []string{"-p", "r"}, map[string]string{"home/config.toml": "sandbox_mode = \"read-only\"\n"}, "edits"},
+	} {
+		base := t.TempDir()
+		for rel, body := range c.files {
+			write(filepath.Join(base, rel), body)
+		}
+		cwd := filepath.Join(base, "cwd")
+		os.MkdirAll(cwd, 0700)
+		m := model.Manifest{NativeHome: filepath.Join(base, "home"), CWD: cwd, Profile: model.Profile{Engine: c.engine, Command: c.engine, Path: filepath.Join(base, "missing"), Args: c.args}}
+		p := launchPermission(m)
+		got := p.Level
+		if p.Level == PermissionLimited {
+			got += " " + strings.Join(p.Allowed, ",")
+		}
+		if got != c.want {
+			t.Errorf("%s: %q (%+v), want %q", c.name, got, p, c.want)
+		}
+	}
+}
+
+// BG56-02: a lower level picked in the ＋ menu (m.Autonomy) is the launch's
+// level; it is classified from the arguments the launch really passes.
+func TestLaunchPermissionOfAPickedLevel(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		engine, level, want string
+	}{
+		{"claude", AutonomyReadonly, "readonly"},
+		{"claude", AutonomyWorkspace, "edits"},
+		{"claude", AutonomyShell, "edits"},
+		{"codex", AutonomyReadonly, "readonly"},
+		{"codex", AutonomyWorkspace, "edits"},
+		{"claude", AutonomyFull, "full"},
+	} {
+		home := t.TempDir()
+		// The CLI is the native binary the guard lets through, found by its
+		// profile path: not whatever the machine has installed.
+		native := filepath.Join(home, c.engine)
+		if err := os.WriteFile(native, []byte("\x7fELF native"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		m := model.Manifest{NativeHome: home, CWD: t.TempDir(), Autonomy: c.level, Profile: model.Profile{Engine: c.engine, Command: c.engine, Path: native}}
+		p := launchPermission(m)
+		args, _, _, _ := launchPermissionArgs(m)
+		if p.Level != c.want || c.level != AutonomyFull && (p.From != "launch" || !slices.Equal(p.Args, args)) {
+			t.Errorf("%s %s: %+v, want %s from launch %v", c.engine, c.level, p, c.want, args)
+		}
+	}
+}
+
+// BG1-20: which Codex launches can show an approval dialog loom cannot see.
+func TestCodexApprovalsShown(t *testing.T) {
+	for _, c := range []struct {
+		engine   string
+		args     []string
+		autonomy string
+		want     bool
+	}{
+		{"codex", nil, "", false}, // Loom adds --dangerously-bypass-approvals-and-sandbox
+		{"codex", []string{"--dangerously-bypass-approvals-and-sandbox"}, "", false},
+		{"codex", []string{"-c", "model=gpt-5"}, "", false},
+		{"codex", []string{"--full-auto"}, "", true},
+		{"codex", []string{"-a", "on-request"}, "", true},
+		{"codex", []string{"--config=sandbox_mode=\"read-only\""}, "", true},
+		{"codex", nil, AutonomyWorkspace, true}, // FT8-03: --sandbox instead of the bypass
+		{"codex", nil, AutonomyReadonly, true},
+		{"claude", []string{"--permission-mode", "default"}, "", false}, // Claude dialogs come through hooks
+	} {
+		m := model.Manifest{Profile: model.Profile{Engine: c.engine, Args: c.args}, CWD: t.TempDir(), Autonomy: c.autonomy}
+		if got := CodexApprovalsShown(m); got != c.want {
+			t.Errorf("%s %q %q: %v, want %v", c.engine, c.args, c.autonomy, got, c.want)
+		}
+	}
+}
+
+// BG29-01 × FT8-03: a Codex launched at a lower 启动权限 level shows approval
+// dialogs, so the queue must not count on them being bypassed.
+func TestApprovalsBypassed(t *testing.T) {
+	codex := model.Profile{Name: "Codex", Engine: "codex", Command: "codex"}
+	for _, tc := range []struct {
+		m    model.Manifest
+		want bool
+	}{
+		{model.Manifest{Profile: codex}, true},
+		{model.Manifest{Profile: codex, Autonomy: AutonomyWorkspace}, false},
+		{model.Manifest{Profile: model.Profile{Name: "Codex RO", Engine: "codex", Command: "codex", Args: []string{"--sandbox", "read-only"}}}, false},
+	} {
+		if got := ApprovalsBypassed(tc.m); got != tc.want {
+			t.Errorf("%+v: %v, want %v", tc.m.Profile, got, tc.want)
+		}
+	}
+}

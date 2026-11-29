@@ -1,0 +1,2541 @@
+package providers
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/store"
+	"loom/internal/apierr"
+	"loom/internal/control"
+	"loom/internal/gitx"
+	"loom/internal/hostenv"
+	"loom/internal/install"
+	"loom/internal/paths"
+	"loom/internal/statefile"
+	"loom/internal/workspace"
+	"loom/internal/worktreesetup"
+)
+
+// Background tasks are work a main agent hands to another CLI with
+// `argo task start --role <role>` or `--cli <name>`: Claude Code or Codex
+// run headless in their own process, and the team shows
+// each as a member with its steps and answer. The task records the run that
+// started it, so it joins exactly that main's team.
+//
+// Process states (docs/api.md v1.23): starting (the runner has not started
+// the CLI; after StartTimeout it is crashed), running, done (exit 0 and no
+// error result), failed (non-zero exit or an error result; Gateway marks
+// 401/503/ENOTFOUND-like upstream failures), cancelled (loomd task stop) and
+// crashed (the processes vanished without recording an end). The worker's
+// own JSON report is separate: Report.Status is done, partial or blocked.
+
+const (
+	TaskQueued    = "queued"
+	TaskStarting  = "starting"
+	TaskRunning   = "running"
+	TaskDone      = "done"
+	TaskFailed    = "failed"
+	TaskCancelled = "cancelled"
+	TaskCrashed   = "crashed"
+)
+
+// Task origins. A scheduled task records its origin so the notification
+// service can leave its result to the schedule.result notice instead of
+// sending a second task.done/task.failed for the same round.
+const (
+	TaskOriginSchedule = "schedule"
+)
+
+// StartTimeout is how long a task may stay starting before it is crashed.
+var StartTimeout = 90 * time.Second
+
+// taskMissingGrace is how long a recorded owner must stay missing before a
+// task is converged. It leaves room for the short interval between a runner's
+// Wait and its final state write.
+const taskMissingGrace = 2 * time.Second
+
+// TaskMeta is a background task's state, written by its runner.
+type TaskMeta struct {
+	ID              string            `json:"id"`
+	TaskID          string            `json:"task_id,omitempty"`
+	ProtocolVersion int               `json:"protocol_version,omitempty"`
+	Outcome         string            `json:"outcome"`
+	Coordination    *TaskCoordination `json:"coordination,omitempty"`
+	InReplyTo       string            `json:"in_reply_to,omitempty"`
+	Profile         string            `json:"profile,omitempty"`
+	// NativeHome is the EffectiveHome used for ownership and resume checks. It
+	// does not prove which directory an undeclared wrapper actually selects.
+	// HomeSource records whether the value was declared; only a declaration or
+	// a standard CLI command injects it into child processes.
+	NativeHome string `json:"native_home,omitempty"`
+	HomeSource string `json:"home_source,omitempty"`
+	WriteRoot  string `json:"write_root,omitempty"`
+	Name       string `json:"name"`
+	CLI        string `json:"cli"`    // the profile's command, e.g. claude
+	Engine     string `json:"engine"` // claude or codex
+	Role       string `json:"role,omitempty"`
+	// Model is the task's explicit selection, retained across send/answer and
+	// automatic continuation even if the tier table changes (task-meta v2).
+	Model    string `json:"model,omitempty"`
+	Autonomy string `json:"autonomy"` // full, workspace or readonly
+	Run      string `json:"run,omitempty"`
+	// ParentTaskID is the verified delegating execution. Empty means the
+	// Lead itself; nil means no parent was recorded. Level is likewise
+	// unknown when the parent's own ancestry was not recorded.
+	// Both fields belong to the unreleased task-meta v2; released v1
+	// writers open these records read-only and cannot discard ancestry.
+	ParentTaskID *string `json:"parent_task_id,omitempty"`
+	// A recorded L3 is a dispatch boundary; historical missing levels
+	// remain unknown and never come from environment or prompt claims.
+	Level *int `json:"level,omitempty"`
+	// Team groups tasks started without a leader run (UT-01, task start
+	// --team): a name, not a process. send/--again keep it.
+	Team string `json:"team,omitempty"`
+	// Priority is "high" or "" (normal): high starts first from the queue
+	// (FT109-01).
+	Priority string `json:"priority,omitempty"`
+	// Origin records who started the task when it was not a user/Lead `task
+	// start`: "schedule" for a scheduled round (v1.32). It is metadata, not a
+	// guess from the task name.
+	Origin    string `json:"origin,omitempty"`
+	SessionID string `json:"session_id,omitempty"` // native session of the task
+	Resume    bool   `json:"resume,omitempty"`     // continues SessionID instead of starting it
+	Prev      string `json:"prev,omitempty"`       // task this one continues (loomd task send)
+	Again     string `json:"again,omitempty"`      // task this one dispatches again (--again)
+	Workdir   string `json:"workdir"`
+	// Worktree is the Argo-managed checkout created by `task start --worktree`
+	// (v1.33). It is reused by send/--again and never deleted automatically.
+	Worktree *TaskWorktree `json:"worktree,omitempty"`
+	// FastForward is the optional safe fast-forward of the repository's local
+	// default branch done just before this task's worktree was planned
+	// (WF-FF). nil when the switch is off, no worktree was created, or the
+	// base commit was pinned by a race.
+	// statefile:discard-safe task-meta: 旧版本丢弃此字段是安全的：只是创建时快进本地默认分支的结果记录，丢失后只少一行说明，不影响任务和工作树。
+	FastForward *workspace.FastForward `json:"fast_forward,omitempty"`
+	// ForceShared records that the user started this writer beside a live
+	// interactive Agent in the same checkout (--force-shared, UT-04); send,
+	// answer and --again of the task keep it.
+	ForceShared bool `json:"force_shared,omitempty"`
+	// With records the shared-rule files prepended to the prompt, in order.
+	With []TaskWithFile `json:"with,omitempty"`
+	// Race and Check belong to a same-task race (v1.36, race.go): the member's
+	// identity, and the result of the --check command Argo ran after the member
+	// reported_done.
+	Race  *TaskRace  `json:"race,omitempty"`
+	Check *TaskCheck `json:"check,omitempty"`
+	// CheckSpec is an ordinary task's check (FT29-01, taskcheck.go); its
+	// result is Check, exactly as for a race member.
+	CheckSpec *TaskCheckSpec `json:"check_spec,omitempty"`
+	// Crosscheck is, per Report.Verified entry, what this execution's own
+	// event stream says about that command (FT29-02, taskcrosscheck.go).
+	Crosscheck []VerifiedCrosscheck `json:"crosscheck,omitempty"`
+	// Guard is the scan of a worktree task's changes for skipped tests,
+	// lint suppressions and removed tests when it ended (FT29-04).
+	Guard *TaskGuard `json:"guard,omitempty"`
+	// Mutation is the latest check with the fix taken out (FT29-05,
+	// taskmutation.go), run only when the user asks for it.
+	Mutation *TaskMutation `json:"mutation,omitempty"`
+	// After lists prerequisite executions. The task stays queued until every
+	// one reports reported_done; a failed/cancelled/blocked prerequisite turns
+	// this task into a blocked queue item with BlockedReason.
+	After         []string `json:"after,omitempty"`
+	BlockedReason string   `json:"blocked_reason,omitempty"`
+	// QueueReason says why a queued task has not started yet: "after",
+	// "limit:total", "limit:<CLI or engine>", "load", "cpu", "mem",
+	// "sample" or "backoff" (taskqueue.go); QueueMessage says the same in
+	// words, e.g. 「等 claude 名额（已运行 6/6）」.
+	// Both are cleared when the task leaves the queue.
+	QueueReason  string `json:"queue_reason,omitempty"`
+	QueueMessage string `json:"queue_message,omitempty"`
+	// AddDirs are extra directories passed to Claude as --add-dir; send and
+	// --again keep them.
+	AddDirs []string `json:"add_dirs,omitempty"`
+	// Automatic continuation (UT-02, autocontinue.go). AutoLimit is the
+	// --auto-continue budget of the chain, AutoContinue what this execution
+	// may still spend, AutoRound which automatic continuation this is (0 for
+	// one a user or lead started) and AutoReason why it was started. On the
+	// ended execution, AutoPending says its runner is about to continue it,
+	// AutoNext names the continuation and AutoError why it did not happen.
+	// NotBefore keeps a continuation after an upstream failure queued.
+	AutoLimit    int        `json:"auto_limit,omitempty"`
+	AutoContinue int        `json:"auto_continue,omitempty"`
+	AutoRound    int        `json:"auto_round,omitempty"`
+	AutoReason   string     `json:"auto_reason,omitempty"`
+	AutoPending  bool       `json:"auto_pending,omitempty"`
+	AutoNext     string     `json:"auto_next,omitempty"`
+	AutoError    string     `json:"auto_error,omitempty"`
+	NotBefore    *time.Time `json:"not_before,omitempty"`
+	Status       string     `json:"status"`
+	Created      time.Time  `json:"created"`
+	Started      *time.Time `json:"started,omitempty"`
+	Finished     *time.Time `json:"finished,omitempty"`
+	ExitCode     *int       `json:"exit_code,omitempty"`
+	PID          int        `json:"pid,omitempty"`
+	RunnerPID    int        `json:"runner_pid,omitempty"`
+	RunnerStart  string     `json:"runner_start,omitempty"`
+	// The attempt's separate owner holds the CLI and anchor's sole Wait even
+	// after the coordinator runner dies. Identity is for observation only.
+	ProcessOwnerPID   int    `json:"process_owner_pid,omitempty"`
+	ProcessOwnerStart string `json:"process_owner_start,omitempty"`
+	// Scope is the systemd user scope the CLI runs in (D75); ScopeError says
+	// why it runs without one, so loomd cannot tell its adopted processes
+	// from the user's.
+	Scope         string `json:"scope,omitempty"`
+	ScopeError    string `json:"scope_error,omitempty"`
+	ProcessStart  string `json:"process_start,omitempty"`
+	StopRequested bool   `json:"stop_requested,omitempty"`
+	// StopSignaled is the first TERM for explicit cancellation. A replacement
+	// observer preserves this grace-period deadline.
+	StopSignaled *time.Time `json:"stop_signaled,omitempty"`
+	// StopKilled records the PGID cancellation's KILL.
+	StopKilled *time.Time `json:"stop_killed,omitempty"`
+	Error      string     `json:"error,omitempty"`
+	// ErrorSummary and ErrorCode are Error for people (apierr): a Chinese
+	// line and a stable code; "" summary when Error already is one. Error
+	// stays the raw text `loomd task` prints and Leader Agents read.
+	ErrorSummary string      `json:"error_summary,omitempty"`
+	ErrorCode    string      `json:"error_code,omitempty"`
+	Gateway      bool        `json:"gateway,omitempty"` // the failure looks like the CLI's gateway, not the task
+	Report       *TaskReport `json:"report,omitempty"`
+	// ReportFile is the long report the worker last pointed at (UT-08,
+	// report_file of a progress or result frame), relative to Workdir or
+	// absolute. It stays when the round ends without a result.
+	ReportFile  string `json:"report_file,omitempty"`
+	ReportError string `json:"report_error,omitempty"` // why the reply has no usable report
+	// EmptySearches counts this execution's WebSearch results that ran no
+	// search (FT101-01); the result printout ends with a note about them.
+	EmptySearches int `json:"empty_searches,omitempty"`
+	// Executable is the loomd binary that started the task; a drained queued
+	// task uses it so any process can start it.
+	Executable string `json:"executable,omitempty"`
+	// Attempts counts 429/529 retries already scheduled (v1.25 item 3).
+	Attempts   int        `json:"attempts,omitempty"`
+	RetryAt    *time.Time `json:"retry_at,omitempty"`
+	Dispatched *time.Time `json:"dispatched,omitempty"`
+	// waitBusy retains an observer's runner/chain settling decision through
+	// CLI readiness classification. It is local to the snapshot, never persisted.
+	waitBusy bool
+}
+
+// Ended reports whether the task's runner finished.
+// Busy reports whether the task can still do work on this machine, for a
+// caller that must not let it sleep (BG34-01): queued and not blocked,
+// starting within StartTimeout or with a live runner, running with a live
+// runner, or ended with its check (race or Argo check, queued for a slot or
+// running) still held by a live runner. A record whose runner is gone is
+// not busy even before it is converged.
+func (t TaskMeta) Busy(now time.Time) bool {
+	switch t.Status {
+	case TaskQueued:
+		return t.Outcome != OutcomeBlocked
+	case TaskStarting:
+		return now.Sub(t.Created) < StartTimeout || t.RunnerPID > 0 && taskRunnerAlive(t)
+	case TaskRunning:
+		return t.RunnerPID > 0 && taskRunnerAlive(t)
+	}
+	return t.Check != nil && t.Check.State == checkRunning && t.RunnerPID > 0 && taskRunnerAlive(t)
+}
+
+func (t TaskMeta) Ended() bool {
+	switch t.Status {
+	case TaskDone, TaskFailed, TaskCancelled, TaskCrashed:
+		return true
+	}
+	return false
+}
+
+// TasksDir holds one directory per background task.
+func TasksDir() (string, error) {
+	root, err := store.Root()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(root), "tasks"), nil
+}
+
+func taskDir(id string) (string, error) {
+	if id == "" || strings.ContainsAny(id, `/\`) || id == "." || id == ".." {
+		return "", fmt.Errorf("invalid task id %q", id)
+	}
+	dir, err := TasksDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, id), nil
+}
+
+// TaskFile is the path of one of a task's files: meta.json, prompt.md,
+// output.md (the answer), runner.log or events.jsonl (Codex).
+func TaskFile(id, name string) (string, error) {
+	dir, err := taskDir(id)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, name), nil
+}
+
+// taskKind is tasks/<id>/meta.json (D68). Version 0 is every record A2 and
+// earlier wrote; step 0→1 renames the states used before v1.23 and fills the
+// autonomy every task ran with before roles. A runner may be rewriting the
+// record, so the upgrade happens in memory and lands with the next
+// writeTask under the task lock; a broken record stays in place. Version 2
+// retains the selected model; older writers must not drop it on continuation.
+var taskKind = statefile.Register(statefile.Kind{
+	Text: statefile.UserText,
+	Name: "task-meta", Class: "tasks", Label: "后台任务记录",
+	Root: statefile.StateRoot, Glob: "tasks/*/meta.json", Current: 2, Legacy: 1,
+	Steps: []statefile.Step{{From: 0, Up: upgradeTask0}, {From: 1, Up: statefile.SameShape}}, InPlace: true, Lazy: true,
+})
+
+func upgradeTask0(b []byte) ([]byte, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(b, &m); err != nil || m == nil {
+		return nil, fmt.Errorf("任务记录应是 JSON 对象")
+	}
+	var status string
+	json.Unmarshal(m["status"], &status) //nolint:errcheck // a missing status stays missing
+	if renamed, ok := map[string]string{"pending": TaskStarting, "completed": TaskDone, "stopped": TaskCancelled}[status]; ok {
+		m["status"], _ = json.Marshal(renamed)
+	}
+	var autonomy string
+	json.Unmarshal(m["autonomy"], &autonomy) //nolint:errcheck
+	if autonomy == "" {
+		m["autonomy"], _ = json.Marshal(AutonomyFull)
+	}
+	return json.Marshal(m)
+}
+
+// taskFile is the on-disk form; TaskMeta (the API shape) has no version.
+type taskFile struct {
+	Version int `json:"version"`
+	TaskMeta
+}
+
+// ReadTask reads a task's meta.json.
+func ReadTask(id string) (TaskMeta, error) {
+	t, _, err := readTask(id, false, 0)
+	return t, err
+}
+
+// ReadTaskReadOnly applies the same in-memory migrations without publishing
+// warnings or rewriting the record. Read-only resource projections use it so
+// displaying a task cannot mutate its metadata.
+func ReadTaskReadOnly(id string) (TaskMeta, error) {
+	t, _, err := readTask(id, true, 0)
+	return t, err
+}
+
+// ReadTaskLimited is a read-only metadata query with a hard input bound.
+// It shares ReadTask's state version and accepted-report semantics.
+func ReadTaskLimited(id string, limit int64) (TaskMeta, int64, error) {
+	if limit <= 0 {
+		return TaskMeta{}, 0, fmt.Errorf("invalid task read limit")
+	}
+	return readTask(id, false, limit)
+}
+
+// All three reads share version decoding and outcome projection. Inbox uses
+// quiet reads; bounded search retains its regular-file and byte accounting.
+func readTask(id string, readOnly bool, limit int64) (TaskMeta, int64, error) {
+	var t TaskMeta
+	path, err := TaskFile(id, "meta.json")
+	if err != nil {
+		return t, 0, err
+	}
+	var doc statefile.Doc
+	var n int64
+	if readOnly {
+		doc, err = taskKind.LoadReadOnly(path)
+	} else if limit > 0 {
+		doc, n, err = taskKind.LoadLimit(path, limit)
+	} else {
+		doc, err = taskKind.Load(path)
+	}
+	if err != nil {
+		return t, n, err
+	}
+	if doc.Data == nil {
+		return t, n, os.ErrNotExist
+	}
+	if err := json.Unmarshal(doc.Data, &t); err != nil {
+		return t, n, &statefile.UnreadableError{Kind: taskKind, Path: path, Err: err, ReadOnly: readOnly}
+	}
+	t.Outcome = taskOutcome(t)
+	return t, n, nil
+}
+
+func writeTask(t TaskMeta) error {
+	t.Outcome = taskOutcome(t)
+	path, err := TaskFile(t.ID, "meta.json")
+	if err != nil {
+		return err
+	}
+	// A task whose directory was removed (cleaned up, or a test's temp
+	// home) stays gone: a late runner write must not bring back a
+	// directory holding only meta.json.
+	if _, err := os.Stat(filepath.Dir(path)); err != nil {
+		return err
+	}
+	return taskKind.Write(path, taskFile{Version: taskKind.Current, TaskMeta: t})
+}
+
+// The lock file stays in place: locking meta.json would lock the inode that
+// writeTask replaces. Each caller opens its own descriptor for flock.
+// The purge of internal data rewrites a task record under its lock
+// (BG212-02): the runner may be writing it.
+var _ = statefile.LockText(taskKind.Name, func(path string, fn func() error) error {
+	return withTaskLock(filepath.Base(filepath.Dir(path)), fn)
+})
+
+func withTaskLock(id string, change func() error) error {
+	return withTaskFileLock(id, syscall.LOCK_EX, change)
+}
+
+func withTaskLockContext(ctx context.Context, id string, change func() error) error {
+	return withTaskFileLockContext(ctx, id, syscall.LOCK_EX, change)
+}
+
+// Native readers share the generation lock: they only read the runner record
+// and transcript, updating their own Loader's parser. Retry/archive writers
+// retain the exclusive lock, so a reader cannot mix two generations.
+func withTaskReadLock(id string, read func() error) error {
+	return withTaskFileLock(id, syscall.LOCK_SH, read)
+}
+
+func withTaskReadLockContext(ctx context.Context, id string, read func() error) error {
+	return withTaskFileLockContext(ctx, id, syscall.LOCK_SH, read)
+}
+
+func withTaskFileLock(id string, mode int, action func() error) error {
+	return withTaskFileLockContext(context.Background(), id, mode, action)
+}
+
+// Cancellable callers poll flock on their own descriptor; no blocked goroutine
+// survives a cancelled request. Background callers retain the blocking lock.
+func withTaskFileLockContext(ctx context.Context, id string, mode int, action func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	path, err := TaskFile(id, "lock")
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	operation := mode
+	if ctx.Done() != nil {
+		operation |= syscall.LOCK_NB
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err = syscall.Flock(int(f.Fd()), operation)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			return err
+		}
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := action(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func updateTask(id string, change func(*TaskMeta) bool) (TaskMeta, error) {
+	return updateTaskContext(context.Background(), id, change)
+}
+
+func updateTaskContext(ctx context.Context, id string, change func(*TaskMeta) bool) (TaskMeta, error) {
+	var t TaskMeta
+	err := withTaskLockContext(ctx, id, func() error {
+		var err error
+		t, err = ReadTask(id)
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if change(&t) {
+			t.Outcome = taskOutcome(t)
+			return writeTask(t)
+		}
+		return nil
+	})
+	return t, err
+}
+
+func createTaskDir(nextID func() string) (string, string, error) {
+	root, err := TasksDir()
+	if err != nil {
+		return "", "", err
+	}
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return "", "", err
+	}
+	for {
+		id := nextID()
+		dir, err := taskDir(id)
+		if err != nil {
+			return "", "", err
+		}
+		if err := os.Mkdir(dir, 0700); os.IsExist(err) {
+			continue
+		} else if err != nil {
+			return "", "", err
+		}
+		return id, dir, nil
+	}
+}
+
+// ListTasks returns every task, newest first.
+func ListTasks() ([]TaskMeta, error) {
+	dir, err := TasksDir()
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var tasks []TaskMeta
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		t, err := ReadTask(e.Name())
+		if errors.Is(err, os.ErrNotExist) {
+			continue // directory prepared before atomic metadata publication
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read task %s: %w", e.Name(), err)
+		}
+		tasks = append(tasks, t)
+	}
+	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Created.After(tasks[j].Created) })
+	return tasks, nil
+}
+
+// ListTasksLenient is ListTasks for consumers that must keep working when one
+// task directory is damaged (the notification poller). It returns every task
+// it could read plus a joined error naming the broken records; a directory
+// that cannot be listed at all is still a hard error.
+func ListTasksLenient() ([]TaskMeta, error) {
+	return listTasksLenient(false)
+}
+
+func listTasksLenient(readOnly bool) ([]TaskMeta, error) {
+	tasks, broken, err := listTaskRecords(readOnly)
+	if err != nil {
+		return nil, err
+	}
+	var problems []error
+	for _, problem := range broken {
+		problems = append(problems, problem.err)
+	}
+	return tasks, errors.Join(problems...)
+}
+
+type taskReadProblem struct {
+	id  string
+	err error
+}
+
+// listTasksChecked keeps per-record failures separate from a directory read
+// failure, so caller identification can refuse only a damaged caller record.
+func listTasksChecked() ([]TaskMeta, []taskReadProblem, error) {
+	return listTaskRecords(false)
+}
+
+func listTaskRecords(readOnly bool) ([]TaskMeta, []taskReadProblem, error) {
+	dir, err := TasksDir()
+	if err != nil {
+		return nil, nil, err
+	}
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	var tasks []TaskMeta
+	var problems []taskReadProblem
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		t, _, err := readTask(e.Name(), readOnly, 0)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			path, _ := TaskFile(e.Name(), "meta.json")
+			problems = append(problems, taskReadProblem{e.Name(), fmt.Errorf("任务 %s（%s）：%w", e.Name(), path, err)})
+			continue
+		}
+		tasks = append(tasks, t)
+	}
+	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Created.After(tasks[j].Created) })
+	return tasks, problems, nil
+}
+
+// errNoProfile reports that cli matches no profile in the current list. It is
+// distinct from an ambiguity error, which a detection pass cannot resolve.
+var errNoProfile = errors.New("no such profile")
+
+// matchProfile matches cli to a profile by exact name, a unique
+// case-insensitive name, or a unique command. It never runs detection.
+func matchProfile(cli string, profiles []model.Profile) (model.Profile, error) {
+	for _, p := range profiles {
+		if p.Name == cli {
+			return p, nil
+		}
+	}
+	var named []model.Profile
+	for _, p := range profiles {
+		if strings.EqualFold(p.Name, cli) {
+			named = append(named, p)
+		}
+	}
+	if len(named) == 1 {
+		return named[0], nil
+	}
+	if len(named) > 1 {
+		return model.Profile{}, fmt.Errorf("ambiguous profile %q; use its exact case-sensitive name", cli)
+	}
+	var matches []model.Profile
+	for _, p := range profiles {
+		if strings.EqualFold(p.Command, cli) {
+			matches = append(matches, p)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		return model.Profile{}, fmt.Errorf("ambiguous CLI %q; select its exact profile name", cli)
+	}
+	return model.Profile{}, errNoProfile
+}
+
+// LookupProfile finds a profile without starting or waiting for a CLI
+// detection pass. Request handlers that only render a list (GET /api/roles)
+// use it so a page read never blocks on probing the user's PATH; a CLI
+// installed since the last detection appears after the background refresh,
+// exactly like GET /api/agents/profiles.
+func LookupProfile(cli string) (model.Profile, bool) {
+	profiles, err := Profiles()
+	if err != nil {
+		return model.Profile{}, false
+	}
+	return MatchProfile(cli, profiles)
+}
+
+// MatchProfile resolves cli against a profile list the caller already loaded.
+// It has the same name/command matching as LookupProfile but never reloads the
+// catalog, so a caller that needs many tiers can keep one catalog read and its
+// error instead of folding a config failure into "profile missing".
+func MatchProfile(cli string, profiles []model.Profile) (model.Profile, bool) {
+	p, err := matchProfile(cli, profiles)
+	return p, err == nil
+}
+
+// TaskProfile finds the profile a task runs on by its name or command. A
+// name not found waits for one detection pass: a task runner or a first
+// `loomd task start` may have no detection result yet. Request paths must use
+// LookupProfile instead.
+func TaskProfile(cli string) (model.Profile, error) {
+	profiles, err := Profiles()
+	if err != nil {
+		return model.Profile{}, err
+	}
+	for pass := 0; pass < 2; pass++ {
+		p, err := matchProfile(cli, profiles)
+		if err == nil {
+			return p, nil
+		}
+		if !errors.Is(err, errNoProfile) {
+			return model.Profile{}, err
+		}
+		if pass == 0 {
+			DetectCLIsNow()
+			if profiles, err = Profiles(); err != nil {
+				return model.Profile{}, err
+			}
+		}
+	}
+	var names []string
+	for _, p := range profiles {
+		names = append(names, p.Command)
+	}
+	return model.Profile{}, apierr.Wrap(fmt.Errorf("unknown CLI %q; use one of %s", cli, strings.Join(names, ", ")),
+		"unknown_cli", "没有叫「"+cli+"」的 CLI 配置（可能已卸载或改名），可用："+strings.Join(names, "、"))
+}
+
+// TaskSpec describes a task to start.
+type TaskSpec struct {
+	CLI      string // profile name or command; empty takes the role's
+	Role     string
+	Tier     string // selects a configured model tier; role still supplies autonomy
+	Model    string // explicit native --model / -m, retained for continuations
+	Autonomy string // empty takes the role's, else full
+	Name     string
+	Workdir  string
+	Prompt   string
+	// Worktree asks for a new Argo-managed worktree on this branch. Base is
+	// the ref it starts from (default: the repository's current branch).
+	Worktree string
+	Base     string
+	// Sparse (--sparse, with Worktree) makes the new checkout partial: the
+	// name of one of the repository's saved presets, or a comma-separated
+	// list of repository-relative directories. Empty: a full checkout.
+	Sparse string
+	// BaseCommit pins the commit Worktree starts from instead of resolving Base
+	// again (a race resolves --base once for all its members).
+	BaseCommit string
+	// ReuseWorktree continues a task's existing worktree (send / --again)
+	// instead of creating another one.
+	ReuseWorktree *TaskWorktree
+	// SkipWorktreeSetup starts the task even when a new worktree's configured
+	// initialisation failed. It never skips a still-running initialisation.
+	SkipWorktreeSetup bool
+	// AdoptWorktree records the existing linked worktree Workdir as the
+	// task's worktree (UT-04): Base is its base ref, nothing is created.
+	AdoptWorktree bool
+	// Handoff (--again only) gives the new CLI a handoff of the family's
+	// work so far instead of the original prompt (UT-11).
+	Handoff bool
+	// ForceShared starts a writer although a live interactive Argo Agent
+	// works in the same checkout (UT-04); writers among tasks stay exclusive.
+	ForceShared bool
+	// With lists shared-rule files prepended to the prompt in order.
+	With []string
+	// WithMeta records already-prepared rule files (used by --again, whose
+	// prompt already contains them).
+	WithMeta []TaskWithFile
+	// After lists prerequisite execution ids.
+	After []string
+	// Race marks the task as a member of a same-task race (v1.36).
+	Race *TaskRace
+	Run  string // the team it joins; empty takes LOOM_RUN_ID
+	Team string // a named group for tasks without a leader run (UT-01)
+	// Priority is "high", "normal" or "" (the role's, else normal).
+	Priority string
+	// Origin marks a non-user launcher (TaskOriginSchedule). It is copied to
+	// the task record and never inferred from the name.
+	Origin string
+	Prev   string
+	Again  string
+	// AddDirs are absolute, existing directories passed to a Claude CLI as
+	// --add-dir.
+	AddDirs []string
+	// AutoLimit is the --auto-continue budget (0–maxAutoContinue); AutoLeft
+	// what this execution may still spend. AutoRound, AutoReason and
+	// NotBefore describe an automatic continuation (autocontinue.go).
+	AutoLimit  int
+	AutoLeft   int
+	AutoRound  int
+	AutoReason string
+	NotBefore  *time.Time
+	// SessionID with Resume continues that native session (loomd task send).
+	SessionID  string
+	Resume     bool
+	TaskID     string
+	NativeHome string
+	HomeSource string
+	InReplyTo  string
+
+	// Check is the Argo check (--check); nil takes the repository's or the
+	// role's default (resolveTaskCheck).
+	Check *TaskCheckSpec
+}
+
+// checkTaskProfile is what a profile must satisfy before it can run a
+// background task at the given autonomy.
+func checkTaskProfile(p model.Profile, cwd, autonomy string) error {
+	if p.Engine != "claude" && p.Engine != "codex" {
+		return fmt.Errorf("%s (engine %s) cannot run background tasks; use a Claude or Codex CLI", p.Name, p.Engine)
+	}
+	if !p.Alias {
+		if _, err := Executable(p); err != nil {
+			return err
+		}
+	}
+	if err := ValidateWrapperAutonomy(p, cwd, autonomy, nil); err != nil {
+		return err
+	}
+	return validateTaskProfile(p, autonomy)
+}
+
+// resumeHomeError keeps the home refusal while separating an unavailable
+// recorded directory from a changed effective home. Only paths and their
+// resolution sources are reported, never the native environment or credentials.
+func resumeHomeError(spec TaskSpec, currentHome, currentSource string) error {
+	recordedSource := spec.HomeSource
+	if recordedSource == "" {
+		recordedSource = "not recorded"
+	}
+	values := fmt.Sprintf("recorded=%q (home_source=%s), current=%q (home_source=%s)", spec.NativeHome, recordedSource, currentHome, currentSource)
+	info, err := os.Stat(spec.NativeHome)
+	if err == nil && !info.IsDir() {
+		err = errors.New("recorded path is not a directory")
+	}
+	if err != nil {
+		return apierr.Wrap(fmt.Errorf("native_home unavailable: %s; recorded home check: %w; restore the recorded home and its original profile or environment before resuming, or start a new task", values, err),
+			"native_home_unavailable", "任务记录的会话目录不可用，不能续跑；请按详情恢复该目录和原 home 配置，或新开任务")
+	}
+	return apierr.Wrap(fmt.Errorf("native_home changed: %s; recorded directory exists; restore the recorded home through the original profile or environment before resuming, or start a new task", values),
+		"native_home_changed", "当前有效 home 与任务记录不同，不能续跑；请按详情恢复记录的 home，或新开任务")
+}
+
+// StartTaskSpec records a task and starts its runner in the background,
+// detached from the caller's terminal and process group.
+func StartTaskSpec(spec TaskSpec, executable string) (TaskMeta, error) {
+	// Refuse a forbidden caller before creating worktrees or other launch
+	// resources. Recheck under the queue lock before recording the task.
+	callers, err := ListTasks()
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	parent := TaskMeta{Run: spec.Run, Team: spec.Team}
+	if err := recordTaskSpecParent(&parent, callers, spec); err != nil {
+		return TaskMeta{}, err
+	}
+	spec, err = resolveTaskTier(spec)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	var role Role
+	var superseded []string // queued checks this continuation cancels once sent (BG217-01)
+	if spec.Role != "" && !spec.Resume {
+		var err error
+		role, err = FindRole(spec.Role)
+		if err != nil {
+			return TaskMeta{}, err
+		}
+		spec.Role = role.Name
+		if spec.CLI == "" {
+			spec.CLI = role.CLI
+		}
+		if spec.Autonomy == "" {
+			spec.Autonomy = role.Autonomy
+		}
+		if spec.Priority == "" {
+			spec.Priority = role.Priority
+		}
+	}
+	if spec.CLI == "" {
+		return TaskMeta{}, errors.New("--role, --cli or --tier is required")
+	}
+	if spec.Priority, err = normalPriority(spec.Priority); err != nil {
+		return TaskMeta{}, &control.Error{Msg: "--priority: " + err.Error(), Code: control.CodeUsage}
+	}
+	if spec.Autonomy, err = capTaskAutonomy(spec.Autonomy); err != nil {
+		return TaskMeta{}, err
+	}
+	if spec.Autonomy == "" {
+		spec.Autonomy = AutonomyFull
+	}
+	if !ValidAutonomy(spec.Autonomy) {
+		return TaskMeta{}, fmt.Errorf("unknown autonomy %q (full, workspace-shell, workspace, readonly)", spec.Autonomy)
+	}
+	p, err := TaskProfile(spec.CLI)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	p, err = taskModelProfile(p, spec.Model)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	addDirs, err := checkAddDirs(p, spec.AddDirs)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	if err := checkAutoContinue(spec.AutoLimit); err != nil {
+		return TaskMeta{}, err
+	}
+	if err := CheckTaskTeam(spec.Team); err != nil {
+		return TaskMeta{}, err
+	}
+	if strings.TrimSpace(spec.Prompt) == "" {
+		return TaskMeta{}, errors.New("the task needs a prompt")
+	}
+	if len(spec.WithMeta) == 0 && len(spec.With) > 0 {
+		var err error
+		if spec.Prompt, spec.WithMeta, err = prependSharedRules(spec.Prompt, spec.With); err != nil {
+			return TaskMeta{}, err
+		}
+	}
+	workdir, err := filepath.Abs(spec.Workdir)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	workdir, err = filepath.EvalSymlinks(workdir)
+	if err != nil {
+		return TaskMeta{}, fmt.Errorf("task workdir: %w", err)
+	}
+	if spec.Worktree != "" && spec.ReuseWorktree != nil {
+		return TaskMeta{}, errors.New("--worktree 不能和复用已有工作树同时使用")
+	}
+	if spec.AdoptWorktree && (spec.Worktree != "" || spec.ReuseWorktree != nil) {
+		return TaskMeta{}, errors.New("--adopt-worktree 不能和 --worktree 或复用已有工作树同时使用")
+	}
+	// A task bound to a worktree holds its repository's mutation lock until
+	// its record exists. `worktree remove` takes the same lock, so it can
+	// neither delete a checkout that is still being created nor start its
+	// cleanup after a send/--again has validated and reused that checkout.
+	if spec.Worktree != "" || spec.ReuseWorktree != nil || spec.AdoptWorktree {
+		unlock, err := LockWorktreeMutation(workdir)
+		if err != nil {
+			return TaskMeta{}, err
+		}
+		defer unlock()
+	}
+	if spec.Worktree == "" && !spec.AdoptWorktree && spec.Base != "" {
+		return TaskMeta{}, errors.New("--base 只能和 --worktree 或 --adopt-worktree 一起使用")
+	}
+	if spec.Sparse != "" && spec.Worktree == "" {
+		return TaskMeta{}, errors.New("--sparse 只能和 --worktree 一起使用")
+	}
+	worktree := spec.ReuseWorktree
+	var localFF *workspace.FastForward
+	if spec.AdoptWorktree {
+		if worktree, err = planAdoptedWorktree(workdir, spec.Base); err != nil {
+			return TaskMeta{}, err
+		}
+	} else if spec.Worktree != "" {
+		root, err := LoadTaskWorktreeRoot()
+		if err != nil {
+			return TaskMeta{}, err
+		}
+		// WF-FF: keep the repository's local default branch current before the
+		// default base is resolved, so the new worktree starts from its new
+		// tip. A pinned base (race members) already decided its commit, and an
+		// explicit --base had its own fetch decision.
+		if spec.Base == "" && spec.BaseCommit == "" {
+			if top := gitx.Toplevel(workdir); top != "" {
+				localFF = workspace.SyncLocalDefault(context.Background(), top)
+			}
+		}
+		if worktree, err = planTaskWorktreeAtSparse(workdir, spec.Worktree, spec.Base, spec.BaseCommit, root, spec.Sparse); err != nil {
+			return TaskMeta{}, err
+		}
+		workdir = worktree.Path
+	} else if worktree != nil {
+		if err := checkReusableWorktree(worktree); err != nil {
+			return TaskMeta{}, err
+		}
+		// send/--again must not edit the checkout while this race member's
+		// --check command is still running there.
+		if superseded, err = checkWorktreeChecksIdle(worktree.Path, spec.TaskID); err != nil {
+			return TaskMeta{}, err
+		}
+		workdir = worktree.Path
+	}
+	if err := checkTaskProfile(p, workdir, spec.Autonomy); err != nil {
+		return TaskMeta{}, err
+	}
+	if worktree == nil && (spec.Prev != "" || spec.Again != "") {
+		// The same rule for a continuation in an ordinary checkout.
+		if superseded, err = checkWorktreeChecksIdle(workdir, spec.TaskID); err != nil {
+			return TaskMeta{}, err
+		}
+	}
+	// A new worktree does not exist yet; its repository holds the default.
+	checkRepo := workdir
+	if worktree != nil {
+		checkRepo = worktree.Repo
+	}
+	check, err := resolveTaskCheck(spec, role, checkRepo)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	writeRoot := ""
+	if spec.Autonomy != AutonomyReadonly {
+		if writeRoot, err = checkoutWriteRoot(workdir); err != nil {
+			return TaskMeta{}, err
+		}
+	}
+	nativeHome, homeSource, err := taskHome(p)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	createdWorktree := false
+	if spec.Worktree != "" {
+		if err := createTaskWorktree(worktree); err != nil {
+			return TaskMeta{}, err
+		}
+		createdWorktree = true
+		// The Agent must not start in a checkout whose initialisation failed.
+		// LD tasks wait here; web-launched Agents are gated by the server.
+		if err := prepareTaskWorktree(worktree, spec.SkipWorktreeSetup); err != nil {
+			if rbErr := rollbackTaskWorktreeLocked(worktree); rbErr != nil {
+				err = errors.Join(err, rbErr)
+			}
+			return TaskMeta{}, err
+		}
+	}
+	if spec.Resume {
+		if spec.NativeHome == "" {
+			return TaskMeta{}, errors.New("native_home was not recorded for this wrapper; declare profile.native_home before starting a new task; original files are retained")
+		}
+		if nativeHome == "" {
+			return TaskMeta{}, EffectiveHomeError(p)
+		}
+		if !paths.SameDir(spec.NativeHome, nativeHome) {
+			return TaskMeta{}, resumeHomeError(spec, nativeHome, homeSource)
+		}
+	}
+	limits, err := LoadTaskLimits()
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	// The scope probe (systemd-run calls, once per process) before the start
+	// clock: it is the host's, not this task's startup (StartTimeout).
+	scopeProbe()
+	now := time.Now().UTC()
+	t := TaskMeta{
+		Name:        model.Clip(model.OneLine(firstNonEmpty(spec.Name, promptTitle(spec.Prompt))), 40),
+		CLI:         p.Command,
+		Engine:      p.Engine,
+		Role:        spec.Role,
+		Model:       spec.Model,
+		Autonomy:    spec.Autonomy,
+		Run:         firstNonEmpty(spec.Run, os.Getenv("LOOM_RUN_ID")),
+		Team:        spec.Team,
+		Priority:    spec.Priority,
+		Origin:      spec.Origin,
+		SessionID:   spec.SessionID,
+		Resume:      spec.Resume,
+		Prev:        spec.Prev,
+		Again:       spec.Again,
+		Workdir:     workdir,
+		Worktree:    worktree,
+		FastForward: localFF,
+		With:        spec.WithMeta,
+		After:       spec.After,
+		AddDirs:     addDirs,
+		AutoLimit:   spec.AutoLimit, AutoContinue: spec.AutoLeft, AutoRound: spec.AutoRound, AutoReason: spec.AutoReason, NotBefore: spec.NotBefore,
+		Race:       spec.Race,
+		CheckSpec:  check,
+		Status:     TaskStarting,
+		Created:    now,
+		Executable: executable,
+		Profile:    p.Name, NativeHome: nativeHome, HomeSource: homeSource, WriteRoot: writeRoot, TaskID: spec.TaskID,
+		ProtocolVersion: TaskProtocolVersion, Coordination: &TaskCoordination{Messages: []TaskMessage{}}, InReplyTo: spec.InReplyTo,
+	}
+	t.ForceShared = spec.ForceShared
+	if p.Engine == "claude" && t.SessionID == "" {
+		t.SessionID = store.UUID()
+	}
+	err = withQueueLock(func() error {
+		tasks, err := ListTasks()
+		if err != nil {
+			return err
+		}
+		for i := range tasks {
+			if !tasks[i].Ended() && tasks[i].Status != TaskQueued {
+				tasks[i], err = RefreshTask(tasks[i].ID)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if err := recordTaskSpecParent(&t, tasks, spec); err != nil {
+			return err
+		}
+		if err := checkTaskOwnership(tasks, t); err != nil {
+			return err
+		}
+		// A scheduled round is the user's own standing order; it keeps
+		// running beside their open Agents as before.
+		if !spec.ForceShared && t.Origin != TaskOriginSchedule {
+			if err := checkInteractiveWriters(t); err != nil {
+				return err
+			}
+		}
+		if err := validateTaskAfter(tasks, t); err != nil {
+			return err
+		}
+		if spec.Prev != "" {
+			orig, err := ReadTask(spec.Prev)
+			if err != nil {
+				return err
+			}
+			if !orig.Ended() {
+				return fmt.Errorf("task %s is still %s; wait before sending", orig.ID, orig.Status)
+			}
+			if orig.ProtocolVersion != TaskProtocolVersion {
+				return errors.New("historical task protocol is unsupported; original files are retained")
+			}
+			if !continuationIdentity(orig, t) {
+				return errors.New("continuation identity/profile/autonomy changed; use the original execution configuration")
+			}
+			if t.AutoReason != "" && (!isAutomaticSuccessor(orig, t) || !orig.AutoPending || autoContinueReason(orig) != t.AutoReason || orig.AutoError == autoCancelled) {
+				return fmt.Errorf("task %s automatic continuation is no longer pending", orig.ID)
+			}
+			if q := pendingTaskQuestion(orig); q != nil {
+				if spec.InReplyTo != q.ID {
+					return fmt.Errorf("task needs answer to question %s", q.ID)
+				}
+			} else if spec.InReplyTo != "" {
+				return errors.New("question does not belong to this execution")
+			}
+			for _, other := range tasks {
+				if other.Prev == orig.ID {
+					return fmt.Errorf("task %s already has successor %s; continue from that execution%s", orig.ID, other.ID, latestRoundHint(tasks, orig))
+				}
+			}
+			// An --again round belongs to the family without being a Prev successor.
+			if hint := latestRoundHint(tasks, orig); hint != "" {
+				return fmt.Errorf("task %s is not the latest execution of its family%s", orig.ID, hint)
+			}
+		}
+		// Decide before the record exists: a load that cannot be read is an
+		// error for the caller, not a failed task.
+		admit := admission{limits: limits}
+		if len(t.After) == 0 {
+			if t.QueueReason, t.QueueMessage, err = admit.hold(activeTasks(tasks, time.Now()), t); err != nil {
+				return err
+			}
+		}
+		id, dir, err := createTaskDir(func() string {
+			unique := store.NewID()
+			return fmt.Sprintf("t%s-%s", now.Format("0102-150405"), unique[len(unique)-8:])
+		})
+		if err != nil {
+			return err
+		}
+		t.ID = id
+		if t.TaskID == "" {
+			t.TaskID = id
+		}
+		if err := os.WriteFile(filepath.Join(dir, "prompt.md"), []byte(spec.Prompt), 0600); err != nil {
+			return err
+		}
+		if err := supersededChecksQueued(superseded); err != nil {
+			return err
+		}
+		if len(t.After) > 0 || t.QueueReason != "" {
+			t.Status = TaskQueued
+			if err := writeTask(t); err != nil {
+				return err
+			}
+			cancelSupersededChecks(superseded)
+			return nil
+		}
+		if err := writeTask(t); err != nil {
+			return err
+		}
+		if t, err = spawnTaskRunner(t); err != nil {
+			return err
+		}
+		cancelSupersededChecks(superseded)
+		admit.admitted()
+		return nil
+	})
+	if err != nil {
+		if t.ID != "" {
+			if _, readErr := ReadTask(t.ID); readErr == nil {
+				return t, failTask(t, err)
+			}
+		}
+		if createdWorktree {
+			if rbErr := rollbackTaskWorktreeLocked(worktree); rbErr != nil {
+				err = errors.Join(err, rbErr)
+			}
+		}
+		return t, err
+	}
+	// A dependency-gated task is written as queued. Drain now so an already
+	// satisfied chain starts without waiting for another command or a runner.
+	if t.Status == TaskQueued {
+		if err := DrainQueue(); err != nil {
+			return t, err
+		}
+		// Report the state after the drain: a satisfied dependency chain may
+		// already be running.
+		if fresh, err := ReadTask(t.ID); err == nil {
+			t = fresh
+		}
+	}
+	return t, nil
+}
+
+// recordTaskSpecParent checks explicit selections against inherited identity.
+// LOOM_RUN_ID is a process claim, not an explicit TaskSpec.Run selection: a
+// resumed Lead's current run may legitimately continue an older team run.
+func recordTaskSpecParent(next *TaskMeta, tasks []TaskMeta, spec TaskSpec) error {
+	parent := *next
+	if err := recordTaskParent(&parent, tasks, firstNonEmpty(spec.Prev, spec.Again)); err != nil {
+		return err
+	}
+	if spec.Run != "" && spec.Run != parent.Run {
+		return &control.Error{Msg: fmt.Sprintf("--run %q conflicts with inherited run %q", spec.Run, parent.Run), Code: control.CodeUsage}
+	}
+	if spec.Team != "" && spec.Team != parent.Team {
+		return &control.Error{Msg: fmt.Sprintf("--team %q conflicts with inherited team %q", spec.Team, parent.Team), Code: control.CodeUsage}
+	}
+	*next = parent
+	return nil
+}
+
+// recordTaskParent uses launcher process identity, never a prompt, role, or
+// LOOM_TASK_ID claim. A continuation keeps its original delegation even if
+// another process starts this round. StartTaskSpec refreshes the task listing
+// under the queue lock before recording it.
+func recordTaskParent(next *TaskMeta, tasks []TaskMeta, continuation string) error {
+	owners := taskProcessOwners(os.Getpid(), tasks)
+	if err := checkTaskDelegation(owners); err != nil {
+		return err
+	}
+	var parent *TaskMeta
+	lead := ""
+	if len(owners) != 0 {
+		if len(owners) == 1 || owners[0].pid != owners[1].pid {
+			parent = &owners[0].task
+		} else {
+			// An ambiguous parent must not let a claimed Run replace the
+			// caller's recorded team. Its hierarchy remains unrecorded.
+			for _, owner := range owners[1:] {
+				if owner.task.Run != owners[0].task.Run || owner.task.Team != owners[0].task.Team {
+					return fmt.Errorf("ambiguous task caller team")
+				}
+			}
+			next.Run, next.Team = owners[0].task.Run, owners[0].task.Team
+		}
+	} else {
+		var err error
+		lead, err = AgentRunFromPeer(os.Getpid())
+		if err != nil {
+			return err
+		}
+	}
+	if continuation != "" {
+		var orig *TaskMeta
+		for i := range tasks {
+			if tasks[i].ID == continuation {
+				orig = &tasks[i]
+				break
+			}
+		}
+		if orig == nil {
+			return fmt.Errorf("parent execution %s not found", continuation)
+		}
+		// Authorize this invocation before retaining the original round's
+		// parent and level. A continuation does not change its ancestry.
+		for _, owner := range owners {
+			if err := taskRunMatches(*orig, owner.task.Run); err != nil {
+				return err
+			}
+		}
+		if lead != "" {
+			if err := taskRunMatches(*orig, lead); err != nil {
+				return err
+			}
+		}
+		next.ParentTaskID, next.Level = orig.ParentTaskID, orig.Level
+		next.Run, next.Team = orig.Run, orig.Team
+		return nil
+	}
+	if parent != nil {
+		next.ParentTaskID = &parent.ID
+		next.Run, next.Team = parent.Run, parent.Team
+		if parent.Level != nil {
+			level := *parent.Level + 1
+			next.Level = &level
+		}
+	} else if lead != "" {
+		parent, level := "", 1
+		next.ParentTaskID, next.Level, next.Run = &parent, &level, lead
+	}
+	return nil
+}
+
+// runnerStartToken records the identity of the runner we just started. A
+// runner that exits before the token can be read is a zombie; store a token
+// no live process can match so a reused PID is never mistaken for it.
+func runnerStartToken(pid int) string {
+	if start := ProcessStart(pid); start != "" {
+		return start
+	}
+	if processExited(pid) {
+		return "exited"
+	}
+	return ""
+}
+
+// taskExecutable is the loomd binary that runs t's runner (and the queue
+// waker): the one that recorded it, through the install link.
+func taskExecutable(t TaskMeta) (string, error) {
+	executable := install.StablePath(t.Executable)
+	if executable == "" {
+		var err error
+		if executable, err = paths.Executable(); err != nil {
+			return "", err
+		}
+		// A record written before the executable was stored, or by a build
+		// that has since been replaced: the runner must survive pruning.
+		executable = install.StablePath(executable)
+	}
+	return executable, nil
+}
+
+// CheckTaskTeam validates a --team name: one line, 1–40 characters, no
+// slash. Empty means no team.
+func CheckTaskTeam(name string) error {
+	if name == "" {
+		return nil
+	}
+	if model.OneLine(name) != name || strings.TrimSpace(name) != name || utf8.RuneCountInString(name) > 40 || strings.ContainsAny(name, `/\`) {
+		return &control.Error{Msg: fmt.Sprintf("--team 名字 %q 不合法（一行、最多 40 个字符、不含斜杠、首尾无空白）", name), Code: control.CodeUsage}
+	}
+	return nil
+}
+
+// checkAddDirs validates --add-dir: only a Claude CLI has it, and every
+// directory must be an existing absolute path. Errors are usage errors.
+func checkAddDirs(p model.Profile, dirs []string) ([]string, error) {
+	if len(dirs) == 0 {
+		return nil, nil
+	}
+	usage := func(format string, args ...any) error {
+		return &control.Error{Msg: fmt.Sprintf(format, args...), Code: control.CodeUsage}
+	}
+	if p.Engine != "claude" {
+		return nil, usage("--add-dir 只支持 Claude 类 CLI；%s（engine %s）不支持", p.Name, p.Engine)
+	}
+	out := make([]string, 0, len(dirs))
+	for _, dir := range dirs {
+		if !filepath.IsAbs(dir) {
+			return nil, usage("--add-dir 需要绝对路径：%s", dir)
+		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			return nil, usage("--add-dir 目录不可用：%v", err)
+		}
+		if !info.IsDir() {
+			return nil, usage("--add-dir 不是目录：%s", dir)
+		}
+		// Checkouts are compared as real paths; a symlink (or macOS's /tmp)
+		// must not slip past the write-conflict check (TA-2).
+		real, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return nil, usage("--add-dir 目录不可用：%v", err)
+		}
+		out = append(out, real)
+	}
+	return out, nil
+}
+
+// spawnTaskRunner starts `loomd task _run <id>` detached and publishes its
+// PID before the runner can acquire the task lock.
+func spawnTaskRunner(t TaskMeta) (TaskMeta, error) {
+	dir, err := taskDir(t.ID)
+	if err != nil {
+		return t, err
+	}
+	executable, err := taskExecutable(t)
+	if err != nil {
+		return t, err
+	}
+	log, err := os.OpenFile(filepath.Join(dir, "runner.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return t, err
+	}
+	defer log.Close()
+	runner := exec.Command(executable, "task", "_run", t.ID)
+	runner.Env = hostenv.StripTaskHC(os.Environ(), t.Autonomy == AutonomyFull)
+	// Out of the caller's scope: a runner a worker's loomd started must not
+	// count as that worker (D75).
+	inScope(runner, runnerScopeUnit(t.ID))
+	runner.Dir = t.Workdir
+	runner.Stdout, runner.Stderr = log, log
+	runner.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	err = withTaskLock(t.ID, func() error {
+		cur, err := ReadTask(t.ID)
+		if err != nil {
+			return err
+		}
+		if cur.Ended() || cur.Status == TaskQueued {
+			return nil
+		}
+		if err := runner.Start(); err != nil {
+			return err
+		}
+		cur.RunnerPID = runner.Process.Pid
+		cur.RunnerStart = runnerStartToken(cur.RunnerPID)
+		if err := writeTask(cur); err != nil {
+			killErr := runner.Process.Kill()
+			return errors.Join(err, killErr, runner.Wait())
+		}
+		t = cur
+		// Wait in the background instead of Release: a daemon that started
+		// this runner must reap it, or the exited child stays a zombie until
+		// serve itself exits. A short-lived CLI exits first and the runner is
+		// adopted by init, which reaps it as before.
+		go func() { _ = runner.Wait() }()
+		return nil
+	})
+	return t, err
+}
+
+// SendTask continues an ended task's native session with more instructions
+// (loomd task send): a new task on the same CLI, role and directory, in the
+// same team, chained to the original by Prev.
+func SendTask(id, text, executable string) (TaskMeta, error) {
+	return sendTask(id, text, "", executable, false)
+}
+
+// SendTaskWithRoundName is SendTask with an optional display name for only
+// the new execution. force has SendTaskShared's semantics.
+func SendTaskWithRoundName(id, text, roundName, executable string, force bool) (TaskMeta, error) {
+	return sendTaskNamed(id, text, "", roundName, executable, force)
+}
+
+// SendTaskShared is SendTask with --force-shared: the continuation may run
+// beside a live interactive Agent in the same checkout from now on.
+func SendTaskShared(id, text, executable string) (TaskMeta, error) {
+	return sendTask(id, text, "", executable, true)
+}
+
+func sendTask(id, text, question, executable string, force bool) (TaskMeta, error) {
+	return sendTaskNamed(id, text, question, "", executable, force)
+}
+
+func sendTaskNamed(id, text, question, roundName, executable string, force bool) (TaskMeta, error) {
+	orig, err := ReadTask(id)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	if !orig.Ended() {
+		return TaskMeta{}, fmt.Errorf("task %s is still %s; wait for it to end before sending more", id, orig.Status)
+	}
+	if orig.SessionID == "" {
+		return TaskMeta{}, fmt.Errorf("task %s has no native session to resume (it never started one); use --again", id)
+	}
+	if orig.Profile == "" {
+		return TaskMeta{}, errors.New("task has no recorded profile; this historical record cannot be resumed")
+	}
+	if _, err := recordedTaskProfile(orig); err != nil {
+		return TaskMeta{}, err
+	}
+	// Review notes given with `task review --notes` go with the next send,
+	// once (UT-09).
+	family := FamilyID(orig)
+	notes, review, err := pendingReviewNotes(family)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	t, err := StartTaskSpec(TaskSpec{
+		CLI: orig.Profile, Role: orig.Role, Model: orig.Model, Autonomy: orig.Autonomy, Name: firstNonEmpty(roundName, orig.Name), Workdir: orig.Workdir,
+		Prompt: notes + text, Run: orig.Run, Prev: orig.ID, SessionID: orig.SessionID, Resume: true, Origin: orig.Origin,
+		TaskID: firstNonEmpty(orig.TaskID, orig.ID), NativeHome: orig.NativeHome, HomeSource: orig.HomeSource,
+		ReuseWorktree: orig.Worktree, InReplyTo: question, AddDirs: orig.AddDirs,
+		// A continuation the user or lead asks for renews the budget.
+		AutoLimit: orig.AutoLimit, AutoLeft: orig.AutoLimit, Team: orig.Team, Check: orig.CheckSpec, Priority: firstNonEmpty(orig.Priority, "normal"),
+		ForceShared: orig.ForceShared || force,
+	}, executable)
+	if err == nil && notes != "" {
+		if mark := markReviewNotesSent(family, review.Notes.SHA256, t.ID); mark != nil {
+			return t, fmt.Errorf("已发送（带审查意见），但记录「已附上」失败，下一次 send 会再附一次：%w", mark)
+		}
+	}
+	return t, err
+}
+
+// AgainTask dispatches an existing task's prompt once more, by default on
+// the same role or CLI, in the same directory and team (--again).
+func AgainTask(id string, spec TaskSpec, executable string) (TaskMeta, error) {
+	orig, err := ReadTask(id)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	prompt, err := TaskFile(id, "prompt.md")
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	b, err := os.ReadFile(prompt)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	if spec.Role == "" && spec.CLI == "" && spec.Tier == "" {
+		spec.Role, spec.CLI = orig.Role, firstNonEmpty(orig.Profile, orig.CLI)
+		if spec.Model == "" {
+			spec.Model = orig.Model
+		}
+	}
+	if spec.Autonomy == "" {
+		spec.Autonomy = orig.Autonomy
+		if spec.Role != "" {
+			role, err := FindRole(spec.Role)
+			if err != nil {
+				return TaskMeta{}, err
+			}
+			spec.Autonomy = stricterAutonomy(spec.Autonomy, role.Autonomy)
+		}
+	}
+	spec.TaskID = firstNonEmpty(orig.TaskID, orig.ID)
+	spec.Name = firstNonEmpty(spec.Name, orig.Name)
+	if spec.Workdir == "" {
+		spec.Workdir = orig.Workdir
+	}
+	if len(spec.With) > 0 {
+		return TaskMeta{}, errors.New("--again reuses the task's prompt, which already contains --with rules; do not pass --with again")
+	}
+	spec.WithMeta = orig.With
+	if len(spec.After) == 0 {
+		spec.After = orig.After
+	}
+	if len(spec.AddDirs) == 0 {
+		spec.AddDirs = orig.AddDirs
+	}
+	if spec.AutoLimit < 0 {
+		spec.AutoLimit = orig.AutoLimit
+	}
+	if spec.Team == "" {
+		spec.Team = orig.Team
+	}
+	if spec.Priority == "" {
+		spec.Priority = firstNonEmpty(orig.Priority, "normal")
+	}
+	if spec.Check == nil {
+		spec.Check = orig.CheckSpec
+	}
+	spec.AutoLeft = spec.AutoLimit
+	// --again always reuses the same worktree. A different --worktree is an
+	// explicit error instead of silently creating a second checkout.
+	if orig.Worktree != nil {
+		if spec.Worktree != "" && spec.Worktree != orig.Worktree.Branch {
+			return TaskMeta{}, fmt.Errorf("任务已有工作树分支 %s；--again 复用同一个工作树，不能换成 %s", orig.Worktree.Branch, spec.Worktree)
+		}
+		spec.Worktree, spec.ReuseWorktree, spec.Workdir = "", orig.Worktree, orig.Worktree.Path
+	}
+	spec.Prompt, spec.Run, spec.Again = string(b), firstNonEmpty(spec.Run, orig.Run), orig.ID
+	if spec.Handoff {
+		if spec.Prompt, err = handoffPrompt(orig, prompt); err != nil {
+			return TaskMeta{}, err
+		}
+	}
+	spec.Origin = orig.Origin
+	spec.ForceShared = spec.ForceShared || orig.ForceShared
+	return StartTaskSpec(spec, executable)
+}
+
+// taskArgs are the CLI arguments of a headless task run.
+func taskArgs(p model.Profile, t TaskMeta, output string) ([]string, error) {
+	permission, err := AutonomyArgs(p.Engine, t.Autonomy, t.Resume)
+	if err != nil {
+		return nil, err
+	}
+	args := append([]string(nil), p.Args...)
+	switch p.Engine {
+	case "claude":
+		args = append(args, "--print", "--output-format", "stream-json", "--verbose")
+		args = append(args, permission...)
+		args = append(args, fallbackArgs(p)...)
+		for _, dir := range t.AddDirs {
+			args = append(args, "--add-dir", dir)
+		}
+		args = appendClaudePrompt(args, portNote(t.Workdir))
+		if t.Resume {
+			args = append(args, "--resume", t.SessionID)
+		} else {
+			args = append(args, "--session-id", t.SessionID)
+		}
+	case "codex":
+		args = append(args, "exec")
+		if t.Resume {
+			args = append(args, "resume")
+		}
+		args = append(args, "--json", "--skip-git-repo-check")
+		args = append(args, permission...)
+		if note := portNote(t.Workdir); note != "" && !codexOwnInstructions(args, taskCodexHome(t)) {
+			args = append(args, "-c", "developer_instructions="+tomlString(note))
+		}
+		if !t.Resume {
+			args = append(args, "-C", t.Workdir)
+		}
+		args = append(args, "-o", output)
+		if t.Resume {
+			args = append(args, t.SessionID)
+		}
+		args = append(args, "-")
+	default:
+		return nil, fmt.Errorf("unsupported engine %q", p.Engine)
+	}
+	return args, nil
+}
+
+// drainAfterRun is the runner's last DrainQueue; a variable so a test can
+// slow it down.
+var drainAfterRun = DrainQueue
+
+// RunTask is the runner: it runs the task's CLI headless with the prompt
+// and the completion requirements on stdin and records how it ended.
+func RunTask(id string) error {
+	hostenv.Scrub()
+	hostenv.ScrubDaemonHC()
+	initial, err := ReadTask(id)
+	if err != nil {
+		return err
+	}
+	if initial.ProtocolVersion != TaskProtocolVersion {
+		return errors.New("unsupported historical task protocol; original files are retained")
+	}
+	lock, err := taskRunnerLock(id)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	defer func() {
+		// runner.log: a queue that cannot drain must not fail silently.
+		if err := drainAfterRun(); err != nil {
+			fmt.Fprintln(os.Stderr, "argo task: drain queue:", err)
+		}
+	}()
+	ownerBusy := false
+	t, err := updateTask(id, func(t *TaskMeta) bool {
+		if t.Ended() || t.Status == TaskQueued {
+			return false
+		}
+		if taskProcessOwnerAlive(*t) {
+			ownerBusy = true
+			return false
+		}
+		t.RunnerPID = os.Getpid()
+		t.RunnerStart = ProcessStart(t.RunnerPID)
+		if t.StopRequested {
+			finished := time.Now().UTC()
+			t.Status, t.Finished = TaskCancelled, &finished
+		}
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	if ownerBusy {
+		return fmt.Errorf("runner_busy: task %s still has a process owner", id)
+	}
+	if t.Ended() || t.Status == TaskQueued {
+		return nil
+	}
+	for {
+		t, err = runOwnedTaskAttempt(t, lock)
+		// A retryable upstream failure comes back still pending with RetryAt
+		// set; it never passes through "failed", so waiters keep waiting.
+		if err != nil || t.Status != TaskStarting || t.RetryAt == nil {
+			if err == nil {
+				runTaskCheck(t)
+				recordTaskGuard(t)
+				autoContinueTask(t.ID)
+			}
+			return err
+		}
+		if err := waitTaskRetry(t.ID, time.Until(*t.RetryAt)); err != nil {
+			return err
+		}
+		if t, err = ReadTask(id); err != nil || t.Ended() {
+			return err
+		}
+	}
+}
+
+// runTaskAttempt runs the CLI once. t is the task as read before the run.
+func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
+	p, err := recordedTaskProfile(t)
+	if err != nil {
+		return t, failTask(t, err)
+	}
+	promptPath, err := TaskFile(t.ID, "prompt.md")
+	if err != nil {
+		return t, failTask(t, err)
+	}
+	prompt, err := os.ReadFile(promptPath)
+	if err != nil {
+		return t, failTask(t, err)
+	}
+	role := Role{Name: t.Role}
+	if t.Role != "" {
+		if r, err := FindRole(t.Role); err == nil {
+			role = r
+		}
+	}
+	// input.md is the full text the worker received.
+	inputPath, _ := TaskFile(t.ID, "input.md")
+	contextPrompt := "文件引用（仅路径，不授予额外目录权限）：\n原始任务：" + promptPath + "\n完整本轮输入：" + inputPath + "\n\n" + string(prompt)
+	if err := os.WriteFile(inputPath, []byte(TaskInput(role, t, contextPrompt)), 0600); err != nil {
+		return t, failTask(t, err)
+	}
+	in, err := os.Open(inputPath)
+	if err != nil {
+		return t, failTask(t, err)
+	}
+	defer in.Close()
+	output, _ := TaskFile(t.ID, "output.md")
+	if err := prepareTaskRound(t); err != nil {
+		return t, failTask(t, err)
+	}
+	if err := os.Remove(output); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return t, failTask(t, err)
+	}
+	events, _ := TaskFile(t.ID, "events.jsonl")
+	args, err := taskArgs(p, t, output)
+	if err != nil {
+		return t, failTask(t, err)
+	}
+	out, err := os.OpenFile(events, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return t, failTask(t, err)
+	}
+	defer out.Close()
+	// stderr is kept for the shared retry classification; runner.log keeps the
+	// previous behaviour of showing the CLI's stderr next to the runner's own.
+	errPath, _ := TaskFile(t.ID, "stderr.log")
+	errFile, err := os.OpenFile(errPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return t, failTask(t, err)
+	}
+	defer errFile.Close()
+	command, err := Executable(p)
+	if err != nil && !p.Alias {
+		return t, failTask(t, err)
+	}
+	var cmd *exec.Cmd
+	if p.Alias {
+		argv := LoginShellCommand(append([]string{p.Command}, args...))
+		cmd = exec.Command(argv[0], argv[1:]...)
+	} else {
+		cmd = exec.Command(command, args...)
+	}
+	cmd.Dir = t.Workdir
+	streamWriter := &taskStreamWriter{file: out, task: t}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, streamWriter, io.MultiWriter(os.Stderr, errFile)
+	// The task is not a lead and is not observed by any workspace's hooks.
+	cmd.Env = taskIdentityEnvironment(ChildEnvironment(os.Environ()), t)
+	if env, err := ToolMemoryEnv(t.Engine); err != nil {
+		fmt.Fprintf(errFile, "argo: 单条命令内存上限这次没有设置：%v\n", err)
+	} else {
+		cmd.Env = append(cmd.Env, env...)
+	}
+	if env := worktreesetup.EnvForDir(t.Workdir); len(env) > 0 {
+		cmd.Env = append(cmd.Env, env...)
+	}
+	cmd.Env = taskRecordedHomeEnvironment(cmd.Env, t)
+	cmd.Env = hostenv.StripTaskHC(cmd.Env, t.Autonomy == AutonomyFull)
+	// Its own process group, so stopping the task also ends what a wrapper
+	// script started.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Its own systemd scope, which identifies the task to loomd even after
+	// a process of it was adopted (D75).
+	scope, scopeErr := inScope(cmd, taskScopeUnit(t.ID, fmt.Sprintf("r%d", t.Attempts)))
+	err = withTaskLock(t.ID, func() error {
+		cur, err := ReadTask(t.ID)
+		if err != nil {
+			return err
+		}
+		t = cur
+		if t.Ended() {
+			return nil
+		}
+		if t.Status == TaskQueued {
+			return nil
+		}
+		if ctx.Err() != nil && !t.StopRequested {
+			t.StopRequested = true
+			finishLostTaskRunner(&t, context.Cause(ctx))
+			return writeTask(t)
+		}
+		if t.StopRequested {
+			finished := time.Now().UTC()
+			t.Status, t.Finished = TaskCancelled, &finished
+			return writeTask(t)
+		}
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		started := time.Now().UTC()
+		if t.Started == nil {
+			t.Started = &started
+		}
+		t.Status, t.PID, t.RetryAt = TaskRunning, cmd.Process.Pid, nil
+		t.Scope, t.ScopeError = scope, scopeErr
+		t.ProcessStart = ProcessStart(t.PID)
+		if err := writeTask(t); err != nil {
+			// No Wait has started: this owned child's PID itself reserves the
+			// original group number until this signal returns. This proof is
+			// local to launch and cannot be reconstructed from task metadata.
+			killErr := signalTaskGroup(cmd.Process.Pid, syscall.SIGKILL)
+			done := startTaskProcessWait(cmd)
+			waitErr := waitTaskCleanup(done)
+			return errors.Join(err, killErr, waitErr, (&taskCleanup{}).checkScopeEmpty(context.Background(), t))
+		}
+		return nil
+	})
+	if err != nil {
+		if cmd.Process != nil {
+			return t, failTaskCleanup(t.ID, err)
+		}
+		return t, failTask(t, err)
+	}
+	if t.Ended() || t.Status != TaskRunning {
+		return t, nil
+	}
+	if err := waitTaskProcessContext(ctx, t, cmd, taskStopGrace, planTaskRetry); err != nil {
+		return t, err
+	}
+	return ReadTask(t.ID)
+}
+
+const maxTaskRetries = 3
+
+var (
+	// taskRetryBase is the first upstream-error backoff; tests shorten it.
+	taskRetryBase = 5 * time.Second
+	// taskRetryMax caps one backoff.
+	taskRetryMax = time.Minute
+)
+
+// planTaskRetry turns a failed attempt into a scheduled retry when the shared
+// classifier says the model service may recover and the budget allows. It runs
+// under the task lock, before the failure would be recorded. A new Claude
+// session id lets the retry start a fresh native session.
+func planTaskRetry(t *TaskMeta) bool {
+	if t.Autonomy != AutonomyReadonly || t.Attempts >= maxTaskRetries || !retryableTaskFailure(*t) {
+		return false
+	}
+	if pendingTaskQuestion(*t) != nil || t.Coordination != nil && t.Coordination.Error != "" {
+		return false
+	}
+	if t.Coordination != nil {
+		for _, m := range t.Coordination.Messages {
+			if m.Source.Retry == t.Attempts && m.Kind == "blocked" {
+				return false
+			}
+		}
+	}
+	if err := archiveTaskRound(*t); err != nil {
+		t.Error += "; " + err.Error()
+		return false
+	}
+	delay := taskRetryBase << t.Attempts
+	if delay > taskRetryMax {
+		delay = taskRetryMax
+	}
+	at := time.Now().UTC().Add(delay)
+	t.Attempts++
+	t.Status, t.RetryAt = TaskStarting, &at
+	t.setError(fmt.Sprintf("上游暂时不可用，%s 后第 %d 次重试", delay.Round(time.Second), t.Attempts), "", "")
+	t.PID, t.Finished, t.ExitCode = 0, nil, nil
+	t.Scope, t.ScopeError, t.ProcessStart, t.StopSignaled = "", "", "", nil
+	t.StopKilled = nil
+	t.Report, t.ReportError, t.Gateway = nil, "", false
+	if t.Coordination != nil {
+		t.Coordination.Progress = nil
+		t.Coordination.NativeComplete = false
+	}
+	if !t.Resume {
+		t.SessionID = ""
+		if t.Engine == "claude" {
+			t.SessionID = store.UUID()
+		}
+	}
+	return true
+}
+
+// retryableTaskFailure applies the shared API-error classifier to what the
+// attempt reported as its error: stderr, Claude's printed answer (the API error
+// text on failure), and Codex's error events. Codex's whole transcript is not
+// scanned: tool output mentioning 429 or "overloaded" must not re-run the task.
+func retryableTaskFailure(t TaskMeta) bool {
+	var parts []string
+	read := func(name string) string {
+		path, err := TaskFile(t.ID, name)
+		if err != nil {
+			return ""
+		}
+		return string(readTaskTail(path, 256<<10))
+	}
+	parts = append(parts, read("stderr.log"))
+	switch t.Engine {
+	case "claude":
+		// output.md preserves all assistant parts. Native API errors belong
+		// to result.is_error and may follow a progress message there.
+		for _, line := range strings.Split(read("events.jsonl"), "\n") {
+			var ev struct {
+				Type    string `json:"type"`
+				IsError bool   `json:"is_error"`
+				Result  string `json:"result"`
+			}
+			if json.Unmarshal([]byte(line), &ev) == nil && ev.Type == "result" && ev.IsError {
+				parts = append(parts, ev.Result)
+			}
+		}
+	case "codex":
+		for _, line := range strings.Split(read("events.jsonl"), "\n") {
+			var ev struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+				Error   struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if json.Unmarshal([]byte(line), &ev) == nil && (ev.Type == "error" || ev.Type == "turn.failed") {
+				parts = append(parts, ev.Message, ev.Error.Message)
+			}
+		}
+	}
+	return retryableAPIError(strings.Join(parts, "\n"))
+}
+
+func readTaskTail(path string, max int64) []byte {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+	offset := info.Size() - max
+	if offset < 0 {
+		offset = 0
+	}
+	b := make([]byte, info.Size()-offset)
+	n, _ := f.ReadAt(b, offset)
+	return b[:n]
+}
+
+// waitTaskRetry sleeps through the backoff, honoring a stop request.
+func waitTaskRetry(id string, delay time.Duration) error {
+	if delay <= 0 {
+		return nil
+	}
+	deadline := time.Now().Add(delay)
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		t, err := ReadTask(id)
+		if err != nil {
+			return err
+		}
+		if t.Ended() {
+			return nil
+		}
+		if t.StopRequested {
+			_, err = updateTask(id, func(cur *TaskMeta) bool {
+				if cur.Ended() {
+					return false
+				}
+				finished := time.Now().UTC()
+				cur.Status, cur.Finished, cur.RetryAt = TaskCancelled, &finished, nil
+				return true
+			})
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return nil
+		}
+		<-ticker.C
+	}
+}
+
+func failTask(t TaskMeta, cause error) error {
+	_, err := updateTask(t.ID, func(t *TaskMeta) bool {
+		if t.Ended() {
+			return false
+		}
+		finished := time.Now().UTC()
+		t.Status, t.Error, t.Finished = TaskFailed, cause.Error(), &finished
+		if t.StopRequested {
+			t.Status = TaskCancelled
+			t.setError("", "", "")
+		}
+		return true
+	})
+	return errors.Join(cause, err)
+}
+
+// StopTask requests cancellation; the runner ends the group and records stopped.
+func StopTask(id string) error {
+	// Creation and dispatch already take queue -> task. Take the same order,
+	// and retain it while following a persisted automatic handoff.
+	return withQueueLock(func() error { return stopTaskLocked(id) })
+}
+
+func stopTaskLocked(id string) error {
+	t, err := updateTask(id, func(t *TaskMeta) bool {
+		if t.Ended() {
+			// Stopping an ended execution stops its automatic continuation
+			// (UT-02): the pending one is never started, a started one stops.
+			// A check still waiting for its slot is cancelled (BG192-01).
+			changed := false
+			if checkQueued(t.Check) {
+				now := time.Now().UTC()
+				t.Check.State, t.Check.Finished, t.Check.QueueMessage, t.Check.Error = checkCancelled, &now, "", "任务已停止，排队中的复核取消（没有运行）"
+				changed = true
+			}
+			if t.AutoPending || t.AutoContinue > 0 || t.AutoNext != "" {
+				changed = changed || t.AutoPending || t.AutoError != autoCancelled
+				t.AutoPending, t.AutoError = false, autoCancelled
+			}
+			return changed
+		}
+		if t.StopRequested {
+			return false
+		}
+		t.StopRequested = true
+		return true
+	})
+	if err != nil || !t.Ended() {
+		return err
+	}
+	next, err := automaticSuccessor(t)
+	if err != nil || next.ID == "" {
+		return err
+	}
+	return stopTaskLocked(next.ID)
+}
+
+func signalTaskGroup(pid int, signal syscall.Signal) error {
+	err := syscall.Kill(-pid, signal)
+	if errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+	return err
+}
+
+// retry, when set, may turn a failed exit into a scheduled retry under the
+// same lock (v1.25 item 3); it returns true when it did.
+func waitTaskProcess(launched TaskMeta, cmd *exec.Cmd, stopTimeout time.Duration, retry func(*TaskMeta) bool) error {
+	return waitTaskProcessContext(context.Background(), launched, cmd, stopTimeout, retry)
+}
+
+func waitTaskProcessContext(ctx context.Context, launched TaskMeta, cmd *exec.Cmd, stopTimeout time.Duration, retry func(*TaskMeta) bool) error {
+	// This caller exclusively owns the started, not-yet-waited command.
+	// Establish the exited group anchor before allowing Cmd.Wait to reap it.
+	cleanup, err := newTaskCleanup(launched, cmd)
+	if err != nil {
+		// The CLI is still our unreaped child, so its PID cannot be reused.
+		// Abort this failed launch before starting its sole Wait.
+		killErr := signalTaskGroup(cmd.Process.Pid, syscall.SIGKILL)
+		return failTaskCleanup(launched.ID, errors.Join(err, killErr, waitTaskCleanup(startTaskProcessWait(cmd))))
+	}
+	return waitTaskProcessResult(launched, taskProcessResult{
+		pid: cmd.Process.Pid, done: startTaskProcessWait(cmd), cleanup: cleanup,
+		runnerContext: ctx,
+		exitCode:      func() int { return cmd.ProcessState.ExitCode() },
+	}, stopTimeout, retry)
+}
+
+func startTaskProcessWait(cmd *exec.Cmd) <-chan error {
+	// Bound output pipes inherited by detached processes. Their membership in
+	// the task scope does not establish exclusive ownership or permission to kill.
+	cmd.WaitDelay = 2 * taskStopGrace
+	done := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		if writer, ok := cmd.Stdout.(*taskStreamWriter); ok {
+			err = errors.Join(err, writer.finish())
+		}
+		done <- err
+	}()
+	return done
+}
+
+// The process boundary is separate so lifecycle tests supply only data and
+// channels, without launching workers or signalling any real process.
+type taskProcessResult struct {
+	pid           int
+	done          <-chan error
+	exitCode      func() int
+	cleanup       *taskCleanup
+	runnerContext context.Context
+}
+
+func waitTaskProcessResult(launched TaskMeta, process taskProcessResult, stopTimeout time.Duration, retry func(*TaskMeta) bool) error {
+	// Keep the identity captured after Start even if the first lock/read fails.
+	// Later task records supply lifecycle state, never a replacement signal target.
+	id := launched.ID
+	done := process.done
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	cleanup := process.cleanup
+	if cleanup == nil {
+		cleanup = &taskCleanup{}
+	}
+	var waitErr error
+	exited := false
+	ctx := process.runnerContext
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runnerDone := ctx.Done()
+	lostRunner := false
+	for {
+		workerExitedNow := false
+		select {
+		case waitErr = <-done:
+			done, exited = nil, true
+			workerExitedNow = true
+		case <-runnerDone:
+			runnerDone = nil
+		case <-ticker.C:
+		}
+		finished := false
+		err := withTaskLock(id, func() error {
+			t, err := ReadTask(id)
+			if err != nil {
+				return err
+			}
+			if t.PID != process.pid {
+				return fmt.Errorf("task %s worker PID changed from %d to %d", id, process.pid, t.PID)
+			}
+			if t.ID != launched.ID || t.PID != launched.PID || t.ProcessStart != launched.ProcessStart ||
+				t.Attempts != launched.Attempts || t.Scope != launched.Scope {
+				return fmt.Errorf("task %s worker identity changed since launch", id)
+			}
+			if ctx.Err() != nil && !t.StopRequested {
+				t.StopRequested, lostRunner = true, true
+				if err := writeTask(t); err != nil {
+					return err
+				}
+			}
+			if t.StopRequested {
+				beforeTerm, beforeKill := t.StopSignaled, t.StopKilled
+				complete, err := cleanup.advance(&t, time.Now, stopTimeout)
+				if err != nil {
+					return err
+				}
+				if t.StopSignaled != beforeTerm || t.StopKilled != beforeKill {
+					if err := writeTask(t); err != nil {
+						return err
+					}
+				}
+				if !complete && workerExitedNow && cleanup.group != nil {
+					empty, err := cleanup.group.Empty()
+					if err != nil {
+						return err
+					}
+					if empty {
+						if err := cleanup.releaseEmptyGroup(t.PID); err != nil {
+							return err
+						}
+						complete = true
+					}
+				}
+				if !complete {
+					return nil
+				}
+			}
+			if !exited {
+				return nil
+			}
+			if err := cleanup.closeGroup(); err != nil {
+				return err
+			}
+			if err := cleanup.checkScopeEmpty(context.Background(), launched); err != nil {
+				return err
+			}
+			finished = true
+			if t.Ended() {
+				return nil
+			}
+			at := time.Now().UTC()
+			code := process.exitCode()
+			t.Finished, t.ExitCode = &at, &code
+			finishTask(&t, waitErr)
+			if lostRunner {
+				finishLostTaskRunner(&t, context.Cause(ctx))
+			}
+			if t.Status == TaskFailed && retry != nil && retry(&t) {
+				return writeTask(t)
+			}
+			// Waiters keep waiting while the runner continues the session.
+			t.AutoPending = autoContinueReason(t) != ""
+			return writeTask(t)
+		})
+		if err != nil {
+			var killErr error
+			if !exited || cleanup.group != nil {
+				// A failed ownership check stops signalling, including emergency
+				// KILL. Other errors use the same live-identity fence as cancel.
+				if !errors.Is(err, errTaskGroupUnverified) {
+					_, killErr = cleanup.signalGroup(launched, syscall.SIGKILL)
+				}
+			}
+			closeErr := cleanup.closeGroup()
+			if !exited {
+				waitErr = waitTaskCleanup(done)
+			}
+			return failTaskCleanup(id, errors.Join(err, killErr, closeErr, waitErr, cleanup.checkScopeEmpty(context.Background(), launched)))
+		}
+		if finished {
+			return nil
+		}
+	}
+}
+
+func taskProcessAlive(pid int) bool {
+	if pid <= 0 || errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+		return false
+	}
+	// An orphaned CLI can remain a zombie until its new parent reaps it.
+	// procid checks /proc on Linux and kern.proc.pid on Darwin.
+	return !processExited(pid)
+}
+
+func taskStartupAge(t TaskMeta) time.Duration {
+	if t.Dispatched != nil {
+		return time.Since(*t.Dispatched)
+	}
+	return time.Since(t.Created)
+}
+
+// Recheck under the lock before converging a lost runner, leaving a short
+// grace period for startup and the interval between Wait and the final write.
+// A task still starting after StartTimeout is crashed even if its runner
+// lives: the runner checks the state under the lock before it starts the CLI.
+func reconcileTask(t TaskMeta, missingSince *time.Time) (TaskMeta, error) {
+	return reconcileTaskContext(context.Background(), t, missingSince)
+}
+
+func reconcileTaskContext(ctx context.Context, t TaskMeta, missingSince *time.Time) (TaskMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return t, err
+	}
+	if t.Ended() || t.Status == TaskQueued {
+		*missingSince = time.Time{}
+		return t, nil
+	}
+	if t.Status == TaskStarting && t.RetryAt == nil && taskStartupAge(t) > StartTimeout {
+		return updateTaskContext(ctx, t.ID, func(t *TaskMeta) bool {
+			if t.Status != TaskStarting || t.RetryAt != nil || taskStartupAge(*t) <= StartTimeout {
+				return false
+			}
+			finished := time.Now().UTC()
+			t.Status, t.Finished = TaskCrashed, &finished
+			t.setError(fmt.Sprintf("CLI 在 %d 秒内没有启动", int(StartTimeout.Seconds())), "", "cli_start_timeout")
+			return true
+		})
+	}
+	if taskOwnerAlive(t) {
+		*missingSince = time.Time{}
+		if t.StopRequested && !taskRunnerAlive(t) {
+			return reapOrphanWorkerContext(ctx, t)
+		}
+		return t, nil
+	}
+	if missingSince.IsZero() {
+		*missingSince = time.Now()
+	}
+	if time.Since(*missingSince) < taskMissingGrace {
+		return t, nil
+	}
+	// Detached members may outlive both original PIDs. Observe and report them
+	// before publishing a terminal state; birth scope alone cannot authorize a kill.
+	t, pending, err := cleanupOrphanTaskContext(ctx, t)
+	if err != nil || pending {
+		return t, err
+	}
+	return updateTaskContext(ctx, t.ID, func(t *TaskMeta) bool {
+		if t.Ended() || taskOwnerAlive(*t) {
+			*missingSince = time.Time{}
+			return false
+		}
+		finished := time.Now().UTC()
+		status := TaskCrashed
+		message := fmt.Sprintf("task runner %d exited before recording a terminal state", t.RunnerPID)
+		summary, code := "任务执行器在记下结果前退出了", "runner_lost"
+		if t.Status == TaskStarting && t.PID == 0 {
+			message = fmt.Sprintf("runner 在启动 CLI 前退出（runner %d exited before starting the CLI）", t.RunnerPID)
+			summary = "任务执行器在启动 CLI 前退出了"
+		}
+		if t.StopRequested {
+			status, message, summary, code = TaskCancelled, "", "", "" // the stop did what was asked
+		}
+		t.Status, t.Finished = status, &finished
+		t.setError(message, summary, code)
+		return true
+	})
+}
+
+// checkPending reports that t reported_done and its runner has yet to record
+// the Argo check (FT29-01).
+func checkPending(t TaskMeta) bool {
+	return HasCheck(t) && t.Ended() && t.Outcome == OutcomeReportedDone && !CheckSettled(t)
+}
+
+// RereadSettledCheck returns t read again when its check looks unfinished
+// but its runner is gone: the runner may have recorded the result and exited
+// between the caller's read and the liveness probe, and a waiter must return
+// that result, not the stale claim (same rule as checkViewAt). It must not
+// ask HasCheck: on such a stale read a confirmed default looks interrupted
+// (CheckAwaitsConfirm), which would hide the check.
+//
+// A failed re-read is returned (BG60-06): the caller must not present the
+// stale claim as an interrupted check.
+func RereadSettledCheck(t TaskMeta) (TaskMeta, error) {
+	if t.CheckSpec == nil && t.Race == nil || !t.Ended() || t.Outcome != OutcomeReportedDone || t.Check != nil && t.Check.State != checkRunning || t.RunnerPID <= 0 || taskRunnerAlive(t) {
+		return t, nil
+	}
+	cur, err := ReadTask(t.ID)
+	if err != nil {
+		return t, fmt.Errorf("读取任务记录失败：%w", err)
+	}
+	return cur, nil
+}
+
+// ErrWaitTimeout is returned by WaitTasks when tasks are still running.
+var ErrWaitTimeout = errors.New("tasks still running")
+
+// WaitTasks blocks until every task ends, or until timeout passes (0 waits
+// forever) with ErrWaitTimeout. It returns the tasks in the order given.
+func WaitTasks(ids []string, timeout time.Duration) ([]TaskMeta, error) {
+	return waitTasks(ids, timeout, true, false, false)
+}
+
+// WaitTaskResults wakes on a semantic blocker/error as well as completion, so
+// one worker's question never waits behind another worker's long-running CLI.
+func WaitTaskResults(ids []string, timeout time.Duration) ([]TaskMeta, error) {
+	return waitTasks(ids, timeout, false, false, false)
+}
+
+// WaitAnyTask returns as soon as one task is ready (TaskReady), so a lead can
+// review the first finished worker while the others keep running (UT-06).
+func WaitAnyTask(ids []string, timeout time.Duration, processOnly bool) ([]TaskMeta, error) {
+	return waitTasks(ids, timeout, processOnly, true, false)
+}
+
+// TaskReady reports whether a waiter has something to act on: the task ended,
+// or (unless processOnly) it reported something other than running/done, such
+// as a question or a blocker. An ended task whose runner is still at work on
+// it is not ready yet. Wait snapshots retain the reader's busy decision until
+// the caller observes again, including an earlier runner in an automatic chain.
+func TaskReady(t TaskMeta, processOnly bool) bool {
+	return !autoWaiting(t) && TaskExecutionReady(t, processOnly)
+}
+
+// TaskExecutionReady observes this execution, not its automatic successors.
+func TaskExecutionReady(t TaskMeta, processOnly bool) bool {
+	if t.waitBusy || !processOnly && (checkPending(t) || guardPending(t)) || runnerSettling(t, processOnly) {
+		return false
+	}
+	return t.Ended() || !processOnly && t.Outcome != OutcomeRunning && t.Outcome != OutcomeReportedDone
+}
+
+func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen bool) ([]TaskMeta, error) {
+	deadline := time.Now().Add(timeout)
+	ctx := context.Background()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	read, isReady := readForWait, TaskReady
+	if frozen {
+		read, isReady = readExecutionForWait, TaskExecutionReady
+	}
+	var drained time.Time
+	missing := make([]time.Time, len(ids))
+	tasks := make([]TaskMeta, len(ids))
+	for {
+		ended, queued, attention, ready := true, false, false, false
+		for i, id := range ids {
+			t, busy, err := read(id, processOnly)
+			if err != nil {
+				return tasks, err
+			}
+			if busy {
+				t.waitBusy = true
+				tasks[i], ended = t, false
+				continue
+			}
+			if !frozen {
+				// A writer must not hold an observer past its deadline. On
+				// expiry, reread what it published before classifying readiness.
+				next, err := reconcileTaskContext(ctx, t, &missing[i])
+				if err == nil {
+					t = next
+				} else if ctx.Err() != context.DeadlineExceeded || !errors.Is(err, ctx.Err()) {
+					return tasks, err
+				} else {
+					t, busy, err = read(id, processOnly)
+					if err != nil {
+						return tasks, err
+					}
+					if busy {
+						t.waitBusy = true
+						tasks[i], ended = t, false
+						continue
+					}
+				}
+				if t, err = RereadSettledCheck(t); err != nil {
+					return tasks, err
+				}
+			}
+			tasks[i] = t
+			if !frozen && autoWaiting(t) || !processOnly && (checkPending(t) || guardPending(t)) {
+				// Its runner is about to continue it, or still runs the
+				// Argo check whose result the waiter reads: still running.
+				ended = false
+				continue
+			}
+			ended = ended && t.Ended()
+			queued = queued || t.Status == TaskQueued
+			if !processOnly && t.Outcome != OutcomeRunning && t.Outcome != OutcomeReportedDone {
+				attention = true
+			}
+			ready = ready || isReady(t, processOnly)
+		}
+		if !frozen && queued && ctx.Err() == nil && time.Since(drained) >= 2*time.Second {
+			drained = time.Now()
+			if err := DrainQueue(); err != nil {
+				return tasks, err
+			}
+		}
+		if ended || attention || any && ready {
+			return tasks, nil
+		}
+		if timeout > 0 && time.Now().After(deadline) {
+			return tasks, ErrWaitTimeout
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// readForWait is followAutoContinue for a waiter. An ended execution whose
+// runner is still at work on it is busy: the runner may still record the
+// check or the continuation, and it still drains the queue. Once the runner
+// let go, the record is read again so it includes everything it wrote. A
+// process-only waiter does not wait for a running check.
+func readForWait(id string, processOnly bool) (TaskMeta, bool, error) {
+	t, err := followAutoContinue(id)
+	if err != nil || !t.Ended() {
+		return t, false, err
+	}
+	if runnerSettling(t, processOnly) || t.ID != id && chainRunnerBusy(id, t.ID) {
+		return t, true, nil
+	}
+	t, err = followAutoContinue(id)
+	return t, false, err
+}
+
+// chainRunnerBusy reports a runner still at work on an execution of id's
+// automatic-continuation chain before last: it may still be draining the
+// queue after its continuation already ended.
+func chainRunnerBusy(id, last string) bool {
+	for n := 0; id != "" && id != last && n <= maxAutoContinue; n++ {
+		if runnerBusy(id) {
+			return true
+		}
+		t, err := ReadTask(id)
+		if err != nil {
+			return false
+		}
+		next, err := automaticSuccessor(t)
+		if err != nil {
+			return false
+		}
+		id = next.ID
+	}
+	return false
+}
+
+// runnerSettling reports an ended execution whose runner still holds it
+// (runnerBusy); a process-only waiter does not wait for a running check.
+func runnerSettling(t TaskMeta, processOnly bool) bool {
+	return t.Ended() && !(processOnly && t.Check != nil && t.Check.State == checkRunning) && (runnerBusy(t.ID) || taskProcessOwnerAlive(t))
+}
+
+// RefreshTask reads a task and converges a start timeout or a lost runner
+// that is already past its grace period.
+func RefreshTask(id string) (TaskMeta, error) {
+	return RefreshTaskContext(context.Background(), id)
+}
+
+// RefreshTaskContext also cancels any generation-lock wait needed to converge
+// a task. RefreshTask keeps the original background/CLI behaviour.
+func RefreshTaskContext(ctx context.Context, id string) (t TaskMeta, err error) {
+	if err = ctx.Err(); err != nil {
+		return
+	}
+	defer func() {
+		if err == nil {
+			err = ctx.Err()
+		}
+	}()
+	t, err = ReadTask(id)
+	if err != nil {
+		return t, err
+	}
+	since := time.Now().Add(-time.Hour)
+	if t.Status == TaskStarting && t.RetryAt == nil && taskStartupAge(t) <= StartTimeout {
+		// No runner recorded yet: the creator writes the task before it
+		// publishes the runner, so only StartTimeout can say it never started.
+		if t.RunnerPID <= 0 || taskOwnerAlive(t) {
+			return t, nil
+		}
+		// A recorded runner that already exited cannot start the CLI. Apply
+		// the same missing grace as the wait loops instead of waiting for
+		// StartTimeout; a task dispatched less than the grace ago is still
+		// allowed to settle. After the grace, reconcileTask marks it crashed
+		// (or cancelled when a stop was requested).
+		if taskStartupAge(t) < taskMissingGrace {
+			return t, nil
+		}
+		since = time.Now().Add(-taskMissingGrace)
+	}
+	return reconcileTaskContext(ctx, t, &since)
+}
+
+// resolveCommand finds a CLI on PATH, then in ~/.local/bin, where the
+// wrappers live but which agents' non-login shells often leave off PATH.
+func resolveCommand(name string) (string, error) {
+	if path, err := exec.LookPath(name); err == nil {
+		return path, nil
+	}
+	if home, err := os.UserHomeDir(); err == nil && !strings.Contains(name, "/") {
+		path := filepath.Join(home, ".local", "bin", name)
+		if info, err := os.Stat(path); err == nil && !info.IsDir() && info.Mode()&0111 != 0 {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("%s 不在 PATH 上，也没有安装在 ~/.local/bin；先安装它，或用 --cli 选择已安装的 CLI", name)
+}

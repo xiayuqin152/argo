@@ -1,0 +1,149 @@
+package main
+
+import (
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type driftView struct {
+	Components []struct {
+		Name    string `json:"name"`
+		PIDs    []int  `json:"pids"`
+		Current bool   `json:"current"`
+		Deleted bool   `json:"deleted"`
+		Restart string `json:"restart"`
+		Pending bool   `json:"pending"`
+		Waiting string `json:"waiting"`
+	} `json:"components"`
+}
+
+func (e *e2e) components() map[string]int {
+	e.t.Helper()
+	var v driftView
+	if c := e.api(http.MethodGet, "/api/components", nil, &v); c != 200 {
+		e.t.Fatalf("components %d", c)
+	}
+	out := map[string]int{} // name → 1 current, 0 stale, 2 stale+pending
+	for _, c := range v.Components {
+		switch {
+		case c.Current:
+			out[c.Name] = 1
+		case c.Pending:
+			out[c.Name] = 2
+		default:
+			out[c.Name] = 0
+		}
+	}
+	return out
+}
+
+// UD-03 on real processes: after serve moves to a new binary the
+// supervisor and ptyd still run the old one and say so; ptyd restarts only
+// once its last terminal is gone (a terminal opened meanwhile holds it), the
+// supervisor restarts with serve, and both then run the new binary.
+func TestE2EStaleComponentsRestartWhenIdle(t *testing.T) {
+	e := newE2E(t)
+	e.startDaemon()
+	out, err := e.loomd("token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.token = strings.TrimSpace(out)
+	project := filepath.Join(e.base, "home", "project")
+	os.MkdirAll(project, 0700)
+	var ws struct{ ID string }
+	if c := e.project("drift", []string{project}, &ws); c != 200 {
+		t.Fatalf("project %d", c)
+	}
+	var tm term
+	if c := e.api("POST", "/api/terminals", map[string]any{"ws": ws.ID, "cwd": project, "command": []string{"/bin/sh"}}, &tm); c != 200 {
+		t.Fatalf("terminal %d", c)
+	}
+	// An upgrade in place: a new file at the same path, then serve restarts.
+	b, err := os.ReadFile(e.bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.bin+".new", b, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(e.bin+".new", e.bin); err != nil {
+		t.Fatal(err)
+	}
+	old := e.servePID()
+	syscall.Kill(old, syscall.SIGKILL)
+	e.waitServe(30*time.Second, func(pid int) bool { return pid != old })
+	waitUntil(t, 30*time.Second, "serve answers", func() bool { return e.api(http.MethodGet, "/api/health", nil, nil) == 200 })
+	if got := e.components(); got["serve"] != 1 || got["supervise"] != 0 || got["ptyd"] != 0 {
+		t.Fatalf("after the upgrade: %v", got)
+	}
+	var h struct{ Components []map[string]any }
+	if e.api(http.MethodGet, "/api/health", nil, &h); len(h.Components) < 3 {
+		t.Fatalf("health components %v", h.Components)
+	}
+
+	// ptyd waits while it holds a terminal.
+	ptyd := e.ptydPID()
+	if c := e.api(http.MethodPost, "/api/components/ptyd/restart", nil, nil); c != 202 {
+		t.Fatalf("restart ptyd %d", c)
+	}
+	time.Sleep(12 * time.Second) // more than one board tick
+	if got := e.components(); got["ptyd"] != 2 || e.ptydPID() != ptyd {
+		t.Fatalf("ptyd restarted with a live terminal: %v", got)
+	}
+	if c := e.api(http.MethodDelete, "/api/terminals/"+tm.ID, nil, nil); c != 200 && c != 204 {
+		t.Fatalf("close terminal %d", c)
+	}
+	waitUntil(t, 40*time.Second, "ptyd on the new binary", func() bool { return e.components()["ptyd"] == 1 })
+	if e.ptydPID() == ptyd {
+		t.Fatal("ptyd pid unchanged")
+	}
+
+	// The supervisor restarts with serve.
+	sup := e.supervisorPID()
+	if c := e.api(http.MethodPost, "/api/components/supervise/restart", nil, nil); c != 202 {
+		t.Fatalf("restart supervise %d", c)
+	}
+	waitUntil(t, 60*time.Second, "a new supervisor", func() bool { p := e.supervisorPID(); return p > 0 && p != sup })
+	waitUntil(t, 30*time.Second, "serve back", func() bool { return e.api(http.MethodGet, "/api/health", nil, nil) == 200 })
+	waitUntil(t, 60*time.Second, "the restart helper exits", func() bool { return !e.running("_restart-stack") })
+	if got := e.components(); got["supervise"] != 1 || got["serve"] != 1 || got["ptyd"] != 1 {
+		t.Fatalf("after the restarts: %v", got)
+	}
+	if c := e.api(http.MethodPost, "/api/components/supervise/restart", nil, nil); c != http.StatusConflict {
+		t.Fatalf("restart of a current component: %d", c)
+	}
+}
+
+// running reports whether a process of this test runs `loomd <sub>`.
+func (e *e2e) running(sub string) bool {
+	dirs, _ := os.ReadDir("/proc")
+	for _, d := range dirs {
+		b, err := os.ReadFile(filepath.Join("/proc", d.Name(), "cmdline"))
+		if err == nil && strings.Contains(string(b), e.base) && strings.Contains(string(b), "\x00"+sub+"\x00") {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *e2e) supervisorPID() int {
+	b, _ := os.ReadFile(filepath.Join(e.state, "loom", "supervise", "supervisor.pid"))
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	return pid
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(timeout); !ok(); time.Sleep(200 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}

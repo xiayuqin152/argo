@@ -1,0 +1,305 @@
+// Package drift shows which running loomd components are not the build that
+// serves the API (UD-03). An upgrade replaces serve only: the supervisor, the
+// editor's supervisor, ptyd and the Agent wrappers keep the binary they were
+// started from, so a fix in them does not take effect. Board lists them and
+// restarts, when nothing would be lost by it, the ones that can be.
+package drift
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Component is one row of 设置 › 关于.
+type Component struct {
+	Name  string `json:"name"`  // serve, supervise, ptyd, vscode, agents
+	Label string `json:"label"` // what the user calls it
+	PIDs  []int  `json:"pids"`
+	// Build is the running binary: its install directory (<version>-<sha8>)
+	// or its path.
+	Build   string `json:"build"`
+	Current bool   `json:"current"` // the same binary as serve
+	Deleted bool   `json:"deleted,omitempty"`
+	// Restart is "idle" when the board can restart it without loss once it
+	// is idle; "" when it cannot (Why says why and how it gets current).
+	Restart string `json:"restart,omitempty"`
+	Why     string `json:"why,omitempty"`
+	// Pending: a restart was asked for and waits for Waiting (what is still
+	// busy); Error is the last failed attempt.
+	Pending bool   `json:"pending,omitempty"`
+	Waiting string `json:"waiting,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// Source describes one component to the board.
+type Source struct {
+	Name, Label string
+	// PIDs are the live processes of the component (none: not running).
+	PIDs func() []int
+	// Why is shown when the component is stale and Restart is nil.
+	Why string
+	// Restart restarts the component without loss; nil when it cannot.
+	Restart *Restarter
+}
+
+// Restarter is a lossless restart: Idle says whether nothing would be lost
+// now (and what it waits for otherwise); Run performs it.
+type Restarter struct {
+	Idle func() (bool, string)
+	Run  func(context.Context) error
+	// Why is shown next to the button: what the restart does.
+	Why string
+}
+
+// Identity tells processes apart by their executable.
+type Identity interface {
+	// Same reports whether pid runs this process's own binary.
+	Same(pid int) bool
+	// Executable is pid's binary path ("" when unknown) and whether that
+	// file is gone (replaced or pruned since it started).
+	Executable(pid int) (path string, deleted bool)
+}
+
+// MaxAttempts bounds the failed attempts of one requested restart.
+const MaxAttempts = 3
+
+type pending struct {
+	attempts int
+	err      string
+}
+
+// Board is the component list and the queue of restarts that wait for idle.
+type Board struct {
+	sources []Source
+	id      Identity
+	self    string // this build, as Build shows it
+
+	mu      sync.Mutex
+	pending map[string]*pending
+	running bool        // a Run is in progress
+	cached  []Component // List at the end of the last Tick
+}
+
+// New returns a board over sources; self is the serving build's label.
+func New(id Identity, self string, sources ...Source) *Board {
+	return &Board{sources: sources, id: id, self: self, pending: map[string]*pending{}}
+}
+
+// ErrUnknown: no such component, or it cannot be restarted.
+var ErrUnknown = errors.New("没有这个组件，或它不能无损重启")
+
+// ErrCurrent: the component already runs this build.
+var ErrCurrent = errors.New("这个组件已经是当前版本")
+
+// List describes every running component, stale ones first.
+func (b *Board) List() []Component {
+	out := []Component{}
+	for _, s := range b.sources {
+		pids := s.PIDs()
+		if len(pids) == 0 {
+			continue
+		}
+		c := Component{Name: s.Name, Label: s.Label, PIDs: pids, Current: true}
+		var stale []string
+		for _, pid := range pids {
+			if b.id.Same(pid) {
+				continue
+			}
+			c.Current = false
+			path, deleted := b.id.Executable(pid)
+			c.Deleted = c.Deleted || deleted
+			stale = append(stale, b.label(path, deleted))
+		}
+		if c.Current {
+			c.Build = b.self
+		} else {
+			c.Build = strings.Join(uniq(stale), "、")
+			if s.Restart != nil {
+				c.Restart, c.Why = "idle", s.Restart.Why
+			} else {
+				c.Why = s.Why
+			}
+		}
+		b.mu.Lock()
+		if p := b.pending[s.Name]; p != nil {
+			c.Pending, c.Error = true, p.err
+		}
+		b.mu.Unlock()
+		if c.Pending && s.Restart != nil {
+			if ok, waiting := s.Restart.Idle(); !ok {
+				c.Waiting = waiting
+			}
+		}
+		out = append(out, c)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return !out[i].Current && out[j].Current })
+	return out
+}
+
+// Cached is List as of the last Tick (nil before the first): what
+// /api/health shows without asking any component (BG60-04).
+func (b *Board) Cached() []Component {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.cached
+}
+
+// Request asks for a restart of name once it is idle. It is refused for a
+// component that cannot be restarted or is already current.
+func (b *Board) Request(name string) error {
+	s := b.source(name)
+	if s == nil || s.Restart == nil {
+		return ErrUnknown
+	}
+	if b.current(*s) {
+		return ErrCurrent
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if p := b.pending[name]; p == nil || p.attempts >= MaxAttempts {
+		b.pending[name] = &pending{} // a new click after giving up tries again
+	}
+	return nil
+}
+
+// Cancel withdraws a requested restart.
+func (b *Board) Cancel(name string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.pending, name)
+}
+
+// Tick runs the requested restarts whose component is idle now. A restart
+// is re-checked right before it runs; a failed one stays requested (with
+// its error) and is retried on later ticks, at most MaxAttempts times.
+func (b *Board) Tick(ctx context.Context) {
+	b.mu.Lock()
+	if b.running {
+		b.mu.Unlock()
+		return
+	}
+	names := make([]string, 0, len(b.pending))
+	for n, p := range b.pending {
+		if p.attempts < MaxAttempts {
+			names = append(names, n)
+		}
+	}
+	b.running = true
+	b.mu.Unlock()
+	defer func() {
+		list := b.List()
+		b.mu.Lock()
+		b.running, b.cached = false, list
+		b.mu.Unlock()
+	}()
+	sort.Strings(names)
+	for _, n := range names {
+		s := b.source(n)
+		if s == nil || s.Restart == nil {
+			continue
+		}
+		if b.current(*s) {
+			b.Cancel(n) // done (or replaced by someone else)
+			continue
+		}
+		if ok, _ := s.Restart.Idle(); !ok {
+			continue
+		}
+		err := s.Restart.Run(ctx)
+		b.mu.Lock()
+		if p := b.pending[n]; p != nil {
+			if err != nil {
+				p.attempts++
+				p.err = err.Error()
+				if p.attempts >= MaxAttempts {
+					p.err = fmt.Sprintf("重启失败 %d 次，已放弃：%v", p.attempts, err)
+				}
+			} else {
+				delete(b.pending, n)
+			}
+		}
+		b.mu.Unlock()
+	}
+}
+
+// Run ticks every interval until ctx ends.
+func (b *Board) Run(ctx context.Context, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	b.Tick(ctx) // the cache /api/health shows
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			b.Tick(ctx)
+		}
+	}
+}
+
+func (b *Board) source(name string) *Source {
+	for i := range b.sources {
+		if b.sources[i].Name == name {
+			return &b.sources[i]
+		}
+	}
+	return nil
+}
+
+func (b *Board) current(s Source) bool {
+	for _, pid := range s.PIDs() {
+		if !b.id.Same(pid) {
+			return false
+		}
+	}
+	return true
+}
+
+// installDir is <version>-<sha8> (internal/install) or previous-<sha8>.
+var installDir = regexp.MustCompile(`^[0-9A-Za-z._+-]+-[0-9a-f]{8}$`)
+
+// label names a stale binary: its install directory, else its path. It
+// never runs the binary: the pid may belong to another program by now.
+func (b *Board) label(path string, deleted bool) string {
+	if path == "" {
+		return "未知"
+	}
+	if dir := filepath.Base(filepath.Dir(path)); installDir.MatchString(dir) {
+		return dir
+	}
+	if deleted {
+		return path + "（已删除）"
+	}
+	return path
+}
+
+func uniq(in []string) []string {
+	seen := map[string]bool{}
+	out := in[:0]
+	for _, s := range in {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// SelfLabel is how this process's own build is shown: its install
+// directory, else version and commit.
+func SelfLabel(version, commit string) string {
+	if exe, err := os.Executable(); err == nil {
+		if dir := filepath.Base(filepath.Dir(exe)); installDir.MatchString(dir) {
+			return dir
+		}
+	}
+	return strings.TrimSpace(version + " " + commit)
+}

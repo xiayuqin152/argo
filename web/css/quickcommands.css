@@ -1,0 +1,210 @@
+/* v1.29 常用命令：命令面板徽标、设置页列表和编辑对话框。复用现有 palette /
+   settings / form 样式，只为这里的新结构补最少布局。 */
+
+.palette li .qc-scope {
+  flex: none;
+  color: var(--muted-foreground);
+  font-size: var(--fs-sm);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0 6px;
+  line-height: 18px;
+}
+
+.qc-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 0 12px;
+}
+
+.qc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.qc-empty {
+  color: var(--muted-foreground);
+  font-size: var(--fs-lg);
+  padding: 10px 2px;
+}
+
+.qc-scope-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0 2px;
+  font-size: var(--fs-md);
+  color: var(--muted-foreground);
+  font-weight: 600;
+}
+
+.qc-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--card);
+}
+
+.qc-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.qc-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-lg);
+  min-width: 0;
+}
+
+.qc-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qc-badge {
+  flex: none;
+  font-size: var(--fs-xs);
+  color: var(--muted-foreground);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0 6px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.qc-detail,
+.qc-where {
+  font-size: var(--fs-md);
+  color: var(--muted-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qc-detail {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.qc-acts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.qc-dialog .form-row {
+  margin-bottom: 10px;
+}
+
+.qc-cols {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.qc-dialog .row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.qc-dialog .row .text {
+  flex: 1;
+  min-width: 0;
+}
+
+.qc-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-md);
+  color: var(--muted-foreground);
+}
+
+@media (max-width: 1100px) {
+  .qc-where,
+  .qc-badge {
+    display: none;
+  }
+  .qc-acts .btn.sm {
+    padding-left: 7px;
+    padding-right: 7px;
+  }
+}
+
+@media (max-width: 720px) {
+  .qc-cols {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Palette section heads (最近用过 / 全部常用命令 / 这几天常运行的命令):
+   not options, no hover. */
+.palette li.qc-sec {
+  height: 22px;
+  padding: 6px 10px 0;
+  cursor: default;
+  color: var(--muted-foreground);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
+.qc-suggest {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Agent recipes: insertable variable chips, the live variable list and the
+   rendered-prompt preview (feat/agent-recipes). */
+.qc-vars {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 4px 0 2px;
+}
+.qc-var-chip {
+  border: 1px solid var(--border);
+  background: var(--secondary);
+  color: var(--foreground);
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.qc-var-chip:hover {
+  border-color: var(--primary);
+}
+.qc-var-chip code {
+  font-family: var(--font-mono);
+}
+.qc-var-hint {
+  margin: 2px 0 0;
+  font-size: var(--fs-sm);
+  color: var(--muted-foreground);
+  line-height: 1.5;
+}
+.qc-recipe-preview .qc-recipe-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--secondary);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  margin: 6px 0 0;
+  max-height: 40vh;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-md);
+}

@@ -1,0 +1,250 @@
+{
+  "name": "loom-bridge",
+  "displayName": "Argo Bridge",
+  "description": "Links this VS Code window with Argo: send code to agents, open files from terminals, symbol index, branch review and comments.",
+  "publisher": "loom",
+  "version": "0.1.0",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "extensionDependencies": [
+    "vscode.git"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "markdown.markdownItPlugins": true,
+    "markdown.previewScripts": ["./markdown-preview.js"],
+    "markdown.previewStyles": ["./markdown-preview.css"],
+    "configurationDefaults": {
+      "files.autoSave": "afterDelay",
+      "files.autoSaveDelay": 1000,
+      "editor.cursorBlinking": "solid",
+      "workbench.colorTheme": "Default Dark+",
+      "git.blame.editorDecoration.enabled": true,
+      "git.blame.editorDecoration.template": "${authorName} · ${authorDate} · ${hashShort} · ${subject}",
+      "git.blame.editorDecoration.disableHover": false,
+      "git.blame.statusBarItem.enabled": true,
+      "workbench.startupEditor": "none",
+      "chat.disableAIFeatures": true,
+      "workbench.secondarySideBar.defaultVisibility": "hidden",
+      "window.commandCenter": false,
+      "workbench.layoutControl.enabled": false,
+      "workbench.sideBar.location": "right",
+      "workbench.activityBar.location": "default",
+      "editor.minimap.enabled": false,
+      "workbench.tips.enabled": false,
+      "editor.fontSize": 13,
+      "editor.fontFamily": "SF Mono, Menlo, Monaco, monospace",
+      "git.autofetch": false,
+      "extensions.ignoreRecommendations": true,
+      "files.watcherExclude": {
+        "**/.git/objects/**": true,
+        "**/node_modules/**": true,
+        "**/bazel-*/**": true,
+        "**/build/**": true
+      }
+    },
+    "configuration": {
+      "title": "Argo",
+      "properties": {
+        "loom.review.answerCli": {
+          "type": "string",
+          "default": "claude",
+          "description": "「新开一个只读解答」使用的 CLI（Argo 页面不可用时）。"
+        }
+      }
+    },
+    "views": {
+      "scm": [
+        { "id": "loom.review", "name": "审阅", "icon": "$(git-compare)" }
+      ]
+    },
+    "viewsWelcome": [
+      { "view": "loom.review", "contents": "正在连接 Argo…\n[选择审阅范围…](command:loom.review.compareBranch)\n[打开 MR…](command:loom.review.openMR)" }
+    ],
+    "commands": [
+      { "command": "loom.markdown.exportPDF", "title": "Markdown 导出 PDF", "category": "Argo", "icon": "$(export)" },
+      { "command": "loom.markdown.openReportVersion", "title": "按报告的版本只读打开", "category": "Argo", "enablement": "loomRevOk" },
+      { "command": "loom.sendToAgent", "title": "发送到 Agent", "category": "Argo" },
+      { "command": "loom.switchContext", "title": "切换上下文…", "category": "Argo" },
+      { "command": "loom.newTerminal", "title": "新建终端", "category": "Argo" },
+      { "command": "loom.toggleCode", "title": "显示/隐藏编辑器", "category": "Argo" },
+      { "command": "loom.focusTerminal", "title": "聚焦终端", "category": "Argo" },
+      { "command": "loom.nextAttention", "title": "下一个等你处理的 Agent", "category": "Argo" },
+      { "command": "loom.terminalHere", "title": "在 Argo 终端打开此目录", "category": "Argo" },
+      { "command": "loom.agentHere", "title": "在此目录新建 Agent…", "category": "Argo" },
+      { "command": "loom.previousContext", "title": "回到上一个上下文", "category": "Argo" },
+      { "command": "loom.reviewAgent", "title": "审阅 Agent 改动", "category": "Argo" },
+      { "command": "loom.review.compareBranch", "title": "选择审阅范围…", "category": "Argo", "icon": "$(git-compare)" },
+      { "command": "loom.review.openMR", "title": "打开 MR…", "category": "Argo", "icon": "$(git-pull-request)" },
+      { "command": "loom.review.pickTarget", "title": "选择审阅范围", "category": "Argo", "icon": "$(git-compare)" },
+      { "command": "loom.review.refresh", "title": "刷新", "category": "Argo", "icon": "$(refresh)" },
+      { "command": "loom.review.openAll", "title": "全部打开", "category": "Argo", "icon": "$(diff-multiple)" },
+      { "command": "loom.review.openFile", "title": "打开对比", "category": "Argo" },
+      { "command": "loom.review.search", "title": "在对比版本中搜索", "category": "Argo", "icon": "$(search)" },
+      { "command": "loom.review.filter", "title": "过滤文件", "category": "Argo", "icon": "$(filter)" },
+      { "command": "loom.review.clearFilter", "title": "清除过滤", "category": "Argo", "icon": "$(filter-filled)" },
+      { "command": "loom.review.layoutFlat", "title": "平铺显示", "category": "Argo", "icon": "$(list-flat)" },
+      { "command": "loom.review.layoutTree", "title": "树形显示", "category": "Argo", "icon": "$(list-tree)" },
+      { "command": "loom.review.showUnchanged", "title": "显示未改动文件", "category": "Argo", "icon": "$(eye)" },
+      { "command": "loom.review.hideUnchanged", "title": "隐藏未改动文件", "category": "Argo", "icon": "$(eye-closed)" },
+      { "command": "loom.review.fetchMR", "title": "拉取并打开 MR", "category": "Argo", "icon": "$(cloud-download)" },
+      { "command": "loom.review.openMRAgain", "title": "刷新 MR", "category": "Argo", "icon": "$(refresh)" },
+      { "command": "loom.review.pickMRRepo", "title": "选择 MR 的本地仓库…", "category": "Argo", "icon": "$(repo)" },
+      { "command": "loom.review.openMRLink", "title": "在浏览器打开 MR", "category": "Argo", "icon": "$(link-external)" },
+      { "command": "loom.review.submitReview", "title": "提交评审到 MR…", "category": "Argo", "icon": "$(check-all)" },
+      { "command": "loom.review.handUnresolved", "title": "把未解决评论交给 Agent", "category": "Argo", "icon": "$(hubot)" },
+      { "command": "loom.review.revealNote", "title": "定位评论", "category": "Argo" },
+      { "command": "loom.review.createComment", "title": "评论", "category": "Argo" },
+      { "command": "loom.review.replyComment", "title": "回复", "category": "Argo" },
+      { "command": "loom.review.ask", "title": "问 Agent", "category": "Argo", "icon": "$(hubot)" },
+      { "command": "loom.review.fix", "title": "让 Agent 改", "category": "Argo", "icon": "$(wand)" },
+      { "command": "loom.review.resolve", "title": "标记解决", "category": "Argo", "icon": "$(check)" },
+      { "command": "loom.review.unresolve", "title": "重新打开", "category": "Argo", "icon": "$(issue-reopened)" },
+      { "command": "loom.review.delete", "title": "删除", "category": "Argo", "icon": "$(trash)" },
+      { "command": "loom.review.publish", "title": "发布这条评论到 MR…", "category": "Argo", "icon": "$(cloud-upload)" },
+      { "command": "loom.review.markRead", "title": "标记已读", "category": "Argo", "icon": "$(mail-read)" },
+      { "command": "loom.review.since", "title": "看上次审阅之后的改动", "category": "Argo", "icon": "$(history)" },
+      { "command": "loom.review.reanchor", "title": "挂到选中的代码", "category": "Argo", "icon": "$(pin)" },
+      { "command": "loom.review.mrReply", "title": "回复 MR 讨论", "category": "Argo", "icon": "$(reply)" },
+      { "command": "loom.review.mrResolve", "title": "在 MR 上标记解决", "category": "Argo", "icon": "$(check)" },
+      { "command": "loom.review.mrUnresolve", "title": "在 MR 上重新打开", "category": "Argo", "icon": "$(issue-reopened)" },
+      { "command": "loom.review.mrReplyComment", "title": "回复到 MR（公开）", "category": "Argo" },
+      { "command": "loom.review.createAndAsk", "title": "评论并问 Agent", "category": "Argo" },
+      { "command": "loom.review.nextFile", "title": "审阅：下一个未看文件", "category": "Argo", "icon": "$(arrow-down)" },
+      { "command": "loom.review.prevFile", "title": "审阅：上一个未看文件", "category": "Argo", "icon": "$(arrow-up)" },
+      { "command": "loom.review.markViewedAndNext", "title": "审阅：标为已看并打开下一个", "category": "Argo", "icon": "$(check)" },
+      { "command": "loom.review.nextNote", "title": "审阅：下一条未解决评论", "category": "Argo" },
+      { "command": "loom.review.prevNote", "title": "审阅：上一条未解决评论", "category": "Argo" },
+      { "command": "loom.review.noteScope", "title": "评论显示范围…", "category": "Argo", "icon": "$(filter)" }
+    ],
+    "keybindings": [
+      { "command": "loom.sendToAgent", "key": "ctrl+l", "mac": "cmd+l", "when": "editorTextFocus" },
+      { "command": "loom.switchContext", "key": "ctrl+alt+k", "mac": "ctrl+cmd+k" },
+      { "command": "loom.newTerminal", "key": "ctrl+alt+t", "mac": "ctrl+cmd+t" },
+      { "command": "loom.toggleCode", "key": "ctrl+alt+b", "mac": "ctrl+cmd+b" },
+      { "command": "loom.focusTerminal", "key": "ctrl+alt+`", "mac": "ctrl+cmd+`" },
+      { "command": "loom.nextAttention", "key": "ctrl+alt+j", "mac": "ctrl+cmd+j" },
+      { "command": "loom.previousContext", "key": "ctrl+alt+-", "mac": "ctrl+cmd+-" },
+      { "command": "loom.review.nextFile", "key": "ctrl+alt+]", "mac": "ctrl+alt+]", "when": "loom.review.ready" },
+      { "command": "loom.review.prevFile", "key": "ctrl+alt+[", "mac": "ctrl+alt+[", "when": "loom.review.ready" },
+      { "command": "loom.review.markViewedAndNext", "key": "ctrl+alt+v", "mac": "ctrl+alt+v", "when": "loom.review.ready" },
+      { "command": "loom.review.nextNote", "key": "ctrl+alt+.", "mac": "ctrl+alt+.", "when": "loom.review.hasNotes" },
+      { "command": "loom.review.prevNote", "key": "ctrl+alt+,", "mac": "ctrl+alt+,", "when": "loom.review.hasNotes" },
+      { "command": "loom.reviewAgent", "key": "ctrl+shift+r", "mac": "cmd+shift+r", "when": "isMac && !inSearchEditor" }
+    ],
+    "menus": {
+      "webview/context": [
+        { "command": "loom.markdown.openReportVersion", "when": "webviewId == 'markdown.preview' && webviewSection == 'loomPath'" }
+      ],
+      "editor/context": [
+        { "command": "loom.sendToAgent", "group": "9_loom@1" },
+        { "command": "loom.markdown.exportPDF", "when": "editorLangId == markdown", "group": "9_loom@3" }
+      ],
+      "explorer/context": [
+        { "command": "loom.markdown.exportPDF", "when": "resourceExtname == .md || resourceExtname == .markdown", "group": "6_copypath@10" },
+        { "command": "loom.sendToAgent", "group": "6_copypath@9" },
+        { "command": "loom.terminalHere", "group": "9_loom@1" },
+        { "command": "loom.agentHere", "group": "9_loom@2" }
+      ],
+      "editor/title/context": [
+        { "command": "loom.terminalHere", "when": "resourceScheme == file || resourceScheme == vscode-remote", "group": "9_loom@1" },
+        { "command": "loom.agentHere", "when": "resourceScheme == file || resourceScheme == vscode-remote", "group": "9_loom@2" }
+      ],
+      "commandPalette": [
+        { "command": "loom.markdown.openReportVersion", "when": "false" },
+        { "command": "loom.review.openFile", "when": "false" },
+        { "command": "loom.review.revealNote", "when": "false" },
+        { "command": "loom.review.createComment", "when": "false" },
+        { "command": "loom.review.replyComment", "when": "false" },
+        { "command": "loom.review.ask", "when": "false" },
+        { "command": "loom.review.fix", "when": "false" },
+        { "command": "loom.review.resolve", "when": "false" },
+        { "command": "loom.review.unresolve", "when": "false" },
+        { "command": "loom.review.delete", "when": "false" },
+        { "command": "loom.review.publish", "when": "false" },
+        { "command": "loom.review.markRead", "when": "false" },
+        { "command": "loom.review.reanchor", "when": "false" },
+        { "command": "loom.review.mrReply", "when": "false" },
+        { "command": "loom.review.mrResolve", "when": "false" },
+        { "command": "loom.review.mrUnresolve", "when": "false" },
+        { "command": "loom.review.pickMRRepo", "when": "false" },
+        { "command": "loom.review.mrReplyComment", "when": "false" },
+        { "command": "loom.review.createAndAsk", "when": "false" },
+        { "command": "loom.review.nextFile", "when": "loom.review.ready" },
+        { "command": "loom.review.prevFile", "when": "loom.review.ready" },
+        { "command": "loom.review.markViewedAndNext", "when": "loom.review.ready" },
+        { "command": "loom.review.nextNote", "when": "loom.review.hasNotes" },
+        { "command": "loom.review.prevNote", "when": "loom.review.hasNotes" },
+        { "command": "loom.review.fetchMR", "when": "loom.review.mr" },
+        { "command": "loom.review.openMRAgain", "when": "loom.review.mr" },
+        { "command": "loom.review.openMRLink", "when": "loom.review.mr" },
+        { "command": "loom.review.submitReview", "when": "loom.review.mr" }
+      ],
+      "view/title": [
+        { "command": "loom.review.openAll", "when": "view == loom.review", "group": "navigation@1" },
+        { "command": "loom.review.pickTarget", "when": "view == loom.review", "group": "navigation@2" },
+        { "command": "loom.review.search", "when": "view == loom.review", "group": "navigation@3" },
+        { "command": "loom.review.filter", "when": "view == loom.review && !loom.review.filtered", "group": "navigation@4" },
+        { "command": "loom.review.clearFilter", "when": "view == loom.review && loom.review.filtered", "group": "navigation@4" },
+        { "command": "loom.review.layoutFlat", "when": "view == loom.review && !loom.review.flat", "group": "navigation@5" },
+        { "command": "loom.review.layoutTree", "when": "view == loom.review && loom.review.flat", "group": "navigation@5" },
+        { "command": "loom.review.refresh", "when": "view == loom.review", "group": "navigation@6" },
+        { "command": "loom.review.showUnchanged", "when": "view == loom.review && !loom.review.showUnchanged", "group": "1_view@1" },
+        { "command": "loom.review.hideUnchanged", "when": "view == loom.review && loom.review.showUnchanged", "group": "1_view@1" },
+        { "command": "loom.review.handUnresolved", "when": "view == loom.review", "group": "2_comments@1" },
+        { "command": "loom.review.submitReview", "when": "view == loom.review && loom.review.mr", "group": "2_comments@2" },
+        { "command": "loom.review.noteScope", "when": "view == loom.review", "group": "2_comments@3" },
+        { "command": "loom.review.nextFile", "when": "view == loom.review && loom.review.ready", "group": "4_nav@1" },
+        { "command": "loom.review.markViewedAndNext", "when": "view == loom.review && loom.review.ready", "group": "4_nav@2" },
+        { "command": "loom.review.nextNote", "when": "view == loom.review && loom.review.hasNotes", "group": "4_nav@3" },
+        { "command": "loom.review.compareBranch", "when": "view == loom.review", "group": "3_open@1" },
+        { "command": "loom.review.openMR", "when": "view == loom.review", "group": "3_open@2" }
+      ],
+      "view/item/context": [
+        { "command": "loom.review.ask", "when": "view == loom.review && viewItem =~ /\\bloomNote\\b/", "group": "inline@1" },
+        { "command": "loom.review.resolve", "when": "view == loom.review && viewItem =~ /\\bloomNote\\b/ && viewItem =~ /\\bunresolved\\b/", "group": "inline@2" },
+        { "command": "loom.review.fix", "when": "view == loom.review && viewItem =~ /\\bloomNote\\b/", "group": "1_agent@2" },
+        { "command": "loom.review.unresolve", "when": "view == loom.review && viewItem =~ /\\bloomNote resolved\\b/", "group": "2_state@1" },
+        { "command": "loom.review.markRead", "when": "view == loom.review && viewItem =~ /\\bunread\\b/", "group": "2_state@2" },
+        { "command": "loom.review.publish", "when": "view == loom.review && viewItem =~ /\\bpublishable\\b/", "group": "3_mr@1" },
+        { "command": "loom.review.delete", "when": "view == loom.review && viewItem =~ /\\bloomNote\\b/", "group": "9_delete@1" },
+        { "command": "loom.review.mrReply", "when": "view == loom.review && viewItem =~ /\\bmrGeneral\\b/", "group": "inline@1" },
+        { "command": "loom.review.mrResolve", "when": "view == loom.review && viewItem =~ /\\bmrGeneral\\b/ && viewItem =~ /\\bunresolved\\b/", "group": "inline@2" },
+        { "command": "loom.review.mrUnresolve", "when": "view == loom.review && viewItem == 'mrGeneral resolved'", "group": "inline@2" }
+      ],
+      "comments/commentThread/context": [
+        { "command": "loom.review.createComment", "when": "commentController == loom.review && commentThreadIsEmpty", "group": "inline@1" },
+        { "command": "loom.review.createAndAsk", "when": "commentController == loom.review && commentThreadIsEmpty", "group": "inline@2" },
+        { "command": "loom.review.replyComment", "when": "commentController == loom.review && !commentThreadIsEmpty && commentThread =~ /\\bloomNote\\b/", "group": "inline@1" },
+        { "command": "loom.review.mrReplyComment", "when": "commentController == loom.review && !commentThreadIsEmpty && commentThread =~ /\\bmrThread\\b/", "group": "inline@1" }
+      ],
+      "comments/commentThread/title": [
+        { "command": "loom.review.ask", "when": "commentController == loom.review && commentThread =~ /\\bloomNote\\b/", "group": "inline@1" },
+        { "command": "loom.review.fix", "when": "commentController == loom.review && commentThread =~ /\\bloomNote\\b/", "group": "inline@2" },
+        { "command": "loom.review.resolve", "when": "commentController == loom.review && commentThread =~ /\\bloomNote unresolved\\b/", "group": "inline@3" },
+        { "command": "loom.review.unresolve", "when": "commentController == loom.review && commentThread =~ /\\bloomNote resolved\\b/", "group": "inline@3" },
+        { "command": "loom.review.publish", "when": "commentController == loom.review && commentThread =~ /\\bpublishable\\b/", "group": "inline@4" },
+        { "command": "loom.review.markRead", "when": "commentController == loom.review && commentThread =~ /\\bunread\\b/", "group": "inline@5" },
+        { "command": "loom.review.since", "when": "commentController == loom.review && commentThread =~ /\\bsent\\b/", "group": "inline@5" },
+        { "command": "loom.review.reanchor", "when": "commentController == loom.review && commentThread =~ /\\boutdated\\b/", "group": "inline@5" },
+        { "command": "loom.review.delete", "when": "commentController == loom.review && commentThread =~ /\\bloomNote\\b/", "group": "inline@6" },
+        { "command": "loom.review.mrResolve", "when": "commentController == loom.review && commentThread =~ /\\bmrThread unresolved\\b/", "group": "inline@1" },
+        { "command": "loom.review.mrUnresolve", "when": "commentController == loom.review && commentThread =~ /\\bmrThread resolved\\b/", "group": "inline@1" }
+      ]
+    }
+  }
+}

@@ -1,0 +1,1278 @@
+package browser
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+type grant struct {
+	token     string
+	workspace string // AllWorkspaces for the global grant (D66 修订)
+	expiresAt time.Time
+}
+
+// AllWorkspaces is the workspace of a grant that covers every workspace of
+// this loomd: the Mac user allowed Agents on all hosts once (D66 修订). It is
+// still a live, heartbeat-bound grant of one host connection.
+const AllWorkspaces = "*"
+
+func (g *grant) covers(ws string) bool {
+	return g != nil && (g.workspace == AllWorkspaces || g.workspace == ws)
+}
+
+type pendingCall struct {
+	id        int64
+	epoch     string
+	tab, op   string
+	workspace string
+	token     string
+	ch        chan hostReply
+	caller    Caller
+}
+
+// hostMutex is a zero-value outbound lock. Callers can leave the queue before
+// a shared socket write starts, without a waiter goroutine or polling.
+type hostMutex struct {
+	once sync.Once
+	gate chan struct{}
+}
+
+func (m *hostMutex) Lock() { _ = m.LockContext(context.Background()) }
+
+func (m *hostMutex) LockContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.once.Do(func() { m.gate = make(chan struct{}, 1) })
+	select {
+	case m.gate <- struct{}{}:
+		// Cancellation and release can become ready together. Do not let the
+		// select's choice dispatch a request whose caller has already left.
+		if err := ctx.Err(); err != nil {
+			m.Unlock()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *hostMutex) Unlock() { <-m.gate }
+
+type host struct {
+	conn         *websocket.Conn
+	wmu          hostMutex
+	outMu        hostMutex
+	sentRevision uint64
+	epoch        string
+	ready        bool
+	readyOnce    bool
+	revision     uint64
+	grant        *grant
+	expiry       func()
+	pending      map[int64]*pendingCall
+	done         chan struct{}
+	replaced     bool
+	reason       string
+	readyStop    func()
+	seq          map[string]uint64
+	// idle: taken-over tabs this host reported without user input for 5
+	// minutes (UD-04).
+	idle map[string]bool
+	// claims: the shell puts the `claim` token of a `ui url` open on its adopt
+	// message (its ready message said so); one that does not is matched by URL.
+	claims         bool
+	hostID         string
+	auditSeq       uint64
+	catalogAudit   []catalogAudit
+	auditDownloads []auditDownload
+}
+
+type hostReply struct {
+	ID     int64           `json:"id"`
+	OK     bool            `json:"ok"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  string          `json:"error,omitempty"`
+	Code   string          `json:"code,omitempty"`
+}
+
+type hostMessage struct {
+	Type            string          `json:"type"`
+	Protocol        int             `json:"protocol,omitempty"`
+	Epoch           string          `json:"epoch,omitempty"`
+	HostID          string          `json:"hostID,omitempty"`
+	Revision        uint64          `json:"revision,omitempty"`
+	Catalog         map[string]any  `json:"catalog,omitempty"`
+	Token           string          `json:"token,omitempty"`
+	Workspace       string          `json:"workspace,omitempty"`
+	WS              string          `json:"ws,omitempty"`
+	Reason          string          `json:"reason,omitempty"`
+	ID              json.RawMessage `json:"id,omitempty"`
+	OK              bool            `json:"ok,omitempty"`
+	Result          json.RawMessage `json:"result,omitempty"`
+	Error           string          `json:"error,omitempty"`
+	Code            string          `json:"code,omitempty"`
+	Tab             any             `json:"tab,omitempty"`
+	Op              string          `json:"op,omitempty"`
+	Args            map[string]any  `json:"args,omitempty"`
+	TabMeta         *Tab            `json:"tabMeta,omitempty"`
+	Caller          map[string]any  `json:"caller,omitempty"`
+	CatalogRevision uint64          `json:"catalogRevision,omitempty"`
+	DeadlineMS      int64           `json:"deadlineMs,omitempty"`
+	Seq             uint64          `json:"seq,omitempty"`
+	Fields          map[string]any  `json:"fields,omitempty"`
+	RequestID       string          `json:"requestId,omitempty"`
+	Provisional     string          `json:"provisional,omitempty"`
+	Opener          string          `json:"opener,omitempty"`
+	Group           string          `json:"group,omitempty"`
+	Claim           string          `json:"claim,omitempty"`
+	Claims          bool            `json:"claims,omitempty"`
+	URL             string          `json:"url,omitempty"`
+	User            bool            `json:"user,omitempty"`
+	Action          string          `json:"action,omitempty"`
+	Title           string          `json:"title,omitempty"`
+	Name            string          `json:"name,omitempty"`
+	Active          bool            `json:"active,omitempty"`
+	Tabs            []string        `json:"tabs,omitempty"`
+	Kind            string          `json:"kind,omitempty"`
+	Message         string          `json:"message,omitempty"`
+	Default         string          `json:"defaultPrompt,omitempty"`
+	AutoHandled     bool            `json:"autoHandled,omitempty"`
+	Accepted        bool            `json:"accepted,omitempty"`
+	State           string          `json:"state,omitempty"`
+	Received        int64           `json:"receivedBytes,omitempty"`
+	Total           int64           `json:"totalBytes,omitempty"`
+	Allowed         bool            `json:"allowed,omitempty"`
+	Agent           bool            `json:"agent,omitempty"`
+	Idle            bool            `json:"idle,omitempty"`
+}
+
+func (hs *host) send(ctx context.Context, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if err := hs.wmu.LockContext(ctx); err != nil {
+		return err
+	}
+	defer hs.wmu.Unlock()
+	// The connection is shared by every caller of this workspace. A caller
+	// that gives up is told through the protocol (cancel frames), not by
+	// cancelling the write: coder/websocket closes the whole connection when
+	// a Write context ends, which would drop every other Agent's browser.
+	wc, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	return hs.conn.Write(wc, websocket.MessageText, b)
+}
+
+func (h *Hub) validHostRequest(r *http.Request) bool {
+	if r.URL.Query().Get("t") != "" {
+		return false
+	}
+	v, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		return false
+	}
+	token := h.opts.hostToken()
+	v = strings.TrimSpace(v)
+	if token == "" || subtle.ConstantTimeCompare([]byte(v), []byte(token)) != 1 {
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || !strings.EqualFold(u.Host, r.Host) {
+		return false
+	}
+	return true
+}
+
+func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
+	if !h.validHostRequest(r) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "浏览器宿主连接需要 Bearer token 和同源 Origin"})
+		return
+	}
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	if err != nil {
+		return
+	}
+	conn.SetReadLimit(maxMessage)
+	hs := &host{conn: conn, epoch: "e_" + opaque(), pending: map[int64]*pendingCall{}, done: make(chan struct{}), reason: "denied", seq: map[string]uint64{}, idle: map[string]bool{}}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		conn.Close(websocket.StatusGoingAway, "argo stopping")
+		return
+	}
+	old := h.host
+	if old != nil {
+		old.replaced = true
+		h.detachLocked(old, "replaced", "client_unavailable")
+	}
+	h.host = hs
+	hello := h.helloLocked(hs)
+	h.mu.Unlock()
+	if old != nil {
+		_ = old.send(context.Background(), map[string]string{"type": "replaced", "reason": "replaced"})
+		old.conn.Close(4000, "replaced")
+	}
+	if err := hs.send(context.Background(), hello); err != nil {
+		h.detachHost(hs, "send_hello")
+		_ = conn.Close(websocket.StatusGoingAway, "hello failed")
+		return
+	}
+	hs.outMu.Lock()
+	hs.sentRevision = hello["revision"].(uint64)
+	hs.outMu.Unlock()
+	hs.readyStop = h.after(10*time.Second, func() { h.readyTimeout(hs) })
+	go h.pingHost(ctx, hs)
+	h.publishHost()
+
+	for {
+		_, b, err := conn.Read(ctx)
+		if err != nil {
+			break
+		}
+		var m hostMessage
+		if json.Unmarshal(b, &m) != nil {
+			continue
+		}
+		h.handleHost(hs, m)
+	}
+	h.detachHost(hs, "disconnect")
+	conn.Close(websocket.StatusNormalClosure, "")
+}
+
+func (h *Hub) helloLocked(hs *host) map[string]any {
+	return map[string]any{
+		"type":      "hello",
+		"protocol":  1,
+		"connected": true,
+		"epoch":     hs.epoch,
+		"revision":  h.state.Revision,
+		"catalog":   h.catalogLocked(),
+		"limits": map[string]int{
+			"messageBytes":    maxMessage,
+			"screenshotBytes": 8 << 20,
+			"pdfBytes":        8 << 20,
+		},
+		// grantScopes: this loomd takes the global grant (workspace "*").
+		"grantScopes": []string{"workspace", "all"},
+		"deadlines": map[string]int64{
+			"readyMs":     10000,
+			"heartbeatMs": 5000,
+			"grantTtlMs":  15000,
+			"commandMs":   30000,
+			"captureMs":   120000,
+			"maxMs":       600000,
+		},
+	}
+}
+
+func (h *Hub) catalogLocked() map[string]any {
+	tabs := make([]Tab, 0, len(h.state.Tabs))
+	for _, t := range h.state.Tabs {
+		// Page grants are server-side authority for Agents; the Mac never
+		// decides them and must not receive or keep a copy.
+		t.GrantedRuns = nil
+		tabs = append(tabs, t)
+	}
+	active := map[string]string{}
+	seen := map[string]bool{}
+	for k, v := range h.state.Active {
+		active[k] = v
+		seen[k] = true
+	}
+	current := map[string]string{}
+	for k, v := range h.state.Current {
+		current[k] = v
+		if i := strings.IndexByte(k, '/'); i > 0 {
+			seen[k[:i]] = true
+		}
+	}
+	for _, t := range tabs {
+		seen[t.WS] = true
+	}
+	groups := append([]Group{}, h.state.Groups...)
+	for _, g := range groups {
+		seen[g.WS] = true
+	}
+	workspaces := make([]string, 0, len(seen))
+	for ws := range seen {
+		workspaces = append(workspaces, ws)
+	}
+	sort.Strings(workspaces)
+	return map[string]any{"revision": h.state.Revision, "workspaces": workspaces, "tabs": tabs, "groups": groups, "active": active, "current": current, "warning": h.warning}
+}
+
+func (h *Hub) sendCatalog(hs *host) {
+	hs.outMu.Lock()
+	defer hs.outMu.Unlock()
+	h.mu.Lock()
+	if h.host != hs {
+		h.mu.Unlock()
+		return
+	}
+	rev := h.state.Revision
+	msg := map[string]any{"type": "catalog", "epoch": hs.epoch, "revision": rev, "catalog": h.catalogLocked()}
+	h.mu.Unlock()
+	if err := hs.send(context.Background(), msg); err == nil {
+		hs.sentRevision = rev
+	}
+}
+
+// broadcastCatalog sends the full server catalog after every structural commit.
+// Native applies this before subsequent commands; a missing/stale revision is
+// recoverable with resync and does not clear readiness.
+func (h *Hub) broadcastCatalog() {
+	h.mu.Lock()
+	hs := h.host
+	if hs == nil || !hs.ready {
+		h.mu.Unlock()
+		return
+	}
+	h.mu.Unlock()
+	hs.outMu.Lock()
+	defer hs.outMu.Unlock()
+	h.mu.Lock()
+	if h.host != hs || !hs.ready {
+		h.mu.Unlock()
+		return
+	}
+	rev := h.state.Revision
+	msg := map[string]any{"type": "catalog", "epoch": hs.epoch, "revision": rev, "catalog": h.catalogLocked()}
+	h.mu.Unlock()
+	if err := hs.send(context.Background(), msg); err == nil {
+		hs.sentRevision = rev
+	}
+}
+
+func (h *Hub) detachHost(hs *host, reason string) {
+	h.mu.Lock()
+	current := h.host == hs
+	if current {
+		h.detachLocked(hs, reason, "client_unavailable")
+		h.host = nil
+	}
+	h.mu.Unlock()
+	if current {
+		h.publishHost()
+	}
+}
+
+// detachLocked clears the host grant and fails every owned request. The caller
+// holds h.mu; it does not send on the dead socket.
+func (h *Hub) detachLocked(hs *host, reason, code string) {
+	h.grantEndingLocked(hs)
+	if hs.grant != nil {
+		hs.grant = nil
+		if hs.expiry != nil {
+			hs.expiry()
+			hs.expiry = nil
+		}
+	}
+	if hs.readyStop != nil {
+		hs.readyStop()
+		hs.readyStop = nil
+	}
+	failPendingLocked(hs, code, "本地浏览器连接已结束："+reason)
+	h.endGrantRequestsLocked(func(r *grantRequest) bool { return r.host == hs },
+		fault(503, "client_unavailable", "本地浏览器连接已结束，浏览器授权请求已取消"))
+	hs.reason = reason
+	hs.ready = false
+	select {
+	case <-hs.done:
+	default:
+		close(hs.done)
+	}
+}
+
+func failPendingLocked(hs *host, code, msg string) {
+	ids := make([]int64, 0, len(hs.pending))
+	for id, p := range hs.pending {
+		delete(hs.pending, id)
+		ids = append(ids, id)
+		select {
+		case p.ch <- hostReply{ID: id, Error: msg, Code: code}:
+		default:
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	// Tell the native host to abort the tasks. The callers already have their
+	// failure; this is best-effort and runs outside h.mu.
+	epoch := hs.epoch
+	go func() {
+		for _, id := range ids {
+			hs.outMu.Lock()
+			_ = hs.send(context.Background(), map[string]any{"type": "cancel", "id": id, "epoch": epoch, "reason": "revoked", "message": msg})
+			hs.outMu.Unlock()
+		}
+	}()
+}
+
+func (h *Hub) readyTimeout(hs *host) {
+	h.mu.Lock()
+	if h.host != hs || hs.ready {
+		h.mu.Unlock()
+		return
+	}
+	h.detachLocked(hs, "ready_timeout", "host_not_ready")
+	h.host = nil
+	h.mu.Unlock()
+	h.publishHost()
+	_ = hs.conn.Close(websocket.StatusPolicyViolation, "ready timeout")
+}
+
+func (h *Hub) pingHost(ctx context.Context, hs *host) {
+	t := time.NewTicker(10 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-hs.done:
+			return
+		case <-t.C:
+			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := hs.conn.Ping(pctx)
+			cancel()
+			if err != nil {
+				_ = hs.conn.Close(websocket.StatusGoingAway, "ping timeout")
+				return
+			}
+		}
+	}
+}
+
+func (h *Hub) handleHost(hs *host, m hostMessage) {
+	if m.Type == "" || m.Epoch != hs.epoch {
+		return
+	}
+	switch m.Type {
+	case "ready":
+		h.mu.Lock()
+		if h.host != hs {
+			h.mu.Unlock()
+			return
+		}
+		if hs.hostID == "" && auditHostID.MatchString(m.HostID) {
+			hs.hostID = m.HostID
+		}
+		hs.revision = m.Revision
+		hs.claims = m.Claims
+		if hs.readyOnce {
+			// After the initial handshake, catalog revisions keep the host ready;
+			// an odd stale ready only triggers a resync.
+			hs.ready = true
+		} else {
+			hs.ready = m.Revision == h.state.Revision
+			if hs.ready {
+				hs.readyOnce = true
+			}
+		}
+		if hs.ready && hs.readyStop != nil {
+			hs.readyStop()
+			hs.readyStop = nil
+		}
+		needCatalog := m.Revision != h.state.Revision
+		h.mu.Unlock()
+		if needCatalog {
+			h.sendCatalog(hs)
+		}
+		h.publishHost()
+	case "resync":
+		h.sendCatalog(hs)
+	case "catalogApplied":
+		h.handleCatalogApplied(hs, m)
+	case "grant":
+		if !grantTokenOK(m.Token) || !validWorkspaceID(m.Workspace) {
+			_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": false, "token": nil, "workspace": "", "expiresAt": nil, "reason": "usage"})
+			return
+		}
+		if m.Workspace != AllWorkspaces && (h.opts.Workspace == nil || h.opts.Workspace(m.Workspace) != nil) {
+			_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": false, "token": nil, "workspace": "", "expiresAt": nil, "reason": "workspace_not_found"})
+			return
+		}
+		h.mu.Lock()
+		if h.host != hs || !hs.ready {
+			h.mu.Unlock()
+			_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": false, "token": nil, "workspace": "", "expiresAt": nil, "reason": "host_not_ready"})
+			return
+		}
+		if hs.grant != nil {
+			if hs.grant.workspace != m.Workspace {
+				h.grantEndingLocked(hs)
+			}
+			failPendingLocked(hs, "control_revoked", "浏览器操作授权已切换")
+			if hs.expiry != nil {
+				hs.expiry()
+			}
+		}
+		expires := h.now().Add(grantTTL)
+		hs.grant = &grant{token: m.Token, workspace: m.Workspace, expiresAt: expires}
+		h.auditLocked(hs, Caller{WS: m.Workspace}, "", "grant", "")
+		hs.reason = ""
+		token := m.Token
+		hs.expiry = h.after(grantTTL, func() { h.expireGrant(hs, token) })
+		allowed := h.endGrantRequestsLocked(func(r *grantRequest) bool { return r.host == hs && hs.grant.covers(r.ws) }, nil)
+		h.mu.Unlock()
+		_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": true, "token": m.Token, "workspace": m.Workspace, "expiresAt": expires.UTC().Format(time.RFC3339Nano), "reason": ""})
+		for _, r := range allowed {
+			h.cancelGrantPrompt(r, "granted")
+		}
+		h.publishHost()
+	case "heartbeat":
+		h.mu.Lock()
+		if h.host != hs || hs.grant == nil || hs.grant.token != m.Token || hs.grant.workspace != m.Workspace {
+			h.mu.Unlock()
+			_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": false, "token": nil, "workspace": "", "expiresAt": nil, "reason": "expired"})
+			return
+		}
+		if !h.now().Before(hs.grant.expiresAt) {
+			h.grantEndingLocked(hs)
+			clearGrantLocked(hs, "control_revoked")
+			hs.reason = "expired"
+			h.mu.Unlock()
+			_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": false, "token": nil, "workspace": "", "expiresAt": nil, "reason": "expired"})
+			h.publishHost()
+			return
+		}
+		expires := h.now().Add(grantTTL)
+		hs.grant.expiresAt = expires
+		token := m.Token
+		if hs.expiry != nil {
+			hs.expiry()
+		}
+		hs.expiry = h.after(grantTTL, func() { h.expireGrant(hs, token) })
+		h.mu.Unlock()
+		_ = hs.send(context.Background(), map[string]any{"type": "heartbeatAck", "epoch": hs.epoch, "token": m.Token, "expiresAt": expires.UTC().Format(time.RFC3339Nano)})
+	case "revoke":
+		h.mu.Lock()
+		if h.host != hs || hs.grant == nil || hs.grant.token != m.Token {
+			h.mu.Unlock()
+			return
+		}
+		h.grantEndingLocked(hs)
+		clearGrantLocked(hs, "control_revoked")
+		hs.reason = m.Reason
+		h.mu.Unlock()
+		_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": false, "token": nil, "workspace": "", "expiresAt": nil, "reason": m.Reason})
+		h.publishHost()
+	case "state":
+		h.handleState(hs, m)
+	case "closed":
+		h.handleClosed(hs, m)
+	case "adopt":
+		h.handleAdopt(hs, m)
+	case "ui":
+		h.handleUI(hs, m)
+	case "dialog", "dialogClosed", "download", "notice":
+		h.handleEvent(hs, m)
+	case "grantRequestResult":
+		h.grantRequestResult(hs, m)
+	case "reply":
+		h.handleReply(hs, m)
+	case "takeoverIdle":
+		h.handleTakeoverIdle(hs, m)
+	}
+}
+
+func (h *Hub) expireGrant(hs *host, token string) {
+	h.mu.Lock()
+	if h.host != hs || hs.grant == nil || hs.grant.token != token {
+		h.mu.Unlock()
+		return
+	}
+	remaining := hs.grant.expiresAt.Sub(h.now())
+	if remaining > 0 {
+		hs.expiry = h.after(remaining, func() { h.expireGrant(hs, token) })
+		h.mu.Unlock()
+		return
+	}
+	h.grantEndingLocked(hs)
+	clearGrantLocked(hs, "control_revoked")
+	hs.reason = "expired"
+	h.mu.Unlock()
+	_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": false, "token": nil, "workspace": "", "expiresAt": nil, "reason": "expired"})
+	h.publishHost()
+}
+
+func clearGrantLocked(hs *host, code string) {
+	hs.grant = nil
+	if hs.expiry != nil {
+		hs.expiry()
+		hs.expiry = nil
+	}
+	failPendingLocked(hs, code, "浏览器操作授权已撤销")
+}
+
+func (h *Hub) handleState(hs *host, m hostMessage) {
+	id := messageTabID(m.Tab)
+	h.mu.Lock()
+	if h.host != hs || !hs.ready {
+		h.mu.Unlock()
+		return
+	}
+	t := h.findLocked(id)
+	if t == nil {
+		h.mu.Unlock()
+		return
+	}
+	if m.Seq <= hs.seq[id] {
+		h.mu.Unlock()
+		return
+	}
+	oldTakeover := t.Takeover
+	if v, ok := m.Fields["url"].(string); ok && len(v) <= 8192 && (strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") || v == "about:blank") {
+		t.URL = v
+	}
+	if v, ok := m.Fields["title"].(string); ok {
+		t.Title = truncateText(v, 4096)
+	}
+	if v, ok := m.Fields["loading"].(bool); ok {
+		t.Loading = v
+	}
+	if v, ok := m.Fields["canGoBack"].(bool); ok {
+		t.CanGoBack = v
+	}
+	if v, ok := m.Fields["canGoForward"].(bool); ok {
+		t.CanGoForward = v
+	}
+	if v, ok := m.Fields["takeover"].(bool); ok {
+		setTakeover(t, v)
+	}
+	ws := t.WS
+	takeover := t.Takeover
+	err := h.saveLocked()
+	if err != nil {
+		h.mu.Unlock()
+		h.publishEvent(ws, map[string]any{"type": "notice", "tab": id, "code": "persistence_failed", "message": err.Error()})
+		h.broadcastCatalog()
+		return
+	}
+	hs.seq[id] = m.Seq
+	changedTakeover := oldTakeover != takeover
+	if changedTakeover {
+		delete(hs.idle, id)
+		h.auditTakeoverLocked(hs, t, takeover)
+	}
+	h.mu.Unlock()
+	if changedTakeover {
+		h.publishEvent(ws, map[string]any{"type": "takeover", "tab": id, "active": takeover})
+	}
+	h.publishTabs(ws)
+}
+
+func (h *Hub) handleClosed(hs *host, m hostMessage) {
+	id := messageTabID(m.Tab)
+	h.mu.Lock()
+	current := h.host == hs && hs.ready
+	h.mu.Unlock()
+	if !current {
+		return
+	}
+	if m.Reason != "user_close" && m.Reason != "web_close" {
+		_ = hs.send(context.Background(), map[string]any{"type": "closedAck", "epoch": hs.epoch, "tab": id, "ok": false, "code": "usage", "error": "closed 只接受 user_close/web_close", "revision": 0})
+		return
+	}
+	h.mu.Lock()
+	if h.host != hs || !hs.ready {
+		h.mu.Unlock()
+		return
+	}
+	t := h.findLocked(id)
+	if t == nil {
+		rev := h.state.Revision
+		h.mu.Unlock()
+		// Duplicate successful close is idempotent; a window/other reason is
+		// rejected above and never reaches this path.
+		_ = hs.send(context.Background(), map[string]any{"type": "closedAck", "epoch": hs.epoch, "tab": id, "ok": true, "revision": rev})
+		return
+	}
+	ws := t.WS
+	removed := h.removeTabLocked(id)
+	err := h.saveLocked()
+	rev := h.state.Revision
+	h.mu.Unlock()
+	if !removed {
+		_ = hs.send(context.Background(), map[string]any{"type": "closedAck", "epoch": hs.epoch, "tab": id, "ok": true, "revision": rev})
+		return
+	}
+	if err != nil {
+		_ = hs.send(context.Background(), map[string]any{"type": "closedAck", "epoch": hs.epoch, "tab": id, "ok": false, "code": "failed", "error": err.Error(), "revision": rev})
+		h.publishTabs(ws)
+		h.broadcastCatalog()
+		return
+	}
+	_ = hs.send(context.Background(), map[string]any{"type": "closedAck", "epoch": hs.epoch, "tab": id, "ok": true, "revision": rev})
+	h.publishTabs(ws)
+	h.broadcastCatalog()
+}
+
+func (h *Hub) handleAdopt(hs *host, m hostMessage) {
+	reply := func(v map[string]any) { _ = hs.send(context.Background(), v) }
+	if m.RequestID == "" || len(m.RequestID) > 128 || m.Provisional == "" || len(m.Provisional) > 128 {
+		reply(map[string]any{"type": "adoptError", "requestId": m.RequestID, "provisional": m.Provisional, "epoch": hs.epoch, "code": "usage", "error": "adopt 需要 requestId/provisional"})
+		return
+	}
+	if err := CheckURL(m.URL); err != nil {
+		reply(map[string]any{"type": "adoptError", "requestId": m.RequestID, "provisional": m.Provisional, "epoch": hs.epoch, "code": "usage", "error": err.Error()})
+		return
+	}
+	ws := m.WS
+	owner := "user"
+	contextValue := ""
+	group := m.Group
+	if m.Opener != "" {
+		h.mu.Lock()
+		opener := h.findLocked(m.Opener)
+		if opener == nil {
+			h.mu.Unlock()
+			reply(map[string]any{"type": "adoptError", "requestId": m.RequestID, "provisional": m.Provisional, "epoch": hs.epoch, "code": "tab_not_found", "error": "opener 不存在"})
+			return
+		}
+		ws, owner, contextValue = opener.WS, opener.Owner, opener.Context
+		group = opener.Group
+		h.mu.Unlock()
+	} else if !m.User || ws == "" {
+		reply(map[string]any{"type": "adoptError", "requestId": m.RequestID, "provisional": m.Provisional, "epoch": hs.epoch, "code": "usage", "error": "没有 opener 的新标签必须是 native user tab"})
+		return
+	}
+	if err := h.scope(ws); err != nil {
+		reply(map[string]any{"type": "adoptError", "requestId": m.RequestID, "provisional": m.Provisional, "epoch": hs.epoch, "code": "workspace_not_found", "error": err.Error()})
+		return
+	}
+	h.mu.Lock()
+	if h.host != hs || !hs.ready {
+		h.mu.Unlock()
+		reply(map[string]any{"type": "adoptError", "requestId": m.RequestID, "provisional": m.Provisional, "epoch": hs.epoch, "code": "client_unavailable", "error": "本地浏览器尚未就绪"})
+		return
+	}
+	// A tab the user's Argo opens for an Agent's `ui url` link belongs to that
+	// Agent (ExpectURL): without this it was always the user's, which an Agent
+	// can neither close nor have cleaned up with its terminal.
+	var claim *urlClaim
+	if m.Opener == "" {
+		claim = h.takeClaimLocked(ws, m.URL, m.Claim, !hs.claims)
+		if claim != nil && claim.caller.WS == "" {
+			// The caller's workspace was unknown when it asked: the page it
+			// got is in this one, and its group key must say so.
+			claim.caller.WS = ws
+		}
+	}
+	// A caller Argo cannot identify keeps the tab as the user's; it only
+	// learns the tab id.
+	owned := claim != nil && claim.caller.owner() != "user"
+	if group != "" {
+		g := h.groupLocked(group)
+		if g == nil || g.WS != ws {
+			h.mu.Unlock()
+			reply(map[string]any{"type": "adoptError", "requestId": m.RequestID, "provisional": m.Provisional, "epoch": hs.epoch, "code": "tab_not_found", "error": "浏览器 tab 已关闭"})
+			return
+		}
+		if m.Opener == "" && g.Session != "" {
+			owner = h.groupOwnerLocked(g)
+		}
+	}
+	id, err := h.allocateTabLocked()
+	if err != nil {
+		h.mu.Unlock()
+		reply(map[string]any{"type": "adoptError", "requestId": m.RequestID, "provisional": m.Provisional, "epoch": hs.epoch, "code": "failed", "error": err.Error()})
+		return
+	}
+	if owned {
+		owner = claim.caller.owner()
+		group = h.claimGroupLocked(claim.caller, group)
+	}
+	if group == "" {
+		group = "b" + strings.TrimPrefix(id, "t")
+		g := Group{ID: group, WS: ws}
+		if owned {
+			g.Session, g.Terminal = claim.caller.key(), claim.caller.Terminal
+		}
+		h.state.Groups = append(h.state.Groups, g)
+	}
+	tab := Tab{ID: id, WS: ws, Group: group, Order: len(h.state.Tabs), URL: m.URL, Owner: owner, Context: contextValue, Created: h.now().UTC().Format(time.RFC3339Nano)}
+	h.state.Tabs = append(h.state.Tabs, tab)
+	if g := h.groupLocked(group); g != nil {
+		g.Current = id
+		if g.Session != "" {
+			h.state.Current[g.Session] = id
+		}
+	}
+	if m.User {
+		h.state.Active[ws] = id
+		h.state.Current[ws+"/user"] = id
+	}
+	h.state.Revision++
+	err = h.saveLocked()
+	if err == nil {
+		h.auditLocked(hs, h.tabAuditCallerLocked(&tab), id, "open", tab.URL)
+	}
+	h.mu.Unlock()
+	if err != nil {
+		reply(map[string]any{"type": "adoptError", "requestId": m.RequestID, "provisional": m.Provisional, "epoch": hs.epoch, "code": "failed", "error": err.Error()})
+		return
+	}
+	reply(map[string]any{"type": "adopted", "requestId": m.RequestID, "epoch": hs.epoch, "provisional": m.Provisional, "tab": tab})
+	h.publishTabs(ws)
+	h.broadcastCatalog()
+	if claim != nil {
+		claim.tab <- id
+		if owned {
+			// The page that opened the link shows the tab (browserActivity
+			// with the claim it holds); other windows ignore the claim.
+			h.activityClaim(claim.caller, id, "open", claim.token)
+		}
+	}
+}
+
+func (h *Hub) handleUI(hs *host, m hostMessage) {
+	reply := func(ok bool, rev uint64, code, msg string) {
+		_ = hs.send(context.Background(), map[string]any{"type": "uiResult", "requestId": m.RequestID, "epoch": hs.epoch, "ok": ok, "revision": rev, "code": code, "error": msg})
+	}
+	if m.RequestID == "" || len(m.RequestID) > 128 {
+		reply(false, 0, "usage", "ui 需要 requestId")
+		return
+	}
+	h.mu.Lock()
+	if h.host != hs || !hs.ready {
+		h.mu.Unlock()
+		reply(false, 0, "client_unavailable", "本地浏览器尚未就绪")
+		return
+	}
+	ws := m.WS
+	var err error
+	switch m.Action {
+	case "activate":
+		if t := h.findLocked(messageTabID(m.Tab)); t == nil || t.WS != ws {
+			err = fault(404, "tab_not_found", "标签不存在或不属于此 workspace")
+		} else {
+			h.state.Active[ws] = messageTabID(m.Tab)
+			if g := h.groupLocked(t.Group); g != nil {
+				g.Current = t.ID
+				if g.Session != "" {
+					h.state.Current[g.Session] = t.ID
+				}
+			}
+			h.state.Revision++
+			err = h.saveLocked()
+		}
+	case "reorder":
+		byID := map[string]Tab{}
+		for _, t := range h.state.Tabs {
+			if t.WS == ws {
+				byID[t.ID] = t
+			}
+		}
+		if len(m.Tabs) != len(byID) {
+			err = fault(400, "usage", "reorder 必须列出此 workspace 的全部标签")
+			break
+		}
+		ordered := make([]Tab, 0, len(m.Tabs))
+		seen := map[string]bool{}
+		for _, id := range m.Tabs {
+			t, ok := byID[id]
+			if !ok || seen[id] {
+				err = fault(400, "usage", "reorder 包含重复或跨 workspace 标签")
+				break
+			}
+			seen[id] = true
+			ordered = append(ordered, t)
+		}
+		if err == nil {
+			other := []Tab{}
+			for _, t := range h.state.Tabs {
+				if t.WS != ws {
+					other = append(other, t)
+				}
+			}
+			h.state.Tabs = append(other, ordered...)
+			h.reindexLocked()
+			h.state.Revision++
+			err = h.saveLocked()
+		}
+	case "takeover":
+		if t := h.findLocked(messageTabID(m.Tab)); t == nil || t.WS != ws {
+			err = fault(404, "tab_not_found", "标签不存在或不属于此 workspace")
+		} else {
+			changed := t.Takeover != m.Active
+			setTakeover(t, m.Active)
+			delete(hs.idle, t.ID)
+			err = h.saveLocked()
+			if err == nil && changed {
+				h.auditTakeoverLocked(hs, t, m.Active)
+			}
+		}
+	case "rename":
+		if len(m.Name) > 4096 {
+			err = fault(400, "usage", "标题过长")
+			break
+		}
+		if t := h.findLocked(messageTabID(m.Tab)); t == nil || t.WS != ws {
+			err = fault(404, "tab_not_found", "标签不存在或不属于此 workspace")
+		} else {
+			t.Name = truncateText(m.Name, 4096)
+			h.state.Revision++
+			err = h.saveLocked()
+		}
+	default:
+		err = fault(400, "usage", "未知的 ui action")
+	}
+	rev := h.state.Revision
+	h.mu.Unlock()
+	if err != nil {
+		reply(false, rev, faultCode(err), err.Error())
+		h.publishTabs(ws)
+		h.broadcastCatalog()
+		return
+	}
+	reply(true, rev, "", "")
+	h.publishTabs(ws)
+	h.broadcastCatalog()
+	if m.Action == "takeover" {
+		h.publishEvent(ws, map[string]any{"type": "takeover", "tab": messageTabID(m.Tab), "active": m.Active})
+	}
+}
+
+func (h *Hub) handleEvent(hs *host, m hostMessage) {
+	id := messageTabID(m.Tab)
+	h.mu.Lock()
+	if h.host != hs || !hs.ready {
+		h.mu.Unlock()
+		return
+	}
+	t := h.findLocked(id)
+	if t == nil || t.WS == "" {
+		h.mu.Unlock()
+		return
+	}
+	ws := t.WS
+	if m.Type == "download" {
+		h.auditDownloadLocked(hs, t, m)
+	}
+	if m.Type == "download" && m.Agent {
+		h.downloadEventLocked(hs, ws, id, t, m)
+	}
+	h.mu.Unlock()
+	out := map[string]any{"type": m.Type, "tab": id}
+	switch m.Type {
+	case "dialog":
+		if len(m.Message) > 64<<10 || len(m.Default) > 64<<10 {
+			return
+		}
+		out["id"], out["kind"], out["message"], out["defaultPrompt"], out["autoHandled"] = stringID(m.ID), m.Kind, m.Message, m.Default, m.AutoHandled
+	case "dialogClosed":
+		out["id"], out["accepted"] = stringID(m.ID), m.Accepted
+	case "download":
+		if len(m.Name) > 4096 {
+			return
+		}
+		out["id"], out["name"], out["state"], out["receivedBytes"], out["totalBytes"] = stringID(m.ID), m.Name, m.State, m.Received, m.Total
+		if m.Agent {
+			out["agent"] = true
+			if m.Error != "" {
+				out["error"] = truncateText(m.Error, 500)
+			}
+		}
+	case "notice":
+		if len(m.Message) > 64<<10 {
+			return
+		}
+		out["code"], out["message"] = m.Code, m.Message
+	}
+	h.publishEvent(ws, out)
+}
+
+func (h *Hub) handleReply(hs *host, m hostMessage) {
+	id, err := intID(m.ID)
+	if err != nil {
+		return
+	}
+	h.mu.Lock()
+	if h.host != hs {
+		h.mu.Unlock()
+		return
+	}
+	p := hs.pending[id]
+	if p != nil {
+		delete(hs.pending, id)
+	}
+	if p == nil {
+		h.mu.Unlock()
+		return
+	}
+	// A success is valid only for the exact grant/scope/epoch that issued the
+	// command. A revoke/regrant between send and reply must not deliver a
+	// success or allow its caller to commit catalog state.
+	if m.OK && (p.epoch != hs.epoch || hs.grant == nil || hs.grant.token != p.token ||
+		!hs.grant.covers(p.workspace) || !h.now().Before(hs.grant.expiresAt)) {
+		m.OK = false
+		m.Code = "control_revoked"
+		m.Error = "浏览器操作授权已撤销或过期"
+	}
+	if m.OK {
+		// The host reply contract distinguishes a successful empty object from
+		// a missing/null/contradictory result.
+		if m.Error != "" || m.Code != "" || len(m.Result) == 0 || string(m.Result) == "null" {
+			m.OK = false
+			if m.Code == "" {
+				m.Code = "failed"
+			}
+			if m.Error == "" {
+				m.Error = "本地浏览器 reply 缺少有效 result 或包含矛盾错误字段"
+			}
+		} else {
+			var obj map[string]any
+			if json.Unmarshal(m.Result, &obj) != nil || obj == nil {
+				m.OK = false
+				m.Code = "failed"
+				m.Error = "本地浏览器 reply result 不是 JSON 对象"
+			}
+		}
+	} else {
+		if m.Code == "" {
+			m.Code = "failed"
+		}
+		if m.Error == "" {
+			m.Error = "本地浏览器命令失败"
+		}
+	}
+	if m.OK {
+		t := h.findLocked(p.tab)
+		if t != nil && t.WS == p.workspace && h.canOperateLocked(p.caller, t) {
+			var page struct {
+				Page struct {
+					URL       string `json:"url"`
+					Navigated bool   `json:"navigated"`
+				} `json:"page"`
+			}
+			if err := json.Unmarshal(m.Result, &page); err == nil && page.Page.URL != "" && (navigates(p.op) || page.Page.Navigated) {
+				action := p.caller.auditAction
+				if action == "" {
+					action = "navigate"
+				}
+				h.auditLocked(hs, p.caller, p.tab, action, page.Page.URL)
+			}
+		}
+	}
+	h.mu.Unlock()
+	select {
+	case p.ch <- hostReply{ID: id, OK: m.OK, Result: m.Result, Error: m.Error, Code: m.Code}:
+	default:
+	}
+}
+
+func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, ws, op string, args map[string]any, timeout time.Duration, rev uint64, tabMeta *Tab) (json.RawMessage, int64, error) {
+	if ctx.Err() != nil {
+		return nil, 0, fault(409, "cancelled", "浏览器命令已取消")
+	}
+	h.mu.Lock()
+	if h.host != hs || h.closed {
+		h.mu.Unlock()
+		return nil, 0, fault(503, "client_unavailable", "本地浏览器连接已结束")
+	}
+	if !hs.ready {
+		h.mu.Unlock()
+		return nil, 0, fault(503, "host_not_ready", "本地浏览器尚未就绪")
+	}
+	if hs.grant == nil || hs.grant.token != token || !hs.grant.covers(ws) || !h.now().Before(hs.grant.expiresAt) {
+		h.mu.Unlock()
+		return nil, 0, fault(409, "control_revoked", "浏览器操作授权已撤销或过期")
+	}
+	h.nextID++
+	id := h.nextID
+	if op == "reload" && args["hard"] == true {
+		c.auditAction = "hard_reload"
+	}
+	p := &pendingCall{id: id, epoch: hs.epoch, tab: tab, op: op, workspace: ws, token: token, ch: make(chan hostReply, 1), caller: c}
+	hs.pending[id] = p
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(hs.pending, id)
+		h.mu.Unlock()
+	}()
+
+	msg := map[string]any{"type": "command", "id": id, "epoch": hs.epoch, "grant": token, "workspace": ws, "tab": tab, "op": op, "args": args, "caller": map[string]any{"run": c.Run, "terminal": c.Terminal, "user": c.User}, "catalogRevision": rev, "deadlineMs": timeout.Milliseconds()}
+	if tabMeta != nil {
+		msg["tabMeta"] = tabMeta
+	}
+	// Serialize the catalog and the command on one outbound lock. A command
+	// carrying a revision the host has not seen is preceded by a full catalog.
+	if err := hs.outMu.LockContext(ctx); err != nil {
+		return nil, id, fault(409, "cancelled", "浏览器命令已取消")
+	}
+	h.mu.Lock()
+	current := h.host == hs && hs.ready && hs.grant != nil && hs.grant.token == token && hs.grant.covers(ws) && h.now().Before(hs.grant.expiresAt)
+	sent := hs.sentRevision
+	latest := h.state.Revision
+	var catalogMsg map[string]any
+	if current && sent < rev {
+		catalogMsg = map[string]any{"type": "catalog", "epoch": hs.epoch, "revision": latest, "catalog": h.catalogLocked()}
+	}
+	h.mu.Unlock()
+	if !current {
+		hs.outMu.Unlock()
+		return nil, id, fault(409, "control_revoked", "浏览器操作授权已撤销或过期")
+	}
+	if catalogMsg != nil {
+		if err := hs.send(ctx, catalogMsg); err != nil {
+			hs.outMu.Unlock()
+			if err == context.Canceled || err == context.DeadlineExceeded {
+				return nil, id, fault(409, "cancelled", "浏览器命令已取消")
+			}
+			return nil, id, fault(503, "client_unavailable", "发送浏览器目录失败："+err.Error())
+		}
+		hs.sentRevision = latest
+	}
+	if err := hs.send(ctx, msg); err != nil {
+		hs.outMu.Unlock()
+		if err == context.Canceled || err == context.DeadlineExceeded {
+			return nil, id, fault(409, "cancelled", "浏览器命令已取消")
+		}
+		return nil, id, fault(503, "client_unavailable", "发送浏览器命令失败："+err.Error())
+	}
+	hs.outMu.Unlock()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case rep := <-p.ch:
+		if !rep.OK {
+			if rep.Code == "" {
+				rep.Code = "failed"
+			}
+			if rep.Error == "" {
+				rep.Error = "本地浏览器命令失败"
+			}
+			return nil, id, hostError(rep)
+		}
+		if rep.Error != "" || rep.Code != "" {
+			if rep.Code == "" {
+				rep.Code = "failed"
+			}
+			if rep.Error == "" {
+				rep.Error = "本地浏览器命令失败"
+			}
+			return nil, id, hostError(rep)
+		}
+		if len(rep.Result) == 0 || string(rep.Result) == "null" {
+			return nil, id, fault(500, "failed", "本地浏览器 reply 缺少 result")
+		}
+		var obj map[string]any
+		if json.Unmarshal(rep.Result, &obj) != nil || obj == nil {
+			return nil, id, fault(500, "failed", "本地浏览器 reply result 不是 JSON 对象")
+		}
+		return rep.Result, id, nil
+	case <-hs.done:
+		return nil, id, fault(503, "client_unavailable", "本地浏览器连接已结束，命令未完成")
+	case <-ctx.Done():
+		h.cancelPending(hs, id, "timeout", "调用方已取消")
+		return nil, id, fault(409, "cancelled", "浏览器命令已取消")
+	case <-timer.C:
+		h.cancelPending(hs, id, "timeout", "浏览器命令超时")
+		return nil, id, fault(504, "timeout", "浏览器命令超时")
+	}
+}
+
+func (h *Hub) rollbackOpen(hs *host, id int64, tab, reason string) {
+	if hs == nil || id == 0 {
+		return
+	}
+	_ = hs.send(context.Background(), map[string]any{"type": "rollback", "id": id, "epoch": hs.epoch, "tab": tab, "reason": reason})
+}
+
+func (h *Hub) cancelPending(hs *host, id int64, reason, msg string) {
+	h.mu.Lock()
+	delete(hs.pending, id)
+	h.mu.Unlock()
+	_ = hs.send(context.Background(), map[string]any{"type": "cancel", "id": id, "epoch": hs.epoch, "reason": reason, "message": msg})
+}
+
+func hostError(rep hostReply) error {
+	code := rep.Code
+	if code == "" {
+		code = "failed"
+	}
+	status, exit, ok := canonicalFault(code)
+	if !ok {
+		code, status, exit = "failed", 500, 1
+	}
+	if rep.Error == "" {
+		rep.Error = "本地浏览器执行失败"
+	}
+	return &Fault{Message: rep.Error, Code: code, Status: status, Exit: exit}
+}
+
+func (h *Hub) grantStillValidLocked(hs *host, token, ws string) bool {
+	return h.host == hs && hs.ready && hs.grant != nil && hs.grant.token == token &&
+		hs.grant.covers(ws) && h.now().Before(hs.grant.expiresAt)
+}
+
+func grantTokenOK(s string) bool {
+	return s != "" && len(s) <= 256 && !strings.ContainsAny(s, "\r\n\x00")
+}
+
+func validWorkspaceID(s string) bool {
+	return s != "" && len(s) <= 200 && !strings.ContainsAny(s, "\r\n\x00")
+}
+
+func truncateText(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+func faultCode(err error) string {
+	var f *Fault
+	if errors.As(err, &f) {
+		return f.Code
+	}
+	return "failed"
+}
+
+func messageTabID(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case map[string]any:
+		s, _ := x["id"].(string)
+		return s
+	}
+	return ""
+}
+
+func intID(raw json.RawMessage) (int64, error) {
+	var n json.Number
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(n.String(), 10, 64)
+}
+
+func stringID(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	return ""
+}

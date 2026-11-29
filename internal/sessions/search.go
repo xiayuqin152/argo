@@ -1,0 +1,798 @@
+package sessions
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"loom/internal/agent/providers"
+)
+
+const (
+	// SearchSnippetRunes bounds one snippet. The hit is centred in it.
+	SearchSnippetRunes = 160
+	// maxSearchMatches is the number of snippets one session may contribute.
+	maxSearchMatches = 3
+	// searchAnswerLookahead bounds the matching lines read for an Agent
+	// answer once a session has its snippets (S5).
+	searchAnswerLookahead = 20
+	// maxSearchLine is the largest record the search decodes. A larger line is
+	// counted in skipped instead of being copied into an API response.
+	maxSearchLine = 1 << 20
+	// searchLimitDefault and searchLimitMax bound the number of sessions.
+	searchLimitDefault = 50
+	searchLimitMax     = 200
+)
+
+// Search errors distinct from an internal failure: the API maps them to 400
+// and 503 respectively.
+var (
+	// ErrBadPattern reports a regular expression the user asked for.
+	ErrBadPattern = errors.New("正则表达式无效")
+	// ErrSearchUnavailable reports that ripgrep could not be started. The
+	// search never falls back to an in-process scan.
+	ErrSearchUnavailable = errors.New("ripgrep 不可用")
+)
+
+// SearchOptions is one full-text search over the indexed transcripts.
+type SearchOptions struct {
+	// Cached searches the published index without starting or waiting for a scan.
+	Cached bool
+	Offset int // skip this many matching sessions before returning the page
+
+	Query         string
+	Limit         int    // sessions; 0 uses the default
+	Engine        string // claude, codex or ""
+	Regex         bool
+	CaseSensitive bool
+	RG            string // ripgrep executable
+	// Include, when set, limits the search to these sessions (S3: one
+	// workspace's transcripts), before ripgrep reads any file.
+	Include func(Session) bool
+	// Less overrides the result order before pagination. Nil keeps the
+	// existing newest-updated order and engine/id tie-break.
+	Less func(SearchSession, SearchSession) bool
+	// IdentitiesOnly returns every matching identity without snippets or a
+	// result-count cap, for a server-side cleanup snapshot.
+	IdentitiesOnly bool
+}
+
+// SearchMatch is one matching user or assistant message.
+type SearchMatch struct {
+	Role    string    `json:"role"`
+	At      time.Time `json:"at,omitzero"`
+	Snippet string    `json:"snippet"`
+	// Ranges are rune offsets into Snippet, so a multi-byte CJK hit is
+	// highlightable without re-encoding the string.
+	Ranges [][2]int `json:"ranges"`
+	// Offset is the byte offset of the matching record in the transcript:
+	// the read-only session page opens there (S2).
+	Offset int64 `json:"offset"`
+	// By is "argo" for a user message Argo typed itself (FT50-01), set by the
+	// server from the run's record; Reason and Error are that record's.
+	By     string `json:"by,omitempty"`
+	Reason string `json:"reason,omitempty"`
+	Error  string `json:"error,omitempty"`
+	// Prompt is the native id of the live run's user turn that holds this
+	// message (FT10-02: the 「本轮回答」 layer opens that turn), set by the
+	// server; empty when the run's turn list no longer reaches it.
+	Prompt string `json:"prompt,omitempty"`
+}
+
+// SearchSession is one conversation with up to three matching messages.
+type SearchSession struct {
+	Source  string        `json:"source,omitempty"`
+	Home    string        `json:"-"`
+	Engine  string        `json:"engine"`
+	ID      string        `json:"id"`
+	Title   string        `json:"title"`
+	CWD     string        `json:"cwd,omitempty"`
+	Updated time.Time     `json:"updated"`
+	Kind    string        `json:"kind"`
+	Matches []SearchMatch `json:"matches"`
+	// Run, Terminal and RunWS name the live Argo Agent terminal that runs
+	// this session (FT10-02), set by the server; empty otherwise.
+	Run      string `json:"run,omitempty"`
+	Terminal string `json:"terminal,omitempty"`
+	RunWS    string `json:"runWs,omitempty"`
+}
+
+// SearchResult is GET /api/sessions/search. Truncated means the total time
+// limit was reached; the sessions are what had been found when it hit.
+type SearchResult struct {
+	Sessions   []SearchSession `json:"sessions"`
+	Total      int             `json:"total"`
+	NextOffset int             `json:"nextOffset"`
+	Truncated  bool            `json:"truncated"`
+	MS         int64           `json:"ms"`
+	Skipped    int             `json:"skipped"`
+	// Scan reports observed source failures while readable transcripts remain
+	// searchable; nil preserves the ordinary successful response shape.
+	Scan *ScanStatus `json:"scan,omitempty"`
+	// FirstMS is the time until the first snippet, measured for the
+	// performance report. It is not part of the API shape.
+	FirstMS int64 `json:"-"`
+}
+
+// searchTarget collects one session's snippets. An Agent answer is usually
+// the conclusion the user is looking for, so assistant hits are kept first
+// and user hits only fill the remaining places (S5).
+type searchTarget struct {
+	session   Session
+	assistant []SearchMatch
+	user      []SearchMatch
+	seen      map[string]bool
+	// found marks the query terms seen in this session's messages; it is
+	// listed only once every term was found (S4: words are ANDed per session).
+	found []bool
+	// lookahead counts the matching lines read for an answer after the
+	// session already had its snippets from user prompts.
+	lookahead      int
+	identitiesOnly bool
+}
+
+// done reports that the session's snippets are final: three Agent answers,
+// or three snippets and no answer within the next searchAnswerLookahead
+// matching lines. The bound keeps a transcript whose keyword is mostly in
+// tool output from costing as much as reading it all.
+func (t *searchTarget) done() bool {
+	if !t.complete() {
+		return false
+	}
+	if t.identitiesOnly {
+		return true
+	}
+	if len(t.assistant) >= maxSearchMatches {
+		return true
+	}
+	return len(t.assistant)+len(t.user) >= maxSearchMatches && t.lookahead >= searchAnswerLookahead
+}
+
+// complete reports that every query term occurs in the session.
+func (t *searchTarget) complete() bool {
+	for _, ok := range t.found {
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (t *searchTarget) matches() []SearchMatch {
+	if !t.complete() {
+		return nil
+	}
+	out := append([]SearchMatch{}, t.assistant...)
+	for _, m := range t.user {
+		if len(out) >= maxSearchMatches {
+			break
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+type rgEvent struct {
+	Type string `json:"type"`
+	Data struct {
+		Path struct {
+			Text string `json:"text"`
+		} `json:"path"`
+		Lines struct {
+			Text string `json:"text"`
+		} `json:"lines"`
+		AbsoluteOffset int64 `json:"absolute_offset"`
+	} `json:"data"`
+}
+
+// Search locates candidate records with the packaged ripgrep, then decodes
+// only those records and keeps the user/assistant text. Tool arguments, tool
+// results, reasoning, system records and harness injections never match.
+func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, error) {
+	start := time.Now()
+	result := SearchResult{Sessions: []SearchSession{}}
+	finish := func(truncated bool) SearchResult {
+		result.Truncated = truncated
+		result.MS = time.Since(start).Milliseconds()
+		return result
+	}
+	if strings.TrimSpace(opt.RG) == "" {
+		return result, ErrSearchUnavailable
+	}
+	q, err := compileSearch(opt)
+	if err != nil {
+		return result, err
+	}
+	limit := opt.Limit
+	if !opt.IdentitiesOnly {
+		if limit <= 0 {
+			limit = searchLimitDefault
+		}
+		if limit > searchLimitMax {
+			limit = searchLimitMax
+		}
+	}
+
+	var list []Session
+	var status ScanStatus
+	if opt.Cached {
+		list, status = ix.Snapshot()
+	} else {
+		list, status, err = ix.ListWithStatus(ctx, "")
+	}
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return finish(true), nil
+		}
+		if ctx.Err() != nil {
+			return result, ctx.Err()
+		}
+		return result, err
+	}
+	if len(status.SourceErrors) > 0 {
+		result.Scan = &status
+	}
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return finish(true), nil
+		}
+		return result, err
+	}
+	targets := make(map[string]*searchTarget, len(list))
+	paths := make([]string, 0, len(list))
+	for _, s := range list {
+		if slices.ContainsFunc(status.SourceErrors, func(failure SourceReadError) bool { return failure.affects(s) }) {
+			continue // retained metadata is not a readable transcript this pass
+		}
+		if opt.Engine != "" && s.Engine != opt.Engine {
+			continue
+		}
+		if s.Transcript == "" || opt.Include != nil && !opt.Include(s) {
+			continue
+		}
+		if _, err := os.Stat(s.Transcript); err != nil {
+			continue // removed between the index scan and the search
+		}
+		targets[s.Transcript] = &searchTarget{session: s, seen: map[string]bool{}, found: make([]bool, len(q.terms)), identitiesOnly: opt.IdentitiesOnly}
+		paths = append(paths, s.Transcript)
+	}
+	if len(paths) == 0 {
+		return finish(false), nil
+	}
+
+	base := []string{
+		"--json", "--no-config", "--no-ignore", "--hidden", "--text",
+		"--no-messages", "--with-filename", "--line-number",
+	}
+	if !opt.CaseSensitive {
+		base = append(base, "-i")
+	}
+	if !opt.Regex {
+		base = append(base, "-F")
+	}
+	for _, p := range q.patterns {
+		base = append(base, "-e", p)
+	}
+	base = append(base, "--")
+	handle := func(ev rgEvent) {
+		target := targets[ev.Data.Path.Text]
+		if target == nil || target.done() {
+			return
+		}
+		if len(target.assistant)+len(target.user) >= maxSearchMatches {
+			target.lookahead++
+		}
+		line := ev.Data.Lines.Text
+		if len(line) > maxSearchLine {
+			result.Skipped++
+			return
+		}
+		// Snippets prefer Agent answers (S5), so a transcript is read past
+		// its first user hits; a record that cannot add a snippet any more is
+		// not decoded (tool output is most of the matching lines).
+		head := line[:min(len(line), 4096)]
+		switch providers.SearchRecordRole(target.session.Engine, []byte(head)) {
+		case "":
+			return
+		case "user":
+			if len(target.user) >= maxSearchMatches && target.complete() {
+				return
+			}
+		}
+		var record map[string]any
+		if json.Unmarshal([]byte(line), &record) != nil {
+			return
+		}
+		message, ok := providers.SearchMessageOf(target.session.Engine, record)
+		if !ok {
+			return
+		}
+		if message.ID != "" {
+			if target.seen[message.ID] {
+				return
+			}
+			target.seen[message.ID] = true
+		}
+		for i, term := range q.terms {
+			if !target.found[i] && term.MatchString(message.Text) {
+				target.found[i] = true
+			}
+		}
+		if opt.IdentitiesOnly {
+			return
+		}
+		if message.Role != "assistant" && len(target.user) >= maxSearchMatches {
+			return
+		}
+		snippet, ranges := searchSnippet(message.Text, q.any)
+		if snippet == "" || len(ranges) == 0 {
+			return
+		}
+		if result.FirstMS == 0 {
+			result.FirstMS = time.Since(start).Milliseconds()
+		}
+		m := SearchMatch{Role: message.Role, At: message.At, Snippet: snippet, Ranges: ranges, Offset: ev.Data.AbsoluteOffset}
+		if message.Role == "assistant" {
+			target.assistant = append(target.assistant, m)
+		} else {
+			target.user = append(target.user, m)
+		}
+	}
+	totalMatches := 0
+	for _, batch := range rgBatches(paths) {
+		if ctx.Err() != nil {
+			break
+		}
+		args := append(append([]string{}, base...), batch...)
+		tooLong, matches, waitErr, stderr, err := runRGBatch(ctx, opt.RG, args, func(path string) bool {
+			t := targets[path]
+			return t != nil && !t.done()
+		}, handle)
+		result.Skipped += tooLong
+		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			return result, err
+		}
+		totalMatches += matches
+		if ctx.Err() != nil {
+			break
+		}
+		// A transcript can disappear between the index scan and this batch.
+		// rg then exits 2; it is harmless while some batch produced a match,
+		// exactly like the single-invocation behaviour before batching.
+		if rgFailed(waitErr, totalMatches) {
+			return result, &rgError{err: waitErr, stderr: strings.TrimSpace(stderr)}
+		}
+	}
+	if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return collectSearch(result, targets, limit, true, start, opt.Offset, opt.IdentitiesOnly, opt.Less), nil
+		}
+		return collectSearch(result, targets, limit, false, start, opt.Offset, opt.IdentitiesOnly, opt.Less), ctx.Err()
+	}
+	return collectSearch(result, targets, limit, false, start, opt.Offset, opt.IdentitiesOnly, opt.Less), nil
+}
+
+// Argv limits for one ripgrep call. Linux ARG_MAX is typically 2 MiB; 256 KiB
+// of paths leaves ample room for the environment and the fixed arguments while
+// keeping the number of processes small. A single path is at most 4096 bytes.
+const (
+	rgBatchMaxBytes = 256 << 10
+	rgBatchMaxFiles = 512
+)
+
+// rgBatches partitions paths so each rg invocation stays below the argv limits.
+func rgBatches(paths []string) [][]string {
+	var out [][]string
+	var cur []string
+	bytes := 0
+	for _, p := range paths {
+		n := len(p) + 1
+		if len(cur) > 0 && (bytes+n > rgBatchMaxBytes || len(cur) >= rgBatchMaxFiles) {
+			out = append(out, cur)
+			cur, bytes = nil, 0
+		}
+		cur = append(cur, p)
+		bytes += n
+	}
+	if len(cur) > 0 {
+		out = append(out, cur)
+	}
+	return out
+}
+
+// runRGBatch runs one rg invocation and feeds every match event to handle.
+func runRGBatch(ctx context.Context, rg string, args []string, want func(string) bool, handle func(rgEvent)) (tooLongCount, matches int, waitErr error, stderrText string, err error) {
+	cmd := exec.CommandContext(ctx, rg, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, 0, nil, "", fmt.Errorf("%w：%v", ErrSearchUnavailable, err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return 0, 0, nil, "", fmt.Errorf("%w：%v", ErrSearchUnavailable, err)
+	}
+	// rg --json writes one JSON event per line. Read it with a hard cap: one
+	// transcript line can be arbitrarily large, and decoding the whole event
+	// before checking maxSearchLine would let a single record allocate its
+	// full size in loomd.
+	r := bufio.NewReaderSize(stdout, 256*1024)
+	for {
+		raw, tooLong, readErr := readRGLine(r, maxSearchLine+64<<10)
+		if ctx.Err() != nil {
+			break
+		}
+		if tooLong {
+			tooLongCount++
+		} else if len(raw) > 0 {
+			// Read just type and path before considering the much larger line.
+			if path, ok := rgMatchPath(raw); ok {
+				matches++
+				if want(path) {
+					var ev rgEvent
+					if json.Unmarshal(raw, &ev) == nil {
+						handle(ev)
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	waitErr = cmd.Wait()
+	return tooLongCount, matches, waitErr, stderr.String(), nil
+}
+
+// rgError is a ripgrep run that failed. Its stderr (a bad pattern, an
+// unreadable file) is the error response's detail; the summary says only
+// that the search tool failed and how (apierr).
+type rgError struct {
+	err    error
+	stderr string
+}
+
+func (e *rgError) Error() string {
+	if e.stderr != "" {
+		return "ripgrep 搜索失败：" + e.stderr
+	}
+	return "ripgrep 搜索失败：" + e.err.Error()
+}
+
+func (e *rgError) Unwrap() error { return e.err }
+
+// Summary names the exit status; the stderr stays in Error.
+func (e *rgError) Summary() string {
+	var exit *exec.ExitError
+	if errors.As(e.err, &exit) && exit.ExitCode() >= 0 {
+		return fmt.Sprintf("ripgrep 搜索失败（退出码 %d）", exit.ExitCode())
+	}
+	return "ripgrep 搜索失败"
+}
+
+// Code is the error response's machine code.
+func (e *rgError) Code() string { return "rg_failed" }
+
+// rgMatchPath reads the event envelope without decoding a match's lines.
+// The decoder handles escaped paths and arbitrary JSON field ordering. If path
+// appears after lines it skips those values normally; ripgrep normally emits
+// type and path first, allowing us to stop before scanning the message.
+func rgMatchPath(raw []byte) (string, bool) {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := d.Token(); err != nil || t != json.Delim('{') {
+		return "", false
+	}
+	kind, path := "", ""
+	found := false
+	for d.More() {
+		t, err := d.Token()
+		if err != nil {
+			return "", false
+		}
+		key, ok := t.(string)
+		if !ok {
+			return "", false
+		}
+		switch key {
+		case "type":
+			if d.Decode(&kind) != nil || kind != "match" {
+				return "", false
+			}
+			if found {
+				return path, true
+			}
+		case "data":
+			if t, err := d.Token(); err != nil || t != json.Delim('{') {
+				return "", false
+			}
+			for d.More() {
+				t, err := d.Token()
+				if err != nil {
+					return "", false
+				}
+				key, ok := t.(string)
+				if !ok {
+					return "", false
+				}
+				if key == "path" {
+					var p struct {
+						Text string `json:"text"`
+					}
+					if d.Decode(&p) != nil {
+						return "", false
+					}
+					path, found = p.Text, true
+					if kind == "match" {
+						return path, true
+					}
+				} else {
+					var ignored json.RawMessage
+					if d.Decode(&ignored) != nil {
+						return "", false
+					}
+				}
+			}
+			if _, err := d.Token(); err != nil {
+				return "", false
+			}
+		default:
+			var ignored json.RawMessage
+			if d.Decode(&ignored) != nil {
+				return "", false
+			}
+		}
+	}
+	return path, kind == "match" && found
+}
+
+// readRGLine reads one '\n'-terminated line from r, buffering at most limit
+// bytes. A longer line is consumed and discarded; tooLong reports it so the
+// caller can count it as skipped without ever holding the whole line.
+func readRGLine(r *bufio.Reader, limit int) (line []byte, tooLong bool, err error) {
+	for {
+		chunk, readErr := r.ReadSlice('\n')
+		if !tooLong && len(line)+len(chunk) <= limit {
+			line = append(line, chunk...)
+		} else {
+			tooLong, line = true, line[:0]
+		}
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			continue
+		}
+		return line, tooLong, readErr
+	}
+}
+
+// searchQuery is a compiled query: patterns go to ripgrep (-e each), any
+// finds every hit for the snippet, terms[i] tells whether a message has
+// term i.
+type searchQuery struct {
+	patterns []string
+	any      *regexp.Regexp
+	terms    []*regexp.Regexp
+}
+
+// compileSearch validates the query before ripgrep runs, so an invalid
+// regular expression is a 400 instead of an empty result. A literal query is
+// split into terms (searchTerms); a regular expression is one term.
+func compileSearch(opt SearchOptions) (searchQuery, error) {
+	var q searchQuery
+	flags := ""
+	if !opt.CaseSensitive {
+		flags = "(?i)"
+	}
+	var exprs []string
+	if opt.Regex {
+		q.patterns = []string{opt.Query}
+		exprs = []string{opt.Query}
+	} else {
+		q.patterns = searchTerms(opt.Query)
+		for _, t := range q.patterns {
+			exprs = append(exprs, regexp.QuoteMeta(t))
+		}
+	}
+	for _, e := range exprs {
+		re, err := regexp.Compile(flags + e)
+		if err != nil {
+			return q, fmt.Errorf("%w：%v", ErrBadPattern, err)
+		}
+		q.terms = append(q.terms, re)
+	}
+	// Longest first, so one term inside another highlights the longer one.
+	sorted := append([]string{}, exprs...)
+	sort.SliceStable(sorted, func(i, j int) bool { return len(sorted[i]) > len(sorted[j]) })
+	any, err := regexp.Compile(flags + "(?:" + strings.Join(sorted, ")|(?:") + ")")
+	if err != nil {
+		return q, fmt.Errorf("%w：%v", ErrBadPattern, err)
+	}
+	q.any = any
+	return q, nil
+}
+
+// searchTerms splits a literal query at white space (S4); a phrase in
+// quotes ("…", “…”, 「…」) stays one term. Repeated terms count once.
+func searchTerms(query string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(t string) {
+		if t = strings.TrimSpace(t); t != "" && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	closers := map[rune]rune{'"': '"', '“': '”', '「': '」'}
+	rs := []rune(query)
+	for i := 0; i < len(rs); {
+		r := rs[i]
+		if unicode.IsSpace(r) {
+			i++
+			continue
+		}
+		if c, ok := closers[r]; ok {
+			if end := indexRune(rs[i+1:], c); end >= 0 {
+				add(string(rs[i+1 : i+1+end]))
+				i += end + 2
+				continue
+			}
+		}
+		j := i
+		for j < len(rs) && !unicode.IsSpace(rs[j]) {
+			j++
+		}
+		add(string(rs[i:j]))
+		i = j
+	}
+	if len(out) == 0 {
+		add(query)
+	}
+	return out
+}
+
+func indexRune(rs []rune, r rune) int {
+	for i, x := range rs {
+		if x == r {
+			return i
+		}
+	}
+	return -1
+}
+
+// rgFailed tells a real ripgrep failure from exit 1 (no match). Files that
+// disappear between the scan and the search make exit 2 harmless as long as
+// the run produced match events.
+func rgFailed(err error, matches int) bool {
+	if err == nil {
+		return false
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return exit.ExitCode() != 1 && (exit.ExitCode() != 2 || matches == 0)
+	}
+	return true
+}
+
+func collectSearch(result SearchResult, targets map[string]*searchTarget, limit int, truncated bool, start time.Time, offset int, identitiesOnly bool, less func(SearchSession, SearchSession) bool) SearchResult {
+	out := make([]SearchSession, 0, len(targets))
+	for _, t := range targets {
+		if identitiesOnly {
+			if !t.complete() {
+				continue
+			}
+		} else if len(t.matches()) == 0 {
+			continue
+		}
+		item := SearchSession{
+			Source: SessionSource(t.session), Home: t.session.Home,
+			Engine: t.session.Engine, ID: t.session.ID, Title: t.session.Title,
+			CWD: t.session.CWD, Updated: t.session.Updated, Kind: t.session.Kind,
+		}
+		if !identitiesOnly {
+			item.Matches = t.matches()
+		}
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if less != nil {
+			return less(out[i], out[j])
+		}
+		if !out[i].Updated.Equal(out[j].Updated) {
+			return out[i].Updated.After(out[j].Updated)
+		}
+		if out[i].Engine != out[j].Engine {
+			return out[i].Engine < out[j].Engine
+		}
+		if out[i].ID != out[j].ID {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].Source < out[j].Source
+	})
+	result.Total = len(out)
+	if identitiesOnly {
+		result.Sessions = out
+		result.Truncated = truncated
+		result.MS = time.Since(start).Milliseconds()
+		return result
+	}
+	offset = max(0, offset)
+	end := min(len(out), offset+limit)
+	if end < len(out) {
+		result.NextOffset = end
+	}
+	out = out[min(offset, len(out)):end]
+	result.Sessions = out
+	result.Truncated = truncated
+	result.MS = time.Since(start).Milliseconds()
+	return result
+}
+
+// searchSnippet cleans control characters, centres the first hit in about
+// 160 runes and returns the rune ranges of every hit still visible.
+func searchSnippet(text string, re *regexp.Regexp) (string, [][2]int) {
+	runes := []rune(text)
+	for i, r := range runes {
+		if unicode.IsControl(r) {
+			runes[i] = ' '
+		}
+	}
+	clean := string(runes)
+	byteMatches := re.FindAllStringIndex(clean, -1)
+	if len(byteMatches) == 0 {
+		return "", nil
+	}
+	locations := make([][2]int, 0, len(byteMatches))
+	lastByte, lastRune := 0, 0
+	for _, m := range byteMatches {
+		startRune := lastRune + utf8.RuneCountInString(clean[lastByte:m[0]])
+		endRune := startRune + utf8.RuneCountInString(clean[m[0]:m[1]])
+		locations = append(locations, [2]int{startRune, endRune})
+		lastByte, lastRune = m[0], startRune
+	}
+	hit := locations[0]
+	size := SearchSnippetRunes
+	if hit[1]-hit[0] > size {
+		size = hit[1] - hit[0]
+	}
+	start := hit[0] - (size-(hit[1]-hit[0]))/2
+	if start < 0 {
+		start = 0
+	}
+	end := start + size
+	if end > len(runes) {
+		end = len(runes)
+		start = end - size
+		if start < 0 {
+			start = 0
+		}
+	}
+	shift := 0
+	prefix, suffix := "", ""
+	if start > 0 {
+		prefix, shift = "…", 1
+	}
+	if end < len(runes) {
+		suffix = "…"
+	}
+	ranges := make([][2]int, 0, len(locations))
+	for _, loc := range locations {
+		if loc[0] < start || loc[1] > end {
+			continue
+		}
+		ranges = append(ranges, [2]int{loc[0] - start + shift, loc[1] - start + shift})
+	}
+	return prefix + string(runes[start:end]) + suffix, ranges
+}

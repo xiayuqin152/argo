@@ -1,0 +1,50 @@
+// Not compiled with the tests (.txt so neither SwiftPM nor tc.sh picks it up).
+// Writes shell-layout.json, maccap-policy.json and page-hangs.json with A2's
+// own LoomKit:
+//   git archive 0cba2406 mac/Sources/LoomKit | tar -x -C /tmp/a2
+//   SwiftPM package: target LoomKit -> /tmp/a2/mac/Sources/LoomKit,
+//   executable Gen = this file as main.swift
+//   Gen mac/Tests/LoomKitTests/Fixtures/a2-state/page.json mac/Tests/LoomKitTests/Fixtures/a2-state
+// page.json comes from web/dev/gen-a2-page-fixtures.mjs (A2's page code).
+// A2 (0cba2406) LoomKit writes the shell-side samples for feat/state-page.
+import Foundation
+import LoomKit
+
+let args = CommandLine.arguments
+let page = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args[1]))) as! [String: Any]
+let out = URL(fileURLWithPath: args[2], isDirectory: true)
+let host = UUID(uuidString: page["hostID"] as! String)!
+let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("a2gen-\(UUID())")
+
+// Layouts/<host>.json: the A2 shell folds every layoutSave the A2 page posted.
+let layouts = HostLayoutStore(directory: tmp.appendingPathComponent("Layouts"))
+for item in page["layoutSaves"] as! [[String: Any]] {
+    let snap = item["snapshot"] as! [String: Any]
+    let merged = (item["merge"] as? Bool) == true
+        ? HostLayoutSanitizer.merged(layouts.record(hostID: host), with: snap, hostID: host.uuidString.lowercased())!
+        : snap
+    precondition(layouts.save(hostID: host, snapshot: merged))
+}
+try FileManager.default.copyItem(at: tmp.appendingPathComponent("Layouts/\(host.uuidString.lowercased()).json"),
+                                 to: out.appendingPathComponent("shell-layout.json"))
+
+// UserDefaults loom.maccap.<host>: the bytes A2's MacCapCenter stores.
+var policy = MacCapHostPolicy(enabled: true, grants: ["tools": .ask, "files": .session], fileRoots: ["~/work", "/Volumes/data"],
+                              toolRules: [MacCapToolRule(path: "/usr/bin/xcrun", prefix: ["simctl"])])
+policy.setGrant(.ask, for: .clipboard)
+try JSONEncoder().encode(policy).write(to: out.appendingPathComponent("maccap-policy.json"))
+
+// PageHangs/<host>.json: two incidents through A2's store.
+let hangs = PageHangStore(directory: tmp.appendingPathComponent("PageHangs"))
+let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+for json in [
+    #"{"id":"hang-1","startedAt":"2026-11-04T08:00:00Z","lastAliveAt":"2026-11-04T07:59:59Z","endedAt":"2026-11-04T08:00:12Z","recovered":true,"prompted":true,"pageState":"{\"ws\":\"ws-alpha\"}"}"#,
+    #"{"id":"hang-2","startedAt":"2026-11-04T09:00:00Z","recovered":false,"prompted":false}"#,
+] {
+    let incident = try decoder.decode(PageWatchdog.Incident.self, from: Data(json.utf8))
+    let window = PageHangStore.WindowFacts(visible: true, key: true, occluded: false, webViewWidth: 1440, webViewHeight: 900, nativeBrowserViews: 1, scale: 2)
+    precondition(hangs.save(PageHangStore.Record(incident: incident, window: window, reloadedByUser: incident.prompted, appVersion: "0.1.0-0cba2406"), hostID: host))
+}
+try FileManager.default.copyItem(at: tmp.appendingPathComponent("PageHangs/\(host.uuidString.lowercased()).json"),
+                                 to: out.appendingPathComponent("page-hangs.json"))
+print("ok")

@@ -1,0 +1,113 @@
+#files { width: var(--files-w, 300px); flex: none; min-width: 0; display: flex; flex-direction: column; border-left: 1px solid var(--seam); background: var(--surface-canvas); }
+#files[hidden] { display: none; }
+.files-toolbar, .files-root-row { display: flex; align-items: center; gap: 4px; padding: 3px 8px; min-height: 32px; border-bottom: 1px solid var(--border); }
+.files-title { display: inline-flex; gap: 6px; align-items: center; font-weight: 600; }
+.files-title svg, .files-row svg, .files-hit svg { width: 14px; height: 14px; flex: none; }
+.files-root { flex: 1; min-width: 0; background: transparent; color: var(--foreground); border: none; font: inherit; text-overflow: ellipsis; }
+.files-search-row { padding: 7px 8px 4px; }
+.files-search { width: 100%; }
+.files-mode { display: flex; margin: 0 8px 5px; }
+.files-mode button { flex: 1; }
+.files-hint { padding: 0 10px; font-size: var(--fs-sm); color: var(--muted-foreground); }
+.files-hint:not(:empty) { padding-bottom: 6px; }
+.files-list { flex: 1; overflow: auto; min-height: 0; padding: 2px 0 12px; }
+.files-row { width: 100%; display: flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px; border: 0; border-radius: 4px; background: transparent; color: var(--foreground); text-align: left; font: var(--fs-md) var(--app-font-family); cursor: pointer; }
+.files-row:hover, .files-hit:hover { background: var(--accent); }
+.files-row[aria-selected=true] { background: var(--secondary); }
+.files-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.files-indent { width: 14px; flex: none; }
+.files-row svg { color: var(--muted-foreground); }
+.files-row:focus-visible, .files-hit:focus-visible { outline: 1px solid var(--ring); outline-offset: -1px; }
+.files-message { padding: 6px 12px; color: var(--muted-foreground); font-size: var(--fs-md); }
+.files-hit { display: flex; flex-direction: column; width: 100%; gap: 3px; padding: 7px 10px; border: 0; background: transparent; color: var(--foreground); font: var(--fs-md) var(--app-font-family); text-align: left; cursor: pointer; }
+.files-hit-name { display: flex; align-items: center; gap: 5px; }
+.files-hit-path, .files-snippet { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); font-size: var(--fs-sm); }
+.file-view-pane { min-height: 0; overflow: hidden; }
+.file-bar { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 4px 12px; border-bottom: 1px solid var(--border); }
+.file-location { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--fs-md) var(--font-mono); color: var(--muted-foreground); }
+.file-readonly, .file-status { color: var(--muted-foreground); font-size: var(--fs-sm); }
+.file-actions { display: flex; align-items: center; gap: 4px; }
+.file-find-row { display: flex; align-items: center; gap: 10px; padding: 5px 12px; }
+.file-find { max-width: 240px; }
+.file-find[hidden] { display: none; }
+.file-body { flex: 1; min-height: 0; overflow: auto; user-select: text; position: relative; }
+.file-code { padding: 10px 0 32px; font: var(--fs-md)/1.65 var(--font-mono); tab-size: 4; min-width: max-content; }
+.file-line { display: flex; min-height: 20px; padding-right: 24px; }
+.file-line.selected { background: var(--secondary); }
+.file-line-number { position: sticky; left: 0; flex: none; min-width: 54px; text-align: right; padding-right: 16px; color: var(--muted-foreground); background: var(--surface-canvas); user-select: none; }
+.file-line code { white-space: pre; font: inherit; }
+.file-markdown { max-width: 1000px; padding: 32px 40px 64px; margin: 0 auto; font: var(--fs-lg)/1.8 var(--app-font-family); overflow-wrap: anywhere; }
+.file-markdown .fmd-h { font-weight: 600; line-height: 1.4; margin: 1.4em 0 .6em; }
+.file-markdown .fmd-h1 { font-size: calc(var(--fs-lg) * 1.8); }
+.file-markdown .fmd-h2 { font-size: calc(var(--fs-lg) * 1.5); }
+.file-markdown .fmd-h3, .file-markdown .fmd-h4 { font-size: calc(var(--fs-lg) * 1.2); }
+.file-markdown pre { overflow: auto; }
+.file-markdown code { font-family: var(--font-mono); }
+.file-markdown blockquote { margin-left: 0; padding-left: 16px; border-left: 3px solid var(--border); color: var(--muted-foreground); }
+.file-image-wrap { min-height: 100%; display: flex; align-items: center; justify-content: center; padding: 24px; }
+.file-image { max-width: 100%; max-height: 100%; object-fit: contain; }
+.file-pdf, .file-html { border: 0; width: 100%; height: 100%; }
+.file-empty { padding: 32px; color: var(--muted-foreground); }
+#main.settings-active #files, #main.code-focus #files { display: none; }
+
+/* ⌘P Quick Open (Orca's QuickOpen): the dialog is the palette's shape with a
+   file list; the recent files come first and the line parsed from path:line
+   is shown in the footer. */
+.quick-open-dialog { width: min(680px, 94vw); }
+.quick-open-dialog .body { padding: 0; overflow: hidden; }
+.qo { display: flex; flex-direction: column; min-height: 0; }
+.qo-search { display: flex; align-items: center; gap: 8px; padding: 0 14px; height: 46px; border-bottom: 1px solid var(--border); color: var(--muted-foreground); flex: none; }
+.qo-search svg { width: 15px; height: 15px; }
+.qo-search input { flex: 1; min-width: 0; height: 100%; background: transparent; border: 0; font-size: var(--fs-lg); }
+.qo-search input:focus-visible { outline: none; }
+.qo-list { list-style: none; margin: 0; padding: 4px; max-height: 52vh; overflow-y: auto; min-height: 0; }
+.qo-row { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px; border-radius: var(--radius-md); cursor: pointer; font-size: var(--fs-lg); min-width: 0; }
+.qo-row:hover, .qo-row[aria-selected=true] { background: var(--accent-half); }
+.qo-row svg { width: 14px; height: 14px; color: var(--muted-foreground); flex: none; }
+.qo-row .qo-name { flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--foreground); font-weight: 600; }
+.qo-row .qo-name b { color: var(--foreground); font-weight: 700; text-decoration: underline; text-underline-offset: 2px; }
+.qo-row .qo-dir { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); font-size: var(--fs-md); }
+.qo-row .qo-badge { flex: none; color: var(--muted-foreground); font-size: var(--fs-sm); border: 1px solid var(--border); border-radius: 8px; padding: 0 5px; line-height: 15px; }
+.qo-list .qo-group { height: 22px; padding: 6px 10px 0; cursor: default; font-size: var(--fs-sm); color: var(--muted-foreground); }
+.qo-list .qo-group:not(:first-child) { height: 27px; margin-top: 4px; padding-top: 9px; border-top: 1px solid var(--border); }
+.qo-none { padding: 10px 12px; color: var(--muted-foreground); font-size: var(--fs-md); }
+.qo-foot { display: flex; gap: 12px; align-items: center; padding: 6px 14px; border-top: 1px solid var(--border); font-size: var(--fs-sm); color: var(--muted-foreground); }
+.qo-foot .qo-count { flex: 1; min-width: 0; }
+.qo-foot .qo-keys { flex: none; }
+
+/* Markdown document preview in a file tab (Orca's MarkdownPreview): readable
+   typography, highlighted fenced code, tables, frontmatter and relative
+   images. Everything follows the app's dark tokens. */
+.file-markdown { color: var(--foreground); }
+.file-markdown p { margin: 0 0 .9em; }
+.file-markdown ul, .file-markdown ol { margin: 0 0 .9em; padding-left: 1.6em; }
+.file-markdown li { margin: .2em 0; }
+.file-markdown li > ul, .file-markdown li > ol { margin: .2em 0 0; }
+.file-markdown a { color: var(--link); text-decoration: underline; text-underline-offset: 2px; }
+.file-markdown .fmd-link-off { color: var(--muted-foreground); }
+.file-markdown .fmd-h { scroll-margin-top: 8px; }
+.file-markdown .fmd-img { display: block; max-width: 100%; max-height: 70vh; margin: .8em 0; border-radius: var(--radius-sm); }
+.file-markdown .fmd-img-alt { display: inline-block; color: var(--muted-foreground); border: 1px dashed var(--border); border-radius: var(--radius-xs); padding: 1px 6px; font-size: var(--fs-md); }
+.file-markdown .fmd-code { margin: .9em 0; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); overflow: hidden; }
+.file-markdown .fmd-code-head { display: flex; align-items: center; justify-content: space-between; padding: 2px 4px 2px 10px; border-bottom: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--fs-sm); }
+.file-markdown .fmd-code pre { margin: 0; padding: 10px 12px; overflow: auto; }
+.file-markdown .fmd-code code { font: var(--fs-md)/1.65 var(--font-mono); white-space: pre; }
+.file-markdown :not(pre) > code { font: var(--fs-md) var(--font-mono); background: var(--secondary); border-radius: var(--radius-xs); padding: 1px 4px; }
+.file-markdown .fmd-table-wrap { overflow-x: auto; margin: .9em 0; }
+.file-markdown .fmd-table { border-collapse: collapse; font-size: var(--fs-md); }
+.file-markdown .fmd-table th, .file-markdown .fmd-table td { border: 1px solid var(--border); padding: 4px 10px; text-align: left; vertical-align: top; }
+.file-markdown .fmd-table th { background: var(--secondary); font-weight: 600; }
+.file-markdown blockquote { margin: .9em 0; }
+.file-markdown hr { border: 0; border-top: 1px solid var(--border); margin: 1.2em 0; }
+.file-markdown .fmd-frontmatter { margin: 0 0 1.2em; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); font-size: var(--fs-md); }
+.file-markdown .fmd-frontmatter summary { padding: 4px 10px; color: var(--muted-foreground); cursor: pointer; }
+.file-markdown .fmd-frontmatter dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 0; padding: 2px 12px 10px; }
+.file-markdown .fmd-frontmatter dt { color: var(--muted-foreground); }
+.file-markdown .fmd-frontmatter dd { margin: 0; overflow-wrap: anywhere; }
+/* Fenced-code token colours (dark surface, ≥ 4.5:1 on --card). */
+.file-markdown .hl-kw { color: var(--hl-kw); }
+.file-markdown .hl-str { color: var(--hl-str); }
+.file-markdown .hl-num { color: var(--hl-num); }
+.file-markdown .hl-com { color: var(--hl-com); font-style: italic; }
+.file-markdown .hl-tag { color: var(--hl-tag); }
+.file-markdown .hl-attr { color: var(--hl-attr); }

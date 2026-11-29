@@ -1,0 +1,193 @@
+{
+"source": "synthetic layout with the shape of a bare-main workspace (FT106-01); placeholder names, .git kinds only",
+"entries": [
+{
+"path": ".claude",
+"git": ""
+},
+{
+"path": ".codex",
+"git": ""
+},
+{
+"path": ".cursor",
+"git": ""
+},
+{
+"path": ".grok",
+"git": ""
+},
+{
+"path": ".workflow",
+"git": ""
+},
+{
+"path": ".trae",
+"git": ""
+},
+{
+"path": ".trae-cn",
+"git": ""
+},
+{
+"path": ".vscode",
+"git": ""
+},
+{
+"path": "memory",
+"git": ""
+},
+{
+"path": "outputs",
+"git": ""
+},
+{
+"path": "repos",
+"git": ""
+},
+{
+"path": "repos/repo-01",
+"git": ""
+},
+{
+"path": "repos/repo-01/main",
+"git": ""
+},
+{
+"path": "repos/repo-02",
+"git": ""
+},
+{
+"path": "repos/repo-02/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-03",
+"git": ""
+},
+{
+"path": "repos/repo-03/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-04",
+"git": ""
+},
+{
+"path": "repos/repo-04/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-05",
+"git": ""
+},
+{
+"path": "repos/repo-05/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-06",
+"git": ""
+},
+{
+"path": "repos/repo-06/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-07",
+"git": ""
+},
+{
+"path": "repos/repo-07/dir-01",
+"git": ""
+},
+{
+"path": "repos/repo-07/dir-02",
+"git": ""
+},
+{
+"path": "repos/repo-07/dir-03",
+"git": ""
+},
+{
+"path": "repos/repo-07/dir-04",
+"git": ""
+},
+{
+"path": "repos/repo-07/dir-05",
+"git": ""
+},
+{
+"path": "repos/repo-08",
+"git": ""
+},
+{
+"path": "repos/repo-08/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-09",
+"git": ""
+},
+{
+"path": "repos/repo-09/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-10",
+"git": ""
+},
+{
+"path": "repos/repo-10/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-11",
+"git": ""
+},
+{
+"path": "repos/repo-11/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-12",
+"git": ""
+},
+{
+"path": "repos/repo-12/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-13",
+"git": ""
+},
+{
+"path": "repos/repo-13/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-14",
+"git": ""
+},
+{
+"path": "repos/repo-14/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-15",
+"git": ""
+},
+{
+"path": "repos/repo-15/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-16",
+"git": ""
+},
+{
+"path": "repos/repo-16/main",
+"git": "repo"
+}
+]
+}

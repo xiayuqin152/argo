@@ -1,0 +1,818 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"loom/internal/agent/providers"
+	"loom/internal/configfile"
+	"loom/internal/configxfer"
+	"loom/internal/fetch"
+	"loom/internal/heal"
+	"loom/internal/notify"
+	"loom/internal/paths"
+	"loom/internal/tpsmeter"
+	"loom/internal/worktreesetup"
+)
+
+// fakeConfirm stands in for a feature-owned switch and records every write.
+type fakeConfirm struct {
+	on    bool
+	calls []bool
+	err   error
+}
+
+func (f *fakeConfirm) SetConfirmBeforeEdit(v bool) error {
+	f.calls = append(f.calls, v)
+	if f.err != nil {
+		return f.err
+	}
+	f.on = v
+	return nil
+}
+
+// longInit is longer than any preview excerpt and has multi-byte text.
+var longInit = "set -e\nmake deps\n" + strings.Repeat("echo 初始化步骤完成；", 12)
+
+// Credentials the fixture stores; none may appear in an export.
+var fixtureSecrets = []string{"pw-XYZ", "TOK-123", "Q-SECRET", "SECRET-ABC", "HOOKTOKEN", "SIGNSECRET"}
+
+type transferFixture struct {
+	e       *env
+	confirm *fakeConfirm
+	notify  *notify.Service
+	a, b    string // repositories; a is the project
+	project string
+	cli     string // absolute path of a configured CLI
+}
+
+// newTransferFixture gives every section of the export something to carry,
+// including one credential each that the export must leave out.
+func newTransferFixture(t *testing.T) *transferFixture {
+	e := newEnv(t)
+	e.s.ExtConfigKeys = []ExtConfigKey{{
+		Key: "example.ext", Label: "示例扩展",
+		Set: func(v bool) error {
+			return configfile.Update(func(cfg map[string]json.RawMessage) error {
+				b, err := json.Marshal(v)
+				if err != nil {
+					return err
+				}
+				cfg["example.ext"] = b
+				return nil
+			})
+		},
+	}}
+	f := &transferFixture{e: e, confirm: &fakeConfirm{on: true}}
+	f.a, f.b = e.repos()
+	f.project = quickTestProject(t, e, f.a)
+	f.cli = filepath.Join(e.home, "bin", "my cc")
+	write(t, f.cli, "#!/bin/sh\n")
+	cfgDir, _ := paths.ConfigDir()
+	cfg := map[string]any{
+		"profiles": []map[string]any{
+			{"name": "我的 CC", "engine": "claude", "command": f.cli, "args": []string{"--model", "opus"}},
+			{"name": "Key CC", "engine": "claude", "command": "keycc", "args": []string{"--api-key", "SECRET-ABC"}},
+		},
+		"example.ext": false,
+		"network": map[string]any{"mode": "custom", "proxy": "http://user:pw-XYZ@127.0.0.1:7890"},
+		"tps":     map[string]any{"gatewayMetricsURL": "https://gw.example.com/metrics"},
+		"heal": map[string]any{"rules": []map[string]any{
+			{"id": "r1", "match": "x", "command": []string{"echo", "hi"}},
+			{"id": "r2", "match": "y", "command": []string{"login", "--token", "TOK-123"}},
+		}},
+		"unknown": "kept out",
+	}
+	b, _ := json.Marshal(cfg)
+	write(t, filepath.Join(cfgDir, "config.json"), string(b))
+	if err := providers.SaveRoles([]providers.Role{
+		{Name: "writer", CLI: "Codex", Desc: "写文档", Autonomy: providers.AutonomyReadonly, Check: "make verify"},
+		{Name: "leaky", CLI: "Codex", Autonomy: providers.AutonomyReadonly, Check: "curl -H 'Authorization: Bearer abcdefghijklmn' https://ci"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.api(http.MethodPost, "/api/quick-commands", quickBody("", map[string]any{"name": "构建 *?[x]", "command": "make build"}), nil)
+	e.api(http.MethodPost, "/api/quick-commands", quickBody(f.project, map[string]any{"name": "测试", "command": "go test ./...", "cwd": map[string]any{"kind": "path", "path": f.a}}), nil)
+	e.api(http.MethodPost, "/api/quick-commands", quickBody("", map[string]any{"name": "登录", "command": "export API_TOKEN=Q-SECRET"}), nil)
+	if _, err := worktreesetup.SaveConfig(f.a, worktreesetup.Config{Init: longInit, Copy: []string{".env.local"}, Check: "go vet ./..."}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worktreesetup.SaveConfig(f.b, worktreesetup.Config{Init: "npm ci", Check: "npm test"}); err != nil {
+		t.Fatal(err)
+	}
+	plan, limit, errs := true, 5, true
+	if _, err := e.s.continues.updateSettings(&plan, &limit, &errs); err != nil {
+		t.Fatal(err)
+	}
+	n, err := notify.New(notify.Options{ConfigFile: filepath.Join(cfgDir, "notify.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(n.Close)
+	secret := "SIGNSECRET"
+	if _, err := n.SetTargets(nil, []notify.TargetRequest{{Name: "飞书群", Kind: notify.KindLark, URL: "https://open.feishu.cn/open-apis/bot/v2/hook/HOOKTOKEN", Secret: &secret, Events: []string{notify.EventAgentQuestion}}}); err != nil {
+		t.Fatal(err)
+	}
+	f.notify = n
+	e.s.ConfigSwitches = []ConfigSwitch{{ID: "confirmBeforeEdit", Label: "Agent 改文件前要我确认", File: statePath("ide-settings.json"),
+		Get: func() (bool, error) { return f.confirm.on, nil }, Set: f.confirm.SetConfirmBeforeEdit}}
+	e.s.ConfigNotify = n
+	return f
+}
+
+func (f *transferFixture) export() (configxfer.Machine, string) {
+	f.e.t.Helper()
+	w := f.e.do(http.MethodGet, "/api/config/export", nil, bearer)
+	if w.Code != http.StatusOK {
+		f.e.t.Fatalf("export: %d %s", w.Code, w.Body)
+	}
+	var m configxfer.Machine
+	if err := json.Unmarshal(w.Body.Bytes(), &m); err != nil {
+		f.e.t.Fatal(err)
+	}
+	return m, w.Body.String()
+}
+
+// becomeOtherHost replaces this host's configuration with another host's:
+// files gone, switches the other way, the notification target pointing
+// elsewhere with other events.
+func (f *transferFixture) becomeOtherHost() {
+	t := f.e.t
+	cfgDir, _ := paths.ConfigDir()
+	for _, p := range []string{filepath.Join(cfgDir, "config.json"), filepath.Join(cfgDir, "roles.json"), f.e.s.quick.Path()} {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wp, _ := worktreesetup.StatePath()
+	if err := os.Remove(wp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fetch.SaveNetworkSettings(fetch.NetworkSettings{Mode: "custom", Proxy: "http://user:OLD@127.0.0.1:7890", NoProxy: []string{"corp.example"}}); err != nil {
+		t.Fatal(err)
+	}
+	plan, limit, errs := false, 3, false
+	if _, err := f.e.s.continues.updateSettings(&plan, &limit, &errs); err != nil {
+		t.Fatal(err)
+	}
+	f.confirm.on = false
+	if _, err := f.notify.SetTargets(nil, []notify.TargetRequest{{Name: "飞书群", Kind: notify.KindLark, URL: "https://open.feishu.cn/open-apis/bot/v2/hook/OTHER", Events: []string{notify.EventAgentError}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type previewSection struct {
+	ID    string            `json:"id"`
+	Token string            `json:"token"`
+	Items []configxfer.Item `json:"items"`
+}
+
+func (f *transferFixture) preview(m configxfer.Machine) []previewSection {
+	f.e.t.Helper()
+	var out struct {
+		Sections []previewSection `json:"sections"`
+	}
+	f.e.api(http.MethodPost, "/api/config/import/preview", map[string]any{"machine": m}, &out)
+	return out.Sections
+}
+
+func importBody(m configxfer.Machine, plans []previewSection) map[string]any {
+	apply, tokens := map[string]any{}, map[string]string{}
+	for _, p := range plans {
+		apply[p.ID] = map[string]bool{"overwrite": true}
+		tokens[p.ID] = p.Token
+	}
+	return map[string]any{"machine": m, "apply": apply, "tokens": tokens, "page": map[string]any{"loom.settings": `{"termFont":14}`}}
+}
+
+type importResult struct {
+	Backup  string `json:"backup"`
+	Results []struct {
+		ID, Status, Error string
+		Applied           []string
+	} `json:"results"`
+}
+
+func TestConfigExportLeavesCredentialsOut(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newTransferFixture(t)
+	m, body := f.export()
+	for _, s := range fixtureSecrets {
+		if strings.Contains(body, s) {
+			t.Errorf("export carries %q", s)
+		}
+	}
+	if strings.Contains(body, "kept out") || strings.Contains(body, "open.feishu.cn") {
+		t.Errorf("export carries an unlisted key or a target address: %s", body)
+	}
+	var labels []string
+	for _, o := range m.Omitted {
+		labels = append(labels, o.Label)
+	}
+	if got := strings.Join(labels, ","); got != "Key CC,远程代理的密码,自愈规则 r2,leaky,登录" {
+		t.Fatalf("omitted: %s", got)
+	}
+}
+
+// BG58-01: every field that runs on the importing host goes through the
+// credential filter, one field per case (the shared fixture covers a shell
+// command, a role check, a profile argument and a heal rule).
+func TestConfigExportFiltersCredentialsInEveryRunField(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	const secret = "export API_TOKEN=ZZ-SECRET"
+	quick := func(fields map[string]any) func(*env, string) {
+		return func(e *env, _ string) {
+			body := quickBody("", fields)
+			delete(body, "target")
+			e.api(http.MethodPost, "/api/quick-commands", body, nil)
+		}
+	}
+	worktree := func(c worktreesetup.Config) func(*env, string) {
+		return func(e *env, repo string) {
+			if _, err := worktreesetup.SaveConfig(repo, c); err != nil {
+				e.t.Fatal(err)
+			}
+		}
+	}
+	cases := []struct {
+		name, section string
+		setup         func(e *env, repo string)
+	}{
+		{"agent prompt", "quickCommands", quick(map[string]any{"kind": "agent", "cli": "Fixture CLI", "prompt": secret, "cwd": map[string]any{"kind": "project"}})},
+		{"message text", "quickCommands", quick(map[string]any{"kind": "message", "text": secret})},
+		{"worktree init", "worktreeSetup", worktree(worktreesetup.Config{Init: secret})},
+		{"worktree archive", "worktreeSetup", worktree(worktreesetup.Config{Init: "npm ci", Archive: secret})},
+		{"worktree check", "worktreeSetup", worktree(worktreesetup.Config{Init: "npm ci", Check: secret})},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			repo, _ := e.repos()
+			cfgDir, _ := paths.ConfigDir()
+			write(t, filepath.Join(cfgDir, "config.json"), `{"profiles":[{"name":"Fixture CLI","engine":"other","command":"/bin/sh"}]}`)
+			c.setup(e, repo)
+			w := e.do(http.MethodGet, "/api/config/export", nil, bearer)
+			if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "ZZ-SECRET") {
+				t.Fatalf("export carries the credential: %d %s", w.Code, w.Body)
+			}
+			var m configxfer.Machine
+			if err := json.Unmarshal(w.Body.Bytes(), &m); err != nil {
+				t.Fatal(err)
+			}
+			if len(m.Omitted) != 1 || m.Omitted[0].Section != c.section {
+				t.Fatalf("omitted: %+v", m.Omitted)
+			}
+		})
+	}
+}
+
+// BG58-01: a new Agent or message quick command lists the text it sends in
+// the preview's runs, like a shell command's (the shared preview test has
+// only shell commands).
+func TestConfigPreviewListsQuickCommandTexts(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	cfgDir, _ := paths.ConfigDir()
+	write(t, filepath.Join(cfgDir, "config.json"), `{"profiles":[{"name":"Fixture CLI","engine":"other","command":"/bin/sh"}]}`)
+	for _, fields := range []map[string]any{
+		{"name": "开场", "kind": "agent", "cli": "Fixture CLI", "prompt": "先读 README", "cwd": map[string]any{"kind": "project"}},
+		{"name": "复核", "kind": "message", "text": "先跑相关单测"},
+	} {
+		body := quickBody("", fields)
+		delete(body, "target")
+		e.api(http.MethodPost, "/api/quick-commands", body, nil)
+	}
+	f := &transferFixture{e: e}
+	m, _ := f.export()
+	if err := os.Remove(e.s.quick.Path()); err != nil {
+		t.Fatal(err)
+	}
+	runs := map[string]string{}
+	for _, p := range f.preview(m) {
+		for _, it := range p.Items {
+			for _, r := range it.Runs {
+				runs[p.ID+" "+it.Label+" "+r.Label] = r.Text
+			}
+		}
+	}
+	want := map[string]string{
+		"quickCommands 开场 开场 prompt（发给 Fixture CLI）": "先读 README",
+		"quickCommands 复核 发给 Agent 的消息":              "先跑相关单测",
+	}
+	for k, v := range want {
+		if runs[k] != v {
+			t.Errorf("%s: %q, want %q (runs %v)", k, runs[k], v, runs)
+		}
+	}
+}
+
+// Every section round-trips: export, become another host, preview, import.
+func TestConfigImportRoundTripsEverySection(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newTransferFixture(t)
+	m, _ := f.export()
+	// The other Mac reaches the same project through a symlinked path
+	// (macOS /tmp is /private/tmp); the repository b does not exist there.
+	link := filepath.Join(f.e.home, "link-a")
+	if err := os.Symlink(f.a, link); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(m)
+	raw = []byte(strings.ReplaceAll(string(raw), f.a, link))
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	f.becomeOtherHost()
+	if err := os.RemoveAll(f.b); err != nil {
+		t.Fatal(err)
+	}
+
+	plans := f.preview(m)
+	status := map[string]string{}
+	for _, p := range plans {
+		for _, it := range p.Items {
+			status[p.ID+" "+it.Label] = it.Status
+		}
+	}
+	want := map[string]string{
+		"profiles 我的 CC": "new", "switches 示例扩展": "new", "switches 远程代理": "differs",
+		"switches TPS 网关校准": "new", "switches 上游错误自愈规则": "new", "roles writer": "new",
+		"quickCommands 构建 *?[x]": "new", "quickCommands 命令项目 · 测试": "new",
+		"worktreeSetup " + link: "new", "worktreeSetup " + f.b: "skipped",
+		"agentSwitches Agent 改文件前要我确认": "differs", "autoContinue 自动续跑（计划没做完时、出错后）": "differs", "notify 飞书群": "differs",
+	}
+	for k, v := range want {
+		if status[k] != v {
+			t.Errorf("%s: %q, want %q (all: %v)", k, status[k], v, status)
+		}
+	}
+	if len(status) != len(want) {
+		t.Errorf("items: %v", status)
+	}
+
+	var res importResult
+	f.e.api(http.MethodPost, "/api/config/import", importBody(m, plans), &res)
+	for _, r := range res.Results {
+		if r.Status != "done" {
+			t.Fatalf("result: %+v", res.Results)
+		}
+	}
+
+	profiles, _ := providers.ConfiguredProfiles()
+	if len(profiles) != 1 || profiles[0].Command != f.cli || strings.Join(profiles[0].Args, " ") != "--model opus" {
+		t.Errorf("profiles: %+v", profiles)
+	}
+	if cfg, _, _ := configfile.Read(); string(cfg["example.ext"]) != "false" {
+		t.Errorf("example.ext: %s", string(cfg["example.ext"]))
+	}
+	if st, _ := fetch.LoadNetworkSettings(); st.Proxy != "http://user:OLD@127.0.0.1:7890" {
+		t.Errorf("proxy (password kept from this host): %q", st.Proxy)
+	}
+	if g, _ := tpsmeter.LoadGatewaySettings(); g.MetricsURL != "https://gw.example.com/metrics" {
+		t.Errorf("tps: %+v", g)
+	}
+	if rules, def, _, _ := heal.Rules(); def || len(rules) != 1 || rules[0].ID != "r1" {
+		t.Errorf("heal: %+v", rules)
+	}
+	if r, err := providers.FindRole("writer"); err != nil || r.Desc != "写文档" {
+		t.Errorf("roles: %+v %v", r, err)
+	}
+	global, projects, _ := f.e.s.quick.All()
+	if len(global) != 1 || global[0].Name != "构建 *?[x]" || len(projects[f.project]) != 1 || projects[f.project][0].CWD.Path == "" {
+		t.Errorf("quick: %+v %+v", global, projects)
+	}
+	if cfg, _, _ := worktreesetup.LoadConfig(f.a); cfg.Init != longInit || cfg.Check != "go vet ./..." {
+		t.Errorf("worktree setup: %+v", cfg)
+	}
+	if strings.Join(fmtBools(f.confirm.calls), ",") != "true" {
+		t.Errorf("confirm writes: %v", f.confirm.calls)
+	}
+	if st, _ := f.e.s.continues.settingsSnapshot(); !st.Plan || st.PlanLimit != 5 || !st.Errors {
+		t.Errorf("continue: %+v", st)
+	}
+	targets := f.notify.ExportTargetOptions()
+	if len(targets) != 1 || strings.Join(targets[0].Events, ",") != notify.EventAgentQuestion {
+		t.Errorf("notify: %+v", targets)
+	}
+	b, _ := os.ReadFile(f.notify.ConfigFile())
+	if !strings.Contains(string(b), "hook/OTHER") {
+		t.Errorf("notify address replaced: %s", b)
+	}
+	// The backup holds this host's files as they were before the import.
+	if b, _ := os.ReadFile(filepath.Join(res.Backup, "config.json")); !strings.Contains(string(b), "OLD") {
+		t.Errorf("config.json backup: %s", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(res.Backup, "page.json")); !strings.Contains(string(b), "termFont") {
+		t.Errorf("page backup: %s", b)
+	}
+
+	// A second preview of the same file finds nothing left to write.
+	for _, p := range f.preview(m) {
+		for _, it := range p.Items {
+			if it.Status != "same" && it.Status != "skipped" {
+				t.Errorf("after import %s %s: %s", p.ID, it.Label, it.Status)
+			}
+		}
+	}
+}
+
+func fmtBools(list []bool) []string {
+	out := make([]string, len(list))
+	for i, v := range list {
+		out[i] = map[bool]string{true: "true", false: "false"}[v]
+	}
+	return out
+}
+
+// The host changes between the preview the user confirmed and the import:
+// nothing is written, not even a backup.
+func TestConfigImportRefusesAChangedHost(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newTransferFixture(t)
+	m, _ := f.export()
+	f.becomeOtherHost()
+	plans := f.preview(m)
+	if err := providers.SaveRoles([]providers.Role{{Name: "late", CLI: "Codex", Autonomy: providers.AutonomyReadonly}}); err != nil {
+		t.Fatal(err)
+	}
+	w := f.e.do(http.MethodPost, "/api/config/import", importBody(m, plans), bearer)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "config_changed") || !strings.Contains(w.Body.String(), "角色") {
+		t.Fatalf("import: %d %s", w.Code, w.Body)
+	}
+	if _, err := os.Stat(f.e.s.quick.Path()); !os.IsNotExist(err) {
+		t.Errorf("quick commands written: %v", err)
+	}
+	root, _ := paths.State("config-backups")
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Errorf("backup made: %v", err)
+	}
+}
+
+// A write fails half way: the sections before it stay written, the rest do
+// not run, nothing temporary is left, and the same import then completes.
+func TestConfigImportStopsAtAFailedWriteAndRetries(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newTransferFixture(t)
+	m, _ := f.export()
+	f.becomeOtherHost()
+	f.confirm.err = os.ErrPermission
+	var res importResult
+	f.e.api(http.MethodPost, "/api/config/import", importBody(m, f.preview(m)), &res)
+	got := map[string]string{}
+	for _, r := range res.Results {
+		got[r.ID] = r.Status
+	}
+	if got["worktreeSetup"] != "done" || got["agentSwitches"] != "failed" || got["autoContinue"] != "notRun" || got["notify"] != "notRun" {
+		t.Fatalf("results: %+v", res.Results)
+	}
+	if st, _ := f.e.s.continues.settingsSnapshot(); st.Plan {
+		t.Errorf("a section after the failure ran: %+v", st)
+	}
+	cfgDir, _ := paths.ConfigDir()
+	stateDir, _ := paths.State("")
+	for _, dir := range []string{cfgDir, stateDir, filepath.Dir(res.Backup)} {
+		list, _ := os.ReadDir(dir)
+		for _, d := range list {
+			if strings.HasPrefix(d.Name(), ".") && !strings.HasSuffix(d.Name(), ".lock") {
+				t.Errorf("left behind: %s/%s", dir, d.Name())
+			}
+		}
+	}
+
+	f.confirm.err = nil
+	res = importResult{}
+	f.e.api(http.MethodPost, "/api/config/import", importBody(m, f.preview(m)), &res)
+	for _, r := range res.Results {
+		if r.Status != "done" {
+			t.Fatalf("retry: %+v", res.Results)
+		}
+		if r.ID == "profiles" && len(r.Applied) != 0 {
+			t.Errorf("retry rewrote an imported section: %+v", r)
+		}
+	}
+	if !f.confirm.on {
+		t.Error("retry did not write the failed section")
+	}
+	if st, _ := f.e.s.continues.settingsSnapshot(); !st.Plan || st.PlanLimit != 5 {
+		t.Errorf("retry continue: %+v", st)
+	}
+}
+
+// Without overwrite a different item keeps this host's value; a section the
+// Argo does not know is refused before anything is read.
+func TestConfigImportSkipsSameNamesAndUnknownSections(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newTransferFixture(t)
+	m, _ := f.export()
+	f.becomeOtherHost()
+	plans := f.preview(m)
+	body := importBody(m, plans)
+	body["apply"] = map[string]any{"autoContinue": map[string]bool{"overwrite": false}, "roles": map[string]bool{"overwrite": false}}
+	var res importResult
+	f.e.api(http.MethodPost, "/api/config/import", body, &res)
+	if st, _ := f.e.s.continues.settingsSnapshot(); st.Plan {
+		t.Errorf("skip overwrote: %+v", st)
+	}
+	if _, err := providers.FindRole("writer"); err != nil {
+		t.Errorf("new role not added: %v", err)
+	}
+	if _, err := os.Stat(f.e.s.quick.Path()); !os.IsNotExist(err) {
+		t.Errorf("an unselected section was written: %v", err)
+	}
+	// A notification target this host does not have cannot be created
+	// without its address: skipped, never written.
+	if _, err := f.notify.SetTargets(nil, []notify.TargetRequest{{Name: "别的群", Kind: notify.KindLark, URL: "https://open.feishu.cn/open-apis/bot/v2/hook/OTHER", Events: []string{notify.EventAgentError}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range f.preview(m) {
+		if p.ID == "notify" && (p.Items[0].Status != "skipped" || !strings.Contains(p.Items[0].Reason, "凭据需重新填写")) {
+			t.Errorf("missing target: %+v", p.Items[0])
+		}
+	}
+	m.Sections["fromTheFuture"] = []configxfer.Entry{{Key: "k", Value: json.RawMessage(`1`)}}
+	if w := f.e.do(http.MethodPost, "/api/config/import/preview", map[string]any{"machine": m}, bearer); w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown section: %d %s", w.Code, w.Body)
+	}
+}
+
+// BG58-01: what an import makes this host run is shown in full, for new
+// items and, field by field, for different ones; nothing else carries a run.
+func TestConfigPreviewShowsWhatWillRunHere(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newTransferFixture(t)
+	m, _ := f.export()
+	f.becomeOtherHost()
+	// Same check here, other init: only the init is a changed run.
+	if _, err := worktreesetup.SaveConfig(f.a, worktreesetup.Config{Init: "make old", Copy: []string{".env.local"}, Check: "go vet ./..."}); err != nil {
+		t.Fatal(err)
+	}
+	runs := map[string]string{}
+	var changed []string
+	for _, p := range f.preview(m) {
+		for _, it := range p.Items {
+			for _, r := range it.Runs {
+				runs[p.ID+" "+it.Label+" "+r.Label] = r.Text + "|" + r.Current
+			}
+			if it.Status == configxfer.StatusDiffers && p.ID == "worktreeSetup" {
+				for _, c := range it.Changes {
+					changed = append(changed, c.Path)
+				}
+			}
+		}
+	}
+	want := map[string]string{
+		"profiles 我的 CC 启动命令":                         "'" + f.cli + "' --model opus|",
+		"switches 上游错误自愈规则 自愈规则 r1":                   "echo hi|",
+		"roles writer 复核命令":                           "make verify|",
+		"quickCommands 构建 *?[x] 命令":                   "make build|",
+		"quickCommands 命令项目 · 测试 命令":                  "go test ./...|",
+		"worktreeSetup " + f.a + " 初始化脚本（新建工作树时自动执行）": longInit + "|make old",
+		"worktreeSetup " + f.b + " 初始化脚本（新建工作树时自动执行）": "npm ci|",
+		"worktreeSetup " + f.b + " 复核命令（后台任务完成后自动执行）": "npm test|",
+	}
+	for k, v := range want {
+		if runs[k] != v {
+			t.Errorf("%s: %q, want %q", k, runs[k], v)
+		}
+	}
+	if len(runs) != len(want) {
+		t.Errorf("runs: %v", runs)
+	}
+	if strings.Join(changed, ",") != "init" {
+		t.Errorf("changed fields: %v", changed)
+	}
+}
+
+// BG482-02: an autoContinue entry without errors (or with null) is
+// invalid, not "leave this host's switch alone".
+func TestConfigPreviewSkipsAContinueEntryWithoutErrors(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newTransferFixture(t)
+	for _, v := range []string{`{"plan":true,"planLimit":2}`, `{"plan":true,"planLimit":2,"errors":null}`} {
+		m := configxfer.Machine{Sections: map[string][]configxfer.Entry{"autoContinue": {{Key: "plan", Label: "x", Value: json.RawMessage(v)}}}}
+		it := f.preview(m)[0].Items[0]
+		if it.Status != configxfer.StatusSkipped || it.Reason != "已跳过：内容无效" {
+			t.Errorf("%s: %+v", v, it)
+		}
+	}
+}
+
+// A failed write of the settings leaves the engine on this host's values
+// (no half-applied import in memory), nothing temporary on disk, and the
+// same entry then applies.
+func TestConfigImportOfContinueSettingsIsAllOrNothing(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newTransferFixture(t)
+	m, _ := f.export()
+	f.becomeOtherHost()
+	before, _ := f.e.s.continues.settingsSnapshot()
+	path := statePath("auto-continue.json")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(path, "block"), "x") // rename onto a non-empty directory fails
+	sec := f.e.s.continueSection()
+	if err := sec.apply(m.Sections["autoContinue"]); err == nil {
+		t.Fatal("apply over a blocked file succeeded")
+	}
+	if st, _ := f.e.s.continues.settingsSnapshot(); st != before {
+		t.Errorf("after a failed write: %+v, want %+v", st, before)
+	}
+	list, _ := os.ReadDir(filepath.Dir(path))
+	for _, d := range list {
+		if strings.HasPrefix(d.Name(), ".") && !strings.HasSuffix(d.Name(), ".lock") {
+			t.Errorf("left behind: %s", d.Name())
+		}
+	}
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := sec.apply(m.Sections["autoContinue"]); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := f.e.s.continues.settingsSnapshot(); !st.Plan || st.PlanLimit != 5 || !st.Errors {
+		t.Errorf("retry: %+v", st)
+	}
+}
+
+// BG482-01: a profile is its name. Two profiles of one command export,
+// preview and import side by side; a host profile of the same command under
+// another name is a different item and stays.
+func TestConfigImportKeepsProfilesOfOneCommandApart(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newTransferFixture(t)
+	setProfiles := func(list ...map[string]any) {
+		cfgDir, _ := paths.ConfigDir()
+		b, _ := json.Marshal(map[string]any{"profiles": list})
+		write(t, filepath.Join(cfgDir, "config.json"), string(b))
+	}
+	prof := func(name, command string, args ...string) map[string]any {
+		return map[string]any{"name": name, "engine": "claude", "command": command, "args": args}
+	}
+	unnamed := func(args ...string) map[string]any { return map[string]any{"command": "codex", "args": args} }
+	setProfiles(prof("Opus", f.cli, "--model", "opus"), prof("Sonnet", f.cli, "--model", "sonnet"), unnamed("--search"))
+	m, _ := f.export()
+	keys := []string{}
+	for _, e := range m.Sections["profiles"] {
+		keys = append(keys, e.Key)
+	}
+	if strings.Join(keys, ",") != "Opus,Sonnet,codex" {
+		t.Fatalf("keys: %v", keys)
+	}
+	setProfiles(prof("Opus", f.cli, "--model", "old"), prof("Haiku", f.cli, "--model", "haiku"), unnamed("--old"))
+	plans := f.preview(m)
+	status := map[string]string{}
+	for _, p := range plans {
+		for _, it := range p.Items {
+			if p.ID == "profiles" {
+				status[it.Key] = it.Status
+			}
+		}
+	}
+	if status["Opus"] != "differs" || status["Sonnet"] != "new" || status["codex"] != "differs" || len(status) != 3 {
+		t.Fatalf("preview: %v", status)
+	}
+	body := importBody(m, plans)
+	body["apply"] = map[string]any{"profiles": map[string]bool{"overwrite": true}}
+	var res importResult
+	f.e.api(http.MethodPost, "/api/config/import", body, &res)
+	if len(res.Results) != 1 || res.Results[0].Status != "done" {
+		t.Fatalf("import: %+v", res.Results)
+	}
+	got := map[string]string{}
+	list, _ := providers.ConfiguredProfiles()
+	for _, p := range list {
+		got[p.Name+"|"+p.Command] = strings.Join(p.Args, " ")
+	}
+	want := map[string]string{"Opus|" + f.cli: "--model opus", "Haiku|" + f.cli: "--model haiku", "|codex": "--search", "Sonnet|" + f.cli: "--model sonnet"}
+	if len(got) != len(want) || len(list) != len(want) {
+		t.Fatalf("profiles: %v", got)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s: %q, want %q", k, got[k], v)
+		}
+	}
+}
+
+// The TPS gateway URL carries its credential in its query string or userinfo;
+// the whole item is omitted (not re-exported under another field name) and
+// recorded in Omitted, so an export file never takes the secret off host.
+func TestConfigExportOmitsTPSURLCredentials(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	cases := []struct {
+		name       string
+		rawURL     string
+		secret     string
+		acceptedBy bool // the current Validate accepts this value on save
+	}{
+		{"query token", "https://metrics.example/metrics?access_token=query-secret-123", "query-secret-123", true},
+		{"other secret query", "https://metrics.example/metrics?api_key=ak-secret-456", "ak-secret-456", true},
+		{"camelCase query token", "https://metrics.example/metrics?accessToken=camel-secret-111", "camel-secret-111", true},
+		{"camelCase client secret", "https://metrics.example/metrics?clientSecret=client-secret-222", "client-secret-222", true},
+		{"fragment token", "https://metrics.example/metrics#access_token=fragment-secret-333", "fragment-secret-333", true},
+		// Validate rejects userinfo, but a hand-edited or older config.json can
+		// still carry one: the export filter must catch it regardless.
+		{"userinfo", "https://calib:userinfo-secret-789@metrics.example/metrics", "userinfo-secret-789", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTransferFixture(t)
+			if tc.acceptedBy {
+				if err := (tpsmeter.GatewaySettings{MetricsURL: tc.rawURL}).Validate(); err != nil {
+					t.Fatalf("the reproduction needs a currently accepted settings value: %v", err)
+				}
+			}
+			if err := configfile.Update(func(cfg map[string]json.RawMessage) error {
+				b, err := json.Marshal(tpsmeter.GatewaySettings{MetricsURL: tc.rawURL})
+				if err != nil {
+					return err
+				}
+				cfg["tps"] = b
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			m, body := f.export()
+			if strings.Contains(body, tc.secret) {
+				t.Fatalf("export carries the TPS URL credential %q: %s", tc.secret, body)
+			}
+			for _, list := range m.Sections {
+				for _, e := range list {
+					if e.Key == "tps" {
+						t.Fatalf("the tps item was exported with a credential URL: %s", string(e.Value))
+					}
+				}
+			}
+			found := false
+			for _, o := range m.Omitted {
+				if o.Section == "switches" && o.Label == "TPS 网关校准" {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("the credential TPS item is not recorded in Omitted: %+v", m.Omitted)
+			}
+		})
+	}
+}
+
+// A clean TPS URL (no credential) still exports, so the omission is scoped to
+// credential URLs, not the whole section.
+func TestConfigExportKeepsCleanTPSURL(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newTransferFixture(t)
+	const cleanURL = "https://gw.example.com/metrics?timeout=3"
+	if err := tpsmeter.SaveGatewaySettings(tpsmeter.GatewaySettings{MetricsURL: cleanURL}); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := f.export()
+	var got string
+	for _, e := range m.Sections["switches"] {
+		if e.Key == "tps" {
+			var g tpsmeter.GatewaySettings
+			if err := json.Unmarshal(e.Value, &g); err != nil {
+				t.Fatal(err)
+			}
+			got = g.MetricsURL
+		}
+	}
+	if got != cleanURL {
+		t.Fatalf("clean TPS URL not exported: %q (omitted %+v)", got, m.Omitted)
+	}
+	for _, o := range m.Omitted {
+		if o.Label == "TPS 网关校准" {
+			t.Fatalf("a clean TPS URL was omitted: %+v", o)
+		}
+	}
+}

@@ -1,0 +1,337 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"loom/internal/workspace"
+)
+
+func TestWorkspaceExplorerTreeAndSearch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	root := sessionRoot(t, e, "files")
+	ws := e.workspace(root)
+	write(t, filepath.Join(root, ".claude", "config.json"), "{\"name\":\"hidden project config\"}\n")
+	write(t, filepath.Join(root, "docs", "中文说明.md"), "# 中文说明\nneedle-资源 located here\n")
+	write(t, filepath.Join(root, "code.go"), "package demo\n// needle-资源 in source\n")
+	write(t, filepath.Join(root, "binary.dat"), "\x00needle-资源")
+	write(t, filepath.Join(root, "node_modules", "noise.txt"), "needle-资源")
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	write(t, outside, "needle-资源 SECRET-OUTSIDE")
+	if err := os.Symlink(filepath.Dir(outside), filepath.Join(root, "escaped")); err != nil {
+		t.Fatal(err)
+	}
+	query := func(route, path string) string { return route + "?ws=" + ws + "&path=" + url.QueryEscape(path) }
+	var tree explorerResult
+	e.api(http.MethodGet, query("/api/files/tree", root), nil, &tree)
+	names := []string{}
+	for _, v := range tree.Items {
+		names = append(names, v.Name)
+	}
+	if !strings.Contains(strings.Join(names, "|"), ".claude") || strings.Contains(strings.Join(names, "|"), "escaped") {
+		t.Fatalf("tree: %+v", tree)
+	}
+	// The tree keeps its own ordering: directories first, then files, each
+	// group sorted case-insensitively by name.
+	wantOrder := []string{".claude", "docs", "node_modules", "binary.dat", "code.go"}
+	if strings.Join(names, "|") != strings.Join(wantOrder, "|") {
+		t.Fatalf("tree order: got %v, want %v", names, wantOrder)
+	}
+	var result explorerResult
+	e.api(http.MethodGet, query("/api/files/search", root)+"&mode=name&q="+url.QueryEscape("中文说明"), nil, &result)
+	if len(result.Items) != 1 || result.Items[0].Name != "中文说明.md" {
+		t.Fatalf("name search: %+v", result)
+	}
+	e.api(http.MethodGet, query("/api/files/search", root)+"&mode=content&q="+url.QueryEscape("needle-资源"), nil, &result)
+	if len(result.Items) != 2 {
+		t.Fatalf("content search: %+v", result)
+	}
+	for _, v := range result.Items {
+		if v.Line != 2 || strings.Contains(v.Text, "SECRET-OUTSIDE") {
+			t.Fatalf("content hit: %+v", v)
+		}
+	}
+	// Quick Open lists every file (no query), directories excluded.
+	var quick explorerResult
+	e.api(http.MethodGet, query("/api/files/search", root)+"&mode=quick", nil, &quick)
+	quickPaths := []string{}
+	for _, v := range quick.Items {
+		if v.Dir || v.Name == "" || !strings.HasPrefix(v.Path, root) {
+			t.Fatalf("quick entry: %+v", v)
+		}
+		quickPaths = append(quickPaths, v.Path)
+	}
+	wantQuick := []string{filepath.Join(root, ".claude", "config.json"), filepath.Join(root, "binary.dat"),
+		filepath.Join(root, "code.go"), filepath.Join(root, "docs", "中文说明.md")}
+	if strings.Join(quickPaths, "|") != strings.Join(wantQuick, "|") {
+		t.Fatalf("quick list: got %v, want %v", quickPaths, wantQuick)
+	}
+	for _, p := range []string{outside, filepath.Join(root, "escaped")} {
+		if w := e.do(http.MethodGet, query("/api/files/tree", p), nil, bearer); w.Code != http.StatusForbidden {
+			t.Fatalf("tree outside: %d %s", w.Code, w.Body)
+		}
+		if w := e.do(http.MethodGet, query("/api/files/search", p)+"&mode=content&q=needle", nil, bearer); w.Code != http.StatusForbidden {
+			t.Fatalf("search outside: %d %s", w.Code, w.Body)
+		}
+		if w := e.do(http.MethodGet, query("/api/files/search", p)+"&mode=quick", nil, bearer); w.Code != http.StatusForbidden {
+			t.Fatalf("quick list outside: %d %s", w.Code, w.Body)
+		}
+	}
+	if w := e.do(http.MethodGet, query("/api/files/search", root)+"&mode=content&q=x", nil, bearer); w.Code != http.StatusBadRequest {
+		t.Fatalf("short search: %d", w.Code)
+	}
+	if w := e.do(http.MethodGet, query("/api/files/search", root)+"&mode=other&q=x", nil, bearer); w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown mode: %d", w.Code)
+	}
+}
+
+func searchTestScope(t *testing.T) (workspace.Workspace, workspace.Resolved) {
+	t.Helper()
+	dir := t.TempDir()
+	ws := workspace.Workspace{Roots: []workspace.Root{{Path: dir}}}
+	root, err := ws.Resolve(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ws, root
+}
+
+// The header peek of a binary file reads real bytes; those reads must draw on
+// the shared budget, otherwise a directory of small binaries bypasses it.
+func TestFileSearchBinaryReadsConsumeBudget(t *testing.T) {
+	ws, root := searchTestScope(t)
+	const files = 17000
+	data := make([]byte, 4096) // NUL bytes: every file is skipped after the peek
+	for i := 0; i < files; i++ {
+		if err := os.WriteFile(filepath.Join(root.Path, fmt.Sprintf("binary-%05d.bin", i)), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := time.Now()
+	out, err := searchWorkspaceFiles(context.Background(), ws, root, "needle", "content")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Items) != 0 {
+		t.Fatalf("binary files produced %d hits", len(out.Items))
+	}
+	if !out.Truncated {
+		t.Fatalf("read %d binary files (%d bytes, more than the 64 MiB budget) without reporting truncated", files, files*len(data))
+	}
+	t.Logf("stopped at the 64 MiB budget after %s", time.Since(start))
+}
+
+// A file at the 2 MiB limit can be a single line without a trailing newline.
+// The scanner needs one byte of headroom past the line to observe EOF instead
+// of failing with token too long.
+func TestFileSearchFindsLineAtSizeLimit(t *testing.T) {
+	ws, root := searchTestScope(t)
+	const needle = "needle"
+	text := strings.Repeat("x", (2<<20)-len(needle)) + needle
+	if err := os.WriteFile(filepath.Join(root.Path, "minified.js"), []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := searchWorkspaceFiles(context.Background(), ws, root, needle, "content")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Items) != 1 {
+		t.Fatalf("2 MiB single-line match: hits=%d truncated=%v, want 1 hit", len(out.Items), out.Truncated)
+	}
+	hit := out.Items[0]
+	if hit.Line != 1 || !strings.Contains(hit.Text, needle) || len([]rune(hit.Text)) > 300 {
+		t.Fatalf("snippet: %+v", hit)
+	}
+}
+
+// filepath.WalkDir reads and sorts a whole directory before its first
+// callback, so a cancelled search could still block on a huge single
+// directory. The batched walk must stop between batches once ctx is done.
+func TestFileSearchHugeDirectoryStopsOnCancel(t *testing.T) {
+	ws, root := searchTestScope(t)
+	const files = 60000
+	for i := 0; i < files; i++ {
+		f, err := os.OpenFile(filepath.Join(root.Path, fmt.Sprintf("entry-%05d", i)), os.O_CREATE|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+	}
+	// Baseline on the same machine: reading every directory entry once is the
+	// work a cancelled search must not be forced to finish. Read entries
+	// directly so the sort done by os.ReadDir/WalkDir does not inflate it.
+	fullStart := time.Now()
+	dirf, err := os.Open(root.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dirf.ReadDir(-1); err != nil {
+		t.Fatal(err)
+	}
+	dirf.Close()
+	full := time.Since(fullStart)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(time.Millisecond, cancel)
+	defer timer.Stop()
+	defer cancel()
+	start := time.Now()
+	out, err := searchWorkspaceFiles(ctx, ws, root, "no-such-file", "name")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.Truncated {
+		t.Fatalf("cancelled search over %d entries did not report truncated", files)
+	}
+	if elapsed >= full/2 {
+		t.Fatalf("cancelled search over one %d-entry directory took %s; enumerating the whole directory alone takes %s", files, elapsed, full)
+	}
+	t.Logf("cancelled search returned in %s; full enumeration takes %s", elapsed, full)
+}
+
+// Hits arrive in readdir/batch order; the response must be sorted by path so
+// an identical search does not reshuffle the panel between runs.
+func TestFileSearchResultsAreSortedByPath(t *testing.T) {
+	ws, root := searchTestScope(t)
+	// Created in deliberately scrambled order, with hashed-looking names so the
+	// filesystem's readdir order is very unlikely to already be lexical.
+	names := []string{
+		"q7f.txt", "a2c.txt", "z9m.txt", "b4d.txt", "m8k.txt",
+		"c1e.txt", "n6h.txt", "d3f.txt", "y5j.txt", "e0g.txt",
+		filepath.Join("sub", "k2.txt"), filepath.Join("sub", "a9.txt"),
+	}
+	for _, name := range names {
+		p := filepath.Join(root.Path, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("needle first\nfiller\nneedle second\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(mode, query string, want int) {
+		t.Helper()
+		out, err := searchWorkspaceFiles(context.Background(), ws, root, query, mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Items) != want {
+			t.Fatalf("%s search: hits=%d, want %d", mode, len(out.Items), want)
+		}
+		if !sort.SliceIsSorted(out.Items, func(i, j int) bool {
+			a, b := out.Items[i], out.Items[j]
+			if a.Path != b.Path {
+				return a.Path < b.Path
+			}
+			return a.Line < b.Line
+		}) {
+			got := make([]string, len(out.Items))
+			for i, it := range out.Items {
+				got[i] = fmt.Sprintf("%s:%d", it.Path, it.Line)
+			}
+			t.Fatalf("%s search results are not sorted: %v", mode, got)
+		}
+	}
+	check("name", "txt", len(names))
+	check("content", "needle", 2*len(names))
+}
+
+func TestWorkspaceExplorerRelativePaths(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	root := sessionRoot(t, e, "relative-files")
+	ws := e.workspace(root)
+	write(t, filepath.Join(root, "src", "needle.txt"), "needle content\n")
+	outside := t.TempDir()
+	write(t, filepath.Join(outside, "needle.txt"), "secret\n")
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range []string{"tree", "search"} {
+		for _, path := range []string{"", ".", "src", filepath.Join(root, "src")} {
+			t.Run(route+"/"+path, func(t *testing.T) {
+				q := url.Values{"ws": {ws}, "mode": {"name"}, "q": {"needle"}}
+				if path != "" {
+					q.Set("path", path)
+				}
+				w := e.do("GET", "/api/files/"+route+"?"+q.Encode(), nil, bearer)
+				if w.Code != http.StatusOK {
+					t.Fatalf("%d %s", w.Code, w.Body)
+				}
+				if !strings.Contains(w.Body.String(), "needle.txt") && !(route == "tree" && (path == "" || path == ".")) {
+					t.Fatalf("missing entry: %s", w.Body)
+				}
+			})
+		}
+		for _, path := range []string{"..", "../outside", "escape", outside} {
+			q := url.Values{"ws": {ws}, "path": {path}, "mode": {"name"}, "q": {"needle"}}
+			if w := e.do("GET", "/api/files/"+route+"?"+q.Encode(), nil, bearer); w.Code != http.StatusForbidden {
+				t.Errorf("%s outside %q: %d %s", route, path, w.Code, w.Body)
+			}
+		}
+	}
+}
+
+// Quick Open has its own, much larger item cap than a name search: the page
+// ranks the whole bounded list locally. The walk stops exactly at the cap and
+// reports truncated, and the response is a stable path order.
+func TestFileSearchQuickListCap(t *testing.T) {
+	ws, root := searchTestScope(t)
+	const files = 40
+	for i := 0; i < files; i++ {
+		if err := os.WriteFile(filepath.Join(root.Path, fmt.Sprintf("f-%03d.txt", i)), []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := searchWorkspaceFilesCapped(context.Background(), ws, root, "", "quick", 10, quickMaxVisited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Items) != 10 || !st.Truncated {
+		t.Fatalf("quick cap: items=%d truncated=%v, want 10 and truncated", len(st.Items), st.Truncated)
+	}
+	if !sort.SliceIsSorted(st.Items, func(i, j int) bool { return st.Items[i].Path < st.Items[j].Path }) {
+		t.Fatalf("quick list is not sorted by path")
+	}
+}
+
+// The bounded list is cached per workspace root: an Agent's new file appears
+// on an explicit refresh, not between every keystroke of one Quick Open.
+func TestQuickFileListCacheAndRefresh(t *testing.T) {
+	ws, root := searchTestScope(t)
+	first := filepath.Join(root.Path, "a.txt")
+	if err := os.WriteFile(first, []byte("a"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{}
+	out, err := s.quickFileList(context.Background(), ws, root, false)
+	if err != nil || len(out.Items) != 1 {
+		t.Fatalf("first list: %+v %v", out, err)
+	}
+	second := filepath.Join(root.Path, "b.txt")
+	if err := os.WriteFile(second, []byte("b"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = s.quickFileList(context.Background(), ws, root, false)
+	if err != nil || len(out.Items) != 1 {
+		t.Fatalf("cached list: %+v %v, want the cached single file", out, err)
+	}
+	out, err = s.quickFileList(context.Background(), ws, root, true)
+	if err != nil || len(out.Items) != 2 {
+		t.Fatalf("refreshed list: %+v %v, want both files", out, err)
+	}
+}

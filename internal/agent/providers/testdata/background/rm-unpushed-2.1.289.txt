@@ -1,0 +1,3 @@
+kept 65d5d71b — its worktree is still at “/tmp/bgprobe.K2z4/.claude/worktrees/deep-watching-octopus”
+  2 unpushed commits on “worktree-deep-watching-octopus”: 96b6fb8 “probe-unpushed” and 1 more. They exist on no remote, so deleting the worktree would lose them.
+  push them and run 'claude rm 65d5d71b' again, or discard the worktree and its commits: claude rm 65d5d71b --discard-unpushed 96b6fb8463048bd60b71385b24fe57095ef27a5f@43b37600dfefe8858486be45e3430eb5

@@ -1,0 +1,170 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { createDOM } from './support/overlay-dom.mjs';
+import { ChatWindow } from '../../js/agent-chat-window.js';
+import { createImeGuard, bindImeGuard } from '../../js/ime.js';
+
+const read = name => fs.readFileSync(new URL(`../../js/${name}.js`, import.meta.url), 'utf8');
+const between = (source, start, end) => {
+  const from = source.indexOf(start), to = source.indexOf(end, from);
+  assert.ok(from >= 0 && to > from); return source.slice(from, to);
+};
+const util = read('util'), chatSource = read('agent-chat');
+const domSource = between(util, 'export function h(', '// put(').replace('export function', 'function')
+  + between(util, 'function listen(', '\nconst OPAQUE');
+const chatMethods = between(chatSource, '  sessionContext()', '  resetSessionActions()')
+  + between(chatSource, '  holdControlFocus(', '  cancelRead()')
+  + between(chatSource, '  canRender()', '  schedulePoll()');
+const navigationSource = read('agent-chat-navigation').replace(/^import .*;\n/gm, '').replace('export class', 'class');
+const flush = () => new Promise(setImmediate);
+const page = (identity, items = [], start = 0, end = 100, newer = false) => ({ identity, items, start, end, newer });
+const message = (id, offset = 0) => ({ id, offset, text: id, role: 'user', type: 'message' });
+
+// Real navigation constructor, DOM builder/listeners, IME and Chat scope/focus
+// helpers. Only transport, timers and unrelated transcript rendering are fake.
+function fixture(t) {
+  const dom = createDOM(), timers = new Map(), calls = [], locations = [], pending = [];
+  const focused = { host: 'host', ws: 'workspace' }; let timerID = 0, pollCalls = 0;
+  dom.Node.prototype.select = function() { this.setSelectionRange(0, this.value.length); };
+  dom.Node.prototype.getClientRects = function() { return this.offsetParent ? [this.getBoundingClientRect()] : []; };
+  const scope = { ...dom, ChatWindow, createImeGuard, bindImeGuard, AbortController,
+    activeHostID: () => focused.host, visiblePane: () => focused.ws === 'workspace',
+    setTimeout: fn => { const id = ++timerID; timers.set(id, fn); return id; }, clearTimeout: id => timers.delete(id),
+  };
+  vm.runInNewContext(`${domSource}\n${navigationSource}\nclass Chat {${chatMethods}}\nglobalThis.classes = { Chat, ChatNavigation };`, scope);
+  scope.icon = () => dom.document.createElement('i');
+  const chat = new scope.classes.Chat();
+  Object.assign(chat, { p: { id: 'pane', hostID: 'host', ws: 'workspace' }, identity: { engine: 'claude', session: 'native-one' },
+    active: true, visible: true, agentLabel: 'Claude', el: dom.document.createElement('section'),
+    input: dom.document.createElement('textarea'), list: dom.document.createElement('div'),
+    locateMessage: async (...args) => { locations.push(args); }, poll: () => { pollCalls++; },
+  });
+  chat.identityKey = JSON.stringify(chat.identity); chat.input.value = 'unsent composer draft'; chat.input.setSelectionRange(2, 7);
+  chat.el.append(chat.input, chat.list); dom.document.body.append(chat.el); chat.focus = () => chat.input.focus();
+  chat.api = { terminalChatNavigation: (terminal, q, signal) => {
+    const request = { terminal, q: { ...q }, signal }; calls.push(request);
+    request.promise = new Promise((resolve, reject) => Object.assign(request, { resolve, reject }));
+    pending.push(request); return request.promise;
+  } };
+  const n = chat.navigation = new scope.classes.ChatNavigation(chat); chat.el.append(n.el);
+  n.updateReady(true);
+  chat.invalidateSession = () => { chat.identity = null; n.reset(); };
+  const retry = () => {
+    const button = [...n.panel.querySelectorAll('button')].find(b => b.textContent === '重试' && b.offsetParent !== null);
+    assert.ok(button, 'NAV_RETRY_ACTION_MISSING: current failed read needs a visible retry button');
+    assert.equal(button.type, 'button'); assert.equal(button.disabled, false); return button;
+  };
+  const fail = async (index = calls.length - 1, error = Error('offline navigation')) => { calls[index].reject(error); await flush(); };
+  const succeed = async (index = calls.length - 1, result = page(chat.identity, [message('result')])) => { calls[index].resolve(result); await flush(); };
+  const openFailure = async (mode = 'search') => { n.query.value = '  needle  '; n.open(mode); await fail(); return retry(); };
+  t.after(async () => {
+    n.dispose(); for (const request of pending) request.resolve(page(chat.identity)); await flush();
+    assert.equal(timers.size, 0); chat.el.remove();
+  });
+  return { ...dom, n, chat, calls, locations, focused, timers, retry, fail, succeed, openFailure, pollCalls: () => pollCalls,
+    runTimer: () => { assert.equal(timers.size, 1); const [id, fn] = [...timers][0]; timers.delete(id); fn(); } };
+}
+
+test('first search failure has a visible retry; click succeeds with exact parameters and preserved input', async t => {
+  const f = fixture(t), button = await f.openFailure(), { n, chat, calls } = f;
+  assert.match(n.status.textContent, /offline navigation/); assert.equal(n.prev.disabled, true); assert.equal(n.next.disabled, true);
+  assert.equal(n.status.getAttribute('role'), 'status'); n.query.setSelectionRange(3, 6); button.focus(); button.click();
+  assert.equal(calls.length, 2); assert.deepEqual(calls[1].q, { session: 'native-one', q: 'needle' });
+  assert.equal(calls[1].terminal, 'pane'); assert.equal(n.loading, true); assert.equal(n.prev.disabled, true);
+  button.click(); assert.equal(calls.length, 2, 'an old button cannot duplicate the in-flight read');
+  await f.succeed();
+  assert.equal(n.panel.hidden, false); assert.equal(n.loading, false); assert.equal(n.query.value, '  needle  ');
+  assert.deepEqual([n.query.selectionStart, n.query.selectionEnd], [3, 6]); assert.equal(f.document.activeElement, n.query);
+  assert.equal(chat.identity.session, 'native-one'); assert.equal(chat.input.value, 'unsent composer draft');
+  assert.deepEqual([chat.input.selectionStart, chat.input.selectionEnd], [2, 7]); assert.equal(f.locations.length, 0);
+  assert.equal(n.rows.children[0].dataset.id, 'result'); assert.doesNotMatch(n.status.textContent, /offline/);
+  assert.equal(n.panel.querySelectorAll('button').filter(b => b.textContent === '重试' && b.offsetParent !== null).length, 0);
+});
+
+test('question-directory retry retains its role filter and hidden search text', async t => {
+  const f = fixture(t), button = await f.openFailure('questions'); button.focus(); button.click();
+  assert.deepEqual(f.calls[1].q, { session: 'native-one', role: 'user' }); await f.succeed();
+  assert.equal(f.n.mode, 'questions'); assert.equal(f.n.query.value, '  needle  '); assert.equal(f.n.query.hidden, true);
+  assert.equal(f.document.activeElement, f.n.outlineBtn); assert.equal(f.locations.length, 0);
+});
+
+for (const dir of ['before', 'after']) test(`${dir} retry keeps its cursor and current reading selection`, async t => {
+  const f = fixture(t), { n, chat, calls } = f;
+  n.query.value = 'needle'; n.open('search');
+  await f.succeed(0, page(chat.identity, [message('selected', 100)], 100, 200, true));
+  n.rows.children[0].click(); await flush(); const selected = n.selected;
+  (dir === 'before' ? n.older : n.newer).click(); await f.fail();
+  const expected = { session: 'native-one', q: 'needle', [dir === 'before' ? 'before' : 'after']: dir === 'before' ? 100 : 200 };
+  f.retry().click(); assert.deepEqual(calls[2].q, expected);
+  await f.succeed(2, page(chat.identity, [message('different page', dir === 'before' ? 0 : 200)]));
+  assert.equal(n.selected, selected); assert.equal(f.locations.length, 1, 'retry reads navigation only, without another transcript locate');
+  assert.equal(n.query.value, 'needle'); assert.equal(chat.input.value, 'unsent composer draft');
+});
+
+test('repeated failure exposes the current retry and retires the previous button', async t => {
+  const f = fixture(t), first = await f.openFailure(); first.focus(); first.click(); await f.fail(1, Error('still offline'));
+  const current = f.retry(); assert.notEqual(current, first); assert.equal(f.document.activeElement, current);
+  first.click(); assert.equal(f.calls.length, 2); current.click(); assert.equal(f.calls.length, 3); await f.succeed();
+  assert.equal(f.n.loading, false); assert.equal(f.document.activeElement, f.n.query);
+});
+
+for (const change of ['query', 'mode', 'session', 'host', 'close', 'dispose']) test(`old error button cannot replay after ${change}`, async t => {
+  const f = fixture(t), old = await f.openFailure();
+  if (change === 'query') { f.n.query.value = 'new query'; f.dispatch(f.n.query, 'input'); f.runTimer(); await f.fail(1, Error('new query error')); }
+  if (change === 'mode') { f.n.open('questions'); await f.fail(1, Error('directory error')); }
+  if (change === 'session') { f.chat.identity = { ...f.chat.identity }; f.n.reset(); f.n.query.value = 'new session query'; f.n.open(); await f.fail(1, Error('new session error')); }
+  if (change === 'host') f.focused.host = 'other-host';
+  if (change === 'close') f.n.close();
+  if (change === 'dispose') f.n.dispose();
+  const count = f.calls.length; old.click(); await flush(); assert.equal(f.calls.length, count);
+  if (change === 'query' || change === 'session' || change === 'mode') {
+    const current = f.retry(); current.click();
+    assert.equal(f.calls.length, count + 1);
+    assert.deepEqual(f.calls.at(-1).q, change === 'mode' ? { session: 'native-one', role: 'user' }
+      : { session: 'native-one', q: change === 'query' ? 'new query' : 'new session query' });
+    await f.succeed();
+  }
+});
+
+test('completed errors stay recoverable; a paused keyboard-page retry resumes without moving the transcript', async t => {
+  const f = fixture(t), { n, chat, calls } = f;
+  n.query.value = 'needle'; n.open('search');
+  await f.succeed(0, page(chat.identity, [message('selected', 100)], 100, 200, true));
+  n.rows.children[0].click(); await flush(); const selected = n.selected;
+  f.dispatch(n.query, 'keydown', { key: 'Enter' }); await f.fail();
+  assert.equal(calls[1].q.after, 200);
+  n.pause(); n.resume(); assert.equal(calls.length, 2, 'a completed failure waits for explicit retry');
+  f.retry().click(); const old = calls[2]; n.pause(); assert.equal(old.signal.aborted, true); n.resume();
+  assert.equal(calls.length, 4); assert.deepEqual(calls[3].q, calls[2].q);
+  await f.succeed(3, page(chat.identity, [message('next page', 200)], 200, 300));
+  await f.succeed(2, page(chat.identity, [message('cancelled page', 200)], 200, 300));
+  assert.equal(n.selected, selected); assert.equal(f.locations.length, 1);
+  assert.equal(n.rows.children[0].dataset.id, 'next page'); assert.equal(n.loading, false);
+});
+
+test('retry completion keeps focus with a user who returned to the composer', async t => {
+  const f = fixture(t), button = await f.openFailure(); button.focus(); button.click(); f.chat.input.focus();
+  await f.succeed(); assert.equal(f.document.activeElement, f.chat.input); assert.equal(f.n.query.value, '  needle  ');
+});
+
+test('disposing a focused pending retry releases its focus listeners before the transport settles', async t => {
+  const f = fixture(t), button = await f.openFailure(); button.focus(); button.click();
+  assert.equal(f.document.listeners.get('focusin').length, 1); assert.equal(f.window.listeners.get('blur').length, 1);
+  f.n.dispose(); assert.equal(f.calls[1].signal.aborted, true);
+  assert.equal(f.document.listeners.get('focusin').length, 0); assert.equal(f.window.listeners.get('blur').length, 0);
+  f.chat.input.focus(); await f.fail(1, Error('late transport failure'));
+  assert.equal(f.document.activeElement, f.chat.input); assert.equal(f.n.loading, false); assert.equal(f.n.error, '');
+});
+
+test('a cancelled retry cannot restore an error or replace a newer query result', async t => {
+  const f = fixture(t), oldButton = await f.openFailure(); oldButton.focus(); oldButton.click();
+  const retryRequest = f.calls[1]; f.n.query.focus(); f.n.query.value = 'current query'; f.dispatch(f.n.query, 'input');
+  assert.equal(retryRequest.signal.aborted, true); oldButton.click(); assert.equal(f.calls.length, 2);
+  f.runTimer(); await f.succeed(2, page(f.chat.identity, [message('current result')]));
+  await f.fail(1, Object.assign(Error('old conflict'), { status: 409 }));
+  assert.equal(f.chat.identity.session, 'native-one'); assert.equal(f.n.query.value, 'current query');
+  assert.equal(f.n.rows.children[0].dataset.id, 'current result'); assert.equal(f.n.loading, false);
+  assert.equal(f.pollCalls(), 0); assert.equal(f.document.activeElement, f.n.query);
+});

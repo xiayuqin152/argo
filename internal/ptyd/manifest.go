@@ -1,0 +1,397 @@
+package ptyd
+
+// Terminal list on disk (docs/api.md v1.22 #8: restore after the dev
+// machine restarts).
+//
+// While it runs, ptyd keeps the list of its live terminals (ws, context,
+// cwd, cwdNow, title, agent metadata) in <state>/ptyd-v1-terminals.json,
+// replaced atomically (temp file, fsync, rename, directory fsync) at most
+// manifestDelay after a change. The tab/split geometry is a web layout
+// (localStorage, web/js/restore-model.js): POST /api/restore answers with
+// old→new terminal ids so the page puts each reopened terminal back. A terminal leaves the list when it ends
+// normally: its process exits or it is killed (DELETE). A shutdown of ptyd
+// itself (SIGTERM at reboot, Close) freezes the list instead: those
+// terminals did not end by themselves.
+//
+// When a new ptyd takes the daemon lock and finds a list, the previous ptyd
+// died with those terminals still open (kill -9, OOM, power loss, reboot).
+// It moves them to <state>/ptyd-v1-restore.json (merged with what is still
+// pending there) and starts an empty list. loomd offers them to the user
+// (GET/POST /api/restore); ptyd never restarts anything by itself.
+//
+// The restore file is only read and rewritten under an flock on
+// <state>/ptyd-v1-restore.lock, by ptyd at start and by loomd.
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// manifestDelay coalesces bursts of changes (title spinners, cd, output of
+// several terminals starting) into one write.
+var manifestDelay = 200 * time.Millisecond
+
+// ManifestEntry is one terminal in the on-disk list.
+type ManifestEntry struct {
+	ID string `json:"id"`
+	WS string `json:"ws"`
+	// statefile:discard-safe ptyd-terminals: 旧版丢弃 wsName 仅在 herdr-app 标签里回退目录名，不影响终端恢复与身份。
+	WSName  string          `json:"wsName,omitempty"`
+	Context string          `json:"context,omitempty"`
+	CWD     string          `json:"cwd"`
+	CwdNow  string          `json:"cwdNow,omitempty"`
+	Command []string        `json:"command,omitempty"`
+	Title   string          `json:"title,omitempty"`
+	Pinned  bool            `json:"pinned,omitempty"` // the title was set by the user
+	Agent   json.RawMessage `json:"agent,omitempty"`
+	// EndedAgent is display history only; Agent is empty on a released shell.
+	// statefile:discard-safe ptyd-terminals: 旧版丢弃后按普通 shell 恢复，仅少显示已退出卡片，不会误恢复 CLI 或向 shell 投递。
+	EndedAgent json.RawMessage `json:"endedAgent,omitempty"`
+	Created    time.Time       `json:"created"`
+	// statefile:discard-safe ptyd-terminals: 旧版丢弃 creator 仅少显示创建任务，不能改变终端身份、权限或清理。
+	Creator *TerminalCreator `json:"creator,omitempty"`
+}
+
+// manifestFile is the content of both files.
+type manifestFile struct {
+	Version   int             `json:"version"`
+	PID       int             `json:"pid,omitempty"`
+	Saved     time.Time       `json:"saved"`
+	Terminals []ManifestEntry `json:"terminals"`
+}
+
+// RestorePaths are the files next to a ptyd socket.
+type RestorePaths struct {
+	Manifest string // live list of the running ptyd
+	Restore  string // terminals left open by a ptyd that died
+	Lock     string
+}
+
+// PathsFor derives the files from the socket path (ptyd-v1.sock →
+// ptyd-v1-terminals.json, ptyd-v1-restore.json, ptyd-v1-restore.lock).
+func PathsFor(socket string) RestorePaths {
+	base := strings.TrimSuffix(socket, filepath.Ext(socket))
+	return RestorePaths{Manifest: base + "-terminals.json", Restore: base + "-restore.json", Lock: base + "-restore.lock"}
+}
+
+// persister writes the live list in the background.
+type persister struct {
+	paths RestorePaths
+	kick  chan struct{}
+	flush chan chan error
+	stop  chan struct{}
+	done  chan struct{}
+}
+
+// startPersist claims the list a dead ptyd left and starts writing this
+// one's. Called by Listen while holding the daemon lock; a failure is
+// logged, never fatal: terminals work without restore.
+func (s *Server) startPersist(socket string) {
+	p := &persister{paths: PathsFor(socket), kick: make(chan struct{}, 1), flush: make(chan chan error), stop: make(chan struct{}), done: make(chan struct{})}
+	var (
+		n   int
+		err error
+	)
+	if s.backend != nil {
+		n, err = s.backend.ClaimOrReadopt(s, socket, p.paths)
+	} else {
+		n, err = claimPrevious(p.paths)
+	}
+	if err != nil {
+		log.Printf("ptyd: restore list: %v", err)
+	} else if n > 0 {
+		log.Printf("ptyd: %d terminal(s) of the previous ptyd were left open; offered for restore", n)
+	}
+	s.mu.Lock()
+	s.persist = p
+	hasReadopted := len(s.terms) > 0
+	s.mu.Unlock()
+	go s.persistLoop(p)
+	if hasReadopted {
+		if err := s.flushPersist(); err != nil {
+			log.Printf("ptyd: flush readopted manifest: %v", err)
+		}
+	}
+}
+
+// changedLocked notes that the list changed; s.mu is held. Once the server
+// is closing the list stays as it was (see the file comment).
+func (s *Server) changedLocked() {
+	if s.persist == nil || s.closed {
+		return
+	}
+	select {
+	case s.persist.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) changed() {
+	s.mu.Lock()
+	s.changedLocked()
+	s.mu.Unlock()
+}
+
+// stopPersist ends the writer without a last write.
+func (s *Server) stopPersist() {
+	s.mu.Lock()
+	p := s.persist
+	s.mu.Unlock()
+	if p == nil {
+		return
+	}
+	select {
+	case <-p.stop:
+	default:
+		close(p.stop)
+	}
+	<-p.done
+}
+
+func (s *Server) persistLoop(p *persister) {
+	defer close(p.done)
+	for {
+		select {
+		case <-p.stop:
+			return
+		case answer := <-p.flush:
+			answer <- s.writeManifest(p)
+			continue
+		case <-p.kick:
+		}
+		select {
+		case <-p.stop:
+			return
+		case answer := <-p.flush:
+			answer <- s.writeManifest(p)
+			continue
+		case <-time.After(manifestDelay):
+		}
+		if err := s.writeManifest(p); err != nil {
+			log.Printf("ptyd: write terminal list: %v", err)
+		}
+	}
+}
+
+func (s *Server) writeManifest(p *persister) error {
+	entries, ok := s.liveEntries()
+	if !ok {
+		return ErrUnavailable
+	}
+	f := manifestFile{Version: 1, PID: os.Getpid(), Saved: time.Now().UTC(), Terminals: entries}
+	return writeAtomic(p.paths.Manifest, f)
+}
+
+// flushPersist makes an Agent→shell transition durable before its wrapper
+// execs the shell. Other metadata keeps the coalesced background write path.
+func (s *Server) flushPersist() error {
+	s.mu.Lock()
+	p := s.persist
+	s.mu.Unlock()
+	if p == nil {
+		return nil
+	}
+	answer := make(chan error, 1)
+	select {
+	case p.flush <- answer:
+	case <-p.stop:
+		return ErrUnavailable
+	}
+	select {
+	case err := <-answer:
+		return err
+	case <-p.stop:
+		return ErrUnavailable
+	}
+}
+
+// liveEntries lists the terminals still running; false once closing.
+func (s *Server) liveEntries() ([]ManifestEntry, bool) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, false
+	}
+	terms := make([]*terminal, 0, len(s.terms))
+	for _, t := range s.terms {
+		if !t.removing {
+			terms = append(terms, t)
+		}
+	}
+	s.mu.Unlock()
+	out := []ManifestEntry{}
+	for _, t := range terms {
+		info := t.info()
+		if !info.Alive || info.External {
+			continue
+		}
+		t.mu.Lock()
+		pinned := t.pinned
+		wsName := t.wsName
+		t.mu.Unlock()
+		out = append(out, ManifestEntry{ID: info.ID, WS: info.WS, WSName: wsName, Context: info.Context, CWD: info.CWD, CwdNow: info.CwdNow, Command: info.Command, Title: info.Title, Pinned: pinned, Agent: info.Agent, EndedAgent: info.EndedAgent, Created: info.Created, Creator: info.Creator})
+	}
+	sortEntries(out)
+	return out, true
+}
+
+func sortEntries(list []ManifestEntry) {
+	sort.SliceStable(list, func(i, j int) bool { return list[i].Created.Before(list[j].Created) })
+}
+
+// claimPrevious moves the terminals of a dead ptyd to the restore file and
+// returns how many there were.
+func claimPrevious(p RestorePaths) (int, error) {
+	prev, err := readManifest(p.Manifest)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		// Unreadable (torn by a crash of an older writer, edited): keep it
+		// aside for inspection rather than offering garbage.
+		os.Rename(p.Manifest, p.Manifest+".bad")
+		return 0, err
+	}
+	n := len(prev.Terminals)
+	err = UpdateRestorable(p, func(pending []ManifestEntry) []ManifestEntry {
+		seen := map[string]bool{}
+		for _, e := range pending {
+			seen[e.ID] = true
+		}
+		for _, e := range prev.Terminals {
+			if !seen[e.ID] {
+				pending = append(pending, e)
+			}
+		}
+		return pending
+	})
+	if err != nil {
+		return 0, err
+	}
+	if err := os.Remove(p.Manifest); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return n, err
+	}
+	return n, nil
+}
+
+func readManifest(path string) (manifestFile, error) {
+	var f manifestFile
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return f, err
+	}
+	if err := json.Unmarshal(b, &f); err != nil {
+		return f, fmt.Errorf("%s: %w", filepath.Base(path), err)
+	}
+	if f.Version != 1 {
+		return f, fmt.Errorf("%s: version %d", filepath.Base(path), f.Version)
+	}
+	return f, nil
+}
+
+// lockRestore takes the restore lock (blocking).
+func lockRestore(p RestorePaths) (func(), error) {
+	f, err := os.OpenFile(p.Lock, os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() { f.Close() }, nil
+}
+
+// Restorable lists the terminals a dead ptyd left open, oldest first.
+func Restorable(p RestorePaths) ([]ManifestEntry, error) {
+	unlock, err := lockRestore(p)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return readRestore(p)
+}
+
+func readRestore(p RestorePaths) ([]ManifestEntry, error) {
+	f, err := readManifest(p.Restore)
+	if errors.Is(err, os.ErrNotExist) {
+		return []ManifestEntry{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	sortEntries(f.Terminals)
+	return f.Terminals, nil
+}
+
+// UpdateRestorable rewrites the restore list under the lock; an empty
+// result removes the file.
+func UpdateRestorable(p RestorePaths, fn func([]ManifestEntry) []ManifestEntry) error {
+	unlock, err := lockRestore(p)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	pending, err := readRestore(p)
+	if err != nil {
+		return err
+	}
+	next := fn(pending)
+	if len(next) == 0 {
+		if err := os.Remove(p.Restore); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	sortEntries(next)
+	return writeAtomic(p.Restore, manifestFile{Version: 1, Saved: time.Now().UTC(), Terminals: next})
+}
+
+// writeAtomic replaces path with v as JSON: a private temp file in the same
+// directory, fsync, rename, then fsync of the directory, so a crash leaves
+// either the old or the new content.
+func writeAtomic(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp) // no-op after the rename
+	if err := f.Chmod(0600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(append(b, '\n')); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}

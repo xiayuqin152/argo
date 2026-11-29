@@ -1,0 +1,1 @@
+{"capabilities":[],"lastDisconnect":{"at":1762400000000,"cause":"heartbeat_timeout","detail":"心跳超时：35 秒没有收到远程的消息","offlineMs":1803000,"reason":"sleep","sleptMs":1770000},"type":"hello","version":"2.0"}

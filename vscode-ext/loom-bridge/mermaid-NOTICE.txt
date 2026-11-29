@@ -1,0 +1,9 @@
+Mermaid 11.12.1 — MIT license
+Source: https://www.npmjs.com/package/mermaid/v/11.12.1
+Retrieved with: npm pack mermaid@11.12.1 --ignore-scripts
+mermaid.min.js is the unmodified package/dist/mermaid.min.js distribution.
+Package SHA-1: 97445451ce7d0d3740bc2159cb25464bece60b67
+Package integrity: sha512-UlIZrRariB11TY1RtTgUWp65tphtBv4CSq7vyS2ZZ2TgoMjs2nloq+wFqxiwcxlhHUvs7DPGgMjs2aeQxz5h9g==
+The Mermaid MIT license is in mermaid-LICENSE.txt; bundled dependency license
+notices are preserved at the end of mermaid.min.js.
+No CDN, package installation or third-party extension is needed at runtime.

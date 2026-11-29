@@ -1,0 +1,22 @@
+{
+  "comment": "D81 「下一个等你处理的 Agent」: one queue for the page (web/js/attention.js attentionQueue, one host) and the Mac shell (LoomKit AttentionQueue, every connected host). Kinds: waiting (a question, or a finished turn that ended with one, FT79-01) > error > stuck > done-unread (30 min); within a kind the earliest stateStartedAt first, unknown last; no terminal = nothing to focus.",
+  "now": "2026-11-06T10:00:00Z",
+  "hosts": ["A", "B"],
+  "workspaces": { "A": ["ws1", "ws2"], "B": ["ws3"] },
+  "agents": [
+    { "host": "A", "ws": "ws1", "run": "w1", "terminal": "t-w1", "state": "waiting", "unread": true, "at": "2026-11-06T09:50:00Z" },
+    { "host": "B", "ws": "ws3", "run": "w2", "terminal": "t-w2", "state": "waiting", "unread": true, "at": "2026-11-06T09:40:00Z" },
+    { "host": "A", "ws": "ws2", "run": "w4", "terminal": "t-w4", "state": "waiting", "unread": true, "at": "2026-11-06T09:35:00Z" },
+    { "host": "A", "ws": "ws2", "run": "w3", "terminal": "t-w3", "state": "waiting", "unread": true, "at": "0001-01-01T00:00:00Z" },
+    { "host": "B", "ws": "ws3", "run": "q1", "terminal": "t-q1", "state": "done", "at": "2026-11-06T09:45:30Z", "unread": true, "asking": "要我继续改另一个仓库吗？" },
+    { "host": "A", "ws": "ws2", "run": "e1", "terminal": "t-e1", "state": "error", "at": "2026-11-06T09:30:00Z" },
+    { "host": "A", "ws": "ws1", "run": "s1", "terminal": "t-s1", "state": "working", "at": "2026-11-06T09:20:00Z", "stuck": true },
+    { "host": "A", "ws": "ws1", "run": "s2", "terminal": "t-s2", "state": "working", "at": "2026-11-06T09:10:00Z" },
+    { "host": "B", "ws": "ws3", "run": "u1", "terminal": "t-u1", "state": "done", "at": "2026-11-06T09:45:00Z", "unread": true },
+    { "host": "B", "ws": "ws3", "run": "u2", "terminal": "t-u2", "state": "done", "at": "2026-11-06T09:00:00Z", "unread": true },
+    { "host": "A", "ws": "ws1", "run": "seen-wait", "terminal": "t-seen", "state": "waiting", "unread": false, "at": "2026-11-06T09:00:00Z" },
+    { "host": "A", "ws": "ws1", "run": "d1", "terminal": "t-d1", "state": "done", "at": "2026-11-06T09:55:00Z" },
+    { "host": "A", "ws": "ws2", "run": "n1", "terminal": "", "state": "waiting", "unread": true, "at": "2026-11-06T09:00:00Z" }
+  ],
+  "order": ["w4", "w2", "q1", "w1", "w3", "e1", "s1", "u1"]
+}

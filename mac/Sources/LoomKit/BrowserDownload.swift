@@ -1,0 +1,22 @@
+import Foundation
+
+/// Agent downloads (api.md v1.42): a download in a tab the Agent controls
+/// (BrowserDialogRoute decides, at the moment the download starts) skips the
+/// save panel, lands in a private Mac temp file and is then streamed to the
+/// dev machine (FileTransferRelay.uploadAgentDownload). Downloads in tabs
+/// the user operates keep the save panel.
+public enum BrowserAgentDownload {
+    public static let maxFileBytes: Int64 = 200 * 1024 * 1024
+    public static let revoked = "授权已撤销或已切换 workspace，下载已取消"
+
+    /// Why the download must stop: the announced or received size is over
+    /// the per-file limit.
+    public static func overLimit(expected: Int64, received: Int64) -> String? {
+        expected > maxFileBytes || received > maxFileBytes ? "超过 200 MiB" : nil
+    }
+
+    /// The temp file name for WebKit's suggested name.
+    public static func fileName(_ suggested: String) -> String {
+        BrowserUploadFile.cleanName((suggested as NSString).lastPathComponent)
+    }
+}

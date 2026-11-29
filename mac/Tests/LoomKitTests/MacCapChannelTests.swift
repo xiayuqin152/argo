@@ -1,0 +1,382 @@
+import Foundation
+import XCTest
+@testable import LoomKit
+
+private func channel(_ args: [String: Any], op: String = "channel.open") throws -> MacCapRequest {
+    try MacCapRequest.parse(["id": 17, "op": op, "args": args,
+                             "caller": ["run": "r1", "terminal": "t1"]]).get()
+}
+
+private func spec(_ name: String = "web", target: String = "127.0.0.1:3000") throws -> MacCapChannelSpec {
+    try MacCapChannelSpec(channel(["name": name, "kind": "from-mac", "target": target]))
+}
+
+final class MacCapChannelSpecTests: XCTestCase {
+    func testIndependentMacListenerAndRemoteTarget() throws {
+        let mapped = try MacCapChannelSpec(channel(["name": "dashboard", "kind": "to-mac", "port": 3000,
+            "target": "internal.dev:3000", "localPort": -1, "label": "仪表盘"]))
+        XCTAssertEqual(mapped.listenPort, -1)
+        XCTAssertEqual(mapped.resolvingLocalPort(45000).listenPort, 45000)
+        XCTAssertEqual(mapped.target, "internal.dev:3000")
+        XCTAssertTrue(mapped.auditTarget.contains("internal.dev:3000"))
+        XCTAssertTrue(mapped.auditTarget.contains("自动分配"))
+        let saved = try JSONDecoder().decode(MacCapChannelSpec.self, from: JSONEncoder().encode(mapped.resolvingLocalPort(45000)))
+        XCTAssertEqual(saved.listenPort, 45000)
+        XCTAssertEqual(saved.label, "仪表盘")
+        for args: [String: Any] in [
+            ["name": "bad", "kind": "to-mac", "port": 3000, "localPort": 80],
+            ["name": "bad", "kind": "to-mac", "port": 3000, "localPort": -2],
+            ["name": "bad", "kind": "to-mac", "port": 3000, "target": "host:4000"],
+            ["name": "bad", "kind": "from-mac", "target": "localhost:3000", "localPort": 8000],
+            ["name": "bad", "kind": "to-mac", "port": 3000, "label": "a\nb"],
+        ] { XCTAssertThrowsError(try MacCapChannelSpec(channel(args))) }
+    }
+    func testWireNamesAndCaller() throws {
+        for op in ["channel.open", "channel.close"] {
+            let request = try channel(["name": "adb"], op: op)
+            XCTAssertEqual(request.op.capability, .channels)
+            XCTAssertEqual(request.caller, "agent:r1")
+            XCTAssertEqual(request.terminal, "t1")
+            XCTAssertEqual(try MacCapChannelSpec.name(request), "adb")
+        }
+        let adb = try MacCapChannelSpec(channel(["name": "adb", "kind": "adb", "target": "127.0.0.1:5037", "tcp": 15037]))
+        XCTAssertEqual(try adb.reverseTarget, try ChannelTarget(host: "127.0.0.1", port: 5037))
+        XCTAssertTrue(adb.needsPhone)
+        XCTAssertTrue(adb.auditTarget.contains("adb → 127.0.0.1:5037"))
+        XCTAssertTrue(adb.auditTarget.contains("15037"))
+        let card = adb.tcpConfirmation(host: "dev", caller: "agent:r1")
+        XCTAssertTrue(card.hasPrefix("dev：agent:r1 想打开 adb → 127.0.0.1:5037"))
+        XCTAssertTrue(card.contains("只接受你本人账号的进程"))
+        XCTAssertTrue(card.contains("该账号下的任何程序都能"))
+    }
+
+    func testOnlyExactLoopbackSpellingsAndNumericPorts() throws {
+        XCTAssertEqual(try spec(target: "[::1]:80").reverseTarget, try ChannelTarget(host: "::1", port: 80))
+        XCTAssertEqual(try spec(target: "localhost:65535").reverseTarget, try ChannelTarget(host: "127.0.0.1", port: 65535))
+        for target in ["192.0.2.1:80", "0.0.0.0:80", "127.1.2.3:80", "::1:80", "localhost.evil:80",
+                       "127.0.0.1.evil:80", "LOCALHOST:80", "localhost.:80", "localhost:0", "localhost:65536",
+                       "localhost:+80", "localhost: 80", "localhost:http", "localhost:80\n", "localhost:80/path",
+                       "localhost:80:90", "localhost", "127.0.0.1:80\0"] {
+            XCTAssertThrowsError(try spec(target: target), target)
+        }
+        for name in ["", "../x", "-x", "Web", "x\n", String(repeating: "x", count: 33)] {
+            XCTAssertThrowsError(try spec(name), name)
+        }
+    }
+
+    func testOtherGoSpecsAndMalformedTypes() throws {
+        let toMac = try MacCapChannelSpec(channel(["name": "to-mac-3000", "kind": "to-mac", "port": 3000]))
+        XCTAssertEqual(toMac.port, 3000)
+        XCTAssertNil(try toMac.reverseTarget)
+        let phone = try MacCapChannelSpec(channel(["name": "phone-8080", "kind": "phone", "port": 8080, "serial": "a:b-c_1.2"]))
+        XCTAssertTrue(phone.needsPhone)
+        let bad: [[String: Any]] = [
+            ["name": "web", "kind": "from-mac", "target": "localhost:80", "tcp": true],
+            ["name": "web", "kind": "from-mac", "target": "localhost:80", "tcp": "8080"],
+            ["name": "web", "kind": "from-mac", "target": "localhost:80", "tcp": 1023],
+            ["name": "web", "kind": "from-mac", "target": 3000],
+            ["name": "adb", "kind": "from-mac", "target": "localhost:5037"],
+            ["name": "web", "kind": "adb", "target": "localhost:5037"],
+            ["name": "adb", "kind": "adb", "target": "localhost:3000"],
+            ["name": "web", "kind": "future"],
+            ["name": "web", "kind": "to-mac", "port": 3000, "tcp": 9000],
+            ["name": "web", "kind": "to-mac", "port": 3000, "target": "http://bad:3000/path"],
+            ["name": "phone", "kind": "phone", "port": true],
+            ["name": "phone", "kind": "phone", "port": 8080, "serial": "x; command"],
+        ]
+        for args in bad {
+            XCTAssertThrowsError(try MacCapChannelSpec(channel(args)), "\(args)")
+        }
+    }
+
+    func testRestoreUsesCurrentChannelsAndPhoneGrants() throws {
+        let web = try spec()
+        let adb = try MacCapChannelSpec(channel(["name": "adb", "kind": "adb", "target": "127.0.0.1:5037"]))
+        var policy = MacCapHostPolicy(enabled: false)
+        XCTAssertFalse(web.canRestore(policy: policy))
+        policy.enabled = true
+        XCTAssertTrue(web.canRestore(policy: policy))
+        XCTAssertTrue(adb.canRestore(policy: policy))
+        policy.setGrant(.ask, for: .phone)
+        XCTAssertTrue(web.canRestore(policy: policy))
+        XCTAssertFalse(adb.canRestore(policy: policy))
+        policy.setGrant(.ask, for: .channels)
+        XCTAssertFalse(web.canRestore(policy: policy))
+        policy.setGrant(.session, for: .channels)
+        XCTAssertTrue(web.canRestore(policy: policy))
+        XCTAssertFalse(web.canRestore(policy: MacCapPolicyEngine.endSession(policy)))
+    }
+}
+
+private final class ChannelPeer: MacCapChannelTransport, @unchecked Sendable {
+    func setPairRecordAuthorizer(_ authorize: @escaping @Sendable (String) async throws -> Void) {}
+    private let lock = NSLock()
+    private var active: Set<String> = []
+    private var listeners: Set<String> = []
+    private var streams: [UUID: (channel: String, pending: Bool)] = [:]
+    private var continuations: [String: CheckedContinuation<Void, Error>] = [:]
+    var delayOpen = false
+    var failure: MacCapError?
+
+    func openChannel(_ spec: MacCapChannelSpec) async throws -> MacCapChannelSpec {
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            lock.lock()
+            defer { lock.unlock() }
+            if let failure { c.resume(throwing: failure); return }
+            active.insert(spec.name)
+            if spec.kind == .toMac { listeners.insert(spec.name) }
+            if delayOpen { continuations[spec.name] = c } else { c.resume() }
+        }
+        return spec
+    }
+    func closeChannel(_ name: String) {
+        lock.lock()
+        active.remove(name)
+        listeners.remove(name)
+        streams = streams.filter { $0.value.channel != name }
+        lock.unlock()
+    }
+    func closeChannels() { lock.lock(); active = []; listeners = []; streams = [:]; lock.unlock() }
+    func contains(_ name: String) -> Bool { lock.lock(); defer { lock.unlock() }; return active.contains(name) }
+    func listening(_ name: String) -> Bool { lock.lock(); defer { lock.unlock() }; return listeners.contains(name) }
+    func stream(_ name: String, pending: Bool) -> UUID? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard active.contains(name) else { return nil }
+        let id = UUID()
+        streams[id] = (name, pending)
+        return id
+    }
+    var streamCount: Int { lock.lock(); defer { lock.unlock() }; return streams.count }
+    var pending: Bool { pendingCount > 0 }
+    var pendingCount: Int { lock.lock(); defer { lock.unlock() }; return continuations.count }
+    func finish() {
+        lock.lock()
+        let pending = Array(continuations.values)
+        continuations = [:]
+        lock.unlock()
+        for c in pending { c.resume() }
+    }
+}
+
+final class MacCapChannelServiceTests: XCTestCase {
+    private func defaults() throws -> UserDefaults {
+        let name = "loom-channel-tests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        return defaults
+    }
+
+    @MainActor func testCloseSuspendRevokeAndHostIsolation() async throws {
+        let defaults = try defaults()
+        let host = UUID(), other = UUID()
+        let peer = ChannelPeer()
+        let service = MacCapChannelService(host: host, transport: peer, defaults: defaults)
+        let web = try spec()
+        try await service.open(web)
+        XCTAssertTrue(peer.contains("web"))
+        service.suspend()
+        XCTAssertFalse(peer.contains("web"))
+        let next = MacCapChannelService(host: host, transport: peer, defaults: defaults)
+        XCTAssertEqual(try next.saved(), [web], "intent survives a new host connection")
+        XCTAssertTrue(try MacCapChannelService(host: other, transport: peer, defaults: defaults).saved().isEmpty)
+        try await next.open(web)
+        try next.close("web")
+        XCTAssertFalse(peer.contains("web"))
+        XCTAssertTrue(try next.saved().isEmpty)
+        try await next.open(web)
+        next.revoke()
+        XCTAssertFalse(peer.contains("web"))
+        XCTAssertTrue(try MacCapChannelService(host: host, transport: peer, defaults: defaults).saved().isEmpty)
+    }
+
+    @MainActor func testFailedOpenAndConflictingTargetNeverReplaceIntent() async throws {
+        let peer = ChannelPeer()
+        let service = MacCapChannelService(host: UUID(), transport: peer, defaults: try defaults())
+        peer.failure = MacCapError(.failed, "port busy")
+        do { try await service.open(spec()); XCTFail("failed open accepted") } catch {}
+        XCTAssertTrue(try service.saved().isEmpty)
+        peer.failure = nil
+        try await service.open(spec())
+        do { try await service.open(spec(target: "localhost:3001")); XCTFail("conflict accepted") } catch {}
+        XCTAssertEqual(try service.saved(), [try spec()])
+        XCTAssertTrue(peer.contains("web"))
+    }
+
+    @MainActor func testCloseRevokeSuspendAndCancelDuringPendingOpenCannotResurrectChannel() async throws {
+        for mode in ["close", "revoke", "suspend", "cancel"] {
+            let peer = ChannelPeer()
+            peer.delayOpen = true
+            let service = MacCapChannelService(host: UUID(), transport: peer, defaults: try defaults())
+            let task = Task { try await service.open(spec()) }
+            while !peer.pending { await Task.yield() }
+            do { try await service.open(spec()); XCTFail("pending channel opened twice") }
+            catch let error as MacCapError { XCTAssertEqual(error.code, .unavailable, "restoring channels must map to CLI exit 3") }
+            switch mode {
+            case "close": try service.close("web")
+            case "revoke": service.revoke()
+            case "suspend": service.suspend()
+            default: task.cancel()
+            }
+            if mode != "cancel" { XCTAssertFalse(peer.contains("web")) }
+            peer.finish()
+            do { try await task.value; XCTFail("late open accepted") } catch let e as MacCapError {
+                XCTAssertEqual(e.code, .aborted)
+            }
+            XCTAssertTrue(try service.saved().isEmpty)
+            XCTAssertFalse(peer.contains("web"))
+        }
+    }
+
+    @MainActor func testClosingOnePendingChannelDoesNotAbortAnother() async throws {
+        let peer = ChannelPeer()
+        peer.delayOpen = true
+        let service = MacCapChannelService(host: UUID(), transport: peer, defaults: try defaults())
+        let one = Task { try await service.open(spec("one")) }
+        let two = Task { try await service.open(spec("two")) }
+        while peer.pendingCount != 2 { await Task.yield() }
+        try service.close("one")
+        peer.finish()
+        do { try await one.value; XCTFail("closed channel opened") } catch {}
+        try await two.value
+        XCTAssertEqual(try service.saved().map(\.name), ["two"])
+        XCTAssertTrue(peer.contains("two"))
+        service.revoke()
+    }
+
+    @MainActor func testSavedIntentIsRevalidatedAndOfflineRevocationIsPersistent() async throws {
+        let defaults = try defaults()
+        let host = UUID()
+        let peer = ChannelPeer()
+        let service = MacCapChannelService(host: host, transport: peer, defaults: defaults)
+        try await service.open(spec())
+        service.suspend()
+        let key = "loom.maccap.channels.\(host.uuidString)"
+        let data = try XCTUnwrap(defaults.data(forKey: key))
+        let tampered = String(decoding: data, as: UTF8.self).replacingOccurrences(of: "127.0.0.1", with: "192.0.2.1")
+        defaults.set(Data(tampered.utf8), forKey: key)
+        let next = MacCapChannelService(host: host, transport: peer, defaults: defaults)
+        XCTAssertThrowsError(try next.saved())
+        XCTAssertFalse(peer.contains("web"))
+        MacCapChannelService.revokeSaved(host: host, defaults: defaults)
+        XCTAssertTrue(try MacCapChannelService(host: host, transport: peer, defaults: defaults).saved().isEmpty)
+    }
+
+    @MainActor func testOfflineToMacCloseIsNotRestoredFromOldSavedIntent() async throws {
+        let defaults = try defaults()
+        let host = UUID()
+        let peer = ChannelPeer()
+        let args: [String: Any] = ["name": "forward", "kind": "to-mac", "port": try XCTUnwrap(Ports.bind(0))]
+        let forward = try MacCapChannelSpec(channel(args))
+        let service = MacCapChannelService(host: host, transport: peer, defaults: defaults)
+        try await service.open(forward)
+        XCTAssertTrue(peer.listening("forward"))
+        XCTAssertNotNil(peer.stream("forward", pending: false))
+        XCTAssertNotNil(peer.stream("forward", pending: true))
+        service.suspend() // Mac offline; its consent remains stored.
+        XCTAssertEqual(try service.saved(), [forward])
+        XCTAssertFalse(peer.listening("forward"))
+        XCTAssertEqual(peer.streamCount, 0)
+
+        // loomd closes the channel while the Mac is offline. The next
+        // connection's first frame is the authoritative empty list.
+        let frame = try XCTUnwrap(MacCapJSON.decode(#"{"type":"channels","channels":[]}"#))
+        let current = try MacCapChannelSpec.snapshot(frame["channels"])
+        let next = MacCapChannelService(host: host, transport: peer, defaults: defaults)
+        var audit: [String] = []
+        let candidates = try next.reconcile(current) { spec, error in
+            XCTAssertNil(error)
+            audit.append(spec.name)
+        }
+        var policy = MacCapHostPolicy()
+        policy.enabled = true
+        for spec in candidates where spec.canRestore(policy: policy) { try await next.open(spec) }
+        XCTAssertEqual(audit, ["forward"])
+        XCTAssertTrue(candidates.isEmpty)
+        XCTAssertTrue(try next.saved().isEmpty)
+        XCTAssertFalse(peer.listening("forward"))
+        XCTAssertNil(peer.stream("forward", pending: false))
+        XCTAssertNil(peer.stream("forward", pending: true))
+        XCTAssertEqual(peer.streamCount, 0)
+        XCTAssertTrue(try MacCapChannelService(host: host, transport: peer, defaults: defaults).saved().isEmpty)
+    }
+
+    @MainActor func testReconcileRetainsOnlyExactPreviouslyApprovedSpecsAndHost() async throws {
+        let defaults = try defaults()
+        let host = UUID(), otherHost = UUID()
+        let peer = ChannelPeer(), otherPeer = ChannelPeer()
+        let service = MacCapChannelService(host: host, transport: peer, defaults: defaults)
+        let other = MacCapChannelService(host: otherHost, transport: otherPeer, defaults: defaults)
+        let forward = try MacCapChannelSpec(channel(["name": "kept", "kind": "to-mac", "port": 3000]))
+        let old = try spec("changed")
+        try await service.open(forward)
+        try await service.open(old)
+        try await other.open(old)
+        service.suspend()
+        let current = try MacCapChannelSpec.snapshot([
+            ["name": "kept", "kind": "to-mac", "port": 3000, "conns": 0, "created": "2026-10-31T00:00:00Z"],
+            ["name": "changed", "kind": "from-mac", "target": "localhost:3001"],
+            ["name": "new", "kind": "to-mac", "port": 9000, "tcp": 0],
+        ])
+        let candidates = try service.reconcile(current)
+        XCTAssertEqual(candidates, [forward], "new or changed specs need a fresh channel.open consent")
+        var policy = MacCapHostPolicy(enabled: false)
+        for spec in candidates where spec.canRestore(policy: policy) { try await service.open(spec) }
+        XCTAssertFalse(peer.listening("kept"), "master switch still governs a valid snapshot")
+        policy.enabled = true
+        policy.setGrant(.ask, for: .channels)
+        for spec in candidates where spec.canRestore(policy: policy) { try await service.open(spec) }
+        XCTAssertFalse(peer.listening("kept"), "ask grants never auto-restore")
+        policy.setGrant(.always, for: .channels)
+        for spec in candidates where spec.canRestore(policy: policy) { try await service.open(spec) }
+        XCTAssertTrue(peer.listening("kept"), "network reconnect / same-spec daemon restart still restores")
+        XCTAssertFalse(peer.contains("changed"))
+        XCTAssertFalse(peer.listening("new"))
+        XCTAssertEqual(try other.saved(), [old])
+        XCTAssertTrue(otherPeer.contains("changed"))
+        service.revoke()
+        other.revoke()
+    }
+
+    @MainActor func testReconcileClosesExistingAndPendingChannelResources() async throws {
+        let peer = ChannelPeer()
+        let service = MacCapChannelService(host: UUID(), transport: peer, defaults: try defaults())
+        let existing = try MacCapChannelSpec(channel(["name": "existing", "kind": "to-mac", "port": 3000]))
+        let pending = try MacCapChannelSpec(channel(["name": "pending", "kind": "to-mac", "port": 3001]))
+        try await service.open(existing)
+        XCTAssertNotNil(peer.stream("existing", pending: false))
+        peer.delayOpen = true
+        let opening = Task { try await service.open(pending) }
+        while !peer.pending { await Task.yield() }
+        XCTAssertNotNil(peer.stream("pending", pending: true))
+        var closed: Set<String> = []
+        XCTAssertTrue(try service.reconcile([]) { spec, error in
+            XCTAssertNil(error)
+            closed.insert(spec.name)
+        }.isEmpty)
+        XCTAssertEqual(closed, ["existing", "pending"])
+        XCTAssertFalse(peer.listening("existing"))
+        XCTAssertFalse(peer.listening("pending"))
+        XCTAssertEqual(peer.streamCount, 0)
+        peer.finish()
+        do { try await opening.value; XCTFail("late listener resurrected") } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .aborted)
+        }
+        XCTAssertTrue(try service.saved().isEmpty)
+        XCTAssertFalse(peer.contains("pending"))
+    }
+
+    func testSnapshotValidationAndFailedListeners() throws {
+        XCTAssertEqual(try MacCapChannelSpec.snapshot([
+            ["name": "broken", "kind": "to-mac", "port": 3000, "error": "port busy"],
+        ]), [])
+        for bad: Any in [NSNull(), [:], ["not an object"], [
+            ["name": "web", "kind": "from-mac", "target": "192.0.2.1:3000"],
+        ], [
+            ["name": "same", "kind": "to-mac", "port": 3000],
+            ["name": "same", "kind": "to-mac", "port": 3000],
+        ]] {
+            XCTAssertThrowsError(try MacCapChannelSpec.snapshot(bad))
+        }
+    }
+}

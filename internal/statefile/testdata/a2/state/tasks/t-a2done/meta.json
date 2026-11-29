@@ -1,0 +1,14 @@
+{
+  "id": "t-a2done",
+  "task_id": "t-a2done",
+  "protocol_version": 1,
+  "outcome": "unreported",
+  "profile": "Claude Code",
+  "name": "补测试",
+  "cli": "claude",
+  "engine": "claude",
+  "autonomy": "workspace",
+  "workdir": "/work/repo-a",
+  "status": "done",
+  "created": "2026-11-04T11:00:00Z"
+}

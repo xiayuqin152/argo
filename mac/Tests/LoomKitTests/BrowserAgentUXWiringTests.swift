@@ -1,0 +1,338 @@
+import Foundation
+import XCTest
+
+/// browser_ux call sites in the AppKit target, pinned by their source (the
+/// decisions are tested in BrowserAgentUXTests).
+final class BrowserAgentUXWiringTests: XCTestCase {
+    /// B-01: a browser notice has no reply actions; a click opens its tab.
+    func testBrowserNoticeHasNoReplyAndNavigatesToItsTab() throws {
+        let reply = try LoomSource.read("NotifyReply.swift")
+        let prepare = try LoomSource.slice(reply, from: "static func prepare(", to: "categories[identifier] =")
+        XCTAssertTrue(prepare.contains("notice.replyActions.map"), "actions come from the LoomKit list, empty unless acceptsReply")
+        let nav = try LoomSource.read("AttentionNavigation.swift")
+        XCTAssertTrue(nav.contains("if let tab = target.tab { fields[\"tab\"] = tab }"))
+        XCTAssertTrue(nav.contains("let args = [\"target\": fields]"))
+        let panel = try LoomSource.read("AttentionPanel.swift")
+        XCTAssertTrue(panel.contains("if q.acceptsReply { replyControls(q, label:"))
+    }
+
+    /// B-04: every actionable target is cued; type/scroll/screenshot too, the
+    /// screenshot only after its capture.
+    func testActionsAreCued() throws {
+        let auto = try LoomSource.read("BrowserAutomation.swift")
+        let point = try LoomSource.slice(auto, from: "private func actionPoint(", to: "/// After a script focus")
+        XCTAssertTrue(point.contains("if a.ok {\n                cue(view, r.op, a)\n                return a"))
+        let type = try LoomSource.slice(auto, from: "case \"type\":", to: "case \"press\":")
+        XCTAssertTrue(type.contains("await cueFocused(view)"))
+        let scroll = try LoomSource.slice(auto, from: "case \"scroll\":", to: "case \"wait\":")
+        XCTAssertTrue(scroll.contains("await cueRef(view, f, t, ref: ref, op: r.op)"))
+        XCTAssertTrue(scroll.contains("cueEdge(view, r.op)"))
+        let shot = try LoomSource.slice(auto, from: "case \"screenshot\":", to: "case \"pdf\":")
+        let capture = try XCTUnwrap(shot.range(of: "try await screenshot(view, r)"))
+        let edge = try XCTUnwrap(shot.range(of: "cueEdge(view, r.op)"))
+        XCTAssertLessThan(capture.lowerBound, edge.lowerBound, "the flash must never be in the picture")
+        let cue = try LoomSource.slice(auto, from: "private func cue(", to: "/// A ref that was not made actionable")
+        XCTAssertTrue(cue.contains("BrowserActionCue.outlines(op)"))
+        XCTAssertTrue(cue.contains("tabs.outline(view, rect: rect)"))
+        XCTAssertTrue(cue.contains("tabs.announceAction(view, op: op, target: a.name)"))
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let outline = try LoomSource.slice(tabs, from: "func outline(_ view: LoomBrowserView", to: "/// B-04: tells the panes")
+        XCTAssertTrue(outline.contains("if let shown = cueBoxes[tab], shown.superview === view {"), "a newer cue reuses the shown outline")
+        XCTAssertTrue(outline.contains("self.cueGenerations.isCurrent(tab, generation)"), "only the latest fade removes it")
+        XCTAssertTrue(outline.contains("ctx.duration = BrowserActionCue.duration"))
+        let announce = try LoomSource.slice(tabs, from: "func announceAction(", to: "func commandFocus(")
+        XCTAssertTrue(announce.contains("BrowserActionCue.event(ws: t.ws, tab: view.tabID, op: op, target: target)"))
+    }
+
+    /// B-06: the preference is set through the guarded switch on every tab's
+    /// configuration, and 「检查网页」 prefers the in-app inspector.
+    func testInspectorIsEnabledGuardedAndPreferred() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let config = try LoomSource.slice(tabs, from: "private func configuration() -> WKWebViewConfiguration {", to: "return config")
+        XCTAssertTrue(config.contains("inspector = BrowserInspector.enable(WebKitDeveloperExtras(preferences: config.preferences))"))
+        let inspect = try LoomSource.slice(tabs, from: "case \"browserInspect\":", to: "case \"browser\":")
+        XCTAssertTrue(inspect.contains("if inspector == .inApp"))
+        XCTAssertTrue(inspect.contains("BrowserInspection.showInApp(view)"))
+        XCTAssertTrue(inspect.contains("BrowserInspection.openSafari"), "Safari stays the fallback")
+        let inspection = try LoomSource.read("BrowserInspection.swift")
+        let prefs = try LoomSource.slice(inspection, from: "struct WebKitDeveloperExtras", to: "\n}\n")
+        XCTAssertTrue(prefs.contains("preferences.responds(to: Self.getter) && preferences.responds(to: Self.setter)"))
+        XCTAssertTrue(prefs.contains("guard isAvailable, let imp = preferences.method(for: Self.setter)"))
+        XCTAssertFalse(prefs.contains("setValue("), "never KVC: a missing key raises NSUnknownKeyException")
+        let show = try LoomSource.slice(inspection, from: "static func showInApp(", to: "\n    }\n")
+        XCTAssertTrue(show.contains("view.responds(to: inspectorGetter)"))
+        XCTAssertTrue(show.contains("inspector.responds(to: show)"))
+    }
+}
+
+/// D66 修订 call sites: every host connection follows the one global switch.
+final class BrowserGlobalGrantWiringTests: XCTestCase {
+    func testHostReconcilesWithTheGlobalSwitch() throws {
+        let host = try LoomSource.read("BrowserHost.swift")
+        XCTAssertTrue(host.contains("access.listen(self) { [weak self] in self?.reconcileGrant() }"), "every host follows a change")
+        XCTAssertTrue(host.contains("access.stopListening(self)"))
+        XCTAssertTrue(host.contains("supportsAll = BrowserGrantPlan.supportsAll(hello: object)"))
+        let hello = try LoomSource.slice(host, from: "private func handleHello(", to: "private func handleCatalog(")
+        XCTAssertTrue(hello.contains("reconcileGrant()"), "a reconnect grants again without asking")
+        let catalog = try LoomSource.slice(host, from: "private func handleCatalog(", to: "private func apply(")
+        XCTAssertTrue(catalog.contains("reconcileGrant()"), "a ready that arrives with a later catalog grants too")
+        let request = try LoomSource.slice(host, from: "case \"grantRequest\":", to: "case \"grantRequestCancel\":")
+        let auto = try XCTUnwrap(request.range(of: "if access.allowed, !access.suspended"))
+        let card = try XCTUnwrap(request.range(of: "tabs.showGrantRequest(object)"))
+        XCTAssertLessThan(auto.lowerBound, card.lowerBound, "an allowed Mac never shows the card")
+        XCTAssertTrue(host.contains("tabs.onGrantRevoke = { [weak self] _ in self?.access.setAllowed(false) }"), "停止 Agent revokes every host")
+        XCTAssertTrue(host.contains("tabs.onGrantAllow = { [weak self] ws in self?.allowEverywhere(requested: ws) }"))
+        let reconcile = try LoomSource.slice(host, from: "private func reconcileGrant(", to: "/// A grant for `ws`")
+        XCTAssertTrue(reconcile.contains("held: pendingGrant?.workspace ?? grant?.workspace"), "a grant in flight counts as held")
+        XCTAssertTrue(reconcile.contains("case .revoke: revokeGrant(reason: access.suspension ?? \"user\")"))
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let lifecycle = try LoomSource.slice(tabs, from: "private func installLifecycleObservers()", to: "// MARK: Catalog")
+        XCTAssertFalse(lifecycle.contains("onGrantRevoke?("), "sleep suspends through BrowserAgentAccess, it does not turn the switch off")
+    }
+}
+
+/// BG5-01 call sites: what the user starts in a tab stays the user's.
+final class BrowserDialogOwnerWiringTests: XCTestCase {
+    func testUserInputAndAgentCommandsFeedTheRoute() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let input = try LoomSource.slice(tabs, from: "private func noticeUserInput(", to: "// MARK: WKNavigationDelegate")
+        let early = try XCTUnwrap(input.range(of: "if [.scrollWheel, .mouseMoved, .leftMouseDragged, .magnify].contains(event.type) { return }"))
+        let used = try XCTUnwrap(input.range(of: "actors.userUsed(id, now: DispatchTime.now().uptimeNanoseconds)"))
+        XCTAssertLessThan(early.lowerBound, used.lowerBound, "pointing and scrolling do not claim what follows")
+        let page = try LoomSource.slice(tabs, from: "private func pageCommand(", to: "switch op {")
+        XCTAssertTrue(page.contains("[\"navigate\", \"back\", \"forward\", \"reload\", \"stop\"].contains(op) {\n            actors.userUsed(tab, now: DispatchTime.now().uptimeNanoseconds)"),
+                      "the toolbar's navigation is the user's")
+        let route = try LoomSource.slice(tabs, from: "private func routeToAgent(", to: "/// An Agent command starts")
+        XCTAssertTrue(route.contains("actors: actors, tab: tab.id, now: now"))
+        let download = try LoomSource.slice(tabs, from: "private func attachDownload(", to: "func webViewWebContentProcessDidTerminate(")
+        XCTAssertTrue(download.contains("routeToAgent($0)"), "downloads follow the same owner rule")
+        let auto = try LoomSource.read("BrowserAutomation.swift")
+        let run = try LoomSource.slice(auto, from: "func run(_ command: BrowserCommand, gate: BrowserGate)", to: "let ticket = tabs.history.ticket(tab)")
+        XCTAssertTrue(run.contains("command.caller.user || tab.isEmpty ? nil : tab"))
+        XCTAssertTrue(run.contains("if let agentTab { tabs.agentCommandBegan(agentTab) }"))
+        XCTAssertTrue(run.contains("defer { if let agentTab { tabs.agentCommandEnded(agentTab) } }"))
+    }
+}
+
+/// BG1-15 call sites.
+final class BrowserPageFocusWiringTests: XCTestCase {
+    func testReloadAndCatalogClearThePageFocus() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let reset = try LoomSource.slice(tabs, from: "func pageDidReset() {", to: "// MARK: Page bridge")
+        XCTAssertTrue(reset.contains("pageFocus.pageReset()"))
+        let apply = try LoomSource.slice(tabs, from: "func applyCatalog(_ next: BrowserCatalog", to: "func setHostState(")
+        XCTAssertTrue(apply.contains("pageFocus.keep(in: incoming)"))
+        XCTAssertTrue(tabs.contains("if responder === page || responder.isDescendant(of: page) { return pageFocus.tab }"))
+    }
+}
+
+/// B-11 call sites.
+final class BrowserCrashWiringTests: XCTestCase {
+    func testCrashReloadsVisibleNowAndHiddenWhenShown() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let crash = try LoomSource.slice(tabs, from: "func webViewWebContentProcessDidTerminate(", to: "// MARK: WKUIDelegate")
+        XCTAssertTrue(crash.contains("visible: !view.parked && view.window != nil"))
+        XCTAssertTrue(crash.contains("case .reloadWhenShown:\n            view.crashPending = true"))
+        XCTAssertTrue(crash.contains("pushEvent([\"type\": \"crashed\""))
+        let layout = try LoomSource.slice(tabs, from: "    private func layout() {", to: "    private func cover(")
+        let shown = try XCTUnwrap(layout.range(of: "view.parked = false"))
+        let reload = try XCTUnwrap(layout.range(of: "if view.crashPending { reloadAfterCrash(view, tellAgent: false) }"))
+        XCTAssertLessThan(shown.lowerBound, reload.lowerBound)
+    }
+
+    /// BG51-01: a later navigation ends the pending reload; a tab the Agent
+    /// uses reloads at once; its next command first recovers the page and
+    /// then says it crashed.
+    func testCrashPendingEndsOnNavigationAndTheAgentIsTold() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let commit = try LoomSource.slice(tabs, from: "func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {", to: "view.commits += 1")
+        XCTAssertTrue(commit.contains("view.crashPending = false"))
+        let crash = try LoomSource.slice(tabs, from: "func webViewWebContentProcessDidTerminate(", to: "// MARK: WKUIDelegate")
+        XCTAssertTrue(crash.contains("$0.isAgent || actors.agentRecent($0.id, now: DispatchTime.now().uptimeNanoseconds)"))
+        XCTAssertTrue(crash.contains("agentUsing: agentUsing"))
+        XCTAssertTrue(crash.contains("if tellAgent { crashNotes.note(view.tabID) }"))
+        XCTAssertTrue(crash.contains("reloadAfterCrash(view, tellAgent: agentUsing)"), "BG73-01: only a reload under the Agent's use is told")
+        XCTAssertTrue(tabs.contains("if view.crashPending { reloadAfterCrash(view, tellAgent: false) }"), "the user's own reveal is not")
+        let recovering = try LoomSource.slice(tabs, from: "func recoverCrashed(_ tab: String, gate: BrowserGate) async throws {", to: "/// true once after")
+        XCTAssertTrue(recovering.contains("reloadAfterCrash(view, tellAgent: true)"))
+        let auto = try LoomSource.read("BrowserAutomation.swift")
+        let run = try LoomSource.slice(auto, from: "func run(_ command: BrowserCommand, gate: BrowserGate)", to: "if command.op == \"type\" {")
+        let recover = try XCTUnwrap(run.range(of: "if let agentTab { try await tabs.recoverCrashed(agentTab, gate: gate) }"))
+        let execute = try XCTUnwrap(run.range(of: "var value = try await execute("))
+        XCTAssertLessThan(recover.lowerBound, execute.lowerBound, "the page is back before the command drives it")
+        XCTAssertTrue(run.contains("tabs.takeCrashNote(agentTab)"))
+        let wait = try LoomSource.slice(tabs, from: "func recoverCrashed(_ tab: String, gate: BrowserGate) async throws {", to: "/// true once after")
+        XCTAssertTrue(wait.contains("while view.commits == before || view.isLoading"), "a reload that has not started yet is waited for")
+        XCTAssertTrue(run.contains("dict[\"crashed\"] = true"))
+    }
+}
+
+/// B-02 call sites: the arg reaches askUser, which completes on the target.
+final class BrowserUntilURLWiringTests: XCTestCase {
+    func testUntilURLReachesTheAskLoop() throws {
+        let auto = try LoomSource.read("BrowserAutomation.swift")
+        XCTAssertTrue(auto.contains("tabs.askUser(id, message: r.string(\"message\") ?? \"\", untilURL: r.string(\"untilUrl\"), point: pointer, gate: gate)"))
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let ask = try LoomSource.slice(tabs, from: "func askUser(", to: "// MARK: User demonstration")
+        XCTAssertTrue(ask.contains("var until = BrowserUntilURL(prefix: untilURL, startURL:"))
+        let observe = try XCTUnwrap(ask.range(of: "until?.observe(url:"))
+        let answered = try XCTUnwrap(ask.range(of: "if let answer = assistance.request(tab), let completed = answer.completed"))
+        XCTAssertLessThan(observe.lowerBound, answered.lowerBound, "the target page completes like 「完成」, with the same hand-back")
+    }
+}
+
+/// B-07/B-08/FT42-01 call sites.
+final class BrowserUserDownloadWiringTests: XCTestCase {
+    func testNoPanelUnlessAskedAndRowActions() throws {
+        let dl = try LoomSource.read("BrowserDownloads.swift")
+        let decide = try LoomSource.slice(dl, from: "func download(_ download: WKDownload, decideDestinationUsing", to: "/// An Agent download goes to a private temp directory")
+        let noPanel = try XCTUnwrap(decide.range(of: "if !settings.askLocation, let dir = FileManager.default.urls(for: .downloadsDirectory"))
+        let panel = try XCTUnwrap(decide.range(of: "let panel = NSSavePanel()"))
+        XCTAssertLessThan(noPanel.lowerBound, panel.lowerBound)
+        XCTAssertTrue(decide.contains("self.start(key, current, target: url, replacing: true, completionHandler)"), "a panel download is remembered too, and may replace")
+        let finish = try LoomSource.slice(dl, from: "func downloadDidFinish(", to: "/// The row's 「取消」")
+        XCTAssertTrue(finish.contains("finished.add(entry.id, file)"))
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        XCTAssertTrue(tabs.contains("case \"download\":\n            downloadAction(body)"))
+        // BG75-01: executables need a yes before saving (and no window means no save);
+        // a finished file is quarantined, or removed if it cannot be.
+        let ask = try XCTUnwrap(decide.range(of: "guard BrowserDownloadSafety.needsConfirmation(entry.name) else {"))
+        let save = try XCTUnwrap(decide.range(of: "private func userDestination("))
+        XCTAssertLessThan(ask.lowerBound, save.lowerBound)
+        XCTAssertTrue(decide.contains("// No window to ask in: not saved.\n        guard let window else { completionHandler(nil); return }"), "no window: an executable is not saved")
+        XCTAssertTrue(decide.contains("response == .alertSecondButtonReturn"))
+        // BG109-01: kept through the shared MacFileDownload.keep (marks, then a
+        // free name, which also keeps Report.pdf and report.pdf apart).
+        XCTAssertTrue(finish.contains("let file = try MacFileDownload.keep(partial, as: target.lastPathComponent, in: target.deletingLastPathComponent(), replacing: entry.replacing)"))
+        let tabsOpen = try LoomSource.slice(tabs, from: "case \"reveal\", \"open\":", to: "case \"agent\", \"path\":")
+        XCTAssertTrue(tabsOpen.contains("guard BrowserDownloadSafety.needsConfirmation(file.lastPathComponent) else {"))
+        XCTAssertTrue(tabsOpen.contains("guard let window = page.window else { return }"), "no window: an executable is not opened")
+        XCTAssertFalse(dl.contains("activateFileViewerSelecting"), "a download never selects itself in Finder")
+        let send = try LoomSource.slice(tabs, from: "private func sendDownload(", to: "private func noticeCookieDegradation(")
+        XCTAssertTrue(send.contains("BrowserDownloadSend.refusal(size: size)"))
+        XCTAssertTrue(send.contains("if local { path = file.path } else {"), "a local host reads the file where it is")
+        XCTAssertTrue(send.contains("path = try await upload(file, file.lastPathComponent).path"))
+        let host = try LoomSource.read("BrowserHost.swift")
+        XCTAssertTrue(host.contains("FileTransferRelay.uploadLocal(file, name: name, to: FileTransferEndpoint(port: self.port, token: self.token))"))
+    }
+
+    // BG109-01: the question is about the name on disk; WebKit writes a
+    // hidden partial file that is marked as soon as it exists, removed when
+    // the download ends any other way.
+    func testUserDownloadsAreMarkedFromTheFirstBytes() throws {
+        let dl = try LoomSource.read("BrowserDownloads.swift")
+        let decide = try LoomSource.slice(dl, from: "func download(_ download: WKDownload, decideDestinationUsing", to: "/// An Agent download goes to a private temp directory")
+        let named = try XCTUnwrap(decide.range(of: "entry.name = BrowserAgentDownload.fileName(suggestedFilename)"))
+        let ask = try XCTUnwrap(decide.range(of: "guard BrowserDownloadSafety.needsConfirmation(entry.name) else {"))
+        XCTAssertLessThan(named.lowerBound, ask.lowerBound)
+        let start = try LoomSource.slice(dl, from: "private func start(", to: "/// An Agent download goes to a private temp directory")
+        XCTAssertTrue(start.contains("let partial = MacFileDownload.partialFile(in: target.deletingLastPathComponent())"))
+        XCTAssertTrue(start.contains("completionHandler(partial)"), "WebKit never writes the visible name")
+        let poll = try LoomSource.slice(dl, from: "private func poll() {", to: "private func emit(")
+        XCTAssertTrue(poll.contains("FileManager.default.fileExists(atPath: partial.path) {\n                do {\n                    try MacQuarantine.mark(partial)\n                    entry.marked = true"))
+        XCTAssertTrue(poll.contains("entry.download.cancel { _ in }\n                    continue"), "an unmarkable partial file stops the download")
+        let fail = try LoomSource.slice(dl, from: "didFailWithError error: Error", to: "func cancelPrompts()")
+        XCTAssertTrue(fail.contains("if let partial = entry?.file { try? FileManager.default.removeItem(at: partial) }"))
+        XCTAssertTrue(fail.contains("if let entry, let failure = entry.failure {"), "the mark failure is what the row says")
+        XCTAssertTrue(try LoomSource.slice(dl, from: "func close() {", to: "private func startTimer()").contains("if entry.agent == nil, let partial = entry.file { try? FileManager.default.removeItem(at: partial) }"))
+    }
+}
+
+/// FT46-02 call sites: only the user's own close is recorded, after the server committed it.
+final class BrowserClosedTabsWiringTests: XCTestCase {
+    func testOnlyCommittedUserClosesAreRecordedAndReopen() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let close = try LoomSource.slice(tabs, from: "private func userClose(", to: "/// Server ack for a user/web close.")
+        XCTAssertTrue(close.contains("reason == \"user_close\")"), "window.close() and Agent tabs are not the user's")
+        let ack = try LoomSource.slice(tabs, from: "func closedAck(tab: String, ok: Bool", to: "} else {")
+        XCTAssertTrue(ack.contains("if ok, let info, info.user {\n            closedTabs.add("))
+        let reopen = try LoomSource.slice(tabs, from: "case \"reopenClosed\":", to: "case \"closedTabs\":")
+        XCTAssertTrue(reopen.contains("closedTabs.take(ws: ws, key: body[\"key\"] as? String)"))
+        XCTAssertTrue(reopen.contains("openProvisional(url: url, opener: nil, ws: ws, user: true)"))
+    }
+}
+
+/// B-12 call sites: the accessory button, the page round trip and the staging.
+final class BrowserRemoteChooserWiringTests: XCTestCase {
+    func testDevMachinePickGoesThroughThePageAndStaging() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let panel = try LoomSource.slice(tabs, from: "runOpenPanelWith parameters:", to: "/// B-12: ask the page to pick dev-machine files")
+        XCTAssertTrue(panel.contains("if !parameters.allowsDirectories, onTransferEndpoint?() != nil"), "only for files, only with a host link")
+        XCTAssertTrue(panel.contains("guard remote.chosen else { return nil }"), "a plain cancel stays a cancel")
+        let ask = try LoomSource.slice(tabs, from: "private func remoteChooser(", to: "private func finishRemoteChooser(")
+        XCTAssertTrue(ask.contains("trackPrompt { [weak self] in self?.finishRemoteChooser(id, nil) }"), "teardown resumes the chooser")
+        let answer = try LoomSource.slice(tabs, from: "private func remoteChooserAnswer(", to: "final class LoomBrowserView")
+        XCTAssertTrue(answer.contains("BrowserRemotePick.files(body[\"files\"])"))
+        XCTAssertTrue(answer.contains("self.stageUpload(tab: waiting.tab, files: files, ws: waiting.ws, endpoint: endpoint)"))
+        let reset = try LoomSource.slice(tabs, from: "func pageDidReset() {", to: "// MARK: Page bridge")
+        XCTAssertTrue(reset.contains("for id in Array(remoteChoosers.keys) { finishRemoteChooser(id, nil) }"), "a page reload cancels the waiting chooser")
+        // BG62-01: a timeout and the tab's own navigation end the wait too.
+        XCTAssertTrue(ask.contains("Task.sleep(nanoseconds: UInt64(Self.remoteChooserTimeout * 1_000_000_000))"))
+        XCTAssertTrue(ask.contains("if !Task.isCancelled { self?.finishRemoteChooser(id, nil) }"))
+        XCTAssertTrue(ask.contains("defer { timeout.cancel() }"))
+        let commit = try LoomSource.slice(tabs, from: "func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {", to: "view.commits += 1")
+        XCTAssertTrue(commit.contains("for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }"))
+    }
+}
+
+/// FT119-01 call sites: the user's 「记录报错」 records one tab until it closes,
+/// a new document restarts the count, and the page hears about changes.
+final class BrowserProblemsWiringTests: XCTestCase {
+    func testUserRecordingCountsAndList() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let sync = try LoomSource.slice(tabs, from: "private func syncObservation(", to: "private func setObserving(")
+        XCTAssertTrue(sync.contains("setObserving(view, !closed && (granted || userObserved.contains(view.tabID)))"), "a grant ending keeps the user's own recording")
+        let action = try LoomSource.slice(tabs, from: "private func problemsAction(", to: "func observeBuffer(_ tab: String)")
+        XCTAssertTrue(action.contains("userObserved.insert(tab)\n            if let view = views[tab] { syncObservation(view) }"))
+        XCTAssertTrue(action.contains("BrowserProblems.list(tab: tab, ws: t.ws"))
+        XCTAssertTrue(tabs.contains("case \"problems\":\n            problemsAction(body, tab: tab)"))
+        let drop = try LoomSource.slice(tabs, from: "private func drop(_ view: LoomBrowserView) {", to: "view.observers = []")
+        XCTAssertTrue(drop.contains("userObserved.remove(view.tabID)"), "closing the tab stops it")
+        let commit = try LoomSource.slice(tabs, from: "func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {", to: "func webView(_ webView: WKWebView, didFinish")
+        XCTAssertTrue(commit.contains("observeBuffers[view.tabID]?.pageStarted()\n        pushProblems(view.tabID)"))
+        let observed = try LoomSource.slice(tabs, from: "func observed(_ message: WKScriptMessage) {", to: "private func pushProblems(")
+        XCTAssertTrue(observed.contains("observeBuffers[view.tabID]?.ingest(message.body, source: source, bodies: observeBodies)\n        scheduleProblems(view.tabID)"))
+    }
+}
+
+/// FT127-01 call sites: every place that stores a demo step tells the page.
+final class BrowserDemoProgressWiringTests: XCTestCase {
+    func testEveryStoredStepReachesThePage() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        for site in ["try demo.append(step, token: token)\n            pushDemoProgress(demo)",
+                     "try demo.navigation(state.url); pushDemoProgress(demo)",
+                     "try demo.navigation(url.absoluteString, observe: false, force: true); pushDemoProgress(demo)",
+                     "token: \"native\"); pushDemoProgress(demo)"] {
+            XCTAssertTrue(tabs.contains(site), site)
+        }
+        XCTAssertEqual(tabs.components(separatedBy: "demo.append(").count - 1, 2, "a new append site must push too")
+        XCTAssertEqual(tabs.components(separatedBy: "demo.navigation(").count - 1, 2)
+        XCTAssertTrue(tabs.contains("pushEvent(demo.progress)"))
+    }
+}
+
+/// FT119-02 call sites: the rule follows the connected host and every batch uses it.
+final class BrowserObserveBodyWiringTests: XCTestCase {
+    func testTheHostDecidesWhoseBodiesStay() throws {
+        let session = try LoomSource.read("HostSession.swift")
+        XCTAssertEqual(session.components(separatedBy: "observeBodies = BrowserObserveBodyRule(projectHosts: [host.address])").count - 1, 2, "on attach and on host update")
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        XCTAssertTrue(tabs.contains("observeBuffers[view.tabID]?.ingest(message.body, source: source, bodies: observeBodies)"))
+    }
+}
+
+/// Session browser tabs: a page opened inside a top-level tab (group) travels
+/// with that group in the adopt request, so the server files it there.
+final class BrowserAdoptGroupWiringTests: XCTestCase {
+    func testOpenInsideATopLevelTabAdoptsIntoThatGroup() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let request = try LoomSource.slice(tabs, from: "struct BrowserAdoptRequest {", to: "struct BrowserUIRequest {")
+        XCTAssertTrue(request.contains("var group: String?"), "the group is a request field, not a dictionary key")
+        let open = try LoomSource.slice(tabs, from: "case \"open\":", to: "case \"close\":")
+        XCTAssertTrue(open.contains("if let group = body[\"group\"] as? String, !group.isEmpty { request.group = group }"))
+        let host = try LoomSource.read("BrowserHost.swift")
+        let send = try LoomSource.slice(host, from: "private func sendAdopt(", to: "private func sendUI(")
+        XCTAssertTrue(send.contains("if let group = request.group { message[\"group\"] = group }"),
+                      "the group must reach the server's adopt frame")
+    }
+}

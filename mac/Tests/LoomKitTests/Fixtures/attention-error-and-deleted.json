@@ -1,0 +1,37 @@
+{
+  "comment": "R4-2: /api/attention with one run in error state, before and after another run's terminal is deleted. internal/server TestAttentionErrorRunDoesNotMakeADeletedRunLookUnreadable checks the live JSON has these fields, counts and states (run ids mapped to the role names here); AgentNotificationsTests decodes both snapshots and requires the deleted run's notice to be withdrawn by `after` itself.",
+  "before": {
+    "waiting": [
+      { "questionID": "q-deleted", "unread": true, "run": "run-deleted", "terminal": "term-deleted", "ws": "ws-1", "workspace": "支付",
+        "title": "修复登录", "agent": "", "name": "主 Agent", "kind": "permission", "question": "读 README.md", "options": [],
+        "at": "2026-11-05T09:59:20.633138606Z",
+        "terminalOnly": "这是权限请求，不接受远程回答：请在终端里批准或拒绝" }
+    ],
+    "errors": 1,
+    "agents": [
+      { "run": "run-error", "terminal": "term-error", "ws": "ws-1", "workspace": "支付", "title": "额度用尽", "label": "Fake CC",
+        "profile": "Fake CC", "state": "error", "interrupted": false, "stateText": "上游出错", "unread": true,
+        "stateStartedAt": "2026-11-05T09:59:20.631436243Z", "errorAt": "2026-11-05T09:59:20.631436243Z",
+        "error": "上游出错 rate_limit", "backgroundCommands": 0, "created": "2026-11-05T09:58:01.120000000Z" },
+      { "run": "run-deleted", "terminal": "term-deleted", "ws": "ws-1", "workspace": "支付", "title": "修复登录", "label": "Fake CC",
+        "profile": "Fake CC", "state": "waiting", "interrupted": false, "stateText": "等你回答", "unread": true,
+        "stateStartedAt": "2026-11-05T09:59:20.633138606Z", "backgroundCommands": 0, "created": "2026-11-05T09:58:02.240000000Z" }
+    ],
+    "unreadable": [],
+    "races": [],
+    "working": 0
+  },
+  "after": {
+    "waiting": [],
+    "errors": 1,
+    "agents": [
+      { "run": "run-error", "terminal": "term-error", "ws": "ws-1", "workspace": "支付", "title": "额度用尽", "label": "Fake CC",
+        "profile": "Fake CC", "state": "error", "interrupted": false, "stateText": "上游出错", "unread": true,
+        "stateStartedAt": "2026-11-05T09:59:20.631436243Z", "errorAt": "2026-11-05T09:59:20.631436243Z",
+        "error": "上游出错 rate_limit", "backgroundCommands": 0, "created": "2026-11-05T09:58:01.120000000Z" }
+    ],
+    "unreadable": [],
+    "races": [],
+    "working": 0
+  }
+}

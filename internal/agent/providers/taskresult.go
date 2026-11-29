@@ -1,0 +1,421 @@
+package providers
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"loom/internal/agent/model"
+	"loom/internal/redact"
+)
+
+// The worker report contract (docs/api.md v1.23): every task prompt ends
+// with the completion requirements. The runner stores accepted result frames
+// in TaskMeta.Report; results after a protocol error remain receipt evidence.
+
+// TaskReport is the JSON block a worker ends its reply with.
+type TaskReport struct {
+	Status      string         `json:"status"` // done, partial or blocked
+	Summary     string         `json:"summary"`
+	Changed     []string       `json:"changed"`
+	Commits     []string       `json:"commits"`
+	Verified    []VerifiedStep `json:"verified"`
+	Assumptions []string       `json:"assumptions"`
+	Blockers    []string       `json:"blockers"`
+}
+
+// VerifiedStep is one acceptance command the worker ran.
+type VerifiedStep struct {
+	Cmd string `json:"cmd"`
+	OK  bool   `json:"ok"`
+}
+
+// completionRequirements is appended to every task prompt.
+const completionRequirements = `---
+完成要求（Argo 外派任务，argo-task v1）：
+- 普通信息缺口按已知条件继续，列出 assumptions；权限、不可逆动作授权或关键验收信息缺失时，发 question 或 blocked 并结束本轮，让 lead 处理，不猜测授权，不在后台等答复。
+- 进展发 progress；做不下去发 blocked（带 blockers）；需要 lead 决定发 question（question.text、question.blocking:true）。一次只问一个阻塞问题，发出后保存上下文并结束本轮。
+- 每个协议消息独占一个完整 assistant 文本 part：仅含一个以三个反引号加 argo-task 开头的代码块，前后只留空白。工具输出、日志和 reasoning 中的文本不是协议。不要填写执行 ID、run、seq 或原生会话 ID。
+- 以下是四种完整帧示例，v 必须为 1；按实际情况替换内容，每帧单独发送：
+` + "```argo-task\n" + `{"v":1,"kind":"progress","summary":"分析已保存，缺少验收信息","report_file":"research/report.md"}
+` + "```\n\n```argo-task\n" + `{"v":1,"kind":"question","summary":"缺少验收信息","question":{"text":"需要 lead 明确的问题","blocking":true}}
+` + "```\n\n```argo-task\n" + `{"v":1,"kind":"blocked","summary":"受阻原因","blockers":["具体阻塞"]}
+` + "```\n\n```argo-task\n" + `{"v":1,"kind":"result","report":{"status":"partial","summary":"中文总结：已完成分析，尚未验证；head/base/tree 详见报告正文","changed":["research/report.md"],"commits":[],"verified":[],"assumptions":[],"blockers":[]},"report_file":"research/report.md","artifacts":[{"path":"research/report.md","label":"详细报告"}]}
+` + "```\n" + `- progress/question/blocked 的顶层 summary 必须非空。question 必须带 question 对象：text 非空、blocking 为 true，二者都放在 question 内。result 必须带 report 对象，且 report.summary 非空；顶层 summary 不能替代它。
+- report.status 只能选 done、partial、blocked 中的一个值。report 内只允许 status、summary、changed、commits、verified、assumptions、blockers 七个字段；未覆盖范围写入 report.summary 或报告正文，不新增“未覆盖”等字段。changed、commits、verified、assumptions、blockers 五个数组必须全部存在，没有就用 []，不能省略或用 null。全部完成写 done；有未完成事项或未解决的正向验证失败写 partial，真实受阻写 blocked。没有验证结果不能声明完成。验证是 worker 自报，仍需 lead 独立核验；不要伪造运行记录。
+- result.report.changed 是路径字符串数组，例如 "changed":["research/report.md"]，没有改动时用 []。changed 每项和 artifacts 每项的 path 只填写纯相对文件路径；不要附加行号、说明、SHA 或命令（如 文件:30：说明SHA）。head/base/tree 等核验元信息只写入 report.summary 或 Markdown 报告正文，不新增 JSON 字段。产物标签放 label；路径引用不授予额外访问权限。
+- 长报告（超过几段，或要边做边记的）写进一个文件；report_file 只允许放在 progress 或 result 顶层，question/blocked 禁用。需要带报告提问或报告受阻时，先单独发 progress，用 report_file 指向已保存的相对工作目录路径，再单独发不含 report_file 的 question 或 blocked 并结束本轮；帧里只放摘要，进程中途退出时 lead 仍能看到文件。
+- verified 每项含 cmd（本轮实际执行的验证命令或核查步骤）和 ok（布尔值）。命令原样照抄本轮实际执行的那条完整 root 工具命令（可以省略前面的 cd 目录 &&），包括同一命令中的 wrapper 及全部前置、后续子句；不要只写多语句前缀、内部子行或子命令。例如实际执行「gofmt -w x.go && go test ./pkg」时，cmd 就写这条完整命令，不能只写「go test ./pkg」。root 整体成功或 exit 0 不等于每个子命令都有独立成功或 exit 0 记录；原记录未载子命令独立 exit 时，报告写未记录，不得描述成该子命令独立 raw 0。需要独立核验时，另实际执行一条完整、可核对的检查。Argo 会在本轮过程里逐条核对它是否执行过、是否成功，并标出对不上的条目；不是命令的核查步骤照实写，会显示为过程里没有这条命令。
+- verified.ok 描述是否达到该检查的期望，不只表示原始进程是否 exit 0。预期失败的负例：原始非零 exit 和日志保留在 summary/report，原始负例命令不要作为最终 verified 的 ok:false；另实际执行能同时核对 expected exit 与目标 assertion 的命令，按核对结果把该核对命令写为 ok:true 或 ok:false，不得把原负例命令改报成成功。未解决的正向验证失败仍必须写 partial，真实受阻写 blocked；绝不能为了 done 隐藏失败、篡改日志或省略必要检查。
+- 产物仅引用路径，不把大日志放进 prompt；不自动下载/打开引用，不扩大目录权限。frame 最多 8 KiB。普通解释可单独发送，不要把协议块夹在解释文字中。`
+
+// autonomyNotes tell the worker what its autonomy level allows.
+var autonomyNotes = map[string]string{
+	AutonomyFull:      "自主级别 full：原生 CLI 具有改文件/运行命令能力；实际动作仅限任务明确授权。commit、push、发布或配置变更不会因 full 自动获授权；获准提交时仅 git add 具体文件。",
+	AutonomyWorkspace: "自主级别 workspace：可以改工作目录里的文件，可以用子 Agent；不要依赖 shell 命令（Claude 系只放行建目录、touch 这类文件命令，其余需要审批的命令被拒绝；Codex 系的命令在 workspace-write 沙箱里执行，只能写工作目录、没有网络）。用 Argo 派出或续跑的任务只能是 workspace 或 readonly。",
+	AutonomyShell:     "自主级别 workspace-shell：可以改文件、执行任意 shell 命令（构建、测试）；没有子 Agent 工具（Claude 的 Agent/Task、Codex 的 multi_agent 已关闭），其它需要审批的工具会被拒绝。用 Argo 派出或续跑的任务只能是 workspace-shell 或 readonly，argo agent fork、argo browser、argo mac/phone 等会被拒绝；不要用 shell 绕开这些限制。commit、push、发布不会因此自动获授权。",
+	AutonomyReadonly:  "自主级别 readonly：只读。不要修改、创建或删除任何文件，不要提交；没有子 Agent，需要审批的调用会被直接拒绝。",
+}
+
+// TaskInput is the full text a worker receives: its role, the task and the
+// completion requirements. A continuation (send) carries only the new
+// instructions and the requirements; the session already has the rest.
+func TaskInput(role Role, t TaskMeta, prompt string) string {
+	var b strings.Builder
+	if !t.Resume && (role.Name != "" || t.Autonomy != "") {
+		if role.Name != "" {
+			b.WriteString("你的角色：" + role.Name)
+			if role.Desc != "" {
+				b.WriteString("（" + role.Desc + "）")
+			}
+			b.WriteString("。")
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString(autonomyNotes[t.Autonomy])
+	b.WriteString("\n任务族：" + t.TaskID + "；执行：" + t.ID + "。\n")
+	if t.InReplyTo != "" {
+		b.WriteString("这是对问题 " + t.InReplyTo + " 的答复。\n")
+	}
+	if t.Resume {
+		b.WriteString("追加指令（接着刚才的任务继续做）：\n")
+	}
+	b.WriteString(strings.TrimRight(prompt, "\n"))
+	b.WriteString("\n\n")
+	b.WriteString(completionRequirements)
+	b.WriteString("\n")
+	return b.String()
+}
+
+// gatewayPattern matches failures of the CLI's endpoint rather than of the
+// task: auth, an unavailable upstream, an unresolvable or refused host. A
+// status code counts only where the CLI writes one (Claude's 「API Error:
+// 503」, Codex's 「unexpected status 401」, 「HTTP/1.1 502」), so a line
+// number or a test name in the task's text is not taken for it (BG154-01).
+var gatewayPattern = regexp.MustCompile(`(?i)(?:api error|\bstatus(?: code)?|\bhttp(?:/[\d.]+)?)[\s:=]*(?:401|403|502|503|529)\b|ENOTFOUND|ECONNREFUSED|EAI_AGAIN|getaddrinfo|\bunauthori[sz]ed\b|service unavailable|bad gateway|invalid api key|authentication_error|overloaded_error`)
+
+// IsGatewayError reports whether an error text looks like a gateway problem
+// or the shared classifier says the model service may recover on its own.
+func IsGatewayError(text string) bool {
+	return gatewayPattern.MatchString(text) || retryableAPIError(text)
+}
+
+// streamResult is what a headless run's event stream says about its end.
+type streamResult struct {
+	Session   string   // native session or thread id
+	Result    string   // Claude's final result text
+	IsError   bool     // Claude's result event reported an error
+	Found     bool     // a result event was seen
+	Errors    []string // error messages in the stream
+	Raw       string   // lines that were not JSON, e.g. a wrapper's own output
+	Assistant []string // complete assistant text parts, in this execution only
+	Tools     streamTools
+	source    taskStreamSource
+	// EmptySearches counts WebSearch results, subagents' too, that ran no search.
+	EmptySearches int
+}
+
+// readStream scans a task's events.jsonl (Claude stream-json or codex exec
+// --json). Command evidence uses the same session boundary as live receipts;
+// raw diagnostics and native failures remain available across that boundary.
+func readStream(path, engine, session string) (streamResult, error) {
+	var r streamResult
+	f, err := os.Open(path)
+	if err != nil {
+		return r, err
+	}
+	defer f.Close()
+	var raw bytes.Buffer
+	reader := bufio.NewReaderSize(f, 64<<10)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(bytes.TrimSpace(line)) > 0 {
+			var o object
+			if json.Unmarshal(line, &o) != nil {
+				if raw.Len() < 1<<20 {
+					raw.Write(line)
+				}
+			} else {
+				r.apply(o, engine)
+				if r.source.accepts(session, r.Session) {
+					if r.Session != "" {
+						session = r.Session
+					}
+					r.Tools.apply(o, engine)
+					if ran, known := webSearchRan(o); engine == "claude" && known && !ran {
+						r.EmptySearches++
+					}
+				}
+				for _, part := range taskAssistantTexts(o, engine) {
+					r.Assistant = append(r.Assistant, part.Text)
+				}
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return r, err
+		}
+	}
+	r.Raw = raw.String()
+	return r, nil
+}
+
+func (r *streamResult) apply(o object, engine string) {
+	if str(o["parent_tool_use_id"]) != "" {
+		return
+	}
+	switch engine {
+	case "claude":
+		if sid := str(o["session_id"]); sid != "" {
+			r.Session = sid
+		}
+		if str(o["type"]) == "result" {
+			r.Found = true
+			r.Result = str(o["result"])
+			r.IsError, _ = o["is_error"].(bool)
+			if r.IsError {
+				r.Errors = append(r.Errors, firstNonEmpty(r.Result, str(o["subtype"])))
+			}
+		}
+	case "codex":
+		switch str(o["type"]) {
+		case "thread.started":
+			r.Session = str(o["thread_id"])
+		case "turn.completed":
+			r.Found, r.IsError = true, false
+		case "turn.failed":
+			r.Found, r.IsError = true, true
+			r.Errors = append(r.Errors, str(nested(o["error"], "message")))
+		case "error":
+			r.IsError = true
+			r.Errors = append(r.Errors, str(o["message"]))
+		case "item.completed":
+			if item := obj(o["item"]); str(item["type"]) == "error" {
+				r.Errors = append(r.Errors, str(item["message"]))
+			}
+		}
+	}
+}
+
+// tail is the last n bytes of a file, from a line start.
+func tail(path string, n int64) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return ""
+	}
+	start := max(info.Size()-n, 0)
+	b := make([]byte, info.Size()-start)
+	if _, err := f.ReadAt(b, start); err != nil && err != io.EOF {
+		return ""
+	}
+	if start > 0 {
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
+			b = b[i+1:]
+		}
+	}
+	return string(b)
+}
+
+func taskReportParseDiagnostic(reason string, parts []string) string {
+	// Unknown keys are worker text, even when they resemble a schema path.
+	if strings.HasPrefix(reason, "argo-task JSON: json: unknown field ") {
+		return "argo-task JSON: json: unknown field ***"
+	}
+	for _, part := range parts {
+		_, err := parseTaskFrame(part)
+		if err == nil || err.Error() != reason {
+			continue
+		}
+		var diagnostic *taskFrameDecodeError
+		if errors.As(err, &diagnostic) {
+			return diagnostic.Error()
+		}
+		break
+	}
+	return model.Clip(model.OneLine(redact.Text(reason)), 400)
+}
+
+func taskFrameDiagnosticField(path string) string {
+	typ := reflect.TypeFor[TaskFrame]()
+	var names []string
+	for _, part := range strings.Split(path, ".") {
+		for typ.Kind() == reflect.Pointer {
+			typ = typ.Elem()
+		}
+		switch typ.Kind() {
+		case reflect.Struct:
+			found := false
+			for i := 0; i < typ.NumField(); i++ {
+				field := typ.Field(i)
+				name := strings.Split(field.Tag.Get("json"), ",")[0]
+				if name != "" && name != "-" && strings.EqualFold(name, part) {
+					names = append(names, name)
+					typ, found = field.Type, true
+					break
+				}
+			}
+			if !found {
+				return ""
+			}
+		case reflect.Slice:
+			index, err := strconv.ParseUint(part, 10, 64)
+			if err != nil {
+				return ""
+			}
+			names = append(names, strconv.FormatUint(index, 10))
+			typ = typ.Elem()
+		default:
+			return ""
+		}
+	}
+	return strings.Join(names, ".")
+}
+
+// finishTask records how the CLI ended (under the task lock, after the
+// process exited): the state, the answer, the native session, the report
+// and whether a failure is the gateway's.
+func finishTask(t *TaskMeta, waitErr error) {
+	t.setError("", "", "")
+	t.Gateway = false
+	t.RetryAt = nil
+	if t.StopRequested {
+		t.Status = TaskCancelled
+		return
+	}
+	events, _ := TaskFile(t.ID, "events.jsonl")
+	output, _ := TaskFile(t.ID, "output.md")
+	stderrLog, _ := TaskFile(t.ID, "stderr.log")
+	stream, streamErr := readStream(events, t.Engine, t.SessionID)
+	if stream.source.invalid {
+		if t.Coordination == nil {
+			t.Coordination = &TaskCoordination{Messages: []TaskMessage{}}
+		}
+		if t.Coordination.Error == "" {
+			t.Coordination.Error = "native session identity changed during execution"
+		}
+	} else if stream.Session != "" {
+		t.SessionID = stream.Session
+	}
+	if len(stream.Assistant) > 0 || t.Engine == "claude" {
+		// Preserve all complete assistant text parts, including review findings
+		// preceding the final result frame. Native process result text is only
+		// used when no assistant text was emitted; it never publishes protocol.
+		answer := strings.Join(stream.Assistant, "\n\n")
+		if len(stream.Assistant) == 0 {
+			answer = stream.Result
+			if !stream.Found {
+				answer = stream.Raw
+			}
+		}
+		if err := os.WriteFile(output, []byte(answer), 0600); err != nil {
+			stream.Errors = append(stream.Errors, "保存回复失败："+err.Error())
+			stream.IsError = true
+		}
+	}
+	t.ReportError = ""
+	if t.Coordination != nil {
+		t.Coordination.NativeComplete = stream.Found && !stream.IsError
+	}
+	report := t.Report
+	if report == nil {
+		t.ReportError = "没有 argo-task result 汇报"
+		if evidence := UnacceptedTaskResult(*t); evidence != nil {
+			t.ReportError = "result 仅作原轮证据；协议错误，未采纳为完成汇报"
+			report = evidence.Report
+		} else if c := t.Coordination; c != nil && c.Error != "" {
+			t.ReportError = "argo-task 协议错误，汇报未采纳：" + taskReportParseDiagnostic(c.Error, stream.Assistant)
+		}
+	}
+	// Crosscheck evidence against this execution's commands without promoting
+	// it to Report. The outcome and dependent-task gates remain unchanged.
+	t.Crosscheck = crosscheckVerified(report, stream.Tools, t.Workdir)
+	t.EmptySearches = stream.EmptySearches
+	if t.ProtocolVersion != TaskProtocolVersion {
+		t.ReportError = "不支持的历史任务协议；原始文件已保留"
+	}
+	if stream.Found == false {
+		t.ReportError = "native stream ended without a terminal result"
+	}
+	t.Status = TaskDone
+	if waitErr == nil && !stream.IsError && streamErr == nil {
+		return
+	}
+	t.Status = TaskFailed
+	var reasons []string
+	for _, e := range stream.Errors {
+		if e = model.OneLine(e); e != "" {
+			reasons = append(reasons, model.Clip(e, 400))
+		}
+	}
+	// stderr.log 每次 attempt 都截断重写；append-only runner.log 还留有
+	// 历史 retry，不能用于给当前 attempt 的失败分类。
+	stderr := strings.TrimSpace(tail(stderrLog, 4096))
+	if len(reasons) == 0 && stderr != "" {
+		lines := strings.Split(stderr, "\n")
+		reasons = append(reasons, model.Clip(model.OneLine(lines[len(lines)-1]), 400))
+	}
+	if waitErr != nil {
+		reasons = append(reasons, waitErr.Error())
+	}
+	if streamErr != nil && !errors.Is(streamErr, os.ErrNotExist) {
+		reasons = append(reasons, "读取事件流失败："+streamErr.Error())
+	}
+	summary, code := taskFailure(waitErr, streamErr)
+	t.setError(strings.Join(reasons, "；"), summary, code)
+	// Only the CLI's and the endpoint's words: the reply is the task's own
+	// text and may quote any status or name (BG154-01).
+	gateway := strings.Join(stream.Errors, "\n") + "\n" + stderr
+	if waitErr != nil {
+		gateway += "\n" + waitErr.Error()
+	}
+	if !stream.Found {
+		gateway += "\n" + model.Clip(stream.Raw, 4000)
+	}
+	t.Gateway = IsGatewayError(gateway)
+}
+
+// setError records why the task did not succeed, in both forms (see
+// TaskMeta.ErrorSummary). Every write of Error goes through here so a
+// summary never outlives the text it describes.
+func (t *TaskMeta) setError(text, summary, code string) {
+	t.Error, t.ErrorSummary, t.ErrorCode = text, summary, code
+}
+
+// taskFailure is the one line people read for a failed execution; the CLI's
+// own error lines, stderr tail and exit status stay in Error.
+func taskFailure(waitErr, streamErr error) (string, string) {
+	var exit *exec.ExitError
+	if errors.As(waitErr, &exit) {
+		if st, ok := exit.Sys().(syscall.WaitStatus); ok && st.Signaled() {
+			if st.Signal() == syscall.SIGKILL {
+				return "任务被系统结束（signal: killed，可能是内存不足）", "task_killed"
+			}
+			return "任务被信号结束（" + st.Signal().String() + "）", "task_signal"
+		}
+		return fmt.Sprintf("任务异常结束（退出码 %d）", exit.ExitCode()), "task_exit"
+	}
+	if waitErr != nil {
+		return "任务没能正常结束", "task_failed"
+	}
+	if streamErr != nil && !errors.Is(streamErr, os.ErrNotExist) {
+		return "读取任务事件流失败", "task_stream"
+	}
+	return "CLI 报告这次执行失败", "task_failed"
+}

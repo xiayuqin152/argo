@@ -1,0 +1,83 @@
+/* Same-task race (docs/api.md v1.36): team-card group header, comparison dialog,
+   pick confirmation, start dialog. Colors are the app.css tokens (contrast.test.mjs). */
+
+/* ---- team card: members of one race under one header ---- */
+.team-group { margin: 4px 0; border-left: 2px solid var(--border); padding-left: 6px; }
+.race-group-head { display: flex; align-items: center; gap: 8px; min-height: 26px; font-size: var(--fs-md); }
+.race-group-head .race-title { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
+.race-group-head .race-title svg { width: 13px; height: 13px; }
+.race-group-head .sub { color: var(--muted-foreground); flex: 1; min-width: 0; }
+
+/* ---- comparison dialog ---- */
+.dialog.race-dialog { width: min(1040px, 96vw); }
+.race-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: var(--fs-md); color: var(--muted-foreground); margin: 2px 0 6px; }
+.race-meta span { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.race-scroll { overflow-x: auto; }
+.race-table { width: 100%; border-collapse: collapse; font-size: var(--fs-md); }
+.race-table th { text-align: left; font-weight: 500; color: var(--muted-foreground); padding: 2px 6px 4px; white-space: nowrap; }
+.race-table td { padding: 4px 6px; border-top: 1px solid var(--border); vertical-align: middle; white-space: nowrap; }
+.race-table td.num { text-align: right; font: var(--fs-md) var(--font-mono); }
+.race-table td.dim { color: var(--muted-foreground); }
+.race-table td.nm { max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
+.race-table td.nm .rc { color: var(--muted-foreground); margin-left: 6px; font-size: var(--fs-sm); }
+.race-table td.sum { max-width: 200px; min-width: 90px; overflow: hidden; text-overflow: ellipsis; }
+.race-table td.sum .bad { color: var(--status-bad); }
+.race-table .acts { display: flex; gap: 4px; }
+.race-table tr { position: relative; }
+.race-table tr.winner td { background: var(--secondary); }
+.race-star { color: var(--status-ok); margin-right: 4px; }
+.race-status { min-height: 18px; margin: 8px 0 2px; font-size: var(--fs-md); color: var(--muted-foreground); }
+
+/* ---- pick confirmation ---- */
+.race-pick-dialog { width: min(520px, 94vw); }
+.race-plan { margin: 4px 0; padding-left: 18px; font-size: var(--fs-md); line-height: 1.6; }
+.race-plan code { font: var(--fs-md) var(--font-mono); word-break: break-all; }
+.race-plan .bad { color: var(--status-bad); }
+.race-merge label { display: flex; align-items: center; gap: 8px; }
+.race-merge-note { font-size: var(--fs-md); margin: 2px 0 4px 24px; }
+.race-pick-note { font-size: var(--fs-md); margin: 2px 0; color: var(--muted-foreground); }
+.dialog.race-ignored-dialog { width: min(520px, 94vw); }
+
+/* ---- start dialog ---- */
+.dialog.race-start-dialog { width: min(600px, 94vw); }
+.race-start .race-prompt { height: auto; min-height: 84px; padding: 8px 10px; line-height: 1.5; resize: vertical; font-family: inherit; }
+.race-start select.text { padding: 0 6px; }
+.race-clis { display: flex; flex-direction: column; gap: 2px; max-height: 172px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-md); padding: 4px 6px; }
+.race-cli { display: flex; align-items: center; gap: 8px; min-height: 26px; font-size: var(--fs-md); cursor: pointer; }
+.race-cli .cmd { color: var(--muted-foreground); font: var(--fs-sm) var(--font-mono); }
+.race-cols { display: grid; grid-template-columns: minmax(0, 1fr) 150px; gap: 12px; }
+/* A long recent check command must not widen its column past the dialog. */
+.race-start .recent-chips .btn.sm { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; line-height: 18px; }
+.race-cols .form-row { margin: 4px 0; }
+.race-cols .autonomy-last { display: block; margin-top: 4px; font-size: var(--fs-sm); }
+.race-recent { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+
+/* ---- review board (UT-07): the comparison table, one row per task family ---- */
+.dialog.board-dialog { width: min(1120px, 96vw); }
+.board-table td:first-child, .board-table th:first-child { width: 20px; padding-right: 0; }
+.board-table td.sum { max-width: 260px; }
+.board-foot { display: flex; align-items: center; gap: 10px; margin: 8px 0 2px; }
+.board-foot .hint { font-size: var(--fs-md); color: var(--muted-foreground); }
+.board-foot .board-into { width: 220px; height: 26px; font: var(--fs-md) var(--font-mono); }
+.board-filter { flex-wrap: wrap; }
+.board-review-meta { font-size: var(--fs-sm); color: var(--muted-foreground); }
+.board-pairs { margin: 4px 0; font-size: var(--fs-md); }
+
+/* ---- FT56-01 start: member mode, role and copies ---- */
+.race-modes { display: flex; gap: 16px; font-size: var(--fs-md); min-height: 26px; align-items: center; }
+.race-mode-opt { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.race-role-pick { display: flex; align-items: center; gap: 8px; }
+.race-role-pick select.text { flex: 1; min-width: 0; }
+.race-role-pick input.text { width: 64px; }
+.race-tally { margin: 2px 0 4px; }
+
+/* ---- FT56-02 compare: two ticked members ---- */
+.race-table td.pk { width: 22px; padding-right: 0; }
+.race-meta .race-pair { margin-left: auto; }
+/* Hidden but still taking its place, so ticking never moves the table. */
+.race-meta .race-pair.off { visibility: hidden; }
+
+/* ---- FT56-05 share a member's changes ---- */
+.dialog.race-share-dialog { width: min(560px, 94vw); }
+.race-share-files { max-height: 160px; overflow: auto; }
+.race-share-note { font-size: var(--fs-md); margin: 2px 0 4px; color: var(--muted-foreground); }

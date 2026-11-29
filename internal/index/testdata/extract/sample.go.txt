@@ -1,0 +1,40 @@
+package node
+
+import (
+	"context"
+
+	"code.example.com/acme/service-kit/v2/adfetch/entity"
+)
+
+const (
+	DefaultRate = 100
+	_           = 0
+)
+
+var themisClient, backupClient Client
+
+type AntispamThemisDecideNode struct {
+	BaseNode
+	name, psm string
+}
+
+type Client interface {
+	Check(ctx context.Context) error
+	entity.Closer
+}
+
+type List[T any] []T
+
+func (a *AntispamThemisDecideNode) Run(ctx context.Context, flowCtx *entity.FlowContext) (interface{}, error) {
+	var local int
+	_ = local
+	return nil, nil
+}
+
+func (l List[T]) Len() int { return len(l) }
+
+func GetThemisClient(flowCtx *entity.FlowContext) Client {
+	return themisClient
+}
+
+func broken( {

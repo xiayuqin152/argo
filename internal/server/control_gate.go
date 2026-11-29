@@ -1,0 +1,324 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"strings"
+	"sync"
+
+	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
+	"loom/internal/control"
+	"loom/internal/procid"
+	"loom/internal/userscope"
+)
+
+// The control socket only checks that its peer is the same user, and the
+// caller fields of a request are environment variables the client sends. A
+// background worker can set LOOM_RUN_ID to its lead's run and fork a bypass
+// Agent or drive the user's browser as that lead (BG9-01). ControlGate makes
+// loomd decide who is calling from the connecting process itself:
+//
+//   - LOOM_RUN_ID counts only when that run's live wrapper is the peer or one
+//     of its ancestors, and LOOM_TERMINAL_ID only when that terminal's live
+//     process is. A claim that does not check out refuses the request; it is
+//     never quietly turned into an anonymous (user) call.
+//   - A peer inside a running background task below full autonomy (found by
+//     process ancestry or LOOM_TASK_ID, the same rule task start uses) may
+//     only call taskMethods: showing things in the UI and read-only queries
+//     (review, extension read-only methods, the code index).
+//     Forking Agents, the browser, the Mac, phones, channels, the gateway,
+//     new terminals and review/MR writes act beyond its task and are refused.
+
+// taskMethods are what a background task below full autonomy may call.
+var (
+	taskMethodsMu sync.RWMutex
+	taskMethods   = map[string]bool{
+		"ui.open": true, "ui.diff": true, "ui.changed": true, "ui.notify": true, "ui.status": true, "ui.preview": true,
+		"review.list": true, "review.open": true, "task.stuck": true, "index.def": true, "index.symbols": true,
+		// M4: read-only; a task below full autonomy may learn what a removal
+		// would lose, but the removal itself is not a control method.
+		"worktree.protection": true,
+	}
+)
+
+// RegisterTaskMethods adds extension-contributed read-only control methods to
+// the background-task allowlist.
+func RegisterTaskMethods(methods ...string) {
+	taskMethodsMu.Lock()
+	defer taskMethodsMu.Unlock()
+	for _, m := range methods {
+		if m != "" {
+			taskMethods[m] = true
+		}
+	}
+}
+
+func isTaskMethodAllowed(method string) bool {
+	taskMethodsMu.RLock()
+	defer taskMethodsMu.RUnlock()
+	return taskMethods[method]
+}
+
+// maxGateAncestors bounds the parent walk; real chains are a few levels deep.
+const maxGateAncestors = 64
+
+var scopeMembers = userscope.Members
+
+type cliScopeIdentity struct {
+	run, terminal string
+	agent, user   bool
+}
+
+// cliScopeIdentity identifies an Agent even after its process is reparented.
+// A scope with missing/stale metadata is not evidence of a user terminal:
+// fail closed as Agent. A live plain-terminal record is a user only while
+// its foreground is not a hand-started Agent CLI.
+func (s *Server) cliScopeIdentity(peer int) (cliScopeIdentity, error) {
+	unit, _, err := scopeMembers(peer)
+	if err != nil {
+		return cliScopeIdentity{}, err
+	}
+	if strings.HasPrefix(unit, "argo-runner-") || strings.HasPrefix(unit, "loom-runner-") {
+		return cliScopeIdentity{agent: true}, nil
+	}
+	if !strings.HasPrefix(unit, "argo-term-") && !strings.HasPrefix(unit, "loom-term-") {
+		return cliScopeIdentity{}, nil
+	}
+	if s.PTY == nil {
+		return cliScopeIdentity{agent: true}, nil
+	}
+	terms, err := s.PTY.List()
+	if err != nil {
+		return cliScopeIdentity{agent: true}, nil
+	}
+	for _, term := range terms {
+		if !userscope.IsTerminalUnit(unit, term.ID) {
+			continue
+		}
+		if len(term.Agent) == 0 && s.unmanagedOf(term) == nil {
+			return cliScopeIdentity{terminal: term.ID, user: true}, nil
+		}
+		return cliScopeIdentity{run: AgentRunOf(term), terminal: term.ID, agent: true}, nil
+	}
+	return cliScopeIdentity{agent: true}, nil
+}
+
+// cliPeerTerminal is the same process-ancestry proof used for terminal claims
+// and browser callers, for hosts without cgroups. Foreground CLI recognition
+// is shared with terminal.unmanaged; an Agent in a plain terminal is still an
+// Agent. Caller environment variables cannot turn it into a user.
+func (s *Server) cliPeerTerminal(peer int) (cliScopeIdentity, error) {
+	if s.PTY == nil {
+		return cliScopeIdentity{}, nil
+	}
+	terms, err := s.PTY.List()
+	if err != nil {
+		return cliScopeIdentity{}, err
+	}
+	ancestors := processAncestorDistances(peer)
+	nearest := maxGateAncestors + 1
+	identity := cliScopeIdentity{}
+	for _, term := range terms {
+		distance, own := ancestors[term.PID]
+		if !term.Alive || !own || distance >= nearest {
+			continue
+		}
+		nearest = distance
+		agent := len(term.Agent) != 0 || s.unmanagedOf(term) != nil
+		identity = cliScopeIdentity{run: AgentRunOf(term), terminal: term.ID, agent: agent, user: !agent}
+	}
+	return identity, nil
+}
+
+// ControlGate is the control.Gate of serve's socket.
+func (s *Server) ControlGate(peer int, req *control.Request) error {
+	scope := cliScopeIdentity{}
+	cli := req.Method == "cli.request" || req.Method == "cli.context"
+	terminalCreate := req.Method == "ui.terminal.new" || req.Method == "ui.terminal.split"
+	claimedTask := req.Task
+	ownedTask := false
+	if cli || terminalCreate || strings.HasPrefix(req.Method, "terminal.") || strings.HasPrefix(req.Method, "ui.") {
+		task, err := providers.TaskCallerOf(peer)
+		if err != nil {
+			return err
+		}
+		if task != nil {
+			req.Task, req.TaskRun, req.Agent = task.ID, task.Run, true
+			ownedTask = true
+		}
+	}
+	var target struct{ Method, Path string }
+	reportRead := req.Method == "cli.request" && json.Unmarshal(req.Params, &target) == nil && isTaskReportComparison(target.Method, target.Path)
+	if cli || terminalCreate {
+		scope, _ = s.cliScopeIdentity(peer)
+		if !scope.agent && !scope.user {
+			var err error
+			scope, err = s.cliPeerTerminal(peer)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if req.Run != "" || req.Terminal != "" {
+		ancestors := processAncestors(peer)
+		if req.Run != "" && !s.runOwns(req.Run, ancestors) && scope.run != req.Run {
+			return &control.Error{Msg: fmt.Sprintf("LOOM_RUN_ID=%s 不属于发起调用的进程（它不在这个 Agent 的进程树或 scope 里）；请从该 Agent 的终端或它的 scope 中调用", req.Run), Code: control.CodeUsage}
+		}
+		if req.Terminal != "" && !s.terminalOwns(req.Terminal, ancestors) && scope.terminal != req.Terminal {
+			return &control.Error{Msg: fmt.Sprintf("LOOM_TERMINAL_ID=%s 不属于发起调用的进程（它不在这个终端的进程树或 scope 里）；不在该终端里运行时去掉 LOOM_TERMINAL_ID", req.Terminal), Code: control.CodeUsage}
+		}
+	}
+	if ownedTask && !reportRead {
+		// Task ownership wins over an enclosing interactive run, including
+		// verified explicit claims. Report reads retain their explicit-run contract.
+		req.Run, req.Terminal = "", ""
+	}
+	if cli || terminalCreate {
+		// A task uses its recorded team without synthesizing the enclosing
+		// interactive lead's run/terminal.
+		if req.Run == "" && !ownedTask {
+			req.Run = scope.run
+		}
+		if req.Terminal == "" && !ownedTask {
+			req.Terminal = scope.terminal
+		}
+		if scope.agent {
+			req.Agent = true
+		}
+		if req.Run == "" && req.Task == "" && !scope.user {
+			// An Agent can unset LOOM_RUN_ID. Recover the live wrapper from the
+			// connecting process as a fallback when no scope is available.
+			identify := agentRunFromPeer
+			if reportRead {
+				identify = providers.AgentRunFromPeerReadOnly
+			}
+			run, err := identify(peer)
+			if err != nil {
+				return err
+			}
+			req.Run = run
+		}
+	}
+	if req.Method == "browser" && req.Terminal == "" {
+		// CLI/MCP launched without Argo environment variables still belong to
+		// their actual terminal. Choose the nearest ancestor, never UI focus.
+		ancestors := processAncestors(peer)
+		if s.PTY != nil {
+			terms, err := s.PTY.List()
+			if err != nil {
+				return err
+			}
+			byPID := map[int]string{}
+			for _, t := range terms {
+				if t.Alive && ancestors[t.PID] {
+					byPID[t.PID] = t.ID
+				}
+			}
+			for pid, n := peer, 0; pid > 1 && n < maxGateAncestors; n++ {
+				if id := byPID[pid]; id != "" {
+					req.Terminal = id
+					break
+				}
+				p, ok := procid.Stat(pid)
+				if !ok || p.PPID == pid {
+					break
+				}
+				pid = p.PPID
+			}
+		}
+		if req.Run == "" && req.Terminal == "" {
+			key, err := browserSessionKey(peer)
+			if err != nil {
+				return err
+			}
+			req.Session = key
+		}
+	}
+	taskCap := providers.TaskCapOf
+	if reportRead || req.Method == "ui.terminal.diagnostics" {
+		taskCap = providers.TaskCapOfReadOnly
+	}
+	level, from, err := taskCap(peer, claimedTask)
+	if err != nil {
+		return err
+	}
+	if level != "" || req.Task != "" {
+		// Full autonomy is still an Agent caller, never an anonymous user.
+		req.Agent = true
+	}
+	if level != "" && req.Method == "cli.request" {
+		var request struct {
+			Method string `json:"method"`
+			Path   string `json:"path"`
+		}
+		if json.Unmarshal(req.Params, &request) == nil {
+			u, _ := url.ParseRequestURI(request.Path)
+			if u != nil && request.Method == "POST" && u.Path == "/api/repositories/clone" {
+				return &control.Error{Msg: "仓库克隆属于 write-global，后台任务不能调用", Code: control.CodeFailed}
+			}
+		}
+	}
+	if level != "" && level != providers.AutonomyFull && !isTaskMethodAllowed(req.Method) {
+		return &control.Error{Msg: fmt.Sprintf("后台任务 %s（自主级别 %s）不能调用 %s：后台任务只能用 argo ui 显示内容、做只读的 review/扩展/index 查询", from, level, req.Method), Code: control.CodeFailed}
+	}
+	if terminalCreate {
+		if req.Task != "" || level != "" {
+			return &control.Error{Msg: "后台任务不能自动新建终端标签。执行命令请用原生 shell 工具；验收用已有 task check，读取任务输出用 argo task read <id>", Code: control.CodeFailed}
+		}
+		// Main Agents reach the bus's creation-approval adapter, never its
+		// ordinary user dispatch. A task was refused above even with outer claims.
+		if req.Run != "" || s.externalPeer(peer) != nil {
+			req.Agent = true
+		}
+	}
+	return nil
+}
+
+// processAncestors is pid and its parents, nearest first (empty for 0).
+func processAncestors(pid int) map[int]bool {
+	out := map[int]bool{}
+	for id := range processAncestorDistances(pid) {
+		out[id] = true
+	}
+	return out
+}
+
+func processAncestorDistances(pid int) map[int]int {
+	out := map[int]int{}
+	for n := 0; pid > 1 && n < maxGateAncestors; n++ {
+		out[pid] = n
+		info, ok := procid.Stat(pid)
+		if !ok || info.PPID == pid {
+			break
+		}
+		pid = info.PPID
+	}
+	return out
+}
+
+// agentRunFromPeer finds the nearest live managed wrapper in the peer's
+// ancestry. Missing runtime records belong to old runs; any other read failure
+// fails closed instead of dropping Agent identity.
+func agentRunFromPeer(peer int) (string, error) {
+	return providers.AgentRunFromPeer(peer)
+}
+
+// runOwns reports whether run's live wrapper is among ancestors.
+func (s *Server) runOwns(run string, ancestors map[int]bool) bool {
+	rt, err := store.ReadWrapperProcess(run) // rejects a malformed id
+	if err != nil || rt.Exited != nil || rt.PID <= 0 || rt.ProcessStart == "" {
+		return false
+	}
+	return ancestors[rt.PID] && providers.ProcessStart(rt.PID) == rt.ProcessStart
+}
+
+// terminalOwns reports whether terminal's live process is among ancestors.
+func (s *Server) terminalOwns(terminal string, ancestors map[int]bool) bool {
+	if s.PTY == nil {
+		return false
+	}
+	info, err := s.PTY.Get(terminal)
+	return err == nil && info.Alive && info.PID > 0 && ancestors[info.PID]
+}

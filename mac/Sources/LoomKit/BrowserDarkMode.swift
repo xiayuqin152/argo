@@ -1,0 +1,124 @@
+import Foundation
+
+/// The page setting 「网页暗色」.
+///   app   跟随 Argo 外观 (default): Dark Reader runs while Argo is dark, pages keep their own theme while it is light
+///   dark  始终暗色: Dark Reader runs whatever Argo looks like
+///   site  跟随网站: every page keeps its own theme
+/// A site exception keeps a page's own theme in both darkening modes.
+public enum BrowserDarkMode: String, Equatable, Sendable {
+    case app
+    case dark
+    case site
+
+    /// Pages and caches from before Argo had a light appearance say `force`:
+    /// the one darkening mode of a window that was always dark, i.e. `app`.
+    public static func requested(_ raw: Any?) -> BrowserDarkMode? {
+        guard let raw = raw as? String else { return nil }
+        return BrowserDarkMode(rawValue: raw == "force" ? "app" : raw)
+    }
+
+    /// A site exception is a hostname, not a URL, port, path or wildcard.
+    public static func site(host raw: String) -> String? {
+        let host = raw.lowercased()
+        guard !host.isEmpty, host.count <= 253, host == raw,
+              host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }),
+              let url = URL(string: "https://\(host)"),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.host?.lowercased() == host, components.port == nil,
+              components.user == nil, components.password == nil, components.path.isEmpty,
+              components.query == nil, components.fragment == nil else { return nil }
+        return host
+    }
+
+    public static func site(of url: URL?) -> String? {
+        guard let url, let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = url.host else { return nil }
+        return site(host: host.lowercased())
+    }
+}
+
+public struct BrowserDarkModeConfiguration: Equatable, Sendable {
+    public var mode: BrowserDarkMode
+    /// Argo's look on screen, as the page reports it with every update.
+    public var appearance: Appearance
+    public var excludedSites: Set<String>
+
+    public init(mode: BrowserDarkMode = .app, appearance: Appearance = .dark, excludedSites: Set<String> = []) {
+        self.mode = mode
+        self.appearance = appearance
+        self.excludedSites = excludedSites
+    }
+
+    /// Whether pages are darkened at all (before site exceptions).
+    public var darkens: Bool {
+        switch mode {
+        case .dark: return true
+        case .app: return appearance == .dark
+        case .site: return false
+        }
+    }
+
+    public func forces(_ url: URL?) -> Bool {
+        guard darkens, let site = BrowserDarkMode.site(of: url) else { return false }
+        return !excludedSites.contains(site)
+    }
+
+    /// True when pages already show what `other` would make them show: a change
+    /// that only moves `appearance` under `dark` or `site` repaints nothing.
+    public func rendersAs(_ other: BrowserDarkModeConfiguration) -> Bool {
+        darkens == other.darkens && excludedSites == other.excludedSites
+    }
+
+    /// The page's global settings message. Invalid entries reject the whole
+    /// update instead of silently dropping one site's persisted exception. A
+    /// page from before the light appearance sends no `appearance`: its window
+    /// was always dark.
+    public static func requested(_ body: [String: Any]) -> BrowserDarkModeConfiguration? {
+        let appearance: Appearance
+        if body["appearance"] == nil { appearance = .dark }
+        else if let raw = body["appearance"] as? String, let given = Appearance(rawValue: raw) { appearance = given }
+        else { return nil }
+        guard let mode = BrowserDarkMode.requested(body["mode"]),
+              let rawSites = body["exceptions"] as? [String], rawSites.count <= 1000 else { return nil }
+        var sites = Set<String>()
+        for raw in rawSites {
+            guard let site = BrowserDarkMode.site(host: raw) else { return nil }
+            sites.insert(site)
+        }
+        return .init(mode: mode, appearance: appearance, excludedSites: sites)
+    }
+
+    /// What the injected page script (loom-dark.js) reads: it knows two modes,
+    /// darkening or leaving the page alone; the decision is made here.
+    public var json: [String: Any] {
+        ["mode": darkens ? "force" : "site", "exceptions": excludedSites.sorted()]
+    }
+}
+
+/// A Mac-local cache of the page-owned setting. It covers the first document
+/// before Argo's page has loaded; the page publishes its synchronized record as
+/// soon as it starts and remains the import/export authority.
+public struct BrowserDarkModeSettings {
+    private let defaults: UserDefaults
+    private let key: String
+
+    public init(defaults: UserDefaults = .standard, key: String = "loom.browser.dark") {
+        self.defaults = defaults
+        self.key = key
+    }
+
+    public var configuration: BrowserDarkModeConfiguration {
+        get {
+            let mode = BrowserDarkMode.requested(defaults.string(forKey: key + ".mode")) ?? .app
+            let appearance = defaults.string(forKey: key + ".appearance").flatMap(Appearance.init(rawValue:)) ?? .dark
+            let raw = defaults.stringArray(forKey: key + ".exceptions") ?? []
+            let sites = Set(raw.compactMap(BrowserDarkMode.site(host:)))
+            return .init(mode: mode, appearance: appearance, excludedSites: sites)
+        }
+        nonmutating set {
+            defaults.set(newValue.mode.rawValue, forKey: key + ".mode")
+            defaults.set(newValue.appearance.rawValue, forKey: key + ".appearance")
+            defaults.set(newValue.excludedSites.sorted(), forKey: key + ".exceptions")
+        }
+    }
+}

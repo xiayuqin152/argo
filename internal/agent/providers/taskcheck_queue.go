@@ -1,0 +1,208 @@
+package providers
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Admission of Argo checks (FT115-01). A default check is usually the
+// repository's test command; started the moment a worker reports done it
+// stacked on top of the task the freed slot let in. A check now waits for:
+//   - a check slot: tasks.checks (default 2) checks run at once, in queue
+//     order (priority, then when they began waiting);
+//   - the machine-wide gate tasks use (admission.gate): the sampled CPU and
+//     memory against tasks.maxCPU/maxMem, admitGap after the last admission
+//     and maxLoad, so a check and a newly started task are admitted admitGap
+//     apart, whichever comes first.
+// Its runner waits; the record says checking with Queued and QueueMessage
+// until it is admitted, so `task wait` keeps waiting and the card shows why.
+// The check's time limit starts at admission.
+
+// checkQueuePoll is how often a waiting check looks again.
+var checkQueuePoll = 2 * time.Second
+
+// A waiting check can be cancelled (BG192-01): CancelTaskCheck (loomd task
+// check cancel, the card's button), StopTask on the ended task, a send or
+// --again into the same checkout, or tasks.checkWait running out. Its runner
+// sees it at its next look and returns without running it.
+
+// ErrCheckNotQueued is a cancel of a check that is not waiting.
+var ErrCheckNotQueued = errors.New("复核没有在排队（还没开始或已经在运行、已经结束）")
+
+// errCheckCancelled is the waiting runner's way out.
+var errCheckCancelled = errors.New("check cancelled")
+
+// checkQueued reports a check waiting for its slot.
+func checkQueued(c *TaskCheck) bool { return c != nil && c.State == checkRunning && c.Started.IsZero() }
+
+// CheckInProgress reports a check that is queued or running and can still run
+// (its runner is alive or about to start it). A check whose runner is gone is
+// settled, exactly as checkWorktreeChecksIdle decides for reuse; deletion is
+// stricter: every in-progress check keeps the checkout.
+func CheckInProgress(t TaskMeta) bool { return HasCheck(t) && !CheckSettled(t) }
+
+// CancelTaskCheck cancels id's check while it waits; why ends up in its
+// error. A check that already runs is ErrCheckNotQueued.
+func CancelTaskCheck(id, why string) (TaskMeta, error) {
+	cancelled := false
+	t, err := updateTask(id, func(m *TaskMeta) bool {
+		if !checkQueued(m.Check) {
+			return false
+		}
+		now := time.Now().UTC()
+		m.Check.State, m.Check.Finished, m.Check.QueueMessage = checkCancelled, &now, ""
+		m.Check.Error = firstNonEmpty(why, "已取消：没有运行")
+		cancelled = true
+		return true
+	})
+	if err == nil && !cancelled {
+		err = ErrCheckNotQueued
+	}
+	return t, err
+}
+
+// waitCheckSlot blocks until id's check is admitted and returns its start.
+// The task queue is drained once, after the admission or while the check
+// waits: a free task slot must not wait behind a check, and admitGap spaces
+// the two.
+func waitCheckSlot(id string) (time.Time, error) {
+	drained := false
+	drain := func() {
+		if !drained {
+			drained = true
+			if err := DrainQueue(); err != nil {
+				fmt.Fprintln(os.Stderr, "argo task: drain queue:", err)
+			}
+		}
+	}
+	for {
+		var started, wake time.Time
+		var message string
+		err := withQueueLock(func() (err error) {
+			started, message, wake, err = admitCheckLocked(id)
+			return err
+		})
+		if errors.Is(err, errCheckCancelled) {
+			drain()
+			return time.Time{}, err
+		}
+		if err != nil {
+			return started, err
+		}
+		if !started.IsZero() {
+			drain()
+			return started, nil
+		}
+		if _, err := updateTask(id, func(m *TaskMeta) bool {
+			if !checkQueued(m.Check) || m.Check.QueueMessage == message {
+				return false
+			}
+			m.Check.QueueMessage = message
+			return true
+		}); err != nil {
+			return time.Time{}, err
+		}
+		drain()
+		time.Sleep(min(max(time.Until(wake), 50*time.Millisecond), checkQueuePoll))
+	}
+}
+
+// admitCheckLocked decides under the queue lock: the start time when id's
+// check may start now (recorded on the task), else why not and when to look
+// again.
+func admitCheckLocked(id string) (started time.Time, message string, wake time.Time, err error) {
+	limits, err := LoadTaskLimits()
+	if err != nil {
+		return time.Time{}, "", time.Time{}, err
+	}
+	tasks, err := ListTasks()
+	if err != nil {
+		return time.Time{}, "", time.Time{}, err
+	}
+	now := time.Now()
+	running := 0
+	var waiting []TaskMeta
+	for _, t := range tasks {
+		if t.ID != id {
+			continue
+		}
+		if !checkQueued(t.Check) {
+			return time.Time{}, "", time.Time{}, errCheckCancelled
+		}
+		if q := t.Check.Queued; limits.CheckWait > 0 && q != nil && now.Sub(*q) >= limits.CheckWait {
+			if _, err := CancelTaskCheck(id, fmt.Sprintf("排队超过 %s 没能开始，已放弃（没有运行）", limits.CheckWait)); err != nil && !errors.Is(err, ErrCheckNotQueued) {
+				return time.Time{}, "", time.Time{}, err
+			}
+			return time.Time{}, "", time.Time{}, errCheckCancelled
+		}
+	}
+	for _, t := range tasks {
+		c := t.Check
+		if c == nil || c.State != checkRunning || t.ID != id && !taskRunnerAlive(t) {
+			continue
+		}
+		if c.Started.IsZero() {
+			waiting = append(waiting, t)
+		} else {
+			running++
+		}
+	}
+	since := func(t TaskMeta) time.Time {
+		if t.Check.Queued != nil {
+			return *t.Check.Queued
+		}
+		return t.Created
+	}
+	slices.SortStableFunc(waiting, func(a, b TaskMeta) int {
+		if ra, rb := limits.queueRank(a.Priority, since(a), now), limits.queueRank(b.Priority, since(b), now); ra != rb {
+			return ra - rb
+		}
+		return since(a).Compare(since(b))
+	})
+	ahead := slices.IndexFunc(waiting, func(t TaskMeta) bool { return t.ID == id })
+	var why []string
+	wake = now.Add(checkQueuePoll)
+	if ahead > 0 {
+		why = append(why, fmt.Sprintf("前面 %d 个", ahead))
+	}
+	if running >= limits.Checks {
+		why = append(why, fmt.Sprintf("等复核名额（已运行 %d/%d）", running, limits.Checks))
+	}
+	admit := admission{limits: limits}
+	if len(why) == 0 {
+		reason, msg, err := admit.gate()
+		if err != nil {
+			return time.Time{}, "", time.Time{}, err
+		}
+		if reason == QueueGap {
+			wake = admit.lastAdmitted().Add(limits.AdmitGap)
+		}
+		if reason != "" {
+			why = append(why, msg)
+		}
+	}
+	if len(why) > 0 {
+		return time.Time{}, strings.Join(why, " · "), wake, nil
+	}
+	started = now.UTC()
+	admittedNow := false
+	if _, err := updateTask(id, func(m *TaskMeta) bool {
+		if !checkQueued(m.Check) {
+			return false // cancelled meanwhile
+		}
+		m.Check.Started, m.Check.QueueMessage = started, ""
+		admittedNow = true
+		return true
+	}); err != nil {
+		return time.Time{}, "", time.Time{}, err
+	}
+	if !admittedNow {
+		return time.Time{}, "", time.Time{}, errCheckCancelled
+	}
+	admit.admitted()
+	return started, "", time.Time{}, nil
+}

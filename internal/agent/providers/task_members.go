@@ -1,0 +1,483 @@
+package providers
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"time"
+
+	"loom/internal/agent/model"
+)
+
+// taskMembers keeps the background tasks of one run between polls.
+type taskMembers struct {
+	dirStamp int64           // tasks directory mtime when ids was listed
+	ids      []string        // task directories, as last listed
+	others   map[string]bool // tasks of other teams, not read again while runs holds
+	tasks    map[string]*taskMember
+	runs     map[string]bool // the team others was told apart from
+	// teams, when set, is a reading shared with other runs' loads
+	// (SharedTeams); else each load reads the current records.
+	teams func(model.Manifest) (map[string]bool, error)
+	// detail limits heavy task reads to this member for LoadMember. Empty
+	// means a complete team read; every member's metadata is checked.
+	detail string
+	// ctx belongs only to the current private LoadMember, under the Loader lock.
+	ctx context.Context
+}
+
+type taskMember struct {
+	meta         TaskMeta
+	metaRead     bool   // this refresh verified meta under the generation lock
+	stamp        string // successfully read meta.json identity, size, mtime and ctime
+	promptRead   bool
+	prompt       string
+	claude       *claudeFile // a Claude-engine task's own transcript
+	events       *jsonlFile  // this execution only, for either engine
+	generation   int
+	agent        model.Agent
+	missingSince time.Time
+	// readOnly skips reconcileTask: a query must not converge anything
+	// (TaskAgents, FT129-02).
+	readOnly bool
+}
+
+// TaskMemberID is the team member ID of a background task.
+func TaskMemberID(id string) string { return "task:" + id }
+
+// loadTasks adds the run's background tasks to its team.
+func loadTasks(m model.Manifest, s *model.Snapshot, members *taskMembers) {
+	// A native-only transcript has no Argo run to own background tasks.
+	// Do not load or reconcile unrelated task metadata during its handoff.
+	if m.ID == "" {
+		return
+	}
+	if members.ctx != nil && members.ctx.Err() != nil {
+		return
+	}
+	dir, err := TasksDir()
+	if err != nil {
+		return
+	}
+	// The directory changes only when a task is created; between creations
+	// only the known tasks' own files can change.
+	info, err := os.Stat(dir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			s.Warnings = append(s.Warnings, "后台任务："+err.Error())
+		}
+		return
+	}
+	if members.tasks == nil {
+		members.tasks, members.others = map[string]*taskMember{}, map[string]bool{}
+	}
+	if stamp := info.ModTime().UnixNano(); stamp != members.dirStamp || members.ids == nil {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			s.Warnings = append(s.Warnings, "后台任务："+err.Error())
+			return
+		}
+		members.ids = make([]string, 0, len(entries))
+		for _, e := range entries {
+			members.ids = append(members.ids, e.Name())
+		}
+		members.dirStamp = stamp
+	}
+	if len(members.ids) == 0 {
+		return
+	}
+	team := teamRuns
+	if members.teams != nil {
+		team = members.teams
+	}
+	runs, err := team(m)
+	if err != nil {
+		s.Warnings = append(s.Warnings, "后台任务团队："+err.Error())
+		return
+	}
+	if !reflect.DeepEqual(members.runs, runs) {
+		members.runs, members.others = runs, map[string]bool{}
+	}
+	indices := make(map[string]int, len(s.Agents)+len(members.ids))
+	for i := range s.Agents {
+		indices[s.Agents[i].ID] = i
+	}
+	for _, id := range members.ids {
+		if members.ctx != nil && members.ctx.Err() != nil {
+			return
+		}
+		if members.others[id] {
+			continue
+		}
+		t := members.tasks[id]
+		if t == nil {
+			meta, err := ReadTask(id)
+			if err != nil {
+				continue // being created
+			}
+			if !runs[meta.Run] {
+				members.others[id] = true
+				continue
+			}
+			t = &taskMember{meta: meta}
+			members.tasks[id] = t
+		}
+		if err := t.refreshContents(members.ctx, id, s.Agents[0].ID, members.detail == "" || members.detail == TaskMemberID(id)); err != nil {
+			if members.ctx != nil && members.ctx.Err() != nil {
+				return
+			}
+			s.Warnings = append(s.Warnings, "后台任务 "+id+"："+err.Error())
+		}
+		if !runs[t.meta.Run] {
+			delete(members.tasks, id)
+			continue
+		}
+		a := t.agent.Clone()
+		if i, ok := indices[a.ID]; ok {
+			s.Agents[i] = a
+		} else {
+			indices[a.ID] = len(s.Agents)
+			s.Agents = append(s.Agents, a)
+		}
+	}
+}
+
+func taskStatus(status string) model.Status {
+	switch status {
+	case TaskStarting, TaskQueued:
+		return model.Pending
+	case TaskRunning:
+		return model.Active
+	case TaskDone:
+		return model.Complete
+	case TaskFailed, TaskCrashed:
+		return model.Failed
+	case TaskCancelled:
+		return model.Stopped
+	}
+	return model.Unknown
+}
+
+// taskThinkingTelemetry matches one exact, bounded native wire shape.
+// Every match is valid JSON with finite numbers and has neither a timestamp
+// nor parent scope; applyRecord has no state to update. Different encodings,
+// added fields and malformed records still use the full JSON/size checks.
+func taskThinkingTelemetry(line []byte) bool {
+	rest, ok := bytes.CutPrefix(line, []byte(`{"type":"system","subtype":"thinking_tokens","estimated_tokens":`))
+	if !ok {
+		return false
+	}
+	for _, next := range []string{`,"estimated_tokens_delta":`, `,"session_id":"`} {
+		n, tail, ok := bytes.Cut(rest, []byte(next))
+		if !ok || len(n) == 0 || len(n) > 18 || len(n) > 1 && n[0] == '0' || len(bytes.Trim(n, "0123456789")) != 0 {
+			return false
+		}
+		rest = tail
+	}
+	for _, next := range []string{`","uuid":"`, "\"}\n"} {
+		id, tail, ok := bytes.Cut(rest, []byte(next))
+		if !ok || len(id) != 36 || len(bytes.Trim(id, "0123456789abcdef-")) != 0 {
+			return false
+		}
+		rest = tail
+	}
+	return len(rest) == 0
+}
+
+func (t *taskMember) refresh(id, parent string) error {
+	return t.refreshContents(nil, id, parent, true)
+}
+
+// readMeta reuses this member's decoded metadata only while its file is
+// unchanged. A pre-lock read is checked again under the generation lock
+// before it may be paired with transcript offsets or published by TaskMetadata.
+func (t *taskMember) readMeta(id, path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		t.stamp = ""
+		return err
+	}
+	stamp := taskMetaStamp(info)
+	if stamp == t.stamp {
+		return nil
+	}
+	t.stamp = "" // a failed or changing read must be retried, never cached
+	meta, err := ReadTask(id)
+	if err != nil {
+		return err
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	t.meta = meta
+	if stamp == taskMetaStamp(after) {
+		t.stamp = stamp
+	}
+	return nil
+}
+
+func (t *taskMember) refreshContents(ctx context.Context, id, parent string, detail bool) error {
+	taskCtx := ctx
+	if taskCtx == nil {
+		taskCtx = context.Background()
+	}
+	t.metaRead = false
+	path, err := TaskFile(id, "meta.json")
+	if err != nil {
+		return err
+	}
+	if err := t.readMeta(id, path); err != nil {
+		return err
+	}
+	meta := t.meta
+	if !t.readOnly {
+		if meta, err = reconcileTaskContext(taskCtx, t.meta, &t.missingSince); err != nil {
+			return err
+		}
+	}
+	if !reflect.DeepEqual(meta, t.meta) {
+		t.meta = meta
+		// The next poll must read again: a newer mtime could belong to a
+		// concurrent write rather than the metadata we just reconciled.
+		t.stamp = ""
+	}
+	a := &t.agent
+	if a.ID == "" {
+		*a = model.Agent{ID: TaskMemberID(id), ParentID: parent, Kind: "task:" + t.meta.CLI, Status: model.Active, Started: t.meta.Created, StatusAt: t.meta.Created}
+	}
+	if detail && !t.promptRead {
+		t.promptRead = true
+		if b, err := os.ReadFile(filepath.Join(filepath.Dir(path), "prompt.md")); err == nil {
+			t.prompt = strings.TrimSpace(string(b))
+		}
+	}
+	a.ParentID, a.ParentUnrecorded = parent, t.meta.ParentTaskID == nil
+	if t.meta.ParentTaskID != nil && *t.meta.ParentTaskID != "" {
+		a.ParentID = TaskMemberID(*t.meta.ParentTaskID)
+	}
+	a.Name = t.meta.Name + " · " + t.meta.CLI
+	a.Profile = t.meta.Profile
+	if t.meta.Role != "" {
+		a.Name = t.meta.Name + " · " + t.meta.Role + " · " + t.meta.CLI
+	}
+	a.Task = t.prompt
+	parseErr := withTaskReadLockContext(taskCtx, id, func() error {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// A retry/archive may have changed the file while this reader waited
+		// for the lock. Revalidate the cached identity before using its generation.
+		if err := t.readMeta(id, path); err != nil {
+			return err
+		}
+		t.metaRead = true
+		// The runner record determines known task lifecycles, including the
+		// ended-member retention order. Unknown legacy states still need their
+		// native records; never guess a state to avoid reading them.
+		if !detail && taskStatus(t.meta.Status) != model.Unknown {
+			return nil
+		}
+		if t.events == nil || t.generation != t.meta.Attempts {
+			if t.events != nil {
+				a.Entries = nil
+				a.Steps = nil
+				a.Effects = nil
+				a.Changes = nil
+				a.Activity = ""
+				a.Open = nil
+				a.Ask = nil
+			}
+			events, _ := TaskFile(id, "events.jsonl")
+			t.events = &jsonlFile{path: events, maxSize: 32 << 20}
+			t.claude = newClaudeFile(events)
+			t.generation = t.meta.Attempts
+			a.Source = events
+		}
+		// Scratch belongs to this scan. Codex exec retains model values;
+		// Claude records retain the map except for ignored telemetry.
+		var scratch object
+		t.events.ctx = ctx
+		defer func() { t.events.ctx = nil }()
+		return t.events.readRecords(nil, func(line []byte) error {
+			if t.meta.Engine == "claude" && taskThinkingTelemetry(line) {
+				return nil
+			}
+			o := scratch
+			scratch = nil
+			clear(o)
+			if err := json.Unmarshal(line, &o); err != nil {
+				return err
+			}
+			if len(line) > maxRecord && !claudeImageRecord(o) {
+				return fmt.Errorf("native task record exceeds size limit")
+			}
+			if t.meta.Engine == "claude" && str(o["type"]) == "system" && str(o["subtype"]) == "thinking_tokens" && o["timestamp"] == nil {
+				// applyRecord ignores this subtype; without a timestamp it
+				// does not even change created/Seen. Decode and size checks
+				// above still report malformed or oversized native records.
+				scratch = o
+				return nil
+			}
+			recordID := taskRecordID(t.meta.Attempts, t.events.offset-int64(len(line)))
+			if t.meta.Engine == "claude" {
+				if str(o["parent_tool_use_id"]) != "" {
+					return nil
+				}
+				o["uuid"] = recordID
+				t.claude.applyRecord(o, a, nil, map[string]string{}, time.Time{})
+			} else if t.meta.Engine == "codex" {
+				if item := obj(o["item"]); str(item["type"]) == "agent_message" {
+					item["id"] = recordID
+				}
+				applyCodexExecEvent(a, o)
+				scratch = o
+			}
+			return nil
+		})
+	})
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(parseErr, os.ErrNotExist) {
+		parseErr = nil
+	}
+
+	// The runner's own record decides the lifecycle.
+	if status := taskStatus(t.meta.Status); status != model.Unknown {
+		at := t.meta.Created
+		if t.meta.Started != nil {
+			at = *t.meta.Started
+		}
+		if t.meta.Finished != nil {
+			at = *t.meta.Finished
+		}
+		a.Status, a.StatusAt = status, at
+		if status.Ended() {
+			a.Ask = nil
+		}
+	}
+	if detail && t.meta.Ended() && lastAssistant(*a) == "" {
+		// A transcript-less answer: the runner saved what the CLI printed.
+		if b, err := os.ReadFile(filepath.Join(filepath.Dir(path), "output.md")); err == nil && strings.TrimSpace(string(b)) != "" {
+			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: a.StatusAt, Role: "assistant", Text: string(b)})
+		}
+	}
+	if (t.meta.Status == TaskFailed || t.meta.Status == TaskCrashed) && t.meta.Error != "" && !hasEntry(*a, "error", t.meta.Error) {
+		a.Entries = model.AddEntry(a.Entries, model.Entry{Time: a.StatusAt, Role: "error", Text: t.meta.Error})
+	}
+	return parseErr
+}
+
+func lastAssistant(a model.Agent) string {
+	for i := len(a.Entries) - 1; i >= 0; i-- {
+		if a.Entries[i].Role == "assistant" {
+			return a.Entries[i].Text
+		}
+	}
+	return ""
+}
+
+func hasEntry(a model.Agent, role, text string) bool {
+	for _, e := range a.Entries {
+		if e.Role == role && e.Text == model.ClipMasked(model.Clean(text), 12000) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyCodexExecEvent applies one `codex exec --json` event to a task.
+func applyCodexExecEvent(a *model.Agent, o object) {
+	at := time.Now().UTC()
+	a.Note(at)
+	switch str(o["type"]) {
+	case "item.started", "item.completed":
+		item := obj(o["item"])
+		switch str(item["type"]) {
+		case "command_execution":
+			what := describeCommand(commandText(item["command"]))
+			a.Act(what, at)
+			noteCommandEffect(a, str(item["id"]), commandText(item["command"]), at)
+			// How it ended, as Claude's tool_result does: 卡住检测 counts a
+			// command that keeps failing (FT129-02).
+			if str(o["type"]) == "item.completed" {
+				var code *int
+				if v, ok := item["exit_code"].(float64); ok {
+					n := int(v)
+					code = &n
+				}
+				failed := str(item["status"]) == "failed" || code != nil && *code != 0
+				result := commandResult(codexScript(item["command"]), at, commandEnd{Code: code, Failed: failed, Silent: commandSilent(item)})
+				if result.Failed {
+					result.Error = failureLine(str(item["aggregated_output"]))
+				}
+				a.Result(result)
+				if failed {
+					a.FailEffect(str(item["id"]))
+				}
+			}
+		case "file_change":
+			if str(o["type"]) != "item.completed" || str(item["status"]) == "failed" {
+				return
+			}
+			var names []string
+			for _, c := range arr(item["changes"]) {
+				change := obj(c)
+				kind := str(change["kind"])
+				if kind == "" {
+					kind = "update"
+				}
+				a.Changes = model.AddChange(a.Changes, model.Change{Path: str(change["path"]), Kind: kind, At: at})
+				names = append(names, filepath.Base(str(change["path"])))
+			}
+			if len(names) > 0 {
+				a.Act("改 "+countMore(names[0], len(names)), at)
+			}
+		case "agent_message":
+			if str(o["type"]) == "item.completed" {
+				a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "assistant", Text: str(item["text"]), NativeID: str(item["id"])})
+			}
+		case "error":
+			if str(o["type"]) == "item.completed" {
+				a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "error", Text: str(item["message"])})
+			}
+		case "web_search":
+			a.Act("搜索 "+str(item["query"]), at)
+		}
+	case "turn.completed":
+		usage := obj(o["usage"])
+		if n, _ := usage["input_tokens"].(float64); n > 0 {
+			out, _ := usage["output_tokens"].(float64)
+			a.Usage.Context, a.Usage.At = int(n+out), at
+		}
+	case "turn.failed":
+		a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "error", Text: str(nested(o["error"], "message"))})
+	case "error":
+		a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "error", Text: str(o["message"])})
+	}
+}
+
+// taskRevision fingerprints the run's background tasks.
+func taskRevision(b *strings.Builder, members taskMembers) {
+	ids := make([]string, 0, len(members.tasks))
+	for id := range members.tasks {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		t := members.tasks[id]
+		offset := int64(0)
+		if t.events != nil {
+			offset = t.events.offset
+		}
+		fmt.Fprintf(b, "%s:%s/%d;", id, t.stamp, offset)
+	}
+}

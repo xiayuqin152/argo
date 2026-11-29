@@ -1,0 +1,548 @@
+package providers
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode"
+
+	"loom/internal/agent/model"
+	"loom/internal/redact"
+)
+
+const TaskProtocolVersion = 1
+
+const (
+	OutcomeRunning       = "running"
+	OutcomeBlocked       = "blocked"
+	OutcomeReportedDone  = "reported_done"
+	OutcomePartial       = "partial"
+	OutcomeUnreported    = "unreported"
+	OutcomeProtocolError = "protocol_error"
+	OutcomeFailed        = "failed"
+	OutcomeCancelled     = "cancelled"
+	OutcomeUnsupported   = "unsupported"
+	maxTaskMessages      = 128
+	maxTaskFrame         = 8 << 10
+	maxTaskMeta          = 1 << 20
+)
+
+type TaskArtifact struct {
+	Path  string `json:"path"`
+	Label string `json:"label"`
+}
+
+type TaskQuestion struct {
+	Text     string `json:"text"`
+	Blocking bool   `json:"blocking"`
+}
+
+type TaskSource struct {
+	Retry    int    `json:"retry"`
+	Offset   int64  `json:"offset"`
+	Part     int    `json:"part"`
+	NativeID string `json:"native_id,omitempty"`
+}
+
+// TaskFrame is the only worker-authored wire shape. Identity and delivery
+// metadata are supplied by the native runner, never trusted from model text.
+type TaskFrame struct {
+	Version   int            `json:"v"`
+	Kind      string         `json:"kind"`
+	Summary   string         `json:"summary,omitempty"`
+	Question  *TaskQuestion  `json:"question,omitempty"`
+	Blockers  []string       `json:"blockers,omitempty"`
+	Report    *TaskReport    `json:"report,omitempty"`
+	Artifacts []TaskArtifact `json:"artifacts,omitempty"`
+	// ReportFile points a progress or result frame at a long report the
+	// worker writes as it goes (UT-08), relative to its workdir or absolute.
+	ReportFile string `json:"report_file,omitempty"`
+}
+
+type TaskMessage struct {
+	TaskFrame
+	ID     string     `json:"id"`
+	Seq    uint64     `json:"seq"`
+	At     time.Time  `json:"at"`
+	Source TaskSource `json:"source"`
+}
+
+// TaskCoordination is a bounded snapshot inside meta.json, committed with the
+// existing task lock. Progress is coalesced; important messages are retained.
+// After Error, valid progress/result messages are receipt evidence only:
+// TaskMeta.Report is not populated and the error still decides the outcome.
+type TaskCoordination struct {
+	Sequence       uint64        `json:"sequence"`
+	AckedThrough   uint64        `json:"acked_through"`
+	Progress       *TaskMessage  `json:"progress,omitempty"`
+	Messages       []TaskMessage `json:"messages"`
+	Error          string        `json:"error,omitempty"`
+	NativeComplete bool          `json:"native_complete"`
+}
+
+func strictJSON(text string, target any) error {
+	d := json.NewDecoder(strings.NewReader(text))
+	d.DisallowUnknownFields()
+	if err := d.Decode(target); err != nil {
+		return err
+	}
+	if err := d.Decode(new(any)); err != io.EOF {
+		return errors.New("expected one JSON object")
+	}
+	return nil
+}
+
+// Keep the decoder cause for structured diagnostics, while exposing only
+// schema-owned field names and fixed examples in task status/events.
+type taskFrameDecodeError struct {
+	cause   error
+	message string
+}
+
+func (e *taskFrameDecodeError) Error() string { return e.message }
+func (e *taskFrameDecodeError) Unwrap() error { return e.cause }
+
+func taskFrameJSONError(err error) error {
+	message := model.Clip(model.OneLine(redact.Text(err.Error())), 400)
+	var typeError *json.UnmarshalTypeError
+	switch {
+	case errors.As(err, &typeError):
+		message = "JSON 类型不匹配"
+		if field := taskFrameDiagnosticField(typeError.Field); field != "" {
+			message = "字段 " + field + " 类型不匹配"
+			if field == "report.changed" || strings.HasPrefix(field, "report.changed.") {
+				message += `；report.changed 必须是字符串路径数组，例如 "changed":["research/report.md"]`
+			}
+		}
+	case err.Error() == `json: unknown field "evidence"`:
+		message = `unknown field "evidence"；report.verified 每项只含 cmd（字符串）和 ok（布尔值），例如 "verified":[{"cmd":"go test ./...","ok":true}]`
+	case strings.HasPrefix(err.Error(), "json: unknown field "):
+		message = "json: unknown field ***"
+	}
+	return &taskFrameDecodeError{cause: err, message: "argo-task JSON: " + message}
+}
+
+func parseTaskFrame(text string) (*TaskFrame, error) {
+	text = strings.TrimSpace(text)
+	if !strings.HasPrefix(text, "```argo-task") {
+		return nil, nil
+	}
+	if len(text) > maxTaskFrame {
+		return nil, errors.New("argo-task frame exceeds 8 KiB")
+	}
+	const head = "```argo-task\n"
+	if !strings.HasPrefix(text, head) || !strings.HasSuffix(text, "\n```") {
+		return nil, errors.New("argo-task must be one complete fenced text part")
+	}
+	body := strings.TrimSuffix(strings.TrimPrefix(text, head), "\n```")
+	var frame TaskFrame
+	if err := strictJSON(body, &frame); err != nil {
+		return nil, taskFrameJSONError(err)
+	}
+	if frame.Version != TaskProtocolVersion {
+		return nil, fmt.Errorf("unsupported argo-task version %d", frame.Version)
+	}
+	if frame.Kind != "result" && strings.TrimSpace(frame.Summary) == "" {
+		return nil, errors.New("argo-task summary is required")
+	}
+	switch frame.Kind {
+	case "progress":
+		if frame.Question != nil || frame.Report != nil || len(frame.Blockers) > 0 || len(frame.Artifacts) > 0 {
+			return nil, errors.New("progress only accepts summary and report_file")
+		}
+	case "question":
+		if frame.Question == nil || !frame.Question.Blocking || strings.TrimSpace(frame.Question.Text) == "" || frame.Report != nil {
+			return nil, errors.New("question needs blocking=true and nonempty text")
+		}
+	case "blocked":
+		if len(frame.Blockers) == 0 || frame.Report != nil || frame.Question != nil {
+			return nil, errors.New("blocked needs blockers")
+		}
+	case "result":
+		if frame.Question != nil || len(frame.Blockers) > 0 {
+			return nil, errors.New("result must carry blockers in report")
+		}
+		if err := validateTaskReport(frame.Report); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("unknown argo-task kind %q", frame.Kind)
+	}
+	if frame.ReportFile != "" {
+		if frame.Kind != "progress" && frame.Kind != "result" {
+			return nil, errors.New("report_file belongs to progress or result")
+		}
+		if err := validateTaskPath(frame.ReportFile); err != nil {
+			return nil, err
+		}
+	}
+	for _, artifact := range frame.Artifacts {
+		if err := validateTaskPath(artifact.Path); err != nil {
+			return nil, err
+		}
+		if strings.ContainsFunc(artifact.Label, unicode.IsControl) {
+			return nil, errors.New("artifact label contains control characters")
+		}
+	}
+	return &frame, nil
+}
+
+func validateTaskPath(path string) error {
+	if strings.TrimSpace(path) == "" || strings.ContainsFunc(path, unicode.IsControl) {
+		return errors.New("artifact path is empty or contains control characters")
+	}
+	// References are file paths, never URLs or terminal commands. Absolute
+	// references confer no access; existing file-preview authorization applies.
+	if !filepath.IsAbs(path) {
+		clean := filepath.Clean(path)
+		if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+			return errors.New("invalid file reference: relative path escapes task workdir (../)；请使用获准工作树内的路径，例如 research/report.md；绝对路径引用不授予读取权限")
+		}
+		if strings.Contains(path, ":") {
+			return errors.New("invalid file reference: use a plain file path without URL, command or line annotation")
+		}
+	}
+	return nil
+}
+
+func validateTaskReport(r *TaskReport) error {
+	if r == nil {
+		return errors.New("result report is required")
+	}
+	if r.Status != "done" && r.Status != "partial" && r.Status != "blocked" {
+		return errors.New("report status must be done, partial or blocked")
+	}
+	if strings.TrimSpace(r.Summary) == "" {
+		return errors.New("report summary is required")
+	}
+	if r.Changed == nil || r.Commits == nil || r.Verified == nil || r.Assumptions == nil || r.Blockers == nil {
+		return errors.New("report arrays are required (use [] when empty)")
+	}
+	for _, path := range r.Changed {
+		if err := validateTaskPath(path); err != nil {
+			return err
+		}
+	}
+	for _, v := range r.Verified {
+		if strings.TrimSpace(v.Cmd) == "" {
+			return errors.New("verification cmd is required")
+		}
+	}
+	return nil
+}
+
+func taskOutcome(t TaskMeta) string {
+	if t.Status == TaskCancelled {
+		return OutcomeCancelled
+	}
+	if t.Status == TaskFailed || t.Status == TaskCrashed {
+		return OutcomeFailed
+	}
+	if t.ProtocolVersion != TaskProtocolVersion {
+		return OutcomeUnsupported
+	}
+	// A dependency block is a queue outcome, not a process failure (v1.33).
+	if t.BlockedReason != "" {
+		return OutcomeBlocked
+	}
+	c := t.Coordination
+	if c != nil && c.Error != "" {
+		return OutcomeProtocolError
+	}
+	if pendingTaskQuestion(t) != nil {
+		return OutcomeBlocked
+	}
+	if c != nil {
+		for _, m := range c.Messages {
+			if m.Source.Retry == t.Attempts && m.Kind == "blocked" {
+				return OutcomeBlocked
+			}
+		}
+	}
+	if !t.Ended() {
+		return OutcomeRunning
+	}
+	if c == nil || !c.NativeComplete || t.Report == nil {
+		return OutcomeUnreported
+	}
+	if t.Report.Status == "blocked" {
+		return OutcomeBlocked
+	}
+	if t.Report.Status != "done" || len(t.Report.Blockers) > 0 || len(t.Report.Verified) == 0 {
+		return OutcomePartial
+	}
+	for _, v := range t.Report.Verified {
+		if !v.OK {
+			return OutcomePartial
+		}
+	}
+	return OutcomeReportedDone
+}
+
+func pendingTaskQuestion(t TaskMeta) *TaskMessage {
+	if t.Coordination != nil {
+		for i := range t.Coordination.Messages {
+			m := &t.Coordination.Messages[i]
+			if m.Source.Retry == t.Attempts && m.Kind == "question" {
+				return m
+			}
+		}
+	}
+	return nil
+}
+
+// TaskAsk is what the execution waits on its lead (or, without a lead, the
+// user) for (FT20-05): its blocking question, else its blockers, else a
+// blocked report's blockers or summary; "" when it waits for nothing.
+func TaskAsk(t TaskMeta) string {
+	if q := pendingTaskQuestion(t); q != nil {
+		return model.Clean(q.Question.Text)
+	}
+	if c := t.Coordination; c != nil {
+		for _, m := range c.Messages {
+			if m.Source.Retry == t.Attempts && m.Kind == "blocked" {
+				return model.Clean(strings.Join(m.Blockers, "；"))
+			}
+		}
+	}
+	if r := t.Report; r != nil && r.Status == "blocked" {
+		if len(r.Blockers) > 0 {
+			return model.Clean(strings.Join(r.Blockers, "；"))
+		}
+		return model.Clean(r.Summary)
+	}
+	return ""
+}
+
+// TaskWaitsOnUser reports a task without a leader run that ended its round
+// waiting on the user's answer (FT20-05): nobody else will answer it, so it
+// is never "old" however long ago it ended (BG64-01). The page's
+// bgtasks-model waitingTasks is the same rule.
+func TaskWaitsOnUser(t TaskMeta) bool {
+	return t.Run == "" && t.Ended() && t.Outcome == OutcomeBlocked && !t.AutoPending && t.AutoNext == "" && TaskAsk(t) != ""
+}
+
+// UnacceptedTaskResult exposes a received result for inspection, never for
+// completion or scheduling. Report remains the accepted-report projection.
+func UnacceptedTaskResult(t TaskMeta) *TaskMessage {
+	if t.Report != nil || t.Coordination == nil || t.Coordination.Error == "" {
+		return nil
+	}
+	for i := range t.Coordination.Messages {
+		m := &t.Coordination.Messages[i]
+		if m.Kind == "result" && m.Source.Retry == t.Attempts {
+			return m
+		}
+	}
+	return nil
+}
+
+func appendTaskMessage(t *TaskMeta, frame TaskFrame, source TaskSource) {
+	if t.Coordination == nil {
+		t.Coordination = &TaskCoordination{Messages: []TaskMessage{}}
+	}
+	c := t.Coordination
+	unaccepted := c.Error != ""
+	if unaccepted && frame.Kind != "progress" && frame.Kind != "result" {
+		return
+	}
+	duplicateResult := frame.Kind == "result" && t.Report != nil
+	for _, old := range c.Messages {
+		if old.Source == source {
+			return
+		}
+		if frame.Kind == "result" && old.Kind == "result" && old.Source.Retry == source.Retry {
+			duplicateResult = true
+		}
+	}
+	if old := c.Progress; old != nil && old.Source == source {
+		return
+	}
+	if frame.Kind != "progress" && len(c.Messages) >= maxTaskMessages {
+		if c.Error == "" {
+			c.Error = "important message limit reached (128); messages retained"
+		}
+		return
+	}
+	if duplicateResult {
+		if c.Error == "" {
+			c.Error = "multiple result frames in one execution round"
+		}
+		return
+	}
+	if frame.Kind == "question" && pendingTaskQuestion(*t) != nil {
+		c.Error = "multiple blocking questions in one execution round"
+		return
+	}
+	c.Sequence++
+	m := TaskMessage{TaskFrame: frame, Seq: c.Sequence, ID: fmt.Sprintf("%s:r%d:%d", t.ID, t.Attempts, c.Sequence), At: time.Now().UTC(), Source: source}
+	previousProgress, previousFile := c.Progress, t.ReportFile
+	if frame.ReportFile != "" {
+		t.ReportFile = frame.ReportFile
+	}
+	if frame.Kind == "progress" {
+		c.Progress = &m
+	} else {
+		c.Messages = append(c.Messages, m)
+		if frame.Kind == "result" && !unaccepted {
+			t.Report = frame.Report
+		}
+	}
+	if b, err := json.MarshalIndent(t, "", "  "); err != nil || len(b) > maxTaskMeta {
+		if frame.Kind == "progress" {
+			c.Progress = previousProgress
+		} else {
+			c.Messages = c.Messages[:len(c.Messages)-1]
+			if frame.Kind == "result" && !unaccepted {
+				t.Report = nil
+			}
+		}
+		t.ReportFile = previousFile
+		if c.Error == "" {
+			c.Error = "task metadata limit reached (1 MiB); previous messages retained"
+		}
+		return
+	}
+}
+
+func taskRunMatches(t TaskMeta, run string) error {
+	if t.Run != run {
+		if t.Run == "" || run == "" {
+			return fmt.Errorf("task %s belongs to run %q, not %q", t.ID, t.Run, run)
+		}
+		runs, err := TeamRuns(run)
+		if err != nil {
+			return err
+		}
+		if !runs[t.Run] {
+			return fmt.Errorf("task %s belongs to run %q, not %q", t.ID, t.Run, run)
+		}
+	}
+	return nil
+}
+
+// AckTask confirms collection of a message identity, never acceptance of work.
+// Embedding execution identity in through prevents cross-task numeric cursors.
+func AckTask(id, through, run string) (TaskMeta, error) {
+	verified, err := TaskRunIdentity(os.Getpid(), run, "")
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	run = verified
+	var result TaskMeta
+	err = withTaskLock(id, func() error {
+		t, err := ReadTask(id)
+		if err != nil {
+			return err
+		}
+		if err := taskRunMatches(t, run); err != nil {
+			return err
+		}
+		if t.ProtocolVersion != TaskProtocolVersion || t.Coordination == nil {
+			return errors.New("task does not support message acknowledgment")
+		}
+		var seq uint64
+		for _, m := range t.Coordination.Messages {
+			if m.ID == through {
+				seq = m.Seq
+				break
+			}
+		}
+		if seq == 0 {
+			return errors.New("unknown message identity (wrong execution or future message)")
+		}
+		if seq > t.Coordination.AckedThrough {
+			t.Coordination.AckedThrough = seq
+			if err := writeTask(t); err != nil {
+				return err
+			}
+		}
+		result = t
+		return nil
+	})
+	return result, err
+}
+
+func AnswerTask(id, question, text, run, executable string) (TaskMeta, error) {
+	verified, err := TaskRunIdentity(os.Getpid(), run, "")
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	run = verified
+	t, err := ReadTask(id)
+	if err != nil {
+		return t, err
+	}
+	if err := taskRunMatches(t, run); err != nil {
+		return TaskMeta{}, err
+	}
+	return sendTask(id, text, question, executable, false)
+}
+
+type TaskEvents struct {
+	ParentTaskID *string       `json:"parent_task_id"`
+	Level        *int          `json:"level"`
+	Depth        *int          `json:"depth"`
+	ID           string        `json:"id"`
+	TaskID       string        `json:"task_id"`
+	Status       string        `json:"status"`
+	Outcome      string        `json:"outcome"`
+	Error        string        `json:"error,omitempty"`
+	Messages     []TaskMessage `json:"messages"`
+	Progress     *TaskMessage  `json:"progress,omitempty"`
+	Cursor       uint64        `json:"cursor"`
+	AckedThrough uint64        `json:"acked_through"`
+}
+
+func EventsTask(id string, after uint64, timeout time.Duration) (TaskEvents, error) {
+	deadline := time.Now().Add(timeout)
+	ctx := context.Background()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	for {
+		t, err := RefreshTaskContext(ctx, id)
+		if ctx.Err() == context.DeadlineExceeded && errors.Is(err, ctx.Err()) {
+			// Return the current cursor/ack snapshot without waiting for a
+			// convergence writer after the observation budget has expired.
+			t, err = ReadTask(id)
+		}
+		if err != nil {
+			return TaskEvents{}, err
+		}
+		view := TaskEvents{ParentTaskID: t.ParentTaskID, Level: t.Level, Depth: t.Level, ID: t.ID, TaskID: t.TaskID, Status: t.Status, Outcome: t.Outcome, Messages: []TaskMessage{}}
+		view.Error = t.Error
+		if t.ProtocolVersion != TaskProtocolVersion {
+			return view, errors.New("historical task uses an unsupported protocol; original files are retained")
+		}
+		if c := t.Coordination; c != nil {
+			if c.Error != "" {
+				view.Error = c.Error
+			}
+			view.Cursor, view.AckedThrough, view.Progress = c.Sequence, c.AckedThrough, c.Progress
+			for _, m := range c.Messages {
+				if m.Seq > after {
+					view.Messages = append(view.Messages, m)
+				}
+			}
+		}
+		if after > view.Cursor {
+			return view, fmt.Errorf("cursor is ahead of execution %s (cursor=%d, after=%d); for a new round, resume with --after 0", view.ID, view.Cursor, after)
+		}
+		if view.Cursor > after || t.Ended() || t.Outcome != OutcomeRunning || timeout == 0 {
+			return view, nil
+		}
+		if timeout > 0 && !time.Now().Before(deadline) {
+			return view, ErrWaitTimeout
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}

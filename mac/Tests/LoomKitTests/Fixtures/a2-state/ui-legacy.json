@@ -1,0 +1,12 @@
+{
+  "source": {
+    "v0": "760a0346^ web/js",
+    "v1": "760a0346 web/js"
+  },
+  "records": {
+    "loom.ws.ws-v0-closed": "{\"ctx\":\"root:/home/u/alpha\",\"contexts\":{\"root:/home/u/alpha\":{\"tabs\":[{\"id\":\"tab-1\",\"tree\":{\"k\":\"t1\"},\"focus\":\"t1\"}],\"active\":\"tab-1\",\"lastRoot\":\"/home/u/alpha\"}},\"sizes\":{\"sidebar\":280,\"code\":0.46},\"codeHidden\":true,\"sidebarHidden\":false,\"selected\":[],\"moreOpen\":false,\"collapsed\":[],\"follow\":{}}",
+    "loom.ws.ws-v0-open": "{\"ctx\":\"root:/home/u/alpha\",\"contexts\":{},\"sizes\":{\"sidebar\":280,\"code\":0.46},\"codeHidden\":false,\"sidebarHidden\":false,\"selected\":[],\"moreOpen\":false,\"collapsed\":[],\"follow\":{}}",
+    "loom.ws.ws-v1-open": "{\"ctx\":\"root:/home/u/beta\",\"contexts\":{\"root:/home/u/beta\":{\"tabs\":[],\"active\":null,\"lastRoot\":null,\"editor\":{\"open\":true,\"root\":\"/home/u/beta\"}}},\"sizes\":{\"sidebar\":280,\"code\":0.46},\"codeHidden\":false,\"editorState\":1,\"sidebarHidden\":false,\"selected\":[],\"moreOpen\":false,\"collapsed\":[],\"follow\":{}}",
+    "loom.ws.ws-v1-closed": "{\"ctx\":\"root:/home/u/alpha\",\"contexts\":{\"root:/home/u/alpha\":{\"tabs\":[],\"active\":null,\"lastRoot\":null,\"editor\":{\"open\":false,\"root\":\"/home/u/alpha\"}}},\"sizes\":{\"sidebar\":280,\"code\":0.46},\"codeHidden\":false,\"editorState\":1,\"sidebarHidden\":false,\"selected\":[],\"moreOpen\":false,\"collapsed\":[],\"follow\":{}}"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "enabled": true,
+  "time": "19:30",
+  "targets": [
+    "t1"
+  ],
+  "onlyWhenContent": true
+}

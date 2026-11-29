@@ -1,0 +1,138 @@
+/* Worktree management (docs/api.md v1.44): one compact dialog, no permanent
+   panel. Uses the app.css tokens. */
+
+.dialog.wt-dialog { width: min(1120px, 96vw); }
+.wt-body { display: flex; flex-direction: column; gap: 6px; min-height: 220px; }
+.wt-toolbar { display: flex; flex-direction: column; gap: 6px; }
+.wt-toolbar-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.wt-toolbar-row .fill { flex: 1; min-width: 8px; }
+.wt-toolbar .btn.sm { height: auto; min-height: 24px; }
+.wt-project-label { font-size: var(--fs-md); color: var(--muted-foreground); }
+.wt-project { min-width: 140px; max-width: 260px; }
+.wt-filters { display: flex; flex-wrap: wrap; gap: 4px; }
+.wt-filter.on { background: var(--secondary); border-color: var(--accent); }
+.wt-summary { font-size: var(--fs-md); color: var(--muted-foreground); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wt-check { display: flex; align-items: center; gap: 6px; font-size: var(--fs-md); color: var(--muted-foreground); }
+.wt-body .error-text:empty { display: none; }
+.wt-scroll { overflow-x: auto; }
+.wt-table { width: 100%; border-collapse: collapse; font-size: var(--fs-md); table-layout: auto; }
+.wt-table th { text-align: left; font-weight: 500; color: var(--muted-foreground); padding: 2px 6px 4px; white-space: nowrap; }
+.wt-table td { padding: 5px 6px; border-top: 1px solid var(--border); vertical-align: middle; white-space: nowrap; }
+.wt-table td.num { text-align: right; font: var(--fs-md) var(--font-mono); }
+.wt-table tr.main td { background: color-mix(in srgb, var(--secondary) 45%, transparent); }
+.wt-table tr.invalid td { opacity: .72; }
+.wt-path-cell { max-width: 340px; min-width: 180px; }
+.wt-path { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.wt-path svg { width: 13px; height: 13px; flex: none; color: var(--muted-foreground); }
+.wt-repo { color: var(--muted-foreground); flex: none; }
+.wt-proj { color: var(--muted-foreground); font-size: var(--fs-sm); border: 1px solid var(--border); border-radius: 999px; padding: 0 5px; flex: none; }
+.wt-name { font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.wt-branch { display: inline-flex; align-items: center; gap: 3px; color: var(--muted-foreground); font: var(--fs-sm) var(--font-mono); overflow: hidden; text-overflow: ellipsis; max-width: 150px; flex: none; }
+.wt-branch svg { width: 11px; height: 11px; }
+.wt-reasons { color: var(--muted-foreground); font-size: var(--fs-sm); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; }
+.wt-reasons.wt-sparse { color: var(--status-warn); }
+/* Processes outside Argo working in the checkout (2026-11): name · pid · host ·
+   idle. An Agent is the blocking one; the others ask for a confirmation. */
+.wt-occupants { display: flex; flex-wrap: wrap; gap: 2px 8px; margin-top: 2px; font-size: var(--fs-sm); color: var(--muted-foreground); }
+.wt-occupant { display: inline-flex; align-items: center; gap: 4px; }
+.wt-occupant::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: var(--muted-foreground); opacity: .6; flex: none; }
+.wt-occupant.agent { color: var(--foreground); }
+.wt-occupant.agent::before { background: var(--status-warn); opacity: 1; }
+.wt-occupants-unknown { color: var(--status-warn); }
+.wt-sparse-note { color: var(--status-warn); }
+/* 稀疏检出预设（2026-11）：name + one directory per line, remove. */
+.wt-presets { display: flex; flex-direction: column; gap: 6px; }
+.wt-preset-row { display: grid; grid-template-columns: 12rem minmax(0, 1fr) auto; gap: 6px; align-items: start; }
+.wt-preset-row input, .wt-preset-row textarea { min-width: 0; }
+.wt-badge { display: inline-block; border: 1px solid var(--border); border-radius: 999px; padding: 0 7px; font-size: var(--fs-sm); line-height: 17px; white-space: nowrap; }
+.wt-badge.ok { color: var(--status-ok); border-color: color-mix(in srgb, var(--status-ok) 55%, var(--border)); }
+.wt-badge.warn { color: var(--foreground); border-color: color-mix(in srgb, var(--status-warn) 45%, var(--border)); }
+.wt-badge.dim { color: var(--muted-foreground); }
+.wt-assoc { max-width: 190px; overflow: hidden; text-overflow: ellipsis; color: var(--muted-foreground); }
+.wt-actions { text-align: right; }
+.wt-actions .hint { color: var(--muted-foreground); font-size: var(--fs-sm); }
+.wt-empty { padding: 24px 8px; text-align: center; color: var(--muted-foreground); font-size: var(--fs-md); }
+
+/* W-06 search / sort / repository groups */
+.wt-toolbar .wt-search { flex: 1 1 200px; width: auto; min-width: 140px; max-width: 320px; }
+.wt-toolbar .wt-sort { flex: none; width: auto; min-width: 0; }
+.wt-table tr.wt-group td { padding: 6px 2px 3px; border-top: 1px solid var(--border); background: transparent; }
+.wt-group-toggle { display: inline-flex; align-items: center; gap: 5px; border: 0; background: none; color: var(--foreground); font: inherit; font-size: var(--fs-md); font-weight: 500; padding: 1px 4px; border-radius: var(--radius-xs); cursor: pointer; }
+.wt-group-toggle:hover { background: var(--secondary); }
+.wt-group-toggle svg { width: 12px; height: 12px; color: var(--muted-foreground); }
+.wt-group-count { color: var(--muted-foreground); font-weight: 400; font-size: var(--fs-sm); }
+.wt-review-files { font-family: var(--font-mono); }
+
+/* Confirmation */
+.wt-confirm code { font: var(--fs-md) var(--font-mono); word-break: break-all; }
+.wt-confirm .bad { color: var(--destructive); }
+.wt-files { margin: 4px 0; padding-left: 18px; max-height: 150px; overflow: auto; font-size: var(--fs-md); }
+.wt-files li { line-height: 1.55; }
+
+@media (max-width: 1080px) {
+  .wt-col-size, .wt-col-time, .wt-assoc, th.wt-assoc-col { display: none; }
+  .wt-path-cell { max-width: 250px; }
+  .wt-assoc { max-width: 130px; }
+}
+
+/* v1.43 integration: port segment / initialisation state in the manager. */
+.wt-setup-cell { white-space: nowrap; }
+.wt-port { font: var(--fs-sm) var(--font-mono); color: var(--muted-foreground); }
+.wt-setup-cell .wt-badge { margin-left: 4px; }
+.wt-retry { margin-left: 4px; height: 20px; padding: 0 6px; font-size: var(--fs-sm); }
+.wt-archive-note { color: var(--muted-foreground); font-size: var(--fs-md); }
+.wt-archive-note code { font: var(--fs-sm) var(--font-mono); word-break: break-all; }
+.wt-archive-item { margin-top: 7px; padding-top: 6px; border-top: 1px solid var(--border); }
+.wt-archive-item p { margin: 2px 0; }
+.wt-archive-log { max-height: 140px; overflow: auto; margin: 4px 0 0; padding: 5px 7px; border: 1px solid var(--border); border-radius: var(--radius-xs);
+  background: var(--surface-canvas); color: var(--muted-foreground); font: var(--fs-sm) var(--font-mono); white-space: pre-wrap; word-break: break-all; }
+
+/* Non-Git protection review: a top-anchored dialog, never a centre-screen
+   modal. Each row is an explicit delete/keep decision with grouped evidence. */
+.dialog.wt-review-dialog { width: min(860px, 94vw); }
+.wt-review { display: flex; flex-direction: column; gap: 8px; }
+.wt-review-row { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 7px 9px; }
+.wt-review-choice { display: flex; align-items: flex-start; gap: 8px; color: var(--foreground); cursor: pointer; }
+.wt-review-choice input { margin-top: 3px; flex: none; }
+.wt-review-path { min-width: 0; flex: 1; }
+.wt-review-choice .wt-badge { flex: none; }
+.wt-keep-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 5px 12px; margin: 5px 0 3px 24px; }
+.wt-keep-group { min-width: 0; font-size: var(--fs-md); }
+.wt-keep-group summary { color: var(--foreground); cursor: pointer; font-weight: 500; }
+.wt-keep-group[data-kind="editor"] summary, .wt-keep-group[data-kind="review"] summary { color: var(--status-warn); }
+.wt-keep-items { color: var(--muted-foreground); overflow-wrap: anywhere; }
+.wt-expected-head { font-family: var(--font-mono); }
+
+/* FT139-01 saved commits */
+.wt-rescued .wt-actions .btn + .btn { margin-left: 4px; }
+
+/* External worktrees (2026-11-10): scan roots and per-tree visibility. */
+.wt-ext-head { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+.wt-ext-title { font-weight: 500; font-size: var(--fs-md); }
+.wt-scan-roots { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 8px; }
+.wt-scan-root { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--border); border-radius: 999px; padding: 2px 4px 2px 9px; background: var(--secondary); max-width: 100%; }
+.wt-scan-root code { font: var(--fs-sm) var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 320px; }
+.wt-scan-remove { border: 0; background: none; padding: 1px; color: var(--muted-foreground); border-radius: 50%; }
+.wt-scan-remove:hover { color: var(--destructive); background: var(--background); }
+.wt-scan-remove svg { width: 12px; height: 12px; }
+.wt-ext-actions { text-align: right; white-space: nowrap; }
+.wt-ext-actions .btn + .btn { margin-left: 4px; }
+tr.wt-ext-row.invalid td { opacity: .72; }
+.wt-badge.ok { color: var(--status-ok); border-color: color-mix(in srgb, var(--status-ok) 55%, var(--border)); }
+@media (max-width: 1080px) {
+  .wt-scan-root code { max-width: 200px; }
+}
+
+/* Merge precheck + same-file warnings (featscan4 #5). */
+.wt-col-precheck { white-space: nowrap; }
+.wt-badge.warn { color: var(--status-warn); border-color: color-mix(in srgb, var(--status-warn) 55%, var(--border)); }
+.wt-reasons.wt-samefile { color: var(--status-warn); }
+.wt-precheck-summary { font-size: var(--fs-md); color: var(--muted-foreground); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wt-precheck-summary.ok { color: var(--status-ok); }
+.wt-precheck-summary.warn { color: var(--status-warn); }
+.wt-precheck-warning { font-size: var(--fs-md); color: var(--status-warn); white-space: nowrap; }
+.wt-precheck-warning[hidden] { display: none; }
+/* Sidebar pills: reuse count-pill geometry, warn tone for conflicts/overlaps. */
+.wt-pre-pills { display: inline-flex; align-items: center; gap: 4px; }
+.count-pill.wt-pre-pill.warn { color: var(--status-warn); border: 1px solid color-mix(in srgb, var(--status-warn) 45%, var(--border)); background: transparent; }
+.count-pill.wt-pre-pill.ok { color: var(--status-ok); }

@@ -1,0 +1,37 @@
+{
+  "comment": "R4-3: the page's terminalSignal bridge message. web/dev/test/termsignal.test.mjs builds `message` from `input` with the page code and requires deep equality; e2e-agent-discovery.mjs checks the real page posts the same keys; AgentNotificationsTests decodes `message` as the shell's WKScriptMessage body and requires `notice`. `notify` (FT18-01) is the terminal's workspace level, which the shell applies to its switches.",
+  "cases": [
+    {
+      "input": {
+        "terminal": "term-opencode",
+        "unmanaged": { "state": "waiting", "name": "OpenCode", "engine": "other", "stateText": "等你回答", "cwd": "/home/dev/payments/" },
+        "cwd": "/home/dev/ignored"
+      },
+      "message": { "type": "terminalSignal", "kind": "waiting", "manualAgent": true, "terminal": "term-opencode", "title": "OpenCode 在等你回答", "body": "payments · 手动启动" },
+      "notice": { "identifier": "loom.terminal.{host}.term-opencode.waiting", "kind": "waiting", "threadIdentifier": "{host}.term-opencode" }
+    },
+    {
+      "input": {
+        "terminal": "term-codex",
+        "unmanaged": { "state": "done", "name": "codex", "engine": "codex", "stateText": "已完成" },
+        "cwd": "/home/dev/login"
+      },
+      "message": { "type": "terminalSignal", "kind": "done", "manualAgent": true, "terminal": "term-codex", "title": "Codex 完成了", "body": "login · 手动启动" },
+      "notice": { "identifier": "loom.terminal.{host}.term-codex.done", "kind": "done", "threadIdentifier": "{host}.term-codex" }
+    },
+    {
+      "input": {
+        "terminal": "term-gemini",
+        "unmanaged": { "state": "waiting", "name": "gemini", "engine": "other", "stateText": "等你回答" },
+        "cwd": "/home/dev/infra",
+        "notify": "all"
+      },
+      "message": { "type": "terminalSignal", "kind": "waiting", "manualAgent": true, "terminal": "term-gemini", "title": "Gemini CLI 在等你回答", "body": "infra · 手动启动", "notify": "all" },
+      "notice": { "identifier": "loom.terminal.{host}.term-gemini.waiting", "kind": "waiting", "threadIdentifier": "{host}.term-gemini" }
+    }
+  ],
+  "silent": [
+    { "terminal": "term-working", "unmanaged": { "state": "working", "name": "codex", "stateText": "运行中" }, "cwd": "/home/dev/login" },
+    { "terminal": "term-stopped", "unmanaged": { "state": "done", "name": "codex", "stateText": "已退出" }, "cwd": "/home/dev/login" }
+  ]
+}

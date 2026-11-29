@@ -1,0 +1,838 @@
+package index
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func newTestManager(t *testing.T, cacheDir string) *Manager {
+	t.Helper()
+	if cacheDir == "" {
+		cacheDir = t.TempDir()
+	}
+	m, err := NewManager(Options{CacheDir: cacheDir, Workers: 2, SaveDelay: 20 * time.Millisecond, HeadCheckInterval: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+	return m
+}
+
+func writeFiles(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for p, content := range files {
+		abs := filepath.Join(root, filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func waitRoots(t *testing.T, m *Manager, roots ...string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := m.Wait(ctx, roots...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func build(t *testing.T, m *Manager, roots ...string) {
+	t.Helper()
+	for _, r := range roots {
+		if err := m.Ensure(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitRoots(t, m, roots...)
+}
+
+// names returns the symbol names of a root, sorted.
+func names(m *Manager, root string) []string {
+	r, _ := m.runner(root, false)
+	if r == nil {
+		return nil
+	}
+	var out []string
+	for _, f := range r.idx.snap.Load().files {
+		for _, e := range f.syms {
+			out = append(out, e.name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func has(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func needGit(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+}
+
+func git(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "HOME="+dir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+// tree lists every path under root with size and mtime, to prove indexing
+// writes nothing into the root.
+func tree(t *testing.T, root string) string {
+	t.Helper()
+	var b strings.Builder
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			fmt.Fprintf(&b, "%s/\n", p)
+			return nil
+		}
+		fmt.Fprintf(&b, "%s %d %d\n", p, info.Size(), info.ModTime().UnixNano())
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+func TestWalkRootSkipRules(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"a.go":                    "package a\nfunc Visible() {}\n",
+		"README.md":               "# Workspace Files\n",
+		".hidden/h.go":            "package h\nfunc HiddenDir() {}\n",
+		"node_modules/m/index.js": "function InNodeModules() {}\n",
+		"repos/svc/main/.git":     "gitdir: /nowhere\n",
+		"repos/svc/main/s.go":     "package s\nfunc NestedCheckout() {}\n",
+		"repos/svc/notes.md":      "# Repo Notes\n",
+		"bin.go":                  "package b\nfunc Binary() {}\x00\n",
+		"big.go":                  "package big\nfunc TooBig() {}\n" + strings.Repeat("// pad\n", (1<<20)/7+1),
+		"data.bin":                "func NoLanguage() {}",
+	})
+	if err := os.Symlink(filepath.Join(root, "a.go"), filepath.Join(root, "link.go")); err != nil {
+		t.Fatal(err)
+	}
+	before := tree(t, root)
+	m := newTestManager(t, "")
+	build(t, m, root)
+	got := names(m, root)
+	for _, want := range []string{"Visible", "Workspace Files", "Repo Notes"} {
+		if !has(got, want) {
+			t.Errorf("missing %s in %v", want, got)
+		}
+	}
+	for _, bad := range []string{"HiddenDir", "InNodeModules", "NestedCheckout", "Binary", "TooBig", "NoLanguage"} {
+		if has(got, bad) {
+			t.Errorf("unexpected %s", bad)
+		}
+	}
+	if n := strings.Count(strings.Join(got, ","), "Visible"); n != 1 {
+		t.Errorf("symlink followed: Visible x%d", n)
+	}
+	if after := tree(t, root); after != before {
+		t.Errorf("index wrote into the root:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+	st := m.Status([]string{root})[0]
+	if st.State != StateReady || st.Symbols != len(got) || st.Done != st.Total || st.Updated.IsZero() {
+		t.Errorf("status %+v", st)
+	}
+	// big.go and bin.go are recorded (no symbols) so they are not re-read.
+	if st.Files != 5 {
+		t.Errorf("files = %d, want 5 (a.go README.md notes.md bin.go big.go)", st.Files)
+	}
+}
+
+func TestGitRootListing(t *testing.T) {
+	needGit(t)
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		".gitignore":      "build/\n*.gen.go\n",
+		"tracked.go":      "package p\nfunc Tracked() {}\n",
+		"build/out.go":    "package b\nfunc IgnoredDir() {}\n",
+		"x.gen.go":        "package p\nfunc IgnoredGlob() {}\n",
+		"sub/untracked.h": "class Untracked {};\n",
+	})
+	git(t, root, "init", "-q")
+	git(t, root, "add", "tracked.go", ".gitignore")
+	git(t, root, "commit", "-q", "-m", "init")
+	before := tree(t, root)
+	m := newTestManager(t, "")
+	build(t, m, root)
+	got := names(m, root)
+	if !has(got, "Tracked") || !has(got, "Untracked") {
+		t.Errorf("missing tracked/untracked symbols: %v", got)
+	}
+	if has(got, "IgnoredDir") || has(got, "IgnoredGlob") {
+		t.Errorf("ignored files indexed: %v", got)
+	}
+	if after := tree(t, root); after != before {
+		t.Errorf("index wrote into the git root")
+	}
+}
+
+func TestIncrementalUpdate(t *testing.T) {
+	needGit(t)
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		".gitignore": "*.log.go\n",
+		"a.go":       "package a\nfunc Alpha() {}\n",
+		"b.go":       "package a\nfunc Beta() {}\n",
+	})
+	git(t, root, "init", "-q")
+	m := newTestManager(t, "")
+	build(t, m, root)
+	r, _ := m.runner(root, false)
+	fileB := func() *fileData {
+		for _, f := range r.idx.snap.Load().files {
+			if f.path == "b.go" {
+				return f
+			}
+		}
+		return nil
+	}
+	oldB := fileB()
+
+	// Modify a.go, add a new directory, add an ignored file, keep b.go.
+	writeFiles(t, root, map[string]string{
+		"a.go":          "package a\nfunc AlphaRenamed() {}\nfunc Gamma() {}\n",
+		"newdir/n.py":   "def new_function():\n    pass\n",
+		"skip.log.go":   "package a\nfunc Ignored() {}\n",
+		"newdir/x.json": "{}",
+	})
+	if err := m.Update(root, []string{filepath.Join(root, "a.go"), filepath.Join(root, "b.go"), filepath.Join(root, "newdir"), "skip.log.go", "/elsewhere/outside.go"}); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, root)
+	got := names(m, root)
+	for _, want := range []string{"AlphaRenamed", "Gamma", "Beta", "new_function"} {
+		if !has(got, want) {
+			t.Errorf("missing %s in %v", want, got)
+		}
+	}
+	if has(got, "Alpha") || has(got, "Ignored") {
+		t.Errorf("stale or ignored symbols: %v", got)
+	}
+	if fileB() != oldB {
+		t.Error("unchanged b.go was re-extracted")
+	}
+
+	// Delete through a directory event and a file event.
+	if err := os.RemoveAll(filepath.Join(root, "newdir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "b.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Update(root, []string{filepath.Join(root, "newdir"), filepath.Join(root, "b.go")}); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, root)
+	got = names(m, root)
+	if has(got, "new_function") || has(got, "Beta") {
+		t.Errorf("deleted files still indexed: %v", got)
+	}
+	if st := m.Status([]string{root})[0]; st.Files != 1 {
+		t.Errorf("files = %d, want 1", st.Files)
+	}
+}
+
+func TestRefreshAfterBranchSwitch(t *testing.T) {
+	needGit(t)
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{"main.go": "package p\nfunc OnMain() {}\n"})
+	git(t, root, "init", "-q")
+	git(t, root, "add", ".")
+	git(t, root, "commit", "-q", "-m", "main")
+	git(t, root, "checkout", "-q", "-b", "feature")
+	git(t, root, "rm", "-q", "main.go")
+	writeFiles(t, root, map[string]string{"feature.go": "package p\nfunc OnFeature() {}\n"})
+	git(t, root, "add", ".")
+	git(t, root, "commit", "-q", "-m", "feature")
+	git(t, root, "checkout", "-q", "main")
+
+	m := newTestManager(t, "")
+	build(t, m, root)
+	if got := names(m, root); !has(got, "OnMain") || has(got, "OnFeature") {
+		t.Fatalf("on main: %v", got)
+	}
+	git(t, root, "checkout", "-q", "feature")
+	time.Sleep(5 * time.Millisecond) // > HeadCheckInterval
+	// No Update/Refresh call: Ensure notices that HEAD moved.
+	if err := m.Ensure(root); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, root)
+	if got := names(m, root); has(got, "OnMain") || !has(got, "OnFeature") {
+		t.Fatalf("after checkout: %v", got)
+	}
+}
+
+func TestGitHeadFingerprintWorktree(t *testing.T) {
+	needGit(t)
+	dir := t.TempDir()
+	main := filepath.Join(dir, "main")
+	writeFiles(t, main, map[string]string{"a.go": "package a\n"})
+	git(t, main, "init", "-q")
+	git(t, main, "add", ".")
+	git(t, main, "commit", "-q", "-m", "one")
+	wt := filepath.Join(dir, "wt")
+	git(t, main, "worktree", "add", "-q", "-b", "task", wt)
+	h1 := gitHeadFingerprint(wt)
+	writeFiles(t, wt, map[string]string{"b.go": "package a\n"})
+	git(t, wt, "add", ".")
+	git(t, wt, "commit", "-q", "-m", "two")
+	h2 := gitHeadFingerprint(wt)
+	if h1 == "" || h1 == h2 {
+		t.Fatalf("worktree fingerprint did not change: %q %q", h1, h2)
+	}
+	if gitHeadFingerprint(dir) != "" {
+		t.Fatal("non-git dir has a fingerprint")
+	}
+}
+
+func TestPersistence(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{"a.go": "package a\nfunc Persisted() {}\n"})
+	cache := t.TempDir()
+	m := newTestManager(t, cache)
+	build(t, m, root)
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := cachePath(cache, root)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("cache mode %v", info.Mode().Perm())
+	}
+	if filepath.Dir(filepath.Dir(path)) != cache || len(filepath.Base(filepath.Dir(path))) != 16 {
+		t.Errorf("cache path layout %s", path)
+	}
+
+	// Same size and mtime with different content: a reloaded index keeps
+	// the cached symbols, proving the file is not read again.
+	a := filepath.Join(root, "a.go")
+	st, _ := os.Stat(a)
+	if err := os.WriteFile(a, []byte("package a\nfunc Rewritten() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(a, st.ModTime(), st.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	m2 := newTestManager(t, cache)
+	build(t, m2, root)
+	if got := names(m2, root); !has(got, "Persisted") {
+		t.Fatalf("cache not used: %v", got)
+	}
+	m2.Close()
+
+	// A corrupt cache is rebuilt from the files.
+	if err := os.WriteFile(path, []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m3 := newTestManager(t, cache)
+	build(t, m3, root)
+	if got := names(m3, root); !has(got, "Rewritten") {
+		t.Fatalf("corrupt cache not rebuilt: %v", got)
+	}
+}
+
+func TestStoreRoundTripAndValidation(t *testing.T) {
+	files := []*fileData{
+		{path: "a.go", lang: LangGo, mtime: 123, size: 45, syms: toEntries([]Symbol{{Name: "Run", Kind: KindMethod, Container: "Node", Line: 3, Column: 7}, {Name: "Node", Kind: KindStruct, Line: 1, Column: 6}})},
+		{path: "big.go", lang: LangGo, mtime: -1, size: 2 << 20},
+	}
+	data := encodeIndex("/r", files)
+	got, err := decodeIndex("/r", data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || len(got["a.go"].syms) != 2 || got["big.go"].size != 2<<20 || got["a.go"].mtime != 123 {
+		t.Fatalf("round trip: %+v", got)
+	}
+	e := got["a.go"].syms[0]
+	if e.name != "Run" || e.container != "Node" || e.kind != KindMethod || e.line != 3 || e.col != 7 || e.mask != charMask("run") {
+		t.Fatalf("entry: %+v", e)
+	}
+	if _, err := decodeIndex("/other", data); !errors.Is(err, errIncompatible) {
+		t.Error("root mismatch accepted")
+	}
+	bad := bytes.Clone(data)
+	bad[len(storeMagic)] = formatVersion + 1
+	if _, err := decodeIndex("/r", bad); !errors.Is(err, errIncompatible) {
+		t.Error("version mismatch accepted")
+	}
+	for _, cut := range []int{0, 5, len(data) / 2, len(data) - 1} {
+		if _, err := decodeIndex("/r", data[:cut]); !errors.Is(err, errIncompatible) {
+			t.Errorf("truncated at %d accepted", cut)
+		}
+	}
+	flip := bytes.Clone(data)
+	flip[len(flip)/2] ^= 0xff
+	if _, err := decodeIndex("/r", flip); !errors.Is(err, errIncompatible) {
+		t.Error("bit flip accepted")
+	}
+}
+
+func TestCancelAndResume(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{}
+	for i := 0; i < 1500; i++ {
+		files[fmt.Sprintf("d%02d/f%04d.go", i%20, i)] = fmt.Sprintf("package d\nfunc F%04d() {}\n", i)
+	}
+	writeFiles(t, root, files)
+	cfg := &config{cacheDir: t.TempDir(), maxFiles: 200000, maxFileSize: 1 << 20, workers: 2, tokens: make(chan struct{}, 2)}
+	x := newRootIndex(root, cfg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		for x.done.Load() < 50 {
+			time.Sleep(100 * time.Microsecond)
+		}
+		cancel()
+	}()
+	err := x.sync(ctx, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("sync = %v, want canceled", err)
+	}
+	st := x.status()
+	if st.State == StateError || st.Total != 1500 || st.Done >= 1500 || st.Files == 0 {
+		t.Fatalf("after cancel: %+v", st)
+	}
+	if err := x.sync(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if st := x.status(); st.State != StateReady || st.Files != 1500 || st.Symbols != 1500 {
+		t.Fatalf("after resume: %+v", st)
+	}
+
+	// Close while a manager is indexing returns promptly.
+	m := newTestManager(t, "")
+	_ = m.Ensure(root)
+	start := time.Now()
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("Close took %s", d)
+	}
+	if err := m.Ensure(root); !errors.Is(err, errClosed) {
+		t.Fatalf("Ensure after Close = %v", err)
+	}
+}
+
+func TestConcurrentQueriesDuringUpdates(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{}
+	for i := 0; i < 200; i++ {
+		files[fmt.Sprintf("p/f%03d.go", i)] = fmt.Sprintf("package p\nfunc Handle%03d() {}\ntype Arbiter%03d struct{ Field int }\n", i, i)
+	}
+	writeFiles(t, root, files)
+	m := newTestManager(t, "")
+	build(t, m, root)
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			src := []byte("package p\nfunc x() { Handle001() }\n")
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if res, err := m.Symbols(ctx, "Handle", []string{root}, 20); err != nil || len(res) == 0 {
+					t.Errorf("Symbols: %v %d", err, len(res))
+					return
+				}
+				if _, err := m.Definition(ctx, filepath.Join(root, "p/q.go"), src, 2, 12, []string{root}); err != nil {
+					t.Error(err)
+					return
+				}
+				m.Status([]string{root})
+			}
+		}()
+	}
+	for i := 0; i < 30; i++ {
+		p := filepath.Join(root, fmt.Sprintf("p/f%03d.go", i))
+		writeFiles(t, root, map[string]string{fmt.Sprintf("p/f%03d.go", i): fmt.Sprintf("package p\nfunc Handle%03dV2() {}\n", i)})
+		_ = m.Update(root, []string{p})
+		if i%10 == 0 {
+			_ = m.Refresh(root)
+		}
+	}
+	waitRoots(t, m, root)
+	close(stop)
+	wg.Wait()
+	if got := names(m, root); !has(got, "Handle029V2") || has(got, "Handle029") {
+		t.Fatalf("updates lost")
+	}
+}
+
+func TestSymbolsRanking(t *testing.T) {
+	r1, r2 := t.TempDir(), t.TempDir()
+	writeFiles(t, r1, map[string]string{
+		"a.go": "package a\nfunc GetAd() {}\nfunc GetAdInfo() {}\nfunc GetAddress() {}\nfunc TargetAdGetter() {}\nfunc get_ad_list() {}\nfunc getad() {}\nfunc Unrelated() {}\n" +
+			"type Node struct{}\nfunc (Node) Run() {}\ntype Other struct{}\nfunc (Other) Run() {}\n",
+	})
+	writeFiles(t, r2, map[string]string{"b.cpp": "int GetAdV2() { return 0; }\n"})
+	m := newTestManager(t, "")
+	build(t, m, r1, r2)
+	ctx := context.Background()
+	res, err := m.Symbols(ctx, "GetAd", []string{r1, r2}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range res {
+		got = append(got, r.Name)
+	}
+	want := []string{"GetAd", "getad", "GetAdV2", "GetAdInfo", "GetAddress", "get_ad_list", "TargetAdGetter"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("order:\n got %v\nwant %v", got, want)
+	}
+	if res[2].Root != r2 || res[2].Lang != LangCPP || res[2].Path != filepath.Join(r2, "b.cpp") || res[2].Line != 1 || res[2].Column != 5 {
+		t.Errorf("multi-root match %+v", res[2])
+	}
+	if res, _ := m.Symbols(ctx, "GetAd", []string{r1, r2}, 2); len(res) != 2 {
+		t.Errorf("limit: %d", len(res))
+	}
+	res, _ = m.Symbols(ctx, "node.run", []string{r1}, 10)
+	if len(res) != 1 || res[0].Container != "Node" {
+		t.Errorf("qualified query: %+v", res)
+	}
+	if res, _ := m.Symbols(ctx, "gal", []string{r1}, 1); len(res) != 1 || res[0].Name != "get_ad_list" {
+		t.Errorf("boundary subsequence: %+v", res)
+	}
+	if res, _ := m.Symbols(ctx, "zzz", []string{r1}, 10); len(res) != 0 {
+		t.Errorf("no match expected: %+v", res)
+	}
+}
+
+func TestFuzzyScoreClasses(t *testing.T) {
+	score := func(name, q string) int {
+		s, ok := fuzzyScore(name, q, strings.ToLower(q))
+		if !ok {
+			return -1
+		}
+		return s
+	}
+	order := []string{"Handle", "handle", "HandleRequest", "HandlerFactory", "ReqHandle", "rehandle"}
+	for i := 1; i < len(order); i++ {
+		if a, b := score(order[i-1], "Handle"), score(order[i], "Handle"); a <= b {
+			t.Errorf("%s (%d) should beat %s (%d)", order[i-1], a, order[i], b)
+		}
+	}
+	if score("Hand", "Handle") >= 0 || score("Xyz", "Handle") >= 0 {
+		t.Error("non-matches scored")
+	}
+	if !isBoundary("HTTPServer", 4) || isBoundary("HTTPServer", 2) || !isBoundary("get_ad", 4) || !isBoundary("v2Name", 1) {
+		t.Error("isBoundary")
+	}
+}
+
+func TestDefinitionOrdering(t *testing.T) {
+	own, other := t.TempDir(), t.TempDir()
+	writeFiles(t, own, map[string]string{
+		"src/a.cpp":    "void target() {}\nint caller() { target(); return 0; }\n",
+		"src/b.h":      "void target();\n",
+		"src/b.cpp":    "void target() {}\n",
+		"lib/c.cpp":    "void target() {}\n",
+		"lib/deep/x.h": "class Item {};\n",
+	})
+	writeFiles(t, other, map[string]string{"d.cpp": "void target() {}\n", "item.cpp": "Item::Item() {}\n"})
+	m := newTestManager(t, "")
+	build(t, m, own, other)
+	ctx := context.Background()
+	path := filepath.Join(own, "src/a.cpp")
+	content, _ := os.ReadFile(path)
+	res, err := m.Definition(ctx, path, content, 2, 16, []string{other, own})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range res {
+		rel, _ := filepath.Rel(filepath.Dir(own), r.Path)
+		got = append(got, fmt.Sprintf("%s:%s:%d", strings.SplitN(rel, string(filepath.Separator), 2)[1], r.Kind, r.Line))
+	}
+	want := []string{"src/a.cpp:function:1", "src/b.cpp:function:1", "src/b.h:declaration:1", "lib/c.cpp:function:1", "d.cpp:function:1"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("order:\n got %v\nwant %v", got, want)
+	}
+	if res[0].Root != own || res[4].Root != other {
+		t.Errorf("roots: %s %s", res[0].Root, res[4].Root)
+	}
+
+	// The cursor on the definition itself yields the other candidates.
+	res, _ = m.Definition(ctx, path, content, 1, 6, []string{own})
+	if len(res) == 0 || res[0].Path == path {
+		t.Errorf("self not dropped: %+v", res)
+	}
+
+	// Unsaved buffer content wins over the index for the current file.
+	edited := []byte("\n\nvoid target() {}\nint caller() { target(); return 0; }\n")
+	res, _ = m.Definition(ctx, path, edited, 4, 16, []string{own})
+	if len(res) == 0 || res[0].Path != path || res[0].Line != 3 {
+		t.Errorf("unsaved buffer: %+v", res)
+	}
+
+	// "Item::" prefers the class over its constructor.
+	src := []byte("auto x = Item::make();\n")
+	res, _ = m.Definition(ctx, filepath.Join(own, "src/use.cpp"), src, 1, 10, []string{own, other})
+	if len(res) == 0 || res[0].Kind != KindClass {
+		t.Errorf("scoped name: %+v", res)
+	}
+
+	// Nothing under the cursor.
+	if res, _ := m.Definition(ctx, path, content, 2, 1000, []string{own}); len(res) != 0 {
+		t.Errorf("past end of line: %+v", res)
+	}
+}
+
+func TestDefinitionGoPackages(t *testing.T) {
+	app, lib := t.TempDir(), t.TempDir()
+	writeFiles(t, app, map[string]string{
+		"go.mod":                       "module example.com/app\n",
+		"internal/util/u.go":           "package util\nfunc Do() {}\ntype T struct{ Do int }\n",
+		"other/util/u.go":              "package util\nfunc Do() {}\n",
+		"vendor/github.com/x/y/y.go":   "package y\nfunc Y() {}\n",
+		"tools/go.mod":                 "module example.com/tools\n",
+		"tools/cmd/c.go":               "package cmd\nfunc Run() {}\n",
+		"cmd/c.go":                     "package cmd\nfunc Run() {}\n",
+		"fakefmt/fmt/p.go":             "package fmt\nfunc Sprint() {}\n",
+		"main.go":                      "package main\n",
+		"internal/util/u_internal.cpp": "void Do() {}\n",
+	})
+	writeFiles(t, lib, map[string]string{
+		"go.mod":     "module example.com/lib/v2\n",
+		"strs/s.go":  "package strs\nfunc Join() {}\n",
+		"strs2/s.go": "package strs\nfunc Join() {}\n",
+	})
+	m := newTestManager(t, "")
+	build(t, m, app, lib)
+	src := `package main
+
+import (
+	"fmt"
+	u2 "example.com/app/internal/util"
+	"example.com/lib/v2/strs"
+	"github.com/x/y"
+	"example.com/tools/cmd"
+	"example.com/app/cmd"
+)
+
+func main() {
+	u2.Do(); strs.Join(); y.Y(); cmd.Run(); fmt.Println(); fmt.Sprint()
+}
+`
+	path := filepath.Join(app, "main.go")
+	def := func(col int) []string {
+		res, err := m.Definition(context.Background(), path, []byte(src), 13, col, []string{app, lib})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, r := range res {
+			out = append(out, r.Path)
+		}
+		return out
+	}
+	line := strings.Split(src, "\n")[12]
+	col := func(s string) int { return strings.Index(line, s) + 1 }
+	if got := def(col("Do")); len(got) != 1 || got[0] != filepath.Join(app, "internal/util/u.go") {
+		t.Errorf("alias import: %v", got)
+	}
+	if got := def(col("Join")); len(got) != 1 || got[0] != filepath.Join(lib, "strs/s.go") {
+		t.Errorf("other root module: %v", got)
+	}
+	if got := def(col("Y()")); len(got) != 1 || got[0] != filepath.Join(app, "vendor/github.com/x/y/y.go") {
+		t.Errorf("vendor: %v", got)
+	}
+	// Two imports named cmd: the later one wins in the import map; either
+	// way the nested module must not be confused with app/tools/cmd.
+	if got := def(col("Run")); len(got) != 1 || got[0] != filepath.Join(app, "cmd/c.go") {
+		t.Errorf("module path: %v", got)
+	}
+	if got := def(col("Println")); len(got) != 0 {
+		t.Errorf("stdlib symbol resolved to %v", got)
+	}
+	// Unresolvable import: fall back to a directory named like the package.
+	if got := def(col("Sprint")); len(got) != 1 || got[0] != filepath.Join(app, "fakefmt/fmt/p.go") {
+		t.Errorf("fallback: %v", got)
+	}
+	if !goDirMatches([]goModule{{0, "tools", "example.com/tools"}, {0, ".", "example.com/app"}}, 0, "tools/cmd", "example.com/tools/cmd") {
+		t.Error("nested module")
+	}
+	if goDirMatches([]goModule{{0, "tools", "example.com/tools"}, {0, ".", "example.com/app"}}, 0, "tools/cmd", "example.com/app/tools/cmd") {
+		t.Error("outer module claimed a nested module's directory")
+	}
+}
+
+func TestIdentAtCursor(t *testing.T) {
+	src := []byte("  x := pkg.Name(a)\n  A::B::f(); p->m; ~Foo(); obj?.prop\n")
+	for _, c := range []struct {
+		line, col int
+		name      string
+		dotQ      string
+		scopeQ    string
+	}{
+		{1, 13, "Name", "pkg", ""},
+		{1, 16, "Name", "pkg", ""}, // just after the identifier
+		{1, 9, "pkg", "", ""},
+		{2, 9, "f", "", "A::B"},
+		{2, 17, "m", "->", ""},
+		{2, 21, "~Foo", "", ""},
+		{2, 33, "prop", "obj", ""},
+	} {
+		id, ok := identAtCursor(src, c.line, c.col)
+		if !ok || id.name != c.name || id.dotQ != c.dotQ || id.scopeQ != c.scopeQ {
+			t.Errorf("%d:%d = %+v %v, want %s %q %q", c.line, c.col, id, ok, c.name, c.dotQ, c.scopeQ)
+		}
+	}
+	if _, ok := identAtCursor(src, 9, 1); ok {
+		t.Error("line out of range")
+	}
+}
+
+func TestOutlineUsesContent(t *testing.T) {
+	syms := Outline("/x/a.cpp", []byte("#define M 1\nnamespace n {\nclass C { void f() {} };\n}\n"))
+	var got []string
+	for _, s := range syms {
+		got = append(got, fmt.Sprintf("%d:%s", s.Line, s.Name))
+	}
+	if strings.Join(got, " ") != "1:M 2:n 3:C 3:f" {
+		t.Errorf("outline %v", got)
+	}
+}
+
+func TestManagerValidation(t *testing.T) {
+	m := newTestManager(t, "")
+	if err := m.Ensure("relative/root"); err == nil {
+		t.Error("relative root accepted")
+	}
+	if err := m.Ensure("/a/../b"); err == nil {
+		t.Error("unclean root accepted")
+	}
+	if _, err := m.Definition(context.Background(), "rel.go", nil, 1, 1, nil); err == nil {
+		t.Error("relative path accepted")
+	}
+	if st := m.Status([]string{"/never/seen"}); len(st) != 1 || st[0].State != StateIdle {
+		t.Errorf("unknown root status %+v", st)
+	}
+	if _, err := NewManager(Options{CacheDir: "rel"}); err == nil {
+		t.Error("relative cache dir accepted")
+	}
+	t.Setenv("XDG_CACHE_HOME", "relative")
+	if _, err := NewManager(Options{}); err == nil {
+		t.Error("relative XDG_CACHE_HOME accepted")
+	}
+}
+
+func TestMaxFilesTruncates(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{}
+	for i := 0; i < 30; i++ {
+		files[fmt.Sprintf("f%02d.go", i)] = "package p\n"
+	}
+	writeFiles(t, root, files)
+	m, err := NewManager(Options{CacheDir: t.TempDir(), MaxFiles: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	build(t, m, root)
+	if st := m.Status([]string{root})[0]; st.Files != 10 || !st.Truncated {
+		t.Errorf("status %+v", st)
+	}
+}
+
+func TestReleaseKeepsCache(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{"a.go": "package a\nfunc Kept() {}\n"})
+	cache := t.TempDir()
+	m := newTestManager(t, cache)
+	build(t, m, root)
+	if err := m.Release(root); err != nil {
+		t.Fatal(err)
+	}
+	if st := m.Status([]string{root})[0]; st.State != StateIdle {
+		t.Errorf("released root still known: %+v", st)
+	}
+	if _, err := os.Stat(cachePath(cache, root)); err != nil {
+		t.Fatal(err)
+	}
+	build(t, m, root)
+	if !has(names(m, root), "Kept") {
+		t.Error("re-ensure lost symbols")
+	}
+}
+
+func TestStatsCountsEveryLoadedRoot(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	writeFiles(t, a, map[string]string{
+		"a.go": "package a\nfunc Alpha() {}\nfunc Beta() {}\n",
+	})
+	writeFiles(t, b, map[string]string{
+		"nested/b.go": "package b\nfunc Gamma() {}\n",
+	})
+	m := newTestManager(t, "")
+	if st := m.Stats(); st != (Stats{}) {
+		t.Fatalf("empty manager: %+v", st)
+	}
+	build(t, m, a, b)
+	st := m.Stats()
+	if st.Roots != 2 || st.Files < 2 || st.Symbols < 3 {
+		t.Fatalf("stats: %+v", st)
+	}
+	if st.EstimatedBytes < uint64(st.Symbols)*symbolEstimateBytes {
+		t.Fatalf("estimate %d is below the formula's per-symbol part for %d symbols", st.EstimatedBytes, st.Symbols)
+	}
+	// The estimate follows the snapshot: dropping a root removes its share.
+	before := st.EstimatedBytes
+	if err := m.Release(b); err != nil {
+		t.Fatal(err)
+	}
+	after := m.Stats()
+	if after.Roots != 1 || after.Files >= st.Files || after.EstimatedBytes >= before {
+		t.Fatalf("after release: %+v (before %+v)", after, st)
+	}
+}

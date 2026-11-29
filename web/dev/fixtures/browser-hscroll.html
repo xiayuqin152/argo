@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Horizontal scroll regression fixture</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; font: 14px system-ui, sans-serif; color: #273244; }
+  body { overflow-x: hidden; }
+  #layout { min-width: 1120px; }
+  header { height: 64px; display: flex; align-items: center; justify-content: space-between; padding: 0 24px; background: #edf3ff; }
+  h1 { font-size: 18px; }
+  #right-action { background: #275eee; color: white; border: 0; padding: 8px 16px; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 360px; }
+  section { min-width: 0; padding: 20px; }
+  aside { border-left: 1px solid #d0d8e4; padding: 24px; background: #f5f7fa; }
+  .table-scroll { width: 100%; height: 350px; overflow: auto; border: 1px solid #a8b7ce; }
+  table { width: 1800px; table-layout: fixed; border-spacing: 0; }
+  th, td { height: 42px; padding: 8px 16px; border-bottom: 1px solid #dce2eb; white-space: nowrap; text-align: left; }
+  th { background: #e4ebf6; }
+  th:first-child, td:first-child { position: sticky; left: 0; background: #edf3ff; z-index: 1; border-right: 1px solid #a8b7ce; }
+  th:last-child, td:last-child { position: sticky; right: 0; background: #f0f4f9; z-index: 1; border-left: 1px solid #a8b7ce; }
+</style>
+<div id="layout">
+  <header><h1>Table details · fixed columns and a wide layout</h1><button id="right-action">Right edge action</button></header>
+  <main>
+    <section>
+      <h2>Fields</h2>
+      <p>Swipe horizontally over the middle or a fixed column.</p>
+      <div class="table-scroll" tabindex="0" aria-label="Fields table">
+        <table>
+          <colgroup><col style="width:400px"><col style="width:275px"><col style="width:275px"><col style="width:275px"><col style="width:275px"><col style="width:300px"></colgroup>
+          <thead><tr><th>Name · fixed left</th><th>Type</th><th>Description</th><th>Source</th><th>Updated</th><th>Labels · fixed right</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+    <aside><h2>Information</h2><p>Sidebar width: 360 CSS px.</p><p>The page minimum width is 1120 CSS px. The root cannot scroll horizontally.</p></aside>
+  </main>
+</div>
+<script>
+  document.querySelector('tbody').innerHTML = Array.from({ length: 20 }, (_, i) =>
+    `<tr><td>field_${i + 1}</td><td>string</td><td>Field description ${i + 1}</td><td>fixture</td><td>2026-11-10</td><td>Read only</td></tr>`).join('');
+  window.wheels = [];
+  document.addEventListener('wheel', (e) => window.wheels.push({ dx: e.deltaX, dy: e.deltaY, trusted: e.isTrusted }), { passive: true });
+</script>
+</html>

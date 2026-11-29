@@ -1,0 +1,393 @@
+package server
+
+// Identity-constrained and uncertain messages share runQueue and its rules.
+// They must not live in the unversioned queue.json: a released loomd would
+// ignore the new identity/unknown field and deliver the instruction again.
+// Older binaries ignore this separate file and preserve it through a downgrade.
+import (
+	"encoding/json"
+	"errors"
+	"log"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"loom/internal/agent/store"
+	"loom/internal/statefile"
+)
+
+const sessionQueueFile = "queue-session.json"
+
+var sessionQueueState = statefile.Register(statefile.Kind{
+	Text: statefile.UserText, Name: "agent-session-queue", Class: "agent-session-queue", Label: "绑定原会话的排队消息",
+	Root: statefile.StateRoot, Glob: "sessions/*/queue-session.json", Current: 4,
+	Steps: []statefile.Step{{From: 1, Up: statefile.SameShape}, {From: 2, Up: statefile.SameShape}, {From: 3, Up: upgradeQueueAttempts}},
+})
+
+type sessionQueueItem struct {
+	Position   int                   `json:"position"`
+	Item       queueItem             `json:"item"`
+	NativeHome string                `json:"native_home,omitempty"`
+	Terminal   string                `json:"terminal,omitempty"`
+	HiddenAt   time.Time             `json:"hidden_at,omitzero"`
+	Attempt    *queueAttemptMetadata `json:"attempt,omitempty"`
+	Delivered  bool                  `json:"delivered,omitempty"`
+	Steered    bool                  `json:"steered,omitempty"`
+	Note       string                `json:"note,omitempty"`
+}
+type sessionQueueDoc struct {
+	Version int                `json:"version"`
+	Items   []sessionQueueItem `json:"items"`
+	Later   []sessionQueueItem `json:"later,omitempty"`
+	// Hidden is the sole expiring outcome collection for both transports.
+	// It is never part of the visible queue view.
+	Hidden []sessionQueueItem `json:"hidden,omitempty"`
+}
+
+// v4 keeps scheduled attempt bindings on the same sessionQueueItem shape.
+func upgradeQueueAttempts(raw []byte) ([]byte, error) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	if value := doc["later"]; len(value) > 0 {
+		var old []queueItem
+		if err := json.Unmarshal(value, &old); err != nil {
+			return nil, err
+		}
+		rows := make([]sessionQueueItem, 0, len(old))
+		for _, it := range old {
+			rows = append(rows, queueSessionItem(it))
+		}
+		value, err := json.Marshal(rows)
+		if err != nil {
+			return nil, err
+		}
+		doc["later"] = value
+	}
+	return json.Marshal(doc)
+}
+
+func sessionQueuePath(run string) (string, error) {
+	dir, err := store.Dir(run)
+	return filepath.Join(dir, sessionQueueFile), err
+}
+
+// loadSession merges constrained entries at their saved positions. Ordinary
+// queue edits and delivery continue using the same slice and queue mutex.
+func (q *runQueue) loadSession(run string) error {
+	path, err := sessionQueuePath(run)
+	if err != nil {
+		return err
+	}
+	d, err := sessionQueueState.Load(path)
+	if err != nil {
+		return err
+	}
+	if d.ReadOnly {
+		return &statefile.ReadOnlyError{Kind: sessionQueueState, Path: path, Version: d.From}
+	}
+	if d.Data == nil {
+		return nil
+	}
+	var f sessionQueueDoc
+	if err := json.Unmarshal(d.Data, &f); err != nil {
+		return err
+	}
+	slices.SortStableFunc(f.Items, func(a, b sessionQueueItem) int { return a.Position - b.Position })
+	// A hidden outcome is newer than any interrupted ordinary/session copy of
+	// the same ID. Even an expired outcome suppresses those stale sendable
+	// copies; its HTTP replay protection itself follows the normal attempt TTL.
+	hidden := make(map[string]bool, len(f.Hidden))
+	for _, row := range f.Hidden {
+		hidden[row.Item.ID] = true
+	}
+	if len(hidden) > 0 {
+		q.doc.Items = slices.DeleteFunc(q.doc.Items, func(it queueItem) bool { return hidden[it.ID] })
+		q.later = slices.DeleteFunc(q.later, func(it queueItem) bool { return hidden[it.ID] })
+	}
+	q.hidden = pruneQueueHidden(f.Hidden, time.Now())
+	for _, row := range f.Items {
+		if hidden[row.Item.ID] {
+			continue
+		}
+		// Legacy receipts suppress a stale session copy. An attempt binding
+		// must retain its conservative outcome after an interrupted receipt
+		// write: a Sent ID alone cannot reconstruct that HTTP result.
+		if row.Attempt == nil && row.Item.Native == nil && slices.Contains(q.doc.Sent, row.Item.ID) {
+			continue
+		}
+		if row.Attempt == nil && row.Item.Target == nil && row.Item.DeliveryUnknown == "" {
+			row.Item.Target = &terminalAgentIdentity{}
+		} // absent identity is never current-session permission
+		row.Item = row.restoreItem()
+		q.doc.Items = slices.DeleteFunc(q.doc.Items, func(it queueItem) bool { return it.ID == row.Item.ID })
+		pos := min(max(0, row.Position), len(q.doc.Items))
+		q.doc.Items = slices.Insert(q.doc.Items, pos, row.Item)
+	}
+	q.sessionPending = len(f.Items)+len(f.Later)+len(f.Hidden) > 0
+	for _, row := range f.Later {
+		it := row.restoreItem()
+		if hidden[it.ID] || slices.Contains(q.doc.Sent, it.ID) {
+			continue
+		}
+		if it.Target == nil && it.attempt == nil {
+			it.Target = &terminalAgentIdentity{}
+		}
+		if indexOf(q.doc.Items, it.ID) < 0 {
+			q.later = append(q.later, it)
+		}
+	}
+	return nil
+}
+
+func (q *runQueue) saveSession(run string, saveOrdinary func() error) error {
+	f := sessionQueueDoc{Version: sessionQueueState.Current, Hidden: pruneQueueHidden(q.hidden, time.Now())}
+	for i, it := range q.doc.Items {
+		if it.Target != nil || it.DeliveryUnknown != "" || it.Native != nil || it.attempt != nil {
+			row := queueSessionItem(it)
+			row.Position = i
+			f.Items = append(f.Items, row)
+		}
+	}
+	for _, it := range q.later {
+		if it.Target != nil || it.attempt != nil {
+			f.Later = append(f.Later, queueSessionItem(it))
+		}
+	}
+	hasSession := len(f.Items)+len(f.Later)+len(f.Hidden) > 0
+	if !hasSession && !q.sessionPending {
+		return saveOrdinary()
+	}
+	path, err := sessionQueuePath(run)
+	if err != nil {
+		return err
+	}
+	// Refuse future formats before either file is touched. Normally ordinary
+	// metadata (including sent IDs) is committed first: a failed ordinary write
+	// cannot leave new constrained input on disk after its caller rolled back.
+	if err := sessionQueueState.Writable(path); err != nil {
+		return err
+	}
+	protection, err := queueMigrationProtection(run, f)
+	if err != nil {
+		return err
+	}
+	if protection != nil {
+		// Preserve the committed session snapshot and replace only migrating
+		// IDs. Unrelated candidate input stays behind the ordinary save barrier.
+		if err := sessionQueueState.Write(path, protection); err != nil {
+			return err
+		}
+		q.sessionPending = true
+	}
+	if err := saveOrdinary(); err != nil {
+		return err
+	}
+	if err := sessionQueueState.Write(path, f); err != nil {
+		return err
+	}
+	q.sessionPending = hasSession
+	q.hidden = f.Hidden
+	return nil
+}
+
+// queueMigrationProtection preserves committed session content and overlays
+// only non-replayable outcomes whose ordinary bodies are about to be removed.
+// Loading applies the registered migrations in memory without writing a file.
+func queueMigrationProtection(run string, f sessionQueueDoc) (*sessionQueueDoc, error) {
+	ids := map[string]bool{}
+	for _, row := range f.Items {
+		if row.Item.Native != nil || row.Item.DeliveryUnknown != "" || row.Attempt != nil {
+			ids[row.Item.ID] = true
+		}
+	}
+	for _, row := range f.Hidden {
+		if row.Item.Native != nil || row.Item.DeliveryUnknown != "" || row.Attempt != nil {
+			ids[row.Item.ID] = true
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var ordinary queueDoc
+	if err := store.Read(run, queueFileName, &ordinary); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	migrating := map[string]bool{}
+	for _, it := range ordinary.Items {
+		if ids[it.ID] {
+			migrating[it.ID] = true
+		}
+	}
+	if len(migrating) == 0 {
+		return nil, nil
+	}
+	path, err := sessionQueuePath(run)
+	if err != nil {
+		return nil, err
+	}
+	d, err := sessionQueueState.Load(path)
+	if err != nil {
+		return nil, err
+	}
+	if d.ReadOnly {
+		return nil, &statefile.ReadOnlyError{Kind: sessionQueueState, Path: path, Version: d.From}
+	}
+	var protection sessionQueueDoc
+	if d.Data != nil {
+		if err := json.Unmarshal(d.Data, &protection); err != nil {
+			return nil, err
+		}
+	}
+	protection.Version = sessionQueueState.Current
+	protection.Items = slices.DeleteFunc(protection.Items, func(row sessionQueueItem) bool { return migrating[row.Item.ID] })
+	protection.Later = slices.DeleteFunc(protection.Later, func(row sessionQueueItem) bool { return migrating[row.Item.ID] })
+	protection.Hidden = slices.DeleteFunc(protection.Hidden, func(row sessionQueueItem) bool { return migrating[row.Item.ID] })
+	for _, row := range f.Items {
+		if migrating[row.Item.ID] {
+			protection.Items = append(protection.Items, row)
+		}
+	}
+	for _, row := range f.Hidden {
+		if migrating[row.Item.ID] {
+			protection.Hidden = append(protection.Hidden, row)
+		}
+	}
+	return &protection, nil
+}
+
+func withoutSession(items []queueItem) []queueItem {
+	return slices.DeleteFunc(slices.Clone(items), func(it queueItem) bool {
+		return it.Target != nil || it.DeliveryUnknown != "" || it.Native != nil || it.attempt != nil
+	})
+}
+
+// checkIdentity is called while the terminal submit lock is held, at each
+// side effect. Debate bootstrap has its own explicit first-task permission;
+// once bound it returns the same identity used by the native reader.
+func (h *queueHub) checkIdentity(t target, it queueItem) error {
+	if it.Source == debateSource {
+		_, err := h.s.debates.queueIdentity(t.run, it.ID, true)
+		return err
+	}
+	if it.Target == nil {
+		return nil
+	}
+	// Read the persisted manifest without acquiring the agent run mutex
+	// inside the queue/submit critical section. managedOrigin resolves the
+	// current native binding at each write.
+	man, err := store.Manifest(t.run)
+	if err != nil {
+		return err
+	}
+	if !it.Target.Matches(managedOrigin(man)) {
+		return errWakeOrigin
+	}
+	return nil
+}
+
+// discardSession withdraws obsolete automatic input and keeps its reason in
+// the queue and approval audit. Approval execution/decision remains intact.
+func (h *queueHub) discardSession(run string, q *runQueue, it queueItem, reason error) error {
+	q.retainQueueAttempt(it, false, "原 Agent 会话已变化或无法确认，没有发送")
+	q.doc.Items = slices.DeleteFunc(slices.Clone(q.doc.Items), func(x queueItem) bool { return x.ID == it.ID })
+	q.doc.Notice = "原 Agent 会话已变化或无法确认，结果不自动回传：" + reason.Error()
+	if it.Origin != nil && it.Origin.Kind == "approval" {
+		h.s.approvals.stopFeedback(it.Origin.Ref, reason)
+	}
+	return q.save(run)
+}
+
+// Text purging takes the very same lock as every queue writer and invalidates
+// the cache before unlocking. Neither a later save nor a delivery can restore
+// or send the text that was removed from disk.
+func (h *queueHub) lockSessionText(path string, fn func() error) error {
+	run := filepath.Base(filepath.Dir(path))
+	expected, err := sessionQueuePath(run)
+	if err != nil || expected != path {
+		return fn()
+	}
+	q, err := h.get(run)
+	if err != nil {
+		return fn()
+	}
+	defer h.release(run, q)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if err := fn(); err != nil {
+		return err
+	}
+	q.loaded = false
+	return q.load(run)
+}
+
+func (h *queueHub) reloadSessionQueues() {
+	h.mu.Lock()
+	runs := make(map[string]*runQueue, len(h.runs))
+	for run, q := range h.runs {
+		runs[run] = q
+	}
+	h.mu.Unlock()
+	for run, q := range runs {
+		q.mu.Lock()
+		if q.sessionPending {
+			q.loaded = false
+			if err := q.load(run); err != nil {
+				log.Printf("queue %s: reload rewritten session messages: %v", run, err)
+			}
+		}
+		q.mu.Unlock()
+	}
+}
+
+// Future file versions stop all queue operations for this run. In particular
+// a failed load must be retried from a fresh ordinary snapshot, not merged twice.
+func (q *runQueue) load(run string) error {
+	q.doc = queueDoc{}
+	q.later = nil
+	q.hidden = nil
+	q.laterErr = ""
+	if err := store.Read(run, queueFileName, &q.doc); err != nil {
+		// Missing queue.json is normal for a run with only constrained messages.
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	q.loadLater(run)
+	if err := q.loadSession(run); err != nil {
+		return err
+	}
+	// Legacy automatic messages did not capture a native identity. Commit
+	// their withdrawal now, including the explanation, so a later downgrade
+	// cannot revive them from the old ordinary queue file.
+	unbound := func(it queueItem) bool {
+		return it.Target == nil && (it.Source == "approval" || it.Source == debateSource || it.Source == "wake")
+	}
+	before := len(q.doc.Items)
+	q.doc.Items = slices.DeleteFunc(q.doc.Items, unbound)
+	removed := before != len(q.doc.Items)
+	if q.laterErr == "" {
+		before = len(q.later)
+		q.later = slices.DeleteFunc(q.later, unbound)
+		if before != len(q.later) {
+			removed = true
+			q.doc.Notice = "旧版自动消息缺少原会话身份，结果不自动回传"
+			if err := q.saveLater(run); err != nil {
+				return err
+			}
+		}
+	}
+	if removed {
+		q.doc.Notice = "旧版自动消息缺少原会话身份，结果不自动回传"
+		if err := q.save(run); err != nil {
+			return err
+		}
+	}
+	q.loaded = true
+	return nil
+}

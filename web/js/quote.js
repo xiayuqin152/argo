@@ -1,0 +1,97 @@
+// 「引用给 Agent」 for terminal output (U158): select part of an Agent's
+// answer, then the pane menu, ⇧⌘L or the ⌘K command puts it into that
+// Agent's composer as one reference chip (the AG-05 chips). The chip folds a
+// long quote; the message carries the full plain text with where it came
+// from: the Agent and the turn it answered (or when it was quoted). The
+// chip's 「改发给」 moves it to another Agent. Web selections (B-05) use the
+// same chips through browser.js.
+import { cliLabel } from './util.js';
+import { api } from './api.js';
+import { app } from './state.js';
+import { toast, toastError } from './ui.js';
+import { register, shortcutOf } from './commands.js';
+import { focusedPane, paneOf, terminalMenuExtras } from './terminals.js';
+import { addQuote, codeReferenceTarget } from './code-context.js';
+import { logicalLines, locateTurns, normalizeUserTurns } from './agentrail-model.js';
+import { terminalQuote, turnOf, pathQuote } from './quote-model.js';
+import { pathMenuExtras } from './path-menu.js';
+import { readRange, lines } from './file-read.js';
+import { peekWindow } from './path-menu-model.js';
+import { chooseQuoteTarget } from './quote-to.js';
+
+const sourceName = (p) => {
+  const label = p.label();
+  if (!p.agent) return `终端「${label}」`;
+  const cli = cliLabel(p.agent.profile);
+  return label && label !== cli ? `${cli}「${label}」` : cli;
+};
+
+// The user turn the selected output belongs to: the rail's native prompts
+// located in this buffer, the last one at or above the selection.
+async function turnFor(p, buffer, row) {
+  if (buffer.type !== 'normal') return null; // a full-screen program: no prompt rows to anchor to
+  let turns = p.rail?.turnsLoaded ? p.rail.turns : null;
+  if (!turns) {
+    try { turns = normalizeUserTurns((await api.agent(p.agent.run))?.userTurns); } catch { return null; }
+  }
+  if (!turns.length) return null;
+  const rows = locateTurns(turns, logicalLines(buffer), { cursorRow: buffer.baseY + buffer.cursorY });
+  return turnOf(turns, rows, row);
+}
+
+export async function quoteSelection(p) {
+  const term = p?.term;
+  if (!term?.hasSelection()) { toast('先在终端里选中一段输出', 'warn'); return false; }
+  const range = term.getSelectionPosition();
+  const buffer = term.buffer.active;
+  // Read the text before any await: the selection may change meanwhile.
+  // xterm's own selection text already joins the rows it wrapped and skips
+  // the continuation cell of a wide character and the empty cell a wide
+  // character left at a row end (measured in e2e-input, U158).
+  const raw = term.getSelection();
+  const target = p.agent && p.info.alive !== false ? p : codeReferenceTarget();
+  if (!target) { toast('当前上下文没有可见的 Agent；先打开一个 Agent 再引用', 'warn'); return false; }
+  const turn = p.agent ? await turnFor(p, buffer, Math.min(range.start.y, range.end.y)) : null;
+  const r = terminalQuote(raw, { agent: sourceName(p), turn });
+  if (r.error) { toast(r.error, 'warn'); return false; }
+  return addQuote(target.id, r.quote);
+}
+
+const focusedTerminal = () => { const p = focusedPane(); return p?.kind === 'terminal' ? p : null; };
+
+// FT42-02: the same key and command quote from whatever holds the keyboard.
+// A module whose pane can quote (browser.js: the page's selection) adds
+// {active() → bool, run()}; the first active one takes it, else the terminal.
+export const quoteRoutes = [];
+
+register('quoteSelection', {
+  restoreFocus: true,
+  title: '引用给 Agent（选中的终端输出或网页文字）', category: 'Agent', icon: 'send', key: 'Mod+Shift+L',
+  enabled: () => quoteRoutes.some((r) => r.active()) || !!focusedTerminal()?.term?.hasSelection(),
+  run: () => {
+    const route = quoteRoutes.find((r) => r.active());
+    if (route) return route.run() !== false;
+    const p = focusedTerminal(); if (!p?.term?.hasSelection()) return false; void quoteSelection(p); return true;
+  },
+});
+terminalMenuExtras.push((p, selection) => (selection ? { label: '引用给 Agent', icon: 'send', key: shortcutOf('quoteSelection'), onClick: () => quoteSelection(p) } : null));
+
+// FT131-01: 「引用给 Agent…」 on a path:line link (its menu and its code peek):
+// the path with the peek's lines (no line numbers), from the Agent whose
+// reply named it; that Agent is the default target, any other one of the
+// workspace can be picked. Only the composer gets it.
+const PEEK_BYTES = 1 << 20; // the peek's own bound
+export async function quotePath(file) {
+  let w;
+  try {
+    const r = await readRange(file, PEEK_BYTES);
+    if (r.binary) { toast('二进制文件不能引用', 'warn'); return false; }
+    w = peekWindow(lines(r), file.line, r.complete);
+  } catch (e) { toastError('读取文件失败：', e); return false; }
+  if (w.problem) { toast(w.problem, 'warn'); return false; }
+  const src = paneOf(file.terminal);
+  const q = pathQuote({ path: file.path, line: file.line, lines: w.lines, agent: src?.agent ? sourceName(src) : '' });
+  if (q.error) { toast(q.error, 'warn'); return false; }
+  return chooseQuoteTarget(q.quote, { ctx: file.ctx || app.ui.ctx, prefer: src?.agent ? src.id : '' }).length > 0;
+}
+pathMenuExtras.push((file) => (file.line ? { label: '引用给 Agent…', icon: 'send', title: '路径和这几行代码作为引用放进 Agent 的输入框；不会自动发送', onClick: () => quotePath(file) } : null));

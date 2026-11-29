@@ -1,0 +1,190 @@
+import { h, icon } from './util.js';
+import { createImeGuard, bindImeGuard } from './ime.js';
+import { ChatWindow } from './agent-chat-window.js';
+
+const sameItem = (a, b) => a?.id === b?.id && a?.offset === b?.offset;
+function markedText(text, query) {
+  if (!query) return [text];
+  const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
+  const nodes = []; let at = 0;
+  for (const match of text.matchAll(pattern)) {
+    nodes.push(text.slice(at, match.index), h('mark', match[0])); at = match.index + match[0].length;
+  }
+  return [...nodes, text.slice(at)];
+}
+
+export class ChatNavigation {
+  constructor(chat) {
+    this.chat = chat; this.window = new ChatWindow(); this.seq = 0;
+    this.searchBtn = h('button.btn.sm', { type: 'button', disabled: true, 'aria-pressed': 'false', onclick: () => this.open('search') }, icon('search'), '查找');
+    this.outlineBtn = h('button.btn.sm', { type: 'button', disabled: true, 'aria-pressed': 'false', onclick: () => this.open('questions') }, icon('recents'), '提问目录');
+    this.query = h('input.text.chat-find-query', { type: 'search', 'aria-label': '查找本会话消息', placeholder: '查找本会话消息…', autocomplete: 'off' });
+    this.prev = h('button.btn.sm', { type: 'button', onclick: () => this.step(-1) }, '上一条');
+    this.next = h('button.btn.sm', { type: 'button', onclick: () => this.step(1) }, '下一条');
+    this.status = h('span.chat-find-status', { role: 'status' });
+    this.retry = h('div.chat-find-retry', { hidden: true });
+    this.rows = h('div.chat-find-results', { role: 'group', 'aria-label': '会话导航结果' });
+    this.older = h('button.btn.sm', { type: 'button', onclick: () => this.load('before') });
+    this.newer = h('button.btn.sm', { type: 'button', onclick: () => this.load('after') });
+    this.panel = h('div.chat-find-panel', { hidden: true },
+      h('div.chat-find-controls', this.query, this.prev, this.next,
+        h('button.icon-btn', { type: 'button', title: '关闭会话导航 · Esc', 'aria-label': '关闭会话导航', onclick: () => this.close(true) }, icon('x'))),
+      this.status, this.retry, this.rows, h('div.chat-find-pages', this.older, this.newer));
+    this.el = h('div.chat-navigation', h('div.chat-navigation-actions', { role: 'group', 'aria-label': '会话导航' }, this.searchBtn, this.outlineBtn), this.panel);
+    for (const button of [this.searchBtn, this.outlineBtn]) button.addEventListener('pointerdown', () => { if (this.panel.hidden) this.rememberFocus(); });
+    this.ime = createImeGuard(); this.unbindIme = bindImeGuard(this.query, this.ime);
+    this.query.addEventListener('input', () => {
+      this.cancel(); this.window.clear(); this.hasPage = false; this.selected = null; this.paint();
+      this.timer = setTimeout(() => { this.timer = null; this.load('latest'); }, 200);
+    });
+    this.query.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (this.ime.ownsKeyDown(e)) return;
+      if (e.key === 'Enter') { e.preventDefault(); this.step(e.shiftKey ? -1 : 1); }
+      if (e.key === 'Escape') { e.preventDefault(); this.close(true); }
+    });
+    this.el.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !e.isComposing && !this.ime.composing) { e.preventDefault(); e.stopPropagation(); this.close(true); }
+    });
+  }
+  updateReady(ready) { this.searchBtn.disabled = this.outlineBtn.disabled = !ready; if (ready) this.resume(); }
+  rememberFocus() {
+    const el = document.activeElement;
+    this.returnFocus = { el, start: el.selectionStart, end: el.selectionEnd };
+  }
+  open(mode = 'search') {
+    if (!this.chat.identity || this.chat.waiting) return;
+    if (this.panel.hidden && !this.returnFocus) this.rememberFocus();
+    this.cancel(); this.mode = mode; this.selected = null; this.hasPage = false; this.window.clear();
+    this.panel.hidden = false; this.query.hidden = mode !== 'search';
+    this.searchBtn.setAttribute('aria-pressed', String(mode === 'search'));
+    this.outlineBtn.setAttribute('aria-pressed', String(mode === 'questions'));
+    this.paint();
+    if (mode === 'search') { this.query.focus({ preventScroll: true }); this.query.select(); }
+    this.load('latest');
+  }
+  close(restore = false) {
+    this.cancel(); this.panel.hidden = true;
+    this.searchBtn.setAttribute('aria-pressed', 'false'); this.outlineBtn.setAttribute('aria-pressed', 'false');
+    if (restore) {
+      const saved = this.returnFocus;
+      if (saved?.el?.isConnected && this.chat.el.contains(saved.el)) {
+        saved.el.focus({ preventScroll: true });
+        if (typeof saved.el.setSelectionRange === 'function' && saved.start !== null) saved.el.setSelectionRange(saved.start, saved.end);
+      } else this.chat.focus();
+    }
+    this.returnFocus = null;
+  }
+  reset() {
+    this.close(); this.window.clear(); this.query.value = ''; this.mode = null; this.selected = null; this.hasPage = false; this.error = '';
+    this.rows.replaceChildren(); this.rowsKey = ''; this.status.textContent = '';
+    this.chat.list?.querySelectorAll('.chat-location').forEach(el => el.classList.remove('chat-location'));
+  }
+  cancel() { clearTimeout(this.timer); this.timer = null; this.controller?.abort(); this.controller = null; this.seq++; this.loading = false; this.reading = this.paused = this.failedRead = null; this.error = ''; this.retryFocus?.(); this.retryFocus = null; }
+  pause() {
+    // A completed failure has no active read to pause; keep its manual recovery.
+    if (this.failedRead) return;
+    const reading = this.paused || this.reading || (this.timer ? { dir: 'latest', pick: false } : null);
+    this.cancel(); this.paused = reading; this.paint();
+  }
+  resume() {
+    const reading = this.paused;
+    if (!reading || this.panel.hidden || !this.chat.identity || this.chat.waiting || !this.chat.canPoll()) return;
+    this.paused = null; this.load(reading.dir, reading.pick, reading.keepSelection);
+  }
+  async retryRead(failed) {
+    if (this.failedRead !== failed || this.loading || this.panel.hidden || !this.chat.canRender()
+      || !this.chat.sameSession(failed.context) || this.mode !== failed.mode
+      || (this.mode === 'search' ? this.query.value.trim() : '') !== failed.query) return;
+    const restore = this.chat.holdControlFocus(failed.button);
+    // Recover only the GET. A previous next/previous action must not also move
+    // the transcript or replace the user's current reading selection.
+    const pending = this.load(failed.dir, false, true), seq = this.seq;
+    this.retryFocus = restore;
+    try { await pending; }
+    finally {
+      if (this.retryFocus === restore) this.retryFocus = null;
+      restore(seq === this.seq && !this.panel.hidden && this.chat.sameSession(failed.context)
+        ? this.failedRead?.button || (this.mode === 'search' ? this.query : this.outlineBtn) : null);
+    }
+  }
+  async load(dir, pick = false, keepSelection = false) {
+    if (this.loading || this.panel.hidden || !this.chat.identity) return;
+    const query = this.mode === 'search' ? this.query.value.trim() : '';
+    if (this.mode === 'search' && !query) { this.paint(); return; }
+    this.cancel();
+    if (this.window.move(dir)) { this.paint(); if (pick) this.select(dir === 'before' ? this.window.visible.at(-1) : this.window.visible[0]); return; }
+    const seq = this.seq, identity = this.chat.identity;
+    const ctl = new AbortController(); this.controller = ctl; this.loading = true;
+    const reading = this.reading = { dir, pick, keepSelection, context: this.chat.sessionContext(), mode: this.mode, query };
+    this.paint();
+    const q = { session: identity.session, ...(this.mode === 'questions' ? { role: 'user' } : { q: query }) };
+    if (dir === 'before') q.before = this.window.start;
+    if (dir === 'after') q.after = this.window.end;
+    try {
+      const page = await this.chat.api.terminalChatNavigation(this.chat.p.id, q, ctl.signal);
+      if (ctl.signal.aborted || seq !== this.seq || this.chat.identity !== identity) return;
+      if (page.waiting) { this.error = page.waiting; return; }
+      if (JSON.stringify(page.identity) !== this.chat.identityKey) { this.chat.invalidateSession(); this.chat.poll(); return; }
+      this.window.read(page, dir); this.hasPage = true; this.skipped = page.skipped || 0;
+      if (!keepSelection) this.selected = null;
+      this.loading = false; this.paint(); if (pick) this.select(dir === 'before' ? this.window.visible.at(-1) : this.window.visible[0]);
+    } catch (e) {
+      if (ctl.signal.aborted || seq !== this.seq) return;
+      if (e.status === 409) { this.chat.invalidateSession(); this.chat.poll(); }
+      else { this.error = `导航读取失败：${e.message}`; this.failedRead = reading; }
+    } finally { if (seq === this.seq) { this.loading = false; this.reading = null; this.paint(); } }
+  }
+  paint() {
+    const items = this.window.visible, questions = this.mode === 'questions';
+    const before = this.window.older, after = this.window.later;
+    const idle = !questions && !this.query.value.trim();
+    this.status.textContent = this.error || (idle ? '输入文字查找本会话的用户与助手消息' : this.paused ? '读取已暂停，返回后继续' : this.loading ? '正在读取本会话…' : !this.hasPage ? '' :
+      [`本段 ${items.length} 条${questions ? '提问' : '匹配消息'}`, before ? '更早还有结果或未读取内容' : '已到会话开头', after ? '后面还有内容' : '已到当前末尾', this.skipped ? `略过 ${this.skipped} 条超大记录` : ''].filter(Boolean).join(' · '));
+    this.status.title = this.status.textContent;
+    const failed = this.failedRead;
+    this.retry.hidden = !failed;
+    if (failed) failed.button ||= h('button.btn.sm', { type: 'button', 'aria-label': '重试读取会话导航', onclick: () => this.retryRead(failed) }, '重试');
+    if (this.retry.children[0] !== failed?.button) this.retry.replaceChildren(...(failed ? [failed.button] : []));
+    this.prev.disabled = this.loading || idle || !items.length && !before;
+    this.next.disabled = this.loading || idle || !items.length && !after;
+    this.prev.title = questions ? '上一条提问' : '上一条匹配消息'; this.next.title = questions ? '下一条提问' : '下一条匹配消息';
+    this.older.textContent = questions ? '更早提问' : '继续向前查找'; this.newer.textContent = questions ? '更新提问' : '查看后面的匹配';
+    this.older.hidden = !this.hasPage || !before; this.newer.hidden = !this.hasPage || !after;
+    this.older.disabled = this.newer.disabled = this.loading;
+    const key = JSON.stringify([items, questions, this.mode === 'search' ? this.query.value.trim() : '']);
+    if (key !== this.rowsKey) {
+      this.rowsKey = key;
+      this.rows.replaceChildren(...[...items].reverse().map(it => h('button.chat-find-result', { type: 'button', dataset: { id: it.id, offset: String(it.offset) }, onclick: () => this.select(it) },
+        h('span.chat-find-role', it.role === 'user' ? '你' : this.chat.agentLabel), h('span', ...markedText(it.text, questions ? '' : this.query.value.trim())))));
+    }
+    for (const row of this.rows.children) row.setAttribute('aria-current', String(sameItem({ id: row.dataset.id, offset: Number(row.dataset.offset) }, this.selected)));
+  }
+  async select(item) {
+    if (!item || this.loading) return;
+    this.selected = item; this.paint();
+    await this.chat.locateMessage(item, this.mode === 'search' ? this.query.value.trim() : '');
+  }
+  step(delta) {
+    if (this.loading || this.panel.hidden) return;
+    const items = this.window.visible, at = items.findIndex(it => sameItem(it, this.selected));
+    if (at < 0 && items.length) { this.select(delta < 0 ? items.at(-1) : items[0]); return; }
+    if (at >= 0 && items[at + delta]) { this.select(items[at + delta]); return; }
+    if (delta < 0 && this.window.older) this.load('before', true);
+    else if (delta > 0 && this.window.later) this.load('after', true);
+  }
+  highlight(node, query) {
+    this.chat.list.querySelectorAll('.chat-location').forEach(el => el.classList.remove('chat-location'));
+    this.chat.list.querySelectorAll('mark[data-chat-find]').forEach(el => el.replaceWith(el.textContent));
+    node.classList.add('chat-location');
+    if (!query) return;
+    const root = node.querySelector('.sv-text'), walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), texts = [];
+    while (walker.nextNode()) texts.push(walker.currentNode);
+    for (const text of texts) if (text.nodeValue.toLowerCase().includes(query.toLowerCase())) {
+      const nodes = markedText(text.nodeValue, query);
+      for (const el of nodes) if (typeof el !== 'string') el.dataset.chatFind = '';
+      text.replaceWith(...nodes);
+    }
+  }
+  dispose() { this.cancel(); this.unbindIme(); }
+}

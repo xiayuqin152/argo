@@ -1,0 +1,1645 @@
+import { setChatDelivery } from './agent-chat.js';
+import { questionAnswered } from './agent-seen.js';
+import { apiFor } from './api.js';
+// The one path for writing messages into Agent terminals (docs/api.md v1.22
+// #6). Every 「发给 Agent」 — editor references (v1.5), review notes (v1.12),
+// dropped files (v1.17), fork instructions (v1.20), the composer below —
+// calls deliver(). For an Agent terminal loomd decides: written at once
+// unless the Agent is working (or messages already wait), otherwise queued
+// in /api/agents/{run}/queue and delivered by loomd when the Agent is done,
+// even with no page open. Plain terminals are written directly.
+//
+// Also here: the 「排队 N 条」 badge (pane header, sidebar row, team drawer),
+// the queue dialog (edit / withdraw / send now / reorder) and the optional
+// multi-line composer at the bottom of an Agent pane (@ completes files,
+// pasted images go through /api/paste-image).
+import { copyLater } from './clipboard.js';
+import { maskField } from './termmask.js';
+import { slashTable } from './slash-commands.js';
+import { h, icon, bus, isMac, cliLabel, cliLogo, debounce, soon, asset, setTime } from './util.js';
+import { whenText } from './time-text.js';
+import { api, writesPaused } from './api.js';
+import { LINK_WAIT_MS, newAttemptID } from './link.js';
+import { app, hostIdentity } from './state.js';
+import { activeHostID, HostScopedMap, resourceKey } from './host-client.js';
+import { modal, toast, toastError, contextMenu, promptDialog, confirmDialog } from './ui.js';
+import { quotaResetAt, coldSend } from './usage.js';
+import { register, shortcutOf } from './commands.js';
+import { addAgentRowExtra, render as renderSidebar } from './sidebar.js';
+import { drawerExtras } from './agents.js';
+import { allPanes, paneOf, focusTerminal, writeTo, quickTo, quickSend, targetTerminal, setAgentPaste, setAgentDeliver, resumeRun, paneChips, addPaneMenuItem } from './terminals.js';
+import { inNativeShell, shellHas, SHELL_CAP, shellUpgradeToast, screenCapture } from './bridge.js';
+import * as M from './delivery-model.js';
+import { htmlToMarkdown, richSummary, RICH_MAX } from './rich-paste-model.js';
+import { wakeupPlaceholder } from './agentstate.js';
+import { deliverEach, sendSummary, sendTargets, retargetDrops, codeRefFor } from './multisend-model.js';
+import { keyTerminal } from './manual-agents.js';
+import { displayName } from './agent-name.js';
+import { codeContextFor, prepareCodeContext, finishCodeContext, renderCodeContexts, setCodeContextComposer, pastedCodeContext, codeContextLabel, pinnedCodeContexts, preparePins, finishPins, addQuote, foreignReference } from './code-context.js';
+import { withCodeContext, joinCodeContexts, needsCodeText } from './code-context-model.js';
+import { createImeGuard, bindImeGuard } from './ime.js';
+import { hasFiles, isVscodeDrag, vscodePaths, safeForTerminal, dropText, checkFiles } from './drop-format.js';
+import { deferRender } from './press.js';
+import { count } from './perf.js';
+import { pastedImages, tooManyImagesText, clipboardImageFile, unsupportedImagesText } from './clip-model.js';
+import { confirmHanded } from './handed.js';
+import { showError, errorView } from './error-detail.js';
+import { errorLine } from './error-model.js';
+import { resumePasteBar } from './resume-paste.js';
+import { viewImage } from './images.js';
+import { inlineURL } from './images-model.js';
+
+// E-04: source/target context pairs the user already confirmed this page.
+const foreignConfirmed = new Set();
+
+if (!document.querySelector('link[data-loom="delivery"]')) document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/delivery.css'), dataset: { loom: 'delivery' } }));
+
+// 「复制即引用」 in an agent terminal (v1.5) is one of the delivery paths.
+setAgentPaste(async (terminal, text, selection) => {
+  const pending = pastedCodeContext(terminal, selection);
+  const result = await deliver({ terminal, text, source: 'reference' });
+  finishCodeContext(pending, result.ok);
+  return result;
+});
+setCodeContextComposer(id => toggleComposer(id, true, { focus: false, compact: true }));
+// A pasted or phone-frame image path (terminals.js pasteImage).
+setAgentDeliver(deliver);
+setChatDelivery(deliver);
+
+const agentName = displayName;
+const queuedOf = (run) => app.agents.get(run)?.queued || 0;
+const historyOf = (run) => app.agents.get(run)?.nativeHistory || 0;
+const historyErrorOf = (run) => app.agents.get(run)?.nativeSourcesError || '';
+
+// deliver({terminal? | run? | ctx?, text, submit?, source?, when?, focus?})
+//   terminal/run/ctx: the target; with none, the current context's most
+//     recently focused Agent terminal (v1.1 rule).
+//   text: a string, or (target {terminal, run, cwd}) → string, for text that
+//     depends on the target's cwd (references).
+//   submit: press Enter after the paste (a complete instruction: fork, composer).
+//   when: "auto" (default) | "queue" (queue even when idle) | "now" |
+//     "steer" (Claude only: into its own input queue while it works).
+//   notBefore: a time (ms) to send at instead (「稍后发送」, FT23-02).
+//   notify: toast when queued (default; the composer shows it in place).
+// A CLI started by hand in a terminal (no run, no queue) gets the quick-command
+// write: loomd reads its screen and writes nothing into a dialog (D69).
+// → Promise<{ok, delivered, queued, unknown?, notSent?, terminal, run, name, item?, error?}>.
+// ok consumes the attempt, including unknown; only notSent permits retry.
+// attempt/waitLink/signal (FT37-01): a whole message's id for loomd's
+// duplicate check, how long it may wait for an unknown link, and a cancel.
+export async function deliver({ terminal, run, ctx, text, submit = false, source = '', when = 'auto', notBefore = null, readonly = false, focus = true, notify = true, attempt = '', waitLink = 0, signal = null, onDispatch = null, valid = () => true, hostID = activeHostID(), target = null } = {}) {
+  const hostApi = apiFor(hostID);
+  const t = target ? { terminal, run: target.run || null } : M.resolveTarget({ terminal, run, ctx: ctx ?? app.ui.ctx }, { terms: app.terms, agents: app.agents, pick: targetTerminal });
+  if (t.error) { toast(t.error, 'warn'); return { ok: false, notSent: true, error: t.error }; }
+  const p = paneOf(t.terminal, hostID);
+  const cwd = p?.info.cwdNow || p?.info.cwd || app.terms.get(t.terminal)?.cwdNow || app.terms.get(t.terminal)?.cwd || '';
+  const body = M.cleanText(typeof text === 'function' ? text({ terminal: t.terminal, run: t.run, cwd }) : text);
+  if (!body.trim()) return { ok: false, notSent: true, error: '消息内容为空' };
+  const dispatch = () => {
+    if (!valid() || activeHostID() !== hostID) throw Object.assign(new Error('已取消，没有发送'), { notSent: true });
+    onDispatch?.();
+  };
+  if (!t.run) {
+    const manual = !!target || !!(p?.isAgentPane || app.terms.get(t.terminal)?.unmanaged?.engine);
+    // A manual write can wait behind earlier terminal input. Check the caller
+    // now and again in the queued callback immediately before its HTTP write.
+    if (manual && (!valid() || activeHostID() !== hostID)) return { ok: false, notSent: true, error: '已取消', terminal: t.terminal, run: null };
+    const sent = manual ? await quickSend(t.terminal, M.directPayload(body, { agent: true }), submit, { hostID, target, attempt, waitLink, onDispatch: dispatch, valid: () => valid() && activeHostID() === hostID }) : null;
+    const ok = manual ? sent.ok : await writeTo(t.terminal, M.directPayload(body, { bracketedMode: !!p?.bracketedMode, submit }));
+    const unknown = manual ? M.isDeliveryUnknown(sent) : !ok;
+    if (unknown && notify) toast(M.UNKNOWN_DELIVERY_MESSAGE, 'warn');
+    else if (!ok && sent?.message && notify) toast(sent.message, 'warn');
+    if (ok && focus && valid() && activeHostID() === hostID) focusTerminal(t.terminal);
+    return { ok: ok || unknown, delivered: ok, queued: false, unknown, notSent: !!sent?.notSent, status: sent?.status, code: sent?.code, attempt, hostID, target, error: unknown ? '' : sent?.cancelled ? '已取消' : sent?.message || '', note: sent?.message || '', ...(sent?.cancelled ? { cancelled: true } : {}), terminal: t.terminal, run: null, name: p?.info?.title || '终端' };
+  }
+  // FT34-04: an Agent handed to a fork asks once before taking a message.
+  const name = agentName(t.run);
+  if (target && hostID !== activeHostID()) return { ok: false, notSent: true, error: '请切到消息所属主机再发送' };
+  if (!(await confirmHanded(t.run, { valid })) || !valid() || activeHostID() !== hostID) return { ok: false, notSent: true, error: '已取消', terminal: t.terminal, run: t.run };
+  try {
+    const res = await hostApi.enqueue(t.run, { text: body, submit, source, when, ...(target ? { target } : {}), ...(readonly ? { readonly: true } : {}), ...(notBefore ? { notBefore: new Date(notBefore).toISOString() } : {}) }, { attempt, waitLink, signal, onDispatch: dispatch });
+    if (!res) throw Object.assign(new Error('未收到有效投递回执'), { mayHaveBeenDelivered: true });
+    if (res.delivered) { if (focus && valid() && activeHostID() === hostID) focusTerminal(t.terminal); }
+    else if (res.pasted) toast(res.note, 'warn'); // BG103-04: in the CLI's input box, no Enter
+    else if (notify) toast(M.queuedMessage(res, name));
+    if (res.queue && valid() && activeHostID() === hostID) setQueued(t.run, M.queueCounts(res.queue).pending, M.queueCounts(res.queue).history, res.queue?.nativeSourcesError || '');
+    const unknown = M.isDeliveryUnknown(res);
+    return { ok: true, delivered: !!res.delivered, queued: !res.delivered && !res.pasted && !res.item?.native && !unknown, unknown, native: res.item?.native || null, pasted: !!res.pasted, steered: !!res.steered, attempt, hostID, target, status: res.status, code: res.code, note: res.note || '', terminal: t.terminal, run: t.run, name, item: res.item, queue: res.queue, position: M.queuedPosition(res) };
+  } catch (e) {
+    if (!e.notSent) {
+      if (notify) toast(M.UNKNOWN_DELIVERY_MESSAGE, 'warn');
+      return { ok: true, unknown: true, delivered: false, queued: false, attempt, hostID, target, status: e.status, code: e.code, note: errorLine(e), terminal: t.terminal, run: t.run, name };
+    }
+    toastError('发给 Agent 失败：', e);
+    return { ok: false, notSent: true, error: errorLine(e), status: e.status, code: e.code, terminal: t.terminal, run: t.run, name };
+  }
+}
+
+// Where a target Agent reads paths from: its terminal's current directory (a
+// hand-started CLI's own directory first). key: a run or a manual-agents
+// targetKey.
+export function targetCwd(key) {
+  const a = app.agents.get(key);
+  const term = a?.terminal || keyTerminal(key);
+  const t = term && (paneOf(term)?.info || app.terms.get(term));
+  return (!a && t?.unmanaged?.cwd) || t?.cwdNow || t?.cwd || a?.cwd || '';
+}
+// The CLI engine behind a target key.
+const targetEngine = (key) => app.agents.get(key)?.engine || app.terms.get(keyTerminal(key))?.unmanaged?.engine || '';
+
+// The card count changes on the server; show the new one before the refetch.
+function setQueued(run, n, history = historyOf(run), error = historyErrorOf(run)) {
+  const a = app.agents.get(run);
+  if (a && (a.queued !== n || (a.nativeHistory || 0) !== history || (a.nativeSourcesError || '') !== error)) { a.queued = n; a.nativeHistory = history; a.nativeSourcesError = error; render(); renderSidebar(); bus.emit('delivery-queue', run); }
+}
+
+// ---------- badges ----------
+function badge(run, { tabbable = true } = {}) {
+  const n = queuedOf(run), history = historyOf(run), error = historyErrorOf(run);
+  return h('button.dq-badge', { type: 'button', dataset: { run }, tabIndex: tabbable ? 0 : -1, title: '查看排队消息和只读的原生交接记录',
+    'aria-label': `${agentName(run)}：${M.queueLabel(n, history, error)}，打开消息状态`,
+    onclick: (e) => { e.stopPropagation(); openQueue(run); }, onmousedown: (e) => e.stopPropagation() }, icon('send'), M.queueLabel(n, history, error));
+}
+addAgentRowExtra((a) => (a.queued > 0 || a.nativeHistory > 0 || a.nativeSourcesError ? { node: badge(a.run, { tabbable: false }), label: M.queueLabel(a.queued, a.nativeHistory, a.nativeSourcesError) } : null));
+drawerExtras.push((a) => (a.queued > 0 || a.nativeHistory > 0 || a.nativeSourcesError ? badge(a.run) : null));
+
+// Pane headers: the badge, and the composer toggle on Agent panes.
+function render() {
+  if (deferRender(render)) return;
+  count('render.delivery');
+  for (const p of allPanes()) {
+    if (p.kind !== 'terminal') continue;
+    const head = p.el.querySelector('.pane-head');
+    if (!head) continue;
+    const run = p.agent?.run;
+    const n = run ? queuedOf(run) : 0;
+    const history = run ? historyOf(run) : 0;
+    const error = run ? historyErrorOf(run) : '';
+    let b = head.querySelector('.dq-badge');
+    if (!n && !history && !error) b?.remove();
+    else if (!b || b.dataset.run !== run || b.dataset.n !== `${n}:${history}:${error}`) {
+      b?.remove();
+      b = badge(run);
+      b.dataset.n = `${n}:${history}:${error}`;
+      head.insertBefore(b, head.querySelector('.acts'));
+    }
+    const acts = head.querySelector('.acts');
+    let tg = acts?.querySelector('.dq-toggle');
+    if (!run) { tg?.remove(); continue; }
+    if (acts && !tg) {
+      tg = h('button.icon-btn.dq-toggle', { type: 'button', title: `消息输入框 (${shortcutOf('agentComposer')})：Enter 发送，Shift+Enter 换行`, 'aria-label': '打开消息输入框',
+        onclick: () => toggleComposer(p.id) }, icon('edit'));
+      acts.prepend(tg);
+      markDraft(p.id);
+    }
+    const previous = composers.get(p.id);
+    if (previous && !document.contains(previous.el)) toggleComposer(p.id, true, { focus: false, compact: previous.compact });
+    else previous?.sync(); // its placeholder too (FT99-02 wake-up hint, FT75-01 steer)
+  }
+}
+const renderSoon = soon(() => render());
+bus.on('agents', renderSoon);
+bus.on('agents', () => { for (const c of composers.values()) c.checkSteer?.(); });
+bus.on('terminals-changed', renderSoon);
+
+// ---------- queue dialog ----------
+// FT126-04: where an automation message came from, and its switch.
+function openOrigin(j) {
+  if (j.kind === 'term') {
+    if (!app.terms.has(j.id)) { toast('那个终端已经关闭了', 'warn'); return; }
+    dialog?.close?.();
+    focusTerminal(j.id);
+  } else if (j.kind === 'mr') {
+    dialog?.close?.();
+    bus.emit('open-mr', { repo: j.repo, number: j.number }); // the MR feature opens it, when on
+  }
+}
+async function stopAuto(patch, name) {
+  const hostApi = apiFor(activeHostID());
+  try {
+    await hostApi.updateAutomationSettings(patch);
+    toast(`已关掉「${name}」，之后不再自动发这类消息；已排着的照旧，可在设置 · 自动化里重新打开`);
+  } catch (e) { toastError('没有关掉：', e); }
+}
+let dialog = null; // {run, list, refresh}
+export async function openQueue(run, { source = null } = {}) {
+  const hostID = activeHostID(), ws = app.wsId;
+  const hostApi = apiFor(hostID);
+  if (dialog) { dialog.close?.(); }
+  const list = h('ol.dq-list', { 'aria-label': '排队消息和原生交接记录' });
+  const hold = h('p.dq-hold', { role: 'status' });
+  const me = { run, list };
+  dialog = me;
+  // Serialize reads without dropping the full-item generation and identity
+  // guards. A successful write invalidates every read that started before it.
+  let revision = 0, request = 0, detached = false;
+  let reading = null, dirty = false, receipt = 0;
+  let writeRevision = 0, writing = 0;
+  // A dialog owns its reads: its replacement must not join an older snapshot
+  // through the API's global dedupe, even when transport cancellation is late.
+  const reads = new AbortController();
+  const detach = () => { detached = true; reads.abort(); };
+  const current = () => !detached && dialog === me && activeHostID() === hostID && app.wsId === ws;
+  const act = async (fn, okMsg) => {
+    if (!current()) return;
+    request++; revision++; writeRevision++; writing++;
+    try {
+      const v = await fn();
+      if (!current()) return;
+      receipt++;
+      if (reading) dirty = true;
+      if (okMsg) toast(v.item?.native ? M.nativeLabel(v.item) : M.isDeliveryUnknown(v) ? M.UNKNOWN_DELIVERY_MESSAGE : v.delivered === false && v.queue?.nativeHistory ? '交接状态已更新，请查看记录' : okMsg);
+      show(v.queue || v);
+    } catch (e) { if (current()) { if (M.isDeliveryUnknown(e)) toast(`${M.UNKNOWN_DELIVERY_MESSAGE}：${errorLine(e)}`, 'warn'); else toastError('', e); refresh(); } }
+    finally { writing--; }
+  };
+  function refresh() {
+    // Queued-message events refetch this list; keep a pressed action row until
+    // its click is delivered, then re-read the latest queue.
+    if (!current() || deferRender(refresh)) return;
+    dirty = true;
+    if (reading) return reading;
+    reading = (async () => {
+      try {
+        while (dirty && current()) {
+          dirty = false;
+          const before = receipt, mine = ++request;
+          // A read supersedes rows only when it is shown. Keep them actionable
+          // while it is in flight; request/receipt still reject stale replies.
+          try {
+            const v = await hostApi.queue(run, { signal: reads.signal });
+            if (!current()) return;
+            if (before !== receipt || mine !== request) dirty = true;
+            else if (!dirty) show(v);
+          } catch (e) {
+            if (!current()) return;
+            if (before !== receipt || mine !== request) dirty = true;
+            else if (!dirty) list.replaceChildren(h('li.dq-empty', errorView(e, '读取失败：')));
+          }
+        }
+      } finally { reading = null; }
+    })();
+    return reading;
+  }
+  // AG-03: loomd refuses 「立即发送」 while the Agent waits on a question (a
+  // paste plus Enter would pick the permission menu's default); both buttons
+  // say so and the hold line offers the way to answer.
+  let blocked = '';
+  function show(v) {
+    if (!current()) return;
+    if (source) {
+      v = M.nativeSourceView(v, source, ws);
+      if (!v) { list.replaceChildren(h('li.dq-empty', { role: 'alert' }, '原交接记录的来源已变化，请从当前会话重新打开')); return; }
+    }
+    request++; revision++;
+    me.view = v;
+    const counts = M.queueCounts(v, !!source);
+    if (!source) setQueued(run, counts.pending, counts.history, v.nativeSourcesError || '');
+    blocked = M.sendNowBlocked(v.state) || (v.items.some(it => it.deliveryUnknown || it.native && it.native.state !== 'accepted') ? '有接收结果未知的记录，请查看原会话；不会再次发送' : '');
+    if (me.flush) { me.flush.disabled = !!blocked || !v.items.some(it => !M.queuedActions(it).readonly); me.flush.title = blocked || '按顺序立即发送全部排队消息'; }
+    const term = app.agents.get(run)?.terminal;
+    // FT16-02: a closed or exited Agent delivers nothing; resuming its
+    // session moves the messages to the new run.
+    const out = M.pastedOutNote(v.pastedOut, Date.now());
+    const pending = !source && v.items.some(it => !M.queuedActions(it).readonly);
+    const reason = v.hold || v.notice || (pending ? '马上送达' : '交接记录只供查看；移除记录不会撤回已输入或可能已输入的消息');
+    // Keep the current wait reason first, with a distinct delivery notice after it.
+    hold.replaceChildren(out ? h('span.dq-out', out) : '', out && v.items.length ? ' · ' : '', v.items.length ? reason : (v.notice || ''),
+      v.items.length && v.notice && v.notice !== reason ? ` · ${v.notice}` : '',
+      blocked && pending && term ? h('button.dq-last-act.dq-answer', { type: 'button', onclick: () => { me.close?.(); focusTerminal(term); } }, '去回答') : '',
+      v.ended && pending ? h('button.dq-last-act.dq-resume', { type: 'button', title: '续接这个 Agent 的会话，排队消息随它移过去', onclick: () => { me.close?.(); resumeRun(run); } }, '续接并送达') : '');
+    const later = (v.later || []).map(laterItem);
+    const earlier = (v.nativeSources || []).map(ref => h('li.dq-item.dq-native-source',
+      h('div.dq-meta', `续接前交接 ${ref.nativeHistory} 条 · ${ref.sourceRun}`),
+      h('button.btn.sm', { type: 'button', title: '只读查看原运行的正文与接收状态，不能再次发送',
+        onclick: () => openQueue(ref.sourceRun, { source: ref }) }, '查看原交接记录')));
+    if (v.nativeSourcesError) earlier.unshift(h('li.dq-empty', { role: 'alert' }, v.nativeSourcesError));
+    if (v.laterError) later.unshift(h('li.dq-empty', { role: 'alert' }, v.laterError));
+    if (!v.items.length && !later.length && !earlier.length) { list.replaceChildren(h('li.dq-empty', source ? '原交接记录已移除' : v.moved?.count ? `${v.moved.count} 条已移到续接后的 Agent` : '没有排队的消息')); return; }
+    const order = v.items.map((x) => x.id);
+    list.replaceChildren(...v.items.map((it, i) => M.queuedActions(it).readonly || source ? nativeItem(it) : item(it, i, order)), ...later, ...earlier);
+  }
+  // FT23-02: a scheduled message waits in loomd until its time, then joins
+  // the end of the queue above.
+  function rowCurrent(row, rev) {
+    return current() && revision === rev && list.contains(row);
+  }
+  function actionRowCurrent(row, it, write) {
+    // Starting a refresh invalidates full reads, not an unchanged visible
+    // action row. Writes also invalidate confirmations, including rows a read
+    // recreated while a write was pending.
+    return current() && !writing && writeRevision === write && list.contains(row) && me.view?.items.includes(it);
+  }
+  async function readFull(it, row, rev, later = false) {
+    const valid = () => rowCurrent(row, rev) && !row._queueEditing;
+    if (!valid()) throw new Error('消息状态已变化，请重新打开');
+    const full = await hostApi.queueItem(run, it.id, { signal: reads.signal });
+    if (!valid() || !M.queueFullMatches(me.view, it, full, run, ws, later)) {
+      throw new Error('消息或会话已变化，请刷新后查看');
+    }
+    return full.item;
+  }
+  function fullText(it, row, rev, later = false, loaded = () => {}) {
+    const pre = h('pre.dq-text');
+    let complete = false;
+    const details = h('details', { ontoggle: async () => {
+      if (!details.open || complete) return;
+      pre.textContent = '读取中…';
+      try {
+        const full = await readFull(it, row(), rev, later);
+        if (!details.open || !rowCurrent(row(), rev) || row()._queueEditing) return;
+        pre.textContent = full.text;
+        loaded(full);
+        complete = true;
+      } catch (e) { if (rowCurrent(row(), rev)) pre.textContent = e.message; }
+    } }, h('summary.dq-text', M.preview(it.text, 240), it.truncatedFields?.length ? '（预览，展开查看全文）' : ''), pre);
+    const copy = h('button.btn.sm.dq-copy', { type: 'button', onclick: async () => {
+      try {
+        await copyLater(readFull(it, row(), rev, later), full => {
+          if (!rowCurrent(row(), rev) || row()._queueEditing) throw new Error('消息状态已变化，请重新复制');
+          return full.text;
+        });
+        if (rowCurrent(row(), rev)) toast('已复制全文');
+      } catch (e) { if (rowCurrent(row(), rev)) toastError('复制失败：', e); }
+    } }, '复制全文');
+    return h('div', details, copy);
+  }
+  function laterItem(it) {
+    const rev = revision;
+    let li;
+    li = h('li.dq-item.dq-later', fullText(it, () => li, rev, true),
+      h('div.dq-meta', h('span.dq-at', M.laterText(it.not_before)), it.source ? h('span.dq-src', M.sourceLabel(it.source)) : null),
+      h('div.dq-acts', h('button.btn.sm.danger', { type: 'button', 'aria-label': `取消 ${M.laterText(it.not_before)} 的定时消息`, onclick: () => act(() => hostApi.withdrawQueued(run, it.id), '已取消定时发送') }, '取消')));
+    return li;
+  }
+  function nativeItem(it) {
+    const native = !!it.native, label = native ? M.nativeLabel(it) : '终端接收结果未知', rev = revision, write = writeRevision;
+    const status = full => (native ? full.native?.note : full.deliveryUnknown) || '请查看原会话';
+    const note = h('p.dq-hold', status(it));
+    const removal = native ? '仅隐藏这条 Argo 记录；不会撤回已经或可能交给 Codex 的消息。'
+      : '仅移除这条 Argo 记录；不会撤回已输入或可能已输入原终端的消息，也不会再次发送。';
+    let li;
+    li = h('li.dq-item.dq-native',
+      h('div.dq-meta', h('strong', label), it.source ? h('span.dq-src', M.sourceLabel(it.source)) : null),
+      fullText(it, () => li, rev, false, full => { note.textContent = status(full); }),
+      note,
+      it.target?.session ? h('div.dq-meta', `原会话：${it.target.session}`) : null,
+      h('button.btn.sm', { type: 'button', title: removal, onclick: async () => {
+        if (!await confirmDialog('移除交接记录？', removal, { ok: '移除记录' })) return;
+        if (!actionRowCurrent(li, it, write)) {
+          toast(writing ? '消息状态正在更新，未重复移除记录' : '消息或会话已变化，未移除记录；请重新打开后操作', 'warn');
+          if (!writing) refresh();
+          return;
+        }
+        await act(() => native ? hostApi.hideNativeQueued(run, it.id) : hostApi.withdrawQueued(run, it.id),
+          native ? '已移除 Argo 记录；Codex 消息未撤回' : '已移除 Argo 记录；没有再次发送');
+      } }, '移除 Argo 记录'));
+    return li;
+  }
+  function item(it, i, order) {
+    const rev = revision, write = writeRevision;
+    const actionable = () => actionRowCurrent(li, it, write) && !M.queuedActions(it).readonly;
+    let li;
+    const text = fullText(it, () => li, rev);
+    // BG68-01: queued before 「打断」 for a conversation cleared since (/clear).
+    const a = M.queuedActions(it);
+    const auto = M.automationOrigin(it);
+    const src = auto
+      ? h(auto.jump ? 'button.dq-src.dq-origin' : 'span.dq-src.dq-origin', { type: auto.jump ? 'button' : undefined, title: auto.title, onclick: auto.jump ? () => openOrigin(auto.jump) : undefined }, auto.text)
+      : it.source ? h('span.dq-src', M.sourceLabel(it.source)) : null;
+    const meta = h('div.dq-meta', it.parked ? h('span.dq-parked', { title: '这条在打断前排队，会话随后被清空（/clear）：不会自动送进新会话，要送就点「立即发送」，不要就撤回' }, '会话已清空，不会自动送出') : null, a.mark ? h('span.dq-pasted', a.mark) : null, src, it.submit ? h('span.dq-enter', { title: '送达后按回车提交' }, '发送后回车') : h('span', '只粘贴，不回车'));
+    li = h('li.dq-item', text, meta,
+      h('div.dq-acts',
+        h('button.btn.sm.dq-send-now', { type: 'button', disabled: !!blocked, title: blocked || a.sendTitle, onclick: () => { if (actionable() && !blocked) return act(() => hostApi.sendQueued(run, it.id), '已发送'); } }, a.send),
+        a.editable ? h('button.btn.sm', { type: 'button', onclick: () => edit() }, '编辑') : null,
+        i > 0 && !me.view.items.some(x => x.deliveryUnknown || x.native && x.native.state !== 'accepted') && !M.queuedActions(me.view.items[i - 1]).readonly ? h('button.btn.sm', { type: 'button', 'aria-label': '上移', title: '上移', onclick: () => { if (!actionable() || blocked) return; const o = [...order]; [o[i - 1], o[i]] = [o[i], o[i - 1]]; act(() => hostApi.reorderQueue(run, o)); } }, '↑') : null,
+        i < order.length - 1 && !me.view.items.some(x => x.deliveryUnknown || x.native && x.native.state !== 'accepted') && !M.queuedActions(me.view.items[i + 1]).readonly ? h('button.btn.sm', { type: 'button', 'aria-label': '下移', title: '下移', onclick: () => { if (!actionable() || blocked) return; const o = [...order]; [o[i + 1], o[i]] = [o[i], o[i + 1]]; act(() => hostApi.reorderQueue(run, o)); } }, '↓') : null,
+        h('button.btn.sm.danger', { type: 'button', onclick: () => { if (actionable()) return act(() => hostApi.withdrawQueued(run, it.id), a.withdrawn); } }, '撤回'),
+        auto?.off ? h('button.btn.sm', { type: 'button', title: '关掉发这条消息的自动化开关；已经排着的照旧，可在设置里重新打开', onclick: () => stopAuto(auto.off, auto.offName) }, '这类以后别自动发') : null));
+    async function edit() {
+      if (!actionable()) return;
+      let full;
+      try { full = await readFull(it, li, rev); }
+      catch (e) { if (rowCurrent(li, rev)) toastError('读取全文失败：', e); return; }
+      if (!rowCurrent(li, rev) || li._queueEditing || !M.queuedActions(full).editable || full.deliveryUnknown) return;
+      li._queueEditing = true;
+      const ta = h('textarea.text.dq-edit', { 'aria-label': '编辑排队消息', rows: Math.min(12, Math.max(3, full.text.split('\n').length)) });
+      ta.value = full.text;
+      const enter = h('input', { type: 'checkbox', checked: full.submit });
+      li.replaceChildren(ta, h('label.dq-check', enter, '送达后按回车'),
+        h('div.dq-acts',
+          h('button.btn.sm.primary', { type: 'button', onclick: () => { if (rowCurrent(li, rev)) act(() => hostApi.editQueued(run, it.id, { text: ta.value, submit: enter.checked })); } }, '保存'),
+          h('button.btn.sm', { type: 'button', onclick: () => refresh() }, '取消')));
+      ta.focus();
+    }
+    return li;
+  }
+  const onAgents = () => { if (dialog === me) refresh(); };
+  const offAgents = bus.on('agents', onAgents);
+  const leave = () => { detach(); me.close?.(); };
+  const offHost = bus.on('host', leave), offWorkspace = bus.on('workspace', leave);
+  const done = modal({
+    title: source ? `原交接记录 · ${source.sourceRun}` : `消息状态 · ${agentName(run)}`,
+    body: h('div.dq-dialog', hold, list),
+    onDispose: detach,
+    init: (ctl) => {
+      me.close = () => ctl.close(null);
+      me.flush = [...ctl.box.querySelectorAll('footer .btn')].find((b) => b.textContent === '全部立即发送') || null;
+      refresh();
+    },
+    buttons: [
+      // AG-16: asks first; only the messages it named are withdrawn.
+      ...(source ? [] : [{ label: '清空', danger: true, onClick: async () => {
+        const v = me.view;
+        const ids = [...(v?.items || []).filter(it => !M.queuedActions(it).readonly), ...(v?.later || [])].map((x) => x.id);
+        if (!ids.length) return false;
+        if (await confirmDialog('清空排队消息？', M.clearQuestion(v), { ok: '清空', danger: true })) {
+          if (!current() || writing || me.view !== v) return false;
+          await act(() => hostApi.clearQueue(run, ids), '已清空');
+        }
+        return false;
+      } },
+      { label: '全部立即发送', onClick: async () => { if (writing || blocked || !me.view?.items.some(it => !M.queuedActions(it).readonly)) return false; await act(() => hostApi.flushQueue(run), '已发送'); return false; } }]),
+      { label: '关闭', primary: true, value: null },
+    ],
+  });
+  await done;
+  detach();
+  offAgents(); offHost(); offWorkspace();
+  if (dialog === me) dialog = null;
+}
+
+// ---------- composer ----------
+const composers = new HostScopedMap(); // terminal id -> {el, ta}
+// AG-02 / FT83-01: the draft belongs to the Agent run, not to the open
+// composer: closing it (×, Esc) keeps the text, the caret and the cut
+// references; localStorage (per host, like the sent history) brings them
+// back after a reload, reconnect or upgrade; only a successful send or an
+// emptied box clears it.
+const sessionStore = (() => { try { return window.sessionStorage; } catch { return null; } })();
+const localStore = (() => { try { return window.localStorage; } catch { return null; } })();
+let draftBox = { key: undefined, map: new Map() };
+function draftsNow(key = M.draftKey(hostIdentity())) {
+  if (key !== draftBox.key) draftBox = { key, map: M.loadDrafts(localStore, key) };
+  return draftBox;
+}
+window.addEventListener('storage', (e) => { if (e.key && e.key === draftBox.key) draftBox = { key: e.key, map: M.loadDrafts(localStore, e.key) }; });
+const runOfTerm = (id) => paneOf(id)?.agent?.run || '';
+const draftOf = (id) => draftsNow().map.get(runOfTerm(id)) || null;
+// Automatic debate messages wait while a live window has user input staged.
+// Only terminal IDs leave this page; the draft stays in its existing store.
+export const composerDraftTerminals = () => [...app.terms.keys()].filter((id) => {
+  const composer = composers.get(id);
+  const chat = paneOf(id)?.chat;
+  return !!(composer ? composer.ta.value : draftOf(id)?.text)?.trim() || !!chat?.input.value.trim() || !!chat?.attachments.length || !!chat?.uploading;
+});
+// The references already cut (pins, quotes): label and text, so a restored
+// draft sends what the user saw.
+function cutReferences(id) {
+  const p = paneOf(id);
+  const cwd = p?.info.cwdNow || p?.info.cwd || '';
+  return pinnedCodeContexts(id).filter((pin) => pin.text).map((pin) => ({ label: pin.quote?.label || codeContextLabel(pin, cwd), title: pin.quote?.title || '', text: pin.text }));
+}
+function saveDraft(id, text, caret = text.length, owner = null) {
+  const hostID = owner?.hostID ?? activeHostID(), p = paneOf(id, hostID);
+  const run = owner?.run ?? p?.agent?.run;
+  if (run) {
+    const key = owner ? owner.key : M.draftKey(hostIdentity());
+    const ws = owner?.ws ?? p?.ws ?? app.wsId ?? '';
+    const map = draftBox.key === key ? draftBox.map : M.loadDrafts(localStore, key);
+    const was = map.get(run);
+    const focused = activeHostID() === hostID && app.wsId === ws && p?.agent?.run === run && p.ws === ws;
+    const refs = focused ? cutReferences(id) : was?.refs || [];
+    if ((was?.text || '') !== text || (was?.caret ?? 0) !== caret || JSON.stringify(was?.refs || []) !== JSON.stringify(refs)) {
+      M.setDraft(map, localStore, key, run, { text, caret, refs, ws });
+      if (focused) markDraft(id);
+    }
+  }
+  // Presence follows the live field, even when a quick send cleared it before
+  // persistence ran, or a hand-started CLI has no managed run draft store.
+  bus.emit('composer-draft');
+}
+// Receipts can outlive a field, pane or focused host. Settle the latest field
+// of the original owner, or its stored draft after close; never the old textarea.
+function settleOwnedDraft(owner, sent, restore = false) {
+  const { terminal, hostID, run, ws, key } = owner;
+  const have = composers.bound(hostID).get(terminal);
+  const c = have?.run === run && have.ws === ws && have.draftOwner.key === key ? have : null;
+  const stored = (draftBox.key === key ? draftBox.map : M.loadDrafts(localStore, key)).get(run);
+  const value = c ? c.ta.value : stored?.text || '';
+  const next = restore ? (value.trim() ? sent + '\n' + value : sent) : value === sent ? '' : value;
+  const caret = restore ? sent.length : next !== value ? 0 : c ? c.ta.selectionStart : stored?.caret ?? next.length;
+  if (c) {
+    c.keepDraft.cancel();
+    if (next !== value) { c.ta.value = next; c.ta.setSelectionRange(caret, caret); c.grow(); }
+  }
+  saveDraft(terminal, next, caret, owner);
+  return c;
+}
+// An upload belongs to a run's draft, even after its composer closes. Read
+// the current owner at completion so a reopened/edited draft is never replaced
+// with the textarea captured before the upload.
+function stageDropText(owner, text) {
+  const { terminal, hostID, run, ws, key } = owner;
+  const p = paneOf(terminal, hostID);
+  const have = composers.bound(hostID).get(terminal);
+  const c = p?.agent?.run === run && p.ws === ws && have?.run === run && have.ws === ws ? have : null;
+  const { map } = draftsNow(key);
+  const was = map.get(run);
+  let draft;
+  if (c) {
+    // A later selection belongs to the user's newer edit, not to this upload.
+    c.ta.setSelectionRange(c.ta.selectionStart, c.ta.selectionStart);
+    c.insertText(text);
+    draft = { text: c.ta.value, caret: c.ta.selectionStart, refs: activeHostID() === hostID ? cutReferences(terminal) : was?.refs || [], ws };
+  } else {
+    const value = was?.text || '', at = Math.min(was?.caret ?? value.length, value.length);
+    const pre = at > 0 && !/\s$/.test(value.slice(0, at)) ? ' ' : '';
+    draft = { text: value.slice(0, at) + pre + text + value.slice(at), caret: at + pre.length + text.length, refs: was?.refs || [], ws };
+  }
+  M.setDraft(map, localStore, key, run, draft);
+  if (activeHostID() === hostID && p?.agent?.run === run) markDraft(terminal);
+  bus.emit('composer-draft');
+  return c;
+}
+window.addEventListener('pagehide', () => { for (const [id, c] of composers) saveDraft(id, c.ta.value, c.ta.selectionStart, c.draftOwner); });
+// Drafts of runs that ended go a week after this page first saw them gone.
+bus.on('agents', debounce(() => { const { key, map } = draftsNow(); if (app.wsId) M.sweepDrafts(map, localStore, key, app.wsId, new Set(app.agents.keys())); }, 2000));
+const restoredThisPage = new Set(); // runs whose stored draft this page already showed
+// FT44-03: run -> the idle stint whose 「会重读上下文」 line a send or
+// 「精简重开…」 already used; the line shows once per stint.
+const coldUsed = new Map();
+function markDraft(id) {
+  const tg = paneOf(id)?.el.querySelector('.pane-head .dq-toggle');
+  if (!tg) return;
+  const has = !!draftOf(id) || imagesOf(id).length > 0;
+  tg.classList.toggle('has-draft', has);
+  tg.title = has ? '消息输入框：有未发送的草稿' : '消息输入框（Enter 发送，Shift+Enter 换行）';
+}
+// ---------- 「只讨论」 (FT172-01) ----------
+let discussStore = { key: undefined, set: new Set() };
+function discussNow() {
+  const key = M.discussKey(hostIdentity());
+  if (key !== discussStore.key) discussStore = { key, set: M.loadDiscuss(localStore, key) };
+  return discussStore;
+}
+const discussOn = (run) => !!run && discussNow().set.has(run);
+const discussTags = new WeakMap(); // pane -> its 「讨论中」 tag
+function setDiscussOn(run, on) {
+  const { key, set } = discussNow();
+  M.setDiscuss(set, localStore, key, run, on);
+  for (const p of allPanes()) {
+    if (p.agent?.run !== run) continue;
+    const tag = discussTags.get(p);
+    if (tag) tag.hidden = !on;
+    const box = p.el.querySelector('.dq-discuss input');
+    if (box) box.checked = on;
+  }
+}
+paneChips.push((pane) => {
+  if (!pane.agent) return null;
+  const tag = h('span.dq-discuss-tag', { hidden: !discussOn(pane.agent.run), title: '「只讨论」开着：每条消息都请 Agent 只回答、先别动手；在输入框里关掉' }, '讨论中');
+  discussTags.set(pane, tag);
+  return tag;
+});
+window.addEventListener('storage', (e) => { if (e.key && e.key === discussStore.key) discussStore = { key: e.key, set: M.loadDiscuss(localStore, e.key) }; });
+// ---------- image chips (FT22-01) ----------
+// Pasted and dropped images wait as chips (thumbnail, name, size, ×) on the
+// reference chips' line, kept per terminal like the draft; a send appends
+// their paths after the text.
+// Bare-id records have no host provenance. They stay separate until the user
+// explicitly reuploads a preview/original, or discards that one record.
+const imageStorage = {
+  getItem: key => sessionStore?.getItem(key + '.owned'),
+  setItem: (key, value) => sessionStore?.setItem(key + '.owned', value),
+};
+const imageStore = M.loadImages(imageStorage);
+const imageOwners = new HostScopedMap();
+const imageWaitText = '图片还在上传或生成预览；完成后再按发送，文字和附件已保留';
+function imageOwner(id, hostID) {
+  const own = imageOwners.bound(hostID);
+  let owner = own.get(id);
+  if (!owner) { owner = { id, hostID, generation: 0, pending: 0 }; own.set(id, owner); }
+  return owner;
+}
+const currentImageOwner = (owner, generation = owner.generation) =>
+  imageOwners.bound(owner.hostID).get(owner.id) === owner && owner.generation === generation;
+const imagesOf = (id, hostID = activeHostID()) => imageStore.get(resourceKey(hostID, 'terminal', id)) || [];
+function saveImages(id, list, hostID) {
+  M.setImages(imageStore, imageStorage, resourceKey(hostID, 'terminal', id), list);
+  if (activeHostID() === hostID) markDraft(id);
+  renderImages(id, hostID);
+}
+// Parking/rebinding preserves the owner; removing a host destroys its scope.
+bus.on('hosts-removed', ids => { for (const hostID of ids) imageOwners.bound(hostID).clear(); });
+let imageSeq = 0;
+async function imageChip(file, text, name) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const w = img.naturalWidth, hh = img.naturalHeight;
+    const scale = Math.min(1, 240 / Math.max(w, hh, 1));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w * scale));
+    c.height = Math.max(1, Math.round(hh * scale));
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    return { id: `img-${Date.now().toString(36)}-${++imageSeq}`, text, name, w, h: hh, thumb: c.toDataURL('image/jpeg', 0.8) };
+  } catch {
+    // Not decodable here (an unusual format): still a chip, without preview.
+    return { id: `img-${Date.now().toString(36)}-${++imageSeq}`, text, name, w: 0, h: 0, thumb: '' };
+  } finally { URL.revokeObjectURL(url); }
+}
+async function uploadImages(owner, files, pasteWarning = '', generation = owner.generation) {
+  owner.pending++;
+  try {
+    let failure = null;
+    const notice = () => composers.bound(owner.hostID).get(owner.id)?.notice;
+    for (const file of files) {
+      if (!currentImageOwner(owner, generation)) return;
+      const pending = notice();
+      if (pending) { pending.textContent = '正在上传图片…'; pending.dataset.kind = ''; }
+      try {
+        const r = await apiFor(owner.hostID).pasteImage(file);
+        if (!currentImageOwner(owner, generation)) return;
+        const chip = await imageChip(file, r.path, r.path.split('/').pop());
+        if (!currentImageOwner(owner, generation)) return;
+        // Decode first, then read/commit the latest owner list without an await.
+        saveImages(owner.id, [...imagesOf(owner.id, owner.hostID), chip], owner.hostID);
+      } catch (err) { failure = err; }
+    }
+    if (!currentImageOwner(owner, generation)) return;
+    const done = notice();
+    if (done) {
+      if (failure) { showError(done, failure, '图片上传失败：'); if (pasteWarning) done.append(`；${pasteWarning}`); done.dataset.kind = 'err'; }
+      else { done.textContent = pasteWarning; done.dataset.kind = pasteWarning ? 'warn' : ''; }
+    } else if (failure) toastError('图片上传失败：', failure);
+  } finally { owner.pending--; }
+}
+function renderImages(id, hostID = activeHostID()) {
+  const c = composers.bound(hostID).get(id);
+  const box = c?.el.querySelector('.dq-box-main');
+  if (!box) return;
+  const list = imagesOf(id, hostID);
+  let group = box.querySelector(':scope > .dq-images');
+  if (!list.length) { if (group) { group.remove(); paneOf(id, hostID)?.refit?.(); } return; }
+  if (!group) {
+    group = h('div.dq-images', { role: 'group', 'aria-label': '附图' });
+    box.insertBefore(group, box.querySelector(':scope > .ac-chip:not(.ac-pin)') || c.ta);
+  }
+  group.replaceChildren(...list.map((img) => {
+    const size = img.w ? `${img.w}×${img.h}` : '';
+    return h('div.ac-chip.dq-image', { role: 'group', 'aria-label': `附图 ${img.name}${size ? '，' + size : ''}`, dataset: { image: img.id }, onmousedown: (e) => e.stopPropagation() },
+      img.thumb ? h('img.dq-thumb', { src: img.thumb, alt: '' }) : icon('file'),
+      h('span.ac-name', { title: img.text }, h('span.ac-path', img.name), size ? h('span.ac-range', ' ' + size) : null),
+      img.thumb ? h('span.dq-zoom', { 'aria-hidden': 'true' }, h('img', { src: img.thumb, alt: '' })) : null,
+      h('button.icon-btn.ac-clear', { type: 'button', title: '去掉这张图，保留问题草稿', 'aria-label': `去掉附图 ${img.name}`, onclick: () => { saveImages(id, imagesOf(id, hostID).filter((x) => x.id !== img.id), hostID); c.ta.focus(); } }, icon('x')));
+  }));
+  paneOf(id, hostID)?.refit?.();
+}
+const legacyImageCount = () => [...M.loadImages(sessionStore).values()].reduce((n, list) => n + list.length, 0);
+function refreshLegacyHints() {
+  const count = legacyImageCount();
+  for (const hostID of composers.hosts()) for (const c of composers.bound(hostID).values()) c.refreshLegacy?.(count);
+}
+function removeLegacyImage(terminal, image) {
+  // Read the current raw object so unrelated/unknown fields and records survive.
+  const raw = JSON.parse(sessionStore.getItem(M.IMAGES_KEY) || '{}');
+  const list = raw[terminal];
+  const at = Array.isArray(list) ? list.findIndex(i => i?.id === image.id && i.text === image.text) : -1;
+  if (at < 0) return;
+  list.splice(at, 1);
+  if (!list.length) delete raw[terminal];
+  sessionStore.setItem(M.IMAGES_KEY, JSON.stringify(raw));
+  refreshLegacyHints();
+}
+async function recoverLegacyImages(owner, target) {
+  const records = M.loadImages(sessionStore);
+  const body = h('div', h('p', `旧附图未记录所属主机，不会自动发送。重新添加到：${target}（主机 ${owner.hostID}）。`));
+  let open = true;
+  for (const [terminal, list] of records) for (const image of list) {
+    const data = typeof image.thumb === 'string' && image.thumb.match(/^data:image\/jpeg;base64,([A-Za-z0-9+/]+={0,2})$/)?.[1];
+    const preview = data ? { type: 'image/jpeg', data } : null;
+    const src = inlineURL(preview);
+    const status = h('p', { role: 'status', 'aria-live': 'polite' });
+    const row = h('section', { dataset: { legacyImage: image.id } }, h('h3', image.name),
+      h('p', `旧终端 ${terminal}`), h('code', image.text),
+      src ? h('button.image-thumb', { type: 'button', title: '查看保存的预览图', onclick: () => viewImage({ hostID: owner.hostID, image: preview }).catch(e => showError(status, e, '预览失败：')) },
+        h('img', { src, alt: image.name + '的保存预览', style: { maxWidth: '240px', maxHeight: '240px' } })) : h('p', '没有可用预览，请选择原图重新添加。'),
+      src ? h('p', `保存的是最长边不超过 240 像素的预览${image.w && image.h ? `，原图 ${image.w}×${image.h}` : ''}；需要原图请重新选择文件。`) : null);
+    let busy = false;
+    const original = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/gif,image/webp', 'aria-label': `重新选择 ${image.name} 的原图`, onchange: () => {
+      const file = original.files?.[0];
+      if (file) void restore(file);
+    } });
+    const add = src ? h('button.btn.sm', { type: 'button', onclick: () => {
+      try {
+        const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+        void restore(new File([bytes], 'recovered-preview.jpg', { type: 'image/jpeg' }));
+      } catch (e) { showError(status, e, '预览图无法重新添加：'); }
+    } }, '添加保存的预览图') : null;
+    const discard = h('button.btn.sm', { type: 'button', onclick: async () => {
+      if (busy || !await confirmDialog('丢弃这张旧附图？', image.name + ' 的旧记录会移除。', { ok: '丢弃', danger: true })) return;
+      if (!open) return;
+      try { removeLegacyImage(terminal, image); removed(); }
+      catch (e) { showError(status, e, '未能移除，旧附图仍保留：'); }
+    } }, '丢弃这张旧附图');
+    function removed() {
+      row.remove();
+      if (!legacyImageCount()) body.append(h('p', { role: 'status' }, '旧附图已处理完。'));
+    }
+    async function restore(file) {
+      if (busy) return;
+      if (!M.isImageType(file.type)) { status.textContent = '请选择 PNG、JPEG、GIF 或 WebP 图片。'; return; }
+      if (!currentImageOwner(owner)) { status.textContent = '目标已关闭，请重新打开消息输入框后恢复。'; return; }
+      busy = true; original.disabled = discard.disabled = true; if (add) add.disabled = true;
+      const generation = owner.generation;
+      let attached = false;
+      const valid = () => open && currentImageOwner(owner, generation);
+      owner.pending++;
+      try {
+        status.textContent = '正在重新上传图片…';
+        const result = await apiFor(owner.hostID).pasteImage(file);
+        if (!valid()) return;
+        const chip = await imageChip(file, result.path, result.path.split('/').pop());
+        if (!valid()) return;
+        const remains = M.loadImages(sessionStore).get(terminal)?.some(i => i.id === image.id && i.text === image.text);
+        if (!remains) { removed(); return; }
+        saveImages(owner.id, [...imagesOf(owner.id, owner.hostID), chip], owner.hostID);
+        attached = true;
+        // The existing setter tolerates quota errors. Recovery may remove its
+        // only old copy only after the new owned attachment is durable.
+        const saved = M.loadImages(imageStorage).get(resourceKey(owner.hostID, 'terminal', owner.id));
+        if (!saved?.some(i => i.id === chip.id && i.text === chip.text)) throw new Error('附图已加入输入框，本地保存失败；旧附图仍保留。');
+        removeLegacyImage(terminal, image);
+        removed();
+      } catch (e) { showError(status, e, '重新添加未完成，旧附图仍保留：'); }
+      finally {
+        owner.pending--;
+        const notice = currentImageOwner(owner) && composers.bound(owner.hostID).get(owner.id)?.notice;
+        if (!owner.pending && notice?.textContent === imageWaitText) { notice.textContent = ''; notice.dataset.kind = ''; }
+        busy = false; discard.disabled = false;
+        original.disabled = attached; if (add) add.disabled = attached;
+        if (!attached) original.value = '';
+        if (!valid()) status.textContent = '未完成重新添加，旧附图仍保留。';
+      }
+    }
+    row.append(h('div', h('label', '选择原图重新添加 ', original), add, discard, status));
+    body.append(row);
+  }
+  try { await modal({ title: '恢复旧附图', body, buttons: [{ label: '关闭', value: null }] }); }
+  finally { open = false; }
+}
+// Composer add-ons (multisend.js: more targets, sent history, ; snippets).
+// make(ctl) runs once per composer and returns null or {keydown(e) → true
+// when it took the key, targets() → [run] (the composer's own run included
+// when it is picked; called as a send starts), sent(attempt, results)}.
+// ctl.send(when) sends the draft as the send button does; ctl.refs() lists
+// the draft's dropped paths and ⌘L reference ({drops, code}).
+export const composerAddons = [];
+// The default is one compact, growable line under the Agent's native terminal
+// input. It only appears when the user asks for it or an editor selection
+// stages a reference; it never sends by itself.
+// The keyboard is in an Agent composer: its keys (⌘⇧↩ 插话, ⌘↩ 排队, ...) are
+// the composer's, so a global shortcut on the same keys stands aside.
+export const composerHasFocus = () => document.activeElement?.matches?.('textarea.dq-input') === true;
+export function toggleComposer(termId, open, { focus = true, compact = true } = {}) {
+  const p = paneOf(termId);
+  if (!p?.agent) { toast('消息输入框只用于 Agent 终端', 'warn'); return false; }
+  const have = composers.get(termId);
+  if (have && document.contains(have.el) && open !== true) { closeComposer(termId); return true; }
+  if (have && document.contains(have.el)) { if (focus) have.ta.focus(); return true; }
+  const hadFocus = !!have && document.activeElement === have.ta;
+  have?.unmask?.();
+  const c = composer(p, compact);
+  const stored = have ? null : draftOf(termId);
+  if (have) {
+    have.keepDraft.cancel();
+    c.ta.value = have.ta.value;
+    c.ta.setSelectionRange(have.ta.selectionStart, have.ta.selectionEnd);
+  } else if (stored) {
+    c.ta.value = stored.text;
+    const at = Math.min(stored.caret, c.ta.value.length);
+    c.ta.setSelectionRange(at, at);
+  }
+  // FT89-02: a kept or restored draft may be a pasted resume command.
+  if (have || stored) c.resume.typed();
+  composers.set(termId, c);
+  p.el.append(c.el);
+  // FT83-01: the cut references come back as quotes when none are staged
+  // (a reload lost them; within the page they never left memory).
+  if (stored?.refs.length && !pinnedCodeContexts(termId).length) {
+    for (const r of stored.refs) addQuote(termId, { kind: 'restored', label: r.label, title: r.title || r.label, text: r.text });
+  }
+  if (stored && !restoredThisPage.has(p.agent.run)) {
+    restoredThisPage.add(p.agent.run);
+    c.restored(stored.at);
+  }
+  renderImages(termId);
+  renderCodeContexts();
+  p.refit?.();
+  c.grow();
+  // A pane re-render while the user is typing must keep the caret in place.
+  if (focus || hadFocus) c.ta.focus();
+  return true;
+}
+// A reference made elsewhere (an element picked in the browser) goes into the
+// Agent's draft at the caret; the user writes the question and sends.
+// FT129-01: modules that delivery.js imports itself ask through the bus.
+bus.on('draft-insert', ({ terminal, text, done } = {}) => done?.(draftInsert(terminal, text)));
+export function draftInsert(termId, text) {
+  if (!toggleComposer(termId, true, { focus: true })) return false;
+  composers.get(termId).insertText(text);
+  return true;
+}
+function closeComposer(termId, { refocus = true } = {}) {
+  const c = composers.get(termId);
+  if (!c) return;
+  c.keepDraft.cancel();
+  c.unmask?.();
+  saveDraft(termId, c.ta.value, c.ta.selectionStart, c.draftOwner);
+  composers.delete(termId);
+  c.el.remove();
+  renderCodeContexts();
+  const p = paneOf(termId);
+  p?.refit?.();
+  if (refocus) p?.focus();
+}
+// TerminalPane.dispose keeps a temporary unload's composer for same-id rebind.
+// A permanent close preserves its draft before dropping the last owner.
+bus.on('terminal-disposed', ({ hostID, id, closed = false } = {}) => {
+  if (!hostID) return;
+  if (closed) imageOwners.bound(hostID).delete(id);
+  const own = composers.bound(hostID), c = own.get(id);
+  if (!c) return;
+  if (closed) {
+    c.keepDraft.cancel();
+    try { c.saveClosedDraft(); }
+    catch (e) {
+      c.unmask?.();
+      toastError('终端已关闭，草稿未保存；请勿刷新页面：', e);
+      return; // Keep the only remaining text if persistence failed.
+    }
+  }
+  c.unmask?.();
+  if (closed) {
+    own.delete(id);
+    c.el.remove();
+    bus.emit('composer-draft');
+  }
+});
+function composer(p, compact) {
+  const hostID = p.hostID;
+  const hostApi = apiFor(hostID);
+  const id = p.id;
+  const owner = imageOwner(id, hostID);
+  const run = p.agent.run;
+  const ws = p.ws;
+  const draftKey = M.draftKey(hostIdentity());
+  const draftOwner = { terminal: id, hostID, run, ws, key: draftKey };
+  // Closing/rebinding replaces the view, not an in-flight message. Keep its
+  // lock, exact payload and receipt on the existing owner until permanent close.
+  let state = owner.composer;
+  if (!state || state.run !== run || state.ws !== ws || state.key !== draftKey) {
+    owner.composer = state = { run, ws, key: draftKey, sending: false, attempt: null, lastView: null, lastWhen: 'auto', view: null };
+  }
+  const currentSendOwner = () => currentImageOwner(owner) && owner.composer === state;
+  const cli = cliLabel(p.agent.profile);
+  const title = p.label();
+  const target = title && title !== cli ? `${title} · ${cli}` : cli;
+  const lb = h('ul.dq-complete', { role: 'listbox', id: `dq-lb-${id}`, hidden: true, 'aria-label': '文件补全' });
+  // One bordered box: the reference chip sits on the first line, the close
+  // button in its top-right corner, and the textarea fills the rest.
+  const ta = h('textarea.dq-input', {
+    rows: '1', placeholder: wakeupPlaceholder(app.agents.get(run)) || M.composerPlaceholder(app.agents.get(run)?.state, p.agent.engine, title && title !== cli ? title : cli, isMac),
+    title: `发给 ${target}`,
+    'aria-label': `给 ${target} 的消息`, 'aria-autocomplete': 'list', 'aria-controls': lb.id, 'aria-expanded': 'false', spellcheck: 'false',
+  });
+  // The last sent message stays visible until the next send (or a manual
+  // collapse): time, its first lines, whether it carried a reference, and the
+  // real delivery state.
+  const status = h('span.dq-status', { role: 'status', 'aria-live': 'polite' });
+  const lastTime = h('time.dq-last-time');
+  const lastText = h('span.dq-last-text');
+  const lastRef = h('span.dq-last-ref', { hidden: true });
+  const lastQueue = h('button.dq-last-act.dq-queue-open', { type: 'button', hidden: true, title: '查看排队的消息', 'aria-label': `查看 ${target} 的排队消息`, onclick: () => openQueue(run) }, '查看队列');
+  const lastRetry = h('button.dq-last-act.dq-retry', { type: 'button', hidden: true, title: '重试发送这条消息', 'aria-label': '重试发送这条消息', onclick: () => retry() }, '重试');
+  const lastWithdraw = h('button.dq-last-act.dq-withdraw', { type: 'button', hidden: true, title: '撤回这条排队消息，原文回到输入框', 'aria-label': '撤回这条排队消息', onclick: () => withdraw() }, '撤回');
+  const lastCancel = h('button.dq-last-act.dq-cancel', { type: 'button', hidden: true, title: '不等连接恢复，取消这次发送（原文保留）', 'aria-label': '取消发送', onclick: () => state.attempt?.wait?.abort() }, '取消');
+  const lastHide = h('button.icon-btn.dq-last-hide', { type: 'button', title: '收起上次发送摘要', 'aria-label': '收起上次发送摘要', onclick: () => { last.hidden = true; } }, icon('x'));
+  const last = h('div.dq-last', { hidden: true }, lastTime, status, lastText, lastRef, lastQueue, lastWithdraw, lastRetry, lastCancel, lastHide);
+  // Non-send notices (drop/upload/completion hints) share the button row and
+  // never overwrite the persistent delivery state above.
+  const notice = h('span.dq-notice', { 'aria-live': 'polite' });
+  // FT59-02: the size of a big draft, and the way out when it is over the
+  // per-message limit. FT59-04: the undo of a rich paste.
+  const size = h('span.dq-size', { hidden: true });
+  const asFile = h('button.btn.sm.dq-as-file', { type: 'button', hidden: true, title: '正文存成文件上传，消息里只发 @文件路径和一行说明', 'aria-label': `把正文存为附件发送给 ${target}`, onclick: () => sendAsFile() }, '存为附件发送');
+  const richText = h('span');
+  const richUndo = h('button.dq-last-act', { type: 'button', title: '把刚粘贴的 Markdown 换回剪贴板里的纯文本', 'aria-label': '粘贴改为纯文本', onclick: () => undoRich() }, '改为纯文本');
+  const rich = h('span.dq-rich', { hidden: true, 'aria-live': 'polite' }, richText, richUndo);
+  const queueBtn = h('button.btn.sm.dq-queue', { type: 'button', title: `排队发送给 ${target}（${isMac ? '⌘' : 'Ctrl+'}Enter）`, 'aria-label': `排队发送给 ${target}`, onclick: () => send('queue') }, '排队');
+  // FT23-02: 「稍后」 hands the message to loomd with a time; it is queued then.
+  // FT75-01: the same menu offers 「插话」.
+  const laterBtn = h('button.btn.sm.dq-later-btn', { type: 'button', title: `更多发送方式：插话，或稍后发送给 ${target}（30 分钟后、2 小时后、指定时间、额度重置后）`, 'aria-label': `更多发送方式：插话、稍后发送给 ${target}`, 'aria-haspopup': 'menu', onclick: () => laterMenu() }, '稍后', icon('chevronDown'));
+  const sendBtn = h('button.btn.sm.primary.dq-send', { type: 'button', title: `发送给 ${target}（Enter）`, 'aria-label': `发送给 ${target}`, onclick: () => send('auto') }, icon('send'), h('span', '发送'));
+  // AG-06: while the Agent works, 「插话」 writes at once (when:now; for
+  // Claude when:steer, FT75-01) and
+  // 「打断并发送」 stops the turn with the CLI's key first (when:interrupt).
+  // Both stay hidden when there is nothing to interject into.
+  const nowBtn = h('button.btn.sm.dq-now', { type: 'button', hidden: true, onclick: () => interject() }, '插话');
+  const interruptBtn = h('button.btn.sm.dq-interrupt', { type: 'button', hidden: true, onclick: () => send('interrupt') }, '打断并发送');
+  const closeBtn = h('button.icon-btn.dq-close', { type: 'button', title: '收起输入框，草稿保留 (Esc)', 'aria-label': '收起消息输入框，草稿保留', onclick: () => closeComposer(id) }, icon('x'));
+  // FT172-01: 「只讨论」 asks the Agent to answer only, per Agent until off.
+  const discussBox = h('input.sr-only', { type: 'checkbox', role: 'switch', id: `dq-discuss-${id}`, 'aria-label': '只讨论，先别动手', checked: discussOn(run),
+    onchange: () => setDiscussOn(run, discussBox.checked) });
+  discussBox.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); discussBox.click(); } });
+  const discuss = h('label.switch.dq-discuss', { for: `dq-discuss-${id}`, title: '每条消息前加一句「只读调查，不修改文件。只回答，不执行修改或会改变外部状态的命令。」\n只是文字约束，不切换 CLI 的权限档' }, discussBox, h('span.knob'), '只讨论');
+  // FT44-03: a cold cache over a long context, said beside the send button;
+  // it never blocks the send. 「精简重开…」 is FT36-02's summary-only fork.
+  const coldText = h('span.dq-cold-text');
+  const coldSlim = h('button.dq-last-act.dq-cold-slim', { type: 'button', title: '用同一个 CLI 开新会话，原会话记录按需读取', 'aria-label': '精简重开：用同一个 CLI 开新会话，原会话记录按需读取',
+    onclick: () => { coldUsed.set(run, cold.dataset.stint); sync(); bus.emit('fork-open', { run, mode: 'handoff' }); } }, '精简重开…');
+  const cold = h('span.dq-cold', { hidden: true, role: 'note' }, coldText, h('span', { 'aria-hidden': 'true' }, ' · '), coldSlim);
+  const row = h('div.dq-row', queueBtn, laterBtn, nowBtn, interruptBtn, notice, rich, size, asFile, discuss, cold, sendBtn);
+  // FT76-03: says where Enter goes while the Agent waits on a question.
+  const answerTo = h('div.dq-answer-to', { hidden: true, role: 'status' });
+  // FT89-02: a pasted `claude --resume <id>` / `codex resume <id>` in a
+  // fresh Agent offers to continue that session instead.
+  const resume = resumePasteBar({ pane: p, ta, sendAsIs: () => send('auto'), draftInsert });
+  const el = h('div.dq-composer' + (compact ? '.dq-compact' : ''), { onmousedown: (e) => e.stopPropagation() }, lb, last, answerTo, resume.el,
+    h('div.dq-box', h('div.dq-box-main', ta), row, closeBtn));
+  let legacyHint = null;
+  function refreshLegacy(count = legacyImageCount()) {
+    if (!count) { legacyHint?.remove(); legacyHint = null; return; }
+    if (!legacyHint) {
+      legacyHint = h('button.btn.sm.dq-legacy-images', { type: 'button', onclick: () => recoverLegacyImages(owner, target) });
+      el.prepend(legacyHint);
+    }
+    legacyHint.textContent = `${count} 张旧附图待恢复…`;
+  }
+  refreshLegacy();
+  const unmask = [maskField(ta), maskField(lastText)]; // FT124-03: dots while presenting when it holds a credential
+  let items = [], sel = -1, at = null, seq = 0, cut = '';
+  // FT177-01: the @ list's 会话 group, its worker rows folded until opened.
+  let sessionList = [], workersOpen = false;
+  // Dropped dev-machine paths as written into the draft ({abs, word}), so a
+  // multi-send can write them for each target (FT136-01).
+  const drops = [];
+  const grow = () => {
+    showSize();
+    if (!ta.value) { ta.style.height = ''; return; }
+    ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 200) + 'px';
+  };
+  function showSize() {
+    const s = M.textSize(ta.value), over = s.bytes > M.TEXT_MAX;
+    size.textContent = M.sizeLabel(s);
+    size.hidden = !size.textContent;
+    size.dataset.kind = over ? 'warn' : '';
+    size.title = over ? '超过单条消息 256 KiB 的上限：可以「存为附件发送」' : '';
+    asFile.hidden = !over;
+  }
+  const steerKey = isMac ? '⌘⇧Enter' : 'Ctrl+Shift+Enter';
+  function sync() {
+    const card = app.agents.get(run);
+    const ans = M.answerTarget(card);
+    const key = ans ? ans.mode + ans.text : '';
+    if (answerTo.dataset.key !== key) {
+      answerTo.dataset.key = key;
+      answerTo.dataset.mode = ans?.mode || '';
+      answerTo.replaceChildren(ans?.text || '', ans?.mode === 'terminal' && card?.terminal
+        ? h('button.dq-last-act.dq-to-terminal', { type: 'button', onclick: () => focusTerminal(card.terminal) }, '去终端') : '');
+      if (answerTo.hidden !== !ans) { answerTo.hidden = !ans; p.refit?.(); }
+    }
+    // FT99-02: a wake-up the Agent waits for is said first (it never blocks a message).
+    const ph = wakeupPlaceholder(card) || M.composerPlaceholder(card?.state, p.agent.engine, title && title !== cli ? title : cli, isMac);
+    if (ta.placeholder !== ph) ta.placeholder = ph;
+    const c = coldSend(card);
+    const showCold = !!c && coldUsed.get(run) !== c.key;
+    if (cold.hidden !== !showCold) cold.hidden = !showCold;
+    if (showCold && (cold.dataset.stint !== c.key || coldText.textContent !== c.text)) {
+      cold.dataset.stint = c.key;
+      coldText.textContent = c.text;
+      cold.title = c.title;
+    }
+    const v = M.interjectActions(card?.state, p.agent.engine);
+    for (const [b, a] of [[nowBtn, v.now], [interruptBtn, v.interrupt]]) {
+      if (b.hidden !== !v.show) b.hidden = !v.show;
+      b.disabled = state.sending || a.disabled;
+      b.title = a.title + (a.when === 'steer' && !a.disabled ? `（${steerKey}）` : '');
+    }
+  }
+  // 「插话」: steer for Claude, now for other CLIs; offered only while it works.
+  function interject() {
+    const v = M.interjectActions(app.agents.get(run)?.state, p.agent.engine).now;
+    if (v.disabled) { notice.textContent = v.title; notice.dataset.kind = 'warn'; return; }
+    send(v.when);
+  }
+  // FT75-01: after a steer, the queue view says once the model got it.
+  let steerCheck = 0;
+  async function checkSteer() {
+    const a = state.attempt;
+    if (!a?.steerId || state.lastView?.kind !== 'steered') return;
+    const mine = ++steerCheck;
+    let v;
+    try { v = await hostApi.queue(run); } catch { return; }
+    if (mine !== steerCheck || state.attempt !== a || state.lastView?.kind !== 'steered') return;
+    if (v.steers?.find((x) => x.id === a.steerId)?.seen) showLast({ kind: 'delivered', state: '它已看到' });
+  }
+  const setBusy = (busy) => { state.sending = busy; state.view?.busy(busy); };
+  function laterMenu() {
+    const now = Date.now();
+    const pick = (at) => { if (at) send('queue', at); };
+    const items = M.laterChoices(now, quotaResetAt(app.agents.get(run)?.usage, now)).map((c) => ({ label: c.label, sub: c.sub, title: c.title, disabled: !c.at, onClick: () => pick(c.at) }));
+    const v = M.interjectActions(app.agents.get(run)?.state, p.agent.engine).now;
+    items.unshift({ label: '插话', key: steerKey, disabled: v.disabled || v.when !== 'steer', title: v.when !== 'steer' ? '「插话」只用于 Claude Code' : v.title, onClick: () => interject() }, '-', { header: '稍后发送' });
+    items.splice(5, 0, { label: '指定时间…', onClick: async () => {
+      const v = await promptDialog('稍后发送', { label: '发送时间（HH:MM，已过的时间算明天）', placeholder: '07:00', validate: (x) => (M.parseLaterTime(x, Date.now()) ? '' : '请输入 00:00–23:59 之间的时间') });
+      pick(v && M.parseLaterTime(v, Date.now())?.getTime());
+    } });
+    const r = laterBtn.getBoundingClientRect();
+    contextMenu(r.left, r.bottom, items, { anchor: laterBtn, label: '稍后发送' });
+  }
+  // lastView is what the summary shows; send()/retry() replace it, delivery
+  // results patch its state. It is never cleared by typing.
+  function showLast(patch) {
+    state.lastView = { ...(state.lastView || {}), ...patch };
+    state.view?.last();
+  }
+  function renderLast() {
+    const lastView = state.lastView;
+    last.hidden = false;
+    setTime(lastTime, lastView.at);
+    status.textContent = lastView.state || '';
+    status.title = lastView.title || '';
+    status.dataset.kind = lastView.kind === 'failed' ? 'err' : ['queued', 'unknown', 'waiting', 'pasted'].includes(lastView.kind) ? 'warn' : '';
+    lastText.textContent = lastView.text ? M.sentPreview(lastView.text) : '';
+    lastText.title = lastView.text || '';
+    const attached = [lastView.ref ? '引用 ' + lastView.ref : '', M.imagesSummary(lastView.images)].filter(Boolean).join(' · ');
+    lastRef.hidden = !attached;
+    lastRef.textContent = attached;
+    lastRef.title = attached;
+    // A multi-send lists its queues per target (multisend.js), and its
+    // retry says who it goes to (FT102-02).
+    lastQueue.hidden = !['queued', 'native', 'unknown'].includes(lastView.kind) || !!lastView.multi;
+    lastWithdraw.hidden = lastView.kind !== 'queued' || !state.attempt?.item;
+    lastRetry.hidden = lastView.kind !== 'failed';
+    lastRetry.textContent = lastView.retry || '重试';
+    lastRetry.setAttribute('aria-label', lastView.retry || '重试发送这条消息');
+    lastCancel.hidden = lastView.kind !== 'waiting';
+  }
+  function failed(message) {
+    showLast({ kind: 'failed', state: '发送失败：' + (message || '未知原因') });
+  }
+  function waitForImages() {
+    if (!owner.pending) return false;
+    notice.textContent = imageWaitText;
+    notice.dataset.kind = 'warn';
+    ta.focus();
+    return true;
+  }
+  async function send(when, notBefore = null, submit = true) {
+    if (!currentSendOwner() || waitForImages()) return;
+    const text = ta.value;
+    // FT76-03: Enter answers the question the Agent waits on (⌘Enter still
+    // queues the message for after it).
+    const card = app.agents.get(run);
+    if (when === 'auto' && !notBefore && submit && M.answerTarget(card)?.mode === 'reply' && !addons.some((x) => x.targets && x.targets().some((r) => r !== run))) return answer(card);
+    const entry = codeContextFor(id);
+    const pins = pinnedCodeContexts(id); // AG-05: earlier references go first
+    const images = imagesOf(id, hostID);
+    if ((!text.trim() && !entry && !pins.length && !images.length) || state.sending) return; // one explicit send at a time
+    // AG-17: attachments without a question would open a turn without one.
+    if (submit && M.needsQuestion(text, pins.length + (entry ? 1 : 0) + images.length)) {
+      notice.replaceChildren('写个问题再发送；只想贴进 Agent 的输入框，点 ',
+        h('button.dq-last-act.dq-paste-only', { type: 'button', title: '把引用/图片贴进 Agent 的输入框，不按回车', onclick: () => { notice.textContent = ''; send('auto', null, false); } }, '只粘贴'));
+      notice.dataset.kind = 'warn';
+      ta.focus();
+      return;
+    }
+    // E-04: the editor may show another context than this Agent's. The
+    // first send of such a reference only says so; sending again confirms
+    // it, and that pair of contexts is not asked again in this page.
+    const foreign = entry && foreignReference(entry, p);
+    const pair = foreign && JSON.stringify([entry.source?.context, p.ctx]);
+    if (foreign && !foreignConfirmed.has(pair)) {
+      foreignConfirmed.add(pair);
+      notice.textContent = `引用的文件来自「${foreign.from}」，不在「${foreign.to}」的目录里；再按一次发送`;
+      notice.dataset.kind = 'warn';
+      return;
+    }
+    if (foreign) { notice.textContent = ''; notice.dataset.kind = ''; }
+    const cwd = p.info.cwdNow || p.info.cwd;
+    const ref = [...pins, entry].filter(Boolean).map((e) => codeContextLabel(e, cwd)).join('、');
+    if (M.textSize(text).bytes > M.TEXT_MAX) {
+      // loomd would refuse it; say so before anything is sent.
+      notice.textContent = '超过单条消息 256 KiB 的上限，没有发送；可以「存为附件发送」';
+      notice.dataset.kind = 'warn';
+      asFile.focus();
+      return;
+    }
+    const startedAt = Date.now();
+    const runs = addons.find((x) => x.targets)?.targets() || [run];
+    if (!runs.length) { notice.textContent = '先选发送对象'; notice.dataset.kind = 'warn'; return; }
+    if (runs.length === 1 && runs[0] === run) {
+      setBusy(true);
+      const go = await resume.gate(text).finally(() => { setBusy(false); });
+      if (!go || !currentSendOwner()) return;
+    }
+    // A paste may have started while the resume confirmation was open.
+    if (waitForImages()) return;
+    // The composer's own Agent by terminal (as before), a hand-started CLI by
+    // its terminal, others by run.
+    const targets = sendTargets(runs, { run, terminal: id });
+    // All earlier uploads are settled. Pastes started from here on belong
+    // to the next draft and survive this attempt's success or failure.
+    owner.generation++;
+    if (!cold.hidden) coldUsed.set(run, cold.dataset.stint); // said once; this send goes as it is
+    state.lastWhen = when;
+    state.attempt = null;
+    state.lastView = { at: startedAt, text, ref, images: images.length };
+    showLast({ kind: 'sending', state: when === 'interrupt' ? '正在打断…' : '正在发送…' });
+    setBusy(true);
+    let prepared;
+    try {
+      const pinTexts = await preparePins(pins);
+      prepared = await prepareCodeContext(id, entry);
+      const body = withCodeContext(M.withImages(text, images), joinCodeContexts([...pinTexts, prepared?.text]));
+      const picker = !!M.slashOf(await slashTable(p.agent.engine), text)?.picker;
+      // FT136-01: another target reads the dropped files and the ⌘L
+      // reference from its own directory (multisend-model mapPath), with the
+      // code text when its CLI cannot open the file itself.
+      const roots = app.ws?.roots || [];
+      const dropsNow = drops.filter((d) => text.includes(d.word));
+      const textFor = (t) => {
+        if (t.terminal === id) return body;
+        const tc = targetCwd(t.key);
+        const code = needsCodeText(targetEngine(t.key)) ? prepared?.snapshot?.text || '' : '';
+        const ref = prepared?.snapshot ? codeRefFor(prepared.snapshot, tc, roots, prepared.snapshotPath, code) : prepared?.text;
+        return withCodeContext(M.withImages(retargetDrops(text, dropsNow, tc, roots), images), joinCodeContexts([...pinTexts, ref]));
+      };
+      state.attempt = { picker, readonly: discussOn(run), id: newAttemptID(), draft: text, text: body, textFor, when, notBefore, submit, prepared, pins, images: images.map((i) => i.id), imageList: images, at: startedAt, ref, targets, done: new Map() };
+      await perform(state.attempt);
+    } catch (e) {
+      finishCodeContext(prepared, false);
+      failed(errorLine(e));
+    } finally { setBusy(false); }
+  }
+  async function perform(a) {
+    showLast({ at: a.at, text: a.draft, ref: a.ref, images: a.images.length, kind: 'sending', state: a.when === 'interrupt' ? '正在打断…' : '正在发送…' });
+    // FT37-01: wait for the link with a cancel before dispatch. Only proven
+    // notSent targets can retry; a missing receipt remains consumed unknown.
+    a.wait = null;
+    if (writesPaused()) {
+      a.wait = new AbortController();
+      showLast({ kind: 'waiting', state: `等连接恢复后发送（最多 ${LINK_WAIT_MS / 1000} 秒）` });
+    }
+    try {
+      // Every target gets its own delivery (its own queue and hold rules); a
+      // retry re-sends only to targets proven notSent, with the original
+      // attempt id. Cached unknown results never make another POST.
+      const valid = () => currentSendOwner() && app.wsId === ws && paneOf(id, hostID)?.agent?.run === run && paneOf(id, hostID)?.ws === ws;
+      const all = await deliverEach(a.done, a.targets, (t) => deliver({ terminal: t.terminal, run: t.run, text: a.textFor(t), submit: a.submit, source: 'composer', when: a.when, notBefore: a.notBefore, readonly: a.readonly, focus: false, notify: false, attempt: a.id, waitLink: LINK_WAIT_MS, signal: a.wait?.signal, hostID, valid, onDispatch: () => { if (valid()) showLast({ kind: 'sending', state: '正在发送…' }); } }));
+      if (!currentSendOwner()) return;
+      const ok = all.some((x) => x.r.ok);
+      finishCodeContext(a.prepared, ok);
+      finishPins(a.pins, ok);
+      for (const x of addons) x.sent?.(a, all);
+      // Clear only what was sent: the user may have typed on meanwhile.
+      if (ok) {
+        const current = settleOwnedDraft(draftOwner, a.draft);
+        if (current?.ta === ta && !ta.value) { drops.length = 0; hideList(); hideRich(); }
+        if (a.images.length) saveImages(id, imagesOf(id, hostID).filter((i) => !a.images.includes(i.id)), hostID);
+      }
+      if (all.length > 1) { a.item = null; showLast(sendSummary(all, agentName)); return; }
+      const r = all[0].r;
+      if (!r.ok) { failed(r.error); return; }
+      // delivered means both the paste and its Enter reached the PTY.
+      a.item = r.queued ? r.item : null;
+      if (r.native) showLast({ kind: 'native', state: M.nativeLabel(r.item), title: r.native.note || '' });
+      else if (r.unknown) showLast({ kind: 'unknown', state: M.UNKNOWN_DELIVERY_MESSAGE, title: r.item?.deliveryUnknown || '' });
+      else if (a.notBefore) showLast({ kind: 'queued', state: `已定时 · ${M.laterText(a.notBefore)}` });
+      else if (r.pasted) showLast({ kind: 'pasted', state: r.note });
+      else if (r.steered) { a.steerId = r.item?.id || null; showLast({ kind: 'steered', state: '已插话，等它下一步看到' }); }
+      else if (r.delivered && a.picker) { focusTerminal(id); showLast({ kind: 'delivered', state: '已发送，在终端里选' }); } // FT118-01
+      else if (r.delivered) showLast({ kind: 'delivered', state: '已送达' });
+      else if (r.queued) showLast({ kind: 'queued', state: (r.note || `已排队${r.position ? `（第 ${r.position} 条）` : ''}`) + (a.picker ? '；送达后在终端里选' : '') });
+      else showLast({ kind: 'delivered', state: '已发送' });
+    } catch (e) {
+      finishCodeContext(a.prepared, false);
+      if ([...a.done.values()].some(M.isDeliveryUnknown)) showLast({ kind: 'unknown', state: M.UNKNOWN_DELIVERY_MESSAGE, title: errorLine(e) });
+      else failed(errorLine(e));
+    }
+  }
+  // FT59-02: the draft goes up as a text file (the drop path's hostApi.upload)
+  // and the message becomes @path plus one line. A failed upload leaves the
+  // draft as it was; a failed send leaves the short note, whose retry does not
+  // upload again. The draft is read-only while it uploads.
+  async function sendAsFile() {
+    if (state.sending) return;
+    const text = ta.value, s = M.textSize(text);
+    if (s.bytes <= M.TEXT_MAX) { showSize(); return; }
+    setBusy(true); asFile.disabled = true; ta.readOnly = true;
+    notice.textContent = '正在把正文存为附件…'; notice.dataset.kind = '';
+    let path;
+    try {
+      const name = `message-${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}.txt`;
+      const form = new FormData();
+      form.append('file', new File([text], name, { type: 'text/plain' }), name);
+      path = (await hostApi.upload(form))?.[0]?.path;
+      if (!path) throw new Error('Argo 没有返回文件路径');
+    } catch (e) {
+      notice.textContent = '存为附件失败：' + e.message + '；正文没动，可以再试';
+      notice.dataset.kind = 'err';
+      return;
+    } finally { setBusy(false); asFile.disabled = false; ta.readOnly = false; }
+    if (ta.value !== text) {
+      // Changed while uploading (another add-on wrote the draft): keep it.
+      notice.textContent = `已存为附件，但正文在上传时改了，没有发送：${path}`;
+      notice.dataset.kind = 'warn';
+      return;
+    }
+    ta.value = M.attachmentNote(path, s);
+    grow();
+    notice.textContent = '';
+    await send(state.lastWhen);
+  }
+  // AG-15: a queued (or scheduled) message comes back into the composer; a
+  // message loomd already delivered cannot be withdrawn.
+  async function withdraw() {
+    const a = state.attempt;
+    if (!currentSendOwner() || !a?.item || state.sending) return;
+    try { await hostApi.withdrawQueued(run, a.item.id); }
+    catch (e) {
+      const f = M.withdrawFailure(e);
+      if (f.delivered) { a.item = null; showLast({ kind: 'delivered', state: f.text }); }
+      else toast(f.text, 'err');
+      return;
+    }
+    a.item = null;
+    const current = settleOwnedDraft(draftOwner, a.draft, true);
+    if (currentImageOwner(owner) && a.imageList.length) saveImages(id, [...a.imageList, ...imagesOf(id, hostID).filter((i) => !a.images.includes(i.id))], hostID);
+    showLast({ kind: 'withdrawn', state: '已撤回，原文回到输入框' });
+    notice.textContent = a.ref ? `引用 ${a.ref} 没有放回，需要的话重新添加` : '';
+    notice.dataset.kind = a.ref ? 'warn' : '';
+    if (activeHostID() === hostID && app.wsId === ws) {
+      setQueued(run, Math.max(0, queuedOf(run) - 1));
+      current?.ta.focus();
+    }
+  }
+  async function answer(card) {
+    const text = ta.value;
+    if (!text.trim() || state.sending) return;
+    if (pinnedCodeContexts(id).length || codeContextFor(id) || imagesOf(id, hostID).length) {
+      notice.textContent = '回答只发文字：带引用或图片的消息请用 ⌘Enter 排队到回答之后';
+      notice.dataset.kind = 'warn';
+      return;
+    }
+    const ask = card.ask;
+    state.lastWhen = 'auto';
+    state.attempt = null;
+    const attempt = newAttemptID();
+    state.lastView = { at: Date.now(), text, attempt, hostID, ws, run, terminal: card.terminal, questionID: ask.questionID };
+    showLast({ kind: 'sending', state: '正在回答…' });
+    setBusy(true);
+    let dispatched = false;
+    try {
+      const receipt = await hostApi.replyAgent(run, { terminal: card.terminal, agent: ask.agent || '', questionID: ask.questionID, text: M.replyText(text, ask.options) }, { attempt, waitLink: LINK_WAIT_MS, onDispatch: () => {
+        if (!currentSendOwner() || app.wsId !== ws || paneOf(id, hostID)?.agent?.run !== run || paneOf(id, hostID)?.ws !== ws) throw Object.assign(new Error('已取消，没有发送'), { notSent: true });
+        dispatched = true;
+      } });
+      if (receipt?.status !== 'sent' || receipt.id !== ask.questionID) throw new Error('回复状态未知，请到终端查看');
+      questionAnswered(run, ask.questionID, p.hostID);
+      const current = settleOwnedDraft(draftOwner, text);
+      if (current?.ta === ta && !ta.value) hideList();
+      showLast({ kind: 'delivered', state: '已回答' });
+    } catch (e) {
+      if (e.notSent || !dispatched) failed(e.message);
+      else {
+        const current = settleOwnedDraft(draftOwner, text);
+        if (current?.ta === ta && !ta.value) hideList();
+        showLast({ kind: 'unknown', state: M.UNKNOWN_DELIVERY_MESSAGE, title: e.message, status: e.status, code: e.code });
+      }
+    } finally { setBusy(false); }
+  }
+  function retry() {
+    if (!currentSendOwner() || state.sending || state.lastView?.kind !== 'failed') return;
+    // A failed prepare left no composed payload: re-run the normal send with
+    // the draft and reference the user can still see.
+    if (state.attempt) { setBusy(true); perform(state.attempt).finally(() => { setBusy(false); }); }
+    else send(state.lastWhen);
+  }
+  function insertText(ins) {
+    const s = ta.selectionStart, end = ta.selectionEnd;
+    const pre = s > 0 && !/\s$/.test(ta.value.slice(0, s)) ? ' ' : '';
+    ta.value = ta.value.slice(0, s) + pre + ins + ta.value.slice(end);
+    const caret = s + pre.length + ins.length;
+    ta.setSelectionRange(caret, caret);
+    grow();
+  }
+  // Files dropped on the composer become @path references in the draft. They
+  // are never sent here: the user still writes the question and presses send.
+  const dropWanted = (dt) => !!dt && (hasFiles(dt.types) || isVscodeDrag(dt.types));
+  el.addEventListener('dragover', (e) => { if (!dropWanted(e.dataTransfer)) return; e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = 'copy'; el.classList.add('drop-target'); }, true);
+  el.addEventListener('dragleave', (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove('drop-target'); }, true);
+  el.addEventListener('drop', async (e) => {
+    if (!dropWanted(e.dataTransfer)) return;
+    e.preventDefault(); e.stopPropagation(); el.classList.remove('drop-target');
+    const dt = e.dataTransfer;
+    const dropOwner = { terminal: id, hostID, run, ws: p.ws, key: M.draftKey(hostIdentity()) };
+    const generation = owner.generation;
+    const cwd = p.info.cwdNow || p.info.cwd;
+    let current = composers.bound(hostID).get(id);
+    let pendingImages = false;
+    try {
+      if (hasFiles(dt.types) && dt.files.length) {
+        const files = [...dt.files];
+        const bad = checkFiles(files);
+        if (bad) { notice.textContent = '没有上传：' + bad; notice.dataset.kind = 'err'; return; }
+        pendingImages = files.some(file => M.isImageType(file.type));
+        if (pendingImages) owner.pending++;
+        notice.textContent = '正在上传文件…'; notice.dataset.kind = '';
+        const form = new FormData();
+        for (const f of files) form.append('file', f, f.name);
+        const uploaded = await hostApi.upload(form);
+        // Images become chips (FT22-01); other files stay @mentions in the text.
+        const opts = { cwd, agent: true, uploaded: true };
+        const chips = [], rest = [];
+        for (const [i, x] of uploaded.entries()) {
+          if (M.isImageType(files[i]?.type)) chips.push(await imageChip(files[i], dropText([x.path], opts).trim(), files[i].name));
+          else rest.push(x.path);
+        }
+        if (!currentImageOwner(owner, generation)) return;
+        if (chips.length) saveImages(id, [...imagesOf(id, hostID), ...chips], hostID);
+        if (rest.length) current = stageDropText(dropOwner, dropText(rest, opts));
+      } else {
+        const paths = vscodePaths((k) => dt.getData(k), dt.types).filter(safeForTerminal);
+        if (!paths.length) { notice.textContent = '拖入的内容里没有文件路径'; notice.dataset.kind = 'warn'; return; }
+        const dcwd = cwd;
+        insertText(dropText(paths, { cwd: dcwd, agent: true }));
+        for (const path of paths) drops.push({ abs: path, word: dropText([path], { cwd: dcwd, agent: true }).trim() });
+      }
+      if (current && activeHostID() === hostID && document.contains(current.el)) {
+        current.notice.textContent = '已加入；写好消息再发送（不会自动发送）';
+        current.notice.dataset.kind = '';
+        current.ta.focus();
+      } else toast('文件引用已保留在原 Agent 的草稿，重新打开输入框后可继续编辑');
+    } catch (err) {
+      if (current && activeHostID() === hostID && document.contains(current.el)) {
+        showError(current.notice, err, '添加引用失败：');
+        current.notice.dataset.kind = 'err';
+      } else toastError('添加引用失败：', err);
+    } finally { if (pendingImages) owner.pending--; }
+  }, true);
+  function hideList() { items = []; sel = -1; at = null; lb.hidden = true; ta.setAttribute('aria-expanded', 'false'); ta.removeAttribute('aria-activedescendant'); }
+  function showList() {
+    if (!items.length) { hideList(); return; }
+    lb.setAttribute('aria-label', items[0].slash ? '命令补全' : '文件和会话补全');
+    const first = items.findIndex((c) => c.session || c.fold);
+    lb.replaceChildren(...items.flatMap((c, i) => [
+      i === first ? h('li.dq-group', { role: 'presentation', onmousedown: (e) => e.preventDefault() }, '会话 · 插入只读引用') : '',
+      h('li', { role: 'option', id: `${lb.id}-${i}`, 'aria-selected': i === sel ? 'true' : 'false', 'aria-expanded': c.fold ? String(c.open) : undefined,
+        onmousedown: (e) => { e.preventDefault(); pick(i); } }, ...(c.slash
+        ? [h('span.dq-slash', '/' + c.slash.name), h('span.dq-slash-desc', c.slash.via ? `/${c.slash.via} · ${c.slash.desc}` : c.slash.desc)]
+        : c.session ? [cliLogo(c.session.cli, c.session.engine), h('span.dq-sess', c.session.title), h('span.dq-slash-desc', `${c.session.cli} · ${whenText(c.session.updated)}`)]
+        : c.fold ? [icon(c.open ? 'chevronDown' : 'chevron'), h('span.dq-sess', `worker 会话 ${c.fold} 个`)]
+        : [icon(c.dir ? 'folder' : 'file'), c.path + (c.dir ? '/' : '')]))]),
+      cut ? h('li.dq-cut', { role: 'option', 'aria-disabled': 'true', onmousedown: (e) => e.preventDefault() }, cut) : '');
+    lb.hidden = false;
+    ta.setAttribute('aria-expanded', 'true');
+    if (sel >= 0) ta.setAttribute('aria-activedescendant', `${lb.id}-${sel}`);
+    lb.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' }); // the list scrolls past its 180 px
+  }
+  function pick(i) {
+    const c = items[i];
+    if (!c || !at) return;
+    if (c.fold) { workersOpen = !workersOpen; setItems(fileItems); sel = i; showList(); return; }
+    if (c.session) { pickSession(c.session); return; }
+    const r = c.slash ? M.applySlash(ta.value, ta.selectionStart, c.slash) : M.applyCompletion(ta.value, at.start, ta.selectionStart, c);
+    ta.value = r.value;
+    ta.setSelectionRange(r.caret, r.caret);
+    hideList();
+    if (c.dir) lookup();
+    noteSlash();
+  }
+  let fileItems = [];
+  function setItems(files) { fileItems = files; items = [...files, ...M.sessionItems(sessionList, workersOpen)]; }
+  // A picked session: its reference block (loomd builds it) goes in as a
+  // chip, the @word leaves the draft.
+  async function pickSession(sess) {
+    const word = at;
+    hideList();
+    try {
+      const ref = await hostApi.sessionRef(app.wsId, sess.engine, sess.id, sess.source);
+      if (!addQuote(id, M.sessionQuote(ref))) return;
+      if (ta.value.slice(word.start, word.start + 1 + word.q.length) === '@' + word.q) {
+        const r = M.dropAtWord(ta.value, word.start, word.start + 1 + word.q.length);
+        ta.value = r.value; ta.setSelectionRange(r.caret, r.caret); grow();
+      }
+    } catch (e) { notice.textContent = '会话引用失败：' + e.message; notice.dataset.kind = 'err'; }
+  }
+  const lookup = debounce(async () => {
+    // FT118-01: "/" first completes the CLI's own commands.
+    const sq = M.slashQuery(ta.value, ta.selectionStart);
+    if (sq) {
+      const mine = ++seq;
+      const table = await slashTable(p.agent.engine);
+      if (mine !== seq) return;
+      at = sq; cut = '';
+      items = M.slashMatches(table, sq.q).map((c) => ({ slash: c }));
+      sel = items.length ? 0 : -1; showList();
+      return;
+    }
+    at = M.atQuery(ta.value, ta.selectionStart);
+    if (!at) { hideList(); return; }
+    const mine = ++seq;
+    const cwd = p.info.cwdNow || p.info.cwd;
+    try {
+      const sessions = M.sessionQuery(at.q) ? hostApi.completeSessions(app.wsId, at.q, run).catch((e) => e) : [];
+      const list = await hostApi.complete(app.wsId, cwd, at.q);
+      const got = await sessions;
+      if (mine !== seq) return;
+      sessionList = got instanceof Error ? [] : got;
+      if (got instanceof Error) { notice.textContent = '会话列表读取失败：' + errorLine(got); notice.dataset.kind = 'warn'; }
+      // FT121-01: a list loomd cut ends with a note entry, never silently.
+      let files;
+      ({ items: files, cut } = M.completionList(list)); setItems(files); sel = items.length ? 0 : -1; showList();
+      if (!files.length && cut) { notice.textContent = cut; notice.dataset.kind = 'warn'; }
+    } catch (e) { if (mine === seq) { hideList(); showError(notice, e, '补全失败：'); } }
+  }, 120);
+  const resumeTyped = debounce(() => resume.typed(), 120);
+  const ime = createImeGuard();
+  bindImeGuard(ta, ime);
+  const keepDraft = debounce(() => saveDraft(id, ta.value, ta.selectionStart, draftOwner), 1000); // FT83-01: after 1 s without typing
+  function saveClosedDraft() {
+    if (!draftKey) throw new Error('草稿所属主机尚未就绪');
+    // A background host's disposal must not replace the focused host's
+    // in-memory drafts or read its references through paneOf(id).
+    const map = draftBox.key === draftKey ? draftBox.map : M.loadDrafts(localStore, draftKey);
+    const refs = activeHostID() === hostID && app.wsId === ws ? cutReferences(id) : map.get(run)?.refs || [];
+    let failure;
+    // setDraft owns the existing 50-run / 20-KiB serialization contract.
+    // It normally swallows storage errors; this last-owner path must surface
+    // them and retain the composer instead of silently losing its text.
+    M.setDraft(map, { setItem(key, value) {
+      try {
+        if ((ta.value || refs.length) && !Object.hasOwn(JSON.parse(value), run)) throw new Error('草稿超过本地保存上限（20 KiB）');
+        if (!localStore) throw new Error('本地草稿存储不可用');
+        localStore.setItem(key, value);
+      } catch (e) { failure = e; }
+    } }, draftKey, run, { text: ta.value, caret: ta.selectionStart, refs, ws });
+    if (failure) throw failure;
+  }
+  // FT118-01: a message that is one of the CLI's commands says where it goes.
+  let slashNote = '';
+  async function noteSlash() {
+    const c = M.slashOf(await slashTable(p.agent.engine), ta.value);
+    const text = c ? `作为命令发给 ${cli}，会在终端里执行${c.picker ? '；发出后在终端里选' : ''}` : '';
+    if (notice.textContent === slashNote) { notice.textContent = text; notice.dataset.kind = ''; }
+    slashNote = text;
+  }
+  ta.addEventListener('input', () => { grow(); bus.emit('composer-draft'); notice.textContent = ''; notice.dataset.kind = ''; slashNote = ''; lookup(); keepDraft(); noteSlash(); if (!richStill()) hideRich(); resumeTyped(); });
+  ta.addEventListener('blur', () => setTimeout(hideList, 100));
+  ta.addEventListener('keydown', (e) => {
+    // The IME owns its candidate keys: no completion pick, send, close or
+    // Escape while composing, including WebKit's final unmarked Enter.
+    if (ime.ownsKeyDown(e)) return;
+    // The paste event that follows this key is the plain one (FT59-04).
+    if (M.plainPasteKey(e, { isMac })) { plainNext = true; setTimeout(() => { plainNext = false; }, 0); }
+    if (!lb.hidden && items.length) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); sel = (sel + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length; showList(); return; }
+      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') { e.preventDefault(); pick(sel < 0 ? 0 : sel); return; }
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); hideList(); return; }
+    }
+    if (addons.some((x) => x.keydown?.(e))) { e.stopPropagation(); return; }
+    const k = M.composerKey(e, { isMac });
+    if (k === 'close') { e.preventDefault(); e.stopPropagation(); closeComposer(id); }
+    else if (k === 'send' || k === 'queue') { e.preventDefault(); e.stopPropagation(); send(k === 'queue' ? 'queue' : 'auto'); }
+    else if (k === 'steer') { e.preventDefault(); e.stopPropagation(); interject(); }
+    else if (k === 'newline') e.stopPropagation();
+    else e.stopPropagation(); // keep typing out of the page's shortcuts while composing
+  });
+  // Pasted images (FT22-02: loomd's types, at most 20) and a screenshot taken
+  // for this Agent (FT22-03) become image chips (FT22-01), uploaded one after
+  // the other in that order.
+  const addImages = (files, pasteWarning = '') => uploadImages(owner, files, pasteWarning);
+  ta.addEventListener('paste', (e) => {
+    const all = [...(e.clipboardData?.files || [])];
+    // AG-18: an image the paste path cannot take says so, in place.
+    const hint = M.pasteImageHint(all.map((f) => f.type), !!e.clipboardData?.getData('text/plain'));
+    if (hint) { e.preventDefault(); notice.textContent = hint; notice.dataset.kind = 'warn'; return; }
+    const pick = pastedImages(all);
+    if (!pick.images.length) { if (!richPaste(e)) cleanPaste(e); resumeTyped(); return; }
+    e.preventDefault();
+    if (pick.dropped) toast(tooManyImagesText(pick.dropped), 'warn');
+    // FT59-03: rich clipboards can contain both text and image files.
+    const text = e.clipboardData?.getData('text/plain');
+    if (text) {
+      ta.setRangeText(M.cleanText(text), ta.selectionStart, ta.selectionEnd, 'end');
+      grow();
+      resumeTyped();
+    }
+    addImages(pick.images, unsupportedImagesText(pick.unsupported));
+  });
+  // FT59-04: rich clipboard HTML with links, tables, lists, headings or code
+  // blocks goes in as Markdown (still through cleanText); anything else, a
+  // Mod+Shift+V, or a clipboard over RICH_MAX is the browser's plain paste.
+  let plainNext = false, richAt = null;
+  function richPaste(e) {
+    const plain = plainNext;
+    plainNext = false;
+    const html = e.clipboardData?.getData('text/html');
+    if (plain || !html || html.length > RICH_MAX) return false;
+    let r;
+    try { r = htmlToMarkdown(new DOMParser().parseFromString(html, 'text/html').body); } catch { return false; }
+    if (!r.text) return false;
+    e.preventDefault();
+    const text = M.cleanText(r.text), start = ta.selectionStart;
+    ta.setRangeText(text, start, ta.selectionEnd, 'end');
+    richAt = { start, text, plain: M.cleanText(e.clipboardData.getData('text/plain')) };
+    richText.textContent = richSummary(r.counts) + ' · ';
+    rich.hidden = false;
+    grow();
+    return true;
+  }
+  // FT59-05: a textarea turns every lone \r into a line of its own as the
+  // paste lands, so a copied terminal log is cleaned here, with the rules
+  // send uses: colour codes go whole, a progress bar keeps its last state.
+  function cleanPaste(e) {
+    const raw = e.clipboardData?.getData('text/plain');
+    if (!raw || !/[\x1b\x90-\x9f]|\r(?!\n)/.test(raw)) return;
+    e.preventDefault();
+    const start = ta.selectionStart;
+    ta.setRangeText(M.cleanText(raw), start, ta.selectionEnd, 'end');
+    notice.textContent = '已去掉终端控制码，进度条只留最后状态';
+    notice.dataset.kind = '';
+    grow();
+  }
+  // The undo applies only while the converted text is still where it went.
+  const richStill = () => !!richAt && ta.value.slice(richAt.start, richAt.start + richAt.text.length) === richAt.text;
+  function hideRich() { richAt = null; rich.hidden = true; }
+  function undoRich() {
+    if (!richStill()) { hideRich(); notice.textContent = '粘贴的内容已改动，没有改为纯文本'; notice.dataset.kind = 'warn'; return; }
+    ta.setRangeText(richAt.plain, richAt.start, richAt.start + richAt.text.length, 'end');
+    hideRich();
+    grow();
+    ta.focus();
+  }
+  // Optional actions go before the send-time warning so additional add-ons
+  // cannot separate the cold-cache cost from the action it describes.
+  const addons = composerAddons.map((make) => make({ pane: p, run, ta, notice, insertText, grow, send, refs: () => ({ drops: drops.filter((d) => ta.value.includes(d.word)), code: codeContextFor(id)?.ref || null }), place: (node) => row.insertBefore(node, cold) })).filter(Boolean);
+  // FT83-01: a draft this page had not shown yet came back from storage.
+  function restored(at) {
+    notice.textContent = `恢复了 ${whenText(at)} 没发的草稿`;
+    notice.dataset.kind = '';
+  }
+  const view = { busy(busy) { el.setAttribute('aria-busy', String(busy)); sendBtn.disabled = busy; queueBtn.disabled = busy; laterBtn.disabled = busy; sync(); }, last: renderLast };
+  state.view = view;
+  view.busy(state.sending);
+  if (state.lastView) renderLast();
+  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, unmask: () => { for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
+}
+
+register('agentComposer', {
+  title: '打开 Agent 多行输入框', category: 'Agent', icon: 'edit', key: 'Mod+Shift+M',
+  enabled: () => !!focusedAgentPane(),
+  run: () => { const p = focusedAgentPane(); return p ? toggleComposer(p.id) : false; },
+});
+register('agentQueue', {
+  title: '查看排队给 Agent 的消息', category: 'Agent', icon: 'send',
+  enabled: () => !!focusedAgentPane(),
+  run: () => { const p = focusedAgentPane(); if (!p) return false; openQueue(p.agent.run); return true; },
+});
+// FT22-03 「截图发给当前 Agent…」: the shell lets the user frame a region
+// (screencapture -i); the image is uploaded like a pasted one and its path
+// goes into this Agent's draft. Never sent by itself. The Agent is the one
+// the command was run for, whatever has focus when the user finishes.
+export const SCREEN_DENIED_TEXT = '需要在「系统设置 › 隐私与安全性 › 屏幕与系统录音」里允许 Argo 录制屏幕，然后再试一次';
+export async function screenshotToAgent(termId) {
+  if (!shellHas(SHELL_CAP.screenCapture)) { toast(shellUpgradeToast('截图发给 Agent'), 'warn'); return; }
+  const hostID = activeHostID(), owner = imageOwner(termId, hostID), generation = owner.generation;
+  const r = await screenCapture();
+  if (!r || r.cancelled || r.busy) return;
+  if (r.denied) { toast(SCREEN_DENIED_TEXT, 'warn'); return; }
+  if (r.tooLarge) { toast('截图超过 10 MiB，没有发送；请框选小一点的区域', 'warn'); return; }
+  const file = clipboardImageFile(r.png, 'screenshot.png');
+  if (!file) { toast('截图失败：' + (r.failed || '没有收到图片'), 'err'); return; }
+  const p = paneOf(termId, hostID);
+  if (!currentImageOwner(owner, generation) || !p?.agent || !p.info.alive) { toast('截图期间这个 Agent 已经结束，截图没有放进输入框', 'warn'); return; }
+  if (activeHostID() === hostID && !toggleComposer(termId, true, { focus: true })) return;
+  await uploadImages(owner, [file], '', generation);
+}
+register('agentScreenshot', {
+  title: '截图发给当前 Agent…', category: 'Agent', icon: 'pick',
+  enabled: () => inNativeShell() && !!focusedAgentPane(),
+  why: () => (inNativeShell() ? '当前上下文里没有运行中的 Agent' : '需要 Mac 版 Argo'),
+  run: () => { const p = focusedAgentPane(); if (!p) return false; screenshotToAgent(p.id); return true; },
+});
+addPaneMenuItem((pane) => (pane.agent && pane.info.alive && inNativeShell()
+  ? { label: '截图发给这个 Agent…', icon: 'pick', onClick: () => screenshotToAgent(pane.id) } : null));
+function focusedAgentPane() {
+  const t = targetTerminal(app.ui.ctx);
+  const p = t && paneOf(t.id);
+  return p?.agent ? p : null;
+}

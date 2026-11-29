@@ -1,0 +1,1619 @@
+package model
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"loom/internal/redact"
+)
+
+type Status string
+
+const (
+	Unknown Status = "unknown"
+	Active  Status = "active"
+	// Waiting means the agent blocks on the user (a question or permission
+	// request); a finished turn is Done, never Waiting.
+	Waiting Status = "waiting"
+	// Done is a finished turn: the agent can take another prompt.
+	Done     Status = "done"
+	Complete Status = "complete"
+	Failed   Status = "error"
+	Stopped  Status = "stopped"
+	Pending  Status = "pending"
+)
+
+// Ended reports whether an agent with this status can no longer act or be
+// answered.
+func (s Status) Ended() bool { return s == Complete || s == Failed || s == Stopped }
+
+type Profile struct {
+	Name    string   `json:"name"`
+	Engine  string   `json:"engine"` // claude, codex or other
+	Command string   `json:"command"`
+	Args    []string `json:"args,omitempty"`
+	// Path is the executable the profile starts, when it was detected.
+	Path string `json:"path,omitempty"`
+	// NativeHome explicitly declares a wrapper's native session directory.
+	// It contains no provider credentials and is never inferred from scripts.
+	NativeHome string `json:"native_home,omitempty"`
+	// Models are the model-name patterns (path.Match, e.g. "kiro/*") the
+	// usage statistics attribute to this wrapper when a session was not
+	// started through Argo. Declared only; never inferred from a script.
+	Models []string `json:"models,omitempty"`
+	// FallbackModels are the models a Claude-engine CLI switches to, in
+	// order, when the primary is overloaded or not available
+	// (--fallback-model, FT150-01). Only what the user typed; never chosen
+	// from a model listing.
+	FallbackModels []string `json:"fallback_models,omitempty"`
+	// Hidden profiles are left out of the ＋ menu.
+	Hidden bool `json:"hidden,omitempty"`
+	// Alias entries only exist in the login shell; they are launched through
+	// `$SHELL -ilc` so the alias or function definition expands.
+	Alias bool `json:"alias,omitempty"`
+}
+
+type Manifest struct {
+	Version       int       `json:"version"`
+	ID            string    `json:"id"`
+	Created       time.Time `json:"created"`
+	CWD           string    `json:"cwd"`
+	Profile       Profile   `json:"profile"`
+	RootSessionID string    `json:"root_session_id,omitempty"`
+	Transcript    string    `json:"transcript,omitempty"`
+	NativeHome    string    `json:"native_home,omitempty"`
+	Demo          bool      `json:"demo,omitempty"`
+	WorkspaceID   string    `json:"workspace_id,omitempty"`
+	ForkSourceID  string    `json:"fork_source_id,omitempty"`
+	ForkRunID     string    `json:"fork_run_id,omitempty"`
+	// Leader turns on the team-orchestration prompt (the lead role table and
+	// loomd task dispatch). Ordinary agents start without it; the user picks
+	// the mode when launching, and resumes/forks keep the mode they recorded.
+	Leader bool `json:"leader,omitempty"`
+	// CodexContext belongs to this LD session, independently of its CLI profile.
+	// A new process applies it; continuing an existing process does not.
+	// statefile:discard-safe run-manifest: 旧版不支持此会话选项，丢弃后恢复 CLI/profile 默认；不改变原生会话内容或权限，升级后可重新设置。
+	CodexContext *CodexContext `json:"codex_context,omitempty"`
+	// LeadPromptHash identifies the recorded LD template, excluding live role
+	// tables and tool addresses. Historical runs may have only this hash;
+	// it cannot reconstruct their original prompt.
+	LeadPromptHash string `json:"lead_prompt_hash,omitempty"`
+	// LeadPrompt is the private template captured before a new LD session
+	// starts. Only a trusted resume/native fork inherits it. nil means no
+	// snapshot was recorded; an explicit off snapshot has empty Text.
+	// Protected by run-manifest v2: dropping it would change resumed prompts.
+	LeadPrompt *LeadPromptSnapshot `json:"lead_prompt,omitempty"`
+	// Autonomy is a lower permission level the user picked for this launch
+	// (FT8-03; the team role levels). Empty is the ordinary full-permission
+	// default; resumes and forks keep the recorded level.
+	Autonomy string `json:"autonomy,omitempty"`
+	// LaunchID identifies one start of the native CLI; hooks carrying another
+	// launch's id are late events and are dropped.
+	LaunchID string `json:"launch_id,omitempty"`
+	// Title is the user's manual rename (v1.22); empty falls back to the
+	// native session title, the first prompt or the working directory.
+	Title string `json:"title,omitempty"`
+	// Resume continues RootSessionID/Transcript in place instead of starting
+	// a new native session.
+	Resume bool `json:"resume,omitempty"`
+	// TeamID is the original run of a verified resume chain. Forks start a
+	// separate team. Historical manifests are related from recorded identity.
+	// statefile:discard-safe run-manifest: 丢失后仅按严格会话证据重建关联，证据不足时不继承团队，不扩大授权。
+	TeamID string `json:"team_id,omitempty"`
+	// Notify is the user's notification level for this Agent (FT18-01):
+	// NotifyAll, NotifyNeeds, or empty to follow the workspace and the global
+	// switches. Resumes and forks keep it.
+	Notify string `json:"notify,omitempty"`
+	// HandedTo marks a run whose work the user handed to a fork (FT34-04);
+	// cleared when the user takes it back.
+	HandedTo *HandOff `json:"handed_to,omitempty"`
+	// Budget is the run's soft time/token/cost guardrail (BG-NEXT budget).
+	// It lives in the manifest so a loomd restart keeps the thresholds and
+	// the thresholds already announced.
+	// statefile:discard-safe run-manifest: 旧版本丢弃此字段是安全的：只是提醒阈值和提醒记录，降级后提醒不再触发，用户可重新设置。
+	Budget *Budget `json:"budget,omitempty"`
+}
+
+// LeadPromptSnapshot stores only Argo's LD template, never native instructions,
+// credentials or environment. Placeholders are expanded for each launch so
+// role availability, tool paths and workspace capabilities stay current.
+type LeadPromptSnapshot struct {
+	Text   string `json:"text"`
+	Source string `json:"source"` // builtin, custom, off
+}
+
+// CodexContext overrides only the CLI's token budget and compaction threshold.
+// These values cannot increase the model/server's supported context window.
+type CodexContext struct {
+	WindowTokens      *int64 `json:"windowTokens,omitempty"`
+	AutoCompactTokens *int64 `json:"autoCompactTokens,omitempty"`
+}
+
+// MaxContextTokens is the largest integer the Web UI can transport losslessly.
+// It is a representation limit, not a model capability or a suggested budget.
+const MaxContextTokens int64 = 1<<53 - 1
+
+func (c *CodexContext) Validate() error {
+	if c == nil {
+		return nil
+	}
+	for _, field := range []struct {
+		name  string
+		value *int64
+	}{{"上下文预算", c.WindowTokens}, {"自动压缩阈值", c.AutoCompactTokens}} {
+		if field.value != nil && (*field.value <= 0 || *field.value > MaxContextTokens) {
+			return fmt.Errorf("%s须为 1–%d 的整数（tokens）", field.name, MaxContextTokens)
+		}
+	}
+	return nil
+}
+
+// CodexContextUpdate preserves API presence through pending-launch persistence:
+// omitted inherits, null clears, and an object replaces both optional values.
+type CodexContextUpdate struct {
+	Present bool
+	Value   *CodexContext
+}
+
+func (u CodexContextUpdate) IsZero() bool { return !u.Present }
+
+func (u CodexContextUpdate) MarshalJSON() ([]byte, error) { return json.Marshal(u.Value) }
+
+func (u *CodexContextUpdate) UnmarshalJSON(data []byte) error {
+	u.Present = true
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&u.Value); err != nil {
+		return fmt.Errorf("Codex LD 上下文选项须为整数对象或 null：%w", err)
+	}
+	if err := u.Value.Validate(); err != nil {
+		return err
+	}
+	if u.Value != nil && u.Value.WindowTokens == nil && u.Value.AutoCompactTokens == nil {
+		u.Value = nil
+	}
+	return nil
+}
+
+func (u CodexContextUpdate) Apply(m *Manifest) error {
+	if !u.Present {
+		return nil
+	}
+	if !m.Leader || m.Profile.Engine != "codex" {
+		return fmt.Errorf("上下文预算与自动压缩阈值仅适用于 Codex LD")
+	}
+	if err := u.Value.Validate(); err != nil {
+		return err
+	}
+	m.CodexContext = u.Value
+	return nil
+}
+
+// HandOff is the fork a run's work went to: its run and CLI name.
+type HandOff struct {
+	Run  string    `json:"run"`
+	Name string    `json:"name"`
+	At   time.Time `json:"at"`
+}
+
+// Notification levels of an Agent or a workspace (FT18-01). The empty level
+// follows the next one out: run → workspace → the global switches.
+const (
+	NotifyAll   = "all"   // 做完也通知我: needs-you and done
+	NotifyNeeds = "needs" // 只在需要我时通知: needs-you only
+)
+
+// ValidNotify reports whether level is a level or the empty follow value.
+func ValidNotify(level string) bool { return level == "" || level == NotifyAll || level == NotifyNeeds }
+
+// Kit is what one launch of a managed Agent carries from Argo (FT68-02):
+// which Argo tool servers were registered and where its permission level came
+// from, written before the CLI starts, plus each tool server's first MCP
+// initialize, written by that server. Stored per run as kit.json; a record
+// of an earlier launch says nothing about the current one.
+type Kit struct {
+	LaunchID   string        `json:"launch_id"`
+	Tools      []KitTool     `json:"tools"`
+	Permission KitPermission `json:"permission"`
+	// Connected is when each tool server (by MCP server name) answered its
+	// client's initialize in this launch.
+	Connected map[string]time.Time `json:"connected,omitempty"`
+	// Lead is the Argo lead prompt a Leader launch carried (FT77-02); nil for
+	// an ordinary agent.
+	Lead *KitLead `json:"lead,omitempty"`
+}
+
+// KitLead: where the lead prompt came from (builtin, custom, off) and its
+// length in characters as the CLI got it.
+type KitLead struct {
+	Source string `json:"source"`
+	Chars  int    `json:"chars"`
+}
+
+// KitTool is one Argo tool server and whether the launch registered it
+// (the setting was on when the CLI started).
+type KitTool struct {
+	Name       string `json:"name"`
+	Registered bool   `json:"registered"`
+}
+
+// Permission sources of a launch.
+const (
+	PermissionArgo        = "argo"         // Argo's default full permission
+	PermissionProfileLow  = "profile_low"  // the profile's own lower permission switch
+	PermissionProfileFull = "profile_full" // the profile's own full permission switch
+	PermissionPicked      = "picked"       // a lower level picked at launch (FT8-03)
+)
+
+type KitPermission struct {
+	Source string `json:"source"`
+	// Args is the profile switch that decided a profile_* source.
+	Args string `json:"args,omitempty"`
+	// Level is the level of a picked source (workspace-shell, workspace, readonly).
+	Level string `json:"level,omitempty"`
+}
+
+// RuleFile is one instruction file a native Claude session put into its
+// context (FT77-01): only where, which kind and when, never the text.
+type RuleFile struct {
+	Path  string    `json:"path"`
+	Kind  string    `json:"kind"` // Claude's memory type: User, Project, Local, AutoMem, Managed…
+	Bytes int       `json:"bytes"`
+	Read  time.Time `json:"read"`
+}
+
+// CodexRules is the AGENTS.md block Codex sent as its first user message:
+// the directory it was built for and when. Codex records no file list; the
+// files are found again by Codex's own lookup rules.
+type CodexRules struct {
+	Dir   string    `json:"dir"`
+	Bytes int       `json:"bytes"`
+	Read  time.Time `json:"read"`
+}
+
+type Runtime struct {
+	LaunchID     string     `json:"launch_id,omitempty"`
+	PID          int        `json:"pid"`
+	ProcessStart string     `json:"process_start_ticks,omitempty"`
+	Started      time.Time  `json:"started"`
+	Exited       *time.Time `json:"exited,omitempty"`
+	ExitCode     *int       `json:"exit_code,omitempty"`
+	Error        string     `json:"error,omitempty"`
+	// EndReason is why this launch ended (UD-02), one of the End* values.
+	// The _agent wrapper writes what it can see itself (exit, signal:N, oom,
+	// hangup, ptyd_restart); loomd serve refines a hangup it caused or
+	// observed (user_close, ptyd_restart) once the wrapper is gone. Empty
+	// while the launch runs, and when nothing was recorded (a wrapper killed
+	// before it could write).
+	EndReason string `json:"end_reason,omitempty"`
+	// EndMemory is the host's memory when the wrapper saw its CLI killed by
+	// SIGKILL (FT47-04): the evidence behind oom, and the reading a plain
+	// signal:9 is shown with.
+	EndMemory *EndMemory `json:"end_memory,omitempty"`
+	// EndedAt is when serve recorded EndReason: a wrapper killed with its
+	// terminal (a reboot) never writes Exited.
+	EndedAt *time.Time `json:"ended_at,omitempty"`
+}
+
+// EndTime is when the launch's end was recorded: the wrapper's exit, else
+// when serve recorded the reason (a wrapper killed with its terminal); zero
+// while it runs.
+func (rt Runtime) EndTime() time.Time {
+	switch {
+	case rt.Exited != nil:
+		return *rt.Exited
+	case rt.EndedAt != nil:
+		return *rt.EndedAt
+	}
+	return time.Time{}
+}
+
+// End reasons of a launch (Runtime.EndReason, and EndPTYDLost from its
+// EndNote). A signal is "signal:N".
+const (
+	EndExit        = "exit"         // the CLI exited by itself
+	EndHangup      = "hangup"       // the terminal hung up; the cause was not recorded
+	EndUserClose   = "user_close"   // the user closed the Agent's terminal
+	EndPTYDRestart = "ptyd_restart" // ptyd went away with the terminal
+	// EndPTYDLost: the wrapper still runs, but under a ptyd this loomd does
+	// not talk to (another ptyd protocol after an upgrade). Argo cannot reach
+	// it; it has not ended by itself.
+	EndPTYDLost = "ptyd_lost"
+	// EndOOM: killed by SIGKILL while the host was short of memory
+	// (EndMemory.Pressured); most likely the kernel's OOM killer.
+	EndOOM = "oom"
+)
+
+// EndUserRestart: the user restarted the Agent (FT13-02); the same run is
+// launched again on its session, so 「全部续接」 does not offer it.
+const EndUserRestart = "user_restart"
+
+// EndMemory is one reading of the host's memory (FT47-04). Either part is
+// absent when it could not be read (no PSI in the kernel).
+type EndMemory struct {
+	// FullAvg60 is /proc/pressure/memory "full avg60", in percent.
+	FullAvg60 *float64 `json:"full_avg60,omitempty"`
+	// AvailablePercent is MemAvailable of MemTotal, in percent.
+	AvailablePercent *float64 `json:"available_percent,omitempty"`
+}
+
+// OOMFullAvg60 is the memory pressure that makes a SIGKILL an oom: an idle
+// or merely busy host reads 0.00; at 1% every task stalled on memory for
+// 0.6 of the last 60 seconds, which only a host out of memory does.
+const OOMFullAvg60 = 1.0
+
+// Pressured reports the reading as evidence of an OOM kill. Without a
+// cgroup of its own (D75) the host's PSI is the only witness.
+func (m *EndMemory) Pressured() bool {
+	return m != nil && m.FullAvg60 != nil && *m.FullAvg60 >= OOMFullAvg60
+}
+
+// EndSignal is the reason of a CLI killed by signal n.
+func EndSignal(n int) string { return fmt.Sprintf("signal:%d", n) }
+
+// endRank orders how much a reason says about the cause. serve only replaces
+// a reason with a more specific one: nothing recorded or a hangup becomes
+// user_close or a ptyd restart. exit and signal:N mean the CLI ended before
+// any hangup, so nothing replaces them.
+func endRank(r string) int {
+	switch r {
+	case "":
+		return 0
+	case EndHangup:
+		return 1
+	case EndPTYDRestart:
+		return 2
+	case EndUserClose:
+		return 3
+	}
+	return 4
+}
+
+// EndRefines reports whether next may replace the recorded reason cur.
+func EndRefines(cur, next string) bool { return endRank(next) > endRank(cur) }
+
+// EndNote is serve's own note on one launch of a run (end_note.json): what it
+// knows that the wrapper's runtime.json cannot say. serve is its only writer.
+type EndNote struct {
+	LaunchID string `json:"launch_id"`
+	// LostAt: when serve found the launch's wrapper alive under another ptyd.
+	LostAt *time.Time `json:"lost_at,omitempty"`
+	// Dismissed: the user dismissed it in the restore bar, so 「全部续接」
+	// does not offer it.
+	Dismissed bool `json:"dismissed,omitempty"`
+}
+
+// End is the launch's end reason and time, with serve's note on the same
+// launch: a launch still running but lost reads ptyd_lost from LostAt.
+func (rt Runtime) End(note EndNote) (string, time.Time) {
+	if at := rt.EndTime(); !at.IsZero() || rt.EndReason != "" {
+		return rt.EndReason, at
+	}
+	if note.LaunchID != "" && note.LaunchID == rt.LaunchID && note.LostAt != nil {
+		return EndPTYDLost, *note.LostAt
+	}
+	return "", time.Time{}
+}
+
+type Layout struct {
+	MainPane      string `json:"main_pane"`
+	DashboardPane string `json:"dashboard_pane"`
+	RecordPane    string `json:"record_pane,omitempty"`
+	RecordVisible bool   `json:"record_visible"`
+	ActiveRun     string `json:"active_run,omitempty"`
+	Mains         []Main `json:"mains,omitempty"`
+	OverviewPane  string `json:"overview_pane,omitempty"`
+	// SidebarWidth is the width the user dragged the sidebar to, 0 for the
+	// default; WindowWidth is the window width the layout was last applied at.
+	SidebarWidth int `json:"sidebar_width,omitempty"`
+	WindowWidth  int `json:"window_width,omitempty"`
+}
+
+type Main struct {
+	RunID         string `json:"run_id"`
+	Name          string `json:"name"`
+	Pane          string `json:"pane"`
+	RecordPane    string `json:"record_pane,omitempty"`
+	RecordVisible bool   `json:"record_visible,omitempty"`
+}
+
+type Entry struct {
+	Time time.Time
+	Role string
+	Text string
+	// Truncated records an actual text cut, independently of a natural ellipsis.
+	Truncated bool `json:"truncated,omitempty"`
+	// NativeID is the message's identity in its native transcript (Claude's
+	// record uuid, Codex's message/item id); empty when the record carries
+	// no identity.
+	NativeID string
+	Images   []Image `json:"images,omitempty"`
+	// Auto is set on a user turn Argo typed itself (MarkAutoTurns).
+	Auto *AutoInput `json:"auto,omitempty"`
+	// Failed marks a step whose latest call returned an error (FT7-03).
+	Failed bool `json:"failed,omitempty"`
+	// Ended marks a step whose latest call has a recorded result, so a step
+	// that is neither Failed nor Ended is still running or never reported
+	// (FT17-01: 通过 needs a result).
+	Ended bool `json:"ended,omitempty"`
+}
+
+type Image struct {
+	Type string `json:"type"`
+	Data string `json:"data"`
+}
+
+// maxEntryText bounds one entry's text.
+const maxEntryText = 12000
+
+type Agent struct {
+	ID       string
+	ParentID string
+	Name     string
+	Kind     string
+	Status   Status
+	StatusAt time.Time
+	Started  time.Time // first native activity, for the team timeline
+	Seen     time.Time // latest native record
+	Task     string
+	Source   string
+	Entries  []Entry
+	// ParentUnrecorded distinguishes a historical task's presentation under
+	// the Lead from an observed delegation. It must not imply a parent/depth.
+	ParentUnrecorded bool
+	// UserTurns are the user's actual prompts in native order. Provider
+	// parsers exclude harness-injected user records (system reminders, task
+	// notifications, tool results, compaction summaries); the rail indexes
+	// these, never assistant output or synthetic transcript machinery.
+	UserTurns []Entry
+	// Activity is the latest native action: a command, an edited file or a
+	// delegation. It is what the agent is doing while it is active.
+	Activity   string
+	ActivityAt time.Time
+	// Steps are the latest native actions, oldest first, so the record view
+	// shows how the agent got where it is between its messages.
+	Steps []Entry
+	// Effects are the agent's commands that act outside the machine or
+	// cannot be undone, oldest first (FT4-03).
+	Effects []Effect
+	// Results are how the latest tool calls ended, oldest first: what each
+	// did and whether it failed. 卡住检测 reads them for 「原地打转」 (FT7-03).
+	Results []ToolResult
+	Ask     *Ask // a question or permission request waiting for the user
+	// Permission is a permission dialog waiting beside a question Ask: the
+	// terminal shows such dialogs one at a time, so a key meant for the
+	// question may answer it (BG1-02). Nil when Ask is itself the permission.
+	Permission *Ask
+	Background map[string]BackgroundTask // live background shell commands
+	// Plan is the step list the agent itself wrote last (nil without one). It
+	// stays until the agent writes another and belongs to this agent only: a
+	// subagent's plan never joins its parent's.
+	Plan *Plan
+	// Interrupted marks a Done or Stopped turn that ended without the agent
+	// finishing it (aborted, PTY exited, foreground went back to the shell).
+	Interrupted bool
+	// Upstream marks a Failed status caused by the model service (429/503,
+	// a truncated response), shown as 「上游出错」.
+	Upstream bool
+	// Quota marks a Failed status caused by an exhausted usage quota. It is
+	// also upstream, but automatic 「继续」 cannot help until the quota resets,
+	// so the card shows 「额度用尽」 instead.
+	Quota bool
+	// QuotaResetsAt is when the exhausted quota (or the account the error
+	// names) is back: the status line's exhausted window, the time Claude's
+	// message names, or a gateway's 「available again at 05:03 UTC」 /
+	// 「expected to be available at …」 (FT100-03); zero when unknown.
+	// Automatic 「继续」 may try once after it.
+	QuotaResetsAt time.Time
+	// FailKind says why a non-upstream failure needs the user: "model" (the
+	// selected model does not exist or is not allowed), "policy" (the
+	// model's safety policy refused the message), "invalid" (a 400). Its
+	// FailNote is the card's Chinese sentence for it.
+	FailKind string
+	FailNote string
+	// Cwd is the working directory the agent last reported (CwdChanged), so
+	// paths and links follow the agent after it changes directory.
+	Cwd string
+	// Compacting is true between PreCompact and PostCompact.
+	Compacting bool
+	Usage      Usage
+	Changes    []Change // one entry per file, latest first
+	// HookAt is the latest hook event for this agent. Hooks arrive while the
+	// native transcript is still being written, so it is evidence of life
+	// even when Seen is old (v1.22 卡住检测).
+	HookAt time.Time
+	// Open are the tool calls the agent started and has not finished, oldest
+	// first (v1.22 卡住检测).
+	Open []ToolCall
+	// SCMBuilds are the remote builds the agent's own commands submitted,
+	// oldest first, at most maxSCMBuilds. SCMBuilds and Lanes are filled only
+	// by an extension's registered command reader.
+	SCMBuilds []SCMBuild
+	// Lanes are the environment lanes the agent read logs in, newest last, at
+	// most maxLanes: the log pane offers them back.
+	Lanes []LaneUse
+	// Commands are the latest shell commands, oldest first, the same for
+	// every CLI (FT48-02): Claude's Bash calls, Codex's CommandExecution.
+	// They carry no output.
+	Commands Commands
+	// LastCheck is the latest test, build or lint command that returned
+	// (FT29-03, providers.CheckLabel over Commands); nil before the first.
+	LastCheck *CheckRun
+	// WebSearch is what the agent's WebSearch results said about whether a
+	// search really ran (FT101-01).
+	WebSearch SearchStats
+	// Profile is the profile a task member runs on, when it is not the
+	// run's own; empty otherwise.
+	Profile string
+	// Wakeup is set while the turn's last tool call is Claude Code's
+	// ScheduleWakeup (FT99-02): the agent agreed to come back by itself.
+	// Another tool call, a user prompt or a failed schedule clears it.
+	Wakeup *Wakeup
+	// EphemeralEnvs are the ephemeral test environments the agent's CLI calls
+	// named; EphemeralDeployed is true when a deploy or renew call went through.
+	EphemeralEnvs     []EphemeralEnv
+	EphemeralDeployed bool
+	// Fallback is the CLI's latest switch to a fallback model (FT150-01);
+	// zero once the primary model answers again.
+	Fallback ModelFallback
+	// Reply is a subagent's latest assistant message with text, raw as the
+	// native record has it (FT70-03: what it handed back once it ended).
+	Reply   string
+	ReplyAt time.Time
+	// Workflow is the Workflow run (wf_…) a member belongs to and Phase its
+	// phase title there (FT99-01); both empty for other members.
+	Workflow string
+	Phase    string
+}
+
+// AwaitsSCMResult tells whether call submitted a build whose result is not
+// read yet, so a parser only reads the outputs that matter.
+func (a *Agent) AwaitsSCMResult(call string) bool {
+	return slices.ContainsFunc(a.SCMBuilds, func(b SCMBuild) bool { return b.Call == call && b.Result == "" })
+}
+
+// SetSCMResult records how the call that submitted builds returned; the
+// first result counts. version is kept only when the call submitted one build.
+func (a *Agent) SetSCMResult(call, result, version string) {
+	n := 0
+	for _, b := range a.SCMBuilds {
+		if b.Call == call {
+			n++
+		}
+	}
+	for i := range a.SCMBuilds {
+		if b := &a.SCMBuilds[i]; b.Call == call && b.Result == "" {
+			b.Result = result
+			if n == 1 && result == SCMSubmitted {
+				b.Version = version
+			}
+		}
+	}
+}
+
+// LaneUse is one environment lane an agent's command named, with its service when known.
+type LaneUse struct{ PSM, Env string }
+
+const maxLanes = 5
+
+// AddLanes records lanes; one used again moves to the end.
+func (a *Agent) AddLanes(uses []LaneUse) {
+	for _, u := range uses {
+		a.Lanes = append(slices.DeleteFunc(a.Lanes, func(x LaneUse) bool { return x == u }), u)
+	}
+	if len(a.Lanes) > maxLanes {
+		a.Lanes = a.Lanes[len(a.Lanes)-maxLanes:]
+	}
+}
+
+// SCMBuild is a remote build an agent submitted itself, as an extension's
+// command reader read it from the command (the parsers name no tool; nothing
+// is recorded without a reader). loomd never runs it: it only follows the
+// version listed for it afterwards. Type is the CLI's default when the command
+// named none; Branch is "" then too.
+type SCMBuild struct {
+	Call                     string // native tool call id
+	Repo, Branch, Type, Site string
+	At                       time.Time
+	// Result is "" until the command returned, then SCMSubmitted or
+	// SCMRejected (BG209-01). Version is the version its output named, when
+	// it named exactly one.
+	Result, Version string
+}
+
+const (
+	SCMSubmitted = "submitted" // returned without an error (or still running)
+	SCMRejected  = "rejected"  // returned an error: nothing of it is followed
+)
+
+func (b SCMBuild) sameCommand(o SCMBuild) bool {
+	return b.Call == o.Call && b.Repo == o.Repo && b.Branch == o.Branch && b.Type == o.Type && b.Site == o.Site
+}
+
+const maxSCMBuilds = 16
+
+// AddSCMBuilds records the builds one tool call submitted; a call read again
+// (a re-parsed record) adds nothing.
+func (a *Agent) AddSCMBuilds(call string, at time.Time, builds []SCMBuild) {
+	for _, b := range builds {
+		b.Call, b.At = call, at
+		if slices.ContainsFunc(a.SCMBuilds, b.sameCommand) {
+			continue
+		}
+		a.SCMBuilds = append(a.SCMBuilds, b)
+	}
+	if len(a.SCMBuilds) > maxSCMBuilds {
+		a.SCMBuilds = a.SCMBuilds[len(a.SCMBuilds)-maxSCMBuilds:]
+	}
+}
+
+// Command is one shell command an agent ran. Done is set once its result
+// is known; Failed is that result (Claude's tool_result.is_error, Codex's
+// exit code or failed status). A background start's result only says it
+// started, so it stays running (Done false). ExitCode is set when the CLI reports one (Codex).
+type Command struct {
+	ID         string // native call or item id
+	Command    string
+	Cwd        string
+	Started    time.Time
+	At         time.Time // when it ended; Started while it runs
+	Duration   time.Duration
+	ExitCode   *int
+	Failed     bool
+	Done       bool
+	Background bool
+}
+
+// Commands is a command list, oldest first. Start bounds it for the Agent
+// snapshot; a task's crosscheck appends without a bound (BG92-01).
+type Commands []Command
+
+const maxCommands = 64
+
+// Start records a command; the oldest beyond maxCommands are dropped.
+func (l *Commands) Start(c Command) {
+	if c.At.IsZero() {
+		c.At = c.Started
+	}
+	*l = append(*l, c)
+	if len(*l) > maxCommands {
+		*l = (*l)[len(*l)-maxCommands:]
+	}
+}
+
+// End records the result of the started command with that id and returns
+// it, or nil when it is not (or no longer) in the list.
+func (l Commands) End(id string, failed bool, code *int, at time.Time) *Command {
+	for i := len(l) - 1; i >= 0; i-- {
+		c := &l[i]
+		if c.ID != id {
+			continue
+		}
+		c.Done, c.Failed, c.ExitCode, c.At = true, failed, code, at
+		if !c.Started.IsZero() && at.After(c.Started) {
+			c.Duration = at.Sub(c.Started)
+		}
+		return c
+	}
+	return nil
+}
+
+// CheckRun is one finished test/build/lint command of an agent.
+type CheckRun struct {
+	Command  string
+	Label    string // "go test", "make lint"
+	OK       bool
+	ExitCode *int // when the native record has one (Codex)
+	At       time.Time
+}
+
+// Wakeup is when an agent said it comes back, and what for.
+type Wakeup struct {
+	At     time.Time
+	Prompt string
+	CallID string // the ScheduleWakeup call, whose result names the time
+}
+
+// ModelFallback is one native model_fallback record: the CLI answered with
+// To because From was overloaded or not available (Trigger as the CLI wrote
+// it: overloaded, server_error, …).
+type ModelFallback struct {
+	From, To, Trigger string
+	At                time.Time
+}
+
+// Workflow is one run of Claude Code's Workflow tool (FT99-01): its phases,
+// the phase its latest agent works in and how many agents ended.
+type Workflow struct {
+	ID      string // the run id, wf_…
+	Name    string // the script's meta.name
+	Status  string // WorkflowRunning, WorkflowCompleted, WorkflowKilled or WorkflowStopped
+	Phases  []string
+	Phase   int // 1-based phase of the latest started agent, 0 before any
+	Agents  int
+	Done    int
+	Failed  int
+	Started time.Time
+}
+
+// Workflow statuses: the run summary's own words, and stopped for a run
+// whose CLI exited before it wrote one.
+const (
+	WorkflowRunning   = "running"
+	WorkflowCompleted = "completed"
+	WorkflowKilled    = "killed"
+	WorkflowStopped   = "stopped"
+)
+
+// HookFailure is a failed run of the run's own Argo observer hook (FT68-01).
+type HookFailure struct {
+	Event  string
+	At     time.Time
+	Stderr string // the first 200 characters
+}
+
+// SearchStats counts WebSearch calls whose result reported how many searches
+// the tool ran. Empty ones ran none: their text is the model's own writing.
+type SearchStats struct {
+	Known  int
+	Empty  int
+	Recent []Search // the latest maxSearches, oldest first
+}
+
+// Search is one WebSearch call with a known outcome.
+type Search struct {
+	ID  string // native tool use id
+	At  time.Time
+	Ran bool
+}
+
+const maxSearches = 20
+
+// Unsearched marks the step of a WebSearch call that ran no search.
+const Unsearched = "（没有真正搜索）"
+
+// NoteSearch records a WebSearch result at `at` for the call made at callAt,
+// whose step text was text. A call that ran no search gets Unsearched on its
+// step, and on the activity line while that is still this call.
+func (a *Agent) NoteSearch(id, text string, callAt, at time.Time, ran bool) {
+	for _, s := range a.WebSearch.Recent {
+		if s.ID == id {
+			return
+		}
+	}
+	a.WebSearch.Known++
+	a.WebSearch.Recent = append(a.WebSearch.Recent, Search{ID: id, At: at, Ran: ran})
+	if len(a.WebSearch.Recent) > maxSearches {
+		a.WebSearch.Recent = a.WebSearch.Recent[len(a.WebSearch.Recent)-maxSearches:]
+	}
+	if ran {
+		return
+	}
+	a.WebSearch.Empty++
+	text = OneLine(text)
+	step := ClipMasked(text, 160)
+	marked := ClipMasked(text, 160-utf8.RuneCountInString(Unsearched)) + Unsearched
+	for i := len(a.Steps) - 1; i >= 0; i-- {
+		if a.Steps[i].Time.Equal(callAt) && a.Steps[i].Text == step {
+			a.Steps[i].Text = marked
+			break
+		}
+	}
+	if a.ActivityAt.Equal(callAt) && a.Activity == step {
+		a.Activity = marked
+	}
+}
+
+type BackgroundTask struct {
+	Description string
+	Started     time.Time
+	// Output is the file the CLI writes the command's output to (Claude's
+	// background Bash, FT120-01); "" when unknown or not one Argo trusts.
+	Output string
+}
+
+// ToolCall is a tool call that has started and not yet returned.
+type ToolCall struct {
+	ID       string // native tool use / call id; "" when the record has none
+	Name     string
+	Activity string // what it does, as Act describes it
+	At       time.Time
+	// Untimed marks a call that legitimately lasts as long as the work it
+	// hands off (a member's assignment, a question to the user). It is shown
+	// with its elapsed time but never becomes 「疑似卡住」.
+	Untimed bool
+	// Expect is how long the call says it may take (a Bash timeout, a
+	// sleep, a wait's --timeout); it is suspected stuck only past Expect plus
+	// a grace (EX1-02). Sleep is the sleep it starts with, for a countdown.
+	Expect, Sleep time.Duration
+}
+
+// OpenTool records a started tool call.
+func (a *Agent) OpenTool(c ToolCall) {
+	for _, o := range a.Open {
+		if c.ID != "" && o.ID == c.ID || c.ID == "" && o.Name == c.Name && o.At.Equal(c.At) {
+			return
+		}
+	}
+	c.Activity = ClipMasked(OneLine(c.Activity), 160)
+	a.Open = append(a.Open, c)
+	if len(a.Open) > maxOpen {
+		a.Open = a.Open[len(a.Open)-maxOpen:]
+	}
+}
+
+// CloseTool records that a tool call returned; without an id it closes the
+// oldest open call of that name.
+func (a *Agent) CloseTool(id, name string) {
+	for i, o := range a.Open {
+		if id != "" && o.ID == id || id == "" && o.Name == name {
+			a.Open = append(a.Open[:i:i], a.Open[i+1:]...)
+			return
+		}
+	}
+}
+
+// SettleTools drops the calls started up to at: the turn they belong to is
+// over (it ended, or a new prompt started the next one).
+func (a *Agent) SettleTools(at time.Time) {
+	kept := a.Open[:0:0]
+	for _, o := range a.Open {
+		if o.At.After(at) {
+			kept = append(kept, o)
+		}
+	}
+	a.Open = kept
+}
+
+const maxOpen = 32
+
+// Ask is a native question or permission request still waiting for the user.
+type Ask struct {
+	ID      string // native tool/call id; hook time identifies events without one
+	Kind    string // "question" or "permission"
+	Text    string
+	Options []string
+	// OptionNotes is the description written under each option, in option
+	// order ("" where one has none); nil when no option has one.
+	OptionNotes []string
+	// Multi: the first question takes several options (Claude multiSelect).
+	// Preview: a single-select first question whose options carry a preview
+	// (Claude renders another dialog for it). Questions: how many questions
+	// the request asks; 0 means one.
+	Multi     bool
+	Preview   bool
+	Questions int
+	// Risk marks a permission request that would act outside the machine
+	// ("external") or cannot be undone ("destructive", which includes writing
+	// outside the project); "" otherwise. Text already names it.
+	Risk string
+	// Items holds every question of a request that asks several, in order
+	// (Items[0] repeats the fields above); nil for one question (FT76-04).
+	Items []AskItem
+	// Async: the agent asked and kept working (Codex
+	// request_user_input_async). Measured on Codex 0.163 (FT104-03): no
+	// dialog opens; while the turn runs the TUI lists it under 「? 1
+	// question · shift+← to answer」, and once the turn ends the entry is
+	// gone and an answer is an ordinary new message.
+	Async bool
+	// Plan is the tool_use id of the ExitPlanMode call a plan approval
+	// belongs to; its input.plan stays in the native transcript (FT76-01).
+	Plan string
+	At   time.Time
+}
+
+// AskItem is one question of a request that asks several.
+type AskItem struct {
+	Text        string
+	Options     []string
+	OptionNotes []string
+	Multi       bool
+	Preview     bool
+}
+
+// Usage is an agent's latest native token accounting.
+type Usage struct {
+	Context     int // tokens in the context window at the latest model call: Claude counts its input side (input, cache read and write), as Claude Code does; Codex its total_tokens
+	Window      int // the model's context window; 0 when the record omits it
+	Compactions int
+	// CompactionNote explains why Compactions is unknown (-1), e.g. the
+	// bounded first scan of an over-large transcript; "" when the count is
+	// known or the source does not scan for it.
+	CompactionNote string
+	At             time.Time
+	Telemetry      *TelemetryUsage // session OTLP accounting, separate from context tokens
+	// Cache is the session's prompt-cache health from Claude Code's
+	// statusLine or Codex's token_count totals; nil without either.
+	Cache *PromptCache
+	// Limits are the account's usage limits (five_hour, seven_day, spend),
+	// from the statusLine or Codex's rate_limits.
+	Limits []Limit
+	// Source is "statusline" when Context and Window came from the
+	// statusLine rather than the native record, "codex" when from a Codex
+	// token_count (Telemetry and Cache then come from its totals too).
+	Source string
+	// Model is the current model named by the CLI (statusLine model.id or a
+	// native record). Codex picker changes apply before the next call; "" is unknown.
+	Model string
+	// Recache is what the latest resume of the session reported (FT149-03);
+	// nil when the session was not resumed or the CLI did not say.
+	Recache *Recache
+}
+
+// Recache is what Claude Code's SessionStart(resume) hook says about the
+// resumed session (2.1.251+): how long it sat idle, the context it brings
+// back and whether the prompt cache likely expired, i.e. the first message
+// re-caches that context. A field the CLI did not send stays nil (Tokens 0).
+// It is served as is in the Agent's usage and the 「全部续接」 list.
+type Recache struct {
+	At      time.Time `json:"at"`
+	Idle    *int      `json:"idleSeconds,omitempty"` // seconds_since_last_response
+	Tokens  int       `json:"tokens,omitempty"`      // context_tokens
+	Expired *bool     `json:"expired,omitempty"`     // prompt_cache_likely_expired
+	USD     *float64  `json:"usd,omitempty"`         // estimated_cache_write_usd
+}
+
+// PromptCache is Claude Code's statusLine prompt_cache.
+type PromptCache struct {
+	Warm      bool
+	Observed  bool    // any response reported cache tokens
+	HitRatio  float64 // session cache_read share of input, 0-1; -1 unknown
+	Requests  int
+	Misses    int
+	MissCause string // the latest diagnosed miss cause
+	ExpiresAt time.Time
+}
+
+// Limit is one usage limit window.
+type Limit struct {
+	Kind     string  // five_hour, seven_day, spend
+	Percent  float64 // used, 0-100 (above 100 once a spend limit is exceeded)
+	ResetsAt time.Time
+	Minutes  int // the window length, 0 when not reported
+}
+
+// Change is one file an agent created, edited or deleted, summed over edits.
+type Change struct {
+	Path    string
+	Kind    string // add, update, delete
+	Added   int
+	Removed int
+	Edits   int
+	At      time.Time
+}
+
+const maxChanges = 400
+
+// AddChange merges an edit into the per-file list, keeping the latest first.
+func AddChange(changes []Change, c Change) []Change {
+	for i := range changes {
+		if changes[i].Path != c.Path {
+			continue
+		}
+		merged := changes[i]
+		merged.Added += c.Added
+		merged.Removed += c.Removed
+		merged.Edits++
+		if c.Kind == "delete" || merged.Kind == "delete" {
+			merged.Kind = c.Kind
+		}
+		if c.At.After(merged.At) {
+			merged.At = c.At
+		}
+		changes = append(changes[:i], changes[i+1:]...)
+		return append([]Change{merged}, changes...)
+	}
+	c.Edits = 1
+	changes = append([]Change{c}, changes...)
+	if len(changes) > maxChanges {
+		changes = changes[:maxChanges]
+	}
+	return changes
+}
+
+// MoveChange records a file the agent renamed from one path to c.Path: its
+// earlier changes follow the file, and a file the agent added stays added.
+func MoveChange(changes []Change, from string, c Change) []Change {
+	c.Kind = "move"
+	var before *Change
+	for i := range changes {
+		if changes[i].Path == from {
+			old := changes[i]
+			before = &old
+			changes = append(changes[:i:i], changes[i+1:]...)
+			break
+		}
+	}
+	if before != nil {
+		if before.Kind == "add" {
+			c.Kind = "add"
+		}
+		c.Added += before.Added
+		c.Removed += before.Removed
+	}
+	changes = AddChange(changes, c)
+	if before != nil {
+		changes[0].Edits += before.Edits
+	}
+	return changes
+}
+
+// Note records that the agent did something at a native record time.
+func (a *Agent) Note(at time.Time) {
+	if at.After(a.Seen) {
+		a.Seen = at
+	}
+}
+
+// NoteHook records a hook event as evidence that the agent is alive.
+func (a *Agent) NoteHook(at time.Time) {
+	if at.After(a.HookAt) {
+		a.HookAt = at
+	}
+}
+
+// Act records the agent's latest native action.
+func (a *Agent) Act(text string, at time.Time) {
+	text = OneLine(text)
+	if text == "" || at.Before(a.ActivityAt) {
+		return
+	}
+	a.Activity = ClipMasked(text, 160)
+	a.ActivityAt = at
+	if n := len(a.Steps); n > 0 && a.Steps[n-1].Text == a.Activity {
+		return // polling the same action again is not a new step
+	}
+	a.Steps = append(a.Steps, Entry{Time: at, Role: "step", Text: a.Activity})
+	if len(a.Steps) > MaxSteps {
+		a.Steps = a.Steps[len(a.Steps)-MaxSteps:]
+	}
+}
+
+// MaxSteps bounds the actions each agent keeps; the snapshot holds every
+// member of a team, so this stays small.
+const MaxSteps = 60
+
+// Effect is one command with an outside or irreversible effect.
+type Effect struct {
+	ID     string // native tool call id; replays of the same call update it
+	At     time.Time
+	Kind   string // "external" or "destructive"
+	What   string // what it does, e.g. 强制推送
+	Text   string // the command, secrets masked and clipped
+	Failed bool   // the call returned an error
+}
+
+// maxEffects bounds the effects each agent keeps.
+const maxEffects = 50
+
+// AddEffect records an effect once per call id.
+func (a *Agent) AddEffect(e Effect) {
+	for i := range a.Effects {
+		if e.ID != "" && a.Effects[i].ID == e.ID {
+			a.Effects[i] = e
+			return
+		}
+	}
+	a.Effects = append(a.Effects, e)
+	if len(a.Effects) > maxEffects {
+		a.Effects = a.Effects[len(a.Effects)-maxEffects:]
+	}
+}
+
+// FailEffect marks the effect of call id as failed.
+func (a *Agent) FailEffect(id string) {
+	for i := range a.Effects {
+		if id != "" && a.Effects[i].ID == id {
+			a.Effects[i].Failed = true
+		}
+	}
+}
+
+// ToolResult is how one tool call ended.
+type ToolResult struct {
+	Text string // the call's activity, as Act describes it
+	// Action tells apart calls that Text describes alike (「看 git diff」 for
+	// every git diff): an opaque key of what the call was given, its
+	// arguments and directory (ActionKey). 原地打转 counts the failures of one
+	// action, not of one wording. Empty: the call is known by Text alone.
+	Action string
+	At     time.Time
+	Failed bool
+	// Wait marks a call that waits or polls (sleep N; grep -q …): its
+	// failure means "not yet", not a broken attempt.
+	Wait bool
+	// Error is what a failed call said, in one line (FT129-01).
+	Error string
+	// Dispatch marks a call that hands out work (a subagent, a Workflow, a background
+	// task started or sent a message): it ends a 巡视 (FT173-01).
+	Dispatch bool
+}
+
+// ActionKey is the Action of a call made of parts (its arguments, its
+// directory): equal parts give equal keys. It is a digest, so a command line
+// with a secret in it is never kept.
+func ActionKey(parts ...string) string {
+	h := fnv.New64a()
+	for _, p := range parts {
+		h.Write([]byte(p))
+		h.Write([]byte{0})
+	}
+	return strconv.FormatUint(h.Sum64(), 36)
+}
+
+// Result records how a call ended and marks the latest step with its text
+// ended, failed or not.
+func (a *Agent) Result(r ToolResult) {
+	r.Text = ClipMasked(OneLine(r.Text), 160)
+	r.Error = ClipMasked(OneLine(r.Error), 200)
+	if r.Text == "" {
+		return
+	}
+	text, failed := r.Text, r.Failed
+	a.Results = append(a.Results, r)
+	if len(a.Results) > MaxResults {
+		a.Results = a.Results[len(a.Results)-MaxResults:]
+	}
+	for i := len(a.Steps) - 1; i >= 0; i-- {
+		if a.Steps[i].Text == text {
+			a.Steps[i].Failed, a.Steps[i].Ended = failed, true
+			return
+		}
+	}
+}
+
+// MaxResults bounds the results each agent keeps: enough for a 30-minute
+// loop between other calls.
+const MaxResults = 64
+
+// Clone copies an agent so later native records cannot change the copy.
+func (a Agent) Clone() Agent {
+	if a.Background != nil {
+		background := make(map[string]BackgroundTask, len(a.Background))
+		for id, task := range a.Background {
+			background[id] = task
+		}
+		a.Background = background
+	}
+	a.Entries = slices.Clone(a.Entries)
+	a.UserTurns = slices.Clone(a.UserTurns)
+	for i := range a.Entries {
+		a.Entries[i].Images = slices.Clone(a.Entries[i].Images)
+	}
+	for i := range a.UserTurns {
+		a.UserTurns[i].Images = slices.Clone(a.UserTurns[i].Images)
+	}
+	a.Steps = slices.Clone(a.Steps)
+	a.Effects = slices.Clone(a.Effects)
+	a.Results = slices.Clone(a.Results)
+	a.Changes = slices.Clone(a.Changes)
+	a.Open = slices.Clone(a.Open)
+	a.SCMBuilds = slices.Clone(a.SCMBuilds)
+	a.Lanes = slices.Clone(a.Lanes)
+	a.WebSearch.Recent = slices.Clone(a.WebSearch.Recent)
+	a.EphemeralEnvs = slices.Clone(a.EphemeralEnvs)
+	a.Plan = a.Plan.clone()
+	a.Commands = slices.Clone(a.Commands)
+	if a.LastCheck != nil {
+		c := *a.LastCheck
+		a.LastCheck = &c
+	}
+	a.Usage.Limits = slices.Clone(a.Usage.Limits)
+	if a.Usage.Cache != nil {
+		c := *a.Usage.Cache
+		a.Usage.Cache = &c
+	}
+	if a.Ask != nil {
+		ask := *a.Ask
+		ask.Options = slices.Clone(ask.Options)
+		ask.OptionNotes = slices.Clone(ask.OptionNotes)
+		if ask.Items != nil {
+			ask.Items = slices.Clone(ask.Items)
+			for i := range ask.Items {
+				ask.Items[i].Options = slices.Clone(ask.Items[i].Options)
+				ask.Items[i].OptionNotes = slices.Clone(ask.Items[i].OptionNotes)
+			}
+		}
+		a.Ask = &ask
+	}
+	if a.Permission != nil {
+		p := *a.Permission
+		a.Permission = &p
+	}
+	return a
+}
+
+type Task struct {
+	ID          string
+	DisplayID   string
+	Title       string
+	Description string
+	Owner       string
+	Status      Status
+	StatusAt    time.Time
+	BlockedBy   []string
+	StateReason string
+	ContentNote string
+	Entries     []Entry
+}
+
+func SetAgentStatus(a *Agent, status Status, at time.Time) {
+	if status == Active && !at.IsZero() && (a.Started.IsZero() || at.Before(a.Started)) {
+		a.Started = at
+	}
+	if !at.Before(a.StatusAt) {
+		a.Status = status
+		a.StatusAt = at
+		a.Interrupted, a.Upstream, a.Quota = false, false, false
+		a.QuotaResetsAt, a.FailKind, a.FailNote = time.Time{}, "", ""
+		if status != Active {
+			a.SettleTools(at) // the turn ended: nothing it started still runs
+		}
+	}
+}
+
+func SetTaskStatus(t *Task, status Status, at time.Time) {
+	if !at.Before(t.StatusAt) {
+		t.Status = status
+		t.StatusAt = at
+	}
+}
+
+// OwnsRunner identifies members that execute outside the lead's CLI process.
+func (a Agent) OwnsRunner() bool {
+	return strings.HasPrefix(a.Kind, ExternalKind) || strings.HasPrefix(a.Kind, "task:")
+}
+
+// ExternalKind prefixes the Kind of a member a `<cli>-task` runner keeps
+// ("external:<cli>").
+const ExternalKind = "external:"
+
+// MemberRetention describes a projected roster, not a count of persistent
+// tasks on disk. Total/Retained count latest task families and native members,
+// excluding the lead; OmittedHistory counts omitted older task executions.
+// Nil on Snapshot means no member was pruned in that load.
+type MemberRetention struct {
+	Total          int `json:"total"`
+	Retained       int `json:"retained"`
+	OmittedHistory int `json:"omittedHistory"`
+}
+
+type Snapshot struct {
+	Agents   []Agent
+	Tasks    []Task
+	Warnings []string
+	Source   string
+	Observed bool
+	// MemberRetention is the coverage of this load after history pruning.
+	MemberRetention *MemberRetention
+	// ProcessExited distinguishes wrapper-exit evidence from a native turn
+	// error, so observers can attribute a PTY restart before forgetting it.
+	ProcessExited bool `json:"-"`
+	// ExitCode, EndReason and EndMemory are the exited launch's record
+	// (UD-02, FT47-04); Launched and Ended its process times (Ended zero
+	// while it runs).
+	ExitCode  *int       `json:"-"`
+	EndReason string     `json:"-"`
+	EndMemory *EndMemory `json:"-"`
+	Launched  time.Time  `json:"-"`
+	Ended     time.Time  `json:"-"`
+	// Cleared is when /clear started the run's current native session (Claude
+	// SessionStart source=clear, FT118-04); zero for a session begun otherwise.
+	Cleared time.Time
+	// Title is the native session title (Claude custom/ai title, Codex thread
+	// name); empty when the native records have none.
+	Title string
+	// TitleManual is true when Title is the user's own /rename in the CLI, which
+	// is shown as typed instead of in the automatic form.
+	TitleManual bool
+	// Created is the native session's first recorded instant, for the title's
+	// creation date. It stays the original creation day across resume; zero
+	// means the records do not carry a trustworthy creation time.
+	Created time.Time
+	Updated time.Time
+	// Rules are the instruction files the session read, last read per path
+	// (Claude); CodexRules is Codex's AGENTS.md block (FT77-01).
+	Rules      []RuleFile  `json:"-"`
+	CodexRules *CodexRules `json:"-"`
+	// AutoInputs are the prompts Argo typed into the run itself, oldest
+	// first (FT50-01); the lead's matching UserTurns carry Auto.
+	AutoInputs []AutoInput `json:"-"`
+	// Revision changes whenever the native inputs behind the snapshot do, so
+	// an unchanged snapshot is recognised without serializing it.
+	Revision string `json:"-"`
+	// HookFailure is the latest failure of this launch's Argo hook that no
+	// later hook event answered: state, permission asks and completion
+	// notices may be wrong while it is set (FT68-01).
+	HookFailure *HookFailure `json:"-"`
+	// UserHookFailures counts failures of the user's own hooks since launch.
+	UserHookFailures int `json:"-"`
+	// Workflows are the session's Workflow runs, oldest first (FT99-01).
+	Workflows []Workflow `json:"-"`
+}
+
+// Clean removes terminal controls from native history before it reaches a TUI.
+// CLI terminal output itself is rendered by tmux and never passed through this.
+func Clean(s string) string {
+	if utf8.ValidString(s) && strings.IndexFunc(s, unclean) < 0 {
+		return s // most history is already clean, and rebuilding it is costly
+	}
+	return strip(s)
+}
+
+// CleanWithSpans also tracks unchanged source spans in the cleaned text.
+// Spans address the UTF-8-normalized input, are ordered and non-overlapping;
+// a span touched by a deletion becomes {-1, -1}.
+func CleanWithSpans(s string, spans [][2]int) (string, [][2]int) {
+	if len(spans) == 0 {
+		return Clean(s), spans
+	}
+	mapped := slices.Clone(spans)
+	if utf8.ValidString(s) && strings.IndexFunc(s, unclean) < 0 {
+		return s, mapped
+	}
+	index, removed := 0, 0
+	shift := func() {
+		mapped[index][0] -= removed
+		mapped[index][1] -= removed
+		index++
+	}
+	text := stripObserved(s, func(at int, runes []rune) {
+		n := 0
+		for _, r := range runes {
+			n += utf8.RuneLen(r)
+		}
+		start, end := at+removed, at+removed+n
+		for index < len(spans) && spans[index][1] <= start {
+			shift()
+		}
+		for index < len(spans) && spans[index][0] < end {
+			mapped[index] = [2]int{-1, -1}
+			index++
+		}
+		removed += n
+	})
+	for index < len(spans) {
+		shift()
+	}
+	return text, mapped
+}
+
+// strip rebuilds s without terminal controls, whole escape sequences included.
+func strip(s string) string {
+	return stripObserved(s, nil)
+}
+
+func stripObserved(s string, removed func(int, []rune)) string {
+	var out strings.Builder
+	r := []rune(strings.ToValidUTF8(s, "�"))
+	for i := 0; i < len(r); i++ {
+		c := r[i]
+		if c == 0x1b {
+			start := i
+			if i+1 < len(r) && r[i+1] == '[' {
+				i += 2
+				for i < len(r) && !(r[i] >= 0x40 && r[i] <= 0x7e) {
+					i++
+				}
+			} else if i+1 < len(r) && (r[i+1] == ']' || r[i+1] == 'P' || r[i+1] == '_' || r[i+1] == '^') {
+				i += 2
+				for i < len(r) {
+					if r[i] == 7 {
+						break
+					}
+					if r[i] == 0x1b && i+1 < len(r) && r[i+1] == '\\' {
+						i++
+						break
+					}
+					i++
+				}
+			} else if i+1 < len(r) {
+				i++
+			}
+			if removed != nil {
+				removed(out.Len(), r[start:min(i+1, len(r))])
+			}
+			continue
+		}
+		if c == '\n' || c == '\t' {
+			out.WriteRune(c)
+			continue
+		}
+		if unicode.IsControl(c) || unicode.Is(unicode.Cf, c) {
+			if removed != nil {
+				removed(out.Len(), r[i:i+1])
+			}
+			continue
+		}
+		out.WriteRune(c)
+	}
+	return out.String()
+}
+
+func OneLine(s string) string { return strings.Join(strings.Fields(Clean(s)), " ") }
+
+// OneLineBounded is OneLine(s) clipped to max runes, but it stops scanning the
+// cleaned text once the joined prefix reaches the clip budget. A native
+// transcript's user records can be tens of KiB of pasted context while the
+// index only keeps the first firstPromptLimit runes; the unbounded
+// OneLine+Clip pair otherwise allocates the whole field slice on every such
+// record (the cold history scan spent a third of its allocations there).
+// Fields are collapsed exactly like strings.Fields/Join. Once the prefix holds
+// max runes, Clip only ever keeps its first max-1 runes anyway, so the rest is
+// never scanned; the result is byte-identical to Clip(OneLine(s), max).
+// max < 1 returns "".
+func OneLineBounded(s string, max int) string {
+	if max < 1 {
+		return ""
+	}
+	clean := Clean(s)
+	clipped := func(b strings.Builder) string {
+		return string([]rune(b.String())[:max-1]) + "…"
+	}
+	var b strings.Builder
+	runes := 0
+	start := -1
+	flush := func(field string) {
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+			runes++
+		}
+		b.WriteString(field)
+		runes += utf8.RuneCountInString(field)
+	}
+	for i := 0; i < len(clean); {
+		r, size := utf8.DecodeRuneInString(clean[i:])
+		if unicode.IsSpace(r) {
+			if start >= 0 {
+				flush(clean[start:i])
+				start = -1
+				if runes >= max {
+					// The full OneLine exceeds max when a field pushed past it,
+					// or more non-space text follows an exactly-max prefix.
+					more := runes > max || strings.IndexFunc(clean[i:], func(c rune) bool { return !unicode.IsSpace(c) }) >= 0
+					if more {
+						return clipped(b)
+					}
+				}
+			}
+		} else if start < 0 {
+			start = i
+		}
+		i += size
+	}
+	if start >= 0 {
+		flush(clean[start:])
+		if runes > max {
+			return clipped(b)
+		}
+	}
+	return b.String()
+}
+
+// unclean reports a rune Clean drops: a terminal control other than a line
+// break or tab, or an invisible format character.
+func unclean(c rune) bool {
+	if c < utf8.RuneSelf {
+		return c < 0x20 && c != '\n' && c != '\t' || c == 0x7f
+	}
+	return unicode.IsControl(c) || unicode.Is(unicode.Cf, c)
+}
+
+func Clip(s string, max int) string {
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	if max < 1 {
+		return ""
+	}
+	end := 0
+	for range max - 1 {
+		_, size := utf8.DecodeRuneInString(s[end:])
+		end += size
+	}
+	// Normalize invalid bytes like []rune, but only materialize the kept prefix.
+	return string([]rune(s[:end])) + "…"
+}
+
+// ClipMasked is Clip for record text that leaves Argo later: a cut that has
+// to happen masks credentials first, since a token cut short is too short
+// for redact.Text to recognise afterwards (BG450-01). Text that fits is kept
+// as recorded; the outgoing paths mask it whole.
+func ClipMasked(s string, max int) string {
+	text, _ := ClipMaskedWithSpans(s, max, nil)
+	return text
+}
+
+// ClipMaskedWithSpans preserves only source spans untouched by masking.
+// The caller still confirms complete spans against the clipped output.
+func ClipMaskedWithSpans(s string, max int, spans [][2]int) (string, [][2]int) {
+	if utf8.RuneCountInString(s) <= max {
+		return s, spans
+	}
+	s, spans = redact.TextWithSpans(s, spans)
+	return Clip(s, max), spans
+}
+
+// TurnNotes are the assistant texts an agent wrote since its latest real
+// user prompt, oldest first: what it says during the turn now running (a
+// Codex commentary, a Claude text block between tool calls). FT97-01's 「说」
+// line and the hand-off's 「做到哪了」 (FT98-01) both read it.
+func TurnNotes(a Agent) []Entry {
+	var start time.Time
+	if n := len(a.UserTurns); n > 0 {
+		start = a.UserTurns[n-1].Time
+	}
+	var out []Entry
+	for _, e := range a.Entries {
+		if e.Role == "assistant" && !e.Time.Before(start) && strings.TrimSpace(e.Text) != "" {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// AddUserTurn records one genuine user prompt. A native message id is
+// required so repeated text keeps separate rail entries and snapshots stay
+// idempotent; records without one are not indexed.
+func AddUserTurn(turns []Entry, e Entry) []Entry {
+	e.Role = "user"
+	e = clipEntry(e)
+	if e.NativeID == "" || (strings.TrimSpace(e.Text) == "" && len(e.Images) == 0) {
+		return turns
+	}
+	for i := range turns {
+		if turns[i].NativeID == e.NativeID {
+			// A message with several text blocks is one user turn. Keep the
+			// first non-empty text and merge any images seen later.
+			if turns[i].Text == "" && e.Text != "" {
+				turns[i].Text = e.Text
+				turns[i].Truncated = e.Truncated
+			}
+			for _, img := range e.Images {
+				if !slices.Contains(turns[i].Images, img) { // replay must be idempotent
+					turns[i].Images = append(turns[i].Images, img)
+				}
+			}
+			return turns
+		}
+	}
+	turns = append(turns, e)
+	if len(turns) > 100 {
+		turns = turns[len(turns)-100:]
+	}
+	return turns
+}
+
+func AddEntry(entries []Entry, e Entry) []Entry {
+	e.Role = OneLine(e.Role)
+	e = clipEntry(e)
+	if strings.TrimSpace(e.Text) == "" && len(e.Images) == 0 {
+		return entries
+	}
+	entries = append(entries, e)
+	if len(entries) > 100 {
+		entries = entries[len(entries)-100:]
+	}
+	return entries
+}
+
+func clipEntry(e Entry) Entry {
+	text := Clean(e.Text)
+	if utf8.RuneCountInString(text) > maxEntryText {
+		// Mask before cutting, as ClipMasked does. A masked token can make
+		// the text fit without a cut, so count the resulting text explicitly.
+		text = redact.Text(text)
+		e.Truncated = e.Truncated || utf8.RuneCountInString(text) > maxEntryText
+		text = Clip(text, maxEntryText)
+	}
+	e.Text = text
+	return e
+}

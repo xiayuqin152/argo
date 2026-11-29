@@ -1,0 +1,332 @@
+package sessions
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// ScanStatus is independent of the index lock: even a cold, multi-GB scan
+// leaves the history page responsive. The durable offsets remain in Index.
+type ScanStatus struct {
+	Scanning     bool              `json:"scanning"`
+	Scanned      int               `json:"scanned"`
+	Total        int               `json:"total"`
+	Generation   uint64            `json:"generation"`
+	Updated      time.Time         `json:"updated,omitzero"`
+	Error        string            `json:"error,omitempty"`
+	SourceErrors []SourceReadError `json:"sourceErrors,omitempty"`
+}
+
+// Refresh coalesces background scans. Reopening a page within 30 seconds
+// reuses the published index; an explicit refresh checks for appended files.
+func (ix *Index) Refresh(ctx context.Context, force bool) {
+	ix.vaultMu.Lock()
+	if ix.vaultQueued {
+		ix.vaultRescan = ix.vaultRescan || force
+		ix.vaultMu.Unlock()
+		return
+	}
+	if !force && (ix.vaultStatus.Scanning || !ix.vaultStatus.Updated.IsZero() && time.Since(ix.vaultStatus.Updated) < 30*time.Second) {
+		ix.vaultMu.Unlock()
+		return
+	}
+	ix.vaultQueued = true
+	ix.vaultStatus.Scanning = true
+	ix.vaultMu.Unlock()
+	go func() {
+		for {
+			err := ix.Scan(ctx)
+			ix.vaultMu.Lock()
+			// Title invalidation may arrive after this pass read that session.
+			// Coalesce it into one further pass instead of caching a stale
+			// publish for 30 seconds. Ordinary reads never queue another pass.
+			again := ix.vaultRescan && err == nil && ctx.Err() == nil
+			ix.vaultRescan = false
+			if again {
+				ix.vaultMu.Unlock()
+				continue
+			}
+			ix.vaultQueued = false
+			ix.vaultStatus.Scanning = false
+			if err != nil {
+				ix.vaultStatus.Error = err.Error()
+			}
+			ix.vaultMu.Unlock()
+			return
+		}
+	}()
+}
+
+func (ix *Index) Snapshot() ([]Session, ScanStatus) {
+	ix.vaultMu.Lock()
+	defer ix.vaultMu.Unlock()
+	status := ix.vaultStatus
+	status.SourceErrors = append([]SourceReadError(nil), status.SourceErrors...)
+	return append([]Session{}, ix.vaultSnapshot...), status
+}
+
+// SnapshotGeneration is the stamp of the current published snapshot: it
+// changes on every publishVault, including an unchanged-content rescan and
+// the partial publishes of a cold scan. The history Vault keys its body-search
+// cache on it, so an index republish always reruns a cached body search.
+func (ix *Index) SnapshotGeneration() uint64 {
+	ix.vaultMu.Lock()
+	defer ix.vaultMu.Unlock()
+	return ix.vaultGen
+}
+
+func (ix *Index) beginVaultScan() {
+	ix.vaultMu.Lock()
+	defer ix.vaultMu.Unlock()
+	ix.vaultStatus.Scanning, ix.vaultStatus.Scanned, ix.vaultStatus.Total, ix.vaultStatus.Error = true, 0, 0, ""
+	ix.vaultStatus.SourceErrors = nil
+}
+func (ix *Index) endVaultScan(err error) {
+	ix.vaultMu.Lock()
+	defer ix.vaultMu.Unlock()
+	// Refresh owns a queued pass until its goroutine releases it, including
+	// the gap between an invalidated pass and its coalesced follow-up.
+	ix.vaultStatus.Scanning = ix.vaultQueued
+	if err != nil {
+		ix.vaultStatus.Error = err.Error()
+	} else {
+		ix.vaultStatus.Updated = time.Now().UTC()
+	}
+}
+func (ix *Index) vaultTotal(n int) {
+	ix.vaultMu.Lock()
+	ix.vaultStatus.Total += n
+	ix.vaultMu.Unlock()
+}
+func (ix *Index) vaultScanned(next map[string]*fileState) {
+	ix.vaultMu.Lock()
+	ix.vaultStatus.Scanned++
+	scanned := ix.vaultStatus.Scanned
+	partial := ix.vaultStatus.Updated.IsZero() && scanned >= 32 && scanned&(scanned-1) == 0
+	ix.vaultMu.Unlock()
+	if partial {
+		// Preserve cached rows while a cold process checks the remaining
+		// files; progress must not briefly replace thousands of rows by 32.
+		merged := make(map[string]*fileState, len(ix.states)+len(next))
+		for path, st := range ix.states {
+			merged[path] = st
+		}
+		for path, st := range next {
+			merged[path] = st
+		}
+		ix.publishVault(merged)
+	}
+}
+func (ix *Index) publishVault(states map[string]*fileState) {
+	byID := map[string]Session{}
+	for _, st := range states {
+		if !safeID(st.ID) || !st.Root {
+			continue
+		}
+		s := projectSession(st, nativeTitle(st))
+		byID[SessionSource(s)] = s
+	}
+	list := make([]Session, 0, len(byID))
+	for _, s := range byID {
+		list = append(list, s)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if !list[i].Updated.Equal(list[j].Updated) {
+			return list[i].Updated.After(list[j].Updated)
+		}
+		if a, b := list[i].Engine+"\x00"+list[i].ID, list[j].Engine+"\x00"+list[j].ID; a != b {
+			return a < b
+		}
+		return SessionSource(list[i]) < SessionSource(list[j])
+	})
+	ix.vaultMu.Lock()
+	ix.vaultSnapshot = list
+	ix.vaultGen++
+	ix.vaultStatus.Generation = ix.vaultGen
+	ix.vaultMu.Unlock()
+}
+
+var ErrUnownedRecord = errors.New("无法确认本地会话记录的归属，拒绝操作")
+
+// LocalRecord only grants the indexed transcript under a declared native home.
+// Symlinks within that home, special files and a replaced record are refused.
+// HOME itself may have a canonical alias (/home -> /real/home).
+func LocalRecord(s Session) (string, error) {
+	if !recordOf(s.Engine, s.Home, s.Transcript) || !safeID(s.ID) {
+		return "", ErrUnownedRecord
+	}
+	home, err := filepath.EvalSymlinks(s.Home)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(s.Home, s.Transcript)
+	if err != nil {
+		return "", err
+	}
+	p := home
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		p = filepath.Join(p, part)
+		st, err := os.Lstat(p)
+		if err != nil {
+			return "", err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return "", ErrUnownedRecord
+		}
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		return "", err
+	}
+	if !st.Mode().IsRegular() {
+		return "", ErrUnownedRecord
+	}
+	if stat, ok := st.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 {
+		return "", ErrUnownedRecord
+	}
+	return p, nil
+}
+
+// RecordFingerprint binds a cleanup plan to one exact file version.
+type RecordFingerprint struct {
+	Path    string
+	Size    int64
+	ModTime time.Time
+	Head    string
+}
+
+var ErrRecordChanged = errors.New("会话日志在清理计划生成后已变化，未移入回收站")
+
+var ErrDeleteSourceChanged = errors.New("会话来源已变化，请刷新后重新确认删除")
+
+// InspectRecord validates ownership and captures the current file fingerprint.
+// An unchanged indexed head is reused; a changed file hashes only its head.
+func InspectRecord(s Session) (RecordFingerprint, error) {
+	p, err := LocalRecord(s)
+	if err != nil {
+		return RecordFingerprint{}, err
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		return RecordFingerprint{}, err
+	}
+	fp := RecordFingerprint{Path: p, Size: st.Size(), ModTime: st.ModTime(), Head: s.recordHead}
+	if fp.Size != s.recordSize || !fp.ModTime.Equal(s.recordModTime) || fp.Head == "" {
+		fp.Head, err = headHash(p)
+		if err != nil {
+			return RecordFingerprint{}, err
+		}
+	}
+	return fp, nil
+}
+
+// Delete moves one uniquely identified local transcript into Argo's recycle
+// bin, never a directory, sidecar or caller-supplied path. The server also
+// checks for live writers. source must identify the native record the user
+// confirmed. The returned receipt restores it until ExpiresAt.
+//
+// guard runs after this call has waited for a running scan (honoring ctx) and
+// before the record is checked and moved; the scan gate stays held, so no
+// scan can change the state under it. A returned release runs after the move.
+// The server takes the cross-process task launch lock there: a cold scan can
+// take minutes, and that lock must not wait with it while other launches need
+// it (session_vault.go deleteSession).
+func (ix *Index) Delete(ctx context.Context, engine, id, source string, guard func() (release func(), err error)) (TrashEntry, error) {
+	return ix.delete(ctx, engine, id, source, nil, guard)
+}
+
+// DeletePlanned additionally requires the record to be the exact version that
+// the user reviewed in a cleanup plan.
+func (ix *Index) DeletePlanned(ctx context.Context, engine, id string, expected RecordFingerprint, guard func() (release func(), err error)) (TrashEntry, error) {
+	return ix.delete(ctx, engine, id, "", &expected, guard)
+}
+
+func (ix *Index) delete(ctx context.Context, engine, id, source string, expected *RecordFingerprint, guard func() (release func(), err error)) (TrashEntry, error) {
+	gate := ix.scanSlot()
+	select {
+	case <-gate:
+	case <-ctx.Done():
+		return TrashEntry{}, ctx.Err()
+	}
+	defer func() { gate <- struct{}{} }()
+	if guard != nil {
+		release, err := guard()
+		if err != nil {
+			return TrashEntry{}, err
+		}
+		if release != nil {
+			defer release()
+		}
+	}
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	var target *fileState
+	for _, st := range ix.states {
+		if st.ID == id && st.Engine == engine && st.Root {
+			if target != nil {
+				return TrashEntry{}, ErrUnownedRecord
+			}
+			target = st
+		}
+	}
+	if target == nil {
+		return TrashEntry{}, os.ErrNotExist
+	}
+	s := projectSession(target, nativeTitle(target))
+	// Compare with the record we will move, not the published snapshot: a
+	// canceled cold scan may have published records not yet in ix.states.
+	if expected == nil && source != SessionSource(s) {
+		return TrashEntry{}, ErrDeleteSourceChanged
+	}
+	p, err := LocalRecord(s)
+	if err != nil {
+		return TrashEntry{}, err
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		return TrashEntry{}, err
+	}
+	head, err := headHash(p)
+	if err != nil {
+		return TrashEntry{}, err
+	}
+	if expected != nil {
+		if p != expected.Path || st.Size() != expected.Size || !st.ModTime().Equal(expected.ModTime) || head != expected.Head {
+			return TrashEntry{}, ErrRecordChanged
+		}
+	} else if st.Size() != target.Size || !st.ModTime().Equal(target.ModTime) || target.Size > 0 && head != target.Head {
+		return TrashEntry{}, ErrUnownedRecord
+	}
+	if engine == "claude" && filepath.Base(p) != id+".jsonl" {
+		return TrashEntry{}, ErrUnownedRecord
+	}
+	if engine == "codex" && codexMetaID(p) != id {
+		return TrashEntry{}, ErrUnownedRecord
+	}
+	entry, err := ix.moveToTrash(ctx, s, p)
+	if err != nil {
+		return TrashEntry{}, err
+	}
+	delete(ix.states, target.Path)
+	ix.unsaved = true
+	ix.publishVault(ix.states)
+	if err := saveCache(ix.cachePath, ix.states); err != nil {
+		// Use the same pinned, no-replace recovery chain even if the delete
+		// request was canceled while saving the derived index.
+		_, moveErr := ix.restoreTrash(context.Background(), entry.Token)
+		if moveErr == nil {
+			ix.states[target.Path] = target
+			ix.publishVault(ix.states)
+		}
+		return TrashEntry{}, errors.Join(fmt.Errorf("保存索引失败：%w", err), moveErr)
+	}
+	ix.unsaved = false
+	return entry, nil
+}

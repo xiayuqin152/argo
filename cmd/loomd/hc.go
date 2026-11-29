@@ -1,0 +1,269 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"loom/internal/agent/providers"
+	"loom/internal/herdrcore"
+)
+
+const hcHelp = `Usage:
+  argo hc status [--json]
+      show resolved herdr-core binary and live server status (read-only)
+  argo hc update [--version VERSION | --from PATH] [--force] [--json]
+      install a verified herdr-core release and hot-restart active terminals
+  argo hc restart [--json]
+      zero-drop hot-restart of the running herdr-core server
+`
+
+func init() {
+	featureHelp = append(featureHelp, func() string {
+		return "  argo hc status|update|restart [--json] manage the herdr-core terminal runtime\n"
+	})
+}
+
+type hcStatusView struct {
+	Running       bool                   `json:"running"`
+	Busy          bool                   `json:"busy,omitempty"`
+	Socket        string                 `json:"socket"`
+	Owned         bool                   `json:"owned"`
+	ServerVersion string                 `json:"serverVersion,omitempty"`
+	PID           uint32                 `json:"pid,omitempty"`
+	UptimeMs      uint64                 `json:"uptimeMs,omitempty"`
+	Live          uint                   `json:"live,omitempty"`
+	Finished      uint                   `json:"finished,omitempty"`
+	Holders       []herdrcore.HolderInfo `json:"holders,omitempty"`
+	BinaryPath    string                 `json:"binaryPath,omitempty"`
+	BinaryVersion string                 `json:"binaryVersion,omitempty"`
+	BundledSeed   bool                   `json:"bundledSeed,omitempty"`
+	PinnedVersion string                 `json:"pinnedVersion"`
+	Error         string                 `json:"error,omitempty"`
+}
+
+type hcRestartView struct {
+	Restarted     bool   `json:"restarted"`
+	Socket        string `json:"socket"`
+	BinaryPath    string `json:"binaryPath"`
+	BinaryVersion string `json:"binaryVersion"`
+	PID           uint32 `json:"pid,omitempty"`
+	ServerVersion string `json:"serverVersion,omitempty"`
+	Live          uint   `json:"live,omitempty"`
+}
+
+func hcCommand(args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return usageError(errors.New("usage: argo hc <status|update|restart> [--help]"))
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		fmt.Fprint(stdout, hcHelp)
+		return flag.ErrHelp
+	case "status":
+		return hcStatusCommand(args[1:], stdout)
+	case "update":
+		return hcUpdateCommand(args[1:], stdout)
+	case "restart":
+		return hcRestartCommand(args[1:], stdout)
+	default:
+		return suggestSubcommandError("hc", args[0], []string{"restart", "status", "update"})
+	}
+}
+
+func hcStatusCommand(args []string, stdout io.Writer) error {
+	f := flag.NewFlagSet("argo hc status", flag.ContinueOnError)
+	f.SetOutput(stdout)
+	f.Usage = func() { fmt.Fprint(stdout, hcHelp) }
+	asJSON := f.Bool("json", false, "print status as JSON")
+	if err := parseCommand(f, args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 {
+		return usageError(errors.New("usage: argo hc status [--json]"))
+	}
+
+	ctx, cancel := interruptible()
+	defer cancel()
+
+	view := hcStatusView{PinnedVersion: herdrcore.PinnedVersion}
+	if sock, owned, serr := herdrcore.ResolveSocketReadOnly(); serr == nil {
+		view.Socket = sock
+		view.Owned = owned
+		ownedCopy := owned
+		if cl, cerr := herdrcore.NewClient(herdrcore.ClientOptions{
+			Socket:       sock,
+			Owned:        &ownedCopy,
+			AutoStart:    false,
+			DialTimeout:  1500 * time.Millisecond,
+			HelloTimeout: 2 * time.Second,
+		}); cerr == nil {
+			if st, err := cl.ServerStatus(ctx); err == nil && st != nil {
+				view.Running = true
+				view.ServerVersion = st.Version
+				view.PID = st.PID
+				view.UptimeMs = st.UptimeMs
+				view.Live = st.Live
+				view.Finished = st.Finished
+				view.Holders = st.Holders
+			} else if errors.Is(err, herdrcore.ErrBusy) {
+				view.Busy = true
+				view.Error = err.Error()
+			} else if err != nil && !errors.Is(err, herdrcore.ErrNoSocket) {
+				view.Error = err.Error()
+			}
+		}
+	} else {
+		view.Error = serr.Error()
+	}
+
+	if binInfo, bundled, berr := herdrcore.ResolveInfoReadOnly(); berr == nil {
+		view.BinaryPath = binInfo.Path
+		view.BinaryVersion = binInfo.Version
+		view.BundledSeed = bundled
+	} else if view.Error == "" {
+		view.Error = berr.Error()
+	}
+
+	if *asJSON {
+		return json.NewEncoder(stdout).Encode(view)
+	}
+
+	switch {
+	case view.Running:
+		fmt.Fprintf(stdout, "herdr-core:  运行中（pid %d，v%s，活跃终端 %d 个，已结束 %d 个）\n",
+			view.PID, view.ServerVersion, view.Live, view.Finished)
+	case view.Busy:
+		fmt.Fprintf(stdout, "herdr-core:  响应繁忙（%s）\n", view.Error)
+	default:
+		fmt.Fprintln(stdout, "herdr-core:  未运行")
+	}
+	fmt.Fprintf(stdout, "socket:      %s\n", view.Socket)
+	switch {
+	case view.BinaryPath != "":
+		fmt.Fprintf(stdout, "可用二进制:  %s（v%s）\n", view.BinaryPath, view.BinaryVersion)
+	case view.BundledSeed:
+		fmt.Fprintf(stdout, "可用二进制:  内置种子包（v%s，首次启动时自动解压）\n", view.BinaryVersion)
+	default:
+		fmt.Fprintln(stdout, "可用二进制:  未安装")
+	}
+	return nil
+}
+
+func requireFullTaskAutonomyForHC(action string) error {
+	level, from, err := providers.TaskCapOf(os.Getpid(), os.Getenv("LOOM_TASK_ID"))
+	if err != nil {
+		return fmt.Errorf("无法校验任务权限（%s）：%w", action, err)
+	}
+	if level != "" && level != providers.AutonomyFull {
+		return fmt.Errorf("后台任务 %s（自主级别 %s）无权执行 %s", from, level, action)
+	}
+	return nil
+}
+
+func hcUpdateCommand(args []string, stdout io.Writer) error {
+	f := flag.NewFlagSet("argo hc update", flag.ContinueOnError)
+	f.SetOutput(stdout)
+	f.Usage = func() { fmt.Fprint(stdout, hcHelp) }
+	version := f.String("version", "", "target herdr-core release version (default: latest)")
+	from := f.String("from", "", "install from a local binary, .tar.gz archive, or .app bundle")
+	force := f.Bool("force", false, "allow downgrade or protocol generation override")
+	asJSON := f.Bool("json", false, "print update result as JSON")
+	if err := parseCommand(f, args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 {
+		return usageError(errors.New("usage: argo hc update [--version VERSION | --from PATH] [--force] [--json]"))
+	}
+	if strings.TrimSpace(*version) != "" && strings.TrimSpace(*from) != "" {
+		return usageError(errors.New("cannot specify both --version and --from"))
+	}
+	if err := requireFullTaskAutonomyForHC("argo hc update"); err != nil {
+		return err
+	}
+
+	ctx, cancel := interruptible()
+	defer cancel()
+
+	res, err := herdrcore.Update(ctx, herdrcore.UpdateOptions{
+		Version:  strings.TrimSpace(*version),
+		FromFile: strings.TrimSpace(*from),
+		Force:    *force,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return json.NewEncoder(stdout).Encode(res)
+	}
+	if res.Restarted {
+		fmt.Fprintf(stdout, "已安装 herdr-core v%s 至 %s，并完成无损热重启\n", res.Version, res.Path)
+	} else {
+		fmt.Fprintf(stdout, "已安装 herdr-core v%s 至 %s\n", res.Version, res.Path)
+	}
+	return nil
+}
+
+func hcRestartCommand(args []string, stdout io.Writer) error {
+	f := flag.NewFlagSet("argo hc restart", flag.ContinueOnError)
+	f.SetOutput(stdout)
+	f.Usage = func() { fmt.Fprint(stdout, hcHelp) }
+	asJSON := f.Bool("json", false, "print restart result as JSON")
+	if err := parseCommand(f, args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 {
+		return usageError(errors.New("usage: argo hc restart [--json]"))
+	}
+	if err := requireFullTaskAutonomyForHC("argo hc restart"); err != nil {
+		return err
+	}
+
+	ctx, cancel := interruptible()
+	defer cancel()
+
+	binInfo, err := herdrcore.ResolveInfo()
+	if err != nil {
+		return err
+	}
+	cl, err := herdrcore.NewClient(herdrcore.ClientOptions{
+		AutoStart: false,
+		Bin:       binInfo.Path,
+	})
+	if err != nil {
+		return err
+	}
+	restarted, err := cl.HotRestart(ctx, binInfo.Path)
+	if err != nil {
+		return err
+	}
+
+	view := hcRestartView{
+		Restarted:     restarted,
+		Socket:        cl.Socket,
+		BinaryPath:    binInfo.Path,
+		BinaryVersion: binInfo.Version,
+	}
+	if restarted {
+		if st, serr := cl.ServerStatus(ctx); serr == nil && st != nil {
+			view.PID = st.PID
+			view.ServerVersion = st.Version
+			view.Live = st.Live
+		}
+	}
+
+	if *asJSON {
+		return json.NewEncoder(stdout).Encode(view)
+	}
+	if !restarted {
+		fmt.Fprintln(stdout, "herdr-core 未在运行，无需重启")
+		return nil
+	}
+	fmt.Fprintf(stdout, "已热重启 herdr-core（pid %d，v%s，保留活跃终端 %d 个）\n", view.PID, view.ServerVersion, view.Live)
+	return nil
+}

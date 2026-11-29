@@ -1,0 +1,204 @@
+import AppKit
+import LoomKit
+import SwiftUI
+
+/// What the page asks the shell to do for a host: connect it, reconnect it, pair
+/// it (again), add a new one, edit or remove one. The page shows every host in
+/// one window and has the buttons; only the shell has the keychain, the pairing
+/// and the connections. Pairing, editing and removing open as sheets of the Argo
+/// window, so nothing leaves the window the user is in.
+@MainActor
+final class HostActions {
+    static let shared = HostActions()
+
+    private var sheet: NSWindow?
+
+    private init() {}
+
+    /// `host` is the saved host the message named, nil for "add" (and for a host
+    /// the window does not show, which no action may act on).
+    func perform(_ op: String, host id: UUID?, window: NSWindow?) {
+        let session = id.flatMap { HostSessionCenter.shared.existingSession($0) }
+        switch op {
+        case "connect":
+            // A host left alone at launch because connecting would ask the user
+            // (keychain): this click is the one interactive attempt.
+            if let session, case .stopped = session.core.state { session.manualReconnect() }
+            else { session?.startIfNeeded() }
+        case "reconnect", "upgrade":
+            // A new recovery cycle with a fresh U049 budget. For a host whose
+            // loomd is below the minimum protocol (D64) it pushes the bundled
+            // loomd first, whatever the automatic-upgrade switch says.
+            session?.manualReconnect()
+        case "add":
+            pair(existing: nil, window: window)
+        case "pair":
+            guard let id, let host = HostStore.shared.host(id), !host.isLocal else { return }
+            pair(existing: host, window: window)
+        case "edit":
+            guard let id, let host = HostStore.shared.host(id), !host.isLocal else { return }
+            edit(host, window: window)
+        case "remove":
+            guard let id, let host = HostStore.shared.host(id), !host.isLocal else { return }
+            confirmRemove(host, window: window)
+        default:
+            break
+        }
+    }
+
+    /// The page lists usable hosts. Keep the archive's unreadable entries and
+    /// explicit recovery actions available from the same manage-hosts command.
+    func showArchiveRecovery(window: NSWindow?) {
+        let store = HostStore.shared
+        guard store.isReadOnly || !store.unreadable.isEmpty || store.recoveryNotice != nil else { return }
+        present(on: window) { close in HostArchiveRecoveryView(close: close) }
+    }
+
+    // MARK: Pairing
+
+    private func pair(existing: LoomHost?, window: NSWindow?) {
+        guard writable(window) else { return }
+        present(on: window) { close in
+            PairingSheet(existing: existing) { saved in
+                // A host that was already saved (paired again) is not connecting
+                // on its own: start it with a fresh budget. A new host connects
+                // as soon as its session is created.
+                if let session = HostSessionCenter.shared.existingSession(saved.id), !session.isConnecting, !session.isOnline {
+                    session.manualReconnect()
+                }
+                close()
+            } cancel: {
+                close()
+            }
+        }
+    }
+
+    private func edit(_ host: LoomHost, window: NSWindow?) {
+        guard writable(window) else { return }
+        present(on: window) { close in
+            HostEditor(host: host) { _ in
+                close()
+            } repair: { [weak self, weak window] in
+                close()
+                self?.pair(existing: host, window: window)
+            } cancel: {
+                close()
+            }
+        }
+    }
+
+    private func writable(_ window: NSWindow?) -> Bool {
+        guard HostStore.shared.isReadOnly, let window else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "远程列表现在是只读的"
+        alert.informativeText = HostStore.shared.storageError ?? "保存远程的文件不可写，请检查后重启 Argo。"
+        alert.addButton(withTitle: "好")
+        alert.beginSheetModal(for: window)
+        return false
+    }
+
+    // MARK: Removing
+
+    private func confirmRemove(_ host: LoomHost, window: NSWindow?) {
+        guard let window, writable(window) else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "删除「\(host.displayName)」？"
+        alert.informativeText = "删除这台远程的连接配置、钥匙串里的设备凭据，以及这台 Mac 上保存的布局、浏览器 Cookie、登录态、浏览历史、网页缩放、浏览器设置、Mac 能力授权和 Mac 能力审计日志。远程上的 Argo、终端和文件不受影响。远程上可用 argo devices revoke 撤销这台 Mac。"
+        alert.addButton(withTitle: "删除")
+        alert.addButton(withTitle: "取消")
+        alert.buttons.first?.hasDestructiveAction = true
+        alert.beginSheetModal(for: window) { response in
+            guard response == .alertFirstButtonReturn else { return }
+            Task { @MainActor in
+                AppDelegate.shared?.removeHost(host.id)
+                HostStore.shared.delete(host.id) { [weak window] failures in
+                    guard let window, !failures.isEmpty else { return }
+                    let failure = NSAlert()
+                    failure.alertStyle = .warning
+                    failure.messageText = "「\(host.displayName)」已删除，但本地数据没有全部清理"
+                    failure.informativeText = failures.joined(separator: "\n")
+                    failure.addButton(withTitle: "好")
+                    failure.beginSheetModal(for: window)
+                }
+            }
+        }
+    }
+
+    // MARK: Sheets
+
+    /// One sheet at a time; `close` ends it. `close` reads the sheet from here
+    /// instead of capturing the window: capturing it would make a cycle through
+    /// the hosting view. It also clears the slot when the window is already
+    /// gone, so a later sheet is not refused forever.
+    private func present<Content: View>(on window: NSWindow?, _ content: (@escaping () -> Void) -> Content) {
+        guard let window, sheet == nil else { return }
+        let close: () -> Void = { [weak self, weak window] in
+            guard let self else { return }
+            let panel = self.sheet
+            self.sheet = nil
+            if let panel, let window { window.endSheet(panel) }
+        }
+        let hosting = NSHostingController(rootView: content(close))
+        let created = NSWindow(contentViewController: hosting)
+        created.styleMask = [.titled]
+        sheet = created
+        window.beginSheet(created)
+    }
+}
+
+/// The recovery controls from the former native connection page. The archive
+/// still owns backup, read-only and data-preservation rules.
+private struct HostArchiveRecoveryView: View {
+    let close: () -> Void
+    @ObservedObject private var store = HostStore.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("远程列表").font(.title2.weight(.semibold))
+            if let error = store.storageError {
+                Text(error)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                if store.canResetList {
+                    Button("备份并重置远程列表", role: .destructive, action: store.backupAndReset)
+                }
+            } else if let notice = store.recoveryNotice {
+                Text(notice)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !store.unreadable.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(Array(store.unreadable.enumerated()), id: \.offset) { index, entry in
+                            HStack(alignment: .top, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.name).font(.callout.weight(.medium))
+                                    Text(entry.reason).font(.caption).foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer()
+                                if !entry.newer {
+                                    Button("删除这条记录", role: .destructive) { store.removeUnreadable(at: index) }
+                                        .disabled(store.isReadOnly)
+                                }
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                }
+                .frame(maxHeight: 300)
+            }
+            HStack {
+                Spacer()
+                Button("完成", action: close).keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 520)
+    }
+}

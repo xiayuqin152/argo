@@ -1,0 +1,36 @@
+{
+ "_doc": "Normal-buffer logical lines of the real TUIs after running `go test ./x` then `make lint` (task_verify-evidence/tui_probe.py + tui_render.mjs with @xterm/headless; Claude Code 2.1.289 tui=default, codex-cli 0.163 --no-alt-screen).",
+ "claude": [
+  " ▐▛███▛█   Claude Code v2.1.289",
+  "▝▜██████▀  Opus 5.5 · API Usage Billing",
+  " ▝▝   ▝▝   ~/work",
+  "❯ run the probe commands                                                                                                ",
+  "● Bash(go test ./x)",
+  "  ⎿  ok         x       0.01s",
+  "  ⎿  (file diff unavailable for this command)",
+  "● Bash(make lint)",
+  "  ⎿  Error: Exit code 2",
+  "     lint: 2 issues",
+  "● PROBE-DONE",
+  "✻ Worked for 1s · done 3:00 AM",
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+  "❯  ",
+  "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+  "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents                                      ◐ medium · /effort"
+ ],
+ "codex": [
+  "  >_ OpenAI Codex (v0.163.0-alpha.5)",
+  "     ~/work",
+  "  permissions: YOLO mode",
+  "  Tip: Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.",
+  "› run the probe commands",
+  "• Ran go test ./x",
+  "  └ go: go.mod file not found in current directory or any parent directory; see 'go help modules'",
+  "• Ran make lint",
+  "  └ make: *** No rule to make target 'lint'.  Stop.",
+  "• PROBE-DONE",
+  "  Worked for <1s • 03:00",
+  "› Ask Codex to do anything",
+  "  gpt-5.1 default · ~/work · ← for agents                                                      ⚠ 1 warning · f2 to view"
+ ]
+}

@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "checkpoints": [
+    {
+      "id": "20261105T142855.242959227Z-1cf85266",
+      "created": "2026-11-05T14:28:55.242959227Z",
+      "trigger": "manual",
+      "note": "改之前",
+      "repos": [
+        {
+          "root": "/tmp/TestA2Gen4237537812/001/api",
+          "path": "/tmp/TestA2Gen4237537812/001/api",
+          "name": "api",
+          "head": "db26ec3813c81522cdfed186bd901d66ed661045",
+          "tree": "9233df106efb14a47b416538905b71cc116e58b1",
+          "commit": "ed939585479b1e0ea7233fd4588143265865875c",
+          "files": 0
+        },
+        {
+          "root": "/tmp/TestA2Gen4237537812/001/web",
+          "path": "/tmp/TestA2Gen4237537812/001/web",
+          "name": "web",
+          "head": "57f7ec7089c751ae000718f2a1629f20cf4f436d",
+          "tree": "50d5f89c4d04719695a530f584f2b4530119fb07",
+          "commit": "1883eb647da457601d1ceed638fb9907e925443e",
+          "files": 0
+        }
+      ],
+      "files": 0
+    }
+  ]
+}

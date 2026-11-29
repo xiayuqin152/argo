@@ -1,0 +1,354 @@
+package mac
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"net/http"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"loom/internal/channel"
+	"loom/internal/control"
+)
+
+// host is one connection of the Mac app.
+type host struct {
+	conn     *websocket.Conn
+	wmu      sync.Mutex
+	pending  map[int64]*pendingCall // guarded by Hub.mu
+	done     chan struct{}
+	replaced bool // guarded by Hub.mu
+}
+
+// hostRequest is loomd → host.
+type hostRequest struct {
+	ID     int64          `json:"id"`
+	Op     string         `json:"op"`
+	Args   map[string]any `json:"args"`
+	Caller Caller         `json:"caller"`
+}
+
+// hostMessage is host → loomd: a reply (id set, no type) or an event.
+type hostMessage struct {
+	Type string `json:"type,omitempty"`
+	hostReply
+}
+
+type pendingCall struct {
+	replies  chan hostReply
+	overflow chan struct{}
+	once     sync.Once
+}
+
+type hostReply struct {
+	output     bool
+	Stream     string          `json:"stream,omitempty"`
+	Data       []byte          `json:"data,omitempty"`
+	Seq        int64           `json:"seq,omitempty"`
+	ID         int64           `json:"id,omitempty"`
+	Result     json.RawMessage `json:"result,omitempty"`
+	Error      string          `json:"error,omitempty"`
+	Code       string          `json:"code,omitempty"` // "usage" | "off" | "denied" | "takeover" | ""
+	Effect     string          `json:"effect,omitempty"`
+	Escalation string          `json:"escalation,omitempty"`
+}
+
+// levelPattern bounds effect and escalation, which pages and agents show.
+var levelPattern = regexp.MustCompile(`^[A-Za-z0-9:._-]{0,32}$`)
+
+func (hs *host) send(ctx context.Context, v any) error {
+	hs.wmu.Lock()
+	defer hs.wmu.Unlock()
+	return hs.write(ctx, v)
+}
+
+// write is called with wmu held, including the initial channel snapshot.
+func (hs *host) write(ctx context.Context, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	// A request's cancellation is a protocol cancel frame, not a transport
+	// failure. coder/websocket closes the whole connection when its Write
+	// context is cancelled, affecting every other in-flight Mac operation.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	return hs.conn.Write(ctx, websocket.MessageText, b)
+}
+
+// validBearer requires the token in the Authorization header: the guard
+// also lets a page's cookie through, and a page must not become the host.
+func (h *Hub) validBearer(r *http.Request) bool {
+	v, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || h.opts.Token == nil {
+		return false
+	}
+	token := h.opts.Token()
+	v = strings.TrimSpace(v)
+	return token != "" && subtle.ConstantTimeCompare([]byte(v), []byte(token)) == 1
+}
+
+func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
+	if !h.validBearer(r) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]string{"error": "Mac 宿主连接需要 Authorization: Bearer <口令>"})
+		return
+	}
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{})
+	if err != nil {
+		return
+	}
+	conn.SetReadLimit(maxHostMessage)
+	hs := &host{conn: conn, pending: map[int64]*pendingCall{}, done: make(chan struct{})}
+
+	// Reserve the first frame before publishing the host. Open/close requests
+	// may now target it, but their writes follow this authoritative snapshot.
+	hs.wmu.Lock()
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		hs.wmu.Unlock()
+		conn.Close(websocket.StatusGoingAway, "argo stopping")
+		return
+	}
+	old := h.host
+	h.host = hs
+	if old != nil {
+		old.replaced = true
+	}
+	// Device operations already running are counted by the new host too
+	// (beginActivity/endActivity write behind this snapshot under wmu).
+	var running []inflightActivity
+	for _, a := range h.inflightLocked() {
+		if a.host {
+			running = append(running, a)
+		}
+	}
+	phoneControl := h.phoneControl
+	h.mu.Unlock()
+	if h.opts.Channels != nil {
+		err = hs.write(r.Context(), map[string]any{"type": "channels", "channels": h.opts.Channels()})
+	}
+	for _, a := range running {
+		if err == nil {
+			err = hs.write(r.Context(), hostActivity{Type: "activity", ID: a.ID, Op: a.Op})
+		}
+	}
+	if phoneControl && err == nil {
+		err = hs.write(r.Context(), hostPhoneControl{Type: "phoneControl", Active: true})
+	}
+	hs.wmu.Unlock()
+	if old != nil {
+		go func() {
+			old.send(context.Background(), map[string]string{"type": "replaced"})
+			old.conn.Close(4000, "replaced")
+		}()
+	}
+	if h.opts.HostChanged != nil {
+		h.opts.HostChanged(true)
+	}
+	h.publish(hostEvent{Type: "host", Connected: true})
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	go h.ping(ctx, hs)
+	for err == nil {
+		_, b, err := conn.Read(ctx)
+		if err != nil {
+			break
+		}
+		var m hostMessage
+		if json.Unmarshal(b, &m) != nil {
+			continue
+		}
+		h.receive(hs, m, b)
+	}
+
+	h.mu.Lock()
+	current := h.host == hs
+	if current {
+		h.host = nil
+	}
+	close(hs.done)
+	h.mu.Unlock()
+	conn.Close(websocket.StatusNormalClosure, "")
+	if current {
+		if h.opts.HostChanged != nil {
+			h.opts.HostChanged(false)
+		}
+		h.publish(hostEvent{Type: "host", Connected: false})
+	}
+}
+
+// ping notices a host that went away without closing (a sleeping Mac).
+func (h *Hub) ping(ctx context.Context, hs *host) {
+	t := time.NewTicker(pingEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := hs.conn.Ping(pctx)
+			cancel()
+			if err != nil {
+				hs.conn.Close(websocket.StatusGoingAway, "ping timeout")
+				return
+			}
+		}
+	}
+}
+
+// maxEvent bounds a host event relayed to the pages.
+const maxEvent = 64 << 10
+
+func (h *Hub) receive(hs *host, m hostMessage, raw []byte) {
+	switch m.Type {
+	case "", "run-output":
+		h.mu.Lock()
+		m.hostReply.output = m.Type == "run-output"
+		pending := hs.pending[m.ID]
+		if m.Type == "" {
+			delete(hs.pending, m.ID)
+		}
+		h.mu.Unlock()
+		if pending != nil {
+			select {
+			case pending.replies <- m.hostReply:
+			default:
+				pending.once.Do(func() { close(pending.overflow) })
+			}
+		}
+	case "channel-stats":
+		h.mu.Lock()
+		mine := h.host == hs
+		h.mu.Unlock()
+		if mine && len(raw) <= maxEvent && h.opts.ChannelStats != nil {
+			var event struct{ Channels []channel.Stats }
+			if json.Unmarshal(raw, &event) == nil && len(event.Channels) <= 32 {
+				h.opts.ChannelStats(event.Channels)
+			}
+		}
+	case "macActivity", "status", "channels-revoked":
+		// The Mac's own state changes (switch on/off, a foreground takeover
+		// starting or ending) go to the pages unchanged.
+		h.mu.Lock()
+		mine := h.host == hs
+		h.mu.Unlock()
+		if mine && len(raw) <= maxEvent {
+			if h.opts.RevokeChannels != nil {
+				var event struct {
+					Type  string
+					Scope string
+					State struct{ Enabled *bool }
+				}
+				if json.Unmarshal(raw, &event) == nil && (event.Type == "channels-revoked" || (event.Type == "status" && event.State.Enabled != nil && !*event.State.Enabled)) {
+					h.opts.RevokeChannels(event.Scope == "phone")
+				}
+			}
+			h.send(append([]byte(nil), raw...))
+		}
+	}
+}
+
+// call sends one request to the host and waits for its reply.
+func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller Caller, timeout time.Duration) (*Reply, error) {
+	h.mu.Lock()
+	hs := h.host
+	if hs == nil {
+		h.mu.Unlock()
+		return nil, disconnected()
+	}
+	h.nextID++
+	id := h.nextID
+	pending := &pendingCall{replies: make(chan hostReply, 4), overflow: make(chan struct{})}
+	ch := pending.replies
+	hs.pending[id] = pending
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(hs.pending, id)
+		h.mu.Unlock()
+	}()
+
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if args == nil {
+		args = map[string]any{}
+	}
+	if err := hs.send(ctx, hostRequest{ID: id, Op: op, Args: args, Caller: caller}); err != nil {
+		return nil, &control.Error{Msg: "Mac 连接已断开，发送失败：" + err.Error(), Code: control.CodeDisconnected}
+	}
+	lastSeq := int64(0)
+	cancelHost := func() { go hs.send(context.Background(), map[string]any{"type": "cancel", "id": id}) }
+	for {
+		select {
+		case <-pending.overflow:
+			cancelHost()
+			return nil, failed("Mac 工具输出超过接收窗口，已取消")
+		case rep := <-ch:
+			if rep.output || rep.Stream != "" {
+				if op != "run" || rep.Seq != lastSeq+1 || len(rep.Data) > 16<<10 || (rep.Stream != "stdout" && rep.Stream != "stderr") {
+					cancelHost()
+					return nil, failed("Mac 工具输出块或序号无效")
+				}
+				if err := control.Emit(ctx, rep.Stream, rep.Data); err != nil {
+					cancelHost()
+					return nil, err
+				}
+				lastSeq = rep.Seq
+				if err := hs.send(ctx, map[string]any{"type": "run-ack", "id": id, "seq": lastSeq}); err != nil {
+					return nil, disconnected()
+				}
+				continue
+			}
+			if !levelPattern.MatchString(rep.Effect) || !levelPattern.MatchString(rep.Escalation) {
+				return nil, failed("Argo 客户端返回的 effect/escalation 无效")
+			}
+			if rep.Error != "" || rep.Code != "" {
+				if rep.Error == "" {
+					rep.Error = "Argo 客户端执行失败"
+				}
+				code := control.CodeFailed
+				switch rep.Code {
+				case "usage":
+					code = control.CodeUsage
+				case "off", "unavailable":
+					code = control.CodeDisconnected
+				}
+				msg := rep.Error
+				if rep.Escalation != "" {
+					msg += "（需要 " + rep.Escalation + "）"
+				}
+				return &Reply{Effect: rep.Effect, Escalation: rep.Escalation}, &control.Error{Msg: msg, Code: code,
+					Blocked: rep.Code == "off" || rep.Code == "denied"}
+			}
+			if len(rep.Result) == 0 || string(rep.Result) == "null" {
+				rep.Result = json.RawMessage("{}")
+			}
+			return &Reply{Result: rep.Result, Effect: rep.Effect, Escalation: rep.Escalation}, nil
+		case <-hs.done:
+			h.mu.Lock()
+			replaced := hs.replaced
+			h.mu.Unlock()
+			if replaced {
+				return nil, &control.Error{Msg: "另一个 Argo 窗口接替了 Mac 能力，命令未完成，请重试", Code: control.CodeDisconnected}
+			}
+			return nil, &control.Error{Msg: "Mac 客户端在命令执行中断开了连接，请等待重连", Code: control.CodeDisconnected}
+		case <-ctx.Done():
+			// Tell the host to stop working on it (best effort).
+			go hs.send(context.Background(), map[string]any{"type": "cancel", "id": id})
+			if ctx.Err() == context.DeadlineExceeded {
+				return nil, failed("Mac 命令 %s 超时（%s）", op, timeout)
+			}
+			return nil, ctx.Err()
+		}
+	}
+}

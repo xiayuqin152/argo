@@ -1,0 +1,707 @@
+package server
+
+// Forking a working agent (docs/api.md v1.20): POST /api/agents/{run}/fork
+// and the control method agent.fork (`loomd agent fork`) start another agent
+// with the source's context. On the same engine the native CLI forks the
+// session (claude --resume <sid> --fork-session, codex fork <sid>); onto
+// another CLI, or on the same one with mode "handoff" (FT36-02: a new session
+// that carries a summary, not the whole context), the first message is a
+// handoff text (internal/agent/handoff). The user's instruction is typed in
+// once the new CLI is ready. The source terminal may have exited (FT34-01) or
+// returned to a shell: the text comes from the run's records and the replay
+// ptyd kept.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"loom/internal/agent/handoff"
+	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
+	"loom/internal/agent/state"
+	"loom/internal/agent/store"
+	"loom/internal/control"
+	"loom/internal/gitx"
+	"loom/internal/ptyd"
+)
+
+// Readiness of the new CLI, overridable by tests.
+var (
+	// forkReadyTimeout bounds the wait for the new CLI; the instruction is
+	// dropped (and logged) after it.
+	forkReadyTimeout = 90 * time.Second
+	// forkQuiet is how long the output must rest after the ready signal
+	// (Claude's SessionStart hook, Codex's prompt) before typing.
+	forkQuiet = 500 * time.Millisecond
+	// forkIdle is the fallback signal: output then this long without any.
+	forkIdle = 3 * time.Second
+	// forkHookGrace is how long a Claude fork waits for its SessionStart
+	// hook before the fallback signal counts too.
+	forkHookGrace = 20 * time.Second
+)
+
+// codexPrompt is the glyph of Codex's composer prompt.
+const codexPrompt = "›"
+
+type forkRef struct {
+	Run   string `json:"run"`
+	Title string `json:"title"`
+}
+
+type forkRequest struct {
+	AwaitViewer bool   `json:"awaitViewer,omitempty"`
+	Prompt      string `json:"prompt"`
+	CLI         string `json:"cli"`
+	Placement   string `json:"placement"`
+	Readonly    bool   `json:"readonly"`
+	Mode        string `json:"mode"` // "" (native on the same engine), native or handoff
+	// Handoff is what the user chose in the preview (FT34-03); loomd builds
+	// the text again from the source's records, never from the page.
+	Handoff handoff.Options `json:"handoff"`
+	// HandOff marks the source as handed to this fork (FT34-04): only a
+	// writable handoff fork does.
+	HandOff bool `json:"handOff"`
+	Cols    int  `json:"cols"`
+	Rows    int  `json:"rows"`
+}
+
+type forkInfo struct {
+	Source         string `json:"source"`         // the source run
+	SourceTerminal string `json:"sourceTerminal"` // its terminal, for the split
+	Mode           string `json:"mode"`           // native | handoff
+	Placement      string `json:"placement"`      // right | down | tab
+	Message        bool   `json:"message"`        // a first message is typed in once ready
+	HandedOff      bool   `json:"handedOff"`      // the source is marked as handed to it
+	HandOffError   string `json:"handOffError,omitempty"`
+}
+
+// forkView is the new agent terminal plus how it was made.
+type forkView struct {
+	terminalView
+	Fork forkInfo `json:"fork"`
+}
+
+const maxForkPrompt = 64 << 10
+
+func (s *Server) forkAgent(w http.ResponseWriter, r *http.Request) {
+	var body forkRequest
+	if err := decode(r, maxForkPrompt+4096, &body); err != nil {
+		fail(w, err)
+		return
+	}
+	v, err := s.fork(r.PathValue("run"), body)
+	if err != nil {
+		agentFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+// RegisterForkControl adds agent.fork to the control socket: the caller's
+// LOOM_RUN_ID is the source.
+func (s *Server) RegisterForkControl(c *control.Server) {
+	c.Handle("agent.fork", func(ctx context.Context, req control.Request) (any, error) {
+		if req.Run == "" {
+			return nil, &control.Error{Msg: "只能在 Argo 启动的 Agent 里分叉（缺少 LOOM_RUN_ID）", Code: control.CodeUsage}
+		}
+		var p forkRequest
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return nil, &control.Error{Msg: "参数无效：" + err.Error(), Code: control.CodeUsage}
+			}
+		}
+		v, err := s.fork(req.Run, p)
+		if err != nil {
+			code := control.CodeFailed
+			if errors.Is(err, errInvalid) {
+				code = control.CodeUsage
+			}
+			return nil, &control.Error{Msg: err.Error(), Code: code}
+		}
+		return map[string]any{"run": v.Agent.Run, "terminal": v.ID, "profile": v.Agent.Profile, "mode": v.Fork.Mode, "cwd": v.CWD}, nil
+	})
+}
+
+func (s *Server) fork(run string, req forkRequest) (forkView, error) {
+	if len(req.Prompt) > maxForkPrompt {
+		return forkView{}, invalid("指令太长（≤%d 字节）", maxForkPrompt)
+	}
+	switch req.Placement {
+	case "":
+		req.Placement = "right"
+	case "right", "down", "tab":
+	default:
+		return forkView{}, invalid("placement 只能是 right、down 或 tab")
+	}
+	if err := checkForkMode(req.Mode); err != nil {
+		return forkView{}, err
+	}
+	if err := req.Handoff.Check(); err != nil {
+		return forkView{}, invalid("%s", err.Error())
+	}
+	src, source, cwd, err := s.forkSource(run)
+	if err != nil {
+		return forkView{}, err
+	}
+	target := source.Profile
+	if req.CLI != "" {
+		if target, err = findProfile(req.CLI); err != nil {
+			return forkView{}, err
+		}
+	}
+	// Resolved here: ptyd may have been started with another PATH. The
+	// detected path first (api.md v1.21), else the command looked up.
+	cli, err := profileExecutable(target)
+	if err != nil {
+		return forkView{}, invalid("%s 未安装或不在 PATH 中", target.Command)
+	}
+	cols, rows := req.Cols, req.Rows
+	if cols <= 0 || rows <= 0 {
+		cols, rows = src.Cols, src.Rows
+	}
+	native := target.Engine == source.Profile.Engine && (target.Engine == "claude" || target.Engine == "codex")
+	if req.Mode == "native" && !native {
+		return forkView{}, invalid("%s 不能原生分叉这个 Agent，只能带交接文本", target.Name)
+	}
+	native = native && req.Mode != "handoff"
+	var m model.Manifest
+	var text string
+	if native {
+		if err := providers.CheckForkHome(source, target); err != nil {
+			return forkView{}, invalid("%s", err.Error())
+		}
+		if m, err = providers.ForkManifest(source); err != nil {
+			return forkView{}, invalid("%s", err.Error())
+		}
+		m.Profile = target
+		if target.Engine == "claude" {
+			// claude --resume finds the session under the project of its cwd.
+			cwd = source.CWD
+		}
+		m.CWD = cwd
+	} else {
+		ws := source.WorkspaceID
+		if ws == "" {
+			ws = src.WS
+		}
+		if m, err = handoffManifest(target, cwd, ws, source.Leader); err != nil {
+			return forkView{}, err
+		}
+		m.ForkRunID, m.Notify = run, source.Notify
+		context := s.handoffSource(run, src, cwd)
+		if err := req.Handoff.CheckSource(context); err != nil {
+			return forkView{}, invalid("%s", err.Error())
+		}
+		text = handoff.BuildWith(context, req.Handoff)
+	}
+	// A fork keeps the source's lower permission level (FT8-03); a target
+	// that cannot apply it is refused before anything is recorded.
+	if source.Autonomy != "" {
+		if m.Autonomy, err = s.launchAutonomy(m.Profile, m.CWD, source.Autonomy); err != nil {
+			return forkView{}, invalid("%s", err.Error())
+		}
+	}
+	awaitViewer, err := s.viewerIntent(m.Profile.Engine, req.AwaitViewer)
+	if err != nil {
+		return forkView{}, err
+	}
+	m.LaunchID = store.UUID()
+	message, submit := handoff.Compose(text, req.Prompt, req.Readonly)
+	if err := store.Create(m); err != nil {
+		return forkView{}, err
+	}
+	info, err := s.launchAgent(m, cli, src.WS, cwd, src.Context, cols, rows, awaitViewer)
+	if err != nil {
+		return forkView{}, err
+	}
+	if err := s.launchFirst(info.ID, "fork", m, message, submit, awaitViewer); err != nil {
+		return forkView{}, err
+	}
+	mode := "handoff"
+	if native {
+		mode = "native"
+	}
+	fi := forkInfo{Source: run, SourceTerminal: src.ID, Mode: mode, Placement: req.Placement, Message: message != ""}
+	// The fork runs either way; a mark that cannot be written is reported
+	// and the source stays as it was (the user may mark it again).
+	if req.HandOff && !native && !req.Readonly {
+		if err := s.agents.handOff(run, &model.HandOff{Run: m.ID, Name: target.Name, At: time.Now().UTC()}); err != nil {
+			log.Printf("fork %s: hand-off mark: %v", run, err)
+			fi.HandOffError = "未能标为已交接：" + err.Error()
+		} else {
+			fi.HandedOff = true
+		}
+	}
+	return forkView{terminalView: s.terminalView(info), Fork: fi}, nil
+}
+
+// handedView: a run handed to a fork (FT34-04) has no finished turn waiting
+// for the user; anything else it shows (a question, an error) still counts.
+func handedView(v state.View, to *model.HandOff) state.View {
+	if to != nil && v.State == state.Done {
+		v.Attention, v.Unread = 0, false
+	}
+	return v
+}
+
+// forkSource is the source run's terminal, manifest and the directory a
+// fork starts in: where the source terminal is now (v1.3).
+func (s *Server) forkSource(run string) (ptyd.Info, model.Manifest, string, error) {
+	// A fork reads the original run; it never types into its released shell.
+	src, err := s.agentViewTerminal(run)
+	if err != nil {
+		return ptyd.Info{}, model.Manifest{}, "", err
+	}
+	e, err := s.agents.entry(run)
+	if err != nil {
+		return ptyd.Info{}, model.Manifest{}, "", err
+	}
+	e.mu.Lock()
+	source := e.manifest
+	e.mu.Unlock()
+	cwd := src.CwdNow
+	if cwd == "" || !isDir(cwd) {
+		cwd = src.CWD
+	}
+	if checked, err := s.terminalCWD(src.WS, cwd); err == nil {
+		cwd = checked
+	} else {
+		cwd = source.CWD
+	}
+	return src, source, cwd, nil
+}
+
+// handoffPreview is GET /api/agents/{run}/handoff and
+// /api/sessions/{id}/handoff (FT34-03): the text a handoff fork would send
+// now with the options of the query (omit=a,b&from=k), every section with its
+// length (the left-out ones too, so the dialog can offer them back) and the
+// conversation's user turns.
+type handoffPreview struct {
+	// Source identifies the selected physical history record even when its
+	// path in Text is masked. Agent previews have no history source token.
+	Source        string               `json:"source,omitempty"`
+	Text          string               `json:"text"`
+	Chars         int                  `json:"chars"`
+	Sections      []handoffSectionView `json:"sections"`
+	Turns         []string             `json:"turns"`
+	HasTranscript bool                 `json:"hasTranscript"`
+	// Message is the first message for an Agent taking the session over
+	// (FT89-02), present when the request names a prompt: the text and that
+	// instruction, composed as a handoff fork's (handoff.Compose).
+	Message string `json:"message,omitempty"`
+}
+
+type handoffSectionView struct {
+	Key      string `json:"key"`
+	Title    string `json:"title"`
+	Chars    int    `json:"chars"`
+	Optional bool   `json:"optional"`
+}
+
+func previewOptions(r *http.Request) (handoff.Options, error) {
+	var o handoff.Options
+	q := r.URL.Query()
+	o.Context = q.Get("context")
+	if v := q.Get("omit"); v != "" {
+		o.Omit = strings.Split(v, ",")
+	}
+	if v := q.Get("from"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return o, invalid("from 必须是数字")
+		}
+		o.From = n
+	}
+	if err := o.Check(); err != nil {
+		return o, invalid("%s", err.Error())
+	}
+	return o, nil
+}
+
+func previewOf(src handoff.Source, o handoff.Options) handoffPreview {
+	text := handoff.BuildWith(src, o)
+	v := handoffPreview{Text: text, Chars: utf8.RuneCountInString(text), Sections: []handoffSectionView{}, Turns: handoff.Turns(src.Messages), HasTranscript: src.Transcript != ""}
+	if v.Turns == nil {
+		v.Turns = []string{}
+	}
+	for _, sec := range handoff.Sections(src, handoff.Options{From: o.From, Context: o.Context}) {
+		v.Sections = append(v.Sections, handoffSectionView{Key: sec.Key, Title: sec.Title, Chars: utf8.RuneCountInString(sec.Body), Optional: slices.Contains(handoff.Optional, sec.Key)})
+	}
+	return v
+}
+
+func (s *Server) agentHandoff(w http.ResponseWriter, r *http.Request) {
+	o, err := previewOptions(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	run := r.PathValue("run")
+	src, _, cwd, err := s.forkSource(run)
+	if err != nil {
+		agentFail(w, err)
+		return
+	}
+	context := s.handoffSource(run, src, cwd)
+	if err := o.CheckSource(context); err != nil {
+		fail(w, invalid("%s", err.Error()))
+		return
+	}
+	writeJSON(w, http.StatusOK, previewOf(context, o))
+}
+
+// markHandOff is PUT /api/agents/{run}/handed {run}: mark the run as handed
+// to one of its handoff forks again (the mark at the fork failed).
+func (s *Server) markHandOff(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Run string `json:"run"`
+	}
+	if err := decode(r, 4096, &body); err != nil {
+		fail(w, err)
+		return
+	}
+	run := r.PathValue("run")
+	to, err := store.Manifest(body.Run)
+	if err != nil || to.ForkRunID != run || to.ForkSourceID != "" {
+		fail(w, invalid("%s 不是这个 Agent 带交接文本分叉出的 Agent", body.Run))
+		return
+	}
+	if err := s.agents.handOff(run, &model.HandOff{Run: to.ID, Name: to.Profile.Name, At: time.Now().UTC()}); err != nil {
+		agentFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"run": run, "handedTo": to.ID})
+}
+
+// clearHandOff is DELETE /api/agents/{run}/handed: the user takes the run
+// back (they confirmed sending it a message).
+func (s *Server) clearHandOff(w http.ResponseWriter, r *http.Request) {
+	if err := s.agents.handOff(r.PathValue("run"), nil); err != nil {
+		agentFail(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func checkForkMode(mode string) error {
+	switch mode {
+	case "", "native", "handoff":
+		return nil
+	}
+	return invalid("mode 只能是 native 或 handoff")
+}
+
+// handoffManifest is the run of a handoff fork: a new native session of
+// target. A Leader's fork stays a Leader only where the team prompt exists;
+// an engine without it is not given a prompt it cannot use.
+func handoffManifest(target model.Profile, cwd, ws string, leader bool) (model.Manifest, error) {
+	m := model.Manifest{Version: 1, ID: store.NewID(), Created: time.Now().UTC(), CWD: cwd, Profile: target, WorkspaceID: ws}
+	m.NativeHome, _ = providers.EffectiveHome(target)
+	if (target.Engine == "claude" || target.Engine == "codex") && m.NativeHome == "" {
+		return model.Manifest{}, providers.EffectiveHomeError(target)
+	}
+	switch target.Engine {
+	case "claude":
+		m.Leader = leader
+		m.RootSessionID = store.UUID()
+	case "codex":
+		m.Leader = leader
+	}
+	if err := providers.CaptureLeadPrompt(&m); err != nil {
+		return model.Manifest{}, err
+	}
+	return m, nil
+}
+
+// forkTitle names the source of a fork: its title as the sidebar shows it,
+// else its profile.
+func (h *agentHub) forkTitle(f *forkRef) {
+	if f == nil || f.Title != "" {
+		return
+	}
+	e, err := h.load(f.Run)
+	if err != nil {
+		f.Title = "已结束的 Agent"
+		return
+	}
+	defer e.mu.Unlock()
+	// FT130-04: the sidebar's title (manual rename, the CLI's /rename,
+	// native title, first prompt), not the first task's summary.
+	lead := model.Agent{}
+	if len(e.snap.Agents) > 0 {
+		lead = e.snap.Agents[0]
+	}
+	f.Title = agentTitle(e.manifest, e.snap, lead, h.s.projectName(e.manifest.WorkspaceID))
+	if f.Title == "" {
+		f.Title = e.manifest.Profile.Name
+	}
+}
+
+// handoffSource gathers what the handoff text says about the source agent.
+// An exited CLI's replay remains available after its terminal returned to a shell.
+func (s *Server) handoffSource(run string, src ptyd.Info, cwd string) handoff.Source {
+	out := handoff.Source{CWD: cwd, Closed: !src.Alive || endedAgentOf(src) != nil, Workspace: handoffWorkspace(cwd)}
+	if v, err := s.agents.team(run, src.ID); err == nil {
+		handoffTeam(&out, v)
+	}
+	e, err := s.agents.load(run)
+	if err == nil {
+		if len(e.snap.Agents) > 0 {
+			handoffConversation(&out, e.snap.Agents[0])
+		}
+		e.mu.Unlock()
+	}
+	if out.Transcript == "" {
+		out.Terminal = s.terminalTail(src.ID)
+	}
+	return out
+}
+
+// handoffTeam takes the source's name, title, plan, open questions and
+// changed files.
+func handoffTeam(out *handoff.Source, v teamView) {
+	out.Agent = v.Profile
+	out.Title = v.Title
+	if v.Plan != nil {
+		out.PlanTotal = v.Plan.Total
+		for _, it := range v.Plan.Items {
+			out.Plan = append(out.Plan, handoff.Step{Text: it.Text, Status: it.Status})
+		}
+	}
+	for _, a := range v.Asks {
+		if a.Kind == "question" {
+			out.Questions = append(out.Questions, handoff.Question{Text: a.Text, Options: a.Options})
+		}
+	}
+	for _, c := range v.Changes {
+		path := c.Rel
+		if path == "" {
+			path = c.Path
+		}
+		out.Files = append(out.Files, path)
+	}
+}
+
+// handoffWorkspace is the state of the checkout dir is in; nil when it is no
+// git checkout (or git does not answer in time).
+func handoffWorkspace(dir string) *handoff.Workspace {
+	st, more, err := gitx.ReadStatusLimit(context.Background(), dir, gitx.StatusLimit)
+	if err != nil {
+		return nil
+	}
+	return &handoff.Workspace{Branch: st.Branch, Upstream: st.Upstream, Ahead: st.Ahead, Behind: st.Behind, Changed: len(st.Files), ChangedMore: more}
+}
+
+// handoffConversation takes the lead's conversation and its task: the first
+// thing the user said, else the recorded task.
+func handoffConversation(out *handoff.Source, lead model.Agent) {
+	if filepath.IsAbs(lead.Source) {
+		if st, err := os.Stat(lead.Source); err == nil && st.Mode().IsRegular() {
+			out.SessionID, out.Transcript = lead.ID, lead.Source
+		}
+	}
+	userTurns := make(map[string]string, len(lead.UserTurns))
+	for _, turn := range lead.UserTurns {
+		userTurns[turn.NativeID] = turn.Text
+	}
+	for _, entry := range lead.Entries {
+		if (entry.Role != "user" && entry.Role != "assistant") || injected(entry.Text) {
+			continue
+		}
+		if entry.Role == "user" && len(lead.UserTurns) > 0 {
+			text, ok := userTurns[entry.NativeID]
+			if !ok {
+				continue
+			}
+			entry.Text = text
+			delete(userTurns, entry.NativeID) // one prompt may have several native text blocks
+		}
+		out.Messages = append(out.Messages, handoff.Message{Role: entry.Role, Text: entry.Text})
+		if out.Task == "" && entry.Role == "user" {
+			out.Task = entry.Text
+		}
+	}
+	if out.Task == "" {
+		out.Task = lead.Task
+	}
+}
+
+// injected reports user-role records the CLI writes itself (environment,
+// instructions, slash command output), not something the user said.
+func injected(text string) bool {
+	t := strings.TrimSpace(text)
+	for _, p := range []string{"<environment_context>", "<user_instructions>", "<permissions instructions>", "# AGENTS.md instructions", "<command-", "<local-command-", "<system-reminder>", "<task-notification>"} {
+		if strings.HasPrefix(t, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// terminalTail is the last lines of a terminal's screen, from ptyd's replay.
+func (s *Server) terminalTail(id string) string {
+	r, _, err := s.readReplay(context.Background(), id, nil, false)
+	if err != nil {
+		return ""
+	}
+	return handoff.TerminalTail(r.raw, handoff.TerminalLines)
+}
+
+// deliverFirst types the first message into the new agent terminal once its
+// CLI is ready, through the one delivery path (Server.Deliver, v1.22 #6): one
+// bracketed paste, then Enter when submit; queued if the Agent already works.
+func (s *Server) deliverFirst(term string, m model.Manifest, text string, submit bool) {
+	s.deliverFirstFrom(term, "fork", m, text, submit)
+}
+
+// deliverFirstFrom is the shared first-message path of forks and v1.29 launch
+// presets. source labels the queue item.
+func (s *Server) deliverFirstFrom(term, source string, m model.Manifest, text string, submit bool) {
+	if err := s.waitReady(s.ctx, term, m); err != nil {
+		log.Printf("%s %s: first message not sent: %v", source, m.ID, err)
+		return
+	}
+	if _, err := s.Deliver(m.ID, text, DeliverOptions{Submit: submit, Source: source}); err != nil {
+		log.Printf("%s %s: %v", source, m.ID, err)
+	}
+}
+
+// waitReady waits for the new CLI to take input: a Claude CLI reports
+// SessionStart through its observer hook, Codex shows its prompt; then the
+// output must rest for forkQuiet. Output that rests for forkIdle counts too
+// (other CLIs; a Claude CLI whose hook did not arrive within forkHookGrace).
+func (s *Server) waitReady(ctx context.Context, term string, m model.Manifest) (result error) {
+	stream, info, err := s.PTY.Attach(term)
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	clock := newCLIReadyClock(info, time.Now())
+	defer func() {
+		if result != nil && clock.protected {
+			result = fmt.Errorf("%w: %v", errViewerStart, result)
+		}
+	}()
+	var startedAt atomic.Int64
+	var lastOut atomic.Int64 // unix nanoseconds of the latest output
+	var prompt, ended atomic.Bool
+	go func() {
+		var tail string
+		var boundaryTail string
+		nativeOutput := !clock.protected
+		boundary := ptyd.ViewerStartBoundary(m.LaunchID)
+		for {
+			data, ev, err := stream.Next()
+			if err != nil {
+				ended.Store(true)
+				return
+			}
+			if ev != nil {
+				if ev.Type == "snapshot" && clock.protected {
+					// A fresh snapshot may replay the wrapper notice again. Only
+					// the current launch's boundary can admit native bytes.
+					tail, boundaryTail, nativeOutput = "", "", false
+					prompt.Store(false)
+					lastOut.Store(0)
+				}
+				if ev.Type == "viewer-started" && !ev.At.IsZero() {
+					startedAt.Store(ev.At.UnixNano())
+				}
+				if ev.Type == "exit" {
+					ended.Store(true)
+					return
+				}
+				continue
+			}
+			chunk := string(data)
+			if !nativeOutput {
+				boundaryTail += chunk
+				i := strings.Index(boundaryTail, boundary)
+				if i < 0 {
+					// Retain only a possible split marker, not waiting output.
+					if len(boundaryTail) >= len(boundary) {
+						boundaryTail = boundaryTail[len(boundaryTail)-len(boundary)+1:]
+					}
+					continue
+				}
+				chunk, boundaryTail, nativeOutput = boundaryTail[i+len(boundary):], "", true
+			}
+			if clock.protected && chunk == "" {
+				continue // the boundary itself is not CLI output
+			}
+			tail += chunk
+			if len(tail) > 8192 {
+				tail = tail[len(tail)-8192:]
+			}
+			if strings.Contains(tail, codexPrompt) {
+				prompt.Store(true)
+			}
+			lastOut.Store(time.Now().UnixNano())
+		}
+	}()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return errors.New("新 CLI 未就绪（超时）")
+		case <-tick.C:
+		}
+		if at := startedAt.Load(); at != 0 {
+			clock.started(time.Unix(0, at))
+		}
+		if ended.Load() {
+			return errors.New("新 CLI 已退出")
+		}
+		if !time.Now().Before(clock.deadline) {
+			return errors.New("新 CLI 未就绪（超时）")
+		}
+		if clock.start.IsZero() {
+			continue
+		}
+		last := lastOut.Load()
+		if last == 0 {
+			continue
+		}
+		rest := time.Since(time.Unix(0, last))
+		switch m.Profile.Engine {
+		case "claude":
+			if sessionStarted(m.ID) && rest >= forkQuiet {
+				return nil
+			}
+			if time.Since(clock.start) > forkHookGrace && rest >= forkIdle {
+				return nil
+			}
+		case "codex":
+			if prompt.Load() && rest >= forkQuiet || rest >= forkIdle {
+				return nil
+			}
+		default:
+			if rest >= forkIdle {
+				return nil
+			}
+		}
+	}
+}
+
+// sessionStarted reports a SessionStart hook in the run's events.
+func sessionStarted(run string) bool {
+	dir, err := store.Dir(run)
+	if err != nil {
+		return false
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+	return err == nil && strings.Contains(string(b), `"hook_event_name":"SessionStart"`)
+}

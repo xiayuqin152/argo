@@ -1,0 +1,240 @@
+package providers
+
+import (
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/store"
+	"loom/internal/procid"
+)
+
+// ProcessStart identifies a process across PID reuse without inspecting its
+// environment or command line. Linux reads the start tick from
+// /proc/<pid>/stat; Darwin reads kern.proc.pid's start time (sec/usec).
+func ProcessStart(pid int) string { return procid.Start(pid) }
+
+// ProcessCWDForStart reads cwd from one observation and returns it only when
+// the process is still the same incarnation as start. It never mixes a cwd
+// read with a different pid/start observation.
+func ProcessCWDForStart(pid int, start string) string {
+	observed, cwd, _, ok := procid.Observe(pid)
+	if !ok || (start != "" && observed != start) {
+		return ""
+	}
+	return cwd
+}
+
+func processTree(pid int) []int { return procid.Tree(pid) }
+
+// HasChildStartedAfter reports a live process under pid that started after
+// since: work the agent began after its last record, such as a long command
+// whose output the CLI writes only when it ends. Processes that predate since
+// (the CLI itself, its wrappers, MCP servers) do not count.
+func HasChildStartedAfter(pid int, since time.Time) bool {
+	for _, p := range procid.Tree(pid) {
+		if p == pid {
+			continue
+		}
+		if info, ok := procid.Stat(p); !ok || info.Zombie {
+			continue
+		}
+		if at, ok := procid.StartedAt(p); ok && at.After(since) {
+			return true
+		}
+	}
+	return false
+}
+
+func processFDs(pid int) []string { return procid.FDs(pid) }
+
+// processExited reports whether pid is a zombie (exited, not reaped yet).
+func processExited(pid int) bool { return procid.Zombie(pid) }
+
+// ForegroundProcesses describes the processes that belong to the terminal's
+// current foreground job: the foreground process group (tpgid) of the shell
+// whose PID is pid, restricted to the shell's own session where the platform
+// exposes a numeric session id. The shell's descendants are followed through
+// the process tree rather than by name, so a CLI behind a node/python/shell
+// wrapper is still recognised by its own process.
+//
+// Only process metadata (name, argv and later cwd) is read. Environments and
+// file contents are never touched here. An empty result means the process
+// table was unreadable; at an idle shell the result is the shell itself,
+// which no engine recognises.
+func ForegroundProcesses(pid int) []ForegroundProcess {
+	shell, ok := procid.Stat(pid)
+	if !ok || shell.TPGID <= 0 {
+		return nil
+	}
+	seen := map[int]bool{}
+	out := make([]ForegroundProcess, 0, 4)
+	add := func(p int) {
+		if p <= 0 || seen[p] {
+			return
+		}
+		st, ok := procid.Stat(p)
+		if !ok {
+			return
+		}
+		if st.PGID != shell.TPGID {
+			return
+		}
+		if shell.Session != 0 && st.Session != 0 && st.Session != shell.Session {
+			return
+		}
+		seen[p] = true
+		name := st.Name
+		if name == "" && len(st.Argv) > 0 {
+			name = filepath.Base(st.Argv[0])
+		}
+		out = append(out, ForegroundProcess{PID: st.PID, PPID: st.PPID, Name: name, Argv: st.Argv, Start: st.Start})
+	}
+	for _, p := range processTree(pid) {
+		add(p)
+	}
+	add(shell.TPGID)
+	sort.SliceStable(out, func(i, j int) bool {
+		if (out[i].PID == shell.TPGID) != (out[j].PID == shell.TPGID) {
+			return out[i].PID == shell.TPGID
+		}
+		return out[i].PID < out[j].PID
+	})
+	if len(out) > 64 {
+		out = out[:64]
+	}
+	return out
+}
+
+// codexRootsOfProcess lists the Codex root rollout files the run's agent
+// process tree holds open, by thread id. mismatchedFork reports a root that
+// is not the fork this run was started for; forkOnly applies that filter.
+func codexRootsOfProcess(m model.Manifest, forkOnly bool) (roots map[string]Binding, mismatchedFork bool, err error) {
+	if !procid.Supported() {
+		return nil, false, fmt.Errorf("Codex process binding requires Linux or Darwin; provide --transcript explicitly on this platform")
+	}
+	runtime, err := store.ReadWrapperProcess(m.ID)
+	if err != nil {
+		return nil, false, nil
+	}
+	if runtime.Exited != nil || runtime.PID < 1 {
+		return nil, false, nil
+	}
+	if !wrapperProcessAlive(runtime) {
+		return nil, false, fmt.Errorf("无法再观察 Codex 进程，请查看对应聊天窗口")
+	}
+	home, err := filepath.EvalSymlinks(codexHome(m))
+	if err != nil {
+		return nil, false, nil
+	}
+	prefix := filepath.Join(home, "sessions") + string(filepath.Separator)
+	roots = map[string]Binding{}
+	seen := map[string]bool{}
+	for _, pid := range processTree(runtime.PID) {
+		for _, path := range processFDs(pid) {
+			if !strings.HasSuffix(path, ".jsonl") {
+				continue
+			}
+			// lsof (Darwin) can report the resolved /private/var spelling of
+			// a path whose command-line spelling went through /var. Compare
+			// the canonical spelling with the canonical Codex home.
+			if real, err := filepath.EvalSymlinks(path); err == nil {
+				path = real
+			}
+			if seen[path] {
+				continue
+			}
+			seen[path] = true
+			if !strings.HasPrefix(path, prefix) {
+				continue
+			}
+			meta, err := readCodexMeta(path)
+			if err != nil {
+				continue
+			}
+			if str(meta["parent_thread_id"]) != "" || str(nested(meta["source"], "subagent", "thread_spawn", "parent_thread_id")) != "" {
+				continue
+			}
+			id := str(meta["id"])
+			if id == "" {
+				continue
+			}
+			if forkOnly && m.ForkSourceID != "" && (id == m.ForkSourceID || str(meta["forked_from_id"]) != m.ForkSourceID) {
+				mismatchedFork = true
+				continue
+			}
+			roots[id] = Binding{SessionID: id, Transcript: path}
+		}
+	}
+	return roots, mismatchedFork, nil
+}
+
+// discoverCodexProcess finds the Codex root rollout file held open by the
+// agent process tree. It is shared by Linux and Darwin; the platform only
+// supplies Tree/FDs/Start.
+func discoverCodexProcess(m model.Manifest) (Binding, error) {
+	candidates, mismatchedFork, err := codexRootsOfProcess(m, true)
+	if err != nil {
+		return Binding{}, err
+	}
+	if len(candidates) > 1 {
+		return Binding{}, fmt.Errorf("进程中有多个根会话，请用 --transcript 指定其一")
+	}
+	if len(candidates) == 0 && mismatchedFork {
+		return Binding{}, fmt.Errorf("原生新会话的分叉来源尚未确认，请查看对应聊天窗口")
+	}
+	for _, b := range candidates {
+		if err := store.Write(m.ID, "binding.json", b); err != nil {
+			return Binding{}, err
+		}
+		return b, nil
+	}
+	return Binding{}, nil
+}
+
+// rebindCodexProcess follows a Codex /new (or /resume) inside a running
+// agent: when the process now holds exactly one root thread and it is not the
+// bound one, that thread is the run's session. Several open roots, or the
+// bound thread among them, keep the binding: nothing says which one is live.
+func rebindCodexProcess(m model.Manifest, bound Binding) (Binding, bool) {
+	roots, _, err := codexRootsOfProcess(m, false)
+	if err != nil || len(roots) != 1 {
+		return bound, false
+	}
+	for id, b := range roots {
+		if id == bound.SessionID {
+			return bound, false
+		}
+		if err := store.Write(m.ID, "binding.json", b); err != nil {
+			return bound, false
+		}
+		return b, true
+	}
+	return bound, false
+}
+
+// LiveCodexThread is the thread a message for the run's Codex must go to,
+// checked against the process now. It follows a /new (rebinding the run) and
+// returns "" when the process holds roots but not the bound one, so the caller
+// falls back to the terminal rather than queue into another conversation. With
+// no process evidence at all the bound thread stands.
+func LiveCodexThread(m model.Manifest) string {
+	bound := BindExplicit(m)
+	if bound.SessionID == "" {
+		return ""
+	}
+	roots, _, err := codexRootsOfProcess(m, false)
+	if err != nil || len(roots) == 0 {
+		return bound.SessionID
+	}
+	if _, ok := roots[bound.SessionID]; ok {
+		return bound.SessionID
+	}
+	if next, ok := rebindCodexProcess(m, bound); ok {
+		return next.SessionID
+	}
+	return ""
+}

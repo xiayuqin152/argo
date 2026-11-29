@@ -1,0 +1,21 @@
+{
+  "comment": "FT5-03: /api/attention of a local loomd with one working, one done and one waiting run. internal/server TestAttentionWorkingRunMatchesTheLocalAwakeFixture checks the live JSON has these fields and states (run ids mapped to the role names here); KeepAwakeTests decodes it and counts exactly one working run. BG34-01: `working` is loomd's own count (working runs, runs with background commands, busy background tasks).",
+  "snapshot": {
+    "agents": [
+      { "backgroundCommands": 0, "created": "2026-11-05T15:27:47Z", "interrupted": false, "label": "Fake CC", "profile": "Fake CC", "run": "run-done", "state": "done",
+        "stateStartedAt": "0001-01-01T00:00:00Z", "stateText": "空闲", "unread": false, "terminal": "term-done", "title": "新会话 23:27", "workspace": "test", "ws": "ws-1" },
+      { "backgroundCommands": 0, "created": "2026-11-05T15:27:47Z", "interrupted": false, "label": "Fake CC", "profile": "Fake CC", "run": "run-working", "state": "working",
+        "stateStartedAt": "2026-11-05T15:27:47.498850133Z", "stateText": "运行中", "unread": false, "terminal": "term-working", "title": "新会话 23:27", "workspace": "test", "ws": "ws-1" },
+      { "backgroundCommands": 0, "created": "2026-11-05T15:27:47Z", "interrupted": false, "label": "Fake CC", "profile": "Fake CC", "run": "run-waiting", "state": "waiting",
+        "stateStartedAt": "2026-11-05T15:27:47.499996551Z", "stateText": "等你回答", "unread": true, "terminal": "term-waiting", "title": "新会话 23:27", "workspace": "test", "ws": "ws-1" }
+    ],
+    "errors": 0,
+    "unreadable": [], "races": [],
+    "working": 1,
+    "waiting": [
+      { "agent": "", "at": "2026-11-05T15:27:47.499996551Z", "kind": "permission", "name": "主 Agent", "options": [], "question": "读 .", "questionID": "q-waiting", "unread": true,
+        "run": "run-waiting", "terminal": "term-waiting", "title": "新会话 23:27", "workspace": "test", "ws": "ws-1",
+        "terminalOnly": "这是权限请求，不接受远程回答：请在终端里批准或拒绝" }
+    ]
+  }
+}

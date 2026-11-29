@@ -1,0 +1,216 @@
+// Real vendored xterm buffer/markers/decorations; no browser, server or user text.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { Terminal } from '../../vendor/xterm/xterm.mjs';
+import { TermMask } from '../../js/termmask.js';
+import { api } from '../../js/api.js';
+import { loadDecorationXterm, decorationHarness } from './support/xterm-decoration-harness.mjs';
+
+const shown = mask => Array.from(mask.decos, d => [d.marker.line, d.options.x, d.options.width])
+  .sort((a, b) => a[0] - b[0]);
+const flush = () => new Promise(setImmediate);
+
+function fixture(t, options = {}) {
+  const previousWindow = globalThis.window;
+  globalThis.window = { loomNative: { presentation: true } };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // xterm omits the delay; MockTimers otherwise queues a NaN timestamp that
+  // can sit behind mask's future timer. Match Node's default 1 ms explicitly.
+  const setTimer = globalThis.setTimeout;
+  const timer = t.mock.method(globalThis, 'setTimeout', (fn, ms = 1, ...args) => setTimer(fn, ms, ...args));
+  const term = new Terminal({ cols: 40, rows: 4, scrollback: 8, allowProposedApi: true, ...options });
+  const mask = new TermMask({ term });
+  // Execute the production resize hook, including remote/sync resize handling.
+  const pane = { term, mask, syncing: false, remoteResize: false, sent: 0,
+    sendResize() { this.sent++; } };
+  const source = fs.readFileSync(new URL('../../js/terminals.js', import.meta.url), 'utf8');
+  const start = source.indexOf('    this.term.onResize(');
+  const end = source.indexOf('    this.term.registerLinkProvider(', start);
+  assert.ok(start >= 0 && end > start);
+  new Function(source.slice(start, end)).call(pane);
+  // Same synchronous hooks as TerminalPane; a second parsed listener observes
+  // the covers before delayed scan or a later render can run.
+  const parsed = term.onWriteParsed(() => mask.output());
+  const buffer = term.buffer.onBufferChange(() => mask.restart());
+  t.after(() => {
+    parsed.dispose(); buffer.dispose(); mask.dispose(); term.dispose();
+    timer.mock.restore();
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  });
+  const write = async text => {
+    const complete = new Promise(resolve => term.write(text, resolve));
+    t.mock.timers.tick(1); // xterm's omitted timeout delay defaults to 1 ms.
+    await complete;
+  };
+  return { term, mask, write, pane };
+}
+
+test('real parsed write covers synchronously, preserves an answer and covers changed text immediately', async t => {
+  const { term, mask, write } = fixture(t);
+  const register = t.mock.method(term, 'registerDecoration');
+  let answer, asks = 0;
+  t.mock.method(api, 'redactSpans', lines => {
+    asks++;
+    return new Promise(resolve => { answer = () => resolve({ spans: lines.map(l => l.startsWith('TOKEN=') ? [[6, 14]] : []) }); });
+  });
+  const frames = [];
+  const observation = term.onWriteParsed(() => frames.push({ covers: shown(mask), asks }));
+  t.after(() => observation.dispose());
+  await write('TOKEN=abcd1234');
+  assert.deepEqual(frames, [{ covers: [[0, 0, 14]], asks: 0 }], 'covered within onWriteParsed before the scan timer');
+  const rough = Array.from(mask.decos);
+  for (let n = 0; n < 12; n++) mask.output();
+  assert.equal(register.mock.callCount(), 1, 'unchanged output creates no decorations');
+  assert.deepEqual(Array.from(mask.decos), rough);
+  t.mock.timers.tick(120);
+  assert.equal(asks, 1);
+  answer();
+  await flush();
+  assert.deepEqual(shown(mask), [[0, 6, 8]], 'the server answer keeps its exact cell range');
+  const precise = Array.from(mask.decos);
+  for (let n = 0; n < 12; n++) mask.output();
+  assert.equal(register.mock.callCount(), 2, 'unchanged precise covers also create nothing');
+  assert.deepEqual(Array.from(mask.decos), precise);
+  await write('\rTOKEN=zxyw9876');
+  assert.deepEqual(frames.at(-1), { covers: [[0, 0, 14]], asks: 1 }, 'new sensitive text is covered in the same parsed callback');
+  assert.ok(precise.every(d => d.marker.isDisposed));
+  assert.equal(register.mock.callCount(), 3);
+});
+
+test('wrapped matching uses both marker boundaries and stops at the first matching cover', async t => {
+  const { term, mask, write } = fixture(t, { cols: 10, rows: 5 });
+  t.mock.method(api, 'redactSpans', () => assert.fail('scan timer has not run'));
+  await write('ok\r\nTOKEN=abcd1234');
+  const line = mask.touched(term, Infinity).lines.find(l => l.y === 1);
+  assert.equal(line.at.at(-1).y, 2);
+  mask.clear();
+  mask.cover(term, line, [[10, 14]], 0); // A precise cover on the last wrapped row.
+  const inside = Array.from(mask.decos)[0];
+  mask.cover(term, line, [[0, 1]], -1); // Identical text, marker above the group.
+  mask.cover(term, line, [[0, 1]], 2); // Identical text, marker below the group.
+  assert.deepEqual(shown(mask), [[0, 0, 1], [2, 0, 4], [3, 0, 1]]);
+  let visits = 0;
+  const iterate = mask.covers.bind(mask);
+  mask.covers = function* (...args) {
+    for (const d of iterate(...args)) { visits++; yield d; }
+  };
+  try {
+    mask.output();
+    assert.equal(visits, 1, 'the covers after a match are neither copied nor visited');
+  } finally {
+    delete mask.covers;
+  }
+  assert.equal(mask.decos.size, 3);
+  inside.dispose();
+  mask.output();
+  assert.deepEqual(shown(mask), [[0, 0, 1], [1, 0, 10], [2, 0, 4], [3, 0, 1]], 'outside markers cannot suppress a new whole-line cover');
+});
+
+test('real marker trim, alternate buffer, restart and disposal release covers and pending work', async t => {
+  const { term, mask, write } = fixture(t);
+  t.mock.method(api, 'redactSpans', () => new Promise(() => {}));
+  await write('TOKEN=abcd1234');
+  const first = Array.from(mask.decos)[0];
+  const removed = t.mock.fn();
+  first.onDispose(removed);
+  await write('\r\n' + 'ok\r\n'.repeat(16));
+  assert.equal(term.buffer.active.length, term.rows + term.options.scrollback);
+  assert.equal(first.marker.isDisposed, true);
+  assert.equal(removed.mock.callCount(), 1);
+  assert.equal(mask.decos.size, 0, 'xterm trim removes the cover from the live Set');
+  await write('TOKEN=abcd1234');
+  assert.equal(mask.decos.size, 1, 'a trimmed match cannot hide a later credential');
+  const normal = Array.from(mask.decos);
+  await write('\x1b[?1049h\x1b[HTOKEN=abcd1234');
+  assert.equal(term.buffer.active.type, 'alternate');
+  assert.ok(normal.every(d => d.marker.isDisposed));
+  assert.deepEqual(shown(mask), [[0, 0, 14]]);
+  const alternate = Array.from(mask.decos);
+  mask.restart();
+  assert.ok(alternate.every(d => d.marker.isDisposed));
+  assert.deepEqual(shown(mask), [[0, 0, 14]], 'restart restores synchronous coverage');
+  const final = Array.from(mask.decos);
+  mask.dispose();
+  assert.ok(final.every(d => d.marker.isDisposed));
+  assert.equal(mask.decos.size, 0);
+  assert.equal(mask.timer, 0);
+  assert.equal(mask.retry, 0);
+  globalThis.window.loomNative.presentation = false;
+  mask.output();
+  assert.equal(mask.decos.size, 0);
+  assert.equal(mask.timer, 0);
+});
+
+for (const stage of ['normal', 'alternate', 'renderer-after-alternate']) {
+  test(`presentation covers render in ${stage} while ordinary marks keep their buffer`, async t => {
+    const { term, mask, write } = fixture(t);
+    t.mock.method(api, 'redactSpans', () => new Promise(() => {}));
+    const marker = term.registerMarker(0);
+    const ordinary = term.registerDecoration({ marker });
+    t.after(() => { ordinary.dispose(); marker.dispose(); });
+    const { DecorationRenderer } = await loadDecorationXterm();
+    let render;
+    if (stage !== 'renderer-after-alternate') render = decorationHarness(DecorationRenderer, term);
+    await write((stage === 'normal' ? '' : '\x1b[?1049h\x1b[H') + 'TOKEN=abcd1234');
+    render ||= decorationHarness(DecorationRenderer, term);
+    t.after(() => render.dispose());
+    render.flush(); render.refresh();
+    const cover = [...mask.decos][0];
+    assert.equal(cover.element.style.display, 'block');
+    assert.equal(cover.element.textContent, '•'.repeat(14));
+    assert.equal(ordinary.element.style.display, stage === 'normal' ? 'block' : 'none');
+    render.renderService.dimensions.css.cell = { width: 12, height: 20 };
+    render.renderService.onDimensionsChange.fire(); render.flush();
+    assert.equal(cover.element.style.width, '168px');
+    assert.equal(cover.element.style.height, '20px');
+    assert.equal(cover.element.style.top, '0px');
+    if (stage !== 'normal') {
+      await write('\x1b[?1049l'); render.refresh();
+      assert.equal(cover.marker.isDisposed, true, 'changing buffers releases the alternate cover');
+      assert.equal(ordinary.element.style.display, 'block');
+    }
+  });
+}
+
+test('production resize rebuilds precise masks before drawing and drops pre-resize answers', async t => {
+  const { term, mask, write, pane } = fixture(t);
+  const { DecorationRenderer } = await loadDecorationXterm();
+  const render = decorationHarness(DecorationRenderer, term);
+  t.after(() => render.dispose());
+  const requests = [];
+  t.mock.method(api, 'redactSpans', lines => new Promise(resolve => requests.push(() => resolve({
+    spans: lines.map(line => {
+      const at = line.indexOf('TOKEN=abcd1234');
+      return at < 0 ? [] : [[at + 6, at + 14]];
+    }),
+  }))));
+  await write(' '.repeat(30) + 'TOKEN=abcd1234\r\nsafe');
+  t.mock.timers.tick(120); requests.shift()(); await flush();
+  assert.deepEqual(shown(mask), [[0, 36, 4], [1, 0, 4]]);
+  // Leave a reply based on the old grid in flight.
+  mask.done = 0;
+  const staleScan = mask.scan();
+  const stale = requests.shift();
+  pane.remoteResize = true;
+  term.resize(80, 4);
+  render.flush(); render.refresh();
+  assert.equal(pane.sent, 0, 'remote resize still refreshes covers without echoing PTY geometry');
+  assert.equal(term.buffer.active.getLine(0).translateToString(true), ' '.repeat(30) + 'TOKEN=abcd1234');
+  const covers = [...mask.decos];
+  const covered = x => covers.some(d => d.element?.style.display === 'block' && d.marker.line === 0 &&
+    x >= d.options.x && x < d.options.x + d.options.width);
+  assert.ok(Array.from({ length: 8 }, (_, i) => 36 + i).every(covered), 'all secret cells covered synchronously after grow');
+  assert.ok(covers.every(d => d.rough));
+  stale(); await staleScan;
+  assert.deepEqual([...mask.decos], covers, 'stale narrow-grid answer cannot replace current coverage');
+  t.mock.timers.tick(1); requests.shift()(); await flush();
+  assert.deepEqual(shown(mask), [[0, 36, 8]]);
+  pane.remoteResize = false; pane.syncing = true;
+  term.resize(40, 4);
+  assert.equal(pane.sent, 0);
+  assert.deepEqual(shown(mask), [[0, 0, 40], [1, 0, 4]]);
+  t.mock.timers.tick(1); requests.shift()(); await flush();
+  assert.deepEqual(shown(mask), [[0, 36, 4], [1, 0, 4]]);
+});

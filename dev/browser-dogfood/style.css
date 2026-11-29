@@ -1,0 +1,11 @@
+body { margin: 0; background: #f5f6f8; color: #1f2329; font: 14px system-ui, sans-serif; }
+main { max-width: 1160px; margin: 24px auto; padding: 0 24px; }
+header h1 { font-size: 24px; margin-bottom: 4px; }
+nav { display: flex; flex-wrap: wrap; gap: 8px 18px; padding: 14px 0; }
+nav a { color: #165dff; }
+article { background: white; padding: 24px; min-height: 420px; border-radius: 8px; }
+.field { margin: 0 0 24px; }
+.field h2 { font-size: 16px; font-weight: 500; margin: 8px 0; }
+.result { padding: 12px; margin: 24px 0; border: 1px solid #c9cdd4; white-space: pre-wrap; }
+.sortable { display: block; width: 340px; padding: 22px; margin: 12px; background: #e8f3ff; border: 1px solid #94bfff; touch-action: none; }
+.ql-editor { min-height: 160px; }

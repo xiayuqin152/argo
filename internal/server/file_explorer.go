@@ -1,0 +1,465 @@
+package server
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"loom/internal/workspace"
+)
+
+type explorerEntry struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+	Dir  bool   `json:"dir,omitempty"`
+	Size int64  `json:"size,omitempty"`
+	Line int    `json:"line,omitempty"`
+	Text string `json:"text,omitempty"`
+}
+
+type explorerResult struct {
+	Items     []explorerEntry `json:"items"`
+	Truncated bool            `json:"truncated"`
+}
+
+// The explorer reads only the requested workspace, including hidden project
+// files. Opening an entry still goes through the shared download authorization.
+func (s *Server) fileTree(w http.ResponseWriter, r *http.Request) {
+	ws, err := s.workspaceOf(r.URL.Query().Get("ws"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	res, err := explorerPath(ws, r.URL.Query().Get("path"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	f, err := openCanonicalPath(res.Real)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(2001)
+	if err != nil && !errors.Is(err, io.EOF) {
+		fail(w, err)
+		return
+	}
+	out := explorerResult{Items: []explorerEntry{}, Truncated: len(entries) > 2000}
+	for _, e := range entries[:min(len(entries), 2000)] {
+		p := filepath.Join(res.Path, e.Name())
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if _, err := ws.Resolve(p); err != nil {
+				continue
+			}
+			info, err = os.Stat(p)
+			if err != nil {
+				continue
+			}
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			continue
+		}
+		out.Items = append(out.Items, explorerEntry{Name: e.Name(), Path: p, Dir: info.IsDir(), Size: info.Size()})
+	}
+	sort.Slice(out.Items, func(i, j int) bool {
+		a, b := out.Items[i], out.Items[j]
+		if a.Dir != b.Dir {
+			return a.Dir
+		}
+		return strings.ToLower(a.Name) < strings.ToLower(b.Name)
+	})
+	writeJSON(w, http.StatusOK, out)
+}
+
+// Bounded literal search works without a code index or VS Code. It never
+// follows directory symlinks and opens text through download's no-follow path.
+// mode=quick returns the bounded file list Quick Open ranks in the page: same
+// walk and ignore rules, no query and no file contents.
+func (s *Server) fileSearch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	query := strings.TrimSpace(q.Get("q"))
+	mode := q.Get("mode")
+	if mode != "name" && mode != "content" && mode != "quick" {
+		fail(w, invalid("mode 必须是 name、content 或 quick"))
+		return
+	}
+	if mode != "quick" && (query == "" || utf8.RuneCountInString(query) > 256) {
+		fail(w, invalid("搜索词需要 1–256 个字符"))
+		return
+	}
+	if mode == "content" && utf8.RuneCountInString(query) < 2 {
+		fail(w, invalid("内容搜索至少需要 2 个字符"))
+		return
+	}
+	ws, err := s.workspaceOf(q.Get("ws"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	root, err := explorerPath(ws, q.Get("path"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	st, err := os.Stat(root.Real)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if !st.IsDir() {
+		fail(w, invalid("搜索范围必须是文件夹"))
+		return
+	}
+	timeout := 4 * time.Second
+	if mode == "quick" {
+		timeout = 8 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	var out explorerResult
+	if mode == "quick" {
+		out, err = s.quickFileList(ctx, ws, root, q.Get("refresh") == "1")
+	} else {
+		out, err = searchWorkspaceFiles(ctx, ws, root, query, mode)
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// Relative explorer paths are rooted in the workspace's first root, independent
+// of the daemon's cwd. Resolve still checks symlinks and workspace boundaries.
+func explorerPath(ws workspace.Workspace, path string) (workspace.Resolved, error) {
+	if !filepath.IsAbs(path) {
+		if len(ws.Roots) == 0 {
+			return workspace.Resolved{}, invalid("工作区没有根目录")
+		}
+		path = filepath.Join(ws.Roots[0].Path, path)
+	}
+	return ws.Resolve(path)
+}
+
+const (
+	searchMaxBytes    = 64 << 20
+	searchMaxFileSize = 2 << 20
+	searchMaxEntries  = 50000
+	searchMaxHits     = 200
+	searchMaxFileHits = 5
+	searchDirBatch    = 256
+
+	// Quick Open lists at most this many files. The page ranks them locally,
+	// so the walk only has to be fast and bounded; a bigger tree is reported
+	// truncated and the user narrows the query.
+	quickMaxFiles   = 20000
+	quickMaxVisited = 100000
+	// A listed root is reused for this long: repeated ⌘P and every keystroke
+	// cost no walk. refresh=1 bypasses it.
+	quickCacheTTL   = 30 * time.Second
+	quickCacheRoots = 8
+)
+
+// quickListCache keeps the last bounded file list per workspace root. A miss
+// walks the tree; a hit is served as-is, so a file created by an Agent shows
+// up at the next refresh or after the TTL, not on every keystroke.
+type quickListCache struct {
+	mu      sync.Mutex
+	entries map[string]quickListEntry
+}
+
+type quickListEntry struct {
+	items     []explorerEntry
+	truncated bool
+	at        time.Time
+}
+
+func (s *Server) quickFileList(ctx context.Context, ws workspace.Workspace, root workspace.Resolved, refresh bool) (explorerResult, error) {
+	key := ws.ID + "\x00" + root.Path + "\x00" + root.Real
+	if !refresh {
+		s.quickFiles.mu.Lock()
+		if e, ok := s.quickFiles.entries[key]; ok && time.Since(e.at) < quickCacheTTL {
+			out := explorerResult{Items: append([]explorerEntry(nil), e.items...), Truncated: e.truncated}
+			s.quickFiles.mu.Unlock()
+			return out, nil
+		}
+		s.quickFiles.mu.Unlock()
+	}
+	out, err := searchWorkspaceFilesMode(ctx, ws, root, "", "quick")
+	if err != nil {
+		return explorerResult{Items: []explorerEntry{}}, err
+	}
+	// A walk cut by its own deadline is not a list to reuse for 30 s: the next
+	// open tries again.
+	if ctx.Err() != nil {
+		return out, nil
+	}
+	s.quickFiles.mu.Lock()
+	if s.quickFiles.entries == nil {
+		s.quickFiles.entries = map[string]quickListEntry{}
+	}
+	if len(s.quickFiles.entries) >= quickCacheRoots {
+		var oldestKey string
+		var oldest time.Time
+		for k, e := range s.quickFiles.entries {
+			if oldestKey == "" || e.at.Before(oldest) {
+				oldestKey, oldest = k, e.at
+			}
+		}
+		delete(s.quickFiles.entries, oldestKey)
+	}
+	s.quickFiles.entries[key] = quickListEntry{items: out.Items, truncated: out.Truncated, at: time.Now()}
+	s.quickFiles.mu.Unlock()
+	return out, nil
+}
+
+// budgetReader charges every byte actually read from a file to the shared
+// search budget, so header peeks, binary skips and scanner reads all draw on
+// the same 64 MiB instead of only the text lines that reach the scanner.
+type budgetReader struct {
+	r    io.Reader
+	used *int64
+}
+
+func (b budgetReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	*b.used += int64(n)
+	return n, err
+}
+
+type searchState struct {
+	ctx        context.Context
+	ws         workspace.Workspace
+	root       workspace.Resolved
+	needle     string
+	mode       string
+	maxItems   int
+	maxVisited int
+	out        explorerResult
+	visited    int
+	bytesRead  int64
+}
+
+// stop reports whether the search must end at the next checkpoint.
+func (st *searchState) stop() bool {
+	return st.ctx.Err() != nil || st.visited >= st.maxVisited ||
+		st.bytesRead >= searchMaxBytes || len(st.out.Items) >= st.maxItems
+}
+
+func searchWorkspaceFiles(ctx context.Context, ws workspace.Workspace, root workspace.Resolved, query, mode string) (explorerResult, error) {
+	return searchWorkspaceFilesMode(ctx, ws, root, query, mode)
+}
+
+// searchWorkspaceFilesMode walks within the mode's own item and visit caps.
+// Name/content searches stop at 200 hits and 50000 entries; Quick Open keeps
+// up to quickMaxFiles paths, which is a much larger response by design.
+func searchWorkspaceFilesMode(ctx context.Context, ws workspace.Workspace, root workspace.Resolved, query, mode string) (explorerResult, error) {
+	maxItems, maxVisited := searchMaxHits, searchMaxEntries
+	if mode == "quick" {
+		maxItems, maxVisited = quickMaxFiles, quickMaxVisited
+	}
+	return searchWorkspaceFilesCapped(ctx, ws, root, query, mode, maxItems, maxVisited)
+}
+
+func searchWorkspaceFilesCapped(ctx context.Context, ws workspace.Workspace, root workspace.Resolved, query, mode string, maxItems, maxVisited int) (explorerResult, error) {
+	st := searchState{
+		ctx:        ctx,
+		ws:         ws,
+		root:       root,
+		needle:     strings.ToLower(query),
+		mode:       mode,
+		maxItems:   maxItems,
+		maxVisited: maxVisited,
+		out:        explorerResult{Items: []explorerEntry{}},
+	}
+	err := st.walk(root.Real)
+	if err != nil {
+		return st.out, err
+	}
+	// Directory enumeration is batched and follows readdir order, so the hits
+	// arrive unordered. Sort by path (then line within a file) to keep the
+	// panel stable; the cap itself is applied during the walk.
+	sort.Slice(st.out.Items, func(i, j int) bool {
+		a, b := st.out.Items[i], st.out.Items[j]
+		if a.Path != b.Path {
+			return a.Path < b.Path
+		}
+		return a.Line < b.Line
+	})
+	return st.out, nil
+}
+
+// walk enumerates directories depth-first in bounded batches. filepath.WalkDir
+// reads and sorts a whole directory before its first callback, so a huge or
+// slow directory could overrun the entry, byte and context limits; here every
+// batch boundary and every entry is a checkpoint.
+func (st *searchState) walk(root string) error {
+	pending := []string{root}
+	for len(pending) > 0 {
+		if st.stop() {
+			st.out.Truncated = true
+			return nil
+		}
+		dir := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if err := st.walkDir(root, dir, &pending); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// walkDir visits one directory a batch at a time. Subdirectories are appended
+// to pending rather than followed here, so the caller keeps the depth-first
+// order and the stop checks. Directory symlinks are not entries with IsDir
+// set, so they are never followed, matching the previous filepath.WalkDir
+// behaviour; file contents are still opened through the no-follow path.
+func (st *searchState) walkDir(root, dir string, pending *[]string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		if dir == root {
+			return err
+		}
+		st.out.Truncated = true
+		return nil
+	}
+	defer f.Close()
+	for {
+		if st.stop() {
+			st.out.Truncated = true
+			return nil
+		}
+		entries, readErr := f.ReadDir(searchDirBatch)
+		for _, d := range entries {
+			if st.stop() {
+				st.out.Truncated = true
+				return nil
+			}
+			st.visited++
+			p := filepath.Join(dir, d.Name())
+			if d.IsDir() {
+				switch d.Name() {
+				case ".git", "node_modules", ".build", ".cache":
+					continue
+				}
+				*pending = append(*pending, p)
+				continue
+			}
+			if !d.Type().IsRegular() {
+				continue
+			}
+			if err := st.searchFile(root, p, d); err != nil {
+				return err
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return nil
+			}
+			if dir == root {
+				return readErr
+			}
+			st.out.Truncated = true
+			return nil
+		}
+	}
+}
+
+func (st *searchState) searchFile(root, p string, d fs.DirEntry) error {
+	rel, err := filepath.Rel(root, p)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(st.root.Path, rel)
+	if st.mode == "name" || st.mode == "quick" {
+		if st.mode == "quick" || strings.Contains(strings.ToLower(rel), st.needle) {
+			st.out.Items = append(st.out.Items, explorerEntry{Name: d.Name(), Path: path})
+		}
+		return nil
+	}
+	info, err := d.Info()
+	if err != nil {
+		st.out.Truncated = true
+		return nil
+	}
+	if info.Size() > searchMaxFileSize {
+		return nil
+	}
+	resolved, err := st.ws.Resolve(path)
+	if err != nil {
+		st.out.Truncated = true
+		return nil
+	}
+	f, err := openDownload(resolved.Real, true)
+	if err != nil {
+		st.out.Truncated = true
+		return nil
+	}
+	defer f.Close()
+	limit := int64(searchMaxFileSize) + 1
+	if remaining := int64(searchMaxBytes) - st.bytesRead; remaining < limit {
+		limit = remaining
+	}
+	reader := bufio.NewReader(budgetReader{r: io.LimitReader(f, limit), used: &st.bytesRead})
+	// NUL marks binary input before any content is returned.
+	head, _ := reader.Peek(8192)
+	if strings.IndexByte(string(head), 0) >= 0 {
+		if st.bytesRead >= searchMaxBytes {
+			st.out.Truncated = true
+		}
+		return nil
+	}
+	scan := bufio.NewScanner(reader)
+	// One byte beyond the per-file limit leaves the scanner room to observe
+	// EOF for a final line that fills the file exactly; at 2 MiB it otherwise
+	// reports "token too long" and drops the match.
+	scan.Buffer(make([]byte, 4096), searchMaxFileSize+1)
+	line := 0
+	hits := 0
+	for scan.Scan() {
+		if st.ctx.Err() != nil {
+			st.out.Truncated = true
+			return nil
+		}
+		line++
+		text := scan.Text()
+		folded := strings.ToLower(text)
+		if strings.Contains(folded, st.needle) {
+			runes := []rune(text)
+			at := strings.Index(folded, st.needle)
+			start := max(0, utf8.RuneCountInString(folded[:at])-120)
+			st.out.Items = append(st.out.Items, explorerEntry{Name: d.Name(), Path: path, Line: line, Text: string(runes[start:min(len(runes), start+300)])})
+			hits++
+			if len(st.out.Items) >= searchMaxHits || hits >= searchMaxFileHits {
+				st.out.Truncated = true
+				break
+			}
+		}
+	}
+	if scan.Err() != nil {
+		st.out.Truncated = true
+	}
+	if st.ctx.Err() != nil || st.bytesRead >= searchMaxBytes {
+		st.out.Truncated = true
+	}
+	return nil
+}

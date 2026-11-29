@@ -1,0 +1,745 @@
+{
+"source": "synthetic layout with the shape of a bare-main workspace (FT106-01); placeholder names, .git kinds only",
+"entries": [
+{
+"path": ".claude",
+"git": ""
+},
+{
+"path": ".codex",
+"git": ""
+},
+{
+"path": ".cursor",
+"git": ""
+},
+{
+"path": ".grok",
+"git": ""
+},
+{
+"path": ".ext-cli",
+"git": ""
+},
+{
+"path": ".workflow",
+"git": ""
+},
+{
+"path": ".trae",
+"git": ""
+},
+{
+"path": ".trae-cn",
+"git": ""
+},
+{
+"path": "log",
+"git": ""
+},
+{
+"path": "memory",
+"git": ""
+},
+{
+"path": "repos",
+"git": ""
+},
+{
+"path": "workspace",
+"git": ""
+},
+{
+"path": "repos/repo-01",
+"git": ""
+},
+{
+"path": "repos/repo-01/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-01/worktrees",
+"git": ""
+},
+{
+"path": "repos/repo-01/worktrees/wt-01",
+"git": ""
+},
+{
+"path": "repos/repo-02",
+"git": ""
+},
+{
+"path": "repos/repo-02/dir-01",
+"git": ""
+},
+{
+"path": "repos/repo-02/dir-02",
+"git": ""
+},
+{
+"path": "repos/repo-02/dir-03",
+"git": ""
+},
+{
+"path": "repos/repo-02/dir-04",
+"git": ""
+},
+{
+"path": "repos/repo-02/dir-05",
+"git": ""
+},
+{
+"path": "repos/repo-02/main",
+"git": ""
+},
+{
+"path": "repos/repo-02/worktrees",
+"git": ""
+},
+{
+"path": "repos/repo-02/worktrees/wt-02",
+"git": "worktree"
+},
+{
+"path": "repos/repo-02/worktrees/wt-03",
+"git": "worktree"
+},
+{
+"path": "repos/repo-03",
+"git": ""
+},
+{
+"path": "repos/repo-03/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-04",
+"git": ""
+},
+{
+"path": "repos/repo-04/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-04/worktrees",
+"git": ""
+},
+{
+"path": "repos/repo-04/worktrees/wt-04",
+"git": "worktree"
+},
+{
+"path": "repos/repo-04/worktrees/wt-05",
+"git": "worktree"
+},
+{
+"path": "repos/repo-05",
+"git": ""
+},
+{
+"path": "repos/repo-05/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-06",
+"git": ""
+},
+{
+"path": "repos/repo-06/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-07",
+"git": ""
+},
+{
+"path": "repos/repo-07/dir-06",
+"git": "worktree"
+},
+{
+"path": "repos/repo-07/dir-07",
+"git": "worktree"
+},
+{
+"path": "repos/repo-07/dir-08",
+"git": "worktree"
+},
+{
+"path": "repos/repo-07/dir-09",
+"git": "worktree"
+},
+{
+"path": "repos/repo-07/dir-10",
+"git": "worktree"
+},
+{
+"path": "repos/repo-07/dir-11",
+"git": "worktree"
+},
+{
+"path": "repos/repo-07/dir-12",
+"git": "worktree"
+},
+{
+"path": "repos/repo-07/dir-13",
+"git": "worktree"
+},
+{
+"path": "repos/repo-07/dir-14",
+"git": "worktree"
+},
+{
+"path": "repos/repo-07/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-07/worktrees",
+"git": ""
+},
+{
+"path": "repos/repo-07/worktrees/wt-06",
+"git": "worktree"
+},
+{
+"path": "repos/repo-07/worktrees/wt-07",
+"git": "worktree"
+},
+{
+"path": "repos/main",
+"git": ""
+},
+{
+"path": "repos/main/module-01",
+"git": ""
+},
+{
+"path": "repos/main/module-02",
+"git": "repo"
+},
+{
+"path": "repos/main/module-03",
+"git": "repo"
+},
+{
+"path": "repos/main/module-04",
+"git": "repo"
+},
+{
+"path": "repos/main/module-05",
+"git": "repo"
+},
+{
+"path": "repos/main/module-06",
+"git": "repo"
+},
+{
+"path": "repos/main/module-07",
+"git": "repo"
+},
+{
+"path": "repos/main/module-08",
+"git": "repo"
+},
+{
+"path": "repos/main/module-09",
+"git": "repo"
+},
+{
+"path": "repos/main/module-10",
+"git": "repo"
+},
+{
+"path": "repos/main/module-11",
+"git": "repo"
+},
+{
+"path": "repos/main/module-12",
+"git": "repo"
+},
+{
+"path": "repos/main/module-13",
+"git": "repo"
+},
+{
+"path": "repos/main/module-14",
+"git": "repo"
+},
+{
+"path": "repos/main/module-15",
+"git": "repo"
+},
+{
+"path": "repos/main/module-16",
+"git": "repo"
+},
+{
+"path": "repos/main/module-17",
+"git": "repo"
+},
+{
+"path": "repos/main/module-18",
+"git": "repo"
+},
+{
+"path": "repos/main/module-19",
+"git": "repo"
+},
+{
+"path": "repos/main/module-20",
+"git": "repo"
+},
+{
+"path": "repos/main/module-21",
+"git": "repo"
+},
+{
+"path": "repos/main/module-22",
+"git": "repo"
+},
+{
+"path": "repos/main/module-23",
+"git": "repo"
+},
+{
+"path": "repos/main/module-24",
+"git": "repo"
+},
+{
+"path": "repos/main/module-25",
+"git": "repo"
+},
+{
+"path": "repos/main/module-26",
+"git": "repo"
+},
+{
+"path": "repos/main/module-27",
+"git": "repo"
+},
+{
+"path": "repos/main/module-28",
+"git": "repo"
+},
+{
+"path": "repos/main/module-29",
+"git": "repo"
+},
+{
+"path": "repos/main/module-30",
+"git": "repo"
+},
+{
+"path": "repos/main/module-31",
+"git": "repo"
+},
+{
+"path": "repos/main/module-32",
+"git": "repo"
+},
+{
+"path": "repos/main/module-33",
+"git": "repo"
+},
+{
+"path": "repos/main/module-34",
+"git": "repo"
+},
+{
+"path": "repos/main/module-35",
+"git": "repo"
+},
+{
+"path": "repos/main/module-36",
+"git": "repo"
+},
+{
+"path": "repos/main/module-37",
+"git": "repo"
+},
+{
+"path": "repos/main/module-38",
+"git": "repo"
+},
+{
+"path": "repos/main/module-39",
+"git": "repo"
+},
+{
+"path": "repos/main/module-40",
+"git": "repo"
+},
+{
+"path": "repos/main/module-41",
+"git": "repo"
+},
+{
+"path": "repos/main/module-42",
+"git": "repo"
+},
+{
+"path": "repos/main/module-43",
+"git": "repo"
+},
+{
+"path": "repos/main/module-44",
+"git": "repo"
+},
+{
+"path": "repos/main/module-45",
+"git": "repo"
+},
+{
+"path": "repos/main/module-46",
+"git": "repo"
+},
+{
+"path": "repos/main/module-47",
+"git": "repo"
+},
+{
+"path": "repos/main/module-48",
+"git": "repo"
+},
+{
+"path": "repos/main/module-49",
+"git": ""
+},
+{
+"path": "repos/main/module-50",
+"git": ""
+},
+{
+"path": "repos/main/module-51",
+"git": "repo"
+},
+{
+"path": "repos/main/module-52",
+"git": ""
+},
+{
+"path": "repos/main/module-53",
+"git": ""
+},
+{
+"path": "repos/main/module-54",
+"git": ""
+},
+{
+"path": "repos/main/module-55",
+"git": ""
+},
+{
+"path": "repos/main/module-56",
+"git": "repo"
+},
+{
+"path": "repos/main/module-57",
+"git": "repo"
+},
+{
+"path": "repos/main/module-58",
+"git": "repo"
+},
+{
+"path": "repos/main/module-59",
+"git": "repo"
+},
+{
+"path": "repos/main/module-60",
+"git": "repo"
+},
+{
+"path": "repos/main/module-61",
+"git": "repo"
+},
+{
+"path": "repos/main/module-62",
+"git": "repo"
+},
+{
+"path": "repos/main/module-63",
+"git": "repo"
+},
+{
+"path": "repos/main/module-64",
+"git": "repo"
+},
+{
+"path": "repos/main/module-65",
+"git": "repo"
+},
+{
+"path": "repos/main/module-66",
+"git": "repo"
+},
+{
+"path": "repos/main/module-67",
+"git": ""
+},
+{
+"path": "repos/main/module-68",
+"git": ""
+},
+{
+"path": "repos/main/module-69",
+"git": ""
+},
+{
+"path": "repos/main/module-70",
+"git": "repo"
+},
+{
+"path": "repos/main/module-71",
+"git": "repo"
+},
+{
+"path": "repos/main/module-72",
+"git": ""
+},
+{
+"path": "repos/main/module-73",
+"git": ""
+},
+{
+"path": "repos/main/module-74",
+"git": ""
+},
+{
+"path": "repos/main/module-75",
+"git": ""
+},
+{
+"path": "repos/main/module-76",
+"git": "repo"
+},
+{
+"path": "repos/main/module-77",
+"git": ""
+},
+{
+"path": "repos/repo-08",
+"git": ""
+},
+{
+"path": "repos/repo-08/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-08/worktrees",
+"git": ""
+},
+{
+"path": "repos/repo-08/worktrees/wt-08",
+"git": "worktree"
+},
+{
+"path": "repos/repo-08/worktrees/wt-09",
+"git": "worktree"
+},
+{
+"path": "repos/repo-09",
+"git": ""
+},
+{
+"path": "repos/repo-09/main",
+"git": ""
+},
+{
+"path": "repos/repo-10",
+"git": ""
+},
+{
+"path": "repos/repo-10/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-10/worktrees",
+"git": ""
+},
+{
+"path": "repos/repo-10/worktrees/wt-10",
+"git": "worktree"
+},
+{
+"path": "repos/repo-10/worktrees/wt-11",
+"git": "worktree"
+},
+{
+"path": "repos/repo-11",
+"git": ""
+},
+{
+"path": "repos/repo-11/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-11/worktrees",
+"git": ""
+},
+{
+"path": "repos/repo-11/worktrees/wt-10",
+"git": "worktree"
+},
+{
+"path": "repos/repo-11/worktrees/wt-11",
+"git": "worktree"
+},
+{
+"path": "repos/repo-12",
+"git": ""
+},
+{
+"path": "repos/repo-12/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-13",
+"git": ""
+},
+{
+"path": "repos/repo-13/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-14",
+"git": ""
+},
+{
+"path": "repos/repo-14/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-15",
+"git": ""
+},
+{
+"path": "repos/repo-15/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-16",
+"git": ""
+},
+{
+"path": "repos/repo-16/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-17",
+"git": ""
+},
+{
+"path": "repos/repo-17/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-18",
+"git": ""
+},
+{
+"path": "repos/repo-18/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-19",
+"git": ""
+},
+{
+"path": "repos/repo-19/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-20",
+"git": ""
+},
+{
+"path": "repos/repo-20/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-21",
+"git": ""
+},
+{
+"path": "repos/repo-21/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-22",
+"git": ""
+},
+{
+"path": "repos/repo-22/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-23",
+"git": ""
+},
+{
+"path": "repos/repo-23/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-23/worktrees",
+"git": ""
+},
+{
+"path": "repos/repo-23/worktrees/wt-12",
+"git": "worktree"
+},
+{
+"path": "repos/repo-23/worktrees/wt-13",
+"git": "worktree"
+},
+{
+"path": "repos/repo-24",
+"git": ""
+},
+{
+"path": "repos/repo-24/worktrees",
+"git": ""
+},
+{
+"path": "repos/repo-24/worktrees/wt-14",
+"git": "repo"
+},
+{
+"path": "repos/repo-25",
+"git": ""
+},
+{
+"path": "repos/repo-25/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-25/worktrees",
+"git": ""
+},
+{
+"path": "repos/repo-25/worktrees/wt-15",
+"git": "worktree"
+},
+{
+"path": "repos/repo-25/worktrees/wt-16",
+"git": "worktree"
+},
+{
+"path": "repos/repo-26",
+"git": ""
+},
+{
+"path": "repos/repo-26/main",
+"git": "repo"
+},
+{
+"path": "repos/repo-26/worktrees",
+"git": ""
+},
+{
+"path": "repos/repo-26/worktrees/wt-17",
+"git": "worktree"
+}
+]
+}

@@ -1,0 +1,18 @@
+{
+  "name": "loom-browser-dogfood",
+  "private": true,
+  "version": "1.50.0",
+  "description": "Opt-in real component library browser Agent dogfood; dependencies live outside the repository",
+  "dependencies": {
+    "@arco-design/web-react": "2.66.18",
+    "@douyinfe/semi-ui": "2.104.0",
+    "antd": "5.29.3",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "react-quill": "2.0.0",
+    "@dnd-kit/core": "6.3.1",
+    "@dnd-kit/sortable": "10.0.0",
+    "@dnd-kit/utilities": "3.2.2",
+    "esbuild": "0.28.2"
+  }
+}

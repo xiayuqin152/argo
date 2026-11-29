@@ -1,0 +1,268 @@
+/*
+ * Orca design tokens and key component styles (excerpt, de-minified by hand).
+ *
+ * Source:  Orca v1.4.240 (stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.
+ *          /srv/data/orca/releases/v1.4.240/squashfs-root/resources/app.asar
+ *   CSS:   out/renderer/assets/client-Bx86HegP.css        (Tailwind v4.3.3 build, shadcn-style tokens)
+ *   JS:    out/renderer/assets/client-creation-action-error-CE68owyn.js  (tab bar / tab item class strings)
+ *          out/renderer/assets/open-standalone-terminal-Yvpnaa93.js      (agent status indicator)
+ *          out/renderer/assets/ghostty-*.js / App-*.js                   (terminal themes)
+ *          out/shared/constants.js, out/shared/default-global-settings.js (sizes, fonts, defaults)
+ * Values below are copied verbatim unless marked "derived". Tailwind utility
+ * classes from JSX are translated to plain CSS (1 Tailwind unit = 0.25rem = 4px).
+ */
+
+/* ------------------------------------------------------------------ */
+/* 1. Base: font, radius (client-Bx86HegP.css :root)                   */
+/* ------------------------------------------------------------------ */
+:root {
+  --app-font-family: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; /* Geist-Variable.woff2 is bundled (OFL-1.1) */
+  --font-sans: var(--app-font-family);
+  --font-mono: "SF Mono", SFMono-Regular, ui-monospace, "Cascadia Code", Menlo, Consolas, "Liberation Mono", monospace;
+  --radius: .625rem;                           /* 10px */
+  --radius-xs: .125rem;                        /* 2px  */
+  --radius-sm: calc(var(--radius) * .6);       /* 6px  */
+  --radius-md: calc(var(--radius) * .8);       /* 8px  (Tailwind rounded-md, used by most buttons/rows) */
+  --radius-lg: var(--radius);                  /* 10px */
+  --radius-xl: calc(var(--radius) * 1.4);      /* 14px */
+
+  /* type scale (Tailwind + Orca additions) */
+  --text-3xs: .625rem;   /* 10px */
+  --text-2xs: .6875rem;  /* 11px */
+  --text-xs: .75rem;     /* 12px: tabs, status bar, sidebar meta */
+  --text-sm: .875rem;    /* 14px */
+  --shadow-floating: 0 10px 24px #0000002e;
+  --default-transition-duration: .15s;
+  --default-transition-timing-function: cubic-bezier(.4, 0, .2, 1);
+}
+body {
+  background-color: var(--background);
+  color: var(--foreground);
+  font-family: var(--app-font-family);
+  letter-spacing: .01em;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ------------------------------------------------------------------ */
+/* 2. Semantic colors, light (:root)                                    */
+/* ------------------------------------------------------------------ */
+:root {
+  --background: #fff;  --foreground: #0a0a0a;  --editor-surface: #fff;
+  --card: #fff;        --card-foreground: #0a0a0a;
+  --popover: #fff;     --popover-foreground: #0a0a0a;
+  --primary: #171717;  --primary-foreground: #fafafa;
+  --secondary: #f5f5f5; --muted: #f5f5f5; --muted-foreground: #737373;
+  --accent: #f5f5f5;   --accent-foreground: #171717;
+  --border: #e5e5e5;   --input: #e5e5e5;  --ring: #a1a1a1;
+  --destructive: #e40014;
+
+  /* left worktree/workspace list (Orca calls it the worktree sidebar) */
+  --worktree-sidebar: #f5f5f5; --worktree-sidebar-foreground: #0a0a0a;
+  --worktree-sidebar-accent: #eaeaea; --worktree-sidebar-border: #e5e5e5; --worktree-sidebar-ring: #a1a1a1;
+  /* right panel (explorer / search / git) */
+  --sidebar: #fafafa; --sidebar-foreground: #0a0a0a; --sidebar-primary: #171717;
+  --sidebar-accent: #f5f5f5; --sidebar-border: #e5e5e5; --sidebar-ring: #a1a1a1;
+
+  /* agent + status */
+  --agent-working: var(--color-yellow-500);      /* #edb200 */
+  --agent-question: var(--color-orange-600);     /* #f05100 */
+  --agent-question-text: var(--color-orange-700);
+  --status-success: #15803d;
+  --status-warning: #ca8a04;
+  --terminal-pane-locate: var(--color-blue-600); /* #155dfc */
+  --ai-action-accent: var(--color-violet-500);   /* #8d54ff */
+  --workspace-status-progress: #d4a300;
+  --workspace-status-review: #16a34a;
+  --workspace-status-done: #c7a594;
+  --tab-group-split-divider: #868690;
+  --tab-group-split-divider-strong: #71717a;
+}
+
+/* ------------------------------------------------------------------ */
+/* 3. Semantic colors, dark (.dark)  <- what the user sees daily        */
+/* ------------------------------------------------------------------ */
+.dark {
+  --background: #0a0a0a;  --foreground: #fafafa;  --editor-surface: #1e1e1e;
+  --card: #171717;        --card-foreground: #fafafa;   /* tab bar, status bar, titlebar (--bg-titlebar falls back to --card) */
+  --popover: #171717;     --popover-foreground: #fafafa;
+  --primary: #e5e5e5;     --primary-foreground: #171717;
+  --secondary: #262626;   --muted: #262626;  --muted-foreground: #a1a1a1;
+  --accent: #404040;      --accent-foreground: #fafafa;
+  --border: #ffffff12;    /* white 7% */
+  --input: #ffffff26;     /* white 15% */
+  --ring: #737373;
+  --destructive: #ff6568;
+
+  --worktree-sidebar: #2a2a2a; --worktree-sidebar-foreground: #fafafa;
+  --worktree-sidebar-accent: #353535; --worktree-sidebar-border: #ffffff12; --worktree-sidebar-ring: #737373;
+  --sidebar: #171717; --sidebar-foreground: #fafafa; --sidebar-primary: #1447e6;
+  --sidebar-accent: #262626; --sidebar-border: #ffffff12; --sidebar-ring: #525252;
+
+  --agent-working: var(--color-yellow-500);      /* #edb200 (not overridden in dark) */
+  --agent-question: var(--color-orange-500);     /* #fe6e00 */
+  --agent-question-text: var(--color-orange-300);/* #ffb96d */
+  --status-success: #86efac;
+  --status-warning: #eab308;
+  --terminal-pane-locate: var(--color-blue-400); /* #54a2ff */
+  --ai-action-accent: var(--color-violet-400);   /* #a685ff */
+  --tab-group-split-divider: #71717a;
+  --tab-group-split-divider-strong: #a1a1aa;
+
+  /* terminal pane title bar on a dark terminal */
+  --terminal-pane-title-on-dark-fg: #ffffff85;
+  --terminal-pane-title-on-dark-input-bg: #ffffff0a;
+  --terminal-pane-title-on-dark-separator: #ffffff0f;
+}
+
+/* Tailwind palette entries Orca's components reference directly (sRGB fallbacks) */
+:root {
+  --color-red-500: #fb2c36;     --color-orange-400: #ff8b1a;  --color-orange-500: #fe6e00;
+  --color-amber-400: #fcbb00;   --color-amber-500: #f99c00;   --color-yellow-500: #edb200;
+  --color-emerald-400: #00d294; --color-emerald-500: #00bb7f; --color-green-500: #00c758;
+  --color-blue-400: #54a2ff;    --color-blue-500: #3080ff;    --color-violet-400: #a685ff;
+  --color-neutral-500: #737373; --color-zinc-700: #3f3f46;
+}
+
+/* Repo badge colors (out/shared/constants.js REPO_COLORS) */
+:root {
+  --repo-neutral: #737373; --repo-red: #ef4444; --repo-orange: #f97316; --repo-yellow: #eab308;
+  --repo-green: #22c55e;   --repo-teal: #14b8a6; --repo-purple: #8b5cf6; --repo-pink: #ec4899;
+}
+
+/* ------------------------------------------------------------------ */
+/* 4. Layout sizes (constants.js getDefaultUIState + JSX classes)       */
+/* ------------------------------------------------------------------ */
+:root {
+  --orca-left-sidebar-width: 280px;   /* sidebarWidth default */
+  --orca-right-sidebar-width: 350px;  /* rightSidebarWidth default */
+  --orca-tabbar-height: 36px;         /* `flex h-[36px] shrink-0 items-stretch border-b border-border bg-card` */
+  --orca-right-header-height: 36px;   /* `h-[36px] min-h-[36px] px-3 border-b border-border` */
+  --orca-statusbar-height: 24px;      /* `h-6 min-h-[24px] px-3 gap-4 border-t border-border bg-[var(--bg-titlebar,var(--card))] text-xs` */
+  --orca-activity-bar-width: 40px;    /* `w-10 min-w-[40px] bg-sidebar border-l border-border` */
+  --orca-tab-width: 180px;            /* `w-[180px] min-w-[72px] min-[1280px]:w-[220px]` */
+  --orca-tab-width-wide: 220px;       /* viewport >= 1280px */
+  --orca-sidebar-row-height: 28px;    /* `h-7 ... rounded-md` (compact: 26px) */
+  --orca-terminal-font-size: 14px;    /* default-global-settings terminalFontSize */
+  --orca-inactive-pane-opacity: .9;   /* terminalInactivePaneOpacity, 140ms transition */
+}
+
+/* ------------------------------------------------------------------ */
+/* 5. Tab bar (TabBar / sortable-tab, translated from JSX)              */
+/* ------------------------------------------------------------------ */
+.orca-tabbar {               /* h-[36px] flex items-stretch border-b border-border bg-card */
+  height: 36px; display: flex; align-items: stretch;
+  border-bottom: 1px solid var(--border); background: var(--card);
+}
+.orca-tab {                  /* group relative flex items-center h-full px-1.5 text-xs + border-t border-r border-border */
+  position: relative; display: flex; align-items: center; height: 100%;
+  width: 180px; min-width: 72px; padding: 0 6px; font-size: 12px;
+  border-top: 1px solid var(--border); border-right: 1px solid var(--border);
+  background: var(--card); color: var(--muted-foreground); cursor: pointer; user-select: none;
+}
+.orca-tab:hover { color: var(--foreground); }
+.orca-tab[data-active="true"] {
+  background: color-mix(in srgb, var(--foreground) 6%, var(--card));   /* dark: ~#242424 */
+  color: var(--foreground);
+}
+.orca-tab[data-active="true"]::after {   /* 2px underline in foreground color */
+  content: ""; position: absolute; inset: auto 0 0 0; height: 2px; background: var(--foreground); z-index: 20;
+}
+.orca-tab[data-unread="true"]::before {  /* finished-while-away: bg-amber-500/10 wash + amber bell icon */
+  content: ""; position: absolute; inset: 0; background: rgb(249 156 0 / .10); pointer-events: none;
+}
+.orca-tab .title { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.orca-tab .leading-icon { margin-right: 4px; }      /* agent icon 12px, or status indicator + agent icon */
+.orca-tab-new {              /* ml-2 my-auto flex h-7 w-7 rounded-md text-muted-foreground hover:bg-accent/50 */
+  margin-left: 8px; align-self: center; width: 28px; height: 28px; border-radius: 8px;
+  display: flex; align-items: center; justify-content: center; color: var(--muted-foreground);
+}
+.orca-tab-new:hover { background: color-mix(in oklab, var(--accent) 50%, transparent); color: var(--foreground); }
+/* overflow: strip scrolls horizontally with hidden scrollbar and 1.5rem fade masks at the edges */
+.terminal-tab-strip { scrollbar-width: none; }
+.terminal-tab-strip--fade-start.terminal-tab-strip--fade-end {
+  mask-image: linear-gradient(90deg, #0000, #000 1.5rem calc(100% - 1.5rem), #0000);
+}
+/* drag-to-split / drop target */
+.pane-drop-overlay, .tab-drop-overlay {
+  z-index: 9999; pointer-events: none; background: #3b82f633; border: 2px solid #3b82f680; border-radius: 4px; position: absolute;
+}
+
+/* ------------------------------------------------------------------ */
+/* 6. Terminal panes (client-Bx86HegP.css, verbatim)                    */
+/* ------------------------------------------------------------------ */
+.pane-divider.is-vertical, .pane-divider.is-horizontal { --divider-thickness: 4px; background: 0 0 !important; }
+.pane-divider:after {
+  content: ""; background: var(--orca-terminal-divider-color, transparent);  /* JS default #3f3f46 */
+  border-radius: 1px; transition: background .1s; position: absolute;
+}
+.pane-divider.is-vertical:after { top: calc(-1 * var(--divider-extension, 5px)); bottom: calc(-1 * var(--divider-extension, 5px)); width: var(--divider-thickness); left: 50%; transform: translate(-50%); }
+.pane-divider.is-horizontal:after { left: calc(-1 * var(--divider-extension, 5px)); right: calc(-1 * var(--divider-extension, 5px)); height: var(--divider-thickness); top: 50%; transform: translateY(-50%); }
+.pane-divider:hover:after, .pane-divider.is-dragging:after {
+  background: var(--orca-terminal-divider-color-strong, var(--orca-terminal-divider-color, transparent));
+}
+.pane-drag-handle {        /* appears on hover at the top of a pane when there are 2+ panes */
+  pointer-events: none; z-index: 10; cursor: grab; opacity: 0; background: #ffffff26;
+  justify-content: center; align-items: center; height: 12px; transition: opacity .15s;
+  display: flex; position: absolute; top: 0; left: 0; right: 0;
+}
+.pane-drag-handle:after { content: "···"; letter-spacing: 1px; color: #ffffff73; font-size: 10px; line-height: 1; }
+.has-multiple-panes .pane-drag-handle { pointer-events: auto; }
+.has-multiple-panes .pane-drag-handle:hover { opacity: 1; }
+.xterm .xterm-scrollable-element > .xterm-scrollbar > .xterm-slider { border-radius: 4px; }
+
+/* Default dark terminal theme: "Ghostty Default Style Dark" (light: "Builtin Tango Light") */
+:root {
+  --term-bg: #282c34; --term-fg: #ffffff; --term-cursor: #ffffff; --term-selection: #5a7898;
+  --ansi-0: #1d1f21; --ansi-1: #cc6666; --ansi-2: #b5bd68; --ansi-3: #f0c674;
+  --ansi-4: #81a2be; --ansi-5: #b294bb; --ansi-6: #8abeb7; --ansi-7: #c5c8c6;
+  --ansi-8: #666666; --ansi-9: #d54e53; --ansi-10: #b9ca4a; --ansi-11: #e7c547;
+  --ansi-12: #7aa6da; --ansi-13: #c397d8; --ansi-14: #70c0b1; --ansi-15: #eaeaea;
+}
+
+/* ------------------------------------------------------------------ */
+/* 7. Worktree (workspace) cards in the left sidebar (verbatim, dark)   */
+/* ------------------------------------------------------------------ */
+[data-worktree-card-surface][data-worktree-card-selected]:not([data-worktree-card-active]) {
+  border-color: color-mix(in oklab, var(--worktree-sidebar-ring) 35%, transparent);
+  background-color: color-mix(in oklab, var(--worktree-sidebar-accent) 70%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--worktree-sidebar-ring) 30%, transparent);
+}
+.dark [data-worktree-card-surface][data-worktree-card-active=primary] {
+  border-color: color-mix(in srgb, var(--worktree-sidebar-foreground) 18%, var(--worktree-sidebar-border));
+  background: color-mix(in srgb, var(--worktree-sidebar-foreground) 10%, transparent);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--worktree-sidebar-foreground) 3%, transparent);
+}
+/* section header (e.g. "Workspaces", "Pinned", "In progress"): */
+.orca-section-header { padding: 10px 8px 4px; font-size: 11px; font-weight: 600; letter-spacing: .05em; color: var(--muted-foreground); }
+/* sidebar row: h-7 rounded-md pr-2.5, hover bg-worktree-sidebar-accent */
+.orca-sidebar-row { height: 28px; border-radius: 8px; padding-right: 10px; display: flex; align-items: center; }
+.orca-sidebar-row:hover { background: var(--worktree-sidebar-accent); }
+/* small count pill next to section titles */
+.orca-count-pill { border-radius: 9999px; background: var(--worktree-sidebar-accent); padding: 2px 8px; font-size: 10px; font-weight: 500; color: var(--muted-foreground); }
+
+/* ------------------------------------------------------------------ */
+/* 8. Agent status indicator (open-standalone-terminal-*.js `yn`)       */
+/*    size md: 12px box / 8px dot; sm: 10px box / 6px dot               */
+/* ------------------------------------------------------------------ */
+.agent-working-spinner {   /* working: ring spinner, 2px border, top transparent */
+  display: block; border-radius: 9999px; border: 2px solid var(--agent-working); border-top-color: transparent;
+  animation: agent-spinner-rotate 1s linear infinite; /* derived: Orca uses `86400s steps(1036800,end)` to rotate(86400turn) = 1 turn/s in 12 steps, startTime reset to 0 so all spinners stay in phase */
+}
+/* class names .orca-* / .agent-status--* in sections 5, 7, 8 are Loom-side names for Orca's Tailwind class strings */
+.agent-status--waiting, .agent-status--permission { color: var(--agent-question); } /* question icon */
+.agent-status--done        { color: var(--color-emerald-500); }   /* check icon #00bb7f */
+.agent-status--failed, .agent-status--blocked { background: var(--color-red-500); }   /* dot #fb2c36 */
+.agent-status--interrupted { background: var(--muted-foreground); }
+.agent-status--idle        { background: color-mix(in srgb, var(--color-neutral-500) 40%, transparent); }
+.agent-status--unverifiable{ color: var(--color-amber-500); }
+/* progress ring: 16x16 svg, r=6, stroke 3, track opacity .25; tone working=yellow, attention=orange */
+
+/* ------------------------------------------------------------------ */
+/* 9. Scrollbars                                                        */
+/* ------------------------------------------------------------------ */
+.scrollbar-sleek { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted-foreground) 34%, transparent) transparent; }
+.scrollbar-sleek::-webkit-scrollbar { width: 12px; height: 12px; }
+.scrollbar-sleek::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--muted-foreground) 28%, transparent);
+  background-clip: padding-box; border: 3px solid #0000; border-radius: 0; min-height: 28px;
+}

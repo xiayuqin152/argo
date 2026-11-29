@@ -1,0 +1,44 @@
+/* 设置 › 外观: the terminal color scheme pickers (term-theme-settings.js). */
+.set-row.scheme-row { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px 12px; }
+.scheme-row > .lbl { grid-column: 1; grid-row: 1; }
+.scheme-row > .set-reset { grid-column: 2; grid-row: 1; }
+.scheme-row > .scheme-picker { grid-column: 1 / -1; grid-row: 2; }
+/* The second picker starts a new section: the page's group rhythm (18px, rule, 12px). */
+.set-row.scheme-row + .set-row.scheme-row { margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--border); }
+.scheme-picker { display: grid; grid-template-columns: minmax(0, 1fr) 280px; grid-template-areas: "head head" "list preview"; gap: 8px 14px; }
+.scheme-picker-head { grid-area: head; display: flex; align-items: center; gap: 10px; }
+.scheme-search { flex: 0 1 240px; min-width: 120px; height: 28px; padding: 0 9px; border-radius: var(--radius-md);
+  border: 1px solid var(--input); background: var(--secondary); color: var(--foreground); font-size: var(--fs-lg); }
+.scheme-search:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+.scheme-count { color: var(--muted-foreground); font-size: var(--fs-md); font-variant-numeric: tabular-nums; }
+.scheme-list-wrap { grid-area: list; min-width: 0; }
+.scheme-list { display: flex; flex-direction: column; gap: 2px; max-height: 250px; overflow-y: auto; padding: 3px;
+  border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--secondary); }
+.scheme-opt { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 30px; padding: 0 7px; border: 1px solid transparent;
+  border-radius: var(--radius-sm); background: transparent; color: var(--foreground); font-size: var(--fs-md); text-align: left; cursor: pointer; }
+.scheme-opt:hover { background: var(--accent); }
+.scheme-opt[aria-checked="true"] { border-color: var(--ring); background: var(--accent); }
+.scheme-opt:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
+.scheme-swatch { flex: none; display: inline-flex; align-items: center; gap: 2px; height: 22px; padding: 0 5px; border: 1px solid var(--border);
+  border-radius: var(--radius-xs); font: 600 var(--fs-xs)/1 var(--font-mono); }
+.scheme-swatch i { width: 5px; height: 12px; border-radius: 1px; }
+.scheme-swatch i:first-of-type { margin-left: 3px; }
+.scheme-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scheme-badge { flex: none; padding: 1px 5px; border-radius: var(--radius-xs); background: color-mix(in srgb, var(--foreground) 9%, transparent);
+  color: var(--muted-foreground); font-size: var(--fs-xs); white-space: nowrap; }
+.scheme-empty { margin: 6px 2px 0; color: var(--muted-foreground); font-size: var(--fs-md); }
+.scheme-preview { grid-area: preview; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.scheme-preview-cap { margin: 0; color: var(--muted-foreground); font-size: var(--fs-md); }
+.scheme-preview-body { display: flex; flex: 1; min-height: 0; }
+/* The scheme paints this block with its own colors (inline styles); the page
+   scanner skips it because they are the content being previewed. */
+.term-theme-preview { flex: 1; min-width: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md);
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+/* The inline height is the line height, so the selection and the one-cell cursor fill the line like xterm's. */
+.term-preview-sel, .term-preview-cursor { display: inline-block; vertical-align: top; }
+.term-preview-sel { border-radius: 2px; }
+.term-preview-cursor { width: 1ch; }
+@media (max-width: 760px) {
+  .scheme-picker { grid-template-columns: minmax(0, 1fr); grid-template-areas: "head" "list" "preview"; }
+}
+.appearance-changing, .appearance-changing *, .appearance-changing *::before, .appearance-changing *::after { transition: none !important; }

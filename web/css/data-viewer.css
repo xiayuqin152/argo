@@ -1,0 +1,45 @@
+/* Read-only data viewer (FT41-02/03, data-viewer.js): JSON tree and text/log view. */
+.dialog.dv-dialog { width: min(1080px, 96vw); height: 84vh; }
+.dv-dialog .body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding-bottom: 12px; }
+.dv, .dv-json, .dv-text { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.dv-actions { display: flex; gap: 4px; margin-right: 6px; }
+.dv-actions .btn svg { width: 13px; height: 13px; }
+.dv-sub { font-size: var(--fs-sm); color: var(--muted-foreground); margin: -2px 0 6px; }
+.dv-bar { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.dv-find { flex: 1; min-width: 0; height: 26px; font-size: var(--fs-md); }
+.dv-count { flex: none; font-size: var(--fs-sm); color: var(--muted-foreground); font-variant-numeric: tabular-nums; min-width: 3em; text-align: right; }
+
+.dv-tree, .dv-scroll { flex: 1; min-height: 0; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-canvas); font: var(--fs-md)/20px var(--font-mono); }
+.dv-tree { padding: 4px 0; }
+.dv-row { display: flex; align-items: center; white-space: pre; padding: 0 6px 0 calc(6px + var(--d) * 16px); min-width: max-content; cursor: default; }
+.dv-row:hover { background: color-mix(in oklab, var(--foreground) 5%, transparent); }
+.dv-row:focus { outline: none; background: var(--accent-half); }
+.dv-row:focus-visible { box-shadow: inset 0 0 0 1px var(--ring); }
+.dv-tw { width: 14px; flex: none; display: inline-flex; color: var(--muted-foreground); }
+.dv-tw svg { width: 12px; height: 12px; transition: transform .12s var(--ease); }
+.dv-row[aria-expanded="true"] > .dv-tw svg { transform: rotate(90deg); }
+.dv-k { color: var(--foreground); }
+.dv-i, .dv-p, .dv-n { color: var(--muted-foreground); }
+.dv-n { margin-left: 6px; font-family: var(--app-font-family); font-size: var(--fs-sm); }
+.dv-string { color: var(--data-add); }
+.dv-number, .dv-boolean, .dv-null { color: var(--data-series); }
+.dv-tag { margin-left: 8px; padding: 0 5px; border: 1px solid var(--border); border-radius: var(--radius-xs); font: var(--fs-sm)/16px var(--app-font-family); color: var(--muted-foreground); }
+.dv-bad-row .dv-v, .dv-bad { color: var(--status-bad); }
+.dv-text > .dv-records-tree { flex: 1; min-height: 0; }
+.dv-hit { background: var(--data-match); border-radius: 2px; }
+.dv-cur { background: color-mix(in oklab, var(--data-match) 60%, transparent); }
+.dv-more { margin-left: auto; width: 20px; height: 20px; padding: 0; visibility: hidden; flex: none; }
+.dv-row:hover .dv-more, .dv-row:focus .dv-more { visibility: visible; }
+.dv-rest { margin: 2px 0 2px calc(26px + var(--d) * 16px); }
+
+.dv-lv[aria-pressed="true"].lv-error { border-color: var(--status-bad); color: var(--status-bad); }
+.dv-lv[aria-pressed="true"].lv-warn { border-color: var(--status-warn); color: var(--status-warn); }
+.dv-lines { width: max-content; min-width: 100%; padding: 4px 0; }
+.dv-line { white-space: pre; padding-right: 12px; border-left: 2px solid transparent; }
+.dv-line.lv-error { border-left-color: var(--status-bad); }
+.dv-line.lv-error .dv-tx { color: var(--status-bad); }
+.dv-line.lv-warn { border-left-color: var(--status-warn); }
+.dv-line.lv-warn .dv-tx { color: var(--status-warn); }
+.dv-line.lv-debug .dv-tx { color: var(--muted-foreground); }
+.dv-ln { display: inline-block; box-sizing: content-box; padding: 0 10px 0 6px; text-align: right; color: var(--muted-foreground); user-select: none; -webkit-user-select: none; }
+.dv-tx mark { background: var(--data-match); color: inherit; border-radius: 2px; }

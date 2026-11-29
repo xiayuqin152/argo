@@ -1,0 +1,376 @@
+// Host-bound client for every page request (U133/D41 P0).
+//
+// A client is bound to one immutable host id and is the only place in web/js
+// that touches a network primitive: fetch, WebSocket, EventSource and
+// XMLHttpRequest. The page's own daemon (`self`, or the Mac shell's stable
+// host UUID) keeps the existing leaf paths byte for byte, so a single-host
+// page sends exactly the URLs it always sent. Another host the local serve has
+// registered maps `/api/<rest>` to `/api/hosts/<id>/<rest>`.
+//
+// Nothing falls back: an unknown host is `host_unknown`, an offline one is
+// `host_offline`, and neither is ever redirected to the local daemon or to
+// `location.host`. Only a bound client may use a bare resource id; maps and
+// events elsewhere carry the host (HostScopedMap, resourceKey, workspaceKey).
+//
+// The module reads `globalThis` lazily and imports no DOM module, so
+// `node --test` can drive it.
+
+export const SELF_HOST = 'self';
+export const HOST_UNKNOWN = 'host_unknown';
+export const HOST_OFFLINE = 'host_offline';
+export const HOST_MISSING = 'host_missing';
+export const HOST_UNREACHABLE = 'host_unreachable';
+
+const SEP = '\u0000';
+const HOST_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const API_ROOT = '/api/';
+
+// A page-local computation worker, independent of terminal host routing.
+// Keep the only Worker constructor here and use the page's content URLs.
+// Inject util.asset to keep this module independent of DOM helpers. Module
+// workers receive dependency URLs separately; no host API/resource URL is accepted.
+export function createTerminalSearchWorker(asset) {
+  return new globalThis.Worker(asset('/js/termsrch-worker.js'),
+    { type: 'module', name: 'terminal-search' });
+}
+
+export class ApiError extends Error {
+  // `remoteHost` is the router's `X-Loom-Remote-Host` response header: a 401
+  // carrying this host's own id came from that dev machine; a 401 without it
+  // is the local router refusing the page's token (R4).
+  constructor(status, message, body, request = '', remoteHost = null) {
+    super(message); this.name = 'ApiError'; this.status = status; this.body = body; this.remoteHost = remoteHost;
+    this.request = request;
+    this.detail = typeof body?.detail === 'string' && body.detail ? body.detail : request;
+    this.code = typeof body?.code === 'string' ? body.code : '';
+  }
+}
+
+// A routing failure. It is an ApiError, so callers that read `.status` and
+// `.body` keep working, but it names the host and carries a stable code: an
+// unknown host is not a business 404.
+export class HostError extends ApiError {
+  constructor(code, message, hostID, status = 0) {
+    super(status, message, { hostID, code, message });
+    this.name = 'HostError';
+    this.code = code;
+    this.hostID = hostID;
+  }
+}
+
+export const isHostID = (value) => typeof value === 'string' && HOST_ID.test(value);
+
+// Accepts a host id or a `{hostID}` ref. An absent identity is host_missing;
+// nothing is guessed.
+export function hostOf(ref) {
+  const id = typeof ref === 'string' ? ref : ref && typeof ref === 'object' ? ref.hostID : undefined;
+  if (typeof id === 'string' && isHostID(id)) return id;
+  throw new HostError(HOST_MISSING, id === undefined ? '缺少宿主标识' : `宿主标识无效：${String(id)}`, String(id ?? ''), 400);
+}
+
+// ---------- composite identity ----------
+
+// Host ids are UUIDs written lowercased by the shell and the desktop registry
+// (`internal/desktop/register.go`); a page may still meet an upper-case one in
+// a hand-written focus request or an older saved value. Every comparison uses
+// this one normalized form.
+export const normHostID = (id) => String(id || '').toLowerCase();
+export const sameHostID = (a, b) => normHostID(a) === normHostID(b);
+
+export const workspaceRef = (hostID, wsID) => Object.freeze({ hostID: hostOf(hostID), wsID: String(wsID || '') });
+export const sameWorkspace = (a, b) => !!a && !!b && a.hostID === b.hostID && a.wsID === b.wsID;
+
+export const resourceKey = (hostID, kind, id) => `${hostOf(hostID)}${SEP}${String(kind || '')}${SEP}${String(id || '')}`;
+export const workspaceKey = (hostID, wsID) => `${hostOf(hostID)}${SEP}${String(wsID || '')}`;
+
+// ---------- host directory ----------
+
+function cleanEntry(raw) {
+  if (!raw || typeof raw !== 'object' || !isHostID(raw.id)) return null;
+  return {
+    id: raw.id,
+    name: typeof raw.name === 'string' && raw.name ? raw.name : raw.id,
+    kind: raw.kind === 'remote' ? 'remote' : 'local',
+    state: raw.state === 'offline' ? 'offline' : 'online',
+    capabilities: Array.isArray(raw.capabilities) ? raw.capabilities.filter((x) => typeof x === 'string') : [],
+    ...(typeof raw.editorOrigin === 'string' && raw.editorOrigin ? { editorOrigin: raw.editorOrigin } : {}),
+  };
+}
+
+export class HostDirectory {
+  constructor(list = []) {
+    this._byId = new Map();
+    for (const item of Array.isArray(list) ? list : []) {
+      const entry = cleanEntry(item);
+      if (entry && !this._byId.has(entry.id)) this._byId.set(entry.id, entry);
+    }
+  }
+  get(id) { return this._byId.get(id) || null; }
+  has(id) { return this._byId.has(id); }
+  list() { return [...this._byId.values()]; }
+}
+
+const localEntry = (id) => ({ id, name: id === SELF_HOST ? '当前服务端' : id, kind: 'local', state: 'online', capabilities: [] });
+
+// The page's own daemon. The Mac shell injects its stable host UUID before any
+// page script; a direct browser page is `self` (the server it was loaded from,
+// not the machine the browser runs on).
+let pageHost = (() => {
+  const id = globalThis.window?.loomNative?.hostID;
+  return isHostID(id) ? id : SELF_HOST;
+})();
+let directory = new HostDirectory([localEntry(pageHost)]);
+let active = pageHost;
+const clients = new Map();
+
+export const pageHostID = () => pageHost;
+// The origin that serves this page. Host-client is the only module allowed to
+// read `location`; the editor path uses it to refuse an E_host equal to the
+// page's own origin.
+export const pageOrigin = () => (typeof globalThis.location?.origin === 'string' ? globalThis.location.origin : '');
+export const activeHostID = () => active;
+export const hostDirectory = () => directory;
+
+// The directory always contains the page's own daemon. `/api/hosts` entries
+// (local serve) add the other registered hosts.
+export function setHostDirectory(list) {
+  const next = new HostDirectory(list);
+  directory = next.has(pageHost) ? next : new HostDirectory([localEntry(pageHost), ...next.list()]);
+  return directory;
+}
+
+// Boot and tests only: the identity of the daemon serving this page.
+export function setPageHost(id) {
+  const next = hostOf(id);
+  if (active === pageHost) active = next;
+  pageHost = next;
+  directory = new HostDirectory([localEntry(next), ...directory.list().filter((h) => h.id !== next)]);
+  return pageHost;
+}
+
+// The host whose workspace the page currently shows. A host that is not in the
+// directory is refused; an offline one is allowed so the page can say so.
+export function setActiveHost(id) {
+  const next = hostOf(id);
+  if (!directory.has(next)) throw new HostError(HOST_UNKNOWN, `未知宿主：${next}；重新读取远程目录后再试`, next, 404);
+  active = next;
+  return active;
+}
+
+// An immutable client for one host. Routing is decided per call from the
+// current directory, never from a "current host".
+export function client(hostRef) {
+  const id = hostOf(hostRef);
+  let c = clients.get(id);
+  if (!c) { c = new HostClient(id); clients.set(id, c); }
+  return c;
+}
+export const clientFor = client;
+export const activeClient = () => client(active);
+
+// ---------- host-scoped collections ----------
+
+// A Map keyed by the current host. Call sites keep bare resource ids: two hosts
+// may return the same terminal id, agent run, browser tab or absolute path
+// without colliding, and every read, write, iteration and `clear()` sees only
+// the selected host's entries. `bound(hostID)` is the explicit view for work
+// that started under another host and finishes after the page moved.
+const EMPTY = new Map();
+export class HostScopedMap {
+  constructor(host = activeHostID, entries = [], byHost = new Map()) {
+    this._host = typeof host === 'function' ? host : () => host;
+    this._byHost = byHost;
+    for (const [k, v] of entries) this.set(k, v);
+  }
+  _read() { return this._byHost.get(this._host()) || EMPTY; }
+  _write() {
+    const id = this._host();
+    let m = this._byHost.get(id);
+    if (!m) { m = new Map(); this._byHost.set(id, m); }
+    return m;
+  }
+  get size() { return this._read().size; }
+  get(key) { return this._read().get(key); }
+  has(key) { return this._read().has(key); }
+  set(key, value) { this._write().set(key, value); return this; }
+  delete(key) { return this._read().delete(key); }
+  clear() { this._read().clear(); }
+  keys() { return this._read().keys(); }
+  values() { return this._read().values(); }
+  entries() { return this._read().entries(); }
+  forEach(fn, thisArg) { this._read().forEach((v, k) => fn.call(thisArg, v, k, this)); }
+  [Symbol.iterator]() { return this._read().entries(); }
+  bound(hostID) { const id = hostOf(hostID); return new HostScopedMap(() => id, [], this._byHost); }
+  hosts() { return [...this._byHost.keys()]; }
+}
+
+export class HostScopedSet {
+  constructor(host = activeHostID, values = [], byHost = new Map()) {
+    this._host = typeof host === 'function' ? host : () => host;
+    this._byHost = byHost;
+    for (const v of values) this.add(v);
+  }
+  _read() { return this._byHost.get(this._host()) || EMPTY; }
+  _write() {
+    const id = this._host();
+    let s = this._byHost.get(id);
+    if (!s) { s = new Set(); this._byHost.set(id, s); }
+    return s;
+  }
+  get size() { return this._read().size; }
+  has(key) { return this._read().has(key); }
+  add(key) { this._write().add(key); return this; }
+  delete(key) { return this._read().delete(key); }
+  clear() { this._read().clear(); }
+  values() { return this._read().keys(); }
+  keys() { return this._read().keys(); }
+  [Symbol.iterator]() { return this._read().keys(); }
+  bound(hostID) { const id = hostOf(hostID); return new HostScopedSet(() => id, [], this._byHost); }
+  hosts() { return [...this._byHost.keys()]; }
+}
+
+// ---------- client ----------
+
+export class HostClient {
+  constructor(hostID) {
+    this.hostID = hostOf(hostID);
+  }
+
+  // `{leaf}` for the page's own daemon (and any local entry the directory
+  // names); a remote host must be known and online. Throws, never guesses.
+  get route() {
+    const id = this.hostID;
+    if (id === pageHost) return { leaf: true };
+    const entry = directory.get(id);
+    if (!entry) throw new HostError(HOST_UNKNOWN, `未知宿主：${id}；重新读取远程目录后再试`, id, 404);
+    if (entry.kind === 'local') return { leaf: true };
+    if (entry.state === 'offline') throw new HostError(HOST_OFFLINE, `宿主离线：${entry.name}；在侧栏该宿主行点「重连」`, id, 503);
+    return { leaf: false };
+  }
+  get leaf() { return this.route.leaf; }
+
+  // The URL path for an `/api/...` leaf path on this host. The daemon's own
+  // host registry (`/api/hosts…`) is never reachable through a host client.
+  path(leaf) {
+    const direct = this.leafPath(leaf);
+    const { leaf: leafRoute } = this.route;
+    if (leafRoute) return direct;
+    const rest = direct.slice(API_ROOT.length - 1); // keeps the leading slash
+    return `/api/hosts/${this.hostID}${rest}`;
+  }
+
+  // The leaf URL of a resource on this host, never prefixed. Native messages
+  // name the host separately (`hostID`) and the shell routes by it; it expects
+  // `/api/image`/`/api/artifact`, not a router path. The same validation as
+  // `path()` applies (only an `/api/` resource, never the host registry).
+  leafPath(leaf) {
+    // The same routing decision as `path()`: an unknown or offline host must
+    // fail here, not be handed to the shell and time out after 8 s (N9).
+    this.route;
+    if (typeof leaf !== 'string' || !leaf.startsWith(API_ROOT)) {
+      throw new HostError(HOST_MISSING, `只接受 /api/ 路径：${String(leaf)}`, this.hostID, 400);
+    }
+    const rest = leaf.slice(API_ROOT.length - 1); // keeps the leading slash
+    if (/^\/hosts(?:[/?#]|$)/.test(rest)) {
+      throw new HostError(HOST_MISSING, '宿主登记路由不能通过宿主客户端访问', this.hostID, 400);
+    }
+    return leaf;
+  }
+
+  // A remote host's editor lives on its own loopback origin (E_host). Asking
+  // the local router creates it and makes it send the HttpOnly cookie over the
+  // native registration connection; this response carries only the public
+  // origin and expiry. `refresh` rotates the credential before it expires so a
+  // loaded workbench never meets a gap. The local daemon has no E_host.
+  async editor(force = false, headers = {}) {
+    const id = this.hostID;
+    if (id === pageHost) throw new HostError(HOST_MISSING, '本地编辑器不使用独立来源', id, 400);
+    const entry = directory.get(id);
+    if (!entry) throw new HostError(HOST_UNKNOWN, `未知宿主：${id}`, id, 404);
+    if (entry.kind === 'local') throw new HostError(HOST_MISSING, '本地编辑器不使用独立来源', id, 400);
+    if (entry.state === 'offline') throw new HostError(HOST_OFFLINE, `宿主离线：${entry.name}`, id, 503);
+    const response = await globalThis.fetch(`/api/hosts/${id}/editor${force ? '?refresh=1' : ''}`,
+      { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json', ...headers } });
+    const text = await response.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+    if (!response.ok) throw new ApiError(response.status, data?.error || data?.message || `请求失败（HTTP ${response.status}）`, data, '',
+      response.headers?.get?.('X-Loom-Remote-Host') || null);
+    return data;
+  }
+
+  // A failed routing decision rejects like any other failed request.
+  fetch(leaf, init) {
+    let url;
+    try { url = this.path(leaf); } catch (e) { return Promise.reject(Object.assign(e, { notSent: true })); }
+    const approval = /^\/api\/agent-approvals\/([A-Za-z0-9_-]{1,128})\/(approve|reject)$/.exec(leaf);
+    const native = globalThis.window?.webkit?.messageHandlers?.loomApproval;
+    if (init?.method === 'POST' && approval && native) {
+      if (init.signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+      // WebKit binds the reply to this message/document. The native handler
+      // validates the actual main-frame origin and resolves this exact host;
+      // no HTTP-token-derived session can enter that channel.
+      return Promise.resolve().then(() => native.postMessage({ hostID: this.hostID, approvalID: approval[1], action: approval[2] })).then((reply) => {
+        if (!Number.isInteger(reply?.status) || reply.status < 200 || reply.status > 599 || typeof reply.text !== 'string') {
+          throw new HostError(HOST_UNREACHABLE, '原生审批响应无效，请回读审批状态', this.hostID, 502);
+        }
+        return new Response(reply.text, { status: reply.status, headers: { 'Content-Type': 'application/json', ...(reply.status === 401 ? { 'X-Loom-Remote-Host': this.hostID } : {}) } });
+      });
+    }
+    return globalThis.fetch(url, init);
+  }
+
+  // fetchRouted fetches a URL this client already produced with path(): the
+  // page's own /api/... or this host's /api/hosts/<id>/... route. A URL of
+  // another host, the host registry, or a hand-built one is rejected, never
+  // redirected. Used for resources whose URL is an <img> source as well.
+  fetchRouted(url, init) {
+    const prefix = this.leaf ? API_ROOT : `/api/hosts/${this.hostID}/`;
+    if (typeof url !== 'string' || !url.startsWith(prefix) || (this.leaf && url.startsWith('/api/hosts'))) {
+      return Promise.reject(new HostError(HOST_MISSING, `不是这个宿主的资源：${String(url)}`, this.hostID, 400));
+    }
+    return globalThis.fetch(url, init);
+  }
+
+  wsUrl(leaf) {
+    const path = this.path(leaf);
+    const loc = globalThis.location;
+    if (!loc?.host) throw new HostError(HOST_MISSING, '页面没有可用的服务端地址', this.hostID, 0);
+    return `${loc.protocol === 'https:' ? 'wss' : 'ws'}://${loc.host}${path}`;
+  }
+
+  // `Impl` is a test seam for the socket constructor.
+  openSocket(leaf, Impl = globalThis.WebSocket) { return new Impl(this.wsUrl(leaf)); }
+  openEventSource(leaf) { return new globalThis.EventSource(this.path(leaf)); }
+
+  // An opened XMLHttpRequest, kept for upload progress and cancel.
+  openXHR(method, leaf) {
+    const url = this.path(leaf);
+    const xhr = new globalThis.XMLHttpRequest();
+    xhr.open(method, url);
+    return xhr;
+  }
+}
+
+// A path made absolute against the page, for the native shell (drag-out, Quick
+// Look). The path already carries its host route.
+export function absoluteURL(path) {
+  if (typeof globalThis.location?.href !== 'string') throw new HostError(HOST_MISSING, '没有页面地址，无法生成绝对地址', '', 400);
+  return new URL(path, globalThis.location.href).href;
+}
+
+// ---------- discovery ----------
+
+// A local serve answers `/api/hosts` with its registry; any other daemon
+// returns 404 and the page is its own single host. This is the only request
+// outside a bound client's path: it asks the page's own daemon who else exists.
+// The page reads it once at start and then through hosts.js. A failed read is an
+// error, not "no other hosts": the caller keeps the directory it has.
+export async function discoverHosts() {
+  const response = await globalThis.fetch('/api/hosts', { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } });
+  if (response.status === 404) return [];
+  if (!response.ok) throw new HostError(HOST_UNREACHABLE, `读取宿主目录失败（HTTP ${response.status}）`, '', response.status);
+  const list = await response.json();
+  if (!Array.isArray(list)) throw new HostError(HOST_UNREACHABLE, '宿主目录格式不对', '', 502);
+  return list;
+}

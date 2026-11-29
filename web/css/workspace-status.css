@@ -1,0 +1,49 @@
+/* User-owned workspace status and board. Colors come from the existing Orca
+   system-status tokens, never the Agent-derived --agent-* roles. */
+.ws-manual-status, .ov-lane, .ov-ws-card { --ws-status-color: var(--status-unknown); }
+.ws-manual-status[data-status="in-progress"], .ov-lane[data-status="in-progress"], .ov-ws-card[data-status="in-progress"] { --ws-status-color: var(--status-warn); }
+.ws-manual-status[data-status="in-review"], .ov-lane[data-status="in-review"], .ov-ws-card[data-status="in-review"] { --ws-status-color: var(--status-ok); }
+.ws-manual-status[data-status="completed"], .ov-lane[data-status="completed"], .ov-ws-card[data-status="completed"] { --ws-status-color: var(--foreground); }
+.ws-manual-status { flex: none; display: inline-flex; align-items: center; gap: 3px; max-width: 74px;
+  color: var(--foreground); font-size: var(--fs-sm); white-space: nowrap; }
+.ws-manual-status i { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--ws-status-color); }
+.ws-manual-status[data-status=""] i { background: transparent; border: 1px dashed var(--ws-status-color); }
+.ws-status-section .ws-status-select { width: 100%; }
+
+.ov-view-switch { flex: none; display: inline-flex; align-items: center; height: 28px; padding: 2px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--secondary); }
+.ov-view { display: inline-flex; align-items: center; justify-content: center; height: 22px; padding: 0 7px; border-radius: var(--radius-xs); color: var(--muted-foreground); font-size: var(--fs-sm); white-space: nowrap; }
+.ov-view[aria-pressed="true"] { background: var(--accent); color: var(--foreground); }
+.ov-view:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
+#overview .ov-body[data-mode="board"] { overflow: auto; }
+.ov-board { display: grid; grid-template-columns: repeat(5, minmax(218px, 1fr)); gap: 10px; align-items: start; min-width: 1130px; min-height: 100%; }
+.ov-lane { min-width: 0; min-height: 180px; padding: 8px; border: 1px solid var(--border); border-top: 2px solid var(--ws-status-color);
+  border-radius: var(--radius-md); background: color-mix(in srgb, var(--ws-status-color) 3%, var(--pane)); }
+.ov-lane[data-drop-target="true"] { outline: var(--ring-w) solid var(--ring); outline-offset: 2px; background: var(--accent); }
+.ov-lane-head { display: flex; align-items: center; gap: 6px; height: 24px; margin-bottom: 6px; }
+.ov-lane-head h3 { margin: 0; color: var(--foreground); font-size: var(--fs-md); font-weight: 600; }
+.ov-lane-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--ws-status-color); }
+.ov-lane[data-status=""] .ov-lane-dot { background: transparent; border: 1px dashed var(--ws-status-color); }
+.ov-lane-count { margin-left: auto; color: var(--muted-foreground); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+.ov-lane-add { flex: none; width: 22px; height: 22px; color: var(--muted-foreground); }
+.ov-lane-add:hover, .ov-lane-add:focus-visible { color: var(--foreground); }
+.ov-lane-cards { display: flex; flex-direction: column; gap: 8px; }
+.ov-lane-empty { margin: 12px 2px; color: var(--muted-foreground); font-size: var(--fs-sm); line-height: 1.5; text-align: center; }
+.ov-ws-card { display: flex; flex-direction: column; gap: 7px; min-width: 0; padding: 10px;
+  border: 1px solid var(--border); border-left: 2px solid var(--ws-status-color); border-radius: var(--radius-md);
+  background: var(--card); color: var(--foreground); cursor: grab; transition: border-color .14s var(--ease), background .14s var(--ease); }
+.ov-ws-card:hover { background: color-mix(in srgb, var(--foreground) 5%, var(--card)); }
+.ov-ws-card:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
+.ov-ws-card[data-dragging="true"] { opacity: .55; cursor: grabbing; }
+.ov-ws-card-top { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.ov-ws-open { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; color: var(--foreground); font-size: var(--fs-lg); font-weight: 600; }
+.ov-ws-open:hover { text-decoration: underline; }
+.ov-ws-more { flex: none; width: 22px; height: 22px; }
+.ov-ws-project, .ov-ws-agent { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); font-size: var(--fs-md); }
+.ov-ws-agent { display: flex; align-items: center; gap: 5px; }
+.ov-ws-agent-label { flex: none; padding: 0 4px; border: 1px solid var(--border); border-radius: var(--radius-xs); font-size: var(--fs-xs); }
+.ov-ws-hint { padding-left: 6px; border-left: 2px solid var(--status-warn); color: var(--muted-foreground); font-size: var(--fs-sm); line-height: 1.45; }
+.ov-ws-actions { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+.ov-ws-status { flex: 1; min-width: 0; height: 24px; padding: 0 5px; border: 1px solid var(--input); border-radius: var(--radius-sm); background: var(--surface-field); color: var(--foreground); font-size: var(--fs-sm); }
+.ov-ws-actions .btn { flex: none; }
+.ov-ws-status:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
+@media (prefers-reduced-motion: reduce) { .ov-ws-card { transition: none; } }

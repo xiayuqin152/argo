@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "id": "20261104-100000-a1b2c3d4",
+  "created": "2026-11-04T10:00:00Z",
+  "cwd": "/work/repo-a",
+  "profile": {
+    "name": "claude",
+    "engine": "claude",
+    "command": "claude"
+  },
+  "root_session_id": "0f0e0d0c-0000-4000-8000-000000000001",
+  "workspace_id": "ws-1",
+  "title": "修登录页"
+}
