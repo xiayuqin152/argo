@@ -49,7 +49,7 @@ final class TunnelTransportTests: XCTestCase {
         let gateway = try Gateway()
         let host = LoomHost(name: "Test", address: "127.0.0.1", gatewayPort: gateway.port,
                             fingerprint: gateway.fingerprint, deviceID: "test")
-        let tunnel = Tunnel(host: host, localPort: Ports.pick(excluding: []),
+        let tunnel = Tunnel(host: host, localPort: try XCTUnwrap(Ports.bind(0)),
                             token: String(repeating: "a", count: 64))
         defer { tunnel.stop(); gateway.stop() }
         tunnel.start()
@@ -106,8 +106,8 @@ final class TunnelTransportTests: XCTestCase {
         let gateway = try Gateway()
         let host = LoomHost(name: "Test", address: "127.0.0.1", gatewayPort: gateway.port,
                             fingerprint: gateway.fingerprint, deviceID: "test")
-        let tunnel = Tunnel(host: host, localPort: Ports.pick(excluding: []),
-                            socksPort: Ports.pick(excluding: []),
+        let tunnel = Tunnel(host: host, localPort: try XCTUnwrap(Ports.bind(0)),
+                            socksPort: try XCTUnwrap(Ports.bind(0)),
                             token: String(repeating: "a", count: 64))
         defer { tunnel.stop(); gateway.stop() }
         tunnel.start()

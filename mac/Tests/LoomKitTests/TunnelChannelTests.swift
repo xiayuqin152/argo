@@ -153,7 +153,7 @@ final class TunnelChannelTests: XCTestCase {
         let closed = expectation(description: "pending forward closed")
         let channels = TunnelChannels(queue: queue, host: UUID(), hostName: "test", ports: ArgoLocalPorts(), open: { op, stream, targetPort, _ in
             XCTAssertEqual(op, .connect)
-            XCTAssertNil(stream)
+            XCTAssertEqual(stream, "127.0.0.1")
             XCTAssertEqual(targetPort, port)
             pending.fulfill()
         }, refuse: { _, reason in XCTFail(reason) })

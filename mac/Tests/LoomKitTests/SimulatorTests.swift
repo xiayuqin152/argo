@@ -313,8 +313,9 @@ final class SimulatorTests: XCTestCase {
         XCTAssertThrowsError(try SimulatorProtocol.frame(Data("not PNG".utf8), session: simUDID, udid: simUDID))
     }
     func testSimulatorAppBundlePolicyAndPlatform() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("argo-simulator-test-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let rawRoot = FileManager.default.temporaryDirectory.appendingPathComponent("argo-simulator-test-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: rawRoot, withIntermediateDirectories: true)
+        let root = rawRoot.resolvingSymlinksInPath()
         defer { try? FileManager.default.removeItem(at: root) }
         let app = root.appendingPathComponent("Example.app")
         try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
@@ -333,7 +334,9 @@ final class SimulatorTests: XCTestCase {
         await fixture.setToolchain(active: simCLT, registered: simDeveloperDir)
         let id = try await connect(host)
         await fixture.setToolchain(active: simBetaDeveloperDir, registered: simBetaDeveloperDir)
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("argo-simulator-app-" + UUID().uuidString)
+        let rawRoot = FileManager.default.temporaryDirectory.appendingPathComponent("argo-simulator-app-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: rawRoot, withIntermediateDirectories: true)
+        let root = rawRoot.resolvingSymlinksInPath()
         let app = root.appendingPathComponent("Example.app")
         try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }

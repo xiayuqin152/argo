@@ -293,7 +293,8 @@ private final class SimulatorCommandOutput: @unchecked Sendable {
 public enum SimulatorApp {
     public static func validate(_ path: String, policy: MacCapFilePolicy) throws -> String {
         guard path.hasSuffix(".app") else { throw MacCapError.usage("请选择 Mac 上已有的 .app 文件夹") }
-        let url = URL(fileURLWithPath: path)
+        let bundleRoot = try policy.resolve(path)
+        let url = URL(fileURLWithPath: bundleRoot)
         let infoPath = try policy.resolve(url.appendingPathComponent("Info.plist").path)
         let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: URL(fileURLWithPath: infoPath)), format: nil) as? [String: Any]
         guard let info, let id = info["CFBundleIdentifier"] as? String, SimulatorProtocol.bundleID(id),
@@ -307,7 +308,7 @@ public enum SimulatorApp {
             count += 1
             guard count <= 100_000 else { throw MacCapError(.tooLarge, ".app 文件过多") }
             let resolved = try policy.resolve(file.path)
-            guard resolved.hasPrefix(path + "/") else { throw MacCapError(.denied, ".app 含有指向包外的链接：\(file.lastPathComponent)") }
+            guard resolved.hasPrefix(bundleRoot + "/") else { throw MacCapError(.denied, ".app 含有指向包外的链接：\(file.lastPathComponent)") }
         }
         if let readError { throw MacCapError(.failed, "读取 .app 失败：\(readError.localizedDescription)") }
         return id

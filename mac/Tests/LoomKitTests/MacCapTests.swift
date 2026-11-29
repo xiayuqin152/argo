@@ -13,8 +13,10 @@ private final class Sandbox {
     var home: String { root.appendingPathComponent("home").path }
 
     init() throws {
-        root = FileManager.default.temporaryDirectory.appendingPathComponent("loom-maccap-\(UUID().uuidString)")
+        let rawRoot = FileManager.default.temporaryDirectory.appendingPathComponent("loom-maccap-\(UUID().uuidString)")
         let fm = FileManager.default
+        try fm.createDirectory(at: rawRoot, withIntermediateDirectories: true)
+        root = rawRoot.resolvingSymlinksInPath()
         for dir in ["home/work/sub", "home/.ssh", "home/Library/Keychains", "home/.aws",
                     "home/.codex", "home/.claude", "home/.config/op", "home/.config/1Password",
                     "outside"] {
