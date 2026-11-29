@@ -16,7 +16,7 @@ private final class Sandbox {
         let rawRoot = FileManager.default.temporaryDirectory.appendingPathComponent("loom-maccap-\(UUID().uuidString)")
         let fm = FileManager.default
         try fm.createDirectory(at: rawRoot, withIntermediateDirectories: true)
-        root = rawRoot.resolvingSymlinksInPath()
+        root = URL(fileURLWithPath: MacCapFilePolicy.realpath(rawRoot.path) ?? rawRoot.path)
         for dir in ["home/work/sub", "home/.ssh", "home/Library/Keychains", "home/.aws",
                     "home/.codex", "home/.claude", "home/.config/op", "home/.config/1Password",
                     "outside"] {

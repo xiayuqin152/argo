@@ -261,6 +261,7 @@ def serve(raw):
    if obj['op']=='control':
     n=take('control');marker(f'control-{n}')
     if n==1:
+     conn.sendall(hello);marker(f'hello-{n}')
      end=time.time()+20
      while not (root/'drop').exists() and time.time()<end:time.sleep(0.02)
      return
