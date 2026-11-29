@@ -124,6 +124,39 @@ func signedMachO(cmsBlob []byte) []byte {
 
 func digest(c *x509.Certificate) string { s := sha256.Sum256(c.Raw); return hex.EncodeToString(s[:]) }
 
+// berIndefiniteCMS wraps SignedData with BER indefinite-length containers
+// (0x30 0x80 … 0x00 0x00 and 0xa0 0x80 … 0x00 0x00), matching /usr/bin/codesign
+// on macOS.
+func berIndefiniteCMS(t *testing.T, leaf *x509.Certificate, extra ...*x509.Certificate) []byte {
+	t.Helper()
+	der := cms(t, leaf, extra...)
+	var ci struct {
+		Type    asn1.ObjectIdentifier
+		Content asn1.RawValue `asn1:"tag:0"`
+	}
+	if _, err := asn1.Unmarshal(der, &ci); err != nil {
+		t.Fatal(err)
+	}
+	var sd asn1.RawValue
+	if _, err := asn1.Unmarshal(ci.Content.Bytes, &sd); err != nil {
+		t.Fatal(err)
+	}
+	oidDER, err := asn1.Marshal(ci.Type)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapIndef := func(tag byte, body []byte) []byte {
+		out := make([]byte, 0, len(body)+4)
+		out = append(out, tag, 0x80)
+		out = append(out, body...)
+		return append(out, 0x00, 0x00)
+	}
+	// ContentInfo (30 80) -> oid + [0] (a0 80) -> SignedData (30 80) + trailing zero pad.
+	inner := wrapIndef(0x30, sd.Bytes)
+	explicit0 := wrapIndef(0xa0, inner)
+	return append(wrapIndef(0x30, append(oidDER, explicit0...)), 0x00, 0x00, 0x00, 0x00)
+}
+
 // BG97-02: the signer is the leaf certificate that the SignerInfo names,
 // whatever the certificate order; ad-hoc and unsigned have none.
 func TestSignerOfAnExecutable(t *testing.T) {
@@ -135,6 +168,7 @@ func TestSignerOfAnExecutable(t *testing.T) {
 		err  string
 	}{
 		{"local signing", signedMachO(cms(t, leaf)), digest(leaf), ""},
+		{"apple codesign BER indefinite length", signedMachO(berIndefiniteCMS(t, leaf, other)), digest(leaf), ""},
 		{"leaf after another certificate", signedMachO(cms(t, leaf, other)), digest(leaf), ""},
 		{"ad-hoc", signedMachO(nil), "", ""},
 		{"unsigned", fakeMachO("arm64"), "", ""},

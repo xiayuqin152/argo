@@ -109,7 +109,15 @@ func cmsSlot(b []byte) ([]byte, error) {
 
 // cmsSigner finds the certificate the first SignerInfo names: by issuer and
 // serial number (version 1) or by subject key identifier (version 3).
+// Apple's /usr/bin/codesign encodes the CMS container with BER indefinite
+// lengths (0x30 0x80 … 0x00 0x00), which encoding/asn1 rejects until
+// normalized to definite-length DER.
 func cmsSigner(der []byte) (*x509.Certificate, error) {
+	normalized, _, _, err := berElementToDER(der, 0)
+	if err != nil {
+		return nil, errSignature
+	}
+	der = normalized
 	var ci struct {
 		Type    asn1.ObjectIdentifier
 		Content asn1.RawValue `asn1:"tag:0"` // [0] EXPLICIT SignedData
@@ -184,6 +192,149 @@ func sequence(b []byte) ([]asn1.RawValue, error) {
 		b = rest
 	}
 	return out, nil
+}
+
+const maxASN1Depth = 32
+
+// berElementToDER converts one BER TLV at the start of b into definite-length
+// DER, preserving definite-length subtrees (such as X.509 certificates) byte
+// for byte whenever nothing inside them uses indefinite length.
+func berElementToDER(b []byte, depth int) (out, rest []byte, changed bool, err error) {
+	if depth > maxASN1Depth || len(b) < 2 {
+		return nil, nil, false, errSignature
+	}
+	first := b[0]
+	pos := 1
+	if first&0x1f == 0x1f {
+		for {
+			if pos >= len(b) || pos > 6 {
+				return nil, nil, false, errSignature
+			}
+			c := b[pos]
+			pos++
+			if c&0x80 == 0 {
+				break
+			}
+		}
+	}
+	if pos >= len(b) {
+		return nil, nil, false, errSignature
+	}
+	tagBytes := b[:pos]
+	constructed := first&0x20 != 0
+	lb := b[pos]
+	pos++
+
+	if lb == 0x80 {
+		if !constructed {
+			return nil, nil, false, errSignature
+		}
+		cur := b[pos:]
+		// Universal constructed OCTET STRING (0x24) coalesces primitive chunks into 0x04.
+		if first == 0x24 {
+			var payload []byte
+			for {
+				if len(cur) < 2 {
+					return nil, nil, false, errSignature
+				}
+				if cur[0] == 0x00 && cur[1] == 0x00 {
+					cur = cur[2:]
+					break
+				}
+				child, next, _, err := berElementToDER(cur, depth+1)
+				if err != nil {
+					return nil, nil, false, err
+				}
+				var rv asn1.RawValue
+				if _, err := asn1.Unmarshal(child, &rv); err != nil || rv.Class != asn1.ClassUniversal || rv.Tag != asn1.TagOctetString {
+					return nil, nil, false, errSignature
+				}
+				payload = append(payload, rv.Bytes...)
+				cur = next
+			}
+			return encodeTLV([]byte{0x04}, payload), cur, true, nil
+		}
+		var children []byte
+		for {
+			if len(cur) < 2 {
+				return nil, nil, false, errSignature
+			}
+			if cur[0] == 0x00 && cur[1] == 0x00 {
+				cur = cur[2:]
+				break
+			}
+			child, next, _, err := berElementToDER(cur, depth+1)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			children = append(children, child...)
+			cur = next
+		}
+		return encodeTLV(tagBytes, children), cur, true, nil
+	}
+
+	var length int
+	if lb < 0x80 {
+		length = int(lb)
+	} else {
+		n := int(lb & 0x7f)
+		if n == 0 || n > 4 || pos+n > len(b) {
+			return nil, nil, false, errSignature
+		}
+		for i := 0; i < n; i++ {
+			length = (length << 8) | int(b[pos+i])
+		}
+		pos += n
+	}
+	if length < 0 || pos+length > len(b) {
+		return nil, nil, false, errSignature
+	}
+	rawTLV := b[:pos+length]
+	rest = b[pos+length:]
+	if !constructed {
+		return rawTLV, rest, false, nil
+	}
+	cur := b[pos : pos+length]
+	var children []byte
+	anyChanged := false
+	for len(cur) > 0 {
+		child, next, ch, err := berElementToDER(cur, depth+1)
+		if err != nil {
+			// Implicitly tagged non-TLV payload with constructed bit: keep raw bytes.
+			return rawTLV, rest, false, nil
+		}
+		if ch {
+			anyChanged = true
+		}
+		children = append(children, child...)
+		cur = next
+	}
+	if !anyChanged {
+		return rawTLV, rest, false, nil
+	}
+	return encodeTLV(tagBytes, children), rest, true, nil
+}
+
+func encodeTLV(tag, body []byte) []byte {
+	n := len(body)
+	var lenBytes []byte
+	switch {
+	case n < 0x80:
+		lenBytes = []byte{byte(n)}
+	case n <= 0xff:
+		lenBytes = []byte{0x81, byte(n)}
+	case n <= 0xffff:
+		lenBytes = []byte{0x82, byte(n >> 8), byte(n)}
+	case n <= 0xffffff:
+		lenBytes = []byte{0x83, byte(n >> 16), byte(n >> 8), byte(n)}
+	default:
+		lenBytes = []byte{0x84, byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}
+	}
+	out := make([]byte, 0, len(tag)+len(lenBytes)+n)
+	out = append(out, tag...)
+	out = append(out, lenBytes...)
+	out = append(out, body...)
+	return out
 }
 
 // SignerLabel is the short form messages show.
