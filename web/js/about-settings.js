@@ -19,7 +19,7 @@ export function aboutSettings(box) {
   if (inNativeShell()) {
     const available = shellHas(SHELL_CAP.appUpdateCheck);
     box.append(h('div.set-group', h('div.set-row',
-      h('div.lbl', 'Argo 应用更新', h('small', `Mac 客户端 build ${shellInfo()?.build || '未知'} · 从已连接的远程下载并原地安装`)),
+      h('div.lbl', 'Argo 应用更新', h('small', `Mac 客户端 build ${shellInfo()?.build || '未知'} · 从 GitHub Releases 下载并原地安装`)),
       h('button.btn', { type: 'button', disabled: !available,
         title: available ? '检查适合此 Mac 芯片的新版本' : '请先从 Mac 菜单栏检查更新以升级客户端',
         onclick: () => post({ type: 'checkAppUpdate' }),
