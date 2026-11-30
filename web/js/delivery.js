@@ -16,7 +16,7 @@ import { apiFor } from './api.js';
 import { copyLater } from './clipboard.js';
 import { maskField } from './termmask.js';
 import { slashTable } from './slash-commands.js';
-import { h, icon, bus, isMac, cliLabel, cliLogo, debounce, soon, asset, setTime } from './util.js';
+import { h, icon, bus, isMac, cliLabel, cliLogo, debounce, soon, asset, ensureStylesheet, setTime } from './util.js';
 import { whenText } from './time-text.js';
 import { api, writesPaused } from './api.js';
 import { LINK_WAIT_MS, newAttemptID } from './link.js';
@@ -715,6 +715,7 @@ function removeLegacyImage(terminal, image) {
   refreshLegacyHints();
 }
 async function recoverLegacyImages(owner, target) {
+  ensureStylesheet('images', asset('/css/images.css'));
   const records = M.loadImages(sessionStore);
   const body = h('div', h('p', `旧附图未记录所属主机，不会自动发送。重新添加到：${target}（主机 ${owner.hostID}）。`));
   let open = true;

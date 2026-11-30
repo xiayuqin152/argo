@@ -270,8 +270,6 @@ test('右键菜单项与对应命令同名', () => {
     ['web/js/sidebar.js', 'checkpointCreate'], ['web/js/sidebar.js', 'checkpointList'],
     ['web/js/tasks.js', 'newTask'], ['web/js/tasks.js', 'taskAddRepo'], ['web/js/tasks.js', 'retireTask'],
     ['web/js/worktrees.js', 'manageWorktrees'], ['web/js/worktreesetup.js', 'worktreeSetup'],
-    ['web/js/ext/scm.js', 'extScmBuild'], ['web/js/ext/scm.js', 'extScmResult'],
-    ['web/js/ext/tracker.js', 'extTrackerTodo'], ['web/js/ext/tracker.js', 'extTrackerGroups'],
   ];
   for (const [file, id] of PAIRS) {
     const title = titles.get(id);

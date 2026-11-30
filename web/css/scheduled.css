@@ -84,4 +84,3 @@
 .sched-task { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .sched-task-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: var(--fs-md); }
 .sched-log { max-height: 50vh; margin: 0; padding: 8px; overflow: auto; font: var(--fs-sm)/1.45 var(--font-mono); white-space: pre-wrap; background: var(--pane); border: 1px solid var(--border); border-radius: var(--radius-md); }
-.toast.link { cursor: pointer; }

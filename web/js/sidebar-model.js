@@ -8,9 +8,12 @@ import { handedText } from './fork-model.js';
 import { uiStatus, attention, isUnread, isNeedsYou, stateLabel } from './agentstate.js';
 import { isStuck, busySeconds, stuckAt } from './usage.js';
 import { nameTags, contextName } from './name-tags.js';
-import { spanText } from './agent-insight-model.js';
+import { spanText, runningWorkflows, workflowPhaseText } from './agent-insight-model.js';
 import { targetKey } from './manual-agents.js';
 import { nativeMembers, memberSnapshotKey } from './agent-members-model.js';
+import { shortAgo, subagentStableKey } from './sidebar-subagents-model.js';
+
+export { shortAgo };
 
 const ZERO = (t) => !t || Number.isNaN(Date.parse(t)) || Date.parse(t) < Date.UTC(2000, 0, 1);
 const TITLE_TYPES = new Set(['功能', '设计', '修复', '优化', '发布', '探索', '文档', '研究', '评审']);
@@ -54,18 +57,21 @@ export function unmanagedTitle(t) {
 // child as busy only while its status is active and it has not ended avoids
 // fake spinners for idle/queued or stale/ended children. `pending` is queued,
 // not processing, so it does not spin.
-const runningChild = (m) => !m?.task && m?.status === 'active' && ZERO(m.ended);
+const runningChild = (m) => !m?.task && (m?.status === 'active' || m?.status === 'working' || m?.status === 'running') && ZERO(m.ended);
 const childActive = (a) => nativeMembers(a).some(runningChild);
 const childWaiting = (a) => nativeMembers(a).some((m) => m?.status === 'waiting' && ZERO(m.ended));
+const workflowActive = (a) => runningWorkflows(a?.workflows).length > 0;
 
-// One display status for an owning Agent. A live child keeps the spinner on
-// that row even when the root turn has already completed, but an explicit
-// waiting-user state always wins and stops the spinner; error stays explicit.
+// One display status for an owning Agent. A live child or running workflow
+// keeps the spinner on that row even when the root turn has already completed,
+// but an explicit waiting-user state always wins and stops the spinner; error
+// stays explicit.
 export function agentDisplayStatus(a) {
   const own = uiStatus(a);
   if (own === 'waiting' || childWaiting(a)) return 'waiting';
   if (own === 'error') return 'error';
-  if (own === 'working' || childActive(a)) return 'working';
+  if (own === 'working' || childActive(a) || workflowActive(a)) return 'working';
+  if (a?.state === 'unknown') return 'unknown';
   return own;
 }
 
@@ -80,11 +86,21 @@ function childRuns(a, now) {
 // childRunLines: the tooltip's 「名字 · 已 12 分钟」 lines.
 export const childRunLines = (a, now = Date.now()) => childRuns(a, now).map((c) => (c.ms === null ? c.name : `${c.name} · 已 ${spanText(c.ms)}`));
 
+function runningWorkflowSummary(w) {
+  const head = w.name ? `工作流 ${w.name}` : '工作流';
+  const phase = workflowPhaseText(w);
+  const counts = w.agents > 0 ? `${w.done || 0}/${w.agents}` : '';
+  const detail = [phase, counts].filter(Boolean).join(' · ');
+  return detail ? `${head} · ${detail}` : `${head} 运行中`;
+}
+
 export function agentDisplayText(a, now = Date.now()) {
   const own = uiStatus(a);
   if (own === 'waiting') return stateLabel(a);
   if (childWaiting(a)) return '子 Agent 等你回答';
   if (own === 'error' || own === 'working') return stateLabel(a);
+  const wfs = runningWorkflows(a?.workflows);
+  if (wfs.length) return runningWorkflowSummary(wfs[0]);
   const runs = childRuns(a, now);
   if (runs.length) return `${runs.length} 个子 Agent 运行中${runs[0].ms === null ? '' : ` · 最久 ${spanText(runs[0].ms)}`}`;
   return stateLabel(a);
@@ -126,13 +142,6 @@ export function rowWord(row, now = Date.now()) {
   return stuckNow(row, now) ? { text: `疑似卡住 ${minutesText(Math.max(0, now - stuckSince(stuckAgent(row), now)))}`, tone: 'stuck' } : null;
 }
 
-// Orca's formatShortTimeAgo: 「now」 under a minute, then 「5m」「3h」「2d」.
-export function shortAgo(ms) {
-  if (!(ms >= MIN)) return 'now';
-  if (ms < HOUR) return `${Math.floor(ms / MIN)}m`;
-  if (ms < DAY) return `${Math.floor(ms / HOUR)}h`;
-  return `${Math.floor(ms / DAY)}d`;
-}
 // The time column of a row: how long ago its state began (managed) or its
 // terminal last signalled (hand-started); '' when the row has no time.
 export const rowAge = (row, now = Date.now()) => (ZERO(row?.at) ? '' : shortAgo(now - Date.parse(row.at)));
@@ -148,17 +157,26 @@ export function topicParts(topic) {
 }
 
 // When the next row text changes by time alone: a row's next 「5m」→「6m」
-// (every minute under an hour, hourly under a day, then daily) and a suspected
-// stuck row's next minute. null if none, so the page keeps its one attention
-// timer and never redraws by the second.
+// (every minute under an hour, hourly under a day, then daily), active
+// workflow/subagent shortAgo ticks, and a suspected stuck row's next minute.
+// null if none, so the page keeps its one attention timer and never redraws by
+// the second.
 export function nextRowTick(rows, now = Date.now()) {
   let next = null;
   const take = (t) => { if (t > now && (next === null || t < next)) next = t; };
+  const takeAge = (iso) => {
+    if (ZERO(iso)) return;
+    const at = Date.parse(iso), age = Math.max(0, now - at);
+    const unit = age < HOUR ? MIN : age < DAY ? HOUR : DAY;
+    take(at + unit * (Math.floor(age / unit) + 1));
+  };
   for (const row of rows || []) {
-    if (!ZERO(row?.at)) {
-      const at = Date.parse(row.at), age = Math.max(0, now - at);
-      const unit = age < HOUR ? MIN : age < DAY ? HOUR : DAY;
-      take(at + unit * (Math.floor(age / unit) + 1));
+    takeAge(row?.at);
+    const wfs = row?.managed ? row.agent?.workflows : row?.workflows;
+    for (const w of runningWorkflows(wfs)) takeAge(w.started);
+    const members = row?.managed ? nativeMembers(row.agent) : nativeMembers(row);
+    for (const m of members) {
+      if ((runningChild(m) || (m?.status === 'waiting' && ZERO(m.ended)))) takeAge(m.started);
     }
     const a = row?.managed ? row.agent : null;
     if (a && row.status === 'working' && uiStatus(a) === 'working') {
@@ -212,9 +230,21 @@ function managedRow(a, terminalId, now = Date.now()) {
   };
 }
 
-function unmanagedRow(t) {
+function unmanagedRow(t, now = Date.now()) {
   const u = t.unmanaged || {};
-  const status = u.state || 'unknown';
+  const own = u.state || 'unknown';
+  const workflows = Array.isArray(u.workflows) ? u.workflows : null;
+  const members = Array.isArray(u.members) ? u.members : null;
+  const uLike = {
+    state: own,
+    stateText: u.stateText || '未托管，状态未知',
+    stateStartedAt: u.stateAt || '',
+    workflows,
+    members,
+  };
+  const promoted = agentDisplayStatus(uLike);
+  const status = (own === 'unknown' || own === 'done') && promoted === 'idle' ? own : promoted;
+  const stateText = status !== own ? agentDisplayText(uLike, now) : (u.stateText || '未托管，状态未知');
   return {
     key: 'term:' + t.id, run: '',
     terminalId: t.id, managed: false, agent: null, scheduled: t.scheduled || null,
@@ -228,7 +258,10 @@ function unmanagedRow(t) {
     model: u.usage?.model || '',
     // v1.21: generic terminal signals give a basic state; without one it is
     // explicitly unknown, never "working".
-    status, stateText: u.stateText || '未托管，状态未知',
+    status, stateText,
+    backgroundCommands: u.backgroundCommands || 0,
+    workflows,
+    members,
     // cli_more 缺口 3: the bound transcript's open question (read-only).
     ask: u.ask || null,
     stuckAgent: u.stuck ? { state: status, stuck: u.stuck } : null,
@@ -257,7 +290,7 @@ export function agentRows(wsId, managed = [], terminals = [], now = Date.now()) 
       if (!byTerminal.has(t.id)) byTerminal.set(t.id, managedRow({ ...t.agent, terminal: t.id, context: t.context }, t.id, now));
       continue;
     }
-    if (t.unmanaged?.engine && !byTerminal.has(t.id)) byTerminal.set(t.id, unmanagedRow(t));
+    if (t.unmanaged?.engine && !byTerminal.has(t.id)) byTerminal.set(t.id, unmanagedRow(t, now));
   }
   // Rows stay in the order the user created them (U172): oldest first, a new
   // Agent at the end. No state pins a row to the top; the row's own state mark
@@ -270,10 +303,23 @@ export function agentRows(wsId, managed = [], terminals = [], now = Date.now()) 
 
 // Sidebar cache input only: keep the real card (including every historical
 // execution) on the row and its handlers. Top-level state remains live; the
-// immutable members payload is represented by its small publication identity.
-export const sidebarGroupItem = (item) => !item.agent ? item : {
-  ...item, agent: { ...item.agent, members: memberSnapshotKey(item.agent.members) },
-};
+// immutable members payload is represented by its small publication identity,
+// and native subagents/workflows are represented by a compact stable key.
+export function sidebarGroupItem(item) {
+  if (!item) return item;
+  if (item.agent) {
+    const sub = subagentStableKey(item.agent.workflows, nativeMembers(item.agent));
+    return {
+      ...item,
+      agent: { ...item.agent, members: memberSnapshotKey(item.agent.members) },
+      ...(sub ? { subagentKey: sub } : {}),
+    };
+  }
+  if (!item.members && !item.workflows) return item;
+  const sub = subagentStableKey(item.workflows, nativeMembers(item));
+  const { members: _m, workflows: _w, ...rest } = item;
+  return sub ? { ...rest, subagentKey: sub } : rest;
+}
 
 // The title a row shows (sidebar and tab). cli maps a profile/engine name to
 // its display label; the page passes util.js cliLabel.

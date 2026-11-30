@@ -9,7 +9,7 @@ import { createImeGuard, isImeOwned } from '../../js/ime.js';
 import { pageEvents } from './events-harness.mjs';
 
 test('address bar normalizes hosts/searches and preserves percent escaping', () => {
-  for (const [input, want] of [['https://a.com/x?y=1', 'https://a.com/x?y=1'], [' localhost:3000 ', 'http://localhost:3000'], ['192.0.2.2', 'http://192.0.2.2'], ['example.com:8443', 'https://example.com:8443']]) assert.equal(normalizeUrl(input), want);
+  for (const [input, want] of [['https://a.com/x?y=1', 'https://a.com/x?y=1'], [' localhost:3000 ', 'http://localhost:3000'], ['127.0.0.2', 'http://127.0.0.2'], ['192.0.2.2', 'https://192.0.2.2'], ['example.com:8443', 'https://example.com:8443']]) assert.equal(normalizeUrl(input), want);
   assert.equal(normalizeUrl('中文 搜索'), SEARCH_URL + encodeURIComponent('中文 搜索'));
   assert.equal(normalizeUrl('日本語 検索'), SEARCH_URL + encodeURIComponent('日本語 検索'));
   for (const host of [

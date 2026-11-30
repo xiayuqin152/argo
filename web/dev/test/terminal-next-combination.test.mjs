@@ -254,5 +254,4 @@ test('source reopen Chat keeps target identity and rejects an old same-ID action
   assert.equal(requests[0].body.target, identity);
   assert.equal(requests[0].body.force, false);
   assert.equal(chat.failedModelSwitch.context.identity, identity);
-  fs.writeFileSync(new URL('../../../research/terminal-next-combination/chat-target.json', import.meta.url), JSON.stringify(requests[0]) + '\n');
 });

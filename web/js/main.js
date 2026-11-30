@@ -6,7 +6,7 @@ import { setPageErrorContext } from './pageerrors.js'; // first: catches errors 
 import { beginNavigation, navigationIntent } from './navigation.js';
 import { collapseEditorWhenNarrow, codeColumnVisible, sidebarDrag, sidebarWidth, SIDEBAR_WIDTH } from './layout-model.js';
 import { h, bus, store, isMac, soon, debounce, icon, highlight, asset } from './util.js';
-import { api, apiFor, closeHostSockets, LiveSocket, qs, openEarly, terminalIoPath } from './api.js';
+import { api, apiFor, closeHostSockets, openEarly, terminalIoPath } from './api.js';
 import { activeClient, activeHostID, client, HostScopedMap, hostDirectory, pageHostID, pageOrigin, sameHostID, setActiveHost, workspaceKey, resourceKey } from './host-client.js';
 import { initHosts, hostView, hostViews, catalogOf, catalogMap, noteCatalog, loadCatalog, readRouter, routerProblem, hostAction, lastFocus as lastWorkspaceFocus, rememberFocus } from './hosts.js';
 import { workspaceListFailure } from './workspace-failure-model.js';
@@ -38,11 +38,9 @@ import * as files from './file-explorer.js';
 import * as agentHistory from './agent-history.js';
 import { openSkills } from './skills.js';
 import { openFileView } from './file-view.js';
-import { openQuickOpen } from './quick-open.js';
 import * as agents from './agents.js';
 import { refreshLaunches } from './launches.js';
 import * as overview from './overview.js';
-import * as timeline from './activity-timeline.js';
 import { initWorkspaceNotes } from './workspace-notes.js';
 import { openLeave, initLeave } from './leave.js';
 import * as browser from './browser.js';
@@ -79,7 +77,7 @@ import './debate.js';
 import './automation.js'; // cross-review / failure feedback switches (docs/api.md v1.25 #10 #11)
 import './scheduled.js'; // scheduled tasks settings category, notices, palette entry
 import './hosts-settings.js'; // 远程 settings category: every host's state, pairing and removal (U133 P2)
-import { applyStoredShortcuts, syncShell } from './custom-shortcuts.js'; // feat/custom-shortcuts: 键盘快捷键设置分类与覆盖层
+import { applyStoredShortcuts } from './custom-shortcuts.js'; // feat/custom-shortcuts: 键盘快捷键设置分类与覆盖层
 import './team.js'; // roles, task cards, transcript panes (docs/api.md v1.23)
 import './keepfull.js'; // FT89-01 task limits in the team header, 「提醒 LD 补满」
 import './agent-insight.js'; // hook failure notice + restart, members' handed-back results (FT68-01, FT70-03)
@@ -97,8 +95,6 @@ import './budget-chip.js'; // 预算护栏的窗格头 chip 与一次性提醒�
 import './overlap-row.js'; // FT10-03 「同改 N」 on the Agent's navigation rows
 import * as checkpoints from './checkpoints.js'; // workspace checkpoints (docs/api.md v1.31)
 import * as perf from './perf.js';
-import * as perfdiag from './perfdiag.js';
-import { openPageErrors } from './pageerrors-dialog.js';
 import * as freezewatch from './freezewatch.js'; // answers the Mac shell's hang watchdog; reports a saturated main thread
 import { overviewMrSource, workspaceNoteMR, loadExtensions } from './ext-api.js';
 import { setCaps, hasCap, CAP, boot, capsReady } from './caps.js';
@@ -1178,7 +1174,10 @@ C('prevContext', '本工作区的上一个上下文', () => cycleContext(-1), un
 C('toggleCode', '显示/隐藏编辑器', () => toggleCode(), 'Mod+B', { icon: 'sidebarRight', category: '视图', hidden: () => !hasCap(CAP.editor), enabled: () => needWs() && hasCap(CAP.editor) });
 C('workspaceFiles', '显示/隐藏文件面板', () => { files.setRightPanel(files.rightPanel() === 'files' ? 'none' : 'files'); return true; }, undefined, { icon: 'files', category: '视图', enabled: needWs });
 C('findWorkspaceFile', '查找工作区文件…', () => { files.focusFileSearch(); return true; }, undefined, { icon: 'search', category: '视图', enabled: needCtx });
-C('quickOpen', '快速打开文件…', () => openQuickOpen(), 'Mod+P', { icon: 'search', category: '视图', enabled: needCtx });
+C('quickOpen', '快速打开文件…', () => {
+  if (!app.ws || !app.ui.ctx || !contextExists(app.ws, app.ui.ctx)) { toast('先打开一个有文件夹的工作区', 'warn'); return false; }
+  return import('./quick-open.js').then((m) => m.openQuickOpen()).catch((e) => toastError('打开快速打开失败：', e));
+}, 'Mod+P', { icon: 'search', category: '视图', enabled: needCtx });
 C('toggleCodeFocus', '编辑器专注模式', () => toggleCodeFocus(), 'Mod+Shift+E', { icon: 'maximize', category: '视图', hidden: () => !hasCap(CAP.editor), enabled: () => !!app.ws && hasCap(CAP.editor) });
 C('focusCode', '聚焦编辑器', () => { if (app.ui.codeHidden) toggleCode(true); askEditor(); setTimeout(() => code.focus(), 0); return true; }, undefined, { icon: 'code', category: '视图', hidden: () => !hasCap(CAP.editor), enabled: () => needWs() && hasCap(CAP.editor) });
 C('reloadCode', '重新加载编辑器', () => code.reload(), undefined, { icon: 'refresh', category: '视图', hidden: () => !hasCap(CAP.editor), enabled: () => needWs() && hasCap(CAP.editor) });
@@ -1248,7 +1247,7 @@ C('unsplitAllPanes', '全部取消拆分', () => term.unsplitAllFocused(), undef
 C('closeTab', '关闭窗格', () => term.closeFocused(), 'Mod+W', { icon: 'x', category: '终端', enabled: needCtx });
 C('agentsPanel', 'Agent 会话信息', () => agents.toggleDrawer(), 'Mod+Shift+A', { icon: 'agents', category: 'Agent' });
 C('overview', '总览', () => overview.toggleOverview(), 'Mod+Shift+O', { icon: 'layout', category: 'Agent' });
-C('activityTimeline', '活动时间线', () => timeline.toggleTimeline(), undefined, { icon: 'clock', category: 'Agent',
+C('activityTimeline', '活动时间线', () => loadTimeline().then((m) => m.toggleTimeline()).catch((e) => toastError('打开活动时间线失败：', e)), undefined, { icon: 'clock', category: 'Agent',
   keywords: '时间线 活动 事件 谁先改了文件 浏览器 通知 复盘 timeline activity' });
 C('retireIdleAgents', '退役空闲超过 24 小时的 Agent…', () => sidebar.retireIdleAgents(), undefined, { icon: 'x', category: 'Agent' });
 C('nextAttention', '下一个等你处理的 Agent', () => nextAttention(), 'Mod+Ctrl+J', { icon: 'agents', category: 'Agent' });
@@ -1260,8 +1259,8 @@ C('sessionLibraryManage', '在整页中管理历史会话…', () => openSession
 C('sessionBodySearch', '搜索历史会话正文…', () => openSessions({ focus: true }), undefined, { icon: 'search', category: 'Agent', enabled: needCtx });
 C('activeSessions', '活动会话…', () => sidebar.openActivities(app.ws), undefined, { icon: 'agents', category: 'Agent', enabled: needWs });
 C('recentToasts', '最近的提示', () => showRecentToasts(), undefined, { icon: 'bell', category: '视图' });
-C('perfDiag', '性能诊断', () => { perfdiag.run(); return true; }, undefined, { icon: 'chart', category: '诊断' });
-C('pageErrors', '页面脚本错误', () => { void openPageErrors(); return true; }, undefined, { icon: 'chart', category: '诊断' });
+C('perfDiag', '性能诊断', () => loadPerfdiag().then((m) => m.run()).catch((e) => toastError('性能诊断失败：', e)), undefined, { icon: 'chart', category: '诊断' });
+C('pageErrors', '页面脚本错误', () => import('./pageerrors-dialog.js').then((m) => m.openPageErrors()).catch((e) => toastError('打开页面脚本错误失败：', e)), undefined, { icon: 'chart', category: '诊断' });
 C('settingsPanel', '设置…', () => settings.openSettings(), 'Mod+,', { icon: 'settings', category: '视图' });
 C('newWorkspace', '新建工作区…', () => sidebar.newWorkspace(), undefined, { icon: 'plus', category: '工作区' });
 C('restoreWorkspace', '恢复已删除的工作区…', () => sidebar.openDeletedWorkspaces(), undefined, { icon: 'restore', category: '工作区' });
@@ -1464,8 +1463,25 @@ async function openAgentCard(a, stale = () => false, intent = beginNavigation())
   return term.openTerminal(a.terminal, { hostID, ws, valid, intent });
 }
 overview.initOverview({ host: center, pick: (a) => openAgentCard(a), pickWorkspace: async (ws) => { await openWorkspace(ws.id, null, ws.hostID || activeHostID(), { focus: true }); return true; }, mr: overviewMrSource });
-// feat/activity-timeline: 时间线点回会话复用总览卡片的导航，点回文件先切工作区。
-timeline.initTimeline({ openAgent: (a) => a.run?.startsWith('external:') ? focusAttention(a, attentionIO) : openAgentCard(a), switchWorkspace });
+// feat/activity-timeline: 时间线点回会话复用总览卡片的导航，点回文件先切工作区；按需加载。
+let timelineReady = null;
+function loadTimeline() {
+  return timelineReady ||= import('./activity-timeline.js').then((m) => {
+    m.initTimeline({ openAgent: (a) => a.run?.startsWith('external:') ? focusAttention(a, attentionIO) : openAgentCard(a), switchWorkspace });
+    return m;
+  }).catch((err) => {
+    timelineReady = null;
+    throw err;
+  });
+}
+const loadPerfdiag = () => import('./perfdiag.js');
+const perfdiag = {
+  run: (opts) => loadPerfdiag().then((m) => m.run(opts)),
+  sample: (opts) => loadPerfdiag().then((m) => m.sample(opts)),
+  layoutNow: () => loadPerfdiag().then((m) => m.layoutNow()),
+  panesNow: () => loadPerfdiag().then((m) => m.panesNow()),
+  terminalBuffersNow: () => loadPerfdiag().then((m) => m.terminalBuffersNow()),
+};
 // Agent recipes read {mr} through the same sidebar badge reader, and only
 // while the optional internal integration is available (recipe-context keeps
 // the core bundle free of that integration's name).

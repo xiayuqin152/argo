@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import * as model from '../../js/sidebar-model.js';
+import * as subagents from '../../js/sidebar-subagents-model.js';
 import * as states from '../../js/agentstate.js';
 import * as times from '../../js/time-text.js';
 import * as insight from '../../js/agent-insight-model.js';
@@ -77,7 +78,7 @@ function page({ workspaces = 4, sessions = 6 } = {}) {
     })));
   }
   app.ws = app.workspaces[0];
-  const sandbox = { ...dom, ...model, ...states, ...times, ...insight, app, console,
+  const sandbox = { ...dom, ...model, ...subagents, ...states, ...times, ...insight, app, console,
     navigator: { platform: 'Linux' }, localStorage: dom.storage,
     HostScopedMap: class extends HostScopedMap { constructor() { super(() => 'host'); } },
     activeHostID: () => 'host', hostFocused: () => true, stampHost: rows => rows,

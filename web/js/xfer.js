@@ -1,6 +1,6 @@
 // v1.26: the Mac shell relays bytes between its two existing gateway
 // listeners. The page only supplies a drag offer and inserts returned paths.
-import { h } from './util.js';
+import { h, asset, ensureStylesheet } from './util.js';
 import { app } from './state.js';
 import { activeHostID } from './host-client.js';
 import { post, inNativeShell } from './bridge.js';
@@ -74,6 +74,7 @@ export async function transferDrop(dt, target, insert) {
   const bar = h('progress', { max: '100', 'aria-label': '跨主机传输进度' });
   const label = h('span', '正在跨主机传输文件…');
   const cancel = h('button.btn.sm', { type: 'button', onclick: () => post({ type: 'fileTransferCancel', hostID, id }) }, '取消');
+  ensureStylesheet('drop', asset('/css/drop.css'));
   const chip = h('div.drop-progress', { 'data-native-overlay': true, role: 'status', 'aria-live': 'polite' }, label, bar, cancel);
   (document.getElementById('overlays') || document.body).append(chip);
   const result = await new Promise((resolve) => {

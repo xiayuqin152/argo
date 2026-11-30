@@ -1,5 +1,5 @@
 import { nativeArtifact } from './artifact-native.js';
-import { h, bus, basename } from './util.js';
+import { h, bus, basename, asset, ensureStylesheet } from './util.js';
 import { app } from './state.js';
 import { modal, toastError } from './ui.js';
 import { post, inNativeShell } from './bridge.js';
@@ -23,6 +23,7 @@ export function leaveImage() {
   bubble?.remove(); bubble = null;
 }
 export function hoverImage(ev, file) {
+  ensureStylesheet('images', asset('/css/images.css'));
   file = onHost(file);
   leaveImage();
   const x = ev.clientX, y = ev.clientY;
@@ -66,6 +67,7 @@ async function copyImage(file, src, img) {
 }
 
 export async function viewImage(file) {
+  ensureStylesheet('images', asset('/css/images.css'));
   file = onHost(file);
   leaveImage();
   const src = file.path ? fileURL(file) : inlineURL(file.image);
@@ -91,6 +93,7 @@ export async function viewImage(file) {
 }
 
 export function messageImages(text, images, file) {
+  ensureStylesheet('images', asset('/css/images.css'));
   file = onHost(file);
   const box = h('div.message-images');
   const add = (f, src, alt) => {
@@ -105,6 +108,7 @@ export function messageImages(text, images, file) {
 }
 
 export async function previewArtifact(file) {
+  ensureStylesheet('images', asset('/css/images.css'));
   const intent = navigationIntent();
   file = onHost({ ws: app.wsId, ctx: app.ui.ctx, ...file });
   file = { ...file, ctx: agentContext(app.ws, file.path, file.ctx) };

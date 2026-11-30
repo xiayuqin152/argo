@@ -83,7 +83,7 @@ export async function workspacePage() {
   });
   const main = read('web/js/main.js');
   const start = main.indexOf('async function switchWorkspace('), end = main.indexOf('// Same-workspace switch:', start);
-  const pickerStart = main.indexOf('setPicker((wsId, ctx, target)'), pickerEnd = main.indexOf('\n// v1.22', pickerStart);
+  const pickerStart = main.indexOf('setPicker((wsId, ctx, target)'), pickerEnd = main.indexOf("\n// The sidebar's", pickerStart);
   if (start < 0 || end < 0 || pickerStart < 0 || pickerEnd < 0) throw new Error('R5 navigation boundaries changed');
   vm.runInContext('let wsSeq = 0, codeFocusReturn = null, listRead = null;\n' + main.slice(start, end) + '\n' + main.slice(pickerStart, pickerEnd), context);
   ns.commands.register('switchContext', { title: '切换上下文', key: 'Mod+K', run: () => ns.palette.openPalette() });

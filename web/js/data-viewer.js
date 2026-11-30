@@ -14,7 +14,7 @@
 // Everything shown comes from terminal output or a file: textContent only.
 // Containers render their children when opened, CHUNK at a time, so a 2 MB
 // document costs only what is on screen.
-import { h, icon, debounce } from './util.js';
+import { h, icon, debounce, asset, ensureStylesheet } from './util.js';
 import { modal, toast, contextMenu } from './ui.js';
 import { timeNodes } from './time-hints.js';
 import {
@@ -52,6 +52,7 @@ const countText = (n) => (n.type === 'object' ? `${n.entries.length} 个字段` 
 const JOINED_TIP = '这段字符串在终端里跨行显示，已拼回一行；折行处有没有空格是按行宽推断的';
 
 export function jsonTree(root, { copy = clipboardCopy } = {}) {
+  ensureStylesheet('data-viewer', asset('/css/data-viewer.css'));
   const tree = h('div.dv-tree', { role: 'tree', 'aria-label': 'JSON' });
   const input = h('input.text.dv-find', { type: 'search', placeholder: '搜索字段名，或输入 .data.ads[0] 这样的路径', 'aria-label': '搜索字段名或路径', spellcheck: 'false', dataset: { localEnter: '1' } });
   const count = h('span.dv-count', { role: 'status' });
@@ -246,6 +247,7 @@ export function jsonTree(root, { copy = clipboardCopy } = {}) {
 // The view's setText(text, {partial}) swaps the content (a re-read file)
 // and keeps the filter, the level switches and the records switch.
 export function textView(text, { firstLine = 1, partial = false, copy = clipboardCopy, send } = {}) {
+  ensureStylesheet('data-viewer', asset('/css/data-viewer.css'));
   let lines = [], levels = [], rows = [], show = [];
   const input = h('input.text.dv-find', { type: 'search', placeholder: '过滤（包含这段文字的行）', 'aria-label': '过滤行', spellcheck: 'false', dataset: { localEnter: '1' } });
   const toggle = (label, cls) => h('button.btn.sm.dv-lv.' + cls, { type: 'button', 'aria-pressed': 'false', title: `只看含 ${label} 的行`,
@@ -349,6 +351,7 @@ function markText(el, line, query) {
 // e.g. a file preview's 在 VS Code 中打开 / 下载 / 复制路径 / 重新读取.
 // sub: text or a node the caller keeps updating.
 export function openViewer({ title, sub = '', view, actions = [] }) {
+  ensureStylesheet('data-viewer', asset('/css/data-viewer.css'));
   return modal({
     title,
     body: h('div.dv', sub ? h('div.dv-sub', sub) : null, view.el),

@@ -14,7 +14,7 @@ test('网页暗色 follows Argo\'s appearance by default; the old force is read 
 });
 
 test('sites are normalized HTTP(S) hostnames', () => {
-  assert.equal(browserDarkSite('HTTPS://Coral.Ext.Org:8443/map?x=1'), 'coral.example.com');
+  assert.equal(browserDarkSite('HTTPS://Coral.Example.Com:8443/map?x=1'), 'coral.example.com');
   assert.equal(browserDarkSite('http://127.0.0.1:8080/table'), '127.0.0.1');
   for (const bad of ['file:///tmp/a.html', 'about:blank', 'not a url', '']) assert.equal(browserDarkSite(bad), null, bad);
   for (const bad of ['Coral.corp.example', 'coral.example.com:443', 'https://coral.example.com', 'coral.example.com/a', '*.example.com']) assert.equal(browserDarkHost(bad), null, bad);
@@ -95,7 +95,7 @@ test('site toggle persists loom.settings and publishes the complete native confi
     const dark = await import('../../js/browser-dark.js');
     assert.equal(dark.publishBrowserDark(), true);
     assert.deepEqual(sent.at(-1), { type: 'browserDark', hostID: A, mode: 'app', appearance: 'dark', exceptions: [], persist: true });
-    assert.equal(dark.toggleBrowserDarkException('HTTPS://Coral.Ext.Org/map'), true);
+    assert.equal(dark.toggleBrowserDarkException('HTTPS://Coral.Example.Com/map'), true);
     assert.deepEqual(app.settings.browserDarkExceptions, ['coral.example.com']);
     assert.deepEqual(JSON.parse(storage.getItem('loom.settings')).browserDarkExceptions, ['coral.example.com']);
     assert.equal(dark.publishBrowserDark(), true);

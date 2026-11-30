@@ -39,6 +39,9 @@ export function unmanagedAgents(terminals, managedCards = [], ws = '') {
       stuck: u.stuck || null,
       patrol: u.patrol || null,
       terminalContinue: u.continue || null,
+      backgroundCommands: u.backgroundCommands || 0,
+      workflows: Array.isArray(u.workflows) ? u.workflows : null,
+      members: Array.isArray(u.members) ? u.members : null,
     });
   }
   return out;

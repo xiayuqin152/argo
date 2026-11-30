@@ -80,7 +80,7 @@ async function fixture(mode, entry = 'session-export.js') {
   const context = vm.createContext(sandbox);
   const app = { wsId: 'synthetic-shared-ws' };
   const synthetic = {
-    'util.js': { h, bus, paintTimes: noop, basename: (p) => p.split('/').at(-1), dirname: (p) => p.split('/').slice(0, -1).join('/'), isMac: () => true },
+    'util.js': { h, bus, paintTimes: noop, basename: (p) => p.split('/').at(-1), dirname: (p) => p.split('/').slice(0, -1).join('/'), isMac: () => true, asset: (p) => p, ensureStylesheet: noop },
     'state.js': { app,
       focusRef: () => ({ hostID: host.activeHostID(), wsID: app.wsId }),
       stillFocused: (ref) => !!ref && ref.hostID === host.activeHostID() && ref.wsID === app.wsId },

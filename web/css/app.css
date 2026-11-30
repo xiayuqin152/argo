@@ -353,6 +353,37 @@ textarea.text.leave-text { box-sizing: border-box; width: calc(100% - 22px); hei
 .ws-card > .t-row.agent-row { margin: 0 2px 0 calc(23px + var(--lineage-depth, 0) * 12px); padding: 1px 2.5px 1px 2px; gap: 4px; letter-spacing: .01em; }
 .ws-card > .t-row.agent-row:last-child { margin-bottom: 2px; }
 .ws-card > .t-row.agent-row + .t-row.agent-row { margin-top: 2px; }
+/* Orca-style nested subagents and workflows beneath their owning Agent row. */
+.ws-card > .agent-sublist { display: flex; flex-direction: column; gap: 1px; margin: 1px 2px 3px calc(29px + var(--lineage-depth, 0) * 12px); padding-left: 8px; border-left: 1px solid color-mix(in srgb, var(--border) 90%, transparent); }
+.ws-card > .agent-sublist:last-child { margin-bottom: 2px; }
+.ws-card > .agent-sublist + .t-row.agent-row { margin-top: 2px; }
+.subagent-row { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; min-height: 22px; height: auto; padding: 1px 4px 1px calc(4px + var(--sub-indent, 0) * 10px); border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--muted-foreground); font: var(--fs-xs)/max(15px, 1.4em) var(--app-font-family); text-align: left; cursor: pointer; }
+.subagent-row:hover, .subagent-row:focus-visible { color: var(--foreground); background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.subagent-row:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+.subagent-row > .st { flex: none; align-self: center; }
+.subagent-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subagent-desc { color: var(--muted-foreground); }
+.subagent-meta { flex: none; max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--fs-xs)/1 var(--font-mono); font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
+.subagent-wf-row { color: var(--foreground); font-weight: 500; }
+.subagent-row.subagent-waiting .subagent-name { color: var(--agent-question-text); font-weight: 600; }
+.subagent-row.subagent-error .subagent-name { color: var(--agent-error-text); }
+.subagent-row.subagent-overflow { color: var(--muted-foreground); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.subagent-summary { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; min-height: 22px; height: auto; padding: 1px 4px; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--muted-foreground); font: var(--fs-xs)/max(15px, 1.4em) var(--app-font-family); text-align: left; cursor: pointer; }
+.subagent-summary:hover, .subagent-summary:focus-visible { color: var(--foreground); background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.subagent-summary:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+.subagent-summary > .st { flex: none; align-self: center; }
+.subagent-summary > .subagent-chev { width: 10px; height: 10px; flex: none; display: inline-grid; place-items: center; transition: transform .12s var(--ease); }
+.subagent-summary > .subagent-chev svg { width: 10px; height: 10px; stroke-width: 2; }
+.subagent-summary[aria-expanded="true"] > .subagent-chev { transform: rotate(90deg); }
+.ws-card[data-active="true"] .subagent-row:not(.subagent-wf-row),
+.ws-card[data-active="true"] .subagent-desc,
+.ws-card[data-active="true"] .subagent-meta,
+.ws-card[data-active="true"] .subagent-overflow,
+.ws-card[data-active="true"] .subagent-summary { color: var(--sidebar-current-muted); }
+.ws-card[data-active="true"] .subagent-row:hover,
+.ws-card[data-active="true"] .subagent-row:focus-visible,
+.ws-card[data-active="true"] .subagent-summary:hover,
+.ws-card[data-active="true"] .subagent-summary:focus-visible { color: var(--foreground); }
 .ws-card .agent-row > .tw { display: none; }
 .ws-card[data-active="true"] .agent-row[aria-selected="true"],
 .ws-card[data-active="true"] .agent-row[aria-selected="true"]:hover,
@@ -535,6 +566,9 @@ button.agent-background-state { background: transparent; cursor: pointer; }
   .t-row.agent-row .agent-title-sep { display: none; }
   .t-row.agent-row .agent-title-field::after { content: ' '; white-space: pre; }
   .ws-card > .t-row.agent-row { gap: 3px; }
+  .ws-card > .agent-sublist { margin-left: calc(26px + var(--lineage-depth, 0) * 12px); padding-left: 6px; }
+  .subagent-row, .subagent-summary { gap: 4px; padding-right: 2px; }
+  .subagent-meta { max-width: 40%; }
   .t-row.ws-row .needs-you, .t-row.ws-row .count-pill { display: none; }
   /* WOW-10: the Project name before the pill's word; the orange count stays. */
   .t-row.project-row .needs-you .ny-word { display: none; }
@@ -1694,6 +1728,7 @@ button.sb-item:hover { background: color-mix(in oklab, var(--accent) 50%, transp
 .toasts-status, .toasts-alert { display: flex; flex-direction: column; gap: 8px; align-items: flex-end; }
 .toasts-status:not(:empty) + .toasts-alert:not(:empty) { margin-top: 8px; }
 .toast { background: var(--popover); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 8px 12px; font-size: var(--fs-md); box-shadow: var(--shadow-floating); max-width: 420px; }
+.toast.link { cursor: pointer; }
 button.toast-open { all: unset; cursor: pointer; border-radius: var(--radius-xs); overflow-wrap: anywhere; }
 button.toast-open:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .toast.err { border-color: color-mix(in srgb, var(--status-bad) 50%, var(--border)); }
@@ -1803,6 +1838,7 @@ input.num { width: 64px; height: 28px; border-radius: var(--radius-md); border: 
   *, *::before, *::after { animation: none !important; transition: none !important; }
   /* Orca motion-reduce:border-t-yellow-500: without the spin the ring is whole. */
   .st.active::before { border-top-color: var(--agent-working); }
+  .subagent-summary > .subagent-chev { transition: none; }
 }
 
 /* ---------- v1.10 (web misc): agent states, unread, link state, tasks ---------- */

@@ -163,7 +163,6 @@ export const WHY = {
   reviewChanges: PICK_GIT,
   compareBranches: PICK_GIT,
   reviewAgent: PICK_GIT,
-  openMr: PICK_CONTEXT,
   find: '先点一下要查找的终端或浏览器窗格',
 };
 

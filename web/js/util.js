@@ -609,10 +609,21 @@ export function cliLogo(name, engine = '') {
 let assetUrls;
 export function asset(path) {
   if (!assetUrls) {
-    const map = typeof document === 'undefined' ? null : document.querySelector('script[type="importmap"]');
+    const map = typeof document === 'undefined' ? null : document.querySelector?.('script[type="importmap"]');
     assetUrls = map ? JSON.parse(map.textContent).imports : {};
   }
   return assetUrls[path] || path;
+}
+
+// Idempotently attach a lazy-loaded stylesheet to <head>. Callers pass
+// asset('/css/...') so static checks see every shipped stylesheet wrapped.
+export function ensureStylesheet(id, href) {
+  if (typeof document === 'undefined' || !document.head) return null;
+  const existing = document.querySelector?.(`link[data-loom="${id}"]`);
+  if (existing) return existing;
+  const link = h('link', { rel: 'stylesheet', href, dataset: { loom: id } });
+  document.head.append(link);
+  return link;
 }
 
 // ---------- paths ----------

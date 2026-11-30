@@ -24,6 +24,12 @@ test('the app executable is Argo everywhere it is named, the bundle id is kept',
   assert.match(build, /cp "\$bin_dir\/Loom" "\$app\/Contents\/MacOS\/\$app_exe"/, 'the SwiftPM product is copied to the new name');
 
   const ci = read('.github/workflows/mac.yml');
-  assert.match(ci, /Contents\/MacOS\/Argo/);
   assert.doesNotMatch(ci, /Contents\/MacOS\/Loom/, 'the CI check still names the old executable');
+  if (ci.includes('scripts/verify-mac-bundle.py')) {
+    const verify = read('scripts/verify-mac-bundle.py');
+    assert.match(verify, /"Contents"\s*\/\s*"MacOS"\s*\/\s*"Argo"/, 'verify-mac-bundle.py verifies Contents/MacOS/Argo');
+    assert.doesNotMatch(verify, /Contents\/MacOS\/Loom/, 'verify-mac-bundle.py still names the old executable');
+  } else {
+    assert.match(ci, /Contents\/MacOS\/Argo/);
+  }
 });

@@ -11,7 +11,7 @@
 // up and writes. Each window imports into its own host; the Mac host list is
 // export only here.
 import { fullText } from './time-text.js';
-import { h, store } from './util.js';
+import { h, store, asset, ensureStylesheet } from './util.js';
 import { app, saveSettings } from './state.js';
 import { api } from './api.js';
 import { modal, toast, toastError } from './ui.js';
@@ -277,6 +277,7 @@ function showResult({ results, backup }) {
 
 // The settings page's footer; settings.js adds it once.
 export function configTransferFooter() {
+  ensureStylesheet('config-transfer', asset('/css/config-transfer.css'));
   return h('footer.settings-foot',
     h('span.settings-foot-text', '把常用命令、角色、工作树初始化、通知事件和页面设置存成一个文件，换 Mac 或重装后导入；不含凭据。'),
     h('button.btn.sm', { type: 'button', onclick: () => exportConfig() }, '导出配置…'),

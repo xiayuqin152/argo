@@ -1,7 +1,7 @@
 // Off-machine notification targets (docs/api.md v1.39): 飞书群机器人 and
 // generic webhooks. Server-owned state; the secret is never sent back, so an
 // edit that leaves the secret field empty keeps the saved one.
-import { h, icon, bus } from './util.js';
+import { h, icon, bus, asset, ensureStylesheet } from './util.js';
 import { whenText } from './time-text.js';
 import { api } from './api.js';
 import { modal, toast, keyboardFocusIn } from './ui.js';
@@ -30,6 +30,7 @@ function eventLabel(name) { return (EVENTS.find((e) => e[0] === name) || [name, 
 
 // Settings group for the existing 通知 category.
 export function notifyOutSettings() {
+  ensureStylesheet('notifyout', asset('/css/notifyout.css'));
   const err = h('div.error-text', { role: 'alert' });
   const list = h('div.nw-list', h('div.nw-empty', '正在读取…'));
   const status = new Map();

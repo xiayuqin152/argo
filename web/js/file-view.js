@@ -1,6 +1,6 @@
 // Workspace files are independent tabs. File bodies stay in memory;
 // only the source identity belongs in the existing pane layout.
-import { h, icon, bus, basename, debounce } from './util.js';
+import { h, icon, bus, basename, debounce, asset, ensureStylesheet } from './util.js';
 import { app } from './state.js';
 import { activeHostID, clientFor } from './host-client.js';
 import { apiFor } from './api.js';
@@ -52,6 +52,8 @@ export function openFileView(file, { focus = true, intent } = {}) {
 
 class FilePane {
   constructor(leaf, ctx) {
+    ensureStylesheet('rich-markdown', asset('/css/rich-markdown.css'));
+    ensureStylesheet('images', asset('/css/images.css'));
     this.kind = 'file'; this.id = leaf.id; this.key = 'file:' + leaf.id; this.ctx = ctx;
     this.file = { ws: leaf.ws, path: leaf.path, terminal: leaf.terminal, session: leaf.session, engine: leaf.engine, source: leaf.source, skill: leaf.skill, ctx, hostID: activeHostID() };
     this.draftKey = JSON.stringify([this.file.hostID, leaf.ws, leaf.path]);

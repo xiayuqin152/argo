@@ -151,6 +151,7 @@ const real = {
   './util.js': util,
   './team-model.js': await import('../js/team-model.js'),
   './sidebar-model.js': await import('../js/sidebar-model.js'),
+  './sidebar-subagents-model.js': await import('../js/sidebar-subagents-model.js'),
   './lead-badge-model.js': await import('../js/lead-badge-model.js'),
   './navigation.js': await import('../js/navigation.js'),
 };
@@ -514,32 +515,38 @@ assert.equal(selected.at(-1), 'task:new', 'team entry leaves initial selection t
   assert.equal(secondTick.textContent, '已 11 分钟');
   intervals.clear();
 
-  // PPE uses the same clock, with fresh drawer nodes on every body rebuild.
-  // Exercise that production path rather than morphing a detached test parent.
-  const ppeModel = await import('../js/ppe-model.js');
-  await load('../js/ppe.js', {
-    './agents.js': { drawerSections: session.namespace.drawerSections },
-    './terminals.js': { paneChips: [] },
-    './ppe-model.js': ppeModel,
+  // Drawer extension sections share the same clock, with fresh drawer nodes on
+  // every body rebuild. Exercise that production path via drawerSections.
+  const secState = (env, t) => `剩余 ${Math.max(0, Math.round((new Date(env.expiresAt).getTime() - t) / 60000))}m`;
+  session.namespace.drawerSections.push((a) => {
+    const env = a?.extEnv;
+    if (!env) return null;
+    const text = secState(env, now);
+    const label = h('span.ext-env-time', { dataset: { since: env.seen }, title: text }, text);
+    label._tick = (t) => {
+      const next = secState(env, t);
+      if (label.textContent !== next) { label.textContent = next; label.title = next; }
+    };
+    return h('div.ext-env-sec', label);
   });
-  const env = { id: 'env-1', expiresAt: iso(now + 30 * 60000), queriedAt: iso(now), seen: iso(now) };
-  pane.agent = { ...pane.agent, ppe: { envs: [env] } };
+  const env = { id: 'env-1', expiresAt: iso(now + 30 * 60000), seen: iso(now) };
+  pane.agent = { ...pane.agent, extEnv: env };
   pane.render();
-  const before = pane.body.querySelector('.ppe-sec').querySelector('[data-since]');
-  const ppeRefreshed = { ...env, expiresAt: iso(now + 20 * 60000) };
-  pane.agent = { ...pane.agent, ppe: { envs: [ppeRefreshed] } };
+  const before = pane.body.querySelector('.ext-env-sec').querySelector('[data-since]');
+  const envRefreshed = { ...env, expiresAt: iso(now + 20 * 60000) };
+  pane.agent = { ...pane.agent, extEnv: envRefreshed };
   pane.render();
-  const retained = pane.body.querySelector('.ppe-sec').querySelector('[data-since]');
-  assert.notEqual(retained, before, 'PPE state follows the current drawer generation');
-  const expected = ppeModel.ppeState(ppeRefreshed, now);
+  const retained = pane.body.querySelector('.ext-env-sec').querySelector('[data-since]');
+  assert.notEqual(retained, before, 'extension section state follows the current drawer generation');
+  const expected = secState(envRefreshed, now);
   retained.textContent = expected;
-  let ppeWrites = 0, value = expected;
-  Object.defineProperty(retained, 'textContent', { configurable: true, get: () => value, set(next) { ppeWrites++; value = String(next); } });
+  let extWrites = 0, value = expected;
+  Object.defineProperty(retained, 'textContent', { configurable: true, get: () => value, set(next) { extWrites++; value = String(next); } });
   retained._tick(now);
-  assert.equal(ppeWrites, 0, 'unchanged PPE text is not rewritten');
+  assert.equal(extWrites, 0, 'unchanged extension section text is not rewritten');
   retained._tick(now + 60000);
-  assert.equal(ppeWrites, 1, 'changed PPE text is written once');
-  assert.equal(retained.textContent, ppeModel.ppeState(ppeRefreshed, now + 60000));
+  assert.equal(extWrites, 1, 'changed extension section text is written once');
+  assert.equal(retained.textContent, secState(envRefreshed, now + 60000));
   assert.equal(retained.title, retained.textContent);
 }
 console.log('team model/DOM/keyboard, keyed member refresh and hidden/same-text clock checks passed');

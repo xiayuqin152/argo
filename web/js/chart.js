@@ -29,7 +29,7 @@
 // more series always get a legend with line keys, so identity never depends
 // on color. The chart is focusable: ←/→/Home/End move the readout, leaving
 // it hides it. Text uses text tokens; only marks wear the series color (--data-*).
-import { h, put } from './util.js';
+import { h, put, asset, ensureStylesheet } from './util.js';
 import { yScale, yFrac, timeTicks, clockText, linePath, lonePoints, nearestIndex, readout, summary, seriesMax, seriesMin } from './chart-model.js';
 
 const NS = 'http://www.w3.org/2000/svg';
@@ -42,6 +42,7 @@ function svg(tag, attrs = {}) {
 }
 
 export function createChart({ mini = false } = {}) {
+  ensureStylesheet('monitor', asset('/css/monitor.css'));
   const plotSvg = svg('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', 'aria-hidden': 'true', focusable: 'false' });
   const yAxis = h('div.chart-y', { 'aria-hidden': 'true' });
   const xAxis = h('div.chart-x', { 'aria-hidden': 'true' });

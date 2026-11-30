@@ -21,7 +21,6 @@ import { snapshot } from './perf.js';
 import { allPanes } from './terminals.js';
 import { frameCount } from './vscode.js';
 import { paneCount } from './browser.js';
-import { panesNow, layoutNow } from './perfdiag.js';
 import { BusyMeter, BUSY_TICK_MS, buildBusyReport, buildHangReport } from './freezewatch-model.js';
 
 const RING_EVERY_MS = 5000;
@@ -53,11 +52,19 @@ export function pageState() {
 }
 window.loomPing = () => JSON.stringify(pageState());
 
-const environment = () => ({
-  userAgent: navigator.userAgent, native: inNativeShell(), visibility: document.visibilityState, focused: document.hasFocus(),
-  layout: layoutNow(), panes: panesNow(), dom: { nodes: document.getElementsByTagName('*').length, canvases: document.getElementsByTagName('canvas').length },
-  heap: performance.memory ? { used: performance.memory.usedJSHeapSize, total: performance.memory.totalJSHeapSize } : null,
-});
+async function environment() {
+  let layout = null, panes = null;
+  try {
+    const { panesNow, layoutNow } = await import('./perfdiag.js');
+    layout = layoutNow();
+    panes = panesNow();
+  } catch { /* stale asset 404 after daemon upgrade or transient load error; still send busy report */ }
+  return {
+    userAgent: navigator.userAgent, native: inNativeShell(), visibility: document.visibilityState, focused: document.hasFocus(),
+    layout, panes, dom: { nodes: document.getElementsByTagName('*').length, canvases: document.getElementsByTagName('canvas').length },
+    heap: performance.memory ? { used: performance.memory.usedJSHeapSize, total: performance.memory.totalJSHeapSize } : null,
+  };
+}
 
 async function reportBusy(hit, t) {
   if (reporting) return;
@@ -66,7 +73,7 @@ async function reportBusy(hit, t) {
     const old = ring[0];
     const report = buildBusyReport({
       now: Date.now(), busy: hit, seconds: old ? (t - old.t) / 1000 : hit.windowMs / 1000,
-      counters: { before: old?.snap || {}, after: snapshot() }, state: pageState(), extra: environment(),
+      counters: { before: old?.snap || {}, after: snapshot() }, state: pageState(), extra: await environment(),
     });
     const res = await diag().perfDiag(report);
     toast(`页面主线程持续忙碌，已自动保存性能诊断：${res.path}`, '', 12000);

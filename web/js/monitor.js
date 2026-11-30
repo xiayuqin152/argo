@@ -7,7 +7,7 @@
 // open, filled from the status bar's last reading when there is one; the
 // first GET answers in one round trip. The 5 s refresh lives only as long as
 // the popover: closing it unsubscribes and drops every node and chart.
-import { h, icon, bus } from './util.js';
+import { h, icon, bus, asset, ensureStylesheet } from './util.js';
 import { app } from './state.js';
 import { activeHostID, pageHostID, hostDirectory, sameHostID } from './host-client.js';
 import { register } from './commands.js';
@@ -226,6 +226,7 @@ export function monitorOpen() { return !!panel; }
 
 export function openMonitor(tabId = 'machine') {
   if (panel) { closeMonitor(); return true; }
+  ensureStylesheet('monitor', asset('/css/monitor.css'));
   const choicesForPage = () => hostChoicesForPage(hostResources(), {
     directory: hostDirectory().list(),
     pageHost: pageHostID(),

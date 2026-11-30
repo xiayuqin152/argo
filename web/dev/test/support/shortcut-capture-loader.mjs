@@ -10,6 +10,8 @@ export async function resolve(specifier, context, nextResolve) {
     export const isMac = true;
     export const h = (...args) => ${FIXTURE}.h(...args);
     export const bus = ${FIXTURE}.bus;
+    export const asset = (p) => p;
+    export const ensureStylesheet = () => null;
   `);
   if (specifier === './state.js') return source(`
     export const app = ${FIXTURE}.app;

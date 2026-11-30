@@ -16,18 +16,16 @@ const walk = (dir, ext) => fs.readdirSync(path.join(ROOT, dir), { withFileTypes:
   return p.endsWith(ext) ? [p] : [];
 });
 
-// CAP.<key> → name, from web/js/caps.js and web/js/ext/format.js.
+// CAP.<key> → name, from web/js/caps.js.
 function capMap(src) {
   const body = src.match(/export const CAP = \{([\s\S]*?)\};/)[1];
   return Object.fromEntries([...body.matchAll(/(\w+):\s*'([^']+)'/g)].map((m) => [m[1], m[2]]));
 }
 const CAP = capMap(read('web/js/caps.js'));
-const EXT_CAP = capMap(read('web/js/ext/format.js'));
 
-// Every name the page switches on: hasCap(CAP.x) / hasCap('x') in web/js, and
-// the ext state's own CAP table (it reads the health list directly).
+// Every name the page switches on: hasCap(CAP.x) / hasCap('x') in web/js.
 function pageGates() {
-  const names = new Set(Object.values(EXT_CAP)), bad = [];
+  const names = new Set(), bad = [];
   for (const f of walk('web/js', '.js')) {
     for (const m of read(f).matchAll(/hasCap\(([^)]*)\)/g)) {
       const arg = m[1].trim();

@@ -17,8 +17,7 @@ test('long-text dialogs pass a draftKey', () => {
 });
 
 test('callers with steps after modal() run them from onLate too', () => {
-  // ext/tracker.js: 0 since FT116-01, its create goes through tasks.js's 新建任务.
-  for (const [file, count] of [['tasks.js', 3], ['review.js', 1], ['race.js', 1], ['sidebar.js', 3], ['ext/tracker.js', 0], ['ext/scm.js', 1]]) {
+  for (const [file, count] of [['tasks.js', 3], ['review.js', 1], ['race.js', 1], ['sidebar.js', 3]]) {
     assert.equal(src(file).match(/onLate: /g)?.length || 0, count, file);
   }
 });

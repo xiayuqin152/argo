@@ -7,7 +7,7 @@ import { matchingHealRules, matchOf, commandsToText, textToCommands, ruleError, 
 const rule = (id, match, command = ['true']) => ({ id, match, command });
 
 test('matches case-insensitively and accepts Go-style (?i)', () => {
-  const rules = [rule('a', '429|529'), rule('b', '(?i)overloaded'), rule('c', 'modelgw')];
+  const rules = [rule('a', '429|529'), rule('b', '(?i)overloaded'), rule('c', 'gateway-recover')];
   assert.deepEqual(matchingHealRules('API Error: 429 Too Many Requests', rules).map((r) => r.id), ['a']);
   assert.deepEqual(matchingHealRules('upstream OVERLOADED', rules).map((r) => r.id), ['b']);
   assert.deepEqual(matchingHealRules('gateway-recover-upstream failed', rules).map((r) => r.id), ['c']);
@@ -55,9 +55,9 @@ test('built-in examples match real errors by their head only', () => {
   assert.deepEqual(ids(aup), [], 'the relay named in the Message ID is not the cause');
   // A rule saved from the old example (match modelgw) is matched the same way.
   assert.deepEqual(matchingHealRules(aup, [rule('old', '(?i)(modelgw|uprelay)')]), [], 'only the head is matched');
-  assert.deepEqual(ids('API Error: 503 no eligible upstream account is currently available. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (192.0.2.1:9001).'), ['modelgw']);
-  assert.deepEqual(ids('API Error: 503 the upstream request failed and no other eligible upstream account is currently available. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:18478).'), ['modelgw']);
-  assert.deepEqual(ids('API Error: 401 refresh_required'), ['modelgw']);
+  assert.deepEqual(ids('API Error: 503 no eligible upstream account is currently available. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (192.0.2.1:9001).'), ['upstream-refresh']);
+  assert.deepEqual(ids('API Error: 503 the upstream request failed and no other eligible upstream account is currently available. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:18478).'), ['upstream-refresh']);
+  assert.deepEqual(ids('API Error: 401 refresh_required'), ['upstream-refresh']);
   assert.deepEqual(ids('API Error: Request rejected (429) · upstream account quota usage limit has been reached; an account becomes available again at 05:03 UTC (in 39m)'), []);
   assert.deepEqual(ids('getaddrinfo EAI_AGAIN api.example.com'), ['dns-flush']);
   assert.ok(!DEFAULTS.some((r) => r.id === 'gateway-restart'), 'no example for a command this machine does not have');

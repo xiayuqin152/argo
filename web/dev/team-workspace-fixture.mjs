@@ -133,15 +133,25 @@ const context = createContext({
 
   context.document.body = new Element('body');
   context.document.activeElement = context.document.body;
-  const synthetic = (values) => new SyntheticModule(Object.keys(values), function () {
-    for (const [key, value] of Object.entries(values)) this.setExport(key, value);
-  }, { context });
+  // Keep every VM module wrapper alive for the context's lifetime; Node 22 can
+  // crash if GC collects a SyntheticModule/SourceTextModule while its exports
+  // are still called across the VM boundary.
+  const vmModules = [];
+  context.__vmModules = vmModules;
+  const synthetic = (values) => {
+    const mod = new SyntheticModule(Object.keys(values), function () {
+      for (const [key, value] of Object.entries(values)) this.setExport(key, value);
+    }, { context });
+    vmModules.push(mod);
+    return mod;
+  };
   const paneFiles = new Set(['agents.js', 'team.js', 'team-model.js', 'team-board-model.js', 'agent-members-model.js', 'lead-badge-model.js', 'team-workspace.js', 'task-report-comparison.js', 'team-report-search.js']);
   const url = (file) => process.env.ARGO_TEAM_BASE_WEB && !paneFiles.has(file)
     ? pathToFileURL(resolve(process.env.ARGO_TEAM_BASE_WEB, 'js', file)) : new URL('../js/' + file, import.meta.url);
   const read = (file) => readFile(url(file), 'utf8');
   const pure = (file) => import(url(file));
   const utilModule = new SourceTextModule(await read('util.js'), { context });
+  vmModules.push(utilModule);
   const [time, brands, clis] = await Promise.all(['time-text.js', 'cli-brand-icons.js', 'clis.js'].map(pure));
   await utilModule.link((dep) => synthetic(dep === './time-text.js' ? time : dep === './cli-brand-icons.js' ? brands
     : dep === './clis.js' ? clis : dep === './fuzzy.js' ? { fuzzy() {} }
@@ -230,6 +240,7 @@ const context = createContext({
         await review.link(() => {}); await review.evaluate(); return review;
       },
     });
+    vmModules.push(module);
     await module.link((dep) => {
       const values = {};
       for (const named of deps.get(dep) || []) {

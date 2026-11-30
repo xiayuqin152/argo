@@ -73,11 +73,14 @@ async function detailFindFor(f) {
     './host-client.js': { activeHostID: () => f.state.hostID, workspaceKey: (host, ws) => host + ':' + ws },
   };
   const module = new SourceTextModule(await readFile(new URL('../../js/team-detail-find.js', import.meta.url), 'utf8'), { context: f.context });
+  f.context.__vmModules?.push(module);
   await module.link(dep => {
     const values = imports[dep]; assert.ok(values, 'declared production dependency');
-    return new SyntheticModule(Object.keys(values), function () {
+    const mod = new SyntheticModule(Object.keys(values), function () {
       for (const [key, value] of Object.entries(values)) this.setExport(key, value);
     }, { context: f.context });
+    f.context.__vmModules?.push(mod);
+    return mod;
   });
   await module.evaluate();
   return module.namespace;

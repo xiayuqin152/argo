@@ -10,8 +10,13 @@ import * as navigation from '../../js/navigation.js';
 import * as contexts from '../../js/contexts.js';
 import * as unload from '../../js/editor-unload-model.js';
 import * as format from '../../js/review-format.js';
-import * as mrFormat from '../../js/ext/format.js';
 import reviewClient from '../../../vscode-ext/loom-bridge/review-client.js';
+
+// Minimal MR reference parser for core review.js mode:'mr' contract tests.
+const parseMr = (raw) => {
+  const mr = String(raw || '').trim();
+  return /^[\w.-]+\/[\w.-]+!\d+$/.test(mr) ? { mr } : { error: '无效 MR' };
+};
 
 const noop = () => {};
 const deferred = () => {
@@ -125,13 +130,12 @@ function fixture({ workspace } = {}) {
   code.initCode(h('section'));
   const review = loadModule('review.js', ['openReview', 'repoOf'], deps);
   Object.assign(deps, review);
-  const mr = loadModule('ext/mr.js', ['openMrDialog', 'mrDetail'], { ...deps, F: mrFormat });
   const connect = () => bridge.connectBridge(app.wsId, { needWindow: () => { void code.show(); } });
   connect();
   bus.on('want-context', target => { app.ui.ctx = target; });
-  format.setMrParser(mrFormat.parseMr);
+  format.setMrParser(parseMr);
   return {
-    app, ctx, repo, code, bridge, review, mr, reads, sent, warnings, modals, responses, stats, statReads, permissions,
+    app, ctx, repo, code, bridge, review, reads, sent, warnings, modals, responses, stats, statReads, permissions,
     open: () => review.openReview(ctx, { mode: 'mr', mr: 'demo/svc-api!11', repo }),
     hello: () => {
       const source = code.source();
@@ -232,37 +236,20 @@ test('the same MR action retries a failed editor and waits for its exact extensi
   assert.equal(JSON.stringify(f.sent[0].folders), JSON.stringify([f.repo]));
 });
 
-test('an editor timeout is retryable from the same MR input action', async () => {
+test('an editor timeout is retryable from the same review action', async () => {
   const f = fixture();
   f.responses.push(() => Promise.reject(new DOMException('fixture editor timeout', 'TimeoutError')));
-  let opening = f.mr.openMrDialog(f.ctx);
-  f.modals.at(-1).resolve('demo/svc-api!11');
-  assert.equal(await opening, false);
-  opening = f.mr.openMrDialog(f.ctx);
-  f.modals.at(-1).resolve('demo/svc-api!11');
-  assert.equal(await opening, true);
+  assert.equal(await f.open(), false);
+  assert.equal(await f.open(), true);
   f.hello();
   assert.equal(f.reads.length, 2);
   assert.equal(f.sent.length, 1);
 });
 
-test('cancelling the MR input opens no editor', async () => {
-  const f = fixture(), opening = f.mr.openMrDialog(f.ctx);
-  f.modals[0].resolve(null);
-  assert.equal(await opening, false);
-  assert.equal(f.reads.length, 0);
-  assert.equal(f.sent.length, 0);
-});
-
-test('a healthy MR detail action selects the right editor and reuses its loaded frame', async () => {
+test('a healthy review action selects the right editor and reuses its loaded frame', async () => {
   const f = fixture();
   for (let i = 0; i < 2; i++) {
-    const detail = f.mr.mrDetail({ repo: 'demo/svc-api', number: 11, url: 'https://code.example.com/demo/svc-api/merge_requests/11', title: 'Fixture MR', status: 'open' });
-    const modal = f.modals.at(-1);
-    const button = modal.options.body.descendants().find(el => el.title?.includes('（MR 模式）'));
-    assert.ok(button);
-    await button.onclick();
-    await detail;
+    assert.equal(await f.open(), true);
     if (i === 0) f.hello();
     assert.equal(f.app.settings.rightPanel, 'editor');
     assert.equal(f.sent.length, i + 1);
@@ -297,19 +284,6 @@ test('extension review requests round-trip reserved path characters through the 
   assert.equal(requests[2].body.path, file);
 });
 
-test('an MR detail action opened in another workspace cannot select the new workspace editor', async () => {
-  const f = fixture();
-  const detail = f.mr.mrDetail({ repo: 'demo/svc-api', number: 11, url: 'https://code.example.com/demo/svc-api/merge_requests/11', title: 'Fixture MR', status: 'open' });
-  const button = f.modals[0].options.body.descendants().find(el => el.title?.includes('（MR 模式）'));
-  assert.ok(button);
-  f.switchWorkspace();
-  await button.onclick();
-  assert.equal(f.reads.length, 0);
-  assert.equal(f.sent.length, 0);
-  f.modals[0].resolve(null);
-  await detail;
-});
-
 test('a queued review is cancelled on workspace switch before extension readiness', async () => {
   const f = fixture();
   assert.equal(await f.open(), true);
@@ -332,20 +306,3 @@ test('ordinary file opens still use their source editor after a failed review', 
   assert.equal(f.sent.at(-1).window, 'native-window');
   assert.equal(f.sent.at(-1).line, 7);
 });
-
-for (const scope of ['workspace', 'host']) {
-  test(`an MR input created before a ${scope} switch cannot open in the destination`, async () => {
-    const f = fixture(), opening = f.mr.openMrDialog(f.ctx);
-    assert.equal(f.modals.length, 1);
-    if (scope === 'workspace') f.switchWorkspace(); else f.switchHost();
-    f.modals[0].resolve('demo/svc-api!11');
-    assert.equal(await opening, false);
-    assert.equal(f.reads.length, 0, 'the destination must not prepare an editor for an old dialog');
-    assert.equal(f.sent.length, 0);
-    const retry = f.mr.openMrDialog(f.ctx);
-    f.modals.at(-1).resolve('demo/svc-api!11');
-    assert.equal(await retry, true, 'a freshly opened MR input works in the destination');
-    assert.equal(f.reads.length, 1);
-    assert.equal(f.reads[0].ws, f.app.wsId);
-  });
-}

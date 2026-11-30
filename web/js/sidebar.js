@@ -31,6 +31,7 @@ import { shortcutOf } from './commands.js';
 import { uiStatus, stateLabel, attention, asking, wakeupOf } from './agentstate.js';
 import { riskyTip } from './effects-model.js';
 import { agentRows, sidebarGroupItem, agentBusy, agentWaiting, agentDisplayStatus, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, rowTitle, agentNameTags, tagsByRun, taggedName, selectsOnPress, rowWord, rowAge, rowModel, topicParts, nextRowTick, enterTarget, justStarted } from './sidebar-model.js';
+import { projectSubagents, subagentAgeSig } from './sidebar-subagents-model.js';
 import { leadBadge, workerCounts } from './lead-badge-model.js';
 import { setRunTags } from './agent-name.js';
 import { cacheSoonText } from './usage.js';
@@ -148,6 +149,8 @@ function unpress() {
 // another host is another row. Each host's set is read from its storage key once.
 const COLLAPSED_PROJECTS = 'loom.sidebar.projects.collapsed';
 const COLLAPSED_WORKSPACES = 'loom.sidebar.workspaces.collapsed';
+const expandedSublists = new Set(); // session keys (run || terminalId) whose completed subagent summary is expanded
+const sublistToggleKey = (item) => item?.run || item?.terminalId || '';
 const collapsedSets = new Map(); // host-scoped storage key -> Set
 function collapsedOf(base, hostID = activeHostID()) {
   const key = storageSlot(base, hostID);
@@ -730,7 +733,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     for (const d of decorated) {
       const { entry, ws, items, wsHit, hits } = d;
       d.key = !focused || renaming?.id === ws.id ? null : groupSig([needle, projectHit, navigationSig, hostSig,
-        ws, pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), items.map(sidebarGroupItem), navExtraSig(items), items.map(rowCacheText), items.map((it) => [rowWord(it)?.text || '', rowAge(it), rowModel(it)]), wsHit, hits.length, collapsedWorkspaces(hostID).has(ws.id), activity(ws),
+        ws, pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), items.map(sidebarGroupItem), navExtraSig(items), items.map(rowCacheText), items.map((it) => [rowWord(it)?.text || '', rowAge(it), rowModel(it), subagentAgeSig(it, expandedSublists.has(sublistToggleKey(it)))]), wsHit, hits.length, collapsedWorkspaces(hostID).has(ws.id), activity(ws),
         focused && ws.id === app.wsId && !needle ? sshDrops() : null,
         // FT30-01: the row's operation badge (git status, current workspace only).
         focused && ws.id === app.wsId ? opsOf(app.git, ws.roots.map((r) => r.path)).map((x) => [x.root, opText(x.op)]) : null,
@@ -821,10 +824,13 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       }, h('span', `${items.length} agents`), icon('chevron')), items.length, agentOpen));
       if (focused && ws.id === app.wsId && !needle) cardRows.push(...sshDropRows(ws));
       const previousRows = new Map([...(previous?.querySelectorAll('.agent-row') || [])].map((r) => [r.dataset.id, r]));
+      const previousSublists = new Map([...(previous?.querySelectorAll('.agent-sublist') || [])].map((n) => [n.dataset.sublistFor, n]));
       if (agentOpen) for (const item of visible) {
         drawnItems.push(item);
         const selected = focused && (pickedAgent?.ws === ws.id || ws.id === app.wsId) && item.terminalId === currentAgent;
         cardRows.push(agentRowEl(ws, item, 2 + entry.depth, selected, previousRows.get(`agent:${item.terminalId}`)));
+        const sublist = agentSublistEl(ws, item, previousSublists.get(item.terminalId));
+        if (sublist) cardRows.push(sublist);
       }
       const card = stamp(h('div.ws-card', { role: 'presentation', dataset: { wsCard: ws.id, wsCardHost: hostID, active: String(focused && ws.id === app.wsId), lineageDepth: String(entry.depth), parent: ws.parentId || '' }, style: { '--lineage-depth': entry.depth } }),
         hostID, ws, focused && ws.id === app.wsId, cardRows.map((r) => r._sig));
@@ -952,7 +958,8 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null) {
   // FT97-01: what it said last this turn, in the tooltip only.
   const said = managed ? saidParts(item.agent?.said, item.status === 'working') : null;
   // Keep workflow progress in the complete row description.
-  const run = managed ? runningWorkflows(item.agent?.workflows)[0] : null;
+  const run = runningWorkflows(managed ? item.agent?.workflows : item.workflows)[0] || null;
+  const bgCount = managed ? (item.agent?.backgroundCommands || 0) : (item.backgroundCommands || 0);
   const tag = item.nameTag || '';
   const word = rowWord(item);
   const cache = rowCacheText(item);
@@ -965,7 +972,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null) {
   const workers = lead ? workerCounts(item.agent) : null;
   // Keep the existing detail formatters, without competing with the name.
   const details = [
-    cache, item.status === 'done' && item.agent?.backgroundCommands > 0 ? `后台 ${item.agent.backgroundCommands} 个命令` : '',
+    cache, item.status === 'done' && bgCount > 0 ? `后台 ${bgCount} 个命令` : '',
     item.handed ? handedText(item.agent.handedTo) : '', riskyTip(item.agent?.risky),
     run && workflowLine(run).title, scheduledText(item.scheduled),
     terminalContinueText(item.terminalContinue),
@@ -985,8 +992,8 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null) {
     sig: agentRowSig(ws.id, item), id: `agent:${item.terminalId}`, ws: ws.id, kind: 'agent', lvl, cls: 'agent-row' + (managed ? '' : ' unmanaged') + (item.terminalContinue ? ' has-terminal-continue' : '') + (item.unread ? ' unread' : '') + (item.handed ? ' handed' : ''),
     selected,
     label: aria,
-    title: [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, lead?.title, status, ...details, ...(managed ? childRunLines(item.agent) : []), said?.text, managed ? '' : askText(item.ask), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean).join('\n'),
-    kids: [statusEl(item.status === 'done' && item.agent?.backgroundCommands > 0 ? 'background' : (item.status || 'unknown'), { sm: true, label: status }),
+    title: [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, lead?.title, status, ...details, ...childRunLines(managed ? item.agent : item), said?.text, managed ? '' : askText(item.ask), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean).join('\n'),
+    kids: [statusEl(item.status === 'done' && bgCount > 0 ? 'background' : (item.status || 'unknown'), { sm: true, label: status }),
       cliLogo(item.profile || item.engine, item.engine),
       titleNode, h('span.agent-model', { title: model || '模型未知' }, modelText),
       managed && lead ? h('button.agent-team-entry', {
@@ -1009,17 +1016,105 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null) {
   return node;
 }
 
-// Open the existing team pane at its root even if it last showed a member.
-async function openTeam(ws, item) {
+// Open the existing team pane at its root (or a named member when provided).
+async function openTeam(ws, item, member = null) {
   const seq = ++navSeq;
   const intent = beginNavigation();
   try { await hooks.pick(ws.id, item.context || null, ws.hostID, { intent }); }
   catch (e) { toastError('打开团队失败：', e); return; }
   if (seq !== navSeq || !intent() || !isFocusedWs(ws)) return;
-  bus.emit('agent-session-view', { run: item.run, view: 'team', member: null, intent });
+  bus.emit('agent-session-view', { run: item.run, view: 'team', member, intent });
 }
 
 const RETRY_FORK = '用同样的上下文重试';
+
+function agentSublistEl(ws, item, previous = null) {
+  const toggleKey = sublistToggleKey(item);
+  const expanded = expandedSublists.has(toggleKey);
+  const view = projectSubagents(item, { expanded });
+  if (!view) return null;
+  const ownerTitle = agentTitle(item);
+  const key = groupSig([ws.id, ws.hostID || '', item.terminalId, item.run, item.context, ownerTitle, view]);
+  if (key !== null && previous?._sidebarKey === key) { count('patch.sidebarSublistKept'); return previous; }
+  const children = [];
+  if (view.mode === 'summary' && view.summary) {
+    children.push(h('button.subagent-summary', {
+      type: 'button',
+      tabindex: '-1',
+      'aria-expanded': String(view.expanded),
+      'aria-label': view.summary.ariaLabel,
+      title: view.summary.title,
+      dataset: { key: `sublist-summary:${item.terminalId}`, subKind: 'summary' },
+      onclick: (e) => {
+        e.stopPropagation();
+        if (expandedSublists.has(toggleKey)) expandedSublists.delete(toggleKey);
+        else expandedSublists.add(toggleKey);
+        render();
+      },
+    },
+      h('span.subagent-chev', { 'aria-hidden': 'true' }, icon('chevron')),
+      statusEl(view.summary.status, { sm: true }),
+      h('span.subagent-name', view.summary.label)));
+  }
+  for (const entry of view.items) {
+    if (entry.kind === 'workflow') {
+      children.push(h('button.subagent-row.subagent-wf-row', {
+        type: 'button',
+        tabindex: '-1',
+        'aria-label': entry.ariaLabel,
+        title: entry.title,
+        dataset: { key: `subwf:${item.terminalId}:${entry.id || entry.label}`, subKind: 'workflow' },
+        onclick: (e) => {
+          e.stopPropagation();
+          if (item.managed) openTeam(ws, item);
+          else openAgentRow(ws, item);
+        },
+      },
+        statusEl(entry.status, { sm: true }),
+        h('span.subagent-name', entry.label),
+        entry.meta ? h('span.subagent-meta', entry.meta) : null));
+    } else if (entry.kind === 'overflow') {
+      children.push(h('button.subagent-row.subagent-overflow', {
+        type: 'button',
+        tabindex: '-1',
+        'aria-label': entry.ariaLabel,
+        title: entry.title,
+        dataset: { key: `submore:${item.terminalId}`, subKind: 'overflow' },
+        onclick: (e) => {
+          e.stopPropagation();
+          if (item.managed) openTeam(ws, item);
+          else openAgentRow(ws, item);
+        },
+      },
+        h('span.subagent-name', entry.label)));
+    } else {
+      const cls = 'button.subagent-row' + (entry.status === 'waiting' ? '.subagent-waiting' : entry.status === 'error' ? '.subagent-error' : '');
+      children.push(h(cls, {
+        type: 'button',
+        tabindex: '-1',
+        'aria-label': entry.ariaLabel,
+        title: entry.title,
+        style: entry.indent ? { '--sub-indent': entry.indent } : undefined,
+        dataset: { key: `subagent:${item.terminalId}:${entry.id || entry.label}`, subKind: 'subagent', ...(entry.id ? { memberId: entry.id } : {}) },
+        onclick: (e) => {
+          e.stopPropagation();
+          if (item.managed) openTeam(ws, item, entry.id || null);
+          else openAgentRow(ws, item);
+        },
+      },
+        statusEl(entry.status, { sm: true }),
+        h('span.subagent-name', entry.label, entry.description ? h('span.subagent-desc', ' · ' + entry.description) : null),
+        entry.meta ? h('span.subagent-meta', entry.meta) : null));
+    }
+  }
+  const node = stamp(h('div.agent-sublist', {
+    role: 'group',
+    'aria-label': `${ownerTitle} 子 Agent 与工作流`,
+    dataset: { sublistFor: item.terminalId },
+  }, ...children), ws.id, item.terminalId, item.run, item.context, key);
+  node._sidebarKey = key;
+  return node;
+}
 // ST-03: what the Agent's tab menu offers, from its sidebar row, rename
 // included (FT130-01 supersedes U137's tab-only rename).
 function agentMenu(x, y, ws, item, title) {
@@ -1151,9 +1246,47 @@ function keyContextMenu(e, anchor, open) {
 }
 
 function onTreeKey(e) {
+  const sublistOf = (r) => {
+    const id = r?.dataset?.id || '';
+    if (!id.startsWith('agent:')) return null;
+    const card = r.closest('.ws-card') || r.parentNode;
+    return card ? [...card.querySelectorAll('.agent-sublist')].find((el) => el.dataset?.sublistFor === id.slice(6)) || null : null;
+  };
   const entry = e.target.closest('.agent-team-entry');
-  if (entry && (e.key === 'ArrowLeft' || e.key === 'Escape')) {
-    e.preventDefault(); entry.closest('.t-row').focus(); return;
+  if (entry) {
+    if (e.key === 'ArrowLeft' || e.key === 'Escape') {
+      e.preventDefault(); entry.closest('.t-row').focus(); return;
+    }
+    if (e.key === 'ArrowRight') {
+      const btn = sublistOf(entry.closest('.t-row'))?.querySelector('button');
+      if (btn) { e.preventDefault(); btn.focus(); return; }
+    }
+  }
+  const sublist = e.target.closest('.agent-sublist');
+  if (sublist) {
+    const card = sublist.closest('.ws-card') || sublist.parentNode;
+    const parentRow = card ? [...card.querySelectorAll('.agent-row')].find((x) => x.dataset?.id === 'agent:' + sublist.dataset?.sublistFor) || null : null;
+    if (e.key === 'ArrowLeft' || e.key === 'Escape') {
+      if (parentRow) { e.preventDefault(); parentRow.focus(); }
+      return;
+    }
+    const btns = [...sublist.querySelectorAll('button')];
+    const idx = btns.indexOf(e.target.closest('button'));
+    if (e.key === 'ArrowDown' && idx >= 0) {
+      e.preventDefault();
+      if (idx + 1 < btns.length) { btns[idx + 1].focus(); return; }
+      const rs = rows();
+      const pi = parentRow ? rs.indexOf(parentRow) : -1;
+      if (pi >= 0 && rs[pi + 1]) rs[pi + 1].focus();
+      return;
+    }
+    if (e.key === 'ArrowUp' && idx >= 0) {
+      e.preventDefault();
+      if (idx > 0) btns[idx - 1].focus();
+      else if (parentRow) parentRow.focus();
+      return;
+    }
+    return;
   }
   if (e.target.closest('button, input, a')) return; // inline actions keep their own keyboard behavior
   const rs = rows();
@@ -1171,7 +1304,7 @@ function onTreeKey(e) {
     case 'ArrowRight':
       e.preventDefault();
       if (exp === 'false') { focusKey = r.dataset.id; r._toggle?.(); } else if (exp === 'true') go(rs[i + 1]);
-      else go(r.querySelector('.agent-team-entry'));
+      else go(r.querySelector('.agent-team-entry') || sublistOf(r)?.querySelector('button'));
       break;
     case 'ArrowLeft': {
       e.preventDefault();

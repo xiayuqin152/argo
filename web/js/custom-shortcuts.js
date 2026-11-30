@@ -6,7 +6,7 @@
 //   - 设置页与命令面板：读的是同一份有效 keys（shortcutOf/displayKeyOf）；
 //   - Mac 原生菜单：bridge 发 shortcutOverrides，壳按同一映射重建菜单。
 // 规则函数全部在 shortcuts-model.js（node 可测），这里只负责 DOM、持久化和壳同步。
-import { h, isMac, bus } from './util.js';
+import { h, isMac, bus, asset, ensureStylesheet } from './util.js';
 import { app, saveSettings } from './state.js';
 import { all as allCommands, setOverrides, defaultSpecOf, keyLabel, displayKeyOf, get as getCommand, setShortcutCapture } from './commands.js';
 import { normalizeOverrides, validateSpec, specFromEvent, findConflicts, planReassign } from './shortcuts-model.js';
@@ -267,6 +267,7 @@ function commandRow(c, conflicts) {
 }
 
 function fill(box) {
+  ensureStylesheet('custom-shortcuts', asset('/css/custom-shortcuts.css'));
   closeConflict();
   if (mounted && mounted !== box && (capturingId || repeatAbort)) cancelCapture();
   mounted = box;

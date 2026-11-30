@@ -25,7 +25,6 @@ import { createReviewMock } from './mock-review.mjs'; // bridge review/pickedAge
 import { createForkMock } from './mock-fork.mjs'; // v1.20 fork an agent
 import { browserHttp, browserFeed } from './mock-browser.mjs'; // v1.8 browser pane: the "browser" feed
 import { serveEvents } from './mock-events.mjs'; // GET /api/events: the window socket
-import { createExtMock } from './mock-ext.mjs'; // 字节内部适配 /api/ext/example/** + capabilities (web/docs/ext.md)
 import { installMisc } from './mock-misc.mjs'; // v1.10 web misc: flow io, agent states, tasks, ui events, paste-image
 import { createUploadMock } from './mock-upload.mjs'; // v1.17 POST /api/upload (+ /api/paste-image alias) and /__mock/uploads
 import { installExtra } from './mock-extra.mjs'; // v1.26–v1.34 routes the page calls (ports, quick commands, checkpoints, usage, …)
@@ -1090,7 +1089,7 @@ function bridgeFromPage(w, conn, s) {
 const uploads = createUploadMock({ home: HOME, sendJSON, fail });
 const forks = createForkMock({ agents, terminals, PROFILES, startAgent, getWs, termInput, viewTerminal, readBody, sendJSON, fail, fast: FAST, bumpAgent });
 const review = createReviewMock({ scopeRoots, bridgeLog, windowOnline: (wsId, ctx, window, folders) => !!windowFor(wsId, ctx, window, folders) });
-const ext = createExtMock({ HOME, args, getWs, scopeRoots, sendJSON, readBody, fail, saveWorkspaces, viewWorkspace, workspaces: () => workspaces });
+const ext = { capabilities: () => [], http: async () => false };
 
 // ---------- HTTP routing ----------
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',

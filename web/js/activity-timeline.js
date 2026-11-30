@@ -4,7 +4,7 @@
 //
 // 入口：命令面板「活动时间线」与侧栏全局导航；点回会话走注入的 openAgent
 // （与总览卡片同一条路），点回文件先切到该工作区再开只读文件标签。
-import { h, icon, timeTag, debounce } from './util.js';
+import { h, icon, timeTag, debounce, asset, ensureStylesheet } from './util.js';
 import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { app } from './state.js';
@@ -259,6 +259,7 @@ export function initTimeline({ openAgent, switchWorkspace } = {}) {
 }
 
 export function openTimeline() {
+  ensureStylesheet('activity-timeline', asset('/css/activity-timeline.css'));
   if (!overlay) initTimeline();
   if (open) { overlay.focus(); return true; }
   open = true;

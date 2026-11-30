@@ -9,7 +9,7 @@
 // dev-machine paths. Agent terminals get a bracketed paste, never Enter, through
 // delivery.js (queued while the Agent works, v1.22 #6).
 import { pageKey } from './page-key.js';
-import { h, bus, cliLabel } from './util.js';
+import { h, bus, cliLabel, asset, ensureStylesheet } from './util.js';
 import { app } from './state.js';
 import { clientFor, pageHostID } from './host-client.js';
 import { clearAuthFailed, reportUnauthorized } from './host-auth.js';
@@ -46,6 +46,7 @@ const inComposer = (el) => el instanceof Element && !!el.closest('.dq-composer')
 // ---------- hover overlay ----------
 let overlay = null, overlayHost = null, hideTimer = 0;
 function showOverlay(t, files) {
+  ensureStylesheet('drop', asset('/css/drop.css'));
   if (!overlay) {
     overlay = h('div.drop-overlay', { 'data-native-overlay': true, 'aria-hidden': 'true' }, h('div.drop-label'));
     (document.getElementById('overlays') || document.body).append(overlay);
@@ -136,6 +137,7 @@ function upload(files, t) {
   const bar = h('progress', { max: '100', value: '0', 'aria-label': '上传进度' });
   const label = h('span', `上传 ${files.length} 个文件（${fmtBytes(total)}）给 ${name}…`);
   const cancel = h('button.btn.sm', { type: 'button', onclick: () => xhr.abort() }, '取消');
+  ensureStylesheet('drop', asset('/css/drop.css'));
   const chip = h('div.drop-progress', { 'data-native-overlay': true, role: 'status', 'aria-live': 'polite' }, label, bar, cancel);
   (document.getElementById('overlays') || document.body).append(chip);
   const done = () => chip.remove();

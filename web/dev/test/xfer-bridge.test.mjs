@@ -36,7 +36,7 @@ test('native drag offers, progress, completion and cancellation preserve the dro
   define('crypto', webcrypto);
   define('document', {
     body, createElement: () => new Element(), createElementNS: () => new Element(), createTextNode: (text) => Object.assign(new Element(), { textContent: text }), querySelectorAll: () => [],
-    addEventListener() {}, getElementById: () => overlays, querySelector: () => body.children.find((x) => x.classes.has('toasts')),
+    addEventListener() {}, getElementById: () => overlays, querySelector: (sel) => sel === '.toasts' ? body.children.find((x) => x.classes.has('toasts')) : null,
   });
   define('window', {
     loomNative: { hostID: '11111111-2222-4333-8444-555555555555' }, addEventListener() {},

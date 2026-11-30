@@ -166,7 +166,7 @@ test('a new summary wins over stale member/Lead bodies and a consumed missing ta
 test('workspace search provider carries the body reason and exact-member intent, and rejects a stale family row', async t => {
   const { f, p, scrolls } = await ready(t);
   const source = await readFile(new URL('../../js/main.js', import.meta.url), 'utf8');
-  const start = source.indexOf('// Workers of the current workspace'), end = source.indexOf('// FT122-01:', start);
+  const start = source.indexOf('// Workers of the current workspace'), end = source.indexOf('sidebar.initSidebar(', start);
   assert.ok(start >= 0 && end > start);
   let provider;
   vm.runInNewContext(source.slice(start, end), {

@@ -2,7 +2,7 @@ import { onCapsReady } from './caps.js';
 // Scheduled tasks (docs/api.md 「定时任务」): settings-page list and inline
 // editor, command palette entry, and the same notice surface as automation.
 // There is deliberately no permanent panel: everything lives in 设置 → 定时任务.
-import { h, bus, store, icon, timeTag } from './util.js';
+import { h, bus, store, icon, timeTag, asset, ensureStylesheet } from './util.js';
 import { api, apiFor, LiveSocket } from './api.js';
 import { activeClient, activeHostID } from './host-client.js';
 import { storageSlot } from './host-storage.js';
@@ -70,6 +70,7 @@ let pendingDraft = null;
 let liveDraft = null;
 
 export function scheduledSection(box) {
+  ensureStylesheet('scheduled', asset('/css/scheduled.css'));
   // The section reads and edits the host it was opened for, even when a
   // request is still on its way after the page moved to another host (L1).
   const hostApi = apiFor(activeHostID());
@@ -656,6 +657,7 @@ register('openLastNotice', {
 async function openNotice(n) {
   const hostApi = apiFor(activeHostID());
   if (n.taskId) {
+    ensureStylesheet('scheduled', asset('/css/scheduled.css'));
     try {
       const run = n.runId ? await hostApi.scheduledRun(n.runId) : null;
       return openRunFromNotice(run || { taskId: n.taskId, status: 'done' }, n);
@@ -674,6 +676,7 @@ async function openNotice(n) {
 }
 
 async function openRunFromNotice(run, n) {
+  ensureStylesheet('scheduled', asset('/css/scheduled.css'));
   const hostApi = apiFor(activeHostID());
   try {
     const t = await hostApi.taskTranscript(n.taskId, 0, 0);

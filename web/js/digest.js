@@ -1,7 +1,7 @@
 // 每日回顾 (docs/api.md v1.46): the command-palette overlay and the settings
 // group under 通知外发. Read-only: the page renders GET /api/digest; it never
 // derives states from prompts or outputs.
-import { h, icon, bus, store } from './util.js';
+import { h, icon, bus, store, asset, ensureStylesheet } from './util.js';
 import { whenText } from './time-text.js';
 import { apiFor, api } from './api.js';
 import { activeHostID } from './host-client.js';
@@ -390,6 +390,7 @@ function downloadMarkdown(markdown, from) {
 // custom ({from, to, label}, FT148-02) is the hint's own window, shown as a
 // fourth toolbar entry.
 export function openDigest({ range = 'today', custom = null } = {}) {
+  ensureStylesheet('digest', asset('/css/digest.css'));
   const hostApi = apiFor(activeHostID());
   let selected = range === 'custom' && custom ? 'custom' : RANGES.some(([id]) => id === range) ? range : 'today';
   let markdown = '';
@@ -528,6 +529,7 @@ export function recheckDigestHint(now = new Date()) {
 export function dismissDigestHint() { hint = null; bus.emit('digest-hint'); }
 export function digestHintItem() {
   if (!hint) return null;
+  ensureStylesheet('digest', asset('/css/digest.css'));
   const text = `${hint.label} ${hint.count} 项没做完`;
   const custom = { from: hint.from, to: hint.to, label: hint.label };
   return h('span.sb-item.dg-hint', { dataset: { key: 'digest-hint' } },
@@ -542,6 +544,7 @@ register('dailyDigest', {
 
 // digestSettings is the settings group under 通知外发.
 export function digestSettings() {
+  ensureStylesheet('digest', asset('/css/digest.css'));
   const hostApi = apiFor(activeHostID());
   const enabled = h('input', { type: 'checkbox' });
   const time = h('input.text', { type: 'text', inputmode: 'numeric', value: '19:00', placeholder: '19:00', maxlength: '5', 'aria-label': '发送时间（按所选时区）', spellcheck: 'false' });

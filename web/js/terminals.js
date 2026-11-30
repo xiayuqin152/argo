@@ -31,12 +31,11 @@ import { api, apiFor, LiveSocket, ApiError, REQUEST_TIMEOUT_MS, terminalIoPath }
 import { activeHostID, clientFor, HostScopedMap, HostScopedSet, resourceKey, sameHostID } from './host-client.js';
 import { activeSlot, storageSlot } from './host-storage.js';
 import { app, saveUi, saveUiNow, ctxUi, saveSettings, focusRef, stillFocused, hostFocused } from './state.js';
-import { deferRender, dragStarted } from './press.js';
+import { deferRender } from './press.js';
 import { webSearchHint } from './websearch-model.js';
 import { addCliDialog } from './add-cli.js';
 import { PASTE_IMAGE_TYPES, pasteImageHint } from './delivery-model.js';
-import { pastSlop, dropIndex, moveTo, edgeAt, splitEdgeAt, edgeBox, dockTree, rowDraggable, movePane, unsplitPanes, unsplitAll } from './tabdrag-model.js';
-import { sessionDropHostMatches } from './session-drop-model.js';
+import { moveTo, dockTree, movePane } from './tabdrag-model.js';
 import { installTile, confirmTileClose, isTileTab, untileTab, tileJoinButton, paintTileJoin, tileTabMenuItem } from './tile.js';
 import { trackPointer } from './pointer-drag.js';
 import { sameLogicalFocusTarget } from './focus.js';
@@ -88,7 +87,10 @@ import { WORD_SEPARATOR, cjkWordAt, tidyAgentCopy } from './termselect.js';
 import { manualReconnect } from './reconnect.js';
 import { frameBatcher, joinBytes, splitInput, orderedInput, INPUT_CHUNK, INPUT_HTTP_TIMEOUT_MS, INPUT_MAX } from './inputbatch.js';
 import { fmtBytes } from './drop-format.js';
-import { classifyInput, broadcastable, broadcastGroup, selectBroadcastTargets, shouldAutoStop, needsEnterConfirm, guardEnter, pasteForTarget, pasteRunsLines, isMouseReport, plainShell, missingBroadcastIds, broadcastTally, busyState, busyEnterNote } from './broadcast.js';
+import { classifyInput, broadcastable, selectBroadcastTargets, pasteForTarget, pasteRunsLines, isMouseReport, busyState } from './broadcast.js';
+import { PANE_TYPES, registerPaneType, paneActions, paneChips, tabHeaders, addMenuProviders, pasteWatchers, addMenuSnapshots, linkProviders, registerTerminalLinkProvider } from './pane-registry.js';
+import { createBroadcastController } from './terminal-broadcast.js';
+import { createDragController } from './terminal-drag.js';
 import { shortcutOf, register, registerFloatingTerminalCommands, run as runCommand, get as getCommand } from './commands.js';
 import { marks as newMarks, newDot } from './whats-new.js';
 import { CommandBlocks, installCommandBlocks, isFailed } from './cmdblocks.js';
@@ -353,24 +355,9 @@ const termKey = (id) => 'terminal:' + id;
 const withHost = (info, hostID = info?.hostID || activeHostID()) => ({ ...info, hostID });
 
 // ---------- broadcast input (docs/api.md v1.37) ----------
-// Off after any page reload and never saved: a broadcast that silently came
-// back would send the next keystroke to terminals the user forgot about. The
-// switch is keyed by the stable tab id, not the tab object: a workspace switch
-// or terminal-list reload rebuilds the tab objects but keeps the same layout
-// ids, so the user's switch survives within this page session.
 let copyOnSelectSaid = false; // FT69-04
-const broadcasts = new HostScopedSet();        // tab.id
-const broadcastMeta = new HostScopedMap();     // tab.id -> {enterConfirmed, enterPending}
-const broadcastWs = new HostScopedMap();       // tab.id -> workspace id that owned it at start
-// Pane exclusions belong to the same host as the tab.
-const broadcastOut = new HostScopedMap();
 const activeTab = () => { const t = T(); return t?.tabs.find((x) => x.id === t.active) || null; };
 const tabPanes = (tab) => leafKeys(tab?.tree).map((k) => panes.get(k)).filter(Boolean);
-// A plain description keeps the pure selection rules (broadcast.js) usable.
-const paneBroadcastInfo = (p, tab = null) => ({ key: p.key, kind: p.kind, alive: p.info?.alive !== false, agent: !!p.agent, agentCli: !!p.info?.unmanaged?.engine, bracketedMode: p.bracketedMode, excluded: !!tab && !!broadcastOut.get(tab.id)?.has(p.key) });
-const allTabInfos = (tab) => tabPanes(tab).map((p) => paneBroadcastInfo(p, tab));
-const broadcastPanesOf = (tab) => broadcastGroup(allTabInfos(tab)).map((d) => panes.get(d.key)).filter(Boolean);
-export const broadcasting = (tab = activeTab()) => !!tab && broadcasts.has(tab.id);
 // UD-07: files VS Code could not save, per workspace (loomd's bridge count).
 const unsavedFiles = new Map(); // ws id -> count
 export function setUnsavedFiles(ws, n) {
@@ -378,139 +365,22 @@ export function setUnsavedFiles(ws, n) {
   if (n > 0) unsavedFiles.set(ws, n); else unsavedFiles.delete(ws);
   for (const p of panes.values()) if (p.ws === ws) p.setUnsavedHint?.(n);
 }
-// Participating terminals of the tab (source included): what 「广播 N 个终端」 means.
-export function broadcastCount(tab = activeTab()) { return broadcasting(tab) ? broadcastPanesOf(tab).length : 0; }
-// {count, total, note, tab}: 「广播 count/total 个终端」 and FT160-02's short note.
-export function broadcastSummary() {
-  const tab = activeTab();
-  if (!broadcasting(tab)) return null;
-  const note = broadcastMeta.get(tab.id)?.note || '';
-  return { ...broadcastTally(allTabInfos(tab)), note, tab };
-}
-function applyBroadcast(tab) {
-  if (!tab) return;
-  const on = broadcasts.has(tab.id);
-  for (const p of tabPanes(tab)) {
-    const info = paneBroadcastInfo(p, tab);
-    const eligible = on && plainShell(info);
-    p.el?.classList.toggle('bcast', eligible && !info.excluded);
-    p.setBroadcastHint?.(on && !!p.isAgentPane);
-    p.setBroadcastMember?.(eligible ? !info.excluded : null);
-  }
-  dedupeHeads(tab);
-}
-// FT160-01: take one plain shell out of (or back into) the tab's broadcast.
-// Down to one member, the broadcast stops as it does when panes close.
-export function setBroadcastMember(p, member) {
-  const tab = p && tabOf(p.ctx, p.key);
-  if (!tab || !broadcasts.has(tab.id) || !plainShell(paneBroadcastInfo(p))) return false;
-  const out = broadcastOut.get(tab.id) || new Set();
-  if (member) out.delete(p.key); else out.add(p.key);
-  broadcastOut.set(tab.id, out);
-  if (reconcileBroadcast(tab)) return true;
-  applyBroadcast(tab);
-  renderTabs();
-  bus.emit('broadcast-changed');
-  bus.emit('terminals-changed');
-  return true;
-}
-const broadcastMember = (p) => { const tab = p && tabOf(p.ctx, p.key); return !!tab && broadcasts.has(tab.id) && plainShell(paneBroadcastInfo(p)) ? !broadcastOut.get(tab.id)?.has(p.key) : null; };
-// FT160-02: an Enter that reached a target still running its previous command
-// is said for a few seconds in the status bar; nothing is held back.
-const BUSY_NOTE_MS = 5000;
-function noteBusyEnter(tab, targets) {
-  const meta = broadcastMeta.get(tab.id);
-  if (!meta) return;
-  const order = tabPanes(tab).map((p) => p.key);
-  const text = busyEnterNote(targets.map((t) => ({ n: order.indexOf(t.key) + 1, busy: busyState(t.blocks?.recs) })));
-  if (!text) return;
-  meta.note = text;
-  clearTimeout(meta.noteTimer);
-  meta.noteTimer = setTimeout(() => { if (meta.note === text) { meta.note = ''; bus.emit('broadcast-changed'); } }, BUSY_NOTE_MS);
-  bus.emit('broadcast-changed');
-}
-function reconcileBroadcast(tab) {
-  if (!tab || !broadcasts.has(tab.id)) return false;
-  const group = broadcastPanesOf(tab);
-  if (!shouldAutoStop(group.length, group.length - 1)) return false;
-  return stopBroadcast(tab, { message: '没有可接收广播的其它终端，已停止广播' });
-}
-// A switch whose tab no longer exists cannot be shown or stopped from its own
-// tab menu. Callers of this path are silent layout reconciliations (a terminal
-// list no longer contains the tab), so tell the user once.
-function pruneMissingBroadcasts() {
-  if (!broadcasts.size || !app.wsId) return;
-  const live = [];
-  for (const c of Object.values(app.ui.contexts || {})) for (const tab of c.tabs || []) if (tab?.id) live.push(tab.id);
-  const missing = missingBroadcastIds([...broadcasts].map((id) => ({ id, ws: broadcastWs.get(id) })), app.wsId, live);
-  for (const id of missing) {
-    broadcasts.delete(id);
-    clearTimeout(broadcastMeta.get(id)?.noteTimer);
-    broadcastMeta.delete(id);
-    broadcastWs.delete(id);
-    broadcastOut.delete(id);
-  }
-  if (!missing.length) return;
-  renderTabs();
-  bus.emit('broadcast-changed');
-  bus.emit('terminals-changed');
-  toast('广播已停止：原来的标签已不存在');
-}
-export function startBroadcast(tab = activeTab()) {
-  if (!tab?.tree) return false;
-  if (broadcasts.has(tab.id)) return true;
-  const group = broadcastPanesOf(tab);
-  if (group.length < 2) { toast('本标签没有其它可接收广播的终端', 'warn'); return false; }
-  broadcasts.add(tab.id);
-  broadcastWs.set(tab.id, app.wsId);
-  broadcastMeta.set(tab.id, { enterConfirmed: false, enterPending: false });
-  applyBroadcast(tab);
-  renderTabs();
-  bus.emit('broadcast-changed');
-  bus.emit('terminals-changed');
-  toast(`广播已开启：本标签 ${group.length} 个终端都会收到输入`);
-  return true;
-}
-export function stopBroadcast(tab = activeTab(), { message = '已停止广播' } = {}) {
-  if (!tab || !broadcasts.has(tab.id)) return false;
-  broadcasts.delete(tab.id);
-  clearTimeout(broadcastMeta.get(tab.id)?.noteTimer);
-  broadcastMeta.delete(tab.id);
-  broadcastWs.delete(tab.id);
-  broadcastOut.delete(tab.id);
-  applyBroadcast(tab);
-  renderTabs();
-  bus.emit('broadcast-changed');
-  bus.emit('terminals-changed');
-  if (message) toast(message);
-  return true;
-}
-export function toggleBroadcast(tab = activeTab()) {
-  return broadcasting(tab) ? stopBroadcast(tab) : startBroadcast(tab);
-}
-// Enter to more than eight receivers is confirmed once per broadcast session;
-// a paste that runs lines in `count` targets counts as one (FT59-01).
-// `true` means the input is held back for the answer (or was already held).
-// The answer sends to the receivers asked about that still take part then
-// (BG238-02, BG270-02).
-function guardBroadcastEnter(tab, src, sends, count, deliver) {
-  return guardEnter(broadcastMeta.get(tab.id), sends.map(([t]) => t), {
-    ask: () => confirmDialog('广播回车到很多终端？', `这次回车会同时发送到另外 ${count} 个终端。`, { ok: '继续广播', danger: true }),
-    live: () => broadcasts.has(tab.id) && panes.has(src.key),
-    now: () => src.broadcastTargets().targets,
-    cancel: () => stopBroadcast(tab, { message: '已取消，广播已停止' }),
-    send: (now) => deliver(sends, now),
-  }, count);
-}
+const {
+  broadcasts, broadcastMeta, broadcastWs, broadcastOut,
+  paneBroadcastInfo, allTabInfos, broadcastPanesOf,
+  broadcasting, broadcastCount, broadcastSummary,
+  applyBroadcast, setBroadcastMember, broadcastMember,
+  noteBusyEnter, reconcileBroadcast, pruneMissingBroadcasts,
+  startBroadcast, stopBroadcast, toggleBroadcast,
+  guardBroadcastEnter, noteBroadcastConfirmed,
+} = createBroadcastController({
+  activeTab, tabPanes, panes, tabOf: (ctx, key) => tabOf(ctx, key),
+  dedupeHeads: (tab) => dedupeHeads(tab), renderTabs: () => renderTabs(),
+});
+export { broadcasting, broadcastCount, broadcastSummary, setBroadcastMember, startBroadcast, stopBroadcast, toggleBroadcast };
 // What pasteGuard needs from a pane: an unopened xterm counts as 2004 off,
 // like pasteForTarget sends it.
 const pasteModes = (p) => ({ pane: p, bracketedMode: p.bracketedMode, alternate: p.term?.buffer.active.type === 'alternate' });
-// A paste confirmed in its source pane that named more than eight receivers
-// is that session's Enter confirmation too.
-function noteBroadcastConfirmed(tab, count) {
-  const meta = tab && broadcasts.has(tab.id) && broadcastMeta.get(tab.id);
-  if (meta && needsEnterConfirm(count)) meta.enterConfirmed = true;
-}
 
 // Identity of the unmanaged observation. Usage and cwd may change without
 // changing any Agent count, so they are deliberately absent.
@@ -561,20 +431,7 @@ export function savePaneLeaf(key, fields) {
 }
 
 // ---------- pane types ----------
-// A pane type creates panes from a tree leaf: def.create(leaf, ctx). Panes
-// provide: kind, key, el, ctx, focus(), refit(), ensureOpen(), dispose(),
-// label(), status(), logo(), update(); optionally attention() and unread()
-// (agent state, v1.10). Optional def.addMenu {label, logo(), run()}
-// adds an item to the ＋ menu.
-export const PANE_TYPES = new Map();
-export function registerPaneType(kind, def) { PANE_TYPES.set(kind, def); }
-// Feature modules add buttons to a terminal pane's title bar: fn(pane) → Node | null.
-export const paneActions = [];
-// Notices shown in the visible part of an Agent pane's header (before 「改动」);
-// paneActions sit in the hover-only action group.
-export const paneChips = [];
-// Optional headers above a tab's existing pane tree. Headers never own PTYs.
-export const tabHeaders = [];
+export { PANE_TYPES, registerPaneType, paneActions, paneChips, tabHeaders, addMenuProviders, pasteWatchers, addMenuSnapshots, registerTerminalLinkProvider };
 function renderTabHeaders(el, tab, ctx) {
   const nodes = tabHeaders.flatMap((fn) => fn(tab, ctx) || []);
   let head = el.querySelector(':scope > .tab-headers');
@@ -586,28 +443,6 @@ function renderTabHeaders(el, tab, ctx) {
 export function refreshTabHeaders() {
   for (const [ctx, s] of spaces) for (const el of s.tabEls.values()) if (el._tab) renderTabHeaders(el, el._tab, ctx);
 }
-// Feature modules (v1.29 quick commands) add rows to the ＋ menu. A provider
-// is called with {ws, ctx} before the menu opens and returns contextMenu
-// items (or a promise of them); failures leave the terminal menu usable.
-export const addMenuProviders = [];
-// Feature modules see every text pasted into a terminal (⌘V and the menu's
-// 「粘贴」) after it went in: fn(pane, text). FT59-07 (drop.js) offers to
-// upload a pasted Mac path.
-export const pasteWatchers = [];
-// Feature modules (v1.29 quick commands) also register a synchronous snapshot
-// for the menu's first frame. It returns their current rows, or null when that
-// feature has never been read. Kept separate from addMenuProviders so the ＋
-// menu does not need to import the feature module (which imports this one).
-export const addMenuSnapshots = [];
-
-// Feature modules extend terminal link detection here: a provider gets
-// {text, pane, ctx} and returns [{text, start, end, activate, hover, leave,
-// decorations?}] with character offsets into the logical (possibly wrapped)
-// line. The terminal turns them into clickable ranges (underlined unless the
-// link brings its own xterm decorations); offsets off the hovered row are
-// ignored. v1.22 item 13 uses this for LogIDs.
-const linkProviders = [];
-export function registerTerminalLinkProvider(fn) { linkProviders.push(fn); }
 
 // ---------- pane-head usage popover / more menu (T10) ----------
 let usagePop = null, usagePane = null, usageAnchor = null;
@@ -4229,112 +4064,7 @@ function useRenameLatest() {
   return true;
 }
 
-// ---------- tab drag (D70, ST-07) ----------
-// Pointer events, not HTML5 drag and drop: no WebKit drag image, and press.js
-// keeps the pressed tab's node for the whole drag. Past DRAG_SLOP the tab
-// follows the pointer: over the strip it moves between the other tabs; over a
-// pane of the tab on screen it docks there as a split (the dragged tab's
-// panes join that tab). The order lives in the context's tabs, so it is
-// saved with the layout.
-let tabDragEndAt = -Infinity;
-// The click after a drag's pointerup belongs to the drag, not to the tab.
-const tabDragEnded = () => performance.now() - tabDragEndAt < 400;
-let dropMark = null; // the pane-half preview
-function startTabDrag(e, el, tab) {
-  if (e.button !== 0 || e.target.closest('button, .tab-rename')) return;
-  const x0 = e.clientX, y0 = e.clientY;
-  let drag = null;
-  // A press on a tab never selects text; WebKit would otherwise extend a
-  // selection into the neighbouring tabs and the pane head while it drags.
-  const noSelect = (ev) => ev.preventDefault();
-  document.addEventListener('selectstart', noSelect);
-  trackPointer(el, e, {
-    move: (ev) => {
-      if (!drag) {
-        if (!pastSlop(x0, y0, ev.clientX, ev.clientY)) return;
-        drag = { target: null };
-        dragStarted();
-        // The press before the slop may have started a text selection.
-        getSelection()?.removeAllRanges();
-        el.classList.add('tab-dragging');
-        document.body.classList.add('tab-drag');
-      }
-      const strip = tabsEl.getBoundingClientRect();
-      if (ev.clientX < strip.left + 24) tabsEl.scrollLeft -= 12;
-      else if (ev.clientX > strip.right - 24) tabsEl.scrollLeft += 12;
-      drag.target = tabDropTarget(tab, ev.clientX, ev.clientY);
-      showTabDrop(drag.target);
-    },
-    end: (ev) => {
-      document.removeEventListener('selectstart', noSelect);
-      if (!drag) return;
-      tabDragEndAt = performance.now();
-      el.classList.remove('tab-dragging');
-      document.body.classList.remove('tab-drag');
-      showTabDrop(null);
-      // Only a release drops; a cancel, a lost capture or a blur abandons it.
-      if (ev?.type === 'pointerup' && drag.target) dropTab(tab, drag.target);
-    },
-  });
-}
-function tabDropTarget(tab, x, y) {
-  const strip = tabsEl.getBoundingClientRect();
-  if (y >= strip.top - 8 && y <= strip.bottom + 8) {
-    const others = [...tabsEl.querySelectorAll('.tab')].filter((n) => n.dataset.tab !== tab.id);
-    const i = dropIndex(others.map((n) => n.getBoundingClientRect()), x);
-    return { kind: 'strip', beforeId: others[i]?.dataset.tab || null };
-  }
-  const into = activeTab();
-  if (!into || into === tab) return null;
-  for (const p of tabPanes(into)) {
-    const r = p.el.getBoundingClientRect();
-    if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
-      const edge = edgeAt(r, x, y);
-      return { kind: 'pane', key: p.key, edge, box: edgeBox(r, edge) };
-    }
-  }
-  return null;
-}
-function showTabDrop(target) {
-  for (const n of tabsEl.querySelectorAll('.drop-before, .drop-after')) n.classList.remove('drop-before', 'drop-after');
-  if (target?.kind === 'strip') {
-    const before = target.beforeId && tabsEl.querySelector(`.tab[data-tab="${CSS.escape(target.beforeId)}"]`);
-    if (before) before.classList.add('drop-before');
-    else [...tabsEl.querySelectorAll('.tab:not(.tab-dragging)')].pop()?.classList.add('drop-after');
-  }
-  if (target?.kind !== 'pane') { dropMark?.remove(); dropMark = null; return; }
-  dropMark ||= document.body.appendChild(h('div.pane-drop', { 'data-native-overlay': true, 'aria-hidden': 'true' }));
-  const b = target.box;
-  Object.assign(dropMark.style, { left: b.left + 'px', top: b.top + 'px', width: b.width + 'px', height: b.height + 'px' });
-}
-
-// Native history rows use the same strip markers and pane-half overlay as a
-// dragged tab. A center drop opens a tab; the outer band docks on splitEdgeAt's
-// edge. Only the host that owns the transcript can receive the drop.
-export function sessionDropTarget(hostID, x, y) {
-  if (!tabsEl || !sessionDropHostMatches(hostID, activeHostID())) return null;
-  const strip = tabsEl.getBoundingClientRect();
-  if (x >= strip.left && x <= strip.right && y >= strip.top - 8 && y <= strip.bottom + 8) {
-    const tabs = [...tabsEl.querySelectorAll('.tab:not(.tab-dragging)')];
-    const i = dropIndex(tabs.map((n) => n.getBoundingClientRect()), x);
-    return { kind: 'strip', beforeId: tabs[i]?.dataset.tab || null, context: cur() || '' };
-  }
-  const into = activeTab();
-  for (const p of tabPanes(into)) {
-    if (!sessionDropHostMatches(hostID, activeHostID(), p.hostID || activeHostID())) continue;
-    const r = p.el.getBoundingClientRect();
-    if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
-      const edge = splitEdgeAt(r, x, y);
-      return { kind: 'pane', tabId: into.id, key: p.key, nextTo: p.key, edge, box: edge ? edgeBox(r, edge) : r, context: p.ctx || cur() || '' };
-    }
-  }
-  return null;
-}
-export function showSessionDrop(target) {
-  if (!tabsEl) { dropMark?.remove(); dropMark = null; return; }
-  showTabDrop(target);
-}
-
+// ---------- tab / sidebar drag, unsplit, dock (D70, ST-07, FT31-03) ----------
 function reorderTab(tab, index) {
   const c = T();
   const next = c && moveTo(c.tabs, tab.id, index);
@@ -4353,251 +4083,29 @@ export function placePaneTabBefore(key, beforeId, ctx = cur()) {
   const at = beforeId ? rest.findIndex((t) => t.id === beforeId) : -1;
   return reorderTab(tab, at < 0 ? rest.length : at);
 }
-function dropTab(tab, target) {
-  const c = T();
-  if (!c?.tabs.includes(tab)) return;
-  if (target.kind === 'strip') {
-    const rest = c.tabs.filter((t) => t !== tab);
-    const at = target.beforeId ? rest.findIndex((t) => t.id === target.beforeId) : -1;
-    reorderTab(tab, at < 0 ? rest.length : at);
-    noteDetachedBrowsers([tab.tree], c.tabs);
-    saveUiNow();
-    return;
-  }
-  const into = activeTab(), intoTree = into?.tree;
-  const tree = into && into !== tab ? dockTree(into.tree, target.key, tab.tree, target.edge, paneKey) : null;
-  if (!tree) return;
-  stopBroadcast(tab, { message: '标签已并入另一个标签，广播已停止' });
-  c.tabs.splice(c.tabs.indexOf(tab), 1);
-  into.tree = tree;
-  into.focus = tab.focus || leafKeys(tab.tree)[0];
-  noteDetachedBrowsers([tab.tree, intoTree], c.tabs);
-  saveUiNow();
-  renderContext(cur());
-  applyBroadcast(into);
-  activate(into.id);
-  focusActive();
-  bus.emit('terminals-changed');
-}
-
-// ---------- sidebar row drag (FT31-03) ----------
-// A sidebar Agent/terminal row drags its terminal's pane, with the tab drag's
-// slop, previews and press.js guard: over a pane of the tab on screen it docks
-// on the nearest edge (its own tab included), over the strip it becomes a tab
-// at that place. Every live terminal of the context already sits in one of
-// its tabs, so the pane moves there and is never copied. A row of another
-// workspace or context is not draggable (rowDraggable); its click stays.
-let rowDragEndAt = -Infinity;
-// The click after a row drag's pointerup belongs to the drag (sidebar.js).
-export const rowDragEnded = () => performance.now() - rowDragEndAt < 400;
-export function startRowDrag(e, el, termId, { onDrag } = {}) {
-  if (e.button !== 0 || e.target.closest('button, input, a')) return false;
-  const key = termKey(termId);
-  if (!rowDraggable({ rowWs: el.dataset.ws, ws: app.wsId, paneCtx: panes.get(key)?.ctx, ctx: cur() })) return false;
-  const x0 = e.clientX, y0 = e.clientY;
-  let drag = null;
-  const noSelect = (ev) => ev.preventDefault();
-  document.addEventListener('selectstart', noSelect);
-  trackPointer(el, e, {
-    move: (ev) => {
-      if (!drag) {
-        if (!pastSlop(x0, y0, ev.clientX, ev.clientY)) return;
-        onDrag?.(); // the press's own feedback (N7) is undone before any drop target
-        drag = { target: null };
-        dragStarted();
-        getSelection()?.removeAllRanges();
-        el.classList.add('row-dragging');
-        document.body.classList.add('tab-drag');
-        // A pane alone in its tab moves that tab: show it as the dragged one.
-        const from = tabOf(cur(), key);
-        if (from?.tree.k) tabsEl.querySelector(`.tab[data-tab="${CSS.escape(from.id)}"]`)?.classList.add('tab-dragging');
-      }
-      drag.target = rowDropTarget(key, ev.clientX, ev.clientY);
-      if (drag.target?.kind === 'strip') {
-        const strip = tabsEl.getBoundingClientRect();
-        if (ev.clientX < strip.left + 24) tabsEl.scrollLeft -= 12;
-        else if (ev.clientX > strip.right - 24) tabsEl.scrollLeft += 12;
-      }
-      showTabDrop(drag.target);
-    },
-    end: (ev) => {
-      document.removeEventListener('selectstart', noSelect);
-      if (!drag) return;
-      rowDragEndAt = performance.now();
-      el.classList.remove('row-dragging');
-      document.body.classList.remove('tab-drag');
-      for (const n of tabsEl.querySelectorAll('.tab.tab-dragging')) n.classList.remove('tab-dragging');
-      showTabDrop(null);
-      if (ev?.type === 'pointerup' && drag.target) dropRow(key, drag.target);
-    },
-  });
-  return true;
-}
-function rowDropTarget(key, x, y) {
-  const strip = tabsEl.getBoundingClientRect();
-  if (x >= strip.left && x <= strip.right && y >= strip.top - 8 && y <= strip.bottom + 8) {
-    const from = tabOf(cur(), key);
-    const others = [...tabsEl.querySelectorAll('.tab')].filter((n) => !(from?.tree.k && n.dataset.tab === from.id));
-    const i = dropIndex(others.map((n) => n.getBoundingClientRect()), x);
-    return { kind: 'strip', beforeId: others[i]?.dataset.tab || null };
-  }
-  const into = activeTab();
-  for (const p of tabPanes(into)) {
-    const r = p.el.getBoundingClientRect();
-    if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
-      if (p.key === key) return null; // onto itself
-      const edge = edgeAt(r, x, y);
-      return { kind: 'pane', tabId: into.id, key: p.key, edge, box: edgeBox(r, edge) };
-    }
-  }
-  return null;
-}
-function freshTabId(c, id, taken = []) {
-  let n = id, i = 2;
-  while (c.tabs.some((t) => t.id === n) || taken.includes(n)) n = `${id}-${i++}`;
-  return n;
-}
-// The tab a pane gets when it leaves a split for one of its own; `made` holds
-// the ids of tabs built in the same move (not in c.tabs yet).
-const newPaneTab = (c, made = []) => (leaf) => {
-  const tab = { id: freshTabId(c, 'tab-' + leaf.id, made), tree: leaf, focus: paneKey(leaf) };
-  made.push(tab.id);
-  return tab;
-};
-// Record the explicit independent choices only for browsers associated with
-// the source tab of a user-driven separation. This includes both the browser
-// moved out and one left behind; automatic migration never calls this helper.
-function noteDetachedBrowsers(beforeTrees, tabs) {
-  const keys = new Set(beforeTrees.filter(Boolean).flatMap((tree) => leafKeys(tree).filter((key) => key.startsWith('browser:'))));
-  for (const tab of tabs) {
-    if (tab.tree?.k !== 'browser' || !keys.has(paneKey(tab.tree))) continue;
-    const p = panes.get(paneKey(tab.tree));
-    if (p) p.st.detached = true;
-  }
-}
-
-// Puts a movePane / unsplitPanes tab list in the context and shows `show`
-// (a tab of that list). Tabs keep their objects: broadcast state, views and
-// callers hold them. `from` is the tab the panes left; it re-checks its
-// broadcast.
-function applyTabs(c, tabs, from, show, { reveal = true, ctx = cur() } = {}) {
-  const active = c.active, focused = new Map(c.tabs.map((t) => [t.id, t.focus])), movedFocus = show.focus;
-  const byId = new Map(c.tabs.map((t) => [t.id, t]));
-  const next = tabs.map((t) => (byId.has(t.id) ? Object.assign(byId.get(t.id), { tree: t.tree, focus: t.focus }) : t));
-  for (const t of c.tabs) if (!next.includes(t)) stopBroadcast(t, { message: '标签已并入另一个标签，广播已停止' });
-  const tab = byId.get(show.id) || show;
-  if (!reveal) {
-    // A background catalog/reload migration must not move the keyboard. If the
-    // old independent browser was active, its merged tab takes over visibility.
-    for (const t of next) if (focused.has(t.id)) t.focus = focused.get(t.id);
-    c.active = active === from?.id && !next.some((t) => t.id === from.id) ? show.id : active;
-    if (active === from?.id) tab.focus = movedFocus;
-  }
-  c.tabs.splice(0, c.tabs.length, ...next);
-  saveUiNow();
-  renderContext(ctx);
-  if (next.includes(from)) reconcileBroadcast(from);
-  applyBroadcast(tab);
-  if (reveal) { activate(tab.id); focusActive(); }
-  bus.emit('terminals-changed');
-  return tab;
-}
-
-// Restore one legacy borrowed-default browser into its terminal's real tree.
-// The structural guards deliberately exclude explicit detached layouts, custom
-// multi-pane tabs, other hosts/workspaces and panes already in that tree.
-export function restoreBorrowedBrowser(key, terminalKey) {
-  const p = panes.get(key), tp = panes.get(terminalKey);
-  if (!p || !tp || p.kind !== 'browser' || tp.kind !== 'terminal' || p.st.detached === true) return false;
-  const ctx = p.ctx;
-  if (tp.ctx !== ctx || p.hostID !== activeHostID() || tp.hostID !== activeHostID() || p.ws !== app.wsId) return false;
-  const c = ctxUi(ctx), from = tabOf(ctx, key), into = tabOf(ctx, terminalKey);
-  if (from?.tree?.k !== 'browser' || into?.tree?.k !== 'terminal' || from === into || leafKeys(into.tree).includes(key)) return false;
-  const m = movePane(c.tabs, key, { kind: 'pane', tabId: into.id, key: terminalKey, edge: 'right' }, { keyOf: paneKey, remove: removeEven, newTab: null });
-  if (!m) return false;
-  const prev = document.activeElement;
-  applyTabs(c, m.tabs, from, m.tab, { reveal: false, ctx });
-  if (prev && prev !== document.activeElement && document.contains(prev)) prev.focus();
-  return true;
-}
-function dropRow(key, target) {
-  const c = T();
-  const from = tabOf(cur(), key);
-  const m = c && movePane(c.tabs, key, target, { keyOf: paneKey, remove: removeEven, newTab: newPaneTab(c) });
-  if (!m) return false;
-  noteDetachedBrowsers([from.tree], m.tabs);
-  applyTabs(c, m.tabs, from, m.tab);
-  return true;
-}
-
-// ---------- 取消拆分 ----------
-// A pane leaves its split for a tab of its own right after the tab it was in
-// (tabdrag-model unsplitPanes, the sidebar row drag to the strip): only the
-// layout changes, so the shell, the page or the Agent session keeps running
-// and the other panes close up (removeEven). Putting a pane back is the tab
-// drag onto a pane, or the tab menu's 「拆分到当前标签…」 (dockTabInto).
-export const canUnsplit = (tab = activeTab()) => !!tab && !!cur() && leafKeys(tab.tree).length > 1;
-const NOT_SPLIT = '当前标签只有一个窗格';
-export function unsplitPane(key) {
-  const p = panes.get(key), ctx = cur();
-  const c = p && p.ctx === ctx ? T() : null;
-  const home = c && tabOf(ctx, key);
-  if (!home) return false;
-  if (leafKeys(home.tree).length < 2) { toast(NOT_SPLIT); return false; }
-  const r = unsplitPanes(c.tabs, home.id, [key], { keyOf: paneKey, remove: removeEven, newTab: newPaneTab(c) });
-  if (!r) return false;
-  noteDetachedBrowsers([home.tree], r.tabs);
-  applyTabs(c, r.tabs, home, r.moved[0]);
-  return true;
-}
-export function unsplitAllIn(tab) {
-  const ctx = cur(), c = T();
-  if (!c || !tab || !c.tabs.includes(tab)) return false;
-  const keys = leafKeys(tab.tree);
-  if (keys.length < 2) { toast(NOT_SPLIT); return false; }
-  const r = unsplitAll(c.tabs, tab.id, { keyOf: paneKey, remove: removeEven, newTab: newPaneTab(c, []) });
-  if (!r) return false;
-  // The tab on screen stays the one that holds the pane the user was on.
-  const focus = focusedPane()?.key || tab.focus;
-  const src = r.tabs.find((t) => t.id === tab.id);
-  noteDetachedBrowsers([tab.tree], r.tabs);
-  applyTabs(c, r.tabs, tab, [src, ...r.moved].find((t) => leafKeys(t.tree).includes(focus)) || src);
-  return true;
-}
-// The pane the commands and the layout menu act on: the focused one when it
-// is on screen, else the tab's.
-function layoutFocus() {
-  const tab = activeTab();
-  if (!tab) return null;
-  const shown = leafKeys(tab.tree);
-  const key = focusedPane()?.key;
-  return shown.includes(key) ? key : tab.focus && shown.includes(tab.focus) ? tab.focus : shown[0] || null;
-}
-export const unsplitFocused = () => { const key = layoutFocus(); return key ? unsplitPane(key) : false; };
-export const unsplitAllFocused = () => unsplitAllIn(activeTab());
-// 拆分到当前标签右侧 / 下方: the tab `tab` joins the tab on screen next to
-// its focused pane, as dragging it onto that pane's edge does.
-function dockTabInto(tab, edge) {
-  const into = activeTab();
-  if (!into || into === tab) return false;
-  const keys = leafKeys(into.tree), focus = layoutFocus();
-  dropTab(tab, { kind: 'pane', key: keys.includes(focus) ? focus : keys.includes(into.focus) ? into.focus : keys[0], edge });
-  return true;
-}
-const DOCK_WHY = '先切到要拆进去的标签，再右键这个标签';
-const dockItems = (tab) => {
-  const own = tab === activeTab();
-  return [['拆分到当前标签右侧', 'splitH', 'right'], ['拆分到当前标签下方', 'splitV', 'bottom']].map(([label, ic, edge]) => (
-    { label, icon: ic, disabled: own, title: own ? DOCK_WHY : '把这个标签的窗格并进当前标签，放在它聚焦窗格的' + (edge === 'right' ? '右侧' : '下方'), onClick: () => dockTabInto(tab, edge) }));
-};
-// The layout menu's and the tab menu's entries; `tab` and the pane are the
-// ones the menu stands for.
-const unsplitItems = (tab, key) => {
-  const split = canUnsplit(tab);
-  return [
-    { label: '取消拆分', icon: 'restore', disabled: !split, title: split ? '把这个窗格移到紧挨着的新标签；终端、网页和 Agent 会话都不中断' : NOT_SPLIT, onClick: () => unsplitPane(key) },
-    { label: '全部取消拆分', icon: 'restore', disabled: !split, title: split ? '这个标签的每个窗格各自成为一个标签，按从左到右、从上到下的顺序' : NOT_SPLIT, onClick: () => unsplitAllIn(tab) },
-  ];
+const {
+  tabDragEnded, startTabDrag, showTabDrop,
+  sessionDropTarget, showSessionDrop, dropTab,
+  rowDragEnded, startRowDrag, freshTabId, newPaneTab,
+  noteDetachedBrowsers, applyTabs, restoreBorrowedBrowser,
+  canUnsplit, unsplitPane, unsplitAllIn, layoutFocus,
+  unsplitFocused, unsplitAllFocused, dockTabInto, dockItems, unsplitItems,
+} = createDragController({
+  getTabsEl: () => tabsEl,
+  cur, T, activeTab, tabPanes,
+  tabOf: (ctx, key) => tabOf(ctx, key),
+  panes, paneKey, termKey, leafKeys,
+  focusedPane: () => focusedPane(),
+  reorderTab,
+  renderContext: (ctx) => renderContext(ctx),
+  activate: (id) => activate(id),
+  focusActive: () => focusActive(),
+  stopBroadcast, reconcileBroadcast, applyBroadcast,
+});
+export {
+  sessionDropTarget, showSessionDrop, rowDragEnded, startRowDrag,
+  restoreBorrowedBrowser, canUnsplit, unsplitPane, unsplitAllIn,
+  unsplitFocused, unsplitAllFocused,
 };
 
 // The tab's copy of a header-less pane's link marker: same short text, colour

@@ -2,10 +2,12 @@
 // Transport, visibility and parser scheduling are offline; no PTY or browser.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import { harness } from './support/terminal-geometry-harness.mjs';
 import { Terminal } from '../../vendor/xterm/xterm.mjs';
 import { extractText } from '../../js/termexport-model.js';
+
+const releasedPaneSource = () => fs.readFileSync(new URL('./fixtures/terminals-pre-output-end.js', import.meta.url), 'utf8');
 
 const bytes = text => new TextEncoder().encode(text);
 const size = (p, cols, rows = 8) => { p.host.offsetWidth = cols * 10; p.host.offsetHeight = rows * 10; };
@@ -261,7 +263,7 @@ test('gap invalidates the byte cursor; a negative final offset cannot authorize 
 });
 
 test('missing or false capability keeps the released local-fit behavior, including its known active-stream limitation', { timeout: 3000 }, async t => {
-  const released = execFileSync('git', ['show', '021959c7bd5bd98ada010dee50b73f8d04faa2e7:web/js/terminals.js'], { encoding: 'utf8', timeout: 5000 });
+  const released = releasedPaneSource();
   for (const capability of [undefined, false, 'true']) {
     const observed = [];
     for (const source of [released, undefined]) {
@@ -315,7 +317,7 @@ test('two views complete independently and reflow history to their own widths', 
 });
 
 test('released page ignores the new capability and final event and keeps its existing geometry', { timeout: 3000 }, async t => {
-  const source = execFileSync('git', ['show', '021959c7bd5bd98ada010dee50b73f8d04faa2e7:web/js/terminals.js'], { encoding: 'utf8', timeout: 5000 });
+  const source = releasedPaneSource();
   const h = harness({ source, terminalFactory: realTerminal }), p = h.pane();
   t.after(() => { p.dispose(); h.close(); });
   size(p, 20); h.ready(p, { cols: 20, rows: 8 }); await settled(h, p);

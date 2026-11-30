@@ -14,7 +14,7 @@
 // cards clicking it would show under the other conditions, and 「清除过滤」 (or
 // Esc) shows everything again. Chips are ordinary buttons: Tab reaches them,
 // Enter/Space toggles.
-import { h, icon, bus, cliLogo, cliLabel, debounce, timeTag, morph } from './util.js';
+import { h, icon, bus, cliLogo, cliLabel, debounce, timeTag, morph, asset, ensureStylesheet } from './util.js';
 import { apiFor } from './api.js';
 import { activeHostID, hostDirectory, sameHostID } from './host-client.js';
 import { catalogOf } from './hosts.js';
@@ -159,6 +159,7 @@ export function initOverview({ host, pick, pickWorkspace, mr } = {}) {
 // when a previous opening left board mode, filters or all-host scope selected.
 export function openOverview({ only: o = null, away: filter = null, focus = null, allProjects = false } = {}) {
   if (!overlay) return false;
+  ensureStylesheet('overview', asset('/css/overview.css'));
   if (allProjects) {
     viewMode = 'agents';
     filters = sanitizeFilters(null);

@@ -177,7 +177,7 @@ test('EventSource and XMLHttpRequest are opened through the client route', (t) =
   client(B).openXHR('POST', '/api/upload');
   assert.deepEqual(made, [
     ['es', '/api/ext/example/purge/events'],
-    ['es', `/api/hosts/${A}/ext/purge/events`],
+    ['es', `/api/hosts/${A}/ext/example/purge/events`],
     ['xhr', 'POST', `/api/hosts/${B}/upload`],
   ]);
 });
