@@ -175,7 +175,8 @@ LOOM_ARCH=amd64 mac/build.sh     # Linux 上交叉构建 amd64
 
 协议与详细功能见 [docs/api.md](docs/api.md)。
 
+## 项目与工作区
 
-项目与工作区：添加 Project 时手选默认目录，可使用普通文件夹。每个项目可以创建多个 Workspace；即使目录相同，终端、Agent 会话、标签和拆分布局也各自独立。项目名称/默认目录与 Workspace 名称可分别编辑。项目目录变更只影响之后新建的 Workspace。
+添加 Project 时手选默认目录，可使用普通文件夹。每个项目可以创建多个 Workspace；即使目录相同，终端、Agent 会话、标签和拆分布局也各自独立。项目名称/默认目录与 Workspace 名称可分别编辑。项目目录变更只影响之后新建的 Workspace。
 
-主侧栏显示 Project → Workspace；旧仓库和任务通过「选择工作目录」或 Cmd+K 到达。旧数据自动原子迁移，保留全部目录与终端/布局身份；container 自动发现和 rescan 已停用。接口与隔离验收方式见 [API 文档](docs/api.md#project--workspace2026-11-01)。
+主侧栏显示 Project → Workspace；旧仓库和任务通过「选择工作目录」或 Cmd+K 到达。旧数据自动原子迁移，保留全部目录与终端/布局身份；container 自动发现和 rescan 已停用。接口与隔离验收方式见 [API 文档](docs/api.md#project--workspace共享目录独立需求会话u0832026-11-01)。

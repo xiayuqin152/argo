@@ -239,6 +239,7 @@ macos_sdk="${ARGO_MACOS_SDK:-$argo_home/MacOSX26.2.sdk}"
 if [ "$host_os" = Darwin ] && [ -z "${ARGO_MACOS_SDK:-}" ]; then
 	macos_sdk="$(xcrun --show-sdk-path)"
 fi
+[ -d "$macos_sdk" ] || { echo "错误：找不到 macOS SDK：${macos_sdk}" >&2; exit 1; }
 # SDK 版本动态读取（15.2 / 26.2 等皆可），部署目标 minos 仍固定 14.0 以兼容旧系统。
 sdk_version="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["Version"])' "$macos_sdk/SDKSettings.json")"
 [ -z "$sdk_version" ] && { echo "错误：无法从 $macos_sdk/SDKSettings.json 读取 Version" >&2; exit 1; }
@@ -333,10 +334,9 @@ else
 	LOOM_HOST=linux
 	[ -x "$darwin_toolchain/usr/bin/swiftc" ] || {
 		echo "错误：找不到 Darwin Swift 工具链：${darwin_toolchain}" >&2
-		echo "请把 swift-6.0.3-RELEASE-debian12 放到 ARGO_DARWIN_TOOLCHAIN（默认 ~/.local/share/argo-build/）。" >&2
+		echo "请把 swift-6.2.4-RELEASE-debian12 放到 ARGO_DARWIN_TOOLCHAIN（默认 ~/.local/share/argo-build/）。" >&2
 		exit 1
 	}
-	[ -d "$macos_sdk" ] || { echo "错误：找不到 macOS SDK：${macos_sdk}" >&2; exit 1; }
 	command -v convert >/dev/null 2>&1 || echo "警告：没有 ImageMagick convert，将不生成 AppIcon.icns" >&2
 	ensure_rcodesign
 	sign_tool=rcodesign

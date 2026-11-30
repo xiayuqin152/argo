@@ -59,6 +59,30 @@ editor, global search, split terminals and the agent team, in one window.
 an SSH tunnel. This file is the contract between the daemon, the web UI and
 the Mac shell. Change it here first.
 
+## Table of Contents
+
+- Core API (v1)
+  - [Agent JSON capability tiers](#agent-json-capability-tiers)
+  - [Transport and auth](#transport-and-auth)
+  - [Projects and workspaces](#projects-and-workspaces)
+  - [Files and watch](#files-and-watch)
+  - [Terminals](#terminals)
+  - [Agents](#agents)
+  - [技能中心](#技能中心)
+  - [历史会话 Vault](#历史会话-vault)
+  - [其他会话（UD-01）](#其他会话ud-01)
+  - [Health](#health)
+- Key supplements & protocols
+  - [网关 argo gateway](#网关-argo-gateway)
+  - [Project → Workspace：共享目录、独立需求会话（U083，2026-11-01）](#project--workspace共享目录独立需求会话u0832026-11-01)
+  - [argo CLI 退出码（总表）](#argo-cli-退出码总表)
+  - [D41：桌面多宿主路由与独立编辑器来源（P1-Go）](#d41桌面多宿主路由与独立编辑器来源p1-go)
+  - [应用内更新：`argo app publish` 与 `/api/app/*`（2026-11-04）](#应用内更新argo-app-publish-与-apiapp2026-11-04)
+  - [窗口事件连接 `/api/events`：切换工作区不再重建 WebSocket（perf_mux，2026-11-04）](#窗口事件连接-apievents切换工作区不再重建-websocketperf_mux2026-11-04)
+  - [后台程序改名为 argo（2026-11-10）](#后台程序改名为-argo2026-11-10)
+  - [CLI 设置里的环境变量：体检与修复（feat/doctor-cli-env、feat/polish-theme-doctor）](#cli-设置里的环境变量体检与修复featdoctor-cli-envfeatpolish-theme-doctor)
+  - [未托管会话的「现在压缩」（feat/compact-now-unmanaged，featscan4 #9）](#未托管会话的现在压缩featcompact-now-unmanagedfeatscan4-9)
+
 ## Agent JSON capability tiers
 
 Every exact route in `internal/argocli.JSONRoutes` declares `read`,
