@@ -3,6 +3,7 @@ package server
 import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/state"
+	"loom/internal/ptyd"
 	"testing"
 	"time"
 )
@@ -30,5 +31,36 @@ func TestPermissionInputClearsOnlyPermission(t *testing.T) {
 				t.Fatal("changed the cached snapshot")
 			}
 		})
+	}
+}
+
+func TestPermissionAnsweredAtNoWaitDoesNotBlockOnUnreadySignals(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	workingAt := now.Add(2 * time.Second)
+	s := &Server{
+		PTY: &ptyd.Client{},
+		signalWatch: map[string]*signalWatch{
+			"t-unready": {ready: make(chan struct{})},
+			"t-ready": {
+				ready: func() chan struct{} { ch := make(chan struct{}); close(ch); return ch }(),
+				signals: termSignals{
+					ok:     true,
+					status: termStatus{State: "working", At: workingAt},
+				},
+			},
+		},
+	}
+	h := &agentHub{s: s}
+
+	start := time.Now()
+	if got := h.permissionAnsweredAt("t-unready", now, false); !got.Equal(now) {
+		t.Fatalf("unready wait=false returned %v, want %v", got, now)
+	}
+	if elapsed := time.Since(start); elapsed >= signalReplayWait/2 {
+		t.Fatalf("permissionAnsweredAt(..., false) blocked for %v (signalReplayWait=%v)", elapsed, signalReplayWait)
+	}
+	if got := h.permissionAnsweredAt("t-ready", now, false); !got.Equal(workingAt) {
+		t.Fatalf("ready wait=false returned %v, want %v", got, workingAt)
 	}
 }

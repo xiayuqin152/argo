@@ -1,8 +1,10 @@
 package server
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Sequences captured from Claude Code 2.1.318 in a PTY that answered its
@@ -41,41 +43,103 @@ func TestParseProgramStatus(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		in     string
+		id     string
 		state  string // "-" no status
 		notify int
 	}{
-		{capIdle, "idle", 0},
-		{capWorking, "working", 0},
-		{capBlocked, "blocked", 0},
-		{capDone, "done", 0},
-		{capClear, "", 0},
-		// A CLI's per-job statuses carry an id and do not describe the terminal.
-		{"\x1b]7501;state=blocked:app=claude-code:id=job-1\x07", "-", 0},
-		{"\x1b]7501;state=clear:id=job-1\x07", "-", 0},
+		{capIdle, "", "idle", 0},
+		{capWorking, "", "working", 0},
+		{capBlocked, "", "blocked", 0},
+		{capDone, "", "done", 0},
+		{capClear, "", "", 0},
+		// Per-job secondary statuses carry an id and are tracked in termSignals.secondary.
+		{"\x1b]7501;state=working:app=claude-code:id=job-1\x07", "job-1", "working", 0},
+		{"\x1b]7501;state=blocked:app=claude-code:id=job-1\x07", "job-1", "blocked", 0},
+		{"\x1b]7501;state=clear:id=job-1\x07", "job-1", "", 0},
+		{"\x1b]7501;{\"state\":\"working\",\"id\":\"wf-2\"}\x1b\\", "wf-2", "working", 0},
+		{"\x1b]7501;{\"state\":\"done\",\"id\":\"wf-2\"}\x1b\\", "wf-2", "done", 0},
 		// The CLI's own probe, an unknown state and an unrelated OSC are not reports.
-		{"\x1b]7501;?\x1b\\", "-", 0},
-		{"\x1b]7501;state=rebooting:app=x\x07", "-", 0},
-		{"\x1b]0;✳ Claude Code\x07", "-", 0},
+		{"\x1b]7501;?\x1b\\", "", "-", 0},
+		{"\x1b]7501;state=rebooting:app=x\x07", "", "-", 0},
+		{"\x1b]0;✳ Claude Code\x07", "", "-", 0},
 		// Progress versus notifications.
-		{capProgress, "-", 2},
-		{"\x1b]9;4;0;\x07", "-", 2},
-		{"\x1b]9;Claude needs your permission\x07", "-", 1},
-		{"\x1b]9;4 tests failed\x07", "-", 1},
-		{"\x1b]99;needs you\x07", "-", 1},
-		{capNotify, "-", 1},
-		{"\x1b]777;something;x\x07", "-", 0},
+		{capProgress, "", "-", 2},
+		{"\x1b]9;4;0;\x07", "", "-", 2},
+		{"\x1b]9;Claude needs your permission\x07", "", "-", 1},
+		{"\x1b]9;4 tests failed\x07", "", "-", 1},
+		{"\x1b]99;needs you\x07", "", "-", 1},
+		{capNotify, "", "-", 1},
+		{"\x1b]777;something;x\x07", "", "-", 0},
 	} {
 		got := scanAll(tc.in)
 		var want []seenSignal
 		if tc.state != "-" || tc.notify != 0 {
 			want = []seenSignal{{nil, tc.notify}}
 			if tc.state != "-" {
-				want[0].status = &termStatus{State: tc.state}
+				want[0].status = &termStatus{ID: tc.id, State: tc.state}
 			}
 		}
-		if len(got) != len(want) || len(got) == 1 && (got[0].notify != want[0].notify || (got[0].status == nil) != (want[0].status == nil) || got[0].status != nil && got[0].status.State != want[0].status.State) {
+		if len(got) != len(want) || len(got) == 1 && (got[0].notify != want[0].notify || (got[0].status == nil) != (want[0].status == nil) || got[0].status != nil && (got[0].status.State != want[0].status.State || got[0].status.ID != want[0].status.ID)) {
 			t.Fatalf("%q: got %+v, want %+v", tc.in, got, want)
 		}
+	}
+}
+
+func TestTermSignalsSecondaryStatuses(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	sig := termSignals{ok: true}
+	if sig.hasWorkingSecondary() {
+		t.Fatal("empty signals should not report working secondary")
+	}
+
+	// Working and blocked secondary statuses are tracked without disturbing primary.
+	sig.applyStatus(termStatus{State: "done"}, base)
+	sig.applyStatus(termStatus{ID: "job-1", State: "working"}, base.Add(time.Second))
+	sig.applyStatus(termStatus{ID: "job-2", State: "blocked"}, base.Add(2*time.Second))
+	if sig.status.State != "done" {
+		t.Fatalf("primary status mutated by secondary: %+v", sig.status)
+	}
+	if at, ok := sig.secondaryWorking(); !ok || !at.Equal(base.Add(time.Second)) {
+		t.Fatalf("secondaryWorking = (%v, %v), want (%v, true)", at, ok, base.Add(time.Second))
+	}
+
+	// Cloned snapshot is independent of subsequent mutations.
+	snap := sig.clone()
+	sig.applyStatus(termStatus{ID: "job-1", State: "done"}, base.Add(3*time.Second))
+	if !snap.hasWorkingSecondary() {
+		t.Fatal("clone lost secondary entry on later mutation")
+	}
+	if sig.hasWorkingSecondary() {
+		t.Fatal("done secondary job should no longer report working")
+	}
+	if len(sig.secondary) != 1 {
+		t.Fatalf("expected only blocked job-2 remaining, got %+v", sig.secondary)
+	}
+
+	// Clearing or marking idle removes the secondary entry.
+	sig.applyStatus(termStatus{ID: "job-2", State: "idle"}, base.Add(4*time.Second))
+	if sig.secondary != nil {
+		t.Fatalf("expected nil map after last secondary cleared, got %+v", sig.secondary)
+	}
+	sig.applyStatus(termStatus{ID: "job-3", State: "working"}, base.Add(5*time.Second))
+	sig.applyStatus(termStatus{ID: "job-3", State: ""}, base.Add(6*time.Second))
+	if sig.hasWorkingSecondary() || sig.secondary != nil {
+		t.Fatalf("clear must drop secondary entry: %+v", sig.secondary)
+	}
+
+	// Bounded to maxSecondaryStatuses (64) entries by evicting oldest.
+	for i := 0; i < maxSecondaryStatuses+10; i++ {
+		sig.applyStatus(termStatus{ID: fmt.Sprintf("j-%03d", i), State: "working"}, base.Add(time.Duration(i)*time.Second))
+	}
+	if len(sig.secondary) != maxSecondaryStatuses {
+		t.Fatalf("secondary len = %d, want %d", len(sig.secondary), maxSecondaryStatuses)
+	}
+	if _, evicted := sig.secondary["j-000"]; evicted {
+		t.Fatal("oldest secondary entry j-000 should have been evicted")
+	}
+	if _, kept := sig.secondary[fmt.Sprintf("j-%03d", maxSecondaryStatuses+9)]; !kept {
+		t.Fatal("newest secondary entry should be retained")
 	}
 }
 

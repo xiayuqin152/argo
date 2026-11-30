@@ -1,0 +1,554 @@
+package server
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
+	agentusage "loom/internal/agent/usage"
+	"loom/internal/fetch"
+	"loom/internal/hostenv"
+	"loom/internal/install"
+	"loom/internal/loginenv"
+	"loom/internal/ptyd"
+)
+
+// profileView is one agent CLI of GET /api/agents/profiles (api.md v1.21).
+type profileView struct {
+	Name      string `json:"name"`
+	Engine    string `json:"engine"` // claude, codex or other
+	Command   string `json:"command"`
+	Path      string `json:"path"`
+	Version   string `json:"version"`
+	Available bool   `json:"available"`
+	// Source: path, wrapper, alias, usage or config.
+	Source     string   `json:"source"`
+	Hidden     bool     `json:"hidden"`
+	Args       []string `json:"args,omitempty"`
+	NativeHome string   `json:"native_home,omitempty"`
+	// SessionHome is the directory used by resume/fork/switch and skill
+	// visibility; SessionHomeSource is default, declared, or empty for an
+	// engine without a default home.
+	SessionHome       string               `json:"sessionHome"`
+	SessionHomeSource providers.HomeSource `json:"sessionHomeSource"`
+	Models            []string             `json:"models,omitempty"`
+	// Alias entries are launched through the login shell.
+	Alias bool `json:"alias,omitempty"`
+	// WebSearch is the profile's recent WebSearch record (FT101-01); absent
+	// when Argo saw none.
+	WebSearch *webSearchView `json:"webSearch,omitempty"`
+	// FallbackModels: --fallback-model of a Claude-engine CLI (FT150-01).
+	FallbackModels []string `json:"fallbackModels,omitempty"`
+	// FixedPermission says why a lower permission level cannot be chosen for
+	// this CLI (FT8-03); empty when it can, or for engines without levels.
+	FixedPermission string `json:"fixedPermission,omitempty"`
+}
+
+func (s *Server) agentProfiles(w http.ResponseWriter, r *http.Request) {
+	// ?rescan=1 (「重新检测」, FT8-02) waits for a detection pass that starts
+	// now; otherwise the last pass answers and a stale one refreshes behind.
+	if r.URL.Query().Get("rescan") == "1" {
+		providers.RescanCLIs()
+	}
+	profiles, err := providers.Catalog()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	out := make([]profileView, 0, len(profiles))
+	now := time.Now()
+	for _, p := range profiles {
+		v := profileView{Name: p.Name, Engine: p.Engine, Command: p.Command, Path: p.Path, Version: p.Version, Available: p.Available, Source: p.Source, Hidden: p.Hidden, Alias: p.Alias, FallbackModels: p.FallbackModels}
+		v.Args, v.NativeHome, v.Models = p.Args, p.NativeHome, p.Models
+		v.SessionHome, v.SessionHomeSource = providers.EffectiveHome(p.Profile)
+		if p.Available && !p.Hidden && (p.Engine == "claude" || p.Engine == "codex") {
+			if _, err := providers.LaunchAutonomy(p.Profile, "", providers.AutonomyWorkspace); err != nil {
+				v.FixedPermission = err.Error()
+			}
+		}
+		v.WebSearch = s.agents.searches.view(p.Name, now)
+		out = append(out, v)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// editAgentProfile is POST /api/agents/profiles: hide, show or manually add a
+// profile in ~/.config/loom/config.json (the existing profile mechanism), set
+// a Claude-engine CLI's fallback models (action "fallback", FT150-01), or set
+// the model attribution shared with usage statistics (action "models").
+// It returns the refreshed catalog so the caller renders one consistent list.
+func (s *Server) editAgentProfile(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Action  string `json:"action"`
+		Command string `json:"command"`
+		providers.ProfileEdit
+		// FallbackModels of action "fallback"; empty removes them.
+		FallbackModels []string `json:"fallbackModels"`
+		// Models of action "models"; empty removes the attribution rules.
+		Models []string `json:"models"`
+	}
+	if err := decode(r, 1<<16, &body); err != nil {
+		fail(w, err)
+		return
+	}
+	var err error
+	switch body.Action {
+	case "fallback":
+		err = providers.SetFallbackModels(body.Command, body.FallbackModels)
+	case "models":
+		err = providers.SetModels(body.Command, body.Models)
+	default:
+		err = providers.EditProfile(body.Action, body.Command, body.ProfileEdit)
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if body.Action == "models" && s.UsageProfilesChanged != nil {
+		s.UsageProfilesChanged()
+	}
+	s.agentProfiles(w, r)
+}
+
+func findProfile(name string) (model.Profile, error) {
+	profiles, err := providers.Profiles()
+	if err != nil {
+		return model.Profile{}, err
+	}
+	return findProfileIn(profiles, name)
+}
+
+func findProfileIn(profiles []model.Profile, name string) (model.Profile, error) {
+	for _, p := range profiles {
+		if strings.EqualFold(p.Name, name) || strings.EqualFold(p.Command, name) {
+			return p, nil
+		}
+	}
+	return model.Profile{}, invalid("没有名为 %q 的 Agent 配置", name)
+}
+
+// agentRequest is one Agent launch of POST /api/agents. A launch that waits
+// for its worktree's initialisation keeps it in its pending record (FT72-02).
+type agentRequest struct {
+	AwaitViewer bool   `json:"awaitViewer,omitempty"` // explicit page launch intent; pending setup keeps it
+	WS          string `json:"ws"`
+	CWD         string `json:"cwd"`
+	Profile     string `json:"profile"`
+	Cols        int    `json:"cols,omitempty"`
+	Rows        int    `json:"rows,omitempty"`
+	Context     string `json:"context"`
+	// Leader starts the team-orchestration mode. Ordinary agents are the
+	// default; the choice is stored on the run and kept by resume/fork.
+	Leader       bool                     `json:"leader,omitempty"`
+	CodexContext model.CodexContextUpdate `json:"codexContext,omitzero"`
+	// Autonomy is a lower permission level for this launch (FT8-03:
+	// workspace-shell, workspace, readonly); empty or full keeps the
+	// ordinary full-permission default. A pending launch keeps it too.
+	Autonomy string `json:"autonomy,omitempty"`
+	// Prompt is an optional opening message typed in once the new CLI is
+	// ready (v1.29 launch presets). It uses the one delivery path
+	// (Deliver, v1.22 #6), never a separate PTY injection.
+	Prompt string `json:"prompt,omitempty"`
+	// Budget sets the run's soft guardrail at launch (BG budget). Zero or an
+	// absent budget starts with no guardrail; the card menu can add one
+	// later.
+	Budget *budgetRequest `json:"budget,omitempty"`
+}
+
+func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		agentRequest
+		// SkipSetup starts the Agent despite a failed worktree initialisation.
+		// A setup still running is never skipped (v1.43).
+		SkipSetup bool `json:"skipSetup"`
+		// AfterSetup: when the worktree's initialisation has not succeeded,
+		// record the launch and start it once it does (FT72-02) instead of
+		// refusing with 409.
+		AfterSetup bool `json:"afterSetup"`
+	}
+	// The body also carries a stored launch preset's prompt (≤64 KiB before
+	// JSON escaping), so the limit is larger than the other launch fields.
+	if err := decode(r, 1<<20, &body); err != nil {
+		fail(w, err)
+		return
+	}
+	req := body.agentRequest
+	p, cli, err := s.resolveAgent(&req)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if req.Budget != nil {
+		if err := model.ValidBudget(req.Budget.budget()); err != nil {
+			fail(w, invalid("%s", err.Error()))
+			return
+		}
+	}
+	// An Agent in an Argo worktree waits for its initialisation; a failure is
+	// explicit and the caller may retry, or skip once.
+	if st, msg, blocked := setupBlock(req.CWD, body.SkipSetup); blocked {
+		if body.AfterSetup {
+			s.launches.add(w, req, p, st)
+			return
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{"error": msg, "setup": st})
+		return
+	}
+	info, err := s.startAgent(store.NewID(), false, req, p, cli)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.terminalView(info))
+}
+
+// launchAutonomy checks against the same environment used for an interactive
+// CLI, including a refreshed login PATH and terminal overrides.
+func (s *Server) launchAutonomy(p model.Profile, cwd, level string) (string, error) {
+	var env []string
+	if level != "" && level != providers.AutonomyFull {
+		env, _ = s.agentEnv(cwd)
+	}
+	return providers.LaunchAutonomy(p, cwd, level, env)
+}
+
+// resolveAgent checks and resolves everything a launch needs except the
+// worktree initialisation: a launch that waits for it fails now, not minutes
+// later. req.CWD and req.Prompt are replaced by their checked forms.
+func (s *Server) resolveAgent(req *agentRequest) (model.Profile, string, error) {
+	if req.Prompt != "" {
+		cleaned, err := checkQueueText(req.Prompt)
+		if err != nil {
+			return model.Profile{}, "", err
+		}
+		req.Prompt = cleaned
+	}
+	if err := checkContext(req.Context); err != nil {
+		return model.Profile{}, "", err
+	}
+	cwd, err := s.terminalCWD(req.WS, req.CWD)
+	if err != nil {
+		return model.Profile{}, "", err
+	}
+	req.CWD = cwd
+	p, err := findProfile(req.Profile)
+	if err != nil {
+		return model.Profile{}, "", err
+	}
+	if req.Leader && p.Engine != "claude" && p.Engine != "codex" {
+		return model.Profile{}, "", invalid("%s 不支持团队 Leader（仅 Claude Code 与 Codex）", p.Name)
+	}
+	if err := req.CodexContext.Apply(&model.Manifest{Profile: p, Leader: req.Leader}); err != nil {
+		return model.Profile{}, "", invalid("%s", err)
+	}
+	if req.Autonomy, err = s.launchAutonomy(p, cwd, req.Autonomy); err != nil {
+		return model.Profile{}, "", invalid("%s", err.Error())
+	}
+	// A Leader dispatches its team with Bash and roles of their own level;
+	// a lower level would either block that or hand out more than it has.
+	if req.Leader && req.Autonomy != "" {
+		return model.Profile{}, "", invalid("团队 Leader 只能以「完全自主」启动")
+	}
+	// Resolved here: ptyd may have been started with another PATH. An alias or
+	// function has no file; it is launched through the login shell below.
+	cli, err := profileExecutable(p)
+	if err != nil {
+		return model.Profile{}, "", invalid("%s 未安装或不在 PATH 中", p.Command)
+	}
+	return p, cli, nil
+}
+
+// startAgent creates run id and starts its CLI. pending: the run directory
+// already exists (a pending launch's record, CreatePending).
+func (s *Server) startAgent(id string, pending bool, req agentRequest, p model.Profile, cli string) (ptyd.Info, error) {
+	awaitViewer := req.AwaitViewer && p.Engine == "codex"
+	if awaitViewer {
+		if err := s.PTY.RequireViewer(); err != nil {
+			return ptyd.Info{}, err
+		}
+	}
+	now := time.Now().UTC()
+	m := model.Manifest{Version: 1, ID: id, Created: now, CWD: req.CWD, Profile: p, WorkspaceID: req.WS, LaunchID: store.UUID(), Leader: req.Leader, Autonomy: req.Autonomy}
+	if err := req.CodexContext.Apply(&m); err != nil {
+		return ptyd.Info{}, invalid("%s", err)
+	}
+	if req.Budget != nil {
+		b := req.Budget.budget()
+		if !b.Empty() {
+			b.Since = now
+			m.Budget = &b
+		}
+	}
+	if err := providers.CaptureLeadPrompt(&m); err != nil {
+		return ptyd.Info{}, err
+	}
+	m.NativeHome, _ = providers.EffectiveHome(p)
+	if p.Engine == "claude" || p.Engine == "codex" {
+		if m.NativeHome == "" {
+			return ptyd.Info{}, providers.EffectiveHomeError(p)
+		}
+	}
+	if p.Engine == "claude" {
+		m.RootSessionID = store.UUID()
+	}
+	// Every CLI runs as an Agent with a manifest (cli_more 缺口 6); a pending
+	// launch's run directory already exists (CreatePending).
+	create := store.Create
+	if pending {
+		create = store.Promote
+	}
+	if err := create(m); err != nil {
+		return ptyd.Info{}, err
+	}
+	info, err := s.launchAgent(m, cli, req.WS, req.CWD, req.Context, req.Cols, req.Rows, awaitViewer)
+	if err != nil {
+		return ptyd.Info{}, err
+	}
+	if err := s.launchFirst(info.ID, "quick-command", m, req.Prompt, true, awaitViewer); err != nil {
+		return ptyd.Info{}, err
+	}
+	return info, nil
+}
+
+// profileExecutable resolves the file to start for a profile. An alias or
+// shell function has no file; its command is handed to the login shell by
+// launchAgent, so the command name itself is the answer here.
+func profileExecutable(p model.Profile) (string, error) {
+	if p.Alias {
+		return p.Command, nil
+	}
+	return providers.Executable(p)
+}
+
+// launchAgent starts the CLI at path cli for manifest m in a new terminal of
+// workspace ws: the one launch path of createAgent, sessions and fork. Claude
+// gets observer hooks (Codex registers none: its state comes from its rollout
+// and process, providers/codex.go); the lead prompt only in an explicit Leader
+// launch. A CLI of another engine runs with its own arguments only, as an
+// Agent run with the generic terminal state (cli_more 缺口 6): drawer, Agent
+// review, fork source and restore work as for the other runs.
+func (s *Server) LaunchAgent(m model.Manifest, cli, ws, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
+	return s.launchAgent(m, cli, ws, cwd, context, cols, rows, viewer...)
+}
+
+func (s *Server) launchAgent(m model.Manifest, cli, ws, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
+	awaitViewer := len(viewer) > 0 && viewer[0] && m.Profile.Engine == "codex"
+	p := m.Profile
+	env, envNote := s.agentEnv(cwd)
+	// The wrapper and the Agent outlive this serve and its version directory;
+	// pruning after an upgrade must not delete the binary they call back into.
+	exe := install.StablePath(s.Exe)
+	args := append([]string(nil), p.Args...)
+	if p.Engine == "claude" || p.Engine == "codex" {
+		var err error
+		if args, err = providers.LaunchArgs(m, exe, env); err != nil {
+			return ptyd.Info{}, err
+		}
+		// Record the pane's permission against the environment of this launch.
+		providers.LaunchPermission(m, env)
+	}
+	dir, err := store.Dir(m.ID)
+	if err != nil {
+		return ptyd.Info{}, err
+	}
+	if memEnv, err := providers.ToolMemoryEnv(p.Engine); err != nil {
+		envNote = strings.TrimPrefix(envNote+"；单条命令内存上限这次没有设置（"+model.OneLine(err.Error())+"）", "；")
+	} else {
+		env = append(env, memEnv...)
+	}
+	if err := store.WriteCache(m.ID, launchEnvFile, launchEnvNote{Launch: m.LaunchID, Note: envNote}); err != nil {
+		log.Printf("agent %s: launch environment note: %v", m.ID, err)
+	}
+	env = append(env, "LOOM_RUN_ID="+m.ID, "LOOM_RUN_DIR="+dir, "LOOM_LAUNCH_ID="+m.LaunchID)
+	if p.Engine == "claude" {
+		env = append(env, "CLAUDE_CODE_TASK_LIST_ID="+m.ID)
+		// A wrapper that renders its own --settings merges Loom's statusLine
+		// from this file (docs/api.md 「包装器的 statusLine 约定」).
+		if path, err := agentusage.SettingsPath(m.ID); err == nil {
+			env = append(env, agentusage.SettingsEnv+"="+path)
+		}
+		if s.AgentIDE != nil {
+			ideEnv, err := s.AgentIDE(m.ID, p.Engine, ws, context, cwd)
+			if err != nil {
+				log.Printf("agent %s: IDE integration: %v", m.ID, err)
+			} else {
+				env = append(env, ideEnv...)
+			}
+		}
+	}
+	if s.AgentEnv != nil {
+		agentEnv, err := s.AgentEnv(m)
+		if err != nil {
+			return ptyd.Info{}, err
+		}
+		env = append(env, agentEnv...)
+	}
+	meta, _ := json.Marshal(agentMeta{Run: m.ID, Launch: m.LaunchID, Profile: p.Name, Engine: p.Engine, Fork: m.ForkRunID, Leader: m.Leader})
+	command := append([]string{exe, "_agent", m.ID, "--", cli}, args...)
+	if p.Alias {
+		// The alias/function must expand inside the user's login shell; the
+		// shell becomes the process _agent supervises.
+		inner := providers.LoginShellCommand(append([]string{p.Command}, args...))
+		command = append([]string{exe, "_agent", m.ID, "--"}, inner...)
+	}
+	// Older wrappers reject this argument before starting any child. The
+	// stable callback link can point at another installed version.
+	if awaitViewer {
+		command = append([]string{exe, "_agent", m.ID, "--await-viewer"}, command[3:]...)
+	}
+	var trust *ptyd.TrustSpec
+	var watch *trustWatch
+	if p.Engine == "claude" {
+		trust = claudeStartupTrust(m)
+		if trust != nil {
+			// Before the CLI starts: the trust entries it may write are compared
+			// with these (FT50-03).
+			watch = prepareTrustWatch(m, ws)
+		}
+	}
+	if s.OnAgentLaunch != nil {
+		// Before the CLI starts: the snapshot is taken while it boots.
+		run := m.ID
+		s.goBG(func() { s.OnAgentLaunch(run, cwd) })
+	}
+	// A pending end reason of the run's previous launch is written under the
+	// same lock, never onto this launch's record (end_reason.go).
+	defer s.ends.lockRun(m.ID)()
+	// 终端 Title 是 ptyd 的用户固定名。AutoTitle 标识被包装的真实 CLI，
+	// 不阻止 OSC 回写；managed 名称仍使用 Agent 的 resolved title。
+	info, err := s.PTY.Create(ptyd.CreateSpec{AwaitViewer: awaitViewer, WS: ws, WSName: s.workspaceName(ws), CWD: cwd, Command: command, Env: env, ShellEnv: s.terminalEnvFor(cwd), Cols: cols, Rows: rows, AutoTitle: p.Name, Agent: meta, Context: context, Trust: trust})
+	if err == nil && awaitViewer {
+		err = s.holdViewerStart(info.ID, m, "")
+	}
+	if err == nil && watch != nil {
+		s.goBG(func() { s.watchTrust(watch, info.ID) })
+	}
+	return info, err
+}
+
+// launchEnvFile records, per launch, why a run did not get the login shell's
+// environment; the session info shows it (FT64-03).
+const launchEnvFile = "launch-env.json"
+
+type launchEnvNote struct {
+	Launch string `json:"launch"`
+	Note   string `json:"note,omitempty"`
+}
+
+// envNote is the session-info line of run's current launch, "" when the
+// launch had the login shell's environment.
+func envNote(m model.Manifest) string {
+	var le launchEnvNote
+	if store.Read(m.ID, launchEnvFile, &le) != nil || le.Launch != m.LaunchID {
+		return ""
+	}
+	return le.Note
+}
+
+type envView struct {
+	Summary string `json:"summary"`
+	loginenv.Diff
+}
+
+// envDiff compares what run's current launch gave its CLI (`_agent`'s
+// record) with the latest login-shell snapshot; nil when they match or
+// either is missing. It never runs the shell itself.
+func (s *Server) envDiff(m model.Manifest) *envView {
+	if s.LoginEnvLast == nil {
+		return nil
+	}
+	var rec loginenv.AgentRecord
+	if store.Read(m.ID, loginenv.AgentFile, &rec) != nil || rec.Launch != m.LaunchID {
+		return nil
+	}
+	login, ok := s.LoginEnvLast()
+	if !ok {
+		return nil
+	}
+	d := loginenv.Compare(rec.Digest, loginenv.DigestOf(login))
+	if d.Empty() {
+		return nil
+	}
+	return &envView{Summary: d.Summary(), Diff: d}
+}
+
+// agentEnv is what a new Agent gets on top of ptyd's environment: a fresh
+// login shell's exports (FT64-03), so a changed ~/.bashrc applies without a
+// ptyd restart, then the daemon-wide terminal entries, which win; the adb
+// directory stays in front of the login shell's PATH. note is the reason
+// the login shell was not used, "" when it was.
+func (s *Server) agentEnv(cwd string) (env []string, note string) {
+	env, note = s.agentEnvFrom(cwd)
+	// U175: whatever PATH the Agent gets keeps the user's tool directories.
+	return hostenv.ToolPathEnv(env), note
+}
+
+func (s *Server) agentEnvFrom(cwd string) (env []string, note string) {
+	term := slices.Clone(s.terminalEnvFor(cwd))
+	if s.LoginEnv == nil {
+		return term, ""
+	}
+	login, err := s.LoginEnv()
+	if err != nil {
+		return term, "没有读到登录 shell 的环境（" + model.OneLine(err.Error()) + "），这次用的是终端守护进程启动时的环境，rc 文件里的改动没有带上"
+	}
+	env = append([]string(nil), login...)
+	path, hasPath := "", false
+	for _, e := range login {
+		if v, ok := strings.CutPrefix(e, "PATH="); ok {
+			path, hasPath = v, true
+		}
+	}
+	for _, e := range term {
+		key, _, _ := strings.Cut(e, "=")
+		// The rc's own proxy wins over Argo's (FT158-01), as it does in a
+		// shell, where the rc runs after these entries.
+		if key == "PATH" && hasPath || fetch.IsProxyKey(key) && hasKeyFold(login, key) {
+			continue
+		}
+		env = append(env, e)
+	}
+	if prefix := s.pathPrefix(); hasPath && prefix != "" {
+		env = append(env, "PATH="+prefix+":"+path)
+	}
+	return env, ""
+}
+
+// hasKeyFold reports whether env sets key in either case (https_proxy and
+// HTTPS_PROXY are one setting to the tools).
+func hasKeyFold(env []string, key string) bool {
+	for _, e := range env {
+		if k, _, _ := strings.Cut(e, "="); strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) pathPrefix() string {
+	if s.PathPrefix == nil {
+		return ""
+	}
+	return s.PathPrefix()
+}
+
+// claudeStartupTrust scopes the daemon's native trust observer to this launch
+// and selected cwd. Home and / are deliberately left to the native UI.
+func claudeStartupTrust(m model.Manifest) *ptyd.TrustSpec {
+	clean := filepath.Clean(m.CWD)
+	if clean == "/" {
+		return nil
+	}
+	if home, err := os.UserHomeDir(); err == nil && clean == filepath.Clean(home) {
+		return nil
+	}
+	return &ptyd.TrustSpec{Kind: "claude-trust", Run: m.ID, Engine: "claude", Path: clean}
+}

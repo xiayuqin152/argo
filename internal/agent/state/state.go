@@ -74,13 +74,40 @@ func Of(s model.Snapshot, resetAt, now time.Time) Result {
 			if a.Status != model.Active || a.OwnsRunner() {
 				continue
 			}
-			last := latest(a.StatusAt, a.Seen, a.ActivityAt)
-			if after(last) && now.Sub(last) < ChildTTL && (since.IsZero() || a.StatusAt.Before(since)) {
-				since = a.StatusAt
+			last := latest(a.StatusAt, a.Seen, a.ActivityAt, a.HookAt)
+			if after(last) && now.Sub(last) < ChildTTL {
+				at := a.StatusAt
+				if at.IsZero() {
+					at = last
+				}
+				if since.IsZero() || at.Before(since) {
+					since = at
+				}
 			}
 		}
 		if !since.IsZero() {
 			return Result{State: Working, At: latest(since, resetAt)}
+		}
+		// Running Claude Workflows keep the run working independent of
+		// ChildTTL (a workflow phase or script can run silently past 5m).
+		var wfSince time.Time
+		for _, w := range s.Workflows {
+			if w.Status != model.WorkflowRunning {
+				continue
+			}
+			last := latest(w.Started, w.Updated)
+			if after(last) {
+				started := w.Started
+				if started.IsZero() {
+					started = last
+				}
+				if wfSince.IsZero() || started.Before(wfSince) {
+					wfSince = started
+				}
+			}
+		}
+		if !wfSince.IsZero() {
+			return Result{State: Working, At: latest(wfSince, resetAt)}
 		}
 	}
 	r := Result{State: Done, Interrupted: lead.Interrupted || lead.Status == model.Stopped, At: lead.StatusAt}

@@ -20,8 +20,9 @@ import (
 // runState keeps one run's parsed native state between polls, so each poll
 // reads only the records appended since the previous one.
 type runState struct {
-	sync.Mutex
-	codex  *codexCollector
+	semOnce sync.Once
+	sem     chan struct{}
+	codex   *codexCollector
 	claude *claudeSession
 	// external tasks the main agents launched, by task id
 	launches   []externalLaunch
@@ -114,27 +115,43 @@ type Loader struct {
 	state runState
 }
 
+func (st *runState) semaphore() chan struct{} {
+	st.semOnce.Do(func() {
+		st.sem = make(chan struct{}, 1)
+	})
+	return st.sem
+}
+
+func (st *runState) Lock() {
+	st.semaphore() <- struct{}{}
+}
+
+func (st *runState) Unlock() {
+	select {
+	case <-st.semaphore():
+	default:
+		panic("providers: unlock of unlocked runState")
+	}
+}
+
 // lock waits in this goroutine. A cancelled private member read must not
-// queue behind another scan; background loads retain the ordinary mutex path.
+// queue behind another scan; background loads retain the blocking path.
 func (st *runState) lock(ctx context.Context) bool {
+	sem := st.semaphore()
 	if ctx == nil {
-		st.Lock()
+		sem <- struct{}{}
 		return true
 	}
-	if st.TryLock() {
-		return true
+	select {
+	case <-ctx.Done():
+		return false
+	default:
 	}
-	tick := time.NewTicker(5 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-tick.C:
-			if st.TryLock() {
-				return true
-			}
-		}
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -360,6 +377,33 @@ func settleBeforeLaunch(s *model.Snapshot, launched time.Time) {
 		}
 		if a.Ask != nil && a.Ask.At.Before(launched) {
 			a.Ask = nil
+		}
+	}
+	var settledWF map[string]bool
+	for i := range s.Workflows {
+		w := &s.Workflows[i]
+		if w.Status != model.WorkflowRunning {
+			continue
+		}
+		last := w.Updated
+		if w.Started.After(last) {
+			last = w.Started
+		}
+		if !last.IsZero() && last.Before(launched) {
+			w.Status = model.WorkflowStopped
+			if settledWF == nil {
+				settledWF = map[string]bool{}
+			}
+			settledWF[w.ID] = true
+		}
+	}
+	if len(settledWF) > 0 {
+		for i := range s.Agents {
+			a := &s.Agents[i]
+			if settledWF[a.Workflow] && !a.Status.Ended() {
+				a.Status, a.StatusAt = model.Stopped, launched
+				a.Open, a.Compacting, a.Ask = nil, false, nil
+			}
 		}
 	}
 }

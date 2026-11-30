@@ -692,6 +692,9 @@ type memberSummary struct {
 	Ended    time.Time    `json:"ended"`
 	Ask      bool         `json:"ask"`
 	Task     *taskSummary `json:"task,omitempty"`
+	Workflow string       `json:"workflow,omitempty"`
+	Phase    string       `json:"phase,omitempty"`
+	Activity string       `json:"activity,omitempty"`
 }
 
 // Keep the inputs to the existing tree, lifecycle, outcome badge and race
@@ -743,6 +746,132 @@ type taskCheckSummary struct {
 	State string `json:"state"`
 }
 
+const (
+	maxMemberSummaryActivity = 120
+	maxUnmanagedCompleted    = 20
+)
+
+func memberViewActivity(m memberView) string {
+	if m.Status != model.Active && m.Status != model.Waiting && !m.Ask {
+		return ""
+	}
+	if m.Busy != nil && m.Busy.Activity != "" {
+		return model.Clip(actionText(m.Busy.Activity), maxMemberSummaryActivity)
+	}
+	if m.Now != "" {
+		return model.Clip(brief(m.Now), maxMemberSummaryActivity)
+	}
+	return ""
+}
+
+func memberAgentActivity(a model.Agent) string {
+	if a.Status.Ended() {
+		return ""
+	}
+	if a.Ask != nil {
+		return model.Clip(brief(a.Ask.Text), maxMemberSummaryActivity)
+	}
+	if a.Compacting {
+		return "压缩中"
+	}
+	if a.Status == model.Active && a.Activity != "" {
+		return model.Clip(actionText(a.Activity), maxMemberSummaryActivity)
+	}
+	return ""
+}
+
+func memberRecency(a model.Agent) time.Time {
+	t := ended(a)
+	for _, ts := range []time.Time{a.StatusAt, a.Seen, a.ActivityAt, a.Started} {
+		if ts.After(t) {
+			t = ts
+		}
+	}
+	return t
+}
+
+// unmanagedMembers builds the bounded native subagent summary list for an
+// unmanaged terminal: all active/waiting members plus up to 20 most recent
+// completed/ended members, preserving hierarchy order.
+func unmanagedMembers(snap model.Snapshot) []memberSummary {
+	if len(snap.Agents) <= 1 {
+		return nil
+	}
+	order, _ := memberOrder(snap)
+	byID := make(map[string]model.Agent, len(snap.Agents))
+	for _, a := range snap.Agents {
+		byID[a.ID] = a
+	}
+	type completedCandidate struct {
+		idx int
+		at  time.Time
+		id  string
+	}
+	keep := make(map[int]bool, len(snap.Agents))
+	var completed []completedCandidate
+	for _, idx := range order {
+		if idx == 0 {
+			continue
+		}
+		a := snap.Agents[idx]
+		if a.Status == model.Active || a.Status == model.Waiting || (!a.Status.Ended() && a.Ask != nil) {
+			keep[idx] = true
+			continue
+		}
+		completed = append(completed, completedCandidate{idx: idx, at: memberRecency(a), id: a.ID})
+	}
+	if len(completed) > maxUnmanagedCompleted {
+		sort.SliceStable(completed, func(i, j int) bool {
+			if !completed[i].at.Equal(completed[j].at) {
+				return completed[i].at.After(completed[j].at)
+			}
+			return completed[i].id > completed[j].id
+		})
+		completed = completed[:maxUnmanagedCompleted]
+	}
+	for _, c := range completed {
+		keep[c.idx] = true
+	}
+	if len(keep) == 0 {
+		return nil
+	}
+	out := make([]memberSummary, 0, len(keep))
+	leadID := snap.Agents[0].ID
+	for _, idx := range order {
+		if idx == 0 || !keep[idx] {
+			continue
+		}
+		a := snap.Agents[idx]
+		parentID, depth := memberHierarchy(leadID, byID, a)
+		out = append(out, memberSummary{
+			ID:       a.ID,
+			Name:     memberName(a),
+			ParentID: parentID,
+			Depth:    depth,
+			Status:   a.Status,
+			CLI:      externalCLI(a.Kind),
+			Model:    a.Usage.Model,
+			Started:  a.Started,
+			Ended:    ended(a),
+			Ask:      a.Ask != nil && !a.Status.Ended(),
+			Workflow: a.Workflow,
+			Phase:    a.Phase,
+			Activity: memberAgentActivity(a),
+		})
+	}
+	return out
+}
+
+func countBackgroundCommands(snap model.Snapshot) int {
+	bg := map[string]bool{}
+	for _, a := range snap.Agents {
+		for id := range a.Background {
+			bg[id] = true
+		}
+	}
+	return len(bg)
+}
+
 func summarizeMembers(card agentCard) agentSummaryCard {
 	out := agentSummaryCard{agentCard: card}
 	if card.Members != nil {
@@ -750,7 +879,8 @@ func summarizeMembers(card agentCard) agentSummaryCard {
 	}
 	for i, m := range card.Members {
 		member := memberSummary{ID: m.ID, Name: m.Name, ParentID: m.ParentID, Depth: m.Depth,
-			Status: m.Status, CLI: m.CLI, Model: m.Usage.Model, Started: m.Started, Ended: m.Ended, Ask: m.Ask}
+			Status: m.Status, CLI: m.CLI, Model: m.Usage.Model, Started: m.Started, Ended: m.Ended, Ask: m.Ask,
+			Workflow: m.Workflow, Phase: m.Phase, Activity: memberViewActivity(m)}
 		if c := m.Task; c != nil {
 			task := &taskSummary{ID: c.ID, TaskID: c.TaskID, Run: c.Run, Outcome: c.Outcome, State: c.State, Role: c.Role, CLI: c.CLI, Model: c.Model,
 				Blockers: c.Blockers, ProtocolError: c.ProtocolError, ReportError: c.ReportError,

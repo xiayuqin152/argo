@@ -17,14 +17,22 @@ type terminalObservations struct {
 }
 
 type terminalObservation struct {
-	mu            sync.Mutex
-	pid           int
-	input, output time.Time
-	checked       time.Time
-	procs         []providers.ForegroundProcess
-	screenKey     terminalScreenKey
-	screen        *ptyd.Screen
-	waitingSeen   []string // current manual CLI questions acknowledged by the UI
+	mu                sync.Mutex
+	pid               int
+	input, output     time.Time
+	checked           time.Time
+	procs             []providers.ForegroundProcess
+	sessionPID        int
+	sessionEngine     string
+	sessionOwnerPID   int
+	sessionOwnerStart string
+	sessionInput      time.Time
+	sessionChecked    time.Time
+	sessionOK         bool
+	session           providers.ManualSession
+	screenKey         terminalScreenKey
+	screen            *ptyd.Screen
+	waitingSeen       []string // current manual CLI questions acknowledged by the UI
 }
 
 type terminalScreenKey struct {
@@ -50,23 +58,76 @@ func (c *terminalObservations) entry(id string) *terminalObservation {
 
 func (c *terminalObservations) foreground(info ptyd.Info, load func(int) []providers.ForegroundProcess) []providers.ForegroundProcess {
 	o := c.entry(info.ID)
-	o.mu.Lock()
-	defer o.mu.Unlock()
 	now := time.Now()
+	o.mu.Lock()
 	same := o.pid == info.PID && o.input.Equal(info.InputAt) && o.output.Equal(info.OutputAt) && now.Sub(o.checked) < quietProcessCheck && len(o.procs) > 0
+	var procs []providers.ForegroundProcess
 	if same {
-		for _, p := range o.procs {
+		procs = o.procs
+	}
+	o.mu.Unlock()
+	if same {
+		for _, p := range procs {
 			if p.Start != "" && providers.ProcessStart(p.PID) != p.Start {
 				same = false
 				break
 			}
 		}
 	}
-	if !same {
-		o.procs = load(info.PID)
-		o.pid, o.input, o.output, o.checked = info.PID, info.InputAt, info.OutputAt, now
+	if same {
+		return procs
 	}
-	return o.procs
+	loaded := load(info.PID)
+	o.mu.Lock()
+	if !o.checked.After(now) {
+		o.procs = loaded
+		o.pid, o.input, o.output, o.checked = info.PID, info.InputAt, info.OutputAt, time.Now()
+	}
+	o.mu.Unlock()
+	return loaded
+}
+
+// noteManualSession records a proven manual session so background polling can
+// reuse the binding while the CLI process identity is unchanged without
+// re-running proc/lsof scans.
+func (c *terminalObservations) noteManualSession(info ptyd.Info, engine string, ownerPID int, ownerStart string, ms providers.ManualSession) {
+	o := c.entry(info.ID)
+	o.mu.Lock()
+	o.sessionPID, o.sessionEngine = info.PID, engine
+	o.sessionOwnerPID, o.sessionOwnerStart = ownerPID, ownerStart
+	o.sessionInput = info.InputAt
+	o.sessionChecked = time.Now()
+	o.session, o.sessionOK = ms, true
+	o.mu.Unlock()
+}
+
+// manualSession returns a cached bound manual session while the CLI process
+// identity and user input are unchanged (ignoring streaming OutputAt ticks
+// until quietProcessCheck elapses), and never holds o.mu across proc/disk reads.
+func (c *terminalObservations) manualSession(info ptyd.Info, engine string, ownerPID int, ownerStart string, load func() (providers.ManualSession, bool)) (providers.ManualSession, bool) {
+	o := c.entry(info.ID)
+	now := time.Now()
+	o.mu.Lock()
+	cached := o.session
+	same := o.sessionOK && o.sessionPID == info.PID && o.sessionEngine == engine &&
+		o.sessionOwnerPID == ownerPID && o.sessionOwnerStart == ownerStart &&
+		o.sessionInput.Equal(info.InputAt) &&
+		now.Sub(o.sessionChecked) < quietProcessCheck
+	o.mu.Unlock()
+	if same && (cached.ProcessStart == "" || providers.ProcessStart(cached.PID) == cached.ProcessStart) {
+		return cached, true
+	}
+	ms, ok := load()
+	o.mu.Lock()
+	if !o.sessionChecked.After(now) {
+		o.sessionPID, o.sessionEngine = info.PID, engine
+		o.sessionOwnerPID, o.sessionOwnerStart = ownerPID, ownerStart
+		o.sessionInput = info.InputAt
+		o.sessionChecked = time.Now()
+		o.session, o.sessionOK = ms, ok
+	}
+	o.mu.Unlock()
+	return ms, ok
 }
 
 func (s *Server) manualScreen(info ptyd.Info) (ptyd.Screen, error) {

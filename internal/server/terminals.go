@@ -159,9 +159,12 @@ type terminalUnmanaged struct {
 	// results as a managed Agent's; nil without one. Only a loop is reported
 	// here: a hand-started CLI has no hook, so a silent or long-open call says
 	// nothing about it.
-	Stuck    *stuckView            `json:"stuck,omitempty"`
-	Patrol   *patrolView           `json:"patrol,omitempty"`
-	Continue *terminalContinueView `json:"continue,omitempty"`
+	Stuck              *stuckView            `json:"stuck,omitempty"`
+	Patrol             *patrolView           `json:"patrol,omitempty"`
+	Continue           *terminalContinueView `json:"continue,omitempty"`
+	BackgroundCommands int                   `json:"backgroundCommands,omitempty"`
+	Workflows          []workflowView        `json:"workflows,omitempty"`
+	Members            []memberSummary       `json:"members,omitempty"`
 }
 
 // unmanagedAsk is a hand-started CLI's open question, read-only: Loom does not
@@ -213,6 +216,18 @@ type unmanagedNative struct {
 // callers that read the conversation itself (the adversarial review). The
 // second result is nil without a proven session.
 func (s *Server) unmanagedRead(info ptyd.Info, procs []providers.ForegroundProcess) (*terminalUnmanaged, *unmanagedNative) {
+	return s.unmanagedReadWith(info, procs, false)
+}
+
+// unmanagedPollRead is the read-only observation used by agentHub.poll(): it
+// reuses terminalObservations' cached manual session binding and never blocks
+// on initial OSC replay or triggers side effects such as compact observation.
+func (s *Server) unmanagedPollRead(info ptyd.Info, procs []providers.ForegroundProcess) *terminalUnmanaged {
+	u, _ := s.unmanagedReadWith(info, procs, true)
+	return u
+}
+
+func (s *Server) unmanagedReadWith(info ptyd.Info, procs []providers.ForegroundProcess, pollOnly bool) (*terminalUnmanaged, *unmanagedNative) {
 	engine, process := providers.UnmanagedProcessEngine(procs)
 	if engine == "" {
 		return nil, nil
@@ -223,22 +238,27 @@ func (s *Server) unmanagedRead(info ptyd.Info, procs []providers.ForegroundProce
 	}
 	// Learn the command the user typed from the shell's own OSC 133;E line.
 	// ptyd records nothing when the shell did not report it; this never guesses.
-	if err := providers.LearnStartupCommand(engine, info.LastCommand); err != nil {
-		log.Printf("agent CLI usage: %v", err)
+	if !pollOnly {
+		if err := providers.LearnStartupCommand(engine, info.LastCommand); err != nil {
+			log.Printf("agent CLI usage: %v", err)
+		}
 	}
 	// A Darwin foreground process has no cwd until it is a confirmed
 	// candidate; read it lazily for that process only, never for the shell.
 	owner := ""
+	ownerPID := 0
+	ownerStart := ""
 	for _, p := range procs {
 		if e, _ := providers.UnmanagedProcessEngine([]providers.ForegroundProcess{p}); e == engine {
 			owner = signalOwner(p.PID, p.Start)
+			ownerPID, ownerStart = p.PID, p.Start
 			if p.Start != "" && providers.ProcessStart(p.PID) != p.Start {
 				break
 			}
 			if u.CWD == "" {
 				u.CWD = p.CWD
 			}
-			if u.CWD == "" {
+			if u.CWD == "" && !pollOnly {
 				u.CWD = providers.ProcessCWDForStart(p.PID, p.Start)
 			}
 			break
@@ -246,8 +266,23 @@ func (s *Server) unmanagedRead(info ptyd.Info, procs []providers.ForegroundProce
 	}
 	var native *model.Snapshot
 	var proven *unmanagedNative
+	var session providers.ManualSession
 	now := time.Now()
-	if ms, ok := providers.DetectManualSession(engine, procs, s.managedNativeSessions(info.CwdNow)...); ok {
+	seen := s.terminalSignals(info.ID, owner, !pollOnly)
+	var ms providers.ManualSession
+	var ok bool
+	if pollOnly {
+		ms, ok = s.terminalObservations.manualSession(info, engine, ownerPID, ownerStart, func() (providers.ManualSession, bool) {
+			return providers.BindManualSessionWithManaged(engine, procs, s.managedNativeSessions(info.CwdNow)...)
+		})
+	} else {
+		ms, ok = providers.DetectManualSession(engine, procs, s.managedNativeSessions(info.CwdNow)...)
+		if ok {
+			s.terminalObservations.noteManualSession(info, engine, ownerPID, ownerStart, ms)
+		}
+	}
+	if ok {
+		session = ms
 		proven = &unmanagedNative{Session: ms}
 		if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) == ms.ProcessStart {
 			u.identity = ms.Identity()
@@ -269,24 +304,31 @@ func (s *Server) unmanagedRead(info ptyd.Info, procs []providers.ForegroundProce
 		}
 		// Model metadata does not depend on token accounting. Without either,
 		// usage stays nil; zero token and window fields continue to mean unknown.
-		if ms.HasUsage || ms.Usage.Model != "" {
+		if !pollOnly && (ms.HasUsage || ms.Usage.Model != "") {
 			v := usage(ms.Usage)
 			u.Usage = &v
 		}
 		// The bound transcript is read by the managed parsers; until its first
 		// read finished the terminal signals stand alone.
 		if snap, ok := s.manualTails.SnapshotContext(s.ctx, ms); ok {
-			native = &snap
+			settled := s.settleManualWorkflows(snap, ms, info, seen, now)
+			native = &settled
 			proven.Snap = native
 		}
 	}
-	seen := s.terminalSignals(info.ID, owner, true)
 	gs := genericTerminalState(info, seen, now)
 	if native != nil {
-		gs, u.Ask = manualTerminalState(*native, info, seen, gs, now)
+		gs, u.Ask = manualTerminalState(*native, session, info, seen, gs, now)
+		u.BackgroundCommands = countBackgroundCommands(*native)
+		u.Workflows = workflowViews(native.Workflows)
+		u.Members = unmanagedMembers(*native)
 	}
 	recorded := native != nil && len(native.Agents) > 0 && !native.Agents[0].StatusAt.IsZero()
 	gs, u.Ask = s.manualInputState(engine, info, gs, u.Ask, recorded)
+	if pollOnly {
+		u.State, u.StateText, u.StateAt, u.Attention = string(gs.State), gs.StateText, gs.StateAt, gs.Attention
+		return u, proven
+	}
 	if recorded {
 		u.Stuck, u.Patrol = manualLoop(native.Agents[0], now)
 		if u.Stuck != nil && gs.State == state.Working {
@@ -1347,11 +1389,15 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 		if cli != nil {
 			// A CLI without hooks: its recognised input box (BG32-01).
 			draft := strings.TrimSuffix(strings.TrimPrefix(*body.Data, pasteStart), pasteEnd)
+			allowDraft := !body.Submit && !body.automatic
 			write = func(data []byte, stage error) error {
-				return s.writeNoHook(*cli, id, data, user, stage, draft)
+				return s.writeNoHook(*cli, id, data, user, stage, draft, allowDraft)
 			}
 		} else if engine != "" {
-			write = func(data []byte, waiting error) error { return s.quickWrite(info, engine, data, user, waiting) }
+			allowDraft := !body.Submit && !body.automatic
+			write = func(data []byte, waiting error) error {
+				return s.quickWrite(info, engine, data, user, waiting, allowDraft)
+			}
 		}
 	}
 	if body.automatic {
@@ -1428,7 +1474,7 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 			if err := s.verifyChatTarget(id, *body.Target); err != nil {
 				return guardRefusal(stage, err.Error())
 			}
-			if stage == errAgentWaiting {
+			if stage == errAgentWaiting && body.Submit {
 				if err := s.waitChatDraft(id, *body.Target); err != nil {
 					return err
 				}
@@ -1456,9 +1502,9 @@ const automaticInputUnavailable = "Agent 输入框有内容、对话框或尚未
 // input box (Codex approvals and CLIs typed by hand leave no native record).
 // A managed run is also checked against its native record, under the hook's
 // lock.
-func (s *Server) quickWrite(info ptyd.Info, engine string, data []byte, user bool, stage error) error {
+func (s *Server) quickWrite(info ptyd.Info, engine string, data []byte, user bool, stage error, allowMultiLineDraft bool) error {
 	atInput := func() error {
-		if err := s.screenTakesInput(info.ID, engine, stage); err != nil {
+		if err := s.screenTakesInputFor(info.ID, engine, stage, allowMultiLineDraft); err != nil {
 			return err
 		}
 		if agentOf(info) != nil {
@@ -1479,6 +1525,10 @@ func (s *Server) quickWrite(info ptyd.Info, engine string, data []byte, user boo
 // the cursor off their input box, or a screen ptyd cannot give, is a guard
 // refusal in loomd's words (BG205-01).
 func (s *Server) screenTakesInput(id, engine string, stage error) error {
+	return s.screenTakesInputFor(id, engine, stage, false)
+}
+
+func (s *Server) screenTakesInputFor(id, engine string, stage error, allowMultiLineDraft bool) error {
 	screen, err := resumeScreen(s, id)
 	if err != nil {
 		return guardRefusal(stage, "读不到终端画面（"+err.Error()+"）")
@@ -1486,8 +1536,14 @@ func (s *Server) screenTakesInput(id, engine string, stage error) error {
 	if providers.DialogShown(engine, screen.Lines) {
 		return dialogRefusal(stage)
 	}
-	if (engine == "claude" || engine == "codex") && !providers.ComposerAtPrompt(engine, screen.Lines, screen.CursorY) {
-		return guardRefusal(stage, "Agent 没有停在输入框上")
+	if engine == "claude" || engine == "codex" {
+		atInput := providers.ComposerAtPrompt(engine, screen.Lines, screen.CursorY)
+		if !atInput && allowMultiLineDraft && stage == errAgentWaiting {
+			atInput = providers.ComposerInBox(engine, screen.Lines, screen.CursorX, screen.CursorY)
+		}
+		if !atInput {
+			return guardRefusal(stage, "Agent 没有停在输入框上")
+		}
 	}
 	return nil
 }

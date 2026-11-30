@@ -132,6 +132,10 @@ func TestBindManualSessionSkipsTitleAndUsage(t *testing.T) {
 	if !ok || s.ID != id || s.Transcript != path || s.Binding != "process-fd" || s.Title != "" || s.HasUsage {
 		t.Fatalf("bind = %+v %v", s, ok)
 	}
+	sw, ok := BindManualSessionWithManaged("codex", procs, "other-managed-session")
+	if !ok || sw.ID != id || sw.Transcript != path || sw.Binding != "process-fd" || sw.Title != "" || sw.HasUsage {
+		t.Fatalf("bind with managed = %+v %v", sw, ok)
+	}
 	if d, ok := DetectManualSession("codex", procs); !ok || d.ID != id || d.Title != "名字" || !d.HasUsage {
 		t.Fatalf("detect = %+v %v", d, ok)
 	}

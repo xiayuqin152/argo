@@ -128,3 +128,57 @@ func TestMobileSendPreservesTerminalDraft(t *testing.T) {
 		t.Fatalf("queue after draft cleared: %+v", q)
 	}
 }
+
+// Paste-only items with an identity target (paste-image, dropped files:
+// submit=false) append into the user's active terminal draft instead of
+// being held back by draftHold, both on direct delivery and on an explicit
+// 「立即发送」 from the queue dialog. Dialogs still hold them back.
+func TestPasteImageAppendsIntoTerminalDraft(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: time.Hour, QueueEvery: time.Hour, EnterDelay: time.Millisecond})
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	_, m := notificationAgent(t, e, ws, root)
+	notificationHook(t, m, "UserPromptSubmit", nil)
+	notificationHook(t, m, "Stop", nil)
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Done })
+
+	draft := ptyd.Screen{Lines: []string{"", "❯ 先修复下这个吧"}, CursorX: 18, CursorY: 1}
+	stubScreen(t, draft, nil)
+
+	const imgPath = "/tmp/uploads/paste-20261130-163448.png "
+	var direct DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue", map[string]any{
+		"text": imgPath, "submit": false, "source": "paste-image", "when": "auto", "target": managedOrigin(m),
+	}, &direct)
+	if !direct.Delivered || len(direct.Queue.Items) != 0 {
+		t.Fatalf("paste-image into active draft must deliver directly: %+v", direct)
+	}
+	want := ps + imgPath + pe
+	waitNotificationInput(t, e, m.ID, want)
+
+	// While a permission dialog is waiting, paste-image still queues safely.
+	notificationHook(t, m, "PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": map[string]any{"command": "make"}})
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Waiting })
+	const secondPath = "/tmp/uploads/paste-second.png "
+	var queued DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue", map[string]any{
+		"text": secondPath, "submit": false, "source": "paste-image", "when": "auto", "target": managedOrigin(m),
+	}, &queued)
+	if queued.Delivered || queued.Item == nil {
+		t.Fatalf("paste-image during waiting dialog must queue: %+v", queued)
+	}
+
+	// Once the dialog finishes, clicking 「立即发送」 on the queued paste-only
+	// item still appends into the user's draft rather than failing with 409.
+	notificationHook(t, m, "Stop", nil)
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Done })
+	var sent DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue/"+queued.Item.ID+"/send", nil, &sent)
+	if !sent.Delivered || len(sent.Queue.Items) != 0 {
+		t.Fatalf("explicit send of queued paste-image into draft failed: %+v", sent)
+	}
+	waitNotificationInput(t, e, m.ID, want+ps+secondPath+pe)
+}

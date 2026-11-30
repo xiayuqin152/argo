@@ -62,6 +62,12 @@ func (s *Server) agentModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deadline := time.Now().Add(modelSwitchWait)
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		if out, ok := providers.ClaudeLocalCommandAfter(m, since); ok {
 			if !strings.HasPrefix(out, "Set model to") {
@@ -80,10 +86,21 @@ func (s *Server) agentModel(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, modelSwitch{Message: "已发送 /model " + id + "，但 " + modelSwitchWait.String() + " 内没看到 Claude Code 的结果，没有发送续跑；请在终端里查看"})
 			return
 		}
+		if timer == nil {
+			timer = time.NewTimer(200 * time.Millisecond)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(200 * time.Millisecond)
+		}
 		select {
 		case <-r.Context().Done():
 			return
-		case <-time.After(200 * time.Millisecond):
+		case <-timer.C:
 		}
 	}
 }

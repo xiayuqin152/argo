@@ -98,7 +98,7 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		if err := remoteRefusal(e.manifest, e.snap, e.track.ResetAt, nil); err != nil {
 			return err
 		}
-		answeredAt := s.agents.permissionAnsweredAt(info.ID, info.InputAt)
+		answeredAt := s.agents.permissionAnsweredAt(info.ID, info.InputAt, false) // under e.mu: never wait
 		current := answeredPermissions(e.snap, answeredAt, s.agents.permissionDialogOpen(e, info.ID, answeredAt, 0))
 		raw := state.Of(current, e.track.ResetAt, time.Now())
 		if raw.State != state.Waiting || raw.Interrupted {
@@ -267,7 +267,7 @@ func (s *Server) writeUnlessWaiting(run, terminal string, inputAt time.Time, wai
 		e.loadedAt = time.Now()
 		// A key on a permission dialog answers nothing until the dialog left
 		// the screen (BG86-01).
-		answeredAt := s.agents.permissionAnsweredAt(terminal, inputAt)
+		answeredAt := s.agents.permissionAnsweredAt(terminal, inputAt, false) // under e.mu: never wait
 		open := s.agents.permissionDialogOpen(e, terminal, answeredAt, 0)
 		if state.Of(answeredPermissions(e.snap, answeredAt, open), e.track.ResetAt, time.Now()).State == state.Waiting {
 			return waiting
@@ -293,7 +293,7 @@ type noHookCLI struct {
 // A hand-typed CLI whose box Loom cannot read gets the paste, never the
 // Enter (BG57-02): its approval dialog would take the Enter, the user presses
 // it in the terminal. Its run is refused outright (noHookWait).
-func (s *Server) writeNoHook(c noHookCLI, id string, data []byte, user bool, stage error, draft string) error {
+func (s *Server) writeNoHook(c noHookCLI, id string, data []byte, user bool, stage error, draft string, allowDraft bool) error {
 	write := func() error {
 		if c.managed != nil {
 			return s.writeAgentInput(*c.managed, data, user)
@@ -315,7 +315,7 @@ func (s *Server) writeNoHook(c noHookCLI, id string, data []byte, user bool, sta
 	if stage == errAgentWaitingEnter {
 		why = s.noHookEnterWait(c.kind, c.name, id, draft)
 	} else {
-		why = s.noHookWait(c.kind, c.name, id, true)
+		why = s.noHookWaitFor(c.kind, c.name, id, true, allowDraft)
 	}
 	if why != "" {
 		return refusal{msg: why + "，" + stageText(stage), stage: stage, dialog: s.noHookDialog(c, id)}

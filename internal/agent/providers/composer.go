@@ -2,8 +2,10 @@ package providers
 
 import (
 	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"loom/internal/agent/model"
 )
@@ -146,19 +148,344 @@ func ComposerAtPrompt(engine string, lines []string, y int) bool {
 	return y >= 0 && y < len(lines) && promptRow(string(marker), lines[y])
 }
 
-// ComposerRunning recognises the live interrupt hint above the current
-// Claude/Codex input box. Earlier prompts and text in the draft are not a
-// running indicator; a dialog still takes precedence over that hint.
-func ComposerRunning(engine string, lines []string, y int) bool {
-	if (engine != "claude" && engine != "codex") || !ComposerAtPrompt(engine, lines, y) || DialogShown(engine, lines) {
+// ComposerInBox reports that the cursor of Claude Code or Codex stands inside
+// its input box — either on the prompt row (ComposerAtPrompt) or on a
+// continuation row of a wrapped/multi-line draft (including a blank trailing
+// Shift+Enter row) — with no dialog on screen. Continuation rows require
+// positive evidence (for Claude, both top and closing box borders; for Codex,
+// a closing boundary/footer or non-placeholder draft text on the prompt row
+// with indented non-status continuation rows and cursor x >= 2), so a status
+// or footer separator row is rejected.
+func ComposerInBox(engine string, lines []string, x, y int) bool {
+	marker := '❯'
+	switch engine {
+	case "claude":
+	case "codex":
+		marker = '›'
+	default:
 		return false
 	}
-	for i := y - 1; i >= 0; i-- {
-		if promptRow(promptMarks(engine), lines[i]) {
+	if x < 0 || y < 0 || y >= len(lines) {
+		return false
+	}
+	if DialogShown(engine, lines) || (engine == "claude" && ClaudePermissionShown(lines)) {
+		return false
+	}
+	if ComposerAtPrompt(engine, lines, y) {
+		return true
+	}
+	prompt := -1
+	for i, line := range lines {
+		if promptRow(string(marker), line) {
+			prompt = i
+		}
+	}
+	if prompt < 0 || y <= prompt || y-prompt > 10 {
+		return false
+	}
+	if engine == "claude" {
+		if prompt == 0 || !isTopBoxBorder(lines[prompt-1]) {
+			return false
+		}
+		for i := prompt + 1; i <= y; i++ {
+			row := strings.TrimSpace(lines[i])
+			if isBoxBorder(row) || hasBusyScreenText(row) {
+				return false
+			}
+			if row != "" && lines[i][0] != ' ' && lines[i][0] != '\t' {
+				return false
+			}
+		}
+		for i := y + 1; i < len(lines) && i-y <= 10; i++ {
+			row := strings.TrimSpace(lines[i])
+			if isBoxBorder(row) {
+				return true
+			}
+			if hasBusyScreenText(row) {
+				return false
+			}
+		}
+		return false
+	}
+	// Codex continuation rows are indented under the two-column "› " gutter.
+	if x < 2 {
+		return false
+	}
+	_, text, _ := strings.Cut(lines[prompt], string(marker))
+	text = strings.TrimSpace(text)
+	if text == "Ask Codex to do anything" {
+		return false
+	}
+	for i := prompt + 1; i <= y; i++ {
+		row := strings.TrimSpace(lines[i])
+		if isBoxBorder(row) || isCodexFooterRow(row) || isCodexSlashMenuRow(row) || isComposerStatusRow(row) {
+			return false
+		}
+		if row != "" && lines[i][0] != ' ' && lines[i][0] != '\t' {
+			return false
+		}
+	}
+	// A blank row immediately above "? for shortcuts" or any non-blank footer
+	// row is Codex's separator, never a blank Shift+Enter draft row.
+	if strings.TrimSpace(lines[y]) == "" && y+1 < len(lines) && strings.TrimSpace(lines[y+1]) != "" {
+		return false
+	}
+	// Positive evidence 1: a closing box boundary below the cursor confirms the
+	// cursor is inside a boxed composer; Codex's "? for shortcuts" footer also
+	// confirms a continuation row only when the prompt holds non-empty draft
+	// text and no intervening row is a status, slash-menu, or footer row.
+	for i := y + 1; i < len(lines) && i-y <= 10; i++ {
+		row := strings.TrimSpace(lines[i])
+		if isBoxBorder(row) {
+			return true
+		}
+		if row == "? for shortcuts" {
+			return text != ""
+		}
+		if hasBusyScreenText(row) || isComposerStatusRow(row) || isCodexSlashMenuRow(row) {
+			return false
+		}
+		if isCodexFooterRow(row) {
 			break
 		}
-		for _, text := range runningScreenText {
-			if strings.Contains(strings.ToLower(lines[i]), text) {
+	}
+	// Positive evidence 2 (borderless Codex with a draft): the prompt row holds
+	// non-placeholder draft text, intermediate rows are non-blank indented
+	// continuation rows, and the cursor row is indented continuation text or a
+	// blank trailing Shift+Enter row.
+	if text == "" {
+		return false
+	}
+	for i := prompt + 1; i < y; i++ {
+		if strings.TrimSpace(lines[i]) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func isBoxBorder(row string) bool {
+	row = strings.TrimSpace(row)
+	if row == "" {
+		return false
+	}
+	if ruleRow(row) || (utf8.RuneCountInString(row) >= 10 && strings.Trim(row, "─━") == "") {
+		return true
+	}
+	return strings.HasPrefix(row, "╰") && strings.HasSuffix(row, "╯") && strings.Trim(row, "╰╯─") == ""
+}
+
+func isTopBoxBorder(row string) bool {
+	row = strings.TrimSpace(row)
+	if row == "" {
+		return false
+	}
+	if ruleRow(row) || (utf8.RuneCountInString(row) >= 10 && strings.Trim(row, "─━") == "") {
+		return true
+	}
+	return strings.HasPrefix(row, "╭") && strings.HasSuffix(row, "╮") && strings.Trim(row, "╭╮─") == ""
+}
+
+var (
+	codexSlashMenuRe   = regexp.MustCompile(`^/[a-zA-Z][a-zA-Z0-9_-]*\s{2,}\S`)
+	codexModelFooterRe = regexp.MustCompile(`(?i)^(?:gpt-\S+|o\d+\S*|codex\S*)\s+(?:default|low|medium|high|xhigh|minimal)\b`)
+)
+
+func isCodexSlashMenuRow(row string) bool {
+	return codexSlashMenuRe.MatchString(row)
+}
+
+func isCodexFooterRow(row string) bool {
+	if row == "" {
+		return false
+	}
+	if row == "? for shortcuts" || strings.Contains(row, "? for shortcuts") {
+		return true
+	}
+	if codexModelFooterRe.MatchString(row) {
+		return true
+	}
+	lower := strings.ToLower(row)
+	return strings.Contains(lower, "% left") || strings.Contains(lower, "context left")
+}
+
+func isComposerStatusRow(row string) bool {
+	if row == "" {
+		return false
+	}
+	if hasBusyScreenText(row) {
+		return true
+	}
+	bulleted := strings.HasPrefix(row, "• ") || strings.HasPrefix(row, "● ")
+	lower := strings.ToLower(strings.TrimLeft(row, "•●✻*⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ "))
+	for _, p := range []string{
+		"working…", "working...", "working (",
+		"thinking…", "thinking...",
+		"starting…", "starting...",
+		"loading…", "loading...",
+		"running…", "running...",
+		"waiting…", "waiting...",
+	} {
+		if strings.HasPrefix(lower, p) {
+			return true
+		}
+	}
+	if strings.HasSuffix(lower, "...") || strings.HasSuffix(lower, "…") {
+		for _, p := range []string{"working ", "thinking ", "starting ", "loading ", "running ", "waiting "} {
+			if strings.HasPrefix(lower, p) {
+				return true
+			}
+		}
+	}
+	if bulleted {
+		for _, p := range []string{"ran ", "running ", "edited ", "explored ", "read ", "searched ", "called ", "calling ", "worked for ", "waiting for "} {
+			if strings.HasPrefix(lower, p) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasBusyScreenText(line string) bool {
+	lower := strings.ToLower(line)
+	for _, busy := range busyScreenText {
+		if strings.Contains(lower, busy) {
+			return true
+		}
+	}
+	return false
+}
+
+// workflowProgressRe matches Claude Code's bottom workflow progress row
+// rendered below the input box border, e.g. "○ my-workflow 1/3 · 17m17s".
+var workflowProgressRe = regexp.MustCompile(`^[○◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+\S.*\s\d+/\d+\s*·\s*\d+[hms]`)
+
+// workflowBannerRe matches anchored CLI workflow/background live status banners
+// (optionally prefixed by a live spinner/status glyph, never assistant prose
+// bullets or mid-sentence mentions).
+var workflowBannerRe = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)^(?:[*✳✢✻✽✶·○◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+)?waiting\s+for\s+\d+\s+(?:dynamic\s+workflows?|workflows?|background\s+(?:tasks?|agents?|shells?|commands?)|agents?|subagents?|tasks?)\s+to\s+finish(?:\s*[.…]+|\s*\([^)]*\)|\s*·.*)?$`),
+	regexp.MustCompile(`(?i)^(?:[*✳✢✻✽✶·○◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+)?\d+\s+(?:background\s+)?(?:agents?|subagents?|tasks?|shells?|commands?|workflows?|dynamic\s+workflows?)\s+running\s+in\s+the\s+background(?:\s*[.…]+|\s*\([^)]*\)|\s*·.*)?$`),
+	regexp.MustCompile(`(?i)^[*✳✢✻✽✶·○◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+\d+\s+dynamic\s+workflows?(?:\s+(?:running|active|in\s+progress))?(?:\s*[.…]+|\s*\([^)]*\)|\s*·.*)?$`),
+	regexp.MustCompile(`(?i)^\d+\s+dynamic\s+workflows?\s+(?:running|active|in\s+progress)(?:\s*[.…]+|\s*\([^)]*\)|\s*·.*)?$`),
+}
+
+func isInterruptBanner(line string) bool {
+	lower := strings.ToLower(line)
+	for _, text := range runningScreenText {
+		if strings.Contains(lower, text) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWorkflowBanner(line string) bool {
+	row := strings.TrimSpace(line)
+	if row == "" {
+		return false
+	}
+	for _, re := range workflowBannerRe {
+		if re.MatchString(row) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWorkflowProgressRow(line string) bool {
+	return workflowProgressRe.MatchString(strings.TrimSpace(line))
+}
+
+// ComposerRunning recognises live running/waiting indicators around the current
+// Claude/Codex input box — both in the live status band immediately above the
+// input box top border (or prompt) and in status/footer rows strictly below the
+// closing input box border. Earlier turns, arbitrary assistant prose above the
+// status band, and text inside the user's own input draft box never match; a
+// dialog still takes precedence.
+func ComposerRunning(engine string, lines []string, y int) bool {
+	return composerBannerScan(engine, lines, y, true)
+}
+
+// ComposerWorkflowBanner recognises anchored live workflow or background-task
+// banners in the status band immediately above the input box or in the footer
+// strictly below its closing border, excluding generic turn-spinner interrupt
+// text ("esc to interrupt" / "ctrl+c to interrupt") and assistant prose.
+func ComposerWorkflowBanner(engine string, lines []string, y int) bool {
+	return composerBannerScan(engine, lines, y, false)
+}
+
+func composerBannerScan(engine string, lines []string, y int, includeInterrupt bool) bool {
+	if engine != "claude" && engine != "codex" {
+		return false
+	}
+	if DialogShown(engine, lines) || (engine == "claude" && ClaudePermissionShown(lines)) {
+		return false
+	}
+	marks := promptMarks(engine)
+	prompt := -1
+	switch {
+	case ComposerAtPrompt(engine, lines, y):
+		prompt = y
+	case ComposerInBox(engine, lines, 2, y):
+		for i := y - 1; i >= 0; i-- {
+			if promptRow(marks, lines[i]) {
+				prompt = i
+				break
+			}
+		}
+	default:
+		for i := len(lines) - 1; i >= 0; i-- {
+			if promptRow(marks, lines[i]) {
+				prompt = i
+				break
+			}
+		}
+		if prompt < 0 || (y >= 0 && y < prompt) {
+			return false
+		}
+	}
+	if prompt < 0 {
+		return false
+	}
+	// Restrict above-prompt banner scanning to the live status band immediately
+	// adjacent to the input box top border (or prompt when borderless): up to 2
+	// non-blank rows, allowing at most 1 blank row gap, never reaching arbitrary
+	// assistant prose above.
+	bandStart := prompt - 1
+	if bandStart >= 0 && isTopBoxBorder(lines[bandStart]) {
+		bandStart--
+	}
+	nonBlank, blanks := 0, 0
+	for i := bandStart; i >= 0 && nonBlank < 2; i-- {
+		if promptRow(marks, lines[i]) || isBoxBorder(lines[i]) || isTopBoxBorder(lines[i]) {
+			break
+		}
+		if strings.TrimSpace(lines[i]) == "" {
+			blanks++
+			if blanks > 1 {
+				break
+			}
+			continue
+		}
+		nonBlank++
+		if isWorkflowBanner(lines[i]) || (includeInterrupt && isInterruptBanner(lines[i])) {
+			return true
+		}
+	}
+	// Scan status/footer rows strictly below the closing input box border so
+	// text inside the user's own input draft box is never matched.
+	footerStart := -1
+	for i := prompt + 1; i < len(lines); i++ {
+		if isBoxBorder(lines[i]) {
+			footerStart = i + 1
+			break
+		}
+	}
+	if footerStart >= 0 {
+		for i := footerStart; i < len(lines); i++ {
+			if isWorkflowBanner(lines[i]) || isWorkflowProgressRow(lines[i]) || (includeInterrupt && isInterruptBanner(lines[i])) {
 				return true
 			}
 		}
@@ -238,6 +565,33 @@ func ComposerOpen(kind string, lines []string, y int, draft string) bool {
 	first, _, _ := strings.Cut(strings.TrimSpace(draft), "\n")
 	want := []rune(strings.ToLower(strings.TrimSpace(first)))
 	return len(want) > 0 && strings.HasPrefix(text, string(want[:min(len(want), 12)]))
+}
+
+// ComposerInputOpen reports that the input box of a CLI without hooks is open
+// and holds the cursor — empty or with an active draft — with no dialog or
+// running turn on screen. Used for paste-only (submit=false) appends into a
+// draft; complete submits still require ComposerIdle.
+func ComposerInputOpen(kind string, lines []string, y int) bool {
+	if kind != "gemini" || ComposerBlocked(kind, lines) || DialogShown("other", lines) {
+		return false
+	}
+	text, at, ok := geminiInput(lines)
+	if !ok || at <= 0 || !isGeminiTopEdge(lines[at-1]) {
+		return false
+	}
+	end := geminiBoxEnd(lines, at)
+	if end >= len(lines) || y < at || y >= end {
+		return false
+	}
+	if strings.HasPrefix(text, "press 'i' for insert mode") {
+		return false
+	}
+	return true
+}
+
+func isGeminiTopEdge(line string) bool {
+	row := strings.TrimSpace(line)
+	return strings.HasPrefix(row, "▄") || strings.HasPrefix(row, "╭") || strings.HasPrefix(row, "─")
 }
 
 // geminiBoxEnd is the row of the input box's bottom edge below row at: the

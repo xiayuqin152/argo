@@ -3,7 +3,17 @@ package server
 import (
 	"errors"
 	"fmt"
+	"log"
+	"os"
 	"slices"
+	"strings"
+	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
+	"loom/internal/agent/state"
+	"loom/internal/agent/store"
+	"loom/internal/ptyd"
 )
 
 var errPTYInFlight = errors.New("终端输入可能已开始，尚未保存完成回执")
@@ -46,3 +56,655 @@ func (q *runQueue) refusePTY(run string, it queueItem, queued bool) error {
 	}
 	return nil
 }
+
+// pastedHold is why nothing goes in behind a pasted message: the next paste
+// would join the text waiting in the CLI's input box (BG129-01).
+const pastedHold = "第一条已粘进 Agent 的输入框，但终端里弹出了权限框，没有按回车：回答权限框后点「发送（回车）」，或在终端里清掉输入框后撤回它；在这之前后面的消息不送达"
+
+// keepPasted puts a message whose text is now in the CLI's input box
+// (errPasted) first in the queue, marked pasted: it is not sent, and nothing
+// is written behind it until the user sends or withdraws it; q is locked.
+func (q *runQueue) keepPasted(run string, it queueItem, mark *pastedMark) error {
+	if i := indexOf(q.doc.Items, it.ID); i >= 0 {
+		q.doc.Items = append(append([]queueItem{}, q.doc.Items[:i]...), q.doc.Items[i+1:]...)
+	}
+	it.Pasted = mark
+	q.doc.Items = append([]queueItem{it}, q.doc.Items...)
+	if err := q.save(run); err != nil {
+		q.markUnknown(it, err)
+		return errors.Join(errAgentInputUnknown, err)
+	}
+	log.Printf("queue %s: %s", run, errPasted.msg)
+	return nil
+}
+
+// pastedHead is the first message (parked ones aside) when its text waits in the CLI's input
+// box (nil otherwise); q is locked.
+func (q *runQueue) pastedHead() *queueItem {
+	if i := nextLive(q.doc.Items); i >= 0 && q.doc.Items[i].Pasted != nil {
+		return &q.doc.Items[i]
+	}
+	return nil
+}
+
+// pastedSent reports that the pasted head left the input box for the model:
+// the user pressed Enter in the terminal, and the transcript shows the text —
+// or, edited there first (BG200-02), any message the user typed after the
+// paste: whatever went out took the box's content with it. edited says it
+// was not the text as queued. The mark reads on from where it last looked;
+// q is locked.
+func (q *runQueue) pastedSent(run string) (sent, edited bool) {
+	it := q.pastedHead()
+	if it == nil || it.Pasted.Path == "" {
+		return false, false
+	}
+	m := it.Pasted
+	seen, next, err := providers.SawPrompt(m.Engine, m.Path, m.Offset, it.Text)
+	if err == nil && !seen {
+		seen, _, err = providers.SawAnyPrompt(m.Engine, m.Path, m.Offset)
+		edited = seen
+	}
+	if err != nil {
+		log.Printf("queue %s: pasted message transcript: %v", run, err)
+		return false, false
+	}
+	m.Offset = next
+	return seen, edited
+}
+
+// pastedOut records that the pasted head went out from the terminal, for
+// the queue view; q is locked.
+func (q *runQueue) pastedOut(run string, it queueItem, edited bool) error {
+	q.doc.PastedOut = &pastedOut{ID: it.ID, Text: it.Text, At: time.Now().UTC(), Edited: edited}
+	return q.completePTY(run, it, true, "")
+}
+
+// pastedMarkOf is where t's transcript ends now, for a message about to be
+// pasted.
+func pastedMarkOf(t target) *pastedMark {
+	mark := &pastedMark{At: time.Now().UTC(), Engine: t.engine}
+	if m, err := store.Manifest(t.run); err == nil {
+		mark.Path = providers.RunTranscript(m)
+		if st, err := os.Stat(mark.Path); err == nil {
+			mark.Offset = st.Size()
+		}
+	}
+	return mark
+}
+
+// target is where run's messages go right now.
+type target struct {
+	run  string
+	info ptyd.Info
+	view state.View
+	rev  string // the run's revision (changes with every native record)
+	// engine is the run's CLI engine; it picks the paste-to-Enter wait.
+	engine string
+	// hold is why nothing may be written at all ("" when writing is safe).
+	hold string
+	// session is the run's current native conversation and userAt its
+	// latest genuine user prompt (native user turns, harness envelopes
+	// such as slash commands excluded).
+	session string
+	userAt  time.Time
+	// prompt is the recogniser of the CLI's input box (providers.ComposerKind)
+	// for a CLI without hooks; "" for claude/codex, whose state is exact.
+	prompt string
+	// name is the CLI's display name, for the hints below.
+	name string
+	// wait is why a CLI without hooks may not be typed into right now: its
+	// empty input box is not on screen (an approval dialog may be, and an
+	// Enter there would answer it, BG14-01), or Loom cannot recognise it at
+	// all. Messages keep waiting; an explicit 「立即发送」 is refused by write,
+	// which looks again right before it types.
+	wait string
+}
+
+// noHooks reports a CLI whose state comes from terminal signals only.
+func noHooks(engine string) bool { return engine != "claude" && engine != "codex" }
+
+// errNotAtPrompt is a write refused right before the paste: a CLI without
+// hooks left its input box, or Claude Code / Codex shows a dialog. Nothing
+// was written.
+type errNotAtPrompt struct{ msg string }
+
+func (e errNotAtPrompt) Error() string { return e.msg }
+
+// errNoEnter is a paste whose Enter was not sent: the draft of a CLI without
+// hooks was no longer in its input box, or a dialog took the screen of
+// Claude Code / Codex.
+type errNoEnter struct{ msg string }
+
+func (e errNoEnter) Error() string { return e.msg }
+
+// A dialog on the screen of Claude Code / Codex (D69, BG196-01): before the
+// paste nothing is written (errNotAtPrompt), after it only the Enter is held
+// back (errNoEnter).
+const (
+	dialogWait    = "Agent 正在等你确认或回答（画面上有对话框）"
+	dialogNoEnter = "粘贴之后 Agent 弹出了对话框，回车没有发送；请在终端里查看"
+)
+
+// promptWait is why t's CLI (without hooks) may not be typed into now;
+// settle as noHookWait's.
+func (h *queueHub) promptWait(t target, settle bool) string {
+	return h.promptWaitFor(t, settle, false)
+}
+
+func (h *queueHub) promptWaitFor(t target, settle, allowDraft bool) string {
+	return h.s.noHookWaitFor(t.prompt, t.name, t.info.ID, settle, allowDraft)
+}
+
+// targetOf finds run's live terminal and its state; terms is the
+// agentTerminals listing.
+func (h *queueHub) targetOf(run string, terms map[string]ptyd.Info) (target, error) {
+	info, ok := terms[run]
+	if !ok {
+		return target{hold: "Agent 的终端已关闭"}, errNoAgent
+	}
+	t := target{run: run, info: info}
+	if !info.Alive {
+		t.hold = "Agent 的终端已退出"
+		return t, nil
+	}
+	if info.AwaitingViewer {
+		t.hold = "终端页面或 CLI 启动尚未确认，消息保留"
+		return t, nil
+	}
+	v, err := h.s.agents.team(run, info.ID)
+	if err != nil {
+		return t, err
+	}
+	t.view, t.rev, t.engine, t.session = v.View, v.Revision, v.Engine, v.Session
+	if n := len(v.UserTurns); n > 0 {
+		t.userAt = v.UserTurns[n-1].At
+	}
+	if noHooks(t.engine) {
+		e, err := h.s.agents.entry(run)
+		if err != nil {
+			return t, err
+		}
+		e.mu.Lock()
+		p := e.manifest.Profile
+		e.mu.Unlock()
+		t.prompt, t.name = providers.ComposerKind(p), p.Name
+		if t.name == "" {
+			t.name = p.Command
+		}
+		t.wait = h.promptWait(t, false)
+	}
+	// The CLI exited (loomd _agent recorded it) while the PTY still lives for
+	// a moment: nothing reads the input as a prompt any more. Not the
+	// done(interrupted) mark, which a turn the user aborted (Esc in Codex)
+	// also sets while the CLI keeps running and takes messages.
+	var rt model.Runtime
+	if err := store.Read(run, "runtime.json", &rt); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return t, err
+	}
+	if rt.Exited != nil {
+		t.hold = "Agent 已退出"
+	}
+	return t, nil
+}
+
+// autoHold is why queued messages wait for this target ("" to deliver).
+func autoHold(t target, doc queueDoc, now time.Time) string {
+	if t.hold != "" {
+		return t.hold
+	}
+	if !doc.HeldAt.IsZero() {
+		return heldAfterInterrupt
+	}
+	if i := nextLive(doc.Items); i >= 0 && (doc.Items[i].Native != nil || doc.Items[i].DeliveryUnknown != "") {
+		return unknownDeliveryHold(doc.Items[i])
+	}
+	if i := nextLive(doc.Items); i >= 0 && doc.Items[i].Pasted != nil {
+		return pastedHold
+	}
+	if f := doc.headFailure(); f != nil {
+		wait := "稍后"
+		if d := f.RetryAt.Sub(now); d > 0 {
+			wait = fmt.Sprintf("%d 秒后", int(d.Round(time.Second)/time.Second))
+		}
+		return fmt.Sprintf("交给 Codex 自带队列失败（%d 次）：%s；%s自动重试，可撤回，或「立即发送」改为粘贴进终端", f.Count, f.Error, wait)
+	}
+	switch t.view.State {
+	case state.Working:
+		return "Agent 正在工作，完成后按顺序送达"
+	case state.Waiting:
+		return "Agent 在等你回答，回答后它继续工作，完成后再送达"
+	case state.Error:
+		// A scheduled message (「额度重置后」 and the like) is the user's
+		// decision made for exactly this moment: it goes out like 「续跑」.
+		if i := nextLive(doc.Items); i < 0 || doc.Items[i].NotBefore.IsZero() {
+			return "Agent 出错停下了，点「立即发送」或「续跑」"
+		}
+	}
+	if t.wait != "" {
+		return t.wait
+	}
+	if justSubmitted(doc, t, now) {
+		return "上一条刚发出，等 Agent 处理完"
+	}
+	return ""
+}
+
+// justSubmitted reports that the last message with Enter has not been worked
+// on yet: no state change after it, and no native record either (a turn
+// shorter than the delivery loop's look goes done → done without a visible
+// working).
+func justSubmitted(doc queueDoc, t target, now time.Time) bool {
+	return !doc.SubmittedAt.IsZero() && !t.view.StateStartedAt.After(doc.SubmittedAt) && t.rev == doc.SubmittedRev && now.Sub(doc.SubmittedAt) < queueSettle
+}
+
+// userFirst is why an automatic 「继续」 gives way to the user's own messages
+// (AG-04): some are queued, one is being written right now (an 「打断并发送」
+// in flight), or the last one with Enter went in and the Agent has not picked
+// it up yet. "" lets the caller write. q is locked; the caller keeps it
+// locked across its own write, so the queue cannot slip a message in between.
+func userFirst(q *runQueue, t target, now time.Time) string {
+	switch {
+	case nextLive(q.doc.Items) >= 0:
+		return "有排队消息，先送排队"
+	case pendingCount(q.doc.Items) > 0:
+		return parkedContinue
+	case q.interrupting, justSubmitted(q.doc, t, now):
+		return "刚送出你的消息，等 Agent 处理"
+	}
+	return ""
+}
+
+// dialogsVisible reports that every dialog the run's CLI can put in front of
+// its input box reaches Loom as a waiting state, so "working" really means
+// the input box takes a paste (AG-11). Claude Code reports its permission
+// prompts through hooks; Codex only when it runs without approval dialogs
+// (its approvals never reach Loom, and a paste on one is lost: BG29-01);
+// other CLIs are not modelled and keep queueing.
+func dialogsVisible(run string) bool {
+	m, err := store.Manifest(run)
+	if err != nil {
+		return false
+	}
+	switch m.Profile.Engine {
+	case "claude":
+		return true
+	case "codex":
+		return providers.ApprovalsBypassed(m)
+	}
+	return false
+}
+
+// draftHold is why an automatic paste must wait although the Agent is idle
+// (CMP-Q): the CLI's own input box holds text the user typed and has not
+// sent, and a paste plus Enter would submit it together with the message.
+// Only positive evidence holds (providers.ComposerDraft knows Claude Code's
+// and Codex's prompt): another CLI, a screen loomd cannot read (an older
+// ptyd) or one without a recognised prompt keeps the old behaviour rather
+// than holding the queue forever. The loop looks again every QueueEvery, so
+// the message goes out once the draft is sent or cleared.
+func (h *queueHub) draftHold(t target) string {
+	if t.engine != "claude" && t.engine != "codex" {
+		return ""
+	}
+	screen, err := resumeScreen(h.s, t.info.ID)
+	if err != nil || !providers.ComposerDraft(t.engine, screen.Lines, screen.CursorX, screen.CursorY) {
+		return ""
+	}
+	return "终端输入框里有你还没发出的内容；发出或清空后再自动送达"
+}
+
+// nativeHold is why a submitted message may not be handed to the Agent's own
+// queue right now ("" when it may). Working is allowed — native Codex queueing
+// exists for exactly that case — but a question the user has to answer and an
+// errored turn are not: a message delivered there could answer the prompt.
+func nativeHold(t target) string {
+	if t.hold != "" {
+		return t.hold
+	}
+	switch t.view.State {
+	case state.Waiting:
+		return "Agent 在等你回答，回答后它继续工作，完成后再送达"
+	case state.Error:
+		return "Agent 出错停下了，点「立即发送」或「续跑」"
+	}
+	return ""
+}
+
+// submitted records that a complete instruction went out, so a following
+// paste-only message waits until the Agent has worked on this one.
+func (q *runQueue) submitted(t target) {
+	q.doc.SubmittedAt, q.doc.SubmittedRev = time.Now(), t.rev
+	q.doc.Notice = ""
+}
+
+// errDialog refuses a write while Claude shows a permission dialog
+// (BG86-01): an Enter there picks the highlighted option (often "Yes").
+var errDialog = errHeld{"终端里有权限框还没回答（画面上有对话框）：请先在终端里批准或拒绝，消息没有发送"}
+
+// errPasted is a write whose paste went in before a permission dialog came
+// up: the text waits in the CLI's input box, which keeps it after the dialog
+// (measured, report r9), and no Enter was pressed. The message stays first
+// in the queue, marked pasted (keepPasted, BG129-01); it is never pasted
+// again — a second paste would double it (BG103-04).
+var errPasted = errHeld{"已写进 Agent 的输入框，但终端里弹出了权限框，没有按回车：回答权限框后在排队消息里点「发送（回车）」，或在终端里按回车；在这之前后面的消息不送达"}
+
+// permissionShown reports that t's Claude terminal shows a permission dialog
+// now, whatever loomd's state says: the hook may still be on its way, or the
+// user's keys made the state look answered. Only positive evidence counts (a
+// screen loomd cannot read keeps the old behaviour, like draftHold).
+func (h *queueHub) permissionShown(t target) bool {
+	if t.engine != "claude" {
+		return false
+	}
+	screen, err := resumeScreen(h.s, t.info.ID)
+	return err == nil && providers.ClaudePermissionShown(screen.Lines)
+}
+
+// write pastes one message into t's terminal; q is locked. A CLI without
+// hooks is looked at again right before the paste (errNotAtPrompt: nothing
+// written) and before the Enter (errNoEnter: the draft stays in its input
+// box, or wherever the dialog put it, and no key answers a dialog). Nothing
+// is written onto a Claude permission dialog (errDialog: the caller keeps the
+// message; the dialog swallows a paste, report r7), and the Enter is held
+// back when one came up after the paste (errPasted: the text is in the
+// input box; the message is kept first, marked pasted).
+func (h *queueHub) write(q *runQueue, t target, it queueItem) (err error) {
+	return h.writePTY(q, t, it, it.attempt != nil || indexOf(q.doc.Items, it.ID) >= 0, false)
+}
+
+// persist also protects an immediate user message that has not joined the
+// queue yet. Fresh internal when:now calls retain their existing claim contract.
+func (h *queueHub) writePTY(q *runQueue, t target, it queueItem, persist, checkDraft bool) (err error) {
+	if it.Native != nil {
+		return errHeld{nativeReadOnly}
+	}
+	if why := q.nativeUnknownHold(); why != "" {
+		return errHeld{why}
+	}
+	if it.DeliveryUnknown != "" {
+		return errHeld{unknownDeliveryHold(it)}
+	}
+	if q.switchingModel {
+		return errHeld{modelSwitchHold}
+	}
+	defer func() {
+		// Keep the refusal in the existing notice contract for every writer.
+		// Ordinary write errors still propagate without becoming this refusal.
+		if errors.Is(err, ptyd.ErrAgentInputUnsupported) {
+			q.doc.Notice = err.Error()
+		}
+	}()
+	if why := h.debateHold(t, it); why != "" {
+		return errHeld{why}
+	}
+	termID := t.info.ID
+	if termID != "" {
+		defer h.s.lockSubmit(termID)() // one writer from paste to Enter
+	}
+	if it.Target != nil {
+		if err := h.checkIdentity(t, it); err != nil {
+			return err
+		}
+	}
+	if (it.Target != nil && it.Submit) || checkDraft {
+		// A message must not submit a draft left in the terminal. Check under
+		// the same submit lock as the paste, including the direct auto path.
+		// Paste-only items (submit=false, such as paste-image or dropped file
+		// paths) are meant to append into the user's active input box.
+		if hold := h.draftHold(t); hold != "" {
+			return errNotAtPrompt{hold}
+		}
+	}
+	if noHooks(t.engine) {
+		if wait := h.promptWaitFor(t, true, !it.Submit); wait != "" {
+			return errNotAtPrompt{wait}
+		}
+	}
+	hooked := !noHooks(t.engine)
+	if h.permissionShown(t) {
+		return errDialog
+	}
+	// A dialog on screen keeps the message back (D69, BG196-01): for Claude
+	// Code / Codex the state rules miss the ones without a native record
+	// (Codex approvals). A CLI without hooks is only typed into at its
+	// recognised empty box, checked above and before the Enter.
+	if hooked && h.s.dialogOnScreen(termID, t.engine) {
+		return errNotAtPrompt{dialogWait}
+	}
+	var mark *pastedMark
+	if it.Submit {
+		mark = pastedMarkOf(t)
+	}
+	pasted := false
+	if persist {
+		queued, claimErr := q.claimPTY(t.run, it)
+		if claimErr != nil {
+			return claimErr
+		}
+		defer func() {
+			var noEnter errNoEnter
+			if err == nil || err == errPasted || errors.As(err, &noEnter) {
+				return // a caller records the successful paste/Enter by this ID
+			}
+			if errors.Is(err, errWakeOrigin) {
+				if !pasted {
+					err = errors.Join(err, q.refusePTY(t.run, it, queued))
+				}
+				return
+			}
+			if pasted || errors.Is(err, errAgentInputUnknown) {
+				if !errors.Is(err, errAgentInputUnknown) {
+					err = errors.Join(errAgentInputUnknown, err)
+				}
+				q.markUnknown(it, err)
+				return
+			}
+			err = errors.Join(err, q.refusePTY(t.run, it, queued))
+		}()
+	}
+	if it.Target != nil {
+		if err := h.checkIdentity(t, it); err != nil {
+			return err
+		}
+	}
+	if err = h.s.writeAgentInput(t.info, bracketedPaste(it.Text), true); err != nil {
+		return err
+	}
+	// A later identity or Enter refusal must not replay this successful paste.
+	pasted = true
+	if it.Submit {
+		time.Sleep(h.s.timing.enterDelay(t.engine))
+		if noHooks(t.engine) {
+			if wait := h.s.noHookEnterWait(t.prompt, t.name, termID, it.Text); wait != "" {
+				return errNoEnter{wait + "；在终端里处理后自己按回车"}
+			}
+		}
+		if h.permissionShown(t) {
+			if err := q.keepPasted(t.run, it, mark); err != nil {
+				return err
+			}
+			return errPasted
+		}
+		if hooked && h.s.dialogOnScreen(termID, t.engine) {
+			return errNoEnter{dialogNoEnter}
+		}
+		if it.Target != nil {
+			if err := h.checkIdentity(t, it); err != nil {
+				return err
+			}
+		}
+		if err := h.s.writeAgentInput(t.info, []byte("\r"), true); err != nil {
+			return err
+		}
+		q.doc.SubmittedAt, q.doc.SubmittedRev = time.Now(), t.rev
+	}
+	q.doc.Notice = ""
+	return nil
+}
+
+// notePlaceholder records the placeholder a folded paste got, at the first
+// look that sees the box holding only it.
+func (h *queueHub) notePlaceholder(t target, it *queueItem) {
+	if it.Pasted.Placeholder != "" || t.engine != "claude" || !strings.Contains(it.Text, "\n") || t.info.ID == "" {
+		return
+	}
+	if h.permissionShown(t) || h.s.dialogOnScreen(t.info.ID, t.engine) {
+		return
+	}
+	if screen, err := resumeScreen(h.s, t.info.ID); err == nil {
+		it.Pasted.Placeholder = providers.PastePlaceholder(t.engine, screen.Lines, it.Text)
+	}
+}
+
+// enterPasted is 「发送（回车）」 of the pasted head it: only the Enter its
+// paste is missing, once the dialog is gone and the input box holds exactly
+// this message (never a second paste, never the user's own draft: BG200-01);
+// q is locked. sent says the user sent it in the terminal meanwhile.
+func (h *queueHub) enterPasted(q *runQueue, t target, it queueItem) (sent bool, err error) {
+	if t.info.ID != "" {
+		defer h.s.lockSubmit(t.info.ID)()
+	}
+	if it.Target != nil {
+		if err := h.checkIdentity(t, it); err != nil {
+			return false, err
+		}
+	}
+	if why := h.debateHold(t, it); why != "" {
+		return false, errHeld{why}
+	}
+	if out, edited := q.pastedSent(t.run); out {
+		return true, q.pastedOut(t.run, it, edited)
+	}
+	if h.permissionShown(t) || h.s.dialogOnScreen(t.info.ID, t.engine) {
+		return false, errDialog
+	}
+	screen, err := resumeScreen(h.s, t.info.ID)
+	state := providers.PasteUnknown
+	if err == nil {
+		state = providers.PastedInBox(t.engine, screen.Lines, it.Text, it.Pasted.Placeholder)
+	}
+	switch state {
+	case providers.PasteExact:
+	case providers.PasteEdited:
+		return false, errHeld{"输入框里的内容和这条不一样（在终端里改过），没有按回车：在终端里自己按回车，或清掉后撤回这条"}
+	case providers.PasteGone:
+		return false, errHeld{"输入框里已经没有这段文字（可能已在终端里清掉或改写），没有按回车：请撤回这条，需要的话重新发送"}
+	case providers.PasteUnverified:
+		return false, errHeld{"输入框里是折叠的长粘贴，确认不了是不是这条，没有按回车：请在终端里自己按回车"}
+	default:
+		return false, errHeld{"终端里看不到 Agent 的输入框，没有按回车：回到输入框后再试"}
+	}
+	queued, err := q.claimPTY(t.run, it)
+	if err != nil {
+		return false, err
+	}
+	if it.Target != nil {
+		if err := h.checkIdentity(t, it); err != nil {
+			return false, errors.Join(err, q.refusePTY(t.run, it, queued))
+		}
+	}
+	if err := h.s.writeAgentInput(t.info, []byte("\r"), true); err != nil {
+		if !errors.Is(err, errAgentInputUnknown) {
+			err = errors.Join(err, q.refusePTY(t.run, it, queued))
+		}
+		return false, err
+	}
+	q.submitted(t)
+	return false, nil
+}
+
+const (
+	pasteStart = "\x1b[200~"
+	pasteEnd   = "\x1b[201~"
+)
+
+// bracketedPaste is the one way text goes between the paste markers. Both
+// markers are removed from the text first (until none is left: removing one
+// can join the pieces around it into another), so the text cannot end the
+// paste early and have the rest typed as keys. Callers that also clean control
+// characters keep doing so; this is the last line.
+func bracketedPaste(text string) []byte {
+	for {
+		clean := strings.ReplaceAll(strings.ReplaceAll(text, pasteStart, ""), pasteEnd, "")
+		if clean == text {
+			return []byte(pasteStart + text + pasteEnd)
+		}
+		text = clean
+	}
+}
+
+func (h *queueHub) debateHold(t target, it queueItem) string {
+	if it.Source != debateSource || h.s.debates == nil {
+		return ""
+	}
+	return h.s.debates.queueHold(t, it.ID)
+}
+
+// Automatic feedback waits for page drafts, even before native delivery.
+// Skip held feedback during selection so the user's own messages can go first.
+// Debate messages keep their own hold, including their participant checks.
+func (h *queueHub) automaticPageHold(t target, it queueItem) string {
+	if it.Source == debateSource {
+		return ""
+	}
+	switch it.Source {
+	case "automation", "approval", "wake", conditionSource, terminalContinueSource:
+		return h.s.pageDraftHold(t.info.ID)
+	}
+	if it.Target == nil || !it.Submit {
+		return ""
+	}
+	switch it.Source {
+	case "paste-image", "drop", "ios", "chat", "composer", "reference", "note", "quick-command":
+		return ""
+	}
+	return h.s.pageDraftHold(t.info.ID)
+}
+
+// parkedHold explains messages parked by BG68-01 when nothing else waits.
+// parkedContinue is why an automatic 「继续」 gives way to parked messages:
+// the user decides what goes into the cleared conversation.
+const parkedContinue = "打断前排队的消息在等你决定（会话已清空），没有自动续跑"
+
+const parkedHold = "会话已清空（/clear）：打断前排队的消息不会自动送进新会话，点「立即发送」确认送出，或撤回"
+
+// errUserFirst is a UserFirst delivery that gave way to the user's messages.
+type errUserFirst struct{ msg string }
+
+func (e errUserFirst) Error() string { return e.msg }
+
+// errHeld is a refused write: the terminal is not running the Agent, or a
+// dialog on its screen waits for the user.
+type errHeld struct{ msg string }
+
+func (e errHeld) Error() string { return e.msg }
+
+// waitingRefusal is the 409 of an explicit immediate write while the Agent
+// waits on a question or permission prompt (AG-03).
+const waitingRefusal = "Agent 正在等你回答，请先回答或改为排队"
+
+// nowHold is why an explicit immediate write is refused ("" to write): the
+// terminal no longer runs the Agent, or the Agent waits on the user.
+func nowHold(t target) string {
+	if t.hold != "" {
+		return t.hold + "，没有写入"
+	}
+	if t.view.State == state.Waiting {
+		return waitingRefusal
+	}
+	return ""
+}
+
+// heldNow reports the interrupt hold; q is locked. Deliver reads it for
+// loomd's own 「续跑」 (UserFirst) under the lock its write holds
+// (BG411-01).
+func (q *runQueue) heldNow() bool { return !q.doc.HeldAt.IsZero() }
+
+// errInterruptHeld is a UserFirst delivery refused because 「打断」 stopped
+// the run.
+type errInterruptHeld struct{}
+
+func (errInterruptHeld) Error() string { return heldContinue }
+
+// heldAfterInterrupt is the queue's hold after 「打断」 (queueDoc.HeldAt).
+const heldAfterInterrupt = "已打断：排队的消息（含自动回传）暂停送达，你发新消息、在终端里回车或点「立即发送」后继续"

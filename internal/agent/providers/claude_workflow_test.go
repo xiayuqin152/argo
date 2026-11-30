@@ -175,3 +175,392 @@ func TestWorkflowMeta(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeWorkflowStructuredResultQueueOpAndTaskStop(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if !untimedTools["Workflow"] {
+		t.Fatal("Workflow must be in untimedTools")
+	}
+
+	dir := t.TempDir()
+	scriptPath := filepath.Join(dir, "flow.mjs")
+	if err := os.WriteFile(scriptPath, []byte(testWorkflowScript), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "s.jsonl")
+	session := filepath.Join(dir, "s")
+	run1 := "wf_struct_1"
+	run2 := "wf_struct_2"
+	at := func(sec int) string { return time.Date(2026, 11, 6, 4, 0, sec, 0, time.UTC).Format(time.RFC3339) }
+	m := model.Manifest{Version: 1, ID: "wf-struct-run", Created: time.Date(2026, 11, 6, 3, 0, 0, 0, time.UTC), RootSessionID: "s", Transcript: path, Profile: model.Profile{Engine: "claude", Command: "claude"}}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+
+	// Launch workflow 1 via structured toolUseResult (no Run ID in text),
+	// launch async subagent "sub-1", launch background Monitor "mon-1",
+	// and launch workflow 2 to be killed via TaskStop.
+	appendFile(t, path,
+		jsonLine(t, claudePrompt(at(0), "run everything"))+
+			jsonLine(t, claudeAssistant(at(1), "tool_use",
+				object{"type": "tool_use", "id": "wf1", "name": "Workflow", "input": object{}},
+				object{"type": "tool_use", "id": "ag1", "name": "Agent", "input": object{"description": "async worker", "prompt": "work"}},
+				object{"type": "tool_use", "id": "mon1", "name": "Monitor", "input": object{"description": "watch logs"}},
+				object{"type": "tool_use", "id": "wf2", "name": "Workflow", "input": object{"script": testWorkflowScript}},
+			))+
+			jsonLine(t, claudeRec("user", at(2), object{"role": "user", "content": []any{
+				object{"type": "tool_result", "tool_use_id": "wf1", "content": "launched"},
+			}}, object{"toolUseResult": object{"taskId": "twf1", "runId": run1, "workflowName": "from-result", "summary": "struct summary", "scriptPath": scriptPath}}))+
+			jsonLine(t, claudeRec("user", at(3), object{"role": "user", "content": []any{
+				object{"type": "tool_result", "tool_use_id": "ag1", "content": "launched"},
+			}}, object{"toolUseResult": object{"agentId": "sub-1", "status": "async_launched"}}))+
+			jsonLine(t, claudeRec("user", at(4), object{"role": "user", "content": []any{
+				object{"type": "tool_result", "tool_use_id": "mon1", "content": "monitoring"},
+			}}, object{"toolUseResult": object{"backgroundTaskId": "mon-task-1"}}))+
+			jsonLine(t, claudeRec("user", at(5), object{"role": "user", "content": []any{
+				object{"type": "tool_result", "tool_use_id": "wf2", "content": "launched"},
+			}}, object{"toolUseResult": object{"taskId": "twf2", "runId": run2, "workflowName": "kill-me"}}))+
+			jsonLine(t, claudeAssistant(at(6), "end_turn", object{"type": "text", "text": "all launched"})))
+
+	// Subagent meta.json populates Name, Kind, ParentID, Model when present.
+	subDir := filepath.Join(session, "subagents")
+	appendFile(t, filepath.Join(subDir, "agent-sub-2.jsonl"),
+		jsonLine(t, object{"type": "user", "isSidechain": true, "agentId": "sub-2", "timestamp": at(6), "uuid": "s2u", "message": object{"role": "user", "content": "child task"}}))
+	appendFile(t, filepath.Join(subDir, "agent-sub-2.meta.json"),
+		`{"description":"Meta Child","agentType":"researcher","parentAgentId":"sub-1","spawnDepth":2,"model":"claude-sonnet-4-6"}`)
+
+	// Workflow 1 agent hit an intermediate end_turn while journal state is still "started".
+	wf1Dir := filepath.Join(session, "subagents", "workflows", run1)
+	appendFile(t, filepath.Join(wf1Dir, "journal.jsonl"),
+		`{"type":"launched"}`+"\n"+
+			`{"type":"started","key":"v2:k1","agentId":"wa1","label":"phase-1-worker","phase":"Facts"}`+"\n")
+	appendFile(t, filepath.Join(wf1Dir, "agent-wa1.jsonl"),
+		jsonLine(t, object{"type": "user", "isSidechain": true, "agentId": "wa1", "timestamp": at(5), "uuid": "wa1u", "message": object{"role": "user", "content": "go"}})+
+			jsonLine(t, object{"type": "assistant", "isSidechain": true, "agentId": "wa1", "timestamp": at(6), "uuid": "wa1a", "message": object{"id": "wa1m", "role": "assistant", "stop_reason": "end_turn", "content": []any{object{"type": "text", "text": "intermediate"}}}}))
+
+	s := Load(m)
+	if len(s.Workflows) != 2 {
+		t.Fatalf("workflows = %+v", s.Workflows)
+	}
+	if s.Workflows[0].ID != run1 || s.Workflows[0].Name != "empty-trace-analyzability" || s.Workflows[0].Status != model.WorkflowRunning || s.Workflows[0].Updated.IsZero() {
+		t.Fatalf("workflow 1 = %+v", s.Workflows[0])
+	}
+	if s.Workflows[1].ID != run2 || s.Workflows[1].Status != model.WorkflowRunning {
+		t.Fatalf("workflow 2 = %+v", s.Workflows[1])
+	}
+	if wa1 := agentOf(s, "wa1"); wa1 == nil || wa1.Status != model.Active {
+		t.Fatalf("started workflow agent with intermediate end_turn must stay Active: %+v", wa1)
+	}
+	if sub2 := agentOf(s, "sub-2"); sub2 == nil || sub2.Name != "Meta Child" || sub2.Kind != "researcher" || sub2.ParentID != "sub-1" || sub2.Usage.Model != "claude-sonnet-4-6" {
+		t.Fatalf("sub-2 meta = %+v", sub2)
+	}
+	if _, ok := s.Agents[0].Background["mon-task-1"]; !ok {
+		t.Fatalf("Monitor backgroundTaskId not captured: %+v", s.Agents[0].Background)
+	}
+
+	// queue-operation(enqueue) settles tracked workflow, async subagent, and
+	// parent background task, while ignoring unmatched subagent b* bash task.
+	appendFile(t, path,
+		jsonLine(t, object{"type": "queue-operation", "operation": "enqueue", "timestamp": at(10), "content": "<task-notification><task-id>b999</task-id><status>completed</status></task-notification>"})+
+			jsonLine(t, object{"type": "queue-operation", "operation": "enqueue", "timestamp": at(11), "content": "<task-notification><task-id>twf1</task-id><status>completed</status></task-notification>"})+
+			jsonLine(t, object{"type": "queue-operation", "operation": "enqueue", "timestamp": at(12), "content": "<task-notification><task-id>sub-1</task-id><status>completed</status></task-notification>"})+
+			jsonLine(t, object{"type": "queue-operation", "operation": "enqueue", "timestamp": at(13), "content": "<task-notification><task-id>mon-task-1</task-id><status>completed</status></task-notification>"})+
+			jsonLine(t, object{"type": "queue-operation", "operation": "dequeue", "timestamp": at(14), "content": "<task-notification><task-id>twf2</task-id><status>completed</status></task-notification>"}))
+
+	s = Load(m)
+	if agentOf(s, "b999") != nil {
+		t.Fatalf("unmatched subagent bash notification created an agent: %+v", s.Agents)
+	}
+	if s.Workflows[0].Status != model.WorkflowCompleted {
+		t.Fatalf("workflow 1 after enqueue = %+v, want completed", s.Workflows[0])
+	}
+	if wa1 := agentOf(s, "wa1"); wa1 == nil || wa1.Status != model.Complete {
+		t.Fatalf("unfinished member of completed workflow must settle to complete: %+v", wa1)
+	}
+	if s.Workflows[1].Status != model.WorkflowRunning {
+		t.Fatalf("dequeue must not settle workflow 2: %+v", s.Workflows[1])
+	}
+	if sub1 := agentOf(s, "sub-1"); sub1 == nil || sub1.Status != model.Complete {
+		t.Fatalf("sub-1 after enqueue = %+v, want complete", sub1)
+	}
+	if len(s.Agents[0].Background) != 0 {
+		t.Fatalf("mon-task-1 not settled by enqueue: %+v", s.Agents[0].Background)
+	}
+
+	// TaskStop kills workflow 2 (by task_id in toolUseResult) and stops async subagent sub-3.
+	appendFile(t, path,
+		jsonLine(t, claudeAssistant(at(20), "tool_use",
+			object{"type": "tool_use", "id": "ag3", "name": "Agent", "input": object{"description": "stop me"}},
+			object{"type": "tool_use", "id": "stop-wf2", "name": "TaskStop", "input": object{}},
+		))+
+			jsonLine(t, claudeRec("user", at(21), object{"role": "user", "content": []any{
+				object{"type": "tool_result", "tool_use_id": "ag3", "content": "launched"},
+			}}, object{"toolUseResult": object{"agentId": "sub-3", "status": "async_launched"}}))+
+			jsonLine(t, claudeRec("user", at(22), object{"role": "user", "content": []any{
+				object{"type": "tool_result", "tool_use_id": "stop-wf2", "content": "stopped"},
+			}}, object{"toolUseResult": object{"task_id": "twf2"}}))+
+			jsonLine(t, claudeAssistant(at(23), "tool_use",
+				object{"type": "tool_use", "id": "stop-sub3", "name": "TaskStop", "input": object{"task_id": "sub-3"}},
+			))+
+			jsonLine(t, claudeRec("user", at(24), object{"role": "user", "content": []any{
+				object{"type": "tool_result", "tool_use_id": "stop-sub3", "content": "stopped"},
+			}}, object{"toolUseResult": object{"task_id": "sub-3"}})))
+
+	s = Load(m)
+	if s.Workflows[1].Status != model.WorkflowKilled {
+		t.Fatalf("workflow 2 after TaskStop = %+v, want killed", s.Workflows[1])
+	}
+	if sub3 := agentOf(s, "sub-3"); sub3 == nil || sub3.Status != model.Stopped {
+		t.Fatalf("sub-3 after TaskStop = %+v, want stopped", sub3)
+	}
+}
+
+func TestSettleBeforeLaunchSettlesWorkflows(t *testing.T) {
+	t.Parallel()
+	t0 := time.Date(2026, 11, 6, 5, 0, 0, 0, time.UTC)
+	launched := t0.Add(10 * time.Minute)
+	snap := model.Snapshot{
+		Agents: []model.Agent{{ID: "lead", Status: model.Done, StatusAt: t0}},
+		Workflows: []model.Workflow{
+			{ID: "wf_old", Status: model.WorkflowRunning, Started: t0, Updated: t0.Add(5 * time.Minute)},
+			{ID: "wf_live", Status: model.WorkflowRunning, Started: launched.Add(time.Second), Updated: launched.Add(2 * time.Second)},
+			{ID: "wf_done", Status: model.WorkflowCompleted, Started: t0, Updated: t0.Add(time.Minute)},
+		},
+	}
+	settleBeforeLaunch(&snap, launched)
+	if snap.Workflows[0].Status != model.WorkflowStopped {
+		t.Fatalf("pre-launch running workflow = %s, want stopped", snap.Workflows[0].Status)
+	}
+	if snap.Workflows[1].Status != model.WorkflowRunning {
+		t.Fatalf("post-launch running workflow = %s, want running", snap.Workflows[1].Status)
+	}
+	if snap.Workflows[2].Status != model.WorkflowCompleted {
+		t.Fatalf("completed workflow = %s, want completed", snap.Workflows[2].Status)
+	}
+}
+
+func TestReconcileBackgroundKeepsMonitorAndLocalBash(t *testing.T) {
+	t.Parallel()
+	f := newClaudeFile("")
+	now := time.Date(2026, 11, 6, 5, 0, 0, 0, time.UTC)
+	a := model.Agent{}
+	tasks := []HookBackgroundTask{
+		{ID: "b1", Type: "local_bash", Status: "running", Description: "go test"},
+		{ID: "m1", Type: "monitor", Status: "running", Description: "tail logs"},
+		{ID: "s1", Type: "subagent", Status: "running", Description: "worker"},
+		{ID: "w1", Type: "local_workflow", Status: "running", Description: "wf"},
+	}
+	f.reconcileBackground(&a, []HookEvent{{Event: "Stop", Received: now, Background: &tasks}})
+	if len(a.Background) != 2 || a.Background["b1"].Description != "go test" || a.Background["m1"].Description != "tail logs" {
+		t.Fatalf("reconcileBackground = %+v, want local_bash + monitor only", a.Background)
+	}
+}
+
+func TestPreLaunchCrashedWorkflowWithoutCallAtUsesDiskModTime(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s.jsonl")
+	session := filepath.Join(dir, "s")
+	runID := "wf_disk_orphan"
+	wfDir := filepath.Join(session, "subagents", "workflows", runID)
+	diskTime := time.Date(2026, 11, 6, 2, 0, 0, 0, time.UTC)
+	launched := time.Date(2026, 11, 6, 3, 0, 0, 0, time.UTC)
+
+	m := model.Manifest{Version: 1, ID: "wf-disk-orphan", Created: launched, RootSessionID: "s", Transcript: path, Profile: model.Profile{Engine: "claude", Command: "claude"}}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(m.ID, "runtime.json", model.Runtime{Started: launched}); err != nil {
+		t.Fatal(err)
+	}
+	// Main transcript has no Workflow tool call for wf_disk_orphan (e.g. compacted/missing).
+	appendFile(t, path, jsonLine(t, claudePrompt(launched.Add(time.Second).Format(time.RFC3339), "hi"))+
+		jsonLine(t, claudeAssistant(launched.Add(2*time.Second).Format(time.RFC3339), "end_turn", object{"type": "text", "text": "hello"})))
+	journalPath := filepath.Join(wfDir, "journal.jsonl")
+	agentPath := filepath.Join(wfDir, "agent-wa1.jsonl")
+	appendFile(t, journalPath, `{"type":"launched"}`+"\n"+`{"type":"started","key":"v2:k1","agentId":"wa1","label":"orphan-worker","phase":"Facts"}`+"\n")
+	appendFile(t, agentPath, jsonLine(t, object{"type": "assistant", "isSidechain": true, "agentId": "wa1", "timestamp": diskTime.Format(time.RFC3339), "uuid": "wa1a",
+		"message": object{"id": "wa1m", "role": "assistant", "stop_reason": "tool_use", "content": []any{object{"type": "tool_use", "id": "b1", "name": "Bash", "input": object{"command": "sleep 60"}}}}}))
+	for _, p := range []string{journalPath, agentPath, wfDir} {
+		if err := os.Chtimes(p, diskTime, diskTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s := Load(m)
+	if len(s.Workflows) != 1 {
+		t.Fatalf("workflows = %+v", s.Workflows)
+	}
+	w := s.Workflows[0]
+	if !w.Started.Equal(diskTime) {
+		t.Fatalf("orphan workflow Started = %v, want disk mtime %v", w.Started, diskTime)
+	}
+	if w.Status != model.WorkflowStopped {
+		t.Fatalf("pre-launch orphan workflow status = %s, want stopped", w.Status)
+	}
+	if wa1 := agentOf(s, "wa1"); wa1 == nil || wa1.Status != model.Stopped {
+		t.Fatalf("pre-launch orphan workflow member = %+v, want stopped", wa1)
+	}
+}
+
+func TestManagedWorkflowReconcilesAgainstStopHookBackgroundTasks(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s.jsonl")
+	session := filepath.Join(dir, "s")
+	runID := "wf_stop_reconcile"
+	wfDir := filepath.Join(session, "subagents", "workflows", runID)
+	t0 := time.Date(2026, 11, 6, 4, 0, 0, 0, time.UTC)
+	at := func(sec int) string { return t0.Add(time.Duration(sec) * time.Second).Format(time.RFC3339) }
+
+	m := model.Manifest{Version: 1, ID: "wf-stop-run", Created: t0.Add(-time.Minute), RootSessionID: "s", Transcript: path, Profile: model.Profile{Engine: "claude", Command: "claude"}}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	appendFile(t, path,
+		jsonLine(t, claudePrompt(at(0), "run wf"))+
+			jsonLine(t, claudeAssistant(at(1), "tool_use", object{"type": "tool_use", "id": "wf1", "name": "Workflow", "input": object{"script": testWorkflowScript}}))+
+			jsonLine(t, claudeRec("user", at(2), object{"role": "user", "content": []any{
+				object{"type": "tool_result", "tool_use_id": "wf1", "content": "launched"},
+			}}, object{"toolUseResult": object{"taskId": "twf1", "runId": runID}}))+
+			jsonLine(t, claudeAssistant(at(3), "end_turn", object{"type": "text", "text": "running"})))
+	appendFile(t, filepath.Join(wfDir, "journal.jsonl"),
+		`{"type":"launched"}`+"\n"+`{"type":"started","key":"v2:k1","agentId":"wa1","label":"worker","phase":"Facts"}`+"\n")
+	appendFile(t, filepath.Join(wfDir, "agent-wa1.jsonl"),
+		jsonLine(t, object{"type": "assistant", "isSidechain": true, "agentId": "wa1", "timestamp": at(4), "uuid": "wa1a",
+			"message": object{"id": "wa1m", "role": "assistant", "stop_reason": "tool_use", "content": []any{object{"type": "tool_use", "id": "b1", "name": "Bash", "input": object{"command": "go test"}}}}}))
+
+	runDir, err := store.Dir(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventsPath := filepath.Join(runDir, "events.jsonl")
+
+	// 1. Pre-start Stop hook with empty background_tasks must NOT settle the workflow.
+	empty := []HookBackgroundTask{}
+	writeEvents := func(evts ...HookEvent) {
+		var b strings.Builder
+		for _, e := range evts {
+			b.WriteString(jsonLine(t, e))
+		}
+		if err := os.WriteFile(eventsPath, []byte(b.String()), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeEvents(HookEvent{Received: t0, Event: "Stop", Background: &empty})
+	s := Load(m)
+	if s.Workflows[0].Status != model.WorkflowRunning || agentOf(s, "wa1").Status != model.Active {
+		t.Fatalf("pre-start Stop hook settled workflow: %+v / %+v", s.Workflows[0], agentOf(s, "wa1"))
+	}
+
+	// 2. Post-start Stop hook without background_tasks (nil, older CLI) must NOT settle.
+	writeEvents(HookEvent{Received: t0.Add(10 * time.Second), Event: "Stop"})
+	s = Load(m)
+	if s.Workflows[0].Status != model.WorkflowRunning || agentOf(s, "wa1").Status != model.Active {
+		t.Fatalf("Stop hook without background_tasks settled workflow: %+v / %+v", s.Workflows[0], agentOf(s, "wa1"))
+	}
+
+	// 3. Post-start Stop hook listing twf1 as running keeps it Working.
+	running := []HookBackgroundTask{{ID: "twf1", Type: "local_workflow", Status: "running"}}
+	writeEvents(HookEvent{Received: t0.Add(15 * time.Second), Event: "Stop", Background: &running})
+	s = Load(m)
+	if s.Workflows[0].Status != model.WorkflowRunning || agentOf(s, "wa1").Status != model.Active {
+		t.Fatalf("Stop hook with running twf1 settled workflow: %+v / %+v", s.Workflows[0], agentOf(s, "wa1"))
+	}
+
+	// 4. Post-start Stop hook with complete snapshot omitting twf1 settles crashed workflow & member.
+	writeEvents(
+		HookEvent{Received: t0.Add(15 * time.Second), Event: "Stop", Background: &running},
+		HookEvent{Received: t0.Add(30 * time.Second), Event: "Stop", Background: &empty},
+	)
+	s = Load(m)
+	if s.Workflows[0].Status != model.WorkflowStopped {
+		t.Fatalf("Stop hook omitting twf1 = %+v, want stopped", s.Workflows[0])
+	}
+	if wa1 := agentOf(s, "wa1"); wa1 == nil || wa1.Status != model.Stopped {
+		t.Fatalf("member after Stop hook omission = %+v, want stopped", wa1)
+	}
+
+	// 5. Post-start Stop hook marking twf1 completed settles workflow & unfinished member as completed.
+	completed := []HookBackgroundTask{{ID: "twf1", Type: "local_workflow", Status: "completed"}}
+	writeEvents(HookEvent{Received: t0.Add(35 * time.Second), Event: "Stop", Background: &completed})
+	s = Load(m)
+	if s.Workflows[0].Status != model.WorkflowCompleted {
+		t.Fatalf("Stop hook completed twf1 = %+v, want completed", s.Workflows[0])
+	}
+	if wa1 := agentOf(s, "wa1"); wa1 == nil || wa1.Status != model.Complete {
+		t.Fatalf("member after Stop hook completed = %+v, want complete", wa1)
+	}
+}
+
+func TestClaudeSubMetaMissingCacheAndSettledWorkflowCache(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s.jsonl")
+	session := filepath.Join(dir, "s")
+	subDir := filepath.Join(session, "subagents")
+	subPath := filepath.Join(subDir, "agent-sub1.jsonl")
+	t0 := time.Date(2026, 11, 6, 5, 0, 0, 0, time.UTC)
+	appendFile(t, subPath, jsonLine(t, object{"type": "user", "isSidechain": true, "agentId": "sub1", "timestamp": t0.Format(time.RFC3339), "uuid": "u1", "message": object{"role": "user", "content": "hi"}}))
+
+	c := newClaudeSession(path, model.Agent{ID: "s", Kind: "claude"}, time.Time{})
+	snap := model.Snapshot{Agents: []model.Agent{{ID: "s"}}}
+	c.readSub(&snap, "sub1", subPath, t0)
+	sub := c.subs["sub1"]
+	if sub == nil || !sub.metaMissing || sub.metaRead || !sub.metaDirMod.Equal(t0) {
+		t.Fatalf("after first missing meta read: %+v", sub)
+	}
+	// Write meta.json, then poll with unchanged dirMod: cached ENOENT skips re-open.
+	appendFile(t, filepath.Join(subDir, "agent-sub1.meta.json"), `{"description":"Late Meta","agentType":"explorer"}`)
+	snap2 := model.Snapshot{Agents: []model.Agent{{ID: "s"}}}
+	c.readSub(&snap2, "sub1", subPath, t0)
+	if sub.metaRead {
+		t.Fatal("missing meta.json was re-read despite unchanged dirMod")
+	}
+	// Poll with newer dirMod: re-checks and loads meta.json.
+	snap3 := model.Snapshot{Agents: []model.Agent{{ID: "s"}}}
+	c.readSub(&snap3, "sub1", subPath, t0.Add(time.Second))
+	if !sub.metaRead || sub.metaMissing {
+		t.Fatalf("meta.json not loaded after dirMod advanced: %+v", sub)
+	}
+	if a := agentOf(snap3, "sub1"); a == nil || a.Name != "Late Meta" || a.Kind != "explorer" {
+		t.Fatalf("sub1 after meta load = %+v", a)
+	}
+
+	// Settled workflow with terminal summary uses cached directory/agent state on subsequent polls.
+	runID := "wf_settled_cache"
+	wfDir := filepath.Join(session, "subagents", "workflows", runID)
+	appendFile(t, filepath.Join(wfDir, "journal.jsonl"),
+		`{"type":"launched"}`+"\n"+`{"type":"started","key":"v2:k1","agentId":"w1","label":"cached-worker","phase":"Facts"}`+"\n"+`{"type":"result","key":"v2:k1","agentId":"w1","result":{"ok":true}}`+"\n")
+	appendFile(t, filepath.Join(wfDir, "agent-w1.jsonl"),
+		jsonLine(t, object{"type": "user", "isSidechain": true, "agentId": "w1", "timestamp": t0.Format(time.RFC3339), "uuid": "w1u", "message": object{"role": "user", "content": "run"}}))
+	appendFile(t, filepath.Join(session, "workflows", runID+".json"),
+		jsonLine(t, object{"runId": runID, "workflowName": "cached-wf", "status": "completed"}))
+
+	s1 := model.Snapshot{Agents: []model.Agent{{ID: "s"}}}
+	c.readWorkflows(&s1, session)
+	c.settleWorkflows(&s1, nil)
+	r := c.runs[runID]
+	if r == nil || !r.settled || r.dirMod.IsZero() {
+		t.Fatalf("workflow run not marked settled: %+v", r)
+	}
+	// Second poll with nothing changed still merges the cached workflow and agent.
+	s2 := model.Snapshot{Agents: []model.Agent{{ID: "s"}}}
+	c.readWorkflows(&s2, session)
+	c.settleWorkflows(&s2, nil)
+	if len(s2.Workflows) != 1 || s2.Workflows[0].Status != model.WorkflowCompleted {
+		t.Fatalf("settled workflow on second poll = %+v", s2.Workflows)
+	}
+	if a := agentOf(s2, "w1"); a == nil || a.Name != "cached-worker" || a.Status != model.Complete {
+		t.Fatalf("settled workflow agent on second poll = %+v", a)
+	}
+}

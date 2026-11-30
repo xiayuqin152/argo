@@ -742,6 +742,7 @@ type Workflow struct {
 	Done    int
 	Failed  int
 	Started time.Time
+	Updated time.Time // latest observed activity (journal/agent mtimes or state transitions)
 }
 
 // Workflow statuses: the run summary's own words, and stopped for a run

@@ -45,6 +45,7 @@ func TestComposerIdle(t *testing.T) {
 
 func TestComposerRunning(t *testing.T) {
 	t.Parallel()
+	rule := "────────────────────────────────────────────────────────────────────────────────"
 	for _, tc := range []struct {
 		name, engine string
 		lines        []string
@@ -54,16 +55,68 @@ func TestComposerRunning(t *testing.T) {
 		{"codex working", "codex", []string{"• Working (13s • esc to interrupt)", "› "}, 1, true},
 		{"claude working", "claude", []string{"✻ Thinking… (esc to interrupt)", "❯ "}, 1, true},
 		{"control-c hint", "codex", []string{"• Working (ctrl+c to interrupt)", "› "}, 1, true},
+		{"claude workflow waiting banner above prompt", "claude", []string{"* Waiting for 1 dynamic workflow to finish", rule, "❯ ", rule, "  ? for shortcuts"}, 2, true},
+		{"claude background waiting banner above prompt", "claude", []string{"Waiting for 2 background tasks to finish", rule, "❯ ", rule}, 2, true},
+		{"claude running in the background banner", "claude", []string{"1 agent running in the background", rule, "❯ ", rule}, 2, true},
+		{"claude bottom workflow progress row", "claude", []string{rule, "❯ ", rule, "○ my-workflow 1/3 · 17m17s"}, 1, true},
+		{"claude bottom workflow progress with cursor on footer", "claude", []string{rule, "❯ ", rule, "○ my-workflow 1/3 · 17m17s"}, 3, true},
+		{"claude bottom workflow progress with multi-line draft", "claude", []string{rule, "❯ draft line 1", "  draft line 2", rule, "○ my-workflow 1/3 · 17m17s"}, 2, true},
+		{"claude completed workflow row below border is not running", "claude", []string{rule, "❯ ", rule, "✓ my-workflow 3/3 · 17m17s"}, 1, false},
+		{"claude user draft with waiting banner must be false", "claude", []string{rule, "❯ * Waiting for 1 dynamic workflow to finish", rule, "  ? for shortcuts"}, 1, false},
+		{"claude multi-line user draft with workflow lines must be false", "claude", []string{rule, "❯ check this:", "  * Waiting for 1 dynamic workflow to finish", "  ○ my-workflow 1/3 · 17m17s", "  running in the background", rule, "  ? for shortcuts"}, 3, false},
+		{"claude dialog overrides workflow banner", "claude", []string{"* Waiting for 1 dynamic workflow to finish", "Do you want to proceed?", "❯ 1. Yes", "  2. No", "Esc to cancel"}, 2, false},
+		{"claude permission menu overrides bottom workflow line", "claude", []string{"❯ 1. Yes", "  2. No", "○ my-workflow 1/3 · 17m17s"}, 0, false},
 		{"permission overrides hint", "codex", []string{"• Working (esc to interrupt)", "› 1. Yes, proceed", "  2. No", "Esc to cancel"}, 1, false},
 		{"question in draft", "codex", []string{"› esc to interrupt"}, 0, false},
 		{"earlier turn", "claude", []string{"✻ Thinking… (esc to interrupt)", "❯ earlier prompt", "Done", "❯ "}, 3, false},
+		{"earlier workflow banner before previous prompt", "claude", []string{"* Waiting for 1 dynamic workflow to finish", "❯ earlier prompt", "Done", rule, "❯ ", rule}, 4, false},
 		{"completed question", "codex", []string{"• Continue?", "Worked for 45m 26s", "› "}, 2, false},
 		{"cursor off input", "codex", []string{"• Working (esc to interrupt)", "› "}, 0, false},
 		{"unknown cli", "other", []string{"Working (esc to interrupt)", "❯ "}, 1, false},
+		// Regression tests: assistant prose above prompt must NOT trigger ComposerRunning.
+		{"assistant prose running in the background directly above border", "claude", []string{"● The server is now running in the background on port 8080.", rule, "❯ ", rule}, 2, false},
+		{"assistant prose dynamic workflow directly above border", "claude", []string{"● I updated the dynamic workflow runner to handle retries.", rule, "❯ ", rule}, 2, false},
+		{"assistant prose waiting for build to finish directly above border", "claude", []string{"We are waiting for the build to finish before deploying.", rule, "❯ ", rule}, 2, false},
+		{"assistant bullet prefixed banner text is prose not spinner", "claude", []string{"● Waiting for 1 dynamic workflow to finish", rule, "❯ ", rule}, 2, false},
+		{"codex assistant prose running in the background above prompt", "codex", []string{"• The server is now running in the background on port 8080.", "› "}, 1, false},
+		{"quoted workflow banner far above live status band", "claude", []string{"* Waiting for 1 dynamic workflow to finish", "Above is the CLI banner format.", "Let me know if you want changes.", rule, "❯ ", rule}, 4, false},
+		{"quoted workflow banner separated by two blank rows from top border", "claude", []string{"* Waiting for 1 dynamic workflow to finish", "", "", rule, "❯ ", rule}, 4, false},
+		{"spinner glyph with workflow waiting banner and 1 blank gap", "claude", []string{"✳ Waiting for 1 dynamic workflow to finish", "", rule, "❯ ", rule}, 3, true},
+		{"spinner glyph with dynamic workflow running", "claude", []string{"◐ 2 dynamic workflows running", rule, "❯ ", rule}, 2, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ComposerRunning(tc.engine, tc.lines, tc.y); got != tc.want {
 				t.Fatalf("running = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestComposerWorkflowBanner(t *testing.T) {
+	t.Parallel()
+	rule := "────────────────────────────────────────────────────────────────────────────────"
+	for _, tc := range []struct {
+		name, engine string
+		lines        []string
+		y            int
+		want         bool
+	}{
+		{"anchored waiting for dynamic workflow", "claude", []string{"* Waiting for 1 dynamic workflow to finish", rule, "❯ ", rule}, 2, true},
+		{"anchored waiting for background tasks", "claude", []string{"Waiting for 2 background tasks to finish", rule, "❯ ", rule}, 2, true},
+		{"anchored running in the background", "claude", []string{"· 2 agents running in the background", rule, "❯ ", rule}, 2, true},
+		{"bottom workflow progress row", "claude", []string{rule, "❯ ", rule, "○ my-workflow 1/3 · 17m17s"}, 1, true},
+		{"turn interrupt spinner is not a workflow banner", "claude", []string{"✻ Thinking… (esc to interrupt)", rule, "❯ ", rule}, 2, false},
+		{"codex turn interrupt spinner is not a workflow banner", "codex", []string{"• Working (13s • esc to interrupt)", "› "}, 1, false},
+		{"assistant prose mentioning running in the background", "claude", []string{"● The server is now running in the background on port 8080.", rule, "❯ ", rule}, 2, false},
+		{"assistant prose mentioning dynamic workflow", "claude", []string{"● We designed a dynamic workflow engine.", rule, "❯ ", rule}, 2, false},
+		{"assistant prose mentioning waiting for build to finish", "claude", []string{"Waiting for the build to finish before tagging.", rule, "❯ ", rule}, 2, false},
+		{"quoted banner above 2-row status band", "claude", []string{"* Waiting for 1 dynamic workflow to finish", "line 1", "line 2", rule, "❯ ", rule}, 4, false},
+		{"dialog overrides workflow banner", "claude", []string{"* Waiting for 1 dynamic workflow to finish", "Do you want to proceed?", "❯ 1. Yes", "  2. No", "Esc to cancel"}, 2, false},
+		{"draft box text is never matched", "claude", []string{rule, "❯ * Waiting for 1 dynamic workflow to finish", rule}, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ComposerWorkflowBanner(tc.engine, tc.lines, tc.y); got != tc.want {
+				t.Fatalf("workflow banner = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -133,6 +186,50 @@ func TestGeminiComposer(t *testing.T) {
 	// A kind without a recogniser never reports an input box Loom may use.
 	if ComposerIdle("", empty, 3, 18) || ComposerOpen("", draft, 18, "删除 build 目录") || ComposerBlocked("", dialog) {
 		t.Error("an unrecognised CLI was typed into")
+	}
+}
+
+func TestComposerInputOpen(t *testing.T) {
+	t.Parallel()
+	empty, draft, dialog, long := geminiScreen(t, "1-empty"), geminiScreen(t, "2-draft"), geminiScreen(t, "3-dialog"), geminiScreen(t, "6-long-draft")
+	replace := func(lines []string, row int, text string) []string {
+		out := append([]string(nil), lines...)
+		out[row] = text
+		return out
+	}
+	for _, tc := range []struct {
+		name  string
+		kind  string
+		lines []string
+		y     int
+		want  bool
+	}{
+		{"empty gemini box", "gemini", empty, 18, true},
+		{"gemini box with typed draft", "gemini", draft, 18, true},
+		{"gemini box with long paste", "gemini", long, 26, true},
+		{"gemini box with 3-line draft", "gemini", geminiScreen(t, "7-multi-0"), 20, true},
+		{"gemini box with wrapped draft", "gemini", geminiScreen(t, "7-multi-1"), 25, true},
+		{"gemini box with blank lines", "gemini", geminiScreen(t, "9-blank-1"), 26, true},
+		{"gemini YOLO prefix", "gemini", replace(empty, 18, " *   existing draft"), 18, true},
+		{"gemini dialog", "gemini", dialog, 28, false},
+		{"gemini busy/running", "gemini", replace(empty, 14, "⠏ Thinking… (esc to cancel, 3s)"), 18, false},
+		{"gemini vim NORMAL", "gemini", replace(empty, 18, " >   Press 'i' for INSERT mode."), 18, false},
+		{"gemini shell mode", "gemini", replace(empty, 18, " !   Type your shell command"), 18, false},
+		{"cursor below box", "gemini", geminiScreen(t, "7-multi-0"), 22, false},
+		{"cursor off empty box", "gemini", empty, 20, false},
+		{"cursor above box", "gemini", draft, 10, false},
+		{"gemini dialog shown (numbered menu below prompt)", "gemini", []string{"▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄", " > old prompt", " ● 1. Allow once", "   2. Deny", "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀"}, 1, false},
+		{"gemini missing top box edge", "gemini", []string{"plain output", " > draft", "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀"}, 1, false},
+		{"gemini prompt at row 0 without top edge", "gemini", []string{" > draft", "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀"}, 0, false},
+		{"gemini missing closing bottom edge", "gemini", []string{"▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄", " > draft", "   more text"}, 2, false},
+		{"gemini rounded box frame", "gemini", []string{"╭──────────────╮", "│ > draft      │", "╰──────────────╯"}, 1, true},
+		{"gemini rule box frame", "gemini", []string{"────────────────", " > draft", "────────────────"}, 1, true},
+		{"unknown kind empty", "", draft, 18, false},
+		{"non-gemini kind", "claude", draft, 18, false},
+	} {
+		if got := ComposerInputOpen(tc.kind, tc.lines, tc.y); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -211,6 +308,73 @@ func TestComposerAtPrompt(t *testing.T) {
 	} {
 		if got := ComposerAtPrompt(tc.engine, tc.lines, tc.y); got != tc.want {
 			t.Errorf("%s: got %v", tc.name, got)
+		}
+	}
+}
+
+func TestComposerInBox(t *testing.T) {
+	t.Parallel()
+	rule := "────────────────────────────────────────────────────────────────────────────────"
+	please := "please please please please please please please please please please please"
+	for _, tc := range []struct {
+		name   string
+		engine string
+		lines  []string
+		x, y   int
+		want   bool
+	}{
+		{"claude single-line prompt", "claude", []string{"● PROBE-DONE", "❯ "}, 2, 1, true},
+		{"claude single-line draft", "claude", []string{"", "❯ fix the bug"}, 15, 1, true},
+		{"codex single-line prompt", "codex", []string{"", "› Ask Codex to do anything", "", "  ? for shortcuts"}, 2, 1, true},
+		{"codex single-line draft", "codex", []string{"", "› fix the bug"}, 15, 1, true},
+		{"claude wrapped draft with border", "claude", []string{rule, "❯ " + please, "  please please please", rule}, 23, 2, true},
+		{"claude multi-line draft with border", "claude", []string{"  ctrl+g to edit in Vim", rule, "❯ first line", "  second line", rule}, 13, 3, true},
+		{"claude blank Shift+Enter row with border", "claude", []string{rule, "❯ first line", "  ", rule}, 2, 2, true},
+		{"claude blank Shift+Enter after empty prompt with border", "claude", []string{rule, "❯ ", "  ", rule}, 2, 2, true},
+		{"claude rounded box Shift+Enter", "claude", []string{"╭──╮", "❯ first line", "  ", "╰──╯"}, 2, 2, true},
+		{"claude multi-line draft while running", "claude", []string{"✻ Thinking… (esc to interrupt)", rule, "❯ first line", "  second line", rule}, 13, 3, true},
+		{"codex wrapped draft borderless", "codex", []string{"› " + please, "  please please please", ""}, 23, 1, true},
+		{"codex multi-line draft with model footer", "codex", []string{"› first line", "  second line", "", "  gpt-5.1-codex-mini default"}, 13, 1, true},
+		{"codex blank Shift+Enter row after draft", "codex", []string{"› first line", "  "}, 2, 1, true},
+		{"codex blank Shift+Enter row with shortcuts footer", "codex", []string{"› first line", "  ", "", "  ? for shortcuts"}, 2, 1, true},
+		// Negative cases
+		{"claude empty prompt then working status", "claude", []string{"", "❯ ", "  working…"}, 10, 2, false},
+		{"codex empty prompt then working status", "codex", []string{"", "› ", "  working…"}, 10, 2, false},
+		{"claude empty prompt then blank borderless", "claude", []string{"", "❯ ", "  "}, 2, 2, false},
+		{"cursor on bottom border rule", "claude", []string{rule, "❯ first line", rule, "  ⏵⏵ auto mode on"}, 4, 2, false},
+		{"cursor below bottom border rule", "claude", []string{rule, "❯ first line", rule, "  ⏵⏵ auto mode on"}, 10, 3, false},
+		{"codex cursor on separator above shortcuts with placeholder", "codex", []string{"› Ask Codex to do anything", "", "  ? for shortcuts"}, 0, 1, false},
+		{"codex cursor on shortcuts footer", "codex", []string{"› first line", "", "  ? for shortcuts"}, 4, 2, false},
+		{"claude permission dialog", "claude", []string{"Do you want to proceed?", "❯ 1. Yes", "  2. No"}, 4, 1, false},
+		{"claude dialog below earlier prompt", "claude", []string{"❯ run command", "Do you want to proceed?", "❯ 1. Yes", "  2. No"}, 4, 0, false},
+		{"codex approval dialog", "codex", []string{"› run command", "› 1. Yes, proceed (y)", "Press enter to confirm or esc to cancel"}, 4, 1, false},
+		{"cursor before prompt", "claude", []string{"output line", rule, "❯ first line", rule}, 5, 0, false},
+		{"unindented assistant output below earlier prompt", "claude", []string{"❯ fix the bug", "● Looking into it…", "  working…"}, 10, 2, false},
+		{"claude borderless draft continuation rejected", "claude", []string{"❯ first line", "  second line"}, 13, 1, false},
+		{"claude missing top border rejected", "claude", []string{"plain text", "❯ first line", "  second line", rule}, 13, 2, false},
+		{"claude short rule is not box border", "claude", []string{"───", "❯ first line", "  second line", "───"}, 13, 2, false},
+		{"claude heavy 10-rune rule accepted", "claude", []string{"━━━━━━━━━━", "❯ first line", "  second line", "━━━━━━━━━━"}, 13, 2, true},
+		{"claude unindented row inside box borders rejected", "claude", []string{rule, "❯ first line", "not indented", rule}, 10, 2, false},
+		{"codex blank separator right above shortcuts with draft rejected", "codex", []string{"› first line", "", "  ? for shortcuts"}, 2, 1, false},
+		{"codex blank separator right above model footer with draft rejected", "codex", []string{"› first line", "", "  gpt-5.1-codex-mini default"}, 2, 1, false},
+		{"codex working status row below draft rejected", "codex", []string{"› fix the bug", "  working…"}, 10, 1, false},
+		{"codex continuation row requires cursor x >= 2", "codex", []string{"› first line", "  second line", ""}, 0, 1, false},
+		{"codex continuation row cursor x=1 rejected", "codex", []string{"› first line", "  second line", ""}, 1, 1, false},
+		{"codex unindented row below draft rejected", "codex", []string{"› first line", "output line", "", "  ? for shortcuts"}, 5, 1, false},
+		{"codex empty placeholder then slash menu before shortcuts rejected", "codex", []string{"› Ask Codex to do anything", "  /model  Choose model", "  ? for shortcuts"}, 4, 1, false},
+		{"codex empty placeholder then model footer before shortcuts rejected", "codex", []string{"› Ask Codex to do anything", "  gpt-5.1-codex-mini default", "  ? for shortcuts"}, 4, 1, false},
+		{"codex empty placeholder then double blank before shortcuts rejected", "codex", []string{"› Ask Codex to do anything", "", "", "  ? for shortcuts"}, 2, 1, false},
+		{"codex empty prompt then double blank before shortcuts rejected", "codex", []string{"› ", "", "", "  ? for shortcuts"}, 2, 1, false},
+		{"codex slash draft then slash autocomplete menu rejected", "codex", []string{"› /mod", "  /model  Choose model", "  ? for shortcuts"}, 4, 1, false},
+		{"codex draft with intervening slash menu before shortcuts rejected", "codex", []string{"› first line", "  second line", "  /model  Choose model", "  ? for shortcuts"}, 4, 1, false},
+		{"codex cursor on model footer row rejected", "codex", []string{"› first line", "  gpt-5.1-codex-mini default", "  ? for shortcuts"}, 4, 1, false},
+		{"codex borderless echoed prompt then running output status rejected", "codex", []string{"› run the suite", "  Running tests..."}, 4, 1, false},
+		{"codex borderless echoed prompt then bullet tool output rejected", "codex", []string{"› run the suite", "  • Ran go test"}, 4, 1, false},
+		{"cursor too far below prompt", "codex", []string{"› a", "  b", "  c", "  d", "  e", "  f", "  g", "  h", "  i", "  j", "  k", "  l"}, 2, 11, false},
+		{"unknown engine", "gemini", []string{"> draft", "  line 2"}, 8, 1, false},
+	} {
+		if got := ComposerInBox(tc.engine, tc.lines, tc.x, tc.y); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

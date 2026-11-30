@@ -19,6 +19,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,11 +36,16 @@ const (
 	// (state, id, the 9/99/777 forms) come first; 7501's base64 title and
 	// msg, which may run to kilobytes, are not needed.
 	oscKeep = 256
+	// maxSecondaryStatuses bounds per-job secondary OSC 7501 reports kept per
+	// terminal so a CLI that never clears old job IDs cannot grow unboundedly.
+	maxSecondaryStatuses = 64
 )
 
 // termStatus is the CLI's own last report; State is "" when there is none or
-// the CLI cleared it.
+// the CLI cleared it. ID is empty for the terminal's primary status and
+// non-empty for a per-job secondary status.
 type termStatus struct {
+	ID    string
 	State string // idle | working | blocked | done
 	At    time.Time
 }
@@ -47,9 +53,74 @@ type termStatus struct {
 // termSignals is what a terminal's output says. ok is false when no reader
 // has read the terminal yet: ptyd's own fields apply then.
 type termSignals struct {
-	ok       bool
-	status   termStatus
-	notifyAt time.Time // newest OSC 9/99/777 notification, progress excluded
+	ok        bool
+	status    termStatus
+	secondary map[string]termStatus // bounded to maxSecondaryStatuses; active secondary jobs by id
+	notifyAt  time.Time             // newest OSC 9/99/777 notification, progress excluded
+}
+
+func (s *termSignals) applyStatus(st termStatus, at time.Time) {
+	if st.ID == "" {
+		s.status = termStatus{State: st.State, At: at}
+		return
+	}
+	switch st.State {
+	case "working", "blocked":
+		if s.secondary == nil {
+			s.secondary = map[string]termStatus{}
+		}
+		if _, exists := s.secondary[st.ID]; !exists && len(s.secondary) >= maxSecondaryStatuses {
+			oldestID := ""
+			var oldestAt time.Time
+			for id, cur := range s.secondary {
+				if oldestID == "" || cur.At.Before(oldestAt) || (cur.At.Equal(oldestAt) && id < oldestID) {
+					oldestID, oldestAt = id, cur.At
+				}
+			}
+			if oldestID != "" {
+				delete(s.secondary, oldestID)
+			}
+		}
+		s.secondary[st.ID] = termStatus{ID: st.ID, State: st.State, At: at}
+	case "done", "idle", "":
+		delete(s.secondary, st.ID)
+		if len(s.secondary) == 0 {
+			s.secondary = nil
+		}
+	}
+}
+
+func (s termSignals) clone() termSignals {
+	out := s
+	if len(s.secondary) > 0 {
+		out.secondary = maps.Clone(s.secondary)
+	}
+	return out
+}
+
+// secondaryWorking reports whether any secondary OSC 7501 job (id != "") is
+// currently working, along with the newest timestamp among working jobs.
+func (s termSignals) secondaryWorking() (time.Time, bool) {
+	if !s.ok || len(s.secondary) == 0 {
+		return time.Time{}, false
+	}
+	var latest time.Time
+	found := false
+	for _, st := range s.secondary {
+		if st.State == "working" {
+			found = true
+			if st.At.After(latest) {
+				latest = st.At
+			}
+		}
+	}
+	return latest, found
+}
+
+// hasWorkingSecondary reports whether any secondary OSC 7501 job is working.
+func (s termSignals) hasWorkingSecondary() bool {
+	_, ok := s.secondaryWorking()
+	return ok
 }
 
 type signalWatch struct {
@@ -102,9 +173,9 @@ func (s *Server) terminalSignals(id, owner string, wait bool) termSignals {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if owner != "" && owner != w.owner {
-		w.owner, w.signals.status = owner, termStatus{}
+		w.owner, w.signals.status, w.signals.secondary = owner, termStatus{}, nil
 	}
-	return w.signals
+	return w.signals.clone()
 }
 
 func (s *Server) dropSignals(id string, w *signalWatch) {
@@ -113,6 +184,9 @@ func (s *Server) dropSignals(id string, w *signalWatch) {
 		delete(s.signalWatch, id)
 	}
 	s.signalMu.Unlock()
+	w.mu.Lock()
+	w.signals.secondary = nil
+	w.mu.Unlock()
 	w.markReady()
 }
 
@@ -140,7 +214,9 @@ func (s *Server) readSignals(id string, w *signalWatch) {
 	var pos, end int64
 	prefix := 0
 	replaying := false
-	var replayStatus *termStatus
+	var replaySignals termSignals
+	hasReplayStatus := false
+	var replaySeq int64
 	replayNotify := 0 // last notification-family OSC in the replay: 0 none, 1 notify, 2 progress
 	finishReplay := func() {
 		replaying = false
@@ -154,8 +230,15 @@ func (s *Server) readSignals(id string, w *signalWatch) {
 		}
 		w.mu.Lock()
 		w.signals.ok = true
-		if replayStatus != nil {
-			w.signals.status = termStatus{State: replayStatus.State, At: fresh.OutputAt}
+		if hasReplayStatus {
+			w.signals.status = termStatus{State: replaySignals.status.State, At: fresh.OutputAt}
+		}
+		if len(replaySignals.secondary) > 0 {
+			w.signals.secondary = make(map[string]termStatus, len(replaySignals.secondary))
+			for secID, st := range replaySignals.secondary {
+				st.At = fresh.OutputAt
+				w.signals.secondary[secID] = st
+			}
 		}
 		if replayNotify != 2 {
 			w.signals.notifyAt = fresh.NotifyAt
@@ -198,7 +281,11 @@ func (s *Server) readSignals(id string, w *signalWatch) {
 			st, notify := parseSignal(osc)
 			if replaying {
 				if st != nil {
-					replayStatus = st
+					replaySeq++
+					if st.ID == "" {
+						hasReplayStatus = true
+					}
+					replaySignals.applyStatus(*st, time.Unix(0, replaySeq))
 				}
 				if notify != 0 {
 					replayNotify = notify
@@ -210,7 +297,7 @@ func (s *Server) readSignals(id string, w *signalWatch) {
 			}
 			w.mu.Lock()
 			if st != nil {
-				w.signals.status = termStatus{State: st.State, At: now}
+				w.signals.applyStatus(*st, now)
 			}
 			if notify == 1 {
 				w.signals.notifyAt = now
@@ -235,13 +322,13 @@ func (w *signalWatch) isReady() bool {
 
 // parseSignal reads one OSC payload: a 7501 status report (nil otherwise;
 // State "" for clear), and 1 for a notification (OSC 9, 99, 777;notify) or 2
-// for OSC 9;4 progress. Reports with an id are a CLI's secondary statuses
-// (one per background job) and do not describe the terminal.
+// for OSC 9;4 progress. Reports with a non-empty ID are secondary per-job
+// statuses tracked separately in termSignals.secondary.
 func parseSignal(osc []byte) (*termStatus, int) {
 	num, text, _ := strings.Cut(string(osc), ";")
 	switch num {
 	case "7501":
-		state, secondary := "", false
+		state, id := "", ""
 		if strings.HasPrefix(text, "{") {
 			var doc struct {
 				State string `json:"state"`
@@ -249,7 +336,7 @@ func parseSignal(osc []byte) (*termStatus, int) {
 			}
 			if json.Unmarshal([]byte(text), &doc) == nil {
 				state = doc.State
-				secondary = doc.ID != ""
+				id = doc.ID
 			}
 		} else {
 			for _, f := range strings.Split(text, ":") {
@@ -258,18 +345,15 @@ func parseSignal(osc []byte) (*termStatus, int) {
 				case "state":
 					state = v
 				case "id":
-					secondary = true
+					id = v
 				}
 			}
 		}
-		if secondary {
-			return nil, 0
-		}
 		switch state {
 		case "idle", "working", "blocked", "done":
-			return &termStatus{State: state}, 0
+			return &termStatus{ID: id, State: state}, 0
 		case "clear":
-			return &termStatus{}, 0
+			return &termStatus{ID: id}, 0
 		}
 	case "9":
 		if ptyd.OSC9Progress(text) {

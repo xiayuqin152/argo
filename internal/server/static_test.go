@@ -5,18 +5,23 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 
 	loom "loom"
+	"loom/internal/ptyd"
+	"loom/internal/workspace"
 )
 
 var importMapScript = regexp.MustCompile(`<script type="importmap">(.*?)</script>`)
@@ -393,3 +398,255 @@ func BenchmarkLoadStatic(b *testing.B) {
 		}
 	}
 }
+
+var extStyleLink = regexp.MustCompile(`<link rel="stylesheet" href="(/ext/[^"]+)"`)
+
+const testPageWithHead = `<!doctype html><head><title>Argo</title>
+<!--loom:boot-->
+<!--loom:importmap-->
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="/css/app.css">
+<script type="module" src="/js/app.js"></script>
+</head>`
+
+func newEnvWithHeadPage(t *testing.T) *env {
+	t.Helper()
+	return newEnvUsing(t, func(token string, ws *workspace.Store, pty *ptyd.Client, _ fs.FS, exe string, extras ...Registrar) (*Server, error) {
+		web := fstest.MapFS{
+			"index.html":        {Data: []byte(testPageWithHead)},
+			"favicon.svg":       {Data: []byte("<svg/>")},
+			"js/app.js":         {Data: []byte("console.log(1)")},
+			"css/app.css":       {Data: []byte("body{}")},
+			"vendor/xterm/x.js": {Data: []byte("x")},
+			"vendor/font.woff2": {Data: []byte("w")},
+		}
+		return newServer(Timing{}, token, ws, pty, web, exe, extras...)
+	})
+}
+
+// checkExtensionPageSnapshot parses #loom-boot, <script type="importmap">, and
+// injected /ext/ stylesheet links from a GET / body and verifies all three
+// agree on the exact same snapshot. Returns the matched extension ID ("" when
+// no extensions are installed).
+func checkExtensionPageSnapshot(body string) (string, error) {
+	bm := bootBlock.FindAllStringSubmatch(body, -1)
+	if len(bm) != 1 {
+		return "", fmt.Errorf("expected 1 loom-boot script, got %d", len(bm))
+	}
+	var boot struct {
+		Extensions []ExtBootEntry `json:"extensions"`
+	}
+	if err := json.Unmarshal([]byte(bm[0][1]), &boot); err != nil {
+		return "", fmt.Errorf("unmarshal loom-boot: %w", err)
+	}
+	im := importMapScript.FindAllStringSubmatch(body, -1)
+	if len(im) != 1 {
+		return "", fmt.Errorf("expected 1 importmap script, got %d", len(im))
+	}
+	var doc struct {
+		Imports map[string]string `json:"imports"`
+	}
+	if err := json.Unmarshal([]byte(im[0][1]), &doc); err != nil {
+		return "", fmt.Errorf("unmarshal importmap: %w", err)
+	}
+	extImports := map[string]string{}
+	for k, v := range doc.Imports {
+		if strings.HasPrefix(k, "/ext/") {
+			extImports[k] = v
+		}
+	}
+	styleMatches := extStyleLink.FindAllStringSubmatch(body, -1)
+	extStyles := make([]string, 0, len(styleMatches))
+	for _, m := range styleMatches {
+		extStyles = append(extStyles, m[1])
+	}
+	if len(boot.Extensions) == 0 {
+		if len(extImports) != 0 || len(extStyles) != 0 {
+			return "", fmt.Errorf("torn empty snapshot: boot=[] imports=%v styles=%v", extImports, extStyles)
+		}
+		return "", nil
+	}
+	if len(boot.Extensions) != 1 {
+		return "", fmt.Errorf("expected 1 extension boot entry, got %v", boot.Extensions)
+	}
+	id := boot.Extensions[0].ID
+	wantEntry := "/ext/" + id + ".js"
+	wantImportVal := wantEntry + "?v=" + id
+	wantStyle := "/ext/" + id + ".css"
+	if boot.Extensions[0].Entry != wantEntry {
+		return "", fmt.Errorf("boot entry mismatch for %s: got %q, want %q", id, boot.Extensions[0].Entry, wantEntry)
+	}
+	if len(extImports) != 1 || extImports[wantEntry] != wantImportVal {
+		return "", fmt.Errorf("torn importmap for boot %s: got %v, want {%q: %q}", id, extImports, wantEntry, wantImportVal)
+	}
+	if len(extStyles) != 1 || extStyles[0] != wantStyle {
+		return "", fmt.Errorf("torn stylesheets for boot %s: got %v, want [%q]", id, extStyles, wantStyle)
+	}
+	return id, nil
+}
+
+func TestSetExtensionWebConcurrentServeHTTP(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWithHeadPage(t)
+	if !e.s.static.cssBound {
+		t.Fatal("expected loadStatic to bind CSS once at startup")
+	}
+	cssBefore := e.s.static.files["/css/app.css"]
+	cookie := e.pageCookie()
+
+	const writers = 2
+	const readers = 4
+	const iters = 40
+	var wg sync.WaitGroup
+	errCh := make(chan string, (writers+readers)*iters)
+
+	for w := 0; w < writers; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				id := fmt.Sprintf("ext-%d-%d", w, i)
+				err := e.s.SetExtensionWeb(
+					map[string]string{"/ext/" + id + ".js": "/ext/" + id + ".js?v=" + id},
+					[]ExtWebStyle{{Href: "/ext/" + id + ".css"}},
+					[]ExtBootEntry{{ID: id, Entry: "/ext/" + id + ".js"}},
+				)
+				if err != nil {
+					errCh <- "SetExtensionWeb failed: " + err.Error()
+					return
+				}
+			}
+		}()
+	}
+
+	for r := 0; r < readers; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				rec := e.do(http.MethodGet, "/", nil, cookie)
+				if rec.Code != http.StatusOK {
+					errCh <- "GET / status " + strconv.Itoa(rec.Code)
+					return
+				}
+				if _, err := checkExtensionPageSnapshot(rec.Body.String()); err != nil {
+					errCh <- err.Error()
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatal(msg)
+	}
+
+	// Verify final steady-state consistency after concurrent writers complete:
+	// GET / and pageBoot() must agree on the exact same extension snapshot.
+	finalRec := e.do(http.MethodGet, "/", nil, cookie)
+	if finalRec.Code != http.StatusOK {
+		t.Fatalf("final GET / status %d", finalRec.Code)
+	}
+	finalID, err := checkExtensionPageSnapshot(finalRec.Body.String())
+	if err != nil {
+		t.Fatalf("final page inconsistent: %v", err)
+	}
+	if finalID == "" {
+		t.Fatal("expected final page to contain an extension snapshot")
+	}
+	wantBoot := []ExtBootEntry{{ID: finalID, Entry: "/ext/" + finalID + ".js"}}
+	gotBoot, _ := e.s.pageBoot()["extensions"].([]ExtBootEntry)
+	if !slices.Equal(gotBoot, wantBoot) {
+		t.Fatalf("pageBoot extensions = %+v, want %+v", gotBoot, wantBoot)
+	}
+
+	if !e.s.static.cssBound {
+		t.Fatal("cssBound was cleared")
+	}
+	cssAfter := e.s.static.files["/css/app.css"]
+	if cssAfter.etag != cssBefore.etag || string(cssAfter.data) != string(cssBefore.data) {
+		t.Fatal("setExtensions unexpectedly modified bound CSS")
+	}
+}
+
+func TestStaticSetExtensionWebErrorRollback(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWithHeadPage(t)
+	cookie := e.pageCookie()
+
+	goodImports := map[string]string{"/ext/ext-good.js": "/ext/ext-good.js?v=ext-good"}
+	goodStyles := []ExtWebStyle{{Href: "/ext/ext-good.css"}}
+	goodBoot := []ExtBootEntry{{ID: "ext-good", Entry: "/ext/ext-good.js"}}
+	if err := e.s.SetExtensionWeb(goodImports, goodStyles, goodBoot); err != nil {
+		t.Fatalf("initial SetExtensionWeb: %v", err)
+	}
+
+	assertGood := func(step string) {
+		t.Helper()
+		rec := e.do(http.MethodGet, "/", nil, cookie)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: GET / status %d", step, rec.Code)
+		}
+		body := rec.Body.String()
+		id, err := checkExtensionPageSnapshot(body)
+		if err != nil {
+			t.Fatalf("%s: inconsistent page: %v", step, err)
+		}
+		if id != "ext-good" {
+			t.Fatalf("%s: snapshot id = %q, want ext-good", step, id)
+		}
+		if strings.Contains(body, "ext-bad") {
+			t.Fatalf("%s: failed extension leaked into page", step)
+		}
+		gotBoot, _ := e.s.pageBoot()["extensions"].([]ExtBootEntry)
+		if !slices.Equal(gotBoot, goodBoot) {
+			t.Fatalf("%s: pageBoot extensions = %+v, want %+v", step, gotBoot, goodBoot)
+		}
+	}
+
+	assertGood("initial")
+
+	// Injecting a marker inside ExtWebStyle causes bindPageLocked to fail;
+	// prior imports, styles, boot entries, and /index.html must remain intact.
+	for _, tc := range []struct {
+		name   string
+		marker string
+	}{
+		{name: "duplicate boot marker", marker: bootMarker},
+		{name: "duplicate importmap marker", marker: importMapMarker},
+	} {
+		err := e.s.SetExtensionWeb(
+			map[string]string{"/ext/ext-bad.js": "/ext/ext-bad.js?v=ext-bad"},
+			[]ExtWebStyle{{Href: "/ext/ext-bad.css" + tc.marker}},
+			[]ExtBootEntry{{ID: "ext-bad", Entry: "/ext/ext-bad.js"}},
+		)
+		if err == nil {
+			t.Fatalf("%s: expected SetExtensionWeb error, got nil", tc.name)
+		}
+		assertGood("after " + tc.name)
+	}
+
+	// Clearing extensions removes all three consistently.
+	if err := e.s.SetExtensionWeb(nil, nil, nil); err != nil {
+		t.Fatalf("clear SetExtensionWeb: %v", err)
+	}
+	rec := e.do(http.MethodGet, "/", nil, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("after clear: GET / status %d", rec.Code)
+	}
+	id, err := checkExtensionPageSnapshot(rec.Body.String())
+	if err != nil || id != "" {
+		t.Fatalf("after clear: id=%q err=%v", id, err)
+	}
+	if _, ok := e.s.pageBoot()["extensions"]; ok {
+		t.Fatalf("after clear: pageBoot still has extensions: %v", e.s.pageBoot()["extensions"])
+	}
+}
+

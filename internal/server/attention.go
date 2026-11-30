@@ -160,7 +160,8 @@ func (s *Server) manualAttention(info ptyd.Info) (attentionAgent, []attentionQue
 	}
 	a := attentionAgent{Run: "unmanaged:" + info.ID, Terminal: info.ID, WS: info.WS, Workspace: workspace,
 		Title: title, Label: agentLabel(profile), Profile: profile, State: state.State(u.State),
-		StateText: u.StateText, StateStartedAt: u.StateAt, StuckSince: stuckSince(u.Stuck), Context: info.Context, Created: info.Created,
+		StateText: u.StateText, StateStartedAt: u.StateAt, BackgroundCommands: u.BackgroundCommands,
+		StuckSince: stuckSince(u.Stuck), Context: info.Context, Created: info.Created,
 		Notify: s.notifyLevel("", info.WS), Unread: u.Unread}
 	if u.Continue != nil {
 		a.WakeAt = u.Continue.WakeAt
@@ -380,7 +381,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		out.Agents = append(out.Agents, a)
-		if a.State == state.Working {
+		if a.State == state.Working || a.BackgroundCommands > 0 {
 			out.Working++
 		}
 		if a.State == state.Error {

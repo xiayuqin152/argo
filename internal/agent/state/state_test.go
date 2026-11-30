@@ -149,3 +149,60 @@ func TestDetachedTaskMembersDoNotOccupyLeadCLI(t *testing.T) {
 		})
 	}
 }
+
+func TestOfSubagentHookAtAndRunningWorkflows(t *testing.T) {
+	now := t0.Add(20 * time.Minute)
+	leadDone := model.Agent{ID: "lead", Status: model.Done, StatusAt: t0.Add(1 * time.Minute)}
+
+	// Active subagent whose StatusAt/Seen are older than ChildTTL stays Working
+	// when HookAt is within ChildTTL.
+	subHook := model.Agent{
+		ID:       "sub",
+		ParentID: "lead",
+		Status:   model.Active,
+		StatusAt: t0,
+		Seen:     t0,
+		HookAt:   now.Add(-time.Minute),
+	}
+	if got := Of(model.Snapshot{Agents: []model.Agent{leadDone, subHook}}, time.Time{}, now); got.State != Working {
+		t.Fatalf("active subagent with recent HookAt = %+v, want Working", got)
+	}
+
+	// Silent non-workflow subagent past ChildTTL (no recent HookAt) falls back to Done.
+	subHook.HookAt = now.Add(-ChildTTL - time.Second)
+	if got := Of(model.Snapshot{Agents: []model.Agent{leadDone, subHook}}, time.Time{}, now); got.State != Done {
+		t.Fatalf("silent subagent past ChildTTL = %+v, want Done", got)
+	}
+
+	// Running workflow keeps run Working independent of 5m ChildTTL.
+	wfOld := model.Workflow{ID: "wf_1", Status: model.WorkflowRunning, Started: t0, Updated: t0.Add(2 * time.Minute)}
+	snapWf := model.Snapshot{
+		Agents:    []model.Agent{leadDone},
+		Workflows: []model.Workflow{wfOld},
+	}
+	if got := Of(snapWf, time.Time{}, now); got.State != Working || !got.At.Equal(t0) {
+		t.Fatalf("running workflow past ChildTTL = %+v, want Working at %v", got, t0)
+	}
+
+	// Reset after workflow's latest activity ignores it until newer activity arrives.
+	resetAt := t0.Add(5 * time.Minute)
+	if got := Of(snapWf, resetAt, now); got.State != Done {
+		t.Fatalf("workflow before resetAt = %+v, want Done", got)
+	}
+	snapWf.Workflows[0].Updated = resetAt.Add(time.Minute)
+	if got := Of(snapWf, resetAt, now); got.State != Working || !got.At.Equal(resetAt) {
+		t.Fatalf("workflow with activity after resetAt = %+v, want Working", got)
+	}
+
+	// Stopped lead does NOT stay Working even if a workflow struct still says running.
+	leadStopped := model.Agent{ID: "lead", Status: model.Stopped, StatusAt: now}
+	if got := Of(model.Snapshot{Agents: []model.Agent{leadStopped}, Workflows: []model.Workflow{wfOld}}, time.Time{}, now); got.State != Done || !got.Interrupted {
+		t.Fatalf("stopped lead with workflow = %+v, want Done(interrupted)", got)
+	}
+
+	// Settled workflow returns Done.
+	wfDone := model.Workflow{ID: "wf_1", Status: model.WorkflowCompleted, Started: t0, Updated: now}
+	if got := Of(model.Snapshot{Agents: []model.Agent{leadDone}, Workflows: []model.Workflow{wfDone}}, time.Time{}, now); got.State != Done {
+		t.Fatalf("completed workflow = %+v, want Done", got)
+	}
+}

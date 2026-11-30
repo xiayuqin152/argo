@@ -242,9 +242,30 @@ func (b *hcBackend) stopDocWatch() {
 	b.docWatchWG.Wait()
 }
 
+func resetTimer(t **time.Timer, d time.Duration) *time.Timer {
+	if *t == nil {
+		*t = time.NewTimer(d)
+		return *t
+	}
+	if !(*t).Stop() {
+		select {
+		case <-(*t).C:
+		default:
+		}
+	}
+	(*t).Reset(d)
+	return *t
+}
+
 func (b *hcBackend) watchHerdrAppDoc(ctx context.Context, fc *herdrcore.FramedClient) {
 	seeded := false
 	backoff := 200 * time.Millisecond
+	var backoffTimer *time.Timer
+	defer func() {
+		if backoffTimer != nil {
+			backoffTimer.Stop()
+		}
+	}()
 	for {
 		if ctx.Err() != nil {
 			return
@@ -259,7 +280,7 @@ func (b *hcBackend) watchHerdrAppDoc(ctx context.Context, fc *herdrcore.FramedCl
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(backoff):
+			case <-resetTimer(&backoffTimer, backoff).C:
 			}
 			if backoff < 2*time.Second {
 				backoff *= 2
@@ -1848,6 +1869,12 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 	var at time.Time
 	firstChunk := true
 	reattachedForChunk := false
+	var waitTimer *time.Timer
+	defer func() {
+		if waitTimer != nil {
+			waitTimer.Stop()
+		}
+	}()
 	for {
 		t.inputMu.Lock()
 		t.mu.Lock()
@@ -1897,7 +1924,7 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 			case <-s.flushWake:
 			case <-s.exitDone:
 			case <-s.ctx.Done():
-			case <-time.After(2 * time.Millisecond):
+			case <-resetTimer(&waitTimer, 2*time.Millisecond).C:
 			}
 			continue
 		}
@@ -1961,7 +1988,7 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 				settleDeadline = time.Time{}
 			case <-s.ctx.Done():
 				settleDeadline = time.Time{}
-			case <-time.After(250 * time.Microsecond):
+			case <-resetTimer(&waitTimer, 250*time.Microsecond).C:
 			}
 		}
 	}

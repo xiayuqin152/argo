@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/ptyd"
 )
@@ -132,7 +133,7 @@ func TestManualTerminalStateRules(t *testing.T) {
 	generic := func(info ptyd.Info) terminalState { return genericTerminalState(info, termSignals{}, now) }
 	check := func(name string, snap model.Snapshot, info ptyd.Info, want state.State, text string) {
 		t.Helper()
-		got, _ := manualTerminalState(snap, info, termSignals{}, generic(info), now)
+		got, _ := manualTerminalState(snap, providers.ManualSession{}, info, termSignals{}, generic(info), now)
 		if got.State != want || got.StateText != text {
 			t.Errorf("%s: %+v, want %s %s", name, got, want, text)
 		}
@@ -152,12 +153,12 @@ func TestManualTerminalStateRules(t *testing.T) {
 	check("interrupted final question", question, bell, state.Done, "已中断")
 	check("no turn yet", model.Snapshot{Agents: []model.Agent{{ID: "s", Status: model.Unknown}}}, bell, state.Done, "已完成")
 	asked := model.Snapshot{Agents: []model.Agent{{ID: "s", Status: model.Active, StatusAt: at(-time.Second), Ask: &model.Ask{Kind: "question", Text: "继续吗？", Options: []string{"是", "否"}, At: at(-time.Second)}}}}
-	got, ask := manualTerminalState(asked, ptyd.Info{}, termSignals{}, terminalState{}, now)
+	got, ask := manualTerminalState(asked, providers.ManualSession{}, ptyd.Info{}, termSignals{}, terminalState{}, now)
 	if got.State != state.Waiting || ask == nil || ask.Text != "继续吗？" || len(ask.Options) != 2 {
 		t.Fatalf("ask: %+v %+v", got, ask)
 	}
 	failed := model.Snapshot{Agents: []model.Agent{{ID: "s", Status: model.Failed, Upstream: true, StatusAt: at(-time.Second)}}}
-	if got, _ := manualTerminalState(failed, bell, termSignals{}, generic(bell), now); got.State != state.Error || got.StateText != "上游出错" {
+	if got, _ := manualTerminalState(failed, providers.ManualSession{}, bell, termSignals{}, generic(bell), now); got.State != state.Error || got.StateText != "上游出错" {
 		t.Fatalf("error: %+v", got)
 	}
 }

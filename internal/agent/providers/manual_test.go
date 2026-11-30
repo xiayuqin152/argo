@@ -138,9 +138,27 @@ func TestDetectManualClaudeSessionFromProcessRecord(t *testing.T) {
 	save()
 	s, ok := DetectManualSession("claude", procs)
 	if !ok || s.ID != a || s.PID != pid || s.ProcessStart != start || s.Binding != "process-session-file" || !paths.SameDir(s.CWD, cwd) ||
-		s.Title != "live-record-title" || s.Usage.Model != "live-record-model" {
+		s.Title != "live-record-title" || s.Usage.Model != "live-record-model" || s.ProcessStatus != "idle" {
 		t.Fatalf("CLI without session argv/fd must bind its own registry: %+v %v", s, ok)
 	}
+	// Process status ("busy"|"idle") and statusUpdatedAt/updatedAt are decoded.
+	busyAt := time.Date(2026, 11, 30, 12, 34, 56, 789000000, time.UTC)
+	record["status"] = "busy"
+	record["statusUpdatedAt"] = busyAt.UnixMilli()
+	save()
+	if s, ok := BindManualSession("claude", procs); !ok || s.ProcessStatus != "busy" || !s.ProcessStatusAt.Equal(busyAt) {
+		t.Fatalf("busy status with statusUpdatedAt: %+v %v", s, ok)
+	}
+	delete(record, "statusUpdatedAt")
+	updatedAt := time.Date(2026, 11, 30, 12, 35, 10, 0, time.UTC)
+	record["status"] = "idle"
+	record["updatedAt"] = updatedAt.Format(time.RFC3339)
+	save()
+	if s, ok := BindManualSession("claude", procs); !ok || s.ProcessStatus != "idle" || !s.ProcessStatusAt.Equal(updatedAt) {
+		t.Fatalf("idle status with updatedAt RFC3339: %+v %v", s, ok)
+	}
+	delete(record, "updatedAt")
+	record["status"] = "idle"
 	// A registry update, as /clear or /resume does, overrides stale launch argv.
 	record["sessionId"] = b
 	save()

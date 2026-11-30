@@ -181,3 +181,137 @@ func TestTerminalChatInputRechecksIdentityBeforeEnter(t *testing.T) {
 		t.Fatal("draft guard wrote into PTY")
 	}
 }
+
+func TestManualAgentPasteOnlyAppendsIntoTerminalDraft(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	sid := "82111111-2222-4333-8444-666666666666"
+	log := filepath.Join(e.home, "manual-paste.log")
+	cli := filepath.Join(e.home, "bin", "claude")
+	writeExec(t, cli, "#!/bin/sh\nstty raw -echo\ncat > \""+log+"\"\n")
+	write(t, providers.ClaudeTranscriptPath(filepath.Join(e.home, ".claude"), root, sid), `{"type":"user","sessionId":"`+sid+`","cwd":"`+root+`","message":{"content":"hello"}}`+"\n")
+	var term terminalView
+	e.api("POST", "/api/terminals", map[string]any{"ws": ws, "cwd": root}, &term)
+	e.api("POST", "/api/terminals/"+term.ID+"/input", map[string]any{"data": cli + " --session-id " + sid + "\n"}, nil)
+	waitUnmanaged(t, e, term.ID, func(u *terminalUnmanaged) bool { return u.Session != nil })
+	info, _ := e.s.PTY.Get(term.ID)
+	target := e.s.unmanagedOf(info).identity
+
+	singleDraft := ptyd.Screen{Lines: []string{"", "❯ 先修复下这个吧"}, CursorX: 18, CursorY: 1}
+	dialog := ptyd.Screen{Lines: []string{"Do you want to proceed?", "❯ 1. Yes", "  2. No"}, CursorX: 4, CursorY: 1}
+
+	stubScreen(t, singleDraft, nil)
+	paste1 := ps + "/tmp/uploads/one.png " + pe
+	if w := e.do("POST", "/api/terminals/"+term.ID+"/input", map[string]any{
+		"data": paste1, "submit": false, "guard": true, "target": target,
+	}, bearer); w.Code != http.StatusOK {
+		t.Fatalf("paste-only into active draft failed: %d %s", w.Code, w.Body)
+	}
+	waitLog(t, log, paste1)
+
+	// Submit=true still refuses when the terminal holds an unsent draft.
+	if w := e.do("POST", "/api/terminals/"+term.ID+"/input", map[string]any{
+		"data": ps + "complete message" + pe, "submit": true, "guard": true, "target": target,
+	}, bearer); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "还没发出") {
+		t.Fatalf("submit=true into draft was not refused: %d %s", w.Code, w.Body)
+	}
+
+	// A dialog on screen still refuses even submit=false pastes.
+	stubScreen(t, dialog, nil)
+	if w := e.do("POST", "/api/terminals/"+term.ID+"/input", map[string]any{
+		"data": ps + "/tmp/uploads/blocked.png " + pe, "submit": false, "guard": true, "target": target,
+	}, bearer); w.Code != http.StatusConflict {
+		t.Fatalf("paste-only into dialog was not refused: %d %s", w.Code, w.Body)
+	}
+	stayLog(t, log, paste1, 150*time.Millisecond)
+}
+
+func TestManualAgentPasteOnlyMultiLineAndShiftEnterDrafts(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	rule := "────────────────────────────────────────────────────────────────────────────────"
+	please := "please please please please please please please please please please please"
+	for _, tc := range []struct {
+		engine  string
+		screens []struct {
+			name   string
+			screen ptyd.Screen
+		}
+		working ptyd.Screen
+	}{
+		{
+			engine: "claude",
+			screens: []struct {
+				name   string
+				screen ptyd.Screen
+			}{
+				{"wrapped draft", ptyd.Screen{Lines: []string{rule, "❯ " + please, "  please please", rule}, CursorX: 15, CursorY: 2}},
+				{"multi-line draft", ptyd.Screen{Lines: []string{rule, "❯ first line", "  second line", rule}, CursorX: 13, CursorY: 2}},
+				{"Shift+Enter blank row", ptyd.Screen{Lines: []string{rule, "❯ first line", "  ", rule}, CursorX: 2, CursorY: 2}},
+			},
+			working: ptyd.Screen{Lines: []string{"", "❯ ", "  working…"}, CursorX: 10, CursorY: 2},
+		},
+		{
+			engine: "codex",
+			screens: []struct {
+				name   string
+				screen ptyd.Screen
+			}{
+				{"wrapped draft", ptyd.Screen{Lines: []string{"› " + please, "  please please", ""}, CursorX: 15, CursorY: 1}},
+				{"multi-line draft", ptyd.Screen{Lines: []string{"› first line", "  second line", "", "  gpt-5.1-codex-mini default"}, CursorX: 13, CursorY: 1}},
+				{"Shift+Enter blank row", ptyd.Screen{Lines: []string{"› first line", "  "}, CursorX: 2, CursorY: 1}},
+			},
+			working: ptyd.Screen{Lines: []string{"", "› ", "  working…"}, CursorX: 10, CursorY: 2},
+		},
+	} {
+		t.Run(tc.engine, func(t *testing.T) {
+			e := newEnv(t)
+			root, _ := e.repos()
+			ws := e.workspace(root)
+			log := filepath.Join(e.home, tc.engine+"-multi.log")
+			cli := filepath.Join(e.home, "bin", tc.engine)
+			writeExec(t, cli, "#!/bin/sh\nstty raw -echo\ncat > \""+log+"\"\n")
+			var term terminalView
+			e.api("POST", "/api/terminals", map[string]any{"ws": ws, "cwd": root}, &term)
+			e.api("POST", "/api/terminals/"+term.ID+"/input", map[string]any{"data": cli + "\n"}, nil)
+			waitUnmanaged(t, e, term.ID, func(u *terminalUnmanaged) bool { return u.Engine == tc.engine })
+			waitFile(t, log)
+
+			wantLog := ""
+			for i, sc := range tc.screens {
+				stubScreen(t, sc.screen, nil)
+				paste := ps + "/tmp/uploads/" + tc.engine + "-" + string(rune('a'+i)) + ".png " + pe
+				if w := e.do("POST", "/api/terminals/"+term.ID+"/input", map[string]any{
+					"data": paste, "submit": false, "guard": true,
+				}, bearer); w.Code != http.StatusOK {
+					t.Fatalf("%s paste-only failed: %d %s", sc.name, w.Code, w.Body)
+				}
+				wantLog += paste
+				waitLog(t, log, wantLog)
+
+				// submit=true must still be refused on continuation rows.
+				if w := e.do("POST", "/api/terminals/"+term.ID+"/input", map[string]any{
+					"data": ps + "should not submit" + pe, "submit": true, "guard": true,
+				}, bearer); w.Code != http.StatusConflict {
+					t.Fatalf("%s submit=true was not refused: %d %s", sc.name, w.Code, w.Body)
+				}
+			}
+
+			// "  working…" below an empty prompt must be refused for both submit=false and submit=true.
+			stubScreen(t, tc.working, nil)
+			for _, submit := range []bool{false, true} {
+				if w := e.do("POST", "/api/terminals/"+term.ID+"/input", map[string]any{
+					"data": ps + "blocked" + pe, "submit": submit, "guard": true,
+				}, bearer); w.Code != http.StatusConflict {
+					t.Fatalf("working status submit=%v was not refused: %d %s", submit, w.Code, w.Body)
+				}
+			}
+			stayLog(t, log, wantLog, 150*time.Millisecond)
+		})
+	}
+}

@@ -1,0 +1,512 @@
+package server
+
+import (
+	"errors"
+	"net/http"
+	"slices"
+	"time"
+
+	"loom/internal/ptyd"
+)
+
+func queueFail(w http.ResponseWriter, err error) {
+	var held errHeld
+	if errors.As(err, &held) {
+		writeError(w, http.StatusConflict, err)
+		return
+	}
+	agentFail(w, err)
+}
+
+// queueOf loads run's queue and its current target for a handler.
+func (s *Server) queueOf(run string) (*runQueue, target, map[string]ptyd.Info, error) {
+	q, err := s.queue.get(run)
+	if err != nil {
+		return nil, target{}, nil, err
+	}
+	terms, err := s.agentTerminals()
+	if err != nil {
+		s.queue.release(run, q)
+		return nil, target{}, nil, err
+	}
+	t, err := s.queue.targetOf(run, terms)
+	if err != nil && !errors.Is(err, errNoAgent) {
+		s.queue.release(run, q)
+		return nil, target{}, nil, err
+	}
+	return q, t, terms, nil
+}
+
+func (s *Server) getQueue(w http.ResponseWriter, r *http.Request) {
+	run := r.PathValue("run")
+	q, t, _, err := s.queueOf(run)
+	if err != nil {
+		queueFail(w, err)
+		return
+	}
+	defer s.queue.release(run, q)
+	q.mu.Lock()
+	v := s.queue.view(run, q, t)
+	q.mu.Unlock()
+	s.writeQueueResponse(w, r, run, v)
+}
+
+func (s *Server) postQueue(w http.ResponseWriter, r *http.Request) {
+	req := queueRequest(r)
+	body := req.Body
+	// A waiter in the short cache may arrive here after the first request
+	// failed after input. Recheck durable state before target validation.
+	if s.replayQueueAttempt(w, r) {
+		return
+	}
+
+	caller := cliCallerFrom(r.Context())
+	limit := 0
+	if caller.Agent {
+		limit = agentPendingMax
+	}
+	requestID := ""
+	if req.Metadata != nil {
+		requestID = req.Metadata.ItemID
+	}
+
+	var target *terminalAgentIdentity
+	if body.Target != nil {
+		m, err := s.agents.manifest(r.PathValue("run"))
+		if err != nil {
+			queueFail(w, err)
+			return
+		}
+		if !body.Target.Matches(managedOrigin(m)) {
+			writeError(w, http.StatusConflict, errWakeOrigin)
+			return
+		}
+		origin := managedOrigin(m)
+		target = &origin
+	}
+	if caller.Agent && !body.NotBefore.IsZero() {
+		// Enqueue is allowed for an ended run, including one whose native
+		// session is not known. Preserve that missing identity as a constraint;
+		// delivery must reject it, never bind it to a later conversation.
+		man, err := s.agents.manifest(r.PathValue("run"))
+		if err != nil {
+			queueFail(w, err)
+			return
+		}
+		origin := managedOrigin(man)
+		target = &origin
+	}
+	res, err := s.Deliver(r.PathValue("run"), *body.Text, DeliverOptions{ID: requestID, attempt: req.Metadata, legacyAttemptID: req.LegacyID, Submit: body.Submit, Source: body.Source, When: body.When, NotBefore: body.NotBefore, Readonly: body.Readonly, User: !caller.Agent, MaxPending: limit, Target: target})
+	if err != nil {
+		queueFail(w, err)
+		return
+	}
+	s.writeQueueResponse(w, r, r.PathValue("run"), res)
+}
+
+// editQueue runs change on run's locked queue, saves it and answers with the
+// queue view; change returns a client error to refuse.
+func (s *Server) editQueue(w http.ResponseWriter, r *http.Request, change func(q *runQueue) error) {
+	run := r.PathValue("run")
+	q, t, terms, err := s.queueOf(run)
+	if err != nil {
+		queueFail(w, err)
+		return
+	}
+	defer s.queue.release(run, q)
+	q.mu.Lock()
+	before := append([]queueItem{}, q.doc.Items...)
+	beforeHidden := slices.Clone(q.hidden)
+	if err := change(q); err != nil {
+		q.doc.Items = before
+		q.hidden = beforeHidden
+		q.mu.Unlock()
+		var held errHeld
+		switch {
+		case errors.Is(err, errDelivered):
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error(), "delivered": true})
+		case errors.Is(err, errNoItem):
+			writeError(w, http.StatusNotFound, err)
+		case errors.Is(err, errQueueChanged), errors.As(err, &held):
+			writeError(w, http.StatusConflict, err)
+		default:
+			fail(w, err)
+		}
+		return
+	}
+	if err := q.save(run); err != nil {
+		q.doc.Items = before
+		q.hidden = beforeHidden
+		q.mu.Unlock()
+		fail(w, err)
+		return
+	}
+	v := s.queue.view(run, q, t)
+	q.mu.Unlock()
+	s.queue.changed(run, terms)
+	s.writeQueueResponse(w, r, run, v)
+}
+
+var (
+	errNoItem       = errors.New("这条排队消息不存在")
+	errDelivered    = errors.New("这条消息已经送达")
+	errQueueChanged = errors.New("排队消息已经变了，请刷新后再排序")
+)
+
+func (s *Server) putQueueItem(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Text   *string `json:"text"`
+		Submit *bool   `json:"submit"`
+	}
+	if err := decode(r, queueMaxBody, &body); err != nil {
+		fail(w, err)
+		return
+	}
+	id := r.PathValue("id")
+	s.editQueue(w, r, func(q *runQueue) error {
+		i := indexOf(q.doc.Items, id)
+		if i < 0 {
+			return errNoItem
+		}
+		it := q.doc.Items[i]
+		if it.Native != nil {
+			return errHeld{nativeReadOnly}
+		}
+		if it.DeliveryUnknown != "" {
+			return errHeld{unknownDeliveryHold(it)}
+		}
+		if it.Pasted != nil {
+			return errHeld{"这条已粘进 Agent 的输入框，不能再改：撤回后重新发送"}
+		}
+		if body.Text != nil {
+			text, err := checkQueueText(*body.Text)
+			if err != nil {
+				return err
+			}
+			it.Text = text
+		}
+		if body.Submit != nil {
+			it.Submit = *body.Submit
+		}
+		it.Updated = time.Now().UTC()
+		if f := q.doc.Native; f != nil && f.Item == id {
+			q.doc.Native = nil // an edited message gets a fresh try
+		}
+		items := append([]queueItem{}, q.doc.Items...)
+		items[i] = it
+		q.doc.Items = items
+		return nil
+	})
+}
+
+func (s *Server) deleteQueueItem(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	run := r.PathValue("run")
+	s.editQueue(w, r, func(q *runQueue) error {
+		if i := indexOf(q.doc.Items, id); i >= 0 {
+			if q.doc.Items[i].Native != nil {
+				return errHeld{nativeReadOnly}
+			}
+			q.retainQueueAttempt(q.doc.Items[i], false, "此消息的 Argo 记录已移除；没有重新发送")
+			q.doc.Items = append(append([]queueItem{}, q.doc.Items[:i]...), q.doc.Items[i+1:]...)
+			return nil
+		}
+		if q.laterErr != "" {
+			// It may be one of the scheduled messages loomd cannot read.
+			return errHeld{q.laterErr + "；没有撤回"}
+		}
+		i := indexOf(q.later, id)
+		if i < 0 {
+			if slices.Contains(q.doc.Sent, id) {
+				return errDelivered
+			}
+			return errNoItem
+		}
+		old := q.later
+		q.retainQueueAttempt(old[i], false, "此定时消息已撤回，没有发送")
+		q.later = append(append([]queueItem{}, old[:i]...), old[i+1:]...)
+		if err := q.saveLater(run); err != nil {
+			q.later = old
+			return err
+		}
+		return nil
+	})
+}
+
+func (s *Server) clearQueue(w http.ResponseWriter, r *http.Request) {
+	// AG-16: the page sends the ids it asked about; a message queued after
+	// the question stays. The ids are required (BG76-02).
+	var body struct {
+		IDs *[]string `json:"ids"`
+	}
+	if r.ContentLength != 0 {
+		if err := decode(r, 1<<16, &body); err != nil {
+			fail(w, err)
+			return
+		}
+	}
+	if body.IDs == nil {
+		fail(w, invalid("缺少 ids：清空只撤回列出的消息"))
+		return
+	}
+	gone := func(it queueItem) bool { return slices.Contains(*body.IDs, it.ID) }
+	run := r.PathValue("run")
+	s.editQueue(w, r, func(q *runQueue) error {
+		for _, it := range q.doc.Items {
+			if it.Native != nil && gone(it) {
+				return errHeld{nativeReadOnly}
+			}
+		}
+
+		for _, items := range [][]queueItem{q.doc.Items, q.later} {
+			for _, it := range items {
+				if gone(it) {
+					q.retainQueueAttempt(it, false, "此消息的 Argo 记录已移除；没有重新发送")
+				}
+			}
+		}
+		if q.laterErr == "" {
+			old := q.later
+			q.later = slices.DeleteFunc(slices.Clone(old), gone)
+			if len(q.later) != len(old) {
+				if err := q.saveLater(run); err != nil {
+					q.later = old
+					return err
+				}
+			}
+		}
+		q.doc.Items = slices.DeleteFunc(slices.Clone(q.doc.Items), gone)
+		if q.doc.Items == nil {
+			q.doc.Items = []queueItem{}
+		}
+		return nil
+	})
+}
+
+func (s *Server) reorderQueue(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Order []string `json:"order"`
+	}
+	if err := decode(r, 1<<16, &body); err != nil {
+		fail(w, err)
+		return
+	}
+	s.editQueue(w, r, func(q *runQueue) error {
+		if why := q.nativeUnknownHold(); why != "" {
+			return errHeld{why}
+		}
+		if len(body.Order) != len(q.doc.Items) {
+			return errQueueChanged
+		}
+		out := make([]queueItem, 0, len(body.Order))
+		seen := map[string]bool{}
+		for _, id := range body.Order {
+			i := indexOf(q.doc.Items, id)
+			if i < 0 || seen[id] {
+				return errQueueChanged
+			}
+			seen[id] = true
+			out = append(out, q.doc.Items[i])
+		}
+		for i, it := range q.doc.Items {
+			if it.Native != nil && out[i].ID != it.ID {
+				return errHeld{nativeReadOnly}
+			}
+		}
+		if p := q.pastedHead(); p != nil && out[0].ID != p.ID {
+			return errHeld{pastedHold}
+		}
+		q.doc.Items = out
+		return nil
+	})
+}
+
+// sendQueue is 「立即发送」: one item (id) or all of them, in order, while
+// the Agent works or is idle — but never into a terminal that no longer runs
+// it, nor into a question waiting on the user (nowHold).
+func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
+	run := r.PathValue("run")
+	q, t, terms, err := s.queueOf(run)
+	if err != nil {
+		queueFail(w, err)
+		return
+	}
+	defer s.queue.release(run, q)
+	if hold := nowHold(t); hold != "" {
+		writeError(w, http.StatusConflict, errors.New(hold))
+		return
+	}
+	q.mu.Lock()
+	if q.interrupting {
+		q.mu.Unlock()
+		writeError(w, http.StatusConflict, errors.New("「打断并发送」还在进行，稍后再试"))
+		return
+	}
+	if q.switchingModel {
+		q.mu.Unlock()
+		writeError(w, http.StatusConflict, errors.New(modelSwitchHold))
+		return
+	}
+	n, err := func() (int, error) {
+		if !q.doc.HeldAt.IsZero() {
+			// 「立即发送」 is the user's go-ahead after 「打断」.
+			q.releaseHold(t)
+			if err := q.save(run); err != nil {
+				return 0, err
+			}
+		}
+		n := 0
+		for {
+			i := 0
+			if id != "" {
+				if i = indexOf(q.doc.Items, id); i < 0 {
+					return n, errNoItem
+				}
+			} else {
+				i = slices.IndexFunc(q.doc.Items, func(it queueItem) bool { return !it.nativeAccepted() })
+				if i < 0 {
+					return n, nil
+				}
+			}
+			it := q.doc.Items[i]
+			if it.Native != nil {
+				return n, errHeld{nativeReadOnly + ": " + it.Native.Note}
+			}
+			if why := q.nativeUnknownHold(); why != "" {
+				return n, errHeld{why}
+			}
+			if it.DeliveryUnknown != "" {
+				return n, errHeld{unknownDeliveryHold(it)}
+			}
+			if it.Target != nil {
+				if err := s.queue.checkIdentity(t, it); errors.Is(err, errWakeOrigin) {
+					if err := s.queue.discardSession(run, q, it, err); err != nil {
+						return n, err
+					}
+					return n, errWakeOrigin
+				}
+			}
+			if p := q.pastedHead(); p != nil && p.ID != it.ID {
+				return n, errHeld{pastedHold} // it would join the pasted text
+			}
+			// After a failed native hand-off, 「立即发送」 is the user's way out:
+			// it pastes, as the hold says. A pasted message gets its Enter.
+			var handled bool
+			var nativeErr error
+			if it.Pasted != nil {
+				out, err := s.queue.enterPasted(q, t, it)
+				if err != nil {
+					if errors.Is(err, errAgentInputUnknown) {
+						q.markUnknown(it, err)
+						return n, errors.Join(err, q.save(run))
+					}
+					return n, err
+				}
+				if out { // sent from the terminal meanwhile: already taken out
+					n++
+					if err := q.save(run); err != nil || id != "" {
+						return n, err
+					}
+					continue
+				}
+				handled = true
+			} else if f := q.doc.Native; f == nil || f.Item != it.ID {
+				handled, nativeErr = s.queue.native(run, q, t, it)
+			}
+			if errors.Is(nativeErr, errWakeOrigin) {
+				if err := s.queue.discardSession(run, q, it, nativeErr); err != nil {
+					return n, err
+				}
+				return n, nativeErr
+			}
+			if nativeErr != nil {
+				return n, nativeErr
+			}
+			if f := q.doc.Native; f != nil && f.Item == it.ID {
+				q.doc.Native = nil
+			}
+			if handled && q.doc.Items[i].Native != nil {
+				if id != "" {
+					return n, nil
+				}
+				continue
+			}
+			if handled {
+				q.submitted(t)
+			} else if err := s.queue.write(q, t, it); err != nil {
+				if errors.Is(err, errWakeOrigin) {
+					if serr := s.queue.discardSession(run, q, it, err); serr != nil {
+						return n, serr
+					}
+					return n, err
+				}
+				if errors.Is(err, errAgentInputUnknown) {
+					q.markUnknown(it, err)
+					return n, errors.Join(err, q.save(run))
+				}
+				var noEnter errNoEnter
+				if errors.As(err, &noEnter) {
+					// Pasted without its Enter: used up, not sent again.
+					if err := q.completePTY(run, it, false, noEnter.msg); err != nil {
+						return n + 1, err
+					}
+					return n + 1, errHeld{noEnter.msg}
+				}
+				var notAt errNotAtPrompt
+				if errors.As(err, &notAt) {
+					return n, errHeld{notAt.msg + "，没有写入"}
+				}
+				return n, err
+			}
+			n++
+			if err := q.completePTY(run, it, true, ""); err != nil {
+				return n, err
+			}
+			if id != "" {
+				return n, nil
+			}
+		}
+	}()
+	v := s.queue.view(run, q, t)
+	var item *queueItem
+	if i := indexOf(q.doc.Items, id); id != "" && i >= 0 && q.doc.Items[i].Native != nil {
+		row := cloneQueueItem(q.doc.Items[i])
+		item = &row
+	}
+	q.mu.Unlock()
+	s.queue.changed(run, terms)
+	if err != nil {
+		if errors.Is(err, errNoItem) {
+			writeError(w, http.StatusNotFound, err)
+			return
+		}
+		queueFail(w, err) // errDialog: 409, the message stays queued
+		return
+	}
+	s.writeQueueResponse(w, r, run, DeliverResult{Delivered: n > 0, Item: item, Queue: v})
+}
+
+func (s *Server) sendQueueItem(w http.ResponseWriter, r *http.Request) {
+	s.sendQueue(w, r, r.PathValue("id"))
+}
+
+func (s *Server) flushQueue(w http.ResponseWriter, r *http.Request) { s.sendQueue(w, r, "") }
+
+// registerQueue mounts the queue routes.
+func (s *Server) registerQueue(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/agents/{run}/queue", boundedQueueResponse(s.getQueue))
+	mux.HandleFunc("GET /api/agents/{run}/queue/{id}", s.getQueueItem)
+	mux.HandleFunc("POST /api/agents/{run}/queue", boundedQueueResponse(s.queueAttempt(s.idempotent(s.postQueue))))
+
+	mux.HandleFunc("PUT /api/agents/{run}/queue", boundedQueueResponse(s.reorderQueue))
+	mux.HandleFunc("DELETE /api/agents/{run}/queue", boundedQueueResponse(s.clearQueue))
+	mux.HandleFunc("POST /api/agents/{run}/queue/flush", boundedQueueResponse(s.flushQueue))
+	mux.HandleFunc("PUT /api/agents/{run}/queue/{id}", boundedQueueResponse(s.putQueueItem))
+	mux.HandleFunc("DELETE /api/agents/{run}/queue/{id}", boundedQueueResponse(s.deleteQueueItem))
+	mux.HandleFunc("DELETE /api/agents/{run}/queue/{id}/native", boundedQueueResponse(s.hideNativeQueueItem))
+	mux.HandleFunc("POST /api/agents/{run}/queue/{id}/send", boundedQueueResponse(s.sendQueueItem))
+	mux.HandleFunc("GET /api/complete", s.complete)                       // composer @ completion (complete.go)
+	mux.HandleFunc("GET /api/slash-commands", s.slashCommands)            // composer / completion (FT118-01)
+	mux.HandleFunc("GET /api/complete/sessions", s.completeSessionList)   // composer @ sessions (FT177-01)
+	mux.HandleFunc("GET /api/complete/session-ref", s.completeSessionRef) // the picked session's reference block
+}

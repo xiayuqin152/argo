@@ -209,7 +209,7 @@ var observedHooks = []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "
 // untimedTools are tool calls that legitimately last as long as the work they
 // hand off (a member's whole assignment, a question to the user); an open
 // call of these is not a sign of a stuck tool.
-var untimedTools = map[string]bool{"Agent": true, "Task": true, "AskUserQuestion": true}
+var untimedTools = map[string]bool{"Agent": true, "Task": true, "AskUserQuestion": true, "Workflow": true}
 
 // sessionStartSources are the SessionStart sources that begin a session;
 // "compact" and unknown sources are not a new start.

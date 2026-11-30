@@ -93,11 +93,25 @@ type claudeSession struct {
 	main      *claudeFile
 	subs      map[string]*claudeSub
 	runs      map[string]*claudeWorkflowRun // Workflow runs by run id (FT99-01)
+	wfRootMod time.Time                     // cached mtime of subagents/workflows
+	wfRunIDs  []string                      // cached wf_* directory names under subagents/workflows
 }
 
 type claudeSub struct {
-	file  *claudeFile
-	agent model.Agent
+	file        *claudeFile
+	agent       model.Agent
+	metaRead    bool
+	metaMissing bool
+	metaDirMod  time.Time
+	meta        claudeSubMeta
+}
+
+type claudeSubMeta struct {
+	Description   string `json:"description"`
+	AgentType     string `json:"agentType"`
+	ParentAgentID string `json:"parentAgentId"`
+	SpawnDepth    int    `json:"spawnDepth"`
+	Model         string `json:"model"`
 }
 
 // claudeFile is one transcript's read position and the tool calls it has
@@ -137,6 +151,14 @@ type claudeFile struct {
 	replyID string
 	// Workflow calls by tool use id, and by the run id their result named.
 	workflowCalls, workflowRuns map[string]claudeWorkflowCall
+	// workflowTasks maps Workflow taskId -> runId; workflowStates tracks
+	// transcript-level settlements (task-notification, TaskStop).
+	workflowTasks  map[string]string
+	workflowStates map[string]claudeWorkflowState
+	// asyncAgents tracks subagent IDs launched asynchronously by this file.
+	asyncAgents map[string]bool
+	// launchedBackground tracks background task IDs returned by this file's tool results.
+	launchedBackground map[string]bool
 	// seenCommands deduplicates user prompts across uuid/source_uuid/delivery_id.
 	seenCommands map[string]bool
 }
@@ -147,7 +169,7 @@ type claudeHookFailures struct {
 }
 
 func newClaudeFile(path string) *claudeFile {
-	return &claudeFile{jsonl: jsonlFile{path: path, maxSize: 32 << 20, acceptLarge: claudeLargeRecord}, toolTitles: map[string]string{}, taskUpdates: map[string]object{}, edits: map[string][]model.Change{}, asks: map[string]bool{}, launchCalls: map[string]string{}, dispatchCalls: map[string]bool{}, ephemeralCalls: map[string]ephemeralCall{}, backgroundCalls: map[string]model.BackgroundTask{}, calls: map[string]string{}, shellCalls: map[string]shellCall{}, stopCalls: map[string]string{}, backgroundChanges: map[string]time.Time{}, searches: map[string]model.Entry{}}
+	return &claudeFile{jsonl: jsonlFile{path: path, maxSize: 32 << 20, acceptLarge: claudeLargeRecord}, toolTitles: map[string]string{}, taskUpdates: map[string]object{}, edits: map[string][]model.Change{}, asks: map[string]bool{}, launchCalls: map[string]string{}, dispatchCalls: map[string]bool{}, ephemeralCalls: map[string]ephemeralCall{}, backgroundCalls: map[string]model.BackgroundTask{}, calls: map[string]string{}, shellCalls: map[string]shellCall{}, stopCalls: map[string]string{}, backgroundChanges: map[string]time.Time{}, searches: map[string]model.Entry{}, workflowTasks: map[string]string{}, workflowStates: map[string]claudeWorkflowState{}, asyncAgents: map[string]bool{}, launchedBackground: map[string]bool{}}
 }
 
 func newClaudeSession(path string, root model.Agent, since time.Time) *claudeSession {
@@ -160,7 +182,7 @@ func newClaudeSession(path string, root model.Agent, since time.Time) *claudeSes
 func claudeRecord(prefix []byte) bool {
 	t := append(leadingTypes(prefix, claudeAttachmentDescend), "")
 	switch t[0] {
-	case "", "assistant", "user", "system":
+	case "", "assistant", "user", "system", "queue-operation":
 		return true
 	case "custom-title", "ai-title", "summary":
 		// Session titles kept by the CLI itself; no conversation content.
@@ -247,6 +269,10 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 	}
 	// Native subagent transcripts live below this exact root session directory.
 	dir := filepath.Join(filepath.Dir(path), strings.TrimSuffix(filepath.Base(path), ".jsonl"), "subagents")
+	var subDirMod time.Time
+	if dirInfo, statErr := os.Stat(dir); statErr == nil && dirInfo.IsDir() {
+		subDirMod = dirInfo.ModTime()
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil && !os.IsNotExist(err) {
 		s.Warnings = append(s.Warnings, "子 Agent 记录："+err.Error())
@@ -259,7 +285,7 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 			continue
 		}
 		id := strings.TrimSuffix(strings.TrimPrefix(e.Name(), "agent-"), ".jsonl")
-		c.readSub(s, id, filepath.Join(dir, e.Name()))
+		c.readSub(s, id, filepath.Join(dir, e.Name()), subDirMod)
 	}
 	// Workflow runs keep their agents one level deeper (FT99-01).
 	if ctx != nil && ctx.Err() != nil {
@@ -271,7 +297,7 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 	}
 	readHooks(m, s, &state.hooks)
 	c.main.reconcileBackground(&s.Agents[0], state.hooks.events)
-	c.settleWorkflows(s)
+	c.settleWorkflows(s, state.hooks.events)
 	s.HookFailure, s.UserHookFailures = c.hookFailures(m, state.hooks.events)
 	loadClaudeTasks(m, s)
 	launches := slices.Clone(c.main.launches)
@@ -290,7 +316,7 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 }
 
 // readSub parses a subagent transcript into c.subs[id] and merges it into s.
-func (c *claudeSession) readSub(s *model.Snapshot, id, source string) {
+func (c *claudeSession) readSub(s *model.Snapshot, id, source string, dirMod time.Time) {
 	sub := c.subs[id]
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
@@ -314,16 +340,59 @@ func (c *claudeSession) readSub(s *model.Snapshot, id, source string) {
 	if err != nil {
 		s.Warnings = append(s.Warnings, "子 Agent "+model.Clip(id, 12)+"："+err.Error())
 	}
+	if !sub.metaRead && (!sub.metaMissing || (!dirMod.IsZero() && !dirMod.Equal(sub.metaDirMod))) {
+		metaPath := strings.TrimSuffix(source, ".jsonl") + ".meta.json"
+		b, readErr := os.ReadFile(metaPath)
+		if readErr == nil {
+			var meta claudeSubMeta
+			if json.Unmarshal(b, &meta) == nil {
+				sub.meta = meta
+				sub.metaRead = true
+				sub.metaMissing = false
+			}
+		} else if os.IsNotExist(readErr) {
+			sub.metaMissing = true
+			sub.metaDirMod = dirMod
+		}
+	}
+	c.mergeSub(s, id, sub)
+}
+
+func (c *claudeSession) mergeSub(s *model.Snapshot, id string, sub *claudeSub) {
+	if sub == nil {
+		return
+	}
 	a := cloneAgents([]model.Agent{sub.agent})[0]
 	a.Name = id
 	if title := c.links[id]; title != "" {
 		a.Name = title
 		a.Task = title
 	}
+	if sub.metaRead {
+		if desc := model.Clip(model.OneLine(sub.meta.Description), 100); desc != "" {
+			if a.Name == id || a.Name == "" {
+				a.Name = desc
+			}
+			if a.Task == "" {
+				a.Task = desc
+			}
+		}
+		if kind := model.Clip(model.OneLine(sub.meta.AgentType), 60); kind != "" {
+			a.Kind = kind
+		}
+		if sub.meta.ParentAgentID != "" {
+			a.ParentID = sub.meta.ParentAgentID
+		}
+		if a.Usage.Model == "" && sub.meta.Model != "" {
+			a.Usage.Model = model.Clip(model.OneLine(sub.meta.Model), 120)
+		}
+	}
 	if existing := agentByID(s, id); existing != nil {
 		old := *existing
-		a.Task = old.Task
-		if old.Name != "" {
+		if old.Task != "" {
+			a.Task = old.Task
+		}
+		if old.Name != "" && old.Name != id {
 			a.Name = old.Name
 		}
 		if !old.StatusAt.Before(a.StatusAt) && old.Status != model.Unknown {
@@ -436,6 +505,23 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 	if f.claudeTitles.apply(o) {
 		return
 	}
+	if role == "queue-operation" {
+		if str(o["operation"]) != "enqueue" {
+			return
+		}
+		stamp := claudeRecordTime(o)
+		if !after.IsZero() && (stamp.IsZero() || stamp.Before(after)) {
+			return
+		}
+		text := str(o["content"])
+		if text == "" {
+			text = contentText(o["content"])
+		}
+		if n, ok := parseClaudeNotification(text); ok {
+			f.applyQueuedNotification(agent, s, n, stamp)
+		}
+		return
+	}
 	if role == "attachment" {
 		att := obj(o["attachment"])
 		switch str(att["type"]) {
@@ -459,10 +545,14 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			if !after.IsZero() && (stamp.IsZero() || stamp.Before(after)) {
 				return
 			}
-			if s != nil {
-				applyClaudeNotification(s, agent.ID, str(att["prompt"]), stamp)
+			text := str(att["prompt"])
+			if n, ok := parseClaudeNotification(text); ok {
+				f.settleWorkflowNotification(n, stamp)
 			}
-			f.endBackground(agent, str(att["prompt"]), stamp)
+			if s != nil {
+				applyClaudeNotification(s, agent.ID, text, stamp)
+			}
+			f.endBackground(agent, text, stamp)
 			return
 		}
 		if p, ok := claudeQueuedPrompt(o); ok {
@@ -586,6 +676,9 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		if text == "" {
 			text = contentText(content)
 		}
+		if n, ok := parseClaudeNotification(text); ok {
+			f.settleWorkflowNotification(n, stamp)
+		}
 		if s != nil {
 			applyClaudeNotification(s, agent.ID, text, stamp)
 		}
@@ -656,22 +749,23 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		case "tool_use":
 			name := str(c["name"])
 			in := obj(c["input"])
+			callID := str(c["id"])
 			if name == "Bash" {
-				noteCommandEffect(agent, str(c["id"]), str(in["command"]), stamp)
-				f.backgroundCalls[str(c["id"])] = model.BackgroundTask{Description: firstNonEmpty(str(in["description"]), str(in["command"])), Started: stamp}
-				f.shellCalls[str(c["id"])] = shellCall{command: str(in["command"]), cwd: firstNonEmpty(str(o["cwd"]), agent.Cwd)}
+				noteCommandEffect(agent, callID, str(in["command"]), stamp)
+				f.shellCalls[callID] = shellCall{command: str(in["command"]), cwd: firstNonEmpty(str(o["cwd"]), agent.Cwd)}
 				if cmd, ok := claudeBashCommand(c, stamp, firstNonEmpty(str(o["cwd"]), agent.Cwd)); ok {
 					agent.Commands.Start(cmd)
 				}
 			}
 			if name == "KillShell" || name == "TaskStop" {
-				f.stopCalls[str(c["id"])] = firstNonEmpty(str(in["shell_id"]), str(in["task_id"]))
+				f.stopCalls[callID] = firstNonEmpty(str(in["shell_id"]), str(in["task_id"]), str(in["taskId"]))
 			}
 			model.SetAgentStatus(agent, model.Active, stamp)
 			activity := claudeToolActivity(name, in)
 			agent.Act(activity, stamp)
-			f.calls[str(c["id"])] = activity
-			agent.Wakeup = claudeWakeup(name, str(c["id"]), in, stamp)
+			f.calls[callID] = activity
+			f.backgroundCalls[callID] = model.BackgroundTask{Description: firstNonEmpty(str(in["description"]), str(in["command"]), activity), Started: stamp}
+			agent.Wakeup = claudeWakeup(name, callID, in, stamp)
 			if name == "WebSearch" {
 				f.searches[str(c["id"])] = model.Entry{Time: stamp, Text: activity}
 			}
@@ -744,22 +838,47 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 				}
 				agent.Result(r)
 			}
-			if task, ok := f.backgroundCalls[callID]; ok {
+			task, hadBgCall := f.backgroundCalls[callID]
+			if hadBgCall {
 				delete(f.backgroundCalls, callID)
-				if id := str(result["backgroundTaskId"]); id != "" {
-					if agent.Background == nil {
-						agent.Background = map[string]model.BackgroundTask{}
-					}
-					task.Output = claudeTaskOutput(f.jsonl.path, resultText(c["content"]), id)
-					agent.Background[id] = task
-					f.backgroundChanges[id] = stamp
+			}
+			if id := str(result["backgroundTaskId"]); id != "" && !failed {
+				if !hadBgCall {
+					task = model.BackgroundTask{Description: firstNonEmpty(str(result["description"]), id), Started: stamp}
 				}
+				if agent.Background == nil {
+					agent.Background = map[string]model.BackgroundTask{}
+				}
+				task.Output = claudeTaskOutput(f.jsonl.path, resultText(c["content"]), id)
+				agent.Background[id] = task
+				f.backgroundChanges[id] = stamp
+				if f.launchedBackground == nil {
+					f.launchedBackground = map[string]bool{}
+				}
+				f.launchedBackground[id] = true
 			}
 			if id, ok := f.stopCalls[callID]; ok {
 				delete(f.stopCalls, callID)
-				if id != "" {
+				id = firstNonEmpty(id, str(result["task_id"]), str(result["taskId"]), str(result["shell_id"]))
+				if id != "" && !failed {
 					delete(agent.Background, id)
 					f.backgroundChanges[id] = stamp
+					if runID := f.workflowTasks[id]; runID != "" {
+						f.noteWorkflowState(runID, model.WorkflowKilled, stamp)
+					} else if _, isRun := f.workflowRuns[id]; isRun {
+						f.noteWorkflowState(id, model.WorkflowKilled, stamp)
+					}
+					if s != nil {
+						if child := agentByID(s, id); child != nil && child.ID != agent.ID && !child.Status.Ended() {
+							model.SetAgentStatus(child, model.Stopped, stamp)
+						}
+						for i := range s.Tasks {
+							t := &s.Tasks[i]
+							if t.Owner == id && !t.Status.Ended() {
+								model.SetTaskStatus(t, model.Stopped, stamp)
+							}
+						}
+					}
 				}
 			}
 			if edits, ok := f.edits[callID]; ok {
@@ -785,7 +904,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			}
 			delete(f.dispatchCalls, callID)
 			delete(f.shellCalls, callID)
-			f.workflowStarted(callID, str(c["content"])+"\n"+contentText(c["content"]))
+			f.workflowStarted(callID, result, str(c["content"])+"\n"+contentText(c["content"]), stamp)
 			if cli := f.launchCalls[callID]; cli != "" {
 				delete(f.launchCalls, callID)
 				output := str(c["content"]) + "\n" + contentText(c["content"]) + "\n" + str(result["stdout"])
@@ -825,6 +944,12 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			if childID != "" {
 				title := toolTitles[str(c["tool_use_id"])]
 				links[childID] = title
+				if str(result["status"]) == "async_launched" {
+					if f.asyncAgents == nil {
+						f.asyncAgents = map[string]bool{}
+					}
+					f.asyncAgents[childID] = true
+				}
 				if s != nil {
 					child := agentByID(s, childID)
 					if child == nil {
@@ -1078,10 +1203,17 @@ func (f *claudeFile) reply(agent *model.Agent, id, text string, at time.Time) {
 	agent.ReplyAt = at
 }
 
-func (f *claudeFile) endBackground(agent *model.Agent, text string, stamp time.Time) {
+type claudeNotification struct {
+	TaskID    string
+	ToolUseID string
+	Status    string
+}
+
+func parseClaudeNotification(text string) (claudeNotification, bool) {
 	d := xml.NewDecoder(strings.NewReader(text))
-	depth := 0
+	var out claudeNotification
 	inside := false
+	depth := 0
 	for {
 		token, err := d.Token()
 		if err != nil {
@@ -1098,15 +1230,25 @@ func (f *claudeFile) endBackground(agent *model.Agent, text string, stamp time.T
 			}
 			if depth == 1 {
 				switch t.Name.Local {
-				case "task-id":
-					var id string
-					if d.DecodeElement(&id, &t) == nil && id != "" {
-						delete(agent.Background, id)
-						f.backgroundChanges[id] = stamp
+				case "task-id", "tool-use-id", "status":
+					var value string
+					if d.DecodeElement(&value, &t) != nil {
+						return claudeNotification{}, false
 					}
-					return
+					switch t.Name.Local {
+					case "task-id":
+						out.TaskID = strings.TrimSpace(value)
+					case "tool-use-id":
+						out.ToolUseID = strings.TrimSpace(value)
+					case "status":
+						out.Status = strings.TrimSpace(value)
+					}
+					if out.TaskID != "" && out.ToolUseID != "" && out.Status != "" {
+						return out, true
+					}
+					continue
 				case "summary", "result":
-					return
+					return out, out.TaskID != ""
 				}
 			}
 			depth++
@@ -1114,11 +1256,85 @@ func (f *claudeFile) endBackground(agent *model.Agent, text string, stamp time.T
 			if inside {
 				depth--
 				if depth <= 0 || t.Name.Local == "task-notification" {
-					return
+					return out, out.TaskID != ""
 				}
 			}
 		}
 	}
+	return out, out.TaskID != ""
+}
+
+// applyQueuedNotification settles tracked workflows, async subagents, and
+// parent-launched background commands from a queue-operation(enqueue)
+// <task-notification>. Unmatched IDs (such as a subagent's b* bash
+// notifications) are ignored.
+func (f *claudeFile) applyQueuedNotification(agent *model.Agent, s *model.Snapshot, n claudeNotification, stamp time.Time) {
+	if n.TaskID == "" {
+		return
+	}
+	if f.settleWorkflowNotification(n, stamp) {
+		return
+	}
+	if s != nil {
+		if a := agentByID(s, n.TaskID); (a != nil && a.ID != agent.ID) || f.asyncAgents[n.TaskID] {
+			var nativeStatus model.Status
+			switch n.Status {
+			case "completed":
+				nativeStatus = model.Complete
+			case "failed":
+				nativeStatus = model.Failed
+			case "killed", "stopped":
+				nativeStatus = model.Stopped
+			default:
+				return
+			}
+			if a != nil {
+				model.SetAgentStatus(a, nativeStatus, stamp)
+			}
+			for i := range s.Tasks {
+				t := &s.Tasks[i]
+				if len(t.Entries) == 0 || t.Entries[0].Role != "native call" {
+					continue
+				}
+				if n.ToolUseID != "" && t.Entries[0].Text == n.ToolUseID || n.ToolUseID == "" && t.Owner == n.TaskID && !t.Status.Ended() {
+					t.Owner = n.TaskID
+					model.SetTaskStatus(t, nativeStatus, stamp)
+				}
+			}
+			return
+		}
+	}
+	if _, tracked := agent.Background[n.TaskID]; tracked || f.launchedBackground[n.TaskID] {
+		delete(agent.Background, n.TaskID)
+		f.backgroundChanges[n.TaskID] = stamp
+	}
+}
+
+func (f *claudeFile) endBackground(agent *model.Agent, text string, stamp time.Time) {
+	n, ok := parseClaudeNotification(text)
+	if !ok || n.TaskID == "" {
+		return
+	}
+	delete(agent.Background, n.TaskID)
+	f.backgroundChanges[n.TaskID] = stamp
+}
+
+// isBackgroundCommandTask reports whether a Stop hook background_tasks entry
+// represents a background command/monitor (as opposed to a subagent or
+// workflow tracked separately in Snapshot.Agents / Snapshot.Workflows).
+func isBackgroundCommandTask(task HookBackgroundTask) bool {
+	if task.ID == "" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(task.Status)) {
+	case "completed", "failed", "killed", "stopped":
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(task.Type)) {
+	case "subagent", "agent", "local_agent", "remote_agent", "in_process_teammate", "workflow", "local_workflow":
+		return false
+	}
+	return true
 }
 
 // The Stop hook is a complete snapshot. Transcript changes after it still
@@ -1141,7 +1357,7 @@ func (f *claudeFile) reconcileBackground(a *model.Agent, events []HookEvent) {
 	old := a.Background
 	next := map[string]model.BackgroundTask{}
 	for _, task := range *latest.Background {
-		if task.Type != "shell" || task.ID == "" {
+		if !isBackgroundCommandTask(task) || f.workflowTasks[task.ID] != "" || f.asyncAgents[task.ID] {
 			continue
 		}
 		if at := f.backgroundChanges[task.ID]; at.After(latest.Received) {
@@ -1162,58 +1378,11 @@ func (f *claudeFile) reconcileBackground(a *model.Agent, events []HookEvent) {
 }
 
 func applyClaudeNotification(s *model.Snapshot, parent, text string, at time.Time) {
-	d := xml.NewDecoder(strings.NewReader(text))
-	var id, call, status string
-	inside := false
-	depth := 0
-	for {
-		token, err := d.Token()
-		if err != nil {
-			break
-		}
-		switch t := token.(type) {
-		case xml.StartElement:
-			if !inside {
-				if t.Name.Local == "task-notification" {
-					inside = true
-					depth = 1
-				}
-				continue
-			}
-			if depth == 1 {
-				switch t.Name.Local {
-				case "task-id", "tool-use-id", "status":
-					var value string
-					if d.DecodeElement(&value, &t) != nil {
-						return
-					}
-					switch t.Name.Local {
-					case "task-id":
-						id = value
-					case "tool-use-id":
-						call = value
-					case "status":
-						status = value
-					}
-					if id != "" && call != "" && status != "" {
-						goto parsed
-					}
-					continue
-				case "summary", "result":
-					goto parsed
-				}
-			}
-			depth++
-		case xml.EndElement:
-			if inside {
-				depth--
-				if depth <= 0 || t.Name.Local == "task-notification" {
-					goto parsed
-				}
-			}
-		}
+	n, ok := parseClaudeNotification(text)
+	if !ok {
+		return
 	}
-parsed:
+	id, call, status := n.TaskID, n.ToolUseID, n.Status
 	var nativeStatus model.Status
 	switch status {
 	case "completed":

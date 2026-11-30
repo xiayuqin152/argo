@@ -1,9 +1,6 @@
 package server
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -269,16 +266,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	// Validate the complete representation we just built, including capacity,
 	// visibility and ref-derived distances, rather than a task revision. This
 	// saves unchanged response bodies; it still scans and encodes the list.
-	var body bytes.Buffer
-	if err := json.NewEncoder(&body).Encode(out); err != nil {
-		fail(w, err)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "private, no-cache")
-	w.Header().Add("Vary", "Authorization, Cookie")
-	w.Header().Set("ETag", fmt.Sprintf(`"%x"`, sha256.Sum256(body.Bytes())))
-	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body.Bytes()))
+	writeConditionalJSON(w, r, out)
 }
 
 // taskCapacity is FT89-01's machine-wide limit use: every task counts, not

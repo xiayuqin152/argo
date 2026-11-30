@@ -63,6 +63,11 @@ type ManualSession struct {
 	// before it belong to an earlier process (a resumed session). Persistent
 	// identity uses Identity instead of this reader's clock observation.
 	Started time.Time
+	// ProcessStatus is Claude Code's live process status ("busy" or "idle")
+	// decoded from <config>/sessions/<pid>.json, with ProcessStatusAt its
+	// statusUpdatedAt/updatedAt timestamp.
+	ProcessStatus   string
+	ProcessStatusAt time.Time
 }
 
 // Identity binds deferred input to the process and native conversation. The
@@ -508,6 +513,13 @@ func BindManualSession(engine string, procs []ForegroundProcess) (ManualSession,
 	return manualSession(engine, procs, false, nil)
 }
 
+// BindManualSessionWithManaged is BindManualSession while excluding
+// managedSessions from new-transcript discovery (as in DetectManualSession),
+// without performing transcript tail enrichment reads.
+func BindManualSessionWithManaged(engine string, procs []ForegroundProcess, managedSessions ...string) (ManualSession, bool) {
+	return manualSession(engine, procs, false, managedSessions)
+}
+
 func manualSession(engine string, procs []ForegroundProcess, enrich bool, managedSessions []string) (ManualSession, bool) {
 	if len(procs) == 0 {
 		return ManualSession{}, false
@@ -592,8 +604,18 @@ func codexManualSession(procs []ForegroundProcess, enrich bool) map[manualSessio
 
 func claudeManualSession(procs []ForegroundProcess, enrich bool, managedSessions []string) map[manualSessionKey]ManualSession {
 	found := map[manualSessionKey]ManualSession{}
-	add := func(p ForegroundProcess, id, cwd, path, binding string) {
-		s := ManualSession{Engine: "claude", ID: id, PID: p.PID, ProcessStart: p.Start, CWD: cwd, Transcript: path, Binding: binding}
+	add := func(p ForegroundProcess, id, cwd, path, binding string, rec claudeProcRecord) {
+		s := ManualSession{
+			Engine:          "claude",
+			ID:              id,
+			PID:             p.PID,
+			ProcessStart:    p.Start,
+			CWD:             cwd,
+			Transcript:      path,
+			Binding:         binding,
+			ProcessStatus:   rec.status,
+			ProcessStatusAt: rec.statusAt,
+		}
 		s.Started, _ = procid.StartedAt(p.PID)
 		if enrich {
 			metadata := manualAnalysis("claude", path)
@@ -605,7 +627,8 @@ func claudeManualSession(procs []ForegroundProcess, enrich bool, managedSessions
 	}
 	for _, p := range procs {
 		cwd, fds := sessionFacts(p)
-		id, config := claudeProcessSession(p, cwd)
+		procRec, config := claudeProcessSession(p, cwd)
+		id := procRec.sessionID
 		// Open descriptors and the validated live PID record both describe
 		// current activity. If they disagree, no identity is safe to bind
 		// during the transition. Neither may be overridden by launch argv.
@@ -621,14 +644,14 @@ func claudeManualSession(procs []ForegroundProcess, enrich bool, managedSessions
 			if id != "" && fdID != id {
 				return nil
 			}
-			add(p, fdID, cwd, path, "process-fd")
+			add(p, fdID, cwd, path, "process-fd", procRec)
 			held = true
 		}
 		if held {
 			continue
 		}
 		if id != "" {
-			add(p, id, cwd, findClaudeTranscriptIn(config, id, cwd), "process-session-file")
+			add(p, id, cwd, findClaudeTranscriptIn(config, id, cwd), "process-session-file", procRec)
 			continue
 		}
 		if config == "" {
@@ -645,7 +668,7 @@ func claudeManualSession(procs []ForegroundProcess, enrich bool, managedSessions
 		argvBound := ""
 		for _, id := range ids {
 			if path := findClaudeTranscriptIn(config, id, cwd); path != "" {
-				add(p, id, cwd, path, "argv-session")
+				add(p, id, cwd, path, "argv-session", claudeProcRecord{})
 				argvBound = id
 			}
 		}
@@ -658,10 +681,16 @@ func claudeManualSession(procs []ForegroundProcess, enrich bool, managedSessions
 			if argvBound != "" {
 				delete(found, manualSessionKey{argvBound, p.PID})
 			}
-			add(p, id, cwd, path, "new-transcript")
+			add(p, id, cwd, path, "new-transcript", claudeProcRecord{})
 		}
 	}
 	return found
+}
+
+type claudeProcRecord struct {
+	sessionID string
+	status    string
+	statusAt  time.Time
 }
 
 // Claude Code maintains this record and subscribes to session-id changes
@@ -690,25 +719,28 @@ func ClaudeProcessHome(p ForegroundProcess, cwd string) string {
 	return config
 }
 
-func claudeProcessSession(p ForegroundProcess, cwd string) (id, config string) {
+func claudeProcessSession(p ForegroundProcess, cwd string) (claudeProcRecord, string) {
 	if p.Start == "" {
 		// Older callers and synthetic observations may omit Start. The kernel's
 		// current token still lets Env fence both sides of its read.
 		p.Start = procid.Start(p.PID)
 	}
-	config = ClaudeProcessHome(p, cwd)
+	config := ClaudeProcessHome(p, cwd)
 	if config == "" {
-		return "", ""
+		return claudeProcRecord{}, ""
 	}
 	b, err := readFileRange(filepath.Join(config, "sessions", strconv.Itoa(p.PID)+".json"), 0, manualHeadBytes)
 	if err != nil {
-		return "", config
+		return claudeProcRecord{}, config
 	}
 	var record struct {
-		PID       int    `json:"pid"`
-		ProcStart string `json:"procStart"`
-		SessionID string `json:"sessionId"`
-		CWD       string `json:"cwd"`
+		PID             int    `json:"pid"`
+		ProcStart       string `json:"procStart"`
+		SessionID       string `json:"sessionId"`
+		CWD             string `json:"cwd"`
+		Status          string `json:"status"`
+		StatusUpdatedAt any    `json:"statusUpdatedAt"`
+		UpdatedAt       any    `json:"updatedAt"`
 	}
 	// Linux stores /proc stat's exact start token. Claude on Darwin uses
 	// LC_ALL=C TZ=UTC ps lstart, at seconds precision; render the kernel start
@@ -717,15 +749,55 @@ func claudeProcessSession(p ForegroundProcess, cwd string) (id, config string) {
 	if runtime.GOOS == "darwin" {
 		started, ok := procid.Started(p.Start)
 		if !ok {
-			return "", config
+			return claudeProcRecord{}, config
 		}
 		wantStart = started.UTC().Format(time.ANSIC)
 	}
 	if json.Unmarshal(b, &record) != nil || record.PID != p.PID || record.ProcStart != wantStart ||
 		!manualSessionID(record.SessionID) || record.CWD == "" || !paths.SameDir(record.CWD, cwd) || procid.Start(p.PID) != p.Start {
-		return "", config
+		return claudeProcRecord{}, config
 	}
-	return record.SessionID, config
+	out := claudeProcRecord{sessionID: record.SessionID}
+	switch strings.ToLower(strings.TrimSpace(record.Status)) {
+	case "busy":
+		out.status = "busy"
+	case "idle":
+		out.status = "idle"
+	}
+	if at := parseSessionTimestamp(record.StatusUpdatedAt); !at.IsZero() {
+		out.statusAt = at
+	} else if at := parseSessionTimestamp(record.UpdatedAt); !at.IsZero() {
+		out.statusAt = at
+	}
+	return out, config
+}
+
+func parseSessionTimestamp(v any) time.Time {
+	switch x := v.(type) {
+	case float64:
+		if x <= 0 {
+			return time.Time{}
+		}
+		if x >= 1e12 {
+			return time.UnixMilli(int64(x)).UTC()
+		}
+		return time.Unix(int64(x), 0).UTC()
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return time.Time{}
+		}
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return t.UTC()
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+			if n >= 1e12 {
+				return time.UnixMilli(n).UTC()
+			}
+			return time.Unix(n, 0).UTC()
+		}
+	}
+	return time.Time{}
 }
 
 // claudeForksSession reports `--fork-session`: the launch starts a new

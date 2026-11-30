@@ -11,14 +11,17 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"path"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -44,19 +47,23 @@ type ExtBootEntry struct {
 }
 
 type staticFiles struct {
+	mu         sync.RWMutex
 	files      map[string]staticFile
 	rawIndex   []byte
+	cssBound   bool
 	extImports map[string]string
 	extStyles  []ExtWebStyle
+	extBoot    []ExtBootEntry
 	desktop    bool
 	// boot is what index.html carries for the first paint (see pageFile); nil
 	// writes an empty object.
 	boot func() map[string]any
 
-	pageMu  sync.Mutex
-	pageKey string
-	page    staticFile
-	pageZW  *gzip.Writer
+	pageMu   sync.Mutex
+	pageKey  string
+	pageTmpl string
+	page     staticFile
+	pageZW   *gzip.Writer
 }
 
 type staticFile struct {
@@ -175,8 +182,12 @@ func loadStatic(web fs.FS) (*staticFiles, error) {
 	if web == nil {
 		return s, nil
 	}
-	zw := gzip.NewWriter(io.Discard)
-	defer zw.Close()
+	type rawStaticFile struct {
+		path string
+		kind string
+		data []byte
+	}
+	var raws []rawStaticFile
 	err := fs.WalkDir(web, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -192,20 +203,67 @@ func loadStatic(web fs.FS) (*staticFiles, error) {
 		if kind == "" {
 			kind = "application/octet-stream"
 		}
-		f := staticFile{kind: kind}
-		if err := f.setData(data, zw); err != nil {
-			return err
-		}
-		if hashedPath("/" + p) {
-			f.hash = strings.Trim(f.etag, `"`)
-		}
-		s.files["/"+p] = f
+		raws = append(raws, rawStaticFile{path: "/" + p, kind: kind, data: data})
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return s, s.bindPage(zw)
+	if len(raws) > 0 {
+		built := make([]staticFile, len(raws))
+		errs := make([]error, len(raws))
+		workers := min(runtime.NumCPU(), 8)
+		if workers < 1 {
+			workers = 1
+		}
+		if workers > len(raws) {
+			workers = len(raws)
+		}
+		var next atomic.Int64
+		runWorker := func() {
+			zw := gzip.NewWriter(io.Discard)
+			defer zw.Close()
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(raws) {
+					return
+				}
+				raw := raws[idx]
+				f := staticFile{kind: raw.kind}
+				if err := f.setData(raw.data, zw); err != nil {
+					errs[idx] = err
+					continue
+				}
+				if hashedPath(raw.path) {
+					f.hash = strings.Trim(f.etag, `"`)
+				}
+				built[idx] = f
+			}
+		}
+		if workers == 1 {
+			runWorker()
+		} else {
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for i := 0; i < workers; i++ {
+				go func() {
+					defer wg.Done()
+					runWorker()
+				}()
+			}
+			wg.Wait()
+		}
+		s.files = make(map[string]staticFile, len(raws))
+		for i, raw := range raws {
+			if errs[i] != nil {
+				return nil, errs[i]
+			}
+			s.files[raw.path] = built[i]
+		}
+	}
+	zw := gzip.NewWriter(io.Discard)
+	defer zw.Close()
+	return s, s.bindPageLocked(zw, s.extImports, s.extStyles)
 }
 
 func etagOf(data []byte) string {
@@ -240,7 +298,7 @@ var cssRef = regexp.MustCompile(`url\(\s*["']?(/[^\s"')?#]+)["']?\s*\)`)
 // The ETag of the page follows its bytes, so it changes when any hashed file
 // does. A page that names a file that is not embedded, or has no place for the
 // import map, is an error here, not a blank page later.
-func (s *staticFiles) bindPage(zw *gzip.Writer) error {
+func (s *staticFiles) bindPageLocked(zw *gzip.Writer, extImports map[string]string, extStyles []ExtWebStyle) error {
 	page, ok := s.files["/index.html"]
 	if !ok {
 		return nil
@@ -250,33 +308,37 @@ func (s *staticFiles) bindPage(zw *gzip.Writer) error {
 	}
 	// Fonts and images named by CSS need the same content URLs as script
 	// imports; otherwise the asset guard rejects an unversioned font request.
-	for p, f := range s.files {
-		if !strings.HasSuffix(p, ".css") {
-			continue
-		}
-		var missing string
-		css := cssRef.ReplaceAllStringFunc(string(f.data), func(ref string) string {
-			asset := cssRef.FindStringSubmatch(ref)[1]
-			if !hashedPath(asset) {
-				return ref
+	// Bind CSS once at startup so setExtensions does not rescan every file.
+	if !s.cssBound {
+		for p, f := range s.files {
+			if !strings.HasSuffix(p, ".css") {
+				continue
 			}
-			dep, ok := s.files[asset]
-			if !ok {
-				missing = asset
-				return ref
+			var missing string
+			css := cssRef.ReplaceAllStringFunc(string(f.data), func(ref string) string {
+				asset := cssRef.FindStringSubmatch(ref)[1]
+				if !hashedPath(asset) {
+					return ref
+				}
+				dep, ok := s.files[asset]
+				if !ok {
+					missing = asset
+					return ref
+				}
+				return `url("` + asset + `?v=` + dep.hash + `")`
+			})
+			if missing != "" {
+				return fmt.Errorf("%s names a missing asset: %s", p, missing)
 			}
-			return `url("` + asset + `?v=` + dep.hash + `")`
-		})
-		if missing != "" {
-			return fmt.Errorf("%s names a missing asset: %s", p, missing)
-		}
-		if css != string(f.data) {
-			if err := f.setData([]byte(css), zw); err != nil {
-				return err
+			if css != string(f.data) {
+				if err := f.setData([]byte(css), zw); err != nil {
+					return err
+				}
+				f.hash = strings.Trim(f.etag, `"`)
+				s.files[p] = f
 			}
-			f.hash = strings.Trim(f.etag, `"`)
-			s.files[p] = f
 		}
+		s.cssBound = true
 	}
 	urls := map[string]string{}
 	for p, f := range s.files {
@@ -284,7 +346,7 @@ func (s *staticFiles) bindPage(zw *gzip.Writer) error {
 			urls[p] = p + "?v=" + f.hash
 		}
 	}
-	for k, v := range s.extImports {
+	for k, v := range extImports {
 		urls[k] = v
 	}
 	var missing []string
@@ -304,9 +366,9 @@ func (s *staticFiles) bindPage(zw *gzip.Writer) error {
 		sort.Strings(missing)
 		return fmt.Errorf("index.html names files that are not embedded: %s", strings.Join(missing, ", "))
 	}
-	if len(s.extStyles) > 0 {
+	if len(extStyles) > 0 {
 		var links strings.Builder
-		for _, st := range s.extStyles {
+		for _, st := range extStyles {
 			if st.Href == "" {
 				continue
 			}
@@ -342,18 +404,45 @@ func (s *staticFiles) bindPage(zw *gzip.Writer) error {
 	page.scriptSrc = "'sha256-" + base64.StdEncoding.EncodeToString(digest[:]) + "'"
 	s.files["/index.html"] = page
 	s.pageMu.Lock()
-	s.pageKey = ""
+	s.pageKey, s.pageTmpl = "", ""
 	s.pageMu.Unlock()
 	return nil
 }
 
-// setExtensions installs extension importmap entries and stylesheets and rebinds index.html.
-func (s *staticFiles) setExtensions(imports map[string]string, styles []ExtWebStyle) error {
-	s.extImports = imports
-	s.extStyles = styles
+// setExtensions installs extension importmap entries, stylesheets, and boot
+// entries and rebinds index.html atomically under s.mu. On error, prior
+// extension state and index.html remain intact.
+func (s *staticFiles) setExtensions(imports map[string]string, styles []ExtWebStyle, bootEntries []ExtBootEntry) error {
+	var clonedImports map[string]string
+	if len(imports) > 0 {
+		clonedImports = maps.Clone(imports)
+	}
+	var clonedStyles []ExtWebStyle
+	if len(styles) > 0 {
+		clonedStyles = slices.Clone(styles)
+	}
+	var clonedBoot []ExtBootEntry
+	if len(bootEntries) > 0 {
+		clonedBoot = slices.Clone(bootEntries)
+	}
 	zw := gzip.NewWriter(io.Discard)
 	defer zw.Close()
-	return s.bindPage(zw)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.bindPageLocked(zw, clonedImports, clonedStyles); err != nil {
+		return err
+	}
+	s.extImports = clonedImports
+	s.extStyles = clonedStyles
+	s.extBoot = clonedBoot
+	return nil
+}
+
+// extensionBoot returns a snapshot of the committed extension boot entries.
+func (s *staticFiles) extensionBoot() []ExtBootEntry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return slices.Clone(s.extBoot)
 }
 
 // page is index.html with this moment's boot data in place of bootMarker: a
@@ -362,10 +451,15 @@ func (s *staticFiles) setExtensions(imports map[string]string, styles []ExtWebSt
 // for GET /api/health. The data changes rarely (an extension switch, an editor
 // install), so the rendered page and its gzip are kept until it does; the
 // ETag follows the bytes as for every other file.
-func (s *staticFiles) pageFile(tmpl staticFile) (staticFile, error) {
+func (s *staticFiles) pageFile(tmpl staticFile, extBoot []ExtBootEntry) (staticFile, error) {
 	data := map[string]any{}
 	if s.boot != nil {
-		data = s.boot()
+		if base := s.boot(); base != nil {
+			data = maps.Clone(base)
+		}
+	}
+	if len(extBoot) > 0 {
+		data["extensions"] = extBoot
 	}
 	caps, _ := data["capabilities"].([]string)
 	// json.Marshal escapes <, > and &, so the data cannot end the script block.
@@ -375,7 +469,7 @@ func (s *staticFiles) pageFile(tmpl staticFile) (staticFile, error) {
 	}
 	s.pageMu.Lock()
 	defer s.pageMu.Unlock()
-	if s.pageKey == string(b) {
+	if s.pageKey == string(b) && s.pageTmpl == tmpl.etag {
 		return s.page, nil
 	}
 	if s.pageZW == nil {
@@ -392,7 +486,7 @@ func (s *staticFiles) pageFile(tmpl staticFile) (staticFile, error) {
 	if err := f.setData([]byte(html), s.pageZW); err != nil {
 		return staticFile{}, err
 	}
-	s.pageKey, s.page = string(b), f
+	s.pageKey, s.pageTmpl, s.page = string(b), tmpl.etag, f
 	return f, nil
 }
 
@@ -416,14 +510,21 @@ func (s *staticFiles) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasSuffix(p, "/") || p == "/" {
 		p = strings.TrimSuffix(p, "/") + "/index.html"
 	}
+	s.mu.RLock()
 	f, ok := s.files[p]
+	desktop := s.desktop
+	var extBoot []ExtBootEntry
+	if p == "/index.html" {
+		extBoot = s.extBoot
+	}
+	s.mu.RUnlock()
 	if !ok {
 		writeError(w, http.StatusNotFound, errNotFoundPage)
 		return
 	}
 	if p == "/index.html" {
 		var err error
-		if f, err = s.pageFile(f); err != nil {
+		if f, err = s.pageFile(f, extBoot); err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
@@ -440,7 +541,7 @@ func (s *staticFiles) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The guard has set the security headers; r.Host is already a checked
 	// loopback name.
 	policy := csp(r.Host)
-	if s.desktop {
+	if desktop {
 		// Editor listeners have dynamic loopback ports. Only the local UI
 		// may frame them; network connections still use the same-origin API.
 		policy = strings.Replace(policy, "frame-src 'self'", "frame-src 'self' http://127.0.0.1:*", 1)

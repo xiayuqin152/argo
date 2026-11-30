@@ -442,3 +442,171 @@ func agentTerminalID(t *testing.T, e *env, run string) string {
 	}
 	return info.ID
 }
+
+// Paste-only (submit=false) into Gemini CLI with an active draft succeeds
+// directly (both managed queue and hand-started terminal input), while
+// submit=true still waits/refuses until the box is empty and a dialog still
+// refuses paste-only.
+func TestGeminiPasteOnlyAppendsIntoActiveDraft(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, fastTiming())
+	fakeAgent(t, e)
+	a, _ := e.repos()
+	ws := e.workspace(a)
+
+	t.Run("managed queue", func(t *testing.T) {
+		b, err := os.ReadFile(filepath.Join("..", "agent", "providers", "testdata", "gemini-0.59", "2-draft.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		draftScreen := ptyd.Screen{Lines: strings.Split(strings.TrimRight(string(b), "\n"), "\n"), CursorX: 18, CursorY: 18}
+		bMulti, err := os.ReadFile(filepath.Join("..", "agent", "providers", "testdata", "gemini-0.59", "7-multi-0.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		multiDraftScreen := ptyd.Screen{Lines: strings.Split(strings.TrimRight(string(bMulti), "\n"), "\n"), CursorX: 12, CursorY: 20}
+		bDialog, err := os.ReadFile(filepath.Join("..", "agent", "providers", "testdata", "gemini-0.59", "3-dialog.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dialogScreen := ptyd.Screen{Lines: strings.Split(strings.TrimRight(string(bDialog), "\n"), "\n"), CursorX: 3, CursorY: 28}
+		bEmpty, err := os.ReadFile(filepath.Join("..", "agent", "providers", "testdata", "gemini-0.59", "1-empty.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		emptyScreen := ptyd.Screen{Lines: strings.Split(strings.TrimRight(string(bEmpty), "\n"), "\n"), CursorX: 3, CursorY: 18}
+
+		var mu sync.Mutex
+		screenFn := func() ptyd.Screen { return draftScreen }
+		old := resumeScreen
+		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+			mu.Lock()
+			fn := screenFn
+			mu.Unlock()
+			return fn(), nil
+		}
+		t.Cleanup(func() { resumeScreen = old })
+		setScreen := func(s ptyd.Screen) {
+			mu.Lock()
+			screenFn = func() ptyd.Screen { return s }
+			mu.Unlock()
+		}
+
+		run, log := otherAgent(t, e, ws, a, "Gemini CLI", "gemini", "")
+
+		// Single-line active draft: paste-only delivers directly.
+		const img1 = "/tmp/uploads/gemini-one.png "
+		var res DeliverResult
+		e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{
+			"text": img1, "submit": false, "source": "paste-image", "when": "auto",
+		}, &res)
+		if !res.Delivered || len(res.Queue.Items) != 0 {
+			t.Fatalf("paste-only into Gemini draft did not deliver: %+v", res)
+		}
+		want := ps + img1 + pe
+		waitLog(t, log, want)
+
+		// Multi-line active draft: paste-only also delivers directly.
+		setScreen(multiDraftScreen)
+		const img2 = "/tmp/uploads/gemini-two.png "
+		res = DeliverResult{}
+		e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{
+			"text": img2, "submit": false, "source": "paste-image", "when": "auto",
+		}, &res)
+		if !res.Delivered || len(res.Queue.Items) != 0 {
+			t.Fatalf("paste-only into Gemini multi-line draft did not deliver: %+v", res)
+		}
+		want += ps + img2 + pe
+		waitLog(t, log, want)
+
+		// Dialog on screen: paste-only refuses when=now and queues when=auto.
+		setScreen(dialogScreen)
+		if w := e.do(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{
+			"text": "/tmp/uploads/blocked.png ", "submit": false, "source": "paste-image", "when": "now",
+		}, bearer); w.Code != http.StatusConflict {
+			t.Fatalf("when=now paste-only into Gemini dialog was not refused: %d %s", w.Code, w.Body)
+		}
+		var dialogRes DeliverResult
+		e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{
+			"text": "/tmp/uploads/queued-during-dialog.png ", "submit": false, "source": "paste-image", "when": "auto",
+		}, &dialogRes)
+		if dialogRes.Delivered || dialogRes.Item == nil {
+			t.Fatalf("when=auto paste-only into Gemini dialog must queue: %+v", dialogRes)
+		}
+		e.api(http.MethodDelete, "/api/agents/"+run+"/queue/"+dialogRes.Item.ID, nil, nil)
+		stayLog(t, log, want, 150*time.Millisecond)
+
+		// Active draft: submit=true still queues and waits until box is empty.
+		setScreen(draftScreen)
+		res = DeliverResult{}
+		e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{
+			"text": "完整消息", "submit": true, "when": "auto",
+		}, &res)
+		if res.Delivered || len(res.Queue.Items) != 1 {
+			t.Fatalf("submit=true into Gemini draft must wait: %+v", res)
+		}
+		stayLog(t, log, want, 200*time.Millisecond)
+
+		// Once box is empty and echoes pasted text, queued submit goes out with Enter.
+		mu.Lock()
+		screenFn = func() ptyd.Screen {
+			in, _ := os.ReadFile(log)
+			if i := strings.LastIndex(string(in), ps+"完整消息"+pe); i >= 0 && !strings.Contains(string(in[i:]), "\r") {
+				lines := append([]string(nil), emptyScreen.Lines...)
+				lines[18] = " > 完整消息"
+				return ptyd.Screen{Lines: lines, CursorX: 11, CursorY: 18}
+			}
+			return emptyScreen
+		}
+		mu.Unlock()
+		want += ps + "完整消息" + pe + "\r"
+		waitLog(t, log, want)
+	})
+
+	t.Run("unmanaged terminal input", func(t *testing.T) {
+		bDraft, err := os.ReadFile(filepath.Join("..", "agent", "providers", "testdata", "gemini-0.59", "2-draft.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		draftScreen := ptyd.Screen{Lines: strings.Split(strings.TrimRight(string(bDraft), "\n"), "\n"), CursorX: 18, CursorY: 18}
+		bDialog, err := os.ReadFile(filepath.Join("..", "agent", "providers", "testdata", "gemini-0.59", "3-dialog.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dialogScreen := ptyd.Screen{Lines: strings.Split(strings.TrimRight(string(bDialog), "\n"), "\n"), CursorX: 3, CursorY: 28}
+
+		bin := filepath.Dir(e.s.Exe)
+		hand := filepath.Join(t.TempDir(), "hand-gemini.log")
+		writeExec(t, filepath.Join(bin, "gemini"), "#!/bin/sh\nstty raw -echo\ncat >> "+hand+"\n")
+		var v terminalView
+		e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws, "cwd": a}, &v)
+		e.api(http.MethodPost, "/api/terminals/"+v.ID+"/input", map[string]any{"data": filepath.Join(bin, "gemini") + "\n"}, nil)
+		waitUnmanaged(t, e, v.ID, func(u *terminalUnmanaged) bool { return u.Engine == "other" })
+		waitFile(t, hand)
+
+		stubScreen(t, draftScreen, nil)
+		paste := ps + "/tmp/uploads/hand.png " + pe
+		if w := e.do(http.MethodPost, "/api/terminals/"+v.ID+"/input", map[string]any{
+			"data": paste, "submit": false, "guard": true,
+		}, bearer); w.Code != http.StatusOK {
+			t.Fatalf("hand-started Gemini paste-only into draft failed: %d %s", w.Code, w.Body)
+		}
+		waitLog(t, hand, paste)
+
+		// submit=true still refused while draft is present.
+		if w := e.do(http.MethodPost, "/api/terminals/"+v.ID+"/input", map[string]any{
+			"data": ps + "hello" + pe, "submit": true, "guard": true,
+		}, bearer); w.Code != http.StatusConflict {
+			t.Fatalf("hand-started Gemini submit=true into draft was not refused: %d %s", w.Code, w.Body)
+		}
+
+		// Dialog still refuses paste-only with code="dialog".
+		stubScreen(t, dialogScreen, nil)
+		quickRefused(t, e.do(http.MethodPost, "/api/terminals/"+v.ID+"/input", map[string]any{
+			"data": ps + "/tmp/uploads/blocked.png " + pe, "submit": false, "guard": true,
+		}, bearer), "dialog")
+		stayLog(t, hand, paste, 150*time.Millisecond)
+	})
+}

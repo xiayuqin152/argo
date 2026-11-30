@@ -204,3 +204,137 @@ func TestManualScreen(t *testing.T) {
 		}
 	})
 }
+
+func TestTerminalObservationsManualSession(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	base := ptyd.Info{ID: "t-sess", PID: 10, InputAt: now, OutputAt: now}
+	session := providers.ManualSession{Engine: "claude", ID: "sess-1", PID: 100}
+
+	t.Run("streaming OutputAt ticks reuse cached binding while process identity is unchanged", func(t *testing.T) {
+		var c terminalObservations
+		calls := 0
+		load := func() (providers.ManualSession, bool) {
+			calls++
+			return session, true
+		}
+		if got, ok := c.manualSession(base, "claude", 100, "", load); !ok || got.ID != "sess-1" {
+			t.Fatalf("initial bind = %+v %v", got, ok)
+		}
+		for i := 1; i <= 5; i++ {
+			streaming := base
+			streaming.OutputAt = now.Add(time.Duration(i) * time.Second)
+			if got, ok := c.manualSession(streaming, "claude", 100, "", load); !ok || got.ID != "sess-1" {
+				t.Fatalf("streaming tick %d = %+v %v", i, got, ok)
+			}
+		}
+		if calls != 1 {
+			t.Fatalf("streaming OutputAt invalidated manualSession cache: %d loads, want 1", calls)
+		}
+	})
+
+	t.Run("input, foreground identity, engine, and quietProcessCheck invalidate cache", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(*terminalObservations, *ptyd.Info, *string, *int, *string)
+		}{
+			{"input", func(_ *terminalObservations, info *ptyd.Info, _ *string, _ *int, _ *string) {
+				info.InputAt = now.Add(time.Second)
+			}},
+			{"terminal pid", func(_ *terminalObservations, info *ptyd.Info, _ *string, _ *int, _ *string) {
+				info.PID++
+			}},
+			{"engine", func(_ *terminalObservations, _ *ptyd.Info, engine *string, _ *int, _ *string) {
+				*engine = "codex"
+			}},
+			{"foreground pid", func(_ *terminalObservations, _ *ptyd.Info, _ *string, ownerPID *int, _ *string) {
+				*ownerPID = 200
+			}},
+			{"foreground start", func(_ *terminalObservations, _ *ptyd.Info, _ *string, _ *int, ownerStart *string) {
+				*ownerStart = "start-2"
+			}},
+			{"periodic recheck", func(c *terminalObservations, info *ptyd.Info, _ *string, _ *int, _ *string) {
+				o := c.entry(info.ID)
+				o.mu.Lock()
+				o.sessionChecked = time.Now().Add(-quietProcessCheck)
+				o.mu.Unlock()
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var c terminalObservations
+				calls := 0
+				load := func() (providers.ManualSession, bool) {
+					calls++
+					return session, true
+				}
+				info := base
+				engine, ownerPID, ownerStart := "claude", 100, "start-1"
+				c.manualSession(info, engine, ownerPID, ownerStart, load)
+				tc.mutate(&c, &info, &engine, &ownerPID, &ownerStart)
+				c.manualSession(info, engine, ownerPID, ownerStart, load)
+				if calls != 2 {
+					t.Fatalf("%s did not invalidate manualSession cache: %d calls", tc.name, calls)
+				}
+			})
+		}
+	})
+
+	t.Run("exited bound process invalidates cache immediately", func(t *testing.T) {
+		cmd := exec.Command("sleep", "60")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if cmd.ProcessState == nil {
+				cmd.Process.Kill()
+				cmd.Wait()
+			}
+		})
+		start := providers.ProcessStart(cmd.Process.Pid)
+		if start == "" {
+			t.Fatal("could not read owned process start")
+		}
+		var c terminalObservations
+		calls := 0
+		load := func() (providers.ManualSession, bool) {
+			calls++
+			return providers.ManualSession{Engine: "claude", ID: "sess-live", PID: cmd.Process.Pid, ProcessStart: start}, true
+		}
+		c.manualSession(base, "claude", cmd.Process.Pid, start, load)
+		cmd.Process.Kill()
+		cmd.Wait()
+		c.manualSession(base, "claude", cmd.Process.Pid, start, load)
+		if calls != 2 {
+			t.Fatalf("exited bound process retained cached session: %d calls", calls)
+		}
+	})
+
+	t.Run("o.mu is not held across manualSession load", func(t *testing.T) {
+		var c terminalObservations
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.manualSession(base, "claude", 100, "", func() (providers.ManualSession, bool) {
+				close(entered)
+				<-release
+				return session, true
+			})
+		}()
+		<-entered
+		acquired := make(chan struct{})
+		go func() {
+			c.waiting(base.ID, []string{"ask-1"}, nil)
+			close(acquired)
+		}()
+		select {
+		case <-acquired:
+		case <-time.After(time.Second):
+			close(release)
+			t.Fatal("o.mu was held across manualSession load()")
+		}
+		close(release)
+		<-done
+	})
+}

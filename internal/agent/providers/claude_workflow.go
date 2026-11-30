@@ -28,8 +28,16 @@ import (
 )
 
 type claudeWorkflowCall struct {
-	Name   string
-	Phases []string
+	Name       string
+	Phases     []string
+	At         time.Time
+	TaskID     string
+	Summary    string
+	ScriptPath string
+}
+
+type claudeWorkflowState struct {
+	Status string
 	At     time.Time
 }
 
@@ -42,6 +50,10 @@ type claudeWorkflowRun struct {
 	stamp    string // the summary file's size and mtime when read
 	summary  *workflowSummary
 	firstSaw time.Time
+	lastMod  time.Time
+	dirMod   time.Time       // cached mtime of subagents/workflows/<id>
+	have     map[string]bool // cached agent-*.jsonl ids in dir (nil until first scan)
+	settled  bool            // true after terminal summary + final journal/agent pass
 }
 
 type workflowAgent struct {
@@ -72,7 +84,8 @@ var (
 	metaName   = regexp.MustCompile(`\bname\s*:\s*` + quoted)
 	metaPhases = regexp.MustCompile(`\bphases\s*:\s*\[`)
 	metaTitle  = regexp.MustCompile(`\btitle\s*:\s*` + quoted)
-	runIDText  = regexp.MustCompile(`Run ID: (wf_[A-Za-z0-9_-]+)`)
+	runIDText  = regexp.MustCompile(`Run ID:\s*(wf_[A-Za-z0-9_-]+)`)
+	taskIDText = regexp.MustCompile(`Task ID:\s*([A-Za-z0-9_-]+)`)
 )
 
 func quotedText(m []string) string { return firstNonEmpty(m[1:]...) }
@@ -147,20 +160,103 @@ func (f *claudeFile) workflowCall(id string, in object, at time.Time) {
 		f.workflowCalls = map[string]claudeWorkflowCall{}
 	}
 	name, phases := workflowMeta(workflowScript(in))
-	f.workflowCalls[id] = claudeWorkflowCall{Name: name, Phases: phases, At: at}
+	f.workflowCalls[id] = claudeWorkflowCall{Name: name, Phases: phases, At: at, ScriptPath: str(in["scriptPath"])}
 }
 
-// workflowStarted binds a Workflow call to the run its result names.
-func (f *claudeFile) workflowStarted(callID, result string) {
-	call, ok := f.workflowCalls[callID]
-	if !ok {
+// workflowStarted binds a Workflow call to the run and task ID its structured
+// toolUseResult or text output names.
+func (f *claudeFile) workflowStarted(callID string, result object, text string, at time.Time) {
+	call, hadCall := f.workflowCalls[callID]
+	if hadCall {
+		delete(f.workflowCalls, callID)
+	}
+	runID := firstNonEmpty(str(result["runId"]), str(result["run_id"]))
+	if runID == "" {
+		if m := runIDText.FindStringSubmatch(text); m != nil {
+			runID = m[1]
+		}
+	}
+	if !hadCall && runID == "" {
 		return
 	}
-	if m := runIDText.FindStringSubmatch(result); m != nil {
-		if f.workflowRuns == nil {
-			f.workflowRuns = map[string]claudeWorkflowCall{}
+	if runID == "" {
+		return
+	}
+	taskID := firstNonEmpty(str(result["taskId"]), str(result["task_id"]))
+	if taskID == "" {
+		if m := taskIDText.FindStringSubmatch(text); m != nil {
+			taskID = m[1]
 		}
-		f.workflowRuns[m[1]] = call
+	}
+	if scriptPath := firstNonEmpty(str(result["scriptPath"]), str(result["script_path"])); scriptPath != "" {
+		call.ScriptPath = scriptPath
+		if call.Name == "" || len(call.Phases) == 0 {
+			name, phases := workflowMeta(workflowScript(object{"scriptPath": scriptPath}))
+			if call.Name == "" {
+				call.Name = name
+			}
+			if len(call.Phases) == 0 {
+				call.Phases = phases
+			}
+		}
+	}
+	if wfName := firstNonEmpty(str(result["workflowName"]), str(result["workflow_name"])); call.Name == "" && wfName != "" {
+		call.Name = wfName
+	}
+	if summary := str(result["summary"]); summary != "" {
+		call.Summary = summary
+	}
+	if taskID != "" {
+		call.TaskID = taskID
+		if f.workflowTasks == nil {
+			f.workflowTasks = map[string]string{}
+		}
+		f.workflowTasks[taskID] = runID
+	}
+	if call.At.IsZero() {
+		call.At = at
+	}
+	if f.workflowRuns == nil {
+		f.workflowRuns = map[string]claudeWorkflowCall{}
+	}
+	f.workflowRuns[runID] = call
+}
+
+func (f *claudeFile) noteWorkflowState(runID, status string, at time.Time) {
+	if runID == "" || status == "" {
+		return
+	}
+	if f.workflowStates == nil {
+		f.workflowStates = map[string]claudeWorkflowState{}
+	}
+	cur := f.workflowStates[runID]
+	if !at.Before(cur.At) {
+		f.workflowStates[runID] = claudeWorkflowState{Status: status, At: at}
+	}
+}
+
+func (f *claudeFile) settleWorkflowNotification(n claudeNotification, stamp time.Time) bool {
+	if n.TaskID == "" {
+		return false
+	}
+	runID := f.workflowTasks[n.TaskID]
+	if runID == "" {
+		return false
+	}
+	switch n.Status {
+	case "completed":
+		f.noteWorkflowState(runID, model.WorkflowCompleted, stamp)
+	case "killed":
+		f.noteWorkflowState(runID, model.WorkflowKilled, stamp)
+	case "stopped", "failed":
+		f.noteWorkflowState(runID, model.WorkflowStopped, stamp)
+	}
+	return true
+}
+
+func (r *claudeWorkflowRun) noteMod(at time.Time) {
+	if at.After(r.lastMod) {
+		r.lastMod = at
 	}
 }
 
@@ -204,32 +300,37 @@ func (r *claudeWorkflowRun) readJournal() error {
 		}
 		err = r.journal.read(nil, visit)
 	}
+	if r.journal.identity != nil {
+		r.noteMod(r.journal.identity.ModTime())
+	}
 	if os.IsNotExist(err) {
 		return nil
 	}
 	return err
 }
 
-func (r *claudeWorkflowRun) readSummary(path string) error {
+func (r *claudeWorkflowRun) readSummary(path string) (bool, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			changed := r.stamp != "" || r.summary != nil
 			r.stamp, r.summary = "", nil
-			return nil
+			return changed, nil
 		}
-		return err
+		return false, err
 	}
+	r.noteMod(info.ModTime())
 	stamp := fmt.Sprintf("%d/%d", info.Size(), info.ModTime().UnixNano())
 	if stamp == r.stamp {
-		return nil
+		return false, nil
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var sum workflowSummary
 	if err := json.Unmarshal(b, &sum); err != nil {
-		return nil // still being written: read again once it changes
+		return false, nil // still being written: read again once it changes
 	}
 	r.stamp, r.summary = stamp, &sum
 	for _, p := range sum.Progress {
@@ -242,7 +343,7 @@ func (r *claudeWorkflowRun) readSummary(path string) error {
 			a.state = p.State
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // readMeta fills an agent the journal has not named yet from its meta.json.
@@ -261,106 +362,279 @@ func (r *claudeWorkflowRun) readMeta(dir, id string) {
 	}
 }
 
+func (r *claudeWorkflowRun) applyWorkflowAgentMeta(s *model.Snapshot, id, agent string) {
+	a := agentByID(s, agent)
+	w := r.agents[agent]
+	if a == nil || w == nil {
+		return
+	}
+	a.Workflow, a.Phase = id, w.phase
+	if w.label != "" {
+		a.Name, a.Task = w.label, w.label
+	}
+	// An agent that returns structured output writes no closing
+	// text; its journal result is what it handed back (FT70-03).
+	if a.Reply == "" && w.result != "" {
+		a.Reply, a.ReplyAt = w.result, a.Seen
+	}
+}
+
 // readWorkflows reads every Workflow run of the session and adds the agents
 // with a transcript as members of the lead.
 func (c *claudeSession) readWorkflows(s *model.Snapshot, session string) {
 	root := filepath.Join(session, "subagents", "workflows")
-	entries, err := os.ReadDir(root)
+	rootInfo, err := os.Stat(root)
 	if err != nil {
-		if !os.IsNotExist(err) {
+		if os.IsNotExist(err) {
+			c.wfRootMod, c.wfRunIDs = time.Time{}, nil
+		} else {
 			s.Warnings = append(s.Warnings, "工作流记录："+err.Error())
 		}
 		return
 	}
+	if !rootInfo.IsDir() {
+		c.wfRootMod, c.wfRunIDs = time.Time{}, nil
+		return
+	}
+	if !rootInfo.ModTime().Equal(c.wfRootMod) || c.wfRunIDs == nil {
+		entries, readErr := os.ReadDir(root)
+		if readErr != nil {
+			if !os.IsNotExist(readErr) {
+				s.Warnings = append(s.Warnings, "工作流记录："+readErr.Error())
+			}
+			return
+		}
+		ids := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), "wf_") {
+				ids = append(ids, e.Name())
+			}
+		}
+		c.wfRunIDs = ids
+		c.wfRootMod = rootInfo.ModTime()
+	}
 	if c.runs == nil {
 		c.runs = map[string]*claudeWorkflowRun{}
 	}
-	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "wf_") {
+	for _, id := range c.wfRunIDs {
+		dir := filepath.Join(root, id)
+		dirInfo, dirErr := os.Stat(dir)
+		if dirErr != nil {
 			continue
 		}
-		id := e.Name()
-		dir := filepath.Join(root, id)
 		r := c.runs[id]
 		if r == nil {
 			r = &claudeWorkflowRun{id: id, journal: jsonlFile{path: filepath.Join(dir, "journal.jsonl")}, agents: map[string]*workflowAgent{}, meta: map[string]bool{}, firstSaw: time.Now()}
+			r.noteMod(dirInfo.ModTime())
 			c.runs[id] = r
 		}
+		summaryChanged, sumErr := r.readSummary(filepath.Join(session, "workflows", id+".json"))
+		if sumErr != nil {
+			s.Warnings = append(s.Warnings, "工作流 "+id+"："+sumErr.Error())
+		}
+		dirChanged := r.have == nil || !dirInfo.ModTime().Equal(r.dirMod)
+		terminalSummary := r.summary != nil && r.summary.Status != "" && r.summary.Status != model.WorkflowRunning
+		if r.settled && terminalSummary && !summaryChanged && !dirChanged {
+			for _, agent := range r.order {
+				if !r.have[agent] {
+					continue
+				}
+				c.mergeSub(s, agent, c.subs[agent])
+				r.applyWorkflowAgentMeta(s, id, agent)
+			}
+			continue
+		}
+		r.noteMod(dirInfo.ModTime())
 		if err := r.readJournal(); err != nil {
 			s.Warnings = append(s.Warnings, "工作流 "+id+"："+err.Error())
 		}
-		if err := r.readSummary(filepath.Join(session, "workflows", id+".json")); err != nil {
-			s.Warnings = append(s.Warnings, "工作流 "+id+"："+err.Error())
-		}
-		files, _ := os.ReadDir(dir)
-		have := map[string]bool{}
-		for _, f := range files {
-			if name := f.Name(); !f.IsDir() && strings.HasPrefix(name, "agent-") && strings.HasSuffix(name, ".jsonl") {
-				have[strings.TrimSuffix(strings.TrimPrefix(name, "agent-"), ".jsonl")] = true
+		if dirChanged {
+			files, _ := os.ReadDir(dir)
+			have := make(map[string]bool, len(files))
+			for _, f := range files {
+				if name := f.Name(); !f.IsDir() && strings.HasPrefix(name, "agent-") && strings.HasSuffix(name, ".jsonl") {
+					have[strings.TrimSuffix(strings.TrimPrefix(name, "agent-"), ".jsonl")] = true
+					if info, infoErr := f.Info(); infoErr == nil {
+						r.noteMod(info.ModTime())
+					}
+				}
 			}
-		}
-		for agent := range have {
-			r.readMeta(dir, agent)
+			r.have = have
+			r.dirMod = dirInfo.ModTime()
+			for agent := range have {
+				r.readMeta(dir, agent)
+			}
 		}
 		// Members in the run's own order, so they group by phase.
 		for _, agent := range r.order {
-			if !have[agent] {
+			if !r.have[agent] {
 				continue
 			}
-			c.readSub(s, agent, filepath.Join(dir, "agent-"+agent+".jsonl"))
-			if a := agentByID(s, agent); a != nil {
-				w := r.agents[agent]
-				a.Workflow, a.Phase = id, w.phase
-				if w.label != "" {
-					a.Name, a.Task = w.label, w.label
-				}
-				// An agent that returns structured output writes no closing
-				// text; its journal result is what it handed back (FT70-03).
-				if a.Reply == "" && w.result != "" {
-					a.Reply, a.ReplyAt = w.result, a.Seen
+			if c.readContext != nil && c.readContext.Err() != nil {
+				return
+			}
+			c.readSub(s, agent, filepath.Join(dir, "agent-"+agent+".jsonl"), r.dirMod)
+			if sub := c.subs[agent]; sub != nil && sub.file.jsonl.identity != nil {
+				r.noteMod(sub.file.jsonl.identity.ModTime())
+			}
+			r.applyWorkflowAgentMeta(s, id, agent)
+		}
+		r.settled = terminalSummary
+	}
+}
+
+func isWorkflowHookTask(task HookBackgroundTask) bool {
+	switch strings.ToLower(strings.TrimSpace(task.Type)) {
+	case "workflow", "local_workflow":
+		return true
+	}
+	return false
+}
+
+func workflowHookTerminalStatus(status string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed":
+		return model.WorkflowCompleted, true
+	case "killed":
+		return model.WorkflowKilled, true
+	case "stopped", "failed":
+		return model.WorkflowStopped, true
+	}
+	return "", false
+}
+
+// settleWorkflows runs after the hooks: the journal, transcript settlements,
+// Stop hook background_tasks snapshots, and the summary decide how a run and
+// its agents ended, and each run gets its phase, progress, and latest activity
+// timestamp.
+func (c *claudeSession) settleWorkflows(s *model.Snapshot, events []HookEvent) {
+	s.Workflows = nil
+	var latestStop *HookEvent
+	var latestEnd time.Time
+	for i := range events {
+		e := &events[i]
+		if e.Event == "Stop" && e.AgentID == "" && e.Background != nil {
+			if latestStop == nil || !e.Received.Before(latestStop.Received) {
+				latestStop = e
+			}
+		}
+		if (e.Event == "SessionEnd" || e.Event == interruptedEvent) && e.Received.After(latestEnd) {
+			latestEnd = e.Received
+		}
+	}
+	var stopTasks map[string]HookBackgroundTask
+	stopHasRunningWorkflow := false
+	if latestStop != nil {
+		stopTasks = make(map[string]HookBackgroundTask, len(*latestStop.Background))
+		for _, task := range *latestStop.Background {
+			if task.ID != "" {
+				stopTasks[task.ID] = task
+			}
+			if isWorkflowHookTask(task) {
+				if _, terminal := workflowHookTerminalStatus(task.Status); !terminal {
+					stopHasRunningWorkflow = true
 				}
 			}
 		}
 	}
-}
 
-// settleWorkflows runs after the hooks: the journal and the summary decide
-// how a run's agents ended, and each run gets its phase and progress.
-func (c *claudeSession) settleWorkflows(s *model.Snapshot) {
-	s.Workflows = nil
-	for id, r := range c.runs {
+	seen := map[string]bool{}
+	ids := make([]string, 0, len(c.runs)+len(c.main.workflowRuns))
+	for id := range c.runs {
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	for id := range c.main.workflowRuns {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	for _, id := range ids {
+		r := c.runs[id]
 		call := c.main.workflowRuns[id]
-		w := model.Workflow{ID: id, Name: firstNonEmpty(call.Name, id), Status: model.WorkflowRunning, Phases: call.Phases, Started: call.At}
-		if sum := r.summary; sum != nil {
-			w.Name = firstNonEmpty(sum.Name, w.Name)
-			w.Status = firstNonEmpty(sum.Status, w.Status)
-			if len(sum.Phases) > 0 {
-				w.Phases = nil
-				for _, p := range sum.Phases {
-					w.Phases = append(w.Phases, p.Title)
-				}
-			}
-			if w.Started.IsZero() && sum.Start > 0 {
-				w.Started = time.UnixMilli(sum.Start).UTC()
+		w := model.Workflow{ID: id, Name: firstNonEmpty(call.Name, id), Status: model.WorkflowRunning, Phases: call.Phases, Started: call.At, Updated: call.At}
+		if st, ok := c.main.workflowStates[id]; ok && st.Status != "" {
+			w.Status = st.Status
+			if st.At.After(w.Updated) {
+				w.Updated = st.At
 			}
 		}
-		if w.Started.IsZero() {
-			w.Started = r.firstSaw
-		}
-		for _, agent := range r.order {
-			a := r.agents[agent]
-			w.Agents++
-			switch a.state {
-			case "result", "done":
-				w.Done++
-			case "failed", "error":
-				w.Failed++
-			}
-			for i, title := range w.Phases {
-				if title == a.phase && i+1 > w.Phase {
-					w.Phase = i + 1
+		if r != nil {
+			if sum := r.summary; sum != nil {
+				w.Name = firstNonEmpty(sum.Name, w.Name)
+				w.Status = firstNonEmpty(sum.Status, w.Status)
+				if len(sum.Phases) > 0 {
+					w.Phases = nil
+					for _, p := range sum.Phases {
+						w.Phases = append(w.Phases, p.Title)
+					}
+				}
+				if w.Started.IsZero() && sum.Start > 0 {
+					w.Started = time.UnixMilli(sum.Start).UTC()
 				}
 			}
+			if w.Started.IsZero() {
+				if !r.lastMod.IsZero() {
+					w.Started = r.lastMod
+				} else {
+					w.Started = r.firstSaw
+				}
+			}
+			if r.lastMod.After(w.Updated) {
+				w.Updated = r.lastMod
+			}
+			for _, agent := range r.order {
+				a := r.agents[agent]
+				w.Agents++
+				switch a.state {
+				case "result", "done":
+					w.Done++
+				case "failed", "error":
+					w.Failed++
+				}
+				for i, title := range w.Phases {
+					if title == a.phase && i+1 > w.Phase {
+						w.Phase = i + 1
+					}
+				}
+			}
+		}
+		// Reconcile running workflows against post-start Stop hook
+		// background_tasks snapshots and session-end/interrupt hooks so
+		// crashed workflows that never wrote a summary or task-notification
+		// do not remain stuck Working indefinitely.
+		if w.Status == model.WorkflowRunning && latestStop != nil && !w.Started.IsZero() && latestStop.Received.After(w.Started) {
+			var task HookBackgroundTask
+			var found bool
+			if call.TaskID != "" {
+				task, found = stopTasks[call.TaskID]
+			}
+			if !found {
+				task, found = stopTasks[id]
+			}
+			if found {
+				if terminal, ok := workflowHookTerminalStatus(task.Status); ok {
+					w.Status = terminal
+					if latestStop.Received.After(w.Updated) {
+						w.Updated = latestStop.Received
+					}
+				}
+			} else if call.TaskID != "" || !stopHasRunningWorkflow {
+				w.Status = model.WorkflowStopped
+				if latestStop.Received.After(w.Updated) {
+					w.Updated = latestStop.Received
+				}
+			}
+		}
+		if w.Status == model.WorkflowRunning && !latestEnd.IsZero() && !w.Started.IsZero() && latestEnd.After(w.Started) {
+			w.Status = model.WorkflowStopped
+			if latestEnd.After(w.Updated) {
+				w.Updated = latestEnd
+			}
+		}
+		if w.Started.After(w.Updated) {
+			w.Updated = w.Started
 		}
 		for i := range s.Agents {
 			m := &s.Agents[i]
@@ -368,18 +642,36 @@ func (c *claudeSession) settleWorkflows(s *model.Snapshot) {
 				continue
 			}
 			at := m.StatusAt
-			if m.Seen.After(at) {
-				at = m.Seen
+			for _, ts := range []time.Time{m.Seen, m.ActivityAt, m.HookAt} {
+				if ts.After(at) {
+					at = ts
+				}
 			}
-			switch r.agents[m.ID].state {
+			if at.After(w.Updated) {
+				w.Updated = at
+			}
+			var agentState string
+			if r != nil && r.agents[m.ID] != nil {
+				agentState = r.agents[m.ID].state
+			}
+			switch agentState {
 			case "result", "done":
 				model.SetAgentStatus(m, model.Complete, at)
 			case "failed", "error":
 				model.SetAgentStatus(m, model.Failed, at)
 			default:
-				// A killed run is stopped, not failed (FT99-01 ③).
-				if w.Status == model.WorkflowKilled && !m.Status.Ended() {
+				// A killed or stopped run stops its unfinished agents without
+				// failing them (FT99-01 ③); a completed run finishes them so
+				// no active member lingers up to ChildTTL after completion.
+				// While the workflow still runs and the journal says "started",
+				// keep the member active even if its subagent JSONL hit an
+				// intermediate end_turn.
+				if (w.Status == model.WorkflowKilled || w.Status == model.WorkflowStopped) && !m.Status.Ended() {
 					model.SetAgentStatus(m, model.Stopped, at)
+				} else if w.Status == model.WorkflowCompleted && !m.Status.Ended() {
+					model.SetAgentStatus(m, model.Complete, at)
+				} else if w.Status == model.WorkflowRunning && agentState == "started" && !m.Interrupted && !m.Status.Ended() {
+					model.SetAgentStatus(m, model.Active, at)
 				}
 			}
 		}
@@ -393,14 +685,28 @@ func (c *claudeSession) settleWorkflows(s *model.Snapshot) {
 	})
 }
 
-// workflowRevision fingerprints the runs' journals and summaries.
+// workflowRevision fingerprints the runs' journals, summaries and transcript settlements.
 func (c *claudeSession) workflowRevision(b *strings.Builder) {
-	ids := make([]string, 0, len(c.runs))
+	ids := make([]string, 0, len(c.runs)+len(c.main.workflowStates))
+	seen := map[string]bool{}
 	for id := range c.runs {
+		seen[id] = true
 		ids = append(ids, id)
+	}
+	for id := range c.main.workflowStates {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
-		fmt.Fprintf(b, "%s:%d/%s;", id, c.runs[id].journal.offset, c.runs[id].stamp)
+		var off int64
+		var stamp string
+		if r := c.runs[id]; r != nil {
+			off, stamp = r.journal.offset, r.stamp
+		}
+		st := c.main.workflowStates[id]
+		fmt.Fprintf(b, "%s:%d/%s/%s;", id, off, stamp, st.Status)
 	}
 }
