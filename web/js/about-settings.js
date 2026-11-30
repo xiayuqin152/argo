@@ -40,12 +40,44 @@ export function aboutSettings(box) {
       );
     });
   };
-  const act = async (row) => {
+  const waitSupervisorReconnect = (attempt = 0) => {
+    if (!box.isConnected) return;
+    clearTimeout(timer);
+    api.components().then((v) => render(v?.components)).catch((e) => {
+      if (attempt < 8 && box.isConnected) {
+        timer = setTimeout(() => waitSupervisorReconnect(attempt + 1), 1000);
+        return;
+      }
+      setActError(e);
+    });
+  };
+  const setActError = (e) => {
+    body.querySelectorAll('.about-act-err').forEach((n) => n.remove());
+    body.append(h('p.error-text.about-act-err', { role: 'alert' }, errorView(e)));
+  };
+  const act = async (row, btn) => {
+    if (btn) btn.disabled = true;
+    body.querySelectorAll('.about-act-err').forEach((n) => n.remove());
     try {
       if (row.action === 'restart') await api.restartComponent(row.name);
       else await api.cancelComponentRestart(row.name);
     } catch (e) {
-      body.append(h('p.error-text', { role: 'alert' }, errorView(e)));
+      if (e?.status === 409) {
+        load();
+        return;
+      }
+      if (row.action === 'restart' && row.name === 'supervisor') {
+        body.append(h('p.hint.about-act-err', '看护进程与服务正在重启，重连后自动刷新…'));
+        timer = setTimeout(() => waitSupervisorReconnect(0), 1000);
+        return;
+      }
+      if (btn) btn.disabled = false;
+      setActError(e);
+      return;
+    }
+    if (row.action === 'restart' && row.name === 'supervisor') {
+      body.append(h('p.hint.about-act-err', '看护进程与服务正在重启，重连后自动刷新…'));
+      timer = setTimeout(() => waitSupervisorReconnect(0), 800);
       return;
     }
     load();
@@ -57,7 +89,7 @@ export function aboutSettings(box) {
       h('ul.about-list', rows.map((r) => h('li.about-row', { dataset: { component: r.name, stale: r.stale ? '1' : '0' } },
         h('div.about-main', h('b', r.title), h('code.about-build', r.build), h('span.about-state', r.state)),
         r.why ? h('small.about-why', r.why) : null,
-        r.action ? h('button.btn.about-action', { type: 'button', onclick: () => act(r) },
+        r.action ? h('button.btn.about-action', { type: 'button', onclick: (ev) => act(r, ev.currentTarget) },
           r.action === 'restart' ? '空闲时重启' : '取消') : null))),
     );
     // Follow a waiting restart while the page shows it.

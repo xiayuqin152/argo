@@ -63,11 +63,13 @@ final class TunnelTransportTests: XCTestCase {
         let idle = connect(to: tunnel.localPort)
         defer { idle.cancel() }
         idle.send(content: Data("GET / HTTP/1.1\r\nHost: x\r\n\r\n".utf8), completion: .contentProcessed { _ in })
+        XCTAssertTrue(gateway.wait(for: "http-1.open", timeout: 8))
+        XCTAssertTrue(gateway.wait(for: "http-1.req", timeout: 8))
         let active = connect(to: tunnel.localPort)
         defer { active.cancel() }
         active.send(content: Data("GET / HTTP/1.1\r\nHost: x\r\n\r\n".utf8), completion: .contentProcessed { _ in })
-        XCTAssertTrue(gateway.wait(for: "http-1.open", timeout: 8))
         XCTAssertTrue(gateway.wait(for: "http-2.open", timeout: 8))
+        XCTAssertTrue(gateway.wait(for: "http-2.req", timeout: 8))
 
         gateway.dropControl()
         // The new control is held at the gateway before its hello, so the
@@ -80,7 +82,8 @@ final class TunnelTransportTests: XCTestCase {
         XCTAssertTrue(gateway.wait(for: "http-3.open", timeout: 8))
 
         // The second old stream moves bytes after the drop: the path works.
-        active.send(content: Data("x".utf8), completion: .contentProcessed { _ in })
+        active.send(content: Data("POST_DROP_ACTIVITY".utf8), completion: .contentProcessed { _ in })
+        XCTAssertTrue(gateway.wait(for: "http-2.moved", timeout: 8))
 
         gateway.releaseControl2()
         XCTAssertTrue(gateway.wait(for: "hello-2", timeout: 10), "the new control said hello")
@@ -273,7 +276,13 @@ def serve(raw):
    elif obj['op']=='http':
     n=take('http');marker(f'http-{n}.open')
     conn.sendall(b'{"ok":true}\n')
-    while conn.recv(4096):pass
+    buf=b''
+    while True:
+     chunk=conn.recv(4096)
+     if not chunk:break
+     buf+=chunk
+     if b'\r\n\r\n' in buf:marker(f'http-{n}.req')
+     if b'POST_DROP_ACTIVITY' in buf:marker(f'http-{n}.moved')
     marker(f'http-{n}.closed')
    elif obj['op']=='connect':
     n=take('connect');marker(f'connect-{n}.open')

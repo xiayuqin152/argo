@@ -611,11 +611,11 @@ func claudeManualSession(procs []ForegroundProcess, enrich bool, managedSessions
 		// during the transition. Neither may be overridden by launch argv.
 		held := false
 		for _, path := range fds {
-			if !strings.HasSuffix(path, ".jsonl") {
+			if !strings.HasSuffix(path, ".jsonl") || strings.Contains(filepath.ToSlash(path), "/subagents/") {
 				continue
 			}
-			fdID, transcriptCWD, ok := claudeTranscriptIdentity(path)
-			if !ok || cwd == "" || !paths.SameDir(transcriptCWD, cwd) {
+			fdID, headCWD, tailCWD, ok := claudeTranscriptCWDs(path)
+			if !ok || cwd == "" || !claudeTranscriptMatchesCWD(headCWD, tailCWD, cwd) {
 				continue
 			}
 			if id != "" && fdID != id {
@@ -861,35 +861,54 @@ func findClaudeTranscriptIn(home, id, cwd string) string {
 }
 
 func verifyClaudeTranscript(path, id, cwd string) bool {
-	gotID, gotCWD, ok := claudeTranscriptIdentity(path)
-	return ok && gotID == id && paths.SameDir(gotCWD, cwd)
+	gotID, headCWD, tailCWD, ok := claudeTranscriptCWDs(path)
+	return ok && gotID == id && claudeTranscriptMatchesCWD(headCWD, tailCWD, cwd)
+}
+
+func claudeTranscriptMatchesCWD(headCWD, tailCWD, cwd string) bool {
+	return (tailCWD != "" && paths.SameDir(tailCWD, cwd)) || (headCWD != "" && paths.SameDir(headCWD, cwd))
 }
 
 // claudeTranscriptIdentity reads the session id near the start and the latest
 // cwd near the end. The start may still describe an earlier cwd after a
 // resume, so the tail wins when both exist.
 func claudeTranscriptIdentity(path string) (id, cwd string, ok bool) {
+	id, headCWD, tailCWD, ok := claudeTranscriptCWDs(path)
+	if tailCWD != "" {
+		return id, tailCWD, ok
+	}
+	return id, headCWD, ok
+}
+
+// claudeTranscriptCWDs returns both the initial cwd recorded in the head and
+// the latest cwd recorded in the tail. A Bash tool `cd` inside Claude Code
+// updates the virtual shell cwd on tail records while the CLI process's OS cwd
+// and sessions/<pid>.json stay at the launch directory (headCWD).
+func claudeTranscriptCWDs(path string) (id, headCWD, tailCWD string, ok bool) {
 	head, err := readFileRange(path, 0, manualHeadBytes)
 	if err != nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	scanRecords(head, func(o object) {
 		if id == "" {
 			id = str(o["sessionId"])
 		}
 		if latest := str(o["cwd"]); latest != "" {
-			cwd = latest
+			if headCWD == "" {
+				headCWD = latest
+			}
+			tailCWD = latest
 		}
 	})
 	tail, err := readTail(path, manualHeadBytes)
 	if err == nil {
 		scanRecords(tail, func(o object) {
 			if latest := str(o["cwd"]); latest != "" {
-				cwd = latest
+				tailCWD = latest
 			}
 		})
 	}
-	return id, cwd, id != "" && cwd != ""
+	return id, headCWD, tailCWD, id != "" && (headCWD != "" || tailCWD != "")
 }
 
 func codexHomeFor(transcript string) string {

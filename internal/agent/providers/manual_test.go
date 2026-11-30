@@ -675,6 +675,22 @@ func TestDetectManualClaudeSessionFromArgv(t *testing.T) {
 	if !ok || s.ID != id || s.Binding != "argv-session" || s.Title != "DSCC 任务" || !s.HasUsage || s.Usage.Context != 10 {
 		t.Fatalf("argv session = %+v %v", s, ok)
 	}
+	// A Bash tool `cd` inside Claude Code updates virtual shell cwd on tail
+	// records while the CLI process's OS cwd remains the launch directory.
+	subdir := filepath.Join(cwd, "repos", "sub")
+	if err := os.MkdirAll(subdir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeLines(t, path,
+		object{"type": "user", "sessionId": id, "cwd": cwd, "message": object{"content": "hi"}},
+		object{"type": "custom-title", "sessionId": id, "customTitle": "DSCC 任务"},
+		object{"type": "assistant", "sessionId": id, "cwd": subdir, "timestamp": "2026-11-01T00:00:02Z",
+			"message": object{"usage": object{"input_tokens": 25.0, "output_tokens": 5.0}}},
+	)
+	s2, ok := DetectManualSession("claude", procs)
+	if !ok || s2.ID != id || s2.Transcript != path {
+		t.Fatalf("after bash cd in tail: session = %+v %v, want transcript %q", s2, ok, path)
+	}
 }
 
 func TestDetectManualSessionDoesNotGuessFromDirectory(t *testing.T) {
