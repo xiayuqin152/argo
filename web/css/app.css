@@ -252,7 +252,7 @@ textarea.text.leave-text { box-sizing: border-box; width: calc(100% - 22px); hei
 .sb-search input { width: 100%; height: 32px; border-radius: var(--radius-panel); border: 1px solid transparent; background: color-mix(in srgb, var(--foreground) 5%, transparent); padding: 0 10px 0 32px; font-size: var(--fs-lg); }
 .sb-search input::placeholder { color: var(--muted-foreground); }
 .sb-search input:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
-.sb-tree { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 0 4px var(--space-2) 8px; }
+.sb-tree { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 0 4px var(--space-2) 8px; contain: layout paint style; }
 .sb-foot { height: 36px; flex: none; display: flex; align-items: center; gap: 2px; padding: 0 6px; border-top: 1px solid var(--seam); }
 .sb-foot .fill { flex: 1; }
 .external-sessions { flex: none; max-height: 40%; overflow: auto; border-top: 1px solid var(--seam); padding: 6px 8px; }
@@ -337,7 +337,7 @@ textarea.text.leave-text { box-sizing: border-box; width: calc(100% - 22px); hei
 /* The selected Workspace card is the one visible boundary (Orca), while the
    content area stays flat. The accent fill comes from the shared current-row
    rule above; only the card radius is Workspace-specific. */
-.ws-card { margin: 0 0 4px; padding: 5px 6px 6px; border: 1px solid transparent; border-radius: var(--radius); }
+.ws-card { margin: 0 0 4px; padding: 5px 6px 6px; border: 1px solid transparent; border-radius: var(--radius); contain: layout style; }
 .ws-card[data-active="true"] { --sidebar-row-surface: color-mix(in srgb, var(--foreground) 10%, var(--surface-raised)); background: color-mix(in srgb, var(--foreground) 10%, transparent); border-color: color-mix(in srgb, var(--foreground) 18%, var(--border)); box-shadow: 0 1px 2px color-mix(in srgb, var(--foreground) 3%, transparent); }
 .ws-card .ws-row[aria-selected="true"] { background: none; border-color: transparent; box-shadow: none; }
 .ws-card .ws-row[aria-selected="true"]::before { display: none; }
@@ -357,9 +357,7 @@ textarea.text.leave-text { box-sizing: border-box; width: calc(100% - 22px); hei
 .ws-card > .agent-sublist { display: flex; flex-direction: column; gap: 1px; margin: 1px 2px 3px calc(29px + var(--lineage-depth, 0) * 12px); padding-left: 8px; border-left: 1px solid color-mix(in srgb, var(--border) 90%, transparent); }
 .ws-card > .agent-sublist:last-child { margin-bottom: 2px; }
 .ws-card > .agent-sublist + .t-row.agent-row { margin-top: 2px; }
-.subagent-row { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; min-height: 22px; height: auto; padding: 1px 4px 1px calc(4px + var(--sub-indent, 0) * 10px); border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--muted-foreground); font: var(--fs-xs)/max(15px, 1.4em) var(--app-font-family); text-align: left; cursor: pointer; }
-.subagent-row:hover, .subagent-row:focus-visible { color: var(--foreground); background: color-mix(in srgb, var(--accent) 18%, transparent); }
-.subagent-row:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
+.subagent-row { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; min-height: 22px; height: auto; padding: 1px 4px 1px calc(4px + var(--sub-indent, 0) * 10px); border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--muted-foreground); font: var(--fs-xs)/max(15px, 1.4em) var(--app-font-family); text-align: left; cursor: default; user-select: none; }
 .subagent-row > .st { flex: none; align-self: center; }
 .subagent-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .subagent-desc { color: var(--muted-foreground); }
@@ -368,22 +366,10 @@ textarea.text.leave-text { box-sizing: border-box; width: calc(100% - 22px); hei
 .subagent-row.subagent-waiting .subagent-name { color: var(--agent-question-text); font-weight: 600; }
 .subagent-row.subagent-error .subagent-name { color: var(--agent-error-text); }
 .subagent-row.subagent-overflow { color: var(--muted-foreground); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-.subagent-summary { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; min-height: 22px; height: auto; padding: 1px 4px; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--muted-foreground); font: var(--fs-xs)/max(15px, 1.4em) var(--app-font-family); text-align: left; cursor: pointer; }
-.subagent-summary:hover, .subagent-summary:focus-visible { color: var(--foreground); background: color-mix(in srgb, var(--accent) 18%, transparent); }
-.subagent-summary:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -1px; }
-.subagent-summary > .st { flex: none; align-self: center; }
-.subagent-summary > .subagent-chev { width: 10px; height: 10px; flex: none; display: inline-grid; place-items: center; transition: transform .12s var(--ease); }
-.subagent-summary > .subagent-chev svg { width: 10px; height: 10px; stroke-width: 2; }
-.subagent-summary[aria-expanded="true"] > .subagent-chev { transform: rotate(90deg); }
 .ws-card[data-active="true"] .subagent-row:not(.subagent-wf-row),
 .ws-card[data-active="true"] .subagent-desc,
 .ws-card[data-active="true"] .subagent-meta,
-.ws-card[data-active="true"] .subagent-overflow,
-.ws-card[data-active="true"] .subagent-summary { color: var(--sidebar-current-muted); }
-.ws-card[data-active="true"] .subagent-row:hover,
-.ws-card[data-active="true"] .subagent-row:focus-visible,
-.ws-card[data-active="true"] .subagent-summary:hover,
-.ws-card[data-active="true"] .subagent-summary:focus-visible { color: var(--foreground); }
+.ws-card[data-active="true"] .subagent-overflow { color: var(--sidebar-current-muted); }
 .ws-card .agent-row > .tw { display: none; }
 .ws-card[data-active="true"] .agent-row[aria-selected="true"],
 .ws-card[data-active="true"] .agent-row[aria-selected="true"]:hover,
@@ -577,10 +563,10 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 }
 
 /* ---------- agent status indicator (Orca, md 12px / sm 10px) ---------- */
-.st { width: 12px; height: 12px; flex: none; display: inline-grid; place-items: center; position: relative; }
+.st { width: 12px; height: 12px; flex: none; display: inline-grid; place-items: center; position: relative; contain: strict; }
 .st.sm { width: 10px; height: 10px; }
 .st.active::before { content: ""; width: 8px; height: 8px; box-sizing: border-box; border-radius: 9999px; border: 2px solid var(--agent-working);
-  border-top-color: transparent; animation: spin 1s steps(12, end) infinite; }
+  border-top-color: transparent; animation: spin 1s steps(12, end) infinite; will-change: transform; }
 .st.sm.active::before { width: 6px; height: 6px; }
 .st.waiting { color: var(--agent-question); }
 .st.complete { color: var(--agent-done); }
@@ -688,7 +674,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .tabbar .tools { display: flex; align-items: center; gap: 2px; padding: 0 6px; }
 .term-body { flex: 1; min-height: 0; position: relative; }
 .ctx-space { position: absolute; inset: 0; }
-.term-tabview { position: absolute; inset: 0; display: flex; }
+.term-tabview { position: absolute; inset: 0; display: flex; contain: layout style; }
 .split { display: flex; flex: 1; min-width: 0; min-height: 0; }
 .split.v { flex-direction: column; }
 .split-child { display: flex; min-width: 0; min-height: 0; }
@@ -1311,7 +1297,7 @@ time { color: var(--muted-foreground); font-size: var(--fs-sm); flex: none; }
 .cm-earlier { padding: 2px 8px; font-size: var(--fs-sm); color: var(--muted-foreground); }
 
 /* ---------- status bar ---------- */
-#statusbar { display: flex; align-items: center; gap: 4px; padding: 0 8px; background: var(--surface-chrome); border-top: 1px solid var(--seam); font-size: var(--fs-md); color: var(--muted-foreground); min-width: 0; overflow: hidden; }
+#statusbar { display: flex; align-items: center; gap: 4px; padding: 0 8px; background: var(--surface-chrome); border-top: 1px solid var(--seam); font-size: var(--fs-md); color: var(--muted-foreground); min-width: 0; overflow: hidden; contain: layout paint style; }
 .sb-item { display: flex; align-items: center; gap: 5px; height: 20px; padding: 0 6px; border-radius: var(--radius-xs); white-space: nowrap; color: var(--muted-foreground); }
 button.sb-item:hover { background: color-mix(in oklab, var(--accent) 50%, transparent); color: var(--foreground); }
 .sb-item svg { width: 13px; height: 13px; }

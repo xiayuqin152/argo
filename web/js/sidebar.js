@@ -126,13 +126,30 @@ function pressSelect(e) {
   if (r.classList.contains('ws-row') && r.dataset.ws === app.wsId) return; // its click changes no current row
   unpress();
   const all = rows();
-  const was = all.map((x) => [x, x.getAttribute('aria-selected')]);
-  for (const x of all) x.setAttribute('aria-selected', String(x === r));
-  // The rows now differ from what the last render built: a cached project the
-  // next render finds unchanged (W8) must not hand these nodes back.
-  groups = new Map();
-  for (const card of treeEl.querySelectorAll('.ws-card')) delete card._sidebarKey;
-  for (const x of all) delete x._sidebarKey;
+  const changed = [];
+  for (const x of all) {
+    const prev = x.getAttribute('aria-selected');
+    const next = String(x === r);
+    if (prev !== next) {
+      changed.push([x, prev]);
+      x.setAttribute('aria-selected', next);
+    }
+  }
+  // Only invalidate cached keys on the actually mutated rows, their owning
+  // workspace cards, and their owning project groups (instead of nuking all
+  // sidebar render caches on every click).
+  for (const [x] of changed) {
+    delete x._sidebarKey;
+    const card = x.closest('.ws-card');
+    if (card) delete card._sidebarKey;
+    const wsID = x.dataset?.ws;
+    if (wsID) {
+      const wsObj = app.workspaces.find((w) => w.id === wsID);
+      if (wsObj?.projectId) groups.delete(`${activeHostID()}|${wsObj.projectId}`);
+    }
+  }
+  if (!changed.length) delete r._sidebarKey;
+  const was = changed;
   // B5: 点侧栏 Agent 行默认只选中、不跳转主视图（设置「侧栏点击跟随」默认关）；
   // 显式开启后才恢复自动跟随切换到该 Agent 终端。
   const undo = app.settings.sidebarFollowOnPress && r.dataset.kind === 'agent' && r.dataset.ws === app.wsId ? showOnPress(r.dataset.id.slice('agent:'.length)) : null;
@@ -386,15 +403,24 @@ export async function refreshAgentTerminals() {
     do {
       read.pending = false;
       try {
-        const list = await apiFor(hostID).allTerminals();
-        if (my !== terminalSeq) return;
-        if (!Array.isArray(list)) return;
-        const observed = stampHost(list, hostID);
         const cache = agentTerminalCache.bound(hostID);
         const prev = cache.get('all');
+        const res = await apiFor(hostID).allTerminals({ quiet: true, conditional: { etag: prev?._etag || '' } });
+        if (my !== terminalSeq) return;
+        if (res?.notModified) {
+          if (res.etag && prev && prev._etag !== res.etag) Object.defineProperty(prev, '_etag', { value: res.etag, configurable: true });
+          continue;
+        }
+        const list = res && 'notModified' in res ? res.data : res;
+        if (!Array.isArray(list)) return;
+        const observed = stampHost(list, hostID);
+        if (res?.etag) Object.defineProperty(observed, '_etag', { value: res.etag, configurable: true });
         const nextJson = JSON.stringify(observed);
         const prevJson = prev?._json ?? JSON.stringify(prev);
-        if (prevJson === nextJson) continue;
+        if (prevJson === nextJson) {
+          if (res?.etag && prev) Object.defineProperty(prev, '_etag', { value: res.etag, configurable: true });
+          continue;
+        }
         Object.defineProperty(observed, '_json', { value: nextJson });
         cache.set('all', observed);
         bus.emit('agent-terminals', observed, hostID);
@@ -1041,78 +1067,33 @@ async function openTeam(ws, item, member = null) {
 const RETRY_FORK = '用同样的上下文重试';
 
 function agentSublistEl(ws, item, previous = null) {
-  const toggleKey = sublistToggleKey(item);
-  const expanded = expandedSublists.has(toggleKey);
-  const view = projectSubagents(item, { expanded });
+  const view = projectSubagents(item);
   if (!view) return null;
   const ownerTitle = agentTitle(item);
   const key = groupSig([ws.id, ws.hostID || '', item.terminalId, item.run, item.context, ownerTitle, view]);
   if (key !== null && previous?._sidebarKey === key) { count('patch.sidebarSublistKept'); return previous; }
   const children = [];
-  if (view.mode === 'summary' && view.summary) {
-    children.push(h('button.subagent-summary', {
-      type: 'button',
-      tabindex: '-1',
-      'aria-expanded': String(view.expanded),
-      'aria-label': view.summary.ariaLabel,
-      title: view.summary.title,
-      dataset: { key: `sublist-summary:${item.terminalId}`, subKind: 'summary' },
-      onclick: (e) => {
-        e.stopPropagation();
-        if (expandedSublists.has(toggleKey)) expandedSublists.delete(toggleKey);
-        else expandedSublists.add(toggleKey);
-        render();
-      },
-    },
-      h('span.subagent-chev', { 'aria-hidden': 'true' }, icon('chevron')),
-      statusEl(view.summary.status, { sm: true }),
-      h('span.subagent-name', view.summary.label)));
-  }
   for (const entry of view.items) {
     if (entry.kind === 'workflow') {
-      children.push(h('button.subagent-row.subagent-wf-row', {
-        type: 'button',
-        tabindex: '-1',
-        'aria-label': entry.ariaLabel,
+      children.push(h('div.subagent-row.subagent-wf-row', {
         title: entry.title,
         dataset: { key: `subwf:${item.terminalId}:${entry.id || entry.label}`, subKind: 'workflow' },
-        onclick: (e) => {
-          e.stopPropagation();
-          if (item.managed) openTeam(ws, item);
-          else openAgentRow(ws, item);
-        },
       },
         statusEl(entry.status, { sm: true }),
         h('span.subagent-name', entry.label),
         entry.meta ? h('span.subagent-meta', entry.meta) : null));
     } else if (entry.kind === 'overflow') {
-      children.push(h('button.subagent-row.subagent-overflow', {
-        type: 'button',
-        tabindex: '-1',
-        'aria-label': entry.ariaLabel,
+      children.push(h('div.subagent-row.subagent-overflow', {
         title: entry.title,
         dataset: { key: `submore:${item.terminalId}`, subKind: 'overflow' },
-        onclick: (e) => {
-          e.stopPropagation();
-          if (item.managed) openTeam(ws, item);
-          else openAgentRow(ws, item);
-        },
       },
         h('span.subagent-name', entry.label)));
     } else {
-      const cls = 'button.subagent-row' + (entry.status === 'waiting' ? '.subagent-waiting' : entry.status === 'error' ? '.subagent-error' : '');
+      const cls = 'div.subagent-row' + (entry.status === 'waiting' ? '.subagent-waiting' : entry.status === 'error' ? '.subagent-error' : '');
       children.push(h(cls, {
-        type: 'button',
-        tabindex: '-1',
-        'aria-label': entry.ariaLabel,
         title: entry.title,
         style: entry.indent ? { '--sub-indent': entry.indent } : undefined,
         dataset: { key: `subagent:${item.terminalId}:${entry.id || entry.label}`, subKind: 'subagent', ...(entry.id ? { memberId: entry.id } : {}) },
-        onclick: (e) => {
-          e.stopPropagation();
-          if (item.managed) openTeam(ws, item, entry.id || null);
-          else openAgentRow(ws, item);
-        },
       },
         statusEl(entry.status, { sm: true }),
         h('span.subagent-name', entry.label, entry.description ? h('span.subagent-desc', ' · ' + entry.description) : null),
@@ -1258,47 +1239,9 @@ function keyContextMenu(e, anchor, open) {
 }
 
 function onTreeKey(e) {
-  const sublistOf = (r) => {
-    const id = r?.dataset?.id || '';
-    if (!id.startsWith('agent:')) return null;
-    const card = r.closest('.ws-card') || r.parentNode;
-    return card ? [...card.querySelectorAll('.agent-sublist')].find((el) => el.dataset?.sublistFor === id.slice(6)) || null : null;
-  };
   const entry = e.target.closest('.agent-team-entry');
-  if (entry) {
-    if (e.key === 'ArrowLeft' || e.key === 'Escape') {
-      e.preventDefault(); entry.closest('.t-row').focus(); return;
-    }
-    if (e.key === 'ArrowRight') {
-      const btn = sublistOf(entry.closest('.t-row'))?.querySelector('button');
-      if (btn) { e.preventDefault(); btn.focus(); return; }
-    }
-  }
-  const sublist = e.target.closest('.agent-sublist');
-  if (sublist) {
-    const card = sublist.closest('.ws-card') || sublist.parentNode;
-    const parentRow = card ? [...card.querySelectorAll('.agent-row')].find((x) => x.dataset?.id === 'agent:' + sublist.dataset?.sublistFor) || null : null;
-    if (e.key === 'ArrowLeft' || e.key === 'Escape') {
-      if (parentRow) { e.preventDefault(); parentRow.focus(); }
-      return;
-    }
-    const btns = [...sublist.querySelectorAll('button')];
-    const idx = btns.indexOf(e.target.closest('button'));
-    if (e.key === 'ArrowDown' && idx >= 0) {
-      e.preventDefault();
-      if (idx + 1 < btns.length) { btns[idx + 1].focus(); return; }
-      const rs = rows();
-      const pi = parentRow ? rs.indexOf(parentRow) : -1;
-      if (pi >= 0 && rs[pi + 1]) rs[pi + 1].focus();
-      return;
-    }
-    if (e.key === 'ArrowUp' && idx >= 0) {
-      e.preventDefault();
-      if (idx > 0) btns[idx - 1].focus();
-      else if (parentRow) parentRow.focus();
-      return;
-    }
-    return;
+  if (entry && (e.key === 'ArrowLeft' || e.key === 'Escape')) {
+    e.preventDefault(); entry.closest('.t-row').focus(); return;
   }
   if (e.target.closest('button, input, a')) return; // inline actions keep their own keyboard behavior
   const rs = rows();
@@ -1316,7 +1259,7 @@ function onTreeKey(e) {
     case 'ArrowRight':
       e.preventDefault();
       if (exp === 'false') { focusKey = r.dataset.id; r._toggle?.(); } else if (exp === 'true') go(rs[i + 1]);
-      else go(r.querySelector('.agent-team-entry') || sublistOf(r)?.querySelector('button'));
+      else go(r.querySelector('.agent-team-entry'));
       break;
     case 'ArrowLeft': {
       e.preventDefault();

@@ -1126,7 +1126,7 @@ class TerminalPane {
     this.dropWebgl();
     this.unbindTermTheme?.(); this.unbindTermTheme = null;
     this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null;
-    this.opened = false; this.released = true;
+    this.opened = false; this.released = true; this._gridCache = null;
     this.chat?.cancelRead();
     this.unwatchSetup?.();
     this.unwatchSetup = null;
@@ -1720,11 +1720,19 @@ class TerminalPane {
     const um = !this.agent && this.info.alive && this.info.unmanaged;
     const background = st === 'done' && this.card()?.backgroundCommands > 0;
     const indicator = background ? 'background' : st;
-    this.st.className = 'st sm ' + (indicator ? stClass(indicator) : '');
-    this.st.hidden = !st;
-    patchChildren(this.st, stIcon(indicator).map((node) => stamp(node)));
+    const stKey = `${st || ''}\0${indicator || ''}`;
+    if (this._stIndicatorKey !== stKey) {
+      this._stIndicatorKey = stKey;
+      this.st.className = 'st sm ' + (indicator ? stClass(indicator) : '');
+      this.st.hidden = !st;
+      patchChildren(this.st, stIcon(indicator).map((node) => stamp(node)));
+    }
     this.setUnsavedHint(unsavedFiles.get(this.ws) || 0); // a shell can become an Agent pane
-    patchChildren(this.logoEl, [stamp(um ? cliLogo(um.name || um.engine, um.engine) : this.logo())]);
+    const logoKey = um ? `um:${um.name || ''}:${um.engine || ''}` : this.agent ? `ag:${this.agent.profile || ''}` : 'term';
+    if (this._paneLogoKey !== logoKey) {
+      this._paneLogoKey = logoKey;
+      patchChildren(this.logoEl, [stamp(um ? cliLogo(um.name || um.engine, um.engine) : this.logo())]);
+    }
     // herdr: the pane header names the program (agent CLI or shell); the tab carries the title
     setText(this.nameEl, this.agent ? cliLabel(this.agent.profile) : um ? cliLabel(um.name || um.engine) : basename(this.info.command?.[0] || 'shell'));
     this.nameEl.title = [this.label(), ...terminalCreatorLines(this.info)].join('\n');
@@ -1855,7 +1863,8 @@ class TerminalPane {
     // owning managed Agent's explicit leadership or members creates the entry.
     const members = Array.isArray(a?.members) ? a.members : [];
     this.membersBtn.hidden = !on || (a?.leader !== true && members.length === 0);
-    if (!this.membersBtn.hidden) {
+    if (!this.membersBtn.hidden && !this._membersBtnInit) {
+      this._membersBtnInit = true;
       patchChildren(this.membersBtn, [stamp(icon('agents')), stamp(h('span', '团队'))]);
       this.membersBtn.title = '打开团队';
       this.membersBtn.setAttribute('aria-label', '打开团队');
@@ -2001,7 +2010,15 @@ class TerminalPane {
   blockList() { return [...this.blocks.recs.values()].map((r) => r.b); }
   sshOpts() { return { retriedAfter: this.sshRetriedAfter, dismissed: this.sshDismissed }; }
   updateSshDrop() {
-    const d = this.agent ? null : sshDrop(this.info, this.blockList(), this.sshOpts());
+    if (this.agent || !this.info?.alive || this.info.remote || this.info.remoteEnded?.via !== 'ssh' || !this.info.remoteEnded?.line) {
+      if (!this.sshShown) return;
+      this.sshShown = null;
+      this.sshEl.hidden = true;
+      this.sshEl.replaceChildren();
+      bus.emit('ssh-drops');
+      return;
+    }
+    const d = sshDrop(this.info, this.blockList(), this.sshOpts());
     if ((d?.key || '') === (this.sshShown?.key || '')) return;
     this.sshShown = d;
     this.sshEl.hidden = !d;
@@ -2075,10 +2092,19 @@ class TerminalPane {
     // ahead of the queue, because the user is looking at it.
     if (!this.sock) this.connect();
     pool.touch(poolKey(this.id, this.hostID));
-    if (this.opened) { this.reattachWebgl(); return; }
+    if (this.opened) {
+      this._gridCache = null;
+      if (this._updateDirty) { this._updateDirty = false; this.update(); }
+      this.reattachWebgl();
+      this.term?._core?._viewport?.queueSync?.();
+      return;
+    }
+    this._gridCache = null;
+    if (this._updateDirty) { this._updateDirty = false; this.update(); }
     this.openTerm();
     this.opened = true;
     this.attachWebgl();
+    this.term?._core?._viewport?.queueSync?.();
     this.refit();
   }
   // Parked panes miss settings events. A hidden xterm also retains its last
@@ -2097,26 +2123,28 @@ class TerminalPane {
       char.measure();
       this.fontMeasurementPending = !char.hasValidSize;
     }
-    if (fontChanged || lineChanged || remeasure) this.refit();
+    if (fontChanged || lineChanged || remeasure) { this._gridCache = null; this.refit(); }
   }
   // Renderer setup is shared by reveal and background color controls. Fitting
   // and WebGL still belong to the visible pane; opening never resets its TUI.
   openTerm() {
     if (this.term.element) return;
+    this._gridCache = null;
     this.term.open(this.host);
     // DPR rounding can change cell height without resizing the CSS host.
     const core = this.term._core;
-    core._register(core._coreBrowserService.onDprChange(() => this.refit()));
+    core._register(core._coreBrowserService.onDprChange(() => { this._gridCache = null; this.refit(); }));
     this.fontMeasurementPending = !core._charSizeService.hasValidSize;
     // Registered after CharSizeService's listener: every font write has
     // already measured. Hidden measurements can retain an older valid size.
     core._register(core.optionsService.onMultipleOptionChange(['fontFamily', 'fontSize'], () => {
+      this._gridCache = null;
       this.fontMeasurementPending = !this.host.isConnected || !this.host.offsetWidth || !this.host.offsetHeight || !core._charSizeService.hasValidSize;
     }));
     bindTerminalIme(this.term, () => agentNewline(this.agent, this.info?.unmanaged), (e) => this.onKey(e));
     this.term.textarea?.addEventListener('focus', () => onFocus(this.key));
     this.term.textarea?.setAttribute('aria-label', `终端：${this.label()}`);
-    if (!this.ro) { this.ro = new ResizeObserver(() => this.refit()); this.ro.observe(this.host); }
+    if (!this.ro) { this.ro = new ResizeObserver(() => { this._gridCache = null; this.refit(); }); this.ro.observe(this.host); }
   }
   attachWebgl() {
     if (!WebglAddon || this.gl || !this.opened || this.released) return;
@@ -2172,10 +2200,17 @@ class TerminalPane {
     return document.visibilityState === 'visible' && (document.hasFocus() || nativeWindowKey === true);
   }
   measuredGrid() {
-    if (!this.term || !this.host.offsetWidth || !this.host.offsetHeight) return null;
+    if (!this.term) return null;
+    // When ResizeObserver is active and no resize/font/DPR change occurred,
+    // reuse the cached proposed grid so keystrokes and mouse reports do not
+    // force getComputedStyle + layout reflows on every event.
+    if (this.ro && this._gridCache) return this._gridCache;
+    if (!this.host.offsetWidth || !this.host.offsetHeight) return null;
     let proposed;
     try { proposed = this.fit.proposeDimensions(); } catch { return null; }
-    return proposed && [proposed.cols, proposed.rows].every((n) => Number.isSafeInteger(n) && n > 0) ? proposed : null;
+    const ok = proposed && [proposed.cols, proposed.rows].every((n) => Number.isSafeInteger(n) && n > 0) ? proposed : null;
+    if (this.ro && ok) this._gridCache = ok;
+    return ok;
   }
   // Request the measured grid after already received output. The parser grid
   // follows server boundaries only when that peer advertises output-end.
@@ -4024,8 +4059,19 @@ function renderTabs() {
   const nextSig = sig.join('|');
   if (nextSig !== tabsSignature) {
     tabsSignature = nextSig;
-    scrollIntoStrip(tabsEl, tabsEl.querySelector('[aria-selected="true"]'));
-    fadeTabs();
+    if (typeof requestAnimationFrame === 'function') {
+      if (!tabsEl._stripLayoutFrame) {
+        tabsEl._stripLayoutFrame = requestAnimationFrame(() => {
+          if (tabsEl) tabsEl._stripLayoutFrame = 0;
+          if (!tabsEl) return;
+          scrollIntoStrip(tabsEl, tabsEl.querySelector('[aria-selected="true"]'));
+          fadeTabs();
+        });
+      }
+    } else {
+      scrollIntoStrip(tabsEl, tabsEl.querySelector('[aria-selected="true"]'));
+      fadeTabs();
+    }
   }
   syncRenameLatest();
 }
@@ -4288,7 +4334,7 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
   renderTabHeaders(el, tab, ctx);
   dedupeHeads(tab);
   applyBroadcast(tab);
-  if (syncCloseButtons) syncPaneCloseButtons();
+  if (syncCloseButtons) syncPaneCloseButtons([el]);
   const hidden = tab.id !== ctxUi(ctx).active || !!(pendingNewTab?.selected && pendingNewTab.ctx === ctx);
   if (el.hidden !== hidden) el.hidden = hidden;
   if (!el.hidden) {
@@ -4364,12 +4410,14 @@ function dedupeHeads(tab) {
 // 小 × 跟着窗格所在标签实际渲染出来的窗格数走（借来的浏览器窗格也在这个
 // tabview 的 DOM 里，一并计入）；浮动终端里的那个由 CSS 隐藏，浮层自己有
 // 「放回原位置」。每个 renderTab 后跑一次。
-function syncPaneCloseButtons() {
-  for (const view of document.querySelectorAll('.term-tabview')) {
+function syncPaneCloseButtons(views = null) {
+  const list = views || document.querySelectorAll('.term-tabview');
+  for (const view of list) {
+    if (!view) continue;
     const slots = view.querySelectorAll('.floating-terminal-slot').length;
     const count = view.querySelectorAll('.pane').length - slots;
     const show = paneCloseVisible({ paneCount: count });
-    for (const btn of view.querySelectorAll(PANE_CLOSE_SEL)) btn.hidden = !show;
+    for (const btn of view.querySelectorAll(PANE_CLOSE_SEL)) if (btn.hidden !== !show) btn.hidden = !show;
   }
 }
 function buildNode(tab, n) {
@@ -4465,7 +4513,7 @@ function renderContext(ctx, changedTabs = null) {
   }
   // Reconcile every view once, after the complete context update (including
   // borrowed panes), instead of scanning all tabs again for each tab.
-  syncPaneCloseButtons();
+  syncPaneCloseButtons(s.tabEls.values());
   for (const pending of pendingNewTabs.values()) if (pending.ctx === ctx) pending.el.hidden = !pending.selected;
   renderEmpty(ctx);
   if (ctx === cur()) renderTabs();
@@ -5078,7 +5126,8 @@ function settleWorkspace(list) {
     changed = true;
     if (!s) continue; // never drawn: showContext builds it from the layout
     for (const id of dropped) { s.tabEls.get(id)?.remove(); s.tabEls.delete(id); }
-    for (const tab of redraw) renderTab(ctx, tab);
+    for (const tab of redraw) renderTab(ctx, tab, false);
+    if (redraw.length) syncPaneCloseButtons(s.tabEls.values());
     for (const [id, el] of s.tabEls) el.hidden = id !== c.active;
     renderEmpty(ctx);
   }
@@ -5254,7 +5303,15 @@ export function unmanagedAgents(ctx = null) {
 }
 
 export function refreshAgentState() {
-  for (const p of panes.values()) p.update();
+  const hasVis = typeof visiblePane === 'function' && typeof cur === 'function';
+  for (const p of panes.values()) {
+    if (!hasVis || visiblePane(p.key) || p.chat?.active) {
+      p._updateDirty = false;
+      p.update();
+    } else {
+      p._updateDirty = true;
+    }
+  }
   renderTabs();
   // the focused agent terminal is being looked at: its new output is seen
   const a = document.activeElement?.closest?.('.pane')?.dataset.pane;

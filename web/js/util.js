@@ -565,12 +565,28 @@ const P = {
   stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="2"/>',
   keyboard: '<rect x="2.5" y="6" width="19" height="12.5" rx="2.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6"/>',
 };
+const ICON_PROTOS = new Map();
 export function icon(name, cls = '') {
-  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  s.setAttribute('viewBox', '0 0 24 24');
+  const key = P[name] ? name : 'dot';
+  let proto = ICON_PROTOS.get(key);
+  if (!proto && typeof document !== 'undefined') {
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    p.setAttribute('viewBox', '0 0 24 24');
+    p.setAttribute('aria-hidden', 'true');
+    p.innerHTML = P[key];
+    if (typeof p.cloneNode === 'function') {
+      ICON_PROTOS.set(key, p);
+      proto = p;
+    }
+  }
+  const s = proto ? proto.cloneNode(true) : (() => {
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    p.setAttribute('viewBox', '0 0 24 24');
+    p.setAttribute('aria-hidden', 'true');
+    p.innerHTML = P[key];
+    return p;
+  })();
   s.setAttribute('class', 'i ' + cls);
-  s.setAttribute('aria-hidden', 'true');
-  s.innerHTML = P[name] || P.dot;
   return s;
 }
 
@@ -584,10 +600,25 @@ const LABELS = {
   'kiro-cli': 'Kiro CLI', agy: 'Antigravity',
 };
 export const cliLabel = (name) => LABELS[name] || name;
+const BRAND_PROTOS = new Map();
 export function cliLogo(name, engine = '') {
   const file = cliIcon(name) || (engine === 'codex' ? 'codex-color' : engine === 'other' ? '' : 'claudecode-color');
   if (!file) return icon('terminal', 'logo');
   if (CLI_BRAND_PATHS[file]) {
+    let proto = BRAND_PROTOS.get(file);
+    if (!proto && typeof document !== 'undefined') {
+      const p = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      p.setAttribute('viewBox', '0 0 24 24');
+      p.setAttribute('class', 'logo cli-brand');
+      p.setAttribute('aria-hidden', 'true');
+      p.dataset.cli = file === 'codex-color' ? 'codex' : 'claude';
+      p.innerHTML = CLI_BRAND_PATHS[file];
+      if (typeof p.cloneNode === 'function') {
+        BRAND_PROTOS.set(file, p);
+        proto = p;
+      }
+    }
+    if (proto) return proto.cloneNode(true);
     const logo = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     logo.setAttribute('viewBox', '0 0 24 24');
     logo.setAttribute('class', 'logo cli-brand');

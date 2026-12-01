@@ -46,6 +46,7 @@ let watchIssue = null; // {text, title} while this context's file watcher is dow
 // Agent starting to wait, failing or finishing a turn (announce-model.js).
 let live;
 const announce = createAnnouncer();
+let summaryDirty = true, cachedSummary = null, announceDirty = true;
 export function initStatusbar(node) {
   el = node;
   el.setAttribute('aria-label', '状态栏');
@@ -53,7 +54,15 @@ export function initStatusbar(node) {
   el.after(live);
   // Every change event rebuilds the whole bar; a burst of them does it once.
   const renderSoon = soon(() => render());
-  for (const ev of ['conn', 'hosts', 'hosts-auth', 'hosts-catalog', 'host', 'leave', 'agents', 'git', 'workspace', 'context', 'link', 'rtt', 'hostres', 'terminals-changed', 'agent-terminals', 'broadcast-changed', 'usage', 'tps', 'profiles', 'recent-clis', 'settings', 'health-warnings', 'digest-hint', 'background', 'presentation', 'keep-awake', 'bgtasks']) bus.on(ev, renderSoon);
+  const summaryEvents = new Set(['agents', 'agent-terminals', 'terminals-changed', 'host', 'settings', 'workspace']);
+  const announceEvents = new Set(['conn', 'link', 'agents', 'agent-terminals', 'terminals-changed', 'host', 'hosts']);
+  for (const ev of ['conn', 'hosts', 'hosts-auth', 'hosts-catalog', 'host', 'leave', 'agents', 'git', 'workspace', 'context', 'link', 'rtt', 'hostres', 'terminals-changed', 'agent-terminals', 'broadcast-changed', 'usage', 'tps', 'profiles', 'recent-clis', 'settings', 'health-warnings', 'digest-hint', 'background', 'presentation', 'keep-awake', 'bgtasks']) {
+    bus.on(ev, () => {
+      if (summaryEvents.has(ev)) summaryDirty = true;
+      if (announceEvents.has(ev)) announceDirty = true;
+      renderSoon();
+    });
+  }
   bus.on('index', (list) => { index = list || []; renderSoon(); });
   bus.on('watch-issue', (v) => { watchIssue = v; renderSoon(); });
   render();
@@ -274,15 +283,24 @@ export function render() {
   // Every handler here is a module function or a fixed command: unchanged items keep their element.
   patchChildren(el, inert(items));
   if (focusKey) el.querySelector(`[data-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
-  speak(announce({ conn: connPhase(conn, detail, native), agents: [
-    ...sum.cards.map((a) => ({ key: activeHostID() + '/run:' + a.run, name: a.title || a.label || a.profile, state: a.state, text: a.reply, ask: a.state === 'waiting' ? a.ask?.text : '', approve: a.ask?.kind === 'permission' })),
-    ...sum.manual.map((a) => ({ key: activeHostID() + '/term:' + a.terminal, name: a.title || a.name || a.engine, state: a.state })),
-  ] }, Date.now()));
+  if (announceDirty) {
+    announceDirty = false;
+    speak(announce({ conn: connPhase(conn, detail, native), agents: [
+      ...sum.cards.map((a) => ({ key: activeHostID() + '/run:' + a.run, name: a.title || a.label || a.profile, state: a.state, text: a.reply, ask: a.state === 'waiting' ? a.ask?.text : '', approve: a.ask?.kind === 'permission' })),
+      ...sum.manual.map((a) => ({ key: activeHostID() + '/term:' + a.terminal, name: a.title || a.name || a.engine, state: a.state })),
+    ] }, Date.now()));
+  }
 }
 // Read at click time: patchChildren keeps an equal-looking node, and with it
 // an older render's handler.
 // The capacity item toggles the overview and focuses the Agent needing attention most.
-const currentAgentSummary = () => hostAgentSummary(app.agentsByWs, agentTerminals());
+const currentAgentSummary = () => {
+  if (summaryDirty || !cachedSummary) {
+    cachedSummary = hostAgentSummary(app.agentsByWs, agentTerminals());
+    summaryDirty = false;
+  }
+  return cachedSummary;
+};
 const openAgentsOverview = () => overviewOpen() ? closeOverview() : openOverview({ focus: currentAgentSummary().top, allProjects: true });
 function openHealthMenu(e) {
   const anchor = e.currentTarget;

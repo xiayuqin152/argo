@@ -24,9 +24,15 @@ const MAX_RECS = 2000; // the newest blocks kept per pane, like ptyd's maxBlocks
 // command, so a pane without one draws nothing extra. Width 14 is xterm's
 // scrollbar width, so turning it on changes neither the grid nor the scrollbar.
 export const RULER = { width: 14 };
-// xterm needs a concrete color, not a CSS variable. Resolve the existing token
-// whenever a ruler decoration is (re)created for the current terminal mode.
-const rulerColor = () => getComputedStyle(document.documentElement).getPropertyValue('--mark-fail').trim();
+// xterm needs a concrete color, not a CSS variable. Cache it per theme change
+// instead of forcing getComputedStyle(documentElement) per failed block.
+let cachedRulerColor = null;
+const rulerColor = () => {
+  if (cachedRulerColor === null) cachedRulerColor = getComputedStyle(document.documentElement).getPropertyValue('--mark-fail').trim();
+  return cachedRulerColor;
+};
+bus.on('term-scheme', () => { cachedRulerColor = null; });
+bus.on('appearance', () => { cachedRulerColor = null; });
 // EX1-06: a command that ran this long tells its pane when it ends.
 export const LONG_COMMAND_MS = 30000;
 export const isFailed = (b) => b?.state === 'done' && typeof b.exit === 'number' && b.exit !== 0;
@@ -171,7 +177,35 @@ export class CommandBlocks {
     this.origin = this.pos;
     this.skip = Number.isSafeInteger(m.prefix) && m.prefix > 0 ? m.prefix : 0;
     this.pending = [];
-    for (const b of Array.isArray(m.blocks) ? m.blocks : []) this.upsert(b);
+    const blocks = Array.isArray(m.blocks) ? m.blocks : [];
+    const seenPending = new Set();
+    let anyChanged = false;
+    for (const b of blocks) {
+      if (!b || !Number.isSafeInteger(b.seq)) continue;
+      let r = this.recs.get(b.seq);
+      if (!r) { r = { b, marks: {} }; this.recs.set(b.seq, r); }
+      const prev = r.b;
+      r.b = b;
+      for (const f of FIELDS) {
+        const off = b[f];
+        if (!Number.isSafeInteger(off) || off <= 0) continue;
+        if (r.marks[f] && prev[f] === off) continue;
+        const pk = `${b.seq}:${f}:${off}`;
+        if (seenPending.has(pk)) continue;
+        if (this.pos === null || off === this.pos) {
+          this.placeLater(b.seq, f);
+        } else if (off > this.pos) {
+          seenPending.add(pk);
+          this.pending.push({ off, seq: b.seq, field: f });
+        }
+      }
+      this.paint(r);
+      if (r.deco && !r.ruled && isFailed(b)) this.decorate(r);
+      if (b.state !== prev.state || b === prev) anyChanged = true;
+    }
+    if (this.pending.length > 1) this.pending.sort((a, b) => a.off - b.off);
+    if (blocks.length) this.pruneRecs(blocks[blocks.length - 1]?.seq);
+    if (anyChanged) this.pane.blocksChanged?.();
   }
   onBlock(b) { this.upsert(b); }
 

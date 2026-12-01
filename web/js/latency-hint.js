@@ -20,6 +20,7 @@ function noteRtt() {
   samples = pruneSamples([...samples, { at: now, ms }], now);
 }
 bus.on('link', noteRtt);
+bus.on('rtt', noteRtt);
 
 // terminals.js: keyboard input (IME commits included) sent to a terminal.
 // Typing into another terminal ends the burst; only an Agent pane hints.
