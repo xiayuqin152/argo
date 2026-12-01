@@ -13,6 +13,7 @@ package providers
 // Everything here is read only.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -163,17 +164,48 @@ func (f *claudeFile) workflowCall(id string, in object, at time.Time) {
 	f.workflowCalls[id] = claudeWorkflowCall{Name: name, Phases: phases, At: at, ScriptPath: str(in["scriptPath"])}
 }
 
+func claudeContentHasRunIDHint(v any) bool {
+	switch c := v.(type) {
+	case string:
+		return strings.Contains(c, "Run ID:")
+	case *claudeLazyContent:
+		return c.hasRunIDHint()
+	case []any:
+		for _, chunk := range c {
+			blk := obj(chunk)
+			switch str(blk["type"]) {
+			case "input_text", "output_text", "text", "Text":
+				if strings.Contains(str(blk["text"]), "Run ID:") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // workflowStarted binds a Workflow call to the run and task ID its structured
 // toolUseResult or text output names.
-func (f *claudeFile) workflowStarted(callID string, result object, text string, at time.Time) {
+func (f *claudeFile) workflowStarted(callID string, result object, content any, at time.Time) {
 	call, hadCall := f.workflowCalls[callID]
 	if hadCall {
 		delete(f.workflowCalls, callID)
 	}
 	runID := firstNonEmpty(str(result["runId"]), str(result["run_id"]))
-	if runID == "" {
-		if m := runIDText.FindStringSubmatch(text); m != nil {
-			runID = m[1]
+	var text string
+	textLoaded := false
+	loadText := func() string {
+		if !textLoaded {
+			text = claudeToolResultText(content)
+			textLoaded = true
+		}
+		return text
+	}
+	if runID == "" && claudeContentHasRunIDHint(content) {
+		if t := loadText(); strings.Contains(t, "Run ID:") {
+			if m := runIDText.FindStringSubmatch(t); m != nil {
+				runID = m[1]
+			}
 		}
 	}
 	if !hadCall && runID == "" {
@@ -184,8 +216,12 @@ func (f *claudeFile) workflowStarted(callID string, result object, text string, 
 	}
 	taskID := firstNonEmpty(str(result["taskId"]), str(result["task_id"]))
 	if taskID == "" {
-		if m := taskIDText.FindStringSubmatch(text); m != nil {
-			taskID = m[1]
+		if lazy, ok := content.(*claudeLazyContent); !ok || bytes.Contains(lazy.raw, claudeTaskIDNeedle) {
+			if t := loadText(); strings.Contains(t, "Task ID:") {
+				if m := taskIDText.FindStringSubmatch(t); m != nil {
+					taskID = m[1]
+				}
+			}
 		}
 	}
 	if scriptPath := firstNonEmpty(str(result["scriptPath"]), str(result["script_path"])); scriptPath != "" {
@@ -363,7 +399,18 @@ func (r *claudeWorkflowRun) readMeta(dir, id string) {
 }
 
 func (r *claudeWorkflowRun) applyWorkflowAgentMeta(s *model.Snapshot, id, agent string) {
-	a := agentByID(s, agent)
+	r.applyWorkflowAgentMetaIndexed(s, nil, id, agent)
+}
+
+func (r *claudeWorkflowRun) applyWorkflowAgentMetaIndexed(s *model.Snapshot, agentIdx map[string]int, id, agent string) {
+	var a *model.Agent
+	if agentIdx != nil {
+		if i, ok := agentIdx[agent]; ok {
+			a = &s.Agents[i]
+		}
+	} else {
+		a = agentByID(s, agent)
+	}
 	w := r.agents[agent]
 	if a == nil || w == nil {
 		return
@@ -382,6 +429,10 @@ func (r *claudeWorkflowRun) applyWorkflowAgentMeta(s *model.Snapshot, id, agent 
 // readWorkflows reads every Workflow run of the session and adds the agents
 // with a transcript as members of the lead.
 func (c *claudeSession) readWorkflows(s *model.Snapshot, session string) {
+	c.readWorkflowsIndexed(s, claudeBuildAgentIndex(s.Agents), session)
+}
+
+func (c *claudeSession) readWorkflowsIndexed(s *model.Snapshot, agentIdx map[string]int, session string) {
 	root := filepath.Join(session, "subagents", "workflows")
 	rootInfo, err := os.Stat(root)
 	if err != nil {
@@ -439,8 +490,8 @@ func (c *claudeSession) readWorkflows(s *model.Snapshot, session string) {
 				if !r.have[agent] {
 					continue
 				}
-				c.mergeSub(s, agent, c.subs[agent])
-				r.applyWorkflowAgentMeta(s, id, agent)
+				c.mergeSubIndexed(s, agentIdx, agent, c.subs[agent])
+				r.applyWorkflowAgentMetaIndexed(s, agentIdx, id, agent)
 			}
 			continue
 		}
@@ -473,11 +524,11 @@ func (c *claudeSession) readWorkflows(s *model.Snapshot, session string) {
 			if c.readContext != nil && c.readContext.Err() != nil {
 				return
 			}
-			c.readSub(s, agent, filepath.Join(dir, "agent-"+agent+".jsonl"), r.dirMod)
+			c.readSubIndexed(s, agentIdx, agent, filepath.Join(dir, "agent-"+agent+".jsonl"), r.dirMod)
 			if sub := c.subs[agent]; sub != nil && sub.file.jsonl.identity != nil {
 				r.noteMod(sub.file.jsonl.identity.ModTime())
 			}
-			r.applyWorkflowAgentMeta(s, id, agent)
+			r.applyWorkflowAgentMetaIndexed(s, agentIdx, id, agent)
 		}
 		r.settled = terminalSummary
 	}

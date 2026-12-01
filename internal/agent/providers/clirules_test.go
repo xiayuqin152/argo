@@ -1,8 +1,12 @@
 package providers
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -128,4 +132,300 @@ func TestCLIRulesClassifyWaitAndEffects(t *testing.T) {
 	if err != nil || warn != "" || len(cmds) != 1 || cmds[0].JobID != "j1" || cmds[0].Command != "uptime" || cmds[0].State != "ok" {
 		t.Fatalf("ClaudeInstanceCommands = %+v, warn=%q, err=%v", cmds, warn, err)
 	}
+}
+
+func registerTestInstanceRule(t *testing.T) {
+	t.Helper()
+	ClearCLIRules()
+	t.Cleanup(ClearCLIRules)
+	RegisterCLIRules(CLIRuleSet{
+		InstanceCommands: []InstanceCmdRule{
+			{
+				QuickTokens: []string{"acme-exec", "tool_use"},
+				MatchRegex:  `acme-exec\s+run\b`,
+				JobFlag:     "job-id",
+				RegionFlag:  "region",
+				CommandFlag: "command",
+			},
+		},
+	})
+}
+
+func TestClaudeInstanceCommandsIncrementalAndCacheIsolation(t *testing.T) {
+	registerTestInstanceRule(t)
+	tr := filepath.Join(t.TempDir(), "session.jsonl")
+	callLine := `{"type":"assistant","timestamp":"2026-10-14T06:00:00Z","message":{"content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"acme-exec run --job-id j1 --region us --command 'uptime'"}}]}}` + "\n"
+	if err := os.WriteFile(tr, []byte(callLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmds, warn, err := ClaudeInstanceCommands(tr)
+	if err != nil || warn != "" || len(cmds) != 1 || cmds[0].State != "running" {
+		t.Fatalf("call 1 = %+v, warn=%q, err=%v", cmds, warn, err)
+	}
+
+	// Mutating the returned slice must not affect subsequent cache hits.
+	cmds[0].State = "mutated"
+	cmds[0].Output = "tampered"
+
+	hit, warn, err := ClaudeInstanceCommands(tr)
+	if err != nil || warn != "" || len(hit) != 1 || hit[0].State != "running" || hit[0].Output != "" {
+		t.Fatalf("cache hit mutated: %+v, warn=%q, err=%v", hit, warn, err)
+	}
+
+	// Append tool_result incrementally.
+	resLine := `{"type":"user","timestamp":"2026-10-14T06:00:02Z","message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"{\"status\":\"success\",\"data\":{\"output\":\"up 5 days\",\"durationMs\":42}}"}]}}` + "\n"
+	f, err := os.OpenFile(tr, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(resLine); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cmds, warn, err = ClaudeInstanceCommands(tr)
+	if err != nil || warn != "" || len(cmds) != 1 || cmds[0].State != "ok" || cmds[0].Output != "up 5 days" || cmds[0].DurationMs != 42 {
+		t.Fatalf("call 2 after append = %+v, warn=%q, err=%v", cmds, warn, err)
+	}
+}
+
+func TestClaudeInstanceCommandsTruncationDeletionAndSameSizeRewrite(t *testing.T) {
+	registerTestInstanceRule(t)
+	tr := filepath.Join(t.TempDir(), "session.jsonl")
+	lineA := `{"type":"assistant","timestamp":"2026-10-14T06:00:00Z","message":{"content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"acme-exec run --job-id jA --region us --command 'cmdA'"}}]}}` + "\n"
+	lineB := `{"type":"assistant","timestamp":"2026-10-14T06:00:00Z","message":{"content":[{"type":"tool_use","id":"u2","name":"Bash","input":{"command":"acme-exec run --job-id jB --region us --command 'cmdB'"}}]}}` + "\n"
+	if len(lineA) != len(lineB) {
+		t.Fatalf("test lines must have identical byte length: %d vs %d", len(lineA), len(lineB))
+	}
+
+	if err := os.WriteFile(tr, []byte(lineA), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmds, _, err := ClaudeInstanceCommands(tr)
+	if err != nil || len(cmds) != 1 || cmds[0].JobID != "jA" {
+		t.Fatalf("initial = %+v, err=%v", cmds, err)
+	}
+
+	// Same-size in-place rewrite with bumped mtime.
+	if err := os.WriteFile(tr, []byte(lineB), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(tr, future, future); err != nil {
+		t.Fatal(err)
+	}
+	cmds, _, err = ClaudeInstanceCommands(tr)
+	if err != nil || len(cmds) != 1 || cmds[0].JobID != "jB" || cmds[0].Command != "cmdB" {
+		t.Fatalf("same-size rewrite = %+v, err=%v", cmds, err)
+	}
+
+	// Truncation to a shorter file triggers reset + rescan.
+	short := `{"type":"assistant","timestamp":"2026-10-14T06:00:00Z","message":{"content":[{"type":"tool_use","id":"u3","name":"Bash","input":{"command":"acme-exec run --job-id j3 --command 'ls'"}}]}}` + "\n"
+	if err := os.WriteFile(tr, []byte(short), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmds, _, err = ClaudeInstanceCommands(tr)
+	if err != nil || len(cmds) != 1 || cmds[0].JobID != "j3" || cmds[0].Command != "ls" {
+		t.Fatalf("truncated = %+v, err=%v", cmds, err)
+	}
+
+	// Deletion resets cache and returns ErrNotExist.
+	if err := os.Remove(tr); err != nil {
+		t.Fatal(err)
+	}
+	cmds, _, err = ClaudeInstanceCommands(tr)
+	if !errors.Is(err, os.ErrNotExist) || cmds != nil {
+		t.Fatalf("deleted = %+v, err=%v", cmds, err)
+	}
+}
+
+func TestClaudeInstanceCommandsRuleInvalidation(t *testing.T) {
+	registerTestInstanceRule(t)
+	tr := filepath.Join(t.TempDir(), "session.jsonl")
+	data := `{"type":"assistant","timestamp":"2026-10-14T06:00:00Z","message":{"content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"beta-exec run --job-id j9 --command 'df'"}}]}}` + "\n"
+	if err := os.WriteFile(tr, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmds, _, err := ClaudeInstanceCommands(tr)
+	if err != nil || len(cmds) != 0 {
+		t.Fatalf("before rule register = %+v, err=%v", cmds, err)
+	}
+
+	// Registering a new rule bumps cliRulesGen and invalidates cached empty result.
+	RegisterCLIRules(CLIRuleSet{
+		InstanceCommands: []InstanceCmdRule{
+			{
+				QuickTokens: []string{"beta-exec", "tool_use"},
+				MatchRegex:  `beta-exec\s+run\b`,
+			},
+		},
+	})
+	cmds, _, err = ClaudeInstanceCommands(tr)
+	if err != nil || len(cmds) != 1 || cmds[0].JobID != "j9" {
+		t.Fatalf("after rule register = %+v, err=%v", cmds, err)
+	}
+
+	ClearCLIRules()
+	cmds, _, err = ClaudeInstanceCommands(tr)
+	if err != nil || cmds != nil {
+		t.Fatalf("after ClearCLIRules = %+v, err=%v", cmds, err)
+	}
+}
+
+func TestClaudeInstanceCommandsPolymorphicAndPersistedOutput(t *testing.T) {
+	registerTestInstanceRule(t)
+	dir := t.TempDir()
+	tr := filepath.Join(dir, "session.jsonl")
+	trDir := filepath.Join(dir, "session", "tool-results")
+	saved1 := filepath.Join(trDir, "out1.txt")
+	saved2 := filepath.Join(trDir, "out2.txt")
+
+	// Start with plain-string user message mentioning quick tokens (must not warn),
+	// failed command with string toolUseResult, array tool_result.content with non-plain tool_use_id,
+	// and a persisted output call whose tool-results dir does not exist yet on first pass.
+	lines := strings.Join([]string{
+		`{"type":"user","timestamp":"2026-10-14T06:00:00Z","message":{"content":"please check acme-exec and tool_use logs"}}`,
+		`{"type":"assistant","timestamp":"2026-10-14T06:00:01Z","message":{"content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"acme-exec run --job-id j1 --command 'fail'"}}]}}`,
+		`{"type":"user","timestamp":"2026-10-14T06:00:02Z","toolUseResult":"Error: Exit code 2","message":{"content":[{"type":"tool_result","tool_use_id":"u1","is_error":true,"content":"Exit code 2\nboom"}]}}`,
+		`{"type":"assistant","timestamp":"2026-10-14T06:00:03Z","message":{"content":[{"type":"tool_use","id":"u<2>","name":"Bash","input":{"command":"acme-exec run --job-id j2 --command 'blocks'"}}]}}`,
+		`{"type":"user","timestamp":"2026-10-14T06:00:04Z","message":{"content":["ignored",{"type":"tool_result","tool_use_id":"u<2>","content":[{"type":"text","text":"{\"status\":\"success\",\"data\":{\"output\":\"from blocks\"}}"}]}]}}`,
+		`{"type":"assistant","timestamp":"2026-10-14T06:00:05Z","message":{"content":[{"type":"tool_use","id":"u3","name":"Bash","input":{"command":"acme-exec run --job-id j3 --command 'big1'"}}]}}`,
+		fmt.Sprintf(`{"type":"user","timestamp":"2026-10-14T06:00:06Z","toolUseResult":{"persistedOutputPath":%q},"message":{"content":[{"type":"tool_result","tool_use_id":"u3","content":"fallback1"}]}}`, saved1),
+	}, "\n") + "\n"
+	if err := os.WriteFile(tr, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmds, warn, err := ClaudeInstanceCommands(tr)
+	if err != nil || warn != "" || len(cmds) != 3 {
+		t.Fatalf("pass 1 = %+v, warn=%q, err=%v", cmds, warn, err)
+	}
+	if cmds[0].State != "error" || !strings.Contains(cmds[0].Output, "boom") {
+		t.Fatalf("cmd 0 failed string toolUseResult: %+v", cmds[0])
+	}
+	if cmds[1].State != "ok" || cmds[1].Output != "from blocks" {
+		t.Fatalf("cmd 1 array content + escaped id: %+v", cmds[1])
+	}
+	if cmds[2].State != "text" || cmds[2].Output != "fallback1" {
+		t.Fatalf("cmd 2 missing tool-results fallback: %+v", cmds[2])
+	}
+
+	// Now lazily create tool-results directory and append two persisted output commands
+	// to verify toolResultsDir was not negatively cached and is reused across persisted outputs.
+	if err := os.MkdirAll(trDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(saved1, []byte(`{"status":"success","data":{"output":"persisted-one"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(saved2, []byte(`{"status":"success","data":{"output":"persisted-two"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	more := strings.Join([]string{
+		`{"type":"assistant","timestamp":"2026-10-14T06:00:07Z","message":{"content":[{"type":"tool_use","id":"u4","name":"Bash","input":{"command":"acme-exec run --job-id j4 --command 'p1'"}}]}}`,
+		fmt.Sprintf(`{"type":"user","timestamp":"2026-10-14T06:00:08Z","toolUseResult":{"persistedOutputPath":%q},"message":{"content":[{"type":"tool_result","tool_use_id":"u4","content":"inline"}]}}`, saved1),
+		`{"type":"assistant","timestamp":"2026-10-14T06:00:09Z","message":{"content":[{"type":"tool_use","id":"u5","name":"Bash","input":{"command":"acme-exec run --job-id j5 --command 'p2'"}}]}}`,
+		fmt.Sprintf(`{"type":"user","timestamp":"2026-10-14T06:00:10Z","toolUseResult":{"persistedOutputPath":%q},"message":{"content":[{"type":"tool_result","tool_use_id":"u5","content":"inline"}]}}`, saved2),
+	}, "\n") + "\n"
+	f, err := os.OpenFile(tr, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(more); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cmds, warn, err = ClaudeInstanceCommands(tr)
+	if err != nil || warn != "" || len(cmds) != 5 {
+		t.Fatalf("pass 2 = %+v, warn=%q, err=%v", cmds, warn, err)
+	}
+	if cmds[3].State != "ok" || cmds[3].Output != "persisted-one" {
+		t.Fatalf("cmd 3 persisted output: %+v", cmds[3])
+	}
+	if cmds[4].State != "ok" || cmds[4].Output != "persisted-two" {
+		t.Fatalf("cmd 4 persisted output: %+v", cmds[4])
+	}
+}
+
+func TestClaudeInstanceCommandsOversizedRecords(t *testing.T) {
+	registerTestInstanceRule(t)
+	tr := filepath.Join(t.TempDir(), "session.jsonl")
+	pad := strings.Repeat("x", 300<<10) // >256 KiB forces bufio.ErrBufferFull in keep
+
+	lines := strings.Join([]string{
+		// Oversized irrelevant records skipped in keep before long buffer copies them.
+		`{"type":"progress","payload":"` + pad + `"}`,
+		`{"type":"file-history-snapshot","snapshot":"` + pad + `"}`,
+		`{"type":"user","message":{"content":"` + pad + `"}}`,
+		// Oversized assistant record with tool_use placed AFTER byte 256 KiB.
+		`{"type":"assistant","timestamp":"2026-10-14T06:00:00Z","message":{"content":[{"type":"thinking","thinking":"` + pad + `"},{"type":"tool_use","id":"u_big","name":"Bash","input":{"command":"acme-exec run --job-id jbig --command 'echo ok'"}}]}}`,
+		// Oversized user record with pending tool_result placed AFTER byte 256 KiB.
+		`{"type":"user","timestamp":"2026-10-14T06:00:05Z","message":{"content":[{"type":"tool_result","tool_use_id":"other","content":"` + pad + `"},{"type":"tool_result","tool_use_id":"u_big","content":"{\"status\":\"success\",\"data\":{\"output\":\"matched-late\"}}"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(tr, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmds, warn, err := ClaudeInstanceCommands(tr)
+	if err != nil || warn != "" || len(cmds) != 1 {
+		t.Fatalf("oversized = %+v, warn=%q, err=%v", cmds, warn, err)
+	}
+	if cmds[0].ID != "u_big" || cmds[0].JobID != "jbig" || cmds[0].State != "ok" || cmds[0].Output != "matched-late" {
+		t.Fatalf("oversized cmd = %+v", cmds[0])
+	}
+}
+
+func TestClaudeInstanceCommandsConcurrentRace(t *testing.T) {
+	registerTestInstanceRule(t)
+	dir := t.TempDir()
+	paths := make([]string, 6)
+	for i := range paths {
+		p := filepath.Join(dir, fmt.Sprintf("s%d.jsonl", i))
+		data := fmt.Sprintf(`{"type":"assistant","timestamp":"2026-10-14T06:00:00Z","message":{"content":[{"type":"tool_use","id":"u%d","name":"Bash","input":{"command":"acme-exec run --job-id j%d --command 'ok'"}}]}}`+"\n"+
+			`{"type":"user","timestamp":"2026-10-14T06:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"u%d","content":"{\"status\":\"success\",\"data\":{\"output\":\"done\"}}"}]}}`+"\n", i, i, i)
+		if err := os.WriteFile(p, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		paths[i] = p
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := 0; iter < 20; iter++ {
+				p := paths[(id+iter)%len(paths)]
+				cmds, warn, err := ClaudeInstanceCommands(p)
+				if err != nil || warn != "" || len(cmds) != 1 || cmds[0].State != "ok" {
+					t.Errorf("concurrent read %s = %+v, warn=%q, err=%v", p, cmds, warn, err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for iter := 0; iter < 10; iter++ {
+			RegisterCLIRules(CLIRuleSet{
+				InstanceCommands: []InstanceCmdRule{
+					{
+						QuickTokens: []string{"acme-exec", "tool_use"},
+						MatchRegex:  `acme-exec\s+run\b`,
+					},
+				},
+			})
+		}
+	}()
+	wg.Wait()
 }

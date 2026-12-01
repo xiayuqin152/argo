@@ -1065,3 +1065,360 @@ func TestNativeSessionTitlesAndResumeArguments(t *testing.T) {
 		t.Fatalf("codex resume argv: %v", args)
 	}
 }
+
+func TestClaudeParseRecordPrefilter(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		line string
+		want bool
+	}{
+		{"assistant", `{"type":"assistant","message":{"content":[]}}`, true},
+		{"user", `{"type":"user","message":{"content":"hi"}}`, true},
+		{"system", `{"type":"system","subtype":"turn_duration"}`, true},
+		{"queue-operation", `{"type":"queue-operation","operation":"enqueue"}`, true},
+		{"custom-title", `{"type":"custom-title","customTitle":"t"}`, true},
+		{"ai-title", `{"type":"ai-title","aiTitle":"t"}`, true},
+		{"summary", `{"type":"summary","summary":"s"}`, true},
+		{"progress-skipped", `{"parentUuid":null,"cwd":"/tmp/a\"b","type":"progress","data":{}}`, false},
+		{"file-history-skipped", `{"type":"file-history-snapshot","snapshot":{}}`, false},
+		{"native-order-attachment-skipped", `{"parentUuid":"p","attachment":{"type":"prompt_suggestion","text":"x"},"type":"attachment"}`, false},
+		{"native-order-attachment-queued", `{"parentUuid":"p","attachment":{"type":"queued_command","prompt":"x"},"type":"attachment"}`, true},
+		{"native-order-attachment-instructions", `{"attachment":{"type":"instructions","files":[]},"type":"attachment"}`, true},
+		{"native-order-attachment-nested-memory", `{"attachment":{"type":"nested_memory","content":{}},"type":"attachment"}`, true},
+		{"native-order-attachment-hook-error", `{"attachment":{"type":"hook_non_blocking_error"},"type":"attachment"}`, true},
+		{"native-order-attachment-unknown-prefix", `{"attachment":{"data":{},"type":"prompt_suggestion"},"type":"attachment"}`, true},
+		{"native-order-message-before-type", `{"message":{"role":"assistant","content":[]},"type":"assistant"}`, true},
+		{"non-attachment-object-conservative", `{"meta":{"a":1},"type":"progress"}`, true},
+		{"array-value-conservative", `{"items":[1,2],"type":"progress"}`, true},
+		{"truncated-prefix", `{"type":"prog`, true},
+		{"malformed-json", `not json at all`, true},
+	}
+	for _, tc := range cases {
+		if got := claudeParseRecord([]byte(tc.line)); got != tc.want {
+			t.Errorf("%s: claudeParseRecord(%s) = %v, want %v", tc.name, tc.line, got, tc.want)
+		}
+	}
+}
+
+func TestClaudeTypedWireDecodeEdgeCases(t *testing.T) {
+	t.Parallel()
+	// 1x1 transparent PNG for nested tool_result image check.
+	pngBytes := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+		0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54,
+		0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+		0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00,
+		0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+	pngB64 := base64.StdEncoding.EncodeToString(pngBytes)
+
+	path := filepath.Join(t.TempDir(), "wire.jsonl")
+	lines := []string{
+		// 1. Instruction rule registered at t=01
+		`{"type":"attachment","timestamp":"2026-01-01T00:00:01Z","attachment":{"type":"instructions","files":[{"path":"/repo/CLAUDE.md","type":"Project","content":"v1"}]}}`,
+		// 2. Assistant with thinking block (omitted), empty usage object (model must still update), and WebSearch + Read + Workflow + MCP calls
+		`{"type":"assistant","timestamp":"2026-01-01T00:00:02Z","message":{"id":"m1","model":"claude-opus-4","usage":{},"content":[{"type":"thinking","thinking":"secret","signature":"sig"},{"type":"tool_use","id":"ws0","name":"WebSearch","input":{"query":"q0"}},{"type":"tool_use","id":"ws1","name":"WebSearch","input":{"query":"q1"}},{"type":"tool_use","id":"ws_missing","name":"WebSearch","input":{"query":"q2"}},{"type":"tool_use","id":"rd1","name":"Read","input":{"file_path":"/repo/CLAUDE.md"}},{"type":"tool_use","id":"wf1","name":"Workflow","input":{"description":"deploy"}},{"type":"tool_use","id":"mcp1","name":"mcp__demo__call","input":{"x":1}},{"type":"tool_use","id":"img1","name":"Read","input":{"file_path":"/repo/shot.png"}}]}}`,
+		// 3. WebSearch result with searchCount: 0 in tool_use_result (must be known=true, ran=false)
+		`{"type":"user","timestamp":"2026-01-01T00:00:03Z","tool_use_result":{"searchCount":0},"message":{"content":[{"type":"tool_result","tool_use_id":"ws0","content":"model guess"}]}}`,
+		// 4. WebSearch result with searchCount: 2 in toolUseResult (known=true, ran=true)
+		`{"type":"user","timestamp":"2026-01-01T00:00:04Z","toolUseResult":{"searchCount":2},"message":{"content":[{"type":"tool_result","tool_use_id":"ws1","content":"real results"}]}}`,
+		// 5. WebSearch result with missing searchCount (known=false)
+		`{"type":"user","timestamp":"2026-01-01T00:00:05Z","toolUseResult":{},"message":{"content":[{"type":"tool_result","tool_use_id":"ws_missing","content":"no count"}]}}`,
+		// 6. Rule reread with lazy file.content
+		`{"type":"user","timestamp":"2026-01-01T00:00:06Z","toolUseResult":{"type":"text","file":{"filePath":"/repo/CLAUDE.md","startLine":1,"numLines":3,"totalLines":3,"content":"updated rule body"}},"message":{"content":[{"type":"tool_result","tool_use_id":"rd1","content":"updated rule body"}]}}`,
+		// 7. Workflow started via lazy tool_result content containing Run ID and Task ID
+		`{"type":"user","timestamp":"2026-01-01T00:00:07Z","toolUseResult":"ok string result","message":{"content":[{"type":"tool_result","tool_use_id":"wf1","content":"Started\nRun ID: wf_abc123\nTask ID: task_xyz"}]}}`,
+		// 8. MCP tool result with unexpected field types (status is int, task is string) — must NOT increment bad
+		`{"type":"user","timestamp":"2026-01-01T00:00:08Z","toolUseResult":{"status":200,"task":"not-an-object"},"message":{"content":[{"type":"tool_result","tool_use_id":"mcp1","content":"ok"}]}}`,
+		// 9. Nested image inside tool_result.content
+		fmt.Sprintf(`{"type":"user","timestamp":"2026-01-01T00:00:09Z","toolUseResult":["array-result"],"message":{"content":[{"type":"tool_result","tool_use_id":"img1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":%q}}]}]}}`, pngB64),
+		// 10. Assistant synthetic API error with string error field
+		`{"type":"assistant","timestamp":"2026-01-01T00:00:10Z","isApiErrorMessage":true,"error":"rate_limit","message":{"model":"<synthetic>","content":[{"type":"text","text":"429 rate limited"}]}}`,
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	f := newClaudeFile(path)
+	marks := 0
+	f.jsonl.mark = func() { marks++ }
+	var agent model.Agent
+	snap := model.Snapshot{Agents: []model.Agent{{ID: "root"}}}
+	if err := f.parse(&agent, &snap, map[string]string{}, time.Time{}); err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if f.jsonl.bad != 0 || f.jsonl.oversized != 0 {
+		t.Fatalf("bad=%d oversized=%d, want 0/0", f.jsonl.bad, f.jsonl.oversized)
+	}
+	if marks != len(lines) {
+		t.Fatalf("mark calls = %d, want %d", marks, len(lines))
+	}
+	if agent.Usage.Model != "claude-opus-4" {
+		t.Fatalf("empty usage object did not preserve model: %q", agent.Usage.Model)
+	}
+	if agent.WebSearch.Known != 2 || agent.WebSearch.Empty != 1 {
+		t.Fatalf("webSearchRan = %+v, want known=2 empty=1", agent.WebSearch)
+	}
+	if len(f.rules) != 1 || f.rules[0].Bytes != len("updated rule body") {
+		t.Fatalf("rule reread = %+v", f.rules)
+	}
+	if call, ok := f.workflowRuns["wf_abc123"]; !ok || call.TaskID != "task_xyz" {
+		t.Fatalf("workflowRuns = %+v", f.workflowRuns)
+	}
+	foundImg := false
+	for _, e := range agent.Entries {
+		if len(e.Images) > 0 && e.Images[0].Type == "image/png" {
+			foundImg = true
+		}
+	}
+	if !foundImg {
+		t.Fatalf("nested image inside tool_result was not extracted")
+	}
+	if agent.Status != model.Failed {
+		t.Fatalf("assistant api error status = %v, want Failed", agent.Status)
+	}
+
+	// Oversized >8 MiB validation: non-image valid object -> oversized++; invalid JSON -> bad++.
+	bigPath := filepath.Join(t.TempDir(), "big.jsonl")
+	bigNonImage := `{"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{"content":"` + strings.Repeat("a", maxRecord+1024) + `"}}` + "\n"
+	bigInvalid := `{"type":"user","broken":"` + strings.Repeat("b", maxRecord+1024) + "\n"
+	if err := os.WriteFile(bigPath, []byte(bigNonImage+bigInvalid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bf := newClaudeFile(bigPath)
+	bigMarks := 0
+	bf.jsonl.mark = func() { bigMarks++ }
+	var ba model.Agent
+	_ = bf.parse(&ba, nil, map[string]string{}, time.Time{})
+	if bf.jsonl.oversized != 1 || bf.jsonl.bad != 1 || bigMarks != 0 {
+		t.Fatalf("oversized=%d bad=%d marks=%d, want 1/1/0", bf.jsonl.oversized, bf.jsonl.bad, bigMarks)
+	}
+}
+
+func TestCodexDirCachingMissingTTLAndGlobMeta(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	day1 := filepath.Join(home, "sessions", "2026", "10", "01")
+	day2 := filepath.Join(home, "sessions", "2026", "10", "02")
+	if err := os.MkdirAll(day1, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(day2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	rootID := "0199aaaa-0000-7000-8000-000000000001"
+	sameDirID := "0199aaaa-0000-7000-8000-000000000002"
+	otherDayID := "0199aaaa-0000-7000-8000-000000000003"
+	metaID := "sub[1]*?"
+
+	rootPath := filepath.Join(day1, "rollout-"+rootID+".jsonl")
+	sameDirPath := filepath.Join(day1, "rollout-"+sameDirID+".jsonl")
+	otherDayPath := filepath.Join(day2, "rollout-"+otherDayID+".jsonl")
+	metaPath := filepath.Join(day2, "rollout-"+metaID+".jsonl")
+
+	writeLines(t, rootPath, codexMeta(rootID, "", ""))
+	writeLines(t, sameDirPath, codexMeta(sameDirID, rootID, "worker"))
+	writeLines(t, otherDayPath, codexMeta(otherDayID, rootID, "other"))
+	writeLines(t, metaPath, codexMeta(metaID, rootID, "meta"))
+
+	// Glob metacharacter fallback and path separator rejection.
+	if got := codexFindTranscriptFallback(home, metaID); got != metaPath {
+		t.Fatalf("glob metacharacter fallback = %q, want %q", got, metaPath)
+	}
+	if got := codexFindTranscriptFallback(home, "../evil"); got != "" {
+		t.Fatalf("path separator id should be rejected, got %q", got)
+	}
+	if got := codexFindTranscriptFallback(home, `bad\id`); got != "" {
+		t.Fatalf("backslash id should be rejected, got %q", got)
+	}
+
+	// Empty directory caching returns non-nil empty slice.
+	emptyDir := t.TempDir()
+	c := newCodexCollector(model.Agent{ID: rootID, Source: rootPath})
+	if got := c.codexDirJSONL(emptyDir); got == nil || len(got) != 0 {
+		t.Fatalf("empty dir codexDirJSONL = %#v, want non-nil empty slice", got)
+	}
+
+	// Register subagents: one in rootDir, one in day2, two missing (tests shared fallback + missing TTL).
+	c.ensure(sameDirID, rootID, "")
+	c.ensure(otherDayID, rootID, "")
+	c.ensure("missing-1", rootID, "")
+	c.ensure("missing-2", rootID, "")
+
+	m := model.Manifest{ID: "codex-cache", NativeHome: home, Profile: model.Profile{Engine: "codex"}}
+	b := Binding{SessionID: rootID, Transcript: rootPath}
+	if _, observed, err := c.read(m, b); err != nil || !observed {
+		t.Fatalf("read 1: observed=%v err=%v", observed, err)
+	}
+	if c.agents[sameDirID].Source != sameDirPath {
+		t.Fatalf("sameDir source = %q, want %q", c.agents[sameDirID].Source, sameDirPath)
+	}
+	if c.agents[otherDayID].Source != otherDayPath {
+		t.Fatalf("otherDay source = %q, want %q", c.agents[otherDayID].Source, otherDayPath)
+	}
+	if _, ok := c.missing["missing-1"]; !ok {
+		t.Fatalf("missing-1 not recorded in missing TTL map")
+	}
+	if _, ok := c.missing["missing-2"]; !ok {
+		t.Fatalf("missing-2 not recorded in missing TTL map")
+	}
+
+	// Create missing-1 in day2 while still within TTL: should NOT be scanned until TTL expires.
+	m1Path := filepath.Join(day2, "rollout-missing-1.jsonl")
+	writeLines(t, m1Path, codexMeta("missing-1", rootID, "late"))
+	if _, _, err := c.read(m, b); err != nil {
+		t.Fatalf("read 2: %v", err)
+	}
+	if c.agents["missing-1"].Source != "" {
+		t.Fatalf("missing-1 scanned before TTL elapsed: %q", c.agents["missing-1"].Source)
+	}
+
+	// Backdate missing TTL and verify missing-1 is now discovered.
+	c.missing["missing-1"] = time.Now().Add(-codexMissingScanTTL - time.Second)
+	if _, _, err := c.read(m, b); err != nil {
+		t.Fatalf("read 3: %v", err)
+	}
+	if c.agents["missing-1"].Source != m1Path {
+		t.Fatalf("missing-1 not discovered after TTL: %q", c.agents["missing-1"].Source)
+	}
+	if _, stillMissing := c.missing["missing-1"]; stillMissing {
+		t.Fatalf("missing-1 not cleared from missing map after discovery")
+	}
+}
+
+func TestClaudeSubDirCachingAndBatchedTasks(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	cwd := "/example/cache-proj"
+	rootID := "root-session"
+	rootPath := filepath.Join(home, "projects", ClaudeProjectPath(cwd), rootID+".jsonl")
+	writeLines(t, rootPath, object{"type": "user", "timestamp": "2026-01-01T00:00:01Z", "message": object{"role": "user", "content": "hi"}})
+
+	subDir := filepath.Join(filepath.Dir(rootPath), rootID, "subagents")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	m := model.Manifest{ID: "claude-sub-tasks", CWD: cwd, RootSessionID: rootID, NativeHome: home, Profile: model.Profile{Engine: "claude"}}
+	var state runState
+
+	// First load with empty subagents dir: c.subFiles must be non-nil empty slice.
+	s1 := model.Snapshot{Agents: []model.Agent{{ID: rootID, Name: "Lead", Kind: "claude"}}}
+	loadClaude(m, &s1, &state, nil)
+	if state.claude == nil || state.claude.subFiles == nil || len(state.claude.subFiles) != 0 {
+		t.Fatalf("empty subagents dir not cached as non-nil slice: %#v", state.claude.subFiles)
+	}
+
+	// Add a subagent file and bump subDir mtime -> discovered and indexed.
+	subPath := filepath.Join(subDir, "agent-sub1.jsonl")
+	writeLines(t, subPath, object{"type": "assistant", "timestamp": "2026-01-01T00:00:02Z", "message": object{"role": "assistant", "stop_reason": "end_turn", "content": []any{object{"type": "text", "text": "done"}}}})
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(subDir, future, future); err != nil {
+		t.Fatal(err)
+	}
+	s2 := model.Snapshot{Agents: []model.Agent{{ID: rootID, Name: "Lead", Kind: "claude"}}}
+	loadClaude(m, &s2, &state, nil)
+	if len(state.claude.subFiles) != 1 || agentByID(&s2, "sub1") == nil {
+		t.Fatalf("sub1 not discovered after dir change: subFiles=%v agents=%+v", state.claude.subFiles, s2.Agents)
+	}
+
+	// Batched loadClaudeTasks: verify hit, BlockedBy cloning, and in-place edit invalidation.
+	tasksDir := filepath.Join(home, "tasks", m.ID)
+	if err := os.MkdirAll(tasksDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	taskPath := filepath.Join(tasksDir, "1.json")
+	if err := os.WriteFile(taskPath, []byte(`{"id":"1","subject":"First","status":"pending","blockedBy":["0"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ts1 := model.Snapshot{}
+	loadClaudeTasks(m, &ts1)
+	if len(ts1.Tasks) != 1 || ts1.Tasks[0].Title != "First" || !slices.Equal(ts1.Tasks[0].BlockedBy, []string{"0"}) {
+		t.Fatalf("tasks 1 = %+v", ts1.Tasks)
+	}
+	// Mutating returned BlockedBy must not mutate cached entry.
+	ts1.Tasks[0].BlockedBy[0] = "mutated"
+	ts2 := model.Snapshot{}
+	loadClaudeTasks(m, &ts2)
+	if len(ts2.Tasks) != 1 || !slices.Equal(ts2.Tasks[0].BlockedBy, []string{"0"}) {
+		t.Fatalf("cached BlockedBy mutated: %+v", ts2.Tasks)
+	}
+	// In-place edit with bumped file mtime invalidates cache even though dir mtime didn't change.
+	if err := os.WriteFile(taskPath, []byte(`{"id":"1","subject":"Edited","status":"completed","blockedBy":["0"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(taskPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+	ts3 := model.Snapshot{}
+	loadClaudeTasks(m, &ts3)
+	if len(ts3.Tasks) != 1 || ts3.Tasks[0].Title != "Edited" || ts3.Tasks[0].Status != model.Complete {
+		t.Fatalf("in-place edited task not reloaded: %+v", ts3.Tasks)
+	}
+}
+
+func BenchmarkClaudeParseTypedWire(b *testing.B) {
+	dir := b.TempDir()
+	path := filepath.Join(dir, "bench.jsonl")
+	bigText := strings.Repeat("log line output 0123456789abcdef\n", 128)
+	var sb strings.Builder
+	for i := 0; i < 100; i++ {
+		fmt.Fprintf(&sb, `{"type":"progress","data":{"step":%d,"payload":%q}}`+"\n", i, bigText)
+		fmt.Fprintf(&sb, `{"parentUuid":"p","attachment":{"type":"prompt_suggestion","text":%q},"type":"attachment"}`+"\n", bigText)
+		fmt.Fprintf(&sb, `{"type":"assistant","timestamp":"2026-01-01T00:00:01Z","message":{"id":"m%d","model":"claude-opus-4","usage":{"input_tokens":1000},"content":[{"type":"thinking","thinking":%q,"signature":"sig"},{"type":"tool_use","id":"c%d","name":"Read","input":{"file_path":"/repo/file.go"}}]}}`+"\n", i, bigText, i)
+		fmt.Fprintf(&sb, `{"type":"user","timestamp":"2026-01-01T00:00:02Z","toolUseResult":{"type":"text","file":{"filePath":"/repo/file.go","startLine":1,"numLines":10,"totalLines":10,"content":%q}},"message":{"content":[{"type":"tool_result","tool_use_id":"c%d","content":%q}]}}`+"\n", bigText, i, bigText)
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var a model.Agent
+		snap := model.Snapshot{Agents: []model.Agent{{ID: "root"}}}
+		if err := parseClaude(path, &a, &snap, map[string]string{}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkClaudeInstanceCommandsCached(b *testing.B) {
+	ClearCLIRules()
+	b.Cleanup(ClearCLIRules)
+	RegisterCLIRules(CLIRuleSet{
+		InstanceCommands: []InstanceCmdRule{
+			{
+				QuickTokens: []string{"acme-exec", "tool_use"},
+				MatchRegex:  `acme-exec\s+run\b`,
+			},
+		},
+	})
+	path := filepath.Join(b.TempDir(), "bench-inst.jsonl")
+	var sb strings.Builder
+	pad := strings.Repeat("z", 2048)
+	for i := 0; i < 200; i++ {
+		fmt.Fprintf(&sb, `{"type":"progress","data":%q}`+"\n", pad)
+	}
+	sb.WriteString(`{"type":"assistant","timestamp":"2026-10-14T06:00:00Z","message":{"content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"acme-exec run --job-id j1 --region us --command 'uptime'"}}]}}` + "\n")
+	sb.WriteString(`{"type":"user","timestamp":"2026-10-14T06:00:02Z","message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"{\"status\":\"success\",\"data\":{\"output\":\"up 5 days\",\"durationMs\":42}}"}]}}` + "\n")
+	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	// Warm the cache.
+	if cmds, _, err := ClaudeInstanceCommands(path); err != nil || len(cmds) != 1 {
+		b.Fatalf("warm failed: %+v, err=%v", cmds, err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		cmds, _, err := ClaudeInstanceCommands(path)
+		if err != nil || len(cmds) != 1 {
+			b.Fatalf("bench failed: %+v, err=%v", cmds, err)
+		}
+	}
+}

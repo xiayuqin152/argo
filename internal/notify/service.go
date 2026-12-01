@@ -172,8 +172,11 @@ type Service struct {
 	// stuck: runs whose agent.stuck was decided (sent or baseline), EX1-09.
 	stuck map[string]bool
 
-	taskMu   sync.Mutex
-	taskSeen map[string]string
+	taskMu     sync.Mutex
+	taskSeen   map[string]string
+	taskGen    uint64
+	taskGenSet bool
+	taskSrc    *taskSource
 
 	// raceSeen dedupes the one summary a settled same-task race sends. A race
 	// member's own task.done/task.failed is never sent separately.
@@ -272,10 +275,6 @@ func New(o Options) (*Service, error) {
 	if o.Logf == nil {
 		o.Logf = log.Printf
 	}
-	if o.Tasks == nil {
-		src := &taskSource{}
-		o.Tasks = func() ([]providers.TaskMeta, error) { return src.list(o.Logf) }
-	}
 	explicitConfig := o.ConfigFile != ""
 	if o.ConfigFile == "" {
 		dir, err := paths.ConfigDir()
@@ -310,6 +309,7 @@ func New(o Options) (*Service, error) {
 	s := &Service{
 		opts: o, cfg: cfg, runtime: map[string]*targetRuntime{}, removed: map[string]removedTarget{},
 		agents: map[string]*agentRuntime{}, stuck: map[string]bool{}, taskSeen: map[string]string{},
+		taskSrc:      &taskSource{},
 		externalSeen: map[string]externalSeen{},
 		noticeSeen:   map[string]bool{}, raceSeen: map[string]bool{}, ctx: ctx, cancel: cancel, started: o.Now(),
 	}
@@ -331,7 +331,10 @@ func New(o Options) (*Service, error) {
 		s.startWorkerLocked(t.ID)
 	}
 	s.mu.Unlock()
-	unreload := statefile.OnTextRewritten(s.reloadOutbox)
+	unreload := statefile.OnTextRewritten(func() {
+		s.reloadOutbox()
+		s.taskSrc.invalidate()
+	})
 	unlock := statefile.LockText(outboxKind.Name, s.lockOutboxText)
 	s.untext = func() { unreload(); unlock() }
 	return s, nil
@@ -705,19 +708,53 @@ func (s *Service) onScheduleNotice(n schedule.Notice) {
 	})
 }
 
+const (
+	// taskDirMtimeGuard requires the tasks directory's mtime to be older than
+	// filesystem coarse mtime granularity before trusting the 1-stat fast path.
+	taskDirMtimeGuard = 2 * time.Second
+	// taskFullScanInterval caps how long the fast path can skip a full ReadDir
+	// reconciliation of the tasks directory.
+	taskFullScanInterval = 30 * time.Second
+)
+
+func validTaskID(id string) bool {
+	return id != "" && !strings.ContainsAny(id, `/\`) && id != "." && id != ".."
+}
+
+func taskNeedsPoll(meta providers.TaskMeta) bool {
+	return !meta.Ended() || (meta.Race != nil && !providers.CheckSettled(meta))
+}
+
+func equalTimePtr(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(*b)
+}
+
 // taskSource is the production task source. While the user is away the
 // notifier may be the only reader of the task records; without the same
 // reconciliation `task list`/`wait` perform, a runner that died before writing
 // a terminal state stays "running" here and task.failed never fires.
 //
-// It reads incrementally: a finished record is re-read only when it is new or
-// its meta.json changed, and an unfinished one on every scan so a lost runner
-// is still converged. A broken record is logged once per version of the file
-// instead of once per second.
+// It reads incrementally: when the tasks directory has not changed (guarded by
+// wall-clock mtime age and a periodic full scan), idle polls take a single
+// os.Stat(dir) with zero allocations, and active polls refresh only unfinished,
+// unsettled-race, pending or broken task IDs. A broken record is logged once
+// per version of the file instead of once per second.
 type taskSource struct {
-	mu      sync.Mutex
-	entries map[string]taskSourceEntry
-	broken  map[string]fileStamp
+	mu           sync.Mutex
+	dir          string
+	dirExisted   bool
+	dirStamp     fileStamp
+	lastFullScan time.Time
+	forceFull    bool
+	gen          uint64
+	entries      map[string]taskSourceEntry
+	active       map[string]struct{}
+	pending      map[string]struct{}
+	broken       map[string]fileStamp
+	cachedTasks  []providers.TaskMeta
 }
 
 type taskSourceEntry struct {
@@ -732,103 +769,282 @@ type fileStamp struct {
 	size int64
 }
 
-func (p *taskSource) list(logf func(string, ...any)) ([]providers.TaskMeta, error) {
-	dir, err := providers.TasksDir()
-	if err != nil {
-		return nil, err
+func (p *taskSource) invalidate() {
+	if p == nil {
+		return
 	}
-	entries, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		p.mu.Lock()
-		p.entries = map[string]taskSourceEntry{}
-		p.broken = map[string]fileStamp{}
-		p.mu.Unlock()
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.entries == nil {
-		p.entries = map[string]taskSourceEntry{}
+	p.forceFull = true
+	p.mu.Unlock()
+}
+
+func (p *taskSource) rebuildLocked() {
+	tasks := make([]providers.TaskMeta, 0, len(p.entries))
+	for _, entry := range p.entries {
+		tasks = append(tasks, entry.meta)
 	}
-	if p.broken == nil {
-		p.broken = map[string]fileStamp{}
+	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Created.After(tasks[j].Created) })
+	p.cachedTasks = tasks
+	p.gen++
+}
+
+func (p *taskSource) setActiveLocked(id string, meta providers.TaskMeta) {
+	if taskNeedsPoll(meta) {
+		if p.active == nil {
+			p.active = make(map[string]struct{})
+		}
+		p.active[id] = struct{}{}
+	} else {
+		delete(p.active, id)
 	}
-	next := make(map[string]taskSourceEntry, len(entries))
-	present := make(map[string]bool, len(entries))
-	tasks := make([]providers.TaskMeta, 0, len(entries))
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		id := e.Name()
-		path, err := providers.TaskFile(id, "meta.json")
-		if err != nil {
-			continue // not a valid task id: not a task record
-		}
-		present[id] = true
-		info, statErr := os.Stat(path)
-		if errors.Is(statErr, os.ErrNotExist) {
-			present[id] = false
-			continue // directory prepared before atomic metadata publication
-		}
-		if statErr != nil {
-			p.logBroken(logf, id, path, fileStamp{}, statErr)
-			if cached, ok := p.entries[id]; ok {
-				next[id] = cached
-				tasks = append(tasks, cached.meta)
-			}
-			continue
-		}
-		stamp := fileStamp{mod: info.ModTime(), size: info.Size()}
-		cached, cachedOK := p.entries[id]
-		if cachedOK && cached.stamp == stamp && cached.meta.Ended() {
+}
+
+func (p *taskSource) refreshOne(logf func(string, ...any), dir, id string) bool {
+	path := filepath.Join(dir, id, "meta.json")
+	info, statErr := os.Stat(path)
+	if errors.Is(statErr, os.ErrNotExist) {
+		if _, dirErr := os.Stat(filepath.Join(dir, id)); errors.Is(dirErr, os.ErrNotExist) {
+			delete(p.active, id)
+			delete(p.pending, id)
 			delete(p.broken, id)
-			next[id] = cached
-			tasks = append(tasks, cached.meta)
-			continue
+			if _, had := p.entries[id]; had {
+				delete(p.entries, id)
+				return true
+			}
+			return false
 		}
-		var t providers.TaskMeta
-		if !cachedOK || !cached.meta.Ended() {
-			// Unfinished: read and converge a runner that vanished.
-			t, err = providers.RefreshTask(id)
-		} else {
-			t, err = providers.ReadTask(id)
+		if p.pending == nil {
+			p.pending = make(map[string]struct{})
 		}
+		p.pending[id] = struct{}{}
+		delete(p.broken, id)
+		if _, had := p.entries[id]; had {
+			delete(p.entries, id)
+			delete(p.active, id)
+			return true
+		}
+		return false
+	}
+	if statErr != nil {
+		delete(p.pending, id)
+		p.logBroken(logf, id, path, fileStamp{}, statErr)
+		return false
+	}
+	delete(p.pending, id)
+	stamp := fileStamp{mod: info.ModTime(), size: info.Size()}
+	cached, cachedOK := p.entries[id]
+	if cachedOK && cached.stamp == stamp && cached.meta.Ended() {
+		if _, isActive := p.active[id]; !isActive {
+			delete(p.broken, id)
+			return false
+		}
+		// Ended race task waiting for its check runner to settle: a runner that
+		// died without updating meta.json flips CheckSettled(cached.meta) true.
+		if !providers.CheckSettled(cached.meta) {
+			delete(p.broken, id)
+			return false
+		}
+		t, err := providers.ReadTask(id)
 		if err != nil {
 			p.logBroken(logf, id, path, stamp, err)
-			if cachedOK {
-				// Keep the last readable state so a record that becomes
-				// readable again does not look like a new completion.
-				next[id] = cached
-				tasks = append(tasks, cached.meta)
-			}
-			continue
+			return false
 		}
 		delete(p.broken, id)
 		if after, err := os.Stat(path); err == nil {
 			stamp = fileStamp{mod: after.ModTime(), size: after.Size()}
 		}
-		next[id] = taskSourceEntry{meta: t, stamp: stamp}
-		tasks = append(tasks, t)
+		p.entries[id] = taskSourceEntry{meta: t, stamp: stamp}
+		p.setActiveLocked(id, t)
+		return true
+	}
+	var (
+		t   providers.TaskMeta
+		err error
+	)
+	if !cachedOK || !cached.meta.Ended() {
+		// Unfinished: read and converge a runner that vanished.
+		t, err = providers.RefreshTask(id)
+	} else {
+		t, err = providers.ReadTask(id)
+	}
+	if err != nil {
+		p.logBroken(logf, id, path, stamp, err)
+		return false
+	}
+	delete(p.broken, id)
+	if after, err := os.Stat(path); err == nil {
+		stamp = fileStamp{mod: after.ModTime(), size: after.Size()}
+	}
+	if p.entries == nil {
+		p.entries = make(map[string]taskSourceEntry)
+	}
+	p.entries[id] = taskSourceEntry{meta: t, stamp: stamp}
+	p.setActiveLocked(id, t)
+	if !cachedOK || cached.stamp != stamp || cached.meta.Status != t.Status ||
+		cached.meta.Outcome != t.Outcome || !equalTimePtr(cached.meta.Finished, t.Finished) {
+		return true
+	}
+	return false
+}
+
+func (p *taskSource) listGen(logf func(string, ...any)) ([]providers.TaskMeta, uint64, error) {
+	dir, err := providers.TasksDir()
+	if err != nil {
+		return nil, 0, err
+	}
+	now := time.Now()
+	dirInfo, statErr := os.Stat(dir)
+	if errors.Is(statErr, os.ErrNotExist) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if len(p.entries) > 0 || p.dirExisted || p.dir != dir || p.forceFull {
+			p.entries = nil
+			p.active = nil
+			p.pending = nil
+			p.broken = nil
+			p.cachedTasks = nil
+			p.dir = dir
+			p.dirExisted = false
+			p.dirStamp = fileStamp{}
+			p.lastFullScan = now
+			p.forceFull = false
+			p.gen++
+		}
+		return p.cachedTasks, p.gen, nil
+	}
+	if statErr != nil {
+		return nil, 0, statErr
+	}
+	dirStamp := fileStamp{mod: dirInfo.ModTime(), size: dirInfo.Size()}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.dirExisted && dir == p.dir && !p.forceFull && dirStamp == p.dirStamp &&
+		now.Sub(dirStamp.mod) >= taskDirMtimeGuard && now.Sub(p.lastFullScan) < taskFullScanInterval {
+		if len(p.active) == 0 && len(p.broken) == 0 && len(p.pending) == 0 {
+			return p.cachedTasks, p.gen, nil
+		}
+		ids := make([]string, 0, len(p.active)+len(p.broken)+len(p.pending))
+		for id := range p.active {
+			ids = append(ids, id)
+		}
+		for id := range p.broken {
+			if _, ok := p.active[id]; !ok {
+				ids = append(ids, id)
+			}
+		}
+		for id := range p.pending {
+			if _, ok := p.active[id]; !ok {
+				if _, ok := p.broken[id]; !ok {
+					ids = append(ids, id)
+				}
+			}
+		}
+		changed := false
+		for _, id := range ids {
+			if p.refreshOne(logf, dir, id) {
+				changed = true
+			}
+		}
+		if changed {
+			p.rebuildLocked()
+		}
+		return p.cachedTasks, p.gen, nil
+	}
+
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		if len(p.entries) > 0 || p.dirExisted || p.dir != dir || p.forceFull {
+			p.entries = nil
+			p.active = nil
+			p.pending = nil
+			p.broken = nil
+			p.cachedTasks = nil
+			p.dir = dir
+			p.dirExisted = false
+			p.dirStamp = fileStamp{}
+			p.lastFullScan = now
+			p.forceFull = false
+			p.gen++
+		}
+		return p.cachedTasks, p.gen, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+
+	changed := false
+	if p.dir != dir {
+		p.entries = nil
+		p.active = nil
+		p.pending = nil
+		p.broken = nil
+		p.cachedTasks = nil
+		changed = true
+	}
+	if p.entries == nil {
+		p.entries = make(map[string]taskSourceEntry, len(entries))
+	}
+	if p.broken == nil {
+		p.broken = make(map[string]fileStamp)
+	}
+	present := make(map[string]struct{}, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		id := e.Name()
+		if !validTaskID(id) {
+			continue
+		}
+		present[id] = struct{}{}
+		if p.refreshOne(logf, dir, id) {
+			changed = true
+		}
+	}
+	for id := range p.entries {
+		if _, ok := present[id]; !ok {
+			delete(p.entries, id)
+			delete(p.active, id)
+			delete(p.pending, id)
+			delete(p.broken, id)
+			changed = true
+		}
+	}
+	for id := range p.active {
+		if _, ok := present[id]; !ok {
+			delete(p.active, id)
+		}
+	}
+	for id := range p.pending {
+		if _, ok := present[id]; !ok {
+			delete(p.pending, id)
+		}
 	}
 	for id := range p.broken {
-		if !present[id] {
+		if _, ok := present[id]; !ok {
 			delete(p.broken, id)
 		}
 	}
-	p.entries = next
-	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Created.After(tasks[j].Created) })
-	return tasks, nil
+	p.dir = dir
+	p.dirExisted = true
+	p.dirStamp = dirStamp
+	p.lastFullScan = now
+	p.forceFull = false
+	if changed {
+		p.rebuildLocked()
+	}
+	return p.cachedTasks, p.gen, nil
 }
 
 // logBroken writes one record's error only when that file version has not
 // been reported yet. A file that stays broken does not fill the log every
 // second; fixing or changing it makes the next problem visible again.
 func (p *taskSource) logBroken(logf func(string, ...any), id, path string, stamp fileStamp, err error) {
+	if p.broken == nil {
+		p.broken = make(map[string]fileStamp)
+	}
 	if last, ok := p.broken[id]; ok && last == stamp {
 		return
 	}
@@ -853,7 +1069,18 @@ func (s *Service) taskLoop() {
 
 // PollTasksOnce is one scan of the background task records.
 func (s *Service) PollTasksOnce() {
-	tasks, err := s.opts.Tasks()
+	var (
+		tasks   []providers.TaskMeta
+		err     error
+		gen     uint64
+		fromSrc bool
+	)
+	if s.opts.Tasks != nil {
+		tasks, err = s.opts.Tasks()
+	} else {
+		fromSrc = true
+		tasks, gen, err = s.taskSrc.listGen(s.opts.Logf)
+	}
 	if err != nil {
 		s.opts.Logf("notify: 读取后台任务失败：%v", err)
 		return
@@ -862,6 +1089,10 @@ func (s *Service) PollTasksOnce() {
 	// exist, so its size is bounded by the number of records instead of
 	// falling back to "forget everything" and re-announcing old completions.
 	s.taskMu.Lock()
+	if fromSrc && s.taskGenSet && gen == s.taskGen {
+		s.taskMu.Unlock()
+		return
+	}
 	prevSeen := s.taskSeen
 	s.taskMu.Unlock()
 	nextSeen := make(map[string]string, len(tasks))
@@ -906,6 +1137,10 @@ func (s *Service) PollTasksOnce() {
 	}
 	s.taskMu.Lock()
 	s.taskSeen = nextSeen
+	if fromSrc {
+		s.taskGen = gen
+		s.taskGenSet = true
+	}
 	s.taskMu.Unlock()
 	s.pollRaces(races)
 }
@@ -919,26 +1154,44 @@ func (s *Service) pollRaces(tasks []providers.TaskMeta) {
 	s.raceMu.Lock()
 	prev := s.raceSeen
 	s.raceMu.Unlock()
-	tallies := providers.TallyRaces(tasks)
-	next := make(map[string]bool, len(tallies))
-	for _, r := range tallies {
-		if prev[r.ID] {
+	if len(tasks) == 0 {
+		if len(prev) > 0 {
+			s.raceMu.Lock()
+			s.raceSeen = map[string]bool{}
+			s.raceMu.Unlock()
+		}
+		return
+	}
+	next := make(map[string]bool, len(prev))
+	var pending []providers.TaskMeta
+	for _, t := range tasks {
+		if t.Race == nil {
+			continue
+		}
+		if prev[t.Race.ID] {
+			next[t.Race.ID] = true
+			continue
+		}
+		pending = append(pending, t)
+	}
+	if len(pending) > 0 {
+		tallies := providers.TallyRaces(pending)
+		for _, r := range tallies {
+			if !r.Settled {
+				continue
+			}
+			// A race that finished before this process started is history, like a
+			// task first seen terminal.
 			next[r.ID] = true
+			if r.Finished == nil || !r.Finished.After(s.started) {
+				continue
+			}
+			summary, ok := s.raceMessage(r)
+			if !ok {
+				continue
+			}
+			s.dispatch(summary)
 		}
-		if !r.Settled || prev[r.ID] {
-			continue
-		}
-		// A race that finished before this process started is history, like a
-		// task first seen terminal.
-		next[r.ID] = true
-		if r.Finished == nil || !r.Finished.After(s.started) {
-			continue
-		}
-		summary, ok := s.raceMessage(r)
-		if !ok {
-			continue
-		}
-		s.dispatch(summary)
 	}
 	s.raceMu.Lock()
 	s.raceSeen = next
@@ -1032,30 +1285,42 @@ func taskMessage(event, name, suffix, body string, info AgentInfo, taskID string
 }
 
 // dispatch fans one message out to every target that selected the event and
-// is allowed to send right now. Each accepted message is persisted for that
-// target before the target's worker may send it.
+// is allowed to send right now. Matched targets are appended and persisted in
+// one outbox batch before their workers are woken.
 func (s *Service) dispatch(m Message) error {
-	s.mu.RLock()
-	targets := make([]Target, len(s.cfg.Targets))
-	copy(targets, s.cfg.Targets)
-	s.mu.RUnlock()
 	if !SharedAllows(m.Level, m.Event) {
 		return nil
 	}
 	now := s.now()
-	var failures []error
-	for _, t := range targets {
+	away := s.Away(now)
+	s.mu.RLock()
+	var matched []Target
+	for _, t := range s.cfg.Targets {
 		if !t.Enabled || !t.HasEvent(m.Event) {
 			continue
 		}
-		if (t.OnlyWhenAway || m.AwayOnly) && !s.Away(now) {
+		if (t.OnlyWhenAway || m.AwayOnly) && !away {
 			continue
 		}
-		if err := s.enqueue(t, m); err != nil {
-			failures = append(failures, err)
+		if isPush(t) && (m.WS == "" || m.Run == "" || strings.HasPrefix(m.Run, "external:")) {
+			continue
 		}
+		matched = append(matched, t)
 	}
-	return errors.Join(failures...)
+	if len(matched) == 0 {
+		s.mu.RUnlock()
+		return nil
+	}
+	err := s.enqueueTargets(matched, m, now)
+	s.mu.RUnlock()
+	if err != nil {
+		s.wakeAllTargets()
+		return err
+	}
+	for _, t := range matched {
+		s.wakeTarget(t.ID)
+	}
+	return nil
 }
 
 func (s *Service) runtimeFor(id string) *targetRuntime {
@@ -1452,6 +1717,9 @@ func (s *Service) Test(id string) (TestResult, error) {
 	changed := rt.record(target, now, status, code, 1, err)
 	persistErr := s.persistTarget(target, rt, 1)
 	rt.mu.Unlock()
+	if persistErr != nil {
+		s.wakeAllTargets()
+	}
 	s.healthChanged(changed)
 	err = errors.Join(err, persistErr)
 	if err != nil {
@@ -1548,6 +1816,12 @@ func (s *Service) deliverSync(t Target, m Message) (status, code int, err error)
 		return 0, 0, fmt.Errorf("目标已删除或停用，未发送")
 	}
 	rt := s.runtime[t.ID]
+	var persistErr error
+	defer func() {
+		if persistErr != nil {
+			s.wakeAllTargets()
+		}
+	}()
 	rt.mu.Lock()
 	s.mu.RUnlock()
 	defer rt.mu.Unlock()
@@ -1565,7 +1839,7 @@ func (s *Service) deliverSync(t Target, m Message) (status, code int, err error)
 	var attempts int
 	status, code, attempts, err = s.sendWithRetry(t, m)
 	changed := rt.record(t, now, status, code, attempts, err)
-	persistErr := s.persistTarget(t, rt, attempts)
+	persistErr = s.persistTarget(t, rt, attempts)
 	s.healthChanged(changed)
 	if err == nil {
 		rt.sent = append(rt.sent, now)

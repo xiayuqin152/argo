@@ -287,42 +287,87 @@ func validOutboxRecord(r OutboxRecord) bool {
 	return !r.Created.IsZero() && !r.Expires.IsZero()
 }
 
+func outboxRecordBefore(a, b *OutboxRecord) bool {
+	if !a.Created.Equal(b.Created) {
+		return a.Created.Before(b.Created)
+	}
+	if x, y := recordSeq(a.ID), recordSeq(b.ID); x != y {
+		return x < y
+	}
+	return a.ID < b.ID
+}
+
 // trimOutbox enforces the per-target and total caps, dropping the oldest
 // records first. A pending record dropped by the cap is reported by its
 // absence from the history and by the target's queue count; it is not sent.
 func trimOutbox(st *outboxFile, perTarget, total int) {
-	sort.SliceStable(st.Records, func(i, j int) bool {
-		a, b := st.Records[i], st.Records[j]
-		if !a.Created.Equal(b.Created) {
-			return a.Created.Before(b.Created)
+	n := len(st.Records)
+	if n == 0 {
+		if st.Records == nil {
+			st.Records = []*OutboxRecord{}
 		}
-		if x, y := recordSeq(a.ID), recordSeq(b.ID); x != y {
-			return x < y
+		return
+	}
+	sorted := true
+	for i := 1; i < n; i++ {
+		if outboxRecordBefore(st.Records[i], st.Records[i-1]) {
+			sorted = false
+			break
 		}
-		return a.ID < b.ID
-	})
-	count := map[string]int{}
-	drop := map[*OutboxRecord]bool{}
-	if perTarget > 0 {
-		for i := len(st.Records) - 1; i >= 0; i-- {
+	}
+	if !sorted {
+		sort.SliceStable(st.Records, func(i, j int) bool {
+			return outboxRecordBefore(st.Records[i], st.Records[j])
+		})
+	}
+	needPerTarget := perTarget > 0 && n > perTarget
+	needTotal := total > 0 && n > total
+	if !needPerTarget && !needTotal {
+		return
+	}
+	var drop []bool
+	dropped := 0
+	if needPerTarget {
+		count := make(map[string]int)
+		for i := n - 1; i >= 0; i-- {
 			r := st.Records[i]
 			count[r.Target]++
 			if count[r.Target] > perTarget {
-				drop[r] = true
+				if drop == nil {
+					drop = make([]bool, n)
+				}
+				drop[i] = true
+				dropped++
 			}
 		}
 	}
-	kept := st.Records[:0]
-	for _, r := range st.Records {
-		if drop[r] {
+	if dropped == 0 {
+		if needTotal {
+			trimmed := make([]*OutboxRecord, total)
+			copy(trimmed, st.Records[n-total:])
+			st.Records = trimmed
+		}
+		return
+	}
+	keptLen := n - dropped
+	skip := 0
+	outLen := keptLen
+	if total > 0 && keptLen > total {
+		skip = keptLen - total
+		outLen = total
+	}
+	kept := make([]*OutboxRecord, 0, outLen)
+	for i, r := range st.Records {
+		if drop[i] {
+			continue
+		}
+		if skip > 0 {
+			skip--
 			continue
 		}
 		kept = append(kept, r)
 	}
-	if total > 0 && len(kept) > total {
-		kept = kept[len(kept)-total:]
-	}
-	st.Records = append([]*OutboxRecord{}, kept...)
+	st.Records = kept
 }
 
 // recordSeq is the persisted sequence number at the end of a record id
@@ -342,7 +387,7 @@ func recordSeq(id string) int64 {
 // new delivery attempts until a worker poll flushes them successfully.
 func (s *Service) persistOutboxLocked() error {
 	s.outbox.Version = outboxVersion
-	b, err := json.MarshalIndent(s.outbox, "", "  ")
+	b, err := json.Marshal(s.outbox)
 	if err == nil {
 		err = outboxKind.WriteRaw(s.opts.OutboxFile, b)
 	}
@@ -372,8 +417,9 @@ func (s *Service) flushOutbox() error {
 // rewrote the file behind the service's back.
 func (s *Service) reloadOutbox() {
 	s.outboxMu.Lock()
-	defer s.outboxMu.Unlock()
 	s.reloadOutboxLocked()
+	s.outboxMu.Unlock()
+	s.wakeAllTargets()
 }
 
 func (s *Service) reloadOutboxLocked() {
@@ -396,11 +442,15 @@ func (s *Service) lockOutboxText(path string, fn func() error) error {
 		return fn()
 	}
 	s.outboxMu.Lock()
-	defer s.outboxMu.Unlock()
-	if err := fn(); err != nil {
+	err := fn()
+	if err == nil {
+		s.reloadOutboxLocked()
+	}
+	s.outboxMu.Unlock()
+	if err != nil {
 		return err
 	}
-	s.reloadOutboxLocked()
+	s.wakeAllTargets()
 	return nil
 }
 
@@ -422,12 +472,56 @@ func expireRecord(r *OutboxRecord) {
 	r.NextAttempt = time.Time{}
 }
 
+// enqueueTargets appends decided records for all matched targets in one batch,
+// trimming and persisting the outbox once. Push payload fields are constructed
+// locally so webhook targets in the same batch keep m's original text.
+func (s *Service) enqueueTargets(targets []Target, m Message, now time.Time) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	if m.At.IsZero() {
+		m.At = now
+	}
+	if m.ID == "" {
+		m.ID = eventIdentity(m.Event, strconv.FormatInt(m.At.UnixNano(), 10))
+	}
+	created := now.UTC()
+	expires := created.Add(s.opts.OutboxTTL)
+	s.outboxMu.Lock()
+	for _, t := range targets {
+		title, short, body, rawURL := m.Title, m.Short, m.Body, m.URL
+		if isPush(t) {
+			title, short, body, rawURL = "Argo", pushBody(m.Event), "", ""
+		}
+		s.outbox.Seq++
+		seq := strconv.FormatInt(s.outbox.Seq, 10)
+		rec := &OutboxRecord{
+			ID:         t.ID + "-" + seq,
+			EventID:    s.outbox.HostID + "/" + seq + "-" + m.ID,
+			Target:     t.ID,
+			TargetName: t.Name,
+			Payload: OutboxPayload{
+				Event: m.Event, Title: title, Short: short, Body: body,
+				WS: m.WS, Run: m.Run, TaskID: m.TaskID, Terminal: m.Terminal, URL: rawURL,
+			},
+			Created:     created,
+			Expires:     expires,
+			NextAttempt: created,
+			Status:      outboxPending,
+		}
+		s.outbox.Records = append(s.outbox.Records, rec)
+	}
+	trimOutbox(&s.outbox, s.opts.OutboxPerTarget, s.opts.OutboxTotal)
+	err := s.persistOutboxLocked()
+	s.outboxMu.Unlock()
+	return err
+}
+
 // enqueue persists one event for one target before any delivery attempt.
-// It is called synchronously from dispatch, so the record reaches disk
-// before the worker can send it. The eventID contains the persisted record
-// sequence: it is stable for every retry of this record (also across a
-// restart) and unique for every decided event, so a receiver can
-// deduplicate repeats without two real events ever colliding.
+// The eventID contains the persisted record sequence: it is stable for every
+// retry of this record (also across a restart) and unique for every decided
+// event, so a receiver can deduplicate repeats without two real events ever
+// colliding.
 func (s *Service) enqueue(t Target, m Message) error {
 	if !t.Enabled || !t.HasEvent(m.Event) {
 		return nil
@@ -451,35 +545,18 @@ func (s *Service) enqueue(t Target, m Message) error {
 			s.mu.RUnlock()
 			return nil
 		}
-		m.Title, m.Short, m.Body, m.URL = "Argo", pushBody(m.Event), "", ""
-	}
-	if m.At.IsZero() {
-		m.At = s.now()
-	}
-	if m.ID == "" {
-		m.ID = eventIdentity(m.Event, strconv.FormatInt(m.At.UnixNano(), 10))
-	}
-	now := s.now().UTC()
-	rec := &OutboxRecord{
-		Target: t.ID, TargetName: t.Name,
-		Payload: OutboxPayload{
-			Event: m.Event, Title: m.Title, Short: m.Short, Body: m.Body,
-			WS: m.WS, Run: m.Run, TaskID: m.TaskID, Terminal: m.Terminal, URL: m.URL,
-		},
-		Created: now, Expires: now.Add(s.opts.OutboxTTL), NextAttempt: now, Status: outboxPending,
-	}
-	s.outboxMu.Lock()
-	s.outbox.Seq++
-	rec.ID = t.ID + "-" + strconv.FormatInt(s.outbox.Seq, 10)
-	rec.EventID = s.outbox.HostID + "/" + strconv.FormatInt(s.outbox.Seq, 10) + "-" + m.ID
-	s.outbox.Records = append(s.outbox.Records, rec)
-	trimOutbox(&s.outbox, s.opts.OutboxPerTarget, s.opts.OutboxTotal)
-	err := s.persistOutboxLocked()
-	s.outboxMu.Unlock()
-	if isPush(t) {
+		err := s.enqueueTargets([]Target{t}, m, s.now())
 		s.mu.RUnlock()
+		if err != nil {
+			s.wakeAllTargets()
+			return err
+		}
+		s.wakeTarget(t.ID)
+		return nil
 	}
+	err := s.enqueueTargets([]Target{t}, m, s.now())
 	if err != nil {
+		s.wakeAllTargets()
 		return err
 	}
 	s.wakeTarget(t.ID)
@@ -498,6 +575,25 @@ func (s *Service) wakeTarget(id string) {
 	select {
 	case wake <- struct{}{}:
 	default:
+	}
+}
+
+func (s *Service) wakeAllTargets() {
+	s.mu.RLock()
+	s.wakeAllTargetsLocked()
+	s.mu.RUnlock()
+}
+
+// wakeAllTargetsLocked signals every active target worker without taking any
+// further lock. The caller holds s.mu (read or write).
+func (s *Service) wakeAllTargetsLocked() {
+	for _, rt := range s.runtime {
+		if rt != nil && rt.wake != nil {
+			select {
+			case rt.wake <- struct{}{}:
+			default:
+			}
+		}
 	}
 }
 
@@ -541,27 +637,20 @@ func (s *Service) runTarget(id string, stop <-chan struct{}, wake <-chan struct{
 			return
 		default:
 		}
-		rec, wait, active := s.nextDelivery(id)
-		if !active {
-			// A disabled target still needs its expired records marked, so
-			// re-check on the normal poll instead of only on a config change.
-			timer.Reset(s.opts.OutboxPoll)
-			select {
-			case <-s.ctx.Done():
-				return
-			case <-stop:
-				return
-			case <-wake:
-			case <-timer.C:
-			}
-			continue
-		}
+		rec, wait, _ := s.nextDelivery(id)
 		if rec == "" {
 			if wait <= 0 {
-				wait = s.opts.OutboxPoll
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-stop:
+					return
+				case <-wake:
+				}
+				continue
 			}
 			// Re-evaluate at least once per OutboxPoll: a fake clock in a
-			// test can move past nextAttempt without a new record arriving.
+			// test can move past nextAttempt or expiry without a new record arriving.
 			if wait > s.opts.OutboxPoll {
 				wait = s.opts.OutboxPoll
 			}
@@ -598,10 +687,9 @@ func (s *Service) runTarget(id string, stop <-chan struct{}, wake <-chan struct{
 }
 
 // nextDelivery reports the record that should be attempted now for target
-// id. An empty id with a positive wait means the target has pending records
-// but none is due yet. active is false when the target is gone or disabled;
-// a disabled target is still scanned on the worker's poll so expired
-// records are marked, and it never sends.
+// id. An empty id with wait == 0 parks the worker with no timer until woken.
+// An empty id with positive wait sleeps up to OutboxPoll (for a delayed retry,
+// an unexpired pending record on a disabled target, or a failed dirty flush).
 func (s *Service) nextDelivery(id string) (rec string, wait time.Duration, active bool) {
 	s.mu.RLock()
 	var t Target
@@ -625,21 +713,30 @@ func (s *Service) nextDelivery(id string) (rec string, wait time.Duration, activ
 		}
 	}
 	var head *OutboxRecord
+	expired := false
 	for _, r := range s.outbox.Records {
 		if r.Target != id || r.Status != outboxPending {
 			continue
 		}
 		if !r.Expires.After(now) {
 			expireRecord(r)
-			s.outboxDirty = true
+			expired = true
 			continue
 		}
 		if head == nil || r.Created.Before(head.Created) {
 			head = r
 		}
 	}
-	if !t.Enabled || head == nil {
+	if expired {
+		if err := s.persistOutboxLocked(); err != nil {
+			return "", s.opts.OutboxPoll, t.Enabled
+		}
+	}
+	if head == nil {
 		return "", 0, t.Enabled
+	}
+	if !t.Enabled {
+		return "", s.opts.OutboxPoll, false
 	}
 	if wait := head.NextAttempt.Sub(now); wait > 0 {
 		// The head of this target's queue is not due yet: sleep instead of
@@ -913,6 +1010,7 @@ func (s *Service) Retry(id string) (OutboxRecord, error) {
 	if err := s.persistOutboxLocked(); err != nil {
 		*rec = before
 		s.outboxMu.Unlock()
+		s.wakeAllTargets()
 		return OutboxRecord{}, err
 	}
 	s.outboxMu.Unlock()

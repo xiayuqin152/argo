@@ -1,11 +1,15 @@
 package server
 
 import (
+	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -649,5 +653,279 @@ func TestAutoContinueRecordsBeforeTyping(t *testing.T) {
 	}
 	if len(typed) != 1 {
 		t.Fatalf("typed without a record: %q", typed)
+	}
+}
+
+func TestAgentContinueFastPathSkipsIPCAndPreservesErrorRetry(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	c := e.s.continues
+	testRun(t, "run-fast")
+	plan := &model.Plan{Items: []model.PlanItem{{Text: "a", Status: model.PlanPending}}, Done: 0, Total: 1}
+	t0 := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+
+	oldTerm, oldTeam, oldInput := continueTerminal, continueTeamView, continueInput
+	oldScreen := resumeScreen
+	t.Cleanup(func() {
+		continueTerminal, continueTeamView, continueInput = oldTerm, oldTeam, oldInput
+		resumeScreen = oldScreen
+	})
+	stubScreen(t, idleScreen, nil)
+
+	var termCalls, teamCalls, writes int
+	continueTerminal = func(*Server, string) (ptyd.Info, error) {
+		termCalls++
+		return ptyd.Info{ID: "term-fast", WS: "ws1", Alive: true}, nil
+	}
+	continueTeamView = func(*Server, string, string) (teamView, error) {
+		teamCalls++
+		return doneView(t0, plan), nil
+	}
+	continueInput = func(*Server, string, string) error {
+		writes++
+		return nil
+	}
+
+	// 1. Both switches off: handleDone makes zero IPC and cancels pending retry.
+	c.scheduleRetry("run-fast", time.Hour)
+	c.handleDone("ws1", "run-fast")
+	if termCalls != 0 || teamCalls != 0 {
+		t.Fatalf("disabled handleDone made IPC: term=%d team=%d", termCalls, teamCalls)
+	}
+	c.mu.Lock()
+	_, hasRetry := c.retries["run-fast"]
+	c.mu.Unlock()
+	if hasRetry {
+		t.Fatal("disabled handleDone with Errors=false did not cancel retry")
+	}
+
+	// 2. Plan=false, Errors=true: lagging handleDone makes zero IPC and MUST NOT
+	// cancel an armed error retry.
+	if _, err := c.updateSettings(boolPtr(false), nil, boolPtr(true)); err != nil {
+		t.Fatal(err)
+	}
+	c.scheduleRetry("run-fast", time.Hour)
+	c.handleDone("ws1", "run-fast")
+	if termCalls != 0 || teamCalls != 0 {
+		t.Fatalf("handleDone with Plan=false,Errors=true made IPC: term=%d team=%d", termCalls, teamCalls)
+	}
+	c.mu.Lock()
+	_, hasRetry = c.retries["run-fast"]
+	c.mu.Unlock()
+	if !hasRetry {
+		t.Fatal("lagging handleDone canceled error retry while Errors=true")
+	}
+	c.cancelRetry("run-fast")
+
+	// 3. evaluateRun with both switches off skips IPC completely.
+	if _, err := c.updateSettings(boolPtr(false), nil, boolPtr(false)); err != nil {
+		t.Fatal(err)
+	}
+	c.evaluateRun("run-fast")
+	if termCalls != 0 || teamCalls != 0 {
+		t.Fatalf("evaluateRun with both switches off made IPC: term=%d team=%d", termCalls, teamCalls)
+	}
+
+	// 4. evaluateRun with Plan=true fetches terminal + teamView ONCE (not twice via handleDone).
+	if _, err := c.updateSettings(boolPtr(true), nil, boolPtr(false)); err != nil {
+		t.Fatal(err)
+	}
+	c.evaluateRun("run-fast")
+	if termCalls != 2 || teamCalls != 1 || writes != 1 {
+		// termCalls: 1 in evaluateRun + 1 inside sendContinue; teamCalls: 1 total (not 2!).
+		t.Fatalf("evaluateRun IPC counts: term=%d team=%d writes=%d (want term=2, team=1, writes=1)", termCalls, teamCalls, writes)
+	}
+
+	// 5. Corrupt per-run state with Errors=true still proceeds to continueTeamView in evaluateRun.
+	testRun(t, "run-corrupt")
+	dir, err := store.Dir("run-corrupt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, continueStateFile), []byte(`{"plan":`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.updateSettings(boolPtr(false), nil, boolPtr(true)); err != nil {
+		t.Fatal(err)
+	}
+	termCalls, teamCalls = 0, 0
+	continueTeamView = func(*Server, string, string) (teamView, error) {
+		teamCalls++
+		v := teamView{}
+		v.State = state.Error
+		return v, nil
+	}
+	c.evaluateRun("run-corrupt")
+	if termCalls != 1 || teamCalls != 1 {
+		t.Fatalf("evaluateRun with Errors=true and corrupt state skipped teamView: term=%d team=%d", termCalls, teamCalls)
+	}
+}
+
+func TestAgentPollCoalescesPTYPingAndKeepsInterruptedAlive(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	now := time.Now().UTC()
+	socket := filepath.Join(filepath.Dir(e.home), "coalesce-ping.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	pid := 200
+	var terms []ptyd.Info
+	var pingCount atomic.Int64
+	lists := make(chan chan struct{})
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(10 * time.Second))
+				if _, _, err := ptyd.ReadFrame(conn); err != nil {
+					return
+				}
+				mu.Lock()
+				gen := pid
+				mu.Unlock()
+				if ptyd.WriteJSON(conn, ptyd.Response{OK: true, Version: ptyd.Version, PID: gen}) != nil {
+					return
+				}
+				_, b, err := ptyd.ReadFrame(conn)
+				if err != nil {
+					// Ping closes right after handshake.
+					pingCount.Add(1)
+					return
+				}
+				var req ptyd.Request
+				if err := json.Unmarshal(b, &req); err != nil {
+					return
+				}
+				mu.Lock()
+				snap := append([]ptyd.Info(nil), terms...)
+				mu.Unlock()
+				if req.Op == "get" {
+					resp := ptyd.Response{Error: "terminal not found"}
+					for _, info := range snap {
+						if info.ID == req.ID {
+							resp = ptyd.Response{OK: true, Terminal: &info}
+							break
+						}
+					}
+					_ = ptyd.WriteJSON(conn, resp)
+					return
+				}
+				ready := make(chan struct{})
+				select {
+				case lists <- ready:
+				case <-stop:
+					return
+				}
+				select {
+				case <-ready:
+					_ = ptyd.WriteJSON(conn, ptyd.Response{OK: true, Terminals: snap})
+				case <-stop:
+				}
+			}()
+		}
+	}()
+	closePTY := func() {
+		select {
+		case <-stop:
+		default:
+			close(stop)
+		}
+		ln.Close()
+		wg.Wait()
+	}
+
+	s := &Server{PTY: &ptyd.Client{Socket: socket}, WS: e.s.WS, ctx: e.s.ctx, timing: Timing{PollEvery: time.Hour}}
+	s.loadEvery.Store(int64(time.Hour))
+	s.agents, s.queue, s.continues, s.ends = newAgentHub(s), newQueueHub(s), newContinueEngine(s), newEndRecorder(s)
+	s.trust = newTrustNotices()
+	t.Cleanup(func() { s.agents.close(); closePTY(); s.bg.Wait() })
+
+	// Create 3 exited runs + 1 interrupted-but-live run (4 runs needing confirmation).
+	mkRun := func(id string, alive, interrupted bool) ptyd.Info {
+		m := model.Manifest{Version: 1, ID: id, LaunchID: "L-" + id, WorkspaceID: "ws1", Profile: model.Profile{Name: "Fake", Engine: "claude"}, Demo: true}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		meta, _ := json.Marshal(agentMeta{Run: id, Engine: "claude"})
+		info := ptyd.Info{ID: "term-" + id, WS: "ws1", Alive: alive, Agent: meta}
+		lead := model.Agent{ID: "lead-" + id, Status: model.Done, Interrupted: interrupted, Seen: now}
+		snap := model.Snapshot{Revision: "rev-" + id, Agents: []model.Agent{lead}, ProcessExited: !alive}
+		ready := make(chan struct{})
+		close(ready)
+		s.agents.mu.Lock()
+		s.agents.runs[id] = &agentRun{
+			manifest: m, loader: s.agents.teams.Loader(), snap: snap, loadedAt: time.Now(), ready: ready,
+			marks: agentMarks{ExitMarked: !alive},
+		}
+		s.agents.mu.Unlock()
+		return info
+	}
+	mu.Lock()
+	terms = []ptyd.Info{
+		mkRun("exited-1", false, false),
+		mkRun("exited-2", false, false),
+		mkRun("exited-3", false, false),
+		mkRun("interrupted-live", true, true),
+	}
+	mu.Unlock()
+
+	sub, cancel := s.agents.subscribe()
+	defer cancel()
+
+	// Release one poll tick.
+	select {
+	case ready := <-lists:
+		close(ready)
+	case <-time.After(5 * time.Second):
+		t.Fatal("poll never listed")
+	}
+
+	// Wait until all 4 runs publish their initial event.
+	published := map[string]bool{}
+	deadline := time.After(5 * time.Second)
+	for len(published) < 4 {
+		select {
+		case ev := <-sub.C:
+			if ev.Run != "" {
+				published[ev.Run] = true
+			}
+		case <-deadline:
+			t.Fatalf("only published %v, want 4 runs", published)
+		}
+	}
+
+	// Wait briefly for observePTYD right after the commit loop completes.
+	for d := time.Now().Add(5 * time.Second); ; {
+		s.ends.mu.Lock()
+		aliveLaunch := s.ends.alive["interrupted-live"]
+		s.ends.mu.Unlock()
+		if aliveLaunch == "L-interrupted-live" {
+			break
+		}
+		if time.Now().After(d) {
+			t.Fatalf("interrupted-but-live run missing from ends.alive: got %q", aliveLaunch)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// All 4 confirmation-needing runs must have coalesced into exactly 1 PTY.Ping().
+	if got := pingCount.Load(); got != 1 {
+		t.Fatalf("PTY.Ping() count for 4 exited/interrupted runs = %d, want 1", got)
 	}
 }

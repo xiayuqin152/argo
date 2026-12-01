@@ -480,6 +480,23 @@ func (c *continueEngine) planEnabledLocked(st *continueState) bool {
 	return c.settings.Plan
 }
 
+// planCheck loads global settings, the run's persisted continuation state, and
+// the effective plan switch under a single lock acquisition.
+func (c *continueEngine) planCheck(run string) (settings continueSettings, st continueState, enabled bool, settingsErr, stateErr error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	settingsErr = c.loadSettingsLocked()
+	settings = c.settings
+	if settingsErr != nil {
+		return settings, continueState{}, false, settingsErr, nil
+	}
+	loaded, err := c.loadStateLocked(run)
+	if err != nil {
+		return settings, continueState{}, false, nil, err
+	}
+	return settings, *loaded, c.planEnabledLocked(loaded), nil, nil
+}
+
 // view returns the API state for a run. A corrupt per-run state file returns
 // an error together with a usable fallback (global defaults, never limit 0);
 // the card ignores the error, the HTTP/control paths report it.
@@ -561,10 +578,19 @@ func decidePlanContinuation(st planContinueState, p *model.Plan, limit int) plan
 	if !planUnfinished(p) {
 		return planDecision{}
 	}
+	return decidePlanContinuationSig(st, p, planSignature(p), limit)
+}
+
+func decidePlanContinuationSig(st planContinueState, p *model.Plan, sig string, limit int) planDecision {
+	if !planUnfinished(p) {
+		return planDecision{}
+	}
 	if limit <= 0 {
 		limit = continuePlanDefaultLimit
 	}
-	sig := planSignature(p)
+	if sig == "" {
+		sig = planSignature(p)
+	}
 	out := planDecision{Sent: st.Sent, NoProgress: st.NoProgress, Signature: sig}
 	if st.LastSignature != "" && st.LastSignature != sig {
 		// Progress: the plan changed since the previous attempt.
@@ -666,27 +692,45 @@ func (c *continueEngine) changed(run, ws string) {
 }
 
 func (c *continueEngine) handleDone(ws, run string) {
+	settings, _, enabled, settingsErr, stateErr := c.planCheck(run)
+	if settingsErr != nil {
+		log.Printf("auto-continue settings: %v", settingsErr)
+		return // do not act on unknown settings
+	}
+	if stateErr != nil {
+		log.Printf("auto-continue state %s: %v", run, stateErr)
+		return
+	}
+	if !enabled {
+		if !settings.Errors {
+			c.cancelRetry(run)
+		}
+		return
+	}
 	info, err := continueTerminal(c.s, run)
 	if err != nil || !info.Alive {
 		return
 	}
 	v, err := continueTeamView(c.s, run, info.ID)
-	if err != nil || v.State != state.Done || v.Interrupted {
+	if err != nil {
 		return
 	}
-	st, err := c.stateFor(run)
-	if err != nil {
-		log.Printf("auto-continue state %s: %v", run, err)
+	c.handleDoneView(run, info, v)
+}
+
+func (c *continueEngine) handleDoneView(run string, info ptyd.Info, v teamView) {
+	if !info.Alive || v.State != state.Done || v.Interrupted {
 		return
 	}
-	settings, err := c.settingsSnapshot()
-	if err != nil {
-		log.Printf("auto-continue settings: %v", err)
+	settings, st, enabled, settingsErr, stateErr := c.planCheck(run)
+	if settingsErr != nil {
+		log.Printf("auto-continue settings: %v", settingsErr)
 		return // do not act on unknown settings
 	}
-	c.mu.Lock()
-	enabled := c.planEnabledLocked(&st)
-	c.mu.Unlock()
+	if stateErr != nil {
+		log.Printf("auto-continue state %s: %v", run, stateErr)
+		return
+	}
 	if !enabled {
 		c.cancelRetry(run)
 		return
@@ -741,7 +785,7 @@ func (c *continueEngine) handleDone(ws, run string) {
 	if !st.Plan.LastDoneAt.IsZero() && st.Plan.LastDoneAt.Equal(doneAt) {
 		return // this stopped turn was already handled
 	}
-	decision := decidePlanContinuation(st.Plan, plan, settings.PlanLimit)
+	decision := decidePlanContinuationSig(st.Plan, plan, sig, settings.PlanLimit)
 	if decision.Stop {
 		c.cancelRetry(run)
 		c.stopPlan(run, info.WS, decision.Reason, decision.Signature, doneAt, now)
@@ -856,25 +900,33 @@ func (c *continueEngine) evaluateAll() {
 		if !info.Alive {
 			continue
 		}
+		settings, _, planEnabled, settingsErr, stateErr := c.planCheck(run)
+		if settingsErr != nil || (!settings.Errors && (stateErr != nil || !planEnabled)) {
+			continue
+		}
 		v, err := continueTeamView(c.s, run, info.ID)
 		if err != nil {
 			continue
 		}
-		c.evaluate(info.WS, run, v.State)
+		c.evaluateView(info, run, v)
 	}
 }
 
-// evaluate runs the handler of the run's current state, if it has one.
-func (c *continueEngine) evaluate(ws, run string, st state.State) {
-	switch st {
+// evaluateView runs the handler of the run's current state, if it has one.
+func (c *continueEngine) evaluateView(info ptyd.Info, run string, v teamView) {
+	switch v.State {
 	case state.Done:
-		c.handleDone(ws, run)
+		c.handleDoneView(run, info, v)
 	case state.Error:
-		c.handleError(ws, run)
+		c.handleError(info.WS, run)
 	}
 }
 
 func (c *continueEngine) evaluateRun(run string) {
+	settings, _, planEnabled, settingsErr, stateErr := c.planCheck(run)
+	if settingsErr != nil || (!settings.Errors && (stateErr != nil || !planEnabled)) {
+		return
+	}
 	info, err := continueTerminal(c.s, run)
 	if err != nil || !info.Alive {
 		return
@@ -883,7 +935,7 @@ func (c *continueEngine) evaluateRun(run string) {
 	if err != nil {
 		return
 	}
-	c.evaluate(info.WS, run, v.State)
+	c.evaluateView(info, run, v)
 }
 
 // sendContinue is the one safe writer used by plan continuation; text is

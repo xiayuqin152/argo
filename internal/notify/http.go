@@ -431,6 +431,9 @@ func (s *Service) droppedTargetsLocked(keep map[string]bool) error {
 			delete(s.runtime, id)
 		}
 	}
+	if err != nil {
+		s.wakeAllTargetsLocked()
+	}
 	return err
 }
 

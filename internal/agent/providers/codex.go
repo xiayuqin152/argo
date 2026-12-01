@@ -76,9 +76,15 @@ type codexCollector struct {
 	// returned ("Script running with cell ID N"), so `wait {cell_id}` can say
 	// which command it waits for. execActs keeps the latest exec calls'
 	// activity by call id, cells the running cells' activity by cell id.
-	execActs *recentMap
-	cells    *recentMap
+	execActs     *recentMap
+	cells        *recentMap
+	rootDir      string
+	rootDirMod   time.Time
+	rootDirFiles []string
+	missing      map[string]time.Time
 }
+
+const codexMissingScanTTL = 5 * time.Second
 
 // recentMap is a map keeping only its newest recentKeep keys.
 type recentMap struct {
@@ -528,8 +534,13 @@ func newCodexRun(m model.Manifest, root model.Agent, b Binding) *codexCollector 
 // read applies records appended to every known thread transcript, including
 // threads discovered while reading.
 func (c *codexCollector) read(m model.Manifest, b Binding) (warnings []string, observed bool, err error) {
-	var transcripts []string
-	listed := false
+	rootDir := filepath.Dir(b.Transcript)
+	var rootDirFiles []string
+	rootDirChecked := false
+	var fallbackPaths []string
+	fallbackListed := false
+	fallbackMisses := 0
+	now := time.Now()
 	for i := 0; i < len(c.order); i++ {
 		if c.readContext != nil && c.readContext.Err() != nil {
 			return nil, false, c.readContext.Err()
@@ -537,10 +548,35 @@ func (c *codexCollector) read(m model.Manifest, b Binding) (warnings []string, o
 		id := c.order[i]
 		a := c.agents[id]
 		if a.Source == "" {
-			if !listed {
-				transcripts, listed = codexTranscripts(codexHome(m), b.Transcript), true
+			if id == "" || strings.ContainsAny(id, `/\`) {
+				continue
 			}
-			a.Source = findCodexTranscript(transcripts, id)
+			if !rootDirChecked {
+				rootDirFiles = c.codexDirJSONL(rootDir)
+				rootDirChecked = true
+			}
+			if found := codexFindTranscriptInDir(rootDir, rootDirFiles, id); found != "" {
+				a.Source = found
+				delete(c.missing, id)
+			} else if lastMiss, missed := c.missing[id]; !missed || now.Sub(lastMiss) >= codexMissingScanTTL {
+				if fallbackMisses == 0 {
+					a.Source = codexFindTranscriptFallback(codexHome(m), id)
+				} else {
+					if !fallbackListed {
+						fallbackPaths, fallbackListed = codexFallbackTranscripts(codexHome(m)), true
+					}
+					a.Source = findCodexTranscript(fallbackPaths, id)
+				}
+				fallbackMisses++
+				if a.Source != "" {
+					delete(c.missing, id)
+				} else {
+					if c.missing == nil {
+						c.missing = map[string]time.Time{}
+					}
+					c.missing[id] = now
+				}
+			}
 		}
 		if a.Source == "" {
 			continue
@@ -606,6 +642,86 @@ func readCodexMeta(path string) (object, error) {
 		return nil, fmt.Errorf("missing session_meta")
 	}
 	return obj(raw["payload"]), nil
+}
+
+// codexDirJSONL returns sorted .jsonl file names in dir, caching the listing
+// until dir's modification time changes.
+func (c *codexCollector) codexDirJSONL(dir string) []string {
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		c.rootDir = dir
+		c.rootDirMod = time.Time{}
+		c.rootDirFiles = nil
+		return nil
+	}
+	if c.rootDir == dir && c.rootDirFiles != nil && info.ModTime().Equal(c.rootDirMod) {
+		return c.rootDirFiles
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	c.rootDir = dir
+	c.rootDirMod = info.ModTime()
+	c.rootDirFiles = names
+	return names
+}
+
+func codexFindTranscriptInDir(dir string, names []string, id string) string {
+	if id == "" || strings.ContainsAny(id, `/\`) {
+		return ""
+	}
+	suffix := id + ".jsonl"
+	for _, name := range names {
+		if strings.HasSuffix(name, suffix) {
+			p := filepath.Join(dir, name)
+			if codexMetaID(p) == id {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+func codexFindTranscriptFallback(home, id string) string {
+	if id == "" || strings.ContainsAny(id, `/\`) {
+		return ""
+	}
+	filePat := "*" + id + ".jsonl"
+	if strings.ContainsAny(id, `[*?\`) {
+		filePat = "*.jsonl"
+	}
+	for _, pattern := range []string{
+		filepath.Join(home, "sessions", "*", "*", "*", filePat),
+		filepath.Join(home, "archived_sessions", filePat),
+	} {
+		matches, _ := filepath.Glob(pattern)
+		sort.Strings(matches)
+		if found := findCodexTranscript(matches, id); found != "" {
+			return found
+		}
+	}
+	return ""
+}
+
+func codexFallbackTranscripts(home string) []string {
+	var paths []string
+	for _, pattern := range []string{
+		filepath.Join(home, "sessions", "*", "*", "*", "*.jsonl"),
+		filepath.Join(home, "archived_sessions", "*.jsonl"),
+	} {
+		matches, _ := filepath.Glob(pattern)
+		sort.Strings(matches)
+		paths = append(paths, matches...)
+	}
+	return paths
 }
 
 // codexTranscripts lists candidate transcript paths in lookup order: next to

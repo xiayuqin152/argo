@@ -50,7 +50,13 @@ const (
 	firstPromptLimit = 500
 	// firstReplyLimit keeps the first visible Agent reply to one bounded line.
 	firstReplyLimit = 220
+	// consumeBufSize is the pooled bufio.Reader buffer size used when scanning transcripts.
+	consumeBufSize = 256 * 1024
 )
+
+var consumeReaderPool = sync.Pool{
+	New: func() any { return bufio.NewReaderSize(nil, consumeBufSize) },
+}
 
 // Session is one native conversation.
 type Session struct {
@@ -253,31 +259,26 @@ func (ix *Index) ListWithStatus(ctx context.Context, q string) ([]Session, ScanS
 	if err := ix.scanGated(ctx); err != nil {
 		return nil, ScanStatus{}, err
 	}
-	all := ix.sessions()
+	ix.vaultMu.Lock()
+	snap := ix.vaultSnapshot
+	status := ix.vaultStatus
+	status.SourceErrors = append([]SourceReadError(nil), status.SourceErrors...)
+	ix.vaultMu.Unlock()
 	q = strings.ToLower(strings.TrimSpace(q))
-	out := make([]Session, 0, len(all))
-	for _, s := range all {
+	capHint := len(snap)
+	if q != "" {
+		capHint = 0
+	}
+	out := make([]Session, 0, capHint)
+	for _, s := range snap {
+		if s.Empty && s.NativeTitle == "" {
+			continue
+		}
 		if q != "" && !strings.Contains(strings.ToLower(s.Title), q) && !strings.Contains(strings.ToLower(s.FirstPrompt), q) {
 			continue
 		}
 		out = append(out, s)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].Updated.Equal(out[j].Updated) {
-			return out[i].Updated.After(out[j].Updated)
-		}
-		if out[i].Engine != out[j].Engine {
-			return out[i].Engine < out[j].Engine
-		}
-		if out[i].ID != out[j].ID {
-			return out[i].ID < out[j].ID
-		}
-		return SessionSource(out[i]) < SessionSource(out[j])
-	})
-	ix.vaultMu.Lock()
-	status := ix.vaultStatus
-	status.SourceErrors = append([]SourceReadError(nil), status.SourceErrors...)
-	ix.vaultMu.Unlock()
 	return out, status, nil
 }
 
@@ -296,7 +297,28 @@ func (ix *Index) Lookup(ctx context.Context, engine, id string, selections ...Se
 	if len(selections) > 0 {
 		selection = selections[0]
 	}
-	return Select(ix.sessions(), engine, id, selection)
+	var matches []Session
+	var seen map[sourceKey]int
+	for _, st := range ix.states {
+		if st.ID != id || (engine != "" && st.Engine != engine) {
+			continue
+		}
+		s, ok := sessionOf(st)
+		if !ok {
+			continue
+		}
+		key := sessionSourceKey(s)
+		if idx, exists := seen[key]; exists {
+			matches[idx] = s
+			continue
+		}
+		if seen == nil {
+			seen = make(map[sourceKey]int, 2)
+		}
+		seen[key] = len(matches)
+		matches = append(matches, s)
+	}
+	return Select(matches, engine, id, selection)
 }
 
 // AddHome adds a native home declared by an Agent profile (native_home). The
@@ -821,17 +843,28 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 		// also restores the exact mtime is not noticed; the CLIs only append.
 		return prev, false, nil
 	}
+	var f *os.File
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+		}
+	}()
+	var computedHead string
 	good := prev
 	if prev != nil {
 		reset := info.Size() < prev.Offset || (prev.Offset < headBytes && info.Size() != prev.Offset)
 		if !reset && prev.Head != "" && (info.Size() == prev.Offset || prev.Offset >= headBytes) {
 			// A replaced file can keep its length; the head hash tells it
 			// apart from an unchanged one. An append leaves the head alone.
-			head, err := headHash(path)
+			f, err = os.Open(path)
 			if err != nil {
 				return good, false, readFailure(path, err)
 			}
-			if head != prev.Head {
+			computedHead, err = headHashFile(f)
+			if err != nil {
+				return good, false, readFailure(path, err)
+			}
+			if computedHead != prev.Head {
 				reset = true
 			}
 		}
@@ -848,14 +881,23 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 	}
 	changed := false
 	if info.Size() > prev.Offset {
-		if prev.Head == "" {
-			var err error
-			prev.Head, err = headHash(path)
+		if f == nil {
+			f, err = os.Open(path)
 			if err != nil {
 				return good, false, readFailure(path, err)
 			}
 		}
-		offset, err := consume(ctx, path, prev.Offset, func(line []byte) { parseLine(engine, prev, line) })
+		if prev.Head == "" {
+			if computedHead != "" {
+				prev.Head = computedHead
+			} else {
+				prev.Head, err = headHashFile(f)
+				if err != nil {
+					return good, false, readFailure(path, err)
+				}
+			}
+		}
+		offset, err := consumeFile(ctx, f, prev.Offset, func(line []byte) { parseLine(engine, prev, line) })
 		if err != nil {
 			return good, false, readFailure(path, err)
 		}
@@ -893,10 +935,19 @@ func consume(ctx context.Context, path string, offset int64, visit func([]byte))
 		return offset, err
 	}
 	defer f.Close()
+	return consumeFile(ctx, f, offset, visit)
+}
+
+func consumeFile(ctx context.Context, f *os.File, offset int64, visit func([]byte)) (int64, error) {
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return offset, err
 	}
-	r := bufio.NewReaderSize(recordReader(f), 256*1024)
+	r := consumeReaderPool.Get().(*bufio.Reader)
+	r.Reset(recordReader(f))
+	defer func() {
+		r.Reset(nil)
+		consumeReaderPool.Put(r)
+	}()
 	var long bytes.Buffer
 	skipped := false
 	lines := 0
@@ -966,13 +1017,32 @@ func headHash(path string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	b := make([]byte, headBytes)
-	n, err := io.ReadFull(f, b)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+	return headHashFile(f)
+}
+
+func headHashFile(f *os.File) (string, error) {
+	var b [headBytes]byte
+	n, err := f.ReadAt(b[:], 0)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
 	sum := sha256.Sum256(b[:n])
-	return hex.EncodeToString(sum[:]), nil
+	var hexBuf [sha256.Size * 2]byte
+	hex.Encode(hexBuf[:], sum[:])
+	return string(hexBuf[:]), nil
+}
+
+type sourceKey struct {
+	engine, id, home, transcript string
+}
+
+func sessionSourceKey(s Session) sourceKey {
+	return sourceKey{
+		engine:     s.Engine,
+		id:         s.ID,
+		home:       filepath.Clean(s.Home),
+		transcript: filepath.Clean(s.Transcript),
+	}
 }
 
 func (ix *Index) sessions() []Session { return ix.sessionsSince(time.Time{}) }
@@ -981,7 +1051,15 @@ func (ix *Index) sessions() []Session { return ix.sessionsSince(time.Time{}) }
 // the filter runs before the projection, so a poll over thousands of old
 // records projects only the recent few.
 func (ix *Index) sessionsSince(since time.Time) []Session {
-	byID := map[string]Session{}
+	capHint := 0
+	if since.IsZero() {
+		capHint = len(ix.states)
+	}
+	out := make([]Session, 0, capHint)
+	var seen map[sourceKey]int
+	if capHint > 0 {
+		seen = make(map[sourceKey]int, capHint)
+	}
 	for _, st := range ix.states {
 		if st.Updated.Before(since) {
 			continue
@@ -990,10 +1068,15 @@ func (ix *Index) sessionsSince(since time.Time) []Session {
 		if !ok {
 			continue
 		}
-		byID[SessionSource(s)] = s
-	}
-	out := make([]Session, 0, len(byID))
-	for _, s := range byID {
+		key := sessionSourceKey(s)
+		if idx, exists := seen[key]; exists {
+			out[idx] = s
+			continue
+		}
+		if seen == nil {
+			seen = make(map[sourceKey]int)
+		}
+		seen[key] = len(out)
 		out = append(out, s)
 	}
 	return out

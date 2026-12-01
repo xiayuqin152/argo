@@ -8,11 +8,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/store"
 	"loom/internal/rgdist/rgtest"
 	"loom/internal/sessions"
 	"loom/internal/workspace"
@@ -402,5 +404,132 @@ func TestVaultLiveTranscriptOwner(t *testing.T) {
 	refused := e.do("POST", "/api/sessions/wrapper-owned/resume", map[string]any{"ws": ws, "engine": "claude", "profile": "Fake CC"}, bearer)
 	if refused.Code != 409 {
 		t.Fatalf("wrapper second writer: %d %s", refused.Code, refused.Body)
+	}
+}
+
+func TestSessionVaultQueryMultilineAndFields(t *testing.T) {
+	t.Parallel()
+	row := vaultRow{
+		Session: sessions.Session{
+			Engine:       "claude",
+			ID:           "Sess-ID-42",
+			Title:        "Alpha Title",
+			FirstPrompt:  "Beta First",
+			RecentPrompt: "Gamma Recent",
+			CWD:          "/work/DeltaDir",
+			Updated:      time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC),
+		},
+	}
+	cases := []struct {
+		name  string
+		query string
+		want  bool
+	}{
+		{"title", "alpha", true},
+		{"firstPrompt", "beta first", true},
+		{"recentPrompt", "GAMMA", true},
+		{"cwd", "deltadir", true},
+		{"id", "sess-id-42", true},
+		{"miss", "epsilon", false},
+		{"multiline_title_first", "title\nbeta", true},
+		{"multiline_first_recent", "first\ngamma", true},
+		{"multiline_cwd_id", "deltadir\nsess-id", true},
+		{"multiline_miss", "alpha\ngamma", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			q := url.Values{"q": {tc.query}}
+			f := newVaultFilter(q, true, time.Time{})
+			if got := vaultMatches(row, f); got != tc.want {
+				t.Fatalf("vaultMatches(%q) = %v, want %v (hasNewline=%v)", tc.query, got, tc.want, f.queryHasNewline)
+			}
+		})
+	}
+}
+
+func TestSessionVaultFavoritesAndEndFilterIsolation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, home := newVaultBodyCacheServer(t)
+	root := sessionRoot(t, &env{home: home}, "fav-end-iso")
+	writeClaudeSession(t, home, root, "fav-ok", "FAVENDNEEDLE", "favorited ended")
+	writeClaudeSession(t, home, root, "nonfav-corrupt", "FAVENDNEEDLE", "non-favorited corrupt")
+	zero := 0
+	vaultEndRun(t, "fav-ok", vaultEndAt, vaultEndedRuntime(model.EndExit, &zero, vaultEndAt))
+	badRun := vaultEndRun(t, "nonfav-corrupt", vaultEndAt, model.Runtime{})
+	if err := store.WriteFile(badRun.ID, "runtime.json", []byte("{broken")); err != nil {
+		t.Fatal(err)
+	}
+	vaultEndScan(t, s)
+	list, _ := s.sessions.Snapshot()
+	favSource := ""
+	for _, sess := range list {
+		if sess.ID == "fav-ok" {
+			favSource = sessions.SessionSource(sess)
+			break
+		}
+	}
+	if favSource == "" {
+		t.Fatal("missing fav-ok session in snapshot")
+	}
+	if err := s.sessions.SetFavorite(context.Background(), "claude", "fav-ok", favSource, true); err != nil {
+		t.Fatal(err)
+	}
+	// With favorites=1, non-favorite rows must be rejected BEFORE vaultReadEnd,
+	// so the excluded row's corrupt runtime.json never fails the query.
+	got := decodeVaultBody(t, vaultBodyRequest(s, "/api/sessions/vault?favorites=1&end=any"))
+	if got.Total != 1 || len(got.Sessions) != 1 || got.Sessions[0].ID != "fav-ok" || !got.Sessions[0].Favorite || got.Sessions[0].Source != favSource {
+		t.Fatalf("favorites=1&end=any: %+v", got)
+	}
+	// Without favorites=1, the corrupt runtime.json must still fail the query.
+	if w := vaultBodyRequest(s, "/api/sessions/vault?end=any"); w.Code != http.StatusInternalServerError {
+		t.Fatalf("unfiltered end=any hid corrupt runtime: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestSessionVaultEndedDuplicateIDSourceTieBreak(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, home := newVaultBodyCacheServer(t)
+	root := sessionRoot(t, &env{home: home}, "end-dup-source")
+	const id = "dup-end-source"
+	for i := range 4 {
+		p := writeClaudeSession(t, home, filepath.Join(root, fmt.Sprintf("dir-%d", i)), id, "DUPNEEDLE", "dup")
+		if err := os.Chtimes(p, vaultEndAt, vaultEndAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	zero := 0
+	vaultEndRun(t, id, vaultEndAt, vaultEndedRuntime(model.EndExit, &zero, vaultEndAt))
+	vaultEndScan(t, s)
+	got := decodeVaultBody(t, vaultBodyRequest(s, "/api/sessions/vault?end=any"))
+	if got.Total != 4 || len(got.Sessions) != 4 {
+		t.Fatalf("end=any duplicate IDs: total=%d rows=%d", got.Total, len(got.Sessions))
+	}
+	sources := make([]string, 0, len(got.Sessions))
+	for _, row := range got.Sessions {
+		if row.Source == "" {
+			t.Fatalf("missing Source on row %+v", row)
+		}
+		sources = append(sources, row.Source)
+	}
+	if !sort.StringsAreSorted(sources) {
+		t.Fatalf("duplicate-ID ended rows not sorted by Source: %v", sources)
+	}
+	for i := 1; i < len(sources); i++ {
+		if sources[i] == sources[i-1] {
+			t.Fatalf("expected distinct Sources: %v", sources)
+		}
+	}
+	// Verify serveBodyHits returns non-nil empty slice on empty hits and ignores missing keys safely.
+	empty := s.serveBodyHits(got.Sessions, &vaultBodyEntry{}, 0, 10)
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("serveBodyHits empty = %#v", empty)
+	}
+	missing := s.serveBodyHits(got.Sessions, &vaultBodyEntry{hits: []vaultBodyHit{{source: "nonexistent"}}}, 0, 10)
+	if len(missing) != 1 || missing[0].ID != "" {
+		t.Fatalf("serveBodyHits missing key indexed filtered[0]: %+v", missing)
 	}
 }

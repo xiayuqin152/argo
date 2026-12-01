@@ -346,3 +346,45 @@ func TestCodexMetaIDBounds(t *testing.T) {
 		t.Fatalf("oversized header accepted: %q", got)
 	}
 }
+
+func TestUpdateTruncatedZeroByteKeepsEmptyHeadAndHeadHashFilePreservesOffset(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	ctx := context.Background()
+	p := filepath.Join(home, ".claude", "projects", "-work", "trunc.jsonl")
+	writeFile(t, p, `{"type":"user","sessionId":"trunc","cwd":"/work","message":{"role":"user","content":"hello"}}`+"\n")
+	if err := ix.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := ix.states[p]; st == nil || st.Head == "" || st.Offset == 0 {
+		t.Fatalf("initial state: %+v", st)
+	}
+	// Verify headHashFile matches headHash and does not disturb file offset.
+	f, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.Seek(10, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	hFile, err := headHashFile(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos, err := f.Seek(0, io.SeekCurrent)
+	if err != nil || pos != 10 {
+		t.Fatalf("headHashFile moved offset to %d (err=%v)", pos, err)
+	}
+	hPath, err := headHash(p)
+	if err != nil || hPath != hFile {
+		t.Fatalf("headHash=%q headHashFile=%q err=%v", hPath, hFile, err)
+	}
+	// Truncate to 0 bytes: Head must be cleared to "".
+	writeFile(t, p, "")
+	if err := ix.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := ix.states[p]; st == nil || st.Head != "" || st.Offset != 0 || st.Size != 0 {
+		t.Fatalf("truncated 0-byte state should keep empty Head: %+v", st)
+	}
+}

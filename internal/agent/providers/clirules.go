@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -145,10 +146,11 @@ type compiledEphemeral struct {
 }
 
 type compiledInstanceCmd struct {
-	rule    InstanceCmdRule
-	matchRE *regexp.Regexp
-	flagRE  *regexp.Regexp
-	cmdRE   *regexp.Regexp
+	rule        InstanceCmdRule
+	quickTokens [][]byte
+	matchRE     *regexp.Regexp
+	flagRE      *regexp.Regexp
+	cmdRE       *regexp.Regexp
 }
 
 type compiledLane struct {
@@ -173,6 +175,11 @@ type compiledRuleStore struct {
 var (
 	cliRulesMu    sync.RWMutex
 	cliRulesState = compiledRuleStore{clis: map[string]compiledCLI{}}
+	cliRulesGen   uint64
+
+	clirulesToolResultNeedle          = []byte(`"tool_result"`)
+	clirulesPersistedOutputPathNeedle = []byte(`"persistedOutputPath"`)
+	clirulesCommandKeyNeedle          = []byte(`"command"`)
 )
 
 func toFlagSet(flags []string) map[string]bool {
@@ -226,8 +233,12 @@ func RegisterCLIRules(set CLIRuleSet) {
 		cmdF := cmp.Or(ic.CommandFlag, "command")
 		flagRE, _ := regexp.Compile(`--(` + regexp.QuoteMeta(jobF) + `|` + regexp.QuoteMeta(regF) + `)(?:=|\s+)([^\s;|&]+)`)
 		cmdRE, _ := regexp.Compile(`--` + regexp.QuoteMeta(cmdF) + `(?:=|\s+)`)
+		qt := make([][]byte, len(ic.QuickTokens))
+		for i, tok := range ic.QuickTokens {
+			qt[i] = []byte(tok)
+		}
 		cliRulesState.instances = append(cliRulesState.instances, compiledInstanceCmd{
-			rule: ic, matchRE: re, flagRE: flagRE, cmdRE: cmdRE,
+			rule: ic, quickTokens: qt, matchRE: re, flagRE: flagRE, cmdRE: cmdRE,
 		})
 	}
 	for _, b := range set.SCMBuilds {
@@ -246,13 +257,21 @@ func RegisterCLIRules(set CLIRuleSet) {
 		}
 		cliRulesState.lanes = append(cliRulesState.lanes, compiledLane{rule: l, valueFlags: toFlagSet(l.ValueFlags), envRE: re})
 	}
+	cliRulesGen++
 }
 
 // ClearCLIRules resets all registered declarative CLI rules (primarily for tests).
 func ClearCLIRules() {
 	cliRulesMu.Lock()
-	defer cliRulesMu.Unlock()
 	cliRulesState = compiledRuleStore{clis: map[string]compiledCLI{}}
+	cliRulesGen++
+	cliRulesMu.Unlock()
+
+	clirulesInstanceCmdCache.mu.Lock()
+	clear(clirulesInstanceCmdCache.byPath)
+	clirulesInstanceCmdCache.totalBytes = 0
+	clirulesInstanceCmdCache.epoch++
+	clirulesInstanceCmdCache.mu.Unlock()
 }
 
 // classifyCLIRule returns a human-readable description and whether the command
@@ -805,91 +824,428 @@ type InstanceCommand struct {
 // MaxCommandOutput bounds one result read from a tool-results file.
 const MaxCommandOutput = 1 << 20
 
-// ClaudeInstanceCommands reads remote instance command calls from a Claude
-// transcript using extension-registered InstanceCmdRules. With no rules
-// registered it returns an empty slice.
-func ClaudeInstanceCommands(path string) (cmds []InstanceCommand, warning string, err error) {
-	cliRulesMu.RLock()
-	rules := slices.Clone(cliRulesState.instances)
-	cliRulesMu.RUnlock()
-	if len(rules) == 0 {
-		return nil, "", nil
+type clirulesPendingInstanceCmd struct {
+	idx    int
+	needle []byte // quoted JSON literal `"id"` for plain ASCII IDs; nil means wildcard fallback
+}
+
+type clirulesInstanceCmdCacheEntry struct {
+	mu              sync.Mutex
+	epoch           uint64
+	rulesGen        uint64
+	file            jsonlFile
+	pending         map[string]clirulesPendingInstanceCmd
+	pendingWildcard int
+	out             []InstanceCommand
+	toolResultsDir  string
+	cachedBytes     int64
+}
+
+const (
+	clirulesMaxInstanceCmdCacheEntries = 128
+	clirulesMaxInstanceCmdCacheBytes   = 64 << 20
+)
+
+var clirulesInstanceCmdCache = struct {
+	mu         sync.Mutex
+	byPath     map[string]*clirulesInstanceCmdCacheEntry
+	totalBytes int64
+	epoch      uint64
+}{byPath: map[string]*clirulesInstanceCmdCacheEntry{}}
+
+func (e *clirulesInstanceCmdCacheEntry) reset(path string, gen uint64) {
+	e.file = jsonlFile{path: path, maxSize: 32 << 20}
+	e.rulesGen = gen
+	e.pending = nil
+	e.pendingWildcard = 0
+	e.out = nil
+	e.toolResultsDir = ""
+	e.syncCachedBytes(0)
+}
+
+func (e *clirulesInstanceCmdCacheEntry) syncCachedBytes(next int64) {
+	if delta := next - e.cachedBytes; delta != 0 {
+		e.cachedBytes = next
+		clirulesInstanceCmdCache.mu.Lock()
+		if clirulesInstanceCmdCache.epoch == e.epoch {
+			clirulesInstanceCmdCache.totalBytes += delta
+		}
+		clirulesInstanceCmdCache.mu.Unlock()
 	}
-	f := jsonlFile{path: path, maxSize: 32 << 20}
-	var out []InstanceCommand
-	pending := map[string]int{}
-	err = f.readRecords(nil, func(line []byte) error {
-		call := false
-		for _, r := range rules {
-			ok := true
-			for _, tok := range r.rule.QuickTokens {
-				if !bytes.Contains(line, []byte(tok)) {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				call = true
+}
+
+func clirulesInstanceCmdBytes(c InstanceCommand) int64 {
+	return int64(len(c.Bash) + len(c.Command) + len(c.Message) + len(c.Output) + len(c.Raw))
+}
+
+func clirulesPlainJSONQuotedNeedle(id string) []byte {
+	if id == "" {
+		return nil
+	}
+	for i := 0; i < len(id); i++ {
+		b := id[i]
+		if b < 0x20 || b > 0x7e || b == '"' || b == '\\' || b == '<' || b == '>' || b == '&' {
+			return nil
+		}
+	}
+	needle := make([]byte, len(id)+2)
+	needle[0] = '"'
+	copy(needle[1:], id)
+	needle[len(needle)-1] = '"'
+	return needle
+}
+
+func clirulesMatchesAnyInstanceRule(line []byte, rules []compiledInstanceCmd) bool {
+	for i := range rules {
+		ok := true
+		for _, tok := range rules[i].quickTokens {
+			if !bytes.Contains(line, tok) {
+				ok = false
 				break
 			}
 		}
-		result := len(pending) > 0 && bytes.Contains(line, []byte(`"tool_result"`))
-		if !call && !result {
-			return nil
+		if ok {
+			return true
 		}
-		var o object
-		if err := json.Unmarshal(line, &o); err != nil {
+	}
+	return false
+}
+
+func (e *clirulesInstanceCmdCacheEntry) matchesPending(line []byte) bool {
+	if len(e.pending) == 0 || !bytes.Contains(line, clirulesToolResultNeedle) {
+		return false
+	}
+	if e.pendingWildcard > 0 {
+		return true
+	}
+	for _, p := range e.pending {
+		if bytes.Contains(line, p.needle) {
+			return true
+		}
+	}
+	return false
+}
+
+type clirulesOptionalString string
+
+func (s *clirulesOptionalString) UnmarshalJSON(data []byte) error {
+	if len(data) == 0 || data[0] != '"' {
+		*s = ""
+		return nil
+	}
+	var v string
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*s = clirulesOptionalString(v)
+	return nil
+}
+
+type clirulesOptionalBool bool
+
+func (b *clirulesOptionalBool) UnmarshalJSON(data []byte) error {
+	*b = clirulesOptionalBool(bytes.Equal(data, []byte("true")))
+	return nil
+}
+
+type clirulesPersistedOutputPathField struct {
+	PersistedOutputPath clirulesOptionalString `json:"persistedOutputPath"`
+}
+
+func (p *clirulesPersistedOutputPathField) UnmarshalJSON(data []byte) error {
+	p.PersistedOutputPath = ""
+	if len(data) == 0 || data[0] != '{' || !bytes.Contains(data, clirulesPersistedOutputPathNeedle) {
+		return nil
+	}
+	var raw struct {
+		PersistedOutputPath clirulesOptionalString `json:"persistedOutputPath"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	p.PersistedOutputPath = raw.PersistedOutputPath
+	return nil
+}
+
+type clirulesBashCommandInput struct {
+	Command clirulesOptionalString `json:"command"`
+}
+
+func (in *clirulesBashCommandInput) UnmarshalJSON(data []byte) error {
+	in.Command = ""
+	if len(data) == 0 || data[0] != '{' || !bytes.Contains(data, clirulesCommandKeyNeedle) {
+		return nil
+	}
+	var raw struct {
+		Command clirulesOptionalString `json:"command"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	in.Command = raw.Command
+	return nil
+}
+
+type clirulesToolResultTextBlock struct {
+	Type clirulesOptionalString `json:"type"`
+	Text clirulesOptionalString `json:"text"`
+}
+
+func (b *clirulesToolResultTextBlock) UnmarshalJSON(data []byte) error {
+	*b = clirulesToolResultTextBlock{}
+	if len(data) == 0 || data[0] != '{' {
+		return nil
+	}
+	type alias clirulesToolResultTextBlock
+	return json.Unmarshal(data, (*alias)(b))
+}
+
+type clirulesToolResultContent struct {
+	Text string
+}
+
+func (c *clirulesToolResultContent) UnmarshalJSON(data []byte) error {
+	c.Text = ""
+	if len(data) == 0 {
+		return nil
+	}
+	switch data[0] {
+	case '"':
+		return json.Unmarshal(data, &c.Text)
+	case '[':
+		var blocks []clirulesToolResultTextBlock
+		if err := json.Unmarshal(data, &blocks); err != nil {
 			return err
 		}
-		for _, chunk := range arr(nested(o, "message", "content")) {
-			c := obj(chunk)
-			switch str(c["type"]) {
+		var parts []string
+		for _, blk := range blocks {
+			switch string(blk.Type) {
+			case "input_text", "output_text", "text", "Text":
+				if t := string(blk.Text); t != "" {
+					parts = append(parts, t)
+				}
+			}
+		}
+		c.Text = strings.Join(parts, "\n")
+	}
+	return nil
+}
+
+type clirulesInstanceCmdChunk struct {
+	Type      clirulesOptionalString    `json:"type"`
+	ID        clirulesOptionalString    `json:"id"`
+	Name      clirulesOptionalString    `json:"name"`
+	ToolUseID clirulesOptionalString    `json:"tool_use_id"`
+	Input     clirulesBashCommandInput  `json:"input"`
+	Content   clirulesToolResultContent `json:"content"`
+	IsError   clirulesOptionalBool      `json:"is_error"`
+}
+
+func (c *clirulesInstanceCmdChunk) UnmarshalJSON(data []byte) error {
+	*c = clirulesInstanceCmdChunk{}
+	if len(data) == 0 || data[0] != '{' {
+		return nil
+	}
+	type alias clirulesInstanceCmdChunk
+	return json.Unmarshal(data, (*alias)(c))
+}
+
+type clirulesInstanceCmdContentList []clirulesInstanceCmdChunk
+
+func (l *clirulesInstanceCmdContentList) UnmarshalJSON(data []byte) error {
+	*l = nil
+	if len(data) == 0 || data[0] != '[' {
+		return nil
+	}
+	var raw []clirulesInstanceCmdChunk
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*l = raw
+	return nil
+}
+
+type clirulesInstanceCmdMessage struct {
+	Content clirulesInstanceCmdContentList `json:"content"`
+}
+
+func (m *clirulesInstanceCmdMessage) UnmarshalJSON(data []byte) error {
+	m.Content = nil
+	if len(data) == 0 || data[0] != '{' {
+		return nil
+	}
+	var raw struct {
+		Content clirulesInstanceCmdContentList `json:"content"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	m.Content = raw.Content
+	return nil
+}
+
+type clirulesInstanceCmdRecord struct {
+	Timestamp     clirulesOptionalString           `json:"timestamp"`
+	Message       clirulesInstanceCmdMessage       `json:"message"`
+	ToolUseResult clirulesPersistedOutputPathField `json:"toolUseResult"`
+}
+
+func clirulesScanInstanceCommands(entry *clirulesInstanceCmdCacheEntry, path string, rules []compiledInstanceCmd) error {
+	var fullChecked bool
+	var addedBytes int64
+	defer func() {
+		entry.syncCachedBytes(entry.cachedBytes + addedBytes)
+	}()
+	keep := func(prefix []byte) bool {
+		t := leadingTypes(prefix, func([]string) string { return "" })
+		switch t[0] {
+		case "", "assistant", "user":
+		default:
+			return false
+		}
+		if t[0] == "user" && len(entry.pending) == 0 {
+			return false
+		}
+		if len(prefix) > 0 && prefix[len(prefix)-1] == '\n' {
+			fullChecked = true
+			switch t[0] {
+			case "assistant":
+				return clirulesMatchesAnyInstanceRule(prefix, rules)
+			case "user":
+				return entry.matchesPending(prefix)
+			default:
+				return clirulesMatchesAnyInstanceRule(prefix, rules) || entry.matchesPending(prefix)
+			}
+		}
+		fullChecked = false
+		return true
+	}
+	return entry.file.readRecords(keep, func(line []byte) error {
+		if !fullChecked {
+			if !clirulesMatchesAnyInstanceRule(line, rules) && !entry.matchesPending(line) {
+				return nil
+			}
+		}
+		var rec clirulesInstanceCmdRecord
+		if err := json.Unmarshal(line, &rec); err != nil {
+			return err
+		}
+		for i := range rec.Message.Content {
+			c := &rec.Message.Content[i]
+			switch string(c.Type) {
 			case "tool_use":
-				cmd := str(nested(c, "input", "command"))
-				if str(c["name"]) != "Bash" {
+				if string(c.Name) != "Bash" {
 					continue
 				}
+				cmd := string(c.Input.Command)
 				var matched *compiledInstanceCmd
-				for i := range rules {
-					if rules[i].matchRE.MatchString(cmd) {
-						matched = &rules[i]
+				for j := range rules {
+					if rules[j].matchRE.MatchString(cmd) {
+						matched = &rules[j]
 						break
 					}
 				}
 				if matched == nil {
 					continue
 				}
-				ic := InstanceCommand{ID: str(c["id"]), At: when(o["timestamp"]), Bash: cmd, State: "running"}
+				ic := InstanceCommand{ID: string(c.ID), At: when(string(rec.Timestamp)), Bash: cmd, State: "running"}
 				ic.Command, ic.JobID, ic.Region = instanceCmdArgs(cmd, *matched)
-				pending[ic.ID] = len(out)
-				out = append(out, ic)
+				if entry.pending == nil {
+					entry.pending = map[string]clirulesPendingInstanceCmd{}
+				}
+				if prev, existed := entry.pending[ic.ID]; existed && prev.needle == nil {
+					entry.pendingWildcard--
+				}
+				needle := clirulesPlainJSONQuotedNeedle(ic.ID)
+				if needle == nil {
+					entry.pendingWildcard++
+				}
+				entry.pending[ic.ID] = clirulesPendingInstanceCmd{idx: len(entry.out), needle: needle}
+				entry.out = append(entry.out, ic)
+				addedBytes += clirulesInstanceCmdBytes(ic)
 			case "tool_result":
-				i, ok := pending[str(c["tool_use_id"])]
+				toolUseID := string(c.ToolUseID)
+				p, ok := entry.pending[toolUseID]
 				if !ok {
 					continue
 				}
-				delete(pending, str(c["tool_use_id"]))
-				text := str(c["content"])
-				if text == "" {
-					text = contentText(c["content"])
+				delete(entry.pending, toolUseID)
+				if p.needle == nil {
+					entry.pendingWildcard--
 				}
+				text := c.Content.Text
 				truncated := false
-				if saved := str(nested(o, "toolUseResult", "persistedOutputPath")); saved != "" {
-					if full, cut, err := persistedOutput(path, saved); err == nil {
+				if saved := string(rec.ToolUseResult.PersistedOutputPath); saved != "" {
+					if full, cut, err := persistedOutput(path, saved, &entry.toolResultsDir); err == nil {
 						text, truncated = full, cut
 					}
 				}
-				failed, _ := c["is_error"].(bool)
-				parseInstanceCmdResult(&out[i], text, failed)
-				out[i].Truncated = out[i].Truncated || truncated
+				before := clirulesInstanceCmdBytes(entry.out[p.idx])
+				parseInstanceCmdResult(&entry.out[p.idx], text, bool(c.IsError))
+				entry.out[p.idx].Truncated = entry.out[p.idx].Truncated || truncated
+				addedBytes += clirulesInstanceCmdBytes(entry.out[p.idx]) - before
 			}
 		}
 		return nil
 	})
-	if skipped := f.err(); skipped != nil && err != nil && err.Error() == skipped.Error() {
-		return out, err.Error(), nil
+}
+
+// ClaudeInstanceCommands reads remote instance command calls from a Claude
+// transcript using extension-registered InstanceCmdRules. With no rules
+// registered it returns an empty slice.
+func ClaudeInstanceCommands(path string) (cmds []InstanceCommand, warning string, err error) {
+	cliRulesMu.RLock()
+	rules := slices.Clone(cliRulesState.instances)
+	gen := cliRulesGen
+	cliRulesMu.RUnlock()
+	if len(rules) == 0 {
+		return nil, "", nil
 	}
-	return out, "", err
+
+	clirulesInstanceCmdCache.mu.Lock()
+	entry := clirulesInstanceCmdCache.byPath[path]
+	if entry == nil {
+		if len(clirulesInstanceCmdCache.byPath) >= clirulesMaxInstanceCmdCacheEntries || clirulesInstanceCmdCache.totalBytes >= clirulesMaxInstanceCmdCacheBytes {
+			clear(clirulesInstanceCmdCache.byPath)
+			clirulesInstanceCmdCache.totalBytes = 0
+			clirulesInstanceCmdCache.epoch++
+		}
+		entry = &clirulesInstanceCmdCacheEntry{epoch: clirulesInstanceCmdCache.epoch}
+		clirulesInstanceCmdCache.byPath[path] = entry
+	}
+	clirulesInstanceCmdCache.mu.Unlock()
+
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+
+	if entry.rulesGen != gen || entry.file.path != path {
+		entry.reset(path, gen)
+	}
+	if entry.file.identity != nil {
+		if info, statErr := os.Stat(path); statErr == nil && info.Size() == entry.file.offset && os.SameFile(entry.file.identity, info) {
+			if info.ModTime().Equal(entry.file.identity.ModTime()) {
+				if skipped := entry.file.err(); skipped != nil {
+					return slices.Clone(entry.out), skipped.Error(), nil
+				}
+				return slices.Clone(entry.out), "", nil
+			}
+			entry.reset(path, gen)
+		}
+	}
+
+	err = clirulesScanInstanceCommands(entry, path, rules)
+	if errors.Is(err, errTruncated) {
+		entry.reset(path, gen)
+		err = clirulesScanInstanceCommands(entry, path, rules)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		entry.reset(path, gen)
+		return nil, "", err
+	}
+	if skipped := entry.file.err(); skipped != nil && err != nil && err.Error() == skipped.Error() {
+		return slices.Clone(entry.out), err.Error(), nil
+	}
+	return slices.Clone(entry.out), "", err
 }
 
 func instanceCmdArgs(cmd string, r compiledInstanceCmd) (command, job, region string) {
@@ -918,10 +1274,19 @@ func instanceCmdArgs(cmd string, r compiledInstanceCmd) (command, job, region st
 	return command, job, region
 }
 
-func persistedOutput(transcript, saved string) (string, bool, error) {
-	dir, err := filepath.EvalSymlinks(filepath.Join(strings.TrimSuffix(transcript, ".jsonl"), "tool-results"))
-	if err != nil {
-		return "", false, err
+func persistedOutput(transcript, saved string, cachedDir *string) (string, bool, error) {
+	var dir string
+	if cachedDir != nil && *cachedDir != "" {
+		dir = *cachedDir
+	} else {
+		var err error
+		dir, err = filepath.EvalSymlinks(filepath.Join(strings.TrimSuffix(transcript, ".jsonl"), "tool-results"))
+		if err != nil {
+			return "", false, err
+		}
+		if cachedDir != nil {
+			*cachedDir = dir
+		}
 	}
 	real, err := filepath.EvalSymlinks(saved)
 	if err != nil {

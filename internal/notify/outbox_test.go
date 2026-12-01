@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -902,5 +903,189 @@ func TestOutboxHostIDPersists(t *testing.T) {
 	defer b.Close()
 	if hostB := b.History("", "", 0, time.Time{}).HostID; hostB != hostA || hostA == "" {
 		t.Fatalf("host id changed: %q → %q", hostA, hostB)
+	}
+}
+
+func TestOutboxIdleWorkerParksWithoutPolling(t *testing.T) {
+	f := newFake(t)
+	var nowCalls atomic.Int64
+	base := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+	o := outboxOptions(t.TempDir(), f.client)
+	o.OutboxPoll = 2 * time.Millisecond
+	o.Now = func() time.Time {
+		nowCalls.Add(1)
+		return base
+	}
+	s, err := New(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	yes, no := true, false
+	if _, err := s.SetTargets(nil, []TargetRequest{
+		{ID: "t-on", Name: "启用", Kind: KindJSON, URL: f.url, Events: []string{EventAgentQuestion}, OnlyWhenAway: &no, Enabled: &yes},
+		{ID: "t-off", Name: "停用", Kind: KindJSON, URL: f.url, Events: []string{EventAgentQuestion}, OnlyWhenAway: &no, Enabled: &no},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Let both workers run their initial nextDelivery and park.
+	time.Sleep(25 * time.Millisecond)
+	nowCalls.Store(0)
+	time.Sleep(40 * time.Millisecond)
+	if got := nowCalls.Load(); got != 0 {
+		t.Fatalf("idle workers polled %d times in 40ms (OutboxPoll=%v)", got, o.OutboxPoll)
+	}
+	// Verify nextDelivery contract directly for idle, disabled, and missing targets.
+	if rec, wait, active := s.nextDelivery("t-on"); rec != "" || wait != 0 || !active {
+		t.Fatalf("idle enabled nextDelivery = (%q, %v, %v), want (\"\", 0, true)", rec, wait, active)
+	}
+	if rec, wait, active := s.nextDelivery("t-off"); rec != "" || wait != 0 || active {
+		t.Fatalf("idle disabled nextDelivery = (%q, %v, %v), want (\"\", 0, false)", rec, wait, active)
+	}
+	if rec, wait, active := s.nextDelivery("missing"); rec != "" || wait != 0 || active {
+		t.Fatalf("missing nextDelivery = (%q, %v, %v), want (\"\", 0, false)", rec, wait, active)
+	}
+	// Dispatch wakes the parked enabled worker immediately, delivers, and re-parks.
+	if err := s.dispatch(Message{Event: EventAgentQuestion, Title: "唤醒测试", WS: "ws1", Run: "r1"}); err != nil {
+		t.Fatal(err)
+	}
+	waitOutbox(t, s, 1, outboxSent)
+	time.Sleep(25 * time.Millisecond)
+	nowCalls.Store(0)
+	time.Sleep(40 * time.Millisecond)
+	if got := nowCalls.Load(); got != 0 {
+		t.Fatalf("worker did not re-park after delivery: %d polls", got)
+	}
+	// A disabled target with an unexpired pending record still polls at OutboxPoll so expiry runs.
+	s.outboxMu.Lock()
+	s.outbox.Records = append(s.outbox.Records, &OutboxRecord{
+		ID: "t-off-99", EventID: s.outbox.HostID + "/99-x", Target: "t-off", Status: outboxPending,
+		Created: base, Expires: base.Add(time.Hour), NextAttempt: base,
+		Payload: OutboxPayload{Event: EventAgentQuestion, Title: "待过期"},
+	})
+	s.outboxMu.Unlock()
+	if rec, wait, active := s.nextDelivery("t-off"); rec != "" || wait != o.OutboxPoll || active {
+		t.Fatalf("disabled target with pending record = (%q, %v, %v), want (\"\", %v, false)", rec, wait, active, o.OutboxPoll)
+	}
+}
+
+func TestOutboxParkedWorkerWakesOnDirtyPersistRecovery(t *testing.T) {
+	f := newFake(t)
+	o := outboxOptions(t.TempDir(), f.client)
+	o.OutboxPoll = 2 * time.Millisecond
+	s, err := New(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.SetTargets(nil, []TargetRequest{target(f.url, KindJSON, EventAgentQuestion)}); err != nil {
+		t.Fatal(err)
+	}
+	tgID := s.view().Targets[0].ID
+	// Allow worker to park completely.
+	time.Sleep(25 * time.Millisecond)
+	recoverDisk := blockOutboxWrites(t, o.OutboxFile)
+	if _, err := s.Test(tgID); err == nil {
+		t.Fatal("Test succeeded while outbox writes were blocked")
+	}
+	s.outboxMu.Lock()
+	dirty := s.outboxDirty
+	s.outboxMu.Unlock()
+	if !dirty {
+		t.Fatal("expected outboxDirty=true after failed persist")
+	}
+	recoverDisk()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s.outboxMu.Lock()
+		d := s.outboxDirty
+		s.outboxMu.Unlock()
+		if !d {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("parked worker never woke to flush outboxDirty after disk recovery")
+}
+
+func TestOutboxBatchedDispatchIsolatesPushAndWebhookAndCompactJSON(t *testing.T) {
+	f := newFake(t)
+	s, o, tg := outboxWriteService(t, f)
+	// Add a push target directly under s.mu without starting its worker so we can inspect queued records.
+	s.mu.Lock()
+	pushT := Target{
+		ID: "apns-reg1", Name: "Argo iOS", Kind: KindAPNS,
+		Events: []string{EventAgentQuestion}, Enabled: true,
+		Push: &PushDevice{DeviceID: "dev1", HostID: "11111111-1111-1111-1111-111111111111", RegistrationID: "reg1", Token: strings.Repeat("a", 64), Environment: "sandbox", Topic: "dev.argo"},
+	}
+	// Put push target BEFORE webhook target to prove push payload fields never mutate m for later targets.
+	s.cfg.Targets = []Target{pushT, tg}
+	s.mu.Unlock()
+
+	msg := Message{
+		Event: EventAgentQuestion, Title: "定制标题", Short: "短标题", Body: "详细正文",
+		URL: "https://argo.example/?ws=ws1", WS: "ws1", Run: "run1",
+	}
+	if err := s.dispatch(msg); err != nil {
+		t.Fatal(err)
+	}
+	h := s.History("", outboxPending, 10, time.Time{})
+	if len(h.Records) != 2 {
+		t.Fatalf("want 2 batched records, got %+v", h.Records)
+	}
+	byTarget := map[string]OutboxRecord{}
+	for _, r := range h.Records {
+		byTarget[r.Target] = r
+	}
+	pr := byTarget[pushT.ID]
+	if pr.Payload.Title != "Argo" || pr.Payload.Short != pushBody(EventAgentQuestion) || pr.Payload.Body != "" || pr.Payload.URL != "" {
+		t.Fatalf("push payload wrong: %+v", pr.Payload)
+	}
+	wr := byTarget[tg.ID]
+	if wr.Payload.Title != msg.Title || wr.Payload.Short != msg.Short || wr.Payload.Body != msg.Body || wr.Payload.URL != msg.URL {
+		t.Fatalf("webhook payload mutated by push target: %+v", wr.Payload)
+	}
+	raw, err := os.ReadFile(o.OutboxFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("\n  ")) {
+		t.Fatalf("expected compact JSON in outbox file, got indented:\n%s", raw)
+	}
+}
+
+func TestTrimOutboxFastPathAndCaps(t *testing.T) {
+	base := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+	mk := func(target string, seq int, offset time.Duration) *OutboxRecord {
+		return &OutboxRecord{
+			ID:      target + "-" + string(rune('0'+seq)),
+			Target:  target,
+			Created: base.Add(offset),
+		}
+	}
+	// Nil records becomes non-nil empty slice.
+	st := outboxFile{}
+	trimOutbox(&st, 10, 50)
+	if st.Records == nil || len(st.Records) != 0 {
+		t.Fatalf("nil records: %#v", st.Records)
+	}
+	// Unsorted under caps gets sorted by Created then seq.
+	st.Records = []*OutboxRecord{mk("a", 3, 2*time.Second), mk("a", 1, 0), mk("a", 2, 0)}
+	trimOutbox(&st, 10, 50)
+	if st.Records[0].ID != "a-1" || st.Records[1].ID != "a-2" || st.Records[2].ID != "a-3" {
+		t.Fatalf("unsorted order: %+v", st.Records)
+	}
+	// Per-target and total caps applied together.
+	st.Records = []*OutboxRecord{
+		mk("a", 1, 1*time.Second),
+		mk("a", 2, 2*time.Second),
+		mk("a", 3, 3*time.Second),
+		mk("b", 4, 4*time.Second),
+		mk("b", 5, 5*time.Second),
+		mk("b", 6, 6*time.Second),
+	}
+	trimOutbox(&st, 2, 3)
+	if len(st.Records) != 3 || st.Records[0].ID != "a-3" || st.Records[1].ID != "b-5" || st.Records[2].ID != "b-6" {
+		t.Fatalf("trimmed records = %v, want [a-3 b-5 b-6]", st.Records)
 	}
 }
