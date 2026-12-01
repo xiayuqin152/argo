@@ -142,7 +142,7 @@ func (h *Hub) askUser(ctx context.Context, c Caller, tab string, args map[string
 		h.askChanged()
 	}
 	h.activity(c, tab, "ask-user")
-	result, _, _, _, err := h.command(ctx, c, tab, "ask-user", args, duration)
+	out, _, _, _, err := h.command(ctx, c, tab, "ask-user", args, duration)
 	if err != nil {
 		var f *Fault
 		if errors.As(err, &f) && (f.Code == "timeout" || f.Code == "tab_not_found" || f.Code == "cancelled") {
@@ -150,9 +150,8 @@ func (h *Hub) askUser(ctx context.Context, c Caller, tab string, args map[string
 		}
 		return nil, err
 	}
-	var out map[string]any
-	if err := decode(result, &out); err != nil {
-		return nil, failed("用户协助结果无效：%v", err)
+	if out == nil {
+		out = map[string]any{}
 	}
 	// A client that predates `point` ignores it and says nothing: do not leave
 	// the Agent believing the user was shown the control.

@@ -63,7 +63,7 @@ func layoutOf(f file) ProjectLayout {
 func (s *Store) ProjectLayout() (ProjectLayout, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, err := s.read()
+	f, _, err := s.loadWorkspaces(false)
 	if err != nil {
 		return ProjectLayout{}, err
 	}

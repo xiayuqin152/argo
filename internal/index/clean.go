@@ -1,6 +1,9 @@
 package index
 
-import "unicode/utf8"
+import (
+	"bytes"
+	"unicode/utf8"
+)
 
 // syntax describes the comment and string-literal lexemes of a language so
 // that blank can hide them before the line rules run. Hiding them removes
@@ -219,22 +222,24 @@ func decodeRuneAt(b []byte, i int) (rune, int) {
 	return r, size
 }
 
+var nlBytes = []byte{'\n'}
+
 // lines splits b into lines without the trailing newline and returns the
 // byte offset of each line start.
 func lines(b []byte) ([][]byte, []int) {
-	var ls [][]byte
-	var starts []int
+	n := bytes.Count(b, nlBytes) + 1
+	ls := make([][]byte, 0, n)
+	starts := make([]int, 0, n)
 	start := 0
-	for i, c := range b {
-		if c == '\n' {
-			ls = append(ls, b[start:i])
+	for {
+		idx := bytes.IndexByte(b[start:], '\n')
+		if idx < 0 {
+			ls = append(ls, b[start:])
 			starts = append(starts, start)
-			start = i + 1
+			return ls, starts
 		}
-	}
-	if start <= len(b) {
-		ls = append(ls, b[start:])
+		ls = append(ls, b[start:start+idx])
 		starts = append(starts, start)
+		start += idx + 1
 	}
-	return ls, starts
 }

@@ -32,6 +32,7 @@ type cscope struct {
 	kind    cscopeKind
 	name    string // "" for anonymous namespaces/types
 	typedef bool   // opened by "typedef struct ... {"
+	cont    string
 }
 
 var cppNonNames = map[string]bool{
@@ -53,7 +54,10 @@ var cppNonNames = map[string]bool{
 func extractCPP(e *emitter, src []byte, objc bool) {
 	clean := blank(src, cSyntax)
 	clean = cppPreprocess(e, clean)
-	hasObjC := objc || bytes.Contains(clean, []byte("@interface")) || bytes.Contains(clean, []byte("@implementation")) || bytes.Contains(clean, []byte("@protocol"))
+	hasObjC := objc
+	if !hasObjC && bytes.IndexByte(clean, '@') >= 0 {
+		hasObjC = bytes.Contains(clean, []byte("@interface")) || bytes.Contains(clean, []byte("@implementation")) || bytes.Contains(clean, []byte("@protocol"))
+	}
 	if hasObjC {
 		extractObjCLines(e, clean)
 	}
@@ -270,13 +274,20 @@ type cppScanner struct {
 }
 
 func (s *cppScanner) container() string {
-	var parts []string
-	for _, sc := range s.scopes {
-		if sc.name != "" && sc.kind != csExtern {
-			parts = append(parts, sc.name)
-		}
+	if n := len(s.scopes); n > 0 {
+		return s.scopes[n-1].cont
 	}
-	return strings.Join(parts, "::")
+	return ""
+}
+
+func (s *cppScanner) pushScope(sc cscope) {
+	parent := s.container()
+	if sc.name != "" && sc.kind != csExtern {
+		sc.cont = joinScope(parent, sc.name)
+	} else {
+		sc.cont = parent
+	}
+	s.scopes = append(s.scopes, sc)
 }
 
 func (s *cppScanner) inClass() (string, bool) {
@@ -383,10 +394,10 @@ func (s *cppScanner) open(raw []ctok, i int) int {
 				prefix = joinScope(prefix, t.s)
 			}
 		}
-		s.scopes = append(s.scopes, cscope{kind: csNamespace, name: strings.Join(names, "::")})
+		s.pushScope(cscope{kind: csNamespace, name: strings.Join(names, "::")})
 		return i + 1
 	case h[0].s == "extern" && len(h) == 2 && h[1].kind == 's':
-		s.scopes = append(s.scopes, cscope{kind: csExtern})
+		s.pushScope(cscope{kind: csExtern})
 		return i + 1
 	}
 	typedef := false
@@ -413,7 +424,7 @@ func (s *cppScanner) open(raw []ctok, i int) int {
 		if name != "" {
 			s.e.add(name, kind, cont, off)
 		}
-		s.scopes = append(s.scopes, cscope{kind: csClass, name: name, typedef: typedef})
+		s.pushScope(cscope{kind: csClass, name: name, typedef: typedef})
 		return i + 1
 	}
 	if f, ok := s.parseFunc(h, true); ok {
@@ -763,8 +774,42 @@ func (s *cppScanner) variables(h []ctok) {
 		kind = KindField
 	}
 	cont := s.container()
-	// Split into declarators at top-level commas.
-	var parts [][]ctok
+	first := true
+	process := func(part []ctok) bool {
+		isFirst := first
+		first = false
+		// The name is the last identifier before '=', '[', '{', ':' or the end,
+		// outside template brackets.
+		end := len(part)
+		angle := 0
+		for k, t := range part {
+			if t.s == "<" && k > 0 && part[k-1].kind == 'i' {
+				angle++
+			} else if t.s == ">" && angle > 0 {
+				angle--
+			}
+			if angle == 0 && (t.s == "=" || t.s == "[" || t.s == "{" || t.s == ":" || t.s == "(") {
+				end = k
+				break
+			}
+		}
+		if end == 0 {
+			return true
+		}
+		t := part[end-1]
+		if t.kind != 'i' || cppNonNames[t.s] {
+			return true
+		}
+		if isFirst && !cppHasType(part[:end-1]) {
+			return false
+		}
+		if isFirst && end >= 2 && part[end-2].s == "::" {
+			return false // "Foo::bar = 1;" is an assignment or out-of-class static
+		}
+		s.e.add(t.s, kind, cont, t.off)
+		return true
+	}
+	// Stream declarators split at top-level commas.
 	depth := 0
 	begin := 0
 	for k, t := range h {
@@ -783,43 +828,14 @@ func (s *cppScanner) variables(h []ctok) {
 			}
 		case ",":
 			if depth == 0 {
-				parts = append(parts, h[begin:k])
+				if !process(h[begin:k]) {
+					return
+				}
 				begin = k + 1
 			}
 		}
 	}
-	parts = append(parts, h[begin:])
-	for pi, part := range parts {
-		// The name is the last identifier before '=', '[', '{', ':' or the end,
-		// outside template brackets.
-		end := len(part)
-		angle := 0
-		for k, t := range part {
-			if t.s == "<" && k > 0 && part[k-1].kind == 'i' {
-				angle++
-			} else if t.s == ">" && angle > 0 {
-				angle--
-			}
-			if angle == 0 && (t.s == "=" || t.s == "[" || t.s == "{" || t.s == ":" || t.s == "(") {
-				end = k
-				break
-			}
-		}
-		if end == 0 {
-			continue
-		}
-		t := part[end-1]
-		if t.kind != 'i' || cppNonNames[t.s] {
-			continue
-		}
-		if pi == 0 && !cppHasType(part[:end-1]) {
-			return
-		}
-		if pi == 0 && end >= 2 && part[end-2].s == "::" {
-			return // "Foo::bar = 1;" is an assignment or out-of-class static
-		}
-		s.e.add(t.s, kind, cont, t.off)
-	}
+	process(h[begin:])
 }
 
 // enumerators records the enumerators between toks[from] and toks[to].

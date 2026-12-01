@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -728,5 +729,76 @@ func TestLeaderExitEndsTheRestOfTheProcessGroup(t *testing.T) {
 			t.Fatal("a SIGHUP-ignoring job outlived its shell")
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestListProbesTerminalsConcurrentlyAndSorts(t *testing.T) {
+	t.Parallel()
+	s := NewServer()
+	s.backend = nil
+
+	// Empty list preserves non-nil slice for JSON [].
+	empty := s.request(Request{Op: "list"})
+	if !empty.OK || empty.Terminals == nil || len(empty.Terminals) != 0 {
+		t.Fatalf("empty list = %+v", empty)
+	}
+
+	const total = 12
+	var cur, peak atomic.Int32
+	base := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < total; i++ {
+		id := "t" + strconv.Itoa(i)
+		dir := "/work/" + id
+		s.terms[id] = &terminal{
+			meta: Info{
+				ID:      id,
+				CWD:     "/start",
+				Alive:   true,
+				Created: base.Add(time.Duration(total-i) * time.Second),
+			},
+			cwd: cwdLookup{
+				proc: func(int) string {
+					n := cur.Add(1)
+					for {
+						prev := peak.Load()
+						if n <= prev || peak.CompareAndSwap(prev, n) {
+							break
+						}
+					}
+					time.Sleep(15 * time.Millisecond)
+					cur.Add(-1)
+					return dir
+				},
+			},
+		}
+	}
+	// A removing terminal must be excluded by both list and lookup.
+	s.terms["removing"] = &terminal{
+		meta:     Info{ID: "removing", Alive: true, Created: base},
+		removing: true,
+	}
+
+	if _, err := s.lookup("removing"); err == nil {
+		t.Fatal("lookup returned removing terminal")
+	}
+	if _, err := s.lookup("missing"); err == nil {
+		t.Fatal("lookup returned missing terminal")
+	}
+	if got, err := s.lookup("t0"); err != nil || got.meta.ID != "t0" {
+		t.Fatalf("lookup(t0) = %v, %v", got, err)
+	}
+
+	resp := s.request(Request{Op: "list"})
+	if !resp.OK || len(resp.Terminals) != total {
+		t.Fatalf("list = ok:%v len:%d err:%q", resp.OK, len(resp.Terminals), resp.Error)
+	}
+	if p := peak.Load(); p < 2 || p > 8 {
+		t.Fatalf("peak concurrent list probes = %d, want in [2, 8]", p)
+	}
+	for i, info := range resp.Terminals {
+		wantID := "t" + strconv.Itoa(total-1-i)
+		if info.ID != wantID || info.CwdNow != "/work/"+wantID {
+			t.Fatalf("index %d: got id=%q cwd=%q, want id=%q cwd=%q", i, info.ID, info.CwdNow, wantID, "/work/"+wantID)
+		}
 	}
 }

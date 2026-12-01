@@ -505,3 +505,165 @@ func TestSourcesPerTranscript(t *testing.T) {
 		}
 	}
 }
+
+func TestSpeedZeroAllocAndParityWithModels(t *testing.T) {
+	m := NewMeter()
+	feed(t, m, "claude", transcript(t, "a.jsonl",
+		user(0), assistant(2, "a1", "model-a", 200, 0),
+		user(10), assistant(20, "a2", "model-a", 500, 0),
+		user(30), assistant(35, "b1", "model-b", 1000, 0),
+	), at(40))
+	// Estimated request must be excluded from both speed and models.
+	m.requests["est"] = &Request{
+		Key: "est", Source: "est", CLI: "claude", Model: "model-a",
+		Start: at(20), End: at(30), Output: 9999, StartEstimated: true,
+	}
+
+	now := at(40)
+	stats := m.models(now)
+	for _, model := range []string{"model-a", "model-b", "unknown-model", ""} {
+		got := m.speed(model, now)
+		want := stats.speed(model)
+		if !near(got, want) {
+			t.Fatalf("speed(%q) = %v, want %v", model, got, want)
+		}
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if m.speed("model-a", now) <= 0 {
+			t.Fatal("speed <= 0")
+		}
+	}); allocs != 0 {
+		t.Fatalf("m.speed allocs = %v, want 0", allocs)
+	}
+}
+
+func TestPruneClearsStaleOpenAndRunningSkipsModels(t *testing.T) {
+	m := NewMeter()
+	feed(t, m, "claude", transcript(t, "hist.jsonl",
+		user(0), assistant(10, "h1", "claude-opus-5-5", 1000, 0)), at(10))
+
+	now := at(1000)
+	m.sources["stale"] = &source{
+		cli:  "claude",
+		open: &pending{start: now.Add(-stallMax - time.Second), model: "claude-opus-5-5"},
+	}
+	m.sources["boundary"] = &source{
+		cli:  "claude",
+		open: &pending{start: now.Add(-stallMax), model: "claude-opus-5-5"},
+	}
+	m.sources["future"] = &source{
+		cli:  "claude",
+		open: &pending{start: now.Add(2 * time.Second), model: "claude-opus-5-5"},
+	}
+
+	// Only stale + future open entries: running(now) must skip models(now) (zero allocs).
+	delete(m.sources, "boundary")
+	if allocs := testing.AllocsPerRun(50, func() {
+		running, stats := m.running(now)
+		if len(running) != 0 || stats.byModel != nil {
+			t.Fatalf("running with only stale/future open = %+v, %+v", running, stats)
+		}
+	}); allocs != 0 {
+		t.Fatalf("running(now) with only stale open allocated %v times, want 0", allocs)
+	}
+
+	// Restore boundary entry and verify Prune clears only > stallMax.
+	m.sources["boundary"] = &source{
+		cli:  "claude",
+		open: &pending{start: now.Add(-stallMax), model: "claude-opus-5-5"},
+	}
+	m.Prune(now)
+	if m.sources["stale"].open != nil {
+		t.Fatal("Prune did not clear open call older than stallMax")
+	}
+	if m.sources["boundary"].open == nil {
+		t.Fatal("Prune cleared open call at exact stallMax")
+	}
+	if m.sources["future"].open == nil {
+		t.Fatal("Prune cleared future-started open call")
+	}
+}
+
+func TestSpreadEdgeCases(t *testing.T) {
+	step := 10 * time.Second
+	start := at(100)
+	refSpread := func(n int, a, b time.Time, output float64) []float64 {
+		out := make([]float64, n)
+		if output == 0 || n == 0 {
+			return out
+		}
+		if !b.After(a) {
+			if i := int(b.Sub(start) / step); !b.Before(start) && i < n {
+				out[i] += output
+			}
+			return out
+		}
+		dur := b.Sub(a).Seconds()
+		for i := 0; i < n; i++ {
+			lo := start.Add(time.Duration(i) * step)
+			if v := output * overlap(a, b, lo, lo.Add(step)) / dur; v > 0 {
+				out[i] += v
+			}
+		}
+		return out
+	}
+
+	cases := []struct {
+		name   string
+		n      int
+		a, b   time.Time
+		output float64
+	}{
+		{"empty_buckets", 0, at(100), at(110), 100},
+		{"zero_output", 5, at(100), at(150), 0},
+		{"before_start_gt_step", 5, at(70), at(85), 100},
+		{"before_start_within_step", 5, at(92), at(99), 100},
+		{"after_end", 5, at(150), at(170), 100},
+		{"single_bucket_first_eq_last", 5, at(112), at(118), 60},
+		{"adjacent_buckets_first_plus_1_eq_last", 5, at(115), at(125), 100},
+		{"interior_buckets", 5, at(105), at(145), 400},
+		{"spanning_both_edges", 5, at(80), at(180), 1000},
+		{"exact_bucket_boundary", 5, at(110), at(120), 100},
+		{"zero_duration_point", 5, at(120), at(120), 50},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := refSpread(tc.n, tc.a, tc.b, tc.output)
+			gotTotal := make([]float64, tc.n)
+			gotLine := make([]float64, tc.n)
+			spread(gotTotal, gotLine, start, step, tc.a, tc.b, tc.output)
+			gotNoLine := make([]float64, tc.n)
+			spread(gotNoLine, nil, start, step, tc.a, tc.b, tc.output)
+			for i := 0; i < tc.n; i++ {
+				if !near(gotTotal[i], want[i]) || !near(gotLine[i], want[i]) || !near(gotNoLine[i], want[i]) {
+					t.Fatalf("bucket %d: total=%v line=%v noLine=%v, want=%v", i, gotTotal[i], gotLine[i], gotNoLine[i], want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestHistoryShortRangeMatchesRateAndNonNilEmptySlices(t *testing.T) {
+	m := NewMeter()
+	// Call completed at t=94, which is before since=96 but inside (now-10s, now] = (90, 100].
+	feed(t, m, "claude", transcript(t, "a.jsonl",
+		user(90), assistant(94, "c1", "claude-opus-5-5", 400, 0)), at(100))
+
+	now := at(100)
+	want := m.Rate(now)
+	want.Rate, want.Estimated = round1(want.Rate), round1(want.Estimated)
+	h := m.history(at(96), now, time.Second, DimNone, nil, true)
+	if h.Rate != want {
+		t.Fatalf("history Rate = %+v, want %+v", h.Rate, want)
+	}
+	// No call completed in [96, 100], yet JSON slices must stay non-nil [].
+	if h.Lines == nil || len(h.Lines) != 0 {
+		t.Fatalf("h.Lines = %#v, want non-nil empty slice", h.Lines)
+	}
+	if h.Speeds == nil || len(h.Speeds) != 0 {
+		t.Fatalf("h.Speeds = %#v, want non-nil empty slice", h.Speeds)
+	}
+	if h.ByModel == nil || *h.ByModel == nil || len(*h.ByModel) != 0 {
+		t.Fatalf("h.ByModel = %#v, want non-nil pointer to non-nil empty slice", h.ByModel)
+	}
+}

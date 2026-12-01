@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -81,11 +82,53 @@ func parseMark(text string, off int64, cwd string) (oscMark, bool) {
 // blockLog is a terminal's command blocks, oldest first; guarded by
 // terminal.mu.
 type blockLog struct {
+	backing      []Block
 	list         []Block
 	seq          int64
 	command      string // OSC 133;E text waiting for the next C
 	captureState string // losses observed by ptyd for that E
 	sourceState  string // optional shell capture report following that E
+}
+
+func (l *blockLog) drop(n int) {
+	if n <= 0 {
+		return
+	}
+	if n >= len(l.list) {
+		clear(l.list)
+		l.list = l.list[:0]
+		return
+	}
+	clear(l.list[:n])
+	l.list = l.list[n:]
+}
+
+func (l *blockLog) appendBlock(b Block) *Block {
+	if len(l.list) == cap(l.list) {
+		n := len(l.list)
+		if n <= cap(l.backing)*2/3 && cap(l.backing) > n {
+			off := cap(l.backing) - cap(l.list)
+			l.backing = l.backing[:cap(l.backing)]
+			copy(l.backing, l.list)
+			clear(l.backing[max(n, off):])
+			l.list = l.backing[:n]
+			l.list = append(l.list, b)
+			return &l.list[len(l.list)-1]
+		}
+		if cap(l.list) < cap(l.backing) {
+			next := make([]Block, n+1, n+n/2+1)
+			copy(next, l.list)
+			next[n] = b
+			l.backing = next[:cap(next)]
+			l.list = next
+			return &l.list[n]
+		}
+		l.list = append(l.list, b)
+		l.backing = l.list[:cap(l.list)]
+		return &l.list[len(l.list)-1]
+	}
+	l.list = append(l.list, b)
+	return &l.list[len(l.list)-1]
 }
 
 func (l *blockLog) commandTextState() string {
@@ -130,8 +173,7 @@ func (l *blockLog) apply(m oscMark, now time.Time) []Block {
 			b.Prompt = m.off
 		} else {
 			l.seq++
-			l.list = append(l.list, Block{Seq: l.seq, State: "prompt", Prompt: m.off})
-			b = last()
+			b = l.appendBlock(Block{Seq: l.seq, State: "prompt", Prompt: m.off})
 		}
 		l.command, l.captureState, l.sourceState = "", "", ""
 		changed = append(changed, b.copy())
@@ -144,8 +186,7 @@ func (l *blockLog) apply(m oscMark, now time.Time) []Block {
 			// Output with no prompt mark before it (a shell integration of
 			// its own that only sends C and D).
 			l.seq++
-			l.list = append(l.list, Block{Seq: l.seq})
-			b = last()
+			b = l.appendBlock(Block{Seq: l.seq})
 		}
 		at := now.UTC()
 		b.State, b.Start, b.Started, b.CWD, b.Command = "running", m.off, &at, m.cwd, l.command
@@ -168,7 +209,7 @@ func (l *blockLog) apply(m oscMark, now time.Time) []Block {
 		changed = append(changed, b.copy())
 	}
 	if len(l.list) > maxBlocks {
-		l.list = append(l.list[:0], l.list[len(l.list)-maxBlocks:]...)
+		l.drop(len(l.list) - maxBlocks)
 	}
 	return changed
 }
@@ -181,8 +222,14 @@ func (l *blockLog) prune(start int64) {
 		i++
 	}
 	if i > 0 {
-		l.list = append(l.list[:0], l.list[i:]...)
+		l.drop(i)
 	}
+}
+
+type blockMeta struct {
+	exit     int
+	started  time.Time
+	duration int64
 }
 
 // since lists copies of the blocks that reach offset start or later, oldest
@@ -204,9 +251,34 @@ func (l *blockLog) since(start int64) []Block {
 		i--
 		n++
 	}
-	var out []Block
-	for _, b := range l.list[i:] {
-		out = append(out, b.copy())
+	if n == 0 {
+		return nil
+	}
+	out := make([]Block, n)
+	var meta []blockMeta
+	src := l.list[i:]
+	for j := range src {
+		b := &src[j]
+		c := *b
+		if b.Exit != nil || b.Started != nil || b.Duration != nil {
+			if meta == nil {
+				meta = make([]blockMeta, n)
+			}
+			m := &meta[j]
+			if b.Exit != nil {
+				m.exit = *b.Exit
+				c.Exit = &m.exit
+			}
+			if b.Started != nil {
+				m.started = *b.Started
+				c.Started = &m.started
+			}
+			if b.Duration != nil {
+				m.duration = *b.Duration
+				c.Duration = &m.duration
+			}
+		}
+		out[j] = c
 	}
 	return out
 }
@@ -259,15 +331,56 @@ func cleanCommand(s string) (string, string) {
 	return s, state
 }
 
+func isASCIISpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r'
+}
+
 // commandWord is the first word a shell command starts with, skipping leading
 // VAR=value assignments. It is metadata only: the command text is untrusted
 // terminal output and is never executed by ptyd.
 func commandWord(command string) string {
-	for _, f := range strings.Fields(command) {
-		if i := strings.IndexByte(f, '='); i > 0 {
+	i, n := 0, len(command)
+	for i < n {
+		for i < n {
+			c := command[i]
+			if c < utf8.RuneSelf {
+				if !isASCIISpace(c) {
+					break
+				}
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(command[i:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			i += size
+		}
+		if i >= n {
+			return ""
+		}
+		start := i
+		for i < n {
+			c := command[i]
+			if c < utf8.RuneSelf {
+				if isASCIISpace(c) {
+					break
+				}
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(command[i:])
+			if unicode.IsSpace(r) {
+				break
+			}
+			i += size
+		}
+		f := command[start:i]
+		if eq := strings.IndexByte(f, '='); eq > 0 {
 			ok := true
-			for _, r := range f[:i] {
-				if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+			for k := 0; k < eq; k++ {
+				c := f[k]
+				if !(c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
 					ok = false
 					break
 				}
@@ -287,11 +400,14 @@ func commandWord(command string) string {
 // applyMarksLocked turns the marks of the last Feed into block updates,
 // each queued to the attached clients at the offset where it happened.
 func (t *terminal) applyMarksLocked(marks []oscMark) []Event {
+	return t.applyMarksAtLocked(marks, time.Now())
+}
+
+func (t *terminal) applyMarksAtLocked(marks []oscMark, now time.Time) []Event {
 	var failures []Event
 	if len(marks) == 0 {
 		return nil
 	}
-	now := time.Now()
 	for _, m := range marks {
 		for _, b := range t.blocks.apply(m, now) {
 			if b.State == "running" && b.Command != "" {

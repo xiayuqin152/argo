@@ -91,3 +91,96 @@ func TestPIDsAndRead(t *testing.T) {
 		t.Fatal("reaped process read as alive")
 	}
 }
+
+func TestParseProcStatAndHelpers(t *testing.T) {
+	line := []byte("1234 (my (weird) proc) S 100 200 300 34816 -1 4194304 1 2 3 4 55 45 0 0 20 0 1 0 987654321 1024 10\n")
+	ps, ok := parseProcStat(line)
+	if !ok || ps.fields != 20 {
+		t.Fatalf("parseProcStat = %+v %v", ps, ok)
+	}
+	if string(ps.comm) != "my (weird) proc" || ps.zombie ||
+		ps.ppid != 100 || ps.pgid != 200 || ps.session != 300 ||
+		ps.tty != 34816 || ps.tpgid != -1 || ps.cpuTicks != 100 ||
+		string(ps.start) != "987654321" {
+		t.Fatalf("unexpected procStat: %+v", ps)
+	}
+
+	zline := []byte("42 (defunct) Z 1 2 3 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 111\n")
+	zps, ok := parseProcStat(zline)
+	if !ok || !zps.zombie || string(zps.comm) != "defunct" || zps.tpgid != -1 {
+		t.Fatalf("zombie parseProcStat = %+v %v", zps, ok)
+	}
+
+	if parseIntBytes([]byte("-1")) != -1 || parseIntBytes([]byte("42")) != 42 ||
+		parseIntBytes([]byte("99999999999999999999999")) != 0 || parseIntBytes([]byte("12a")) != 0 {
+		t.Fatal("parseIntBytes edge cases failed")
+	}
+	if parseUintBytes([]byte("12345")) != 12345 || parseUintBytes([]byte("99999999999999999999999")) != 0 ||
+		parseUintBytes([]byte("-1")) != 0 {
+		t.Fatal("parseUintBytes edge cases failed")
+	}
+
+	if pid, ok := parsePositivePIDBytes([]byte("12345\x00\x00")); !ok || pid != 12345 {
+		t.Fatalf("parsePositivePIDBytes(12345) = %d %v", pid, ok)
+	}
+	for _, bad := range [][]byte{[]byte(""), []byte("self\x00"), []byte(".\x00"), []byte("0\x00"), []byte("12a\x00"), []byte("99999999999999999999999\x00")} {
+		if pid, ok := parsePositivePIDBytes(bad); ok {
+			t.Fatalf("parsePositivePIDBytes(%q) = %d, want false", bad, pid)
+		}
+	}
+
+	status := []byte("Name:\tbash\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n")
+	if uid, ok := parseUIDFromStatus(status); !ok || uid != 1000 {
+		t.Fatalf("parseUIDFromStatus = %d %v", uid, ok)
+	}
+	if _, ok := parseUIDFromStatus([]byte("Name:\tbash\nState:\tS\n")); ok {
+		t.Fatal("parseUIDFromStatus matched absent Uid")
+	}
+	if _, ok := parseUIDFromStatus([]byte("Uid:1000\n")); ok {
+		t.Fatal("parseUIDFromStatus matched malformed Uid line without separator")
+	}
+}
+
+func TestStatZombieDoesNotStall(t *testing.T) {
+	z := exec.Command("true")
+	if err := z.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer z.Wait()
+	pid := z.Process.Pid
+	waitFor(t, 5*time.Second, "zombie", func() bool { return Zombie(pid) })
+
+	start := time.Now()
+	st, ok := Stat(pid)
+	elapsed := time.Since(start)
+	if ok {
+		t.Fatalf("Stat(zombie) ok = true, want false: %+v", st)
+	}
+	if !st.Zombie || st.PID != pid || st.PPID != os.Getpid() || st.Start != "" || st.UID != uint32(os.Getuid()) {
+		t.Fatalf("Stat(zombie) metadata = %+v", st)
+	}
+	if elapsed >= 40*time.Millisecond {
+		t.Fatalf("Stat(zombie) stalled for %v (want < 40ms)", elapsed)
+	}
+	if _, _, _, ok := Observe(pid); ok {
+		t.Fatal("Observe(zombie) returned ok = true")
+	}
+}
+
+func TestStartMatchesLinuxAndObserve(t *testing.T) {
+	pid := os.Getpid()
+	s := Start(pid)
+	if s == "" {
+		t.Fatal("Start(self) is empty")
+	}
+	if !startMatchesLinux(pid, s) {
+		t.Fatalf("startMatchesLinux(self, %q) = false", s)
+	}
+	if startMatchesLinux(pid, s+"0") {
+		t.Fatal("startMatchesLinux matched wrong token")
+	}
+	gotStart, cwd, fds, ok := Observe(pid)
+	if !ok || gotStart != s || cwd == "" || len(fds) == 0 {
+		t.Fatalf("Observe(self) = start=%q cwd=%q fds=%d ok=%v", gotStart, cwd, len(fds), ok)
+	}
+}

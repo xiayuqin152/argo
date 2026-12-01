@@ -2,6 +2,7 @@ package extmgr
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -517,6 +518,11 @@ func (m *Manager) BuildSource(ctx context.Context) <-chan []notify.BuildRecord {
 	return out
 }
 
+var sseDataPrefix = []byte("data:")
+
+// streamSSE streams Server-Sent Events from endpoint.
+// The data slice passed to onData aliases the scanner's internal buffer and
+// must not be retained after onData returns.
 func (e *Extension) streamSSE(ctx context.Context, endpoint string, onData func([]byte)) error {
 	client, ok := e.runningClient()
 	if !ok {
@@ -538,9 +544,8 @@ func (e *Extension) streamSSE(ctx context.Context, endpoint string, onData func(
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
 	for sc.Scan() {
-		line := sc.Text()
-		if payload, ok := strings.CutPrefix(line, "data:"); ok {
-			onData([]byte(strings.TrimSpace(payload)))
+		if payload, ok := bytes.CutPrefix(sc.Bytes(), sseDataPrefix); ok {
+			onData(bytes.TrimSpace(payload))
 		}
 	}
 	return sc.Err()
@@ -840,15 +845,24 @@ func mapMRError(kind, msg string) error {
 	}
 }
 
-func (b *extMRBackend) rpc(ctx context.Context, payload any, out any) error {
+type mrEnvelope struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error"`
+	Kind  string `json:"kind"`
+}
+
+func (e *mrEnvelope) mrError() (string, string) {
+	return e.Kind, e.Error
+}
+
+type mrResponse interface {
+	mrError() (kind, msg string)
+}
+
+func (b *extMRBackend) rpc(ctx context.Context, payload any, out mrResponse) error {
 	ext := b.ext()
 	if ext == nil {
 		return review.ErrNoMR
-	}
-	var env struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
-		Kind  string `json:"kind"`
 	}
 	client, ok := ext.runningClient()
 	if !ok {
@@ -858,7 +872,7 @@ func (b *extMRBackend) rpc(ctx context.Context, payload any, out any) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://ext.local/_ext/mr", strings.NewReader(string(rawReq)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://ext.local/_ext/mr", bytes.NewReader(rawReq))
 	if err != nil {
 		return err
 	}
@@ -872,16 +886,26 @@ func (b *extMRBackend) rpc(ctx context.Context, payload any, out any) error {
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return err
+	if out == nil {
+		var env mrEnvelope
+		out = &env
 	}
-	if env.Error != "" {
-		return mapMRError(env.Kind, env.Error)
+	unmarshalErr := json.Unmarshal(raw, out)
+	if kind, msg := out.mrError(); msg != "" {
+		return mapMRError(kind, msg)
 	}
-	if out != nil {
-		return json.Unmarshal(raw, out)
+	return unmarshalErr
+}
+
+func (b *extMRBackend) rpcRaw(ctx context.Context, payload any) (json.RawMessage, error) {
+	var res struct {
+		mrEnvelope
+		Raw json.RawMessage `json:"raw"`
 	}
-	return nil
+	if err := b.rpc(ctx, payload, &res); err != nil {
+		return nil, err
+	}
+	return res.Raw, nil
 }
 
 func (b *extMRBackend) Enabled() bool {
@@ -891,6 +915,7 @@ func (b *extMRBackend) Enabled() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 	var res struct {
+		mrEnvelope
 		Enabled bool `json:"enabled"`
 	}
 	if err := b.rpc(ctx, map[string]any{"op": "enabled"}, &res); err != nil {
@@ -903,67 +928,88 @@ func (b *extMRBackend) ParseMR(s string) (review.MRRef, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	var res struct {
+		mrEnvelope
 		Ref review.MRRef `json:"ref"`
 	}
-	err := b.rpc(ctx, map[string]any{"op": "parse", "input": s}, &res)
-	return res.Ref, err
+	if err := b.rpc(ctx, map[string]any{"op": "parse", "input": s}, &res); err != nil {
+		return review.MRRef{}, err
+	}
+	return res.Ref, nil
 }
 
 func (b *extMRBackend) ReadMR(ctx context.Context, r review.MRRef, kind review.MRReadKind, refresh bool) (review.MRReadResult, error) {
 	var res struct {
+		mrEnvelope
 		Raw      json.RawMessage `json:"raw"`
 		Info     review.MRInfo   `json:"info"`
 		Identity string          `json:"identity"`
 	}
-	err := b.rpc(ctx, map[string]any{"op": "read", "ref": r, "kind": kind, "refresh": refresh}, &res)
-	return review.MRReadResult{Raw: res.Raw, Info: res.Info, Identity: res.Identity}, err
+	if err := b.rpc(ctx, map[string]any{"op": "read", "ref": r, "kind": kind, "refresh": refresh}, &res); err != nil {
+		return review.MRReadResult{}, err
+	}
+	return review.MRReadResult{Raw: res.Raw, Info: res.Info, Identity: res.Identity}, nil
 }
 
 func (b *extMRBackend) Identity(ctx context.Context) (string, error) {
 	var res struct {
+		mrEnvelope
 		Identity string `json:"identity"`
 	}
-	err := b.rpc(ctx, map[string]any{"op": "identity"}, &res)
-	return res.Identity, err
+	if err := b.rpc(ctx, map[string]any{"op": "identity"}, &res); err != nil {
+		return "", err
+	}
+	return res.Identity, nil
 }
 
 func (b *extMRBackend) Get(ctx context.Context, r review.MRRef) (json.RawMessage, review.MRInfo, error) {
 	var res struct {
+		mrEnvelope
 		Raw  json.RawMessage `json:"raw"`
 		Info review.MRInfo   `json:"info"`
 	}
-	err := b.rpc(ctx, map[string]any{"op": "get", "ref": r}, &res)
-	return res.Raw, res.Info, err
+	if err := b.rpc(ctx, map[string]any{"op": "get", "ref": r}, &res); err != nil {
+		return nil, review.MRInfo{}, err
+	}
+	return res.Raw, res.Info, nil
 }
 
 func (b *extMRBackend) Files(ctx context.Context, r review.MRRef) (json.RawMessage, error) {
-	var res struct{ Raw json.RawMessage `json:"raw"` }
-	err := b.rpc(ctx, map[string]any{"op": "files", "ref": r}, &res)
-	return res.Raw, err
+	return b.rpcRaw(ctx, map[string]any{"op": "files", "ref": r})
 }
 
 func (b *extMRBackend) Comments(ctx context.Context, r review.MRRef) (json.RawMessage, error) {
-	var res struct{ Raw json.RawMessage `json:"raw"` }
-	err := b.rpc(ctx, map[string]any{"op": "comments", "ref": r}, &res)
-	return res.Raw, err
+	return b.rpcRaw(ctx, map[string]any{"op": "comments", "ref": r})
 }
 
 func (b *extMRBackend) Draft(ctx context.Context, r review.MRRef, body string, pos review.Position) (string, error) {
-	var res struct{ ID string `json:"id"` }
-	err := b.rpc(ctx, map[string]any{"op": "draft", "ref": r, "body": body, "pos": pos}, &res)
-	return res.ID, err
+	var res struct {
+		mrEnvelope
+		ID string `json:"id"`
+	}
+	if err := b.rpc(ctx, map[string]any{"op": "draft", "ref": r, "body": body, "pos": pos}, &res); err != nil {
+		return "", err
+	}
+	return res.ID, nil
 }
 
 func (b *extMRBackend) List(ctx context.Context, r review.MRRef) (review.MRListing, error) {
-	var res struct{ Listing review.MRListing `json:"listing"` }
-	err := b.rpc(ctx, map[string]any{"op": "list", "ref": r}, &res)
-	return res.Listing, err
+	var res struct {
+		mrEnvelope
+		Listing review.MRListing `json:"listing"`
+	}
+	if err := b.rpc(ctx, map[string]any{"op": "list", "ref": r}, &res); err != nil {
+		return review.MRListing{}, err
+	}
+	return res.Listing, nil
 }
 
 func (b *extMRBackend) SentBody(body string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	var res struct{ Body string `json:"body"` }
+	var res struct {
+		mrEnvelope
+		Body string `json:"body"`
+	}
 	if err := b.rpc(ctx, map[string]any{"op": "sent_body", "body": body}, &res); err != nil {
 		return body
 	}
@@ -979,25 +1025,17 @@ func (b *extMRBackend) Publish(ctx context.Context, r review.MRRef, body string)
 }
 
 func (b *extMRBackend) Reply(ctx context.Context, r review.MRRef, thread, body string) (json.RawMessage, error) {
-	var res struct{ Raw json.RawMessage `json:"raw"` }
-	err := b.rpc(ctx, map[string]any{"op": "reply", "ref": r, "thread": thread, "body": body}, &res)
-	return res.Raw, err
+	return b.rpcRaw(ctx, map[string]any{"op": "reply", "ref": r, "thread": thread, "body": body})
 }
 
 func (b *extMRBackend) Resolve(ctx context.Context, r review.MRRef, thread string, resolve bool) (json.RawMessage, error) {
-	var res struct{ Raw json.RawMessage `json:"raw"` }
-	err := b.rpc(ctx, map[string]any{"op": "resolve", "ref": r, "thread": thread, "resolve": resolve}, &res)
-	return res.Raw, err
+	return b.rpcRaw(ctx, map[string]any{"op": "resolve", "ref": r, "thread": thread, "resolve": resolve})
 }
 
 func (b *extMRBackend) FileReview(ctx context.Context, r review.MRRef) (json.RawMessage, error) {
-	var res struct{ Raw json.RawMessage `json:"raw"` }
-	err := b.rpc(ctx, map[string]any{"op": "file_review", "ref": r}, &res)
-	return res.Raw, err
+	return b.rpcRaw(ctx, map[string]any{"op": "file_review", "ref": r})
 }
 
 func (b *extMRBackend) SetFileReview(ctx context.Context, r review.MRRef, files []string, viewed bool) (json.RawMessage, error) {
-	var res struct{ Raw json.RawMessage `json:"raw"` }
-	err := b.rpc(ctx, map[string]any{"op": "set_file_review", "ref": r, "files": files, "viewed": viewed}, &res)
-	return res.Raw, err
+	return b.rpcRaw(ctx, map[string]any{"op": "set_file_review", "ref": r, "files": files, "viewed": viewed})
 }

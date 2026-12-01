@@ -23,6 +23,7 @@ func extractPython(e *emitter, src []byte) {
 		indent int
 		name   string
 		class  bool
+		cont   string
 	}
 	var stack []frame
 	depth := 0
@@ -48,47 +49,62 @@ func extractPython(e *emitter, src []byte) {
 		for len(stack) > 0 && stack[len(stack)-1].indent >= ind {
 			stack = stack[:len(stack)-1]
 		}
-		var names []string
-		for _, f := range stack {
-			names = append(names, f.name)
+		cont := ""
+		inClass, inFunc := false, false
+		if n := len(stack); n > 0 {
+			top := stack[n-1]
+			cont = top.cont
+			inClass = top.class
+			inFunc = !top.class
 		}
-		cont := strings.Join(names, ".")
-		inClass := len(stack) > 0 && stack[len(stack)-1].class
-		inFunc := len(stack) > 0 && !stack[len(stack)-1].class
 		base := starts[i] + ind
-		if m := pyDef.FindSubmatchIndex(l); m != nil {
-			name := string(l[m[2]:m[3]])
-			if !inFunc {
-				kind := KindFunction
-				if inClass {
-					kind = KindMethod
+		if hasRE2Word(l, "def") || hasRE2Word(l, "async") {
+			if m := pyDef.FindSubmatchIndex(l); m != nil {
+				name := string(l[m[2]:m[3]])
+				if !inFunc {
+					kind := KindFunction
+					if inClass {
+						kind = KindMethod
+					}
+					e.add(name, kind, cont, base+m[2])
 				}
-				e.add(name, kind, cont, base+m[2])
+				nextCont := name
+				if cont != "" {
+					nextCont = cont + "." + name
+				}
+				stack = append(stack, frame{ind, name, false, nextCont})
+				continue
 			}
-			stack = append(stack, frame{ind, name, false})
-			continue
 		}
-		if m := pyClass.FindSubmatchIndex(l); m != nil {
-			name := string(l[m[2]:m[3]])
-			if !inFunc {
-				e.add(name, KindClass, cont, base+m[2])
+		if hasRE2Word(l, "class") {
+			if m := pyClass.FindSubmatchIndex(l); m != nil {
+				name := string(l[m[2]:m[3]])
+				if !inFunc {
+					e.add(name, KindClass, cont, base+m[2])
+				}
+				nextCont := name
+				if cont != "" {
+					nextCont = cont + "." + name
+				}
+				stack = append(stack, frame{ind, name, true, nextCont})
+				continue
 			}
-			stack = append(stack, frame{ind, name, true})
-			continue
 		}
 		if inFunc {
 			continue
 		}
-		if m := pyAssign.FindSubmatchIndex(l); m != nil {
-			name := string(l[m[2]:m[3]])
-			kind := KindVariable
-			switch {
-			case inClass:
-				kind = KindField
-			case isMacroName(name):
-				kind = KindConstant
+		if eq := bytes.IndexByte(l, '='); eq > 0 && eq+1 < len(l) && l[eq+1] != '=' {
+			if m := pyAssign.FindSubmatchIndex(l); m != nil {
+				name := string(l[m[2]:m[3]])
+				kind := KindVariable
+				switch {
+				case inClass:
+					kind = KindField
+				case isMacroName(name):
+					kind = KindConstant
+				}
+				e.add(name, kind, cont, base+m[2])
 			}
-			e.add(name, kind, cont, base+m[2])
 		}
 	}
 }
@@ -307,7 +323,21 @@ func rustLine(e *emitter, b *braceTracker, l []byte, base int) {
 	}
 	if m := rsItem.FindSubmatchIndex(l); m != nil {
 		name := string(l[m[4]:m[5]])
-		kind := map[string]Kind{"struct": KindStruct, "enum": KindEnum, "union": KindUnion, "trait": KindTrait, "type": KindType, "mod": KindModule}[string(l[m[2]:m[3]])]
+		var kind Kind
+		switch string(l[m[2]:m[3]]) {
+		case "struct":
+			kind = KindStruct
+		case "enum":
+			kind = KindEnum
+		case "union":
+			kind = KindUnion
+		case "trait":
+			kind = KindTrait
+		case "type":
+			kind = KindType
+		case "mod":
+			kind = KindModule
+		}
 		e.add(name, kind, cont, base+m[4])
 		if kind != KindType {
 			b.expect(name, kind, true)
@@ -411,7 +441,19 @@ func thriftLine(e *emitter, b *braceTracker, l []byte, base int) {
 	cont := b.container()
 	top := b.topKind()
 	if m := thriftType.FindSubmatchIndex(l); m != nil {
-		kind := map[string]Kind{"struct": KindStruct, "union": KindUnion, "exception": KindException, "service": KindService, "enum": KindEnum, "senum": KindEnum}[string(l[m[2]:m[3]])]
+		var kind Kind
+		switch string(l[m[2]:m[3]]) {
+		case "struct":
+			kind = KindStruct
+		case "union":
+			kind = KindUnion
+		case "exception":
+			kind = KindException
+		case "service":
+			kind = KindService
+		case "enum", "senum":
+			kind = KindEnum
+		}
 		name := string(l[m[4]:m[5]])
 		e.add(name, kind, cont, base+m[4])
 		b.expect(name, kind, true)
@@ -494,18 +536,22 @@ func protoLine(e *emitter, b *braceTracker, l []byte, base int) {
 	cont := b.container()
 	top := b.topKind()
 	if m := protoType.FindSubmatchIndex(l); m != nil {
-		word := string(l[m[2]:m[3]])
 		name := string(l[m[4]:m[5]])
-		switch word {
+		switch string(l[m[2]:m[3]]) {
 		case "oneof":
 			e.add(name, KindField, cont, base+m[4])
 			b.expect("", KindStruct, true) // oneof members are fields of the message
 		case "extend":
 			b.expect("", KindStruct, true)
-		default:
-			kind := map[string]Kind{"message": KindMessage, "enum": KindEnum, "service": KindService}[word]
-			e.add(name, kind, cont, base+m[4])
-			b.expect(name, kind, true)
+		case "message":
+			e.add(name, KindMessage, cont, base+m[4])
+			b.expect(name, KindMessage, true)
+		case "enum":
+			e.add(name, KindEnum, cont, base+m[4])
+			b.expect(name, KindEnum, true)
+		case "service":
+			e.add(name, KindService, cont, base+m[4])
+			b.expect(name, KindService, true)
 		}
 		return
 	}

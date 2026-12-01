@@ -164,6 +164,22 @@ func TestExtractCPPRules(t *testing.T) {
 			src:  "/* 中文😀 */ int value_after_emoji = 1;\n",
 			want: []string{"1:16 variable value_after_emoji []"},
 		},
+		{
+			name: "multi-declarator variables and first-declarator bailout",
+			path: "x.cpp",
+			src:  "namespace a::b {\nextern \"C\" {\nstruct S { int f1, f2 = 2; };\n}\nint v1 = 1, *v2 = nullptr, v3[4];\nFoo::bar = 1, baz = 2;\nuntyped = 1, other = 2;\n}\n",
+			want: []string{
+				"1:11 namespace a []",
+				"1:14 namespace b [a]",
+				"3:8 struct S [a::b]",
+				"3:16 field f1 [a::b::S]",
+				"3:20 field f2 [a::b::S]",
+				"5:5 variable v1 [a::b]",
+				"5:14 variable v2 [a::b]",
+				"5:28 variable v3 [a::b]",
+			},
+			not: []string{"bar", "baz", "untyped", "other"},
+		},
 	})
 }
 
@@ -175,6 +191,18 @@ func TestExtractOtherRules(t *testing.T) {
 			src:  "def outer():\n    def inner():\n        pass\n    return inner\n",
 			want: []string{"1:5 function outer []"},
 			not:  []string{"inner"},
+		},
+		{
+			name: "python nested class inside def preserves container for class members",
+			path: "x.py",
+			src:  "def outer():\n    class Inner:\n        val: int = 1\n        def method(self):\n            local = 2\n        async def afunc(self):\n            pass\n    x == 1\n",
+			want: []string{
+				"1:5 function outer []",
+				"3:9 field val [outer.Inner]",
+				"4:13 method method [outer.Inner]",
+				"6:19 method afunc [outer.Inner]",
+			},
+			not: []string{"Inner", "local", "x"},
 		},
 		{
 			name: "python continuation lines",
@@ -189,6 +217,33 @@ func TestExtractOtherRules(t *testing.T) {
 			src:  "function outer() {\n  const inner = () => 1;\n  function nested() {}\n}\n",
 			want: []string{"1:10 function outer []"},
 			not:  []string{"inner", "nested"},
+		},
+		{
+			name: "ts export const enum, generator without space, and invalid modifier rejection",
+			path: "x.ts",
+			src: "export const enum Color {\n  Red = 1,\n  Blue,\n}\n" +
+				"declare const enum Flags { A = 1 }\n" +
+				"function*gen() {}\n" +
+				"export default async function*asyncGen() {}\n" +
+				"default const badVar = 1;\n" +
+				"export default abstract class Base {\n" +
+				"  onClick = (x: number) => x;\n" +
+				"  run(a: string) {}\n" +
+				"  count: number;\n" +
+				"}\n",
+			want: []string{
+				"1:19 enum Color []",
+				"2:3 enum_member Red [Color]",
+				"3:3 enum_member Blue [Color]",
+				"5:20 enum Flags []",
+				"6:10 function gen []",
+				"7:31 function asyncGen []",
+				"9:31 class Base []",
+				"10:3 method onClick [Base]",
+				"11:3 method run [Base]",
+				"12:3 property count [Base]",
+			},
+			not: []string{"badVar"},
 		},
 		{
 			name: "markdown fences",

@@ -444,3 +444,114 @@ func TestBashCommandBlocks(t *testing.T) {
 		t.Fatalf("resume snapshot %+v", bt3.snap)
 	}
 }
+
+func TestBlockLogCompactionAndZeroing(t *testing.T) {
+	t.Parallel()
+	var l blockLog
+	t0 := time.Unix(1000, 0)
+	total := maxBlocks*3 + 100
+	for i := int64(1); i <= int64(total); i++ {
+		l.apply(oscMark{kind: 'E', arg: "echo hi"}, t0)
+		l.apply(oscMark{kind: 'C', off: i * 10, cwd: "/tmp"}, t0)
+		l.apply(oscMark{kind: 'D', arg: "0", off: i*10 + 5}, t0.Add(time.Millisecond))
+	}
+	if len(l.list) != maxBlocks {
+		t.Fatalf("len(l.list) = %d, want %d", len(l.list), maxBlocks)
+	}
+	wantFirst := int64(total - maxBlocks + 1)
+	if l.list[0].Seq != wantFirst || l.list[len(l.list)-1].Seq != int64(total) {
+		t.Fatalf("seq range [%d..%d], want [%d..%d]", l.list[0].Seq, l.list[len(l.list)-1].Seq, wantFirst, total)
+	}
+	// Every slot in backing outside l.list must be zeroed so stale pointers are released.
+	off := cap(l.backing) - cap(l.list)
+	for i := 0; i < off; i++ {
+		if l.backing[i] != (Block{}) {
+			t.Fatalf("stale prefix slot %d not zeroed: %+v", i, l.backing[i])
+		}
+	}
+	for i := off + len(l.list); i < len(l.backing); i++ {
+		if l.backing[i] != (Block{}) {
+			t.Fatalf("stale suffix slot %d not zeroed: %+v", i, l.backing[i])
+		}
+	}
+	// Capacity should remain stable during further steady-state appends.
+	steadyCap := cap(l.backing)
+	for i := int64(total + 1); i <= int64(total+maxBlocks*2); i++ {
+		l.apply(oscMark{kind: 'C', off: i * 10, cwd: "/tmp"}, t0)
+		l.apply(oscMark{kind: 'D', arg: "0", off: i*10 + 5}, t0.Add(time.Millisecond))
+	}
+	if cap(l.backing) != steadyCap {
+		t.Fatalf("backing capacity grew in steady state: %d -> %d", steadyCap, cap(l.backing))
+	}
+}
+
+func TestBlockLogSinceSlabCloning(t *testing.T) {
+	var empty blockLog
+	if got := empty.since(0); got != nil {
+		t.Fatalf("empty since = %#v, want nil", got)
+	}
+
+	var promptOnly blockLog
+	promptOnly.apply(oscMark{kind: 'A', off: 10}, time.Unix(100, 0))
+	if allocs := testing.AllocsPerRun(50, func() {
+		got := promptOnly.since(0)
+		if len(got) != 1 || got[0].Exit != nil || got[0].Started != nil || got[0].Duration != nil {
+			t.Fatalf("promptOnly since = %+v", got)
+		}
+	}); allocs > 1 {
+		t.Fatalf("promptOnly since allocs = %v, want <= 1", allocs)
+	}
+
+	var full blockLog
+	t0 := time.Unix(1000, 0)
+	for i := int64(1); i <= snapshotBlocks; i++ {
+		full.apply(oscMark{kind: 'E', arg: "ls"}, t0)
+		full.apply(oscMark{kind: 'C', off: i * 10, cwd: "/w"}, t0)
+		full.apply(oscMark{kind: 'D', arg: "7", off: i*10 + 5}, t0.Add(50*time.Millisecond))
+	}
+	snap := full.since(0)
+	if len(snap) != snapshotBlocks {
+		t.Fatalf("snap len = %d, want %d", len(snap), snapshotBlocks)
+	}
+	*snap[0].Exit = 99
+	*snap[0].Duration = 999
+	if *full.list[0].Exit != 7 || *full.list[0].Duration != 50 || *snap[1].Exit != 7 {
+		t.Fatal("since returned aliased pointer fields")
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		_ = full.since(0)
+	}); allocs > 2 {
+		t.Fatalf("full since allocs = %v, want <= 2", allocs)
+	}
+}
+
+func TestCommandWordParity(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   \t\r\n  ", ""},
+		{"ls -la", "ls"},
+		{"  FOO=1 BAR_2=baz go test ./... ", "go"},
+		{"FOO=1", ""},
+		{" 　VAR=x　git status", "git"},
+		{"a-b=1 foo", "a-b=1"},
+		{"=foo bar", "=foo"},
+		{"é=1 bar", "é=1"},
+		{strings.Repeat("a", 256), strings.Repeat("a", 256)},
+		{strings.Repeat("a", 257), ""},
+	}
+	for _, tc := range cases {
+		if got := commandWord(tc.in); got != tc.want {
+			t.Fatalf("commandWord(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if got := commandWord("  FOO=1 BAR=2 go test ./... "); got != "go" {
+			t.Fatalf("got %q", got)
+		}
+	}); allocs != 0 {
+		t.Fatalf("commandWord allocs = %v, want 0", allocs)
+	}
+}

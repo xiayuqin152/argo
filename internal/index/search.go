@@ -1,8 +1,8 @@
 package index
 
 import (
-	"container/heap"
 	"context"
+	"math"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -95,8 +95,18 @@ func hasPrefixFold(s, ql string) bool {
 }
 
 func indexFold(s, ql string) int {
-	for i := 0; i+len(ql) <= len(s); i++ {
-		if hasPrefixFold(s[i:], ql) {
+	m := len(ql)
+	if m == 0 {
+		return 0
+	}
+	limit := len(s) - m
+	if limit < 0 {
+		return -1
+	}
+	c0 := ql[0]
+	rest := ql[1:]
+	for i := 0; i <= limit; i++ {
+		if lowerByte(s[i]) == c0 && hasPrefixFold(s[i+1:], rest) {
 			return i
 		}
 	}
@@ -104,16 +114,20 @@ func indexFold(s, ql string) int {
 }
 
 func indexBoundaryFold(s, ql string) int {
-	for off := 0; off+len(ql) <= len(s); {
-		i := indexFold(s[off:], ql)
-		if i < 0 {
-			return -1
+	m := len(ql)
+	if m == 0 {
+		return 0
+	}
+	limit := len(s) - m
+	if limit < 0 {
+		return -1
+	}
+	c0 := ql[0]
+	rest := ql[1:]
+	for i := 0; i <= limit; i++ {
+		if lowerByte(s[i]) == c0 && isBoundary(s, i) && hasPrefixFold(s[i+1:], rest) {
+			return i
 		}
-		pos := off + i
-		if isBoundary(s, pos) {
-			return pos
-		}
-		off = pos + 1
 	}
 	return -1
 }
@@ -127,14 +141,20 @@ func indexByteFold(s string, from int, c byte) int {
 	return -1
 }
 
-func isSubsequenceFold(ql, s string) bool {
-	j := 0
-	for i := 0; i < len(s) && j < len(ql); i++ {
-		if lowerByte(s[i]) == ql[j] {
-			j++
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
 		}
 	}
-	return j == len(ql)
+	return true
+}
+
+func containsFold(s, ql string) bool {
+	if isASCII(s) {
+		return indexFold(s, ql) >= 0
+	}
+	return strings.Contains(strings.ToLower(s), ql)
 }
 
 // fuzzyScore scores name against the query q (ql is q lower-cased).
@@ -142,19 +162,38 @@ func isSubsequenceFold(ql, s string) bool {
 // a class, word-boundary hits, consecutive runs, matching case and short
 // names score higher.
 func fuzzyScore(name, q, ql string) (int, bool) {
+	return fuzzyScoreMin(name, q, ql, math.MinInt, nil)
+}
+
+// fuzzyScoreMin scores name against q/ql, pruning tiers whose maximum possible
+// score is strictly below minScore. Equal-score candidates are never pruned so
+// callers can apply exact tie-breaking. lastPos is an optional reusable buffer
+// of length >= len(ql) for subsequence scoring.
+func fuzzyScoreMin(name, q, ql string, minScore int, lastPos []int) (int, bool) {
 	n, m := len(name), len(ql)
 	if m == 0 || m > n {
 		return 0, false
 	}
 	short := 64 - min(n, 64) // shorter names score higher
-	if n == m && hasPrefixFold(name, ql) {
+	if n == m {
+		if minScore > 11000+short || !hasPrefixFold(name, ql) {
+			return 0, false
+		}
 		s := 10000 + short
 		if name == q {
 			s += 1000
 		}
 		return s, true
 	}
+	maxPrefix := 8000 + short + 800
+	maxSubseq := 1000 + short + 92*m
+	if minScore > maxPrefix && minScore > maxSubseq {
+		return 0, false
+	}
 	if hasPrefixFold(name, ql) {
+		if minScore > maxPrefix {
+			return 0, false
+		}
 		s := 8000 + short
 		if strings.HasPrefix(name, q) {
 			s += 500
@@ -168,14 +207,44 @@ func fuzzyScore(name, q, ql string) (int, bool) {
 	// mid-word substring scores like any other subsequence, so "get_ad_list"
 	// beats "TargetAdGetter" for "GetAd". Scan past non-boundary matches so
 	// "ThreadRead" still hits the boundary "Read" after "Th[read]".
+	maxBoundary := 5000 + short + 200
+	if minScore > maxBoundary && minScore > maxSubseq {
+		return 0, false
+	}
 	if i := indexBoundaryFold(name, ql); i >= 0 {
+		if minScore > maxBoundary {
+			return 0, false
+		}
 		s := 5000 + short - min(i, 32)
 		if name[i:i+m] == q {
 			s += 200
 		}
 		return s, true
 	}
-	if !isSubsequenceFold(ql, name) {
+	if minScore > maxSubseq {
+		return 0, false
+	}
+	return subsequenceScore(name, q, ql, short, lastPos)
+}
+
+func subsequenceScore(name, q, ql string, short int, lastPos []int) (int, bool) {
+	n, m := len(name), len(ql)
+	var stackBuf [32]int
+	if cap(lastPos) >= m {
+		lastPos = lastPos[:m]
+	} else if m <= len(stackBuf) {
+		lastPos = stackBuf[:m]
+	} else {
+		lastPos = make([]int, m)
+	}
+	k := m - 1
+	for i := n - 1; i >= 0 && k >= 0; i-- {
+		if lowerByte(name[i]) == ql[k] {
+			lastPos[k] = i
+			k--
+		}
+	}
+	if k >= 0 {
 		return 0, false
 	}
 	s := 1000 + short
@@ -185,8 +254,9 @@ func fuzzyScore(name, q, ql string) (int, bool) {
 		j := indexByteFold(name, pos, c)
 		if !isBoundary(name, j) && j != prev+1 {
 			// Prefer a later word start that still leaves the rest matchable.
-			for b := j + 1; b < n; b++ {
-				if lowerByte(name[b]) == c && isBoundary(name, b) && isSubsequenceFold(ql[k+1:], name[b+1:]) {
+			limit := lastPos[k]
+			for b := j + 1; b <= limit; b++ {
+				if lowerByte(name[b]) == c && isBoundary(name, b) {
 					j = b
 					break
 				}
@@ -241,24 +311,54 @@ type topK struct {
 	hits []hit
 }
 
-func (t *topK) Len() int           { return len(t.hits) }
-func (t *topK) Less(i, j int) bool { return better(t.hits[j], t.hits[i]) }
-func (t *topK) Swap(i, j int)      { t.hits[i], t.hits[j] = t.hits[j], t.hits[i] }
-func (t *topK) Push(x any)         { t.hits = append(t.hits, x.(hit)) }
-func (t *topK) Pop() any {
-	h := t.hits[len(t.hits)-1]
-	t.hits = t.hits[:len(t.hits)-1]
-	return h
+func (t *topK) minScore() int {
+	if len(t.hits) < t.k || len(t.hits) == 0 {
+		return math.MinInt
+	}
+	return t.hits[0].score
+}
+
+func (t *topK) siftUp(j int) {
+	h := t.hits
+	for j > 0 {
+		p := (j - 1) / 2
+		if !better(h[p], h[j]) {
+			break
+		}
+		h[p], h[j] = h[j], h[p]
+		j = p
+	}
+}
+
+func (t *topK) siftDown(i int) {
+	h := t.hits
+	n := len(h)
+	for {
+		j1 := 2*i + 1
+		if j1 >= n || j1 < 0 {
+			break
+		}
+		j := j1
+		if j2 := j1 + 1; j2 < n && better(h[j1], h[j2]) {
+			j = j2
+		}
+		if !better(h[i], h[j]) {
+			break
+		}
+		h[i], h[j] = h[j], h[i]
+		i = j
+	}
 }
 
 func (t *topK) offer(h hit) {
 	if len(t.hits) < t.k {
-		heap.Push(t, h)
+		t.hits = append(t.hits, h)
+		t.siftUp(len(t.hits) - 1)
 		return
 	}
-	if better(h, t.hits[0]) {
+	if len(t.hits) > 0 && better(h, t.hits[0]) {
 		t.hits[0] = h
-		heap.Fix(t, 0)
+		t.siftDown(0)
 	}
 }
 
@@ -315,7 +415,11 @@ func searchSymbols(ctx context.Context, snaps []rootSnap, query string, limit in
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			qualOK := map[string]bool{}
+			var qualOK map[string]bool
+			if qual != "" {
+				qualOK = make(map[string]bool)
+			}
+			lastPos := make([]int, len(ql))
 			for {
 				ci := int(next.Add(1) - 1)
 				if ci >= len(chunks) || ctx.Err() != nil {
@@ -328,14 +432,17 @@ func searchSymbols(ctx context.Context, snaps []rootSnap, query string, limit in
 						if e.mask&qmask != qmask || len(e.name) < len(ql) {
 							continue
 						}
-						s, ok := fuzzyScore(e.name, query, ql)
+						if qual != "" && e.container == "" {
+							continue
+						}
+						s, ok := fuzzyScoreMin(e.name, query, ql, t.minScore(), lastPos)
 						if !ok {
 							continue
 						}
 						if qual != "" {
 							in, seen := qualOK[e.container]
 							if !seen {
-								in = strings.Contains(strings.ToLower(e.container), qualLower)
+								in = containsFold(e.container, qualLower)
 								qualOK[e.container] = in
 							}
 							if !in {

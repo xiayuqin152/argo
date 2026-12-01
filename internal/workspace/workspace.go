@@ -198,6 +198,55 @@ var stateKind = statefile.Register(statefile.Kind{
 // cheap (no git, no directory reads) and must not call the Store.
 type LinkedFunc func(p Project) []Root
 
+type fileStatStamp struct {
+	exists    bool
+	dev       uint64
+	ino       uint64
+	size      int64
+	mtime     int64
+	ctimeSec  int64
+	ctimeNsec int64
+	mode      os.FileMode
+	uid       uint32
+	gid       uint32
+}
+
+func statFileStamp(path string) (fileStatStamp, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fileStatStamp{exists: false}, nil
+		}
+		return fileStatStamp{}, err
+	}
+	stamp := fileStatStamp{
+		exists: true,
+		size:   info.Size(),
+		mtime:  info.ModTime().UnixNano(),
+		mode:   info.Mode(),
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		stamp.dev = uint64(st.Dev)
+		stamp.ino = uint64(st.Ino)
+		stamp.uid = st.Uid
+		stamp.gid = st.Gid
+		stamp.ctimeSec, stamp.ctimeNsec = fileCtime(st)
+	}
+	return stamp, nil
+}
+
+type wsFileCache struct {
+	valid bool
+	stamp fileStatStamp
+	file  file
+}
+
+type tgFileCache struct {
+	valid  bool
+	stamp  fileStatStamp
+	groups taskGroups
+}
+
 // Store is workspaces.json in the config directory. All access goes through
 // one Store per process; writes replace the file atomically.
 type Store struct {
@@ -206,6 +255,13 @@ type Store struct {
 	kind     *statefile.Kind // nil: stateKind (tests add a sample step)
 	linked   LinkedFunc
 	revision uint64 // bumped on every successful write; view caches rebuild on it
+	wsCache  wsFileCache
+	tgCache  tgFileCache
+}
+
+func (s *Store) invalidateCacheLocked() {
+	s.wsCache = wsFileCache{}
+	s.tgCache = tgFileCache{}
 }
 
 // Revision changes on every successful Store write (roots, parent/child
@@ -274,7 +330,22 @@ var _ = statefile.LockText(stateKind.Name, func(path string, fn func() error) er
 		s.mu.Lock()
 		defer s.mu.Unlock()
 	}
-	return fn()
+	err := fn()
+	for _, s := range held {
+		s.invalidateCacheLocked()
+	}
+	return err
+})
+
+var _ = statefile.OnTextRewritten(func() {
+	open.mu.Lock()
+	stores := append([]*Store(nil), open.stores...)
+	open.mu.Unlock()
+	for _, s := range stores {
+		s.mu.Lock()
+		s.invalidateCacheLocked()
+		s.mu.Unlock()
+	}
 })
 
 func (s *Store) stateKind() *statefile.Kind {
@@ -284,22 +355,159 @@ func (s *Store) stateKind() *statefile.Kind {
 	return stateKind
 }
 
-func (s *Store) read() (file, error) {
+func cloneProject(p Project) Project {
+	if p.Roots != nil {
+		roots := make([]Root, len(p.Roots))
+		copy(roots, p.Roots)
+		p.Roots = roots
+	}
+	if p.HiddenTasks != nil {
+		hidden := make([]string, len(p.HiddenTasks))
+		copy(hidden, p.HiddenTasks)
+		p.HiddenTasks = hidden
+	}
+	p.TaskRequirements = maps.Clone(p.TaskRequirements)
+	p.TaskNonces = maps.Clone(p.TaskNonces)
+	if p.ScanRoots != nil {
+		scan := make([]string, len(p.ScanRoots))
+		copy(scan, p.ScanRoots)
+		p.ScanRoots = scan
+	}
+	if p.ExternalWorktrees != nil {
+		ext := make([]ExternalWorktree, len(p.ExternalWorktrees))
+		copy(ext, p.ExternalWorktrees)
+		p.ExternalWorktrees = ext
+	}
+	return p
+}
+
+func cloneWorkspaceRecord(w Workspace) Workspace {
+	if w.Focus != nil {
+		focus := make([]string, len(w.Focus))
+		copy(focus, w.Focus)
+		w.Focus = focus
+	}
+	if w.Links != nil {
+		links := make([]Link, len(w.Links))
+		copy(links, w.Links)
+		w.Links = links
+	}
+	if w.Consults != nil {
+		consults := make([]Consultation, len(w.Consults))
+		for i, c := range w.Consults {
+			if c.Targets != nil {
+				targets := make([]ConsultTarget, len(c.Targets))
+				for j, t := range c.Targets {
+					if t.Replies != nil {
+						replies := make([]ConsultReply, len(t.Replies))
+						copy(replies, t.Replies)
+						t.Replies = replies
+					}
+					targets[j] = t
+				}
+				c.Targets = targets
+			}
+			consults[i] = c
+		}
+		w.Consults = consults
+	}
+	if w.Roots != nil {
+		roots := make([]Root, len(w.Roots))
+		copy(roots, w.Roots)
+		w.Roots = roots
+	}
+	if w.HiddenTasks != nil {
+		hidden := make([]string, len(w.HiddenTasks))
+		copy(hidden, w.HiddenTasks)
+		w.HiddenTasks = hidden
+	}
+	w.TaskRequirements = maps.Clone(w.TaskRequirements)
+	w.TaskOf = maps.Clone(w.TaskOf)
+	w.TaskNonces = maps.Clone(w.TaskNonces)
+	return w
+}
+
+func cloneTaskGroups(tg taskGroups) taskGroups {
+	if tg == nil {
+		return nil
+	}
+	out := make(taskGroups, len(tg))
+	for k, v := range tg {
+		out[k] = maps.Clone(v)
+	}
+	return out
+}
+
+func cloneFileRaw(f file) file {
+	if f.Projects != nil {
+		projects := make([]Project, len(f.Projects))
+		for i, p := range f.Projects {
+			projects[i] = cloneProject(p)
+		}
+		f.Projects = projects
+	}
+	if f.Workspaces != nil {
+		workspaces := make([]Workspace, len(f.Workspaces))
+		for i, w := range f.Workspaces {
+			workspaces[i] = cloneWorkspaceRecord(w)
+		}
+		f.Workspaces = workspaces
+	}
+	if f.Groups != nil {
+		groups := make([]ProjectGroup, len(f.Groups))
+		for i, g := range f.Groups {
+			if g.ProjectIDs != nil {
+				ids := make([]string, len(g.ProjectIDs))
+				copy(ids, g.ProjectIDs)
+				g.ProjectIDs = ids
+			}
+			groups[i] = g
+		}
+		f.Groups = groups
+	}
+	if f.PinnedWorkspaces != nil {
+		pinned := make([]string, len(f.PinnedWorkspaces))
+		copy(pinned, f.PinnedWorkspaces)
+		f.PinnedWorkspaces = pinned
+	}
+	f.linked = nil
+	f.taskOf = nil
+	f.taskOfErr = nil
+	return f
+}
+
+// loadWorkspaces returns a raw, unlabeled, read-only snapshot of workspaces.json
+// under s.mu, plus present == true when a document was loaded. Callers must not
+// mutate slices or maps inside the returned file without cloning.
+func (s *Store) loadWorkspaces(readOnly bool) (file, bool, error) {
+	stamp, statErr := statFileStamp(s.path)
+	if statErr == nil && stamp.exists && stamp.mode.IsRegular() && s.wsCache.valid && s.wsCache.stamp == stamp {
+		return s.wsCache.file, true, nil
+	}
 	k := s.stateKind()
-	empty := file{Version: k.Current, Projects: []Project{}, Workspaces: []Workspace{}, linked: s.linked}
-	doc, err := k.Load(s.path)
+	load := k.Load
+	if readOnly {
+		load = k.LoadReadOnly
+	}
+	doc, err := load(s.path)
 	if err != nil {
-		return file{}, err
+		s.wsCache = wsFileCache{}
+		return file{}, false, err
 	}
 	if doc.Data == nil {
-		return empty, nil
+		s.wsCache = wsFileCache{}
+		return file{Version: k.Current, Projects: []Project{}, Workspaces: []Workspace{}}, false, nil
 	}
 	var f file
 	if err := json.Unmarshal(doc.Data, &f); err != nil {
-		if _, err := k.Reject(s.path, doc, err); err != nil {
-			return file{}, err
+		s.wsCache = wsFileCache{}
+		if readOnly {
+			return file{}, false, err
 		}
-		return empty, nil
+		if _, err := k.Reject(s.path, doc, err); err != nil {
+			return file{}, false, err
+		}
+		return file{Version: k.Current, Projects: []Project{}, Workspaces: []Workspace{}}, false, nil
 	}
 	if f.Workspaces == nil {
 		f.Workspaces = []Workspace{}
@@ -307,10 +515,34 @@ func (s *Store) read() (file, error) {
 	if f.Projects == nil {
 		f.Projects = []Project{}
 	}
-	f = s.isolate(k, f, doc.ReadOnly)
+	f, isolated := s.isolate(k, f, readOnly || doc.ReadOnly)
+	if statErr == nil && stamp.exists && stamp.mode.IsRegular() && doc.From == k.Current && !doc.ReadOnly && doc.Warning == nil && !isolated {
+		if after, err := statFileStamp(s.path); err == nil && after == stamp {
+			s.wsCache = wsFileCache{valid: true, stamp: stamp, file: cloneFileRaw(f)}
+		} else {
+			s.wsCache = wsFileCache{}
+		}
+	} else {
+		s.wsCache = wsFileCache{}
+	}
+	return f, true, nil
+}
+
+func (s *Store) read() (file, error) {
+	k := s.stateKind()
+	raw, present, err := s.loadWorkspaces(false)
+	if err != nil {
+		return file{}, err
+	}
+	if !present {
+		return file{Version: k.Current, Projects: []Project{}, Workspaces: []Workspace{}, linked: s.linked}, nil
+	}
+	f := cloneFileRaw(raw)
 	// An unreadable task-groups.json only loses the manual grouping in
 	// views; SetTaskOf refuses to write over it (taskOfErr).
-	f.taskOf, f.taskOfErr = s.readTaskGroups()
+	tg, tgErr := s.loadTaskGroups(false)
+	f.taskOf = cloneTaskGroups(tg)
+	f.taskOfErr = tgErr
 	for i := range f.Projects {
 		// Display names follow today's checkout metadata, including worktrees
 		// created since registration. Saved paths remain the identities.
@@ -324,7 +556,7 @@ func (s *Store) read() (file, error) {
 // id, a workspace of a project that is gone) out of the file, so one bad
 // record never makes every workspace unreadable. A read-only file is only
 // filtered in memory.
-func (s *Store) isolate(k *statefile.Kind, f file, readOnly bool) file {
+func (s *Store) isolate(k *statefile.Kind, f file, readOnly bool) (file, bool) {
 	var bad []json.RawMessage
 	var reasons []string
 	keep := func(v any, reason string) {
@@ -361,21 +593,21 @@ func (s *Store) isolate(k *statefile.Kind, f file, readOnly bool) file {
 		}
 	}
 	if len(bad) == 0 {
-		return f
+		return f, false
 	}
 	if readOnly {
 		f.Projects, f.Workspaces = projects, workspaces
-		return f
+		return f, true
 	}
 	if _, err := k.QuarantineItems(s.path, bad, strings.Join(reasons, "；")); err != nil {
 		log.Print(err)
-		return f
+		return f, true
 	}
 	f.Projects, f.Workspaces = projects, workspaces
 	if err := s.write(f); err != nil {
 		log.Printf("写回隔离后的 %s：%v", s.path, err)
 	}
-	return f
+	return f, true
 }
 
 func (s *Store) write(f file) error {
@@ -384,6 +616,7 @@ func (s *Store) write(f file) error {
 	if err := k.Write(s.path, f); err != nil {
 		return err
 	}
+	s.wsCache = wsFileCache{}
 	s.revision++
 	return nil
 }
@@ -411,36 +644,76 @@ func (s *Store) ListReadOnlyWithRevision() ([]Workspace, uint64, error) {
 func (s *Store) listWithRevision(readOnly bool) ([]Workspace, uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	read := s.read
-	if readOnly {
-		read = s.readOnly
-	}
-	f, err := read()
+	f, present, err := s.loadWorkspaces(readOnly)
 	if err != nil {
 		return nil, 0, err
 	}
+	if !present {
+		return []Workspace{}, s.revision, nil
+	}
+	tg, tgErr := s.loadTaskGroups(readOnly)
+	if readOnly && tgErr != nil {
+		return nil, 0, tgErr
+	}
+	projIdx := make(map[string]int, len(f.Projects))
+	for i := range f.Projects {
+		projIdx[f.Projects[i].ID] = i
+	}
+	prepared := make(map[string]Project, len(f.Projects))
 	out := make([]Workspace, len(f.Workspaces))
 	for i, w := range f.Workspaces {
-		out[i], err = f.workspace(w)
-		if err != nil {
-			return nil, 0, err
+		p, ok := prepared[w.ProjectID]
+		if !ok {
+			idx, exists := projIdx[w.ProjectID]
+			if !exists {
+				return nil, 0, fmt.Errorf("%w：所属项目 %s", ErrNotFound, w.ProjectID)
+			}
+			p = cloneProject(f.Projects[idx])
+			p.Roots = p.Roots[:len(p.Roots):len(p.Roots)]
+			if !readOnly {
+				labelRootNames(p.Roots)
+			}
+			prepared[w.ProjectID] = p
 		}
+		out[i] = workspaceFromProject(w, p, tg[p.ID], s.linked)
 	}
 	return out, s.revision, nil
 }
 
 // Get returns one workspace.
 func (s *Store) Get(id string) (Workspace, error) {
+	return s.get(id, false)
+}
+
+func (s *Store) get(id string, readOnly bool) (Workspace, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, err := s.read()
+	f, present, err := s.loadWorkspaces(readOnly)
 	if err != nil {
 		return Workspace{}, err
 	}
+	if !present {
+		return Workspace{}, ErrNotFound
+	}
+	tg, tgErr := s.loadTaskGroups(readOnly)
+	if readOnly && tgErr != nil {
+		return Workspace{}, tgErr
+	}
 	for _, w := range f.Workspaces {
-		if w.ID == id {
-			return f.workspace(w)
+		if w.ID != id {
+			continue
 		}
+		for _, p := range f.Projects {
+			if p.ID == w.ProjectID {
+				pc := cloneProject(p)
+				pc.Roots = pc.Roots[:len(pc.Roots):len(pc.Roots)]
+				if !readOnly {
+					labelRootNames(pc.Roots)
+				}
+				return workspaceFromProject(w, pc, tg[pc.ID], s.linked), nil
+			}
+		}
+		return Workspace{}, fmt.Errorf("%w：所属项目 %s", ErrNotFound, w.ProjectID)
 	}
 	return Workspace{}, ErrNotFound
 }
@@ -453,8 +726,8 @@ func (s *Store) ProjectName(wsID string) string {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, err := s.read()
-	if err != nil {
+	f, present, err := s.loadWorkspaces(false)
+	if err != nil || !present {
 		return ""
 	}
 	projectID := ""
@@ -479,40 +752,26 @@ func (s *Store) ProjectName(wsID string) string {
 // linked-root view. It never migrates, quarantines or rewrites either state
 // file; unreadable task grouping refuses a scoped preview.
 func (s *Store) GetReadOnly(id string) (Workspace, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.readOnly()
-	if err != nil {
-		return Workspace{}, err
-	}
-	for _, w := range f.Workspaces {
-		if w.ID == id {
-			return f.workspace(w)
-		}
-	}
-	return Workspace{}, ErrNotFound
+	return s.get(id, true)
 }
 
 // readOnly shares GetReadOnly's in-memory decoding with list and project
 // decoration. The caller holds the Store lock.
 func (s *Store) readOnly() (file, error) {
 	k := s.stateKind()
-	doc, err := k.LoadReadOnly(s.path)
+	raw, present, err := s.loadWorkspaces(true)
 	if err != nil {
 		return file{}, err
 	}
-	if doc.Data == nil {
+	if !present {
 		return file{Version: k.Current, linked: s.linked}, nil
 	}
-	var f file
-	if err := json.Unmarshal(doc.Data, &f); err != nil {
-		return file{}, err
-	}
-	f = s.isolate(k, f, true)
-	f.taskOf, err = s.readTaskGroupsWith(true)
+	tg, err := s.loadTaskGroups(true)
 	if err != nil {
 		return file{}, err
 	}
+	f := cloneFileRaw(raw)
+	f.taskOf = cloneTaskGroups(tg)
 	f.linked = s.linked
 	return f, nil
 }
@@ -522,16 +781,10 @@ func (s *Store) readOnly() (file, error) {
 func (s *Store) ExistsReadOnly(id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	k := s.stateKind()
-	doc, err := k.LoadReadOnly(s.path)
-	if err != nil || doc.Data == nil {
+	f, present, err := s.loadWorkspaces(true)
+	if err != nil || !present {
 		return false, err
 	}
-	var f file
-	if err := json.Unmarshal(doc.Data, &f); err != nil {
-		return false, err
-	}
-	f = s.isolate(k, f, true)
 	for _, w := range f.Workspaces {
 		if w.ID == id {
 			return true, nil
@@ -600,21 +853,27 @@ func MakeRoot(path string) (Root, error) {
 	return Root{Path: path, Name: r.Name, Repo: r.Repo, Kind: r.Kind, Worktree: r.Worktree}, nil
 }
 
+func workspaceFromProject(w Workspace, p Project, taskOf map[string]string, linked LinkedFunc) Workspace {
+	w = cloneWorkspaceRecord(w)
+	w.Path = p.Path
+	if linked != nil {
+		p.Roots = p.Roots[:len(p.Roots):len(p.Roots)]
+		w.Roots = linked(p)
+	} else {
+		w.Roots = append([]Root{}, p.Roots...)
+	}
+	w.HiddenTasks = append([]string{}, p.HiddenTasks...)
+	w.TaskRequirements = maps.Clone(p.TaskRequirements)
+	w.TaskOf = maps.Clone(taskOf)
+	w.TaskNonces = maps.Clone(p.TaskNonces)
+	return w
+}
+
 // workspace materializes a view from a single canonical project snapshot.
 func (f file) workspace(w Workspace) (Workspace, error) {
 	for _, p := range f.Projects {
 		if p.ID == w.ProjectID {
-			w.Path = p.Path
-			if f.linked != nil {
-				w.Roots = f.linked(p)
-			} else {
-				w.Roots = append([]Root{}, p.Roots...)
-			}
-			w.HiddenTasks = append([]string{}, p.HiddenTasks...)
-			w.TaskRequirements = maps.Clone(p.TaskRequirements)
-			w.TaskOf = maps.Clone(f.taskOf[p.ID])
-			w.TaskNonces = maps.Clone(p.TaskNonces)
-			return w, nil
+			return workspaceFromProject(w, p, f.taskOf[p.ID], f.linked), nil
 		}
 	}
 	return Workspace{}, fmt.Errorf("%w：所属项目 %s", ErrNotFound, w.ProjectID)
@@ -872,19 +1131,21 @@ func within(path, root string) bool {
 	return strings.HasPrefix(path, root+string(filepath.Separator))
 }
 
-// realRoots resolves the symlinks of every root that still exists.
-func (w Workspace) realRoots(ctx context.Context) ([]string, error) {
-	var out []string
+// matchingRoot resolves each root lazily until one contains real.
+func (w Workspace) matchingRoot(ctx context.Context, real string) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
 	for _, r := range w.Roots {
-		real, err := paths.EvalSymlinksContext(ctx, r.Path)
+		root, err := paths.EvalSymlinksContext(ctx, r.Path)
 		if canceled := ctx.Err(); canceled != nil {
-			return nil, canceled
+			return "", false, canceled
 		}
-		if err == nil {
-			out = append(out, real)
+		if err == nil && within(real, root) {
+			return root, true, nil
 		}
 	}
-	return out, nil
+	return "", false, nil
 }
 
 // Resolved is a request path checked against the workspace.
@@ -922,14 +1183,12 @@ func (w Workspace) ResolveContext(ctx context.Context, path string) (Resolved, e
 	if err != nil {
 		return Resolved{}, w.missing(ctx, path, err)
 	}
-	roots, err := w.realRoots(ctx)
+	root, ok, err := w.matchingRoot(ctx, real)
 	if err != nil {
 		return Resolved{}, err
 	}
-	for _, root := range roots {
-		if within(real, root) {
-			return Resolved{Path: path, Real: real, Root: root}, nil
-		}
+	if ok {
+		return Resolved{Path: path, Real: real, Root: root}, nil
 	}
 	return Resolved{}, ErrForbidden
 }
@@ -949,14 +1208,12 @@ func (w Workspace) missing(ctx context.Context, path string, err error) error {
 	for p := filepath.Dir(path); ; p = filepath.Dir(p) {
 		real, err := paths.EvalSymlinksContext(ctx, p)
 		if err == nil {
-			roots, err := w.realRoots(ctx)
+			_, ok, err := w.matchingRoot(ctx, real)
 			if err != nil {
 				return err
 			}
-			for _, root := range roots {
-				if within(real, root) {
-					return os.ErrNotExist
-				}
+			if ok {
+				return os.ErrNotExist
 			}
 			return ErrForbidden
 		}

@@ -65,17 +65,21 @@ func jsLine(e *emitter, b *braceTracker, l []byte, base int) {
 		}
 		return
 	case KindClass, KindInterface:
-		if m := jsArrowProp.FindSubmatchIndex(l); m != nil {
-			e.add(string(l[m[2]:m[3]]), KindMethod, cont, base+m[2])
-			return
-		}
-		if m := jsMember.FindSubmatchIndex(l); m != nil {
-			name := string(l[m[2]:m[3]])
-			if !jsNotMethod[name] {
-				e.add(name, KindMethod, cont, base+m[2])
-				b.expect(name, KindMethod, false)
+		if bytes.Index(l, []byte("=>")) >= 0 {
+			if m := jsArrowProp.FindSubmatchIndex(l); m != nil {
+				e.add(string(l[m[2]:m[3]]), KindMethod, cont, base+m[2])
+				return
 			}
-			return
+		}
+		if bytes.IndexByte(l, '(') >= 0 {
+			if m := jsMember.FindSubmatchIndex(l); m != nil {
+				name := string(l[m[2]:m[3]])
+				if !jsNotMethod[name] {
+					e.add(name, KindMethod, cont, base+m[2])
+					b.expect(name, KindMethod, false)
+				}
+				return
+			}
 		}
 		if m := jsProperty.FindSubmatchIndex(l); m != nil {
 			name := string(l[m[2]:m[3]])
@@ -85,34 +89,80 @@ func jsLine(e *emitter, b *braceTracker, l []byte, base int) {
 		}
 		return
 	}
-	switch {
-	case add(jsFunction, KindFunction, false):
-	case add(jsClass, KindClass, true):
-	case add(jsInterface, KindInterface, true):
-	case add(jsEnum, KindEnum, true):
-	case add(jsType, KindType, false):
-	case bytes.Contains(l, []byte("namespace")) || bytes.HasPrefix(l, []byte("module")) || bytes.Contains(l, []byte(" module ")):
-		add(jsNamespace, KindNamespace, true)
-	default:
-		m := jsVar.FindSubmatchIndex(l)
-		if m == nil {
-			return
+	rest := l
+	rest, _ = skipRE2Word(rest, "export")
+	rest, _ = skipRE2Word(rest, "default")
+	rest, _ = skipRE2Word(rest, "declare")
+	if len(rest) == 0 {
+		return
+	}
+	var tryVar bool
+	switch rest[0] {
+	case 'a':
+		if r, ok := skipRE2Word(rest, "async"); ok && bytes.HasPrefix(r, []byte("function")) {
+			add(jsFunction, KindFunction, false)
+		} else if r, ok := skipRE2Word(rest, "abstract"); ok && hasRE2Word(r, "class") {
+			add(jsClass, KindClass, true)
 		}
-		name := string(l[m[4]:m[5]])
-		value := []byte(nil)
-		if m[8] >= 0 {
-			value = l[m[8]:m[9]]
+	case 'f':
+		if bytes.HasPrefix(rest, []byte("function")) {
+			add(jsFunction, KindFunction, false)
 		}
-		switch {
-		case value != nil && jsIsFunc(value):
-			e.add(name, KindFunction, cont, base+m[4])
-		case top == KindUnknown || top == KindNamespace:
-			kind := KindVariable
-			if string(l[m[2]:m[3]]) == "const" {
-				kind = KindConstant
+	case 'c':
+		if hasRE2Word(rest, "class") {
+			add(jsClass, KindClass, true)
+		} else if r, ok := skipRE2Word(rest, "const"); ok {
+			if hasRE2Word(r, "enum") && add(jsEnum, KindEnum, true) {
+				return
 			}
-			e.add(name, kind, cont, base+m[4])
+			tryVar = true
 		}
+	case 'i':
+		if hasRE2Word(rest, "interface") {
+			add(jsInterface, KindInterface, true)
+		}
+	case 'e':
+		if hasRE2Word(rest, "enum") {
+			add(jsEnum, KindEnum, true)
+		}
+	case 't':
+		if hasRE2Word(rest, "type") {
+			add(jsType, KindType, false)
+		}
+	case 'n':
+		if hasRE2Word(rest, "namespace") {
+			add(jsNamespace, KindNamespace, true)
+		}
+	case 'm':
+		if hasRE2Word(rest, "module") {
+			add(jsNamespace, KindNamespace, true)
+		}
+	case 'l':
+		tryVar = hasRE2Word(rest, "let")
+	case 'v':
+		tryVar = hasRE2Word(rest, "var")
+	}
+	if !tryVar {
+		return
+	}
+	m := jsVar.FindSubmatchIndex(l)
+	if m == nil {
+		return
+	}
+	name := string(l[m[4]:m[5]])
+	value := []byte(nil)
+	if m[8] >= 0 {
+		value = l[m[8]:m[9]]
+	}
+	switch {
+	case value != nil && jsIsFunc(value):
+		e.add(name, KindFunction, cont, base+m[4])
+	case top == KindUnknown || top == KindNamespace:
+		kind := KindVariable
+		if string(l[m[2]:m[3]]) == "const" {
+			kind = KindConstant
+		}
+		e.add(name, kind, cont, base+m[4])
 	}
 }
 

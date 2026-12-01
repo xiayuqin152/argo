@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -443,5 +444,139 @@ func TestMRPublishOnlyNotesOnTheMRVersion(t *testing.T) {
 	pin := short(base) + ".." + short(f.head)
 	if w := writes(); len(w) != 3 || w[0] != "draft 头上 src/app.go:4-4 new "+pin || w[1] != "draft 旧侧 src/app.go:1-1 old "+pin || w[2] != "publish" {
 		t.Fatalf("writes: %v", w)
+	}
+}
+
+func TestWithIdentityFastPathAndEdgeCases(t *testing.T) {
+	cases := []struct {
+		name     string
+		in       string
+		identity string
+		want     map[string]any
+		exact    string
+	}{
+		{
+			name:     "empty object",
+			in:       `{}`,
+			identity: "alice",
+			exact:    `{"identity":"alice"}`,
+		},
+		{
+			name:     "empty object with whitespace",
+			in:       " { \n\t } ",
+			identity: "alice",
+			exact:    `{"identity":"alice"}`,
+		},
+		{
+			name:     "normal object fast splice",
+			in:       `{"id":1,"title":"hi"}`,
+			identity: "alice",
+			exact:    `{"id":1,"title":"hi","identity":"alice"}`,
+		},
+		{
+			name:     "nested identity does not trigger false positive",
+			in:       `{"nested":{"identity":"inner"},"arr":[{"identity":"x"}],"text":"\"identity\":1"}`,
+			identity: "alice",
+			exact:    `{"nested":{"identity":"inner"},"arr":[{"identity":"x"}],"text":"\"identity\":1","identity":"alice"}`,
+		},
+		{
+			name:     "top-level identity replaced via fallback",
+			in:       `{"a":1,"identity":"spoofed"}`,
+			identity: "alice",
+			want:     map[string]any{"a": float64(1), "identity": "alice"},
+		},
+		{
+			name:     "unicode-escaped depth-1 identity replaced via fallback",
+			in:       `{"a":1,"` + `\` + `u0069dentity":"spoofed"}`,
+			identity: "alice",
+			want:     map[string]any{"a": float64(1), "identity": "alice"},
+		},
+		{
+			name:     "special chars escaped in identity",
+			in:       `{"ok":true}`,
+			identity: `a"b<c>`,
+			want:     map[string]any{"ok": true, "identity": `a"b<c>`},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := withIdentity(json.RawMessage(tc.in), tc.identity)
+			if !json.Valid(got) {
+				t.Fatalf("invalid JSON output: %s", got)
+			}
+			if tc.exact != "" && string(got) != tc.exact {
+				t.Fatalf("got %s, want %s", got, tc.exact)
+			}
+			if tc.want != nil {
+				var decoded map[string]any
+				if err := json.Unmarshal(got, &decoded); err != nil {
+					t.Fatalf("unmarshal failed: %v (%s)", err, got)
+				}
+				if len(decoded) != len(tc.want) {
+					t.Fatalf("got %v, want %v", decoded, tc.want)
+				}
+				for k, v := range tc.want {
+					if decoded[k] != v {
+						t.Fatalf("key %q = %#v, want %#v (raw=%s)", k, decoded[k], v, got)
+					}
+				}
+			}
+		})
+	}
+
+	// Non-object and invalid payloads are returned unchanged.
+	for _, unchanged := range []string{`[]`, `null`, `"str"`, `{bad`, ``} {
+		got := withIdentity(json.RawMessage(unchanged), "alice")
+		if string(got) != unchanged {
+			t.Fatalf("withIdentity(%q) = %q, want unchanged", unchanged, got)
+		}
+	}
+
+	// Verify hasTopLevelJSONKey is zero-alloc.
+	sample := []byte(`{"nested":{"identity":"inner"},"arr":[1,2,3],"title":"ok"}`)
+	allocs := testing.AllocsPerRun(100, func() {
+		if hasTopLevelJSONKey(sample, "identity") {
+			t.Fatal("unexpected match")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("hasTopLevelJSONKey allocated %.1f times, want 0", allocs)
+	}
+}
+
+func TestWriteRawJSONEdgeCases(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeRawJSON(rec, http.StatusOK, json.RawMessage("  {\"a\":1}\n "))
+	if rec.Code != http.StatusOK || rec.Body.String() != "{\"a\":1}\n" || !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("valid object: code=%d ct=%q body=%q", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+	}
+
+	recEmpty := httptest.NewRecorder()
+	writeRawJSON(recEmpty, http.StatusOK, nil)
+	if recEmpty.Code != http.StatusOK || recEmpty.Body.String() != "null\n" {
+		t.Fatalf("nil raw: code=%d body=%q", recEmpty.Code, recEmpty.Body.String())
+	}
+
+	recBlank := httptest.NewRecorder()
+	writeRawJSON(recBlank, http.StatusOK, json.RawMessage("  \t\n "))
+	if recBlank.Code != http.StatusOK || recBlank.Body.String() != "null\n" {
+		t.Fatalf("blank raw: code=%d body=%q", recBlank.Code, recBlank.Body.String())
+	}
+}
+
+func TestSubmitInvalidWSBeforeDuplicateNoteID(t *testing.T) {
+	e := newTestEnv(t)
+	e.svc.MR = &fakeMR{on: true}
+	var res struct {
+		Error string `json:"error"`
+	}
+	code := e.do(t, "POST", "/api/review/mr/submit", map[string]any{
+		"ws":    "nonexistent-ws",
+		"mr":    "g/r!9",
+		"head":  strings.Repeat("a", 40),
+		"notes": []string{"dup-id", "dup-id"},
+	}, &res)
+	if code != http.StatusNotFound {
+		t.Fatalf("invalid WS with duplicate note IDs: code=%d err=%q; want 404 (not 400 duplicate)", code, res.Error)
 	}
 }

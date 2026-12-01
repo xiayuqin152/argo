@@ -1,9 +1,6 @@
 package index
 
-import (
-	"bytes"
-	"strings"
-)
+import "bytes"
 
 // braceTracker follows '{' / '}' nesting for the line-rule languages. A
 // declaration that owns a body calls expect; the next '{' opens a scope
@@ -11,15 +8,17 @@ import (
 // messages, services ...) allow member declarations; any other scope
 // (function bodies, object literals) hides its contents.
 type braceTracker struct {
-	stack   []bscope
-	pending *bscope
-	sep     string // container separator; "." when empty
+	stack      []bscope
+	pending    bscope
+	hasPending bool
+	sep        string // container separator; "." when empty
 }
 
 type bscope struct {
 	name    string
 	kind    Kind
 	members bool
+	cont    string
 }
 
 func (b *braceTracker) top() *bscope {
@@ -46,20 +45,15 @@ func (b *braceTracker) topKind() Kind {
 }
 
 func (b *braceTracker) container() string {
-	var parts []string
-	for _, s := range b.stack {
-		if s.members && s.name != "" {
-			parts = append(parts, s.name)
-		}
+	if n := len(b.stack); n > 0 {
+		return b.stack[n-1].cont
 	}
-	if b.sep == "" {
-		return strings.Join(parts, ".")
-	}
-	return strings.Join(parts, b.sep)
+	return ""
 }
 
 func (b *braceTracker) expect(name string, kind Kind, members bool) {
-	b.pending = &bscope{name: name, kind: kind, members: members}
+	b.pending = bscope{name: name, kind: kind, members: members}
+	b.hasPending = true
 }
 
 // feed updates the nesting with the braces of one (blanked) line. A ';'
@@ -69,20 +63,67 @@ func (b *braceTracker) feed(line []byte) {
 	for _, c := range line {
 		switch c {
 		case '{':
-			if b.pending != nil {
-				b.stack = append(b.stack, *b.pending)
-				b.pending = nil
-			} else {
-				b.stack = append(b.stack, bscope{})
+			var sc bscope
+			if b.hasPending {
+				sc = b.pending
+				b.hasPending = false
 			}
+			parent := b.container()
+			if sc.members && sc.name != "" {
+				if parent == "" {
+					sc.cont = sc.name
+				} else {
+					sep := b.sep
+					if sep == "" {
+						sep = "."
+					}
+					sc.cont = parent + sep + sc.name
+				}
+			} else {
+				sc.cont = parent
+			}
+			b.stack = append(b.stack, sc)
 		case '}':
 			if n := len(b.stack); n > 0 {
 				b.stack = b.stack[:n-1]
 			}
 		case ';':
-			b.pending = nil
+			b.hasPending = false
 		}
 	}
+}
+
+// isRE2Space reports whether c matches RE2's \s ([\t\n\f\r ]).
+func isRE2Space(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f'
+}
+
+// hasRE2Word reports whether s begins with word followed by at least one RE2
+// whitespace byte (\s).
+func hasRE2Word(s []byte, word string) bool {
+	n := len(word)
+	if len(s) <= n || !isRE2Space(s[n]) {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if s[i] != word[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// skipRE2Word strips a leading word followed by one or more RE2 whitespace
+// bytes (\s+), returning the remainder and whether the prefix matched.
+func skipRE2Word(s []byte, word string) ([]byte, bool) {
+	if !hasRE2Word(s, word) {
+		return s, false
+	}
+	i := len(word) + 1
+	for i < len(s) && isRE2Space(s[i]) {
+		i++
+	}
+	return s[i:], true
 }
 
 // trimIndent returns the line without leading blanks and the number of

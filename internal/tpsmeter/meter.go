@@ -15,6 +15,7 @@ package tpsmeter
 import (
 	"math"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -235,8 +236,11 @@ func (m *Meter) usage(src string, st *source, ev providers.RateEvent, at, now ti
 }
 
 func (m *Meter) estimateStart(r *Request) time.Time {
+	if r.Output <= 0 {
+		return r.End
+	}
 	speed := m.speed(r.Model, r.End)
-	if speed <= 0 || r.Output <= 0 {
+	if speed <= 0 {
 		return r.End
 	}
 	return r.End.Add(-time.Duration(float64(r.Output) / speed * float64(time.Second)))
@@ -247,12 +251,28 @@ func (m *Meter) estimateStart(r *Request) time.Time {
 // when this one has none, 0 when there is nothing at all. Estimated calls are
 // excluded: their duration came from this speed.
 func (m *Meter) speed(model string, at time.Time) float64 {
-	return m.speeds(at)(model)
-}
-
-// speeds measures every model's speed in one pass over the calls.
-func (m *Meter) speeds(at time.Time) func(model string) float64 {
-	return m.models(at).speed
+	from := at.Add(-speedWindow)
+	var modelOut, modelDur, allOut, allDur float64
+	for _, r := range m.requests {
+		if r.StartEstimated || r.Output <= 0 || !r.End.After(r.Start) || r.End.Before(from) || r.End.After(at) {
+			continue
+		}
+		out := float64(r.Output)
+		dur := r.End.Sub(r.Start).Seconds()
+		allOut += out
+		allDur += dur
+		if r.Model == model {
+			modelOut += out
+			modelDur += dur
+		}
+	}
+	if modelDur > 0 {
+		return modelOut / modelDur
+	}
+	if allDur > 0 {
+		return allOut / allDur
+	}
+	return 0
 }
 
 // modelStats are the per-model measurements of the speedWindow before at:
@@ -268,38 +288,59 @@ type modelStats struct {
 
 type sum struct{ out, dur float64 }
 
+type modelStatsBuilder struct {
+	at, from  time.Time
+	st        modelStats
+	durations map[string][]time.Duration
+	every     []time.Duration
+}
+
+func newModelStatsBuilder(at time.Time) modelStatsBuilder {
+	return modelStatsBuilder{
+		at:        at,
+		from:      at.Add(-speedWindow),
+		st:        modelStats{byModel: map[string]sum{}, p90: map[string]time.Duration{}},
+		durations: map[string][]time.Duration{},
+	}
+}
+
+func (b *modelStatsBuilder) add(r *Request) {
+	if r.StartEstimated || r.Output <= 0 || !r.End.After(r.Start) || r.End.Before(b.from) || r.End.After(b.at) {
+		return
+	}
+	d := r.End.Sub(r.Start)
+	b.st.all.out += float64(r.Output)
+	b.st.all.dur += d.Seconds()
+	s := b.st.byModel[r.Model]
+	s.out += float64(r.Output)
+	s.dur += d.Seconds()
+	b.st.byModel[r.Model] = s
+	b.durations[r.Model] = append(b.durations[r.Model], d)
+	b.every = append(b.every, d)
+}
+
+func (b *modelStatsBuilder) finish() modelStats {
+	for model, list := range b.durations {
+		b.st.p90[model] = p90(list)
+	}
+	if len(b.every) > 0 {
+		b.st.allP90 = p90(b.every)
+	}
+	return b.st
+}
+
 func (m *Meter) models(at time.Time) modelStats {
-	from := at.Add(-speedWindow)
-	st := modelStats{byModel: map[string]sum{}, p90: map[string]time.Duration{}}
-	durations := map[string][]time.Duration{}
-	var every []time.Duration
+	b := newModelStatsBuilder(at)
 	for _, r := range m.requests {
-		if r.StartEstimated || r.Output <= 0 || !r.End.After(r.Start) || r.End.Before(from) || r.End.After(at) {
-			continue
-		}
-		d := r.End.Sub(r.Start)
-		st.all.out += float64(r.Output)
-		st.all.dur += d.Seconds()
-		s := st.byModel[r.Model]
-		s.out += float64(r.Output)
-		s.dur += d.Seconds()
-		st.byModel[r.Model] = s
-		durations[r.Model] = append(durations[r.Model], d)
-		every = append(every, d)
+		b.add(r)
 	}
-	for model, list := range durations {
-		st.p90[model] = p90(list)
-	}
-	if len(every) > 0 {
-		st.allP90 = p90(every)
-	}
-	return st
+	return b.finish()
 }
 
 // p90 is the nearest-rank 90th percentile: the shortest duration that at
 // least 90% of the calls fit in.
 func p90(list []time.Duration) time.Duration {
-	sort.Slice(list, func(i, j int) bool { return list[i] < list[j] })
+	slices.Sort(list)
 	return list[int(math.Ceil(0.9*float64(len(list))))-1]
 }
 
@@ -353,6 +394,11 @@ func (m *Meter) Prune(now time.Time) {
 			delete(m.aliases, alias)
 		}
 	}
+	for _, st := range m.sources {
+		if st.open != nil && now.Sub(st.open.start) > stallMax {
+			st.open = nil
+		}
+	}
 }
 
 // SourceStat is one transcript's calls that completed in a window (FT21-01:
@@ -363,7 +409,7 @@ type SourceStat struct {
 	Model   string
 	ModelAt time.Time
 	// Output and Seconds are summed over calls with a measured duration
-	// (estimated starts are left out, as in speeds), so Output ÷ Seconds is
+	// (estimated starts are left out, as in speed), so Output ÷ Seconds is
 	// the end-to-end speed.
 	Output   int64
 	Seconds  float64
@@ -424,9 +470,16 @@ func (m *Meter) Rate(now time.Time) Sample {
 	from := now.Add(-Window)
 	var done float64
 	for _, r := range m.requests {
-		done += share(r.Start, r.End, float64(r.Output), from, now)
+		if r.End.After(from) {
+			done += share(r.Start, r.End, float64(r.Output), from, now)
+		}
 	}
 	running, stats := m.running(now)
+	return m.rateWith(now, done, running, stats)
+}
+
+func (m *Meter) rateWith(now time.Time, done float64, running []runningCall, stats modelStats) Sample {
+	from := now.Add(-Window)
 	var est float64
 	for _, p := range running {
 		est += stats.speed(p.model) * overlap(p.start, now, from, now)
@@ -442,25 +495,40 @@ type runningCall struct {
 	src, cli string
 }
 
-// running returns the unfinished calls still young enough to estimate, and
-// the model measurements it judged them by.
-func (m *Meter) running(now time.Time) ([]runningCall, modelStats) {
+// hasOpen reports whether any transcript has an unfinished call within stallMax.
+func (m *Meter) hasOpen(now time.Time) bool {
+	for _, st := range m.sources {
+		if p := st.open; p != nil && !p.start.After(now) && now.Sub(p.start) <= stallMax {
+			return true
+		}
+	}
+	return false
+}
+
+// runningWith returns the unfinished calls still young enough to estimate,
+// using precomputed model measurements.
+func (m *Meter) runningWith(now time.Time, stats modelStats) []runningCall {
 	var out []runningCall
-	var stats modelStats
-	measured := false
 	for src, st := range m.sources {
 		p := st.open
-		if p == nil || p.start.After(now) {
+		if p == nil || p.start.After(now) || now.Sub(p.start) > stallMax {
 			continue
-		}
-		if !measured {
-			stats, measured = m.models(now), true
 		}
 		if now.Sub(p.start) <= stats.cap(p.model) {
 			out = append(out, runningCall{pending: *p, src: src, cli: st.cli})
 		}
 	}
-	return out, stats
+	return out
+}
+
+// running returns the unfinished calls still young enough to estimate, and
+// the model measurements it judged them by.
+func (m *Meter) running(now time.Time) ([]runningCall, modelStats) {
+	if !m.hasOpen(now) {
+		return nil, modelStats{}
+	}
+	stats := m.models(now)
+	return m.runningWith(now, stats), stats
 }
 
 // stalled counts the unfinished calls past their estimate limit but within
@@ -672,24 +740,107 @@ func (m *Meter) history(from, now time.Time, step time.Duration, dim Dimension, 
 	n := int(now.Sub(start)/step) + 1
 	end := start.Add(time.Duration(n) * step)
 	total := make([]float64, n)
-	lines := map[lineID][]float64{}
+	var lines map[lineID][]float64
+	if dim != DimNone {
+		lines = map[lineID][]float64{}
+	}
+	u := newTokenUsage(n)
+	var byModel map[string]*TokenUsage
+	if includeModels {
+		byModel = map[string]*TokenUsage{}
+	}
+	secN := int(now.Sub(start)/time.Second) + 1
+	secBuckets := make([]float64, secN)
+	busy := make([]bool, secN)
+	var st Stats
+	type speedGroup struct {
+		out, dur float64
+		rates    []float64
+		allTTFT  bool
+	}
+	speedGroups := map[[2]string]*speedGroup{}
+	rateFrom := now.Add(-Window)
+	var done float64
+	needModels := m.hasOpen(now)
+	var mb modelStatsBuilder
+	if needModels {
+		mb = newModelStatsBuilder(now)
+	}
+
 	for _, r := range m.requests {
-		if r.End.Before(start) || r.Start.After(end) {
-			continue
+		if !r.End.Before(start) && !r.Start.After(end) {
+			var line []float64
+			if dim != DimNone {
+				id := lineOf(dim, agents, r.Source, r.CLI, r.Model, r.CWD)
+				if line = lines[id]; line == nil {
+					line = make([]float64, n)
+					lines[id] = line
+				}
+			}
+			spread(total, line, start, step, r.Start, r.End, float64(r.Output))
 		}
-		var line []float64
-		if dim != DimNone {
-			id := lineOf(dim, agents, r.Source, r.CLI, r.Model, r.CWD)
-			if line = lines[id]; line == nil {
-				line = make([]float64, n)
-				lines[id] = line
+		endInRange := !r.End.Before(start) && !r.End.After(now)
+		if endInRange {
+			i := int(r.End.Sub(start) / step)
+			if i < 0 {
+				i = 0
+			}
+			if i >= n {
+				i = n - 1
+			}
+			u.add(i, r)
+			if includeModels {
+				model := byModel[r.Model]
+				if model == nil {
+					model = newTokenUsage(n)
+					byModel[r.Model] = model
+				}
+				model.add(i, r)
+			}
+			if !r.StartEstimated && r.Output > 0 && r.End.After(r.Start) {
+				k := [2]string{r.CLI, r.Model}
+				g := speedGroups[k]
+				if g == nil {
+					g = &speedGroup{allTTFT: true}
+					speedGroups[k] = g
+				}
+				d := r.End.Sub(r.Start).Seconds()
+				g.out += float64(r.Output)
+				g.dur += d
+				g.rates = append(g.rates, float64(r.Output)/d)
+				g.allTTFT = g.allTTFT && r.TTFTKnown
 			}
 		}
-		spread(total, line, start, step, r.Start, r.End, float64(r.Output))
+		if !r.End.Before(start) && !r.Start.After(now) {
+			spread(secBuckets, nil, start, time.Second, r.Start, r.End, float64(r.Output))
+			if !r.End.After(now) {
+				st.Requests++
+			}
+			first, last := int(r.Start.Sub(start)/time.Second), int(r.End.Sub(start)/time.Second)
+			if r.End.After(r.Start) {
+				// The second holding End is busy only if the call ran inside it.
+				last = int((r.End.Sub(start) - 1) / time.Second)
+			}
+			for i := max(first, 0); i <= min(last, secN-1); i++ {
+				busy[i] = true
+			}
+		}
+		if r.End.After(rateFrom) {
+			done += share(r.Start, r.End, float64(r.Output), rateFrom, now)
+		}
+		if needModels {
+			mb.add(r)
+		}
 	}
+
 	h := History{Now: now, Start: start, Step: step.Seconds()}
 	sec := step.Seconds()
-	running, stats := m.running(now)
+	var stats modelStats
+	var running []runningCall
+	if needModels {
+		stats = mb.finish()
+		running = m.runningWith(now, stats)
+	}
 	if len(running) > 0 {
 		est := make([]float64, n)
 		for _, p := range running {
@@ -703,10 +854,63 @@ func (m *Meter) history(from, now time.Time, step time.Duration, dim Dimension, 
 	}
 	h.Total = perSecond(total, sec)
 	h.Lines = topLines(lines, sec)
-	h.Usage, h.ByModel = m.tokenUsage(start, now, step, n, includeModels)
-	h.Stats = m.stats(start, now)
-	h.Speeds = m.speedTable(start, now)
-	r := m.Rate(now)
+
+	u.averageTTFT()
+	h.Usage = u
+	if includeModels {
+		models := make([]ModelUsage, 0, len(byModel))
+		for model, usage := range byModel {
+			usage.averageTTFT()
+			models = append(models, ModelUsage{Model: model, Usage: usage})
+		}
+		sort.Slice(models, func(i, j int) bool { return models[i].Model < models[j].Model })
+		h.ByModel = &models
+	}
+
+	var sum float64
+	busySeconds := 0
+	window := int(Window / time.Second)
+	var run float64
+	for i, v := range secBuckets {
+		sum += v
+		run += v
+		if i >= window {
+			run -= secBuckets[i-window]
+		}
+		if busy[i] {
+			busySeconds++
+		}
+		if r := run / Window.Seconds(); r > st.Peak {
+			st.Peak = r
+			at := start.Add(time.Duration(i+1) * time.Second)
+			st.PeakAt = &at
+		}
+	}
+	st.Peak = round1(st.Peak)
+	st.Output = int64(math.Round(sum))
+	if d := now.Sub(start).Seconds(); d > 0 {
+		st.Average = round1(sum / d)
+	}
+	if busySeconds > 0 {
+		st.BusyAverage = round1(sum / float64(busySeconds))
+	}
+	h.Stats = st
+
+	speeds := make([]Speed, 0, len(speedGroups))
+	for k, g := range speedGroups {
+		slices.Sort(g.rates)
+		speeds = append(speeds, Speed{CLI: k[0], Model: k[1], Rate: round1(g.out / g.dur), P50: round1(median(g.rates)),
+			Requests: len(g.rates), IncludesTTFT: !g.allTTFT})
+	}
+	sort.Slice(speeds, func(i, j int) bool {
+		if speeds[i].Requests != speeds[j].Requests {
+			return speeds[i].Requests > speeds[j].Requests
+		}
+		return speeds[i].CLI+speeds[i].Model < speeds[j].CLI+speeds[j].Model
+	})
+	h.Speeds = speeds
+
+	r := m.rateWith(now, done, running, stats)
 	r.Rate, r.Estimated = round1(r.Rate), round1(r.Estimated)
 	h.Rate = r
 	return h
@@ -740,63 +944,19 @@ func (u *TokenUsage) averageTTFT() {
 	}
 }
 
-// tokenUsage assigns each call's whole native counters to its completion bucket.
-func (m *Meter) tokenUsage(start, now time.Time, step time.Duration, n int, includeModels bool) (*TokenUsage, *[]ModelUsage) {
-	u := newTokenUsage(n)
-	var byModel map[string]*TokenUsage
-	if includeModels {
-		byModel = map[string]*TokenUsage{}
-	}
-	for _, r := range m.requests {
-		if r.End.Before(start) || r.End.After(now) {
-			continue
-		}
-		i := int(r.End.Sub(start) / step)
-		if i < 0 {
-			i = 0
-		}
-		if i >= n {
-			i = n - 1
-		}
-		u.add(i, r)
-		if includeModels {
-			model := byModel[r.Model]
-			if model == nil {
-				model = newTokenUsage(n)
-				byModel[r.Model] = model
-			}
-			model.add(i, r)
-		}
-	}
-	u.averageTTFT()
-	if !includeModels {
-		return u, nil
-	}
-	models := make([]ModelUsage, 0, len(byModel))
-	for model, usage := range byModel {
-		usage.averageTTFT()
-		models = append(models, ModelUsage{Model: model, Usage: usage})
-	}
-	sort.Slice(models, func(i, j int) bool { return models[i].Model < models[j].Model })
-	return u, &models
-}
-
 // spread adds output, even over [a,b] (a point at b when b ≤ a), into the
 // buckets starting at start; line may be nil.
 func spread(total, line []float64, start time.Time, step time.Duration, a, b time.Time, output float64) {
 	n := len(total)
-	put := func(i int, v float64) {
-		total[i] += v
-		if line != nil {
-			line[i] += v
-		}
-	}
-	if output == 0 {
+	if output == 0 || n == 0 {
 		return
 	}
 	if !b.After(a) {
 		if i := int(b.Sub(start) / step); !b.Before(start) && i < n {
-			put(i, output)
+			total[i] += output
+			if line != nil {
+				line[i] += output
+			}
 		}
 		return
 	}
@@ -807,11 +967,39 @@ func spread(total, line []float64, start time.Time, step time.Duration, a, b tim
 	if last >= n {
 		last = n - 1
 	}
+	if first > last {
+		return
+	}
 	dur := b.Sub(a).Seconds()
-	for i := first; i <= last; i++ {
-		lo := start.Add(time.Duration(i) * step)
-		if v := output * overlap(a, b, lo, lo.Add(step)) / dur; v > 0 {
-			put(i, v)
+	lo := start.Add(time.Duration(first) * step)
+	if v := output * overlap(a, b, lo, lo.Add(step)) / dur; v > 0 {
+		total[first] += v
+		if line != nil {
+			line[first] += v
+		}
+	}
+	if first == last {
+		return
+	}
+	if first+1 < last {
+		if full := output * step.Seconds() / dur; full > 0 {
+			if line != nil {
+				for i := first + 1; i < last; i++ {
+					total[i] += full
+					line[i] += full
+				}
+			} else {
+				for i := first + 1; i < last; i++ {
+					total[i] += full
+				}
+			}
+		}
+	}
+	lo = start.Add(time.Duration(last) * step)
+	if v := output * overlap(a, b, lo, lo.Add(step)) / dur; v > 0 {
+		total[last] += v
+		if line != nil {
+			line[last] += v
 		}
 	}
 }
@@ -875,99 +1063,6 @@ func topLines(lines map[lineID][]float64, sec float64) []Line {
 	if other != nil {
 		out = append(out, Line{Key: otherLine, Values: perSecond(other, sec)})
 	}
-	return out
-}
-
-// stats works on 1 s buckets of completed calls over [start, now].
-func (m *Meter) stats(start, now time.Time) Stats {
-	n := int(now.Sub(start)/time.Second) + 1
-	sec := make([]float64, n)
-	busy := make([]bool, n)
-	var st Stats
-	for _, r := range m.requests {
-		if r.End.Before(start) || r.Start.After(now) {
-			continue
-		}
-		spread(sec, nil, start, time.Second, r.Start, r.End, float64(r.Output))
-		if !r.End.After(now) {
-			st.Requests++
-		}
-		first, last := int(r.Start.Sub(start)/time.Second), int(r.End.Sub(start)/time.Second)
-		if r.End.After(r.Start) {
-			// The second holding End is busy only if the call ran inside it.
-			last = int((r.End.Sub(start) - 1) / time.Second)
-		}
-		for i := max(first, 0); i <= min(last, n-1); i++ {
-			busy[i] = true
-		}
-	}
-	var sum float64
-	busySeconds := 0
-	window := int(Window / time.Second)
-	var run float64
-	for i, v := range sec {
-		sum += v
-		run += v
-		if i >= window {
-			run -= sec[i-window]
-		}
-		if busy[i] {
-			busySeconds++
-		}
-		if r := run / Window.Seconds(); r > st.Peak {
-			st.Peak = r
-			at := start.Add(time.Duration(i+1) * time.Second)
-			st.PeakAt = &at
-		}
-	}
-	st.Peak = round1(st.Peak)
-	st.Output = int64(math.Round(sum))
-	if d := now.Sub(start).Seconds(); d > 0 {
-		st.Average = round1(sum / d)
-	}
-	if busySeconds > 0 {
-		st.BusyAverage = round1(sum / float64(busySeconds))
-	}
-	return st
-}
-
-// speedTable groups the calls completed in [from, now] by CLI and model, the
-// busiest first.
-func (m *Meter) speedTable(from, now time.Time) []Speed {
-	type group struct {
-		out, dur float64
-		rates    []float64
-		allTTFT  bool
-	}
-	groups := map[[2]string]*group{}
-	for _, r := range m.requests {
-		if r.StartEstimated || r.Output <= 0 || !r.End.After(r.Start) || r.End.Before(from) || r.End.After(now) {
-			continue
-		}
-		k := [2]string{r.CLI, r.Model}
-		g := groups[k]
-		if g == nil {
-			g = &group{allTTFT: true}
-			groups[k] = g
-		}
-		d := r.End.Sub(r.Start).Seconds()
-		g.out += float64(r.Output)
-		g.dur += d
-		g.rates = append(g.rates, float64(r.Output)/d)
-		g.allTTFT = g.allTTFT && r.TTFTKnown
-	}
-	out := make([]Speed, 0, len(groups))
-	for k, g := range groups {
-		sort.Float64s(g.rates)
-		out = append(out, Speed{CLI: k[0], Model: k[1], Rate: round1(g.out / g.dur), P50: round1(median(g.rates)),
-			Requests: len(g.rates), IncludesTTFT: !g.allTTFT})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Requests != out[j].Requests {
-			return out[i].Requests > out[j].Requests
-		}
-		return out[i].CLI+out[i].Model < out[j].CLI+out[j].Model
-	})
 	return out
 }
 

@@ -1,6 +1,7 @@
 package review
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"loom/internal/workspace"
 )
 
 // gitCounter puts a git wrapper first on PATH that logs every invocation;
@@ -152,5 +155,145 @@ func TestListNotesWritesOnlyWhenAThreadMoved(t *testing.T) {
 	e.do(t, "GET", "/api/review/notes?"+q("ws", e.ws.ID, "repo", e.repo), nil, &list)
 	if got, _ := e.svc.Notes.Get(n.ID); !got.Outdated || ino() == moved {
 		t.Fatalf("outdated not saved: %+v", got)
+	}
+}
+
+func TestBlobsOfWorktreeBoundaryAndRegularFileRoot(t *testing.T) {
+	e := newTestEnv(t)
+	outside := t.TempDir()
+	write(t, filepath.Join(outside, "secret.txt"), "secret\n")
+	write(t, filepath.Join(e.repo, "realdir/inside.txt"), "inside\n")
+	write(t, filepath.Join(e.repo, "single.txt"), "single\n")
+	write(t, filepath.Join(e.repo, "other.txt"), "other\n")
+	if err := os.Symlink(outside, filepath.Join(e.repo, "escape_dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(e.repo, "realdir"), filepath.Join(e.repo, "alias_dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(e.repo, "single.txt"), filepath.Join(e.repo, "leaf_link.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	got := blobsOf(ctx, e.ws, e.repo, "", []string{
+		"realdir/inside.txt",
+		"alias_dir/inside.txt",
+		"escape_dir/secret.txt",
+		"leaf_link.txt",
+		"realdir",
+		"missing.txt",
+	})
+	if got["realdir/inside.txt"] == "" || got["alias_dir/inside.txt"] == "" {
+		t.Fatalf("expected valid worktree files in blobsOf: %+v", got)
+	}
+	for _, bad := range []string{"escape_dir/secret.txt", "leaf_link.txt", "realdir", "missing.txt"} {
+		if _, ok := got[bad]; ok {
+			t.Fatalf("blobsOf must reject %q, got %+v", bad, got)
+		}
+	}
+
+	// Explicit "/" root boundary must be handled.
+	slashWS := workspace.Workspace{Roots: []workspace.Root{{Path: "/"}}}
+	slashGot := blobsOf(ctx, slashWS, e.repo, "", []string{"single.txt"})
+	if slashGot["single.txt"] == "" {
+		t.Fatalf("root '/' should accept regular file, got %+v", slashGot)
+	}
+
+	// Regular-file root matches only that file via rootSet, rejecting siblings.
+	fileWS := workspace.Workspace{Roots: []workspace.Root{{Path: filepath.Join(e.repo, "single.txt")}}}
+	fileGot := blobsOf(ctx, fileWS, e.repo, "", []string{"single.txt", "other.txt"})
+	if fileGot["single.txt"] == "" {
+		t.Fatalf("regular-file root should accept single.txt, got %+v", fileGot)
+	}
+	if _, ok := fileGot["other.txt"]; ok {
+		t.Fatalf("regular-file root must reject sibling other.txt, got %+v", fileGot)
+	}
+}
+
+func TestSendSubmitAndOpenMRBatchGitCost(t *testing.T) {
+	e := newTestEnv(t)
+	f := &fakeMR{on: true}
+	e.svc.MR = f
+
+	// Add a second git repository to the workspace to ensure openMR(repo != "") skips wsRepos.
+	otherRepo := filepath.Join(e.base, "other-repo")
+	if err := os.MkdirAll(otherRepo, 0755); err != nil {
+		t.Fatal(err)
+	}
+	run(t, otherRepo, "init", "-q", "-b", "main")
+	run(t, otherRepo, "config", "user.email", "t@example.com")
+	run(t, otherRepo, "config", "user.name", "t")
+	write(t, filepath.Join(otherRepo, "a.txt"), "a\n")
+	run(t, otherRepo, "add", "-A")
+	run(t, otherRepo, "commit", "-q", "-m", "init")
+	if _, _, err := e.svc.WS.AddProjectRoots(e.ws.ProjectID, []string{otherRepo}); err != nil {
+		t.Fatal(err)
+	}
+
+	run(t, e.repo, "remote", "add", "origin", "git@git.example.com:g/r.git")
+	run(t, e.repo, "update-ref", "refs/remotes/origin/main", "main")
+	base := run(t, e.repo, "rev-parse", "main")
+	run(t, e.repo, "checkout", "-q", "-b", "feature")
+	var lines []string
+	lines = append(lines, "package app", "")
+	for i := 1; i <= 15; i++ {
+		lines = append(lines, fmt.Sprintf("func F%d() {}", i))
+	}
+	write(t, filepath.Join(e.repo, "src/app.go"), strings.Join(lines, "\n")+"\n")
+	run(t, e.repo, "commit", "-q", "-am", "many")
+	f.head = run(t, e.repo, "rev-parse", "HEAD")
+
+	var ids []string
+	for i := 1; i <= 10; i++ {
+		body := map[string]any{
+			"ws": e.ws.ID, "repo": e.repo, "path": "src/app.go",
+			"ref": f.head, "startLine": i + 2, "endLine": i + 2,
+			"body": fmt.Sprintf("note %d", i), "mr": "g/r!9", "mrHead": f.head,
+		}
+		if i%3 == 0 {
+			body["ref"] = base
+			body["side"] = "old"
+			body["startLine"] = 1
+			body["endLine"] = 1
+		}
+		var n Note
+		if code := e.do(t, "POST", "/api/review/notes", body, &n); code != http.StatusCreated {
+			t.Fatalf("create note %d: %d", i, code)
+		}
+		ids = append(ids, n.ID)
+	}
+
+	count := gitCounter(t, e.base)
+
+	// send memoizes noteInWS per repo: 10 notes -> 1 git process (toplevel).
+	if code := e.do(t, "POST", "/api/review/notes/send", map[string]any{
+		"ws": e.ws.ID, "ids": ids, "mode": "ask", "target": "terminal", "requestId": "req-batch-1",
+	}, nil); code != http.StatusOK {
+		t.Fatalf("send: %d", code)
+	}
+	if c := count(); c > 2 {
+		t.Fatalf("send with 10 notes spawned %d git processes, want <= 2", c)
+	}
+
+	// submit caches noteInWS + commitOf + merge-base bounds: 10 notes -> ~6 git processes, not 50+.
+	if code := e.do(t, "POST", "/api/review/mr/submit", map[string]any{
+		"ws": e.ws.ID, "mr": "g/r!9", "head": f.head, "notes": ids,
+	}, nil); code != http.StatusOK {
+		t.Fatalf("submit: %d", code)
+	}
+	if c := count(); c > 8 {
+		t.Fatalf("submit with 10 notes spawned %d git processes, want <= 8", c)
+	}
+
+	// openMR with explicit repo skips wsRepos (does not touch otherRepo).
+	var opened MROpened
+	if code := e.do(t, "POST", "/api/review/mr/open", map[string]any{
+		"ws": e.ws.ID, "mr": "g/r!9", "repo": e.repo,
+	}, &opened); code != http.StatusOK || opened.Repo != e.repo {
+		t.Fatalf("openMR: code=%d opened=%+v", code, opened)
+	}
+	if c := count(); c > 6 {
+		t.Fatalf("openMR with explicit repo spawned %d git processes, want <= 6", c)
 	}
 }
