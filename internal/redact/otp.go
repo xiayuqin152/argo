@@ -17,10 +17,22 @@ var oneTimeCode = regexp.MustCompile(`(?i)(验证码|\b(?:verification|one-time|
 	`((?:[ \t]*(?:[:=：＝]|\bis\b|[是为])){0,3}[ \t]*[「“"']?)` +
 	`([A-Za-z0-9_]+(?:-[A-Za-z0-9_]+){0,2})(-?)`)
 
+func containsASCIIFoldCode(s string) bool {
+	for i := 0; i+4 <= len(s); i++ {
+		if (s[i]|0x20) == 'c' && (s[i+1]|0x20) == 'o' && (s[i+2]|0x20) == 'd' && (s[i+3]|0x20) == 'e' {
+			return true
+		}
+	}
+	return false
+}
+
 // otpEdits mask the value of every labelled one-time code. A value counts
 // only if it has a digit or no lower-case letter, so the words in "the
 // verification code expired" stay.
 func otpEdits(s string) []edit {
+	if !strings.Contains(s, "验证码") && !containsASCIIFoldCode(s) {
+		return nil
+	}
 	var out []edit
 	for _, m := range oneTimeCode.FindAllStringIndex(s, -1) {
 		sub := oneTimeCode.FindStringSubmatch(s[m[0]:m[1]])
