@@ -764,17 +764,27 @@ func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, b
 		ProjectIDs: repo.ProjectIDs, ProjectNames: repo.ProjectNames,
 		Associations: []Association{}}
 
-	// Prefer the base a task actually branched from; `task worktree remove`
-	// judges merged against that ref, not only the repository default.
-	for _, t := range tasksByPath[paths.Canonical(e.Path)] {
+	canon := paths.Canonical(e.Path)
+	tasks := tasksByPath[canon]
+
+	// Determine adoption from all task records and the page's external adoption
+	// map before computing Entry.Fingerprint so adoption changes are never
+	// missed by the confirmation fingerprint guard.
+	if adopted[canon] {
+		e.Adopted = true
+	}
+	baseResolved := false
+	for _, t := range tasks {
 		if t.Worktree != nil && t.Worktree.Adopted {
 			e.Adopted = true
 		}
-		if t.Worktree != nil && t.Worktree.Base != "" {
+		// Prefer the base a task actually branched from; `task worktree remove`
+		// judges merged against that ref, not only the repository default.
+		if !baseResolved && t.Worktree != nil && t.Worktree.Base != "" {
 			if commit, err := gitTrim(ctx, repo.Path, "rev-parse", "--verify", "--quiet", t.Worktree.Base+"^{commit}"); err == nil && commit != "" {
 				e.Base, e.BaseCommit = t.Worktree.Base, commit
 			}
-			break
+			baseResolved = true
 		}
 	}
 
@@ -844,7 +854,7 @@ func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, b
 		}
 	}
 
-	for _, t := range tasksByPath[paths.Canonical(e.Path)] {
+	for _, t := range tasks {
 		// A queued task owns its checkout just as much as a running one: it
 		// will start there as soon as a slot or dependency frees. Removing it
 		// would make the queue fail at dispatch time.
@@ -870,23 +880,14 @@ func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, b
 				Status: status, Running: running,
 			})
 		}
-		// A task started with --adopt-worktree owns the checkout just as much
-		// as the page's 「接管」: Argo never removes it (2026-11-10).
-		if t.Worktree != nil && t.Worktree.Adopted {
-			e.Adopted = true
-		}
 	}
-	// External: not a Project directory and not any task's checkout. Adopted:
-	// the page's 「接管」 record, which outranks every other reason.
-	if !e.Main && len(tasksByPath[paths.Canonical(e.Path)]) == 0 && !saved[paths.Canonical(e.Path)] {
+	// External: not a Project directory and not any task's checkout.
+	if !e.Main && len(tasks) == 0 && !saved[canon] {
 		e.External = true
-	}
-	if adopted[paths.Canonical(e.Path)] {
-		e.Adopted = true
 	}
 	if terminalsErr == nil {
 		for _, term := range terminals {
-			if !term.Alive || !covers(term, e.Path) {
+			if !term.Alive || !coversCanon(term, canon) {
 				continue
 			}
 			kind := "terminal"
@@ -973,13 +974,17 @@ func (s *Service) idle(t time.Time) bool {
 }
 
 func covers(t Terminal, worktree string) bool {
-	root := paths.Canonical(worktree)
+	return coversCanon(t, paths.Canonical(worktree))
+}
+
+func coversCanon(t Terminal, root string) bool {
+	prefix := root + string(filepath.Separator)
 	for _, c := range []string{t.CwdNow, t.CWD} {
 		if c == "" {
 			continue
 		}
 		p := paths.Canonical(c)
-		if p == root || strings.HasPrefix(p, root+string(filepath.Separator)) {
+		if p == root || strings.HasPrefix(p, prefix) {
 			return true
 		}
 	}

@@ -337,13 +337,19 @@ func codexHome(m model.Manifest) string {
 // codexThreadTitle reads the CLI's own session index for a native thread
 // name. The file is small and changes rarely, so its parsed titles are kept
 // until its size or mtime changes.
-var codexTitleCache struct {
-	sync.Mutex
-	path  string
+// codexTitleCache caches parsed session_index.jsonl tables per home path so
+// multiple Codex profiles never thrash a single cache slot, and reads/parses
+// outside the global lock.
+type codexTitleEntry struct {
 	size  int64
 	mod   time.Time
 	names map[string]string
 }
+
+var codexTitleCache = struct {
+	sync.Mutex
+	byPath map[string]codexTitleEntry
+}{byPath: map[string]codexTitleEntry{}}
 
 func codexThreadTitle(home, id string) string {
 	if id == "" {
@@ -355,23 +361,44 @@ func codexThreadTitle(home, id string) string {
 		return ""
 	}
 	codexTitleCache.Lock()
-	defer codexTitleCache.Unlock()
-	if codexTitleCache.path != path || codexTitleCache.size != info.Size() || !codexTitleCache.mod.Equal(info.ModTime()) {
-		names := map[string]string{}
-		if b, err := os.ReadFile(path); err == nil {
-			for _, line := range strings.Split(string(b), "\n") {
-				var o object
-				if json.Unmarshal([]byte(line), &o) != nil {
-					continue
-				}
-				if id := str(o["id"]); id != "" {
-					names[id] = model.TitleLine(str(o["thread_name"]))
-				}
+	if ent, ok := codexTitleCache.byPath[path]; ok && ent.size == info.Size() && ent.mod.Equal(info.ModTime()) {
+		title := ent.names[id]
+		codexTitleCache.Unlock()
+		return title
+	}
+	codexTitleCache.Unlock()
+
+	names := map[string]string{}
+	if b, err := os.ReadFile(path); err == nil {
+		var row struct {
+			ID         string `json:"id"`
+			ThreadName string `json:"thread_name"`
+		}
+		for len(b) > 0 {
+			line := b
+			if i := bytes.IndexByte(b, '\n'); i >= 0 {
+				line, b = b[:i], b[i+1:]
+			} else {
+				b = nil
+			}
+			line = bytes.TrimSpace(line)
+			if len(line) == 0 {
+				continue
+			}
+			row.ID, row.ThreadName = "", ""
+			if json.Unmarshal(line, &row) == nil && row.ID != "" {
+				names[row.ID] = model.TitleLine(row.ThreadName)
 			}
 		}
-		codexTitleCache.path, codexTitleCache.size, codexTitleCache.mod, codexTitleCache.names = path, info.Size(), info.ModTime(), names
 	}
-	return codexTitleCache.names[id]
+	codexTitleCache.Lock()
+	if len(codexTitleCache.byPath) >= 32 {
+		clear(codexTitleCache.byPath)
+	}
+	codexTitleCache.byPath[path] = codexTitleEntry{size: info.Size(), mod: info.ModTime(), names: names}
+	title := names[id]
+	codexTitleCache.Unlock()
+	return title
 }
 
 // Rebinding re-reads the process's open files: /proc on Linux is cheap, but

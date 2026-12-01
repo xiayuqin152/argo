@@ -26,14 +26,17 @@ type SessionUsage struct {
 // sessionFile is one transcript read so far: the scanner continues from its
 // offset, so a growing transcript costs only its new lines.
 type sessionFile struct {
-	size    int64
-	mtime   time.Time
-	scanner *providers.UsageScanner
-	models  map[string]*aggregateValue
+	mu       sync.Mutex
+	size     int64
+	mtime    time.Time
+	lastUsed int64
+	scanner  *providers.UsageScanner
+	models   map[string]*aggregateValue
 }
 
 type sessionCache struct {
 	mu    sync.Mutex
+	seq   int64
 	files map[string]*sessionFile
 }
 
@@ -90,20 +93,12 @@ func (s *Service) UsageOfFiles(engine string, paths []string) (SessionUsage, err
 	acc := &accum{}
 	unpriced := map[string]bool{}
 	var errs []error
-	s.sessions.mu.Lock()
-	defer s.sessions.mu.Unlock()
-	if s.sessions.files == nil || len(s.sessions.files) > maxSessionFiles {
-		s.sessions.files = map[string]*sessionFile{}
-	}
 	for _, path := range paths {
-		f, err := s.sessions.read(engine, path)
+		models, err := s.sessions.read(engine, path)
 		if err != nil {
 			errs = append(errs, err)
 		}
-		if f == nil {
-			continue
-		}
-		for model, v := range f.models {
+		for model, v := range models {
 			cost, priced := 0.0, false
 			if table.configured() {
 				cost, priced = table.cost(Event{Model: model, Input: v.input, Output: v.output, CacheRead: v.cacheRead, CacheWrite: v.cacheWrite})
@@ -129,44 +124,92 @@ func (s *Service) UsageOfFiles(engine string, paths []string) (SessionUsage, err
 	return out, errors.Join(errs...)
 }
 
-// read brings one transcript up to date. A file that shrank or was replaced
-// is read again from the start; a malformed line is reported while the lines
-// after it still count.
-func (c *sessionCache) read(engine, path string) (*sessionFile, error) {
+func (c *sessionCache) entry(path string) *sessionFile {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.files == nil {
+		c.files = map[string]*sessionFile{}
+	}
+	c.seq++
+	if f := c.files[path]; f != nil {
+		f.lastUsed = c.seq
+		return f
+	}
+	if len(c.files) >= maxSessionFiles {
+		oldestKey := ""
+		var oldestSeq int64
+		for k, v := range c.files {
+			if oldestKey == "" || v.lastUsed < oldestSeq {
+				oldestKey, oldestSeq = k, v.lastUsed
+			}
+		}
+		if oldestKey != "" {
+			delete(c.files, oldestKey)
+		}
+	}
+	f := &sessionFile{lastUsed: c.seq}
+	c.files[path] = f
+	return f
+}
+
+func (c *sessionCache) dropIfSame(path string, f *sessionFile) {
+	c.mu.Lock()
+	if c.files[path] == f {
+		delete(c.files, path)
+	}
+	c.mu.Unlock()
+}
+
+// read brings one transcript up to date without holding c.mu across disk I/O.
+// A file that shrank or was replaced is read again from the start; a malformed
+// line is reported while the lines after it still count.
+func (c *sessionCache) read(engine, path string) (map[string]aggregateValue, error) {
+	f := c.entry(path)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	info, err := os.Stat(path)
 	if err != nil {
-		delete(c.files, path)
+		f.scanner, f.models, f.size, f.mtime = nil, nil, 0, time.Time{}
+		c.dropIfSame(path, f)
 		return nil, err
 	}
-	f := c.files[path]
-	if f != nil && f.size == info.Size() && f.mtime.Equal(info.ModTime()) {
-		return f, nil
-	}
-	if f == nil || info.Size() < f.size {
-		f = &sessionFile{scanner: providers.NewUsageScanner(engine, path, 0, "", ""), models: map[string]*aggregateValue{}}
-	}
-	records, err := f.scanner.Read()
-	if errors.Is(err, providers.ErrNativeUsageReset) {
-		f = &sessionFile{scanner: providers.NewUsageScanner(engine, path, 0, "", ""), models: map[string]*aggregateValue{}}
-		records, err = f.scanner.Read()
-	}
-	for _, r := range records {
-		v := f.models[r.Model]
-		if v == nil {
-			v = &aggregateValue{}
-			f.models[r.Model] = v
+	if f.scanner == nil || info.Size() != f.size || !info.ModTime().Equal(f.mtime) {
+		if f.scanner == nil || info.Size() < f.size {
+			f.scanner = providers.NewUsageScanner(engine, path, 0, "", "")
+			f.models = map[string]*aggregateValue{}
 		}
-		v.input += r.Input
-		v.output += r.Output
-		v.cacheRead += r.CacheRead
-		v.cacheWrite += r.CacheWrite
-		if !r.Delta { // a later line of one reply is not another request
-			v.requests++
+		records, readErr := f.scanner.Read()
+		if errors.Is(readErr, providers.ErrNativeUsageReset) {
+			f.scanner = providers.NewUsageScanner(engine, path, 0, "", "")
+			f.models = map[string]*aggregateValue{}
+			records, readErr = f.scanner.Read()
 		}
+		for _, r := range records {
+			v := f.models[r.Model]
+			if v == nil {
+				v = &aggregateValue{}
+				f.models[r.Model] = v
+			}
+			v.input += r.Input
+			v.output += r.Output
+			v.cacheRead += r.CacheRead
+			v.cacheWrite += r.CacheWrite
+			if !r.Delta { // a later line of one reply is not another request
+				v.requests++
+			}
+		}
+		f.size, f.mtime = info.Size(), info.ModTime()
+		err = readErr
 	}
-	f.size, f.mtime = info.Size(), info.ModTime()
-	c.files[path] = f
-	return f, err
+	if len(f.models) == 0 {
+		return nil, err
+	}
+	snap := make(map[string]aggregateValue, len(f.models))
+	for m, v := range f.models {
+		snap[m] = *v
+	}
+	return snap, err
 }
 
 // WithSubagents adds the subagent transcripts that sit next to a Claude main

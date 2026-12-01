@@ -253,6 +253,7 @@ type Server struct {
 	SessionUsage func(engine string, paths []string) (usagestats.SessionUsage, error)
 
 	continues  *continueEngine
+	debatesMu  sync.RWMutex
 	debates    *debateHub    // 对抗审阅 (debate.go)
 	trust      *trustNotices // FT50-03 directory-trust notices
 	ends       *endRecorder  // UD-02 end reasons (end_reason.go)
@@ -608,8 +609,8 @@ func (s *Server) Close() error {
 	if s.approvals != nil {
 		s.approvals.close()
 	}
-	if s.debates != nil {
-		s.debates.close()
+	if d := s.debate(); d != nil {
+		d.close()
 	}
 	if s.wakes != nil && s.wakes.untext != nil {
 		s.wakes.untext()

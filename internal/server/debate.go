@@ -93,10 +93,26 @@ func (h *debateHub) heldOf(id string) string {
 	return h.held[id]
 }
 
+func (s *Server) debate() *debateHub {
+	s.debatesMu.RLock()
+	h := s.debates
+	s.debatesMu.RUnlock()
+	return h
+}
+
+func (s *Server) setDebates(h *debateHub) {
+	s.debatesMu.Lock()
+	s.debates = h
+	s.debatesMu.Unlock()
+}
+
 // StartDebates runs the engine. Like the other engines it is started by the
 // daemon's wiring, so plain HTTP tests do not poll in the background.
 func (s *Server) StartDebates() {
-	h := s.debates
+	h := s.debate()
+	if h == nil {
+		return
+	}
 	s.goBG(func() {
 		tick := time.NewTicker(s.timing.DebateEvery)
 		defer tick.Stop()
@@ -384,7 +400,7 @@ func (h *debateHub) hasDraft(terminal string) bool {
 // pageDraftHold is shared by automatic terminal input and the managed queue.
 // Presence comes from every open page; it contains no draft text.
 func (s *Server) pageDraftHold(terminal string) string {
-	if s.debates != nil && s.debates.hasDraft(terminal) {
+	if d := s.debate(); d != nil && d.hasDraft(terminal) {
 		return "页面输入框里有你还没发出的草稿；发出或清空后再自动送达"
 	}
 	return ""
@@ -472,7 +488,11 @@ func (s *Server) debateAttention() ([]attentionAgent, []attentionQuestion) {
 func (s *Server) debateAttentionWith(wsMap map[string]workspace.Workspace) ([]attentionAgent, []attentionQuestion) {
 	var agents []attentionAgent
 	var questions []attentionQuestion
-	for _, d := range s.debates.store.List("") {
+	dh := s.debate()
+	if dh == nil {
+		return nil, nil
+	}
+	for _, d := range dh.store.List("") {
 		if d.Status != debate.StatusStopped || d.Stop == nil {
 			continue
 		}

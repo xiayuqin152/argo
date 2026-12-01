@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 
@@ -1478,6 +1479,28 @@ func claudeTaskStatus(s string) model.Status {
 	}
 }
 
+type claudeTaskFile struct {
+	ID          string   `json:"id"`
+	Subject     string   `json:"subject"`
+	Description string   `json:"description"`
+	Owner       string   `json:"owner"`
+	Status      string   `json:"status"`
+	BlockedBy   []string `json:"blockedBy"`
+}
+
+type cachedClaudeTask struct {
+	size    int64
+	modTime int64
+	task    model.Task
+	hasTask bool
+	warning string
+}
+
+var claudeTasksCache = struct {
+	sync.Mutex
+	byPath map[string]cachedClaudeTask
+}{byPath: map[string]cachedClaudeTask{}}
+
 func loadClaudeTasks(m model.Manifest, s *model.Snapshot) {
 	dir := filepath.Join(claudeHome(m), "tasks", m.ID)
 	entries, err := os.ReadDir(dir)
@@ -1492,30 +1515,85 @@ func loadClaudeTasks(m model.Manifest, s *model.Snapshot) {
 		if e.IsDir() || filepath.Ext(e.Name()) != ".json" || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		fullPath := filepath.Join(dir, e.Name())
+		info, infoErr := e.Info()
+		if infoErr == nil {
+			size, mod := info.Size(), info.ModTime().UnixNano()
+			claudeTasksCache.Lock()
+			cached, ok := claudeTasksCache.byPath[fullPath]
+			claudeTasksCache.Unlock()
+			if ok && cached.size == size && cached.modTime == mod {
+				if cached.warning != "" {
+					s.Warnings = append(s.Warnings, cached.warning)
+					continue
+				}
+				if !cached.hasTask {
+					continue
+				}
+				t := cached.task
+				if len(t.BlockedBy) > 0 {
+					t.BlockedBy = append([]string(nil), t.BlockedBy...)
+				}
+				if existing := taskByID(s, t.ID); existing != nil {
+					*existing = t
+				} else {
+					s.Tasks = append(s.Tasks, t)
+				}
+				continue
+			}
+		}
+		b, err := os.ReadFile(fullPath)
 		if err != nil {
 			s.Warnings = append(s.Warnings, "任务文件："+err.Error())
 			continue
 		}
-		var raw object
+		var raw claudeTaskFile
 		if err := json.Unmarshal(b, &raw); err != nil {
-			s.Warnings = append(s.Warnings, fmt.Sprintf("任务 %s 正在写入或格式无效", model.OneLine(e.Name())))
+			warn := fmt.Sprintf("任务 %s 正在写入或格式无效", model.OneLine(e.Name()))
+			s.Warnings = append(s.Warnings, warn)
+			if infoErr == nil {
+				claudeTasksCache.Lock()
+				if len(claudeTasksCache.byPath) >= 512 {
+					clear(claudeTasksCache.byPath)
+				}
+				claudeTasksCache.byPath[fullPath] = cachedClaudeTask{size: info.Size(), modTime: info.ModTime().UnixNano(), warning: warn}
+				claudeTasksCache.Unlock()
+			}
 			continue
 		}
-		id := str(raw["id"])
-		if id == "" {
+		if raw.ID == "" {
+			if infoErr == nil {
+				claudeTasksCache.Lock()
+				if len(claudeTasksCache.byPath) >= 512 {
+					clear(claudeTasksCache.byPath)
+				}
+				claudeTasksCache.byPath[fullPath] = cachedClaudeTask{size: info.Size(), modTime: info.ModTime().UnixNano()}
+				claudeTasksCache.Unlock()
+			}
 			continue
 		}
-		t := model.Task{ID: id, Title: str(raw["subject"]), Description: str(raw["description"]), Owner: str(raw["owner"]), Status: claudeTaskStatus(str(raw["status"]))}
-		if info, err := e.Info(); err == nil {
+		t := model.Task{ID: raw.ID, Title: raw.Subject, Description: raw.Description, Owner: raw.Owner, Status: claudeTaskStatus(raw.Status)}
+		if infoErr == nil {
 			t.StatusAt = info.ModTime()
 		}
-		for _, v := range arr(raw["blockedBy"]) {
-			if id := str(v); id != "" {
+		for _, id := range raw.BlockedBy {
+			if id != "" {
 				t.BlockedBy = append(t.BlockedBy, id)
 			}
 		}
-		if existing := taskByID(s, id); existing != nil {
+		if infoErr == nil {
+			stored := t
+			if len(stored.BlockedBy) > 0 {
+				stored.BlockedBy = append([]string(nil), stored.BlockedBy...)
+			}
+			claudeTasksCache.Lock()
+			if len(claudeTasksCache.byPath) >= 512 {
+				clear(claudeTasksCache.byPath)
+			}
+			claudeTasksCache.byPath[fullPath] = cachedClaudeTask{size: info.Size(), modTime: info.ModTime().UnixNano(), task: stored, hasTask: true}
+			claudeTasksCache.Unlock()
+		}
+		if existing := taskByID(s, t.ID); existing != nil {
 			*existing = t
 		} else {
 			s.Tasks = append(s.Tasks, t)

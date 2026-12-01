@@ -57,11 +57,12 @@ type Hub struct {
 	// directory given to WatchWorktrees changed (own goroutine, may be nil).
 	OnWorktrees func(common string)
 
-	mu       sync.Mutex
-	fs       *fsnotify.Watcher
-	roots    map[string]*root          // by path as subscribed
-	dirs     map[string]map[*root]bool // watched directory → roots owning it
-	gitDirs  map[string]map[*root]bool // watched git directory → roots
+	mu          sync.Mutex
+	fs          *fsnotify.Watcher
+	roots       map[string]*root               // by path as subscribed
+	dirs        map[string]map[*root]bool      // watched directory → roots owning it
+	dirChildren map[string]map[string]struct{} // parent directory → watched child directories in dirs
+	gitDirs     map[string]map[*root]bool      // watched git directory → roots
 	wt       map[string]*wtWatch       // worktree list watches by common directory
 	wtDirs   map[string]*wtWatch       // their watched directory → watch
 	subs     map[*Sub]struct{}
@@ -107,7 +108,7 @@ type Sub struct {
 
 // NewHub returns a hub; the fsnotify instance is created on first use.
 func NewHub() *Hub {
-	return &Hub{roots: map[string]*root{}, dirs: map[string]map[*root]bool{}, gitDirs: map[string]map[*root]bool{}, wt: map[string]*wtWatch{}, wtDirs: map[string]*wtWatch{}, subs: map[*Sub]struct{}{}, done: make(chan struct{})}
+	return &Hub{roots: map[string]*root{}, dirs: map[string]map[*root]bool{}, dirChildren: map[string]map[string]struct{}{}, gitDirs: map[string]map[*root]bool{}, wt: map[string]*wtWatch{}, wtDirs: map[string]*wtWatch{}, subs: map[*Sub]struct{}{}, done: make(chan struct{})}
 }
 
 var errClosed = errors.New("watch hub is closed")
@@ -228,6 +229,7 @@ func (h *Hub) Close() error {
 		}
 	}
 	h.dirs = map[string]map[*root]bool{}
+	h.dirChildren = map[string]map[string]struct{}{}
 	h.gitDirs = map[string]map[*root]bool{}
 	h.wt = map[string]*wtWatch{}
 	h.wtDirs = map[string]*wtWatch{}
@@ -299,11 +301,37 @@ func (h *Hub) releaseLocked(r *root) {
 	}
 }
 
+func (h *Hub) trackDirChildLocked(dir string) {
+	parent := filepath.Dir(dir)
+	if parent == dir {
+		return
+	}
+	sub := h.dirChildren[parent]
+	if sub == nil {
+		sub = map[string]struct{}{}
+		h.dirChildren[parent] = sub
+	}
+	sub[dir] = struct{}{}
+}
+
+func (h *Hub) untrackDirChildLocked(dir string) {
+	parent := filepath.Dir(dir)
+	if sub := h.dirChildren[parent]; sub != nil {
+		delete(sub, dir)
+		if len(sub) == 0 {
+			delete(h.dirChildren, parent)
+		}
+	}
+}
+
 func (h *Hub) unownLocked(m map[string]map[*root]bool, dir string, r *root) {
 	owners := m[dir]
 	delete(owners, r)
 	if len(owners) == 0 {
 		delete(m, dir)
+		if h.dirs[dir] == nil {
+			h.untrackDirChildLocked(dir)
+		}
 		if !h.sharedLocked(dir) && h.wtDirs[dir] == nil {
 			h.fs.Remove(dir) // fails harmlessly for directories already gone
 		}
@@ -342,6 +370,9 @@ func (h *Hub) own(git bool, dir string, r *root) bool {
 		}
 	}
 	m[dir] = map[*root]bool{r: true}
+	if !git {
+		h.trackDirChildLocked(dir)
+	}
 	return true
 }
 
@@ -487,10 +518,21 @@ func (h *Hub) handle(ev fsnotify.Event) {
 		list = append(list, r)
 	}
 	if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
-		for d, o := range h.dirs {
-			if d == ev.Name || strings.HasPrefix(d, ev.Name+"/") {
-				for r := range o {
-					h.unownLocked(h.dirs, d, r)
+		if h.dirs[ev.Name] != nil || len(h.dirChildren[ev.Name]) > 0 {
+			// BFS only the removed directory's watched subtree instead of
+			// scanning all watched directories on every file delete/rename.
+			queue := []string{ev.Name}
+			for head := 0; head < len(queue); head++ {
+				cur := queue[head]
+				for child := range h.dirChildren[cur] {
+					queue = append(queue, child)
+				}
+			}
+			for _, d := range queue {
+				if o := h.dirs[d]; o != nil {
+					for r := range o {
+						h.unownLocked(h.dirs, d, r)
+					}
 				}
 			}
 		}

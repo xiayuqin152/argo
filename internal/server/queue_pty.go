@@ -634,10 +634,11 @@ func bracketedPaste(text string) []byte {
 }
 
 func (h *queueHub) debateHold(t target, it queueItem) string {
-	if it.Source != debateSource || h.s.debates == nil {
+	d := h.s.debate()
+	if it.Source != debateSource || d == nil {
 		return ""
 	}
-	return h.s.debates.queueHold(t, it.ID)
+	return d.queueHold(t, it.ID)
 }
 
 // Automatic feedback waits for page drafts, even before native delivery.

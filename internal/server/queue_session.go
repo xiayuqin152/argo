@@ -272,7 +272,7 @@ func withoutSession(items []queueItem) []queueItem {
 // once bound it returns the same identity used by the native reader.
 func (h *queueHub) checkIdentity(t target, it queueItem) error {
 	if it.Source == debateSource {
-		_, err := h.s.debates.queueIdentity(t.run, it.ID, true)
+		_, err := h.s.debate().queueIdentity(t.run, it.ID, true)
 		return err
 	}
 	if it.Target == nil {

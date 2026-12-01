@@ -93,7 +93,7 @@ func (h *queueHub) native(run string, q *runQueue, t target, it queueItem) (bool
 		return false, errWakeOrigin
 	}
 	if it.Source == debateSource {
-		origin, err = h.s.debates.queueIdentity(run, it.ID, false)
+		origin, err = h.s.debate().queueIdentity(run, it.ID, false)
 		if err != nil {
 			return false, err
 		}

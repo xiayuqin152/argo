@@ -952,6 +952,32 @@ func claudeTranscriptIdentity(path string) (id, cwd string, ok bool) {
 	return id, headCWD, ok
 }
 
+var (
+	manualMarkerSessionID     = []byte(`"sessionId"`)
+	manualMarkerCWD           = []byte(`"cwd"`)
+	manualMarkerAssistant     = []byte(`"assistant"`)
+	manualMarkerMessage       = []byte(`"message"`)
+	manualMarkerTurnContext   = []byte(`"turn_context"`)
+	manualMarkerTokenCount    = []byte(`"token_count"`)
+	manualMarkerThreadSetting = []byte(`"thread_settings_applied"`)
+	manualMarkerModel         = []byte(`"model"`)
+)
+
+func scanLines(b []byte, visit func(line []byte)) {
+	for len(b) > 0 {
+		line := b
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
+			line, b = b[:i], b[i+1:]
+		} else {
+			b = nil
+		}
+		line = bytes.TrimSpace(line)
+		if len(line) > 0 {
+			visit(line)
+		}
+	}
+}
+
 // claudeTranscriptCWDs returns both the initial cwd recorded in the head and
 // the latest cwd recorded in the tail. A Bash tool `cd` inside Claude Code
 // updates the virtual shell cwd on tail records while the CLI process's OS cwd
@@ -961,22 +987,37 @@ func claudeTranscriptCWDs(path string) (id, headCWD, tailCWD string, ok bool) {
 	if err != nil {
 		return "", "", "", false
 	}
-	scanRecords(head, func(o object) {
-		if id == "" {
-			id = str(o["sessionId"])
+	var meta struct {
+		SessionID string `json:"sessionId"`
+		CWD       string `json:"cwd"`
+	}
+	scanLines(head, func(line []byte) {
+		if !bytes.Contains(line, manualMarkerSessionID) && !bytes.Contains(line, manualMarkerCWD) {
+			return
 		}
-		if latest := str(o["cwd"]); latest != "" {
+		meta.SessionID, meta.CWD = "", ""
+		if json.Unmarshal(line, &meta) != nil {
+			return
+		}
+		if id == "" {
+			id = meta.SessionID
+		}
+		if meta.CWD != "" {
 			if headCWD == "" {
-				headCWD = latest
+				headCWD = meta.CWD
 			}
-			tailCWD = latest
+			tailCWD = meta.CWD
 		}
 	})
 	tail, err := readTail(path, manualHeadBytes)
 	if err == nil {
-		scanRecords(tail, func(o object) {
-			if latest := str(o["cwd"]); latest != "" {
-				tailCWD = latest
+		scanLines(tail, func(line []byte) {
+			if !bytes.Contains(line, manualMarkerCWD) {
+				return
+			}
+			meta.CWD = ""
+			if json.Unmarshal(line, &meta) == nil && meta.CWD != "" {
+				tailCWD = meta.CWD
 			}
 		})
 	}
@@ -1123,7 +1164,22 @@ func usageFromRecords(engine string, b []byte) (model.Usage, bool) {
 	var u model.Usage
 	u.Compactions = -1
 	found := false
-	scanRecords(b, func(o object) {
+	scanLines(b, func(line []byte) {
+		switch engine {
+		case "claude":
+			if !bytes.Contains(line, manualMarkerAssistant) || !bytes.Contains(line, manualMarkerMessage) {
+				return
+			}
+		case "codex":
+			if !bytes.Contains(line, manualMarkerTokenCount) && !bytes.Contains(line, manualMarkerTurnContext) &&
+				!bytes.Contains(line, manualMarkerThreadSetting) && !bytes.Contains(line, manualMarkerModel) {
+				return
+			}
+		}
+		var o object
+		if json.Unmarshal(line, &o) != nil {
+			return
+		}
 		switch engine {
 		case "claude":
 			if str(o["type"]) != "assistant" {

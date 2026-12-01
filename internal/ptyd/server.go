@@ -877,10 +877,19 @@ func (s *Server) releaseAgent(req Request, peer peercred.Process) Response {
 		t.inputMu.Unlock()
 		return errResponse(fmt.Errorf("清理 Agent 未消费的终端输入失败，没有续接 shell：%w", os.ErrClosed))
 	}
+	// Release t.mu while FlushInput drains/RPCs (keeping t.inputMu held so all
+	// guarded Agent writes and handoffs stay serialized), preventing a 1s+ stall
+	// on t.readLoop(), attached clients, and ptyd list.
+	t.mu.Unlock()
 	if err := sess.FlushInput(); err != nil {
-		t.mu.Unlock()
 		t.inputMu.Unlock()
 		return errResponse(fmt.Errorf("清理 Agent 未消费的终端输入失败，没有续接 shell：%w", err))
+	}
+	t.mu.Lock()
+	if !t.meta.Alive || len(t.meta.Agent) == 0 || t.meta.PID != peer.PID || procid.Start(peer.PID) != peer.Start {
+		t.mu.Unlock()
+		t.inputMu.Unlock()
+		return errResponse(errTerminalIdentityChanged)
 	}
 	argv := append([]string(nil), s.loginArgv...)
 	env := s.terminalEnvironment(t.meta.ID, t.meta.Context, t.shellEnv)
