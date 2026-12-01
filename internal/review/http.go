@@ -1,16 +1,15 @@
 package review
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
-	"maps"
 	"net/http"
 	"os"
-	"slices"
 	"time"
 
 	"loom/internal/apierr"
@@ -52,19 +51,149 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/review/mr/resolve", s.httpMRResolve)
 }
 
+func skipJSONSpace(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanJSONStr(b []byte, i int) (int, bool) {
+	hasEscape := false
+	i++ // skip opening '"'
+	for i < len(b) {
+		switch b[i] {
+		case '\\':
+			hasEscape = true
+			i += 2
+		case '"':
+			return i + 1, hasEscape
+		default:
+			i++
+		}
+	}
+	return len(b), hasEscape
+}
+
+func skipJSONVal(b []byte, i int) int {
+	if i >= len(b) {
+		return len(b)
+	}
+	switch b[i] {
+	case '"':
+		end, _ := scanJSONStr(b, i)
+		return end
+	case '{', '[':
+		depth := 1
+		i++
+		for i < len(b) && depth > 0 {
+			switch b[i] {
+			case '"':
+				i, _ = scanJSONStr(b, i)
+			case '{', '[':
+				depth++
+				i++
+			case '}', ']':
+				depth--
+				i++
+			default:
+				i++
+			}
+		}
+		return i
+	default:
+		for i < len(b) {
+			switch b[i] {
+			case ' ', '\t', '\r', '\n', ',', '}', ']':
+				return i
+			}
+			i++
+		}
+		return i
+	}
+}
+
+// hasTopLevelJSONKey reports whether a valid trimmed JSON object obj has a
+// depth-1 member named key, or any backslash-escaped depth-1 key (which
+// conservatively triggers fallback unmarshaling so unicode escapes cannot
+// bypass duplicate-key replacement).
+func hasTopLevelJSONKey(obj []byte, key string) bool {
+	i := skipJSONSpace(obj, 1) // skip opening '{'
+	if i >= len(obj) || obj[i] == '}' {
+		return false
+	}
+	for i < len(obj) {
+		if obj[i] != '"' {
+			return true
+		}
+		keyStart := i + 1
+		end, hasEscape := scanJSONStr(obj, i)
+		if end > len(obj) || end <= keyStart {
+			return true
+		}
+		if hasEscape {
+			return true
+		}
+		if len(key) == (end-1)-keyStart && string(obj[keyStart:end-1]) == key {
+			return true
+		}
+		i = skipJSONSpace(obj, end)
+		if i >= len(obj) || obj[i] != ':' {
+			return true
+		}
+		i = skipJSONSpace(obj, i+1)
+		i = skipJSONVal(obj, i)
+		i = skipJSONSpace(obj, i)
+		if i >= len(obj) || obj[i] == '}' {
+			return false
+		}
+		if obj[i] != ',' {
+			return true
+		}
+		i = skipJSONSpace(obj, i+1)
+	}
+	return false
+}
+
 // withIdentity adds the server-verified account scope to an MR read object so
 // the extension can discard a previous account's display. extcli answers are
 // JSON objects; an unexpected shape is returned unchanged rather than guessed.
 func withIdentity(raw json.RawMessage, identity string) json.RawMessage {
-	var obj map[string]json.RawMessage
-	if json.Unmarshal(raw, &obj) != nil || obj == nil {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' || !json.Valid(trimmed) {
 		return raw
 	}
-	b, err := json.Marshal(identity)
+	quoted, err := json.Marshal(identity)
 	if err != nil {
 		return raw
 	}
-	obj["identity"] = b
+	inner := bytes.TrimSpace(trimmed[1 : len(trimmed)-1])
+	if len(inner) == 0 {
+		out := make([]byte, 0, len(`{"identity":}`)+len(quoted))
+		out = append(out, `{"identity":`...)
+		out = append(out, quoted...)
+		out = append(out, '}')
+		return out
+	}
+	if !hasTopLevelJSONKey(trimmed, "identity") {
+		body := bytes.TrimRight(trimmed[:len(trimmed)-1], " \t\r\n")
+		out := make([]byte, 0, len(body)+len(`,"identity":}`)+len(quoted))
+		out = append(out, body...)
+		out = append(out, `,"identity":`...)
+		out = append(out, quoted...)
+		out = append(out, '}')
+		return out
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &obj) != nil || obj == nil {
+		return raw
+	}
+	obj["identity"] = quoted
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return raw
@@ -76,6 +205,31 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("review: write response: %v", err)
+	}
+}
+
+func writeRawJSON(w http.ResponseWriter, status int, raw json.RawMessage) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(status)
+		if _, err := w.Write([]byte("null\n")); err != nil {
+			log.Printf("review: write response: %v", err)
+		}
+		return
+	}
+	if !json.Valid(trimmed) {
+		writeJSON(w, status, raw)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if _, err := w.Write(trimmed); err != nil {
+		log.Printf("review: write response: %v", err)
+		return
+	}
+	if _, err := w.Write([]byte("\n")); err != nil {
 		log.Printf("review: write response: %v", err)
 	}
 }
@@ -583,7 +737,7 @@ func (s *Service) mrRead(what string) http.HandlerFunc {
 			fail(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, withIdentity(res.Raw, res.Identity))
+		writeRawJSON(w, http.StatusOK, withIdentity(res.Raw, res.Identity))
 	}
 }
 
@@ -607,7 +761,7 @@ func (s *Service) httpMRFileReview(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, raw)
+	writeRawJSON(w, http.StatusOK, raw)
 }
 
 // mrPost is the body of the MR write routes. An inline comment only comes
@@ -647,19 +801,6 @@ var errMRConflict = errors.New("MR 状态冲突")
 
 func conflict(format string, args ...any) error {
 	return fmt.Errorf("%w：%s", errMRConflict, fmt.Sprintf(format, args...))
-}
-
-// mrNote is a stored note in the caller's workspace.
-func (s *Service) mrNote(wsID, id string) (Note, error) {
-	ws, err := s.ws(wsID)
-	if err != nil {
-		return Note{}, err
-	}
-	n, err := s.Notes.Get(id)
-	if err != nil {
-		return n, err
-	}
-	return n, noteInWS(ws, n)
 }
 
 // httpMRSubmit publishes the chosen notes in one review: 「提交评审」 and
@@ -738,16 +879,27 @@ func posted(b MRBackend, l MRListing, n Note) bool {
 
 func (s *Service) submit(ctx context.Context, b MRBackend, ref MRRef, req mrPost) (submitResult, error) {
 	res := submitResult{Published: []string{}, Already: []string{}}
+	ws, err := s.ws(req.WS)
+	if err != nil {
+		return res, err
+	}
 	seen := map[string]bool{}
-	var notes []Note
+	checkedRepos := map[string]bool{}
+	notes := make([]Note, 0, len(req.Notes))
 	for _, id := range req.Notes {
 		if seen[id] {
 			return res, invalid("评论 %s 在列表里重复", id)
 		}
 		seen[id] = true
-		n, err := s.mrNote(req.WS, id)
+		n, err := s.Notes.Get(id)
 		if err != nil {
 			return res, err
+		}
+		if !checkedRepos[n.Repo] {
+			if err := noteInWS(ws, n); err != nil {
+				return res, err
+			}
+			checkedRepos[n.Repo] = true
 		}
 		notes = append(notes, n)
 	}
@@ -792,6 +944,7 @@ func (s *Service) submit(ctx context.Context, b MRBackend, ref MRRef, req mrPost
 	// Every note is checked before the first write: one note off the MR's
 	// versions, outdated or already published refuses the whole review.
 	pos := make([]Position, len(batch))
+	var checkCache mrCheckCache
 	for i, n := range batch {
 		if n.MR != nil && n.MR.Published {
 			return res, invalid("评论 %s 已发布到 MR，不能重复发布", noteWhere(n))
@@ -799,7 +952,7 @@ func (s *Service) submit(ctx context.Context, b MRBackend, ref MRRef, req mrPost
 		if n.Outdated {
 			return res, invalid("评论 %s 已过时（代码已改动），不能发布到 MR", noteWhere(n))
 		}
-		if pos[i], err = checkNoteOnMR(ctx, n, ref, info); err != nil {
+		if pos[i], err = checkNoteOnMRCached(ctx, n, ref, info, &checkCache); err != nil {
 			return res, err
 		}
 	}
@@ -827,8 +980,12 @@ func (s *Service) submit(ctx context.Context, b MRBackend, ref MRRef, req mrPost
 			// text so the rollback removes it too.
 			if l, lerr := b.List(ctx, ref); lerr == nil {
 				body := b.SentBody(n.Messages[0].Body)
+				draftIDs := make(map[string]bool, len(drafted))
+				for _, did := range drafted {
+					draftIDs[did] = true
+				}
 				for _, d := range l.Drafts {
-					if d.Body == body && !slices.Contains(slices.Collect(maps.Values(drafted)), d.ID) {
+					if d.Body == body && !draftIDs[d.ID] {
 						keep(n.ID, d.ID)
 						break
 					}
@@ -925,7 +1082,7 @@ func (s *Service) httpMRReply(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, raw)
+	writeRawJSON(w, http.StatusOK, raw)
 }
 
 func (s *Service) httpMRResolve(w http.ResponseWriter, r *http.Request) {
@@ -938,5 +1095,5 @@ func (s *Service) httpMRResolve(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, raw)
+	writeRawJSON(w, http.StatusOK, raw)
 }

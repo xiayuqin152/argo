@@ -10,7 +10,7 @@
 // Message and data formats: review-format.js and web/docs/review.md.
 // MR (v1.11) is site-specific: its 「打开 MR…」 entry lives in the optional
 // site module (docs/api.md v1.16), which calls openReview(ctx, {mode:"mr", mr}).
-import { h, icon, bus, cliLabel, store, asset } from './util.js';
+import { h, icon, bus, cliLabel, store, asset, stamp } from './util.js';
 import { api, apiFor } from './api.js';
 import { app, loadProfiles, focusRef, stillFocused } from './state.js';
 import { activeSlot } from './host-storage.js';
@@ -347,37 +347,71 @@ drawerExtras.push((a) => hasCap(CAP.editor) ? h('button.btn.sm.rv-agent', { type
 // pane says how many of them had their code changed since; 「未改」 opens
 // its review filtered to the others (is:untouched). The last answer per run
 // is drawn at once, a newer one is asked for each time the pane draws.
-const sentSums = new Map(); // run -> {at, scope, sum}
+const REVIEW_CACHE_TTL = 2000;
+const reviewScopeKey = (scope, run) => `${scope.hostID}\0${scope.wsID}\0${run}`;
+
+const sentSums = new Map(); // scopeKey -> {at, scope, sum}
+const sentInFlight = new Map(); // scopeKey -> {promise}
+function loadSent(scope, run) {
+  const key = reviewScopeKey(scope, run);
+  const existing = sentInFlight.get(key);
+  if (existing) return existing.promise;
+  const entry = { promise: null };
+  sentInFlight.set(key, entry);
+  const promise = apiFor(scope.hostID).reviewSent(scope.wsID, run).then((sum) => {
+    if (sentInFlight.get(key) !== entry || !stillFocused(scope)) return;
+    sentSums.set(key, { at: Date.now(), scope, sum });
+    for (const b of document.querySelectorAll('.rv-sent')) if (b._rvKey === key) b._paint?.(sum);
+  }, () => {
+    if (sentInFlight.get(key) !== entry || !stillFocused(scope)) return;
+    const prev = sentSums.get(key);
+    sentSums.set(key, { at: Date.now(), scope, sum: prev && stillFocused(prev.scope) ? prev.sum : null });
+  }).finally(() => {
+    if (sentInFlight.get(key) === entry) sentInFlight.delete(key);
+  });
+  entry.promise = promise;
+  return promise;
+}
 function sentSection(a) {
   if (!hasCap(CAP.editor) || a.state !== 'done') return null;
   const scope = focusRef();
+  const key = reviewScopeKey(scope, a.run);
   const box = h('div.dr-now.rv-sent', { role: 'status' });
-  const current = () => box.isConnected && stillFocused(scope);
   const paint = (sum) => {
     const l = F.sentLine(sum);
-    box.hidden = !l;
-    if (!l) { box.replaceChildren(); return; }
+    if (!l) {
+      const renderSig = 'hidden';
+      if (box._paintedSig === renderSig) return;
+      box.hidden = true;
+      box.replaceChildren();
+      box._paintedSig = renderSig;
+      stamp(box, 'rv-sent', scope.hostID, scope.wsID, a.run, null);
+      return;
+    }
     const repos = [...new Set(sum.untouched.map((u) => u.repo))];
+    const repo = repos.length === 1 ? repos[0] : undefined;
+    const note = sum.untouched.length === 1 ? sum.untouched[0].id : undefined;
+    const renderSig = JSON.stringify([l.lead, l.changed || '', l.unchanged || '', l.unknown || '', repo || '', note || '']);
+    if (box._paintedSig === renderSig) return;
     const open = () => reviewAgent(a.run, contextOfRun(a.run) || app.ui.ctx, {
-      repo: repos.length === 1 ? repos[0] : undefined, filter: 'is:untouched', note: sum.untouched.length === 1 ? sum.untouched[0].id : undefined,
+      repo, filter: 'is:untouched', note,
     });
     const parts = [
       l.changed ? h('span', l.changed) : null,
       l.unchanged ? h('button.btn.sm.rv-sent-open', { type: 'button', title: '在 VS Code 审阅里只看发出后代码没动的评论', onclick: open }, l.unchanged) : null,
       l.unknown ? h('span', { title: '发出时没找到评论所在的代码，或发出时的快照已被 git 清理' }, l.unknown) : null,
     ].filter(Boolean);
+    box.hidden = false;
     box.replaceChildren(icon('diff'), h('span', l.lead), ...parts.flatMap((x, i) => (i ? ['，', x] : [x])));
+    box._paintedSig = renderSig;
+    stamp(box, 'rv-sent', scope.hostID, scope.wsID, a.run, repo || '', note || '');
   };
-  const cached = sentSums.get(a.run);
+  box._rvKey = key;
+  box._paint = paint;
+  const cached = sentSums.get(key);
   const last = stillFocused(cached?.scope) ? cached : null;
   paint(last?.sum);
-  if (!last || Date.now() - last.at > 2000) {
-    apiFor(scope.hostID).reviewSent(scope.wsID, a.run).then((sum) => {
-      if (!current()) return;
-      sentSums.set(a.run, { at: Date.now(), scope, sum });
-      paint(sum);
-    }, () => {});
-  }
+  if (!last || Date.now() - last.at > REVIEW_CACHE_TTL) loadSent(scope, a.run);
   return box;
 }
 drawerSections.push(sentSection);
@@ -386,49 +420,86 @@ drawerSections.push(sentSection);
 // (loomd lists those created in its busy time and nobody else's). Each can
 // be opened or deleted, one at a time after a confirmation; nothing is
 // cleaned up on its own.
-const looseLists = new Map(); // run -> {at, scope, list}
+const looseLists = new Map(); // scopeKey -> {at, scope, list}
+const looseInFlight = new Map(); // scopeKey -> {promise}
+function loadLoose(scope, run, { force = false } = {}) {
+  const key = reviewScopeKey(scope, run);
+  if (!force && looseInFlight.has(key)) return looseInFlight.get(key).promise;
+  const entry = { promise: null };
+  looseInFlight.set(key, entry);
+  const promise = apiFor(scope.hostID).reviewLoose(scope.wsID, run).then((list) => {
+    if (looseInFlight.get(key) !== entry || !stillFocused(scope)) return;
+    looseLists.set(key, { at: Date.now(), scope, list });
+    for (const b of document.querySelectorAll('.rv-loose')) if (b._rvKey === key) b._paint?.(list);
+  }, () => {
+    if (looseInFlight.get(key) !== entry || !stillFocused(scope)) return;
+    const prev = looseLists.get(key);
+    looseLists.set(key, { at: Date.now(), scope, list: prev && stillFocused(prev.scope) ? prev.list : null });
+  }).finally(() => {
+    if (looseInFlight.get(key) === entry) looseInFlight.delete(key);
+  });
+  entry.promise = promise;
+  return promise;
+}
 function looseSection(a) {
   const scope = focusRef();
+  const key = reviewScopeKey(scope, a.run);
   const box = h('div.rv-loose', { hidden: true });
-  let generation = 0;
-  const current = () => box.isConnected && stillFocused(scope);
   const paint = (list) => {
     const files = list?.files || [];
-    box.hidden = !files.length;
-    if (!files.length) { box.replaceChildren(); return; }
+    const editor = hasCap(CAP.editor);
+    if (!files.length) {
+      const renderSig = 'hidden';
+      if (box._paintedSig === renderSig) return;
+      box.hidden = true;
+      box.replaceChildren();
+      box._paintedSig = renderSig;
+      stamp(box, 'rv-loose', scope.hostID, scope.wsID, a.run, editor, '', []);
+      return;
+    }
+    const dir = list.dir || '';
+    const baseDir = dir.replace(/\/+$/, '');
+    const items = files.map((f) => ({ f, path: baseDir + '/' + f.name, label: F.looseLine(f) }));
+    const tuples = items.map(({ f, label }) => [f.name, label, f.size ?? '', f.mtime ?? '']);
+    const renderSig = JSON.stringify([editor, dir, tuples]);
+    if (box._paintedSig === renderSig) return;
+    box.hidden = false;
     box.replaceChildren(h('div.sec', '仓库外新建的文件', h('span.count-pill', String(files.length))),
-      h('div.agent-list', { role: 'list', 'aria-label': '仓库外新建的文件' }, files.map((f) => {
-        const path = list.dir.replace(/\/+$/, '') + '/' + f.name;
-        return h('div.list-row', { role: 'listitem', style: { cursor: 'default' } },
-          h('span.nm', { title: path }, F.looseLine(f)),
-          hasCap(CAP.editor) ? h('button.btn.sm', { type: 'button', title: '在 VS Code 中打开 ' + path, onclick: () => bus.emit('open-path', { ctx: contextOfRun(a.run) || app.ui.ctx, path }) }, '在 VS Code 中打开') : null,
-          h('button.btn.sm', { type: 'button', title: '删除 ' + path, onclick: () => removeLoose(a, list, f) }, '删除…'));
-      })));
+      h('div.agent-list', { role: 'list', 'aria-label': '仓库外新建的文件' }, items.map(({ f, path, label }) =>
+        h('div.list-row', { role: 'listitem', style: { cursor: 'default' } },
+          h('span.nm', { title: path }, label),
+          editor ? h('button.btn.sm', { type: 'button', title: '在 VS Code 中打开 ' + path, onclick: () => bus.emit('open-path', { ctx: contextOfRun(a.run) || app.ui.ctx, path }) }, '在 VS Code 中打开') : null,
+          h('button.btn.sm', { type: 'button', title: '删除 ' + path, onclick: () => removeLoose(a, list, f) }, '删除…')))));
+    box._paintedSig = renderSig;
+    stamp(box, 'rv-loose', scope.hostID, scope.wsID, a.run, editor, dir, tuples);
   };
-  const load = () => {
-    const seq = ++generation;
-    return apiFor(scope.hostID).reviewLoose(scope.wsID, a.run).then((list) => {
-      if (!current() || seq !== generation) return;
-      looseLists.set(a.run, { at: Date.now(), scope, list });
-      paint(list);
-    }, () => {});
-  };
-  box._reload = load;
-  const cached = looseLists.get(a.run);
+  box._rvKey = key;
+  box._paint = paint;
+  box._reload = () => loadLoose(scope, a.run, { force: true });
+  const cached = looseLists.get(key);
   const last = stillFocused(cached?.scope) ? cached : null;
   paint(last?.list);
-  if (!last || Date.now() - last.at > 2000) load();
+  if (!last || Date.now() - last.at > REVIEW_CACHE_TTL) loadLoose(scope, a.run);
   return box;
 }
 async function removeLoose(a, list, f) {
   const path = list.dir.replace(/\/+$/, '') + '/' + f.name;
   if (!(await confirmDialog('删除这个文件？', `${F.looseLine(f)}\n${path}\n\n只删除这一个文件，删除后不能恢复。`, { ok: '删除', danger: true }))) return;
+  const scope = focusRef();
   try {
     await api.reviewLooseDelete(app.wsId, a.run, f.name);
     toast(`已删除 ${f.name}`);
   } catch (e) { toastError('删除失败：', e, { kind: 'warn' }); }
-  looseLists.delete(a.run);
-  for (const b of document.querySelectorAll('.rv-loose')) b._reload();
+  looseLists.delete(reviewScopeKey(scope, a.run));
+  const reloaded = new Set();
+  for (const b of document.querySelectorAll('.rv-loose')) {
+    const key = b._rvKey;
+    if (key) {
+      if (reloaded.has(key)) continue;
+      reloaded.add(key);
+    }
+    b._reload?.();
+  }
 }
 drawerSections.push(looseSection);
 // RV-10: the session pane of an Agent whose terminal was closed still

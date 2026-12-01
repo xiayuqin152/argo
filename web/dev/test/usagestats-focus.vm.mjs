@@ -107,7 +107,9 @@ async function harness(cached) {
     clearTimeout(id) { timers.delete(id); }, setInterval() { return 1; },
   });
   const boundaries = {
-    'util.js': { h, put: (el, ...children) => el.replaceChildren(...children), icon: () => null,
+    'util.js': { h, put: (el, ...children) => el.replaceChildren(...children),
+      morph: (el, next) => el.replaceChildren(...(Array.isArray(next) ? next : [next])),
+      icon: () => null,
       store: { get: (_key, fallback) => fallback, set() { throw Error('unexpected preference write'); } },
       bus: { on() {}, emit() {} } },
     'state.js': { app: { settings: { usageIndicator: false } }, hostFocused: () => true },

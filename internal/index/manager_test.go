@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -572,6 +574,268 @@ func TestFuzzyScoreClasses(t *testing.T) {
 	}
 	if !isBoundary("HTTPServer", 4) || isBoundary("HTTPServer", 2) || !isBoundary("get_ad", 4) || !isBoundary("v2Name", 1) {
 		t.Error("isBoundary")
+	}
+	if indexFold("abc", "") != 0 || indexFold("", "") != 0 || indexBoundaryFold("abc", "") != 0 || indexBoundaryFold("", "") != 0 {
+		t.Error("empty ql fold guard")
+	}
+}
+
+// refFuzzyScore is the unpruned reference implementation used to verify
+// exact parity of fuzzyScoreMin and subsequenceScore.
+func refFuzzyScore(name, q, ql string) (int, bool) {
+	n, m := len(name), len(ql)
+	if m == 0 || m > n {
+		return 0, false
+	}
+	isSubseq := func(sub, s string) bool {
+		j := 0
+		for i := 0; i < len(s) && j < len(sub); i++ {
+			if lowerByte(s[i]) == sub[j] {
+				j++
+			}
+		}
+		return j == len(sub)
+	}
+	short := 64 - min(n, 64)
+	if n == m && hasPrefixFold(name, ql) {
+		s := 10000 + short
+		if name == q {
+			s += 1000
+		}
+		return s, true
+	}
+	if hasPrefixFold(name, ql) {
+		s := 8000 + short
+		if strings.HasPrefix(name, q) {
+			s += 500
+		}
+		if isBoundary(name, m) {
+			s += 300
+		}
+		return s, true
+	}
+	if i := indexBoundaryFold(name, ql); i >= 0 {
+		s := 5000 + short - min(i, 32)
+		if name[i:i+m] == q {
+			s += 200
+		}
+		return s, true
+	}
+	if !isSubseq(ql, name) {
+		return 0, false
+	}
+	s := 1000 + short
+	pos, prev := 0, -1
+	for k := 0; k < m; k++ {
+		c := ql[k]
+		j := indexByteFold(name, pos, c)
+		if !isBoundary(name, j) && j != prev+1 {
+			for b := j + 1; b < n; b++ {
+				if lowerByte(name[b]) == c && isBoundary(name, b) && isSubseq(ql[k+1:], name[b+1:]) {
+					j = b
+					break
+				}
+			}
+		}
+		if isBoundary(name, j) {
+			s += 60
+		}
+		if j == prev+1 {
+			s += 30
+		} else if prev >= 0 {
+			s -= min(j-prev-1, 15)
+		}
+		if name[j] == q[k] {
+			s += 2
+		}
+		prev, pos = j, j+1
+	}
+	return s, true
+}
+
+func TestFuzzyScoreMinRandomizedParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	const alphabet = "abcdeABCDE_012"
+	randStr := func(n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = alphabet[rng.Intn(len(alphabet))]
+		}
+		return string(b)
+	}
+	buf := make([]int, 0, 64)
+	for iter := 0; iter < 4000; iter++ {
+		n := 1 + rng.Intn(50)
+		name := randStr(n)
+		var q string
+		switch iter % 5 {
+		case 0:
+			q = name
+		case 1:
+			q = name[:1+rng.Intn(n)]
+		case 2:
+			var sb strings.Builder
+			for i := 0; i < n; i++ {
+				if rng.Intn(3) == 0 {
+					c := name[i]
+					if rng.Intn(2) == 0 {
+						c = lowerByte(c)
+					}
+					sb.WriteByte(c)
+				}
+			}
+			if sb.Len() == 0 {
+				sb.WriteByte(name[0])
+			}
+			q = sb.String()
+		case 3:
+			a := rng.Intn(n)
+			b := a + 1 + rng.Intn(n-a)
+			q = name[a:b]
+		default:
+			q = randStr(1 + rng.Intn(min(n, 40)))
+		}
+		ql := strings.ToLower(q)
+		wantS, wantOK := refFuzzyScore(name, q, ql)
+		gotS, gotOK := fuzzyScore(name, q, ql)
+		if gotOK != wantOK || gotS != wantS {
+			t.Fatalf("fuzzyScore(%q, %q) = (%d, %v), want (%d, %v)", name, q, gotS, gotOK, wantS, wantOK)
+		}
+		bounds := []int{math.MinInt, wantS - 1, wantS, wantS + 1, math.MaxInt}
+		for _, minS := range bounds {
+			s, ok := fuzzyScoreMin(name, q, ql, minS, buf)
+			if !wantOK {
+				if ok {
+					t.Fatalf("fuzzyScoreMin(%q, %q, min=%d) = (%d, true), want false", name, q, minS, s)
+				}
+				continue
+			}
+			if wantS >= minS {
+				if !ok || s != wantS {
+					t.Fatalf("fuzzyScoreMin(%q, %q, min=%d) = (%d, %v), want (%d, true)", name, q, minS, s, ok, wantS)
+				}
+			} else if ok && s != wantS {
+				t.Fatalf("fuzzyScoreMin(%q, %q, min=%d) returned wrong score %d, want %d or pruned", name, q, minS, s, wantS)
+			}
+		}
+	}
+}
+
+func TestFuzzyScoreLongQueryPruningAndNegativeSubseq(t *testing.T) {
+	// m = 60 (>= 46): maxSubseq = 1000 + short + 92*60 > maxBoundary = 5200 + short.
+	// A boundary match must NOT fall through to subsequence when minScore > maxBoundary.
+	q60 := strings.Repeat("a1", 30)
+	boundaryName := "x_" + q60 + "_y"
+	refS, refOK := refFuzzyScore(boundaryName, q60, q60)
+	if !refOK || refS >= 5300 {
+		t.Fatalf("unexpected boundary baseline: (%d, %v)", refS, refOK)
+	}
+	if s, ok := fuzzyScoreMin(boundaryName, q60, q60, 5300, make([]int, len(q60))); ok {
+		t.Fatalf("m=60 boundary match leaked into subsequence tier: (%d, true)", s)
+	}
+	// A non-boundary mid-word subsequence of length 60 with letter/digit boundaries
+	// scores > 5300 and must NOT be pruned.
+	subseqName := "z" + q60
+	subRefS, subRefOK := refFuzzyScore(subseqName, q60, q60)
+	if !subRefOK || subRefS <= 5300 {
+		t.Fatalf("unexpected subseq baseline: (%d, %v)", subRefS, subRefOK)
+	}
+	if s, ok := fuzzyScoreMin(subseqName, q60, q60, 5300, make([]int, len(q60))); !ok || s != subRefS {
+		t.Fatalf("m=60 high-scoring subseq pruned: got (%d, %v), want (%d, true)", s, ok, subRefS)
+	}
+
+	// m = 90 (>= 85): maxSubseq = 1000 + short + 92*90 = 9280 + short > maxPrefix = 8800 + short.
+	// A prefix match must NOT fall through to subsequence when minScore > maxPrefix.
+	q90 := strings.Repeat("a1", 45)
+	prefixName := q90 + "_tail"
+	prefRefS, prefRefOK := refFuzzyScore(prefixName, q90, q90)
+	if !prefRefOK || prefRefS >= 8900 {
+		t.Fatalf("unexpected prefix baseline: (%d, %v)", prefRefS, prefRefOK)
+	}
+	if s, ok := fuzzyScoreMin(prefixName, q90, q90, 8900, make([]int, len(q90))); ok {
+		t.Fatalf("m=90 prefix match leaked into subsequence tier: (%d, true)", s)
+	}
+	// A non-prefix, non-boundary subsequence of length 90 scoring > 8900 must still match.
+	subseq90 := "z" + q90
+	sub90S, sub90OK := refFuzzyScore(subseq90, q90, q90)
+	if !sub90OK || sub90S <= 8900 {
+		t.Fatalf("unexpected m=90 subseq baseline: (%d, %v)", sub90S, sub90OK)
+	}
+	if s, ok := fuzzyScoreMin(subseq90, q90, q90, 8900, make([]int, len(q90))); !ok || s != sub90S {
+		t.Fatalf("m=90 high-scoring subseq pruned: got (%d, %v), want (%d, true)", s, ok, sub90S)
+	}
+
+	// Negative subsequence score (m >= 68 with large gaps): unfilled topK must still accept it.
+	q80 := strings.Repeat("A", 80)
+	ql80 := strings.ToLower(q80)
+	negName := "z" + strings.Repeat(strings.Repeat("b", 20)+"a", 80)
+	negS, negOK := fuzzyScore(negName, q80, ql80)
+	if !negOK || negS >= 0 {
+		t.Fatalf("expected negative subsequence score, got (%d, %v)", negS, negOK)
+	}
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"a.go": "package a\nfunc " + negName + "() {}\n",
+	})
+	m := newTestManager(t, "")
+	build(t, m, root)
+	res, err := m.Symbols(context.Background(), q80, []string{root}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) != 1 || res[0].Name != negName || res[0].Score != negS {
+		t.Fatalf("negative-score symbol lost in searchSymbols: %+v", res)
+	}
+}
+
+func TestSearchSymbolsTieBreakingAndUnicodeContainer(t *testing.T) {
+	root := t.TempDir()
+	// Create many equal-score prefix matches across files so pruning hits the
+	// exact minScore boundary and relies on strict '>' + topK heap tie-breaking.
+	var sb strings.Builder
+	sb.WriteString("package p\n")
+	for i := 25; i >= 0; i-- {
+		// Same length, same prefix "Foo", same boundary after "Foo": identical score.
+		fmt.Fprintf(&sb, "func Foo_%c() {}\n", 'A'+i)
+	}
+	writeFiles(t, root, map[string]string{
+		"b.go": sb.String(),
+		"a.go": "package p\nfunc Foo_A() {}\nfunc Foo_B() {}\n",
+		"u.go": "package p\ntype Café struct{}\nfunc (Café) Brew() {}\n",
+	})
+	m := newTestManager(t, "")
+	build(t, m, root)
+	ctx := context.Background()
+	res, err := m.Symbols(ctx, "Foo", []string{root}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) != 5 {
+		t.Fatalf("got %d results, want 5", len(res))
+	}
+	// Exact tie-breaking: name ascending, then path ascending.
+	want := []struct {
+		name string
+		base string
+	}{
+		{"Foo_A", "a.go"},
+		{"Foo_A", "b.go"},
+		{"Foo_B", "a.go"},
+		{"Foo_B", "b.go"},
+		{"Foo_C", "b.go"},
+	}
+	for i, w := range want {
+		if res[i].Name != w.name || filepath.Base(res[i].Path) != w.base {
+			t.Errorf("res[%d] = %s (%s), want %s (%s)", i, res[i].Name, filepath.Base(res[i].Path), w.name, w.base)
+		}
+	}
+	// Non-ASCII container case folding via qualified query (upper-case É in Café -> café).
+	res, err = m.Symbols(ctx, "CAFÉ.brew", []string{root}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) != 1 || res[0].Name != "Brew" || res[0].Container != "Café" {
+		t.Errorf("unicode container query: %+v", res)
 	}
 }
 

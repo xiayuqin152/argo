@@ -106,6 +106,12 @@ type hostReply struct {
 	Result json.RawMessage `json:"result,omitempty"`
 	Error  string          `json:"error,omitempty"`
 	Code   string          `json:"code,omitempty"`
+	parsed map[string]any
+}
+
+type hostResult struct {
+	raw json.RawMessage
+	obj map[string]any
 }
 
 type hostMessage struct {
@@ -1007,6 +1013,13 @@ func (h *Hub) handleReply(hs *host, m hostMessage) {
 	if err != nil {
 		return
 	}
+	var (
+		obj    map[string]any
+		objErr error
+	)
+	if m.OK && m.Error == "" && m.Code == "" && len(m.Result) > 0 && string(m.Result) != "null" {
+		objErr = json.Unmarshal(m.Result, &obj)
+	}
 	h.mu.Lock()
 	if h.host != hs {
 		h.mu.Unlock()
@@ -1040,13 +1053,10 @@ func (h *Hub) handleReply(hs *host, m hostMessage) {
 			if m.Error == "" {
 				m.Error = "本地浏览器 reply 缺少有效 result 或包含矛盾错误字段"
 			}
-		} else {
-			var obj map[string]any
-			if json.Unmarshal(m.Result, &obj) != nil || obj == nil {
-				m.OK = false
-				m.Code = "failed"
-				m.Error = "本地浏览器 reply result 不是 JSON 对象"
-			}
+		} else if objErr != nil || obj == nil {
+			m.OK = false
+			m.Code = "failed"
+			m.Error = "本地浏览器 reply result 不是 JSON 对象"
 		}
 	} else {
 		if m.Code == "" {
@@ -1059,44 +1069,46 @@ func (h *Hub) handleReply(hs *host, m hostMessage) {
 	if m.OK {
 		t := h.findLocked(p.tab)
 		if t != nil && t.WS == p.workspace && h.canOperateLocked(p.caller, t) {
-			var page struct {
-				Page struct {
-					URL       string `json:"url"`
-					Navigated bool   `json:"navigated"`
-				} `json:"page"`
-			}
-			if err := json.Unmarshal(m.Result, &page); err == nil && page.Page.URL != "" && (navigates(p.op) || page.Page.Navigated) {
-				action := p.caller.auditAction
-				if action == "" {
-					action = "navigate"
+			if page, ok := obj["page"].(map[string]any); ok {
+				urlStr, _ := page["url"].(string)
+				navigated, _ := page["navigated"].(bool)
+				if urlStr != "" && (navigates(p.op) || navigated) {
+					action := p.caller.auditAction
+					if action == "" {
+						action = "navigate"
+					}
+					h.auditLocked(hs, p.caller, p.tab, action, urlStr)
 				}
-				h.auditLocked(hs, p.caller, p.tab, action, page.Page.URL)
 			}
 		}
 	}
 	h.mu.Unlock()
+	rep := hostReply{ID: id, OK: m.OK, Result: m.Result, Error: m.Error, Code: m.Code}
+	if m.OK {
+		rep.parsed = obj
+	}
 	select {
-	case p.ch <- hostReply{ID: id, OK: m.OK, Result: m.Result, Error: m.Error, Code: m.Code}:
+	case p.ch <- rep:
 	default:
 	}
 }
 
-func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, ws, op string, args map[string]any, timeout time.Duration, rev uint64, tabMeta *Tab) (json.RawMessage, int64, error) {
+func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, ws, op string, args map[string]any, timeout time.Duration, rev uint64, tabMeta *Tab) (hostResult, int64, error) {
 	if ctx.Err() != nil {
-		return nil, 0, fault(409, "cancelled", "浏览器命令已取消")
+		return hostResult{}, 0, fault(409, "cancelled", "浏览器命令已取消")
 	}
 	h.mu.Lock()
 	if h.host != hs || h.closed {
 		h.mu.Unlock()
-		return nil, 0, fault(503, "client_unavailable", "本地浏览器连接已结束")
+		return hostResult{}, 0, fault(503, "client_unavailable", "本地浏览器连接已结束")
 	}
 	if !hs.ready {
 		h.mu.Unlock()
-		return nil, 0, fault(503, "host_not_ready", "本地浏览器尚未就绪")
+		return hostResult{}, 0, fault(503, "host_not_ready", "本地浏览器尚未就绪")
 	}
 	if hs.grant == nil || hs.grant.token != token || !hs.grant.covers(ws) || !h.now().Before(hs.grant.expiresAt) {
 		h.mu.Unlock()
-		return nil, 0, fault(409, "control_revoked", "浏览器操作授权已撤销或过期")
+		return hostResult{}, 0, fault(409, "control_revoked", "浏览器操作授权已撤销或过期")
 	}
 	h.nextID++
 	id := h.nextID
@@ -1119,7 +1131,7 @@ func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, ws, 
 	// Serialize the catalog and the command on one outbound lock. A command
 	// carrying a revision the host has not seen is preceded by a full catalog.
 	if err := hs.outMu.LockContext(ctx); err != nil {
-		return nil, id, fault(409, "cancelled", "浏览器命令已取消")
+		return hostResult{}, id, fault(409, "cancelled", "浏览器命令已取消")
 	}
 	h.mu.Lock()
 	current := h.host == hs && hs.ready && hs.grant != nil && hs.grant.token == token && hs.grant.covers(ws) && h.now().Before(hs.grant.expiresAt)
@@ -1132,24 +1144,24 @@ func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, ws, 
 	h.mu.Unlock()
 	if !current {
 		hs.outMu.Unlock()
-		return nil, id, fault(409, "control_revoked", "浏览器操作授权已撤销或过期")
+		return hostResult{}, id, fault(409, "control_revoked", "浏览器操作授权已撤销或过期")
 	}
 	if catalogMsg != nil {
 		if err := hs.send(ctx, catalogMsg); err != nil {
 			hs.outMu.Unlock()
 			if err == context.Canceled || err == context.DeadlineExceeded {
-				return nil, id, fault(409, "cancelled", "浏览器命令已取消")
+				return hostResult{}, id, fault(409, "cancelled", "浏览器命令已取消")
 			}
-			return nil, id, fault(503, "client_unavailable", "发送浏览器目录失败："+err.Error())
+			return hostResult{}, id, fault(503, "client_unavailable", "发送浏览器目录失败："+err.Error())
 		}
 		hs.sentRevision = latest
 	}
 	if err := hs.send(ctx, msg); err != nil {
 		hs.outMu.Unlock()
 		if err == context.Canceled || err == context.DeadlineExceeded {
-			return nil, id, fault(409, "cancelled", "浏览器命令已取消")
+			return hostResult{}, id, fault(409, "cancelled", "浏览器命令已取消")
 		}
-		return nil, id, fault(503, "client_unavailable", "发送浏览器命令失败："+err.Error())
+		return hostResult{}, id, fault(503, "client_unavailable", "发送浏览器命令失败："+err.Error())
 	}
 	hs.outMu.Unlock()
 	timer := time.NewTimer(timeout)
@@ -1163,7 +1175,7 @@ func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, ws, 
 			if rep.Error == "" {
 				rep.Error = "本地浏览器命令失败"
 			}
-			return nil, id, hostError(rep)
+			return hostResult{}, id, hostError(rep)
 		}
 		if rep.Error != "" || rep.Code != "" {
 			if rep.Code == "" {
@@ -1172,24 +1184,26 @@ func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, ws, 
 			if rep.Error == "" {
 				rep.Error = "本地浏览器命令失败"
 			}
-			return nil, id, hostError(rep)
+			return hostResult{}, id, hostError(rep)
 		}
 		if len(rep.Result) == 0 || string(rep.Result) == "null" {
-			return nil, id, fault(500, "failed", "本地浏览器 reply 缺少 result")
+			return hostResult{}, id, fault(500, "failed", "本地浏览器 reply 缺少 result")
 		}
-		var obj map[string]any
-		if json.Unmarshal(rep.Result, &obj) != nil || obj == nil {
-			return nil, id, fault(500, "failed", "本地浏览器 reply result 不是 JSON 对象")
+		obj := rep.parsed
+		if obj == nil {
+			if json.Unmarshal(rep.Result, &obj) != nil || obj == nil {
+				return hostResult{}, id, fault(500, "failed", "本地浏览器 reply result 不是 JSON 对象")
+			}
 		}
-		return rep.Result, id, nil
+		return hostResult{raw: rep.Result, obj: obj}, id, nil
 	case <-hs.done:
-		return nil, id, fault(503, "client_unavailable", "本地浏览器连接已结束，命令未完成")
+		return hostResult{}, id, fault(503, "client_unavailable", "本地浏览器连接已结束，命令未完成")
 	case <-ctx.Done():
 		h.cancelPending(hs, id, "timeout", "调用方已取消")
-		return nil, id, fault(409, "cancelled", "浏览器命令已取消")
+		return hostResult{}, id, fault(409, "cancelled", "浏览器命令已取消")
 	case <-timer.C:
 		h.cancelPending(hs, id, "timeout", "浏览器命令超时")
-		return nil, id, fault(504, "timeout", "浏览器命令超时")
+		return hostResult{}, id, fault(504, "timeout", "浏览器命令超时")
 	}
 }
 

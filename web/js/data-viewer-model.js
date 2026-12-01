@@ -31,7 +31,8 @@ const tooBig = (s) => s.length > MAX_PARSE_BYTES || (s.length * 3 > MAX_PARSE_BY
 // selection of log lines fails at thousands of starts, and throwing that
 // often costs seconds.
 const NUM = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
-const WORDS = [['true', { type: 'boolean', value: true }], ['false', { type: 'boolean', value: false }], ['null', { type: 'null' }]];
+const isAlpha = (c) => c >= 97 && c <= 122;
+const isNumCh = (c) => (c >= 48 && c <= 57) || c === 45 || c === 43 || c === 46 || c === 101 || c === 69;
 
 // Terminal cells of one code point (xterm with unicode11: CJK and emoji 2).
 function cells(cp) {
@@ -64,7 +65,8 @@ class Parser {
     if (depth > MAX_DEPTH) return this.fail('deep');
     this.ws();
     this.nodes++;
-    const c = this.s[this.i];
+    const s = this.s, i = this.i;
+    const c = s[i];
     if (c === '{') return this.object(depth);
     if (c === '[') return this.array(depth);
     if (c === '"') {
@@ -74,12 +76,35 @@ class Parser {
       this.joins++;
       return { type: 'string', value: v, joined: true };
     }
-    if (c === 't' || c === 'f' || c === 'n') {
-      const word = this.token(/[a-z]/);
-      for (const [w, node] of WORDS) if (word === w) return { ...node };
+    if (!this.wrap) {
+      if (c === 't') {
+        if (s.startsWith('true', i)) { this.i = i + 4; return { type: 'boolean', value: true }; }
+        return this.fail();
+      }
+      if (c === 'f') {
+        if (s.startsWith('false', i)) { this.i = i + 5; return { type: 'boolean', value: false }; }
+        return this.fail();
+      }
+      if (c === 'n') {
+        if (s.startsWith('null', i)) { this.i = i + 4; return { type: 'null' }; }
+        return this.fail();
+      }
+      const cc = s.charCodeAt(i);
+      if (cc === 45 || (cc >= 48 && cc <= 57)) {
+        NUM.lastIndex = i;
+        const m = NUM.exec(s);
+        if (m) { this.i = NUM.lastIndex; return { type: 'number', raw: m[0] }; }
+      }
       return this.fail();
     }
-    const raw = this.token(/[-+.\deE]/);
+    if (c === 't' || c === 'f' || c === 'n') {
+      const word = this.token(isAlpha);
+      if (word === 'true') return { type: 'boolean', value: true };
+      if (word === 'false') return { type: 'boolean', value: false };
+      if (word === 'null') return { type: 'null' };
+      return this.fail();
+    }
+    const raw = this.token(isNumCh);
     NUM.lastIndex = 0;
     const m = NUM.exec(raw);
     if (!m || m[0].length !== raw.length) return this.fail();
@@ -87,16 +112,23 @@ class Parser {
   }
   // The characters of a number or word from i; with `wrap` a line break and
   // its indent inside the token are dropped (a TUI wrapped mid-token).
-  token(re) {
-    const s = this.s;
-    let out = '', i = this.i;
+  token(ok) {
+    const s = this.s, start = this.i;
+    let i = start;
+    while (ok(s.charCodeAt(i))) i++;
+    if (!this.wrap || i === start || !isBreak(s, i)) {
+      this.i = i;
+      return s.slice(start, i);
+    }
+    let out = s.slice(start, i);
     for (;;) {
-      if (re.test(s[i] || '')) { out += s[i++]; continue; }
-      if (this.wrap && out && isBreak(s, i)) {
-        const next = afterBreak(s, i, Infinity);
-        if (re.test(s[next] || '')) { i = next; continue; }
-      }
-      break;
+      const next = afterBreak(s, i, Infinity);
+      if (!ok(s.charCodeAt(next))) break;
+      const seg = next;
+      i = next + 1;
+      while (ok(s.charCodeAt(i))) i++;
+      out += s.slice(seg, i);
+      if (!isBreak(s, i)) break;
     }
     this.i = i;
     return out;
@@ -445,48 +477,80 @@ export function findKeys(root, query, limit = 1000) {
   }
   const lq = q.toLowerCase();
   const routes = [];
+  const c0 = kids(root);
+  if (!c0) return { routes, more: false };
   // Preorder over child slots: a key's row comes before its descendants'
   // and before its next sibling's.
-  const stack = [];
-  const pushKids = (n, route) => { for (let i = childCount(n) - 1; i >= 0; i--) stack.push([n, i, route]); };
-  pushKids(root, []);
-  while (stack.length) {
-    const [parent, i, at] = stack.pop();
-    const route = [...at, i];
-    const c = kids(parent);
-    if (c.type === 'object' && c.entries[i][0].toLowerCase().includes(lq)) {
-      if (routes.length >= limit) return { routes, more: true };
-      routes.push(route);
+  const containers = [c0], indices = [0], path = [];
+  while (containers.length) {
+    const top = containers.length - 1;
+    const c = containers[top];
+    const i = indices[top];
+    if (c.type === 'object') {
+      if (i >= c.entries.length) { containers.pop(); indices.pop(); path.pop(); continue; }
+      indices[top] = i + 1;
+      const entry = c.entries[i];
+      if (entry[0].toLowerCase().includes(lq)) {
+        if (routes.length >= limit) return { routes, more: true };
+        const hit = path.slice();
+        hit.push(i);
+        routes.push(hit);
+      }
+      const child = kids(entry[1]);
+      if (child) { path.push(i); containers.push(child); indices.push(0); }
+    } else {
+      if (i >= c.items.length) { containers.pop(); indices.pop(); path.pop(); continue; }
+      indices[top] = i + 1;
+      const child = kids(c.items[i]);
+      if (child) { path.push(i); containers.push(child); indices.push(0); }
     }
-    pushKids(childAt(parent, i), route);
   }
   return { routes, more: false };
 }
 
 // ---------- text / log ----------
-const SEVERITY = { error: 3, warn: 2, info: 1, debug: 0 };
-const WORD = { FATAL: 'error', PANIC: 'error', CRITICAL: 'error', CRIT: 'error', ERROR: 'error', ERR: 'error', SEVERE: 'error', WARNING: 'warn', WARN: 'warn', INFO: 'info', NOTICE: 'info', DEBUG: 'debug', TRACE: 'debug' };
+const LEVELS = ['debug', 'info', 'warn', 'error'];
+const WORD_SEV = Object.assign(Object.create(null), {
+  FATAL: 3, PANIC: 3, CRITICAL: 3, CRIT: 3, ERROR: 3, ERR: 3, SEVERE: 3,
+  WARNING: 2, WARN: 2, INFO: 1, NOTICE: 1, DEBUG: 0, TRACE: 0,
+});
 const UPPER = /\b(FATAL|PANIC|CRITICAL|CRIT|ERROR|ERR|SEVERE|WARNING|WARN|INFO|NOTICE|DEBUG|TRACE)\b/g;
 // "Error 2026-11-06 …", "123:Warn …" (grep -n), "2026-11-06 12:00:01 Info …"
 const LEAD = /^\s*(?:\d+[:-])?\s*(?:[\[(]?[\d][\d\-/:.,TZ+ ]*[\])]?\s+)?(Fatal|Panic|Error|Warning|Warn|Info|Debug|Trace)\b/;
 const KEYED = /\b(?:level|severity|lvl)"?\s*[=:]\s*"?([A-Za-z]+)|\[(fatal|error|err|warning|warn|info|debug|trace)\]/gi;
 const GLOG = /^\s*(?:\d+[:-])?([EWFI])\d{4} \d\d:\d\d/;
-const GLOG_LEVEL = { E: 'error', F: 'error', W: 'warn', I: 'info' };
+const GLOG_SEV = Object.assign(Object.create(null), { E: 3, F: 3, W: 2, I: 1 });
 
 // The most severe level a line names: 'error' | 'warn' | 'info' | 'debug' | ''.
 // Upper-case words count anywhere; "Error"-style words only at the line start
 // (after a grep line number or a timestamp); level=… / "level":"…" / [error]
 // and glog's E1106 prefix in any case.
 export function logLevel(line) {
-  let best = '';
-  const take = (lv) => { if (lv && (!best || SEVERITY[lv] > SEVERITY[best])) best = lv; };
-  for (const m of line.matchAll(UPPER)) take(WORD[m[1]]);
+  if (!line) return '';
+  let best = -1, m;
+  UPPER.lastIndex = 0;
+  while ((m = UPPER.exec(line))) {
+    const s = WORD_SEV[m[1]];
+    if (s > best) { if (s === 3) return 'error'; best = s; }
+  }
   const lead = LEAD.exec(line);
-  if (lead) take(WORD[lead[1].toUpperCase()]);
-  for (const m of line.matchAll(KEYED)) take(WORD[(m[1] || m[2]).toUpperCase()]);
+  if (lead) {
+    const s = WORD_SEV[lead[1].toUpperCase()];
+    if (s > best) { if (s === 3) return 'error'; best = s; }
+  }
+  if (line.includes('=') || line.includes(':') || line.includes('[')) {
+    KEYED.lastIndex = 0;
+    while ((m = KEYED.exec(line))) {
+      const s = WORD_SEV[(m[1] || m[2]).toUpperCase()];
+      if (s > best) { if (s === 3) return 'error'; best = s; }
+    }
+  }
   const g = GLOG.exec(line);
-  if (g) take(GLOG_LEVEL[g[1]]);
-  return best;
+  if (g) {
+    const s = GLOG_SEV[g[1]];
+    if (s > best) best = s;
+  }
+  return best < 0 ? '' : LEVELS[best];
 }
 
 export const splitLines = (text) => String(text ?? '').split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
@@ -502,12 +566,12 @@ export function filterNote(total, shown, { query = '', error = false, warn = fal
   return parts.length ? `共 ${total} 行，已按 ${parts.join(' 与 ')} 过滤出 ${shown} 行`.replace(/ 「/g, '「').replace(/」 /g, '」') : '';
 }
 
-export function filterLines(lines, levels, { query = '', error = false, warn = false } = {}) {
+export function filterLines(lines, levels, { query = '', error = false, warn = false, lower = null } = {}) {
   const q = query.toLowerCase();
   const out = [];
   for (let i = 0; i < lines.length; i++) {
     if ((error || warn) && !((error && levels[i] === 'error') || (warn && levels[i] === 'warn'))) continue;
-    if (q && !lines[i].toLowerCase().includes(q)) continue;
+    if (q && !(lower ? lower[i] : lines[i].toLowerCase()).includes(q)) continue;
     out.push(i);
   }
   return out;

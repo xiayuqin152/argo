@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -173,8 +174,8 @@ func vaultFilterOptions(idx *vaultIndex, rows []vaultRow) (projects, workspaces 
 	return projects, workspaces
 }
 
-func vaultInt(r *http.Request, key string, def, max int) (int, error) {
-	raw := r.URL.Query().Get(key)
+func vaultInt(q url.Values, key string, def, max int) (int, error) {
+	raw := q.Get(key)
 	if raw == "" {
 		return def, nil
 	}
@@ -184,53 +185,93 @@ func vaultInt(r *http.Request, key string, def, max int) (int, error) {
 	}
 	return n, nil
 }
-func vaultCutoff(r *http.Request, now time.Time) (time.Time, error) {
-	older, err := vaultInt(r, "older", 0, 3650)
+func vaultCutoff(q url.Values, now time.Time) (time.Time, error) {
+	older, err := vaultInt(q, "older", 0, 3650)
 	if err != nil || older == 0 {
 		return time.Time{}, err
 	}
 	return now.AddDate(0, 0, -older), nil
 }
 
-func vaultMatches(v vaultRow, r *http.Request, query bool, cutoff time.Time) bool {
-	q := r.URL.Query()
-	if q.Get("favorites") == "1" && !v.Favorite {
-		return false
-	}
-	if engine := q.Get("engine"); engine != "" && engine != v.Engine {
-		return false
-	}
-	if project := q.Get("project"); project != "" && project != v.Project {
-		return false
-	}
-	if ws := q.Get("ws"); ws != "" && ws != v.WS {
-		return false
-	}
-	if !cutoff.IsZero() && (v.Updated.IsZero() || v.Updated.After(cutoff)) {
-		return false
-	}
-	if q.Get("hideEmpty") != "0" && v.Empty {
-		return false
-	}
-	if q.Get("who") == "mine" && v.Kind == sessions.KindHeadless {
-		return false
+type vaultFilter struct {
+	favorites       bool
+	engine          string
+	project         string
+	ws              string
+	hideEmpty       bool
+	mine            bool
+	cutoff          time.Time
+	queryText       string
+	queryHasNewline bool
+}
+
+func newVaultFilter(q url.Values, query bool, cutoff time.Time) vaultFilter {
+	f := vaultFilter{
+		favorites: q.Get("favorites") == "1",
+		engine:    q.Get("engine"),
+		project:   q.Get("project"),
+		ws:        q.Get("ws"),
+		hideEmpty: q.Get("hideEmpty") != "0",
+		mine:      q.Get("who") == "mine",
+		cutoff:    cutoff,
 	}
 	if query {
-		text := strings.ToLower(strings.TrimSpace(q.Get("q")))
-		return text == "" || strings.Contains(strings.ToLower(v.Title+"\n"+v.FirstPrompt+"\n"+v.RecentPrompt+"\n"+v.CWD+"\n"+v.ID), text)
+		f.queryText = strings.ToLower(strings.TrimSpace(q.Get("q")))
+		f.queryHasNewline = strings.ContainsRune(f.queryText, '\n')
+	}
+	return f
+}
+
+func (f vaultFilter) selective() bool {
+	return f.favorites || f.engine != "" || f.project != "" || f.ws != "" || f.mine || !f.cutoff.IsZero() || f.queryText != ""
+}
+
+func vaultFieldContains(field, lowerQuery string) bool {
+	return field != "" && strings.Contains(strings.ToLower(field), lowerQuery)
+}
+
+func vaultMatches(v vaultRow, f vaultFilter) bool {
+	if f.engine != "" && f.engine != v.Engine {
+		return false
+	}
+	if f.project != "" && f.project != v.Project {
+		return false
+	}
+	if f.ws != "" && f.ws != v.WS {
+		return false
+	}
+	if !f.cutoff.IsZero() && (v.Updated.IsZero() || v.Updated.After(f.cutoff)) {
+		return false
+	}
+	if f.hideEmpty && v.Empty {
+		return false
+	}
+	if f.mine && v.Kind == sessions.KindHeadless {
+		return false
+	}
+	if f.queryText != "" {
+		if f.queryHasNewline {
+			return strings.Contains(strings.ToLower(v.Title+"\n"+v.FirstPrompt+"\n"+v.RecentPrompt+"\n"+v.CWD+"\n"+v.ID), f.queryText)
+		}
+		return vaultFieldContains(v.Title, f.queryText) ||
+			vaultFieldContains(v.FirstPrompt, f.queryText) ||
+			vaultFieldContains(v.RecentPrompt, f.queryText) ||
+			vaultFieldContains(v.CWD, f.queryText) ||
+			vaultFieldContains(v.ID, f.queryText)
 	}
 	return true
 }
 
-func (s *Server) vaultTaskScope(r *http.Request) (*sessionScope, error) {
-	task := r.URL.Query().Get("task")
+func (s *Server) vaultTaskScope(q url.Values) (*sessionScope, error) {
+	task := q.Get("task")
 	if task == "" {
 		return nil, nil
 	}
-	if r.URL.Query().Get("ws") == "" {
+	wsID := q.Get("ws")
+	if wsID == "" {
 		return nil, invalid("当前任务筛选需要工作区")
 	}
-	ws, err := s.workspaceOf(r.URL.Query().Get("ws"))
+	ws, err := s.workspaceOf(wsID)
 	if err != nil {
 		return nil, err
 	}
@@ -244,40 +285,40 @@ func (s *Server) vaultTaskScope(r *http.Request) (*sessionScope, error) {
 	return &scope, nil
 }
 
-func validateVaultQuery(r *http.Request) error {
-	if end := r.URL.Query().Get("end"); end != "" && end != "any" && end != "exit" {
+func validateVaultQuery(q url.Values) error {
+	if end := q.Get("end"); end != "" && end != "any" && end != "exit" {
 		return invalid("end 只能是 any 或 exit")
 	}
-	if f := r.URL.Query().Get("favorites"); f != "" && f != "0" && f != "1" {
+	if f := q.Get("favorites"); f != "" && f != "0" && f != "1" {
 		return invalid("favorites 只能是 0 或 1")
 	}
-	if len(r.URL.Query().Get("q")) > 2048 {
+	if len(q.Get("q")) > 2048 {
 		return invalid("搜索词最多 2048 字节")
 	}
-	if e := r.URL.Query().Get("engine"); e != "" && e != "claude" && e != "codex" {
+	if e := q.Get("engine"); e != "" && e != "claude" && e != "codex" {
 		return invalid("engine 只能是 claude 或 codex")
 	}
 	return nil
 }
 
 func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
-	if err := validateVaultQuery(r); err != nil {
-		fail(w, err)
-		return
-	}
 	q := r.URL.Query()
+	if err := validateVaultQuery(q); err != nil {
+		fail(w, err)
+		return
+	}
 	endFilter := q.Get("end")
-	limit, err := vaultInt(r, "limit", 100, 200)
+	limit, err := vaultInt(q, "limit", 100, 200)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	offset, err := vaultInt(r, "offset", 0, 1000000)
+	offset, err := vaultInt(q, "offset", 0, 1000000)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	cutoff, err := vaultCutoff(r, time.Now())
+	cutoff, err := vaultCutoff(q, time.Now())
 	if err != nil {
 		fail(w, err)
 		return
@@ -297,39 +338,54 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Attribution and display titles run over the full snapshot; the expensive
-	// profile/run decoration runs only over the returned page below.
+	// profile/run and favorite/source decoration runs only on surviving/page rows.
 	rows := s.attributedVaultRows(attribution, list, runs)
 	favorites, err := s.sessions.Favorites()
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	decorateVaultFavorites(rows, favorites)
 	// The existing current-task filter applies before both paging and rg.
-	taskScope, err := s.vaultTaskScope(r)
+	taskScope, err := s.vaultTaskScope(q)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	filtered := []vaultRow{}
 	body := q.Get("body") == "1" && strings.TrimSpace(q.Get("q")) != ""
+	filter := newVaultFilter(q, !body, cutoff)
+	capHint := len(rows)
+	if filter.selective() || taskScope != nil || endFilter != "" {
+		capHint = min(len(rows), 64)
+	}
+	filtered := make([]vaultRow, 0, capHint)
 	for _, row := range rows {
-		if vaultMatches(row, r, !body, cutoff) && (taskScope == nil || taskScope.context(row.CWD) != "") {
-			if endFilter != "" {
-				if run, ok := runs[sessionHomeKey(row.Engine, row.ID, row.Home)]; ok {
-					if err := vaultReadEnd(&row, run); err != nil {
-						fail(w, err)
-						return
-					}
-				}
-				if row.Ended.IsZero() || row.EndReason == model.EndPTYDLost || endFilter == "exit" && (row.EndReason != model.EndExit || row.ExitCode == nil || *row.ExitCode != 0) {
-					continue
+		if !vaultMatches(row, filter) || (taskScope != nil && taskScope.context(row.CWD) == "") {
+			continue
+		}
+		if filter.favorites {
+			row.Source = sessions.SessionSource(row.Session)
+			row.Favorite = favorites.ContainsSource(row.Source)
+			if !row.Favorite {
+				continue
+			}
+		}
+		if endFilter != "" {
+			if run, ok := runs[sessionHomeKey(row.Engine, row.ID, row.Home)]; ok {
+				if err := vaultReadEnd(&row, run); err != nil {
+					fail(w, err)
+					return
 				}
 			}
-			filtered = append(filtered, row)
+			if row.Ended.IsZero() || row.EndReason == model.EndPTYDLost || endFilter == "exit" && (row.EndReason != model.EndExit || row.ExitCode == nil || *row.ExitCode != 0) {
+				continue
+			}
 		}
+		filtered = append(filtered, row)
 	}
 	if endFilter != "" {
+		if !filter.favorites {
+			decorateVaultFavorites(filtered, favorites)
+		}
 		sort.Slice(filtered, func(i, j int) bool { return vaultEndedLess(filtered[i], filtered[j]) })
 	}
 	projects, workspaces := vaultFilterOptions(attribution, rows)
@@ -359,6 +415,9 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 			fail(w, err)
 			return
 		}
+		if !filter.favorites && endFilter == "" {
+			decorateVaultFavorites(filtered, favorites)
+		}
 		// Reuse body results only from a stable, successful scan. While a scan
 		// is pending or failed, a late search can replace the cache with old
 		// snippets under the same generation. A publish changes the generation
@@ -374,27 +433,30 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		allowed := map[string]bool{}
-		for _, row := range filtered {
-			allowed[row.Source] = true
+		byID := make(map[string]int, len(filtered))
+		for i := range filtered {
+			byID[filtered[i].Source] = i
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), sessionSearchTimeout)
 		defer cancel()
 		var less func(sessions.SearchSession, sessions.SearchSession) bool
 		if endFilter != "" {
-			byID := map[string]vaultRow{}
-			for _, row := range filtered {
-				byID[row.Source] = row
-			}
 			less = func(a, b sessions.SearchSession) bool {
-				return vaultEndedLess(byID[a.Source], byID[b.Source])
+				var ra, rb vaultRow
+				if idx, ok := byID[a.Source]; ok {
+					ra = filtered[idx]
+				}
+				if idx, ok := byID[b.Source]; ok {
+					rb = filtered[idx]
+				}
+				return vaultEndedLess(ra, rb)
 			}
 		}
 		searchLimit := limit
 		if endFilter == "" {
 			searchLimit = 200
 		}
-		result, err := s.sessions.Search(ctx, sessions.SearchOptions{Query: q.Get("q"), Limit: searchLimit, Offset: offset, Cached: true, RG: s.RG(), Include: func(sess sessions.Session) bool { return allowed[sessions.SessionSource(sess)] }, Less: less})
+		result, err := s.sessions.Search(ctx, sessions.SearchOptions{Query: q.Get("q"), Limit: searchLimit, Offset: offset, Cached: true, RG: s.RG(), Include: func(sess sessions.Session) bool { _, ok := byID[sessions.SessionSource(sess)]; return ok }, Less: less})
 		if err != nil {
 			fail(w, err)
 			return
@@ -407,7 +469,7 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 		if endFilter == "" {
 			s.vaultDecorator().storeBodyCache(entry)
 		}
-		page := s.serveBodyHits(filtered, entry, offset, limit)
+		page := serveBodyHitsWithIndex(filtered, byID, entry, offset, limit)
 		s.decorateVaultPage(page, profiles, runs)
 		writeJSON(w, http.StatusOK, map[string]any{"sessions": page, "total": result.Total, "offset": offset, "nextOffset": nextOffset(result.Total, offset, limit), "scan": status, "truncated": result.Truncated, "projects": projects, "workspaces": workspaces})
 		return
@@ -415,6 +477,9 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 	total := len(filtered)
 	end := min(total, offset+limit)
 	page := filtered[min(offset, total):end]
+	if !filter.favorites && endFilter == "" {
+		decorateVaultFavorites(page, favorites)
+	}
 	profiles, err := providers.Profiles()
 	if err != nil {
 		fail(w, err)
@@ -431,15 +496,33 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 // serveBodyHits re-resolves a cached body search's hits against the current
 // filtered rows. The generations match, so every hit still has a row.
 func (s *Server) serveBodyHits(filtered []vaultRow, cached *vaultBodyEntry, offset, limit int) []vaultRow {
-	byID := map[string]vaultRow{}
-	for _, row := range filtered {
-		byID[row.Source] = row
+	if len(cached.hits) == 0 {
+		return []vaultRow{}
+	}
+	start := min(max(offset-cached.start, 0), len(cached.hits))
+	end := min(start+limit, len(cached.hits))
+	if start == end {
+		return []vaultRow{}
+	}
+	byID := make(map[string]int, len(filtered))
+	for i := range filtered {
+		byID[filtered[i].Source] = i
+	}
+	return serveBodyHitsWithIndex(filtered, byID, cached, offset, limit)
+}
+
+func serveBodyHitsWithIndex(filtered []vaultRow, byID map[string]int, cached *vaultBodyEntry, offset, limit int) []vaultRow {
+	if len(cached.hits) == 0 {
+		return []vaultRow{}
 	}
 	start := min(max(offset-cached.start, 0), len(cached.hits))
 	end := min(start+limit, len(cached.hits))
 	out := make([]vaultRow, 0, end-start)
 	for _, hit := range cached.hits[start:end] {
-		row := byID[hit.source]
+		var row vaultRow
+		if idx, ok := byID[hit.source]; ok {
+			row = filtered[idx]
+		}
 		row.Matches = hit.matches
 		out = append(out, row)
 	}
@@ -776,12 +859,13 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listSessionTrash(w http.ResponseWriter, r *http.Request) {
-	limit, err := vaultInt(r, "limit", sessions.TrashPageDefault, sessions.TrashPageMax)
+	q := r.URL.Query()
+	limit, err := vaultInt(q, "limit", sessions.TrashPageDefault, sessions.TrashPageMax)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	offset, err := vaultInt(r, "offset", 0, 1000000)
+	offset, err := vaultInt(q, "offset", 0, 1000000)
 	if err != nil {
 		fail(w, err)
 		return

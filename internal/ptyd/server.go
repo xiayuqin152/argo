@@ -415,18 +415,26 @@ func (s *Server) handle(conn net.Conn, peer peercred.Process) {
 func (s *Server) lookup(id string) (*terminal, error) {
 	s.mu.Lock()
 	t := s.terms[id]
+	if t != nil {
+		removing := t.removing
+		s.mu.Unlock()
+		if removing {
+			return nil, errors.New("terminal not found")
+		}
+		return t, nil
+	}
 	backend := s.backend
 	closed := s.closed
 	s.mu.Unlock()
-	if t == nil && !closed && backend != nil && strings.HasPrefix(id, externalTermIDPrefix) {
-		backend.SyncExternal(s, id)
-		s.mu.Lock()
-		t = s.terms[id]
-		s.mu.Unlock()
+	if closed || backend == nil || !strings.HasPrefix(id, externalTermIDPrefix) {
+		return nil, errors.New("terminal not found")
 	}
+	backend.SyncExternal(s, id)
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if t == nil || t.removing {
+	t = s.terms[id]
+	removing := t == nil || t.removing
+	s.mu.Unlock()
+	if removing {
 		return nil, errors.New("terminal not found")
 	}
 	return t, nil
@@ -500,9 +508,31 @@ func (s *Server) request(req Request) Response {
 			}
 		}
 		s.mu.Unlock()
-		list := make([]Info, 0, len(terms))
-		for _, t := range terms {
-			list = append(list, t.info())
+		list := make([]Info, len(terms))
+		if len(terms) == 1 {
+			list[0] = terms[0].info()
+		} else if len(terms) > 1 {
+			workers := min(len(terms), 8)
+			var next atomic.Int64
+			var wg sync.WaitGroup
+			work := func() {
+				for {
+					idx := int(next.Add(1) - 1)
+					if idx >= len(terms) {
+						return
+					}
+					list[idx] = terms[idx].info()
+				}
+			}
+			wg.Add(workers - 1)
+			for i := 1; i < workers; i++ {
+				go func() {
+					defer wg.Done()
+					work()
+				}()
+			}
+			work()
+			wg.Wait()
 		}
 		// Close freezes the live manifest before hanging up children. A list
 		// racing that shutdown must not expose those hangups as CLI failures.
@@ -1214,15 +1244,15 @@ func (t *terminal) infoLocked() Info {
 
 func (t *terminal) readLoop() {
 	defer close(t.readDone)
+	sess := t.session()
+	if sess == nil {
+		t.finishOutput(os.ErrClosed)
+		return
+	}
 	buf := make([]byte, frameMax)
 	firstChunk := true
 	for {
 		t.waitReaders()
-		sess := t.session()
-		if sess == nil {
-			t.finishOutput(os.ErrClosed)
-			return
-		}
 		n, err := sess.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
@@ -1250,7 +1280,7 @@ func (t *terminal) readLoop() {
 			if isInitialRedraw && t.loginShell && t.vt.cwd != "" && len(marks) == 0 && len(t.blocks.list) == 0 {
 				marks = []oscMark{{kind: 'A', off: t.replay.End(), cwd: t.vt.lastCwd}}
 			}
-			failures := t.applyMarksLocked(marks)
+			failures := t.applyMarksAtLocked(marks, now)
 			t.blocks.prune(t.replay.Start())
 			title, changed := t.vt.title, false
 			if t.vt.hasTitle && !t.pinned && title != "" {
@@ -1262,7 +1292,9 @@ func (t *terminal) readLoop() {
 			}
 			end := t.replay.End()
 			needPauseSync := t.allStoppedLocked()
-			t.cond.Broadcast()
+			if len(t.clients) > 0 || t.viewer != nil {
+				t.cond.Broadcast()
+			}
 			t.mu.Unlock()
 			if needPauseSync {
 				t.syncOutputPaused()

@@ -555,6 +555,34 @@ func (h *agentHub) poll(stop chan struct{}) {
 			alive := map[string]string{} // run → launch alive in this ptyd (UD-02)
 			stale := false               // the listing's ptyd is gone already
 			wait := time.Now().Add(firstLoadWait)
+			commitRun := func(run string, info ptyd.Info, v teamView) {
+				if info.Alive && !v.processExited {
+					if launch := h.launchOf(run); launch != "" {
+						alive[run] = launch
+					}
+				}
+				ev := newAgentEvent(run, info.WS, v)
+				if !last[run].sameAs(ev) {
+					last[run] = ev
+					// A turn that settled or made progress clears the
+					// consecutive automatic 「继续」 counter; error keeps it.
+					h.settleAutoResume(run, v.State)
+					h.publish(ev)
+					// The run changed state: a queued message may be deliverable.
+					h.s.queue.kick(run)
+				}
+				// A threshold crossed in this tick is announced before the
+				// next one; the view's live usage is already in hand. A run
+				// that already stopped is evaluated too: a crossing nobody
+				// was listening for is recorded once, never lost with it.
+				h.evaluateBudget(run, v, time.Now())
+			}
+			type pendingConfirm struct {
+				run  string
+				info ptyd.Info
+				v    teamView
+			}
+			var needConfirm []pendingConfirm
 			for run, info := range terms {
 				keep[run] = true
 				if endedAgentOf(info) != nil {
@@ -582,33 +610,23 @@ func (h *agentHub) poll(stop chan struct{}) {
 				// wrapper's exit write arrives during team(). Confirm that a
 				// process exit belongs to a still-running PTY generation before
 				// replacing the old working observation with an exit error.
+				// Buffer runs needing confirmation and Ping once after the loop
+				// so a ptyd restart occurring mid-loop is still caught.
 				if !info.Alive || v.processExited || v.observed.Interrupted {
-					current, err := h.s.PTY.Ping()
-					if err != nil || current != pid {
-						stale = true
-						continue
+					needConfirm = append(needConfirm, pendingConfirm{run: run, info: info, v: v})
+					continue
+				}
+				commitRun(run, info, v)
+			}
+			if len(needConfirm) > 0 {
+				current, err := h.s.PTY.Ping()
+				if err != nil || current != pid {
+					stale = true
+				} else {
+					for _, item := range needConfirm {
+						commitRun(item.run, item.info, item.v)
 					}
 				}
-				if info.Alive && !v.processExited {
-					if launch := h.launchOf(run); launch != "" {
-						alive[run] = launch
-					}
-				}
-				ev := newAgentEvent(run, info.WS, v)
-				if !last[run].sameAs(ev) {
-					last[run] = ev
-					// A turn that settled or made progress clears the
-					// consecutive automatic 「继续」 counter; error keeps it.
-					h.settleAutoResume(run, v.State)
-					h.publish(ev)
-					// The run changed state: a queued message may be deliverable.
-					h.s.queue.kick(run)
-				}
-				// A threshold crossed in this tick is announced before the
-				// next one; the view's live usage is already in hand. A run
-				// that already stopped is evaluated too: a crossing nobody
-				// was listening for is recorded once, never lost with it.
-				h.evaluateBudget(run, v, time.Now())
 			}
 			for run, ev := range last {
 				if !keep[run] {

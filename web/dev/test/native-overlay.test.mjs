@@ -136,7 +136,7 @@ test('registered body roots publish movement, collapse and resize without observ
     changed: () => true, publishOverlay: () => calls.push('publish'), hasNativePane: () => nativePane,
     watchMain: () => c.syncOverlayWatch() });
   const start = source.indexOf('  const rootMo =', source.indexOf('export function initBrowser'));
-  const end = source.indexOf("  window.addEventListener('resize', publishOverlay)", start);
+  const end = source.indexOf('  // A popup\'s input or first item', start);
   vm.runInContext(source.slice(start, end), c);
   const [rootMo, , registryMo] = observers;
   assert.equal(registryMo.targets.length, 0, 'no native pane needs an overlay registry observer');
@@ -159,4 +159,124 @@ test('registered body roots publish movement, collapse and resize without observ
   assert.equal(registryMo.targets.length, 0);
   assert.equal(sizes[0].targets.length, 0);
   assert.equal(calls.length, 6, 'the last native pane withdraws its overlay before observation stops');
+});
+
+test('publishOverlay reads pane geometry once per publish and skips overlay scan when no pane is active', () => {
+  const source = read('browser.js');
+  const messages = [];
+  let paneRectReads = 0, overlayQueries = 0;
+  let tab = { id: 'web' };
+  const view = { getBoundingClientRect: () => { paneRectReads++; return { left: 400, top: 100, width: 800, height: 600 }; } };
+  const pane = { native: true, ws: 'selected', view, cur: () => tab };
+  const mkRoot = (left, top, width, height) => ({ isConnected: true, getBoundingClientRect: () => ({ left, top, width, height }) });
+  const roots = [mkRoot(10, 10, 80, 80), mkRoot(20, 20, 80, 80), mkRoot(600, 300, 320, 190)];
+  const document = { querySelectorAll: () => { overlayQueries++; return roots; }, activeElement: null };
+  const c = vm.createContext({
+    document, getComputedStyle: () => ({ display: 'block', opacity: '1' }),
+    bpanes: new Map([['web', pane]]), app: { wsId: 'selected' }, workspaceHost: 'host-a',
+    M: { rectsOverlap }, activeHostID: () => 'host-a', findPane: pred => [pane].find(pred),
+    nativeAction: m => { messages.push(JSON.parse(JSON.stringify(m))); return true; },
+  });
+  vm.runInContext(source.slice(source.indexOf('const overlayRect ='), source.indexOf('// per-pane state lives')).replaceAll('export ', '') + '; this.publish = publishOverlay;', c);
+  assert.equal(c.publish(), true);
+  assert.equal(paneRectReads, 1, '3 overlay roots read the pane rect only once (O(O+P), not O(O*P))');
+  assert.equal(overlayQueries, 1);
+
+  // When the pane has no active tab, publishOverlay withdraws the overlay without scanning overlay roots.
+  tab = null;
+  assert.equal(c.publish(), true);
+  assert.equal(overlayQueries, 1, 'withdrawing an overlay skips overlayRects when no pane is active');
+  assert.deepEqual(messages.at(-1).rects, []);
+  // Subsequent publish while still inactive and already NO_OVERLAY returns immediately.
+  assert.equal(c.publish(), false);
+  assert.equal(overlayQueries, 1);
+});
+
+test('syncOverlayRoots reuses watched roots, drains pending mutations, and avoids childless querySelector', async () => {
+  const source = read('browser.js'), observers = [], calls = [];
+  let qsaCount = 0, childQueryCalls = 0;
+  const r1 = { nodeType: 1, hasAttribute: a => a === 'data-native-overlay', childElementCount: 0, querySelector: () => { childQueryCalls++; return null; } };
+  const r2 = { nodeType: 1, hasAttribute: a => a === 'data-native-overlay', childElementCount: 0 };
+  const leaf = { nodeType: 1, hasAttribute: () => false, childElementCount: 0, querySelector: () => { childQueryCalls++; return null; } };
+  const roots = [r1];
+  let pendingRecords = [];
+  class Observer {
+    constructor(callback) { this.callback = callback; this.targets = []; observers.push(this); }
+    observe(target, options) { this.targets.push({ target, options }); }
+    disconnect() { this.targets = []; }
+    takeRecords() { const out = pendingRecords; pendingRecords = []; return out; }
+  }
+  const c = vm.createContext({
+    MutationObserver: Observer, ResizeObserver: Observer, queueMicrotask,
+    document: { body: {}, querySelectorAll: () => { qsaCount++; return [...roots]; } },
+    changed: () => true, publishOverlay: () => calls.push('publish'), hasNativePane: () => true,
+    watchMain: () => c.syncOverlayWatch(),
+  });
+  const start = source.indexOf('  const rootMo =', source.indexOf('export function initBrowser'));
+  const end = source.indexOf('  // A popup\'s input or first item', start);
+  vm.runInContext(source.slice(start, end), c);
+  const [, , registryMo] = observers;
+  assert.equal(qsaCount, 1);
+  // Reuse watched roots without re-querying the DOM.
+  assert.deepEqual([...c.readOverlayRoots()], [r1]);
+  assert.equal(qsaCount, 1);
+  // Childless non-overlay nodes never call querySelector.
+  registryMo.callback([{ type: 'childList', target: {}, addedNodes: [leaf], removedNodes: [] }]);
+  assert.equal(childQueryCalls, 0);
+  assert.equal(qsaCount, 1);
+  // Synchronous pending mutation is drained by syncOverlayRoots() and schedules publishOverlay.
+  roots.push(r2);
+  pendingRecords = [{ type: 'childList', target: {}, addedNodes: [r2], removedNodes: [] }];
+  assert.deepEqual([...c.readOverlayRoots()], [r1, r2]);
+  assert.equal(qsaCount, 2);
+  const beforeMicrotask = calls.length;
+  await Promise.resolve();
+  assert.equal(calls.length, beforeMicrotask + 1);
+});
+
+test('scrollAffectsBrowser ignores xterm and unrelated sibling/self scrolls when watching overlays', () => {
+  const source = read('browser.js');
+  const start = source.indexOf('  const scrollAffectsBrowser =', source.indexOf('export function initBrowser'));
+  const end = source.indexOf('  // Esc in Argo\'s own UI', start);
+  class FakeElement {
+    constructor(name, children = [], { xterm = false } = {}) {
+      this.name = name; this.children = children; this.xterm = xterm;
+    }
+    closest(sel) { return sel === '.xterm' && this.xterm ? this : null; }
+    contains(other) { return other === this || this.children.some(ch => ch.contains(other)); }
+  }
+  const view = new FakeElement('view');
+  const overlayChild = new FakeElement('overlay-child');
+  const overlayRoot = new FakeElement('overlay', [overlayChild]);
+  const paneHost = new FakeElement('pane-host', [view]);
+  const overlayHost = new FakeElement('overlay-host', [overlayRoot]);
+  const sidebar = new FakeElement('sidebar');
+  const xtermNode = new FakeElement('xterm', [], { xterm: true });
+  let scheduled = 0, scrollHandler = null;
+  const c = vm.createContext({
+    Element: FakeElement,
+    overlayWatching: true,
+    overlaySent: 'NO',
+    NO_OVERLAY: 'NO',
+    hasNativePane: () => true,
+    app: { wsId: 'w1' },
+    bpanes: new Map([['b1', { disposed: false, native: true, ws: 'w1', view }]]),
+    syncOverlayRoots: () => [overlayRoot],
+    scheduleFrames: () => { scheduled++; },
+    window: { addEventListener: (ev, fn) => { if (ev === 'scroll') scrollHandler = fn; } },
+  });
+  vm.runInContext(source.slice(start, end), c);
+  assert.ok(scrollHandler);
+  scrollHandler({ target: xtermNode });
+  scrollHandler({ target: sidebar });
+  scrollHandler({ target: view });
+  scrollHandler({ target: overlayRoot });
+  scrollHandler({ target: overlayChild });
+  assert.equal(scheduled, 0, 'xterm, sidebar, self-view, and self/descendant-overlay scrolls skip scheduleFrames');
+  scrollHandler({ target: paneHost });
+  assert.equal(scheduled, 1, 'ancestor of native pane view schedules frames');
+  scrollHandler({ target: overlayHost });
+  assert.equal(scheduled, 2, 'ancestor of watched overlay root schedules frames');
+  scrollHandler({ target: {} });
+  assert.equal(scheduled, 3, 'non-Element viewport scroll schedules frames');
 });

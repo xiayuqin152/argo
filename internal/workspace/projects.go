@@ -41,17 +41,25 @@ func (s *Store) GetProjectReadOnly(id string) (Project, error) {
 func (s *Store) getProject(id string, readOnly bool) (Project, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	read := s.read
-	if readOnly {
-		read = s.readOnly
-	}
-	f, err := read()
+	f, present, err := s.loadWorkspaces(readOnly)
 	if err != nil {
 		return Project{}, err
 	}
+	if !present {
+		return Project{}, ErrNotFound
+	}
+	if readOnly {
+		if _, err := s.loadTaskGroups(true); err != nil {
+			return Project{}, err
+		}
+	}
 	for _, p := range f.Projects {
 		if p.ID == id {
-			return p, nil
+			pc := cloneProject(p)
+			if !readOnly {
+				labelRootNames(pc.Roots)
+			}
+			return pc, nil
 		}
 	}
 	return Project{}, ErrNotFound
@@ -60,8 +68,20 @@ func (s *Store) getProject(id string, readOnly bool) (Project, error) {
 func (s *Store) Projects() ([]Project, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, err := s.read()
-	return f.Projects, err
+	f, present, err := s.loadWorkspaces(false)
+	if err != nil {
+		return nil, err
+	}
+	if !present {
+		return []Project{}, nil
+	}
+	out := make([]Project, len(f.Projects))
+	for i, p := range f.Projects {
+		pc := cloneProject(p)
+		labelRootNames(pc.Roots)
+		out[i] = pc
+	}
+	return out, nil
 }
 
 // CreateProject commits the project and default workspace in one replacement.

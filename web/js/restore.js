@@ -63,8 +63,7 @@ function finishRecovery(r) {
 }
 function observe(r, contexts) {
   if (!r || !currentRecovery(r)) return;
-  M.observeRecovery(r, contexts);
-  writeSnapshot(r.hostID, r.ws, r.snapshot);
+  if (M.observeRecovery(r, contexts)) writeSnapshot(r.hostID, r.ws, r.snapshot);
 }
 // Ended results retain from:"run:<id>" for counts and diagnostics. Only the
 // explicit terminalFrom binding belongs in the saved terminal layout.
@@ -74,10 +73,12 @@ const recoveryIDs = (view, ended) => new Set([...M.shownItems(view, null).ids, .
 function prepareRecovery(ws, focus, waiting = false) {
   let r = recoveryAt(focus.hostID, ws);
   if (!r) {
-    const snapshot = store.get(snapKey(ws, focus.hostID), null) || opened.contexts;
+    const stored = store.get(snapKey(ws, focus.hostID), null);
+    const snapshot = stored || opened.contexts;
     const currentOffer = !waiting && offer?.ws === ws ? offer : null;
     r = { ...M.recovery(snapshot, app.ui.contexts, currentOffer ? recoveryIDs(currentOffer.view, currentOffer.ended) : undefined), hostID: focus.hostID, ws, closing: new Set(), endedUnknown: !currentOffer || currentOffer.ended === null };
     recovering.set(workspaceKey(focus.hostID, ws), r);
+    if (stored === null) writeSnapshot(r.hostID, r.ws, r.snapshot);
   }
   return r;
 }
@@ -457,7 +458,7 @@ bus.on('terminal-layout-reconcile', ({ phase, hostID, wsID }) => {
   }
   if (!r || !currentRecovery(r)) return;
   if (phase === 'before') observe(r, app.ui.contexts);
-  else r.baseline = M.snapshotContexts(app.ui.contexts);
+  else M.syncRecoveryBaseline(r, app.ui.contexts);
 });
 bus.on('terminal-close-start', ({ hostID, wsID, id }) => {
   const r = recoveryAt(hostID, wsID);
@@ -482,8 +483,7 @@ bus.on('terminal-closed', ({ hostID, wsID, id }) => {
     M.closeLayoutTerminal(ui.contexts, id);
     observe(r, ui.contexts);
     persistUi(hostID, wsID, ui);
-  } else {
-    M.advanceSnapshot(r.snapshot, [], r.closed);
+  } else if (M.advanceSnapshot(r.snapshot, [], r.closed)) {
     writeSnapshot(hostID, wsID, r.snapshot);
   }
   r.closing.delete(id);

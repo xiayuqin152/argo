@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/xml"
@@ -93,6 +94,8 @@ type claudeSession struct {
 	links     map[string]string
 	main      *claudeFile
 	subs      map[string]*claudeSub
+	subDirMod time.Time                     // cached mtime of subagents
+	subFiles  []string                      // cached agent-*.jsonl names under subagents
 	runs      map[string]*claudeWorkflowRun // Workflow runs by run id (FT99-01)
 	wfRootMod time.Time                     // cached mtime of subagents/workflows
 	wfRunIDs  []string                      // cached wf_* directory names under subagents/workflows
@@ -198,6 +201,81 @@ func claudeRecord(prefix []byte) bool {
 	return false
 }
 
+// claudeParseRecord reports from a record's leading fields whether claudeFile
+// needs to decode it. Unlike claudeRecord (which relies on leadingTypes), it
+// also handles Claude Code's native field order where "attachment":{...} or
+// escaped scalar strings appear before the top-level "type".
+func claudeParseRecord(b []byte) bool {
+	i := skipSpace(b, 0)
+	if i >= len(b) || b[i] != '{' {
+		return true
+	}
+	i++
+	for {
+		i = skipSpace(b, i)
+		if i < len(b) && b[i] == ',' {
+			i = skipSpace(b, i+1)
+		}
+		key, next, ok := plainString(b, i)
+		if !ok {
+			return true
+		}
+		i = skipSpace(b, next)
+		if i >= len(b) || b[i] != ':' {
+			return true
+		}
+		i = skipSpace(b, i+1)
+		if i >= len(b) {
+			return true
+		}
+		switch b[i] {
+		case '"':
+			if string(key) == "type" {
+				val, next, ok := plainString(b, i)
+				if !ok {
+					return true
+				}
+				switch string(val) {
+				case "", "assistant", "user", "system", "queue-operation", "custom-title", "ai-title", "summary":
+					return true
+				case "attachment":
+					i = next
+				default:
+					return false
+				}
+			} else {
+				next, ok := skipJSONString(b, i)
+				if !ok {
+					return true
+				}
+				i = next
+			}
+		case '{':
+			if string(key) != "attachment" {
+				return true
+			}
+			attType := leadingTypes(b[i:], func([]string) string { return "" })[0]
+			switch attType {
+			case "", "queued_command", "instructions", "nested_memory", "hook_non_blocking_error":
+				return true
+			default:
+				return false
+			}
+		case '[':
+			return true
+		default: // number, true, false or null
+			j := i
+			for j < len(b) && b[j] != ',' && b[j] != '}' && !isSpace(b[j]) {
+				j++
+			}
+			if j == i || j >= len(b) {
+				return true
+			}
+			i = j
+		}
+	}
+}
+
 // ClaudeRunTranscript is the lead transcript a Claude run reads now (its
 // current session, see BindExplicit); "" before the session has an id.
 func ClaudeRunTranscript(m model.Manifest) string { return claudeTranscript(m, BindExplicit(m)) }
@@ -258,7 +336,8 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 		s.Created = c.main.created
 	}
 	s.Agents = cloneAgents(c.base.Agents)
-	s.Agents[0] = cloneAgents([]model.Agent{c.root})[0]
+	s.Agents[0] = c.root.Clone()
+	agentIdx := claudeBuildAgentIndex(s.Agents)
 	s.Rules = slices.Clone(c.main.rules)
 	s.Tasks = slices.Clone(c.base.Tasks)
 	if os.IsNotExist(err) {
@@ -271,28 +350,51 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 	// Native subagent transcripts live below this exact root session directory.
 	dir := filepath.Join(filepath.Dir(path), strings.TrimSuffix(filepath.Base(path), ".jsonl"), "subagents")
 	var subDirMod time.Time
-	if dirInfo, statErr := os.Stat(dir); statErr == nil && dirInfo.IsDir() {
+	dirInfo, statErr := os.Stat(dir)
+	switch {
+	case statErr == nil && dirInfo.IsDir():
 		subDirMod = dirInfo.ModTime()
+		if !subDirMod.Equal(c.subDirMod) || c.subFiles == nil {
+			entries, readErr := os.ReadDir(dir)
+			if readErr != nil {
+				c.subDirMod, c.subFiles = time.Time{}, nil
+				if !os.IsNotExist(readErr) {
+					s.Warnings = append(s.Warnings, "子 Agent 记录："+readErr.Error())
+				}
+			} else {
+				files := make([]string, 0, len(entries))
+				for _, e := range entries {
+					if !e.IsDir() && strings.HasPrefix(e.Name(), "agent-") && strings.HasSuffix(e.Name(), ".jsonl") {
+						files = append(files, e.Name())
+					}
+				}
+				c.subFiles = files
+				c.subDirMod = subDirMod
+			}
+		}
+	case os.IsNotExist(statErr):
+		c.subDirMod, c.subFiles = time.Time{}, nil
+	case statErr != nil:
+		c.subDirMod, c.subFiles = time.Time{}, nil
+		s.Warnings = append(s.Warnings, "子 Agent 记录："+statErr.Error())
+	default:
+		c.subDirMod, c.subFiles = time.Time{}, nil
+		if _, readErr := os.ReadDir(dir); readErr != nil && !os.IsNotExist(readErr) {
+			s.Warnings = append(s.Warnings, "子 Agent 记录："+readErr.Error())
+		}
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil && !os.IsNotExist(err) {
-		s.Warnings = append(s.Warnings, "子 Agent 记录："+err.Error())
-	}
-	for _, e := range entries {
+	for _, name := range c.subFiles {
 		if ctx != nil && ctx.Err() != nil {
 			return
 		}
-		if e.IsDir() || !strings.HasPrefix(e.Name(), "agent-") || !strings.HasSuffix(e.Name(), ".jsonl") {
-			continue
-		}
-		id := strings.TrimSuffix(strings.TrimPrefix(e.Name(), "agent-"), ".jsonl")
-		c.readSub(s, id, filepath.Join(dir, e.Name()), subDirMod)
+		id := strings.TrimSuffix(strings.TrimPrefix(name, "agent-"), ".jsonl")
+		c.readSubIndexed(s, agentIdx, id, filepath.Join(dir, name), subDirMod)
 	}
 	// Workflow runs keep their agents one level deeper (FT99-01).
 	if ctx != nil && ctx.Err() != nil {
 		return
 	}
-	c.readWorkflows(s, filepath.Dir(dir))
+	c.readWorkflowsIndexed(s, agentIdx, filepath.Dir(dir))
 	if ctx != nil && ctx.Err() != nil {
 		return
 	}
@@ -316,8 +418,22 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 	loadExternal(s, launches, state.external, externalHome())
 }
 
+func claudeBuildAgentIndex(agents []model.Agent) map[string]int {
+	idx := make(map[string]int, len(agents))
+	for i := range agents {
+		if _, exists := idx[agents[i].ID]; !exists {
+			idx[agents[i].ID] = i
+		}
+	}
+	return idx
+}
+
 // readSub parses a subagent transcript into c.subs[id] and merges it into s.
 func (c *claudeSession) readSub(s *model.Snapshot, id, source string, dirMod time.Time) {
+	c.readSubIndexed(s, nil, id, source, dirMod)
+}
+
+func (c *claudeSession) readSubIndexed(s *model.Snapshot, agentIdx map[string]int, id, source string, dirMod time.Time) {
 	sub := c.subs[id]
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
@@ -356,14 +472,18 @@ func (c *claudeSession) readSub(s *model.Snapshot, id, source string, dirMod tim
 			sub.metaDirMod = dirMod
 		}
 	}
-	c.mergeSub(s, id, sub)
+	c.mergeSubIndexed(s, agentIdx, id, sub)
 }
 
 func (c *claudeSession) mergeSub(s *model.Snapshot, id string, sub *claudeSub) {
+	c.mergeSubIndexed(s, nil, id, sub)
+}
+
+func (c *claudeSession) mergeSubIndexed(s *model.Snapshot, agentIdx map[string]int, id string, sub *claudeSub) {
 	if sub == nil {
 		return
 	}
-	a := cloneAgents([]model.Agent{sub.agent})[0]
+	a := sub.agent.Clone()
 	a.Name = id
 	if title := c.links[id]; title != "" {
 		a.Name = title
@@ -388,7 +508,15 @@ func (c *claudeSession) mergeSub(s *model.Snapshot, id string, sub *claudeSub) {
 			a.Usage.Model = model.Clip(model.OneLine(sub.meta.Model), 120)
 		}
 	}
-	if existing := agentByID(s, id); existing != nil {
+	var existing *model.Agent
+	if agentIdx != nil {
+		if i, ok := agentIdx[id]; ok {
+			existing = &s.Agents[i]
+		}
+	} else {
+		existing = agentByID(s, id)
+	}
+	if existing != nil {
 		old := *existing
 		if old.Task != "" {
 			a.Task = old.Task
@@ -402,6 +530,9 @@ func (c *claudeSession) mergeSub(s *model.Snapshot, id string, sub *claudeSub) {
 		}
 		*existing = a
 	} else {
+		if agentIdx != nil {
+			agentIdx[id] = len(s.Agents)
+		}
 		s.Agents = append(s.Agents, a)
 	}
 }
@@ -418,10 +549,589 @@ func parseClaude(path string, agent *model.Agent, s *model.Snapshot, links map[s
 	return newClaudeFile(path).parse(agent, s, links, time.Time{})
 }
 
+// claudeRawJSON aliases the backing line slice without copying during
+// json.Unmarshal. Values are strictly scoped to one visit(line) callback.
+type claudeRawJSON []byte
+
+func (r *claudeRawJSON) UnmarshalJSON(b []byte) error {
+	*r = b
+	return nil
+}
+
+type claudeLazyString struct {
+	raw     claudeRawJSON
+	decoded bool
+	val     string
+}
+
+func (s *claudeLazyString) value() string {
+	if s == nil {
+		return ""
+	}
+	if !s.decoded {
+		s.decoded = true
+		b := bytes.TrimSpace(s.raw)
+		if len(b) > 0 && b[0] == '"' {
+			_ = json.Unmarshal(b, &s.val)
+		}
+	}
+	return s.val
+}
+
+func claudeLazyStr(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case *claudeLazyString:
+		return x.value()
+	default:
+		return ""
+	}
+}
+
+type claudeRawTextBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type claudeLazyContent struct {
+	raw     claudeRawJSON
+	decoded bool
+	isStr   bool
+	strVal  string
+	blocks  []claudeRawTextBlock
+}
+
+var (
+	claudeRunIDNeedle  = []byte("Run ID:")
+	claudeTaskIDNeedle = []byte("Task ID:")
+	claudeImageNeedle  = []byte(`"image"`)
+)
+
+func (c *claudeLazyContent) hasRunIDHint() bool {
+	return c != nil && len(c.raw) > 0 && bytes.Contains(c.raw, claudeRunIDNeedle)
+}
+
+func (c *claudeLazyContent) decode() {
+	if c == nil || c.decoded {
+		return
+	}
+	c.decoded = true
+	b := bytes.TrimSpace(c.raw)
+	if len(b) == 0 {
+		return
+	}
+	switch b[0] {
+	case '"':
+		if json.Unmarshal(b, &c.strVal) == nil {
+			c.isStr = true
+		}
+	case '[':
+		if json.Unmarshal(b, &c.blocks) != nil {
+			var items []claudeRawJSON
+			if json.Unmarshal(b, &items) == nil {
+				c.blocks = make([]claudeRawTextBlock, 0, len(items))
+				for _, item := range items {
+					var blk claudeRawTextBlock
+					if json.Unmarshal(item, &blk) == nil {
+						c.blocks = append(c.blocks, blk)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (c *claudeLazyContent) resultText() string {
+	if c == nil {
+		return ""
+	}
+	c.decode()
+	if c.isStr {
+		return c.strVal
+	}
+	var parts []string
+	for _, b := range c.blocks {
+		if b.Text != "" {
+			parts = append(parts, b.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func (c *claudeLazyContent) contentText() string {
+	if c == nil {
+		return ""
+	}
+	c.decode()
+	if c.isStr {
+		return ""
+	}
+	var parts []string
+	for _, b := range c.blocks {
+		switch b.Type {
+		case "input_text", "output_text", "text", "Text":
+			if b.Text != "" {
+				parts = append(parts, b.Text)
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func claudeContentResultText(v any) string {
+	if c, ok := v.(*claudeLazyContent); ok {
+		return c.resultText()
+	}
+	return claudeResultText(v)
+}
+
+func claudeToolResultText(v any) string {
+	if c, ok := v.(*claudeLazyContent); ok {
+		c.decode()
+		if c.isStr {
+			return c.strVal
+		}
+		return c.contentText()
+	}
+	if s := str(v); s != "" {
+		return s
+	}
+	return contentText(v)
+}
+
+func claudeJoinNonEmpty(sep string, parts ...string) string {
+	var out []string
+	for _, p := range parts {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, sep)
+}
+
+type claudeUsageWire struct {
+	InputTokens              float64 `json:"input_tokens"`
+	CacheCreationInputTokens float64 `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     float64 `json:"cache_read_input_tokens"`
+}
+
+type claudeContentBlockWire struct {
+	Type      string        `json:"type"`
+	Text      string        `json:"text"`
+	ID        string        `json:"id"`
+	Name      string        `json:"name"`
+	Input     claudeRawJSON `json:"input"`
+	ToolUseID string        `json:"tool_use_id"`
+	IsError   bool          `json:"is_error"`
+	Content   claudeRawJSON `json:"content"`
+	Source    claudeRawJSON `json:"source"`
+}
+
+type claudeMessageWire struct {
+	ID         string           `json:"id"`
+	Model      string           `json:"model"`
+	StopReason string           `json:"stop_reason"`
+	Usage      *claudeUsageWire `json:"usage"`
+	Content    claudeRawJSON    `json:"content"`
+}
+
+type claudeToolUseResultFileWire struct {
+	StartLine  float64       `json:"startLine"`
+	NumLines   float64       `json:"numLines"`
+	TotalLines float64       `json:"totalLines"`
+	FilePath   string        `json:"filePath"`
+	Content    claudeRawJSON `json:"content"`
+}
+
+type claudeToolUseResultTaskWire struct {
+	ID string `json:"id"`
+}
+
+type claudeToolUseResultWire struct {
+	Type              string        `json:"type"`
+	File              claudeRawJSON `json:"file"`
+	BackgroundTaskID  string        `json:"backgroundTaskId"`
+	Description       string        `json:"description"`
+	TaskID            string        `json:"taskId"`
+	TaskIDSnake       string        `json:"task_id"`
+	ShellID           string        `json:"shell_id"`
+	Stdout            claudeRawJSON `json:"stdout"`
+	Success           bool          `json:"success"`
+	AgentID           string        `json:"agentId"`
+	AgentIDSnake      string        `json:"agent_id"`
+	Status            string        `json:"status"`
+	Task              claudeRawJSON `json:"task"`
+	SearchCount       *float64      `json:"searchCount"`
+	RunID             string        `json:"runId"`
+	RunIDSnake        string        `json:"run_id"`
+	ScriptPath        string        `json:"scriptPath"`
+	ScriptPathSnake   string        `json:"script_path"`
+	WorkflowName      string        `json:"workflowName"`
+	WorkflowNameSnake string        `json:"workflow_name"`
+	Summary           string        `json:"summary"`
+}
+
+type claudeWireRecord struct {
+	Type                string             `json:"type"`
+	Timestamp           string             `json:"timestamp"`
+	UUID                string             `json:"uuid"`
+	CWD                 string             `json:"cwd"`
+	IsMeta              bool               `json:"isMeta"`
+	IsCompactSummary    bool               `json:"isCompactSummary"`
+	QueueTranscriptOnly bool               `json:"queueTranscriptOnly"`
+	IsSidechain         bool               `json:"isSidechain"`
+	ParentToolUseID     string             `json:"parent_tool_use_id"`
+	IsAPIErrorMessage   bool               `json:"isApiErrorMessage"`
+	Error               claudeRawJSON      `json:"error"`
+	TurnOrigin          string             `json:"turnOrigin"`
+	PromptSource        string             `json:"promptSource"`
+	Origin              claudeRawJSON      `json:"origin"`
+	CustomTitle         string             `json:"customTitle"`
+	AITitle             string             `json:"aiTitle"`
+	Summary             string             `json:"summary"`
+	Message             *claudeMessageWire `json:"message"`
+	ToolUseResult       claudeRawJSON      `json:"toolUseResult"`
+	ToolUseResultSnake  claudeRawJSON      `json:"tool_use_result"`
+}
+
+func claudeDecodeToolUseResult(raw claudeRawJSON, hasRules bool) object {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '{' {
+		return nil
+	}
+	var tur claudeToolUseResultWire
+	if err := json.Unmarshal(b, &tur); err != nil {
+		var fallback object
+		if json.Unmarshal(b, &fallback) == nil {
+			return fallback
+		}
+		return nil
+	}
+	res := object{}
+	if tur.Type != "" {
+		res["type"] = tur.Type
+	}
+	if hasRules && tur.Type == "text" && len(tur.File) > 0 {
+		fb := bytes.TrimSpace(tur.File)
+		if len(fb) > 0 && fb[0] == '{' {
+			var fwire claudeToolUseResultFileWire
+			if json.Unmarshal(fb, &fwire) == nil {
+				fo := object{
+					"startLine":  fwire.StartLine,
+					"numLines":   fwire.NumLines,
+					"totalLines": fwire.TotalLines,
+					"filePath":   fwire.FilePath,
+				}
+				if len(fwire.Content) > 0 {
+					fo["content"] = &claudeLazyString{raw: fwire.Content}
+				}
+				res["file"] = fo
+			}
+		}
+	}
+	if tur.BackgroundTaskID != "" {
+		res["backgroundTaskId"] = tur.BackgroundTaskID
+	}
+	if tur.Description != "" {
+		res["description"] = tur.Description
+	}
+	if tur.TaskID != "" {
+		res["taskId"] = tur.TaskID
+	}
+	if tur.TaskIDSnake != "" {
+		res["task_id"] = tur.TaskIDSnake
+	}
+	if tur.ShellID != "" {
+		res["shell_id"] = tur.ShellID
+	}
+	if len(tur.Stdout) > 0 {
+		res["stdout"] = &claudeLazyString{raw: tur.Stdout}
+	}
+	if tur.Success {
+		res["success"] = true
+	}
+	if tur.AgentID != "" {
+		res["agentId"] = tur.AgentID
+	}
+	if tur.AgentIDSnake != "" {
+		res["agent_id"] = tur.AgentIDSnake
+	}
+	if tur.Status != "" {
+		res["status"] = tur.Status
+	}
+	if len(tur.Task) > 0 {
+		tb := bytes.TrimSpace(tur.Task)
+		if len(tb) > 0 && tb[0] == '{' {
+			var tw claudeToolUseResultTaskWire
+			if json.Unmarshal(tb, &tw) == nil && tw.ID != "" {
+				res["task"] = object{"id": tw.ID}
+			}
+		}
+	}
+	if tur.SearchCount != nil {
+		res["searchCount"] = *tur.SearchCount
+	}
+	if tur.RunID != "" {
+		res["runId"] = tur.RunID
+	}
+	if tur.RunIDSnake != "" {
+		res["run_id"] = tur.RunIDSnake
+	}
+	if tur.ScriptPath != "" {
+		res["scriptPath"] = tur.ScriptPath
+	}
+	if tur.ScriptPathSnake != "" {
+		res["script_path"] = tur.ScriptPathSnake
+	}
+	if tur.WorkflowName != "" {
+		res["workflowName"] = tur.WorkflowName
+	}
+	if tur.WorkflowNameSnake != "" {
+		res["workflow_name"] = tur.WorkflowNameSnake
+	}
+	if tur.Summary != "" {
+		res["summary"] = tur.Summary
+	}
+	return res
+}
+
 // parse applies records appended since the last call. s receives delegations
 // and task updates of a main transcript; it is nil for subagent transcripts.
 func (f *claudeFile) parse(agent *model.Agent, s *model.Snapshot, links map[string]string, after time.Time) error {
-	return f.jsonl.read(claudeRecord, func(o object) { f.applyRecord(o, agent, s, links, after) })
+	return f.jsonl.readRecords(claudeParseRecord, func(line []byte) error {
+		if int64(len(line)) > maxRecord && f.jsonl.acceptLarge != nil {
+			trimmed := bytes.TrimSpace(line)
+			if !json.Valid(trimmed) || (len(trimmed) > 0 && trimmed[0] != '{' && !bytes.Equal(trimmed, []byte("null"))) {
+				return errors.New("invalid json")
+			}
+			if !bytes.Contains(trimmed, claudeImageNeedle) {
+				f.jsonl.oversized++
+				return nil
+			}
+			var record object
+			if err := json.Unmarshal(trimmed, &record); err != nil {
+				return err
+			}
+			if !f.jsonl.acceptLarge(record) {
+				f.jsonl.oversized++
+				return nil
+			}
+			f.applyRecord(record, agent, s, links, after)
+			if f.jsonl.mark != nil {
+				f.jsonl.mark()
+			}
+			return nil
+		}
+
+		fallback := func() error {
+			var record object
+			if err := json.Unmarshal(line, &record); err != nil {
+				return err
+			}
+			f.applyRecord(record, agent, s, links, after)
+			if f.jsonl.mark != nil {
+				f.jsonl.mark()
+			}
+			return nil
+		}
+
+		var w claudeWireRecord
+		if err := json.Unmarshal(line, &w); err != nil {
+			var typeErr *json.UnmarshalTypeError
+			if errors.As(err, &typeErr) {
+				return fallback()
+			}
+			return err
+		}
+
+		switch w.Type {
+		case "custom-title", "ai-title", "summary":
+			if w.Timestamp != "" {
+				if first := when(w.Timestamp); !first.IsZero() && (after.IsZero() || !first.Before(after)) && (f.created.IsZero() || first.Before(f.created)) {
+					f.created = first
+				}
+			}
+			switch w.Type {
+			case "custom-title":
+				if title := model.TitleLine(w.CustomTitle); title != "" {
+					f.customTitle = title
+				}
+			case "ai-title":
+				if title := model.TitleLine(w.AITitle); title != "" {
+					f.aiTitle = title
+				}
+			case "summary":
+				if title := model.TitleLine(w.Summary); title != "" {
+					f.summaryTitle = title
+				}
+			}
+			if f.jsonl.mark != nil {
+				f.jsonl.mark()
+			}
+			return nil
+		case "attachment", "queue-operation", "system":
+			return fallback()
+		case "user", "assistant":
+			o := object{"type": w.Type}
+			if w.Timestamp != "" {
+				o["timestamp"] = w.Timestamp
+			}
+			if w.UUID != "" {
+				o["uuid"] = w.UUID
+			}
+			if w.CWD != "" {
+				o["cwd"] = w.CWD
+			}
+			if w.IsMeta {
+				o["isMeta"] = true
+			}
+			if w.IsCompactSummary {
+				o["isCompactSummary"] = true
+			}
+			if w.QueueTranscriptOnly {
+				o["queueTranscriptOnly"] = true
+			}
+			if w.IsSidechain {
+				o["isSidechain"] = true
+			}
+			if w.ParentToolUseID != "" {
+				o["parent_tool_use_id"] = w.ParentToolUseID
+			}
+			if w.IsAPIErrorMessage {
+				o["isApiErrorMessage"] = true
+			}
+			if eb := bytes.TrimSpace(w.Error); len(eb) > 0 && eb[0] == '"' {
+				var errStr string
+				if json.Unmarshal(eb, &errStr) == nil {
+					o["error"] = errStr
+				}
+			}
+			if w.TurnOrigin != "" {
+				o["turnOrigin"] = w.TurnOrigin
+			}
+			if w.PromptSource != "" {
+				o["promptSource"] = w.PromptSource
+			}
+			if ob := bytes.TrimSpace(w.Origin); len(ob) > 0 && ob[0] == '{' {
+				var origin object
+				if json.Unmarshal(ob, &origin) == nil && origin != nil {
+					o["origin"] = origin
+				}
+			}
+			if len(w.ToolUseResult) > 0 {
+				if res := claudeDecodeToolUseResult(w.ToolUseResult, len(f.rules) > 0); res != nil {
+					o["toolUseResult"] = res
+				}
+			}
+			if len(w.ToolUseResultSnake) > 0 {
+				if res := claudeDecodeToolUseResult(w.ToolUseResultSnake, len(f.rules) > 0); res != nil {
+					o["tool_use_result"] = res
+				}
+			}
+			if w.Message != nil {
+				msg := object{}
+				if w.Message.ID != "" {
+					msg["id"] = w.Message.ID
+				}
+				if w.Message.Model != "" {
+					msg["model"] = w.Message.Model
+				}
+				if w.Message.StopReason != "" {
+					msg["stop_reason"] = w.Message.StopReason
+				}
+				if w.Message.Usage != nil {
+					u := w.Message.Usage
+					usageObj := object{}
+					if u.InputTokens != 0 || u.CacheCreationInputTokens != 0 || u.CacheReadInputTokens != 0 {
+						usageObj["input_tokens"] = u.InputTokens
+						usageObj["cache_creation_input_tokens"] = u.CacheCreationInputTokens
+						usageObj["cache_read_input_tokens"] = u.CacheReadInputTokens
+					}
+					msg["usage"] = usageObj
+				}
+				if rawContent := bytes.TrimSpace(w.Message.Content); len(rawContent) > 0 && !bytes.Equal(rawContent, []byte("null")) {
+					switch rawContent[0] {
+					case '"':
+						var text string
+						if err := json.Unmarshal(rawContent, &text); err != nil {
+							return fallback()
+						}
+						msg["content"] = text
+					case '[':
+						var blocks []claudeContentBlockWire
+						if err := json.Unmarshal(rawContent, &blocks); err != nil {
+							var typeErr *json.UnmarshalTypeError
+							if errors.As(err, &typeErr) {
+								return fallback()
+							}
+							return err
+						}
+						projected := make([]any, 0, len(blocks))
+						for _, blk := range blocks {
+							switch blk.Type {
+							case "thinking", "redacted_thinking":
+								continue
+							case "text", "input_text", "output_text", "Text":
+								projected = append(projected, object{"type": blk.Type, "text": blk.Text})
+							case "tool_use":
+								chunk := object{"type": "tool_use", "id": blk.ID, "name": blk.Name}
+								if rawIn := bytes.TrimSpace(blk.Input); len(rawIn) > 0 && rawIn[0] == '{' {
+									var in object
+									if json.Unmarshal(rawIn, &in) == nil && in != nil {
+										chunk["input"] = in
+									}
+								}
+								projected = append(projected, chunk)
+							case "tool_result":
+								chunk := object{"type": "tool_result", "tool_use_id": blk.ToolUseID}
+								if blk.IsError {
+									chunk["is_error"] = true
+								}
+								if len(blk.Content) > 0 {
+									if bytes.Contains(blk.Content, claudeImageNeedle) {
+										var eager any
+										if json.Unmarshal(blk.Content, &eager) == nil {
+											chunk["content"] = eager
+										}
+									} else {
+										chunk["content"] = &claudeLazyContent{raw: blk.Content}
+									}
+								}
+								projected = append(projected, chunk)
+							case "image":
+								chunk := object{"type": "image"}
+								if rawSrc := bytes.TrimSpace(blk.Source); len(rawSrc) > 0 && rawSrc[0] == '{' {
+									var src object
+									if json.Unmarshal(rawSrc, &src) == nil && src != nil {
+										chunk["source"] = src
+									}
+								}
+								projected = append(projected, chunk)
+							}
+						}
+						msg["content"] = projected
+					}
+				}
+				o["message"] = msg
+			}
+			f.applyRecord(o, agent, s, links, after)
+			if f.jsonl.mark != nil {
+				f.jsonl.mark()
+			}
+			return nil
+		default:
+			if w.Timestamp != "" {
+				if first := when(w.Timestamp); !first.IsZero() && (after.IsZero() || !first.Before(after)) && (f.created.IsZero() || first.Before(f.created)) {
+					f.created = first
+				}
+			}
+			if f.jsonl.mark != nil {
+				f.jsonl.mark()
+			}
+			return nil
+		}
+	})
 }
 
 func (f *claudeFile) parseContext(ctx context.Context, agent *model.Agent, s *model.Snapshot, links map[string]string, after time.Time) error {
@@ -490,7 +1200,7 @@ func (f *claudeFile) noteRuleReread(result object, at time.Time) {
 	}
 	path := str(file["filePath"])
 	if i := slices.IndexFunc(f.rules, func(x model.RuleFile) bool { return x.Path == path }); i >= 0 && at.After(f.rules[i].Read) {
-		f.rules[i].Read, f.rules[i].Bytes = at, len(str(file["content"]))
+		f.rules[i].Read, f.rules[i].Bytes = at, len(claudeLazyStr(file["content"]))
 	}
 }
 
@@ -820,21 +1530,25 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			if failed {
 				agent.FailEffect(callID)
 			}
-			commandReturned(agent, callID, func() (bool, string) { return failed, claudeResultText(c["content"]) })
+			commandReturned(agent, callID, func() (bool, string) { return failed, claudeContentResultText(c["content"]) })
 			if cmd := claudeBashResult(agent.Commands, c, stamp); cmd != nil {
 				noteCheck(agent, *cmd)
 			}
 			if w := agent.Wakeup; w != nil && w.CallID == callID {
-				agent.Wakeup = wakeupResult(w, resultText(c["content"]), failed, stamp)
+				agent.Wakeup = wakeupResult(w, claudeContentResultText(c["content"]), failed, stamp)
 			}
 			if activity, ok := f.calls[callID]; ok {
 				delete(f.calls, callID)
 				r := model.ToolResult{Text: activity, At: stamp, Failed: failed, Wait: waitActivity(activity), Dispatch: f.dispatchCalls[callID] && !failed}
 				if failed {
-					r.Error = failureLine(resultText(c["content"]))
+					r.Error = failureLine(claudeContentResultText(c["content"]))
 				}
 				if call, ok := f.shellCalls[callID]; ok {
-					code, silent := claudeExit(claudeResultText(c["content"]))
+					var code *int
+					var silent bool
+					if failed {
+						code, silent = claudeExit(claudeContentResultText(c["content"]))
+					}
 					r = commandResult(call.command, stamp, commandEnd{Cwd: call.cwd, Code: code, Failed: failed, Silent: silent, Reason: r.Error})
 				}
 				agent.Result(r)
@@ -850,7 +1564,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 				if agent.Background == nil {
 					agent.Background = map[string]model.BackgroundTask{}
 				}
-				task.Output = claudeTaskOutput(f.jsonl.path, resultText(c["content"]), id)
+				task.Output = claudeTaskOutput(f.jsonl.path, claudeContentResultText(c["content"]), id)
 				agent.Background[id] = task
 				f.backgroundChanges[id] = stamp
 				if f.launchedBackground == nil {
@@ -905,15 +1619,15 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			}
 			delete(f.dispatchCalls, callID)
 			delete(f.shellCalls, callID)
-			f.workflowStarted(callID, result, str(c["content"])+"\n"+contentText(c["content"]), stamp)
+			f.workflowStarted(callID, result, c["content"], stamp)
 			if cli := f.launchCalls[callID]; cli != "" {
 				delete(f.launchCalls, callID)
-				output := str(c["content"]) + "\n" + contentText(c["content"]) + "\n" + str(result["stdout"])
+				output := claudeJoinNonEmpty("\n", claudeToolResultText(c["content"]), claudeLazyStr(result["stdout"]))
 				f.launches = append(f.launches, externalLaunches(output, cli, agent.ID, stamp)...)
 			}
 			if call, ok := f.ephemeralCalls[callID]; ok {
 				delete(f.ephemeralCalls, callID)
-				noteEphemeralEnv(agent, call, str(c["content"])+"\n"+contentText(c["content"])+"\n"+str(result["stdout"]), failed, stamp)
+				noteEphemeralEnv(agent, call, claudeJoinNonEmpty("\n", claudeToolResultText(c["content"]), claudeLazyStr(result["stdout"])), failed, stamp)
 			}
 			if s != nil {
 				bad, _ := c["is_error"].(bool)
@@ -1501,6 +2215,20 @@ var claudeTasksCache = struct {
 	byPath map[string]cachedClaudeTask
 }{byPath: map[string]cachedClaudeTask{}}
 
+type claudeTaskEntry struct {
+	name     string
+	fullPath string
+	info     os.FileInfo
+	infoErr  error
+	cached   cachedClaudeTask
+	hit      bool
+}
+
+type claudeTaskCacheWrite struct {
+	path  string
+	entry cachedClaudeTask
+}
+
 func loadClaudeTasks(m model.Manifest, s *model.Snapshot) {
 	dir := filepath.Join(claudeHome(m), "tasks", m.ID)
 	entries, err := os.ReadDir(dir)
@@ -1511,93 +2239,121 @@ func loadClaudeTasks(m model.Manifest, s *model.Snapshot) {
 		s.Warnings = append(s.Warnings, "任务列表："+err.Error())
 		return
 	}
+	items := make([]claudeTaskEntry, 0, len(entries))
 	for _, e := range entries {
 		if e.IsDir() || filepath.Ext(e.Name()) != ".json" || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		fullPath := filepath.Join(dir, e.Name())
 		info, infoErr := e.Info()
-		if infoErr == nil {
-			size, mod := info.Size(), info.ModTime().UnixNano()
-			claudeTasksCache.Lock()
-			cached, ok := claudeTasksCache.byPath[fullPath]
-			claudeTasksCache.Unlock()
-			if ok && cached.size == size && cached.modTime == mod {
-				if cached.warning != "" {
-					s.Warnings = append(s.Warnings, cached.warning)
-					continue
-				}
-				if !cached.hasTask {
-					continue
-				}
-				t := cached.task
-				if len(t.BlockedBy) > 0 {
-					t.BlockedBy = append([]string(nil), t.BlockedBy...)
-				}
-				if existing := taskByID(s, t.ID); existing != nil {
-					*existing = t
-				} else {
-					s.Tasks = append(s.Tasks, t)
-				}
+		items = append(items, claudeTaskEntry{
+			name:     e.Name(),
+			fullPath: filepath.Join(dir, e.Name()),
+			info:     info,
+			infoErr:  infoErr,
+		})
+	}
+	if len(items) > 0 {
+		claudeTasksCache.Lock()
+		for i := range items {
+			if items[i].infoErr != nil {
 				continue
 			}
+			size, mod := items[i].info.Size(), items[i].info.ModTime().UnixNano()
+			if cached, ok := claudeTasksCache.byPath[items[i].fullPath]; ok && cached.size == size && cached.modTime == mod {
+				items[i].cached = cached
+				items[i].hit = true
+			}
 		}
-		b, err := os.ReadFile(fullPath)
+		claudeTasksCache.Unlock()
+	}
+	taskIdx := make(map[string]int, len(s.Tasks))
+	for i := range s.Tasks {
+		if _, exists := taskIdx[s.Tasks[i].ID]; !exists {
+			taskIdx[s.Tasks[i].ID] = i
+		}
+	}
+	upsertTask := func(t model.Task) {
+		if i, ok := taskIdx[t.ID]; ok {
+			s.Tasks[i] = t
+		} else {
+			taskIdx[t.ID] = len(s.Tasks)
+			s.Tasks = append(s.Tasks, t)
+		}
+	}
+	var writes []claudeTaskCacheWrite
+	for i := range items {
+		it := &items[i]
+		if it.hit {
+			if it.cached.warning != "" {
+				s.Warnings = append(s.Warnings, it.cached.warning)
+				continue
+			}
+			if !it.cached.hasTask {
+				continue
+			}
+			t := it.cached.task
+			if len(t.BlockedBy) > 0 {
+				t.BlockedBy = append([]string(nil), t.BlockedBy...)
+			}
+			upsertTask(t)
+			continue
+		}
+		b, err := os.ReadFile(it.fullPath)
 		if err != nil {
 			s.Warnings = append(s.Warnings, "任务文件："+err.Error())
 			continue
 		}
 		var raw claudeTaskFile
 		if err := json.Unmarshal(b, &raw); err != nil {
-			warn := fmt.Sprintf("任务 %s 正在写入或格式无效", model.OneLine(e.Name()))
+			warn := fmt.Sprintf("任务 %s 正在写入或格式无效", model.OneLine(it.name))
 			s.Warnings = append(s.Warnings, warn)
-			if infoErr == nil {
-				claudeTasksCache.Lock()
-				if len(claudeTasksCache.byPath) >= 512 {
-					clear(claudeTasksCache.byPath)
-				}
-				claudeTasksCache.byPath[fullPath] = cachedClaudeTask{size: info.Size(), modTime: info.ModTime().UnixNano(), warning: warn}
-				claudeTasksCache.Unlock()
+			if it.infoErr == nil {
+				writes = append(writes, claudeTaskCacheWrite{
+					path:  it.fullPath,
+					entry: cachedClaudeTask{size: it.info.Size(), modTime: it.info.ModTime().UnixNano(), warning: warn},
+				})
 			}
 			continue
 		}
 		if raw.ID == "" {
-			if infoErr == nil {
-				claudeTasksCache.Lock()
-				if len(claudeTasksCache.byPath) >= 512 {
-					clear(claudeTasksCache.byPath)
-				}
-				claudeTasksCache.byPath[fullPath] = cachedClaudeTask{size: info.Size(), modTime: info.ModTime().UnixNano()}
-				claudeTasksCache.Unlock()
+			if it.infoErr == nil {
+				writes = append(writes, claudeTaskCacheWrite{
+					path:  it.fullPath,
+					entry: cachedClaudeTask{size: it.info.Size(), modTime: it.info.ModTime().UnixNano()},
+				})
 			}
 			continue
 		}
 		t := model.Task{ID: raw.ID, Title: raw.Subject, Description: raw.Description, Owner: raw.Owner, Status: claudeTaskStatus(raw.Status)}
-		if infoErr == nil {
-			t.StatusAt = info.ModTime()
+		if it.infoErr == nil {
+			t.StatusAt = it.info.ModTime()
 		}
 		for _, id := range raw.BlockedBy {
 			if id != "" {
 				t.BlockedBy = append(t.BlockedBy, id)
 			}
 		}
-		if infoErr == nil {
+		if it.infoErr == nil {
 			stored := t
 			if len(stored.BlockedBy) > 0 {
 				stored.BlockedBy = append([]string(nil), stored.BlockedBy...)
 			}
-			claudeTasksCache.Lock()
+			writes = append(writes, claudeTaskCacheWrite{
+				path:  it.fullPath,
+				entry: cachedClaudeTask{size: it.info.Size(), modTime: it.info.ModTime().UnixNano(), task: stored, hasTask: true},
+			})
+		}
+		upsertTask(t)
+	}
+	if len(writes) > 0 {
+		claudeTasksCache.Lock()
+		for _, w := range writes {
 			if len(claudeTasksCache.byPath) >= 512 {
 				clear(claudeTasksCache.byPath)
 			}
-			claudeTasksCache.byPath[fullPath] = cachedClaudeTask{size: info.Size(), modTime: info.ModTime().UnixNano(), task: stored, hasTask: true}
-			claudeTasksCache.Unlock()
+			claudeTasksCache.byPath[w.path] = w.entry
 		}
-		if existing := taskByID(s, t.ID); existing != nil {
-			*existing = t
-		} else {
-			s.Tasks = append(s.Tasks, t)
-		}
+		claudeTasksCache.Unlock()
 	}
 	sort.SliceStable(s.Tasks, func(i, j int) bool { return s.Tasks[i].ID < s.Tasks[j].ID })
 }

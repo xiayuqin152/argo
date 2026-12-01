@@ -224,9 +224,10 @@ const overlayRect = (el) => {
   const r = el.getBoundingClientRect();
   return r.width > 0 && r.height > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
 };
+let readOverlayRoots = null;
 export const overlayRects = () => {
   const out = [];
-  for (const el of document.querySelectorAll('[data-native-overlay]')) {
+  for (const el of (readOverlayRoots ? readOverlayRoots() : document.querySelectorAll('[data-native-overlay]'))) {
     const r = overlayRect(el);
     if (r) out.push(r);
   }
@@ -238,17 +239,17 @@ const hasNativePane = () => {
 };
 const NO_OVERLAY = JSON.stringify([[], false, null]);
 let overlaySent = NO_OVERLAY;
-// Only a popup that lands on a pane can cover the native view. Filtering here
-// keeps a sidebar menu or a toast in a corner from even reaching the shell:
-// the user must not see the browser flinch for a popup that misses it.
-const touchesPane = (r) => {
+// Only a popup that lands on a pane can cover the native view. Collect active
+// pane rects once per publish (O(P) instead of O(O*P) layout reads) so a
+// sidebar menu or corner toast misses them without causing reflows per overlay.
+const activePaneRects = () => {
+  const out = [];
   for (const p of bpanes.values()) {
     if (p.disposed || !p.native || p.ws !== app.wsId || !p.cur()) continue;
     const b = p.view.getBoundingClientRect();
-    if (!(b.width > 0 && b.height > 0)) continue;
-    if (M.rectsOverlap(r, { x: b.left, y: b.top, width: b.width, height: b.height })) return true;
+    if (b.width > 0 && b.height > 0) out.push({ x: b.left, y: b.top, width: b.width, height: b.height });
   }
-  return false;
+  return out;
 };
 // Where the page's own focus is, for the shell's keyboard: inside a popup (a menu, the palette: the
 // keyboard is the page's while it is open), or on a native pane's view placeholder (the keyboard
@@ -264,7 +265,9 @@ function focusState() {
 // says the popups are gone carries where the page's focus went (`view`), once.
 export function publishOverlay() {
   if (!hasNativePane() && overlaySent === NO_OVERLAY) return false;
-  const rects = overlayRects().filter(touchesPane);
+  const paneRects = activePaneRects();
+  if (!paneRects.length && overlaySent === NO_OVERLAY) return false;
+  const rects = paneRects.length ? overlayRects().filter((r) => paneRects.some((b) => M.rectsOverlap(r, b))) : [];
   const { focus, view } = rects.length || overlaySent !== NO_OVERLAY ? focusState() : { focus: false, view: null };
   const sig = JSON.stringify([rects.map((r) => [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)]), focus, view]);
   if (sig === overlaySent) return false;
@@ -422,6 +425,19 @@ class BrowserFindBar {
   }
 }
 
+function sameViewState(a, b) {
+  if (!a || !b || a.kind !== b.kind) return false;
+  if (a.kind === 'native') return true;
+  if (a.kind === 'web') return a.label === b.label && a.url === b.url;
+  if (a.kind === 'error') return a.tabId === b.tabId && a.tabUrl === b.tabUrl && a.message === b.message && a.url === b.url;
+  if (a.native !== b.native || a.swap !== b.swap || a.pushed !== b.pushed || a.recent.length !== b.recent.length) return false;
+  for (let i = 0; i < a.recent.length; i++) {
+    const x = a.recent[i], y = b.recent[i];
+    if (x.id !== y.id || x.label !== y.label || x.url !== y.url || x.favicon !== y.favicon) return false;
+  }
+  return true;
+}
+
 class BrowserPane {
   constructor(leaf, ctx) {
     this.kind = 'browser';
@@ -577,6 +593,11 @@ class BrowserPane {
     this.el.addEventListener('mousedown', () => { notePaneFocus(this.key); this.sendFrame(true); });
     this.ro = new ResizeObserver(() => { count('browser.resize'); scheduleFrames(); });
     this.ro.observe(this.view);
+    this.agentBarSig = null;
+    this.connSig = null;
+    this.downloadSig = null;
+    this.viewState = null;
+    this._updateDirty = false;
     bpanes.set(this.id, this);
     watchMain();
     showCatalogWarning();
@@ -671,9 +692,13 @@ class BrowserPane {
   logo() { return globe(); }
   status() { return null; }
   update() { this.render(); }
-  ensureOpen() { scheduleFrames(); }
+  ensureOpen() {
+    if (this._updateDirty) { this._updateDirty = false; this.render(); }
+    scheduleFrames();
+  }
   refit() { scheduleFrames(); }
   focus() {
+    if (this._updateDirty) { this._updateDirty = false; this.render(); }
     if (this.st.autoBrowser) this.retain();
     notePaneFocus(this.key);
     // Automatic pane focus (new pane, layout, outer tab refresh) must not take
@@ -851,10 +876,12 @@ class BrowserPane {
   // focused this pane, so the shell must make it the owner of the tab's view).
   sendFrame(force = false) {
     if (!this.native) return;
-    const rec = recording?.tab === this.cur()?.id && recording?.ws === this.ws;
+    const cur = this.cur();
+    const barWidth = this.bar.clientWidth;
+    const rec = recording?.tab === cur?.id && recording?.ws === this.ws;
     const plan = M.toolbarPlan({
-      width: this.bar.clientWidth, single: this.singleMode === true, native: this.native, recording: !!rec,
-      history: histories.get(this.cur()?.id)?.length > 0,
+      width: barWidth, single: this.singleMode === true, native: this.native, recording: !!rec,
+      history: histories.get(cur?.id)?.length > 0,
       grant: host?.available ? 'mine' : host?.leaseActive && host?.leaseWorkspace && host.leaseWorkspace !== this.ws ? 'other' : 'none',
       problems: this.renderProblems()?.mode || null,
     });
@@ -872,7 +899,7 @@ class BrowserPane {
     // Page actions remain available in the page menu. In a narrow pane their
     // extra toolbar buttons must give the address and grant controls room.
     for (const { action, el } of this.pageActions) {
-      const hidden = this.bar.clientWidth < M.NARROW_BAR || !action.visible(this, this.cur());
+      const hidden = barWidth < M.NARROW_BAR || !action.visible(this, cur);
       if (el.hidden !== hidden) el.hidden = hidden;
     }
     const f = this.frame();
@@ -1094,18 +1121,29 @@ class BrowserPane {
     const t = this.cur(), run = t && M.ownerRun(t.owner);
     const taken = takenOver(t), waiting = taken && t.agentWaiting;
     const grants = !run && !taken ? t?.grantedRuns || [] : [];
-    this.agentBar.hidden = (!run && !taken && !grants.length) || assistance.has(t?.id);
-    this.agentBar.replaceChildren();
-    if (!this.agentBar.hidden && grants.length) {
+    const hidden = (!run && !taken && !grants.length) || assistance.has(t?.id);
+    if (this.agentBar.hidden !== hidden) this.agentBar.hidden = hidden;
+    if (hidden) {
+      clearTimeout(this.barTimer);
+      if (this.agentBarSig === 'hidden') return;
+      this.agentBarSig = 'hidden';
+      this.agentBar.replaceChildren();
+      return;
+    }
+    if (grants.length) {
       // The user's own page that Agents may drive for now: who, and a way to
       // take it back (it also ends by itself on another site).
       clearTimeout(this.barTimer);
+      const grantNames = grants.map((r) => agentName(r));
+      const sig = JSON.stringify(['grants', t.id, t.ws, grants, grantNames]);
+      if (sig === this.agentBarSig) return;
+      this.agentBarSig = sig;
       this.agentBar.classList.remove('taken');
-      this.agentBar.append(globe('bw-fav'),
-        h('span.t', { title: '这个页面是你交给它们的；换到别的网站后自动收回' }, `已交给 ${grants.map((r) => `「${agentName(r)}」`).join('')}`),
-        ...grants.map((r) => h('button.btn.sm', { type: 'button', dataset: { revokeGrant: r }, title: `收回「${agentName(r)}」对这个页面的操作权限`,
-          'aria-label': `收回交给「${agentName(r)}」的页面`, onclick: () => revokeGrant(t, r) }, grants.length > 1 ? `撤销「${agentName(r)}」` : '撤销')));
-    } else if (!this.agentBar.hidden) {
+      this.agentBar.replaceChildren(globe('bw-fav'),
+        h('span.t', { title: '这个页面是你交给它们的；换到别的网站后自动收回' }, `已交给 ${grantNames.map((n) => `「${n}」`).join('')}`),
+        ...grants.map((r, i) => h('button.btn.sm', { type: 'button', dataset: { revokeGrant: r }, title: `收回「${grantNames[i]}」对这个页面的操作权限`,
+          'aria-label': `收回交给「${grantNames[i]}」的页面`, onclick: () => revokeGrant(t, r) }, grants.length > 1 ? `撤销「${grantNames[i]}」` : '撤销')));
+    } else {
       const act = run ? activity.get(run) : null;
       const live = M.busyActivity(act) && act.tab === t.id;
       // B-04: say what the Agent is doing; a burst of actions keeps each text
@@ -1116,15 +1154,29 @@ class BrowserPane {
       this.barText = held.shown;
       clearTimeout(this.barTimer);
       if (held.wait > 0) this.barTimer = setTimeout(() => { if (!this.disposed) this.renderAgentBar(); }, held.wait + 10);
+      const profile = run ? agentInfo(run)?.profile || '' : '';
+      const sig = JSON.stringify(['agent', t.id, t.ws, run || '', profile, taken, waiting, this.native, held.shown.text]);
+      if (sig === this.agentBarSig) return;
+      this.agentBarSig = sig;
       this.agentBar.classList.toggle('taken', taken);
-      this.agentBar.append(...[run ? agentLogo(run) : globe('bw-fav'), h('span.t', held.shown.text)].filter(Boolean));
+      this.agentBar.replaceChildren(...[run ? agentLogo(run) : globe('bw-fav'), h('span.t', held.shown.text)].filter(Boolean));
       if (taken) this.agentBar.append(h('button.btn.sm', { type: 'button', disabled: !this.native, onclick: () => this.releaseTakeover() }, waiting ? '交还' : '交还 Agent'));
     }
   }
   renderConnection() {
-    let text = '';
     const feedRetry = state.state === 'retry';
     const feedStopped = state.state === 'stopped';
+    // A connected, ready host without an Agent grant is the normal state; the
+    // 「允许 Agent」 control already says so, so the banner only reports problems.
+    const hidden = !feedRetry && !feedStopped && this.native && host?.connected && host?.ready && !host?.stale;
+    if (this.connectionState.hidden !== hidden) this.connectionState.hidden = hidden;
+    if (hidden) {
+      if (this.connSig === 'hidden') return;
+      this.connSig = 'hidden';
+      this.connectionState.replaceChildren();
+      return;
+    }
+    let text = '';
     if (feedRetry || feedStopped) {
       text = `浏览器目录${feedRetry ? '正在重连' : '已停止更新'}：${state.message || (feedRetry ? '请稍候' : '请重试')}`;
     } else if (!this.native) text = '只显示浏览器目录；网页画面与 Agent 操作需要本地 Argo 客户端。';
@@ -1134,9 +1186,9 @@ class BrowserPane {
     else if (host.available) text = '本地浏览器已连接；Agent 可操作此工作区。';
     else if (host.leaseActive && host.leaseWorkspace && host.leaseWorkspace !== this.ws) text = `本地浏览器已连接；Agent 授权在其他工作区（${host.leaseWorkspace}）。`;
     else text = `本地浏览器已连接；${reasonText(host.reason, REASON_TEXT.denied)}。`;
-    // A connected, ready host without an Agent grant is the normal state; the
-    // 「允许 Agent」 control already says so, so the banner only reports problems.
-    this.connectionState.hidden = !feedRetry && !feedStopped && this.native && host?.connected && host?.ready && !host?.stale;
+    const sig = `${feedStopped ? '1' : '0'}\0${text}`;
+    if (sig === this.connSig) return;
+    this.connSig = sig;
     const children = [h('span', text)];
     if (feedStopped) children.push(h('button.btn.sm', { type: 'button', onclick: () => {
       if (!sock) return;
@@ -1151,8 +1203,18 @@ class BrowserPane {
     // B-07: this workspace's recent downloads, not only the current tab's;
     // each row has the actions its state allows (the shell does them).
     const rows = M.downloadRows([...downloads.values()], this.ws, { hidden: hiddenDownloads });
-    this.downloadBar.hidden = !rows.length;
+    const hidden = !rows.length;
+    if (this.downloadBar.hidden !== hidden) this.downloadBar.hidden = hidden;
+    if (hidden) {
+      if (this.downloadSig === 'hidden') return;
+      this.downloadSig = 'hidden';
+      this.downloadBar.replaceChildren();
+      return;
+    }
     const can = shellHas(SHELL_CAP.browserDownloads);
+    const sig = JSON.stringify([can, rows]);
+    if (sig === this.downloadSig) return;
+    this.downloadSig = sig;
     this.downloadBar.replaceChildren(...rows.map((r) => h('span.bw-dl', h('span', r.text),
       ...r.actions.map((a) => h('button.btn.dl', { type: 'button', disabled: !!a.disabled || (!can && a.action !== 'clear'),
         title: !can && a.action !== 'clear' ? shellUpgradeToast('下载操作') : a.title || a.label, 'aria-label': `${a.label}：${r.text}`,
@@ -1351,6 +1413,7 @@ class BrowserPane {
     // Native tab/state pushes rebuild this bar; keep a pressed tab until its
     // click is delivered.
     if (deferRender(() => this.render())) return;
+    this._updateDirty = false;
     count('render.browser');
     const t = this.cur();
     // A new document keeps the bar and the query, but not the old document's match count.
@@ -1399,15 +1462,17 @@ class BrowserPane {
         oncontextmenu: (e) => { e.preventDefault(); this.tabMenu(x, e.clientX, e.clientY); },
       }, x.loading ? h('span.bw-spin', { 'aria-hidden': 'true' }) : favicon(x), h('span.label', M.tabLabel(x)),
       sleeping.has(x.id) ? h('span.bw-sleep', { 'aria-hidden': 'true' }, '已休眠') : null,
-      h('button.close', { type: 'button', tabindex: '-1', title: '关闭标签', 'aria-label': `关闭标签 ${M.tabLabel(x)}`, onclick: (e) => { e.stopPropagation(); void this.userClose(x); } }, icon('x'))), x));
+      h('button.close', { type: 'button', tabindex: '-1', title: '关闭标签', 'aria-label': `关闭标签 ${M.tabLabel(x)}`, onclick: (e) => { e.stopPropagation(); void this.userClose(x); } }, icon('x'))), x.id, M.tabLabel(x)));
     });
     patchChildren(this.tabsEl, nextTabs);
     if (focusedTab) this.tabsEl.querySelector(`[data-tab="${CSS.escape(focusedTab)}"]`)?.focus();
     this.applyCloseFocus(mine);
+    const setHidden = (el, val) => { if (el.hidden !== val) el.hidden = val; };
+    const setText = (el, val) => { if (el.textContent !== val) el.textContent = val; };
     const n = agentCount;
     const anyLive = agents.some((g) => M.isActive(activity.get(g.run)));
     const onAgent = !!t && !!M.ownerRun(t.owner);
-    this.agentBtn.hidden = n === 0;
+    setHidden(this.agentBtn, n === 0);
     this.agentBtn.classList.toggle('on', onAgent);
     patchChildren(this.agentBtn, inert([icon('agents'), h('span', 'Agent'), h('span.count-pill', String(n)), anyLive ? h('span.bw-act', { 'aria-hidden': 'true' }) : null, icon('chevronDown', 'bw-caret')]));
     this.agentBtn.setAttribute('aria-label', `Agent 的标签，${n} 个${anyLive ? '，有 Agent 正在操作' : ''}${onAgent ? '，正在查看其中一个' : ''}`);
@@ -1423,33 +1488,33 @@ class BrowserPane {
     if (document.activeElement !== this.addr) this.addr.value = M.displayUrl(t?.url);
     this.extBtn.disabled = !t && !this.addr.value;
     this.inspectBtn.disabled = !t || !this.native;
-    this.inspectBtn.hidden = !this.native;
+    if (!this.native) setHidden(this.inspectBtn, true);
     const rec = recording?.tab === t?.id && recording?.ws === this.ws;
     const item = pendingDemos.get(this.ws);
     this.bar.classList.toggle('bw-recording', !!rec);
-    this.recordBtn.hidden = !this.native;
+    if (!this.native) setHidden(this.recordBtn, true);
     this.recordBtn.disabled = !this.native || (!rec && !item && !M.isWebUrl(t?.url)) || !!recording?.stopping || !!item?.delivering || !!item?.reviewing;
     const again = item ? (item.edited ? '重试交给 Agent' : '检查演示') : '';
-    this.recordBtn.textContent = rec ? '● 停止' : again || '●';
+    setText(this.recordBtn, rec ? '● 停止' : again || '●');
     this.recordBtn.setAttribute('aria-pressed', String(!!rec));
     this.recordBtn.setAttribute('aria-label', rec ? `停止演示录制（已录 ${recording.count} 步）` : again || '演示给 Agent 看');
-    this.demoStepsBtn.hidden = !rec;
-    if (rec) this.demoStepsBtn.textContent = `录制中 ${recording.count} 步`;
+    setHidden(this.demoStepsBtn, !rec);
+    if (rec) setText(this.demoStepsBtn, `录制中 ${recording.count} 步`);
     if (rec) this.demoStepsBtn.setAttribute('aria-label', `查看已录的 ${recording.count} 步`);
-    this.pickBtn.hidden = !this.native || !!rec;
+    if (!this.native) setHidden(this.pickBtn, true);
     this.pickBtn.disabled = !this.native || !M.isWebUrl(t?.url);
     this.pickBtn.setAttribute('aria-pressed', String(!!t && picking === t.id));
     this.pickMenuBtn.disabled = this.pickBtn.disabled;
     const pill = this.native ? M.zoomPill(zooms.get(t?.id)) : null;
-    this.zoomBtn.hidden = !pill;
-    this.pageMenuBtn.hidden = !this.native;
+    setHidden(this.zoomBtn, !pill);
+    setHidden(this.pageMenuBtn, !this.native);
     if (pill) {
-      this.zoomBtn.textContent = pill.text;
+      setText(this.zoomBtn, pill.text);
       this.zoomBtn.title = pill.title;
       this.zoomBtn.setAttribute('aria-label', pill.title);
       this.zoomBtn.classList.toggle('manual', pill.manual);
     }
-    this.controlBtn.hidden = !this.native;
+    if (!this.native) setHidden(this.controlBtn, true);
     const mineGrant = !!host?.available;
     const otherGrant = !!host?.leaseActive && !!host?.leaseWorkspace && host.leaseWorkspace !== this.ws;
     const canGrant = !!host?.connected && !!host?.ready && !otherGrant;
@@ -1459,8 +1524,8 @@ class BrowserPane {
     this.controlBtn.title = mineGrant ? '停止所有主机上的 Agent 使用 Argo 浏览器（一次撤销全部）' : otherGrant ? `当前授权给 ${host.leaseWorkspace}` : canGrant ? '允许你所有主机上的 Agent 使用 Argo 浏览器（带你的登录状态）' : '需要本地 Argo 客户端在线';
     this.controlBtn.setAttribute('aria-pressed', String(mineGrant));
     const history = histories.get(t?.id) || [];
-    this.historyBtn.hidden = !history.length || !!rec;
-    this.historyBtn.textContent = `Agent · ${history.length} 步`;
+    setHidden(this.historyBtn, !history.length || !!rec);
+    setText(this.historyBtn, `Agent · ${history.length} 步`);
     this.renderAssistance();
     this.renderAgentBar();
     this.renderConnection();
@@ -1469,28 +1534,44 @@ class BrowserPane {
     this.renderNetHint(t);
     const loadError = t ? loadErrors.get(t.id) : null;
     this.view.classList.toggle('empty', !t || !!loadError);
+    let recent = null;
+    let nextView;
     if (!t) {
-      this.view.replaceChildren();
-      const recent = mine.slice(-5).reverse();
-      this.view.append(h('div.bw-start', h('div', globe('bw-big'), h('h3', '新标签页'),
-        // Without the native client the banner above already says this once.
-        this.native ? h('p', `在上方地址栏输入网址或搜索词，回车在本地浏览器打开。终端里的链接 ${app.settings.browserLinkSwap ? (isMac ? '⇧⌘' : 'Shift+Ctrl') : (isMac ? '⌘' : 'Ctrl')}+点击也会在这里打开。`) : null,
-        recent.length ? h('div.bw-recent', { role: 'list', 'aria-label': '我的标签' }, recent.map((x) => h('button.list-row', { type: 'button', role: 'listitem', onclick: () => this.show(x.id) }, favicon(x), h('span.nm', M.tabLabel(x)), h('span.sub', x.url)))) : null,
-        !pushed ? h('p.hint', '正在读取浏览器目录…') : null)));
+      recent = mine.slice(-5).reverse();
+      nextView = {
+        kind: 'start', native: this.native, swap: !!app.settings.browserLinkSwap, pushed: !!pushed,
+        recent: recent.map((x) => ({ id: x.id, label: M.tabLabel(x), url: x.url, favicon: x.favicon })),
+      };
     } else if (!this.native) {
-      this.view.replaceChildren(h('div.bw-start', h('div', globe('bw-big'), h('h3', M.tabLabel(t)),
-        h('p', '此页面由本地 Argo 客户端使用本地浏览器渲染；普通 Web 不能显示任意站点画面，也不能代授权 Agent 操作。'),
-        h('p', { class: 'hint' }, t.url || ''),
-        h('div.row', h('button.btn.sm', { type: 'button', onclick: () => this.external() }, '在系统浏览器打开')))));
+      nextView = { kind: 'web', label: M.tabLabel(t), url: t.url || '' };
     } else if (loadError) {
-      // The native page view is parked while this overlay is up (frame() says
-      // visible:false), so the reason is readable instead of a blank page.
-      this.view.replaceChildren(h('div.bw-start.bw-load-failed', h('div',
-        icon('warn', 'bw-big'), h('h3', '网页打不开'), h('p', loadError.message),
-        loadError.url ? h('p', { class: 'hint' }, loadError.url) : null,
-        h('div.row', h('button.btn.sm', { type: 'button', onclick: () => this.retryLoad(t) }, '重试')))));
+      nextView = { kind: 'error', tabId: t.id, tabUrl: t.url || '', message: loadError.message, url: loadError.url || '' };
     } else {
-      this.view.replaceChildren();
+      nextView = { kind: 'native' };
+    }
+    if (!sameViewState(this.viewState, nextView)) {
+      this.viewState = nextView;
+      if (nextView.kind === 'start') {
+        this.view.replaceChildren(h('div.bw-start', h('div', globe('bw-big'), h('h3', '新标签页'),
+          // Without the native client the banner above already says this once.
+          this.native ? h('p', `在上方地址栏输入网址或搜索词，回车在本地浏览器打开。终端里的链接 ${app.settings.browserLinkSwap ? (isMac ? '⇧⌘' : 'Shift+Ctrl') : (isMac ? '⌘' : 'Ctrl')}+点击也会在这里打开。`) : null,
+          recent.length ? h('div.bw-recent', { role: 'list', 'aria-label': '我的标签' }, recent.map((x) => h('button.list-row', { type: 'button', role: 'listitem', onclick: () => this.show(x.id) }, favicon(x), h('span.nm', M.tabLabel(x)), h('span.sub', x.url)))) : null,
+          !pushed ? h('p.hint', '正在读取浏览器目录…') : null)));
+      } else if (nextView.kind === 'web') {
+        this.view.replaceChildren(h('div.bw-start', h('div', globe('bw-big'), h('h3', nextView.label),
+          h('p', '此页面由本地 Argo 客户端使用本地浏览器渲染；普通 Web 不能显示任意站点画面，也不能代授权 Agent 操作。'),
+          h('p', { class: 'hint' }, nextView.url),
+          h('div.row', h('button.btn.sm', { type: 'button', onclick: () => this.external() }, '在系统浏览器打开')))));
+      } else if (nextView.kind === 'error') {
+        // The native page view is parked while this overlay is up (frame() says
+        // visible:false), so the reason is readable instead of a blank page.
+        this.view.replaceChildren(h('div.bw-start.bw-load-failed', h('div',
+          icon('warn', 'bw-big'), h('h3', '网页打不开'), h('p', loadError.message),
+          loadError.url ? h('p', { class: 'hint' }, loadError.url) : null,
+          h('div.row', h('button.btn.sm', { type: 'button', onclick: () => this.retryLoad(t) }, '重试')))));
+      } else {
+        this.view.replaceChildren();
+      }
     }
     this.el.setAttribute('aria-label', `浏览器：${this.label()}`);
     this.sendFrame();
@@ -1567,7 +1648,17 @@ export function retireHost(hostID) {
   own.clear();
 }
 
-const renderPanes = () => { for (const p of bpanes.values()) p.render(); };
+const renderPanes = () => {
+  const canCheckVisible = typeof visiblePane === 'function';
+  for (const p of bpanes.values()) {
+    if (p.ws !== app.wsId || (canCheckVisible && !visiblePane(p.key))) {
+      p._updateDirty = true;
+      continue;
+    }
+    p._updateDirty = false;
+    p.render();
+  }
+};
 const renderAll = () => { renderPanes(); refreshTabs(); };
 const findPane = (pred) => [...bpanes.values()].find(pred) || null;
 // W9: #main changes only matter while a browser pane is there to place: with
@@ -1606,18 +1697,19 @@ function onTabs(ev) {
   // that matches what this page already has must not render, save or send
   // another frame (that is how the two sides keep each other busy).
   const nextGroups = M.sanitizeGroups(ev.groups, workspace);
-  const sig = JSON.stringify([next, nextGroups, ev.active ?? null, Number.isSafeInteger(ev.revision) ? ev.revision : null, ev.host ?? null]);
-  if (sig === tabsSig && [...bpanes.values()].every((p) => p.ws !== workspace || p.started)) {
+  const sig = M.tabsSnapshot(next, nextGroups, ev);
+  if (M.sameTabsSnapshot(sig, tabsSig) && [...bpanes.values()].every((p) => p.ws !== workspace || p.started)) {
     restoreBorrowedDefaults(); // a terminal may have appeared since the last identical catalog
     count('browser.tabsUnchanged');
     return true;
   }
   tabsSig = sig;
   const freshAgent = next.some((t) => !known.has(t.id) && M.ownerRun(t.owner));
-  for (const id of histories.keys()) if (!next.some(t => t.id === id)) histories.delete(id);
-  for (const id of zooms.keys()) if (!next.some((t) => t.id === id)) zooms.delete(id);
-  for (const id of loadErrors.keys()) if (!next.some((t) => t.id === id)) loadErrors.delete(id);
-  for (const [id, request] of assistance) if (request.ws === workspace && !next.some(t => t.id === id)) assistance.delete(id);
+  const nextIds = new Set(next.map((t) => t.id));
+  for (const id of histories.keys()) if (!nextIds.has(id)) histories.delete(id);
+  for (const id of zooms.keys()) if (!nextIds.has(id)) zooms.delete(id);
+  for (const id of loadErrors.keys()) if (!nextIds.has(id)) loadErrors.delete(id);
+  for (const [id, request] of assistance) if (request.ws === workspace && !nextIds.has(id)) assistance.delete(id);
   tabs = next; groups = nextGroups; pushed = true;
   syncTakeoverControl();
   if (Number.isSafeInteger(ev.revision)) revision = ev.revision;
@@ -2476,6 +2568,7 @@ export function initBrowser() {
   const rootMo = new MutationObserver(records => { if (changed(records)) publishOverlay(); });
   const rootSizes = new ResizeObserver(() => publishOverlay());
   let roots = [];
+  let overlayWatching = false;
   function watchOverlays() {
     const next = [...document.querySelectorAll('[data-native-overlay]')];
     if (next.length === roots.length && next.every((el, i) => el === roots[i])) return;
@@ -2488,18 +2581,41 @@ export function initBrowser() {
       rootSizes.observe(el);
     }
   }
-  const registeredNode = node => node.nodeType === 1 && (node.matches('[data-native-overlay]') || node.querySelector('[data-native-overlay]'));
-  const overlayMo = new MutationObserver(records => {
-    if (!records.some(r => {
+  const isRegistered = (node) => node.nodeType === 1 && (
+    (node.hasAttribute ? node.hasAttribute('data-native-overlay') : node.matches('[data-native-overlay]'))
+    || (node.childElementCount > 0 && !!node.querySelector('[data-native-overlay]'))
+  );
+  const hasRegistered = (list) => {
+    if (!list) return false;
+    for (let i = 0; i < list.length; i++) if (isRegistered(list[i])) return true;
+    return false;
+  };
+  const hasOverlayMutation = (records) => {
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i];
       if (r.type === 'attributes') return true;
       // xterm owns these descendants; its row/selection repaints add no popup roots.
-      if (r.target.closest?.('.xterm')) return false;
-      return [...r.addedNodes, ...r.removedNodes].some(registeredNode);
-    })) return;
+      if (r.target.closest?.('.xterm')) continue;
+      if (hasRegistered(r.addedNodes) || hasRegistered(r.removedNodes)) return true;
+    }
+    return false;
+  };
+  const overlayMo = new MutationObserver(records => {
+    if (!hasOverlayMutation(records)) return;
     watchOverlays();
     publishOverlay();
   });
-  let overlayWatching = false;
+  function syncOverlayRoots() {
+    if (!overlayWatching) return document.querySelectorAll('[data-native-overlay]');
+    const pending = overlayMo.takeRecords?.();
+    if (pending?.length && hasOverlayMutation(pending)) {
+      watchOverlays();
+      if (typeof queueMicrotask === 'function') queueMicrotask(publishOverlay);
+      else Promise.resolve().then(publishOverlay);
+    }
+    return roots;
+  }
+  readOverlayRoots = syncOverlayRoots;
   syncOverlayWatch = () => {
     const want = hasNativePane();
     if (want === overlayWatching) return;
@@ -2513,7 +2629,6 @@ export function initBrowser() {
     publishOverlay();
   };
   watchMain();
-  window.addEventListener('resize', publishOverlay);
   // A popup's input or first item takes focus a moment after it opens: tell the shell then.
   document.addEventListener('focusin', () => { if (overlaySent !== NO_OVERLAY) publishOverlay(); }, true);
   // Any DOM focus means the keyboard is Argo's page, not a tab's native view:
@@ -2540,14 +2655,36 @@ export function initBrowser() {
     nativeAction({ type: 'browser', hostID: workspaceHost || activeHostID(), op: 'keyboard', target: 'cancel', ws: app.wsId });
   }, true);
   window.addEventListener('resize', () => { scheduleFrames(); });
+  const scrollAffectsBrowser = (target) => {
+    if (!(target instanceof Element)) return true;
+    if (target.closest('.xterm')) return false;
+    if (!overlayWatching) return true;
+    for (const p of bpanes.values()) {
+      if (!p.disposed && p.native && p.ws === app.wsId && p.view && target !== p.view && target.contains(p.view)) return true;
+    }
+    for (const r of syncOverlayRoots()) {
+      if (target !== r && target.contains(r)) return true;
+    }
+    return false;
+  };
   window.addEventListener('scroll', (e) => {
     if (!hasNativePane() && overlaySent === NO_OVERLAY) return;
-    if (!(e.target instanceof Element && e.target.closest('.xterm'))) scheduleFrames();
+    if (scrollAffectsBrowser(e.target)) scheduleFrames();
   }, true);
   // Esc in Argo's own UI also ends a pick (the page overlay handles its own).
   document.addEventListener('keydown', (e) => { if (picking && e.key === 'Escape' && !isImeOwned(e)) nativeBrowser('pick', { tab: picking, on: false }); }, true);
   document.addEventListener('visibilitychange', scheduleFrames);
   for (const ev of ['context', 'code-visibility', 'terminals-changed']) bus.on(ev, scheduleFrames);
+  bus.on('pane-zoom', () => {
+    const canCheckVisible = typeof visiblePane === 'function';
+    for (const p of bpanes.values()) {
+      if (p._updateDirty && p.ws === app.wsId && (!canCheckVisible || visiblePane(p.key))) {
+        p._updateDirty = false;
+        p.render();
+      }
+    }
+    scheduleFrames();
+  });
   bus.on('workspace', () => { syncWorkspace(); scheduleFrames(); });
   // An Agent event changes the Agent badges. The panes themselves and the tab
   // strip are redrawn by main.js (refreshAgentState → pane.update()) for the

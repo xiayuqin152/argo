@@ -162,6 +162,9 @@ func repoIn(ws workspace.Workspace, p string) (string, error) {
 	if top == "" {
 		return "", invalid("%s 不在 git 仓库里", p)
 	}
+	if filepath.Clean(top) == r.Real {
+		return r.Real, nil
+	}
 	rt, err := ws.Resolve(top)
 	if err != nil {
 		return "", err // the repository reaches outside the workspace
@@ -357,13 +360,17 @@ func (s *Service) send(ctx context.Context, ws workspace.Workspace, req SendRequ
 		return SendResult{}, invalid("需要 1 到 100 条评论")
 	}
 	notes := make([]Note, 0, len(req.IDs))
+	checkedRepos := map[string]bool{}
 	for _, id := range req.IDs {
 		n, err := s.Notes.Get(id)
 		if err != nil {
 			return SendResult{}, err
 		}
-		if err := noteInWS(ws, n); err != nil {
-			return SendResult{}, err
+		if !checkedRepos[n.Repo] {
+			if err := noteInWS(ws, n); err != nil {
+				return SendResult{}, err
+			}
+			checkedRepos[n.Repo] = true
 		}
 		notes = append(notes, n)
 	}
@@ -530,6 +537,10 @@ func blobsOf(ctx context.Context, ws workspace.Workspace, repo, ref string, path
 			return out
 		}
 	}
+	var wt *worktreeFileChecker
+	if ref == "" {
+		wt = &worktreeFileChecker{ctx: ctx, ws: ws}
+	}
 	batch := make([]string, 0, len(paths))
 	for _, p := range paths {
 		if checkRelPath(p) != nil {
@@ -541,7 +552,7 @@ func blobsOf(ctx context.Context, ws workspace.Workspace, repo, ref string, path
 			}
 			continue
 		}
-		if ref == "" && !regularIn(ws, repo, p) {
+		if wt != nil && !wt.check(repo, p) {
 			continue
 		}
 		batch = append(batch, p)
@@ -563,14 +574,94 @@ func blobsOf(ctx context.Context, ws workspace.Workspace, repo, ref string, path
 	return out
 }
 
-// regularIn: path is a regular working-tree file inside the workspace.
-func regularIn(ws workspace.Workspace, repo, path string) bool {
-	full := filepath.Join(repo, path)
-	if _, err := ws.Resolve(full); err != nil {
+func withinRoot(path, root string) bool {
+	if path == root {
+		return true
+	}
+	if root == "/" {
+		return true
+	}
+	return strings.HasPrefix(path, root+string(filepath.Separator))
+}
+
+// worktreeFileChecker batches workspace root and parent-directory symlink
+// resolution across a blobsOf request while preserving regular-file and root
+// boundary checks.
+type worktreeFileChecker struct {
+	ctx        context.Context
+	ws         workspace.Workspace
+	rootsReady bool
+	realRoots  []string
+	rootSet    map[string]bool
+	dirReal    map[string]string
+	dirInWS    map[string]bool
+}
+
+func (c *worktreeFileChecker) ensureRoots() {
+	if c.rootsReady {
+		return
+	}
+	c.rootsReady = true
+	c.realRoots = make([]string, 0, len(c.ws.Roots))
+	c.rootSet = make(map[string]bool, len(c.ws.Roots))
+	for _, r := range c.ws.Roots {
+		real, err := paths.EvalSymlinksContext(c.ctx, r.Path)
+		if err == nil {
+			c.realRoots = append(c.realRoots, real)
+			c.rootSet[real] = true
+		}
+	}
+}
+
+func (c *worktreeFileChecker) check(repo, rel string) bool {
+	full := filepath.Clean(filepath.Join(repo, rel))
+	if full == "" || !filepath.IsAbs(full) {
+		return false
+	}
+	if err := paths.ValidatePath(full); err != nil {
 		return false
 	}
 	info, err := os.Lstat(full)
-	return err == nil && info.Mode().IsRegular()
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if c.ctx.Err() != nil {
+		return false
+	}
+	c.ensureRoots()
+	if len(c.realRoots) == 0 {
+		return false
+	}
+	dir := filepath.Dir(full)
+	if c.dirInWS == nil {
+		c.dirInWS = map[string]bool{}
+		c.dirReal = map[string]string{}
+	}
+	realDir, cached := c.dirReal[dir]
+	if !cached {
+		realDir, err = paths.EvalSymlinksContext(c.ctx, dir)
+		if err != nil {
+			c.dirReal[dir] = ""
+			c.dirInWS[dir] = false
+			return false
+		}
+		c.dirReal[dir] = realDir
+		inWS := false
+		for _, root := range c.realRoots {
+			if withinRoot(realDir, root) {
+				inWS = true
+				break
+			}
+		}
+		c.dirInWS[dir] = inWS
+	}
+	if realDir == "" {
+		return false
+	}
+	if c.dirInWS[dir] {
+		return true
+	}
+	return c.rootSet[filepath.Join(realDir, filepath.Base(full))]
 }
 
 // treeBlobs reads the blob ids of paths in commit sha (ls-tree -z).
@@ -664,13 +755,15 @@ func (s *Service) openMR(ctx context.Context, ws workspace.Workspace, ref MRRef,
 	}
 	raw, info := res.Raw, res.Info
 	out := MROpened{Ref: ref, Raw: raw, Info: info, Identity: res.Identity}
-	candidates := wsRepos(ws)
+	var candidates []string
 	if repo != "" {
 		top, err := repoIn(ws, repo)
 		if err != nil {
 			return out, err
 		}
 		candidates = []string{top}
+	} else {
+		candidates = wsRepos(ws)
 	}
 	best, bestScore := "", -1
 	for _, top := range candidates {
@@ -778,6 +871,40 @@ func (s *Service) checkMRHead(ctx context.Context, ref MRRef, head string) (MRIn
 	return res.Info, nil
 }
 
+type mrCommitKey struct {
+	repo string
+	ref  string
+}
+
+type mrRepoBounds struct {
+	head  string
+	start string
+}
+
+type mrCheckCache struct {
+	commits map[mrCommitKey]string
+	bounds  map[string]mrRepoBounds
+}
+
+func (c *mrCheckCache) commitOf(ctx context.Context, repo, ref string) (string, error) {
+	if c != nil {
+		if sha, ok := c.commits[mrCommitKey{repo, ref}]; ok {
+			return sha, nil
+		}
+	}
+	sha, err := commitOf(ctx, repo, ref)
+	if err != nil {
+		return "", err
+	}
+	if c != nil {
+		if c.commits == nil {
+			c.commits = map[mrCommitKey]string{}
+		}
+		c.commits[mrCommitKey{repo, ref}] = sha
+	}
+	return sha, nil
+}
+
 // checkNoteOnMR refuses a note that was not written on this MR's current
 // diff (RV-14): it must belong to the MR and sit on the version whose line
 // numbers the MR uses, the head for the new side and the merge base the MR
@@ -785,6 +912,10 @@ func (s *Service) checkMRHead(ctx context.Context, ref MRRef, head string) (MRIn
 // working tree, an older head) would land on other lines of the MR. It
 // returns the note's position pinned to those two versions (RP-2).
 func checkNoteOnMR(ctx context.Context, n Note, ref MRRef, info MRInfo) (Position, error) {
+	return checkNoteOnMRCached(ctx, n, ref, info, nil)
+}
+
+func checkNoteOnMRCached(ctx context.Context, n Note, ref MRRef, info MRInfo, cache *mrCheckCache) (Position, error) {
 	where := noteWhere(n)
 	if n.MR == nil || n.MR.URL != ref.URL {
 		return Position{}, invalid("评论 %s 不是在这个 MR 上写的，不能发布到 MR", where)
@@ -792,29 +923,43 @@ func checkNoteOnMR(ctx context.Context, n Note, ref MRRef, info MRInfo) (Positio
 	if n.Ref == "" {
 		return Position{}, invalid("评论 %s 写在工作区上，不是 MR 的版本，行号对不上，不能发布到 MR", where)
 	}
-	got, err := commitOf(ctx, n.Repo, n.Ref)
+	got, err := cache.commitOf(ctx, n.Repo, n.Ref)
 	if err != nil {
 		return Position{}, invalid("评论 %s 所在的版本 %s 在本地找不到，不能发布到 MR", where, short(n.Ref))
 	}
-	head, err := commitOf(ctx, n.Repo, info.HeadCommit)
-	if err != nil {
-		return Position{}, invalid("本地没有 MR 当前的 head %s，评论 %s 不能发布，请先拉取 MR 提交", short(info.HeadCommit), where)
+	var head, start string
+	if cache != nil {
+		if b, ok := cache.bounds[n.Repo]; ok {
+			head, start = b.head, b.start
+		}
 	}
-	base := info.BaseCommit
-	if base == "" {
-		remote := mrRemote(ctx, n.Repo, ref)
-		if remote == "" || info.TargetBranch == "" {
+	if head == "" {
+		head, err = cache.commitOf(ctx, n.Repo, info.HeadCommit)
+		if err != nil {
+			return Position{}, invalid("本地没有 MR 当前的 head %s，评论 %s 不能发布，请先拉取 MR 提交", short(info.HeadCommit), where)
+		}
+		base := info.BaseCommit
+		if base == "" {
+			remote := mrRemote(ctx, n.Repo, ref)
+			if remote == "" || info.TargetBranch == "" {
+				return Position{}, invalid("无法确认 MR 的 base 版本，评论 %s 不能发布", where)
+			}
+			base = remote + "/" + info.TargetBranch
+		}
+		sha, err := cache.commitOf(ctx, n.Repo, base)
+		if err != nil {
+			return Position{}, invalid("本地没有 MR 的 base 版本，评论 %s 不能发布，请先拉取 MR 提交", where)
+		}
+		start, err = mergeBase(ctx, n.Repo, sha, head)
+		if err != nil {
 			return Position{}, invalid("无法确认 MR 的 base 版本，评论 %s 不能发布", where)
 		}
-		base = remote + "/" + info.TargetBranch
-	}
-	sha, err := commitOf(ctx, n.Repo, base)
-	if err != nil {
-		return Position{}, invalid("本地没有 MR 的 base 版本，评论 %s 不能发布，请先拉取 MR 提交", where)
-	}
-	start, err := mergeBase(ctx, n.Repo, sha, head)
-	if err != nil {
-		return Position{}, invalid("无法确认 MR 的 base 版本，评论 %s 不能发布", where)
+		if cache != nil {
+			if cache.bounds == nil {
+				cache.bounds = map[string]mrRepoBounds{}
+			}
+			cache.bounds[n.Repo] = mrRepoBounds{head: head, start: start}
+		}
 	}
 	want, side := head, "head"
 	if n.Side == SideOld {

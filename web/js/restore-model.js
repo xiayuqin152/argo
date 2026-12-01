@@ -172,10 +172,145 @@ export const agentChoices = (rows) => (rows || []).filter((r) => r.kind === 'age
 // before that (snapshotContexts) for as long as the offer is pending, and
 // restoredLayout rebuilds each saved tab from it with the new ids.
 //
+const EMPTY_OBJ = Object.freeze({});
+const EMPTY_TABS = Object.freeze([]);
+const EMPTY_CTX = Object.freeze({ tabs: EMPTY_TABS, active: null });
+
+function cloneJsonValue(v, seen) {
+  if (v && typeof v === 'object' && typeof v.toJSON === 'function') v = v.toJSON();
+  if (v === null) return null;
+  const t = typeof v;
+  if (t === 'string' || t === 'boolean') return v;
+  if (t === 'number') return Number.isFinite(v) ? v : null;
+  if (t === 'bigint') throw new TypeError('BigInt cannot be serialized');
+  if (t !== 'object') return undefined;
+  if (v instanceof Number) { const n = Number(v); return Number.isFinite(n) ? n : null; }
+  if (v instanceof String) return String(v);
+  if (v instanceof Boolean) return v.valueOf();
+  if (seen.has(v)) throw new TypeError('Circular structure');
+  seen.add(v);
+  let out;
+  if (Array.isArray(v)) {
+    const len = v.length;
+    out = new Array(len);
+    for (let i = 0; i < len; i++) {
+      const item = cloneJsonValue(v[i], seen);
+      out[i] = item === undefined ? null : item;
+    }
+  } else {
+    out = {};
+    for (const k in v) {
+      if (!Object.hasOwn(v, k)) continue;
+      const val = cloneJsonValue(v[k], seen);
+      if (val !== undefined) out[k] = val;
+    }
+  }
+  seen.delete(v);
+  return out;
+}
+
+function cloneJson(v) {
+  return cloneJsonValue(v, new Set());
+}
+
+function jsonPrimitive(v) {
+  if (v && typeof v === 'object' && typeof v.toJSON === 'function') v = v.toJSON();
+  if (v === null) return null;
+  const t = typeof v;
+  if (t === 'string' || t === 'boolean') return v;
+  if (t === 'number') return Number.isFinite(v) ? v : null;
+  if (t !== 'object') return undefined;
+  if (v instanceof Number) { const n = Number(v); return Number.isFinite(n) ? n : null; }
+  if (v instanceof String) return String(v);
+  if (v instanceof Boolean) return v.valueOf();
+  return v;
+}
+
+function sameJson(a, b) {
+  if (a === b) return true;
+  a = jsonPrimitive(a);
+  b = jsonPrimitive(b);
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const aArr = Array.isArray(a);
+  if (aArr !== Array.isArray(b)) return false;
+  if (aArr) {
+    const len = a.length;
+    if (len !== b.length) return false;
+    for (let i = 0; i < len; i++) {
+      let ai = jsonPrimitive(a[i]), bi = jsonPrimitive(b[i]);
+      if (ai === undefined) ai = null;
+      if (bi === undefined) bi = null;
+      if (!sameJson(ai, bi)) return false;
+    }
+    return true;
+  }
+  let aCount = 0;
+  for (const k in a) {
+    if (!Object.hasOwn(a, k)) continue;
+    const av = jsonPrimitive(a[k]);
+    if (av === undefined) continue;
+    aCount++;
+    if (!Object.hasOwn(b, k)) return false;
+    const bv = jsonPrimitive(b[k]);
+    if (bv === undefined || !sameJson(av, bv)) return false;
+  }
+  let bCount = 0;
+  for (const k in b) {
+    if (!Object.hasOwn(b, k)) continue;
+    if (jsonPrimitive(b[k]) !== undefined) bCount++;
+  }
+  return aCount === bCount;
+}
+
+function sameTabIds(a, b) {
+  const al = Array.isArray(a) ? a.length : 0;
+  const bl = Array.isArray(b) ? b.length : 0;
+  if (al !== bl) return false;
+  for (let i = 0; i < al; i++) if (a[i]?.id !== b[i]?.id) return false;
+  return true;
+}
+
+function sameContextLayout(a, b) {
+  if (a === b) return true;
+  const aActive = a?.active ?? null;
+  const bActive = b?.active ?? null;
+  if (aActive !== bActive) return false;
+  const aTabs = a ? a.tabs : EMPTY_TABS;
+  const bTabs = b ? b.tabs : EMPTY_TABS;
+  if (aTabs === bTabs) return true;
+  if (aTabs === undefined || bTabs === undefined) return aTabs === bTabs;
+  return sameJson(aTabs, bTabs);
+}
+
+function sameContextsLayout(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  for (const ctx in a) {
+    if (!Object.hasOwn(a, ctx)) continue;
+    if (!sameContextLayout(a[ctx], b[ctx])) return false;
+  }
+  for (const ctx in b) {
+    if (!Object.hasOwn(b, ctx) || Object.hasOwn(a, ctx)) continue;
+    if (!sameContextLayout(undefined, b[ctx])) return false;
+  }
+  return true;
+}
+
+export function syncRecoveryBaseline(r, contexts) {
+  if (!r) return false;
+  if (sameContextsLayout(r.baseline, contexts)) return false;
+  r.baseline = snapshotContexts(contexts);
+  return true;
+}
+
 // snapshotContexts(contexts) → a deep copy of {ctx: {tabs:[{id,tree,focus}], active}}.
 export function snapshotContexts(contexts) {
   if (!contexts || typeof contexts !== 'object') return {};
-  try { return JSON.parse(JSON.stringify(contexts)); } catch { return {}; }
+  try {
+    const out = cloneJson(contexts);
+    return out && typeof out === 'object' ? out : {};
+  } catch { return {}; }
 }
 
 // restoredLayout(snapshot, restored, contexts) → {ctx: {tabs, active}}: the saved tabs
@@ -242,13 +377,21 @@ export function mergeLayout(contexts, layout, edits = new Map()) {
     let c = contexts[ctx];
     if (!c || typeof c !== 'object') c = contexts[ctx] = { tabs: [], active: null, lastRoot: null };
     if (!Array.isArray(c.tabs)) c.tabs = [];
-    const before = JSON.stringify(c);
+    const before = snapshotContexts(c);
     const currentFocus = c.tabs.find((t) => t.id === c.active)?.focus;
     const edit = edits.get(ctx);
     const fixed = edit?.fixed || new Set();
-    const targets = l.tabs.filter((tab) => treeKeys(tab.tree).some((key) => key.startsWith('terminal:')));
-    const sources = new Map(targets.map((tab) => [tab.id, new Set(treeKeys(tab.tree))]));
-    const restored = new Set(targets.flatMap((tab) => treeKeys(tab.tree)).filter((key) => !fixed.has(key)));
+    const sourceKeySets = l.tabs.map((tab) => new Set(treeKeys(tab.tree)));
+    const sources = new Map();
+    const restored = new Set();
+    for (let i = 0; i < l.tabs.length; i++) {
+      const keySet = sourceKeySets[i];
+      let hasTerminal = false;
+      for (const k of keySet) if (k.startsWith('terminal:')) { hasTerminal = true; break; }
+      if (!hasTerminal) continue;
+      sources.set(l.tabs[i].id, keySet);
+      for (const k of keySet) if (!fixed.has(k)) restored.add(k);
+    }
     const remaining = (n) => {
       if (!n) return null;
       if (n.k) return restored.has(`${n.k}:${n.id}`) ? null : n;
@@ -257,18 +400,29 @@ export function mergeLayout(contexts, layout, edits = new Map()) {
     };
     let tabs = [];
     const vacant = new Map();
+    const liveKeys = [];
+    const vacantIds = new Set();
     for (const tab of c.tabs) {
       const tree = remaining(tab.tree);
-      if (tree) tabs.push(tree === tab.tree ? tab : { ...tab, tree, focus: treeKeys(tree).includes(tab.focus) ? tab.focus : treeKeys(tree)[0] });
-      else if (treeKeys(tab.tree).some((key) => sources.get(tab.id)?.has(key))) {
-        // Keep the exact live tab's slot while its leaves are reassembled.
-        // Identity must match both the tab and a pane; an ID collision alone
-        // never grants ownership of another tab.
-        tabs.push({ id: tab.id, tree: null });
-        vacant.set(tab.id, tab);
+      if (tree) {
+        const nextTab = tree === tab.tree ? tab : { ...tab, tree, focus: treeHasKey(tree, tab.focus) ? tab.focus : firstTreeKey(tree) };
+        tabs.push(nextTab);
+        liveKeys.push(new Set(treeKeys(tree)));
+      } else {
+        const srcSet = sources.get(tab.id);
+        if (srcSet && treeHasAny(tab.tree, srcSet)) {
+          // Keep the exact live tab's slot while its leaves are reassembled.
+          // Identity must match both the tab and a pane; an ID collision alone
+          // never grants ownership of another tab.
+          tabs.push({ id: tab.id, tree: null });
+          liveKeys.push(null);
+          vacant.set(tab.id, tab);
+          vacantIds.add(tab.id);
+        }
       }
     }
-    const ids = new Set(tabs.filter((tab) => tab.tree).map((tab) => tab.id));
+    const ids = new Set();
+    for (let i = 0; i < tabs.length; i++) if (tabs[i].tree) ids.add(tabs[i].id);
     let active = null;
     const keep = (n) => {
       if (!n) return null;
@@ -276,11 +430,24 @@ export function mergeLayout(contexts, layout, edits = new Map()) {
       const a = keep(n.a), b = keep(n.b);
       return !a ? b : !b ? a : { ...n, a, b };
     };
-    const slots = (source) => {
-      const keys = new Set(treeKeys(source.tree));
-      return tabs.flatMap((tab, i) => (tab.tree ? treeKeys(tab.tree).some((key) => keys.has(key)) : tab.id === source.id) ? [i] : []);
+    const firstSlot = (srcIdx) => {
+      const srcKeys = sourceKeySets[srcIdx], srcId = l.tabs[srcIdx].id;
+      for (let i = 0; i < tabs.length; i++) {
+        const lk = liveKeys[i];
+        if (lk ? setsOverlap(lk, srcKeys) : tabs[i].id === srcId) return i;
+      }
+      return -1;
     };
-    for (const [index, tab] of l.tabs.entries()) {
+    const lastSlot = (srcIdx) => {
+      const srcKeys = sourceKeySets[srcIdx], srcId = l.tabs[srcIdx].id;
+      for (let i = tabs.length - 1; i >= 0; i--) {
+        const lk = liveKeys[i];
+        if (lk ? setsOverlap(lk, srcKeys) : tabs[i].id === srcId) return i;
+      }
+      return -1;
+    };
+    for (let index = 0; index < l.tabs.length; index++) {
+      const tab = l.tabs[index];
       const tree = keep(tab.tree);
       if (!tree) continue;
       const keys = treeKeys(tree);
@@ -288,24 +455,40 @@ export function mergeLayout(contexts, layout, edits = new Map()) {
       let id = base;
       for (let n = 1; ids.has(id); n++) id = `${base}-restore-${n}`;
       ids.add(id);
-      // A user-owned sibling keeps its position. A newly returned fragment
-      // belongs beside that sibling, or beside its saved neighbouring tab.
-      // Only leaves present in the actual saved topology reach this path.
-      const own = slots(tab);
-      const next = l.tabs.slice(index + 1).map(slots).find((s) => s.length);
-      const prev = l.tabs.slice(0, index).reverse().map(slots).find((s) => s.length);
-      const at = own.length ? own.at(-1) + 1 : next ? next[0] : prev ? prev.at(-1) + 1 : tabs.length;
       const focus = keys.includes(tab.focus) ? tab.focus : keys[0];
-      const hole = tabs.findIndex((t) => !t.tree && t.id === tab.id);
+      const hole = vacantIds.has(tab.id) ? tabs.findIndex((t) => !t.tree && t.id === tab.id) : -1;
       if (hole >= 0) {
         const previous = vacant.get(tab.id);
         previous.tree = tree; previous.focus = focus;
         tabs[hole] = previous;
-      } else tabs.splice(at, 0, { ...tab, id, tree, focus });
+        liveKeys[hole] = new Set(keys);
+        if (tabs.findIndex((t) => !t.tree && t.id === tab.id) < 0) vacantIds.delete(tab.id);
+      } else {
+        // A user-owned sibling keeps its position. A newly returned fragment
+        // belongs beside that sibling, or beside its saved neighbouring tab.
+        // Only leaves present in the actual saved topology reach this path.
+        let at = lastSlot(index);
+        if (at >= 0) at += 1;
+        else {
+          for (let j = index + 1; j < l.tabs.length; j++) {
+            const s = firstSlot(j);
+            if (s >= 0) { at = s; break; }
+          }
+          if (at < 0) {
+            for (let j = index - 1; j >= 0; j--) {
+              const s = lastSlot(j);
+              if (s >= 0) { at = s + 1; break; }
+            }
+          }
+          if (at < 0) at = tabs.length;
+        }
+        tabs.splice(at, 0, { ...tab, id, tree, focus });
+        liveKeys.splice(at, 0, new Set(keys));
+      }
       if (tab.id === l.active) active = id;
     }
     c.tabs = tabs = tabs.filter((tab) => tab.tree);
-    const owner = (key) => tabs.find((t) => treeKeys(t.tree).includes(key));
+    const owner = (key) => tabs.find((t) => treeHasKey(t.tree, key));
     for (const key of edit?.focus.values() || []) {
       const tab = owner(key);
       if (tab) tab.focus = key;
@@ -319,55 +502,122 @@ export function mergeLayout(contexts, layout, edits = new Map()) {
     };
     c.active = select(edit ? edit.selected?.key : l.tabs.find((t) => t.id === l.active)?.focus)
       || select(currentFocus) || tabs.find((t) => t.id === c.active)?.id || active || tabs[0]?.id || null;
-    if (JSON.stringify(c) !== before) changed += l.tabs.length;
+    if (!sameJson(c, before)) changed += l.tabs.length;
   }
   return changed;
 }
 
-const treeKeys = (n) => !n ? [] : n.k ? [`${n.k}:${n.id}`] : [...treeKeys(n.a), ...treeKeys(n.b)];
-const contextKeys = (contexts) => Object.values(contexts).flatMap((c) => (Array.isArray(c?.tabs) ? c.tabs : []).flatMap((t) => treeKeys(t?.tree)));
-const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+function collectTreeKeys(n, out) {
+  if (!n) return out;
+  if (n.k) { out.push(`${n.k}:${n.id}`); return out; }
+  collectTreeKeys(n.a, out);
+  collectTreeKeys(n.b, out);
+  return out;
+}
+const treeKeys = (n) => collectTreeKeys(n, []);
+function treeHasKey(n, key) {
+  if (!n) return false;
+  if (n.k) return `${n.k}:${n.id}` === key;
+  return treeHasKey(n.a, key) || treeHasKey(n.b, key);
+}
+function treeHasAny(n, set) {
+  if (!n || !set.size) return false;
+  if (n.k) return set.has(`${n.k}:${n.id}`);
+  return treeHasAny(n.a, set) || treeHasAny(n.b, set);
+}
+function firstTreeKey(n) {
+  while (n && !n.k) n = n.a || n.b;
+  return n ? `${n.k}:${n.id}` : undefined;
+}
+function setsOverlap(a, b) {
+  if (a.size <= b.size) { for (const k of a) if (b.has(k)) return true; }
+  else { for (const k of b) if (a.has(k)) return true; }
+  return false;
+}
+function contextKeys(contexts) {
+  const out = [];
+  if (!contexts || typeof contexts !== 'object') return out;
+  for (const ctx in contexts) {
+    if (!Object.hasOwn(contexts, ctx)) continue;
+    const tabs = contexts[ctx]?.tabs;
+    if (!Array.isArray(tabs)) continue;
+    for (let i = 0; i < tabs.length; i++) collectTreeKeys(tabs[i]?.tree, out);
+  }
+  return out;
+}
 
 // A close finishing off screen follows dropClosedPane's layout rules too:
 // equal rows stay equal and closing the selected tab selects its neighbour.
 export function closeLayoutTerminal(contexts, id) {
   const key = `terminal:${id}`;
   for (const c of Object.values(contexts)) {
-    const index = c.tabs?.findIndex((t) => treeKeys(t.tree).includes(key)) ?? -1;
+    const index = c.tabs?.findIndex((t) => treeHasKey(t.tree, key)) ?? -1;
     if (index < 0) continue;
     const tab = c.tabs[index];
     tab.tree = removeEven(tab.tree, key);
     if (!tab.tree) {
       c.tabs.splice(index, 1);
       if (c.active === tab.id) c.active = (c.tabs[index] || c.tabs[index - 1])?.id || null;
-    } else if (tab.focus === key) tab.focus = treeKeys(tab.tree)[0];
+    } else if (tab.focus === key) tab.focus = firstTreeKey(tab.tree);
   }
 }
 
 // Advance the existing snapshot in place in identity space, retaining failed
 // leaves and their split ratios. No extra fields or storage format are needed.
 export function advanceSnapshot(contexts, restored, closed = new Set()) {
-  const map = new Map((restored || []).map(({ from, id }) => [from, id]));
+  if (!contexts || typeof contexts !== 'object') return false;
+  const map = new Map();
+  if (restored) {
+    for (const item of restored) {
+      if (item && typeof item.from === 'string' && typeof item.id === 'string') map.set(item.from, item.id);
+    }
+  }
+  const hasClosed = closed && closed.size > 0;
+  if (map.size === 0 && !hasClosed) return false;
   const key = (value) => value?.startsWith('terminal:') && map.has(value.slice(9)) ? `terminal:${map.get(value.slice(9))}` : value;
   const tree = (n) => {
     if (!n) return null;
     if (n.k) {
       if (n.k !== 'terminal') return n;
       const id = map.get(n.id) || n.id;
-      return closed.has(n.id) || closed.has(id) ? null : id === n.id ? n : { ...n, id };
+      return (hasClosed && (closed.has(n.id) || closed.has(id))) ? null : id === n.id ? n : { ...n, id };
     }
     const a = tree(n.a), b = tree(n.b);
     return !a ? b : !b ? a : a === n.a && b === n.b ? n : { ...n, a, b };
   };
-  for (const c of Object.values(contexts)) {
+  let changed = false;
+  for (const ctx in contexts) {
+    if (!Object.hasOwn(contexts, ctx)) continue;
+    const c = contexts[ctx];
     if (!Array.isArray(c?.tabs)) continue;
-    c.tabs = c.tabs.map((t) => {
+    let nextTabs = null;
+    for (let i = 0; i < c.tabs.length; i++) {
+      const t = c.tabs[i];
       const next = tree(t?.tree), focus = key(t?.focus);
-      return next && next === t.tree && focus === t.focus ? t : { ...t, tree: next, focus };
-    }).filter((t) => t.tree);
-    for (const tab of c.tabs) if (!treeKeys(tab.tree).includes(tab.focus)) tab.focus = treeKeys(tab.tree)[0];
-    if (!c.tabs.some((t) => t.id === c.active)) c.active = c.tabs[0]?.id || null;
+      if (next && next === t.tree && focus === t.focus) {
+        if (!treeHasKey(next, t.focus)) {
+          t.focus = firstTreeKey(next);
+          changed = true;
+        }
+        if (nextTabs) nextTabs.push(t);
+        continue;
+      }
+      changed = true;
+      if (!nextTabs) nextTabs = c.tabs.slice(0, i);
+      if (next) {
+        const nextFocus = treeHasKey(next, focus) ? focus : firstTreeKey(next);
+        nextTabs.push({ ...t, tree: next, focus: nextFocus });
+      }
+    }
+    if (nextTabs) c.tabs = nextTabs;
+    let hasActive = false;
+    for (let i = 0; i < c.tabs.length; i++) if (c.tabs[i].id === c.active) { hasActive = true; break; }
+    if (!hasActive) {
+      const nextActive = c.tabs[0]?.id || null;
+      if (c.active !== nextActive) { c.active = nextActive; changed = true; }
+    }
   }
+  return changed;
 }
 
 // Only an outstanding recovery owns these copies. Automatic reconciliation
@@ -390,7 +640,7 @@ export function recovery(snapshot, contexts, offered) {
   for (const ctx of new Set([...Object.keys(baseline), ...Object.keys(contexts)])) {
     const c = baseline[ctx] ||= { tabs: [], active: null };
     c.tabs = (c.tabs || []).map((tab) => ({ ...tab, tree: prune(tab.tree) })).filter((tab) => tab.tree);
-    for (const tab of c.tabs) if (!treeKeys(tab.tree).includes(tab.focus)) tab.focus = treeKeys(tab.tree)[0];
+    for (const tab of c.tabs) if (!treeHasKey(tab.tree, tab.focus)) tab.focus = firstTreeKey(tab.tree);
     // Newly discovered terminal tabs have no earlier placement to compare.
     for (const tab of contexts[ctx]?.tabs || []) if (!c.tabs.some((t) => t.id === tab.id)) c.tabs.push(snapshotContexts(tab));
     if (!c.tabs.some((tab) => tab.id === c.active)) c.active = c.tabs[0]?.id || null;
@@ -401,34 +651,52 @@ export function recovery(snapshot, contexts, offered) {
 }
 
 export function observeRecovery(r, contexts) {
-  const present = new Set(contextKeys(contexts));
-  for (const key of contextKeys(r.baseline)) {
-    if (key.startsWith('terminal:') && !present.has(key)) r.closed.add(key.slice(9));
-  }
-  for (const ctx of new Set([...Object.keys(r.baseline), ...Object.keys(contexts)])) {
-    const before = r.baseline[ctx] || { tabs: [], active: null }, after = contexts[ctx] || { tabs: [], active: null };
-    if (same([before.tabs, before.active], [after.tabs, after.active])) continue;
+  const src = contexts && typeof contexts === 'object' ? contexts : EMPTY_OBJ;
+  const base = r.baseline && typeof r.baseline === 'object' ? r.baseline : EMPTY_OBJ;
+  let anyChanged = false;
+  const checkCtx = (ctx) => {
+    const before = base[ctx] || EMPTY_CTX;
+    const after = src[ctx] || EMPTY_CTX;
+    if (sameContextLayout(before, after)) return;
+    anyChanged = true;
     const edit = r.edits.get(ctx) || { fixed: new Set(), focus: new Map(), selected: null };
-    const old = new Map((before.tabs || []).map((t) => [t.id, t]));
-    if (!same((before.tabs || []).map((t) => t.id), (after.tabs || []).map((t) => t.id))) {
-      for (const t of [...(before.tabs || []), ...(after.tabs || [])]) for (const key of treeKeys(t.tree)) edit.fixed.add(key);
+    const beforeTabs = Array.isArray(before.tabs) ? before.tabs : EMPTY_TABS;
+    const afterTabs = Array.isArray(after.tabs) ? after.tabs : EMPTY_TABS;
+    const old = new Map();
+    for (let i = 0; i < beforeTabs.length; i++) old.set(beforeTabs[i].id, beforeTabs[i]);
+    if (!sameTabIds(beforeTabs, afterTabs)) {
+      for (let i = 0; i < beforeTabs.length; i++) for (const key of treeKeys(beforeTabs[i].tree)) edit.fixed.add(key);
+      for (let i = 0; i < afterTabs.length; i++) for (const key of treeKeys(afterTabs[i].tree)) edit.fixed.add(key);
     }
-    for (const tab of after.tabs || []) {
+    for (let i = 0; i < afterTabs.length; i++) {
+      const tab = afterTabs[i];
       const prev = old.get(tab.id);
-      if (!same(prev?.tree, tab.tree)) for (const key of [...treeKeys(prev?.tree), ...treeKeys(tab.tree)]) edit.fixed.add(key);
+      if (!sameJson(prev?.tree, tab.tree)) {
+        for (const key of treeKeys(prev?.tree)) edit.fixed.add(key);
+        for (const key of treeKeys(tab.tree)) edit.fixed.add(key);
+      }
       if (prev?.focus !== tab.focus) { edit.focus.delete(tab.id); edit.focus.set(tab.id, tab.focus); }
     }
-    const selected = after.tabs?.find((t) => t.id === after.active);
+    let selected = null;
+    for (let i = 0; i < afterTabs.length; i++) if (afterTabs[i].id === after.active) { selected = afterTabs[i]; break; }
     edit.selected = selected ? { key: selected.focus } : null;
     r.edits.set(ctx, edit);
+  };
+  for (const ctx in base) if (Object.hasOwn(base, ctx)) checkCtx(ctx);
+  for (const ctx in src) if (Object.hasOwn(src, ctx) && !Object.hasOwn(base, ctx)) checkCtx(ctx);
+  if (anyChanged) {
+    const present = new Set(contextKeys(src));
+    for (const key of contextKeys(base)) {
+      if (key.startsWith('terminal:') && !present.has(key)) r.closed.add(key.slice(9));
+    }
+    r.baseline = snapshotContexts(src);
   }
-  advanceSnapshot(r.snapshot, [], r.closed);
-  r.baseline = snapshotContexts(contexts);
+  return r.closed.size > 0 && advanceSnapshot(r.snapshot, [], r.closed);
 }
 
 export function applyRecovery(r, contexts, restored) {
   observeRecovery(r, contexts);
-  const before = JSON.stringify(contexts);
+  const before = snapshotContexts(contexts);
   const mappings = (Array.isArray(restored) ? restored : []).filter((x) => typeof x?.from === 'string' && x.from && typeof x.id === 'string' && x.id);
   for (const { from, id } of mappings) {
     r.mapped.set(from, id); r.known.delete(from); r.known.add(id); r.pending.delete(from);
@@ -444,7 +712,7 @@ export function applyRecovery(r, contexts, restored) {
   const layout = restoredLayout(r.snapshot, [...r.known].filter((id) => !r.closed.has(id)).map((id) => ({ from: id, id })), contexts);
   mergeLayout(contexts, layout, edits);
   r.baseline = snapshotContexts(contexts);
-  return JSON.stringify(contexts) !== before;
+  return !sameJson(r.baseline, before);
 }
 
 // resultText is the toast after a restore: how many came back, how many were

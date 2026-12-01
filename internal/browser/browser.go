@@ -542,7 +542,7 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 	}
 	h.activity(c, id, p.Op)
 	mark := h.downloadMark(c.WS)
-	result, hs, token, _, err := h.command(ctx, c, id, p.Op, a, commandTimeout(p, a))
+	obj, hs, token, _, err := h.command(ctx, c, id, p.Op, a, commandTimeout(p, a))
 	if err != nil {
 		return nil, err
 	}
@@ -563,12 +563,11 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 		h.broadcastCatalog()
 		return map[string]any{}, nil
 	}
+	if obj == nil {
+		obj = map[string]any{}
+	}
 	if p.Op == "screenshot" {
-		var shot map[string]any
-		if err := json.Unmarshal(result, &shot); err != nil {
-			return nil, failed("截图结果无效：%v", err)
-		}
-		raw, _ := shot["png"].(string)
+		raw, _ := obj["png"].(string)
 		png, err := base64.StdEncoding.DecodeString(raw)
 		if err != nil || !IsPNG(png) {
 			return nil, failed("截图结果不是有效 PNG")
@@ -583,17 +582,11 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 			if err := h.opts.Copy(ctx, png); err != nil {
 				return nil, err
 			}
-			shot["copied"] = true
+			obj["copied"] = true
 		}
-		b, _ := json.Marshal(shot)
-		result = b
 	}
 	if p.Op == "pdf" {
-		var doc map[string]any
-		if err := json.Unmarshal(result, &doc); err != nil {
-			return nil, failed("PDF 结果无效：%v", err)
-		}
-		raw, _ := doc["pdf"].(string)
+		raw, _ := obj["pdf"].(string)
 		body, err := base64.StdEncoding.DecodeString(raw)
 		if err != nil || !IsPDF(body) {
 			return nil, failed("PDF 结果不是有效 PDF")
@@ -602,27 +595,19 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 			return nil, fault(400, "too_large", "PDF 超过 8 MiB")
 		}
 	}
-	var v any = map[string]any{}
-	if len(result) > 0 && string(result) != "null" {
-		if err := json.Unmarshal(result, &v); err != nil {
-			return nil, failed("客户端结果不是 JSON：%v", err)
-		}
-	}
 	// A write that made the page download names the files (v1.42).
-	if m, ok := v.(map[string]any); ok && !spec.readOnly {
+	if !spec.readOnly {
 		if started := h.downloadsAfter(c.WS, id, mark); len(started) > 0 {
-			m["downloads"] = started
+			obj["downloads"] = started
 		}
 	}
 	// A navigation says how it ended (loaded / timeout / failed, and why).
-	if m, ok := v.(map[string]any); ok {
-		requested, _ := a["url"].(string)
-		addNavigation(p.Op, requested, m)
-		if !spec.readOnly {
-			h.notePage(c, id, m)
-		}
+	requested, _ := a["url"].(string)
+	addNavigation(p.Op, requested, obj)
+	if !spec.readOnly {
+		h.notePage(c, id, obj)
 	}
-	return v, nil
+	return obj, nil
 }
 
 // commandTimeout covers the operation's own wait and the work before its reply.
@@ -772,7 +757,7 @@ func (h *Hub) open(ctx context.Context, c Caller, p Params, a map[string]any) (a
 	if timeout, ok := a["timeout"]; ok {
 		openArgs["timeout"] = timeout
 	}
-	result, commandID, err := h.callHost(ctx, c, hs, token, id, c.WS, "open", openArgs, commandTimeout(p, a), rev, &pending)
+	res, commandID, err := h.callHost(ctx, c, hs, token, id, c.WS, "open", openArgs, commandTimeout(p, a), rev, &pending)
 	if err != nil {
 		h.rollbackOpen(hs, commandID, id, "revoked")
 		return nil, err
@@ -788,7 +773,7 @@ func (h *Hub) open(ctx context.Context, c Caller, p Params, a map[string]any) (a
 			Seq          uint64 `json:"seq"`
 		} `json:"tabState"`
 	}
-	if err := json.Unmarshal(result, &opened); err != nil || opened.TabState == nil {
+	if err := json.Unmarshal(res.raw, &opened); err != nil || opened.TabState == nil {
 		h.rollbackOpen(hs, commandID, id, "failed")
 		return nil, faultFor("failed", "本地浏览器 open 没有返回初始 tabState")
 	}
@@ -874,7 +859,7 @@ func (h *Hub) activityClaim(c Caller, tab, op, claim string) {
 	h.publishEvent(c.WS, ev)
 }
 
-func (h *Hub) command(ctx context.Context, c Caller, tab, op string, args map[string]any, dur time.Duration) (json.RawMessage, *host, string, int64, error) {
+func (h *Hub) command(ctx context.Context, c Caller, tab, op string, args map[string]any, dur time.Duration) (map[string]any, *host, string, int64, error) {
 	h.mu.Lock()
 	hs, token, err := h.requireGrantLocked(c.WS)
 	if err != nil {
@@ -883,8 +868,8 @@ func (h *Hub) command(ctx context.Context, c Caller, tab, op string, args map[st
 	}
 	rev := h.state.Revision
 	h.mu.Unlock()
-	result, id, err := h.callHost(ctx, c, hs, token, tab, c.WS, op, args, dur, rev, nil)
-	return result, hs, token, id, err
+	res, id, err := h.callHost(ctx, c, hs, token, tab, c.WS, op, args, dur, rev, nil)
+	return res.obj, hs, token, id, err
 }
 
 func (h *Hub) requireGrantLocked(ws string) (*host, string, error) {

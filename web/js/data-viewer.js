@@ -283,10 +283,16 @@ export function textView(text, { firstLine = 1, partial = false, copy = clipboar
     (on ? tree : { focus: () => input.focus() }).focus();
   }
 
+  let lowerLines = null, hidden = new Uint8Array(0), anyHidden = false, marked = new Set(), lastQuery = '', hinted = true;
   function load(next) {
     text = next;
     lines = splitLines(text);
     levels = lines.map(logLevel);
+    lowerLines = null;
+    hidden = new Uint8Array(lines.length);
+    anyHidden = false;
+    marked = new Set();
+    lastQuery = '';
     const num = (i) => firstLine + i;
     const width = String(num(lines.length - 1)).length;
     hinted = lines.length <= TIME_HINT_LINES;
@@ -297,21 +303,51 @@ export function textView(text, { firstLine = 1, partial = false, copy = clipboar
       return row;
     });
     body.replaceChildren(...rows);
-    marked = new Set();
     // Shown when some line looks like JSON, or while the records view is on (it is 「看原文」 then).
     asRecords.hidden = asRecords.getAttribute('aria-pressed') !== 'true' && !lines.slice(0, 200).some((l) => /^\s*[{[]/.test(l));
   }
-  let marked = new Set(), hinted = true;
   const lineNodes = (line) => (hinted ? timeNodes(line) : [line]);
   function apply() {
     const f = filters();
-    show = filterLines(lines, levels, f);
-    const on = new Set(show);
-    for (let i = 0; i < rows.length; i++) rows[i].hidden = !on.has(i);
+    const lq = f.query ? f.query.toLowerCase() : '';
+    if (lq && !lowerLines) lowerLines = lines.map((l) => l.toLowerCase());
+    const unfiltered = !lq && !f.error && !f.warn;
+    if (unfiltered) {
+      show = new Array(lines.length);
+      for (let i = 0; i < lines.length; i++) show[i] = i;
+      if (anyHidden) {
+        for (let i = 0; i < rows.length; i++) if (hidden[i]) { hidden[i] = 0; rows[i].hidden = false; }
+        anyHidden = false;
+      }
+    } else {
+      show = filterLines(lines, levels, { ...f, lower: lowerLines });
+      let s = 0;
+      const sn = show.length;
+      for (let i = 0; i < rows.length; i++) {
+        const keep = s < sn && show[s] === i;
+        if (keep) s++;
+        const nextHidden = keep ? 0 : 1;
+        if (hidden[i] !== nextHidden) {
+          hidden[i] = nextHidden;
+          rows[i].hidden = !!nextHidden;
+        }
+      }
+      anyHidden = sn < rows.length;
+    }
     // Highlight the match in shown rows; restore rows marked last time.
-    for (const i of marked) if (!f.query || !on.has(i)) rows[i]._tx.replaceChildren(...lineNodes(lines[i]));
-    marked = new Set();
-    if (f.query) for (const i of show) { markText(rows[i]._tx, lines[i], f.query); marked.add(i); }
+    if (!lq) {
+      for (const i of marked) rows[i]._tx.replaceChildren(...lineNodes(lines[i]));
+      marked.clear();
+      lastQuery = '';
+    } else if (lq === lastQuery) {
+      for (const i of marked) if (hidden[i]) { rows[i]._tx.replaceChildren(...lineNodes(lines[i])); marked.delete(i); }
+      for (const i of show) if (!marked.has(i)) { markText(rows[i]._tx, lines[i], lq, lowerLines[i]); marked.add(i); }
+    } else {
+      for (const i of marked) if (hidden[i]) rows[i]._tx.replaceChildren(...lineNodes(lines[i]));
+      marked = new Set();
+      for (const i of show) { markText(rows[i]._tx, lines[i], lq, lowerLines[i]); marked.add(i); }
+      lastQuery = lq;
+    }
     count.textContent = show.length === lines.length ? `${lines.length} 行` : `${show.length} / ${lines.length} 行`;
     copyBtn.disabled = !show.length;
     if (sendBtn) sendBtn.disabled = !show.length;
@@ -332,14 +368,13 @@ export function textView(text, { firstLine = 1, partial = false, copy = clipboar
   };
 }
 
-function markText(el, line, query) {
-  const low = line.toLowerCase(), q = query.toLowerCase();
+function markText(el, line, lq, low = line.toLowerCase()) {
   const parts = [];
   let at = 0;
-  for (let i = low.indexOf(q); i >= 0; i = low.indexOf(q, i + q.length)) {
+  for (let i = low.indexOf(lq); i >= 0; i = low.indexOf(lq, i + lq.length)) {
     if (i > at) parts.push(line.slice(at, i));
-    parts.push(h('mark', line.slice(i, i + q.length)));
-    at = i + q.length;
+    parts.push(h('mark', line.slice(i, i + lq.length)));
+    at = i + lq.length;
   }
   parts.push(line.slice(at));
   el.replaceChildren(...parts);

@@ -414,6 +414,7 @@ function collect(kids, out) {
 }
 
 function holdTarget(parent, hold) {
+  if (hold === 'none') return null;
   if (press && parent.contains(press.target)) return press.target;
   if (hold === 'hover' && hoverTarget) {
     const elapsed = Date.now() - hoverAt;

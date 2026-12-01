@@ -46,7 +46,7 @@ async function checkUsageHidden() {
       return new vm.SourceTextModule(await fs.readFile(pollingFile, 'utf8'), { context, identifier: pollingFile });
     }
     switch (specifier) {
-      case './util.js': return stub(specifier, { h: noop, put: noop, icon: noop, bus, store: { get: (_key, fallback) => fallback, set: noop } });
+      case './util.js': return stub(specifier, { h: noop, put: noop, morph: noop, icon: noop, bus, store: { get: (_key, fallback) => fallback, set: noop } });
       case './state.js': return stub(specifier, { app: { settings: {} }, hostFocused: () => true });
       case './api.js': return stub(specifier, {
         apiFor: () => ({
@@ -77,6 +77,7 @@ async function checkUsageHidden() {
   document.hidden = false; document.emit();
   await flush();
   assert.equal(requests.length, 1, 'becoming visible reads immediately');
+  assert.equal(requests[0].days, 1, 'closed-panel background polling requests 1-day summary');
   module.namespace.load(true);
   module.namespace.load(true);
   await flush();
@@ -85,6 +86,7 @@ async function checkUsageHidden() {
   requests[0].resolve({ days: 7, scanning: true });
   await flush();
   assert.equal(requests.length, 2, 'the queued refresh follows without another 1.2 s wait');
+  assert.equal(requests[1].days, 1, 'closed-panel queued refresh still requests 1-day summary');
   assert.equal(requests[1].force, true);
 
   document.hidden = true; document.emit();

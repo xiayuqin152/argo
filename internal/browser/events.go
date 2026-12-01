@@ -127,15 +127,15 @@ type agentTab struct {
 // caller's pages is reported as no selection, so a following command fails the
 // ownership check instead of driving that page.
 func (h *Hub) callerTabsStateLocked(c Caller) map[string]any {
-	v := h.tabsStateLocked(c.WS)
 	cur := h.state.Current[c.key()]
 	if cur != "" {
 		if t := h.findLocked(cur); t == nil || !h.canOperateLocked(c, t) {
 			cur = ""
 		}
 	}
-	v["current"] = nullable(cur)
 	if c.User {
+		v := h.tabsStateLocked(c.WS)
+		v["current"] = nullable(cur)
 		return v
 	}
 	g := h.callerGroupLocked(c)
@@ -154,17 +154,21 @@ func (h *Hub) callerTabsStateLocked(c Caller) map[string]any {
 			tabs = append(tabs, agentTab{Tab: t, Granted: granted})
 		}
 	}
-	v["tabs"] = tabs
-	v["groups"] = groups
-	v["active"] = nil
-	return v
+	return map[string]any{
+		"revision": h.state.Revision,
+		"tabs":     tabs,
+		"groups":   groups,
+		"active":   nil,
+		"current":  nullable(cur),
+		"host":     h.hostStateLocked(c.WS),
+		"warning":  h.warning,
+	}
 }
 
 func (h *Hub) tabsEventLocked(ws string) []byte {
-	v := map[string]any{"type": "tabs", "ws": ws}
-	for k, val := range h.tabsStateLocked(ws) {
-		v[k] = val
-	}
+	v := h.tabsStateLocked(ws)
+	v["type"] = "tabs"
+	v["ws"] = ws
 	b, _ := json.Marshal(v)
 	return b
 }
@@ -174,10 +178,10 @@ func (h *Hub) tabsEventLocked(ws string) []byte {
 // outlived a restart before the next download arrives. Live tab frames do not
 // carry it.
 func (h *Hub) tabsSnapshotEventLocked(ws string) []byte {
-	v := map[string]any{"type": "tabs", "ws": ws, "downloads": h.downloadPageRowsLocked(ws)}
-	for k, val := range h.tabsStateLocked(ws) {
-		v[k] = val
-	}
+	v := h.tabsStateLocked(ws)
+	v["type"] = "tabs"
+	v["ws"] = ws
+	v["downloads"] = h.downloadPageRowsLocked(ws)
 	b, _ := json.Marshal(v)
 	return b
 }
@@ -187,8 +191,21 @@ func (h *Hub) hostEventLocked(ws string) []byte {
 	return b
 }
 
+func (h *Hub) hasSubsLocked(ws string) bool {
+	for s := range h.subs {
+		if s.ws == ws {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Hub) publishTabs(ws string) {
 	h.mu.Lock()
+	if !h.hasSubsLocked(ws) {
+		h.mu.Unlock()
+		return
+	}
 	b := h.tabsEventLocked(ws)
 	h.sendWSLocked(ws, b)
 	h.mu.Unlock()

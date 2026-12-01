@@ -6,7 +6,7 @@
 // browser, or a browser without Web Locks, seeds every iframe afresh as
 // before. Hidden tabs keep their native buffers.
 import { keyHeaders, keyPath, ensureEditorKey, EDITOR_KEY_MISSING } from './page-key.js';
-import { h, bus, icon, basename, asset, store } from './util.js';
+import { h, morph, bus, icon, basename, asset, store } from './util.js';
 import { apiFor, SLOW_READ_TIMEOUT_MS } from './api.js';
 import { app, ensureEditorTabs, newEditorTabID, saveUi, refreshProjectViews, focusRef, stillFocused } from './state.js';
 import { navigationIntent } from './navigation.js';
@@ -28,7 +28,8 @@ import { editorBootGate } from './editor-boot-gate.js';
 import { effectiveAppearance } from './appearance.js';
 
 if (!document.querySelector('link[data-loom="editor-tabs"]')) document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/editor-tabs.css'), dataset: { loom: 'editor-tabs' } }));
-let el, dirSlot, bodyEl, offEl, titleEl, focusBtn, tabsObserver;
+let el, dirSlot, tabsEl, bodyEl, offEl, titleEl, focusBtn, tabsObserver;
+let lastFocusState = null, lastActiveTabId = null, lastTabsKey = null, lastTabsWidth = 0, revealRaf = 0;
 let editorHealth = typeof boot?.vscode === 'boolean' ? boot : null;
 let editorHealthHost = editorHealth ? pageHostID() : null;
 // Boot and URL readiness supply editor availability without another health read (N13).
@@ -263,12 +264,17 @@ function markHidden(f) { if (f.hiddenAt == null) f.hiddenAt = Date.now(); }
 // edits (and when that is over); only the frame owning that connection keeps it.
 onBridge('conflict', (m) => {
   if (typeof m.path !== 'string' || typeof m.window !== 'string') return;
+  let updated = false;
   for (const f of frames.values()) {
     if (f.window !== m.window || f.ctx !== m.context) continue;
     f.conflicts ||= new Set();
-    if (m.on) f.conflicts.add(m.path); else f.conflicts.delete(m.path);
+    if (m.on) {
+      if (!f.conflicts.has(m.path)) { f.conflicts.add(m.path); updated = true; }
+    } else if (f.conflicts.delete(m.path)) {
+      updated = true;
+    }
   }
-  renderBar();
+  if (updated) renderBar();
 });
 
 // ---------- E-07: the editor server restarted ----------
@@ -292,7 +298,18 @@ async function forgetSeed(key) {
 }
 const state = () => ensureEditorTabs(app.ws);
 const activeTab = () => state()?.tabs.find(t => t.id === state().active) || null;
-const sameFolders = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && [...a].sort().every((p, i) => p === [...b].sort()[i]);
+function sameFolders(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  let sameOrder = true;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) { sameOrder = false; break; }
+  }
+  if (sameOrder) return true;
+  if (a.length <= 1) return false;
+  const sa = [...a].sort(), sb = [...b].sort();
+  for (let i = 0; i < sa.length; i++) if (sa[i] !== sb[i]) return false;
+  return true;
+}
 const allowed = (ws, roots) => roots.length && roots.every(p => ws?.roots?.some(r => r.path === p));
 
 // E_host sessions and refresh timers per host. Local workspaces keep the
@@ -441,10 +458,43 @@ function hostStateChanged() {
 }
 bus.on('hosts', hostStateChanged);
 
+function revealActive() {
+  if (!tabsEl || app.ui.codeHidden || (app.settings.rightPanel || 'files') !== 'editor') return;
+  tabsEl.querySelector('[aria-selected="true"]')?.parentElement?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+function scheduleRevealActive() {
+  if (typeof requestAnimationFrame !== 'function') { revealActive(); return; }
+  if (revealRaf) return;
+  revealRaf = requestAnimationFrame(() => {
+    revealRaf = 0;
+    revealActive();
+  });
+}
+
 export function initCode(node) {
   el = node;
+  lastFocusState = false;
+  lastActiveTabId = null;
+  lastTabsKey = null;
+  lastTabsWidth = 0;
+  if (revealRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(revealRaf);
+  revealRaf = 0;
+  tabsObserver?.disconnect();
+  tabsObserver = null;
   titleEl = h('span.code-title', '代码');
   dirSlot = h('div.code-dir');
+  tabsEl = h('div.code-tabs', { role: 'tablist', 'aria-label': '编辑器标签' });
+  dirSlot.append(tabsEl);
+  if (typeof ResizeObserver === 'function') {
+    tabsObserver = new ResizeObserver((entries) => {
+      const width = Math.round(entries[entries.length - 1]?.contentRect?.width ?? 0);
+      if (width <= 0) { lastTabsWidth = 0; return; }
+      if (width === lastTabsWidth) return;
+      lastTabsWidth = width;
+      scheduleRevealActive();
+    });
+    tabsObserver.observe(tabsEl);
+  }
   focusBtn = h('button.icon-btn.code-focus-toggle', { type: 'button', title: '编辑器专注模式', 'aria-label': '编辑器专注模式', 'aria-pressed': 'false',
     onclick: () => bus.emit('toggle-code-focus') }, icon('maximize'));
   el.append(h('div.code-bar', { role: 'toolbar', 'aria-label': '编辑器' }, titleEl, dirSlot,
@@ -477,7 +527,9 @@ function barMenu(btn) {
 // Editor focus mode is a main.js layout decision; this bar only exposes the
 // explicit enter/restore affordance and its state.
 function updateFocusButton(on) {
-  if (!focusBtn) return;
+  on = !!on;
+  if (!focusBtn || lastFocusState === on) return;
+  lastFocusState = on;
   focusBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
   focusBtn.title = on ? '还原分栏' : '编辑器专注模式';
   focusBtn.setAttribute('aria-label', on ? '还原分栏' : '编辑器专注模式');
@@ -533,48 +585,70 @@ function renameTab(tab, button) {
   button.replaceWith(input); input.focus(); input.select();
 }
 function renderBar() {
-  if (!dirSlot) return;
+  if (!dirSlot || app.ui.codeHidden || (app.settings.rightPanel || 'files') !== 'editor') return;
   if (deferRender(renderBar)) return;
   updateFocusButton(!!app.ui.codeFocused);
   const s = state(), tab = activeTab(), f = tab && frames.get(frameKey(activeHostID(), app.wsId, tab));
   const review = f && reviews.get(frameKey(activeHostID(), app.wsId, tab));
-  titleEl.textContent = review ? '审阅' : '代码';
-  dirSlot.textContent = '';
-  const tabs = h('div.code-tabs', { role: 'tablist', 'aria-label': '编辑器标签' });
-  for (const t of s?.tabs || []) {
-    const button = h('button.code-tab', { type: 'button', role: 'tab', 'aria-selected': t.id === s.active ? 'true' : 'false',
+  const nextTitle = review ? '审阅' : '代码';
+  if (titleEl.textContent !== nextTitle) titleEl.textContent = nextTitle;
+  const tabNodes = (s?.tabs || []).map((t) => {
+    const button = h('button.code-tab', {
+      key: 'tab', type: 'button', role: 'tab', 'aria-selected': t.id === s.active ? 'true' : 'false',
       tabIndex: t.id === s.active ? 0 : -1, title: t.roots.join('\n'), dataset: { editorTab: t.id },
-      onclick: () => activateTab(t.id), ondblclick: () => renameTab(t, button),
-      oncontextmenu: e => { e.preventDefault(); contextMenu(e.clientX, e.clientY, [{ label: '重命名', onClick: () => renameTab(t, button) }, { label: '关闭标签', onClick: () => closeTab(t.id) }]); },
-      onkeydown: e => {
-        if (e.key === 'F2') { e.preventDefault(); renameTab(t, button); }
+      onclick: () => activateTab(t.id),
+      ondblclick: (e) => renameTab(t, e.currentTarget),
+      oncontextmenu: (e) => {
+        e.preventDefault();
+        const btn = e.currentTarget;
+        contextMenu(e.clientX, e.clientY, [{ label: '重命名', onClick: () => renameTab(t, btn) }, { label: '关闭标签', onClick: () => closeTab(t.id) }]);
+      },
+      onkeydown: (e) => {
+        if (e.key === 'F2') { e.preventDefault(); renameTab(t, e.currentTarget); }
         if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
-          e.preventDefault(); const i = s.tabs.indexOf(t), n = s.tabs.length;
+          e.preventDefault();
+          const cur = state();
+          const i = cur?.tabs.findIndex(x => x.id === t.id) ?? -1, n = cur?.tabs.length || 0;
+          if (i < 0 || !n) return;
           const next = e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 : (i + (e.key === 'ArrowRight' ? 1 : n - 1)) % n;
-          activateTab(s.tabs[next].id); dirSlot.querySelector(`[data-editor-tab="${s.tabs[next].id}"]`)?.focus();
+          activateTab(cur.tabs[next].id);
+          dirSlot.querySelector(`[data-editor-tab="${cur.tabs[next].id}"]`)?.focus();
         }
-      } }, t.title);
-    tabs.append(h('div.code-tab-wrap', { role: 'presentation' }, button,
-      h('button.icon-btn.code-tab-close', { type: 'button', title: `关闭 ${t.title}`, 'aria-label': `关闭编辑器标签 ${t.title}`, disabled: closing.has(frameKey(activeHostID(), app.wsId, t)), onclick: () => closeTab(t.id) }, icon('x'))));
-  }
+      },
+    }, t.title);
+    return h('div.code-tab-wrap', { key: t.id, role: 'presentation' }, button,
+      h('button.icon-btn.code-tab-close', {
+        key: 'close', type: 'button', title: `关闭 ${t.title}`, 'aria-label': `关闭编辑器标签 ${t.title}`,
+        disabled: closing.has(frameKey(activeHostID(), app.wsId, t)), onclick: () => closeTab(t.id),
+      }, icon('x')));
+  });
+  morph(tabsEl, tabNodes);
   dirSlot.classList.toggle('review-active', !!review);
-  dirSlot.append(tabs);
+  const barNodes = [tabsEl];
   // E-04: the editor keeps its own directory when the terminal context
   // changes (the user chose that), but offers the way over.
   // E-09: a file changed on disk under this window's unsaved edits.
   const conflict = f?.conflicts?.size ? [...f.conflicts] : null;
-  if (conflict) dirSlot.append(h('button.btn.sm.code-conflict', { type: 'button', title: conflict.join('\n') + '\n磁盘上的版本被 Agent 或其它程序改过；保存时选「覆盖」会丢掉它。点击对比你的版本和磁盘版本。',
-    onclick: () => sendToCode({ type: 'compareSaved', context: f.ctx, path: conflict[0] }) },
-    `${basename(conflict[0])}${conflict.length > 1 ? ` 等 ${conflict.length} 个` : ''} 你和 Agent 都改了 · 对比`));
+  if (conflict) barNodes.push(h('button.btn.sm.code-conflict', {
+    key: 'conflict', type: 'button', title: conflict.join('\n') + '\n磁盘上的版本被 Agent 或其它程序改过；保存时选「覆盖」会丢掉它。点击对比你的版本和磁盘版本。',
+    onclick: () => sendToCode({ type: 'compareSaved', context: f.ctx, path: conflict[0] }),
+  }, `${basename(conflict[0])}${conflict.length > 1 ? ` 等 ${conflict.length} 个` : ''} 你和 Agent 都改了 · 对比`));
   const follow = !review && followTarget(tab);
-  if (follow) dirSlot.append(h('button.btn.sm.code-follow', { type: 'button', title: `编辑器显示的是 ${tab.title}；终端在 ${follow.name}`, onclick: () => follow.go() }, `切到 ${follow.name}`));
-  if (review) dirSlot.append(h('span.code-review-scope', { title: review.tooltip || review.label }, review.label),
-    h('button.btn.sm.code-back', { type: 'button', disabled: reviewPending.has(f.token), onclick: () => exitReview(f) }, '代码'));
-  const revealActive = () => tabs.querySelector('[aria-selected="true"]')?.parentElement?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  tabsObserver?.disconnect();
-  tabsObserver = new ResizeObserver(revealActive);
-  tabsObserver.observe(tabs);
-  revealActive();
+  if (follow) barNodes.push(h('button.btn.sm.code-follow', {
+    key: 'follow', type: 'button', title: `编辑器显示的是 ${tab.title}；终端在 ${follow.name}`, onclick: () => follow.go(),
+  }, `切到 ${follow.name}`));
+  if (review) barNodes.push(
+    h('span.code-review-scope', { key: 'review-scope', title: review.tooltip || review.label }, review.label),
+    h('button.btn.sm.code-back', { key: 'review-back', type: 'button', disabled: reviewPending.has(f.token), onclick: () => exitReview(f) }, '代码'),
+  );
+  morph(dirSlot, barNodes);
+  const activeId = s?.active || null;
+  const tabsKey = (s?.tabs || []).map(t => `${t.id}\0${t.title}`).join('\n');
+  if (activeId !== lastActiveTabId || tabsKey !== lastTabsKey) {
+    lastActiveTabId = activeId;
+    lastTabsKey = tabsKey;
+    scheduleRevealActive();
+  }
 }
 
 // The terminal's context when the shown tab does not cover it: an existing
@@ -877,13 +951,16 @@ function hideFrames() {
   scheduleUnload();
 }
 export async function show() {
-  if (!hasEditor()) { hideFrames(); offEl.hidden = true; return null; }
-  if ((app.settings.rightPanel || 'files') !== 'editor') { hideFrames(); offEl.hidden = true; return null; }
+  if (!hasEditor() || (app.settings.rightPanel || 'files') !== 'editor' || app.ui.codeHidden) {
+    hideFrames();
+    offEl.hidden = true;
+    return null;
+  }
   renderBar();
   const tab = activeTab();
-  if (!app.ws || app.ui.codeHidden || !tab) {
+  if (!app.ws || !tab) {
     hideFrames();
-    offEl.hidden = app.ui.codeHidden;
+    offEl.hidden = false;
     // Zero Project: the center owns the only 「新建项目」 state and the whole
     // right column is not rendered (main.js applyLayout), so this panel must
     // not render a second copy.

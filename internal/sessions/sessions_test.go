@@ -488,3 +488,139 @@ func TestFailedConsumeKeepsTheLastGoodState(t *testing.T) {
 		})
 	}
 }
+
+func TestLookupDirectFilterAndDeduplication(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	ctx := context.Background()
+	sharedID := "5f0c6a7e-0000-4000-8000-000000000040"
+	claudeHome1 := filepath.Join(home, ".claude")
+	claudeHome2 := filepath.Join(home, "claude-alt")
+	ix.AddHome("claude", claudeHome2)
+
+	writeFile(t, filepath.Join(claudeHome1, "projects", "-p", sharedID+".jsonl"),
+		`{"type":"user","sessionId":"`+sharedID+`","cwd":"/p1","timestamp":"2026-11-01T10:00:00Z","message":{"role":"user","content":"from claude 1"}}`+"\n")
+	writeFile(t, filepath.Join(claudeHome2, "projects", "-p", sharedID+".jsonl"),
+		`{"type":"user","sessionId":"`+sharedID+`","cwd":"/p2","timestamp":"2026-11-01T11:00:00Z","message":{"role":"user","content":"from claude 2"}}`+"\n")
+	writeFile(t, filepath.Join(home, ".codex", "sessions", "2026", "11", "01", "rollout-"+sharedID+".jsonl"),
+		`{"type":"session_meta","timestamp":"2026-11-01T12:00:00Z","payload":{"id":"`+sharedID+`","cwd":"/p3"}}`+"\n"+
+			`{"type":"response_item","timestamp":"2026-11-01T12:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"from codex"}]}}`+"\n")
+	// Empty untitled session must not be returned by Lookup.
+	writeFile(t, filepath.Join(claudeHome1, "projects", "-p", "empty-only.jsonl"),
+		`{"type":"system","sessionId":"empty-only","cwd":"/p1"}`+"\n")
+
+	if _, ok, err := ix.Lookup(ctx, "", "missing-id"); err != nil || ok {
+		t.Fatalf("missing lookup: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := ix.Lookup(ctx, "claude", "empty-only"); err != nil || ok {
+		t.Fatalf("empty session lookup: ok=%v err=%v", ok, err)
+	}
+	var amb *AmbiguousError
+	if _, ok, err := ix.Lookup(ctx, "", sharedID); ok || !errors.As(err, &amb) || len(amb.Choices) != 3 {
+		t.Fatalf("ambiguous cross-engine lookup: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := ix.Lookup(ctx, "claude", sharedID); ok || !errors.As(err, &amb) || len(amb.Choices) != 2 {
+		t.Fatalf("ambiguous multi-home claude lookup: ok=%v err=%v", ok, err)
+	}
+	s, ok, err := ix.Lookup(ctx, "codex", sharedID)
+	if err != nil || !ok || s.Engine != "codex" || s.FirstPrompt != "from codex" {
+		t.Fatalf("codex lookup: %+v ok=%v err=%v", s, ok, err)
+	}
+	s, ok, err = ix.Lookup(ctx, "claude", sharedID, Selection{Engine: "claude", Home: claudeHome2})
+	if err != nil || !ok || s.FirstPrompt != "from claude 2" {
+		t.Fatalf("home-disambiguated lookup: %+v ok=%v err=%v", s, ok, err)
+	}
+	s2, ok, err := ix.Lookup(ctx, "", sharedID, Selection{Source: SessionSource(s)})
+	if err != nil || !ok || s2.Transcript != s.Transcript {
+		t.Fatalf("source-disambiguated lookup: %+v ok=%v err=%v", s2, ok, err)
+	}
+}
+
+func TestListWithStatusFilteringAndSnapshotImmutability(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	ctx := context.Background()
+	dir := filepath.Join(home, ".claude", "projects", "-w")
+	writeFile(t, filepath.Join(dir, "older.jsonl"),
+		`{"type":"user","sessionId":"older","cwd":"/w","timestamp":"2026-11-01T10:00:00Z","message":{"role":"user","content":"alpha prompt"}}`+"\n")
+	writeFile(t, filepath.Join(dir, "newer.jsonl"),
+		`{"type":"user","sessionId":"newer","cwd":"/w","timestamp":"2026-11-02T10:00:00Z","message":{"role":"user","content":"beta prompt"}}`+"\n")
+	writeFile(t, filepath.Join(dir, "empty-untitled.jsonl"),
+		`{"type":"system","sessionId":"empty-untitled","cwd":"/w","timestamp":"2026-11-03T10:00:00Z"}`+"\n")
+	writeFile(t, filepath.Join(dir, "empty-zero.jsonl"), "")
+	writeFile(t, filepath.Join(dir, "titled-empty.jsonl"),
+		`{"type":"custom-title","sessionId":"titled-empty","cwd":"/w","timestamp":"2026-11-04T10:00:00Z","customTitle":"仅标题会话"}`+"\n")
+
+	list, status, err := ix.ListWithStatus(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Total != 5 || status.Scanned != 5 {
+		t.Fatalf("status: %+v", status)
+	}
+	if len(list) != 3 {
+		t.Fatalf("want 3 non-empty-or-titled sessions, got %d: %+v", len(list), list)
+	}
+	seen := map[string]bool{}
+	for _, s := range list {
+		seen[s.ID] = true
+	}
+	if !seen["older"] || !seen["newer"] || !seen["titled-empty"] {
+		t.Fatalf("unexpected listed ids: %+v", list)
+	}
+	// Mutating returned slice must not affect the shared vault snapshot.
+	origTitle := list[0].Title
+	list[0].Title = "mutated-by-caller"
+	snap, _ := ix.Snapshot()
+	if len(snap) != 5 {
+		t.Fatalf("vault snapshot should retain empty root sessions: %d", len(snap))
+	}
+	for _, s := range snap {
+		if s.ID == list[0].ID && s.Title != origTitle {
+			t.Fatalf("vault snapshot mutated: got %q, want %q", s.Title, origTitle)
+		}
+	}
+	// Query miss must return a non-nil empty slice for JSON [] parity.
+	miss, _, err := ix.ListWithStatus(ctx, "no-such-match")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if miss == nil || len(miss) != 0 {
+		t.Fatalf("expected non-nil empty slice, got %#v", miss)
+	}
+}
+
+func TestSessionsSinceNonZeroAndZero(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	ctx := context.Background()
+	dir := filepath.Join(home, ".claude", "projects", "-w")
+	oldPath := filepath.Join(dir, "s-old.jsonl")
+	newPath := filepath.Join(dir, "s-new.jsonl")
+	writeFile(t, oldPath, `{"type":"user","sessionId":"s-old","cwd":"/w","timestamp":"2026-10-01T10:00:00Z","message":{"role":"user","content":"old"}}`+"\n")
+	writeFile(t, newPath, `{"type":"user","sessionId":"s-new","cwd":"/w","timestamp":"2026-11-15T10:00:00Z","message":{"role":"user","content":"new"}}`+"\n")
+	tOld := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
+	tNew := time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(oldPath, tOld, tOld); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(newPath, tNew, tNew); err != nil {
+		t.Fatal(err)
+	}
+	if err := ix.Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	ix.mu.Lock()
+	all := ix.sessionsSince(time.Time{})
+	recent := ix.sessionsSince(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC))
+	none := ix.sessionsSince(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+	ix.mu.Unlock()
+
+	if len(all) != 2 {
+		t.Fatalf("sessionsSince(zero): %+v", all)
+	}
+	if len(recent) != 1 || recent[0].ID != "s-new" {
+		t.Fatalf("sessionsSince(cutoff): %+v", recent)
+	}
+	if none == nil || len(none) != 0 {
+		t.Fatalf("sessionsSince(future) must be non-nil empty: %#v", none)
+	}
+}

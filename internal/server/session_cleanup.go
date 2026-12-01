@@ -43,16 +43,17 @@ type sessionCleanupPlan struct {
 }
 
 func (s *Server) createSessionCleanupPlan(w http.ResponseWriter, r *http.Request) {
-	if err := validateVaultQuery(r); err != nil {
+	q := r.URL.Query()
+	if err := validateVaultQuery(q); err != nil {
 		fail(w, err)
 		return
 	}
-	cutoff, err := vaultCutoff(r, time.Now())
+	cutoff, err := vaultCutoff(q, time.Now())
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	taskScope, err := s.vaultTaskScope(r)
+	taskScope, err := s.vaultTaskScope(q)
 	if err != nil {
 		fail(w, err)
 		return
@@ -81,16 +82,31 @@ func (s *Server) createSessionCleanupPlan(w http.ResponseWriter, r *http.Request
 		fail(w, err)
 		return
 	}
-	decorateVaultFavorites(rows, favorites)
-	body := r.URL.Query().Get("body") == "1" && r.URL.Query().Get("q") != ""
-	filtered := make([]vaultRow, 0, len(rows))
+	body := q.Get("body") == "1" && q.Get("q") != ""
+	filter := newVaultFilter(q, !body, cutoff)
+	capHint := len(rows)
+	if filter.selective() || taskScope != nil {
+		capHint = min(len(rows), 64)
+	}
+	filtered := make([]vaultRow, 0, capHint)
 	for _, row := range rows {
-		if vaultMatches(row, r, !body, cutoff) && (taskScope == nil || taskScope.context(row.CWD) != "") {
-			filtered = append(filtered, row)
+		if !vaultMatches(row, filter) || (taskScope != nil && taskScope.context(row.CWD) == "") {
+			continue
 		}
+		if filter.favorites {
+			row.Source = sessions.SessionSource(row.Session)
+			row.Favorite = favorites.ContainsSource(row.Source)
+			if !row.Favorite {
+				continue
+			}
+		}
+		filtered = append(filtered, row)
 	}
 	if body {
-		filtered, err = s.cleanupBodyMatches(r, filtered)
+		if !filter.favorites {
+			decorateVaultFavorites(filtered, favorites)
+		}
+		filtered, err = s.cleanupBodyMatches(r.Context(), q.Get("q"), filtered)
 		if err != nil {
 			fail(w, err)
 			return
@@ -135,7 +151,7 @@ func (s *Server) createSessionCleanupPlan(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"plan": plan.ID, "generation": plan.Generation, "created": plan.Created, "total": len(plan.Entries), "totalBytes": plan.TotalBytes, "entries": plan.Entries})
 }
 
-func (s *Server) cleanupBodyMatches(r *http.Request, rows []vaultRow) ([]vaultRow, error) {
+func (s *Server) cleanupBodyMatches(ctx context.Context, query string, rows []vaultRow) ([]vaultRow, error) {
 	if s.RG == nil || s.RG() == "" {
 		return nil, errors.New("正文清理计划需要 ripgrep（rg）")
 	}
@@ -145,16 +161,13 @@ func (s *Server) cleanupBodyMatches(r *http.Request, rows []vaultRow) ([]vaultRo
 	default:
 		return nil, invalid("正在进行的会话搜索过多，请稍后重试")
 	}
-	allowed := map[string]bool{}
-	byID := map[string]vaultRow{}
-	for _, row := range rows {
-		key := row.Source
-		allowed[row.Source] = true
-		byID[key] = row
+	byID := make(map[string]int, len(rows))
+	for i := range rows {
+		byID[rows[i].Source] = i
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	searchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	result, err := s.sessions.Search(ctx, sessions.SearchOptions{Query: r.URL.Query().Get("q"), Cached: true, RG: s.RG(), IdentitiesOnly: true, Include: func(sess sessions.Session) bool { return allowed[sessions.SessionSource(sess)] }})
+	result, err := s.sessions.Search(searchCtx, sessions.SearchOptions{Query: query, Cached: true, RG: s.RG(), IdentitiesOnly: true, Include: func(sess sessions.Session) bool { _, ok := byID[sessions.SessionSource(sess)]; return ok }})
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +176,9 @@ func (s *Server) cleanupBodyMatches(r *http.Request, rows []vaultRow) ([]vaultRo
 	}
 	out := make([]vaultRow, 0, len(result.Sessions))
 	for _, hit := range result.Sessions {
-		out = append(out, byID[hit.Source])
+		if idx, ok := byID[hit.Source]; ok {
+			out = append(out, rows[idx])
+		}
 	}
 	return out, nil
 }

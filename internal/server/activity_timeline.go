@@ -538,7 +538,7 @@ func (s *Server) activityTimeline(w http.ResponseWriter, r *http.Request) {
 		if filter.Run != "" && run != filter.Run {
 			continue
 		}
-		v, err := s.agents.team(run, info.ID)
+		v, err := s.agents.teamWithProcess(run, info.ID)
 		if err != nil {
 			if errors.Is(err, errNoAgent) {
 				continue

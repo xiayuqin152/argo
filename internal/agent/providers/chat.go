@@ -32,11 +32,32 @@ type ChatItem struct {
 func ChatRecordWanted(engine string, prefix []byte) bool {
 	// The ordinary history reader deliberately omits tool output. Chat needs
 	// results, but retains its size and scan budgets before JSON decoding.
-	if engine == "codex" {
+	switch engine {
+	case "claude":
+		return claudeRecordPrefix(prefix, false)
+	case "codex":
 		t := append(leadingTypes(prefix, codexDescend), "", "")
-		return codexRecord(prefix) || t[0] == "response_item" && (t[1] == "reasoning" || t[1] == "custom_tool_call_output")
+		switch t[0] {
+		case "":
+			return true
+		case "response_item":
+			switch t[1] {
+			case "", "message", "reasoning", "function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output":
+				return true
+			}
+		case "event_msg":
+			switch t[1] {
+			case "":
+				return true
+			case "item_completed":
+				switch t[2] {
+				case "", "CommandExecution", "FileChange":
+					return true
+				}
+			}
+		}
 	}
-	return engine == "claude" && claudeRecord(prefix)
+	return false
 }
 
 // ChatRecord keeps the full Markdown up to the explicit display limit. It

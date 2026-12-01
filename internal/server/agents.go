@@ -42,9 +42,10 @@ type agentRun struct {
 	snap          model.Snapshot
 	metadata      map[string]providers.TaskMeta // paired with snap, including during a rebuild
 	loadedAt      time.Time
-	view          teamView
-	viewRev       string
-	viewAt        time.Time
+	view                teamView
+	viewRev             string
+	viewAt              time.Time
+	viewProcessDeferred bool
 	// A run's first snapshot read parses its whole native transcript from
 	// offset 0; a long-lived Codex rollout can be gigabytes and take seconds.
 	// So can a later one, when the transcript was replaced or truncated or the
@@ -462,16 +463,23 @@ func (s *Server) RunUsage(run string, by time.Time) (model.Usage, bool) {
 }
 
 // team is the run's team view (summary / event / attention path without
-// detail-only disk reads).
+// detail-only disk reads or lead Process building).
 func (h *agentHub) team(run, terminal string) (teamView, error) {
-	v, _, err := h.teamWithManifest(run, terminal)
+	v, _, err := h.teamWithManifest(run, terminal, false)
+	return v, err
+}
+
+// teamWithProcess is the run's team view with lead Process populated, without
+// detail-only disk reads.
+func (h *agentHub) teamWithProcess(run, terminal string) (teamView, error) {
+	v, _, err := h.teamWithManifest(run, terminal, true)
 	return v, err
 }
 
 // teamDetail is the full detail view for HTTP responses, populating detail-only
 // disk reads outside e.mu.
 func (h *agentHub) teamDetail(run, terminal string) (teamView, error) {
-	v, m, err := h.teamWithManifest(run, terminal)
+	v, m, err := h.teamWithManifest(run, terminal, true)
 	if err != nil {
 		return teamView{}, err
 	}
@@ -502,7 +510,7 @@ func (h *agentHub) teamDetail(run, terminal string) (teamView, error) {
 	return v, nil
 }
 
-func (h *agentHub) teamWithManifest(run, terminal string) (teamView, model.Manifest, error) {
+func (h *agentHub) teamWithManifest(run, terminal string, includeProcess bool) (teamView, model.Manifest, error) {
 	e, err := h.load(run)
 	if err != nil {
 		return teamView{}, model.Manifest{}, err
@@ -511,13 +519,19 @@ func (h *agentHub) teamWithManifest(run, terminal string) (teamView, model.Manif
 	if e.viewRev != e.snap.Revision || time.Since(e.viewAt) >= viewMaxAge || e.viewAt.IsZero() {
 		// A failed incremental refresh keeps both the prior snapshot and its
 		// metadata until the replacement whole-transcript read is installed.
-		e.view = buildTeamWithMetadata(e.manifest, terminal, e.snap, time.Now(), h.s.projectName(e.manifest.WorkspaceID), e.metadata)
+		e.view = buildTeamView(e.manifest, terminal, e.snap, time.Now(), h.s.projectName(e.manifest.WorkspaceID), e.metadata, includeProcess)
 		e.view.EnvNote = envNote(e.manifest)
 		e.view.Revision = shortRevision(e.snap.Revision)
 		h.searches.observe(e.manifest.Profile.Name, e.snap)
 		h.forkTitle(e.view.Fork)
 		e.viewRev, e.viewAt = e.snap.Revision, time.Now()
+		e.viewProcessDeferred = !includeProcess
 		e.files.Store(newRunFiles(e.manifest, e.view.Title, e.snap, h.s.runStart(e.manifest)))
+	} else if includeProcess && e.viewProcessDeferred {
+		if len(e.snap.Agents) > 0 {
+			e.view.Process = process(e.snap.Agents[0], "")
+		}
+		e.viewProcessDeferred = false
 	}
 	v := e.view
 	// Another run's edits change this run's overlaps without changing its

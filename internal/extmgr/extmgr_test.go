@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -395,5 +396,192 @@ func TestDiscoverPrefersArgoDirOverLoomDir(t *testing.T) {
 	}
 	if got[1].Manifest.ID != "beta" || got[1].Dir != loomBeta {
 		t.Fatalf("beta = %+v, want loom/extensions v1.0.0", got[1])
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func newMockMRBackend(t *testing.T, handler func(reqBody []byte) (int, string)) *extMRBackend {
+	t.Helper()
+	ext := &Extension{
+		Installed: Installed{
+			Manifest: Manifest{
+				ID:          "mock-mr",
+				Contributes: Contributes{MRBackend: true},
+			},
+		},
+		client: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				b, _ := io.ReadAll(r.Body)
+				status, body := handler(b)
+				return &http.Response{
+					StatusCode: status,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			}),
+		},
+		done: make(chan struct{}),
+	}
+	mgr := &Manager{exts: []*Extension{ext}}
+	return &extMRBackend{m: mgr}
+}
+
+func TestExtMRBackendRPCSinglePass(t *testing.T) {
+	ctx := context.Background()
+	ref := review.MRRef{Host: "code.example.com", Repo: "acme/svc", Number: 7}
+
+	// 1. Success with large raw payload and raw-returning helpers.
+	largeRaw := `{"blob":"` + strings.Repeat("x", 128<<10) + `"}`
+	b := newMockMRBackend(t, func(reqBody []byte) (int, string) {
+		var req map[string]any
+		if err := json.Unmarshal(reqBody, &req); err != nil {
+			t.Errorf("request body invalid json: %v", err)
+		}
+		switch req["op"] {
+		case "files":
+			return 200, `{"ok":true,"raw":` + largeRaw + `}`
+		case "read":
+			return 200, `{"ok":true,"raw":` + largeRaw + `,"info":{"title":"Big MR"},"identity":"dev@example.com"}`
+		case "delete_draft", "publish":
+			return 200, `{"ok":true}`
+		default:
+			return 200, `{"ok":true}`
+		}
+	})
+	raw, err := b.Files(ctx, ref)
+	if err != nil || string(raw) != largeRaw {
+		t.Fatalf("Files len=%d err=%v", len(raw), err)
+	}
+	rr, err := b.ReadMR(ctx, ref, review.MRReadGet, false)
+	if err != nil || string(rr.Raw) != largeRaw || rr.Info.Title != "Big MR" || rr.Identity != "dev@example.com" {
+		t.Fatalf("ReadMR = %+v, err=%v", rr, err)
+	}
+	if err := b.DeleteDraft(ctx, ref, "d1"); err != nil {
+		t.Fatalf("DeleteDraft: %v", err)
+	}
+	if err := b.Publish(ctx, ref, "lgtm"); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	// 2. Mapped error kinds + out == nil error.
+	errCases := []struct {
+		kind   string
+		msg    string
+		target error
+	}{
+		{"no_mr", "missing", review.ErrNoMR},
+		{"invalid", "bad ref", review.ErrInvalid},
+		{"unavailable", "down", review.ErrBackendUnavailable},
+		{"not_logged_in", "auth", review.ErrNotLoggedIn},
+		{"identity_changed", "switched", review.ErrIdentityChanged},
+		{"failed", "boom", review.ErrBackendFailed},
+		{"mystery", "custom err", nil},
+	}
+	for _, tc := range errCases {
+		eb := newMockMRBackend(t, func([]byte) (int, string) {
+			return 200, `{"ok":false,"kind":"` + tc.kind + `","error":"` + tc.msg + `","ref":{"number":99},"raw":{"a":1}}`
+		})
+		gotRef, err := eb.ParseMR("input")
+		if err == nil {
+			t.Fatalf("kind %s: expected error", tc.kind)
+		}
+		if gotRef != (review.MRRef{}) {
+			t.Fatalf("kind %s: ParseMR leaked non-zero ref %+v on error", tc.kind, gotRef)
+		}
+		if tc.target != nil {
+			if !errors.Is(err, tc.target) {
+				t.Fatalf("kind %s: err = %v, want errors.Is %v", tc.kind, err, tc.target)
+			}
+		} else if err.Error() != tc.msg {
+			t.Fatalf("kind %s: err = %q, want %q", tc.kind, err.Error(), tc.msg)
+		}
+		if gotRaw, rawErr := eb.Comments(ctx, ref); rawErr == nil || gotRaw != nil {
+			t.Fatalf("kind %s: Comments = (%v, %v), want (nil, err)", tc.kind, gotRaw, rawErr)
+		}
+		if pubErr := eb.Publish(ctx, ref, "hi"); pubErr == nil {
+			t.Fatalf("kind %s: Publish with out==nil expected error", tc.kind)
+		}
+	}
+
+	// 3. Error response with type-mismatched payload field still maps env.Error and returns zero values.
+	mismatch := newMockMRBackend(t, func([]byte) (int, string) {
+		return 200, `{"ok":false,"kind":"invalid","error":"bad payload","info":"not-an-object","raw":[1,2]}`
+	})
+	gotRaw, gotInfo, err := mismatch.Get(ctx, ref)
+	if !errors.Is(err, review.ErrInvalid) {
+		t.Fatalf("type-mismatched error = %v, want ErrInvalidMR", err)
+	}
+	if gotRaw != nil || gotInfo != (review.MRInfo{}) {
+		t.Fatalf("type-mismatched Get leaked values: raw=%q info=%+v", gotRaw, gotInfo)
+	}
+
+	// 4. Malformed JSON syntax error surfaces *json.SyntaxError.
+	badJSON := newMockMRBackend(t, func([]byte) (int, string) {
+		return 200, `{"ok":false,"error":"should-not-match",`
+	})
+	if _, err := badJSON.Identity(ctx); err == nil {
+		t.Fatal("malformed JSON expected error")
+	} else {
+		var synErr *json.SyntaxError
+		if !errors.As(err, &synErr) {
+			t.Fatalf("malformed JSON err = %T (%v), want *json.SyntaxError", err, err)
+		}
+	}
+}
+
+func TestExtensionStreamSSEZeroCopy(t *testing.T) {
+	stream := strings.Join([]string{
+		": keepalive comment",
+		"event: update",
+		"data:   {\"id\":\"ev-1\",\"n\":1}   ",
+		"",
+		"id: 2",
+		"data:\t{\"id\":\"ev-2\",\"n\":2}\t",
+		"other: ignored",
+		"data:{\"id\":\"ev-3\",\"n\":3}",
+		"",
+	}, "\n")
+	ext := &Extension{
+		client: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path != "/_ext/events/test" {
+					t.Errorf("unexpected path %q", r.URL.Path)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(stream)),
+				}, nil
+			}),
+		},
+		done: make(chan struct{}),
+	}
+	type evt struct {
+		ID string `json:"id"`
+		N  int    `json:"n"`
+	}
+	var got []evt
+	err := ext.streamSSE(context.Background(), "/_ext/events/test", func(data []byte) {
+		var ev evt
+		if err := json.Unmarshal(data, &ev); err != nil {
+			t.Errorf("unmarshal %q: %v", string(data), err)
+			return
+		}
+		got = append(got, ev)
+	})
+	if err != nil {
+		t.Fatalf("streamSSE: %v", err)
+	}
+	want := []evt{{ID: "ev-1", N: 1}, {ID: "ev-2", N: 2}, {ID: "ev-3", N: 3}}
+	if len(got) != len(want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("event %d = %+v, want %+v", i, got[i], want[i])
+		}
 	}
 }

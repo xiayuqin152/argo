@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { normalizeUrl, ownerRun, sanitizeTabs, groupTabs, tabLabel, linkAction, nextTabFor, activityFrom, isActive, SEARCH_URL, rectsOverlap } from '../../js/browser-model.js';
+import { normalizeUrl, ownerRun, sanitizeTabs, groupTabs, tabLabel, linkAction, nextTabFor, activityFrom, isActive, SEARCH_URL, rectsOverlap, tabsSnapshot, sameTabsSnapshot } from '../../js/browser-model.js';
 import { createImeGuard, isImeOwned } from '../../js/ime.js';
 import { pageEvents } from './events-harness.mjs';
 
@@ -350,4 +350,85 @@ test('overlay rectangles move the native pane only when they really overlap it',
   assert.equal(rectsOverlap({ x: 900, y: 100, width: 200, height: 120 }, pane), true);
   // A zero-sized pane never triggers coverage.
   assert.equal(rectsOverlap({ x: 0, y: 0, width: 100, height: 100 }, { x: 10, y: 10, width: 0, height: 0 }), false);
+});
+
+test('tabsSnapshot skips base64 favicon serialization while detecting metadata and in-place mutations', () => {
+  const bigFavicon = 'data:image/png;base64,' + 'A'.repeat(2048);
+  const tab = sanitizeTabs([{ id: 't1', ws: 'w1', title: 'Page', favicon: bigFavicon }], 'w1')[0];
+  const groups = [{ id: 'g1', ws: 'w1', name: 'Main' }];
+  const ev = { active: 't1', revision: 1, host: { connected: true } };
+  const s1 = tabsSnapshot([tab], groups, ev);
+  assert.ok(!s1.meta.includes(bigFavicon), 'favicon payload must not be serialized into meta');
+  assert.equal(sameTabsSnapshot(s1, tabsSnapshot([{ ...tab }], [{ ...groups[0] }], ev)), true);
+  // In-place mutation (applyTakeover / rename) must not alias the prior snapshot.
+  tab.takeover = true;
+  assert.equal(sameTabsSnapshot(s1, tabsSnapshot([tab], groups, ev)), false);
+  tab.takeover = false;
+  groups[0].name = 'Renamed';
+  assert.equal(sameTabsSnapshot(s1, tabsSnapshot([tab], groups, ev)), false);
+  groups[0].name = 'Main';
+  // Favicon change is detected by equality.
+  assert.equal(sameTabsSnapshot(s1, tabsSnapshot([{ ...tab, favicon: 'data:image/png;base64,BBB' }], groups, ev)), false);
+  assert.equal(sameTabsSnapshot(s1, null), false);
+});
+
+test('nextTabFor selects right then left same-owner neighbour in O(N)', () => {
+  const mk = (id, owner = 'user') => ({ id, owner });
+  const prev = [mk('u1'), mk('a1', 'agent:r1'), mk('u2'), mk('a2', 'agent:r1'), mk('u3')];
+  assert.equal(nextTabFor('u2', prev, prev), 'u2', 'keeps current if still present');
+  assert.equal(nextTabFor('u2', prev, [mk('u1'), mk('a1', 'agent:r1'), mk('a2', 'agent:r1'), mk('u3')]), 'u3', 'picks right same-owner neighbour first');
+  assert.equal(nextTabFor('u3', prev, [mk('u1'), mk('a1', 'agent:r1'), mk('a2', 'agent:r1')]), 'u1', 'falls back to left same-owner neighbour');
+  assert.equal(nextTabFor('a1', prev, [mk('u1'), mk('u2'), mk('a2', 'agent:r1')]), 'a2', 'matches agent owner');
+  assert.equal(nextTabFor('u2', prev, [mk('a1', 'agent:r1')]), null, 'never crosses to another owner');
+  assert.equal(nextTabFor('missing', prev, prev), null);
+});
+
+test('renderConnection skips repeated replaceChildren for unchanged hidden or visible state', () => {
+  const x = pane();
+  x.connection.start(); x.sock().up();
+  const ui = connectionUI(x);
+  let replaceCount = 0;
+  const origReplace = ui.pane.connectionState.replaceChildren.bind(ui.pane.connectionState);
+  ui.pane.connectionState.replaceChildren = (...args) => { replaceCount++; return origReplace(...args); };
+  ui.render();
+  assert.equal(replaceCount, 1, 'initial transition to hidden clears once');
+  ui.render();
+  ui.render();
+  assert.equal(replaceCount, 1, 'repeated hidden renders skip replaceChildren');
+  x.sock().down('retry', '目录连接中断（1/3）');
+  ui.render();
+  assert.equal(replaceCount, 2);
+  ui.render();
+  assert.equal(replaceCount, 2, 'repeated identical retry renders skip replaceChildren');
+  x.sock().up();
+  ui.render();
+  assert.equal(replaceCount, 3, 'transition back to hidden clears stale error DOM');
+  ui.render();
+  assert.equal(replaceCount, 3);
+  x.connection.close();
+});
+
+test('renderPanes defers offscreen and inactive-workspace pane renders via _updateDirty', () => {
+  const source = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'js', 'browser.js'), 'utf8');
+  const start = source.indexOf('const renderPanes =');
+  const end = source.indexOf('\nconst findPane =', start);
+  let visible = new Set(['browser:vis']);
+  const mkPane = (key, ws) => ({ key, ws, _updateDirty: false, renders: 0, render() { this.renders++; } });
+  const pVis = mkPane('browser:vis', 'w1');
+  const pOff = mkPane('browser:off', 'w1');
+  const pOther = mkPane('browser:other', 'w2');
+  const c = vm.createContext({
+    app: { wsId: 'w1' },
+    bpanes: new Map([[pVis.key, pVis], [pOff.key, pOff], [pOther.key, pOther]]),
+    visiblePane: (k) => visible.has(k),
+    refreshTabs: () => {},
+  });
+  vm.runInContext(source.slice(start, end) + '; this.renderPanes = renderPanes;', c);
+  c.renderPanes();
+  assert.equal(pVis.renders, 1); assert.equal(pVis._updateDirty, false);
+  assert.equal(pOff.renders, 0); assert.equal(pOff._updateDirty, true);
+  assert.equal(pOther.renders, 0); assert.equal(pOther._updateDirty, true);
+  visible.add('browser:off');
+  c.renderPanes();
+  assert.equal(pOff.renders, 1); assert.equal(pOff._updateDirty, false);
 });

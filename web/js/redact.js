@@ -19,15 +19,14 @@ const ci = (w) => w.replace(/[a-z]/g, (c) => `[${c}${c.toUpperCase()}]`);
 
 export function redactText(s) {
   if (!s) return s;
-  s = maskPEM(s);
-  for (const [re, repl] of STRUCTURAL) s = s.replace(re, repl);
+  s = maskStructural(maskPEM(s));
   // One-time codes last (FT104-01, BG216-01), as redact.Text does.
   return maskOneTimeCodes(highEntropy(keywordWindow(s)));
 }
 
 // ---------- rule 1: the keyword window ----------
 
-const KEYWORD = /(密码|口令|密钥|秘钥|私钥|令牌|凭证|凭据|验证码)|(password|passwd|passphrase|token|secret|credentials?|apikey|authorization|signature|cookie|bearer|sessionid|session_id|(?:verification|one-time|device|user)[ \t]+code)|(pwd|pass|key|auth|ak|sk|sign|jwt|ticket|sid|t)/gi;
+const KEYWORD = /(密码|口令|密钥|秘钥|私钥|令牌|凭证|凭据|验证码)|(password|passwd|passphrase|token|secret|credentials?|apikey|authorization|signature|cookie|bearer|sessionid|session_id|(?:verification|one-time|device|user)[ \t]+code)|(pwd|pass|key|auth|ak|sk|sign|jwt|ticket|sid|[?&]t(?==))/gi;
 const CONNECTORS = ['设置为', '就是', '改成', '改为', '设为', '换成', '=>', '->', '→', '是', '为', '：', '＝', ':', '='];
 const STOPS = '\n\r，。；！？、）】」』';
 const MAX_WORDS = 4;
@@ -47,7 +46,9 @@ function keywordWindow(s) {
     KEYWORD.lastIndex = pos;
     const m = KEYWORD.exec(s);
     if (!m) break;
-    const a = m.index, b = a + m[0].length;
+    let a = m.index;
+    const b = a + m[0].length;
+    if (code(s, a) === 63 || code(s, a) === 38) a++;
     if (a < cursor || !isKeyword(s, m, a, b)) {
       // A rejected match must not swallow the start of the next one:
       // "accessKey" first matches "sK".
@@ -63,6 +64,7 @@ function keywordWindow(s) {
 }
 
 function maskSpans(s, spans) {
+  if (!spans.length) return s;
   let out = '', cursor = 0;
   for (const sp of spans) {
     if (sp.a < cursor) continue;
@@ -272,7 +274,11 @@ function startsWithDash(s, a) {
 
 // ---------- rule 2: high-entropy strings ----------
 
-const ENTROPY = /[A-Za-z0-9_+=./-]{20,}/g;
+const ENTROPY_CHAR = new Uint8Array(128);
+for (let c = 48; c <= 57; c++) ENTROPY_CHAR[c] = 1;
+for (let c = 65; c <= 90; c++) ENTROPY_CHAR[c] = 1;
+for (let c = 97; c <= 122; c++) ENTROPY_CHAR[c] = 1;
+for (const ch of '_+=./-') ENTROPY_CHAR[ch.charCodeAt(0)] = 1;
 // internal/redact assignment (BG427-01): a key-length value after a leading
 // NAME= is judged alone.
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_.-]*=/;
@@ -289,17 +295,40 @@ function nameLike(seg) {
 }
 
 function highEntropy(s) {
+  const len = s.length;
+  if (len < 20) return s;
   const spans = [];
-  for (const m of s.matchAll(ENTROPY)) {
-    let [a, b] = trimRun(s, m.index, m.index + m[0].length);
-    const n = ASSIGNMENT.exec(s.slice(a, b));
-    if (n) {
-      const [va, vb] = trimRun(s, a + n[0].length, b);
-      if (vb - va >= 20) [a, b] = [va, vb];
+  let p = 0;
+  while (p < len) {
+    while (p < len) {
+      const c = s.charCodeAt(p);
+      if (c < 128 && ENTROPY_CHAR[c]) break;
+      p++;
     }
+    const start = p;
+    while (p < len) {
+      const c = s.charCodeAt(p);
+      if (c >= 128 || !ENTROPY_CHAR[c]) break;
+      p++;
+    }
+    if (p - start < 20) continue;
+    let [a, b] = trimRun(s, start, p);
     if (b - a < 20) continue;
-    if (!s.slice(a, b).includes('/')) {
-      if (random(s.slice(a, b))) spans.push({ a, b });
+    let run = s.slice(a, b);
+    if (run.includes('=')) {
+      const n = ASSIGNMENT.exec(run);
+      if (n) {
+        const [va, vb] = trimRun(s, a + n[0].length, b);
+        if (vb - va >= 20) {
+          a = va;
+          b = vb;
+          run = s.slice(a, b);
+        }
+      }
+    }
+    const firstSlash = s.indexOf('/', a);
+    if (firstSlash < 0 || firstSlash >= b) {
+      if (random(run)) spans.push({ a, b });
       continue;
     }
     const segs = [];
@@ -307,20 +336,20 @@ function highEntropy(s) {
     // makes the run a path, never one base64 key.
     let names = true, long = false;
     for (let i = a; i <= b;) {
-      let e = s.slice(i, b).indexOf('/');
-      if (e < 0) e = b - i;
-      const seg = s.slice(i, i + e);
+      const slash = s.indexOf('/', i);
+      const segEnd = (slash < 0 || slash >= b) ? b : slash;
+      const seg = s.slice(i, segEnd);
       const name = nameLike(seg);
       if (seg.length >= 20 && !name) {
-        if (random(seg)) segs.push({ a: i, b: i + e });
+        if (random(seg)) segs.push({ a: i, b: segEnd });
         else long = true;
       }
       if (!name) names = false;
-      i += e + 1;
+      i = segEnd + 1;
     }
-    const url = a >= 3 && s.slice(a - 3, a) === '://';
+    const url = a >= 3 && s.charCodeAt(a - 3) === 58 && s.charCodeAt(a - 2) === 47 && s.charCodeAt(a - 1) === 47;
     if (segs.length) spans.push(...segs);
-    else if (!names && !url && !long && random(s.slice(a, b))) spans.push({ a, b });
+    else if (!names && !url && !long && random(run)) spans.push({ a, b });
   }
   return maskSpans(s, spans);
 }
@@ -413,30 +442,49 @@ function maskURLPassword(whole, scheme, rest) {
 }
 
 const keepPrefix = (whole, prefix, v) => prefix + maskValue(v);
+const keepUserPass = (whole, prefix, v) => prefix + maskUserPass(v);
 const tool = (names, flag) => new RegExp(`(\\b(?:${names.map(ci).join('|')})\\b[^\\n|&;]*?${S}${flag})${VALUE}`, 'g');
 
-const STRUCTURAL = [
-  [new RegExp(`\\b([a-z][a-z0-9+.-]*://)([^${NS}'"<>]+)`, 'gi'), maskURLPassword],
-  [/(\/open-apis\/bot\/v2\/hook\/)[\w-]+/g, '$1' + MASK],
-  [/\bsk-[A-Za-z0-9_-]{16,}/g, MASK],
-  [/\bxox[abprs]-[\w-]{10,}/g, MASK],
-  [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,})/g, MASK],
-  [/\bAKLT[A-Za-z0-9_-]{16,}/g, MASK],
-  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, MASK],
-  [/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g, MASK],
-  [new RegExp(`(${S}(?:-u${S}*|--user(?:${S}+|=)))${VALUE}`, 'g'), (whole, prefix, v) => prefix + maskUserPass(v)],
-  [tool(['mysql', 'mysqldump', 'mysqladmin', 'mariadb'], '-p'), keepPrefix],
-  [tool(['sshpass'], `-p${S}*`), keepPrefix],
-  [tool(['redis-cli'], `-a${S}*`), keepPrefix],
-  [new RegExp(`(\\b${ci('docker')}${S}+${ci('login')}\\b[^\\n|&;]*?${S}-p${S}*)${VALUE}`, 'g'), keepPrefix],
-];
+const RE_URL = new RegExp(`\\b([a-z][a-z0-9+.-]*://)([^${NS}'"<>]+)`, 'gi');
+const RE_HOOK = /(\/open-apis\/bot\/v2\/hook\/)[\w-]+/g;
+const RE_SK = /\bsk-[A-Za-z0-9_-]{16,}/g;
+const RE_SLACK = /\bxox[abprs]-[\w-]{10,}/g;
+const RE_GIT = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,})/g;
+const RE_AKLT = /\bAKLT[A-Za-z0-9_-]{16,}/g;
+const RE_AWS = /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g;
+const RE_JWT = /\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g;
+const RE_USER = new RegExp(`(${S}(?:-u${S}*|--user(?:${S}+|=)))${VALUE}`, 'g');
+const RE_MYSQL = tool(['mysql', 'mysqldump', 'mysqladmin', 'mariadb'], '-p');
+const RE_SSHPASS = tool(['sshpass'], `-p${S}*`);
+const RE_REDIS = tool(['redis-cli'], `-a${S}*`);
+const RE_DOCKER = new RegExp(`(\\b${ci('docker')}${S}+${ci('login')}\\b[^\\n|&;]*?${S}-p${S}*)${VALUE}`, 'g');
+
+function maskStructural(s) {
+  if (s.includes('://') && s.includes('@')) s = s.replace(RE_URL, maskURLPassword);
+  if (s.includes('/open-apis/bot/v2/hook/')) s = s.replace(RE_HOOK, '$1' + MASK);
+  if (s.includes('sk-')) s = s.replace(RE_SK, MASK);
+  if (s.includes('xox')) s = s.replace(RE_SLACK, MASK);
+  if ((s.includes('gh') && s.includes('_')) || s.includes('github_pat_') || s.includes('glpat-')) s = s.replace(RE_GIT, MASK);
+  if (s.includes('AKLT')) s = s.replace(RE_AKLT, MASK);
+  if (s.includes('AKIA') || s.includes('ASIA')) s = s.replace(RE_AWS, MASK);
+  if (s.includes('eyJ')) s = s.replace(RE_JWT, MASK);
+  if (s.includes(':') && (s.includes('-u') || s.includes('--user'))) s = s.replace(RE_USER, keepUserPass);
+  const hasDashP = s.includes('-p');
+  if (hasDashP) s = s.replace(RE_MYSQL, keepPrefix);
+  if (hasDashP) s = s.replace(RE_SSHPASS, keepPrefix);
+  if (s.includes('-a')) s = s.replace(RE_REDIS, keepPrefix);
+  if (hasDashP) s = s.replace(RE_DOCKER, keepPrefix);
+  return s;
+}
 
 // A labelled one-time code (otp.go): up to three joiners after the label
 // ("验证码是：", BG216-01), then 4–12 letters or digits in up to three "-"
 // groups, with a digit or no lower-case letter.
+const ONE_TIME_CODE = /code\b/i;
 const ONE_TIME = /(验证码|\b(?:verification|one-time|device|user)[ \t]+code\b)((?:[ \t]*(?:[:=：＝]|\bis\b|[是为])){0,3}[ \t]*[「“"']?)([A-Za-z0-9_]+(?:-[A-Za-z0-9_]+){0,2})(-?)/gi;
 
 function maskOneTimeCodes(s) {
+  if (!s.includes('验证码') && !ONE_TIME_CODE.test(s)) return s;
   return s.replace(ONE_TIME, (m, label, sep, v, tail) => {
     const n = v.length - (v.match(/[-_]/g) || []).length;
     if (tail || n < 4 || n > 12 || (!/\d/.test(v) && v.toUpperCase() !== v)) return m;
@@ -453,6 +501,7 @@ const PEM_LINE = 16;
 const BASE64 = /^[A-Za-z0-9+/=]*$/;
 
 function maskPEM(s) {
+  if (!s.includes('PRIVATE KEY-----')) return s;
   const begins = [...s.matchAll(PEM_BEGIN)];
   if (!begins.length) return s;
   const ends = [...s.matchAll(PEM_END)];

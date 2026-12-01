@@ -6,11 +6,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
+	"loom/internal/agent/store"
 )
 
 // FT44-01: a symlinked name counts once, a deleted file still counts, an edit
@@ -99,5 +102,243 @@ func TestWaitingQuestionCarriesAskTimeAndWorkspaceChanges(t *testing.T) {
 	e.api(http.MethodGet, "/api/attention", nil, &snapshot)
 	if len(snapshot.Waiting) != 1 || !snapshot.Waiting[0].At.Equal(asked) {
 		t.Fatalf("attention question time: %+v", snapshot.Waiting)
+	}
+}
+
+func TestChangedSinceSymlinkResolverEdges(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	realDir := filepath.Join(base, "realdir")
+	if err := os.MkdirAll(realDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	dirLink := filepath.Join(base, "dirlink")
+	if err := os.Symlink(realDir, dirLink); err != nil {
+		t.Fatal(err)
+	}
+	fileA := filepath.Join(realDir, "a.go")
+	fileB := filepath.Join(realDir, "b.go")
+	write(t, fileA, "a")
+	write(t, fileB, "b")
+	dangling := filepath.Join(realDir, "dangling.go")
+	if err := os.Symlink(filepath.Join(realDir, "missing-target.go"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 11, 5, 19, 10, 0, 0, time.UTC)
+
+	var resolver symlinkResolver
+	files := []fileView{
+		// Same regular file through symlinked parent dir and real dir: counts once.
+		{Path: filepath.Join(dirLink, "a.go"), At: at.Add(time.Minute)},
+		{Path: fileA, At: at.Add(2 * time.Minute)},
+		// Second file in symlinked parent dir reuses cached dir resolution.
+		{Path: filepath.Join(dirLink, "b.go"), At: at.Add(time.Minute)},
+		// Deleted file inside symlinked dir: Lstat fails, keeps cleaned path without resolving parent dir.
+		{Path: filepath.Join(dirLink, "gone.go"), At: at.Add(time.Minute)},
+		// Dangling symlink: falls back to EvalSymlinks (errors), keeps cleaned path.
+		{Path: dangling, At: at.Add(time.Minute)},
+		// Directory symlink and special basenames.
+		{Path: dirLink, At: at.Add(time.Minute)},
+		{Path: realDir, At: at.Add(time.Minute)},
+		{Path: ".", At: at.Add(time.Minute)},
+		{Path: "..", At: at.Add(time.Minute)},
+		{Path: string(filepath.Separator), At: at.Add(time.Minute)},
+	}
+	// Distinct resolved targets:
+	// 1. realDir/a.go (dirLink/a.go == realDir/a.go)
+	// 2. realDir/b.go
+	// 3. dirLink/gone.go (deleted, not parent-resolved)
+	// 4. dangling
+	// 5. realDir (dirLink == realDir)
+	// 6. "."
+	// 7. ".."
+	// 8. "/"
+	if got := changedSinceWith(at, files, &resolver); got != 8 {
+		t.Fatalf("changedSinceWith = %d, want 8", got)
+	}
+	if resolved := resolver.resolve(filepath.Join(dirLink, "gone.go")); resolved != filepath.Join(dirLink, "gone.go") {
+		t.Fatalf("deleted file in symlinked dir resolved parent: got %q", resolved)
+	}
+	if _, ok := resolver.dirs[dirLink]; !ok {
+		t.Fatalf("expected dirLink cached in resolver.dirs, got %+v", resolver.dirs)
+	}
+	// Reusing the same resolver across a second card returns consistent counts.
+	if got := changedSinceWith(at.Add(90*time.Second), files, &resolver); got != 1 {
+		t.Fatalf("second card changedSinceWith = %d, want 1", got)
+	}
+}
+
+func TestAgentProcessLazyPopulationAndRace(t *testing.T) {
+	now := time.Date(2026, 11, 5, 20, 0, 0, 0, time.UTC)
+	runID := store.NewID()
+	snap := model.Snapshot{
+		Revision: "rev-lazy-1",
+		Agents: []model.Agent{
+			{
+				ID:     "lead",
+				Status: model.Complete,
+				Entries: []model.Entry{
+					{Time: now, Role: "user", Text: "run check"},
+					{Time: now.Add(2 * time.Second), Role: "assistant", Text: "all good"},
+				},
+				Steps: []model.Entry{
+					{Time: now.Add(time.Second), Role: "tool", Text: "Bash go test"},
+				},
+			},
+		},
+	}
+	// Fixture starts with empty viewRev so the first call triggers a cache miss.
+	e := agentListSummaryFixture(t, teamView{Run: runID, WS: "lazy-ws"}, snap)
+	entry := e.s.agents.runs[runID]
+	entry.mu.Lock()
+	entry.viewRev = ""
+	entry.viewAt = time.Time{}
+	entry.mu.Unlock()
+
+	// 1. Summary path (team) builds without Process and marks it deferred.
+	vSummary, err := e.s.agents.team(runID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vSummary.Process != nil {
+		t.Fatalf("team() eagerly built Process: %+v", vSummary.Process)
+	}
+	entry.mu.Lock()
+	deferred := entry.viewProcessDeferred
+	entry.mu.Unlock()
+	if !deferred {
+		t.Fatal("expected viewProcessDeferred=true after team() cache miss")
+	}
+
+	// 2. Second team() cache hit still leaves Process deferred.
+	vSummary2, err := e.s.agents.team(runID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vSummary2.Process != nil {
+		t.Fatalf("cached team() populated Process: %+v", vSummary2.Process)
+	}
+
+	// 3. Concurrent team(), teamWithProcess(), and teamDetail() under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			if _, err := e.s.agents.team(runID, ""); err != nil {
+				t.Errorf("team: %v", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			v, err := e.s.agents.teamWithProcess(runID, "")
+			if err != nil {
+				t.Errorf("teamWithProcess: %v", err)
+				return
+			}
+			if len(v.Process) != 3 {
+				t.Errorf("teamWithProcess len(Process) = %d, want 3", len(v.Process))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			v, err := e.s.agents.teamDetail(runID, "")
+			if err != nil {
+				t.Errorf("teamDetail: %v", err)
+				return
+			}
+			if len(v.Process) != 3 {
+				t.Errorf("teamDetail len(Process) = %d, want 3", len(v.Process))
+			}
+		}()
+	}
+	wg.Wait()
+
+	entry.mu.Lock()
+	stillDeferred := entry.viewProcessDeferred
+	entry.mu.Unlock()
+	if stillDeferred {
+		t.Fatal("expected viewProcessDeferred=false after lazy population")
+	}
+
+	// 4. Directly-injected fixture view (viewProcessDeferred == false) preserves its Process.
+	injected := []processItem{{Type: "message", Role: "assistant", Text: "injected-only"}}
+	entry.mu.Lock()
+	entry.view.Process = injected
+	entry.viewProcessDeferred = false
+	entry.mu.Unlock()
+	vInjected, err := e.s.agents.teamWithProcess(runID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vInjected.Process) != 1 || vInjected.Process[0].Text != "injected-only" {
+		t.Fatalf("injected Process overwritten: %+v", vInjected.Process)
+	}
+}
+
+func TestAgentProcessStepBlockSlicingAndBuildTeamByID(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 5, 21, 0, 0, 0, time.UTC)
+
+	// Empty agent produces non-nil empty process slice.
+	if empty := process(model.Agent{}, ""); empty == nil || len(empty) != 0 {
+		t.Fatalf("empty process = %#v, want non-nil empty slice", empty)
+	}
+
+	a := model.Agent{
+		ID: "lead",
+		Entries: []model.Entry{
+			{Time: now.Add(2 * time.Second), Role: "user", Text: "m1"},
+			{Time: now.Add(5 * time.Second), Role: "assistant", Text: "m2"},
+		},
+		Steps: []model.Entry{
+			{Time: now.Add(1 * time.Second), Role: "tool", Text: "s1"},
+			{Time: now.Add(3 * time.Second), Role: "tool", Text: "s2"},
+			{Time: now.Add(4 * time.Second), Role: "tool", Text: "s3"},
+			{Time: now.Add(6 * time.Second), Role: "tool", Text: "s4"},
+		},
+	}
+	items := process(a, "")
+	if len(items) != 5 {
+		t.Fatalf("len(items) = %d, want 5: %+v", len(items), items)
+	}
+	if items[0].Type != "steps" || len(items[0].Steps) != 1 || cap(items[0].Steps) != 1 {
+		t.Fatalf("first steps block = %+v (cap=%d)", items[0], cap(items[0].Steps))
+	}
+	if items[2].Type != "steps" || len(items[2].Steps) != 2 || cap(items[2].Steps) != 2 {
+		t.Fatalf("second steps block = %+v (cap=%d)", items[2], cap(items[2].Steps))
+	}
+	if items[4].Type != "steps" || len(items[4].Steps) != 1 || cap(items[4].Steps) != 1 {
+		t.Fatalf("trailing steps block = %+v (cap=%d)", items[4], cap(items[4].Steps))
+	}
+	// Appending to block 0 must not overwrite block 2's backing array.
+	_ = append(items[0].Steps, model.Entry{Text: "mutated"})
+	if items[2].Steps[0].Text != "s2" {
+		t.Fatalf("3-index slice failed to isolate backing array: got %q", items[2].Steps[0].Text)
+	}
+
+	// buildTeamView hoists byID for task owner lookup and keeps v.Tasks non-nil.
+	m := model.Manifest{ID: "run-byid", WorkspaceID: "ws1", Profile: model.Profile{Name: "Claude", Engine: "claude"}}
+	snap := model.Snapshot{
+		Agents: []model.Agent{
+			{ID: "lead", Status: model.Active, Entries: a.Entries, Steps: a.Steps},
+			{ID: "worker-1", ParentID: "lead", Status: model.Active},
+		},
+		Tasks: []model.Task{
+			{ID: "t1", Title: "owned by worker", Owner: "worker-1", Status: model.Active},
+			{ID: "t2", Title: "owned by lead", Owner: "lead", Status: model.Complete},
+			{ID: "t3", Title: "owned by unknown", Owner: "ghost", Status: model.Active},
+		},
+	}
+	vNoProc := buildTeamView(m, "term1", snap, now, "", nil, false)
+	if vNoProc.Process != nil {
+		t.Fatalf("buildTeamView(includeProcess=false) populated Process: %+v", vNoProc.Process)
+	}
+	if len(vNoProc.Tasks) != 3 || vNoProc.Tasks[0].Member != "worker-1" || vNoProc.Tasks[1].Member != "" || vNoProc.Tasks[2].Member != "" || vNoProc.Done != 1 {
+		t.Fatalf("task owner lookup via hoisted byID: %+v done=%d", vNoProc.Tasks, vNoProc.Done)
+	}
+	vEmptyTasks := buildTeamView(m, "term1", model.Snapshot{}, now, "", nil, true)
+	if vEmptyTasks.Tasks == nil {
+		t.Fatal("expected non-nil empty Tasks slice")
 	}
 }

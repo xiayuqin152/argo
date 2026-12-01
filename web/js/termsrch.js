@@ -332,7 +332,9 @@ export function openWorkspaceSearch(query = '') {
   const atSource = () => overlay?.el === back && stillFocused(focus);
 
   let rows = [];       // flattened {group, match}
+  let rowEls = [];
   let sel = 0;
+  let markedSel = -1;
   let seq = 0;
   let timer = null;
   let inflight = null; // AbortController of the search in flight
@@ -394,12 +396,13 @@ export function openWorkspaceSearch(query = '') {
       if (current()) toast('读取这个终端的全部结果失败：' + (e?.message || '未知错误'), 'err');
     } finally { if (current()) group.loading = false; }
   }
-  const mark = () => {
-    [...list.querySelectorAll('.ts-row')].forEach((el, i) => {
-      const on = i === sel;
-      el.setAttribute('aria-selected', String(on));
-      if (on) el.scrollIntoView({ block: 'nearest' });
-    });
+  const mark = ({ scroll = true } = {}) => {
+    if (markedSel !== sel) {
+      rowEls[markedSel]?.setAttribute('aria-selected', 'false');
+      rowEls[sel]?.setAttribute('aria-selected', 'true');
+      markedSel = sel >= 0 && sel < rowEls.length ? sel : -1;
+    }
+    if (scroll) rowEls[sel]?.scrollIntoView({ block: 'nearest' });
   };
   // FT60-04: jump first and close only when the occurrence was selected.
   // Otherwise the search stays open and the row opens into its preview (the
@@ -408,7 +411,7 @@ export function openWorkspaceSearch(query = '') {
   let previewed = null; // {i, el, match, reason}
   const showPreview = (i, reason) => {
     previewed?.el.remove();
-    const row = rows[i], rowEl = list.querySelectorAll('.ts-row')[i];
+    const row = rows[i], rowEl = rowEls[i];
     if (!row || !rowEl) { previewed = null; return; }
     const el = h('div.ts-preview', { role: 'note' },
       h('div.ts-preview-why', reason),
@@ -456,9 +459,9 @@ export function openWorkspaceSearch(query = '') {
       const i = rows.length;
       rows.push({ group, match });
       const row = h('button.ts-row', {
-        type: 'button', role: 'option', 'aria-label': `${group.title} ${match.lineLabel} ${match.text}`,
+        type: 'button', role: 'option', 'aria-selected': 'false', 'aria-label': `${group.title} ${match.lineLabel} ${match.text}`,
         onclick: () => { sel = i; choose(i); },
-        onmousemove: () => { if (sel !== i) { sel = i; mark(); } },
+        onmousemove: () => { if (sel !== i) { sel = i; mark({ scroll: false }); } },
         oncontextmenu: (e) => {
           e.preventDefault();
           sel = i; mark();
@@ -472,6 +475,7 @@ export function openWorkspaceSearch(query = '') {
       h('span.ts-line', match.lineLabel),
       h('span.ts-text', ...contextLine(match).map((s) => (s.hit ? h('mark', s.text) : document.createTextNode(s.text)))),
       match.previewOnly ? h('span.ts-tag.alt', '仅供预览') : null);
+      rowEls.push(row);
       list.append(row);
     }
   };
@@ -493,14 +497,16 @@ export function openWorkspaceSearch(query = '') {
         const i = rows.length;
         rows.push({ convo: g, match });
         const parts = snippetParts(match.snippet, match.ranges);
-        list.append(h('button.ts-row.ts-convo-row', {
-          type: 'button', role: 'option', 'aria-label': `${g.title} ${matchRoleLabel(match.role)} ${match.snippet}`,
+        const row = h('button.ts-row.ts-convo-row', {
+          type: 'button', role: 'option', 'aria-selected': 'false', 'aria-label': `${g.title} ${matchRoleLabel(match.role)} ${match.snippet}`,
           title: match.prompt ? '打开这一轮的回答，滚到这条消息' : '这一轮已不在 Agent 的回合列表里，只读打开会话到这条消息',
           onclick: () => { sel = i; choose(i); },
-          onmousemove: () => { if (sel !== i) { sel = i; mark(); } },
+          onmousemove: () => { if (sel !== i) { sel = i; mark({ scroll: false }); } },
         },
         h('span.ts-line', matchRoleLabel(match.role)),
-        h('span.ts-text', ...parts.map((p) => (p.hit ? h('mark', p.text) : document.createTextNode(p.text))))));
+        h('span.ts-text', ...parts.map((p) => (p.hit ? h('mark', p.text) : document.createTextNode(p.text)))));
+        rowEls.push(row);
+        list.append(row);
       }
     }
   };
@@ -511,6 +517,8 @@ export function openWorkspaceSearch(query = '') {
     if (loading && shown) return;
     list.textContent = '';
     rows = [];
+    rowEls = [];
+    markedSel = -1;
     // A repaint that still lists the previewed result (FT10-02's
     // conversation answer arriving after the click) keeps its preview.
     const kept = previewed;
@@ -668,14 +676,15 @@ async function jumpToMatch(group, match, state, { focus, intent, valid, signal }
       hint: { text: match.text, occurrence: match.occurrence },
       query: state.query, regex: state.regex, caseSensitive: state.caseSensitive });
     if (at !== generation || !validSource() || pane.term !== term || !sameSource(term, stamp)) throw new SearchCancelled();
-    return range ? mapBufferMatches(snapshot, [range])[0] || null : null;
+    return { hit: range ? mapBufferMatches(snapshot, [range])[0] || null : null, term, stamp, generation: at };
   };
   try {
     // A live xterm (hidden panes keep parsing output) is searched before the
     // pane is switched to, so a result it cannot show changes nothing behind
     // the search.
     const live = () => pane.opened && !pane.syncing && !!pane.term;
-    if (pane && live() && !(await find(atOrigin))) return no(GONE);
+    const first = pane && live() ? await find(atOrigin) : null;
+    if (first && !first.hit) return no(GONE);
     if (other) {
       // Carry this click's intent through its expected workspace change, then
       // check the target rather than cancelling it for leaving the source.
@@ -695,7 +704,9 @@ async function jumpToMatch(group, match, state, { focus, intent, valid, signal }
     // made on the old grid. Find and select after it.
     await new Promise((resolve) => requestAnimationFrame(resolve));
     if (!current()) return no(CANCELLED);
-    const hit = await find(current);
+    const hit = first && !signal.aborted && pane.term === first.term && generation === first.generation && sameSource(pane.term, first.stamp)
+      ? first.hit
+      : (await find(current)).hit;
     if (!hit) return no(GONE);
     if (hit.pendingLayout) return no('匹配位于待重排的终端行，调整宽度或等待后续输出后可定位；当前可预览');
     scrollToRow(pane.term, hit.row);

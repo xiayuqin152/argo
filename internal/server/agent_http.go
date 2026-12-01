@@ -92,9 +92,10 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 	if ctx.Err() != nil {
 		return
 	}
+	var resolver symlinkResolver
 	for i := range out {
 		if ask := out[i].Ask; ask != nil {
-			ask.ChangedSince = changedSince(ask.At, files[out[i].WS])
+			ask.ChangedSince = changedSinceWith(ask.At, files[out[i].WS], &resolver)
 		}
 	}
 	sortSummaries(out)

@@ -214,3 +214,70 @@ func TestChatMessageCwdIsRecordedNotInferred(t *testing.T) {
 		}
 	}
 }
+
+func TestChatRecordWanted(t *testing.T) {
+	for _, tc := range []struct {
+		name, engine, prefix string
+		want                 bool
+	}{
+		// Claude accepted
+		{"claude user", "claude", `{"type":"user","message":{"role":"user","content":"hi"}}`, true},
+		{"claude assistant", "claude", `{"type":"assistant","message":{"content":[]}}`, true},
+		{"claude message before type", "claude", `{"parentUuid":"a","message":{"role":"assistant","content":[]},"type":"assistant"}`, true},
+		{"claude origin before type", "claude", `{"parentUuid":null,"origin":{"kind":"peer"},"type":"user"}`, true},
+		{"claude array before type", "claude", `{"items":[1,2],"type":"progress"}`, true},
+		{"claude escaped type", "claude", `{"type":"u\u0073er"}`, true},
+		{"claude truncated", "claude", `{"parentUuid":"a","type":"us`, true},
+		{"claude queued attachment type first", "claude", `{"type":"attachment","attachment":{"type":"queued_command","prompt":"hi"}}`, true},
+		{"claude queued attachment native order", "claude", `{"parentUuid":"p1","isSidechain":false,"attachment":{"type":"queued_command","prompt":"hi"},"type":"attachment"}`, true},
+		{"claude attachment ambiguous nested", "claude", `{"parentUuid":"p1","attachment":{"origin":{"kind":"peer"},"type":"queued_command"},"type":"attachment"}`, true},
+		// Claude rejected
+		{"claude system api_error", "claude", `{"type":"system","subtype":"api_error","retryAttempt":3,"maxRetries":3}`, false},
+		{"claude system api_error reversed", "claude", `{"subtype":"api_error","type":"system","retryAttempt":3}`, false},
+		{"claude system turn_duration", "claude", `{"type":"system","subtype":"turn_duration"}`, false},
+		{"claude queue-operation", "claude", `{"type":"queue-operation","operation":"enqueue","content":"x"}`, false},
+		{"claude custom-title", "claude", `{"type":"custom-title","customTitle":"t"}`, false},
+		{"claude ai-title", "claude", `{"type":"ai-title","aiTitle":"t"}`, false},
+		{"claude summary", "claude", `{"type":"summary","summary":"s"}`, false},
+		{"claude progress", "claude", `{"type":"progress","data":{"type":"hook_progress"}}`, false},
+		{"claude progress after escaped scalar", "claude", `{"cwd":"C:\\work\\repo","type":"progress"}`, false},
+		{"claude attachment instructions", "claude", `{"type":"attachment","attachment":{"type":"instructions","files":[]}}`, false},
+		{"claude attachment hook error native order", "claude", `{"parentUuid":"p1","isSidechain":false,"attachment":{"type":"hook_non_blocking_error","hook":"x"},"type":"attachment"}`, false},
+		{"claude attachment nested_memory native order", "claude", `{"parentUuid":"p1","attachment":{"type":"nested_memory","content":{}},"type":"attachment"}`, false},
+		{"claude empty object", "claude", `{}`, false},
+
+		// Codex accepted
+		{"codex empty top type", "codex", `{"payload":{"type":"message"},"type":"response_item"}`, true},
+		{"codex truncated", "codex", `{"timestamp":"t","type":"res`, true},
+		{"codex response_item truncated payload", "codex", `{"type":"response_item","payload":{"id":"1"`, true},
+		{"codex response_item message", "codex", `{"type":"response_item","payload":{"type":"message","role":"user","content":[]}}`, true},
+		{"codex response_item reasoning", "codex", `{"type":"response_item","payload":{"type":"reasoning","summary":[]}}`, true},
+		{"codex response_item function_call", "codex", `{"type":"response_item","payload":{"type":"function_call","name":"exec_command"}}`, true},
+		{"codex response_item custom_tool_call", "codex", `{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch"}}`, true},
+		{"codex response_item function_call_output", "codex", `{"type":"response_item","payload":{"type":"function_call_output","call_id":"c"}}`, true},
+		{"codex response_item custom_tool_call_output", "codex", `{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c"}}`, true},
+		{"codex event_msg truncated payload", "codex", `{"type":"event_msg","payload":{"id":"1"`, true},
+		{"codex event_msg item_completed truncated", "codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"id":"1"`, true},
+		{"codex event_msg CommandExecution", "codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"c"}}}`, true},
+		{"codex event_msg FileChange", "codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","id":"f"}}}`, true},
+		// Codex rejected
+		{"codex session_meta", "codex", `{"type":"session_meta","payload":{"id":"s"}}`, false},
+		{"codex turn_context", "codex", `{"type":"turn_context","payload":{"model":"gpt-5"}}`, false},
+		{"codex response_item agent_message", "codex", `{"type":"response_item","payload":{"type":"agent_message","role":"assistant"}}`, false},
+		{"codex event_msg token_count", "codex", `{"type":"event_msg","payload":{"type":"token_count","info":{}}}`, false},
+		{"codex event_msg task_started", "codex", `{"type":"event_msg","payload":{"type":"task_started"}}`, false},
+		{"codex event_msg task_complete", "codex", `{"type":"event_msg","payload":{"type":"task_complete"}}`, false},
+		{"codex event_msg turn_aborted", "codex", `{"type":"event_msg","payload":{"type":"turn_aborted"}}`, false},
+		{"codex event_msg AgentMessage", "codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"a"}}}`, false},
+		{"codex event_msg SubAgentActivity", "codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"SubAgentActivity"}}}`, false},
+
+		// Unknown engine
+		{"unknown engine", "other", `{"type":"user"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ChatRecordWanted(tc.engine, []byte(tc.prefix)); got != tc.want {
+				t.Fatalf("ChatRecordWanted(%q, %s) = %v, want %v", tc.engine, tc.prefix, got, tc.want)
+			}
+		})
+	}
+}

@@ -32,32 +32,56 @@ func (s *Store) taskGroupsPath() string {
 	return filepath.Join(filepath.Dir(s.path), "task-groups.json")
 }
 
-func (s *Store) readTaskGroups() (taskGroups, error) {
-	return s.readTaskGroupsWith(false)
-}
-
-func (s *Store) readTaskGroupsWith(readOnly bool) (taskGroups, error) {
+func (s *Store) loadTaskGroups(readOnly bool) (taskGroups, error) {
+	path := s.taskGroupsPath()
+	stamp, statErr := statFileStamp(path)
+	if statErr == nil && s.tgCache.valid && s.tgCache.stamp == stamp && (!stamp.exists || stamp.mode.IsRegular()) {
+		return s.tgCache.groups, nil
+	}
 	k := taskGroupsKind
 	load := k.Load
 	if readOnly {
 		load = k.LoadReadOnly
 	}
-	doc, err := load(s.taskGroupsPath())
-	if err != nil || doc.Data == nil {
+	doc, err := load(path)
+	if err != nil {
+		s.tgCache = tgFileCache{}
 		return taskGroups{}, err
+	}
+	if doc.Data == nil {
+		if statErr == nil && !stamp.exists && doc.Warning == nil {
+			if after, err := statFileStamp(path); err == nil && after == stamp {
+				s.tgCache = tgFileCache{valid: true, stamp: stamp, groups: taskGroups{}}
+			} else {
+				s.tgCache = tgFileCache{}
+			}
+		} else {
+			s.tgCache = tgFileCache{}
+		}
+		return taskGroups{}, nil
 	}
 	var f taskGroupsFile
 	if err := json.Unmarshal(doc.Data, &f); err != nil {
+		s.tgCache = tgFileCache{}
 		if readOnly {
 			return nil, err
 		}
-		if _, err := k.Reject(s.taskGroupsPath(), doc, err); err != nil {
+		if _, err := k.Reject(path, doc, err); err != nil {
 			return nil, err
 		}
 		return taskGroups{}, nil
 	}
 	if f.Projects == nil {
 		f.Projects = taskGroups{}
+	}
+	if statErr == nil && stamp.exists && stamp.mode.IsRegular() && doc.From == k.Current && !doc.ReadOnly && doc.Warning == nil {
+		if after, err := statFileStamp(path); err == nil && after == stamp {
+			s.tgCache = tgFileCache{valid: true, stamp: stamp, groups: cloneTaskGroups(f.Projects)}
+		} else {
+			s.tgCache = tgFileCache{}
+		}
+	} else {
+		s.tgCache = tgFileCache{}
 	}
 	return f.Projects, nil
 }
@@ -126,6 +150,7 @@ func (s *Store) SetTaskOf(id, path, name string) (Workspace, error) {
 		if err := taskGroupsKind.Write(s.taskGroupsPath(), taskGroupsFile{Version: taskGroupsKind.Current, Projects: groups}); err != nil {
 			return Workspace{}, err
 		}
+		s.tgCache = tgFileCache{}
 		f.taskOf = groups
 		return f.workspace(*rec)
 	}

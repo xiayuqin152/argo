@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/schedule"
+	"loom/internal/statefile"
 )
 
 func ptr[T any](v T) *T { return &v }
@@ -1646,5 +1648,191 @@ func TestAgentBudgetEventReachesTargets(t *testing.T) {
 	}
 	if !SharedAllows(model.NotifyNeeds, EventAgentBudget) {
 		t.Fatal("只在需要我时通知 muted a budget crossing")
+	}
+}
+
+func TestTaskSourceFastPathPendingAndInvalidation(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	tasksDir := filepath.Join(state, "loom", "tasks")
+	doneDir := filepath.Join(tasksDir, "t-done")
+	if err := os.MkdirAll(doneDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	oldAt := time.Now().UTC().Add(-2 * time.Hour)
+	b, _ := json.Marshal(providers.TaskMeta{
+		ID: "t-done", Name: "旧任务", Status: providers.TaskDone,
+		Outcome: providers.OutcomeReportedDone, Created: oldAt, Finished: &oldAt,
+	})
+	if err := os.WriteFile(filepath.Join(doneDir, "meta.json"), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Also prepare an empty task directory without meta.json yet (pending).
+	pendDir := filepath.Join(tasksDir, "t-pend")
+	if err := os.MkdirAll(pendDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Backdate tasksDir mtime past taskDirMtimeGuard so subsequent polls enter the fast path.
+	past := time.Now().Add(-5 * time.Second)
+	if err := os.Chtimes(tasksDir, past, past); err != nil {
+		t.Fatal(err)
+	}
+
+	f := newFake(t)
+	h := fakeHarness(t, f, nil)
+	h.targets(t, "", bodyTarget(f.url+"/hook", KindJSON, EventTaskDone))
+	h.s.started = time.Now().Add(-time.Minute)
+	if h.s.opts.Tasks != nil {
+		t.Fatal("expected default s.opts.Tasks to stay nil")
+	}
+
+	h.s.PollTasksOnce()
+	waitNone(t, f.ch, 80*time.Millisecond)
+	h.s.taskMu.Lock()
+	gen1, set1 := h.s.taskGen, h.s.taskGenSet
+	h.s.taskMu.Unlock()
+	if !set1 {
+		t.Fatal("expected taskGenSet after first poll")
+	}
+
+	// Publish meta.json inside the already-tracked pending directory without touching tasksDir mtime.
+	nowAt := time.Now().UTC()
+	pb, _ := json.Marshal(providers.TaskMeta{
+		ID: "t-pend", Name: "新落盘任务", Status: providers.TaskDone,
+		Outcome: providers.OutcomeReportedDone, Created: nowAt, Finished: &nowAt,
+	})
+	if err := os.WriteFile(filepath.Join(pendDir, "meta.json"), pb, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.s.PollTasksOnce()
+	c := waitOne(t, f.ch)
+	if c.raw["event"] != EventTaskDone || !strings.Contains(fmt.Sprint(c.raw["title"]), "新落盘任务") {
+		t.Fatalf("pending task did not trigger after meta.json publication: %s", c.body)
+	}
+
+	// Now active, broken, and pending are all empty: idle fast path should do zero allocs and keep generation stable.
+	h.s.taskMu.Lock()
+	gen2 := h.s.taskGen
+	h.s.taskMu.Unlock()
+	if gen2 <= gen1 {
+		t.Fatalf("expected gen to advance: %d -> %d", gen1, gen2)
+	}
+	h.s.PollTasksOnce()
+	h.s.taskMu.Lock()
+	gen3 := h.s.taskGen
+	h.s.taskMu.Unlock()
+	if gen3 != gen2 {
+		t.Fatalf("idle fast path changed gen: %d -> %d", gen2, gen3)
+	}
+
+	// statefile.TextRewritten must invalidate taskSrc so the next poll forces a full scan.
+	statefile.TextRewritten()
+	h.s.taskSrc.mu.Lock()
+	forced := h.s.taskSrc.forceFull
+	h.s.taskSrc.mu.Unlock()
+	if !forced {
+		t.Fatal("statefile.TextRewritten did not set forceFull on taskSrc")
+	}
+	h.s.PollTasksOnce()
+	h.s.taskSrc.mu.Lock()
+	forcedAfter := h.s.taskSrc.forceFull
+	h.s.taskSrc.mu.Unlock()
+	if forcedAfter {
+		t.Fatal("forceFull was not cleared after full scan")
+	}
+}
+
+func TestTaskSourceConvergesEndedRaceCheckWhenRunnerExitsWithoutTouchingMeta(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	tasksDir := filepath.Join(state, "loom", "tasks")
+	dirA := filepath.Join(tasksDir, "r-die-a")
+	dirB := filepath.Join(tasksDir, "r-die-b")
+	for _, d := range []string{dirA, dirB} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cmd := exec.Command("sh", "-c", "read _")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	})
+	pid := cmd.Process.Pid
+	start := providers.ProcessStart(pid)
+	if start == "" {
+		t.Skip("ProcessStart unavailable on this platform")
+	}
+
+	now := time.Now().UTC()
+	members := []string{"a", "b"}
+	metaA := providers.TaskMeta{
+		ID: "r-die-a", Name: "r-die/a", Status: providers.TaskDone, Outcome: providers.OutcomeReportedDone,
+		ProtocolVersion: providers.TaskProtocolVersion,
+		Created:         now, Finished: &now,
+		Coordination: &providers.TaskCoordination{NativeComplete: true},
+		Report:       &providers.TaskReport{Status: "done", Summary: "ok", Verified: []providers.VerifiedStep{{Cmd: "go test", OK: true}}},
+		Check:        &providers.TaskCheck{State: providers.CheckStatePassed, Command: "go test"},
+		Race:         &providers.TaskRace{ID: "r-die", Member: "a", Members: members, Check: "go test"},
+	}
+	metaB := providers.TaskMeta{
+		ID: "r-die-b", Name: "r-die/b", Status: providers.TaskDone, Outcome: providers.OutcomeReportedDone,
+		ProtocolVersion: providers.TaskProtocolVersion,
+		Created:         now, Finished: &now,
+		Coordination: &providers.TaskCoordination{NativeComplete: true},
+		Report:       &providers.TaskReport{Status: "done", Summary: "ok", Verified: []providers.VerifiedStep{{Cmd: "go test", OK: true}}},
+		RunnerPID:    pid, RunnerStart: start,
+		Check: &providers.TaskCheck{State: providers.CheckStateRunning, Command: "go test"},
+		Race:  &providers.TaskRace{ID: "r-die", Member: "b", Members: members, Check: "go test"},
+	}
+	rawA, _ := json.Marshal(metaA)
+	rawB, _ := json.Marshal(metaB)
+	if err := os.WriteFile(filepath.Join(dirA, "meta.json"), rawA, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirB, "meta.json"), rawB, 0600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-5 * time.Second)
+	if err := os.Chtimes(tasksDir, past, past); err != nil {
+		t.Fatal(err)
+	}
+
+	f := newFake(t)
+	h := fakeHarness(t, f, nil)
+	h.targets(t, "", bodyTarget(f.url+"/hook", KindJSON, EventTaskDone, EventTaskFailed))
+	h.s.started = time.Now().Add(-time.Hour)
+
+	// While runner is alive, member b's check is still running: no race summary yet.
+	h.s.PollTasksOnce()
+	waitNone(t, f.ch, 100*time.Millisecond)
+	h.s.taskSrc.mu.Lock()
+	_, activeB := h.s.taskSrc.active["r-die-b"]
+	h.s.taskSrc.mu.Unlock()
+	if !activeB {
+		t.Fatal("expected ended race task with unsettled check to stay in taskSrc.active")
+	}
+
+	// Runner exits without touching meta.json: fast path must detect CheckSettled flip and emit summary.
+	_ = stdin.Close()
+	_ = cmd.Wait()
+	h.s.PollTasksOnce()
+	c := waitOne(t, f.ch)
+	if c.raw["event"] != EventTaskDone || !strings.Contains(fmt.Sprint(c.raw["title"]), "同题对比 r-die") {
+		t.Fatalf("race summary after runner exit: %s", c.body)
+	}
+	h.s.taskSrc.mu.Lock()
+	_, activeAfter := h.s.taskSrc.active["r-die-b"]
+	h.s.taskSrc.mu.Unlock()
+	if activeAfter {
+		t.Fatal("settled race task remained in taskSrc.active")
 	}
 }

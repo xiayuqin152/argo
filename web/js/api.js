@@ -784,7 +784,7 @@ export function createApi(hostClient) {
   restoreRun: (body) => pageLaunch('/api/restore', body),
   restoreDismiss: (body) => req('POST', '/api/restore', body),
   // UD-02: Agents ended by a ptyd restart or upgrade, reopened in their own run.
-  restoreEnded: (ws) => req('GET', `/api/restore/ended?${qs({ ws })}`, undefined, { quiet: true, ...SLOW_READ }),
+  restoreEnded: (ws, signal = null) => req('GET', `/api/restore/ended?${qs({ ws })}`, undefined, { quiet: true, ...SLOW_READ, signal }),
   restoreEndedRun: (body) => pageLaunch('/api/restore/ended', body),
   setFollow: (run, on) => req('PUT', `/api/agents/${enc(run)}/follow`, { on }),
   usageSummary: (days = 7, refresh = false) => req('GET', `/api/usage/summary?${qs({ days, refresh: refresh ? 1 : undefined, tz: pageZone() || undefined })}`, undefined, { quiet: true }),

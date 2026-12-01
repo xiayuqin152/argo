@@ -6,7 +6,9 @@ package server
 import (
 	"cmp"
 	"math"
+	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -1088,6 +1090,10 @@ func buildTeam(m model.Manifest, terminal string, snap model.Snapshot, now time.
 }
 
 func buildTeamWithMetadata(m model.Manifest, terminal string, snap model.Snapshot, now time.Time, project string, metadata map[string]providers.TaskMeta) teamView {
+	return buildTeamView(m, terminal, snap, now, project, metadata, true)
+}
+
+func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now time.Time, project string, metadata map[string]providers.TaskMeta, includeProcess bool) teamView {
 	engine := m.Profile.Engine
 	// The lead's reported directory follows a CwdChanged hook, so links and
 	// file paths resolve against where the agent actually works.
@@ -1098,7 +1104,7 @@ func buildTeamWithMetadata(m model.Manifest, terminal string, snap model.Snapsho
 	v := teamView{
 		Run: m.ID, Terminal: terminal, WS: m.WorkspaceID, CWD: cwd, Engine: engine, Profile: m.Profile.Name, CLI: profileCLI(m.Profile), Leader: m.Leader,
 		Notify: m.Notify, Autonomy: m.Autonomy, Session: providers.BindExplicit(m).SessionID,
-		Status: model.Unknown, Steps: []stepGroup{}, Members: []memberView{}, Tasks: []taskView{}, Changes: []fileView{},
+		Status: model.Unknown, Steps: []stepGroup{}, Members: []memberView{}, Tasks: make([]taskView, 0, len(snap.Tasks)), Changes: []fileView{},
 		Conflicts: []conflictView{}, Overlaps: []overlapView{}, Asks: []askView{}, Effects: []effectView{}, Warnings: []string{}, Revision: snap.Revision, Created: m.Created, Updated: m.Created,
 		ExitCode: snap.ExitCode, EndReason: snap.EndReason, EndMemory: hostres.View(snap.EndMemory), EarlyEnd: earlyEnd(m, snap), endedAt: snap.Ended,
 		HookFailure: newHookFailureView(snap.HookFailure), UserHookFailures: snap.UserHookFailures,
@@ -1111,6 +1117,10 @@ func buildTeamWithMetadata(m model.Manifest, terminal string, snap model.Snapsho
 		v.Fork = &forkRef{Run: m.ForkRunID}
 	}
 	v.HandedTo = m.HandedTo
+	byID := make(map[string]model.Agent, len(snap.Agents))
+	for _, a := range snap.Agents {
+		byID[a.ID] = a
+	}
 	for _, t := range snap.Tasks {
 		if t.Status == model.Complete {
 			v.Done++
@@ -1124,10 +1134,8 @@ func buildTeamWithMetadata(m model.Manifest, terminal string, snap model.Snapsho
 			id = t.ID
 		}
 		member := ""
-		for _, a := range snap.Agents {
-			if a.ID == t.Owner && a.ParentID != "" {
-				member = a.ID
-			}
+		if a, ok := byID[t.Owner]; ok && a.ParentID != "" {
+			member = a.ID
 		}
 		v.Tasks = append(v.Tasks, taskView{ID: id, Title: model.OneLine(t.Title), Owner: t.Owner, Status: t.Status, Description: model.Clean(t.Description), BlockedBy: blocked, Member: member})
 	}
@@ -1147,7 +1155,9 @@ func buildTeamWithMetadata(m model.Manifest, terminal string, snap model.Snapsho
 	v.AutoInputs = snap.AutoInputs[max(0, len(snap.AutoInputs)-autoInputsShown):]
 	if len(snap.Agents) > 0 {
 		lead := snap.Agents[0]
-		v.Process = process(lead, "")
+		if includeProcess {
+			v.Process = process(lead, "")
+		}
 		v.ID = lead.ID
 		v.Status, v.Started, v.Ended, v.Seen = lead.Status, lead.Started, ended(lead), lead.Seen
 		v.Title = agentTitle(m, snap, lead, project)
@@ -1184,10 +1194,6 @@ func buildTeamWithMetadata(m model.Manifest, terminal string, snap model.Snapsho
 	cards := taskCardsWithMetadata(snap, metadata)
 	v.Busy, v.Stuck = busyStuck(snap, now)
 	order, _ := memberOrder(snap)
-	byID := make(map[string]model.Agent, len(snap.Agents))
-	for _, a := range snap.Agents {
-		byID[a.ID] = a
-	}
 	for _, index := range order {
 		if index == 0 {
 			continue
@@ -1331,23 +1337,95 @@ func absolute(path, cwd string) string {
 	return filepath.Join(cwd, path)
 }
 
+type symlinkDir struct {
+	path string
+	ok   bool
+}
+
+// symlinkResolver caches symlink resolution for one request so changedSince
+// avoids repeated EvalSymlinks walks across cards and files in the same dir.
+type symlinkResolver struct {
+	paths map[string]string
+	dirs  map[string]symlinkDir
+}
+
+func (r *symlinkResolver) resolve(raw string) string {
+	clean := filepath.Clean(raw)
+	if r.paths != nil {
+		if resolved, ok := r.paths[clean]; ok {
+			return resolved
+		}
+	} else {
+		r.paths = make(map[string]string)
+	}
+	resolved := clean
+	if runtime.GOOS == "windows" {
+		if real, err := filepath.EvalSymlinks(clean); err == nil {
+			resolved = real
+		}
+		r.paths[clean] = resolved
+		return resolved
+	}
+	base := filepath.Base(clean)
+	if base == "." || base == ".." || base == string(filepath.Separator) {
+		if real, err := filepath.EvalSymlinks(clean); err == nil {
+			resolved = real
+		}
+		r.paths[clean] = resolved
+		return resolved
+	}
+	fi, err := os.Lstat(clean)
+	if err != nil {
+		r.paths[clean] = resolved
+		return resolved
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		if real, err := filepath.EvalSymlinks(clean); err == nil {
+			resolved = real
+		}
+		r.paths[clean] = resolved
+		return resolved
+	}
+	dir := filepath.Dir(clean)
+	if r.dirs == nil {
+		r.dirs = make(map[string]symlinkDir)
+	}
+	rd, cached := r.dirs[dir]
+	if !cached {
+		if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+			rd = symlinkDir{path: realDir, ok: true}
+		}
+		r.dirs[dir] = rd
+	}
+	if rd.ok {
+		resolved = filepath.Join(rd.path, base)
+	}
+	r.paths[clean] = resolved
+	return resolved
+}
+
 // changedSince counts the files edited after at. Agents of one workspace may
 // name a file through different symlinks (macOS /tmp is /private/tmp), so a
 // path counts once by its resolved form; a deleted file keeps its own.
 func changedSince(at time.Time, files []fileView) int {
+	var resolver symlinkResolver
+	return changedSinceWith(at, files, &resolver)
+}
+
+func changedSinceWith(at time.Time, files []fileView, r *symlinkResolver) int {
 	if at.IsZero() {
 		return 0
+	}
+	if r == nil {
+		var local symlinkResolver
+		r = &local
 	}
 	seen := map[string]bool{}
 	for _, f := range files {
 		if !f.At.After(at) {
 			continue
 		}
-		key := filepath.Clean(f.Path)
-		if real, err := filepath.EvalSymlinks(key); err == nil {
-			key = real
-		}
-		seen[key] = true
+		seen[r.resolve(f.Path)] = true
 	}
 	return len(seen)
 }
@@ -1490,19 +1568,24 @@ func buildMemberWithMetadata(m model.Manifest, snap model.Snapshot, id string, m
 }
 
 func process(a model.Agent, dispatch string) []processItem {
-	items := []processItem{}
+	items := make([]processItem, 0, len(a.Entries)+1)
 	var dispatchLine string
 	if dispatch != "" && len(a.Entries) > 0 {
 		dispatchLine = model.OneLine(dispatch)
 	}
 	steps := a.Steps
 	flush := func(until *time.Time) {
-		var block []model.Entry
-		for len(steps) > 0 && (until == nil || !steps[0].Time.After(*until)) {
-			block = append(block, steps[0])
-			steps = steps[1:]
+		n := 0
+		if until == nil {
+			n = len(steps)
+		} else {
+			for n < len(steps) && !steps[n].Time.After(*until) {
+				n++
+			}
 		}
-		if len(block) > 0 {
+		if n > 0 {
+			block := steps[:n:n]
+			steps = steps[n:]
 			items = append(items, processItem{Type: "steps", At: block[0].Time, Steps: block})
 		}
 	}

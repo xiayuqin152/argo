@@ -2,7 +2,7 @@
 // click-through panel (docs/api.md, usage_stats). The data comes from the
 // native Claude/Codex transcripts via GET /api/usage/summary; no chart library
 // is used — the bars are CSS.
-import { h, put, icon, bus, store } from './util.js';
+import { h, morph, icon, bus, store } from './util.js';
 import { app, hostFocused } from './state.js';
 import { apiFor, api } from './api.js';
 import { activeHostID } from './host-client.js';
@@ -45,31 +45,59 @@ let claiming = null;
 let removing = null;
 // The inline price-table editor (feat/usage-by-repo); null when closed.
 let pricingEdit = null;
+const pricingRowKeys = new WeakMap();
+let nextPricingRowId = 0;
+function pricingRowKey(row) {
+  let id = pricingRowKeys.get(row);
+  if (!id) { id = 'pr-' + (++nextPricingRowId); pricingRowKeys.set(row, id); }
+  return id;
+}
+function uniqueKey(used, base) {
+  const k = String(base);
+  if (!used.has(k)) { used.add(k); return k; }
+  let n = 2;
+  while (used.has(`${k}#${n}`)) n++;
+  const out = `${k}#${n}`;
+  used.add(out);
+  return out;
+}
+
+let lastUsageText = null;
+let lastUsageTitle = null;
+function emitUsage() {
+  const text = error ? '今日 —' : usageIndicatorText(summary);
+  const title = error ? '用量统计读取失败：' + error : usageIndicatorTitle(summary);
+  if (text === lastUsageText && title === lastUsageTitle) return;
+  lastUsageText = text;
+  lastUsageTitle = title;
+  bus.emit('usage');
+}
 
 const usagePoller = createVisiblePoller({
   load: () => {
     if (!panel && app.settings.usageIndicator === false) return Promise.resolve({ skipped: true });
     const includeUpstream = !!panel;
-    const read = { my: ++seq, hostID: activeHostID(), force: forceNext, includeUpstream };
+    const requestDays = panel ? days : 1;
+    const read = { my: ++seq, hostID: activeHostID(), force: forceNext, includeUpstream, requestDays };
     activeRead = read;
     forceNext = false;
     const client = apiFor(read.hostID);
-    return usageLoadPair(client, days, read.force, { includeUpstream }).then((result) => ({ ...result, read }));
+    return usageLoadPair(client, requestDays, read.force, { includeUpstream }).then((result) => ({ ...result, read }));
   },
   onData: (payload) => {
     if (payload?.skipped) return null;
     const { data, health, healthError, read } = payload;
     if (read !== activeRead || read.my !== seq || !hostFocused(read.hostID)) return null;
-    // A range switched while this read was in flight: read the chosen range
-    // now instead of showing the old one.
-    if (data?.days !== days) { forceNext = true; return 0; }
+    // A range switched while this read was in flight (or a closed-panel 1-day
+    // read landed after the panel opened): read the chosen range now.
+    if (panel && data?.days !== days) { forceNext = true; return 0; }
     summary = data;
     if (read.includeUpstream) {
       upstream = health;
       upstreamError = healthError;
     }
     error = '';
-    bus.emit('usage');
+    emitUsage();
     panel?.render();
     if (data?.scanning) { forceNext = true; return 1200; }
     return null;
@@ -78,7 +106,7 @@ const usagePoller = createVisiblePoller({
     const read = activeRead;
     if (!read || read.my !== seq || !hostFocused(read.hostID)) return null;
     error = e?.message || String(e);
-    bus.emit('usage');
+    emitUsage();
     panel?.render();
     return null;
   },
@@ -109,7 +137,9 @@ function metric(label, value, title) {
 }
 
 function barChart(data) {
-  return h('div.us-days', { style: { gridTemplateColumns: `repeat(${data.length}, minmax(0, 1fr))` } }, data.map((d) => h('div.us-day', {
+  const used = new Set();
+  return h('div.us-days', { style: { gridTemplateColumns: `repeat(${data.length}, minmax(0, 1fr))` } }, data.map((d, i) => h('div.us-day', {
+    key: uniqueKey(used, d.date || ('day-' + i)),
     title: `${d.date}：Token ${d.tokens} · ${d.requests} 次请求${d.cost != null ? ` · ${formatCost(d.cost, summary.pricing?.currency)}${d.costPartial ? '（部分）' : ''}` : ''}`,
   }, h('div.us-bar-wrap', h('i.us-bar', { style: { height: d.height + '%' } })),
   h('span.us-day-label', d.label || '\u00a0'))));
@@ -119,11 +149,12 @@ function rowTitle(r) {
   return `${r.name}：Token ${r.tokens} · ${r.requests} 次请求${r.cost != null ? ` · ${formatCost(r.cost, summary.pricing?.currency)}${r.costPartial ? '（部分）' : ''}` : ''}`;
 }
 
-function rankRow(r, { tag = null, onclick = null, extra = null } = {}) {
+function rankRow(r, { key, tag = null, onclick = null, extra = null } = {}) {
   const head = h('div.us-rank-head', h('span.us-rank-name', r.name), tag, h('span.us-rank-val', r.tokens));
   const bar = h('div.us-rank-bar', h('i', { style: { width: r.share + '%' } }));
-  if (!onclick) return h('div.us-rank-row', { title: rowTitle(r) }, head, bar, extra);
-  return h('div.us-rank-row', h('button.us-rank-open', { type: 'button', title: rowTitle(r), 'aria-expanded': extra ? 'true' : undefined, onclick }, head, bar), extra);
+  const props = key !== undefined ? { key } : {};
+  if (!onclick) return h('div.us-rank-row', { ...props, title: rowTitle(r) }, head, bar, extra);
+  return h('div.us-rank-row', props, h('button.us-rank-open', { type: 'button', title: rowTitle(r), 'aria-expanded': extra ? 'true' : undefined, onclick }, head, bar), extra);
 }
 
 // moreToggle shows every row of a ranking, or the top n again.
@@ -136,8 +167,9 @@ function moreToggle(key, count, n) {
 
 function rankColumn(key, title, rows, rowOptions = () => ({})) {
   const list = rankRows(rows, expanded.has(key) ? Infinity : 5, withCache);
-  return h('div.us-rank', h('h4', title),
-    list.length ? list.map((r) => rankRow(r, rowOptions(r))) : h('p.us-none', '暂无数据'),
+  const used = new Set();
+  return h('div.us-rank', { key: 'col-' + key }, h('h4', title),
+    list.length ? list.map((r) => rankRow(r, { key: uniqueKey(used, r.row.name ?? r.name), ...rowOptions(r) })) : h('p.us-none', '暂无数据'),
     moreToggle(key, (rows || []).length, 5));
 }
 
@@ -152,9 +184,10 @@ function workspaceRowOptions(r) {
 function otherList() {
   const rows = summary.byOther || [];
   const list = rankRows(rows, expanded.has('other') ? Infinity : 5, withCache);
+  const used = new Set();
   return h('div.us-other',
     rows.some((r) => r.repo) ? h('h5.us-other-title', '按仓库') : null,
-    list.map((r) => otherItem(r)),
+    list.map((r) => otherItem(r, uniqueKey(used, (r.row.repo ? 'repo:' : 'dir:') + (r.row.path || r.name)))),
     moreToggle('other', rows.length, 5));
 }
 
@@ -162,7 +195,7 @@ function otherLastDay(row) {
   return (row.children || []).reduce((max, c) => (c.lastDay > max ? c.lastDay : max), '');
 }
 
-function otherItem(r) {
+function otherItem(r, itemKey) {
   const children = r.row.children || [];
   const key = 'other:' + r.row.path;
   const open = expanded.has(key);
@@ -175,7 +208,7 @@ function otherItem(r) {
     : h('span.us-rank-name', r.name);
   const last = otherLastDay(r.row);
   const title = `${r.row.path || r.name}\n${rowTitle(r)}${last ? ` · 最后活动 ${last}` : ''}`;
-  return h('div.us-other-item',
+  return h('div.us-other-item', { key: itemKey },
     h('div.us-other-row', { title },
       name, h('span.us-rank-val', r.tokens),
       r.row.addable ? h('button.us-add', { type: 'button', title: `把 ${r.row.path} 添加为项目，之后它的用量单独成行`, onclick: () => addProject(r.row) }, '添加为项目') : null),
@@ -185,7 +218,9 @@ function otherItem(r) {
 function otherChildren(r) {
   const key = 'other:' + r.row.path;
   if (!expanded.has(key)) return null;
+  const used = new Set();
   return h('div.us-other-children', (r.row.children || []).map((c) => h('div.us-other-child', {
+    key: uniqueKey(used, c.path || c.name),
     title: `${c.path}：Token ${formatTokens(metricOf(c, withCache)) || '0'}${c.lastDay ? ` · 最后活动 ${c.lastDay}` : ''}`,
   }, h('span.us-rank-name', c.name),
   h('span.us-other-last', c.lastDay ? `最后活动 ${c.lastDay.slice(5)}` : ''),
@@ -265,10 +300,12 @@ function claimPercent(row, model) {
 function claimEditor(row) {
   const current = claiming;
   const profiles = current.profiles || [];
+  const usedModels = new Set();
+  const usedProfiles = new Set(['']);
   return h('div.us-claim',
     h('p.us-claim-note', '按完整模型名归到一个包装 CLI；同一模型不能归到多个 CLI。占比按四项 Token 合计。'),
     h('div.us-claim-models', { role: 'radiogroup', 'aria-label': '要认领的模型' },
-      row.claim.models.slice(0, 5).map((m) => h('label.us-claim-model',
+      row.claim.models.slice(0, 5).map((m) => h('label.us-claim-model', { key: uniqueKey(usedModels, 'claim-model-' + m.name) },
         h('input', { type: 'radio', name: 'us-claim-model', value: m.name, checked: current.model === m.name, disabled: current.saving, onchange: () => { current.model = m.name; } }),
         h('code.us-claim-model-name', m.name),
         h('span.us-claim-share', claimPercent(row, m))))),
@@ -277,8 +314,8 @@ function claimEditor(row) {
       const save = panel?.body.querySelector('.us-claim-save');
       if (save) save.disabled = current.saving || !current.model || !current.command || !current.profiles;
     } },
-      h('option', { value: '' }, '选择 CLI'),
-      profiles.map((p) => h('option', { value: p.command, selected: current.command === p.command },
+      h('option', { key: '', value: '' }, '选择 CLI'),
+      profiles.map((p) => h('option', { key: uniqueKey(usedProfiles, p.command), value: p.command, selected: current.command === p.command },
         p.name === p.command ? p.name : `${p.name}（${p.command}）`))),
     current.error ? h('p.us-error.us-claim-error', { role: 'alert' }, current.error) : null,
     h('button.btn.sm.us-claim-save', { type: 'button', disabled: current.saving || !current.model || !current.command || !current.profiles, onclick: () => saveClaim() },
@@ -379,11 +416,11 @@ function revealPricing() {
 
 function pricingEditor() {
   const current = pricingEdit;
-  if (current.loading) return h('div.us-pricing', h('p.us-pricing-hint', '正在读取价格表…'));
-  if (!current.rows || current.warnings.length) return h('div.us-pricing',
+  if (current.loading) return h('div.us-pricing', { key: 'pricing-loading' }, h('p.us-pricing-hint', '正在读取价格表…'));
+  if (!current.rows || current.warnings.length) return h('div.us-pricing', { key: 'pricing-error' },
     h('p.us-pricing-error', { role: 'alert' }, '读取价格表失败：' + (current.error || current.warnings.join('；'))),
     h('button.btn.sm.us-pricing-retry', { type: 'button', onclick: () => { pricingEdit = null; openPricingEditor(); } }, '重试'));
-  return h('div.us-pricing', { dataset: { key: 'usage-pricing' } },
+  return h('div.us-pricing', { key: 'pricing-form', dataset: { key: 'usage-pricing' } },
     h('div.us-pricing-head',
       h('span.us-pricing-title', '单价（每百万 token）'),
       h('label.us-pricing-currency-field', h('span', '币种'),
@@ -408,7 +445,7 @@ function pricingRow(row, index) {
       type: 'number', min: '0', step: 'any', inputmode: 'decimal', value: row[key], disabled: pricingEdit?.saving,
       oninput: (e) => { row[key] = e.target.value; pricingEdit.error = ''; },
     }));
-  return h('div.us-pricing-row', { dataset: { key: 'usage-price-row-' + index } },
+  return h('div.us-pricing-row', { key: pricingRowKey(row), dataset: { key: 'usage-price-row-' + index } },
     h('input.us-pricing-model', {
       type: 'text', value: row.model, title: row.model, placeholder: '模型名', 'aria-label': '模型名', disabled: pricingEdit?.saving,
       oninput: (e) => { row.model = e.target.value; },
@@ -489,7 +526,7 @@ async function savePricing() {
 
 function rangeSwitch() {
   return h('div.us-days-switch', { role: 'group', 'aria-label': '时间范围' }, PANEL_DAYS.map(([d, label]) =>
-    h('button.us-range-btn' + (d === days ? '.on' : ''), { type: 'button', 'aria-pressed': d === days ? 'true' : 'false', onclick: () => setDays(d) }, label)));
+    h('button.us-range-btn' + (d === days ? '.on' : ''), { key: 'range-' + d, type: 'button', 'aria-pressed': d === days ? 'true' : 'false', onclick: () => setDays(d) }, label)));
 }
 
 function setDays(d) {
@@ -550,8 +587,9 @@ export function upstreamHourly(upstream) {
 }
 
 function upstreamRankColumn(title, rows, showRate) {
-  return h('div.us-up-rank', h('h4', title), rows?.length
-    ? rows.slice(0, 5).map((r) => h('div.us-up-rank-row',
+  const used = new Set();
+  return h('div.us-up-rank', { key: title }, h('h4', title), rows?.length
+    ? rows.slice(0, 5).map((r) => h('div.us-up-rank-row', { key: uniqueKey(used, r.name) },
       h('span.us-up-rank-name', { title: r.name }, r.label || r.name),
       h('span.us-up-rank-value', `${r.errors} 次 / ${r.sessions} 会话${showRate ? ` · ${r.errorRate.toFixed(1)}%` : ''}`)))
     : h('p.us-none', '暂无错误'));
@@ -561,7 +599,7 @@ function upstreamSection() {
   if (!upstream) {
     const notice = upstreamNotice(null, upstreamError);
     if (!notice) return null;
-    return h('section.us-section.us-upstream',
+    return h('section.us-section.us-upstream', { key: 'upstream-notice' },
       h('div.us-section-head', h('h3', '上游健康'), h('span.us-range', '原生错误记录 · 不调用模型')),
       notice.kind === 'upgrade'
         ? h('p.us-none', notice.text)
@@ -569,18 +607,20 @@ function upstreamSection() {
   }
   const hourly = upstreamHourly(upstream);
   const max = Math.max(1, ...hourly.hours.map((h) => h.errors));
-  const chart = hourly.hasErrors ? h('div.us-up-chart', { role: 'img', 'aria-label': '最近 24 小时上游错误，按类别堆叠' }, hourly.hours.map((hour) =>
-    h('div.us-up-hour', { title: `${hour.at}：${hour.errors} 次上游错误` },
+  const usedHours = new Set();
+  const chart = hourly.hasErrors ? h('div.us-up-chart', { role: 'img', 'aria-label': '最近 24 小时上游错误，按类别堆叠' }, hourly.hours.map((hour, idx) =>
+    h('div.us-up-hour', { key: uniqueKey(usedHours, hour.at || ('h-' + idx)), title: `${hour.at}：${hour.errors} 次上游错误` },
       h('div.us-up-stack', UPSTREAM_KINDS.map((kind, i) => {
         const count = hour.byKind?.[kind] || 0;
         return count ? h('i.us-up-kind-' + i, { style: { height: `${count * 100 / max}%` }, title: `${kind} ${count}` }) : null;
       }))))) : null;
   const selected = upstream.errors > 0;
+  const usedLegend = new Set();
   return h('section.us-section.us-upstream',
     h('div.us-section-head', h('h3', '上游健康'), h('span.us-range', '原生错误记录 · 不调用模型')),
     h('div.us-up-summary', `${upstream.errors} 次错误 · 错误率 ${upstream.errorRate.toFixed(1)}%（近 ${upstream.days} 天）${!selected && hourly.hasErrors ? `；近 24 小时 ${hourly.errors} 次` : ''}`),
     chart,
-    hourly.hasErrors ? h('div.us-up-legend', hourly.kinds.map((r) => h('span', h('i.us-up-kind-' + r.index), `${r.label} ${r.errors}`))) : null,
+    hourly.hasErrors ? h('div.us-up-legend', hourly.kinds.map((r) => h('span', { key: uniqueKey(usedLegend, r.name) }, h('i.us-up-kind-' + r.index), `${r.label} ${r.errors}`))) : null,
     !selected && !hourly.hasErrors ? h('p.us-none', '这段时间没有上游错误') : null,
     selected ? h('div.us-up-ranks',
       upstreamRankColumn('按错误类别', upstream.byKind, false),
@@ -589,32 +629,36 @@ function upstreamSection() {
 }
 
 function usageDetails(key, title, openSections, ...children) {
-  return h('details.us-details', { dataset: { key }, open: openSections.has(key) },
+  return h('details.us-details', { key, dataset: { key }, open: openSections.has(key) },
     h('summary', { tabindex: '0' }, title), ...children);
 }
 
 function renderBody(body, openSections) {
-  body.textContent = '';
   const burst = upstream?.burst;
-  const burstAlert = burst ? h('p.us-up-burst', { role: 'alert' }, burst.text + '；多个会话同类错误，优先检查共享上游') : null;
+  const burstAlert = burst ? h('p.us-up-burst', { key: 'burst', role: 'alert' }, burst.text + '；多个会话同类错误，优先检查共享上游') : null;
   if (error) {
-    put(body, burstAlert, h('p.us-error', { role: 'alert' }, '读取用量失败：' + error),
-      h('button.btn.sm', { type: 'button', onclick: () => load(true) }, '重试'));
+    morph(body, [
+      burstAlert,
+      h('p.us-error', { key: 'err', role: 'alert' }, '读取用量失败：' + error),
+      h('button.btn.sm', { key: 'retry', type: 'button', onclick: () => load(true) }, '重试'),
+    ], { hold: 'none' });
     return;
   }
   if (!summary) {
-    put(body, burstAlert, h('p.us-loading', '正在读取本地 transcript…'));
+    morph(body, [burstAlert, h('p.us-loading', { key: 'loading' }, '正在读取本地 transcript…')], { hold: 'none' });
     return;
   }
-  const empty = emptyUsage(summary);
-  if (empty) { put(body, burstAlert, emptyBlock(empty, openSections)); return; }
+  const showingEmpty = !!body.querySelector('.us-empty');
+  const empty = (summary.days === days || showingEmpty) ? emptyUsage(summary) : null;
+  if (empty) { morph(body, [burstAlert, emptyBlock(empty, openSections)], { hold: 'none' }); return; }
   const today = todayOf(summary);
   const scanning = summary.scanning;
   const cost = today?.cost;
   const hit = cacheHitPercent(today);
   const caliber = withCache ? '含缓存读' : '不含缓存读';
-  put(body,
-    h('section.us-today',
+  const usedAgents = new Set();
+  morph(body, [
+    h('section.us-today', { key: 'today' },
       h('div.us-today-main', { title: withCache ? '未缓存输入 + 输出 + 缓存读 + 缓存写' : '未缓存输入 + 输出 + 缓存写；缓存读见用量明细' },
         h('div.us-big', formatTokens(metricOf(today, withCache)) || '0'),
         h('div.us-cap', `今日 Token（${caliber}）`),
@@ -642,8 +686,9 @@ function renderBody(body, openSections) {
           rankColumn('ws', '按工作区', summary.byWorkspace, workspaceRowOptions))),
       (summary.byAgent || []).length ? h('section.us-section.us-agents',
         h('h3', '按 Agent'),
-        h('div.us-rank', rankRows(summary.byAgent, expanded.has('agent') ? Infinity : 10, withCache).map((r) => rankRow(r, agentRowOptions(r))),
-          moreToggle('agent', summary.byAgent.length, 10))) : null),
+        h('div.us-rank', rankRows(summary.byAgent, expanded.has('agent') ? Infinity : 10, withCache).map((r, i) =>
+          rankRow(r, { key: uniqueKey(usedAgents, r.row.kind === 'agent' ? 'run:' + r.row.run : 'ext:' + (r.row.name + '#' + i)), ...agentRowOptions(r) })),
+        moreToggle('agent', summary.byAgent.length, 10))) : null),
     // A failed/unsupported upstream read stays visible without opening any
     // details. Successful historical data is available on demand.
     upstream ? usageDetails('usage-upstream', '上游明细', openSections, upstreamSection()) : upstreamSection(),
@@ -662,14 +707,14 @@ function renderBody(body, openSections) {
           ? h('details.us-warnings', { dataset: { key: 'usage-warnings' }, open: openSections.has('usage-warnings') },
             h('summary', { tabindex: '0' }, `警告（${summary.warnings.length}）`), h('ul', summary.warnings.map((w) => h('li', w))))
           : null)),
-  );
+  ], { hold: 'none' });
 }
 
 // WOW-08: nothing in the range — one block with the reason, the directories
 // that were read and where to set up a CLI; the range switch stays so a
 // longer range is one click away.
 function emptyBlock(e, openSections) {
-  return h('section.us-empty',
+  return h('section.us-empty', { key: 'empty' },
     h('div.us-section-head', rangeSwitch()),
     h('div.us-empty-body',
       h('span.us-empty-icon', { 'aria-hidden': 'true' }, icon('chart')),
@@ -773,7 +818,7 @@ bus.on('conn', (state) => { if (state === 'ok' && error) load(true); });
 // The totals are the focused host's: drop the old host's and read the new one's.
 bus.on('host', () => {
   seq++; summary = null; upstream = null; upstreamError = null; error = ''; activeRead = null; claiming = null; removing = null; pricingEdit = null;
-  bus.emit('usage'); panel?.render();
+  emitUsage(); panel?.render();
   load(true);
 });
 

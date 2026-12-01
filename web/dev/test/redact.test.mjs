@@ -18,3 +18,23 @@ test('a private key can be masked repeatedly without growing its marker', () => 
   assert.equal(redactText(masked), masked);
   assert.equal(redactText(redactText(masked)), masked);
 });
+
+test('prefilters and Uint8Array entropy scan preserve edge-case behavior', () => {
+  // Query parameter ?t= and &t= are masked; standalone 't' is untouched.
+  assert.equal(redactText('https://example.com/a?t=Abc123xyz'), 'https://example.com/a?t=***');
+  assert.equal(redactText('https://example.com/a?x=1&T=Abc123xyz'), 'https://example.com/a?x=1&T=***');
+  assert.equal(redactText('text test total t=Abc123xyz'), 'text test total t=Abc123xyz');
+
+  // High-entropy assignment narrows [a, b] and re-slices; trailing slash does not overshoot.
+  assert.equal(redactText('MY_SECRET_VAL=AbCdEf123456GhIjKl7890'), 'MY_SECRET_VAL=***');
+  assert.equal(redactText('dir/AbCdEf123456GhIjKl7890/'), 'dir/***/');
+  assert.equal(redactText('foo/bar/AbCdEf123456GhIjKl7890/ trailing/slash'), 'foo/bar/***/ trailing/slash');
+
+  // Structural CLI flags keep exact order and case sensitivity.
+  assert.equal(redactText('mysql -u root -pSecret123 && redis-cli -a RedisPass9 && docker login -p DockPass9'),
+    'mysql -u root -p*** && redis-cli -a *** && docker login -p ***');
+
+  // One-time code prefilter accepts mixed-case "CODE" and Chinese "验证码".
+  assert.equal(redactText('Verification CODE: 482910'), 'Verification CODE: ***');
+  assert.equal(redactText('验证码：918273'), '验证码：***');
+});

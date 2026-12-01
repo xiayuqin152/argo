@@ -129,24 +129,30 @@ func (ix *Index) vaultScannedFrom(prevStates, next map[string]*fileState) {
 	}
 }
 func (ix *Index) publishVault(states map[string]*fileState) {
-	byID := map[string]Session{}
+	list := make([]Session, 0, len(states))
+	seen := make(map[sourceKey]int, len(states))
 	for _, st := range states {
 		if !safeID(st.ID) || !st.Root {
 			continue
 		}
 		s := projectSession(st, nativeTitle(st))
-		byID[SessionSource(s)] = s
-	}
-	list := make([]Session, 0, len(byID))
-	for _, s := range byID {
+		key := sessionSourceKey(s)
+		if idx, exists := seen[key]; exists {
+			list[idx] = s
+			continue
+		}
+		seen[key] = len(list)
 		list = append(list, s)
 	}
 	sort.Slice(list, func(i, j int) bool {
 		if !list[i].Updated.Equal(list[j].Updated) {
 			return list[i].Updated.After(list[j].Updated)
 		}
-		if a, b := list[i].Engine+"\x00"+list[i].ID, list[j].Engine+"\x00"+list[j].ID; a != b {
-			return a < b
+		if list[i].Engine != list[j].Engine {
+			return list[i].Engine < list[j].Engine
+		}
+		if list[i].ID != list[j].ID {
+			return list[i].ID < list[j].ID
 		}
 		return SessionSource(list[i]) < SessionSource(list[j])
 	})
