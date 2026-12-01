@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -274,10 +275,14 @@ func Manifest(id string) (model.Manifest, error) {
 	return readManifest(id, false)
 }
 
-// ManifestReadOnly shares the identity decoder without migration, cache or
-// global health writes during scoped identity and receipt queries.
+// ManifestReadOnly shares the identity decoder without migration, ordinary
+// cache or global health writes during scoped identity and receipt queries.
 func ManifestReadOnly(id string) (model.Manifest, error) {
-	return readManifest(id, true)
+	dir, err := Dir(id)
+	if err != nil {
+		return model.Manifest{}, err
+	}
+	return cachedManifestFrom(&readOnlyListed, filepath.Join(dir, "manifest.json"), id, nil, true)
 }
 
 func readManifest(id string, readOnly bool) (model.Manifest, error) {
@@ -432,7 +437,10 @@ func listChecked(readOnly bool) ([]model.Manifest, []*CorruptError, error) {
 	}
 	entries, err := os.ReadDir(root)
 	if os.IsNotExist(err) {
-		if !readOnly {
+		if readOnly {
+			readOnlyListed.forget(nil)
+		} else {
+			listed.forget(nil)
 			noteUnreadable(nil)
 		}
 		return nil, nil, nil
@@ -443,19 +451,15 @@ func listChecked(readOnly bool) ([]model.Manifest, []*CorruptError, error) {
 	var runs []model.Manifest
 	var broken []*CorruptError
 	seen := map[string]bool{}
-	if !readOnly {
-		defer listed.forget(seen)
+	cache := &listed
+	if readOnly {
+		cache = &readOnlyListed
 	}
 	for _, e := range entries {
 		if !e.IsDir() || !validID.MatchString(e.Name()) {
 			continue
 		}
-		var m model.Manifest
-		if readOnly {
-			m, err = ManifestReadOnly(e.Name())
-		} else {
-			m, err = cachedManifest(root, e.Name(), seen)
-		}
+		m, err := cachedManifestFrom(cache, filepath.Join(root, e.Name(), "manifest.json"), e.Name(), seen, readOnly)
 		if errors.Is(err, os.ErrNotExist) {
 			// Create makes the directory first and writes the manifest after:
 			// a run exists once its manifest does. Failing here would make
@@ -474,6 +478,7 @@ func listChecked(readOnly bool) ([]model.Manifest, []*CorruptError, error) {
 		}
 		runs = append(runs, m)
 	}
+	cache.forget(seen)
 	sort.Slice(runs, func(i, j int) bool { return runs[i].Created.After(runs[j].Created) })
 	if !readOnly {
 		noteUnreadable(broken)
@@ -488,6 +493,16 @@ func listChecked(readOnly bool) ([]model.Manifest, []*CorruptError, error) {
 // place changes its modification time or size.
 var listed = manifestCache{runs: map[string]listedRun{}}
 
+// readOnlyListed is the dedicated stat-validated cache for read-only manifest
+// observations (ManifestReadOnly / ListReadOnly), strictly isolated from
+// listed, unreadable, and statefile.Warnings().
+var readOnlyListed = manifestCache{runs: map[string]listedRun{}}
+
+var _ = statefile.OnTextRewritten(func() {
+	listed.clear()
+	readOnlyListed.clear()
+})
+
 type manifestCache struct {
 	sync.Mutex
 	runs map[string]listedRun // by manifest path
@@ -496,6 +511,12 @@ type manifestCache struct {
 type listedRun struct {
 	file os.FileInfo
 	m    model.Manifest
+}
+
+func (l *manifestCache) clear() {
+	l.Lock()
+	defer l.Unlock()
+	clear(l.runs)
 }
 
 // forget drops the runs a listing no longer found.
@@ -509,36 +530,81 @@ func (l *manifestCache) forget(seen map[string]bool) {
 	}
 }
 
-// cachedManifest is Manifest(id) from listed when its file is unchanged.
-// An unreadable manifest is never kept: it is read again next time.
-func cachedManifest(root, id string, seen map[string]bool) (model.Manifest, error) {
-	path := filepath.Join(root, id, "manifest.json")
-	seen[path] = true
+func sameManifestFile(a, b os.FileInfo) bool {
+	return a.Mode().IsRegular() &&
+		a.Mode() == b.Mode() &&
+		os.SameFile(a, b) &&
+		a.ModTime().Equal(b.ModTime()) &&
+		a.Size() == b.Size() &&
+		sameFileCtime(a, b)
+}
+
+// cachedManifestFrom reads id's manifest from cache when its file is unchanged.
+// An unreadable, missing or non-regular manifest is never kept: stale entries
+// are deleted so repairs and corruptions reflect immediately.
+func cachedManifestFrom(cache *manifestCache, path, id string, seen map[string]bool, readOnly bool) (model.Manifest, error) {
+	if seen != nil {
+		seen[path] = true
+	}
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() {
-		return Manifest(id) // missing or not a file: Manifest says which
+		cache.Lock()
+		delete(cache.runs, path)
+		cache.Unlock()
+		return readManifest(id, readOnly) // missing or not a file: readManifest says which
 	}
-	listed.Lock()
-	c, ok := listed.runs[path]
-	listed.Unlock()
-	if ok && os.SameFile(c.file, info) && c.file.ModTime().Equal(info.ModTime()) && c.file.Size() == info.Size() {
+	cache.Lock()
+	c, ok := cache.runs[path]
+	cache.Unlock()
+	if ok && sameManifestFile(c.file, info) {
 		return copyManifest(c.m), nil
 	}
-	m, err := Manifest(id)
-	listed.Lock()
+	m, err := readManifest(id, readOnly)
+	cache.Lock()
 	if err == nil {
 		// Stat came first: a file replaced since is read again next time.
-		listed.runs[path] = listedRun{info, copyManifest(m)}
+		cache.runs[path] = listedRun{info, copyManifest(m)}
 	} else {
-		delete(listed.runs, path)
+		delete(cache.runs, path)
 	}
-	listed.Unlock()
+	cache.Unlock()
 	return m, err
 }
 
 // copyManifest keeps the cached value out of the callers' reach.
 func copyManifest(m model.Manifest) model.Manifest {
 	m.Profile.Args = slices.Clone(m.Profile.Args)
+	m.Profile.Models = slices.Clone(m.Profile.Models)
+	m.Profile.FallbackModels = slices.Clone(m.Profile.FallbackModels)
+	if m.LeadPrompt != nil {
+		lp := *m.LeadPrompt
+		m.LeadPrompt = &lp
+	}
+	if m.HandedTo != nil {
+		h := *m.HandedTo
+		m.HandedTo = &h
+	}
+	if m.Budget != nil {
+		b := *m.Budget
+		b.Notified = maps.Clone(b.Notified)
+		if b.Notice != nil {
+			n := *b.Notice
+			b.Notice = &n
+		}
+		m.Budget = &b
+	}
+	if m.CodexContext != nil {
+		cc := *m.CodexContext
+		if cc.WindowTokens != nil {
+			v := *cc.WindowTokens
+			cc.WindowTokens = &v
+		}
+		if cc.AutoCompactTokens != nil {
+			v := *cc.AutoCompactTokens
+			cc.AutoCompactTokens = &v
+		}
+		m.CodexContext = &cc
+	}
 	return m
 }
 

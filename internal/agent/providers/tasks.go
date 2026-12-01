@@ -9,8 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -349,13 +351,19 @@ func ReadTaskLimited(id string, limit int64) (TaskMeta, int64, error) {
 // All three reads share version decoding and outcome projection. Inbox uses
 // quiet reads; bounded search retains its regular-file and byte accounting.
 func readTask(id string, readOnly bool, limit int64) (TaskMeta, int64, error) {
-	var t TaskMeta
 	path, err := TaskFile(id, "meta.json")
 	if err != nil {
-		return t, 0, err
+		return TaskMeta{}, 0, err
 	}
+	t, _, n, err := taskReadPath(path, readOnly, limit)
+	return t, n, err
+}
+
+func taskReadPath(path string, readOnly bool, limit int64) (TaskMeta, statefile.Doc, int64, error) {
+	var t TaskMeta
 	var doc statefile.Doc
 	var n int64
+	var err error
 	if readOnly {
 		doc, err = taskKind.LoadReadOnly(path)
 	} else if limit > 0 {
@@ -364,16 +372,250 @@ func readTask(id string, readOnly bool, limit int64) (TaskMeta, int64, error) {
 		doc, err = taskKind.Load(path)
 	}
 	if err != nil {
-		return t, n, err
+		return t, doc, n, err
 	}
 	if doc.Data == nil {
-		return t, n, os.ErrNotExist
+		return t, doc, n, os.ErrNotExist
 	}
 	if err := json.Unmarshal(doc.Data, &t); err != nil {
-		return t, n, &statefile.UnreadableError{Kind: taskKind, Path: path, Err: err, ReadOnly: readOnly}
+		return t, doc, n, &statefile.UnreadableError{Kind: taskKind, Path: path, Err: err, ReadOnly: readOnly}
 	}
 	t.Outcome = taskOutcome(t)
-	return t, n, nil
+	return t, doc, n, nil
+}
+
+type taskMetaCacheEntry struct {
+	stamp string
+	meta  TaskMeta
+}
+
+type taskMetaCache struct {
+	mu    sync.Mutex
+	tasks map[string]taskMetaCacheEntry
+}
+
+func (c *taskMetaCache) get(path, stamp string) (TaskMeta, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.tasks[path]; ok && entry.stamp == stamp {
+		return taskCloneMeta(entry.meta), true
+	}
+	return TaskMeta{}, false
+}
+
+func (c *taskMetaCache) set(path, stamp string, meta TaskMeta) {
+	cloned := taskCloneMeta(meta)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tasks == nil {
+		c.tasks = map[string]taskMetaCacheEntry{}
+	}
+	c.tasks[path] = taskMetaCacheEntry{stamp: stamp, meta: cloned}
+}
+
+func (c *taskMetaCache) delete(path string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.tasks, path)
+}
+
+func (c *taskMetaCache) forget(seen map[string]bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(seen) == 0 {
+		clear(c.tasks)
+		return
+	}
+	for path := range c.tasks {
+		if !seen[path] {
+			delete(c.tasks, path)
+		}
+	}
+}
+
+func (c *taskMetaCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.tasks)
+}
+
+var (
+	taskListedCache         taskMetaCache
+	taskReadOnlyListedCache taskMetaCache
+)
+
+var _ = statefile.OnTextRewritten(func() {
+	taskListedCache.clear()
+	taskReadOnlyListedCache.clear()
+})
+
+func taskFileStamp(info os.FileInfo) string {
+	return fmt.Sprintf("%s/%o", taskMetaStamp(info), info.Mode())
+}
+
+func taskCachedMeta(path string, readOnly bool, seen map[string]bool) (TaskMeta, error) {
+	if seen != nil {
+		seen[path] = true
+	}
+	cache := &taskListedCache
+	if readOnly {
+		cache = &taskReadOnlyListedCache
+	}
+	info, statErr := os.Stat(path)
+	stamp := ""
+	if statErr == nil && info.Mode().IsRegular() {
+		stamp = taskFileStamp(info)
+		if cached, ok := cache.get(path, stamp); ok {
+			return cached, nil
+		}
+	}
+	t, doc, _, err := taskReadPath(path, readOnly, 0)
+	if err == nil && statErr == nil && info.Mode().IsRegular() && doc.Data != nil && doc.Warning == nil && !doc.ReadOnly {
+		cache.set(path, stamp, t)
+	} else {
+		cache.delete(path)
+	}
+	return t, err
+}
+
+func taskCloneStringPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func taskCloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func taskCloneTimePtr(p *time.Time) *time.Time {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func taskCloneReport(r *TaskReport) *TaskReport {
+	if r == nil {
+		return nil
+	}
+	out := *r
+	out.Changed = slices.Clone(r.Changed)
+	out.Commits = slices.Clone(r.Commits)
+	out.Verified = slices.Clone(r.Verified)
+	out.Assumptions = slices.Clone(r.Assumptions)
+	out.Blockers = slices.Clone(r.Blockers)
+	return &out
+}
+
+func taskCloneMessage(m TaskMessage) TaskMessage {
+	out := m
+	if m.Question != nil {
+		q := *m.Question
+		out.Question = &q
+	}
+	out.Blockers = slices.Clone(m.Blockers)
+	out.Report = taskCloneReport(m.Report)
+	out.Artifacts = slices.Clone(m.Artifacts)
+	return out
+}
+
+func taskCloneMeta(t TaskMeta) TaskMeta {
+	if t.Coordination != nil {
+		c := *t.Coordination
+		if c.Progress != nil {
+			p := taskCloneMessage(*c.Progress)
+			c.Progress = &p
+		}
+		if c.Messages != nil {
+			msgs := make([]TaskMessage, len(c.Messages))
+			for i, m := range c.Messages {
+				msgs[i] = taskCloneMessage(m)
+			}
+			c.Messages = msgs
+		}
+		t.Coordination = &c
+	}
+	t.ParentTaskID = taskCloneStringPtr(t.ParentTaskID)
+	t.Level = taskCloneIntPtr(t.Level)
+	if t.Worktree != nil {
+		w := *t.Worktree
+		w.RemovedAt = taskCloneTimePtr(w.RemovedAt)
+		w.Sparse = slices.Clone(w.Sparse)
+		t.Worktree = &w
+	}
+	if t.FastForward != nil {
+		ff := *t.FastForward
+		t.FastForward = &ff
+	}
+	t.With = slices.Clone(t.With)
+	if t.Race != nil {
+		r := *t.Race
+		r.Members = slices.Clone(r.Members)
+		t.Race = &r
+	}
+	if t.Check != nil {
+		c := *t.Check
+		c.ExitCode = taskCloneIntPtr(c.ExitCode)
+		c.Finished = taskCloneTimePtr(c.Finished)
+		c.Tail = slices.Clone(c.Tail)
+		c.Queued = taskCloneTimePtr(c.Queued)
+		t.Check = &c
+	}
+	if t.CheckSpec != nil {
+		cs := *t.CheckSpec
+		cs.ConfirmedAt = taskCloneTimePtr(cs.ConfirmedAt)
+		t.CheckSpec = &cs
+	}
+	if t.Crosscheck != nil {
+		cc := make([]VerifiedCrosscheck, len(t.Crosscheck))
+		for i, item := range t.Crosscheck {
+			item.ExitCode = taskCloneIntPtr(item.ExitCode)
+			cc[i] = item
+		}
+		t.Crosscheck = cc
+	}
+	if t.Guard != nil {
+		g := *t.Guard
+		g.Hits = slices.Clone(g.Hits)
+		g.Unscanned = slices.Clone(g.Unscanned)
+		t.Guard = &g
+	}
+	if t.Mutation != nil {
+		m := *t.Mutation
+		m.Reverted = slices.Clone(m.Reverted)
+		m.Tests = slices.Clone(m.Tests)
+		m.ExitCode = taskCloneIntPtr(m.ExitCode)
+		m.Started = taskCloneTimePtr(m.Started)
+		m.Finished = taskCloneTimePtr(m.Finished)
+		m.Tail = slices.Clone(m.Tail)
+		if m.Baseline != nil {
+			b := *m.Baseline
+			b.ExitCode = taskCloneIntPtr(b.ExitCode)
+			b.Tail = slices.Clone(b.Tail)
+			m.Baseline = &b
+		}
+		t.Mutation = &m
+	}
+	t.After = slices.Clone(t.After)
+	t.AddDirs = slices.Clone(t.AddDirs)
+	t.NotBefore = taskCloneTimePtr(t.NotBefore)
+	t.Started = taskCloneTimePtr(t.Started)
+	t.Finished = taskCloneTimePtr(t.Finished)
+	t.ExitCode = taskCloneIntPtr(t.ExitCode)
+	t.StopSignaled = taskCloneTimePtr(t.StopSignaled)
+	t.StopKilled = taskCloneTimePtr(t.StopKilled)
+	t.Report = taskCloneReport(t.Report)
+	t.RetryAt = taskCloneTimePtr(t.RetryAt)
+	t.Dispatched = taskCloneTimePtr(t.Dispatched)
+	return t
 }
 
 func writeTask(t TaskMeta) error {
@@ -536,17 +778,20 @@ func ListTasks() ([]TaskMeta, error) {
 	}
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
+		taskListedCache.forget(nil)
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	seen := make(map[string]bool, len(entries))
 	var tasks []TaskMeta
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
-		t, err := ReadTask(e.Name())
+		path := filepath.Join(dir, e.Name(), "meta.json")
+		t, err := taskCachedMeta(path, false, seen)
 		if errors.Is(err, os.ErrNotExist) {
 			continue // directory prepared before atomic metadata publication
 		}
@@ -555,6 +800,7 @@ func ListTasks() ([]TaskMeta, error) {
 		}
 		tasks = append(tasks, t)
 	}
+	taskListedCache.forget(seen)
 	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Created.After(tasks[j].Created) })
 	return tasks, nil
 }
@@ -591,34 +837,41 @@ func listTasksChecked() ([]TaskMeta, []taskReadProblem, error) {
 }
 
 func listTaskRecords(readOnly bool) ([]TaskMeta, []taskReadProblem, error) {
+	cache := &taskListedCache
+	if readOnly {
+		cache = &taskReadOnlyListedCache
+	}
 	dir, err := TasksDir()
 	if err != nil {
 		return nil, nil, err
 	}
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
+		cache.forget(nil)
 		return nil, nil, nil
 	}
 	if err != nil {
 		return nil, nil, err
 	}
+	seen := make(map[string]bool, len(entries))
 	var tasks []TaskMeta
 	var problems []taskReadProblem
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
-		t, _, err := readTask(e.Name(), readOnly, 0)
+		path := filepath.Join(dir, e.Name(), "meta.json")
+		t, err := taskCachedMeta(path, readOnly, seen)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			path, _ := TaskFile(e.Name(), "meta.json")
 			problems = append(problems, taskReadProblem{e.Name(), fmt.Errorf("任务 %s（%s）：%w", e.Name(), path, err)})
 			continue
 		}
 		tasks = append(tasks, t)
 	}
+	cache.forget(seen)
 	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Created.After(tasks[j].Created) })
 	return tasks, problems, nil
 }
@@ -2117,8 +2370,12 @@ func waitTaskProcessResult(launched TaskMeta, process taskProcessResult, stopTim
 	}
 	runnerDone := ctx.Done()
 	lostRunner := false
+	metaPath, _ := TaskFile(id, "meta.json")
+	lastStamp := ""
+	stopping := false
 	for {
 		workerExitedNow := false
+		tickOnly := false
 		select {
 		case waitErr = <-done:
 			done, exited = nil, true
@@ -2126,9 +2383,22 @@ func waitTaskProcessResult(launched TaskMeta, process taskProcessResult, stopTim
 		case <-runnerDone:
 			runnerDone = nil
 		case <-ticker.C:
+			tickOnly = true
+		}
+		if tickOnly && !exited && ctx.Err() == nil && !stopping && lastStamp != "" && metaPath != "" {
+			if info, err := os.Stat(metaPath); err == nil && info.Mode().IsRegular() && taskFileStamp(info) == lastStamp {
+				continue
+			}
 		}
 		finished := false
 		err := withTaskLock(id, func() error {
+			lastStamp = ""
+			beforeStamp := ""
+			if metaPath != "" {
+				if info, err := os.Stat(metaPath); err == nil && info.Mode().IsRegular() {
+					beforeStamp = taskFileStamp(info)
+				}
+			}
 			t, err := ReadTask(id)
 			if err != nil {
 				return err
@@ -2147,6 +2417,7 @@ func waitTaskProcessResult(launched TaskMeta, process taskProcessResult, stopTim
 				}
 			}
 			if t.StopRequested {
+				stopping = true
 				beforeTerm, beforeKill := t.StopSignaled, t.StopKilled
 				complete, err := cleanup.advance(&t, time.Now, stopTimeout)
 				if err != nil {
@@ -2174,6 +2445,11 @@ func waitTaskProcessResult(launched TaskMeta, process taskProcessResult, stopTim
 				}
 			}
 			if !exited {
+				if !stopping && ctx.Err() == nil && beforeStamp != "" && metaPath != "" {
+					if info, err := os.Stat(metaPath); err == nil && info.Mode().IsRegular() && taskFileStamp(info) == beforeStamp {
+						lastStamp = beforeStamp
+					}
+				}
 				return nil
 			}
 			if err := cleanup.closeGroup(); err != nil {

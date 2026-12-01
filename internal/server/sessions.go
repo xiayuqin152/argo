@@ -95,13 +95,30 @@ type sessionWorker struct{ name, worktree string }
 func sessionWorkers() map[string]sessionWorker {
 	tasks, _ := providers.ListTasksReadOnly()
 	out := map[string]sessionWorker{}
+	defaultHomes := map[string]string{}
+	canon := map[string]string{}
+	canonical := func(home string) string {
+		if c, ok := canon[home]; ok {
+			return c
+		}
+		c := paths.Canonical(home)
+		canon[home] = c
+		return c
+	}
 	for _, t := range tasks { // newest first
+		if t.SessionID == "" || t.Name == "" {
+			continue
+		}
 		home := t.NativeHome
 		if home == "" {
-			home = providers.RunSessionHome(model.Manifest{Profile: model.Profile{Engine: t.Engine}, NativeHome: t.NativeHome})
+			var ok bool
+			if home, ok = defaultHomes[t.Engine]; !ok {
+				home = providers.NativeHome(model.Manifest{Profile: model.Profile{Engine: t.Engine}})
+				defaultHomes[t.Engine] = home
+			}
 		}
-		key := sessionHomeKey(t.Engine, t.SessionID, home)
-		if _, seen := out[key]; t.SessionID != "" && t.Name != "" && !seen {
+		key := sessionTitleKey(t.Engine, t.SessionID) + "\x00" + canonical(home)
+		if _, seen := out[key]; !seen {
 			w := sessionWorker{name: t.Name}
 			if t.Worktree != nil {
 				w.worktree = t.Worktree.Path
@@ -267,6 +284,18 @@ func (s *Server) sessionViews(ctx context.Context, ws workspace.Workspace, scope
 	return out, nil
 }
 
+// sessionTitleNeedsWorker reports whether displaySessionTitle consults worker
+// metadata (only headless sessions falling back to an automatic title).
+func sessionTitleNeedsWorker(sess sessions.Session, run model.Manifest, hasRun bool) bool {
+	if hasRun && strings.TrimSpace(run.Title) != "" {
+		return false
+	}
+	if sess.CustomTitle != "" || sess.NativeTitle != "" {
+		return false
+	}
+	return sess.Kind == sessions.KindHeadless
+}
+
 // displaySessionTitle is a history row's title (also the read-only page's).
 // A user's manual rename belongs to the native session, not to one launch:
 // the row keeps it after the run stops or is resumed. Only sessions without
@@ -330,17 +359,26 @@ func newestRunsBySession() (map[string]model.Manifest, error) {
 
 func newestRunsBySessionFrom(runs []model.Manifest) map[string]model.Manifest {
 	out := map[string]model.Manifest{}
+	canon := map[string]string{}
+	canonical := func(home string) string {
+		if c, ok := canon[home]; ok {
+			return c
+		}
+		c := paths.Canonical(home)
+		canon[home] = c
+		return c
+	}
 	for _, m := range runs { // newest first
 		if m.Profile.Engine == "" {
 			continue
 		}
 		// The run's current session: it follows /clear and /resume, and Codex
 		// discovers its native id through the run's binding file.
-		id := providers.BindExplicit(m).SessionID
-		if id == "" {
+		b := providers.BindExplicit(m)
+		if b.SessionID == "" {
 			continue
 		}
-		key := sessionHomeKey(m.Profile.Engine, id, providers.RunSessionHome(m))
+		key := sessionTitleKey(m.Profile.Engine, b.SessionID) + "\x00" + canonical(providers.RunSessionHomeFor(m, b))
 		if _, seen := out[key]; seen {
 			continue
 		}

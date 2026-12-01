@@ -802,3 +802,165 @@ func TestBridgeOpenHereStaysInsideRoots(t *testing.T) {
 		t.Fatalf("openHere %+v", ev)
 	}
 }
+
+func TestBridgeDeduplicatesRootsAndIsolatesWorkspaces(t *testing.T) {
+	l := testEnv(t)
+	dirs := mkdirs(t, t.TempDir(), "a", "b", "other")
+	a, b, other := dirs[0], dirs[1], dirs[2]
+	fileA := filepath.Join(a, "main.go")
+	fileB := filepath.Join(b, "repo_b.go")
+	os.WriteFile(fileA, []byte("package a\n"), 0644)
+	os.WriteFile(fileB, []byte("package b\n"), 0644)
+
+	wsRoots := map[string][]Root{
+		"w1": {{Path: a, Name: "a"}, {Path: b, Name: "b"}},
+		"w2": {{Path: other, Name: "other"}},
+	}
+	var (
+		rootsMu    sync.Mutex
+		rootsCalls = map[string]int{}
+		selMu      sync.Mutex
+		sels       []Selection
+	)
+	resetCounts := func() {
+		rootsMu.Lock()
+		clear(rootsCalls)
+		rootsMu.Unlock()
+	}
+	getCount := func(ws string) int {
+		rootsMu.Lock()
+		defer rootsMu.Unlock()
+		return rootsCalls[ws]
+	}
+
+	ts := newTestServer(t, Options{
+		Roots: func(ws string) ([]Root, error) {
+			rootsMu.Lock()
+			rootsCalls[ws]++
+			rootsMu.Unlock()
+			return rootsOf(wsRoots)(ws)
+		},
+		OnSelection: func(s Selection) {
+			selMu.Lock()
+			sels = append(sels, s)
+			selMu.Unlock()
+		},
+	})
+
+	ctxA := "root:" + a
+	scopeA := openScope(t, ts, "w1", ctxA, a)
+
+	page1 := ts.dialBridge("w1")
+	page2 := ts.dialBridge("w1")
+	readPage(t, page1, "windows")
+	readPage(t, page2, "windows")
+
+	ext := dialExt(t, l, scopeA, a)
+	readPage(t, page1, "windows")
+	readPage(t, page2, "windows")
+
+	// 1. codeContext inside window folder: Roots called once, both pages get identical payload.
+	resetCounts()
+	ext.send(map[string]any{"type": "code_context", "path": fileA, "version": 3, "language": "go"})
+	cc1 := readPage(t, page1, "code_context")
+	cc2 := readPage(t, page2, "code_context")
+	if cc1.Path != fileA || cc2.Path != fileA || cc1.Version != 3 || cc2.Version != 3 || cc1.Context != ctxA || cc2.Context != ctxA {
+		t.Fatalf("code_context mismatch: %+v vs %+v", cc1, cc2)
+	}
+	if n := getCount("w1"); n != 1 {
+		t.Fatalf("codeContext inside window called Roots(w1) %d times, want 1", n)
+	}
+
+	// 2. selection inside window folder: Roots called once, both pages get payload, OnSelection fires.
+	resetCounts()
+	ext.send(map[string]any{"type": "selection", "path": fileA, "startLine": 1, "endLine": 1, "text": "package a"})
+	s1 := readPage(t, page1, "selection")
+	s2 := readPage(t, page2, "selection")
+	if s1.Path != fileA || s2.Path != fileA || s1.Text != "package a" || s2.Text != "package a" {
+		t.Fatalf("selection mismatch: %+v vs %+v", s1, s2)
+	}
+	if n := getCount("w1"); n != 1 {
+		t.Fatalf("fromWindow(selection) called Roots(w1) %d times, want 1", n)
+	}
+	selMu.Lock()
+	if len(sels) != 1 || sels[0].Path != fileA || len(sels[0].Workspaces) != 1 || sels[0].Workspaces[0] != "w1" {
+		selMu.Unlock()
+		t.Fatalf("OnSelection = %+v", sels)
+	}
+	sels = nil
+	selMu.Unlock()
+
+	// 3. Repo boundary: fileB is in w1's roots, but NOT in this window's folder [a].
+	// codeContext must emit a cleared code_context (empty Path), calling Roots(w1) once.
+	resetCounts()
+	ext.send(map[string]any{"type": "code_context", "path": fileB, "version": 4})
+	clr1 := readPage(t, page1, "code_context")
+	clr2 := readPage(t, page2, "code_context")
+	if clr1.Path != "" || clr2.Path != "" {
+		t.Fatalf("expected cleared code_context for file outside window folder, got %+v / %+v", clr1, clr2)
+	}
+	if n := getCount("w1"); n != 1 {
+		t.Fatalf("codeContext outside window folder called Roots(w1) %d times, want 1", n)
+	}
+
+	// fromWindow must drop selection/send for fileB without firing OnSelection.
+	resetCounts()
+	ext.send(map[string]any{"type": "selection", "path": fileB, "startLine": 1, "endLine": 1, "text": "package b"})
+	ext.send(map[string]any{"type": "send", "path": fileB})
+	ext.send(map[string]any{"type": "command", "id": "sync-marker"})
+	if cmd := readPage(t, page1, "command"); cmd.ID != "sync-marker" {
+		t.Fatalf("expected sync-marker command, got %+v", cmd)
+	}
+	readPage(t, page2, "command")
+	selMu.Lock()
+	if len(sels) != 0 {
+		selMu.Unlock()
+		t.Fatalf("OnSelection fired for file outside window folder: %+v", sels)
+	}
+	selMu.Unlock()
+
+	// 4. Multi-workspace isolation: a window open on [a, other] bound to both w1 (roots=[a,b])
+	// and w2 (roots=[other]) must deliver fileA to w1 only, never leaking to w2.
+	pageW2 := ts.dialBridge("w2")
+	readPage(t, pageW2, "windows")
+	sharedWSFile := filepath.Join(l.Workspaces, "shared.code-workspace")
+	sharedKey := windowKey(sharedWSFile, []string{a, other})
+	if err := ts.m.reg.add(sharedKey, "w1", "ctx-w1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.m.reg.add(sharedKey, "w2", "ctx-w2"); err != nil {
+		t.Fatal(err)
+	}
+	extShared := dialExt(t, l, sharedWSFile, a, other)
+	readPage(t, page1, "windows")
+	readPage(t, page2, "windows")
+	readPage(t, pageW2, "windows")
+
+	resetCounts()
+	extShared.send(map[string]any{"type": "code_context", "path": fileA, "version": 7})
+	extShared.send(map[string]any{"type": "command", "id": "w2-sync"})
+	gotW1 := readPage(t, page1, "code_context")
+	if gotW1.Path != fileA || gotW1.Context != "ctx-w1" {
+		t.Fatalf("w1 code_context = %+v, want %s", gotW1, fileA)
+	}
+	readPage(t, page1, "command")
+	readPage(t, page2, "code_context")
+	readPage(t, page2, "command")
+	// On w2, the very next event must be the sync command, NOT fileA's code_context.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, raw, err := pageW2.Read(ctx)
+	if err != nil {
+		t.Fatalf("w2 read: %v", err)
+	}
+	var w2ev pageEvent
+	if err := json.Unmarshal(raw, &w2ev); err != nil {
+		t.Fatal(err)
+	}
+	if w2ev.Type != "command" || w2ev.ID != "w2-sync" {
+		t.Fatalf("w2 leaked event from w1: %+v", w2ev)
+	}
+	if n1, n2 := getCount("w1"), getCount("w2"); n1 != 1 || n2 != 1 {
+		t.Fatalf("multi-workspace Roots calls: w1=%d w2=%d, want 1 each", n1, n2)
+	}
+}

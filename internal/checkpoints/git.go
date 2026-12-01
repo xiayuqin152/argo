@@ -132,18 +132,25 @@ func (s *Service) snapshot(ctx context.Context, repo string, allowBusy bool) (sn
 // hash files whose stat data changed) or empty (benchmark/comparison only).
 func (s *Service) snapshotWith(ctx context.Context, repo string, allowBusy, copyIndex bool) (snapshot, error) {
 	var snap snapshot
-	top, err := s.gitText(ctx, repo, "rev-parse", "--show-toplevel")
-	if err != nil || top == "" {
+	metaOut, err := s.git(ctx, repo, nil, nil, "rev-parse", "--show-toplevel", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
 		return snap, fmt.Errorf("不是 Git 工作区：%s", repo)
 	}
-	top = filepath.Clean(top)
-	gitDir, err := s.gitText(ctx, top, "rev-parse", "--absolute-git-dir")
-	if err != nil {
-		return snap, err
+	lines := strings.Split(strings.TrimSuffix(string(metaOut), "\n"), "\n")
+	if len(lines) != 3 {
+		return snap, fmt.Errorf("不是 Git 工作区：%s", repo)
 	}
+	for i := range lines {
+		lines[i] = strings.TrimSuffix(lines[i], "\r")
+	}
+	if lines[0] == "" || lines[1] == "" {
+		return snap, fmt.Errorf("不是 Git 工作区：%s", repo)
+	}
+	top := filepath.Clean(lines[0])
+	gitDir := filepath.Clean(lines[1])
 	snap.GitDir = gitDir
-	if common, err := s.gitText(ctx, top, "rev-parse", "--path-format=absolute", "--git-common-dir"); err == nil {
-		snap.CommonDir = filepath.Clean(common)
+	if lines[2] != "" {
+		snap.CommonDir = filepath.Clean(lines[2])
 	}
 	if !allowBusy {
 		if reason := gitx.BusyReason(gitDir); reason != "" {
@@ -153,11 +160,7 @@ func (s *Service) snapshotWith(ctx context.Context, repo string, allowBusy, copy
 	if head, err := s.gitText(ctx, top, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
 		snap.Head = head
 	}
-	if ref, err := s.gitText(ctx, top, "symbolic-ref", "-q", "HEAD"); err == nil && ref != "" {
-		snap.Branch = ref
-	} else {
-		snap.Branch = "HEAD"
-	}
+	snap.Branch = s.readHeadBranch(ctx, top, gitDir)
 	idx, err := s.tempIndex()
 	if err != nil {
 		return snap, err
@@ -478,6 +481,44 @@ func (s *Service) looseBytes(ctx context.Context, repo string) int64 {
 	return -1
 }
 
+// readHeadBranch returns HEAD's symbolic branch ref (e.g. "refs/heads/main")
+// or "HEAD" when detached, reading <gitDir>/HEAD directly when it is a normal
+// regular file and falling back to `git symbolic-ref -q HEAD` for symlinks,
+// Git 2.45+ reftable stubs, or unreadable/malformed files.
+func (s *Service) readHeadBranch(ctx context.Context, top, gitDir string) string {
+	headPath := filepath.Join(gitDir, "HEAD")
+	if info, err := os.Lstat(headPath); err == nil && info.Mode().IsRegular() {
+		if raw, err := os.ReadFile(headPath); err == nil {
+			line := strings.TrimSpace(string(raw))
+			if target, ok := strings.CutPrefix(line, "ref:"); ok {
+				target = strings.TrimSpace(target)
+				if target != "" && !strings.ContainsAny(target, "\r\n") && target != "refs/heads/.invalid" {
+					return target
+				}
+			} else if isHexOID(line) {
+				return "HEAD"
+			}
+		}
+	}
+	if ref, err := s.gitText(ctx, top, "symbolic-ref", "-q", "HEAD"); err == nil && ref != "" {
+		return ref
+	}
+	return "HEAD"
+}
+
+func isHexOID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // changedCount counts the recorded paths relative to HEAD (all paths on an
 // unborn branch).
 func (s *Service) changedCount(ctx context.Context, top string, env []string, head, tree string) (int, error) {
@@ -488,11 +529,7 @@ func (s *Service) changedCount(ctx context.Context, top string, env []string, he
 		}
 		return len(splitZ(out)), nil
 	}
-	headTree, err := s.gitTextEnv(ctx, top, env, "rev-parse", "HEAD^{tree}")
-	if err != nil {
-		return 0, err
-	}
-	out, err := s.git(ctx, top, env, nil, "diff-tree", "-r", "-z", "--name-status", "--no-renames", headTree, tree)
+	out, err := s.git(ctx, top, env, nil, "diff-tree", "-r", "-z", "--name-status", "--no-renames", head, tree)
 	if err != nil {
 		return 0, err
 	}

@@ -461,11 +461,51 @@ func (s *Server) RunUsage(run string, by time.Time) (model.Usage, bool) {
 	return e.snap.Agents[0].Usage, true
 }
 
-// team is the run's team view.
+// team is the run's team view (summary / event / attention path without
+// detail-only disk reads).
 func (h *agentHub) team(run, terminal string) (teamView, error) {
-	e, err := h.load(run)
+	v, _, err := h.teamWithManifest(run, terminal)
+	return v, err
+}
+
+// teamDetail is the full detail view for HTTP responses, populating detail-only
+// disk reads outside e.mu.
+func (h *agentHub) teamDetail(run, terminal string) (teamView, error) {
+	v, m, err := h.teamWithManifest(run, terminal)
 	if err != nil {
 		return teamView{}, err
+	}
+	// Outside the view cache and e.mu: the snapshot it compares with refreshes
+	// on its own, and the comparison is a small file read.
+	v.Env = h.s.envDiff(m)
+	// The ledger is re-read after the cached team view so a status edit made
+	// from the card is visible on the next poll.
+	if m.Leader {
+		if l, err := ledger.Load(m.ID); err == nil {
+			lv := toLedgerView(l)
+			v.Ledger = &lv
+		}
+	}
+	// FT150-02: a Leader that started with another lead prompt keeps it
+	// (resume replays the first system prompt); say so.
+	v.LeadPrompt = leadPromptNotice(m)
+	// Re-read like the ledger: a conclusion marked from the answer layer shows
+	// on the next load of the session pane.
+	l, notice, err := viewConclusions(m.ID)
+	if err != nil {
+		notice = err.Error()
+	}
+	v.Conclusions, v.ConclusionsNotice, v.ConclusionsReadOnly = l.Items, notice, l.ReadOnly
+	if len(l.Items) == 0 {
+		v.Conclusions = nil
+	}
+	return v, nil
+}
+
+func (h *agentHub) teamWithManifest(run, terminal string) (teamView, model.Manifest, error) {
+	e, err := h.load(run)
+	if err != nil {
+		return teamView{}, model.Manifest{}, err
 	}
 	defer e.mu.Unlock()
 	if e.viewRev != e.snap.Revision || time.Since(e.viewAt) >= viewMaxAge || e.viewAt.IsZero() {
@@ -489,9 +529,6 @@ func (h *agentHub) team(run, terminal string) (teamView, error) {
 	v.Budget = h.s.budgetProgress(e.manifest.Budget, v.Usage, time.Now())
 	v.Checkout = h.checkout.list(run)
 	v.Terminal = terminal
-	// Outside the view cache: the snapshot it compares with refreshes on
-	// its own, and the comparison is a small file read.
-	v.Env = h.s.envDiff(e.manifest)
 	snap := e.snap
 	if terminal != "" && hasPermissionAsk(snap) {
 		if info, err := h.s.PTY.Get(terminal); err == nil {
@@ -604,27 +641,6 @@ func (h *agentHub) team(run, terminal string) (teamView, error) {
 			e.workingAt[ob.pid] = ob.working
 		}
 	}
-	// The ledger is re-read after the cached team view so a status edit made
-	// from the card is visible on the next poll.
-	if e.manifest.Leader {
-		if l, err := ledger.Load(e.manifest.ID); err == nil {
-			lv := toLedgerView(l)
-			v.Ledger = &lv
-		}
-	}
-	// FT150-02: a Leader that started with another lead prompt keeps it
-	// (resume replays the first system prompt); say so.
-	v.LeadPrompt = leadPromptNotice(e.manifest)
-	// Re-read like the ledger: a conclusion marked from the answer layer shows
-	// on the next load of the session pane.
-	l, notice, err := viewConclusions(e.manifest.ID) // e.mu, then the run lock
-	if err != nil {
-		notice = err.Error()
-	}
-	v.Conclusions, v.ConclusionsNotice, v.ConclusionsReadOnly = l.Items, notice, l.ReadOnly
-	if len(l.Items) == 0 {
-		v.Conclusions = nil
-	}
 	// Automatic continuation state is read after the cached team view so a
 	// schedule armed or fired since the last revision is visible at once.
 	v.Continue, _ = h.s.continues.view(run)
@@ -635,7 +651,7 @@ func (h *agentHub) team(run, terminal string) (teamView, error) {
 	if h.s.BrowserAsks != nil {
 		v = withBrowserAsks(v, run, h.s.BrowserAsks(run))
 	}
-	return e.waitingView(v), nil
+	return e.waitingView(v), e.manifest, nil
 }
 
 func hasPermissionAsk(s model.Snapshot) bool {

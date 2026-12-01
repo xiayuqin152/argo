@@ -178,9 +178,13 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	var worker sessionWorker
+	if sessionTitleNeedsWorker(sess, run, hasRun) {
+		worker = sessionWorkers()[key]
+	}
 	view := sessionPageView{
 		Source: sessions.SessionSource(sess),
-		Engine: sess.Engine, ID: sess.ID, Title: displaySessionTitle(sess, run, hasRun, sessionWorkers()[key], s.projectNameForWorkspace(ws)), CWD: sess.CWD, Context: context,
+		Engine: sess.Engine, ID: sess.ID, Title: displaySessionTitle(sess, run, hasRun, worker, s.projectNameForWorkspace(ws)), CWD: sess.CWD, Context: context,
 		Kind: sess.Kind, Updated: sess.Updated,
 		Items: process(model.Agent{Entries: entries, Steps: steps}, ""),
 		Start: page.Start, End: page.End, Older: page.Start > 0, Newer: page.End < page.Size, Skipped: page.Skipped,

@@ -183,19 +183,7 @@ func pruneTombstones(s *model.Snapshot, metadata map[string]TaskMeta, selected s
 // recognised (as "other") so a manually started OpenCode/Gemini/Crush gets a
 // basic state from terminal signals; they have no native team view.
 func UnmanagedEngine(process string) string {
-	name := filepath.Base(strings.TrimSpace(process))
-	if name == "" || name == "." || name == "/" {
-		return ""
-	}
-	engine := commandEngines()[name]
-	if engine == "" {
-		_, _, engine, _ = knownCLI(name)
-	}
-	switch engine {
-	case "claude", "codex", "other":
-		return engine
-	}
-	return ""
+	return NewProcessClassifier().engine(process)
 }
 
 // upstreamError reports that a native error message comes from the model

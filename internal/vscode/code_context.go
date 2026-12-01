@@ -29,14 +29,13 @@ func (h *hub) codeContext(w *extWindow, msg extMsg) {
 		h.toPagesOf(w, pageEvent{Type: "code_context"})
 		return
 	}
-	if !h.pathInWindow(w, msg.Path) {
-		h.toPagesOf(w, pageEvent{Type: "code_context"})
-		return
-	}
-	h.toPagesOf(w, pageEvent{Type: "code_context", Path: filepath.Clean(msg.Path),
+	ev := pageEvent{Type: "code_context", Path: filepath.Clean(msg.Path),
 		Version: msg.Version, Dirty: msg.Dirty, Language: msg.Language, HasSelection: msg.HasSelection,
 		StartLine: msg.StartLine, EndLine: msg.EndLine, SelEndLine: msg.SelEndLine,
-		StartChar: msg.StartChar, EndChar: msg.EndChar})
+		StartChar: msg.StartChar, EndChar: msg.EndChar}
+	if _, inWindow, _ := h.deliverWindowEvent(w, ev, true); !inWindow {
+		h.toPagesOf(w, pageEvent{Type: "code_context"})
+	}
 }
 
 type contextRequest struct {

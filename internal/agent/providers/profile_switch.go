@@ -8,12 +8,9 @@ import (
 	"loom/internal/paths"
 )
 
-// RunSessionHome is the CLI home that holds run m's native session: where its
-// observed transcript lies (a wrapper with its own CLAUDE_CONFIG_DIR or
-// CODEX_HOME writes there whatever loomd's environment says), else the home
-// the manifest names.
-func RunSessionHome(m model.Manifest) string {
-	if transcript := BindExplicit(m).Transcript; transcript != "" {
+// RunSessionHomeFor is RunSessionHome using an already-read Binding.
+func RunSessionHomeFor(m model.Manifest, b Binding) string {
+	if transcript := b.Transcript; transcript != "" {
 		switch m.Profile.Engine {
 		case "claude": // <home>/projects/<project>/<session>.jsonl
 			if projects := filepath.Dir(filepath.Dir(transcript)); filepath.Base(projects) == "projects" {
@@ -24,6 +21,14 @@ func RunSessionHome(m model.Manifest) string {
 		}
 	}
 	return NativeHome(m)
+}
+
+// RunSessionHome is the CLI home that holds run m's native session: where its
+// observed transcript lies (a wrapper with its own CLAUDE_CONFIG_DIR or
+// CODEX_HOME writes there whatever loomd's environment says), else the home
+// the manifest names.
+func RunSessionHome(m model.Manifest) string {
+	return RunSessionHomeFor(m, BindExplicit(m))
 }
 
 // CheckSwitchProfile refuses restarting run m on profile target when that

@@ -26,6 +26,11 @@ var errNativeSourcesUnreadable = errors.New("部分续接前交接记录暂不�
 // time; taking predecessor locks from a locked queue view reverses adopt's
 // source-before-destination order.
 func (h *queueHub) nativeHistorySources(ctx context.Context, run string) ([]nativeHistorySource, error) {
+	var teamsCache *providers.ReadOnlyTeams
+	return h.nativeHistorySourcesFrom(ctx, run, &teamsCache)
+}
+
+func (h *queueHub) nativeHistorySourcesFrom(ctx context.Context, run string, teamsCache **providers.ReadOnlyTeams) ([]nativeHistorySource, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -43,12 +48,29 @@ func (h *queueHub) nativeHistorySources(ctx context.Context, run string) ([]nati
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	runs, unreadable, err := providers.TeamRunsWithDiagnostics(run)
-	if cancel := ctx.Err(); cancel != nil {
-		return nil, cancel
+	var teams *providers.ReadOnlyTeams
+	if teamsCache != nil {
+		if *teamsCache == nil {
+			loaded, err := providers.LoadReadOnlyTeams(ctx)
+			if cancel := ctx.Err(); cancel != nil {
+				return nil, cancel
+			}
+			if err != nil {
+				return nil, errNativeSourcesUnreadable
+			}
+			*teamsCache = loaded
+		}
+		teams = *teamsCache
 	}
-	if err != nil {
-		return nil, errNativeSourcesUnreadable
+	runs, unreadable, ok := teams.RunsFor(m)
+	if !ok {
+		runs, unreadable, err = providers.TeamRunsWithDiagnostics(run)
+		if cancel := ctx.Err(); cancel != nil {
+			return nil, cancel
+		}
+		if err != nil {
+			return nil, errNativeSourcesUnreadable
+		}
 	}
 	sources := []nativeHistorySource{}
 	for id := range runs {
@@ -58,13 +80,16 @@ func (h *queueHub) nativeHistorySources(ctx context.Context, run string) ([]nati
 		if id == run {
 			continue
 		}
-		previous, err := store.ManifestReadOnly(id)
-		if cancel := ctx.Err(); cancel != nil {
-			return nil, cancel
-		}
-		if err != nil {
-			unreadable = true
-			continue
+		previous, found := teams.Manifest(id)
+		if !found {
+			previous, err = store.ManifestReadOnly(id)
+			if cancel := ctx.Err(); cancel != nil {
+				return nil, cancel
+			}
+			if err != nil {
+				unreadable = true
+				continue
+			}
 		}
 		if previous.WorkspaceID != m.WorkspaceID || previous.Profile.Engine != origin.Engine || !previous.Created.Before(m.Created) {
 			continue

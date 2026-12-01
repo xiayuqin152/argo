@@ -77,3 +77,162 @@ func TestHerdrCoreHostLabelAndWorkspaceDeduplication(t *testing.T) {
 		t.Fatalf("background job in herdr-core terminal = %+v (ok=%v), want Host 'Herdr (t7)'", bg, ok)
 	}
 }
+
+func TestInArgoTerminalCachesProcEnvPerIncarnation(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	claude := filepath.Join(home, ".claude")
+
+	const (
+		sidCached = "33333333-0000-4000-8000-000000000001"
+		sidRetry  = "33333333-0000-4000-8000-000000000002"
+	)
+
+	// Choose pidCached = 243 so round 3 (243 % 24 == 3) triggers refresh re-read.
+	const (
+		pidCached = 243 // 243 % 24 == 3
+		pidRetry  = 245
+	)
+
+	register(t, claude, pidCached, map[string]any{"sessionId": sidCached, "cwd": "/work/a", "procStart": "s1"})
+	register(t, claude, pidRetry, map[string]any{"sessionId": sidRetry, "cwd": "/work/b", "procStart": "r1"})
+
+	table := fakeProcesses(t,
+		procid.Info{PID: 50, PPID: 1, Name: "herdr-core", Argv: []string{"herdr-core", "hold"}, Start: "s50"},
+		procid.Info{PID: 101, PPID: 50, PGID: 101, Session: 101, TPGID: pidCached, Name: "zsh", Start: "s101"},
+		procid.Info{PID: pidCached, PPID: 101, PGID: pidCached, Session: 101, TPGID: pidCached, Name: "claude", Argv: []string{"claude"}, Start: "s1"},
+		procid.Info{PID: 102, PPID: 50, PGID: 102, Session: 102, TPGID: pidRetry, Name: "zsh", Start: "s102"},
+		procid.Info{PID: pidRetry, PPID: 102, PGID: pidRetry, Session: 102, TPGID: pidRetry, Name: "claude", Argv: []string{"claude"}, Start: "r1"},
+	)
+
+	oldEnv := processEnv
+	t.Cleanup(func() { processEnv = oldEnv })
+
+	envReads := map[int]int{}
+	retryFail := true
+	cachedEnv := map[string]string{"HC_TERMINAL_ID": "hc-a"}
+	processEnv = func(pid int, _ string, keys ...string) (map[string]string, bool) {
+		isTermLookup := false
+		for _, k := range keys {
+			if k == "LOOM_TERMINAL_ID" {
+				isTermLookup = true
+				break
+			}
+		}
+		if isTermLookup {
+			envReads[pid]++
+		}
+		switch pid {
+		case pidCached:
+			return cachedEnv, true
+		case pidRetry:
+			if retryFail {
+				return nil, false
+			}
+			return map[string]string{"LOOM_TERMINAL_ID": "loom-1"}, true
+		default:
+			return nil, true
+		}
+	}
+
+	src := NewLive(ix)
+	t.Cleanup(src.Close)
+	matchHC := false
+	argoHCCalls := 0
+	src.SetArgoHCTerminal(func(hcID, cwd string, shellPID int) bool {
+		if hcID == "hc-a" {
+			argoHCCalls++
+			return matchHC
+		}
+		return false
+	})
+
+	now := time.Now()
+	// Round 1: pidCached reads env once (not excluded because matchHC=false);
+	// pidRetry gets !ok (transient failure -> not excluded, not cached).
+	rep, err := src.External(context.Background(), nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := byID(rep)
+	if _, ok := got[sidCached]; !ok {
+		t.Fatalf("round 1: expected sidCached external")
+	}
+	if _, ok := got[sidRetry]; !ok {
+		t.Fatalf("round 1: expected sidRetry external on transient !ok")
+	}
+	if envReads[pidCached] != 1 || envReads[pidRetry] != 1 {
+		t.Fatalf("round 1 envReads = %v, want 1 each", envReads)
+	}
+
+	// Round 2: flip matchHC=true dynamically and resolve pidRetry's transient error.
+	// pidCached must NOT re-read processEnv, yet MUST re-evaluate argoHC and now be excluded.
+	// pidRetry MUST retry processEnv because !ok was not cached, and now be excluded (LOOM_TERMINAL_ID).
+	matchHC = true
+	retryFail = false
+	rep, err = src.External(context.Background(), nil, now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = byID(rep)
+	if _, dup := got[sidCached]; dup {
+		t.Fatalf("round 2: sidCached should be excluded after argoHC flipped true")
+	}
+	if _, dup := got[sidRetry]; dup {
+		t.Fatalf("round 2: sidRetry should be excluded after transient !ok healed")
+	}
+	if envReads[pidCached] != 1 {
+		t.Fatalf("round 2: pidCached processEnv reads = %d, want 1 (cached)", envReads[pidCached])
+	}
+	if envReads[pidRetry] != 2 {
+		t.Fatalf("round 2: pidRetry processEnv reads = %d, want 2 (retried after !ok)", envReads[pidRetry])
+	}
+	if argoHCCalls != 2 {
+		t.Fatalf("round 2: argoHCCalls = %d, want 2 (re-evaluated dynamically)", argoHCCalls)
+	}
+
+	// Round 3 (l.round == 3 == pidCached % procRotation): change pidCached Start
+	// and its env to LOOM_TERMINAL_ID (no longer calling argoHC).
+	// refresh() must invalidate cur.termEnv on Start change, forcing a fresh read.
+	matchHC = false
+	cachedEnv = map[string]string{"LOOM_TERMINAL_ID": "loom-reincarnated"}
+	p := table[pidCached]
+	p.Start = "s2"
+	table[pidCached] = p
+	register(t, claude, pidCached, map[string]any{"sessionId": sidCached, "cwd": "/work/a", "procStart": "s2"})
+
+	rep, err = src.External(context.Background(), nil, now.Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, dup := byID(rep)[sidCached]; dup {
+		t.Fatalf("round 3: reincarnated pidCached with LOOM_TERMINAL_ID should be excluded")
+	}
+	if envReads[pidCached] != 2 {
+		t.Fatalf("round 3: pidCached processEnv reads = %d, want 2 (invalidated on Start change)", envReads[pidCached])
+	}
+
+	// Also verify Name change invalidates termEnv during refresh.
+	src.mu.Lock()
+	cur := src.procs[pidCached]
+	if cur.termEnv == nil || cur.termEnv.loomID != "loom-reincarnated" {
+		src.mu.Unlock()
+		t.Fatalf("expected cached termEnv after round 3, got %+v", cur.termEnv)
+	}
+	// Align next round with pidCached's rotation turn so refresh re-reads it.
+	src.round = pidCached - 1
+	p.Name = "claude-new"
+	table[pidCached] = p
+	cachedEnv = map[string]string{}
+	src.mu.Unlock()
+
+	rep, err = src.External(context.Background(), nil, now.Add(3*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if envReads[pidCached] != 3 {
+		t.Fatalf("round 4: pidCached processEnv reads = %d, want 3 (invalidated on Name change)", envReads[pidCached])
+	}
+	if _, ok := byID(rep)[sidCached]; !ok {
+		t.Fatalf("round 4: pidCached with empty env after Name change should be external")
+	}
+}

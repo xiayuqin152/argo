@@ -333,3 +333,145 @@ func TestCacheHintSaysItIsRebuilt(t *testing.T) {
 		t.Fatalf("hint = %q", h)
 	}
 }
+
+func referenceVersionOf(b []byte) (int, error) {
+	if !json.Valid(b) {
+		var v any
+		err := json.Unmarshal(b, &v)
+		return 0, errCorrupt{err}
+	}
+	switch b[0] {
+	case '[':
+		return 0, nil
+	case '{':
+	default:
+		return 0, errCorrupt{errors.New("not object")}
+	}
+	var head struct {
+		Version json.RawMessage `json:"version"`
+	}
+	if err := json.Unmarshal(b, &head); err != nil {
+		return 0, errCorrupt{err}
+	}
+	if len(head.Version) == 0 || string(head.Version) == "null" {
+		return 0, nil
+	}
+	v, err := json.Number(string(head.Version)).Int64()
+	if err != nil || v < 0 || string(head.Version) != strings.TrimSpace(string(head.Version)) {
+		return 0, errCorrupt{errors.New("bad version")}
+	}
+	// Match strconv.Atoi strictness.
+	if _, err := json.Marshal(head.Version); err != nil {
+		return 0, errCorrupt{err}
+	}
+	return int(v), nil
+}
+
+func TestVersionOfParityWithEncodingJSON(t *testing.T) {
+	cases := []struct {
+		name    string
+		input   string
+		want    int
+		wantErr bool
+	}{
+		{"empty", "", 0, true},
+		{"invalid json", `{"version":1`, 0, true},
+		{"scalar number", `42`, 0, true},
+		{"scalar string", `"hello"`, 0, true},
+		{"scalar bool", `true`, 0, true},
+		{"scalar null", `null`, 0, true},
+		{"legacy array", `[{"version":9}]`, 0, false},
+		{"empty object", `{}`, 0, false},
+		{"absent version", `{"items":[1,2,3]}`, 0, false},
+		{"simple version", `{"version":2,"items":[]}`, 2, false},
+		{"zero version", `{"version":0}`, 0, false},
+		{"null version", `{"version":null}`, 0, false},
+		{"case fold upper", `{"VERSION":3}`, 3, false},
+		{"case fold mixed", `{"Version":4}`, 4, false},
+		{"case fold unicode long-s literal", "{\"ver\u017fion\":5}", 5, false},
+		{"escaped key", `{"ver\u0073ion":6}`, 6, false},
+		{"escaped unicode long-s key", `{"ver\u017fion":7}`, 7, false},
+		{"duplicate last key wins", `{"version":1,"other":"x","Version":2,"VERSION":3}`, 3, false},
+		{"duplicate last null wins", `{"version":2,"Version":null}`, 0, false},
+		{"duplicate bad then good", `{"version":"bad","version":4}`, 4, false},
+		{"duplicate good then bad", `{"version":4,"version":"bad"}`, 0, true},
+		{"nested object ignored", `{"nested":{"version":9},"items":[{"version":8}]}`, 0, false},
+		{"nested before top-level", `{"nested":{"version":9,"arr":[{"version":8}]},"version":2}`, 2, false},
+		{"nested after top-level", `{"version":2,"nested":{"version":9}}`, 2, false},
+		{"escaped quotes and backslashes in strings", `{"a":"\"version\":9,\\","b":"\\","version":3,"c":"{\"version\":7}"}`, 3, false},
+		{"whitespace everywhere", "{\n\t \"a\" : [ 1 , { \"version\" : 9 } ] ,\r\n \"version\" : \t 5 \n}", 5, false},
+		{"negative version", `{"version":-1}`, 0, true},
+		{"float version", `{"version":1.5}`, 0, true},
+		{"float zero", `{"version":1.0}`, 0, true},
+		{"exponent version", `{"version":1e2}`, 0, true},
+		{"string version", `{"version":"2"}`, 0, true},
+		{"bool version", `{"version":true}`, 0, true},
+		{"object version", `{"version":{}}`, 0, true},
+		{"array version", `{"version":[1]}`, 0, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := []byte(tc.input)
+			got, err := versionOf(b)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("versionOf(%q) = %d, nil; want error", tc.input, got)
+				}
+				var corrupt errCorrupt
+				if !errors.As(err, &corrupt) {
+					t.Fatalf("versionOf(%q) err = %T (%v); want errCorrupt", tc.input, err, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("versionOf(%q) err = %v; want %d", tc.input, err, tc.want)
+				}
+				if got != tc.want {
+					t.Fatalf("versionOf(%q) = %d; want %d", tc.input, got, tc.want)
+				}
+			}
+
+			// Verify parity with reference encoding/json implementation.
+			refGot, refErr := referenceVersionOf(b)
+			if (refErr != nil) != tc.wantErr {
+				t.Fatalf("referenceVersionOf(%q) err = %v; wantErr = %v", tc.input, refErr, tc.wantErr)
+			}
+			if !tc.wantErr && refGot != got {
+				t.Fatalf("parity mismatch for %q: got=%d ref=%d", tc.input, got, refGot)
+			}
+		})
+	}
+}
+
+func TestWriteModePreservationAndQuarantineReset(t *testing.T) {
+	k := sampleKind()
+	p := filepath.Join(t.TempDir(), "sample.json")
+
+	// Existing valid file with 0640 preserves its permission bits.
+	if err := os.WriteFile(p, []byte(`{"version":2,"items":["a"]}`), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.Write(p, sampleDoc{Version: 2, Items: []string{"b"}}); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(p); err != nil || info.Mode().Perm() != 0640 {
+		t.Fatalf("existing file mode = %v, err = %v; want 0640", info.Mode().Perm(), err)
+	}
+
+	// Corrupt file with 0644 gets quarantined and replaced with fresh 0600 file.
+	if err := os.WriteFile(p, []byte("not-json"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.Write(p, sampleDoc{Version: 2, Items: []string{"c"}}); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(p); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("quarantined replacement mode = %v, err = %v; want 0600", info.Mode().Perm(), err)
+	}
+}

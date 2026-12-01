@@ -69,6 +69,30 @@ func readMemory(proc string) (Memory, error) {
 	return Memory{TotalBytes: total, UsedBytes: used, AvailableBytes: available, UsedPercent: percent(used, total)}, nil
 }
 
+func hasProcChildren(proc string) bool {
+	self := strconv.Itoa(os.Getpid())
+	_, err := os.Stat(filepath.Join(proc, self, "task", self, "children"))
+	return err == nil
+}
+
+func readTaskChildren(proc string, pid int) []int {
+	taskDir := filepath.Join(proc, strconv.Itoa(pid), "task")
+	tasks, _ := os.ReadDir(taskDir)
+	var kids []int
+	for _, t := range tasks {
+		b, err := os.ReadFile(filepath.Join(taskDir, t.Name(), "children"))
+		if err != nil {
+			continue
+		}
+		for _, f := range strings.Fields(string(b)) {
+			if k, err := strconv.Atoi(f); err == nil {
+				kids = append(kids, k)
+			}
+		}
+	}
+	return kids
+}
+
 // readProcessTree returns the RSS (and process count) of pid, or of pid and
 // every descendant when tree is set. running is false when pid is gone.
 func readProcessTree(proc string, pid int, tree bool) (rss uint64, count int, running bool, err error) {
@@ -79,21 +103,28 @@ func readProcessTree(proc string, pid int, tree bool) (rss uint64, count int, ru
 		}
 		return 0, 0, false, err
 	}
+	page := uint64(os.Getpagesize())
 	running, count = true, 1
-	rss = pages * uint64(os.Getpagesize())
+	rss = pages * page
 	if !tree {
 		return rss, count, running, nil
 	}
-	children, err := readChildren(proc)
-	if err != nil {
-		return rss, count, running, nil // the root's number is still right
+	var nextChildren func(int) []int
+	if hasProcChildren(proc) {
+		nextChildren = func(cur int) []int { return readTaskChildren(proc, cur) }
+	} else {
+		children, err := readChildren(proc)
+		if err != nil {
+			return rss, count, running, nil // the root's number is still right
+		}
+		nextChildren = func(cur int) []int { return children[cur] }
 	}
 	seen := map[int]bool{pid: true}
 	queue := []int{pid}
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		for _, child := range children[cur] {
+		for _, child := range nextChildren(cur) {
 			if seen[child] {
 				continue
 			}
@@ -106,7 +137,7 @@ func readProcessTree(proc string, pid int, tree bool) (rss uint64, count int, ru
 				}
 				return rss, count, running, fmt.Errorf("读取子进程 %d 内存失败：%w", child, err)
 			}
-			rss += childPages * uint64(os.Getpagesize())
+			rss += childPages * page
 			count++
 		}
 	}
@@ -346,8 +377,7 @@ var procUnsupported = []string{"browser"}
 // procTree is the lazy tree when the kernel lists children per thread
 // (CONFIG_PROC_CHILDREN; checked on our own process), else a full scan.
 func procTree(proc string) (*tree, error) {
-	self := strconv.Itoa(os.Getpid())
-	if _, err := os.Stat(filepath.Join(proc, self, "task", self, "children")); err != nil {
+	if !hasProcChildren(proc) {
 		procs, err := scanProcs(proc)
 		if err != nil {
 			return nil, err
@@ -356,26 +386,12 @@ func procTree(proc string) (*tree, error) {
 	}
 	page := uint64(os.Getpagesize())
 	return newLazyTree(func(pid int) (procSample, []int, bool) {
-		dir := filepath.Join(proc, strconv.Itoa(pid))
-		p, ok := readStat(filepath.Join(dir, "stat"), page)
+		p, ok := readStat(filepath.Join(proc, strconv.Itoa(pid), "stat"), page)
 		if !ok {
 			return p, nil, false
 		}
 		// Children are listed per thread: a Go process forks from any of them.
-		var kids []int
-		tasks, _ := os.ReadDir(filepath.Join(dir, "task"))
-		for _, t := range tasks {
-			b, err := os.ReadFile(filepath.Join(dir, "task", t.Name(), "children"))
-			if err != nil {
-				continue
-			}
-			for _, f := range strings.Fields(string(b)) {
-				if k, err := strconv.Atoi(f); err == nil {
-					kids = append(kids, k)
-				}
-			}
-		}
-		return p, kids, true
+		return p, readTaskChildren(proc, pid), true
 	}), nil
 }
 

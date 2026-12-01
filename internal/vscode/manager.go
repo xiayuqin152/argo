@@ -82,8 +82,9 @@ type Manager struct {
 	upgrade *bridgeUpgrade
 	warning *statefile.Warning
 
-	up      atomic.Bool
-	startMu sync.Mutex
+	up         atomic.Bool
+	verifiedAt atomic.Int64
+	startMu    sync.Mutex
 
 	// E-07: identity of the running openvscode-server (its socket file); a
 	// change means the server restarted and iframes loaded before it can no
@@ -104,7 +105,54 @@ type Manager struct {
 const (
 	prewarmDelay  = 10 * time.Second
 	prewarmWithin = 14 * 24 * time.Hour
+
+	ensureVerifyTTL = time.Second
+	proxyBufSize    = 32 << 10
 )
+
+var monotonicEpoch = time.Now()
+
+func monotonicNow() int64 {
+	return time.Since(monotonicEpoch).Nanoseconds() + 1
+}
+
+type sliceBufPool struct {
+	pool sync.Pool
+}
+
+func (p *sliceBufPool) Get() []byte {
+	return (*p.pool.Get().(*[]byte))[:proxyBufSize]
+}
+
+func (p *sliceBufPool) Put(b []byte) {
+	if cap(b) < proxyBufSize {
+		return
+	}
+	b = b[:proxyBufSize]
+	p.pool.Put(&b)
+}
+
+var proxyBufPool httputil.BufferPool = &sliceBufPool{
+	pool: sync.Pool{
+		New: func() any {
+			b := make([]byte, proxyBufSize)
+			return &b
+		},
+	},
+}
+
+func (m *Manager) markDown() {
+	m.up.Store(false)
+	m.verifiedAt.Store(0)
+}
+
+func (m *Manager) recentlyVerified() bool {
+	if !m.up.Load() {
+		return false
+	}
+	last := m.verifiedAt.Load()
+	return last > 0 && monotonicNow()-last < ensureVerifyTTL.Nanoseconds()
+}
 
 // usedMarker is touched each time a workbench document is served.
 func (l Layout) usedMarker() string { return filepath.Join(l.State, "editor-used") }
@@ -225,9 +273,10 @@ func newManager(opts Options, l Layout) (*Manager, error) {
 	m.proxy = &httputil.ReverseProxy{
 		Rewrite:        m.rewrite,
 		Transport:      m.tr,
+		BufferPool:     proxyBufPool,
 		ModifyResponse: modifyResponse,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			m.up.Store(false)
+			m.markDown()
 			if !errors.Is(err, context.Canceled) {
 				writeEditorError(w, r, http.StatusBadGateway, "VS Code 服务暂时连不上", err.Error())
 			}
@@ -393,19 +442,23 @@ func (m *Manager) serveProxy(w http.ResponseWriter, r *http.Request) {
 	h.Del("X-Frame-Options")
 	h.Del("Content-Security-Policy")
 	h.Del("Cache-Control")
-	if isUpgrade(r) && r.Header.Get("Origin") != "http://"+r.Host {
+	upgrade := isUpgrade(r)
+	if upgrade && r.Header.Get("Origin") != "http://"+r.Host {
 		writeError(w, http.StatusForbidden, "拒绝跨站请求")
 		return
 	}
-	if err := m.ensure(r.Context()); err != nil {
-		status := http.StatusBadGateway
-		if errors.Is(err, ErrNotInstalled) {
-			status = http.StatusServiceUnavailable
+	workbenchDoc := isWorkbenchDocumentPath(r.URL.Path)
+	if workbenchDoc || upgrade || !m.recentlyVerified() {
+		if err := m.ensure(r.Context()); err != nil {
+			status := http.StatusBadGateway
+			if errors.Is(err, ErrNotInstalled) {
+				status = http.StatusServiceUnavailable
+			}
+			writeEditorError(w, r, status, err.Error(), errorDetail(err))
+			return
 		}
-		writeEditorError(w, r, status, err.Error(), errorDetail(err))
-		return
 	}
-	if r.Method == http.MethodGet && isWorkbenchDocumentPath(r.URL.Path) {
+	if r.Method == http.MethodGet && workbenchDoc {
 		m.markUsed()
 	}
 	m.proxy.ServeHTTP(w, r)
@@ -464,6 +517,9 @@ func (m *Manager) ensure(ctx context.Context) error {
 	err := m.ensureUp(ctx)
 	if err == nil {
 		m.observeServer()
+		if m.up.Load() {
+			m.verifiedAt.Store(monotonicNow())
+		}
 	}
 	return err
 }
@@ -476,14 +532,14 @@ func (m *Manager) ensureUp(ctx context.Context) error {
 		if supervisorPID(m.layout) > 0 {
 			return nil
 		}
-		m.up.Store(false)
+		m.markDown()
 	}
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
 	if m.up.Load() && supervisorPID(m.layout) > 0 {
 		return nil
 	}
-	m.up.Store(false)
+	m.markDown()
 	if dialOK(m.layout.ServerSocket) {
 		m.up.Store(true)
 		return nil
@@ -664,7 +720,7 @@ func (m *Manager) OpenWindows() int {
 func (m *Manager) RestartIfIdle() error {
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
-	m.up.Store(false)
+	m.markDown()
 	if n := m.OpenWindows(); n > 0 {
 		return fmt.Errorf("%d 个编辑器窗口开着", n)
 	}

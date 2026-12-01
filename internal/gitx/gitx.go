@@ -3,16 +3,20 @@
 package gitx
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"loom/internal/apierr"
@@ -249,8 +253,11 @@ type Status struct {
 // ParseStatus parses git status --porcelain=v2 -z --branch output; paths are
 // relative to the work tree top and made absolute under top.
 func ParseStatus(top string, out []byte) Status {
+	return parseStatusRecords(top, strings.Split(string(out), "\x00"))
+}
+
+func parseStatusRecords(top string, records []string) Status {
 	s := Status{Files: []FileStatus{}}
-	records := strings.Split(string(out), "\x00")
 	for i := 0; i < len(records); i++ {
 		rec := records[i]
 		if rec == "" {
@@ -382,17 +389,162 @@ func BranchExists(dir, branch string) bool {
 	return err == nil
 }
 
+func isHexOID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// hasRemoteRefsFast checks whether the repository at dir has any
+// remote-tracking ref under refs/remotes/ without spawning git. decided is
+// false whenever the repository layout is ambiguous (env overrides, reftable,
+// symlinks, symrefs, or I/O errors) so the caller falls back to for-each-ref.
+func hasRemoteRefsFast(dir string) (hasRefs, decided bool) {
+	if os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_COMMON_DIR") != "" {
+		return false, false
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return false, false
+	}
+	gitDir, common, ok := Dirs(abs)
+	if !ok || !IsGitDir(gitDir, common) {
+		return false, false
+	}
+	if _, err := os.Stat(filepath.Join(common, "reftable")); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return false, false
+	}
+
+	ambiguous := false
+	remotesDir := filepath.Join(common, "refs", "remotes")
+	if info, err := os.Lstat(remotesDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			ambiguous = true
+		} else {
+			stack := []string{remotesDir}
+			for len(stack) > 0 {
+				cur := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				found, dirAmbiguous := scanLooseRemoteRefsDir(cur, &stack)
+				if found {
+					return true, true
+				}
+				if dirAmbiguous {
+					ambiguous = true
+				}
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		ambiguous = true
+	}
+
+	pf, err := os.Open(filepath.Join(common, "packed-refs"))
+	if err == nil {
+		defer pf.Close()
+		sc := bufio.NewScanner(pf)
+		for sc.Scan() {
+			line := strings.TrimSuffix(sc.Text(), "\r")
+			if line == "" || line[0] == '#' || line[0] == '^' {
+				continue
+			}
+			if oid, ref, ok := strings.Cut(line, " "); ok && isHexOID(oid) && strings.HasPrefix(ref, "refs/remotes/") {
+				return true, true
+			}
+		}
+		if sc.Err() != nil {
+			ambiguous = true
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		ambiguous = true
+	}
+
+	if ambiguous {
+		return false, false
+	}
+	return false, true
+}
+
+func scanLooseRemoteRefsDir(dir string, stack *[]string) (found, ambiguous bool) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return false, true
+	}
+	defer f.Close()
+	for {
+		entries, readErr := f.ReadDir(32)
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasSuffix(name, ".lock") {
+				continue
+			}
+			typ := e.Type()
+			if typ&os.ModeSymlink != 0 {
+				ambiguous = true
+				continue
+			}
+			p := filepath.Join(dir, name)
+			if typ.IsDir() {
+				*stack = append(*stack, p)
+				continue
+			}
+			if !typ.IsRegular() {
+				ambiguous = true
+				continue
+			}
+			oid, ok := readLooseRefOID(p)
+			if ok && isHexOID(oid) {
+				return true, false
+			}
+			ambiguous = true
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			ambiguous = true
+			break
+		}
+	}
+	return false, ambiguous
+}
+
+func readLooseRefOID(path string) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 128))
+	if err != nil || len(b) == 128 {
+		return "", false
+	}
+	return strings.TrimSpace(string(b)), true
+}
+
 // Unpushed counts the commits of HEAD in the repo at dir that are on no
 // remote-tracking branch (WF-18): for a branch with an upstream this is close
 // to ahead, and a new branch that was never pushed counts all its own work.
 // ok is false when the repository has no remote-tracking refs at all (then
 // every commit would count) or git fails.
 func Unpushed(ctx context.Context, dir string) (n int, ok bool) {
-	out, err := Run(ctx, dir, nil, "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/")
-	if err != nil || strings.TrimSpace(string(out)) == "" {
-		return 0, false
+	if hasRefs, decided := hasRemoteRefsFast(dir); decided {
+		if !hasRefs {
+			return 0, false
+		}
+	} else {
+		out, err := Run(ctx, dir, nil, "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/")
+		if err != nil || strings.TrimSpace(string(out)) == "" {
+			return 0, false
+		}
 	}
-	out, err = Run(ctx, dir, nil, "rev-list", "--count", "HEAD", "--not", "--remotes")
+	out, err := Run(ctx, dir, nil, "rev-list", "--count", "HEAD", "--not", "--remotes")
 	if err != nil {
 		return 0, false
 	}
@@ -405,9 +557,101 @@ func Unpushed(ctx context.Context, dir string) (n int, ok bool) {
 // branch's section when the branch is deleted.
 const BranchBaseKey = "argoBase"
 
+type fileStatStamp struct {
+	ino   uint64
+	size  int64
+	mtime int64
+	ok    bool
+}
+
+func statStamp(path string) fileStatStamp {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileStatStamp{}
+	}
+	var ino uint64
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		ino = st.Ino
+	}
+	return fileStatStamp{
+		ino:   ino,
+		size:  info.Size(),
+		mtime: info.ModTime().UnixNano(),
+		ok:    true,
+	}
+}
+
+type branchConfigStamp struct {
+	common   fileStatStamp
+	worktree fileStatStamp
+}
+
+func readBranchConfigStamp(gitDir, common string) branchConfigStamp {
+	return branchConfigStamp{
+		common:   statStamp(filepath.Join(common, "config")),
+		worktree: statStamp(filepath.Join(gitDir, "config.worktree")),
+	}
+}
+
+type branchBaseKey struct {
+	gitDir string
+	common string
+	branch string
+}
+
+type branchBaseEntry struct {
+	stamp branchConfigStamp
+	sha   string
+}
+
+const branchBaseCacheMax = 1024
+
+var branchBaseCache = struct {
+	sync.Mutex
+	m map[branchBaseKey]branchBaseEntry
+}{m: map[branchBaseKey]branchBaseEntry{}}
+
+func branchBaseEnvClean() bool {
+	return os.Getenv("GIT_DIR") == "" &&
+		os.Getenv("GIT_WORK_TREE") == "" &&
+		os.Getenv("GIT_COMMON_DIR") == "" &&
+		os.Getenv("GIT_CONFIG_PARAMETERS") == "" &&
+		os.Getenv("GIT_CONFIG_COUNT") == "" &&
+		os.Getenv("GIT_CONFIG") == ""
+}
+
+func invalidateBranchBase(dir, branch string) {
+	if branch == "" {
+		return
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return
+	}
+	gitDir, common, ok := Dirs(abs)
+	if !ok || !IsGitDir(gitDir, common) {
+		top := WorkTreeOf(RealPath(abs))
+		if top == "" {
+			return
+		}
+		gitDir, common, ok = Dirs(top)
+		if !ok || !IsGitDir(gitDir, common) {
+			return
+		}
+	}
+	branchBaseCache.Lock()
+	for k := range branchBaseCache.m {
+		if k.common == common && k.branch == branch {
+			delete(branchBaseCache.m, k)
+		}
+	}
+	branchBaseCache.Unlock()
+}
+
 // SetBranchBase records commit as the start of branch in the repo at dir.
 func SetBranchBase(dir, branch, commit string) error {
 	_, err := Run(context.Background(), dir, nil, "config", "branch."+branch+"."+BranchBaseKey, commit)
+	invalidateBranchBase(dir, branch)
 	return err
 }
 
@@ -417,18 +661,41 @@ func BranchBase(ctx context.Context, dir, branch string) string {
 	if branch == "" {
 		return ""
 	}
-	out, err := Run(ctx, dir, nil, "config", "--get", "branch."+branch+"."+BranchBaseKey)
-	if err != nil {
-		return ""
-	}
-	sha := strings.TrimSpace(string(out))
-	if len(sha) != 40 && len(sha) != 64 {
-		return ""
-	}
-	for _, c := range sha {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return ""
+	var key branchBaseKey
+	var stamp branchConfigStamp
+	cacheable := false
+	if branchBaseEnvClean() {
+		if abs, err := filepath.Abs(dir); err == nil {
+			if gitDir, common, ok := Dirs(abs); ok && IsGitDir(gitDir, common) {
+				stamp = readBranchConfigStamp(gitDir, common)
+				if stamp.common.ok {
+					key = branchBaseKey{gitDir: gitDir, common: common, branch: branch}
+					cacheable = true
+					branchBaseCache.Lock()
+					entry, hit := branchBaseCache.m[key]
+					branchBaseCache.Unlock()
+					if hit && entry.stamp == stamp {
+						return entry.sha
+					}
+				}
+			}
 		}
+	}
+	out, err := Run(ctx, dir, nil, "config", "--get", "branch."+branch+"."+BranchBaseKey)
+	sha := ""
+	if err == nil {
+		candidate := strings.TrimSpace(string(out))
+		if isHexOID(candidate) {
+			sha = candidate
+		}
+	}
+	if cacheable && ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) && (err == nil || ExitCode(err) == 1) {
+		branchBaseCache.Lock()
+		if len(branchBaseCache.m) >= branchBaseCacheMax {
+			branchBaseCache.m = map[branchBaseKey]branchBaseEntry{}
+		}
+		branchBaseCache.m[key] = branchBaseEntry{stamp: stamp, sha: sha}
+		branchBaseCache.Unlock()
 	}
 	return sha
 }
@@ -467,7 +734,9 @@ func DeleteCreatedBranch(ctx context.Context, dir, branch, commit string) (kept 
 	}
 	// Only Argo's own key; a missing key exits 5, which is fine.
 	if _, err := Run(ctx, dir, nil, "config", "--unset", "branch."+branch+"."+BranchBaseKey); err != nil && ExitCode(err) != 5 {
+		invalidateBranchBase(dir, branch)
 		return "", err
 	}
+	invalidateBranchBase(dir, branch)
 	return "", nil
 }

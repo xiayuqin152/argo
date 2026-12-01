@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +36,7 @@ import (
 	"loom/internal/gitx"
 	"loom/internal/health"
 	"loom/internal/index"
+	"loom/internal/loginenv"
 	"loom/internal/notify"
 	"loom/internal/phone"
 	"loom/internal/ports"
@@ -165,6 +167,12 @@ type Server struct {
 	// LoginEnvPeek reads the existing snapshot only, including a stale one.
 	// Unlike LoginEnvLast, it must never schedule a shell or update PATH.
 	LoginEnvPeek func() ([]string, bool)
+	loginDigest  struct {
+		mu     sync.Mutex
+		env    []string
+		digest loginenv.Digest
+		valid  bool
+	}
 	// AgentIDE prepares IDE integration (v1.22 Claude Code IDE protocol)
 	// before a Claude-family agent starts and returns its session
 	// environment. Errors are logged and the agent runs without it; nil
@@ -571,9 +579,10 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 	s.watches.OnFiles = func(root string, paths []string) { s.gitCache.invalidate(root); s.linked.filesChanged(root) }
 	s.linked = newLinkedWorktrees(ws, s.watches)
 	s.watches.OnWorktrees = s.linked.refresh
+	sessionsIdx := s.sessions
 	s.goBG(func() {
 		for {
-			if err := s.sessions.PurgeExpiredTrash(); err != nil {
+			if err := sessionsIdx.PurgeExpiredTrash(); err != nil {
 				log.Printf("session trash: %v", err)
 			}
 			if !s.sleep(time.Hour) {
@@ -705,12 +714,42 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	}
 }
 
+const (
+	conditionalJSONInitCap = 16 << 10 // 16 KiB initial buffer covers typical summary/list polls without regrowth
+	conditionalJSONMaxCap  = 1 << 20  // 1 MiB cap bounds retained pool memory
+)
+
+var conditionalJSONBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, conditionalJSONInitCap))
+	},
+}
+
+func formatStrongETag(sum [sha256.Size]byte) string {
+	var buf [2 + sha256.Size*2]byte
+	buf[0] = '"'
+	hex.Encode(buf[1:1+sha256.Size*2], sum[:])
+	buf[len(buf)-1] = '"'
+	return string(buf[:])
+}
+
 // writeConditionalJSON encodes v as JSON, computes its strong ETag over the
 // complete encoded body, sets private cache headers, and serves it with
 // conditional request handling (If-None-Match -> 304).
 func writeConditionalJSON(w http.ResponseWriter, r *http.Request, v any) {
-	var body bytes.Buffer
-	if err := json.NewEncoder(&body).Encode(v); err != nil {
+	body := conditionalJSONBufPool.Get().(*bytes.Buffer)
+	body.Reset()
+	defer func() {
+		// net/http.ServeContent spawns an unsynchronized goroutine for
+		// multi-range requests (len(ranges) > 1) that can outlive ServeContent
+		// on early writer errors. Only recycle buffers when no Range header
+		// was sent so ServeContent is strictly synchronous.
+		if body.Cap() <= conditionalJSONMaxCap && r.Header.Get("Range") == "" {
+			body.Reset()
+			conditionalJSONBufPool.Put(body)
+		}
+	}()
+	if err := json.NewEncoder(body).Encode(v); err != nil {
 		fail(w, err)
 		return
 	}
@@ -718,11 +757,12 @@ func writeConditionalJSON(w http.ResponseWriter, r *http.Request, v any) {
 		fail(w, err)
 		return
 	}
+	b := body.Bytes()
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-cache")
 	w.Header().Add("Vary", "Authorization, Cookie")
-	w.Header().Set("ETag", fmt.Sprintf(`"%x"`, sha256.Sum256(body.Bytes())))
-	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body.Bytes()))
+	w.Header().Set("ETag", formatStrongETag(sha256.Sum256(b)))
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(b))
 }
 
 // writeError is the one error body of the server package: {error, detail,

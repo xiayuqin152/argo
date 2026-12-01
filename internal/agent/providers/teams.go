@@ -38,6 +38,12 @@ func teamScoped(m model.Manifest) bool {
 // teamTranscriptHome recovers only a recorded native layout. It never
 // consults the current user's HOME or CLI environment for historical runs.
 func teamTranscriptHome(ctx context.Context, engine, transcript string) string {
+	return teamTranscriptHomeWith(ctx, engine, transcript, func(path string) (string, error) {
+		return paths.CanonicalContext(ctx, path)
+	})
+}
+
+func teamTranscriptHomeWith(ctx context.Context, engine, transcript string, canonical func(string) (string, error)) string {
 	if !filepath.IsAbs(transcript) || !strings.HasSuffix(transcript, ".jsonl") || strings.HasPrefix(filepath.Base(transcript), ".") {
 		return ""
 	}
@@ -48,7 +54,7 @@ func teamTranscriptHome(ctx context.Context, engine, transcript string) string {
 	if engine == "claude" {
 		projects := filepath.Dir(filepath.Dir(path))
 		if filepath.Base(projects) == "projects" {
-			home, _ := paths.CanonicalContext(ctx, filepath.Dir(projects))
+			home, _ := canonical(filepath.Dir(projects))
 			return home
 		}
 	}
@@ -58,7 +64,7 @@ func teamTranscriptHome(ctx context.Context, engine, transcript string) string {
 				return ""
 			}
 			if filepath.Base(dir) == "sessions" {
-				home, _ := paths.CanonicalContext(ctx, filepath.Dir(dir))
+				home, _ := canonical(filepath.Dir(dir))
 				return home
 			}
 			if strings.HasPrefix(filepath.Base(dir), ".") {
@@ -78,10 +84,16 @@ var teamBindingReads atomic.Int64
 // read: unreadable evidence must not grant access. readErr retains that
 // failure for display, along with any scope established by the manifest.
 func recordedTeamSession(m model.Manifest) (teamSession, bool, error) {
-	return recordedTeamSessionWithRead(context.Background(), m, store.Read)
+	return recordedTeamSessionWithRead(context.Background(), m, bindingReadForTeam)
 }
 
 func recordedTeamSessionWithRead(ctx context.Context, m model.Manifest, read func(string, string, any) error) (teamSession, bool, error) {
+	return teamRecordedSession(ctx, m, read, func(path string) (string, error) {
+		return paths.CanonicalContext(ctx, path)
+	})
+}
+
+func teamRecordedSession(ctx context.Context, m model.Manifest, read func(string, string, any) error, canonical func(string) (string, error)) (teamSession, bool, error) {
 	var readErr error
 	for _, path := range []string{m.NativeHome, m.Profile.NativeHome, m.Transcript, m.CWD} {
 		if ctx.Err() != nil || paths.ValidatePath(filepath.Clean(path)) != nil {
@@ -99,19 +111,19 @@ func recordedTeamSessionWithRead(ctx context.Context, m model.Manifest, read fun
 	}
 	home := firstNonEmpty(m.NativeHome, m.Profile.NativeHome)
 	if home == "" {
-		home = teamTranscriptHome(ctx, m.Profile.Engine, m.Transcript)
+		home = teamTranscriptHomeWith(ctx, m.Profile.Engine, m.Transcript, canonical)
 		if home == "" {
-			home = teamTranscriptHome(ctx, m.Profile.Engine, b.Transcript)
+			home = teamTranscriptHomeWith(ctx, m.Profile.Engine, b.Transcript, canonical)
 		}
 	}
 	if !filepath.IsAbs(home) {
 		return teamSession{}, false, readErr
 	}
-	home, err = paths.CanonicalContext(ctx, home)
+	home, err = canonical(home)
 	if err != nil {
 		return teamSession{}, false, readErr
 	}
-	transcript, err := paths.CanonicalContext(ctx, b.Transcript)
+	transcript, err := canonical(b.Transcript)
 	if err != nil {
 		return teamSession{}, false, readErr
 	}
@@ -119,23 +131,23 @@ func recordedTeamSessionWithRead(ctx context.Context, m model.Manifest, read fun
 	return teamSession{scope, b.SessionID, transcript}, readErr == nil, readErr
 }
 
-// resumedTeamSession is the session a historical resume (one without a
+// teamResumedSession is the session a historical resume (one without a
 // TeamID) continued: the one its launcher recorded in the manifest. A /clear
 // or Codex /new later moves the run's binding to another session, not the
 // run to another team. Without a complete launch record, the recorded
 // session stands in.
-func resumedTeamSession(ctx context.Context, m model.Manifest, scope teamScope, recorded teamSession, known bool) (teamSession, bool) {
+func teamResumedSession(ctx context.Context, m model.Manifest, scope teamScope, recorded teamSession, known bool, canonical func(string) (string, error)) (teamSession, bool) {
 	if m.RootSessionID != "" && m.Transcript != "" {
-		transcript, err := paths.CanonicalContext(ctx, m.Transcript)
+		transcript, err := canonical(m.Transcript)
 		return teamSession{scope, m.RootSessionID, transcript}, err == nil
 	}
 	return recorded, known
 }
 
-// launchedTeamSession preserves a scoped run's original session after its
+// teamLaunchedSession preserves a scoped run's original session after its
 // binding moves. Only recorded paths establish this alias; the current
 // process's native home and environment say nothing about an old launch.
-func launchedTeamSession(ctx context.Context, m model.Manifest, scope teamScope) (teamSession, bool) {
+func teamLaunchedSession(ctx context.Context, m model.Manifest, scope teamScope, canonical func(string) (string, error)) (teamSession, bool) {
 	if m.RootSessionID == "" || strings.ContainsAny(m.RootSessionID, `/\*?[]`) {
 		return teamSession{}, false
 	}
@@ -145,8 +157,8 @@ func launchedTeamSession(ctx context.Context, m model.Manifest, scope teamScope)
 		// A same-ID file under another project is not evidence for this
 		// launch. Without an explicit transcript, only its CWD fixes the layout.
 		project := filepath.Join(scope.home, "projects", ClaudeProjectPath(m.CWD))
-		parent, err := paths.CanonicalContext(ctx, filepath.Dir(transcript))
-		canonicalProject, projectErr := paths.CanonicalContext(ctx, project)
+		parent, err := canonical(filepath.Dir(transcript))
+		canonicalProject, projectErr := canonical(project)
 		if err != nil || projectErr != nil || parent != canonicalProject {
 			return teamSession{}, false
 		}
@@ -154,8 +166,8 @@ func launchedTeamSession(ctx context.Context, m model.Manifest, scope teamScope)
 	if !filepath.IsAbs(transcript) {
 		return teamSession{}, false
 	}
-	transcript, err := paths.CanonicalContext(ctx, transcript)
-	if err != nil || teamTranscriptHome(ctx, scope.engine, transcript) != scope.home ||
+	transcript, err := canonical(transcript)
+	if err != nil || teamTranscriptHomeWith(ctx, scope.engine, transcript, canonical) != scope.home ||
 		scope.engine == "claude" && filepath.Base(transcript) != m.RootSessionID+".jsonl" {
 		return teamSession{}, false
 	}
@@ -172,6 +184,8 @@ type Teams struct {
 	// The queried run's own binding failed to read, or it explicitly names
 	// a root with an unreadable binding in the same native scope.
 	bindingUnreadable bool
+	// Per-run binding/root-binding unreadability across all runs in teamsFrom.
+	bindingUnreadableRuns map[string]bool
 }
 
 // readTeams reads the team of every recorded run, and of m, which a caller
@@ -181,7 +195,7 @@ func readTeams(m model.Manifest) (*Teams, error) {
 	if err != nil {
 		return nil, err
 	}
-	return teamsFrom(context.Background(), m, listed, recordedTeamSession)
+	return teamsFrom(context.Background(), m, listed, nil)
 }
 
 // Both ordinary team reads and report search use this exact trust algorithm.
@@ -191,7 +205,9 @@ func teamsFrom(ctx context.Context, m model.Manifest, listed []model.Manifest, s
 	for _, run := range listed {
 		byID[run.ID] = run
 	}
-	byID[m.ID] = m
+	if m.ID != "" {
+		byID[m.ID] = m
+	}
 	runs := make([]model.Manifest, 0, len(byID))
 	for _, run := range byID {
 		runs = append(runs, run)
@@ -202,7 +218,34 @@ func teamsFrom(ctx context.Context, m model.Manifest, listed []model.Manifest, s
 		}
 		return runs[i].Created.Before(runs[j].Created)
 	})
-	t := &Teams{roots: make(map[string]string, len(runs)), runs: map[string]map[string]bool{}}
+	canonical := map[string]string{}
+	canonicalize := func(path string) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if path == "" {
+			return paths.CanonicalContext(ctx, path)
+		}
+		if c, ok := canonical[path]; ok {
+			return c, nil
+		}
+		c, err := paths.CanonicalContext(ctx, path)
+		if err != nil {
+			return "", err
+		}
+		canonical[path] = c
+		return c, nil
+	}
+	if sessionOf == nil {
+		sessionOf = func(run model.Manifest) (teamSession, bool, error) {
+			return teamRecordedSession(ctx, run, bindingReadForTeam, canonicalize)
+		}
+	}
+	t := &Teams{
+		roots:                 make(map[string]string, len(runs)),
+		runs:                  map[string]map[string]bool{},
+		bindingUnreadableRuns: map[string]bool{},
+	}
 	scopes := map[string]teamScope{}
 	badBindings := map[string]teamScope{}
 	previous := map[teamSession]string{}
@@ -216,13 +259,17 @@ func teamsFrom(ctx context.Context, m model.Manifest, listed []model.Manifest, s
 			scope := identity.teamScope
 			if readErr != nil && scope.home != "" {
 				badBindings[run.ID] = scope
+				t.bindingUnreadableRuns[run.ID] = true
 				if run.ID == m.ID {
 					t.bindingUnreadable = true
 				}
 			}
-			if run.ID == m.ID && ok && run.Resume && run.TeamID != "" && run.TeamID != run.ID {
+			if ok && run.Resume && run.TeamID != "" && run.TeamID != run.ID {
 				if failed, exists := badBindings[run.TeamID]; exists && failed == scope {
-					t.bindingUnreadable = true
+					t.bindingUnreadableRuns[run.ID] = true
+					if run.ID == m.ID {
+						t.bindingUnreadable = true
+					}
 				}
 			}
 			if ok {
@@ -230,7 +277,7 @@ func teamsFrom(ctx context.Context, m model.Manifest, listed []model.Manifest, s
 			}
 			known := ok && identity.session != "" && identity.transcript != ""
 			if ok && run.Resume {
-				resumed, complete := resumedTeamSession(ctx, run, scope, identity, known)
+				resumed, complete := teamResumedSession(ctx, run, scope, identity, known, canonicalize)
 				prior := previous[resumed]
 				if run.TeamID != "" {
 					if t.roots[run.TeamID] == run.TeamID && scopes[run.TeamID] == scope {
@@ -248,7 +295,7 @@ func teamsFrom(ctx context.Context, m model.Manifest, listed []model.Manifest, s
 			}
 			// A rejected claim to another team cannot grant a launch alias.
 			if ok && (!run.Resume || run.TeamID == "" || root == run.TeamID) {
-				if launched, complete := launchedTeamSession(ctx, run, scope); complete {
+				if launched, complete := teamLaunchedSession(ctx, run, scope, canonicalize); complete {
 					previous[launched] = run.ID
 				}
 			}
@@ -316,7 +363,7 @@ func TeamRunsWithDiagnostics(run string) (map[string]bool, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	team, err := teamsFrom(context.Background(), m, listed, recordedTeamSession)
+	team, err := teamsFrom(context.Background(), m, listed, nil)
 	if err != nil {
 		return nil, false, err
 	}
@@ -330,6 +377,91 @@ func TeamRunsWithDiagnostics(run string) (map[string]bool, bool, error) {
 		}
 	}
 	return runs, unreadable, nil
+}
+
+// ReadOnlyTeams is one per-request read-only snapshot of all recorded runs and
+// their team relations, sharing store.ListReadOnly() and teamsFrom() across
+// multiple runs in a single request.
+type ReadOnlyTeams struct {
+	teams  *Teams
+	byID   map[string]model.Manifest
+	broken map[string]bool
+}
+
+// LoadReadOnlyTeams reads all recorded manifests read-only and computes their
+// team relations once.
+func LoadReadOnlyTeams(ctx context.Context) (*ReadOnlyTeams, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	listed, brokenList, err := store.ListReadOnly()
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	teams, err := teamsFrom(ctx, model.Manifest{}, listed, nil)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]model.Manifest, len(listed))
+	for _, m := range listed {
+		byID[m.ID] = m
+	}
+	var broken map[string]bool
+	if len(brokenList) > 0 {
+		broken = make(map[string]bool, len(brokenList))
+		for _, c := range brokenList {
+			broken[c.Run] = true
+		}
+	}
+	return &ReadOnlyTeams{teams: teams, byID: byID, broken: broken}, nil
+}
+
+// RunsFor returns the team runs and binding/root unreadability flag for m from
+// this read-only snapshot. ok is false when m is absent or differs in
+// team-relevant fields from the snapshot.
+func (r *ReadOnlyTeams) RunsFor(m model.Manifest) (runs map[string]bool, unreadable, ok bool) {
+	if r == nil || r.teams == nil {
+		return nil, false, false
+	}
+	if m.ID == "" {
+		return map[string]bool{"": true}, false, true
+	}
+	if !teamScoped(m) {
+		return map[string]bool{m.ID: true}, false, true
+	}
+	snap, exists := r.byID[m.ID]
+	if !exists ||
+		snap.WorkspaceID != m.WorkspaceID ||
+		snap.Profile.Engine != m.Profile.Engine ||
+		snap.NativeHome != m.NativeHome ||
+		snap.Profile.NativeHome != m.Profile.NativeHome ||
+		snap.RootSessionID != m.RootSessionID ||
+		snap.Transcript != m.Transcript ||
+		snap.Resume != m.Resume ||
+		snap.TeamID != m.TeamID {
+		return nil, false, false
+	}
+	runs, inTeams := r.teams.of(m.ID)
+	if !inTeams {
+		return nil, false, false
+	}
+	unreadable = r.teams.bindingUnreadableRuns[m.ID]
+	if m.Resume && m.TeamID != "" && m.TeamID != m.ID && r.broken[m.TeamID] {
+		unreadable = true
+	}
+	return runs, unreadable, true
+}
+
+// Manifest returns the manifest for id from this read-only snapshot.
+func (r *ReadOnlyTeams) Manifest(id string) (model.Manifest, bool) {
+	if r == nil {
+		return model.Manifest{}, false
+	}
+	m, ok := r.byID[id]
+	return m, ok
 }
 
 // ResumeTeamID is persisted only by a trusted resume launcher.
@@ -361,7 +493,7 @@ func ResolveResumeFrom(m model.Manifest, listed []model.Manifest) (string, model
 	if !teamScoped(m) {
 		return m.ID, model.Manifest{}, nil
 	}
-	t, err := teamsFrom(context.Background(), m, listed, recordedTeamSession)
+	t, err := teamsFrom(context.Background(), m, listed, nil)
 	if err != nil {
 		return "", model.Manifest{}, err
 	}

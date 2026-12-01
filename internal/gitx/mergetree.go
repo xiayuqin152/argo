@@ -78,16 +78,27 @@ func MergeTree(ctx context.Context, repo, a, b string) ([]string, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w（%s）", ErrMergeTreeUnsupported, version)
 	}
-	common, err := Run(ctx, repo, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil {
-		return nil, err
+	var common string
+	if os.Getenv("GIT_DIR") == "" && os.Getenv("GIT_COMMON_DIR") == "" {
+		if abs, absErr := filepath.Abs(repo); absErr == nil {
+			if gitDir, c, ok := Dirs(abs); ok && IsGitDir(gitDir, c) {
+				common = c
+			}
+		}
+	}
+	if common == "" {
+		out, err := Run(ctx, repo, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		if err != nil {
+			return nil, err
+		}
+		common = strings.TrimSpace(string(out))
 	}
 	tmp, err := os.MkdirTemp("", "loom-merge-tree-")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(tmp)
-	env := []string{"GIT_OBJECT_DIRECTORY=" + tmp, "GIT_ALTERNATE_OBJECT_DIRECTORIES=" + filepath.Join(strings.TrimSpace(string(common)), "objects")}
+	env := []string{"GIT_OBJECT_DIRECTORY=" + tmp, "GIT_ALTERNATE_OBJECT_DIRECTORIES=" + filepath.Join(common, "objects")}
 	out, err := RunEnv(ctx, repo, env, nil, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "--end-of-options", a, b)
 	if err != nil && ExitCode(err) != 1 {
 		return nil, err

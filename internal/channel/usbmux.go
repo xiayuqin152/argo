@@ -82,17 +82,21 @@ func muxOperation(data []byte) (op, id string, err error) {
 		return "", "", errors.New("usbmux 操作未允许：" + op)
 	}
 }
-func readMux(r io.Reader) (header [16]byte, payload []byte, err error) {
-	if _, err = io.ReadFull(r, header[:]); err != nil {
-		return
+func readMux(r io.Reader) ([]byte, error) {
+	var header [16]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return nil, err
 	}
 	size := binary.LittleEndian.Uint32(header[:4])
 	if size < 16 || size > maxUSBMuxMessage || binary.LittleEndian.Uint32(header[4:8]) != 1 || binary.LittleEndian.Uint32(header[8:12]) != 8 {
-		return header, nil, errors.New("仅允许有界的 usbmux plist v1 请求")
+		return nil, errors.New("仅允许有界的 usbmux plist v1 请求")
 	}
-	payload = make([]byte, size-16)
-	_, err = io.ReadFull(r, payload)
-	return
+	frame := make([]byte, size)
+	copy(frame[:16], header[:])
+	if _, err := io.ReadFull(r, frame[16:]); err != nil {
+		return nil, err
+	}
+	return frame, nil
 }
 func muxDenied(header [16]byte) []byte {
 	p := []byte(`<?xml version="1.0"?><plist version="1.0"><dict><key>MessageType</key><string>Result</string><key>Number</key><integer>1</integer></dict></plist>`)
@@ -108,13 +112,13 @@ func proxyUSBMux(parent context.Context, client net.Conn, open func(context.Cont
 	defer cancel()
 	incoming, writer := io.Pipe()
 	pumpDone := make(chan struct{})
-	go func() { io.Copy(writer, client); writer.Close(); cancel(); close(pumpDone) }()
+	go func() { copyPooled(writer, client); writer.Close(); cancel(); close(pumpDone) }()
 	stopClient := context.AfterFunc(ctx, func() { client.Close(); incoming.Close() })
 	defer stopClient()
 	defer func() { client.Close(); incoming.Close(); writer.Close(); <-pumpDone }()
 	br := bufio.NewReader(incoming)
 	// Do not open the device service before a complete client request exists.
-	head, payload, err := readMux(br)
+	frame, err := readMux(br)
 	if err != nil {
 		return
 	}
@@ -127,7 +131,7 @@ func proxyUSBMux(parent context.Context, client net.Conn, open func(context.Cont
 	defer stop()
 	server := bufio.NewReader(up)
 	for {
-		op, id, err := muxOperation(payload)
+		op, id, err := muxOperation(frame[16:])
 		if err == nil && op == "ReadPairRecord" {
 			if authorize == nil {
 				err = errors.New("配对记录读取默认拒绝")
@@ -136,41 +140,41 @@ func proxyUSBMux(parent context.Context, client net.Conn, open func(context.Cont
 			}
 		}
 		if err != nil {
-			client.Write(muxDenied(head))
+			client.Write(muxDenied([16]byte(frame[:16])))
 			return
 		}
-		if _, err = up.Write(append(head[:], payload...)); err != nil {
+		if _, err = up.Write(frame); err != nil {
 			return
 		}
 		timeout := time.AfterFunc(requestWait, func() { up.Close() })
-		response, body, err := readMux(server)
+		response, err := readMux(server)
 		timeout.Stop()
 		if err != nil {
 			return
 		}
-		if binary.LittleEndian.Uint32(response[12:]) != binary.LittleEndian.Uint32(head[12:]) {
+		if binary.LittleEndian.Uint32(response[12:16]) != binary.LittleEndian.Uint32(frame[12:16]) {
 			return
 		}
-		if _, err = client.Write(append(response[:], body...)); err != nil {
+		if _, err = client.Write(response); err != nil {
 			return
 		}
 		if op == "Connect" {
-			if !muxSuccess(body) {
+			if !muxSuccess(response[16:]) {
 				return
 			}
 			done := make(chan struct{}, 2)
-			go func() { io.Copy(client, server); cancel(); done <- struct{}{} }()
-			go func() { io.Copy(up, br); cancel(); done <- struct{}{} }()
+			go func() { copyPooled(client, server); cancel(); done <- struct{}{} }()
+			go func() { copyPooled(up, br); cancel(); done <- struct{}{} }()
 			<-done
 			<-done
 			return
 		}
 		if op == "Listen" {
-			if !muxSuccess(body) {
+			if !muxSuccess(response[16:]) {
 				return
 			}
 			done := make(chan struct{})
-			go func() { io.Copy(client, server); client.Close(); close(done) }()
+			go func() { copyPooled(client, server); client.Close(); close(done) }()
 			// Any further input ends the subscription; it cannot become an
 			// unfiltered smart socket through Listen either.
 			var extra [1]byte
@@ -180,7 +184,7 @@ func proxyUSBMux(parent context.Context, client net.Conn, open func(context.Cont
 			<-done
 			return
 		}
-		head, payload, err = readMux(br)
+		frame, err = readMux(br)
 		if err != nil {
 			return
 		}

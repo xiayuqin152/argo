@@ -72,19 +72,90 @@ func (s *Service) overrideTree(ctx context.Context, repo, tree string, override 
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
-	var info bytes.Buffer
+	candidates := make([]string, 0, len(paths))
 	for _, p := range paths {
 		blob := override[p]
-		if _, err := s.git(ctx, repo, nil, nil, "cat-file", "-e", blob+"^{blob}"); err != nil {
-			continue // pruned or never written: the working-tree content stays
+		if blob == "" || strings.ContainsAny(blob, " \t\r\n\x00") {
+			continue
 		}
-		mode := "100644"
-		if out, err := s.git(ctx, repo, nil, nil, "ls-tree", "-z", tree, "--", p); err == nil {
-			if f := strings.Fields(string(out)); len(f) > 0 && (f[0] == "100755" || f[0] == "120000") {
-				mode = f[0]
+		candidates = append(candidates, p)
+	}
+	if len(candidates) == 0 {
+		return tree, nil
+	}
+	var batchIn bytes.Buffer
+	for _, p := range candidates {
+		batchIn.WriteString(override[p])
+		batchIn.WriteString("^{blob}\n")
+	}
+	batchOut, err := s.git(ctx, repo, nil, batchIn.Bytes(), "cat-file", "--batch-check=%(objecttype)")
+	if err != nil {
+		return "", err
+	}
+	lines := strings.Split(strings.TrimSuffix(string(batchOut), "\n"), "\n")
+	validPaths := make([]string, 0, len(candidates))
+	for i, p := range candidates {
+		if i < len(lines) && strings.TrimSpace(lines[i]) == "blob" {
+			validPaths = append(validPaths, p)
+		}
+	}
+	if len(validPaths) == 0 {
+		return tree, nil
+	}
+
+	const (
+		maxBatchPaths = 500
+		maxBatchBytes = 64 << 10
+	)
+	modes := make(map[string]string)
+	parseLsTree := func(out []byte) {
+		for _, rec := range splitZ(out) {
+			meta, p, ok := strings.Cut(rec, "\t")
+			if !ok {
+				continue
+			}
+			if f := strings.Fields(meta); len(f) > 0 && (f[0] == "100755" || f[0] == "120000") {
+				modes[p] = f[0]
 			}
 		}
-		fmt.Fprintf(&info, "%s %s\t%s\x00", mode, blob, p)
+	}
+	for start := 0; start < len(validPaths); {
+		end := start
+		argBytes := 0
+		for end < len(validPaths) && end-start < maxBatchPaths {
+			specLen := len(":(literal)") + len(validPaths[end]) + 1
+			if end > start && argBytes+specLen > maxBatchBytes {
+				break
+			}
+			argBytes += specLen
+			end++
+		}
+		chunk := validPaths[start:end]
+		start = end
+
+		args := make([]string, 0, 5+len(chunk))
+		args = append(args, "ls-tree", "-z", "--full-tree", tree, "--")
+		for _, p := range chunk {
+			args = append(args, ":(literal)"+p)
+		}
+		if out, err := s.git(ctx, repo, nil, nil, args...); err == nil {
+			parseLsTree(out)
+		} else {
+			for _, p := range chunk {
+				if out, err := s.git(ctx, repo, nil, nil, "ls-tree", "-z", "--full-tree", tree, "--", ":(literal)"+p); err == nil {
+					parseLsTree(out)
+				}
+			}
+		}
+	}
+
+	var info bytes.Buffer
+	for _, p := range validPaths {
+		mode := modes[p]
+		if mode == "" {
+			mode = "100644"
+		}
+		fmt.Fprintf(&info, "%s %s\t%s\x00", mode, override[p], p)
 	}
 	if info.Len() == 0 {
 		return tree, nil

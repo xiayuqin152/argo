@@ -507,3 +507,124 @@ func TestEditorStartFailureShowsShortMessageAndLog(t *testing.T) {
 		t.Fatalf("resource: %d %s", st, body)
 	}
 }
+
+func TestProxyBufferPoolConfiguredAndReslices(t *testing.T) {
+	testEnv(t)
+	ts := newTestServer(t, Options{Roots: rootsOf(nil), Command: []string{"/bin/false"}})
+	if ts.m.proxy.BufferPool == nil {
+		t.Fatal("proxy.BufferPool is nil")
+	}
+	b := ts.m.proxy.BufferPool.Get()
+	if len(b) != proxyBufSize || cap(b) < proxyBufSize {
+		t.Fatalf("Get() len=%d cap=%d, want %d", len(b), cap(b), proxyBufSize)
+	}
+	// Put a truncated subslice back; next Get must restore full length.
+	ts.m.proxy.BufferPool.Put(b[:128])
+	b2 := ts.m.proxy.BufferPool.Get()
+	if len(b2) != proxyBufSize {
+		t.Fatalf("Get() after short Put len=%d, want %d", len(b2), proxyBufSize)
+	}
+	ts.m.proxy.BufferPool.Put(b2)
+	// Undersized slice must be ignored safely.
+	ts.m.proxy.BufferPool.Put(make([]byte, 16))
+	b3 := ts.m.proxy.BufferPool.Get()
+	if len(b3) != proxyBufSize {
+		t.Fatalf("Get() after undersized Put len=%d, want %d", len(b3), proxyBufSize)
+	}
+	ts.m.proxy.BufferPool.Put(b3)
+}
+
+func TestProxyVerifyTTLSkipsStaticAndInvalidates(t *testing.T) {
+	l := testEnv(t)
+	if err := l.prepareState(); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", l.ServerSocket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/vscode/ws", func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		c.Close(websocket.StatusNormalClosure, "ok")
+	})
+	mux.HandleFunc("/vscode/", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("ok"))
+	})
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+
+	ts := newTestServer(t, Options{Roots: rootsOf(nil), Command: []string{"/bin/false"}})
+
+	// First static request verifies and sets verifiedAt.
+	if st, _, _ := ts.get("/vscode/static/out/a.js"); st != 200 {
+		t.Fatalf("first static: %d", st)
+	}
+	v1 := ts.m.verifiedAt.Load()
+	if v1 <= 0 || !ts.m.recentlyVerified() {
+		t.Fatalf("expected verifiedAt > 0 and recentlyVerified after first request, got %d", v1)
+	}
+
+	// Second static request within TTL skips m.ensure, leaving verifiedAt unchanged.
+	if st, _, _ := ts.get("/vscode/static/out/b.js"); st != 200 {
+		t.Fatalf("second static: %d", st)
+	}
+	if v2 := ts.m.verifiedAt.Load(); v2 != v1 {
+		t.Fatalf("static asset re-ran ensure within TTL: verifiedAt %d -> %d", v1, v2)
+	}
+
+	// Workbench document ALWAYS runs m.ensure, advancing verifiedAt.
+	if st, _, _ := ts.get("/vscode/"); st != 200 {
+		t.Fatalf("workbench doc: %d", st)
+	}
+	v3 := ts.m.verifiedAt.Load()
+	if v3 <= v1 {
+		t.Fatalf("workbench doc skipped ensure: verifiedAt %d -> %d", v1, v3)
+	}
+
+	// WebSocket upgrade ALWAYS runs m.ensure, advancing verifiedAt.
+	h := http.Header{}
+	h.Set("Authorization", "Bearer "+testToken)
+	h.Set("Origin", "http://"+ts.host)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws://"+ts.host+"/vscode/ws", &websocket.DialOptions{HTTPHeader: h, HTTPClient: ts.client})
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	c.CloseNow()
+	v4 := ts.m.verifiedAt.Load()
+	if v4 <= v3 {
+		t.Fatalf("ws upgrade skipped ensure: verifiedAt %d -> %d", v3, v4)
+	}
+
+	// RestartIfIdle immediately invalidates verifiedAt.
+	if err := ts.m.RestartIfIdle(); err != nil {
+		t.Fatalf("RestartIfIdle: %v", err)
+	}
+	if ts.m.verifiedAt.Load() != 0 || ts.m.recentlyVerified() {
+		t.Fatal("RestartIfIdle did not invalidate verify TTL")
+	}
+
+	// Re-verify, then kill backend and hit static asset -> ErrorHandler invalidates TTL.
+	if st, _, _ := ts.get("/vscode/static/out/c.js"); st != 200 {
+		t.Fatalf("re-verify static: %d", st)
+	}
+	if !ts.m.recentlyVerified() {
+		t.Fatal("expected recentlyVerified before shutdown")
+	}
+	srv.Close()
+	ln.Close()
+	os.Remove(l.ServerSocket)
+	if st, _, _ := ts.get("/vscode/static/out/d.js"); st != http.StatusBadGateway {
+		t.Fatalf("expected 502 after backend close, got %d", st)
+	}
+	if ts.m.verifiedAt.Load() != 0 || ts.m.recentlyVerified() {
+		t.Fatal("ErrorHandler did not invalidate verify TTL")
+	}
+}
