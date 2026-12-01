@@ -266,9 +266,10 @@ export function locateTurnRow(turns, lines, index, { prefixLen = MATCH_PREFIX, c
   const turn = list[index];
   const key = info.keys[index];
   if (!turn?.nativeId || !key) return null;
+  const candidates = candidateChains(Array.isArray(lines) ? lines : [], { cursorRow });
   let found = [];
   let hasOwnLine = false;
-  for (const candidate of candidateChains(Array.isArray(lines) ? lines : [], { cursorRow })) {
+  for (const candidate of candidates) {
     const at = matchBoundary(candidate.texts, key, prefixLen);
     if (at < 0) continue;
     found.push(candidate.row);
@@ -277,7 +278,7 @@ export function locateTurnRow(turns, lines, index, { prefixLen = MATCH_PREFIX, c
   const groupSize = info.size[index];
   if (hasOwnLine && found.length > groupSize) {
     found = [];
-    for (const candidate of candidateChains(Array.isArray(lines) ? lines : [], { cursorRow })) {
+    for (const candidate of candidates) {
       if (matchBoundary(candidate.texts, key, prefixLen) === 0) found.push(candidate.row);
     }
   }

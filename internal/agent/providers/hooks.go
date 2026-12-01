@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -907,13 +908,58 @@ func taskByID(s *model.Snapshot, id string) *model.Task {
 	return nil
 }
 
+type cachedBinding struct {
+	exists  bool
+	size    int64
+	modTime int64
+	binding Binding
+}
+
+var explicitBindingCache = struct {
+	sync.Mutex
+	byPath map[string]cachedBinding
+}{byPath: map[string]cachedBinding{}}
+
 // BindExplicit is the native session and transcript of a run. The observed
 // binding wins over the launch manifest: it moves with /clear, /resume and
 // /new, while the manifest keeps the session the run started with.
 func BindExplicit(m model.Manifest) Binding {
+	fallback := Binding{SessionID: m.RootSessionID, Transcript: m.Transcript}
+	dir, err := store.Dir(m.ID)
+	if err != nil {
+		return fallback
+	}
+	path := filepath.Join(dir, "binding.json")
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return fallback
+		}
+		return fallback
+	}
+	size, mod := info.Size(), info.ModTime().UnixNano()
+	explicitBindingCache.Lock()
+	if ent, ok := explicitBindingCache.byPath[path]; ok && ent.exists && ent.size == size && ent.modTime == mod {
+		explicitBindingCache.Unlock()
+		if ent.binding.SessionID != "" {
+			return ent.binding
+		}
+		return fallback
+	}
+	explicitBindingCache.Unlock()
+
 	var observed Binding
-	if store.Read(m.ID, "binding.json", &observed) == nil && observed.SessionID != "" {
+	if store.Read(m.ID, "binding.json", &observed) != nil {
+		return fallback
+	}
+	explicitBindingCache.Lock()
+	if len(explicitBindingCache.byPath) >= 512 {
+		clear(explicitBindingCache.byPath)
+	}
+	explicitBindingCache.byPath[path] = cachedBinding{exists: true, size: size, modTime: mod, binding: observed}
+	explicitBindingCache.Unlock()
+	if observed.SessionID != "" {
 		return observed
 	}
-	return Binding{SessionID: m.RootSessionID, Transcript: m.Transcript}
+	return fallback
 }

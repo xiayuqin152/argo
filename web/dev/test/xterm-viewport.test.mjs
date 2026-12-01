@@ -280,3 +280,31 @@ test('hidden display deferral leaves real parser completion and TermFlow acknowl
   f.visible(true); f.frame(); f.aligned();
   flow.closed();
 });
+
+test('pre-populated buffer opened into a fresh Viewport syncs scrollHeight without new output', { timeout: 5000 }, async t => {
+  // Reproduces background-connected sessions: replay populates term buffer BEFORE
+  // Terminal.open() constructs Viewport, and refit keeps the same grid (no resize).
+  const f = viewportFixture(t, { visible: true, cols: 20, rows: 6 });
+  await write(f.term, lines(120)); f.frame();
+  f.viewport.dispose();
+  // Construct a brand-new Viewport over the already-populated buffer without
+  // manually calling viewport._sync() (exact Terminal.open() sequence).
+  const core = f.term._core;
+  const fresh = new f.viewport.constructor(f.host, f.screen, core._bufferService,
+    f.render._coreBrowserService, core.coreMouseService,
+    { onChangeColors: () => ({ dispose() {} }), colors: Object.fromEntries(
+      ['background', 'scrollbarSliderBackground', 'scrollbarSliderHoverBackground', 'scrollbarSliderActiveBackground']
+        .map(k => [k, { css: '#123456' }])) },
+    core.optionsService, f.render);
+  t.after(() => fresh.dispose());
+  core._viewport = fresh;
+  assert.equal(fresh._syncPending, true, 'fresh Viewport starts with a pending display sync');
+  // Even before the next animation frame, the very first wheel event must flush
+  // _sync() and scroll instead of seeing scrollHeight === 0.
+  const ev = f.dom.dispatch(f.host, 'wheel', { deltaY: -18, deltaX: 0, deltaMode: 0, DOM_DELTA_LINE: 1, view: f.dom.window });
+  assert.equal(fresh._syncPending, false, 'first wheel flushes initial viewport sync');
+  assert.equal(fresh._scrollableElement.getScrollDimensions().scrollHeight, f.term.buffer.active.length * 18);
+  assert.equal(fresh._scrollableElement.getScrollDimensions().height, 6 * 18);
+  assert.ok(fresh._scrollableElement.getScrollPosition().scrollTop > 0, 'scrollTop starts at bottom of pre-populated buffer');
+  assert.ok(ev);
+});

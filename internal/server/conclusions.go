@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"loom/internal/agent/model"
@@ -112,16 +114,60 @@ func loadConclusions(run string) (l conclusionList, notice string, err error) {
 	return l, notice, nil
 }
 
+type cachedConclusion struct {
+	size    int64
+	modTime int64
+	list    conclusionList
+	notice  string
+}
+
+var conclusionsCache = struct {
+	sync.Mutex
+	byPath map[string]cachedConclusion
+}{byPath: map[string]cachedConclusion{}}
+
 // viewConclusions is loadConclusions for a reader outside a change. Reading
 // can upgrade or set the file aside, so it takes the run's lock like a
 // change: otherwise it could write the old list back over a new one.
+// When the file does not exist or its stat metadata matches our cached copy,
+// skip acquiring the OS flock.
 func viewConclusions(run string) (l conclusionList, notice string, err error) {
+	path, pathErr := conclusionsPath(run)
+	if pathErr == nil {
+		info, statErr := os.Stat(path)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return conclusionList{Items: []conclusion{}}, "", nil
+		}
+		if statErr == nil {
+			size, mod := info.Size(), info.ModTime().UnixNano()
+			conclusionsCache.Lock()
+			if ent, ok := conclusionsCache.byPath[path]; ok && ent.size == size && ent.modTime == mod {
+				conclusionsCache.Unlock()
+				out := ent.list
+				out.Items = slices.Clone(out.Items)
+				return out, ent.notice, nil
+			}
+			conclusionsCache.Unlock()
+		}
+	}
 	lockErr := store.WithRunLock(run, func() error {
 		l, notice, err = loadConclusions(run)
 		return nil
 	})
 	if lockErr != nil {
 		return conclusionList{Items: []conclusion{}}, "", lockErr
+	}
+	if err == nil && pathErr == nil {
+		if info, statErr := os.Stat(path); statErr == nil {
+			stored := l
+			stored.Items = slices.Clone(l.Items)
+			conclusionsCache.Lock()
+			if len(conclusionsCache.byPath) >= 512 {
+				clear(conclusionsCache.byPath)
+			}
+			conclusionsCache.byPath[path] = cachedConclusion{size: info.Size(), modTime: info.ModTime().UnixNano(), list: stored, notice: notice}
+			conclusionsCache.Unlock()
+		}
 	}
 	return l, notice, err
 }

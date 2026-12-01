@@ -356,7 +356,17 @@ type stream struct {
 	serverClosed bool // guarded by g.mu; revoke closes before a reader can report its cause
 }
 
-func (s *stream) Read(p []byte) (int, error) { return s.r.Read(p) }
+func (s *stream) Read(p []byte) (int, error) {
+	if s.r != nil {
+		if s.r.Buffered() > 0 {
+			return s.r.Read(p)
+		}
+		// Header bytes are fully drained; release the 64 KiB bufio.Reader so
+		// subsequent tunnel reads go straight from TLS to the copy buffer.
+		s.r = nil
+	}
+	return s.Conn.Read(p)
+}
 
 // CloseWrite sends TLS close_notify: the peer reads EOF, writing still works.
 func (s *stream) CloseWrite() error { return s.Conn.(*tls.Conn).CloseWrite() }
@@ -656,6 +666,19 @@ func (g *Gateway) dialUpstream(addr, op string) (net.Conn, error) {
 	return d.DialContext(ctx, "tcp", addr)
 }
 
+var pipeBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64<<10)
+		return &b
+	},
+}
+
+// writerOnly / readerOnly hide net.TCPConn's ReadFrom/WriteTo so io.CopyBuffer
+// actually reuses pipeBufPool instead of falling back to genericReadFrom/WriteTo
+// (which allocate a fresh 32 KiB buffer per direction when the peer is TLS).
+type writerOnly struct{ io.Writer }
+type readerOnly struct{ io.Reader }
+
 // Pipe copies a→b and b→a; when one side ends its direction is half-closed
 // on the other side, and both are closed once both directions are done.
 // A copy error ends the whole connection: a closed or failed stream cannot
@@ -677,7 +700,10 @@ func Pipe(ctx context.Context, a, b net.Conn) {
 	wg.Add(2)
 	half := func(dst, src net.Conn) {
 		defer wg.Done()
-		if _, err := io.Copy(dst, src); err != nil {
+		bp := pipeBufPool.Get().(*[]byte)
+		_, err := io.CopyBuffer(writerOnly{dst}, readerOnly{src}, *bp)
+		pipeBufPool.Put(bp)
+		if err != nil {
 			a.Close()
 			b.Close()
 			return

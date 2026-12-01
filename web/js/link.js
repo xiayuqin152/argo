@@ -99,10 +99,13 @@ function apply(m) {
     if (changed) bus.emit('link', { hostID: id, ...link });
   } else if (m.type === 'rtt' && Number.isFinite(m.ms) && m.ms >= 0) {
     rttLogFor(id).push(m.ms);
-    bus.emit('rtt');
-    if (link.rtt === Math.round(m.ms)) return;
-    link.rtt = Math.round(m.ms);
-    links.set(id, link); bus.emit('link', { hostID: id, ...link });
+    const rounded = Math.round(m.ms);
+    const changed = link.rtt !== rounded;
+    if (changed) {
+      link.rtt = rounded;
+      links.set(id, link);
+    }
+    bus.emit('rtt', { hostID: id, ms: link.rtt, changed });
   } else if (m.type === 'shellStatus') {
     const next = typeof m.text === 'string' && m.text.trim()
       ? { text: m.text, busy: !!m.busy, retry: !!m.retry } : null;

@@ -475,15 +475,14 @@ export class AgentRail {
     if (!term || this.disposed || !this.turns.length) return null;
     const buf = term.buffer.active;
     if (!buf || buf.type !== 'normal') return null;
+    const turn = this.turns[index];
+    if (!turn) return null;
     if (this.locateKeyFor(term, buf) === this.locateKey) {
-      return this.rowByTurn.get(this.turns[index]?.nativeId) ?? null;
+      return this.rowByTurn.get(turn.nativeId) ?? null;
     }
-    return locateTurnRow(
-      this.turns,
-      logicalLines(buf, { maxLines: MATCH_MAX_LINES }),
-      index,
-      { cursorRow: buf.baseY + buf.cursorY, turnIndex: this.turnIndex },
-    );
+    // Populate the shared map once per buffer revision so moving the pointer
+    // across all 12 ticks scans the scrollback once instead of 12 times.
+    return this.locateAll().get(turn.nativeId) ?? null;
   }
 
   // The buffer row this turn was rendered on, or null when the honest answer
@@ -620,8 +619,8 @@ export class AgentRail {
   }
 
   scheduleHintCheck() {
-    if (this.hintCheck) return;
-    this.hintCheck = requestAnimationFrame(() => { this.hintCheck = 0; this.checkHint(); });
+    if (this.hintCheck || this.pane.syncing) return;
+    this.hintCheck = setTimeout(() => { this.hintCheck = 0; this.checkHint(); }, 250);
   }
 
   checkHint() {
@@ -740,7 +739,7 @@ export class AgentRail {
     if (this.disposed) return;
     this.disposed = true;
     clearTimeout(this.loadTimer);
-    cancelAnimationFrame(this.hintCheck);
+    clearTimeout(this.hintCheck);
     this.clearHighlight();
     this.hintEl?.remove();
     for (const off of this.termHooks) { try { off.dispose(); } catch { /* terminal gone */ } }

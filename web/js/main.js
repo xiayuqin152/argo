@@ -481,7 +481,6 @@ async function loadWorkspaceTerminals(id, my, { announce = true, resetCycle = fa
   else if (app.ui.ctx) switchContext(app.ui.ctx, { force: true, passive: true });
   else { term.showContext(null); sidebar.render(); }
   refreshGit();
-  sidebar.render();
   void offerOtherMacLayout(id, my);
   // A deep-linked terminal may arrive after the first list attempt failed
   // (D-reconnect keeps retrying). Focus it once, as soon as it exists.
@@ -602,7 +601,6 @@ async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNa
   if (id) rememberFocus(activeHostID(), id);
   app.ui = id ? loadUi(id) : loadUi('-');
   app.git = new HostScopedMap();
-  applyLayout();
   // The context is settled before the terminal area is drawn: a revisit draws
   // its terminals right away (N4).
   if (id) app.ui.ctx = ctx && contextExists(app.ws, ctx) ? ctx : contextExists(app.ws, app.ui.ctx) ? app.ui.ctx : firstContext(app.ws);
@@ -699,14 +697,31 @@ function watchContext(ctx) {
       else if (state === 'exhausted') bus.emit('watch-issue', { text: '文件监听已断开', title: '自动重连已停止（3/3）；Git 与索引状态不会自动刷新；切换上下文可重新连接' });
     },
     onData: (m) => {
-      if (m.type === 'git' && m.root) refreshGit([m.root]);
-      if (m.type === 'watch' && roots.includes(m.root)) refreshIndex(ctx);
+      if (m.type === 'git' && m.root) queueWatchGit(m.root);
+      if (m.type === 'watch' && roots.includes(m.root)) queueWatchIndex(ctx);
       // D65: what a repository of this Project shows of its linked worktrees
       // changed (one added or removed, one folded into 「更早」 or back).
       if (m.type === 'worktrees') { markProjectViewsStale(); rereadWorkspaces(); bus.emit('worktrees-changed'); }
     },
   });
 }
+// Coalesce rapid watch git/index notifications during active agent edits so
+// bursts never flood GET /api/git/status or GET /api/index/status.
+const pendingWatchGit = new Set();
+const flushWatchGit = debounce(() => {
+  if (!pendingWatchGit.size) return;
+  const list = [...pendingWatchGit];
+  pendingWatchGit.clear();
+  refreshGit(list);
+}, 250);
+function queueWatchGit(root) { pendingWatchGit.add(root); flushWatchGit(); }
+let pendingWatchIndexCtx = null;
+const flushWatchIndex = debounce(() => {
+  const c = pendingWatchIndexCtx;
+  pendingWatchIndexCtx = null;
+  if (c && c === app.ui?.ctx) refreshIndex(c);
+}, 250);
+function queueWatchIndex(ctx) { pendingWatchIndexCtx = ctx; flushWatchIndex(); }
 // One re-read for a burst of worktree frames (several repositories at once).
 const rereadWorkspaces = debounce(() => { refreshProjectViews().catch(() => { /* the next frame or switch reads again */ }); }, 150);
 async function refreshGit(roots) {
@@ -955,7 +970,7 @@ bus.on('layout-owner-error', ({ message, retry } = {}) => {
   });
 });
 bus.on('link', () => {
-  term.refreshAgentState();
+  refreshAgentStateSoon();
   if (linkUnknown() || document.documentElement.dataset.ready !== '1') return;
   // Passive live does not restart a failed list cycle. It only
   // completes a user's manual-reconnect intent that arrived while the native
@@ -1891,9 +1906,9 @@ async function moveToHost(hostID, { ws, ctx, focus, valid, intent }) {
   // back, and the page does not hold the caller until then.
   let loaded = true;
   if (view?.online) {
-    await Promise.all([health, opening]);
+    const [, , readResult] = await Promise.all([health, opening, reading]);
     if (activeHostID() !== hostID || moveSuperseded(my)) return false; // superseded (N5/X6)
-    loaded = await reading;
+    loaded = readResult;
   } else { void health; void opening; void reading; }
   if (activeHostID() !== hostID || moveSuperseded(my)) return false;
   // The empty/unknown terminal-area state of a host without a workspace is

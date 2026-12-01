@@ -264,9 +264,13 @@ export function persistUi(hostID, wsId, ui, at = Date.now()) {
   const fingerprint = layoutFingerprint(ui);
   const key = workspaceKey(hostID, wsId);
   const previous = layoutWriteState.get(key);
-  if (staleLayoutWrite({ storedAt: savedAtOf(hostID, wsId), lastWriteAt: previous?.at || 0, fingerprint, lastFingerprint: previous?.fingerprint || '' })) {
+  const storedAt = savedAtOf(hostID, wsId);
+  if (staleLayoutWrite({ storedAt, lastWriteAt: previous?.at || 0, fingerprint, lastFingerprint: previous?.fingerprint || '' })) {
     // The record on disk is newer than our last write and this tab has made no
     // layout change since then. Leave the other client's record alone.
+    return true;
+  }
+  if (previous && previous.fingerprint === fingerprint && !failedNativeWrites.has(key) && storedAt <= previous.at) {
     return true;
   }
   if (!store.set(storageSlot(LAYOUT_WS, hostID, wsId), ui)) {

@@ -53,7 +53,8 @@ export function mirroredKey(key) {
 
 const validHost = (h) => typeof h === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(h);
 const parse = (text) => { try { return { ok: true, value: JSON.parse(text) }; } catch { return { ok: false }; } };
-const bytes = (s) => { try { return new TextEncoder().encode(s).length; } catch { return Infinity; } };
+const utf8Encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+const bytes = (s) => { try { return utf8Encoder ? utf8Encoder.encode(s).length : s.length; } catch { return Infinity; } };
 
 // The injected record, checked. status: 'ok' | 'absent' (no file yet) |
 // 'newer' (written by a newer shell: read-only, nothing applied or posted) |

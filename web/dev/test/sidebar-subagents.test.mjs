@@ -404,16 +404,17 @@ test('sidebar renders independently cached sublists, background icon on unmanage
   assert.ok(uSublist);
   assert.equal(uSublist.querySelectorAll('.subagent-row').length, 1);
 
-  // 4. Managed active workflow + 6 subagents -> workflow header + 5 subagent buttons + 1 overflow button
+  // 4. Managed active workflow + 6 subagents -> workflow header + 5 subagent rows + 1 overflow row (all passive non-button divs)
   const leadSublist = p.sublist('t-lead');
   assert.ok(leadSublist);
-  const leadBtns = leadSublist.querySelectorAll('button');
-  assert.equal(leadBtns.length, 7);
-  assert.equal(leadBtns[0].dataset.subKind, 'workflow');
-  assert.equal(leadBtns[1].dataset.subKind, 'subagent');
-  assert.equal(leadBtns[1].dataset.memberId, 'm1');
-  assert.equal(leadBtns[6].dataset.subKind, 'overflow');
-  assert.equal(leadBtns[6].textContent, '+1 更多运行中');
+  assert.equal(leadSublist.querySelectorAll('button').length, 0, 'subagent/workflow rows are passive display rows, not clickable buttons');
+  const leadItems = leadSublist.querySelectorAll('.subagent-row');
+  assert.equal(leadItems.length, 7);
+  assert.equal(leadItems[0].dataset.subKind, 'workflow');
+  assert.equal(leadItems[1].dataset.subKind, 'subagent');
+  assert.equal(leadItems[1].dataset.memberId, 'm1');
+  assert.equal(leadItems[6].dataset.subKind, 'overflow');
+  assert.equal(leadItems[6].textContent, '+1 更多运行中');
 
   // 5. W8 caching: updating sibling session does NOT reallocate unrelated sublist DOM!
   const beforeLeadSublist = p.sublist('t-lead');
@@ -435,60 +436,25 @@ test('sidebar renders independently cached sublists, background icon on unmanage
   p.app.agentsByWs.get('w0')[0].title = 'Managed Lead';
   p.render();
 
-  // 6. Click semantics:
-  // 6a. Managed subagent -> openTeam with memberId
+  // 6. Passive subagent/workflow rows do not trigger navigation when clicked
   p.events.length = 0; p.calls.length = 0;
   p.sublist('t-lead').querySelector('[data-member-id="m1"]').click();
-  await new Promise((r) => setImmediate(r));
-  assert.equal(p.events.length, 1);
-  assert.equal(p.events[0].run, 'run-lead');
-  assert.equal(p.events[0].view, 'team');
-  assert.equal(p.events[0].member, 'm1');
-
-  // 6b. Managed workflow header & overflow -> openTeam with member: null
-  p.events.length = 0;
   p.sublist('t-lead').querySelector('[data-sub-kind="workflow"]').click();
-  await new Promise((r) => setImmediate(r));
-  assert.equal(p.events.length, 1);
-  assert.equal(p.events[0].member, null);
-
-  p.events.length = 0;
   p.sublist('t-lead').querySelector('[data-sub-kind="overflow"]').click();
-  await new Promise((r) => setImmediate(r));
-  assert.equal(p.events.length, 1);
-  assert.equal(p.events[0].member, null);
-
-  // 6c. Unmanaged subagent -> focuses parent terminal (openTerminal), no agent-session-view
-  p.events.length = 0; p.calls.length = 0;
   p.sublist('t-unmanaged-sub').querySelector('.subagent-row').click();
   await new Promise((r) => setImmediate(r));
   assert.equal(p.events.length, 0);
-  assert.ok(p.calls.some(([kind, id]) => kind === 'openTerminal' && id === 't-unmanaged-sub'));
+  assert.equal(p.calls.length, 0);
 
   // 6d. Completed-only subagents render no sublist DOM (hidden when 0 active)
   assert.equal(p.sublist('t-done'), null);
 
-  // 7. Keyboard navigation:
-  // 7a. Lead row ArrowRight -> .agent-team-entry (preserved!), then ArrowRight -> first sublist button
+  // 7. Keyboard navigation: Lead row ArrowRight still reaches .agent-team-entry, ArrowLeft returns to parent row
   const curLeadRow = p.row('t-lead');
   const teamBtn = curLeadRow.querySelector('.agent-team-entry');
   curLeadRow.focus();
   p.dispatch(curLeadRow, 'keydown', { key: 'ArrowRight' });
   assert.equal(p.document.activeElement, teamBtn, 'Lead ArrowRight still reaches .agent-team-entry');
-  p.dispatch(teamBtn, 'keydown', { key: 'ArrowRight' });
-  const firstLeadSubBtn = p.sublist('t-lead').querySelector('button');
-  assert.equal(p.document.activeElement, firstLeadSubBtn, 'ArrowRight from team button enters sublist');
-  p.dispatch(firstLeadSubBtn, 'keydown', { key: 'ArrowDown' });
-  assert.equal(p.document.activeElement, p.sublist('t-lead').querySelectorAll('button')[1]);
-  p.dispatch(p.document.activeElement, 'keydown', { key: 'Escape' });
-  assert.equal(p.document.activeElement, curLeadRow, 'Escape inside sublist returns focus to parent agent-row');
-
-  // 7b. Non-leader row with active sublist: ArrowRight -> first button in sublist; ArrowLeft -> parent row
-  const curSubRow = p.row('t-unmanaged-sub');
-  curSubRow.focus();
-  p.dispatch(curSubRow, 'keydown', { key: 'ArrowRight' });
-  const firstSubBtn = p.sublist('t-unmanaged-sub').querySelector('button');
-  assert.equal(p.document.activeElement, firstSubBtn, 'non-leader ArrowRight enters sublist');
-  p.dispatch(firstSubBtn, 'keydown', { key: 'ArrowLeft' });
-  assert.equal(p.document.activeElement, curSubRow, 'ArrowLeft inside sublist returns focus to parent agent-row');
+  p.dispatch(teamBtn, 'keydown', { key: 'ArrowLeft' });
+  assert.equal(p.document.activeElement, curLeadRow, 'ArrowLeft from team button returns focus to parent agent-row');
 });
