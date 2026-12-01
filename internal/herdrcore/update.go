@@ -90,6 +90,7 @@ func Update(ctx context.Context, opts UpdateOptions) (*UpdateResult, error) {
 		if err != nil {
 			return nil, err
 		}
+		defer httpClient.CloseIdleConnections()
 		manifestURL, err := resolveManifestURL(opts.Version)
 		if err != nil {
 			return nil, err

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -116,6 +117,35 @@ func conditionTextOverflow(raw []byte) bool {
 	return len(raw)-(bytes.LastIndexByte(raw, '\n')+1) > maxPendingLine || block >= 0 && len(raw)-block > maxPendingBlock
 }
 
+var conditionRegexCache = struct {
+	mu sync.Mutex
+	m  map[string]*regexp.Regexp
+}{m: map[string]*regexp.Regexp{}}
+
+func compileConditionPattern(pattern string) (*regexp.Regexp, error) {
+	if pattern == "" || len(pattern) > waitMaxPattern {
+		return nil, errors.New("invalid condition pattern")
+	}
+	conditionRegexCache.mu.Lock()
+	if re, ok := conditionRegexCache.m[pattern]; ok {
+		conditionRegexCache.mu.Unlock()
+		return re, nil
+	}
+	conditionRegexCache.mu.Unlock()
+
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	conditionRegexCache.mu.Lock()
+	if len(conditionRegexCache.m) >= 64 {
+		clear(conditionRegexCache.m)
+	}
+	conditionRegexCache.m[pattern] = re
+	conditionRegexCache.mu.Unlock()
+	return re, nil
+}
+
 func scanConditionText(c *wakeCondition, r conditionReplay, now time.Time) string {
 	if r.from > c.Offset || r.end < c.Offset {
 		return "gap"
@@ -127,8 +157,8 @@ func scanConditionText(c *wakeCondition, r conditionReplay, now time.Time) strin
 	if conditionTextOverflow(raw) {
 		return "gap"
 	}
-	re, err := regexp.Compile(c.Pattern)
-	if c.Pattern == "" || len(c.Pattern) > waitMaxPattern || err != nil {
+	re, err := compileConditionPattern(c.Pattern)
+	if err != nil {
 		return "invalid"
 	}
 	part := newReplay(c.Offset, raw, r.open || r.more)

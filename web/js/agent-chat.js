@@ -113,7 +113,7 @@ export class AgentChat {
       if (this.draftCaret != null) requestAnimationFrame(() => this.restoreDraftCaret());
     });
     this.input.addEventListener('input', () => { this.editDraft(); this.draftCaret = null; this.p.markSeen(); this.saveDraft(); this.resizeInput(); this.updateComposer(); });
-    this.input.addEventListener('select', () => this.saveDraft());
+    this.input.addEventListener('select', () => this.scheduleSaveDraft());
     this.el.addEventListener('keydown', (e) => {
       if (e.isComposing || e.keyCode === 229 || this.ime.composing || this.navigation.ime.composing) return;
       if ((isMac ? e.metaKey : e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') {
@@ -217,21 +217,42 @@ export class AgentChat {
   resizeInput() {
     if (!this.active || !this.el.clientWidth) return;
     const height = this.el.clientHeight, compact = height < 500, navigating = !this.navigation.panel.hidden;
-    this.el.classList.toggle('chat-compact', compact);
-    this.el.classList.toggle('chat-navigating', navigating);
-    this.el.style.setProperty('--chat-receipts-max', `${Math.max(36, Math.min(180, Math.floor(height * (compact ? .12 : .18))))}px`);
-    this.el.style.setProperty('--chat-attention-max', `${Math.min(220, Math.floor(height * (compact ? navigating ? .08 : .18 : .25)))}px`);
-    this.el.style.setProperty('--chat-navigation-max', `${Math.max(128, Math.min(260, Math.floor(height * (compact ? .4 : .34))))}px`);
+    const layoutKey = `${height}:${compact ? 1 : 0}:${navigating ? 1 : 0}`;
+    if (this.lastLayoutKey !== layoutKey) {
+      this.lastLayoutKey = layoutKey;
+      this.el.classList.toggle('chat-compact', compact);
+      this.el.classList.toggle('chat-navigating', navigating);
+      this.el.style.setProperty('--chat-receipts-max', `${Math.max(36, Math.min(180, Math.floor(height * (compact ? .12 : .18))))}px`);
+      this.el.style.setProperty('--chat-attention-max', `${Math.min(220, Math.floor(height * (compact ? navigating ? .08 : .18 : .25)))}px`);
+      this.el.style.setProperty('--chat-navigation-max', `${Math.max(128, Math.min(260, Math.floor(height * (compact ? .4 : .34))))}px`);
+    }
     const padding = parseFloat(getComputedStyle(this.dock).paddingBottom) || 0;
-    const fixed = this.composer.scrollHeight - this.input.offsetHeight + this.attention.offsetHeight + this.navigation.el.offsetHeight + (compact && navigating ? 44 : 60) + padding + (this.jump.hidden ? 0 : this.jump.offsetHeight);
+    const prevInputOffset = this.input.offsetHeight;
+    const inputBoxDelta = Math.max(0, prevInputOffset - this.input.clientHeight);
+    const fixed = this.composer.scrollHeight - prevInputOffset + this.attention.offsetHeight + this.navigation.el.offsetHeight + (compact && navigating ? 44 : 60) + padding + (this.jump.hidden ? 0 : this.jump.offsetHeight);
     const status = Math.min(this.dockStatus.scrollHeight, compact ? 32 : 100);
     const max = Math.max(52, Math.min(216, Math.floor(height * .32), height - fixed - status));
     this.input.style.maxHeight = `${max}px`;
     this.input.style.height = 'auto';
-    this.input.style.height = `${Math.min(this.input.scrollHeight, max)}px`;
-    this.dockStatus.style.maxHeight = `${Math.max(0, height - fixed - this.input.offsetHeight)}px`;
+    const nextInputHeight = Math.min(this.input.scrollHeight, max);
+    this.input.style.height = `${nextInputHeight}px`;
+    this.dockStatus.style.maxHeight = `${Math.max(0, height - fixed - (nextInputHeight + inputBoxDelta))}px`;
+  }
+  scheduleSaveDraft() {
+    if (!this.identity) return;
+    if (typeof setTimeout !== 'function' || typeof clearTimeout !== 'function') {
+      this.saveDraft();
+      return;
+    }
+    if (this.draftSaveTimer) clearTimeout(this.draftSaveTimer);
+    this.draftSaveTimer = setTimeout(() => {
+      this.draftSaveTimer = 0;
+      if (!this.disposed) this.saveDraft();
+    }, 250);
   }
   saveDraft() {
+    if (this.draftSaveTimer && typeof clearTimeout === 'function') clearTimeout(this.draftSaveTimer);
+    this.draftSaveTimer = 0;
     if (!this.identity) return;
     const draft = { text: this.input.value, caret: this.draftCaret ?? this.input.selectionStart, refs: this.attachments, ws: this.p.ws }, now = Date.now();
     if (!quoteDraftFits(draft, now)) {

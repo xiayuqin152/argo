@@ -528,6 +528,7 @@ func TestTarget(ctx context.Context, s NetworkSettings, target string) TargetTes
 		proxyText = redact(proxy.String())
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	defer tr.CloseIdleConnections()
 	if proxy != nil {
 		tr.Proxy = http.ProxyURL(proxy)
 	} else {

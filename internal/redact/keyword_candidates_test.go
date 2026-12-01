@@ -20,6 +20,9 @@ func TestKeywordCandidateRunsKeepWholeTextSemantics(t *testing.T) {
 		{"identifier continues outside run", "passwordX=example-only", "passwordX=example-only"},
 		{"keyword cannot cross gap", "passxword=example-only", "passxword=example-only"},
 		{"alphabet only", strings.Repeat("password", 100), strings.Repeat("password", 100)},
+		{"query token upper", "https://example.test/p?T=secret123 done", "https://example.test/p?T=*** done"},
+		{"query token ampersand", "https://example.test/p?a=1&t=secret123 done", "https://example.test/p?a=1&t=*** done"},
+		{"ascii then folded non-ascii", "aK=hunter2pass uſer code: 123456", "aK=*** uſer code: ***"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := Text(tc.in); got != tc.want {

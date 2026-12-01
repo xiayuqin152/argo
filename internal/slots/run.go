@@ -91,6 +91,14 @@ func Acquire(ctx context.Context, req Request) (*Held, error) {
 		ticket.Close()
 	}()
 	var last *Progress
+	timer := time.NewTimer(0)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
 	for {
 		if max, err = maxOf(req.Name); err != nil {
 			return nil, err
@@ -120,10 +128,11 @@ func Acquire(ctx context.Context, req Request) (*Held, error) {
 			req.Progress(p)
 			last = &p
 		}
+		timer.Reset(pollInterval)
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(pollInterval):
+		case <-timer.C:
 		}
 	}
 }

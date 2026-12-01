@@ -294,26 +294,41 @@ func (s *Service) Tick(now time.Time) {
 		s.mu.Unlock()
 		return
 	}
-	next := s.doc.clone()
+	var next savedState
+	cloned := false
+	ensureNext := func() *savedState {
+		if !cloned {
+			next = s.doc.clone()
+			cloned = true
+		}
+		return &next
+	}
 	var starts []pendingStart
 	var added []string
-	purged := s.purgeTrashLocked(&next, now)
+	var purged []string
+	if s.hasExpiredTrashLocked(now) {
+		purged = s.purgeTrashLocked(ensureNext(), now)
+	}
 	changed := len(purged) > 0 || len(s.unsaved) > 0
 	// Results queued by a failed write are applied first; the item a result
 	// frees may run its due slot in this same write.
 	var notices []Notice
-	freed := map[string]bool{}
-	for _, f := range s.unsaved {
-		if n := s.finishRun(&next, f.runID, f.status, f.summary, f.failure, f.at); n != nil {
-			notices = append(notices, *n)
-		}
-		for itemID, runID := range s.inflight {
-			if runID == f.runID {
-				freed[itemID] = true
+	var freed map[string]bool
+	if len(s.unsaved) > 0 {
+		st := ensureNext()
+		freed = map[string]bool{}
+		for _, f := range s.unsaved {
+			if n := s.finishRun(st, f.runID, f.status, f.summary, f.failure, f.at); n != nil {
+				notices = append(notices, *n)
+			}
+			for itemID, runID := range s.inflight {
+				if runID == f.runID {
+					freed[itemID] = true
+				}
 			}
 		}
 	}
-	for _, item := range next.Items {
+	for _, item := range s.doc.Items {
 		if !item.Enabled {
 			continue
 		}
@@ -323,13 +338,21 @@ func (s *Service) Tick(now time.Time) {
 		if s.unknown[item.ID] != "" {
 			continue // liveness unproven after restart; reconcile owns this item
 		}
+		cursor := s.doc.Cursors[item.ID]
+		if !cursor.IsZero() {
+			if cached, ok := s.nexts[item.ID]; ok && cached.expr == item.Cron && cached.cursor.Equal(cursor) {
+				if !cached.ok || now.Before(cached.at) {
+					continue // fast path: cached and not due; skip cron parse & state clone
+				}
+			}
+		}
 		c, err := ParseCron(item.Cron)
 		if err != nil {
 			continue // saved items are validated; never execute a broken expression
 		}
-		cursor := next.Cursors[item.ID]
 		if cursor.IsZero() {
-			next.Cursors[item.ID] = now
+			st := ensureNext()
+			st.Cursors[item.ID] = now
 			_, _ = s.nextSlotLocked(c, item, now) // warm the cache from the new cursor
 			changed = true
 			continue
@@ -347,16 +370,17 @@ func (s *Service) Tick(now time.Time) {
 			_, _ = s.nextSlotLocked(c, item, cursor)
 			continue
 		}
+		st := ensureNext()
 		if missed > 0 && !prior.IsZero() {
 			run := Run{ID: store.NewID(), ItemID: item.ID, Plan: prior, Trigger: TriggerSchedule, Status: RunMissed,
 				Summary: fmt.Sprintf("错过 %d 轮（最近计划 %s）", missed, prior.In(now.Location()).Format("01-02 15:04")),
 				Started: now}
 			finished := now
 			run.Finished = &finished
-			next.Runs = append(next.Runs, run)
+			st.Runs = append(st.Runs, run)
 			added = append(added, planKey(run))
 		}
-		next.Cursors[item.ID] = last
+		st.Cursors[item.ID] = last
 		_, _ = s.nextSlotLocked(c, item, last) // cache the slot after the advance
 		changed = true
 		key := planKey(Run{ItemID: item.ID, Plan: last, Trigger: TriggerSchedule})
@@ -370,12 +394,12 @@ func (s *Service) Tick(now time.Time) {
 				Summary: "上一轮仍在运行，跳过本轮", Started: now}
 			finished := now
 			run.Finished = &finished
-			next.Runs = append(next.Runs, run)
+			st.Runs = append(st.Runs, run)
 			added = append(added, planKey(run))
 			continue
 		}
 		run := Run{ID: store.NewID(), ItemID: item.ID, Plan: last, Trigger: TriggerSchedule, Status: RunRunning, Started: now}
-		next.Runs = append(next.Runs, run)
+		st.Runs = append(st.Runs, run)
 		added = append(added, planKey(run))
 		starts = append(starts, pendingStart{item: item, runID: run.ID})
 	}
@@ -411,6 +435,15 @@ func (s *Service) Tick(now time.Time) {
 	for _, p := range starts {
 		s.start(p.item, p.runID)
 	}
+}
+
+func (s *Service) hasExpiredTrashLocked(now time.Time) bool {
+	for _, d := range s.trash {
+		if !now.Before(d.until) {
+			return true
+		}
+	}
+	return false
 }
 
 // purgeTrashLocked drops from next the runs of deleted items whose undo
@@ -758,14 +791,41 @@ func (s *Service) resume() {
 // failed during resume. The round stays "running" and holds its concurrency
 // slot while the outcome is unknown. An authoritative observation (or the
 // bounded unknown ending) then runs the missed-slot bookkeeping and catch-up.
+func waitPoll(ctx context.Context, timer *time.Timer, d time.Duration) bool {
+	timer.Reset(d)
+	select {
+	case <-ctx.Done():
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func newStoppedTimer() *time.Timer {
+	t := time.NewTimer(0)
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	return t
+}
+
 func (s *Service) reconcileUnknown(run Run) {
 	defer s.wg.Done()
+	timer := newStoppedTimer()
+	defer timer.Stop()
 	failures := 0
 	for {
-		select {
-		case <-s.ctx.Done():
+		if !waitPoll(s.ctx, timer, statusBackoff(s.opts.PollInterval, failures)) {
 			return
-		case <-time.After(statusBackoff(s.opts.PollInterval, failures)):
 		}
 		live, ast, sh, probeErr := s.observeRound(run)
 		if live == livenessUnknown {
@@ -898,12 +958,12 @@ func (s *Service) setRunTarget(runID, taskID, terminalID string) bool {
 
 func (s *Service) watchAgent(runID, taskID string) {
 	defer s.wg.Done()
+	timer := newStoppedTimer()
+	defer timer.Stop()
 	failures := 0
 	for {
-		select {
-		case <-s.ctx.Done():
+		if !waitPoll(s.ctx, timer, statusBackoff(s.opts.PollInterval, failures)) {
 			return // the ledger keeps "running"; resume reconciles next start
-		case <-time.After(statusBackoff(s.opts.PollInterval, failures)):
 		}
 		st, err := s.opts.Agent.Status(taskID)
 		if errors.Is(err, os.ErrNotExist) {
@@ -963,12 +1023,12 @@ func (s *Service) cleanupShellTerminals(itemID, currentRunID string) {
 
 func (s *Service) watchShell(runID, terminalID string) {
 	defer s.wg.Done()
+	timer := newStoppedTimer()
+	defer timer.Stop()
 	failures := 0
 	for {
-		select {
-		case <-s.ctx.Done():
+		if !waitPoll(s.ctx, timer, statusBackoff(s.opts.PollInterval, failures)) {
 			return
-		case <-time.After(statusBackoff(s.opts.PollInterval, failures)):
 		}
 		st, err := s.opts.Shell.Status(terminalID)
 		if err != nil {

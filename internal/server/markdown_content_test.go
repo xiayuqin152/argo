@@ -330,6 +330,40 @@ func TestMarkdownContentMetadata(t *testing.T) {
 	}
 }
 
+func TestMarkdownContentConditionalETag(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	root := sessionRoot(t, e, "md-etag")
+	ws := e.workspace(root)
+	p := filepath.Join(root, "notes.md")
+	write(t, p, "# Title\nhello\n")
+	target := "/api/files/content?ws=" + ws + "&path=" + url.QueryEscape(p)
+
+	first := e.do("GET", target, nil, bearer)
+	if first.Code != http.StatusOK {
+		t.Fatalf("first GET: %d %s", first.Code, first.Body)
+	}
+	etag := first.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("missing ETag header on GET /api/files/content")
+	}
+	second := e.do("GET", target, nil, bearer, func(r *http.Request) {
+		r.Header.Set("If-None-Match", etag)
+	})
+	if second.Code != http.StatusNotModified || second.Body.Len() != 0 {
+		t.Fatalf("conditional GET unchanged: code=%d body=%d", second.Code, second.Body.Len())
+	}
+	write(t, p, "# Title\nupdated\n")
+	third := e.do("GET", target, nil, bearer, func(r *http.Request) {
+		r.Header.Set("If-None-Match", etag)
+	})
+	if third.Code != http.StatusOK || third.Header().Get("ETag") == etag {
+		t.Fatalf("conditional GET after change: code=%d etag=%q old=%q", third.Code, third.Header().Get("ETag"), etag)
+	}
+}
+
 type markdownLinkedIO struct {
 	*os.File
 	readAt   func([]byte, int64) (int, error)

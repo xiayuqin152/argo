@@ -281,7 +281,7 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 	warnings := slices.Clone(s.warnings)
 	s.mu.RUnlock()
 
-	table, priceWarnings := loadPrices(s.configPath)
+	table, priceWarnings := s.pricesWithWarnings()
 	warnings = append(warnings, priceWarnings...)
 	var projects []Project
 	if s.opts.Projects != nil {
@@ -703,12 +703,13 @@ func (s *Service) agentRanks(m map[string]*accum, rows map[string]AgentRank, run
 	out := make([]AgentRank, 0, len(m))
 	loc, _, _ := s.zone()
 	items := []nametags.Item{}
+	s.titles.sync()
 	for key, a := range m {
 		row := rows[key]
 		row.Bucket = a.result()
 		if row.Kind == "agent" {
 			run := runs[key]
-			row.Name = s.titles.name(run, run.Transcript)
+			row.Name = s.titles.nameSynced(run, run.Transcript)
 			items = append(items, nametags.Item{Key: row.Run, Group: row.Workspace, Title: row.Name, Place: run.Place, CLI: row.CLI, Time: nametags.Clock(run.Started, loc)})
 		}
 		out = append(out, row)

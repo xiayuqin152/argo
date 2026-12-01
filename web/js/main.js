@@ -237,16 +237,17 @@ function applyLayout() {
   codeEl.style.setProperty('--code-w', Math.round(Math.max(minCode, avail * u.sizes.code)) + 'px');
   sashLeft.setAttribute('aria-valuenow', String(Math.round(sbW)));
   sashCode.setAttribute('aria-valuenow', String(Math.round(u.sizes.code * 100)));
-  requestAnimationFrame(() => term.refitAll());
+  if (!refitRaf) refitRaf = requestAnimationFrame(() => { refitRaf = 0; term.refitAll(); });
 }
-function dragColumn(sash, onMove) {
+let refitRaf = 0;
+function dragColumn(sash, onMove, onEnd) {
   sash.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     sash.classList.add('drag');
     document.body.classList.add('dragging'); // iframes must not swallow the pointer
     trackPointer(sash, e, {
       move: (ev) => { onMove(ev.clientX); applyLayout(); },
-      end: () => { sash.classList.remove('drag'); document.body.classList.remove('dragging'); saveUiNow(); },
+      end: () => { sash.classList.remove('drag'); document.body.classList.remove('dragging'); onEnd?.(); saveUiNow(); },
     });
   });
 }
@@ -276,7 +277,7 @@ dragColumn(sashCode, (x) => {
   const left = r.left + (app.ui.sidebarHidden ? 0 : sideWidth());
   app.ui.sizes.code = Math.min(0.8, Math.max(0.2, (r.right - x) / (r.right - left)));
 });
-dragColumn(sashFiles, (x) => { app.settings.filesPanelWidth = Math.max(220, Math.min(520, mainEl.getBoundingClientRect().right - x)); saveSettings(); });
+dragColumn(sashFiles, (x) => { app.settings.filesPanelWidth = Math.max(220, Math.min(520, mainEl.getBoundingClientRect().right - x)); }, () => { saveSettings(); });
 sashFiles.addEventListener('keydown', (e) => { const d = { ArrowLeft: 16, ArrowRight: -16 }[e.key]; if (!d) return; e.preventDefault(); app.settings.filesPanelWidth = Math.max(220, Math.min(520, (app.settings.filesPanelWidth || 300) + d)); saveSettings(); applyLayout(); });
 sashLeft.addEventListener('keydown', (e) => {
   const d = { ArrowLeft: -16, ArrowRight: 16 }[e.key];

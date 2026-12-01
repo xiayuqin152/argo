@@ -284,7 +284,11 @@ func (g *Gateway) add(s metricsSample) {
 	for g.samples[i].at.Before(cutoff) {
 		i++
 	}
-	g.samples = g.samples[i:]
+	if i > 0 {
+		n := copy(g.samples, g.samples[i:])
+		clear(g.samples[n:])
+		g.samples = g.samples[:n]
+	}
 }
 
 func restarted(prev, next metricsSample) bool {

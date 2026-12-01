@@ -107,12 +107,14 @@ func injectWorkbenchConfigurationDefaults(body []byte) ([]byte, error) {
 	}
 	escaped := []byte(html.EscapeString(string(encoded)))
 
-	out := make([]byte, 0, len(body)-len(string(body[valueStart:valueEnd]))+len(escaped))
+	out := make([]byte, 0, len(body)-(valueEnd-valueStart)+len(escaped))
 	out = append(out, body[:valueStart]...)
 	out = append(out, escaped...)
 	out = append(out, body[valueEnd:]...)
 	return out, nil
 }
+
+const maxWorkbenchHTMLBytes = 4 << 20
 
 func injectWorkbenchResponse(resp *http.Response) error {
 	if resp.Request == nil || resp.Request.Context().Value(workbenchDocumentContextKey{}) == nil {
@@ -127,10 +129,13 @@ func injectWorkbenchResponse(resp *http.Response) error {
 	if enc := resp.Header.Get("Content-Encoding"); enc != "" && enc != "identity" {
 		return fmt.Errorf("workbench 配置无法改写压缩响应: %s", enc)
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxWorkbenchHTMLBytes+1))
 	resp.Body.Close()
 	if err != nil {
 		return fmt.Errorf("读取 workbench HTML: %w", err)
+	}
+	if len(body) > maxWorkbenchHTMLBytes {
+		return fmt.Errorf("workbench HTML 超过大小上限（%d 字节）", maxWorkbenchHTMLBytes)
 	}
 	rewritten, err := injectWorkbenchConfigurationDefaults(body)
 	if err != nil {

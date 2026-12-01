@@ -171,6 +171,18 @@ func replaced(s string, a, b int, repl string) (edit, bool) {
 }
 
 func (r rule) edits(s string) []edit {
+	if len(r.need) > 0 {
+		found := false
+		for _, lit := range r.need {
+			if strings.Contains(s, lit) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil
+		}
+	}
 	var out []edit
 	for _, m := range r.re.FindAllStringSubmatchIndex(s, -1) {
 		var repl string
@@ -282,14 +294,109 @@ func Contains(s string) bool { return Text(s) != s }
 // `t` only as a query parameter (?t=).
 var keywordRe = regexp.MustCompile(`(?i)(密码|口令|密钥|秘钥|私钥|令牌|凭证|凭据|验证码)` +
 	`|(password|passwd|passphrase|token|secret|credentials?|apikey|authorization|signature|cookie|bearer|sessionid|session_id|(?:verification|one-time|device|user)[ \t]+code)` +
-	`|(pwd|pass|key|auth|ak|sk|sign|jwt|ticket|sid|t)`)
+	`|(pwd|pass|key|auth|ak|sk|sign|jwt|ticket|sid)`)
 
-// A keyword cannot match text containing none of its regexp's alphabet. Long
-// Chinese/HTML bodies otherwise run every NFA alternative at every rune. Derive
-// this necessary condition from the actual expression, including Unicode case
-// folds; it is not a second list of credential rules. The original regexp and
-// all boundary/value rules still decide every possible match.
-var keywordAlphabet = func() string {
+var anchoredKeywordRe = regexp.MustCompile("^(?:" + keywordRe.String() + ")")
+
+// A keyword cannot match text containing none of its regexp's alphabet, and can
+// only start at a rune (or 2-byte ASCII pair) that begins one of keywordRe's
+// alternatives. Derive all tables directly from keywordRe via syntax.Parse,
+// including Unicode case folds; it is not a second list of credential rules.
+var (
+	keywordAlphabet      string
+	keywordASCIIStart    [128]bool
+	keywordPairASCII     [128][128]bool
+	keywordNonASCIIStart map[rune]bool
+)
+
+func foldRunes(r rune, fold bool) []rune {
+	out := []rune{r}
+	if !fold {
+		return out
+	}
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		out = append(out, f)
+	}
+	return out
+}
+
+func firstRunesOf(re *syntax.Regexp, dst map[rune]bool) {
+	switch re.Op {
+	case syntax.OpLiteral:
+		if len(re.Rune) > 0 {
+			for _, f := range foldRunes(re.Rune[0], re.Flags&syntax.FoldCase != 0) {
+				dst[f] = true
+			}
+		}
+	case syntax.OpCharClass:
+		for i := 0; i < len(re.Rune); i += 2 {
+			for r := re.Rune[i]; r <= re.Rune[i+1]; r++ {
+				dst[r] = true
+			}
+		}
+	case syntax.OpCapture, syntax.OpPlus, syntax.OpRepeat:
+		if len(re.Sub) > 0 {
+			firstRunesOf(re.Sub[0], dst)
+		}
+	case syntax.OpAlternate:
+		for _, sub := range re.Sub {
+			firstRunesOf(sub, dst)
+		}
+	case syntax.OpConcat:
+		if len(re.Sub) > 0 {
+			firstRunesOf(re.Sub[0], dst)
+		}
+	}
+}
+
+func collectLeadingPairs(re *syntax.Regexp, first map[rune]bool, pairs map[[2]rune]bool) {
+	switch re.Op {
+	case syntax.OpCapture:
+		if len(re.Sub) > 0 {
+			collectLeadingPairs(re.Sub[0], first, pairs)
+		}
+	case syntax.OpAlternate:
+		for _, sub := range re.Sub {
+			collectLeadingPairs(sub, first, pairs)
+		}
+	case syntax.OpLiteral:
+		fold := re.Flags&syntax.FoldCase != 0
+		if len(re.Rune) >= 1 {
+			r0s := foldRunes(re.Rune[0], fold)
+			for _, r0 := range r0s {
+				first[r0] = true
+			}
+			if len(re.Rune) >= 2 {
+				r1s := foldRunes(re.Rune[1], fold)
+				for _, r0 := range r0s {
+					for _, r1 := range r1s {
+						pairs[[2]rune{r0, r1}] = true
+					}
+				}
+			}
+		}
+	case syntax.OpConcat:
+		if len(re.Sub) == 0 {
+			return
+		}
+		head := re.Sub[0]
+		if head.Op == syntax.OpLiteral && len(head.Rune) == 1 && len(re.Sub) >= 2 {
+			r0s := foldRunes(head.Rune[0], head.Flags&syntax.FoldCase != 0)
+			r1s := map[rune]bool{}
+			firstRunesOf(re.Sub[1], r1s)
+			for _, r0 := range r0s {
+				first[r0] = true
+				for r1 := range r1s {
+					pairs[[2]rune{r0, r1}] = true
+				}
+			}
+			return
+		}
+		collectLeadingPairs(head, first, pairs)
+	}
+}
+
+func init() {
 	re, err := syntax.Parse(keywordRe.String(), syntax.Perl)
 	if err != nil {
 		panic(err) // the same expression has already passed MustCompile
@@ -300,11 +407,8 @@ var keywordAlphabet = func() string {
 		switch re.Op {
 		case syntax.OpLiteral:
 			for _, r := range re.Rune {
-				chars[r] = true
-				if re.Flags&syntax.FoldCase != 0 {
-					for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
-						chars[f] = true
-					}
+				for _, f := range foldRunes(r, re.Flags&syntax.FoldCase != 0) {
+					chars[f] = true
 				}
 			}
 		case syntax.OpCharClass:
@@ -327,8 +431,25 @@ var keywordAlphabet = func() string {
 	for r := range chars {
 		alphabet.WriteRune(r)
 	}
-	return alphabet.String()
-}()
+	keywordAlphabet = alphabet.String()
+
+	first := map[rune]bool{}
+	pairs := map[[2]rune]bool{}
+	collectLeadingPairs(re, first, pairs)
+	keywordNonASCIIStart = make(map[rune]bool)
+	for r := range first {
+		if r < 128 {
+			keywordASCIIStart[r] = true
+		} else {
+			keywordNonASCIIStart[r] = true
+		}
+	}
+	for p := range pairs {
+		if p[0] < 128 && p[1] < 128 {
+			keywordPairASCII[p[0]][p[1]] = true
+		}
+	}
+}
 
 // connectors join a keyword to its value. Longer ones first.
 var connectors = []string{"设置为", "就是", "改成", "改为", "设为", "换成", "=>", "->", "→", "是", "为", "：", "＝", ":", "="}
@@ -347,24 +468,46 @@ type span struct{ a, b int }
 
 func keywordSpans(s string) []span {
 	var spans []span
-	cursor, pos, end := 0, 0, 0
+	cursor, pos := 0, 0
 	for pos < len(s) {
-		if pos >= end {
-			start := strings.IndexAny(s[pos:], keywordAlphabet)
-			if start < 0 {
+		c := s[pos]
+		if c < 128 {
+			// Fast path for query parameter token: ?t= or &t= (case-insensitive).
+			if (c == '?' || c == '&') && pos+2 < len(s) && (s[pos+1] == 't' || s[pos+1] == 'T') && s[pos+2] == '=' {
+				a, b := pos+1, pos+2
+				if a >= cursor {
+					found := valueAfter(s, "t", a, b)
+					spans = append(spans, found...)
+					pos = b
+					if len(found) > 0 {
+						cursor = found[len(found)-1].b
+						pos = cursor
+					}
+					continue
+				}
+			}
+			if !keywordASCIIStart[c] {
+				pos++
+				continue
+			}
+			if pos+1 >= len(s) {
 				break
 			}
-			pos += start
-			// Every rune consumed by keywordRe belongs to its derived alphabet.
-			// Search a whole candidate run, keeping boundary/value checks on s.
-			end = len(s)
-			if n := strings.IndexFunc(s[pos:], func(r rune) bool { return !strings.ContainsRune(keywordAlphabet, r) }); n >= 0 {
-				end = pos + n
+			if next := s[pos+1]; next < 128 && !keywordPairASCII[c][next] {
+				pos++
+				continue
+			}
+		} else {
+			r, size := utf8.DecodeRuneInString(s[pos:])
+			if !keywordNonASCIIStart[r] {
+				pos += size
+				continue
 			}
 		}
-		m := keywordRe.FindStringSubmatchIndex(s[pos:end])
+		m := anchoredKeywordRe.FindStringSubmatchIndex(s[pos:])
 		if m == nil {
-			pos = end
+			_, size := utf8.DecodeRuneInString(s[pos:])
+			pos += size
 			continue
 		}
 		for k := range m {
@@ -414,8 +557,6 @@ func isKeyword(s string, m []int) bool {
 		// Also as a config key of its own: pass=x, sk = x (BG440-01), not
 		// inside a word (mask=, task:) or as a verb (pass the test).
 		return prev == '_' || prev == '-' || camel || !isAlnum(prev) && keyAssign(s, b)
-	case "t":
-		return (prev == '?' || prev == '&') && b < len(s) && s[b] == '='
 	}
 	return !isAlnum(prev) || camel
 }
@@ -756,7 +897,22 @@ var assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*=`)
 
 // A run of key characters, "/" included: base64 keys hold "/" (an AWS
 // secret does about half the time) and are judged whole.
-var entropyRe = regexp.MustCompile(`[A-Za-z0-9_+=./-]{20,}`)
+var entropyChar = func() [256]bool {
+	var t [256]bool
+	for c := 'a'; c <= 'z'; c++ {
+		t[c] = true
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		t[c] = true
+	}
+	for c := '0'; c <= '9'; c++ {
+		t[c] = true
+	}
+	for _, c := range []byte("_+=./-") {
+		t[c] = true
+	}
+	return t
+}()
 
 // nameSegment is one path segment that reads as a name: lower-case words,
 // camel/Pascal humps with a short acronym, a short upper-case id, a number.
@@ -797,14 +953,27 @@ func nameLike(seg string) bool {
 // (base64 with "/").
 func entropySpans(s string) []span {
 	var spans []span
-	for _, m := range entropyRe.FindAllStringIndex(s, -1) {
-		a, b := trimRun(s, m[0], m[1])
+	for idx := 0; idx < len(s); {
+		if !entropyChar[s[idx]] {
+			idx++
+			continue
+		}
+		start := idx
+		for idx < len(s) && entropyChar[s[idx]] {
+			idx++
+		}
+		if idx-start < 20 {
+			continue
+		}
+		a, b := trimRun(s, start, idx)
 		// A short value stays in the run: it is random only together with
 		// its name, and a padded base64 key (Ab…Yz=) is a name with nothing
 		// after it.
-		if n := assignment.FindStringIndex(s[a:b]); n != nil {
-			if va, vb := trimRun(s, a+n[1], b); vb-va >= 20 {
-				a, b = va, vb
+		if eq := strings.IndexByte(s[a:b], '='); eq > 0 {
+			if n := assignment.FindStringIndex(s[a : a+eq+1]); n != nil {
+				if va, vb := trimRun(s, a+n[1], b); vb-va >= 20 {
+					a, b = va, vb
+				}
 			}
 		}
 		if b-a < 20 {
@@ -877,7 +1046,7 @@ var envName = regexp.MustCompile(`^(?:[A-Z][A-Z0-9_]*|[a-z][a-z0-9_]*)=$`)
 // UUIDs need no exception: written in one case with dashes, they never mix
 // upper and lower case and are not a dash-free base32 run.
 func random(c string) bool {
-	if p := shortPrefix.FindString(c); p != "" {
+	if p := shortPrefix.FindString(c[:min(len(c), 5)]); p != "" {
 		// A prefixed hex token (e.g. t-<40 hex>): no commit hash has one.
 		if rest := c[len(p):]; len(rest) >= 32 && strings.Trim(rest, "0123456789abcdefABCDEF") == "" {
 			return true
@@ -904,7 +1073,7 @@ func random(c string) bool {
 		return true
 	case lower == 0 && other == 0 && upper > 0 && digit > 0:
 		return true // base32 / AWS-style keys: AKIA…
-	case upper+lower > 0 && paddedBase64.MatchString(c) && !envName.MatchString(c):
+	case len(c) > 0 && c[len(c)-1] == '=' && upper+lower > 0 && paddedBase64.MatchString(c) && !envName.MatchString(c):
 		return true // padded base64
 	}
 	return false
@@ -914,6 +1083,7 @@ func random(c string) bool {
 
 type rule struct {
 	re   *regexp.Regexp
+	need []string // fast literal prefilter: skip regex when none of these appear in s
 	repl string
 	// fn, when set, rewrites each match instead of repl; sub holds the
 	// submatches of that match.
@@ -1006,27 +1176,27 @@ func keepPrefix(m []string) string { return m[1] + maskValue(m[2]) }
 
 var structural = []rule{
 	// The password of a URL's userinfo (proxy, git remote): scheme://user:***@.
-	{re: regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([^\s'"<>]+)`), fn: maskURLPassword},
+	{re: regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([^\s'"<>]+)`), need: []string{"://"}, fn: maskURLPassword},
 	// Bot webhook URLs that carry their token (a UUID) in the path.
-	{re: regexp.MustCompile(`(/open-apis/bot/v2/hook/)[\w-]+`), repl: "${1}" + Mask},
+	{re: regexp.MustCompile(`(/open-apis/bot/v2/hook/)[\w-]+`), need: []string{"/open-apis/bot/v2/hook/"}, repl: "${1}" + Mask},
 	// Vendor key prefixes, whatever the rest looks like (a short or test key
 	// is not random enough for rule 2): OpenAI/Anthropic sk-…, Slack xox?-…,
 	// GitHub/GitLab tokens, cloud access keys AKLT…, AWS AKIA/ASIA…, a JWT.
-	{re: regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}`), repl: Mask},
-	{re: regexp.MustCompile(`\bxox[abprs]-[\w-]{10,}`), repl: Mask},
-	{re: regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,})`), repl: Mask},
-	{re: regexp.MustCompile(`\bAKLT[A-Za-z0-9_-]{16,}`), repl: Mask},
-	{re: regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`), repl: Mask},
-	{re: regexp.MustCompile(`\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}`), repl: Mask},
+	{re: regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}`), need: []string{"sk-"}, repl: Mask},
+	{re: regexp.MustCompile(`\bxox[abprs]-[\w-]{10,}`), need: []string{"xox"}, repl: Mask},
+	{re: regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,})`), need: []string{"gh", "github_pat_", "glpat-"}, repl: Mask},
+	{re: regexp.MustCompile(`\bAKLT[A-Za-z0-9_-]{16,}`), need: []string{"AKLT"}, repl: Mask},
+	{re: regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`), need: []string{"AKIA", "ASIA"}, repl: Mask},
+	{re: regexp.MustCompile(`\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}`), need: []string{"eyJ"}, repl: Mask},
 	// curl -u / -uNAME:PASS / --user name:password, quoted or not.
-	{re: regexp.MustCompile(`(\s(?:-u\s*|--user(?:\s+|=)))` + value), fn: func(m []string) string { return m[1] + maskUserPass(m[2]) }},
+	{re: regexp.MustCompile(`(\s(?:-u\s*|--user(?:\s+|=)))` + value), need: []string{"-u", "--user"}, fn: func(m []string) string { return m[1] + maskUserPass(m[2]) }},
 	// -pPASSWORD / -a PASSWORD of the tools where that flag is the password.
 	// Only there, and only within that one command (not past | & ;): -p is a
 	// prompt or a port elsewhere (claude -p, ssh -p).
-	{re: regexp.MustCompile(`((?i:\b(?:mysql|mysqldump|mysqladmin|mariadb)\b)[^\n|&;]*?\s-p)` + value), fn: keepPrefix},
-	{re: regexp.MustCompile(`((?i:\bsshpass\b)[^\n|&;]*?\s-p\s*)` + value), fn: keepPrefix},
-	{re: regexp.MustCompile(`((?i:\bredis-cli\b)[^\n|&;]*?\s-a\s*)` + value), fn: keepPrefix},
-	{re: regexp.MustCompile(`((?i:\bdocker\s+login\b)[^\n|&;]*?\s-p\s*)` + value), fn: keepPrefix},
+	{re: regexp.MustCompile(`((?i:\b(?:mysql|mysqldump|mysqladmin|mariadb)\b)[^\n|&;]*?\s-p)` + value), need: []string{"-p"}, fn: keepPrefix},
+	{re: regexp.MustCompile(`((?i:\bsshpass\b)[^\n|&;]*?\s-p\s*)` + value), need: []string{"-p"}, fn: keepPrefix},
+	{re: regexp.MustCompile(`((?i:\bredis-cli\b)[^\n|&;]*?\s-a\s*)` + value), need: []string{"-a"}, fn: keepPrefix},
+	{re: regexp.MustCompile(`((?i:\bdocker\s+login\b)[^\n|&;]*?\s-p\s*)` + value), need: []string{"-p"}, fn: keepPrefix},
 }
 
 // ---------- PEM private keys (BG263-01) ----------
@@ -1034,6 +1204,9 @@ var structural = []rule{
 // pemEdits replace each private key block: BEGIN to its END, or, with no
 // END after it, BEGIN and the key lines that follow it (pemBody).
 func pemEdits(s string) []edit {
+	if !strings.Contains(s, "-----BEGIN ") {
+		return nil
+	}
 	begins := pemBegin.FindAllStringIndex(s, -1)
 	if len(begins) == 0 {
 		return nil

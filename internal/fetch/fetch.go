@@ -105,7 +105,9 @@ func Download(ctx context.Context, f File, dir string, progress Progress) (strin
 	if err != nil {
 		return "", err
 	}
-	resp, err := Client(proxy).Do(req)
+	client := Client(proxy)
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("下载 %s 失败（%s）：%v；远程不能直接访问公网时，请设置 HTTPS_PROXY 或运行 argo setup --proxy 配置代理", f.URL, via, err)
 	}

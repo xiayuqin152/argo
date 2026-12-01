@@ -4,9 +4,9 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -26,30 +26,46 @@ func isFinite(x float64) bool {
 }
 
 // priceCache keeps the last table read from config.json, so the budget
-// guard's per-second reads do not parse the file every time. The file's size
-// and mtime decide when it is read again.
+// guard's per-second reads and summary/session queries do not parse the file
+// every time. Guarded by Service.pricesMu.
 type priceCache struct {
-	mu     sync.Mutex
-	loaded bool
-	size   int64
-	mod    time.Time
-	table  priceTable
+	loaded   bool
+	size     int64
+	mod      time.Time
+	table    priceTable
+	warnings []string
 }
 
 // prices returns the configured table, cached until config.json changes.
 func (s *Service) prices() priceTable {
+	table, _ := s.pricesWithWarnings()
+	return table
+}
+
+// pricesWithWarnings returns the configured price table and any config warnings,
+// cached by config.json size and mtime.
+func (s *Service) pricesWithWarnings() (priceTable, []string) {
+	if s.configPath == "" {
+		return priceTable{}, nil
+	}
 	info, err := os.Stat(s.configPath)
+	if os.IsNotExist(err) {
+		s.pricesMu.Lock()
+		s.priceCache = priceCache{}
+		s.pricesMu.Unlock()
+		return priceTable{}, nil
+	}
 	if err != nil {
-		return priceTable{}
+		return priceTable{}, []string{"读取价格表失败：" + err.Error()}
 	}
 	s.pricesMu.Lock()
 	defer s.pricesMu.Unlock()
 	if s.priceCache.loaded && s.priceCache.size == info.Size() && s.priceCache.mod.Equal(info.ModTime()) {
-		return s.priceCache.table
+		return s.priceCache.table, slices.Clone(s.priceCache.warnings)
 	}
-	table, _ := loadPrices(s.configPath)
-	s.priceCache = priceCache{loaded: true, size: info.Size(), mod: info.ModTime(), table: table}
-	return table
+	table, warnings := loadPrices(s.configPath)
+	s.priceCache = priceCache{loaded: true, size: info.Size(), mod: info.ModTime(), table: table, warnings: warnings}
+	return table, slices.Clone(warnings)
 }
 
 // Cost prices one model's live token counters with the user's table. ok is
@@ -86,12 +102,18 @@ type priceFile struct {
 	} `json:"usage"`
 }
 
+type pricePrefix struct {
+	prefix string // lowercased model name + "-"
+	price  Price
+}
+
 // priceTable holds the user's optional, self-declared prices. No price is
 // built in: a user on a self-hosted gateway decides what a model costs.
 type priceTable struct {
-	currency string
-	exact    map[string]Price
-	keys     []string // configured model names, longest first for prefix matching
+	currency   string
+	exact      map[string]Price
+	lowerExact map[string]Price
+	prefixes   []pricePrefix // longest key first for prefix matching
 }
 
 func (t priceTable) configured() bool { return len(t.exact) > 0 }
@@ -115,13 +137,12 @@ func (t priceTable) lookup(model string) (Price, bool) {
 		return p, true
 	}
 	lower := strings.ToLower(model)
-	for _, key := range t.keys {
-		k := strings.ToLower(key)
-		if lower == k {
-			return t.exact[key], true
-		}
-		if rest, ok := strings.CutPrefix(lower, k+"-"); ok && numericPrefix(rest) {
-			return t.exact[key], true
+	if p, ok := t.lowerExact[lower]; ok {
+		return p, true
+	}
+	for _, entry := range t.prefixes {
+		if rest, ok := strings.CutPrefix(lower, entry.prefix); ok && numericPrefix(rest) {
+			return entry.price, true
 		}
 	}
 	return Price{}, false
@@ -179,15 +200,26 @@ func loadPrices(path string) (priceTable, []string) {
 			return priceTable{}, warnings
 		}
 	}
+	keys := make([]string, 0, len(table.exact))
 	for name := range table.exact {
-		table.keys = append(table.keys, name)
+		keys = append(keys, name)
 	}
-	sort.Slice(table.keys, func(i, j int) bool {
-		if len(table.keys[i]) != len(table.keys[j]) {
-			return len(table.keys[i]) > len(table.keys[j])
+	sort.Slice(keys, func(i, j int) bool {
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) > len(keys[j])
 		}
-		return table.keys[i] < table.keys[j]
+		return keys[i] < keys[j]
 	})
+	table.lowerExact = make(map[string]Price, len(keys))
+	table.prefixes = make([]pricePrefix, 0, len(keys))
+	for _, key := range keys {
+		lower := strings.ToLower(key)
+		p := table.exact[key]
+		if _, exists := table.lowerExact[lower]; !exists {
+			table.lowerExact[lower] = p
+		}
+		table.prefixes = append(table.prefixes, pricePrefix{prefix: lower + "-", price: p})
+	}
 	return table, warnings
 }
 

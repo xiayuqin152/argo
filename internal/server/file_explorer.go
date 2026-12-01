@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -419,10 +420,11 @@ func (st *searchState) searchFile(root, p string, d fs.DirEntry) error {
 	if remaining := int64(searchMaxBytes) - st.bytesRead; remaining < limit {
 		limit = remaining
 	}
-	reader := bufio.NewReader(budgetReader{r: io.LimitReader(f, limit), used: &st.bytesRead})
+	const binaryProbeBytes = 8192
+	reader := bufio.NewReaderSize(budgetReader{r: io.LimitReader(f, limit), used: &st.bytesRead}, binaryProbeBytes)
 	// NUL marks binary input before any content is returned.
-	head, _ := reader.Peek(8192)
-	if strings.IndexByte(string(head), 0) >= 0 {
+	head, _ := reader.Peek(binaryProbeBytes)
+	if bytes.IndexByte(head, 0) >= 0 {
 		if st.bytesRead >= searchMaxBytes {
 			st.out.Truncated = true
 		}

@@ -105,9 +105,20 @@ func (fc *framedConn) writeFrame(channel uint32, kind uint8, payload []byte) err
 		fc.writeMu.Unlock()
 		return fc.errOrDisconnected()
 	}
-	_, err := fc.conn.Write(hdr[:])
-	if err == nil && len(payload) > 0 {
-		_, err = fc.conn.Write(payload)
+	var err error
+	const inlinePayloadMax = 256
+	if len(payload) == 0 {
+		_, err = fc.conn.Write(hdr[:])
+	} else if len(payload) <= inlinePayloadMax {
+		// Pack header + small payload (CREDIT, RESIZE, FOCUS, keystrokes, short RPC)
+		// into a single stack buffer to halve write syscalls.
+		var buf [FrameHeaderSize + inlinePayloadMax]byte
+		copy(buf[:FrameHeaderSize], hdr[:])
+		copy(buf[FrameHeaderSize:], payload)
+		_, err = fc.conn.Write(buf[:FrameHeaderSize+len(payload)])
+	} else {
+		bufs := net.Buffers{hdr[:], payload}
+		_, err = bufs.WriteTo(fc.conn)
 	}
 	fc.writeMu.Unlock()
 	if err != nil {
@@ -764,11 +775,32 @@ type Attachment struct {
 
 	mu         sync.Mutex
 	queue      []AttachEvent
+	queueHead  int
 	readBuf    []byte
 	notify     chan struct{}
 	closed     bool
 	serverDone bool
 	discErr    error
+}
+
+func (a *Attachment) queueLenLocked() int {
+	return len(a.queue) - a.queueHead
+}
+
+func (a *Attachment) popQueueLocked() AttachEvent {
+	ev := a.queue[a.queueHead]
+	a.queue[a.queueHead] = AttachEvent{}
+	a.queueHead++
+	if a.queueHead == len(a.queue) {
+		a.queue = a.queue[:0]
+		a.queueHead = 0
+	} else if a.queueHead >= 64 && a.queueHead*2 >= len(a.queue) {
+		n := copy(a.queue, a.queue[a.queueHead:])
+		clear(a.queue[n:])
+		a.queue = a.queue[:n]
+		a.queueHead = 0
+	}
+	return ev
 }
 
 // Attach opens a multiplexed terminal stream via terminal.attach, replaying any
@@ -876,11 +908,9 @@ func (a *Attachment) signalLocked() {
 func (a *Attachment) Next(ctx context.Context) (AttachEvent, error) {
 	for {
 		a.mu.Lock()
-		if len(a.queue) > 0 {
-			ev := a.queue[0]
-			a.queue[0] = AttachEvent{}
-			a.queue = a.queue[1:]
-			if len(a.queue) > 0 || a.serverDone || a.discErr != nil || a.closed {
+		if a.queueLenLocked() > 0 {
+			ev := a.popQueueLocked()
+			if a.queueLenLocked() > 0 || a.serverDone || a.discErr != nil || a.closed {
 				a.signalLocked()
 			}
 			a.mu.Unlock()
@@ -959,13 +989,11 @@ func (a *Attachment) Read(p []byte) (int, error) {
 func (a *Attachment) TryNextDataWithManualCredit() ([]byte, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if len(a.queue) == 0 || a.queue[0].Kind != FrameData {
+	if a.queueLenLocked() == 0 || a.queue[a.queueHead].Kind != FrameData {
 		return nil, false
 	}
-	ev := a.queue[0]
-	a.queue[0] = AttachEvent{}
-	a.queue = a.queue[1:]
-	if len(a.queue) > 0 || a.serverDone || a.discErr != nil || a.closed {
+	ev := a.popQueueLocked()
+	if a.queueLenLocked() > 0 || a.serverDone || a.discErr != nil || a.closed {
 		a.signalLocked()
 	}
 	return ev.Data, true
@@ -975,11 +1003,9 @@ func (a *Attachment) TryNextDataWithManualCredit() ([]byte, bool) {
 func (a *Attachment) NextWithManualCredit(ctx context.Context) (AttachEvent, error) {
 	for {
 		a.mu.Lock()
-		if len(a.queue) > 0 {
-			ev := a.queue[0]
-			a.queue[0] = AttachEvent{}
-			a.queue = a.queue[1:]
-			if len(a.queue) > 0 || a.serverDone || a.discErr != nil || a.closed {
+		if a.queueLenLocked() > 0 {
+			ev := a.popQueueLocked()
+			if a.queueLenLocked() > 0 || a.serverDone || a.discErr != nil || a.closed {
 				a.signalLocked()
 			}
 			a.mu.Unlock()
@@ -1086,11 +1112,32 @@ type Subscription struct {
 	mu            sync.Mutex
 	buf           bytes.Buffer
 	events        []Event
+	eventsHead    int
 	pendingCredit uint32
 	notify        chan struct{}
 	closed        bool
 	serverDone    bool
 	discErr       error
+}
+
+func (s *Subscription) eventsLenLocked() int {
+	return len(s.events) - s.eventsHead
+}
+
+func (s *Subscription) popEventLocked() Event {
+	ev := s.events[s.eventsHead]
+	s.events[s.eventsHead] = Event{}
+	s.eventsHead++
+	if s.eventsHead == len(s.events) {
+		s.events = s.events[:0]
+		s.eventsHead = 0
+	} else if s.eventsHead >= 64 && s.eventsHead*2 >= len(s.events) {
+		n := copy(s.events, s.events[s.eventsHead:])
+		clear(s.events[n:])
+		s.events = s.events[:n]
+		s.eventsHead = 0
+	}
+	return ev
 }
 
 // Subscribe opens a multiplexed events.subscribe channel on the FramedClient.
@@ -1198,11 +1245,9 @@ func (s *Subscription) Next(ctx context.Context) (Event, error) {
 		s.mu.Lock()
 		credit := s.pendingCredit
 		s.pendingCredit = 0
-		if len(s.events) > 0 {
-			ev := s.events[0]
-			s.events[0] = Event{}
-			s.events = s.events[1:]
-			if len(s.events) > 0 || s.serverDone || s.discErr != nil || s.closed {
+		if s.eventsLenLocked() > 0 {
+			ev := s.popEventLocked()
+			if s.eventsLenLocked() > 0 || s.serverDone || s.discErr != nil || s.closed {
 				select {
 				case s.notify <- struct{}{}:
 				default:

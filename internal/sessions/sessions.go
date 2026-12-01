@@ -250,7 +250,7 @@ func (ix *Index) ListWithStatus(ctx context.Context, q string) ([]Session, ScanS
 		return nil, ScanStatus{}, err
 	}
 	defer unlock()
-	if err := ix.scanLocked(ctx); err != nil {
+	if err := ix.scanGated(ctx); err != nil {
 		return nil, ScanStatus{}, err
 	}
 	all := ix.sessions()
@@ -289,7 +289,7 @@ func (ix *Index) Lookup(ctx context.Context, engine, id string, selections ...Se
 		return Session{}, false, err
 	}
 	defer unlock()
-	if err := ix.scanLocked(ctx); err != nil {
+	if err := ix.scanGated(ctx); err != nil {
 		return Session{}, false, err
 	}
 	var selection Selection
@@ -327,11 +327,46 @@ func (ix *Index) Scan(ctx context.Context) error {
 		return err
 	}
 	defer unlock()
-	return ix.scanLocked(ctx)
+	return ix.scanGated(ctx)
 }
 
-// scanLocked is the scan body; the caller holds the state lock and the scan
-// gate (lockScan).
+// scanGated runs the scan while keeping scanGate held to serialize scans, but
+// releases ix.mu across directory walks, transcript reads and cache writes so
+// concurrent Live.External / Homes / AddHome callers are never stalled.
+// The caller holds both scanGate and ix.mu on entry and on return.
+func (ix *Index) scanGated(ctx context.Context) (scanErr error) {
+	ix.beginVaultScan()
+	claudeHomes, codexHomes := ix.homes()
+	cache, err := ix.cacheLocation()
+	if err != nil {
+		ix.endVaultScan(err)
+		return err
+	}
+	ix.loadLocked(cache)
+	prevStates := maps.Clone(ix.states)
+	prevUnsaved := ix.unsaved
+	ix.publishVault(prevStates)
+
+	ix.mu.Unlock()
+	next, dirty, workErr := ix.scanWork(ctx, claudeHomes, codexHomes, prevStates, prevUnsaved)
+	var unsaved bool
+	if workErr == nil && dirty {
+		unsaved = saveCache(cache, next) != nil
+	}
+	ix.mu.Lock()
+	defer func() { ix.endVaultScan(scanErr) }()
+	if workErr != nil {
+		return workErr
+	}
+	ix.states = next
+	ix.publishVault(next)
+	if dirty {
+		ix.unsaved = unsaved
+	}
+	return nil
+}
+
+// scanLocked is the synchronous scan helper used by white-box tests.
 func (ix *Index) scanLocked(ctx context.Context) (scanErr error) {
 	ix.beginVaultScan()
 	defer func() { ix.endVaultScan(scanErr) }()
@@ -342,55 +377,70 @@ func (ix *Index) scanLocked(ctx context.Context) (scanErr error) {
 	}
 	ix.loadLocked(cache)
 	ix.publishVault(ix.states)
-	next := make(map[string]*fileState)
-	dirty := ix.unsaved
+	next, dirty, err := ix.scanWork(ctx, claudeHomes, codexHomes, ix.states, ix.unsaved)
+	if err != nil {
+		return err
+	}
+	ix.states = next
+	ix.publishVault(next)
+	if dirty {
+		// A cache failure must not hide the sessions; unsaved makes the next
+		// scan retry even when no transcript changed (a rebuild is minutes).
+		ix.unsaved = saveCache(cache, ix.states) != nil
+	}
+	return nil
+}
+
+func (ix *Index) scanWork(ctx context.Context, claudeHomes, codexHomes []string, prevStates map[string]*fileState, prevUnsaved bool) (map[string]*fileState, bool, error) {
+	next := make(map[string]*fileState, len(prevStates))
+	dirty := prevUnsaved
 	for _, home := range claudeHomes {
 		files, err := claudeFiles(ctx, home)
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, false, ctx.Err()
 		}
 		if err != nil {
-			ix.recordSourceReadError("claude", home, err, next)
+			ix.recordSourceReadErrorFrom("claude", home, err, prevStates, next)
 		}
 		ix.vaultTotal(len(files))
 		for _, path := range files {
 			if err := ctx.Err(); err != nil {
-				return err
+				return nil, false, err
 			}
-			st, changed, readErr := ix.update(ctx, "claude", home, path, ix.states[path])
+			st, changed, readErr := ix.update(ctx, "claude", home, path, prevStates[path])
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return nil, false, ctx.Err()
 			}
 			if readErr != nil {
-				ix.recordSourceReadError("claude", home, readErr, next)
+				ix.recordSourceReadErrorFrom("claude", home, readErr, prevStates, next)
 			}
 			if st != nil {
 				next[path] = st
 			}
 			dirty = dirty || changed
-			ix.vaultScanned(next)
+			ix.vaultScannedFrom(prevStates, next)
 		}
 	}
 	for _, home := range codexHomes {
 		files, err := codexFiles(ctx, home)
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, false, ctx.Err()
 		}
 		if err != nil {
-			ix.recordSourceReadError("codex", home, err, next)
+			ix.recordSourceReadErrorFrom("codex", home, err, prevStates, next)
 		}
 		ix.vaultTotal(len(files))
 		titles := ix.threadTitles(home)
 		for _, path := range files {
 			if err := ctx.Err(); err != nil {
-				return err
+				return nil, false, err
 			}
-			st, changed, readErr := ix.update(ctx, "codex", home, path, ix.states[path])
+			st, changed, readErr := ix.update(ctx, "codex", home, path, prevStates[path])
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return nil, false, ctx.Err()
 			}
 			if readErr != nil {
-				ix.recordSourceReadError("codex", home, readErr, next)
+				ix.recordSourceReadErrorFrom("codex", home, readErr, prevStates, next)
 			}
 			if st != nil {
 				if readErr == nil {
@@ -402,28 +452,21 @@ func (ix *Index) scanLocked(ctx context.Context) (scanErr error) {
 				next[path] = st
 			}
 			dirty = dirty || changed
-			ix.vaultScanned(next)
+			ix.vaultScannedFrom(prevStates, next)
 		}
 	}
-	if len(next) != len(ix.states) {
+	if len(next) != len(prevStates) {
 		dirty = true
 	}
-	if !dirty && len(next) == len(ix.states) {
+	if !dirty && len(next) == len(prevStates) {
 		for path := range next {
-			if ix.states[path] == nil {
+			if prevStates[path] == nil {
 				dirty = true
 				break
 			}
 		}
 	}
-	ix.states = next
-	ix.publishVault(next)
-	if dirty {
-		// A cache failure must not hide the sessions; unsaved makes the next
-		// scan retry even when no transcript changed (a rebuild is minutes).
-		ix.unsaved = saveCache(cache, ix.states) != nil
-	}
-	return nil
+	return next, dirty, nil
 }
 
 // loadLocked reads the cache once per location. A different HOME/cache
@@ -1060,13 +1103,24 @@ func parseLine(engine string, st *fileState, line []byte) {
 // first reply is known instead of being mistaken for tool traffic. The decoded
 // type then decides what it is, so text that merely contains a type spelling
 // can never classify a record.
+var (
+	typeTagSystem       = []byte(`"type":"system"`)
+	typeTagCustomTitle  = []byte(`"type":"custom-title"`)
+	typeTagAITitle      = []byte(`"type":"ai-title"`)
+	typeTagSummary      = []byte(`"type":"summary"`)
+	typeTagSessionMeta  = []byte(`"type":"session_meta"`)
+	typeTagMessage      = []byte(`"type":"message"`)
+	typeTagEventMsg     = []byte(`"type":"event_msg"`)
+	typeTagUserMessage  = []byte(`"type":"user_message"`)
+	typeTagTaskStarted  = []byte(`"type":"task_started"`)
+	typeTagAgentMessage = []byte(`"type":"agent_message"`)
+	typeTagAgentMsgCap  = []byte(`"type":"AgentMessage"`)
+)
+
 func relevant(engine string, st *fileState, line []byte) bool {
 	head := line
 	if len(head) > 2048 {
 		head = head[:2048]
-	}
-	has := func(kind string) bool {
-		return bytes.Contains(head, []byte(`"type":"`+kind+`"`))
 	}
 	switch engine {
 	case "claude":
@@ -1083,9 +1137,10 @@ func relevant(engine string, st *fileState, line []byte) bool {
 			return st.FirstReply == "" || providers.ClaudeQueuedAttachmentPrefix(head)
 		}
 		// A title or system record: those write their type as a leading field.
-		return has("system") || has("custom-title") || has("ai-title") || has("summary")
+		return bytes.Contains(head, typeTagSystem) || bytes.Contains(head, typeTagCustomTitle) ||
+			bytes.Contains(head, typeTagAITitle) || bytes.Contains(head, typeTagSummary)
 	case "codex":
-		if has("session_meta") {
+		if bytes.Contains(head, typeTagSessionMeta) {
 			return true
 		}
 		switch providers.SearchRecordRole("codex", head) {
@@ -1096,11 +1151,11 @@ func relevant(engine string, st *fileState, line []byte) bool {
 		case "?":
 			// A message-shaped record whose role is missing; tool traffic and
 			// inter-agent messages stay out of the decode path.
-			return has("message")
+			return bytes.Contains(head, typeTagMessage)
 		}
-		if has("event_msg") {
-			return has("user_message") || has("task_started") ||
-				st.FirstReply == "" && (has("agent_message") || has("AgentMessage"))
+		if bytes.Contains(head, typeTagEventMsg) {
+			return bytes.Contains(head, typeTagUserMessage) || bytes.Contains(head, typeTagTaskStarted) ||
+				st.FirstReply == "" && (bytes.Contains(head, typeTagAgentMessage) || bytes.Contains(head, typeTagAgentMsgCap))
 		}
 	}
 	return false

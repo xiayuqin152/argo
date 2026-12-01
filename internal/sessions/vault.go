@@ -106,6 +106,10 @@ func (ix *Index) vaultTotal(n int) {
 	ix.vaultMu.Unlock()
 }
 func (ix *Index) vaultScanned(next map[string]*fileState) {
+	ix.vaultScannedFrom(ix.states, next)
+}
+
+func (ix *Index) vaultScannedFrom(prevStates, next map[string]*fileState) {
 	ix.vaultMu.Lock()
 	ix.vaultStatus.Scanned++
 	scanned := ix.vaultStatus.Scanned
@@ -114,8 +118,8 @@ func (ix *Index) vaultScanned(next map[string]*fileState) {
 	if partial {
 		// Preserve cached rows while a cold process checks the remaining
 		// files; progress must not briefly replace thousands of rows by 32.
-		merged := make(map[string]*fileState, len(ix.states)+len(next))
-		for path, st := range ix.states {
+		merged := make(map[string]*fileState, len(prevStates)+len(next))
+		for path, st := range prevStates {
 			merged[path] = st
 		}
 		for path, st := range next {

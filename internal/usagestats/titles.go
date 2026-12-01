@@ -98,8 +98,28 @@ func (k titleEntry) same(o titleEntry) bool {
 	return k.Path == o.Path && k.Size == o.Size && k.MTimeNS == o.MTimeNS
 }
 
+// sync refreshes the title cache from disk once before a batch of lookups.
+func (c *titleCache) sync() {
+	if c == nil || c.src == nil {
+		return
+	}
+	c.mu.Lock()
+	c.loadLocked()
+	c.syncLocked()
+	c.mu.Unlock()
+}
+
 // name is the run's row name now. transcript is the run's main transcript.
 func (c *titleCache) name(run Run, transcript string) string {
+	return c.lookupName(run, transcript, true)
+}
+
+// nameSynced is name when the caller already invoked sync for this batch.
+func (c *titleCache) nameSynced(run Run, transcript string) string {
+	return c.lookupName(run, transcript, false)
+}
+
+func (c *titleCache) lookupName(run Run, transcript string, doSync bool) string {
 	if c == nil {
 		if run.Title != "" {
 			return run.Title
@@ -115,8 +135,12 @@ func (c *titleCache) name(run Run, transcript string) string {
 	key := transcriptKey(transcript)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.loadLocked()
-	c.syncLocked()
+	if doSync {
+		c.loadLocked()
+		c.syncLocked()
+	} else {
+		c.loadLocked()
+	}
 	e, ok := c.entries[run.ID]
 	if !ok || !e.same(key) {
 		c.enqueueLocked(titleJob{run: run.ID, key: key})

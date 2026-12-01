@@ -73,8 +73,6 @@ var (
 
 	uploadDateDir = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 	uploadRandDir = regexp.MustCompile(`^[0-9a-f]{16}$`)
-
-	uploadSweeper sync.Once
 )
 
 // liveUploadDirs are the random directories requests are still writing.
@@ -206,15 +204,6 @@ func newUploadSink(now time.Time) (*uploadSink, error) {
 		return nil, fmt.Errorf("远程上传目录不可用：%w", err)
 	}
 	cleanUploads(root, now)
-	uploadSweeper.Do(func() {
-		go func() {
-			for range time.Tick(time.Hour) {
-				if root, err := uploadRoot(); err == nil {
-					cleanUploads(root, time.Now())
-				}
-			}
-		}()
-	})
 	dateDir := filepath.Join(root, now.Format("2006-01-02"))
 	liveUploadDirs.Lock()
 	if err := paths.PrivateDir(dateDir); err != nil {
@@ -223,6 +212,30 @@ func newUploadSink(now time.Time) (*uploadSink, error) {
 	}
 	liveUploadDirs.Unlock()
 	return &uploadSink{root: root, dateDir: dateDir, maxFile: uploadMaxFile}, nil
+}
+
+func (s *Server) newUploadSink(now time.Time) (*uploadSink, error) {
+	k, err := newUploadSink(now)
+	if err != nil {
+		return nil, err
+	}
+	s.uploadSweeper.Do(func() {
+		s.goBG(func() {
+			ticker := time.NewTicker(time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-ticker.C:
+					if root, err := uploadRoot(); err == nil {
+						cleanUploads(root, time.Now())
+					}
+				}
+			}
+		})
+	})
+	return k, nil
 }
 
 // put stores one file. declared is the client's Content-Type (may be empty).
@@ -342,7 +355,7 @@ func (s *Server) uploadMultipart(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("需要 multipart/form-data 请求"))
 		return
 	}
-	k, err := newUploadSink(time.Now())
+	k, err := s.newUploadSink(time.Now())
 	if err != nil {
 		fail(w, err)
 		return
@@ -407,7 +420,7 @@ func (s *Server) pasteImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	k, err := newUploadSink(now)
+	k, err := s.newUploadSink(now)
 	if err != nil {
 		fail(w, err)
 		return
@@ -509,18 +522,18 @@ func trimUploads(root string, limit int64, protect []string) int64 {
 		mod  time.Time
 		size int64
 	}
-	// Hold the registry for the whole scan: newUploadDir registers before it
-	// creates a directory, so everything seen here is either finished or
-	// protected by its request.
-	liveUploadDirs.Lock()
-	defer liveUploadDirs.Unlock()
-	keep := map[string]bool{}
+	// Snapshot live directories briefly under lock so concurrent uploads are not
+	// blocked behind queue JSON parsing and full-directory walks; re-check each
+	// deletion candidate under liveUploadDirs.Lock before removing it.
+	keep := make(map[string]bool, len(protect))
 	for _, p := range protect {
 		keep[p] = true
 	}
+	liveUploadDirs.Lock()
 	for p := range liveUploadDirs.dirs {
 		keep[p] = true
 	}
+	liveUploadDirs.Unlock()
 	pinned, err := queuedUploadDirs(root) // BG104-03
 	if err != nil {
 		log.Printf("uploads: not trimmed, a queue file is unreadable: %v", err) // BG129-02
@@ -571,7 +584,15 @@ func trimUploads(root string, limit int64, protect []string) int64 {
 		if total <= limit {
 			break
 		}
-		if os.RemoveAll(d.path) == nil {
+		removed := false
+		liveUploadDirs.Lock()
+		if !liveUploadDirs.dirs[d.path] {
+			if os.RemoveAll(d.path) == nil {
+				removed = true
+			}
+		}
+		liveUploadDirs.Unlock()
+		if removed {
 			total -= d.size
 		}
 	}

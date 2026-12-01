@@ -694,7 +694,7 @@ let timesWatched = false;
 function watchTimes() {
   if (timesWatched) return;
   timesWatched = true;
-  setInterval(paintTimes, 60000);
+  setInterval(() => { if (!document.hidden) paintTimes(); }, 60000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) paintTimes(); });
 }
 

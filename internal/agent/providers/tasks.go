@@ -441,6 +441,12 @@ func withTaskFileLockContext(ctx context.Context, id string, mode int, action fu
 	if ctx.Done() != nil {
 		operation |= syscall.LOCK_NB
 	}
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -455,10 +461,13 @@ func withTaskFileLockContext(ctx context.Context, id string, mode int, action fu
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
 			return err
 		}
-		timer := time.NewTimer(10 * time.Millisecond)
+		if timer == nil {
+			timer = time.NewTimer(10 * time.Millisecond)
+		} else {
+			timer.Reset(10 * time.Millisecond)
+		}
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return ctx.Err()
 		case <-timer.C:
 		}

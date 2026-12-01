@@ -18,7 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"reflect"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -146,7 +146,7 @@ func (b *Board) Changed() {
 	defer b.changeMu.Unlock()
 	list := b.List()
 	b.mu.Lock()
-	if len(list) == 0 && len(b.last) == 0 || reflect.DeepEqual(list, b.last) {
+	if slices.Equal(list, b.last) {
 		b.mu.Unlock()
 		return
 	}

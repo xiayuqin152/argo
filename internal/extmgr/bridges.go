@@ -509,10 +509,8 @@ func (m *Manager) BuildSource(ctx context.Context) <-chan []notify.BuildRecord {
 					}
 				}
 			})
-			select {
-			case <-ctx.Done():
+			if !waitRetry(ctx, 2*time.Second) {
 				return
-			case <-time.After(2 * time.Second):
 			}
 		}
 	}()
@@ -617,10 +615,8 @@ func (s extMRCheckFailures) SubscribeFailures(ctx context.Context) (<-chan autom
 				case <-ctx.Done():
 				}
 			})
-			select {
-			case <-ctx.Done():
+			if !waitRetry(ctx, 2*time.Second) {
 				return
-			case <-time.After(2 * time.Second):
 			}
 		}
 	}()
@@ -787,14 +783,23 @@ func (s extBuildFailures) SubscribeFailures(ctx context.Context) (<-chan automat
 					}
 				}
 			})
-			select {
-			case <-ctx.Done():
+			if !waitRetry(ctx, 2*time.Second) {
 				return
-			case <-time.After(2 * time.Second):
 			}
 		}
 	}()
 	return out, nil
+}
+
+func waitRetry(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 // ---------- review.MRBackend bridge ----------

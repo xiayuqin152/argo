@@ -600,8 +600,10 @@ func (m *Manager) logTail(lines int) string {
 		return "（没有日志）"
 	}
 	off := max(info.Size()-16<<10, 0)
-	f.Seek(off, io.SeekStart)
-	b, _ := io.ReadAll(f)
+	if _, err := f.Seek(off, io.SeekStart); err != nil {
+		return "（没有日志）"
+	}
+	b, _ := io.ReadAll(io.LimitReader(f, 32<<10))
 	all := strings.Split(strings.TrimSpace(string(b)), "\n")
 	if len(all) == 1 && all[0] == "" {
 		return m.layout.LogFile + "（日志为空）"

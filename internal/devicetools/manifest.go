@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Manifest is the remotely published index of managed device tools. Argo
@@ -75,16 +76,18 @@ func ParseManifest(raw []byte) (Manifest, error) {
 	return m, nil
 }
 
+var defaultManifestClient = &http.Client{Timeout: 30 * time.Second}
+
 // FetchManifest retrieves and parses the manifest at url using the supplied
 // HTTP client (callers pass one built with the shared proxy policy). A nil
-// client uses http.DefaultClient.
+// client uses a dedicated 30s-timeout HTTP client.
 func FetchManifest(ctx context.Context, client *http.Client, endpoint string) (Manifest, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
 		return Manifest{}, fmt.Errorf("设备工具清单必须使用 HTTPS 地址")
 	}
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultManifestClient
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -96,6 +99,7 @@ func FetchManifest(ctx context.Context, client *http.Client, endpoint string) (M
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return Manifest{}, fmt.Errorf("设备工具清单返回 HTTP %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20)) // manifests are tiny; cap at 2 MiB

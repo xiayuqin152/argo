@@ -29,6 +29,8 @@ func (p recordPath) sibling(name string) recordPath {
 	return p
 }
 
+const maxTrashManifestBytes = 1 << 20
+
 func (ix *Index) openTrash(token string) (*trashReceipt, error) {
 	if !validTrashToken(token) {
 		return nil, os.ErrNotExist
@@ -52,8 +54,11 @@ func (ix *Index) openTrash(token string) (*trashReceipt, error) {
 		r.close()
 		return nil, err
 	}
-	r.raw, err = io.ReadAll(f)
+	r.raw, err = io.ReadAll(io.LimitReader(f, maxTrashManifestBytes+1))
 	err = errors.Join(err, f.Close())
+	if err == nil && len(r.raw) > maxTrashManifestBytes {
+		err = fmt.Errorf("manifest 超过大小上限（%d 字节）", maxTrashManifestBytes)
+	}
 	if err == nil {
 		err = json.Unmarshal(r.raw, &r.entry)
 	}

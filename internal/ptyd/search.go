@@ -190,6 +190,16 @@ func (s *Server) search(ctx context.Context, req Request) Response {
 		byID[t.meta.ID] = t
 	}
 
+	// Compile the matcher once across all terminals in this search.
+	var re *regexp.Regexp
+	if opts.Regex || !opts.CaseSensitive {
+		var err error
+		re, err = searchPattern(opts)
+		if err != nil {
+			return errResponse(err)
+		}
+	}
+
 	// Every terminal is scanned (FT168-01): the limit decides how many
 	// matches are shown, never which terminals are looked at.
 	per := min(opts.Limit, SearchPerTerminal)
@@ -205,10 +215,7 @@ func (s *Server) search(ctx context.Context, req Request) Response {
 			return errResponse(err)
 		}
 		raw, start, modes := byID[info.ID].searchSnapshot()
-		matches, total, err := searchReplay(raw, start, modes, opts, per)
-		if err != nil {
-			return errResponse(err)
-		}
+		matches, total := searchReplayCompiled(raw, start, modes, opts, re, per)
 		if total == 0 {
 			continue
 		}
@@ -327,27 +334,96 @@ func searchReplay(raw []byte, start int64, modes []modePoint, opts SearchOptions
 	if want <= 0 {
 		return nil, 0, nil
 	}
-	re, err := searchPattern(opts)
-	if err != nil {
-		return nil, 0, err
+	var re *regexp.Regexp
+	if opts.Regex || !opts.CaseSensitive {
+		var err error
+		re, err = searchPattern(opts)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	matches, total := searchReplayCompiled(raw, start, modes, opts, re, want)
+	return matches, total, nil
+}
+
+func searchReplayCompiled(raw []byte, start int64, modes []modePoint, opts SearchOptions, re *regexp.Regexp, want int) ([]SearchMatch, int) {
+	if want <= 0 {
+		return nil, 0
 	}
 	text, offs := stripANSI(raw, start)
-	locs := re.FindAllIndex(text, -1)
-	total := len(locs)
-	if total == 0 {
-		return nil, 0, nil
+	var spans [][2]int
+	total := 0
+	switch {
+	case !opts.Regex && opts.CaseSensitive:
+		// Literal case-sensitive search: scan directly with bytes.Index and count
+		// remaining hits with bytes.Count without allocating per-match slices.
+		needle := []byte(opts.Query)
+		if len(needle) == 0 {
+			return nil, 0
+		}
+		for pos := 0; pos <= len(text)-len(needle); {
+			idx := bytes.Index(text[pos:], needle)
+			if idx < 0 {
+				break
+			}
+			s := pos + idx
+			e := s + len(needle)
+			total++
+			if len(spans) < want {
+				spans = append(spans, [2]int{s, e})
+			}
+			pos = e
+			if len(spans) == want {
+				total += bytes.Count(text[pos:], needle)
+				break
+			}
+		}
+	case !opts.Regex:
+		// Case-insensitive literal search: re is (?i)+QuoteMeta(nonEmptyQuery),
+		// so it has no anchors or zero-width matches; advance slice-by-slice to
+		// retain only the first want spans without allocating all match slices.
+		for pos := 0; pos < len(text); {
+			loc := re.FindIndex(text[pos:])
+			if loc == nil {
+				break
+			}
+			s, e := pos+loc[0], pos+loc[1]
+			total++
+			if len(spans) < want {
+				spans = append(spans, [2]int{s, e})
+			}
+			if e <= pos {
+				pos++
+			} else {
+				pos = e
+			}
+		}
+	default:
+		// Full regex: keep FindAllIndex so ^, $, \A, \b, and zero-width matches
+		// keep exact whole-buffer anchor semantics.
+		locs := re.FindAllIndex(text, -1)
+		total = len(locs)
+		n := min(total, want)
+		if n > 0 {
+			spans = make([][2]int, n)
+			for i := range n {
+				spans[i] = [2]int{locs[i][0], locs[i][1]}
+			}
+		}
 	}
-	locs = locs[:min(total, want)]
+	if total == 0 {
+		return nil, 0
+	}
 	starts := lineStarts(text)
-	out := make([]SearchMatch, 0, len(locs))
-	for i, loc := range locs {
+	out := make([]SearchMatch, 0, len(spans))
+	for i, loc := range spans {
 		m, ok := matchAt(text, offs, starts, loc[0], loc[1], modes)
 		if ok {
 			m.Occurrence = i
 			out = append(out, m)
 		}
 	}
-	return out, total, nil
+	return out, total
 }
 
 type modePoint struct {
