@@ -84,10 +84,11 @@ bus.on('appearance', reportTheme);
 bus.on('settings', reportTheme);
 function maybePresent() {
   if (!subscribed || leaving) return;
+  if (document.visibilityState !== 'visible') return;
   const now = Date.now();
-  const visible = document.visibilityState === 'visible';
+  if (lastSent && now - lastSent < PRESENT_EVERY) return;
   const focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
-  if (!shouldReportPresent({ visible, focused, lastActivity, lastSent, now })) return;
+  if (!shouldReportPresent({ visible: true, focused, lastActivity, lastSent, now })) return;
   if (sendFeed('ui', { type: 'present' })) {
     lastSent = now;
     bus.emit('present'); // FT148-02: the review hint re-checks on a new day

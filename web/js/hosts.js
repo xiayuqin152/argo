@@ -128,6 +128,7 @@ export async function readRouter() {
 let routerTimer = 0;
 function scheduleRouterRead() {
   if (!routerOn || routerTimer) return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
   routerTimer = setTimeout(() => { routerTimer = 0; void readRouter(); }, 120);
 }
 
@@ -177,6 +178,7 @@ function forget(id, { snapshot }) {
 // ---------- catalogs of hosts that are not focused ----------
 
 export async function loadCatalog(hostID, { manual = false } = {}) {
+  if (!manual && typeof document !== 'undefined' && document.visibilityState === 'hidden') return false;
   const view = hostView(hostID);
   if (!view || !view.online || hostID === activeHostID()) return false; // the focused host's lists are main.js's
   const cycle = cycleOf(hostID);

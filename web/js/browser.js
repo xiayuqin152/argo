@@ -907,6 +907,7 @@ class BrowserPane {
     if (this.st.tab !== id) {
       if (recording?.pane === this.key) stopRecording();
       closeHistoryPopover();
+      if (typeof closeProblemsPopover === 'function') closeProblemsPopover();
       this.findUI.close(false);
       this.closeSuggestions();
       this.st.tab = id;
@@ -1533,6 +1534,7 @@ class BrowserPane {
     this.netTimer = null;
     if (this.disposed) return;
     closeHistoryPopover();
+    if (typeof closeProblemsPopover === 'function') closeProblemsPopover();
     this.findUI.close(false);
     if (recording?.pane === this.key) stopRecording();
     this.disposed = true;
@@ -2533,12 +2535,15 @@ export function initBrowser() {
   // the settings page, another pane's button): a keyboard handoff requested
   // while the view was parked no longer matches the page's focus, so cancel it.
   document.addEventListener('focusin', (e) => {
-    if (!inShell() || !bpanes.size) return;
+    if (!inShell() || !hasNativePane()) return;
     if (e.target?.closest?.('.bw-addr-wrap, .bw-find, .bw-view')) return;
     nativeAction({ type: 'browser', hostID: workspaceHost || activeHostID(), op: 'keyboard', target: 'cancel', ws: app.wsId });
   }, true);
   window.addEventListener('resize', () => { scheduleFrames(); });
-  window.addEventListener('scroll', (e) => { if (!(e.target instanceof Element && e.target.closest('.xterm'))) scheduleFrames(); }, true);
+  window.addEventListener('scroll', (e) => {
+    if (!hasNativePane() && overlaySent === NO_OVERLAY) return;
+    if (!(e.target instanceof Element && e.target.closest('.xterm'))) scheduleFrames();
+  }, true);
   // Esc in Argo's own UI also ends a pick (the page overlay handles its own).
   document.addEventListener('keydown', (e) => { if (picking && e.key === 'Escape' && !isImeOwned(e)) nativeBrowser('pick', { tab: picking, on: false }); }, true);
   document.addEventListener('visibilitychange', scheduleFrames);

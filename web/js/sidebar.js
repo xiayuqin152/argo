@@ -333,7 +333,7 @@ export function initSidebar(node, hk) {
     for (const t of agentTerminalCache.bound(hostID).get('all') || []) if (t.agent?.run === run) acknowledgeWaiting(t.agent, waitingIDs);
     if (hostFocused(hostID)) renderSoon();
   });
-  setInterval(refresh, 20000);
+  setInterval(() => { if (!document.hidden) refresh(); }, 20000);
   // Manual CLIs have no run events. One shared read keeps their headers,
   // tabs, sidebar and counts current, including input from another client.
   // Ordinary shells retain the slower lifecycle fallback above. Stop the

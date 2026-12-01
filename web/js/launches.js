@@ -132,7 +132,7 @@ class LaunchPane {
     clearInterval(this.timer);
     this.timer = 0;
     if (phase === 'waiting') this.timer = setInterval(() => {
-      if (this.el.isConnected) this.tick(); // hidden context: no periodic work until shown
+      if (!document.hidden && this.el.isConnected && this.el.offsetParent !== null) this.tick(); // hidden page or tab: no periodic work until shown
     }, 1000);
   }
   fill(v) {

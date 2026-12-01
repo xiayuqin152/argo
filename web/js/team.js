@@ -1627,11 +1627,18 @@ registerPaneType('transcript', { create: (leaf, ctx) => new TranscriptPane(leaf,
 
 // FT136-03: 任务进度's 复核 cell. The rows share one task-list read; the cell
 // opens that task's read-only process pane in the current context.
-let tasksRead = null;
+const tasksReads = new Map();
 progressExtras.push(async (ws, root) => {
-  const hostApi = apiFor(ws.hostID || activeHostID());
+  const hostID = ws.hostID || activeHostID();
+  const key = `${hostID}\0${ws.id}`;
+  const hostApi = apiFor(hostID);
+  let req = tasksReads.get(key);
+  if (!req) {
+    req = hostApi.tasks(ws.id).finally(() => { if (tasksReads.get(key) === req) tasksReads.delete(key); });
+    tasksReads.set(key, req);
+  }
   let list;
-  try { list = (await (tasksRead ||= hostApi.tasks(ws.id).finally(() => setTimeout(() => { tasksRead = null; })))).tasks; }
+  try { list = (await req).tasks; }
   catch (e) { return { key: 'check', text: '复核未知', tone: 'none', need: '', title: errorLine(e), unknown: { what: '复核', why: errorLine(e) } }; }
   const cell = T.progressCheckCell(list, root);
   return cell && { ...cell, onClick: () => openTaskProcess(cell.task) };

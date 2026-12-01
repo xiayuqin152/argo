@@ -168,7 +168,8 @@ class FilePane {
     try {
       if (this.markdown && !this.readonlyMarkdown) {
         try {
-          const snapshot = await apiFor(this.file.hostID).markdownContent(this.file.ws, this.file.path, ctl.signal);
+          const res = await apiFor(this.file.hostID).markdownContent(this.file.ws, this.file.path, ctl.signal, { conditional: {} });
+          const snapshot = res && 'notModified' in res ? (this.markdownEtag = res.etag || '', res.data) : res;
           const { MarkdownEditModel, applySourceInput } = await import('./markdown-edit-model.js');
           if (this.disposed || ctl !== this.ctl || diskGeneration !== (this.diskGeneration || 0)) return false;
           this.applySourceInput = applySourceInput;
@@ -266,8 +267,13 @@ class FilePane {
       if (this.edit.saving) return;
       const generation = this.diskGeneration || 0;
       this.probing = true;
-      apiFor(this.file.hostID).markdownContent(this.file.ws, this.file.path, ctl?.signal).then((snapshot) => {
+      apiFor(this.file.hostID).markdownContent(this.file.ws, this.file.path, ctl?.signal, { conditional: { etag: this.markdownEtag || '' } }).then((res) => {
         if (this.disposed || ctl !== this.ctl || generation !== (this.diskGeneration || 0)) return;
+        if (res?.notModified) {
+          if (res.etag) this.markdownEtag = res.etag;
+          return;
+        }
+        const snapshot = res && 'notModified' in res ? (this.markdownEtag = res.etag || '', res.data) : res;
         const result = this.edit.receive(snapshot);
         if (result === 'reloaded') { this.text = this.edit.draft; this.render(); this.flash('文件已更新，已重新加载'); }
         else this.updateEditUI();
@@ -475,8 +481,9 @@ class FilePane {
     // Read the latest disk version, but only discard the draft confirmed by
     // this pane. Navigation, reload, typing and saving retire that decision.
     try {
-      const snapshot = await apiFor(this.file.hostID).markdownContent(this.file.ws, this.file.path, ctl.signal);
+      const res = await apiFor(this.file.hostID).markdownContent(this.file.ws, this.file.path, ctl.signal, { conditional: {} });
       if (!current()) return;
+      const snapshot = res && 'notModified' in res ? (this.markdownEtag = res.etag || '', res.data) : res;
       edit.receive(snapshot); edit.discard();
       this.diskGeneration = generation + 1;
       this.rememberDraft(); this.render();
@@ -487,7 +494,7 @@ class FilePane {
   async save(options) {
     if (!this.edit || this.disposed || this.edit.saving) return false;
     try {
-      const request = this.edit.beginSave(options); this.note = ''; this.rememberDraft(); this.updateEditUI();
+      const request = this.edit.beginSave(options); this.note = ''; this.markdownEtag = ''; this.rememberDraft(); this.updateEditUI();
       this.diskGeneration = (this.diskGeneration || 0) + 1;
       const snapshot = await apiFor(this.file.hostID).saveMarkdownContent(this.file.ws, this.file.path, request.text, request.revision);
       this.edit.saved(snapshot); this.notifySaveResult('已保存');

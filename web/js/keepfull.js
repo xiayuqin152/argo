@@ -125,14 +125,21 @@ async function limitsDialog(lead) {
   };
   for (const el of [total, load, cpu, mem, upstream, upstreamErrors, upstreamSessions, upstreamHold]) el.addEventListener('input', paintLive);
   fill();
+  let closed = false, polling = false;
   const poll = async () => {
+    if (closed || polling || (typeof document !== 'undefined' && document.hidden)) return;
+    polling = true;
     try {
       const [hr, c] = await Promise.all([api.hostResources(), api.taskCapacity()]);
+      if (closed) return;
       usage = { cpu: hr?.cpu?.percent, mem: hr?.memory?.usedPercent };
       liveCap = c;
     } catch { /* keep the last reading; the next tick retries */ }
-    paintLive();
+    finally { polling = false; }
+    if (!closed) paintLive();
   };
+  const onVis = () => { if (!document.hidden) void poll(); };
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
   const timer = setInterval(poll, 5000);
   poll();
   const res = await modal({
@@ -171,7 +178,11 @@ async function limitsDialog(lead) {
       }
     } }],
     init: (ctl) => { ctl.box.classList.add('limits-dialog'); },
-  }).finally(() => clearInterval(timer));
+  }).finally(() => {
+    closed = true;
+    clearInterval(timer);
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
+  });
   if (!res) return;
   refreshBgTasks();
   const changes = res.changes || [];

@@ -559,7 +559,7 @@ export function createApi(hostClient) {
   // FT131-03: what a directory zip would hold → {name, files, bytes, skipped, confirm}
   dirPlan: ({ ws, path, terminal }) => req('GET', `/api/download/dir/plan?${qs({ ws, path, terminal })}`, undefined, SLOW_READ),
   stat: (ws, path, signal) => req('GET', `/api/stat?${qs({ ws, path })}`, undefined, { signal, quiet: true, ...SLOW_READ }),
-  markdownContent: (ws, path, signal) => req('GET', `/api/files/content?${qs({ ws, path })}`, undefined, { signal, quiet: true }),
+  markdownContent: (ws, path, signal, { conditional } = {}) => req('GET', `/api/files/content?${qs({ ws, path })}`, undefined, { signal, quiet: true, ...(conditional ? { conditional } : {}) }),
   saveMarkdownContent: (ws, path, text, revision) => req('PUT', `/api/files/content?${qs({ ws, path })}`, { text }, { headers: { 'If-Match': revision } }),
   fileTree: (ws, path, signal) => req('GET', `/api/files/tree?${qs({ ws, path })}`, undefined, { signal }),
   fileSearch: (ws, path, q, mode, signal) => req('GET', `/api/files/search?${qs({ ws, path, q, mode })}`, undefined, { signal }),

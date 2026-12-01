@@ -14,28 +14,48 @@ import { configValues, authorRef, latestFor, ended, progressText, tokenText, GRO
 
 const records = new Map(), bars = new Map(), paired = new Set(), briefEditors = new Map();
 let subscription;
+let lastDraftsSig = null;
 const recordKey = (host, id) => `${host}/${id}`;
 const recordsFor = (host) => [...records.values()].filter((d) => d.hostID === host);
+
+function pruneDisconnectedBars() {
+  for (const [key, entry] of bars) {
+    if (!entry.el.isConnected) bars.delete(key);
+  }
+}
 
 function receive(item, hostID) {
   const d = { ...item, hostID };
   records.set(recordKey(hostID, d.id), d);
   briefEditors.get(recordKey(hostID, d.id))?.(d);
-  for (const entry of bars.values()) if (entry.hostID === hostID && entry.id === d.id) entry.update(d);
+  for (const [key, entry] of bars) {
+    if (!entry.el.isConnected) { bars.delete(key); continue; }
+    if (entry.hostID === hostID && entry.id === d.id) entry.update(d);
+  }
   if (hostID === activeHostID()) { refreshTabHeaders(); arrange(); }
 }
 function connect() {
   if (subscription) unsubscribeFeed('review-debates', subscription);
+  lastDraftsSig = null;
   const hostID = activeHostID();
-  subscription = subscribeFeed('review-debates', '', {}, { client: activeClient(), onData: (d) => receive(d, hostID), onState: (state) => { if (state === 'open') queueMicrotask(sendDrafts); } });
+  subscription = subscribeFeed('review-debates', '', {}, {
+    client: activeClient(),
+    onData: (d) => receive(d, hostID),
+    onState: (state) => { if (state === 'open') { lastDraftsSig = null; queueMicrotask(sendDrafts); } },
+  });
   refreshTabHeaders();
 }
 onCapsReady(connect);
-function sendDrafts() { sendFeed('review-debates', { drafts: composerDraftTerminals() }); }
+function sendDrafts() {
+  const drafts = composerDraftTerminals();
+  const sig = drafts.join('\0');
+  if (sig === lastDraftsSig) return;
+  if (sendFeed('review-debates', { drafts })) lastDraftsSig = sig;
+}
 bus.on('composer-draft', sendDrafts);
 bus.on('workspace', sendDrafts);
 bus.on('host', connect);
-window.addEventListener('pagehide', () => { if (subscription) unsubscribeFeed('review-debates', subscription); subscription = null; });
+window.addEventListener('pagehide', () => { if (subscription) unsubscribeFeed('review-debates', subscription); subscription = null; lastDraftsSig = null; });
 window.addEventListener('pageshow', (e) => { if (e.persisted && !subscription) connect(); });
 
 // A CLI-started debate is also discovered through the window feed. Pair once
@@ -47,7 +67,7 @@ function arrange() {
     if (pairTerminals(d.author.terminal, d.reviewer.terminal)) paired.add(key);
   }
 }
-bus.on('terminals-changed', () => { arrange(); refreshTabHeaders(); });
+bus.on('terminals-changed', () => { pruneDisconnectedBars(); arrange(); refreshTabHeaders(); });
 
 tabHeaders.push((tab) => {
   const ids = new Set(leafKeysOf(tab).filter((k) => k.startsWith('terminal:')).map((k) => k.slice(9)));
