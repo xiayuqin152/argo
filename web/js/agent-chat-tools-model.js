@@ -156,14 +156,20 @@ export function projectChat(rows, previous) {
   }
   // Keep only this window's native identities. A replacement with the same
   // ID still needs a fresh view, including when only its result changed.
-  const tools = new Map(), reads = new Map();
+  const tools = new Map(), reads = new Map(), users = new Map();
   for (const group of previous?.groups || []) for (const child of group.children || []) {
     if (child.kind === 'reads') reads.set(child.children[0], child);
   }
   const groups = []; let group;
   for (const it of rows) {
     if (it.type === 'result') continue;
-    if (it.type === 'message' && it.role === 'user') { groups.push({ ...it, kind: 'user' }); group = null; continue; }
+    if (it.type === 'message' && it.role === 'user') {
+      const user = previous?.users?.get(it) || { ...it, kind: 'user' };
+      users.set(it, user);
+      groups.push(user);
+      group = null;
+      continue;
+    }
     if (!group) { group = { id: `turn:${it.id}`, kind: 'assistant', children: [] }; groups.push(group); }
     let item = it;
     if (it.type === 'tool') {
@@ -182,7 +188,7 @@ export function projectChat(rows, previous) {
     const before = reads.get(child.children[0]);
     if (before?.children.length === child.children.length && child.children.every((item, i) => item === before.children[i])) group.children[index] = before;
   }
-  return { groups, tools, orphans: [...results.keys()].filter((id) => !calls.has(id)).length };
+  return { groups, tools, users, orphans: [...results.keys()].filter((id) => !calls.has(id)).length };
 }
 
 export function readRunLabel(items) {

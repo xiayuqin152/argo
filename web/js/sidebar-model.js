@@ -5,7 +5,7 @@
 // invented as Agents. Deduplication is by terminal id, so an Agent's metadata
 // and its terminal never produce two rows.
 import { handedText } from './fork-model.js';
-import { uiStatus, attention, isUnread, isNeedsYou, stateLabel } from './agentstate.js';
+import { uiStatus, attention, isUnread, isNeedsYou, stateLabel, asking } from './agentstate.js';
 import { isStuck, busySeconds, stuckAt } from './usage.js';
 import { nameTags, contextName } from './name-tags.js';
 import { spanText, runningWorkflows, workflowPhaseText } from './agent-insight-model.js';
@@ -302,16 +302,50 @@ export function agentRows(wsId, managed = [], terminals = [], now = Date.now()) 
 }
 
 // Sidebar cache input only: keep the real card (including every historical
-// execution) on the row and its handlers. Top-level state remains live; the
-// immutable members payload is represented by its small publication identity,
-// and native subagents/workflows are represented by a compact stable key.
+// execution) on the row and its handlers. Project only sidebar-rendered and
+// cache-relevant agent fields so volatile telemetry (`updated`, `activity`,
+// `usage`, `busy`, `stuck`, `patrol`, `reply`, `workflows`, `overlaps`,
+// `checkout`, `lastCheck`, ...) never busts the W8 project/workspace caches.
 export function sidebarGroupItem(item) {
   if (!item) return item;
   if (item.agent) {
-    const sub = subagentStableKey(item.agent.workflows, nativeMembers(item.agent));
+    const a = item.agent;
+    const sub = subagentStableKey(a.workflows, nativeMembers(a));
+    const p = a.plan;
+    const plan = p && Array.isArray(p.items) && Number.isInteger(p.total) && p.total >= 1 && Number.isInteger(p.done)
+      ? { done: p.done, total: p.total, ok: p.done >= p.total, current: p.items.find((i) => i.status === 'in_progress')?.text || '' }
+      : null;
+    const bgCount = a.backgroundCommands || 0;
     return {
       ...item,
-      agent: { ...item.agent, members: memberSnapshotKey(item.agent.members) },
+      agent: {
+        title: a.title || '',
+        leader: a.leader === true,
+        members: memberSnapshotKey(a.members),
+        fork: !!a.fork,
+        earlyEnd: a.earlyEnd || null,
+        endReason: a.endReason || '',
+        endMemory: a.endMemory || null,
+        exitCode: a.exitCode ?? null,
+        hookFailure: a.hookFailure || null,
+        said: item.status === 'working' ? (a.said?.text || '') : '',
+        backgroundCommands: bgCount,
+        backgroundNames: a.state === 'done' && bgCount > 0 ? (a.backgroundNames || null) : null,
+        handedTo: a.handedTo || null,
+        risky: Array.isArray(a.risky) && a.risky.length ? a.risky.slice(0, 3) : null,
+        interrupted: !!a.interrupted,
+        endsAsking: asking(a) ? a.endsAsking : '',
+        wakeup: a.wakeup || null,
+        plan,
+        continue: a.continue?.plan || null,
+        queued: a.queued || 0,
+        state: a.state || '',
+        stateText: a.stateText || '',
+        stateStartedAt: a.stateStartedAt || '',
+        unread: a.unread,
+        waitingIDs: a.waitingIDs || null,
+        quota: a.state === 'error' && a.quota === true ? [a.quotaResetsAt || '', a.resetsClock || ''] : null,
+      },
       ...(sub ? { subagentKey: sub } : {}),
     };
   }

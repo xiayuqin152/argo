@@ -348,7 +348,7 @@ async function maybeAutoHint() {
     h('span.pane-ck-hint-text', { title: 'Agent 改了文件，但自动检查点没有开启：改坏了也没有可以退回的存档。开启后每次 Agent 开始工作前自动创建，对所有工作区生效。' }, '改了文件，要开启自动检查点吗？'), yes, no);
   pane.head.querySelector('.acts')?.before(el);
 }
-bus.on('agents', () => { void maybeAutoHint(); });
+bus.on('agents', (d) => { if (!d?.wsID || d.wsID === app.wsId) void maybeAutoHint(); });
 
 async function pickRepo(cp, title) {
   if (cp.repos.length === 1) return cp.repos[0];

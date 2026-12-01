@@ -264,3 +264,36 @@ test('a temporary press cannot leave a cached selection on the wrong session', (
   assert.equal(p.row('term-0-0').getAttribute('aria-selected'), 'true');
   assert.equal(p.row('term-0-1').getAttribute('aria-selected'), 'false');
 });
+
+test('volatile agent updates hit the W8 project cache while refreshing scheduleWordTick stuck timers', () => {
+  const p = page({ workspaces: 2, sessions: 2 });
+  const a0 = p.app.agentsByWs.get('w0')[0];
+  a0.stateStartedAt = new Date(Date.now() - 2 * 60e3).toISOString();
+  p.render();
+  p.reset();
+  p.timers.clear();
+  // Change only volatile fields + start an open tool call nearing the stuck threshold (9m 50s ago).
+  const since = new Date(Date.now() - (9 * 60e3 + 50e3)).toISOString();
+  p.app.agentsByWs.set('w0', p.app.agentsByWs.get('w0').map((a, i) => (
+    i === 0 ? { ...a, updated: new Date().toISOString(), activity: '运行单测', usage: { ...a.usage, in: 54321 }, busy: { tool: 'Bash', since } } : a
+  )));
+  p.render();
+  assert.equal(p.created, 0, 'volatile telemetry must not rebuild DOM');
+  assert.equal(p.counts['patch.sidebarGroupKept'], 1, 'W8 project group cache hits');
+  const delays = [...p.timers.values()].map((t) => t.ms);
+  assert.ok(delays.some((ms) => ms > 0 && ms <= 15000), `expected stuck timer <= 15s from fresh items on W8 hit, got ${JSON.stringify(delays)}`);
+});
+
+test('workspace and project sigs stay valid JSON and orphan unmanaged terminals count toward activity', () => {
+  const p = page({ workspaces: 2, sessions: 0 });
+  const card = p.card('w0');
+  const wsRow = card.querySelector('.ws-row');
+  const projRow = p.getTree().querySelector('.project-row');
+  for (const node of [card, wsRow, projRow]) {
+    assert.doesNotThrow(() => JSON.parse(node._sig), 'DOM _sig must stay valid JSON');
+  }
+  // An unmanaged terminal without ws (!t.ws) still contributes to workspace activity.
+  p.terminals([{ id: 'orphan-1', ws: '', alive: true, unmanaged: { engine: 'codex', state: 'waiting', unread: true } }]);
+  p.render();
+  assert.match(p.card('w0').querySelector('.ws-row').getAttribute('aria-label'), /1 等你回答/);
+});

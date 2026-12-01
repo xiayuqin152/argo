@@ -14,9 +14,9 @@
 // cards clicking it would show under the other conditions, and 「清除过滤」 (or
 // Esc) shows everything again. Chips are ordinary buttons: Tab reaches them,
 // Enter/Space toggles.
-import { h, icon, bus, cliLogo, cliLabel, debounce, timeTag, morph, asset, ensureStylesheet } from './util.js';
+import { h, icon, bus, cliLogo, cliLabel, debounce, timeTag, morph, memoChildren, asset, ensureStylesheet } from './util.js';
 import { apiFor } from './api.js';
-import { activeHostID, hostDirectory, sameHostID } from './host-client.js';
+import { activeHostID, hostDirectory, sameHostID, normHostID } from './host-client.js';
 import { catalogOf } from './hosts.js';
 import { app } from './state.js';
 import { contextLabel } from './contexts.js';
@@ -28,7 +28,7 @@ import { closeAgentTerminal, newWorkspace } from './sidebar.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 import { attentionKind } from './agentstate.js';
 import { attentionCounts, groupByWorkspace, filterAgents, sortCards, SORTS, usageLine, cardClock, nextMatching, spatialTarget,
-  OVERVIEW_STATES, MR_FILTERS, filterCards, filterCounts, hasFilters, sanitizeFilters, loadOverviewFilters, saveOverviewFilters, projectOptions, stateBucket,
+  OVERVIEW_STATES, MR_FILTERS, filterAndCountCards, hasFilters, sanitizeFilters, loadOverviewFilters, saveOverviewFilters, projectOptions, stateBucket,
   HOST_SCOPES, HOST_SCOPE_ALL, HOST_SCOPE_CURRENT, HOST_CONCURRENCY, HOST_TIMEOUT_MS, HOST_RESULT_LIMIT,
   sanitizeHostScope, loadOverviewHostScope, saveOverviewHostScope, agentKey, projectKey, splitProjectKey, mergeHostCards, capHostCards,
   hostResultCurrent, mapLimit, hostOptions } from './overview-model.js';
@@ -43,7 +43,7 @@ import { unmanagedAgents } from './manual-agents.js';
 import { terminalContinueChip } from './terminal-continue.js';
 import { terminalContinueText } from './terminal-continue-model.js';
 import { openWorkspaceDetails } from './workspace-notes.js';
-import { WORKSPACE_STATUSES, filterWorkspaces, workspaceBoardCounts, hasWorkspaceBoardFilters, sanitizeWorkspaceBoardFilters, groupWorkspaceLanes, laneAddProject, laneAddTitle, workspaceCompletionHint, writeWorkspaceDrag, hasWorkspaceDrag, readWorkspaceDrag, readWorkspaceDragHost, workspaceDropPlan, workspaceStatusLabel } from './workspace-status-model.js';
+import { WORKSPACE_STATUSES, filterAndCountWorkspaces, hasWorkspaceBoardFilters, sanitizeWorkspaceBoardFilters, groupWorkspaceLanes, laneAddProject, laneAddTitle, workspaceCompletionHint, writeWorkspaceDrag, hasWorkspaceDrag, readWorkspaceDrag, readWorkspaceDragHost, workspaceDropPlan, workspaceStatusLabel } from './workspace-status-model.js';
 import { workspaceStatusItems, workspaceStatusMark, setWorkspaceStatus } from './workspace-status.js';
 
 let overlay = null, bodyEl = null, summaryEl = null, seenEl = null, filterEl = null, filtersEl = null, sortEl = null, hostScopeEl = null, stopAllBtn = null, viewAgentsBtn = null, viewBoardBtn = null;
@@ -387,23 +387,26 @@ function setHostScope(next, { reload = true } = {}) {
 }
 const hostEntry = (hostID) => hostDirectory().list().find((e) => sameHostID(e.id, hostID)) || null;
 const hostNameOf = (hostID) => hostEntry(hostID)?.name || hostID || '未知主机';
+const hostNameFrom = (ctx, hostID) => ctx ? (ctx.hostNameMap.get(normHostID(hostID)) || hostID || '未知主机') : hostNameOf(hostID);
 
 // Workspaces of one host: the focused host's live lists, any other host's
 // catalog (the sidebar keeps one per host), so group headers and project chips
 // keep their names in 全部主机.
-function workspacesFor(hostID) {
-  if (sameHostID(hostID, activeHostID())) return app.workspaces.map((w) => ({ ...w, hostID }));
+function workspacesFor(hostID, activeHost = activeHostID()) {
+  if (sameHostID(hostID, activeHost)) return app.workspaces.map((w) => ({ ...w, hostID }));
   const cat = catalogOf(hostID);
   return (cat?.workspaces || []).map((w) => ({ ...w, hostID }));
 }
-const knownWorkspaces = () => hostDirectory().list().flatMap((e) => workspacesFor(e.id));
+const knownWorkspaces = (ctx) => (ctx ? ctx.hostEntries : hostDirectory().list()).flatMap((e) => workspacesFor(e.id, ctx ? ctx.activeHost : activeHostID()));
 
 // OVF-ALL board: the focused host keeps its live list (current-host behavior is
 // unchanged); 全部主机 adds every other online host's catalog. An offline host
 // contributes no lanes — its reason is its host row above the board.
-function boardWorkspaces() {
-  if (hostScope !== HOST_SCOPE_ALL) return app.workspaces.map((w) => ({ ...w, hostID: w.hostID || activeHostID() }));
-  return hostDirectory().list().filter((e) => e.state !== 'offline').flatMap((e) => workspacesFor(e.id));
+function boardWorkspaces(ctx) {
+  const activeHost = ctx ? ctx.activeHost : activeHostID();
+  if (hostScope !== HOST_SCOPE_ALL) return app.workspaces.map((w) => ({ ...w, hostID: w.hostID || activeHost }));
+  const entries = ctx ? ctx.hostEntries : hostDirectory().list();
+  return entries.filter((e) => e.state !== 'offline').flatMap((e) => workspacesFor(e.id, activeHost));
 }
 const wsHostOf = (ws) => ws.hostID || activeHostID();
 // Project names are host-scoped too: a project id from another host must not
@@ -411,6 +414,18 @@ const wsHostOf = (ws) => ws.hostID || activeHostID();
 function boardProjectName(hostID, projectId) {
   const projects = sameHostID(hostID, activeHostID()) ? app.projects : (catalogOf(hostID)?.projects || []);
   return projects.find((p) => p.id === projectId)?.name || '未知项目';
+}
+function boardProjectNameFrom(ctx, hostID, projectId) {
+  if (!ctx) return boardProjectName(hostID, projectId);
+  const key = normHostID(hostID);
+  let map = ctx.projectNameMaps.get(key);
+  if (!map) {
+    const projects = sameHostID(hostID, ctx.activeHost) ? app.projects : (catalogOf(hostID)?.projects || []);
+    map = new Map();
+    for (const p of projects) if (!map.has(p.id)) map.set(p.id, p.name);
+    ctx.projectNameMaps.set(key, map);
+  }
+  return map.get(projectId) || '未知项目';
 }
 
 // The merged cards of the current scope. A host that failed contributes no
@@ -536,12 +551,12 @@ async function loadAllHosts(my) {
   error = '';
 }
 
-function refreshHeader() {
+function refreshHeader(ctx = null) {
   if (!summaryEl) return;
   if (boardMode()) {
     // The board's own host-scoped list (全部主机: every online host; current
     // host: its live list), so the count matches the lanes below.
-    const list = boardWorkspaces();
+    const list = ctx?.boardWs ?? boardWorkspaces(ctx);
     const lanes = groupWorkspaceLanes(list);
     morph(summaryEl, [
       h('span.ov-count', { key: 'board-total' }, `共 ${list.length} 个工作区`),
@@ -595,12 +610,13 @@ function scopedCards() {
 // MR badges are the focused host's sidebar batch: another host's path must
 // not borrow this host's MR (the same cwd can exist on both machines), so it
 // stays unknown and matches no MR choice.
-function filterArgs() {
+function filterArgs(ctx) {
+  const activeHost = ctx ? ctx.activeHost : activeHostID();
   return {
     query,
     filters,
-    fields: (a) => [...cardFields(a, wsOf(a)), hostScope === HOST_SCOPE_ALL ? hostNameOf(a.hostID) : ''],
-    mr: (a) => (sameHostID(a.hostID || activeHostID(), activeHostID()) ? mrSource?.info?.(a.cwd) || null : null),
+    fields: (a) => [...cardFields(a, wsOf(a)), hostScope === HOST_SCOPE_ALL ? hostNameFrom(ctx, a.hostID) : ''],
+    mr: (a) => (sameHostID(a.hostID || activeHost, activeHost) ? mrSource?.info?.(a.cwd) || null : null),
     mrOn: !!mrSource?.available?.(),
   };
 }
@@ -608,12 +624,12 @@ function filterArgs() {
 // paintFilters redraws the chips and their hit counts. Counts are faceted:
 // each chip says what clicking it would show under the other conditions (see
 // filterCounts). Unknown states/MRs belong to no chip.
-function paintFilters() {
+function paintFilters(ctx) {
   if (!filtersEl) return;
-  if (boardMode()) { paintBoardFilters(); return; }
-  const args = filterArgs();
-  const { picked } = scopedCards();
-  const counts = filterCounts(picked, args);
+  if (boardMode()) { paintBoardFilters(ctx); return; }
+  const args = ctx.filterArgs;
+  const { picked } = ctx.scoped;
+  const counts = ctx.counts;
   const chip = (facet, key, label, n) => {
     const on = selected(facet, key);
     return h('button.ov-chip', {
@@ -631,16 +647,16 @@ function paintFilters() {
   // persisted choice can always be seen and switched off again. A project is
   // host + workspace; in 全部主机 the host name keeps equal workspace names
   // apart.
-  const manyHosts = hostDirectory().list().length > 1;
+  const manyHosts = ctx.manyHosts;
   const projectLabel = (hostID, wsID) => {
     const ws = wsIndex.get(projectKey(hostID, wsID));
     const name = ws?.name || '未知工作区';
-    return hostScope === HOST_SCOPE_ALL && manyHosts ? `${name} · ${hostNameOf(hostID)}` : name;
+    return hostScope === HOST_SCOPE_ALL && manyHosts ? `${name} · ${hostNameFrom(ctx, hostID)}` : name;
   };
   const projectList = [...(picked || []), ...filters.projects.map(splitProjectKey).filter(Boolean).map((p) => ({ hostID: p.hostID, ws: p.wsID }))];
   const projects = projectOptions(projectList, projectLabel);
   const hostList = [...(picked || []), ...filters.hosts.map((id) => ({ hostID: id }))];
-  const hosts = hostOptions(hostList, (id) => hostNameOf(id));
+  const hosts = hostOptions(hostList, (id) => hostNameFrom(ctx, id));
   morph(filtersEl, [
     // One project has nothing to narrow; the group appears with the second or
     // while a project choice is active (so it can be switched off).
@@ -659,13 +675,9 @@ function toggleBoardFacet(field, key) {
   render();
 }
 
-function paintBoardFilters() {
-  const all = boardWorkspaces();
-  const args = boardArgs();
-  // The host choice is shared with the Agent wall and stacks with the board's
-  // own project/status/query conditions: every count below is under it.
-  const hostFiltered = filters.hosts.length ? all.filter((ws) => filters.hosts.some((id) => sameHostID(id, wsHostOf(ws)))) : all;
-  const counts = workspaceBoardCounts(hostFiltered, args);
+function paintBoardFilters(ctx) {
+  const all = ctx.boardWs;
+  const counts = ctx.boardCounts;
   const chip = (field, facet, key, label, n) => {
     const on = boardFilters[field].includes(key);
     return h('button.ov-chip', {
@@ -683,15 +695,15 @@ function paintBoardFilters() {
     }, label, h('span.ov-chip-n', String(n)));
   };
   const ids = [...new Set([...all.map((ws) => ws.projectId || ''), ...boardFilters.projects])];
-  const projectNames = boardProjectNames(all);
-  const hosts = hostOptions(all.map((ws) => ({ hostID: wsHostOf(ws) })), (id) => hostNameOf(id));
+  const projectNames = ctx.boardProjectNames;
+  const hosts = hostOptions(all.map((ws) => ({ hostID: ws.hostID || ctx.activeHost })), (id) => hostNameFrom(ctx, id));
   morph(filtersEl, [
     ids.length > 1 || boardFilters.projects.length ? h('div.ov-facet', { key: 'board-projects', role: 'group', 'aria-label': '按项目过滤工作区' },
       h('span.ov-facet-name', '项目'), ids.map((id) => chip('projects', 'project', id, projectNames.get(id) || '未知项目', counts.projects[id] || 0))) : null,
     hostScope === HOST_SCOPE_ALL && (hosts.length > 1 || filters.hosts.length)
       ? h('div.ov-facet', { key: 'board-hosts', role: 'group', 'aria-label': '按主机过滤工作区' },
         h('span.ov-facet-name', '主机'),
-        hosts.map((x) => hostChip(x.id, x.label, filterWorkspaces(all.filter((ws) => sameHostID(wsHostOf(ws), x.id)), args).length)))
+        hosts.map((x) => hostChip(x.id, x.label, counts.hosts[String(x.id || '').toLowerCase()] || 0)))
       : null,
     h('div.ov-facet', { key: 'board-statuses', role: 'group', 'aria-label': '按人工状态过滤工作区' },
       h('span.ov-facet-name', '人工状态'), WORKSPACE_STATUSES.map((s) => chip('statuses', 'workspace-status', s.key, s.label, counts.statuses[s.key] || 0))),
@@ -715,7 +727,57 @@ function render() {
   // An unchanged redraw must write nothing (the clock text is the only
   // exception): assigning the same dataset value still records a mutation.
   if (bodyEl.dataset.mode !== viewMode) bodyEl.dataset.mode = viewMode;
-  rebuildWsIndex();
+  const hostEntries = hostDirectory().list();
+  const hostNameMap = new Map();
+  for (const e of hostEntries) {
+    const k = normHostID(e.id);
+    if (!hostNameMap.has(k)) hostNameMap.set(k, e.name);
+  }
+  const ctx = {
+    hostEntries,
+    manyHosts: hostEntries.length > 1,
+    activeHost: activeHostID(),
+    hostNameMap,
+  };
+  if (!board) {
+    const wsList = knownWorkspaces(ctx);
+    wsIndex = new Map(wsList.map((w) => [projectKey(w.hostID, w.id), w]));
+    ctx.wsList = wsList;
+    const prevCards = new Map();
+    for (const c of bodyEl.querySelectorAll('.ov-card')) {
+      if (!c.closest('[inert]')) prevCards.set(agentKey({ hostID: c.dataset.host, run: c.dataset.run }), c);
+    }
+    ctx.prevCards = prevCards;
+    ctx.scoped = scopedCards();
+    ctx.filterArgs = filterArgs(ctx);
+    const { shown, counts } = filterAndCountCards(ctx.scoped.picked, ctx.filterArgs);
+    ctx.shown = shown;
+    ctx.counts = counts;
+  } else {
+    ctx.projectNameMaps = new Map();
+    const boardWs = boardWorkspaces(ctx);
+    const boardProjectNames = new Map();
+    for (const ws of boardWs) {
+      const id = ws.projectId || '';
+      if (!boardProjectNames.has(id)) boardProjectNames.set(id, boardProjectNameFrom(ctx, ws.hostID || ctx.activeHost, ws.projectId));
+    }
+    const prevBoardCards = new Map();
+    for (const c of bodyEl.querySelectorAll('.ov-ws-card')) {
+      if (!c.closest('[inert]')) prevBoardCards.set(projectKey(c.dataset.host, c.dataset.ws), c);
+    }
+    const { shown: boardShown, counts: boardCounts } = filterAndCountWorkspaces(boardWs, {
+      query,
+      ...boardFilters,
+      projectName: (id) => boardProjectNames.get(id) || '未知项目',
+      hostOf: (ws) => normHostID(ws.hostID || ctx.activeHost),
+      hosts: filters.hosts,
+    });
+    ctx.boardWs = boardWs;
+    ctx.boardProjectNames = boardProjectNames;
+    ctx.prevBoardCards = prevBoardCards;
+    ctx.boardShown = boardShown;
+    ctx.boardCounts = boardCounts;
+  }
   // 「打断」 is removed once the Agent stops; morph removes the focused node
   // itself, so remember its card (host + run) and hand focus back after the
   // redraw. A bare run is not enough: another host may have the same one.
@@ -724,9 +786,9 @@ function render() {
     ? focusedStop.closest('.ov-cell')?.querySelector('.ov-card') : null;
   const stopKey = stopCard ? { run: stopCard.dataset.run || '', host: stopCard.dataset.host || '' } : null;
   lastShown = [];
-  const nextWall = wall();
-  refreshHeader();
-  paintFilters();
+  const nextWall = wall(ctx);
+  refreshHeader(ctx);
+  paintFilters(ctx);
   morph(bodyEl, nextWall, { hold: 'hover' });
   syncClock();
   if (stopKey) {
@@ -738,16 +800,16 @@ function render() {
   // the EX1-03 status-bar landing focuses a card once it is drawn (the first
   // async read may land after openOverview already rendered). The landing run
   // is the focused host's: 全部主机 may hold the same run on another host.
-  const land = landing && bodyEl.querySelector(`.ov-card[data-run="${CSS.escape(landing)}"][data-host="${CSS.escape(activeHostID())}"]`);
+  const land = landing && bodyEl.querySelector(`.ov-card[data-run="${CSS.escape(landing)}"][data-host="${CSS.escape(ctx.activeHost)}"]`);
   if (land) { landing = null; land.focus(); land.scrollIntoView({ block: 'nearest' }); }
 }
 
 // OVF-ALL: a host that is offline, failed or was cut short gets its own row
 // above the wall. Its cards are missing, every other host keeps its data, and
 // the reason is stated instead of a silent gap.
-function hostProblemRows() {
+function hostProblemRows(ctx) {
   if (hostScope !== HOST_SCOPE_ALL) return [];
-  return hostDirectory().list().map((e) => {
+  return (ctx ? ctx.hostEntries : hostDirectory().list()).map((e) => {
     const r = hostResults.get(e.id);
     if (!r) return null;
     if (r.status === 'ok' && !r.truncated) return null;
@@ -766,19 +828,19 @@ function hostProblemRows() {
   }).filter(Boolean);
 }
 
-function wall() {
-  const problems = hostProblemRows();
+function wall(ctx) {
+  const problems = hostProblemRows(ctx);
   const problemBlock = problems.length ? h('div.ov-hosts', { key: 'host-rows', 'aria-label': '主机状态' }, problems) : null;
   // The board shows the same host rows: an offline host's workspaces are not
   // in the lanes, its reason is stated once above them.
-  if (boardMode()) return [problemBlock, boardWall()].filter(Boolean);
+  if (boardMode()) return [problemBlock, boardWall(ctx)].filter(Boolean);
   if (error) return h('div.ov-empty', icon('warn'), h('h3', '读取 Agent 列表失败'), h('p', error));
   if (!agents.length) {
     if (!problemBlock) return emptyWall();
     return [problemBlock, h('div.ov-empty', { key: 'host-empty' }, icon('agents'), h('h3', '没有可显示的 Agent'),
       h('p', '读到的主机没有 Agent；读不到的主机见上面一行。'))];
   }
-  const { left, picked } = scopedCards();
+  const { left, picked } = ctx.scoped;
   if (!left.length) {
     return [problemBlock, h('div.ov-empty', { key: 'away-empty' }, icon('agents'), h('h3', '没有符合的 Agent'),
       h('p', '这些 Agent 回来后又换了状态。点「显示全部」看所有 Agent。'))].filter(Boolean);
@@ -789,19 +851,19 @@ function wall() {
   }
   // OVF: the structured chips and the text query narrow the same list; a
   // grouped-notice or away scope applies first.
-  const shown = filterCards(picked, filterArgs());
+  const shown = ctx.shown;
   lastShown = shown;
   if (!shown.length) return [problemBlock, emptyFiltered()].filter(Boolean);
   // Attention keeps the workspace groups; a usage sort is one flat list so
   // the biggest comes first across workspaces (each card names its own).
   // Groups are host-scoped: equal workspace ids on two hosts are two groups.
-  const manyHosts = hostDirectory().list().length > 1;
+  const manyHosts = ctx.manyHosts;
   const groupName = (g) => {
     const wsName = g.ws?.name || '未知工作区';
-    return hostScope === HOST_SCOPE_ALL && manyHosts ? `${wsName} · ${hostNameOf(g.hostID)}` : wsName;
+    return hostScope === HOST_SCOPE_ALL && manyHosts ? `${wsName} · ${hostNameFrom(ctx, g.hostID)}` : wsName;
   };
   const groups = sortBy === 'attention'
-    ? groupByWorkspace(shown, knownWorkspaces()).map((g) => ({ ...g, key: 'group:' + g.key, name: groupName(g) }))
+    ? groupByWorkspace(shown, ctx.wsList).map((g) => ({ ...g, key: 'group:' + g.key, name: groupName(g) }))
     : [{ agents: sortCards(shown, sortBy), key: 'sort:' + sortBy, name: SORTS.find((x) => x.key === sortBy).label, hostID: '', ...attentionCounts(shown) }];
   let n = 0;
   return [problemBlock, ...groups.map((group) => {
@@ -813,42 +875,25 @@ function wall() {
         // WN: the workspace-scoped entry (notes and links); the group header
         // is the workspace's own row on the wall. It reads and writes the
         // focused host's workspace, so another host's group has no entry.
-        group.ws && sameHostID(group.hostID, activeHostID()) ? h('button.ov-ws-detail', { type: 'button', title: '工作区详情：备注与需求/MR/文档链接', 'aria-label': `${group.name}：工作区详情`,
+        group.ws && sameHostID(group.hostID, ctx.activeHost) ? h('button.ov-ws-detail', { type: 'button', title: '工作区详情：备注与需求/MR/文档链接', 'aria-label': `${group.name}：工作区详情`,
           onclick: (e) => { openWorkspaceDetails(group.ws, { anchor: e.currentTarget }); } }, icon('file'), '详情') : null),
       h('div.ov-grid', { 'aria-label': `${group.name} 的 Agent` },
-        ...group.agents.map((a) => card(a, wsOf(a), ++n))));
+        ...group.agents.map((a) => card(a, wsOf(a), ++n, ctx))));
   })].filter(Boolean);
 }
 
-// Board project ids are host-scoped in the data; the facet and the search read
-// one name per id (a project id shared by two hosts shows the first name).
-function boardProjectNames(list = boardWorkspaces()) {
-  const names = new Map();
-  for (const ws of list) {
-    const id = ws.projectId || '';
-    if (!names.has(id)) names.set(id, boardProjectName(wsHostOf(ws), ws.projectId));
-  }
-  return names;
-}
-
-function boardArgs() {
-  const names = boardProjectNames();
-  return { query, ...boardFilters, projectName: (id) => names.get(id) || '未知项目' };
-}
-
-function boardWall() {
-  const all = boardWorkspaces();
+function boardWall(ctx) {
+  const all = ctx.boardWs;
   if (!all.length) {
     return h('div.ov-empty', icon('agents'), h('h3', '还没有工作区'),
       h('p', hostScope === HOST_SCOPE_ALL ? '读到的主机还没有工作区；读不到的主机见上面一行。' : '先在侧栏创建项目与工作区，再按需要设置人工状态。'));
   }
-  const hostFiltered = filters.hosts.length ? all.filter((ws) => filters.hosts.some((id) => sameHostID(id, wsHostOf(ws)))) : all;
-  const shown = filterWorkspaces(hostFiltered, boardArgs());
+  const shown = ctx.boardShown;
   if (!shown.length) return h('div.ov-empty', icon('search'), h('h3', '没有符合过滤条件的工作区'),
     h('p', '人工状态与主机过滤只读取用户显式设置，不会按 Agent 状态猜测。'),
     h('button.btn.sm', { type: 'button', onclick: clearFilters }, icon('x'), '清除过滤'));
   const agentsByWs = new Map();
-  const curHost = activeHostID();
+  const curHost = ctx.activeHost;
   for (const a of agents) {
     const k = `${a.hostID || curHost}\0${a.ws}`;
     let bucket = agentsByWs.get(k);
@@ -856,8 +901,9 @@ function boardWall() {
     bucket.push(a);
   }
   const boardCtx = {
+    ctx,
     agentsByWs,
-    manyHosts: hostScope === HOST_SCOPE_ALL && hostDirectory().list().length > 1,
+    manyHosts: hostScope === HOST_SCOPE_ALL && ctx.manyHosts,
   };
   return h('div.ov-board', { 'aria-label': '工作区人工状态看板' }, groupWorkspaceLanes(shown).map((lane) => boardLane(lane, all, boardCtx)));
 }
@@ -908,33 +954,31 @@ function boardAgentText(list) {
 }
 
 function boardCard(ws, boardCtx) {
-  const hostID = wsHostOf(ws);
+  const ctx = boardCtx.ctx;
+  const hostID = ws.hostID || ctx.activeHost;
   // Host + workspace: another host's Agent with the same workspace id is not
   // this card's Agent.
   const mine = boardCtx?.agentsByWs?.get(`${hostID}\0${ws.id}`) || [];
   const agentText = boardAgentText(mine);
-  const project = boardProjectName(hostID, ws.projectId);
-  const projectLabel = boardCtx?.manyHosts ? `${project} · ${hostNameOf(hostID)}` : project;
+  const project = boardProjectNameFrom(ctx, hostID, ws.projectId);
+  const projectLabel = boardCtx?.manyHosts ? `${project} · ${hostNameFrom(ctx, hostID)}` : project;
+  const isActiveHost = sameHostID(hostID, ctx.activeHost);
   // MR badges are the focused host's sidebar batch; another host's roots stay
   // unknown (a same path may exist on both machines).
-  const mrInfos = mrSource?.available?.() && sameHostID(hostID, activeHostID())
+  const mrInfos = mrSource?.available?.() && isActiveHost
     ? (ws.roots || []).map((r) => mrSource.info?.(r.path)).filter(Boolean) : [];
   const hint = workspaceCompletionHint(ws, mine, mrInfos);
-  const status = h('select.ov-ws-status', {
-    'aria-label': `${ws.name}：人工状态`, title: '人工状态（键盘可改；不会随 Agent / MR 自动改变）', value: ws.status || '',
-    onchange: (e) => { void setWorkspaceStatus(ws, e.currentTarget.value, hostID); },
-  }, ...WORKSPACE_STATUSES.map((s) => h('option', { value: s.key }, s.label)));
-  status.value = ws.status || '';
   const menu = (x, y) => contextMenu(x, y, [
     { header: ws.name },
     { label: '打开工作区', icon: 'terminal', onClick: () => chooseWorkspace(ws) },
     // The details popover reads and writes the focused host's workspace, so
     // another host's card does not offer it; its manual status is host-scoped.
-    ...(sameHostID(hostID, activeHostID()) ? [{ label: '工作区详情…', icon: 'file', onClick: () => openWorkspaceDetails(ws, { x, y }) }] : []),
+    ...(isActiveHost ? [{ label: '工作区详情…', icon: 'file', onClick: () => openWorkspaceDetails(ws, { x, y }) }] : []),
     '-',
     ...workspaceStatusItems(ws, hostID),
   ], { label: `${ws.name} 工作区菜单` });
-  const card = h('article.ov-ws-card', {
+  const sig = JSON.stringify([ws.name || '', projectLabel, agentText, hint || '', ws.status || '', isActiveHost]);
+  const cardEl = memoChildren(h('article.ov-ws-card', {
     key: 'workspace:' + projectKey(hostID, ws.id), tabindex: '0', draggable: 'true', role: 'listitem',
     dataset: { ws: ws.id, host: hostID, status: ws.status || '' },
     'aria-label': `${ws.name}，${projectLabel}，人工状态 ${workspaceStatusLabel(ws.status)}，Agent ${agentText}${hint ? '，' + hint : ''}`,
@@ -953,15 +997,24 @@ function boardCard(ws, boardCtx) {
       e.currentTarget.dataset.dragging = 'true';
     },
     ondragend: clearDropMarks,
-  },
-    h('div.ov-ws-card-top', h('button.ov-ws-open', { type: 'button', title: `打开工作区「${ws.name}」`, onclick: () => chooseWorkspace(ws) }, ws.name),
-      h('button.icon-btn.ov-ws-more', { type: 'button', title: '工作区操作', 'aria-label': `${ws.name}：工作区操作`, 'aria-haspopup': 'menu', onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); menu(r.left, r.bottom); } }, icon('more'))),
-    h('div.ov-ws-project', projectLabel),
-    h('div.ov-ws-agent', h('span.ov-ws-agent-label', 'Agent'), agentText),
-    hint ? h('div.ov-ws-hint', hint) : null,
-    h('div.ov-ws-actions', status,
-      sameHostID(hostID, activeHostID()) ? h('button.btn.sm', { type: 'button', onclick: (e) => openWorkspaceDetails(ws, { anchor: e.currentTarget }) }, icon('file'), '详情') : null));
-  return card;
+  }), ctx.prevBoardCards.get(projectKey(hostID, ws.id)), sig, () => {
+    const status = h('select.ov-ws-status', {
+      'aria-label': `${ws.name}：人工状态`, title: '人工状态（键盘可改；不会随 Agent / MR 自动改变）', value: ws.status || '',
+      onchange: (e) => { const x = e.currentTarget.closest('.ov-ws-card')?._x; if (x) void setWorkspaceStatus(x.ws, e.currentTarget.value, x.hostID); },
+    }, ...WORKSPACE_STATUSES.map((s) => h('option', { value: s.key }, s.label)));
+    status.value = ws.status || '';
+    return [
+      h('div.ov-ws-card-top', h('button.ov-ws-open', { type: 'button', title: `打开工作区「${ws.name}」`, onclick: (e) => { const x = e.currentTarget.closest('.ov-ws-card')?._x; if (x) chooseWorkspace(x.ws); } }, ws.name),
+        h('button.icon-btn.ov-ws-more', { type: 'button', title: '工作区操作', 'aria-label': `${ws.name}：工作区操作`, 'aria-haspopup': 'menu', onclick: (e) => { const x = e.currentTarget.closest('.ov-ws-card')?._x; if (!x) return; const r = e.currentTarget.getBoundingClientRect(); x.menu(r.left, r.bottom); } }, icon('more'))),
+      h('div.ov-ws-project', projectLabel),
+      h('div.ov-ws-agent', h('span.ov-ws-agent-label', 'Agent'), agentText),
+      hint ? h('div.ov-ws-hint', hint) : null,
+      h('div.ov-ws-actions', status,
+        isActiveHost ? h('button.btn.sm', { type: 'button', onclick: (e) => { const x = e.currentTarget.closest('.ov-ws-card')?._x; if (x) openWorkspaceDetails(x.ws, { anchor: e.currentTarget }); } }, icon('file'), '详情') : null),
+    ];
+  });
+  cardEl._x = { ws, hostID, menu };
+  return cardEl;
 }
 
 async function chooseWorkspace(ws) {
@@ -1004,55 +1057,72 @@ function cardFields(a, ws) {
   return [t.title, t.wsName, t.ctxLabel, a.activity];
 }
 
-function card(a, ws, n) {
+function card(a, ws, n, ctx) {
   const { title, wsName, ctxLabel } = cardText(a, ws);
   // In 全部主机 the host name is part of where the card is: the same workspace
   // name and run id can exist on two machines.
-  const hostLabel = hostScope === HOST_SCOPE_ALL && hostDirectory().list().length > 1 ? hostNameOf(a.hostID) : '';
+  const hostLabel = hostScope === HOST_SCOPE_ALL && ctx.manyHosts ? hostNameFrom(ctx, a.hostID) : '';
   const where = [hostLabel, wsName, ctxLabel].filter(Boolean).join(' · ');
   const members = Array.isArray(a.members) ? a.members.length : Number(a.members) || 0;
   const asking = a.state === 'waiting' && !!a.ask;
   // 「打断」 sits beside the card button (a button cannot hold another one).
   const stop = !a.unmanaged && a.state === 'working' ? h('button.ov-stop', { type: 'button', title: '向这个 Agent 发送 Esc，停下正在运行的这一轮',
     'aria-label': `打断「${title}」`, onclick: () => interruptAgent(a) }, icon('stop'), '打断') : null;
+  const stateText = stateLabel(a);
+  const activityText = a.activity && !(asking && a.activity === a.ask.text) ? a.activity : '';
+  const askRisk = asking ? (askRiskClass(a.ask) || '') : '';
+  const askText = asking ? (a.ask.text || '问题内容见终端') : '';
+  const askAt = asking ? (a.ask.at || '') : '';
+  const endsAskingText = endsWithQuestion(a) ? a.endsAsking : '';
+  const wakeupLine = wakeupOf(a) && !a.wakeup.overdue ? wakeupText(a) : '';
+  const continueLine = a.terminalContinue ? terminalContinueText(a.terminalContinue) : '';
   const used = usageLine(a.usage);
   const time = cardClock(a);
-  const clockEl = time ? h('div.ov-clock', { dataset: { clock: '' } }, time.text) : null;
-  const el = h('button.ov-card', {
+  const shortcut = n <= 9 ? n : 0;
+  const sig = JSON.stringify([a.profile || '', title, a.state || 'done', stateText, shortcut, where, activityText, asking ? [askRisk, askText, askAt] : null, endsAskingText, wakeupLine, continueLine, time ? time.text : null, used, !!a.unmanaged, members]);
+  const el = memoChildren(h('button.ov-card', {
     type: 'button', dataset: { state: a.state || 'done', attention: String(a.attention || 0), run: a.run, host: a.hostID || '', ...(time?.stuck ? { stuck: '' } : {}) },
     title: `${title}\n${where}${a.cwd ? '\n' + a.cwd : ''}\n点击切到这个 Agent 的终端`,
-    'aria-keyshortcuts': n <= 9 ? String(n) : undefined,
+    'aria-keyshortcuts': shortcut ? String(shortcut) : undefined,
     onclick: () => choose(a),
     oncontextmenu: (e) => { e.preventDefault(); cardMenu(e.clientX, e.clientY, a, ws, title); },
-  },
-    h('div.ov-card-top', cliLogo(a.profile),
-      h('span.ov-card-title', title),
-      h('span.ov-state.' + (a.state || 'done'), h('i'), stateLabel(a)),
-      n <= 9 ? h('span.ov-key', { 'aria-hidden': 'true' }, String(n)) : null),
-    h('div.ov-where', where),
-    a.activity && !(asking && a.activity === a.ask.text) ? h('div.ov-now', a.activity) : null,
-    asking ? h('div.ov-ask' + (askRiskClass(a.ask) ? '.' + askRiskClass(a.ask) : ''), a.ask.text || '问题内容见终端') : null,
-    // FT79-01 / FT99-02: the closing question, or when it continues by itself.
-    endsWithQuestion(a) ? h('div.ov-ask', a.endsAsking) : null,
-    wakeupOf(a) && !a.wakeup.overdue ? h('div.ov-now', wakeupText(a)) : null,
-    a.terminalContinue ? h('div.ov-now', terminalContinueText(a.terminalContinue)) : null,
-    clockEl,
-    asking ? timeTag(a.ask.at, { cls: '.ov-ask-when', kind: 'wait' }) : null,
-    used ? h('div.ov-usage', used) : null,
-    h('div.ov-card-foot', h('span', cliLabel(a.profile)), a.unmanaged ? h('span', '未托管') : null, members ? h('span', `${members} 个成员`) : null,
-      h('span.ov-open', '打开终端', icon('chevron'))));
+  }), ctx.prevCards.get(agentKey(a)), sig, () => {
+    const clockEl = time ? h('div.ov-clock', { dataset: { clock: '' } }, time.text) : null;
+    // The tick gets the node on the page: a kept card keeps its own nodes.
+    // Read the latest agent from the card's `_x` (which morph updates before
+    // the memoized-children short-circuit) so memoized clock nodes never go stale.
+    if (clockEl) {
+      clockEl._x = {
+        tick: (now, node) => {
+          const latest = node.closest('.ov-card')?._x?.agent;
+          if (!latest) return;
+          const next = cardClock(latest, now), text = next?.text || '';
+          if (node.textContent !== text) node.textContent = text;
+          node.closest('.ov-card')?.toggleAttribute('data-stuck', !!next?.stuck);
+        },
+      };
+    }
+    return [
+      h('div.ov-card-top', cliLogo(a.profile),
+        h('span.ov-card-title', title),
+        h('span.ov-state.' + (a.state || 'done'), h('i'), stateText),
+        shortcut ? h('span.ov-key', { 'aria-hidden': 'true' }, String(shortcut)) : null),
+      h('div.ov-where', where),
+      activityText ? h('div.ov-now', activityText) : null,
+      asking ? h('div.ov-ask' + (askRisk ? '.' + askRisk : ''), askText) : null,
+      // FT79-01 / FT99-02: the closing question, or when it continues by itself.
+      endsAskingText ? h('div.ov-ask', endsAskingText) : null,
+      wakeupLine ? h('div.ov-now', wakeupLine) : null,
+      continueLine ? h('div.ov-now', continueLine) : null,
+      clockEl,
+      asking ? timeTag(askAt, { cls: '.ov-ask-when', kind: 'wait' }) : null,
+      used ? h('div.ov-usage', used) : null,
+      h('div.ov-card-foot', h('span', cliLabel(a.profile)), a.unmanaged ? h('span', '未托管') : null, members ? h('span', `${members} 个成员`) : null,
+        h('span.ov-open', '打开终端', icon('chevron'))),
+    ];
+  });
   // e/w/s/u read the kind at key press: stuck and unseen change with time alone.
   el._x = { agent: a, menu: (x, y) => cardMenu(x, y, a, ws, title) };
-  // The tick gets the node on the page: a kept card keeps its own nodes.
-  if (clockEl) {
-    clockEl._x = {
-      tick: (now, node) => {
-        const next = cardClock(a, now), text = next?.text || '';
-        if (node.textContent !== text) node.textContent = text;
-        node.closest('.ov-card')?.toggleAttribute('data-stuck', !!next?.stuck);
-      },
-    };
-  }
   // The grid's direct child is the cell; its key keeps the card node (and so
   // focus, hover and the clock tick) with the Agent while 「打断」 comes and
   // goes. The key is host + run: two hosts may return the same run id.

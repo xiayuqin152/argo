@@ -33,4 +33,4 @@ paneChips.push((pane) => {
   return btn;
 });
 
-bus.on('agents', () => { for (const p of allPanes()) if (owned.has(p)) paint(p); });
+bus.on('agents', (d) => { for (const p of allPanes()) if (owned.has(p) && (!d?.wsID || p.ws === d.wsID)) paint(p); });

@@ -375,7 +375,8 @@ drawerSections.push((a) => {
 // own forks are placed by the dialog (placed); a short delay lets that win.
 const placedAll = new HostScopedSet();
 const waitingAll = new HostScopedSet();
-bus.on('agents', () => {
+bus.on('agents', (d) => {
+  if (d?.wsID && d.wsID !== app.wsId) return;
   const focus = focusRef();
   const placed = placedAll.bound(focus.hostID), waiting = waitingAll.bound(focus.hostID);
   for (const a of app.agents.values()) {

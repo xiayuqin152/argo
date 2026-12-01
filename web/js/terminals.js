@@ -99,7 +99,7 @@ import { HIGHLIGHT_LIMIT } from './termsrch-model.js';
 import { TermMask } from './termmask.js';
 import { installTermHints, closeTermHints } from './termhints.js';
 import { AgentChat } from './agent-chat.js';
-import { AgentRail } from './agentrail.js';
+import { AgentRail, syncTermBodyRail } from './agentrail.js';
 import { logicalLines } from './agentrail-model.js';
 import { checkChip, locateCommandRow } from './checkchip-model.js';
 import { planChip, openPlan } from './agentplan.js';
@@ -233,24 +233,56 @@ const termBatch = new TermBatch();
 // replay-ready callbacks and later hidden output never wait for that frame.
 // Coming back, hand every pane what it is owed before the user looks at it.
 if (typeof document !== 'undefined') {
-  document.addEventListener('visibilitychange', () => { termBatch.flushAll(); if (!document.hidden) for (const p of panes.values()) p.sendViewerReady?.(); });
+  document.addEventListener('visibilitychange', () => {
+    termBatch.flushAll();
+    if (!document.hidden) {
+      for (const p of panes.values()) {
+        if (p._updateDirty && (visiblePane(p.key) || p.chat?.active)) { p._updateDirty = false; p.update(); }
+        p.sendViewerReady?.();
+      }
+      const fp = floating?.pane;
+      if (fp?._updateDirty && (floating.visible(fp) || fp.chat?.active)) { fp._updateDirty = false; fp.update(); }
+    }
+  });
 }
 // A title event is the one stream message that touches the UI. A CLI can
 // change its title far more often than the user acts; one pane-header update
 // and one tab-strip rebuild per frame is enough, and unchanged titles are not
 // revisited at all.
 const titleUiSoon = soon(() => {
+  const activeHost = activeHostID();
+  const activeCtx = cur();
+  let dirtyTabs = false;
   // Every host's panes: a parked host's pane keeps its title current too.
-  for (const host of panes.hosts()) for (const p of panes.bound(host).values()) if (p.titleDirty && !p.released) { p.titleDirty = false; p.update(); if (isFloating(p)) floating.paint(); }
+  for (const host of panes.hosts()) {
+    for (const p of panes.bound(host).values()) {
+      if (!p.titleDirty || p.released) continue;
+      p.titleDirty = false;
+      const floated = isFloating(p);
+      if (host === activeHost && p.ws === app.wsId && p.ctx === activeCtx) dirtyTabs = true;
+      const shown = floated ? floating.visible(p) : (host === activeHost && visiblePane(p.key));
+      if (shown || p.chat?.active) { p._updateDirty = false; p.update(); }
+      else p._updateDirty = true;
+      if (floated) floating.paint();
+    }
+  }
   const p = floating?.pane;
-  if (p?.titleDirty && !p.released) { p.titleDirty = false; p.update(); floating.paint(); }
-  renderTabs();
+  if (p?.titleDirty && !p.released) {
+    p.titleDirty = false;
+    if (p.hostID === activeHost && p.ws === app.wsId && p.ctx === activeCtx) dirtyTabs = true;
+    if (floating.visible(p) || p.chat?.active) { p._updateDirty = false; p.update(); }
+    else p._updateDirty = true;
+    floating.paint();
+  }
+  if (dirtyTabs) renderTabs();
 }, 16);
 function noteTitle(pane, title) {
   if (title === pane.info.title) return;
+  const before = pane.label();
   pane.refreshing?.abort();
   pane.refreshing = null;
   pane.info.title = title;
+  if (pane.label() === before) return;
   pane.titleDirty = true;
   titleUiSoon();
 }
@@ -389,6 +421,7 @@ const unmanagedSignature = (u) => (u?.engine ? [u.engine, u.name || '', u.proces
 // ---------- split tree ----------
 const leaves = (n) => (!n ? [] : n.k ? [n] : [...leaves(n.a), ...leaves(n.b)]);
 const leafKeys = (n) => leaves(n).map(paneKey);
+const treeHasKey = (n, key) => (!n ? false : n.k ? paneKey(n) === key : treeHasKey(n.a, key) || treeHasKey(n.b, key));
 function replaceLeaf(n, key, repl) {
   if (n.k) return paneKey(n) === key ? repl : n;
   return { ...n, a: replaceLeaf(n.a, key, repl), b: replaceLeaf(n.b, key, repl) };
@@ -1200,7 +1233,7 @@ class TerminalPane {
   // The workspace summary also owns the sidebar row, including when this
   // pane is restored outside the active workspace. Terminal metadata has no
   // members; keep that absence explicit until the summary is available.
-  card() { return (this.agent && app.agentsByWs.bound(this.hostID).get(this.ws)?.find((a) => a.run === this.agent.run)) || this.agent; }
+  card() { const ag = this.agent; if (!ag) return ag; const l = app.agentsByWs.bound(this.hostID).get(this.ws); if (!l) return ag; let m = l._byRun; if (!m || m._n !== l.length) { if (!Object.isExtensible(l)) return l.find((a) => a.run === ag.run) || ag; m = new Map(); for (const a of l) if (!m.has(a.run)) m.set(a.run, a); m._n = l.length; Object.defineProperty(l, '_byRun', { value: m, configurable: true, writable: true }); } return m.get(ag.run) || ag; }
   // Usage evidence: a managed card's native summary, or the native accounting
   // bound to a manually started CLI. null means unknown, never zero.
   usageOf() { return this.agent ? this.card()?.usage : this.info.unmanaged?.usage; }
@@ -2728,6 +2761,7 @@ class TerminalPane {
       const uri = this.term._core?._oscLinkService?.getLinkData(urlId)?.uri;
       return isHttpUrl(uri) ? uri : null;
     }
+    if (typeof line.translateToString === 'function' && !line.isWrapped && !buf.getLine(row + 1)?.isWrapped && !/https?:\/\//i.test(line.translateToString(true))) return null;
     const { str, cells, onRow } = this.linkLine(row + 1);
     const index = cells.findIndex((c) => c.x === col + 1 && c.y === row + 1);
     if (index < 0) return null;
@@ -2793,7 +2827,7 @@ class TerminalPane {
   activateMouseLink(ev) {
     const down = this.linkDown;
     this.linkDown = null;
-    if (ev.altKey || ev.button !== 0 || !down || !this.linkGestureAllowed(ev)) return false;
+    if (ev.altKey || ev.button !== 0 || !down?.url || !this.linkGestureAllowed(ev)) return false;
     // A drag is a selection, not a link gesture; no provider action runs.
     if (Math.abs(ev.clientX - down.x) > 2 || Math.abs(ev.clientY - down.y) > 2) return false;
     const url = this.urlAtEvent(ev);
@@ -2837,11 +2871,12 @@ class TerminalPane {
     const clippedEnd = bottom - row === radius && bottom + 1 < buf.length && !!lineAt(bottom + 1)?.isWrapped;
     let str = '';
     const cells = [];
+    const reusable = buf.getNullCell?.();
     for (let r = top; r <= bottom; r++) {
       const line = lineAt(r);
       if (!line) break;
       for (let x = 0; x < this.term.cols; x++) {
-        const cell = line.getCell(x);
+        const cell = reusable ? line.getCell(x, reusable) : line.getCell(x);
         if (!cell || cell.getWidth() === 0) continue;
         const ch = cell.getChars() || ' ';
         for (let k = 0; k < ch.length; k++) cells.push({ x: x + 1, y: r + 1 });
@@ -2856,12 +2891,18 @@ class TerminalPane {
       // when URL punctuation trimming moved the visible end away from it.
       return !((clippedStart && t.start === 0) || (clippedEnd && rawEnd === str.length));
     };
-    return { str, cells, onRow };
+    return { str, cells, onRow, bottom: bottom + 1, unclipped: !clippedStart && !clippedEnd && bottom - top <= radius };
   }
   // Row y's links: `now` (URLs, module links) and `all`, a promise of the
   // full list once the path tokens are checked (null when there are none).
-  lineLinks(y) {
-    const { str, cells, onRow } = this.linkLine(y);
+  lineLinks(y, rangeEnd = y, ctx = this.linkLine(y)) {
+    const { str, cells } = ctx;
+    const onRow = rangeEnd > y
+      ? (t) => {
+          const a = cells[t.start], z = cells[t.end - 1];
+          return !!a && !!z && a.y <= rangeEnd && z.y >= y;
+        }
+      : ctx.onRow;
     const urls = findUrls(str).filter(onRow).map((u) => ({
       text: u.url, range: { start: cells[u.start], end: cells[u.end - 1] }, decorations: { underline: true, pointerCursor: true },
       activate: () => {}, // capture route owns actions; xterm only hovers/underlines
@@ -2956,7 +2997,11 @@ class TerminalPane {
     const late = new Promise((resolve) => { timer = setTimeout(() => resolve([]), wait); });
     const rows = [];
     for (let y = view.top; y <= view.bottom; y++) {
-      rows.push(Promise.race([this.linksOf(y), late]));
+      const ctx = this.linkLine(y);
+      const end = ctx.unclipped ? Math.min(view.bottom, ctx.bottom) : y;
+      const { now, all } = this.lineLinks(y, end, ctx);
+      rows.push(Promise.race([all || Promise.resolve(now), late]));
+      if (end > y) y = end;
     }
     const lists = await Promise.all(rows);
     clearTimeout(timer);
@@ -2971,14 +3016,15 @@ class TerminalPane {
     if (!service) return [];
     const out = [];
     let run = null;
+    const reusable = buf.getNullCell?.();
     for (let y = view.top; y <= view.bottom; y++) {
       const line = buf.getLine(y - 1);
       if (!line) continue;
       if (run && !line.isWrapped) run = null;
       for (let x = 0; x < this.term.cols; x++) {
-        const cell = line.getCell(x);
+        const cell = reusable ? line.getCell(x, reusable) : line.getCell(x);
         if (!cell || cell.getWidth() === 0) continue;
-        const id = cell.extended?.urlId || 0;
+        const id = (typeof cell.hasExtendedAttrs !== 'function' || cell.hasExtendedAttrs()) ? (cell.extended?.urlId || 0) : 0;
         if (run && run.id === id) { run.link.range.end = { x: x + 1, y }; continue; }
         run = null;
         if (!id) continue;
@@ -3641,6 +3687,7 @@ export function initTerminals(area) {
       termCtx.set(p.id, state.ctx);
       if (spaces.has(state.ctx)) renderContext(state.ctx);
       if (focus && visiblePane(p.key)) p.focus();
+      syncTermBodyRail(bodyEl);
     },
     resolve: async (state) => {
       const info = await apiFor(state.hostID).terminal(state.id);
@@ -3851,8 +3898,31 @@ function fadeTabs() {
 // FT67-02: terminal id → the sidebar's suffix for same-titled Agents of this
 // workspace, so a tab reads exactly like its sidebar row.
 export function workspaceTags() {
-  const terms = [...app.terms.values()].map((x) => (x.ws ? x : { ...x, ws: app.wsId }));
-  return agentNameTags(app.wsId, agentRows(app.wsId, app.agentsByWs.get(app.wsId) || [], terms), { cli: cliLabel, clock: startClock });
+  const wsId = app.wsId;
+  const agents = app.agentsByWs.get(wsId) || [];
+  const d = new Date();
+  let key = `${wsId || ''}\0${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+  for (let i = 0; i < agents.length; i++) {
+    const a = agents[i];
+    if (!a || !a.terminal) continue;
+    key += `\x1eA\x1f${a.terminal}\x1f${a.title || ''}\x1f${a.profile || ''}\x1f${a.engine || ''}\x1f${a.context || ''}\x1f${a.created || ''}`;
+  }
+  for (const x of app.terms.values()) {
+    if (!x || !x.alive || (x.ws || wsId) !== wsId) continue;
+    if (x.agent?.run) {
+      const a = x.agent;
+      key += `\x1eM\x1f${x.id}\x1f${a.run}\x1f${a.title || ''}\x1f${a.profile || ''}\x1f${a.engine || ''}\x1f${x.context || ''}\x1f${a.created || ''}`;
+    } else if (x.unmanaged?.engine) {
+      const u = x.unmanaged;
+      key += `\x1eU\x1f${x.id}\x1f${u.engine}\x1f${u.name || ''}\x1f${u.title || ''}\x1f${x.title || ''}\x1f${x.pinned ? 1 : 0}\x1f${x.context || ''}\x1f${x.created || ''}`;
+    }
+  }
+  const hit = workspaceTags._c;
+  if (hit && hit.key === key) return hit.tags;
+  const terms = [...app.terms.values()].map((x) => (x.ws ? x : { ...x, ws: wsId }));
+  const tags = agentNameTags(wsId, agentRows(wsId, agents, terms), { cli: cliLabel, clock: startClock });
+  workspaceTags._c = { key, tags };
+  return tags;
 }
 // An open terminal's name as its tab and sidebar row read it (title, plus the
 // FT67-02 suffix for a same-titled Agent); '' when it is not open here.
@@ -3907,13 +3977,22 @@ function tabState(tab) {
   const keys = leafKeys(tab.tree);
   const p = panes.get(tab.focus) || panes.get(keys[0]);
   if (!p) return null;
-  const ps = keys.map((k) => panes.get(k)).filter(Boolean);
-  // attention()/unread() are optional for pane kinds other than terminals
-  const att = (x) => x?.attention?.() ?? -1;
-  const top = ps.reduce((b, x) => (att(x) > (b ? att(b) : -2) ? x : b), null);
-  const st = linkUnknown(p.hostID) ? 'unknown' : top?.status() || ps.map((x) => x.status()).find(Boolean) || null;
-  const stText = top?.agent && st === top.status() ? stateLabel(top.card()) : statusText(st);
-  return { keys, p, ps, st, stText, unread: ps.some((x) => !!x.unread?.()) };
+  const ps = [];
+  const unknown = linkUnknown(p.hostID);
+  let top = null, topAtt = -2, topSt = null, firstSt = null, unread = false;
+  for (let i = 0; i < keys.length; i++) {
+    const x = panes.get(keys[i]);
+    if (!x) continue;
+    ps.push(x);
+    const a = x.attention?.() ?? -1;
+    const xs = unknown ? null : x.status();
+    if (a > topAtt) { topAtt = a; top = x; topSt = xs; }
+    if (!firstSt && xs) firstSt = xs;
+    if (!unread && x.unread?.()) unread = true;
+  }
+  const st = unknown ? 'unknown' : topSt || firstSt || null;
+  const stText = top?.agent && st === (unknown ? top.status() : topSt) ? stateLabel(top.card()) : statusText(st);
+  return { keys, p, ps, st, stText, unread };
 }
 function renderTabs() {
   if (!tabsEl) return;
@@ -3947,6 +4026,11 @@ function renderTabs() {
   const liveTabs = new Map(); // existing tab → fresh contents, morphed after all rows are built
   let restore = null;
   if (!t) { tabsEl.textContent = ''; tabsSignature = ''; if (renaming) renaming.rendering = false; return; }
+  const prevByTab = new Map();
+  for (const child of tabsEl.children || []) {
+    const id = child.dataset?.tab;
+    if (id) prevByTab.set(id, child);
+  }
   // Built aside, then patched in: a tab that looks the same keeps its element.
   const next = [];
   const sig = [t.active];
@@ -3957,10 +4041,11 @@ function renderTabs() {
     if (!state) return;
     const { keys, p, ps, st, stText } = state;
     const agentPane = ps.find((x) => x.agent);
-    const agentLeader = agentPane ? app.agents.get(agentPane.agent.run)?.leader === true : false;
+    const agentCard = agentPane ? app.agents.get(agentPane.agent.run) : null;
+    const agentLeader = agentCard?.leader === true;
     const sessionLabel = p.kind === 'agent-session' ? p.labelParts() : null;
     const lead = p.kind === 'terminal' ? leadBadge(p.card()) : null;
-    const overlap = agentPane ? overlapSummary(app.agents.get(agentPane.agent.run)) : null;
+    const overlap = agentPane ? overlapSummary(agentCard) : null;
     const sel = tab.id === t.active && !(pendingNewTab?.selected && pendingNewTab.ctx === cur());
     const bcast = broadcasts.has(tab.id);
     const isUnread = state.unread;
@@ -3968,18 +4053,63 @@ function renderTabs() {
     const news = ps.some((x) => x.agent && x.unread?.()) ? null : ps.some((x) => x.cmdNews === 'fail') ? 'fail' : ps.some((x) => x.cmdNews) ? 'ok' : null;
     // A pane without a header cannot show its own link marker; the tab shows
     // it, so a lone plain shell still says its link is down (OR-021).
-    const links = ps.filter((x) => x.kind === 'terminal' && x.linkCurrent && x.el.classList.contains('headless')).map((x) => x.linkCurrent);
-    const link = links.find((n) => n.kind === 'exhausted') || links[0] || null;
+    let link = null;
+    for (let j = 0; j < ps.length; j++) {
+      const x = ps[j];
+      if (x.kind !== 'terminal' || !x.linkCurrent || !x.el.classList.contains('headless')) continue;
+      if (x.linkCurrent.kind === 'exhausted') { link = x.linkCurrent; break; }
+      if (!link) link = x.linkCurrent;
+    }
     const ren = canRename(p) && renaming?.pane === p ? renaming : null;
+    const rawLabel = p.label();
     const tag = p.kind === 'terminal' ? tags.get(p.id) || '' : '';
-    const label = tag ? `${p.label()} · ${tag}` : p.label();
+    const label = tag ? `${rawLabel} · ${tag}` : rawLabel;
     const rm = p.remote?.() || null; // the focused pane's: where typing goes
+    const cwd = p.info?.cwdNow || p.info?.cwd || '';
     const creatorTitle = p.kind === 'terminal' ? terminalCreatorLines(p.info) : [];
+    const digit = digitForTab(i, t.tabs.length);
+    const shortcut = digit ? shortcutOf('focusTab' + digit) : '';
+    const agPlan = agentCard?.plan;
+    const validPlan = agPlan && Array.isArray(agPlan.items) && Number.isInteger(agPlan.total) && agPlan.total >= 1 && Number.isInteger(agPlan.done);
+    const planStep = validPlan && agPlan.done < agPlan.total ? (agPlan.items.find((it) => it.status === 'in_progress')?.text || '') : '';
+    const planKey = validPlan ? `${agPlan.done}/${agPlan.total}\x1f${planStep}` : '';
+    const cp = agentCard?.continue?.plan;
+    const continueKey = cp ? (cp.status === 'stopped' ? `s:${cp.reason || ''}` : cp.sent > 0 ? `n:${cp.sent}/${cp.limit}` : (cp.status === 'needs-you' || cp.status === 'failed' || cp.status === 'queued') ? `${cp.status}:${cp.reason || ''}` : '') : '';
+    const launchView = p.kind === 'launch' ? p.view?.() : null;
+    const logoKey = p.kind === 'terminal'
+      ? (p.agent ? `ag:${p.agent.profile || ''}` : 'term')
+      : p.kind === 'agent-session'
+        ? `as:${sessionLabel?.prefix ? 1 : 0}:${p.agent?.profile || ''}`
+        : p.kind === 'launch'
+          ? `ln:${launchView?.command || p.leaf?.command || launchView?.profile || ''}:${launchView?.engine || p.leaf?.engine || ''}`
+          : p.kind === 'session'
+            ? `sv:${p.engine || ''}`
+            : p.kind === 'file'
+              ? `f:${p.file?.path || ''}`
+              : p.kind;
+    const tabKey = [
+      tab.id, tab.focus || '', p.key, sel ? 1 : 0, bcast ? 1 : 0, isUnread ? (news || 1) : 0,
+      st || '', stText || '', agentPane?.agent?.run || '', agentLeader ? 1 : 0, overlap?.label || '',
+      logoKey, lead ? `${lead.count ?? '?'}\x1f${lead.title}` : '', planKey, continueKey,
+      sessionLabel ? `${sessionLabel.prefix}\x1f${sessionLabel.name}` : '', rawLabel, tag,
+      rm ? `${rm.short}\x1f${rm.title}\x1f${rm.aria}` : '',
+      link ? `${link.kind}\x1f${link.short}\x1f${link.title || ''}` : '',
+      keys.length, cwd, creatorTitle.length ? creatorTitle.join('\n') : '', shortcut,
+    ].join('\x1e');
+    const live = dropTarget?.dataset.tab === tab.id ? dropTarget : renameTarget?.dataset.tab === tab.id ? renameTarget : null;
+    const existing = !ren && !live ? prevByTab.get(tab.id) : null;
+    if (existing && existing._tabKey === tabKey && existing._tabRef === tab && existing._paneRef === p && existing._treeRef === tab.tree
+      && existing.getAttribute?.('aria-selected') === (sel ? 'true' : 'false')
+      && !existing.classList?.contains('drop-before') && !existing.classList?.contains('drop-after') && !existing.classList?.contains('rename-error')) {
+      sig.push([label, rm?.short || '', st || '', link?.short || '', isUnread ? news || 1 : 0, bcast ? 1 : 0, keys.length].join(':'));
+      next.push(existing);
+      return;
+    }
     if (ren && (ren.focusPending || (focused && focused.id === p.id))) restore = { id: p.id, select: ren.focusPending, start: focused?.start, end: focused?.end };
     const el = h('div.tab' + (ren?.error ? '.rename-error' : ''), {
       role: 'tab', tabindex: sel ? '0' : '-1', 'aria-selected': sel ? 'true' : 'false', dataset: { tab: tab.id }, class: isUnread ? 'unread' + (news ? ' cmd-' + news : '') : undefined,
       'aria-label': `${label}${lead ? '，' + lead.title : ''}${rm ? '，' + rm.aria : ''}${st ? '，' + stText : ''}${link ? '，' + link.short : ''}${isUnread ? (news === 'fail' ? '，命令失败未查看' : news ? '，命令完成未查看' : '，未读') : ''}${bcast ? '，广播中' : ''}${keys.length > 1 ? `，${keys.length} 个窗格` : ''}${ren ? '，正在重命名' : ''}`,
-      title: `${label}${lead ? '\n' + lead.title : ''}\n${p.info?.cwdNow || p.info?.cwd || ''}${creatorTitle.length ? `\n${creatorTitle.join('\n')}` : ''}${digitForTab(i, t.tabs.length) ? `\n${shortcutOf('focusTab' + digitForTab(i, t.tabs.length))}` : ''}`,
+      title: `${label}${lead ? '\n' + lead.title : ''}\n${cwd}${creatorTitle.length ? `\n${creatorTitle.join('\n')}` : ''}${shortcut ? `\n${shortcut}` : ''}`,
       onpointerdown: (e) => startTabDrag(e, e.currentTarget, tab),
       onclick: (e) => {
         if (e.target.closest('button, .tab-rename') || tabDragEnded()) return;
@@ -4003,11 +4133,11 @@ function renderTabs() {
       p.logo(),
       lead ? h('span.agent-lead', { title: lead.title, 'aria-hidden': 'true' },
         h('span.agent-lead-label', 'Lead'), h('span.agent-lead-count', lead.count ?? '?')) : null,
-      agentPane ? planChip(app.agents.get(agentPane.agent.run)?.plan, 'tab:' + agentPane.agent.run, () => app.agents.get(agentPane.agent.run)?.plan) : null,
-      agentPane ? continueChip(app.agents.get(agentPane.agent.run)?.continue) : null,
+      agentPane ? planChip(agPlan, 'tab:' + agentPane.agent.run, () => app.agents.get(agentPane.agent.run)?.plan) : null,
+      agentPane ? continueChip(agentCard?.continue) : null,
       ren ? tabRenameInput(ren, p) : sessionLabel?.prefix
         ? h('span.label.prefixed', h('span.label-prefix', sessionLabel.prefix), h('span.label-title', sessionLabel.name))
-        : tag ? h('span.label.tagged', h('span.label-title', p.label()), h('span.label-tag', '· ' + tag)) : h('span.label', p.label()),
+        : tag ? h('span.label.tagged', h('span.label-title', rawLabel), h('span.label-tag', '· ' + tag)) : h('span.label', rawLabel),
       rm && !ren ? h('span.tab-remote', { title: rm.title, 'aria-hidden': 'true' }, rm.short) : null,
       link ? tabLinkState(link) : null,
       keys.length > 1 ? h('span.n', { 'aria-hidden': 'true' }, `×${keys.length}`) : null,
@@ -4023,7 +4153,6 @@ function renderTabs() {
     if (dropTarget?.dataset.tab === tab.id) {
       el.classList.add(dropTarget.classList.contains('drop-before') ? 'drop-before' : 'drop-after');
     }
-    const live = dropTarget?.dataset.tab === tab.id ? dropTarget : renameTarget?.dataset.tab === tab.id ? renameTarget : null;
     if (live) {
       // Update the existing tab through the same morph handler/DOM channel used
       // for drop targets. Its input and direct composition listeners stay put;
@@ -4031,7 +4160,16 @@ function renderTabs() {
       liveTabs.set(live, el);
       node = live;
     }
-    next.push(stamp(node, tab.id, tab.focus, p.key, tab.tree, agentPane?.agent?.run ?? null));
+    stamp(node, tab.id, tab.focus, p.key, tab.tree, agentPane?.agent?.run ?? null);
+    if (ren || live) {
+      node._tabKey = '';
+    } else {
+      node._tabKey = tabKey;
+      node._tabRef = tab;
+      node._paneRef = p;
+      node._treeRef = tab.tree;
+    }
+    next.push(node);
   });
   for (const pending of pendingNewTabs.values()) {
     if (pending.ctx !== cur()) continue;
@@ -4185,8 +4323,10 @@ function space(ctx) {
 // none for the hidden ones (a hidden host measures 0 and refit skips it).
 const zoomed = new Map();
 function zoomKey(tab) {
-  const z = liveZoom(zoomed.get(tab?.id), leafKeys(tab?.tree));
-  if (!z || isFloating(panes.get(z.key))) { zoomed.delete(tab?.id); return null; }
+  const saved = tab && zoomed.get(tab.id);
+  if (!saved) return null;
+  const z = liveZoom(saved, leafKeys(tab.tree));
+  if (!z || isFloating(panes.get(z.key))) { zoomed.delete(tab.id); return null; }
   return z.key;
 }
 // The split children on the path from the tab to the zoomed pane stay; their
@@ -4419,6 +4559,7 @@ function syncPaneCloseButtons(views = null) {
     const show = paneCloseVisible({ paneCount: count });
     for (const btn of view.querySelectorAll(PANE_CLOSE_SEL)) if (btn.hidden !== !show) btn.hidden = !show;
   }
+  syncTermBodyRail(bodyEl);
 }
 function buildNode(tab, n) {
   if (n.k) {
@@ -5128,6 +5269,7 @@ function settleWorkspace(list) {
     for (const id of dropped) { s.tabEls.get(id)?.remove(); s.tabEls.delete(id); }
     for (const tab of redraw) renderTab(ctx, tab, false);
     if (redraw.length) syncPaneCloseButtons(s.tabEls.values());
+    else if (dropped.length) syncTermBodyRail(bodyEl);
     for (const [id, el] of s.tabEls) el.hidden = id !== c.active;
     renderEmpty(ctx);
   }
@@ -5323,9 +5465,10 @@ export function visiblePane(key) {
   if (floating?.pane?.hostID === activeHostID() && floating.pane.key === key) return floating.visible(floating.pane);
   const p = panes.get(key);
   if (!p || p.ctx !== cur()) return false;
-  const tab = T()?.tabs.find((t) => t.id === T().active);
+  const ctx = T();
+  const tab = ctx?.tabs.find((t) => t.id === ctx.active);
   const zoom = zoomKey(tab); // panes hidden by a zoom are not on screen
-  return zoom ? zoom === key : leafKeys(tab?.tree).includes(key);
+  return zoom ? zoom === key : treeHasKey(tab?.tree, key);
 }
 export const contextsWithTerminals = () => new Set([...panes.values()].map((p) => p.ctx).filter(Boolean));
 

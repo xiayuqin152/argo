@@ -143,13 +143,20 @@ export function cardClock(a, now = Date.now()) {
   return s === null ? null : { stuck: false, text: `运行 ${elapsed(s)}` };
 }
 
-// matchesQuery: every whitespace-separated term appears in one of the fields
-// (title, workspace, context, activity), case-insensitive.
-export function matchesQuery(fields, query) {
-  const terms = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+export function queryTerms(query) {
+  return String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+}
+
+export function matchesTerms(fields, terms) {
   if (!terms.length) return true;
   const hay = (fields || []).filter(Boolean).join('\n').toLowerCase();
   return terms.every((t) => hay.includes(t));
+}
+
+// matchesQuery: every whitespace-separated term appears in one of the fields
+// (title, workspace, context, activity), case-insensitive.
+export function matchesQuery(fields, query) {
+  return matchesTerms(fields, queryTerms(query));
 }
 
 // ---------- OVF-ALL: host scope, cross-host identity and aggregation ----------
@@ -351,34 +358,42 @@ export function saveOverviewFilters(storage, filters) {
   } catch { /* storage off: this page keeps its own filters */ }
 }
 
-// One card's values for every dimension, computed once per render.
-function prepared(list, { fields, mr, mrOn = true } = {}) {
-  return (list || []).map((a) => ({
-    a,
-    fields: fields ? fields(a) : [],
-    project: projectKey(a.hostID, a.ws),
-    host: normHostID(a.hostID),
-    state: stateBucket(a),
-    mr: mrOn === false ? '' : mrBucket(mr ? mr(a) : null),
-  }));
-}
-
-// skip leaves one dimension out of the check: facet counts ask "if this value
-// were chosen, with every other condition kept, how many cards would hit?".
-function pass(c, f, skip, mrOn) {
-  if (!matchesQuery(c.fields, f.query)) return false;
-  if (skip !== 'project' && f.projects.length && !f.projects.includes(c.project)) return false;
-  if (skip !== 'host' && f.hosts.length && !f.hosts.includes(c.host)) return false;
-  if (skip !== 'state' && f.states.length && !f.states.includes(c.state)) return false;
-  return mrOn === false || skip === 'mr' || !f.mrs.length || f.mrs.includes(c.mr);
+// Single-pass filtering and faceted counts for the Agent wall. Query terms and
+// filter Sets are built once; when `query` is empty `fields(a)` is skipped, and
+// cards excluded by the text query skip facet/MR evaluation completely.
+export function filterAndCountCards(list, { query = '', filters, fields, mr, mrOn = true } = {}) {
+  const f = sanitizeFilters(filters);
+  const pSet = f.projects.length ? new Set(f.projects) : null;
+  const hSet = f.hosts.length ? new Set(f.hosts) : null;
+  const sSet = f.states.length ? new Set(f.states) : null;
+  const mSet = mrOn !== false && f.mrs.length ? new Set(f.mrs) : null;
+  const terms = queryTerms(query);
+  const shown = [];
+  const counts = { projects: {}, hosts: {}, states: {}, mrs: {} };
+  for (const a of list || []) {
+    if (terms.length && !matchesTerms(fields ? fields(a) : [], terms)) continue;
+    const project = projectKey(a.hostID, a.ws);
+    const host = normHostID(a.hostID);
+    const state = stateBucket(a);
+    const cardMr = mrOn === false ? '' : mrBucket(mr ? mr(a) : null);
+    const pOk = !pSet || pSet.has(project);
+    const hOk = !hSet || hSet.has(host);
+    const sOk = !sSet || sSet.has(state);
+    const mOk = !mSet || mSet.has(cardMr);
+    if (pOk && hOk && sOk && mOk) shown.push(a);
+    if (hOk && sOk && mOk) counts.projects[project] = (counts.projects[project] || 0) + 1;
+    if (host && pOk && sOk && mOk) counts.hosts[host] = (counts.hosts[host] || 0) + 1;
+    if (state && pOk && hOk && mOk) counts.states[state] = (counts.states[state] || 0) + 1;
+    if (cardMr && pOk && hOk && sOk) counts.mrs[cardMr] = (counts.mrs[cardMr] || 0) + 1;
+  }
+  return { shown, counts };
 }
 
 // filterCards applies the text query and all three structured dimensions.
 // `mrOn` false (no MR capability) ignores MR choices instead of hiding
 // every card behind a filter the user can no longer see.
-export function filterCards(list, { query = '', filters, fields, mr, mrOn = true } = {}) {
-  const f = { ...sanitizeFilters(filters), query: String(query || '') };
-  return prepared(list, { fields, mr, mrOn }).filter((c) => pass(c, f, '', mrOn)).map((c) => c.a);
+export function filterCards(list, options = {}) {
+  return filterAndCountCards(list, options).shown;
 }
 
 // filterCounts is the hit count shown beside every filter item. A project's
@@ -386,16 +401,8 @@ export function filterCards(list, { query = '', filters, fields, mr, mrOn = true
 // projects, a host's count keeps everything but the host choice, and so on —
 // each chip states what clicking it would show. Unknown states and unknown
 // MRs match no bucket and so appear in no count.
-export function filterCounts(list, { query = '', filters, fields, mr, mrOn = true } = {}) {
-  const f = { ...sanitizeFilters(filters), query: String(query || '') };
-  const out = { projects: {}, hosts: {}, states: {}, mrs: {} };
-  for (const c of prepared(list, { fields, mr, mrOn })) {
-    if (pass(c, f, 'project', mrOn)) out.projects[c.project] = (out.projects[c.project] || 0) + 1;
-    if (c.host && pass(c, f, 'host', mrOn)) out.hosts[c.host] = (out.hosts[c.host] || 0) + 1;
-    if (c.state && pass(c, f, 'state', mrOn)) out.states[c.state] = (out.states[c.state] || 0) + 1;
-    if (c.mr && pass(c, f, 'mr', mrOn)) out.mrs[c.mr] = (out.mrs[c.mr] || 0) + 1;
-  }
-  return out;
+export function filterCounts(list, options = {}) {
+  return filterAndCountCards(list, options).counts;
 }
 
 // projectOptions lists the host-scoped projects present in the list, in

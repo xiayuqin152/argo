@@ -885,7 +885,7 @@ bus.on('choose-focus', (id) => {
 });
 bus.on('run', (id) => runCommand(id));
 const refreshAgentStateSoon = soon(() => term.refreshAgentState());
-bus.on('agents', () => { refreshAgentStateSoon(); sidebar.renderSoon(); });
+bus.on('agents', (d) => { if (!d?.wsID || d.wsID === app.wsId) refreshAgentStateSoon(); sidebar.renderSoon(); });
 bus.on('terminals-changed', () => sidebar.renderSoon());
 // restore.js has already remapped the saved tab/split ids: correct the panes
 // from a validated list (in place when they are live). A failed read is shown

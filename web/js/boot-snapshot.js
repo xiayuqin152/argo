@@ -43,6 +43,6 @@ bus.on('workspace', () => {
 });
 // Live changes to confirmed data: terminals added/closed/renamed, Agent rows,
 // workspace metadata. The writer ignores them while a section is unconfirmed.
-for (const ev of ['terminals-changed', 'terminal-title', 'agents', 'workspace-updated']) bus.on(ev, () => writer.mark());
+for (const ev of ['terminals-changed', 'terminal-title', 'agents', 'workspace-updated']) bus.on(ev, (d) => { if (ev === 'agents' && d?.wsID && d.wsID !== app.wsId) return; writer.mark(); });
 addEventListener('keydown', () => { lastInputAt = Date.now(); }, { capture: true, passive: true });
 onLayoutFlush(() => writer.flush());

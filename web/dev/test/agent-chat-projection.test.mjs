@@ -201,3 +201,55 @@ test('reused readonly views keep user boundaries when read runs split and merge'
   assert.equal(merged.children.length, 3); assert.ok(merged !== first);
   assert.deepEqual([...merged.children], [...first.children]);
 });
+
+test('user-message projection caches unchanged references, invalidates same-id replacements, and evicts outside window or reset', () => {
+  const f = measuredProjection();
+  const usersOf = (projection) => projection.groups.filter((g) => g.kind === 'user');
+  const u0 = message('u0', 'first prompt', 'user');
+  const u1 = message('u1', 'second prompt', 'user');
+  const u2 = message('u2', 'third prompt', 'user');
+  const rows = [u0, message('a0', 'reply 0'), u1, message('a1', 'reply 1'), u2, message('a2', 'reply 2')];
+  const first = f.project(rows);
+  const firstUsers = usersOf(first);
+  assert.equal(first.users.size, 3);
+  f.sync(firstUsers);
+  f.reset();
+
+  // a) Appending a tail message reuses unchanged user-message references so syncNodes hits O(1) identity fast path.
+  const appended = f.project([...rows, message('a3', 'streamed tail')]);
+  const appendedUsers = usersOf(appended);
+  assert.deepEqual(appendedUsers, firstUsers);
+  for (let i = 0; i < firstUsers.length; i++) assert.equal(appendedUsers[i], firstUsers[i]);
+  f.sync(appendedUsers);
+  assert.deepEqual(f.counts, { parses: 0, serializedChars: 0, built: 0, replaced: 0 });
+
+  // b) Replacing a user message with a new same-id object (revised or equal text) invalidates only that user entry.
+  for (const revisedText of ['revised prompt', 'second prompt']) {
+    const beforeProj = f.project(rows);
+    const beforeUsers = usersOf(beforeProj);
+    f.sync(beforeUsers);
+    f.reset();
+    const replacedRows = rows.map((r) => (r.id === 'u1' ? { ...r, text: revisedText } : r));
+    const afterProj = f.project(replacedRows);
+    const afterUsers = usersOf(afterProj);
+    assert.equal(afterUsers[0], beforeUsers[0]);
+    assert.notEqual(afterUsers[1], beforeUsers[1]);
+    assert.equal(afterUsers[2], beforeUsers[2]);
+    f.sync(afterUsers);
+    assert.equal(f.counts.replaced, revisedText === 'revised prompt' ? 1 : 0);
+  }
+
+  // c) Clipping a user message out of the window evicts it from projected.users, and resetWindow() clears cached views.
+  const baseProj = f.project(rows);
+  const clippedProj = f.project(rows.slice(2));
+  assert.equal(clippedProj.users.size, 2);
+  assert.equal(clippedProj.users.has(u0), false);
+  assert.equal(clippedProj.users.get(u1), baseProj.users.get(u1));
+  assert.equal(clippedProj.users.get(u2), baseProj.users.get(u2));
+  const returnedProj = f.project(rows);
+  assert.notEqual(returnedProj.users.get(u0), baseProj.users.get(u0), 'evicted user message is not retained');
+  assert.equal(returnedProj.users.get(u1), clippedProj.users.get(u1));
+  f.chat.resetWindow();
+  const afterReset = f.project(rows);
+  assert.notEqual(afterReset.users.get(u1), returnedProj.users.get(u1), 'resetWindow discards cached user views');
+});

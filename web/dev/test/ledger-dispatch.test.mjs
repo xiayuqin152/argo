@@ -163,6 +163,42 @@ test('real ledger entry selects open items; linked items expose process instead 
   await opened; f.p.dispose();
 });
 
+test('openLedger updateAssignments picks latest round in one pass preserving tie order and skips unchanged text writes', async () => {
+  const f = await fixture(); f.p.ledgerDispatchDraft = null;
+  f.card.members.push(
+    { id: 'task:fam-r1', status: 'done', task: { id: 'fam-r1', taskID: 'fam', round: 1, role: 'coder', cli: 'Codex', model: 'm1', state: 'done' } },
+    { id: 'task:fam-r2-first', status: 'active', task: { id: 'fam-r2-first', taskID: 'fam', round: 2, role: 'reviewer', cli: 'Claude', model: 'm2a', state: 'running' } },
+    { id: 'task:fam-r2-second', status: 'active', task: { id: 'fam-r2-second', taskID: 'fam', round: 2, role: 'coder', cli: 'Codex', model: 'm2b', state: 'queued' } },
+  );
+  const linked = { id: '3', status: 'doing', summary: '已派发的需求', assignment: { family: 'fam', execution: 'fam-r1' } };
+  Object.assign(f.api, { ledger: async () => ({ items: [linked], open: 1 }) });
+  Object.assign(f.hostAPI, f.api);
+  const opened = f.team.openLedger(f.p); await settle();
+  const d = f.dialogs.at(-1), body = d.options.body;
+  const assignBtn = body.querySelector('.ledger-assignment');
+  assert.ok(assignBtn);
+  assert.match(assignBtn.textContent, /reviewer \/ Claude · m2a/, 'picks highest round and preserves first member on equal round');
+
+  let writes = 0;
+  const proto = Object.getPrototypeOf(assignBtn);
+  const desc = Object.getOwnPropertyDescriptor(proto, 'textContent');
+  Object.defineProperty(assignBtn, 'textContent', {
+    get() { return desc.get.call(this); },
+    set(v) { writes++; desc.set.call(this, v); },
+    configurable: true,
+  });
+  f.p.ledgerView.update();
+  assert.equal(writes, 0, 'unchanged assignment label skips DOM write');
+
+  f.card.members.push({ id: 'task:fam-r3', status: 'done', task: { id: 'fam-r3', taskID: 'fam', round: 3, role: 'coder', cli: 'Codex', model: 'm3', state: 'done' } });
+  f.p.ledgerView.update();
+  assert.equal(writes, 1, 'higher round writes updated label once');
+  assert.match(assignBtn.textContent, /coder \/ Codex · m3/);
+
+  f.p.ledgerView.close();
+  await opened; f.p.dispose();
+});
+
 test.after(async () => {
   if (process.env.ARGO_DISPATCH_EVIDENCE) await writeFile(process.env.ARGO_DISPATCH_EVIDENCE, JSON.stringify(evidence, null, 2) + '\n');
 });

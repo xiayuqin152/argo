@@ -729,7 +729,7 @@ export function initAgentHistoryPanel(node) {
   refreshProfilesSoon();
   observeCards(activeHostID(), null, false);
   bus.on('agent-event', (event) => observeTitle(event.hostID || activeHostID(), event.ws, event));
-  bus.on('agents', () => observeCards(activeHostID()));
+  bus.on('agents', (d) => observeCards(activeHostID(), d?.wsID));
   bus.on('agents-changed', () => {
     for (const agent of app.agents.values()) observeTitle(activeHostID(), agent.ws || app.wsId, agent, { fromCard: true });
   });

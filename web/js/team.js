@@ -526,11 +526,19 @@ export async function openLedger(p) {
   // Project the existing feed into mounted labels, keeping ledger edits and
   // the dispatch draft untouched. No ledger read or task state is kept here.
   const updateAssignments = () => {
-    if (!current()) return;
+    if (!current() || !assignmentButtons.size) return;
+    const latestByFamily = new Map();
+    for (const m of teamMembers(p)) {
+      const family = m.task && (m.task.taskID || m.task.id);
+      if (!family) continue;
+      const prev = latestByFamily.get(family);
+      if (!prev || (m.task.round || 0) > (prev.task.round || 0)) latestByFamily.set(family, m);
+    }
     for (const [button, family] of assignmentButtons) {
-      const m = assignedMember(family);
-      button.textContent = m ? `${m.task.role || ''} / ${m.task.cli || m.cli} · ${memberModel(m)} · ${T.stateLabel(m.task.state)} · 查看过程`
+      const m = latestByFamily.get(family);
+      const next = m ? `${m.task.role || ''} / ${m.task.cli || m.cli} · ${memberModel(m)} · ${T.stateLabel(m.task.state)} · 查看过程`
         : `任务 ${family} · 查看过程`;
+      if (button.textContent !== next) button.textContent = next;
     }
   };
   const openExecution = (link) => {

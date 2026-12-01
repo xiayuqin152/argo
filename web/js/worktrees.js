@@ -2,7 +2,7 @@
 // panel: a compact table of every Git worktree of a Project's repositories,
 // filters, safe batch deletion, a confirmation that lists exactly what a
 // forced delete loses, and stale-record pruning.
-import { h, icon, basename, asset, bus, timeTag, store } from './util.js';
+import { h, icon, basename, asset, bus, timeTag, store, morph } from './util.js';
 import { apiFor, api } from './api.js';
 import { activeHostID } from './host-client.js';
 import { app, hostFocused, whileRemovingRoots, refreshProjectViews } from './state.js';
@@ -48,38 +48,57 @@ function localProtection() {
     const upgraded = upgradeUi(raw);
     return upgraded && !upgraded.newer ? { ws, ui: upgraded.value } : null;
   }).filter(Boolean);
+  const terminalByPath = new Map();
+  const editorByPath = new Map();
+  for (const { ws, ui } of layouts) {
+    for (const [key, c] of Object.entries(ui.contexts || {})) {
+      if (!Array.isArray(c?.tabs) || !c.tabs.length) continue;
+      const roots = contextRoots(ws, key);
+      if (!roots.length) continue;
+      const tabs = c.tabs;
+      const current = ui.ctx === key && c.active;
+      const item = {
+        label: `${contextLabel(ws, key).name || key} · ${tabs.length} 个终端标签${c.active ? `（${c.active}）` : ''}${current ? ' · 当前上下文' : ''}`,
+        stamp: JSON.stringify([ws.id, key, c.active, tabs.map((t) => [t.id, t.tree, t.focus])]),
+      };
+      for (const p of new Set(roots)) {
+        let bucket = terminalByPath.get(p);
+        if (!bucket) { bucket = []; terminalByPath.set(p, bucket); }
+        bucket.push(item);
+      }
+    }
+    const editors = ui.editorTabs;
+    for (const tab of editors?.tabs || []) {
+      if (!(tab.roots?.length)) continue;
+      const item = {
+        label: `${tab.title || tab.id} · 编辑器标签${tab.id === editors.active ? ' · 当前' : ''}`,
+        stamp: JSON.stringify([ws.id, tab.id, tab.title, tab.context, tab.roots, editors.active]),
+      };
+      for (const p of new Set(tab.roots)) {
+        let bucket = editorByPath.get(p);
+        if (!bucket) { bucket = []; editorByPath.set(p, bucket); }
+        bucket.push(item);
+      }
+    }
+  }
+  const byLabel = (a, b) => a.label.localeCompare(b.label) || a.stamp.localeCompare(b.stamp);
+  const terminalReasonByPath = new Map();
+  for (const [p, items] of terminalByPath) {
+    items.sort(byLabel);
+    terminalReasonByPath.set(p, { kind: 'context', label: `最近打开的 ${items.length} 个终端上下文`, items });
+  }
+  const editorReasonByPath = new Map();
+  for (const [p, items] of editorByPath) {
+    items.sort(byLabel);
+    editorReasonByPath.set(p, { kind: 'context', label: `最近打开的 ${items.length} 个编辑器上下文`, items });
+  }
   return (path) => {
-    const reasons = [];
     const info = mrSource?.available?.() ? mrSource.info(path) : null;
-    if (info?.mr) {
-      const reason = M.mrKeepReason(info.mr);
-      if (reason) reasons.push(reason);
-    }
-    const terminalItems = [], editorItems = [];
-    for (const { ws, ui } of layouts) {
-      for (const [key, c] of Object.entries(ui.contexts || {})) {
-        const tabs = Array.isArray(c?.tabs) ? c.tabs : [];
-        if (!tabs.length || !contextRoots(ws, key).includes(path)) continue;
-        const current = ui.ctx === key && c.active;
-        terminalItems.push({
-          label: `${contextLabel(ws, key).name || key} · ${tabs.length} 个终端标签${c.active ? `（${c.active}）` : ''}${current ? ' · 当前上下文' : ''}`,
-          stamp: JSON.stringify([ws.id, key, c.active, tabs.map((t) => [t.id, t.tree, t.focus])]),
-        });
-      }
-      const editors = ui.editorTabs;
-      for (const tab of editors?.tabs || []) {
-        if (!(tab.roots || []).includes(path)) continue;
-        editorItems.push({
-          label: `${tab.title || tab.id} · 编辑器标签${tab.id === editors.active ? ' · 当前' : ''}`,
-          stamp: JSON.stringify([ws.id, tab.id, tab.title, tab.context, tab.roots, editors.active]),
-        });
-      }
-    }
-    for (const [kind, items] of [['context', terminalItems], ['context', editorItems]]) {
-      if (!items.length) continue;
-      items.sort((a, b) => a.label.localeCompare(b.label) || a.stamp.localeCompare(b.stamp));
-      reasons.push({ kind, label: `最近打开的 ${items.length} 个${items === terminalItems ? '终端' : '编辑器'}上下文`, items });
-    }
+    const mrReason = info?.mr ? M.mrKeepReason(info.mr) : null;
+    const termReason = terminalReasonByPath.get(path);
+    const edReason = editorReasonByPath.get(path);
+    if (!mrReason && !termReason && !edReason) return { reasons: [], stamp: '[]' };
+    const reasons = [mrReason, termReason, edReason].filter(Boolean);
     return { reasons, stamp: JSON.stringify(reasons) };
   };
 }
@@ -180,8 +199,16 @@ export async function openWorktrees({ projectId, filter } = {}) {
 
   const deleteBranchRow = h('label.wt-check', { for: 'wt-delete-branch' }, deleteBranch, '同时删除已合入的分支（默认关，只删已合入的）');
 
-  function paintFilters() {
-    const counts = M.counts(state.list || []);
+  const th = (t, cls) => h('th', { scope: 'col', class: cls }, t);
+  const mainCaption = h('caption.sr-only', `工作树 · ${projectName(state.project)}`);
+  const mainTbody = h('tbody');
+  const mainTable = h('table.wt-table',
+    mainCaption,
+    h('thead', h('tr', th('工作树'), th('状态'), th('端口段 / 初始化', 'wt-setup-col'), th('已跟踪/未跟踪', 'wt-col-changes'), th('相对 base', 'wt-col-relative'), th('合并预检', 'wt-col-precheck'), th('大小', 'wt-col-size'), th('最后提交', 'wt-col-time'), th('关联', 'wt-assoc-col'), th('操作'))),
+    mainTbody);
+  const mainScroll = h('div.wt-scroll', mainTable);
+
+  function paintFilters(counts = M.counts(state.list || [])) {
     filters.replaceChildren(...M.FILTERS.map((f) => {
       const n = f.id === 'all' ? counts.total
         : f.id === 'rescued' ? (state.rescued || []).length
@@ -272,8 +299,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
     });
   }
 
-  function actionCell(e) {
-    const plan = M.removalPlan(e);
+  function actionCell(e, plan = M.removalPlan(e)) {
     if (e.main) return h('span.hint', '保留');
     if (M.isInvalid(e)) return h('span.hint', '先清理');
     if (e.running || M.agentOccupants(e).length) return h('span.hint', { title: plan.blocked }, '先停止运行');
@@ -326,7 +352,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
       // not on disk and are never counted as changes above.
       e.sparse?.length ? h('div.wt-reasons.wt-sparse', { title: e.sparse.join('\n') }, `部分检出：${dirsText(e.sparse)}`) : null);
     const tone = M.statusTone(e);
-    return h('tr' + (e.main ? '.main' : '') + (M.isInvalid(e) ? '.invalid' : ''), { dataset: { path: e.path } },
+    return h('tr' + (e.main ? '.main' : '') + (M.isInvalid(e) ? '.invalid' : ''), { key: 'row:' + e.path, dataset: { path: e.path } },
       pathCell,
       h('td', h(tone ? `span.wt-badge.${tone}` : 'span.wt-badge', M.statusText(e))),
       setupCell(e),
@@ -336,7 +362,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
       h('td.num.wt-col-size', e.sizeBytes === null || e.sizeBytes === undefined ? h('span', { title: e.sizeNote || '未计算' }, '—') : M.humanSize(e.sizeBytes)),
       h('td.wt-col-time', timeTag(e.lastCommit, { kind: 'rel' }) || '—'),
       h('td.wt-assoc', { title: M.associationText(e) }, M.associationText(e)),
-      h('td.wt-actions', actionCell(e)));
+      h('td.wt-actions', actionCell(e, plan)));
   }
 
   const precheckSummaryEl = h('span.wt-precheck-summary', { role: 'status' });
@@ -374,11 +400,11 @@ export async function openWorktrees({ projectId, filter } = {}) {
     // A user action or a deferred commit that is now allowed paints the
     // current state; any older pending commit paint is superseded.
     clearPendingPaint();
-    paintFilters();
-    paintPrecheckSummary();
-    errBox.textContent = state.error;
     const all = state.list || [];
     const counts = M.counts(all);
+    paintFilters(counts);
+    paintPrecheckSummary();
+    errBox.textContent = state.error;
     const isExternalView = state.filter === 'external';
     summary.textContent = state.loading ? '正在读取…'
       : isExternalView ? EM.extSummary(state.external, state.scanRoots)
@@ -419,7 +445,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
       const folded = state.collapsed.has(g.repo);
       if (groups.length > 1) {
         const safeN = g.entries.filter((e) => e.safe).length;
-        body.push(h('tr.wt-group', { dataset: { repo: g.repo } }, h('td', { colspan: 10 },
+        body.push(h('tr.wt-group', { key: 'group:' + g.repo, dataset: { repo: g.repo } }, h('td', { colspan: 10 },
           h('button.wt-group-toggle', {
             type: 'button', 'aria-expanded': String(!folded), title: g.repo,
             onclick: () => { if (folded) state.collapsed.delete(g.repo); else state.collapsed.add(g.repo); paint(); },
@@ -428,12 +454,10 @@ export async function openWorktrees({ projectId, filter } = {}) {
       }
       if (!folded) body.push(...M.sortEntries(g.entries, state.sort).map(row));
     }
-    const th = (t, cls) => h('th', { scope: 'col', class: cls }, t);
-    const table = h('table.wt-table',
-      h('caption.sr-only', `工作树 · ${projectName(state.project)}`),
-      h('thead', h('tr', th('工作树'), th('状态'), th('端口段 / 初始化', 'wt-setup-col'), th('已跟踪/未跟踪', 'wt-col-changes'), th('相对 base', 'wt-col-relative'), th('合并预检', 'wt-col-precheck'), th('大小', 'wt-col-size'), th('最后提交', 'wt-col-time'), th('关联', 'wt-assoc-col'), th('操作'))),
-      h('tbody', body));
-    listEl.replaceChildren(h('div.wt-scroll', table));
+    mainCaption.textContent = `工作树 · ${projectName(state.project)}`;
+    if (listEl.childNodes[0] !== mainScroll || listEl.childNodes.length !== 1) listEl.replaceChildren(mainScroll);
+    if (typeof mainTbody.insertBefore === 'function' && 'attributes' in mainTbody) morph(mainTbody, body);
+    else mainTbody.replaceChildren(...body);
   }
 
   // External worktrees: scan roots the user added explicitly and the linked
@@ -603,17 +627,26 @@ export async function openWorktrees({ projectId, filter } = {}) {
     state.pendingPaint = null;
   }
 
+  function paintDelay() {
+    if (activeHostID() === state.hostID && !state.pointerDown && document.querySelectorAll('.dialog').length <= 1) {
+      return Math.max(50, QUIET_MS - (Date.now() - state.lastInteraction));
+    }
+    return 200;
+  }
+
   function commitPaint(round) {
+    if (state.closed || round.project !== state.project || round.host !== state.hostID) return;
     state.pendingPaint = round;
     if (paintAllowed(round)) { clearPendingPaint(); paint(); return; }
     if (state.paintTimer) return;
     const tick = () => {
       state.paintTimer = 0;
-      if (state.closed || !state.pendingPaint) { state.pendingPaint = null; return; }
-      if (paintAllowed(state.pendingPaint)) { state.pendingPaint = null; paint(); return; }
-      state.paintTimer = setTimeout(tick, 200);
+      const cur = state.pendingPaint;
+      if (state.closed || !cur || cur.project !== state.project || cur.host !== state.hostID) { state.pendingPaint = null; return; }
+      if (paintAllowed(cur)) { state.pendingPaint = null; paint(); return; }
+      state.paintTimer = setTimeout(tick, paintDelay());
     };
-    state.paintTimer = setTimeout(tick, 200);
+    state.paintTimer = setTimeout(tick, paintDelay());
   }
 
   // silent reloads come from the watch subscription: they must not flip the
@@ -722,8 +755,10 @@ export async function openWorktrees({ projectId, filter } = {}) {
   // batch. Protected rows start unchecked; every checked row is deleted with
   // its own expectedHead + fingerprint, so a moved branch is kept and named.
   async function openReview(entries, { changed = false, staleOnly = false } = {}) {
-    const protect = localProtection();
-    entries = entries.map((e) => e._protectionStamp === undefined ? enrichEntry(e, protect) : e);
+    if (entries.some((e) => e._protectionStamp === undefined)) {
+      const protect = localProtection();
+      entries = entries.map((e) => e._protectionStamp === undefined ? enrichEntry(e, protect) : e);
+    }
     if (entries.length === 1 && M.removalPlan(entries[0]).blocked) { toast(M.removalPlan(entries[0]).blocked, 'warn'); return false; }
     const selected = new Set(entries.filter((e) => entries.length === 1 || !M.hasProtection(e)).map((e) => e.path));
     const err = h('div.error-text', { role: 'alert' });
@@ -978,6 +1013,8 @@ export async function openWorktrees({ projectId, filter } = {}) {
       // needless blank.
       state.precheck = null;
       state.precheckError = '';
+      mainScroll.scrollTop = 0;
+      mainScroll.scrollLeft = 0;
     }
     load();
   });
@@ -1013,8 +1050,10 @@ export async function openWorktrees({ projectId, filter } = {}) {
       // cannot race the operation. Also respect the post-interaction quiet
       // window and the manual round's ownership.
       const nestedOpen = document.querySelectorAll('.dialog').length > 1;
-      if (state.manualInFlight || nestedOpen || Date.now() - state.lastInteraction < QUIET_MS) {
-        quietTimer = setTimeout(tick, 200);
+      const elapsed = Date.now() - state.lastInteraction;
+      if (state.manualInFlight || nestedOpen || elapsed < QUIET_MS) {
+        const delay = !state.manualInFlight && !nestedOpen ? Math.max(50, QUIET_MS - elapsed) : 200;
+        quietTimer = setTimeout(tick, delay);
         return;
       }
       load({ silent: true });

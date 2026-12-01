@@ -1,6 +1,6 @@
 // User-owned workspace board state. These pure helpers never infer a manual
 // transition from Agent or MR state: those facts only produce a hint.
-import { matchesQuery, stateBucket } from './overview-model.js';
+import { queryTerms, matchesTerms, stateBucket } from './overview-model.js';
 
 export const WORKSPACE_STATUSES = Object.freeze([
   { key: '', label: '无状态' },
@@ -35,38 +35,50 @@ export function sanitizeWorkspaceBoardFilters(raw) {
 }
 export const hasWorkspaceBoardFilters = (f) => !!(f?.projects?.length || f?.statuses?.length);
 
-function prepared(list, projectName) {
-  return (list || []).map((ws) => ({
-    ws,
-    project: ws.projectId || '',
-    status: normalizeWorkspaceStatus(ws.status),
-    fields: [ws.name, projectName(ws.projectId), ...(ws.roots || []).map((r) => `${r.name || ''}\n${r.path || ''}`)],
-  }));
+// Single-pass filtering and faceted counts for the workspace board. Accepts
+// optional `hostOf` + `hosts` (normalized host filter values) so multi-host
+// boards compute `shown` and `counts.{projects,statuses,hosts}` in one pass.
+export function filterAndCountWorkspaces(list, options = {}) {
+  const f = sanitizeWorkspaceBoardFilters(options);
+  const pSet = f.projects.length ? new Set(f.projects) : null;
+  const sSet = f.statuses.length ? new Set(f.statuses) : null;
+  const hostOf = typeof options.hostOf === 'function' ? options.hostOf : null;
+  const rawHosts = options.hosts ? [...options.hosts].filter((x) => typeof x === 'string' && x).map(normHost) : [];
+  const hSet = rawHosts.length ? new Set(rawHosts) : null;
+  const terms = queryTerms(options.query);
+  const projectName = options.projectName || ((id) => id);
+  const shown = [];
+  const counts = { projects: {}, statuses: {}, hosts: {} };
+  for (const ws of list || []) {
+    if (terms.length) {
+      const fields = [ws.name, projectName(ws.projectId), ...(ws.roots || []).map((r) => `${r.name || ''}\n${r.path || ''}`)];
+      if (!matchesTerms(fields, terms)) continue;
+    }
+    const project = ws.projectId || '';
+    const status = normalizeWorkspaceStatus(ws.status);
+    const host = hostOf ? normHost(hostOf(ws)) : '';
+    const pOk = !pSet || pSet.has(project);
+    const sOk = !sSet || sSet.has(status);
+    const hOk = !hSet || hSet.has(host);
+    if (pOk && sOk && hOk) shown.push(ws);
+    if (hOk && sOk) counts.projects[project] = (counts.projects[project] || 0) + 1;
+    if (hOk && pOk) counts.statuses[status] = (counts.statuses[status] || 0) + 1;
+    if (host && pOk && sOk) counts.hosts[host] = (counts.hosts[host] || 0) + 1;
+  }
+  return { shown, counts };
 }
-function pass(c, f, skip = '') {
-  if (!matchesQuery(c.fields, f.query)) return false;
-  if (skip !== 'project' && f.projects.length && !f.projects.includes(c.project)) return false;
-  return skip === 'status' || !f.statuses.length || f.statuses.includes(c.status);
-}
-const filterArgs = (options) => ({ ...sanitizeWorkspaceBoardFilters(options), query: String(options.query || '') });
 
 // Filtering never treats an unset status as an Agent state. An explicitly
 // selected '' matches only workspaces whose manual status is unset.
 export function filterWorkspaces(list, options = {}) {
-  const f = filterArgs(options);
-  return prepared(list, options.projectName || ((id) => id)).filter((c) => pass(c, f)).map((c) => c.ws);
+  return filterAndCountWorkspaces(list, options).shown;
 }
 
 // Facet counts answer what clicking a chip would show with every other current
 // condition kept. Empty lanes remain renderable as drag targets.
 export function workspaceBoardCounts(list, options = {}) {
-  const f = filterArgs(options);
-  const out = { projects: {}, statuses: {} };
-  for (const c of prepared(list, options.projectName || ((id) => id))) {
-    if (pass(c, f, 'project')) out.projects[c.project] = (out.projects[c.project] || 0) + 1;
-    if (pass(c, f, 'status')) out.statuses[c.status] = (out.statuses[c.status] || 0) + 1;
-  }
-  return out;
+  const { projects, statuses } = filterAndCountWorkspaces(list, options).counts;
+  return { projects, statuses };
 }
 
 // A lane's ＋ creates a workspace with that lane's manual status already set

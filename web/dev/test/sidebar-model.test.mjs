@@ -1,7 +1,7 @@
 // Workspace → Agent sidebar rows. node --test web/dev/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agentRows, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, agentNameTags, tagsByRun, taggedName, rowTitle, selectsOnPress, rowWord, rowAge, rowModel, shortAgo, topicParts, nextRowTick, enterTarget, justStarted } from '../../js/sidebar-model.js';
+import { agentRows, sidebarGroupItem, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, agentNameTags, tagsByRun, taggedName, rowTitle, selectsOnPress, rowWord, rowAge, rowModel, shortAgo, topicParts, nextRowTick, enterTarget, justStarted } from '../../js/sidebar-model.js';
 import { setAskingCounts } from '../../js/agentstate.js';
 import { attentionCounts } from '../../js/overview-model.js';
 
@@ -468,4 +468,47 @@ test('selectsOnPress (N7): only a plain primary press of a mouse or pen', () => 
     [{ ctrlKey: true }, false], [{ metaKey: true }, false], [{ shiftKey: true }, false], [{ altKey: true }, false]]) {
     assert.equal(selectsOnPress({ ...plain, ...change }), want, JSON.stringify(change));
   }
+});
+
+test('sidebarGroupItem omits volatile telemetry while keeping sidebar-rendered agent fields', () => {
+  const base = {
+    run: 'r1', terminal: 't1', title: '修复缓存', profile: 'claude', engine: 'claude',
+    state: 'working', stateText: '运行中', stateStartedAt: iso(60e3), created: iso(120e3),
+    updated: iso(10e3), activity: '读 fileA.js', usage: { model: 'claude-sonnet-4-6', in: 100, out: 50 },
+    busy: { tool: 'Read', since: iso(5e3) }, patrol: { active: true }, reply: 'draft',
+    overlaps: ['x'], checkout: { branch: 'main' }, lastCheck: iso(1e3),
+  };
+  const keyOf = (agent) => JSON.stringify(sidebarGroupItem(agentRows('w', [agent], [], now)[0]));
+  const before = keyOf(base);
+  const volatileChanged = keyOf({
+    ...base,
+    updated: iso(1e3), activity: '写 fileB.js', usage: { model: 'claude-sonnet-4-6', in: 9999, out: 4321 },
+    busy: { tool: 'Bash', since: iso(2e3) }, patrol: { active: false }, reply: 'newer',
+    overlaps: ['y', 'z'], checkout: { branch: 'feat' }, lastCheck: iso(0),
+  });
+  assert.equal(volatileChanged, before, 'volatile telemetry must not change sidebarGroupItem');
+
+  // Rendered/cache-relevant fields must invalidate the projected key.
+  assert.notEqual(keyOf({ ...base, title: '新标题' }), before, 'title');
+  assert.notEqual(keyOf({ ...base, leader: true }), before, 'leader');
+  assert.notEqual(keyOf({ ...base, said: { text: '正在跑测试', at: iso(1e3) } }), before, 'said while working');
+  assert.notEqual(keyOf({ ...base, risky: [{ kind: 'destructive', what: 'rm', text: 'rm -rf' }] }), before, 'risky');
+  const risky3 = keyOf({ ...base, risky: [{ text: '1' }, { text: '2' }, { text: '3' }] });
+  const risky4 = keyOf({ ...base, risky: [{ text: '1' }, { text: '2' }, { text: '3' }, { text: '4' }] });
+  assert.equal(risky4, risky3, 'risky projects only the first 3 entries');
+
+  // Fork + earlyEnd, interrupted, backgroundNames (done + bg > 0), endsAsking (only when asking), quota on error.
+  const ended = { ...base, state: 'done', stateText: '已完成', earlyEnd: { seconds: 2 } };
+  assert.notEqual(keyOf({ ...ended, fork: true }), keyOf(ended), 'fork flag for earlyEnd');
+  assert.notEqual(keyOf({ ...ended, interrupted: true }), keyOf(ended), 'interrupted flag');
+  const bgDone = { ...ended, backgroundCommands: 1, backgroundNames: ['npm run dev'] };
+  assert.notEqual(keyOf({ ...bgDone, backgroundNames: ['vite'] }), keyOf(bgDone), 'backgroundNames when done with bg > 0');
+  assert.equal(keyOf({ ...base, backgroundCommands: 1, backgroundNames: ['a'] }), keyOf({ ...base, backgroundCommands: 1, backgroundNames: ['b'] }), 'backgroundNames ignored while working');
+  const askDone = { ...ended, unread: true, endsAsking: '要继续吗？' };
+  assert.notEqual(keyOf({ ...askDone, endsAsking: '要提交吗？' }), keyOf(askDone), 'endsAsking when asking');
+  assert.equal(keyOf({ ...ended, unread: false, endsAsking: 'a' }), keyOf({ ...ended, unread: false, endsAsking: 'b' }), 'endsAsking ignored when not asking');
+  const errQuota = { ...base, state: 'error', stateText: '额度用尽', quota: true, quotaResetsAt: '2026-11-01T15:00:00Z', resetsClock: '15:00' };
+  assert.notEqual(keyOf({ ...errQuota, resetsClock: '16:00' }), keyOf(errQuota), 'quota reset clock on error');
+  assert.notEqual(keyOf({ ...base, plan: { items: [{ text: 'step1', status: 'in_progress' }], done: 0, total: 2 } }), before, 'plan');
+  assert.notEqual(keyOf({ ...base, continue: { plan: { status: 'stopped', reason: 'limit' } } }), before, 'continue.plan');
 });

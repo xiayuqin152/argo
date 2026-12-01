@@ -69,10 +69,20 @@ export class TermBatch {
   // Stream bytes (or a command-block/resize operation) for one pane.
   push(owner, x, cb) {
     const q = this._queue(owner);
+    let vis;
     if (typeof x === 'function') {
       q.items.push({ fn: x, cb });
     } else {
       if (typeof x === 'string') x = enc.encode(x);
+      if (q.items.length === 0 && x instanceof Uint8Array && x.length <= this._chunk && this._bytes + x.length < this._forceBytes) {
+        vis = this._visible(owner);
+        if (vis) {
+          this.stats.bytes += x.length;
+          owner.writeStream(x, cb);
+          q.last = this._now();
+          return;
+        }
+      }
       // xterm yields every 12 ms anyway; the cap bounds one pane's share of a
       // flush and gives the flow-control callback a single place to land.
       let at = 0;
@@ -93,7 +103,7 @@ export class TermBatch {
     // The pane the user is looking at must not wait for a frame: write it
     // where the bytes arrived, exactly like A2. Off-screen panes go to the
     // shared frame below.
-    if (this._visible(owner)) this.flushOwner(owner);
+    if (vis ?? this._visible(owner)) this.flushOwner(owner);
     else this._kickFrame(q.last + this._hiddenGap);
   }
   // Hand everything this pane has queued to xterm now (a pane was revealed: a
@@ -232,6 +242,7 @@ export class TermBatch {
       }
       // Join the run of byte items that follows, up to the budget.
       let parts = [it.b], cbs = it.cb ? [it.cb] : [], total = n;
+      let buf = n ? it.b.buffer : null, start = n ? it.b.byteOffset : 0, end = start + n, contig = true;
       while (q.at < q.items.length) {
         const nx = q.items[q.at];
         if (nx.fn) break;
@@ -239,6 +250,11 @@ export class TermBatch {
         if (m && used + total + m > cap) break;
         q.at++;
         q.bytes -= m; this._bytes -= m;
+        if (contig && m) {
+          if (!buf) { buf = nx.b.buffer; start = nx.b.byteOffset; end = start + m; }
+          else if (nx.b.buffer === buf && nx.b.byteOffset === end) end += m;
+          else contig = false;
+        }
         parts.push(nx.b);
         if (nx.cb) cbs.push(nx.cb);
         total += m;
@@ -246,7 +262,10 @@ export class TermBatch {
       this.stats.bytes += total;
       used += total;
       if (parts.length === 1) owner.writeStream(parts[0], it.cb);
-      else owner.writeStream(joinBytes(parts), cbs.length === 1 ? cbs[0] : () => { for (const cb of cbs) cb(); });
+      else {
+        const merged = total === 0 ? parts[0] : (contig && buf ? new Uint8Array(buf, start, total) : joinBytes(parts));
+        owner.writeStream(merged, cbs.length === 1 ? cbs[0] : () => { for (const cb of cbs) cb(); });
+      }
     }
     if (q.at >= q.items.length) { q.items.length = 0; q.at = 0; }
     else if (q.at > 64 && q.at * 2 > q.items.length) { q.items = q.items.slice(q.at); q.at = 0; }

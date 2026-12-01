@@ -139,9 +139,14 @@ export class TermFlow {
   writeReplay(done) {
     const parts = this.replay;
     const n = parts.reduce((s, x) => s + x.length, 0);
-    const all = new Uint8Array(n);
-    let o = 0;
-    for (const x of parts) { all.set(x, o); o += x.length; }
+    let all;
+    if (parts.length === 1) {
+      all = parts[0];
+    } else {
+      all = new Uint8Array(n);
+      let o = 0;
+      for (const x of parts) { all.set(x, o); o += x.length; }
+    }
     this.replay = [];
     this.stats.replayBytes += n;
     this.write(all, false, done);
@@ -157,9 +162,14 @@ export class TermFlow {
     if (!n) { this.write(new Uint8Array(0), false, () => this.io.ready?.()); return; }
     this.stats.replays++;
     this.stats.replayBytes += n;
-    const all = new Uint8Array(n);
-    let o = 0;
-    for (const x of parts) { all.set(x, o); o += x.length; }
+    let all;
+    if (parts.length === 1) {
+      all = parts[0];
+    } else {
+      all = new Uint8Array(n);
+      let o = 0;
+      for (const x of parts) { all.set(x, o); o += x.length; }
+    }
     this.write(all, false, () => this.io.ready?.());
   }
   write(b, ack, done) {

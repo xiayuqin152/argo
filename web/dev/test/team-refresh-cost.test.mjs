@@ -1,6 +1,7 @@
 // Production pane/renderers with private inert DOM and in-memory host/storage.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import { teamFixture, sampleMembers, memberDetail, settle, deferred } from '../team-workspace-fixture.mjs';
 
 const flush = async () => { await settle(); await settle(); };
@@ -189,4 +190,51 @@ for (const layout of ['board', 'list']) test(`report search skips discarded ${la
   assert.ok(byKey(pane, 'member:' + selected));
   assert.equal(outline.dataset.layout, layout);
   assert.equal(outline.getAttribute('role'), layout === 'board' ? 'region' : 'tree');
+});
+
+test('304 summary event on visible leader pane builds no candidate DOM and clock shares one Date.now() per tick', async t => {
+  const members = sampleMembers(2, 0).slice(0, 2);
+  members[0].status = 'active';
+  members[0].started = new Date(Date.now() - 5000).toISOString();
+  const f = await teamFixture({ members });
+  const intervals = new Map();
+  let nextInterval = 1;
+  f.context.setInterval = (fn, ms) => { const id = nextInterval++; intervals.set(id, { fn, ms }); return id; };
+  f.context.clearInterval = (id) => { intervals.delete(id); };
+
+  const p = f.createPane({ teamLayout: 'board' });
+  t.after(() => p.dispose());
+  await flush();
+  assert.equal(intervals.size, 1, 'visible agent-session pane starts clock');
+
+  const nodes = elements(f);
+  p.onAgents(new Set([p.run]), { summaryChanged: false });
+  assert.equal(nodes(), 0, '304 with unchanged summary creates zero DOM nodes');
+  assert.ok(p.reloadTimer, '304 for this run still schedules detail reload');
+
+  clearTimeout(p.reloadTimer);
+  p.reloadTimer = null;
+  p.onAgents(new Set(['unrelated-run']), { summaryChanged: false });
+  assert.equal(nodes(), 0, 'irrelevant 304 creates zero DOM nodes');
+  assert.equal(p.reloadTimer, null, 'irrelevant 304 schedules no reload');
+
+  // Append two [data-since] nodes to verify single-Date.now() per tick and cleanup on dispose.
+  let nowCalls = 0;
+  let fakeNow = 1700000000000;
+  const origNow = vm.runInContext('Date.now', f.context);
+  vm.runInContext('Date', f.context).now = () => { nowCalls++; return fakeNow += 1000; };
+  t.after(() => { vm.runInContext('Date', f.context).now = origNow; });
+  const ticked = [];
+  for (let i = 0; i < 2; i++) {
+    const fakeSince = f.context.document.createElement('span');
+    fakeSince.dataset.since = new Date().toISOString();
+    fakeSince._tick = (now) => ticked.push(now);
+    p.body.append(fakeSince);
+  }
+  [...intervals.values()][0].fn();
+  assert.equal(nowCalls, 1, 'clock computes Date.now() once per tick');
+  assert.equal(ticked.length, 2);
+  assert.equal(ticked[0], ticked[1], 'one Date.now() shared across all [data-since] nodes in a tick');
+  p.dispose();
+  assert.equal(intervals.size, 0, 'clock interval stops once last visible pane disposes');
 });
