@@ -1911,22 +1911,28 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 
 		// Pace multi-chunk writes against the kernel slave TTY input queue so
 		// unread paste bytes never pile up in herdr-core's userspace queue where
-		// release-agent's TCFLSH could not discard them.
-		unread := unreadSlaveInputByPID(s.pid, s.startToken)
-		limit := hcUnreadHighWater
-		if firstChunk {
-			limit = 3072
-		}
-		if unread >= limit {
-			t.mu.Unlock()
-			t.inputMu.Unlock()
-			select {
-			case <-s.flushWake:
-			case <-s.exitDone:
-			case <-s.ctx.Done():
-			case <-resetTimer(&waitTimer, 2*time.Millisecond).C:
+		// release-agent's TCFLSH could not discard them. Single-chunk interactive
+		// keystrokes (<= hcInputChunkBytes) skip the multi-syscall /proc+ioctl
+		// probe so typing stays zero-overhead.
+		singleChunk := firstChunk && len(data) <= hcInputChunkBytes
+		unread := 0
+		if !singleChunk {
+			unread = unreadSlaveInputByPID(s.pid, s.startToken)
+			limit := hcUnreadHighWater
+			if firstChunk {
+				limit = 3072
 			}
-			continue
+			if unread >= limit {
+				t.mu.Unlock()
+				t.inputMu.Unlock()
+				select {
+				case <-s.flushWake:
+				case <-s.exitDone:
+				case <-s.ctx.Done():
+				case <-resetTimer(&waitTimer, 2*time.Millisecond).C:
+				}
+				continue
+			}
 		}
 
 		if user {
@@ -1938,9 +1944,11 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 		prevUnread := unread
 		readBefore := s.readBytes.Load()
 		chunk := data[:min(len(data), hcInputChunkBytes)]
+		// Release t.mu around the herdr-core socket write (which takes the
+		// global fc.writeMu) while keeping t.inputMu held for handoff atomicity.
+		t.mu.Unlock()
 		att, err := s.writeChunkNoReconnect(chunk, user)
 		if err != nil {
-			t.mu.Unlock()
 			t.inputMu.Unlock()
 			if !reattachedForChunk && (errors.Is(err, herdrcore.ErrDisconnected) || errors.Is(err, net.ErrClosed)) && !s.closed.Load() {
 				if ok, _ := s.reattachAfterDisconnect(att); ok {
@@ -1955,13 +1963,13 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 		data = data[len(chunk):]
 		if len(data) == 0 {
 			if user {
+				t.mu.Lock()
 				t.inputAt = at
+				t.mu.Unlock()
 			}
-			t.mu.Unlock()
 			t.inputMu.Unlock()
 			return nil
 		}
-		t.mu.Unlock()
 		t.inputMu.Unlock()
 
 		// For multi-chunk writes, fence on herdr-core and wait briefly for the

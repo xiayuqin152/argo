@@ -1032,7 +1032,7 @@ type terminal struct {
 
 	sess         ptySession
 	pauseMu      sync.Mutex
-	outputPaused bool
+	outputPaused atomic.Bool
 	loginShell   bool
 	ptmx        *os.File
 	cmd         *exec.Cmd

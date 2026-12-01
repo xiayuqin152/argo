@@ -191,17 +191,36 @@ func (h *queueHub) counts(run string) (pending, history int) {
 }
 
 func (h *queueHub) countsContext(ctx context.Context, run string) (pending, history int, err error) {
+	pending, history, _, err = h.cardSummaryContext(ctx, run)
+	return pending, history, err
+}
+
+// cardSummaryContext reads a run's pending/native-history counts and scheduled
+// wake summary in a single queue load instead of loading and evicting twice.
+func (h *queueHub) cardSummaryContext(ctx context.Context, run string) (pending, history int, sched *wakeSummary, err error) {
 	q, err := h.getContext(ctx, run)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	defer h.release(run, q)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
-	return pendingCount(q.doc.Items) + len(q.later), nativeCount(q.doc.Items), nil
+	v := &wakeSummary{}
+	for _, it := range q.later {
+		v.add(it.NotBefore)
+	}
+	for _, it := range q.doc.Items {
+		if !it.NotBefore.IsZero() {
+			v.add(it.NotBefore)
+		}
+	}
+	if v.Count > 0 {
+		sched = v
+	}
+	return pendingCount(q.doc.Items) + len(q.later), nativeCount(q.doc.Items), sched, nil
 }
 
 // Internal resume bookkeeping records acceptance of input, without changing

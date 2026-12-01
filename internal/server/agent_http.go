@@ -53,7 +53,8 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 		}
 		card := summarize(v)
 		card.Context = info.Context
-		card.Queued, card.NativeHistory, err = s.queue.countsContext(ctx, run)
+		var sched *wakeSummary
+		card.Queued, card.NativeHistory, sched, err = s.queue.cardSummaryContext(ctx, run)
 		if ctx.Err() != nil {
 			return
 		}
@@ -75,7 +76,7 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 		for _, source := range sources {
 			card.NativeHistory += source.NativeHistory
 		}
-		card.Scheduled = s.queue.scheduled(run)
+		card.Scheduled = sched
 		if c := s.wakes.summary(info.ID); c != nil && c.Conditions > 0 {
 			if card.Scheduled == nil {
 				card.Scheduled = c

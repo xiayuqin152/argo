@@ -252,14 +252,19 @@ func (t *terminal) ack(c *client, n int) {
 		return
 	}
 	t.mu.Lock()
+	wasBlocked := c.blocked
+	wasStalled := c.stalled
 	c.unacked = max(0, c.unacked-n)
 	c.stalled = false
 	if c.blocked && c.unacked <= flowLow {
 		c.blocked = false
 	}
+	needPauseSync := wasBlocked || wasStalled || t.outputPaused.Load()
 	t.cond.Broadcast()
 	t.mu.Unlock()
-	t.syncOutputPaused()
+	if needPauseSync {
+		t.syncOutputPaused()
+	}
 }
 
 // writeClient sends c its output and events until it goes away.
@@ -267,6 +272,7 @@ func (t *terminal) writeClient(c *client) {
 	var coalesce *time.Timer
 	var coalesceArmed bool
 	var coalesceFor time.Time
+	var lastSent time.Time
 	defer func() {
 		if coalesce != nil {
 			coalesce.Stop()
@@ -351,12 +357,12 @@ func (t *terminal) writeClient(c *client) {
 			}
 			if avail := t.replay.End() - c.pos; canSend && avail > 0 {
 				now := time.Now()
-				if avail < frameMax {
-					if c.since.IsZero() {
-						c.since = now
-					}
-					if wait := frameDelay - now.Sub(c.since); wait > 0 {
-						if !coalesceArmed || !coalesceFor.Equal(c.since) {
+				// Leading-edge immediate send for snappy interactive echo (0ms delay
+				// when idle >= frameDelay); trailing-edge coalesce only when small
+				// chunks follow within frameDelay of the previous send.
+				if avail < frameMax && !lastSent.IsZero() {
+					if wait := frameDelay - now.Sub(lastSent); wait > 0 {
+						if !coalesceArmed || !coalesceFor.Equal(lastSent) {
 							if coalesce == nil {
 								coalesce = time.AfterFunc(wait, func() {
 									t.mu.Lock()
@@ -368,7 +374,7 @@ func (t *terminal) writeClient(c *client) {
 								coalesce.Reset(wait)
 							}
 							coalesceArmed = true
-							coalesceFor = c.since
+							coalesceFor = lastSent
 						}
 						t.cond.Wait()
 						continue
@@ -385,14 +391,18 @@ func (t *terminal) writeClient(c *client) {
 				}
 				data = t.replay.ReadAt(c.pos, int(limit))
 				c.pos += int64(len(data))
-				c.since = time.Time{}
 				if c.pos < t.replay.End() {
-					c.since = now.Add(-frameDelay) // the rest is already due
+					lastSent = time.Time{} // remaining backlog is already due immediately
+				} else {
+					lastSent = now
 				}
 				if c.flow {
+					wasBlocked := c.blocked
 					c.unacked += len(data)
 					c.blocked = c.unacked >= flowHigh
-					needPauseSync = true
+					if c.blocked != wasBlocked || t.outputPaused.Load() {
+						needPauseSync = true
+					}
 					if t.readerWaiting {
 						t.cond.Broadcast() // it may be waiting for this client to catch up
 					}
@@ -429,10 +439,10 @@ func (t *terminal) syncOutputPaused() {
 	want := t.allStoppedLocked()
 	sess := t.session()
 	t.mu.Unlock()
-	if want == t.outputPaused {
+	if want == t.outputPaused.Load() {
 		return
 	}
-	t.outputPaused = want
+	t.outputPaused.Store(want)
 	if sess != nil {
 		sess.SetOutputPaused(want)
 	}

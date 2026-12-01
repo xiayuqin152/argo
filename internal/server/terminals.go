@@ -666,7 +666,7 @@ func (s *Server) listTerminals(w http.ResponseWriter, r *http.Request) {
 	}
 	s.remotes.keep(alive)
 	s.terminalObservations.keep(alive)
-	writeJSON(w, http.StatusOK, out)
+	writeConditionalJSON(w, r, out)
 }
 
 func (s *Server) getTerminal(w http.ResponseWriter, r *http.Request) {
@@ -1627,7 +1627,12 @@ func (s *Server) pipeTerminal(parent context.Context, conn *websocket.Conn, stre
 				return
 			}
 			if kind == websocket.MessageBinary {
-				if stream.SetInputOrigin(inputUser) != nil || stream.Write(data) != nil {
+				// ptyd defaults nextUser=true and resets it after every FrameData;
+				// only send the JSON input-origin frame for non-user writes.
+				if !inputUser && stream.SetInputOrigin(false) != nil {
+					return
+				}
+				if stream.Write(data) != nil {
 					return
 				}
 				inputUser = true
