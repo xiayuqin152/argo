@@ -1493,15 +1493,24 @@ function composer(p, compact) {
     if (failure) throw failure;
   }
   // FT118-01: a message that is one of the CLI's commands says where it goes.
-  let slashNote = '';
+  let slashNote = '', slashSeq = 0, blurTimer = 0;
   async function noteSlash() {
-    const c = M.slashOf(await slashTable(p.agent.engine), ta.value);
+    const mine = ++slashSeq;
+    const val = ta.value;
+    if (!val.trimStart().startsWith('/')) {
+      if (notice.textContent === slashNote) { notice.textContent = ''; notice.dataset.kind = ''; }
+      slashNote = '';
+      return;
+    }
+    const c = M.slashOf(await slashTable(p.agent.engine), val);
+    if (mine !== slashSeq || !el.isConnected) return;
     const text = c ? `作为命令发给 ${cli}，会在终端里执行${c.picker ? '；发出后在终端里选' : ''}` : '';
     if (notice.textContent === slashNote) { notice.textContent = text; notice.dataset.kind = ''; }
     slashNote = text;
   }
   ta.addEventListener('input', () => { grow(); bus.emit('composer-draft'); notice.textContent = ''; notice.dataset.kind = ''; slashNote = ''; lookup(); keepDraft(); noteSlash(); if (!richStill()) hideRich(); resumeTyped(); });
-  ta.addEventListener('blur', () => setTimeout(hideList, 100));
+  ta.addEventListener('focus', () => { if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } });
+  ta.addEventListener('blur', () => { if (blurTimer) clearTimeout(blurTimer); blurTimer = setTimeout(() => { blurTimer = 0; hideList(); }, 100); });
   ta.addEventListener('keydown', (e) => {
     // The IME owns its candidate keys: no completion pick, send, close or
     // Escape while composing, including WebKit's final unmarked Enter.
@@ -1599,7 +1608,7 @@ function composer(p, compact) {
   state.view = view;
   view.busy(state.sending);
   if (state.lastView) renderLast();
-  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, unmask: () => { for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
+  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, unmask: () => { lookup.cancel?.(); resumeTyped.cancel?.(); if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } slashSeq++; for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
 }
 
 register('agentComposer', {

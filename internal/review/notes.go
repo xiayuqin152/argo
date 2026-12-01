@@ -510,25 +510,59 @@ type sentFix struct {
 
 // MarkSent records that the notes went to an Agent; to (nil: unknown)
 // becomes the threads' follow-up target. fix (nil for an ask) records the
-// send's snapshot; an ask keeps a thread's earlier one.
+// send's snapshot; an ask keeps a thread's earlier one. Notes sharing a repo
+// file are updated in one locked read-modify-write instead of per-ID fsyncs.
 func (n *Notes) MarkSent(ids []string, to *SentTo, fix *sentFix) error {
+	if len(ids) == 0 {
+		return nil
+	}
 	now := n.now().UTC()
+	var repoOrder []string
+	byRepo := map[string][]string{}
 	for _, id := range ids {
-		if _, err := n.byID(id, func(_ *notesFile, note *Note) error {
-			note.SentToAgent, note.SentAt = true, &now
-			if to != nil {
-				t := *to
-				note.SentTo = &t
+		m := noteID.FindStringSubmatch(id)
+		if m == nil {
+			return ErrNoNote
+		}
+		key := m[1]
+		if _, seen := byRepo[key]; !seen {
+			repoOrder = append(repoOrder, key)
+		}
+		byRepo[key] = append(byRepo[key], id)
+	}
+	for _, key := range repoOrder {
+		if err := func() error {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			f, err := n.read(key)
+			if err != nil {
+				return err
 			}
-			if fix != nil {
-				note.SentBase, note.SentLines, note.FixTo = fix.base, fix.lines[id], nil
+			index := make(map[string]int, len(f.Notes))
+			for i := range f.Notes {
+				index[f.Notes[i].ID] = i
+			}
+			for _, id := range byRepo[key] {
+				i, ok := index[id]
+				if !ok {
+					return ErrNoNote
+				}
+				note := &f.Notes[i]
+				note.SentToAgent, note.SentAt = true, &now
 				if to != nil {
 					t := *to
-					note.FixTo = &t
+					note.SentTo = &t
+				}
+				if fix != nil {
+					note.SentBase, note.SentLines, note.FixTo = fix.base, fix.lines[id], nil
+					if to != nil {
+						t := *to
+						note.FixTo = &t
+					}
 				}
 			}
-			return nil
-		}); err != nil {
+			return n.write(key, f)
+		}(); err != nil {
 			return err
 		}
 	}
@@ -563,31 +597,59 @@ func (n *Notes) Delete(id string) error {
 
 // relocate moves the new-side notes to the current content (content
 // returns the lines of path at ref, "" = working tree) and returns all notes.
+// Disk and git reads run outside n.mu so concurrent note operations across
+// repositories are not blocked.
 func (n *Notes) relocate(repo string, content func(ref, path string) ([]string, bool)) ([]Note, error) {
+	key := RepoKey(repo)
+	n.mu.Lock()
+	f, err := n.read(key)
+	n.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	type moved struct {
+		start, end int
+		outdated   bool
+	}
+	changes := map[string]moved{}
+	for i := range f.Notes {
+		note := &f.Notes[i]
+		if note.Side != SideNew {
+			continue // old-side lines are in a fixed base version
+		}
+		lines, ok := content(note.Ref, note.Path)
+		if !ok {
+			continue
+		}
+		start, end, found := Relocate(lines, *note)
+		if !found {
+			start, end = note.StartLine, note.EndLine
+		}
+		if start != note.StartLine || end != note.EndLine || note.Outdated == found {
+			note.StartLine, note.EndLine, note.Outdated = start, end, !found
+			changes[note.ID] = moved{start: start, end: end, outdated: !found}
+		}
+	}
+	if len(changes) == 0 {
+		return f.Notes, nil // RV-06: a read writes the file only when a thread moved
+	}
 	var out []Note
-	changed := false
-	err := n.update(repo, func(f *notesFile) error {
-		for i := range f.Notes {
-			note := &f.Notes[i]
-			if note.Side != SideNew {
-				continue // old-side lines are in a fixed base version
-			}
-			lines, ok := content(note.Ref, note.Path)
+	err = n.update(repo, func(cur *notesFile) error {
+		applied := false
+		for i := range cur.Notes {
+			note := &cur.Notes[i]
+			m, ok := changes[note.ID]
 			if !ok {
 				continue
 			}
-			start, end, found := Relocate(lines, *note)
-			if !found {
-				start, end = note.StartLine, note.EndLine
-			}
-			if start != note.StartLine || end != note.EndLine || note.Outdated == found {
-				note.StartLine, note.EndLine, note.Outdated = start, end, !found
-				changed = true
+			if note.StartLine != m.start || note.EndLine != m.end || note.Outdated != m.outdated {
+				note.StartLine, note.EndLine, note.Outdated = m.start, m.end, m.outdated
+				applied = true
 			}
 		}
-		out = append(out, f.Notes...)
-		if !changed {
-			return errUnchanged // RV-06: a read writes the file only when a thread moved
+		out = append(out, cur.Notes...)
+		if !applied {
+			return errUnchanged
 		}
 		return nil
 	})

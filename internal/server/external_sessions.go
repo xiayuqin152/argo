@@ -17,6 +17,7 @@ import (
 	"loom/internal/agent/state"
 	"loom/internal/events"
 	"loom/internal/notify"
+	"loom/internal/ptyd"
 	"loom/internal/sessions"
 	"loom/internal/workspace"
 )
@@ -54,15 +55,45 @@ type externalAttentionCache struct {
 
 func newExternalWatch(s *Server) *externalWatch {
 	live := sessions.NewLive(s.sessions)
+	type hcRoundSnap struct {
+		matcher externalWorkspaceMatcher
+		ptyDone bool
+		ptyList []ptyd.Info
+	}
+	var hcMu sync.Mutex
+	var hcRound *hcRoundSnap
 	live.SetArgoHCTerminal(func(hcID, cwd string, shellPID int) bool {
-		matcher := s.newExternalWorkspaceMatcher()
+		hcMu.Lock()
+		round := hcRound
+		hcMu.Unlock()
+		var matcher externalWorkspaceMatcher
+		if round != nil {
+			matcher = round.matcher
+		} else {
+			matcher = s.newExternalWorkspaceMatcher()
+		}
 		if cwd != "" {
 			if wsID, _ := matcher.matchDir(cwd, ""); wsID != "" {
 				return true
 			}
 		}
 		if s.PTY != nil {
-			if list, err := s.PTY.List(); err == nil {
+			var list []ptyd.Info
+			var ok bool
+			if round != nil {
+				hcMu.Lock()
+				if !round.ptyDone {
+					if l, err := s.PTY.List(); err == nil {
+						round.ptyList = l
+					}
+					round.ptyDone = true
+				}
+				list, ok = round.ptyList, round.ptyList != nil
+				hcMu.Unlock()
+			} else if l, err := s.PTY.List(); err == nil {
+				list, ok = l, true
+			}
+			if ok {
 				for _, t := range list {
 					if !t.Alive {
 						continue
@@ -101,6 +132,19 @@ func newExternalWatch(s *Server) *externalWatch {
 		if err != nil {
 			return sessions.ExternalReport{}, err
 		}
+		// Pre-snapshot workspace matcher once per observation round (outside
+		// live.mu) so SetArgoHCTerminal avoids N×WS.List and N×PTY.List RPCs.
+		round := &hcRoundSnap{matcher: s.newExternalWorkspaceMatcher()}
+		hcMu.Lock()
+		hcRound = round
+		hcMu.Unlock()
+		defer func() {
+			hcMu.Lock()
+			if hcRound == round {
+				hcRound = nil
+			}
+			hcMu.Unlock()
+		}()
 		now := time.Now()
 		rep, err := live.External(ctx, owned, now, func(rep sessions.ExternalReport) {
 			if ctx.Err() == nil {

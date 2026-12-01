@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -74,11 +75,25 @@ var devicesKind = statefile.Register(statefile.Kind{
 	Steps: []statefile.Step{{From: 0, Up: statefile.SameShape}}, InPlace: true,
 })
 
-// Devices is devices.json (0600) in the gateway directory. Every call reads
-// the file afresh under an flock, so `loomd devices revoke` run while serve
-// is down (or up) is seen by the next connection.
+type deviceStamp struct {
+	dev   uint64
+	ino   uint64
+	size  int64
+	mtime int64
+	mode  os.FileMode
+}
+
+// Devices is devices.json (0600) in the gateway directory. Every call checks
+// file permissions and stat metadata so `loomd devices revoke` run while serve
+// is down (or up) is seen immediately, while steady-state reads reuse the
+// cached parsed table without re-reading or unmarshaling on every stream.
 type Devices struct {
 	path string
+
+	mu     sync.Mutex
+	cached bool
+	stamp  deviceStamp
+	file   deviceFile
 }
 
 // ErrNoDevice is returned for an unknown device id.
@@ -102,24 +117,79 @@ func (d *Devices) lock() (func(), error) {
 	return func() { f.Close() }, nil
 }
 
+func statDeviceStamp(path string) (deviceStamp, bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return deviceStamp{}, false, nil
+	}
+	if err != nil {
+		return deviceStamp{}, false, err
+	}
+	var dev, ino uint64
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		dev, ino = uint64(st.Dev), uint64(st.Ino)
+	}
+	return deviceStamp{
+		dev:   dev,
+		ino:   ino,
+		size:  info.Size(),
+		mtime: info.ModTime().UnixNano(),
+		mode:  info.Mode(),
+	}, true, nil
+}
+
 func (d *Devices) read() (deviceFile, error) {
 	var df deviceFile
 	if err := checkPrivateFile(d.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		d.invalidateCache()
 		return df, err
+	}
+	stamp, exists, statErr := statDeviceStamp(d.path)
+	if statErr == nil && !exists {
+		d.invalidateCache()
+		return df, nil
+	}
+	if statErr == nil {
+		d.mu.Lock()
+		if d.cached && d.stamp == stamp {
+			cached := d.file
+			cached.Devices = append([]Device(nil), cached.Devices...)
+			d.mu.Unlock()
+			return cached, nil
+		}
+		d.mu.Unlock()
 	}
 	doc, err := devicesKind.Load(d.path)
 	if err != nil || doc.Data == nil {
+		d.invalidateCache()
 		return df, err
 	}
 	if err := json.Unmarshal(doc.Data, &df); err != nil {
+		d.invalidateCache()
 		return deviceFile{}, &statefile.UnreadableError{Kind: devicesKind, Path: d.path, Err: err}
+	}
+	if after, ok, aerr := statDeviceStamp(d.path); statErr == nil && aerr == nil && ok && after == stamp {
+		copyDF := df
+		copyDF.Devices = append([]Device(nil), df.Devices...)
+		d.mu.Lock()
+		d.cached, d.stamp, d.file = true, stamp, copyDF
+		d.mu.Unlock()
 	}
 	return df, nil
 }
 
+func (d *Devices) invalidateCache() {
+	d.mu.Lock()
+	d.cached = false
+	d.file = deviceFile{}
+	d.mu.Unlock()
+}
+
 func (d *Devices) write(df deviceFile) error {
 	df.Version = devicesKind.Current
-	return devicesKind.Write(d.path, df)
+	err := devicesKind.Write(d.path, df)
+	d.invalidateCache()
+	return err
 }
 
 func (d *Devices) update(fn func(*deviceFile) error) error {

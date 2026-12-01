@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"loom/internal/configfile"
 	"loom/internal/gitx"
@@ -192,14 +193,23 @@ const binarySniff = 8 << 10
 // readSource reads a candidate file. ok is false for files that are not
 // regular, larger than maxSize, or binary (a NUL byte in the first 8 KiB).
 func readSource(path string, maxSize int64) (content []byte, info os.FileInfo, ok bool, err error) {
-	info, err = os.Lstat(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			info, _ = os.Lstat(path)
+			return nil, info, false, nil
+		}
+		return nil, nil, false, err
+	}
+	defer f.Close()
+	info, err = f.Stat()
 	if err != nil {
 		return nil, nil, false, err
 	}
 	if !info.Mode().IsRegular() || info.Size() > maxSize {
 		return nil, info, false, nil
 	}
-	content, err = os.ReadFile(path)
+	content, err = io.ReadAll(io.LimitReader(f, maxSize+1))
 	if err != nil {
 		return nil, info, false, err
 	}

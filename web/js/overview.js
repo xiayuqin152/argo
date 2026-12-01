@@ -183,13 +183,25 @@ export function openOverview({ only: o = null, away: filter = null, focus = null
   return true;
 }
 
+function syncClock() {
+  clockNodes = visible() && !boardMode() ? [...bodyEl.querySelectorAll('[data-clock]')] : [];
+  if (clockNodes.length > 0) {
+    if (!clock) clock = setInterval(tick, 1000);
+  } else if (clock) {
+    clearInterval(clock);
+    clock = 0;
+  }
+}
+
+let clockNodes = [];
+
 function resumeOverview() {
   if (!visible()) return;
-  if (!clock) clock = setInterval(tick, 1000);
   refreshScopeOptions();
   // The last list paints at once in the reset sort/filter (not the previous
   // opening's); before any read there is nothing to paint, not 「还没有 Agent」.
   if (loaded) { syncAgents(); render(); }
+  else syncClock();
   load();
 }
 
@@ -199,6 +211,7 @@ function pauseOverview() {
   ++seq;
   pending = false;
   clearInterval(clock); clock = 0;
+  clockNodes = [];
   for (const scheduled of scheduledUpdates) scheduled.cancel();
 }
 
@@ -340,7 +353,7 @@ function onKey(e) {
 // Live time lines: text only, no re-render.
 function tick() {
   const now = Date.now();
-  for (const n of bodyEl.querySelectorAll('[data-clock]')) n._x?.tick(now, n);
+  for (const n of clockNodes) n._x?.tick(now, n);
 }
 
 // ---------- OVF-ALL: host scope and per-host reads ----------
@@ -715,6 +728,7 @@ function render() {
   refreshHeader();
   paintFilters();
   morph(bodyEl, nextWall, { hold: 'hover' });
+  syncClock();
   if (stopKey) {
     const card = bodyEl.querySelector(`.ov-card[data-run="${CSS.escape(stopKey.run)}"][data-host="${CSS.escape(stopKey.host)}"]`);
     const cell = card?.parentElement;
@@ -833,7 +847,19 @@ function boardWall() {
   if (!shown.length) return h('div.ov-empty', icon('search'), h('h3', '没有符合过滤条件的工作区'),
     h('p', '人工状态与主机过滤只读取用户显式设置，不会按 Agent 状态猜测。'),
     h('button.btn.sm', { type: 'button', onclick: clearFilters }, icon('x'), '清除过滤'));
-  return h('div.ov-board', { 'aria-label': '工作区人工状态看板' }, groupWorkspaceLanes(shown).map((lane) => boardLane(lane, all)));
+  const agentsByWs = new Map();
+  const curHost = activeHostID();
+  for (const a of agents) {
+    const k = `${a.hostID || curHost}\0${a.ws}`;
+    let bucket = agentsByWs.get(k);
+    if (!bucket) { bucket = []; agentsByWs.set(k, bucket); }
+    bucket.push(a);
+  }
+  const boardCtx = {
+    agentsByWs,
+    manyHosts: hostScope === HOST_SCOPE_ALL && hostDirectory().list().length > 1,
+  };
+  return h('div.ov-board', { 'aria-label': '工作区人工状态看板' }, groupWorkspaceLanes(shown).map((lane) => boardLane(lane, all, boardCtx)));
 }
 
 function clearDropMarks() {
@@ -841,7 +867,7 @@ function clearDropMarks() {
   for (const el of bodyEl.querySelectorAll('[data-dragging]')) el.removeAttribute('data-dragging');
 }
 
-function boardLane(lane, workspaces) {
+function boardLane(lane, workspaces, boardCtx) {
   return h('section.ov-lane', {
     key: 'lane:' + lane.key, dataset: { status: lane.key }, 'aria-label': `${lane.label}，${lane.workspaces.length} 个工作区`,
     ondragover: (e) => {
@@ -867,7 +893,7 @@ function boardLane(lane, workspaces) {
       h('button.icon-btn.ov-lane-add', { type: 'button', title: laneAddTitle(lane.label), 'aria-label': laneAddTitle(lane.label), dataset: { status: lane.key },
         onclick: () => { void newWorkspace(laneAddProject(boardFilters, app.ws?.projectId), { status: lane.key, stay: true }); } }, icon('plus'))),
     h('div.ov-lane-cards', { role: 'list', 'aria-label': `${lane.label}工作区` },
-      lane.workspaces.length ? lane.workspaces.map(boardCard) : h('p.ov-lane-empty', '拖工作区到这里，或用卡片上的人工状态下拉。')));
+      lane.workspaces.length ? lane.workspaces.map((ws) => boardCard(ws, boardCtx)) : h('p.ov-lane-empty', '拖工作区到这里，或用卡片上的人工状态下拉。')));
 }
 
 function boardAgentText(list) {
@@ -881,14 +907,14 @@ function boardAgentText(list) {
   return parts.join(' · ');
 }
 
-function boardCard(ws) {
+function boardCard(ws, boardCtx) {
   const hostID = wsHostOf(ws);
   // Host + workspace: another host's Agent with the same workspace id is not
   // this card's Agent.
-  const mine = agents.filter((a) => a.ws === ws.id && sameHostID(a.hostID || activeHostID(), hostID));
+  const mine = boardCtx?.agentsByWs?.get(`${hostID}\0${ws.id}`) || [];
   const agentText = boardAgentText(mine);
   const project = boardProjectName(hostID, ws.projectId);
-  const projectLabel = hostScope === HOST_SCOPE_ALL && hostDirectory().list().length > 1 ? `${project} · ${hostNameOf(hostID)}` : project;
+  const projectLabel = boardCtx?.manyHosts ? `${project} · ${hostNameOf(hostID)}` : project;
   // MR badges are the focused host's sidebar batch; another host's roots stay
   // unknown (a same path may exist on both machines).
   const mrInfos = mrSource?.available?.() && sameHostID(hostID, activeHostID())

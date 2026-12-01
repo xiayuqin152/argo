@@ -363,7 +363,7 @@ func executeInContext(ctx context.Context, worktree, repo string, cfg Config, a 
 		return statusOf(worktree), err
 	}
 
-	results, err := copyWorktreeFiles(repo, worktree, cfg)
+	results, err := copyWorktreeFilesContext(ctx, repo, worktree, cfg)
 	for _, r := range results {
 		line := fmt.Sprintf("复制 %s：%s", r.Path, r.Action)
 		if r.Detail != "" {

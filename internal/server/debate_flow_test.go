@@ -786,14 +786,13 @@ func TestDebateInterruptedWhenASideIsGone(t *testing.T) {
 // way loomd does after a restart.
 func (e *env) restartDebates() {
 	e.t.Helper()
-	old := e.s.debates
+	old := e.s.debate()
 	old.close()
-	time.Sleep(100 * time.Millisecond) // a step of the old engine may still be finishing
 	h, err := newDebateHub(e.s)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	e.s.debates = h
+	e.s.setDebates(h)
 	e.s.StartDebates()
 }
 

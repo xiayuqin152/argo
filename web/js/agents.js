@@ -837,14 +837,15 @@ class AgentSessionPane {
       this.body, this.newOut);
     this.el.addEventListener('scroll', (event) => {
       const target = event.target;
-      if (target === this.el.querySelector('.team-selection')) {
+      if (target?.classList?.contains?.('team-selection')) {
         const pending = this.memberReadingRestore;
         if (!this.rendering && pending?.top != null && target.scrollTop !== pending.top) this.memberReadingRestore = null;
         if (target.scrollHeight - target.clientHeight - target.scrollTop <= 1) this.clearNewOut();
       }
     }, true);
     const cancelReadingRestore = (event) => {
-      if (this.el.querySelector('.team-selection')?.contains(event.target) || event.target.closest('.team-history-toggle')) {
+      if (!this.memberReadingRestore && !this.remountReading) return;
+      if (event.target?.closest?.('.team-selection, .team-history-toggle')) {
         this.memberReadingRestore = null;
         this.remountReading = null;
       }
@@ -952,7 +953,8 @@ class AgentSessionPane {
     this.agent = app.agents.get(this.run) || null;
     this.updateHeader();
     const relevant = !runs || runs.has(this.run);
-    const related = !relevant && [...runs].some((r) => this.related?.has(r) || relatedRuns(this.agent).has(r));
+    let currentRelated = null;
+    const related = !relevant && [...runs].some((r) => this.related?.has(r) || (currentRelated ||= relatedRuns(this.agent)).has(r));
     if (relevant && !document.hidden) this.ledgerView?.update();
     if (relevant && isLeader(this.agent, this.detail) && this.member?.loading) this.memberNeedsRefresh = true;
     if (this.detailVisible()) {
@@ -1014,15 +1016,27 @@ class AgentSessionPane {
     if (!this.detailVisible()) { this.needsHeader = true; return; }
     this.needsHeader = false;
     const { name } = this.labelParts();
-    this.nameEl.textContent = name;
-    this.nameEl.title = this.label();
-    this.viewEl.textContent = this.viewLabel();
-    this.logoEl.replaceChildren(this.logo());
-    const st = this.status();
-    this.stEl.className = 'st sm ' + (st ? stClass(st) : '');
-    this.stEl.hidden = !st;
-    this.stEl.replaceChildren(...(st ? stIcon(st) : []));
-    this.el.setAttribute('aria-label', this.label());
+    const label = this.label();
+    const viewLabel = this.viewLabel();
+    if (this.nameEl.textContent !== name) this.nameEl.textContent = name;
+    if (this.nameEl.title !== label) this.nameEl.title = label;
+    if (this.viewEl.textContent !== viewLabel) this.viewEl.textContent = viewLabel;
+    const logoKey = `${isLeader(this.agent, this.detail)}:${this.agent?.profile || ''}`;
+    if (this._logoKey !== logoKey) {
+      this._logoKey = logoKey;
+      this.logoEl.replaceChildren(this.logo());
+    }
+    const st = this.status() || '';
+    if (this._stKey !== st) {
+      this._stKey = st;
+      this.stEl.className = 'st sm ' + (st ? stClass(st) : '');
+      this.stEl.hidden = !st;
+      this.stEl.replaceChildren(...(st ? stIcon(st) : []));
+    }
+    if (this._ariaLabel !== label) {
+      this._ariaLabel = label;
+      this.el.setAttribute('aria-label', label);
+    }
   }
   async load() {
     if (this.disposed) return;

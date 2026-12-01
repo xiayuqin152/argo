@@ -278,10 +278,22 @@ func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, bool, 
 		return x.plan(ctx, nil)
 	}
 	// Known files at or below each path: catches deletions and renames.
-	for p := range x.files {
-		for _, r := range rels {
-			if p == r || strings.HasPrefix(p, r+"/") {
-				want[p] = true
+	// Resolve exact file matches in O(1); scan x.files only for directory prefixes.
+	var prefixes []string
+	for _, r := range rels {
+		if _, ok := x.files[r]; ok {
+			want[r] = true
+			continue
+		}
+		prefixes = append(prefixes, r+"/")
+	}
+	if len(prefixes) > 0 {
+		for p := range x.files {
+			for _, pref := range prefixes {
+				if strings.HasPrefix(p, pref) {
+					want[p] = true
+					break
+				}
 			}
 		}
 	}
@@ -389,6 +401,9 @@ func (x *rootIndex) examine(j syncJob) syncResult {
 		return syncResult{path: j.path}
 	}
 	fd := &fileData{path: j.path, lang: lang, mtime: mtime, size: size}
+	if size > x.cfg.maxFileSize {
+		return syncResult{path: j.path, fd: fd, changed: true}
+	}
 	content, info2, ok, err := readSource(abs, x.cfg.maxFileSize)
 	if err != nil && errors.Is(err, fs.ErrNotExist) {
 		return syncResult{path: j.path, changed: j.old != nil}

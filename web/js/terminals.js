@@ -1109,7 +1109,10 @@ class TerminalPane {
     if (b?.type === 'normal' && b.viewportY < b.baseY) this.readBack = true;
     this.cancelGeometryInput();
     this.cancelCwdObservation();
-    cancelAnimationFrame(this.raf);
+    cancelAnimationFrame(this.raf); this.raf = 0;
+    if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer);
+    this.hintTimer = 0;
+    if (typeof checkPanes !== 'undefined') checkPanes.delete(this);
     cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0;
     this.inputHold.drop();
     this.endPointerDrag();
@@ -2952,7 +2955,7 @@ class TerminalPane {
     }
     return out;
   }
-  dispose({ closed = false } = {}) { switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed }); this.cancelGeometryInput(); cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; this.inputHold.drop(); this.chat?.dispose(); this.mask?.dispose(); clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); }
+  dispose({ closed = false } = {}) { switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed }); this.cancelGeometryInput(); cancelAnimationFrame(this.raf); this.raf = 0; cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; this.inputHold.drop(); this.chat?.dispose(); this.mask?.dispose(); if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer); this.hintTimer = 0; clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; if (typeof checkPanes !== 'undefined') checkPanes.delete(this); this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); }
 }
 registerPaneType('terminal', { create: (leaf) => {
   const info = app.terms.get(leaf.id);
@@ -3502,7 +3505,11 @@ function openTerminalMenu(pane, x, y) {
 export function initTerminals(area) {
   root = area;
   tabsEl = h('div.tabs', { role: 'tablist', 'aria-label': '终端标签' });
-  tabsEl.addEventListener('scroll', () => fadeTabs());
+  let fadeFrame = 0;
+  tabsEl.addEventListener('scroll', () => {
+    if (fadeFrame) return;
+    fadeFrame = requestAnimationFrame(() => { fadeFrame = 0; fadeTabs(); });
+  }, { passive: true });
   // ST-05: an ordinary mouse wheel scrolls the strip sideways (its scrollbar
   // is hidden); a trackpad's own horizontal swipe is left alone.
   tabsEl.addEventListener('wheel', (e) => {
@@ -3520,7 +3527,6 @@ export function initTerminals(area) {
     stripFrame = requestAnimationFrame(() => { stripFrame = 0; scrollIntoStrip(tabsEl, tabsEl.querySelector('[aria-selected="true"]')); fadeTabs(); });
   }).observe(tabsEl);
   tabsEl.addEventListener('pointerleave', () => tabsEl.style.removeProperty('--tab-w'));
-  window.addEventListener('resize', () => fadeTabs());
   addBtn = h('button.tab-new', { type: 'button', title: `新建终端、浏览器或 Agent (${shortcutOf('newTerminal')})；按住 ${isMac ? 'Option' : 'Alt'} 点击可选任意根目录`, 'aria-label': '新建终端、浏览器或 Agent', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
     onclick: (e) => openAddMenu(e.currentTarget, { any: e.altKey }) }, icon('plus'));
   moreBtn = h('button.tab-more', { type: 'button', hidden: true, title: '更多标签', 'aria-label': '更多标签', 'aria-haspopup': 'menu', onclick: (e) => openMoreTabs(e.currentTarget) }, icon('chevronDown'));
@@ -3799,9 +3805,13 @@ function holdTabWidth() {
 }
 function fadeTabs() {
   if (!tabsEl) return;
-  tabsEl.classList.toggle('fade-start', tabsEl.scrollLeft > 2);
-  tabsEl.classList.toggle('fade-end', tabsEl.scrollLeft + tabsEl.clientWidth < tabsEl.scrollWidth - 2);
-  if (moreBtn) moreBtn.hidden = tabsEl.scrollWidth <= tabsEl.clientWidth + 2;
+  const { scrollLeft, clientWidth, scrollWidth } = tabsEl;
+  tabsEl.classList.toggle('fade-start', scrollLeft > 2);
+  tabsEl.classList.toggle('fade-end', scrollLeft + clientWidth < scrollWidth - 2);
+  if (moreBtn) {
+    const hideMore = scrollWidth <= clientWidth + 2;
+    if (moreBtn.hidden !== hideMore) moreBtn.hidden = hideMore;
+  }
 }
 // FT67-02: terminal id → the sidebar's suffix for same-titled Agents of this
 // workspace, so a tab reads exactly like its sidebar row.

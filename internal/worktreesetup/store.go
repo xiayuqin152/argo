@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -673,22 +674,52 @@ func StatusForPath(path string) (Status, bool) {
 		return Status{State: StateNone}, false
 	}
 	keys := []string{filepath.Clean(abs)}
+	prependUnique := func(p string) {
+		p = filepath.Clean(p)
+		for _, existing := range keys {
+			if existing == p {
+				return
+			}
+		}
+		keys = append([]string{p}, keys...)
+	}
 	if real, err := filepath.EvalSymlinks(abs); err == nil {
-		keys = append([]string{filepath.Clean(real)}, keys...)
+		prependUnique(real)
 	}
 	if info, err := os.Stat(abs); err == nil && info.IsDir() {
 		if c, err := checkoutRoot(abs); err == nil {
 			if real, err := filepath.EvalSymlinks(c); err == nil {
-				keys = append([]string{filepath.Clean(real)}, keys...)
+				prependUnique(real)
 			}
 		}
 	}
-	for _, key := range keys {
-		if st := statusOf(key); st.State != StateNone {
-			return st, true
+	// Fast path: check all unique candidate keys in a single shared-lock read.
+	// Only escalate to an exclusive lock when a matched entry needs orphan
+	// reconciliation written back.
+	var matchedKey string
+	var matchedAlloc Allocation
+	var found bool
+	readErr := withRead(func(f *file) error {
+		for _, key := range keys {
+			if a, ok := f.Allocations[key]; ok {
+				matchedKey, matchedAlloc, found = key, a, true
+				return nil
+			}
+		}
+		return nil
+	})
+	if readErr != nil {
+		return Status{Worktree: keys[0], State: StateUnknown, Error: "工作树初始化状态未知：" + readErr.Error()}, true
+	}
+	if !found {
+		return Status{Worktree: keys[0], State: StateNone}, false
+	}
+	if matchedAlloc.State == StatePending || matchedAlloc.State == StateRunning {
+		if _, changed := reconcile(matchedAlloc, time.Now(), activeRun(matchedKey)); changed {
+			return statusOf(matchedKey), true
 		}
 	}
-	return Status{Worktree: keys[0], State: StateNone}, false
+	return statusFrom(matchedKey, matchedAlloc), true
 }
 
 // Busy reports whether the worktree's initialisation is pending or running.
@@ -836,10 +867,11 @@ func tail(path string, maxLines, maxBytes int) string {
 		start = 0
 	}
 	buf := make([]byte, size-start)
-	if _, err := f.ReadAt(buf, start); err != nil && len(buf) == 0 {
+	n, err := f.ReadAt(buf, start)
+	if n == 0 || (err != nil && !errors.Is(err, io.EOF)) {
 		return ""
 	}
-	s := string(buf)
+	s := string(buf[:n])
 	lines := strings.Split(s, "\n")
 	if start > 0 && len(lines) > 1 {
 		lines = lines[1:] // first line is likely partial

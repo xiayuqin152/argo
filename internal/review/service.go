@@ -278,7 +278,7 @@ func (s *Service) createNote(ctx context.Context, ws workspace.Workspace, repo s
 func (s *Service) listNotes(ctx context.Context, ws workspace.Workspace, repo, path string, open bool) ([]Note, error) {
 	type key struct{ ref, path string }
 	cache := map[key][]string{}
-	_, err := s.Notes.relocate(repo, func(ref, p string) ([]string, bool) {
+	all, err := s.Notes.relocate(repo, func(ref, p string) ([]string, bool) {
 		if fullSha.MatchString(ref) || (path != "" && p != path) {
 			return nil, false
 		}
@@ -300,11 +300,20 @@ func (s *Service) listNotes(ctx context.Context, ws workspace.Workspace, repo, p
 	if err != nil {
 		return nil, err
 	}
-	list, err := s.Notes.List(repo, path, open)
-	if err == nil {
-		markTouched(ctx, repo, list)
+	list := make([]Note, 0, len(all))
+	for _, note := range all {
+		if (path == "" || note.Path == path) && (!open || note.Status != StatusResolved) {
+			list = append(list, note)
+		}
 	}
-	return list, err
+	sort.SliceStable(list, func(i, j int) bool {
+		if list[i].Path != list[j].Path {
+			return list[i].Path < list[j].Path
+		}
+		return list[i].StartLine < list[j].StartLine
+	})
+	markTouched(ctx, repo, list)
+	return list, nil
 }
 
 // SendRequest is POST /api/review/notes/send. Terminal delivery is confirmed

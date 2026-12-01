@@ -1,6 +1,8 @@
 package worktreesetup
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -147,12 +149,28 @@ func hasGlob(pattern string) bool {
 // copyWorktreeFiles applies cfg.Copy and reports what happened. A symlink that
 // resolves outside the primary checkout is an error, not a silent skip.
 func copyWorktreeFiles(repoMain, worktree string, cfg Config) ([]copyResult, error) {
+	return copyWorktreeFilesContext(context.Background(), repoMain, worktree, cfg)
+}
+
+func copyWorktreeFilesContext(ctx context.Context, repoMain, worktree string, cfg Config) ([]copyResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	realRoot, err := filepath.EvalSymlinks(repoMain)
 	if err != nil {
 		return nil, fmt.Errorf("解析仓库路径失败：%v", err)
 	}
+	wtRoot, err := os.OpenRoot(worktree)
+	if err != nil {
+		return nil, fmt.Errorf("打开目标工作树失败：%v", err)
+	}
+	defer wtRoot.Close()
+
 	var results []copyResult
 	for _, pattern := range cfg.Copy {
+		if err := ctx.Err(); err != nil {
+			return results, err
+		}
 		mode := cfg.copyMode(pattern)
 		matches, err := globPaths(realRoot, pattern)
 		if err != nil {
@@ -174,15 +192,30 @@ func copyWorktreeFiles(repoMain, worktree string, cfg Config) ([]copyResult, err
 			continue
 		}
 		for _, src := range matches {
+			if err := ctx.Err(); err != nil {
+				return results, err
+			}
 			info, err := os.Lstat(src)
 			if err != nil {
 				results = append(results, copyResult{Path: src, Action: "error", Detail: err.Error()})
 				return results, fmt.Errorf("读取 %s 失败：%v", src, err)
 			}
 			if info.IsDir() {
+				relDir, relErr := filepath.Rel(realRoot, src)
+				var trackedSet map[string]bool
+				if relErr == nil && relDir != ".." && !strings.HasPrefix(relDir, ".."+string(filepath.Separator)) {
+					trackedSet, err = trackedFilesUnder(ctx, realRoot, relDir)
+					if err != nil {
+						results = append(results, copyResult{Path: relDir, Action: "error", Detail: err.Error()})
+						return results, err
+					}
+				}
 				err := filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
 					if err != nil {
 						return err
+					}
+					if cerr := ctx.Err(); cerr != nil {
+						return cerr
 					}
 					if p == src {
 						return nil
@@ -190,7 +223,7 @@ func copyWorktreeFiles(repoMain, worktree string, cfg Config) ([]copyResult, err
 					if d.IsDir() && d.Type()&os.ModeSymlink == 0 {
 						return nil
 					}
-					r, err := copyOne(realRoot, worktree, p, mode)
+					r, err := copyOneWith(ctx, realRoot, wtRoot, p, mode, trackedSet)
 					results = append(results, r)
 					return err
 				})
@@ -199,7 +232,7 @@ func copyWorktreeFiles(repoMain, worktree string, cfg Config) ([]copyResult, err
 				}
 				continue
 			}
-			r, err := copyOne(realRoot, worktree, src, mode)
+			r, err := copyOneWith(ctx, realRoot, wtRoot, src, mode, nil)
 			results = append(results, r)
 			if err != nil {
 				return results, err
@@ -249,10 +282,16 @@ func openCopyDestination(worktree, rel string) (copyDestination, error) {
 	if err != nil {
 		return copyDestination{result: copyResult{Path: rel, Action: "error", Detail: err.Error()}}, err
 	}
-	fail := func(result copyResult, err error) (copyDestination, error) {
+	dest, err := prepareCopyDestination(root, rel)
+	if err != nil {
 		_ = root.Close()
-		return copyDestination{result: result}, err
+		return copyDestination{result: dest.result}, err
 	}
+	dest.root = root
+	return dest, nil
+}
+
+func prepareCopyDestination(root *os.Root, rel string) (copyDestination, error) {
 	parts := strings.Split(rel, string(filepath.Separator))
 	for i := range parts {
 		p := filepath.Join(parts[:i+1]...)
@@ -267,21 +306,21 @@ func openCopyDestination(worktree, rel string) (copyDestination, error) {
 			break
 		}
 		if err != nil {
-			return fail(copyResult{Path: rel, Action: "error", Detail: err.Error()}, err)
+			return copyDestination{result: copyResult{Path: rel, Action: "error", Detail: err.Error()}}, err
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
 			if last {
 				return copyDestination{root: root, finalSymlink: true}, nil
 			}
 			r := copyResult{Path: rel, Action: "outside", Detail: "未复制：目标是符号链接（" + filepath.ToSlash(p) + "）"}
-			return fail(r, fmt.Errorf("复制 %s 失败：目标 %s 是符号链接", rel, filepath.ToSlash(p)))
+			return copyDestination{result: r}, fmt.Errorf("复制 %s 失败：目标 %s 是符号链接", rel, filepath.ToSlash(p))
 		}
 		if last {
 			return copyDestination{root: root, exists: true}, nil
 		}
 		if !fi.IsDir() {
 			r := copyResult{Path: rel, Action: "error", Detail: "目标 " + filepath.ToSlash(p) + " 不是目录"}
-			return fail(r, fmt.Errorf("复制 %s 失败：目标 %s 不是目录", rel, filepath.ToSlash(p)))
+			return copyDestination{result: r}, fmt.Errorf("复制 %s 失败：目标 %s 不是目录", rel, filepath.ToSlash(p))
 		}
 	}
 	return copyDestination{root: root}, nil
@@ -292,7 +331,7 @@ func destinationSymlinkResult(rel string) (copyResult, error) {
 	return r, fmt.Errorf("复制 %s 失败：目标 %s 是符号链接", rel, filepath.ToSlash(rel))
 }
 
-func copyOne(realRoot, worktree, src string, mode CopyMode) (copyResult, error) {
+func copyOneWith(ctx context.Context, realRoot string, wtRoot *os.Root, src string, mode CopyMode, trackedSet map[string]bool) (copyResult, error) {
 	rel, realSrc, info, result, err := resolveCopySource(realRoot, src)
 	if err != nil {
 		return result, err
@@ -300,17 +339,19 @@ func copyOne(realRoot, worktree, src string, mode CopyMode) (copyResult, error) 
 	if !info.Mode().IsRegular() {
 		return copyResult{Path: rel, Action: "missing", Detail: "不是普通文件"}, nil
 	}
-	isTracked, err := tracked(realRoot, rel)
-	if err != nil {
-		return copyResult{Path: rel, Action: "error", Detail: err.Error()}, err
+	var isTracked bool
+	if trackedSet != nil {
+		isTracked = trackedSet[filepath.ToSlash(rel)]
+	} else {
+		isTracked, err = trackedContext(ctx, realRoot, rel)
+		if err != nil {
+			return copyResult{Path: rel, Action: "error", Detail: err.Error()}, err
+		}
 	}
 	if isTracked {
 		return copyResult{Path: rel, Action: "tracked", Detail: "已被 git 跟踪，不复制"}, nil
 	}
-	dest, err := openCopyDestination(worktree, rel)
-	if dest.root != nil {
-		defer dest.root.Close()
-	}
+	dest, err := prepareCopyDestination(wtRoot, rel)
 	if err != nil {
 		return dest.result, err
 	}
@@ -437,12 +478,38 @@ func cloneFile(root *os.Root, rel, realSrc string, mode os.FileMode) error {
 	return err
 }
 
+func gitReadEnv() []string {
+	return append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
+}
+
+// trackedFilesUnder returns the set of git-tracked slash-separated paths under
+// relDir in a single `git ls-files -z` invocation, avoiding one git spawn per
+// file when copying large directories.
+func trackedFilesUnder(ctx context.Context, repo, relDir string) (map[string]bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "--literal-pathspecs", "-C", repo, "ls-files", "-z", "--", filepath.ToSlash(relDir))
+	cmd.Env = gitReadEnv()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("检查 %s 下是否有 git 跟踪文件失败：%v", relDir, err)
+	}
+	set := map[string]bool{}
+	for _, entry := range bytes.Split(out, []byte{0}) {
+		if len(entry) > 0 {
+			set[string(entry)] = true
+		}
+	}
+	return set, nil
+}
+
 // trackedTree reports whether rel itself or anything below it is tracked.
 // Sharing such a directory would replace branch-owned content with the main
 // checkout's content, so shareOne keeps the original tracked skip instead.
 func trackedTree(repo, rel string) (bool, error) {
-	cmd := exec.Command("git", "--literal-pathspecs", "-C", repo, "ls-files", "-z", "--", filepath.ToSlash(rel))
-	cmd.Env = os.Environ()
+	cmd := exec.Command("git", "--no-optional-locks", "--literal-pathspecs", "-C", repo, "ls-files", "-z", "--", filepath.ToSlash(rel))
+	cmd.Env = gitReadEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return false, fmt.Errorf("检查 %s 下是否有 git 跟踪文件失败：%v", rel, err)
@@ -450,16 +517,23 @@ func trackedTree(repo, rel string) (bool, error) {
 	return len(out) != 0, nil
 }
 
-// tracked reports whether rel is tracked by git in repo. An untracked or
+// trackedContext reports whether rel is tracked by git in repo. An untracked or
 // ignored file is exactly what a new worktree lacks and what this feature
 // copies. rel is a file name, not a pathspec: ".env[1]" must not match a
 // tracked ".env1".
 func tracked(repo, rel string) (bool, error) {
-	cmd := exec.Command("git", "--literal-pathspecs", "-C", repo, "ls-files", "--error-unmatch", "--", filepath.ToSlash(rel))
-	cmd.Env = os.Environ()
+	return trackedContext(context.Background(), repo, rel)
+}
+
+func trackedContext(ctx context.Context, repo, rel string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "--literal-pathspecs", "-C", repo, "ls-files", "--error-unmatch", "--", filepath.ToSlash(rel))
+	cmd.Env = gitReadEnv()
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		return strings.TrimSpace(string(out)) != "", nil
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
 	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
