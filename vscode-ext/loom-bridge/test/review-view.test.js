@@ -1180,3 +1180,144 @@ test('FT126-03 a page review with a note reveals it once the comparison has load
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(shown, ['abc-1']);
 });
+
+test('loadNotes fetches concurrently in repo order, skips quiet unchanged repaints, and preserves forced render across races', async () => {
+  const { rv } = navView();
+  let navCalls = 0, fireCalls = 0, renderCalls = 0;
+  rv.setNavContext = () => { navCalls++; };
+  rv.changed.fire = () => { fireCalls++; };
+  rv.renderComments = () => { renderCalls++; };
+
+  const noteA = { id: 'a1', repo: '/w/a', path: 'src/a.go', startLine: 1, endLine: 1, status: 'pending', messages: [{ body: 'A' }] };
+  const noteB = { id: 'b1', repo: '/w/b', path: 'x.go', startLine: 2, endLine: 2, status: 'pending', messages: [{ body: 'B' }] };
+  let resolveA, resolveB;
+  rv.client.notes = (repo) => new Promise((r) => {
+    if (repo === '/w/a') resolveA = r;
+    else resolveB = r;
+  });
+  const first = rv.loadNotes(false);
+  // Resolve repo B before repo A; output must still be in deterministic repo order [A, B].
+  resolveB([noteB]);
+  resolveA([noteA]);
+  await first;
+  assert.deepEqual(rv.notes.map((n) => n.id), ['a1', 'b1']);
+  assert.deepEqual([navCalls, fireCalls, renderCalls], [1, 1, 1]);
+
+  // Quiet reload with identical notes skips setNavContext, changed.fire, and renderComments.
+  rv.client.notes = async (repo) => (repo === '/w/a' ? [noteA] : [noteB]);
+  await rv.loadNotes(true);
+  assert.deepEqual([navCalls, fireCalls, renderCalls], [1, 1, 1]);
+
+  // Explicit loadNotes(false) raced by a quiet loadNotes(true) with unchanged notes still repaints.
+  let resSlowA, resSlowB;
+  let round = 0;
+  rv.client.notes = (repo) => {
+    round++;
+    if (round <= 2) return new Promise((r) => { if (repo === '/w/a') resSlowA = r; else resSlowB = r; });
+    return Promise.resolve(repo === '/w/a' ? [noteA] : [noteB]);
+  };
+  const explicit = rv.loadNotes(false);
+  const racingQuiet = rv.loadNotes(true);
+  await racingQuiet;
+  assert.deepEqual([navCalls, fireCalls, renderCalls], [2, 2, 2], 'forced repaint was not lost to racing quiet reload');
+  // Late stale response from explicit must be ignored.
+  resSlowA([{ ...noteA, id: 'stale' }]);
+  resSlowB([]);
+  await explicit;
+  assert.deepEqual(rv.notes.map((n) => n.id), ['a1', 'b1'], 'stale response aborted');
+});
+
+test('fileItems computes commentCounts once per group and treeNode falls back when counts omitted', () => {
+  const { rv } = navView();
+  rv.groups[0].files.push({ path: 'gen/a.pb.go', status: 'M', added: 1, removed: 0, generated: true });
+  rv.notes = [
+    { id: 'n1', repo: '/w/a', path: 'src/a.go', startLine: 1, endLine: 1, status: 'pending', messages: [] },
+    { id: 'n2', repo: '/w/a', path: 'gen/a.pb.go', startLine: 1, endLine: 1, status: 'pending', messages: [] },
+  ];
+  let countCalls = 0;
+  const orig = rv.commentCounts.bind(rv);
+  rv.commentCounts = (repo) => { countCalls++; return orig(repo); };
+  const top = rv.fileItems(rv.groups[0]);
+  // Expand dir and generated children lazily: commentCounts must still have been called only once.
+  const all = [];
+  const walk = (nodes) => { for (const n of nodes) { all.push(n); if (n.children) walk(n.children()); } };
+  walk(top);
+  assert.equal(countCalls, 1, 'commentCounts computed once for whole tree');
+  const srcFile = all.find((n) => n.file && n.file.path === 'src/a.go');
+  const genFile = all.find((n) => n.file && n.file.path === 'gen/a.pb.go');
+  assert.match(srcFile.item.description, /1 条评论$/);
+  assert.match(genFile.item.description, /1 条评论$/);
+  // Direct treeNode call without counts falls back cleanly.
+  const direct = rv.treeNode(rv.groups[0], { kind: 'file', name: 'a.go', path: 'src/a.go', file: rv.groups[0].files[0] });
+  assert.equal(countCalls, 2);
+  assert.match(direct.item.description, /1 条评论$/);
+});
+
+test('renderComments signature-diffs threads, fast-clears when empty, and scopes open/close to one document', () => {
+  const { vscode, rv } = view();
+  let writes = 0;
+  let disposed = [];
+  let mdCount = 0;
+  const OrigMD = vscode.MarkdownString;
+  vscode.MarkdownString = class extends OrigMD { constructor(s) { super(s); mdCount++; } };
+  const makeThread = (uri, range, comments) => {
+    const state = { uri, range, comments, label: undefined, contextValue: undefined, state: undefined, canReply: undefined, collapsibleState: undefined };
+    const t = {
+      uri,
+      dispose() { disposed.push(t); },
+    };
+    for (const k of ['range', 'comments', 'label', 'contextValue', 'state', 'canReply', 'collapsibleState']) {
+      Object.defineProperty(t, k, {
+        get() { return state[k]; },
+        set(v) { writes++; state[k] = v; },
+        enumerable: true,
+      });
+    }
+    return t;
+  };
+  rv.controller = { createCommentThread: makeThread };
+  const docA = { uri: { scheme: 'file', fsPath: '/w/r/a.go', toString: () => 'file:///w/r/a.go' }, lineCount: 20, lineAt: () => ({ text: 'line text' }) };
+  const docB = { uri: { scheme: 'file', fsPath: '/w/r/b.go', toString: () => 'file:///w/r/b.go' }, lineCount: 20, lineAt: () => ({ text: 'line text' }) };
+  rv.groups = [{ repo: '/w/r', compare: { kind: 'worktree', repo: '/w/r', base: 'b'.repeat(40), head: '' }, files: [], unchanged: [], viewed: new Set() }];
+  rv.notes = [
+    { id: 'n1', repo: '/w/r', path: 'a.go', ref: '', side: 'new', startLine: 2, endLine: 2, status: 'pending', messages: [{ author: 'user', body: 'hi', at: '2026-11-01T00:00:00Z' }] },
+    { id: 'n2', repo: '/w/r', path: 'b.go', ref: '', side: 'new', startLine: 3, endLine: 3, status: 'pending', messages: [{ author: 'user', body: 'b' }] },
+  ];
+  vscode.workspace.textDocuments = [docA, docB];
+  rv.renderComments();
+  assert.equal(rv.ui.size, 2);
+  const writesAfterFirst = writes;
+  const mdAfterFirst = mdCount;
+
+  // Second render with identical state: zero writes and zero MarkdownString allocations.
+  rv.renderComments();
+  assert.equal(writes, writesAfterFirst, 'matching sig skips all ui.* writes');
+  assert.equal(mdCount, mdAfterFirst, 'matching sig skips MarkdownString allocations');
+
+  // Updating message cliName/body triggers a rewrite only for n1.
+  rv.notes[0] = { ...rv.notes[0], messages: [{ author: 'agent:1', cliName: 'codex', body: 'hi', at: '2026-11-01T00:00:00Z' }] };
+  rv.renderComments();
+  assert.ok(writes > writesAfterFirst, 'changed message updates thread');
+  assert.equal(mdCount, mdAfterFirst + 1, 'only changed thread allocates MarkdownString');
+
+  // disposeDocumentComments only removes docA's thread, leaving docB intact.
+  rv.disposeDocumentComments(docA);
+  assert.equal(rv.ui.size, 1);
+  assert.ok(rv.ui.has('file:///w/r/b.go#note:n2'));
+  assert.equal(disposed.length, 1);
+
+  // renderDocumentComments restores only docA without touching docB.
+  const writesBeforeOpen = writes;
+  rv.renderDocumentComments(docA);
+  assert.equal(rv.ui.size, 2);
+  assert.ok(writes > writesBeforeOpen);
+  const writesAfterOpen = writes;
+  rv.renderDocumentComments(docB);
+  assert.equal(writes, writesAfterOpen, 'unchanged docB skipped on renderDocumentComments');
+
+  // Fast-clear when both notes and MR inline are empty.
+  rv.notes = [];
+  rv.renderComments();
+  assert.equal(rv.ui.size, 0);
+  assert.equal(disposed.length, 3);
+});

@@ -50,16 +50,30 @@ function isGit(p) {
 
 // repoOf is the Git checkout holding abs and abs relative to it, both with
 // symlinks resolved; null outside any checkout.
-function repoOf(abs) {
+function repoOf(abs, cache) {
   let real;
   try { real = fs.realpathSync(abs); } catch {
     try { real = path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs)); } catch { return null; } // deleted since
   }
+  const visited = cache ? [] : null;
+  let found = null;
   for (let dir = path.dirname(real); ; dir = path.dirname(dir)) {
-    if (isGit(path.join(dir, '.git'))) return { root: dir, rel: path.relative(dir, real).split(path.sep).join('/') };
-    if (dir === path.dirname(dir)) return null;
+    if (cache && cache.has(dir)) {
+      found = cache.get(dir);
+      break;
+    }
+    if (visited) visited.push(dir);
+    if (isGit(path.join(dir, '.git'))) {
+      found = dir;
+      break;
+    }
+    if (dir === path.dirname(dir)) break;
   }
+  if (visited) for (const d of visited) cache.set(d, found);
+  return found ? { root: found, rel: path.relative(found, real).split(path.sep).join('/') } : null;
 }
+
+const LOG_CONCURRENCY = 6;
 
 function git(root, args, input) {
   return new Promise((resolve, reject) => {
@@ -78,9 +92,10 @@ function git(root, args, input) {
 // the file matches one of the versions; missing is the named id the checkout
 // lacks; gone, the file is no longer there; unknown, it could not be read.
 async function checkFiles(base, files, run = git) {
+  const dirCache = new Map();
   const byRoot = new Map();
   for (const abs of files) {
-    const r = repoOf(abs);
+    const r = repoOf(abs, dirCache);
     if (!r) continue;
     if (!byRoot.has(r.root)) byRoot.set(r.root, []);
     byRoot.get(r.root).push({ abs, rel: r.rel });
@@ -100,16 +115,34 @@ async function checkFiles(base, files, run = git) {
     for (const f of list) versionsOf.set(f, named);
     if (!named.length && !missing && base.before) {
       const before = new Date(base.before).toISOString();
-      await Promise.all(list.map(async (f) => {
-        const commit = (await run(root, ['log', '-1', '--all', '--format=%H', `--before=${before}`, '--', f.rel]).catch(() => '')).trim();
-        versionsOf.set(f, commit ? [{ commit, label: '推断', inferred: true }] : []);
-      }));
+      const byRel = new Map();
+      for (const f of list) {
+        let group = byRel.get(f.rel);
+        if (!group) { group = []; byRel.set(f.rel, group); }
+        group.push(f);
+      }
+      const entries = [...byRel];
+      let idx = 0;
+      const workers = Array.from({ length: Math.min(LOG_CONCURRENCY, entries.length) }, async () => {
+        while (idx < entries.length) {
+          const [rel, group] = entries[idx++];
+          const commit = (await run(root, ['log', '-1', '--all', '--format=%H', `--before=${before}`, '--', rel]).catch(() => '')).trim();
+          const versions = commit ? [{ commit, label: '推断', inferred: true }] : [];
+          for (const f of group) versionsOf.set(f, versions);
+        }
+      });
+      await Promise.all(workers);
     }
     // Blobs at the versions ("<commit>:<path>" names the object literally: no
     // pathspec, so * ? [ stay plain) and of the files as they are now.
     const asks = list.flatMap((f) => versionsOf.get(f).map((v) => `${v.commit}:${f.rel}\n`));
     const then = asks.length ? (await run(root, ['cat-file', '--batch-check=%(objectname)'], asks.join(''))).split('\n') : [];
-    const present = list.filter((f) => fs.existsSync(path.join(root, f.rel)));
+    const exists = await Promise.all(list.map((f) => fs.promises.access(path.join(root, f.rel), fs.constants.F_OK).then(() => true, () => false)));
+    const present = [];
+    const presentSet = new Set();
+    for (let j = 0; j < list.length; j++) {
+      if (exists[j]) { present.push(list[j]); presentSet.add(list[j]); }
+    }
     const now = new Map();
     const hash = async (batch) => (await run(root, ['hash-object', '--stdin-paths'], batch.map((f) => path.join(root, f.rel) + '\n').join(''))).split('\n');
     // One unreadable file must not sink the batch (BG194-03): hash it alone then.
@@ -119,7 +152,7 @@ async function checkFiles(base, files, run = git) {
     let i = 0;
     for (const f of list) {
       const versions = versionsOf.get(f), blobs = versions.map(() => then[i++]);
-      const gone = !present.includes(f), unknown = !gone && now.get(f) === undefined;
+      const gone = !presentSet.has(f), unknown = !gone && now.get(f) === undefined;
       out.set(f.abs, { root, rel: f.rel, head, versions, same: !gone && !unknown && blobs.includes(now.get(f)),
         ...(missing && !versions.length ? { missing } : {}), ...(gone ? { gone } : {}), ...(unknown ? { unknown } : {}) });
     }

@@ -178,3 +178,175 @@ test('ptyd source consumes the real f-cmdblocks wire shapes using read-only requ
   assert.equal(await gone, 't1');
   assert.deepEqual([...new Set(requests)].sort(), ['attach', 'hello', 'list', 'subscribe']);
 });
+
+test('diagnostic-parser handles trailing whitespace on ESLint headers and control chars after CR', () => {
+  assert.equal(plainOutput('progress\r\x07'), '');
+  assert.equal(plainOutput('progress\r\r'), 'progress');
+  assert.equal(plainOutput('a\r\nb\r\n'), 'a\nb\n');
+  const eslintOut = '/repo/src/view.js   \n  4:2  error  bad name  no-undef\n';
+  const res = parseOutput(eslintOut, '/repo');
+  assert.equal(res.length, 1);
+  assert.deepEqual(res[0], { path: '/repo/src/view.js', line: 4, column: 2, severity: 'error', message: 'bad name', code: 'no-undef' });
+  const compactMixed = 'file.js: LINE 7, COL 3, warning - lowercase\n';
+  const res2 = parseOutput(compactMixed, '/repo');
+  assert.equal(res2.length, 1);
+  assert.equal(res2[0].line, 7);
+  assert.equal(res2[0].severity, 'warning');
+});
+
+test('Diagnostics skips publish on passing checkCommand without prior errors and preempts stale in-flight accept', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'loom-diag-opt-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const root = path.join(dir, 'repo'); await fs.mkdir(root);
+  await fs.writeFile(path.join(root, 'a.go'), 'package a\n');
+
+  let clearCount = 0, setCount = 0;
+  const entries = new Map();
+  const vscode = {
+    workspace: { workspaceFolders: [{ uri: { fsPath: root } }] },
+    languages: {
+      createDiagnosticCollection: () => ({
+        clear: () => { clearCount++; entries.clear(); },
+        set: (items) => { setCount++; for (const [u, d] of items) entries.set(u, d); },
+        dispose: () => entries.clear(),
+      }),
+    },
+    Range: class { constructor(a, b, c, d) { this.start = { line: a, character: b }; this.end = { line: c, character: d }; } },
+    Diagnostic: class { constructor(range, message, severity) { Object.assign(this, { range, message, severity }); } },
+    DiagnosticSeverity: { Error: 0, Warning: 1 },
+  };
+  const diagnostics = new Diagnostics(vscode, { uriFor: (p) => p, log: () => {} });
+  t.after(() => diagnostics.dispose());
+
+  // Passing checkCommand with 0 prior errors skips collection.clear()/set().
+  await diagnostics.accept({ terminal: 't1', block: { cwd: root, command: 'go test ./...', seq: 1, exit: 0 }, output: 'ok\t./...\n' });
+  assert.equal(clearCount, 0);
+  assert.equal(setCount, 0);
+
+  // Failing checkCommand publishes; subsequent passing checkCommand clears.
+  await diagnostics.accept({ terminal: 't1', block: { cwd: root, command: 'go test ./...', seq: 2, exit: 1 }, output: 'a.go:1:2: error: oops\n' });
+  assert.equal(clearCount, 1);
+  assert.equal(entries.size, 1);
+  await diagnostics.accept({ terminal: 't1', block: { cwd: root, command: 'go test ./...', seq: 3, exit: 0 }, output: 'ok\t./...\n' });
+  assert.equal(clearCount, 2);
+  assert.equal(entries.size, 0);
+
+  // Concurrent revision preemption: newer passing block invalidates in-flight failing block.
+  let releaseRealpath;
+  const origRealpath = fs.realpath;
+  const slow = new Promise((r) => { releaseRealpath = r; });
+  let intercepted = false;
+  fs.realpath = async (...args) => {
+    if (!intercepted && args[0] === path.join(root, 'a.go')) {
+      intercepted = true;
+      await slow;
+    }
+    return origRealpath(...args);
+  };
+  try {
+    const failing = diagnostics.accept({ terminal: 't1', block: { cwd: root, command: 'go test ./...', seq: 4, exit: 1 }, output: 'a.go:1:2: error: stale\n' });
+    await new Promise((r) => setImmediate(r));
+    await diagnostics.accept({ terminal: 't1', block: { cwd: root, command: 'go test ./...', seq: 5, exit: 0 }, output: 'ok\t./...\n' });
+    releaseRealpath();
+    await failing;
+  } finally {
+    fs.realpath = origRealpath;
+  }
+  assert.equal(entries.size, 0, 'stale failing accept must not overwrite newer passing revision');
+});
+
+test('CommandOutput handles multi-block slicing, split UTF-8, >1024-chunk compaction, and split 5-byte channel headers', { timeout: 10000 }, async (t) => {
+  // 1. Multi-block replay slicing & split UTF-8 across chunks
+  const completed = [];
+  const stream = new CommandOutput('term', (v) => completed.push(v));
+  const b1 = Buffer.from('你好世界\n');
+  const b2 = Buffer.from('🚀ok\n');
+  stream.event({
+    type: 'snapshot', offset: 10, blocks: [
+      { seq: 1, state: 'done', start: 10, end: 10 + b1.length, cwd: '/r' },
+      { seq: 2, state: 'done', start: 10 + b1.length, end: 10 + b1.length + b2.length, cwd: '/r' },
+    ],
+  });
+  const combined = Buffer.concat([b1, b2]);
+  // Feed 1 byte at a time to split every multi-byte UTF-8 character across chunks.
+  for (let i = 0; i < combined.length; i++) stream.data(combined.subarray(i, i + 1));
+  assert.equal(completed.length, 2);
+  assert.equal(completed[0].output, '你好世界\n');
+  assert.equal(completed[1].output, '🚀ok\n');
+  assert.equal(stream.doneCount, 0);
+  assert.equal(stream.size, 0);
+
+  // 2. >1024-chunk eviction and compaction
+  const completed2 = [];
+  const stream2 = new CommandOutput('term', (v) => completed2.push(v));
+  stream2.event({ type: 'snapshot', offset: 0, blocks: [] });
+  stream2.event({ type: 'block', block: { seq: 1, state: 'running', start: 0, cwd: '/r' } });
+  const chunk = Buffer.alloc(1024, 65); // 1 KiB
+  for (let i = 0; i < 2200; i++) stream2.data(chunk); // > 2 MiB, evicts > 1100 chunks and triggers compaction
+  assert.equal(stream2.size, 1024 * 1024);
+  assert.ok(stream2.head < 1024, `expected head compacted, got ${stream2.head}`);
+  stream2.event({ type: 'block', block: { seq: 1, state: 'done', start: 0, end: 2200 * 1024, cwd: '/r' } });
+  assert.equal(completed2.length, 1);
+  assert.equal(completed2[0].truncated, true);
+  assert.equal(completed2[0].output.length, 1024 * 1024);
+  assert.equal(stream2.chunks.length, 0);
+  assert.equal(stream2.head, 0);
+
+  // 3. Split 5-byte headers across 1-byte TCP writes & immediate bad-frame rejection
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'loom-hdr-'));
+  const socketPath = path.join(dir, 'ptyd.sock');
+  const sockets = new Set();
+  let mode = 'split';
+  const server = net.createServer((socket) => {
+    sockets.add(socket); socket.on('close', () => sockets.delete(socket));
+    let buffer = Buffer.alloc(0);
+    socket.on('data', (bytes) => {
+      buffer = Buffer.concat([buffer, bytes]);
+      while (buffer.length >= 5 && buffer.length >= buffer.readUInt32BE(1) + 5) {
+        const n = buffer.readUInt32BE(1), req = JSON.parse(buffer.subarray(5, n + 5));
+        buffer = buffer.subarray(n + 5);
+        if (req.op === 'hello') {
+          if (mode === 'bad') {
+            // Invalid frame kind 'X' with huge payload length: must reject immediately after 5 bytes.
+            const badHdr = Buffer.alloc(5);
+            badHdr[0] = 88;
+            badHdr.writeUInt32BE(99999999, 1);
+            socket.write(badHdr.subarray(0, 2));
+            socket.write(badHdr.subarray(2));
+            return;
+          }
+          const f = frame({ ok: true, version: 1 });
+          for (let i = 0; i < f.length; i++) socket.write(f.subarray(i, i + 1));
+        } else if (req.op === 'subscribe') socket.write(frame({ ok: true }));
+        else if (req.op === 'list') socket.write(frame({ ok: true, terminals: [{ id: 't1', cwd: '/r' }] }));
+        else if (req.op === 'attach') {
+          const out = Buffer.from('a.go:1:1: error: split\n');
+          const all = Buffer.concat([
+            frame({ ok: true }),
+            frame({ type: 'snapshot', blocks: [{ seq: 1, state: 'done', start: 0, end: out.length, cwd: '/r', command: 'go test' }] }),
+            frame(out, 'D'),
+          ]);
+          for (let i = 0; i < all.length; i++) socket.write(all.subarray(i, i + 1));
+        }
+      }
+    });
+  });
+  server.listen(socketPath); await once(server, 'listening');
+  t.after(async () => { for (const s of sockets) s.destroy(); await new Promise((r) => server.close(r)); await fs.rm(dir, { recursive: true, force: true }); });
+
+  const src1 = new PtydCommandSource(socketPath);
+  t.after(() => src1.dispose());
+  const item = await new Promise((resolve, reject) => {
+    src1.start({ onOutput: resolve, onRemove: () => {}, onError: reject });
+  });
+  assert.equal(item.output, 'a.go:1:1: error: split\n');
+  src1.dispose();
+
+  mode = 'bad';
+  const src2 = new PtydCommandSource(socketPath);
+  t.after(() => src2.dispose());
+  const err = await new Promise((resolve) => {
+    src2.start({ onOutput: () => {}, onRemove: () => {}, onError: resolve });
+  });
+  assert.match(err.message, /无效的 ptyd 帧/);
+});

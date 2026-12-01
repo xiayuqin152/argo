@@ -66,6 +66,8 @@ class ReviewView {
     this.pollSeq = 0; // newest poll wins
     this.openSeq = 0; // newest user MR/target open wins
     this.editorSeq = 0; // newest file/comment navigation owns the editor
+    this.notesSeq = 0;
+    this.notesForceRender = false;
     this.disposed = false;
     this.error = '';
     this.loading = false;
@@ -294,18 +296,25 @@ class ReviewView {
   // loadNotes reads the threads of every repository of the view and of
   // the window (comments work in plain editors too).
   async loadNotes(quiet = false) {
-    const all = [];
-    for (const repo of this.knownRepos()) {
+    const seq = ++this.notesSeq;
+    if (!quiet) this.notesForceRender = true;
+    const repos = this.knownRepos();
+    const perRepo = await Promise.all(repos.map(async (repo) => {
       try {
-        all.push(...((await this.client.notes(repo, this.ontoOf(repo))) || []));
+        return (await this.client.notes(repo, this.ontoOf(repo))) || [];
       } catch (err) {
         this.deps.log(`notes ${repo}: ${errText(err)}`);
+        return [];
       }
-    }
-    const same = quiet && JSON.stringify(all) === JSON.stringify(this.notes);
+    }));
+    if (this.disposed || seq !== this.notesSeq) return;
+    const all = perRepo.flat();
+    const force = this.notesForceRender;
+    this.notesForceRender = false;
+    const same = quiet && !force && JSON.stringify(all) === JSON.stringify(this.notes);
     this.notes = all;
-    this.setNavContext();
     if (!same) {
+      this.setNavContext();
       this.changed.fire();
       this.renderComments();
     }
@@ -445,6 +454,7 @@ class ReviewView {
   dispose() {
     this.disposed = true;
     this.editorSeq++;
+    this.notesSeq++;
     this.openSeq++; this.mrSeq++; this.mrReq++; this.pollSeq++;
     clearInterval(this.mrTimer);
     clearTimeout(this.notesTimer);
@@ -646,12 +656,13 @@ class ReviewView {
   }
 
   fileItems(group) {
-    const files = model.fileEntries(group, { filter: this.filter, showUnchanged: this.showUnchanged, commented: this.commentCounts(group.repo), untouched: nav.untouchedPaths(this.notes, group.repo) });
+    const counts = this.commentCounts(group.repo);
+    const files = model.fileEntries(group, { filter: this.filter, showUnchanged: this.showUnchanged, commented: counts, untouched: nav.untouchedPaths(this.notes, group.repo) });
     if (!files.length) return [this.info(this.filter ? '没有匹配过滤条件的文件' : '没有改动', 'info')];
     // FT71-02: lock files, vendored and generated code fold at the end
     // (open when the filter asks for them); they stay in the list.
     const gen = files.filter((f) => f.generated);
-    const out = model.buildTree(files.filter((f) => !f.generated), this.layout).map((n) => this.treeNode(group, n));
+    const out = model.buildTree(files.filter((f) => !f.generated), this.layout).map((n) => this.treeNode(group, n, counts));
     if (gen.length) {
       const asked = model.parseFilter(this.filter).is.includes('generated');
       const it = new vscode.TreeItem('生成的文件', asked ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.Collapsed);
@@ -660,18 +671,19 @@ class ReviewView {
       const add = gen.reduce((n, f) => n + (f.added || 0), 0), rm = gen.reduce((n, f) => n + (f.removed || 0), 0);
       it.description = `${gen.length} 个 · +${add} −${rm}`;
       it.tooltip = '锁文件、vendor 与生成代码（.gitattributes 的 linguist-generated / -diff，固定名单，或文件头写明 Code generated … DO NOT EDIT）。不计入「已看」，「下一个未看」跳过它们。';
-      out.push(this.node(it, () => model.buildTree(gen, 'flat').map((n) => this.treeNode(group, n))));
+      out.push(this.node(it, () => model.buildTree(gen, 'flat').map((n) => this.treeNode(group, n, counts))));
     }
     return out;
   }
 
-  treeNode(group, n) {
+  treeNode(group, n, counts) {
     if (n.kind === 'dir') {
       const it = new vscode.TreeItem(n.name, vscode.TreeItemCollapsibleState.Collapsed);
       it.id = `dir:${group.repo}:${n.path}`;
       it.iconPath = vscode.ThemeIcon.Folder;
-      it.description = `${model.countFiles(n.children)}`;
-      return this.node(it, () => n.children.map((c) => this.treeNode(group, c)));
+      const total = typeof n.fileCount === 'number' ? n.fileCount : model.countFiles(n.children);
+      it.description = `${total}`;
+      return this.node(it, () => n.children.map((c) => this.treeNode(group, c, counts)));
     }
     const f = n.file;
     const it = new vscode.TreeItem(n.name);
@@ -693,7 +705,7 @@ class ReviewView {
         it.checkboxState = { state: group.viewed.has(f.path) ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked, tooltip: '已看' };
       }
     }
-    const said = this.commentCounts(group.repo).get(f.path);
+    const said = (counts || this.commentCounts(group.repo)).get(f.path);
     if (said) it.description = `${it.description || ''} · ${said} 条评论`.replace(/^ · /, '');
     it.contextValue = 'loomReviewFile';
     it.command = { command: 'loom.review.openFile', title: '打开对比', arguments: [group.repo, f.path] };
@@ -1255,7 +1267,7 @@ class ReviewView {
 
   // docInfo maps a document to {abs, repo, rel, ref, side}: git: documents
   // are a commit's version, file documents the working tree.
-  docInfo(doc) {
+  docInfo(doc, repos, compares) {
     const uri = doc.uri;
     let abs;
     let ref = '';
@@ -1273,9 +1285,9 @@ class ReviewView {
     } else {
       return null;
     }
-    const repo = model.repoOf(this.knownRepos(), abs);
+    const repo = model.repoOf(repos || this.knownRepos(), abs);
     if (!repo) return null;
-    return { abs, repo, rel: model.relPath(repo, abs), ref, side: model.docSide(ref, this.compares()) };
+    return { abs, repo, rel: model.relPath(repo, abs), ref, side: model.docSide(ref, compares || this.compares()) };
   }
 
   provideCommentingRanges(doc) {
@@ -1343,61 +1355,197 @@ class ReviewView {
     return new vscode.Range(s, 0, e, doc.lineCount ? doc.lineAt(e).text.length : 0);
   }
 
-  renderComments() {
-    if (!this.controller) return;
+  putNoteThread(doc, docUri, n, mr, mrCompare, seen) {
+    // RV-08: an outdated thread no longer sits on lines that now hold
+    // other code: it moves to the top of the file and shows the code it
+    // was written on.
+    const range = n.outdated ? this.docRange(doc, 1, 1) : this.docRange(doc, n.startLine, n.endLine);
+    const key = `${docUri}#note:${n.id}`;
+    if (seen) seen.add(key);
+    const label = model.noteLabel(n);
+    const contextValue = model.noteContext(n, mr, mrCompare);
+    const state = n.status === 'resolved' ? vscode.CommentThreadState.Resolved : vscode.CommentThreadState.Unresolved;
+    const code = n.outdated ? model.anchorBlock(n) : '';
+    const msgs = n.messages || [];
+    const sig = JSON.stringify([
+      range.start.line, range.start.character, range.end.line, range.end.character,
+      label, contextValue, state, code,
+      msgs.map((m) => [m.author || '', m.cliName || '', String(m.body || ''), m.at || '']),
+    ]);
+    let ui = this.ui.get(key);
+    let info;
+    if (!ui) {
+      ui = this.controller.createCommentThread(doc.uri, range, []);
+      info = { kind: 'note', id: n.id, sig: '' };
+      this.uiInfo.set(ui, info);
+      this.ui.set(key, ui);
+    } else {
+      info = this.uiInfo.get(ui);
+      if (!info) {
+        info = { kind: 'note', id: n.id, sig: '' };
+        this.uiInfo.set(ui, info);
+      }
+      if (info.sig === sig) return;
+    }
+    ui.range = range;
+    ui.canReply = true;
+    ui.label = label;
+    ui.contextValue = contextValue;
+    ui.state = state;
+    if (ui.comments.length === 0) {
+      ui.collapsibleState = n.status === 'resolved' ? vscode.CommentThreadCollapsibleState.Collapsed : vscode.CommentThreadCollapsibleState.Expanded;
+    }
+    const rendered = msgs.map((m, i) => this.comment(m, `${n.id}:${i}`));
+    ui.comments = code ? [{ body: new vscode.MarkdownString(code), mode: vscode.CommentMode.Preview, author: { name: '原代码' }, contextValue: `${n.id}:anchor` }].concat(rendered) : rendered;
+    info.sig = sig;
+  }
+
+  putMrThread(doc, docUri, t, seen) {
+    const range = this.docRange(doc, t.startLine, t.endLine);
+    const key = `${docUri}#mr:${t.id}`;
+    if (seen) seen.add(key);
+    const label = `MR · ${t.status === 'resolved' ? '已解决' : '未解决'}${t.outdated ? ' · 已过时' : ''}`;
+    const contextValue = `mrThread ${t.status === 'resolved' ? 'resolved' : 'unresolved'}`;
+    const state = t.status === 'resolved' ? vscode.CommentThreadState.Resolved : vscode.CommentThreadState.Unresolved;
+    const comments = t.comments || [];
+    const sig = JSON.stringify([
+      range.start.line, range.start.character, range.end.line, range.end.character,
+      label, contextValue, state,
+      comments.map((c) => [c.author || '', String(c.body || ''), c.at || '']),
+    ]);
+    let ui = this.ui.get(key);
+    let info;
+    if (!ui) {
+      ui = this.controller.createCommentThread(doc.uri, range, []);
+      info = { kind: 'mr', id: t.id, sig: '' };
+      this.uiInfo.set(ui, info);
+      this.ui.set(key, ui);
+    } else {
+      info = this.uiInfo.get(ui);
+      if (!info) {
+        info = { kind: 'mr', id: t.id, sig: '' };
+        this.uiInfo.set(ui, info);
+      }
+      if (info.sig === sig) return;
+    }
+    ui.range = range;
+    ui.canReply = true;
+    ui.label = label;
+    ui.contextValue = contextValue;
+    ui.state = state;
+    if (ui.comments.length === 0) {
+      ui.collapsibleState = t.status === 'resolved' ? vscode.CommentThreadCollapsibleState.Collapsed : vscode.CommentThreadCollapsibleState.Expanded;
+    }
+    ui.comments = comments.map((c) => ({
+      body: new vscode.MarkdownString(c.body), mode: vscode.CommentMode.Preview, author: { name: c.author },
+      label: 'MR', timestamp: c.at ? new Date(c.at) : undefined,
+    }));
+    info.sig = sig;
+  }
+
+  disposeDocumentComments(doc) {
+    if (!doc || !doc.uri || !this.ui.size) return;
+    const prefix = `${doc.uri.toString()}#`;
+    for (const [key, ui] of this.ui) {
+      if (key.startsWith(prefix)) {
+        ui.dispose();
+        this.ui.delete(key);
+      }
+    }
+  }
+
+  renderDocumentComments(doc) {
+    if (!this.controller || !doc || !doc.uri) return;
+    const notes = this.docNotes();
+    const mr = this.mr;
+    const mrInline = mr ? this.mrData.inline : [];
+    if (!notes.length && !mrInline.length) {
+      this.disposeDocumentComments(doc);
+      return;
+    }
+    const info = this.docInfo(doc);
+    if (!info) {
+      this.disposeDocumentComments(doc);
+      return;
+    }
+    const docUri = doc.uri.toString();
+    const prefix = `${docUri}#`;
     const seen = new Set();
-    const put = (doc, key, kind, id, range, fill) => {
-      seen.add(key);
-      let ui = this.ui.get(key);
-      if (!ui) {
-        ui = this.controller.createCommentThread(doc.uri, range, []);
-        this.uiInfo.set(ui, { kind, id });
-        this.ui.set(key, ui);
+    const mrCompare = this.mrCompare();
+    for (const n of notes) {
+      if (model.noteOnDocument(n, info.abs, info.ref)) {
+        this.putNoteThread(doc, docUri, n, mr, mrCompare, seen);
       }
-      ui.range = range;
-      ui.canReply = true;
-      fill(ui);
-    };
-    for (const doc of vscode.workspace.textDocuments) {
-      const info = this.docInfo(doc);
-      if (!info) continue;
-      for (const n of this.docNotes()) {
-        if (!model.noteOnDocument(n, info.abs, info.ref)) continue;
-        // RV-08: an outdated thread no longer sits on lines that now hold
-        // other code: it moves to the top of the file and shows the code it
-        // was written on.
-        const range = n.outdated ? this.docRange(doc, 1, 1) : this.docRange(doc, n.startLine, n.endLine);
-        put(doc, `${doc.uri.toString()}#note:${n.id}`, 'note', n.id, range, (ui) => {
-          ui.label = model.noteLabel(n);
-          ui.contextValue = model.noteContext(n, this.mr, this.mrCompare());
-          ui.state = n.status === 'resolved' ? vscode.CommentThreadState.Resolved : vscode.CommentThreadState.Unresolved;
-          if (ui.comments.length === 0) {
-            ui.collapsibleState = n.status === 'resolved' ? vscode.CommentThreadCollapsibleState.Collapsed : vscode.CommentThreadCollapsibleState.Expanded;
-          }
-          const msgs = n.messages.map((m, i) => this.comment(m, `${n.id}:${i}`));
-          const code = n.outdated ? model.anchorBlock(n) : '';
-          ui.comments = code ? [{ body: new vscode.MarkdownString(code), mode: vscode.CommentMode.Preview, author: { name: '原代码' }, contextValue: `${n.id}:anchor` }].concat(msgs) : msgs;
-        });
-      }
-      const mr = this.mr;
-      if (!mr || mr.repo !== info.repo) continue;
+    }
+    if (mr && mr.repo === info.repo && mrInline.length) {
       const g = this.groups.find((x) => x.repo === mr.repo && x.compare);
       const onVersion = g && ((info.side === 'old' && info.ref === g.compare.base) || (info.side === 'new' && info.ref === g.compare.head));
-      if (!onVersion) continue;
-      for (const t of this.mrData.inline) {
-        if (!model.mrThreadOnDocument(t, mr.repo, info.abs, info.side)) continue;
-        put(doc, `${doc.uri.toString()}#mr:${t.id}`, 'mr', t.id, this.docRange(doc, t.startLine, t.endLine), (ui) => {
-          ui.label = `MR · ${t.status === 'resolved' ? '已解决' : '未解决'}${t.outdated ? ' · 已过时' : ''}`;
-          ui.contextValue = `mrThread ${t.status === 'resolved' ? 'resolved' : 'unresolved'}`;
-          ui.state = t.status === 'resolved' ? vscode.CommentThreadState.Resolved : vscode.CommentThreadState.Unresolved;
-          if (ui.comments.length === 0) {
-            ui.collapsibleState = t.status === 'resolved' ? vscode.CommentThreadCollapsibleState.Collapsed : vscode.CommentThreadCollapsibleState.Expanded;
+      if (onVersion) {
+        for (const t of mrInline) {
+          if (model.mrThreadOnDocument(t, mr.repo, info.abs, info.side)) {
+            this.putMrThread(doc, docUri, t, seen);
           }
-          ui.comments = t.comments.map((c) => ({
-            body: new vscode.MarkdownString(c.body), mode: vscode.CommentMode.Preview, author: { name: c.author },
-            label: 'MR', timestamp: c.at ? new Date(c.at) : undefined,
-          }));
-        });
+        }
+      }
+    }
+    for (const [key, ui] of this.ui) {
+      if (key.startsWith(prefix) && !seen.has(key)) {
+        ui.dispose();
+        this.ui.delete(key);
+      }
+    }
+  }
+
+  renderComments() {
+    if (!this.controller) return;
+    const notes = this.docNotes();
+    const mr = this.mr;
+    const mrInline = mr ? this.mrData.inline : [];
+    if (!notes.length && !mrInline.length) {
+      if (this.ui.size) {
+        for (const ui of this.ui.values()) ui.dispose();
+        this.ui.clear();
+      }
+      return;
+    }
+    const notesByDoc = new Map();
+    for (const n of notes) {
+      const k = `${model.joinPath(n.repo, n.path)}\0${n.ref || ''}`;
+      let list = notesByDoc.get(k);
+      if (!list) { list = []; notesByDoc.set(k, list); }
+      list.push(n);
+    }
+    const mrGroup = mr && mrInline.length ? this.groups.find((x) => x.repo === mr.repo && x.compare) : null;
+    let mrByDoc = null;
+    if (mrGroup) {
+      mrByDoc = new Map();
+      for (const t of mrInline) {
+        const k = `${model.joinPath(mr.repo, t.path)}\0${t.side}`;
+        let list = mrByDoc.get(k);
+        if (!list) { list = []; mrByDoc.set(k, list); }
+        list.push(t);
+      }
+    }
+    const repos = this.knownRepos();
+    const compares = this.compares();
+    const mrCompare = this.mrCompare();
+    const seen = new Set();
+    for (const doc of vscode.workspace.textDocuments) {
+      const info = this.docInfo(doc, repos, compares);
+      if (!info) continue;
+      const docUri = doc.uri.toString();
+      const docNotes = notesByDoc.get(`${info.abs}\0${info.ref || ''}`);
+      if (docNotes) {
+        for (const n of docNotes) this.putNoteThread(doc, docUri, n, mr, mrCompare, seen);
+      }
+      if (mrByDoc && mr.repo === info.repo) {
+        const onVersion = (info.side === 'old' && info.ref === mrGroup.compare.base) || (info.side === 'new' && info.ref === mrGroup.compare.head);
+        if (onVersion) {
+          const docMr = mrByDoc.get(`${info.abs}\0${info.side}`);
+          if (docMr) {
+            for (const t of docMr) this.putMrThread(doc, docUri, t, seen);
+          }
+        }
       }
     }
     for (const [key, ui] of this.ui) {
@@ -1741,7 +1889,6 @@ class ReviewView {
     }
     await this.loadMR();
     await this.loadNotes();
-    this.renderComments();
   }
 
   submitReview() {
@@ -1787,8 +1934,6 @@ class ReviewView {
       return;
     }
     await this.loadMR();
-    this.changed.fire();
-    this.renderComments();
   }
 
   async mrResolve(arg, resolved) {
@@ -1801,8 +1946,6 @@ class ReviewView {
       return;
     }
     await this.loadMR();
-    this.changed.fire();
-    this.renderComments();
   }
 
   async revealNote(id) {
@@ -1920,8 +2063,8 @@ function activate(context, deps) {
   for (const [id, fn] of Object.entries(commands)) {
     context.subscriptions.push(vscode.commands.registerCommand(id, fn));
   }
-  context.subscriptions.push(vscode.workspace.onDidOpenTextDocument(() => rv.renderComments()));
-  context.subscriptions.push(vscode.workspace.onDidCloseTextDocument(() => rv.renderComments()));
+  context.subscriptions.push(vscode.workspace.onDidOpenTextDocument((doc) => rv.renderDocumentComments(doc)));
+  context.subscriptions.push(vscode.workspace.onDidCloseTextDocument((doc) => rv.disposeDocumentComments(doc)));
   context.subscriptions.push(vscode.workspace.onDidSaveTextDocument(() => rv.scheduleRefresh()));
   context.subscriptions.push(vscode.window.onDidChangeWindowState((s) => {
     if (s.focused) loadNotesSoon();
@@ -1932,7 +2075,7 @@ function activate(context, deps) {
   let notesTimer = null;
   const loadNotesSoon = () => {
     clearTimeout(notesTimer);
-    notesTimer = setTimeout(() => rv.loadNotes(), 500);
+    notesTimer = setTimeout(() => rv.loadNotes(true), 500);
   };
   context.subscriptions.push({ dispose: () => clearTimeout(notesTimer) });
   rv.gitApi().then((git) => {

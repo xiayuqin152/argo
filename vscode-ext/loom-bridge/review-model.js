@@ -120,18 +120,22 @@ function buildTree(files, layout) {
   const finish = (node) => [...node.children.values()].map((c) => {
     if (c.kind !== 'dir') return c;
     let d = c;
-    while (d.children.size === 1 && [...d.children.values()][0].kind === 'dir') {
-      const only = [...d.children.values()][0];
+    while (d.children.size === 1) {
+      const only = d.children.values().next().value;
+      if (only.kind !== 'dir') break;
       d = { kind: 'dir', name: d.name + '/' + only.name, path: only.path, children: only.children };
     }
-    return { kind: 'dir', name: d.name, path: d.path, children: finish(d) };
+    const children = finish(d);
+    let fileCount = 0;
+    for (const ch of children) fileCount += ch.kind === 'file' ? 1 : ch.fileCount;
+    return { kind: 'dir', name: d.name, path: d.path, children, fileCount };
   }).sort((a, b) => (a.kind !== b.kind ? (a.kind === 'dir' ? -1 : 1) : a.name.localeCompare(b.name)));
   return finish(root);
 }
 
 function countFiles(nodes) {
   let n = 0;
-  for (const x of nodes) n += x.kind === 'file' ? 1 : countFiles(x.children);
+  for (const x of nodes) n += x.kind === 'file' ? 1 : (typeof x.fileCount === 'number' ? x.fileCount : countFiles(x.children));
   return n;
 }
 
@@ -328,7 +332,11 @@ function docSide(ref, compares) {
 }
 
 function joinPath(repo, rel) {
-  return String(repo).replace(/\/+$/, '') + '/' + String(rel).replace(/^\/+/, '');
+  let a = String(repo);
+  while (a.endsWith('/')) a = a.slice(0, -1);
+  let b = String(rel);
+  while (b.startsWith('/')) b = b.slice(1);
+  return a + '/' + b;
 }
 
 function relPath(repo, abs) {

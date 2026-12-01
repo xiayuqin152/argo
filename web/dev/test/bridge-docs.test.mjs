@@ -289,3 +289,77 @@ test('startup appearance: cancelling one window does not cancel another window',
   assert.equal(b.sent.at(-1).result.appearance, 'light');
   a.close(); b.close();
 });
+
+test('socket framer handles split chunks, Buffer chunks, and stops if socket disconnects mid-chunk', async () => {
+  const x = await loadBridge();
+  const payload = JSON.stringify({ type: 'editor_status', id: 701 }) + '\n' + JSON.stringify({ type: 'editor_status', id: 702 }) + '\n';
+  // Split first line across 3 string chunks + a Buffer chunk.
+  x.sock.emit('data', payload.slice(0, 10));
+  x.sock.emit('data', payload.slice(10, 22));
+  x.sock.emit('data', Buffer.from(payload.slice(22)));
+  await sleep(10);
+  assert.deepEqual(x.sent.map((m) => m.id), [701, 702]);
+  x.sent.length = 0;
+
+  // If onLine closes/disconnects the socket, subsequent lines in the same chunk must not run.
+  const two = JSON.stringify({ type: 'editor_status', id: 703, appearance: 'light' }) + '\n' + JSON.stringify({ type: 'editor_status', id: 704 }) + '\n';
+  x.sock.emit('close');
+  x.sock.emit('data', two);
+  await sleep(10);
+  assert.equal(x.sent.length, 0);
+  x.close();
+});
+
+test('FS watcher short-circuits clean/unopened URIs, deduplicates in-flight bursts, and does not block on undismissed toast', async () => {
+  let cleanToStrings = 0;
+  const cleanDoc = textDoc('/repo/clean.go', 'x\n');
+  cleanDoc.uri.toString = () => { cleanToStrings++; return 'file:///repo/clean.go'; };
+  const dirtyDoc = textDoc('/repo/dirty.go', 'mine\n', { dirty: true });
+  const disk = { '/repo/dirty.go': 'mine\n' };
+  const x = await loadBridge({ textDocuments: [cleanDoc, dirtyDoc], disk });
+
+  // Unopened or clean files do not call uri.toString() or readFile.
+  let probeToStrings = 0;
+  const probeUri = { scheme: 'file', fsPath: '/repo/clean.go', toString: () => { probeToStrings++; return 'file:///repo/clean.go'; } };
+  x.on.diskChange(probeUri);
+  assert.equal(probeToStrings, 0);
+  assert.equal(cleanToStrings, 0);
+  assert.equal(x.reads.length, 0);
+
+  // Burst of diskChanged while readFile is slow: deduplicates and reruns once to catch later edit.
+  let releaseRead;
+  let readCalls = 0;
+  const origRead = x.vscode.workspace.fs.readFile;
+  x.vscode.workspace.fs.readFile = async (uri) => {
+    readCalls++;
+    if (readCalls === 1) {
+      await new Promise((r) => { releaseRead = r; });
+      throw new Error('transient rename gap');
+    }
+    return origRead(uri);
+  };
+  let resolveToast;
+  x.vscode.window.showWarningMessage = async (text, ...items) => {
+    x.warnings.push({ text, items });
+    return new Promise((r) => { resolveToast = r; });
+  };
+  x.on.diskChange(dirtyDoc.uri);
+  disk['/repo/dirty.go'] = 'agent v2\n';
+  for (let i = 0; i < 10; i++) x.on.diskChange(dirtyDoc.uri);
+  releaseRead();
+  await sleep(15);
+  assert.equal(readCalls, 2, 'transient readFile error preserved queued rerun and collapsed burst into 1 rerun');
+  assert.equal(x.warnings.length, 1);
+
+  // While the first toast is STILL undismissed, save (resolves conflict), edit again, and agent writes again.
+  dirtyDoc.isDirty = false;
+  x.on.save(dirtyDoc);
+  await sleep(5);
+  dirtyDoc.isDirty = true;
+  disk['/repo/dirty.go'] = 'agent v3\n';
+  x.on.diskChange(dirtyDoc.uri);
+  await sleep(15);
+  assert.equal(x.warnings.length, 2, 'undismissed toast must not block subsequent conflict checks');
+  resolveToast?.();
+  x.close();
+});

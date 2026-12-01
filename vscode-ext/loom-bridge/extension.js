@@ -77,7 +77,7 @@ const SYMBOL_KINDS = {
 };
 
 let socket = null;
-let buffer = '';
+let bufferParts = [];
 let nextId = 1;
 const pending = new Map();
 let retryDelay = 500;
@@ -159,7 +159,7 @@ function connect() {
   s.setEncoding('utf8');
   s.on('connect', () => {
     socket = s;
-    buffer = '';
+    bufferParts = [];
     retryDelay = 500;
     log(`connected to ${socketPath}`);
     write(hello());
@@ -173,19 +173,33 @@ function connect() {
   });
   s.on('data', (chunk) => {
     if (socket !== s) return;
-    buffer += chunk;
+    const str = typeof chunk === 'string' ? chunk : String(chunk);
+    let start = 0;
     let i;
-    while ((i = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, i);
-      buffer = buffer.slice(i + 1);
-      if (line.trim()) onLine(line);
+    while ((i = str.indexOf('\n', start)) >= 0) {
+      const piece = str.slice(start, i);
+      let line;
+      if (bufferParts.length) {
+        bufferParts.push(piece);
+        line = bufferParts.join('');
+        bufferParts = [];
+      } else {
+        line = piece;
+      }
+      start = i + 1;
+      if (line.trim()) {
+        onLine(line);
+        if (socket !== s) return;
+      }
     }
+    if (start < str.length) bufferParts.push(start === 0 ? str : str.slice(start));
   });
   s.on('error', (err) => log(`socket error: ${err.message}`));
   s.on('close', () => {
     if (socket === s) {
       cancelAppearanceWaits();
       socket = null;
+      bufferParts = [];
       log('disconnected');
     }
     for (const [, p] of pending) p.resolve(undefined, 'Argo：与 Argo 的连接已断开');
@@ -334,6 +348,7 @@ const writers = new Map(); // document path → {w: {run, cwd} | null, at}
 const writerLookups = new Map();
 const drifts = new Map(); // document path → {named, files: Map(abs → checkFiles entry), at}
 const driftChecks = new Map();
+const driftPending = new Set();
 const answered = new Map(); // document path → stamp of its latest changed answer
 const rendered = new Map(); // document path → the stamp its last render used
 const wantRefresh = new Set(); // documents rendered before an answer was there
@@ -346,6 +361,12 @@ function landed(docPath, changed) {
   if (!changed) return;
   answered.set(docPath, ++stamps);
   if (wantRefresh.delete(docPath)) refreshPreview(docPath, 3);
+}
+
+function ensureWriter(docPath) {
+  const hit = writers.get(docPath);
+  if (hit && Date.now() - hit.at <= WRITER_TTL[hit.w ? 'found' : 'none']) return Promise.resolve(hit.w);
+  return lookupWriter(docPath);
 }
 
 function lookupWriter(docPath) {
@@ -373,15 +394,22 @@ async function documentText(docPath) {
 // checkDrift compares every file the document's code spans link to with a
 // line number (resolved as the render resolves them) with the version the
 // report read it at: the one it names, else inferred from its mtime.
-function checkDrift(docPath) {
+function checkDrift(docPath, shared) {
   if (driftChecks.has(docPath)) return driftChecks.get(docPath);
   const check = (async () => {
-    const [text, stat] = await Promise.all([documentText(docPath), fs.promises.stat(docPath)]);
+    const getText = shared && shared.getText ? shared.getText : () => documentText(docPath);
+    const linkCache = (shared && shared.linkCache) || {};
+    const [text, stat] = await Promise.all([getText(), fs.promises.stat(docPath)]);
     const versions = reportVersion.reportVersions(text);
     const env = { currentDocument: { fsPath: docPath } };
     const files = new Set();
+    const seenSpans = new Set();
     for (const m of text.matchAll(/`+([^`\n]+?)`+/g)) {
-      const link = markdown.fileLink(m[1].trim(), env, markdownLinks);
+      const span = m[1].trim();
+      if (!span || seenSpans.has(span)) continue;
+      seenSpans.add(span);
+      if (!/:\d/.test(span)) continue;
+      const link = markdown.fileLink(span, env, markdownLinks, linkCache);
       if (link && link.line) files.add(link.path);
     }
     const checked = files.size ? await reportVersion.checkFiles({ versions, before: stat.mtimeMs }, [...files]) : new Map();
@@ -404,20 +432,23 @@ function checkDrift(docPath) {
 // files stay path links and are not asked. A lookup that fails is left out
 // (plain text) and the document is checked once more a little later.
 const symbolChecks = new Map();
+const symbolPending = new Set();
 const symbolSets = new Map(); // document path → {hits: Map(span → matches), at}
 const SYMBOL_TTL = 60000;
 const MAX_DOC_SYMBOLS = 200; // distinct spans asked per document
 const SYMBOL_ASKS = 4; // concurrent index requests
 const SYMBOL_RETRY = 5000;
-function checkSymbols(docPath, retry = true) {
+function checkSymbols(docPath, retry = true, shared) {
   if (symbolChecks.has(docPath)) return symbolChecks.get(docPath);
   const check = (async () => {
     if (!connected()) throw new Error('未连接到 Argo');
+    const getText = shared && shared.getText ? shared.getText : () => documentText(docPath);
+    const linkCache = (shared && shared.linkCache) || {};
     const env = { currentDocument: { fsPath: docPath } };
     const spans = new Map();
-    for (const m of (await documentText(docPath)).matchAll(/`+([^`\n]+?)`+/g)) {
+    for (const m of (await getText()).matchAll(/`+([^`\n]+?)`+/g)) {
       const sym = markdown.codeSymbol(m[1].trim());
-      if (sym && !spans.has(sym.key) && spans.size < MAX_DOC_SYMBOLS && !markdown.fileLink(sym.key, env, markdownLinks)) spans.set(sym.key, sym);
+      if (sym && !spans.has(sym.key) && spans.size < MAX_DOC_SYMBOLS && !markdown.fileLink(sym.key, env, markdownLinks, linkCache)) spans.set(sym.key, sym);
     }
     const hits = new Map();
     const queue = [...spans.values()];
@@ -451,8 +482,30 @@ function checkSymbols(docPath, retry = true) {
 function prepareLinks(docPath) {
   const fresh = (hit, ttl) => hit && Date.now() - hit.at <= ttl;
   const w = writers.get(docPath);
-  if (fresh(w, WRITER_TTL[w && w.w ? 'found' : 'none']) && fresh(drifts.get(docPath), DRIFT_TTL) && fresh(symbolSets.get(docPath), SYMBOL_TTL)) return Promise.resolve();
-  const ready = lookupWriter(docPath).then(() => Promise.all([checkDrift(docPath), checkSymbols(docPath)]));
+  const wFresh = fresh(w, WRITER_TTL[w && w.w ? 'found' : 'none']);
+  const dFresh = fresh(drifts.get(docPath), DRIFT_TTL);
+  const sFresh = fresh(symbolSets.get(docPath), SYMBOL_TTL);
+  if (wFresh && dFresh && sFresh) return Promise.resolve();
+  let textPromise = null;
+  const shared = {
+    getText: () => (textPromise || (textPromise = documentText(docPath))),
+    linkCache: {},
+  };
+  const needDrift = !dFresh && !driftChecks.has(docPath) && !driftPending.has(docPath);
+  const needSymbols = !sFresh && !symbolChecks.has(docPath) && !symbolPending.has(docPath);
+  if (needDrift) driftPending.add(docPath);
+  if (needSymbols) symbolPending.add(docPath);
+  const ready = ensureWriter(docPath).then(() => {
+    if (needDrift) driftPending.delete(docPath);
+    if (needSymbols) symbolPending.delete(docPath);
+    return Promise.all([
+      dFresh ? undefined : checkDrift(docPath, shared),
+      sFresh ? undefined : checkSymbols(docPath, true, shared),
+    ]);
+  }).finally(() => {
+    if (needDrift) driftPending.delete(docPath);
+    if (needSymbols) symbolPending.delete(docPath);
+  });
   return Promise.race([ready, new Promise((r) => setTimeout(r, PREVIEW_WAIT))]);
 }
 
@@ -483,7 +536,11 @@ const markdownLinks = {
     const hit = drifts.get(docPath);
     if (!hit || Date.now() - hit.at > DRIFT_TTL) {
       wantRefresh.add(docPath);
-      lookupWriter(docPath).then(() => checkDrift(docPath));
+      if (!driftChecks.has(docPath) && !driftPending.has(docPath)) {
+        driftPending.add(docPath);
+        ensureWriter(docPath).then(() => { driftPending.delete(docPath); return checkDrift(docPath); })
+          .finally(() => driftPending.delete(docPath));
+      }
     }
     rendered.set(docPath, answered.get(docPath));
     return hit ? { named: hit.named, d: hit.files.get(abs) } : undefined;
@@ -494,7 +551,11 @@ const markdownLinks = {
     const hit = symbolSets.get(docPath);
     if (!hit || Date.now() - hit.at > SYMBOL_TTL) {
       wantRefresh.add(docPath);
-      lookupWriter(docPath).then(() => checkSymbols(docPath));
+      if (!symbolChecks.has(docPath) && !symbolPending.has(docPath)) {
+        symbolPending.add(docPath);
+        ensureWriter(docPath).then(() => { symbolPending.delete(docPath); return checkSymbols(docPath); })
+          .finally(() => symbolPending.delete(docPath));
+      }
     }
     rendered.set(docPath, answered.get(docPath));
     return hit ? hit.hits.get(sym.key) : undefined;
@@ -574,23 +635,70 @@ async function saveDone(doc) {
   } catch (e) { log(`saved bytes of ${doc.uri.fsPath}: ${e.message}`); }
   s.open();
 }
-async function diskChanged(uri) {
-  const key = uri.toString();
-  const doc = (vscode.workspace.textDocuments || []).find((d) => d.uri.toString() === key);
-  if (!doc || !doc.isDirty || !isFileLike(doc.uri) || conflicts.has(key)) return;
-  while (saving.has(key)) await saving.get(key).gate;
-  let disk, mine;
-  try { disk = hashOf(Buffer.from(await vscode.workspace.fs.readFile(doc.uri))); } catch { return; }
-  try { mine = hashOf(await bytesOf(doc)); } catch (e) { log(`conflict check of ${doc.uri.fsPath}: ${e.message}`); return; }
-  if (disk === mine || !doc.isDirty || conflicts.has(key) || (ownWrites.get(key) || []).flat().includes(disk)) return;
-  conflicts.set(key, doc.uri.fsPath);
-  write({ type: 'conflict', path: doc.uri.fsPath, on: true });
-  const name = path.basename(doc.uri.fsPath);
-  const pick = await vscode.window.showWarningMessage(
-    `${name} 在磁盘上被 Agent 或其它程序改过，而你这里有未保存的改动。保存时选「覆盖」会丢掉磁盘上的那份改动；先对比再决定。`, '对比');
-  if (pick === '对比') compareWithDisk(doc.uri);
+const diskChecking = new Map(); // uri string -> boolean (rerun requested while in flight)
+function findDirtyDoc(uri) {
+  if (!isFileLike(uri)) return null;
+  const docs = vscode.workspace.textDocuments;
+  if (!docs || !docs.length) return null;
+  const scheme = uri.scheme, fsPath = uri.fsPath;
+  let key = null;
+  for (let i = 0; i < docs.length; i++) {
+    const d = docs[i];
+    if (!d.isDirty || d.uri.scheme !== scheme || d.uri.fsPath !== fsPath) continue;
+    if (key === null) key = uri.toString();
+    if (d.uri.toString() === key) return { doc: d, key };
+  }
+  return null;
+}
+function diskChanged(uri) {
+  const hit = findDirtyDoc(uri);
+  if (!hit) return;
+  const { doc, key } = hit;
+  if (conflicts.has(key)) return;
+  if (diskChecking.has(key)) {
+    diskChecking.set(key, true);
+    return;
+  }
+  diskChecking.set(key, false);
+  checkDiskConflict(uri, doc, key);
+}
+async function checkDiskConflict(uri, doc, key) {
+  let showConflictDoc = null;
+  try {
+    while (true) {
+      diskChecking.set(key, false);
+      if (!doc.isDirty || conflicts.has(key)) break;
+      while (saving.has(key)) await saving.get(key).gate;
+      if (!doc.isDirty || conflicts.has(key)) break;
+      let disk, mine;
+      let ok = true;
+      try { disk = hashOf(Buffer.from(await vscode.workspace.fs.readFile(doc.uri))); } catch { ok = false; }
+      if (ok) {
+        try { mine = hashOf(await bytesOf(doc)); } catch (e) { log(`conflict check of ${doc.uri.fsPath}: ${e.message}`); ok = false; }
+      }
+      if (ok && disk !== mine && doc.isDirty && !conflicts.has(key) && !(ownWrites.get(key) || []).flat().includes(disk)) {
+        conflicts.set(key, doc.uri.fsPath);
+        write({ type: 'conflict', path: doc.uri.fsPath, on: true });
+        showConflictDoc = doc;
+        break;
+      }
+      if (!diskChecking.get(key)) break;
+      const next = findDirtyDoc(uri);
+      if (!next) break;
+      doc = next.doc;
+    }
+  } finally {
+    diskChecking.delete(key);
+  }
+  if (showConflictDoc) {
+    const name = path.basename(showConflictDoc.uri.fsPath);
+    const pick = await vscode.window.showWarningMessage(
+      `${name} 在磁盘上被 Agent 或其它程序改过，而你这里有未保存的改动。保存时选「覆盖」会丢掉磁盘上的那份改动；先对比再决定。`, '对比');
+    if (pick === '对比') compareWithDisk(showConflictDoc.uri);
+  }
 }
 function conflictResolved(doc) {
+  if (!conflicts.size) return;
   const key = doc.uri.toString();
   if (!conflicts.delete(key)) return;
   write({ type: 'conflict', path: doc.uri.fsPath, on: false });
@@ -1057,9 +1165,11 @@ async function activate(context) {
     reportSelection(editor);
   }));
   if (vscode.workspace.onDidChangeTextDocument) context.subscriptions.push(vscode.workspace.onDidChangeTextDocument((e) => {
-    if (!e.document.isDirty) conflictResolved(e.document); // reverted or reloaded
-    const s = saving.get(e.document.uri.toString());
-    if (s && s.texts.length < SAVE_TEXTS) s.texts.push(e.document.getText());
+    if (conflicts.size && !e.document.isDirty) conflictResolved(e.document); // reverted or reloaded
+    if (saving.size) {
+      const s = saving.get(e.document.uri.toString());
+      if (s && s.texts.length < SAVE_TEXTS) s.texts.push(e.document.getText());
+    }
     const editor = vscode.window.activeTextEditor;
     if (editor?.document === e.document) {
       reportContext(editor);
@@ -1124,9 +1234,12 @@ async function activate(context) {
   }));
   context.subscriptions.push(vscode.workspace.onDidCloseTextDocument((doc) => {
     if (doc.uri.scheme === DIFF_SCHEME) diffContent.delete(doc.uri.path);
-    outlines.delete(doc.uri.toString());
-    ownWrites.delete(doc.uri.toString());
-    saving.get(doc.uri.toString())?.open();
+    let key = null;
+    const getKey = () => (key === null ? (key = doc.uri.toString()) : key);
+    if (outlines.size) outlines.delete(getKey());
+    if (ownWrites.size) ownWrites.delete(getKey());
+    if (saving.size) saving.get(getKey())?.open();
+    if (diskChecking.size && diskChecking.has(getKey())) diskChecking.set(getKey(), false);
     conflictResolved(doc);
     if (isFileLike(doc.uri)) reportContext(vscode.window.activeTextEditor?.document === doc ? null : vscode.window.activeTextEditor);
   }));
@@ -1152,6 +1265,7 @@ function deactivate() {
   clearTimeout(contextTimer); contextTimer = null;
   if (socket) socket.destroy();
   socket = null;
+  bufferParts = [];
 }
 
 module.exports = { activate, deactivate };

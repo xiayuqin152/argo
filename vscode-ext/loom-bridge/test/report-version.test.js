@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { reportVersions, checkFiles, driftTitle, git } = require('../report-version');
+const { reportVersions, repoOf, checkFiles, driftTitle, git } = require('../report-version');
 
 // BG194-01: the version a report's line numbers were read at is the reviewed
 // branch head or commit, never the integration base it names after 基于.
@@ -118,4 +118,38 @@ test('driftTitle names the version, the checkout, a missing commit, an inference
   assert.equal(driftTitle({ same: false, versions: [{ commit: 'c1aaaaaa', label: '提交' }], head: 'c1aaaaaa' }), '报告的行号基于 c1aaaaaa（提交），这个文件在检出里有未提交的改动，行号可能已变');
   assert.equal(driftTitle({ same: false, gone: true, versions: [v('提交')], head: 'h' }), '这个文件已不在检出里');
   assert.equal(driftTitle({ same: false, versions: [], head: 'h' }), ''); // nothing to compare with
+});
+
+test('repoOf caches directory lookups and checkFiles deduplicates symlinked rels with bounded log concurrency', async (t) => {
+  const { dir, put, commit, abs } = repo(t);
+  const names = Array.from({ length: 12 }, (_, i) => `pkg/sub/f${i}.go`);
+  for (const p of names) put(p, `${p}\n`);
+  commit('init');
+  fs.symlinkSync(path.join(dir, 'repo'), path.join(dir, 'alias'));
+  fs.writeFileSync(path.join(dir, 'outside.go'), 'x\n');
+
+  const cache = new Map();
+  const r1 = repoOf(abs(names[0]), cache);
+  assert.equal(r1.rel, 'pkg/sub/f0.go');
+  assert.equal(cache.get(path.dirname(abs(names[0]))), path.join(dir, 'repo'));
+  assert.equal(repoOf(path.join(dir, 'outside.go'), cache), null);
+  assert.equal(cache.get(dir), null);
+
+  let active = 0, maxActive = 0;
+  const logRels = [];
+  const allFiles = names.map(abs).concat(path.join(dir, 'alias', names[0]));
+  const got = await checkFiles({ before: Date.parse('2026-11-05T00:00:00Z') }, allFiles, async (root, args, input) => {
+    if (args[0] === 'log') {
+      logRels.push(args.at(-1));
+      active++;
+      if (active > maxActive) maxActive = active;
+      await new Promise((r) => setTimeout(r, 15));
+      active--;
+    }
+    return git(root, args, input);
+  });
+  assert.equal(logRels.length, names.length, 'symlink alias shares git log with real path');
+  assert.ok(maxActive >= 2 && maxActive <= 6, `bounded concurrency: got maxActive=${maxActive}`);
+  assert.equal(got.get(abs(names[0])).same, true);
+  assert.equal(got.get(path.join(dir, 'alias', names[0])).same, true);
 });

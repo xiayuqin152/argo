@@ -19,29 +19,73 @@ const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return f
 // and the editor's folders (links.roots); the first existing file wins, and
 // when other roots have the same name the title says which one was taken. A render with no current document (PDF
 // export, markdown.api.render) gets no links.
-function fileLink(text, env, links) {
+function fileLink(text, env, links, cache) {
   const doc = env && env.currentDocument;
   if (!doc || typeof doc.fsPath !== 'string' || !links) return null;
   const ref = codePath(text);
   if (!ref) return null;
-  const candidates = [];
-  if (ref.path.startsWith('/')) candidates.push({ abs: ref.path });
-  else if (ref.path.startsWith('~/')) candidates.push({ abs: path.join(os.homedir(), ref.path.slice(2)) });
-  else {
-    candidates.push({ abs: path.join(path.dirname(doc.fsPath), ref.path), from: '文档所在目录' });
-    const writer = links.writer && links.writer(doc.fsPath);
-    if (writer && writer.cwd) candidates.push({ abs: path.join(writer.cwd, ref.path), writer, from: `${writer.run} 的检出` });
-    for (const root of (links.roots && links.roots()) || []) candidates.push({ abs: path.join(root, ref.path), from: '编辑器根目录' });
+  const checkFile = (abs) => {
+    if (!cache) return isFile(abs);
+    if (!cache.isFile) cache.isFile = new Map();
+    let ok = cache.isFile.get(abs);
+    if (ok === undefined) {
+      ok = isFile(abs);
+      cache.isFile.set(abs, ok);
+    }
+    return ok;
+  };
+  const getWriter = () => {
+    if (!links.writer) return undefined;
+    if (!cache) return links.writer(doc.fsPath);
+    if (!cache.writers) cache.writers = new Map();
+    if (!cache.writers.has(doc.fsPath)) cache.writers.set(doc.fsPath, links.writer(doc.fsPath));
+    return cache.writers.get(doc.fsPath);
+  };
+  const getRoots = () => {
+    if (!links.roots) return [];
+    if (!cache) return links.roots() || [];
+    if (!cache.roots) cache.roots = links.roots() || [];
+    return cache.roots;
+  };
+  const pathKey = cache ? `${doc.fsPath}\0${ref.path}` : null;
+  let resolved;
+  if (cache) {
+    if (!cache.resolved) cache.resolved = new Map();
+    if (cache.resolved.has(pathKey)) resolved = cache.resolved.get(pathKey);
   }
-  const found = candidates.filter((c) => isFile(c.abs));
-  const hit = found[0];
-  if (!hit) return null;
-  const others = [...new Set(found.slice(1).filter((c) => c.abs !== hit.abs).map((c) => c.from))];
-  const also = others.length ? `（另有 ${others.length} 处同名：${others.join('、')}）` : '';
+  if (resolved === undefined) {
+    const candidates = [];
+    if (ref.path.startsWith('/')) candidates.push({ abs: ref.path });
+    else if (ref.path.startsWith('~/')) candidates.push({ abs: path.join(os.homedir(), ref.path.slice(2)) });
+    else {
+      candidates.push({ abs: path.join(path.dirname(doc.fsPath), ref.path), from: '文档所在目录' });
+      const writer = getWriter();
+      if (writer && writer.cwd) candidates.push({ abs: path.join(writer.cwd, ref.path), writer, from: `${writer.run} 的检出` });
+      for (const root of getRoots()) candidates.push({ abs: path.join(root, ref.path), from: '编辑器根目录' });
+    }
+    const seenAbs = new Set();
+    const found = [];
+    for (const c of candidates) {
+      if (seenAbs.has(c.abs)) continue;
+      seenAbs.add(c.abs);
+      if (checkFile(c.abs)) found.push(c);
+    }
+    const hit = found[0];
+    if (!hit) {
+      resolved = null;
+    } else {
+      const others = [...new Set(found.slice(1).map((c) => c.from))];
+      const also = others.length ? `（另有 ${others.length} 处同名：${others.join('、')}）` : '';
+      const source = hit.writer ? `按 ${hit.writer.run} 的检出解析（${hit.writer.cwd}）${also}\n`
+        : also ? `按${hit.from}解析${also}\n` : '';
+      resolved = { abs: hit.abs, source, baseHref: hrefTo(doc.fsPath, hit.abs, 0) };
+    }
+    if (cache) cache.resolved.set(pathKey, resolved);
+  }
+  if (!resolved) return null;
   const at = ref.line ? `:${ref.line}${ref.endLine > ref.line ? '-' + ref.endLine : ''}` : '';
-  const source = hit.writer ? `按 ${hit.writer.run} 的检出解析（${hit.writer.cwd}）${also}\n`
-    : also ? `按${hit.from}解析${also}\n` : '';
-  return { href: hrefTo(doc.fsPath, hit.abs, ref.line), path: hit.abs, line: ref.line, title: source + `打开 ${hit.abs}${at}` };
+  const href = resolved.baseHref + (ref.line ? `#L${ref.line}` : '');
+  return { href, path: resolved.abs, line: ref.line, title: resolved.source + `打开 ${resolved.abs}${at}` };
 }
 
 // hrefTo is a document-relative href: the preview's own link handling opens
@@ -118,11 +162,12 @@ function extendMarkdownIt(md, links) {
     const line = token.map ? ` data-line="${token.map[0]}"` : '';
     return `<pre class="loom-mermaid code-line"${line}><code>${md.utils.escapeHtml(token.content)}</code></pre>\n`;
   };
+  let renderCache = null;
   const codeInline = md.renderer.rules.code_inline;
   md.renderer.rules.code_inline = (tokens, index, options, env, self) => {
     const html = codeInline(tokens, index, options, env, self);
     if (insideLink(tokens, index)) return html;
-    const link = fileLink(tokens[index].content, env, links);
+    const link = fileLink(tokens[index].content, env, links, renderCache);
     const e = md.utils.escapeHtml;
     if (!link) {
       const doc = env && env.currentDocument;
@@ -147,8 +192,14 @@ function extendMarkdownIt(md, links) {
   };
   const render = md.renderer.render;
   md.renderer.render = function (tokens, options, env) {
-    const n = tokens.filter(isMermaid).length;
-    return `<aside class="loom-mermaid-count" role="status">${n} 个 mermaid 块，发布到飞书后应有 ${n} 个画板</aside>\n` + render.call(this, tokens, options, env);
+    const prevCache = renderCache;
+    renderCache = {};
+    try {
+      const n = tokens.filter(isMermaid).length;
+      return `<aside class="loom-mermaid-count" role="status">${n} 个 mermaid 块，发布到飞书后应有 ${n} 个画板</aside>\n` + render.call(this, tokens, options, env);
+    } finally {
+      renderCache = prevCache;
+    }
   };
   return md;
 }

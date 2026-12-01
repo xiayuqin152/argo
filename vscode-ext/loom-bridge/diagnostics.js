@@ -4,6 +4,7 @@ const fs = require('fs/promises');
 const path = require('path');
 const { parseOutput, checkCommand } = require('./diagnostic-parser');
 const { PtydCommandSource } = require('./command-source');
+const REALPATH_CONCURRENCY = 8;
 
 function within(file, root) {
   const rel = path.relative(root, file);
@@ -40,22 +41,33 @@ class Diagnostics {
     if (!parsed.length && !checkCommand(block.command)) return;
     const revision = (this.revisions.get(terminal) || 0) + 1;
     this.revisions.set(terminal, revision);
-    const folders = this.vscode.workspace.workspaceFolders || [];
-    const roots = await Promise.all(folders.map((f) => fs.realpath(f.uri.fsPath)));
-    const allowed = new Map();
     const items = [];
-    for (const item of parsed) {
-      if (!allowed.has(item.path)) {
-        try { allowed.set(item.path, await realPath(item.path)); }
-        catch (e) { this.log(`诊断路径 ${item.path}：${e.message}`); allowed.set(item.path, null); }
+    if (parsed.length > 0) {
+      const folders = this.vscode.workspace.workspaceFolders || [];
+      const uniquePaths = [...new Set(parsed.map((item) => item.path))];
+      const roots = await Promise.all(folders.map((f) => fs.realpath(f.uri.fsPath)));
+      if (this.disposed || this.revisions.get(terminal) !== revision) return;
+      const allowed = new Map();
+      let idx = 0;
+      const workers = Array.from({ length: Math.min(REALPATH_CONCURRENCY, uniquePaths.length) }, async () => {
+        while (idx < uniquePaths.length) {
+          if (this.disposed || this.revisions.get(terminal) !== revision) return;
+          const p = uniquePaths[idx++];
+          try { allowed.set(p, await realPath(p)); }
+          catch (e) { this.log(`诊断路径 ${p}：${e.message}`); allowed.set(p, null); }
+        }
+      });
+      await Promise.all(workers);
+      if (this.disposed || this.revisions.get(terminal) !== revision) return;
+      for (const item of parsed) {
+        const real = allowed.get(item.path);
+        if (real && roots.some((r) => within(real, r))) items.push(item);
       }
-      const real = allowed.get(item.path);
-      if (real && roots.some((r) => within(real, r))) items.push(item);
     }
-    if (this.disposed || this.revisions.get(terminal) !== revision) return;
+    const hadPrev = (this.results.get(terminal)?.length || 0) > 0;
     if (truncated) this.log(`命令诊断：${terminal} #${block.seq} 的输出已超出 ptyd 的 1 MiB 窗口，解析保留部分`);
     this.results.set(terminal, items); this.origins.set(terminal, { seq: block.seq, command: block.command || '' });
-    this.publish();
+    if (items.length > 0 || hadPrev) this.publish();
   }
   remove(id) { this.revisions.set(id, (this.revisions.get(id) || 0) + 1); this.results.delete(id); this.origins.delete(id); this.publish(); }
   // FT12-01: the terminal and command block a published error came from.
@@ -73,7 +85,8 @@ class Diagnostics {
     if (this.disposed) return;
     const byPath = new Map(), seen = new Set();
     for (const items of this.results.values()) for (const item of items) {
-      const key = JSON.stringify(item); if (seen.has(key)) continue; seen.add(key);
+      const key = `${item.path}\0${item.line}\0${item.column}\0${item.severity}\0${item.code || ''}\0${item.message}`;
+      if (seen.has(key)) continue; seen.add(key);
       const range = new this.vscode.Range(item.line - 1, item.column - 1, item.line - 1, item.column);
       const diagnostic = new this.vscode.Diagnostic(range, item.message,
         item.severity === 'warning' ? this.vscode.DiagnosticSeverity.Warning : this.vscode.DiagnosticSeverity.Error);
