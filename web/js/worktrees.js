@@ -216,28 +216,41 @@ export async function openWorktrees({ projectId, filter } = {}) {
       }, '重试初始化') : null);
   }
 
+  const retrying = new Set();
   async function retrySetup(e) {
     // The dialog belongs to the host it was opened on; a long poll must not
-    // start talking to another host after a switch (L7).
-    const hostID = activeHostID();
-    const hostApi = apiFor(hostID);
+    // start talking to another host after a switch (L7 / S9).
+    if (retrying.has(e.path)) return;
+    retrying.add(e.path);
+    const hostID = state.hostID;
+    const hostApi = dialogApi;
+    const ctl = new AbortController();
+    state.controllers.add(ctl);
     try {
       await hostApi.runWorktreeSetup(e.path);
       toast('正在重试初始化…');
       // Show 初始化中 immediately, then refresh when it reaches a terminal state.
       const t0 = Date.now();
       while (Date.now() - t0 < 15 * 60 * 1000) {
-        await new Promise((r) => setTimeout(r, 800));
-        if (state.closed || !hostFocused(hostID)) return;
+        await new Promise((r) => {
+          const timer = setTimeout(r, 800);
+          ctl.signal.addEventListener('abort', () => { clearTimeout(timer); r(); }, { once: true });
+        });
+        if (state.closed || ctl.signal.aborted || !hostFocused(hostID)) return;
+        if (typeof document !== 'undefined' && document.hidden) continue;
         const st = await hostApi.worktreeSetupStatus(e.path).catch(() => null);
-        if (!st) break;
+        if (!st || state.closed || ctl.signal.aborted) break;
         if (st.state === 'succeeded' || st.state === 'failed' || st.state === 'none' || st.state === 'unknown') {
           toast(st.state === 'succeeded' ? '初始化完成' : st.state === 'failed' ? '初始化失败：' + (st.error || '见日志') : st.state === 'unknown' ? st.error || '初始化状态未知' : '没有初始化记录', st.state === 'succeeded' ? '' : 'err');
           break;
         }
       }
-      if (!state.closed && hostFocused(hostID)) load();
+      if (!state.closed && !ctl.signal.aborted && hostFocused(hostID)) load();
     } catch (err) { toastError('重试初始化失败：', err); }
+    finally {
+      state.controllers.delete(ctl);
+      retrying.delete(e.path);
+    }
   }
 
   function archiveDetail(err) {
@@ -539,7 +552,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
         h('p.hint', '新分支指向这个提交；保存的引用保留，确认没用了再删除。'), err),
       init: () => setTimeout(() => branch.focus(), 0),
       buttons: [{ label: '取消', value: null }, { label: '新建', primary: true, onClick: async () => {
-        try { return await api.checkoutRescued(state.project, { repo: r.repo, ref: r.ref, commit: r.commit, branch: branch.value.trim() }); }
+        try { return await dialogApi.checkoutRescued(state.project, { repo: r.repo, ref: r.ref, commit: r.commit, branch: branch.value.trim() }); }
         catch (e) { err.textContent = e.message; return false; }
       } }],
     });
@@ -563,7 +576,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
       { ok: '删除', danger: true });
     if (!ok) return;
     try {
-      await api.deleteRescued(state.project, { repo: r.repo, ref: r.ref, commit: r.commit });
+      await dialogApi.deleteRescued(state.project, { repo: r.repo, ref: r.ref, commit: r.commit });
       reloadAfter(`已删除保存的提交 ${r.name}`);
     } catch (e) { toastError('删除失败：', e); load(); }
   }

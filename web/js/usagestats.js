@@ -48,20 +48,26 @@ let pricingEdit = null;
 
 const usagePoller = createVisiblePoller({
   load: () => {
-    const read = { my: ++seq, hostID: activeHostID(), force: forceNext };
+    if (!panel && app.settings.usageIndicator === false) return Promise.resolve({ skipped: true });
+    const includeUpstream = !!panel;
+    const read = { my: ++seq, hostID: activeHostID(), force: forceNext, includeUpstream };
     activeRead = read;
     forceNext = false;
     const client = apiFor(read.hostID);
-    return usageLoadPair(client, days, read.force).then((result) => ({ ...result, read }));
+    return usageLoadPair(client, days, read.force, { includeUpstream }).then((result) => ({ ...result, read }));
   },
-  onData: ({ data, health, healthError, read }) => {
+  onData: (payload) => {
+    if (payload?.skipped) return null;
+    const { data, health, healthError, read } = payload;
     if (read !== activeRead || read.my !== seq || !hostFocused(read.hostID)) return null;
     // A range switched while this read was in flight: read the chosen range
     // now instead of showing the old one.
     if (data?.days !== days) { forceNext = true; return 0; }
     summary = data;
-    upstream = health;
-    upstreamError = healthError;
+    if (read.includeUpstream) {
+      upstream = health;
+      upstreamError = healthError;
+    }
     error = '';
     bus.emit('usage');
     panel?.render();
@@ -509,8 +515,11 @@ const UPSTREAM_KIND_LABELS = {
 // endpoint or that one read fails. Only the summary error rejects the whole
 // pair; the upstream failure is data for the panel, never a reason to hide a
 // successful summary.
-export function usageLoadPair(client, days, force) {
+export function usageLoadPair(client, days, force, { includeUpstream = true } = {}) {
   const summary = client.usageSummary(days, force);
+  if (!includeUpstream) {
+    return summary.then((data) => ({ data, health: null, healthError: null }));
+  }
   const health = Promise.resolve().then(() => client.upstreamStatus(days, force)).then(
     (data) => ({ data, error: null }),
     (error) => ({ data: null, error }),
@@ -703,7 +712,6 @@ function closePanel(restore = true) {
 
 export function openUsagePanel() {
   if (panel) { closePanel(); return true; }
-  load();
   liveView = createLiveView();
   const summaryBody = h('div.us-summary');
   const openSections = new Set();
@@ -749,6 +757,7 @@ export function openUsagePanel() {
     }
   } };
   setLivePanelOpen(true);
+  load();
   renderBody(summaryBody, openSections);
   start();
   return true;
@@ -775,4 +784,4 @@ bus.on('host', () => {
 // in a hidden page.
 bindPageVisibility(usagePoller);
 usagePoller.start();
-setInterval(() => { if (!document.hidden) load(); }, 60_000);
+setInterval(() => { if (!document.hidden && (panel || app.settings.usageIndicator !== false)) load(); }, 60_000);

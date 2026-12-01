@@ -391,7 +391,11 @@ export async function refreshAgentTerminals() {
         if (!Array.isArray(list)) return;
         const observed = stampHost(list, hostID);
         const cache = agentTerminalCache.bound(hostID);
-        if (JSON.stringify(cache.get('all')) === JSON.stringify(observed)) continue;
+        const prev = cache.get('all');
+        const nextJson = JSON.stringify(observed);
+        const prevJson = prev?._json ?? JSON.stringify(prev);
+        if (prevJson === nextJson) continue;
+        Object.defineProperty(observed, '_json', { value: nextJson });
         cache.set('all', observed);
         bus.emit('agent-terminals', observed, hostID);
         if (hostFocused(hostID) && treeEl) renderSoon();
@@ -643,7 +647,7 @@ function hostStatusRow({ view, cat, focused, projects }) {
 // or counts. Its rows have distinct DOM ids; selection stays on the original row.
 // Only pinned records enter this forest, so an unpinned parent/child never adds
 // an extra row here. Pinned descendants still indent and collapse by lineage.
-function renderPinned({ view, focused, projects, workspaces }, { multi, needle, out }) {
+function renderPinned({ view, focused, projects, workspaces }, { multi, needle, out, activityOf }) {
   if (!focused) return;
   const projectOf = (id) => projects.find((p) => p.id === id);
   const items = pinnedItems(workspaces, app.projectLayout.pinnedWorkspaces).filter((ws) => !needle || ws.name.toLocaleLowerCase().includes(needle) || (projectOf(ws.projectId)?.name || '').toLocaleLowerCase().includes(needle));
@@ -651,7 +655,7 @@ function renderPinned({ view, focused, projects, workspaces }, { multi, needle, 
   const shown = visibleLineage(workspaceLineage(items), collapsedWorkspaces(view.id), !!needle);
   out.push(h('div.pinned-head', { 'aria-hidden': 'true' }, icon('pin'), h('span', '已固定'), h('span.count-pill', String(items.length))));
   for (const entry of shown) {
-    const ws = entry.ws, project = projectOf(ws.projectId), a = activity(ws);
+    const ws = entry.ws, project = projectOf(ws.projectId), a = activityOf(ws);
     const status = a.waiting ? 'waiting' : a.errors ? 'error' : a.active ? 'working' : a.queued ? 'queued' : null;
     const open = !collapsedWorkspaces(view.id).has(ws.id) || !!needle;
     const pinnedRow = row({
@@ -676,7 +680,15 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
   const hostID = view.id;
   const remote = multi && view.kind === 'remote';
   const rid = (kind, id) => (multi ? `${kind}:${hostID}:${id}` : `${kind}:${id}`);
-  renderPinned({ view, focused, projects, workspaces }, { multi, needle, out });
+  const zeroActivity = { waiting: 0, active: 0, errors: 0, queued: 0 };
+  const activityCache = new Map();
+  const activityOf = (ws) => {
+    if (!focused) return zeroActivity;
+    let a = activityCache.get(ws.id);
+    if (!a) { a = activity(ws); activityCache.set(ws.id, a); }
+    return a;
+  };
+  renderPinned({ view, focused, projects, workspaces }, { multi, needle, out, activityOf });
   const pinned = new Set(focused ? app.projectLayout.pinnedWorkspaces : []);
   const lineage = workspaceLineage(workspaces);
   const ownByProject = new Map(), lineageByProject = new Map();
@@ -733,7 +745,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     for (const d of decorated) {
       const { entry, ws, items, wsHit, hits } = d;
       d.key = !focused || renaming?.id === ws.id ? null : groupSig([needle, projectHit, navigationSig, hostSig,
-        ws, pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), items.map(sidebarGroupItem), navExtraSig(items), items.map(rowCacheText), items.map((it) => [rowWord(it)?.text || '', rowAge(it), rowModel(it), subagentAgeSig(it, expandedSublists.has(sublistToggleKey(it)))]), wsHit, hits.length, collapsedWorkspaces(hostID).has(ws.id), activity(ws),
+        ws, pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), items.map(sidebarGroupItem), navExtraSig(items), items.map(rowCacheText), items.map((it) => [rowWord(it)?.text || '', rowAge(it), rowModel(it), subagentAgeSig(it, expandedSublists.has(sublistToggleKey(it)))]), wsHit, hits.length, collapsedWorkspaces(hostID).has(ws.id), activityOf(ws),
         focused && ws.id === app.wsId && !needle ? sshDrops() : null,
         // FT30-01: the row's operation badge (git status, current workspace only).
         focused && ws.id === app.wsId ? opsOf(app.git, ws.roots.map((r) => r.path)).map((x) => [x.root, opText(x.op)]) : null,
@@ -744,7 +756,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     if (cached && cached.key === groupKey) { drawnItems.push(...cached.drawn); nextGroups.set(`${hostID}|${project.id}`, { key: groupKey, drawn: cached.drawn, start: out.length, end: out.push(...cached.nodes) }); count('patch.sidebarGroupKept'); continue; }
     const groupStart = out.length;
     const drawnStart = drawnItems.length;
-    const summary = members.map((entry) => focused ? activity(entry.ws) : { waiting: 0, active: 0, errors: 0, queued: 0 }).reduce((a, b) => ({ waiting: a.waiting + b.waiting, active: a.active + b.active, errors: a.errors + b.errors, queued: a.queued + b.queued }), { waiting: 0, active: 0, errors: 0, queued: 0 });
+    const summary = members.map((entry) => activityOf(entry.ws)).reduce((a, b) => ({ waiting: a.waiting + b.waiting, active: a.active + b.active, errors: a.errors + b.errors, queued: a.queued + b.queued }), { waiting: 0, active: 0, errors: 0, queued: 0 });
     out.push(row({
       sig: [hostID, focused, project],
       id: rid('project', project.id), host: multi ? hostID : null, lvl: 0, cls: 'project-row' + (containsActive ? ' contains-active' : ''), expanded: open,
@@ -762,7 +774,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     if (hint) out.push(hint);
     if (!ownMembers.length && focused) out.push(h('div.project-empty', h('button.btn.sm', { type: 'button', onclick: () => newWorkspace(project.id) }, icon('plus'), '添加工作区')));
     for (const { entry, ws, items, wsHit, hits, key } of shown) {
-      const a = focused ? activity(ws) : { waiting: 0, active: 0, errors: 0, queued: 0 };
+      const a = activityOf(ws);
       // Focus only narrows requirement/editor navigation; an empty focus is
       // shown as one compact "add repository" action on the selected row.
       const focus = focusPaths(ws);
