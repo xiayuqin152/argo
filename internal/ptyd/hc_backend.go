@@ -1093,12 +1093,37 @@ func (b *hcBackend) SyncExternal(s *Server, targetID string) {
 		if wantAddr != "" && ht.Address != wantAddr {
 			continue
 		}
-		if ht.PID == nil || *ht.PID <= 0 || procid.Start(*ht.PID) == "" {
+		if ht.PID == nil || *ht.PID <= 0 {
 			continue
 		}
 		id := externalTermIDPrefix + ht.Address
-		var stale *terminal
 		skip := false
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
+		if existing := s.terms[id]; existing != nil {
+			if existing.removing {
+				skip = true
+			} else {
+				existing.mu.Lock()
+				alive := existing.meta.Alive
+				curPID := existing.meta.PID
+				existing.mu.Unlock()
+				if alive && curPID == *ht.PID {
+					skip = true
+				}
+			}
+		}
+		s.mu.Unlock()
+		if skip {
+			continue
+		}
+		if procid.Start(*ht.PID) == "" {
+			continue
+		}
+		var stale *terminal
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
@@ -1450,6 +1475,8 @@ func (b *hcBackend) Close() {
 	})
 }
 
+const hcMaxRetainedReadBufCap = 64 << 10
+
 type hcSession struct {
 	backend       *hcBackend
 	fc            *herdrcore.FramedClient
@@ -1474,6 +1501,7 @@ type hcSession struct {
 
 	// Read-loop owned state (never mutated outside Read()).
 	readBuf       []byte
+	readOff       int
 	pendingCredit int
 	fresh         bool
 	firstFrame    bool
@@ -1592,6 +1620,10 @@ func (s *hcSession) fetchFinalScreenIfEmpty() {
 		synth = append(synth, text...)
 	}
 	if len(synth) > 0 {
+		if s.readOff == len(s.readBuf) {
+			s.readBuf = s.readBuf[:0]
+			s.readOff = 0
+		}
 		s.readBuf = append(s.readBuf, synth...)
 		s.sawOutput = true
 	}
@@ -1702,9 +1734,17 @@ func (s *hcSession) Read(p []byte) (int, error) {
 		if s.closed.Load() {
 			return 0, os.ErrClosed
 		}
-		if len(s.readBuf) > 0 {
-			n := copy(p, s.readBuf)
-			s.readBuf = s.readBuf[n:]
+		if s.readOff < len(s.readBuf) {
+			n := copy(p, s.readBuf[s.readOff:])
+			s.readOff += n
+			if s.readOff == len(s.readBuf) {
+				if cap(s.readBuf) > hcMaxRetainedReadBufCap {
+					s.readBuf = nil
+				} else {
+					s.readBuf = s.readBuf[:0]
+				}
+				s.readOff = 0
+			}
 			credit := 0
 			if s.pendingCredit > 0 {
 				credit = min(n, s.pendingCredit)
@@ -1757,37 +1797,47 @@ func (s *hcSession) Read(p []byte) (int, error) {
 		switch ev.Kind {
 		case herdrcore.FrameData:
 			if len(ev.Data) == 0 {
+				ev.Release()
 				continue
 			}
 			isFirst := s.firstFrame
 			s.firstFrame = false
 			if isFirst && s.fresh && isBlankInitialRedraw(ev.Data) {
-				s.grantCredit(att, uint32(len(ev.Data)))
+				creditLen := len(ev.Data)
+				ev.Release()
+				s.grantCredit(att, uint32(creditLen))
 				continue
 			}
 			s.sawOutput = true
 			n := copy(p, ev.Data)
 			if n < len(ev.Data) {
 				s.readBuf = append(s.readBuf[:0], ev.Data[n:]...)
+				s.readOff = 0
 				s.pendingCredit = len(ev.Data) - n
+				ev.Release()
 			} else {
+				ev.Release()
 				// Coalesce any already-buffered FrameData chunks into p so
 				// high-throughput bursts reach flowHigh without 8ms coalesce delays.
 				for n < len(p) {
-					more, ok := att.TryNextDataWithManualCredit()
+					more, ok := att.TryNextDataEventWithManualCredit()
 					if !ok {
 						break
 					}
-					if len(more) == 0 {
+					if len(more.Data) == 0 {
+						more.Release()
 						continue
 					}
-					c := copy(p[n:], more)
+					c := copy(p[n:], more.Data)
 					n += c
-					if c < len(more) {
-						s.readBuf = append(s.readBuf[:0], more[c:]...)
-						s.pendingCredit = len(more) - c
+					if c < len(more.Data) {
+						s.readBuf = append(s.readBuf[:0], more.Data[c:]...)
+						s.readOff = 0
+						s.pendingCredit = len(more.Data) - c
+						more.Release()
 						break
 					}
+					more.Release()
 				}
 			}
 			if n > 0 {
@@ -1811,7 +1861,7 @@ func (s *hcSession) Read(p []byte) (int, error) {
 			s.fetchFinalScreenIfEmpty()
 			s.recordCloseInfo(ev.Close)
 			s.eofReached = true
-			if len(s.readBuf) > 0 {
+			if s.readOff < len(s.readBuf) {
 				continue
 			}
 			return 0, io.EOF

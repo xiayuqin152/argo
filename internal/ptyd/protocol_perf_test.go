@@ -160,6 +160,147 @@ func TestWriteFrameErrors(t *testing.T) {
 	if err := WriteFrame(&wire, FrameData, make([]byte, MaxFrame+1)); err == nil || wire.Len() != 0 {
 		t.Fatalf("oversize frame: err %v, wrote %d bytes", err, wire.Len())
 	}
+	// Large (> frameInlinePayloadMax) writev path errors and short writes.
+	large := bytes.Repeat([]byte("x"), frameInlinePayloadMax+64)
+	for _, tc := range []struct {
+		name      string
+		remaining int
+		err, want error
+	}{
+		{"large header err", 0, wantErr, wantErr},
+		{"large payload err", 5, wantErr, wantErr},
+		{"large short write", 10, nil, io.ErrShortWrite},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &frameErrorWriter{remaining: tc.remaining, err: tc.err}
+			if err := WriteFrame(w, FrameData, large); !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestReadFrameIntoAndWritePrependFrame(t *testing.T) {
+	var wire bytes.Buffer
+	// Write via writePrependFrame and WriteFrame.
+	buf := make([]byte, frameHeaderSize+1024)
+	payload1 := []byte("hello world")
+	copy(buf[frameHeaderSize:], payload1)
+	if err := writePrependFrame(&wire, FrameData, buf, len(payload1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFrame(&wire, FrameData, nil); err != nil {
+		t.Fatal(err)
+	}
+	big := bytes.Repeat([]byte("B"), 2048)
+	if err := WriteFrame(&wire, FrameData, big); err != nil {
+		t.Fatal(err)
+	}
+
+	reuse := make([]byte, 0, 1024)
+	kind, got, err := ReadFrameInto(&wire, reuse)
+	if err != nil || kind != FrameData || !bytes.Equal(got, payload1) {
+		t.Fatalf("frame 1: kind=%c got=%q err=%v", kind, got, err)
+	}
+	if &got[0] != &reuse[:1][0] {
+		t.Fatalf("frame 1 did not reuse caller buffer")
+	}
+
+	kind, got, err = ReadFrameInto(&wire, reuse)
+	if err != nil || kind != FrameData || len(got) != 0 || cap(got) != cap(reuse) {
+		t.Fatalf("empty frame with non-nil buf: kind=%c len=%d cap=%d err=%v", kind, len(got), cap(got), err)
+	}
+
+	// Larger than reuse cap -> allocates new slice without panicking.
+	kind, got, err = ReadFrameInto(&wire, reuse)
+	if err != nil || kind != FrameData || !bytes.Equal(got, big) {
+		t.Fatalf("big frame: kind=%c len=%d err=%v", kind, len(got), err)
+	}
+
+	// Empty frame with nil buf returns non-nil empty slice.
+	if err := WriteFrame(&wire, FrameData, nil); err != nil {
+		t.Fatal(err)
+	}
+	kind, got, err = ReadFrameInto(&wire, nil)
+	if err != nil || kind != FrameData || got == nil || len(got) != 0 {
+		t.Fatalf("empty frame with nil buf: kind=%c got=%#v err=%v", kind, got, err)
+	}
+
+	// Short write on writePrependFrame.
+	w := &frameErrorWriter{remaining: 4, err: nil}
+	if err := writePrependFrame(w, FrameData, buf, len(payload1)); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("writePrependFrame short write: got %v, want ErrShortWrite", err)
+	}
+
+	// Stream.NextInto with nil bufio.Reader falls back to s.conn.
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- WriteFrame(a, FrameData, []byte("from-pipe"))
+	}()
+	s := &Stream{conn: b}
+	data, ev, err := s.NextInto(reuse)
+	if err != nil || ev != nil || string(data) != "from-pipe" {
+		t.Fatalf("Stream.NextInto nil br: data=%q ev=%+v err=%v", data, ev, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadFrameIntoZeroAllocs(t *testing.T) {
+	var raw bytes.Buffer
+	payload := bytes.Repeat([]byte("a"), 4096)
+	if err := WriteFrame(&raw, FrameData, payload); err != nil {
+		t.Fatal(err)
+	}
+	encoded := raw.Bytes()
+	var r bytes.Reader
+	reuse := make([]byte, 0, 64<<10)
+	allocs := testing.AllocsPerRun(100, func() {
+		r.Reset(encoded)
+		kind, got, err := ReadFrameInto(&r, reuse)
+		if err != nil || kind != FrameData || len(got) != len(payload) {
+			t.Fatalf("ReadFrameInto: kind=%c len=%d err=%v", kind, len(got), err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("ReadFrameInto allocs = %.1f, want 0", allocs)
+	}
+}
+
+func BenchmarkReadFrameInto(b *testing.B) {
+	var raw bytes.Buffer
+	payload := bytes.Repeat([]byte("x"), frameMax)
+	if err := WriteFrame(&raw, FrameData, payload); err != nil {
+		b.Fatal(err)
+	}
+	encoded := raw.Bytes()
+	var r bytes.Reader
+	reuse := make([]byte, 0, frameMax)
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		r.Reset(encoded)
+		if _, _, err := ReadFrameInto(&r, reuse); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkWritePrependFrame(b *testing.B) {
+	buf := make([]byte, frameHeaderSize+frameMax)
+	b.SetBytes(frameMax)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := writePrependFrame(io.Discard, FrameData, buf, frameMax); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 // The replay reader already copied each frame out of the shared ring. Measure
