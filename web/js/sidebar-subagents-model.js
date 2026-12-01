@@ -61,20 +61,21 @@ function extractSource(input) {
 }
 
 // Compact stable key for W8 sidebar caching. Strictly ignores unstable fields
-// such as `updated`, usage counters, and CLI task history (`m.task`).
+// such as `updated`, usage counters, CLI task history (`m.task`), and completed
+// subagents/workflows (which are not rendered in the sidebar).
 export function subagentStableKey(workflows, members) {
-  const wfs = Array.isArray(workflows) ? workflows.filter(Boolean) : [];
-  const native = Array.isArray(members) ? members.filter((m) => m && !m.task) : [];
-  if (!wfs.length && !native.length) return '';
+  const activeWfs = runningWorkflows(Array.isArray(workflows) ? workflows.filter(Boolean) : []);
+  const live = (Array.isArray(members) ? members.filter((m) => m && !m.task) : []).filter(isLiveMember);
+  if (!activeWfs.length && !live.length) return '';
   return JSON.stringify([
-    wfs.map((w) => [
+    activeWfs.map((w) => [
       w.id || '', w.name || '', w.status || '', w.phase || 0,
       Array.isArray(w.phases) ? w.phases.length : 0,
       w.phase > 0 && Array.isArray(w.phases) ? (w.phases[w.phase - 1] || '') : '',
       w.agents || 0, w.done || 0, w.failed || 0,
       ZERO(w.started) ? '' : w.started,
     ]),
-    native.map((m) => [
+    live.map((m) => [
       m.id || '', m.name || '', m.role || '', m.status || '', m.state || '',
       m.parentId || '', typeof m.depth === 'number' ? m.depth : '',
       m.workflow || '', m.phase || '', m.activity || '', m.model || '',
@@ -86,12 +87,12 @@ export function subagentStableKey(workflows, members) {
 }
 
 // Minute-granularity age signature for W8 caching of active workflow/subagent
-// elapsed counters and summary expand/collapse state.
+// elapsed counters.
 export function subagentAgeSig(input, expanded = false, now = Date.now()) {
   const { workflows, members } = extractSource(input);
-  if (!workflows.length && !members.length) return null;
   const activeWfs = runningWorkflows(workflows);
   const live = members.filter(isLiveMember);
+  if (!activeWfs.length && !live.length) return null;
   const ages = [];
   for (const w of activeWfs) ages.push(ZERO(w.started) ? '' : shortAgo(now - Date.parse(w.started)));
   for (const m of live) ages.push(ZERO(m.started) ? '' : shortAgo(now - Date.parse(m.started)));
@@ -189,54 +190,6 @@ function subagentDescriptor(m, { indent = 0, workflowId = '', now }) {
   };
 }
 
-function doneTimestamp(item) {
-  const end = !ZERO(item.ended) ? Date.parse(item.ended) : 0;
-  if (end > 0) return end;
-  return !ZERO(item.started) ? Date.parse(item.started) : 0;
-}
-
-function summaryDescriptor(doneWfs, doneMembers) {
-  const failedMembers = doneMembers.filter((m) => m.status === 'error' || m.status === 'failed').length;
-  const failedWfs = doneWfs.filter((w) => w.status === 'failed' || w.failed > 0).length;
-  const hasError = failedMembers > 0 || failedWfs > 0;
-  let label;
-  if (doneWfs.length === 1) {
-    const w = doneWfs[0];
-    const word = (w.status === 'killed' || w.status === 'stopped')
-      ? statusText('stopped')
-      : w.status === 'failed'
-        ? statusText('error')
-        : statusText('done');
-    const countPart = w.agents > 0 ? ` · ${w.done || 0}/${w.agents}` : '';
-    const failPart = w.failed > 0 ? `（${w.failed} ${statusText('error')}）` : '';
-    label = `工作流${word}${countPart}${failPart}`;
-  } else if (doneWfs.length > 1) {
-    if (failedWfs === doneWfs.length) {
-      label = `${doneWfs.length} 个工作流${statusText('error')}`;
-    } else if (failedWfs > 0) {
-      label = `${doneWfs.length} 个工作流${statusText('done')}（${failedWfs} ${statusText('error')}）`;
-    } else if (doneWfs.every((w) => w.status === 'killed' || w.status === 'stopped')) {
-      label = `${doneWfs.length} 个工作流${statusText('stopped')}`;
-    } else {
-      label = `${doneWfs.length} 个工作流${statusText('done')}`;
-    }
-  } else if (failedMembers === doneMembers.length) {
-    label = `${doneMembers.length} 个子 Agent ${statusText('error')}`;
-  } else if (failedMembers > 0) {
-    label = `${doneMembers.length} 个子 Agent ${statusText('done')}（${failedMembers} ${statusText('error')}）`;
-  } else {
-    label = `${doneMembers.length} 个子 Agent ${statusText('done')}`;
-  }
-  const totalCount = doneWfs.length + doneMembers.length;
-  return {
-    label,
-    status: hasError ? 'error' : 'done',
-    count: totalCount,
-    title: `${label}（点击展开或收起）`,
-    ariaLabel: `${label}，点击展开或收起`,
-  };
-}
-
 // Project a managed or unmanaged sidebar row's workflows and native subagents
 // into a bounded Orca-style render model. Returns null when nothing to display.
 export function projectSubagents(input, { now = Date.now(), expanded = false } = {}) {
@@ -301,33 +254,7 @@ export function projectSubagents(input, { now = Date.now(), expanded = false } =
     };
   }
 
-  const doneWfs = workflows.filter((w) => w.status !== 'running');
-  const doneMembers = members.filter(isDoneMember);
-  if (!doneWfs.length && !doneMembers.length) return null;
-
-  const summary = summaryDescriptor(doneWfs, doneMembers);
-  let items = [];
-  if (expanded) {
-    const recentWfs = [...doneWfs]
-      .map((w, i) => ({ w, i, ts: doneTimestamp(w) }))
-      .sort((a, b) => (b.ts - a.ts) || (b.i - a.i))
-      .map(({ w }) => workflowDescriptor(w, now));
-    const recentMembers = [...doneMembers]
-      .map((m, i) => ({ m, i, ts: doneTimestamp(m) }))
-      .sort((a, b) => (b.ts - a.ts) || (b.i - a.i))
-      .map(({ m }) => subagentDescriptor(m, { indent: 0, workflowId: m.workflow || '', now }));
-    items = [...recentWfs, ...recentMembers].slice(0, MAX_EXPANDED_DONE);
-  }
-
-  return {
-    key,
-    managed,
-    mode: 'summary',
-    expanded: !!expanded,
-    summary,
-    items,
-    activeCount: 0,
-    workflowCount: 0,
-    hiddenCount: 0,
-  };
+  // Only show nested subagents/workflows while at least one is actively
+  // running. Completed-only history stays out of the sidebar to keep it clean.
+  return null;
 }

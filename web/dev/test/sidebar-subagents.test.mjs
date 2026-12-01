@@ -127,7 +127,7 @@ test('projectSubagents: supports depth indentation fallback and protects against
   assert.equal(view.items.find((x) => x.id === 'deep').indent, 2);
 });
 
-test('projectSubagents: collapsed summary when 0 active and >=1 completed/failed; expands up to 8 recent items', () => {
+test('projectSubagents: hides completed-only subagents and workflows (returns null when 0 active)', () => {
   assert.equal(MAX_EXPANDED_DONE, 8);
   const doneMembers = Array.from({ length: 11 }, (_, i) => ({
     id: `done-${i}`,
@@ -136,104 +136,31 @@ test('projectSubagents: collapsed summary when 0 active and >=1 completed/failed
     started: ago((20 - i) * 60e3),
     ended: ago((15 - i) * 60e3),
   }));
-  const collapsed = projectSubagents({ terminalId: 't-done', members: doneMembers }, { now, expanded: false });
-  assert.equal(collapsed.mode, 'summary');
-  assert.equal(collapsed.expanded, false);
-  assert.equal(collapsed.items.length, 0);
-  assert.equal(collapsed.summary.label, '11 个子 Agent 已完成（1 出错）');
-  assert.equal(collapsed.summary.status, 'error');
+  assert.equal(projectSubagents({ terminalId: 't-done', members: doneMembers }, { now, expanded: false }), null);
+  assert.equal(projectSubagents({ terminalId: 't-done', members: doneMembers }, { now, expanded: true }), null);
 
-  const expanded = projectSubagents({ terminalId: 't-done', members: doneMembers }, { now, expanded: true });
-  assert.equal(expanded.mode, 'summary');
-  assert.equal(expanded.expanded, true);
-  assert.equal(expanded.items.length, 8);
-  // Most recent first (done-10 ended 5m ago, done-9 ended 6m ago, ...)
-  assert.equal(expanded.items[0].id, 'done-10');
-  assert.equal(expanded.items[0].status, 'error');
-  assert.equal(expanded.items[7].id, 'done-3');
-
-  // Completed workflow summary label
-  const wfSummary = projectSubagents({
+  assert.equal(projectSubagents({
     terminalId: 't-wf',
     workflows: [{ id: 'wf-done', name: 'release', status: 'completed', phases: ['A', 'B'], phase: 2, agents: 4, done: 4, started: ago(10 * 60e3) }],
     members: [],
-  }, { now, expanded: false });
-  assert.equal(wfSummary.mode, 'summary');
-  assert.equal(wfSummary.summary.label, '工作流已完成 · 4/4');
-  assert.equal(wfSummary.summary.status, 'done');
+  }, { now, expanded: false }), null);
 
-  // Completed workflow with failed agents surfaces failure count
-  const wfPartialFail = projectSubagents({
-    terminalId: 't-wf-fail',
-    workflows: [{ id: 'wf-pf', name: 'deploy', status: 'completed', phases: ['A'], phase: 1, agents: 4, done: 3, failed: 1, started: ago(10 * 60e3) }],
-    members: [],
-  }, { now, expanded: false });
-  assert.equal(wfPartialFail.summary.label, '工作流已完成 · 3/4（1 出错）');
-  assert.equal(wfPartialFail.summary.status, 'error');
-
-  // Stopped workflow uses canonical 已停止
-  const wfStopped = projectSubagents({
-    terminalId: 't-wf-stop',
-    workflows: [{ id: 'wf-st', name: 'cancel', status: 'killed', agents: 3, done: 1, failed: 0, started: ago(10 * 60e3) }],
-    members: [],
-  }, { now, expanded: false });
-  assert.equal(wfStopped.summary.label, '工作流已停止 · 1/3');
-  assert.equal(wfStopped.summary.status, 'done');
-
-  // Multiple done workflows use canonical status words (never 已结束) and surface failures
-  const multiWfDone = projectSubagents({
+  assert.equal(projectSubagents({
     terminalId: 't-wf-multi',
     workflows: [
       { id: 'wf-a', name: 'a', status: 'completed', agents: 2, done: 2, failed: 0, started: ago(20 * 60e3) },
       { id: 'wf-b', name: 'b', status: 'completed', agents: 2, done: 2, failed: 0, started: ago(10 * 60e3) },
     ],
     members: [],
-  }, { now, expanded: false });
-  assert.equal(multiWfDone.summary.label, '2 个工作流已完成');
-  assert.equal(multiWfDone.summary.status, 'done');
+  }, { now, expanded: false }), null);
 
-  const multiWfPartialFail = projectSubagents({
-    terminalId: 't-wf-multi-fail',
-    workflows: [
-      { id: 'wf-a', name: 'a', status: 'completed', agents: 2, done: 2, failed: 0, started: ago(20 * 60e3) },
-      { id: 'wf-b', name: 'b', status: 'completed', agents: 2, done: 1, failed: 1, started: ago(10 * 60e3) },
-    ],
-    members: [],
-  }, { now, expanded: false });
-  assert.equal(multiWfPartialFail.summary.label, '2 个工作流已完成（1 出错）');
-  assert.equal(multiWfPartialFail.summary.status, 'error');
-
-  const multiWfStopped = projectSubagents({
-    terminalId: 't-wf-multi-stop',
-    workflows: [
-      { id: 'wf-a', name: 'a', status: 'stopped', agents: 2, done: 1, failed: 0, started: ago(20 * 60e3) },
-      { id: 'wf-b', name: 'b', status: 'killed', agents: 2, done: 0, failed: 0, started: ago(10 * 60e3) },
-    ],
-    members: [],
-  }, { now, expanded: false });
-  assert.equal(multiWfStopped.summary.label, '2 个工作流已停止');
-  assert.equal(multiWfStopped.summary.status, 'done');
-
-  // Expanded interrupted subagent uses canonical 已中断 from status-words.js
-  const interruptedExpanded = projectSubagents({
-    terminalId: 't-int',
-    members: [{ id: 'i1', name: 'worker-int', status: 'interrupted', started: ago(5 * 60e3), ended: ago(60e3) }],
-  }, { now, expanded: true });
-  assert.equal(interruptedExpanded.items[0].status, 'interrupted');
-  assert.match(interruptedExpanded.items[0].title, /已中断/);
-  assert.match(interruptedExpanded.items[0].ariaLabel, /已中断/);
-
-  // Pure completed subagents (no errors)
-  const cleanSummary = projectSubagents({
+  assert.equal(projectSubagents({
     terminalId: 't-clean',
     members: [
       { id: 'c1', name: 'one', status: 'complete', ended: ago(60e3) },
       { id: 'c2', name: 'two', status: 'complete', ended: ago(30e3) },
-      { id: 'c3', name: 'three', status: 'complete', ended: ago(10e3) },
     ],
-  }, { now, expanded: false });
-  assert.equal(cleanSummary.summary.label, '3 个子 Agent 已完成');
-  assert.equal(cleanSummary.summary.status, 'done');
+  }, { now, expanded: false }), null);
 });
 
 // ---------- 2. manual-agents & sidebar-model integration ----------
@@ -538,19 +465,8 @@ test('sidebar renders independently cached sublists, background icon on unmanage
   assert.equal(p.events.length, 0);
   assert.ok(p.calls.some(([kind, id]) => kind === 'openTerminal' && id === 't-unmanaged-sub'));
 
-  // 6d. Completed summary pill toggles collapse/expand (max 8 items)
-  const doneSublist = p.sublist('t-done');
-  const summaryBtn = doneSublist.querySelector('.subagent-summary');
-  assert.ok(summaryBtn);
-  assert.equal(summaryBtn.getAttribute('aria-expanded'), 'false');
-  assert.equal(doneSublist.querySelectorAll('.subagent-row').length, 0);
-  summaryBtn.click();
-  const expandedSublist = p.sublist('t-done');
-  assert.equal(expandedSublist.querySelector('.subagent-summary').getAttribute('aria-expanded'), 'true');
-  assert.equal(expandedSublist.querySelectorAll('.subagent-row').length, 8);
-  expandedSublist.querySelector('.subagent-summary').click();
-  assert.equal(p.sublist('t-done').querySelector('.subagent-summary').getAttribute('aria-expanded'), 'false');
-  assert.equal(p.sublist('t-done').querySelectorAll('.subagent-row').length, 0);
+  // 6d. Completed-only subagents render no sublist DOM (hidden when 0 active)
+  assert.equal(p.sublist('t-done'), null);
 
   // 7. Keyboard navigation:
   // 7a. Lead row ArrowRight -> .agent-team-entry (preserved!), then ArrowRight -> first sublist button
@@ -567,12 +483,12 @@ test('sidebar renders independently cached sublists, background icon on unmanage
   p.dispatch(p.document.activeElement, 'keydown', { key: 'Escape' });
   assert.equal(p.document.activeElement, curLeadRow, 'Escape inside sublist returns focus to parent agent-row');
 
-  // 7b. Non-leader row with sublist: ArrowRight -> first button in sublist; ArrowLeft -> parent row
-  const curDoneRow = p.row('t-done');
-  curDoneRow.focus();
-  p.dispatch(curDoneRow, 'keydown', { key: 'ArrowRight' });
-  const doneSummaryBtn = p.sublist('t-done').querySelector('button');
-  assert.equal(p.document.activeElement, doneSummaryBtn, 'non-leader ArrowRight enters sublist');
-  p.dispatch(doneSummaryBtn, 'keydown', { key: 'ArrowLeft' });
-  assert.equal(p.document.activeElement, curDoneRow, 'ArrowLeft inside sublist returns focus to parent agent-row');
+  // 7b. Non-leader row with active sublist: ArrowRight -> first button in sublist; ArrowLeft -> parent row
+  const curSubRow = p.row('t-unmanaged-sub');
+  curSubRow.focus();
+  p.dispatch(curSubRow, 'keydown', { key: 'ArrowRight' });
+  const firstSubBtn = p.sublist('t-unmanaged-sub').querySelector('button');
+  assert.equal(p.document.activeElement, firstSubBtn, 'non-leader ArrowRight enters sublist');
+  p.dispatch(firstSubBtn, 'keydown', { key: 'ArrowLeft' });
+  assert.equal(p.document.activeElement, curSubRow, 'ArrowLeft inside sublist returns focus to parent agent-row');
 });
