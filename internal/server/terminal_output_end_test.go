@@ -12,8 +12,8 @@ func TestPageEventOutputEndCapability(t *testing.T) {
 	for _, supported := range []bool{false, true} {
 		end := int64(7)
 		ev := ptyd.Event{Type: "snapshot", OutputEndSupported: supported, End: &end}
-		m := pageEvent(&ev).(map[string]any)
-		if m["outputEndSupported"] != supported {
+		m := pageEvent(&ev).(pageSnapshotEvent)
+		if m.OutputEndSupported != supported {
 			t.Fatalf("capability changed at bridge: %+v", m)
 		}
 	}

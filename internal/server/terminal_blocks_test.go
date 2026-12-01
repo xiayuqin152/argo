@@ -13,28 +13,28 @@ func TestPageEventCommandBlocks(t *testing.T) {
 	t.Parallel()
 	code := 7
 	ev := ptyd.Event{Type: "block", Block: &ptyd.Block{Seq: 3, State: "done", Command: "ls", Exit: &code}}
-	m, ok := pageEvent(&ev).(map[string]any)
-	if !ok || m["type"] != "block" {
+	m, ok := pageEvent(&ev).(pageBlockEvent)
+	if !ok || m.Type != "block" {
 		t.Fatalf("block event: %#v", pageEvent(&ev))
 	}
-	b, ok := m["block"].(*ptyd.Block)
-	if !ok || b.Seq != 3 || b.State != "done" || b.Command != "ls" || b.Exit == nil || *b.Exit != 7 {
-		t.Fatalf("block payload: %#v", m["block"])
+	b := m.Block
+	if b == nil || b.Seq != 3 || b.State != "done" || b.Command != "ls" || b.Exit == nil || *b.Exit != 7 {
+		t.Fatalf("block payload: %#v", m.Block)
 	}
 	if got := pageEvent(&ptyd.Event{Type: "block"}); got != nil {
 		t.Fatalf("block event without a block: %#v", got)
 	}
 
-	snap, ok := pageEvent(&ptyd.Event{Type: "snapshot", Offset: 12, Blocks: []ptyd.Block{{Seq: 1, State: "prompt", Prompt: 10}}}).(map[string]any)
-	if !ok || snap["type"] != "snapshot" || snap["offset"] != int64(12) {
+	snap, ok := pageEvent(&ptyd.Event{Type: "snapshot", Offset: 12, Blocks: []ptyd.Block{{Seq: 1, State: "prompt", Prompt: 10}}}).(pageSnapshotEvent)
+	if !ok || snap.Type != "snapshot" || snap.Offset != int64(12) {
 		t.Fatalf("snapshot: %#v", snap)
 	}
-	blocks, ok := snap["blocks"].([]ptyd.Block)
-	if !ok || len(blocks) != 1 || blocks[0].Seq != 1 || blocks[0].Prompt != 10 {
-		t.Fatalf("snapshot blocks: %#v", snap["blocks"])
+	blocks := snap.Blocks
+	if len(blocks) != 1 || blocks[0].Seq != 1 || blocks[0].Prompt != 10 {
+		t.Fatalf("snapshot blocks: %#v", snap.Blocks)
 	}
-	empty, ok := pageEvent(&ptyd.Event{Type: "snapshot"}).(map[string]any)["blocks"].([]ptyd.Block)
-	if !ok || empty == nil || len(empty) != 0 {
-		t.Fatalf("a snapshot without blocks must carry []: %#v", empty)
+	emptySnap, ok := pageEvent(&ptyd.Event{Type: "snapshot"}).(pageSnapshotEvent)
+	if !ok || emptySnap.Blocks == nil || len(emptySnap.Blocks) != 0 {
+		t.Fatalf("a snapshot without blocks must carry []: %#v", emptySnap.Blocks)
 	}
 }

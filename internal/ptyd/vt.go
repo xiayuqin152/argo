@@ -1,6 +1,8 @@
 package ptyd
 
 import (
+	"bytes"
+	"encoding/binary"
 	"net/url"
 	"path/filepath"
 	"strconv"
@@ -170,9 +172,47 @@ func (v *vt) Safe() bool { return v.state == vtGround && v.utf8 == 0 }
 func (v *vt) Feed(p []byte) {
 	v.hasTitle, v.title, v.cwd, v.marks = false, "", "", v.marks[:0]
 	v.hasNotify, v.notifyText, v.hasBell = false, "", false
-	for _, c := range p {
-		v.step(c)
+	const (
+		hiBits uint64 = 0x8080808080808080
+		loBits uint64 = 0x0101010101010101
+		escPat uint64 = 0x1b1b1b1b1b1b1b1b
+		belPat uint64 = 0x0707070707070707
+	)
+	for i := 0; i < len(p); {
+		if v.state == vtGround && v.utf8 == 0 {
+			if rem := v.lastCP + checkpointEvery - v.pos; rem > 0 {
+				s := p[i : i+int(min(int64(len(p)-i), rem))]
+				j := 0
+				for ; j+8 <= len(s); j += 8 {
+					w := binary.LittleEndian.Uint64(s[j:])
+					x1 := w ^ escPat
+					x2 := w ^ belPat
+					if (w|((x1-loBits)&^x1)|((x2-loBits)&^x2))&hiBits != 0 {
+						break
+					}
+				}
+				for ; j < len(s); j++ {
+					c := s[j]
+					if c >= 0x80 || c == 0x1b || c == 0x07 {
+						break
+					}
+				}
+				if j > 0 {
+					v.pos += int64(j)
+					i += j
+					if v.pos-v.lastCP >= checkpointEvery {
+						v.cps = append(v.cps, checkpoint{v.pos, v.modes})
+						v.lastCP = v.pos
+					}
+					if i == len(p) || j == len(s) {
+						continue
+					}
+				}
+			}
+		}
+		v.step(p[i])
 		v.pos++
+		i++
 		if v.pos-v.lastCP >= checkpointEvery && v.Safe() {
 			v.cps = append(v.cps, checkpoint{v.pos, v.modes})
 			v.lastCP = v.pos
@@ -182,8 +222,12 @@ func (v *vt) Feed(p []byte) {
 
 // Prune forgets checkpoints before stream offset start.
 func (v *vt) Prune(start int64) {
-	for len(v.sizes) > 1 && v.sizes[1].Offset <= start {
-		v.sizes = v.sizes[1:]
+	k := 0
+	for k+1 < len(v.sizes) && v.sizes[k+1].Offset <= start {
+		k++
+	}
+	if k > 0 {
+		v.sizes = append(v.sizes[:0], v.sizes[k:]...)
 	}
 	i := 0
 	for i < len(v.cps) && v.cps[i].off < start {
@@ -346,6 +390,15 @@ func (v *vt) step(c byte) {
 	}
 }
 
+var (
+	osc133E        = []byte("133;E")
+	osc133EPrefix  = []byte("133;E;")
+	osc133StatePre = []byte("133;LoomCommandTextState;")
+	osc9ProgPrefix = []byte("4;")
+	osc777Notify   = []byte("notify")
+	osc777NotifyP  = []byte("notify;")
+)
+
 func (v *vt) dispatchCSI(final byte) {
 	if v.csiLong {
 		return
@@ -353,17 +406,29 @@ func (v *vt) dispatchCSI(final byte) {
 	modes := v.modes
 	switch {
 	case v.csiPrivate && v.csiInter == 0 && (final == 'h' || final == 'l'):
-		for _, field := range splitParams(v.csiParams) {
-			n, err := strconv.Atoi(field)
-			if err != nil {
+		n, hasDigit, bad := 0, false, false
+		for i := 0; i <= len(v.csiParams); i++ {
+			if i == len(v.csiParams) || v.csiParams[i] == ';' {
+				if hasDigit && !bad {
+					if bit := modeBit(n); bit != 0 {
+						if final == 'h' {
+							modes |= bit
+						} else {
+							modes &^= bit
+						}
+					}
+				}
+				n, hasDigit, bad = 0, false, false
 				continue
 			}
-			if bit := modeBit(n); bit != 0 {
-				if final == 'h' {
-					modes |= bit
-				} else {
-					modes &^= bit
+			c := v.csiParams[i]
+			if c >= '0' && c <= '9' {
+				hasDigit = true
+				if n <= 10000 {
+					n = n*10 + int(c-'0')
 				}
+			} else {
+				bad = true
 			}
 		}
 	case !v.csiPrivate && v.csiInter == '!' && final == 'p': // DECSTR
@@ -372,26 +437,13 @@ func (v *vt) dispatchCSI(final byte) {
 	v.setModes(modes, v.pos+1)
 }
 
-func splitParams(p []byte) []string {
-	var out []string
-	start := 0
-	for i := 0; i <= len(p); i++ {
-		if i == len(p) || p[i] == ';' {
-			out = append(out, string(p[start:i]))
-			start = i + 1
-		}
-	}
-	return out
-}
-
 // A discarded E must clear a previous pending command; a discarded source
 // mark must clear its claim. Otherwise an incomplete new capture could
 // inherit the previous E's complete state. The discarded text is not kept.
 func (v *vt) discardCommandOSC() {
-	text := string(v.osc)
-	if text == "133;E" || strings.HasPrefix(text, "133;E;") {
+	if bytes.Equal(v.osc, osc133E) || bytes.HasPrefix(v.osc, osc133EPrefix) {
 		v.marks = append(v.marks, oscMark{kind: 'E', off: v.pos + 1, cwd: v.lastCwd})
-	} else if strings.HasPrefix(text, "133;LoomCommandTextState;") {
+	} else if bytes.HasPrefix(v.osc, osc133StatePre) {
 		v.marks = append(v.marks, oscMark{kind: 'S', off: v.pos + 1, cwd: v.lastCwd})
 	}
 }
@@ -401,37 +453,37 @@ func (v *vt) dispatchOSC() {
 		v.discardCommandOSC()
 		return
 	}
-	num, text := string(v.osc), ""
-	for i, c := range v.osc {
-		if c == ';' {
-			num, text = string(v.osc[:i]), string(v.osc[i+1:])
-			break
-		}
+	num := v.osc
+	var text []byte
+	if i := bytes.IndexByte(v.osc, ';'); i >= 0 {
+		num, text = v.osc[:i], v.osc[i+1:]
 	}
-	switch num {
+	switch string(num) {
 	case "0", "2":
 		if len(text) <= maxTitle {
-			v.title, v.hasTitle, v.titleEnd = cleanTitle(text), true, v.pos+1
+			v.title, v.hasTitle, v.titleEnd = cleanTitle(string(text)), true, v.pos+1
 		}
 	case "7":
-		if dir := osc7Path(text); dir != "" {
+		if dir := osc7Path(string(text)); dir != "" {
 			v.cwd, v.lastCwd = dir, dir
 		}
 	case "133":
-		if m, ok := parseMark(text, v.pos+1, v.lastCwd); ok {
+		if m, ok := parseMark(string(text), v.pos+1, v.lastCwd); ok {
 			v.marks = append(v.marks, m)
 		}
-	case "9", "99":
+	case "9":
 		// OSC 9;4;<state>;<percent> is ConEmu's progress report (Claude Code,
 		// cargo), not a notification.
-		if num == "9" && OSC9Progress(text) {
+		if (len(text) == 1 && text[0] == '4') || bytes.HasPrefix(text, osc9ProgPrefix) {
 			return
 		}
-		v.hasNotify, v.notifyText = true, cleanTitle(text)
+		v.hasNotify, v.notifyText = true, cleanTitle(string(text))
+	case "99":
+		v.hasNotify, v.notifyText = true, cleanTitle(string(text))
 	case "777":
 		// rxvt-unicode's notification form: 777;notify;<title>;<body>.
-		if strings.HasPrefix(text, "notify;") || text == "notify" {
-			v.hasNotify, v.notifyText = true, cleanTitle(text)
+		if bytes.HasPrefix(text, osc777NotifyP) || bytes.Equal(text, osc777Notify) {
+			v.hasNotify, v.notifyText = true, cleanTitle(string(text))
 		}
 	}
 }

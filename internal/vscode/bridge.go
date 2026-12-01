@@ -706,60 +706,146 @@ func (h *hub) pagesOf(ws string) []*pageConn {
 // toPagesOf delivers an event from window w to the pages of every
 // (ws, context) the window is bound to and returns how many it reached.
 func (h *hub) toPagesOf(w *extWindow, ev pageEvent) int {
+	n, _, _ := h.deliverWindowEvent(w, ev, false)
+	return n
+}
+
+func (h *hub) deliverWindowEvent(w *extWindow, ev pageEvent, requireWindowFolder bool) (delivered int, inWindow bool, bindings []binding) {
 	h.mu.Lock()
 	key := w.key
 	window, folders := w.id, append([]string(nil), w.folders...)
-	w.active = time.Now()
+	if !requireWindowFolder {
+		w.active = time.Now()
+	}
 	h.mu.Unlock()
 	if key == "" {
-		return 0
+		return 0, false, nil
 	}
-	n := 0
-	for _, b := range h.m.reg.lookup(key) {
-		if ev.Path != "" && (ev.Type == "code_context" || ev.Type == "selection" || ev.Type == "send" || ev.Type == "conflict" || ev.Type == "openHere") {
-			roots, err := h.m.opts.Roots(b.WS)
-			if err != nil || !insideRoots(ev.Path, roots) {
+	bindings = h.m.reg.lookup(key)
+	needsPathCheck := ev.Path != "" && (ev.Type == "code_context" || ev.Type == "selection" || ev.Type == "send" || ev.Type == "conflict" || ev.Type == "openHere")
+	var (
+		realPath  string
+		wsRoots   map[string][]Root
+		wsRootErr map[string]bool
+		evalCache map[string]string
+	)
+	if needsPathCheck || requireWindowFolder {
+		if ev.Path == "" || !filepath.IsAbs(ev.Path) {
+			return 0, false, bindings
+		}
+		var err error
+		realPath, err = resolveExisting(filepath.Clean(ev.Path))
+		if err != nil {
+			return 0, false, bindings
+		}
+		wsRoots = make(map[string][]Root, len(bindings))
+		wsRootErr = make(map[string]bool, len(bindings))
+		evalCache = make(map[string]string, len(bindings)*2)
+		var allowed map[string]bool
+		if requireWindowFolder {
+			allowed = make(map[string]bool, len(bindings)*2)
+		}
+		for _, b := range bindings {
+			if _, seen := wsRoots[b.WS]; seen || wsRootErr[b.WS] {
 				continue
 			}
+			roots, err := h.m.opts.Roots(b.WS)
+			if err != nil {
+				wsRootErr[b.WS] = true
+				continue
+			}
+			wsRoots[b.WS] = roots
+			if requireWindowFolder {
+				for _, r := range roots {
+					allowed[filepath.Clean(r.Path)] = true
+				}
+			}
+		}
+		if requireWindowFolder {
+			matched := false
+			for _, f := range folders {
+				if !allowed[f] {
+					continue
+				}
+				if root := resolveRootCached(f, evalCache); root != "" && within(realPath, root) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return 0, false, bindings
+			}
+			inWindow = true
+			h.mu.Lock()
+			w.active = time.Now()
+			h.mu.Unlock()
+		}
+	}
+	correlate := false
+	switch ev.Type {
+	case "code_context", "selection", "send", "agentText", "pickAgent", "command", "conflict", "showCommand", "openHere":
+		correlate = true
+	}
+	for _, b := range bindings {
+		if needsPathCheck {
+			if wsRootErr[b.WS] || !insideResolvedRoots(realPath, wsRoots[b.WS], evalCache) {
+				continue
+			}
+		}
+		pages := h.pagesOf(b.WS)
+		if len(pages) == 0 {
+			continue
 		}
 		e := ev
 		e.Context = b.Context
 		// Every event the page correlates with an actual connection carries
 		// that connection's server-owned id and folders. Commands are native
 		// user actions; agentText/pickAgent answer Ask Agent / Let Agent Change.
-		switch ev.Type {
-		case "code_context", "selection", "send", "agentText", "pickAgent", "command", "conflict", "showCommand", "openHere":
+		if correlate {
 			e.Window, e.Folders = window, folders
 		}
-		for _, p := range h.pagesOf(b.WS) {
-			p.push(e)
-			n++
+		data, err := json.Marshal(e)
+		if err != nil {
+			continue
+		}
+		for _, p := range pages {
+			p.sink.Send(data)
+			delivered++
 		}
 	}
-	return n
+	return delivered, inWindow, bindings
 }
 
 func (h *hub) fromWindow(w *extWindow, msg extMsg) {
-	if !h.pathInWindow(w, msg.Path) {
+	if msg.Text != "" || msg.Type == "selection" {
+		if msg.Text == "" || len(msg.Text) > maxSelectionText || msg.StartLine < 1 || msg.EndLine < msg.StartLine {
+			return
+		}
+	}
+	if !filepath.IsAbs(msg.Path) {
 		return
 	}
 	ev := pageEvent{Type: msg.Type, Path: filepath.Clean(msg.Path), Language: msg.Language,
 		Version: msg.Version, Dirty: msg.Dirty, HasSelection: msg.HasSelection,
 		StartChar: msg.StartChar, EndChar: msg.EndChar, SelEndLine: msg.SelEndLine}
 	if msg.Text != "" || msg.Type == "selection" {
-		if msg.Text == "" || len(msg.Text) > maxSelectionText || msg.StartLine < 1 || msg.EndLine < msg.StartLine {
-			return
-		}
 		ev.StartLine, ev.EndLine, ev.Text = msg.StartLine, msg.EndLine, msg.Text
 	}
-	h.toPagesOf(w, ev)
+	_, inWindow, bindings := h.deliverWindowEvent(w, ev, true)
+	if !inWindow {
+		return
+	}
 	if msg.Type == "selection" && h.m.opts.OnSelection != nil {
 		end := msg.SelEndLine
 		if end < msg.EndLine {
 			end = msg.EndLine
 		}
+		workspaces := make([]string, 0, len(bindings))
+		for _, b := range bindings {
+			workspaces = append(workspaces, b.WS)
+		}
 		h.m.opts.OnSelection(Selection{
-			Workspaces: h.workspacesOf(w), Path: ev.Path,
+			Workspaces: workspaces, Path: ev.Path,
 			StartLine: msg.StartLine, EndLine: end, StartChar: msg.StartChar, EndChar: msg.EndChar,
 			Text: msg.Text,
 		})
@@ -1298,6 +1384,37 @@ func (h *hub) pushUnsavedFor(key string) {
 		seen[b.WS] = true
 		h.unsavedChanged(b.WS)
 	}
+}
+
+func resolveRootCached(path string, evalCache map[string]string) string {
+	if path == "" {
+		return ""
+	}
+	clean := filepath.Clean(path)
+	if resolved, ok := evalCache[clean]; ok {
+		return resolved
+	}
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		resolved = ""
+	}
+	evalCache[clean] = resolved
+	return resolved
+}
+
+// insideResolvedRoots reports whether already-resolved path real is inside one
+// of roots, memoizing EvalSymlinks per cleaned root path in evalCache.
+func insideResolvedRoots(real string, roots []Root, evalCache map[string]string) bool {
+	for _, r := range roots {
+		root := resolveRootCached(r.Path, evalCache)
+		if root == "" {
+			continue
+		}
+		if within(real, root) {
+			return true
+		}
+	}
+	return false
 }
 
 // insideRoots reports whether p, with symlinks resolved, is inside one of

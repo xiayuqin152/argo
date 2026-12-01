@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/statefile"
 )
 
 func TestPrivateRunAndPathIsolation(t *testing.T) {
@@ -256,5 +257,78 @@ func TestListRereadsOnlyChangedManifests(t *testing.T) {
 	listed.Unlock()
 	if kept != 4 {
 		t.Fatalf("cache holds %d runs, want the 4 readable ones", kept)
+	}
+}
+
+func TestManifestCacheModeCtimeAndTextRewritten(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if err := Create(model.Manifest{Version: 1, ID: "run-mode", Title: "abc"}); err != nil {
+		t.Fatal(err)
+	}
+	dir, _ := Dir("run-mode")
+	mf := filepath.Join(dir, "manifest.json")
+
+	// Populate both caches.
+	if _, _, err := ListChecked(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ManifestReadOnly("run-mode"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same-inode, same-size, same-mtime edit must be detected via ctime.
+	info, err := os.Stat(mf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(mf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	if err := os.WriteFile(mf, []byte(strings.Replace(string(raw), `"abc"`, `"xyz"`, 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(mf, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ManifestReadOnly("run-mode")
+	if err != nil || got.Title != "xyz" {
+		t.Fatalf("ManifestReadOnly after same-size/mtime edit: %+v, %v", got, err)
+	}
+
+	// chmod 0000 must invalidate cached hits when running as non-root.
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(mf, 0000); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(mf, 0600)
+		if _, err := ManifestReadOnly("run-mode"); err == nil {
+			t.Fatal("ManifestReadOnly served cached manifest after chmod 0000")
+		}
+		if _, broken, err := ListChecked(); err != nil || len(broken) != 1 {
+			t.Fatalf("ListChecked after chmod 0000: broken=%v err=%v", broken, err)
+		}
+		if err := os.Chmod(mf, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Repopulate and verify statefile.TextRewritten clears both caches.
+	if _, _, err := ListChecked(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ManifestReadOnly("run-mode"); err != nil {
+		t.Fatal(err)
+	}
+	statefile.TextRewritten()
+	listed.Lock()
+	nListed := len(listed.runs)
+	listed.Unlock()
+	readOnlyListed.Lock()
+	nRO := len(readOnlyListed.runs)
+	readOnlyListed.Unlock()
+	if nListed != 0 || nRO != 0 {
+		t.Fatalf("TextRewritten left cached entries: listed=%d readOnly=%d", nListed, nRO)
 	}
 }

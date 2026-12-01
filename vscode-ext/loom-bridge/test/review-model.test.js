@@ -321,3 +321,18 @@ test('FT71-01: a default base names its source', () => {
   assert.equal(m.compareEnds({ kind: 'branch', base: 'master' }, { baseRef: 'master' }), 'master → 工作区', 'a base the user gave is shown as is');
   assert.equal(m.compareEnds({ kind: 'branch' }, { baseRef: '0123456789abcdef0123456789abcdef01234567', baseSource: 'task-commit' }), '01234567（任务创建时的基准提交） → 工作区');
 });
+
+test('buildTree computes bottom-up fileCount, countFiles falls back without it, and joinPath trims slashes', () => {
+  const tree = m.buildTree(m.fileEntries({ files }), 'tree');
+  assert.equal(tree[0].fileCount, 1); // a/b/c
+  assert.equal(tree[1].fileCount, 1); // docs
+  assert.equal(tree[2].fileCount, 3); // src (app/main.go, app/main_test.go, latest.go)
+  assert.equal(tree[2].children[0].fileCount, 2); // src/app
+  assert.equal(m.countFiles(tree), 5);
+  // Fallback when fileCount is absent on hand-built dir nodes.
+  assert.equal(m.countFiles([{ kind: 'dir', name: 'x', children: [{ kind: 'file', name: 'a' }, { kind: 'dir', name: 'y', children: [{ kind: 'file', name: 'b' }] }] }]), 2);
+  // joinPath trims trailing/leading slashes cleanly.
+  assert.equal(m.joinPath('/w/r///', '///src/a.go'), '/w/r/src/a.go');
+  assert.equal(m.joinPath('/', '/a.go'), '/a.go');
+  assert.equal(m.joinPath('/w/r', 'a.go'), '/w/r/a.go');
+});

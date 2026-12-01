@@ -1,11 +1,15 @@
 package providers
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -445,5 +449,137 @@ func TestTaskCleanupRetryOffline(t *testing.T) {
 				t.Fatalf("retry retained previous identity: %+v, %v", got, err)
 			}
 		})
+	}
+}
+
+func TestTaskWaitFlockFastPathAndStopTransitionOffline(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	meta := TaskMeta{ID: "evidence", Status: TaskRunning, PID: 100, ProcessStart: "original"}
+	writeTaskFixture(t, meta, "steady running task skips 10 Hz flock until meta changes")
+	mockTaskCleanup(t, nil)
+
+	var mu sync.Mutex
+	var signals []syscall.Signal
+	groupAlive := true
+	taskCleanupGroupAlive = func(pid int) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return pid == 100 && groupAlive
+	}
+	done := make(chan error, 1)
+	cleanup := mockTaskSignals(t, func(pid int, sig syscall.Signal) error {
+		mu.Lock()
+		signals = append(signals, sig)
+		if sig == syscall.SIGKILL {
+			groupAlive = false
+			done <- nil
+		}
+		mu.Unlock()
+		return nil
+	})
+	process := taskProcessResult{pid: 100, done: done, cleanup: cleanup, exitCode: func() int { return 0 }}
+	waitErrCh := make(chan error, 1)
+	go func() {
+		waitErrCh <- waitTaskProcessResult(meta, process, 150*time.Millisecond, nil)
+	}()
+
+	// Wait past the first tick so lastStamp is populated and subsequent ticks
+	// take the stat fast-path without acquiring flock.
+	time.Sleep(220 * time.Millisecond)
+
+	// Hold an exclusive lock on the task lock file for 2+ ticks and verify
+	// we acquire it immediately and nothing blocks; then request stop under lock.
+	lockStart := time.Now()
+	err := withTaskLock("evidence", func() error {
+		if time.Since(lockStart) > 50*time.Millisecond {
+			t.Errorf("withTaskLock waited %v; expected fast-path ticks not to contend", time.Since(lockStart))
+		}
+		time.Sleep(220 * time.Millisecond)
+		cur, err := ReadTask("evidence")
+		if err != nil {
+			return err
+		}
+		cur.StopRequested = true
+		return writeTask(cur)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case err := <-waitErrCh:
+		if err != nil {
+			t.Fatalf("waitTaskProcessResult = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("waitTaskProcessResult did not observe StopRequested or advance TERM -> KILL")
+	}
+
+	mu.Lock()
+	gotSignals := append([]syscall.Signal(nil), signals...)
+	mu.Unlock()
+	if !reflect.DeepEqual(gotSignals, []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL}) {
+		t.Fatalf("stop transition signals = %v, want [TERM KILL]", gotSignals)
+	}
+	if got := evidenceMeta(t); got.Status != TaskCancelled || got.StopSignaled == nil || got.StopKilled == nil {
+		t.Fatalf("cancelled receipt = %+v", got)
+	}
+}
+
+func TestTaskWaitStatFastPathCatchesInPlaceEditOffline(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	meta := TaskMeta{ID: "evidence", Name: "aaaa", Status: TaskRunning, PID: 100, ProcessStart: "orig-one"}
+	dir := writeTaskFixture(t, meta, "same-inode same-size same-mtime identity change")
+	metaPath := filepath.Join(dir, "meta.json")
+	mockTaskCleanup(t, nil)
+
+	done := make(chan error, 1)
+	cleanup := mockTaskSignals(t, func(int, syscall.Signal) error {
+		done <- nil
+		return nil
+	})
+	process := taskProcessResult{pid: 100, done: done, cleanup: cleanup, exitCode: func() int { return 0 }}
+	waitErrCh := make(chan error, 1)
+	go func() {
+		waitErrCh <- waitTaskProcessResult(meta, process, taskStopGrace, nil)
+	}()
+
+	// Let first tick populate lastStamp.
+	time.Sleep(220 * time.Millisecond)
+
+	// In-place same-size, same-mtime edit changing ProcessStart must be caught
+	// via ctime in taskMetaStamp on the very next tick.
+	before, err := os.Stat(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := bytes.ReplaceAll(raw, []byte(`"orig-one"`), []byte(`"orig-two"`))
+	if bytes.Equal(raw, updated) || len(updated) != len(raw) {
+		t.Fatal("fixture did not produce a same-size edit")
+	}
+	if err := os.WriteFile(metaPath, updated, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(metaPath, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case err := <-waitErrCh:
+		if err == nil || !strings.Contains(err.Error(), "worker identity changed") {
+			t.Fatalf("expected identity change failure, got: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("waitTaskProcessResult missed same-inode/same-size/same-mtime meta edit")
 	}
 }

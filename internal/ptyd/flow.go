@@ -1,6 +1,7 @@
 package ptyd
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"net"
@@ -218,9 +219,10 @@ func (s *Server) attach(conn net.Conn, req Request) {
 // goes away.
 func (t *terminal) readClient(c *client) {
 	defer t.detach(c)
+	br := bufio.NewReaderSize(c.conn, 4<<10)
 	nextUser := true
 	for {
-		kind, payload, err := ReadFrame(c.conn)
+		kind, payload, err := ReadFrame(br)
 		if err != nil {
 			return
 		}
@@ -273,6 +275,7 @@ func (t *terminal) writeClient(c *client) {
 	var coalesceArmed bool
 	var coalesceFor time.Time
 	var lastSent time.Time
+	var frameBuf []byte
 	defer func() {
 		if coalesce != nil {
 			coalesce.Stop()
@@ -280,7 +283,8 @@ func (t *terminal) writeClient(c *client) {
 	}()
 	for {
 		var events []Event
-		var prefix, data []byte
+		var prefix []byte
+		dataLen := 0
 		needPauseSync := false
 		t.mu.Lock()
 		for {
@@ -389,8 +393,20 @@ func (t *terminal) writeClient(c *client) {
 				if len(c.events) > 0 {
 					limit = min(limit, c.events[0].off-c.pos) // an event goes out where it happened
 				}
-				data = t.replay.ReadAt(c.pos, int(limit))
-				c.pos += int64(len(data))
+				want := int(min(limit, avail))
+				if want > 0 {
+					need := frameHeaderSize + want
+					if len(frameBuf) < need {
+						size := max(len(frameBuf)*2, 4<<10)
+						for size < need {
+							size *= 2
+						}
+						size = min(size, frameHeaderSize+frameMax)
+						frameBuf = make([]byte, size)
+					}
+					dataLen = t.replay.ReadInto(frameBuf[frameHeaderSize:frameHeaderSize+want], c.pos)
+					c.pos += int64(dataLen)
+				}
 				if c.pos < t.replay.End() {
 					lastSent = time.Time{} // remaining backlog is already due immediately
 				} else {
@@ -398,7 +414,7 @@ func (t *terminal) writeClient(c *client) {
 				}
 				if c.flow {
 					wasBlocked := c.blocked
-					c.unacked += len(data)
+					c.unacked += dataLen
 					c.blocked = c.unacked >= flowHigh
 					if c.blocked != wasBlocked || t.outputPaused.Load() {
 						needPauseSync = true
@@ -423,7 +439,7 @@ func (t *terminal) writeClient(c *client) {
 		if len(prefix) > 0 && WriteFrame(c.conn, FrameData, prefix) != nil {
 			return
 		}
-		if len(data) > 0 && WriteFrame(c.conn, FrameData, data) != nil {
+		if dataLen > 0 && writePrependFrame(c.conn, FrameData, frameBuf, dataLen) != nil {
 			return
 		}
 	}

@@ -163,7 +163,7 @@ func (u *bridgeUpgrade) restartServer() {
 			return
 		}
 		u.m.startMu.Lock()
-		u.m.up.Store(false)
+		u.m.markDown()
 		err := StopServer(u.m.layout, stopGrace+time.Second)
 		u.m.startMu.Unlock()
 		if err == nil && u.ctx.Err() == nil {

@@ -1192,6 +1192,16 @@ func PickRaceInto(id, member string, merge bool, into string, o RemoveOptions) (
 			}
 			tasks[m.Name] = t
 		}
+		var allTasks []TaskMeta
+		allTasksLoaded := false
+		var allTasksErr error
+		loadTasks := func() ([]TaskMeta, error) {
+			if !allTasksLoaded {
+				allTasks, allTasksErr = ListTasks()
+				allTasksLoaded = true
+			}
+			return allTasks, allTasksErr
+		}
 		var problems []string
 		var ignored []IgnoredWorktree
 		otherProblem := false
@@ -1204,10 +1214,11 @@ func PickRaceInto(id, member string, merge bool, into string, o RemoveOptions) (
 			// send/--again continue a member in the same checkout. A pick must
 			// not delete a worktree another (possibly just-started) round is
 			// still writing, even when that round has not made it dirty yet.
-			users, err := liveWorktreeTasks(t.Worktree.Path, m.Task)
+			all, err := loadTasks()
 			if err != nil {
 				return fmt.Errorf("检查成员 %s 的工作树占用失败：%v", m.Name, err)
 			}
+			users := raceLiveWorktreeTasksFrom(all, t.Worktree.Path, m.Task)
 			if len(users) > 0 {
 				otherProblem = true
 				problems = append(problems, fmt.Sprintf("%s：工作树 %s 仍被任务 %s 使用；先等它结束或 task stop", m.Name, t.Worktree.Path, strings.Join(users, ", ")))
@@ -1247,7 +1258,7 @@ func PickRaceInto(id, member string, merge bool, into string, o RemoveOptions) (
 		target := ""
 		if doMerge {
 			var err error
-			if target, err = checkRaceMerge(rec, win, tasks[member], into); err != nil {
+			if target, err = checkRaceMerge(rec, win, tasks[member], into, loadTasks); err != nil {
 				return err
 			}
 		}
@@ -1301,6 +1312,10 @@ func liveWorktreeTasks(path, exclude string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return raceLiveWorktreeTasksFrom(tasks, path, exclude), nil
+}
+
+func raceLiveWorktreeTasksFrom(tasks []TaskMeta, path, exclude string) []string {
 	clean := filepath.Clean(path)
 	var ids []string
 	for _, t := range tasks {
@@ -1319,7 +1334,7 @@ func liveWorktreeTasks(path, exclude string) ([]string, error) {
 			ids = append(ids, t.ID)
 		}
 	}
-	return ids, nil
+	return ids
 }
 
 func manualMerge(path string, m RaceMember) string {
@@ -1330,7 +1345,7 @@ func manualMerge(path string, m RaceMember) string {
 // to merge into: the repository's main checkout on base, or the integration
 // checkout into (UT-10). Each refusal names the manual command so the user
 // can finish the merge themselves.
-func checkRaceMerge(rec RaceRecord, win RaceMember, t TaskMeta, into string) (string, error) {
+func checkRaceMerge(rec RaceRecord, win RaceMember, t TaskMeta, into string, loadTasks func() ([]TaskMeta, error)) (string, error) {
 	path := rec.Repo
 	refuse := func(format string, a ...any) error {
 		return raceConflict("不合并：%s。什么都没有改；可以自己处理后手动合并：%s", fmt.Sprintf(format, a...), manualMerge(path, win))
@@ -1357,9 +1372,12 @@ func checkRaceMerge(rec RaceRecord, win RaceMember, t TaskMeta, into string) (st
 	if t.Worktree == nil || t.Worktree.RemovedAt != nil {
 		return "", refuse("胜者 %s 的工作树已不存在，无法确认它的改动都已提交", win.Name)
 	}
-	if users, err := liveWorktreeTasks(t.Worktree.Path, win.Task); err != nil {
+	if loadTasks == nil {
+		loadTasks = ListTasks
+	}
+	if all, err := loadTasks(); err != nil {
 		return "", fmt.Errorf("检查胜者工作树占用失败：%v", err)
-	} else if len(users) > 0 {
+	} else if users := raceLiveWorktreeTasksFrom(all, t.Worktree.Path, win.Task); len(users) > 0 {
 		return "", refuse("胜者 %s 的工作树 %s 仍被任务 %s 使用，等它结束再合并", win.Name, t.Worktree.Path, strings.Join(users, ", "))
 	}
 	if dirty, err := gitTrim(t.Worktree.Path, "status", "--porcelain", "--untracked-files=all"); err != nil {

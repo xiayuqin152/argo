@@ -262,6 +262,9 @@ func stuckSince(s *stuckView) time.Time {
 // Keep question consumers aligned with state.Of: ended members and questions
 // preceding a user reset are not waiting for an answer any more.
 func currentAsks(asks []askView, snap model.Snapshot, reset time.Time) []askView {
+	if len(asks) == 0 {
+		return []askView{}
+	}
 	current := map[string]bool{}
 	for _, a := range snap.Agents {
 		if a.Ask == nil || a.Status.Ended() || !a.Ask.At.After(reset) {

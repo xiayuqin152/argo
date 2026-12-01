@@ -14,30 +14,87 @@ export const modKey = isMac ? '⌘' : 'Ctrl+';
 // morph(). `on<type>` handlers go into `el._on`, behind one shared listener per
 // type, so morph() can swap in a later render's closures.
 export function h(sel, attrs, ...kids) {
-  const m = sel.match(/^([a-z0-9-]+)?((?:[.#][\w-]+)*)$/i);
-  const el = document.createElement(m?.[1] || 'div');
-  for (const part of (m?.[2] || '').match(/[.#][\w-]+/g) || []) {
-    if (part[0] === '.') el.classList.add(part.slice(1)); else el.id = part.slice(1);
+  const parsed = parseSel(sel);
+  const el = document.createElement(parsed.tag);
+  if (parsed.cls) {
+    if (typeof HTMLElement === 'function' && el instanceof HTMLElement) el.className = parsed.cls;
+    else for (const c of parsed.clsList) el.classList.add(c);
   }
+  if (parsed.id) el.id = parsed.id;
   if (attrs && (typeof attrs !== 'object' || attrs instanceof Node || Array.isArray(attrs))) { kids.unshift(attrs); attrs = null; }
-  for (const [k, v] of Object.entries(attrs || {})) {
-    if (v === undefined || v === null || v === false) continue;
-    if (k === 'key') el._key = String(v);
-    else if (k.startsWith('on') && typeof v === 'function') listen(el, k.slice(2).toLowerCase(), v);
-    else if (k === 'class') el.className += (el.className ? ' ' : '') + v;
-    else if (k === 'style' && typeof v === 'object') { for (const [sk, sv] of Object.entries(v)) { if (sk.startsWith('--')) el.style.setProperty(sk, sv); else el.style[sk] = sv; } }
-    else if (k === 'dataset') Object.assign(el.dataset, v);
-    else if (k === 'text') el.textContent = v;
-    else el.setAttribute(k, v === true ? '' : v);
+  if (attrs) {
+    for (const k in attrs) {
+      if (!Object.hasOwn(attrs, k)) continue;
+      const v = attrs[k];
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'key') el._key = String(v);
+      else if (k.startsWith('on') && typeof v === 'function') listen(el, k.slice(2).toLowerCase(), v);
+      else if (k === 'class') el.className += (el.className ? ' ' : '') + v;
+      else if (k === 'style' && typeof v === 'object') {
+        for (const sk in v) {
+          if (!Object.hasOwn(v, sk)) continue;
+          const sv = v[sk];
+          if (sk.startsWith('--')) el.style.setProperty(sk, sv); else el.style[sk] = sv;
+        }
+      }
+      else if (k === 'dataset') Object.assign(el.dataset, v);
+      else if (k === 'text') el.textContent = v;
+      else el.setAttribute(k, v === true ? '' : v);
+    }
   }
-  append(el, kids);
+  if (kids.length) append(el, kids);
   return el;
 }
+const SEL_CACHE = new Map();
+function parseSel(sel) {
+  let parsed = SEL_CACHE.get(sel);
+  if (parsed) return parsed;
+  const m = sel.match(/^([a-z0-9-]+)?((?:[.#][\w-]+)*)$/i);
+  const tag = m?.[1] || 'div';
+  let id = '';
+  const clsList = [];
+  const rest = m?.[2] || '';
+  if (rest) {
+    for (const part of rest.match(/[.#][\w-]+/g) || []) {
+      const name = part.slice(1);
+      if (part[0] === '.') { if (!clsList.includes(name)) clsList.push(name); }
+      else id = name;
+    }
+  }
+  parsed = { tag, id, cls: clsList.join(' '), clsList };
+  if (SEL_CACHE.size < 4096) SEL_CACHE.set(sel, parsed);
+  return parsed;
+}
 function append(el, kids) {
-  for (const k of kids) {
+  const hasAppendChild = typeof el.appendChild === 'function';
+  if (kids.length === 1) {
+    const k = kids[0];
+    if (k === null || k === undefined || k === false) return;
+    if (!Array.isArray(k)) {
+      if (k instanceof Node) {
+        if (hasAppendChild) el.appendChild(k);
+        else el.append(k);
+      } else {
+        const s = String(k);
+        if (hasAppendChild && s && 'firstChild' in el && !el.firstChild) el.textContent = s;
+        else {
+          const t = document.createTextNode(s);
+          if (hasAppendChild) el.appendChild(t);
+          else el.append(t);
+        }
+      }
+      return;
+    }
+  }
+  for (let i = 0; i < kids.length; i++) {
+    const k = kids[i];
     if (k === null || k === undefined || k === false) continue;
     if (Array.isArray(k)) append(el, k);
-    else el.append(k instanceof Node ? k : document.createTextNode(String(k)));
+    else {
+      const n = k instanceof Node ? k : document.createTextNode(String(k));
+      if (hasAppendChild) el.appendChild(n);
+      else el.append(n);
+    }
   }
 }
 // put(el, ...kids) replaces el's children by h()'s rule: null, undefined and
@@ -80,6 +137,7 @@ export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 // show; an unstamped node is always replaced.
 let stampMisses = 0;
 export function stamp(node, ...captured) {
+  if (!captured.length) { node._sig = '[]'; return node; }
   try { node._sig = JSON.stringify(captured); } catch { node._sig = 'unstampable' + (++stampMisses); }
   return node;
 }
@@ -88,36 +146,90 @@ export function stamp(node, ...captured) {
 export const inert = (nodes) => nodes.filter(Boolean).map((n) => stamp(n));
 // Controls hold state the DOM equality below cannot see.
 const STATEFUL = 'input, textarea, select, canvas, video, iframe, [contenteditable]';
-const sameNode = (old, next) => old.nodeType === 1 && old._sig !== undefined && old._sig === next._sig
-  && old.isEqualNode(next) && !old.matches(STATEFUL) && !old.querySelector(STATEFUL);
+const STATEFUL_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'CANVAS', 'VIDEO', 'IFRAME', 'input', 'textarea', 'select', 'canvas', 'video', 'iframe']);
+function isStateful(el) {
+  if (STATEFUL_TAGS.has(el.tagName)) return true;
+  if (typeof el.hasAttribute === 'function' ? el.hasAttribute('contenteditable') : el.getAttribute('contenteditable') !== null) return true;
+  return el.firstElementChild !== null && el.childNodes.length > 0 && Boolean(el.querySelector(STATEFUL));
+}
 export function patchChildren(parent, next, { scroll = null } = {}) {
+  // Fast path: exact identity match in place (no-op render).
+  const raw = parent.childNodes;
+  if (raw.length === next.length) {
+    let exact = true;
+    for (let i = 0; i < next.length; i++) {
+      if (raw[i] !== next[i]) { exact = false; break; }
+    }
+    if (exact) {
+      for (let i = 0; i < next.length; i++) count('patch.same');
+      return next.slice();
+    }
+  }
   // Match first, touching nothing: an existing child (a persistent node, like
   // a status item that outlives its renders) stands in for itself wherever it
   // moved; the rest take the first later current child that can stand in for
   // them. Identity first keeps a reordered list to moving the few nodes that
   // crossed another one, instead of rebuilding everything between their old
   // and new places (F2, uxload1: a row moving up re-created ~20 rows).
-  const olds = Array.from(parent.childNodes);
+  const olds = Array.from(raw);
   const matched = new Array(next.length).fill(null);
   const used = new Set();
   const taken = new Array(olds.length).fill(false);
   const positions = new Map();
-  olds.forEach((node, i) => positions.set(node, i));
-  next.forEach((node, i) => {
+  for (let i = 0; i < olds.length; i++) positions.set(olds[i], i);
+  for (let i = 0; i < next.length; i++) {
+    const node = next[i];
     const at = positions.get(node);
-    if (at === undefined || taken[at]) return;
+    if (at === undefined || taken[at]) continue;
     matched[i] = node; used.add(node); taken[at] = true;
-  });
+  }
   let from = 0;
-  next.forEach((node, i) => {
-    if (matched[i]) { count(matched[i] === node ? 'patch.same' : 'patch.kept'); return; }
-    for (let j = from; j < olds.length; j++) {
-      if (taken[j] || olds[j] === node || !sameNode(olds[j], node)) continue;
-      matched[i] = olds[j]; used.add(olds[j]); taken[j] = true; from = j + 1;
-      count('patch.kept');
-      return;
+  let bySig = null;
+  let stateful = null;
+  for (let i = 0; i < next.length; i++) {
+    if (matched[i]) { count('patch.same'); continue; }
+    const node = next[i];
+    if (!olds.length || !node || node.nodeType !== 1 || node._sig === undefined) continue;
+    if (!bySig) {
+      bySig = new Map();
+      for (let j = 0; j < olds.length; j++) {
+        if (taken[j]) continue;
+        const old = olds[j];
+        if (old.nodeType !== 1 || old._sig === undefined) continue;
+        const key = `${old.tagName}\0${old._sig}`;
+        let b = bySig.get(key);
+        if (!b) { b = { indices: [], head: 0 }; bySig.set(key, b); }
+        b.indices.push(j);
+      }
     }
-  });
+    const bucket = bySig.get(`${node.tagName}\0${node._sig}`);
+    if (!bucket) continue;
+    const { indices } = bucket;
+    while (bucket.head < indices.length && (indices[bucket.head] < from || taken[indices[bucket.head]] || (stateful && stateful[indices[bucket.head]] === 2))) bucket.head++;
+    for (let k = bucket.head; k < indices.length; k++) {
+      const j = indices[k];
+      if (taken[j] || (stateful && stateful[j] === 2)) continue;
+      const old = olds[j];
+      if (old === node || old._sig !== node._sig || !old.isEqualNode(node)) continue;
+      if (!stateful) stateful = new Uint8Array(olds.length);
+      if (stateful[j] === 0) stateful[j] = isStateful(old) ? 2 : 1;
+      if (stateful[j] === 2) {
+        if (k === bucket.head) bucket.head = k + 1;
+        continue;
+      }
+      matched[i] = old; used.add(old); taken[j] = true; from = j + 1;
+      bucket.head = k + 1;
+      count('patch.kept');
+      break;
+    }
+  }
+  if (olds.length === next.length) {
+    let unchanged = true;
+    for (let i = 0; i < olds.length; i++) {
+      if (matched[i] !== olds[i]) { unchanged = false; break; }
+    }
+    if (unchanged) return matched;
+  }
   // WebKit has no overflow-anchor: where the user has scrolled, keep the first
   // visible row where it was on screen when the order changes.
   const anchor = scroll && scrollAnchor(scroll, parent);
@@ -128,11 +240,11 @@ export function patchChildren(parent, next, { scroll = null } = {}) {
   // run are moved. A node moving from the end to the front therefore moves
   // only itself, instead of re-attaching every node in between (F2, uxload1:
   // one row bubbling up re-inserted the whole visible segment).
-  const stay = longestInOrder(matched, olds);
+  const stay = longestInOrder(matched, olds, positions);
   let cursor = null;
   for (let i = next.length - 1; i >= 0; i--) {
     const node = matched[i] || next[i];
-    if (!matched[i] || !stay.has(matched[i])) {
+    if (!matched[i] || (stay && !stay.has(matched[i]))) {
       parent.insertBefore(node, cursor);
       if (!matched[i]) count('patch.swapped'); else count('patch.moved');
     }
@@ -148,18 +260,30 @@ export function patchChildren(parent, next, { scroll = null } = {}) {
 
 // longestInOrder is the set of matched children whose current order already
 // fits `next` (the longest increasing run of their positions in `olds`): they
-// can stay, and everything else has to move.
-function longestInOrder(matched, olds) {
-  const at = new Map(olds.map((node, i) => [node, i]));
+// can stay, and everything else has to move. Returns null when every matched
+// child is already in strictly increasing order.
+function longestInOrder(matched, olds, at) {
   const seq = [];
-  for (const node of matched) { const i = node ? at.get(node) : undefined; if (i !== undefined) seq.push(i); }
+  let last = -1;
+  let ordered = true;
+  for (let i = 0; i < matched.length; i++) {
+    const node = matched[i];
+    const idx = node ? at.get(node) : undefined;
+    if (idx !== undefined) {
+      if (idx <= last) ordered = false;
+      last = idx;
+      seq.push(idx);
+    }
+  }
+  if (ordered) return null;
   const tails = [], prev = new Array(seq.length);
-  seq.forEach((v, i) => {
+  for (let i = 0; i < seq.length; i++) {
+    const v = seq[i];
     let a = 0, b = tails.length;
     while (a < b) { const c = (a + b) >> 1; if (seq[tails[c]] < v) a = c + 1; else b = c; }
     prev[i] = a > 0 ? tails[a - 1] : -1;
     tails[a] = i;
-  });
+  }
   const keep = new Set();
   for (let i = tails.length ? tails[tails.length - 1] : -1; i >= 0; i = prev[i]) keep.add(olds[seq[i]]);
   return keep;
@@ -229,15 +353,34 @@ function listen(el, type, fn) {
   on[type] = fn;
 }
 
-const OPAQUE = 'canvas, video, iframe, [contenteditable], [data-opaque]';
-const FIELD = 'input, textarea';
+const OPAQUE_TAGS = new Set(['CANVAS', 'VIDEO', 'IFRAME', 'canvas', 'video', 'iframe']);
+const FIELD_TAGS = new Set(['INPUT', 'TEXTAREA', 'input', 'textarea']);
+const isOpaque = (o) => OPAQUE_TAGS.has(o.tagName) || o.getAttribute('contenteditable') !== null || o.getAttribute('data-opaque') !== null;
 const PRESS_LIMIT = 600; // ms, as press.js: a longer press is a hold, not a click
 const DRAG_LIMIT = 5000; // a drag keeps its source row until it ends
 const HOVER_IDLE = 1500; // a pointer resting this long no longer holds the order
 
 let press = null; // { target, timer }
-let hover = null; // { target, timer }
+let hoverTarget = null;
+let hoverAt = 0;
+let hoverTimer = 0;
 const held = new Map(); // parent -> its morph opts, for parents morphed under a hold
+
+function armHoverTimer() {
+  if (hoverTimer || !hoverTarget || !held.size) return;
+  const remain = Math.max(0, Math.min(HOVER_IDLE, HOVER_IDLE - (Date.now() - hoverAt)));
+  hoverTimer = setTimeout(onHoverTimer, remain);
+}
+function clearHoverTimer() {
+  if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = 0; }
+}
+function onHoverTimer() {
+  hoverTimer = 0;
+  if (!hoverTarget || !held.size) return;
+  const elapsed = Date.now() - hoverAt;
+  if (elapsed >= 0 && elapsed < HOVER_IDLE) { hoverTimer = setTimeout(onHoverTimer, HOVER_IDLE - elapsed); return; }
+  hoverEnd();
+}
 
 export function morph(parent, next, opts = {}) {
   const hold = opts.hold || 'press';
@@ -245,12 +388,20 @@ export function morph(parent, next, opts = {}) {
   collect(next, fresh);
   const target = holdTarget(parent, hold);
   const frozen = opts.freeze === 'all' && !!target;
+  const rawActive = document.activeElement;
+  const active = rawActive && parent.contains(rawActive) ? rawActive : null;
   // Frozen, nothing leaves `fresh`, so the release can morph from it again.
   const plan = frozen
-    ? (reconcile(parent, fresh, hold, document.activeElement, true), fresh)
-    : reconcile(parent, fresh, hold, document.activeElement, false);
-  if (plan) { parent._morph = plan; held.set(parent, { ...opts, hold }); }
-  else if (held.delete(parent)) parent._morph = undefined;
+    ? (reconcile(parent, fresh, hold, active, true, null), fresh)
+    : reconcile(parent, fresh, hold, active, false, target);
+  if (plan) {
+    parent._morph = plan;
+    held.set(parent, { ...opts, hold });
+    if (hold === 'hover' && hoverTarget) armHoverTimer();
+  } else if (held.delete(parent)) {
+    parent._morph = undefined;
+    if (!held.size) clearHoverTimer();
+  }
   return Array.from(parent.childNodes);
 }
 
@@ -264,94 +415,170 @@ function collect(kids, out) {
 
 function holdTarget(parent, hold) {
   if (press && parent.contains(press.target)) return press.target;
-  if (hold === 'hover' && hover && parent.contains(hover.target)) return hover.target;
+  if (hold === 'hover' && hoverTarget) {
+    const elapsed = Date.now() - hoverAt;
+    if (elapsed >= 0 && elapsed < HOVER_IDLE) {
+      if (parent.contains(hoverTarget)) return hoverTarget;
+    } else {
+      hoverTarget = null;
+    }
+  }
+  return null;
+}
+
+function childContaining(parent, node) {
+  for (let cur = node; cur && cur !== parent; cur = cur.parentNode) {
+    if (cur.parentNode === parent) return cur;
+  }
   return null;
 }
 
 const kind = (n) => (n.nodeType === 1 ? n.tagName : n.nodeName);
 
-// Morphs the children of `parent` into `fresh`. Each container level finds
-// the pointer target itself, so the order is held at every level the pointer
-// is in; the return value is the full order to apply when the hold ends (null
-// when nothing was held). `frozen` only patches matched pairs, all the way
-// down, and shells the rest.
-function reconcile(parent, fresh, hold, active, frozen) {
-  const target = frozen ? null : holdTarget(parent, hold);
+// Morphs the children of `parent` into `fresh`. Each container level receives
+// the active pointer target only if it contains it, so the order is held at
+// every level the pointer is in; the return value is the full order to apply
+// when the hold ends (null when nothing was held). `frozen` only patches
+// matched pairs, all the way down, and shells the rest.
+function reconcile(parent, fresh, hold, active, frozen, target) {
   const olds = Array.from(parent.childNodes);
   const current = new Set(olds);
-  const match = new Array(fresh.length).fill(null);
-  const taken = new Set();
-  const keys = new Array(fresh.length);
-  const seen = new Set();
-  fresh.forEach((n, i) => {
+  const match = olds.length ? new Array(fresh.length).fill(null) : null;
+  const taken = olds.length ? new Set() : null;
+  let keys = null;
+  let seen = null;
+  for (let i = 0; i < fresh.length; i++) {
+    const n = fresh[i];
     if (current.has(n)) { match[i] = n; taken.add(n); }
     const k = n._key;
-    if (k === undefined) return;
-    if (seen.has(k)) { console.error('morph: duplicate key', k, 'under', parent); count('morph.dupKey'); return; }
+    if (k === undefined) continue;
+    if (!seen) { seen = new Set(); keys = new Array(fresh.length); }
+    if (seen.has(k)) { console.error('morph: duplicate key', k, 'under', parent); count('morph.dupKey'); continue; }
     seen.add(k);
     keys[i] = k;
-  });
-  const byKey = new Map();
-  const loose = new Map(); // kind -> unkeyed old children in order
-  for (const o of olds) {
-    if (taken.has(o)) continue;
-    if (o._key !== undefined && !byKey.has(o._key)) byKey.set(o._key, o);
-    else { const q = loose.get(kind(o)); if (q) q.push(o); else loose.set(kind(o), [o]); }
   }
-  fresh.forEach((n, i) => {
-    if (match[i]) return;
-    let o;
-    if (keys[i] !== undefined) {
-      o = byKey.get(keys[i]);
-      if (o && kind(o) !== kind(n)) o = undefined;
-    } else {
-      o = loose.get(kind(n))?.shift();
+  if (olds.length === 0) {
+    if (!frozen) {
+      for (let i = 0; i < fresh.length; i++) {
+        const n = fresh[i];
+        buildSubtree(n);
+        count(n.parentNode === parent ? 'morph.moved' : 'morph.created');
+        parent.insertBefore(n, null);
+      }
+      if (held.delete(parent)) {
+        parent._morph = undefined;
+        if (!held.size) clearHoverTimer();
+      }
     }
-    if (!o) return;
+    return null;
+  }
+  const targetChild = !frozen && target ? childContaining(parent, target) : null;
+  const activeChild = active ? childContaining(parent, active) : null;
+  let byKey = null;
+  let loose = null; // kind -> { list, head } of unkeyed old children in order
+  for (let i = 0; i < olds.length; i++) {
+    const o = olds[i];
+    if (taken.has(o)) continue;
+    if (o._key !== undefined && (!byKey || !byKey.has(o._key))) {
+      if (!byKey) byKey = new Map();
+      byKey.set(o._key, o);
+    } else {
+      if (!loose) loose = new Map();
+      const k = kind(o);
+      const q = loose.get(k);
+      if (q) q.list.push(o); else loose.set(k, { list: [o], head: 0 });
+    }
+  }
+  for (let i = 0; i < fresh.length; i++) {
+    if (match[i]) continue;
+    const n = fresh[i];
+    let o;
+    if (keys && keys[i] !== undefined) {
+      if (byKey) {
+        o = byKey.get(keys[i]);
+        if (o && kind(o) !== kind(n)) o = undefined;
+      }
+    } else if (loose) {
+      const q = loose.get(kind(n));
+      if (q && q.head < q.list.length) o = q.list[q.head++];
+    }
+    if (!o) continue;
     match[i] = o; taken.add(o);
-    patch(o, n, active, hold, frozen);
-  });
+    patch(o, n, o === activeChild ? active : null, hold, frozen, o === targetChild ? target : null);
+  }
   if (frozen) {
-    for (const o of olds) if (!taken.has(o)) shell(o);
+    for (let i = 0; i < olds.length; i++) if (!taken.has(olds[i])) shell(olds[i]);
     return null;
   }
 
-  const plan = fresh.map((n, i) => match[i] || n);
+  const plan = new Array(fresh.length);
+  for (let i = 0; i < fresh.length; i++) plan[i] = match[i] || fresh[i];
   let want = plan;
-  const pin = target ? olds.findIndex((o) => o.contains(target)) : -1;
+  const pin = targetChild ? olds.indexOf(targetChild) : -1;
   if (pin >= 0) {
     // Held: the head keeps its order, dropped nodes in it turn into shells, and
     // new nodes the data puts above the last head node wait for the release.
     const head = olds.slice(0, pin + 1);
     const inHead = new Set(head);
     let cut = -1;
-    plan.forEach((n, i) => { if (inHead.has(n)) cut = i; });
-    for (const o of head) if (!taken.has(o)) shell(o);
+    for (let i = 0; i < plan.length; i++) { if (inHead.has(plan[i])) cut = i; }
+    for (let i = 0; i < head.length; i++) if (!taken.has(head[i])) shell(head[i]);
     want = head.concat(plan.filter((n, i) => !inHead.has(n) && (match[i] || i > cut)));
   }
 
-  const keep = new Set(want);
-  for (const o of olds) if (!keep.has(o)) { o.remove(); count('morph.removed'); }
-  const forced = [];
-  if (pin >= 0) forced.push(olds[pin]);
-  const focused = active && olds.find((o) => o.contains(active));
-  if (focused) forced.push(focused);
-  const stay = inOrder(want, olds, forced);
-  let ref = null;
-  for (let k = want.length - 1; k >= 0; k--) {
-    const n = want[k];
-    if (!stay.has(n)) {
-      if (!current.has(n)) buildSubtree(n);
-      count(n.parentNode === parent ? 'morph.moved' : 'morph.created');
-      parent.insertBefore(n, ref);
+  let sameAll = want.length === olds.length;
+  if (sameAll) {
+    for (let i = 0; i < olds.length; i++) {
+      if (want[i] !== olds[i]) { sameAll = false; break; }
     }
-    ref = n;
+  }
+  if (!sameAll) {
+    const keep = new Set(want);
+    for (let i = 0; i < olds.length; i++) {
+      const o = olds[i];
+      if (!keep.has(o)) { o.remove(); count('morph.removed'); }
+    }
+    let ordered = true;
+    let oi = 0;
+    for (let i = 0; i < want.length; i++) {
+      const n = want[i];
+      if (!current.has(n)) continue;
+      while (oi < olds.length && olds[oi] !== n) oi++;
+      if (oi >= olds.length) { ordered = false; break; }
+      oi++;
+    }
+    let stay;
+    if (ordered) {
+      stay = current;
+    } else {
+      const forced = [];
+      if (pin >= 0) forced.push(olds[pin]);
+      const focused = active ? childContaining(parent, active) : null;
+      if (focused) forced.push(focused);
+      stay = inOrder(want, olds, forced);
+    }
+    let ref = null;
+    for (let k = want.length - 1; k >= 0; k--) {
+      const n = want[k];
+      if (!stay.has(n)) {
+        if (!current.has(n)) buildSubtree(n);
+        count(n.parentNode === parent ? 'morph.moved' : 'morph.created');
+        parent.insertBefore(n, ref);
+      }
+      ref = n;
+    }
   }
   // Each pinned level registers itself: a release replay of the top morph
   // matches the kept child containers as current nodes without patching them,
   // so every level needs its own entry to replay its own last order.
-  if (pin >= 0) { parent._morph = plan; held.set(parent, { hold }); }
-  else if (held.delete(parent)) parent._morph = undefined;
+  if (pin >= 0) {
+    parent._morph = plan;
+    held.set(parent, { hold });
+    if (hold === 'hover' && hoverTarget) armHoverTimer();
+  } else if (held.delete(parent)) {
+    parent._morph = undefined;
+    if (!held.size) clearHoverTimer();
+  }
   return pin >= 0 ? plan : null;
 }
 
@@ -359,8 +586,10 @@ function reconcile(parent, fresh, hold, active, frozen) {
 // already in order and contains every `forced` child (a forced child out of
 // order with an earlier one is dropped from the set).
 function inOrder(want, olds, forced) {
-  const at = new Map(olds.map((o, i) => [o, i]));
-  const pos = new Map(want.map((n, i) => [n, i]));
+  const at = new Map();
+  for (let i = 0; i < olds.length; i++) at.set(olds[i], i);
+  const pos = new Map();
+  for (let i = 0; i < want.length; i++) pos.set(want[i], i);
   const must = [];
   for (const f of forced) {
     if (!pos.has(f) || must.includes(f)) continue;
@@ -371,28 +600,29 @@ function inOrder(want, olds, forced) {
   // longest run of those then contains all forced nodes.
   const seq = [];
   let m = 0;
-  want.forEach((n, i) => {
-    if (!at.has(n)) return;
+  for (let i = 0; i < want.length; i++) {
+    const n = want[i];
+    if (!at.has(n)) continue;
     while (m < must.length && pos.get(must[m]) < i) m++;
     const lo = m > 0 ? at.get(must[m - 1]) : -1;
     const hi = must[m] && pos.get(must[m]) > i ? at.get(must[m]) : Infinity;
     if (must[m] === n || (at.get(n) > lo && at.get(n) < hi)) seq.push(n);
-  });
+  }
   // Longest increasing subsequence of old positions (patience sorting).
   const tails = [], prev = new Array(seq.length);
-  seq.forEach((n, i) => {
-    const v = at.get(n);
+  for (let i = 0; i < seq.length; i++) {
+    const v = at.get(seq[i]);
     let a = 0, b = tails.length;
     while (a < b) { const c = (a + b) >> 1; if (at.get(seq[tails[c]]) < v) a = c + 1; else b = c; }
     prev[i] = a > 0 ? tails[a - 1] : -1;
     tails[a] = i;
-  });
+  }
   const stay = new Set();
   for (let i = tails.length ? tails[tails.length - 1] : -1; i >= 0; i = prev[i]) stay.add(seq[i]);
   return stay;
 }
 
-function patch(o, n, active, hold, frozen) {
+function patch(o, n, active, hold, frozen, target) {
   if (o.nodeType !== 1) {
     if (o.nodeValue !== n.nodeValue) { o.nodeValue = n.nodeValue; count('morph.patched'); }
     return;
@@ -401,25 +631,47 @@ function patch(o, n, active, hold, frozen) {
   if (o._x !== undefined || n._x !== undefined) o._x = n._x;
   if (o._tick !== undefined || n._tick !== undefined) o._tick = n._tick;
   handlers(o, n);
-  if (o.matches(OPAQUE)) return;
-  for (const a of n.attributes) {
+  if (isOpaque(o)) return;
+  const nAttrs = n.attributes;
+  for (let i = 0; i < nAttrs.length; i++) {
+    const a = nAttrs[i];
     if (o.getAttributeNS(a.namespaceURI, a.localName) === a.value) continue;
     o.setAttributeNS(a.namespaceURI, a.name, a.value);
     count('morph.patched');
   }
-  for (const a of Array.from(o.attributes)) {
+  const oAttrs = o.attributes;
+  for (let i = oAttrs.length - 1; i >= 0; i--) {
+    const a = oAttrs[i];
     if (n.hasAttributeNS(a.namespaceURI, a.localName)) continue;
     o.removeAttributeNS(a.namespaceURI, a.localName);
     count('morph.patched');
   }
-  if (o.matches(FIELD)) return;
+  if (FIELD_TAGS.has(o.tagName)) return;
   const sameChildren = n._childrenSignature !== undefined && o._childrenSignature === n._childrenSignature;
   if (sameChildren) return;
   o._childrenSignature = undefined;
   buildChildren(n);
+  const oKids = o.childNodes;
+  const nKids = n.childNodes;
+  if (oKids.length === 0 && nKids.length === 0) {
+    if (!frozen && held.delete(o)) {
+      o._morph = undefined;
+      if (!held.size) clearHoverTimer();
+    }
+    o._childrenSignature = frozen ? undefined : n._childrenSignature;
+    return;
+  }
+  if (!held.has(o) && !target && oKids.length === 1 && nKids.length === 1) {
+    const o0 = oKids[0], n0 = nKids[0];
+    if (o0.nodeType === 3 && n0.nodeType === 3 && o0._key === undefined && n0._key === undefined) {
+      if (o0 !== n0) patch(o0, n0, null, hold, frozen, null);
+      o._childrenSignature = frozen ? undefined : n._childrenSignature;
+      return;
+    }
+  }
   // Frozen overrides per-level pinning; otherwise each level pins around the
   // pointer target it contains itself (the wall's group/grid nesting).
-  const plan = reconcile(o, Array.from(n.childNodes), hold, active, frozen);
+  const plan = reconcile(o, Array.from(nKids), hold, active, frozen, target);
   o._childrenSignature = frozen || plan ? undefined : n._childrenSignature;
 }
 
@@ -445,12 +697,16 @@ function shell(o) {
 // Re-morphs every held parent whose hold has ended, with its last full order.
 function release() {
   for (const [parent, opts] of [...held]) {
-    if (holdTarget(parent, opts.hold)) continue;
+    if (holdTarget(parent, opts.hold)) {
+      if (opts.hold === 'hover' && hoverTarget) armHoverTimer();
+      continue;
+    }
     held.delete(parent);
     const plan = parent._morph;
     parent._morph = undefined;
     try { morph(parent, plan, opts); } catch (e) { console.error('morph release failed', e); }
   }
+  if (!held.size) clearHoverTimer();
 }
 
 function pressEnd() {
@@ -460,9 +716,10 @@ function pressEnd() {
   release();
 }
 function hoverEnd() {
-  if (!hover) return;
-  clearTimeout(hover.timer);
-  hover = null;
+  clearHoverTimer();
+  if (!hoverTarget) return;
+  hoverTarget = null;
+  hoverAt = 0;
   release();
 }
 
@@ -487,8 +744,8 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
   document.addEventListener('click', () => { if (press) setTimeout(pressEnd, 0); }, true);
   // Hover: from a pointer move until the pointer leaves the page or rests.
   document.addEventListener('pointermove', (e) => {
-    clearTimeout(hover?.timer);
-    hover = { target: e.target, timer: setTimeout(hoverEnd, HOVER_IDLE) };
+    hoverTarget = e.target;
+    hoverAt = Date.now();
     if (held.size) release();
   }, true);
   document.addEventListener('pointerout', (e) => { if (!e.relatedTarget) hoverEnd(); }, true);
@@ -587,6 +844,7 @@ export function icon(name, cls = '') {
     return p;
   })();
   s.setAttribute('class', 'i ' + cls);
+  s._childrenSignature = 'icon:' + key;
   return s;
 }
 
@@ -618,13 +876,18 @@ export function cliLogo(name, engine = '') {
         proto = p;
       }
     }
-    if (proto) return proto.cloneNode(true);
+    if (proto) {
+      const clone = proto.cloneNode(true);
+      clone._childrenSignature = 'brand:' + file;
+      return clone;
+    }
     const logo = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     logo.setAttribute('viewBox', '0 0 24 24');
     logo.setAttribute('class', 'logo cli-brand');
     logo.setAttribute('aria-hidden', 'true');
     logo.dataset.cli = file === 'codex-color' ? 'codex' : 'claude';
     logo.innerHTML = CLI_BRAND_PATHS[file];
+    logo._childrenSignature = 'brand:' + file;
     return logo;
   }
   const logo = h('img.logo', { src: asset(`/vendor/icons/${file}.svg`), alt: '', 'aria-hidden': 'true' });

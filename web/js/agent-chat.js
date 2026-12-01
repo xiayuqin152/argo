@@ -30,6 +30,12 @@ import { bindMessageQuote, quoteDraftFits } from './agent-chat-quote.js';
 let deliverMessage;
 export function setChatDelivery(fn) { deliverMessage = fn; }
 const UPLOAD_NOTE = '正在上传附件…';
+const PURE_GROW = new Set(['insertText', 'insertLineBreak', 'insertCompositionText']);
+function countNewlines(s) {
+  let n = 0;
+  for (let i = s.indexOf('\n'); i >= 0; i = s.indexOf('\n', i + 1)) n++;
+  return n;
+}
 const store = (() => { try { return window.localStorage; } catch { return null; } })();
 if (!document.querySelector('link[data-loom="agent-chat"]')) document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/agent-chat.css'), dataset: { loom: 'agent-chat' } }));
 
@@ -112,8 +118,9 @@ export class AgentChat {
       // WebKit applies its Tab caret after the focus event's default action.
       if (this.draftCaret != null) requestAnimationFrame(() => this.restoreDraftCaret());
     });
-    this.input.addEventListener('input', () => { this.editDraft(); this.draftCaret = null; this.p.markSeen(); this.saveDraft(); this.resizeInput(); this.updateComposer(); });
+    this.input.addEventListener('input', (e) => { this.editDraft(); this.draftCaret = null; this.p.markSeen(); bus.emit('composer-draft'); this.scheduleSaveDraft(); this.scheduleResizeInput(e); this.updateComposer(); });
     this.input.addEventListener('select', () => this.scheduleSaveDraft());
+    this.input.addEventListener('blur', () => { if (this.draftSaveTimer) this.saveDraft(); });
     this.el.addEventListener('keydown', (e) => {
       if (e.isComposing || e.keyCode === 229 || this.ime.composing || this.navigation.ime.composing) return;
       if ((isMac ? e.metaKey : e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') {
@@ -130,17 +137,14 @@ export class AgentChat {
       if (this.visible) { this.renderQuestion(); this.renderApprovals(); this.poll(); this.navigation.resume(); } else { this.cancelRead(); this.navigation.pause(); }
     });
     this.observer.observe(pane.el);
-    this.resizeObserver = new ResizeObserver(() => {
-      cancelAnimationFrame(this.resizeFrame);
-      this.resizeFrame = requestAnimationFrame(() => this.resizeInput());
-    });
+    this.resizeObserver = new ResizeObserver(() => this.scheduleResizeInput());
     this.resizeObserver.observe(this.el);
     this.resizeObserver.observe(this.dock);
     this.resizeObserver.observe(this.attention);
     this.resizeObserver.observe(this.navigation.el);
-    this.onVisibility = () => { if (document.hidden) { this.cancelRead(); this.navigation.pause(); } else { this.renderQuestion(); this.renderApprovals(); this.poll(); this.navigation.resume(); } };
+    this.onVisibility = () => { if (document.hidden) { if (this.draftSaveTimer) this.saveDraft(); this.cancelRead(); this.navigation.pause(); } else { this.renderQuestion(); this.renderApprovals(); this.poll(); this.navigation.resume(); } };
     document.addEventListener('visibilitychange', this.onVisibility);
-    this.unsub = bus.on('agents', () => { if (this.active) this.renderQuestion(); });
+    this.unsub = bus.on('agents', (d) => { if (d?.wsID && d.wsID !== this.p.ws) return; if (this.active) this.renderQuestion(); });
     this.unsubApproval = bus.on('agent-approval', ({ hostID, item, items, live = true, snapshot = 0 }) => {
       if (hostID !== this.p.hostID) return;
       if (items) {
@@ -214,8 +218,24 @@ export class AgentChat {
     this.attachBtn.setAttribute('aria-busy', String(!!this.uploading));
     this.navigation?.updateReady(ready);
   }
+  scheduleResizeInput(e = null) {
+    if (e) {
+      if (PURE_GROW.has(e.inputType)) this.inputPureGrow = true;
+      else this.inputMayShrink = true;
+    }
+    if (typeof requestAnimationFrame !== 'function' || typeof cancelAnimationFrame !== 'function') {
+      this.resizeInput();
+      return;
+    }
+    if (this.resizeFrame) cancelAnimationFrame(this.resizeFrame);
+    this.resizeFrame = requestAnimationFrame(() => {
+      this.resizeFrame = 0;
+      if (!this.disposed) this.resizeInput();
+    });
+  }
   resizeInput() {
-    if (!this.active || !this.el.clientWidth) return;
+    const width = this.el.clientWidth;
+    if (!this.active || !width) return;
     const height = this.el.clientHeight, compact = height < 500, navigating = !this.navigation.panel.hidden;
     const layoutKey = `${height}:${compact ? 1 : 0}:${navigating ? 1 : 0}`;
     if (this.lastLayoutKey !== layoutKey) {
@@ -226,17 +246,56 @@ export class AgentChat {
       this.el.style.setProperty('--chat-attention-max', `${Math.min(220, Math.floor(height * (compact ? navigating ? .08 : .18 : .25)))}px`);
       this.el.style.setProperty('--chat-navigation-max', `${Math.max(128, Math.min(260, Math.floor(height * (compact ? .4 : .34))))}px`);
     }
-    const padding = parseFloat(getComputedStyle(this.dock).paddingBottom) || 0;
+    const paddingKey = `${width <= 560 ? 1 : 0}:${compact ? 1 : 0}`;
+    if (this.dockPaddingKey !== paddingKey) {
+      this.dockPaddingKey = paddingKey;
+      this.dockPaddingBottom = parseFloat(getComputedStyle(this.dock).paddingBottom) || 0;
+    }
+    const padding = this.dockPaddingBottom;
     const prevInputOffset = this.input.offsetHeight;
-    const inputBoxDelta = Math.max(0, prevInputOffset - this.input.clientHeight);
+    const prevInputClient = this.input.clientHeight;
+    const inputBoxDelta = Math.max(0, prevInputOffset - prevInputClient);
     const fixed = this.composer.scrollHeight - prevInputOffset + this.attention.offsetHeight + this.navigation.el.offsetHeight + (compact && navigating ? 44 : 60) + padding + (this.jump.hidden ? 0 : this.jump.offsetHeight);
     const status = Math.min(this.dockStatus.scrollHeight, compact ? 32 : 100);
     const max = Math.max(52, Math.min(216, Math.floor(height * .32), height - fixed - status));
-    this.input.style.maxHeight = `${max}px`;
-    this.input.style.height = 'auto';
-    const nextInputHeight = Math.min(this.input.scrollHeight, max);
-    this.input.style.height = `${nextInputHeight}px`;
-    this.dockStatus.style.maxHeight = `${Math.max(0, height - fixed - (nextInputHeight + inputBoxDelta))}px`;
+    const maxStr = `${max}px`;
+    if (this.input.style.maxHeight !== maxStr) this.input.style.maxHeight = maxStr;
+    const val = this.input.value;
+    const sameVal = val === this.lastInputValue;
+    const newlines = sameVal ? (this.lastInputLines || 0) : countNewlines(val);
+    const prevLen = this.lastInputLen || 0;
+    const prevLines = this.lastInputLines || 0;
+    const mayShrink = !!this.inputMayShrink;
+    const pureGrow = !!this.inputPureGrow;
+    const widthChanged = this.lastInputWidth !== width;
+    this.lastInputValue = val;
+    this.lastInputLen = val.length;
+    this.lastInputLines = newlines;
+    this.lastInputWidth = width;
+    this.inputMayShrink = false;
+    this.inputPureGrow = false;
+    let nextInputHeight;
+    const currentHeight = this.input.style.height;
+    if (!val) {
+      if (currentHeight !== 'auto') this.input.style.height = 'auto';
+      nextInputHeight = Math.min(this.input.scrollHeight, max);
+    } else if (currentHeight === 'auto' || this.input.scrollHeight > prevInputClient) {
+      nextInputHeight = Math.min(this.input.scrollHeight, max);
+      if (currentHeight !== 'auto' || this.input.scrollHeight > prevInputClient) {
+        const heightStr = `${nextInputHeight}px`;
+        if (currentHeight !== heightStr) this.input.style.height = heightStr;
+      }
+    } else if (!widthChanged && currentHeight && currentHeight.endsWith('px') && (sameVal || (!mayShrink && pureGrow && val.length >= prevLen && newlines >= prevLines))) {
+      nextInputHeight = Math.min(parseFloat(currentHeight), max);
+      const heightStr = `${nextInputHeight}px`;
+      if (currentHeight !== heightStr) this.input.style.height = heightStr;
+    } else {
+      this.input.style.height = 'auto';
+      nextInputHeight = Math.min(this.input.scrollHeight, max);
+      this.input.style.height = `${nextInputHeight}px`;
+    }
+    const statusMax = `${Math.max(0, height - fixed - (nextInputHeight + inputBoxDelta))}px`;
+    if (this.dockStatus.style.maxHeight !== statusMax) this.dockStatus.style.maxHeight = statusMax;
   }
   scheduleSaveDraft() {
     if (!this.identity) return;
@@ -262,7 +321,11 @@ export class AgentChat {
     }
     this.draftWarning.textContent = ''; this.draftWarning.hidden = true;
     const drafts = loadDrafts(store, this.draftStoreKey);
-    setDraft(drafts, store, this.draftStoreKey, this.draftID, draft, now);
+    const was = drafts.get(this.draftID);
+    const empty = !draft.text && !draft.refs.length;
+    const same = empty ? !was : !!was && was.text === draft.text && (was.caret || 0) === (draft.caret || 0)
+      && (was.ws || '') === (draft.ws || '') && JSON.stringify(was.refs || []) === JSON.stringify(draft.refs);
+    if (!same) setDraft(drafts, store, this.draftStoreKey, this.draftID, draft, now);
     bus.emit('composer-draft');
     return true;
   }
@@ -284,6 +347,8 @@ export class AgentChat {
     return { ...next, session: owner.identity.session };
   }
   restoreDraft() {
+    if (this.draftSaveTimer && typeof clearTimeout === 'function') clearTimeout(this.draftSaveTimer);
+    this.draftSaveTimer = 0;
     this.retryIntent = null;
     this.draftWarning.textContent = ''; this.draftWarning.hidden = true;
     const resumed = this.resumedDraft?.session === this.identity?.session ? this.resumedDraft : null;
@@ -751,7 +816,12 @@ export class AgentChat {
     const draftStoreKey = this.draftStoreKey;
     const draftSends = this.draftSends ||= new Map(), slot = JSON.stringify([draftStoreKey, draftID]);
     const previous = draftSends.get(slot);
-    const savedDraft = loadDrafts(store, draftStoreKey).get(draftID) || previous?.savedDraft;
+    const now = Date.now();
+    const pendingCandidate = this.draftSaveTimer
+      ? { at: now, text: this.input.value, caret: this.draftCaret ?? this.input.selectionStart ?? 0, refs: [...attachments], ws }
+      : null;
+    const pendingDraft = pendingCandidate && quoteDraftFits(pendingCandidate, now) ? pendingCandidate : null;
+    const savedDraft = pendingDraft || loadDrafts(store, draftStoreKey).get(draftID) || previous?.savedDraft;
     this.notice.textContent = '';
     const retry = this.retryIntent;
     // Content equality only checks an explicitly restored intent's payload;
@@ -996,7 +1066,8 @@ export class AgentChat {
     this.uploadFailures = []; this.uploadReady = ''; this.uploadReadyVersion = 0;
     this.observer.disconnect(); this.resizeObserver.disconnect(); this.unbindIme(); this.unsub(); this.unsubApproval();
     this.navigation.dispose();
-    cancelAnimationFrame(this.resizeFrame);
+    if (this.resizeFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.resizeFrame);
+    this.resizeFrame = 0;
     document.removeEventListener('visibilitychange', this.onVisibility);
     window.removeEventListener('pagehide', this.onPageHide);
     this.toggle.remove(); this.el.remove();

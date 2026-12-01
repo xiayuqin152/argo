@@ -193,4 +193,4 @@ function scanNotices() {
     }
   });
 }
-bus.on('agents', scanNotices);
+bus.on('agents', (d) => { if (!d?.wsID || d.wsID === app.wsId) scanNotices(); });

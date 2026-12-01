@@ -2,11 +2,13 @@ package providers
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/paths"
 	"loom/internal/procid"
 )
@@ -971,5 +974,290 @@ func TestManualClaudeArgvUsesDefaultProcessHome(t *testing.T) {
 	s, ok := DetectManualSession("claude", procs)
 	if !ok || s.ID != id || s.Binding != "argv-session" || s.Title != "child-default-title" || s.Usage.Model != "child-default-model" {
 		t.Fatalf("default config must remain the child HOME/.claude: %+v %v", s, ok)
+	}
+}
+
+func TestProcessClassifierCacheInvalidationAndPrecedence(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base := t.TempDir()
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
+	t.Setenv("LOOM_CLI_PATH", filepath.Join(base, "bin"))
+	t.Setenv("PATH", filepath.Join(base, "bin"))
+
+	cfgPath, err := ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Configured profile overrides catalog default ("claude" -> "codex") and adds custom wrapper.
+	writeCfg := func(profiles []model.Profile) {
+		t.Helper()
+		b, err := json.Marshal(map[string]any{"profiles": profiles})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCfg([]model.Profile{
+		{Name: "Override Claude", Command: "claude", Engine: "codex"},
+		{Name: "Custom Wrap", Command: "aaaa-wrap", Engine: "claude"},
+	})
+
+	c1 := NewProcessClassifier()
+	if got := c1.engine("claude"); got != "codex" {
+		t.Fatalf("configured profile did not override catalog default: got %q, want codex", got)
+	}
+	if got := c1.engine("aaaa-wrap"); got != "claude" {
+		t.Fatalf("configured custom wrapper: got %q, want claude", got)
+	}
+	if got := c1.engine("codex"); got != "codex" {
+		t.Fatalf("catalog default codex: got %q, want codex", got)
+	}
+	for _, bad := range []string{"", "   ", ".", "/"} {
+		if got := c1.engine(bad); got != "" {
+			t.Fatalf("engine(%q) = %q, want empty", bad, got)
+		}
+		if got := UnmanagedEngine(bad); got != "" {
+			t.Fatalf("UnmanagedEngine(%q) = %q, want empty", bad, got)
+		}
+	}
+	if got := UnmanagedEngine("aaaa-wrap"); got != "claude" {
+		t.Fatalf("UnmanagedEngine(aaaa-wrap) = %q, want claude", got)
+	}
+
+	// Second call hits cache and returns the same immutable map.
+	c2 := NewProcessClassifier()
+	if reflect.ValueOf(c1.commands).Pointer() != reflect.ValueOf(c2.commands).Pointer() {
+		t.Fatal("second NewProcessClassifier did not hit classifierCache")
+	}
+
+	// Same-inode, same-size, same-mtime edit invalidates via taskMetaStamp ctime.
+	// Sleep past one coarse kernel timer tick so ctime advances deterministically.
+	time.Sleep(15 * time.Millisecond)
+	before, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := bytes.ReplaceAll(raw, []byte(`"aaaa-wrap"`), []byte(`"bbbb-wrap"`))
+	if bytes.Equal(raw, updated) || len(updated) != len(raw) {
+		t.Fatal("fixture did not make a same-size config edit")
+	}
+	if err := os.WriteFile(cfgPath, updated, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(cfgPath, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	c3 := NewProcessClassifier()
+	if c3.engine("aaaa-wrap") != "" || c3.engine("bbbb-wrap") != "claude" {
+		t.Fatalf("in-place config edit not observed: aaaa=%q bbbb=%q", c3.engine("aaaa-wrap"), c3.engine("bbbb-wrap"))
+	}
+
+	// Deleting config.json invalidates and restores catalog defaults.
+	if err := os.Remove(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	c4 := NewProcessClassifier()
+	if c4.engine("claude") != "claude" || c4.engine("bbbb-wrap") != "" {
+		t.Fatalf("config delete not observed: claude=%q bbbb=%q", c4.engine("claude"), c4.engine("bbbb-wrap"))
+	}
+
+	// Changing detected CLIs' Links invalidates classifierCache via classifierCLIEqual.
+	cachePath, err := cliCachePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := strings.Join(CLIDirs(), string(filepath.ListSeparator)) + "|" + cachePath
+	detector.Lock()
+	detector.key = key
+	detector.clis = []CLI{{Name: "Wrap", Command: "wrap-cli", Engine: "claude", Links: []string{"link-one"}}}
+	detector.Unlock()
+	c5 := NewProcessClassifier()
+	if c5.engine("link-one") != "claude" {
+		t.Fatalf("detected link-one = %q, want claude", c5.engine("link-one"))
+	}
+	detector.Lock()
+	detector.clis = []CLI{{Name: "Wrap", Command: "wrap-cli", Engine: "claude", Links: []string{"link-two"}}}
+	detector.Unlock()
+	c6 := NewProcessClassifier()
+	if c6.engine("link-one") != "" || c6.engine("link-two") != "claude" {
+		t.Fatalf("Links change not observed: link-one=%q link-two=%q", c6.engine("link-one"), c6.engine("link-two"))
+	}
+
+	// Changing PATH invalidates cache.
+	t.Setenv("PATH", filepath.Join(base, "other-bin"))
+	c7 := NewProcessClassifier()
+	if reflect.ValueOf(c6.commands).Pointer() == reflect.ValueOf(c7.commands).Pointer() {
+		t.Fatal("PATH change did not invalidate classifierCache")
+	}
+}
+
+func TestManualUsageDeltaAndCodexAtomicity(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// Claude: delta append, unterminated trailing line, and in-place O_TRUNC rewrite-larger.
+	claudePath := filepath.Join(dir, "claude-delta.jsonl")
+	writeLines(t, claudePath,
+		object{"type": "user", "sessionId": "s1", "cwd": dir, "message": object{"content": "hi"}},
+		object{"type": "assistant", "timestamp": "2026-11-01T00:00:01Z",
+			"message": object{"model": "claude-opus-4", "usage": object{"input_tokens": 100.0, "output_tokens": 10.0}}},
+	)
+	u, ok := manualUsage("claude", claudePath)
+	if !ok || u.Model != "claude-opus-4" || u.Context != 100 {
+		t.Fatalf("initial claude usage = %+v %v", u, ok)
+	}
+	appendText := func(path, text string) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(text); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Non-usage + synthetic lines must keep prior model & context.
+	appendText(claudePath, `{"type":"progress","data":"tick"}`+"\n"+
+		`{"type":"assistant","timestamp":"2026-11-01T00:00:02Z","message":{"model":"<synthetic>","usage":{"input_tokens":0}}}`+"\n")
+	if u, ok := manualUsage("claude", claudePath); !ok || u.Model != "claude-opus-4" || u.Context != 100 {
+		t.Fatalf("delta non-usage/synthetic lost prior state: %+v %v", u, ok)
+	}
+	// Unterminated partial line at EOF must not advance usageOffset past the last '\n'.
+	appendText(claudePath, `{"type":"assistant","timestamp":"2026-11-01T00:00:03Z","message":{"model":"claude-sonnet-4","usage":{"input_tokens":250`)
+	if u, ok := manualUsage("claude", claudePath); !ok || u.Model != "claude-opus-4" || u.Context != 100 {
+		t.Fatalf("unterminated line corrupted usage: %+v %v", u, ok)
+	}
+	// Finishing the line completes the record on the next delta read.
+	appendText(claudePath, `}}}`+"\n")
+	if u, ok := manualUsage("claude", claudePath); !ok || u.Model != "claude-sonnet-4" || u.Context != 250 {
+		t.Fatalf("completed partial line = %+v %v, want sonnet/250", u, ok)
+	}
+	// In-place O_TRUNC rewrite-larger on the SAME inode: anchor mismatch forces fallback.
+	beforeInfo, err := os.Stat(claudePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewritten := `{"type":"user","sessionId":"s1","cwd":"` + dir + `","padding":"` + strings.Repeat("p", 512) + `"}` + "\n" +
+		`{"type":"assistant","timestamp":"2026-11-01T00:00:04Z","message":{"model":"claude-haiku-4","usage":{"input_tokens":999}}}` + "\n"
+	if err := os.WriteFile(claudePath, []byte(rewritten), 0600); err != nil {
+		t.Fatal(err)
+	}
+	afterInfo, err := os.Stat(claudePath)
+	if err != nil || !os.SameFile(beforeInfo, afterInfo) || afterInfo.Size() <= beforeInfo.Size() {
+		t.Fatalf("fixture did not rewrite larger on same inode: before=%d after=%d", beforeInfo.Size(), afterInfo.Size())
+	}
+	if u, ok := manualUsage("claude", claudePath); !ok || u.Model != "claude-haiku-4" || u.Context != 999 {
+		t.Fatalf("same-inode O_TRUNC rewrite-larger = %+v %v, want haiku/999", u, ok)
+	}
+
+	// Codex: *float64 zero-vs-null semantics and atomic Telemetry+Cache clearing.
+	codexPath := filepath.Join(dir, "codex-delta.jsonl")
+	writeLines(t, codexPath,
+		object{"type": "session_meta", "payload": object{"id": "c-atom", "cwd": dir}},
+		object{"type": "turn_context", "payload": object{"model": "gpt-5"}},
+		object{"type": "event_msg", "timestamp": "2026-11-01T00:00:01Z", "payload": object{
+			"type": "token_count",
+			"info": object{
+				"last_token_usage":     object{"total_tokens": 500.0},
+				"model_context_window": 128000.0,
+				"total_token_usage":    object{"input_tokens": 1000.0, "cached_input_tokens": 600.0, "output_tokens": 100.0},
+			},
+		}},
+	)
+	u1, ok1 := manualUsage("codex", codexPath)
+	if !ok1 || u1.Model != "gpt-5" || u1.Context != 500 || u1.Window != 128000 || u1.Telemetry == nil || u1.Cache == nil || u1.Cache.HitRatio != 0.6 {
+		t.Fatalf("initial codex usage = %+v %v", u1, ok1)
+	}
+	prevTelemetry := *u1.Telemetry
+	prevCache := *u1.Cache
+
+	// Append newer token_count with total_tokens=0 (explicit 0), null window (absent),
+	// and total_token_usage lacking cached_input_tokens (must clear Cache to nil!).
+	appendText(codexPath, `{"type":"event_msg","timestamp":"2026-11-01T00:00:02Z","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":0},"model_context_window":null,"total_token_usage":{"input_tokens":2000,"output_tokens":200}}}}`+"\n")
+	u2, ok2 := manualUsage("codex", codexPath)
+	if !ok2 || u2.Context != 0 || u2.Window != 128000 || u2.Telemetry == nil || u2.Telemetry.InputTokens != 2000 || u2.Cache != nil {
+		t.Fatalf("codex delta atomic clear = %+v %v", u2, ok2)
+	}
+	// Earlier snapshot pointers must not have been mutated in place.
+	if *u1.Telemetry != prevTelemetry || *u1.Cache != prevCache {
+		t.Fatal("delta update mutated previous Telemetry/Cache structs in place")
+	}
+
+	// Explicit cached_input_tokens: 0 sets Cache with Observed=true and HitRatio=0.
+	appendText(codexPath, `{"type":"event_msg","timestamp":"2026-11-01T00:00:03Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":3000,"cached_input_tokens":0,"output_tokens":300}}}}`+"\n")
+	u3, ok3 := manualUsage("codex", codexPath)
+	if !ok3 || u3.Cache == nil || !u3.Cache.Observed || u3.Cache.HitRatio != 0 {
+		t.Fatalf("explicit cached_input_tokens=0 = %+v %v", u3, ok3)
+	}
+}
+
+func TestClaudeTranscriptCWDsProbesAndFallback(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	pad := strings.Repeat("x", 10<<10)
+
+	// 1. Small file (< 16 KiB).
+	small := filepath.Join(dir, "small.jsonl")
+	writeLines(t, small,
+		object{"type": "user", "sessionId": "s-small", "cwd": "/head"},
+		object{"type": "assistant", "cwd": "/tail"},
+	)
+	if id, head, tail, ok := claudeTranscriptCWDs(small); !ok || id != "s-small" || head != "/head" || tail != "/tail" {
+		t.Fatalf("small = id=%q head=%q tail=%q ok=%v", id, head, tail, ok)
+	}
+
+	// 2. Large file (> 512 KiB) with id/headCWD beyond 16 KiB (within 256 KiB) and tailCWD in last 16 KiB.
+	midHead := filepath.Join(dir, "mid-head.jsonl")
+	var b strings.Builder
+	for range 3 { // 30 KiB padding before sessionId/cwd
+		b.WriteString(`{"type":"progress","data":"` + pad + `"}` + "\n")
+	}
+	b.WriteString(`{"type":"user","sessionId":"s-mid","cwd":"/head-mid"}` + "\n")
+	for range 55 { // > 550 KiB body
+		b.WriteString(`{"type":"progress","data":"` + pad + `"}` + "\n")
+	}
+	b.WriteString(`{"type":"assistant","cwd":"/tail-mid"}` + "\n")
+	if err := os.WriteFile(midHead, []byte(b.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if id, head, tail, ok := claudeTranscriptCWDs(midHead); !ok || id != "s-mid" || head != "/head-mid" || tail != "/tail-mid" {
+		t.Fatalf("midHead = id=%q head=%q tail=%q ok=%v", id, head, tail, ok)
+	}
+
+	// 3. Large file (> 512 KiB) where tail 256 KiB has NO cwd at all, while head
+	// has a second cwd past 16 KiB (at ~40 KiB, within 256 KiB): fallback must
+	// reverse-scan full 256 KiB head and return the later head cwd as tailCWD.
+	noTailCWD := filepath.Join(dir, "no-tail-cwd.jsonl")
+	b.Reset()
+	b.WriteString(`{"type":"user","sessionId":"s-fallback","cwd":"/head-initial"}` + "\n")
+	for range 3 { // push second cwd past 16 KiB probe
+		b.WriteString(`{"type":"progress","data":"` + pad + `"}` + "\n")
+	}
+	b.WriteString(`{"type":"assistant","cwd":"/head-later"}` + "\n")
+	for range 55 { // > 550 KiB without any cwd
+		b.WriteString(`{"type":"progress","data":"` + pad + `"}` + "\n")
+	}
+	if err := os.WriteFile(noTailCWD, []byte(b.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if id, head, tail, ok := claudeTranscriptCWDs(noTailCWD); !ok || id != "s-fallback" || head != "/head-initial" || tail != "/head-later" {
+		t.Fatalf("noTailCWD fallback = id=%q head=%q tail=%q ok=%v", id, head, tail, ok)
 	}
 }

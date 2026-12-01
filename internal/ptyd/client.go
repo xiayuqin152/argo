@@ -1,10 +1,12 @@
 package ptyd
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"regexp"
 	"strings"
@@ -717,6 +719,7 @@ func IdentityChanged(err error) bool {
 // Stream is an attached terminal.
 type Stream struct {
 	conn net.Conn
+	br   *bufio.Reader
 	wmu  sync.Mutex
 	stop func() bool
 }
@@ -767,12 +770,23 @@ func (c *Client) AttachWithContext(ctx context.Context, id string, opts AttachOp
 	if ctx.Err() != nil {
 		return fail(ctx.Err())
 	}
-	return &Stream{conn: conn, stop: stop}, *resp.Terminal, nil
+	return &Stream{conn: conn, br: bufio.NewReaderSize(conn, 64<<10), stop: stop}, *resp.Terminal, nil
 }
 
 // Next returns the next message: raw output (data) or an event.
 func (s *Stream) Next() (data []byte, ev *Event, err error) {
-	kind, payload, err := ReadFrame(s.conn)
+	return s.NextInto(nil)
+}
+
+// NextInto returns the next message, reusing buf's backing array for the frame
+// payload when its capacity suffices. For raw output, data may alias buf until
+// the next NextInto call.
+func (s *Stream) NextInto(buf []byte) (data []byte, ev *Event, err error) {
+	var r io.Reader = s.conn
+	if s.br != nil {
+		r = s.br
+	}
+	kind, payload, err := ReadFrameInto(r, buf)
 	if err != nil {
 		return nil, nil, err
 	}

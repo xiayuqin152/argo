@@ -149,6 +149,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -391,24 +392,61 @@ type Event struct {
 	Output   string `json:"output,omitempty"`
 }
 
+const (
+	frameHeaderSize       = 5
+	frameInlinePayloadMax = 256
+)
+
+type frameWriteScratch struct {
+	inline [frameHeaderSize + frameInlinePayloadMax]byte
+	bufs   [2][]byte
+	v      net.Buffers
+}
+
+var frameWritePool = sync.Pool{
+	New: func() any { return new(frameWriteScratch) },
+}
+
+// writePrependFrame encodes the frame header into buf[:frameHeaderSize] with
+// payload already in buf[frameHeaderSize:frameHeaderSize+payloadLen] and writes
+// the complete frame in one w.Write call.
+func writePrependFrame(w io.Writer, kind byte, buf []byte, payloadLen int) error {
+	if payloadLen < 0 || payloadLen > MaxFrame {
+		return errors.New("frame too large")
+	}
+	buf[0] = kind
+	binary.BigEndian.PutUint32(buf[1:frameHeaderSize], uint32(payloadLen))
+	total := frameHeaderSize + payloadLen
+	n, err := w.Write(buf[:total])
+	if err == nil && n != total {
+		err = io.ErrShortWrite
+	}
+	return err
+}
+
 // WriteFrame writes one frame.
 func WriteFrame(w io.Writer, kind byte, payload []byte) error {
 	if len(payload) > MaxFrame {
 		return errors.New("frame too large")
 	}
-	var header [5]byte
-	header[0] = kind
-	binary.BigEndian.PutUint32(header[1:], uint32(len(payload)))
-	// The replay reader already copied the payload out of its shared ring.
-	// Let sockets write header + payload with writev instead of copying it
-	// again into a contiguous frame-sized allocation.
-	frame := net.Buffers{header[:], payload}
-	if len(payload) == 0 {
-		// A generic writer may block on Write(nil) after the header was read.
-		frame = frame[:1]
+	sc := frameWritePool.Get().(*frameWriteScratch)
+	if len(payload) <= frameInlinePayloadMax {
+		copy(sc.inline[frameHeaderSize:], payload)
+		err := writePrependFrame(w, kind, sc.inline[:], len(payload))
+		frameWritePool.Put(sc)
+		return err
 	}
-	n, err := frame.WriteTo(w)
-	if err == nil && n != int64(len(header)+len(payload)) {
+	sc.inline[0] = kind
+	binary.BigEndian.PutUint32(sc.inline[1:frameHeaderSize], uint32(len(payload)))
+	sc.bufs[0] = sc.inline[:frameHeaderSize]
+	sc.bufs[1] = payload
+	sc.v = sc.bufs[:]
+	n, err := sc.v.WriteTo(w)
+	sc.bufs[0] = nil
+	sc.bufs[1] = nil
+	sc.v = nil
+	frameWritePool.Put(sc)
+	if err == nil && n != int64(frameHeaderSize+len(payload)) {
 		err = io.ErrShortWrite
 	}
 	return err
@@ -423,24 +461,48 @@ func WriteJSON(w io.Writer, v any) error {
 	return WriteFrame(w, FrameJSON, b)
 }
 
-// ReadFrame reads one frame.
-func ReadFrame(r io.Reader) (byte, []byte, error) {
-	var header [5]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
+// ReadFrameInto reads one frame, reusing buf's backing array when its capacity
+// is large enough for the payload.
+func ReadFrameInto(r io.Reader, buf []byte) (byte, []byte, error) {
+	var header []byte
+	if cap(buf) >= frameHeaderSize {
+		header = buf[:frameHeaderSize]
+	} else {
+		var hdr [frameHeaderSize]byte
+		header = hdr[:]
+	}
+	if _, err := io.ReadFull(r, header); err != nil {
 		return 0, nil, err
 	}
+	kind := header[0]
 	n := binary.BigEndian.Uint32(header[1:])
 	if n > MaxFrame {
 		return 0, nil, fmt.Errorf("frame of %d bytes exceeds the limit", n)
 	}
-	if header[0] != FrameJSON && header[0] != FrameData {
-		return 0, nil, fmt.Errorf("unknown frame type %q", header[0])
+	if kind != FrameJSON && kind != FrameData {
+		return 0, nil, fmt.Errorf("unknown frame type %q", kind)
 	}
-	payload := make([]byte, n)
+	if n == 0 {
+		if buf != nil {
+			return kind, buf[:0], nil
+		}
+		return kind, []byte{}, nil
+	}
+	var payload []byte
+	if int(n) <= cap(buf) {
+		payload = buf[:n]
+	} else {
+		payload = make([]byte, n)
+	}
 	if _, err := io.ReadFull(r, payload); err != nil {
 		return 0, nil, err
 	}
-	return header[0], payload, nil
+	return kind, payload, nil
+}
+
+// ReadFrame reads one frame.
+func ReadFrame(r io.Reader) (byte, []byte, error) {
+	return ReadFrameInto(r, nil)
 }
 
 // readJSON reads a control frame into v.

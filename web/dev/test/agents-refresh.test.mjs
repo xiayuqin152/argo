@@ -593,3 +593,103 @@ test('a followed agent re-reads its detail on a 304 even though the summary is u
   assert.deepEqual(h.followed, ['r', 'r'], 'a 304 still refreshes the followed detail, which carries its own revision');
   assert.equal(h.publications.length, 1, 'no list broadcast is added by the 304');
 });
+
+test('200 broadcasts workspace scope and 304 passes summaryChanged: false to session panes', async () => {
+  const h = harness();
+  const calls = [];
+  h.context.allPanes = () => [{ kind: 'agent-session', onAgents: (runs, opts) => calls.push({ runs: runs ? [...runs] : null, opts }) }];
+  const first = h.refresh('w1', new Set(['r']));
+  h.requests.at(-1).resolve([{ run: 'r', state: 'working' }]);
+  await first;
+  assert.deepEqual({ ...h.publications.at(-1).payload }, { wsID: 'w1', hostID: 'a' });
+  assert.deepEqual(calls.at(-1), { runs: ['r'], opts: undefined });
+
+  h.agent304.add('a:w1');
+  const second = h.refresh('w1', new Set(['r']));
+  h.requests.at(-1).resolve([{ run: 'r', state: 'working' }]);
+  await second;
+  assert.deepEqual({ runs: calls.at(-1).runs, opts: { ...calls.at(-1).opts } }, { runs: ['r'], opts: { summaryChanged: false } });
+});
+
+test('AgentSessionPane.onAgents skips DOM rebuilds on 304 while preserving detail reloads and stale-agent recovery', () => {
+  const h = harness();
+  h.context.isLeader = () => true;
+  const card = { run: 'r', state: 'working', leader: true };
+  h.app.agents.set('r', card);
+  const { p } = h.pane();
+  p.agent = card;
+  let headers = 0, summaries = 0, ledgers = 0, reloads = 0;
+  p.updateHeader = () => { headers++; };
+  p.renderSummary = () => { summaries++; };
+  p.ledgerView = { update: () => { ledgers++; } };
+  p.scheduleReload = () => { reloads++; };
+
+  // Irrelevant 304 with unchanged agent: early return, zero work.
+  p.onAgents(new Set(['other']), { summaryChanged: false });
+  assert.deepEqual({ headers, summaries, ledgers, reloads }, { headers: 0, summaries: 0, ledgers: 0, reloads: 0 });
+
+  // Relevant 304 with unchanged agent: skips header/ledger/summary, still marks memberNeedsRefresh and schedules reload.
+  p.member = { id: 'm1', loading: true };
+  p.onAgents(new Set(['r']), { summaryChanged: false });
+  assert.deepEqual({ headers, summaries, ledgers, reloads }, { headers: 0, summaries: 0, ledgers: 0, reloads: 1 });
+  assert.equal(p.memberNeedsRefresh, true);
+
+  // Hidden relevant 304 marks needsRefresh without rebuilding.
+  p.el.offsetParent = null;
+  p.needsRefresh = false;
+  p.onAgents(new Set(['r']), { summaryChanged: false });
+  assert.equal(p.needsRefresh, true);
+  assert.deepEqual({ headers, summaries, ledgers, reloads }, { headers: 0, summaries: 0, ledgers: 0, reloads: 1 });
+
+  // Stale this.agent on 304 (e.g. after reconnect): detected as changed and updates header/ledger/summary + schedules reload.
+  p.el.offsetParent = {};
+  const newerCard = { run: 'r', state: 'waiting', leader: true };
+  h.app.agents.set('r', newerCard);
+  p.onAgents(new Set(['r']), { summaryChanged: false });
+  assert.equal(p.agent, newerCard);
+  assert.deepEqual({ headers, summaries, ledgers, reloads }, { headers: 1, summaries: 1, ledgers: 1, reloads: 2 });
+});
+
+test('scheduleExpiry pauses while hidden and emits agents on visibility restore', () => {
+  const docListeners = new Map();
+  const timers = new Map();
+  const emitted = [];
+  let nextId = 0;
+  const doc = {
+    hidden: false,
+    addEventListener: (type, fn) => { docListeners.set(type, fn); },
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    app: { agentsByWs: new Map([['w1', [{ run: 'r' }]]]), wsId: 'w1' },
+    bus: { on() {}, emit: (ev, d) => emitted.push([ev, d]) },
+    nextExpiry: (_cards, now) => now + 5000,
+    nextFreshExpiry: () => null,
+    nextCacheChange: () => null,
+    nextColdSend: () => null,
+    nextPatrolChange: () => null,
+    expireResultVisits() {},
+    startClock() {},
+    publishVisible() {},
+    setTimeout: (fn, ms) => { const id = ++nextId; timers.set(id, { fn, ms }); return id; },
+    clearTimeout: (id) => { timers.delete(id); },
+  });
+  const visSrc = source.slice(source.indexOf("document.addEventListener('visibilitychange'"), source.indexOf("for (const event of ['agents'"));
+  const expSrc = source.slice(source.indexOf('let expiryTimer ='), source.indexOf('const followSeen ='));
+  const schedSrc = source.slice(source.indexOf('function scheduleExpiry()'), source.indexOf('export const rescheduleAttention'));
+  vm.runInContext(`${expSrc}\n${schedSrc}\n${visSrc}\nthis.scheduleExpiry = scheduleExpiry;`, ctx);
+
+  ctx.scheduleExpiry();
+  assert.equal(timers.size, 1, 'schedules timer while visible');
+  doc.hidden = true;
+  docListeners.get('visibilitychange')();
+  assert.equal(timers.size, 0, 'clears timer when page becomes hidden');
+  ctx.scheduleExpiry();
+  assert.equal(timers.size, 0, 'does not schedule new timer while hidden');
+  assert.equal(emitted.length, 0);
+
+  doc.hidden = false;
+  docListeners.get('visibilitychange')();
+  assert.equal(timers.size, 1, 'reschedules expiry when page becomes visible');
+  assert.deepEqual(emitted, [['agents', undefined]], 're-emits agents on visibility restore after paused expiry');
+});

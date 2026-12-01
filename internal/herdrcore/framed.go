@@ -37,10 +37,56 @@ const (
 	reconnectWindow     = 5 * time.Second
 )
 
+const maxRetainedReadBufCap = 64 << 10
+
+var (
+	frameDataPool1K  = sync.Pool{New: func() any { b := make([]byte, 1<<10); return &b }}
+	frameDataPool4K  = sync.Pool{New: func() any { b := make([]byte, 4<<10); return &b }}
+	frameDataPool16K = sync.Pool{New: func() any { b := make([]byte, 16<<10); return &b }}
+	frameDataPool64K = sync.Pool{New: func() any { b := make([]byte, 64<<10); return &b }}
+)
+
+func getFrameDataBuf(n int) ([]byte, *[]byte) {
+	var p *sync.Pool
+	switch {
+	case n <= 1<<10:
+		p = &frameDataPool1K
+	case n <= 4<<10:
+		p = &frameDataPool4K
+	case n <= 16<<10:
+		p = &frameDataPool16K
+	case n <= 64<<10:
+		p = &frameDataPool64K
+	default:
+		return make([]byte, n), nil
+	}
+	bp := p.Get().(*[]byte)
+	return (*bp)[:n], bp
+}
+
+func putFrameDataBuf(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	c := cap(*bp)
+	*bp = (*bp)[:c]
+	switch c {
+	case 1 << 10:
+		frameDataPool1K.Put(bp)
+	case 4 << 10:
+		frameDataPool4K.Put(bp)
+	case 16 << 10:
+		frameDataPool16K.Put(bp)
+	case 64 << 10:
+		frameDataPool64K.Put(bp)
+	}
+}
+
 type rawFrame struct {
 	channel uint32
 	kind    uint8
 	payload []byte
+	poolBuf *[]byte
 }
 
 type channelSink interface {
@@ -153,14 +199,20 @@ func (fc *framedConn) readLoop() {
 			return
 		}
 		var payload []byte
+		var poolBuf *[]byte
 		if length > 0 {
-			payload = make([]byte, length)
+			if channel != 0 && kind == FrameData {
+				payload, poolBuf = getFrameDataBuf(int(length))
+			} else {
+				payload = make([]byte, length)
+			}
 			if _, err := io.ReadFull(fc.br, payload); err != nil {
+				putFrameDataBuf(poolBuf)
 				fc.shutdown(wrapDisconnectErr(err))
 				return
 			}
 		}
-		fc.dispatch(rawFrame{channel: channel, kind: kind, payload: payload})
+		fc.dispatch(rawFrame{channel: channel, kind: kind, payload: payload, poolBuf: poolBuf})
 	}
 }
 
@@ -206,6 +258,8 @@ func (fc *framedConn) dispatch(f rawFrame) {
 
 	if sink != nil {
 		sink.deliver(f)
+	} else {
+		putFrameDataBuf(f.poolBuf)
 	}
 }
 
@@ -758,12 +812,25 @@ func (fc *FramedClient) DocSet(ctx context.Context, name string, value any, vers
 
 // AttachEvent represents one server-to-client frame on an attached terminal channel.
 type AttachEvent struct {
-	Kind  uint8
-	Data  []byte          // Kind == FrameData
-	Cols  uint16          // Kind == FrameResize
-	Rows  uint16          // Kind == FrameResize
-	Facts json.RawMessage // Kind == FrameFacts
-	Close *CloseInfo      // Kind == FrameClose
+	Kind    uint8
+	Data    []byte          // Kind == FrameData
+	Cols    uint16          // Kind == FrameResize
+	Rows    uint16          // Kind == FrameResize
+	Facts   json.RawMessage // Kind == FrameFacts
+	Close   *CloseInfo      // Kind == FrameClose
+	poolBuf *[]byte
+}
+
+// Release returns any pooled FrameData backing buffer owned by ev.
+// It is idempotent; callers must not access ev.Data after calling Release.
+func (ev *AttachEvent) Release() {
+	if ev == nil || ev.poolBuf == nil {
+		return
+	}
+	bp := ev.poolBuf
+	ev.poolBuf = nil
+	ev.Data = nil
+	putFrameDataBuf(bp)
 }
 
 // Attachment is an active multiplexed terminal.attach channel.
@@ -777,6 +844,7 @@ type Attachment struct {
 	queue      []AttachEvent
 	queueHead  int
 	readBuf    []byte
+	readOff    int
 	notify     chan struct{}
 	closed     bool
 	serverDone bool
@@ -840,11 +908,13 @@ func (fc *FramedClient) Attach(ctx context.Context, params AttachParams) (*Attac
 func (a *Attachment) deliver(f rawFrame) {
 	ev, ok := decodeAttachFrame(f)
 	if !ok {
+		putFrameDataBuf(f.poolBuf)
 		return
 	}
 	a.mu.Lock()
 	if a.closed || a.serverDone {
 		a.mu.Unlock()
+		ev.Release()
 		return
 	}
 	a.queue = append(a.queue, ev)
@@ -858,7 +928,7 @@ func (a *Attachment) deliver(f rawFrame) {
 func decodeAttachFrame(f rawFrame) (AttachEvent, bool) {
 	switch f.kind {
 	case FrameData:
-		return AttachEvent{Kind: FrameData, Data: f.payload}, true
+		return AttachEvent{Kind: FrameData, Data: f.payload, poolBuf: f.poolBuf}, true
 	case FrameResize:
 		if len(f.payload) < 4 {
 			return AttachEvent{}, false
@@ -947,9 +1017,17 @@ func (a *Attachment) Read(p []byte) (int, error) {
 	}
 	for {
 		a.mu.Lock()
-		if len(a.readBuf) > 0 {
-			n := copy(p, a.readBuf)
-			a.readBuf = a.readBuf[n:]
+		if a.readOff < len(a.readBuf) {
+			n := copy(p, a.readBuf[a.readOff:])
+			a.readOff += n
+			if a.readOff == len(a.readBuf) {
+				if cap(a.readBuf) > maxRetainedReadBufCap {
+					a.readBuf = nil
+				} else {
+					a.readBuf = a.readBuf[:0]
+				}
+				a.readOff = 0
+			}
 			a.mu.Unlock()
 			if n > 0 && !a.manualCredit {
 				_ = a.Credit(uint32(n))
@@ -965,14 +1043,17 @@ func (a *Attachment) Read(p []byte) (int, error) {
 		switch ev.Kind {
 		case FrameData:
 			if len(ev.Data) == 0 {
+				ev.Release()
 				continue
 			}
 			n := copy(p, ev.Data)
 			if n < len(ev.Data) {
 				a.mu.Lock()
 				a.readBuf = append(a.readBuf[:0], ev.Data[n:]...)
+				a.readOff = 0
 				a.mu.Unlock()
 			}
+			ev.Release()
 			if n > 0 && !a.manualCredit {
 				_ = a.Credit(uint32(n))
 			}
@@ -983,18 +1064,30 @@ func (a *Attachment) Read(p []byte) (int, error) {
 	}
 }
 
-// TryNextDataWithManualCredit pops the next queued event ONLY if it is a
+// TryNextDataEventWithManualCredit pops the next queued event ONLY if it is a
 // FrameData already buffered in memory (never blocking and never overtaking
-// RESIZE/FACTS/CLOSE boundaries).
-func (a *Attachment) TryNextDataWithManualCredit() ([]byte, bool) {
+// RESIZE/FACTS/CLOSE boundaries). Callers may call ev.Release() once done with
+// ev.Data to recycle its pooled backing buffer.
+func (a *Attachment) TryNextDataEventWithManualCredit() (AttachEvent, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.queueLenLocked() == 0 || a.queue[a.queueHead].Kind != FrameData {
-		return nil, false
+		return AttachEvent{}, false
 	}
 	ev := a.popQueueLocked()
 	if a.queueLenLocked() > 0 || a.serverDone || a.discErr != nil || a.closed {
 		a.signalLocked()
+	}
+	return ev, true
+}
+
+// TryNextDataWithManualCredit pops the next queued event ONLY if it is a
+// FrameData already buffered in memory (never blocking and never overtaking
+// RESIZE/FACTS/CLOSE boundaries).
+func (a *Attachment) TryNextDataWithManualCredit() ([]byte, bool) {
+	ev, ok := a.TryNextDataEventWithManualCredit()
+	if !ok {
+		return nil, false
 	}
 	return ev.Data, true
 }
@@ -1178,6 +1271,7 @@ func (fc *FramedClient) Subscribe(ctx context.Context, params SubscribeParams) (
 }
 
 func (s *Subscription) deliver(f rawFrame) {
+	defer putFrameDataBuf(f.poolBuf)
 	s.mu.Lock()
 	if s.closed || s.serverDone {
 		s.mu.Unlock()

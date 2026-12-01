@@ -185,7 +185,7 @@ func (s *Server) agentMark(w http.ResponseWriter, r *http.Request, reset bool) {
 		fail(w, err)
 		return
 	}
-	v, err := s.agents.team(run, info.ID)
+	v, err := s.agents.teamDetail(run, info.ID)
 	if err != nil {
 		agentFail(w, err)
 		return

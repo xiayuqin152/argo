@@ -112,9 +112,14 @@ func (h *Hub) appendAuditLocked(hs *host, events ...AuditEvent) {
 	if h.host != hs || !hs.ready || hs.hostID == "" || len(events) == 0 {
 		return
 	}
-	items := slices.Clone(h.audit)
-	items = append(items, events...)
-	items = slices.Clone(items[max(0, len(items)-MaxAuditEvents):])
+	ev := events
+	if len(ev) > MaxAuditEvents {
+		ev = ev[len(ev)-MaxAuditEvents:]
+	}
+	keep := min(len(h.audit), MaxAuditEvents-len(ev))
+	items := make([]AuditEvent, keep+len(ev))
+	copy(items, h.audit[len(h.audit)-keep:])
+	copy(items[keep:], ev)
 	h.audit = items
 	if err := auditKind.Write(filepath.Join(h.layout.State, "audit.json"), auditFile{Version: 1, Items: items}); err != nil {
 		h.auditErr = fmt.Errorf("浏览器审计写入失败：%w", err)

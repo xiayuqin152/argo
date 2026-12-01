@@ -269,3 +269,55 @@ func TestLoadReportsUsableCPUs(t *testing.T) {
 		t.Fatalf("load JSON must carry cpus: %s %v", b, err)
 	}
 }
+
+func TestSnapshotUsesTaskChildrenFastPath(t *testing.T) {
+	m, proc := fixedModule(t)
+	write := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(proc, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Enable CONFIG_PROC_CHILDREN detection via <proc>/<self>/task/<self>/children.
+	self := fmt.Sprintf("%d", os.Getpid())
+	write(filepath.Join(self, "task", self, "children"), "")
+
+	// Remove stat files for 400 and 500 so a fallback full /proc scan could not find them.
+	if err := os.Remove(filepath.Join(proc, "400", "stat")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(proc, "500", "stat")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Multi-thread parent 300: main tid 300 has no children; worker tid 301 spawns 400.
+	// 400 spawns 500 (plus duplicate 400 to exercise cycle/dedup guard). 600 stays unrelated.
+	write("300/task/300/children", "")
+	write("300/task/301/children", "400\n")
+	write("400/task/400/children", "500 300\n")
+	write("500/task/500/children", "")
+	write("600/task/600/children", "")
+
+	s, err := m.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := uint64(os.Getpagesize())
+	vscode := s.Processes[2]
+	if !vscode.Running || vscode.PID != 300 || vscode.RSSBytes != (500+700+30)*page || vscode.ProcessCount != 3 {
+		t.Fatalf("vscode via task/children: %+v", vscode)
+	}
+
+	// Corrupt child statm must still produce an explicit error naming vscode and 400.
+	if err := os.WriteFile(filepath.Join(proc, "400", "statm"), []byte("broken\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Snapshot(); err == nil || !strings.Contains(err.Error(), "vscode") || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("corrupt child statm via task/children: got %v, want error containing vscode and 400", err)
+	}
+}

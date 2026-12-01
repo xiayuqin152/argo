@@ -2,6 +2,8 @@ package checkpoints
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -118,4 +120,370 @@ func TestSnapshotSeesRacilyCleanEdit(t *testing.T) {
 	if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != "a.txt" {
 		t.Fatalf("diff through the private index: %q %v", out, err)
 	}
+}
+
+func installGitCounter(t *testing.T) func() []string {
+	t.Helper()
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("git not found: %v", err)
+	}
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "git.log")
+	script := fmt.Sprintf("#!/bin/sh\necho \"$*\" >> %q\nexec %q \"$@\"\n", logPath, realGit)
+	wrapper := filepath.Join(dir, "git")
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() []string {
+		raw, err := os.ReadFile(logPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		trimmed := strings.TrimSpace(string(raw))
+		if trimmed == "" {
+			return nil
+		}
+		return strings.Split(trimmed, "\n")
+	}
+}
+
+func TestOverrideTreeSpecialFilenamesAndMalformedOIDs(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	repo := filepath.Join(base, "r")
+	initRepo(t, repo, map[string]string{
+		"a.txt":                  "v1\n",
+		"bin/run.sh":             "#!/bin/sh\necho v1\n",
+		"glob*.txt":              "glob-v1\n",
+		"file[1].txt":            "bracket-v1\n",
+		"foo:bar.txt":            "colon-v1\n",
+		"dir with space/a b.txt": "space-v1\n",
+		"keep1.txt":              "keep1-v1\n",
+		"keep2.txt":              "keep2-v1\n",
+		"keep3.txt":              "keep3-v1\n",
+		"keep4.txt":              "keep4-v1\n",
+		"keep5.txt":              "keep5-v1\n",
+		"keep6.txt":              "keep6-v1\n",
+		"keep7.txt":              "keep7-v1\n",
+		"keep8.txt":              "keep8-v1\n",
+	})
+	if err := os.Chmod(filepath.Join(repo, "bin/run.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("a.txt", filepath.Join(repo, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "add", "-A")
+	gitRun(t, repo, "commit", "-qm", "v1")
+
+	oldBlobs := map[string]string{}
+	for _, p := range []string{"a.txt", "bin/run.sh", "link.txt", "glob*.txt", "file[1].txt", "foo:bar.txt", "dir with space/a b.txt"} {
+		oldBlobs[p] = gitRun(t, repo, "rev-parse", "HEAD:"+p)
+	}
+	headCommit := gitRun(t, repo, "rev-parse", "HEAD")
+	headTree := gitRun(t, repo, "rev-parse", "HEAD^{tree}")
+
+	// Modify all files in working tree.
+	writeFile(t, filepath.Join(repo, "a.txt"), "v2\n")
+	writeFile(t, filepath.Join(repo, "bin/run.sh"), "#!/bin/sh\necho v2\n")
+	os.Remove(filepath.Join(repo, "link.txt"))
+	if err := os.Symlink("foo:bar.txt", filepath.Join(repo, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(repo, "glob*.txt"), "glob-v2\n")
+	writeFile(t, filepath.Join(repo, "file[1].txt"), "bracket-v2\n")
+	writeFile(t, filepath.Join(repo, "foo:bar.txt"), "colon-v2\n")
+	writeFile(t, filepath.Join(repo, "dir with space/a b.txt"), "space-v2\n")
+	for i := 1; i <= 8; i++ {
+		writeFile(t, filepath.Join(repo, fmt.Sprintf("keep%d.txt", i)), fmt.Sprintf("keep%d-v2\n", i))
+	}
+
+	override := map[string]string{
+		"a.txt":                  oldBlobs["a.txt"],
+		"bin/run.sh":             oldBlobs["bin/run.sh"],
+		"link.txt":               oldBlobs["link.txt"],
+		"glob*.txt":              oldBlobs["glob*.txt"],
+		"file[1].txt":            oldBlobs["file[1].txt"],
+		"foo:bar.txt":            oldBlobs["foo:bar.txt"],
+		"dir with space/a b.txt": oldBlobs["dir with space/a b.txt"],
+		"brand-new.txt":          oldBlobs["a.txt"], // path absent from tree -> mode 100644
+		// Invalid / non-blob / malformed OIDs must be skipped without desyncing valid entries.
+		"keep1.txt": strings.Repeat("0", 40),
+		"keep2.txt": headCommit,
+		"keep3.txt": headTree,
+		"keep4.txt": "",
+		"keep5.txt": "bad oid",
+		"keep6.txt": "bad\noid",
+		"keep7.txt": "bad\toid\r",
+		"keep8.txt": "bad\x00oid",
+	}
+
+	c, _, err := WorktreeCommit(context.Background(), repo, 0, override)
+	if err != nil {
+		t.Fatalf("WorktreeCommit: %v", err)
+	}
+
+	wantContent := map[string]string{
+		"a.txt":                  "v1",
+		"bin/run.sh":             "#!/bin/sh\necho v1",
+		"link.txt":               "a.txt",
+		"glob*.txt":              "glob-v1",
+		"file[1].txt":            "bracket-v1",
+		"foo:bar.txt":            "colon-v1",
+		"dir with space/a b.txt": "space-v1",
+		"brand-new.txt":          "v1",
+	}
+	for p, want := range wantContent {
+		if got := gitRun(t, repo, "show", c+":"+p); got != want {
+			t.Errorf("%s content = %q, want %q", p, got, want)
+		}
+	}
+	wantModes := map[string]string{
+		"bin/run.sh":             "100755",
+		"link.txt":               "120000",
+		"glob*.txt":              "100644",
+		"foo:bar.txt":            "100644",
+		"dir with space/a b.txt": "100644",
+		"brand-new.txt":          "100644",
+	}
+	for p, want := range wantModes {
+		fields := strings.Fields(gitRun(t, repo, "ls-tree", "--full-tree", c, "--", ":(literal)"+p))
+		if len(fields) == 0 || fields[0] != want {
+			t.Errorf("%s mode = %v, want %s", p, fields, want)
+		}
+	}
+	for i := 1; i <= 8; i++ {
+		p := fmt.Sprintf("keep%d.txt", i)
+		want := fmt.Sprintf("keep%d-v2", i)
+		if got := gitRun(t, repo, "show", c+":"+p); got != want {
+			t.Errorf("invalid override for %s replaced working-tree content: got %q, want %q", p, got, want)
+		}
+	}
+}
+
+func TestOverrideTreeConstantForkCount(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	repo := filepath.Join(base, "r")
+	initial := map[string]string{}
+	for i := 0; i < 25; i++ {
+		initial[fmt.Sprintf("f%02d.txt", i)] = fmt.Sprintf("old-%02d\n", i)
+	}
+	initRepo(t, repo, initial)
+
+	override5 := map[string]string{}
+	override25 := map[string]string{}
+	for i := 0; i < 25; i++ {
+		p := fmt.Sprintf("f%02d.txt", i)
+		oid := gitRun(t, repo, "rev-parse", "HEAD:"+p)
+		override25[p] = oid
+		if i < 5 {
+			override5[p] = oid
+		}
+		writeFile(t, filepath.Join(repo, p), fmt.Sprintf("new-%02d\n", i))
+	}
+
+	s := &Service{maxFileSize: DefaultMaxFileSize, gitTimeout: time.Minute, now: time.Now}
+	ctx := context.Background()
+	snap, err := s.snapshot(ctx, repo, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	calls := installGitCounter(t)
+	if _, err := s.overrideTree(ctx, repo, snap.Tree, override5); err != nil {
+		t.Fatal(err)
+	}
+	count5 := len(calls())
+	if _, err := s.overrideTree(ctx, repo, snap.Tree, override25); err != nil {
+		t.Fatal(err)
+	}
+	count25 := len(calls()) - count5
+	if count5 != 5 || count25 != 5 {
+		t.Fatalf("expected constant 5 git spawns for overrideTree (5 vs 25 overrides), got %d and %d: %v", count5, count25, calls())
+	}
+}
+
+func TestSnapshotMetadataLinkedWorktreeAndHeadStates(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	s := &Service{maxFileSize: DefaultMaxFileSize, gitTimeout: time.Minute, now: time.Now}
+	ctx := context.Background()
+
+	// Normal repo with spaces in directory name.
+	repo := filepath.Join(base, "my repo ")
+	initRepo(t, repo, map[string]string{"a.txt": "one\n"})
+	writeFile(t, filepath.Join(repo, "a.txt"), "two\n")
+
+	t.Run("normal repo merges rev-parse and skips symbolic-ref and HEAD^{tree}", func(t *testing.T) {
+		calls := installGitCounter(t)
+		snap, err := s.snapshot(ctx, repo, true)
+		if err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+		if snap.Branch != "refs/heads/main" {
+			t.Fatalf("Branch = %q, want refs/heads/main", snap.Branch)
+		}
+		if snap.GitDir != snap.CommonDir || snap.GitDir == "" {
+			t.Fatalf("GitDir=%q CommonDir=%q", snap.GitDir, snap.CommonDir)
+		}
+		if snap.Files != 1 {
+			t.Fatalf("Files = %d, want 1", snap.Files)
+		}
+		for _, c := range calls() {
+			if strings.Contains(c, "symbolic-ref") || strings.Contains(c, "HEAD^{tree}") {
+				t.Errorf("unexpected redundant git call: %s", c)
+			}
+		}
+	})
+
+	// Linked worktree.
+	wt := filepath.Join(base, "linked wt")
+	gitRun(t, repo, "worktree", "add", "-q", "-b", "feat/linked", wt)
+	snapWT, err := s.snapshot(ctx, wt, true)
+	if err != nil {
+		t.Fatalf("linked worktree snapshot: %v", err)
+	}
+	if snapWT.Branch != "refs/heads/feat/linked" {
+		t.Fatalf("linked worktree Branch = %q, want refs/heads/feat/linked", snapWT.Branch)
+	}
+	if snapWT.GitDir == snapWT.CommonDir || !strings.HasSuffix(snapWT.CommonDir, ".git") {
+		t.Fatalf("linked worktree GitDir=%q CommonDir=%q", snapWT.GitDir, snapWT.CommonDir)
+	}
+
+	// Detached HEAD.
+	gitRun(t, wt, "checkout", "-q", "--detach", "HEAD")
+	t.Run("detached HEAD", func(t *testing.T) {
+		calls := installGitCounter(t)
+		snapDet, err := s.snapshot(ctx, wt, true)
+		if err != nil {
+			t.Fatalf("detached snapshot: %v", err)
+		}
+		if snapDet.Branch != "HEAD" {
+			t.Fatalf("detached Branch = %q, want HEAD", snapDet.Branch)
+		}
+		for _, c := range calls() {
+			if strings.Contains(c, "symbolic-ref") {
+				t.Errorf("detached HEAD should not spawn symbolic-ref: %s", c)
+			}
+		}
+	})
+
+	// Unborn branch.
+	unborn := filepath.Join(base, "unborn")
+	if err := os.MkdirAll(unborn, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, unborn, "init", "-q", "-b", "fresh")
+	writeFile(t, filepath.Join(unborn, "u.txt"), "hello\n")
+	snapUnborn, err := s.snapshot(ctx, unborn, true)
+	if err != nil {
+		t.Fatalf("unborn snapshot: %v", err)
+	}
+	if snapUnborn.Head != "" || snapUnborn.Branch != "refs/heads/fresh" || snapUnborn.Files != 1 {
+		t.Fatalf("unborn snap = %+v", snapUnborn)
+	}
+
+	// Bare repo, inside .git, and non-git dir all fail with "不是 Git 工作区".
+	bare := filepath.Join(base, "bare.git")
+	gitRun(t, base, "init", "-q", "--bare", bare)
+	plain := filepath.Join(base, "plain")
+	os.MkdirAll(plain, 0o700)
+	for name, dir := range map[string]string{
+		"bare":       bare,
+		"inside.git": filepath.Join(repo, ".git"),
+		"plain":      plain,
+	} {
+		if _, err := s.snapshot(ctx, dir, true); err == nil || !strings.Contains(err.Error(), "不是 Git 工作区") {
+			t.Errorf("%s: err = %v, want 不是 Git 工作区", name, err)
+		}
+	}
+
+	// Reftable stub (ref: refs/heads/.invalid) and symlink HEAD both fall back to symbolic-ref.
+	t.Run("readHeadBranch falls back for reftable stub and symlink", func(t *testing.T) {
+		fakeGitDir := filepath.Join(base, "fake-gitdir-reftable")
+		os.MkdirAll(fakeGitDir, 0o700)
+		writeFile(t, filepath.Join(fakeGitDir, "HEAD"), "ref: refs/heads/.invalid\n")
+		calls := installGitCounter(t)
+		got := s.readHeadBranch(ctx, repo, fakeGitDir)
+		if got != "refs/heads/main" {
+			t.Fatalf("reftable stub fallback = %q, want refs/heads/main", got)
+		}
+		if len(calls()) != 1 || !strings.Contains(calls()[0], "symbolic-ref") {
+			t.Fatalf("reftable stub did not fall back to symbolic-ref: %v", calls())
+		}
+
+		fakeSymDir := filepath.Join(base, "fake-gitdir-sym")
+		os.MkdirAll(fakeSymDir, 0o700)
+		if err := os.Symlink(filepath.Join(repo, ".git", "HEAD"), filepath.Join(fakeSymDir, "HEAD")); err != nil {
+			t.Fatal(err)
+		}
+		nBefore := len(calls())
+		gotSym := s.readHeadBranch(ctx, repo, fakeSymDir)
+		if gotSym != "refs/heads/main" {
+			t.Fatalf("symlink HEAD fallback = %q, want refs/heads/main", gotSym)
+		}
+		if len(calls())-nBefore != 1 || !strings.Contains(calls()[nBefore], "symbolic-ref") {
+			t.Fatalf("symlink HEAD did not fall back to symbolic-ref: %v", calls()[nBefore:])
+		}
+	})
+}
+
+func TestChangedCountMatchesHeadTreeAcrossCommitShapes(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	s := &Service{maxFileSize: DefaultMaxFileSize, gitTimeout: time.Minute, now: time.Now}
+	ctx := context.Background()
+
+	assertMatchesHeadTree := func(t *testing.T, repo string, want int) {
+		t.Helper()
+		snap, err := s.snapshot(ctx, repo, true)
+		if err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+		if snap.Files != want {
+			t.Fatalf("snap.Files = %d, want %d", snap.Files, want)
+		}
+		headTree := gitRun(t, repo, "rev-parse", "HEAD^{tree}")
+		outTree, err := s.git(ctx, repo, nil, nil, "diff-tree", "-r", "-z", "--name-status", "--no-renames", headTree, snap.Tree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outHead, err := s.git(ctx, repo, nil, nil, "diff-tree", "-r", "-z", "--name-status", "--no-renames", snap.Head, snap.Tree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(outHead) != string(outTree) {
+			t.Fatalf("diff-tree output differed:\nhead: %q\ntree: %q", outHead, outTree)
+		}
+	}
+
+	// Root commit: clean, content change, mode-only change.
+	repo := filepath.Join(base, "r")
+	initRepo(t, repo, map[string]string{"a.txt": "one\n", "b.sh": "#!/bin/sh\n"})
+	assertMatchesHeadTree(t, repo, 0)
+	writeFile(t, filepath.Join(repo, "a.txt"), "two\n")
+	assertMatchesHeadTree(t, repo, 1)
+	if err := os.Chmod(filepath.Join(repo, "b.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	assertMatchesHeadTree(t, repo, 2)
+
+	// Merge commit: clean and dirty.
+	gitRun(t, repo, "add", "-A")
+	gitRun(t, repo, "commit", "-qm", "on main")
+	gitRun(t, repo, "checkout", "-q", "-b", "side", "HEAD~1")
+	writeFile(t, filepath.Join(repo, "side.txt"), "side\n")
+	gitRun(t, repo, "add", "-A")
+	gitRun(t, repo, "commit", "-qm", "on side")
+	gitRun(t, repo, "checkout", "-q", "main")
+	gitRun(t, repo, "merge", "-q", "--no-edit", "side")
+	assertMatchesHeadTree(t, repo, 0)
+	writeFile(t, filepath.Join(repo, "side.txt"), "side edited\n")
+	assertMatchesHeadTree(t, repo, 1)
 }

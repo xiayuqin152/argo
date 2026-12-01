@@ -211,14 +211,31 @@ func (e *ReadOnlyError) Error() string {
 // errCorrupt marks bytes that are not a state document at all.
 type errCorrupt struct{ error }
 
+var (
+	versionKey = []byte("version")
+	nullLit    = []byte("null")
+)
+
 // versionOf reads the version field of an object document. A legacy array
 // is version 0, as is an object without the field; any other JSON value is
 // not a state document.
 func versionOf(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, errCorrupt{fmt.Errorf("不是有效的 JSON：unexpected end of JSON input")}
+	}
 	if !json.Valid(b) {
 		var v any
 		err := json.Unmarshal(b, &v)
 		return 0, errCorrupt{fmt.Errorf("不是有效的 JSON：%v", err)}
+	}
+	return versionOfValid(b)
+}
+
+// versionOfValid reads the version field from already-validated, trimmed JSON
+// bytes without allocating an intermediate decode struct or map.
+func versionOfValid(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, errCorrupt{fmt.Errorf("不是有效的 JSON：unexpected end of JSON input")}
 	}
 	switch b[0] {
 	case '[':
@@ -227,20 +244,135 @@ func versionOf(b []byte) (int, error) {
 	default:
 		return 0, errCorrupt{fmt.Errorf("不是 JSON 对象")}
 	}
-	var head struct {
-		Version json.RawMessage `json:"version"`
-	}
-	if err := json.Unmarshal(b, &head); err != nil {
-		return 0, errCorrupt{err}
-	}
-	if len(head.Version) == 0 || string(head.Version) == "null" {
+	raw, ok := scanTopLevelVersion(b)
+	if !ok || len(raw) == 0 || bytes.Equal(raw, nullLit) {
 		return 0, nil
 	}
-	v, err := strconv.Atoi(string(head.Version))
+	v, err := strconv.Atoi(string(raw))
 	if err != nil || v < 0 {
-		return 0, errCorrupt{fmt.Errorf("version 不是非负整数：%s", head.Version)}
+		return 0, errCorrupt{fmt.Errorf("version 不是非负整数：%s", raw)}
 	}
 	return v, nil
+}
+
+// scanTopLevelVersion scans a valid JSON object's top-level members and
+// returns the raw value slice of the last key folding to "version".
+func scanTopLevelVersion(b []byte) ([]byte, bool) {
+	i := skipJSONWS(b, 1) // skip opening '{'
+	if i >= len(b) || b[i] == '}' {
+		return nil, false
+	}
+	var (
+		raw   []byte
+		found bool
+	)
+	for i < len(b) {
+		if b[i] != '"' {
+			return raw, found
+		}
+		keyStart := i
+		keyEnd, hasEscape := scanJSONString(b, i)
+		i = skipJSONWS(b, keyEnd)
+		if i >= len(b) || b[i] != ':' {
+			return raw, found
+		}
+		valStart := skipJSONWS(b, i+1)
+		valEnd := skipJSONValue(b, valStart)
+		if matchVersionKey(b[keyStart:keyEnd], hasEscape) {
+			raw = b[valStart:valEnd]
+			found = true
+		}
+		i = skipJSONWS(b, valEnd)
+		if i >= len(b) || b[i] == '}' {
+			break
+		}
+		if b[i] != ',' {
+			break
+		}
+		i = skipJSONWS(b, i+1)
+	}
+	return raw, found
+}
+
+func matchVersionKey(quoted []byte, hasEscape bool) bool {
+	if len(quoted) < 2 {
+		return false
+	}
+	if !hasEscape {
+		return bytes.EqualFold(quoted[1:len(quoted)-1], versionKey)
+	}
+	var key string
+	if err := json.Unmarshal(quoted, &key); err != nil {
+		return false
+	}
+	return strings.EqualFold(key, "version")
+}
+
+func skipJSONWS(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanJSONString(b []byte, i int) (int, bool) {
+	hasEscape := false
+	i++ // skip opening '"'
+	for i < len(b) {
+		switch b[i] {
+		case '\\':
+			hasEscape = true
+			i += 2
+		case '"':
+			return i + 1, hasEscape
+		default:
+			i++
+		}
+	}
+	return len(b), hasEscape
+}
+
+func skipJSONValue(b []byte, i int) int {
+	if i >= len(b) {
+		return len(b)
+	}
+	switch b[i] {
+	case '"':
+		end, _ := scanJSONString(b, i)
+		return end
+	case '{', '[':
+		depth := 1
+		i++
+		for i < len(b) && depth > 0 {
+			switch b[i] {
+			case '"':
+				i, _ = scanJSONString(b, i)
+			case '{', '[':
+				depth++
+				i++
+			case '}', ']':
+				depth--
+				i++
+			default:
+				i++
+			}
+		}
+		return i
+	default:
+		for i < len(b) {
+			switch b[i] {
+			case ' ', '\t', '\r', '\n', ',', '}', ']':
+				return i
+			}
+			i++
+		}
+		return i
+	}
 }
 
 // readable reports trimmed bytes that Load accepts as a document of k: the
@@ -335,7 +467,7 @@ func (k *Kind) loaded(path string, b []byte, err error, quiet bool) (Doc, error)
 	}
 	orig := b
 	b = bytes.TrimSpace(b)
-	v, err := versionOf(b)
+	var v int
 	if len(b) == 0 {
 		if k.Cache || k.EmptyOK {
 			return Doc{}, nil
@@ -343,6 +475,8 @@ func (k *Kind) loaded(path string, b []byte, err error, quiet bool) (Doc, error)
 		// A state file is never written empty: this is a lost write (power
 		// loss before the data reached the disk), not "nothing saved".
 		err = errCorrupt{fmt.Errorf("文件是空的（%d 字节）", len(orig))}
+	} else {
+		v, err = versionOf(b)
 	}
 	if err != nil {
 		if k.InPlace {
@@ -421,59 +555,114 @@ func (k *Kind) Write(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	return k.WriteRaw(path, b)
+	return k.writeRaw(path, b, true)
 }
 
 // WriteRaw is Write for an already encoded document.
 func (k *Kind) WriteRaw(path string, b []byte) error {
-	got, err := versionOf(bytes.TrimSpace(b))
-	list := k.Current == 0 && bytes.HasPrefix(bytes.TrimSpace(b), []byte("[")) // a version-0 kind may stay a bare list
-	if err != nil || (got != k.Current && !(k.Passthrough && got > k.Current)) || !bytes.HasPrefix(bytes.TrimSpace(b), []byte("{")) && !list {
+	return k.writeRaw(path, b, false)
+}
+
+func (k *Kind) writeRaw(path string, b []byte, alreadyValid bool) error {
+	trimmed := bytes.TrimSpace(b)
+	var (
+		got int
+		err error
+	)
+	if alreadyValid {
+		got, err = versionOfValid(trimmed)
+	} else {
+		got, err = versionOf(trimmed)
+	}
+	list := k.Current == 0 && len(trimmed) > 0 && trimmed[0] == '[' // a version-0 kind may stay a bare list
+	if err != nil || (got != k.Current && !(k.Passthrough && got > k.Current)) || (len(trimmed) == 0 || trimmed[0] != '{') && !list {
 		return fmt.Errorf("statefile: %s 写入的文档版本是 %d，应为 %d", k.Name, got, k.Current)
 	}
-	if err := k.writable(path, got); err != nil {
+	mode, err := k.writableWithMode(path, got)
+	if err != nil {
 		return err
 	}
-	return WriteAtomic(path, append(bytes.TrimRight(b, "\n"), '\n'))
+	return writeAtomicMode(path, append(bytes.TrimRight(b, "\n"), '\n'), mode)
 }
 
 // Writable reports whether path may be replaced by this build. Bytes that
 // are not a document at all are quarantined first, so nothing is lost.
-func (k *Kind) Writable(path string) error { return k.writable(path, k.Current) }
+func (k *Kind) Writable(path string) error {
+	_, err := k.writableWithMode(path, k.Current)
+	return err
+}
 
-// writable is Writable for a document of version want: a Passthrough kind
-// writes a newer version only over that same version.
-func (k *Kind) writable(path string, want int) error {
-	cur, err := os.ReadFile(path)
+// writableWithMode is Writable for a document of version want, returning the
+// file mode to preserve on atomic replacement. A Passthrough kind writes a
+// newer version only over that same version.
+func (k *Kind) writableWithMode(path string, want int) (os.FileMode, error) {
+	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return 0600, nil
 	}
 	if err != nil {
-		return err
+		return 0, err
+	}
+	mode := os.FileMode(0600)
+	var cur []byte
+	if info, statErr := f.Stat(); statErr == nil {
+		mode = info.Mode().Perm()
+		cur, err = readFileSized(f, info.Size())
+	} else {
+		cur, err = io.ReadAll(f)
+	}
+	f.Close()
+	if err != nil {
+		return 0, err
 	}
 	orig := cur
 	cur = bytes.TrimSpace(cur)
 	if len(cur) == 0 {
-		return nil
+		return mode, nil
 	}
 	v, err := versionOf(cur)
 	if err != nil {
 		if k.InPlace {
 			// The owner replaces a broken item explicitly; keep a copy.
 			_, err = backupCopy(path, orig, ".invalid-")
-			return err
+			return mode, err
 		}
 		_, err = k.Quarantine(path, err)
-		return err
+		return 0600, err
 	}
 	if k.Lazy && v < k.Current && v >= k.Min() {
 		_, err := backupCopy(path, orig, fmt.Sprintf(".pre-v%d-", k.Current))
-		return err
+		return mode, err
 	}
 	if v != want || want != k.Current && !k.Passthrough {
-		return &ReadOnlyError{Kind: k, Path: path, Version: v}
+		return 0, &ReadOnlyError{Kind: k, Path: path, Version: v}
 	}
-	return nil
+	return mode, nil
+}
+
+func readFileSized(f *os.File, size int64) ([]byte, error) {
+	var n int
+	if size > 0 && size+1 == int64(int(size+1)) {
+		n = int(size) + 1
+	}
+	if n < 512 {
+		n = 512
+	}
+	buf := make([]byte, 0, n)
+	for {
+		readN, err := f.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+readN]
+		if err != nil {
+			if err == io.EOF {
+				return buf, nil
+			}
+			return buf, err
+		}
+		if len(buf) >= cap(buf) {
+			d := append(buf[:cap(buf)], 0)
+			buf = d[:len(buf)]
+		}
+	}
 }
 
 // SetAside reports whether an unreadable copy of path was quarantined and
@@ -566,13 +755,17 @@ func backupCopy(path string, b []byte, infix string) (string, error) {
 // directory, fsync, rename, directory fsync. An existing file keeps its
 // permission bits; a new one is 0600.
 func WriteAtomic(path string, b []byte) error {
-	dir := filepath.Dir(path)
-	if err := paths.PrivateDir(dir); err != nil {
-		return err
-	}
 	mode := os.FileMode(0600)
 	if info, err := os.Stat(path); err == nil {
 		mode = info.Mode().Perm()
+	}
+	return writeAtomicMode(path, b, mode)
+}
+
+func writeAtomicMode(path string, b []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := paths.PrivateDir(dir); err != nil {
+		return err
 	}
 	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {

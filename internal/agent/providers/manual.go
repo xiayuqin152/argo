@@ -79,8 +79,9 @@ func (s ManualSession) Identity() model.TerminalAgentIdentity {
 }
 
 const (
-	manualTailBytes = 2 << 20   // latest usage for one cache entry
-	manualHeadBytes = 256 << 10 // identity records near the start
+	manualTailBytes  = 2 << 20   // latest usage for one cache entry
+	manualHeadBytes  = 256 << 10 // identity records near the start
+	manualProbeBytes = 16 << 10  // initial small probe for transcript head/tail
 	// manualWideTailBytes is read once more when the first tail holds no
 	// accounting record: a Codex command's output is one record of several
 	// MiB, so the latest token_count can lie farther back (2 of 95 real
@@ -95,7 +96,7 @@ const (
 // path-like arguments are inspected, so prompt text in an argument never
 // becomes an identity.
 func UnmanagedProcessEngine(procs []ForegroundProcess) (engine, process string) {
-	return processEngine(procs, UnmanagedEngine)
+	return processEngine(procs, NewProcessClassifier().engine)
 }
 
 // ProcessClassifier is UnmanagedProcessEngine for many processes at once: the
@@ -108,36 +109,75 @@ type ProcessClassifier struct {
 // commLen is the kernel's comm limit (TASK_COMM_LEN - 1).
 const commLen = 15
 
-// NewProcessClassifier snapshots the profiles and the CLI catalog.
-func NewProcessClassifier() ProcessClassifier {
-	c := ProcessClassifier{commands: map[string]string{}}
-	for _, s := range agentCatalog {
-		for _, cmd := range s.Commands {
-			c.commands[cmd] = s.Engine
-		}
-	}
-	for name, engine := range commandEngines() {
-		c.commands[name] = engine
-	}
-	return c
+type classifierConfigKey struct {
+	path   string
+	exists bool
+	stamp  string
+	ok     bool
 }
 
-// commandEngines maps a command's basename to its engine: every profile's
-// command (the first profile of a name wins), then the symlink aliases of the
-// detected CLIs (another command name for the same file), which are the same
-// file and so the same engine, unless the catalog already names them.
-// Process observation consumes the saved catalog; it must not launch probes.
-func commandEngines() map[string]string {
+var classifierCache struct {
+	mu       sync.Mutex
+	valid    bool
+	cfg      classifierConfigKey
+	pathEnv  string
+	homeDir  string
+	detected []CLI
+	commands map[string]string
+}
+
+func classifierConfigStat() classifierConfigKey {
+	path, err := ConfigPath()
+	if err != nil {
+		return classifierConfigKey{}
+	}
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return classifierConfigKey{path: path, exists: false, ok: true}
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return classifierConfigKey{path: path, exists: true, ok: false}
+	}
+	return classifierConfigKey{path: path, exists: true, stamp: taskFileStamp(info), ok: true}
+}
+
+func classifierCLIEqual(a, b []CLI) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name ||
+			a[i].Engine != b[i].Engine ||
+			a[i].Command != b[i].Command ||
+			a[i].Path != b[i].Path ||
+			a[i].Version != b[i].Version ||
+			a[i].Available != b[i].Available ||
+			a[i].Source != b[i].Source ||
+			a[i].Alias != b[i].Alias ||
+			a[i].real != b[i].real ||
+			!slices.Equal(a[i].Links, b[i].Links) {
+			return false
+		}
+	}
+	return true
+}
+
+// classifierBuildCommands builds an immutable map from command basename to its
+// engine: configured/detected profiles first (first profile of a command wins),
+// then symlink aliases of detected CLIs (unless the catalog already names them),
+// and finally agentCatalog defaults for unseen keys.
+func classifierBuildCommands(detected []CLI) (map[string]string, bool) {
 	out := map[string]string{}
-	if profiles, err := SnapshotProfiles(); err == nil {
-		for _, p := range profiles {
+	list, err := catalog(func() []CLI { return detected })
+	if err == nil {
+		for _, p := range list {
 			name := filepath.Base(p.Command)
 			if _, seen := out[name]; !seen && p.Command != "" && p.Engine != "" {
 				out[name] = p.Engine
 			}
 		}
 	}
-	for _, d := range cachedDetectedCLIs() {
+	for _, d := range detected {
 		engine := out[filepath.Base(d.Command)]
 		if engine == "" {
 			engine = d.Engine
@@ -151,11 +191,67 @@ func commandEngines() map[string]string {
 			}
 		}
 	}
-	return out
+	for _, s := range agentCatalog {
+		for _, cmd := range s.Commands {
+			if _, seen := out[cmd]; !seen {
+				out[cmd] = s.Engine
+			}
+		}
+	}
+	return out, err == nil
+}
+
+func classifierCachedCommands() map[string]string {
+	detected := cachedDetectedCLIs()
+	cfg := classifierConfigStat()
+	pathEnv := os.Getenv("PATH")
+	homeDir, _ := os.UserHomeDir()
+
+	if cfg.ok {
+		classifierCache.mu.Lock()
+		if classifierCache.valid &&
+			classifierCache.cfg == cfg &&
+			classifierCache.pathEnv == pathEnv &&
+			classifierCache.homeDir == homeDir &&
+			classifierCLIEqual(classifierCache.detected, detected) {
+			cmds := classifierCache.commands
+			classifierCache.mu.Unlock()
+			return cmds
+		}
+		classifierCache.mu.Unlock()
+	}
+
+	cmds, catalogOK := classifierBuildCommands(detected)
+
+	if catalogOK && cfg.ok && classifierConfigStat() == cfg {
+		saved := make([]CLI, len(detected))
+		for i, d := range detected {
+			d.Links = slices.Clone(d.Links)
+			saved[i] = d
+		}
+		classifierCache.mu.Lock()
+		classifierCache.valid = true
+		classifierCache.cfg = cfg
+		classifierCache.pathEnv = pathEnv
+		classifierCache.homeDir = homeDir
+		classifierCache.detected = saved
+		classifierCache.commands = cmds
+		classifierCache.mu.Unlock()
+	}
+	return cmds
+}
+
+// NewProcessClassifier snapshots the profiles and the CLI catalog.
+func NewProcessClassifier() ProcessClassifier {
+	return ProcessClassifier{commands: classifierCachedCommands()}
 }
 
 func (c ProcessClassifier) engine(name string) string {
-	switch e := c.commands[filepath.Base(strings.TrimSpace(name))]; e {
+	base := filepath.Base(strings.TrimSpace(name))
+	if base == "" || base == "." || base == "/" {
+		return ""
+	}
+	switch e := c.commands[base]; e {
 	case "claude", "codex", "other":
 		return e
 	}
@@ -527,9 +623,10 @@ func manualSession(engine string, procs []ForegroundProcess, enrich bool, manage
 	// Only processes that themselves prove this engine are candidates. This
 	// keeps Darwin's lsof reads scoped to the confirmed CLI process instead
 	// of the idle shell or an unrelated foreground helper.
+	classify := NewProcessClassifier()
 	candidates := make([]ForegroundProcess, 0, len(procs))
 	for _, p := range procs {
-		if e, _ := UnmanagedProcessEngine([]ForegroundProcess{p}); e == engine {
+		if e, _ := classify.Engine(p); e == engine {
 			candidates = append(candidates, p)
 		}
 	}
@@ -620,8 +717,7 @@ func claudeManualSession(procs []ForegroundProcess, enrich bool, managedSessions
 		if enrich {
 			metadata := manualAnalysis("claude", path)
 			s.Title, s.TitleManual = metadata.title, metadata.titleManual
-			u, hasUsage := manualUsage("claude", path)
-			s.Usage, s.HasUsage = u, hasUsage
+			s.Usage, s.HasUsage = metadata.usage, metadata.hasUsage
 		}
 		found[manualSessionKey{id, p.PID}] = s
 	}
@@ -960,20 +1056,23 @@ var (
 	manualMarkerTurnContext   = []byte(`"turn_context"`)
 	manualMarkerTokenCount    = []byte(`"token_count"`)
 	manualMarkerThreadSetting = []byte(`"thread_settings_applied"`)
-	manualMarkerModel         = []byte(`"model"`)
 )
 
-func scanLines(b []byte, visit func(line []byte)) {
+// manualScanLinesReverse visits non-empty trimmed lines in b from last to first.
+// Returning false stops the scan early.
+func manualScanLinesReverse(b []byte, visit func(line []byte) bool) {
 	for len(b) > 0 {
-		line := b
-		if i := bytes.IndexByte(b, '\n'); i >= 0 {
-			line, b = b[:i], b[i+1:]
+		var line []byte
+		if i := bytes.LastIndexByte(b, '\n'); i >= 0 {
+			line, b = b[i+1:], b[:i]
 		} else {
-			b = nil
+			line, b = b, nil
 		}
 		line = bytes.TrimSpace(line)
 		if len(line) > 0 {
-			visit(line)
+			if !visit(line) {
+				return
+			}
 		}
 	}
 }
@@ -983,44 +1082,123 @@ func scanLines(b []byte, visit func(line []byte)) {
 // updates the virtual shell cwd on tail records while the CLI process's OS cwd
 // and sessions/<pid>.json stay at the launch directory (headCWD).
 func claudeTranscriptCWDs(path string) (id, headCWD, tailCWD string, ok bool) {
-	head, err := readFileRange(path, 0, manualHeadBytes)
+	f, err := os.Open(path)
 	if err != nil {
 		return "", "", "", false
 	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", "", "", false
+	}
+	size := info.Size()
+	if size <= 0 {
+		return "", "", "", false
+	}
+
 	var meta struct {
 		SessionID string `json:"sessionId"`
 		CWD       string `json:"cwd"`
 	}
-	scanLines(head, func(line []byte) {
-		if !bytes.Contains(line, manualMarkerSessionID) && !bytes.Contains(line, manualMarkerCWD) {
-			return
-		}
-		meta.SessionID, meta.CWD = "", ""
-		if json.Unmarshal(line, &meta) != nil {
-			return
-		}
-		if id == "" {
-			id = meta.SessionID
-		}
-		if meta.CWD != "" {
-			if headCWD == "" {
+	scanHead := func(b []byte) {
+		for len(b) > 0 && (id == "" || headCWD == "") {
+			line := b
+			if i := bytes.IndexByte(b, '\n'); i >= 0 {
+				line, b = b[:i], b[i+1:]
+			} else {
+				b = nil
+			}
+			line = bytes.TrimSpace(line)
+			if len(line) == 0 {
+				continue
+			}
+			if !bytes.Contains(line, manualMarkerSessionID) && !bytes.Contains(line, manualMarkerCWD) {
+				continue
+			}
+			meta.SessionID, meta.CWD = "", ""
+			if json.Unmarshal(line, &meta) != nil {
+				continue
+			}
+			if id == "" {
+				id = meta.SessionID
+			}
+			if headCWD == "" && meta.CWD != "" {
 				headCWD = meta.CWD
 			}
-			tailCWD = meta.CWD
 		}
-	})
-	tail, err := readTail(path, manualHeadBytes)
-	if err == nil {
-		scanLines(tail, func(line []byte) {
+	}
+	findTailCWD := func(b []byte) string {
+		var found string
+		manualScanLinesReverse(b, func(line []byte) bool {
 			if !bytes.Contains(line, manualMarkerCWD) {
-				return
+				return true
 			}
 			meta.CWD = ""
 			if json.Unmarshal(line, &meta) == nil && meta.CWD != "" {
-				tailCWD = meta.CWD
+				found = meta.CWD
+				return false
 			}
+			return true
 		})
+		return found
 	}
+
+	headLimit := min(size, int64(manualHeadBytes))
+	probeLen := min(headLimit, int64(manualProbeBytes))
+	head, err := manualReadAtMost(f, 0, probeLen)
+	if err != nil {
+		return "", "", "", false
+	}
+	scanHead(head)
+
+	fullHeadLoaded := int64(len(head)) >= headLimit
+	if (id == "" || headCWD == "") && !fullHeadLoaded {
+		fullHead, err := manualReadAtMost(f, 0, headLimit)
+		if err != nil {
+			return "", "", "", false
+		}
+		head = fullHead
+		fullHeadLoaded = true
+		id, headCWD = "", ""
+		scanHead(head)
+	}
+
+	if int64(len(head)) >= size {
+		tailCWD = findTailCWD(head)
+	} else {
+		readTailSlice := func(limit int64) []byte {
+			start := size - limit
+			if start < 0 {
+				start = 0
+			}
+			b, err := manualReadAtMost(f, start, size-start)
+			if err != nil {
+				return nil
+			}
+			if start > 0 {
+				i := bytes.IndexByte(b, '\n')
+				if i < 0 {
+					return nil
+				}
+				b = b[i+1:]
+			}
+			return b
+		}
+		tailCWD = findTailCWD(readTailSlice(manualProbeBytes))
+		if tailCWD == "" && size > manualProbeBytes {
+			tailCWD = findTailCWD(readTailSlice(manualHeadBytes))
+		}
+		if tailCWD == "" {
+			if !fullHeadLoaded {
+				if fullHead, err := manualReadAtMost(f, 0, headLimit); err == nil {
+					head = fullHead
+					fullHeadLoaded = true
+				}
+			}
+			tailCWD = findTailCWD(head)
+		}
+	}
+
 	return id, headCWD, tailCWD, id != "" && (headCWD != "" || tailCWD != "")
 }
 
@@ -1049,13 +1227,17 @@ func codexHomeFor(transcript string) string {
 // --- transcript tail reading (metadata only) ---
 
 type manualFileEntry struct {
-	size        int64
-	mod         time.Time
-	usage       model.Usage
-	hasUsage    bool
-	title       string
-	titleManual bool
-	titles      *manualTitleReader
+	size           int64
+	mod            time.Time
+	identity       os.FileInfo
+	usageOffset    int64
+	usageAnchor    [64]byte
+	usageAnchorLen int
+	usage          model.Usage
+	hasUsage       bool
+	title          string
+	titleManual    bool
+	titles         *manualTitleReader
 	// scanComplete is independent of warnings/count availability. A completed
 	// scan with skipped records is cached too; only new bytes restart reads.
 	scanComplete bool
@@ -1075,7 +1257,8 @@ func manualAnalysis(engine, path string) manualFileEntry {
 	key := engine + "\x00" + path
 	manualCache.Lock()
 	cached, seen := manualCache.files[key]
-	if seen && cached.size == info.Size() && cached.mod.Equal(info.ModTime()) && cached.scanComplete {
+	sameFile := seen && cached.identity != nil && os.SameFile(cached.identity, info) && cached.size == info.Size() && cached.mod.Equal(info.ModTime())
+	if sameFile && cached.scanComplete {
 		out := *cached
 		manualCache.Unlock()
 		return out
@@ -1103,14 +1286,73 @@ func manualAnalysis(engine, path string) manualFileEntry {
 	}
 	manualCache.Unlock()
 
-	e.size, e.mod = info.Size(), info.ModTime()
-	if b, err := readTail(path, manualTailBytes); err == nil {
-		e.usage, e.hasUsage = usageFromRecords(engine, b)
-	}
-	if !e.hasUsage && info.Size() > manualTailBytes {
-		if b, err := readTail(path, manualWideTailBytes); err == nil {
-			e.usage, e.hasUsage = usageFromRecords(engine, b)
+	// Fast-path 1: !scanComplete and file unchanged — reuse e.usage as-is and
+	// only advance the incremental title/compaction scanner.
+	// Fast-path 2: same inode grew within manualTailBytes and trailing 64-byte
+	// anchor at usageOffset matches — reverse-scan only the appended delta.
+	deltaOK := false
+	if !sameFile && e.identity != nil && e.usageAnchorLen > 0 && os.SameFile(e.identity, info) && info.Size() > e.size && info.Size() >= e.usageOffset && info.Size()-e.usageOffset <= manualTailBytes {
+		if f, err := os.Open(path); err == nil {
+			fi, statErr := f.Stat()
+			if statErr == nil && os.SameFile(e.identity, fi) && fi.Size() > e.size && fi.Size() >= e.usageOffset && fi.Size()-e.usageOffset <= manualTailBytes {
+				anchorLen := e.usageAnchorLen
+				readStart := e.usageOffset - int64(anchorLen)
+				want := fi.Size() - readStart
+				if buf, readErr := manualReadAtMost(f, readStart, want); readErr == nil && int64(len(buf)) == want && len(buf) >= anchorLen && bytes.Equal(buf[:anchorLen], e.usageAnchor[:anchorLen]) {
+					delta := buf[anchorLen:]
+					if len(delta) > 0 {
+						patch := manualUsagePatchFromRecords(engine, delta)
+						manualApplyUsagePatch(&e.usage, &e.hasUsage, patch)
+						if lastNL := bytes.LastIndexByte(delta, '\n'); lastNL >= 0 {
+							end := anchorLen + lastNL + 1
+							e.usageOffset = readStart + int64(end)
+							aStart := end - len(e.usageAnchor)
+							if aStart < 0 {
+								aStart = 0
+							}
+							e.usageAnchorLen = copy(e.usageAnchor[:], buf[aStart:end])
+						}
+					}
+					e.identity = fi
+					e.size, e.mod = fi.Size(), fi.ModTime()
+					deltaOK = true
+				}
+			}
+			f.Close()
 		}
+	}
+	if !sameFile && !deltaOK {
+		// Clear identity before reading so failed reads are never cached.
+		e.identity = nil
+		e.usageOffset = 0
+		e.usageAnchor = [64]byte{}
+		e.usageAnchorLen = 0
+		e.usage = model.Usage{Compactions: -1}
+		e.hasUsage = false
+		e.size, e.mod = info.Size(), info.ModTime()
+		if snap, err := manualReadTailSnap(path, manualTailBytes); err == nil {
+			e.usage, e.hasUsage = usageFromRecords(engine, snap.data)
+			e.identity = snap.identity
+			e.size, e.mod = snap.size, snap.mod
+			e.usageOffset = snap.offset
+			e.usageAnchor = snap.anchor
+			e.usageAnchorLen = snap.anchorLen
+			if !e.hasUsage && snap.size > manualTailBytes {
+				if wide, err := manualReadTailSnap(path, manualWideTailBytes); err == nil {
+					e.usage, e.hasUsage = usageFromRecords(engine, wide.data)
+					e.identity = wide.identity
+					e.size, e.mod = wide.size, wide.mod
+					e.usageOffset = wide.offset
+					e.usageAnchor = wide.anchor
+					e.usageAnchorLen = wide.anchorLen
+				} else {
+					e.identity = nil
+				}
+			}
+		}
+	}
+	if e.usageOffset < e.size {
+		e.usageAnchorLen = 0
 	}
 	// Claude titles and compactions share this metadata pass: keeping an early
 	// custom title adds no second scan of a long transcript. Both engines only
@@ -1131,7 +1373,7 @@ func manualAnalysis(engine, path string) manualFileEntry {
 		if e.scanComplete && scanErr != nil {
 			e.usage.CompactionNote = "原生记录读取警告：" + model.OneLine(scanErr.Error())
 		} else {
-			e.usage.CompactionNote = compactionPendingNote(count.Offset, info.Size(), errors.Is(scanErr, errTruncated))
+			e.usage.CompactionNote = compactionPendingNote(count.Offset, e.size, errors.Is(scanErr, errTruncated))
 		}
 	}
 
@@ -1156,79 +1398,184 @@ func manualClaudeTitle(path string) string {
 // title records are read incrementally so an early rename survives long logs.
 func ClaudeTailTitle(path string) string { return manualClaudeTitle(path) }
 
+type manualUsagePatch struct {
+	hasModel   bool
+	model      string
+	hasContext bool
+	context    int
+	at         time.Time
+	source     string
+	hasWindow  bool
+	window     int
+	hasTotal   bool
+	telemetry  *model.TelemetryUsage
+	cache      *model.PromptCache
+}
+
+type manualClaudeUsageRecord struct {
+	Type      string `json:"type"`
+	Timestamp string `json:"timestamp"`
+	Message   *struct {
+		Model string `json:"model"`
+		Usage *struct {
+			InputTokens              float64 `json:"input_tokens"`
+			CacheCreationInputTokens float64 `json:"cache_creation_input_tokens"`
+			CacheReadInputTokens     float64 `json:"cache_read_input_tokens"`
+		} `json:"usage"`
+	} `json:"message"`
+}
+
+type manualCodexUsageRecord struct {
+	Type      string `json:"type"`
+	Timestamp string `json:"timestamp"`
+	Payload   *struct {
+		Type           string `json:"type"`
+		Model          string `json:"model"`
+		ThreadSettings *struct {
+			Model string `json:"model"`
+		} `json:"thread_settings"`
+		Info *struct {
+			LastTokenUsage *struct {
+				TotalTokens *float64 `json:"total_tokens"`
+			} `json:"last_token_usage"`
+			ModelContextWindow *float64 `json:"model_context_window"`
+			TotalTokenUsage    *struct {
+				InputTokens           *float64 `json:"input_tokens"`
+				CachedInputTokens     *float64 `json:"cached_input_tokens"`
+				CacheWriteInputTokens *float64 `json:"cache_write_input_tokens"`
+				OutputTokens          *float64 `json:"output_tokens"`
+			} `json:"total_token_usage"`
+		} `json:"info"`
+	} `json:"payload"`
+}
+
+func manualUsagePatchFromRecords(engine string, b []byte) manualUsagePatch {
+	var patch manualUsagePatch
+	manualScanLinesReverse(b, func(line []byte) bool {
+		switch engine {
+		case "claude":
+			if !bytes.Contains(line, manualMarkerAssistant) || !bytes.Contains(line, manualMarkerMessage) {
+				return true
+			}
+			var rec manualClaudeUsageRecord
+			if json.Unmarshal(line, &rec) != nil || rec.Type != "assistant" || rec.Message == nil {
+				return true
+			}
+			if !patch.hasModel && rec.Message.Model != "" && rec.Message.Model != "<synthetic>" {
+				if name := model.Clip(model.OneLine(rec.Message.Model), 120); name != "" {
+					patch.model = name
+					patch.hasModel = true
+				}
+			}
+			if !patch.hasContext && rec.Message.Usage != nil {
+				total := int(rec.Message.Usage.InputTokens) +
+					int(rec.Message.Usage.CacheCreationInputTokens) +
+					int(rec.Message.Usage.CacheReadInputTokens)
+				if total > 0 {
+					patch.context = total
+					patch.at, _ = time.Parse(time.RFC3339Nano, rec.Timestamp)
+					patch.hasContext = true
+				}
+			}
+			return !(patch.hasModel && patch.hasContext)
+		case "codex":
+			if !bytes.Contains(line, manualMarkerTokenCount) && !bytes.Contains(line, manualMarkerTurnContext) &&
+				!bytes.Contains(line, manualMarkerThreadSetting) {
+				return true
+			}
+			var rec manualCodexUsageRecord
+			if json.Unmarshal(line, &rec) != nil || rec.Payload == nil {
+				return true
+			}
+			switch rec.Type {
+			case "turn_context":
+				if !patch.hasModel {
+					if name := model.Clip(model.OneLine(rec.Payload.Model), 120); name != "" {
+						patch.model = name
+						patch.hasModel = true
+					}
+				}
+			case "event_msg":
+				switch rec.Payload.Type {
+				case "thread_settings_applied":
+					if !patch.hasModel && rec.Payload.ThreadSettings != nil {
+						if name := model.Clip(model.OneLine(rec.Payload.ThreadSettings.Model), 120); name != "" {
+							patch.model = name
+							patch.hasModel = true
+						}
+					}
+				case "token_count":
+					info := rec.Payload.Info
+					if info == nil {
+						return true
+					}
+					if !patch.hasContext && info.LastTokenUsage != nil && info.LastTokenUsage.TotalTokens != nil {
+						patch.context = int(*info.LastTokenUsage.TotalTokens)
+						patch.at, _ = time.Parse(time.RFC3339Nano, rec.Timestamp)
+						patch.source = "codex"
+						patch.hasContext = true
+					}
+					if !patch.hasWindow && info.ModelContextWindow != nil {
+						patch.window = int(*info.ModelContextWindow)
+						patch.hasWindow = true
+					}
+					if !patch.hasTotal && info.TotalTokenUsage != nil && info.TotalTokenUsage.InputTokens != nil {
+						ct := codexTokens{Input: int64(*info.TotalTokenUsage.InputTokens)}
+						if info.TotalTokenUsage.CachedInputTokens != nil {
+							ct.Read = int64(*info.TotalTokenUsage.CachedInputTokens)
+							ct.Cached = true
+						}
+						if info.TotalTokenUsage.CacheWriteInputTokens != nil {
+							ct.Write = int64(*info.TotalTokenUsage.CacheWriteInputTokens)
+						}
+						if info.TotalTokenUsage.OutputTokens != nil {
+							ct.Output = int64(*info.TotalTokenUsage.OutputTokens)
+						}
+						// Single hasTotal flag keeps Telemetry and Cache atomic so a newer
+						// total_token_usage without cached_input_tokens clears Cache to nil.
+						patch.telemetry = ct.telemetry(-1)
+						patch.cache = ct.cache(-1, -1)
+						patch.hasTotal = true
+					}
+				}
+			}
+			return !(patch.hasModel && patch.hasContext && patch.hasWindow && patch.hasTotal)
+		}
+		return false
+	})
+	return patch
+}
+
+func manualApplyUsagePatch(u *model.Usage, hasUsage *bool, p manualUsagePatch) {
+	if p.hasModel {
+		u.Model = p.model
+	}
+	if p.hasContext {
+		u.Context = p.context
+		u.At = p.at
+		if p.source != "" {
+			u.Source = p.source
+		}
+		*hasUsage = true
+	}
+	if p.hasWindow {
+		u.Window = p.window
+	}
+	if p.hasTotal {
+		u.Telemetry = p.telemetry
+		u.Cache = p.cache
+	}
+}
+
 // usageFromRecords keeps the latest native accounting in the tail. A tail
 // without an accounting record is "unknown" (false), never zero usage.
 // Compactions starts unknown: manualAnalysis fills it from the incremental
 // CompactionScanner, which can prove the whole session's count unlike a tail.
 func usageFromRecords(engine string, b []byte) (model.Usage, bool) {
-	var u model.Usage
-	u.Compactions = -1
-	found := false
-	scanLines(b, func(line []byte) {
-		switch engine {
-		case "claude":
-			if !bytes.Contains(line, manualMarkerAssistant) || !bytes.Contains(line, manualMarkerMessage) {
-				return
-			}
-		case "codex":
-			if !bytes.Contains(line, manualMarkerTokenCount) && !bytes.Contains(line, manualMarkerTurnContext) &&
-				!bytes.Contains(line, manualMarkerThreadSetting) && !bytes.Contains(line, manualMarkerModel) {
-				return
-			}
-		}
-		var o object
-		if json.Unmarshal(line, &o) != nil {
-			return
-		}
-		switch engine {
-		case "claude":
-			if str(o["type"]) != "assistant" {
-				return
-			}
-			if name := claudeModel(obj(o["message"])); name != "" {
-				u.Model = name
-			}
-			usage := obj(obj(o["message"])["usage"])
-			if usage == nil {
-				return
-			}
-			if total := claudeContextTokens(usage); total > 0 {
-				u.Context = total
-				u.At = when(o["timestamp"])
-				found = true
-			}
-		case "codex":
-			if name := codexCurrentModel(o); name != "" {
-				u.Model = name
-			}
-			if str(o["type"]) == "turn_context" {
-				return
-			}
-			if str(o["type"]) != "event_msg" {
-				return
-			}
-			p := obj(o["payload"])
-			if str(p["type"]) != "token_count" {
-				return
-			}
-			info := obj(p["info"])
-			if total, ok := nested(info, "last_token_usage", "total_tokens").(float64); ok {
-				u.Context = int(total)
-				u.At = when(o["timestamp"])
-				u.Source = "codex"
-				found = true
-			}
-			if window, ok := info["model_context_window"].(float64); ok {
-				u.Window = int(window)
-			}
-			// The total is cumulative, so the tail's last one is the whole
-			// session's; how many calls made it is not in the tail.
-			if total, ok := codexTokensOf(info["total_token_usage"]); ok {
-				u.Telemetry, u.Cache = total.telemetry(-1), total.cache(-1, -1)
-			}
-		}
-	})
-	return u, found
+	u := model.Usage{Compactions: -1}
+	hasUsage := false
+	manualApplyUsagePatch(&u, &hasUsage, manualUsagePatchFromRecords(engine, b))
+	return u, hasUsage
 }
 
 // manualTitleReader shares the managed title rules and the existing bounded
@@ -1268,46 +1615,75 @@ func (r *manualTitleReader) read() (string, bool, CompactionCount, error) {
 	return r.titles.title(), r.titles.customTitle != "", count, err
 }
 
-func scanRecords(b []byte, visit func(object)) {
-	for len(b) > 0 {
-		line := b
-		if i := bytes.IndexByte(b, '\n'); i >= 0 {
-			line, b = b[:i], b[i+1:]
-		} else {
-			b = nil
-		}
-		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
-			continue
-		}
-		var o object
-		if json.Unmarshal(line, &o) == nil {
-			visit(o)
-		}
-	}
+type manualTailSnap struct {
+	data      []byte
+	identity  os.FileInfo
+	size      int64
+	mod       time.Time
+	offset    int64
+	anchor    [64]byte
+	anchorLen int
 }
 
-func readTail(path string, max int64) ([]byte, error) {
-	info, err := os.Stat(path)
+func manualReadTailSnap(path string, max int64) (manualTailSnap, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return manualTailSnap{}, err
 	}
-	start := info.Size() - max
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return manualTailSnap{}, err
+	}
+	size := fi.Size()
+	start := size - max
 	if start < 0 {
 		start = 0
 	}
-	b, err := readFileRange(path, start, max)
+	raw, err := manualReadAtMost(f, start, size-start)
 	if err != nil {
+		return manualTailSnap{}, err
+	}
+	snap := manualTailSnap{
+		identity: fi,
+		size:     size,
+		mod:      fi.ModTime(),
+	}
+	if lastNL := bytes.LastIndexByte(raw, '\n'); lastNL >= 0 {
+		end := lastNL + 1
+		snap.offset = start + int64(end)
+		aStart := end - len(snap.anchor)
+		if aStart < 0 {
+			aStart = 0
+		}
+		snap.anchorLen = copy(snap.anchor[:], raw[aStart:end])
+	}
+	data := raw
+	if start > 0 {
+		i := bytes.IndexByte(raw, '\n')
+		if i < 0 {
+			data = nil
+		} else {
+			data = raw[i+1:]
+		}
+	}
+	snap.data = data
+	return snap, nil
+}
+
+func manualReadAtMost(f *os.File, offset, max int64) ([]byte, error) {
+	if max <= 0 {
+		return nil, nil
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	buf := make([]byte, max)
+	n, err := f.ReadAt(buf, offset)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
-	if start > 0 {
-		i := bytes.IndexByte(b, '\n')
-		if i < 0 {
-			return nil, nil
-		}
-		b = b[i+1:]
-	}
-	return b, nil
+	return buf[:n], nil
 }
 
 func readFileRange(path string, offset, max int64) ([]byte, error) {
@@ -1316,10 +1692,14 @@ func readFileRange(path string, offset, max int64) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	if offset > 0 {
-		if _, err := f.Seek(offset, io.SeekStart); err != nil {
-			return nil, err
+	if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
+		rem := info.Size() - offset
+		if rem <= 0 {
+			return nil, nil
+		}
+		if rem < max {
+			max = rem
 		}
 	}
-	return io.ReadAll(io.LimitReader(f, max))
+	return manualReadAtMost(f, offset, max)
 }

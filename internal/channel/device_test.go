@@ -353,20 +353,20 @@ func TestUSBMuxReadPairRecordRequiresSeparateConsent(t *testing.T) {
 				close(done)
 			}()
 			go func() {
-				h, p, e := readMux(server)
+				frame, e := readMux(server)
 				if e == nil {
 					reached.Store(true)
-					server.Write(append(h[:], p...))
+					server.Write(frame)
 				}
 			}()
 			client.SetDeadline(time.Now().Add(time.Second))
 			client.Write(muxFrame("ReadPairRecord"))
-			_, payload, err := readMux(client)
+			reply, err := readMux(client)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if asked.Load() != 1 || reached.Load() != allow || (!allow && !bytes.Contains(payload, []byte("<integer>1"))) {
-				t.Fatalf("asked=%d reached=%v body=%s", asked.Load(), reached.Load(), payload)
+			if asked.Load() != 1 || reached.Load() != allow || (!allow && !bytes.Contains(reply[16:], []byte("<integer>1"))) {
+				t.Fatalf("asked=%d reached=%v body=%s", asked.Load(), reached.Load(), reply[16:])
 			}
 			client.Close()
 			select {
@@ -421,14 +421,14 @@ func TestUSBMuxFailedConnectCannotBypassPairRecordGate(t *testing.T) {
 	reached := make(chan bool, 1)
 	go func() {
 		defer server.Close()
-		_, _, err := readMux(server)
+		_, err := readMux(server)
 		if err != nil {
 			reached <- false
 			return
 		}
 		server.Write(muxResult(2))
-		_, p, err := readMux(server)
-		reached <- err == nil && bytes.Contains(p, []byte("ReadPairRecord"))
+		frame, err := readMux(server)
+		reached <- err == nil && bytes.Contains(frame[16:], []byte("ReadPairRecord"))
 	}()
 	done := make(chan struct{})
 	go func() {
@@ -437,7 +437,7 @@ func TestUSBMuxFailedConnectCannotBypassPairRecordGate(t *testing.T) {
 	}()
 	client.SetDeadline(time.Now().Add(time.Second))
 	client.Write(muxFrame("Connect"))
-	if _, _, err := readMux(client); err != nil {
+	if _, err := readMux(client); err != nil {
 		t.Fatal(err)
 	}
 	client.Write(muxFrame("ReadPairRecord"))

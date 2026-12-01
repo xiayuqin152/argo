@@ -50,6 +50,18 @@ const HINT_WAIT_MS = 4000;
 const TICK_KEYS = '；按 C 复制全文，I 放进输入框';
 const PREVIEW_LEAVE_MS = 300;
 
+const visibleRails = new Set();
+
+export function syncTermBodyRail(body = null) {
+  const target = body || (typeof document !== 'undefined' && typeof document.querySelector === 'function' ? document.querySelector('.term-body') : null);
+  if (!target) return;
+  let has = false;
+  for (const el of visibleRails) {
+    if (!el.hidden && target.contains(el)) { has = true; break; }
+  }
+  target.classList.toggle('has-agent-rail', has);
+}
+
 export class AgentRail {
   constructor(pane) {
     this.pane = pane;
@@ -147,6 +159,13 @@ export class AgentRail {
     }
   }
 
+  setHidden(hidden) {
+    this.el.hidden = hidden;
+    if (hidden) visibleRails.delete(this.el);
+    else visibleRails.add(this.el);
+    syncTermBodyRail();
+  }
+
   applyVisible() {
     if (this.disposed) return;
     const v = !!this.intersecting && !document.hidden && this.ws === app.wsId && !this.pane.chat?.active;
@@ -160,7 +179,7 @@ export class AgentRail {
     } else {
       this.hideHint();
       this.close();
-      this.el.hidden = true;
+      this.setHidden(true);
       this.el.dataset.state = 'hidden';
     }
   }
@@ -266,7 +285,7 @@ export class AgentRail {
     if (!this.turns.length) {
       morph(this.el, [this.preview, this.status]);
       this.close();
-      this.el.hidden = true;
+      this.setHidden(true);
       this.el.dataset.state = 'empty';
       this.el.setAttribute('aria-label', '没有用户消息');
       this.status.textContent = '没有用户消息';
@@ -296,7 +315,7 @@ export class AgentRail {
     // shown, so a focused tick keeps focus and a pressed one gets its new
     // index before its click runs (util.js morph).
     morph(this.el, [this.preview, this.status, ...ticks]);
-    this.el.hidden = false;
+    this.setHidden(false);
     setAttr(this.el, 'data-state', 'available');
     this.el.removeAttribute('aria-disabled');
     this.el.removeAttribute('title');
@@ -750,8 +769,10 @@ export class AgentRail {
     this.io?.disconnect();
     this.ro?.disconnect();
     this.ac.abort();
+    visibleRails.delete(this.el);
     this.el.remove();
     this.pane.el.classList.remove('has-agent-rail');
+    syncTermBodyRail();
   }
 }
 

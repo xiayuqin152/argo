@@ -974,11 +974,30 @@ func (m *Manager) reverse(ctx context.Context, name string) (io.ReadWriteCloser,
 	return &managedStream{ReadWriteCloser: stream, stop: context.AfterFunc(lifetime, func() { up.Close() })}, nil
 }
 
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64<<10)
+		return &b
+	},
+}
+
+// writerOnly / readerOnly hide ReaderFrom/WriterTo (e.g. *net.TCPConn.ReadFrom
+// and *bufio.Reader.WriteTo) so io.CopyBuffer reuses copyBufPool instead of
+// falling back to genericReadFrom (32 KiB alloc) or 4 KiB bufio chunks.
+type writerOnly struct{ io.Writer }
+type readerOnly struct{ io.Reader }
+
+func copyPooled(dst io.Writer, src io.Reader) (int64, error) {
+	bp := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bp)
+	return io.CopyBuffer(writerOnly{dst}, readerOnly{src}, *bp)
+}
+
 // pipe copies both ways until both directions end, then closes both.
 func pipe(a, b io.ReadWriteCloser) {
 	done := make(chan struct{}, 2)
 	cp := func(dst, src io.ReadWriteCloser) {
-		io.Copy(dst, src)
+		copyPooled(dst, src)
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			cw.CloseWrite()
 		} else {

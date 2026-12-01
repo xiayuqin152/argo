@@ -182,7 +182,8 @@ svg.cli-brand { fill: currentColor; stroke: none; }
 a, .link { color: var(--link); }
 kbd { font: var(--fs-sm) var(--font-mono); color: var(--muted-foreground); background: var(--secondary); border: 1px solid var(--border); border-radius: var(--radius-xs); padding: 0 4px; }
 /* scrollbars (Orca .scrollbar-sleek) */
-* { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted-foreground) 34%, transparent) transparent; }
+:root { scrollbar-color: color-mix(in srgb, var(--muted-foreground) 34%, transparent) transparent; }
+* { scrollbar-width: thin; }
 ::-webkit-scrollbar { width: 12px; height: 12px; }
 ::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--muted-foreground) 28%, transparent); background-clip: padding-box; border: 3px solid #0000; border-radius: 0; min-height: 28px; }
 ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
@@ -282,7 +283,7 @@ textarea.text.leave-text { box-sizing: border-box; width: calc(100% - 22px); hei
 
 .t-row { height: var(--density-row); display: flex; align-items: center; gap: 5px; border-radius: var(--radius-md); padding: 0 4px 0 calc(4px + var(--lvl, 0) * 12px);
   cursor: pointer; color: var(--foreground); user-select: none; border: 1px solid transparent; position: relative; min-width: 0;
-  transition: background .12s var(--ease), border-color .12s var(--ease); }
+  transition: background-color .12s var(--ease), border-color .12s var(--ease); }
 .t-row:hover { background: color-mix(in srgb, var(--secondary) 40%, transparent); }
 /* The current row follows Orca's WorktreeCard primary active surface: a 10%
    foreground wash (8% in light), a brighter neutral border and a 1px card
@@ -986,7 +987,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
    the active tick grows from 2px to the full 4px without covering the first cell.
    WebKit's pane size container isolates the rail's z-index. Lift the terminal
    body above the column sash while keeping internal split handles above panes. */
-.term-body:has(.agent-rail:not([hidden])) { z-index: 6; }
+.term-body.has-agent-rail { z-index: 6; }
 .agent-rail { position: absolute; left: 0; top: 50%; transform: translateY(-50%);
   width: 4px; padding: 8px 0; box-sizing: border-box; z-index: 6; pointer-events: none;
   display: flex; flex-direction: column; align-items: flex-start; outline: none; }
@@ -997,7 +998,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
   pointer-events: auto; cursor: pointer; }
 .agent-rail .agent-rail-tick .bar { display: block; flex: none; width: 2px; height: 3px; margin-left: 0; border-radius: 1px;
   background: color-mix(in srgb, var(--foreground) 38%, transparent);
-  transition: width .12s var(--ease, ease), height .12s var(--ease, ease), background .12s var(--ease, ease); }
+  transition: width .12s var(--ease, ease), height .12s var(--ease, ease), background-color .12s var(--ease, ease); }
 .agent-rail .agent-rail-tick.noloc .bar { width: 2px; background: color-mix(in srgb, var(--foreground) 22%, transparent); }
 .agent-rail .agent-rail-tick:hover .bar, .agent-rail .agent-rail-tick.on .bar {
   width: 4px; height: 5px; background: color-mix(in srgb, var(--foreground) 92%, transparent); }

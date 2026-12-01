@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"loom/internal/agent/ledger"
@@ -10,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -18,6 +21,8 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/sessions"
+	"loom/internal/statefile"
 )
 
 // FT67-03: the rename box's 「用最近一条指令」 is the automatic title of the
@@ -1114,4 +1119,213 @@ func TestProgramTitlePrefix(t *testing.T) {
 			t.Errorf("programTitlePrefix(%q, %q) = %q, want %q", c.cwd, c.worktree, got, c.want)
 		}
 	}
+}
+
+func TestSessionTitleNeedsWorker(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		sess   sessions.Session
+		run    model.Manifest
+		hasRun bool
+		want   bool
+	}{
+		{"headless fallback", sessions.Session{Kind: sessions.KindHeadless}, model.Manifest{}, false, true},
+		{"headless with empty run title", sessions.Session{Kind: sessions.KindHeadless}, model.Manifest{Title: "   "}, true, true},
+		{"headless with manual run title", sessions.Session{Kind: sessions.KindHeadless}, model.Manifest{Title: "custom"}, true, false},
+		{"headless with custom title", sessions.Session{Kind: sessions.KindHeadless, CustomTitle: "renamed"}, model.Manifest{}, false, false},
+		{"headless with native title", sessions.Session{Kind: sessions.KindHeadless, NativeTitle: "native"}, model.Manifest{}, false, false},
+		{"interactive fallback", sessions.Session{Kind: sessions.KindInteractive}, model.Manifest{}, false, false},
+	}
+	for _, tc := range cases {
+		if got := sessionTitleNeedsWorker(tc.sess, tc.run, tc.hasRun); got != tc.want {
+			t.Errorf("%s: sessionTitleNeedsWorker = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestSessionReadOnlyCachesFreshnessIsolationAndRace(t *testing.T) {
+	stateRoot := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateRoot)
+	home := filepath.Join(t.TempDir(), ".codex")
+	transcript1 := filepath.Join(home, "sessions", "2026", "12", "01", "rollout-s1.jsonl")
+	transcript2 := filepath.Join(home, "sessions", "2026", "12", "01", "rollout-s2.jsonl")
+	write(t, transcript1, "{}\n")
+	write(t, transcript2, "{}\n")
+
+	winTokens := int64(200000)
+	compactTokens := int64(150000)
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	origin := model.Manifest{
+		Version: 2, ID: "run-origin", Created: base, CWD: stateRoot, WorkspaceID: "ws-1",
+		Profile: model.Profile{
+			Name: "codex", Engine: "codex", Command: "codex",
+			Args: []string{"--a"}, Models: []string{"m1"}, FallbackModels: []string{"fb1"},
+			NativeHome: home,
+		},
+		NativeHome: home, RootSessionID: "sess-1", Transcript: transcript1,
+		Leader:       true,
+		LeadPrompt:   &model.LeadPromptSnapshot{Text: "lead prompt", Source: providers.LeadCustom},
+		HandedTo:     &model.HandOff{Run: "fork-1", Name: "Fork", At: base},
+		Budget:       &model.Budget{Minutes: 30, Notified: map[string]float64{"minutes": 1800}, Notice: &model.BudgetNotice{Kind: "minutes", At: base, Value: 1800, Limit: 1800}},
+		CodexContext: &model.CodexContext{WindowTokens: &winTokens, AutoCompactTokens: &compactTokens},
+		Title:        "initial title",
+	}
+	resumed := model.Manifest{
+		Version: 2, ID: "run-resumed", Created: base.Add(time.Minute), CWD: stateRoot, WorkspaceID: "ws-1",
+		Profile:       model.Profile{Name: "codex", Engine: "codex", Command: "codex", NativeHome: home},
+		NativeHome:    home,
+		RootSessionID: "sess-1",
+		Transcript:    transcript1,
+		Resume:        true,
+		TeamID:        "run-origin",
+	}
+	if err := store.Create(origin); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Create(resumed); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(origin.ID, "binding.json", providers.Binding{SessionID: "sess-1", Transcript: transcript1}); err != nil {
+		t.Fatal(err)
+	}
+
+	warningsBefore := statefile.Warnings()
+
+	// 1. Deep-clone safety: mutating returned Manifest slices/pointers must not corrupt readOnlyListed.
+	m1, err := store.ManifestReadOnly(origin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1.Profile.Args[0] = "MUTATED"
+	m1.Profile.Models[0] = "MUTATED"
+	m1.Profile.FallbackModels[0] = "MUTATED"
+	m1.LeadPrompt.Text = "MUTATED"
+	m1.HandedTo.Name = "MUTATED"
+	m1.Budget.Notified["minutes"] = 999
+	m1.Budget.Notice.Kind = "MUTATED"
+	*m1.CodexContext.WindowTokens = 1
+	*m1.CodexContext.AutoCompactTokens = 2
+
+	m2, err := store.ManifestReadOnly(origin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m2.Profile.Args[0] != "--a" || m2.Profile.Models[0] != "m1" || m2.Profile.FallbackModels[0] != "fb1" ||
+		m2.LeadPrompt.Text != "lead prompt" || m2.HandedTo.Name != "Fork" ||
+		m2.Budget.Notified["minutes"] != 1800 || m2.Budget.Notice.Kind != "minutes" ||
+		*m2.CodexContext.WindowTokens != 200000 || *m2.CodexContext.AutoCompactTokens != 150000 {
+		t.Fatalf("readOnlyListed leaked caller mutation: %+v", m2)
+	}
+
+	// 2. ReadOnlyTeams resolves team runs and manifests consistently.
+	teams, err := providers.LoadReadOnlyTeams(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs, unreadable, ok := teams.RunsFor(resumed)
+	if !ok || unreadable || !runs[origin.ID] || !runs[resumed.ID] {
+		t.Fatalf("LoadReadOnlyTeams.RunsFor(resumed) = (%v, %v, %v), want both runs readable", runs, unreadable, ok)
+	}
+	if gotM, found := teams.Manifest(origin.ID); !found || gotM.Title != "initial title" {
+		t.Fatalf("LoadReadOnlyTeams.Manifest(origin) = (%+v, %v)", gotM, found)
+	}
+	if _, _, ok := teams.RunsFor(model.Manifest{ID: "unknown-run", WorkspaceID: "ws-1", Profile: model.Profile{Engine: "codex"}}); ok {
+		t.Fatal("RunsFor unexpectedly matched unknown run")
+	}
+
+	// 3. Binding cache freshness: update, corrupt, repair, delete reflect immediately.
+	if b := providers.BindExplicit(origin); b.SessionID != "sess-1" {
+		t.Fatalf("initial BindExplicit = %+v", b)
+	}
+	if err := store.Write(origin.ID, "binding.json", providers.Binding{SessionID: "sess-2", Transcript: transcript2}); err != nil {
+		t.Fatal(err)
+	}
+	if b := providers.BindExplicit(origin); b.SessionID != "sess-2" || b.Transcript != transcript2 {
+		t.Fatalf("updated BindExplicit = %+v, want sess-2", b)
+	}
+	originDir, err := store.Dir(origin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindingPath := filepath.Join(originDir, "binding.json")
+	if err := os.WriteFile(bindingPath, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if b := providers.BindExplicit(origin); b.SessionID != "sess-1" {
+		t.Fatalf("corrupt binding should fall back to manifest root session, got %+v", b)
+	}
+	teamsCorrupt, err := providers.LoadReadOnlyTeams(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, unreadable, ok := teamsCorrupt.RunsFor(resumed); !ok || !unreadable {
+		t.Fatalf("corrupt origin binding should mark resumed unreadable: ok=%v unreadable=%v", ok, unreadable)
+	}
+	// Repair binding and verify immediate recovery (no cached error).
+	if err := store.Write(origin.ID, "binding.json", providers.Binding{SessionID: "sess-1", Transcript: transcript1}); err != nil {
+		t.Fatal(err)
+	}
+	teamsRepaired, err := providers.LoadReadOnlyTeams(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runs, unreadable, ok := teamsRepaired.RunsFor(resumed); !ok || unreadable || !runs[origin.ID] {
+		t.Fatalf("repaired binding did not recover: runs=%v unreadable=%v ok=%v", runs, unreadable, ok)
+	}
+
+	// 4. Manifest cache freshness: corrupt, repair, and removal reflect immediately without publishing warnings.
+	manifestPath := filepath.Join(originDir, "manifest.json")
+	rawBackup, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, []byte("{bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ManifestReadOnly(origin.ID); err == nil {
+		t.Fatal("ManifestReadOnly returned stale cache after corruption")
+	}
+	if _, broken, err := store.ListReadOnly(); err != nil || len(broken) != 1 || broken[0].Run != origin.ID {
+		t.Fatalf("ListReadOnly after corruption: broken=%+v err=%v", broken, err)
+	}
+	if err := os.WriteFile(manifestPath, rawBackup, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := store.ManifestReadOnly(origin.ID); err != nil || m.ID != origin.ID {
+		t.Fatalf("ManifestReadOnly after repair: %+v %v", m, err)
+	}
+	if !reflect.DeepEqual(warningsBefore, statefile.Warnings()) {
+		t.Fatalf("read-only caches published warnings: before=%v after=%v", warningsBefore, statefile.Warnings())
+	}
+
+	// 5. Concurrency under -race across read-only manifest/binding/team/session helpers.
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				if _, err := store.ManifestReadOnly(origin.ID); err != nil {
+					t.Errorf("concurrent ManifestReadOnly: %v", err)
+					return
+				}
+				if _, err := newestRunsBySession(); err != nil {
+					t.Errorf("concurrent newestRunsBySession: %v", err)
+					return
+				}
+				_ = sessionWorkers()
+				rt, err := providers.LoadReadOnlyTeams(context.Background())
+				if err != nil {
+					t.Errorf("concurrent LoadReadOnlyTeams: %v", err)
+					return
+				}
+				if runs, unreadable, ok := rt.RunsFor(resumed); !ok || unreadable || !runs[origin.ID] {
+					t.Errorf("concurrent RunsFor: %v %v %v", runs, unreadable, ok)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

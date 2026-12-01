@@ -173,11 +173,18 @@ type boundTree struct {
 	ok      bool
 }
 
+type procTermEnv struct {
+	inMux  bool
+	loomID string
+	hcID   string
+}
+
 type liveProc struct {
-	info   procid.Info
-	ok     bool   // false: gone or a zombie when first read
-	engine string // claude | codex when this process is an agent CLI
-	host   string // lazy display label, scoped to this process incarnation
+	info    procid.Info
+	ok      bool         // false: gone or a zombie when first read
+	engine  string       // claude | codex when this process is an agent CLI
+	host    string       // lazy display label, scoped to this process incarnation
+	termEnv *procTermEnv // cached launch-time terminal env keys, scoped to this process incarnation
 	// young is until when the process is re-read every round: procYoung
 	// after its start.
 	young time.Time
@@ -400,6 +407,7 @@ func (l *Live) refresh(now time.Time, hot map[int]bool, c providers.ProcessClass
 		}
 		if cur.info.Start != p.Start || cur.info.Name != p.Name {
 			cur.host = ""
+			cur.termEnv = nil
 		}
 		cur.info, cur.ok, cur.engine = p, ok, ""
 		if cur.young.IsZero() {
@@ -788,7 +796,7 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 				continue // exited, or the pid now belongs to another process
 			}
 			registered[p.PID] = true
-			if *r.Kind != "interactive" || table.inArgoTerminal(p, func() string { return *r.CWD }, argoHC) || table.startedByArgo(p) {
+			if *r.Kind != "interactive" || table.inArgoTerminal(p, func() string { return *r.CWD }, argoHC, l.termEnvOf) || table.startedByArgo(p) {
 				continue // --bg jobs are Argo's background group
 			}
 			e := External{
@@ -828,7 +836,7 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 		session providers.ManualSession
 	}
 	for _, group := range trees {
-		if group.registered(registered) || table.inArgoTerminal(group.top, func() string { return procid.Cwd(group.top.PID) }, argoHC) || table.startedByArgo(group.top) {
+		if group.registered(registered) || table.inArgoTerminal(group.top, func() string { return procid.Cwd(group.top.PID) }, argoHC, l.termEnvOf) || table.startedByArgo(group.top) {
 			continue
 		}
 		m, ok := l.bind(group, boundNow)
@@ -1098,13 +1106,45 @@ func isHerdrHolder(p procid.Info) bool {
 	return p.Name == "herdr-core" || p.Name == "hc"
 }
 
+func readProcTermEnv(p procid.Info) (procTermEnv, bool) {
+	env, ok := processEnv(p.PID, p.Start, "LOOM_TERMINAL_ID", "HC_TERMINAL_ID", "TMUX", "STY")
+	if !ok {
+		return procTermEnv{}, false
+	}
+	return procTermEnv{
+		inMux:  env["TMUX"] != "" || env["STY"] != "",
+		loomID: env["LOOM_TERMINAL_ID"],
+		hcID:   env["HC_TERMINAL_ID"],
+	}, true
+}
+
+// termEnvOf returns launch-time terminal environment keys for p, cached per
+// process incarnation under l.mu. Failed reads (!ok) are not cached so
+// transient execve/read races recover on the next round.
+func (l *Live) termEnvOf(p procid.Info) (procTermEnv, bool) {
+	cur, known := l.procs[p.PID]
+	if known && cur.termEnv != nil && cur.info.Start == p.Start && cur.info.Name == p.Name {
+		return *cur.termEnv, true
+	}
+	te, ok := readProcTermEnv(p)
+	if !ok {
+		return procTermEnv{}, false
+	}
+	if known && cur.info.Start == p.Start && cur.info.Name == p.Name {
+		cached := te
+		cur.termEnv = &cached
+		l.procs[p.PID] = cur
+	}
+	return te, true
+}
+
 // inArgoTerminal reports a process in the foreground job of a terminal shown
 // in an Argo workspace: either a ptyd child, an Argo-created terminal running
 // on herdr-core (LOOM_TERMINAL_ID), or an unowned herdr-core terminal
 // (HC_TERMINAL_ID) matched to an Argo workspace via argoHC. A background job
 // of the same terminal, or a herdr-core session outside Argo workspaces, stays
 // external.
-func (t procTable) inArgoTerminal(p procid.Info, cwdOf func() string, argoHC func(hcID, cwd string, shellPID int) bool) bool {
+func (t procTable) inArgoTerminal(p procid.Info, cwdOf func() string, argoHC func(hcID, cwd string, shellPID int) bool, envOf func(procid.Info) (procTermEnv, bool)) bool {
 	if p.TPGID <= 0 || p.PGID != p.TPGID {
 		return false
 	}
@@ -1137,19 +1177,22 @@ func (t procTable) inArgoTerminal(p procid.Info, cwdOf func() string, argoHC fun
 		}
 		cur = parent
 	}
-	env, ok := processEnv(p.PID, p.Start, "LOOM_TERMINAL_ID", "HC_TERMINAL_ID", "TMUX", "STY")
-	if !ok || env["TMUX"] != "" || env["STY"] != "" {
+	if envOf == nil {
+		envOf = readProcTermEnv
+	}
+	te, ok := envOf(p)
+	if !ok || te.inMux {
 		return false
 	}
-	if env["LOOM_TERMINAL_ID"] != "" {
+	if te.loomID != "" {
 		return true
 	}
-	if hcID := env["HC_TERMINAL_ID"]; hcID != "" && argoHC != nil {
+	if te.hcID != "" && argoHC != nil {
 		cwd := ""
 		if cwdOf != nil {
 			cwd = cwdOf()
 		}
-		return argoHC(hcID, cwd, shellPID)
+		return argoHC(te.hcID, cwd, shellPID)
 	}
 	return false
 }

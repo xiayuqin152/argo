@@ -224,3 +224,47 @@ test('PDF page resolves ../ images like the preview and hides the preview-only b
   assert.equal(await (await fetch(new URL('../img/up.png', page.url))).text(), 'parent image');
   assert.equal(await (await fetch(new URL('../../image.png', page.url))).text(), 'png fixture');
 });
+
+test('fileLink caches stat/writer/roots/resolved metadata and extendMarkdownIt resets renderCache on error without mutating env', async (t) => {
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'loom-md-cache-')));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.mkdir(path.join(dir, 'sub'), { recursive: true });
+  await fs.writeFile(path.join(dir, 'sub', 'a.go'), 'x\n');
+  const doc = { fsPath: path.join(dir, 'sub', 'r.md') };
+  let writerCalls = 0, rootsCalls = 0;
+  const links = {
+    writer: () => { writerCalls++; return { run: 'r1', cwd: path.join(dir, 'sub') }; }, // same dir as doc: deduped by seenAbs
+    roots: () => { rootsCalls++; return [path.join(dir, 'sub')]; },
+  };
+  const cache = {};
+  const r1 = fileLink('a.go:5', { currentDocument: doc }, links, cache);
+  const r2 = fileLink('a.go:12-15', { currentDocument: doc }, links, cache);
+  assert.equal(r1.href, './a.go#L5');
+  assert.equal(r2.href, './a.go#L12');
+  assert.match(r2.title, /a\.go:12-15$/);
+  assert.equal(writerCalls, 1, 'writer cached across calls');
+  assert.equal(rootsCalls, 1, 'roots cached across calls');
+  assert.doesNotMatch(r1.title, /另有/, 'duplicate candidate abs deduplicated');
+
+  let shouldThrow = true;
+  const md = {
+    utils: { escapeHtml: (s) => s },
+    renderer: {
+      rules: { fence: () => '', code_inline: (tokens, i) => `<code>${tokens[i].content}</code>` },
+      render(tokens, o, env) {
+        if (shouldThrow) throw new Error('boom');
+        return tokens.map((tk, i) => (tk.type === 'code_inline' ? this.rules.code_inline(tokens, i, o, env, this) : '')).join('');
+      },
+    },
+  };
+  writerCalls = 0; rootsCalls = 0;
+  extendMarkdownIt(md, links);
+  const env = Object.freeze({ currentDocument: doc });
+  assert.throws(() => md.renderer.render([{ type: 'code_inline', content: 'a.go:1' }], {}, env), /boom/);
+  shouldThrow = false;
+  const html = md.renderer.render([{ type: 'code_inline', content: 'a.go:1' }, { type: 'code_inline', content: 'a.go:2' }], {}, env);
+  assert.equal((html.match(/<a /g) || []).length, 2);
+  assert.equal(writerCalls, 1, 'per-render cache active across tokens in one render');
+  md.renderer.render([{ type: 'code_inline', content: 'a.go:3' }], {}, env);
+  assert.equal(writerCalls, 2, 'renderCache reset between renders');
+});

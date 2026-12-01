@@ -951,6 +951,43 @@ func TestRingReadAt(t *testing.T) {
 	}
 }
 
+func TestRingReadInto(t *testing.T) {
+	t.Parallel()
+	r := newRing(8)
+	r.Write([]byte("abcdef"))
+	dst := make([]byte, 16)
+	if n := r.ReadInto(dst[:3], 2); n != 3 || string(dst[:n]) != "cde" {
+		t.Fatalf("ReadInto pre-wrap: n=%d data=%q", n, dst[:n])
+	}
+	r.Write([]byte("ghijk")) // wraps; holds "defghijk", offsets 3..11
+	if n := r.ReadInto(dst, 3); n != 8 || string(dst[:n]) != "defghijk" {
+		t.Fatalf("ReadInto wrapped full: n=%d data=%q", n, dst[:n])
+	}
+	if n := r.ReadInto(dst[:4], 6); n != 4 || string(dst[:n]) != "ghij" {
+		t.Fatalf("ReadInto wrapped across boundary: n=%d data=%q", n, dst[:n])
+	}
+	if n := r.ReadInto(dst[:0], 3); n != 0 {
+		t.Fatalf("ReadInto empty dst: n=%d", n)
+	}
+	if n := r.ReadInto(dst, 2); n != 0 {
+		t.Fatalf("ReadInto before Start: n=%d", n)
+	}
+	if n := r.ReadInto(dst, 11); n != 0 {
+		t.Fatalf("ReadInto at End: n=%d", n)
+	}
+	if n := r.ReadInto(dst, 15); n != 0 {
+		t.Fatalf("ReadInto past End: n=%d", n)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if r.ReadInto(dst, 4) != 7 {
+			t.Fatal("unexpected length")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("ReadInto allocs = %.1f, want 0", allocs)
+	}
+}
+
 func TestTitleSignatureIgnoresSpinners(t *testing.T) {
 	t.Parallel()
 	for _, tc := range [][2]string{{"⠋ claude", "⠙ claude"}, {"✳ Fix the bug", "✶ Fix the bug"}, {"◐ build", "◓  build"}, {"· task", "✻ task"}} {

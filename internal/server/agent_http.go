@@ -29,6 +29,7 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []agentCard{}
 	files := map[string][]fileView{} // workspace → its Agents' changed files
+	var historyTeams *providers.ReadOnlyTeams
 	wait := time.Now().Add(firstLoadWait)
 	for run, info := range terms {
 		if ctx.Err() != nil {
@@ -62,7 +63,7 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 			queueFail(w, err)
 			return
 		}
-		sources, err := s.queue.nativeHistorySources(ctx, run)
+		sources, err := s.queue.nativeHistorySourcesFrom(ctx, run, &historyTeams)
 		if ctx.Err() != nil {
 			return
 		}
@@ -182,7 +183,7 @@ func (s *Server) agentTeam(w http.ResponseWriter, r *http.Request) {
 		agentFail(w, err)
 		return
 	}
-	v, err := s.agents.team(run, info.ID)
+	v, err := s.agents.teamDetail(run, info.ID)
 	if err != nil {
 		agentFail(w, err)
 		return
@@ -196,7 +197,13 @@ func (s *Server) agentTeam(w http.ResponseWriter, r *http.Request) {
 		v.Kit = &k
 	}
 	v = withScopes(r.Context(), v)
-	if since, ok := s.savesSince(run); ok {
+	m, err := store.Manifest(run)
+	if err != nil {
+		agentFail(w, err)
+		return
+	}
+	if len(v.Changes) > 0 {
+		since := s.runStart(m)
 		for i := range v.Changes {
 			if at, ok := review.SavedSince(v.Changes[i].Path, since); ok {
 				v.Changes[i].SavedAt = &at
@@ -204,11 +211,6 @@ func (s *Server) agentTeam(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	v.Commits = s.teamCommits(r.Context(), run, v.CWD)
-	m, err := store.Manifest(run)
-	if err != nil {
-		agentFail(w, err)
-		return
-	}
 	writeAgentDetailJSON(w, r, struct {
 		teamView
 		CodexContext *model.CodexContext `json:"codexContext"`
@@ -231,10 +233,12 @@ func (s *Server) agentMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v = memberWithScopes(r.Context(), v)
-	if since, ok := s.savesSince(run); ok {
-		for i := range v.Changes {
-			if at, ok := review.SavedSince(v.Changes[i].Path, since); ok {
-				v.Changes[i].SavedAt = &at
+	if len(v.Changes) > 0 {
+		if since, ok := s.savesSince(run); ok {
+			for i := range v.Changes {
+				if at, ok := review.SavedSince(v.Changes[i].Path, since); ok {
+					v.Changes[i].SavedAt = &at
+				}
 			}
 		}
 	}

@@ -425,7 +425,7 @@ func (h *queueHub) getContext(ctx context.Context, run string) (*runQueue, error
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if _, err := store.Manifest(run); err != nil {
+	if _, err := store.ManifestReadOnly(run); err != nil {
 		return nil, errNoAgent
 	}
 	h.mu.Lock()

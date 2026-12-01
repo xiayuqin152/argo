@@ -114,7 +114,7 @@ func proxyADB(client net.Conn, open func() (io.ReadWriteCloser, error)) {
 	defer up.Close()
 	done := make(chan struct{})
 	go func() {
-		io.Copy(out, up)
+		copyPooled(out, up)
 		client.Close() // the server ended: so does the client
 		close(done)
 	}()
@@ -124,7 +124,7 @@ func proxyADB(client net.Conn, open func() (io.ReadWriteCloser, error)) {
 		}
 		if !isHost(req) {
 			// A device service: the rest is that service's raw stream.
-			io.Copy(up, br)
+			copyPooled(up, br)
 			break
 		}
 		if req, err = readRequest(br); err != nil {

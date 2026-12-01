@@ -107,11 +107,26 @@ function expireResultVisits() {
   for (const p of allPanes()) if (p.kind === 'agent-session' && p.memberOpenIntent
     && (!p.detailVisible() || p.memberOpenIntent.scope !== `${workspaceKey(activeHostID(), app.wsId)}\0${p.run}`)) p.memberOpenIntent = null;
 }
-document.addEventListener('visibilitychange', () => { expireResultVisits(); startClock(true); publishVisible(true); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (expiryTimer !== null) { clearTimeout(expiryTimer); expiryTimer = null; expiryPaused = true; }
+  } else if (expiryPaused) {
+    expiryPaused = false;
+    scheduleExpiry();
+    bus.emit('agents');
+  }
+  expireResultVisits();
+  startClock(true);
+  publishVisible(true);
+});
 for (const event of ['agents', 'agents-changed', 'terminal-focus', 'terminal-will-focus', 'choose-focus',
                      'context', 'workspace', 'workspace-updated', 'terminals-changed', 'toggle-code', 'code-visibility',
                      'browser-shown', 'pane-zoom']) {
-  bus.on(event, () => { if (event === 'workspace') expireResultVisits(); publishVisible(); });
+  bus.on(event, (detail) => {
+    if (event === 'agents' && detail?.wsID && detail.wsID !== app.wsId) return;
+    if (event === 'workspace') expireResultVisits();
+    publishVisible();
+  });
 }
 bus.on('host', () => { expireResultVisits(); publishVisible(true); });
 // FT79-01: whether a turn ending with a question counts as 「等你回答」 here
@@ -132,7 +147,7 @@ window.addEventListener('loom:native', (e) => {
 notifySettings.start(app.settings);
 applyAsking(app.settings);
 publishVisible(true);
-let expiryTimer = null;
+let expiryTimer = null, expiryPaused = false;
 const followSeen = new HostScopedMap(); // run -> Map(path -> stamp)
 const followSynced = new HostScopedSet(); // runs whose follow state loomd already knows
 const followLoading = new HostScopedSet(); // followed agents whose detail is in flight (event-driven, not polling)
@@ -283,7 +298,7 @@ async function readWorkspaceAgents(wsId, runs, hostID) {
       // while its summary stays equal. Drive the detail consumers from the
       // cached cards, but skip list reprocessing and the agents broadcast.
       confirmAgents(wsId);
-      for (const p of allPanes()) if (p.kind === 'agent-session') p.onAgents(runs);
+      for (const p of allPanes()) if (p.kind === 'agent-session') p.onAgents(runs, { summaryChanged: false });
       for (const a of cache.get(wsId)) {
         if (app.ui.follow?.[a.run] && (!runs || runs.has(a.run))) loadFollowDetail(a.run);
       }
@@ -315,7 +330,7 @@ async function readWorkspaceAgents(wsId, runs, hostID) {
   }
   updateBadge();
   scheduleExpiry();
-  bus.emit('agents');
+  bus.emit('agents', { wsID: wsId, hostID });
   return true;
 }
 async function loadFollowDetail(run) {
@@ -333,6 +348,9 @@ async function loadFollowDetail(run) {
 // FT173-01): one timer for the next such moment, no polling
 function scheduleExpiry() {
   clearTimeout(expiryTimer);
+  expiryTimer = null;
+  if (document.hidden) { expiryPaused = true; return; }
+  expiryPaused = false;
   const now = Date.now();
   const cards = [...app.agentsByWs.values()].flat();
   const ts = [nextExpiry(cards, now), nextFreshExpiry(now), nextCacheChange(cards, now), nextColdSend(cards, now), nextPatrolChange(cards, now)].filter((t) => t !== null);
@@ -482,11 +500,11 @@ function startClock(checkVisibility = false) {
   }
   if (clock !== null) return;
   clock = setInterval(() => {
-    let any = false;
+    let any = false, now = 0;
     for (const p of allPanes()) {
       if (p.kind !== 'agent-session' || !p.detailVisible()) continue;
-      any = true;
-      for (const el of p.el.querySelectorAll('[data-since]')) el._tick?.(Date.now());
+      if (!any) { any = true; now = Date.now(); }
+      for (const el of p.el.querySelectorAll('[data-since]')) el._tick?.(now);
     }
     // A CSS-only hide may have no refit event; retire on this last tick.
     if (!any) { clearInterval(clock); clock = null; }
@@ -947,28 +965,35 @@ class AgentSessionPane {
     this.updateHeader();
     if (!this.agent && !this.detail) this.render();
   }
-  onAgents(runs) {
+  onAgents(runs, { summaryChanged = true } = {}) {
     if (this.disposed) return;
-    if (!this.detailVisible()) this.memberOpenIntent = null;
-    this.agent = app.agents.get(this.run) || null;
-    this.updateHeader();
+    const nextAgent = app.agents.get(this.run) || null;
+    const changed = summaryChanged || this.agent !== nextAgent;
     const relevant = !runs || runs.has(this.run);
-    let currentRelated = null;
-    const related = !relevant && [...runs].some((r) => this.related?.has(r) || (currentRelated ||= relatedRuns(this.agent)).has(r));
-    if (relevant && !document.hidden) this.ledgerView?.update();
+    if (!changed && !relevant) return;
+    const visible = this.detailVisible();
+    if (!visible) this.memberOpenIntent = null;
+    let related = false;
+    if (changed) {
+      this.agent = nextAgent;
+      this.updateHeader();
+      let currentRelated = null;
+      related = !relevant && [...runs].some((r) => this.related?.has(r) || (currentRelated ||= relatedRuns(this.agent)).has(r));
+      if (relevant && !document.hidden) this.ledgerView?.update();
+    }
     if (relevant && isLeader(this.agent, this.detail) && this.member?.loading) this.memberNeedsRefresh = true;
-    if (this.detailVisible()) {
+    if (visible) {
       // FT61-02: another run's event changes nothing in this body; the header
       // above is all it can touch. A rebuild here dropped the keyboard and
       // re-announced the question every few seconds.
       if (relevant) {
-        if (isLeader(this.agent, this.detail)) this.renderSummary();
+        if (changed && isLeader(this.agent, this.detail)) this.renderSummary();
         if (this.loading) {
           this.needsRefresh = true; // re-read Lead once its current request ends
           if (isLeader(this.agent, this.detail) && this.selected !== null && !this.member?.loading) this.scheduleReload();
         } else this.scheduleReload();
       } else if (related) this.renderSummary();
-    } else if (!this.agent && !this.detail) {
+    } else if (changed && !this.agent && !this.detail) {
       this.render();
     } else if (relevant) {
       this.needsRefresh = true;

@@ -140,11 +140,7 @@ func containsString(list []string, s string) bool {
 // entries, so a checkout with a huge untracked directory costs no more than the
 // limit; truncated reports that the set is incomplete. Nothing is written.
 func ChangedFiles(ctx context.Context, dir string) (files []string, truncated bool, err error) {
-	st, truncated, err := ReadStatusLimit(ctx, dir, StatusLimit)
-	if err != nil {
-		return nil, false, err
-	}
-	top, err := TopLevel(ctx, dir)
+	st, top, truncated, err := readStatusLimit(ctx, dir, StatusLimit)
 	if err != nil {
 		return nil, false, err
 	}

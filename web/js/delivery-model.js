@@ -17,8 +17,10 @@ export const TEXT_MAX = 256 << 10; // loomd queueMaxText
 const ESC_STRING = /(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)/g;
 const ESC_CSI = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
 const ESC_OTHER = /\x1b[ -/]*[0-~]/g;
+const CLEAN_NEEDED = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/;
 export function cleanText(text) {
   if (typeof text !== 'string') return '';
+  if (!CLEAN_NEEDED.test(text)) return text;
   const lines = text.replace(ESC_STRING, '').replace(ESC_CSI, '').replace(ESC_OTHER, '').replace(/\r\n/g, '\n').split('\n');
   return lines.map((l) => (l.includes('\r') ? l.split('\r').filter(Boolean).pop() || '' : l)).join('\n')
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '');
@@ -401,7 +403,8 @@ export function loadDrafts(storage, key) {
   } catch { return new Map(); }
 }
 
-const bytes = (v) => new TextEncoder().encode(JSON.stringify(v)).length;
+const draftUtf8 = new TextEncoder();
+const bytes = (v) => draftUtf8.encode(JSON.stringify(v)).length;
 // What of an entry fits into storage: all, the text without its references,
 // or nothing.
 function storable(e) {

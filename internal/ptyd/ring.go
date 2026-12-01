@@ -48,6 +48,26 @@ func (r *ring) Start() int64 {
 // Bytes returns a copy of the buffered output, oldest first.
 func (r *ring) Bytes() []byte { return r.ReadAt(r.Start(), len(r.buf)) }
 
+// ReadInto copies up to min(len(dst), End-off) bytes from stream offset off,
+// which must lie in [Start, End], into dst and returns the number of bytes
+// copied.
+func (r *ring) ReadInto(dst []byte, off int64) int {
+	n := int(min(int64(len(dst)), r.end-off))
+	if n <= 0 || off < r.Start() {
+		return 0
+	}
+	// Index of off in buf: the newest byte sits just before next.
+	i := (r.next - int(r.end-off)) % len(r.buf)
+	if i < 0 {
+		i += len(r.buf)
+	}
+	first := copy(dst[:n], r.buf[i:])
+	if first < n {
+		copy(dst[first:n], r.buf[:n-first])
+	}
+	return n
+}
+
 // ReadAt copies up to max bytes from stream offset off, which must lie in
 // [Start, End].
 func (r *ring) ReadAt(off int64, max int) []byte {
@@ -55,15 +75,9 @@ func (r *ring) ReadAt(off int64, max int) []byte {
 	if n <= 0 || off < r.Start() {
 		return nil
 	}
-	// Index of off in buf: the newest byte sits just before next.
-	i := (r.next - int(r.end-off)) % len(r.buf)
-	if i < 0 {
-		i += len(r.buf)
-	}
-	out := make([]byte, 0, n)
-	first := min(n, len(r.buf)-i)
-	out = append(out, r.buf[i:i+first]...)
-	return append(out, r.buf[:n-first]...)
+	out := make([]byte, n)
+	r.ReadInto(out, off)
+	return out
 }
 
 // leadingUTF8Continuations aligns a standalone replay window to its first

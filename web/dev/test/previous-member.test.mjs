@@ -175,7 +175,7 @@ test('command is scoped to the focused team pane and has no default key or IME h
 });
 
 test('passive refresh and IME composition state never invoke the action', () => {
-  const onAgents = part('  onAgents(runs)', '  scheduleReload()');
+  const onAgents = part('  onAgents(', '  scheduleReload()');
   assert.doesNotMatch(onAgents, /openPreviousMember|previousAgentMember/);
   const { p, reads } = fixture();
   p.openMember('A'); p.openMember('B');

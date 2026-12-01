@@ -109,8 +109,12 @@ func (s *Server) sessionExport(w http.ResponseWriter, r *http.Request) {
 	}
 	key := sessionHomeKey(sess.Engine, sess.ID, sess.Home)
 	run, hasRun := newest[key]
+	var worker sessionWorker
+	if sessionTitleNeedsWorker(sess, run, hasRun) {
+		worker = sessionWorkers()[key]
+	}
 	v := exportView{Engine: sess.Engine, ID: sess.ID, CWD: sess.CWD,
-		Title: displaySessionTitle(sess, run, hasRun, sessionWorkers()[key], s.projectNameForWorkspace(ws))}
+		Title: displaySessionTitle(sess, run, hasRun, worker, s.projectNameForWorkspace(ws))}
 	if hasRun {
 		v.Run = run.ID
 	}

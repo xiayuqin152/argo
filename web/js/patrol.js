@@ -27,7 +27,7 @@ paneChips.push((pane) => {
   paint(pane);
   return box;
 });
-bus.on('agents', () => { for (const p of allPanes()) paint(p); });
+bus.on('agents', (d) => { for (const p of allPanes()) if (!d?.wsID || p.ws === d.wsID) paint(p); });
 
 async function stopPatrol(run) {
   if (!run) return;

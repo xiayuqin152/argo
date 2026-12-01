@@ -458,6 +458,19 @@ type envView struct {
 	loginenv.Diff
 }
 
+func (s *Server) loginEnvDigest(login []string) loginenv.Digest {
+	s.loginDigest.mu.Lock()
+	defer s.loginDigest.mu.Unlock()
+	if s.loginDigest.valid && slices.Equal(s.loginDigest.env, login) {
+		return s.loginDigest.digest
+	}
+	d := loginenv.DigestOf(login)
+	s.loginDigest.env = slices.Clone(login)
+	s.loginDigest.digest = d
+	s.loginDigest.valid = true
+	return d
+}
+
 // envDiff compares what run's current launch gave its CLI (`_agent`'s
 // record) with the latest login-shell snapshot; nil when they match or
 // either is missing. It never runs the shell itself.
@@ -473,7 +486,7 @@ func (s *Server) envDiff(m model.Manifest) *envView {
 	if !ok {
 		return nil
 	}
-	d := loginenv.Compare(rec.Digest, loginenv.DigestOf(login))
+	d := loginenv.Compare(rec.Digest, s.loginEnvDigest(login))
 	if d.Empty() {
 		return nil
 	}

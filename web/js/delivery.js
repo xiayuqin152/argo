@@ -198,8 +198,8 @@ function render() {
   }
 }
 const renderSoon = soon(() => render());
-bus.on('agents', renderSoon);
-bus.on('agents', () => { for (const c of composers.values()) c.checkSteer?.(); });
+bus.on('agents', (d) => { if (!d?.wsID || d.wsID === app.wsId) renderSoon(); });
+bus.on('agents', (d) => { if (d?.wsID && d.wsID !== app.wsId) return; for (const c of composers.values()) c.checkSteer?.(); });
 bus.on('terminals-changed', renderSoon);
 
 // ---------- queue dialog ----------
@@ -564,7 +564,8 @@ function stageDropText(owner, text) {
 }
 window.addEventListener('pagehide', () => { for (const [id, c] of composers) saveDraft(id, c.ta.value, c.ta.selectionStart, c.draftOwner); });
 // Drafts of runs that ended go a week after this page first saw them gone.
-bus.on('agents', debounce(() => { const { key, map } = draftsNow(); if (app.wsId) M.sweepDrafts(map, localStore, key, app.wsId, new Set(app.agents.keys())); }, 2000));
+const sweepDraftsSoon = debounce(() => { const { key, map } = draftsNow(); if (app.wsId) M.sweepDrafts(map, localStore, key, app.wsId, new Set(app.agents.keys())); }, 2000);
+bus.on('agents', (d) => { if (!d?.wsID || d.wsID === app.wsId) sweepDraftsSoon(); });
 const restoredThisPage = new Set(); // runs whose stored draft this page already showed
 // FT44-03: run -> the idle stint whose 「会重读上下文」 line a send or
 // 「精简重开…」 already used; the line shows once per stint.
@@ -982,24 +983,75 @@ function composer(p, compact) {
   }
   refreshLegacy();
   const unmask = [maskField(ta), maskField(lastText)]; // FT124-03: dots while presenting when it holds a credential
-  let items = [], sel = -1, at = null, seq = 0, cut = '';
+  let items = [], optionEls = [], sel = -1, at = null, seq = 0, cut = '';
   // FT177-01: the @ list's 会话 group, its worker rows folded until opened.
   let sessionList = [], workersOpen = false;
   // Dropped dev-machine paths as written into the draft ({abs, word}), so a
   // multi-send can write them for each target (FT136-01).
   const drops = [];
-  const grow = () => {
-    showSize();
-    if (!ta.value) { ta.style.height = ''; return; }
-    ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 200) + 'px';
+  let lastHeight = 0, lastLen = 0, lastLines = 0, lastSizeLabel = '', lastSizeOver = false, hadDraftText = false;
+  const countNewlines = (s) => {
+    let n = 0;
+    for (let i = s.indexOf('\n'); i >= 0; i = s.indexOf('\n', i + 1)) n++;
+    return n;
   };
-  function showSize() {
-    const s = M.textSize(ta.value), over = s.bytes > M.TEXT_MAX;
-    size.textContent = M.sizeLabel(s);
-    size.hidden = !size.textContent;
-    size.dataset.kind = over ? 'warn' : '';
-    size.title = over ? '超过单条消息 256 KiB 的上限：可以「存为附件发送」' : '';
-    asFile.hidden = !over;
+  const syncDraftPresence = (val) => {
+    const has = !!val.trim();
+    if (has !== hadDraftText) {
+      hadDraftText = has;
+      bus.emit('composer-draft');
+    }
+  };
+  const PURE_GROW = new Set(['insertText', 'insertLineBreak', 'insertCompositionText']);
+  const grow = (e = null) => {
+    const val = ta.value;
+    const newlines = countNewlines(val);
+    showSize(val, newlines);
+    syncDraftPresence(val);
+    const prevLen = lastLen, prevLines = lastLines;
+    lastLen = val.length;
+    lastLines = newlines;
+    if (!val) {
+      if (lastHeight !== 0 || ta.style.height !== '') { ta.style.height = ''; lastHeight = 0; }
+      return;
+    }
+    const pureGrow = !!e && PURE_GROW.has(e.inputType) && val.length > prevLen && newlines >= prevLines && lastHeight > 0;
+    if (pureGrow) {
+      if (lastHeight >= 200) return;
+      const next = Math.min(ta.scrollHeight, 200);
+      if (Number.isFinite(next) && next > 0 && next !== lastHeight) {
+        ta.style.height = next + 'px';
+        lastHeight = next;
+      }
+      return;
+    }
+    ta.style.height = 'auto';
+    const next = Math.min(ta.scrollHeight, 200);
+    if (Number.isFinite(next) && next > 0) {
+      ta.style.height = next + 'px';
+      lastHeight = next;
+    } else {
+      lastHeight = 0;
+    }
+  };
+  function showSize(val = ta.value, newlines = countNewlines(val)) {
+    let label = '', over = false;
+    if (val.length > 2730 || newlines >= 20) {
+      const s = M.textSize(val);
+      over = s.bytes > M.TEXT_MAX;
+      label = M.sizeLabel(s);
+    }
+    if (label !== lastSizeLabel) {
+      lastSizeLabel = label;
+      size.textContent = label;
+      size.hidden = !label;
+    }
+    if (over !== lastSizeOver) {
+      lastSizeOver = over;
+      size.dataset.kind = over ? 'warn' : '';
+      size.title = over ? '超过单条消息 256 KiB 的上限：可以「存为附件发送」' : '';
+      asFile.hidden = !over;
+    }
   }
   const steerKey = isMac ? '⌘⇧Enter' : 'Ctrl+Shift+Enter';
   function sync() {
@@ -1393,24 +1445,42 @@ function composer(p, compact) {
       } else toastError('添加引用失败：', err);
     } finally { if (pendingImages) owner.pending--; }
   }, true);
-  function hideList() { items = []; sel = -1; at = null; lb.hidden = true; ta.setAttribute('aria-expanded', 'false'); ta.removeAttribute('aria-activedescendant'); }
+  function hideList() { items = []; optionEls = []; sel = -1; at = null; lb.hidden = true; ta.setAttribute('aria-expanded', 'false'); ta.removeAttribute('aria-activedescendant'); }
+  function updateSelection(prevSel, nextSel) {
+    sel = nextSel;
+    optionEls[prevSel]?.setAttribute('aria-selected', 'false');
+    const nextEl = optionEls[nextSel];
+    if (nextEl) {
+      nextEl.setAttribute('aria-selected', 'true');
+      ta.setAttribute('aria-activedescendant', nextEl.id);
+      nextEl.scrollIntoView?.({ block: 'nearest' });
+    } else {
+      ta.removeAttribute('aria-activedescendant');
+    }
+  }
   function showList() {
     if (!items.length) { hideList(); return; }
     lb.setAttribute('aria-label', items[0].slash ? '命令补全' : '文件和会话补全');
     const first = items.findIndex((c) => c.session || c.fold);
-    lb.replaceChildren(...items.flatMap((c, i) => [
-      i === first ? h('li.dq-group', { role: 'presentation', onmousedown: (e) => e.preventDefault() }, '会话 · 插入只读引用') : '',
-      h('li', { role: 'option', id: `${lb.id}-${i}`, 'aria-selected': i === sel ? 'true' : 'false', 'aria-expanded': c.fold ? String(c.open) : undefined,
+    optionEls = [];
+    const nodes = [];
+    items.forEach((c, i) => {
+      if (i === first) nodes.push(h('li.dq-group', { role: 'presentation', onmousedown: (e) => e.preventDefault() }, '会话 · 插入只读引用'));
+      const li = h('li', { role: 'option', id: `${lb.id}-${i}`, 'aria-selected': i === sel ? 'true' : 'false', 'aria-expanded': c.fold ? String(c.open) : undefined,
         onmousedown: (e) => { e.preventDefault(); pick(i); } }, ...(c.slash
         ? [h('span.dq-slash', '/' + c.slash.name), h('span.dq-slash-desc', c.slash.via ? `/${c.slash.via} · ${c.slash.desc}` : c.slash.desc)]
         : c.session ? [cliLogo(c.session.cli, c.session.engine), h('span.dq-sess', c.session.title), h('span.dq-slash-desc', `${c.session.cli} · ${whenText(c.session.updated)}`)]
         : c.fold ? [icon(c.open ? 'chevronDown' : 'chevron'), h('span.dq-sess', `worker 会话 ${c.fold} 个`)]
-        : [icon(c.dir ? 'folder' : 'file'), c.path + (c.dir ? '/' : '')]))]),
-      cut ? h('li.dq-cut', { role: 'option', 'aria-disabled': 'true', onmousedown: (e) => e.preventDefault() }, cut) : '');
+        : [icon(c.dir ? 'folder' : 'file'), c.path + (c.dir ? '/' : '')]));
+      optionEls.push(li);
+      nodes.push(li);
+    });
+    if (cut) nodes.push(h('li.dq-cut', { role: 'option', 'aria-disabled': 'true', onmousedown: (e) => e.preventDefault() }, cut));
+    lb.replaceChildren(...nodes);
     lb.hidden = false;
     ta.setAttribute('aria-expanded', 'true');
     if (sel >= 0) ta.setAttribute('aria-activedescendant', `${lb.id}-${sel}`);
-    lb.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' }); // the list scrolls past its 180 px
+    optionEls[sel]?.scrollIntoView?.({ block: 'nearest' }); // the list scrolls past its 180 px
   }
   function pick(i) {
     const c = items[i];
@@ -1498,7 +1568,7 @@ function composer(p, compact) {
     const mine = ++slashSeq;
     const val = ta.value;
     if (!val.trimStart().startsWith('/')) {
-      if (notice.textContent === slashNote) { notice.textContent = ''; notice.dataset.kind = ''; }
+      if (slashNote && notice.textContent === slashNote) { notice.textContent = ''; notice.dataset.kind = ''; }
       slashNote = '';
       return;
     }
@@ -1508,7 +1578,7 @@ function composer(p, compact) {
     if (notice.textContent === slashNote) { notice.textContent = text; notice.dataset.kind = ''; }
     slashNote = text;
   }
-  ta.addEventListener('input', () => { grow(); bus.emit('composer-draft'); notice.textContent = ''; notice.dataset.kind = ''; slashNote = ''; lookup(); keepDraft(); noteSlash(); if (!richStill()) hideRich(); resumeTyped(); });
+  ta.addEventListener('input', (e) => { grow(e); if (notice.textContent) notice.textContent = ''; if (notice.dataset.kind) notice.dataset.kind = ''; slashNote = ''; lookup(); keepDraft(); noteSlash(); if (!richStill()) hideRich(); resumeTyped(); });
   ta.addEventListener('focus', () => { if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } });
   ta.addEventListener('blur', () => { if (blurTimer) clearTimeout(blurTimer); blurTimer = setTimeout(() => { blurTimer = 0; hideList(); }, 100); });
   ta.addEventListener('keydown', (e) => {
@@ -1518,7 +1588,7 @@ function composer(p, compact) {
     // The paste event that follows this key is the plain one (FT59-04).
     if (M.plainPasteKey(e, { isMac })) { plainNext = true; setTimeout(() => { plainNext = false; }, 0); }
     if (!lb.hidden && items.length) {
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); sel = (sel + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length; showList(); return; }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); updateSelection(sel, (sel + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length); return; }
       if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') { e.preventDefault(); pick(sel < 0 ? 0 : sel); return; }
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); hideList(); return; }
     }

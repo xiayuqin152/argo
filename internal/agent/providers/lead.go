@@ -362,14 +362,22 @@ func LeadPromptFor(executable string) (string, error) {
 	return text, err
 }
 
+var defaultLeadPromptHash = leadHash(defaultLeadPrompt)
+
 // LeadPromptHash identifies the lead prompt template (lead.md or the built-in
 // one) a Leader starts with. The role table is not part of it: a role change
 // is told to running Leaders on its own (LeadRolesText). A prompt turned
 // off (an empty lead.md, FT77-02) has no hash: there is no newer version to
 // send.
 func LeadPromptHash() (string, error) {
-	text, err := LeadPrompt()
-	return leadHash(text), err
+	raw, source, _, err := readLeadPrompt()
+	if err != nil {
+		return "", err
+	}
+	if source == LeadBuiltin {
+		return defaultLeadPromptHash, nil
+	}
+	return leadHash(raw), nil
 }
 
 func leadHash(text string) string {

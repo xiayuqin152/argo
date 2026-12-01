@@ -33,9 +33,11 @@ export function bindMessageQuote(button, body, quote) {
   });
 }
 
+const utf8 = new TextEncoder();
+
 // Match setDraft's complete entry, including UTF-8 metadata and references.
 // The general draft store drops oversized refs; Chat keeps quotes intact.
 export function quoteDraftFits(draft, now = Date.now()) {
   const entry = { at: now, text: draft.text, caret: draft.caret || 0, refs: draft.refs || [], ...(draft.ws ? { ws: draft.ws } : {}) };
-  return new TextEncoder().encode(JSON.stringify(entry)).length <= DRAFT_BYTES;
+  return utf8.encode(JSON.stringify(entry)).length <= DRAFT_BYTES;
 }

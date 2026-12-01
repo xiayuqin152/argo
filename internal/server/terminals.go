@@ -649,12 +649,17 @@ func (s *Server) listTerminals(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []terminalView{}
 	setupCache := newSetupSummaryCache()
-	matcher := s.newExternalWorkspaceMatcher()
+	var matcher externalWorkspaceMatcher
+	matcherReady := false
 	wait := time.Now().Add(listLoadWait) // one wait for the whole listing
 	alive := make(map[string]bool, len(list))
 	for _, info := range list {
 		alive[info.ID] = info.Alive
 		if info.External && info.WS == "" {
+			if !matcherReady {
+				matcher = s.newExternalWorkspaceMatcher()
+				matcherReady = true
+			}
 			info = matcher.resolve(info, ws)
 			if info.WS == "" {
 				continue
@@ -769,10 +774,15 @@ func (s *Server) searchWorkspaces(ctx context.Context, ids []string, opts ptyd.S
 
 	var extByWS map[string][]string
 	if list, err := s.PTY.List(); err == nil {
-		matcher := s.newExternalWorkspaceMatcher()
+		var matcher externalWorkspaceMatcher
+		matcherReady := false
 		for _, info := range list {
 			if !info.External || info.WS != "" {
 				continue
+			}
+			if !matcherReady {
+				matcher = s.newExternalWorkspaceMatcher()
+				matcherReady = true
 			}
 			resolved := matcher.resolve(info, "")
 			if resolved.WS == "" {
@@ -1618,6 +1628,8 @@ func (s *Server) terminalIO(w http.ResponseWriter, r *http.Request) {
 func (s *Server) pipeTerminal(parent context.Context, conn *websocket.Conn, stream *ptyd.Stream, id string, created func()) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	stopConn := context.AfterFunc(ctx, func() { conn.CloseNow() })
+	defer stopConn()
 	go func() {
 		defer cancel()
 		inputUser := true
@@ -1670,9 +1682,17 @@ func (s *Server) pipeTerminal(parent context.Context, conn *websocket.Conn, stre
 		<-ctx.Done()
 		stream.Close() // unblocks Next
 	}()
+	var writeTimer *time.Timer
+	defer func() {
+		if writeTimer != nil {
+			writeTimer.Stop()
+		}
+	}()
+	frameBuf := make([]byte, 0, 64<<10)
 	for {
-		data, ev, err := stream.Next()
+		data, ev, err := stream.NextInto(frameBuf)
 		if err != nil {
+			stopConn()
 			if ctx.Err() == nil {
 				// A terminal that was closed is gone for good (4004); anything
 				// else (ptyd restarting) is a link the page may retry.
@@ -1684,20 +1704,93 @@ func (s *Server) pipeTerminal(parent context.Context, conn *websocket.Conn, stre
 			}
 			return
 		}
-		wctx, wcancel := context.WithTimeout(ctx, 30*time.Second)
+		var msgType websocket.MessageType
+		var payload []byte
 		if ev != nil {
-			if msg := pageEvent(ev); msg != nil {
-				b, _ := json.Marshal(msg)
-				err = conn.Write(wctx, websocket.MessageText, b)
+			msg := pageEvent(ev)
+			if msg == nil {
+				continue
 			}
+			payload, _ = json.Marshal(msg)
+			msgType = websocket.MessageText
 		} else {
-			err = conn.Write(wctx, websocket.MessageBinary, data)
+			msgType = websocket.MessageBinary
+			payload = data
 		}
-		wcancel()
-		if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if writeTimer == nil {
+			writeTimer = time.AfterFunc(30*time.Second, func() { conn.CloseNow() })
+		} else {
+			writeTimer.Reset(30 * time.Second)
+		}
+		err = conn.Write(context.Background(), msgType, payload)
+		if !writeTimer.Stop() || err != nil {
 			return
 		}
 	}
+}
+
+type pageExitEvent struct {
+	Type string `json:"type"`
+	Code int    `json:"code"`
+}
+
+type pageOutputEndEvent struct {
+	Type string `json:"type"`
+	End  *int64 `json:"end"`
+}
+
+type pageOutputErrorEvent struct {
+	Type   string `json:"type"`
+	Reason string `json:"reason"`
+}
+
+type pageTitleEvent struct {
+	Type  string `json:"type"`
+	Title string `json:"title"`
+}
+
+type pageSnapshotEvent struct {
+	Type               string            `json:"type"`
+	Modes              map[string]bool   `json:"modes"`
+	Cols               int               `json:"cols"`
+	Rows               int               `json:"rows"`
+	Sizes              []ptyd.Geometry   `json:"sizes"`
+	Offset             int64             `json:"offset"`
+	End                *int64            `json:"end"`
+	Prefix             int               `json:"prefix"`
+	Resume             bool              `json:"resume"`
+	Blocks             []ptyd.Block      `json:"blocks"`
+	Viewer             *ptyd.ViewerReady `json:"viewer"`
+	OutputEndSupported bool              `json:"outputEndSupported"`
+}
+
+type pageResizeEvent struct {
+	Type string `json:"type"`
+	Cols int    `json:"cols"`
+	Rows int    `json:"rows"`
+}
+
+type pageViewerStartedEvent struct {
+	Type string    `json:"type"`
+	At   time.Time `json:"at"`
+}
+
+type pageViewerRequestEvent struct {
+	Type   string            `json:"type"`
+	Viewer *ptyd.ViewerReady `json:"viewer"`
+}
+
+type pageGapEvent struct {
+	Type    string `json:"type"`
+	Dropped int64  `json:"dropped"`
+}
+
+type pageBlockEvent struct {
+	Type  string      `json:"type"`
+	Block *ptyd.Block `json:"block"`
 }
 
 // pageEvent is the page's form of a ptyd stream event; nil for events the
@@ -1709,32 +1802,45 @@ func pageEvent(ev *ptyd.Event) any {
 		if ev.Code != nil {
 			code = *ev.Code
 		}
-		return map[string]any{"type": "exit", "code": code}
+		return pageExitEvent{Type: "exit", Code: code}
 	case "output-end":
-		return map[string]any{"type": "output-end", "end": ev.End}
+		return pageOutputEndEvent{Type: "output-end", End: ev.End}
 	case "output-error":
-		return map[string]any{"type": "output-error", "reason": ev.Reason}
+		return pageOutputErrorEvent{Type: "output-error", Reason: ev.Reason}
 	case "title":
-		return map[string]any{"type": "title", "title": ev.Title}
+		return pageTitleEvent{Type: "title", Title: ev.Title}
 	case "snapshot":
 		blocks := ev.Blocks
 		if blocks == nil {
 			blocks = []ptyd.Block{}
 		}
-		return map[string]any{"type": "snapshot", "modes": ev.Modes, "cols": ev.Cols, "rows": ev.Rows, "sizes": ev.Sizes, "offset": ev.Offset, "end": ev.End, "prefix": ev.Prefix, "resume": ev.Resume, "blocks": blocks, "viewer": ev.Viewer, "outputEndSupported": ev.OutputEndSupported}
+		return pageSnapshotEvent{
+			Type:               "snapshot",
+			Modes:              ev.Modes,
+			Cols:               ev.Cols,
+			Rows:               ev.Rows,
+			Sizes:              ev.Sizes,
+			Offset:             ev.Offset,
+			End:                ev.End,
+			Prefix:             ev.Prefix,
+			Resume:             ev.Resume,
+			Blocks:             blocks,
+			Viewer:             ev.Viewer,
+			OutputEndSupported: ev.OutputEndSupported,
+		}
 	case "resize":
-		return map[string]any{"type": "resize", "cols": ev.Cols, "rows": ev.Rows}
+		return pageResizeEvent{Type: "resize", Cols: ev.Cols, Rows: ev.Rows}
 	case "viewer-started":
-		return map[string]any{"type": "viewer-started", "at": ev.At}
+		return pageViewerStartedEvent{Type: "viewer-started", At: ev.At}
 	case "viewer-request":
-		return map[string]any{"type": "viewer-request", "viewer": ev.Viewer}
+		return pageViewerRequestEvent{Type: "viewer-request", Viewer: ev.Viewer}
 	case "gap":
-		return map[string]any{"type": "gap", "dropped": ev.Dropped}
+		return pageGapEvent{Type: "gap", Dropped: ev.Dropped}
 	case "block": // v1.22 command blocks
 		if ev.Block == nil {
 			return nil
 		}
-		return map[string]any{"type": "block", "block": ev.Block}
+		return pageBlockEvent{Type: "block", Block: ev.Block}
 	}
 	return nil
 }

@@ -377,3 +377,229 @@ func TestBuildServerStartEnvSanitization(t *testing.T) {
 		}
 	}
 }
+
+func TestFrameDataPoolBucketsAndRelease(t *testing.T) {
+	for _, tc := range []struct {
+		n       int
+		wantCap int
+		pooled  bool
+	}{
+		{1, 1 << 10, true},
+		{1 << 10, 1 << 10, true},
+		{(1 << 10) + 1, 4 << 10, true},
+		{4 << 10, 4 << 10, true},
+		{(4 << 10) + 1, 16 << 10, true},
+		{16 << 10, 16 << 10, true},
+		{(16 << 10) + 1, 64 << 10, true},
+		{64 << 10, 64 << 10, true},
+		{(64 << 10) + 1, (64 << 10) + 1, false},
+	} {
+		buf, bp := getFrameDataBuf(tc.n)
+		if len(buf) != tc.n || cap(buf) != tc.wantCap {
+			t.Fatalf("n=%d: len=%d cap=%d wantCap=%d", tc.n, len(buf), cap(buf), tc.wantCap)
+		}
+		if (bp != nil) != tc.pooled {
+			t.Fatalf("n=%d: pooled=%v want=%v", tc.n, bp != nil, tc.pooled)
+		}
+		ev := AttachEvent{Kind: FrameData, Data: buf, poolBuf: bp}
+		ev.Release()
+		// Idempotent second release and nil receiver.
+		ev.Release()
+		var nilEv *AttachEvent
+		nilEv.Release()
+	}
+}
+
+func TestAttachmentReadPoolReuseReadBufCapAndRace(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	var seq atomic.Int64
+	fc := newFramedConn(c1, bufio.NewReaderSize(c1, 64<<10), HelloResult{}, &seq, nil)
+	defer fc.shutdown(net.ErrClosed)
+
+	att := &Attachment{
+		Result:       AttachResult{Channel: 3},
+		conn:         fc,
+		manualCredit: true,
+		notify:       make(chan struct{}, 1),
+	}
+	fc.mu.Lock()
+	fc.channels[3] = att
+	fc.mu.Unlock()
+
+	// 1. Send a >64 KiB frame whose unread tail exceeds maxRetainedReadBufCap, read in small pieces,
+	// and verify readBuf releases its backing array on full drain.
+	huge := bytes.Repeat([]byte("H"), (128<<10)+4096)
+	done := make(chan error, 1)
+	go func() {
+		if _, err := c2.Write(encodeTestFrame(3, FrameData, huge)); err != nil {
+			done <- err
+			return
+		}
+		// 2. Send multiple 12 KiB frames to verify partial drains retain <=64 KiB readBuf without shrinking cap.
+		chunk := bytes.Repeat([]byte("M"), 12<<10)
+		for range 8 {
+			if _, err := c2.Write(encodeTestFrame(3, FrameData, chunk)); err != nil {
+				done <- err
+				return
+			}
+		}
+		// 3. Send frames on an unknown channel (sink == nil) and verify no panic/leak.
+		if _, err := c2.Write(encodeTestFrame(999, FrameData, bytes.Repeat([]byte("U"), 512))); err != nil {
+			done <- err
+			return
+		}
+		// 4. Send frames for TryNextDataEventWithManualCredit coalescing under -race.
+		for range 16 {
+			if _, err := c2.Write(encodeTestFrame(3, FrameData, bytes.Repeat([]byte("C"), 2048))); err != nil {
+				done <- err
+				return
+			}
+		}
+		if _, err := c2.Write(encodeTestFrame(3, FrameClose, []byte(`{"reason":"exited"}`))); err != nil {
+			done <- err
+			return
+		}
+		done <- nil
+	}()
+
+	var gotHuge []byte
+	tmp := make([]byte, 8<<10)
+	for len(gotHuge) < len(huge) {
+		n, err := att.Read(tmp)
+		if err != nil {
+			t.Fatalf("Read huge: %v", err)
+		}
+		gotHuge = append(gotHuge, tmp[:n]...)
+	}
+	if !bytes.Equal(gotHuge, huge) {
+		t.Fatalf("huge payload mismatch: got %d bytes", len(gotHuge))
+	}
+	att.mu.Lock()
+	if att.readBuf != nil || att.readOff != 0 {
+		att.mu.Unlock()
+		t.Fatalf("oversize readBuf not released after full drain: cap=%d off=%d", cap(att.readBuf), att.readOff)
+	}
+	att.mu.Unlock()
+
+	// Read the 8 * 12 KiB frames with 4 KiB reads so readBuf stays <= 64 KiB and keeps its cap.
+	wantM := bytes.Repeat([]byte("M"), 8*(12<<10))
+	var gotM []byte
+	small := make([]byte, 4<<10)
+	for len(gotM) < len(wantM) {
+		n, err := att.Read(small)
+		if err != nil {
+			t.Fatalf("Read M: %v", err)
+		}
+		gotM = append(gotM, small[:n]...)
+	}
+	if !bytes.Equal(gotM, wantM) {
+		t.Fatalf("medium payload mismatch: got %d want %d", len(gotM), len(wantM))
+	}
+	att.mu.Lock()
+	retainedCap := cap(att.readBuf)
+	retainedLen := len(att.readBuf)
+	retainedOff := att.readOff
+	att.mu.Unlock()
+	if retainedCap == 0 || retainedCap > maxRetainedReadBufCap || retainedLen != 0 || retainedOff != 0 {
+		t.Fatalf("unexpected retained readBuf state: len=%d cap=%d off=%d", retainedLen, retainedCap, retainedOff)
+	}
+
+	// Drain the 16 * 2048 B frames via NextWithManualCredit + TryNextDataEventWithManualCredit + Release.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	totalC := 0
+	for {
+		ev, err := att.NextWithManualCredit(ctx)
+		if err != nil {
+			t.Fatalf("NextWithManualCredit: %v", err)
+		}
+		if ev.Kind == FrameClose {
+			break
+		}
+		totalC += len(ev.Data)
+		ev.Release()
+		for {
+			more, ok := att.TryNextDataEventWithManualCredit()
+			if !ok {
+				break
+			}
+			totalC += len(more.Data)
+			more.Release()
+		}
+	}
+	if totalC != 16*2048 {
+		t.Fatalf("coalesced total = %d, want %d", totalC, 16*2048)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("writer error: %v", err)
+	}
+}
+
+func TestSubscriptionDeliverReleasesPooledFrames(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	var seq atomic.Int64
+	fc := newFramedConn(c1, bufio.NewReaderSize(c1, 16<<10), HelloResult{}, &seq, nil)
+	defer fc.shutdown(net.ErrClosed)
+
+	sub := &Subscription{
+		conn:   fc,
+		chID:   5,
+		notify: make(chan struct{}, 1),
+	}
+	fc.mu.Lock()
+	fc.channels[5] = sub
+	fc.mu.Unlock()
+
+	go func() {
+		_, _ = io.Copy(io.Discard, c2)
+	}()
+	go func() {
+		line := []byte(`{"jsonrpc":"2.0","method":"event","params":{"seq":1,"type":"exited","terminal":"t1"}}` + "\n")
+		for range 10 {
+			_, _ = c2.Write(encodeTestFrame(5, FrameData, line))
+		}
+		_, _ = c2.Write(encodeTestFrame(5, FrameClose, nil))
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	count := 0
+	for {
+		ev, err := sub.Next(ctx)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("sub.Next: %v", err)
+		}
+		if ev.Type != "exited" || ev.Terminal != "t1" {
+			t.Fatalf("unexpected event: %+v", ev)
+		}
+		count++
+	}
+	if count != 10 {
+		t.Fatalf("count = %d, want 10", count)
+	}
+}
+
+func TestFrameDataPoolAllocs(t *testing.T) {
+	// Warm pool.
+	b, bp := getFrameDataBuf(4096)
+	ev := AttachEvent{Kind: FrameData, Data: b, poolBuf: bp}
+	ev.Release()
+
+	allocs := testing.AllocsPerRun(100, func() {
+		buf, p := getFrameDataBuf(4096)
+		e := AttachEvent{Kind: FrameData, Data: buf, poolBuf: p}
+		e.Release()
+	})
+	if allocs != 0 {
+		t.Fatalf("pool get/release allocs = %.1f, want 0", allocs)
+	}
+}

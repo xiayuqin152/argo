@@ -17,19 +17,25 @@ const part = (start, end) => {
 };
 const providers = [];
 const requestedPaths = [], pressedPaths = [];
+let pathRouteCalls = 0;
 let commitLinks = () => null;
 const LinkProbe = vm.runInNewContext('class LinkProbe {\n'
   + part('  urlAtEvent(ev) {', '  // FT69-03:')
   + part('  linkLine(y) {', '  // Path tokens of a line')
   + part('  pathLinks(toks, cells) {', '  // EX1-08: the links a click')
+  + part('  // EX1-08: the links a click', '  dispose(')
   + '}\nLinkProbe', {
   findUrls, findPathTokens, isHttpUrl, linkProviders: providers,
   terminalCommitLinks: (...args) => commitLinks(...args), leaveImage() {},
   resolveTermPath, isMac: false, app: { home: os.homedir() },
-  pathRoutes: async (files) => files.map((file) => {
-    requestedPaths.push(file?.path);
-    return file && fs.existsSync(file.path) ? 'edit' : null;
-  }),
+  setTimeout, clearTimeout,
+  pathRoutes: async (files) => {
+    pathRouteCalls++;
+    return files.map((file) => {
+      requestedPaths.push(file?.path);
+      return file && fs.existsSync(file.path) ? 'edit' : null;
+    });
+  },
   openPathMenu: (file) => pressedPaths.push(file.path),
 });
 const flush = () => new Promise(setImmediate);
@@ -40,18 +46,25 @@ const defer = () => {
 };
 const URI = 'https://example.invalid/scout';
 
-async function fixture(text, { cols = 80, rows = 24, scrollback = 5000 } = {}) {
+async function fixture(text, { cols = 80, rows = 24, scrollback = 5000, realApi = false } = {}) {
   const term = new Terminal({ cols, rows, scrollback, allowProposedApi: true });
   await new Promise((resolve) => term.write(text, resolve));
   const buf = term.buffer.active, stats = { rows: 0, cells: 0 };
   const active = {
     get length() { return buf.length; },
     get viewportY() { return buf.viewportY; },
+    ...(realApi ? { getNullCell: () => buf.getNullCell() } : {}),
     getLine(y) {
       stats.rows++;
       const line = buf.getLine(y);
       if (!line) return line;
-      return { isWrapped: line.isWrapped, getCell(x) { stats.cells++; return line.getCell(x); } };
+      return realApi
+        ? {
+            isWrapped: line.isWrapped,
+            getCell(x, cell) { stats.cells++; return line.getCell(x, cell); },
+            translateToString: (...args) => line.translateToString(...args),
+          }
+        : { isWrapped: line.isWrapped, getCell(x) { stats.cells++; return line.getCell(x); } };
     },
   };
   const probe = new LinkProbe();
@@ -313,4 +326,96 @@ test('wrapped-link work is bounded per query and independent of configured scrol
     assert.equal(new Set(samples.map((sample) => sample[kind][key])).size, 1, JSON.stringify(samples));
   }
   console.log('wrapped-link work samples: ' + JSON.stringify(samples));
+});
+
+test('oscLinks with reused getNullCell has no stale urlId bleed across cells or rows', async () => {
+  const raw = 'https://example.invalid/osc-no-bleed';
+  const p = await fixture(`\x1b]8;;${raw}\x07click\x1b]8;;\x07 plain tail\r\nsecond plain row`, { realApi: true });
+  try {
+    const links = p.probe.oscLinks({ top: 1, bottom: 2 });
+    assert.equal(links.length, 1);
+    assert.equal(links[0].text, raw);
+    assert.deepEqual({ ...links[0].range.start }, { x: 1, y: 1 });
+    assert.deepEqual({ ...links[0].range.end }, { x: 5, y: 1 });
+  } finally { p.dispose(); }
+});
+
+test('urlAtEvent fast path skips linkLine on unwrapped non-URL lines while preserving URLs and OSC 8 labels', async () => {
+  const url = 'https://example.invalid/fastpath';
+  const osc = 'https://example.invalid/osc-label';
+  const p = await fixture(`plain shell output\r\ncheck ${url} ok\r\n\x1b]8;;${osc}\x07plain label\x1b]8;;\x07`, { realApi: true });
+  let linkLineCalls = 0;
+  const origLinkLine = p.probe.linkLine.bind(p.probe);
+  p.probe.linkLine = (y) => { linkLineCalls++; return origLinkLine(y); };
+  try {
+    assert.equal(p.click(2, 0), null);
+    assert.equal(linkLineCalls, 0, 'unwrapped non-URL line must return null without scanning cells');
+    assert.equal(p.click(8, 1), url);
+    assert.equal(linkLineCalls, 1, 'URL line resolves via linkLine');
+    assert.equal(p.click(2, 2), osc);
+    assert.equal(linkLineCalls, 1, 'OSC 8 link with non-URL label resolves before fast path');
+  } finally { p.dispose(); }
+});
+
+test('visibleLinks deduplicates unclipped wrapped paragraphs, excludes out-of-viewport links, and preserves clipped boundaries', async () => {
+  const root = fs.mkdtempSync(path.join(os.homedir(), 'visible-links-'));
+  let p, clipped;
+  try {
+    const relPath = 'sub/file.js';
+    const absPath = path.join(root, relPath);
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    fs.writeFileSync(absPath, 'export const ok = 1;\n');
+
+    const uOff = 'https://example.invalid/offscreen';
+    const uAbove = 'https://example.invalid/above';
+    const uFirst = 'https://example.invalid/first';
+    const uLast = 'https://example.invalid/last';
+    // Build a 4-row unclipped wrapped paragraph starting above the viewport (row 0 has uAbove,
+    // rows 1..3 are in the viewport with uFirst, relPath, and uLast), preceded by an off-screen row.
+    const cols = 40;
+    const padTo = (s, n) => s + ' '.repeat(Math.max(1, n - s.length));
+    const para = padTo(uAbove, cols)
+      + padTo(uFirst, cols)
+      + padTo(`see ${relPath} here`, cols)
+      + uLast;
+    p = await fixture(`${uOff}\r\n${para}\r\nplain`, { cols, rows: 4, realApi: true });
+    // Scroll so row 0 (uOff) and row 1 (uAbove) are above the viewport; viewport shows rows 2..5.
+    p.term.scrollToLine(2);
+    Object.assign(p.probe, { info: { cwd: root }, hostID: 'fixture', ws: 'fixture', id: 'fixture' });
+    delete p.probe.pathLinks;
+
+    const linkLineRows = [];
+    const origLinkLine = p.probe.linkLine.bind(p.probe);
+    p.probe.linkLine = (y) => { linkLineRows.push(y); return origLinkLine(y); };
+    const routesBefore = pathRouteCalls;
+
+    const res = await p.probe.visibleLinks(1500);
+    const texts = res.links.map((l) => l.text);
+    assert.ok(texts.includes(uFirst), 'visible link on first visible row of wrapped block');
+    assert.ok(texts.includes(relPath), 'visible path on middle row of wrapped block');
+    assert.ok(texts.includes(uLast), 'visible link on last row of wrapped block');
+    assert.equal(texts.includes(uOff), false, 'link on separate row outside viewport is excluded');
+    assert.equal(texts.includes(uAbove), false, 'link on off-viewport row of same wrapped block is excluded');
+    // Viewport rows are [3, 4, 5, 6] (1-based): rows 3..5 belong to the unclipped wrapped block (1 linkLine call),
+    // row 6 is "plain" (1 linkLine call) => 2 total linkLine calls, 1 pathRoutes call.
+    assert.deepEqual(linkLineRows, [3, 6], 'wrapped block runs linkLine once instead of per physical row');
+    assert.equal(pathRouteCalls - routesBefore, 1, 'pathRoutes runs once for the wrapped block');
+
+    // Clipped (>23 rows) wrapped block: truncated URL crossing clipped seam must stay rejected.
+    const cCols = 16, cRow = 39, head = 'https://example.invalid/';
+    const core = head + 'a'.repeat(22 * cCols - head.length);
+    const full = core + '.'.repeat(cCols) + 'b'.repeat(3 * cCols);
+    clipped = await fixture('x'.repeat(cRow * cCols - 1) + ' ' + full, { cols: cCols, rows: 24, realApi: true });
+    clipped.term.scrollToLine(cRow);
+    const clippedRes = await clipped.probe.visibleLinks(1500);
+    assert.equal(
+      clippedRes.links.some((l) => l.text === core),
+      false,
+      'clipped (>23 rows) wrapped block must not emit truncated URL prefix',
+    );
+  } finally {
+    p?.dispose();
+    clipped?.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
