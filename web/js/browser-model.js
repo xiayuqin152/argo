@@ -125,6 +125,35 @@ export function sanitizeGroups(list, ws) {
       name: typeof g.name === 'string' ? g.name : '', current: typeof g.current === 'string' ? g.current : '' }));
 }
 
+// Snapshot the sanitized directory without serializing base64 favicons: metadata
+// is stringified immutably (so in-place takeover/rename mutations cannot alias it),
+// while immutable favicon strings are compared by reference/value equality.
+export function tabsSnapshot(tabs, groups, ev) {
+  const favicons = new Array(tabs.length);
+  const metaTabs = new Array(tabs.length);
+  for (let i = 0; i < tabs.length; i++) {
+    const t = tabs[i];
+    favicons[i] = t.favicon ?? null;
+    metaTabs[i] = { ...t, favicon: null };
+  }
+  const meta = JSON.stringify([
+    metaTabs,
+    groups,
+    ev?.active ?? null,
+    Number.isSafeInteger(ev?.revision) ? ev.revision : null,
+    ev?.host ?? null,
+  ]);
+  return { meta, favicons };
+}
+export function sameTabsSnapshot(a, b) {
+  if (!a || !b || a.meta !== b.meta) return false;
+  if (a.favicons.length !== b.favicons.length) return false;
+  for (let i = 0; i < a.favicons.length; i++) {
+    if (a.favicons[i] !== b.favicons[i]) return false;
+  }
+  return true;
+}
+
 // Terminal http(s) link click → 'loom' (Argo browser tab) | 'external' (system browser) | null.
 // Mac: Cmd+click → primary, Shift+Cmd+click → alternate. Other platforms:
 // Ctrl / Shift+Ctrl. `swap` exchanges primary/alternate without changing the
@@ -142,13 +171,19 @@ export function linkAction({ meta = false, ctrl = false, shift = false } = {}, {
 // a neighbour of the same owner, else null (start page).
 export function nextTabFor(current, prevTabs, tabs) {
   if (!current) return null;
-  if (tabs.some((t) => t.id === current)) return current;
-  const prev = prevTabs.find((t) => t.id === current);
-  if (!prev) return null;
-  const same = (t) => (ownerRun(t.owner) || '') === (ownerRun(prev.owner) || '');
-  const before = prevTabs.slice(0, prevTabs.indexOf(prev)).filter(same).reverse();
-  const after = prevTabs.slice(prevTabs.indexOf(prev) + 1).filter(same);
-  for (const c of [...after, ...before]) if (tabs.some((t) => t.id === c.id)) return c.id;
+  const nextIds = new Set(tabs.map((t) => t.id));
+  if (nextIds.has(current)) return current;
+  const idx = prevTabs.findIndex((t) => t.id === current);
+  if (idx < 0) return null;
+  const owner = ownerRun(prevTabs[idx].owner) || '';
+  for (let i = idx + 1; i < prevTabs.length; i++) {
+    const c = prevTabs[i];
+    if ((ownerRun(c.owner) || '') === owner && nextIds.has(c.id)) return c.id;
+  }
+  for (let i = idx - 1; i >= 0; i--) {
+    const c = prevTabs[i];
+    if ((ownerRun(c.owner) || '') === owner && nextIds.has(c.id)) return c.id;
+  }
   return null;
 }
 

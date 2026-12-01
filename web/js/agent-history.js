@@ -17,7 +17,7 @@ import { sessionDragAttrs } from './session-drop.js';
 import { setRightPanel, rightPanel } from './file-explorer.js';
 import {
   historyScopeAvailability, historyScope, historyScopeFilters, historyQuery, HISTORY_PAGE,
-  mergeHistoryRows, sortHistoryRows, groupHistoryRows, historyCountText,
+  sortHistoryRows, groupHistoryRows, historyCountText,
   historyTitle, historyPreview, historyRowMeta, historyHosts, historyEmpty,
 } from './agent-history-model.js';
 
@@ -68,17 +68,30 @@ const refreshTitlesSoon = soon(() => {
 
 function observeTitle(host, ws, agent, { notify = true, fromCard = false } = {}) {
   if (!ws || !agent?.run) return;
-  const key = JSON.stringify([host, ws, agent.run]);
-  if (agent.removed) { agentTitles.delete(key); return; }
-  if (typeof agent.title !== 'string') return;
-  const seen = agentTitles.get(key) || {};
+  if (!agent.removed && typeof agent.title !== 'string') return;
+  let byWs = agentTitles.get(host);
+  if (agent.removed) {
+    const byRun = byWs?.get(ws);
+    if (byRun) {
+      byRun.delete(agent.run);
+      if (!byRun.size) {
+        byWs.delete(ws);
+        if (!byWs.size) agentTitles.delete(host);
+      }
+    }
+    return;
+  }
+  if (!byWs) { byWs = new Map(); agentTitles.set(host, byWs); }
+  let byRun = byWs.get(ws);
+  if (!byRun) { byRun = new Map(); byWs.set(ws, byRun); }
+  const seen = byRun.get(agent.run) || {};
   // Card listings can trail the native event. An unchanged cached card is
   // not another title change and must not roll the notification cursor back.
   if (fromCard && seen.cardTitle === agent.title) return;
   if (fromCard) seen.cardTitle = agent.title;
   const old = seen.title;
   seen.title = agent.title;
-  agentTitles.set(key, seen);
+  byRun.set(agent.run, seen);
   if (!notify || old === agent.title) return;
   rememberTitleChange(host, ws);
   refreshTitlesSoon();
@@ -236,8 +249,8 @@ async function load({ offset = 0, append = false, refresh = false } = {}) {
     scan = result.scan || {};
     if (stable) {
       replacementPending = false;
-      const incoming = pages.reduce((all, page) => mergeHistoryRows(all, page.sessions || []), []);
-      rows = mergeHistoryRows(replace ? [] : rows, incoming);
+      const incoming = pages.flatMap((page) => page.sessions || []);
+      rows = replace ? incoming : rows.concat(incoming);
       rowScan = scan;
       resultQuery = query.q;
       total = Number.isFinite(result.total) ? result.total : rows.length;
@@ -577,7 +590,7 @@ function scopeSwitch() {
   for (const [id, label] of [['workspace', '工作区'], ['project', '项目'], ['all', '全部']]) {
     const button = h('button.ahp-scope-btn', {
       type: 'button', 'aria-pressed': String(id === currentScope()),
-      onclick: () => { if (scope === id && currentScope() === id) return; scope = id; reload(); paint(); },
+      onclick: () => { if (scope === id && currentScope() === id) return; scope = id; reload(); paintControls(); },
     }, label);
     scopeButtons.set(id, button);
     wrap.append(button);
@@ -596,8 +609,8 @@ function sortMenu(anchor) {
 
 function filterMenu(anchor) {
   const items = () => [
-    { label: '隐藏空会话', checked: filters.hideEmpty, checkbox: true, keep: true, onClick: () => { filters.hideEmpty = !filters.hideEmpty; menu._setItems(items()); reload(); paint(); } },
-    { label: '只看我开的', checked: filters.who === 'mine', checkbox: true, keep: true, onClick: () => { filters.who = filters.who === 'mine' ? '' : 'mine'; menu._setItems(items()); reload(); paint(); } },
+    { label: '隐藏空会话', checked: filters.hideEmpty, checkbox: true, keep: true, onClick: () => { filters.hideEmpty = !filters.hideEmpty; menu._setItems(items()); reload(); } },
+    { label: '只看我开的', checked: filters.who === 'mine', checkbox: true, keep: true, onClick: () => { filters.who = filters.who === 'mine' ? '' : 'mine'; menu._setItems(items()); reload(); } },
     '-',
     ...[['', '全部结束状态'], ['any', '已结束'], ['exit', '正常退出（exit 0）']].map(([end, label]) => ({
       label, checked: filters.end === end, checkbox: true, keep: true,
@@ -608,7 +621,7 @@ function filterMenu(anchor) {
         sortBtn.disabled = !!end;
         sortBtn.title = end ? '按结束时间排序' : '排序方式';
         sortBtn.replaceChildren(end ? '结束时间' : SORT_LABELS[sort], icon('chevronDown'));
-        menu._setItems(items()); reload(); paint();
+        menu._setItems(items()); reload();
       },
     })),
   ];
@@ -641,7 +654,7 @@ function build() {
     refreshProfilesSoon();
     rows = []; total = 0; nextOffset = 0; loadedOffset = 0; error = '';
     replacementPending = false;
-    reload(); paint();
+    reload(); paintControls();
   } });
   const filterBtn = h('button.icon-btn.ahp-icon', { type: 'button', title: '筛选', 'aria-label': '筛选会话', onclick: () => filterMenu(filterBtn) }, icon('filter'));
   refreshBtn = h('button.icon-btn.ahp-icon', { type: 'button', title: '刷新会话历史', 'aria-label': '刷新会话历史', onclick: () => load({ offset: 0, refresh: true }) }, icon('refresh'));

@@ -90,6 +90,8 @@ export function openPalette(mode = 'contexts', initial = '') {
   let baseItems = [];
   let extraItems = [];
   let sel = 0;
+  let optionEls = [];
+  let markedSel = -1;
   let selectionReason = '';
   let selectionToRestore = null;
   let keyboardPointer = pointerPosition;
@@ -119,6 +121,8 @@ export function openPalette(mode = 'contexts', initial = '') {
     ul.textContent = '';
     moreEl.textContent = hidden ? `还有 ${hidden} 个结果，继续输入缩小范围` : '';
     if (!items.length) {
+      optionEls = [];
+      markedSel = -1;
       ul.append(h('li.none', { role: 'presentation' }, commandPrefix(input.value).command ? '没有匹配的命令' : '没有匹配的项目、工作区、仓库、任务或分支'));
       input.removeAttribute('aria-activedescendant');
       why.hidden = !selectionReason;
@@ -127,26 +131,39 @@ export function openPalette(mode = 'contexts', initial = '') {
     }
     // Provider rows may carry a `group` (UX-C02: the workspace of an Agent):
     // a non-selectable heading starts each group.
+    const frag = typeof document.createDocumentFragment === 'function' ? document.createDocumentFragment() : null;
+    const nodes = frag ? null : [];
+    const pushNode = (node) => { if (frag) frag.append(node); else nodes.push(node); };
+    const nextOptions = [];
     let group = null;
     items.forEach((it, i) => {
-      if (it.group && it.group !== group) ul.append(h('li.p-group', { role: 'presentation' }, it.group));
+      if (it.group && it.group !== group) pushNode(h('li.p-group', { role: 'presentation' }, it.group));
       group = it.group || null;
-      ul.append(h('li', { role: 'option', id: 'pal-' + i, 'aria-selected': i === sel ? 'true' : 'false', 'aria-label': it.aria,
+      const li = h('li', { role: 'option', id: 'pal-' + i, 'aria-selected': i === sel ? 'true' : 'false', 'aria-label': it.aria,
         'aria-disabled': it.why ? 'true' : undefined, 'aria-describedby': it.why ? 'pal-why' : undefined,
         onmousemove: () => {
           if (keyboardPointer === pointerPosition) return;
           keyboardPointer = null;
           if (sel !== i) { selectionToRestore = null; selectionReason = ''; sel = i; mark(); }
-        }, onclick: () => choose(it) }, it.render(it)));
+        }, onclick: () => choose(it) }, it.render(it));
+      nextOptions.push(li);
+      pushNode(li);
     });
+    if (frag) ul.append(frag);
+    else ul.append(...nodes);
+    optionEls = nextOptions;
+    markedSel = sel >= 0 && sel < optionEls.length ? sel : -1;
     mark();
   }
   function mark() {
-    const options = [...ul.querySelectorAll('li[role=option]')];
-    options.forEach((li, i) => li.setAttribute('aria-selected', i === sel ? 'true' : 'false'));
+    if (markedSel !== sel) {
+      optionEls[markedSel]?.setAttribute('aria-selected', 'false');
+      optionEls[sel]?.setAttribute('aria-selected', 'true');
+      markedSel = sel >= 0 && sel < optionEls.length ? sel : -1;
+    }
     if (items[sel]) input.setAttribute('aria-activedescendant', 'pal-' + sel);
     else input.removeAttribute('aria-activedescendant');
-    options[sel]?.scrollIntoView({ block: 'nearest' });
+    optionEls[sel]?.scrollIntoView({ block: 'nearest' });
     const reason = items[sel]?.why || selectionReason;
     why.hidden = !reason;
     why.textContent = reason;
@@ -253,13 +270,59 @@ export function openPalette(mode = 'contexts', initial = '') {
     all = rankSwitcher(all, { q, mru, wsId: app.wsId });
     hidden = Math.max(0, all.length - LIMIT);
     const multi = app.workspaces.length > 1;
-    const workspaceNames = new Map(), projectNames = new Map(app.projects.filter(p => !p.hostID || p.hostID === hostID).map(p => [p.id, p.name]));
-    for (const ws of app.workspaces) workspaceNames.set(ws.name, (workspaceNames.get(ws.name) || 0) + 1);
+    const onHost = (row) => !row.hostID || row.hostID === hostID;
+    const onHostWsById = new Map();
+    const workspaceNames = new Map();
+    for (const ws of app.workspaces) {
+      workspaceNames.set(ws.name, (workspaceNames.get(ws.name) || 0) + 1);
+      if (onHost(ws) && !onHostWsById.has(ws.id)) onHostWsById.set(ws.id, ws);
+    }
+    const projectNames = new Map();
+    const projectNameCounts = new Map();
+    for (const p of app.projects) {
+      if (!onHost(p)) continue;
+      projectNames.set(p.id, p.name);
+      projectNameCounts.set(p.name, (projectNameCounts.get(p.name) || 0) + 1);
+    }
+    const workspaceLabelCache = new Map();
     const workspaceLabel = (ws) => {
-      if (workspaceNames.get(ws.name) <= 1) return ws.name;
-      // Keep workspace search's complete project disambiguation, including IDs.
-      return workspaceMatches(ws.name, [ws], app.projects, hostID)[0]?.label
-        || `${ws.name} · ${projectNames.get(ws.projectId) || ws.projectId}`;
+      if (workspaceLabelCache.has(ws)) return workspaceLabelCache.get(ws);
+      let label;
+      if (workspaceNames.get(ws.name) <= 1) {
+        label = ws.name;
+      } else {
+        const projectName = projectNames.get(ws.projectId);
+        if (onHost(ws) && ws.name?.trim() && projectNames.has(ws.projectId)) {
+          const projectLabel = projectNameCounts.get(projectName) > 1 ? `${projectName} (${ws.projectId})` : projectName;
+          label = `${ws.name} · ${projectLabel}`;
+        } else {
+          label = `${ws.name} · ${projectName || ws.projectId}`;
+        }
+      }
+      workspaceLabelCache.set(ws, label);
+      return label;
+    };
+    let hostWhy;
+    const getHostWhy = () => {
+      if (hostWhy !== undefined) return hostWhy;
+      const host = hostClient.hostDirectory().get(hostID);
+      hostWhy = !host ? '主机已不可用，请先连接' : host.state === 'offline' ? '主机离线，连接后再试' : '';
+      return hostWhy;
+    };
+    const initialWorkspaceWhy = (ws, ctx = null, roots = null) => {
+      const hw = getHostWhy();
+      if (hw) return hw;
+      const found = onHostWsById.get(ws.id);
+      if (!found || !projectNames.has(found.projectId)) return '工作区已删除或不再可用，请重新搜索';
+      if (ctx) {
+        if (found === ws) {
+          if (!roots?.length) return '仓库或任务目录已变化，请重新搜索';
+        } else {
+          const current = contextRoots(found, ctx);
+          if (!current.length || current.length !== roots.length || roots.some((path) => !current.includes(path))) return '仓库或任务目录已变化，请重新搜索';
+        }
+      }
+      return '';
     };
     baseItems = all.slice(0, LIMIT).map(({ it, ws, pos, label }) => {
       const ctx = switcherKey(it, ws.id, mru);
@@ -273,7 +336,7 @@ export function openPalette(mode = 'contexts', initial = '') {
         id: `context:${ws.id}:${it.key}`,
         group: q ? '仓库、任务与分支' : '',
         cur,
-        why: check(), check,
+        why: initialWorkspaceWhy(ws, ctx, roots), check,
         aria: `${text}${meta ? '，' + meta : ''}${cur ? '，当前' : ''}${it.need ? '，等你回答' : ''}`,
         render: () => [icon(KIND_ICON[it.kind] || 'repo'), h('span.base', highlight(text, pos || [])), h('span.dir', meta + (cur ? ' · 当前' : '')),
           it.need ? h('span.needs-you', '等你回答') : it.status ? statusEl(it.status, { sm: true }) : null],
@@ -287,7 +350,7 @@ export function openPalette(mode = 'contexts', initial = '') {
         return {
           id: `workspace:${hostID}:${ws.id}`, group: '工作区',
           aria: `工作区，${label}${ws.id === app.wsId ? '，当前工作区' : ''}`,
-          why: check(), check,
+          why: initialWorkspaceWhy(ws), check,
           render: () => [icon('folder'), h('span.base', highlight(label, pos)), h('span.dir', ws.id === app.wsId ? '当前工作区' : '恢复上次标签')],
           run: () => pick(ws.id, null),
         };
@@ -322,8 +385,8 @@ export function openPalette(mode = 'contexts', initial = '') {
         baseItems = [...contexts.slice(0, 2), ...rows, ...contexts.slice(2)];
       }
     }
-    refreshItems();
     for (const provider of contextProviders) {
+      if (seq !== updateSeq) return;
       let result;
       try {
         result = provider({ q, workspaces: app.workspaces, wsId: app.wsId, checkTarget, workspaceLabel });
@@ -333,8 +396,15 @@ export function openPalette(mode = 'contexts', initial = '') {
       }
       if (result && typeof result.then === 'function') {
         result.then((list) => { if (seq === updateSeq) addExtras(list); }).catch((e) => console.warn('context provider', e));
-      } else if (seq === updateSeq) addExtras(result);
+      } else if (seq === updateSeq && Array.isArray(result) && result.length) {
+        for (const it of result) {
+          const item = normalizeExtra(it);
+          if (item) extraItems.push(item);
+        }
+      }
+      if (seq !== updateSeq) return;
     }
+    if (seq === updateSeq) refreshItems();
   }
   let commandQuery = null;
   function updateCommands(q) {

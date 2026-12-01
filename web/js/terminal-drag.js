@@ -29,6 +29,79 @@ export function createDragController({
   // The click after a drag's pointerup belongs to the drag, not to the tab.
   const tabDragEnded = () => performance.now() - tabDragEndAt < 400;
   let dropMark = null; // the pane-half preview
+  let markedTabEl = null;
+  let markedDropKind = '';
+  let lastDropBox = null;
+
+  function clearMarkedTab() {
+    if (!markedTabEl) return;
+    markedTabEl.classList.remove('drop-before', 'drop-after');
+    markedTabEl = null;
+    markedDropKind = '';
+  }
+
+  function clearPaneMark() {
+    if (!dropMark) return;
+    dropMark.remove();
+    dropMark = null;
+    lastDropBox = null;
+  }
+
+  function lastNonDraggingTab(tabsEl) {
+    if ('lastElementChild' in tabsEl) {
+      for (let n = tabsEl.lastElementChild; n; n = n.previousElementSibling) {
+        if (n.classList?.contains('tab') && !n.classList.contains('tab-dragging')) return n;
+      }
+      return null;
+    }
+    return [...tabsEl.querySelectorAll('.tab:not(.tab-dragging)')].pop() || null;
+  }
+
+  function createDragGeometry(tabsEl, getExcludeId) {
+    let stripCache = null;
+    let paneCache = null;
+    const invalidateAll = () => { stripCache = null; paneCache = null; };
+    const invalidateStrip = () => { stripCache = null; };
+    window.addEventListener('resize', invalidateAll);
+    let observer = null;
+    if (typeof MutationObserver === 'function' && tabsEl) {
+      observer = new MutationObserver(invalidateStrip);
+      observer.observe(tabsEl, { childList: true, subtree: true, characterData: true });
+    }
+    return {
+      stripData() {
+        if (stripCache) return stripCache;
+        const strip = tabsEl.getBoundingClientRect();
+        const baseScroll = tabsEl.scrollLeft;
+        const maxScroll = Math.max(0, tabsEl.scrollWidth - tabsEl.clientWidth);
+        const excludeId = getExcludeId();
+        const tabIds = [];
+        const tabBoxes = [];
+        for (const n of tabsEl.querySelectorAll('.tab')) {
+          const id = n.dataset.tab;
+          if (excludeId != null && id === excludeId) continue;
+          const r = n.getBoundingClientRect();
+          tabIds.push(id);
+          tabBoxes.push({ left: r.left, width: r.width });
+        }
+        stripCache = { strip, baseScroll, maxScroll, tabIds, tabBoxes };
+        return stripCache;
+      },
+      paneData(into) {
+        if (paneCache && paneCache.into === into && paneCache.tree === into.tree) return paneCache.panes;
+        const measured = tabPanes(into).map((p) => ({ key: p.key, r: p.el.getBoundingClientRect() }));
+        paneCache = { into, tree: into.tree, panes: measured };
+        return measured;
+      },
+      dispose() {
+        window.removeEventListener('resize', invalidateAll);
+        observer?.disconnect();
+        observer = null;
+        stripCache = null;
+        paneCache = null;
+      },
+    };
+  }
 
   function startTabDrag(e, el, tab) {
     if (e.button !== 0 || e.target.closest('button, .tab-rename')) return;
@@ -43,22 +116,33 @@ export function createDragController({
       move: (ev) => {
         if (!drag) {
           if (!pastSlop(x0, y0, ev.clientX, ev.clientY)) return;
-          drag = { target: null };
           dragStarted();
           // The press before the slop may have started a text selection.
           getSelection()?.removeAllRanges();
           el.classList.add('tab-dragging');
           document.body.classList.add('tab-drag');
+          drag = { target: null, geom: createDragGeometry(tabsEl, () => tab.id) };
         }
-        const strip = tabsEl.getBoundingClientRect();
-        if (ev.clientX < strip.left + 24) tabsEl.scrollLeft -= 12;
-        else if (ev.clientX > strip.right - 24) tabsEl.scrollLeft += 12;
-        drag.target = tabDropTarget(tab, ev.clientX, ev.clientY);
+        const sd = drag.geom.stripData();
+        let curScroll;
+        if (sd.maxScroll > 0) {
+          if (ev.clientX < sd.strip.left + 24) {
+            const curS = tabsEl.scrollLeft;
+            if (curS > 0) { curScroll = Math.max(0, curS - 12); tabsEl.scrollLeft = curScroll; }
+            else curScroll = 0;
+          } else if (ev.clientX > sd.strip.right - 24) {
+            const curS = tabsEl.scrollLeft;
+            if (curS < sd.maxScroll) { curScroll = Math.min(sd.maxScroll, curS + 12); tabsEl.scrollLeft = curScroll; }
+            else curScroll = curS;
+          }
+        }
+        drag.target = tabDropTarget(tab, ev.clientX, ev.clientY, drag.geom, curScroll);
         showTabDrop(drag.target);
       },
       end: (ev) => {
         document.removeEventListener('selectstart', noSelect);
         if (!drag) return;
+        drag.geom.dispose();
         tabDragEndAt = performance.now();
         el.classList.remove('tab-dragging');
         document.body.classList.remove('tab-drag');
@@ -69,21 +153,20 @@ export function createDragController({
     });
   }
 
-  function tabDropTarget(tab, x, y) {
+  function tabDropTarget(tab, x, y, geom, curScroll) {
     const tabsEl = getTabsEl();
-    const strip = tabsEl.getBoundingClientRect();
-    if (y >= strip.top - 8 && y <= strip.bottom + 8) {
-      const others = [...tabsEl.querySelectorAll('.tab')].filter((n) => n.dataset.tab !== tab.id);
-      const i = dropIndex(others.map((n) => n.getBoundingClientRect()), x);
-      return { kind: 'strip', beforeId: others[i]?.dataset.tab || null };
+    const sd = geom.stripData();
+    if (y >= sd.strip.top - 8 && y <= sd.strip.bottom + 8) {
+      const scroll = curScroll !== undefined ? curScroll : (sd.maxScroll > 0 ? tabsEl.scrollLeft : sd.baseScroll);
+      const i = dropIndex(sd.tabBoxes, x + (scroll - sd.baseScroll));
+      return { kind: 'strip', beforeId: sd.tabIds[i] || null };
     }
     const into = activeTab();
     if (!into || into === tab) return null;
-    for (const p of tabPanes(into)) {
-      const r = p.el.getBoundingClientRect();
+    for (const { key, r } of geom.paneData(into)) {
       if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
         const edge = edgeAt(r, x, y);
-        return { kind: 'pane', key: p.key, edge, box: edgeBox(r, edge) };
+        return { kind: 'pane', key, edge, box: edgeBox(r, edge) };
       }
     }
     return null;
@@ -91,16 +174,45 @@ export function createDragController({
 
   function showTabDrop(target) {
     const tabsEl = getTabsEl();
-    for (const n of tabsEl.querySelectorAll('.drop-before, .drop-after')) n.classList.remove('drop-before', 'drop-after');
-    if (target?.kind === 'strip') {
-      const before = target.beforeId && tabsEl.querySelector(`.tab[data-tab="${CSS.escape(target.beforeId)}"]`);
-      if (before) before.classList.add('drop-before');
-      else [...tabsEl.querySelectorAll('.tab:not(.tab-dragging)')].pop()?.classList.add('drop-after');
+    if (!target) { clearMarkedTab(); clearPaneMark(); return; }
+    if (target.kind === 'strip') {
+      clearPaneMark();
+      let nextEl = null, nextCls = '';
+      if (target.beforeId) {
+        if (markedTabEl && markedDropKind === 'drop-before' && markedTabEl.isConnected && markedTabEl.parentNode === tabsEl && markedTabEl.dataset?.tab === target.beforeId && markedTabEl.classList.contains('drop-before')) {
+          return;
+        }
+        const before = tabsEl.querySelector(`.tab[data-tab="${CSS.escape(target.beforeId)}"]`);
+        if (before) { nextEl = before; nextCls = 'drop-before'; }
+        else { nextEl = lastNonDraggingTab(tabsEl); nextCls = 'drop-after'; }
+      } else {
+        nextEl = lastNonDraggingTab(tabsEl);
+        nextCls = 'drop-after';
+      }
+      if (nextEl === markedTabEl && nextCls === markedDropKind && (!nextEl || nextEl.classList.contains(nextCls))) return;
+      clearMarkedTab();
+      if (nextEl) {
+        nextEl.classList.add(nextCls);
+        markedTabEl = nextEl;
+        markedDropKind = nextCls;
+      }
+      return;
     }
-    if (target?.kind !== 'pane') { dropMark?.remove(); dropMark = null; return; }
-    dropMark ||= document.body.appendChild(h('div.pane-drop', { 'data-native-overlay': true, 'aria-hidden': 'true' }));
-    const b = target.box;
-    Object.assign(dropMark.style, { left: b.left + 'px', top: b.top + 'px', width: b.width + 'px', height: b.height + 'px' });
+    if (target.kind === 'pane') {
+      clearMarkedTab();
+      const b = target.box;
+      if (dropMark && dropMark.isConnected && lastDropBox && lastDropBox.left === b.left && lastDropBox.top === b.top && lastDropBox.width === b.width && lastDropBox.height === b.height) {
+        return;
+      }
+      if (!dropMark || !dropMark.isConnected) {
+        dropMark = document.body.appendChild(h('div.pane-drop', { 'data-native-overlay': true, 'aria-hidden': 'true' }));
+      }
+      Object.assign(dropMark.style, { left: b.left + 'px', top: b.top + 'px', width: b.width + 'px', height: b.height + 'px' });
+      lastDropBox = { left: b.left, top: b.top, width: b.width, height: b.height };
+      return;
+    }
+    clearMarkedTab();
+    clearPaneMark();
   }
 
   // Native history rows use the same strip markers and pane-half overlay as a
@@ -128,7 +240,7 @@ export function createDragController({
   }
 
   function showSessionDrop(target) {
-    if (!getTabsEl()) { dropMark?.remove(); dropMark = null; return; }
+    if (!getTabsEl()) { clearMarkedTab(); clearPaneMark(); return; }
     showTabDrop(target);
   }
 
@@ -184,7 +296,6 @@ export function createDragController({
         if (!drag) {
           if (!pastSlop(x0, y0, ev.clientX, ev.clientY)) return;
           onDrag?.(); // the press's own feedback (N7) is undone before any drop target
-          drag = { target: null };
           dragStarted();
           getSelection()?.removeAllRanges();
           el.classList.add('row-dragging');
@@ -192,18 +303,27 @@ export function createDragController({
           // A pane alone in its tab moves that tab: show it as the dragged one.
           const from = tabOf(cur(), key);
           if (from?.tree.k) tabsEl.querySelector(`.tab[data-tab="${CSS.escape(from.id)}"]`)?.classList.add('tab-dragging');
+          drag = { target: null, geom: createDragGeometry(tabsEl, () => { const f = tabOf(cur(), key); return f?.tree.k ? f.id : null; }) };
         }
-        drag.target = rowDropTarget(key, ev.clientX, ev.clientY);
+        drag.target = rowDropTarget(key, ev.clientX, ev.clientY, drag.geom);
         if (drag.target?.kind === 'strip') {
-          const strip = tabsEl.getBoundingClientRect();
-          if (ev.clientX < strip.left + 24) tabsEl.scrollLeft -= 12;
-          else if (ev.clientX > strip.right - 24) tabsEl.scrollLeft += 12;
+          const sd = drag.geom.stripData();
+          if (sd.maxScroll > 0) {
+            if (ev.clientX < sd.strip.left + 24) {
+              const curS = tabsEl.scrollLeft;
+              if (curS > 0) tabsEl.scrollLeft = Math.max(0, curS - 12);
+            } else if (ev.clientX > sd.strip.right - 24) {
+              const curS = tabsEl.scrollLeft;
+              if (curS < sd.maxScroll) tabsEl.scrollLeft = Math.min(sd.maxScroll, curS + 12);
+            }
+          }
         }
         showTabDrop(drag.target);
       },
       end: (ev) => {
         document.removeEventListener('selectstart', noSelect);
         if (!drag) return;
+        drag.geom.dispose();
         rowDragEndAt = performance.now();
         el.classList.remove('row-dragging');
         document.body.classList.remove('tab-drag');
@@ -215,22 +335,21 @@ export function createDragController({
     return true;
   }
 
-  function rowDropTarget(key, x, y) {
+  function rowDropTarget(key, x, y, geom) {
     const tabsEl = getTabsEl();
-    const strip = tabsEl.getBoundingClientRect();
-    if (x >= strip.left && x <= strip.right && y >= strip.top - 8 && y <= strip.bottom + 8) {
-      const from = tabOf(cur(), key);
-      const others = [...tabsEl.querySelectorAll('.tab')].filter((n) => !(from?.tree.k && n.dataset.tab === from.id));
-      const i = dropIndex(others.map((n) => n.getBoundingClientRect()), x);
-      return { kind: 'strip', beforeId: others[i]?.dataset.tab || null };
+    const sd = geom.stripData();
+    if (x >= sd.strip.left && x <= sd.strip.right && y >= sd.strip.top - 8 && y <= sd.strip.bottom + 8) {
+      const scroll = sd.maxScroll > 0 ? tabsEl.scrollLeft : sd.baseScroll;
+      const i = dropIndex(sd.tabBoxes, x + (scroll - sd.baseScroll));
+      return { kind: 'strip', beforeId: sd.tabIds[i] || null };
     }
     const into = activeTab();
-    for (const p of tabPanes(into)) {
-      const r = p.el.getBoundingClientRect();
+    if (!into) return null;
+    for (const { key: pKey, r } of geom.paneData(into)) {
       if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
-        if (p.key === key) return null; // onto itself
+        if (pKey === key) return null; // onto itself
         const edge = edgeAt(r, x, y);
-        return { kind: 'pane', tabId: into.id, key: p.key, edge, box: edgeBox(r, edge) };
+        return { kind: 'pane', tabId: into.id, key: pKey, edge, box: edgeBox(r, edge) };
       }
     }
     return null;

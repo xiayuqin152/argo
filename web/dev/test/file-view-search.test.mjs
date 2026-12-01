@@ -230,3 +230,158 @@ test('readonly Markdown preview and source switches discard stale plain search s
   assert.equal(codeText(pane), '# Heading\n​\nNeedle and needle');
   pane.dispose({ closed: true });
 });
+
+test('flash and jump update status and selection in O(1) without rebuilding plain-text DOM', async () => {
+  const f = await fixture({ realPanes: true });
+  const sample = Array.from({ length: 250 }, (_, i) => `line-${i + 1} ${i === 120 ? 'needle' : 'plain'}`).join('\n');
+  const pane = f.view.openFileView({ ws: 'ws-a', path: '/fixture/repo-a/large.txt', ctx: 'root:/fixture/repo-a' });
+  const bytes = new TextEncoder().encode(sample);
+  f.reads.find(r => r.kind === 'download').resolve({
+    ok: true,
+    status: 206,
+    arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+    headers: { get: name => name.toLowerCase() === 'content-range' ? `bytes 0-${bytes.length - 1}/${bytes.length}` : null },
+  });
+  await flush();
+
+  const root = pane.body.querySelector('.file-code');
+  const chunks = pane.body.querySelectorAll('.file-chunk');
+  assert.equal(chunks.length, 3);
+  assert.equal(chunks[0].style.containIntrinsicBlockSize, undefined);
+  assert.equal(chunks[1].style.containIntrinsicBlockSize, undefined);
+  assert.equal(chunks[2].style.containIntrinsicBlockSize, 'auto 1000px');
+
+  pane.find.value = 'needle';
+  pane.render();
+  assert.equal(pane.statusEl.textContent, '1 处匹配');
+
+  let renders = 0;
+  const origRender = pane.render.bind(pane);
+  pane.render = () => { renders++; return origRender(); };
+  let queries = 0;
+  const origQuery = pane.body.querySelector.bind(pane.body);
+  pane.body.querySelector = (sel) => { queries++; return origQuery(sel); };
+
+  pane.flash('文件已更新，已重新加载');
+  assert.equal(renders, 0);
+  assert.equal(pane.statusEl.textContent, '文件已更新，已重新加载 · 1 处匹配');
+  f.tick(4000);
+  assert.equal(renders, 0);
+  assert.equal(pane.statusEl.textContent, '1 处匹配');
+
+  pane.jump(5);
+  assert.equal(renders, 0);
+  assert.equal(queries, 0);
+  assert.equal(pane.plainView.root, root);
+  assert.equal(pane.plainView.rowEls[4].className, 'file-line selected');
+  assert.equal(pane.plainView.rowEls[4].scrolledIntoView, true);
+
+  pane.jump(240);
+  assert.equal(renders, 0);
+  assert.equal(queries, 0);
+  assert.equal(pane.plainView.rowEls[4].className, 'file-line');
+  assert.equal(pane.plainView.rowEls[239].className, 'file-line selected');
+  assert.equal(pane.plainView.rowEls[239].scrolledIntoView, true);
+
+  pane.dispose({ closed: true });
+  assert.equal(pane.plainView, null);
+  assert.equal(pane.markdownView, null);
+  assert.equal(pane.loadedLines, null);
+});
+
+test('readonly Markdown preview caches rendered DOM across searches and unwraps highlights in place', async () => {
+  const f = await fixture({ realPanes: true });
+  const pane = f.view.openFileView({ ws: 'ws-a', path: '/fixture/repo-a/doc.md', ctx: 'root:/fixture/repo-a' });
+  f.reads.find(r => r.kind === 'markdown').reject(Object.assign(new Error('too large'), { status: 400 }));
+  await flush();
+  const sample = '# Title\n\nAlpha needle beta needle\n';
+  const bytes = new TextEncoder().encode(sample);
+  f.reads.find(r => r.kind === 'download').resolve({
+    ok: true,
+    status: 206,
+    arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+    headers: { get: name => name.toLowerCase() === 'content-range' ? `bytes 0-${bytes.length - 1}/${bytes.length}` : null },
+  });
+  await flush();
+
+  let mdBuilds = 0;
+  pane.renderMarkdown = () => {
+    mdBuilds++;
+    const h1 = f.document.createElement('h1');
+    h1.textContent = 'Title';
+    const p = f.document.createElement('p');
+    p.textContent = 'Alpha needle beta NEEDLE';
+    const pre = f.document.createElement('pre');
+    const code = f.document.createElement('code');
+    code.textContent = 'const needle = 1;';
+    pre.append(code);
+    return [h1, p, pre];
+  };
+
+  pane.source = false;
+  pane.render();
+  assert.equal(mdBuilds, 1);
+  const article = pane.body.querySelector('.file-markdown');
+  const origPText = pane.body.querySelector('p').childNodes[0];
+  const origCodeText = pane.body.querySelector('code').childNodes[0];
+  const origStruct = structure(pane.body);
+
+  pane.find.value = 'needle';
+  pane.render();
+  assert.equal(mdBuilds, 1);
+  assert.equal(pane.body.querySelector('.file-markdown'), article);
+  assert.deepEqual(
+    pane.body.querySelectorAll('mark').map(m => m.textContent),
+    ['needle', 'NEEDLE', 'needle'],
+  );
+  assert.equal(pane.statusEl.textContent, '3 处匹配');
+
+  pane.find.value = 'alpha';
+  pane.render();
+  assert.equal(mdBuilds, 1);
+  assert.deepEqual(pane.body.querySelectorAll('mark').map(m => m.textContent), ['Alpha']);
+  assert.equal(pane.body.querySelector('code').childNodes[0], origCodeText);
+  assert.equal(pane.statusEl.textContent, '1 处匹配');
+
+  pane.find.value = '';
+  pane.render();
+  assert.equal(mdBuilds, 1);
+  assert.equal(pane.body.querySelectorAll('mark').length, 0);
+  assert.equal(pane.body.querySelector('p').childNodes[0], origPText);
+  assert.equal(pane.body.querySelector('code').childNodes[0], origCodeText);
+  assert.deepEqual(structure(pane.body), origStruct);
+
+  pane.source = true;
+  pane.render();
+  assert.equal(pane.markdownView, null);
+  pane.dispose({ closed: true });
+});
+
+test('empty 0-byte file (HTTP 416) renders line 1 identically to text.split("\\n")', async () => {
+  const f = await fixture({ realPanes: true });
+  const pane = f.view.openFileView({ ws: 'ws-a', path: '/fixture/repo-a/empty.txt', ctx: 'root:/fixture/repo-a' });
+  const download = f.reads.find(r => r.kind === 'download');
+  assert.ok(download, 'the real FilePane starts its bounded read');
+  download.resolve({
+    ok: false,
+    status: 416,
+    arrayBuffer: async () => new ArrayBuffer(0),
+    headers: { get: () => null },
+  });
+  await flush();
+
+  assert.equal(pane.text, '');
+  assert.equal(pane.loadedLines, null);
+  const rows = pane.body.querySelectorAll('.file-line');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].dataset.line, '1');
+  assert.equal(rows[0].querySelector('code').textContent, '​');
+  assert.deepEqual(Array.from(pane.plainView.lines), ['']);
+
+  pane.find.value = 'absent';
+  pane.render();
+  assert.equal(pane.statusEl.textContent, '0 处匹配');
+  assert.equal(pane.body.querySelectorAll('.file-line').length, 1);
+
+  pane.dispose({ closed: true });
+});

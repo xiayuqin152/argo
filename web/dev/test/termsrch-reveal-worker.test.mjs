@@ -30,11 +30,13 @@ async function fixture(t, onReveal = () => {}) {
   let client;
   let reveals = 0;
   let maps = 0;
+  let requests = 0;
   let current = true;
   const ctl = new AbortController();
   class ControlledClient {
     constructor() { client = this; }
     run(request) {
+      requests++;
       return new Promise((resolve, reject) => {
         const job = this.pending = { request, resolve: (value) => { this.pending = null; resolve(value); }, reject };
         if (waiter) { const deliver = waiter; waiter = null; deliver(job); } else pending.push(job);
@@ -69,9 +71,22 @@ async function fixture(t, onReveal = () => {}) {
       waiter = job => { clearTimeout(timer); waitTimers.delete(timer); resolve(job); };
     }),
     invalidate() { current = false; ctl.abort(); },
+    requestCount: () => requests,
     state: () => ({ reveals, maps, disposed: client?.disposed }),
   };
 }
+
+test('reveal reuses the first match without a second worker search when the terminal is unchanged', async (t) => {
+  const f = await fixture(t);
+  const result = f.jump();
+  const first = await f.nextRequest();
+  first.resolve({ range: [0, 6] });
+  assert.equal((await result).ok, true);
+  assert.equal(f.term.getSelection(), 'needle');
+  assert.equal(f.pane.focused, true);
+  assert.equal(f.requestCount(), 1);
+  assert.deepEqual(f.state(), { reveals: 1, maps: 1, disposed: true });
+});
 
 test('reveal searches again after a refit and maps only the current snapshot', async (t) => {
   const f = await fixture(t, (term) => term.resize(30, 4));

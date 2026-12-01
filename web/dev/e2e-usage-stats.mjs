@@ -509,6 +509,26 @@ try {
     window.__usageChart = document.querySelector('.us-live-primary .chart');
     window.__usageFold = document.querySelector('[data-key="usage-totals"]');
     window.__liveDetached = false;
+    window.__usageSummaryDone = false;
+    const origFetch = window.fetch;
+    let pending = 0, sawSummary = false;
+    window.__restoreUsageFetch = () => { if (window.fetch !== origFetch) window.fetch = origFetch; };
+    window.fetch = function(input) {
+      const url = String(input);
+      const track = url.includes('/api/usage/summary') || url.includes('/api/usage/upstream');
+      if (url.includes('/api/usage/summary')) sawSummary = true;
+      const p = origFetch.apply(this, arguments);
+      if (!track) return p;
+      pending++;
+      const finish = () => {
+        pending--;
+        if (sawSummary && pending === 0) {
+          window.__restoreUsageFetch();
+          setTimeout(() => { window.__usageSummaryDone = true; }, 50);
+        }
+      };
+      return p.then((res) => { res.clone().text().finally(finish); return res; }, (err) => { finish(); throw err; });
+    };
     window.__usageObserver = new MutationObserver((records) => {
       if (records.some((r) => [...r.removedNodes].some((n) => n === window.__usageChart || n.contains?.(window.__usageChart)))) window.__liveDetached = true;
     });
@@ -517,11 +537,12 @@ try {
     plot.dispatchEvent(new PointerEvent('pointermove', { clientX: r.left + r.width - 2, clientY: r.top + r.height / 2, bubbles: true }));
     document.querySelector('.usage-head .btn').click();
   })()`);
-  await wait(() => ev(`!window.__usageFold.isConnected`), '刷新统计详情');
+  await wait(() => ev(`window.__usageSummaryDone`), '刷新统计详情');
+  assert.equal(await ev(`window.__usageFold.isConnected === true && window.__usageFold === document.querySelector('[data-key="usage-totals"]')`), true, '刷新原位保留统计详情节点');
   assert.equal(await ev(`document.querySelector('[data-key="usage-totals"]').open`), true, '刷新保留展开状态');
   assert.equal(await ev(`document.activeElement === document.querySelector('[data-key="usage-totals"] > summary')`), true, '刷新保留详情键盘焦点');
   assert.equal(await ev(`window.__usageChart === document.querySelector('.us-live-primary .chart') && !window.__liveDetached && !window.__usageChart.querySelector('.chart-tip').hidden`), true, '刷新不移除实时图或丢悬停读数');
-  await ev(`window.__usageObserver.disconnect(); delete window.__usageObserver; delete window.__usageChart; delete window.__usageFold; delete window.__liveDetached;`);
+  await ev(`window.__restoreUsageFetch?.(); window.__usageObserver.disconnect(); delete window.__restoreUsageFetch; delete window.__usageSummaryDone; delete window.__usageObserver; delete window.__usageChart; delete window.__usageFold; delete window.__liveDetached;`);
   await revealUsageDetails();
   const panelText = await ev(`document.querySelector('.usage-panel').textContent`);
   for (const text of ['用量统计', '今日 Token（不含缓存读）', '5300', '近 7 天', '排行', '按 CLI', '按模型', '按工作区', 'Claude 系（未区分）', 'gpt-5-codex', '按 Agent', '外部', '$0.022', '上游健康', 'no eligible upstream account', '按 CLI（错误率）', 'vendor/model-a']) {
@@ -705,10 +726,32 @@ try {
     const currency = document.querySelector('.us-pricing-currency');
     currency.value = 'CNY'; currency.dispatchEvent(new Event('input', { bubbles: true }));
     input.focus(); window.__pricingInput = input;
+    window.__pricingSummaryDone = false;
+    const origFetch = window.fetch;
+    let pending = 0, sawSummary = false;
+    window.__restorePricingFetch = () => { if (window.fetch !== origFetch) window.fetch = origFetch; };
+    window.fetch = function(url) {
+      const s = String(url);
+      const track = s.includes('/api/usage/summary') || s.includes('/api/usage/upstream');
+      if (s.includes('/api/usage/summary')) sawSummary = true;
+      const p = origFetch.apply(this, arguments);
+      if (!track) return p;
+      pending++;
+      const finish = () => {
+        pending--;
+        if (sawSummary && pending === 0) {
+          window.__restorePricingFetch();
+          setTimeout(() => { window.__pricingSummaryDone = true; }, 50);
+        }
+      };
+      return p.then((res) => { res.clone().text().finally(finish); return res; }, (err) => { finish(); throw err; });
+    };
     document.querySelector('.usage-head .btn').click();
   })()`);
-  await wait(() => ev(`!window.__pricingInput.isConnected`), '价格编辑期间刷新用量');
+  await wait(() => ev(`window.__pricingSummaryDone`), '价格编辑期间刷新用量');
+  assert.equal(await ev(`window.__pricingInput.isConnected === true && document.activeElement === window.__pricingInput`), true, '价格编辑期间刷新原位保留输入节点');
   assert.equal(await ev(`document.activeElement.matches('.us-pricing-input') && document.activeElement.value === '1'`), true, '刷新后保留输入值和焦点');
+  await ev(`window.__restorePricingFetch?.(); delete window.__restorePricingFetch; delete window.__pricingSummaryDone; delete window.__pricingInput;`);
   await themeShots('usage-pricing');
   await capture('usage-stats-pricing-1280.png');
   await ev(`document.querySelector('.us-pricing-save').click()`);

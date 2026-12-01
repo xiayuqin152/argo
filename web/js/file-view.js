@@ -22,6 +22,9 @@ import { toast, modal, confirmDialog } from './ui.js';
 
 const MAX_BYTES = 1 << 20, MAX_LINES = 10000;
 const MAX_HIGHLIGHTS = 2000;
+const CHUNK_LINES = 100;
+const appendNode = (parent, child) => (parent.appendChild ? parent.appendChild(child) : parent.append(child));
+const removeNode = (node) => (node.remove ? node.remove() : node.replaceWith());
 // A visible tab polls its file's stamp (size + mtime); an Agent writing the
 // file refreshes the preview instead of leaving stale text on screen.
 const WATCH_MS = 2500;
@@ -62,6 +65,7 @@ class FilePane {
     this.markdown = !leaf.skill && /\.(md|markdown)$/i.test(leaf.path); this.html = !leaf.skill && /\.html?$/i.test(leaf.path); this.source = !this.html;
     this.text = ''; this.targetLine = 0; this.disposed = false;
     this.stamp = null; this.probing = false; this.note = parked?.saveNote || ''; this.noteTimer = 0;
+    this.matchStatus = ''; this.plainView = null; this.markdownView = null; this.loadedLines = null;
     this.statusEl = h('span.file-status', { role: 'status' });
     this.find = h('input.text.file-find', { type: 'search', placeholder: '在文件中查找…', 'aria-label': '在文件中查找', oninput: debounce(() => this.edit ? this.findInDraft() : this.render(), 120) });
     this.replace = h('input.text.file-replace', { placeholder: '替换为…', 'aria-label': '替换为', hidden: true });
@@ -106,14 +110,25 @@ class FilePane {
   dispose({ closed = false } = {}) {
     this.disposed = true; this.ctl?.abort();
     this.clearHTMLPreview();
+    this.plainView = null; this.markdownView = null; this.loadedLines = null;
     clearInterval(this.watchTimer); clearTimeout(this.noteTimer);
     this.richEditor?.destroy();
     if (closed || !this.edit?.dirty && !this.edit?.saving) markdownDrafts.delete(this.draftKey);
     if (this.blob) URL.revokeObjectURL(this.blob);
   }
+  syncSelectedLine() {
+    const pv = this.plainView;
+    if (!pv || pv.selectedLine === this.targetLine) return;
+    const prev = pv.rowEls[pv.selectedLine - 1];
+    if (prev) prev.className = 'file-line';
+    const next = pv.rowEls[this.targetLine - 1];
+    if (next) next.className = 'file-line selected';
+    pv.selectedLine = this.targetLine;
+  }
   jump(line) {
     this.targetLine = Number(line) || 0;
     if (this.targetLine && (this.rich || !this.source)) { this.rich = false; this.source = true; this.render(); }
+    else this.syncSelectedLine();
     this.scrollToLine();
   }
   scrollToLine() {
@@ -126,7 +141,12 @@ class FilePane {
       input.scrollTop = Math.max(0, this.targetLine - 4) * parseFloat(getComputedStyle(input).lineHeight);
       return;
     }
-    requestAnimationFrame(() => this.body.querySelector(`[data-line="${this.targetLine}"]`)?.scrollIntoView({ block: 'center' }));
+    requestAnimationFrame(() => {
+      const row = this.plainView?.root.parentNode === this.body
+        ? this.plainView.rowEls[this.targetLine - 1]
+        : this.body.querySelector(`[data-line="${this.targetLine}"]`);
+      row?.scrollIntoView({ block: 'center' });
+    });
   }
   scrollToAnchor(fragment) {
     let id = String(fragment || '');
@@ -175,7 +195,7 @@ class FilePane {
           this.applySourceInput = applySourceInput;
           if (this.edit) this.edit.receive(snapshot);
           else this.edit = new MarkdownEditModel(snapshot);
-          this.text = this.edit.draft; this.partial = false;
+          this.text = this.edit.draft; this.partial = false; this.loadedLines = null;
           this.render(); this.scrollToLine(); if (keepScroll) this.body.scrollTop = top;
           return true;
         } catch (e) {
@@ -189,12 +209,14 @@ class FilePane {
       }
       if (!this.file.skill && isImage(this.file.path)) {
         this.find.hidden = true;
+        this.plainView = null; this.markdownView = null; this.loadedLines = null;
         const img = h('img.file-image', { src: fileURL(this.file), alt: this.label() });
         img.addEventListener('error', () => { this.statusEl.textContent = '图片无法读取，请检查文件是否仍存在'; });
         this.body.replaceChildren(h('div.file-image-wrap', img)); this.statusEl.textContent = ''; this.refreshStamp(); return true;
       }
       if (!this.file.skill && PDF(this.file.path)) {
         this.find.hidden = true;
+        this.plainView = null; this.markdownView = null; this.loadedLines = null;
         const response = await clientFor(this.file.hostID).fetch(fileURL(this.file, 'download', { leaf: true }), { signal: ctl.signal });
         if (!response.ok) throw new Error(`读取 PDF 失败（HTTP ${response.status}）`);
         const data = await response.blob();
@@ -208,6 +230,7 @@ class FilePane {
       if (this.disposed || ctl !== this.ctl) return false;
       if (r.binary && this.file.skill) {
         this.text = `二进制 · ${r.total} 字节 · 十六进制预览（前 4096 字节）\n${r.hex}`;
+        this.loadedLines = null;
         this.partial = r.total > 4096; this.render(); return true;
       }
       if (r.binary) throw new Error('此文件为二进制格式，可下载后查看');
@@ -215,7 +238,9 @@ class FilePane {
       // Record readers drop an unfinished final line; a single-line text
       // preview still shows its bounded prefix instead of an empty file.
       if (!all.length && r.text) all.push(r.text);
-      this.text = all.slice(0, MAX_LINES).join('\n');
+      const bounded = all.slice(0, MAX_LINES);
+      this.text = bounded.join('\n');
+      this.loadedLines = bounded.length ? { text: this.text, lines: bounded } : null;
       this.partial = !r.complete || all.length > MAX_LINES;
       this.render(); this.scrollToLine();
       if (keepScroll) this.body.scrollTop = top;
@@ -224,7 +249,7 @@ class FilePane {
     } catch (e) {
       if (e.name === 'AbortError' || this.disposed || ctl !== this.ctl) return false;
       if (quiet) { this.statusEl.textContent = `文件已更新，但读取失败：${e.message}`; return false; }
-      if (!this.edit) this.body.replaceChildren(h('div.file-empty', e.message));
+      if (!this.edit) { this.plainView = null; this.markdownView = null; this.loadedLines = null; this.body.replaceChildren(h('div.file-empty', e.message)); }
       this.statusEl.textContent = `读取失败：${e.message}`;
       return false;
     }
@@ -291,13 +316,21 @@ class FilePane {
       } else if (!this.stamp) this.stamp = s;
     }, () => {}).finally(() => { if (ctl === this.ctl) this.probing = false; });
   }
+  updateStatus() {
+    if (this.disposed) return;
+    if (this.edit) { this.updateEditUI(); return; }
+    if (!this.file.skill && (isImage(this.file.path) || PDF(this.file.path))) { this.statusEl.textContent = this.note; return; }
+    if (this.html && !this.source) {
+      if (this.htmlPreview) this.statusEl.textContent = [this.note, this.partial ? '预览文件开头部分' : '', '静态预览（不执行脚本）', ...this.htmlPreview.warnings].filter(Boolean).join(' · ');
+      return;
+    }
+    this.statusEl.textContent = [this.note, this.partial ? '显示文件开头部分' : '', this.matchStatus].filter(Boolean).join(' · ');
+  }
   flash(text) {
     this.note = text;
     clearTimeout(this.noteTimer);
-    this.noteTimer = setTimeout(() => { this.note = ''; if (!this.disposed) { if (this.edit) this.updateEditUI(); else this.render(); } }, 4000);
-    if (isImage(this.file.path) || PDF(this.file.path)) this.statusEl.textContent = text;
-    else if (this.edit) this.updateEditUI();
-    else this.render();
+    this.noteTimer = setTimeout(() => { this.note = ''; this.updateStatus(); }, 4000);
+    this.updateStatus();
   }
   clearHTMLPreview() {
     this.htmlPreview?.ctl.abort(); this.htmlPreview = null;
@@ -318,72 +351,167 @@ class FilePane {
         // Mount once per prepared document: status updates must preserve the
         // iframe's browsing context and reading position.
         this.body.replaceChildren(h('iframe.file-html.artifact-frame', { src: this.blob, title: this.label(), sandbox: '' }));
-        this.renderHTML();
+        this.updateStatus();
       }).catch((e) => {
         if (!current() || e.name === 'AbortError') return;
         this.body.replaceChildren(h('div.file-empty', '静态预览失败，可切换源文查看'));
         this.statusEl.textContent = `预览失败：${e.message}`;
       });
     }
-    this.statusEl.textContent = [this.note, this.partial ? '预览文件开头部分' : '', '静态预览（不执行脚本）', ...this.htmlPreview.warnings].filter(Boolean).join(' · ');
+    this.updateStatus();
   }
   render() {
     if (this.disposed || !this.file.skill && (isImage(this.file.path) || PDF(this.file.path))) return;
     this.renderGeneration = (this.renderGeneration || 0) + 1;
     this.richEditor?.destroy(); this.richEditor = null; this.sourceInput = null;
-    if (this.edit) { this.plainView = null; this.renderEditor(); return; }
+    if (this.edit) { this.plainView = null; this.markdownView = null; this.loadedLines = null; this.renderEditor(); return; }
     this.sourceButton.textContent = this.source ? (this.html ? '预览 HTML' : '预览 Markdown') : '查看源文';
     this.find.hidden = this.html && !this.source;
     if (this.html && !this.source) {
-      this.plainView = null;
+      this.plainView = null; this.markdownView = null; this.matchStatus = '';
       // A repository's HTML never runs on Argo's origin: a blob frame with an
       // empty sandbox (no scripts, no same-origin access).
       this.renderHTML(); return;
     }
     this.clearHTMLPreview();
     const query = this.find.value.trim().toLocaleLowerCase();
+    let matches = 0, first = null;
     if (this.markdown && !this.source) {
       this.plainView = null;
-      this.body.replaceChildren(h('article.file-markdown', ...this.renderMarkdown()));
-    } else {
-      if (this.plainView?.text !== this.text || this.plainView?.targetLine !== this.targetLine || this.plainView?.root.parentNode !== this.body) {
-        const rows = this.text.split('\n').map((text, i) => h('div.file-line', { dataset: { line: String(i + 1) }, class: i + 1 === this.targetLine ? 'selected' : undefined },
-          h('span.file-line-number', { 'aria-hidden': 'true' }, String(i + 1)), h('code', text || '​')));
-        const root = h('div.file-code', ...rows);
+      if (this.markdownView?.text !== this.text || this.markdownView?.root.parentNode !== this.body) {
+        const root = h('article.file-markdown', ...this.renderMarkdown());
         this.body.replaceChildren(root);
-        this.plainView = { text: this.text, targetLine: this.targetLine, root, highlighted: [] };
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), texts = [];
+        while (walker.nextNode()) texts.push(walker.currentNode);
+        this.markdownView = { text: this.text, root, texts, lowerTexts: null, highlighted: [] };
       } else {
-        for (const code of this.plainView.highlighted) code.replaceChildren(code.textContent);
-        this.plainView.highlighted = [];
-      }
-    }
-    let matches = 0, first = null;
-    if (query) {
-      const walker = document.createTreeWalker(this.body, NodeFilter.SHOW_TEXT), texts = [];
-      while (walker.nextNode()) if (!walker.currentNode.parentElement.closest('.file-line-number')) texts.push(walker.currentNode);
-      for (const node of texts) {
-        const text = node.data, lower = text.toLocaleLowerCase();
-        let from = 0, index = lower.indexOf(query); if (index < 0) continue;
-        let fragment = null;
-        while (index >= 0) {
-          matches++;
-          if (matches <= MAX_HIGHLIGHTS) {
-            fragment ||= document.createDocumentFragment();
-            const mark = h('mark', text.slice(index, index + query.length));
-            fragment.append(text.slice(from, index), mark);
-            first ||= mark;
-            from = index + query.length;
+        const mv = this.markdownView;
+        for (let k = 0; k < mv.highlighted.length; k++) {
+          const { original, parts } = mv.highlighted[k];
+          if (parts.length && parts[0].parentNode) {
+            parts[0].replaceWith(original);
+            for (let j = 1; j < parts.length; j++) removeNode(parts[j]);
           }
-          index = lower.indexOf(query, index + query.length);
         }
-        if (fragment) {
-          if (this.plainView) this.plainView.highlighted.push(node.parentElement);
-          fragment.append(text.slice(from)); node.replaceWith(fragment);
+        mv.highlighted.length = 0;
+      }
+      if (query) {
+        const mv = this.markdownView;
+        if (!mv.lowerTexts) {
+          const lower = new Array(mv.texts.length);
+          for (let i = 0; i < mv.texts.length; i++) lower[i] = mv.texts[i].data.toLocaleLowerCase();
+          mv.lowerTexts = lower;
+        }
+        const qLen = query.length;
+        for (let i = 0; i < mv.texts.length; i++) {
+          const lower = mv.lowerTexts[i];
+          let index = lower.indexOf(query);
+          if (index < 0) continue;
+          const original = mv.texts[i], text = original.data;
+          let from = 0, parts = null;
+          while (index >= 0) {
+            matches++;
+            if (matches <= MAX_HIGHLIGHTS) {
+              parts ||= [];
+              if (index > from) parts.push(document.createTextNode(text.slice(from, index)));
+              const mark = document.createElement('mark');
+              mark.textContent = text.slice(index, index + qLen);
+              parts.push(mark);
+              first ||= mark;
+              from = index + qLen;
+            }
+            index = lower.indexOf(query, index + qLen);
+          }
+          if (parts) {
+            if (from < text.length) parts.push(document.createTextNode(text.slice(from)));
+            const fragment = document.createDocumentFragment();
+            for (let p = 0; p < parts.length; p++) appendNode(fragment, parts[p]);
+            original.replaceWith(fragment);
+            mv.highlighted.push({ original, parts });
+          }
+        }
+      }
+    } else {
+      this.markdownView = null;
+      if (this.plainView?.text !== this.text || this.plainView?.root.parentNode !== this.body) {
+        const root = document.createElement('div');
+        root.className = 'file-code';
+        const fileLines = this.loadedLines?.text === this.text ? this.loadedLines.lines : this.text.split('\n');
+        const n = fileLines.length;
+        const rowEls = new Array(n);
+        const codeEls = new Array(n);
+        const chunked = n > CHUNK_LINES;
+        let container = root;
+        for (let i = 0; i < n; i++) {
+          if (chunked && i % CHUNK_LINES === 0) {
+            container = document.createElement('div');
+            container.className = 'file-chunk';
+            const remaining = n - i;
+            if (remaining < CHUNK_LINES) container.style.containIntrinsicBlockSize = `auto ${remaining * 20}px`;
+            appendNode(root, container);
+          }
+          const row = document.createElement('div');
+          row.className = i + 1 === this.targetLine ? 'file-line selected' : 'file-line';
+          row.dataset.line = String(i + 1);
+          const num = document.createElement('span');
+          num.className = 'file-line-number';
+          num.setAttribute('aria-hidden', 'true');
+          num.textContent = String(i + 1);
+          const code = document.createElement('code');
+          code.textContent = fileLines[i] || '​';
+          appendNode(row, num);
+          appendNode(row, code);
+          appendNode(container, row);
+          rowEls[i] = row;
+          codeEls[i] = code;
+        }
+        this.body.replaceChildren(root);
+        this.plainView = { text: this.text, root, lines: fileLines, lowerLines: null, rowEls, codeEls, highlighted: [], selectedLine: this.targetLine };
+      } else {
+        this.syncSelectedLine();
+        const pv = this.plainView;
+        for (let k = 0; k < pv.highlighted.length; k++) {
+          const idx = pv.highlighted[k];
+          pv.codeEls[idx].textContent = pv.lines[idx] || '​';
+        }
+        pv.highlighted.length = 0;
+      }
+      if (query) {
+        const pv = this.plainView;
+        if (!pv.lowerLines) {
+          const lower = new Array(pv.lines.length);
+          for (let i = 0; i < pv.lines.length; i++) lower[i] = pv.lines[i].toLocaleLowerCase();
+          pv.lowerLines = lower;
+        }
+        const qLen = query.length;
+        for (let i = 0; i < pv.lines.length; i++) {
+          const lower = pv.lowerLines[i];
+          let index = lower.indexOf(query);
+          if (index < 0) continue;
+          const text = pv.lines[i];
+          let from = 0, fragment = null;
+          while (index >= 0) {
+            matches++;
+            if (matches <= MAX_HIGHLIGHTS) {
+              fragment ||= document.createDocumentFragment();
+              const mark = document.createElement('mark');
+              mark.textContent = text.slice(index, index + qLen);
+              fragment.append(text.slice(from, index), mark);
+              first ||= mark;
+              from = index + qLen;
+            }
+            index = lower.indexOf(query, index + qLen);
+          }
+          if (fragment) {
+            fragment.append(text.slice(from));
+            pv.codeEls[i].childNodes[0].replaceWith(fragment);
+            pv.highlighted.push(i);
+          }
         }
       }
     }
-    const matchStatus = matches > MAX_HIGHLIGHTS ? `共${matches}处，仅高亮前${MAX_HIGHLIGHTS}处` : `${matches} 处匹配`;
-    this.statusEl.textContent = [this.note, this.partial ? '显示文件开头部分' : '', query ? matchStatus : ''].filter(Boolean).join(' · ');
+    this.matchStatus = query ? (matches > MAX_HIGHLIGHTS ? `共${matches}处，仅高亮前${MAX_HIGHLIGHTS}处` : `${matches} 处匹配`) : '';
+    this.updateStatus();
     if (first) requestAnimationFrame(() => first.scrollIntoView({ block: 'center' }));
   }
   updateEditUI() {

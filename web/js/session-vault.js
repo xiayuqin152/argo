@@ -42,7 +42,8 @@ function createSessionVault(leaf, ctx) {
   const key = `session-vault:${leaf.id}`;
   const at = { ...focusRef(), wsID: leaf.id }, hostApi = apiFor(at.hostID);
   const filters = { engine: '', project: '', ws: '', who: '', hideEmpty: true, favorites: false, q: '', body: false, task: '', older: 0 };
-  let stopped = false, generation = 0, detailGeneration = 0, timer, searchTimer, request, detailRequest, cleanupRequest;
+  let stopped = false, generation = 0, detailGeneration = 0, restoreGeneration = 0, timer, searchTimer, request, detailRequest, restoreRequest, cleanupRequest;
+  let restoreLoaded = false;
   let rows = [], nextOffset = 0, currentOffset = 0, profiles = cachedProfiles() || [], selected = '', selectedSource = '', detail = null, deleteArmed = false;
   let installView = null;
   const picked = new Map();
@@ -71,7 +72,7 @@ function createSessionVault(leaf, ctx) {
   const select = (label, options, key) => h('select.text', { 'aria-label': label, onchange: (e) => {
     filters[key] = e.target.value;
     if (key === 'ws' && filters.task && filters.ws !== at.wsID) { filters.task = ''; taskFilter.setAttribute('aria-pressed', 'false'); }
-    load();
+    load({ skipRestore: true });
   } }, options.map(([value, text]) => h('option', { value }, text)));
   const engine = select('Agent 类型', [['', '全部 Agent'], ['claude', 'Claude'], ['codex', 'Codex']], 'engine');
   const project = select('项目', [['', '全部项目']], 'project');
@@ -82,7 +83,7 @@ function createSessionVault(leaf, ctx) {
   const taskFilter = h('button.btn.sm.vault-current-task', { type: 'button', hidden: true, 'aria-pressed': 'false', title: '只看当前任务各仓库里的会话', onclick: () => {
     filters.task = filters.task ? '' : taskName;
     if (filters.task) { filters.ws = at.wsID; workspace.value = at.wsID; }
-    taskFilter.setAttribute('aria-pressed', String(!!filters.task)); load();
+    taskFilter.setAttribute('aria-pressed', String(!!filters.task)); load({ skipRestore: true });
   } }, '当前任务');
   const updateTask = (sourceContext) => {
     const k = parseKey(sourceContext), root = k?.type === 'root' ? app.ws?.roots.find((r) => r.path === k.path) : null;
@@ -92,12 +93,12 @@ function createSessionVault(leaf, ctx) {
     if (filters.task && filters.task !== taskName) { filters.task = ''; taskFilter.setAttribute('aria-pressed', 'false'); return true; }
     return false;
   };
-  const mode = h('select.text', { 'aria-label': '搜索范围', onchange: (e) => { filters.body = e.target.value === 'body'; load(); } }, h('option', { value: 'metadata' }, '标题与提示'), h('option', { value: 'body' }, '对话正文'));
-  const favorites = h('input', { type: 'checkbox', 'aria-label': '仅看收藏', onchange: (e) => { filters.favorites = e.target.checked; load(); } });
+  const mode = h('select.text', { 'aria-label': '搜索范围', onchange: (e) => { filters.body = e.target.value === 'body'; load({ skipRestore: true }); } }, h('option', { value: 'metadata' }, '标题与提示'), h('option', { value: 'body' }, '对话正文'));
+  const favorites = h('input', { type: 'checkbox', 'aria-label': '仅看收藏', onchange: (e) => { filters.favorites = e.target.checked; load({ skipRestore: true }); } });
   const favoriteButton = (s) => sessionFavoriteButton(s, { hostID: at.hostID, isCurrent: safe });
-  const hideEmpty = h('input', { type: 'checkbox', checked: true, onchange: (e) => { filters.hideEmpty = e.target.checked; load(); } });
-  const more = h('button.btn.vault-more', { type: 'button', hidden: true, onclick: () => load({ offset: nextOffset }) }, '下一页');
-  const previous = h('button.btn.vault-previous', { type: 'button', hidden: true, onclick: () => load({ offset: Math.max(0, currentOffset - VAULT_PAGE) }) }, '上一页');
+  const hideEmpty = h('input', { type: 'checkbox', checked: true, onchange: (e) => { filters.hideEmpty = e.target.checked; load({ skipRestore: true }); } });
+  const more = h('button.btn.vault-more', { type: 'button', hidden: true, onclick: () => load({ offset: nextOffset, skipRestore: true }) }, '下一页');
+  const previous = h('button.btn.vault-previous', { type: 'button', hidden: true, onclick: () => load({ offset: Math.max(0, currentOffset - VAULT_PAGE), skipRestore: true }) }, '上一页');
   const refresh = h('button.btn.sm', { type: 'button', onclick: () => load({ refresh: true }) }, '刷新');
   const trash = h('button.btn.sm', { type: 'button', onclick: () => {
     void openSessionTrash(at.hostID, { onRestored: () => safe() ? load({ offset: currentOffset }) : undefined });
@@ -139,13 +140,13 @@ function createSessionVault(leaf, ctx) {
   const loadDetail = async (s) => {
     const mine = ++detailGeneration;
     detailRequest?.abort(); detailRequest = new AbortController();
-    selected = vaultKey(s); selectedSource = s.source; detail = null; deleteArmed = false; paintRows();
+    selected = vaultKey(s); selectedSource = s.source; detail = null; deleteArmed = false; paintSelection();
     details.replaceChildren(h('p.hint', '读取会话详情…'));
     try {
       const d = await hostApi.sessionDetails(s.id, s.engine, chosen(s), detailRequest.signal, s.source);
       if (!safe() || mine !== detailGeneration) return;
       if (!sameFavorite(s, d)) {
-        clearDetail('会话来源已变化，请刷新后重新选择'); paintRows(); return;
+        clearDetail('会话来源已变化，请刷新后重新选择'); paintSelection(); return;
       }
       detail = d; paintDetails(d);
     } catch (e) { if (e.name !== 'AbortError' && safe() && mine === detailGeneration) details.replaceChildren(h('p.error-text', e.message)); }
@@ -190,7 +191,7 @@ function createSessionVault(leaf, ctx) {
     detailGeneration++; detailRequest?.abort();
     selected = vaultKey(d); selectedSource = d.source; detail = d;
     deleteArmed = true;
-    paintRows(); paintDetails(d);
+    paintSelection(); paintDetails(d);
     details.querySelector('.vault-delete-confirm button')?.focus({ preventScroll: true });
   };
   const actions = (d) => {
@@ -290,8 +291,50 @@ function createSessionVault(leaf, ctx) {
     if (!rows.length) next.push(h('p.hint', { key: 'empty' }, '没有匹配的会话'));
     morph(list, next);
   }
-  const options = (el, values, label, value) => { el.replaceChildren(h('option', { value: '' }, label), ...values.map((v) => h('option', { value: v.id }, v.name))); el.value = value; };
-  async function load({ offset = 0, refresh: force = false } = {}) {
+  function paintSelection() {
+    const target = selected ? `session:${selected}` : '';
+    for (const child of list.children) {
+      const k = child._key ?? child.key;
+      if (typeof k === 'string' && k.startsWith('session:')) child.classList.toggle('selected', k === target);
+    }
+  }
+  const optionCache = new WeakMap();
+  const sameOptions = (prev, label, values) => {
+    if (!prev || prev.label !== label || prev.values.length !== values.length) return false;
+    for (let i = 0; i < values.length; i++) {
+      if (prev.values[i].id !== values[i].id || prev.values[i].name !== values[i].name) return false;
+    }
+    return true;
+  };
+  const options = (el, values, label, value) => {
+    const prev = optionCache.get(el);
+    if (!sameOptions(prev, label, values)) {
+      el.replaceChildren(h('option', { value: '' }, label), ...values.map((v) => h('option', { value: v.id }, v.name)));
+      optionCache.set(el, { label, values: values.map((v) => ({ id: v.id, name: v.name })) });
+    }
+    el.value = value;
+  };
+  const loadRestore = () => {
+    const mine = ++restoreGeneration;
+    restoreRequest?.abort();
+    const ctl = restoreRequest = new AbortController();
+    hostApi.restoreEnded(at.wsID, ctl.signal).then((view) => {
+      if (!safe() || mine !== restoreGeneration) return;
+      restoreLoaded = true;
+      const text = resumeAllText(view), mem = resumeMemory(view);
+      resumeNote.textContent = text; resumeNote.title = resumeAllNames(view);
+      resumeMem.textContent = text && mem ? mem.text : ''; resumeMem.classList.toggle('low', !!mem?.low);
+      resumeBar.hidden = !text; resumeAll.hidden = false;
+    }).catch((e) => {
+      if (e?.name === 'AbortError') return;
+      if (safe() && mine === restoreGeneration) {
+        resumeBar.hidden = false; resumeNote.textContent = `读取待续接 Agent 失败：${e.message}`; resumeAll.hidden = true;
+      }
+    }).finally(() => {
+      if (restoreRequest === ctl) restoreRequest = null;
+    });
+  };
+  async function load({ offset = 0, refresh: force = false, skipRestore = false } = {}) {
     clearTimeout(timer); timer = null;
     if (!visible()) return;
     const mine = ++generation;
@@ -300,13 +343,7 @@ function createSessionVault(leaf, ctx) {
     filters.q = input.value;
     status.textContent = '读取历史会话…';
     try {
-      hostApi.restoreEnded(at.wsID).then((view) => {
-        if (!safe() || mine !== generation) return;
-        const text = resumeAllText(view), mem = resumeMemory(view);
-        resumeNote.textContent = text; resumeNote.title = resumeAllNames(view);
-        resumeMem.textContent = text && mem ? mem.text : ''; resumeMem.classList.toggle('low', !!mem?.low);
-        resumeBar.hidden = !text; resumeAll.hidden = false;
-      }).catch((e) => { if (safe() && mine === generation) { resumeBar.hidden = false; resumeNote.textContent = `读取待续接 Agent 失败：${e.message}`; resumeAll.hidden = true; } });
+      if (!skipRestore || (!restoreLoaded && !restoreRequest)) loadRestore();
       const r = await hostApi.sessionVault({ ...vaultQuery(filters, offset), ...(force ? { refresh: '1' } : {}) }, ctl.signal);
       if (!safe() || mine !== generation) return;
       // A filter whose option disappeared (its last session, or its
@@ -319,7 +356,7 @@ function createSessionVault(leaf, ctx) {
           (key === 'project' ? project : workspace).value = '';
         }
         currentOffset = 0;
-        return load({ offset: 0 });
+        return load({ offset: 0, skipRestore: true });
       }
       const previouslySelected = rows.find(row => vaultKey(row) === selected);
       rows = vaultPageRows(r.sessions); nextOffset = r.nextOffset || 0; currentOffset = offset; previous.hidden = offset === 0;
@@ -333,21 +370,21 @@ function createSessionVault(leaf, ctx) {
       // the final page. Only a completed search supplies a total to rebase on.
       if (offset > 0 && offset >= r.total && !r.scan.scanning && !r.truncated) {
         paintRows();
-        return load({ offset: Math.max(0, Math.ceil(r.total / VAULT_PAGE) - 1) * VAULT_PAGE });
+        return load({ offset: Math.max(0, Math.ceil(r.total / VAULT_PAGE) - 1) * VAULT_PAGE, skipRestore: true });
       }
       options(project, r.projects || [], '全部项目', filters.project); options(workspace, r.workspaces || [], '全部工作区', filters.ws);
       status.textContent = [filters.body && input.value.trim() && !r.total ? '正文中没有匹配' : '', r.scan.scanning ? `正在扫描会话 ${r.scan.scanned} / ${r.scan.total}（Scanning sessions）` : `共 ${r.total} 个会话`, r.scan.error, r.truncated ? '本次搜索达到时间上限；请缩小范围或重试' : ''].filter(Boolean).join(' · ');
       refresh.disabled = r.scan.scanning;
       more.hidden = !nextOffset; more.disabled = false;
       paintRows();
-      if (visible()) timer = setTimeout(() => load({ offset: currentOffset }), r.scan.scanning ? 500 : 30000);
+      if (visible()) timer = setTimeout(() => load({ offset: currentOffset, skipRestore: !!r.scan.scanning }), r.scan.scanning ? 500 : 30000);
     } catch (e) {
       if (e.name !== 'AbortError' && safe() && mine === generation) {
         refresh.disabled = false;
         if (e.body?.dependency === 'rg') {
           installView = dependencyInstallView('rg', {
             health: { installations: { rg: e.body.installation } }, client: hostApi, visible,
-            onReady: () => { if (safe() && mine === generation && visible()) return load(); },
+            onReady: () => { if (safe() && mine === generation && visible()) return load({ skipRestore: true }); },
           });
           status.replaceChildren(installView.node); installView.start();
         } else status.textContent = `读取失败：${e.message}`;
@@ -355,7 +392,7 @@ function createSessionVault(leaf, ctx) {
     }
     finally { if (request === ctl) request = null; }
   }
-  input.addEventListener('input', () => { generation++; request?.abort(); clearTimeout(timer); clearTimeout(searchTimer); searchTimer = setTimeout(() => load(), 200); });
+  input.addEventListener('input', () => { generation++; request?.abort(); clearTimeout(timer); clearTimeout(searchTimer); searchTimer = setTimeout(() => load({ skipRestore: true }), 200); });
   const visibility = () => { clearTimeout(timer); timer = null; if (visible()) load({ offset: currentOffset }); };
   const el = h('div.pane.session-vault-pane', { dataset: { pane: key } }, h('div.session-vault',
     h('div.vault-toolbar', input, mode, refresh, trash, cleanup, createPaneCloseButton(() => closePane(key))), h('div.vault-filters', engine, project, older, workspace, who, taskFilter, h('label', favorites, '仅看收藏'), h('label', hideEmpty, '隐藏空会话')), resumeBar, status,
@@ -370,7 +407,7 @@ function createSessionVault(leaf, ctx) {
     generation++; request?.abort();
     const selectedRow = rows.find((row) => vaultKey(row) === selected && sameFavorite(row, change));
     if (selectedRow) loadDetail(selectedRow);
-    load({ offset: filters.favorites ? 0 : currentOffset });
+    load({ offset: filters.favorites ? 0 : currentOffset, skipRestore: true });
   });
   const offFavoritePending = bus.on('session-favorite-pending', (identity) => {
     if (identity.hostID !== at.hostID || !safe()) return;
@@ -396,7 +433,7 @@ function createSessionVault(leaf, ctx) {
     ensureOpen() { if (visible() && !request) { load({ offset: currentOffset }); if (detail) loadDetail(detail); } },
     dispose() {
       installView?.stop();
-      stopped = true; generation++; detailGeneration++; clearTimeout(timer); clearTimeout(searchTimer); request?.abort(); detailRequest?.abort(); cleanupRequest?.abort();
+      stopped = true; generation++; detailGeneration++; restoreGeneration++; clearTimeout(timer); clearTimeout(searchTimer); request?.abort(); detailRequest?.abort(); restoreRequest?.abort(); cleanupRequest?.abort();
       offFavorite(); offFavoritePending(); offWorkspace(); offHost();
       document.removeEventListener('visibilitychange', visibility);
     },

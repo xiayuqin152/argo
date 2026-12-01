@@ -32,6 +32,7 @@
 .file-find[hidden] { display: none; }
 .file-body { flex: 1; min-height: 0; overflow: auto; user-select: text; position: relative; }
 .file-code { padding: 10px 0 32px; font: var(--fs-md)/1.65 var(--font-mono); tab-size: 4; min-width: max-content; }
+.file-chunk { content-visibility: auto; contain-intrinsic-block-size: auto 2000px; }
 .file-line { display: flex; min-height: 20px; padding-right: 24px; }
 .file-line.selected { background: var(--secondary); }
 .file-line-number { position: sticky; left: 0; flex: none; min-width: 54px; text-align: right; padding-right: 16px; color: var(--muted-foreground); background: var(--surface-canvas); user-select: none; }

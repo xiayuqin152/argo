@@ -193,48 +193,75 @@ export function snapshotBuffer(term) {
   const buf = term?.buffer?.active;
   const snapshot = { text: '', cols: term?.cols || 0, lines: [] };
   if (!buf) return snapshot;
-  const hiddenRows = new Uint32Array(buf.length + 1);
+  const len = buf.length;
+  const isNormal = buf.type === 'normal';
+  const cell = buf.getNullCell?.();
+  const hiddenRows = new Uint32Array(len + 1);
   snapshot.hiddenRows = hiddenRows;
   const parts = [];
   let offset = 0;
-  for (let y = 0; y < buf.length; y++) {
-    const first = buf.getLine(y);
+  let y = 0;
+  let first = len > 0 ? buf.getLine(0) : null;
+  while (y < len) {
     // clear/retention can discard a wrapped line's prefix. The first
     // available row still starts the remaining logical text.
-    if (!first || (y > 0 && first.isWrapped)) continue;
-    if (snapshot.lines.length) { parts.push('\n'); offset++; }
-    const logical = { start: offset, end: offset, rows: [], lineText: '' };
+    if (!first || (y > 0 && first.isWrapped)) {
+      y++;
+      first = y < len ? buf.getLine(y) : null;
+      continue;
+    }
+    if (snapshot.lines.length) offset++;
+    const next = y + 1 < len ? buf.getLine(y + 1) : null;
+    if (!next || !next.isWrapped) {
+      const span = isNormal ? lineSpan(buf, first) : snapshot.cols;
+      hiddenRows[y + 1] = hiddenRows[y] + Number(span > snapshot.cols);
+      const text = first.translateToString(true, 0, span).trimEnd();
+      const end = offset + text.length;
+      snapshot.lines.push({ start: offset, end, rows: [{ start: offset, row: y, line: first, span }] });
+      parts.push(text);
+      offset = end;
+      y++;
+      first = next;
+      continue;
+    }
+    const logical = { start: offset, end: offset, rows: [] };
     const chunks = [];
     let rowOffset = offset;
-    for (let row = y; row < buf.length; row++) {
-      const line = row === y ? first : buf.getLine(row);
-      if (!line || (row > y && !line.isWrapped)) break;
+    let row = y;
+    let line = first;
+    let lookahead = next;
+    for (;;) {
       const previous = logical.rows[logical.rows.length - 1];
       if (previous) {
         // Like xterm's search addon, omit a null cell left by a wide glyph
         // wrapping to the next row. A typed space has code 32 and stays.
-        const tail = previous.line.getCell(previous.span - 1);
-        if (tail?.getCode() === 0 && tail.getWidth() === 1 && line.getCell(0)?.getWidth() === 2) {
+        const tail = previous.line.getCell(previous.span - 1, cell);
+        if (tail?.getCode() === 0 && tail.getWidth() === 1 && line.getCell(0, cell)?.getWidth() === 2) {
           chunks[chunks.length - 1] = chunks[chunks.length - 1].slice(0, -1);
           rowOffset--;
         }
       }
-      const span = buf.type === 'normal' ? lineSpan(buf, line) : snapshot.cols;
+      const span = isNormal ? lineSpan(buf, line) : snapshot.cols;
       hiddenRows[row + 1] = hiddenRows[row] + Number(span > snapshot.cols);
-      const text = line.translateToString(false, 0, span);
+      const isLast = !lookahead || !lookahead.isWrapped;
+      const text = line.translateToString(isLast, 0, span);
       logical.rows.push({ start: rowOffset, row, line, span });
       chunks.push(text);
       rowOffset += text.length;
+      row++;
+      line = lookahead;
+      if (isLast) break;
+      lookahead = row + 1 < len ? buf.getLine(row + 1) : null;
     }
     const text = chunks.join('').trimEnd();
     logical.end = offset + text.length;
-    logical.lineText = text.trim();
     snapshot.lines.push(logical);
     parts.push(text);
     offset = logical.end;
-    y = logical.rows[logical.rows.length - 1].row;
+    y = row;
+    first = line;
   }
-  snapshot.text = parts.join('');
+  snapshot.text = parts.join('\n');
   return snapshot;
 }
 
@@ -289,7 +316,7 @@ export function mapBufferMatches(snapshot, ranges) {
     const stop = positionAt(b - 1);
     if (!start || !stop) continue;
     const size = Math.max(1, (stop.row - start.row) * snapshot.cols + stop.x + stop.width - start.x);
-    const lineText = first.logical.lineText;
+    const lineText = first.logical.lineText ??= snapshot.text.slice(first.logical.start, first.logical.end).trim();
     const pendingLayout = (!start.newline && start.x >= snapshot.cols) || (!stop.newline && stop.x + stop.width > snapshot.cols) ||
       snapshot.hiddenRows[stop.row] !== snapshot.hiddenRows[start.row];
     out.push({ row: start.row, x: start.x, size, text: lineText, lineText,
