@@ -148,7 +148,11 @@ without new output. A cached scrollbar position is never a pending buffer
 position. Explicit scroll methods and capture-phase wheel/pointerdown flush any
 pending display sync before the scrollbar reads its range or starts a drag;
 mousedown is too late for its pointerdown handlers. Hidden programmatic scrolling
-updates the buffer directly. Disposal invalidates queued callbacks. This patch
+updates the buffer directly. Disposal invalidates queued callbacks. `Viewport`
+also calls `queueSync()` at construction and `RenderService.setRenderer()` calls
+`_fireOnCanvasResize()`, so a terminal whose replay filled its buffer before
+`Terminal.open()` (or whose renderer swapped to WebGL at the same grid size)
+never starts stuck at `scrollHeight: 0` waiting for new output. This patch
 does not defer parsing or acknowledgements, or change reading anchors.
 Revalidate with `web/dev/test/xterm-viewport.test.mjs` (real parser, Viewport,
 scrollbar and RenderService, controlled DOM/frame delivery).
