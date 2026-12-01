@@ -284,10 +284,14 @@ func (e *Extension) stop() {
 	cmd := e.cmd
 	done := e.done
 	sock := e.sockPath
+	client := e.client
 	e.cmd = nil
 	e.client = nil
 	e.proxy = nil
 	e.mu.Unlock()
+	if client != nil {
+		client.CloseIdleConnections()
+	}
 
 	if cmd != nil && cmd.Process != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)

@@ -863,15 +863,7 @@ func (s *Server) projectName(wsID string) string {
 	if s.WS == nil || wsID == "" {
 		return ""
 	}
-	ws, err := s.WS.Get(wsID)
-	if err != nil || ws.ProjectID == "" {
-		return ""
-	}
-	p, err := s.WS.GetProject(ws.ProjectID)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(p.Name)
+	return s.WS.ProjectName(wsID)
 }
 
 func (s *Server) workspaceName(wsID string) string {

@@ -335,3 +335,27 @@ func TestQuickFileListCacheAndRefresh(t *testing.T) {
 		t.Fatalf("refreshed list: %+v %v, want both files", out, err)
 	}
 }
+
+func TestSearchSkipsBinaryWithLateNUL(t *testing.T) {
+	ws, root := searchTestScope(t)
+	// Place a NUL byte between offsets 4096 and 8191 (past bufio's default 4 KiB
+	// buffer) alongside a matching keyword so binary detection must inspect 8 KiB.
+	buf := append([]byte("needle-hit\n"), make([]byte, 5000)...)
+	for i := 11; i < len(buf); i++ {
+		buf[i] = 'a'
+	}
+	buf[5000] = 0
+	if err := os.WriteFile(filepath.Join(root.Path, "late-nul.bin"), buf, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root.Path, "plain.txt"), []byte("needle-hit\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := searchWorkspaceFiles(context.Background(), ws, root, "needle-hit", "content")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Items) != 1 || filepath.Base(out.Items[0].Path) != "plain.txt" {
+		t.Fatalf("expected only plain.txt (skipping late-nul.bin), got %+v", out.Items)
+	}
+}

@@ -14,10 +14,38 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
+	"strings"
 
 	"loom/internal/agent/store"
 )
+
+func isUploadDateSegment(s string) bool {
+	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
+		return false
+	}
+	for i := 0; i < 10; i++ {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isUploadRandSegment(s string) bool {
+	if len(s) != 16 {
+		return false
+	}
+	for i := 0; i < 16; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
 
 // queuedUploadDirs are the <root>/<date>/<random> directories named by the
 // queued and scheduled messages of every run. An error means some queue
@@ -35,7 +63,9 @@ func queuedUploadDirs(root string) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	named := regexp.MustCompile(regexp.QuoteMeta(filepath.Clean(root)+string(filepath.Separator)) + `(\d{4}-\d{2}-\d{2})` + regexp.QuoteMeta(string(filepath.Separator)) + `([0-9a-f]{16})`)
+	sep := string(filepath.Separator)
+	prefix := filepath.Clean(root) + sep
+	const segLen = 10 + 1 + 16
 	pins := map[string]bool{}
 	for _, e := range entries {
 		if !e.IsDir() {
@@ -57,8 +87,20 @@ func queuedUploadDirs(root string) (map[string]bool, error) {
 				return nil, fmt.Errorf("%s: %w", path, err)
 			}
 			for _, it := range doc.Items {
-				for _, m := range named.FindAllStringSubmatch(it.Text, -1) {
-					pins[filepath.Join(root, m[1], m[2])] = true
+				text := it.Text
+				for {
+					idx := strings.Index(text, prefix)
+					if idx < 0 {
+						break
+					}
+					rest := text[idx+len(prefix):]
+					if len(rest) >= segLen && rest[10] == filepath.Separator &&
+						isUploadDateSegment(rest[:10]) && isUploadRandSegment(rest[11:27]) {
+						pins[filepath.Join(root, rest[:10], rest[11:27])] = true
+						text = rest[segLen:]
+					} else {
+						text = rest
+					}
 				}
 			}
 		}

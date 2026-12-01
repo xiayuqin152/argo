@@ -706,6 +706,8 @@ func (s *Service) applyItem(it scanItem, owners, errorOwners map[uint64]string, 
 		return st, changed, nil
 	}
 
+	prevOffset := st.Offset
+	reset := false
 	scanner := providers.NewUsageScanner(st.Engine, it.path, st.Offset, st.Model, st.CWD)
 	if st.Codex != nil {
 		scanner.ResumeCodexTotal(*st.Codex, true)
@@ -715,6 +717,7 @@ func (s *Service) applyItem(it scanItem, owners, errorOwners map[uint64]string, 
 	}
 	records, readErr := scanner.Read()
 	if errors.Is(readErr, providers.ErrNativeUsageReset) {
+		reset = true
 		// A file replaced between stat and read: drop this file's old
 		// ownership and rebuild its contribution from the beginning.
 		for _, id := range st.IDs {
@@ -751,7 +754,9 @@ func (s *Service) applyItem(it scanItem, owners, errorOwners map[uint64]string, 
 		st.Claude = nil
 	}
 	st.Size, st.MTime = info.Size(), info.ModTime()
-	st.Head, _ = prefixHash(it.path, min64(st.Offset, headBytes))
+	if !(it.action == actionAppend && !reset && st.Head != "" && prevOffset >= headBytes) {
+		st.Head, _ = prefixHash(it.path, min64(st.Offset, headBytes))
+	}
 
 	if len(records) > 0 {
 		buckets := bucketMap(st.Buckets)
@@ -1081,10 +1086,11 @@ func prefixHash(path string, n int64) (string, error) {
 	}
 	defer f.Close()
 	b := make([]byte, n)
-	if _, err := io.ReadFull(f, b); err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+	readN, err := io.ReadFull(f, b)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
 		return "", err
 	}
-	sum := sha256.Sum256(b)
+	sum := sha256.Sum256(b[:readN])
 	return hex.EncodeToString(sum[:]), nil
 }
 

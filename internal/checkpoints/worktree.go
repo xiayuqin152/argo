@@ -130,9 +130,11 @@ func WorktreeIndex(ctx context.Context, repo string, maxFileSize int64) (index s
 	// read here is always a complete one, even while a writer holds the lock.
 	// The copy keeps the index's time (keepIndexTime).
 	if src, err := os.Open(filepath.Join(gitDir, "index")); err == nil {
-		b, err := io.ReadAll(src)
+		dst, err := os.OpenFile(idx, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 		if err == nil {
-			err = os.WriteFile(idx, b, 0600)
+			_, copyErr := io.Copy(dst, src)
+			closeErr := dst.Close()
+			err = errors.Join(copyErr, closeErr)
 		}
 		if err == nil {
 			err = keepIndexTime(src, idx)

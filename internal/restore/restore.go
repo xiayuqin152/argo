@@ -405,10 +405,12 @@ func (s *Service) reopen(ctx context.Context, ws workspace.Workspace, chosen []p
 				seen[key] = e.ID
 			}
 		}
-		if launched > 0 {
+		if launched > 0 && s.o.Gap > 0 {
+			gapTimer := time.NewTimer(s.o.Gap)
 			select {
 			case <-ctx.Done():
-			case <-time.After(s.o.Gap):
+				gapTimer.Stop()
+			case <-gapTimer.C:
 			}
 		}
 		launched++

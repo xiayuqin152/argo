@@ -395,14 +395,15 @@ func probe(port int, token string) bool {
 	return probeContext(ctx, port, token)
 }
 
+var probeHTTPClient = &http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
+
 func probeContext(ctx context.Context, port int, token string) bool {
-	client := &http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/api/health", port), nil)
 	if err != nil {
 		return false
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := client.Do(req)
+	resp, err := probeHTTPClient.Do(req)
 	if err != nil {
 		return false
 	}

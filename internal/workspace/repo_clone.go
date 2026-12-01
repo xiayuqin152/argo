@@ -67,7 +67,7 @@ func cloneSource(raw string) (public, name string, err error) {
 		public = u.String()
 	} else {
 		// SCP-style SSH URLs; arbitrary local paths and ext:: helpers are not URLs.
-		m := regexp.MustCompile(`^([A-Za-z0-9_.-]+@)?[A-Za-z0-9_.-]+:([^\s:]+)$`).FindStringSubmatch(raw)
+		m := scpCloneURL.FindStringSubmatch(raw)
 		if m == nil {
 			return bad()
 		}
@@ -82,6 +82,8 @@ func cloneSource(raw string) (public, name string, err error) {
 	}
 	return public, name, nil
 }
+
+var scpCloneURL = regexp.MustCompile(`^([A-Za-z0-9_.-]+@)?[A-Za-z0-9_.-]+:([^\s:]+)$`)
 
 // Only native progress counters cross the trust boundary. A remote error can
 // echo credentials (even fragments of a URL); it never becomes a log/UI error.

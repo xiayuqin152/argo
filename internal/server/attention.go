@@ -18,6 +18,7 @@ import (
 	"loom/internal/agent/store"
 	"loom/internal/ptyd"
 	"loom/internal/usagestats"
+	"loom/internal/workspace"
 )
 
 // agentLabel is the page's cliLabel name of a profile or engine; the table
@@ -136,20 +137,44 @@ type attentionAgent struct {
 	BudgetText string `json:"budgetText,omitempty"`
 }
 
+func (s *Server) attentionWSLookup(wsMap map[string]workspace.Workspace, wsID, ownNotify string) (name, notify string) {
+	name, notify = wsID, ownNotify
+	if wsID == "" {
+		return name, notify
+	}
+	if wsMap != nil {
+		if ws, ok := wsMap[wsID]; ok {
+			name = ws.Name
+			if notify == "" {
+				notify = ws.Notify
+			}
+		}
+		return name, notify
+	}
+	if s.WS != nil {
+		if ws, err := s.WS.Get(wsID); err == nil {
+			name = ws.Name
+			if notify == "" {
+				notify = ws.Notify
+			}
+		}
+	}
+	return name, notify
+}
+
 // Hand-started CLIs have a terminal identity, not a persisted Argo run.
 // The presentation key matches the web overview. Every action must resolve
 // this key back to its terminal; managed run APIs never receive it.
 func (s *Server) manualAttention(info ptyd.Info) (attentionAgent, []attentionQuestion, bool) {
+	return s.manualAttentionWith(info, nil)
+}
+
+func (s *Server) manualAttentionWith(info ptyd.Info, wsMap map[string]workspace.Workspace) (attentionAgent, []attentionQuestion, bool) {
 	u, native := s.unmanagedRead(info, s.terminalObservations.foreground(info, providers.ForegroundProcesses))
 	if u == nil {
 		return attentionAgent{}, nil, false
 	}
-	workspace := info.WS
-	if s.WS != nil {
-		if ws, err := s.WS.Get(info.WS); err == nil {
-			workspace = ws.Name
-		}
-	}
+	workspace, notify := s.attentionWSLookup(wsMap, info.WS, "")
 	title := u.Title
 	if info.Pinned || title == "" {
 		title = info.Title
@@ -162,7 +187,7 @@ func (s *Server) manualAttention(info ptyd.Info) (attentionAgent, []attentionQue
 		Title: title, Label: agentLabel(profile), Profile: profile, State: state.State(u.State),
 		StateText: u.StateText, StateStartedAt: u.StateAt, BackgroundCommands: u.BackgroundCommands,
 		StuckSince: stuckSince(u.Stuck), Context: info.Context, Created: info.Created,
-		Notify: s.notifyLevel("", info.WS), Unread: u.Unread}
+		Notify: notify, Unread: u.Unread}
 	if u.Continue != nil {
 		a.WakeAt = u.Continue.WakeAt
 	}
@@ -364,7 +389,17 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 		// event. The shell observes those transitions on its existing heartbeat.
 		ObservingTerminals bool `json:"observingTerminals,omitempty"`
 	}{Waiting: []attentionQuestion{}, Agents: []attentionAgent{}, Unreadable: []string{}, Races: s.attentionRaces(time.Now()), Upstream: upstream}
-	matcher := s.newExternalWorkspaceMatcher()
+	var wsMap map[string]workspace.Workspace
+	var matcher externalWorkspaceMatcher
+	if s.WS != nil {
+		if wsList, err := s.WS.List(); err == nil {
+			wsMap = make(map[string]workspace.Workspace, len(wsList))
+			for _, ws := range wsList {
+				wsMap[ws.ID] = ws
+			}
+			matcher = newExternalWorkspaceMatcherFromList(wsList)
+		}
+	}
 	for _, info := range list {
 		if !info.Alive || info.PID <= 0 || agentOf(info) != nil {
 			continue
@@ -376,7 +411,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		out.ObservingTerminals = true
-		a, questions, ok := s.manualAttention(info)
+		a, questions, ok := s.manualAttentionWith(info, wsMap)
 		if !ok {
 			continue
 		}
@@ -415,12 +450,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 		if wsID == "" {
 			wsID = v.WS
 		}
-		name := wsID
-		if s.WS != nil {
-			if ws, err := s.WS.Get(wsID); err == nil {
-				name = ws.Name
-			}
-		}
+		name, notify := s.attentionWSLookup(wsMap, wsID, v.Notify)
 		// N-5: only a current error is worth sending; a recovered run can keep
 		// its last 8 KB error otherwise. The shell only uses the first 300
 		// characters of its first line.
@@ -435,7 +465,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 			StateStartedAt: v.StateStartedAt, ErrorAt: v.ErrorAt,
 			Error:              errorText,
 			BackgroundCommands: v.Background,
-			Notify:             s.notifyLevel(v.Notify, wsID),
+			Notify:             notify,
 			EndReason:          v.EndReason, ExitCode: v.ExitCode, EndText: endText(v.EndReason, v.ExitCode, v.EndMemory), EndUnseen: v.endUnseen,
 			Asking: v.EndsAsking, WakeAt: wakeAt(v), LastReply: completedReply(v),
 			Context: info.Context, Created: v.Created,
@@ -487,7 +517,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 			out.Loading++
 			continue
 		}
-		a, ok, err := s.lostAttention(run, ws)
+		a, ok, err := s.lostAttentionWith(run, ws, wsMap)
 		if err != nil {
 			// Not knowing is not deletion (BG105-03).
 			log.Printf("attention: lost run %s: %v", run, err)
@@ -523,7 +553,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 	}
 	out.Agents = append(out.Agents, externalAgents...)
 	out.Waiting = append(out.Waiting, externalQuestions...)
-	debateAgents, debateQuestions := s.debateAttention()
+	debateAgents, debateQuestions := s.debateAttentionWith(wsMap)
 	out.Agents = append(out.Agents, debateAgents...)
 	out.Waiting = append(out.Waiting, debateQuestions...)
 	// An unreadable task record is the task list's business; the count
@@ -565,6 +595,10 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 // (BG105-03). It stays unseen until the user looks at it (POST …/seen,
 // which the session library sends for the lost Agents it lists, BG105-02).
 func (s *Server) lostAttention(run, wsID string) (attentionAgent, bool, error) {
+	return s.lostAttentionWith(run, wsID, nil)
+}
+
+func (s *Server) lostAttentionWith(run, wsID string, wsMap map[string]workspace.Workspace) (attentionAgent, bool, error) {
 	m, err := store.Manifest(run)
 	if err != nil {
 		return attentionAgent{}, false, err
@@ -584,16 +618,11 @@ func (s *Server) lostAttention(run, wsID string) (attentionAgent, bool, error) {
 	if err != nil {
 		return attentionAgent{}, false, err
 	}
-	name := wsID
-	if s.WS != nil {
-		if ws, err := s.WS.Get(wsID); err == nil {
-			name = ws.Name
-		}
-	}
+	name, notify := s.attentionWSLookup(wsMap, wsID, v.Notify)
 	return attentionAgent{
 		Run: run, WS: wsID, Workspace: name, Title: v.Title, Label: agentLabel(v.Profile), Profile: v.Profile,
 		State: v.State, Interrupted: v.Interrupted, StateText: v.Text, StateStartedAt: v.StateStartedAt,
-		Notify:    s.notifyLevel(v.Notify, wsID),
+		Notify:    notify,
 		EndReason: model.EndPTYDLost, EndText: endText(model.EndPTYDLost, nil, nil),
 		EndUnseen: note.LostAt != nil && note.LostAt.After(v.seenAt),
 	}, true, nil

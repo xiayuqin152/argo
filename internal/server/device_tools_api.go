@@ -40,10 +40,14 @@ func deviceToolsClient() (*http.Client, error) {
 	return fetch.Client(proxy), nil
 }
 
-func latestDeviceTool(ctx context.Context, current devicetools.Spec) (devicetools.Spec, error) {
-	client, err := deviceToolsClient()
-	if err != nil {
-		return current, err
+func latestDeviceTool(ctx context.Context, client *http.Client, current devicetools.Spec) (devicetools.Spec, error) {
+	if client == nil {
+		var err error
+		client, err = deviceToolsClient()
+		if err != nil {
+			return current, err
+		}
+		defer client.CloseIdleConnections()
 	}
 	if url := os.Getenv(manifestURLEnv); url != "" {
 		manifest, err := devicetools.FetchManifest(ctx, client, url)
@@ -96,7 +100,7 @@ func (s *Server) handleDeviceTools(w http.ResponseWriter, r *http.Request) {
 	if checked {
 		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 		defer cancel()
-		latest, err := latestDeviceTool(ctx, active)
+		latest, err := latestDeviceTool(ctx, nil, active)
 		if err != nil {
 			checkError = err.Error()
 		} else {
@@ -172,6 +176,7 @@ func (s *Server) handleDeviceToolsUpdate(w http.ResponseWriter, r *http.Request)
 			writeError(w, 500, err)
 			return
 		}
+		defer client.CloseIdleConnections()
 		path, err := iosscreenshottools.Install(ctx, client)
 		if err != nil {
 			writeError(w, 502, err)
@@ -191,7 +196,13 @@ func (s *Server) handleDeviceToolsUpdate(w http.ResponseWriter, r *http.Request)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	candidate, err := latestDeviceTool(ctx, active)
+	client, err := deviceToolsClient()
+	if err != nil {
+		writeError(w, 500, err)
+		return
+	}
+	defer client.CloseIdleConnections()
+	candidate, err := latestDeviceTool(ctx, client, active)
 	if err != nil {
 		writeError(w, 502, err)
 		return
@@ -206,11 +217,6 @@ func (s *Server) handleDeviceToolsUpdate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	dir, err := adbtools.DataDir()
-	if err != nil {
-		writeError(w, 500, err)
-		return
-	}
-	client, err := deviceToolsClient()
 	if err != nil {
 		writeError(w, 500, err)
 		return

@@ -6,13 +6,24 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"time"
 )
+
+var defaultDownloadClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		ResponseHeaderTimeout: 60 * time.Second,
+	},
+}
 
 // Download verifies the publisher's checksum before the installer sees bytes.
 // The caller owns removal of the temporary archive returned on success.
 func Download(ctx context.Context, client *http.Client, art Artifact, dir string) (string, error) {
 	if art.Size <= 0 || art.Size > 128<<20 {
 		return "", fmt.Errorf("设备工具归档大小无效")
+	}
+	if client == nil {
+		client = defaultDownloadClient
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
@@ -27,6 +38,7 @@ func Download(ctx context.Context, client *http.Client, art Artifact, dir string
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return "", fmt.Errorf("设备工具下载返回 HTTP %d", resp.StatusCode)
 	}
 	f, err := os.CreateTemp(dir, ".device-tool-*.zip")

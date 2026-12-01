@@ -422,6 +422,7 @@ func (h *Hub) replay(ctx context.Context, c Caller, p Params) (any, error) {
 						owner = opener.Owner
 					}
 					h.mu.Unlock()
+					var pollTimer *time.Timer
 					for {
 						found := ""
 						h.mu.Lock()
@@ -454,16 +455,23 @@ func (h *Hub) replay(ctx context.Context, c Caller, p Params) (any, error) {
 							err = fmt.Errorf("等待新标签/弹窗超时：%s", s.URL)
 							break
 						}
-						timer := time.NewTimer(50 * time.Millisecond)
+						if pollTimer == nil {
+							pollTimer = time.NewTimer(50 * time.Millisecond)
+						} else {
+							pollTimer.Reset(50 * time.Millisecond)
+						}
 						select {
 						case <-ctx.Done():
-							timer.Stop()
+							pollTimer.Stop()
 							err = ctx.Err()
-						case <-timer.C:
+						case <-pollTimer.C:
 						}
 						if err != nil {
 							break
 						}
+					}
+					if pollTimer != nil {
+						pollTimer.Stop()
 					}
 				}
 			case "wait":

@@ -445,6 +445,36 @@ func (s *Store) Get(id string) (Workspace, error) {
 	return Workspace{}, ErrNotFound
 }
 
+// ProjectName returns the trimmed explicit project name for wsID in a single
+// store read, or "" when the workspace or project is absent.
+func (s *Store) ProjectName(wsID string) string {
+	if wsID == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := s.read()
+	if err != nil {
+		return ""
+	}
+	projectID := ""
+	for _, w := range f.Workspaces {
+		if w.ID == wsID {
+			projectID = w.ProjectID
+			break
+		}
+	}
+	if projectID == "" {
+		return ""
+	}
+	for _, p := range f.Projects {
+		if p.ID == projectID {
+			return strings.TrimSpace(p.Name)
+		}
+	}
+	return ""
+}
+
 // GetReadOnly resolves a workspace using saved configuration and the existing
 // linked-root view. It never migrates, quarantines or rewrites either state
 // file; unreadable task grouping refuses a scoped preview.

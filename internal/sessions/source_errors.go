@@ -33,9 +33,13 @@ func readFailure(path string, err error) error {
 // recordSourceReadError retains only the failed portion's last good records;
 // successfully enumerated portions can still remove genuinely deleted files.
 func (ix *Index) recordSourceReadError(engine, home string, err error, next map[string]*fileState) {
+	ix.recordSourceReadErrorFrom(engine, home, err, ix.states, next)
+}
+
+func (ix *Index) recordSourceReadErrorFrom(engine, home string, err error, prevStates, next map[string]*fileState) {
 	if group, ok := err.(interface{ Unwrap() []error }); ok {
 		for _, child := range group.Unwrap() {
-			ix.recordSourceReadError(engine, home, child, next)
+			ix.recordSourceReadErrorFrom(engine, home, child, prevStates, next)
 		}
 		return
 	}
@@ -44,7 +48,7 @@ func (ix *Index) recordSourceReadError(engine, home string, err error, next map[
 	if errors.As(err, &pe) {
 		failure.Path = pe.Path
 	}
-	for path, st := range ix.states {
+	for path, st := range prevStates {
 		if failure.affects(Session{Engine: st.Engine, Home: st.Home, Transcript: path}) {
 			next[path] = st
 		}

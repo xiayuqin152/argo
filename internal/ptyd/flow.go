@@ -264,6 +264,14 @@ func (t *terminal) ack(c *client, n int) {
 
 // writeClient sends c its output and events until it goes away.
 func (t *terminal) writeClient(c *client) {
+	var coalesce *time.Timer
+	var coalesceArmed bool
+	var coalesceFor time.Time
+	defer func() {
+		if coalesce != nil {
+			coalesce.Stop()
+		}
+	}()
 	for {
 		var events []Event
 		var prefix, data []byte
@@ -324,9 +332,15 @@ func (t *terminal) writeClient(c *client) {
 				c.unacked, c.blocked, c.since = len(prefix), false, time.Time{}
 				break
 			}
-			for len(c.events) > 0 && c.events[0].off <= c.pos {
-				events = append(events, c.events[0].ev)
-				c.events = c.events[1:]
+			if len(c.events) > 0 && c.events[0].off <= c.pos {
+				i := 0
+				for i < len(c.events) && c.events[i].off <= c.pos {
+					events = append(events, c.events[i].ev)
+					i++
+				}
+				n := copy(c.events, c.events[i:])
+				clear(c.events[n:])
+				c.events = c.events[:n]
 			}
 			if len(events) > 0 {
 				break
@@ -342,16 +356,29 @@ func (t *terminal) writeClient(c *client) {
 						c.since = now
 					}
 					if wait := frameDelay - now.Sub(c.since); wait > 0 {
-						timer := time.AfterFunc(wait, func() {
-							t.mu.Lock()
-							t.cond.Broadcast()
-							t.mu.Unlock()
-						})
+						if !coalesceArmed || !coalesceFor.Equal(c.since) {
+							if coalesce == nil {
+								coalesce = time.AfterFunc(wait, func() {
+									t.mu.Lock()
+									coalesceArmed = false
+									t.cond.Broadcast()
+									t.mu.Unlock()
+								})
+							} else {
+								coalesce.Reset(wait)
+							}
+							coalesceArmed = true
+							coalesceFor = c.since
+						}
 						t.cond.Wait()
-						timer.Stop()
 						continue
 					}
 				}
+				if coalesceArmed && coalesce != nil {
+					coalesce.Stop()
+					coalesceArmed = false
+				}
+				coalesceFor = time.Time{}
 				limit := int64(frameMax)
 				if len(c.events) > 0 {
 					limit = min(limit, c.events[0].off-c.pos) // an event goes out where it happened

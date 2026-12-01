@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -69,7 +70,7 @@ func readMarkdown(f markdownReader) (markdownSnapshot, os.FileInfo, error) {
 	if err != nil {
 		return markdownSnapshot{}, nil, err
 	}
-	if len(b) > markdownMaxBytes || !utf8.Valid(b) || strings.IndexByte(string(b), 0) >= 0 {
+	if len(b) > markdownMaxBytes || !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
 		return markdownSnapshot{}, nil, invalid("只支持不超过 1 MiB 的 UTF-8 Markdown 文本")
 	}
 	return markdownSnapshot{Text: string(b), Revision: markdownRevision(b)}, st, nil
@@ -92,8 +93,7 @@ func (s *Server) markdownContent(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, current)
+	writeConditionalJSON(w, r, current)
 }
 
 // readMarkdownAt never follows a swapped final symlink. The parent directory

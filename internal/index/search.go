@@ -103,6 +103,21 @@ func indexFold(s, ql string) int {
 	return -1
 }
 
+func indexBoundaryFold(s, ql string) int {
+	for off := 0; off+len(ql) <= len(s); {
+		i := indexFold(s[off:], ql)
+		if i < 0 {
+			return -1
+		}
+		pos := off + i
+		if isBoundary(s, pos) {
+			return pos
+		}
+		off = pos + 1
+	}
+	return -1
+}
+
 func indexByteFold(s string, from int, c byte) int {
 	for i := from; i < len(s); i++ {
 		if lowerByte(s[i]) == c {
@@ -151,10 +166,11 @@ func fuzzyScore(name, q, ql string) (int, bool) {
 	}
 	// A substring starting at a word boundary ("Ad" in "GetAdInfo"); a
 	// mid-word substring scores like any other subsequence, so "get_ad_list"
-	// beats "TargetAdGetter" for "GetAd".
-	if i := indexFold(name, ql); i >= 0 && isBoundary(name, i) {
+	// beats "TargetAdGetter" for "GetAd". Scan past non-boundary matches so
+	// "ThreadRead" still hits the boundary "Read" after "Th[read]".
+	if i := indexBoundaryFold(name, ql); i >= 0 {
 		s := 5000 + short - min(i, 32)
-		if strings.Contains(name, q) {
+		if name[i:i+m] == q {
 			s += 200
 		}
 		return s, true

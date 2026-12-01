@@ -2,6 +2,7 @@ package providers
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"math"
 	"slices"
@@ -164,13 +165,14 @@ func (s *UsageScanner) CWD() string { return s.cwd }
 func (s *UsageScanner) Read() ([]NativeUsage, error) {
 	s.upstream = nil
 	var out []NativeUsage
-	err := s.file.read(func(prefix []byte) bool { return usageRelevant(s.engine, prefix) }, func(o object) {
+	err := s.file.readRecords(func(prefix []byte) bool { return usageRelevant(s.engine, prefix) }, func(line []byte) error {
 		switch s.engine {
 		case "claude":
-			s.claude(o, &out)
+			return s.claude(line, &out)
 		case "codex":
-			s.codex(o, &out)
+			return s.codex(line, &out)
 		}
+		return nil
 	})
 	if err != nil && !errors.Is(err, ErrNativeUsageReset) {
 		// A corrupt line must not hide the records that were read.
@@ -179,6 +181,16 @@ func (s *UsageScanner) Read() ([]NativeUsage, error) {
 	return out, err
 }
 
+var (
+	usageMarkerAPIError     = []byte(`"isApiErrorMessage":true`)
+	usageMarkerAssistant    = []byte(`"assistant"`)
+	usageMarkerUsage        = []byte(`"usage"`)
+	usageMarkerTokenCount   = []byte(`"token_count"`)
+	usageMarkerTaskComplete = []byte(`"task_complete"`)
+	usageMarkerSessionMeta  = []byte(`"session_meta"`)
+	usageMarkerTurnContext  = []byte(`"turn_context"`)
+)
+
 // usageRelevant is the cheap prefilter: it avoids JSON-decoding the large
 // tool/attachment records that dominate a transcript. Claude's "type" field is
 // written after the message object, so the check looks at the whole line; the
@@ -186,47 +198,81 @@ func (s *UsageScanner) Read() ([]NativeUsage, error) {
 func usageRelevant(engine string, line []byte) bool {
 	switch engine {
 	case "claude":
-		return bytes.Contains(line, []byte(`"isApiErrorMessage":true`)) ||
-			bytes.Contains(line, []byte(`"assistant"`)) && bytes.Contains(line, []byte(`"usage"`))
+		return bytes.Contains(line, usageMarkerAPIError) ||
+			bytes.Contains(line, usageMarkerAssistant) && bytes.Contains(line, usageMarkerUsage)
 	case "codex":
 		head := line
 		if len(head) > 2048 {
 			head = head[:2048]
 		}
-		return bytes.Contains(head, []byte(`"token_count"`)) ||
-			bytes.Contains(head, []byte(`"task_complete"`)) ||
-			bytes.Contains(head, []byte(`"session_meta"`)) ||
-			bytes.Contains(head, []byte(`"turn_context"`))
+		return bytes.Contains(head, usageMarkerTokenCount) ||
+			bytes.Contains(head, usageMarkerTaskComplete) ||
+			bytes.Contains(head, usageMarkerSessionMeta) ||
+			bytes.Contains(head, usageMarkerTurnContext)
 	}
 	return false
 }
 
-func (s *UsageScanner) claude(o object, out *[]NativeUsage) {
-	if str(o["type"]) != "assistant" {
-		return
+type claudeUsageLine struct {
+	Type              string `json:"type"`
+	Timestamp         string `json:"timestamp"`
+	CWD               string `json:"cwd"`
+	UUID              string `json:"uuid"`
+	RequestID         string `json:"requestId"`
+	IsAPIErrorMessage bool   `json:"isApiErrorMessage"`
+	Error             string `json:"error"`
+	Message           *struct {
+		ID      string          `json:"id"`
+		Model   string          `json:"model"`
+		Content json.RawMessage `json:"content"`
+		Usage   *struct {
+			Input      json.Number `json:"input_tokens"`
+			Output     json.Number `json:"output_tokens"`
+			CacheRead  json.Number `json:"cache_read_input_tokens"`
+			CacheWrite json.Number `json:"cache_creation_input_tokens"`
+		} `json:"usage"`
+	} `json:"message"`
+}
+
+func (s *UsageScanner) claude(line []byte, out *[]NativeUsage) error {
+	var r claudeUsageLine
+	if err := json.Unmarshal(line, &r); err != nil {
+		return err
 	}
-	message := obj(o["message"])
-	if cwd := str(o["cwd"]); cwd != "" {
-		s.cwd = cwd
+	if r.Type != "assistant" {
+		return nil
 	}
-	key := firstString(str(msgID(message)), str(o["requestId"]), str(o["uuid"]))
-	model := str(message["model"])
+	if r.CWD != "" {
+		s.cwd = r.CWD
+	}
+	var msgIDStr, model string
+	var contentRaw json.RawMessage
+	if r.Message != nil {
+		msgIDStr = r.Message.ID
+		model = r.Message.Model
+		contentRaw = r.Message.Content
+	}
+	key := firstString(msgIDStr, r.RequestID, r.UUID)
 	if model != "" {
 		s.model = model
 	}
-	if o["isApiErrorMessage"] == true {
-		s.noteUpstreamError(when(o["timestamp"]), firstString(model, s.model), key, str(o["error"]), contentText(message["content"]), false)
+	if r.IsAPIErrorMessage {
+		var content any
+		if len(contentRaw) > 0 {
+			_ = json.Unmarshal(contentRaw, &content)
+		}
+		s.noteUpstreamError(when(r.Timestamp), firstString(model, s.model), key, r.Error, contentText(content), false)
 	}
-	usage := obj(message["usage"])
-	if usage == nil {
-		return
+	if r.Message == nil || r.Message.Usage == nil {
+		return nil
 	}
-	input := tokenCount(usage["input_tokens"])
-	output := tokenCount(usage["output_tokens"])
-	read := tokenCount(usage["cache_read_input_tokens"])
-	write := tokenCount(usage["cache_creation_input_tokens"])
+	u := r.Message.Usage
+	input := numberCount(u.Input)
+	output := numberCount(u.Output)
+	read := numberCount(u.CacheRead)
+	write := numberCount(u.CacheWrite)
 	if input == 0 && output == 0 && read == 0 && write == 0 {
-		return
+		return nil
 	}
 	if m := s.seen[key]; key != "" && m != nil {
 		// A repeated line of one message: count each counter's maximum once.
@@ -237,18 +283,19 @@ func (s *UsageScanner) claude(o object, out *[]NativeUsage) {
 		if d.Input != 0 || d.Output != 0 || d.CacheRead != 0 || d.CacheWrite != 0 {
 			*out = append(*out, d)
 		}
-		return
+		return nil
 	}
-	r := NativeUsage{
-		At: when(o["timestamp"]), Model: firstString(model, s.model),
+	rec := NativeUsage{
+		At: when(r.Timestamp), Model: firstString(model, s.model),
 		CWD: s.cwd, Input: input, Output: output, CacheRead: read, CacheWrite: write, Key: key,
 	}
 	if key != "" {
-		s.seen[key] = &ClaudeMessage{Key: key, At: r.At, Model: r.Model, CWD: r.CWD,
+		s.seen[key] = &ClaudeMessage{Key: key, At: rec.At, Model: rec.Model, CWD: rec.CWD,
 			Input: input, Output: output, CacheRead: read, CacheWrite: write}
 		s.last = key
 	}
-	*out = append(*out, r)
+	*out = append(*out, rec)
+	return nil
 }
 
 // grow raises *counted to v when v is larger and returns the increase.
@@ -276,57 +323,92 @@ func (s *UsageScanner) recordUpstreamError(at time.Time, model, key, category st
 	s.upstream = append(s.upstream, NativeUpstreamError{At: at, Model: firstString(model, s.model), CWD: s.cwd, Kind: category, Key: key})
 }
 
-func (s *UsageScanner) codex(o object, out *[]NativeUsage) {
-	switch str(o["type"]) {
+type codexUsageNumbers struct {
+	Input      json.Number `json:"input_tokens"`
+	CacheRead  json.Number `json:"cached_input_tokens"`
+	Output     json.Number `json:"output_tokens"`
+	Total      json.Number `json:"total_tokens"`
+}
+
+type codexUsageLine struct {
+	Type      string `json:"type"`
+	Timestamp string `json:"timestamp"`
+	Payload   *struct {
+		Type      string          `json:"type"`
+		CWD       string          `json:"cwd"`
+		Model     string          `json:"model"`
+		ModelName string          `json:"model_name"`
+		TurnID    string          `json:"turn_id"`
+		ID        string          `json:"id"`
+		Error     json.RawMessage `json:"error"`
+		Info      *struct {
+			Model           string             `json:"model"`
+			ModelName       string             `json:"model_name"`
+			LastTokenUsage  *codexUsageNumbers `json:"last_token_usage"`
+			TotalTokenUsage *codexUsageNumbers `json:"total_token_usage"`
+		} `json:"info"`
+	} `json:"payload"`
+}
+
+func (s *UsageScanner) codex(line []byte, out *[]NativeUsage) error {
+	var r codexUsageLine
+	if err := json.Unmarshal(line, &r); err != nil {
+		return err
+	}
+	if r.Payload == nil {
+		return nil
+	}
+	p := r.Payload
+	switch r.Type {
 	case "session_meta", "turn_context":
-		payload := obj(o["payload"])
-		if cwd := str(payload["cwd"]); cwd != "" {
-			s.cwd = cwd
+		if p.CWD != "" {
+			s.cwd = p.CWD
 		}
-		if model := firstString(str(payload["model"]), str(payload["model_name"])); model != "" {
+		if model := firstString(p.Model, p.ModelName); model != "" {
 			s.model = model
 		}
 	case "event_msg":
-		payload := obj(o["payload"])
-		if str(payload["type"]) == "task_complete" {
-			detail := obj(payload["error"])
+		if p.Type == "task_complete" {
+			var detail object
+			if len(p.Error) > 0 {
+				_ = json.Unmarshal(p.Error, &detail)
+			}
 			message := str(detail["message"])
-			key := firstString(str(payload["turn_id"]), str(payload["id"]))
-			at := when(o["timestamp"])
+			key := firstString(p.TurnID, p.ID)
+			at := when(r.Timestamp)
 			if category, ok := upstreamCategory(classifyCodexError(detail["codex_error_info"], message, at), message); ok {
 				s.recordUpstreamError(at, s.model, key, category)
 			}
 		}
-		if str(payload["type"]) != "token_count" {
-			return
+		if p.Type != "token_count" {
+			return nil
 		}
-		if cwd := str(payload["cwd"]); cwd != "" {
-			s.cwd = cwd
+		if p.CWD != "" {
+			s.cwd = p.CWD
 		}
-		info := obj(payload["info"])
-		usage := obj(info["last_token_usage"])
-		if usage == nil {
-			return
+		if p.Info == nil || p.Info.LastTokenUsage == nil {
+			return nil
 		}
-		input := tokenCount(usage["input_tokens"])
-		read := tokenCount(usage["cached_input_tokens"])
-		output := tokenCount(usage["output_tokens"])
-		total := tokenCount(usage["total_tokens"])
+		u := p.Info.LastTokenUsage
+		input := numberCount(u.Input)
+		read := numberCount(u.CacheRead)
+		output := numberCount(u.Output)
+		total := numberCount(u.Total)
 		if input == 0 && output == 0 && read == 0 && total == 0 {
-			return
+			return nil
 		}
 		// Codex can repeat the same token_count event for one call. Without a
 		// message id, an unchanged cumulative total_token_usage is the only
 		// identity available: it means no new tokens since the last event.
-		if cumulative := obj(info["total_token_usage"]); cumulative != nil {
+		if c := p.Info.TotalTokenUsage; c != nil {
 			snapshot := CodexTotal{
-				Input:     tokenCount(cumulative["input_tokens"]),
-				CacheRead: tokenCount(cumulative["cached_input_tokens"]),
-				Output:    tokenCount(cumulative["output_tokens"]),
-				Total:     tokenCount(cumulative["total_tokens"]),
+				Input:     numberCount(c.Input),
+				CacheRead: numberCount(c.CacheRead),
+				Output:    numberCount(c.Output),
+				Total:     numberCount(c.Total),
 			}
 			if s.hasTotal && snapshot == s.total {
-				return
+				return nil
 			}
 			s.total, s.hasTotal = snapshot, true
 		}
@@ -334,14 +416,15 @@ func (s *UsageScanner) codex(o object, out *[]NativeUsage) {
 		// keep input as the uncached part so the four counters add up to the
 		// billable token total without double counting.
 		input, read, _, _ = normalizeCodexInput(input, output, read, 0, total)
-		if model := firstString(str(info["model"]), str(info["model_name"])); s.model == "" && model != "" {
+		if model := firstString(p.Info.Model, p.Info.ModelName); s.model == "" && model != "" {
 			s.model = model
 		}
 		*out = append(*out, NativeUsage{
-			At: when(o["timestamp"]), Model: s.model, CWD: s.cwd,
+			At: when(r.Timestamp), Model: s.model, CWD: s.cwd,
 			Input: input, Output: output, CacheRead: read, CacheWrite: 0,
 		})
 	}
+	return nil
 }
 
 func normalizeCodexInput(input, output, read, write, total int64) (int64, int64, int64, UsageQuality) {
@@ -355,13 +438,6 @@ func normalizeCodexInput(input, output, read, write, total int64) (int64, int64,
 	read = min(read, input)
 	write = min(write, input-read)
 	return input - read - write, read, write, quality
-}
-
-func msgID(message object) string {
-	if message == nil {
-		return ""
-	}
-	return str(message["id"])
 }
 
 func firstString(values ...string) string {

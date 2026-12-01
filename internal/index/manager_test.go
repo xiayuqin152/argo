@@ -565,6 +565,11 @@ func TestFuzzyScoreClasses(t *testing.T) {
 	if score("Hand", "Handle") >= 0 || score("Xyz", "Handle") >= 0 {
 		t.Error("non-matches scored")
 	}
+	// A non-boundary match earlier in the name ("Th[read]") must not hide a
+	// later word-boundary match ("[Read]").
+	if a, b := score("ThreadRead", "Read"), score("xreadx", "Read"); a <= b || a < 5000 {
+		t.Errorf("ThreadRead (%d) should hit boundary tier (>=5000) and beat xreadx (%d)", a, b)
+	}
 	if !isBoundary("HTTPServer", 4) || isBoundary("HTTPServer", 2) || !isBoundary("get_ad", 4) || !isBoundary("v2Name", 1) {
 		t.Error("isBoundary")
 	}

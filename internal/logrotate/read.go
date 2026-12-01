@@ -120,6 +120,14 @@ func Follow(ctx context.Context, path string, poll time.Duration, line func(stri
 			partial = nil
 		}
 	}
+	timer := time.NewTimer(0)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
 	for {
 		if f != nil {
 			drain()
@@ -139,10 +147,11 @@ func Follow(ctx context.Context, path string, poll time.Duration, line func(stri
 		} else if err := open(false); err != nil {
 			return err
 		}
+		timer.Reset(poll)
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(poll):
+		case <-timer.C:
 		}
 	}
 }

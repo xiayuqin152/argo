@@ -11,6 +11,7 @@ import (
 	"loom/internal/agent/state"
 	"loom/internal/debate"
 	"loom/internal/events"
+	"loom/internal/workspace"
 )
 
 // The adversarial review (对抗审阅). An author Agent and a read-only reviewer
@@ -465,6 +466,10 @@ func (h *debateHub) view(d debate.Debate) debateView {
 // the stop time, so the shell notifies once; it is gone when the user has
 // ruled on every disputed item.
 func (s *Server) debateAttention() ([]attentionAgent, []attentionQuestion) {
+	return s.debateAttentionWith(nil)
+}
+
+func (s *Server) debateAttentionWith(wsMap map[string]workspace.Workspace) ([]attentionAgent, []attentionQuestion) {
 	var agents []attentionAgent
 	var questions []attentionQuestion
 	for _, d := range s.debates.store.List("") {
@@ -475,17 +480,12 @@ func (s *Server) debateAttention() ([]attentionAgent, []attentionQuestion) {
 		if len(disputed) == 0 {
 			continue
 		}
-		wsName := d.WS
-		if s.WS != nil {
-			if ws, err := s.WS.Get(d.WS); err == nil {
-				wsName = ws.Name
-			}
-		}
+		wsName, notify := s.attentionWSLookup(wsMap, d.WS, "")
 		run := "debate:" + d.ID
 		text := fmt.Sprintf("对抗审阅结束（%s），%d 条争议待你裁决", debate.ReasonText(d.Stop.Reason), len(disputed))
 		agents = append(agents, attentionAgent{Run: run, Terminal: d.Author.Terminal, WS: d.WS, Workspace: wsName,
 			Title: "对抗审阅", Label: "对抗审阅", Profile: d.Author.Name, State: state.Waiting, StateText: "待你裁决",
-			StateStartedAt: d.Stop.At, Created: d.Created, Notify: s.notifyLevel("", d.WS), NotifyNewWaiting: true, Unread: true})
+			StateStartedAt: d.Stop.At, Created: d.Created, Notify: notify, NotifyNewWaiting: true, Unread: true})
 		questions = append(questions, attentionQuestion{Unread: true, Run: run, Terminal: d.Author.Terminal, WS: d.WS, Workspace: wsName,
 			Title: "对抗审阅", QuestionID: fmt.Sprintf("%s:%d", run, d.Stop.At.UnixNano()), At: d.Stop.At,
 			Kind: "question", Question: text, Options: []string{}, TerminalOnly: "请在 Argo 页面的对抗审阅标签里裁决"})

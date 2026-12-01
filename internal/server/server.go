@@ -108,6 +108,7 @@ type Server struct {
 	races            raceWatch                                                    // FT56-03: race settle state for /api/attention
 	taskAgents       providers.TaskAgents                                         // task.stuck transcripts (FT129-02)
 	quickFiles       quickListCache                                               // mode=quick file lists, per workspace root
+	uploadSweeper    sync.Once
 	StartupWarnings  []statefile.Warning
 	// RaceUsage reads a race member's session usage (FT56-04); nil leaves
 	// the comparison without it.

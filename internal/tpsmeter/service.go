@@ -123,9 +123,10 @@ func (s *Service) Subscribe(send func(Frame)) (cancel func()) {
 	}
 	s.subs[sub] = struct{}{}
 	if s.stop == nil {
+		prevDone := s.done
 		s.stop, s.done = make(chan struct{}), make(chan struct{})
 		s.hasLast = false
-		go s.run(s.stop, s.done)
+		go s.run(s.stop, s.done, prevDone)
 	} else if s.hasLast {
 		send(s.last)
 	}
@@ -181,8 +182,16 @@ func (s *Service) Stats() TailStats {
 	return s.stats
 }
 
-func (s *Service) run(stop, done chan struct{}) {
+func (s *Service) run(stop, done, prevDone chan struct{}) {
 	defer close(done)
+	if prevDone != nil {
+		<-prevDone
+		select {
+		case <-stop:
+			return
+		default:
+		}
+	}
 	homes := s.opts.Homes()
 	var roots []string
 	for _, h := range homes {

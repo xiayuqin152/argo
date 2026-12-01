@@ -86,7 +86,7 @@ func (s *Service) UsageOfFiles(engine string, paths []string) (SessionUsage, err
 	if !out.Found {
 		return out, nil
 	}
-	table, _ := loadPrices(s.configPath)
+	table := s.prices()
 	acc := &accum{}
 	unpriced := map[string]bool{}
 	var errs []error

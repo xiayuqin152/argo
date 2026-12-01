@@ -421,6 +421,13 @@ func (s *Server) newExternalWorkspaceMatcher() externalWorkspaceMatcher {
 	if err != nil {
 		return externalWorkspaceMatcher{}
 	}
+	return newExternalWorkspaceMatcherFromList(list)
+}
+
+func newExternalWorkspaceMatcherFromList(list []workspace.Workspace) externalWorkspaceMatcher {
+	if len(list) == 0 {
+		return externalWorkspaceMatcher{}
+	}
 	entries := make([]externalWorkspaceEntry, len(list))
 	for i, ws := range list {
 		entries[i] = externalWorkspaceEntry{id: ws.ID, scope: newSessionScope(ws)}
