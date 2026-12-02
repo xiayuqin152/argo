@@ -2,8 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BOOT_SNAPSHOT_VERSION, BOOT_SNAPSHOT_FIELDS, BOOT_SNAPSHOT_MAX, BOOT_SNAPSHOT_DELAY_MS, BOOT_SNAPSHOT_TYPING_MS,
-  bootSnapshotKey, makeBootSnapshot, parseBootSnapshot, bootSnapshotTerminals, confirmedSnapshotInput, createBootSnapshotWriter,
+  bootSnapshotKey, makeBootSnapshot, parseBootSnapshot, bootSnapshotTerminals, confirmedSnapshotInput, createBootSnapshotWriter, agentStructureSig,
 } from '../../js/boot-snapshot-model.js';
+import vm from 'node:vm';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const SECRET = 'ARGO_SECRET_MARK_7f3a';
 const project = { id: 'p1', name: 'loom', path: '/home/u/loom', roots: [{ path: '/home/u/loom', name: 'loom', repo: 'loom', kind: 'repo', git: { branch: 'main', dirty: true } }], hiddenTasks: [], updated: '2026-11-05T00:00:00Z' };
@@ -281,4 +285,110 @@ test('bootSnapshotTerminals maps live-shaped terminals and refuses incomplete la
   // An agent terminal that also had an engine field keeps agent only, not unmanaged.
   const both = bootSnapshotTerminals({ wsId: 'w1', terminals: [{ id: 't3', agent: { run: 'r2', profile: 'Claude', engine: 'claude' }, engine: 'claude' }] }, {});
   assert.deepEqual(both, [{ id: 't3', ws: 'w1', context: '', cwd: '', alive: true, agent: { run: 'r2', profile: 'Claude', engine: 'claude' } }]);
+});
+
+test('cross-1: host-scoped confirmations reject cross-host contamination and reset on host switch', async () => {
+  const page = { hostID: 'host-b', wsId: 'w1', projects: [project], workspaces: [workspace], terms: new Map(terminals.map((t) => [t.id, t])), agentsByWs: new Map([['w1', agents]]) };
+  assert.equal(confirmedSnapshotInput({ ...page, confirmed: { lists: 'host-a', terminals: { hostID: 'host-b', wsId: 'w1' }, agents: { hostID: 'host-b', wsId: 'w1' } } }), null);
+  assert.equal(confirmedSnapshotInput({ ...page, confirmed: { lists: 'host-b', terminals: { hostID: 'host-a', wsId: 'w1' }, agents: { hostID: 'host-b', wsId: 'w1' } } }), null);
+  assert.ok(confirmedSnapshotInput({ ...page, confirmed: { lists: 'host-b', terminals: { hostID: 'host-b', wsId: 'w1' }, agents: { hostID: 'host-b', wsId: 'w1' } } }));
+
+  // Load real boot-snapshot.js with a controlled host-switch & timer environment.
+  const jsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../js');
+  const src = fs.readFileSync(path.join(jsDir, 'boot-snapshot.js'), 'utf8');
+  const listeners = new Map();
+  const bus = {
+    on(ev, fn) { (listeners.get(ev) || listeners.set(ev, []).get(ev)).push(fn); },
+    emit(ev, payload) { for (const fn of listeners.get(ev) || []) fn(payload); },
+  };
+  let curHost = 'host-a';
+  const storageMap = new Map();
+  const storage = {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { storageMap.set(k, String(v)); },
+    removeItem: (k) => { storageMap.delete(k); },
+  };
+  const timers = new Map();
+  let nextTimer = 1;
+  const app = {
+    wsId: 'w1', projects: [project], workspaces: [workspace],
+    terms: new Map(terminals.map((t) => [t.id, { ...t }])),
+    agentsByWs: new Map([['w1', agents.map((a) => ({ ...a }))]]),
+  };
+  const context = vm.createContext({
+    localStorage: storage,
+    performance: { now: () => 0 },
+    Date,
+    addEventListener() {},
+    setTimeout(fn, ms) { const id = nextTimer++; timers.set(id, { fn, ms }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+  });
+  const mod = new vm.SourceTextModule(src, { context, identifier: path.join(jsDir, 'boot-snapshot.js') });
+  await mod.link(async (spec) => {
+    if (spec === './util.js') {
+      return new vm.SyntheticModule(['bus'], function () { this.setExport('bus', bus); }, { context });
+    }
+    if (spec === './host-client.js') {
+      return new vm.SyntheticModule(['activeHostID'], function () { this.setExport('activeHostID', () => curHost); }, { context });
+    }
+    if (spec === './state.js') {
+      return new vm.SyntheticModule(['app', 'hostIdentity', 'layoutBlockStatus', 'onLayoutFlush'], function () {
+        this.setExport('app', app);
+        this.setExport('hostIdentity', () => curHost);
+        this.setExport('layoutBlockStatus', () => null);
+        this.setExport('onLayoutFlush', () => {});
+      }, { context });
+    }
+    if (spec === './boot-snapshot-model.js') {
+      return new vm.SyntheticModule(['createBootSnapshotWriter', 'confirmedSnapshotInput', 'agentStructureSig'], function () {
+        this.setExport('createBootSnapshotWriter', (opts) => createBootSnapshotWriter({ ...opts, timers: { setTimeout: context.setTimeout, clearTimeout: context.clearTimeout } }));
+        this.setExport('confirmedSnapshotInput', confirmedSnapshotInput);
+        this.setExport('agentStructureSig', agentStructureSig);
+      }, { context });
+    }
+    throw new Error('unexpected import ' + spec);
+  });
+  await mod.evaluate();
+  const { confirmTerminals, confirmAgents, flushBootSnapshot, bootSnapshotStats } = mod.namespace;
+
+  // 1. Confirm Host A completely and flush.
+  bus.emit('workspace-lists');
+  confirmTerminals('w1');
+  confirmAgents('w1');
+  assert.equal(flushBootSnapshot(), true);
+  assert.ok(storageMap.has('loom.boot.host-a'));
+
+  // 2. WTC-07: streaming status/usage-only agent ticks and unpinned OSC titles schedule zero timers.
+  timers.clear();
+  app.agentsByWs.get('w1')[0].state = 'working';
+  app.agentsByWs.get('w1')[0].usage = { context: 9999 };
+  bus.emit('agents', { wsID: 'w1', hostID: 'host-a' });
+  bus.emit('terminal-title', { hostID: 'host-a', id: 't1', title: 'vim file.js', pinned: false });
+  assert.equal(timers.size, 0, 'non-structural agent ticks and unpinned OSC titles must not wake boot-snapshot timer');
+  assert.equal(bootSnapshotStats().pending, false);
+
+  // Clearing a previously pinned title or structural agent change DOES mark dirty.
+  bus.emit('terminal-title', { hostID: 'host-a', id: 't2', title: 'shell', pinned: false });
+  assert.equal(timers.size, 1, 'clearing a pinned title must schedule boot snapshot update');
+  assert.equal(flushBootSnapshot(), true);
+  timers.clear();
+
+  app.agentsByWs.get('w1').push({ run: 'r2', ws: 'w1', terminal: 't1', context: 'root:/home/u/loom', profile: 'Codex', engine: 'codex', created: '2026-11-05T00:02:00Z' });
+  bus.emit('agents', { wsID: 'w1', hostID: 'host-a' });
+  assert.equal(timers.size, 1, 'adding an agent row must schedule boot snapshot update');
+  assert.equal(flushBootSnapshot(), true);
+
+  // 3. Switch to Host B with unconfirmed catalog: confirming terminals/agents must NOT write Host B snapshot before Host B workspace-lists.
+  curHost = 'host-b';
+  bus.emit('host', 'host-b');
+  bus.emit('workspace');
+  confirmTerminals('w1');
+  confirmAgents('w1');
+  assert.equal(flushBootSnapshot(), false, 'Host B snapshot must stay unconfirmed without Host B workspace-lists');
+  assert.equal(storageMap.has('loom.boot.host-b'), false);
+
+  // Once Host B confirms workspace-lists, Host B writes cleanly.
+  bus.emit('workspace-lists');
+  assert.equal(flushBootSnapshot(), true);
+  assert.ok(storageMap.has('loom.boot.host-b'));
 });

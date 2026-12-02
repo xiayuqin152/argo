@@ -489,3 +489,35 @@ test('works cleanly in non-browser environments without MutationObserver or last
   t1.dispatchEvent({ type: 'pointerup', clientX: 120, clientY: 15 });
   assert.equal(h.mockWindow.listenerCount('resize'), 0);
 });
+
+test('WTC-02: sessionDropTarget caches strip/pane rects per drag session and disposes when drag ends', async () => {
+  const h = await createDragHarness();
+  h.body.classList.add('tab-drag');
+  // 20 consecutive dragover queries across strip & panes should measure rects only once.
+  for (let i = 0; i < 10; i++) {
+    const t = h.ctrl.sessionDropTarget('h1', 40 + i * 5, 15);
+    assert.equal(t?.kind, 'strip');
+    h.ctrl.showSessionDrop(t);
+  }
+  for (let i = 0; i < 10; i++) {
+    const t = h.ctrl.sessionDropTarget('h1', 350 + i * 2, 120);
+    assert.equal(t?.kind, 'pane');
+    h.ctrl.showSessionDrop(t);
+  }
+  // Brief pass over empty area during drag keeps cache alive while body.tab-drag is active.
+  const none = h.ctrl.sessionDropTarget('h1', 900, 900);
+  assert.equal(none, null);
+  h.ctrl.showSessionDrop(none);
+  const again = h.ctrl.sessionDropTarget('h1', 355, 120);
+  assert.equal(again?.kind, 'pane');
+  assert.equal(h.tabsEl.stats.rectReads, 1, 'strip rect read once across entire session drag');
+  assert.equal(h.tabEls[0].stats.rectReads, 1, 'tab rects read once across entire session drag');
+  assert.equal(h.paneB.el.stats.rectReads, 1, 'pane rects read once across entire session drag');
+  assert.equal(h.mockWindow.listenerCount('resize'), 1);
+
+  // Ending the drag clears tab-drag and disposes session drag geometry cleanly.
+  h.body.classList.remove('tab-drag');
+  h.ctrl.showSessionDrop(null);
+  assert.equal(h.mockWindow.listenerCount('resize'), 0, 'resize listener disposed on drag end');
+  assert.equal(h.observers[0].disconnected, true, 'MutationObserver disposed on drag end');
+});

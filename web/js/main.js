@@ -13,7 +13,7 @@ import { workspaceListFailure } from './workspace-failure-model.js';
 import { authFailed, forgetAuthFailure } from './host-auth.js';
 import { startupTarget } from './hosts-model.js';
 import { LAYOUT_LAST_WS, storageSlot } from './host-storage.js';
-import { app, loadUi, saveUiNow, saveSettings, ensureEditorTabs, rememberWorkspace, retryLayoutOwnership, focusRef, stillFocused, stampHost, hostFocused, refreshProjectViews, markProjectViewsStale, projectViewsSettled, removingRoot, layoutSavedBeforeOpen } from './state.js';
+import { app, loadUi, saveUi, saveUiNow, saveSettings, ensureEditorTabs, rememberWorkspace, retryLayoutOwnership, focusRef, stillFocused, stampHost, hostFocused, refreshProjectViews, markProjectViewsStale, projectViewsSettled, removingRoot, layoutSavedBeforeOpen } from './state.js';
 import { loadTerminalList, classifyListError, MAX_AUTO_FAILURES } from './workspace-load.js';
 import { register, installKeys, run as runCommand, runShortcut, keyLabel, shortcutOf } from './commands.js';
 import { toast, modal, closeMenu, closeDialogs, setFocusStealCheck, toastError, setToastWhere, showRecentToasts, dialogOpen, menuOpen } from './ui.js';
@@ -181,6 +181,7 @@ const sashFiles = h('div.col-sash', { role: 'separator', tabindex: '0', 'aria-or
 const settingsEl = h('section#settings', { hidden: true, 'aria-label': '设置' });
 const mainEl = h('div#main', sideEl, sashLeft, center, sashCode, codeEl, sashFiles, fileEl, settingsEl);
 const statusEl = h('footer#statusbar');
+const overlaysEl = document.getElementById('overlays');
 document.getElementById('app').append(titlebar, mainEl, statusEl);
 
 const sideWidth = () => sidebarWidth(app.settings.sidebarWidth ?? app.ui.sizes.sidebar, window.innerWidth);
@@ -188,6 +189,13 @@ function setSidebarWidth(width) {
   app.settings.sidebarWidth = width;
   app.ui.sizes.sidebar = width;
   saveSettings();
+}
+let lastCodeVisible = null;
+function emitCodeVisibility(visible) {
+  visible = !!visible;
+  if (visible === lastCodeVisible) return;
+  lastCodeVisible = visible;
+  bus.emit('code-visibility', visible);
 }
 function applyLayout() {
   const u = app.ui;
@@ -225,7 +233,7 @@ function applyLayout() {
   // view-time decision; u.codeHidden and the saved layout are untouched.
   codeEl.hidden = projects === 0;
   codeEl.classList.toggle('collapsed', !codeVisible);
-  bus.emit('code-visibility', codeVisible);
+  emitCodeVisibility(codeVisible);
   sashCode.hidden = !codeVisible;
   const avail = mainWidth - (u.sidebarHidden ? 0 : sbW);
   // Keep the terminal at its 240px minimum first; only then let the editor
@@ -237,14 +245,39 @@ function applyLayout() {
   if (!refitRaf) refitRaf = requestAnimationFrame(() => { refitRaf = 0; term.refitAll(); });
 }
 let refitRaf = 0;
+let resizeLayoutRaf = 0;
+let dragMainRect = null;
+const getDragMainRect = () => (dragMainRect ||= mainEl.getBoundingClientRect());
 function dragColumn(sash, onMove, onEnd) {
   sash.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     sash.classList.add('drag');
     document.body.classList.add('dragging'); // iframes must not swallow the pointer
+    dragMainRect = mainEl.getBoundingClientRect();
+    let moveRaf = 0;
+    let lastX = e.clientX;
+    let ended = false;
+    const flushMove = () => {
+      moveRaf = 0;
+      if (ended) return;
+      onMove(lastX, getDragMainRect());
+    };
     trackPointer(sash, e, {
-      move: (ev) => { onMove(ev.clientX); applyLayout(); },
-      end: () => { sash.classList.remove('drag'); document.body.classList.remove('dragging'); term.endResizeDrag(); onEnd?.(); saveUiNow(); },
+      move: (ev) => {
+        lastX = ev.clientX;
+        if (!moveRaf) moveRaf = requestAnimationFrame(flushMove);
+      },
+      end: () => {
+        ended = true;
+        if (moveRaf) { cancelAnimationFrame(moveRaf); moveRaf = 0; onMove(lastX, getDragMainRect()); }
+        dragMainRect = null;
+        sash.classList.remove('drag');
+        document.body.classList.remove('dragging');
+        term.endResizeDrag();
+        applyLayout();
+        onEnd?.();
+        saveUiNow();
+      },
     });
   });
 }
@@ -254,27 +287,53 @@ sashLeft.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   sashLeft.classList.add('drag');
   document.body.classList.add('dragging'); // iframes must not swallow the pointer
+  dragMainRect = mainEl.getBoundingClientRect();
   let collapsed = false;
+  let moveRaf = 0;
+  let lastX = e.clientX;
+  let ended = false;
+  const applyLeftMove = () => {
+    moveRaf = 0;
+    if (ended || collapsed) return;
+    const d = sidebarDrag(lastX - getDragMainRect().left);
+    if (d.collapse) { collapsed = true; app.ui.sidebarHidden = true; applyLayout(); return; }
+    app.settings.sidebarWidth = d.width;
+    app.ui.sizes.sidebar = d.width;
+    sideEl.style.setProperty('--sb-w', d.width + 'px');
+    sashLeft.setAttribute('aria-valuenow', String(d.width));
+  };
   trackPointer(sashLeft, e, {
     move: (ev) => {
       if (collapsed) return;
-      const d = sidebarDrag(ev.clientX - mainEl.getBoundingClientRect().left);
-      if (d.collapse) { collapsed = true; app.ui.sidebarHidden = true; applyLayout(); return; }
-      app.settings.sidebarWidth = d.width;
-      app.ui.sizes.sidebar = d.width;
-      sideEl.style.setProperty('--sb-w', d.width + 'px');
-      sashLeft.setAttribute('aria-valuenow', String(d.width));
+      lastX = ev.clientX;
+      if (!moveRaf) moveRaf = requestAnimationFrame(applyLeftMove);
     },
-    end: () => { sashLeft.classList.remove('drag'); document.body.classList.remove('dragging'); term.endResizeDrag(); setSidebarWidth(sideWidth()); applyLayout(); saveUiNow(); },
+    end: () => {
+      ended = true;
+      if (moveRaf) { cancelAnimationFrame(moveRaf); moveRaf = 0; if (!collapsed) applyLeftMove(); }
+      dragMainRect = null;
+      sashLeft.classList.remove('drag'); document.body.classList.remove('dragging'); term.endResizeDrag(); setSidebarWidth(sideWidth()); applyLayout(); saveUiNow();
+    },
   });
 });
 sashLeft.addEventListener('dblclick', () => { setSidebarWidth(SIDEBAR_WIDTH.reset); applyLayout(); saveUiNow(); });
-dragColumn(sashCode, (x) => {
-  const r = mainEl.getBoundingClientRect();
-  const left = r.left + (app.ui.sidebarHidden ? 0 : sideWidth());
-  app.ui.sizes.code = Math.min(0.8, Math.max(0.2, (r.right - x) / (r.right - left)));
+dragColumn(sashCode, (x, r) => {
+  const sbW = app.ui.sidebarHidden ? 0 : sideWidth();
+  const avail = r.width - sbW;
+  const left = r.left + sbW;
+  app.ui.sizes.code = Math.min(0.8, Math.max(0.2, (r.right - x) / Math.max(1, r.right - left)));
+  const minCode = Math.min(280, Math.max(200, avail - 240));
+  codeEl.style.setProperty('--code-w', Math.round(Math.max(minCode, avail * app.ui.sizes.code)) + 'px');
+  sashCode.setAttribute('aria-valuenow', String(Math.round(app.ui.sizes.code * 100)));
 });
-dragColumn(sashFiles, (x) => { app.settings.filesPanelWidth = Math.max(220, Math.min(520, mainEl.getBoundingClientRect().right - x)); }, () => { saveSettings(); });
+dragColumn(sashFiles, (x, r) => {
+  const sbW = app.ui.sidebarHidden ? 0 : sideWidth();
+  const maxW = Math.min(520, r.width - sbW - 240);
+  const w = Math.max(220, Math.min(maxW, r.right - x));
+  app.settings.filesPanelWidth = w;
+  fileEl.style.setProperty('--files-w', Math.round(w) + 'px');
+  sashFiles.setAttribute('aria-valuenow', String(Math.round(w)));
+}, () => { saveSettings(); });
 sashFiles.addEventListener('keydown', (e) => { const d = { ArrowLeft: 16, ArrowRight: -16 }[e.key]; if (!d) return; e.preventDefault(); app.settings.filesPanelWidth = Math.max(220, Math.min(520, (app.settings.filesPanelWidth || 300) + d)); saveSettings(); applyLayout(); });
 sashLeft.addEventListener('keydown', (e) => {
   const d = { ArrowLeft: -16, ArrowRight: 16 }[e.key];
@@ -290,7 +349,10 @@ sashCode.addEventListener('keydown', (e) => {
   app.ui.sizes.code = Math.min(0.8, Math.max(0.2, app.ui.sizes.code + d));
   applyLayout(); saveUiNow();
 });
-window.addEventListener('resize', () => applyLayout());
+window.addEventListener('resize', () => {
+  dragMainRect = null;
+  if (!resizeLayoutRaf) resizeLayoutRaf = requestAnimationFrame(() => { resizeLayoutRaf = 0; applyLayout(); });
+});
 
 // A VS Code workbench focuses itself while it boots. If the pointer is not over
 // the code panel and the user did not Tab into it, that focus was not asked
@@ -349,7 +411,13 @@ let bootTerminals = null;
 // Boot-only (N2): early io sockets for the terminals the saved layout shows.
 // The first list decides: the panes take theirs, the rest are closed.
 let bootEarly = [];
-function closeBootEarly() { for (const s of bootEarly) s.close(); bootEarly = []; }
+let bootEarlyHost = null;
+function closeBootEarly() { for (const s of bootEarly) s.close(); bootEarly = []; bootEarlyHost = null; }
+// Warm-boot snapshot hydration is provisional until live /api/workspaces lands
+// for that host (listsRead.has(hostID)). While provisional, terminal reconcile
+// stays non-destructive and editor defaults wait for authoritative root.git.
+let bootProvisional = null;
+const isBootProvisional = (hostID, wsId) => !!bootProvisional && bootProvisional.hostID === hostID && bootProvisional.wsId === wsId && !listsRead.has(hostID);
 let termListCycle = null;
 let termListCycleWs = null;
 let termListRetryTimer = 0;
@@ -390,7 +458,7 @@ function initEditorStates(ws) {
   if (hasCap(CAP.editor)) ensureEditorTabs(ws);
 }
 
-async function loadWorkspaceTerminals(id, my, { announce = true, resetCycle = false, revisit = false, keep = false, prefetched = null, savePrefetched = true } = {}) {
+async function loadWorkspaceTerminals(id, my, { announce = true, resetCycle = false, revisit = false, keep = false, prefetched = null, savePrefetched = true, provisional = false } = {}) {
   if (!id || my !== wsSeq || app.wsId !== id) return false;
   // The list belongs to the host the switch began on: bind the request so a
   // host move while it waits cannot read another host's terminals.
@@ -402,7 +470,7 @@ async function loadWorkspaceTerminals(id, my, { announce = true, resetCycle = fa
   // hover prefetch read (N5). FT63-01: a re-read of the workspace on screen
   // (`keep`) leaves its live panes in place the same way. Otherwise the area
   // says it is confirming the list.
-  if (!(revisit && (term.showVisited(id) || (prefetched && term.showPrefetched(prefetched, { save: savePrefetched })))) && !(keep && term.holdWorkspace())) term.beginWorkspace({
+  if (!(revisit && (term.showVisited(id) || (prefetched && term.showPrefetched(prefetched, { save: savePrefetched && !provisional, prune: !provisional })))) && !(keep && term.holdWorkspace())) term.beginWorkspace({
     state: 'loading',
     message: linkUnknown()
       ? '等待远程连接恢复。终端不会因为这个页面关闭或连接断开而结束。'
@@ -413,7 +481,9 @@ async function loadWorkspaceTerminals(id, my, { announce = true, resetCycle = fa
   // Boot already asked for this workspace's list while health and the
   // workspace list were in flight. Use that answer for the first attempt;
   // retries always read live (W5).
-  let firstRead = bootTerminals && bootTerminals.id === id && bootTerminals.hostID === hostID ? bootTerminals.promise : null;
+  const hasBootRead = bootTerminals && bootTerminals.id === id && bootTerminals.hostID === hostID;
+  let firstRead = hasBootRead ? bootTerminals.promise : null;
+  const readStartedAt = hasBootRead && Number.isFinite(bootTerminals.startedAt) ? bootTerminals.startedAt : Date.now();
   if (firstRead) bootTerminals = null;
   const res = await loadTerminalList({
     wsId: id,
@@ -457,7 +527,8 @@ async function loadWorkspaceTerminals(id, my, { announce = true, resetCycle = fa
     return false;
   }
   const inPlace = term.workspaceSettling();
-  const shown = term.showWorkspace(res.list);
+  const stillProvisional = provisional && isBootProvisional(hostID, id);
+  const shown = term.showWorkspace(res.list, { save: !stillProvisional, prune: !stillProvisional, startedAt: readStartedAt });
   // The visible panes took their early streams; the rest are guesses the
   // list did not confirm (N2).
   closeBootEarly();
@@ -467,9 +538,10 @@ async function loadWorkspaceTerminals(id, my, { announce = true, resetCycle = fa
     if (announce) toast(message, 'err');
     return false;
   }
-  confirmTerminals(id);
+  if (stillProvisional && bootProvisional) bootProvisional.terminalsReady = true;
+  confirmTerminals(id, hostID);
   agents.showWorkspace();
-  void refreshLaunches(id);
+  void refreshLaunches(id, hostID);
   // The list arrived: redraw the context it fills. This is a refresh, not a
   // navigation; the user may have opened settings since the switch began.
   // A revisit was corrected in place and is already drawn.
@@ -572,21 +644,35 @@ function focusHere() {
 }
 // N5: hovering another workspace's row (or one of its Agent rows) reads its
 // terminal list and opens the io streams the switch would show first.
+let prefetchHost = null;
 const prefetch = new WsPrefetch({
-  fetchList: (ws) => api.terminals(ws),
+  fetchList: (ws) => {
+    const hostID = activeHostID();
+    prefetchHost = hostID;
+    return apiFor(hostID).terminals(ws).then((list) => (hostFocused(hostID) ? list : null));
+  },
   targets: (t, list) => {
+    const hostID = t.hostID || prefetchHost || activeHostID();
+    if (!hostFocused(hostID) || document.visibilityState === 'hidden' || linkUnknown(hostID) || t.ws === app.wsId) return [];
     const ws = app.workspaces.find((w) => w.id === t.ws);
     if (!ws) return [];
-    const ui = loadUi(t.ws);
+    const ui = loadUi(t.ws, hostID);
     const ctx = contextExists(ws, ui.ctx) ? ui.ctx : firstContext(ws);
-    return visibleTerminals({ target: t, list, ui, ctx }).filter((id) => !term.hasPane(id));
+    return visibleTerminals({ target: t, list, ui, ctx }).filter((id) => !term.hasPane(id, hostID));
   },
-  openSocket: (id) => openEarly(terminalIoPath(id)),
-  blocked: (t) => document.visibilityState === 'hidden' || linkUnknown() || t.ws === app.wsId || !app.workspaces.some((w) => w.id === t.ws),
+  openSocket: (id) => {
+    const hostID = prefetchHost || activeHostID();
+    if (!hostFocused(hostID) || document.visibilityState === 'hidden' || linkUnknown(hostID)) return null;
+    return openEarly(terminalIoPath(id), client(hostID));
+  },
+  blocked: (t) => {
+    const hostID = t.hostID || activeHostID();
+    return !hostFocused(hostID) || document.visibilityState === 'hidden' || linkUnknown(hostID) || t.ws === app.wsId || !app.workspaces.some((w) => w.id === t.ws);
+  },
 });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { prefetch.leave(); prefetch.cancel(); } });
 
-async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNavigation(), valid = () => true, bootPrefetched = null } = {}) {
+async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNavigation(), valid = () => true, bootPrefetched = null, provisional = false } = {}) {
   if (!intent() || !valid()) return false;
   sidebar.revealWorkspace(id);
   closeMenu();
@@ -621,7 +707,7 @@ async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNa
   // this request waits for a free connection (a whole round trip) and focus,
   // which follows the list, waits with it. It is the switch's critical path.
   let terminalsLoading = null;
-  if (id) terminalsLoading = loadWorkspaceTerminals(id, my, { resetCycle: true, revisit: !linkUnknown(), prefetched: prefetched || bootPrefetched, savePrefetched: !bootPrefetched || !!prefetched });
+  if (id) terminalsLoading = loadWorkspaceTerminals(id, my, { resetCycle: true, revisit: !linkUnknown(), prefetched: prefetched || bootPrefetched, savePrefetched: !bootPrefetched || !!prefetched, provisional });
   const revisit = term.workspaceSettling();
   listRead = id ? { id, done: terminalsLoading } : null;
   bus.emit('workspace');
@@ -631,13 +717,13 @@ async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNa
   code.dropOtherWorkspaces(id);
   const ws = app.ws;
   const want = app.ui.ctx;
-  initEditorStates(ws);
-  collapseEditorWhenNarrow(app.ui, window.innerWidth, app.editorChosen);
+  if (!provisional) initEditorStates(ws);
+  if (!provisional || app.ui.editorTabs) collapseEditorWhenNarrow(app.ui, window.innerWidth, app.editorChosen);
   applyLayout();
   // Show the selected context and VS Code while the terminal list is being
   // confirmed; loadWorkspaceTerminals already put the terminal area in that
   // explicit loading state, or drew a revisit's live panes.
-  if (want) switchContext(want, { force: true, intent });
+  if (want) switchContext(want, { force: true, intent, ...(provisional ? { save: false } : {}) });
   else { app.ui.ctx = null; term.showContext(null); code.show(); sidebar.render(); }
   // A revisit's panes are live: the keyboard goes there now, not after the read.
   if (revisit && focus) focusHere();
@@ -648,7 +734,7 @@ async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNa
 // `passive` marks a redraw after a data refresh (the terminal list arrived, the
 // current context vanished): the user asked to go nowhere, so the settings page
 // they may have opened in the meantime stays.
-function switchContext(ctx, { force = false, focus = false, passive = false, intent = null } = {}) {
+function switchContext(ctx, { force = false, focus = false, passive = false, intent = null, save = true } = {}) {
   if (!passive) {
     intent ||= beginNavigation();
     if (!intent()) return false;
@@ -662,7 +748,7 @@ function switchContext(ctx, { force = false, focus = false, passive = false, int
   }
   const t0 = performance.now();
   app.ui.ctx = ctx;
-  saveUiNow();
+  if (changed && save) (typeof saveUi === 'function' ? saveUi : saveUiNow)();
   touchMru(app.wsId, ctx);
   term.showContext(ctx);
   code.show();
@@ -738,6 +824,7 @@ function queueWatchIndex(ctx) { pendingWatchIndexCtx = ctx; flushWatchIndex(); }
 const rereadWorkspaces = debounce(() => { refreshProjectViews().catch(() => { /* the next frame or switch reads again */ }); }, 150);
 async function refreshGit(roots) {
   await projectViewsSettled();
+  const hostID = activeHostID();
   const ws = app.ws;
   if (!ws) return;
   if (!roots) {
@@ -747,8 +834,8 @@ async function refreshGit(roots) {
   roots = roots.filter((p) => ws.roots.some((r) => r.path === p) && !removingRoot(p));
   if (!roots.length) return;
   try {
-    const res = await api.gitStatus(ws.id, roots);
-    if (app.ws !== ws) return;
+    const res = await apiFor(hostID).gitStatus(ws.id, roots);
+    if (!hostFocused(hostID) || app.ws !== ws) return;
     for (const e of applyGitStatus(app.git, res)) toastError('', { message: gitErrorText(e), detail: e.detail }, { kind: 'warn' });
     sidebar.render();
     bus.emit('git');
@@ -762,11 +849,12 @@ function applyIndex(read, list) {
   return list.some((x) => x.state === 'indexing') ? 1500 : null;
 }
 const indexPoller = createVisiblePoller({
-  isVisible: () => !document.hidden && !!indexNext,
+  isVisible: () => !document.hidden && !!indexNext && stillFocused(indexNext.focus),
   load: () => {
     const read = indexNext;
+    if (!read || !stillFocused(read.focus)) return Promise.resolve({ read: null, list: [] });
     indexRead = read;
-    return api.indexStatus(read.wsID, read.roots).then((list) => ({ read, list }));
+    return apiFor(read.focus.hostID).indexStatus(read.wsID, read.roots).then((list) => ({ read, list }));
   },
   onData: ({ read, list }) => applyIndex(read, list),
   onError: () => applyIndex(indexRead, []),
@@ -788,6 +876,23 @@ function refreshIndex(ctx) {
 }
 bindPageVisibility(indexPoller);
 indexPoller.start();
+// Retire host-scoped pollers, watch debounces, prefetch sockets, and provisional
+// boot state synchronously when moving to another host so Host A IDs/paths can
+// never leak onto Host B.
+bus.on('host', () => {
+  indexSeq++;
+  indexNext = null;
+  indexRead = null;
+  indexPoller.pause();
+  pendingWatchGit.clear();
+  pendingWatchIndexCtx = null;
+  prefetch.leave();
+  prefetch.cancel();
+  prefetchHost = null;
+  bootTerminals = null;
+  closeBootEarly();
+  bootProvisional = null;
+});
 
 // ---------- linkage (v1.5) ----------
 const bridgeHandlers = {
@@ -1074,7 +1179,7 @@ function toggleCode(force) {
   app.ui.codeHidden = !show;
   saveUiNow();
   applyLayout();
-  bus.emit('code-visibility', show);
+  emitCodeVisibility(show);
   code.show();
   return true;
 }
@@ -1100,7 +1205,7 @@ function setCodeFocus(on) {
     files.setRightPanel('editor');
     saveUiNow();
     applyLayout();
-    bus.emit('code-visibility', true);
+    emitCodeVisibility(true);
     bus.emit('code-focus', true);
     code.show();
     askEditor();
@@ -1124,7 +1229,7 @@ function setCodeFocus(on) {
   if (back.sidebarHidden !== undefined) app.ui.sidebarHidden = back.sidebarHidden;
   saveUiNow();
   applyLayout();
-  bus.emit('code-visibility', !app.ui.codeHidden);
+  emitCodeVisibility(!app.ui.codeHidden);
   bus.emit('code-focus', false);
   requestAnimationFrame(() => {
     if (back?.terminal) { term.focusCurrent(); return; }
@@ -1777,8 +1882,11 @@ const moveSuperseded = (seq) => seq !== moveSeq && seq !== committedSeq;
 // one workspace. Programmatic layout/focus work does not cancel its own intent.
 // Only the exact modal surface owned by that intent keeps its own interaction.
 for (const ev of ['pointerdown', 'keydown']) window.addEventListener(ev, (e) => {
-  const owner = e.target?.closest?.('.backdrop')?.navigationIntent;
-  if (e.isTrusted && !owner?.()) { userMoved = true; beginNavigation(); }
+  if (!e.isTrusted) return;
+  const owner = (typeof overlaysEl === 'undefined' || !overlaysEl || overlaysEl.childElementCount > 0)
+    ? e.target?.closest?.('.backdrop')?.navigationIntent
+    : null;
+  if (!owner?.()) { userMoved = true; beginNavigation(); }
 }, true);
 
 // Capabilities, home directory and editor state of one host. Read when the page
@@ -1975,6 +2083,10 @@ bus.on('hosts', () => {
 // page, if it was the focused one) are handled by the 'hosts' listener above.
 bus.on('hosts-removed', (ids) => {
   for (const id of ids) {
+    if (prefetchHost === id) { prefetch.leave(); prefetch.cancel(); prefetchHost = null; }
+    if (bootEarlyHost === id) closeBootEarly();
+    if (bootTerminals?.hostID === id) bootTerminals = null;
+    if (bootProvisional?.hostID === id) bootProvisional = null;
     agents.retireHost(id);
     term.closeHost(id);
     browser.retireHost(id);
@@ -2033,9 +2145,10 @@ const ready = (async () => {
     // moment (F6). Outside the shell linkUnknown() is false, so the web UI keeps
     // the extra round-trip saving.
     if (bootWs && !linkUnknown(hostID)) {
-      bootTerminals = { hostID, id: bootWs, promise: apiFor(hostID).terminals(bootWs) };
+      bootTerminals = { hostID, id: bootWs, startedAt: Date.now(), promise: apiFor(hostID).terminals(bootWs) };
       bootTerminals.promise.catch(() => { /* loadTerminalList reports it */ });
       // Start the saved visible panes beside their list read, on that same host.
+      bootEarlyHost = hostID;
       bootEarly = visibleTerminalIds(loadUi(bootWs, hostID))
         .map((id) => openEarly(terminalIoPath(id), client(hostID))).filter(Boolean);
     }
@@ -2123,9 +2236,13 @@ const ready = (async () => {
       hydrated = true;
     }
     if (app.workspaces.some((w) => w.id === bootWs)) {
-      const snapTerms = bootSnapshotTerminals(bootSnap, loadUi(bootWs, bootHost));
-      if (snapTerms) bootOpening = switchWorkspace(bootWs, null, { intent: navigationIntent(), bootPrefetched: snapTerms });
-      else if (hydrated) sidebar.render();
+      const savedUi = loadUi(bootWs, bootHost);
+      const snapTerms = bootSnapshotTerminals(bootSnap, savedUi);
+      if (snapTerms) {
+        const provisional = hydrated && !listsRead.has(bootHost);
+        if (provisional) bootProvisional = { hostID: bootHost, wsId: bootWs, savedCtx: savedUi.ctx || null, terminalsReady: false };
+        bootOpening = switchWorkspace(bootWs, null, { intent: navigationIntent(), bootPrefetched: snapTerms, provisional });
+      } else if (hydrated) sidebar.render();
     } else if (hydrated) sidebar.render();
   }
   initDiskBanner();
@@ -2167,10 +2284,43 @@ const ready = (async () => {
       applyHostResources(initial);
     }
   }
+  function finishProvisionalBoot() {
+    const p = bootProvisional;
+    if (!p || !listsRead.has(p.hostID)) return false;
+    bootProvisional = null;
+    if (activeHostID() !== p.hostID || app.wsId !== p.wsId || !app.ws) return false;
+    if (p.savedCtx && !userMoved && app.ui.ctx !== p.savedCtx && contextExists(app.ws, p.savedCtx)) {
+      app.ui.ctx = p.savedCtx;
+    }
+    initEditorStates(app.ws);
+    collapseEditorWhenNarrow(app.ui, window.innerWidth, app.editorChosen);
+    applyLayout();
+    code.show();
+    if (!contextExists(app.ws, app.ui.ctx)) {
+      const nextCtx = firstContext(app.ws);
+      if (nextCtx) switchContext(nextCtx, { force: true, passive: true });
+      else { app.ui.ctx = null; term.showContext(null); }
+    } else if (app.ui.ctx) {
+      const { name, sub } = contextLabel(app.ws, app.ui.ctx);
+      const title = `${name}${sub ? ' · ' + sub : ''} — ${app.ws.name}`;
+      setTitle(`${title} — Argo`);
+      titlebar.textContent = title;
+      watchContext(app.ui.ctx);
+      if (p.savedCtx && !userMoved && app.ui.ctx === p.savedCtx) {
+        term.showContext(app.ui.ctx);
+      }
+    }
+    if (p.terminalsReady) term.reconcileWorkspace();
+    else if (app.ui.editorTabs) saveUi();
+    sidebar.render();
+    return true;
+  }
+  bus.on('workspace-lists', finishProvisionalBoot);
   const bootCached = !!restore;
   const listsLoaded = !bootDown && !bootCached && await wsListRead;
   if (!bootCached && !listsLoaded) agents.syncWorkspaces();
-  if (bootOpening && activeHostID() === bootHost && app.ws) {
+  const finalizedProvisional = listsLoaded && finishProvisionalBoot();
+  if (bootOpening && !finalizedProvisional && activeHostID() === bootHost && app.ws) {
     if (!contextExists(app.ws, app.ui.ctx)) {
       const nextCtx = firstContext(app.ws);
       if (nextCtx) switchContext(nextCtx, { force: true, passive: true });

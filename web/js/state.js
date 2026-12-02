@@ -219,8 +219,9 @@ export const layoutSavedBeforeOpen = (wsId, hostID = activeHostID()) => savedBef
 
 export function loadUi(wsId, hostID = activeHostID()) {
   if (layoutBlock) return defaultUi();
+  const storedAt = savedAtOf(hostID, wsId);
   const opened = savedBeforeOpen.bound(hostID);
-  if (!opened.has(wsId)) opened.set(wsId, savedAtOf(hostID, wsId));
+  if (!opened.has(wsId)) opened.set(wsId, storedAt);
   const key = storageSlot(LAYOUT_WS, hostID, wsId);
   const stored = store.get(key, null);
   const d = defaultUi();
@@ -235,6 +236,12 @@ export function loadUi(wsId, hostID = activeHostID()) {
   ui.editorState = UI_VERSION;
   ui.editorTabs = sanitizeEditorTabs(saved.editorTabs);
   ui.floatingTerminal = sanitizeFloatingTerminal(saved.floatingTerminal);
+  // Seed write state for an already up-to-date record so unchanged boots and
+  // switches skip redundant localStorage writes and full-host native IPC scans.
+  const wkey = workspaceKey(hostID, wsId);
+  if (stored.editorState === UI_VERSION && !layoutWriteState.has(wkey)) {
+    layoutWriteState.set(wkey, { fingerprint: layoutFingerprint(persistableUi(ui)), at: storedAt });
+  }
   return ui;
 }
 
@@ -273,12 +280,21 @@ export function persistUi(hostID, wsId, ui, at = Date.now()) {
   if (previous && previous.fingerprint === fingerprint && !failedNativeWrites.has(key) && storedAt <= previous.at) {
     return true;
   }
-  if (!store.set(storageSlot(LAYOUT_WS, hostID, wsId), ui)) {
+  const slot = storageSlot(LAYOUT_WS, hostID, wsId);
+  if (store.unreadable(slot)) {
     // The last successful record and timestamp stay untouched.
-    const message = store.unreadable(storageSlot(LAYOUT_WS, hostID, wsId))
-      ? '这个工作区保存的布局无法读取，原记录保持不变，本页的布局改动不会保存'
-      : '浏览器拒绝保存布局（存储空间不足或被禁用），上次保存仍然保留';
-    bus.emit('layout-save-error', { hostID, wsId, message });
+    bus.emit('layout-save-error', { hostID, wsId, message: '这个工作区保存的布局无法读取，原记录保持不变，本页的布局改动不会保存' });
+    return false;
+  }
+  let wrote = false;
+  if (typeof store.setRaw === 'function') {
+    wrote = store.setRaw(slot, fingerprint);
+  } else {
+    try { localStorage.setItem(slot, fingerprint); wrote = true; } catch { wrote = false; }
+  }
+  if (!wrote) {
+    // The last successful record and timestamp stay untouched.
+    bus.emit('layout-save-error', { hostID, wsId, message: '浏览器拒绝保存布局（存储空间不足或被禁用），上次保存仍然保留' });
     return false;
   }
   store.set(storageSlot(LAYOUT_SAVED_AT, hostID, wsId), at);

@@ -585,7 +585,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 
 /* ---------- center: terminal area ---------- */
 #center { flex: 1; min-width: 240px; display: flex; flex-direction: column; background: var(--surface-canvas); position: relative; }
-.tabbar { height: var(--density-chrome); flex: none; display: flex; align-items: stretch; background: var(--surface-chrome); border-bottom: 1px solid var(--seam); min-width: 0; }
+.tabbar { height: var(--density-chrome); flex: none; display: flex; align-items: stretch; background: var(--surface-chrome); border-bottom: 1px solid var(--seam); min-width: 0; contain: layout paint style; }
 .tabs { display: flex; align-items: stretch; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; min-width: 0; flex: 0 1 auto; }
 .tabs::-webkit-scrollbar { display: none; }
 .tabs.fade-start { mask-image: linear-gradient(90deg, #0000, #000 1.5rem); }
@@ -615,14 +615,14 @@ button.agent-background-state { background: transparent; cursor: pointer; }
    their own; grey while the link, and so the state, is unknown). Only a tab
    waiting for an answer gets the wash. */
 .tab.unread { --tab-news: var(--agent-done); }
-.tab.unread:has(.st.waiting) { --tab-news: var(--agent-question); }
-.tab.unread:has(.st.error) { --tab-news: var(--agent-error); }
+.tab.unread[data-agent-st="waiting"] { --tab-news: var(--agent-question); }
+.tab.unread[data-agent-st="error"] { --tab-news: var(--agent-error); }
 .tab.unread.cmd-ok { --tab-news: var(--status-ok); }     /* EX1-06: a plain shell's long command */
 .tab.unread.cmd-fail { --tab-news: var(--status-bad); }
-.tab.unread:has(.st.unknown) { --tab-news: var(--status-unknown); }
+.tab.unread[data-agent-st="unknown"] { --tab-news: var(--status-unknown); }
 .tab.unread .st { border-radius: 9999px; box-shadow: 0 0 0 1.5px var(--card), 0 0 0 3px var(--tab-news); }
 .tab .bell { color: var(--tab-news); width: 12px; height: 12px; }
-.tab:has(.st.waiting)::before { content: ""; position: absolute; inset: 0; background: color-mix(in srgb, var(--agent-question) 10%, transparent); pointer-events: none; }
+.tab[data-agent-st="waiting"]::before { content: ""; position: absolute; inset: 0; background: color-mix(in srgb, var(--agent-question) 10%, transparent); pointer-events: none; }
 .tab .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tab > .logo { width: 12px; height: 12px; flex: none; margin-right: 4px; }
 .tab[aria-selected="false"] > .logo { opacity: .7; }
@@ -645,9 +645,9 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .tab .st-btn:hover { background: color-mix(in oklab, var(--accent) 50%, transparent); }
 @container tab (max-width: 140px) {
   /* Give the title room; the Lead mark and ×N stay. */
-  .tab > .plan-chip, .tab > .continue-chip, .tab:has(.agent-lead) > .logo { display: none; }
+  .tab > .plan-chip, .tab > .continue-chip, .tab.has-lead > .logo { display: none; }
   .tabs .tab > .agent-lead { padding-right: 2px; padding-left: 2px; }
-  .tab:has(.agent-lead) > .st-btn { width: 12px; }
+  .tab.has-lead > .st-btn { width: 12px; }
 }
 /* In-place tab rename (Orca-style; replaces the old centered prompt). */
 .tab .tab-rename { flex: 1; min-width: 0; height: 22px; padding: 0 4px; border-radius: var(--radius-xs); border: 1px solid var(--input);
@@ -678,7 +678,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .tabbar .tools { display: flex; align-items: center; gap: 2px; padding: 0 6px; }
 .term-body { flex: 1; min-height: 0; position: relative; }
 .ctx-space { position: absolute; inset: 0; }
-.term-tabview { position: absolute; inset: 0; display: flex; contain: layout style; }
+.term-tabview { position: absolute; inset: 0; display: flex; contain: layout paint style; }
 .split { display: flex; flex: 1; min-width: 0; min-height: 0; }
 .split.v { flex-direction: column; }
 .split-child { display: flex; min-width: 0; min-height: 0; }
@@ -744,7 +744,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 .floating-terminal-message { align-self: center; padding: 12px; font-size: var(--fs-md); color: var(--muted-foreground); }
 .pane.drop-target { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ring) 50%, transparent); }
 .pane-head { height: var(--pane-head-h); flex: none; display: flex; align-items: center; gap: 6px; padding: 0 6px 0 10px; border-bottom: 1px solid var(--seam);
-  font-size: var(--fs-md); color: var(--muted-foreground); user-select: none; min-width: 0; }
+  font-size: var(--fs-md); color: var(--muted-foreground); user-select: none; min-width: 0; contain: layout style; }
 .pane.focused .pane-head .nm { color: var(--foreground); }
 .pane-head .nm { flex: 0 1 auto; min-width: 14px; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); font-weight: 500; }
 /* WOW-06: why the Agent needs you, beside its CLI name (the .needs-you look). */
@@ -911,12 +911,12 @@ button.agent-background-state { background: transparent; cursor: pointer; }
   .pane-head .pane-model { display: none; }
   .pane-head .pane-bcast-hint { padding: 0 3px; font-size: var(--fs-xs); }
   /* A narrow Agent pane gives the exclusion hint all the room it needs. */
-  .pane-head:has(.pane-bcast-hint:not([hidden])) .pane-logo,
-  .pane-head:has(.pane-bcast-hint:not([hidden])) .st,
-  .pane-head:has(.pane-bcast-hint:not([hidden])) .nm,
-  .pane-head:has(.pane-bcast-hint:not([hidden])) .dir,
-  .pane-head:has(.pane-bcast-hint:not([hidden])) .pane-tag,
-  .pane-head:has(.pane-bcast-hint:not([hidden])) .acts { display: none; }
+  .pane-head.bcast-excluded .pane-logo,
+  .pane-head.bcast-excluded .st,
+  .pane-head.bcast-excluded .nm,
+  .pane-head.bcast-excluded .dir,
+  .pane-head.bcast-excluded .pane-tag,
+  .pane-head.bcast-excluded .acts { display: none; }
   .pane-usage { max-width: 64px; padding: 0 4px; }
   .pane-usage .ctx-meter { margin-left: 4px; }
   .pane-usage .usage-full { display: none; }
@@ -942,7 +942,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
   /* TerminalPane sets this wrapper's display inline; the tooltip still has the path. */
   .pane-head .pane-logo { display: none !important; }
 }
-.xterm-host { flex: 1; min-height: 0; overflow: hidden; position: relative; }
+.xterm-host { flex: 1; min-height: 0; overflow: hidden; position: relative; contain: strict; }
 /* TM-08: 「新输出」 while reading scrollback; left of xterm's scrollbar, over the last rows. */
 .term-newout { position: absolute; right: 22px; bottom: 10px; z-index: 9; display: inline-flex; align-items: center; gap: 3px;
   height: 22px; padding: 0 8px 0 5px; border: 1px solid var(--border); border-radius: var(--radius-md);

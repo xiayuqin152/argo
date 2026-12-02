@@ -419,3 +419,87 @@ test('visibleLinks deduplicates unclipped wrapped paragraphs, excludes out-of-vi
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('WTC-05: linkLine avoids per-cell walks on plain rows, preserves CJK/combining coords, and visibleLinks batches path + commit probes', async () => {
+  const root = fs.mkdtempSync(path.join(os.homedir(), 'wtc05-links-'));
+  let pPlain, pWide, pBatch;
+  try {
+    // 1. Plain wrapped paragraph hover with realApi does zero getCell calls when no link matches.
+    const plain = 'plain output without any links '.repeat(12);
+    pPlain = await fixture(plain, { cols: 40, rows: 12, realApi: true });
+    pPlain.stats.cells = 0;
+    const resPlain = pPlain.probe.lineLinks(1);
+    assert.equal(resPlain.now.length, 0);
+    assert.equal(resPlain.all, null);
+    assert.equal(pPlain.stats.cells, 0, 'plain row hover must not walk individual cells');
+
+    // 2. CJK + combining grapheme + emoji before URL produces exact 1-based cell range
+    // matching the reference per-cell walk.
+    const comb = '中é😀 ' + URI;
+    pWide = await fixture(comb, { cols: 60, rows: 5, realApi: true });
+    const wideLink = pWide.probe.lineLinks(1).now.find((l) => l.text === URI);
+    assert.ok(wideLink);
+    // Compute expected coordinates via reference cell walk on row 0.
+    const refLine = pWide.buf.getLine(0);
+    let refStr = '';
+    const refCells = [];
+    for (let x = 0; x < 60; x++) {
+      const c = refLine.getCell(x);
+      if (!c || c.getWidth() === 0) continue;
+      const ch = c.getChars() || ' ';
+      for (let k = 0; k < ch.length; k++) refCells.push({ x: x + 1, y: 1 });
+      refStr += ch;
+    }
+    const idx = refStr.indexOf(URI);
+    assert.deepEqual({ ...wideLink.range.start }, refCells[idx]);
+    assert.deepEqual({ ...wideLink.range.end }, refCells[idx + URI.length - 1]);
+
+    // 3. 20 unwrapped lines each with a file path and a commit sha fire <=1 pathRoutes and <=1 probeCommits.
+    const { findCommitTokens } = await import('../../js/linkage.js');
+    let batchPathCalls = 0, batchCommitCalls = 0;
+    const BatchedProbe = vm.runInNewContext('class BatchedProbe {\n'
+      + part('  urlAtEvent(ev) {', '  // FT69-03:')
+      + part('  linkLine(y) {', '  // Path tokens of a line')
+      + part('  pathLinks(toks, cells) {', '  // EX1-08: the links a click')
+      + part('  // EX1-08: the links a click', '  dispose(')
+      + '}\nBatchedProbe', {
+      findUrls, findPathTokens, findCommitTokens, isHttpUrl, linkProviders: [],
+      terminalCommitLinks: () => null, leaveImage() {}, resolveTermPath, isMac: false,
+      app: { home: os.homedir() }, setTimeout, clearTimeout, MAX_COMMITS: 60,
+      openCommitMenu() {}, commitHint: (c) => c.sha,
+      pathRoutes: async (files) => {
+        batchPathCalls++;
+        return files.map((file) => (file && fs.existsSync(file.path) ? 'edit' : null));
+      },
+      probeCommits: async (_src, tokens) => {
+        batchCommitCalls++;
+        return new Map(tokens.map((tok) => [tok, { sha: tok + '00000000000000000000000000000000', title: 'commit ' + tok }]));
+      },
+      openPathMenu() {},
+    });
+    const lines = [];
+    for (let i = 0; i < 20; i++) {
+      const f = `src/f${i}.js`;
+      const abs = path.join(root, f);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, '// ok\n');
+      const sha = (0xabcdef00 + i).toString(16);
+      lines.push(`see ${f} at ${sha}`);
+    }
+    pBatch = await fixture(lines.join('\r\n'), { cols: 80, rows: 24, realApi: true });
+    const bp = new BatchedProbe();
+    bp.term = pBatch.probe.term;
+    bp.host = pBatch.probe.host;
+    bp.info = { cwd: root };
+    bp.hostID = 'fixture'; bp.ws = 'fixture'; bp.id = 'fixture'; bp.ctx = 'fixture-context';
+    const vis = await bp.visibleLinks(1500);
+    assert.equal(batchPathCalls, 1, '20 lines must batch into 1 pathRoutes call');
+    assert.equal(batchCommitCalls, 1, '20 lines must batch into 1 probeCommits call');
+    assert.equal(vis.links.length, 40, 'all 20 paths and 20 commits resolved');
+  } finally {
+    pPlain?.dispose();
+    pWide?.dispose();
+    pBatch?.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

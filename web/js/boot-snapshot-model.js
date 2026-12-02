@@ -132,14 +132,33 @@ export function bootSnapshotTerminals(snapshot, ui) {
   }));
 }
 
+// Lightweight structural signature of the Agent rows stored in a boot snapshot
+// (the 6 whitelisted fields only). Streaming status/usage/unread/plan ticks
+// produce the same signature, avoiding unnecessary 2 s timer wakeups and 64 KiB
+// JSON.stringify churn in boot-snapshot.js.
+export function agentStructureSig(list, wsId) {
+  if (!Array.isArray(list) || !list.length) return '';
+  let sig = '';
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (!isObj(a) || typeof a.run !== 'string' || !a.run) continue;
+    if (a.ws !== undefined && a.ws !== wsId) continue;
+    sig += `${a.run}\x1f${str(a.terminal)}\x1f${str(a.context)}\x1f${str(a.profile)}\x1f${str(a.engine)}\x1f${str(a.created)}\x1e`;
+  }
+  return sig;
+}
+
 // What may be written now: the page's data for workspace `wsId`, or null
 // while a section has not been confirmed by a live read for that workspace
 // (or the layout record is blocked, or the host is unknown). `confirmed`
 // holds the workspace id each section was last confirmed for (`lists` is a
-// boolean: the Project/Workspace lists are global).
+// boolean or host id; `terminals`/`agents` may be a workspace id or `{hostID, wsId}`).
 export function confirmedSnapshotInput({ hostID, wsId, blocked = false, confirmed = {}, projects, workspaces, terms, agentsByWs }) {
   if (!bootSnapshotKey(hostID) || !wsId || blocked) return null;
-  if (confirmed.lists !== true || confirmed.terminals !== wsId || confirmed.agents !== wsId) return null;
+  if (confirmed.hostID !== undefined && confirmed.hostID !== hostID) return null;
+  const listsOk = confirmed.lists === true || confirmed.lists === hostID;
+  const matchWs = (v) => v === wsId || (isObj(v) && v.hostID === hostID && v.wsId === wsId);
+  if (!listsOk || !matchWs(confirmed.terminals) || !matchWs(confirmed.agents)) return null;
   return { hostID, wsId, projects, workspaces, terminals: [...terms.values()], agents: agentsByWs.get(wsId) || [] };
 }
 
