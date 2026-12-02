@@ -195,3 +195,149 @@ test('lazy hostDirectory lookup works when workspaces is empty and workspaceLabe
   ]);
   f.api.closePalette();
 });
+
+test('WPBV-07: agent/terminal event bursts coalesce to 1 recent-slice update, avoid extra provider/recentTerminalRows calls, and validate on choose()', async () => {
+  const listeners = new Map();
+  const busHandlers = new Map();
+  const hosts = new Map([[HOST_A, { id: HOST_A, state: 'online' }]]);
+  let scrollCalls = 0;
+  let ulAppends = 0;
+  let recentRowsCalls = 0;
+  let providerCalls = 0;
+  let picked = [];
+  let liveTermAlive = true;
+
+  class Element {
+    constructor(tag, props = {}, kids = []) {
+      this.tag = tag; this.attrs = {}; this.dataset = {}; this.value = ''; this.children = []; this.listeners = new Map();
+      for (const [key, value] of Object.entries(props)) {
+        if (key.startsWith('aria-') || key === 'role' || key === 'id') this.setAttribute(key, value);
+        else this[key] = value;
+      }
+      if (kids.length) this.append(...kids);
+    }
+    append(...kids) {
+      if (this.tag === 'ul') ulAppends++;
+      for (const child of kids.flat(Infinity)) {
+        if (child == null || child === false) continue;
+        if (child.isFragment) {
+          for (const item of child.children) { if (item instanceof Element) item.parentElement = this; this.children.push(item); }
+          continue;
+        }
+        if (child instanceof Element) child.parentElement = this;
+        this.children.push(child);
+      }
+    }
+    get textContent() { return this.children.map((c) => c.textContent ?? String(c)).join(''); }
+    set textContent(value) { this.children = value === '' ? [] : [value]; }
+    setAttribute(name, value) { this.attrs[name] = String(value); }
+    getAttribute(name) { return this.attrs[name] ?? null; }
+    removeAttribute(name) { delete this.attrs[name]; }
+    addEventListener(type, fn) { this.listeners.set(type, fn); }
+    remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter((c) => c !== this); }
+    focus() { document.activeElement = this; }
+    scrollIntoView() { scrollCalls++; }
+  }
+  const h = (tag, props, ...kids) => props && typeof props === 'object' && !(props instanceof Element) && !Array.isArray(props)
+    ? new Element(tag, props, kids) : new Element(tag, {}, [props, ...kids]);
+  const overlays = h('div');
+  const document = {
+    activeElement: null,
+    getElementById: (id) => (id === 'overlays' ? overlays : null),
+    createDocumentFragment: () => ({ isFragment: true, children: [], append(...k) { this.children.push(...k.flat(Infinity).filter((c) => c != null && c !== false)); } }),
+    addEventListener: (name, fn) => { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name).add(fn); },
+    removeEventListener: (name, fn) => listeners.get(name)?.delete(fn),
+  };
+  const ws = {
+    id: 'ws-1', name: 'Main', projectId: 'p1', hostID: HOST_A, focus: ['/repo/a'],
+    roots: [{ path: '/repo/a', name: 'repo-a', repo: 'repo-a', kind: 'main', git: { branch: 'main' } }],
+    tasks: [],
+  };
+  const app = { wsId: 'ws-1', ui: { ctx: '' }, workspaces: [ws], projects: [{ id: 'p1', name: 'Proj', hostID: HOST_A }], agentsByWs: new Map() };
+  const bus = {
+    on: (ev, fn) => {
+      if (!busHandlers.has(ev)) busHandlers.set(ev, new Set());
+      busHandlers.get(ev).add(fn);
+      return () => busHandlers.get(ev)?.delete(fn);
+    },
+    emit: (ev) => { for (const fn of busHandlers.get(ev) || []) fn(); },
+  };
+  let termTitle = 'Build #1';
+  const makeRecent = () => [
+    { terminal: 't1', ws: 'ws-1', hostID: HOST_A, context: 'root:/repo/a', title: termTitle, kind: 'terminal', group: 'Main', stateText: '' },
+    { terminal: 't2', ws: 'ws-1', hostID: HOST_A, context: 'root:/repo/a', title: 'Agent #2', kind: 'agent', group: 'Main', stateText: '' },
+    { terminal: 't3', ws: 'ws-1', hostID: HOST_A, context: 'root:/repo/a', title: 'Shell #3', kind: 'terminal', group: 'Main', stateText: '' },
+  ];
+  const rafQueue = [];
+  const sandbox = {
+    ...contexts, ...paletteModel, app, document, h, bus, console,
+    store: { get: (_k, fb) => fb, set: noop },
+    hostClient: { hostDirectory: () => hosts },
+    activeHostID: () => HOST_A,
+    activeSlot: (prefix) => storageSlot(prefix, HOST_A),
+    icon: () => '', highlight: (text) => text,
+    currentTree: (w) => contexts.buildTree(w, { focus: new Set(w.focus || []) }),
+    floatingTerminalState: () => null,
+    recentTerminals: () => [{ hostID: HOST_A, id: 't1', ws: 'ws-1' }, { hostID: HOST_A, id: 't2', ws: 'ws-1' }, { hostID: HOST_A, id: 't3', ws: 'ws-1' }],
+    recentTerminalRows: ({ recent }) => {
+      recentRowsCalls++;
+      if (!liveTermAlive) return [];
+      const all = makeRecent();
+      return recent.length === 1 ? all.filter((r) => r.terminal === recent[0].id) : all;
+    },
+    agentTerminals: () => (liveTermAlive ? [{ id: 't1' }, { id: 't2' }, { id: 't3' }] : []),
+    currentTerminalId: () => '',
+    matchEntry: () => false, deferRender: () => false,
+    createImeGuard: () => ({ ownsKeyDown: () => false }), bindImeGuard: noop,
+    captureFocusTarget: noop, restoreFocus: noop,
+    registerDialog: () => ({ isTop: () => true, remove: noop }),
+    allCommands: () => [], runCommand: noop, displayKeyOf: () => '',
+    KEYWORDS: {}, whyText: () => '', settingCommands: () => [], newDot: () => null,
+    statusEl: () => null, shortcutList: () => [],
+    requestAnimationFrame: (fn) => { rafQueue.push(fn); return rafQueue.length; },
+    cancelAnimationFrame: (id) => { rafQueue[id - 1] = null; },
+  };
+  const source = fs.readFileSync(new URL('../../js/palette.js', import.meta.url), 'utf8')
+    .replace(/^import .*$/gm, '').replace(/^export /gm, '');
+  const api = vm.runInNewContext(`(function(){${source}\nreturn {openPalette,closePalette,addContextProvider,setPicker};})()`, sandbox);
+  api.setPicker((wsId, ctx, opts) => picked.push({ wsId, ctx, opts }));
+  api.addContextProvider(async () => {
+    providerCalls++;
+    return [{ id: 'extra-1', aria: 'Extra', render: () => 'Extra', run: noop }];
+  });
+
+  api.openPalette('contexts', '');
+  await Promise.resolve();
+  await Promise.resolve();
+  // (b) recentTerminalRows is called ONCE (not 1 + 3 = 4 times) on openPalette('contexts', '').
+  assert.equal(recentRowsCalls, 1, 'initial open calls recentTerminalRows once, not per recent row');
+  assert.equal(providerCalls, 1);
+  assert.equal(scrollCalls, 0, 'initial paint does not force scrollIntoView layout');
+
+  // (a) A burst of 10 agent/terminal events triggers 1 coalesced recent-section update and 0 extra contextProvider calls.
+  const appendsBefore = ulAppends;
+  termTitle = 'Build #2';
+  for (let i = 0; i < 10; i++) {
+    bus.emit(i % 2 === 0 ? 'agents' : 'terminal-title');
+  }
+  assert.equal(rafQueue.filter(Boolean).length, 1, '10 events schedule 1 coalesced rAF');
+  assert.equal(ulAppends, appendsBefore, 'no synchronous repaint during event burst');
+  for (const fn of rafQueue.splice(0)) if (fn) fn();
+  assert.equal(ulAppends, appendsBefore + 1, 'burst flushes in 1 repaint');
+  assert.equal(providerCalls, 1, 'recent-section refresh does not re-run contextProviders');
+  assert.equal(recentRowsCalls, 2, 'coalesced refresh calls recentTerminalRows once');
+  assert.equal(scrollCalls, 0, 'background refresh does not trigger scrollIntoView');
+
+  // Keyboard ArrowDown DOES call scrollIntoView.
+  const key = (k) => { for (const fn of listeners.get('keydown') || []) fn({ key: k, target: document.activeElement, preventDefault: noop, stopPropagation: noop }); };
+  key('ArrowDown');
+  assert.equal(scrollCalls, 1, 'keyboard navigation scrolls selection into view');
+
+  // (c) choose() still runs full workspaceWhy() live freshness validation when terminal dies.
+  liveTermAlive = false;
+  key('Enter'); // selected item is recent:t1
+  assert.equal(picked.length, 0, 'dead terminal is blocked on choose() by live workspaceWhy() check');
+  assert.ok(overlays.children[0]?.children[0]?.children[2].textContent.includes('终端已关闭'));
+
+  api.closePalette();
+});

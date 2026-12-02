@@ -120,7 +120,7 @@ test('driftTitle names the version, the checkout, a missing commit, an inference
   assert.equal(driftTitle({ same: false, versions: [], head: 'h' }), ''); // nothing to compare with
 });
 
-test('repoOf caches directory lookups and checkFiles deduplicates symlinked rels with bounded log concurrency', async (t) => {
+test('repoOf caches directory lookups and checkFiles batches inferred git log with bounded fallback concurrency', async (t) => {
   const { dir, put, commit, abs } = repo(t);
   const names = Array.from({ length: 12 }, (_, i) => `pkg/sub/f${i}.go`);
   for (const p of names) put(p, `${p}\n`);
@@ -135,12 +135,26 @@ test('repoOf caches directory lookups and checkFiles deduplicates symlinked rels
   assert.equal(repoOf(path.join(dir, 'outside.go'), cache), null);
   assert.equal(cache.get(dir), null);
 
-  let active = 0, maxActive = 0;
-  const logRels = [];
+  // Batched lookup resolves all 12 files + symlink alias in a single git log subprocess.
+  const logCalls = [];
   const allFiles = names.map(abs).concat(path.join(dir, 'alias', names[0]));
   const got = await checkFiles({ before: Date.parse('2026-11-05T00:00:00Z') }, allFiles, async (root, args, input) => {
+    if (args[0] === 'log') logCalls.push(args);
+    return git(root, args, input);
+  });
+  assert.equal(logCalls.length, 1, '12 files + symlink alias resolve in 1 batched git log');
+  assert.ok(logCalls[0].indexOf('--exclude=refs/argo/*') >= 0 && logCalls[0].indexOf('--exclude=refs/argo/*') < logCalls[0].indexOf('--all'),
+    '--exclude=refs/argo/* precedes --all');
+  assert.equal(got.get(abs(names[0])).same, true);
+  assert.equal(got.get(path.join(dir, 'alias', names[0])).same, true);
+
+  // Fallback bounded concurrency when batch walk fails or stops at -n 500 with unresolved older files.
+  let active = 0, maxActive = 0;
+  const fallbackRels = [];
+  const gotFallback = await checkFiles({ before: Date.parse('2026-11-05T00:00:00Z') }, allFiles, async (root, args, input) => {
+    if (args[0] === 'log' && args.includes('--name-only')) throw new Error('simulate batch overflow');
     if (args[0] === 'log') {
-      logRels.push(args.at(-1));
+      fallbackRels.push(args.at(-1));
       active++;
       if (active > maxActive) maxActive = active;
       await new Promise((r) => setTimeout(r, 15));
@@ -148,8 +162,29 @@ test('repoOf caches directory lookups and checkFiles deduplicates symlinked rels
     }
     return git(root, args, input);
   });
-  assert.equal(logRels.length, names.length, 'symlink alias shares git log with real path');
-  assert.ok(maxActive >= 2 && maxActive <= 6, `bounded concurrency: got maxActive=${maxActive}`);
-  assert.equal(got.get(abs(names[0])).same, true);
-  assert.equal(got.get(path.join(dir, 'alias', names[0])).same, true);
+  assert.equal(fallbackRels.length, names.length, 'symlink alias shares per-file fallback with real path');
+  assert.ok(maxActive >= 2 && maxActive <= 6, `bounded fallback concurrency: got maxActive=${maxActive}`);
+  assert.equal(gotFallback.get(abs(names[0])).same, true);
+});
+
+test('WPBV-03: --exclude=refs/argo/* ignores checkpoint/rescue refs while resolving unmerged branches', async (t) => {
+  const { g, put, commit, abs } = repo(t);
+  put('a.go', 'v1\n'); put('b.go', 'b1\n');
+  const base = commit('base'); // 11-01
+  // Create a commit on an unmerged branch (should be seen) and an Argo checkpoint ref (must be ignored).
+  g('checkout', '-q', '-b', 'feat/branch');
+  put('b.go', 'b2\n');
+  const feat = commit('feat', '2026-11-02 09:00:00 +0000');
+  g('checkout', '-q', 'main');
+  g('checkout', '-q', '--orphan', 'tmp-ckpt');
+  put('a.go', 'checkpoint-only\n');
+  const ckpt = commit('checkpoint', '2026-11-02 10:00:00 +0000');
+  g('update-ref', 'refs/argo/checkpoints/r1', ckpt);
+  g('checkout', '-q', 'main');
+  g('branch', '-D', 'tmp-ckpt');
+
+  const before = Date.parse('2026-11-02T12:00:00Z');
+  const got = await checkFiles({ before }, [abs('a.go'), abs('b.go')]);
+  assert.equal(got.get(abs('a.go')).versions[0].commit, base, 'refs/argo/checkpoints/* is excluded');
+  assert.equal(got.get(abs('b.go')).versions[0].commit, feat, 'unmerged feature branch commit is still resolved');
 });

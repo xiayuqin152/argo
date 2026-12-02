@@ -32,10 +32,16 @@ export const setPicker = (fn) => { pick = fn; };
 export const pickContext = (wsId, ctx) => pick(wsId, ctx);
 
 // WebKit can replay mousemove after replacing the row under a resting mouse.
-// Keep the same object until coordinates change, including outside the list.
-let pointerPosition = null;
+// Track pointer coordinates as primitives (zero allocations on mousemove).
+let pointerX = NaN;
+let pointerY = NaN;
+let pointerSeq = 0;
 document.addEventListener('mousemove', (e) => {
-  if (pointerPosition?.x !== e.clientX || pointerPosition?.y !== e.clientY) pointerPosition = { x: e.clientX, y: e.clientY };
+  if (pointerX !== e.clientX || pointerY !== e.clientY) {
+    pointerX = e.clientX;
+    pointerY = e.clientY;
+    pointerSeq++;
+  }
 }, true);
 
 // Extra candidate providers (docs/api.md v1.22): modules such as the service lookup
@@ -94,10 +100,18 @@ export function openPalette(mode = 'contexts', initial = '') {
   let markedSel = -1;
   let selectionReason = '';
   let selectionToRestore = null;
-  let keyboardPointer = pointerPosition;
+  let keyboardPointer = pointerSeq;
   let hidden = 0; // context matches beyond LIMIT
   let updateSeq = 0; // drops async provider results from an older query
+  let emptyContextState = null; // cached base context rows for empty-query recent-terminal refreshes
+  let recentTimer = null;
+  let recentGen = 0;
   const unwatch = [];
+  function cancelRecentRefresh() {
+    recentGen++;
+    if (recentTimer?.kind === 'raf' && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(recentTimer.id);
+    recentTimer = null;
+  }
   // The switcher rows of each workspace, built once per palette and reused
   // while the user types (U154: 400 checkouts). A changed workspace is a new
   // object in app.workspaces, so it is rebuilt.
@@ -142,8 +156,8 @@ export function openPalette(mode = 'contexts', initial = '') {
       const li = h('li', { role: 'option', id: 'pal-' + i, 'aria-selected': i === sel ? 'true' : 'false', 'aria-label': it.aria,
         'aria-disabled': it.why ? 'true' : undefined, 'aria-describedby': it.why ? 'pal-why' : undefined,
         onmousemove: () => {
-          if (keyboardPointer === pointerPosition) return;
-          keyboardPointer = null;
+          if (keyboardPointer === pointerSeq) return;
+          keyboardPointer = -1;
           if (sel !== i) { selectionToRestore = null; selectionReason = ''; sel = i; mark(); }
         }, onclick: () => choose(it) }, it.render(it));
       nextOptions.push(li);
@@ -155,7 +169,7 @@ export function openPalette(mode = 'contexts', initial = '') {
     markedSel = sel >= 0 && sel < optionEls.length ? sel : -1;
     mark();
   }
-  function mark() {
+  function mark(scroll = false) {
     if (markedSel !== sel) {
       optionEls[markedSel]?.setAttribute('aria-selected', 'false');
       optionEls[sel]?.setAttribute('aria-selected', 'true');
@@ -163,7 +177,7 @@ export function openPalette(mode = 'contexts', initial = '') {
     }
     if (items[sel]) input.setAttribute('aria-activedescendant', 'pal-' + sel);
     else input.removeAttribute('aria-activedescendant');
-    optionEls[sel]?.scrollIntoView({ block: 'nearest' });
+    if (scroll) optionEls[sel]?.scrollIntoView({ block: 'nearest' });
     const reason = items[sel]?.why || selectionReason;
     why.hidden = !reason;
     why.textContent = reason;
@@ -245,15 +259,43 @@ export function openPalette(mode = 'contexts', initial = '') {
     }
     return '';
   }
+  function buildRecentRows(ctxState) {
+    const { hostID, checkTarget, onHostWsById, initialWorkspaceWhy, getHostWhy } = ctxState;
+    const recent = recentTerminalRows({
+      recent: recentTerminals(hostID), hostID, workspaces: app.workspaces,
+      agentsByWs: app.agentsByWs, terminals: agentTerminals(), current: currentTerminalId(),
+    });
+    if (!recent.length) return [];
+    return recent.map((r) => {
+      const ctx = r.context || null;
+      const ws = onHostWsById.get(r.ws) || null;
+      const roots = contextRoots(ws, ctx);
+      const check = checkTarget(r.ws, ctx, roots, r.terminal);
+      const ctxName = r.context && ws ? contextLabel(ws, r.context)?.name : '';
+      return {
+        id: `recent:${r.terminal}`, group: '最近终端与 Agent',
+        why: ws ? initialWorkspaceWhy(ws, ctx, roots) : (getHostWhy() || '工作区已删除或不再可用，请重新搜索'),
+        check,
+        aria: `${r.title}，${r.kind === 'agent' ? 'Agent' : '终端'}，${r.group}${r.stateText ? '，' + r.stateText : ''}`,
+        render: () => [icon(r.kind === 'agent' ? 'agents' : 'terminal'), h('span.base', r.title),
+          h('span.dir', [r.group, ctxName, r.stateText].filter(Boolean).join(' · ')),
+          r.status ? statusEl(r.status, { sm: true }) : null],
+        run: () => pick(r.ws, ctx, { hostID: r.hostID, terminal: r.terminal, requireAlive: true }),
+      };
+    });
+  }
   function updateContexts(q, keep = null) {
+    cancelRecentRefresh();
+    emptyContextState = null;
     const seq = ++updateSeq;
     selectionToRestore = keep;
     selectionReason = !keep ? '' : keep.startsWith('recent:') ? '终端列表已更新，请重新选择'
       : keep.startsWith('workspace:') ? '工作区名称或列表已更新，请重新选择' : '搜索结果已更新，请重新选择';
     const hostID = activeHostID();
     const mru = store.get(MRU_KEY(), []);
+    let cachedTerminals = null;
     const checkTarget = (id, ctx, roots, terminal, run) => {
-      const summaryOnly = run && !agentTerminals().some(t => t.id === terminal);
+      const summaryOnly = run && !(cachedTerminals || (cachedTerminals = agentTerminals())).some(t => t.id === terminal);
       return () => seq === updateSeq
         ? workspaceWhy(hostID, id, ctx, roots, terminal, run, summaryOnly) : '搜索结果已更新，请重新选择';
     };
@@ -265,7 +307,11 @@ export function openPalette(mode = 'contexts', initial = '') {
       let hit = rowsOf.get(key);
       if (!hit || hit.ws !== ws) rowsOf.set(key, hit = { ws, list: switcherContexts(currentTree(ws, { includeRetired: true }), { earlier: !!q }) });
       const list = hit.list;
-      for (const r of searchContexts(list, q)) all.push({ ...r, ws });
+      if (!q) {
+        for (let i = 0; i < list.length; i++) all.push({ it: list[i], score: 0, pos: [], ws });
+      } else {
+        for (const r of searchContexts(list, q, { sort: false })) all.push({ ...r, ws });
+      }
     }
     all = rankSwitcher(all, { q, mru, wsId: app.wsId });
     hidden = Math.max(0, all.length - LIMIT);
@@ -361,27 +407,14 @@ export function openPalette(mode = 'contexts', initial = '') {
     extraItems = [];
     sel = initialSelection(baseItems, q);
     if (!q) {
-      const hostID = activeHostID();
-      const recent = recentTerminalRows({ recent: recentTerminals(hostID), hostID, workspaces: app.workspaces,
-        agentsByWs: app.agentsByWs, terminals: agentTerminals(), current: currentTerminalId() });
-      if (recent.length) {
-        const rows = recent.map((r) => {
-          const ctx = r.context || null;
-          const ws = app.workspaces.find(w => w.id === r.ws && (!w.hostID || w.hostID === r.hostID));
-          const check = checkTarget(r.ws, ctx, contextRoots(ws, ctx), r.terminal);
-          return {
-            id: `recent:${r.terminal}`, group: '最近终端与 Agent',
-            why: check(), check,
-            aria: `${r.title}，${r.kind === 'agent' ? 'Agent' : '终端'}，${r.group}${r.stateText ? '，' + r.stateText : ''}`,
-            render: () => [icon(r.kind === 'agent' ? 'agents' : 'terminal'), h('span.base', r.title),
-              h('span.dir', [r.group, r.context ? contextLabel(app.workspaces.find((w) => w.id === r.ws), r.context)?.name : '', r.stateText].filter(Boolean).join(' · ')),
-              r.status ? statusEl(r.status, { sm: true }) : null],
-            run: () => pick(r.ws, ctx, { hostID: r.hostID, terminal: r.terminal, requireAlive: true }),
-          };
-        });
+      const ctxItems = baseItems;
+      const ctxState = { seq, hostID, contextItems: ctxItems, checkTarget, onHostWsById, initialWorkspaceWhy, getHostWhy };
+      emptyContextState = ctxState;
+      const rows = buildRecentRows(ctxState);
+      if (rows.length) {
         // Keep the current / previous contexts and their default selection in
         // their original slots; the recent terminals stay visible just below.
-        const contexts = baseItems.map((it) => ({ ...it, group: '仓库、任务与分支' }));
+        const contexts = ctxItems.map((it) => ({ ...it, group: '仓库、任务与分支' }));
         baseItems = [...contexts.slice(0, 2), ...rows, ...contexts.slice(2)];
       }
     }
@@ -459,7 +492,8 @@ export function openPalette(mode = 'contexts', initial = '') {
     refreshItems();
   }
   function update() {
-    keyboardPointer = pointerPosition;
+    cancelRecentRefresh();
+    keyboardPointer = pointerSeq;
     const p = commandPrefix(input.value);
     // FT53-01: 「》」「＞」 from a Chinese IME become 「>」 in place, caret at the end.
     if (p.fixed !== null && !ime.composing) { input.value = p.fixed; input.setSelectionRange(p.fixed.length, p.fixed.length); }
@@ -471,8 +505,8 @@ export function openPalette(mode = 'contexts', initial = '') {
     // A CJK candidate Enter/Escape belongs to the IME, not to choose/close.
     if (ime.ownsKeyDown(e)) return;
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
-    else if (e.key === 'ArrowDown') { e.preventDefault(); keyboardPointer = pointerPosition; if (!items.length) return; selectionToRestore = null; selectionReason = ''; sel = Math.min(sel + 1, items.length - 1); mark(); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); keyboardPointer = pointerPosition; if (!items.length) return; selectionToRestore = null; selectionReason = ''; sel = Math.max(sel - 1, 0); mark(); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); keyboardPointer = pointerSeq; if (!items.length) return; selectionToRestore = null; selectionReason = ''; sel = Math.min(sel + 1, items.length - 1); mark(true); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); keyboardPointer = pointerSeq; if (!items.length) return; selectionToRestore = null; selectionReason = ''; sel = Math.max(sel - 1, 0); mark(true); }
     else if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); choose(sel); }
     else if (e.key === 'Tab') e.preventDefault();
   }
@@ -488,16 +522,53 @@ export function openPalette(mode = 'contexts', initial = '') {
   } });
   document.addEventListener('keydown', onKey, true);
   // Refresh only this empty-query group; typing keeps the existing search
-  // order. Preserve the chosen identity when a title/status changes.
-  const refreshRecent = () => {
-    if (ime.composing || input.value.trim()) return;
+  // order. Coalesce bursts onto one frame/microtask and update only the
+  // recent-terminal slice without re-running contextProviders or re-ranking.
+  const flushRecentRefresh = () => {
+    if (!open || ime.composing || input.value.trim()) return;
     const selected = items[sel];
     if (selected?.check) {
       selected.why = selected.check();
       if (selected.why) { paint(); return; }
     }
-    updateContexts('', selected?.id || selectionToRestore);
+    const ctxState = emptyContextState;
+    if (!ctxState || ctxState.seq !== updateSeq || ctxState.hostID !== activeHostID()) {
+      updateContexts('', selected?.id || selectionToRestore);
+      return;
+    }
+    const keep = selected?.id || selectionToRestore;
+    selectionToRestore = keep;
+    selectionReason = !keep ? '' : keep.startsWith('recent:') ? '终端列表已更新，请重新选择'
+      : keep.startsWith('workspace:') ? '工作区名称或列表已更新，请重新选择' : '搜索结果已更新，请重新选择';
+    const rows = buildRecentRows(ctxState);
+    const ctxItems = ctxState.contextItems;
+    if (rows.length) {
+      const contexts = ctxItems.map((it) => ({ ...it, group: '仓库、任务与分支' }));
+      baseItems = [...contexts.slice(0, 2), ...rows, ...contexts.slice(2)];
+    } else {
+      baseItems = ctxItems;
+    }
+    refreshItems();
   };
+  const refreshRecent = () => {
+    if (!open || ime.composing || input.value.trim() || recentTimer) return;
+    const gen = ++recentGen;
+    const seq = updateSeq;
+    if (typeof requestAnimationFrame === 'function') {
+      const id = requestAnimationFrame(() => {
+        if (recentTimer?.id === id) recentTimer = null;
+        if (gen === recentGen && seq === updateSeq && open) flushRecentRefresh();
+      });
+      recentTimer = { kind: 'raf', id };
+    } else {
+      recentTimer = { kind: 'micro', gen };
+      Promise.resolve().then(() => {
+        if (recentTimer?.gen === gen) recentTimer = null;
+        if (gen === recentGen && seq === updateSeq && open) flushRecentRefresh();
+      });
+    }
+  };
+  unwatch.push(() => { cancelRecentRefresh(); emptyContextState = null; });
   for (const event of ['agents', 'agents-changed', 'agent-terminals', 'terminal-title', 'terminals-changed']) unwatch.push(bus.on(event, refreshRecent));
   const refreshWorkspaceMatch = () => {
     const p = commandPrefix(input.value);

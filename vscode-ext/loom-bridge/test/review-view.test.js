@@ -1321,3 +1321,138 @@ test('renderComments signature-diffs threads, fast-clears when empty, and scopes
   assert.equal(rv.ui.size, 0);
   assert.equal(disposed.length, 3);
 });
+
+test('BUG-07: publishNow and submitReviewNow abort cleanly if MR scope/head/target changes during dialogs', async () => {
+  for (const mutation of ['scopeLost', 'updated', 'clearMR', 'switchMR']) {
+    // 1) publishNow: state changes while warning modal is awaiting user click.
+    const { vscode, rv } = view();
+    openedMR(rv);
+    rv.notes = [mrNote('n1')];
+    let submits = 0;
+    rv.client.mrSubmit = async () => { submits++; return { published: ['n1'], already: [] }; };
+    rv.loadMR = async () => {};
+    rv.loadNotes = async () => {};
+    vscode.window.showWarningMessage = async (msg, opts) => {
+      if (opts && opts.modal) {
+        if (mutation === 'scopeLost') rv.mrScopeLost = true;
+        else if (mutation === 'updated') rv.mrUpdated = true;
+        else if (mutation === 'clearMR') { rv.mr = null; rv.mrSeq++; }
+        else if (mutation === 'switchMR') { rv.mr = { url: 'https://code.example.com/ad/x/merge_requests/99', repo: '/w/r', head: '9'.repeat(40) }; rv.mrSeq++; }
+        return '发布';
+      }
+      vscode.window.warnings.push({ msg, opts });
+      return undefined;
+    };
+    await rv.publish('n1');
+    assert.equal(submits, 0, `publishNow must abort on ${mutation}`);
+  }
+
+  // 2) submitReviewNow: state changes during QuickPick OR during modal confirmation.
+  for (const stage of ['quickpick', 'modal']) {
+    for (const mutation of ['scopeLost', 'updated', 'clearMR', 'switchMR']) {
+      const { vscode, rv } = view();
+      openedMR(rv);
+      rv.notes = [mrNote('n1')];
+      let submits = 0;
+      let modals = 0;
+      rv.client.mrSubmit = async () => { submits++; return { published: ['n1'], already: [] }; };
+      rv.loadMR = async () => {};
+      rv.loadNotes = async () => {};
+      const mutate = () => {
+        if (mutation === 'scopeLost') rv.mrScopeLost = true;
+        else if (mutation === 'updated') rv.mrUpdated = true;
+        else if (mutation === 'clearMR') { rv.mr = null; rv.mrSeq++; }
+        else if (mutation === 'switchMR') { rv.mr = { url: 'https://code.example.com/ad/x/merge_requests/99', repo: '/w/r', head: '9'.repeat(40) }; rv.mrSeq++; }
+      };
+      vscode.window.showQuickPick = async (items) => { if (stage === 'quickpick') mutate(); return items; };
+      vscode.window.showWarningMessage = async (msg, opts) => {
+        if (opts && opts.modal) {
+          modals++;
+          if (stage === 'modal') mutate();
+          return '提交评审';
+        }
+        vscode.window.warnings.push({ msg, opts });
+        return undefined;
+      };
+      await rv.submitReview();
+      assert.equal(submits, 0, `submitReviewNow (${stage}) must abort on ${mutation}`);
+      if (stage === 'quickpick') assert.equal(modals, 0, `submitReviewNow skips modal when ${mutation} happens during QuickPick`);
+    }
+  }
+
+  // 3) mrReplyGeneral and handUnresolved abort cleanly on MR clear/switch during prompts.
+  const { vscode, rv } = view();
+  openedMR(rv);
+  rv.mrData = { inline: [{ id: 't1', path: 'a.go', startLine: 1, endLine: 1, status: 'open', comments: [{ author: 'u', body: 'fix' }] }], general: [{ id: 'g1', comments: [] }], reviews: [] };
+  let replies = 0, posts = 0;
+  rv.client.mrReply = async () => { replies++; };
+  rv.deps.post = () => { posts++; return true; };
+  vscode.window.showInputBox = async () => { rv.mr = null; rv.mrSeq++; return 'reply text'; };
+  await rv.mrReplyGeneral({ mrThread: { id: 'g1' } });
+  assert.equal(replies, 0, 'mrReplyGeneral aborts when MR cleared during InputBox');
+
+  openedMR(rv);
+  rv.mrData = { inline: [{ id: 't1', path: 'a.go', startLine: 1, endLine: 1, status: 'open', comments: [{ author: 'u', body: 'fix' }] }], general: [], reviews: [] };
+  vscode.window.showQuickPick = async (items) => items.filter((i) => i.mrThread);
+  vscode.window.showInputBox = async () => 'fix it';
+  rv.pickAgent = async () => { rv.mr = null; rv.mrSeq++; return { requestId: 'r1', run: 'run-1' }; };
+  await rv.handUnresolved();
+  assert.equal(posts, 0, 'handUnresolved aborts without TypeError when MR cleared during pickAgent');
+});
+
+test('WPBV-08: loadMR runs mrComments and mrFileReview concurrently while preserving identity coherence', async () => {
+  const { rv } = view();
+  rv.mr = { url: 'https://code.example.com/ad/x/merge_requests/11', repo: '/w/r', head: 'h'.repeat(40) };
+  rv.groups = [{ repo: '/w/r', viewed: new Set() }];
+  let commentsStarted = false, reviewStarted = false, overlapped = false;
+  let resolveComments, resolveReview;
+  rv.client.mrComments = () => {
+    commentsStarted = true;
+    return new Promise((r) => { resolveComments = r; });
+  };
+  rv.client.mrFileReview = () => {
+    reviewStarted = true;
+    if (commentsStarted) overlapped = true;
+    return new Promise((r) => { resolveReview = r; });
+  };
+  const loading = rv.loadMR(false);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(commentsStarted && reviewStarted && overlapped, true, 'mrComments and mrFileReview run concurrently');
+  resolveComments({ identity: 'acct-1', data: { threads: [], review_notes: [] } });
+  resolveReview({ identity: 'acct-2', files: [{ path: 'a.go', viewed: true }] });
+  await loading;
+  assert.equal(rv.mrScopeLost, true, 'mismatched identities trigger clearMRLive');
+  assert.equal(rv.mrIdentity, '');
+  assert.deepEqual([...rv.groups[0].viewed], []);
+});
+
+test('WPBV-08: renderDocumentComments exits before docNotes() on non-repo documents and setFilter debounces tree rebuilds', async () => {
+  const { vscode, rv } = view();
+  let docNotesCalls = 0;
+  const origDocNotes = rv.docNotes.bind(rv);
+  rv.docNotes = () => { docNotesCalls++; return origDocNotes(); };
+  rv.controller = { createCommentThread: () => ({ dispose() {} }) };
+  rv.notes = [{ id: 'n1', repo: '/w/r', path: 'a.go', ref: '', startLine: 1, endLine: 1, status: 'pending', messages: [] }];
+  rv.groups = [{ repo: '/w/r', compare: { kind: 'worktree', repo: '/w/r', base: 'b'.repeat(40), head: '' }, files: [], unchanged: [], viewed: new Set() }];
+  rv.renderDocumentComments({ uri: { scheme: 'output', fsPath: '', toString: () => 'output:log' } });
+  assert.equal(docNotesCalls, 0, 'non-repo/output document skips docNotes() completely');
+
+  // setFilter updates filter synchronously while coalescing changed.fire() across keystrokes.
+  let fires = 0;
+  rv.changed.fire = () => { fires++; };
+  const handlers = {};
+  vscode.window.createInputBox = () => ({
+    show() {}, hide() { handlers.hide(); }, dispose() {},
+    onDidChangeValue: (fn) => { handlers.change = fn; },
+    onDidAccept: (fn) => { handlers.accept = fn; },
+    onDidHide: (fn) => { handlers.hide = fn; },
+  });
+  rv.setFilter();
+  handlers.change('a');
+  handlers.change('ab');
+  handlers.change('abc');
+  assert.equal(rv.filter, 'abc', 'filter text updates synchronously on every keystroke');
+  assert.equal(fires, 0, 'rapid keystrokes coalesce changed.fire()');
+  handlers.accept();
+  assert.equal(fires, 1, 'accept flushes pending filter rebuild once');
+});

@@ -9,7 +9,31 @@ const { driftTitle } = require('./report-version');
 const installed = new WeakSet();
 const isMermaid = (token) => token.type === 'fence' && token.info.trim().split(/\s+/)[0].toLowerCase() === 'mermaid';
 
-const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
+const STAT_CACHE_TTL = 5000;
+const STAT_CACHE_MAX = 2048;
+const fileStatCache = new Map(); // abs -> { ok: boolean, at: number }
+
+const statIsFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
+
+function isFileCached(abs) {
+  const now = Date.now();
+  const hit = fileStatCache.get(abs);
+  if (hit && now - hit.at <= STAT_CACHE_TTL) return hit.ok;
+  const ok = statIsFile(abs);
+  if (fileStatCache.has(abs)) fileStatCache.delete(abs);
+  fileStatCache.set(abs, { ok, at: now });
+  if (fileStatCache.size > STAT_CACHE_MAX) fileStatCache.delete(fileStatCache.keys().next().value);
+  return ok;
+}
+
+function invalidateFileStatCache(abs) {
+  if (!abs) { fileStatCache.clear(); return; }
+  fileStatCache.delete(abs);
+  const prefix = abs.endsWith(path.sep) ? abs : abs + path.sep;
+  for (const k of fileStatCache.keys()) {
+    if (k.startsWith(prefix)) fileStatCache.delete(k);
+  }
+}
 
 // fileLink is FT85-01's reading of an inline code span in a previewed
 // document: when the whole span is a path[:line[-line]] of an existing file,
@@ -24,16 +48,7 @@ function fileLink(text, env, links, cache) {
   if (!doc || typeof doc.fsPath !== 'string' || !links) return null;
   const ref = codePath(text);
   if (!ref) return null;
-  const checkFile = (abs) => {
-    if (!cache) return isFile(abs);
-    if (!cache.isFile) cache.isFile = new Map();
-    let ok = cache.isFile.get(abs);
-    if (ok === undefined) {
-      ok = isFile(abs);
-      cache.isFile.set(abs, ok);
-    }
-    return ok;
-  };
+  const checkFile = (abs) => isFileCached(abs);
   const getWriter = () => {
     if (!links.writer) return undefined;
     if (!cache) return links.writer(doc.fsPath);
@@ -204,4 +219,4 @@ function extendMarkdownIt(md, links) {
   return md;
 }
 
-module.exports = { extendMarkdownIt, isMermaid, fileLink, codeSymbol, symbolMatches };
+module.exports = { extendMarkdownIt, isMermaid, fileLink, codeSymbol, symbolMatches, invalidateFileStatCache };

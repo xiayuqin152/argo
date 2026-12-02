@@ -1,0 +1,99 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { richSchema, safeDestination } from '../../js/rich-markdown-model.js';
+
+const source = fs.readFileSync(new URL('../../js/rich-markdown.js', import.meta.url), 'utf8');
+
+test('BUG-02: destroyed RichMarkdownEditor ignores late promptDialog confirmations, timers, and dispatches without throwing', async () => {
+  const pendingPrompts = [];
+  const dispatched = [];
+  const changes = [];
+  let focusCalls = 0;
+
+  const classStart = source.indexOf('export class RichMarkdownEditor {');
+  assert.ok(classStart >= 0);
+  const classSrc = source.slice(classStart).replace('export class ', 'class ');
+
+  const ctx = vm.createContext({
+    schema: richSchema,
+    safeDestination,
+    promptDialog: () => new Promise((resolve) => pendingPrompts.push(resolve)),
+    toast() {},
+    setTimeout,
+    clearTimeout,
+    document: { removeEventListener() {} },
+    TextSelection: { near: (x) => x },
+    h: () => ({ append() {}, remove() {}, querySelectorAll: () => [], style: {} }),
+  });
+  const RichMarkdownEditor = vm.runInContext(`(${classSrc})`, ctx);
+
+  // Create a lightweight instance with a ProseMirror-like view that throws after destroy()
+  // (matching vendored EditorView.updateStateInner reading this.docView.matchesNode on null docView).
+  const editor = Object.create(RichMarkdownEditor.prototype);
+  editor.destroyed = false;
+  editor.slashTimer = 0;
+  editor.menu = null;
+  editor.slash = null;
+  editor.onChange = (t) => changes.push(t);
+  editor.outside = () => {};
+  editor.themeObserver = { disconnect() {} };
+  editor.view = {
+    isDestroyed: false,
+    docView: { matchesNode: () => true },
+    state: {
+      selection: { from: 1, to: 1, $from: { depth: 1, pos: 1, start: () => 1, end: () => 2, parent: { type: richSchema.nodes.paragraph, textContent: '/code', content: { size: 5 } }, before: () => 0, after: () => 7 } },
+      tr: {
+        replaceSelectionWith() { return this; },
+        addMark() { return this; },
+        scrollIntoView() { return this; },
+      },
+    },
+    dispatch(tr) {
+      dispatched.push(tr);
+      if (!this.docView) throw new TypeError("Cannot read properties of null (reading 'matchesNode')");
+    },
+    updateState() {
+      if (!this.docView) throw new TypeError("Cannot read properties of null (reading 'matchesNode')");
+    },
+    focus() { focusCalls++; },
+    destroy() { this.isDestroyed = true; this.docView = null; },
+  };
+
+  // Start all 4 async promptDialog toolbar commands while the editor is alive.
+  const pCode = editor.codeBlock();
+  const pMath = editor.inlineMath();
+  const pImg = editor.image();
+  const pLink = editor.link();
+  assert.equal(pendingPrompts.length, 4);
+
+  // Schedule a slashTimer before destroy as well.
+  let slashRan = false;
+  editor.slashTimer = setTimeout(() => { slashRan = true; }, 10);
+
+  // Destroy the editor (e.g., disk reload or mode switch) while all 4 prompts are open.
+  editor.destroy();
+  assert.equal(editor.destroyed, true);
+  assert.equal(editor.view.isDestroyed, true);
+
+  // Confirm all 4 prompts after destroy: must NOT throw TypeError or dispatch onto dead view.
+  pendingPrompts[0]('js');
+  pendingPrompts[1]('x^2');
+  pendingPrompts[2]('images/a.png');
+  pendingPrompts[3]('https://example.com');
+  await Promise.all([pCode, pMath, pImg, pLink]);
+
+  assert.equal(dispatched.length, 0, 'no dispatch after destroy');
+  assert.equal(changes.length, 0, 'no onChange after destroy');
+  assert.equal(focusCalls, 0, 'no focus after destroy');
+
+  // Direct slashMenu(), highlight(), focus() after destroy are safe no-ops.
+  editor.slashMenu();
+  editor.highlight('foo');
+  editor.focus();
+  assert.equal(focusCalls, 0);
+
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(slashRan, false, 'destroy() cancels pending slashTimer');
+});

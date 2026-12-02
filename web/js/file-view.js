@@ -189,14 +189,18 @@ class FilePane {
       if (this.markdown && !this.readonlyMarkdown) {
         try {
           const res = await apiFor(this.file.hostID).markdownContent(this.file.ws, this.file.path, ctl.signal, { conditional: {} });
-          const snapshot = res && 'notModified' in res ? (this.markdownEtag = res.etag || '', res.data) : res;
           const { MarkdownEditModel, applySourceInput } = await import('./markdown-edit-model.js');
           if (this.disposed || ctl !== this.ctl || diskGeneration !== (this.diskGeneration || 0)) return false;
+          const snapshot = res && 'notModified' in res ? (this.markdownEtag = res.etag || '', res.data) : res;
           this.applySourceInput = applySourceInput;
-          if (this.edit) this.edit.receive(snapshot);
-          else this.edit = new MarkdownEditModel(snapshot);
+          const hadEdit = !!this.edit;
+          const result = hadEdit ? this.edit.receive(snapshot) : (this.edit = new MarkdownEditModel(snapshot), 'reloaded');
           this.text = this.edit.draft; this.partial = false; this.loadedLines = null;
-          this.render(); this.scrollToLine(); if (keepScroll) this.body.scrollTop = top;
+          if (!hadEdit || result === 'reloaded' || !this.body.firstChild) {
+            this.render(); this.scrollToLine(); if (keepScroll) this.body.scrollTop = top;
+          } else {
+            this.updateEditUI();
+          }
           return true;
         } catch (e) {
           if (this.disposed || ctl !== this.ctl || diskGeneration !== (this.diskGeneration || 0)) return false;
@@ -549,11 +553,12 @@ class FilePane {
       try {
         const { RichMarkdownEditor } = await import('./rich-markdown.js');
         if (this.disposed || generation !== this.renderGeneration) return;
-        this.richEditor = new RichMarkdownEditor({ text: this.edit.draft, onChange: (text) => this.setDraft(text),
+        const editor = new RichMarkdownEditor({ text: this.edit.draft, onChange: (text) => { if (!this.disposed && this.richEditor === editor) this.setDraft(text); },
           imageURL: (src) => /^https?:\/\//i.test(src) ? src : (() => { const target = this.targetOf(src); return target ? fileURL({ ...this.file, path: target.path }) : null; })(),
           onLink: (dest) => { const target = this.targetOf(dest); if (target) this.openTarget(target); else if (/^(https?:|mailto:)/i.test(dest)) openExternal(dest); },
         });
-        this.body.replaceChildren(this.richEditor.el);
+        this.richEditor = editor;
+        this.body.replaceChildren(editor.el);
       } catch (e) { if (!this.disposed && generation === this.renderGeneration) this.body.replaceChildren(h('div.file-empty', `编辑器加载失败：${e.message}。草稿仍可在源文中编辑。`)); }
     } else if (this.source) {
       this.sourceInput = h('textarea.file-source-input', { 'aria-label': 'Markdown 源文', spellcheck: 'false', oninput: () => this.setDraft(this.applySourceInput(this.edit.draft, this.sourceInput.value)) });

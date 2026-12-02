@@ -2,7 +2,7 @@
 // panel: a compact table of every Git worktree of a Project's repositories,
 // filters, safe batch deletion, a confirmation that lists exactly what a
 // forced delete loses, and stale-record pruning.
-import { h, icon, basename, asset, ensureStylesheet, bus, timeTag, store, morph } from './util.js';
+import { h, icon, basename, asset, ensureStylesheet, bus, timeTag, store, morph, memoChildren } from './util.js';
 import { apiFor, api } from './api.js';
 import { activeHostID } from './host-client.js';
 import { app, hostFocused, whileRemovingRoots, refreshProjectViews } from './state.js';
@@ -18,6 +18,50 @@ import { rootKey, contextRoots, contextLabel } from './contexts.js';
 import { storageSlot, LAYOUT_WS } from './host-storage.js';
 import { upgradeUi } from './layout-model.js';
 import { hasCap, CAP } from './caps.js';
+
+const removalPlanCache = new WeakMap();
+function removalPlanOf(e) {
+  if (!e || typeof e !== 'object') return M.removalPlan(e);
+  let plan = removalPlanCache.get(e);
+  if (!plan) { plan = M.removalPlan(e); removalPlanCache.set(e, plan); }
+  return plan;
+}
+
+const entryIds = new WeakMap();
+let nextEntryId = 0;
+function entryId(e) {
+  let id = entryIds.get(e);
+  if (id === undefined) { id = ++nextEntryId; entryIds.set(e, id); }
+  return id;
+}
+
+export function indexPrecheck(precheck) {
+  const mergeByPath = new Map();
+  const sameFilesByPath = new Map();
+  if (Array.isArray(precheck?.merges)) {
+    for (let i = 0; i < precheck.merges.length; i++) {
+      const m = precheck.merges[i];
+      if (!m?.path || mergeByPath.has(m.path)) continue;
+      mergeByPath.set(m.path, PM.mergeBadge({ path: m.path }, { merges: [m] }));
+    }
+  }
+  if (Array.isArray(precheck?.sameFiles)) {
+    for (let i = 0; i < precheck.sameFiles.length; i++) {
+      const w = precheck.sameFiles[i];
+      if (!Array.isArray(w?.worktrees)) continue;
+      const seen = new Set();
+      for (let j = 0; j < w.worktrees.length; j++) {
+        const p = w.worktrees[j];
+        if (!p || seen.has(p)) continue;
+        seen.add(p);
+        let bucket = sameFilesByPath.get(p);
+        if (!bucket) { bucket = []; sameFilesByPath.set(p, bucket); }
+        bucket.push({ file: w.path, worktrees: w.worktrees, others: w.worktrees.filter((x) => x !== p) });
+      }
+    }
+  }
+  return { mergeByPath, sameFilesByPath };
+}
 
 function projectOptions() {
   return [...(app.projects || []).map((p) => ({ id: p.id, label: p.name })), { id: 'all', label: '全部项目' }];
@@ -133,6 +177,9 @@ export async function openWorktrees({ projectId, filter } = {}) {
     loading: false,
     error: '',
     precheck: null,
+    mergeByPath: new Map(),
+    sameFilesByPath: new Map(),
+    precheckRev: 0,
     precheckBase: '',
     precheckError: '',
     // seq identifies the newest load round; a response from an older round (a
@@ -296,7 +343,16 @@ export async function openWorktrees({ projectId, filter } = {}) {
     });
   }
 
-  function actionCell(e, plan = M.removalPlan(e)) {
+  function setPrecheck(precheck, error = '') {
+    state.precheck = precheck;
+    state.precheckError = error;
+    const indexed = indexPrecheck(precheck);
+    state.mergeByPath = indexed.mergeByPath;
+    state.sameFilesByPath = indexed.sameFilesByPath;
+    state.precheckRev++;
+  }
+
+  function actionCell(e, plan = removalPlanOf(e)) {
     if (e.main) return h('span.hint', '保留');
     if (M.isInvalid(e)) return h('span.hint', '先清理');
     if (e.running || M.agentOccupants(e).length) return h('span.hint', { title: plan.blocked }, '先停止运行');
@@ -307,13 +363,13 @@ export async function openWorktrees({ projectId, filter } = {}) {
   }
 
   function precheckCell(e) {
-    const badge = PM.mergeBadge(e, state.precheck);
+    const badge = e?.path ? (state.mergeByPath.get(e.path) || null) : null;
     if (!badge) return h('span.hint', '—');
     return h('span.wt-badge.' + (badge.tone || 'dim'), { title: badge.title }, badge.text);
   }
 
   function sameFileLine(e) {
-    const hints = PM.sameFileHints(e.path, state.precheck);
+    const hints = (e?.path && state.sameFilesByPath.get(e.path)) || [];
     if (!hints.length) return null;
     const shown = hints.slice(0, 3).map((x) => {
       const names = x.others.map((p) => basename(p)).join('、');
@@ -323,43 +379,49 @@ export async function openWorktrees({ projectId, filter } = {}) {
     return h('div.wt-reasons.wt-samefile', { title: hints.map((x) => `${x.file}：${x.worktrees.join('、')}`).join('\n') }, shown.join('；') + more);
   }
 
-  function row(e) {
-    const plan = M.removalPlan(e);
-    const pathCell = h('td.wt-path-cell',
-      h('div.wt-path', { title: e.path },
-        icon('worktree'),
-        h('span.wt-repo', e.repoName || basename(e.repo || '')),
-        state.project === 'all' && e.projectNames?.length ? h('span.wt-proj', e.projectNames.join('、')) : null,
-        h('span.wt-name', e.main ? '主检出' : basename(e.path)),
-        e.branch ? h('span.wt-branch', { title: '分支' }, icon('branch'), e.branch) : null),
-      plan.reasons.length ? h('div.wt-reasons', plan.reasons.join(' · ')) : null,
-      sameFileLine(e),
-      // Review preset: name the changed files right in the row.
-      state.filter === 'mergedDirty' && plan.files.length
-        ? h('div.wt-reasons.wt-review-files', { title: plan.files.join('\n') }, plan.files.slice(0, 4).join('、') + (plan.files.length > 4 || plan.filesMore ? ' …' : ''))
-        : null,
-      M.hasIgnored(e) ? h('div.wt-reasons.wt-ignored', M.ignoredText(e)) : null,
-      // Processes outside Argo working here: a hand-typed CLI, a script,
-      // another terminal multiplexer. Agents refuse deletion; others ask for
-      // an explicit confirmation.
-      e.occupants?.length ? h('div.wt-occupants', { 'aria-label': '占用者' }, e.occupants.map((o) => h('span.wt-occupant' + (o.agent ? '.agent' : ''),
-        { title: o.agent ? '这是 Agent CLI，删除前要先停止它' : null }, M.occupantText(o)))) : null,
-      e.occupantsUnknown ? h('div.wt-reasons.wt-occupants-unknown', '无法判断是否有其他进程占用') : null,
-      // A partial checkout names its directory set; the files outside it are
-      // not on disk and are never counted as changes above.
-      e.sparse?.length ? h('div.wt-reasons.wt-sparse', { title: e.sparse.join('\n') }, `部分检出：${dirsText(e.sparse)}`) : null);
-    const tone = M.statusTone(e);
-    return h('tr' + (e.main ? '.main' : '') + (M.isInvalid(e) ? '.invalid' : ''), { key: 'row:' + e.path, dataset: { path: e.path } },
-      pathCell,
-      h('td', h(tone ? `span.wt-badge.${tone}` : 'span.wt-badge', M.statusText(e))),
-      setupCell(e),
-      h('td.num.wt-col-changes', { title: M.changeText(e) }, M.isInvalid(e) ? '—' : `${e.tracked || 0} / ${e.untracked || 0}`),
-      h('td.num.wt-col-relative', { title: e.mergeNote || `基准 ${e.base || '—'}` }, M.relativeBase(e)),
-      h('td.wt-col-precheck', precheckCell(e)),
-      h('td.num.wt-col-size', e.sizeBytes === null || e.sizeBytes === undefined ? h('span', { title: e.sizeNote || '未计算' }, '—') : M.humanSize(e.sizeBytes)),
-      h('td.wt-col-time', timeTag(e.lastCommit, { kind: 'rel' }) || '—'),
-      h('td.wt-assoc', { title: M.associationText(e) }, M.associationText(e)),
-      h('td.wt-actions', actionCell(e, plan)));
+  function row(e, existingRows, timeBucket) {
+    const rowKey = 'row:' + e.path;
+    const tr = h('tr' + (e.main ? '.main' : '') + (M.isInvalid(e) ? '.invalid' : ''), { key: rowKey, dataset: { path: e.path } });
+    const sig = `${entryId(e)}|${state.filter === 'mergedDirty' ? 1 : 0}|${state.project === 'all' ? 1 : 0}|${state.precheckRev}|${timeBucket}`;
+    return memoChildren(tr, existingRows?.get(rowKey), sig, () => {
+      const plan = removalPlanOf(e);
+      const pathCell = h('td.wt-path-cell',
+        h('div.wt-path', { title: e.path },
+          icon('worktree'),
+          h('span.wt-repo', e.repoName || basename(e.repo || '')),
+          state.project === 'all' && e.projectNames?.length ? h('span.wt-proj', e.projectNames.join('、')) : null,
+          h('span.wt-name', e.main ? '主检出' : basename(e.path)),
+          e.branch ? h('span.wt-branch', { title: '分支' }, icon('branch'), e.branch) : null),
+        plan.reasons.length ? h('div.wt-reasons', plan.reasons.join(' · ')) : null,
+        sameFileLine(e),
+        // Review preset: name the changed files right in the row.
+        state.filter === 'mergedDirty' && plan.files.length
+          ? h('div.wt-reasons.wt-review-files', { title: plan.files.join('\n') }, plan.files.slice(0, 4).join('、') + (plan.files.length > 4 || plan.filesMore ? ' …' : ''))
+          : null,
+        M.hasIgnored(e) ? h('div.wt-reasons.wt-ignored', M.ignoredText(e)) : null,
+        // Processes outside Argo working here: a hand-typed CLI, a script,
+        // another terminal multiplexer. Agents refuse deletion; others ask for
+        // an explicit confirmation.
+        e.occupants?.length ? h('div.wt-occupants', { 'aria-label': '占用者' }, e.occupants.map((o) => h('span.wt-occupant' + (o.agent ? '.agent' : ''),
+          { title: o.agent ? '这是 Agent CLI，删除前要先停止它' : null }, M.occupantText(o)))) : null,
+        e.occupantsUnknown ? h('div.wt-reasons.wt-occupants-unknown', '无法判断是否有其他进程占用') : null,
+        // A partial checkout names its directory set; the files outside it are
+        // not on disk and are never counted as changes above.
+        e.sparse?.length ? h('div.wt-reasons.wt-sparse', { title: e.sparse.join('\n') }, `部分检出：${dirsText(e.sparse)}`) : null);
+      const tone = M.statusTone(e);
+      return [
+        pathCell,
+        h('td', h(tone ? `span.wt-badge.${tone}` : 'span.wt-badge', M.statusText(e))),
+        setupCell(e),
+        h('td.num.wt-col-changes', { title: M.changeText(e) }, M.isInvalid(e) ? '—' : `${e.tracked || 0} / ${e.untracked || 0}`),
+        h('td.num.wt-col-relative', { title: e.mergeNote || `基准 ${e.base || '—'}` }, M.relativeBase(e)),
+        h('td.wt-col-precheck', precheckCell(e)),
+        h('td.num.wt-col-size', e.sizeBytes === null || e.sizeBytes === undefined ? h('span', { title: e.sizeNote || '未计算' }, '—') : M.humanSize(e.sizeBytes)),
+        h('td.wt-col-time', timeTag(e.lastCommit, { kind: 'rel' }) || '—'),
+        h('td.wt-assoc', { title: M.associationText(e) }, M.associationText(e)),
+        h('td.wt-actions', actionCell(e, plan)),
+      ];
+    });
   }
 
   const precheckSummaryEl = h('span.wt-precheck-summary', { role: 'status' });
@@ -405,7 +467,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
     const isExternalView = state.filter === 'external';
     summary.textContent = state.loading ? '正在读取…'
       : isExternalView ? EM.extSummary(state.external, state.scanRoots)
-        : M.summaryText(all);
+        : `共 ${counts.total} 个 · 可安全删除 ${counts.safe} 个 · 有改动 ${counts.dirty} 个 · 失效 ${counts.invalid} 个`;
     summary.title = [...(state.warnings || []), ...(state.repos || []).filter((r) => r.error).map((r) => `${r.path}：${r.error}`)].join('\n');
     const batch = M.batchPlan(all, state.filter);
     const ignoredN = batch.entries.filter(M.hasIgnored).length;
@@ -437,6 +499,15 @@ export async function openWorktrees({ projectId, filter } = {}) {
     // Grouped by repository; a group header folds its rows. One repository
     // needs no header.
     const groups = M.groupEntries(rows);
+    const useMorph = typeof mainTbody.insertBefore === 'function' && 'attributes' in mainTbody;
+    let existingRows = null;
+    if (useMorph) {
+      existingRows = new Map();
+      for (const child of mainTbody.childNodes) {
+        if (child._key !== undefined) existingRows.set(child._key, child);
+      }
+    }
+    const timeBucket = Math.floor(Date.now() / 60000);
     const body = [];
     for (const g of groups) {
       const folded = state.collapsed.has(g.repo);
@@ -449,11 +520,13 @@ export async function openWorktrees({ projectId, filter } = {}) {
           }, icon(folded ? 'chevron' : 'chevronDown'), h('span.wt-group-name', g.name),
           h('span.wt-group-count', `${g.entries.length} 个${safeN ? ` · 可安全删除 ${safeN}` : ''}`)))));
       }
-      if (!folded) body.push(...M.sortEntries(g.entries, state.sort).map(row));
+      if (!folded) {
+        for (const e of M.sortEntries(g.entries, state.sort)) body.push(row(e, existingRows, timeBucket));
+      }
     }
     mainCaption.textContent = `工作树 · ${projectName(state.project)}`;
     if (listEl.childNodes[0] !== mainScroll || listEl.childNodes.length !== 1) listEl.replaceChildren(mainScroll);
-    if (typeof mainTbody.insertBefore === 'function' && 'attributes' in mainTbody) morph(mainTbody, body);
+    if (useMorph) morph(mainTbody, body);
     else mainTbody.replaceChildren(...body);
   }
 
@@ -721,12 +794,10 @@ export async function openWorktrees({ projectId, filter } = {}) {
     try {
       const precheck = await dialogApi.worktreePrecheck(state.project, state.precheckBase, { signal: ctl.signal });
       if (seq !== state.seq || state.closed) return;
-      state.precheck = precheck;
-      state.precheckError = '';
+      setPrecheck(precheck, '');
     } catch (e) {
       if (state.closed || ctl.signal.aborted || seq !== state.seq) return;
-      state.precheck = null;
-      state.precheckError = errorLine(e);
+      setPrecheck(null, errorLine(e));
     } finally {
       state.controllers.delete(ctl);
       // The manual round owns the visible answer until its precheck settles;
@@ -756,18 +827,18 @@ export async function openWorktrees({ projectId, filter } = {}) {
       const protect = localProtection();
       entries = entries.map((e) => e._protectionStamp === undefined ? enrichEntry(e, protect) : e);
     }
-    if (entries.length === 1 && M.removalPlan(entries[0]).blocked) { toast(M.removalPlan(entries[0]).blocked, 'warn'); return false; }
+    if (entries.length === 1 && removalPlanOf(entries[0]).blocked) { toast(removalPlanOf(entries[0]).blocked, 'warn'); return false; }
     const selected = new Set(entries.filter((e) => entries.length === 1 || !M.hasProtection(e)).map((e) => e.path));
     const err = h('div.error-text', { role: 'alert' });
     let okEl = null;
     const update = () => {
       if (!okEl) return;
-      const force = entries.some((e) => selected.has(e.path) && M.removalPlan(e).force);
+      const force = entries.some((e) => selected.has(e.path) && removalPlanOf(e).force);
       okEl.textContent = `${force ? '强制删除' : '删除'}${entries.length === 1 ? '' : ` ${selected.size} 个`}`;
       okEl.disabled = selected.size === 0;
     };
     const rows = entries.map((entry) => {
-      const plan = M.removalPlan(entry);
+      const plan = removalPlanOf(entry);
       const box = h('input', {
         type: 'checkbox', checked: selected.has(entry.path) ? true : undefined,
         'aria-label': `删除 ${entry.path}`,
@@ -1008,8 +1079,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
       // must not sit under the new Project's list while the new precheck is
       // still in flight. Same-project refreshes keep the old value to avoid a
       // needless blank.
-      state.precheck = null;
-      state.precheckError = '';
+      setPrecheck(null, '');
       mainScroll.scrollTop = 0;
       mainScroll.scrollLeft = 0;
     }

@@ -352,19 +352,50 @@ const driftPending = new Set();
 const answered = new Map(); // document path → stamp of its latest changed answer
 const rendered = new Map(); // document path → the stamp its last render used
 const wantRefresh = new Set(); // documents rendered before an answer was there
+const MAX_DOC_CACHE = 64;
 let stamps = 0;
 const PREVIEW_WAIT = 300; // ms an opening preview waits for the answers
 const WRITER_TTL = { found: 5 * 60000, none: 30000 };
 const DRIFT_TTL = 30000;
 
+function lruSet(map, key, value) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > MAX_DOC_CACHE) map.delete(map.keys().next().value);
+}
+
+function lruTouch(map, key) {
+  if (!map.has(key)) return undefined;
+  const v = map.get(key);
+  map.delete(key);
+  map.set(key, v);
+  return v;
+}
+
+function addWantRefresh(docPath) {
+  if (wantRefresh.has(docPath)) wantRefresh.delete(docPath);
+  wantRefresh.add(docPath);
+  while (wantRefresh.size > MAX_DOC_CACHE) wantRefresh.delete(wantRefresh.values().next().value);
+}
+
+function evictDocCaches(docPath) {
+  if (!docPath) return;
+  writers.delete(docPath);
+  drifts.delete(docPath);
+  symbolSets.delete(docPath);
+  answered.delete(docPath);
+  rendered.delete(docPath);
+  wantRefresh.delete(docPath);
+}
+
 function landed(docPath, changed) {
   if (!changed) return;
-  answered.set(docPath, ++stamps);
+  lruSet(answered, docPath, ++stamps);
   if (wantRefresh.delete(docPath)) refreshPreview(docPath, 3);
 }
 
 function ensureWriter(docPath) {
-  const hit = writers.get(docPath);
+  const hit = lruTouch(writers, docPath);
   if (hit && Date.now() - hit.at <= WRITER_TTL[hit.w ? 'found' : 'none']) return Promise.resolve(hit.w);
   return lookupWriter(docPath);
 }
@@ -378,7 +409,7 @@ function lookupWriter(docPath) {
       writerLookups.delete(docPath);
       const old = writers.get(docPath);
       if (w === undefined) return w;
-      writers.set(docPath, { w, at: Date.now() });
+      lruSet(writers, docPath, { w, at: Date.now() });
       landed(docPath, JSON.stringify(w) !== JSON.stringify(old ? old.w : null));
       return w;
     });
@@ -417,7 +448,7 @@ function checkDrift(docPath, shared) {
   })().then((d) => {
     const key = (x) => x && JSON.stringify([x.named, [...x.files]]);
     const old = drifts.get(docPath);
-    drifts.set(docPath, d);
+    lruSet(drifts, docPath, d);
     landed(docPath, key(d) !== key(old));
     return d;
   }, (err) => { log(`report version ${docPath}: ${err.message || err}`); return undefined; })
@@ -463,13 +494,13 @@ function checkSymbols(docPath, retry = true, shared) {
     }));
     if (failed) {
       log(`symbols ${docPath}: ${failed} of ${spans.size} lookups failed: ${error}`);
-      if (retry) setTimeout(() => { wantRefresh.add(docPath); checkSymbols(docPath, false); }, SYMBOL_RETRY);
+      if (retry) setTimeout(() => { addWantRefresh(docPath); checkSymbols(docPath, false); }, SYMBOL_RETRY);
     }
     return { hits, at: Date.now() };
   })().then((d) => {
     const key = (x) => x && JSON.stringify([...x.hits].map(([k, v]) => [k, v.map((m) => `${m.path}:${m.line}`)]));
     const old = symbolSets.get(docPath);
-    symbolSets.set(docPath, d);
+    lruSet(symbolSets, docPath, d);
     landed(docPath, key(d) !== key(old));
     return d;
   }, (err) => { log(`symbols ${docPath}: ${err.message || err}`); return undefined; })
@@ -521,43 +552,43 @@ function refreshPreview(docPath, tries) {
 const markdownLinks = {
   roots: () => (vscode.workspace.workspaceFolders || []).filter((f) => isFileLike(f.uri)).map((f) => f.uri.fsPath),
   writer(docPath) {
-    const hit = writers.get(docPath);
+    const hit = lruTouch(writers, docPath);
     if (!hit || Date.now() - hit.at > WRITER_TTL[hit.w ? 'found' : 'none']) {
-      wantRefresh.add(docPath);
+      addWantRefresh(docPath);
       lookupWriter(docPath);
     }
-    rendered.set(docPath, answered.get(docPath));
+    lruSet(rendered, docPath, answered.get(docPath));
     return hit ? hit.w : undefined;
   },
   // drift: {named, d} for a linked file: named, the document names its
   // line-number version; d, the checkFiles entry (undefined outside any
   // checkout). undefined while not known yet.
   drift(docPath, abs) {
-    const hit = drifts.get(docPath);
+    const hit = lruTouch(drifts, docPath);
     if (!hit || Date.now() - hit.at > DRIFT_TTL) {
-      wantRefresh.add(docPath);
+      addWantRefresh(docPath);
       if (!driftChecks.has(docPath) && !driftPending.has(docPath)) {
         driftPending.add(docPath);
         ensureWriter(docPath).then(() => { driftPending.delete(docPath); return checkDrift(docPath); })
           .finally(() => driftPending.delete(docPath));
       }
     }
-    rendered.set(docPath, answered.get(docPath));
+    lruSet(rendered, docPath, answered.get(docPath));
     return hit ? { named: hit.named, d: hit.files.get(abs) } : undefined;
   },
   // symbols: the definitions a symbol span links to; undefined while not
   // known yet (FT161-02).
   symbols(docPath, sym) {
-    const hit = symbolSets.get(docPath);
+    const hit = lruTouch(symbolSets, docPath);
     if (!hit || Date.now() - hit.at > SYMBOL_TTL) {
-      wantRefresh.add(docPath);
+      addWantRefresh(docPath);
       if (!symbolChecks.has(docPath) && !symbolPending.has(docPath)) {
         symbolPending.add(docPath);
         ensureWriter(docPath).then(() => { symbolPending.delete(docPath); return checkSymbols(docPath); })
           .finally(() => symbolPending.delete(docPath));
       }
     }
-    rendered.set(docPath, answered.get(docPath));
+    lruSet(rendered, docPath, answered.get(docPath));
     return hit ? hit.hits.get(sym.key) : undefined;
   },
 };
@@ -1180,13 +1211,29 @@ async function activate(context) {
   context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => write(hello())));
   if (vscode.workspace.onWillSaveTextDocument) context.subscriptions.push(vscode.workspace.onWillSaveTextDocument((e) => { saveStarted(e.document); }));
   if (vscode.workspace.createFileSystemWatcher) {
-    const watcher = vscode.workspace.createFileSystemWatcher('**/*', true, false, true);
+    const watcher = vscode.workspace.createFileSystemWatcher('**/*', false, false, false);
     context.subscriptions.push(watcher, watcher.onDidChange((uri) => { diskChanged(uri); }));
+    if (watcher.onDidCreate) context.subscriptions.push(watcher.onDidCreate((uri) => { if (isFileLike(uri)) markdown.invalidateFileStatCache(uri.fsPath); }));
+    if (watcher.onDidDelete) context.subscriptions.push(watcher.onDidDelete((uri) => { if (isFileLike(uri)) markdown.invalidateFileStatCache(uri.fsPath); }));
   }
-  // FT85-01/FT133-01/FT161-02: a Markdown document's link answers are asked for as it opens.
-  context.subscriptions.push(vscode.workspace.onDidOpenTextDocument((doc) => {
-    if (doc.languageId === 'markdown' && isFileLike(doc.uri)) prepareLinks(doc.uri.fsPath);
-  }));
+  if (vscode.workspace.onDidCreateFiles) {
+    context.subscriptions.push(vscode.workspace.onDidCreateFiles((e) => {
+      for (const uri of e.files || []) if (isFileLike(uri)) markdown.invalidateFileStatCache(uri.fsPath);
+    }));
+  }
+  if (vscode.workspace.onDidDeleteFiles) {
+    context.subscriptions.push(vscode.workspace.onDidDeleteFiles((e) => {
+      for (const uri of e.files || []) if (isFileLike(uri)) markdown.invalidateFileStatCache(uri.fsPath);
+    }));
+  }
+  if (vscode.workspace.onDidRenameFiles) {
+    context.subscriptions.push(vscode.workspace.onDidRenameFiles((e) => {
+      for (const f of e.files || []) {
+        if (isFileLike(f.oldUri)) markdown.invalidateFileStatCache(f.oldUri.fsPath);
+        if (isFileLike(f.newUri)) markdown.invalidateFileStatCache(f.newUri.fsPath);
+      }
+    }));
+  }
   context.subscriptions.push(vscode.workspace.onDidSaveTextDocument((doc) => {
     saveDone(doc);
     conflictResolved(doc);
@@ -1241,7 +1288,10 @@ async function activate(context) {
     if (saving.size) saving.get(getKey())?.open();
     if (diskChecking.size && diskChecking.has(getKey())) diskChecking.set(getKey(), false);
     conflictResolved(doc);
-    if (isFileLike(doc.uri)) reportContext(vscode.window.activeTextEditor?.document === doc ? null : vscode.window.activeTextEditor);
+    if (isFileLike(doc.uri)) {
+      evictDocCaches(doc.uri.fsPath);
+      reportContext(vscode.window.activeTextEditor?.document === doc ? null : vscode.window.activeTextEditor);
+    }
   }));
   const commandDiagnostics = diagnosticsFeature.activate(context, vscode, { uriFor, log });
   // FT12-01: hand a parsed compile/test error to an Agent, or go back to its command.
@@ -1268,4 +1318,8 @@ function deactivate() {
   bufferParts = [];
 }
 
-module.exports = { activate, deactivate };
+module.exports = {
+  activate,
+  deactivate,
+  _docCaches: { writers, drifts, symbolSets, answered, rendered, wantRefresh, evictDocCaches, lruSet, MAX_DOC_CACHE },
+};

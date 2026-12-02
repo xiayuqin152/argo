@@ -20,6 +20,7 @@ const DELIVERY_TIMEOUT = 2 * 60 * 1000;
 const OPEN_ALL_ASK = 50; // 「全部打开」 above this many files asks first (RV-17)
 const REFRESH_DEBOUNCE = 1000; // first change → refresh
 const REFRESH_GAP = 2000; // automatic refreshes start at least this far apart
+const FILTER_DEBOUNCE = 120; // coalesce tree rebuilds while typing in the filter box
 
 function errText(err) {
   return String((err && err.message) || err);
@@ -84,6 +85,10 @@ class ReviewView {
     this.mrTimer = null;
     this.notesTimer = null; // a reviewNotes push waiting to be read
     this.refreshTimer = null;
+    this.filterTimer = null;
+    this.groupsKeyCache = null; // { ref, key }
+    this.notesKeyCache = null; // { ref, key }
+    this.docNotesCache = null; // { ref, list, byDoc }
     this.refreshing = false; // an automatic refresh is reading
     this.refreshAgain = false; // a change arrived while it read
     this.refreshAt = 0; // when the last automatic refresh started
@@ -200,83 +205,109 @@ class ReviewView {
     if (seq !== this.seq) return;
     groups.sort((a, b) => a.repo.localeCompare(b.repo));
     const next = groups.filter((g) => (seen.has(g.repo) ? false : seen.add(g.repo)));
-    const still = quiet && !this.loading && model.groupsKey(next) === model.groupsKey(this.groups);
+    const nextKey = model.groupsKey(next);
+    const prevKey = this.groupsKeyCache && this.groupsKeyCache.ref === this.groups
+      ? this.groupsKeyCache.key
+      : model.groupsKey(this.groups);
+    const still = quiet && !this.loading && nextKey === prevKey;
     this.groups = next;
-    if (this.mr) await this.loadMR(force);
+    this.groupsKeyCache = { ref: next, key: nextKey };
+    const tasks = [];
+    let mrLoaded = false;
+    if (this.mr) tasks.push(this.loadMR(force, { deferRender: true }).then((ok) => { mrLoaded = ok === true; }));
+    tasks.push(this.loadNotes(quiet, { deferRender: true }));
+    const results = await Promise.all(tasks);
+    if (this.disposed || seq !== this.seq) return;
     this.loading = false;
     this.scheduleMRPoll();
     this.syncWatch();
     this.setNavContext();
-    if (quiet && !still) this.changed.fire();
-    await this.loadNotes(quiet);
+    const notesChanged = results[results.length - 1] === true;
+    if (mrLoaded || notesChanged) {
+      this.changed.fire();
+      this.renderComments();
+    } else if (!quiet || !still) {
+      this.changed.fire();
+    }
   }
 
   // loadMR applies only the newest read for the currently opened MR. A failed
   // or unconfirmed read clears the previous account's comments; a late
   // response for an older MR/request is ignored before every mutation.
-  async loadMR(force = false) {
+  async loadMR(force = false, { deferRender = false } = {}) {
     const mr = this.mr;
-    if (!mr) return;
+    if (!mr) return false;
     const gen = this.mrSeq;
     const req = ++this.mrReq;
-    const current = () => this.mr === mr && this.mrSeq === gen && this.mrReq === req;
+    const current = () => !this.disposed && this.mr === mr && this.mrSeq === gen && this.mrReq === req;
     this.mrError = '';
-    try {
-      const raw = await this.client.mrComments(mr.url, { refresh: force });
-      if (!current()) return;
-      const id = raw && typeof raw.identity === 'string' ? raw.identity : '';
-      if (!id) {
-        this.clearMRLive('无法确认代码托管工具账号身份，请刷新重试');
-        return;
-      }
-      if (this.mrIdentity && id !== this.mrIdentity) this.mrData = { inline: [], general: [], reviews: [] };
-      this.mrIdentity = id;
-      this.mrScopeLost = false;
-      this.mrData = model.mrThreads(raw);
-      this.mrAt = Date.now();
-    } catch (err) {
-      if (!current()) return;
+    const commentsReq = Promise.resolve().then(() => this.client.mrComments(mr.url, { refresh: force }));
+    const reviewReq = mr.repo
+      ? Promise.resolve().then(() => this.client.mrFileReview(mr.url, { refresh: force }))
+      : null;
+    const [commentsRes, reviewRes] = reviewReq
+      ? await Promise.allSettled([commentsReq, reviewReq])
+      : [await commentsReq.then((value) => ({ status: 'fulfilled', value }), (reason) => ({ status: 'rejected', reason })), null];
+    if (!current()) return false;
+    if (commentsRes.status === 'rejected') {
       // A failed read can not prove the account scope: drop previous-account
       // comments instead of keeping them as live data.
-      this.clearMRLive(errText(err));
-      return;
+      this.clearMRLive(errText(commentsRes.reason));
+      return false;
     }
-    if (!mr.repo) {
-      if (current()) { this.changed.fire(); this.renderComments(); }
-      return;
+    const rawComments = commentsRes.value;
+    const id = rawComments && typeof rawComments.identity === 'string' ? rawComments.identity : '';
+    if (!id) {
+      this.clearMRLive('无法确认代码托管工具账号身份，请刷新重试');
+      return false;
     }
-    try {
-      const raw = await this.client.mrFileReview(mr.url, { refresh: force });
-      if (!current()) return;
-      const id = raw && typeof raw.identity === 'string' ? raw.identity : '';
-      if (!id || (this.mrIdentity && id !== this.mrIdentity)) {
+    let viewed = null;
+    if (reviewRes) {
+      if (reviewRes.status === 'rejected') {
+        // The second read failed (identity changed/unavailable or a real
+        // error): the preceding comments can no longer be proven live.
+        this.clearMRLive(`MR 已看文件读取失败：${errText(reviewRes.reason)}`);
+        this.deps.log(`mr file-review: ${errText(reviewRes.reason)}`);
+        return false;
+      }
+      const rawReview = reviewRes.value;
+      const reviewId = rawReview && typeof rawReview.identity === 'string' ? rawReview.identity : '';
+      if (!reviewId || reviewId !== id) {
         // A second read in the same load changed or lost the account: the
         // comments accepted a moment ago are no longer this account's data.
         this.clearMRLive('无法确认代码托管工具账号身份，请刷新重试');
-        return;
+        return false;
       }
-      const viewed = model.mrViewed(raw);
+      viewed = model.mrViewed(rawReview);
+    }
+    if (this.mrIdentity && id !== this.mrIdentity) this.mrData = { inline: [], general: [], reviews: [] };
+    this.mrIdentity = id;
+    this.mrScopeLost = false;
+    this.mrData = model.mrThreads(rawComments);
+    this.mrAt = Date.now();
+    if (viewed) {
       for (const g of this.groups) {
         if (g.repo !== mr.repo) continue;
         g.viewed = new Set();
         for (const p of viewed) g.viewed.add(p);
       }
-      this.mrScopeLost = false;
-    } catch (err) {
-      if (!current()) return;
-      // The second read failed (identity changed/unavailable or a real
-      // error): the preceding comments can no longer be proven live.
-      this.clearMRLive(`MR 已看文件读取失败：${errText(err)}`);
-      this.deps.log(`mr file-review: ${errText(err)}`);
-      return;
+      this.groupsKeyCache = null;
     }
-    if (current()) { this.changed.fire(); this.renderComments(); }
+    if (current() && !deferRender) { this.changed.fire(); this.renderComments(); }
+    return true;
   }
 
   // clearViewed drops read marks that can no longer be attributed to the
   // current account/read.
   clearViewed(mr) {
-    for (const g of this.groups) if (mr && g.repo === mr.repo) g.viewed = new Set();
+    let cleared = false;
+    for (const g of this.groups) {
+      if (mr && g.repo === mr.repo) {
+        g.viewed = new Set();
+        cleared = true;
+      }
+    }
+    if (cleared) this.groupsKeyCache = null;
   }
 
   // clearMRLive drops every MR-backed display value when a read can no
@@ -295,7 +326,7 @@ class ReviewView {
 
   // loadNotes reads the threads of every repository of the view and of
   // the window (comments work in plain editors too).
-  async loadNotes(quiet = false) {
+  async loadNotes(quiet = false, { deferRender = false } = {}) {
     const seq = ++this.notesSeq;
     if (!quiet) this.notesForceRender = true;
     const repos = this.knownRepos();
@@ -307,17 +338,27 @@ class ReviewView {
         return [];
       }
     }));
-    if (this.disposed || seq !== this.notesSeq) return;
+    if (this.disposed || seq !== this.notesSeq) return false;
     const all = perRepo.flat();
     const force = this.notesForceRender;
     this.notesForceRender = false;
-    const same = quiet && !force && JSON.stringify(all) === JSON.stringify(this.notes);
+    const nextKey = JSON.stringify(all);
+    const prevKey = quiet && !force
+      ? (this.notesKeyCache && this.notesKeyCache.ref === this.notes ? this.notesKeyCache.key : JSON.stringify(this.notes))
+      : null;
+    const same = quiet && !force && nextKey === prevKey;
     this.notes = all;
+    this.notesKeyCache = { ref: all, key: nextKey };
+    this.docNotesCache = null;
     if (!same) {
       this.setNavContext();
-      this.changed.fire();
-      this.renderComments();
+      if (!deferRender) {
+        this.changed.fire();
+        this.renderComments();
+      }
+      return true;
     }
+    return false;
   }
 
   // scheduleRefresh runs one quiet refresh REFRESH_DEBOUNCE after the first
@@ -459,6 +500,7 @@ class ReviewView {
     clearInterval(this.mrTimer);
     clearTimeout(this.notesTimer);
     clearTimeout(this.refreshTimer);
+    clearTimeout(this.filterTimer);
     if (this.watchKey !== null) this.deps.post({ type: 'reviewWatch', repos: [] });
     this.watchKey = null;
     for (const p of this.picks.values()) clearTimeout(p.timer);
@@ -726,6 +768,28 @@ class ReviewView {
     return this.notes.concat(this.notes.map(model.ontoCopy).filter(Boolean));
   }
 
+  docNotesIndex() {
+    const cache = this.docNotesCache;
+    if (cache && cache.ref === this.notes && cache.len === this.notes.length) {
+      let same = true;
+      for (let i = 0; i < cache.len; i++) {
+        if (cache.snapshot[i] !== this.notes[i]) { same = false; break; }
+      }
+      if (same) return cache;
+    }
+    const list = this.docNotes();
+    const byDoc = new Map();
+    for (let i = 0; i < list.length; i++) {
+      const n = list[i];
+      const k = `${model.joinPath(n.repo, n.path)}\0${n.ref || ''}`;
+      let bucket = byDoc.get(k);
+      if (!bucket) { bucket = []; byDoc.set(k, bucket); }
+      bucket.push(n);
+    }
+    this.docNotesCache = { ref: this.notes, len: this.notes.length, snapshot: this.notes.slice(), list, byDoc };
+    return this.docNotesCache;
+  }
+
   // visibleNotes are the comments the 「评论」 group lists (RV-12).
   visibleNotes() {
     return nav.notesInView(this.notes, this.groups, this.noteScope, this.filter);
@@ -960,12 +1024,14 @@ class ReviewView {
     const had = g.viewed.has(f.path);
     if (checked) g.viewed.add(f.path);
     else g.viewed.delete(f.path);
+    this.groupsKeyCache = null;
     try {
       await this.client.setViewed(g.repo, g.compare.head, f.path, checked);
       if (this.mr && this.mr.repo === g.repo) await this.client.mrSetFileReview(this.mr.url, [f.path], checked);
     } catch (err) {
       if (had) g.viewed.add(f.path);
       else g.viewed.delete(f.path);
+      this.groupsKeyCache = null;
       this.changed.fire();
       showError('标记已看', err);
     }
@@ -1070,8 +1136,10 @@ class ReviewView {
     const picks = [];
     let truncated = false;
     try {
-      for (const g of committed) {
-        const res = await this.client.grep(g.repo, g.compare.head, q);
+      const results = await Promise.all(committed.map((g) => this.client.grep(g.repo, g.compare.head, q)));
+      for (let i = 0; i < committed.length; i++) {
+        const g = committed[i];
+        const res = results[i];
         truncated = truncated || !!res.truncated;
         for (const m of res.matches || []) {
           picks.push({ label: `${committed.length > 1 ? g.name + '/' : ''}${m.path}:${m.line}`, description: String(m.text || '').trim().slice(0, 200), group: g, match: m });
@@ -1219,11 +1287,20 @@ class ReviewView {
     return this.openMR(this.mr.url, repo);
   }
 
-  setFilterText(v) {
+  setFilterText(v, { debounce = false } = {}) {
     this.filter = String(v || '').trim();
     if (this.view) this.view.description = this.filter ? `过滤：${this.filter}` : '';
     vscode.commands.executeCommand('setContext', 'loom.review.filtered', !!this.filter);
-    this.changed.fire();
+    clearTimeout(this.filterTimer);
+    this.filterTimer = null;
+    if (debounce) {
+      this.filterTimer = setTimeout(() => {
+        this.filterTimer = null;
+        if (!this.disposed) this.changed.fire();
+      }, FILTER_DEBOUNCE);
+    } else {
+      this.changed.fire();
+    }
   }
 
   // setFilter filters while typing (RV-16); Esc puts the previous filter
@@ -1236,10 +1313,23 @@ class ReviewView {
     box.prompt = '按路径过滤（空格分隔多个词）；还可以用 is:unviewed、is:commented、is:untouched（发给 Agent 后代码没动的评论）、is:prod、is:test、is:generated、status:AMD。留空清除';
     box.placeholder = '例如 handler is:unviewed';
     let done = false;
-    box.onDidChangeValue((v) => this.setFilterText(v));
-    box.onDidAccept(() => { done = true; box.hide(); });
+    box.onDidChangeValue((v) => this.setFilterText(v, { debounce: true }));
+    box.onDidAccept(() => {
+      done = true;
+      if (this.filterTimer) {
+        clearTimeout(this.filterTimer);
+        this.filterTimer = null;
+        if (!this.disposed) this.changed.fire();
+      }
+      box.hide();
+    });
     box.onDidHide(() => {
       if (!done) this.setFilterText(was);
+      else if (this.filterTimer) {
+        clearTimeout(this.filterTimer);
+        this.filterTimer = null;
+        if (!this.disposed) this.changed.fire();
+      }
       box.dispose();
     });
     box.show();
@@ -1456,10 +1546,9 @@ class ReviewView {
 
   renderDocumentComments(doc) {
     if (!this.controller || !doc || !doc.uri) return;
-    const notes = this.docNotes();
     const mr = this.mr;
     const mrInline = mr ? this.mrData.inline : [];
-    if (!notes.length && !mrInline.length) {
+    if (!this.notes.length && !mrInline.length) {
       this.disposeDocumentComments(doc);
       return;
     }
@@ -1472,8 +1561,9 @@ class ReviewView {
     const prefix = `${docUri}#`;
     const seen = new Set();
     const mrCompare = this.mrCompare();
-    for (const n of notes) {
-      if (model.noteOnDocument(n, info.abs, info.ref)) {
+    const docNotes = this.notes.length ? this.docNotesIndex().byDoc.get(`${info.abs}\0${info.ref || ''}`) : null;
+    if (docNotes) {
+      for (const n of docNotes) {
         this.putNoteThread(doc, docUri, n, mr, mrCompare, seen);
       }
     }
@@ -1498,23 +1588,16 @@ class ReviewView {
 
   renderComments() {
     if (!this.controller) return;
-    const notes = this.docNotes();
     const mr = this.mr;
     const mrInline = mr ? this.mrData.inline : [];
-    if (!notes.length && !mrInline.length) {
+    if (!this.notes.length && !mrInline.length) {
       if (this.ui.size) {
         for (const ui of this.ui.values()) ui.dispose();
         this.ui.clear();
       }
       return;
     }
-    const notesByDoc = new Map();
-    for (const n of notes) {
-      const k = `${model.joinPath(n.repo, n.path)}\0${n.ref || ''}`;
-      let list = notesByDoc.get(k);
-      if (!list) { list = []; notesByDoc.set(k, list); }
-      list.push(n);
-    }
+    const notesByDoc = this.notes.length ? this.docNotesIndex().byDoc : new Map();
     const mrGroup = mr && mrInline.length ? this.groups.find((x) => x.repo === mr.repo && x.compare) : null;
     let mrByDoc = null;
     if (mrGroup) {
@@ -1757,11 +1840,13 @@ class ReviewView {
   // repository; the page offers only its Agents, or an explicit choice /
   // skip when it has none. Cancelling one choice stops the rest.
   async handUnresolved() {
+    const mr = this.mr;
+    const gen = this.mrSeq;
     const notes = this.notes.filter((n) => n.status !== 'resolved').map((n) => ({
       label: `${n.path}:${model.linesLabel(n)}`, description: model.noteLabel(n), detail: (n.messages[0] || { body: '' }).body, picked: true, note: n, repo: n.repo,
     }));
-    const mrOpen = this.mr ? this.mrData.inline.filter((t) => t.status !== 'resolved').map((t) => ({
-      label: `$(git-pull-request) ${t.path}:${model.linesLabel(t)}`, description: 'MR', detail: (t.comments[t.comments.length - 1] || { body: '' }).body, picked: true, mrThread: t, repo: this.mr.repo || '',
+    const mrOpen = mr ? this.mrData.inline.filter((t) => t.status !== 'resolved').map((t) => ({
+      label: `$(git-pull-request) ${t.path}:${model.linesLabel(t)}`, description: 'MR', detail: (t.comments[t.comments.length - 1] || { body: '' }).body, picked: true, mrThread: t, repo: mr.repo || '',
     })) : [];
     if (!notes.length && !mrOpen.length) {
       vscode.window.showInformationMessage('Argo：没有未解决的评论');
@@ -1772,13 +1857,14 @@ class ReviewView {
       items.push({ label: repoTitle(g.repo), kind: vscode.QuickPickItemKind.Separator }, ...g.notes);
     }
     const picks = await vscode.window.showQuickPick(items, { canPickMany: true, placeHolder: '选择要交给 Agent 的评论（按仓库分别发给各自的 Agent）' });
-    if (!picks || !picks.length) return;
+    if (!picks || !picks.length || this.disposed) return;
     const instruction = await vscode.window.showInputBox({ prompt: '附一句指令', value: '请按这些评审意见修改，改完告诉我' });
-    if (instruction === undefined) return;
+    if (instruction === undefined || this.disposed) return;
     const skipped = [];
     for (const g of model.notesByRepo(picks)) {
+      if (this.disposed) break;
       const target = await this.pickAgent('handoff', g.repo);
-      if (!target) break;
+      if (!target || this.disposed) break;
       if (target.skip) {
         skipped.push(`${repoTitle(g.repo)} 的 ${g.notes.length} 条`);
         continue;
@@ -1787,9 +1873,13 @@ class ReviewView {
       const remote = g.notes.filter((p) => p.mrThread).map((p) => p.mrThread);
       if (local.length) await this.sendNotes(local, 'fix', target, instruction);
       if (!remote.length) continue;
+      if (!mr || this.disposed || this.mr !== mr || this.mrSeq !== gen || this.mrScopeLost) {
+        vscode.window.showWarningMessage('Argo：MR 已切换、关闭或账号身份变化，已取消发送 MR 评论');
+        break;
+      }
       const t = Object.assign({}, target);
       delete t.requestId;
-      if (!this.deps.post(model.agentTextMessage(target.requestId, t, mrFixText(remote, this.mr.repo, instruction, this.mr.url)))) {
+      if (!this.deps.post(model.agentTextMessage(target.requestId, t, mrFixText(remote, mr.repo, instruction, mr.url)))) {
         vscode.window.showErrorMessage('Argo：未连接到 Argo');
       }
     }
@@ -1860,35 +1950,66 @@ class ReviewView {
     return `Argo：已${what} ${now} 条评论${already ? `，另有 ${already} 条此前已发布，没有重复发` : ''}`;
   }
 
+  mrStillValid(mr, gen, what, { requireHead = true } = {}) {
+    if (this.disposed) return false;
+    if (!this.mr || this.mr !== mr || this.mrSeq !== gen) {
+      vscode.window.showWarningMessage(`Argo：MR 已切换或关闭，已取消${what}`);
+      return false;
+    }
+    if (this.mrScopeLost) {
+      vscode.window.showWarningMessage(`Argo：账号身份不可确认，请刷新后再${what}`);
+      return false;
+    }
+    if (this.mrUpdated) {
+      vscode.window.showWarningMessage(`Argo：MR 已更新，请先刷新再${what}`);
+      return false;
+    }
+    if (requireHead && !mr.head) {
+      vscode.window.showWarningMessage('Argo：无法确认 MR 的 head 提交，不能发布');
+      return false;
+    }
+    return true;
+  }
+
   publish(arg) {
     return this.mrWrite(() => this.publishNow(arg));
   }
 
   async publishNow(arg) {
     if (!this.mrReady('发布')) return;
+    const mr = this.mr;
+    const gen = this.mrSeq;
     const list = this.notesOf(arg);
     if (!list.length) return;
     const cmp = this.mrCompare();
     for (const n of list) {
-      const why = model.publishBlock(n, this.mr, cmp);
+      const why = model.publishBlock(n, mr, cmp);
       if (why) {
         vscode.window.showWarningMessage(`Argo：${model.publishLine(n)} 不能发布到 MR：${why}`);
         return;
       }
     }
     const ok = await vscode.window.showWarningMessage(
-      `把这条评论发布到 MR「${this.mr.title || this.mr.url}」？发布后其他评审者可见。`,
+      `把这条评论发布到 MR「${mr.title || mr.url}」？发布后其他评审者可见。`,
       { modal: true, detail: list.map(model.publishLine).join('\n') }, '发布');
     if (ok !== '发布') return;
+    if (!this.mrStillValid(mr, gen, '发布')) return;
+    const cmpNow = this.mrCompare();
+    for (const n of list) {
+      const why = model.publishBlock(n, mr, cmpNow);
+      if (why) {
+        vscode.window.showWarningMessage(`Argo：${model.publishLine(n)} 不能发布到 MR：${why}`);
+        return;
+      }
+    }
     // One note is a review of one: the same checked path as 「提交评审」.
     try {
-      const res = await this.client.mrSubmit(this.mr.url, this.mr.head, list.map((n) => n.id));
+      const res = await this.client.mrSubmit(mr.url, mr.head, list.map((n) => n.id));
       vscode.window.showInformationMessage(this.publishedText(res, '发布'));
     } catch (err) {
       showError('发布到 MR', err);
     }
-    await this.loadMR();
-    await this.loadNotes();
+    await Promise.all([this.loadMR(), this.loadNotes()]);
   }
 
   submitReview() {
@@ -1897,6 +2018,8 @@ class ReviewView {
 
   async submitReviewNow() {
     if (!this.mrReady('提交')) return;
+    const mr = this.mr;
+    const gen = this.mrSeq;
     // RV-14: only notes written on this MR's head / merge base, none
     // preselected; the confirmation lists every one that goes public.
     const drafts = this.mrDrafts();
@@ -1908,27 +2031,48 @@ class ReviewView {
       label: `${n.path}:${model.linesLabel(n)}`, detail: (n.messages[0] || { body: '' }).body, picked: false, note: n,
     })), { canPickMany: true, placeHolder: '选择要提交到 MR 的评论（只列出在本 MR 版本上写的；提交后会公开）' });
     if (!picks || !picks.length) return;
+    if (!this.mrStillValid(mr, gen, '提交')) return;
+    const cmpAfterPick = this.mrCompare();
+    for (const p of picks) {
+      const why = model.publishBlock(p.note, mr, cmpAfterPick);
+      if (why) {
+        vscode.window.showWarningMessage(`Argo：${model.publishLine(p.note)} 不能发布到 MR：${why}`);
+        return;
+      }
+    }
     const ok = await vscode.window.showWarningMessage(
-      `把下面 ${picks.length} 条评论作为公开评论提交到 MR「${this.mr.title || this.mr.url}」？其它评审者会看到；只有点「提交评审」才会写入一次。`,
+      `把下面 ${picks.length} 条评论作为公开评论提交到 MR「${mr.title || mr.url}」？其它评审者会看到；只有点「提交评审」才会写入一次。`,
       { modal: true, detail: picks.map((p) => model.publishLine(p.note)).join('\n') }, '提交评审');
     if (ok !== '提交评审') return;
+    if (!this.mrStillValid(mr, gen, '提交')) return;
+    const cmpNow = this.mrCompare();
+    for (const p of picks) {
+      const why = model.publishBlock(p.note, mr, cmpNow);
+      if (why) {
+        vscode.window.showWarningMessage(`Argo：${model.publishLine(p.note)} 不能发布到 MR：${why}`);
+        return;
+      }
+    }
     try {
-      const res = await this.client.mrSubmit(this.mr.url, this.mr.head, picks.map((p) => p.note.id));
+      const res = await this.client.mrSubmit(mr.url, mr.head, picks.map((p) => p.note.id));
       vscode.window.showInformationMessage(this.publishedText(res, '提交'));
     } catch (err) {
       showError('提交评审', err);
     }
-    await this.loadMR();
-    await this.loadNotes();
+    await Promise.all([this.loadMR(), this.loadNotes()]);
   }
 
   async mrReplyGeneral(arg) {
     const t = this.mrThreadOf(arg);
-    if (!t || !this.mr) return;
+    const mr = this.mr;
+    const gen = this.mrSeq;
+    if (!t || !mr) return;
+    if (!this.mrStillValid(mr, gen, '回复', { requireHead: false })) return;
     const body = await vscode.window.showInputBox({ prompt: '回复这条 MR 讨论（发布到 MR）' });
     if (!body || !body.trim()) return;
+    if (!this.mrStillValid(mr, gen, '回复', { requireHead: false })) return;
     try {
-      await this.client.mrReply(this.mr.url, t.id, body.trim());
+      await this.client.mrReply(mr.url, t.id, body.trim());
     } catch (err) {
       showError('回复 MR', err);
       return;
