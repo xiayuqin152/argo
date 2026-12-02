@@ -14,6 +14,7 @@ type ProjectGroup struct {
 // ProjectLayout is the sidebar's display metadata, never directory membership.
 type ProjectLayout struct {
 	Groups           []ProjectGroup `json:"groups"`
+	PinnedProjects   []string       `json:"pinnedProjects"`
 	PinnedWorkspaces []string       `json:"pinnedWorkspaces"`
 }
 
@@ -28,7 +29,11 @@ func layoutOf(f file) ProjectLayout {
 	for _, w := range f.Workspaces {
 		workspaces[w.ID] = true
 	}
-	out := ProjectLayout{Groups: make([]ProjectGroup, 0, len(f.Groups)), PinnedWorkspaces: make([]string, 0, len(f.PinnedWorkspaces))}
+	out := ProjectLayout{
+		Groups:           make([]ProjectGroup, 0, len(f.Groups)),
+		PinnedProjects:   make([]string, 0, len(f.PinnedProjects)),
+		PinnedWorkspaces: make([]string, 0, len(f.PinnedWorkspaces)),
+	}
 	groups := make(map[string]bool, len(f.Groups))
 	claimed := make(map[string]bool, len(f.Projects))
 	for _, g := range f.Groups {
@@ -47,6 +52,13 @@ func layoutOf(f file) ProjectLayout {
 			return ids
 		}()
 		out.Groups = append(out.Groups, g)
+	}
+	pinnedProjects := make(map[string]bool, len(f.PinnedProjects))
+	for _, id := range f.PinnedProjects {
+		if projects[id] && !pinnedProjects[id] {
+			pinnedProjects[id] = true
+			out.PinnedProjects = append(out.PinnedProjects, id)
+		}
 	}
 	pinned := make(map[string]bool, len(f.PinnedWorkspaces))
 	for _, id := range f.PinnedWorkspaces {
@@ -107,6 +119,22 @@ func detachProject(groups []ProjectGroup, projectID string) {
 		}
 		groups[i].ProjectIDs = ids
 	}
+}
+
+func unpinID(ids []string, target string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id != target {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (s *Store) writeLayout(f file) (ProjectLayout, error) {
@@ -290,5 +318,58 @@ func (s *Store) SetWorkspacePinned(id string, pinned bool, beforeID string) (Pro
 		ids[at] = id
 	}
 	f.PinnedWorkspaces = ids
+	return s.writeLayout(f)
+}
+
+// SetProjectPinned pins/unpins a Project at the top of the sidebar and optionally
+// inserts it before another pinned Project. Repeating a pin with beforeID reorders
+// only PinnedProjects; Project membership, roots and Workspaces stay untouched.
+func (s *Store) SetProjectPinned(id string, pinned bool, beforeID string) (ProjectLayout, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := s.read()
+	if err != nil {
+		return ProjectLayout{}, err
+	}
+	if projectIndex(f.Projects, id) < 0 {
+		return ProjectLayout{}, ErrNotFound
+	}
+	if id == beforeID && beforeID != "" {
+		return ProjectLayout{}, fmt.Errorf("%w：项目不能排到自身之前", ErrInvalid)
+	}
+	current := layoutOf(f).PinnedProjects
+	if pinned && beforeID != "" {
+		found := false
+		for _, other := range current {
+			if other == beforeID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return ProjectLayout{}, fmt.Errorf("%w：目标项目未置顶", ErrInvalid)
+		}
+	}
+	ids := make([]string, 0, len(current)+1)
+	for _, other := range current {
+		if other != id {
+			ids = append(ids, other)
+		}
+	}
+	if pinned {
+		at := len(ids)
+		if beforeID != "" {
+			for i, other := range ids {
+				if other == beforeID {
+					at = i
+					break
+				}
+			}
+		}
+		ids = append(ids, "")
+		copy(ids[at+1:], ids[at:])
+		ids[at] = id
+	}
+	f.PinnedProjects = ids
 	return s.writeLayout(f)
 }

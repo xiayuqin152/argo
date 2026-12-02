@@ -56,6 +56,12 @@ var harnessInjectedPrefixes = []string{
 	"this session is being continued from a previous conversation",
 }
 
+// IsHarnessInjectedUserText reports whether text starts with a known native
+// harness wrapper rather than a human prompt.
+func IsHarnessInjectedUserText(text string) bool {
+	return isHarnessInjectedUserText(text)
+}
+
 // isHarnessInjectedUserText reports only shapes observed from native
 // harnesses. An unknown leading tag (for example a real <user_query> prompt)
 // is not machinery and stays a user turn.

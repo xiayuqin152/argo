@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/paths"
@@ -22,6 +24,128 @@ type nativeHistorySource struct {
 }
 
 var errNativeSourcesUnreadable = errors.New("部分续接前交接记录暂不可读，请修复来源后刷新")
+
+// loadReadOnlyTeamsFor is providers.LoadReadOnlyTeamsFor; replaceable in tests
+// to verify ReadOnlyTeams caching across repeated GET /api/agents requests.
+var loadReadOnlyTeamsFor = providers.LoadReadOnlyTeamsFor
+
+const readOnlyTeamsCacheTTL = 5 * time.Second
+
+type readOnlyTeamsKey struct {
+	root   string
+	ws     string
+	engine string
+}
+
+type runTeamFileStamps struct {
+	manifest fileStamp
+	binding  fileStamp
+}
+
+type cachedReadOnlyTeams struct {
+	teams        *providers.ReadOnlyTeams
+	rootStamp    fileStamp
+	loadedAt     time.Time
+	memberStamps map[string]runTeamFileStamps
+}
+
+func (h *queueHub) invalidateTeamsCache() {
+	if h == nil {
+		return
+	}
+	h.teamsMu.Lock()
+	clear(h.teamsCache)
+	h.teamsMu.Unlock()
+}
+
+func readRunTeamStamps(root, id string) runTeamFileStamps {
+	dir := filepath.Join(root, id)
+	return runTeamFileStamps{
+		manifest: statStamp(filepath.Join(dir, "manifest.json")),
+		binding:  statStamp(filepath.Join(dir, "binding.json")),
+	}
+}
+
+func (h *queueHub) loadOrGetReadOnlyTeams(ctx context.Context, ws, engine string, m model.Manifest) (*providers.ReadOnlyTeams, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	root, rerr := store.Root()
+	if rerr != nil {
+		return loadReadOnlyTeamsFor(ctx, ws, engine)
+	}
+	key := readOnlyTeamsKey{root: root, ws: ws, engine: engine}
+	curRoot := statAnyStamp(root)
+
+	h.teamsMu.Lock()
+	ent := h.teamsCache[key]
+	h.teamsMu.Unlock()
+
+	if ent != nil && curRoot.ok && curRoot == ent.rootStamp && time.Since(ent.loadedAt) < readOnlyTeamsCacheTTL {
+		if runs, unreadable, ok := ent.teams.RunsFor(m); ok && !unreadable {
+			valid := true
+			// Validate the manifest and binding stamps of every run in m's team
+			// chain and any previously observed member directories so direct disk
+			// edits, faults, and repairs invalidate immediately.
+			for id := range runs {
+				if _, tracked := ent.memberStamps[id]; !tracked {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				for id, want := range ent.memberStamps {
+					if readRunTeamStamps(root, id) != want {
+						valid = false
+						break
+					}
+				}
+			}
+			if valid {
+				h.teamsCacheHits.Add(1)
+				return ent.teams, nil
+			}
+		}
+	}
+
+	loaded, err := loadReadOnlyTeamsFor(ctx, ws, engine)
+	if cancel := ctx.Err(); cancel != nil {
+		return nil, cancel
+	}
+	if err != nil {
+		return nil, err
+	}
+	postRoot := statAnyStamp(root)
+	if postRoot.ok && postRoot == curRoot {
+		if runs, unreadable, ok := loaded.RunsFor(m); ok && !unreadable {
+			stamps := make(map[string]runTeamFileStamps, len(runs))
+			for id := range runs {
+				stamps[id] = readRunTeamStamps(root, id)
+			}
+			if ent != nil {
+				for id := range ent.memberStamps {
+					if _, already := stamps[id]; !already && len(stamps) < 64 {
+						if statAnyStamp(filepath.Join(root, id)).ok {
+							stamps[id] = readRunTeamStamps(root, id)
+						}
+					}
+				}
+			}
+			h.teamsMu.Lock()
+			if h.teamsCache == nil || len(h.teamsCache) > 64 {
+				h.teamsCache = map[readOnlyTeamsKey]*cachedReadOnlyTeams{}
+			}
+			h.teamsCache[key] = &cachedReadOnlyTeams{
+				teams:        loaded,
+				rootStamp:    postRoot,
+				loadedAt:     time.Now(),
+				memberStamps: stamps,
+			}
+			h.teamsMu.Unlock()
+		}
+	}
+	return loaded, nil
+}
 
 // No caller queue/run/submit lock is held. Inspect one original queue at a
 // time; taking predecessor locks from a locked queue view reverses adopt's
@@ -41,14 +165,14 @@ func (h *queueHub) nativeHistorySources(ctx context.Context, run string) ([]nati
 	if !origin.Valid() || home == "" {
 		return nil, nil
 	}
-	teamsCache, err := providers.LoadReadOnlyTeamsFor(ctx, m.WorkspaceID, m.Profile.Engine)
+	teamsCache, err := loadReadOnlyTeamsFor(ctx, m.WorkspaceID, m.Profile.Engine)
 	if cancel := ctx.Err(); cancel != nil {
 		return nil, cancel
 	}
 	if err != nil {
 		return nil, errNativeSourcesUnreadable
 	}
-	return h.nativeHistorySourcesFrom(ctx, run, &teamsCache)
+	return h.nativeHistorySourcesForManifest(ctx, m, m.WorkspaceID, &teamsCache)
 }
 
 func (h *queueHub) nativeHistorySourcesFrom(ctx context.Context, run string, teamsCache **providers.ReadOnlyTeams) ([]nativeHistorySource, error) {
@@ -59,6 +183,14 @@ func (h *queueHub) nativeHistorySourcesFrom(ctx context.Context, run string, tea
 	if err != nil {
 		return nil, err
 	}
+	return h.nativeHistorySourcesForManifest(ctx, m, "", teamsCache)
+}
+
+func (h *queueHub) nativeHistorySourcesForManifest(ctx context.Context, m model.Manifest, wsFilter string, teamsCache **providers.ReadOnlyTeams) ([]nativeHistorySource, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	run := m.ID
 	if !m.Resume {
 		return nil, nil
 	}
@@ -72,7 +204,7 @@ func (h *queueHub) nativeHistorySourcesFrom(ctx context.Context, run string, tea
 	var teams *providers.ReadOnlyTeams
 	if teamsCache != nil {
 		if *teamsCache == nil {
-			loaded, err := providers.LoadReadOnlyTeams(ctx)
+			loaded, err := h.loadOrGetReadOnlyTeams(ctx, wsFilter, "", m)
 			if cancel := ctx.Err(); cancel != nil {
 				return nil, cancel
 			}
@@ -85,6 +217,7 @@ func (h *queueHub) nativeHistorySourcesFrom(ctx context.Context, run string, tea
 	}
 	runs, unreadable, ok := teams.RunsFor(m)
 	if !ok {
+		var err error
 		runs, unreadable, err = providers.TeamRunsWithDiagnostics(run)
 		if cancel := ctx.Err(); cancel != nil {
 			return nil, cancel
@@ -103,6 +236,7 @@ func (h *queueHub) nativeHistorySourcesFrom(ctx context.Context, run string, tea
 		}
 		previous, found := teams.Manifest(id)
 		if !found {
+			var err error
 			previous, err = store.ManifestReadOnly(id)
 			if cancel := ctx.Err(); cancel != nil {
 				return nil, cancel

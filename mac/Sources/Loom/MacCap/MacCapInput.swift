@@ -74,8 +74,11 @@ enum MacCapInput {
         if let element, AX.isSecure(element) {
             throw MacCapError(.secureInput, "目标是密码输入框，Argo 不会向密码框输入")
         }
-        if let pid, let focused = AX.focused(app: pid), AX.isSecure(focused) {
-            throw MacCapError(.secureInput, "目标 App 当前焦点在密码输入框，Argo 不会向密码框输入")
+        if let pid, let focused = AX.focused(app: pid) {
+            if let element, CFEqual(focused, element) { return }
+            if AX.isSecure(focused) {
+                throw MacCapError(.secureInput, "目标 App 当前焦点在密码输入框，Argo 不会向密码框输入")
+            }
         }
     }
 }

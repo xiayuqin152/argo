@@ -56,11 +56,12 @@ function codeView(initial) {
 export class RichMarkdownEditor {
   constructor({ text, onChange, imageURL, onLink }) {
     this.onChange = onChange; this.imageURL = imageURL; this.onLink = onLink;
+    this.destroyed = false; this.slashTimer = 0;
     this.model = parseRichMarkdown(text);
     this.el = h('div.rich-markdown-editor');
     this.toolbar = h('div.rmd-toolbar', { role: 'toolbar', 'aria-label': 'Markdown 编辑工具栏' });
     this.mount = h('div.rmd-mount'); this.el.append(this.toolbar, this.mount);
-    const run = (fn) => { fn(); this.view.focus(); };
+    const run = (fn) => { if (this.isDead()) return; fn(); if (!this.isDead()) this.view.focus(); };
     this.commands = [
       ...[1, 2, 3].map((level) => ({ id: 'h' + level, label: '标题 ' + level, short: 'H' + level, run: () => this.command(setBlockType(schema.nodes.heading, { level })) })),
       { id: 'paragraph', label: '正文', short: '正文', run: () => this.command(setBlockType(schema.nodes.paragraph)) },
@@ -103,15 +104,19 @@ export class RichMarkdownEditor {
           return DecorationSet.create(state.doc, hits);
         } } }),
         new Plugin({ props: { handleTextInput: (_v, _from, _to, value) => {
-          if (value === '/' && this.view.state.selection.$from.parent.type === schema.nodes.paragraph && !this.view.state.selection.$from.parentOffset) setTimeout(() => this.slashMenu(), 0);
+          if (value === '/' && this.view.state.selection.$from.parent.type === schema.nodes.paragraph && !this.view.state.selection.$from.parentOffset) {
+            clearTimeout(this.slashTimer);
+            this.slashTimer = setTimeout(() => { this.slashTimer = 0; if (!this.isDead()) this.slashMenu(); }, 0);
+          }
           return false;
         } } }),
       ] }),
       attributes: { class: 'rmd-document', role: 'textbox', 'aria-label': '所见即所得 Markdown', 'aria-multiline': 'true', spellcheck: 'true' },
       dispatchTransaction: (tr) => {
+        if (this.isDead()) return;
         this.view.updateState(this.view.state.apply(tr));
         if (tr.docChanged) this.onChange(this.model.serialize(this.view.state.doc));
-        if (this.slash) this.slashMenu();
+        if (this.slash && !this.isDead()) this.slashMenu();
       },
       handleKeyDown: (_view, e) => this.menuKey(e),
       handleClickOn: (_v, _pos, node, _nodePos, e) => {
@@ -138,11 +143,13 @@ export class RichMarkdownEditor {
     this.outside = (e) => { if (this.menu && !this.menu.contains(e.target) && !this.view.dom.contains(e.target)) this.closeMenu(); };
     document.addEventListener('pointerdown', this.outside);
     this.themeObserver = new MutationObserver(() => {
+      if (this.isDead()) return;
       // Rebuild node previews for a theme change without changing the document.
       this.view.setProps({ nodeViews: { ...this.view.props.nodeViews, code_block: (n) => codeView(n) } });
     });
     this.themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
   }
+  isDead() { return this.destroyed || !this.view || !!this.view.isDestroyed; }
   button(text, title, onclick, id) {
     return h('button.btn.sm', { type: 'button', title, 'aria-label': title, dataset: id ? { command: id } : {}, onmousedown: (e) => e.preventDefault(), onclick }, text);
   }
@@ -179,19 +186,22 @@ export class RichMarkdownEditor {
   }
   async codeBlock() {
     const language = await promptDialog('代码块语言', { placeholder: 'text、js、go…' });
+    if (this.isDead()) return;
     if (language !== null) this.insertBlock(schema.node('code_block', { language }, schema.text('代码')));
   }
   async inlineMath() {
     const value = await promptDialog('行内数学', { value: 'x^2', code: true });
+    if (this.isDead()) return;
     if (value) { this.view.dispatch(this.view.state.tr.replaceSelectionWith(schema.node('inline_math', { value }))); this.view.focus(); }
   }
   async image() {
     const src = await promptDialog('图片路径或 URL', { placeholder: 'images/diagram.png', validate: (v) => safeDestination(v) ? '' : '请输入相对路径或安全的图片 URL' });
+    if (this.isDead()) return;
     if (src) { this.view.dispatch(this.view.state.tr.replaceSelectionWith(schema.node('image', { src, alt: src.split('/').at(-1) }))); this.view.focus(); }
   }
   async link() {
     const href = await promptDialog('链接地址', { placeholder: 'docs/guide.md 或 https://…', validate: (v) => safeDestination(v) ? '' : '请输入相对路径或安全的链接 URL' });
-    if (!href) return;
+    if (this.isDead() || !href) return;
     const { from, to } = this.view.state.selection, mark = schema.mark('link', { href });
     let tr = this.view.state.tr;
     if (from === to) tr = tr.replaceSelectionWith(schema.text(href, [mark]), false);
@@ -199,6 +209,7 @@ export class RichMarkdownEditor {
     this.view.dispatch(tr); this.view.focus();
   }
   slashMenu() {
+    if (this.isDead()) return;
     const { $from } = this.view.state.selection;
     const match = /^\/([^\n]*)$/.exec($from.parent.textContent);
     if (!match || $from.parent.type !== schema.nodes.paragraph) { this.closeMenu(); return; }
@@ -228,13 +239,13 @@ export class RichMarkdownEditor {
   pickMenu() {
     const command = this.menuCommands[this.menuIndex], slash = this.slash;
     this.closeMenu();
-    if (!command) return;
+    if (!command || this.isDead()) return;
     if (slash) this.view.dispatch(this.view.state.tr.delete(slash.from, slash.to));
-    command.run(); this.view.focus();
+    command.run(); if (!this.isDead()) this.view.focus();
   }
   menuKey(e) {
     if (!this.menu) return false;
-    if (e.key === 'Escape') { this.closeMenu(); this.view.focus(); }
+    if (e.key === 'Escape') { this.closeMenu(); if (!this.isDead()) this.view.focus(); }
     else if (e.key === 'Enter') this.pickMenu();
     else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       this.menuIndex = (this.menuIndex + (e.key === 'ArrowDown' ? 1 : -1) + this.menuCommands.length) % (this.menuCommands.length || 1); this.highlightMenu();
@@ -242,7 +253,12 @@ export class RichMarkdownEditor {
     e.preventDefault(); e.stopPropagation(); return true;
   }
   closeMenu() { this.menu?.remove(); this.menu = null; this.slash = null; }
-  highlight(query) { this.query = query; this.view.updateState(this.view.state); }
-  destroy() { this.closeMenu(); this.themeObserver.disconnect(); document.removeEventListener('pointerdown', this.outside); this.view.destroy(); }
-  focus() { this.view.focus(); }
+  highlight(query) { if (this.isDead()) return; this.query = query; this.view.updateState(this.view.state); }
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    clearTimeout(this.slashTimer); this.slashTimer = 0;
+    this.closeMenu(); this.themeObserver.disconnect(); document.removeEventListener('pointerdown', this.outside); this.view.destroy();
+  }
+  focus() { if (!this.isDead()) this.view.focus(); }
 }

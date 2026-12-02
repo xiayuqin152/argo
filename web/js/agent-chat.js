@@ -118,9 +118,15 @@ export class AgentChat {
       // WebKit applies its Tab caret after the focus event's default action.
       if (this.draftCaret != null) requestAnimationFrame(() => this.restoreDraftCaret());
     });
-    this.input.addEventListener('input', (e) => { this.editDraft(); this.draftCaret = null; this.p.markSeen(); bus.emit('composer-draft'); this.scheduleSaveDraft(); this.scheduleResizeInput(e); this.updateComposer(); });
-    this.input.addEventListener('select', () => this.scheduleSaveDraft());
-    this.input.addEventListener('blur', () => { if (this.draftSaveTimer) this.saveDraft(); });
+    this.approvalsLoaded = false;
+    this.approvalsLoading = false;
+    this.hadDraftPresence = false;
+    this.draftCaretDirty = false;
+    this.ignoreNextDockResize = false;
+    this.minInputHeight = 0;
+    this.input.addEventListener('input', (e) => { this.editDraft(); this.draftCaret = null; this.p.markSeen(); this.syncDraftPresence(); this.scheduleSaveDraft(); this.scheduleResizeInput(e); this.updateComposer(); });
+    this.input.addEventListener('select', () => { this.draftCaretDirty = true; });
+    this.input.addEventListener('blur', () => { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); });
     this.el.addEventListener('keydown', (e) => {
       if (e.isComposing || e.keyCode === 229 || this.ime.composing || this.navigation.ime.composing) return;
       if ((isMac ? e.metaKey : e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') {
@@ -139,12 +145,26 @@ export class AgentChat {
       if (this.visible) { this.renderQuestion(); this.renderApprovals(); this.poll(); this.navigation.resume(); } else { this.cancelRead(); this.navigation.pause(); }
     });
     this.observer.observe(pane.el);
-    this.resizeObserver = new ResizeObserver(() => this.scheduleResizeInput());
+    this.resizeObserver = new ResizeObserver((entries) => {
+      if (this.ignoreNextDockResize && Array.isArray(entries) && entries.length === 1 && entries[0]?.target === this.dock) {
+        this.ignoreNextDockResize = false;
+        if (this.el.clientWidth === this.lastInputWidth && this.el.clientHeight === this.lastElHeight) {
+          const sh = this.scroller.clientHeight;
+          if (sh !== this.lastScrollerHeight) {
+            this.lastScrollerHeight = sh;
+            if (this.stuck && this.mode === 'latest') this.bottom();
+          }
+          return;
+        }
+      }
+      this.ignoreNextDockResize = false;
+      this.scheduleResizeInput();
+    });
     this.resizeObserver.observe(this.el);
     this.resizeObserver.observe(this.dock);
     this.resizeObserver.observe(this.attention);
     this.resizeObserver.observe(this.navigation.el);
-    this.onVisibility = () => { if (document.hidden) { if (this.draftSaveTimer) this.saveDraft(); this.cancelRead(); this.navigation.pause(); } else { this.renderQuestion(); this.renderApprovals(); this.poll(); this.navigation.resume(); } };
+    this.onVisibility = () => { if (document.hidden) { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.cancelRead(); this.navigation.pause(); } else { this.renderQuestion(); this.renderApprovals(); this.poll(); this.navigation.resume(); } };
     document.addEventListener('visibilitychange', this.onVisibility);
     this.unsub = bus.on('agents', (d) => { if (d?.wsID && d.wsID !== this.p.ws) return; if (this.active) this.renderQuestion(); });
     this.unsubApproval = bus.on('agent-approval', ({ hostID, item, items, live = true, snapshot = 0 }) => {
@@ -153,6 +173,7 @@ export class AgentChat {
         if (snapshot <= (this.approvalSnapshotBase || 0) || snapshot <= (this.approvalGlobalSnapshot || 0)) return;
         this.approvalGlobalSnapshot = snapshot;
         this.approvalItems = new Map(items.map((it) => [it.id, it]));
+        this.approvalsLoaded = true;
         this.renderApprovals();
         return;
       }
@@ -265,6 +286,7 @@ export class AgentChat {
     });
   }
   resizeInput() {
+    // Batch all DOM layout reads BEFORE style/class mutations to avoid forced reflows.
     const width = this.el.clientWidth;
     if (!this.active || !width) { this.lastScrollerHeight = undefined; return; }
     const height = this.el.clientHeight, compact = height < 500, navigating = !this.navigation.panel.hidden;
@@ -274,6 +296,15 @@ export class AgentChat {
       this.dockPaddingBottom = parseFloat(getComputedStyle(this.dock).paddingBottom) || 0;
     }
     const padding = this.dockPaddingBottom;
+    const prevInputOffset = this.input.offsetHeight;
+    const prevInputClient = this.input.clientHeight;
+    const inputScrollHeight = this.input.scrollHeight;
+    const composerScrollHeight = this.composer.scrollHeight;
+    const attentionOffset = this.attention.offsetHeight;
+    const navOffset = this.navigation.el.offsetHeight;
+    const jumpOffset = this.jump.hidden ? 0 : this.jump.offsetHeight;
+    const dockStatusScroll = this.dockStatus.scrollHeight;
+    const scrollerHeight = this.scroller.clientHeight;
     const layoutKey = `${height}:${compact ? 1 : 0}:${navigating ? 1 : 0}`;
     if (this.lastLayoutKey !== layoutKey) {
       this.lastLayoutKey = layoutKey;
@@ -301,15 +332,6 @@ export class AgentChat {
         this.navigation.el.style.setProperty('--chat-navigation-max', navigationMax);
       }
     }
-    const prevInputOffset = this.input.offsetHeight;
-    const prevInputClient = this.input.clientHeight;
-    const inputScrollHeight = this.input.scrollHeight;
-    const composerScrollHeight = this.composer.scrollHeight;
-    const attentionOffset = this.attention.offsetHeight;
-    const navOffset = this.navigation.el.offsetHeight;
-    const jumpOffset = this.jump.hidden ? 0 : this.jump.offsetHeight;
-    const dockStatusScroll = this.dockStatus.scrollHeight;
-    const scrollerHeight = this.scroller.clientHeight;
     const inputBoxDelta = Math.max(0, prevInputOffset - prevInputClient);
     const fixed = composerScrollHeight - prevInputOffset + attentionOffset + navOffset + (compact && navigating ? 44 : 60) + padding + jumpOffset;
     const status = Math.min(dockStatusScroll, compact ? 32 : 100);
@@ -327,6 +349,7 @@ export class AgentChat {
     this.lastInputLen = val.length;
     this.lastInputLines = newlines;
     this.lastInputWidth = width;
+    this.lastElHeight = height;
     this.inputMayShrink = false;
     this.inputPureGrow = false;
     let nextInputHeight;
@@ -340,6 +363,7 @@ export class AgentChat {
         nextInputHeight = Math.min(inputScrollHeight, max);
         if (this.input.style.maxHeight !== maxStr) this.input.style.maxHeight = maxStr;
       }
+      if (nextInputHeight > 0 && (!this.minInputHeight || nextInputHeight < this.minInputHeight)) this.minInputHeight = nextInputHeight;
     } else if (currentHeight === 'auto' || inputScrollHeight > prevInputClient) {
       nextInputHeight = Math.min(inputScrollHeight, max);
       if (this.input.style.maxHeight !== maxStr) this.input.style.maxHeight = maxStr;
@@ -347,7 +371,9 @@ export class AgentChat {
         const heightStr = `${nextInputHeight}px`;
         if (currentHeight !== heightStr) this.input.style.height = heightStr;
       }
-    } else if (!widthChanged && currentHeight && currentHeight.endsWith('px') && (sameVal || (!mayShrink && pureGrow && val.length >= prevLen && newlines >= prevLines))) {
+    } else if (!widthChanged && currentHeight && currentHeight.endsWith('px')
+      && (sameVal || (!mayShrink && pureGrow && val.length >= prevLen && newlines >= prevLines)
+        || (newlines === 0 && this.minInputHeight > 0 && prevInputClient <= this.minInputHeight && inputScrollHeight <= prevInputClient))) {
       nextInputHeight = Math.min(parseFloat(currentHeight), max);
       if (this.input.style.maxHeight !== maxStr) this.input.style.maxHeight = maxStr;
       const heightStr = `${nextInputHeight}px`;
@@ -356,8 +382,10 @@ export class AgentChat {
       this.input.style.height = 'auto';
       if (this.input.style.maxHeight !== maxStr) this.input.style.maxHeight = maxStr;
       nextInputHeight = Math.min(this.input.scrollHeight, max);
+      if (newlines === 0 && nextInputHeight > 0 && (!this.minInputHeight || nextInputHeight < this.minInputHeight)) this.minInputHeight = nextInputHeight;
       this.input.style.height = `${nextInputHeight}px`;
     }
+    if (this.input.style.height !== currentHeight) this.ignoreNextDockResize = true;
     const statusMax = `${Math.max(0, height - fixed - (nextInputHeight + inputBoxDelta))}px`;
     if (this.dockStatus.style.maxHeight !== statusMax) this.dockStatus.style.maxHeight = statusMax;
     const scrollerChanged = this.lastScrollerHeight !== scrollerHeight;
@@ -376,9 +404,17 @@ export class AgentChat {
       if (!this.disposed) this.saveDraft();
     }, 250);
   }
+  syncDraftPresence() {
+    const has = !!(this.input?.value?.trim() || this.attachments?.length || this.uploading);
+    if (has !== !!this.hadDraftPresence) {
+      this.hadDraftPresence = has;
+      bus.emit('composer-draft');
+    }
+  }
   saveDraft() {
     if (this.draftSaveTimer && typeof clearTimeout === 'function') clearTimeout(this.draftSaveTimer);
     this.draftSaveTimer = 0;
+    this.draftCaretDirty = false;
     if (!this.identity) return;
     const draft = { text: this.input.value, caret: this.draftCaret ?? this.input.selectionStart, refs: this.attachments, ws: this.p.ws }, now = Date.now();
     if (!quoteDraftFits(draft, now)) {
@@ -393,7 +429,7 @@ export class AgentChat {
     const same = empty ? !was : !!was && was.text === draft.text && (was.caret || 0) === (draft.caret || 0)
       && (was.ws || '') === (draft.ws || '') && JSON.stringify(was.refs || []) === JSON.stringify(draft.refs);
     if (!same) setDraft(drafts, store, this.draftStoreKey, this.draftID, draft, now);
-    bus.emit('composer-draft');
+    this.syncDraftPresence();
     return true;
   }
   // Capture storage ownership before a restart can dispose/rebind the pane.
@@ -425,6 +461,7 @@ export class AgentChat {
     this.draftCaret = Math.min(d?.caret || 0, this.input.value.length);
     this.restoreDraftCaret();
     this.resizeInput();
+    this.syncDraftPresence();
     if (resumed) { this.resumedDraft = null; this.saveDraft(); }
   }
   restoreDraftCaret() {
@@ -481,7 +518,8 @@ export class AgentChat {
       if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
       this.p.takeoverToast?.remove(); this.resizeInput(); this.renderQuestion(); this.renderApprovals(); this.poll(); this.navigation.resume(); if (user) this.focus();
     } else {
-      this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.saveDraft(); this.cancelRead(); this.navigation.pause(); this.p.flushOutbox(); this.p.refit(); if (user) this.p.focus();
+      this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.saveDraft(); this.cancelRead(); this.navigation.pause();
+      this.p.ensureOpen?.(); this.p.flushOutbox(); this.p.refit(); if (user) this.p.focus();
     }
   }
   focus() { this.p.markSeen(); this.input.focus({ preventScroll: true }); this.restoreDraftCaret(); }
@@ -662,8 +700,12 @@ export class AgentChat {
       this.end = this.windowPage.end;
       const nextHidden = !this.windowPage.later;
       if (this.next.hidden !== nextHidden) this.next.hidden = nextHidden;
-      this.renderPending(); this.renderQuestion(); this.renderApprovals();
-      if (!this.approvalItems) this.loadApprovals();
+      this.syncRun();
+      if (this.canRender()) {
+        const card = this.p.agent ? (typeof app !== 'undefined' ? app.agents.bound(this.p.hostID).get(this.p.agent.run) : null) : this.p.info?.unmanaged;
+        if (card?.state === 'working') this.renderRun(card);
+      }
+      if (!(this.approvalsLoaded ?? !!this.approvalItems) && !this.approvalsLoading) this.loadApprovals();
       const jumpHidden = this.stuck && this.mode === 'latest';
       if (this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
       return;
@@ -676,7 +718,7 @@ export class AgentChat {
     else if (dir === 'latest') this.mode = 'latest';
     this.renderItems(replace);
     this.renderPending(); this.renderQuestion(); this.renderApprovals();
-    if (!this.approvalItems) this.loadApprovals();
+    if (!(this.approvalsLoaded ?? !!this.approvalItems) && !this.approvalsLoading) this.loadApprovals();
     if ((dir === 'latest' || dir === 'tail') && this.stuck) this.bottom();
     else if (replace && dir !== 'latest') { this.scroller.scrollTop = 0; this.stuck = false; this.jump.hidden = false; }
     else if (!this.stuck) this.jump.hidden = false;
@@ -1121,11 +1163,28 @@ export class AgentChat {
     this.sendBtn.title = unmanaged
       ? '手动启动的 CLI 不支持排队；仅在终端停在空输入框时直接写入，否则发送会被拒绝'
       : '发送消息 · 运行时由现有投递规则处理';
-    const { groups, lastUser } = this.projection();
-    const turn = groups.at(-1);
-    const tools = (turn?.children || []).flatMap((it) => it.kind === 'reads' ? it.children : [it]).filter((it) => it.type === 'tool');
-    const current = tools.findLast((it) => !it.done);
-    this.runText.textContent = `正在运行 · 已用时 ${chatElapsed(card.stateStartedAt || lastUser?.at || card.stateAt)} · ${current?.label || '正在回复'}`;
+    const proj = this.projection();
+    if (proj.activeToolLabel === undefined) {
+      let label = '';
+      const turn = proj.groups.at(-1);
+      const kids = turn?.children;
+      if (kids) {
+        outer: for (let i = kids.length - 1; i >= 0; i--) {
+          const it = kids[i];
+          if (it.kind === 'reads') {
+            for (let j = it.children.length - 1; j >= 0; j--) {
+              const sub = it.children[j];
+              if (sub.type === 'tool' && !sub.done) { label = sub.label || ''; break outer; }
+            }
+          } else if (it.type === 'tool' && !it.done) {
+            label = it.label || '';
+            break;
+          }
+        }
+      }
+      proj.activeToolLabel = label;
+    }
+    this.runText.textContent = `正在运行 · 已用时 ${chatElapsed(card.stateStartedAt || proj.lastUser?.at || card.stateAt)} · ${proj.activeToolLabel || '正在回复'}`;
   }
   async interrupt() {
     this.syncRun();
@@ -1208,7 +1267,7 @@ export class AgentChat {
     controllers.add(ctl);
     this.uploading = (this.uploading || 0) + 1;
     this.updateComposer();
-    bus.emit('composer-draft');
+    this.syncDraftPresence();
     this.updateUploadNotice();
     try {
       for (const file of files) {
@@ -1237,12 +1296,13 @@ export class AgentChat {
       if (!ctl.signal.aborted && this.sameSession(context)) {
         this.uploading--;
         this.updateUploadNotice();
-        this.updateComposer(); bus.emit('composer-draft');
+        this.updateComposer(); this.syncDraftPresence();
       }
     }
   }
   async loadApprovals() {
     this.approvalItems ||= new Map();
+    this.approvalsLoading = true;
     const context = this.sessionContext();
     const snapshot = approvalSnapshotVersion(this.p.hostID);
     const seq = this.approvalSeq || 0, request = this.approvalRequestSeq = (this.approvalRequestSeq || 0) + 1;
@@ -1255,10 +1315,14 @@ export class AgentChat {
       for (const [id, item] of this.approvalItems) if (item.status === 'pending' && (versions.get(id) || 0) <= seq && !pending.has(id)) this.approvalItems.delete(id);
       for (const [id, item] of pending) if ((versions.get(id) || 0) <= seq) this.approvalItems.set(id, item);
       this.approvalSnapshotBase = snapshot;
+      this.approvalsLoaded = true;
       this.renderApprovals();
     } catch (e) {
-      if (!this.sameSession(context) || request < (this.approvalAppliedSeq || 0) || (this.approvalGlobalSnapshot || 0) > snapshot || seq !== (this.approvalSeq || 0)) return;
-      this.notice.textContent = `读取审批卡失败：${e.message}`; this.approvalItems = null;
+      if (!this.sameSession(context) || request < (this.approvalAppliedSeq || 0) || (this.approvalGlobalSnapshot || 0) > snapshot) return;
+      this.approvalsLoaded = false;
+      if (seq === (this.approvalSeq || 0)) this.notice.textContent = `读取审批卡失败：${e.message}`;
+    } finally {
+      if (this.approvalRequestSeq === request) this.approvalsLoading = false;
     }
   }
   renderApprovals() {

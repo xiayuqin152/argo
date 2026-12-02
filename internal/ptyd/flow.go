@@ -41,16 +41,73 @@ type client struct {
 	awaitBoundary bool // no safe replay checkpoint yet; never emit a sequence suffix
 	outputFailed  bool // this attachment cannot certify a complete replay
 	gone          bool
+	coalescing    bool
+	notify        chan struct{}
 	viewer        string
 	viewerReady   bool
+}
+
+func (c *client) ensureNotifyLocked() chan struct{} {
+	if c.notify == nil {
+		c.notify = make(chan struct{}, 1)
+	}
+	return c.notify
+}
+
+func (c *client) signalLocked() {
+	if c.notify == nil {
+		return
+	}
+	select {
+	case c.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (t *terminal) signalAllClientsLocked() {
+	for c := range t.clients {
+		c.signalLocked()
+	}
+}
+
+func (t *terminal) ensureReaderNotifyLocked() chan struct{} {
+	if t.readerNotify == nil {
+		t.readerNotify = make(chan struct{}, 1)
+	}
+	return t.readerNotify
+}
+
+func (t *terminal) signalReaderLocked() {
+	if !t.readerWaiting || t.readerNotify == nil {
+		return
+	}
+	select {
+	case t.readerNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (t *terminal) notifyAllLocked() {
+	t.signalAllClientsLocked()
+	t.signalReaderLocked()
+	if t.viewer != nil && t.cond != nil {
+		t.cond.Broadcast()
+	}
 }
 
 func (t *terminal) dropLocked(c *client) {
 	if !c.gone {
 		c.gone = true
-		c.conn.Close()
+		if c.conn != nil {
+			c.conn.Close()
+		}
 	}
-	t.cond.Broadcast()
+	c.signalLocked()
+	t.mayStop.Store(true)
+	t.signalReaderLocked()
+	if t.viewer != nil && t.cond != nil {
+		t.cond.Broadcast()
+	}
 }
 
 // queueLocked gives every client ev once it has the output written so far.
@@ -60,8 +117,8 @@ func (t *terminal) queueLocked(ev Event) { t.queueAtLocked(t.replay.End(), ev) }
 func (t *terminal) queueAtLocked(off int64, ev Event) {
 	for c := range t.clients {
 		c.queueLocked(off, ev)
+		c.signalLocked()
 	}
-	t.cond.Broadcast()
 }
 
 func (c *client) queueLocked(off int64, ev Event) {
@@ -150,7 +207,7 @@ func (s *Server) attach(conn net.Conn, req Request) {
 		WriteJSON(conn, errResponse(err))
 		return
 	}
-	c := &client{conn: conn, flow: req.Flow}
+	c := &client{conn: conn, flow: req.Flow, notify: make(chan struct{}, 1)}
 	t.mu.Lock()
 	if t.closedClients {
 		t.mu.Unlock()
@@ -185,6 +242,9 @@ func (s *Server) attach(conn net.Conn, req Request) {
 		c.queueLocked(t.replay.End(), Event{Type: "output-error", Reason: t.outputError})
 	}
 	t.clients[c] = struct{}{}
+	if c.flow {
+		t.mayStop.Store(true)
+	}
 	info := t.infoLocked()
 	// A view that cannot resume replays the raw output buffer; a full-screen
 	// program that updates cells in place (vim, htop) has lost its first paint
@@ -215,22 +275,57 @@ func (s *Server) attach(conn net.Conn, req Request) {
 	t.writeClient(c)
 }
 
+// parseFastAck decodes canonical `{"type":"ack","n":<digits>}` frames without
+// allocating or invoking reflection JSON unmarshaling. Non-matching payloads
+// return ok=false so the caller falls back to json.Unmarshal.
+func parseFastAck(payload []byte) (int, bool) {
+	const prefix = `{"type":"ack","n":`
+	if len(payload) <= len(prefix)+1 || payload[len(payload)-1] != '}' {
+		return 0, false
+	}
+	for i := 0; i < len(prefix); i++ {
+		if payload[i] != prefix[i] {
+			return 0, false
+		}
+	}
+	digits := payload[len(prefix) : len(payload)-1]
+	if len(digits) == 0 || len(digits) > 9 {
+		return 0, false
+	}
+	n := 0
+	for _, b := range digits {
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+		n = n*10 + int(b-'0')
+	}
+	return n, true
+}
+
 // readClient takes input, resizes and acknowledgements until the client
 // goes away.
 func (t *terminal) readClient(c *client) {
 	defer t.detach(c)
 	br := bufio.NewReaderSize(c.conn, 4<<10)
+	scratch := make([]byte, 4<<10)
 	nextUser := true
 	for {
-		kind, payload, err := ReadFrame(br)
+		kind, payload, err := ReadFrameInto(br, scratch)
 		if err != nil {
 			return
 		}
 		switch kind {
 		case FrameData:
-			t.enqueueInput(payload, nextUser)
+			// Copy out of scratch before enqueueing for asynchronous inputLoop writes.
+			data := make([]byte, len(payload))
+			copy(data, payload)
+			t.enqueueInput(data, nextUser)
 			nextUser = true
 		case FrameJSON:
+			if n, ok := parseFastAck(payload); ok {
+				t.ack(c, n)
+				continue
+			}
 			var ev Event
 			if json.Unmarshal(payload, &ev) != nil {
 				continue
@@ -261,8 +356,17 @@ func (t *terminal) ack(c *client, n int) {
 	if c.blocked && c.unacked <= flowLow {
 		c.blocked = false
 	}
+	unblocked := wasBlocked && !c.blocked
+	if unblocked {
+		c.signalLocked()
+	}
+	if t.readerWaiting && (unblocked || wasStalled) {
+		t.signalReaderLocked()
+	}
+	if wasStalled {
+		t.mayStop.Store(true)
+	}
 	needPauseSync := wasBlocked || wasStalled || t.outputPaused.Load()
-	t.cond.Broadcast()
 	t.mu.Unlock()
 	if needPauseSync {
 		t.syncOutputPaused()
@@ -271,22 +375,23 @@ func (t *terminal) ack(c *client, n int) {
 
 // writeClient sends c its output and events until it goes away.
 func (t *terminal) writeClient(c *client) {
-	var coalesce *time.Timer
-	var coalesceArmed bool
-	var coalesceFor time.Time
+	var coalesceTimer *time.Timer
 	var lastSent time.Time
 	var frameBuf []byte
 	defer func() {
-		if coalesce != nil {
-			coalesce.Stop()
+		if coalesceTimer != nil {
+			coalesceTimer.Stop()
 		}
 	}()
 	for {
 		var events []Event
 		var prefix []byte
+		var readOff int64
 		dataLen := 0
+		lockedReplay := false
 		needPauseSync := false
 		t.mu.Lock()
+		notify := c.ensureNotifyLocked()
 		for {
 			if c.gone {
 				t.mu.Unlock()
@@ -311,7 +416,13 @@ func (t *terminal) writeClient(c *client) {
 				default:
 					// Exit alone is not final: a trailing PTY write may still
 					// complete the sequence and provide a real checkpoint.
-					t.cond.Wait()
+					select {
+					case <-notify:
+					default:
+					}
+					t.mu.Unlock()
+					<-notify
+					t.mu.Lock()
 					continue
 				}
 			}
@@ -340,6 +451,9 @@ func (t *terminal) writeClient(c *client) {
 				}
 				events = append(events, Event{Type: "gap", Dropped: dropped}, snap)
 				c.unacked, c.blocked, c.since = len(prefix), false, time.Time{}
+				if c.flow {
+					t.mayStop.Store(true)
+				}
 				break
 			}
 			if len(c.events) > 0 && c.events[0].off <= c.pos {
@@ -366,46 +480,49 @@ func (t *terminal) writeClient(c *client) {
 				// chunks follow within frameDelay of the previous send.
 				if avail < frameMax && !lastSent.IsZero() {
 					if wait := frameDelay - now.Sub(lastSent); wait > 0 {
-						if !coalesceArmed || !coalesceFor.Equal(lastSent) {
-							if coalesce == nil {
-								coalesce = time.AfterFunc(wait, func() {
-									t.mu.Lock()
-									coalesceArmed = false
-									t.cond.Broadcast()
-									t.mu.Unlock()
-								})
-							} else {
-								coalesce.Reset(wait)
-							}
-							coalesceArmed = true
-							coalesceFor = lastSent
+						select {
+						case <-notify:
+						default:
 						}
-						t.cond.Wait()
+						c.coalescing = true
+						t.mu.Unlock()
+						if coalesceTimer == nil {
+							coalesceTimer = time.NewTimer(wait)
+						} else {
+							if !coalesceTimer.Stop() {
+								select {
+								case <-coalesceTimer.C:
+								default:
+								}
+							}
+							coalesceTimer.Reset(wait)
+						}
+						select {
+						case <-coalesceTimer.C:
+						case <-notify:
+							if !coalesceTimer.Stop() {
+								select {
+								case <-coalesceTimer.C:
+								default:
+								}
+							}
+						}
+						t.mu.Lock()
+						c.coalescing = false
 						continue
 					}
 				}
-				if coalesceArmed && coalesce != nil {
-					coalesce.Stop()
-					coalesceArmed = false
-				}
-				coalesceFor = time.Time{}
 				limit := int64(frameMax)
 				if len(c.events) > 0 {
 					limit = min(limit, c.events[0].off-c.pos) // an event goes out where it happened
 				}
 				want := int(min(limit, avail))
 				if want > 0 {
-					need := frameHeaderSize + want
-					if len(frameBuf) < need {
-						size := max(len(frameBuf)*2, 4<<10)
-						for size < need {
-							size *= 2
-						}
-						size = min(size, frameHeaderSize+frameMax)
-						frameBuf = make([]byte, size)
-					}
-					dataLen = t.replay.ReadInto(frameBuf[frameHeaderSize:frameHeaderSize+want], c.pos)
-					c.pos += int64(dataLen)
+					readOff = c.pos
+					dataLen = want
+					c.pos += int64(want)
+					t.replay.RLock()
+					lockedReplay = true
 				}
 				if c.pos < t.replay.End() {
 					lastSent = time.Time{} // remaining backlog is already due immediately
@@ -416,18 +533,40 @@ func (t *terminal) writeClient(c *client) {
 					wasBlocked := c.blocked
 					c.unacked += dataLen
 					c.blocked = c.unacked >= flowHigh
+					if c.blocked && !wasBlocked {
+						t.mayStop.Store(true)
+					}
 					if c.blocked != wasBlocked || t.outputPaused.Load() {
 						needPauseSync = true
 					}
 					if t.readerWaiting {
-						t.cond.Broadcast() // it may be waiting for this client to catch up
+						t.signalReaderLocked() // it may be waiting for this client to catch up
 					}
 				}
 				break
 			}
-			t.cond.Wait()
+			select {
+			case <-notify:
+			default:
+			}
+			t.mu.Unlock()
+			<-notify
+			t.mu.Lock()
 		}
 		t.mu.Unlock()
+		if lockedReplay {
+			need := frameHeaderSize + dataLen
+			if len(frameBuf) < need {
+				size := max(len(frameBuf)*2, 4<<10)
+				for size < need {
+					size *= 2
+				}
+				size = min(size, frameHeaderSize+frameMax)
+				frameBuf = make([]byte, size)
+			}
+			dataLen = t.replay.readIntoLocked(frameBuf[frameHeaderSize:frameHeaderSize+dataLen], readOff)
+			t.replay.RUnlock()
+		}
 		if needPauseSync {
 			t.syncOutputPaused()
 		}
@@ -469,15 +608,19 @@ func (t *terminal) syncOutputPaused() {
 // then no longer count until they acknowledge again.
 func (t *terminal) waitReaders() {
 	var deadline time.Time
-	var timer *time.Timer
+	var stallTimer *time.Timer
+	entered := false
 	defer func() {
-		if timer != nil {
-			timer.Stop()
+		if stallTimer != nil {
+			stallTimer.Stop()
 		}
-		t.syncOutputPaused()
+		if entered || t.outputPaused.Load() {
+			t.syncOutputPaused()
+		}
 	}()
 	t.mu.Lock()
 	for t.allStoppedLocked() {
+		entered = true
 		now := time.Now()
 		if deadline.IsZero() {
 			t.mu.Unlock()
@@ -488,11 +631,7 @@ func (t *terminal) waitReaders() {
 			}
 			now = time.Now()
 			deadline = now.Add(flowStall)
-			timer = time.AfterFunc(flowStall, func() {
-				t.mu.Lock()
-				t.cond.Broadcast()
-				t.mu.Unlock()
-			})
+			stallTimer = time.NewTimer(flowStall)
 		}
 		if !now.Before(deadline) {
 			for c := range t.clients {
@@ -500,8 +639,18 @@ func (t *terminal) waitReaders() {
 			}
 			break
 		}
+		readerNotify := t.ensureReaderNotifyLocked()
+		select {
+		case <-readerNotify:
+		default:
+		}
 		t.readerWaiting = true
-		t.cond.Wait()
+		t.mu.Unlock()
+		select {
+		case <-readerNotify:
+		case <-stallTimer.C:
+		}
+		t.mu.Lock()
 		t.readerWaiting = false
 	}
 	t.mu.Unlock()

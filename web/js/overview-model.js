@@ -10,7 +10,7 @@
 // request leaves the raw status `active` while the card is `waiting`, and a
 // reset clears the card without touching the raw status.
 
-import { usageMetrics, formatTokens, isStuck, stuckText, busyText, elapsed, patrolOf, patrolText } from './usage.js';
+import { usagePercent, formatTokens, isStuck, stuckText, busyText, elapsed, patrolOf, patrolText } from './usage.js';
 import { attention, attentionKind, isNeedsYou } from './agentstate.js';
 import { agentDisplayStatus } from './sidebar-model.js';
 import { unexpectedEnd } from './end-reason-model.js';
@@ -72,18 +72,24 @@ export function groupByWorkspace(agents = [], workspaces = []) {
 // A field shows only when the CLI reported a positive value: the server sends
 // compactions 0 and a 0% context before the first request, which are not
 // facts worth a line, and nothing is padded with 0.
+const posCount = (n) => (Number.isFinite(n) && n > 0 ? n : null);
 function usageFacts(u) {
-  const m = usageMetrics(u);
-  const c = m.consumption;
-  const input = c?.input;
-  const prompt = (c?.input || 0) + (c?.cacheRead || 0) + (c?.cacheCreation || 0);
+  if (!u || typeof u !== 'object') return { percent: null, input: null, output: null, cacheHit: null, compactions: null };
+  const pct = usagePercent(u);
+  const hasContext = Number.isFinite(u.context) && u.context > 0;
+  const tel = u.telemetry && typeof u.telemetry === 'object' ? u.telemetry : null;
+  const input = tel ? posCount(tel.inputTokens) : null;
+  const output = tel ? posCount(tel.outputTokens) : null;
+  const cacheRead = tel ? posCount(tel.cacheReadTokens) : null;
+  const cacheCreation = tel ? posCount(tel.cacheCreationTokens) : null;
+  const prompt = (input || 0) + (cacheRead || 0) + (cacheCreation || 0);
   // B11: 卡片信息密度——除上下文/输入/压缩外，补充输出量与缓存命中率（数据本就采集，仅未展示）。
   return {
-    percent: m.percent !== null && m.context ? m.percent : null,
-    input: input > 0 ? input : null,
-    output: c?.output > 0 ? c.output : null,
-    cacheHit: c?.cacheRead > 0 && prompt > 0 ? Math.round((c.cacheRead * 100) / prompt) : null,
-    compactions: m.compactions > 0 ? m.compactions : null,
+    percent: pct !== null && hasContext ? pct : null,
+    input,
+    output,
+    cacheHit: cacheRead && prompt > 0 ? Math.round((cacheRead * 100) / prompt) : null,
+    compactions: posCount(u.compactions),
   };
 }
 

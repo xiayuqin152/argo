@@ -261,6 +261,34 @@ func claudeContentHasRunIDHint(v any) bool {
 // workflowStarted binds a Workflow call to the run and task ID its structured
 // toolUseResult or text output names.
 func (f *claudeFile) workflowStarted(callID string, failed bool, result object, content any, at time.Time) {
+	f.workflowStartedFields(
+		callID, failed,
+		firstNonEmpty(str(result["runId"]), str(result["run_id"])),
+		firstNonEmpty(str(result["taskId"]), str(result["task_id"])),
+		firstNonEmpty(str(result["scriptPath"]), str(result["script_path"])),
+		firstNonEmpty(str(result["workflowName"]), str(result["workflow_name"])),
+		str(result["summary"]),
+		content, at,
+	)
+}
+
+func (f *claudeFile) workflowStartedWire(callID string, failed bool, tur *claudeToolUseResultWire, content *claudeLazyContent, at time.Time) {
+	var runID, taskID, scriptPath, wfName, summary string
+	if tur != nil {
+		runID = firstNonEmpty(tur.RunID, tur.RunIDSnake)
+		taskID = firstNonEmpty(tur.TaskID, tur.TaskIDSnake)
+		scriptPath = firstNonEmpty(tur.ScriptPath, tur.ScriptPathSnake)
+		wfName = firstNonEmpty(tur.WorkflowName, tur.WorkflowNameSnake)
+		summary = tur.Summary
+	}
+	var contentArg any
+	if content != nil {
+		contentArg = content
+	}
+	f.workflowStartedFields(callID, failed, runID, taskID, scriptPath, wfName, summary, contentArg, at)
+}
+
+func (f *claudeFile) workflowStartedFields(callID string, failed bool, runID, taskID, scriptPath, wfName, summary string, content any, at time.Time) {
 	call, hadCall := f.workflowCalls[callID]
 	if hadCall {
 		delete(f.workflowCalls, callID)
@@ -268,7 +296,6 @@ func (f *claudeFile) workflowStarted(callID string, failed bool, result object, 
 	if failed {
 		return
 	}
-	runID := firstNonEmpty(str(result["runId"]), str(result["run_id"]))
 	var text string
 	textLoaded := false
 	loadText := func() string {
@@ -288,7 +315,6 @@ func (f *claudeFile) workflowStarted(callID string, failed bool, result object, 
 	if runID == "" {
 		return
 	}
-	taskID := firstNonEmpty(str(result["taskId"]), str(result["task_id"]))
 	if taskID == "" {
 		if lazy, ok := content.(*claudeLazyContent); !ok || bytes.Contains(lazy.raw, claudeTaskIDNeedle) {
 			if t := loadText(); strings.Contains(t, "Task ID:") {
@@ -298,7 +324,7 @@ func (f *claudeFile) workflowStarted(callID string, failed bool, result object, 
 			}
 		}
 	}
-	if scriptPath := firstNonEmpty(str(result["scriptPath"]), str(result["script_path"])); scriptPath != "" {
+	if scriptPath != "" {
 		call.ScriptPath = scriptPath
 		if call.Name == "" || len(call.Phases) == 0 {
 			name, phases := workflowMeta(workflowScript(object{"scriptPath": scriptPath}))
@@ -310,10 +336,10 @@ func (f *claudeFile) workflowStarted(callID string, failed bool, result object, 
 			}
 		}
 	}
-	if wfName := firstNonEmpty(str(result["workflowName"]), str(result["workflow_name"])); call.Name == "" && wfName != "" {
+	if call.Name == "" && wfName != "" {
 		call.Name = wfName
 	}
-	if summary := str(result["summary"]); summary != "" {
+	if summary != "" {
 		call.Summary = summary
 	}
 	if prev, existed := f.workflowRuns[runID]; existed {
@@ -728,7 +754,6 @@ func workflowHookTerminalStatus(status string) (string, bool) {
 // its agents ended, and each run gets its phase, progress, and latest activity
 // timestamp.
 func (c *claudeSession) settleWorkflows(s *model.Snapshot, events []HookEvent) {
-	s.Workflows = nil
 	var latestStop *HookEvent
 	var latestEnd time.Time
 	for i := range events {
@@ -742,6 +767,11 @@ func (c *claudeSession) settleWorkflows(s *model.Snapshot, events []HookEvent) {
 			latestEnd = e.Received
 		}
 	}
+	c.settleWorkflowsWithHookSummary(s, latestStop, latestEnd)
+}
+
+func (c *claudeSession) settleWorkflowsWithHookSummary(s *model.Snapshot, latestStop *HookEvent, latestEnd time.Time) {
+	s.Workflows = nil
 	var stopTasks map[string]HookBackgroundTask
 	stopHasRunningWorkflow := false
 	if latestStop != nil {

@@ -11,8 +11,22 @@ final class BrowserDarkModeController {
     static let world = WKContentWorld.world(name: "loom-dark-mode")
     private static let marker = "// Argo browser dark mode: managed WKUserScript\n"
 
+    // Shared immutable 379 KB Dark Reader library, loaded lazily only when dark mode is enabled.
+    private static let librarySource: String? = {
+        guard let darkReader = BrowserResources.darkReader,
+              let detector = BrowserResources.darkDetector,
+              let glue = BrowserResources.darkMode else { return nil }
+        return marker + darkReader + "\n;\n" + detector + "\n;\n" + glue
+    }()
+    private static let libraryScript: WKUserScript? = {
+        guard let source = librarySource else { return nil }
+        return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: world)
+    }()
+
     private let settings: BrowserDarkModeSettings
     private(set) var configuration: BrowserDarkModeConfiguration
+    private var cachedConfig: BrowserDarkModeConfiguration?
+    private var cachedConfigScript: WKUserScript?
 
     init(settings: BrowserDarkModeSettings = BrowserDarkModeSettings()) {
         self.settings = settings
@@ -35,6 +49,7 @@ final class BrowserDarkModeController {
         if persist { settings.configuration = next }
         guard next != configuration else { return }
         // Argo's look flipping under 始终暗色 / 跟随网站 changes nothing a page shows.
+        let previous = configuration
         let repaint = !next.rendersAs(configuration)
         configuration = next
         guard repaint else { return }
@@ -42,36 +57,69 @@ final class BrowserDarkModeController {
         for view in views {
             let content = view.configuration.userContentController
             if !controllers.contains(where: { $0 === content }) { controllers.append(content) }
-            apply(to: view)
+            if next.needsApply(for: view.url, after: previous) {
+                apply(to: view)
+            }
         }
         for content in controllers { replaceScript(in: content) }
     }
 
     private func apply(to view: LoomBrowserView) {
         guard let json = Self.json(configuration.json) else { return }
-        view.evaluateJavaScript("globalThis.__argoDarkMode?.set(\(json));0", in: nil,
-                                in: Self.world, completionHandler: nil)
+        if !configuration.darkens {
+            view.evaluateJavaScript("globalThis.__argoDarkMode?.set(\(json));0", in: nil,
+                                    in: Self.world, completionHandler: nil)
+            return
+        }
+        Task { @MainActor [weak self, weak view] in
+            guard let self, let view else { return }
+            let setJS = "globalThis.__argoDarkMode ? (globalThis.__argoDarkMode?.set(\(json)), true) : false"
+            let applied: Bool
+            do {
+                applied = (try await view.evaluateJavaScript(setJS, in: nil, contentWorld: Self.world)) as? Bool == true
+            } catch {
+                return
+            }
+            guard !applied,
+                  self.configuration.darkens,
+                  let latestJSON = Self.json(self.configuration.json),
+                  let library = Self.librarySource else { return }
+            let bootstrap = "if (globalThis.__argoDarkMode) { globalThis.__argoDarkMode.set(\(latestJSON)); } else { globalThis.__argoDarkConfig=\(latestJSON);\n\(library)\n } 0"
+            _ = try? await view.evaluateJavaScript(bootstrap, in: nil, contentWorld: Self.world)
+        }
     }
 
     private func replaceScript(in content: WKUserContentController) {
-        let others = content.userScripts.filter { !$0.source.hasPrefix(Self.marker) }
-        content.removeAllUserScripts()
-        for script in others { content.addUserScript(script) }
-        guard let script = Self.script(configuration) else {
+        let existing = content.userScripts
+        let hadManaged = existing.contains { $0.source.hasPrefix(Self.marker) }
+        guard configuration.darkens else {
+            guard hadManaged else { return }
+            let others = existing.filter { !$0.source.hasPrefix(Self.marker) }
+            content.removeAllUserScripts()
+            for script in others { content.addUserScript(script) }
+            return
+        }
+        if hadManaged {
+            let others = existing.filter { !$0.source.hasPrefix(Self.marker) }
+            content.removeAllUserScripts()
+            for script in others { content.addUserScript(script) }
+        }
+        guard let seed = currentConfigScript(), let library = Self.libraryScript else {
             NSLog("Argo: 网页暗色资源不完整，已保持网站原主题")
             return
         }
-        content.addUserScript(script)
+        content.addUserScript(seed)
+        content.addUserScript(library)
     }
 
-    private static func script(_ configuration: BrowserDarkModeConfiguration) -> WKUserScript? {
-        guard let json = json(configuration.json),
-              let darkReader = BrowserResources.darkReader,
-              let detector = BrowserResources.darkDetector,
-              let glue = BrowserResources.darkMode else { return nil }
-        let seed = marker + "globalThis.__argoDarkConfig=\(json);\n"
-        return WKUserScript(source: seed + darkReader + "\n;\n" + detector + "\n;\n" + glue,
-                            injectionTime: .atDocumentStart, forMainFrameOnly: true, in: world)
+    private func currentConfigScript() -> WKUserScript? {
+        if cachedConfig == configuration, let cachedConfigScript { return cachedConfigScript }
+        guard let json = Self.json(configuration.json) else { return nil }
+        let seed = Self.marker + "globalThis.__argoDarkConfig=\(json);\n"
+        let script = WKUserScript(source: seed, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Self.world)
+        cachedConfig = configuration
+        cachedConfigScript = script
+        return script
     }
 
     private static func json(_ object: [String: Any]) -> String? {

@@ -216,3 +216,50 @@ func TestManualTailsFailedReadAndCloseStart(t *testing.T) {
 		t.Fatal("read admitted after Close")
 	}
 }
+
+func TestManualTailsColdWarmupSurvivesTransientCallerCancel(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cold.jsonl")
+	writeLines(t, path, codexMeta("cold-1", "", ""), call("q1", "request_user_input", object{"questions": []any{object{"question": "proceed?"}}}, 1))
+
+	started := make(chan string, 4)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+	var tails ManualTails
+	tails.reader = func(ctx context.Context, f *os.File) io.Reader {
+		return &manualBarrierReader{ctx: ctx, file: f, release: release, started: started}
+	}
+	defer func() { unblock(); tails.Close() }()
+
+	ms := ManualSession{Engine: "codex", ID: "cold-1", Transcript: path}
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	if _, ready := tails.SnapshotContext(reqCtx, ms); ready {
+		t.Fatal("cold SnapshotContext must not return ready synchronously")
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cold background reader never started")
+	}
+	// Simulate HTTP handler returning 200 OK and immediately canceling r.Context().
+	reqCancel()
+	time.Sleep(20 * time.Millisecond)
+
+	// Release the reader: background warmup must complete instead of aborting.
+	unblock()
+	tails.workers.Wait()
+
+	snap, ready := tails.SnapshotContext(context.Background(), ms)
+	if !ready || len(snap.Agents) != 1 || snap.Agents[0].ID != "cold-1" || snap.Agents[0].Ask == nil || snap.Agents[0].Ask.Text != "proceed?" {
+		t.Fatalf("cold warmup did not survive transient caller cancel: ready=%v snap=%+v", ready, snap)
+	}
+
+	// Already-canceled caller context is still rejected at admission for a brand-new cold path.
+	path2 := filepath.Join(dir, "cold2.jsonl")
+	writeLines(t, path2, codexMeta("cold-2", "", ""))
+	if _, ready := tails.SnapshotContext(reqCtx, ManualSession{Engine: "codex", ID: "cold-2", Transcript: path2}); ready {
+		t.Fatal("already-canceled context must not be admitted")
+	}
+}

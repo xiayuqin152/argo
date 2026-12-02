@@ -298,8 +298,8 @@ func otherBusy(m model.Manifest, repo string, since time.Time, busyOf BusyFunc) 
 		if o.ID == m.ID || o.Demo || o.CWD == "" || gitx.WorkTreeOf(gitx.RealPath(o.CWD)) != repo || o.Created.After(now) {
 			continue
 		}
-		var rt model.Runtime
-		hasRT := store.Read(o.ID, "runtime.json", &rt) == nil
+		rt, rtErr := store.ReadWrapperProcess(o.ID)
+		hasRT := rtErr == nil
 		if hasRT && rt.Exited != nil && rt.Exited.Add(busySlack).Before(since) {
 			continue
 		}

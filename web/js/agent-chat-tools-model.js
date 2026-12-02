@@ -1,5 +1,5 @@
 // Native tool arguments are data, never evaluated (including Codex code mode).
-import { chatDiffLines } from './agent-chat-model.js';
+import { chatDiffCounts } from './agent-chat-model.js';
 const compact = (v, n = 100) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
 const object = (v) => v && typeof v === 'object' && !Array.isArray(v) ? v : {};
 export function toolArgs(text) {
@@ -93,9 +93,9 @@ export function toolPresentation(it, result) {
     info.paths = path ? [path] : [...String(patch).matchAll(/^(?:\*\*\* (?:Update|Add|Delete) File: |\+\+\+ b\/)(.+)$/gm)].map((m) => m[1]);
     info.paths = [...new Set(info.paths)];
     info.diff = patch;
-    const lines = chatDiffLines(patch);
-    info.added = lines.filter((l) => l.kind === 'add').length;
-    info.removed = lines.filter((l) => l.kind === 'del').length;
+    const counts = chatDiffCounts(patch);
+    info.added = counts.added;
+    info.removed = counts.removed;
     info.hasDeletion = /^\*\*\* Delete File: /m.test(patch);
     info.label = `${key === 'write' ? '写入' : '编辑'} ${info.paths.join('、') || '文件'}`;
     info.verb = key === 'write' ? '写入' : '编辑';

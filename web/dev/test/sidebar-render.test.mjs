@@ -23,6 +23,7 @@ import { askText, unmanagedAgents } from '../../js/manual-agents.js';
 import { captureFocusTarget, findFocusTarget } from '../../js/focus.js';
 import { sparseRoots, sparseLabel, sparseTitle } from '../../js/sparse-model.js';
 import { hasDetails, detailsText } from '../../js/workspace-notes-model.js';
+import { createImeGuard, bindImeGuard } from '../../js/ime.js';
 import { createDOM } from './support/overlay-dom.mjs';
 
 const read = name => fs.readFileSync(new URL(`../../js/${name}`, import.meta.url), 'utf8');
@@ -33,9 +34,9 @@ const noop = () => null;
 
 // The existing DOM fixture and complete production util/sidebar scripts run in
 // one isolated page. Only platform APIs and unrelated views are substituted.
-function page({ workspaces = 4, sessions = 6 } = {}) {
+function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null } = {}) {
   const dom = createDOM(), counts = {}, timers = new Map(), calls = [], removed = [];
-  let nextTimer = 0, created = 0;
+  let nextTimer = 0, created = 0, lineageCalls = 0;
   // patchChildren needs DOM equality, attributes and sibling insertion; the
   // overlay fixture's original consumers only needed append/remove/focus.
   Object.defineProperty(dom.Node.prototype, 'attributes', { get() {
@@ -82,10 +83,17 @@ function page({ workspaces = 4, sessions = 6 } = {}) {
     navigator: { platform: 'Linux' }, localStorage: dom.storage,
     HostScopedMap: class extends HostScopedMap { constructor() { super(() => 'host'); } },
     activeHostID: () => 'host', hostFocused: () => true, stampHost: rows => rows,
-    hostViews: () => [{ id: 'host', name: 'Local', kind: 'local', online: true }],
-    workspaceLineage, visibleLineage, orderedProjects, pinnedItems, leadBadge, workerCounts,
+    hostViews: () => hosts || [{ id: 'host', name: 'Local', kind: 'local', online: true }],
+    catalogOf: id => catalogs?.get(id) || null,
+    catalogIssue: () => null, authFailed: () => false, stateText: () => '', ageText: () => '',
+    ambiguousProjectNames: () => new Set(),
+    workspaceLineage: (list) => { lineageCalls++; return workspaceLineage(list); },
+    visibleLineage, orderedProjects, pinnedItems, leadBadge, workerCounts,
     cliIcon, CLI_BRAND_PATHS, statusShape, startClock, cacheSoonText, riskyTip, terminalContinueText, earlyEnd, endReason,
     askText, unmanagedAgents, captureFocusTarget, findFocusTarget,
+    createImeGuard, bindImeGuard,
+    toggleProjectPin: (proj) => { calls.push(['pin-project', proj.id]); },
+    projectPinItems: (proj) => [{ label: '置顶项目', onClick: () => calls.push(['menu-pin-project', proj.id]) }],
     count: key => { counts[key] = (counts[key] || 0) + 1; },
     hydratePageState: noop, mirrorWrite: noop, deferRender: () => false,
     setTimeout: (fn, ms) => { const id = ++nextTimer; timers.set(id, { fn, ms }); return id; }, clearTimeout: id => timers.delete(id),
@@ -96,7 +104,8 @@ function page({ workspaces = 4, sessions = 6 } = {}) {
     sameHostID: (a, b) => a === b, isFocusedWs: ws => ws.id === app.wsId, workspaceSettling: () => false,
     openTerminal: async (id, options) => { calls.push(['open', id, options.ws]); return true; },
     focusPaths: ws => ws.roots.map(root => root.path), opsOf: () => [], sparseRoots, sparseLabel, sparseTitle,
-    hasDetails, detailsText, workspaceStatusMark: noop,
+    hasDetails, detailsText, workspaceStatusMark: ws => (ws.status ? dom.document.createElement('span') : null),
+    workspaceStatusLabel: st => st,
     planOf: noop, continueChip: noop, scheduledText: noop,
     initWorkspaceLineage: noop, initBgTasks: noop, awayTip: noop, shortcutOf: () => '',
     externalSessionsGroup: () => dom.document.createElement('details'),
@@ -107,17 +116,18 @@ function page({ workspaces = 4, sessions = 6 } = {}) {
   vm.runInContext(script(read('util.js')) + '\n' + script(statusSource) + '\n' + script(read('sidebar.js')) + `
     this.fixture = {
       init: () => { const node = h('aside'); document.body.append(node); initSidebar(node, { pick: (...args) => calls.push(args) }); },
-      render, getTree: () => treeEl, bus,
-      collapse: id => toggleWorkspace(id), setQuery: value => { q = value; render(); },
+      render, getTree: () => treeEl, getSearch: () => searchEl, bus,
+      collapse: id => toggleWorkspace(id), toggleProj: id => toggleProject(id), setQuery: value => { q = value; render(); },
       terminals: rows => agentTerminalCache.set('all', rows),
     };
   `, Object.assign(context, { calls }), { filename: 'sidebar-render.fixture.js' });
   const fixture = sandbox.fixture;
   fixture.init();
   fixture.render();
-  const reset = () => { created = 0; removed.length = 0; for (const key of Object.keys(counts)) delete counts[key]; };
+  const reset = () => { created = 0; lineageCalls = 0; removed.length = 0; for (const key of Object.keys(counts)) delete counts[key]; };
   return { ...dom, ...fixture, app, counts, calls, timers, removed, reset,
     get created() { return created; },
+    get lineageCalls() { return lineageCalls; },
     row: terminal => fixture.getTree().querySelector(`[data-id="agent:${terminal}"]`),
     card: ws => fixture.getTree().querySelector(`[data-ws-card="${ws}"]`),
   };
@@ -297,3 +307,136 @@ test('workspace and project sigs stay valid JSON and orphan unmanaged terminals 
   p.render();
   assert.match(p.card('w0').querySelector('.ws-row').getAttribute('aria-label'), /1 等你回答/);
 });
+
+test('scrolled-to-bottom sidebar does not jump back up when an off-screen focused row is replaced', () => {
+  const p = page({ workspaces: 6, sessions: 3 });
+  const tree = p.getTree();
+  tree.clientHeight = 200;
+  tree.scrollHeight = 900;
+  tree.scrollTop = 700; // scrolled all the way to the bottom
+  const topRow = p.row('term-0-0');
+  const focusOpts = [];
+  const origFocus = topRow.constructor.prototype.focus;
+  topRow.constructor.prototype.focus = function (opts) {
+    focusOpts.push(opts);
+    // Simulate real browser behavior: bare focus() without preventScroll scrolls back to top (0).
+    if (!opts?.preventScroll && tree.contains(this)) tree.scrollTop = 0;
+    return origFocus.call(this, opts);
+  };
+  try {
+    topRow.focus({ preventScroll: true });
+    focusOpts.length = 0;
+    // Simulate transient scrollHeight clamp during DOM replacement while replacing the focused top row.
+    p.app.agentsByWs.get('w0')[0] = { ...p.app.agentsByWs.get('w0')[0], run: 'run-0-0-next', state: 'waiting' };
+    tree.scrollTop = 640; // simulate browser clamping scrollTop if height dipped mid-patch, starting from 700 before render
+    tree.scrollTop = 700;
+    p.render();
+    assert.equal(tree.scrollTop, 700, 'scrollTop stays pinned at bottom after background re-render');
+    assert.ok(focusOpts.length >= 1 && focusOpts.every((o) => o?.preventScroll === true),
+      `passive focus restore must pass preventScroll:true, got ${JSON.stringify(focusOpts)}`);
+  } finally {
+    topRow.constructor.prototype.focus = origFocus;
+  }
+});
+
+test('pinned projects render at top with pin indicator, quick toggle button and collapsed fast-path cache', () => {
+  const p = page({ workspaces: 2, sessions: 2 });
+  p.app.projects = [
+    { id: 'p', name: 'Alpha', path: '/alpha' },
+    { id: 'p2', name: 'Beta', path: '/beta' },
+    { id: 'p3', name: 'Gamma', path: '/gamma' },
+  ];
+  p.app.workspaces.push({ id: 'w-beta', projectId: 'p2', name: 'Beta WS', path: '/beta/w', roots: [] });
+  p.app.workspaces.push({ id: 'w-gamma', projectId: 'p3', name: 'Gamma WS', path: '/gamma/w', roots: [] });
+  p.app.projectLayout = { groups: [], pinnedProjects: ['p3'], pinnedWorkspaces: [] };
+  p.render();
+  const projRows = p.getTree().querySelectorAll('.project-row');
+  assert.deepEqual(projRows.map((r) => r.dataset.id), ['project:p3', 'project:p', 'project:p2']);
+  assert.ok(projRows[0].classList.contains('is-pinned'));
+  assert.ok(projRows[0].querySelector('.project-pin'));
+  assert.equal(projRows[1].querySelector('.project-pin'), null);
+  projRows[1].querySelector('.project-pin-btn').click();
+  assert.deepEqual(p.calls.at(-1), ['pin-project', 'p']);
+
+  // Collapse p2 and verify repeated renders hit collapsed fast-path with 0 element creations.
+  p.toggleProj('p2');
+  p.reset();
+  p.render();
+  assert.equal(p.created, 0);
+  assert.ok((p.counts['patch.sidebarGroupKept'] || 0) >= 3);
+});
+
+test('sidebar filter input guards CJK IME composition keys from hijacking focus or clearing query', () => {
+  const p = page({ workspaces: 2, sessions: 1 });
+  const search = p.getSearch();
+  search.focus();
+  search.value = '测试';
+  p.dispatch(search, 'input');
+  p.dispatch(search, 'compositionstart');
+  const enterEv = p.dispatch(search, 'keydown', { key: 'Enter', isComposing: true, keyCode: 229 });
+  assert.equal(enterEv.defaultPrevented, false);
+  assert.equal(p.calls.length, 0, 'IME Enter must not click first row');
+  const escEv = p.dispatch(search, 'keydown', { key: 'Escape', isComposing: true, keyCode: 229 });
+  assert.equal(escEv.defaultPrevented, false);
+  assert.equal(search.value, '测试', 'IME Escape must not wipe filter input');
+  p.dispatch(search, 'compositionend');
+});
+
+test('cachedWorkspaceLineage validates object identity and isolates pinned and multi-host slots', () => {
+  // 1. Replacing a workspace object with the same id/parentId/projectId updates both pinned and project rows.
+  const p = page({ workspaces: 2, sessions: 0 });
+  p.app.projectLayout.pinnedWorkspaces = ['w0'];
+  p.render();
+  assert.match(p.card('w0').querySelector('.ws-row').getAttribute('aria-label'), /Workspace 0/);
+  assert.match(p.getTree().querySelector('.pinned-ws-row').getAttribute('aria-label'), /Workspace 0/);
+
+  // Repeated render with identical object references hits both pinned and project lineage caches.
+  p.reset();
+  p.render();
+  assert.equal(p.lineageCalls, 0, 'unchanged workspace objects reuse cached lineage for both pinned and projects');
+
+  // Replace app.workspaces[0] with a fresh object keeping the same id/parentId/projectId.
+  const prev = p.app.workspaces[0];
+  p.app.workspaces = [
+    { ...prev, name: 'Renamed WS', status: 'review', details: { notes: true, links: 1 }, roots: [{ path: '/repo/new' }] },
+    p.app.workspaces[1],
+  ];
+  p.app.ws = p.app.workspaces[0];
+  p.render();
+  const wsRow = p.card('w0').querySelector('.ws-row');
+  const pinnedRow = p.getTree().querySelector('.pinned-ws-row');
+  assert.match(wsRow.getAttribute('aria-label'), /Renamed WS/, 'project row reflects replacement workspace name');
+  assert.match(wsRow.getAttribute('aria-label'), /review/, 'project row reflects replacement workspace status');
+  assert.ok(p.card('w0').querySelector('.ws-detail-mark'), 'project row reflects replacement workspace details');
+  assert.match(pinnedRow.getAttribute('aria-label'), /Renamed WS/, 'pinned row reflects replacement workspace name');
+  assert.match(pinnedRow.getAttribute('aria-label'), /review/, 'pinned row reflects replacement workspace status');
+
+  // 2. Multi-host render: two hosts with identical workspace id/parentId/projectId never collide in lineage cache.
+  const catalogs = new Map([
+    ['remote-b', {
+      projects: [{ id: 'p', name: 'Remote Project', path: '/remote' }],
+      workspaces: [{ id: 'w0', projectId: 'p', parentId: '', name: 'Remote Host B WS', path: '/remote/w0', roots: [] }],
+    }],
+  ]);
+  const multi = page({
+    workspaces: 1, sessions: 0,
+    hosts: [
+      { id: 'host', name: 'Host A', kind: 'local', online: true },
+      { id: 'remote-b', name: 'Host B', kind: 'remote', online: true },
+    ],
+    catalogs,
+  });
+  multi.app.workspaces = [{ id: 'w0', projectId: 'p', parentId: '', name: 'Local Host A WS', path: '/local/w0', roots: [] }];
+  multi.app.ws = multi.app.workspaces[0];
+  multi.render();
+  const hostACard = multi.getTree().querySelector('[data-ws-card-host="host"][data-ws-card="w0"]');
+  const hostBCard = multi.getTree().querySelector('[data-ws-card-host="remote-b"][data-ws-card="w0"]');
+  assert.ok(hostACard && hostBCard);
+  assert.match(hostACard.querySelector('.ws-row').getAttribute('aria-label'), /Local Host A WS/);
+  assert.match(hostBCard.querySelector('.ws-row').getAttribute('aria-label'), /Remote Host B WS/);
+  // Unchanged multi-host re-render hits both host slots without cross-host thrashing.
+  multi.reset();
+  multi.render();
+  assert.equal(multi.lineageCalls, 0, 'multi-host lineage caches stay warm across both hosts');
+});
+

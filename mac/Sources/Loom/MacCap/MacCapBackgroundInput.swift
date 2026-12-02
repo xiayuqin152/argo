@@ -7,15 +7,43 @@ import LoomKit
 /// 唯一的后台输入出口。没有 HID tap、光标 warp、App 激活或焦点写入。
 @MainActor
 enum MacCapBackgroundInput {
+    private final class FrontmostPidBox: @unchecked Sendable {
+        static let shared = FrontmostPidBox()
+        private let lock = NSLock()
+        private var pid: pid_t?
+
+        func set(_ pid: pid_t?) {
+            lock.lock()
+            self.pid = pid
+            lock.unlock()
+        }
+
+        func get() -> pid_t? {
+            lock.lock()
+            defer { lock.unlock() }
+            return pid
+        }
+    }
+
+    static func refreshFrontmostPid() {
+        FrontmostPidBox.shared.set(NSWorkspace.shared.frontmostApplication?.processIdentifier)
+    }
+
+    nonisolated static func currentFrontmostPid() -> pid_t? {
+        FrontmostPidBox.shared.get()
+    }
+
     static func authorize(_ pid: pid_t) throws {
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        FrontmostPidBox.shared.set(front)
         try MacCapBackgroundPolicy.authorizeTarget(
             pid, hostPid: ProcessInfo.processInfo.processIdentifier,
-            frontmostPid: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            frontmostPid: front,
             idleSeconds: MacCapInput.idleSeconds(), cancelled: Task.isCancelled)
     }
 
     static func post(_ pairs: [(down: CGEvent, up: CGEvent)], pid: pid_t,
-                     validate: () throws -> Void) async throws {
+                     validate: @escaping @Sendable () throws -> Void) async throws {
         guard CGPreflightPostEventAccess() else {
             throw MacCapError(.permission, "Argo 没有发送输入事件的权限，请在系统设置里检查「辅助功能」授权")
         }
@@ -25,7 +53,10 @@ enum MacCapBackgroundInput {
                 $0.postToPid(pid)
                 sent = true
             }, beforePair: {
-                try validate()
+                refreshFrontmostPid()
+                try await Task.detached(priority: .userInitiated) {
+                    try validate()
+                }.value
                 // AX读回可能阻塞；最后再检查用户输入，随后才投递。
                 try authorize(pid)
             }, afterPair: {

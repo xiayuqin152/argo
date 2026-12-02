@@ -233,3 +233,73 @@ func TestScreenConcurrentAccessReleaseAndReset(t *testing.T) {
 		t.Fatalf("close() did not reset screen state: emu=%v valid=%v", term.screenState.emu, term.screenState.valid)
 	}
 }
+
+func TestScreenEmulatorLRUEvictionKeepsExactCacheHits(t *testing.T) {
+	prev := maxCachedScreenEmulators
+	maxCachedScreenEmulators = 2
+	t.Cleanup(func() { maxCachedScreenEmulators = prev })
+
+	terms := make([]*terminal, 5)
+	for i := range terms {
+		terms[i] = &terminal{
+			meta:   Info{Cols: 40, Rows: 6, Alive: true},
+			replay: newRing(ReplaySize),
+		}
+		terms[i].replay.Write([]byte(fmt.Sprintf("terminal-%d ready", i)))
+		t.Cleanup(terms[i].resetScreen)
+	}
+
+	// Render all 5 terminals in order; only the 2 most recent should retain emu.
+	wants := make([]Screen, len(terms))
+	for i, term := range terms {
+		wants[i] = term.screen()
+	}
+	liveEmu := 0
+	for i, term := range terms {
+		term.screenState.mu.Lock()
+		hasEmu := term.screenState.emu != nil
+		valid := term.screenState.valid
+		term.screenState.mu.Unlock()
+		if !valid {
+			t.Fatalf("terminal %d lost cached screen snapshot on eviction", i)
+		}
+		if hasEmu {
+			liveEmu++
+		}
+	}
+	if liveEmu > 2 {
+		t.Fatalf("live cached emulators = %d, want <= 2", liveEmu)
+	}
+
+	// Evicted idle terminal 0 must still return an exact cache hit with 0 emu realloc.
+	hit := terms[0].screen()
+	if !slices.Equal(hit.Lines, wants[0].Lines) || hit.CursorX != wants[0].CursorX || hit.CursorY != wants[0].CursorY {
+		t.Fatalf("evicted cache hit diverged: got %+v want %+v", hit, wants[0])
+	}
+	terms[0].screenState.mu.Lock()
+	if terms[0].screenState.emu != nil {
+		terms[0].screenState.mu.Unlock()
+		t.Fatal("idle evicted cache hit needlessly reallocated emulator")
+	}
+	terms[0].screenState.mu.Unlock()
+
+	// New output on evicted terminal 0 cleanly rebuilds and updates.
+	terms[0].replay.Write([]byte(" +more"))
+	updated := terms[0].screen()
+	if !strings.Contains(strings.Join(updated.Lines, "\n"), "terminal-0 ready +more") {
+		t.Fatalf("evicted terminal did not update on new output: %+v", updated.Lines)
+	}
+}
+
+func BenchmarkScreen1MiBScrolling(b *testing.B) {
+	line := []byte("\x1b[32mINFO\x1b[0m build step output 0123456789abcdef\r\n")
+	payload := make([]byte, 0, ReplaySize)
+	for len(payload)+len(line) <= ReplaySize {
+		payload = append(payload, line...)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = RenderScreen(payload, 100, 30)
+	}
+}

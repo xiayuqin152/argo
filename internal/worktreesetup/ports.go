@@ -85,7 +85,7 @@ func allocateLocked(f *file) (int, error) {
 	for start := base; start+SegmentSize-1 <= 65535; start += SegmentSize {
 		taken := false
 		for _, u := range used {
-			if u == start {
+			if u > 0 && u < start+SegmentSize && start < u+SegmentSize {
 				taken = true
 				break
 			}

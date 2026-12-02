@@ -27,11 +27,15 @@ import (
 )
 
 const (
-	hcAttachHistoryLines = 5000
-	hcInputChunkBytes    = 2048
-	hcUnreadHighWater    = 1024
-	maxSelfDocVersions   = 64
+	hcAttachHistoryLines   = 5000
+	hcInputChunkBytes      = 2048
+	hcPlainInputChunkBytes = 64 << 10
+	hcCreditBatchBytes     = 16 << 10
+	hcUnreadHighWater      = 1024
+	maxSelfDocVersions     = 64
 )
+
+var unreadSlaveInput = unreadSlaveInputByPID
 
 var (
 	ownedSocketRefsMu sync.Mutex
@@ -782,6 +786,10 @@ func (b *hcBackend) attachSession(
 			got, gerr := fc.TerminalGet(ctx, hcTerm.Address)
 			if gerr != nil || got == nil {
 				got = hcTerm
+			}
+			if got.PID != nil && *got.PID > 0 && sess.pid == 0 {
+				sess.pid = *got.PID
+				sess.startToken = procid.Start(sess.pid)
 			}
 			var synth []byte
 			if got.Title != "" {
@@ -1746,6 +1754,9 @@ func (s *hcSession) reattachAfterDisconnect(failedAtt *herdrcore.Attachment) (bo
 	oldAtt := s.att
 	s.att = newAtt
 	s.attMu.Unlock()
+	s.pauseMu.Lock()
+	s.deferredCredit = 0
+	s.pauseMu.Unlock()
 	if oldAtt != nil && oldAtt != newAtt {
 		_ = oldAtt.Close()
 	}
@@ -1753,17 +1764,31 @@ func (s *hcSession) reattachAfterDisconnect(failedAtt *herdrcore.Attachment) (bo
 }
 
 func (s *hcSession) grantCredit(att *herdrcore.Attachment, n uint32) {
-	if n == 0 || att == nil {
+	s.addCredit(att, n, false)
+}
+
+func (s *hcSession) flushCredit(att *herdrcore.Attachment) {
+	s.addCredit(att, 0, true)
+}
+
+func (s *hcSession) addCredit(att *herdrcore.Attachment, n uint32, forceFlush bool) {
+	if att == nil {
 		return
 	}
 	s.pauseMu.Lock()
-	if s.outputPaused && !s.external {
-		s.deferredCredit += n
+	s.deferredCredit += n
+	if (s.outputPaused && !s.external) || s.deferredCredit == 0 {
 		s.pauseMu.Unlock()
 		return
 	}
+	if !forceFlush && s.deferredCredit < hcCreditBatchBytes {
+		s.pauseMu.Unlock()
+		return
+	}
+	send := s.deferredCredit
+	s.deferredCredit = 0
 	s.pauseMu.Unlock()
-	_ = att.Credit(n)
+	_ = att.Credit(send)
 }
 
 func isBlankInitialRedraw(b []byte) bool {
@@ -1813,6 +1838,9 @@ func (s *hcSession) Read(p []byte) (int, error) {
 		if att == nil {
 			s.eofReached = true
 			return 0, io.EOF
+		}
+		if !att.HasQueued() {
+			s.flushCredit(att)
 		}
 
 		ev, err := att.NextWithManualCredit(s.ctx)
@@ -1867,27 +1895,17 @@ func (s *hcSession) Read(p []byte) (int, error) {
 				ev.Release()
 			} else {
 				ev.Release()
-				// Coalesce any already-buffered FrameData chunks into p so
-				// high-throughput bursts reach flowHigh without 8ms coalesce delays.
-				for n < len(p) {
-					more, ok := att.TryNextDataEventWithManualCredit()
-					if !ok {
-						break
-					}
-					if len(more.Data) == 0 {
-						more.Release()
-						continue
-					}
-					c := copy(p[n:], more.Data)
-					n += c
-					if c < len(more.Data) {
-						s.readBuf = append(s.readBuf[:0], more.Data[c:]...)
+				// Coalesce any already-buffered FrameData chunks into p under
+				// a single Attachment lock so high-throughput bursts reach
+				// flowHigh without 8ms coalesce delays.
+				if n < len(p) {
+					drained, overflow := att.DrainDataInto(p[n:], s.readBuf)
+					n += drained
+					if overflow != nil {
+						s.readBuf = overflow
 						s.readOff = 0
-						s.pendingCredit = len(more.Data) - c
-						more.Release()
-						break
+						s.pendingCredit = len(overflow)
 					}
-					more.Release()
 				}
 			}
 			if n > 0 {
@@ -2012,21 +2030,30 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 			return nil
 		}
 
-		// Pace multi-chunk writes against the kernel slave TTY input queue so
-		// unread paste bytes never pile up in herdr-core's userspace queue where
-		// release-agent's TCFLSH could not discard them. Single-chunk interactive
-		// keystrokes (<= hcInputChunkBytes) skip the multi-syscall /proc+ioctl
-		// probe so typing stays zero-overhead.
+		isAgent := len(t.meta.Agent) > 0
+		chunkLimit := hcPlainInputChunkBytes
+		if isAgent {
+			chunkLimit = hcInputChunkBytes
+		}
+
+		// Pace multi-chunk writes on Agent terminals against the kernel slave
+		// TTY input queue so unread paste bytes never pile up in herdr-core's
+		// userspace queue where release-agent's TCFLSH could not discard them.
+		// Non-Agent shells can never trigger release-agent handoff, so they
+		// stream up to 64 KiB per chunk with zero /proc+ioctl probes or RPC fences.
 		singleChunk := firstChunk && len(data) <= hcInputChunkBytes
 		unread := 0
-		if !singleChunk {
-			unread = unreadSlaveInputByPID(s.pid, s.startToken)
+		if isAgent && !singleChunk {
+			// Run /proc+open+ioctl outside t.mu (while holding t.inputMu, which
+			// already serializes against releaseAgent) so readLoop/writeClient/info
+			// never block behind slave TTY probes.
+			t.mu.Unlock()
+			unread = unreadSlaveInput(s.pid, s.startToken)
 			limit := hcUnreadHighWater
 			if firstChunk {
 				limit = 3072
 			}
 			if unread >= limit {
-				t.mu.Unlock()
 				t.inputMu.Unlock()
 				select {
 				case <-s.flushWake:
@@ -2035,6 +2062,27 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 				case <-resetTimer(&waitTimer, 2*time.Millisecond).C:
 				}
 				continue
+			}
+			t.mu.Lock()
+			if s.closed.Load() {
+				t.mu.Unlock()
+				t.inputMu.Unlock()
+				if firstChunk {
+					return errTerminalExited
+				}
+				return os.ErrClosed
+			}
+			if !t.meta.Alive {
+				t.mu.Unlock()
+				t.inputMu.Unlock()
+				return errTerminalExited
+			}
+			if check != nil {
+				if err := check(); err != nil {
+					t.mu.Unlock()
+					t.inputMu.Unlock()
+					return err
+				}
 			}
 		}
 
@@ -2046,7 +2094,7 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 		}
 		prevUnread := unread
 		readBefore := s.readBytes.Load()
-		chunk := data[:min(len(data), hcInputChunkBytes)]
+		chunk := data[:min(len(data), chunkLimit)]
 		// Release t.mu around the herdr-core socket write (which takes the
 		// global fc.writeMu) while keeping t.inputMu held for handoff atomicity.
 		t.mu.Unlock()
@@ -2075,20 +2123,25 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 		}
 		t.inputMu.Unlock()
 
-		// For multi-chunk writes, fence on herdr-core and wait briefly for the
-		// chunk to reach the kernel PTY slave queue (or be consumed) so we keep
-		// at most one chunk in flight in userspace across release-agent handoffs.
+		if !isAgent {
+			continue
+		}
+
+		// For multi-chunk Agent writes, fence on herdr-core and wait briefly for
+		// the chunk to reach the kernel PTY slave queue (or be consumed) so we
+		// keep at most one chunk in flight in userspace across release-agent handoffs.
 		if s.fc != nil && !s.closed.Load() {
 			fctx, fcancel := context.WithTimeout(s.ctx, 500*time.Millisecond)
 			_, _ = s.fc.TerminalGet(fctx, s.addr)
 			fcancel()
 		}
 		settleDeadline := time.Now().Add(5 * time.Millisecond)
+		settleStep := 500 * time.Microsecond
 		for time.Now().Before(settleDeadline) {
 			if s.closed.Load() || s.readBytes.Load() != readBefore {
 				break
 			}
-			cur := unreadSlaveInputByPID(s.pid, s.startToken)
+			cur := unreadSlaveInput(s.pid, s.startToken)
 			if cur >= hcUnreadHighWater || cur > prevUnread {
 				break
 			}
@@ -2099,7 +2152,13 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 				settleDeadline = time.Time{}
 			case <-s.ctx.Done():
 				settleDeadline = time.Time{}
-			case <-resetTimer(&waitTimer, 250*time.Microsecond).C:
+			case <-resetTimer(&waitTimer, settleStep).C:
+			}
+			if settleStep < time.Millisecond {
+				settleStep *= 2
+				if settleStep > time.Millisecond {
+					settleStep = time.Millisecond
+				}
 			}
 		}
 	}

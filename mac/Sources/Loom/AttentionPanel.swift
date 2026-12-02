@@ -22,8 +22,9 @@ struct AttentionPanel: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
                     }
-                    if center.entries.isEmpty { Text("当前没有等你回答的 Agent").foregroundStyle(.secondary) }
-                    ForEach(center.entries) { entry in
+                    let entries = center.entries
+                    if entries.isEmpty { Text("当前没有等你回答的 Agent").foregroundStyle(.secondary) }
+                    ForEach(entries) { entry in
                         AttentionQuestionRow(center: center, entry: entry, initialText: center.failures[entry.id]?.text ?? "",
                                              approveDefault: entry.id == center.entries.first(where: { $0.question.isPermission })?.id)
                     }
@@ -75,11 +76,13 @@ private struct AttentionQuestionRow: View {
     let initialText: String
     /// FT62-02: Return triggers this row's 「去终端批准」 (the first permission row).
     let approveDefault: Bool
-    private var text: String { center.drafts[entry.id] ?? initialText }
+    @State private var draftText: String
+    private var text: String { draftText }
 
     init(center: AttentionCenter, entry: AttentionEntry, initialText: String, approveDefault: Bool = false) {
         self.center = center; self.entry = entry
         self.initialText = initialText; self.approveDefault = approveDefault
+        _draftText = State(initialValue: center.drafts[entry.id] ?? initialText)
     }
 
     var body: some View {
@@ -125,6 +128,13 @@ private struct AttentionQuestionRow: View {
         }
         .padding(12)
         .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+        .onChange(of: center.draftRevision) { _, _ in
+            let next = center.drafts[entry.id] ?? initialText
+            if draftText != next { draftText = next }
+        }
+        .onChange(of: initialText) { _, next in
+            if center.drafts[entry.id] == nil, draftText != next { draftText = next }
+        }
     }
 
     @ViewBuilder private func replyControls(_ q: AttentionQuestion, label: String) -> some View {
@@ -139,7 +149,13 @@ private struct AttentionQuestionRow: View {
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.disabled(center.sending.contains(entry.id))
         }
-        TextEditor(text: Binding(get: { text }, set: { center.drafts[entry.id] = $0 })).font(.body).frame(height: 64)
+        TextEditor(text: Binding(
+            get: { draftText },
+            set: {
+                draftText = $0
+                center.drafts[entry.id] = $0
+            }
+        )).font(.body).frame(height: 64)
             .accessibilityLabel("回复 \(label)")
             .overlay(RoundedRectangle(cornerRadius: 4).stroke(.secondary.opacity(0.4)))
         HStack {
@@ -163,7 +179,10 @@ private struct AttentionQuestionRow: View {
 
     private func send(_ reply: String, clear: Bool) {
         Task { @MainActor in
-            if await center.reply(entry, text: reply), clear, text == reply { center.drafts[entry.id] = "" }
+            if await center.reply(entry, text: reply), clear, text == reply {
+                draftText = ""
+                center.drafts[entry.id] = ""
+            }
         }
     }
 }

@@ -83,6 +83,11 @@ type deviceStamp struct {
 	mode  os.FileMode
 }
 
+type cachedDeviceHash struct {
+	raw [sha256.Size]byte
+	ok  bool
+}
+
 // Devices is devices.json (0600) in the gateway directory. Every call checks
 // file permissions and stat metadata so `loomd devices revoke` run while serve
 // is down (or up) is seen immediately, while steady-state reads reuse the
@@ -94,6 +99,7 @@ type Devices struct {
 	cached bool
 	stamp  deviceStamp
 	file   deviceFile
+	hashes []cachedDeviceHash
 }
 
 // ErrNoDevice is returned for an unknown device id.
@@ -117,7 +123,7 @@ func (d *Devices) lock() (func(), error) {
 	return func() { f.Close() }, nil
 }
 
-func statDeviceStamp(path string) (deviceStamp, bool, error) {
+func statAndCheckDeviceFile(path string) (deviceStamp, bool, error) {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return deviceStamp{}, false, nil
@@ -125,63 +131,110 @@ func statDeviceStamp(path string) (deviceStamp, bool, error) {
 	if err != nil {
 		return deviceStamp{}, false, err
 	}
+	checkInfo := info
+	if info.Mode()&os.ModeSymlink != 0 {
+		targetInfo, serr := os.Stat(path)
+		if errors.Is(serr, os.ErrNotExist) {
+			return deviceStamp{}, false, nil
+		}
+		if serr != nil {
+			return deviceStamp{}, false, serr
+		}
+		checkInfo = targetInfo
+	}
+	if err := checkPrivateFileInfo(path, checkInfo); err != nil {
+		return deviceStamp{}, true, err
+	}
 	var dev, ino uint64
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+	if st, ok := checkInfo.Sys().(*syscall.Stat_t); ok {
 		dev, ino = uint64(st.Dev), uint64(st.Ino)
+	}
+	if info != checkInfo {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			ino ^= uint64(st.Ino)
+		}
 	}
 	return deviceStamp{
 		dev:   dev,
 		ino:   ino,
-		size:  info.Size(),
-		mtime: info.ModTime().UnixNano(),
-		mode:  info.Mode(),
+		size:  checkInfo.Size(),
+		mtime: checkInfo.ModTime().UnixNano(),
+		mode:  checkInfo.Mode(),
 	}, true, nil
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeDeviceHashes(devs []Device) []cachedDeviceHash {
+	out := make([]cachedDeviceHash, len(devs))
+	for i, dev := range devs {
+		if len(dev.Hash) == sha256.Size*2 && isLowerHex(dev.Hash) {
+			if n, err := hex.Decode(out[i].raw[:], []byte(dev.Hash)); err == nil && n == sha256.Size {
+				out[i].ok = true
+			}
+		}
+	}
+	return out
+}
+
+func (d *Devices) loadFile(stamp deviceStamp) (deviceFile, []cachedDeviceHash, error) {
+	var df deviceFile
+	doc, err := devicesKind.Load(d.path)
+	if err != nil || doc.Data == nil {
+		d.invalidateCache()
+		return df, nil, err
+	}
+	if err := json.Unmarshal(doc.Data, &df); err != nil {
+		d.invalidateCache()
+		return deviceFile{}, nil, &statefile.UnreadableError{Kind: devicesKind, Path: d.path, Err: err}
+	}
+	hashes := decodeDeviceHashes(df.Devices)
+	if after, ok, aerr := statAndCheckDeviceFile(d.path); aerr == nil && ok && after == stamp {
+		copyDF := df
+		copyDF.Devices = append([]Device(nil), df.Devices...)
+		d.mu.Lock()
+		d.cached, d.stamp, d.file, d.hashes = true, stamp, copyDF, hashes
+		d.mu.Unlock()
+	}
+	return df, hashes, nil
 }
 
 func (d *Devices) read() (deviceFile, error) {
 	var df deviceFile
-	if err := checkPrivateFile(d.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	stamp, exists, err := statAndCheckDeviceFile(d.path)
+	if err != nil {
 		d.invalidateCache()
 		return df, err
 	}
-	stamp, exists, statErr := statDeviceStamp(d.path)
-	if statErr == nil && !exists {
+	if !exists {
 		d.invalidateCache()
 		return df, nil
 	}
-	if statErr == nil {
-		d.mu.Lock()
-		if d.cached && d.stamp == stamp {
-			cached := d.file
-			cached.Devices = append([]Device(nil), cached.Devices...)
-			d.mu.Unlock()
-			return cached, nil
-		}
+	d.mu.Lock()
+	if d.cached && d.stamp == stamp {
+		cached := d.file
+		cached.Devices = append([]Device(nil), cached.Devices...)
 		d.mu.Unlock()
+		return cached, nil
 	}
-	doc, err := devicesKind.Load(d.path)
-	if err != nil || doc.Data == nil {
-		d.invalidateCache()
-		return df, err
-	}
-	if err := json.Unmarshal(doc.Data, &df); err != nil {
-		d.invalidateCache()
-		return deviceFile{}, &statefile.UnreadableError{Kind: devicesKind, Path: d.path, Err: err}
-	}
-	if after, ok, aerr := statDeviceStamp(d.path); statErr == nil && aerr == nil && ok && after == stamp {
-		copyDF := df
-		copyDF.Devices = append([]Device(nil), df.Devices...)
-		d.mu.Lock()
-		d.cached, d.stamp, d.file = true, stamp, copyDF
-		d.mu.Unlock()
-	}
-	return df, nil
+	d.mu.Unlock()
+	df, _, err = d.loadFile(stamp)
+	return df, err
 }
 
 func (d *Devices) invalidateCache() {
 	d.mu.Lock()
 	d.cached = false
 	d.file = deviceFile{}
+	d.hashes = nil
 	d.mu.Unlock()
 }
 
@@ -252,6 +305,35 @@ func cleanName(s string) string {
 	return s
 }
 
+func hashTokenSum(token string) [sha256.Size]byte {
+	var stack [128]byte
+	if len(token) <= len(stack) {
+		n := copy(stack[:], token)
+		return sha256.Sum256(stack[:n])
+	}
+	return sha256.Sum256([]byte(token))
+}
+
+func matchDevice(devs []Device, hashes []cachedDeviceHash, id string, wantSum [sha256.Size]byte) (Device, bool) {
+	for i := range devs {
+		if devs[i].ID == id {
+			var matched bool
+			if i < len(hashes) && hashes[i].ok {
+				matched = subtle.ConstantTimeCompare(hashes[i].raw[:], wantSum[:]) == 1
+			} else {
+				var hexBuf [sha256.Size * 2]byte
+				hex.Encode(hexBuf[:], wantSum[:])
+				matched = subtle.ConstantTimeCompare([]byte(devs[i].Hash), hexBuf[:]) == 1
+			}
+			if matched {
+				return devs[i], true
+			}
+			return Device{}, false
+		}
+	}
+	return Device{}, false
+}
+
 // Verify reports whether token belongs to device id. The comparison of the
 // hashes is constant-time. An error means the device table itself could not be
 // read (permissions, damaged JSON, I/O): that is a server-side problem, not a
@@ -260,20 +342,29 @@ func (d *Devices) Verify(id, token string) (Device, bool, error) {
 	if id == "" || token == "" {
 		return Device{}, false, nil
 	}
-	df, err := d.read()
+	stamp, exists, err := statAndCheckDeviceFile(d.path)
+	if err != nil {
+		d.invalidateCache()
+		return Device{}, false, err
+	}
+	if !exists {
+		d.invalidateCache()
+		return Device{}, false, nil
+	}
+	wantSum := hashTokenSum(token)
+	d.mu.Lock()
+	if d.cached && d.stamp == stamp {
+		dev, ok := matchDevice(d.file.Devices, d.hashes, id, wantSum)
+		d.mu.Unlock()
+		return dev, ok, nil
+	}
+	d.mu.Unlock()
+	df, hashes, err := d.loadFile(stamp)
 	if err != nil {
 		return Device{}, false, err
 	}
-	want := hashToken(token)
-	for _, dev := range df.Devices {
-		if dev.ID == id {
-			if subtle.ConstantTimeCompare([]byte(dev.Hash), []byte(want)) == 1 {
-				return dev, true, nil
-			}
-			return Device{}, false, nil
-		}
-	}
-	return Device{}, false, nil
+	dev, ok := matchDevice(df.Devices, hashes, id, wantSum)
+	return dev, ok, nil
 }
 
 // Touch records when and from which address a device last opened its

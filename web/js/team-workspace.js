@@ -18,24 +18,56 @@ const validEnded = (ended) => typeof ended === 'string' && Number.isFinite(Date.
 export function teamResultKey(hostID, wsID, run, m) {
   return normalTeamResult(m) && validEnded(m.ended) ? [hostID, wsID, run, m.task.id, m.ended] : null;
 }
-function openedResults() {
+let openedCache = null; // { raw: string | null, records: Array, set: Set<string> }
+function readOpenedRaw() {
+  try { return typeof localStorage !== 'undefined' ? localStorage.getItem(RESULT_OPENED_KEY) : undefined; }
+  catch { return undefined; }
+}
+function openedResultsEntry() {
+  if (store.unreadable(RESULT_OPENED_KEY)) { openedCache = null; return null; }
+  const raw = readOpenedRaw();
+  if (openedCache && raw !== undefined && openedCache.raw === raw) return openedCache;
   const records = store.get(RESULT_OPENED_KEY, []);
-  if (store.unreadable(RESULT_OPENED_KEY)) return null;
+  if (store.unreadable(RESULT_OPENED_KEY)) { openedCache = null; return null; }
   if (!Array.isArray(records) || !records.every((r) => Array.isArray(r) && r.length === 5
     && r.slice(0, 4).every((v) => typeof v === 'string' && v) && validEnded(r[4]))) {
     store.reject(RESULT_OPENED_KEY);
+    openedCache = null;
     return null;
   }
-  return records;
+  const entry = { raw: raw === undefined ? null : raw, records, set: new Set(records.map((key) => JSON.stringify(key))) };
+  openedCache = raw === undefined ? null : entry;
+  return entry;
 }
-const resultWasOpened = (records, key) => !!key && !!records?.some((r) => r.every((v, i) => v === key[i]));
 export function recordTeamResultOpened(key) {
-  const records = openedResults();
-  if (!records) return false;
-  if (resultWasOpened(records, key)) return true;
+  const entry = openedResultsEntry();
+  if (!entry) return false;
+  const { records, set } = entry;
+  if (key && set.has(JSON.stringify(key))) return true;
   // A new ended version replaces only this exact scoped execution's record.
-  return store.set(RESULT_OPENED_KEY, [...records.filter((r) => !r.slice(0, 4).every((v, i) => v === key[i])), key]);
+  const next = [...records.filter((r) => !r.slice(0, 4).every((v, i) => v === key[i])), key];
+  const ok = store.set(RESULT_OPENED_KEY, next);
+  if (ok) {
+    const raw = readOpenedRaw();
+    openedCache = raw === undefined ? null : { raw, records: next, set: new Set(next.map((k) => JSON.stringify(k))) };
+  } else {
+    openedCache = null;
+  }
+  return ok;
 }
+const treeRowsCache = new WeakMap(); // frozen members array -> Map(`${run}\0${leadId}` -> rows)
+function cachedTeamTreeRows(members, run, leadId) {
+  if (!Array.isArray(members) || !Object.isFrozen(members) || (members.length > 0 && !Object.isFrozen(members[0]))) {
+    return teamTreeRows(members, run, { leadId });
+  }
+  let byKey = treeRowsCache.get(members);
+  if (!byKey) { byKey = new Map(); treeRowsCache.set(members, byKey); }
+  const key = `${run}\0${leadId ?? ''}`;
+  let rows = byKey.get(key);
+  if (!rows) { rows = teamTreeRows(members, run, { leadId }); byKey.set(key, rows); }
+  return rows;
+}
+let memberContentKeySeq = 0;
 const latestMembers = (members, run) => groupFamilies([{ id: '' }, ...members], run).slice(1);
 export function firstTeamMember(members, run) {
   const latest = latestMembers(members, run);
@@ -112,7 +144,7 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
   // Use coverage from the same response as the roster, never stale detail.
   const retention = p.agent?.members ? p.agent.memberRetention : p.detail?.memberRetention;
   const retentionText = retention ? `当前保留 ${retention.retained}/${retention.total} 项任务；省略 ${retention.total - retention.retained} 项较早结束任务、${retention.omittedHistory} 个历史轮次。统计、筛选及待看结果均以当前保留任务为范围；完整记录可在任务列表查询。` : '';
-  const allRows = teamTreeRows(members, p.run, { leadId: p.detail?.id ?? null });
+  const allRows = cachedTeamTreeRows(members, p.run, p.detail?.id ?? null);
   const details = new Map((p.detail?.members || []).map((m) => [String(m.id), m]));
   // loadMember owns this cache, including valid data retained after a failed
   // same-scope refresh. Only that selected execution may fill a pruned summary.
@@ -139,8 +171,7 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
   }
   const query = (p.teamQuery || '').trim().toLocaleLowerCase();
   const filter = p.teamStateFilter || 'all', filtering = !!query || filter !== 'all';
-  const openedRecords = filter === 'unopened' ? openedResults() : null;
-  const opened = openedRecords && new Set(openedRecords.map((key) => JSON.stringify(key)));
+  const opened = filter === 'unopened' ? (openedResultsEntry()?.set || null) : null;
   if (filter === 'unopened' && !opened && !p.resultOpenedStorageWarned) {
     p.resultOpenedStorageWarned = true;
     toast('浏览记录未保存，结果仍会列在“待看结果”。', 'warn');
@@ -478,7 +509,7 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
   const detail = h('section.team-selection', { role: 'region', tabindex: '-1', 'aria-label': '选中成员详情', dataset: { key: 'team-selection' } });
   if (p.selected === null && p.detailError) detail.append(h('div.team-load-error', { role: 'status' }, '会话详情读取失败：' + p.detailError,
     h('button.btn.sm', { type: 'button', onclick: () => p.load() }, '重试')));
-  const memberError = member?.error ? h('div.team-load-error', { role: 'status' }, '成员详情读取失败：' + member.error,
+  const memberError = member?.error ? h('div.team-load-error', { key: 'team-load-error', role: 'status' }, '成员详情读取失败：' + member.error,
     h('button.btn.sm', { type: 'button', onclick: () => p.loadMember(p.selected) }, '重试')) : null;
   const selected = selectedRecord;
   if (p.selected === null) renderLead(detail);
@@ -487,9 +518,13 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
     const rec = loaded?.data || selected;
     const selectionKey = teamNodeKey(p.run, selected.id);
     const executionID = selected.task?.id ? String(selected.task.id) : '';
-    detail.append(h('div.team-detail-heading', h('h2', nameOf(selected)),
-      h('div.team-detail-meta', h('span.team-task-state.' + stateOf(selected).tone, stateOf(selected).text),
-        h('span.team-eyebrow', h('span.team-task-owner', ownerOf(selected)), ' · ', h('span.team-task-model', modelOf(selected))),
+    const titleText = nameOf(selected);
+    const st = stateOf(selected);
+    const ownerText = ownerOf(selected);
+    const modelText = modelOf(selected);
+    detail.append(h('div.team-detail-heading', { key: 'team-detail-heading' }, h('h2', titleText),
+      h('div.team-detail-meta', h('span.team-task-state.' + st.tone, st.text),
+        h('span.team-eyebrow', h('span.team-task-owner', ownerText), ' · ', h('span.team-task-model', modelText)),
         executionID ? h('span.team-detail-id', h('span.team-detail-id-text', executionID),
           h('button.icon-btn.team-id-copy', { type: 'button', title: '复制执行 ID', 'aria-label': `复制执行 ID ${executionID}`,
             onclick: (e) => { e.stopPropagation(); copyText(executionID, `已复制执行 ID：${executionID}`); } }, icon('copy'))) : null)));
@@ -497,11 +532,13 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
     // Feed summaries remain current even when the full member read fails.
     // Only the response-owned goal, process and result below are retained.
     const ask = memberAsk(selected);
-    detail.append(h('section.team-detail-section', ask ? { dataset: { key: 'team-member-ask', member: String(selected.id) } } : {},
-      h('h3', '最近动作'), h('p', ask || selected.task?.progress || rec.activity || rec.now || '暂无动作记录')));
-    if (allRows.find((r) => r.id === selected.id)?.parentUnrecorded || selected.parentId == null) detail.append(h('details.team-detail-note', { dataset: { key: 'hierarchy:' + selectionKey } },
+    const recentAction = ask || selected.task?.progress || rec.activity || rec.now || '暂无动作记录';
+    detail.append(h('section.team-detail-section', { key: 'team-detail-ask', ...(ask ? { dataset: { key: 'team-member-ask', member: String(selected.id) } } : {}) },
+      h('h3', '最近动作'), h('p', recentAction)));
+    const hasHierarchyNote = Boolean(allRows.find((r) => r.id === selected.id)?.parentUnrecorded || selected.parentId == null);
+    if (hasHierarchyNote) detail.append(h('details.team-detail-note', { key: 'hierarchy:' + selectionKey, dataset: { key: 'hierarchy:' + selectionKey } },
       h('summary', { dataset: { key: 'hierarchy-summary:' + selectionKey } }, '层级信息'), '这条记录未提供可确认的父级，未推断父节点。'));
-    const content = h('div.asp-member-content', { dataset: { key: 'member-content' } });
+    const content = h('div.asp-member-content', { key: 'member-content:' + (++memberContentKeySeq), dataset: { key: 'member-content' } });
     detail.append(content);
     if (!retainMember) {
       if (loaded?.data) renderMember(content);
@@ -512,9 +549,13 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
         h('p', rec.assigned || rec.dispatch || (loaded?.data ? '未记录任务说明' : '任务说明尚未加载'))));
     }
     const older = members.filter((m) => m.id !== selected.id && m.task && selected.task && (m.task.taskID || m.task.id) === (selected.task.taskID || selected.task.id));
-    if (older.length) detail.append(h('details.team-round-history', { dataset: { key: 'round-history:' + selectionKey } },
-      h('summary', { dataset: { key: 'round-history-summary:' + selectionKey } }, `历史轮次 · ${older.length}`),
-      ...older.sort((a, b) => (b.task.round || 0) - (a.task.round || 0)).map((m) => h('button.btn.sm', { type: 'button', dataset: { key: 'round:' + teamNodeKey(p.run, m.id) }, onclick: () => p.openMember(m.id) }, `第 ${m.task.round} 轮 · ${nameOf(m)} · ${stateOf(m).text}`))));
+    const olderSorted = older.length ? older.sort((a, b) => (b.task.round || 0) - (a.task.round || 0)) : [];
+    const olderSummary = olderSorted.map((m) => [m.id, m.task.round, nameOf(m), stateOf(m).text]);
+    if (olderSorted.length) detail.append(h('details.team-round-history', { key: 'round-history:' + selectionKey, dataset: { key: 'round-history:' + selectionKey } },
+      h('summary', { dataset: { key: 'round-history-summary:' + selectionKey } }, `历史轮次 · ${olderSorted.length}`),
+      ...olderSorted.map((m) => h('button.btn.sm', { type: 'button', key: 'round:' + teamNodeKey(p.run, m.id), dataset: { key: 'round:' + teamNodeKey(p.run, m.id) }, onclick: () => p.openMember(m.id) }, `第 ${m.task.round} 轮 · ${nameOf(m)} · ${stateOf(m).text}`))));
+    detail._memberDetail = true;
+    detail._summarySig = JSON.stringify([selectionKey, titleText, st.tone, st.text, ownerText, modelText, executionID, member?.error || '', ask, recentAction, hasHierarchyNote, olderSummary]);
   } else if (memberError) detail.append(memberError);
   else detail.append(h('p.team-empty', member?.loading || p.loading ? '正在读取选中成员…' : '选中成员已不在当前团队中'));
   const workspace = h('div.team-workspace', toolbar, h('div.team-columns', list, detail));
@@ -529,14 +570,17 @@ export function teamReadingPosition(target) {
   const top = target.scrollTop;
   const bottom = top > 0 && target.clientHeight > 0 && target.scrollHeight - target.clientHeight - top <= 1;
   const box = target.getBoundingClientRect();
-  let anchor = null;
+  let anchor = null, anchorTop = null;
   if (top > 0) for (const node of target.querySelectorAll('[data-key="member-content"], .task-card, .dr-result')) {
     const rect = node.getBoundingClientRect();
-    if (rect.bottom > box.top && rect.top < box.bottom && (!anchor || anchor.contains(node))) anchor = node;
+    if (rect.bottom > box.top && rect.top < box.bottom && (!anchor || anchor.contains(node))) {
+      anchor = node;
+      anchorTop = rect.top;
+    }
   }
   const selector = anchor && (anchor.dataset.key ? '[data-key="member-content"]'
     : anchor.matches('.task-card') ? '.task-card' : '.dr-result');
-  return { top, bottom, selector, offset: anchor ? anchor.getBoundingClientRect().top - box.top : null };
+  return { top, bottom, selector, offset: anchor ? anchorTop - box.top : null };
 }
 
 export function restoreTeamReading(target, position) {
@@ -557,12 +601,14 @@ export function reconcileTeamWorkspace(previous, next) {
   const target = previous.querySelector('.team-selection');
   const fresh = next.querySelector('.team-selection');
   const sameSelection = previous._selection === next._selection;
-  const restoreScroll = sameSelection ? selectionScroll(target)
-    : () => { target.scrollTop = 0; };
+  const memberDetail = !!fresh._memberDetail;
+  const sameDetailSummary = sameSelection && memberDetail && !!target._summarySig && target._summarySig === fresh._summarySig;
+  target._summarySig = fresh._summarySig;
+  const captureScroll = () => (sameSelection ? selectionScroll(target) : () => { target.scrollTop = 0; });
   // Member content owns its nested disclosures in AgentSessionPane. These
   // sibling disclosures belong to the same scoped execution, even while its
   // first full response is pending. Keep both native open and closed choices.
-  if (sameSelection) {
+  if (sameSelection && !sameDetailSummary) {
     const disclosures = new Map([...target.children].filter(el => el.matches('details') && el.dataset.key)
       .map(el => [el.dataset.key, el.open]));
     for (const el of fresh.children) if (disclosures.has(el.dataset.key)) el.open = disclosures.get(el.dataset.key);
@@ -580,5 +626,5 @@ export function reconcileTeamWorkspace(previous, next) {
     morph(old, [...fresh.childNodes]);
   }
   previous._selection = next._selection;
-  return { target, next: fresh, restoreScroll };
+  return { target, next: fresh, sameSelection, memberDetail, sameDetailSummary, captureScroll };
 }

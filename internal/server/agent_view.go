@@ -1425,6 +1425,74 @@ func (r *symlinkResolver) resolve(raw string) string {
 	return resolved
 }
 
+// resolveThroughDir follows symlinks like resolve, and for a deleted file or
+// dangling symlink resolves filepath.Dir via the directory cache and joins
+// filepath.Base, matching resolvePath semantics with O(unique dirs) syscalls.
+func (r *symlinkResolver) resolveThroughDir(raw string) string {
+	clean := filepath.Clean(raw)
+	if r.paths != nil {
+		if resolved, ok := r.paths[clean]; ok {
+			return resolved
+		}
+	} else {
+		r.paths = make(map[string]string)
+	}
+	resolveDir := func() string {
+		dir := filepath.Dir(clean)
+		base := filepath.Base(clean)
+		if r.dirs == nil {
+			r.dirs = make(map[string]symlinkDir)
+		}
+		rd, cached := r.dirs[dir]
+		if !cached {
+			if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+				rd = symlinkDir{path: realDir, ok: true}
+			}
+			r.dirs[dir] = rd
+		}
+		if rd.ok {
+			return filepath.Join(rd.path, base)
+		}
+		return clean
+	}
+	if runtime.GOOS == "windows" {
+		if real, err := filepath.EvalSymlinks(clean); err == nil {
+			r.paths[clean] = real
+			return real
+		}
+		resolved := resolveDir()
+		r.paths[clean] = resolved
+		return resolved
+	}
+	base := filepath.Base(clean)
+	if base == "." || base == ".." || base == string(filepath.Separator) {
+		resolved := clean
+		if real, err := filepath.EvalSymlinks(clean); err == nil {
+			resolved = real
+		}
+		r.paths[clean] = resolved
+		return resolved
+	}
+	fi, err := os.Lstat(clean)
+	if err != nil {
+		resolved := resolveDir()
+		r.paths[clean] = resolved
+		return resolved
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		if real, err := filepath.EvalSymlinks(clean); err == nil {
+			r.paths[clean] = real
+			return real
+		}
+		resolved := resolveDir()
+		r.paths[clean] = resolved
+		return resolved
+	}
+	resolved := resolveDir()
+	r.paths[clean] = resolved
+	return resolved
+}
+
 // changedSince counts the files edited after at. Agents of one workspace may
 // name a file through different symlinks (macOS /tmp is /private/tmp), so a
 // path counts once by its resolved form; a deleted file keeps its own.

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 	"syscall"
+	"time"
 
 	"loom/internal/discover"
 )
@@ -165,7 +166,7 @@ func LabelManualRoots(roots []Root) []Root {
 	var checkouts []discover.Checkout
 	var indexes []int
 	for i, r := range out {
-		real, err := filepath.EvalSymlinks(r.Path)
+		real, err := evalSymlinksForLabel(r.Path)
 		if err != nil {
 			continue
 		}
@@ -211,37 +212,108 @@ var inspect = discover.Inspect
 // lstat. Creating or removing .git/worktrees moves the .git directory's
 // mtime, re-initialising replaces its inode, and a linked worktree's .git
 // file is rewritten when it moves; each of those inspects again.
+type gitStampVal struct {
+	ino    uint64
+	mod    int64
+	size   int64
+	mode   os.FileMode
+	exists bool
+}
+
 type inspected struct {
-	stamp string
+	stamp gitStampVal
 	c     discover.Checkout
 	err   error
 }
 
+type labelRealEntry struct {
+	stamp     gitStampVal
+	real      string
+	expiresAt int64
+}
+
 var (
-	inspectMu    sync.Mutex
-	inspectCache = map[string]inspected{}
+	inspectMu     sync.RWMutex
+	inspectCache  = map[string]inspected{}
+	labelRealMu   sync.RWMutex
+	labelRealPath = map[string]labelRealEntry{}
 )
 
-const maxInspectCache = 10000
+const (
+	maxInspectCache = 10000
+	labelRealTTL    = 2 * time.Second
+)
 
-func gitStamp(dir string) string {
-	info, err := os.Lstat(filepath.Join(dir, ".git"))
+func lstatStamp(p string) (gitStampVal, error) {
+	info, err := os.Lstat(p)
 	if err != nil {
-		return "-"
+		return gitStampVal{}, err
 	}
-	st, _ := info.Sys().(*syscall.Stat_t)
-	ino := uint64(0)
-	if st != nil {
+	var ino uint64
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
 		ino = st.Ino
 	}
-	return fmt.Sprintf("%d:%d:%d:%o", ino, info.ModTime().UnixNano(), info.Size(), info.Mode())
+	return gitStampVal{
+		ino:    ino,
+		mod:    info.ModTime().UnixNano(),
+		size:   info.Size(),
+		mode:   info.Mode(),
+		exists: true,
+	}, nil
+}
+
+func gitStamp(dir string) gitStampVal {
+	v, err := lstatStamp(filepath.Join(dir, ".git"))
+	if err != nil {
+		return gitStampVal{}
+	}
+	return v
+}
+
+// evalSymlinksForLabel resolves symlinks for display labeling only (never
+// authorization checks), caching the resolved path for a short TTL validated
+// against os.Lstat(path) so deletions or leaf repoints take effect immediately.
+func evalSymlinksForLabel(path string) (string, error) {
+	stamp, err := lstatStamp(path)
+	if err != nil {
+		labelRealMu.Lock()
+		delete(labelRealPath, path)
+		labelRealMu.Unlock()
+		return "", err
+	}
+	now := time.Now().UnixNano()
+	labelRealMu.RLock()
+	hit, ok := labelRealPath[path]
+	labelRealMu.RUnlock()
+	if ok && hit.stamp == stamp && now <= hit.expiresAt {
+		return hit.real, nil
+	}
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		labelRealMu.Lock()
+		delete(labelRealPath, path)
+		labelRealMu.Unlock()
+		return "", err
+	}
+	labelRealMu.Lock()
+	if len(labelRealPath) >= maxInspectCache {
+		labelRealPath = map[string]labelRealEntry{}
+	}
+	labelRealPath[path] = labelRealEntry{
+		stamp:     stamp,
+		real:      real,
+		expiresAt: now + int64(labelRealTTL),
+	}
+	labelRealMu.Unlock()
+	setRootHint(path, real)
+	return real, nil
 }
 
 func inspectCached(real string) (discover.Checkout, error) {
 	stamp := gitStamp(real)
-	inspectMu.Lock()
+	inspectMu.RLock()
 	hit, ok := inspectCache[real]
-	inspectMu.Unlock()
+	inspectMu.RUnlock()
 	if ok && hit.stamp == stamp {
 		return hit.c, hit.err
 	}

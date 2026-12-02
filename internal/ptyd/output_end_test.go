@@ -91,7 +91,7 @@ func runOutputEndReader(t *testing.T, term *terminal) *os.File {
 		writer.Close()
 		term.mu.Lock()
 		term.closedClients = true
-		term.cond.Broadcast()
+		term.notifyAllLocked()
 		term.mu.Unlock()
 		reader.Close()
 		waitOutputEndReader(t, term)
@@ -368,7 +368,7 @@ func TestOutputEndUnsafeReplayWaitsForPostExitBoundary(t *testing.T) {
 	term.vt.Feed(tail)
 	term.vt.Prune(term.replay.Start())
 	end := term.replay.End()
-	term.cond.Broadcast()
+	term.notifyAllLocked()
 	term.mu.Unlock()
 	term.finishOutput(io.EOF)
 	c := outputEndClient{stream: stream}

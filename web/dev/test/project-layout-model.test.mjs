@@ -50,3 +50,10 @@ test('orderedProjects filters stale and duplicate references without mutating th
   assert.deepEqual(orderedProjects(projects, [null, { id: 'empty' }, { id: 'stale', projectIds: ['not-loaded'] }]).map((p) => p.id),
     ['p4', 'p1', 'p2', 'p3'], 'groups with no usable member reference leave the catalog order unchanged');
 });
+
+test('orderedProjects places pinned projects first in saved pin order before groups and ungrouped tail', () => {
+  const projects = ['p1', 'p2', 'p3', 'p4', 'p5'].map((id) => ({ id, name: `Project ${id}` }));
+  const groups = [{ id: 'g1', projectIds: ['p4', 'p2', 'p5'] }];
+  const ordered = orderedProjects(projects, groups, ['p5', 'p3', 'missing', 'p5']);
+  assert.deepEqual(ordered.map((p) => p.id), ['p5', 'p3', 'p4', 'p2', 'p1']);
+});

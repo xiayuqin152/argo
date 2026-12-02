@@ -1,6 +1,7 @@
 package server
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -150,6 +151,20 @@ func (c *terminalObservations) manualSession(info ptyd.Info, engine string, owne
 	return ms, ok
 }
 
+func (s *Server) peekManualScreen(info ptyd.Info) (ptyd.Screen, bool) {
+	if info.OutputAt.IsZero() {
+		return ptyd.Screen{}, false
+	}
+	o := s.terminalObservations.entry(info.ID)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	key := terminalScreenKey{PID: info.PID, Cols: info.Cols, Rows: info.Rows, Input: info.InputAt.UTC(), Output: info.OutputAt.UTC()}
+	if o.screen != nil && o.screenKey == key {
+		return *o.screen, true
+	}
+	return ptyd.Screen{}, false
+}
+
 func (s *Server) manualScreen(info ptyd.Info) (ptyd.Screen, error) {
 	o := s.terminalObservations.entry(info.ID)
 	o.mu.Lock()
@@ -163,6 +178,23 @@ func (s *Server) manualScreen(info ptyd.Info) (ptyd.Screen, error) {
 		o.screenKey, o.screen = key, &screen
 	}
 	return screen, err
+}
+
+// noteLiveScreen drops a cached display screen when a live delivery guard
+// observed different screen contents (e.g., an in-place screen update or test
+// mock swap whose OutputAt did not advance).
+func (c *terminalObservations) noteLiveScreen(id string, screen ptyd.Screen) {
+	c.mu.Lock()
+	o := c.terms[id]
+	c.mu.Unlock()
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	if o.screen != nil && (o.screen.CursorX != screen.CursorX || o.screen.CursorY != screen.CursorY || !slices.Equal(o.screen.Lines, screen.Lines)) {
+		o.screen = nil
+	}
+	o.mu.Unlock()
 }
 
 func (c *terminalObservations) keep(alive map[string]bool) {

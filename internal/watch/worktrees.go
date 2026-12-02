@@ -37,12 +37,15 @@ func (h *Hub) ensureFSLocked() error {
 	}
 	h.fs = w
 	go h.loop(w)
+	go h.dirWorker()
 	return nil
 }
 
 // WatchWorktrees replaces the set of git common directories whose linked
 // worktree list is watched. Directories already watched keep their watch.
 func (h *Hub) WatchWorktrees(commons []string) error {
+	h.fsMu.Lock()
+	defer h.fsMu.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -131,13 +134,15 @@ func (h *Hub) sharedLocked(dir string) bool {
 	return a || b
 }
 
-// handleWorktreesLocked reacts to an event in or on a worktree list watch.
-func (h *Hub) handleWorktreesLocked(ev fsnotify.Event, dir, base string) {
+// handleWorktreesLocked reacts to an event in or on a worktree list watch and
+// returns any wtWatch whose watched directory needs to be re-attached under fsMu.
+func (h *Hub) handleWorktreesLocked(ev fsnotify.Event, dir, base string) []*wtWatch {
+	var reattach []*wtWatch
 	if w := h.wtDirs[dir]; w != nil {
 		if dir == w.common {
 			// Waiting for git to create the list directory.
 			if base == "worktrees" && ev.Has(fsnotify.Create) {
-				h.attachWtLocked(w)
+				reattach = append(reattach, w)
 				h.worktreesChangedLocked(w)
 			}
 		} else if ev.Op != fsnotify.Chmod {
@@ -146,8 +151,27 @@ func (h *Hub) handleWorktreesLocked(ev fsnotify.Event, dir, base string) {
 	}
 	// The list directory itself went away (prune of the last worktree).
 	if w := h.wtDirs[ev.Name]; w != nil && ev.Name != w.common && (ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename)) {
-		h.attachWtLocked(w)
+		reattach = append(reattach, w)
 		h.worktreesChangedLocked(w)
+	}
+	return reattach
+}
+
+func (h *Hub) reattachWorktrees(list []*wtWatch) {
+	if len(list) == 0 {
+		return
+	}
+	h.fsMu.Lock()
+	defer h.fsMu.Unlock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.fs == nil {
+		return
+	}
+	for _, w := range list {
+		if h.wt[w.common] == w {
+			h.attachWtLocked(w)
+		}
 	}
 }
 

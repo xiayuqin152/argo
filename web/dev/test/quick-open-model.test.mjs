@@ -1,7 +1,8 @@
 // node --test web/dev/test/ — ⌘P Quick Open ranking rules.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseQuery, relativePath, normalizeRoots, entryOf, entryOfSorted, rankFiles, noteRecentFile, readRecent } from '../../js/quick-open-model.js';
+import { fuzzy } from '../../js/fuzzy.js';
+import { parseQuery, relativePath, normalizeRoots, entryOf, entryOfSorted, rankFiles, noteRecentFile, readRecent, RECENT_MAX } from '../../js/quick-open-model.js';
 
 const roots = ['/repo', '/repo/worktrees/task-a'];
 
@@ -139,4 +140,66 @@ test('empty-query rankFiles respects limit, last-wins duplicates, invalid rows a
   const noRecent = rankFiles('', files, { limit: 2, recent: [] });
   assert.equal(noRecent.total, files.length);
   assert.deepEqual(noRecent.items.map((f) => [f.name, f.recent]), [['answer.js', false], ['app.js', false]]);
+});
+
+test('WPBV-02: bounded-heap rankFiles matches reference full-sort across ASCII, Unicode, ties, recent boosts and limit <= 0', () => {
+  const referenceRank = (query, list, { limit = 100, recent = [] } = {}) => {
+    const { q, line } = parseQuery(query);
+    const recentAt = new Map(recent.map((p, i) => [p, i]));
+    const scored = [];
+    for (const f of list) {
+      if (!f?.path) continue;
+      const m = fuzzy(q, f.rel || f.path);
+      if (!m) continue;
+      let score = m.score;
+      const at = recentAt.get(f.path);
+      if (at !== undefined) score += 1000 - Math.min(at, RECENT_MAX - 1);
+      scored.push({ ...f, recent: at !== undefined, score, pos: m.pos });
+    }
+    scored.sort((a, b) => b.score - a.score || a.rel.localeCompare(b.rel));
+    return { q, line, total: scored.length, items: limit > 0 ? scored.slice(0, limit) : [] };
+  };
+
+  const sorted = ['/repo'];
+  const prefixes = ['/repo/'];
+  const paths = [
+    '/repo/src/alpha/app.js',
+    '/repo/src/beta/app.js',
+    '/repo/src/gamma/App.js',
+    '/repo/src/delta/a_p_p.js',
+    '/repo/src/中文/说明文档.md',
+    '/repo/src/中文/设计·方案.md',
+    '/repo/src/emoji/🚀launch.ts',
+    '/repo/pkg/sub/svc42/file_1.ts',
+    '/repo/pkg/sub/svc42/file_2.ts',
+    '/repo/pkg/sub/svc42/file_10.ts',
+    '/repo/pkg/sub/svc99/s_v_c_4_2.ts',
+    '/repo/a-b_c.d/foo bar/baz.go',
+    '/repo/a-b_c.d/foo bar/bar.go',
+  ];
+  const dataset = paths.map((p) => entryOfSorted(p, sorted, prefixes));
+  // Include a duplicate rel entry to verify stable tie-breaking.
+  dataset.push({ ...dataset[0], tag: 'dup' });
+  const recent = ['/repo/src/beta/app.js', '/repo/pkg/sub/svc42/file_10.ts', '/repo/src/中文/设计·方案.md'];
+
+  for (const q of ['s', 'app', 'APP.JS', 'a j', '中文', '设计', '🚀', 'svc42', 'f_1', 'bar:99', 'zzz']) {
+    for (const limit of [0, -3, 1, 3, 5, 50]) {
+      const got = rankFiles(q, dataset, { limit, recent });
+      const want = referenceRank(q, dataset, { limit, recent });
+      assert.deepEqual(got, want, `parity mismatch for q=${JSON.stringify(q)} limit=${limit}`);
+    }
+  }
+
+  // Verify entryOfSorted keeps exact shape with no extra enumerable fields.
+  assert.deepEqual(Object.keys(dataset[0]), ['path', 'name', 'rel', 'root']);
+
+  // Verify 20,000-file rankFiles('s', ...) stays fast well within one 60fps frame.
+  const big = Array.from({ length: 20000 }, (_, i) => entryOfSorted(`/repo/pkg${i % 50}/sub${i % 20}/svc${i % 100}/file_${i}.ts`, sorted, prefixes));
+  for (let w = 0; w < 3; w++) rankFiles('s', big);
+  const t0 = performance.now();
+  const res = rankFiles('s', big);
+  const dt = performance.now() - t0;
+  assert.equal(res.total, 20000);
+  assert.equal(res.items.length, 100);
+  assert.ok(dt < 12, `20k rankFiles('s') should stay well below 16ms frame budget, got ${dt.toFixed(2)}ms`);
 });

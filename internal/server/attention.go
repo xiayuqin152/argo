@@ -505,6 +505,19 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 	if s.UpstreamAttention != nil {
 		upstream = s.UpstreamAttention()
 	}
+	var wsList []workspace.Workspace
+	var wsMap map[string]workspace.Workspace
+	var matcher externalWorkspaceMatcher
+	if s.WS != nil {
+		if list, err := s.WS.List(); err == nil {
+			wsList = list
+			wsMap = make(map[string]workspace.Workspace, len(wsList))
+			for _, ws := range wsList {
+				wsMap[ws.ID] = ws
+			}
+			matcher = newExternalWorkspaceMatcherFromList(wsList)
+		}
+	}
 	out := struct {
 		Waiting []attentionQuestion `json:"waiting"`
 		Errors  int                 `json:"errors"`
@@ -536,18 +549,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 		// Plain live terminals can enter or leave a CLI without an Argo run
 		// event. The shell observes those transitions on its existing heartbeat.
 		ObservingTerminals bool `json:"observingTerminals,omitempty"`
-	}{Waiting: []attentionQuestion{}, Agents: []attentionAgent{}, Unreadable: []string{}, Races: s.attentionRaces(time.Now()), Upstream: upstream}
-	var wsMap map[string]workspace.Workspace
-	var matcher externalWorkspaceMatcher
-	if s.WS != nil {
-		if wsList, err := s.WS.List(); err == nil {
-			wsMap = make(map[string]workspace.Workspace, len(wsList))
-			for _, ws := range wsList {
-				wsMap[ws.ID] = ws
-			}
-			matcher = newExternalWorkspaceMatcherFromList(wsList)
-		}
-	}
+	}{Waiting: []attentionQuestion{}, Agents: []attentionAgent{}, Unreadable: []string{}, Races: s.attentionRacesWith(time.Now(), allTerms, pid, wsList, wsMap), Upstream: upstream}
 	unmanagedTerms := map[string]bool{}
 	var runTitles manualRunTitles
 	for _, info := range list {
@@ -591,7 +593,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 			out.Loading++
 			continue
 		}
-		v, err := s.agents.team(run, info.ID)
+		v, _, err := s.agents.teamWithInfo(run, info.ID, &info, pid, false)
 		if err != nil {
 			if errors.Is(err, errNoAgent) {
 				continue

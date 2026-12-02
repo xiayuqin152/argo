@@ -487,3 +487,53 @@ func TestChangedCountMatchesHeadTreeAcrossCommitShapes(t *testing.T) {
 	writeFile(t, filepath.Join(repo, "side.txt"), "side edited\n")
 	assertMatchesHeadTree(t, repo, 1)
 }
+
+func TestSnapshotAndWorktreeIndexRejectMissingNestedAndFileInsideParentRepo(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	parent := filepath.Join(base, "parent")
+	initRepo(t, parent, map[string]string{"a.txt": "committed\n"})
+	// Untracked sentinel file in parent: if snapshotWith wrongly resolves to
+	// parent, git add -A hashes this file into parent/.git/objects.
+	writeFile(t, filepath.Join(parent, "untracked-sentinel.txt"), "do not hash into parent\n")
+	sentinelOID := gitRun(t, parent, "hash-object", "untracked-sentinel.txt")
+	hasObject := func(oid string) bool {
+		cmd := exec.Command("git", "cat-file", "-e", oid)
+		cmd.Dir = parent
+		return cmd.Run() == nil
+	}
+	if hasObject(sentinelOID) {
+		t.Fatalf("sentinel blob %s unexpectedly exists before test", sentinelOID)
+	}
+
+	deletedWT := filepath.Join(parent, ".worktrees", "deleted-wt")
+	regularFile := filepath.Join(parent, "a.txt")
+	danglingLink := filepath.Join(parent, "dangling-wt")
+	if err := os.Symlink(filepath.Join(parent, "no-such-dir"), danglingLink); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Service{maxFileSize: DefaultMaxFileSize, gitTimeout: time.Minute, now: time.Now}
+	ctx := context.Background()
+	for name, bad := range map[string]string{
+		"deleted nested worktree": deletedWT,
+		"regular file in repo":    regularFile,
+		"dangling symlink":        danglingLink,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := s.snapshot(ctx, bad, true); err == nil || !strings.Contains(err.Error(), "不是 Git 工作区") {
+				t.Fatalf("snapshot(%s) = %v, want 不是 Git 工作区", bad, err)
+			}
+			if _, _, err := WorktreeCommit(ctx, bad, 0, nil); err == nil || !strings.Contains(err.Error(), "不是 Git 工作区") {
+				t.Fatalf("WorktreeCommit(%s) = %v, want 不是 Git 工作区", bad, err)
+			}
+			if idx, done, err := WorktreeIndex(ctx, bad, 0); err == nil {
+				done()
+				t.Fatalf("WorktreeIndex(%s) unexpectedly succeeded with %s", bad, idx)
+			}
+			if hasObject(sentinelOID) {
+				t.Fatalf("%s caused parent repo to be snapshotted (hashed %s)", name, sentinelOID)
+			}
+		})
+	}
+}

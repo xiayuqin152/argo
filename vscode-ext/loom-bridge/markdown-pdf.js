@@ -10,6 +10,16 @@ const { browserCall } = require('./loom-control');
 const MAX_PDF = 8 * 1024 * 1024; // v1.24's PDF transport limit
 const MEDIA = __dirname;
 const IMAGE_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml' };
+let mermaidBundlePromise = null;
+function readMermaidBundle() {
+  if (!mermaidBundlePromise) {
+    mermaidBundlePromise = fs.readFile(path.join(MEDIA, 'mermaid.min.js')).catch((err) => {
+      mermaidBundlePromise = null;
+      throw err;
+    });
+  }
+  return mermaidBundlePromise;
+}
 
 // A short-lived loopback page, reached by the Mac browser through Loom's
 // existing dev-machine network route. A random capability path protects the
@@ -22,7 +32,6 @@ async function serveDocument(html, documentPath, roots) {
   const prefix = `/${token}/`, nonce = crypto.randomBytes(18).toString('base64');
   const realRoots = await Promise.all(roots.map((r) => fs.realpath(r)));
   const assets = new Map([
-    ['mermaid.min.js', ['text/javascript', await fs.readFile(path.join(MEDIA, 'mermaid.min.js'))]],
     ['markdown-preview.js', ['text/javascript', await fs.readFile(path.join(MEDIA, 'markdown-preview.js'))]],
   ]);
   const css = await fs.readFile(path.join(MEDIA, 'markdown-preview.css'), 'utf8');
@@ -41,6 +50,7 @@ async function serveDocument(html, documentPath, roots) {
       if (req.method !== 'GET' || !url.pathname.startsWith(prefix)) { res.writeHead(404).end(); return; }
       if (url.pathname === pagePath) { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(page); return; }
       const name = decodeURIComponent(url.pathname.slice(prefix.length));
+      if (name === 'mermaid.min.js') { res.setHeader('Content-Type', 'text/javascript'); res.end(await readMermaidBundle()); return; }
       if (assets.has(name)) { const [type, body] = assets.get(name); res.setHeader('Content-Type', type); res.end(body); return; }
       if (!name.startsWith('doc/')) { res.writeHead(404).end(); return; }
       const file = await realPath(path.resolve(name.slice(3)));
@@ -121,4 +131,4 @@ function activate(context, vscode, { log }) {
   }));
 }
 
-module.exports = { activate, renderPDF, serveDocument };
+module.exports = { activate, renderPDF, serveDocument, _resetMermaidCache: () => { mermaidBundlePromise = null; } };

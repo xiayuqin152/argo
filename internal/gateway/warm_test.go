@@ -242,3 +242,79 @@ func TestHelloAnnouncesWarmHTTP(t *testing.T) {
 		t.Fatalf("hello does not announce http-warm: %v", caps)
 	}
 }
+
+// BUG-07: once a warm stream receives its first byte and dials loomd, it is an
+// active HTTP/WebSocket pipe, not an idle warm stream. Holding its warmGate
+// slot for the pipe's lifetime saturated MaxWarmPerDevice with 32 active pipes.
+func TestPromotedWarmStreamsReleaseWarmSlot(t *testing.T) {
+	e := newEnv(t, func(o *Options) { o.API = holdingAPI(t, 800*time.Millisecond) })
+	c := e.pair()
+	promoted := make([]*opened, MaxWarmPerDevice)
+	for i := 0; i < MaxWarmPerDevice; i++ {
+		o := c.mustOpen(map[string]any{"op": "http", "warm": true})
+		o.conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.WriteString(o, getHealth); err != nil {
+			t.Fatalf("write promoted stream %d: %v", i, err)
+		}
+		promoted[i] = o
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for e.g.warm.count(c.device) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("promoted warm streams still hold %d warm slots, want 0", e.g.warm.count(c.device))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// While all 32 promoted pipes remain open, opening another warm stream succeeds.
+	extra, err := c.open(map[string]any{"op": "http", "warm": true})
+	if err != nil {
+		t.Fatalf("extra warm stream open: %v", err)
+	}
+	defer extra.conn.Close()
+	if extra.reply["ok"] != true {
+		t.Fatalf("extra warm stream refused while 32 promoted streams are active: %v", extra.reply)
+	}
+	for i, o := range promoted {
+		body, err := io.ReadAll(o)
+		o.conn.Close()
+		if err != nil || !strings.HasSuffix(string(body), "OK") {
+			t.Fatalf("promoted stream %d: body=%q err=%v", i, body, err)
+		}
+	}
+}
+
+func BenchmarkDevicesVerifyCacheHit(b *testing.B) {
+	d := newDevices(b.TempDir())
+	dev, tok, err := d.Add("bench-mac", time.Now())
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, ok, err := d.Verify(dev.ID, tok); err != nil || !ok {
+		b.Fatalf("prime verify: ok=%v err=%v", ok, err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, ok, err := d.Verify(dev.ID, tok); err != nil || !ok {
+			b.Fatalf("verify: ok=%v err=%v", ok, err)
+		}
+	}
+}
+
+func BenchmarkGatewayStreamAuthPipe(b *testing.B) {
+	e := newEnv(b, nil)
+	c := e.pair()
+	// Prime known address so benchmark measures steady-state auth + pipe setup.
+	o := c.mustOpen(map[string]any{"op": "token"})
+	o.conn.Close()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s, err := c.open(map[string]any{"op": "token"})
+		if err != nil || s.reply["ok"] != true {
+			b.Fatalf("open token: %v %v", s, err)
+		}
+		s.conn.Close()
+	}
+}
+

@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"slices"
+	"time"
 
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
@@ -351,10 +353,100 @@ func (h *queueHub) countsContext(ctx context.Context, run string) (pending, hist
 	return pending, history, err
 }
 
+func cloneWakeSummary(v *wakeSummary) *wakeSummary {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
 // cardSummaryContext reads a run's pending/native-history/unknown counts and scheduled
 // wake summary in a single queue load instead of loading and evicting twice.
 func (h *queueHub) cardSummaryContext(ctx context.Context, run string) (pending, history, unknown int, sched *wakeSummary, err error) {
-	q, err := h.getContext(ctx, run)
+	return h.cardSummaryContextChecked(ctx, run, false)
+}
+
+// cardSummaryContextChecked avoids a redundant store.ManifestReadOnly when the
+// caller already holds a valid manifest from agentHub, and validates an empty
+// or evicted run against a stat-stamped summaryCache instead of reloading four
+// queue files on every GET /api/agents poll.
+func (h *queueHub) cardSummaryContextChecked(ctx context.Context, run string, manifestKnown bool) (pending, history, unknown int, sched *wakeSummary, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, 0, nil, err
+	}
+	if !manifestKnown {
+		if _, err := store.ManifestReadOnly(run); err != nil {
+			return 0, 0, 0, nil, errNoAgent
+		}
+	}
+	// Fast path 1: active run already resident in h.runs — pin and read in memory.
+	h.mu.Lock()
+	active := h.runs[run]
+	if active != nil {
+		active.users++
+	}
+	h.mu.Unlock()
+	if active != nil {
+		defer h.release(run, active)
+		active.mu.Lock()
+		defer active.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return 0, 0, 0, nil, err
+		}
+		if !active.loaded {
+			if err := active.load(run); err != nil {
+				return 0, 0, 0, nil, err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, 0, 0, nil, err
+		}
+		return summarizeRunQueueLocked(active)
+	}
+
+	// Fast path 2: run is not in h.runs — validate stat-stamped summaryCache.
+	h.summaryMu.Lock()
+	ent, ok := h.summaries[run]
+	h.summaryMu.Unlock()
+	if ok && ent.dir != "" {
+		valid := false
+		if ent.empty {
+			curDir := statAnyStamp(ent.dir)
+			if curDir.ok && curDir == ent.dirStamp {
+				// Steady-state empty runs (>50ms old) validate with 1 stat(runDir).
+				// Freshly modified directories also verify absence of the 3 queue
+				// files so same-tick direct disk edits are observed immediately.
+				if time.Since(time.Unix(0, curDir.mod)) >= 50*time.Millisecond {
+					valid = true
+				} else {
+					valid = !statStamp(filepath.Join(ent.dir, queueFileName)).ok &&
+						!statStamp(filepath.Join(ent.dir, laterFileName)).ok &&
+						!statStamp(filepath.Join(ent.dir, sessionQueueFile)).ok
+				}
+			}
+		} else {
+			valid = statStamp(filepath.Join(ent.dir, queueFileName)) == ent.qStamp &&
+				statStamp(filepath.Join(ent.dir, laterFileName)) == ent.lStamp &&
+				statStamp(filepath.Join(ent.dir, sessionQueueFile)) == ent.sStamp
+		}
+		if valid {
+			h.summaryHits.Add(1)
+			return ent.pending, ent.history, ent.unknown, cloneWakeSummary(ent.sched), nil
+		}
+	}
+
+	// Slow path: load via getContextChecked and populate summaryCache while
+	// keeping release()'s h.runs eviction semantics intact.
+	dir, dirErr := store.Dir(run)
+	var preDir, preQ, preL, preS fileStamp
+	if dirErr == nil {
+		preDir = statAnyStamp(dir)
+		preQ = statStamp(filepath.Join(dir, queueFileName))
+		preL = statStamp(filepath.Join(dir, laterFileName))
+		preS = statStamp(filepath.Join(dir, sessionQueueFile))
+	}
+	q, err := h.getContextChecked(ctx, run, true)
 	if err != nil {
 		return 0, 0, 0, nil, err
 	}
@@ -364,6 +456,38 @@ func (h *queueHub) cardSummaryContext(ctx context.Context, run string) (pending,
 	if err := ctx.Err(); err != nil {
 		return 0, 0, 0, nil, err
 	}
+	pending, history, unknown, sched, err = summarizeRunQueueLocked(q)
+	if err == nil && dirErr == nil && q.laterErr == "" && q.doc.SubmittedAt.IsZero() && !q.starting {
+		postDir := statAnyStamp(dir)
+		postQ := statStamp(filepath.Join(dir, queueFileName))
+		postL := statStamp(filepath.Join(dir, laterFileName))
+		postS := statStamp(filepath.Join(dir, sessionQueueFile))
+		if preDir == postDir && preQ == postQ && preL == postL && preS == postS && postDir.ok {
+			empty := !postQ.ok && !postL.ok && !postS.ok && pending == 0 && history == 0 && unknown == 0 && sched == nil
+			entry := queueSummaryEntry{
+				empty:    empty,
+				dir:      dir,
+				dirStamp: postDir,
+				qStamp:   postQ,
+				lStamp:   postL,
+				sStamp:   postS,
+				pending:  pending,
+				history:  history,
+				unknown:  unknown,
+				sched:    cloneWakeSummary(sched),
+			}
+			h.summaryMu.Lock()
+			if h.summaries == nil || len(h.summaries) >= maxQueueSummaryCache {
+				h.summaries = map[string]queueSummaryEntry{}
+			}
+			h.summaries[run] = entry
+			h.summaryMu.Unlock()
+		}
+	}
+	return pending, history, unknown, sched, err
+}
+
+func summarizeRunQueueLocked(q *runQueue) (pending, history, unknown int, sched *wakeSummary, err error) {
 	v := &wakeSummary{}
 	for _, it := range q.later {
 		v.add(it.NotBefore)

@@ -946,3 +946,246 @@ func TestPlainPoolsSteadyStateAllocs(t *testing.T) {
 		t.Fatalf("reqEncoderPool steady-state allocs = %.1f, want <= 2", encAllocs)
 	}
 }
+
+// BUG-01: a short-timeout or canceled caller entering FramedClient.ensureConn
+// during a hot-restart reconnect window must never abort or poison concurrent
+// waiters that still have live contexts.
+func TestFramedClientEnsureConnShortOrCanceledCallerDoesNotPoisonReconnect(t *testing.T) {
+	serveFramedConn := func(srv net.Conn, dropAfterHello bool) {
+		defer srv.Close()
+		br := bufio.NewReader(srv)
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if err := json.Unmarshal(line, &req); err != nil {
+			return
+		}
+		_, err = srv.Write([]byte(`{"jsonrpc":"2.0","id":` + string(bytes.TrimSpace(req.ID)) + `,"result":{"generation":1,"version":"0.1.22","core":{"id":"c1","name":"m"},"framed":true}}` + "\n"))
+		if err != nil {
+			return
+		}
+		if dropAfterHello {
+			// Immediately drop after hello to simulate hot restart disconnect.
+			return
+		}
+		for {
+			ch, kind, payload, err := readTestFrame(br)
+			if err != nil {
+				return
+			}
+			if ch == 0 && kind == FrameData {
+				var rpc struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+				}
+				if err := json.Unmarshal(payload, &rpc); err != nil {
+					return
+				}
+				resp := `{"jsonrpc":"2.0","id":` + string(bytes.TrimSpace(rpc.ID)) + `,"result":{"version":"0.1.22","pid":123,"core":{"id":"c1","name":"m"}}}`
+				if _, err := srv.Write(encodeTestFrame(0, FrameData, []byte(resp))); err != nil {
+					return
+				}
+			}
+		}
+	}
+
+	runCase := func(t *testing.T, cancelCallerA bool) {
+		var allowResume atomic.Bool
+		var dialCount atomic.Int32
+		var initialSrv net.Conn
+		var srvMu sync.Mutex
+
+		fc, err := NewFramedClient(ClientOptions{
+			Socket: "/tmp/unused-bug01-test.sock",
+			DialFunc: func(_ context.Context, _ string) (net.Conn, error) {
+				n := dialCount.Add(1)
+				if n == 1 {
+					c, s := net.Pipe()
+					srvMu.Lock()
+					initialSrv = s
+					srvMu.Unlock()
+					go serveFramedConn(s, false)
+					return c, nil
+				}
+				if !allowResume.Load() {
+					return nil, ErrNoSocket
+				}
+				c, s := net.Pipe()
+				go serveFramedConn(s, false)
+				return c, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fc.Close()
+
+		// Establish initial connection so everConnected=true.
+		initCtx, initCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer initCancel()
+		if _, err := fc.Connect(initCtx); err != nil {
+			t.Fatalf("initial Connect: %v", err)
+		}
+
+		// Simulate hot-restart disconnect: close server side and wait until active clears.
+		srvMu.Lock()
+		_ = initialSrv.Close()
+		srvMu.Unlock()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			fc.mu.Lock()
+			active := fc.active
+			fc.mu.Unlock()
+			if active == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("active connection did not clear after server disconnect")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Resume server after 350ms (well after caller A's 80ms timeout/cancel).
+		go func() {
+			time.Sleep(350 * time.Millisecond)
+			allowResume.Store(true)
+		}()
+
+		errA := make(chan error, 1)
+		errB := make(chan error, 1)
+		start := time.Now()
+
+		// Caller A enters first with short timeout or explicit cancellation.
+		go func() {
+			var ctxA context.Context
+			var cancelA context.CancelFunc
+			if cancelCallerA {
+				ctxA, cancelA = context.WithCancel(context.Background())
+				go func() {
+					time.Sleep(80 * time.Millisecond)
+					cancelA()
+				}()
+			} else {
+				ctxA, cancelA = context.WithTimeout(context.Background(), 80*time.Millisecond)
+			}
+			defer cancelA()
+			_, err := fc.ServerStatus(ctxA)
+			errA <- err
+		}()
+
+		// Caller B joins concurrently with a 3s timeout (like reattachAfterDisconnect).
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			ctxB, cancelB := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancelB()
+			_, err := fc.ServerStatus(ctxB)
+			errB <- err
+		}()
+
+		gotA := <-errA
+		elapsedA := time.Since(start)
+		wantErrA := context.DeadlineExceeded
+		if cancelCallerA {
+			wantErrA = context.Canceled
+		}
+		if !errors.Is(gotA, wantErrA) {
+			t.Fatalf("caller A err = %v, want %v", gotA, wantErrA)
+		}
+		if elapsedA > 300*time.Millisecond {
+			t.Fatalf("caller A took %v, expected prompt exit near 80ms", elapsedA)
+		}
+
+		if gotB := <-errB; gotB != nil {
+			t.Fatalf("caller B poisoned by caller A: err = %v, want nil", gotB)
+		}
+	}
+
+	t.Run("short_timeout", func(t *testing.T) { runCase(t, false) })
+	t.Run("canceled_initiator", func(t *testing.T) { runCase(t, true) })
+}
+
+func TestAttachmentDrainDataIntoOrderingOverflowAndPool(t *testing.T) {
+	att := &Attachment{
+		Result: AttachResult{Channel: 7},
+		notify: make(chan struct{}, 1),
+	}
+	deliverData := func(s string) {
+		buf, bp := getFrameDataBuf(len(s))
+		copy(buf, s)
+		att.deliver(rawFrame{channel: 7, kind: FrameData, payload: buf, poolBuf: bp})
+	}
+	deliverData("hel")
+	deliverData("lo ")
+	deliverData("world!")
+	var rz [4]byte
+	binary.LittleEndian.PutUint16(rz[0:2], 100)
+	binary.LittleEndian.PutUint16(rz[2:4], 30)
+	att.deliver(rawFrame{channel: 7, kind: FrameResize, payload: rz[:]})
+	deliverData("after")
+	att.deliver(rawFrame{channel: 7, kind: FrameClose, payload: []byte(`{"reason":"exited"}`)})
+
+	dst := make([]byte, 8)
+	n, overflow := att.DrainDataInto(dst, nil)
+	if n != 8 || string(dst[:n]) != "hello wo" || string(overflow) != "rld!" {
+		t.Fatalf("DrainDataInto #1: n=%d dst=%q overflow=%q", n, dst[:n], overflow)
+	}
+	if !att.HasQueued() {
+		t.Fatal("expected RESIZE/after/CLOSE still queued")
+	}
+	ev, err := att.NextWithManualCredit(context.Background())
+	if err != nil || ev.Kind != FrameResize || ev.Cols != 100 || ev.Rows != 30 {
+		t.Fatalf("expected FrameResize(100,30), got kind=%d cols=%d rows=%d err=%v", ev.Kind, ev.Cols, ev.Rows, err)
+	}
+	n2, overflow2 := att.DrainDataInto(dst, overflow)
+	if n2 != 5 || string(dst[:n2]) != "after" || overflow2 != nil {
+		t.Fatalf("DrainDataInto #2: n=%d dst=%q overflow=%q", n2, dst[:n2], overflow2)
+	}
+	ev2, err := att.NextWithManualCredit(context.Background())
+	if err != nil || ev2.Kind != FrameClose {
+		t.Fatalf("expected FrameClose, got kind=%d err=%v", ev2.Kind, err)
+	}
+	if att.HasQueued() {
+		t.Fatal("expected empty queue after FrameClose")
+	}
+}
+
+type discardConn struct{ net.Conn }
+
+func (discardConn) Write(p []byte) (int, error) { return len(p), nil }
+func (discardConn) Close() error                { return nil }
+
+func TestWriteFrameLargeZeroAllocs(t *testing.T) {
+	fc := &framedConn{
+		conn: discardConn{},
+		done: make(chan struct{}),
+	}
+	payload := make([]byte, 4096)
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := fc.writeFrame(3, FrameData, payload); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("writeFrame(4096) allocs = %.1f, want 0", allocs)
+	}
+}
+
+func BenchmarkWriteFrameLarge(b *testing.B) {
+	fc := &framedConn{
+		conn: discardConn{},
+		done: make(chan struct{}),
+	}
+	payload := make([]byte, 4096)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := fc.writeFrame(3, FrameData, payload); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+

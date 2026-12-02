@@ -80,7 +80,23 @@ type agentRun struct {
 	// dialog caches the last screen check of a permission dialog
 	// (permissionDialogOpen), under mu.
 	dialog dialogCheck
+	// overlaps caches the last computed fileOverlaps slice (immutable) tagged
+	// with agentHub.filesGen, under mu.
+	overlaps    []overlapView
+	overlapsGen uint64
+	// workingChild caches HasChildStartedAfter for silent-stuck detection, under mu.
+	workingChild workingChildCheck
 }
+
+type workingChildCheck struct {
+	terminal string
+	pid      int
+	since    time.Time
+	at       time.Time
+	alive    bool
+}
+
+const workingChildCacheTTL = 2 * time.Second
 
 type dialogCheck struct {
 	terminal string
@@ -137,11 +153,18 @@ type agentHub struct {
 	// wake asks the poll for an immediate pass: a whole-transcript read just
 	// landed, and its run should reach the subscribers now, not a tick later.
 	wake chan struct{}
+	// filesGen advances whenever any run's file change set (path/time/start/title)
+	// changes or a run with changes leaves the hub, letting team views reuse
+	// cached overlaps in O(1).
+	filesGen        atomic.Uint64
+	overlapComputes atomic.Int64 // test instrumentation
 }
 
 func newAgentHub(s *Server) *agentHub {
 	teams := providers.NewSharedTeams(func() time.Duration { return time.Duration(s.loadEvery.Load()) })
-	return &agentHub{s: s, runs: map[string]*agentRun{}, follow: map[string]bool{}, subs: map[*agentSub]struct{}{}, wake: make(chan struct{}, 1), searches: newSearchLedger(), teams: teams}
+	h := &agentHub{s: s, runs: map[string]*agentRun{}, follow: map[string]bool{}, subs: map[*agentSub]struct{}{}, wake: make(chan struct{}, 1), searches: newSearchLedger(), teams: teams}
+	h.filesGen.Store(1)
+	return h
 }
 
 // setFollow records whether an agent's changes open previews in VS Code.
@@ -213,8 +236,11 @@ func (h *agentHub) reloadManifests() {
 			continue
 		}
 		e.mu.Lock()
-		e.manifest, e.viewRev = m, ""
+		e.manifest, e.viewRev, e.viewAt = m, "", time.Time{}
 		e.mu.Unlock()
+	}
+	if h.s != nil && h.s.queue != nil {
+		h.s.queue.invalidateTeamsCache()
 	}
 }
 
@@ -268,7 +294,10 @@ func (h *agentHub) withManifest(run string, fn func() error) error {
 		return err
 	}
 	if m, err := store.Manifest(run); err == nil {
-		e.manifest, e.viewRev = m, ""
+		e.manifest, e.viewRev, e.viewAt = m, "", time.Time{}
+	}
+	if h.s != nil && h.s.queue != nil {
+		h.s.queue.invalidateTeamsCache()
 	}
 	return nil
 }
@@ -282,14 +311,23 @@ func (h *agentHub) lockManifest(path string, fn func() error) error {
 func (h *agentHub) forget(keep map[string]bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for run := range h.runs {
+	droppedFiles := false
+	for run, e := range h.runs {
 		if !keep[run] {
+			if f := e.files.Load(); f != nil && len(f.at) > 0 {
+				droppedFiles = true
+			}
 			delete(h.runs, run)
 			delete(h.follow, run)
 			// The run left the hub: forget its automatic-continuation counters
 			// and any deferred retry as well.
-			h.s.continues.drop(run)
+			if h.s != nil && h.s.continues != nil {
+				h.s.continues.drop(run)
+			}
 		}
+	}
+	if droppedFiles {
+		h.filesGen.Add(1)
 	}
 }
 
@@ -512,44 +550,286 @@ func (h *agentHub) teamDetail(run, terminal string) (teamView, error) {
 }
 
 func (h *agentHub) teamWithManifest(run, terminal string, includeProcess bool) (teamView, model.Manifest, error) {
+	return h.teamWithInfo(run, terminal, nil, 0, includeProcess)
+}
+
+// teamWithInfo builds run's teamView reusing a caller-supplied ptyd.Info and
+// ptyd PID (from ListWithPID) whenever provided, and runs any blocking PTY/proc
+// probes outside e.mu so concurrent readers and listings never stall on
+// ptyd's serialized observation pipe.
+func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, includeProcess bool) (teamView, model.Manifest, error) {
+	if info != nil && terminal == "" {
+		terminal = info.ID
+	}
 	e, err := h.load(run)
 	if err != nil {
 		return teamView{}, model.Manifest{}, err
 	}
-	defer e.mu.Unlock()
-	if e.viewRev != e.snap.Revision || time.Since(e.viewAt) >= viewMaxAge || e.viewAt.IsZero() {
-		// A failed incremental refresh keeps both the prior snapshot and its
-		// metadata until the replacement whole-transcript read is installed.
-		e.view = buildTeamView(e.manifest, terminal, e.snap, time.Now(), h.s.projectName(e.manifest.WorkspaceID), e.metadata, includeProcess)
-		e.view.EnvNote = envNote(e.manifest)
-		e.view.Revision = shortRevision(e.snap.Revision)
-		h.searches.observe(e.manifest.Profile.Name, e.snap)
-		h.forkTitle(e.view.Fork)
-		e.viewRev, e.viewAt = e.snap.Revision, time.Now()
-		e.viewProcessDeferred = !includeProcess
-		e.files.Store(newRunFiles(e.manifest, e.view.Title, e.snap, h.s.runStart(e.manifest)))
-	} else if includeProcess && e.viewProcessDeferred {
-		if len(e.snap.Agents) > 0 {
-			e.view.Process = process(e.snap.Agents[0], "")
+
+	refreshViewLocked := func() {
+		revChanged := e.viewRev != e.snap.Revision || e.viewAt.IsZero()
+		if revChanged || time.Since(e.viewAt) >= viewMaxAge {
+			prevEnvNote := e.view.EnvNote
+			// A failed incremental refresh keeps both the prior snapshot and its
+			// metadata until the replacement whole-transcript read is installed.
+			e.view = buildTeamView(e.manifest, terminal, e.snap, time.Now(), h.s.projectName(e.manifest.WorkspaceID), e.metadata, includeProcess)
+			if revChanged {
+				e.view.EnvNote = envNote(e.manifest)
+				h.searches.observe(e.manifest.Profile.Name, e.snap)
+			} else {
+				e.view.EnvNote = prevEnvNote
+			}
+			e.view.Revision = shortRevision(e.snap.Revision)
+			h.forkTitle(e.view.Fork)
+			e.viewRev, e.viewAt = e.snap.Revision, time.Now()
+			e.viewProcessDeferred = !includeProcess
+			prevFiles := e.files.Load()
+			if revChanged || prevFiles == nil {
+				next := newRunFiles(e.manifest, e.view.Title, e.snap, h.s.runStart(e.manifest))
+				e.files.Store(next)
+				if !sameRunFiles(prevFiles, next) {
+					h.filesGen.Add(1)
+				}
+			} else if prevFiles.agent.Title != e.view.Title {
+				updated := *prevFiles
+				updated.agent.Title = e.view.Title
+				e.files.Store(&updated)
+				h.filesGen.Add(1)
+			}
+		} else if includeProcess && e.viewProcessDeferred {
+			if len(e.snap.Agents) > 0 {
+				e.view.Process = process(e.snap.Agents[0], "")
+			}
+			e.viewProcessDeferred = false
 		}
-		e.viewProcessDeferred = false
 	}
+
+	refreshViewLocked()
+
+	// Determine whether any blocking PTY IPC or /proc probe is needed so it
+	// executes completely outside e.mu.
+	snap := e.snap
+	manifest := e.manifest
+	needPerm := terminal != "" && hasPermissionAsk(snap)
+	needOther := manifest.Profile.Engine == "other" && terminal != "" && !snap.ProcessExited
+	needStuck := terminal != "" && e.view.Stuck != nil && e.view.Stuck.Suspected && e.view.Stuck.Reason == "silent" && e.view.Stuck.Agent == ""
+	var stuckSince time.Time
+	if needStuck {
+		stuckSince = e.view.Stuck.Since
+	}
+	type multiAskProbe struct {
+		questionID string
+		items      []model.AskItem
+	}
+	var multiAsks []multiAskProbe
+	if terminal != "" {
+		for _, ask := range currentAsks(e.view.Asks, snap, e.track.ResetAt) {
+			if len(ask.items) > 1 {
+				multiAsks = append(multiAsks, multiAskProbe{questionID: ask.QuestionID, items: ask.items})
+			}
+		}
+	}
+
+	needInfoFetch := info == nil && terminal != "" && h.s != nil && h.s.PTY != nil && (needPerm || len(multiAsks) > 0 || needStuck || needOther)
+
+	var needPermScreen bool
+	var permAnsweredAt time.Time
+	var missedAsks []multiAskProbe
+	var needWorkingChild bool
+	var needOtherScreen bool
+	var otherKind string
+
+	if !needInfoFetch && info != nil {
+		if needPerm {
+			permAnsweredAt = h.permissionAnsweredAt(terminal, info.InputAt, false)
+			if !permAnsweredAt.IsZero() && manifest.Profile.Engine == "claude" {
+				for _, a := range snap.Agents {
+					if a.Ask != nil && a.Ask.Kind == "permission" && permAnsweredAt.After(a.Ask.At) {
+						c := e.dialog
+						if !(c.terminal == terminal && c.inputAt.Equal(permAnsweredAt) && time.Since(c.at) < dialogCheckAge) {
+							needPermScreen = true
+						}
+						break
+					}
+				}
+			}
+		}
+		for _, ma := range multiAsks {
+			c := e.position
+			if c.terminal != terminal || c.ask != ma.questionID || !c.outputAt.Equal(info.OutputAt) || !c.inputAt.Equal(info.InputAt) {
+				missedAsks = append(missedAsks, ma)
+			}
+		}
+		if needStuck && info.Alive {
+			wc := e.workingChild
+			if !(wc.terminal == terminal && wc.pid == info.PID && wc.since.Equal(stuckSince) && time.Since(wc.at) < workingChildCacheTTL) {
+				needWorkingChild = true
+			}
+		}
+		if needOther && info.Alive && AgentRunOf(*info) == manifest.ID {
+			seen := h.s.terminalSignals(terminal, "", false)
+			gs := genericTerminalState(*info, seen, time.Now())
+			if gs.State == state.Done {
+				if kind := providers.ComposerKind(manifest.Profile); kind != "" {
+					otherKind = kind
+					if _, cached := h.s.peekManualScreen(*info); !cached {
+						needOtherScreen = true
+					}
+				}
+			}
+		}
+	}
+
+	var fetchedPos map[string]dialogCache
+	var fetchedOtherScreen *ptyd.Screen
+	if needInfoFetch || needPermScreen || len(missedAsks) > 0 || needWorkingChild || needOtherScreen {
+		// Snapshot current cache headers before releasing e.mu when info had to
+		// be fetched first so we still skip redundant screens/proc scans.
+		curDialog := e.dialog
+		curPos := e.position
+		curWC := e.workingChild
+		e.mu.Unlock()
+
+		var localInfo ptyd.Info
+		if needInfoFetch {
+			if got, gerr := h.s.PTY.Get(terminal); gerr == nil {
+				localInfo = got
+				info = &localInfo
+			}
+		}
+		if info != nil {
+			if needInfoFetch && needPerm {
+				permAnsweredAt = h.permissionAnsweredAt(terminal, info.InputAt, false)
+				if !permAnsweredAt.IsZero() && manifest.Profile.Engine == "claude" {
+					for _, a := range snap.Agents {
+						if a.Ask != nil && a.Ask.Kind == "permission" && permAnsweredAt.After(a.Ask.At) {
+							if !(curDialog.terminal == terminal && curDialog.inputAt.Equal(permAnsweredAt) && time.Since(curDialog.at) < dialogCheckAge) {
+								needPermScreen = true
+							}
+							break
+						}
+					}
+				}
+			}
+			if needInfoFetch && len(multiAsks) > 0 {
+				for _, ma := range multiAsks {
+					if curPos.terminal != terminal || curPos.ask != ma.questionID || !curPos.outputAt.Equal(info.OutputAt) || !curPos.inputAt.Equal(info.InputAt) {
+						missedAsks = append(missedAsks, ma)
+					}
+				}
+			}
+			if needInfoFetch && needStuck && info.Alive {
+				if !(curWC.terminal == terminal && curWC.pid == info.PID && curWC.since.Equal(stuckSince) && time.Since(curWC.at) < workingChildCacheTTL) {
+					needWorkingChild = true
+				}
+			}
+			if needInfoFetch && needOther && info.Alive && AgentRunOf(*info) == manifest.ID {
+				seen := h.s.terminalSignals(terminal, "", false)
+				gs := genericTerminalState(*info, seen, time.Now())
+				if gs.State == state.Done {
+					if kind := providers.ComposerKind(manifest.Profile); kind != "" {
+						otherKind = kind
+						if sc, cached := h.s.peekManualScreen(*info); cached {
+							fetchedOtherScreen = &sc
+						} else {
+							needOtherScreen = true
+						}
+					}
+				}
+			}
+		}
+
+		var permResult *dialogCheck
+		if needPermScreen {
+			screen, serr := resumeScreen(h.s, terminal)
+			permResult = &dialogCheck{
+				terminal: terminal,
+				inputAt:  permAnsweredAt,
+				at:       time.Now(),
+				open:     serr != nil || providers.ClaudePermissionShown(screen.Lines),
+			}
+		}
+		if len(missedAsks) > 0 && info != nil {
+			fetchedPos = make(map[string]dialogCache, len(missedAsks))
+			for _, ma := range missedAsks {
+				pos, ok := h.s.dialogPosition(terminal, manifest.Profile.Engine, ma.items)
+				fetchedPos[ma.questionID] = dialogCache{
+					terminal: terminal,
+					ask:      ma.questionID,
+					outputAt: info.OutputAt,
+					inputAt:  info.InputAt,
+					pos:      pos,
+					ok:       ok,
+				}
+			}
+		}
+		var wcResult *workingChildCheck
+		if needWorkingChild && info != nil {
+			wcResult = &workingChildCheck{
+				terminal: terminal,
+				pid:      info.PID,
+				since:    stuckSince,
+				at:       time.Now(),
+				alive:    providers.HasChildStartedAfter(info.PID, stuckSince),
+			}
+		}
+		if needOtherScreen && info != nil && otherKind != "" {
+			if sc, serr := h.s.manualScreen(*info); serr == nil {
+				fetchedOtherScreen = &sc
+			}
+		}
+
+		e.mu.Lock()
+		if permResult != nil {
+			e.dialog = *permResult
+		}
+		for _, dc := range fetchedPos {
+			e.position = dc
+		}
+		if wcResult != nil {
+			e.workingChild = *wcResult
+		}
+		refreshViewLocked()
+		snap = e.snap
+		manifest = e.manifest
+	}
+
 	v := e.view
 	// Another run's edits change this run's overlaps without changing its
-	// revision: computed on every view from the cached change sets.
-	v.Overlaps = fileOverlaps(e.files.Load(), h.otherFiles(run))
+	// revision: reuse the cached immutable slice in O(1) while filesGen is unchanged.
+	gen := h.filesGen.Load()
+	if e.overlapsGen != gen || e.overlaps == nil {
+		h.overlapComputes.Add(1)
+		e.overlaps = fileOverlaps(e.files.Load(), h.otherFiles(run))
+		e.overlapsGen = gen
+	}
+	v.Overlaps = e.overlaps
 	// The budget's elapsed time (and a card re-read after a notice) moves
 	// without a transcript revision; measured from the caller's clock each
 	// time, never cached for the view's 30 s.
-	v.Budget = h.s.budgetProgress(e.manifest.Budget, v.Usage, time.Now())
+	v.Budget = h.s.budgetProgress(manifest.Budget, v.Usage, time.Now())
 	v.Checkout = h.checkout.list(run)
 	v.Terminal = terminal
-	snap := e.snap
-	if terminal != "" && hasPermissionAsk(snap) {
-		if info, err := h.s.PTY.Get(terminal); err == nil {
-			answeredAt := h.permissionAnsweredAt(terminal, info.InputAt, false) // under e.mu: never wait
-			snap = answeredPermissions(snap, answeredAt, h.permissionDialogOpen(e, terminal, answeredAt, dialogCheckAge))
+	if terminal != "" && hasPermissionAsk(snap) && info != nil {
+		answeredAt := h.permissionAnsweredAt(terminal, info.InputAt, false) // under e.mu: never wait
+		open := false
+		if !answeredAt.IsZero() && manifest.Profile.Engine == "claude" {
+			after := false
+			for _, a := range snap.Agents {
+				if a.Ask != nil && a.Ask.Kind == "permission" && answeredAt.After(a.Ask.At) {
+					after = true
+					break
+				}
+			}
+			if after {
+				if e.dialog.terminal == terminal && e.dialog.inputAt.Equal(answeredAt) && time.Since(e.dialog.at) < dialogCheckAge {
+					open = e.dialog.open
+				} else {
+					open = true // conservative fallback if snap changed mid-flight
+				}
+			}
 		}
+		snap = answeredPermissions(snap, answeredAt, open)
 	}
 	now := time.Now()
 	raw := state.Of(snap, e.track.ResetAt, now)
@@ -557,10 +837,10 @@ func (h *agentHub) teamWithManifest(run, terminal string, includeProcess bool) (
 	v.View = handedView(v.View, v.HandedTo)
 	v.ResetsClock = h.s.userClock(v.View.QuotaResetsAt, now)
 	v.observed = raw
-	v.processExited = e.snap.ProcessExited
+	v.processExited = snap.ProcessExited
 	v.Asks = currentAsks(v.Asks, snap, e.track.ResetAt)
 	v.Workflows = currentWorkflows(v.Workflows, snap, e.track.ResetAt)
-	v.Members = currentMembers(v.Members, snap, e.manifest.Profile.Engine, e.track.ResetAt, now)
+	v.Members = currentMembers(v.Members, snap, manifest.Profile.Engine, e.track.ResetAt, now)
 	for i := range v.Asks {
 		ask := &v.Asks[i]
 		probe := &model.Ask{Multi: ask.Multi, Async: ask.async}
@@ -569,7 +849,15 @@ func (h *agentHub) teamWithManifest(run, terminal string, includeProcess bool) (
 		// identity, so when the user answers or moves in the terminal the
 		// event push moves every entry with it.
 		if n := len(ask.items); n > 1 {
-			pos, ok := h.dialogPosition(e, terminal, ask.QuestionID, ask.items)
+			var pos providers.DialogPosition
+			var ok bool
+			if info != nil {
+				if dc, found := fetchedPos[ask.QuestionID]; found {
+					pos, ok = dc.pos, dc.ok
+				} else if e.position.terminal == terminal && e.position.ask == ask.QuestionID && e.position.outputAt.Equal(info.OutputAt) && e.position.inputAt.Equal(info.InputAt) {
+					pos, ok = e.position.pos, e.position.ok
+				}
+			}
 			k := pos.Index
 			if err := positionRefusal(pos, ok, k); err != nil {
 				ask.TerminalOnly = err.Error()
@@ -595,7 +883,7 @@ func (h *agentHub) teamWithManifest(run, terminal string, includeProcess bool) (
 		}
 		// BG1-21: the same verdict /reply gives, from the native snapshot.
 		if ask.TerminalOnly == "" {
-			if err := remoteRefusal(e.manifest, e.snap, e.track.ResetAt, probe); err != nil {
+			if err := remoteRefusal(manifest, snap, e.track.ResetAt, probe); err != nil {
 				ask.TerminalOnly = err.Error()
 			}
 		}
@@ -614,9 +902,11 @@ func (h *agentHub) teamWithManifest(run, terminal string, includeProcess bool) (
 		v.View.ErrorAt = raw.At.UTC() // the 「续跑」 claim identity
 		v.ResumeText = h.s.errorResumeText(raw.At, v.Error, time.Now())
 	}
-	if v.Stuck != nil && v.Stuck.Suspected && v.Stuck.Reason == "silent" && v.Stuck.Agent == "" && h.s.workingChild(terminal, v.Stuck.Since) {
-		// The CLI is silent but a process it started since is still running.
-		v.Stuck = nil
+	if v.Stuck != nil && v.Stuck.Suspected && v.Stuck.Reason == "silent" && v.Stuck.Agent == "" && info != nil && info.Alive {
+		if e.workingChild.terminal == terminal && e.workingChild.pid == info.PID && e.workingChild.since.Equal(v.Stuck.Since) && e.workingChild.alive {
+			// The CLI is silent but a process it started since is still running.
+			v.Stuck = nil
+		}
 	}
 	if v.Stuck != nil && v.Stuck.Suspected && v.State == state.Working {
 		v.Attention = state.AttentionStuck // v1.22: after error, before done-unread and working
@@ -625,15 +915,29 @@ func (h *agentHub) teamWithManifest(run, terminal string, includeProcess bool) (
 	// generic signals are the only evidence (v1.21). claude/codex keep their
 	// precise state above. After release, this PTY belongs to an ordinary
 	// shell; its output and status reports must not change the ended run.
-	if e.manifest.Profile.Engine == "other" && terminal != "" && !v.processExited {
-		if info, err := h.s.PTY.Get(terminal); err == nil && info.Alive && AgentRunOf(info) == e.manifest.ID {
-			seen := h.s.terminalSignals(terminal, "", false) // under e.mu: never wait
-			if gs := h.s.silentOther(info, e.manifest.Profile, genericTerminalState(info, seen, time.Now())); gs.State != "" {
-				v.View = state.View{State: gs.State, Text: gs.StateText, StateStartedAt: gs.StateAt, Attention: gs.Attention}
-				v.observed = state.Result{State: gs.State, At: gs.StateAt}
+	if manifest.Profile.Engine == "other" && terminal != "" && !v.processExited && info != nil && info.Alive && AgentRunOf(*info) == manifest.ID {
+		seen := h.s.terminalSignals(terminal, "", false) // under e.mu: never wait
+		gs := genericTerminalState(*info, seen, time.Now())
+		if gs.State == state.Done {
+			kind := providers.ComposerKind(manifest.Profile)
+			if kind == "" {
+				if gs.StateText == "空闲" {
+					gs.StateText = "状态未知"
+				}
+			} else if fetchedOtherScreen != nil {
+				gs = silentOtherFromScreen(kind, gs, *fetchedOtherScreen)
+			} else if sc, ok := h.s.peekManualScreen(*info); ok {
+				gs = silentOtherFromScreen(kind, gs, sc)
 			}
 		}
+		if gs.State != "" {
+			v.View = state.View{State: gs.State, Text: gs.StateText, StateStartedAt: gs.StateAt, Attention: gs.Attention}
+			v.observed = state.Result{State: gs.State, At: gs.StateAt}
+		}
 	}
+
+	needGetWithPID := false
+	wantWorking := !v.processExited && v.observed.State == state.Working
 	if terminal != "" {
 		if e.observations == nil {
 			e.observations = map[string]ptyObservation{}
@@ -642,17 +946,24 @@ func (h *agentHub) teamWithManifest(run, terminal string, includeProcess bool) (
 			e.workingAt = map[int]bool{}
 		}
 		ob, known := e.observations[terminal]
-		if !known || ob.working && v.observed.State != state.Working || v.processExited || v.observed.Interrupted {
-			// All readers (HTTP, queue and poll) share this observation. A
-			// terminal that vanished with ptyd cannot overwrite its last live
-			// turn with a wrapper-exit error or a restoration snapshot.
-			if info, pid, err := h.s.PTY.GetWithPID(terminal); err == nil {
-				working := info.Alive && !v.processExited && v.observed.State == state.Working
+		if info != nil && pid > 0 {
+			working := info.Alive && wantWorking
+			clearingWorking := ((known && ob.pid == pid && ob.working) || e.workingAt[pid]) && !working
+			if clearingWorking && h.s != nil && h.s.PTY != nil {
+				// Confirm once via GetWithPID (outside e.mu) before clearing a
+				// previously working observation so a vanished ptyd cannot lose
+				// its working state to a late wrapper exit write.
+				needGetWithPID = true
+			} else if !known || ob.pid != pid || ob.working != working || e.workingAt[pid] != working {
 				e.observations[terminal] = ptyObservation{pid: pid, working: working}
 				e.workingAt[pid] = working
 			}
+		} else if !known || ((ob.working || e.workingAt[ob.pid]) && !wantWorking) {
+			if h.s != nil && h.s.PTY != nil {
+				needGetWithPID = true
+			}
 		} else {
-			ob.working = v.observed.State == state.Working
+			ob.working = wantWorking
 			e.observations[terminal] = ob
 			e.workingAt[ob.pid] = ob.working
 		}
@@ -667,7 +978,25 @@ func (h *agentHub) teamWithManifest(run, terminal string, includeProcess bool) (
 	if h.s.BrowserAsks != nil {
 		v = withBrowserAsks(v, run, h.s.BrowserAsks(run))
 	}
-	return e.waitingView(v), e.manifest, nil
+	res := e.waitingView(v)
+	e.mu.Unlock()
+
+	if needGetWithPID {
+		if gotInfo, gotPID, gerr := h.s.PTY.GetWithPID(terminal); gerr == nil {
+			working := gotInfo.Alive && wantWorking
+			e.mu.Lock()
+			if e.observations == nil {
+				e.observations = map[string]ptyObservation{}
+			}
+			if e.workingAt == nil {
+				e.workingAt = map[int]bool{}
+			}
+			e.observations[terminal] = ptyObservation{pid: gotPID, working: working}
+			e.workingAt[gotPID] = working
+			e.mu.Unlock()
+		}
+	}
+	return res, manifest, nil
 }
 
 func hasPermissionAsk(s model.Snapshot) bool {
@@ -836,7 +1165,7 @@ func (h *agentHub) renamedSource(run string) {
 	for _, e := range forks {
 		e.mu.Lock()
 		if e.manifest.ForkRunID == run {
-			e.viewRev = ""
+			e.viewRev, e.viewAt = "", time.Time{}
 			events = append(events, agentEvent{Run: e.manifest.ID, WS: e.manifest.WorkspaceID}) // a bare signal: read the card again
 		}
 		e.mu.Unlock()
@@ -861,7 +1190,7 @@ func (h *agentHub) handOff(run string, to *model.HandOff) error {
 		return err
 	}
 	e.manifest = m
-	e.viewRev = ""
+	e.viewRev, e.viewAt = "", time.Time{}
 	e.mu.Unlock()
 	h.publish(agentEvent{Run: run, WS: m.WorkspaceID}) // a bare signal: the page reads the card again
 	return nil
@@ -882,7 +1211,7 @@ func (h *agentHub) setNotify(run, level string) (model.Manifest, error) {
 		return model.Manifest{}, err
 	}
 	e.manifest = m
-	e.viewRev = ""
+	e.viewRev, e.viewAt = "", time.Time{}
 	return m, nil
 }
 
@@ -984,11 +1313,16 @@ func (s *Server) releasedShellHasUnmanagedCLI(info ptyd.Info) bool {
 // agentCardTerminals includes released shells' read-only run history. Writes
 // use agentTerminals above, which excludes them even though their PTY is alive.
 func (s *Server) agentCardTerminals() (map[string]ptyd.Info, error) {
-	list, err := s.PTY.List()
+	terms, _, err := s.agentCardTerminalsWithPID()
+	return terms, err
+}
+
+func (s *Server) agentCardTerminalsWithPID() (map[string]ptyd.Info, int, error) {
+	list, pid, err := s.PTY.ListWithPID()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return s.agentsFromTerminals(list), nil
+	return s.agentsFromTerminals(list), pid, nil
 }
 
 func (s *Server) agentsFromTerminals(list []ptyd.Info) map[string]ptyd.Info {
@@ -1006,11 +1340,16 @@ func (s *Server) agentsFromTerminals(list []ptyd.Info) map[string]ptyd.Info {
 // unmanaged CLI, so listings and event streams yield to the unmanaged CLI
 // while direct read-by-run endpoints keep using agentCardTerminals.
 func (s *Server) activeAgentCardTerminals() (map[string]ptyd.Info, error) {
-	list, err := s.PTY.List()
+	terms, _, err := s.activeAgentCardTerminalsWithPID()
+	return terms, err
+}
+
+func (s *Server) activeAgentCardTerminalsWithPID() (map[string]ptyd.Info, int, error) {
+	list, pid, err := s.PTY.ListWithPID()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return s.activeAgentsFromTerminals(list), nil
+	return s.activeAgentsFromTerminals(list), pid, nil
 }
 
 func (s *Server) activeAgentsFromTerminals(list []ptyd.Info) map[string]ptyd.Info {

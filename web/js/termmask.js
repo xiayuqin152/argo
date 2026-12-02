@@ -363,11 +363,31 @@ if (typeof window !== 'undefined') {
 // itself is untouched.
 const fields = new Set();
 export function maskField(el, read = () => el.value ?? el.textContent) {
-  let timer = 0, asked = 0, stopped = false;
+  let timer = 0, asked = 0, stopped = false, watching = false, observer = null;
+  const soon = () => { if (!stopped && presenting() && !timer) timer = setTimeout(check, 250); };
+  const attach = () => {
+    if (stopped || watching) return;
+    watching = true;
+    el.addEventListener('input', soon);
+    observer = new MutationObserver(soon);
+    observer.observe(el, { childList: true, characterData: true, subtree: true });
+  };
+  const detach = () => {
+    if (!watching) return;
+    watching = false;
+    observer?.disconnect();
+    observer = null;
+    el.removeEventListener('input', soon);
+  };
   const check = () => {
     clearTimeout(timer); timer = 0;
     if (stopped) return;
-    if (!presenting()) { el.classList.remove('mask-secret'); return; }
+    if (!presenting()) {
+      detach();
+      el.classList.remove('mask-secret');
+      return;
+    }
+    attach();
     const text = read() || '';
     if (!text) { el.classList.remove('mask-secret'); return; }
     const my = ++asked;
@@ -378,12 +398,8 @@ export function maskField(el, read = () => el.value ?? el.textContent) {
       if (presenting() && !timer) timer = setTimeout(check, RETRY_MS[0]);
     });
   };
-  const soon = () => { if (!stopped && presenting() && !timer) timer = setTimeout(check, 250); };
   const f = { check, el };
   fields.add(f);
-  el.addEventListener('input', soon);
-  const observer = new MutationObserver(soon);
-  observer.observe(el, { childList: true, characterData: true, subtree: true });
   check();
   return () => {
     if (stopped) return;
@@ -391,8 +407,7 @@ export function maskField(el, read = () => el.value ?? el.textContent) {
     asked++; // Invalidate a redact answer already in flight for this node.
     fields.delete(f);
     clearTimeout(timer); timer = 0;
-    observer.disconnect();
-    el.removeEventListener('input', soon);
+    detach();
   };
 }
 if (typeof window !== 'undefined') {

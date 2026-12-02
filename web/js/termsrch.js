@@ -608,13 +608,13 @@ export function openWorkspaceSearch(query = '') {
     state.setOption(name, !state[name]);
     caseBtn.setAttribute('aria-pressed', String(state.caseSensitive));
     regexBtn.setAttribute('aria-pressed', String(state.regex));
-    if (state.query.trim()) schedule(); else paint();
+    if (input.value.trim()) schedule(); else paint();
   }
   function setScope(value) {
     if (scope === value) return;
     scope = lastScope = value;
     paintScope();
-    if (state.query.trim()) schedule(); else paint();
+    if (input.value.trim()) schedule(); else paint();
     input.focus();
   }
   const onKey = (e) => {
@@ -625,9 +625,17 @@ export function openWorkspaceSearch(query = '') {
     else if (e.key === 'ArrowUp') { e.preventDefault(); if (!rows.length) return; sel = Math.max(sel - 1, 0); mark(); }
     else if (e.key === 'Enter' && !e.target.closest?.('.ts-scope, .ts-foot, .ts-group-more')) { e.preventDefault(); e.stopPropagation(); choose(sel); }
   };
-  input.addEventListener('input', (e) => { if (!e.isComposing) schedule(); });
+  const onInput = (e) => { if (!e.isComposing) schedule(); };
+  input.addEventListener('input', onInput);
+  input.addEventListener('compositionend', onInput);
   document.addEventListener('keydown', onKey, true);
-  clear = () => { clearTimeout(timer); inflight?.abort(); inflight = null; jumpSearch?.abort(); jumpSearch = null; document.removeEventListener('keydown', onKey, true); unbindIme(); };
+  clear = () => {
+    clearTimeout(timer); inflight?.abort(); inflight = null; jumpSearch?.abort(); jumpSearch = null;
+    input.removeEventListener('input', onInput);
+    input.removeEventListener('compositionend', onInput);
+    document.removeEventListener('keydown', onKey, true);
+    unbindIme();
+  };
   overlay = { el: back, input, clear, state, focus };
   paintScope();
   input.focus();

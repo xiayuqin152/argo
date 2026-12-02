@@ -1323,15 +1323,10 @@ func (s *Service) dispatch(m Message) error {
 	return nil
 }
 
-func (s *Service) runtimeFor(id string) *targetRuntime {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rt := s.runtime[id]
-	if rt == nil {
-		rt = &targetRuntime{}
-		s.runtime[id] = rt
-	}
-	return rt
+func (s *Service) runtimeIfPresent(id string) *targetRuntime {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.runtime[id]
 }
 
 func (rt *targetRuntime) prune(now time.Time, window time.Duration) {
@@ -1648,7 +1643,10 @@ func (s *Service) Status() Status {
 		out.LastPresent = &t
 	}
 	for _, t := range targets {
-		rt := s.runtimeFor(t.ID)
+		rt := s.runtimeIfPresent(t.ID)
+		if rt == nil {
+			continue
+		}
 		rt.mu.Lock()
 		// Counted under rt.mu (rt.mu → outboxMu, the delivery lock order),
 		// so the last result and the queue it describes are one snapshot.

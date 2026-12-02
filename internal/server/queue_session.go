@@ -323,10 +323,14 @@ func (h *queueHub) lockSessionText(path string, fn func() error) error {
 		return err
 	}
 	q.loaded = false
+	h.invalidateSummary(run)
+	h.invalidateTeamsCache()
 	return q.load(run)
 }
 
 func (h *queueHub) reloadSessionQueues() {
+	h.invalidateAllSummaries()
+	h.invalidateTeamsCache()
 	h.mu.Lock()
 	runs := make(map[string]*runQueue, len(h.runs))
 	for run, q := range h.runs {

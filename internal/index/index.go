@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -64,11 +65,102 @@ type fileData struct {
 	symBytes uint64 // precomputed symbol estimate for O(Roots) Manager.Stats
 }
 
+// nameRef is a pointer-free index entry (16 bytes, zero GC pointer scanning)
+// mapping a symbol's 64-bit FNV-1a name hash back to snapshot.files[fileIdx].syms[symIdx].
+type nameRef struct {
+	hash    uint64
+	fileIdx uint32
+	symIdx  uint32
+}
+
 type snapshot struct {
 	files    []*fileData // sorted by path
 	goMods   []*fileData // LangGoMod files, sorted by path
 	symbols  int
 	estBytes uint64
+
+	nameOnce sync.Once
+	nameRefs []nameRef // lazily built on first Definition/Lookup, sorted by (hash, fileIdx, symIdx)
+}
+
+func hashSymbolName(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return h
+}
+
+func (s *snapshot) ensureNameIndex() []nameRef {
+	s.nameOnce.Do(func() {
+		total := s.symbols
+		if total <= 0 {
+			for _, f := range s.files {
+				total += len(f.syms)
+			}
+		}
+		if total == 0 {
+			return
+		}
+		refs := make([]nameRef, 0, total)
+		for fi, f := range s.files {
+			for si := range f.syms {
+				refs = append(refs, nameRef{
+					hash:    hashSymbolName(f.syms[si].name),
+					fileIdx: uint32(fi),
+					symIdx:  uint32(si),
+				})
+			}
+		}
+		slices.SortFunc(refs, func(a, b nameRef) int {
+			if a.hash != b.hash {
+				if a.hash < b.hash {
+					return -1
+				}
+				return 1
+			}
+			if a.fileIdx != b.fileIdx {
+				if a.fileIdx < b.fileIdx {
+					return -1
+				}
+				return 1
+			}
+			if a.symIdx < b.symIdx {
+				return -1
+			}
+			if a.symIdx > b.symIdx {
+				return 1
+			}
+			return 0
+		})
+		s.nameRefs = refs
+	})
+	return s.nameRefs
+}
+
+// forEachExactName visits every symbol in s whose exact name equals target,
+// in canonical (fileIdx, symIdx) order, stopping early if fn returns false.
+func (s *snapshot) forEachExactName(target string, fn func(f *fileData, e *entry) bool) {
+	refs := s.ensureNameIndex()
+	if len(refs) == 0 {
+		return
+	}
+	h := hashSymbolName(target)
+	idx := sort.Search(len(refs), func(i int) bool { return refs[i].hash >= h })
+	for i := idx; i < len(refs) && refs[i].hash == h; i++ {
+		f := s.files[refs[i].fileIdx]
+		e := &f.syms[refs[i].symIdx]
+		if e.name == target {
+			if !fn(f, e) {
+				return
+			}
+		}
+	}
 }
 
 // config is shared by all indexes of a Manager.
@@ -142,6 +234,10 @@ func (x *rootIndex) setState(s State, err error) {
 	x.mu.Unlock()
 }
 
+func fileEstBytes(f *fileData) uint64 {
+	return uint64(len(f.path)) + fileEstimateBytes + f.symBytes
+}
+
 // publish builds a new snapshot from the file map. Caller holds opMu.
 func (x *rootIndex) publish() {
 	files := make([]*fileData, 0, len(x.files))
@@ -154,13 +250,80 @@ func (x *rootIndex) publish() {
 			goMods = append(goMods, f)
 		}
 		n += len(f.syms)
-		est += uint64(len(f.path)) + fileEstimateBytes + f.symBytes
+		est += fileEstBytes(f)
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
 	if len(goMods) > 1 {
 		sort.Slice(goMods, func(i, j int) bool { return goMods[i].path < goMods[j].path })
 	}
 	x.snap.Store(&snapshot{files: files, goMods: goMods, symbols: n, estBytes: est})
+}
+
+const maxIncrementalDelta = 64
+
+// publishDelta applies a small batch of changed/deleted paths onto the
+// already-sorted previous snapshot via binary search instead of iterating
+// x.files and O(N log N) re-sorting all N files. Caller holds opMu.
+func (x *rootIndex) publishDelta(changed []string) {
+	prev := x.snap.Load()
+	if prev == nil || len(changed) > maxIncrementalDelta {
+		x.publish()
+		return
+	}
+	if len(changed) == 0 {
+		return
+	}
+	slices.Sort(changed)
+	changed = slices.Compact(changed)
+
+	files := slices.Clone(prev.files)
+	goMods := slices.Clone(prev.goMods)
+	symbols := prev.symbols
+	est := prev.estBytes
+	cmpPath := func(f *fileData, target string) int { return strings.Compare(f.path, target) }
+
+	for _, p := range changed {
+		newFD := x.files[p]
+		idx, found := slices.BinarySearchFunc(files, p, cmpPath)
+		var oldFD *fileData
+		if found {
+			oldFD = files[idx]
+		}
+		if oldFD == newFD {
+			continue
+		}
+		if oldFD != nil {
+			symbols -= len(oldFD.syms)
+			est -= fileEstBytes(oldFD)
+		}
+		if newFD != nil {
+			symbols += len(newFD.syms)
+			est += fileEstBytes(newFD)
+		}
+		switch {
+		case found && newFD != nil:
+			files[idx] = newFD
+		case found && newFD == nil:
+			files = slices.Delete(files, idx, idx+1)
+		case !found && newFD != nil:
+			files = slices.Insert(files, idx, newFD)
+		}
+		if (oldFD != nil && oldFD.lang == LangGoMod) || (newFD != nil && newFD.lang == LangGoMod) {
+			gi, gFound := slices.BinarySearchFunc(goMods, p, cmpPath)
+			switch {
+			case newFD != nil && newFD.lang == LangGoMod && gFound:
+				goMods[gi] = newFD
+			case newFD != nil && newFD.lang == LangGoMod && !gFound:
+				goMods = slices.Insert(goMods, gi, newFD)
+			case gFound:
+				goMods = slices.Delete(goMods, gi, gi+1)
+			}
+		}
+	}
+	if len(goMods) == 0 {
+		goMods = nil
+	}
+	x.snap.Store(&snapshot{files: files, goMods: goMods, symbols: symbols, estBytes: est})
 }
 
 type syncJob struct {
@@ -189,7 +352,7 @@ func (x *rootIndex) sync(ctx context.Context, paths []string) error {
 	x.done.Store(0)
 	x.total.Store(0)
 
-	jobs, truncated, gen, err := x.plan(ctx, paths)
+	jobs, removed, truncated, gen, err := x.plan(ctx, paths)
 	if err != nil {
 		x.finish(start, err)
 		return err
@@ -198,14 +361,23 @@ func (x *rootIndex) sync(ctx context.Context, paths []string) error {
 	if x.cfg.reuse != nil {
 		shareSymbols(jobs, x.cfg.reuse(x.root))
 	}
-	err = x.run(ctx, jobs)
+	changed, err := x.run(ctx, jobs)
 	if gen.full {
 		x.mu.Lock()
 		x.truncated = truncated
 		x.generated, x.genTrunc = gen.files, gen.truncated
 		x.mu.Unlock()
 	}
-	x.publish()
+	if len(removed) > 0 {
+		changed = append(changed, removed...)
+	}
+	if len(changed) > 0 || x.snap.Load() == nil {
+		if len(changed) > 0 && len(changed) <= maxIncrementalDelta {
+			x.publishDelta(changed)
+		} else {
+			x.publish()
+		}
+	}
 	x.finish(start, err)
 	return err
 }
@@ -239,18 +411,18 @@ type generatedCount struct {
 }
 
 // plan computes the files to examine. Caller holds opMu.
-func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, bool, generatedCount, error) {
+func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, []string, bool, generatedCount, error) {
 	var gen generatedCount
 	if paths == nil {
 		gen.full = true
 		l, err := listFiles(ctx, x.root, x.cfg.maxFiles, nil)
 		if err != nil {
-			return nil, false, gen, err
+			return nil, nil, false, gen, err
 		}
 		if len(x.cfg.include) > 0 && isGitRoot(x.root) {
 			g, err := listGenerated(ctx, x.root, x.cfg.include, min(x.cfg.maxGen, x.cfg.maxFiles-len(l.paths)))
 			if err != nil {
-				return nil, false, gen, err
+				return nil, nil, false, gen, err
 			}
 			l.paths = append(l.paths, g.paths...)
 			gen.files, gen.truncated = len(g.paths), g.truncated
@@ -261,13 +433,15 @@ func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, bool, 
 			listed[p] = true
 			jobs = append(jobs, syncJob{path: p, old: x.files[p], blob: l.blobs[p]})
 		}
+		var removed []string
 		for p := range x.files {
 			if !listed[p] {
 				delete(x.files, p)
 				x.dirty = true
+				removed = append(removed, p)
 			}
 		}
-		return jobs, l.truncated, gen, nil
+		return jobs, removed, l.truncated, gen, nil
 	}
 	rels := make([]string, 0, len(paths))
 	for _, p := range paths {
@@ -276,7 +450,7 @@ func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, bool, 
 		}
 	}
 	if len(rels) == 0 {
-		return nil, false, gen, nil
+		return nil, nil, false, gen, nil
 	}
 	want := map[string]bool{}
 	blobs := map[string]string{}
@@ -289,8 +463,9 @@ func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, bool, 
 	if whole {
 		return x.plan(ctx, nil)
 	}
-	// Known files at or below each path: catches deletions and renames.
-	// Resolve exact file matches in O(1); scan x.files only for directory prefixes.
+	// Known files at or below each path: catches deletions, renames, and
+	// dir-replaced-by-file. Exact hits resolve in O(1); directory prefixes use
+	// binary search on the already-sorted snapshot.files in O(log N + K).
 	var prefixes []string
 	for _, r := range rels {
 		if _, ok := x.files[r]; ok {
@@ -300,11 +475,23 @@ func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, bool, 
 		prefixes = append(prefixes, r+"/")
 	}
 	if len(prefixes) > 0 {
-		for p := range x.files {
+		prevSnap := x.snap.Load()
+		if prevSnap != nil && len(prevSnap.files) == len(x.files) {
+			snapFiles := prevSnap.files
+			cmpPath := func(f *fileData, target string) int { return strings.Compare(f.path, target) }
 			for _, pref := range prefixes {
-				if strings.HasPrefix(p, pref) {
-					want[p] = true
-					break
+				start, _ := slices.BinarySearchFunc(snapFiles, pref, cmpPath)
+				for i := start; i < len(snapFiles) && strings.HasPrefix(snapFiles[i].path, pref); i++ {
+					want[snapFiles[i].path] = true
+				}
+			}
+		} else {
+			for p := range x.files {
+				for _, pref := range prefixes {
+					if strings.HasPrefix(p, pref) {
+						want[p] = true
+						break
+					}
 				}
 			}
 		}
@@ -314,7 +501,7 @@ func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, bool, 
 	if room > 0 {
 		l, err := listFiles(ctx, x.root, len(rels)+room, rels)
 		if err != nil {
-			return nil, false, gen, err
+			return nil, nil, false, gen, err
 		}
 		for _, p := range l.paths {
 			want[p] = true
@@ -326,7 +513,7 @@ func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, bool, 
 		jobs = append(jobs, syncJob{path: p, old: x.files[p], blob: blobs[p]})
 	}
 	sort.Slice(jobs, func(i, j int) bool { return jobs[i].path < jobs[j].path })
-	return jobs, false, gen, nil
+	return jobs, nil, false, gen, nil
 }
 
 // rel converts an absolute or root-relative path to the root-relative slash
@@ -345,11 +532,12 @@ func (x *rootIndex) rel(p string) (string, bool) {
 	return filepath.ToSlash(r), true
 }
 
-// run executes jobs on the shared worker budget and applies the results.
+// run executes jobs on the shared worker budget and applies the results,
+// returning the paths whose x.files entries changed or were deleted.
 // Caller holds opMu; only this goroutine writes x.files.
-func (x *rootIndex) run(ctx context.Context, jobs []syncJob) error {
+func (x *rootIndex) run(ctx context.Context, jobs []syncJob) ([]string, error) {
 	if len(jobs) == 0 {
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
 	jobCh := make(chan syncJob)
 	resCh := make(chan syncResult, 64)
@@ -385,19 +573,21 @@ func (x *rootIndex) run(ctx context.Context, jobs []syncJob) error {
 		wg.Wait()
 		close(resCh)
 	}()
+	var changed []string
 	for r := range resCh {
 		x.done.Add(1)
 		if !r.changed {
 			continue
 		}
 		x.dirty = true
+		changed = append(changed, r.path)
 		if r.fd == nil {
 			delete(x.files, r.path)
 		} else {
 			x.files[r.path] = r.fd
 		}
 	}
-	return ctx.Err()
+	return changed, ctx.Err()
 }
 
 // examine stats one file and re-extracts it when mtime or size changed.

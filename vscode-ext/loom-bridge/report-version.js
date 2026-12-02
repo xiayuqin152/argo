@@ -48,6 +48,17 @@ function isGit(p) {
   } catch { return false; }
 }
 
+async function isGitAsync(p) {
+  try {
+    const st = await fs.promises.stat(p);
+    if (st.isDirectory()) {
+      await fs.promises.access(path.join(p, 'HEAD'), fs.constants.F_OK);
+      return true;
+    }
+    return (await fs.promises.readFile(p, 'utf8')).startsWith('gitdir:');
+  } catch { return false; }
+}
+
 // repoOf is the Git checkout holding abs and abs relative to it, both with
 // symlinks resolved; null outside any checkout.
 function repoOf(abs, cache) {
@@ -73,7 +84,37 @@ function repoOf(abs, cache) {
   return found ? { root: found, rel: path.relative(found, real).split(path.sep).join('/') } : null;
 }
 
+async function repoOfAsync(abs, cache, gitChecks) {
+  let real;
+  try { real = await fs.promises.realpath(abs); } catch {
+    try { real = path.join(await fs.promises.realpath(path.dirname(abs)), path.basename(abs)); } catch { return null; } // deleted since
+  }
+  const visited = cache ? [] : null;
+  let found = null;
+  for (let dir = path.dirname(real); ; dir = path.dirname(dir)) {
+    if (cache && cache.has(dir)) {
+      found = cache.get(dir);
+      break;
+    }
+    if (visited) visited.push(dir);
+    const gitPath = path.join(dir, '.git');
+    let check = gitChecks && gitChecks.get(gitPath);
+    if (!check) {
+      check = isGitAsync(gitPath);
+      if (gitChecks) gitChecks.set(gitPath, check);
+    }
+    if (await check) {
+      found = dir;
+      break;
+    }
+    if (dir === path.dirname(dir)) break;
+  }
+  if (visited) for (const d of visited) cache.set(d, found);
+  return found ? { root: found, rel: path.relative(found, real).split(path.sep).join('/') } : null;
+}
+
 const LOG_CONCURRENCY = 6;
+const BATCH_LOG_LIMIT = 500;
 
 function git(root, args, input) {
   return new Promise((resolve, reject) => {
@@ -93,9 +134,10 @@ function git(root, args, input) {
 // lacks; gone, the file is no longer there; unknown, it could not be read.
 async function checkFiles(base, files, run = git) {
   const dirCache = new Map();
+  const gitChecks = new Map();
+  const resolved = await Promise.all(files.map(async (abs) => ({ abs, repo: await repoOfAsync(abs, dirCache, gitChecks) })));
   const byRoot = new Map();
-  for (const abs of files) {
-    const r = repoOf(abs, dirCache);
+  for (const { abs, repo: r } of resolved) {
     if (!r) continue;
     if (!byRoot.has(r.root)) byRoot.set(r.root, []);
     byRoot.get(r.root).push({ abs, rel: r.rel });
@@ -121,17 +163,53 @@ async function checkFiles(base, files, run = git) {
         if (!group) { group = []; byRel.set(f.rel, group); }
         group.push(f);
       }
-      const entries = [...byRel];
-      let idx = 0;
-      const workers = Array.from({ length: Math.min(LOG_CONCURRENCY, entries.length) }, async () => {
-        while (idx < entries.length) {
-          const [rel, group] = entries[idx++];
-          const commit = (await run(root, ['log', '-1', '--all', '--format=%H', `--before=${before}`, '--', rel]).catch(() => '')).trim();
-          const versions = commit ? [{ commit, label: '推断', inferred: true }] : [];
-          for (const f of group) versionsOf.set(f, versions);
+      const unresolved = new Set(byRel.keys());
+      let needFallback = false;
+      if (unresolved.size > 1) {
+        const batchOut = await run(root, [
+          'log', '--exclude=refs/argo/*', '--all', `--before=${before}`,
+          '--format=%x1e%H', '--cc', '--name-only', '-z', '-n', String(BATCH_LOG_LIMIT),
+        ]).catch(() => null);
+        if (batchOut === null) {
+          needFallback = true;
+        } else {
+          let commitCount = 0;
+          const records = batchOut.split('\x1e');
+          for (let r = 0; r < records.length && unresolved.size > 0; r++) {
+            const rec = records[r];
+            if (!rec) continue;
+            commitCount++;
+            const parts = rec.split('\x00');
+            const commit = parts[0].trim();
+            if (!commit) continue;
+            for (let p = 1; p < parts.length && unresolved.size > 0; p++) {
+              const raw = parts[p];
+              if (!raw) continue;
+              const rel = p === 1 && raw.startsWith('\n') ? raw.slice(1) : raw;
+              if (!unresolved.has(rel)) continue;
+              unresolved.delete(rel);
+              const versions = [{ commit, label: '推断', inferred: true }];
+              for (const f of byRel.get(rel)) versionsOf.set(f, versions);
+            }
+          }
+          if (unresolved.size > 0 && commitCount >= BATCH_LOG_LIMIT) needFallback = true;
         }
-      });
-      await Promise.all(workers);
+      } else if (unresolved.size === 1) {
+        needFallback = true;
+      }
+      if (needFallback && unresolved.size > 0) {
+        const entries = [...unresolved].map((rel) => [rel, byRel.get(rel)]);
+        let idx = 0;
+        const workers = Array.from({ length: Math.min(LOG_CONCURRENCY, entries.length) }, async () => {
+          while (idx < entries.length) {
+            const [rel, group] = entries[idx++];
+            const commit = (await run(root, ['log', '-1', '--exclude=refs/argo/*', '--all', '--format=%H', `--before=${before}`, '--', rel]).catch(() => '')).trim();
+            const versions = commit ? [{ commit, label: '推断', inferred: true }] : [];
+            for (const f of group) versionsOf.set(f, versions);
+          }
+        });
+        await Promise.all(workers);
+      }
     }
     // Blobs at the versions ("<commit>:<path>" names the object literally: no
     // pathspec, so * ? [ stay plain) and of the files as they are now.

@@ -2,10 +2,13 @@
 // item's attention target after removal of its visible all-project counts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { agentSummary, hostAgentSummary } from '../../js/statusbar-agents-model.js';
+import fs from 'node:fs/promises';
+import vm from 'node:vm';
+import { agentSummary, hostAgentSummary, hostAgentCards } from '../../js/statusbar-agents-model.js';
 import { HostScopedMap } from '../../js/host-client.js';
 import { setAskingCounts } from '../../js/agentstate.js';
 import { createAnnouncer } from '../../js/announce-model.js';
+import { createDOM } from './support/overlay-dom.mjs';
 
 const now = Date.UTC(2026, 10, 6, 9, 0);
 const ago = (min) => new Date(now - min * 60000).toISOString();
@@ -119,3 +122,261 @@ test('host summary drops superseded released/exited managed cards when a live un
     assert.equal(s.top, 'unmanaged:t-shared');
   }
 });
+
+test('r10-web-sb-07: statusbar updates rtt/hostres in place via patch.same fast-path, skips visual render on agents/agent-terminals ticks, and computes top lazily on click', async () => {
+  const dom = createDOM();
+  dom.Node.prototype.after = function (...nodes) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    const at = parent.childNodes.indexOf(this);
+    for (const n of nodes) { parent.childNodes.splice(at + 1, 0, n); n.parentNode = parent; }
+  };
+  dom.Node.prototype.insertBefore = function (node, ref) {
+    if (node.parentNode) node.remove();
+    const at = ref ? this.childNodes.indexOf(ref) : -1;
+    this.childNodes.splice(at < 0 ? this.childNodes.length : at, 0, node);
+    node.parentNode = this;
+    return node;
+  };
+  let isEqualCalls = 0;
+  dom.Node.prototype.isEqualNode = function () { isEqualCalls++; return false; };
+  const counts = new Map();
+  let rtt = 25, cpu = 18;
+  const overviewCalls = [];
+  let summaryTopCalls = 0;
+  const app = { wsId: 'w1', ws: { id: 'w1', name: 'Workspace', roots: [] }, ui: { ctx: 'root:/r' }, git: new Map(), agentsByWs: new Map([['w1', [card('r1', 'working')]]]), pageHostName: 'local' };
+  const bar = dom.document.createElement('footer');
+  dom.document.body.append(bar);
+  const context = vm.createContext({
+    ...dom, console, navigator: { platform: 'Linux' }, CSS: { escape: String },
+    setTimeout: (fn) => { fn(); return 0; }, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+  });
+  const utilSrc = await fs.readFile(new URL('../../js/util.js', import.meta.url), 'utf8');
+  const sbSrc = await fs.readFile(new URL('../../js/statusbar.js', import.meta.url), 'utf8');
+  const noop = () => {};
+  const modules = new Map();
+  const special = {
+    './state.js': { app },
+    './host-client.js': { activeHostID: () => 'h1', hostDirectory: () => ({ list: () => [] }), pageHostID: () => 'h1' },
+    './hosts.js': { hostViews: () => [], hostView: () => null, hostAction: noop, readRouter: noop, routerProblem: () => '' },
+    './host-auth.js': { authFailed: () => false },
+    './hosts-model.js': { stateText: () => '', summarize: () => null, statusLine: () => '' },
+    './api.js': { connection: () => 'ok', connectionDetail: () => ({ state: 'ok' }), api: {} },
+    './bridge.js': { post: noop },
+    './link.js': { linkRtt: () => rtt, linkUnknown: () => false, linkExhausted: () => false, linkDetail: () => ({}), linkMismatch: () => null, linkMismatchDowngrade: () => false, linkMismatchReplace: () => false, rttValues: () => [rtt] },
+    './rtt-model.js': { rttStats: () => null, rttSummary: () => '' },
+    './terminals.js': { broadcastSummary: () => null },
+    './statusbar-agents-model.js': {
+      hostAgentCards,
+      agentSummary: (...args) => { summaryTopCalls++; return agentSummary(...args); },
+    },
+    './overview.js': { openOverview: (opts) => overviewCalls.push(opts), overviewOpen: () => false, closeOverview: noop },
+    './commands.js': { run: noop },
+    './contexts.js': { contextLabel: () => ({ name: 'main' }), contextRoots: () => [], parseKey: () => ({}) },
+    './index-warning.js': { indexWarning: () => null, indexReady: () => ({ text: '', title: '' }) },
+    './hostres.js': { hostResources: () => ({ cpu }), ownLevels: () => ({}) },
+    './hostmon-model.js': { barReading: (hr) => ({ text: `CPU ${hr.cpu}%`, title: `CPU ${hr.cpu}%`, level: '' }), hostChoicesForPage: () => [], hostChoiceFor: () => null },
+    './monitor.js': { openMonitor: noop },
+    './ports.js': { portsItem: () => null },
+    './press.js': { deferRender: () => false },
+    './perf.js': { count: (k) => counts.set(k, (counts.get(k) || 0) + 1) },
+    './usagestats.js': { usageIndicator: () => null },
+    './profile-switch.js': { profileSwitchItem: () => null },
+    './health-warnings.js': { healthWarnings: () => [], warningMenuItems: () => [], retryWarning: noop, retriesInFlight: () => false },
+    './digest.js': { digestHintItem: () => null },
+    './ui.js': { contextMenu: noop, toast: noop, backgroundJobs: () => [] },
+    './git-op.js': { gitOpBadge: () => null },
+    './reconnect.js': { manualReconnect: noop },
+    './bgtasks.js': { bgTasks: () => [], openBgTask: noop, bgCapacity: () => ({ active: 1, max: 4 }) },
+    './bgtasks-model.js': { waitingItem: () => null, capacityText: () => '后台 1/4' },
+    './leave.js': { leaveItem: () => null },
+    './announce-model.js': { createAnnouncer },
+    './presentation.js': { presenting: () => false, setPresenting: noop },
+    './sidebar.js': { agentTerminals: () => [] },
+    './keep-awake.js': { setKeepAwakeMode: noop },
+    './keep-awake-model.js': { keepAwakeState: () => null, keepAwakeStatusText: () => '' },
+    './page-state.js': { hydratePageState: noop, mirrorWrite: noop },
+    './clis.js': { cliIcon: () => '' },
+    './cli-brand-icons.js': { CLI_BRAND_PATHS: {} },
+    './fuzzy.js': { fuzzy: noop },
+    './time-text.js': { whenText: () => '', relText: () => '', waitText: () => '', fullText: () => '', overnight: () => false },
+  };
+  async function load(spec) {
+    if (modules.has(spec)) return modules.get(spec);
+    let mod;
+    if (spec === './statusbar.js') mod = new vm.SourceTextModule(sbSrc, { context, identifier: 'statusbar.js' });
+    else if (spec === './util.js') mod = new vm.SourceTextModule(utilSrc, { context, identifier: 'util.js' });
+    else {
+      const vals = special[spec] || {};
+      mod = new vm.SyntheticModule(Object.keys(vals), function () { for (const [k, v] of Object.entries(vals)) this.setExport(k, v); }, { context, identifier: spec });
+    }
+    modules.set(spec, mod);
+    if (mod instanceof vm.SourceTextModule) await mod.link(load);
+    return mod;
+  }
+  const sb = await load('./statusbar.js');
+  await sb.evaluate();
+  const { bus } = modules.get('./util.js').namespace;
+  sb.namespace.initStatusbar(bar);
+
+  const rttNode = bar.querySelector('[data-key="rtt"]');
+  const hostmonNode = bar.querySelector('[data-key="hostmon"]');
+  const capNode = bar.querySelector('.sb-cap');
+  assert.ok(rttNode && hostmonNode && capNode);
+  assert.equal(summaryTopCalls, 0, 'initial render does not run agentSummary()');
+
+  // Focus rtt button; rtt and hostres ticks update in place with zero isEqualNode collisions and zero focus loss.
+  dom.document.activeElement = rttNode;
+  counts.clear();
+  isEqualCalls = 0;
+  rtt = 42;
+  bus.emit('rtt');
+  cpu = 55;
+  bus.emit('hostres');
+  assert.equal(bar.querySelector('[data-key="rtt"]'), rttNode, 'rtt button stays same DOM node');
+  assert.equal(rttNode.textContent, '42 ms');
+  assert.equal(bar.querySelector('[data-key="hostmon"]'), hostmonNode, 'hostmon button stays same DOM node');
+  assert.equal(hostmonNode.textContent, 'CPU 55%');
+  assert.equal(dom.document.activeElement, rttNode, 'focus stays on persistent rtt button');
+  assert.equal(isEqualCalls, 0, 'zero isEqualNode bucket collisions on rtt/hostres ticks');
+  assert.equal(counts.get('patch.swapped') || 0, 0);
+  assert.ok((counts.get('patch.same') || 0) > 0, 'patchChildren hits exact-identity fast path');
+
+  // agents and agent-terminals events announce changes WITHOUT rebuilding visual bar items or calling agentSummary().
+  const visualRendersBefore = counts.get('render.statusbar') || 0;
+  app.agentsByWs.get('w1')[0].state = 'waiting';
+  bus.emit('agents');
+  bus.emit('agent-terminals');
+  assert.equal(counts.get('render.statusbar') || 0, visualRendersBefore, 'agents/agent-terminals skip visual statusbar render');
+  assert.equal(summaryTopCalls, 0, 'agents ticks do not compute agentSummary().top');
+  assert.match(dom.document.querySelector('#sb-live').textContent, /等你回答/, 'live region still speaks agent transitions');
+
+  // Clicking capacity item computes top lazily on demand.
+  capNode._on?.click ? capNode._on.click({ currentTarget: capNode }) : capNode.onclick?.({ currentTarget: capNode });
+  assert.equal(summaryTopCalls, 1, 'openAgentsOverview computes top lazily on click');
+  assert.deepEqual(overviewCalls.map((x) => ({ focus: x.focus, allProjects: x.allProjects })), [{ focus: 'r1', allProjects: true }]);
+});
+
+test('statusbar refreshes broadcast slot on context/workspace switches and cap slot on workspace switches', async () => {
+  const dom = createDOM();
+  dom.Node.prototype.after = function (...nodes) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    const at = parent.childNodes.indexOf(this);
+    for (const n of nodes) { parent.childNodes.splice(at + 1, 0, n); n.parentNode = parent; }
+  };
+  dom.Node.prototype.insertBefore = function (node, ref) {
+    if (node.parentNode) node.remove();
+    const at = ref ? this.childNodes.indexOf(ref) : -1;
+    this.childNodes.splice(at < 0 ? this.childNodes.length : at, 0, node);
+    node.parentNode = this;
+    return node;
+  };
+  dom.Node.prototype.isEqualNode = function () { return false; };
+
+  let broadcast = { count: 2, total: 2, note: '' };
+  let capacity = { active: 2, max: 4 };
+  const app = { wsId: 'w1', ws: { id: 'w1', name: 'WS 1', roots: [] }, ui: { ctx: 'root:/a' }, git: new Map(), agentsByWs: new Map(), pageHostName: 'local' };
+  const bar = dom.document.createElement('footer');
+  dom.document.body.append(bar);
+  const context = vm.createContext({
+    ...dom, console, navigator: { platform: 'Linux' }, CSS: { escape: String },
+    setTimeout: (fn) => { fn(); return 0; }, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+  });
+  const utilSrc = await fs.readFile(new URL('../../js/util.js', import.meta.url), 'utf8');
+  const sbSrc = await fs.readFile(new URL('../../js/statusbar.js', import.meta.url), 'utf8');
+  const noop = () => {};
+  const modules = new Map();
+  const special = {
+    './state.js': { app },
+    './host-client.js': { activeHostID: () => 'h1', hostDirectory: () => ({ list: () => [] }), pageHostID: () => 'h1' },
+    './hosts.js': { hostViews: () => [], hostView: () => null, hostAction: noop, readRouter: noop, routerProblem: () => '' },
+    './host-auth.js': { authFailed: () => false },
+    './hosts-model.js': { stateText: () => '', summarize: () => null, statusLine: () => '' },
+    './api.js': { connection: () => 'ok', connectionDetail: () => ({ state: 'ok' }), api: {} },
+    './bridge.js': { post: noop },
+    './link.js': { linkRtt: () => null, linkUnknown: () => false, linkExhausted: () => false, linkDetail: () => ({}), linkMismatch: () => null, linkMismatchDowngrade: () => false, linkMismatchReplace: () => false, rttValues: () => [] },
+    './rtt-model.js': { rttStats: () => null, rttSummary: () => '' },
+    './terminals.js': { broadcastSummary: () => broadcast },
+    './statusbar-agents-model.js': { hostAgentCards, agentSummary },
+    './overview.js': { openOverview: noop, overviewOpen: () => false, closeOverview: noop },
+    './commands.js': { run: noop },
+    './contexts.js': { contextLabel: (_ws, ctx) => ({ name: ctx || 'main' }), contextRoots: () => [], parseKey: () => ({}) },
+    './index-warning.js': { indexWarning: () => null, indexReady: () => ({ text: '', title: '' }) },
+    './hostres.js': { hostResources: () => ({ cpu: 10 }), ownLevels: () => ({}) },
+    './hostmon-model.js': { barReading: () => ({ text: 'CPU 10%', title: 'CPU 10%', level: '' }), hostChoicesForPage: () => [], hostChoiceFor: () => null },
+    './monitor.js': { openMonitor: noop },
+    './ports.js': { portsItem: () => null },
+    './press.js': { deferRender: () => false },
+    './perf.js': { count: noop },
+    './usagestats.js': { usageIndicator: () => null },
+    './profile-switch.js': { profileSwitchItem: () => null },
+    './health-warnings.js': { healthWarnings: () => [], warningMenuItems: () => [], retryWarning: noop, retriesInFlight: () => false },
+    './digest.js': { digestHintItem: () => null },
+    './ui.js': { contextMenu: noop, toast: noop, backgroundJobs: () => [] },
+    './git-op.js': { gitOpBadge: () => null },
+    './reconnect.js': { manualReconnect: noop },
+    './bgtasks.js': { bgTasks: () => [], openBgTask: noop, bgCapacity: () => capacity },
+    './bgtasks-model.js': { waitingItem: () => null, capacityText: (c) => (c ? `后台 ${c.active}/${c.max}` : '') },
+    './leave.js': { leaveItem: () => null },
+    './announce-model.js': { createAnnouncer },
+    './presentation.js': { presenting: () => false, setPresenting: noop },
+    './sidebar.js': { agentTerminals: () => [] },
+    './keep-awake.js': { setKeepAwakeMode: noop },
+    './keep-awake-model.js': { keepAwakeState: () => null, keepAwakeStatusText: () => '' },
+    './page-state.js': { hydratePageState: noop, mirrorWrite: noop },
+    './clis.js': { cliIcon: () => '' },
+    './cli-brand-icons.js': { CLI_BRAND_PATHS: {} },
+    './fuzzy.js': { fuzzy: noop },
+    './time-text.js': { whenText: () => '', relText: () => '', waitText: () => '', fullText: () => '', overnight: () => false },
+  };
+  async function load(spec) {
+    if (modules.has(spec)) return modules.get(spec);
+    let mod;
+    if (spec === './statusbar.js') mod = new vm.SourceTextModule(sbSrc, { context, identifier: 'statusbar.js' });
+    else if (spec === './util.js') mod = new vm.SourceTextModule(utilSrc, { context, identifier: 'util.js' });
+    else {
+      const vals = special[spec] || {};
+      mod = new vm.SyntheticModule(Object.keys(vals), function () { for (const [k, v] of Object.entries(vals)) this.setExport(k, v); }, { context, identifier: spec });
+    }
+    modules.set(spec, mod);
+    if (mod instanceof vm.SourceTextModule) await mod.link(load);
+    return mod;
+  }
+  const sb = await load('./statusbar.js');
+  await sb.evaluate();
+  const { bus } = modules.get('./util.js').namespace;
+  sb.namespace.initStatusbar(bar);
+
+  assert.match(bar.querySelector('[data-key="broadcast"]').textContent, /广播 2\/2 个终端/);
+  assert.equal(bar.querySelector('.sb-cap').textContent, '后台 2/4');
+
+  // Switch to Context B (not broadcasting): only 'context' fires.
+  app.ui.ctx = 'root:/b';
+  broadcast = null;
+  bus.emit('context');
+  assert.equal(bar.querySelector('[data-key="broadcast"]'), null, 'broadcast badge clears on context switch');
+
+  // Switch back to Context A (broadcasting): only 'context' fires.
+  app.ui.ctx = 'root:/a';
+  broadcast = { count: 2, total: 2, note: '' };
+  bus.emit('context');
+  assert.match(bar.querySelector('[data-key="broadcast"]').textContent, /广播 2\/2 个终端/, 'broadcast badge returns on context switch');
+
+  // Switch workspace (or clear wsId): only 'workspace' fires; both broadcast and cap update.
+  app.wsId = null;
+  app.ws = null;
+  broadcast = null;
+  capacity = null;
+  bus.emit('workspace');
+  assert.equal(bar.querySelector('[data-key="broadcast"]'), null, 'broadcast badge clears on workspace switch');
+  assert.equal(bar.querySelector('.sb-cap'), null, 'capacity badge clears on workspace switch');
+
+  // Switching into another workspace restores cap when workspace fires.
+  app.wsId = 'w2';
+  app.ws = { id: 'w2', name: 'WS 2', roots: [] };
+  capacity = { active: 1, max: 3 };
+  bus.emit('workspace');
+  assert.equal(bar.querySelector('.sb-cap').textContent, '后台 1/3', 'capacity badge updates on workspace switch');
+});
+

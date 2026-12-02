@@ -72,3 +72,224 @@ func TestLookup(t *testing.T) {
 		t.Errorf("cap: %d of %d, %v", len(got), total, err)
 	}
 }
+
+func TestNoOpUpdatePreservesSnapshotPointer(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"a.go":       "package a\nfunc Alpha() {}\n",
+		"README.txt": "docs\n",
+	})
+	m := newTestManager(t, "")
+	build(t, m, root)
+
+	r := m.roots[root]
+	snapBefore := r.idx.snap.Load()
+	// Warm lazy name index so we also prove no-op update preserves it.
+	if _, _, err := m.Lookup(context.Background(), "Alpha", nil, []string{root}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Update a non-code file: must not republish snapshot.
+	if err := os.WriteFile(filepath.Join(root, "README.txt"), []byte("docs v2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.idx.sync(context.Background(), []string{filepath.Join(root, "README.txt")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.idx.snap.Load(); got != snapBefore {
+		t.Fatal("touching non-code file republished snapshot")
+	}
+
+	// Update an unchanged code file: must not republish snapshot.
+	if err := r.idx.sync(context.Background(), []string{filepath.Join(root, "a.go")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.idx.snap.Load(); got != snapBefore {
+		t.Fatal("syncing unchanged code file republished snapshot")
+	}
+}
+
+func TestIncrementalPublishDeltaMatchesFullPublish(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"go.mod":    "module example.com/v1\n",
+		"a/a.go":    "package a\nfunc One() {}\n",
+		"b/b.go":    "package b\nfunc Two() {}\n",
+		"c/c.go":    "package c\nfunc Three() {}\n",
+		"sub/go.mod": "module example.com/sub\n",
+	})
+	m := newTestManager(t, "")
+	build(t, m, root)
+	idx := m.roots[root].idx
+
+	assertMatchesFull := func(step string) {
+		t.Helper()
+		idx.opMu.Lock()
+		inc := idx.snap.Load()
+		idx.publish()
+		full := idx.snap.Load()
+		idx.opMu.Unlock()
+		if len(inc.files) != len(full.files) || len(inc.goMods) != len(full.goMods) ||
+			inc.symbols != full.symbols || inc.estBytes != full.estBytes {
+			t.Fatalf("%s: delta=(files=%d goMods=%d syms=%d est=%d) != full=(files=%d goMods=%d syms=%d est=%d)",
+				step, len(inc.files), len(inc.goMods), inc.symbols, inc.estBytes,
+				len(full.files), len(full.goMods), full.symbols, full.estBytes)
+		}
+		for i := range full.files {
+			if inc.files[i] != full.files[i] {
+				t.Fatalf("%s: files[%d] mismatch: %q vs %q", step, i, inc.files[i].path, full.files[i].path)
+			}
+		}
+		for i := range full.goMods {
+			if inc.goMods[i] != full.goMods[i] {
+				t.Fatalf("%s: goMods[%d] mismatch: %q vs %q", step, i, inc.goMods[i].path, full.goMods[i].path)
+			}
+		}
+	}
+
+	// Add a file and a go.mod.
+	writeFiles(t, root, map[string]string{
+		"d/d.go":    "package d\nfunc Four() {}\nfunc Five() {}\n",
+		"d/go.mod":  "module example.com/d\n",
+	})
+	if err := idx.sync(context.Background(), []string{filepath.Join(root, "d/d.go"), filepath.Join(root, "d/go.mod")}); err != nil {
+		t.Fatal(err)
+	}
+	assertMatchesFull("add")
+
+	// Modify an existing file and go.mod.
+	writeFiles(t, root, map[string]string{
+		"a/a.go": "package a\nfunc OneRenamed() {}\nfunc Extra() {}\n",
+		"go.mod": "module example.com/v2\n",
+	})
+	if err := idx.sync(context.Background(), []string{filepath.Join(root, "a/a.go"), filepath.Join(root, "go.mod")}); err != nil {
+		t.Fatal(err)
+	}
+	assertMatchesFull("edit")
+
+	// Delete a file and a go.mod.
+	if err := os.Remove(filepath.Join(root, "b/b.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "sub/go.mod")); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.sync(context.Background(), []string{filepath.Join(root, "b/b.go"), filepath.Join(root, "sub/go.mod")}); err != nil {
+		t.Fatal(err)
+	}
+	assertMatchesFull("delete")
+}
+
+func TestBinarySearchPrefixInvalidatesDeletedDirAndDirReplacedByFile(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"keep/k.go":     "package keep\nfunc KeepFn() {}\n",
+		"old/x.go":      "package old\nfunc OldX() {}\n",
+		"old/sub/y.go":  "package sub\nfunc OldY() {}\n",
+		"swap.go/a.go":  "package swap\nfunc SwapDirFn() {}\n",
+	})
+	m := newTestManager(t, "")
+	build(t, m, root)
+	idx := m.roots[root].idx
+
+	// Delete directory `old/`.
+	if err := os.RemoveAll(filepath.Join(root, "old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.sync(context.Background(), []string{filepath.Join(root, "old")}); err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{"OldX", "OldY"} {
+		if ms, total, err := m.Lookup(context.Background(), gone, nil, []string{root}); err != nil || total != 0 || len(ms) != 0 {
+			t.Fatalf("deleted dir symbol %s still present: %+v err=%v", gone, ms, err)
+		}
+	}
+
+	// Replace directory `swap.go/` with regular file `swap.go`.
+	if err := os.RemoveAll(filepath.Join(root, "swap.go")); err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, root, map[string]string{
+		"swap.go": "package root\nfunc SwapFileFn() {}\n",
+	})
+	if err := idx.sync(context.Background(), []string{filepath.Join(root, "swap.go")}); err != nil {
+		t.Fatal(err)
+	}
+	if ms, total, err := m.Lookup(context.Background(), "SwapDirFn", nil, []string{root}); err != nil || total != 0 || len(ms) != 0 {
+		t.Fatalf("replaced dir symbol still present: %+v err=%v", ms, err)
+	}
+	if ms, total, err := m.Lookup(context.Background(), "SwapFileFn", nil, []string{root}); err != nil || total != 1 || len(ms) != 1 {
+		t.Fatalf("replacement file symbol missing: %+v total=%d err=%v", ms, total, err)
+	}
+}
+
+func TestNameIndexHashCollisionFallback(t *testing.T) {
+	f0 := &fileData{
+		path: "a.go", lang: LangGo,
+		syms: []entry{
+			newEntry("Target", "", KindFunction, 1, 1),
+			newEntry("Collider", "", KindFunction, 5, 1),
+		},
+	}
+	f1 := &fileData{
+		path: "b.go", lang: LangGo,
+		syms: []entry{
+			newEntry("Collider", "", KindFunction, 2, 1),
+			newEntry("Target", "", KindFunction, 8, 1),
+		},
+	}
+	snap := &snapshot{files: []*fileData{f0, f1}, symbols: 4}
+	// Force both "Target" and "Collider" into the exact same hash bucket to verify
+	// exact string verification and canonical (fileIdx, symIdx) ordering.
+	h := hashSymbolName("Target")
+	snap.nameOnce.Do(func() {
+		snap.nameRefs = []nameRef{
+			{hash: h, fileIdx: 0, symIdx: 0},
+			{hash: h, fileIdx: 0, symIdx: 1},
+			{hash: h, fileIdx: 1, symIdx: 0},
+			{hash: h, fileIdx: 1, symIdx: 1},
+		}
+	})
+	var visited []string
+	snap.forEachExactName("Target", func(f *fileData, e *entry) bool {
+		visited = append(visited, fmt.Sprintf("%s:%d:%s", f.path, e.line, e.name))
+		return true
+	})
+	want := "a.go:1:Target,b.go:8:Target"
+	if got := strings.Join(visited, ","); got != want {
+		t.Fatalf("forEachExactName with hash collision = %q, want %q", got, want)
+	}
+}
+
+func BenchmarkLookupLargeSnapshot(b *testing.B) {
+	const nFiles = 10000
+	files := make([]*fileData, 0, nFiles)
+	for i := 0; i < nFiles; i++ {
+		syms := make([]entry, 10)
+		for j := 0; j < 10; j++ {
+			syms[j] = newEntry(fmt.Sprintf("Sym_%d_%d", i, j), "Holder", KindMethod, j+1, 1)
+		}
+		if i == nFiles/2 {
+			syms[0] = newEntry("TargetLookup", "", KindFunction, 12, 1)
+		}
+		files = append(files, &fileData{
+			path: fmt.Sprintf("pkg%03d/file%05d.go", i/50, i),
+			lang: LangGo,
+			syms: syms,
+		})
+	}
+	snap := &snapshot{files: files, symbols: nFiles * 10}
+	// Warm the lazy name index once before timing steady-state lookups.
+	snap.ensureNameIndex()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		hits := 0
+		snap.forEachExactName("TargetLookup", func(_ *fileData, _ *entry) bool {
+			hits++
+			return true
+		})
+		if hits != 1 {
+			b.Fatalf("hits = %d, want 1", hits)
+		}
+	}
+}

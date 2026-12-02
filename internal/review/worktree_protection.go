@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"loom/internal/paths"
 	"loom/internal/worktrees"
 )
 
@@ -15,15 +16,46 @@ const maxCleanupItems = 20
 // WorktreeProtection reads the notes files directly. In particular it does not
 // call listNotes: relocation and touched-marking are review-view writes, not a
 // cleanup precondition, and have no place in this read-only snapshot.
-func (s *Service) WorktreeProtection(_ context.Context, paths []string) map[string]worktrees.Protection {
-	out := make(map[string]worktrees.Protection, len(paths))
-	for _, repo := range paths {
+func (s *Service) WorktreeProtection(_ context.Context, repos []string) map[string]worktrees.Protection {
+	out := make(map[string]worktrees.Protection, len(repos))
+	for _, repo := range repos {
 		var protection worktrees.Protection
-		notes, err := s.Notes.List(repo, "", false)
-		if err != nil {
-			protection.Error = "读取审阅评论失败：" + err.Error()
+		// Notes are persisted under RepoKey(realPath) via repoIn -> workspace.Resolve,
+		// while worktree callers may pass raw/symlinked spellings. Query every
+		// distinct spelling (clean + canonical) and deduplicate by note ID, keeping
+		// the returned map keyed by the exact caller-provided string repo.
+		var notes []Note
+		var readErr error
+		seen := map[string]bool{}
+		for _, spelling := range paths.Spellings(repo) {
+			list, err := s.Notes.List(spelling, "", false)
+			if err != nil {
+				readErr = err
+				break
+			}
+			for _, n := range list {
+				if seen[n.ID] {
+					continue
+				}
+				seen[n.ID] = true
+				notes = append(notes, n)
+			}
+		}
+		if readErr != nil {
+			protection.Error = "读取审阅评论失败：" + readErr.Error()
 			out[repo] = protection
 			continue
+		}
+		if len(notes) > 1 {
+			sort.SliceStable(notes, func(i, j int) bool {
+				if notes[i].Path != notes[j].Path {
+					return notes[i].Path < notes[j].Path
+				}
+				if notes[i].StartLine != notes[j].StartLine {
+					return notes[i].StartLine < notes[j].StartLine
+				}
+				return notes[i].ID < notes[j].ID
+			})
 		}
 		var open, unsent int
 		var items []worktrees.KeepItem

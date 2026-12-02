@@ -5,11 +5,8 @@ import (
 	"context"
 	"path"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
-	"sync"
-	"sync/atomic"
 )
 
 // MaxDefinitions bounds the candidates returned by Definition and Lookup.
@@ -275,156 +272,52 @@ func findDefinitions(ctx context.Context, snaps []rootSnap, filePath string, con
 		}
 	}
 
-	type defChunk struct {
-		snap     int
-		from, to int
-	}
-	var chunks []defChunk
-	if goImport != "" {
-		const chunkFiles = 4096
-		for si, rs := range snaps {
-			n := len(rs.snap.files)
-			for from := 0; from < n; from += chunkFiles {
-				chunks = append(chunks, defChunk{snap: si, from: from, to: min(from+chunkFiles, n)})
-			}
-		}
-	} else {
-		const chunkSyms = 16 << 10
-		for si, rs := range snaps {
-			from, n := 0, 0
-			for fi, f := range rs.snap.files {
-				n += len(f.syms)
-				if n >= chunkSyms {
-					chunks = append(chunks, defChunk{snap: si, from: from, to: fi + 1})
-					from, n = fi+1, 0
-				}
-			}
-			if from < len(rs.snap.files) {
-				chunks = append(chunks, defChunk{snap: si, from: from, to: len(rs.snap.files)})
-			}
-		}
-	}
-
-	if len(chunks) > 0 {
-		chunkCands := make([][]defCand, len(chunks))
-		var chunkFallback [][]rawDefCand
-		var foundPrimary atomic.Bool
-		if goImport != "" {
-			chunkFallback = make([][]rawDefCand, len(chunks))
-			if len(cands) > 0 {
-				foundPrimary.Store(true)
-			}
-		}
-
-		scanChunk := func(ci int) {
-			ch := chunks[ci]
-			rs := snaps[ch.snap]
-			own := ownPaths[ch.snap]
-			var localCands []defCand
-			if goImport != "" {
-				var localFallback []rawDefCand
-				lastDir := ""
-				lastPrimary := false
-				lastFallback := false
-				primSet := foundPrimary.Load()
-				for _, f := range rs.snap.files[ch.from:ch.to] {
-					if f.lang != LangGo {
-						continue
-					}
-					dir := path.Dir(f.path)
-					if dir != lastDir {
-						lastDir = dir
-						lastPrimary = goDirMatches(mods, ch.snap, dir, goImport)
-						lastFallback = path.Base(dir) == fallbackWant
-					}
-					wantPrimary := lastPrimary && f.path != own
-					wantFallback := lastFallback && !primSet
-					if wantFallback && foundPrimary.Load() {
-						primSet = true
-						wantFallback = false
-					}
-					if !wantPrimary && !wantFallback {
-						continue
-					}
-					for k := range f.syms {
-						e := &f.syms[k]
-						if e.mask != wantMask || e.name != id.name || e.container != "" || e.kind == KindField {
-							continue
-						}
-						if wantPrimary {
-							localCands = append(localCands, makeCand(ch.snap, rs.root, f, e, true))
-							if !primSet {
-								foundPrimary.Store(true)
-								primSet = true
-								wantFallback = false
-							}
-						} else if wantFallback {
-							localFallback = append(localFallback, rawDefCand{root: ch.snap, file: f, sym: e})
-						}
-					}
-				}
-				chunkCands[ci] = localCands
-				if !primSet && len(localFallback) > 0 {
-					chunkFallback[ci] = localFallback
-				}
-				return
-			}
-			for _, f := range rs.snap.files[ch.from:ch.to] {
-				if f.path == own {
-					continue
-				}
-				for k := range f.syms {
-					e := &f.syms[k]
-					if e.mask == wantMask && e.name == id.name {
-						localCands = append(localCands, makeCand(ch.snap, rs.root, f, e, false))
-					}
-				}
-			}
-			chunkCands[ci] = localCands
-		}
-
-		workers := min(runtime.GOMAXPROCS(0), 16, len(chunks))
-		if workers == 1 {
-			for ci := range chunks {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				scanChunk(ci)
-			}
-		} else {
-			var next atomic.Int64
-			var wg sync.WaitGroup
-			for w := 0; w < workers; w++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for {
-						ci := int(next.Add(1) - 1)
-						if ci >= len(chunks) || ctx.Err() != nil {
-							return
-						}
-						scanChunk(ci)
-					}
-				}()
-			}
-			wg.Wait()
-		}
+	var fallback []rawDefCand
+	for ri, rs := range snaps {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-
-		for _, cc := range chunkCands {
-			cands = append(cands, cc...)
-		}
-		if goImport != "" && len(cands) == 0 {
-			// Import not resolvable to an indexed directory (e.g. the standard
-			// library): fall back to package-level Go symbols in directories
-			// named like the package.
-			for _, fb := range chunkFallback {
-				for _, rc := range fb {
-					cands = append(cands, makeCand(rc.root, snaps[rc.root].root, rc.file, rc.sym, false))
+		own := ownPaths[ri]
+		if goImport != "" {
+			lastDir := ""
+			lastPrimary := false
+			lastFallback := false
+			rs.snap.forEachExactName(id.name, func(f *fileData, e *entry) bool {
+				if f.lang != LangGo || e.container != "" || e.kind == KindField {
+					return true
 				}
+				dir := path.Dir(f.path)
+				if dir != lastDir {
+					lastDir = dir
+					lastPrimary = goDirMatches(mods, ri, dir, goImport)
+					lastFallback = path.Base(dir) == fallbackWant
+				}
+				if lastPrimary && f.path != own {
+					cands = append(cands, makeCand(ri, rs.root, f, e, true))
+				} else if lastFallback && len(cands) == 0 {
+					fallback = append(fallback, rawDefCand{root: ri, file: f, sym: e})
+				}
+				return true
+			})
+			continue
+		}
+		rs.snap.forEachExactName(id.name, func(f *fileData, e *entry) bool {
+			if f.path == own {
+				return true
 			}
+			cands = append(cands, makeCand(ri, rs.root, f, e, false))
+			return true
+		})
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if goImport != "" && len(cands) == 0 {
+		// Import not resolvable to an indexed directory (e.g. the standard
+		// library): fall back to package-level Go symbols in directories
+		// named like the package.
+		for _, rc := range fallback {
+			cands = append(cands, makeCand(rc.root, snaps[rc.root].root, rc.file, rc.sym, false))
 		}
 	}
 

@@ -1,10 +1,12 @@
 package ptyd
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,7 +23,7 @@ func stripChunks(raw string, cuts ...int) ([]byte, []int64) {
 		v.feed([]byte(raw[prev:cut]), int64(prev))
 		prev = cut
 	}
-	return v.text, v.offs
+	return v.text, v.expandOffsets()
 }
 
 func TestSearchStripsANSIAndKeepsOffsets(t *testing.T) {
@@ -427,6 +429,129 @@ func TestFairShare(t *testing.T) {
 		}
 		if fmt.Sprint(n) != fmt.Sprint(tc.want) || trunc != tc.trunc {
 			t.Errorf("%s: shown %v truncated %v, want %v %v", tc.name, n, trunc, tc.want, tc.trunc)
+		}
+	}
+}
+
+func TestIncompleteUTF8SuffixO1(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		in   []byte
+		want int
+	}{
+		{"empty", nil, 0},
+		{"ascii", []byte("hello world"), 0},
+		{"valid_2byte", []byte("a\xc3\xa9"), 0},
+		{"valid_3byte", []byte("中文"), 0},
+		{"valid_4byte", []byte("hi😀"), 0},
+		{"incomplete_2byte_1", []byte{'a', 0xc3}, 1},
+		{"incomplete_3byte_1", []byte{'a', 0xe4}, 1},
+		{"incomplete_3byte_2", []byte{'a', 0xe4, 0xb8}, 2},
+		{"incomplete_4byte_1", []byte{'a', 0xf0}, 1},
+		{"incomplete_4byte_2", []byte{'a', 0xf0, 0x9f}, 2},
+		{"incomplete_4byte_3", []byte{'a', 0xf0, 0x9f, 0x98}, 3},
+		{"invalid_earlier_with_incomplete_tail", []byte{0xff, 'x', 0xe4, 0xb8}, 2},
+		{"lone_continuation", []byte{0x80}, 0},
+		{"ascii_plus_continuation", []byte{'a', 0x80}, 0},
+		{"trailing_ff", []byte{'a', 0xff}, 0},
+		{"overlong_c0", []byte{'a', 0xc0}, 0},
+		{"overlong_c1", []byte{'a', 0xc1}, 0},
+		{"overlong_e0_80", []byte{'a', 0xe0, 0x80}, 0},
+		{"surrogate_ed_a0", []byte{'a', 0xed, 0xa0}, 0},
+		{"overlong_f0_80", []byte{'a', 0xf0, 0x80, 0x80}, 0},
+		{"above_max_f4_90", []byte{'a', 0xf4, 0x90}, 0},
+		{"valid_rune_plus_stray_cont", []byte{0xc3, 0xa9, 0x80}, 0},
+		{"four_continuations", []byte{0xf0, 0x9f, 0x98, 0x80, 0x80}, 0},
+	}
+	for _, tc := range cases {
+		if got := incompleteUTF8Suffix(tc.in); got != tc.want {
+			t.Errorf("%s (%x): got %d, want %d", tc.name, tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestSearchSparseRunsAndASCIICaseFoldParity(t *testing.T) {
+	t.Parallel()
+	// Escape-heavy buffer mixing CSI, OSC, DCS, \r\n, lone \r, C0 controls, and UTF-8.
+	raw := "\x1b[1;32mStart\x1b[0m\x00\x07\r\n" +
+		"\x1b]0;window title\x07  Indented ErrorLine\twith\x1b[31mTabs\x1b[0m\r" +
+		"\x1bPignored-dcs\x1b\\next \x7f line kelvin K and longs ſ and ERROR\r\n" +
+		"中文 mixed Case ERROR_2 end\n"
+
+	// Differential check sparse offsetAt against naive byte-by-byte offset recording.
+	var v visibleText
+	v.feed([]byte(raw), 500)
+	expanded := v.expandOffsets()
+	if len(expanded) != len(v.text) {
+		t.Fatalf("expanded len=%d text len=%d", len(expanded), len(v.text))
+	}
+	for i := range v.text {
+		if got := v.offsetAt(i); got != expanded[i] {
+			t.Fatalf("offsetAt(%d) = %d, want %d", i, got, expanded[i])
+		}
+	}
+	// Verify sparse runs are strictly smaller than per-byte table.
+	if len(v.runs) >= len(v.text) {
+		t.Fatalf("runs not sparse: runs=%d text=%d", len(v.runs), len(v.text))
+	}
+
+	// Differential check case-insensitive literal search against RE2 (?i),
+	// including queries with 'k'/'s' (Kelvin U+212A and long s U+017F).
+	queries := []string{"error", "ERROR", "tabs", "kelvin", "k", "s", "中文", "indented"}
+	for _, q := range queries {
+		got, total, err := searchReplay([]byte(raw), 500, nil, SearchOptions{Query: q, CaseSensitive: false}, 20)
+		if err != nil {
+			t.Fatalf("query %q err: %v", q, err)
+		}
+		re := regexp.MustCompile("(?i)" + regexp.QuoteMeta(q))
+		wantLocs := re.FindAllIndex(v.text, -1)
+		if total != len(wantLocs) || len(got) != len(wantLocs) {
+			t.Fatalf("query %q: got total=%d len=%d, RE2 want=%d", q, total, len(got), len(wantLocs))
+		}
+		for i, loc := range wantLocs {
+			wantOff := v.offsetAt(loc[0])
+			wantLine := bytes.Count(v.text[:loc[0]], []byte{'\n'})
+			if got[i].Offset != wantOff || got[i].Line != wantLine {
+				t.Fatalf("query %q match %d: got (off=%d line=%d), want (off=%d line=%d)",
+					q, i, got[i].Offset, got[i].Line, wantOff, wantLine)
+			}
+		}
+	}
+}
+
+func BenchmarkSearchTen1MiBTerminals(b *testing.B) {
+	line := []byte("\x1b[32m[INFO]\x1b[0m compiling module foo/bar/baz.go status=ok duration=12ms\r\n")
+	hitLine := []byte("\x1b[31m[ERROR]\x1b[0m NEEDLE_FAILURE in worker 42\r\n")
+	payload := make([]byte, 0, ReplaySize)
+	for i := 0; len(payload)+len(line)+len(hitLine) <= ReplaySize; i++ {
+		if i%200 == 100 {
+			payload = append(payload, hitLine...)
+		} else {
+			payload = append(payload, line...)
+		}
+	}
+	s := NewServer()
+	for i := range 10 {
+		id := fmt.Sprintf("bench-t-%d", i)
+		term := &terminal{
+			server:  s,
+			meta:    Info{ID: id, WS: "ws-bench", Title: id, CWD: "/tmp", Alive: true, Created: time.Now()},
+			replay:  newRing(ReplaySize),
+			vt:      newVT(),
+			clients: map[*client]struct{}{},
+		}
+		term.replay.Write(payload)
+		term.vt.Feed(payload)
+		s.terms[id] = term
+	}
+	req := Request{Op: "search", WS: "ws-bench", Query: "needle_failure", Limit: 100}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		resp := s.search(context.Background(), req)
+		if !resp.OK || resp.TerminalsMatched != 10 {
+			b.Fatalf("search resp: ok=%v matched=%d err=%s", resp.OK, resp.TerminalsMatched, resp.Error)
 		}
 	}
 }

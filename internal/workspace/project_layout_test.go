@@ -62,6 +62,19 @@ func TestProjectLayoutGroupsPinsAndDeleteAreDisplayOnly(t *testing.T) {
 		t.Fatalf("reorder: %+v %v", layout, err)
 	}
 
+	layout, err = s.SetProjectPinned(p2.ID, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout, err = s.SetProjectPinned(p3.ID, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout, err = s.SetProjectPinned(p3.ID, true, p2.ID)
+	if err != nil || !reflect.DeepEqual(layout.PinnedProjects, []string{p3.ID, p2.ID}) {
+		t.Fatalf("project pin order: %+v %v", layout, err)
+	}
+
 	layout, err = s.SetWorkspacePinned(w2.ID, true, "")
 	if err != nil {
 		t.Fatal(err)
@@ -126,6 +139,9 @@ func TestProjectLayoutGroupsPinsAndDeleteAreDisplayOnly(t *testing.T) {
 			t.Fatal("deleted Project remained in its display group")
 		}
 	}
+	if !reflect.DeepEqual(layout.PinnedProjects, []string{p2.ID}) {
+		t.Fatalf("deleted Project remained pinned: %+v", layout.PinnedProjects)
+	}
 	if err := s.Delete(w2.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -163,6 +179,15 @@ func TestProjectLayoutValidation(t *testing.T) {
 	}
 	if _, err := s.SetWorkspacePinned(w.ID, true, w.ID); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("self pin target: %v", err)
+	}
+	if _, err := s.SetProjectPinned("missing", true, ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown Project pin: %v", err)
+	}
+	if _, err := s.SetProjectPinned(p.ID, true, p.ID); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("self Project pin target: %v", err)
+	}
+	if _, err := s.SetProjectPinned(p.ID, true, "missing"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unknown Project beforeId: %v", err)
 	}
 	if _, err := s.UpdateProjectGroup("missing", nil, nil); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("empty update: %v", err)

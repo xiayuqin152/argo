@@ -687,6 +687,9 @@ public struct BrowserTabZoom: Equatable, Sendable {
 /// The stored levels of one Loom host (the Mac's preferences, like the
 /// third-party cookie switch). A damaged value is no levels, not an error.
 public struct BrowserZoomSettings {
+    public static let didChangeNotification = Notification.Name("Argo.BrowserZoomSettings.didChange")
+
+    private let host: UUID
     private let defaults: UserDefaults
     private let key: String
 
@@ -697,6 +700,7 @@ public struct BrowserZoomSettings {
     }
 
     public init(host: UUID, defaults: UserDefaults = .standard) {
+        self.host = host
         self.defaults = defaults
         key = Self.defaultsKey(host: host)
     }
@@ -706,7 +710,12 @@ public struct BrowserZoomSettings {
             CorruptPreference.decode(BrowserZoomPrefs.self, raw: defaults.data(forKey: key),
                                      key: key, defaults: defaults) ?? BrowserZoomPrefs()
         }
-        nonmutating set { defaults.set(try? JSONEncoder().encode(newValue), forKey: key) }
+        nonmutating set { write(newValue, notify: true, sender: nil) }
+    }
+
+    func write(_ value: BrowserZoomPrefs, notify: Bool, sender: ObjectIdentifier?) {
+        defaults.set(try? JSONEncoder().encode(value), forKey: key)
+        if notify { Self.notifyChange(host: host, sender: sender) }
     }
 
     /// Deletes this host's site levels, e.g. when the dev machine is deleted.
@@ -714,6 +723,70 @@ public struct BrowserZoomSettings {
         defaults.removeObject(forKey: defaultsKey(host: host))
         // K-5: a damaged value's backup belongs to the same host.
         defaults.removeObject(forKey: defaultsKey(host: host) + ".corrupt")
+        notifyChange(host: host, sender: nil)
+    }
+
+    static func notifyChange(host: UUID, sender: ObjectIdentifier?) {
+        var info: [AnyHashable: Any] = ["host": host]
+        if let sender { info["sender"] = sender }
+        NotificationCenter.default.post(name: didChangeNotification, object: nil, userInfo: info)
+    }
+}
+
+/// In-memory cache over `BrowserZoomSettings` so every page `didCommit` reads
+/// zoom levels without re-decoding UserDefaults JSON. Invalidates automatically
+/// when `BrowserZoomSettings` is mutated externally (e.g. DomainCleanup or host deletion).
+public final class BrowserZoomCache: @unchecked Sendable {
+    private let host: UUID
+    private let settings: BrowserZoomSettings
+    private let lock = NSLock()
+    private var cached: BrowserZoomPrefs?
+    private var observer: NSObjectProtocol?
+    private(set) var decodeCount = 0
+
+    public init(host: UUID, defaults: UserDefaults = .standard) {
+        self.host = host
+        self.settings = BrowserZoomSettings(host: host, defaults: defaults)
+        let selfID = ObjectIdentifier(self)
+        self.observer = NotificationCenter.default.addObserver(
+            forName: BrowserZoomSettings.didChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] note in
+            guard let self,
+                  (note.userInfo?["host"] as? UUID) == host,
+                  (note.userInfo?["sender"] as? ObjectIdentifier) != selfID else { return }
+            self.invalidate()
+        }
+    }
+
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    public var prefs: BrowserZoomPrefs {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            if let cached { return cached }
+            decodeCount += 1
+            let loaded = settings.prefs
+            cached = loaded
+            return loaded
+        }
+        set {
+            let selfID = ObjectIdentifier(self)
+            lock.lock()
+            cached = newValue
+            settings.write(newValue, notify: false, sender: selfID)
+            lock.unlock()
+            BrowserZoomSettings.notifyChange(host: host, sender: selfID)
+        }
+    }
+
+    public func invalidate() {
+        lock.lock()
+        cached = nil
+        lock.unlock()
     }
 }
 

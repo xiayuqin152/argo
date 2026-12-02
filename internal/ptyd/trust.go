@@ -3,11 +3,11 @@ package ptyd
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	termvt "github.com/charmbracelet/x/vt"
@@ -31,8 +31,9 @@ const (
 )
 
 type trustObserver struct {
+	done    atomic.Bool // fast-path once finished or closed: avoids acquiring mu in readLoop
 	mu      sync.Mutex
-	emu     *termvt.SafeEmulator
+	emu     *termvt.Emulator
 	term    *terminal
 	path    string
 	run     string
@@ -43,7 +44,6 @@ type trustObserver struct {
 	feedEnd int64 // outputEnd of the last chunk actually fed into emu
 	seenAt  time.Time
 	closed  bool
-	closer  io.Closer
 	timer   *time.Timer // startup/focus/composer lifecycle
 	refusal *time.Timer // native TrustDialog refusal window
 }
@@ -78,12 +78,10 @@ func newTrustObserver(spec *TrustSpec, argv []string, agent json.RawMessage, cwd
 	if len(agent) == 0 || json.Unmarshal(agent, &meta) != nil || meta.Run != spec.Run || meta.Engine != "claude" {
 		return nil, errors.New("startup trust agent metadata mismatch")
 	}
-	emu := termvt.NewSafeEmulator(cols, rows)
-	// The library answers DA/DSR/color queries on an internal pipe. Drain it
-	// to discard; it is never forwarded to the PTY or treated as user input.
-	go io.Copy(io.Discard, emu) //nolint:errcheck
-	closer, _ := emu.InputPipe().(io.Closer)
-	tr := &trustObserver{emu: emu, path: clean, run: spec.Run, cols: cols, rows: rows, feedEnd: -1, closer: closer}
+	// Close InputPipe immediately and cap scrollback (via newScreenEmulator)
+	// so no drain goroutine is spawned and no unbounded scrollback accumulates.
+	emu := newScreenEmulator(cols, rows)
+	tr := &trustObserver{emu: emu, path: clean, run: spec.Run, cols: cols, rows: rows, feedEnd: -1}
 	tr.timer = time.AfterFunc(trustStartupWindow, tr.timeout)
 	return tr, nil
 }
@@ -144,7 +142,7 @@ func (t *trustObserver) refusalExpired() {
 // current screen/feed boundary and waits for a real output chunk; after a key
 // it aborts the confirmation.
 func (t *trustObserver) resizeLocked(cols, rows int) {
-	if t.closed || (t.cols == cols && t.rows == rows) {
+	if t.closed || t.emu == nil || (t.cols == cols && t.rows == rows) {
 		return
 	}
 	if t.phase == trustWaitScreen {
@@ -169,7 +167,7 @@ func (t *trustObserver) stopTimersLocked() {
 // active reports a startup trust protocol still in progress; its screen checks
 // compare output offsets, so nothing should make the program print meanwhile.
 func (t *trustObserver) active() bool {
-	if t == nil {
+	if t == nil || t.done.Load() {
 		return false
 	}
 	t.mu.Lock()
@@ -184,26 +182,29 @@ func (t *trustObserver) close() {
 		return
 	}
 	t.closed = true
+	t.done.Store(true)
 	t.stopTimersLocked()
-	if t.closer != nil {
-		_ = t.closer.Close()
-	}
+	t.emu = nil
+	t.term = nil
 }
 
 func (t *trustObserver) finishLocked(phase trustPhase, reason string) {
 	t.phase, t.reason, t.closed = phase, reason, true
+	t.done.Store(true)
 	t.stopTimersLocked()
-	if t.closer != nil {
-		_ = t.closer.Close()
-	}
+	t.emu = nil
+	t.term = nil
 }
 
 // observe feeds the terminal output into the approved VT emulator. feedEnd is
 // the daemon output boundary that this exact emulator snapshot represents.
 func (t *trustObserver) observe(term *terminal, chunk []byte, outputEnd int64) {
+	if t == nil || t.done.Load() {
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed {
+	if t.closed || t.emu == nil {
 		return
 	}
 	if _, err := t.emu.Write(chunk); err != nil {
@@ -216,7 +217,7 @@ func (t *trustObserver) observe(term *terminal, chunk []byte, outputEnd int64) {
 }
 
 func (t *trustObserver) evaluateLocked() {
-	if t.feedEnd < 0 || t.term == nil {
+	if t.feedEnd < 0 || t.term == nil || t.emu == nil {
 		return
 	}
 	match := claudeTrustMatchText(t.emu.String(), t.path)

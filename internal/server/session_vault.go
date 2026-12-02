@@ -122,12 +122,21 @@ func vaultOwner(cwd string, scopes []vaultScope) (workspace.Workspace, string) {
 // of every workspace for every session. Profile/run decoration is added
 // afterwards, only for the page that is returned.
 func (s *Server) attributedVaultRows(idx *vaultIndex, list []sessions.Session, runs map[string]model.Manifest) []vaultRow {
+	var homes canonicalHomes
+	return s.attributedVaultRowsWith(idx, list, runs, &homes)
+}
+
+func (s *Server) attributedVaultRowsWith(idx *vaultIndex, list []sessions.Session, runs map[string]model.Manifest, homes *canonicalHomes) []vaultRow {
+	if homes == nil {
+		var local canonicalHomes
+		homes = &local
+	}
 	out := make([]vaultRow, 0, len(list))
 	for _, sess := range list {
 		owner, context := idx.owner(sess.CWD)
 		projectName := idx.projectName[owner.ID]
 		project, name := vaultProject(owner, projectName)
-		run, hasRun := runs[sessionHomeKey(sess.Engine, sess.ID, sess.Home)]
+		run, hasRun := runs[homes.key(sess.Engine, sess.ID, sess.Home)]
 		sess.Title = displaySessionTitle(sess, run, hasRun, sessionWorker{}, name)
 		out = append(out, vaultRow{
 			Session: sess, WS: owner.ID, WSName: workspaceLabel(projectName, owner.Name),
@@ -140,18 +149,28 @@ func (s *Server) attributedVaultRows(idx *vaultIndex, list []sessions.Session, r
 // decorateVaultPage fills the CLI profile fields of the returned rows only.
 // The native-home lookup is memoized across rows that share a home.
 func (s *Server) decorateVaultPage(rows []vaultRow, profiles []model.Profile, runs map[string]model.Manifest) {
-	homes := map[sessionHome][]string{} // rows commonly share a home
+	var homes canonicalHomes
+	s.decorateVaultPageWith(rows, profiles, runs, &homes)
+}
+
+func (s *Server) decorateVaultPageWith(rows []vaultRow, profiles []model.Profile, runs map[string]model.Manifest, homes *canonicalHomes) {
+	if homes == nil {
+		var local canonicalHomes
+		homes = &local
+	}
+	originMatcher := newOriginProfileMatcher(profiles, homes)
+	usableByHome := map[sessionHome][]string{} // rows commonly share a home
 	for i := range rows {
 		sess := rows[i].Session
 		home := sessionHome{engine: sess.Engine, home: sess.Home}
-		usable, seen := homes[home]
+		usable, seen := usableByHome[home]
 		if !seen {
 			usable = sessionHomeProfiles(profiles, sess.Engine, sess.Home)
-			homes[home] = usable
+			usableByHome[home] = usable
 		}
 		rows[i].ResumeProfiles = usable
-		run, hasRun := runs[sessionHomeKey(sess.Engine, sess.ID, sess.Home)]
-		rows[i].Profile, rows[i].ProfileMissing = originProfile(profiles, sess.Engine, sess.Home, run, hasRun)
+		run, hasRun := runs[homes.key(sess.Engine, sess.ID, sess.Home)]
+		rows[i].Profile, rows[i].ProfileMissing = originMatcher.match(sess.Engine, sess.Home, run, hasRun)
 	}
 }
 
@@ -339,7 +358,8 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 	}
 	// Attribution and display titles run over the full snapshot; the expensive
 	// profile/run and favorite/source decoration runs only on surviving/page rows.
-	rows := s.attributedVaultRows(attribution, list, runs)
+	var homes canonicalHomes
+	rows := s.attributedVaultRowsWith(attribution, list, runs, &homes)
 	favorites, err := s.sessions.Favorites()
 	if err != nil {
 		fail(w, err)
@@ -371,7 +391,7 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if endFilter != "" {
-			if run, ok := runs[sessionHomeKey(row.Engine, row.ID, row.Home)]; ok {
+			if run, ok := runs[homes.key(row.Engine, row.ID, row.Home)]; ok {
 				if err := vaultReadEnd(&row, run); err != nil {
 					fail(w, err)
 					return
@@ -435,7 +455,7 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 		if endFilter == "" {
 			if cached := s.vaultDecorator().bodyCache(gen, attribution, key, offset, limit); !force && !status.Scanning && status.Error == "" && cached != nil {
 				page := s.serveBodyHits(filtered, cached, offset, limit)
-				s.decorateVaultPage(page, profiles, runs)
+				s.decorateVaultPageWith(page, profiles, runs, &homes)
 				writeJSON(w, http.StatusOK, map[string]any{"sessions": page, "total": cached.total, "offset": offset, "nextOffset": nextOffset(cached.total, offset, limit), "scan": status, "truncated": cached.truncated, "projects": projects, "workspaces": workspaces})
 				return
 			}
@@ -477,7 +497,7 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 			s.vaultDecorator().storeBodyCache(entry)
 		}
 		page := serveBodyHitsWithIndex(filtered, byID, entry, offset, limit)
-		s.decorateVaultPage(page, profiles, runs)
+		s.decorateVaultPageWith(page, profiles, runs, &homes)
 		writeJSON(w, http.StatusOK, map[string]any{"sessions": page, "total": result.Total, "offset": offset, "nextOffset": nextOffset(result.Total, offset, limit), "scan": status, "truncated": result.Truncated, "projects": projects, "workspaces": workspaces})
 		return
 	}
@@ -492,7 +512,7 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	s.decorateVaultPage(page, profiles, runs)
+	s.decorateVaultPageWith(page, profiles, runs, &homes)
 	next := 0
 	if end < total {
 		next = end

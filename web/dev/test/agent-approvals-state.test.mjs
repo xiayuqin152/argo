@@ -246,3 +246,39 @@ test('a live final receipt wins over an in-flight reconnect readback', async () 
   read.resolve(pending()); await flush();
   assert.equal(status(body), '已执行'); assert.equal(h.pendingCards().length, 0);
 });
+
+test('BUG-7: a live approval event for another Agent before first Chat open does not skip loading pre-existing pending approvals', async () => {
+  const existing = pending('ap-existing', { run: 'run-a', terminal: 'term-a' });
+  const other = pending('ap-other', { run: 'run-b', terminal: 'term-b' });
+  const h = approvalHarness([existing]);
+  const chatA = h.chat({ id: 'term-a', agent: { run: 'run-a', engine: 'claude' } });
+  chatA.active = false;
+  // A single live event for Agent B arrives on the same host before Chat A opens.
+  h.page.bus.emit('agent-approval', { hostID: 'self', item: other, live: true });
+  assert.equal(chatA.approvalItems?.size, 1, 'live event initialized approvalItems Map');
+  assert.equal(chatA.approvalsLoaded, false, 'single live event must not mark host snapshot hydrated');
+  // Opening Chat A runs showWindow -> MUST still call GET /api/agent-approvals and render existing!
+  chatA.active = true;
+  const readsBefore = h.reads();
+  chatA.showWindow('latest', true, true);
+  await flush();
+  assert.equal(h.reads() - readsBefore, 1, 'showWindow fetches GET /api/agent-approvals despite prior live event');
+  assert.equal(chatA.approvalsLoaded, true);
+  assert.deepEqual(chatA.approvals.children.map((c) => c.dataset.approval), ['ap-existing']);
+
+  // Failed initial load with a concurrent live event keeps approvalsLoaded=false so the next window retries.
+  const chatC = h.chat({ id: 'term-c', agent: { run: 'run-c', engine: 'claude' } });
+  const pendingRead = deferred();
+  chatC.api.agentApprovals = () => pendingRead.promise;
+  const firstAttempt = chatC.loadApprovals();
+  h.page.bus.emit('agent-approval', { hostID: 'self', item: other, live: true });
+  pendingRead.reject(Error('transient failure'));
+  await firstAttempt;
+  assert.equal(chatC.approvalsLoaded, false, 'failed load keeps approvalsLoaded=false even when live event arrived mid-request');
+  let retried = 0;
+  chatC.api.agentApprovals = async () => { retried++; return { items: [pending('ap-c', { run: 'run-c', terminal: 'term-c' })] }; };
+  chatC.showWindow('tail', false, false);
+  await flush();
+  assert.equal(retried, 1, 'next showWindow retries GET /api/agent-approvals');
+  assert.deepEqual(chatC.approvals.children.map((c) => c.dataset.approval), ['ap-c']);
+});

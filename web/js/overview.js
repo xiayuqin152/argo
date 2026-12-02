@@ -49,11 +49,12 @@ import { workspaceStatusItems, workspaceStatusMark, setWorkspaceStatus } from '.
 
 let overlay = null, bodyEl = null, summaryEl = null, seenEl = null, filterEl = null, filtersEl = null, sortEl = null, hostScopeEl = null, stopAllBtn = null, viewAgentsBtn = null, viewBoardBtn = null;
 let lastShown = []; // the cards the wall shows now (FT51-02)
-let pickFn = null, pickWorkspaceFn = null, mrSource = null, open = false, loading = false, pending = false, error = '';
+let pickFn = null, pickWorkspaceFn = null, mrSource = null, open = false, loading = false, pending = false, pendingForceAll = false, error = '';
 let agents = [], loaded = false;
 // OVF-ALL: one result per host, kept apart so a host that is down or slow
 // never empties the others. `agents` is the merged list of the current scope.
-const hostResults = new Map(); // hostID -> { status, name, error, agents, truncated, total }
+const hostResults = new Map(); // hostID -> { status, name, error, agents, truncated, total, agentsEtag, agentsData, terminalsEtag, terminalsData, fetchedAt }
+const REMOTE_REFRESH_MS = 5000;
 let hostScope = HOST_SCOPE_CURRENT;
 let viewMode = 'agents'; // agents keeps the existing derived-state wall; board is manual workspaces
 let boardFilters = sanitizeWorkspaceBoardFilters(null);
@@ -120,7 +121,17 @@ export function initOverview({ host, pick, pickWorkspace, mr } = {}) {
     scheduledUpdates.push(scheduled);
     for (const event of events) bus.on(event, () => { if (visible()) scheduled(); });
   };
-  observe(['agents', 'terminals-changed'], load, 200);
+  observe(['agents', 'terminals-changed'], () => load({ forceAll: false }), 200);
+  // Optimistic seen writes mutate client cards before POST /seen finishes;
+  // clear cached ETags for that host so a recovery GET never validates a stale 304.
+  bus.on('agent-seen', ({ hostID } = {}) => {
+    const r = hostResults.get(hostID || activeHostID());
+    if (r) { r.agentsEtag = ''; r.terminalsEtag = ''; }
+  });
+  bus.on('terminal-seen', ({ hostID } = {}) => {
+    const r = hostResults.get(hostID || activeHostID());
+    if (r) r.terminalsEtag = '';
+  });
   // The sidebar's MR badges are the only MR source (no extra read here): when
   // a batch lands or its account scope changes, redraw the MR counts.
   // Other hosts' catalogs only update workspace names and project chips.
@@ -186,6 +197,11 @@ export function openOverview({ only: o = null, away: filter = null, focus = null
 
 function syncClock() {
   clockNodes = visible() && !boardMode() ? [...bodyEl.querySelectorAll('[data-clock]')] : [];
+  for (const node of clockNodes) {
+    const cardEl = node.parentElement?.classList?.contains('ov-card') ? node.parentElement : node.closest('.ov-card');
+    node._card = cardEl || null;
+    if (cardEl) cardEl._clockEl = node;
+  }
   if (clockNodes.length > 0) {
     if (!clock) clock = setInterval(tick, 1000);
   } else if (clock) {
@@ -211,6 +227,7 @@ function pauseOverview() {
   // hosts/secondary reads. Reopening requests one fresh snapshot.
   ++seq;
   pending = false;
+  pendingForceAll = false;
   clearInterval(clock); clock = 0;
   clockNodes = [];
   for (const scheduled of scheduledUpdates) scheduled.cancel();
@@ -304,15 +321,37 @@ function onKey(e) {
     return;
   }
   if (!overlay.contains(document.activeElement) || e.metaKey || e.ctrlKey || e.altKey) return;
-  const list = cards();
+  const key = e.key;
   if (inFilter) {
-    if (e.key === 'ArrowDown' && list.length) { consume(e); list[0].focus(); }
-    else if (e.key === 'Enter' && list.length) { consume(e); list[0].click(); }
+    if (key === 'ArrowDown' || key === 'Enter') {
+      const list = cards();
+      if (list.length) {
+        consume(e);
+        if (key === 'ArrowDown') list[0].focus();
+        else list[0].click();
+      }
+    }
     return;
   }
   // Only the wall itself and its cards take the letter keys; the head's
   // buttons and the sort select keep their own.
   if (t !== overlay && !t.classList?.contains('ov-card')) return;
+  if (key === '/') { consume(e); filterEl.focus(); filterEl.select(); return; }
+  if (key === 'Process' || e.keyCode === 229) { filterEl.focus(); return; }
+  const needsCards = key === 'ArrowRight' || key === 'j' || key === 'ArrowLeft' || key === 'k'
+    || key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End'
+    || /^[1-9]$/.test(key) || key === 'e' || key === 'w' || key === 's' || key === 'u'
+    || key === 'ContextMenu' || (key === 'F10' && e.shiftKey);
+  if (!needsCards) {
+    if (key.length === 1 && key !== ' ' && !e.isComposing) {
+      // Typing starts the filter; the key lands in the field, not on the card.
+      consume(e);
+      filterEl.focus();
+      setQuery(filterEl.value + key);
+    }
+    return;
+  }
+  const list = cards();
   const i = list.indexOf(t);
   const go = (n) => { if (n >= 0 && list[n]) { consume(e); list[n].focus(); } };
   const jump = (kind, none) => {
@@ -320,7 +359,6 @@ function onKey(e) {
     const n = nextMatching(list, i, (c) => attentionKind(c._x.agent) === kind);
     if (n < 0) toast(none); else list[n].focus();
   };
-  const key = e.key;
   if (key === 'ArrowRight' || key === 'j') go(i < 0 ? 0 : Math.min(i + 1, list.length - 1));
   else if (key === 'ArrowLeft' || key === 'k') go(i < 0 ? list.length - 1 : Math.max(i - 1, 0));
   else if (key === 'ArrowDown' || key === 'ArrowUp') {
@@ -341,14 +379,6 @@ function onKey(e) {
     const r = t.getBoundingClientRect();
     t._x?.menu(r.left + 12, r.top + 24);
   }
-  else if (key === '/') { consume(e); filterEl.focus(); filterEl.select(); }
-  else if (key.length === 1 && key !== ' ' && !e.isComposing) {
-    // Typing starts the filter; the key lands in the field, not on the card.
-    consume(e);
-    filterEl.focus();
-    setQuery(filterEl.value + key);
-  }
-  else if (key === 'Process' || e.keyCode === 229) filterEl.focus(); // an IME starts in the field
 }
 
 // Live time lines: text only, no re-render.
@@ -371,6 +401,9 @@ function refreshScopeOptions() {
 function setHostScope(next, { reload = true } = {}) {
   const scope = sanitizeHostScope(next);
   if (scope === hostScope) return;
+  ++seq;
+  pending = false;
+  pendingForceAll = false;
   hostScope = scope;
   saveOverviewHostScope(filterStore, scope);
   // A host filter means nothing in the single-host view; drop it so switching
@@ -445,49 +478,104 @@ function syncAgents() {
   agents = mergeHostCards(results).agents;
 }
 
-async function load() {
+async function load({ forceAll = true } = {}) {
   if (!visible()) return;
-  // Every call is a new generation, also while one is in flight: a response
-  // that arrives after a newer request is dropped by host + generation instead
-  // of painting old data. `pending` coalesces the calls into one more read.
+  // Coalesce calls while one read is in flight without bumping `seq`, so an
+  // in-flight read for the same host and scope still commits when it lands
+  // while `pending` schedules one follow-up refresh. Host/scope/visibility
+  // transitions bump `seq` explicitly to invalidate stale reads.
+  if (loading) {
+    pending = true;
+    if (forceAll) pendingForceAll = true;
+    return;
+  }
   const my = ++seq;
-  if (loading) { pending = true; return; }
   loading = true;
+  let changed = true;
   try {
-    if (hostScope === HOST_SCOPE_ALL) await loadAllHosts(my);
-    else await loadCurrentHost(my);
+    if (hostScope === HOST_SCOPE_ALL) changed = await loadAllHosts(my, { forceAll });
+    else changed = await loadCurrentHost(my);
+    if (my === seq && visible() && (changed || !loaded)) {
+      syncAgents();
+      loaded = true;
+      render();
+    }
   } finally {
     loading = false;
-    if (pending) { pending = false; void load(); }
+    if (pending) {
+      const nextForceAll = pendingForceAll;
+      pending = false;
+      pendingForceAll = false;
+      if (visible()) void load({ forceAll: nextForceAll });
+    }
   }
-  if (my !== seq || !visible()) return;
-  syncAgents();
-  loaded = true;
-  render();
 }
 
 async function loadCurrentHost(my) {
   const hostID = activeHostID(), hostApi = apiFor(hostID);
+  const prev = hostResults.get(hostID);
+  const prevAgentsEtag = prev && (prev.status === 'ok' || prev.status === 'partial') ? prev.agentsEtag || '' : '';
+  const prevTermsEtag = prev && prev.status === 'ok' ? prev.terminalsEtag || '' : '';
   try {
-    const [list, terminals] = await waitingSeenRead(hostID, () => Promise.all([hostApi.agents(), hostApi.terminals()]));
-    if (!hostResultCurrent({ gen: my, loadGen: seq, hostID, scope: HOST_SCOPE_CURRENT, activeHostID: activeHostID() })) return;
+    const envelope = await waitingSeenRead(hostID, async () => {
+      const [agentsRes, termsRes] = await Promise.all([
+        hostApi.agents(undefined, { conditional: { etag: prevAgentsEtag } }),
+        hostApi.terminals(undefined, undefined, { conditional: { etag: prevTermsEtag } }),
+      ]);
+      const isEnv = (v) => !!v && typeof v === 'object' && 'notModified' in v;
+      const agents304 = isEnv(agentsRes) && !!agentsRes.notModified && Array.isArray(prev?.agentsData);
+      const terms304 = isEnv(termsRes) && !!termsRes.notModified && Array.isArray(prev?.terminalsData);
+      return {
+        agents304,
+        terms304,
+        agentsEtag: agents304 ? (agentsRes.etag || prevAgentsEtag) : (isEnv(agentsRes) ? agentsRes.etag || '' : ''),
+        terminalsEtag: terms304 ? (termsRes.etag || prevTermsEtag) : (isEnv(termsRes) ? termsRes.etag || '' : ''),
+        list: agents304 ? prev.agentsData : (isEnv(agentsRes) ? agentsRes.data : agentsRes),
+        terminals: terms304 ? prev.terminalsData : (isEnv(termsRes) ? termsRes.data : termsRes),
+      };
+    }, (env) => {
+      const clone = (v) => (typeof structuredClone === 'function' ? structuredClone(v) : JSON.parse(JSON.stringify(v)));
+      env.agentsEtag = '';
+      env.terminalsEtag = '';
+      env.agents304 = false;
+      env.terms304 = false;
+      env.list = Array.isArray(env.list) ? clone(env.list) : env.list;
+      env.terminals = Array.isArray(env.terminals) ? clone(env.terminals) : env.terminals;
+      return [env.list, env.terminals];
+    });
+    if (!hostResultCurrent({ gen: my, loadGen: seq, hostID, scope: HOST_SCOPE_CURRENT, activeHostID: activeHostID() })) return false;
+    const now = Date.now();
+    if (envelope.agents304 && envelope.terms304 && prev?.status === 'ok') {
+      prev.agentsEtag = envelope.agentsEtag;
+      prev.terminalsEtag = envelope.terminalsEtag;
+      prev.fetchedAt = now;
+      error = '';
+      return false;
+    }
     // The wall spans every workspace. Unmanaged CLIs have terminal IDs but
     // no managed run; give their cards stable keys without inventing a run
     // for managed actions such as interrupts/checkpoints.
-    const managed = Array.isArray(list) ? keepUnread(list, hostID) : [];
-    const extra = unmanagedAgents(Array.isArray(terminals) ? terminals : [], managed).map((a) => ({
+    const rawAgents = Array.isArray(envelope.list) ? envelope.list : [];
+    const rawTerms = Array.isArray(envelope.terminals) ? envelope.terminals : [];
+    const managed = keepUnread(rawAgents, hostID);
+    const extra = unmanagedAgents(rawTerms, managed).map((a) => ({
       ...a, run: 'unmanaged:' + a.terminal, profile: a.name || a.engine, unmanaged: true,
     }));
     const extraTerms = extra.length ? new Set(extra.map((a) => a.terminal)) : null;
     const activeManaged = extraTerms ? managed.filter((a) => !extraTerms.has(a?.terminal)) : managed;
     const capped = capHostCards([...activeManaged, ...extra].map((a) => ({ ...a, hostID })));
-    hostResults.set(hostID, { status: 'ok', name: hostNameOf(hostID), error: '', agents: capped.agents, truncated: capped.dropped, total: activeManaged.length + extra.length });
+    hostResults.set(hostID, {
+      status: 'ok', name: hostNameOf(hostID), error: '', agents: capped.agents, truncated: capped.dropped, total: activeManaged.length + extra.length,
+      agentsEtag: envelope.agentsEtag, agentsData: rawAgents, terminalsEtag: envelope.terminalsEtag, terminalsData: rawTerms, fetchedAt: now,
+    });
     error = '';
+    return true;
   } catch (e) {
-    if (!hostResultCurrent({ gen: my, loadGen: seq, hostID, scope: HOST_SCOPE_CURRENT, activeHostID: activeHostID() })) return;
+    if (!hostResultCurrent({ gen: my, loadGen: seq, hostID, scope: HOST_SCOPE_CURRENT, activeHostID: activeHostID() })) return false;
     // The focused host failing is the single-host wall's existing error state.
     hostResults.set(hostID, { status: 'error', name: hostNameOf(hostID), error: e.message || '读取失败', agents: [] });
     error = e.message || '读取失败';
+    return true;
   }
 }
 
@@ -495,65 +583,113 @@ async function loadCurrentHost(my) {
 // terminal read only means its hand-started CLIs are unknown, so the managed
 // cards still show and the host gets a partial row saying so.
 async function loadOneHost(entry, my, hostIDs) {
-  if (!visible() || my !== seq) return;
+  if (!visible() || my !== seq) return false;
   const hostID = entry.id, hostApi = apiFor(hostID);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), HOST_TIMEOUT_MS);
   const current = () => hostResultCurrent({ gen: my, loadGen: seq, hostID, scope: HOST_SCOPE_ALL, hosts: hostIDs });
+  const prev = hostResults.get(hostID);
+  const prevAgentsEtag = prev && (prev.status === 'ok' || prev.status === 'partial') ? prev.agentsEtag || '' : '';
+  const prevTermsEtag = prev && prev.status === 'ok' ? prev.terminalsEtag || '' : '';
   try {
-    const [list, terminals, partial] = await waitingSeenRead(hostID, async () => {
-      const list = await hostApi.agents(undefined, { signal: ctl.signal });
-      if (!current()) return [list, null, ''];
-      let terminals = null, partial = '';
-      try { terminals = await hostApi.terminals(undefined, undefined, { signal: ctl.signal }); }
-      catch (e) {
+    const envelope = await waitingSeenRead(hostID, async () => {
+      let partial = '';
+      const agentsP = hostApi.agents(undefined, { signal: ctl.signal, conditional: { etag: prevAgentsEtag } });
+      const termsP = hostApi.terminals(undefined, undefined, { signal: ctl.signal, conditional: { etag: prevTermsEtag } }).catch((e) => {
         partial = e?.name === 'AbortError'
           ? `读取超时（${Math.round(HOST_TIMEOUT_MS / 1000)} 秒）`
           : `终端列表读取失败：${e?.message || e}`;
-      }
-      return [list, terminals, partial];
+        return null;
+      });
+      const [agentsRes, termsRes] = await Promise.all([agentsP, termsP]);
+      const isEnv = (v) => !!v && typeof v === 'object' && 'notModified' in v;
+      const agents304 = isEnv(agentsRes) && !!agentsRes.notModified && Array.isArray(prev?.agentsData);
+      const terms304 = !partial && isEnv(termsRes) && !!termsRes.notModified && Array.isArray(prev?.terminalsData);
+      return {
+        agents304,
+        terms304,
+        partial,
+        agentsEtag: agents304 ? (agentsRes.etag || prevAgentsEtag) : (isEnv(agentsRes) ? agentsRes.etag || '' : ''),
+        terminalsEtag: partial ? '' : (terms304 ? (termsRes.etag || prevTermsEtag) : (isEnv(termsRes) ? termsRes.etag || '' : '')),
+        list: agents304 ? prev.agentsData : (isEnv(agentsRes) ? agentsRes.data : agentsRes),
+        terminals: partial ? null : (terms304 ? prev.terminalsData : (isEnv(termsRes) ? termsRes.data : termsRes)),
+      };
+    }, (env) => {
+      const clone = (v) => (typeof structuredClone === 'function' ? structuredClone(v) : JSON.parse(JSON.stringify(v)));
+      env.agentsEtag = '';
+      env.terminalsEtag = '';
+      env.agents304 = false;
+      env.terms304 = false;
+      env.list = Array.isArray(env.list) ? clone(env.list) : env.list;
+      env.terminals = Array.isArray(env.terminals) ? clone(env.terminals) : env.terminals;
+      return [env.list, env.terminals];
     });
-    if (!current()) return;
-    const managed = Array.isArray(list) ? keepUnread(list, hostID) : [];
-    const extra = unmanagedAgents(Array.isArray(terminals) ? terminals : [], managed).map((a) => ({
+    if (!current()) return false;
+    const now = Date.now();
+    if (!envelope.partial && envelope.agents304 && envelope.terms304 && prev?.status === 'ok') {
+      prev.agentsEtag = envelope.agentsEtag;
+      prev.terminalsEtag = envelope.terminalsEtag;
+      prev.fetchedAt = now;
+      return false;
+    }
+    const rawAgents = Array.isArray(envelope.list) ? envelope.list : [];
+    const rawTerms = Array.isArray(envelope.terminals) ? envelope.terminals : [];
+    const managed = keepUnread(rawAgents, hostID);
+    const extra = unmanagedAgents(rawTerms, managed).map((a) => ({
       ...a, run: 'unmanaged:' + a.terminal, profile: a.name || a.engine, unmanaged: true,
     }));
     const extraTerms = extra.length ? new Set(extra.map((a) => a.terminal)) : null;
     const activeManaged = extraTerms ? managed.filter((a) => !extraTerms.has(a?.terminal)) : managed;
     const capped = capHostCards([...activeManaged, ...extra].map((a) => ({ ...a, hostID })));
     hostResults.set(hostID, {
-      status: partial ? 'partial' : 'ok', name: entry.name, error: partial,
+      status: envelope.partial ? 'partial' : 'ok', name: entry.name, error: envelope.partial,
       agents: capped.agents, truncated: capped.dropped, total: activeManaged.length + extra.length,
+      agentsEtag: envelope.agentsEtag, agentsData: rawAgents, terminalsEtag: envelope.terminalsEtag, terminalsData: envelope.partial ? null : rawTerms, fetchedAt: now,
     });
+    return true;
   } catch (e) {
-    if (!current()) return;
+    ctl.abort();
+    if (!current()) return false;
     const offline = e?.code === 'host_offline';
     const reason = e?.name === 'AbortError'
       ? `读取超时（${Math.round(HOST_TIMEOUT_MS / 1000)} 秒）`
       : e?.message || '读取失败';
     hostResults.set(hostID, { status: offline ? 'offline' : 'error', name: entry.name, error: reason, agents: [] });
+    return true;
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function loadAllHosts(my) {
+async function loadAllHosts(my, { forceAll = true } = {}) {
   const entries = hostDirectory().list();
   const hostIDs = entries.map((e) => e.id);
+  const active = activeHostID();
+  const now = Date.now();
+  let changed = false;
   // Offline hosts are known without a request: they keep a row with the
   // reason and never stop the others.
   for (const e of entries) {
     if (e.state !== 'offline') continue;
+    const prev = hostResults.get(e.id);
+    if (prev?.status !== 'offline' || prev?.name !== e.name) changed = true;
     hostResults.set(e.id, { status: 'offline', name: e.name, error: '主机离线，无法读取 Agent（在侧栏该宿主行恢复连接后重试）', agents: [] });
   }
-  const online = entries.filter((e) => e.state !== 'offline');
-  await mapLimit(online, HOST_CONCURRENCY, (e) => loadOneHost(e, my, hostIDs));
-  if (my !== seq) return;
+  const online = entries.filter((e) => {
+    if (e.state === 'offline') return false;
+    if (forceAll || sameHostID(e.id, active)) return true;
+    const prev = hostResults.get(e.id);
+    return !prev || prev.status !== 'ok' || !Number.isFinite(prev.fetchedAt) || (now - prev.fetchedAt >= REMOTE_REFRESH_MS);
+  });
+  const hostChanged = await mapLimit(online, HOST_CONCURRENCY, (e) => loadOneHost(e, my, hostIDs));
+  if (hostChanged.some(Boolean)) changed = true;
+  if (my !== seq) return false;
   // A host removed from the directory no longer belongs to this scope.
   for (const id of [...hostResults.keys()]) {
-    if (!hostIDs.some((x) => sameHostID(x, id))) hostResults.delete(id);
+    if (!hostIDs.some((x) => sameHostID(x, id))) { hostResults.delete(id); changed = true; }
   }
-  error = '';
+  if (error) { error = ''; changed = true; }
+  return changed;
 }
 
 function refreshHeader(ctx = null) {
@@ -567,7 +703,7 @@ function refreshHeader(ctx = null) {
       h('span.ov-count', { key: 'board-total' }, `共 ${list.length} 个工作区`),
       ...lanes.filter((lane) => lane.workspaces.length).map((lane) => h('span.ov-count', { key: 'board:' + lane.key }, `${lane.label} ${lane.workspaces.length}`)),
     ]);
-    seenEl.replaceChildren();
+    morph(seenEl, []);
     stopAllBtn.hidden = true;
     return;
   }
@@ -585,7 +721,7 @@ function refreshHeader(ctx = null) {
   // FT51-02: the finished-unseen Agents of this list (filters included),
   // each through its own seen request; waiting and failed ones stay. Beside
   // the counts, which may be cut, so the button never is.
-  seenEl.replaceChildren(c.unread ? h('button.btn.sm.ov-seen', { type: 'button', title: '把列表里做完未看的 Agent 都标为已看（等你回答和出错的不动）', onclick: () => markSeen(lastShown) }, '全部标为已看') : '');
+  morph(seenEl, c.unread ? [h('button.btn.sm.ov-seen', { key: 'seen-all', type: 'button', title: '把列表里做完未看的 Agent 都标为已看（等你回答和出错的不动）', onclick: () => markSeen(lastShown) }, '全部标为已看')] : []);
   // The batch picker reads the focused host's Agent list, so 全部主机 keeps
   // the per-card 「打断」 buttons (each writes to its own host) and hides the
   // header button instead of offering a list that is not the wall's.
@@ -1088,26 +1224,35 @@ function card(a, ws, n, ctx) {
   const used = usageLine(a.usage);
   const time = cardClock(a);
   const shortcut = n <= 9 ? n : 0;
-  const sig = JSON.stringify([a.profile || '', title, stateClass, stateText, shortcut, where, activityText, asking ? [askRisk, askText, askAt] : null, endsAskingText, wakeupLine, continueLine, time ? time.text : null, used, !!a.unmanaged, members]);
+  const prevCard = ctx.prevCards.get(agentKey(a));
+  const sig = JSON.stringify([a.profile || '', title, stateClass, stateText, shortcut, where, activityText, asking ? [askRisk, askText, askAt] : null, endsAskingText, wakeupLine, continueLine, Boolean(time), used, !!a.unmanaged, members]);
+  if (time && prevCard?._childrenSignature === sig) {
+    const prevClock = prevCard._clockEl || prevCard.querySelector('[data-clock]');
+    if (prevClock) {
+      prevCard._clockEl = prevClock;
+      if (prevClock.textContent !== time.text) prevClock.textContent = time.text;
+    }
+  }
   const el = memoChildren(h('button.ov-card', {
     type: 'button', dataset: { state: stateClass, attention: String(a.attention || 0), run: a.run, host: a.hostID || '', ...(time?.stuck ? { stuck: '' } : {}) },
     title: `${title}\n${where}${a.cwd ? '\n' + a.cwd : ''}\n点击切到这个 Agent 的终端`,
     'aria-keyshortcuts': shortcut ? String(shortcut) : undefined,
     onclick: () => choose(a),
     oncontextmenu: (e) => { e.preventDefault(); cardMenu(e.clientX, e.clientY, a, ws, title); },
-  }), ctx.prevCards.get(agentKey(a)), sig, () => {
-    const clockEl = time ? h('div.ov-clock', { dataset: { clock: '' } }, time.text) : null;
+  }), prevCard, sig, () => {
+    const clockEl = time ? h('div.ov-clock', { key: 'clock', dataset: { clock: '' } }, time.text) : null;
     // The tick gets the node on the page: a kept card keeps its own nodes.
     // Read the latest agent from the card's `_x` (which morph updates before
     // the memoized-children short-circuit) so memoized clock nodes never go stale.
     if (clockEl) {
       clockEl._x = {
         tick: (now, node) => {
-          const latest = node.closest('.ov-card')?._x?.agent;
+          const cardEl = node._card || node.closest('.ov-card');
+          const latest = cardEl?._x?.agent;
           if (!latest) return;
           const next = cardClock(latest, now), text = next?.text || '';
           if (node.textContent !== text) node.textContent = text;
-          node.closest('.ov-card')?.toggleAttribute('data-stuck', !!next?.stuck);
+          cardEl.toggleAttribute('data-stuck', !!next?.stuck);
         },
       };
     }

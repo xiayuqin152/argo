@@ -156,6 +156,46 @@ func keySeq(seen map[string]int, key string) string {
 	return key + "-" + strconv.Itoa(n)
 }
 
+var (
+	activityBrowserLabels = map[string]string{
+		"grant": "授权", "revoke": "撤销授权", "open": "打开页面", "navigate": "导航",
+		"hard_reload":  "硬刷新（忽略缓存）",
+		"current_page": "复用当前页", "tab_limit": "标签达上限，复用最久未用页", "same_url": "复用同一页面",
+		"use":      "切换标签",
+		"takeover": "用户接管", "release": "交还控制", "download_start": "开始下载",
+		"download_complete": "下载完成", "download_failed": "下载失败", "download_cancel": "取消下载",
+	}
+	activityHostedStatusLabels = map[string]string{
+		"delivered": "已发送", "pending": "等待发送", "discarded": "已停止发送", "cancelled": "已取消",
+	}
+	activityNotifyStatuses = map[string]string{
+		"pending": "待投递", "sent": "已送达", "failed": "发送失败", "expired": "已过期",
+	}
+)
+
+func (f activityFilter) wantsType(typ string) bool {
+	return len(f.Types) == 0 || f.Types[typ]
+}
+
+// inTimeWindow reports whether at could survive filterActivityEvents's [From, To]
+// and cursor timestamp checks. Equal-timestamp cursor matches stay included so
+// keySeq assigns identical suffixes before ID tie-breaking.
+func (f activityFilter) inTimeWindow(at time.Time) bool {
+	if at.IsZero() {
+		return false
+	}
+	if !f.From.IsZero() && at.Before(f.From) {
+		return false
+	}
+	if !f.To.IsZero() && at.After(f.To) {
+		return false
+	}
+	if f.HasCursor && at.UnixNano() > f.Cursor.At {
+		return false
+	}
+	return true
+}
+
 // collectRunEvents 把一个团队视图里的现有记录展开成时间线事件。
 //
 // 事件身份（ID）只由记录自身的稳定字段决定，不用记录在有界窗口里的下标：
@@ -165,6 +205,16 @@ func keySeq(seen map[string]int, key string) string {
 // 「时间 + 内容」的内容指纹，并对同指纹重复按出现序号去重，序号按指纹
 // 分组而非按位置，因此新事件追加、旧事件滑出都不改写留存事件的 id。
 func collectRunEvents(v teamView) []activityEvent {
+	return collectRunEventsFiltered(v, activityFilter{})
+}
+
+func collectRunEventsFiltered(v teamView, f activityFilter) []activityEvent {
+	if f.WS != "" && v.WS != f.WS {
+		return nil
+	}
+	if f.Run != "" && v.Run != f.Run {
+		return nil
+	}
 	out := make([]activityEvent, 0, len(v.UserTurns)+len(v.Changes)+len(v.Checkout)+len(v.Asks)+len(v.Effects))
 	sessionTarget := activityTarget{Kind: "session", WS: v.WS, Run: v.Run, Terminal: v.Terminal}
 	seen := map[string]int{} // 稳定指纹 → 已出现次数，与数组下标解耦
@@ -173,7 +223,7 @@ func collectRunEvents(v teamView) []activityEvent {
 		return v.Run + "/" + typ + "/" + keySeq(seen, stableKey(append([]string{typ}, keyParts...)...))
 	}
 	push := func(id string, at time.Time, typ, text string) {
-		if at.IsZero() {
+		if !f.inTimeWindow(at) {
 			return
 		}
 		out = append(out, activityEvent{
@@ -183,70 +233,85 @@ func collectRunEvents(v teamView) []activityEvent {
 	}
 	// 用户消息：优先用原生记录 id（Claude uuid / Codex item id）；缺失时
 	// 退回时间+文本指纹，而不是数组下标。
-	for _, t := range v.UserTurns {
-		if t.At.IsZero() {
-			continue
+	if f.wantsType(activityMessage) {
+		for _, t := range v.UserTurns {
+			if !f.inTimeWindow(t.At) {
+				continue
+			}
+			id := t.NativeID
+			if id == "" {
+				id = keySeq(seen, stableKey("message", t.At.UTC().Format(time.RFC3339Nano), t.Text))
+			}
+			push("m/"+id, t.At, activityMessage, t.Text)
 		}
-		id := t.NativeID
-		if id == "" {
-			id = keySeq(seen, stableKey("message", t.At.UTC().Format(time.RFC3339Nano), t.Text))
-		}
-		push("m/"+id, t.At, activityMessage, t.Text)
 	}
 	// 工具调用：Process 的 steps 块保留每个原生动作的时间与成败；消息块
 	// 已由 UserTurns 承载，这里只取步骤，避免重复。id 由时间+文本指纹决定。
-	for _, item := range v.Process {
-		if item.Type != "steps" {
-			continue
-		}
-		for _, st := range item.Steps {
-			if st.Time.IsZero() {
+	if f.wantsType(activityTool) {
+		for _, item := range v.Process {
+			if item.Type != "steps" {
 				continue
 			}
-			id := eventID("t", st.Time.UTC().Format(time.RFC3339Nano), st.Text)
-			out = append(out, activityEvent{
-				ID: id, At: st.Time, Type: activityTool, WS: v.WS,
-				Run: v.Run, Terminal: v.Terminal, Agent: v.Title, Text: clipActivityText(st.Text),
-				Failed: st.Failed, Target: sessionTarget,
-			})
+			for _, st := range item.Steps {
+				if !f.inTimeWindow(st.Time) {
+					continue
+				}
+				id := eventID("t", st.Time.UTC().Format(time.RFC3339Nano), st.Text)
+				out = append(out, activityEvent{
+					ID: id, At: st.Time, Type: activityTool, WS: v.WS,
+					Run: v.Run, Terminal: v.Terminal, Agent: v.Title, Text: clipActivityText(st.Text),
+					Failed: st.Failed, Target: sessionTarget,
+				})
+			}
 		}
 	}
 	// 文件改动：每条带绝对路径，点回直接打开文件。id 由时间+路径+改动类型
 	// 指纹决定，同一文件多次编辑因时间不同而各自稳定。
-	for _, f := range v.Changes {
-		if f.At.IsZero() || f.Path == "" {
-			continue
+	if f.wantsType(activityChange) {
+		for _, c := range v.Changes {
+			if c.Path == "" || !f.inTimeWindow(c.At) {
+				continue
+			}
+			id := eventID("c", c.At.UTC().Format(time.RFC3339Nano), c.Path, c.Kind)
+			out = append(out, activityEvent{
+				ID: id, At: c.At, Type: activityChange, WS: v.WS, Run: v.Run,
+				Terminal: v.Terminal, Agent: v.Title, Text: clipActivityText(c.Path), Path: c.Path, Kind: c.Kind,
+				Target: activityTarget{Kind: "file", WS: v.WS, Path: c.Path},
+			})
 		}
-		id := eventID("c", f.At.UTC().Format(time.RFC3339Nano), f.Path, f.Kind)
-		out = append(out, activityEvent{
-			ID: id, At: f.At, Type: activityChange, WS: v.WS, Run: v.Run,
-			Terminal: v.Terminal, Agent: v.Title, Text: clipActivityText(f.Path), Path: f.Path, Kind: f.Kind,
-			Target: activityTarget{Kind: "file", WS: v.WS, Path: f.Path},
-		})
 	}
 	// 提交、切分支、重置等 checkout 通知（review 的 reflog 观察，内存留存）。
-	for _, n := range v.Checkout {
-		text := n.Repo
-		if n.Commit != "" {
-			text = strings.TrimSpace(n.Commit + " " + text)
+	if f.wantsType(activityGit) {
+		for _, n := range v.Checkout {
+			if !f.inTimeWindow(n.At) {
+				continue
+			}
+			text := n.Repo
+			if n.Commit != "" {
+				text = strings.TrimSpace(n.Commit + " " + text)
+			}
+			push("g/"+n.ID, n.At, activityGit, text)
 		}
-		push("g/"+n.ID, n.At, activityGit, text)
 	}
 	// 提问与权限请求。
-	for _, a := range v.Asks {
-		push("a/"+a.QuestionID, a.At, activityAsk, a.Text)
+	if f.wantsType(activityAsk) {
+		for _, a := range v.Asks {
+			push("a/"+a.QuestionID, a.At, activityAsk, a.Text)
+		}
 	}
 	// 外部或不可逆命令：id 由时间+文本+类型指纹决定，不随 Effects 窗口滑动改号。
-	for _, e := range v.Effects {
-		if e.At.IsZero() {
-			continue
+	if f.wantsType(activityEffect) {
+		for _, e := range v.Effects {
+			if !f.inTimeWindow(e.At) {
+				continue
+			}
+			id := eventID("e", e.At.UTC().Format(time.RFC3339Nano), e.Text, e.Kind)
+			out = append(out, activityEvent{
+				ID: id, At: e.At, Type: activityEffect, WS: v.WS, Run: v.Run,
+				Terminal: v.Terminal, Agent: v.Title, Text: clipActivityText(e.Text), Kind: e.Kind,
+				Failed: e.Failed, Target: sessionTarget,
+			})
 		}
-		id := eventID("e", e.At.UTC().Format(time.RFC3339Nano), e.Text, e.Kind)
-		out = append(out, activityEvent{
-			ID: id, At: e.At, Type: activityEffect, WS: v.WS, Run: v.Run,
-			Terminal: v.Terminal, Agent: v.Title, Text: clipActivityText(e.Text), Kind: e.Kind,
-			Failed: e.Failed, Target: sessionTarget,
-		})
 	}
 	return out
 }
@@ -277,17 +342,9 @@ func collectApprovalEvents(approvals []agentApprovalView) []activityEvent {
 }
 
 func collectBrowserEvents(records []browser.AuditEvent) []activityEvent {
-	labels := map[string]string{
-		"grant": "授权", "revoke": "撤销授权", "open": "打开页面", "navigate": "导航",
-		"hard_reload":  "硬刷新（忽略缓存）",
-		"current_page": "复用当前页", "tab_limit": "标签达上限，复用最久未用页", "same_url": "复用同一页面",
-		"use":      "切换标签",
-		"takeover": "用户接管", "release": "交还控制", "download_start": "开始下载",
-		"download_complete": "下载完成", "download_failed": "下载失败", "download_cancel": "取消下载",
-	}
 	out := make([]activityEvent, 0, len(records))
 	for _, e := range records {
-		text := strings.TrimSpace(labels[e.Action] + " " + e.Tab + " " + e.Origin)
+		text := strings.TrimSpace(activityBrowserLabels[e.Action] + " " + e.Tab + " " + e.Origin)
 		agent := e.Run
 		if agent == "" {
 			agent = "浏览器用户"
@@ -313,7 +370,7 @@ func collectHostedDeliveryEvents(items []terminalWake) []activityEvent {
 		if at.IsZero() {
 			at = it.CreatedAt
 		}
-		verb := map[string]string{"delivered": "已发送", "pending": "等待发送", "discarded": "已停止发送", "cancelled": "已取消"}[it.Status]
+		verb := activityHostedStatusLabels[it.Status]
 		host := it.Destination.Host
 		if host == "" {
 			host = "外部会话"
@@ -335,13 +392,10 @@ func collectHostedDeliveryEvents(items []terminalWake) []activityEvent {
 // The body is not shown: the title already names the workspace and Agent,
 // and the history page is where the sent content is inspected.
 func collectNotifyEvents(window notify.HistoryWindow) []activityEvent {
-	statuses := map[string]string{
-		"pending": "待投递", "sent": "已送达", "failed": "发送失败", "expired": "已过期",
-	}
 	out := make([]activityEvent, 0, len(window.Records))
 	for _, r := range window.Records {
 		text := "通知外发 · " + r.TargetName + "：" + r.Payload.Title
-		if label := statuses[r.Status]; label != "" && r.Status != "sent" {
+		if label := activityNotifyStatuses[r.Status]; label != "" && r.Status != "sent" {
 			text += "（" + label + "）"
 		}
 		agent := r.TargetName
@@ -517,13 +571,12 @@ func (s *Server) activityTimeline(w http.ResponseWriter, r *http.Request) {
 		Query: q.Get("q"), Limit: limit, Cursor: cursor, HasCursor: q.Get("cursor") != "",
 	}
 
-	terms, err := s.agentCardTerminals()
-	if err != nil {
-		fail(w, err)
-		return
-	}
+	wantRun := filter.wantsType(activityMessage) || filter.wantsType(activityTool) || filter.wantsType(activityChange) ||
+		filter.wantsType(activityGit) || filter.wantsType(activityAsk) || filter.wantsType(activityEffect)
+	wantTool := filter.wantsType(activityTool)
+
 	var events []activityEvent
-	if s.wakes != nil {
+	if filter.wantsType(activityEffect) && s.wakes != nil {
 		items, err := s.wakes.snapshot()
 		if err != nil {
 			fail(w, err)
@@ -531,28 +584,39 @@ func (s *Server) activityTimeline(w http.ResponseWriter, r *http.Request) {
 		}
 		events = append(events, collectHostedDeliveryEvents(items)...)
 	}
-	for run, info := range terms {
-		if filter.WS != "" && info.WS != filter.WS {
-			continue
-		}
-		if filter.Run != "" && run != filter.Run {
-			continue
-		}
-		v, err := s.agents.teamWithProcess(run, info.ID)
+	if wantRun {
+		terms, pid, err := s.agentCardTerminalsWithPID()
 		if err != nil {
-			if errors.Is(err, errNoAgent) {
+			fail(w, err)
+			return
+		}
+		wait := time.Now().Add(firstLoadWait)
+		for run, info := range terms {
+			if filter.WS != "" && info.WS != filter.WS {
 				continue
 			}
-			continue // 一个读不出的运行不能挡住其他运行的时间线
+			if filter.Run != "" && run != filter.Run {
+				continue
+			}
+			if !s.agents.ensureLoadedBy(run, wait) {
+				continue // a cold transcript load runs in the background
+			}
+			v, _, err := s.agents.teamWithInfo(run, info.ID, &info, pid, wantTool)
+			if err != nil {
+				if errors.Is(err, errNoAgent) {
+					continue
+				}
+				continue // 一个读不出的运行不能挡住其他运行的时间线
+			}
+			events = append(events, collectRunEventsFiltered(v, filter)...)
 		}
-		events = append(events, collectRunEvents(v)...)
 	}
 	// Agent 审批卡片：来自落盘审计，独立于存活终端（已结束 run 的审批仍在）。
 	// run/ws 过滤复用同一套纯函数，这里只按时间窗取数。
-	if s.approvals != nil {
+	if filter.wantsType(activityApproval) && s.approvals != nil {
 		events = append(events, collectApprovalEvents(s.approvals.inWindow(from, to))...)
 	}
-	if s.BrowserAudit != nil {
+	if filter.wantsType(activityBrowser) && s.BrowserAudit != nil {
 		records, err := s.BrowserAudit(from, to)
 		if err != nil {
 			fail(w, err)
@@ -560,7 +624,7 @@ func (s *Server) activityTimeline(w http.ResponseWriter, r *http.Request) {
 		}
 		events = append(events, collectBrowserEvents(records)...)
 	}
-	if s.UpstreamAudit != nil {
+	if filter.wantsType(activityUpstream) && s.UpstreamAudit != nil {
 		records, err := s.UpstreamAudit(from, to)
 		if err != nil {
 			fail(w, err)
@@ -568,11 +632,11 @@ func (s *Server) activityTimeline(w http.ResponseWriter, r *http.Request) {
 		}
 		events = append(events, collectUpstreamEvents(records)...)
 	}
-	if s.NotifyHistory != nil {
+	if filter.wantsType(activityNotify) && s.NotifyHistory != nil {
 		events = append(events, collectNotifyEvents(s.NotifyHistory(from, to))...)
 	}
-	sortActivityEvents(events)
 	events = filterActivityEvents(events, filter)
+	sortActivityEvents(events)
 	page, next := pageActivityEvents(events, limit)
 	if page == nil {
 		page = []activityEvent{}

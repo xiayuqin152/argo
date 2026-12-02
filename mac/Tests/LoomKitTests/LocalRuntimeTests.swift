@@ -1005,6 +1005,94 @@ final class LocalRuntimeStarterTests: XCTestCase {
         XCTAssertEqual(healthFail, .needsStart(likelyNeedsDaemonStart: false))
     }
 
+    func testSteadyStateProbeSkipsSubprocessAndFallsBackOnIncarnationTokenOrHealthChange() async throws {
+        final class StateBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var incarnation: LocalRuntimeProcessIncarnation?
+            var healthOK = true
+            func getIncarnation() -> LocalRuntimeProcessIncarnation? {
+                lock.lock(); defer { lock.unlock() }; return incarnation
+            }
+            func setIncarnation(_ v: LocalRuntimeProcessIncarnation?) {
+                lock.lock(); incarnation = v; lock.unlock()
+            }
+            func isHealthOK() -> Bool {
+                lock.lock(); defer { lock.unlock() }; return healthOK
+            }
+            func setHealthOK(_ v: Bool) {
+                lock.lock(); healthOK = v; lock.unlock()
+            }
+        }
+
+        let fixture = try RuntimeFixture()
+        let paths = fixture.paths()
+        try fixture.makeToken(paths, token: "tok-v1")
+        let box = StateBox()
+        let initial = LocalRuntimeProcessIncarnation(pid: 12_345, startSec: 1_760_000_000, startUsec: 123_456)
+        box.setIncarnation(initial)
+
+        let runner = RecordingRunner { call in
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(
+                    exitCode: 0,
+                    stdout: statusJSON(running: true, verified: true, port: 34567, build: 10),
+                    stderr: "")
+            }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "unexpected \(call.arguments)")
+        }
+        let healthProbe: LocalRuntimeStarter.HealthProbe = { _, _ in
+            box.isHealthOK() ? Health.Info(capabilities: ["serve.local"]) : nil
+        }
+        let incProbe: LocalRuntimeStarter.ProcessIncarnationProbe = { pid in
+            guard let cur = box.getIncarnation(), Int(cur.pid) == pid else { return nil }
+            return cur
+        }
+
+        // First probe has no cache -> runs full `argo status --json` once and captures incarnation.
+        let first = try await LocalRuntimeStarter.probeSteadyState(
+            cached: nil, paths: paths, runner: runner, healthProbe: healthProbe,
+            baseEnvironment: [:], incarnationProbe: incProbe)
+        XCTAssertEqual(runner.snapshot.count, 1)
+        XCTAssertEqual(first.verified?.incarnation, initial)
+
+        // Steady state: matching incarnation, token, and health -> ZERO subprocess invocations.
+        let steady = try await LocalRuntimeStarter.probeSteadyState(
+            cached: first.verified, paths: paths, runner: runner, healthProbe: healthProbe,
+            baseEnvironment: [:], incarnationProbe: incProbe)
+        XCTAssertEqual(runner.snapshot.count, 1, "steady-state probe must not spawn argo status --json")
+        XCTAssertEqual(steady.endpoint.port, 34567)
+        XCTAssertEqual(steady.endpoint.token, "tok-v1")
+
+        // PID reuse (different start timestamp on same PID) -> falls back to full `argo status --json`.
+        let reused = LocalRuntimeProcessIncarnation(pid: 12_345, startSec: 1_760_000_999, startUsec: 0)
+        box.setIncarnation(reused)
+        let afterReuse = try await LocalRuntimeStarter.probeSteadyState(
+            cached: steady.verified, paths: paths, runner: runner, healthProbe: healthProbe,
+            baseEnvironment: [:], incarnationProbe: incProbe)
+        XCTAssertEqual(runner.snapshot.count, 2, "PID reuse must trigger full status verification")
+        XCTAssertEqual(afterReuse.verified?.incarnation, reused)
+
+        // Token rotation -> falls back to full `argo status --json` and picks up new token.
+        try fixture.makeToken(paths, token: "tok-v2")
+        let afterRotate = try await LocalRuntimeStarter.probeSteadyState(
+            cached: afterReuse.verified, paths: paths, runner: runner, healthProbe: healthProbe,
+            baseEnvironment: [:], incarnationProbe: incProbe)
+        XCTAssertEqual(runner.snapshot.count, 3, "token rotation must trigger full status verification")
+        XCTAssertEqual(afterRotate.endpoint.token, "tok-v2")
+
+        // Health failure -> falls back to full `argo status --json` (and throws health error).
+        box.setHealthOK(false)
+        do {
+            _ = try await LocalRuntimeStarter.probeSteadyState(
+                cached: afterRotate.verified, paths: paths, runner: runner, healthProbe: healthProbe,
+                baseEnvironment: [:], incarnationProbe: incProbe)
+            XCTFail("expected health failure")
+        } catch let error as LocalRuntimeError {
+            if case .health = error {} else { XCTFail("expected health error, got \(error)") }
+        }
+        XCTAssertEqual(runner.snapshot.count, 4, "health failure must fall back to full status verification")
+    }
+
 }
 
 final class LocalShellPathHydratorTests: XCTestCase {

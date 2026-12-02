@@ -43,6 +43,20 @@ type ledgerSyncCache struct {
 // freezes on the run's exit cutoff.
 const exitFlushGrace = 5 * time.Second
 
+type runtimeFileCache struct {
+	valid bool
+	path  string
+	stamp string
+	rt    model.Runtime
+}
+
+type statuslineFileCache struct {
+	valid  bool
+	path   string
+	stamp  string
+	status usage.Status
+}
+
 // runState keeps one run's parsed native state between polls, so each poll
 // reads only the records appended since the previous one.
 type runState struct {
@@ -51,14 +65,16 @@ type runState struct {
 	codex   *codexCollector
 	claude *claudeSession
 	// external tasks the main agents launched, by task id
-	launches   []externalLaunch
-	external   map[string]*externalTask
-	hooks      hookLog
-	tasks      taskMembers
-	telemetry  telemetryLog
-	autoInputs autoInputCache
-	ledger     ledgerSyncCache
-	rebound    time.Time // last Codex process re-check for a /new
+	launches        []externalLaunch
+	external        map[string]*externalTask
+	hooks           hookLog
+	tasks           taskMembers
+	telemetry       telemetryLog
+	autoInputs      autoInputCache
+	ledger          ledgerSyncCache
+	runtimeCache    runtimeFileCache
+	statuslineCache statuslineFileCache
+	rebound         time.Time // last Codex process re-check for a /new
 	// exitCutoff is runtime.Exited + exitFlushGrace for an ended managed run;
 	// once past the cutoff (or after hitting a post-cutoff record), nativeFrozen
 	// freezes native transcript/subagent/workflow disk reads so a later manual
@@ -298,6 +314,70 @@ func (loader *Loader) load(m model.Manifest, keep bool) (model.Snapshot, bool) {
 	return s, ok
 }
 
+func (st *runState) readLaunchRuntimeCached(m model.Manifest) (model.Runtime, error) {
+	dir, err := store.Dir(m.ID)
+	if err != nil {
+		st.runtimeCache = runtimeFileCache{}
+		return store.ReadLaunchRuntime(m)
+	}
+	path := filepath.Join(dir, "runtime.json")
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		st.runtimeCache = runtimeFileCache{}
+		if errors.Is(statErr, os.ErrNotExist) {
+			return model.Runtime{}, os.ErrNotExist
+		}
+		return store.ReadLaunchRuntime(m)
+	}
+	stamp := taskFileStamp(info)
+	if st.runtimeCache.valid && st.runtimeCache.path == path && st.runtimeCache.stamp == stamp {
+		if st.runtimeCache.rt.LaunchID != m.LaunchID {
+			return model.Runtime{}, os.ErrNotExist
+		}
+		return st.runtimeCache.rt, nil
+	}
+	st.runtimeCache = runtimeFileCache{}
+	rt, err := store.ReadWrapperProcess(m.ID)
+	if err != nil {
+		return model.Runtime{}, err
+	}
+	if after, err := os.Stat(path); err == nil && taskFileStamp(after) == stamp {
+		st.runtimeCache = runtimeFileCache{valid: true, path: path, stamp: stamp, rt: rt}
+	}
+	if rt.LaunchID != m.LaunchID {
+		return model.Runtime{}, os.ErrNotExist
+	}
+	return rt, nil
+}
+
+func (st *runState) applyStatuslineCached(m model.Manifest, u *model.Usage, now time.Time) {
+	dir, err := store.Dir(m.ID)
+	if err != nil {
+		st.statuslineCache = statuslineFileCache{}
+		return
+	}
+	path := filepath.Join(dir, usage.StatusFile)
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		st.statuslineCache = statuslineFileCache{}
+		return
+	}
+	stamp := taskFileStamp(info)
+	if st.statuslineCache.valid && st.statuslineCache.path == path && st.statuslineCache.stamp == stamp {
+		usage.ApplyStatus(st.statuslineCache.status, u, now)
+		return
+	}
+	st.statuslineCache = statuslineFileCache{}
+	var status usage.Status
+	if store.Read(m.ID, usage.StatusFile, &status) != nil {
+		return
+	}
+	if after, err := os.Stat(path); err == nil && taskFileStamp(after) == stamp {
+		st.statuslineCache = statuslineFileCache{valid: true, path: path, stamp: stamp, status: status}
+	}
+	usage.ApplyStatus(status, u, now)
+}
+
 func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, member string) (model.Snapshot, map[string]TaskMeta, bool) {
 	if m.Demo {
 		return Demo(m), nil, true
@@ -329,7 +409,7 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 		s.Agents[0].ID = "main"
 	}
 	files := fileRevision(m)
-	runtime, runtimeErr := store.ReadLaunchRuntime(m)
+	runtime, runtimeErr := state.readLaunchRuntimeCached(m)
 	var exitCutoff time.Time
 	if runtimeErr == nil && runtime.Exited != nil && !runtime.Exited.IsZero() {
 		exitCutoff = runtime.Exited.Add(exitFlushGrace)
@@ -360,7 +440,7 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 		return model.Snapshot{}, nil, false
 	}
 	if m.Profile.Engine == "claude" {
-		usage.Apply(m, &s.Agents[0].Usage, time.Now())
+		state.applyStatuslineCached(m, &s.Agents[0].Usage, time.Now())
 	}
 	markQuota(&s.Agents[0], m.Profile.Engine)
 	if state.rebuild {
@@ -405,13 +485,20 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 				s.Agents[i].Background = nil
 			}
 			cleanEnd := runtime.EndReason == "" || runtime.EndReason == model.EndExit || runtime.EndReason == model.EndUserClose
+			prevStatus := s.Agents[0].Status
 			switch {
 			case runtime.ExitCode != nil && *runtime.ExitCode != 0:
 				s.Agents[0].Status = model.Failed
-			case cleanEnd && !s.Agents[0].PTYInterrupted && (s.Agents[0].Status == model.Done || s.Agents[0].Status == model.Complete):
+				if !runtime.Exited.IsZero() && runtime.Exited.After(s.Agents[0].StatusAt) {
+					s.Agents[0].StatusAt = *runtime.Exited
+				}
+			case cleanEnd && !s.Agents[0].PTYInterrupted && (prevStatus == model.Done || prevStatus == model.Complete):
 				s.Agents[0].Status = model.Complete
 			default:
 				s.Agents[0].Status = model.Stopped
+				if !runtime.Exited.IsZero() && runtime.Exited.After(s.Agents[0].StatusAt) && (!cleanEnd || prevStatus != model.Unknown || s.Agents[0].PTYInterrupted) {
+					s.Agents[0].StatusAt = *runtime.Exited
+				}
 			}
 			// A Workflow run without a summary died with the CLI (FT99-01).
 			for i := range s.Workflows {

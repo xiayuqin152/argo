@@ -1,13 +1,19 @@
 package review
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/store"
 )
 
 func numbered(n int, edit map[int]string) string {
@@ -263,7 +269,283 @@ func TestTouchedMarksReadOnlyTheirFiles(t *testing.T) {
 			t.Errorf("the private index is not limited to the commented files: %s", line)
 		}
 	}
-	if diffs != 2 {
-		t.Errorf("%d diffs for 2 files:\n%s", diffs, b)
+	if diffs != 1 {
+		t.Errorf("%d diffs for 2 files (want 1 batched diff):\n%s", diffs, b)
+	}
+}
+
+func TestBatchedChangedHunksMatchesSingleFileEdgeCases(t *testing.T) {
+	e := newTestEnv(t)
+	files := []string{
+		"plain.go",
+		"unchanged.go",
+		"dir with space/my b/file.txt",
+		`quoted "name".txt`,
+		"中文文件.txt",
+		"binary.dat",
+		"deleted.txt",
+		"empty-deleted.txt",
+	}
+	for _, p := range files {
+		abs := filepath.Join(e.repo, filepath.FromSlash(p))
+		switch p {
+		case "binary.dat":
+			write(t, abs, "a\x00b\nline 2\n")
+		case "empty-deleted.txt":
+			write(t, abs, "")
+		default:
+			write(t, abs, numbered(6, nil))
+		}
+	}
+	run(t, e.repo, "add", "-A")
+	run(t, e.repo, "commit", "-qm", "edge cases")
+	base := run(t, e.repo, "rev-parse", "HEAD")
+
+	// Modify a subset: plain edit, space+b/ edit, quoted edit, UTF-8 edit, binary edit, deletions.
+	write(t, filepath.Join(e.repo, "plain.go"), numbered(6, map[int]string{2: "edited 2"}))
+	write(t, filepath.Join(e.repo, filepath.FromSlash("dir with space/my b/file.txt")), numbered(6, map[int]string{4: "edited 4"}))
+	write(t, filepath.Join(e.repo, `quoted "name".txt`), numbered(6, map[int]string{5: "edited 5"}))
+	write(t, filepath.Join(e.repo, "中文文件.txt"), numbered(6, map[int]string{1: "已改"}))
+	write(t, filepath.Join(e.repo, "binary.dat"), "a\x00b\nchanged\n")
+	if err := os.Remove(filepath.Join(e.repo, "deleted.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(e.repo, "empty-deleted.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	env, done, err := sentIndex(ctx, e.repo, base, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+
+	gotBatch := changedHunksBatch(ctx, e.repo, env, base, files)
+	for _, p := range files {
+		want, err := changedHunks(ctx, e.repo, env, base, p)
+		if err != nil {
+			t.Fatalf("single changedHunks(%q): %v", p, err)
+		}
+		got, ok := gotBatch[p]
+		if !ok {
+			t.Fatalf("batch missing path %q", p)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("path %q: batch=%+v want=%+v", p, got, want)
+		}
+	}
+}
+
+func TestHttpSentDeduplicatesRepoInAndNotesCacheObservesDiskUpdate(t *testing.T) {
+	e := newTestEnv(t)
+	write(t, filepath.Join(e.repo, "a.go"), numbered(20, nil))
+	run(t, e.repo, "add", "a.go")
+	run(t, e.repo, "commit", "-qm", "a.go")
+
+	var ids []string
+	for line := 1; line <= 8; line++ {
+		var n Note
+		if code := e.do(t, "POST", "/api/review/notes", map[string]any{
+			"ws": e.ws.ID, "repo": e.repo, "path": "a.go",
+			"startLine": line, "endLine": line, "body": fmt.Sprintf("note %d", line),
+		}, &n); code != http.StatusCreated {
+			t.Fatalf("create note %d: %d", line, code)
+		}
+		ids = append(ids, n.ID)
+	}
+	if code := e.do(t, "POST", "/api/review/notes/send", map[string]any{
+		"ws": e.ws.ID, "ids": ids, "mode": "fix", "requestId": "dedup-req",
+		"to": map[string]any{"run": "run-dedup"},
+	}, nil); code != 200 {
+		t.Fatalf("send: %d", code)
+	}
+	if code := e.do(t, "POST", "/api/review/notes/send/confirm", map[string]any{
+		"ws": e.ws.ID, "requestId": "dedup-req",
+	}, nil); code != 200 {
+		t.Fatalf("confirm: %d", code)
+	}
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin, logPath := t.TempDir(), filepath.Join(t.TempDir(), "git.log")
+	write(t, filepath.Join(bin, "git"), "#!/bin/sh\necho \"$*\" >> "+logPath+"\nexec "+realGit+" \"$@\"\n")
+	os.Chmod(filepath.Join(bin, "git"), 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	var sum SentSummary
+	if code := e.do(t, "GET", "/api/review/sent?"+q("ws", e.ws.ID, "run", "run-dedup"), nil, &sum); code != 200 {
+		t.Fatalf("sent: %d", code)
+	}
+	if sum.Total != 8 || sum.Unchanged != 8 {
+		t.Fatalf("unexpected sent summary: %+v", sum)
+	}
+	b, _ := os.ReadFile(logPath)
+	toplevels := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if strings.Contains(line, "--show-toplevel") {
+			toplevels++
+		}
+	}
+	if toplevels != 1 {
+		t.Fatalf("expected 1 toplevel check for 8 notes in 1 repo, got %d:\n%s", toplevels, b)
+	}
+
+	// Verify Notes cache serves repeated FixedBy calls and observes external on-disk updates.
+	list1, err := e.svc.Notes.FixedBy("run-dedup")
+	if err != nil || len(list1) != 8 {
+		t.Fatalf("FixedBy #1: len=%d err=%v", len(list1), err)
+	}
+	key := RepoKey(e.repo)
+	e.svc.Notes.mu.Lock()
+	_, cached := e.svc.Notes.cache[key]
+	e.svc.Notes.mu.Unlock()
+	if !cached {
+		t.Fatal("expected Notes cache to hold parsed repo notes")
+	}
+	// External rewrite on disk (different size/content) must be observed immediately.
+	notesPath := e.svc.Notes.file(key)
+	raw, err := os.ReadFile(notesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedRaw := strings.Replace(string(raw), `"note 1"`, `"note 1 externally updated"`, 1)
+	if err := os.WriteFile(notesPath, []byte(updatedRaw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	list2, err := e.svc.Notes.FixedBy("run-dedup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawUpdate bool
+	for _, n := range list2 {
+		if len(n.Messages) > 0 && n.Messages[0].Body == "note 1 externally updated" {
+			sawUpdate = true
+		}
+	}
+	if !sawUpdate {
+		t.Fatal("Notes cache did not observe external on-disk update")
+	}
+}
+
+func TestHttpFilesAgentReusesWorktreeIndexOnce(t *testing.T) {
+	e := newTestEnv(t)
+	now := time.Now().UTC()
+	runID := "run-shared-idx"
+	m := model.Manifest{Version: 1, ID: runID, CWD: e.repo, Created: now.Add(-time.Minute)}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	baseCommit, err := snapshotCommit(context.Background(), e.repo, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(runID, "review-base.json", agentBases{
+		AgentBase: AgentBase{Repo: e.repo, Commit: baseCommit, At: now.Add(-30 * time.Second), Why: BaseStart},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(e.repo, "agent_file.go"), "package main\n")
+	fakeSnapshots(t, map[string]model.Snapshot{
+		runID: {Agents: []model.Agent{{
+			Status:    model.Active,
+			UserTurns: []model.Entry{{Time: now.Add(-20 * time.Second)}},
+			Seen:      now,
+			Changes:   []model.Change{{Path: filepath.Join(e.repo, "agent_file.go"), At: now}},
+		}}},
+	})
+
+	orig := worktreeIndexFn
+	var calls int
+	var createdIdx string
+	worktreeIndexFn = func(ctx context.Context, repo string, maxFileSize int64) (string, func(), error) {
+		calls++
+		idx, done, err := orig(ctx, repo, maxFileSize)
+		createdIdx = idx
+		return idx, done, err
+	}
+	t.Cleanup(func() { worktreeIndexFn = orig })
+
+	var resp filesResponse
+	if code := e.do(t, "GET", "/api/review/files?"+q("ws", e.ws.ID, "repo", e.repo, "kind", KindAgent, "run", runID), nil, &resp); code != 200 {
+		t.Fatalf("httpFiles: %d", code)
+	}
+	if calls != 1 {
+		t.Fatalf("WorktreeIndex called %d times in one httpFiles?kind=agent request, want 1", calls)
+	}
+	if len(resp.Files) != 1 || resp.Files[0].Path != "agent_file.go" {
+		t.Fatalf("unexpected files: %+v", resp.Files)
+	}
+	if createdIdx != "" {
+		if _, err := os.Stat(createdIdx); !os.IsNotExist(err) {
+			t.Fatalf("temp worktree index %s was not cleaned up: %v", createdIdx, err)
+		}
+	}
+}
+
+func TestBatchedChangedHunksIgnoresMnemonicAndNoPrefixGitConfig(t *testing.T) {
+	cases := []struct {
+		name   string
+		config [][2]string
+	}{
+		{name: "mnemonicPrefix", config: [][2]string{{"diff.mnemonicPrefix", "true"}}},
+		{name: "noprefix", config: [][2]string{{"diff.noprefix", "true"}}},
+		{name: "both", config: [][2]string{{"diff.mnemonicPrefix", "true"}, {"diff.noprefix", "true"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t)
+			files := []string{"first.go", "second.go", "untouched.go"}
+			for _, f := range files {
+				write(t, filepath.Join(e.repo, f), numbered(6, nil))
+			}
+			run(t, e.repo, "add", "first.go", "second.go", "untouched.go")
+			run(t, e.repo, "commit", "-qm", "prefix-test")
+			for _, kv := range tc.config {
+				run(t, e.repo, "config", kv[0], kv[1])
+			}
+
+			ids := map[string]string{}
+			var allIDs []string
+			for _, f := range files {
+				var n Note
+				if code := e.do(t, "POST", "/api/review/notes", map[string]any{
+					"ws": e.ws.ID, "repo": e.repo, "path": f,
+					"startLine": 3, "endLine": 3, "body": "fix " + f,
+				}, &n); code != http.StatusCreated {
+					t.Fatalf("create note %s: %d", f, code)
+				}
+				ids[f] = n.ID
+				allIDs = append(allIDs, n.ID)
+			}
+			if code := e.do(t, "POST", "/api/review/notes/send", map[string]any{
+				"ws": e.ws.ID, "ids": allIDs, "mode": "fix", "requestId": "prefix-" + tc.name,
+				"to": map[string]any{"run": "run-prefix"},
+			}, nil); code != 200 {
+				t.Fatalf("send: %d", code)
+			}
+			if code := e.do(t, "POST", "/api/review/notes/send/confirm", map[string]any{
+				"ws": e.ws.ID, "requestId": "prefix-" + tc.name,
+			}, nil); code != 200 {
+				t.Fatalf("confirm: %d", code)
+			}
+
+			write(t, filepath.Join(e.repo, "first.go"), numbered(6, map[int]string{3: "line 3 edited"}))
+			write(t, filepath.Join(e.repo, "second.go"), numbered(6, map[int]string{3: "line 3 edited"}))
+
+			var list []Note
+			if code := e.do(t, "GET", "/api/review/notes?"+q("ws", e.ws.ID, "repo", e.repo), nil, &list); code != 200 {
+				t.Fatalf("list: %d", code)
+			}
+			got := map[string]string{}
+			for _, n := range list {
+				got[n.Path] = n.Touched
+			}
+			if got["first.go"] != TouchedYes || got["second.go"] != TouchedYes || got["untouched.go"] != TouchedNo {
+				t.Fatalf("touched under %s = %v, want first=changed second=changed untouched=unchanged", tc.name, got)
+			}
+		})
 	}
 }

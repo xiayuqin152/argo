@@ -229,6 +229,7 @@ func (s *Server) claimResume(run string, body resumeClaim) (resumeResult, error)
 		return resumeResult{Reason: d.reason, Error: id, RetryAfterMS: d.retryAfter.Milliseconds(), Message: msg}, nil
 	}
 	profile := e.manifest.Profile
+	session := providers.BindExplicit(e.manifest).SessionID
 	rev := shortRevision(e.snap.Revision)
 	var text string
 	if len(e.snap.Agents) > 0 {
@@ -291,7 +292,11 @@ func (s *Server) claimResume(run string, body resumeClaim) (resumeResult, error)
 			return resumeResult{}, err
 		}
 		q.mu.Lock()
-		t := target{run: run, info: info, view: state.View{State: result.State, StateStartedAt: result.At}, rev: rev, engine: profile.Engine}
+		t := target{run: run, info: info, view: state.View{State: result.State, StateStartedAt: result.At}, rev: rev, engine: profile.Engine, session: session}
+		if noHooks(profile.Engine) {
+			t.prompt = providers.ComposerKind(profile)
+			t.name = firstText(profile.Name, profile.Command)
+		}
 		if q.heldNow() {
 			q.mu.Unlock()
 			s.queue.release(run, q)
@@ -299,17 +304,18 @@ func (s *Server) claimResume(run string, body resumeClaim) (resumeResult, error)
 		}
 		if why := userFirst(q, t, now); why != "" {
 			res := resumeResult{Reason: "queued", Error: id, Message: why}
-			drain := nextLive(q.doc.Items) >= 0 && !q.interrupting
+			drain := nextLive(q.doc.Items) >= 0 && !q.interrupting && !q.switchingModel && !q.starting
 			var n int
+			var queueChanged bool
 			if drain {
-				n, err = s.resumeWithQueue(q, t)
+				n, queueChanged, err = s.resumeWithQueueTracked(q, t)
 			}
 			q.mu.Unlock()
 			s.queue.release(run, q)
 			if drain {
 				res = recordQueuedResume(e, id, now, n, err)
 			}
-			if res.Sent {
+			if res.Sent || queueChanged {
 				s.queue.changed(run, map[string]ptyd.Info{run: info})
 			}
 			return res, nil
@@ -382,7 +388,13 @@ func (s *Server) claimResume(run string, body resumeClaim) (resumeResult, error)
 // that needs the run lock. The caller records the claim after releasing q.
 // Native accepted counts as received input; unknown never consumes the claim.
 func (s *Server) resumeWithQueue(q *runQueue, t target) (int, error) {
+	n, _, err := s.resumeWithQueueTracked(q, t)
+	return n, err
+}
+
+func (s *Server) resumeWithQueueTracked(q *runQueue, t target) (int, bool, error) {
 	n := 0
+	changed := false
 	var err error
 	for {
 		i := nextLive(q.doc.Items) // parked messages (BG68-01) wait for the user
@@ -395,8 +407,23 @@ func (s *Server) resumeWithQueue(q *runQueue, t target) (int, error) {
 			break
 		}
 		if it.Native == nil && it.DeliveryUnknown == "" {
-			var handled bool
-			handled, err = s.queue.native(t.run, q, t, it)
+			var handled, nChanged bool
+			handled, nChanged, err = s.queue.nativeDeliver(t.run, q, t, it)
+			if nChanged {
+				changed = true
+			}
+			if errors.Is(err, errWakeOrigin) {
+				// Pre-delivery session mismatch (isNotSent) was already rolled back
+				// and must keep the queued item for a later recovery; only a
+				// post-handoff mismatch discards it.
+				if !isNotSent(err) {
+					changed = true
+					if derr := s.queue.discardSession(t.run, q, it, err); derr != nil {
+						err = errors.Join(err, derr)
+					}
+				}
+				break
+			}
 			if err != nil {
 				break
 			}
@@ -415,15 +442,56 @@ func (s *Server) resumeWithQueue(q *runQueue, t target) (int, error) {
 				continue
 			}
 		}
+		notice := q.doc.Notice
 		if err = s.queue.write(q, t, it); err != nil {
+			if errors.Is(err, errWakeOrigin) {
+				// Pre-delivery session mismatch (isNotSent) was already rolled back
+				// and must keep the queued item for a later recovery; only a
+				// post-handoff mismatch discards it.
+				if !isNotSent(err) {
+					changed = true
+					if derr := s.queue.discardSession(t.run, q, it, err); derr != nil {
+						err = errors.Join(err, derr)
+					}
+				}
+				break
+			}
+			if errors.Is(err, errAgentInputUnknown) {
+				changed = true
+				q.markUnknown(it, err)
+				err = errors.Join(err, q.save(t.run))
+				break
+			}
+			if err == errPasted {
+				changed = true
+				break
+			}
+			if q.doc.Notice != notice {
+				changed = true
+				if saveErr := q.save(t.run); saveErr != nil {
+					err = errors.Join(err, saveErr)
+					break
+				}
+			}
+			var noEnter errNoEnter
+			if errors.As(err, &noEnter) {
+				changed = true
+				n++
+				err = q.completePTY(t.run, it, false, noEnter.msg)
+				if err != nil || it.Submit {
+					break
+				}
+				continue
+			}
 			break
 		}
+		changed = true
 		n++
 		if err = q.completePTY(t.run, it, true, ""); err != nil || it.Submit {
 			break
 		}
 	}
-	return n, err
+	return n, changed, err
 }
 
 // recordQueuedResume preserves the same per-error mark, cooldown and count

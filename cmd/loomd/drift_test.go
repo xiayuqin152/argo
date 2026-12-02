@@ -6,10 +6,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
 	"loom/internal/checkpoints"
+	"loom/internal/procid"
 	"loom/internal/ptyd"
 	"loom/internal/server"
 	"loom/internal/workspace"
@@ -217,5 +222,131 @@ func TestRestorePreviewRefusesWhenAgentsCannotBeRead(t *testing.T) {
 	}
 	if _, err := f.checkpoints.PlanRestore(ws.ID, cp.Checkpoint.ID, "", nil); err == nil || !strings.Contains(err.Error(), "读不到 Agent 状态") {
 		t.Fatalf("PlanRestore with ptyd down: %v", err)
+	}
+}
+
+// GFSC-03: repeated liveWrapperPIDs polls over historical exited runs must hit
+// the stat-stamp cache with zero runtime.json re-reads while immediately
+// picking up restored/relaunched historical runs and newly created runtime.json.
+func TestLiveWrapperPIDsStatStampCache(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	privateDirs(t)
+	root, err := store.Root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	exitedAt := time.Now().Add(-time.Hour).UTC()
+	const histCount = 40
+	for i := 0; i < histCount; i++ {
+		id := filepath.Base(t.TempDir()) + "-hist"
+		if err := store.Create(model.Manifest{Version: 1, ID: id, Created: exitedAt}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Write(id, "runtime.json", model.Runtime{PID: 999999, ProcessStart: "old", Exited: &exitedAt}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Historical run without runtime.json yet.
+	noRT := "run-no-runtime"
+	if err := store.Create(model.Manifest{Version: 1, ID: noRT, Created: exitedAt}); err != nil {
+		t.Fatal(err)
+	}
+	// Historical exited run that will later be restored/relaunched.
+	restorable := "run-restorable"
+	if err := store.Create(model.Manifest{Version: 1, ID: restorable, Created: exitedAt}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(restorable, "runtime.json", model.Runtime{PID: 999998, ProcessStart: "old", Exited: &exitedAt}); err != nil {
+		t.Fatal(err)
+	}
+	// One live wrapper (using our own process identity for a guaranteed live PID).
+	selfPID := os.Getpid()
+	selfStart := procid.Start(selfPID)
+	if selfStart == "" {
+		t.Fatal("procid.Start(self) returned empty")
+	}
+	liveRun := "run-live"
+	if err := store.Create(model.Manifest{Version: 1, ID: liveRun, Created: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(liveRun, "runtime.json", model.Runtime{PID: selfPID, ProcessStart: selfStart}); err != nil {
+		t.Fatal(err)
+	}
+
+	var reads atomic.Int64
+	origRead := readWrapperRuntime
+	readWrapperRuntime = func(id string) (model.Runtime, error) {
+		reads.Add(1)
+		return origRead(id)
+	}
+	t.Cleanup(func() { readWrapperRuntime = origRead })
+
+	// First scan populates the cache for existing runtime.json files (histCount + restorable + liveRun);
+	// noRT has no runtime.json and must not invoke ReadWrapperProcess at all.
+	pids := liveWrapperPIDs()
+	if len(pids) != 1 || pids[0] != selfPID {
+		t.Fatalf("first liveWrapperPIDs = %v, want [%d]", pids, selfPID)
+	}
+	if got := reads.Load(); got != histCount+2 {
+		t.Fatalf("first scan reads = %d, want %d", got, histCount+2)
+	}
+
+	// Repeated ticks perform zero runtime.json disk reads.
+	reads.Store(0)
+	for i := 0; i < 5; i++ {
+		pids = liveWrapperPIDs()
+		if len(pids) != 1 || pids[0] != selfPID {
+			t.Fatalf("cached liveWrapperPIDs[%d] = %v, want [%d]", i, pids, selfPID)
+		}
+	}
+	if got := reads.Load(); got != 0 {
+		t.Fatalf("steady-state ticks performed %d runtime.json reads, want 0", got)
+	}
+
+	// Atomically replacing restorable's runtime.json (relaunch of historical run)
+	// must invalidate its cache entry immediately.
+	if err := store.Write(restorable, "runtime.json", model.Runtime{PID: selfPID, ProcessStart: selfStart}); err != nil {
+		t.Fatal(err)
+	}
+	pids = liveWrapperPIDs()
+	if len(pids) != 2 {
+		t.Fatalf("after relaunch liveWrapperPIDs = %v, want 2 live pids", pids)
+	}
+	if got := reads.Load(); got != 1 {
+		t.Fatalf("relaunch scan reads = %d, want 1", got)
+	}
+
+	// Newly appearing runtime.json in previously absent run must be detected immediately.
+	reads.Store(0)
+	if err := store.Write(noRT, "runtime.json", model.Runtime{PID: selfPID, ProcessStart: selfStart}); err != nil {
+		t.Fatal(err)
+	}
+	pids = liveWrapperPIDs()
+	if len(pids) != 3 {
+		t.Fatalf("after runtime appearance liveWrapperPIDs = %v, want 3 live pids", pids)
+	}
+	if got := reads.Load(); got != 1 {
+		t.Fatalf("appearance scan reads = %d, want 1", got)
+	}
+
+	// Removing a run directory prunes it from the cache.
+	if err := os.RemoveAll(filepath.Join(root, noRT)); err != nil {
+		t.Fatal(err)
+	}
+	pids = liveWrapperPIDs()
+	if len(pids) != 2 {
+		t.Fatalf("after removal liveWrapperPIDs = %v, want 2 live pids", pids)
+	}
+	wrapperRuntimes.mu.Lock()
+	_, stillCached := wrapperRuntimes.entries[filepath.Join(root, noRT, "runtime.json")]
+	wrapperRuntimes.mu.Unlock()
+	if stillCached {
+		t.Fatal("deleted run directory was not pruned from wrapperRuntimes cache")
 	}
 }

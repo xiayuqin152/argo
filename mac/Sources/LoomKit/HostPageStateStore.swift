@@ -72,6 +72,14 @@ public final class HostPageStateStore {
     private let manager: FileManager
     private let diagnostics: ShellDiagnostics
     private let lock = NSLock()
+    private struct CachedDoc {
+        let doc: [String: Any]
+        let stat: RegularFileStat
+    }
+    private var cache: [UUID: CachedDoc] = [:]
+    private(set) var diskReads = 0
+    private(set) var cacheHits = 0
+    private(set) var compactions = 0
 
     public init(directory: URL? = nil, fileManager: FileManager = .default, diagnostics: ShellDiagnostics = .shared) {
         self.manager = fileManager
@@ -90,9 +98,19 @@ public final class HostPageStateStore {
     }
 
     /// The stored document at the current version, or why there is none.
+    /// Caller must hold `lock`.
     func load(_ hostID: UUID) -> (State, [String: Any]) {
         let url = fileURL(hostID)
+        let currentStat = RegularFileStat.read(path: url.path)
+        if let entry = cache[hostID] {
+            if let currentStat, entry.stat == currentStat {
+                cacheHits += 1
+                return (.current, entry.doc)
+            }
+            cache[hostID] = nil
+        }
         guard manager.fileExists(atPath: url.path) else { return (.absent, [:]) }
+        diskReads += 1
         guard let data = try? Data(contentsOf: url) else { return (.unreadable, [:]) }
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let version = HostLayoutSanitizer.int(object["version"]), version >= 1,
@@ -109,6 +127,9 @@ public final class HostPageStateStore {
             n += 1
         }
         doc["version"] = Self.version
+        if let currentStat {
+            cache[hostID] = CachedDoc(doc: doc, stat: currentStat)
+        }
         return (.current, doc)
     }
 
@@ -168,23 +189,53 @@ public final class HostPageStateStore {
             if let rec = keys[w.key] as? [String: Any], let at = (rec["at"] as? NSNumber)?.int64Value, at > w.at { continue }
             keys[w.key] = ["at": NSNumber(value: w.at), "value": w.value.map { $0 as Any } ?? NSNull()]
         }
-        guard let dropped = Self.compact(&keys, keep: Set(writes.map(\.key)), now: now) else { return false }
-        if dropped > 0 {
-            let message = "页面状态副本已满，丢掉了 \(dropped) 个最久没用的工作区记录（最近关闭、恢复提示）；页面本地仍保留它们。"
-            if diagnostics.note(message) { NSLog("Argo: %@", message) }
-        }
+        let keep = Set(writes.map(\.key))
+        Self.pruneExpiredTombstones(&keys, keep: keep, now: now)
         var doc = loaded
         doc["version"] = Self.version
         doc["hostID"] = hostID.uuidString.lowercased()
         doc["keys"] = keys
-        guard let data = try? JSONSerialization.data(withJSONObject: doc, options: [.sortedKeys]), data.count <= Self.maxBytes else { return false }
+        let data: Data
+        if keys.count <= Self.maxKeys,
+           let fastData = try? JSONSerialization.data(withJSONObject: doc, options: [.sortedKeys]),
+           fastData.count <= Self.maxBytes - 4_096 {
+            data = fastData
+        } else {
+            compactions += 1
+            guard let dropped = Self.compact(&keys, keep: keep, now: now) else { return false }
+            if dropped > 0 {
+                let message = "页面状态副本已满，丢掉了 \(dropped) 个最久没用的工作区记录（最近关闭、恢复提示）；页面本地仍保留它们。"
+                if diagnostics.note(message) { NSLog("Argo: %@", message) }
+            }
+            doc["keys"] = keys
+            guard let encoded = try? JSONSerialization.data(withJSONObject: doc, options: [.sortedKeys]),
+                  encoded.count <= Self.maxBytes else { return false }
+            data = encoded
+        }
+        let url = fileURL(hostID)
         do {
             try manager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try data.write(to: fileURL(hostID), options: [.atomic])
-            try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL(hostID).path)
+            try data.write(to: url, options: [.atomic])
+            try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            if let stat = RegularFileStat.read(path: url.path) {
+                cache[hostID] = CachedDoc(doc: doc, stat: stat)
+            } else {
+                cache[hostID] = nil
+            }
             return !rejected
         } catch {
+            cache[hostID] = nil
             return false
+        }
+    }
+
+    private static func pruneExpiredTombstones(_ keys: inout [String: Any], keep: Set<String>, now: Int64) {
+        for (k, v) in keys {
+            guard let rec = v as? [String: Any],
+                  rec["value"] is NSNull,
+                  !keep.contains(k) else { continue }
+            let at = (rec["at"] as? NSNumber)?.int64Value ?? 0
+            if now - at > tombstoneMs { keys[k] = nil }
         }
     }
 
@@ -200,7 +251,7 @@ public final class HostPageStateStore {
         func size(_ k: String, _ v: Any) -> Int {
             ((try? JSONSerialization.data(withJSONObject: [k: v], options: [.sortedKeys]))?.count ?? 0) + 1
         }
-        for (k, v) in keys where tomb(v) && !keep.contains(k) && now - at(v) > tombstoneMs { keys[k] = nil }
+        pruneExpiredTombstones(&keys, keep: keep, now: now)
         // Each entry's own encoding; the document around them stays far below the slack.
         var total = keys.reduce(0) { $0 + size($1.key, $1.value) }
         let budget = maxBytes - 4_096

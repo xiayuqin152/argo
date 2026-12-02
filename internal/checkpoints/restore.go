@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 
 	"loom/internal/gitx"
 	"loom/internal/imageinfo"
@@ -600,10 +602,38 @@ func (s *Service) restoreRepos(ctx context.Context, cp Checkpoint, plans []RepoP
 	}
 	for _, rp := range plans {
 		commit := commits[rp.Path]
-		if len(rp.Rewrite) > 0 {
-			if _, err := s.restoreFiles(ctx, rp.Path, commit, rp.Rewrite); err != nil {
+		// Execute deletions first so path-type replacements (file <-> directory)
+		// clear conflicting files before git restore recreates directories or
+		// files at the same paths.
+		failedDeletes := map[string]bool{}
+		for _, f := range rp.Delete {
+			if err := os.Remove(f.Path); err != nil {
+				failedDeletes[f.Rel] = true
+				failures = append(failures, Failure{Repo: rp.Root, Path: f.Path, Rel: f.Rel, Err: err.Error()})
+				continue
+			}
+			deleted = append(deleted, f)
+		}
+		readyRewrite := make([]FileChange, 0, len(rp.Rewrite))
+		for _, f := range rp.Rewrite {
+			if blockedByFailedDelete(f.Rel, failedDeletes) {
+				failures = append(failures, Failure{Repo: rp.Root, Path: f.Path, Rel: f.Rel, Err: "冲突路径未能删除，无法恢复此文件"})
+				continue
+			}
+			if info, err := os.Lstat(f.Path); err == nil && info.IsDir() {
+				if _, gitErr := os.Lstat(filepath.Join(f.Path, ".git")); gitErr != nil {
+					if err := removeEmptyTree(f.Path); err != nil {
+						failures = append(failures, Failure{Repo: rp.Root, Path: f.Path, Rel: f.Rel, Err: err.Error()})
+						continue
+					}
+				}
+			}
+			readyRewrite = append(readyRewrite, f)
+		}
+		if len(readyRewrite) > 0 {
+			if _, err := s.restoreFiles(ctx, rp.Path, commit, readyRewrite); err != nil {
 				// Report per file rather than one opaque failure.
-				for _, f := range rp.Rewrite {
+				for _, f := range readyRewrite {
 					if e := s.restoreOne(ctx, rp.Path, commit, f.Rel); e != nil {
 						failures = append(failures, Failure{Repo: rp.Root, Path: f.Path, Rel: f.Rel, Err: e.Error()})
 					} else {
@@ -611,18 +641,48 @@ func (s *Service) restoreRepos(ctx context.Context, cp Checkpoint, plans []RepoP
 					}
 				}
 			} else {
-				rewritten = append(rewritten, rp.Rewrite...)
+				rewritten = append(rewritten, readyRewrite...)
 			}
-		}
-		for _, f := range rp.Delete {
-			if err := os.Remove(f.Path); err != nil {
-				failures = append(failures, Failure{Repo: rp.Root, Path: f.Path, Rel: f.Rel, Err: err.Error()})
-				continue
-			}
-			deleted = append(deleted, f)
 		}
 	}
 	return rewritten, deleted, failures
+}
+
+func blockedByFailedDelete(rel string, failedDeletes map[string]bool) bool {
+	if len(failedDeletes) == 0 {
+		return false
+	}
+	for i := 0; i < len(rel); i++ {
+		if rel[i] == '/' && failedDeletes[rel[:i]] {
+			return true
+		}
+	}
+	return false
+}
+
+// removeEmptyTree removes root and any empty subdirectories beneath it
+// bottom-up, refusing to delete non-directory entries (including symlinks).
+func removeEmptyTree(root string) error {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, e := range entries {
+		p := filepath.Join(root, e.Name())
+		if !e.IsDir() {
+			return fmt.Errorf("目录 %s 非空（仍有 %s）", filepath.Base(root), e.Name())
+		}
+		if err := removeEmptyTree(p); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(root); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // literalSpec makes a repository-relative path a literal pathspec. Every
@@ -1068,6 +1128,7 @@ func (s *Service) dropUnrecorded(ctx context.Context, plans []RepoPlan, pre Chec
 		if !ok {
 			continue
 		}
+		rewriteInfos := make([]os.FileInfo, len(rp.Rewrite))
 		rewriteErrs := make([]error, len(rp.Rewrite))
 		deleteErrs := make([]error, len(rp.Delete))
 		var need []string
@@ -1080,7 +1141,8 @@ func (s *Service) dropUnrecorded(ctx context.Context, plans []RepoPlan, pre Chec
 			need = append(need, rel)
 		}
 		for j, f := range rp.Rewrite {
-			_, err := os.Lstat(f.Path)
+			info, err := os.Lstat(f.Path)
+			rewriteInfos[j] = info
 			rewriteErrs[j] = err
 			if err == nil {
 				addNeed(f.Rel)
@@ -1101,20 +1163,11 @@ func (s *Service) dropUnrecorded(ctx context.Context, plans []RepoPlan, pre Chec
 				return err
 			}
 		}
-		keep := rp.Rewrite[:0]
-		for j, f := range rp.Rewrite {
-			statErr := rewriteErrs[j]
-			switch {
-			case statErr == nil && !recorded[f.Rel]:
-				rp.Skipped = append(rp.Skipped, SkippedFile{Repo: rp.Name, Path: f.Path, Rel: f.Rel, Reason: reason})
-			case statErr != nil && !errors.Is(statErr, os.ErrNotExist):
-				rp.Skipped = append(rp.Skipped, SkippedFile{Repo: rp.Name, Path: f.Path, Rel: f.Rel, Reason: "无法确认当前内容，恢复不会改动它"})
-			default:
-				keep = append(keep, f) // absent now: restoring it is undoable by deletion
-			}
-		}
-		rp.Rewrite = keep
-		keep = rp.Delete[:0]
+		// Filter deletions first so we know which blocking files/subtrees are
+		// verified recorded and confirmed for deletion when evaluating file <-> dir
+		// replacements in rp.Rewrite.
+		deletedSet := make(map[string]bool, len(rp.Delete))
+		keepDel := rp.Delete[:0]
 		for j, f := range rp.Delete {
 			statErr := deleteErrs[j]
 			switch {
@@ -1125,13 +1178,99 @@ func (s *Service) dropUnrecorded(ctx context.Context, plans []RepoPlan, pre Chec
 			case statErr != nil:
 				rp.Skipped = append(rp.Skipped, SkippedFile{Repo: rp.Name, Path: f.Path, Rel: f.Rel, Reason: "无法确认当前内容，恢复不会改动它"})
 			default:
-				keep = append(keep, f)
+				keepDel = append(keepDel, f)
+				deletedSet[f.Rel] = true
 			}
 		}
-		rp.Delete = keep
+		rp.Delete = keepDel
+		keepRew := rp.Rewrite[:0]
+		for j, f := range rp.Rewrite {
+			statInfo := rewriteInfos[j]
+			statErr := rewriteErrs[j]
+			switch {
+			case statErr == nil && recorded[f.Rel]:
+				// Recorded blob, symlink, or gitlink (160000 commit).
+				keepRew = append(keepRew, f)
+			case statErr == nil && statInfo.IsDir():
+				// File-to-directory replacement (not a gitlink): safe only when
+				// every existing non-directory entry beneath f.Path is in
+				// deletedSet, so removing the emptied directory loses no
+				// unrecorded or out-of-scope content.
+				if dirEntriesAllDeleted(rp.Path, f.Path, deletedSet) {
+					keepRew = append(keepRew, f)
+				} else {
+					rp.Skipped = append(rp.Skipped, SkippedFile{Repo: rp.Name, Path: f.Path, Rel: f.Rel, Reason: reason})
+				}
+			case statErr == nil:
+				rp.Skipped = append(rp.Skipped, SkippedFile{Repo: rp.Name, Path: f.Path, Rel: f.Rel, Reason: reason})
+			case errors.Is(statErr, syscall.ENOTDIR):
+				// Directory-to-file replacement: an ancestor is currently a
+				// regular file/symlink. Safe only when that blocking ancestor is
+				// verified recorded and scheduled in deletedSet.
+				if ancestor, ok := blockingNonDirAncestor(rp.Path, f.Rel); ok && deletedSet[ancestor] {
+					keepRew = append(keepRew, f)
+				} else {
+					rp.Skipped = append(rp.Skipped, SkippedFile{Repo: rp.Name, Path: f.Path, Rel: f.Rel, Reason: "无法确认当前内容，恢复不会改动它"})
+				}
+			case statErr != nil && !errors.Is(statErr, os.ErrNotExist):
+				rp.Skipped = append(rp.Skipped, SkippedFile{Repo: rp.Name, Path: f.Path, Rel: f.Rel, Reason: "无法确认当前内容，恢复不会改动它"})
+			default:
+				keepRew = append(keepRew, f) // absent now: restoring it is undoable by deletion
+			}
+		}
+		rp.Rewrite = keepRew
 		sortSkipped(rp.Skipped)
 	}
 	return nil
+}
+
+// blockingNonDirAncestor returns the repo-relative slash path of the first
+// ancestor of rel that exists as a non-directory (regular file or symlink).
+func blockingNonDirAncestor(repoRoot, rel string) (string, bool) {
+	for i := 0; i < len(rel); i++ {
+		if rel[i] != '/' {
+			continue
+		}
+		anc := rel[:i]
+		info, err := os.Lstat(filepath.Join(repoRoot, filepath.FromSlash(anc)))
+		if err != nil {
+			return "", false
+		}
+		if !info.IsDir() {
+			return anc, true
+		}
+	}
+	return "", false
+}
+
+// dirEntriesAllDeleted reports whether every existing non-directory entry
+// beneath dirPath is present in deletedSet (and no embedded .git directory or
+// unreadable subtree exists beneath dirPath).
+func dirEntriesAllDeleted(repoRoot, dirPath string, deletedSet map[string]bool) bool {
+	errNotDeleted := errors.New("not deleted")
+	err := filepath.WalkDir(dirPath, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p == dirPath {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return errNotDeleted
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(repoRoot, p)
+		if err != nil {
+			return err
+		}
+		if !deletedSet[filepath.ToSlash(rel)] {
+			return errNotDeleted
+		}
+		return nil
+	})
+	return err == nil
 }
 
 // Compare is a two-ref diff from a checkpoint snapshot to the current working

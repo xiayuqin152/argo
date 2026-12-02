@@ -45,8 +45,9 @@ func newTap(s *Stream, ack bool) *tap {
 
 func (tp *tap) run() {
 	defer close(tp.done)
+	buf := make([]byte, frameMax)
 	for {
-		data, ev, err := tp.s.Next()
+		data, ev, err := tp.s.NextInto(buf)
 		tp.mu.Lock()
 		if err != nil {
 			tp.err = err
@@ -69,14 +70,15 @@ func (tp *tap) run() {
 				tp.mu.Unlock()
 				return
 			}
-			tp.prefixes = append(tp.prefixes, data)
+			tp.prefixes = append(tp.prefixes, append([]byte(nil), data...))
 			tp.expect = 0
 		} else {
 			tp.total += int64(len(data))
 			tp.sinceSnap += int64(len(data))
 			tp.tail = append(tp.tail, data...)
 			if len(tp.tail) > tapKeep {
-				tp.tail = append([]byte(nil), tp.tail[len(tp.tail)-tapKeep/2:]...)
+				n := copy(tp.tail, tp.tail[len(tp.tail)-tapKeep/2:])
+				tp.tail = tp.tail[:n]
 			}
 		}
 		tp.mu.Unlock()
@@ -558,7 +560,7 @@ func TestAttachWithNoSafeCheckpointWaitsForBoundary(t *testing.T) {
 	term.replay.Write(live)
 	term.vt.Feed(live)
 	term.vt.Prune(term.replay.Start())
-	term.cond.Broadcast()
+	term.notifyAllLocked()
 	term.mu.Unlock()
 	var snapshot Event
 	for {
@@ -613,7 +615,7 @@ func TestAttachWithNoSafeCheckpointDeliversExit(t *testing.T) {
 					term.vt.Prune(term.replay.Start())
 					p = p[n:]
 				}
-				term.cond.Broadcast()
+				term.notifyAllLocked()
 			}
 			if !tc.resync {
 				feed()
@@ -673,7 +675,7 @@ func TestAttachWithNoSafeCheckpointDeliversExit(t *testing.T) {
 			term.outputDone = true // this fixture represents a fully drained exit
 			term.queueLocked(Event{Type: "exit", Code: &code})
 			term.closedClients = tc.removed
-			term.cond.Broadcast()
+			term.notifyAllLocked()
 			term.mu.Unlock()
 			viewer.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
 			for {
@@ -796,7 +798,7 @@ func TestResyncWithNoCheckpointWithholdsSnapshot(t *testing.T) {
 		term.vt.Prune(term.replay.Start())
 		p = p[n:]
 	}
-	term.cond.Broadcast()
+	term.notifyAllLocked()
 	term.mu.Unlock()
 	viewer.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
 	if _, _, err := ReadFrame(viewer); err == nil {
@@ -810,7 +812,7 @@ func TestResyncWithNoCheckpointWithholdsSnapshot(t *testing.T) {
 	term.replay.Write(live)
 	term.vt.Feed(live)
 	term.vt.Prune(term.replay.Start())
-	term.cond.Broadcast()
+	term.notifyAllLocked()
 	term.mu.Unlock()
 	var snapshot Event
 	for {
@@ -890,7 +892,7 @@ func TestViewerReadyWaitsForRealSnapshot(t *testing.T) {
 		term.vt.Prune(term.replay.Start())
 		p = p[n:]
 	}
-	term.cond.Broadcast()
+	term.notifyAllLocked()
 	term.mu.Unlock()
 	viewer.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
 	if _, _, err := ReadFrame(viewer); err == nil {
@@ -904,7 +906,7 @@ func TestViewerReadyWaitsForRealSnapshot(t *testing.T) {
 	term.replay.Write(live)
 	term.vt.Feed(live)
 	term.vt.Prune(term.replay.Start())
-	term.cond.Broadcast()
+	term.notifyAllLocked()
 	term.mu.Unlock()
 	for {
 		kind, data, err := ReadFrame(viewer)

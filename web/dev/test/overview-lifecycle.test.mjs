@@ -65,14 +65,14 @@ async function fixture(t, { hosts = 1, all = false } = {}) {
   const entries = Array.from({ length: hosts }, (_, i) => ({ id: `host-${i}`, name: `Host ${i}`, state: 'online' }));
   const app = { hostID: entries[0].id, wsId: 'ws', ws: { id: 'ws' }, settings: {},
     workspaces: [{ id: 'ws', name: 'Workspace', projectId: 'project', roots: [] }], projects: [{ id: 'project', name: 'Project' }] };
-  const state = { read: null, title: 'initial', failTerminals: false };
+  const state = { read: null, terminalsRead: null, title: 'initial', failTerminals: false };
   const calls = [], counts = new Map(), errors = [];
   context.console = { ...console, warn: e => errors.push(e), error: e => errors.push(e) };
   const card = hostID => ({ run: 'same-run', title: state.title, ws: 'ws', state: 'working', profile: 'Codex',
     stateStartedAt: '2026-11-17T00:00:00Z', hostID });
   const apiFor = hostID => ({
     agents: async (_ws, options) => { calls.push({ kind: 'agents', hostID, options }); return state.read ? state.read(hostID, options) : [card(hostID)]; },
-    terminals: async (_ws, _ctx, options) => { calls.push({ kind: 'terminals', hostID, options }); if (state.failTerminals) throw new Error('fixture terminal failure'); return []; },
+    terminals: async (_ws, _ctx, options) => { calls.push({ kind: 'terminals', hostID, options }); if (state.failTerminals) throw new Error('fixture terminal failure'); return state.terminalsRead ? state.terminalsRead(hostID, options) : []; },
   });
   const noop = () => {};
   const stubs = {
@@ -138,11 +138,13 @@ test('a hidden overview coalesces updates until one fresh visible snapshot', asy
   const ticks = f.clock.intervals(); await f.clock.advance(2000); assert.equal(f.clock.intervals() - ticks, 2);
 });
 
-for (const mode of ['close', 'hide']) test(`${mode} stops queued hosts and secondary terminal reads from an old batch`, async t => {
+for (const mode of ['close', 'hide']) test(`${mode} stops queued hosts from an old batch`, async t => {
   const f = await fixture(t, { hosts: 6, all: true }), reply = deferred();
   f.state.read = () => reply.promise;
   f.overview.openOverview(); await flush();
-  assert.equal(f.calls.length, 4, 'existing host concurrency bounds the first batch');
+  assert.equal(f.calls.filter(call => call.kind === 'agents').length, 4, 'existing host concurrency bounds the first batch');
+  assert.equal(f.calls.filter(call => call.kind === 'terminals').length, 4, 'agents and terminals start concurrently per active host');
+  assert.equal(new Set(f.calls.map(call => call.hostID)).size, 4, 'queued hosts 5 and 6 have not started');
   const before = f.snapshot();
   if (mode === 'close') f.overview.closeOverview({ restore: false }); else f.hide(true);
   reply.resolve([f.card('old')]); await flush();
@@ -198,11 +200,11 @@ for (const mode of ['close', 'hide']) test(`${mode} then immediate return waits 
   f.overview.openOverview(); await flush();
   if (mode === 'close') { f.overview.closeOverview({ restore: false }); f.overview.openOverview(); }
   else { f.hide(true); f.hide(false); }
-  await flush(); assert.equal(f.calls.length, 4, 'return does not overlap the unfinished batch');
+  await flush(); assert.equal(f.calls.length, 8, 'return does not overlap the unfinished batch (4 active hosts × 2 parallel reads)');
   f.state.read = null; f.state.title = 'fresh-return';
   reply.resolve([{ ...f.card('old'), title: 'obsolete-reply' }]); await flush();
-  assert.equal(f.calls.length, 16, 'four original Agent reads plus one new six-host snapshot');
-  assert.equal(f.calls.filter(call => call.kind === 'terminals').length, 6, 'old replies trigger no secondary reads');
+  assert.equal(f.calls.length, 20, 'four original active hosts (8 reads) plus one new six-host snapshot (12 reads)');
+  assert.equal(f.calls.filter(call => call.kind === 'terminals').length, 10, 'old batch started 4 concurrent terminal reads + 6 fresh terminal reads');
   assert.equal(f.document.querySelectorAll('.ov-card').length, 6);
   assert.doesNotMatch(f.document.querySelector('#overview').textContent, /obsolete-reply/);
   assert.ok(f.document.querySelectorAll('.ov-card').every(card => card.textContent.includes('fresh-return')));
@@ -230,6 +232,109 @@ test('in-flight timeout after close drains without reading the remaining hosts',
   f.overview.openOverview(); await flush();
   f.overview.closeOverview({ restore: false });
   await f.clock.advance(10000);
-  assert.equal(f.calls.length, 4, 'only the requests already started are allowed to finish');
+  assert.equal(new Set(f.calls.map(call => call.hostID)).size, 4, 'only the four hosts already started are allowed to finish');
+  assert.equal(f.calls.length, 8, 'only the requests already started are allowed to finish');
   assert.equal(f.viewTimers(), 0);
+});
+
+test('BUG-1: rapid 200ms agent events during a 300ms fetch never starve initial paint or follow-up refresh', async t => {
+  const f = await fixture(t);
+  let attempt = 0;
+  const first = deferred(), second = deferred();
+  f.state.read = (hostID) => {
+    attempt++;
+    if (attempt === 1) return first.promise;
+    if (attempt === 2) return second.promise;
+    return [f.card(hostID)];
+  };
+  f.overview.openOverview(); await flush();
+  assert.equal(attempt, 1);
+  // Fire agents event after 200ms while fetch #1 (300ms) is still in flight.
+  f.bus.emit('agents');
+  await f.clock.advance(200);
+  assert.equal(attempt, 1, 'in-flight fetch coalesces without starting a second concurrent read');
+  // Fetch #1 resolves at 300ms: MUST commit and paint instead of being discarded!
+  first.resolve([{ ...f.card('host-0'), title: 'first-paint' }]);
+  await flush();
+  assert.equal(f.document.querySelectorAll('.ov-card').length, 1, 'first fetch commits and paints cards');
+  assert.match(f.document.querySelector('.ov-card').textContent, /first-paint/);
+  assert.equal(attempt, 2, 'pending event triggers exactly one follow-up refresh');
+  second.resolve([{ ...f.card('host-0'), title: 'follow-up-paint' }]);
+  await flush();
+  assert.match(f.document.querySelector('.ov-card').textContent, /follow-up-paint/);
+  assert.equal(attempt, 2, 'no extra refresh after pending drains');
+});
+
+test('BUG-1: setHostScope cancels committing stale-scope in-flight responses', async t => {
+  const f = await fixture(t, { hosts: 2 });
+  const stale = deferred();
+  f.state.read = () => stale.promise;
+  f.overview.openOverview(); await flush();
+  const scopeSelect = f.document.querySelector('.ov-scope');
+  scopeSelect.value = 'all';
+  f.state.read = (hostID) => [{ ...f.card(hostID), title: `all-${hostID}` }];
+  scopeSelect._on?.change ? scopeSelect._on.change({ currentTarget: scopeSelect }) : scopeSelect.onchange?.({ currentTarget: scopeSelect });
+  stale.resolve([{ ...f.card('host-0'), title: 'stale-current-scope' }]);
+  await flush();
+  assert.doesNotMatch(f.document.querySelector('#overview').textContent, /stale-current-scope/);
+  assert.equal(f.document.querySelectorAll('.ov-card').length, 2, 'all-host scope commits both hosts cleanly');
+});
+
+test('r10-web-ov-03: 304 conditional responses skip re-render and local ticks do not storm healthy remote hosts', async t => {
+  const f = await fixture(t, { hosts: 3, all: true });
+  f.state.read = (hostID, options) => {
+    if (options?.conditional?.etag === `a-${hostID}`) return { notModified: true, etag: `a-${hostID}`, data: null };
+    return { notModified: false, etag: `a-${hostID}`, data: [f.card(hostID)] };
+  };
+  f.state.terminalsRead = (hostID, options) => {
+    if (options?.conditional?.etag === `t-${hostID}`) return { notModified: true, etag: `t-${hostID}`, data: null };
+    return { notModified: false, etag: `t-${hostID}`, data: [] };
+  };
+  f.overview.openOverview(); await flush();
+  assert.equal(f.document.querySelectorAll('.ov-card').length, 3);
+  const afterInitial = f.snapshot();
+  // Local 200ms agents tick in 全部主机 mode refreshes only the active host (host-0), not healthy remote hosts.
+  f.bus.emit('agents');
+  await f.clock.advance(200);
+  const newCalls = f.calls.slice(afterInitial.reads);
+  assert.deepEqual([...new Set(newCalls.map(c => c.hostID))], ['host-0'], 'healthy remote hosts are not hammered on 200ms local ticks');
+  assert.equal(newCalls.find(c => c.kind === 'agents').options.conditional.etag, 'a-host-0', 'sends cached agents ETag');
+  assert.equal(newCalls.find(c => c.kind === 'terminals').options.conditional.etag, 't-host-0', 'sends cached terminals ETag');
+  assert.equal(f.snapshot().renders - afterInitial.renders, 0, 'all-304 response skips render');
+});
+
+test('r10-web-ov-02: card memoChildren hits across 1s elapsed-time changes, seenEl reuses button, and filter typing skips cards scan', async t => {
+  const f = await fixture(t);
+  const startedAt = new Date(Date.now() - 12_000).toISOString();
+  let stateStartedAt = startedAt;
+  f.state.read = (hostID) => [
+    { ...f.card(hostID), run: 'work-1', state: 'working', stateStartedAt },
+    { ...f.card(hostID), run: 'done-1', state: 'done', unread: true, stateStartedAt: new Date(Date.now() - 60_000).toISOString() },
+  ];
+  f.overview.openOverview(); await flush();
+  const cardEl = f.document.querySelector('.ov-card[data-run="work-1"]');
+  const clockEl = cardEl.querySelector('[data-clock]');
+  const seenBtn = f.document.querySelector('.ov-seen');
+  assert.ok(cardEl && clockEl && seenBtn);
+  const firstClockText = clockEl.textContent;
+  // Advance card start time by 5s -> elapsed text changes, but card memoChildren MUST hit and patch clockEl in place!
+  stateStartedAt = new Date(Date.now() - 17_000).toISOString();
+  const before = f.snapshot();
+  f.bus.emit('agents');
+  await f.clock.advance(200);
+  assert.equal(f.document.querySelector('.ov-card[data-run="work-1"]'), cardEl, 'card button node is preserved');
+  assert.equal(cardEl.querySelector('[data-clock]'), clockEl, 'clock node is preserved by memoChildren hit');
+  assert.notEqual(clockEl.textContent, firstClockText, 'clock text updates in place');
+  assert.equal(f.document.querySelector('.ov-seen'), seenBtn, 'seen-all button is morphed in place instead of recreated');
+  assert.ok(f.snapshot().nodes - before.nodes < 40, 'memo hit avoids rebuilding card child trees');
+
+  // Typing a normal character in filterEl does not scan .ov-card DOM nodes.
+  const filterEl = f.document.querySelector('.ov-filter');
+  const bodyEl = f.document.querySelector('.ov-body');
+  let cardScans = 0;
+  const origQSA = bodyEl.querySelectorAll.bind(bodyEl);
+  bodyEl.querySelectorAll = (sel) => { if (sel === '.ov-card') cardScans++; return origQSA(sel); };
+  f.document.activeElement = filterEl;
+  f.dispatch(f.document, 'keydown', { key: 'a', target: filterEl, metaKey: false, ctrlKey: false, altKey: false, preventDefault() {}, stopPropagation() {} });
+  assert.equal(cardScans, 0, 'typing in filterEl skips cards() scan');
 });

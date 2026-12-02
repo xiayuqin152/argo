@@ -4,7 +4,7 @@ import { CODEX_RULES_NOTE, codexRulesPrompt } from './agent-kit-model.js';
 import { hoverImage, leaveImage } from './images.js';
 import { openLocalPath, pathRoutes } from './file-links.js';
 import { openPathMenu, hoverPath, leavePath } from './path-menu.js';
-import { terminalCommitLinks } from './commit-links.js';
+import { terminalCommitLinks, findCommitTokens, probeCommits, openCommitMenu, commitHint, MAX_COMMITS } from './commit-links.js';
 import { answerable, answerMenuItems, openAnswer, copyAnswer } from './agent-answer.js';
 // Terminal area of the current context (docs/api.md v1.3/v1.5): herdr-style
 // tabs (＋ at the end) where each tab is an arbitrary split tree of panes.
@@ -33,7 +33,6 @@ import { activeSlot, storageSlot } from './host-storage.js';
 import { app, saveUi, saveUiNow, ctxUi, saveSettings, focusRef, stillFocused, hostFocused } from './state.js';
 import { deferRender } from './press.js';
 import { webSearchHint } from './websearch-model.js';
-import { addCliDialog } from './add-cli.js';
 import { PASTE_IMAGE_TYPES, pasteImageHint } from './delivery-model.js';
 import { moveTo, dockTree, movePane } from './tabdrag-model.js';
 import { installTile, confirmTileClose, isTileTab, untileTab, tileJoinButton, paintTileJoin, tileTabMenuItem } from './tile.js';
@@ -78,7 +77,6 @@ import { TermPool, pressureBudget } from './termpool.js';
 import { nextBackground } from './termconnect-model.js';
 import { uiStatus, attention, isUnread, stateLabel } from './agentstate.js';
 import { markAgentSeen, markTerminalSeen } from './agent-seen.js';
-import { openBackground } from './bg-commands.js';
 import { usageHead, usageMetrics, usageTooltip, consumptionRows, cacheChip, cacheExpiryNote } from './usage.js';
 import { handedText } from './fork-model.js';
 import { linkUnknown, linkExhausted, linkDetail, newAttemptID } from './link.js';
@@ -142,8 +140,12 @@ let lostInputToastAt = 0;
 let WebglAddon = null;
 import('/vendor/xterm/addon-webgl.mjs').then((m) => {
   WebglAddon = m.WebglAddon;
+  // Batch visibility reads before DOM/WebGL writes to avoid K interleaved layouts.
+  const targets = [];
   for (const p of viewPanes()) {
-    if (p.kind !== 'terminal' || !p.opened || p.released || p.gl || p.chat?.active || !p.host?.offsetWidth) continue;
+    if (p.kind === 'terminal' && p.opened && !p.released && !p.gl && !p.chat?.active && p.host?.offsetWidth) targets.push(p);
+  }
+  for (const p of targets) {
     p.attachWebgl();
     const render = p.term?._core?._renderService;
     if (p.gl && typeof render?._renderRows === 'function') render._renderRows(0, p.term.rows - 1);
@@ -195,6 +197,7 @@ function bindTerminalIme(term, newline, onKey) {
 
 // TM-04: a divider drag (body.dragging) or window resize holds PTY resizes.
 let fontGesture = null; // the pane owning an explicit WebKit pinch gesture
+let syncRemotePoller = () => {}; // armed inside initTerminals once panes exist
 const resizeGate = createResizeGate({ isDragging: () => !!fontGesture || document.body.classList.contains('dragging') });
 window.addEventListener('blur', () => { fontGesture = null; resizeGate.dragEnded(); });
 
@@ -288,6 +291,7 @@ const titleUiSoon = soon(() => {
   if (dirtyTabs) renderTabs();
 }, 16);
 function noteTitle(pane, title) {
+  pane.wsTitle = { title, at: Date.now(), socket: pane.sock, generation: pane.sock?.generation };
   if (title === pane.info.title) return;
   const before = pane.label();
   pane.refreshing?.abort();
@@ -723,7 +727,8 @@ class TerminalPane {
       if (key && e.key !== 'Enter' && e.key !== ' ') return;
       if (this.tagEl.classList.contains('background-state') && this.agent) {
         if (key) { e.preventDefault(); e.stopPropagation(); }
-        openBackground(this.agent.run, this.label());
+        const run = this.agent.run, label = this.label();
+        void import('./bg-commands.js').then((m) => m.openBackground(run, label));
         return;
       }
       if (this.agent || !this.info.unmanaged?.engine) return;
@@ -1058,14 +1063,14 @@ class TerminalPane {
     });
     // Reflow changes cell ranges even when the logical text is identical.
     // Replace old precise covers synchronously; invalidate in-flight answers.
-    this.term.onResize(() => { this.mask.restart(); if (!this.syncing && !this.remoteResize) this.sendResize(); });
+    this.term.onResize(() => { this._linkBlockCache = null; this.mask.restart(); if (!this.syncing && !this.remoteResize) this.sendResize(); });
     this.term.registerLinkProvider({ provideLinks: (y, cb) => this.provideLinks(y, cb) });
     // MAC-01: OSC 52 is always consumed here; a query is never answered.
     this.term.parser.registerOscHandler(52, (data) => { this.onOsc52(data); return true; });
     // TM-08: one comparison per parsed write; the DOM changes only when the
     // button's state does.
     const scrolledUp = () => { const b = term.buffer.active; return b.type === 'normal' && b.viewportY < b.baseY; };
-    term.onWriteParsed(() => { if (!this.syncing && scrolledUp()) this.setNewOutput(true); this.mask.output(); });
+    term.onWriteParsed(() => { if (!this.syncing && scrolledUp()) this.setNewOutput(true); this.parsedVersion = (this.parsedVersion || 0) + 1; this._linkBlockCache = null; this.mask.output(); });
     // onScroll also fires for every output line; hints need the frame's final viewport.
     term.onScroll(() => {
       this.mask.scroll();
@@ -1081,7 +1086,7 @@ class TerminalPane {
         this.setTopNote(normal && b.viewportY === 0 && b.baseY > 0 && b.length >= term.rows + term.options.scrollback);
       });
     });
-    term.buffer.onBufferChange(() => { this.setNewOutput(false); this.setTopNote(false); this.mask.restart(); });
+    term.buffer.onBufferChange(() => { this.setNewOutput(false); this.setTopNote(false); this.parsedVersion = (this.parsedVersion || 0) + 1; this._linkBlockCache = null; this.mask.restart(); });
     // FT124-03: covers for credentials while presenting, for this xterm.
     (this.mask ||= new TermMask(this)).restart();
     // stream bytes go through the command blocks (v1.22), which interleave their marks
@@ -1100,6 +1105,8 @@ class TerminalPane {
         // old bytes already handed to xterm must finish before the new replay.
         // Keep this binary so an unfinished UTF-8 character is cancelled too.
         term.write(Uint8Array.of(0x18, 0x1b, 0x63)); // CAN + RIS
+        this.parsedVersion = (this.parsedVersion || 0) + 1;
+        this._linkBlockCache = null;
         this.blocks.reset(); this.setNewOutput(false); this.setTopNote(false); this.mask.restart();
       },
       ack: (n) => this.sock?.sendJSON({ type: 'ack', n }),
@@ -1107,6 +1114,7 @@ class TerminalPane {
       ended: () => { if (this.term === term && !this.released) this.refit(); },
       failed: reason => {
         if (this.term !== term || this.released) return;
+        if (reason) this.syncing = false;
         this.showBanner(this.outputFailureMessage(reason));
       },
       ready: () => {
@@ -1122,6 +1130,8 @@ class TerminalPane {
         if (r) this.showResync(r.dropped);
       },
     });
+    this.parsedVersion = (this.parsedVersion || 0) + 1;
+    this._linkBlockCache = null;
     this.released = false;
   }
   // Only a parsed current snapshot, native color service and a live reply
@@ -1181,9 +1191,11 @@ class TerminalPane {
     this.blocks?.reset();
     this.rail?.releaseTerm();
     this.dropWebgl();
+    this._hostRect = null;
+    this.fit?.setMeasuredRect?.(null);
     this.unbindTermTheme?.(); this.unbindTermTheme = null;
     this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null;
-    this.opened = false; this.released = true; this._gridCache = null;
+    this.opened = false; this.released = true; this._gridCache = null; this._linkBlockCache = null;
     this.chat?.cancelRead();
     this.unwatchSetup?.();
     this.unwatchSetup = null;
@@ -1205,7 +1217,10 @@ class TerminalPane {
   get agent() { return this.info.agent || null; }
   get isAgentPane() { return !!this.agent || !!this.info?.unmanaged?.engine; }
   get bracketedMode() { return !!this.term?.modes?.bracketedPasteMode; }
-  setBroadcastHint(on) { if (this.bcastHint) this.bcastHint.hidden = !on; }
+  setBroadcastHint(on) {
+    if (this.bcastHint) this.bcastHint.hidden = !on;
+    (this.head || this.bcastHint?.parentElement)?.classList?.toggle('bcast-excluded', !!on);
+  }
   // member: true / false while the tab broadcasts, null when the switch does not apply.
   setBroadcastMember(member) {
     if (!this.bcastBtn) return;
@@ -1520,6 +1535,7 @@ class TerminalPane {
       onOpen: () => {
         this.viewerLaunch = null;
         this.syncing = true;
+        this._hasSnapshot = false;
         this.showBanner(null);
         this.flow?.open();
         this.update();
@@ -1531,10 +1547,12 @@ class TerminalPane {
           this.viewerLaunch = m.viewer ? { proof: m.viewer, socket: this.sock, generation: this.sock.generation, sent: false } : null;
           this.syncing = true;
           if (!this.flow?.snapshot(m)) {
+            this.syncing = false;
             this.showBanner('终端服务不支持尺寸回放，请使用配套版本的 Argo / ptyd 后重新连接。');
             this.sock.close();
             return;
           }
+          this._hasSnapshot = true;
           this.blocks.onSnapshot(m); // flow first: it may reset the view and blocks
           this.updateSshDrop();
           if (this.el?.offsetParent) editorBootGate.open(); // a visible terminal has its first screen
@@ -1555,8 +1573,14 @@ class TerminalPane {
         else if (m.type === 'agent-released') this.onAgentReleased(m);
         else if (m.type === 'exit') {
           const hadManual = unmanagedSignature(this.info.unmanaged) !== '';
+          this.exited = true;
+          this.refreshing?.abort();
+          this.refreshing = null;
           this.info.alive = false; this.info.exitCode = m.code;
-          this.syncing = false;
+          // Preserve this.syncing while snapshot replay bytes are still queued in xterm;
+          // TermFlow's parser-ordered ready() clears it once replay finishes. Clear
+          // immediately only on an exit-only stream with no snapshot in flight.
+          if (!this._hasSnapshot) this.syncing = false;
           this.searchAddon?.clearDecorations();
           // Keep the last proof of a manual CLI for the reopen record: an
           // exited unmanaged Agent can still be resumed by its native session.
@@ -1564,6 +1588,7 @@ class TerminalPane {
           this.info.unmanaged = undefined;
           this.update(); renderTabs();
           reconcileBroadcast(tabOf(this.ctx, this.key));
+          if (typeof syncRemotePoller === 'function') syncRemotePoller();
           // A manual CLI's terminal has no server-side agent event; the count
           // must drop now, not at the next unrelated render.
           if (hadManual) bus.emit('terminals-changed');
@@ -1579,7 +1604,20 @@ class TerminalPane {
         if (s === 'retry' || s === 'exhausted' || s === 'waiting-host') this.flow?.closed();
         if (s === 'retry' || s === 'exhausted' || s === 'waiting-host' || s === 'connecting') this.linkInfo = info;
         else this.linkInfo = {};
-        if (s === 'gone') { this.info.alive = false; this.linkInfo = {}; this.refreshLinkNotice(); this.showBanner('终端已不存在', true); bus.emit('terminal-ended'); return; }
+        if (s === 'gone') {
+          this.gone = true;
+          this.refreshing?.abort();
+          this.refreshing = null;
+          this.info.alive = false;
+          this.info.unmanagedExited = this.info.unmanaged || this.info.unmanagedExited;
+          this.info.unmanaged = undefined;
+          this.linkInfo = {};
+          this.refreshLinkNotice();
+          this.showBanner('终端已不存在', true);
+          if (typeof syncRemotePoller === 'function') syncRemotePoller();
+          bus.emit('terminal-ended');
+          return;
+        }
         this.refreshLinkNotice();
       },
     });
@@ -1778,6 +1816,7 @@ class TerminalPane {
     return this.info.unmanaged?.title || this.info.title || basename(this.info.cwd);
   }
   update() {
+    const dedupe = arguments[0]?.dedupe !== false;
     const chatEngine = this.agent?.engine || this.info?.unmanaged?.engine;
     if (!this.chat && typeof AgentChat === 'function' && (chatEngine === 'claude' || chatEngine === 'codex')) {
       this.chat = new AgentChat(this);
@@ -1805,28 +1844,36 @@ class TerminalPane {
     }
     // herdr: the pane header names the program (agent CLI or shell); the tab carries the title
     setText(this.nameEl, this.agent ? cliLabel(this.agent.profile) : um ? cliLabel(um.name || um.engine) : basename(this.info.command?.[0] || 'shell'));
-    this.nameEl.title = [this.label(), ...terminalCreatorLines(this.info)].join('\n');
+    const nameTitle = [this.label(), ...terminalCreatorLines(this.info)].join('\n');
+    if (this.nameEl.title !== nameTitle) this.nameEl.title = nameTitle;
     const chip = this.agent && st !== 'unknown' ? paneStateChip(this.card(), this.info.alive) : null;
-    this.stateChip.hidden = !chip;
-    this.stateChip.dataset.kind = chip?.kind || '';
+    const chipHidden = !chip;
+    if (this.stateChip.hidden !== chipHidden) this.stateChip.hidden = chipHidden;
+    const chipKind = chip?.kind || '';
+    if (this.stateChip.dataset.kind !== chipKind) this.stateChip.dataset.kind = chipKind;
     setText(this.stateChip, chip?.text || '');
-    this.stateChip.title = chip ? `${chip.title}\n点击查看会话信息` : '';
-    this.stateChip.setAttribute('aria-label', chip ? `${chip.title}，查看会话信息` : '查看 Agent 状态详情');
+    const chipTitle = chip ? `${chip.title}\n点击查看会话信息` : '';
+    if (this.stateChip.title !== chipTitle) this.stateChip.title = chipTitle;
+    const chipAria = chip ? `${chip.title}，查看会话信息` : '查看 Agent 状态详情';
+    if (this.stateChip.getAttribute?.('aria-label') !== chipAria) this.stateChip.setAttribute('aria-label', chipAria);
     // A plain shell alone in its tab needs no header (the tab names it); agents and
     // manual CLIs keep theirs for usage, review and session actions.
     this.el.classList.toggle('pane-rich', !!this.agent || !!um);
     // v1.10: an agent CLI typed by hand in a plain terminal (loomd: terminal.unmanaged)
     const handed = !um && this.card()?.handedTo;
-    this.tagEl.hidden = !um && !background && !handed;
+    const tagHidden = !um && !background && !handed;
+    if (this.tagEl.hidden !== tagHidden) this.tagEl.hidden = tagHidden;
     this.tagEl.classList.toggle('background-state', !!background);
     this.tagEl.classList.toggle('handed-state', !!handed);
     if (handed) {
       setText(this.tagEl, `${handedText(handed)} · 发消息前会先确认`);
-      this.tagEl.title = `${handedText(handed)}，再给它发消息前会先确认`;
+      const t = `${handedText(handed)}，再给它发消息前会先确认`;
+      if (this.tagEl.title !== t) this.tagEl.title = t;
     }
     if (background) {
       setText(this.tagEl, `后台 ${this.card().backgroundCommands}`);
-      this.tagEl.title = stateLabel(this.card()) + '：点开看是哪些命令、跑了多久、最近输出';
+      const t = stateLabel(this.card()) + '：点开看是哪些命令、跑了多久、最近输出';
+      if (this.tagEl.title !== t) this.tagEl.title = t;
     }
     // FT120-01: the tag opens the list while it shows background commands.
     if (um) {
@@ -1837,11 +1884,11 @@ class TerminalPane {
         : '原生会话与用量未知';
       const source = um.session && um.state ? '原生记录与终端信号' : '终端信号';
       const ask = askText(um.ask);
-      this.tagEl.title = `${cliLabel(um.name || um.engine)} 手动启动。${detail}${um.stateText ? `。状态：${um.stateText}（${source}）` : ''}。${ask ? '\n' + ask : ''}`;
-      this.tagEl.setAttribute('role', 'button');
-      this.tagEl.tabIndex = 0;
-      this.tagEl.setAttribute('aria-haspopup', 'menu');
-      this.tagEl.title += '\n点击可转为托管';
+      const umTitle = `${cliLabel(um.name || um.engine)} 手动启动。${detail}${um.stateText ? `。状态：${um.stateText}（${source}）` : ''}。${ask ? '\n' + ask : ''}\n点击可转为托管`;
+      if (this.tagEl.title !== umTitle) this.tagEl.title = umTitle;
+      if (this.tagEl.getAttribute?.('role') !== 'button') this.tagEl.setAttribute('role', 'button');
+      if (this.tagEl.tabIndex !== 0) this.tagEl.tabIndex = 0;
+      if (this.tagEl.getAttribute?.('aria-haspopup') !== 'menu') this.tagEl.setAttribute('aria-haspopup', 'menu');
       const name = cliLabel(um.name || um.engine);
       if (takeoverWhenIdle(this.takeoverArmed, um)) {
         this.takeoverArmed = false;
@@ -1850,30 +1897,41 @@ class TerminalPane {
         this.takeoverToast = toast(`${name} 是在终端里手动启动的，可以交给 Argo 托管（续接同一个会话）`, '', { action: { label: '转为托管', run: () => takeOver(this) } });
       }
     } else {
-      if (background) { this.tagEl.setAttribute('role', 'button'); this.tagEl.tabIndex = 0; }
-      else { this.tagEl.removeAttribute('role'); this.tagEl.removeAttribute('tabindex'); }
-      this.tagEl.removeAttribute('aria-haspopup');
+      if (background) {
+        if (this.tagEl.getAttribute?.('role') !== 'button') this.tagEl.setAttribute('role', 'button');
+        if (this.tagEl.tabIndex !== 0) this.tagEl.tabIndex = 0;
+      } else {
+        if (!this.tagEl.hasAttribute || this.tagEl.hasAttribute('role')) this.tagEl.removeAttribute('role');
+        if (!this.tagEl.hasAttribute || this.tagEl.hasAttribute('tabindex')) this.tagEl.removeAttribute('tabindex');
+      }
+      if (!this.tagEl.hasAttribute || this.tagEl.hasAttribute('aria-haspopup')) this.tagEl.removeAttribute('aria-haspopup');
       this.takeoverArmed = false;
       this.takeoverToast?.remove();
     }
     const rm = this.remote();
-    this.remoteEl.hidden = !rm;
+    const rmHidden = !rm;
+    if (this.remoteEl.hidden !== rmHidden) this.remoteEl.hidden = rmHidden;
     setText(this.remoteEl, rm?.short || '');
-    this.remoteEl.title = rm?.title || '';
+    const rmTitle = rm?.title || '';
+    if (this.remoteEl.title !== rmTitle) this.remoteEl.title = rmTitle;
     const dir = this.info.cwdNow || this.info.cwd;
     setText(this.dirEl, shortPath(dir));
-    this.dirEl.title = dir;
+    if (this.dirEl.title !== dir) this.dirEl.title = dir;
     this.updateGitOp();
     this.updateAgentInfo();
-    const view = this.el.closest('.term-tabview');
-    if (view?._tab) dedupeHeads(view._tab);
-    this.el.setAttribute('aria-label', `${this.agent ? cliLabel(this.agent.profile) + ' Agent' : um ? cliLabel(um.name || um.engine) + '（未托管 Agent）' : '终端'}：${this.label()}，${shortPath(dir)}${this.permEl.hidden ? '' : '，权限' + this.permEl.textContent}${st === 'unknown' ? '，状态未知' : ''}`);
+    if (dedupe) {
+      const view = this.el.closest('.term-tabview');
+      if (view?._tab) dedupeHeads(view._tab);
+    }
+    const paneAria = `${this.agent ? cliLabel(this.agent.profile) + ' Agent' : um ? cliLabel(um.name || um.engine) + '（未托管 Agent）' : '终端'}：${this.label()}，${shortPath(dir)}${this.permEl.hidden ? '' : '，权限' + this.permEl.textContent}${st === 'unknown' ? '，状态未知' : ''}`;
+    if (this.el.getAttribute?.('aria-label') !== paneAria) this.el.setAttribute('aria-label', paneAria);
     this.refreshLinkNotice();
     this.updateSshDrop();
     // While the native link is unknown the header marker carries the outage;
     // do not turn a stale terminal record into 「已退出」 or replace a setup hint.
     if (linkUnknown(this.hostID)) return;
-    if (!this.info.alive) this.showBanner(`进程已退出${this.info.exitCode !== null && this.info.exitCode !== undefined ? `（代码 ${this.info.exitCode}）` : ''}`, true);
+    if (this.gone) this.showBanner('终端已不存在', true);
+    else if (!this.info.alive) this.showBanner(`进程已退出${this.info.exitCode !== null && this.info.exitCode !== undefined ? `（代码 ${this.info.exitCode}）` : ''}`, true);
     else if (this.setupText) { this.showBanner(this.setupText); this.banner.title = this.setupTitle; this.banner.classList.add('setup'); }
     else if (this.banner.classList.contains('setup')) {
       // Do not erase a setup hint on an unrelated re-render while the terminal
@@ -1897,6 +1955,7 @@ class TerminalPane {
   }
   onAgentReleased(m) {
     this.agentReleased = true;
+    this.wsTitle = null;
     this.refreshing?.abort();
     this.refreshing = null;
     this.info.agent = undefined;
@@ -1933,10 +1992,13 @@ class TerminalPane {
     }
     // FT4-04: 「需确认」/「只读」 for a launch without full permission.
     const perm = on ? permissionMark(a) : null;
-    this.permEl.hidden = !perm;
+    const permHidden = !perm;
+    if (this.permEl.hidden !== permHidden) this.permEl.hidden = permHidden;
     setText(this.permEl, perm?.text || '');
-    this.permEl.title = perm?.title || '';
-    this.permEl.dataset.level = perm?.level || '';
+    const permTitle = perm?.title || '';
+    if (this.permEl.title !== permTitle) this.permEl.title = permTitle;
+    const permLevel = perm?.level || '';
+    if (this.permEl.dataset.level !== permLevel) this.permEl.dataset.level = permLevel;
     const usage = this.usageOf();
     // Before the first usage report the header showed 「上下文 — · 压缩 —」,
     // which reads like a read failure. Show the entry only once there is data;
@@ -1944,25 +2006,32 @@ class TerminalPane {
     const head = usageHead(usage);
     const showUsage = !!usage && head.known;
     const model = usageMetrics(usage).model;
-    this.modelEl.hidden = !model;
+    const modelHidden = !model;
+    if (this.modelEl.hidden !== modelHidden) this.modelEl.hidden = modelHidden;
     setText(this.modelEl, model || '');
-    this.modelEl.title = model ? `模型：${model}（原生会话当前模型）` : '';
-    this.usageEl.hidden = !showUsage;
+    const modelTitle = model ? `模型：${model}（原生会话当前模型）` : '';
+    if (this.modelEl.title !== modelTitle) this.modelEl.title = modelTitle;
+    const usageHidden = !showUsage;
+    if (this.usageEl.hidden !== usageHidden) this.usageEl.hidden = usageHidden;
     const chip = showUsage && on ? cacheChip(a) : null;
-    this.cacheEl.hidden = !chip;
+    const cacheHidden = !chip;
+    if (this.cacheEl.hidden !== cacheHidden) this.cacheEl.hidden = cacheHidden;
     if (chip) {
       setText(this.cacheEl, chip.text);
-      this.cacheEl.title = chip.title;
+      if (this.cacheEl.title !== chip.title) this.cacheEl.title = chip.title;
       this.cacheEl.classList.toggle('warn', chip.warn);
       this.cacheEl.classList.toggle('cold', chip.cold);
     }
-    this.changeBtn.hidden = !on || !hasCap(CAP.editor);
+    const changeHidden = !on || !hasCap(CAP.editor);
+    if (this.changeBtn.hidden !== changeHidden) this.changeBtn.hidden = changeHidden;
     this.renderCheck(on ? a?.lastCheck : null);
-    this.moreBtn.hidden = !on && !(this.info.alive && this.info.unmanaged?.engine);
+    const moreHidden = !on && !(this.info.alive && this.info.unmanaged?.engine);
+    if (this.moreBtn.hidden !== moreHidden) this.moreBtn.hidden = moreHidden;
     // Team navigation is available before the first usage report. Only the
     // owning managed Agent's explicit leadership or members creates the entry.
     const members = Array.isArray(a?.members) ? a.members : [];
-    this.membersBtn.hidden = !on || (a?.leader !== true && members.length === 0);
+    const membersHidden = !on || (a?.leader !== true && members.length === 0);
+    if (this.membersBtn.hidden !== membersHidden) this.membersBtn.hidden = membersHidden;
     if (!this.membersBtn.hidden && !this._membersBtnInit) {
       this._membersBtnInit = true;
       patchChildren(this.membersBtn, [stamp(icon('agents')), stamp(h('span', '团队'))]);
@@ -1978,8 +2047,9 @@ class TerminalPane {
     setText(this.usageMini, head.percent === null ? '用量' : `${head.percent}%`);
     paintCtxMeter(this.usageMeter, head.percent, head.level);
     const detail = usageTooltip(usage);
-    this.usageEl.title = detail;
-    this.usageEl.setAttribute('aria-label', '用量详情：' + (chip ? chip.text + '；' : '') + detail.replace(/\n/g, '；'));
+    if (this.usageEl.title !== detail) this.usageEl.title = detail;
+    const usageAria = '用量详情：' + (chip ? chip.text + '；' : '') + detail.replace(/\n/g, '；');
+    if (this.usageEl.getAttribute?.('aria-label') !== usageAria) this.usageEl.setAttribute('aria-label', usageAria);
     this.usageEl.classList.toggle('warn', head.warn);
     if (!on) {
       if (usagePop && usagePane === this) fillUsagePopover(this);
@@ -1990,13 +2060,15 @@ class TerminalPane {
   renderCheck(last, now = Date.now()) {
     const chip = checkChip(last, now);
     this.checkLast = chip ? last : null;
-    this.checkEl.hidden = !chip;
+    const checkHidden = !chip;
+    if (this.checkEl.hidden !== checkHidden) this.checkEl.hidden = checkHidden;
     if (chip) checkPanes.add(this); else checkPanes.delete(this);
     if (!chip) return;
     if (this.checkEl.textContent !== chip.text) this.checkEl.textContent = chip.text;
-    this.checkEl.title = chip.title;
-    this.checkEl.setAttribute('aria-label', chip.title.replace(/\n/g, '；'));
-    this.checkEl.dataset.tone = chip.tone;
+    if (this.checkEl.title !== chip.title) this.checkEl.title = chip.title;
+    const checkAria = chip.title.replace(/\n/g, '；');
+    if (this.checkEl.getAttribute?.('aria-label') !== checkAria) this.checkEl.setAttribute('aria-label', checkAria);
+    if (this.checkEl.dataset.tone !== chip.tone) this.checkEl.dataset.tone = chip.tone;
     tickCheckChips();
   }
   // Scroll to the command's own line (Claude `● Bash(…)`, Codex `• Ran …`)
@@ -2051,6 +2123,7 @@ class TerminalPane {
   // external writer or a wrapper that outlasted the startup probes. Reuse
   // that read for panes and delivery targets rather than keeping two views.
   observeTerminal(t, after = null) {
+    if (this.gone) return;
     if (this.agentReleased && t.agent) return;
     const current = hostFocused(this.hostID) && app.wsId === this.info.ws && panes.get(this.key) === this;
     if ((!current && !isFloating(this)) || t.ws !== this.info.ws || t.id !== this.id) return;
@@ -2062,6 +2135,9 @@ class TerminalPane {
     const beforeState = this.info.unmanaged?.state || '';
     const wasAlive = this.info.alive;
     const wasAgent = !!this.info.agent;
+    const wasPinned = this.info.pinned === true;
+    const keptExitCode = this.info.exitCode;
+    const keptUnmanagedExited = this.info.unmanagedExited;
     const beforeLabel = wasAgent ? null : this.label();
     const beforeRemote = remoteSignature(this.info.remote);
     const creatorSignature = (c) => JSON.stringify(c ? [c.execution, c.name, c.state, c.outcome, c.error] : null);
@@ -2077,32 +2153,63 @@ class TerminalPane {
     this.info.remoteEnded = t.remoteEnded;
     this.info.setup = t.setup;
     this.info.scheduled = t.scheduled;
+    const batch = after && !Array.isArray(after) ? after : null;
+    // Monotonic WS exit guard: an older in-flight HTTP snapshot must never
+    // flip alive back to true, clear exitCode, or resurrect a dead unmanaged CLI.
+    if (this.exited) {
+      this.info.alive = false;
+      if ((this.info.exitCode === undefined || this.info.exitCode === null) && keptExitCode !== undefined && keptExitCode !== null) {
+        this.info.exitCode = keptExitCode;
+      }
+      this.info.unmanagedExited = keptUnmanagedExited || this.info.unmanagedExited || this.info.unmanaged;
+      this.info.unmanaged = undefined;
+    }
+    // Preserve newer live WS OSC titles over out-of-order unpinned HTTP snapshots.
+    const keepWsTitle = !t.agent && !this.info.pinned && !wasPinned && this.wsTitle && (
+      (this.sock?.open && this.wsTitle.socket === this.sock && this.wsTitle.generation === this.sock.generation)
+      || (Number.isFinite(batch?.startedAt) && batch.startedAt <= this.wsTitle.at)
+    );
+    if (keepWsTitle) this.info.title = this.wsTitle.title;
+    else if (this.info.pinned || wasPinned) this.wsTitle = null;
     if (current) app.terms.set(this.id, this.info);
     // A complete list installs every pane's identity before any observation
     // renders or reconciles the group. Single-terminal observations run now.
-    const batch = after && !Array.isArray(after) ? after : null;
-    const chatEngine = t.agent?.engine || t.unmanaged?.engine;
-    if (batch?.save !== false && t.alive !== false && chatEngine !== 'claude' && chatEngine !== 'codex' && typeof AgentChat === 'function') {
+    const chatEngine = this.info.agent?.engine || this.info.unmanaged?.engine;
+    if (batch?.save !== false && this.info.alive !== false && chatEngine !== 'claude' && chatEngine !== 'codex' && typeof AgentChat === 'function') {
       AgentChat.clearStoredPreference?.(this);
     }
     const observed = () => {
-      if (wasAgent && !t.agent) {
+      if (wasAgent && !this.info.agent) {
         this.inputHold.drop();
         this.rail?.dispose();
         this.rail = null;
       }
       this.applySetupSummary({ update: false });
-      this.update();
+      const isVisible = typeof visiblePane !== 'function'
+        || (isFloating(this) ? (typeof floating !== 'undefined' && !!floating?.visible?.(this)) : visiblePane(this.key))
+        || !!this.chat?.active;
+      if (isVisible) {
+        this._updateDirty = false;
+        this.update(batch ? { dedupe: false } : undefined);
+        if (batch) {
+          const view = this.el?.closest?.('.term-tabview');
+          if (view?._tab) (batch.dirtyDedupeTabs ||= new Set()).add(view._tab);
+        }
+      } else {
+        this._updateDirty = true;
+        this.updateSshDrop?.();
+      }
+      if (typeof syncRemotePoller === 'function') syncRemotePoller();
       if (isFloating(this)) floating.paint();
-      const nextState = t.unmanaged?.state || '';
-      if (nextState && nextState !== beforeState) this.notifyGenericState(t.unmanaged);
+      const nextState = this.info.unmanaged?.state || '';
+      if (nextState && nextState !== beforeState) this.notifyGenericState(this.info.unmanaged);
       if (!current) return;
-      const manualLabelChanged = !t.agent && this.label() !== beforeLabel;
+      const manualLabelChanged = !this.info.agent && this.label() !== beforeLabel;
       // Counts and the sidebar only need identity/liveness changes; usage grows
       // without moving any Agent count. The tab label follows the native title
       // (or the pinned user title), so it is re-rendered here too.
-      if (unmanagedSignature(t.unmanaged) === before && t.alive === wasAlive && wasAgent === !!t.agent && !manualLabelChanged) {
-        if (remoteSignature(t.remote) !== beforeRemote || creatorSignature(t.creator) !== beforeCreator) {
+      if (unmanagedSignature(this.info.unmanaged) === before && this.info.alive === wasAlive && wasAgent === !!this.info.agent && !manualLabelChanged) {
+        if (remoteSignature(this.info.remote) !== beforeRemote || creatorSignature(this.info.creator) !== beforeCreator) {
           if (batch) batch.dirtyTabs = true;
           else renderTabs(); // the tab's 「→ host」 and creator tooltip
         }
@@ -2198,11 +2305,11 @@ class TerminalPane {
     terminalSignal({ ...commandDoneMessage(this.id, b, this.info.cwdNow || this.info.cwd || ''), hostID: this.hostID });
   }
   // called whenever the pane is shown: it becomes the most recently used xterm
-  ensureOpen() {
+  ensureOpen({ refit = true } = {}) {
     if (!this.host.isConnected || !this.host.offsetWidth) return;
     if (this.released) this.revive();
     else if (!this.term) this.makeTerm();
-    this.syncFont();
+    this.syncFont({ refit });
     // A hidden pane's last frame of output may still be queued; it belongs on
     // screen before the reveal continues.
     this.flushOutbox();
@@ -2226,12 +2333,12 @@ class TerminalPane {
     this.opened = true;
     this.attachWebgl();
     this.term?._core?._viewport?.queueSync?.();
-    this.refit();
+    if (refit) this.refit();
   }
   // Parked panes miss settings events. A hidden xterm also retains its last
   // valid DOM measurement when an option change measures zero. Refresh that
   // cache once on reveal, before WebGL can draw, without measuring warm repeats.
-  syncFont() {
+  syncFont({ refit = true } = {}) {
     const options = this.term.options, fontSize = termFontSize(), fontFamily = fontFamilyFor(app.settings.termFontFamily);
     const fontChanged = options.fontSize !== fontSize || options.fontFamily !== fontFamily;
     const remeasure = this.term.element && !fontChanged && this.fontMeasurementPending && this.host.offsetHeight;
@@ -2244,13 +2351,20 @@ class TerminalPane {
       char.measure();
       this.fontMeasurementPending = !char.hasValidSize;
     }
-    if (fontChanged || lineChanged || remeasure) { this._gridCache = null; this.refit(); }
+    if (fontChanged || lineChanged || remeasure) {
+      this._gridCache = null;
+      this.fit?.clearPaddingCache?.();
+      if (refit) this.refit();
+    }
   }
   // Renderer setup is shared by reveal and background color controls. Fitting
   // and WebGL still belong to the visible pane; opening never resets its TUI.
   openTerm() {
     if (!this.term || this.term.element) return;
     this._gridCache = null;
+    this._hostRect = null;
+    this.fit?.setMeasuredRect?.(null);
+    this.fit?.clearPaddingCache?.();
     this.term.open(this.host);
     // FT69-01: right after xterm's own double-click selection (now stopping
     // at Chinese punctuation; the same press, so nothing wider is drawn), a
@@ -2259,19 +2373,35 @@ class TerminalPane {
     this.term.element?.addEventListener?.('mousedown', (e) => { if (e.detail === 2) this.selectCjkWord(e); });
     // DPR rounding can change cell height without resizing the CSS host.
     const core = this.term._core;
-    core._register(core._coreBrowserService.onDprChange(() => { this._gridCache = null; this.refit(); }));
+    core._register(core._coreBrowserService.onDprChange(() => { this._gridCache = null; this.fit?.clearPaddingCache?.(); this.refit(); }));
     this.fontMeasurementPending = !core._charSizeService.hasValidSize;
     // Registered after CharSizeService's listener: every font write has
     // already measured. Hidden measurements can retain an older valid size.
     core._register(core.optionsService.onMultipleOptionChange(['fontFamily', 'fontSize'], () => {
       this._gridCache = null;
+      this.fit?.clearPaddingCache?.();
       this.fontMeasurementPending = !this.host.isConnected || !this.host.offsetWidth || !this.host.offsetHeight || !core._charSizeService.hasValidSize;
     }));
-    core._register(core.optionsService.onMultipleOptionChange(['lineHeight', 'letterSpacing'], () => { this._gridCache = null; }));
+    core._register(core.optionsService.onMultipleOptionChange(['lineHeight', 'letterSpacing'], () => { this._gridCache = null; this.fit?.clearPaddingCache?.(); }));
     bindTerminalIme(this.term, () => agentNewline(this.agent, this.info?.unmanaged), (e) => this.onKey(e));
     this.term.textarea?.addEventListener('focus', () => onFocus(this.key));
     this.term.textarea?.setAttribute('aria-label', `终端：${this.label()}`);
-    if (!this.ro) { this.ro = new ResizeObserver(() => { this._gridCache = null; this.refit(); }); this.ro.observe(this.host); }
+    if (!this.ro) {
+      this.ro = new ResizeObserver((entries) => {
+        const entry = entries?.[entries.length - 1];
+        const rect = entry?.contentRect;
+        if (rect && rect.width > 0 && rect.height > 0) {
+          this._hostRect = { width: rect.width, height: rect.height };
+          this.fit?.setMeasuredRect?.(this._hostRect);
+        } else {
+          this._hostRect = null;
+          this.fit?.setMeasuredRect?.(null);
+        }
+        this._gridCache = null;
+        this.refit();
+      });
+      this.ro.observe(this.host);
+    }
   }
   attachWebgl() {
     if (!WebglAddon || this.gl || !this.opened || this.released) return;
@@ -2332,7 +2462,11 @@ class TerminalPane {
     // reuse the cached proposed grid so keystrokes and mouse reports do not
     // force getComputedStyle + layout reflows on every event.
     if (this.ro && this._gridCache) return this._gridCache;
-    if (!this.host.offsetWidth || !this.host.offsetHeight) return null;
+    if (!this.host.offsetWidth || !this.host.offsetHeight) {
+      this._hostRect = null;
+      this.fit?.setMeasuredRect?.(null);
+      return null;
+    }
     let proposed;
     try { proposed = this.fit.proposeDimensions(); } catch { return null; }
     const ok = proposed && [proposed.cols, proposed.rows].every((n) => Number.isSafeInteger(n) && n > 0) ? proposed : null;
@@ -2478,12 +2612,18 @@ class TerminalPane {
     const composer = this.el?.querySelector(':scope > .dq-composer');
     if (!el || !composer) return;
     try {
-      const cs = getComputedStyle(el);
-      const content = el.getBoundingClientRect().width - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+      const pad = this.fit?.padding?.();
+      const padX = pad ? pad.horizontal : (() => { const cs = getComputedStyle(el); return parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight); })();
+      const width = this._hostRect ? this._hostRect.width : el.getBoundingClientRect().width;
+      const content = width - padX;
       const cell = this.term._core?._renderService?.dimensions?.css?.cell?.width || 0;
       if (!(cell > 0)) return;
       const remainder = Math.max(0, content - cols * cell);
-      composer.style.setProperty('--term-right-remainder', remainder.toFixed(2) + 'px');
+      const value = remainder.toFixed(2) + 'px';
+      if (composer._termRightRemainder !== value) {
+        composer._termRightRemainder = value;
+        composer.style.setProperty('--term-right-remainder', value);
+      }
     } catch { /* an unmeasurable pane keeps its last composer alignment */ }
   }
   // A view that is not visible/focused keeps the PTY's current grid, so it
@@ -2515,6 +2655,12 @@ class TerminalPane {
     // Refit once on release; fitting every pointer frame made WebKit spend
     // those frames rewrapping a continuously writing terminal.
     if (isFloating(this) && floating.resizing) return;
+    // Pause refit storms during active divider/column drags; resizeGate.dragEnded()
+    // refits held panes once at the final size (claimOnActivity still bypasses).
+    if (document.body?.classList?.contains('dragging')) {
+      resizeGate.allow(this);
+      return;
+    }
     if (this.chat?.active || !this.opened || !this.host.offsetWidth || !this.host.offsetHeight) return;
     if (!this.canClaimGeometry()) return;
     cancelAnimationFrame(this.raf);
@@ -2882,8 +3028,8 @@ class TerminalPane {
       return isHttpUrl(uri) ? uri : null;
     }
     if (typeof line.translateToString === 'function' && !line.isWrapped && !buf.getLine(row + 1)?.isWrapped && !/https?:\/\//i.test(line.translateToString(true))) return null;
-    const { str, cells, onRow } = this.linkLine(row + 1);
-    const index = cells.findIndex((c) => c.x === col + 1 && c.y === row + 1);
+    const { str, offsetAt, onRow } = this.linkLine(row + 1);
+    const index = offsetAt(col + 1, row + 1);
     if (index < 0) return null;
     const found = findUrls(str).find((u) => onRow(u) && u.start <= index && index < u.end);
     return found && isHttpUrl(found.url) ? found.url : null;
@@ -2976,7 +3122,7 @@ class TerminalPane {
   // Bounded logical-line context around row y (1-based): its text and the
   // cell of each UTF-16 unit, plus whether a complete range touches row y.
   linkLine(y) {
-    const buf = this.term.buffer.active, row = y - 1, radius = 22;
+    const buf = this.term.buffer.active, cols = this.term.cols, row = y - 1, radius = 22;
     const lines = new Map();
     const lineAt = (r) => {
       if (!lines.has(r)) lines.set(r, buf.getLine(r));
@@ -2989,42 +3135,118 @@ class TerminalPane {
     for (let n = 0; n < radius && bottom + 1 < buf.length && lineAt(bottom + 1)?.isWrapped; n++) bottom++;
     const clippedStart = row - top === radius && top > 0 && !!lineAt(top)?.isWrapped;
     const clippedEnd = bottom - row === radius && bottom + 1 < buf.length && !!lineAt(bottom + 1)?.isWrapped;
-    let str = '';
-    const cells = [];
-    const reusable = buf.getNullCell?.();
-    for (let r = top; r <= bottom; r++) {
-      const line = lineAt(r);
-      if (!line) break;
-      for (let x = 0; x < this.term.cols; x++) {
-        const cell = reusable ? line.getCell(x, reusable) : line.getCell(x);
-        if (!cell || cell.getWidth() === 0) continue;
-        const ch = cell.getChars() || ' ';
-        for (let k = 0; k < ch.length; k++) cells.push({ x: x + 1, y: r + 1 });
-        str += ch;
+    const parsedVersion = this.parsedVersion || 0;
+    const baseY = buf.baseY ?? 0;
+    let block = this._linkBlockCache;
+    if (!block || block.buf !== buf || block.parsedVersion !== parsedVersion || block.cols !== cols
+        || block.length !== buf.length || block.baseY !== baseY || block.top !== top || block.bottom !== bottom) {
+      let str = '';
+      const rowsMeta = [];
+      const reusable = buf.getNullCell?.();
+      for (let r = top; r <= bottom; r++) {
+        const line = lineAt(r);
+        if (!line) break;
+        let s;
+        if (typeof line.translateToString === 'function') {
+          s = line.translateToString(false, 0, cols);
+        } else {
+          s = '';
+          for (let x = 0; x < cols; x++) {
+            const cell = reusable ? line.getCell(x, reusable) : line.getCell(x);
+            if (!cell || cell.getWidth() === 0) continue;
+            s += cell.getChars() || ' ';
+          }
+        }
+        rowsMeta.push({ row: r, line, start: str.length, len: s.length });
+        str += s;
       }
+      const rowColsCache = new Map();
+      const colsForRow = (m) => {
+        let arr = rowColsCache.get(m.row);
+        if (arr) return arr;
+        arr = new Int32Array(m.len);
+        const nullCell = buf.getNullCell?.();
+        let pos = 0;
+        for (let x = 0; x < cols && pos < m.len; x++) {
+          const cell = nullCell ? m.line.getCell(x, nullCell) : m.line.getCell(x);
+          if (!cell || cell.getWidth() === 0) continue;
+          const ch = cell.getChars() || ' ';
+          const col1 = x + 1;
+          for (let k = 0; k < ch.length && pos < m.len; k++) arr[pos++] = col1;
+        }
+        rowColsCache.set(m.row, arr);
+        return arr;
+      };
+      const rowAt = (offset) => {
+        if (offset < 0 || offset >= str.length) return 0;
+        let lo = 0, hi = rowsMeta.length - 1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          const m = rowsMeta[mid];
+          if (offset < m.start) hi = mid - 1;
+          else if (offset >= m.start + m.len) lo = mid + 1;
+          else return m.row + 1;
+        }
+        return 0;
+      };
+      const cellAt = (offset) => {
+        if (offset < 0 || offset >= str.length) return undefined;
+        let lo = 0, hi = rowsMeta.length - 1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          const m = rowsMeta[mid];
+          if (offset < m.start) hi = mid - 1;
+          else if (offset >= m.start + m.len) lo = mid + 1;
+          else {
+            const x = colsForRow(m)[offset - m.start];
+            return x ? { x, y: m.row + 1 } : undefined;
+          }
+        }
+        return undefined;
+      };
+      const offsetAt = (x1, y1) => {
+        const m = rowsMeta[y1 - 1 - top];
+        if (!m || m.row !== y1 - 1) return -1;
+        const arr = colsForRow(m);
+        for (let i = 0; i < arr.length; i++) if (arr[i] === x1) return m.start + i;
+        return -1;
+      };
+      const cells = new Proxy([], {
+        get(_target, prop) {
+          if (prop === 'length') return str.length;
+          if (typeof prop === 'string') {
+            const idx = Number(prop);
+            if (Number.isInteger(idx) && idx >= 0 && idx < str.length) return cellAt(idx);
+          }
+          return undefined;
+        },
+      });
+      block = { buf, parsedVersion, cols, length: buf.length, baseY, top, bottom, str, rowsMeta, rowAt, cellAt, offsetAt, cells };
+      this._linkBlockCache = block;
     }
+    const { str, cells, rowAt, cellAt, offsetAt } = block;
     const onRow = (t) => {
-      const a = cells[t.start], z = cells[t.end - 1], rawEnd = t.rawEnd ?? t.end;
-      if (!a || !z || a.y > y || z.y < y) return false;
+      const ay = rowAt(t.start), zy = rowAt(t.end - 1), rawEnd = t.rawEnd ?? t.end;
+      if (!ay || !zy || ay > y || zy < y) return false;
       // Observed characters beside a range are its own token delimiters. Only
       // an untrimmed match crossing a clipped seam is incomplete, including
       // when URL punctuation trimming moved the visible end away from it.
       return !((clippedStart && t.start === 0) || (clippedEnd && rawEnd === str.length));
     };
-    return { str, cells, onRow, bottom: bottom + 1, unclipped: !clippedStart && !clippedEnd && bottom - top <= radius };
+    return { str, cells, rowAt, cellAt, offsetAt, onRow, bottom: bottom + 1, unclipped: !clippedStart && !clippedEnd && bottom - top <= radius };
   }
   // Row y's links: `now` (URLs, module links) and `all`, a promise of the
   // full list once the path tokens are checked (null when there are none).
   lineLinks(y, rangeEnd = y, ctx = this.linkLine(y)) {
-    const { str, cells } = ctx;
+    const { str, cells, rowAt, cellAt } = ctx;
     const onRow = rangeEnd > y
       ? (t) => {
-          const a = cells[t.start], z = cells[t.end - 1];
-          return !!a && !!z && a.y <= rangeEnd && z.y >= y;
+          const ay = rowAt(t.start), zy = rowAt(t.end - 1);
+          return ay > 0 && zy > 0 && ay <= rangeEnd && zy >= y;
         }
       : ctx.onRow;
     const urls = findUrls(str).filter(onRow).map((u) => ({
-      text: u.url, range: { start: cells[u.start], end: cells[u.end - 1] }, decorations: { underline: true, pointerCursor: true },
+      text: u.url, range: { start: cellAt(u.start), end: cellAt(u.end - 1) }, decorations: { underline: true, pointerCursor: true },
       activate: () => {}, // capture route owns actions; xterm only hovers/underlines
       // EX1-08: what a plain click on it does, for the link hints.
       press: (ev) => this.activateHttpLink(u.url, ev), copy: u.url,
@@ -3037,8 +3259,9 @@ class TerminalPane {
       try { links = fn({ text: str, pane: this, ctx: this.ctx }) || []; } catch { links = []; }
       for (const l of links) {
         if (!l || !Number.isInteger(l.start) || !Number.isInteger(l.end)) continue;
-        const a = cells[l.start], z = cells[l.end - 1];
-        if (!a || !z || !onRow({ start: l.start, end: l.end })) continue;
+        if (!onRow({ start: l.start, end: l.end })) continue;
+        const a = cellAt(l.start), z = cellAt(l.end - 1);
+        if (!a || !z) continue;
         extra.push({
           text: l.text, range: { start: a, end: z }, decorations: l.decorations || { underline: true, pointerCursor: true },
           activate: l.activate || (() => {}), hover: l.hover, leave: l.leave,
@@ -3072,34 +3295,35 @@ class TerminalPane {
   linksOf(y) { const { now, all } = this.lineLinks(y); return all || Promise.resolve(now); }
   // Path tokens of a line that exist, as xterm links.
   pathLinks(toks, cells) {
-    const mod = (ev) => (isMac ? ev.metaKey : ev.ctrlKey);
     const base = this.info.cwdNow || this.info.cwd;
     const files = toks.map((t) => {
       const abs = resolveTermPath(t.path, base, app.home);
       return abs ? { hostID: this.hostID, ws: this.ws, path: abs, terminal: this.id, ctx: this.ctx, line: t.line, column: t.col } : null;
     });
-    return pathRoutes(files).then((routes) => toks.map((t, i) => {
-      const file = files[i], abs = file?.path, route = routes[i];
-      if (!route) return null;
-      return {
-        text: t.text,
-        range: { start: cells[t.start], end: cells[t.end - 1] },
-        decorations: { underline: true, pointerCursor: true },
-        // FT3-02: a plain click opens the file menu; ⌘/Ctrl+click is the default action.
-        activate: (ev) => { if (mod(ev)) openLocalPath(file); else openPathMenu(file, ev, route, () => this.focus()); },
-        press: (ev) => openPathMenu(file, ev, route, () => this.focus()), copy: t.text,
-        // FT31-02: a path with a line number shows a code peek instead of a tooltip.
-        hover: (ev) => {
-          // FT66-04: on another machine the path is only a same-named file
-          // here; say so, and show no peek or preview of the local file.
-          const host = this.remoteHost();
-          if (host) { this.host.title = remotePathHint(host, abs, { mac: isMac, line: t.line }); return; }
-          this.host.title = t.line && !isImage(abs) ? '' : `${isMac ? '⌘' : 'Ctrl'}+点击${route === 'preview' ? '预览' : '在 Argo 标签页打开'} ${abs}${t.line ? ':' + t.line : ''}，单击打开菜单`;
-          if (isImage(abs)) hoverImage(ev, file); else hoverPath(ev, file, route);
-        },
-        leave: () => { this.host.title = ''; leaveImage(); leavePath(); },
-      };
-    }).filter(Boolean));
+    return pathRoutes(files).then((routes) => toks.map((t, i) => this.buildPathLink(t, files[i], routes[i], cells[t.start], cells[t.end - 1])).filter(Boolean));
+  }
+  buildPathLink(t, file, route, start, end) {
+    const abs = file?.path;
+    if (!route || !start || !end) return null;
+    const mod = (ev) => (isMac ? ev.metaKey : ev.ctrlKey);
+    return {
+      text: t.text,
+      range: { start, end },
+      decorations: { underline: true, pointerCursor: true },
+      // FT3-02: a plain click opens the file menu; ⌘/Ctrl+click is the default action.
+      activate: (ev) => { if (mod(ev)) openLocalPath(file); else openPathMenu(file, ev, route, () => this.focus()); },
+      press: (ev) => openPathMenu(file, ev, route, () => this.focus()), copy: t.text,
+      // FT31-02: a path with a line number shows a code peek instead of a tooltip.
+      hover: (ev) => {
+        // FT66-04: on another machine the path is only a same-named file
+        // here; say so, and show no peek or preview of the local file.
+        const host = this.remoteHost();
+        if (host) { this.host.title = remotePathHint(host, abs, { mac: isMac, line: t.line }); return; }
+        this.host.title = t.line && !isImage(abs) ? '' : `${isMac ? '⌘' : 'Ctrl'}+点击${route === 'preview' ? '预览' : '在 Argo 标签页打开'} ${abs}${t.line ? ':' + t.line : ''}，单击打开菜单`;
+        if (isImage(abs)) hoverImage(ev, file); else hoverPath(ev, file, route);
+      },
+      leave: () => { this.host.title = ''; leaveImage(); leavePath(); },
+    };
   }
   // EX1-08: the links a click could open in the visible rows, for the link
   // hints (termhints.js): OSC 8 destinations first (xterm's own provider
@@ -3113,19 +3337,120 @@ class TerminalPane {
     const buf = term.buffer.active;
     const view = { top: buf.viewportY + 1, bottom: Math.min(buf.length, buf.viewportY + term.rows) };
     const osc = this.oscLinks(view);
-    let timer = 0;
-    const late = new Promise((resolve) => { timer = setTimeout(() => resolve([]), wait); });
-    const rows = [];
+    const syncLinks = [];
+    const pathGroups = [];
+    const commitItems = [];
+    const legacyCommitPromises = [];
+    const canBatchCommits = typeof findCommitTokens === 'function' && typeof probeCommits === 'function';
     for (let y = view.top; y <= view.bottom; y++) {
       const ctx = this.linkLine(y);
       const end = ctx.unclipped ? Math.min(view.bottom, ctx.bottom) : y;
-      const { now, all } = this.lineLinks(y, end, ctx);
-      rows.push(Promise.race([all || Promise.resolve(now), late]));
+      const { str, cells, rowAt, cellAt } = ctx;
+      const onRow = end > y
+        ? (t) => {
+            const ay = rowAt(t.start), zy = rowAt(t.end - 1);
+            return ay > 0 && zy > 0 && ay <= end && zy >= y;
+          }
+        : ctx.onRow;
+      for (const u of findUrls(str)) {
+        if (!onRow(u)) continue;
+        syncLinks.push({
+          text: u.url, range: { start: cellAt(u.start), end: cellAt(u.end - 1) }, decorations: { underline: true, pointerCursor: true },
+          activate: () => {},
+          press: (ev) => this.activateHttpLink(u.url, ev), copy: u.url,
+          hover: () => { this.host.title = this.urlHint(u.url); },
+          leave: () => { this.host.title = ''; leaveImage(); },
+        });
+      }
+      for (const fn of linkProviders) {
+        let links = [];
+        try { links = fn({ text: str, pane: this, ctx: this.ctx }) || []; } catch { links = []; }
+        for (const l of links) {
+          if (!l || !Number.isInteger(l.start) || !Number.isInteger(l.end)) continue;
+          if (!onRow({ start: l.start, end: l.end })) continue;
+          const a = cellAt(l.start), z = cellAt(l.end - 1);
+          if (!a || !z) continue;
+          syncLinks.push({
+            text: l.text, range: { start: a, end: z }, decorations: l.decorations || { underline: true, pointerCursor: true },
+            activate: l.activate || (() => {}), hover: l.hover, leave: l.leave,
+            press: l.activate, copy: l.text,
+          });
+        }
+      }
+      const toks = findPathTokens(str.replace(/\s+$/, '')).filter(onRow);
+      if (toks.length) pathGroups.push({ toks, ctx });
+      if (canBatchCommits) {
+        for (const t of findCommitTokens(str)) {
+          if (onRow(t)) commitItems.push({ tok: t, ctx });
+        }
+      } else {
+        const c = terminalCommitLinks(this, str, cells, onRow);
+        if (c) legacyCommitPromises.push(c);
+      }
       if (end > y) y = end;
     }
-    const lists = await Promise.all(rows);
-    clearTimeout(timer);
-    return { links: [...osc, ...lists.flat()], view };
+    const asyncBatches = [];
+    if (pathGroups.length) {
+      if (Object.hasOwn(this, 'pathLinks')) {
+        for (const g of pathGroups) asyncBatches.push(this.pathLinks(g.toks, g.ctx.cells));
+      } else {
+        const base = this.info.cwdNow || this.info.cwd;
+        const flatToks = [];
+        const flatFiles = [];
+        const flatCtxs = [];
+        for (const g of pathGroups) {
+          for (const t of g.toks) {
+            const abs = resolveTermPath(t.path, base, app.home);
+            flatToks.push(t);
+            flatCtxs.push(g.ctx);
+            flatFiles.push(abs ? { hostID: this.hostID, ws: this.ws, path: abs, terminal: this.id, ctx: this.ctx, line: t.line, column: t.col } : null);
+          }
+        }
+        asyncBatches.push(pathRoutes(flatFiles).then((routes) => flatToks.map((t, i) => {
+          const ctx = flatCtxs[i];
+          return this.buildPathLink(t, flatFiles[i], routes[i], ctx.cellAt(t.start), ctx.cellAt(t.end - 1));
+        }).filter(Boolean)));
+      }
+    }
+    if (commitItems.length) {
+      const run = this.agent?.run || this.info?.agent?.run;
+      const src = { ws: this.ws, dir: this.info.cwdNow || this.info.cwd, ctx: this.ctx, ...(run ? { run } : {}) };
+      const unique = [...new Set(commitItems.map((it) => it.tok.text))];
+      const limit = typeof MAX_COMMITS === 'number' && MAX_COMMITS > 0 ? MAX_COMMITS : 60;
+      const chunks = [];
+      for (let i = 0; i < unique.length; i += limit) chunks.push(probeCommits(src, unique.slice(i, i + limit)));
+      asyncBatches.push(Promise.all(chunks).then((maps) => {
+        const found = new Map();
+        for (const m of maps) for (const [k, v] of m) found.set(k, v);
+        const out = [];
+        for (const { tok: t, ctx } of commitItems) {
+          const c = found.get(t.text);
+          if (!c) continue;
+          const start = ctx.cellAt(t.start), end = ctx.cellAt(t.end - 1);
+          if (!start || !end) continue;
+          out.push({
+            text: t.text,
+            range: { start, end },
+            decorations: { underline: true, pointerCursor: true },
+            activate: (ev) => openCommitMenu(c, ev, src, () => this.focus()),
+            press: (ev) => openCommitMenu(c, ev, src, () => this.focus()), copy: c.sha,
+            hover: () => { this.host.title = `${commitHint(c)}，单击打开菜单`; },
+            leave: () => { this.host.title = ''; },
+          });
+        }
+        return out;
+      }, () => []));
+    }
+    for (const p of legacyCommitPromises) asyncBatches.push(p);
+    let asyncLinks = [];
+    if (asyncBatches.length) {
+      let timer = 0;
+      const late = new Promise((resolve) => { timer = setTimeout(() => resolve([]), wait); });
+      const lists = await Promise.all(asyncBatches.map((p) => Promise.race([p, late])));
+      clearTimeout(timer);
+      asyncLinks = lists.flat();
+    }
+    return { links: [...osc, ...syncLinks, ...asyncLinks], view };
   }
   // OSC 8 links in the visible rows: one per run of cells with the same
   // link id (a wrapped run continues on the next row); http(s) only, like
@@ -3156,7 +3481,7 @@ class TerminalPane {
     }
     return out;
   }
-  dispose({ closed = false } = {}) { switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed }); this.cancelGeometryInput(); cancelAnimationFrame(this.raf); this.raf = 0; cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; if (this._headUpdaters) this._headUpdaters.length = 0; this.inputHold.drop(); this.chat?.dispose(); this.mask?.dispose(); if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer); this.hintTimer = 0; clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; if (typeof checkPanes !== 'undefined') checkPanes.delete(this); this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); }
+  dispose({ closed = false } = {}) { switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed }); this.cancelGeometryInput(); cancelAnimationFrame(this.raf); this.raf = 0; cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; if (this._headUpdaters) this._headUpdaters.length = 0; this.inputHold.drop(); this.chat?.dispose(); this.mask?.dispose(); if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer); this.hintTimer = 0; clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; if (typeof checkPanes !== 'undefined') checkPanes.delete(this); this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this._hostRect = null; this._linkBlockCache = null; this.fit?.setMeasuredRect?.(null); this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); if (typeof syncRemotePoller === 'function') syncRemotePoller(); }
 }
 registerPaneType('terminal', { create: (leaf, _ctx, opts = {}) => {
   const info = app.terms.get(leaf.id);
@@ -3223,7 +3548,7 @@ function onFocus(key) {
     recent.set('all', noteFocus(recent.get('all') || [], { ws: p.ws, ctx: p.ctx, id: p.id }));
   }
   const tab = tabOf(p.ctx, key);
-  if (tab && tab.focus !== key) { tab.focus = key; saveUiNow(); renderTabs(); }
+  if (tab && tab.focus !== key) { tab.focus = key; (typeof saveUi === 'function' ? saveUi : saveUiNow)(); renderTabs(); }
   $$('.pane.focused', s.el).forEach((x) => x.classList.toggle('focused', x.dataset.pane === key));
   p.el.classList.add('focused');
   if (p.unread?.()) markSeen(p);
@@ -3824,15 +4149,43 @@ export function initTerminals(area) {
   bus.on('workspace', carryFloatingLayout);
   // An ssh session can drop without a keypress or server event. Manual CLIs
   // use the sidebar's shared observation below so every view gets one state.
-  setInterval(() => {
-    if (document.hidden) return;
+  // On-demand visible poller: zero idle timers when no live non-agent SSH pane exists.
+  let remotePollerPrimed = false;
+  const hasRemotePane = () => {
     for (const p of panes.values()) {
-      if (p.kind === 'terminal' && p.info?.alive && !p.agent && p.info.remote) p.refreshCwd();
+      if (p.kind === 'terminal' && p.info?.alive && !p.agent && p.info.remote) return true;
     }
-  }, 3000);
+    return false;
+  };
+  const remotePoller = createVisiblePoller({
+    isVisible: () => !document.hidden && hasRemotePane(),
+    load: () => {
+      if (!remotePollerPrimed) { remotePollerPrimed = true; return hasRemotePane(); }
+      let found = false;
+      for (const p of panes.values()) {
+        if (p.kind === 'terminal' && p.info?.alive && !p.agent && p.info.remote) {
+          found = true;
+          p.refreshCwd();
+        }
+      }
+      return found;
+    },
+    onData: (found) => (found ? 3000 : null),
+    onError: () => (hasRemotePane() ? 3000 : null),
+  });
+  syncRemotePoller = () => {
+    if (hasRemotePane()) {
+      if (!remotePoller.live) { remotePollerPrimed = false; remotePoller.start(); }
+    } else if (remotePoller.live) {
+      remotePoller.stop();
+      remotePollerPrimed = false;
+    }
+  };
+  bindPageVisibility(remotePoller);
+  syncRemotePoller();
   bus.on('agent-terminals', (list, hostID) => {
     if (!hostFocused(hostID)) return;
-    const batch = { runs: [], dirtyTabs: false, dirtyBroadcastTabs: undefined, changed: false };
+    const batch = { runs: [], dirtyTabs: false, dirtyBroadcastTabs: undefined, dirtyDedupeTabs: null, changed: false };
     for (const t of list) {
       const p = floating?.pane?.hostID === hostID && floating.pane.id === t.id ? floating.pane : t.ws === app.wsId ? panes.get(termKey(t.id)) : null;
       // Managed panes normally use run events. A released Agent is the one
@@ -3840,6 +4193,7 @@ export function initTerminals(area) {
       if (p?.kind === 'terminal' && (!p.agent || !t.agent)) p.observeTerminal(t, batch);
     }
     for (const run of batch.runs) run();
+    if (batch.dirtyDedupeTabs) for (const tab of batch.dirtyDedupeTabs) dedupeHeads(tab);
     if (batch.dirtyTabs) renderTabs();
     if (batch.dirtyBroadcastTabs) {
       for (const tab of batch.dirtyBroadcastTabs) {
@@ -4238,8 +4592,12 @@ function renderTabs() {
       return;
     }
     if (ren && (ren.focusPending || (focused && focused.id === p.id))) restore = { id: p.id, select: ren.focusPending, start: focused?.start, end: focused?.end };
+    const stCls = st ? (typeof stClass === 'function' ? stClass(st) : st) : '';
+    const tabClasses = [isUnread ? 'unread' + (news ? ' cmd-' + news : '') : '', lead ? 'has-lead' : ''].filter(Boolean).join(' ');
     const el = h('div.tab' + (ren?.error ? '.rename-error' : ''), {
-      role: 'tab', tabindex: sel ? '0' : '-1', 'aria-selected': sel ? 'true' : 'false', dataset: { tab: tab.id }, class: isUnread ? 'unread' + (news ? ' cmd-' + news : '') : undefined,
+      role: 'tab', tabindex: sel ? '0' : '-1', 'aria-selected': sel ? 'true' : 'false',
+      dataset: stCls ? { tab: tab.id, agentSt: stCls } : { tab: tab.id },
+      class: tabClasses || undefined,
       'aria-label': `${label}${lead ? '，' + lead.title : ''}${rm ? '，' + rm.aria : ''}${st ? '，' + stText : ''}${link ? '，' + link.short : ''}${isUnread ? (news === 'fail' ? '，命令失败未查看' : news ? '，命令完成未查看' : '，未读') : ''}${bcast ? '，广播中' : ''}${keys.length > 1 ? `，${keys.length} 个窗格` : ''}${ren ? '，正在重命名' : ''}`,
       title: `${label}${lead ? '\n' + lead.title : ''}\n${cwd}${creatorTitle.length ? `\n${creatorTitle.join('\n')}` : ''}${shortcut ? `\n${shortcut}` : ''}`,
       onpointerdown: (e) => startTabDrag(e, e.currentTarget, tab),
@@ -4560,6 +4918,7 @@ bus.on('terminals-changed', () => {
 // a terminal's screen it belongs to the program, so there ⌘⇧↩, the bar or a
 // double-click on the header restore.
 window.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || e.defaultPrevented || !zoomed.size) return;
   const tab = activeTab();
   const zoomedKey = tab && cur() ? zoomKey(tab) : null;
   if (!escRestoresZoom({ key: e.key, zoomed: zoomedKey, defaultPrevented: e.defaultPrevented, inside: !!e.target.closest?.(ESC_OWNERS) })) return;
@@ -4612,7 +4971,11 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
   if (!el.hidden) {
     if (ctx === cur()) noteTabSwitch(tab, 'reveal');
     if (ctx === cur()) bgPump(); // connects what is shown now, not on the next frame
-    requestAnimationFrame(() => { for (const k of leafKeys(tab.tree)) { panes.get(k)?.ensureOpen(); panes.get(k)?.refit?.(true); } });
+    requestAnimationFrame(() => {
+      const ps = leafKeys(tab.tree).map((k) => panes.get(k)).filter(Boolean);
+      for (const p of ps) p.ensureOpen?.({ refit: false });
+      for (const p of ps) p.refit?.(true);
+    });
   }
 }
 function mountedNode(tab, n, node) {
@@ -4804,11 +5167,15 @@ function activate(tabId) {
   const s = space(cur());
   for (const [id, el] of s.tabEls) el.hidden = id !== tabId;
   if (tab && s.tabEls.get(tabId)?.hidden === false) noteTabSwitch(tab, 'reveal');
-  saveUiNow();
+  (typeof saveUi === 'function' ? saveUi : saveUiNow)();
   renderTabs();
   if (tab) {
     bgPump(); // a hidden tab the queue has not reached connects first
-    requestAnimationFrame(() => { for (const k of leafKeys(tab.tree)) { panes.get(k)?.ensureOpen(); panes.get(k)?.refit?.(true); } });
+    requestAnimationFrame(() => {
+      const ps = leafKeys(tab.tree).map((k) => panes.get(k)).filter(Boolean);
+      for (const p of ps) p.ensureOpen?.({ refit: false });
+      for (const p of ps) p.refit?.(true);
+    });
   }
 }
 // ---------- deferred focus ownership ----------
@@ -5030,7 +5397,8 @@ const bg = { armed: false, timer: 0, at: 0, started: new Set(), deferFrom: 0, la
 const termPane = (p) => p?.kind === 'terminal' && !p.released;
 // a stream that is still opening or replaying its first screen
 const streaming = (p) => { const st = p.sock?.state; return st === 'idle' || st === 'connecting' || st === 'retry' || (st === 'open' && !!p.syncing); };
-const shownPanes = () => [...new Set([...tabPanes(activeTab()).filter(p => !isFloating(p)), ...(floating?.pane && !floating.state.collapsed ? [floating.pane] : [])])].filter(termPane);
+const visiblePanes = () => [...new Set([...tabPanes(activeTab()).filter(p => !isFloating(p)), ...(floating?.pane && !floating.state.collapsed ? [floating.pane] : [])])].filter((p) => p && !p.released);
+const shownPanes = () => visiblePanes().filter(termPane);
 // Panes still without a stream, in the order they should get one: the tabs
 // after the active one (the likeliest next switch), the rest of this
 // workspace, then parked panes of other workspaces.
@@ -5128,6 +5496,7 @@ function clearWorkspaceView() {
   for (const p of panes.values()) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) p.el.remove(); else p.dispose(); }
   for (const s of spaces.values()) s.el.remove();
   panes.clear(); spaces.clear(); termCtx.clear();
+  if (typeof syncRemotePoller === 'function') syncRemotePoller();
 }
 
 // The page is leaving a host (or the host was removed): tear its view down the
@@ -5141,6 +5510,7 @@ export function retireHost(hostID) {
   own.clear();
   spaces.bound(hostID).clear();
   termCtx.bound(hostID).clear();
+  if (typeof syncRemotePoller === 'function') syncRemotePoller();
 }
 
 // A host left the page's host list for good: its parked terminals are gone too
@@ -5229,8 +5599,8 @@ export function showVisited(id) {
 // N5: draw a workspace from the list its hover prefetch read (≤ TTL_MS old)
 // and correct in place when the switch's own read answers, as a revisit does.
 // The visible panes connect now and take the prefetched io streams.
-export function showPrefetched(list, { save = true } = {}) {
-  if (!showWorkspace(list, { save })) return false;
+export function showPrefetched(list, { save = true, prune = true } = {}) {
+  if (!showWorkspace(list, { save, prune })) return false;
   settling = true;
   settlingIds = new Set(list.map((t) => t.id));
   return true;
@@ -5264,11 +5634,11 @@ export function beginWorkspace({ state = 'loading', message = '', retry = null, 
 }
 
 // Called only with a successful, well-formed terminal list for app.wsId.
-export function showWorkspace(list, { save = true } = {}) {
+export function showWorkspace(list, { save = true, prune = true, startedAt } = {}) {
   const valid = validTerminalList(list, app.wsId);
   if (!valid) return false;
   carryFloatingLayout();
-  if (settling) return settleWorkspace(valid);
+  if (settling) return settleWorkspace(valid, { save, prune, startedAt });
   clearWorkspaceView();
   workspaceState = 'ready';
   workspaceIssue = null;
@@ -5276,8 +5646,8 @@ export function showWorkspace(list, { save = true } = {}) {
   const hostID = activeHostID();
   const stamped = valid.map((t) => withHost(t, hostID));
   app.terms = new HostScopedMap(undefined, stamped.map((t) => [t.id, t]));
-  reconcile(stamped);
-  const observations = { runs: [], dirtyTabs: false, dirtyBroadcastTabs: null, changed: false, save };
+  reconcile(stamped, { prune });
+  const observations = { runs: [], dirtyTabs: false, dirtyBroadcastTabs: null, dirtyDedupeTabs: null, changed: false, save, startedAt };
   for (const t of stamped) {
     if (save && typeof AgentChat === 'function') {
       const engine = t.agent?.engine || t.unmanaged?.engine;
@@ -5292,6 +5662,7 @@ export function showWorkspace(list, { save = true } = {}) {
     panes.set(termKey(t.id), PANE_TYPES.get('terminal').create({ k: 'terminal', id: t.id }, undefined, { lazy: true, deferPump: true }));
   }
   for (const observed of observations.runs) observed();
+  if (observations.dirtyDedupeTabs) for (const tab of observations.dirtyDedupeTabs) dedupeHeads(tab);
   // Membership can change even when every surviving pane's metadata is equal.
   for (const c of Object.values(app.ui.contexts)) for (const tab of c.tabs) {
     applyBroadcast(tab);
@@ -5303,10 +5674,11 @@ export function showWorkspace(list, { save = true } = {}) {
   for (const [ctx, c] of Object.entries(app.ui.contexts)) for (const tab of c.tabs) for (const leaf of leaves(tab.tree)) {
     if (leaf.k === 'terminal' || panes.has(paneKey(leaf))) continue;
     const p = PANE_TYPES.get(leaf.k)?.create(leaf, ctx);
-    if (p) panes.set(p.key, p); else tab.tree = removeLeaf(tab.tree, paneKey(leaf));
+    if (p) panes.set(p.key, p); else if (prune) tab.tree = removeLeaf(tab.tree, paneKey(leaf));
   }
   tidyTabs();
   if (save) saveUiNow();
+  if (typeof syncRemotePoller === 'function') syncRemotePoller();
   // The visible tab's streams start before anything else the switch opens
   // (watchers, editor, agents): the browser performs WebSocket handshakes to
   // one host in the order they were created, so a visible terminal queued
@@ -5324,11 +5696,19 @@ function tidyTabs() {
     if (!c.tabs.some((tab) => tab.id === c.active)) c.active = c.tabs[0]?.id || null;
   }
 }
+// Run one authoritative reconcile + persist once live workspace metadata lands
+// after a provisional warm-boot snapshot hydration.
+export function reconcileWorkspace() {
+  if (workspaceState !== 'ready' || settling) return false;
+  settling = true;
+  settlingIds = new Set(app.terms.keys());
+  return settleWorkspace([...app.terms.values()], { save: true, prune: true });
+}
 // N4: the list for a workspace shown from `visited` arrived. Correct it in
 // place: new terminals are added, gone ones taken away, and only the tabs
 // whose split tree changed are redrawn. Panes that stay keep their element,
 // so nothing flashes and the keyboard stays where it was.
-function settleWorkspace(list) {
+function settleWorkspace(list, { save = true, prune = true, startedAt } = {}) {
   settling = false;
   // The panes were usable before the list landed. A terminal opened here in
   // the meantime may be missing from it, and one closed here may still be in
@@ -5354,10 +5734,10 @@ function settleWorkspace(list) {
   const hostID = activeHostID();
   const stamped = valid.map((t) => withHost(t, hostID));
   app.terms = new HostScopedMap(undefined, stamped.map((t) => [t.id, t]));
-  reconcile(stamped);
-  const observations = { runs: [], dirtyTabs: false, dirtyBroadcastTabs: null, changed: false };
+  reconcile(stamped, { prune });
+  const observations = { runs: [], dirtyTabs: false, dirtyBroadcastTabs: null, dirtyDedupeTabs: null, changed: false, save, startedAt };
   for (const t of stamped) {
-    if (typeof AgentChat === 'function') {
+    if (save && typeof AgentChat === 'function') {
       const engine = t.agent?.engine || t.unmanaged?.engine;
       if (t.alive !== false && engine !== 'claude' && engine !== 'codex') AgentChat.clearStoredPreference?.(t);
     }
@@ -5370,6 +5750,7 @@ function settleWorkspace(list) {
     panes.set(termKey(t.id), PANE_TYPES.get('terminal').create({ k: 'terminal', id: t.id }, undefined, { lazy: true, deferPump: true }));
   }
   for (const observed of observations.runs) observed();
+  if (observations.dirtyDedupeTabs) for (const tab of observations.dirtyDedupeTabs) dedupeHeads(tab);
   // Reclaim every terminal the authoritative list confirmed gone from this
   // host's view, not just still-released ones. A visible first frame runs
   // ensureOpen -> revive, which flips released back to false before the 4004
@@ -5434,7 +5815,8 @@ function settleWorkspace(list) {
     if (owner.isConnected && owner.getClientRects().length) { if (owner !== active) owner.focus({ preventScroll: true }); }
     else if (ownerInArea) focusActive();
   }
-  saveUiNow();
+  if (save) saveUiNow();
+  if (typeof syncRemotePoller === 'function') syncRemotePoller();
   connectShown();
   connectNext();
   bgPump();
@@ -5443,10 +5825,27 @@ function settleWorkspace(list) {
 }
 // Put every terminal in its context's tabs; keep saved layouts for the rest.
 function reconcile(list) {
+  const prune = arguments[1]?.prune !== false;
   bus.emit('terminal-layout-reconcile', { phase: 'before', hostID: app.hostId, wsID: app.wsId });
   const ws = app.ws;
+  // When workspace metadata is provisional (warm-boot snapshot before live
+  // /api/workspaces), keep each terminal's declared/saved context intact and
+  // defer destructive pruning until live workspace metadata arrives.
+  const savedCtxOf = !prune ? new Map() : null;
+  if (savedCtxOf) {
+    for (const [key, c] of Object.entries(app.ui.contexts)) {
+      for (const tab of Array.isArray(c?.tabs) ? c.tabs : []) {
+        const tree = migrate(tab.tree);
+        if (!tree) continue;
+        for (const k of leafKeys(tree)) {
+          if (k.startsWith('terminal:')) savedCtxOf.set(k.slice('terminal:'.length), key);
+        }
+      }
+    }
+  }
   for (const t of list) {
     let c = t.context && contextExists(ws, t.context) ? t.context : null;
+    if (!c && !prune) c = t.context || savedCtxOf.get(t.id) || null;
     if (!c) c = contextOf(ws, t.cwd) || app.ui.ctx;
     if (c) termCtx.set(t.id, c);
   }
@@ -5461,7 +5860,7 @@ function reconcile(list) {
       // Only terminal leaves are reconciled. Registered non-terminal panes
       // (browser, team, history, …) stay in the layout and are recreated by
       // PANE_TYPES below, so this read cannot clear another feature's pane.
-      if (k.startsWith('terminal:') && (!live.has(k) || termCtx.get(id) !== key)) {
+      if (prune && k.startsWith('terminal:') && (!live.has(k) || termCtx.get(id) !== key)) {
         if (!captured) { bus.emit('terminal-layout-prune'); captured = true; }
         tab.tree = removeLeaf(tab.tree, k);
       }
@@ -5638,14 +6037,18 @@ const visibleCache = {
 };
 export function refreshAgentState() {
   const hasVis = typeof visiblePane === 'function' && typeof cur === 'function';
+  const dedupeTabs = new Set();
   for (const p of panes.values()) {
     if (!hasVis || visiblePane(p.key) || p.chat?.active) {
       p._updateDirty = false;
-      p.update();
+      p.update({ dedupe: false });
+      const view = p.el?.closest?.('.term-tabview');
+      if (view?._tab) dedupeTabs.add(view._tab);
     } else {
       p._updateDirty = true;
     }
   }
+  if (typeof dedupeHeads === 'function') for (const tab of dedupeTabs) dedupeHeads(tab);
   renderTabs();
   // the focused agent terminal is being looked at: its new output is seen
   const a = document.activeElement?.closest?.('.pane')?.dataset.pane;
@@ -6745,7 +7148,7 @@ export async function openAddMenu(anchor = addBtn, { any = false, agentsOnly = f
         // FT8-02: the empty state says what to do next.
         if (profiles === null) items.push({ label: `读取 Agent 列表失败：${profilesError?.message || profilesError}`, disabled: true });
         else items.push({ label: '添加 Agent CLI…', icon: 'plus', sub: '没有可用的 Agent CLI', title: 'CLI 装在非标准位置或只有包装脚本时，手动填它的命令',
-          onClick: () => addCliDialog().then((list) => { if (list) openAddMenu(anchor, { any, agentsOnly }); }) });
+          onClick: () => import('./add-cli.js').then((m) => m.addCliDialog()).then((list) => { if (list) openAddMenu(anchor, { any, agentsOnly }); }) });
         items.push({ label: '重新检测', icon: 'refresh', keep: true, title: '重新扫描 PATH 和包装脚本（刚装好 CLI 时用）',
           sub: rescan === 'running' ? '正在检测…' : rescan === 'none' ? '仍没有发现 Agent CLI' : rescan.startsWith('err:') ? `检测失败：${rescan.slice(4)}` : '',
           onClick: rescanProfiles });
@@ -6855,7 +7258,7 @@ export async function openAddMenu(anchor = addBtn, { any = false, agentsOnly = f
     // listed twice.
     if (profiles !== null && groups.length) {
       items.push('-', { label: '没找到？添加 CLI…', icon: 'plus', title: 'PATH 里有但没被认出的 Agent CLI：手动添加，以后 ＋ 菜单就有它',
-        onClick: () => { closeMenu(); addCliDialog(); } });
+        onClick: () => { closeMenu(); void import('./add-cli.js').then((m) => m.addCliDialog()); } });
     }
     if (!agentsOnly && extras.length) items.push('-', ...extras);
     return items;
@@ -7194,7 +7597,7 @@ export function revealPane(key, { focus = false, intent, valid = () => true } = 
 export const tabOfPane = (key) => { const p = panes.get(key); return p ? tabOf(p.ctx, key) || null : null; };
 export const leafKeysOf = (tab) => leafKeys(tab?.tree);
 export { split as splitPane, closePane, onFocus as notePaneFocus, renderTabs as refreshTabs };
-export function refitAll() { for (const p of viewPanes()) p.refit(); }
+export function refitAll() { for (const p of visiblePanes()) p.refit?.(); }
 export function endResizeDrag() { resizeGate.dragEnded(); }
 // TM-04: PTY resizes wait for the end of a drag / window resize (ptyresize.js).
 window.addEventListener('resize', () => resizeGate.windowResized());
@@ -7223,7 +7626,8 @@ window.addEventListener('loom:native', (e) => {
 // The font size setting `px` plus this window's zoom (FT38-03).
 export function setFontSize(px = app.settings.termFont) {
   const size = clampFont(px + fontZoom);
-  for (const p of viewPanes()) { if (p.term && p.term.options.fontSize !== size) { p.term.options.fontSize = size; p.refit(); } }
+  const targets = typeof shownPanes === 'function' ? shownPanes() : viewPanes();
+  for (const p of targets) { if (p.term && p.term.options.fontSize !== size) { p.term.options.fontSize = size; p.refit(); } }
 }
 // FT38-03: change the zoom (dir +1/-1, 0 resets; or an absolute size from a
 // pinch) and show it in `pane` for a moment. A key press is one step and
@@ -7248,20 +7652,31 @@ export const terminalFontSize = termFontSize;
 export const allPanes = () => [...panes.values()];
 bus.on('settings', (s) => {
   const view = viewPanes();
+  const shown = typeof shownPanes === 'function' ? shownPanes() : view;
   // Parked workspaces/hosts keep receiving output in the pool after leaving
   // the view map. Trim those buffers too; a returning tab reuses its xterm.
   // The view also contains task process panes, which are outside the pool.
   for (const p of new Set([...pool.panes.values(), ...view])) {
     if (p.term && p.term.options.scrollback !== s.termScrollback) p.term.options.scrollback = s.termScrollback;
   }
+  let family;
+  // Scope layout-triggering font/lineHeight updates to visible panes; hidden
+  // tabs/contexts pick them up lazily in syncFont() on reveal.
+  for (const p of shown) {
+    if (!p.term) continue;
+    let changed = false;
+    if (p.term.options.lineHeight !== s.termLineHeight) { p.term.options.lineHeight = s.termLineHeight; changed = true; }
+    if (family === undefined) family = fontFamilyFor(s.termFontFamily);
+    if (p.term.options.fontFamily !== family) { p.term.options.fontFamily = family; changed = true; }
+    if (changed) { p._gridCache = null; p.fit?.clearPaddingCache?.(); p.refit(); }
+  }
+  let optMeta, contrast, sr;
   for (const p of view) {
     if (!p.term) continue;
-    if (p.term.options.lineHeight !== s.termLineHeight) { p.term.options.lineHeight = s.termLineHeight; p.refit(); }
-    const family = fontFamilyFor(s.termFontFamily);
-    if (p.term.options.fontFamily !== family) { p.term.options.fontFamily = family; p.refit(); }
-    if (p.term.options.macOptionIsMeta !== optionIsMeta()) p.term.options.macOptionIsMeta = optionIsMeta();
-    if (p.term.options.minimumContrastRatio !== minContrast()) p.term.options.minimumContrastRatio = minContrast();
-    if (p.term.options.screenReaderMode !== screenReader()) p.term.options.screenReaderMode = screenReader();
+    if (optMeta === undefined) { optMeta = optionIsMeta(); contrast = minContrast(); sr = screenReader(); }
+    if (p.term.options.macOptionIsMeta !== optMeta) p.term.options.macOptionIsMeta = optMeta;
+    if (p.term.options.minimumContrastRatio !== contrast) p.term.options.minimumContrastRatio = contrast;
+    if (p.term.options.screenReaderMode !== sr) p.term.options.screenReaderMode = sr;
   }
   // 快捷键改派后，小 × 的悬停提示要显示新的「关闭窗格」快捷键。
   const title = paneCloseTitle();
@@ -7292,6 +7707,7 @@ export function applyTerminalTitle(hostID, id, title, pinned) {
   const p = focused ? (floating?.pane?.hostID === hostID && floating.pane.id === id ? floating.pane : panes.get(termKey(id))) : null;
   if (p) {
     // Title observations supersede the pending GET just like complete ones.
+    p.wsTitle = null;
     p.refreshing?.abort();
     p.refreshing = null;
     p.info.title = title;
@@ -7304,11 +7720,16 @@ export function applyTerminalTitle(hostID, id, title, pinned) {
 }
 // A git status answer can start or end a pane's operation badge.
 bus.on('git', () => {
+  const dedupeTabs = new Set();
   for (const p of panes.values()) {
     if (p.kind !== 'terminal' || !p.gitOpEl || !p.updateGitOp()) continue;
     const view = p.el.closest('.term-tabview');
-    if (view?._tab) dedupeHeads(view._tab);
+    if (view?._tab) dedupeTabs.add(view._tab);
   }
+  for (const tab of dedupeTabs) dedupeHeads(tab);
+});
+bus.on('term-scheme', () => {
+  for (const p of viewPanes()) { p.fit?.clearPaddingCache?.(); }
 });
 bus.on('terminal-renamed', (m) => { if (hostFocused(m.hostID)) applyTerminalTitle(m.hostID, m.terminal, m.title, m.pinned); });
 bus.on('file-dirty', () => renderTabs());

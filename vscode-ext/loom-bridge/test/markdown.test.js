@@ -3,10 +3,12 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { extendMarkdownIt, fileLink, codeSymbol, symbolMatches } = require('../markdown-plugin');
-const { serveDocument, renderPDF } = require('../markdown-pdf');
+const vm = require('node:vm');
+const { extendMarkdownIt, fileLink, codeSymbol, symbolMatches, invalidateFileStatCache } = require('../markdown-plugin');
+const { serveDocument, renderPDF, _resetMermaidCache } = require('../markdown-pdf');
 
 test('markdown-it plugin counts actual fences, escapes source and preserves other renderers', () => {
   const md = { utils: { escapeHtml: (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') }, renderer: {
@@ -267,4 +269,237 @@ test('fileLink caches stat/writer/roots/resolved metadata and extendMarkdownIt r
   assert.equal(writerCalls, 1, 'per-render cache active across tokens in one render');
   md.renderer.render([{ type: 'code_inline', content: 'a.go:3' }], {}, env);
   assert.equal(writerCalls, 2, 'renderCache reset between renders');
+});
+
+test('WPBV-03: shared TTL stat cache avoids repeated fs.statSync across renders and invalidates on file changes', async (t) => {
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'loom-stat-cache-')));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const fileA = path.join(dir, 'a.go');
+  const fileB = path.join(dir, 'b.go');
+  await fs.writeFile(fileA, 'x\n');
+  const doc = { fsPath: path.join(dir, 'doc.md') };
+  const links = { roots: () => [dir] };
+  const md = {
+    utils: { escapeHtml: (s) => s },
+    renderer: {
+      rules: { fence: () => '', code_inline: (tokens, i) => `<code>${tokens[i].content}</code>` },
+      render(tokens, o, env) { return tokens.map((tk, i) => (tk.type === 'code_inline' ? this.rules.code_inline(tokens, i, o, env, this) : '')).join(''); },
+    },
+  };
+  extendMarkdownIt(md, links);
+  invalidateFileStatCache();
+
+  let statCalls = 0;
+  const origStatSync = fsSync.statSync;
+  fsSync.statSync = (...args) => { statCalls++; return origStatSync(...args); };
+  t.after(() => { fsSync.statSync = origStatSync; });
+
+  const tokens = [{ type: 'code_inline', content: 'a.go:1' }, { type: 'code_inline', content: 'b.go:1' }];
+  const r1 = md.renderer.render(tokens, {}, { currentDocument: doc });
+  assert.match(r1, /data-loom-path/);
+  assert.equal(statCalls, 2, 'first render stats both candidate paths once');
+
+  const r2 = md.renderer.render(tokens, {}, { currentDocument: doc });
+  assert.equal(r2, r1);
+  assert.equal(statCalls, 2, 'second render reuses shared TTL stat cache with 0 fs.statSync calls');
+
+  // Create b.go and invalidate its cache entry: next render picks up b.go immediately.
+  await fs.writeFile(fileB, 'y\n');
+  invalidateFileStatCache(fileB);
+  const r3 = md.renderer.render(tokens, {}, { currentDocument: doc });
+  assert.equal((r3.match(/<a /g) || []).length, 2, 'invalidation lets newly created file resolve');
+  assert.equal(statCalls, 3, 'only invalidated path is re-statted');
+});
+
+test('WPBV-03: extension.js avoids eager onDidOpenTextDocument prepareLinks and evicts/bounds preview caches', () => {
+  const src = fsSync.readFileSync(path.join(__dirname, '../extension.js'), 'utf8');
+  assert.doesNotMatch(src, /onDidOpenTextDocument\([^)]*\)\s*=>\s*\{[^}]*prepareLinks/, 'no eager prepareLinks on plain Markdown opens');
+  assert.match(src, /if \(msg\.markdown\) await prepareLinks\(msg\.path\);/, 'openFile still pre-warms Markdown previews');
+
+  // Verify evictDocCaches and 64-entry LRU cap directly.
+  const Module = require('node:module');
+  const origLoad = Module._load;
+  Module._load = (request, parent, isMain) => (request === 'vscode' ? {} : origLoad(request, parent, isMain));
+  let caches;
+  try {
+    delete require.cache[require.resolve('../extension')];
+    caches = require('../extension')._docCaches;
+  } finally {
+    Module._load = origLoad;
+  }
+  assert.equal(caches.MAX_DOC_CACHE, 64);
+  for (let i = 0; i < 80; i++) {
+    const p = `/doc/${i}.md`;
+    caches.lruSet(caches.writers, p, { w: null, at: i });
+    caches.lruSet(caches.drifts, p, { named: false, files: new Map(), at: i });
+    caches.lruSet(caches.symbolSets, p, { hits: new Map(), at: i });
+  }
+  assert.equal(caches.writers.size, 64, 'writers Map bounded at 64 entries');
+  assert.equal(caches.drifts.size, 64, 'drifts Map bounded at 64 entries');
+  assert.equal(caches.symbolSets.size, 64, 'symbolSets Map bounded at 64 entries');
+  assert.equal(caches.writers.has('/doc/0.md'), false, 'oldest entries evicted');
+  assert.equal(caches.writers.has('/doc/79.md'), true, 'newest entries kept');
+
+  caches.evictDocCaches('/doc/79.md');
+  assert.equal(caches.writers.has('/doc/79.md'), false, 'evictDocCaches clears writers');
+  assert.equal(caches.drifts.has('/doc/79.md'), false, 'evictDocCaches clears drifts');
+  assert.equal(caches.symbolSets.has('/doc/79.md'), false, 'evictDocCaches clears symbolSets');
+});
+
+test('WPBV-04: markdown-preview.js loads mermaid lazily, caches SVGs per theme/source, skips caching errors, and markdown-pdf.js reads mermaid.min.js lazily', async (t) => {
+  const previewSrc = fsSync.readFileSync(path.join(__dirname, '../markdown-preview.js'), 'utf8');
+  function createPreviewHarness(initialBlocks = [], { dark = false } = {}) {
+    const scriptsAppended = [];
+    const initThemes = [];
+    const renderedSources = [];
+    const listeners = new Map();
+    const bodyClasses = new Set(dark ? ['vscode-dark'] : []);
+    let blocks = [];
+
+    const makeNode = (src) => {
+      const classes = new Set();
+      const attrs = {};
+      const node = {
+        textContent: src,
+        innerHTML: '',
+        dataset: {},
+        isConnected: true,
+        alerts: [],
+        classList: {
+          add: (c) => classes.add(c),
+          contains: (c) => classes.has(c),
+        },
+        setAttribute: (k, v) => { attrs[k] = v; },
+        getAttribute: (k) => attrs[k],
+        prepend: (el) => node.alerts.push(el),
+      };
+      return node;
+    };
+    const setBlocks = (sources) => { blocks = sources.map(makeNode); };
+    setBlocks(initialBlocks);
+
+    const sandbox = {
+      URL,
+      mermaid: {
+        initialize(cfg) { initThemes.push(cfg.theme); },
+        async render(id, src) {
+          renderedSources.push({ id, src, theme: initThemes.at(-1) });
+          if (src.includes('BAD')) throw new Error('syntax error');
+          return { svg: `<svg data-src="${src}" data-theme="${initThemes.at(-1)}"></svg>` };
+        },
+      },
+      window: {
+        addEventListener(type, fn) { listeners.set(type, fn); },
+      },
+      document: {
+        currentScript: { src: 'http://127.0.0.1/tok/markdown-preview.js', nonce: 'n1' },
+        head: {
+          append(script) {
+            scriptsAppended.push(script);
+            if (script.onload) queueMicrotask(() => script.onload());
+          },
+        },
+        body: {
+          classList: {
+            contains: (c) => bodyClasses.has(c),
+            add: (c) => bodyClasses.add(c),
+            remove: (c) => bodyClasses.delete(c),
+          },
+          prepend() {},
+        },
+        fonts: { ready: Promise.resolve() },
+        images: [],
+        createElement(tag) {
+          return { tag, className: '', textContent: '', attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } };
+        },
+        querySelectorAll(sel) {
+          if (sel === 'pre.loom-mermaid:not([data-rendered])') return blocks.filter((b) => b.dataset.rendered !== 'true');
+          if (sel === '.loom-mermaid-error') return blocks.flatMap((b) => b.alerts);
+          return [];
+        },
+      },
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(previewSrc, sandbox);
+    return {
+      sandbox,
+      scriptsAppended,
+      initThemes,
+      renderedSources,
+      getBlocks: () => blocks,
+      setBlocks,
+      fireUpdate: () => listeners.get('vscode.markdown.updateContent')(),
+    };
+  }
+
+  // (a) Plain Markdown with 0 Mermaid blocks resolves loomMarkdownReady without injecting mermaid.min.js.
+  const plain = createPreviewHarness([]);
+  await plain.sandbox.loomMarkdownReady;
+  assert.equal(plain.scriptsAppended.length, 0, 'zero Mermaid blocks never inject mermaid.min.js');
+  assert.deepEqual([...plain.sandbox.loomMarkdownErrors], []);
+
+  // (b) Re-firing updateContent with unchanged Mermaid source reuses cached SVG synchronously without calling mermaid.render().
+  const withDiagrams = createPreviewHarness(['graph LR\nA-->B']);
+  await withDiagrams.sandbox.loomMarkdownReady;
+  assert.equal(withDiagrams.scriptsAppended.length, 1);
+  assert.equal(withDiagrams.renderedSources.length, 1);
+  assert.equal(withDiagrams.getBlocks()[0].innerHTML, '<svg data-src="graph LR\nA-->B" data-theme="default"></svg>');
+
+  // Simulate VS Code replacing preview HTML on a prose edit (new unrendered DOM node with same source).
+  withDiagrams.setBlocks(['graph LR\nA-->B']);
+  withDiagrams.fireUpdate();
+  // Applied synchronously BEFORE awaiting loomMarkdownReady!
+  assert.equal(withDiagrams.getBlocks()[0].dataset.rendered, 'true');
+  assert.equal(withDiagrams.getBlocks()[0].innerHTML, '<svg data-src="graph LR\nA-->B" data-theme="default"></svg>');
+  await withDiagrams.sandbox.loomMarkdownReady;
+  assert.equal(withDiagrams.renderedSources.length, 1, 'cached SVG skips mermaid.render()');
+
+  // Changing diagram text OR dark-mode class re-renders.
+  withDiagrams.setBlocks(['graph TD\nX-->Y']);
+  withDiagrams.fireUpdate();
+  await withDiagrams.sandbox.loomMarkdownReady;
+  assert.equal(withDiagrams.renderedSources.length, 2, 'modified source triggers mermaid.render()');
+
+  withDiagrams.sandbox.document.body.classList.add('vscode-dark');
+  withDiagrams.setBlocks(['graph LR\nA-->B']);
+  withDiagrams.fireUpdate();
+  await withDiagrams.sandbox.loomMarkdownReady;
+  assert.equal(withDiagrams.renderedSources.length, 3, 'theme change invalidates cache key and re-renders');
+  assert.deepEqual(withDiagrams.initThemes, ['default', 'dark'], 'Mermaid re-initializes on theme switch');
+  assert.equal(withDiagrams.getBlocks()[0].innerHTML, '<svg data-src="graph LR\nA-->B" data-theme="dark"></svg>');
+
+  // (c) Invalid Mermaid syntax is never cached as a valid SVG.
+  withDiagrams.setBlocks(['BAD diagram']);
+  withDiagrams.fireUpdate();
+  await withDiagrams.sandbox.loomMarkdownReady;
+  assert.equal(withDiagrams.renderedSources.length, 4);
+  assert.equal(withDiagrams.sandbox.loomMarkdownErrors.length, 1);
+  withDiagrams.setBlocks(['BAD diagram']);
+  withDiagrams.fireUpdate();
+  await withDiagrams.sandbox.loomMarkdownReady;
+  assert.equal(withDiagrams.renderedSources.length, 5, 'invalid syntax is never cached');
+
+  // (d) serveDocument does not read mermaid.min.js until explicitly requested over HTTP.
+  _resetMermaidCache();
+  const scope = await fixture(t);
+  let mermaidReads = 0;
+  const origReadFile = fs.readFile;
+  fs.readFile = (...args) => {
+    if (String(args[0]).endsWith('mermaid.min.js')) mermaidReads++;
+    return origReadFile(...args);
+  };
+  t.after(() => { fs.readFile = origReadFile; });
+
+  const page = await serveDocument('<h1>plain</h1>', scope.documentPath, scope.roots);
+  t.after(() => page.close());
+  assert.equal(mermaidReads, 0, 'serveDocument skips reading mermaid.min.js on startup');
+  const prefix = `/${new URL(page.url).pathname.split('/')[1]}/`;
+  const r1 = await fetch(new URL(prefix + 'mermaid.min.js', page.url));
+  assert.equal(r1.status, 200);
+  await r1.text();
+  assert.equal(mermaidReads, 1, 'mermaid.min.js is read lazily on first HTTP request');
+  const r2 = await fetch(new URL(prefix + 'mermaid.min.js', page.url));
+  assert.equal(r2.status, 200);
+  await r2.text();
+  assert.equal(mermaidReads, 1, 'subsequent mermaid.min.js requests reuse module cache');
 });

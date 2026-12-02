@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"log"
+	"path/filepath"
 
 	"loom/internal/events"
 	"loom/internal/watch"
@@ -42,14 +43,31 @@ func (f watchFeed) Open(req events.Request, sink events.Sink) (events.Subscripti
 	if err != nil {
 		return nil, feedError(err)
 	}
+	// Track which roots are already continuously watched with full coverage so
+	// we invalidate git status cache entries for cold, truncated, or errored
+	// roots that may have missed edits.
+	wasWatching := make([]bool, len(roots))
+	for i, root := range roots {
+		st := s.watches.Status(filepath.Clean(root))
+		wasWatching[i] = s.watches.Watching(root) && !st.Truncated && st.Error == ""
+	}
 	sub, err := s.watches.SubscribeContext(roots)
 	if err != nil {
 		log.Printf("watch: %v", err)
 		return nil, events.Errorf(events.CodeUnavailable, "文件监听不可用")
 	}
-	// Edits made while no client watched this scope produced no event. Drop
-	// cached git status so the refresh this subscription triggers is honest.
-	s.gitCache.invalidateAll()
+	var cold []string
+	for i, root := range roots {
+		st := s.watches.Status(filepath.Clean(root))
+		if !wasWatching[i] || !s.watches.Watching(root) || st.Truncated || st.Error != "" {
+			cold = append(cold, root)
+		}
+	}
+	// Edits made while no client watched a root, or under directories left
+	// unwatched when recursive watch coverage is truncated or errored, produced
+	// no event. Drop cached git status for those roots while keeping unrelated
+	// fully watched repositories intact.
+	s.gitCache.invalidateRoots(cold)
 	for _, root := range roots {
 		s.index.Refresh(root)
 	}
@@ -61,6 +79,7 @@ func (f watchFeed) Open(req events.Request, sink events.Sink) (events.Subscripti
 		b, _ := json.Marshal(watch.Event{Type: "git", Root: root})
 		sink.Send(b)
 	}
+	seenFull := s.linked.snapshotFullSeq()
 	if !s.goBG(func() {
 		for {
 			select {
@@ -71,8 +90,25 @@ func (f watchFeed) Open(req events.Request, sink events.Sink) (events.Subscripti
 					sink.End(events.CodeEnded, "文件监听已停止")
 					return
 				}
-				if ev.Type == "worktrees" && !s.linked.inProject(ev.Root, ws.ProjectID) {
-					continue
+				if ev.Type == "worktrees" {
+					if !s.linked.inProject(ev.Root, ws.ProjectID) {
+						continue
+					}
+					if ev.Root != "" {
+						cur := s.linked.fullSignalSeq(ev.Root)
+						if cur == seenFull[ev.Root] {
+							b, _ := json.Marshal(struct {
+								Type  string `json:"type"`
+								Root  string `json:"root"`
+								Scope string `json:"scope"`
+							}{Type: ev.Type, Root: ev.Root, Scope: "files"})
+							if !sink.Send(b) {
+								return
+							}
+							continue
+						}
+						seenFull[ev.Root] = cur
+					}
 				}
 				b, _ := json.Marshal(ev)
 				if !sink.Send(b) {

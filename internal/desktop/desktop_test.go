@@ -841,3 +841,119 @@ func TestEditorWebSocketPassesTheDesktopGuard(t *testing.T) {
 		t.Fatalf("plain socket without the page key: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestFaultContractErrorAndNotSent(t *testing.T) {
+	h := newHarness(t, Options{Timeout: 40 * time.Millisecond})
+	h.bindLocal()
+
+	checkBody := func(name, method, path string, wantStatus int, wantCode string, wantNotSent bool) {
+		t.Helper()
+		resp, body := h.request(method, path, nil)
+		if resp.StatusCode != wantStatus {
+			t.Fatalf("%s: status=%d, want %d (body=%s)", name, resp.StatusCode, wantStatus, body)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(body, &raw); err != nil {
+			t.Fatalf("%s: decode body %s: %v", name, body, err)
+		}
+		if raw["code"] != wantCode {
+			t.Fatalf("%s: code=%v, want %q", name, raw["code"], wantCode)
+		}
+		msg, _ := raw["message"].(string)
+		errStr, _ := raw["error"].(string)
+		if msg == "" || errStr != msg {
+			t.Fatalf("%s: error=%q message=%q, want non-empty identical strings", name, errStr, msg)
+		}
+		notSentVal, hasNotSent := raw["notSent"]
+		if wantNotSent {
+			if !hasNotSent || notSentVal != true {
+				t.Fatalf("%s: notSent=%v (present=%v), want true (body=%s)", name, notSentVal, hasNotSent, body)
+			}
+		} else {
+			if hasNotSent {
+				t.Fatalf("%s: expected notSent omitted on post-dial error, got %v (body=%s)", name, notSentVal, body)
+			}
+		}
+	}
+
+	// Strictly pre-dial local rejections must emit error, message, and notSent: true.
+	checkBody("host_missing", http.MethodPost, prefix+"/", 400, "host_missing", true)
+	checkBody("host_path_invalid", http.MethodPost, prefix+"/"+hostA+"/hosts", 400, "host_path_invalid", true)
+	checkBody("host_unknown", http.MethodPost, prefix+"/"+hostA+"/projects", 404, "host_unknown", true)
+
+	// Offline host pre-dial rejection.
+	slow := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+	h.bind(hostA, slow.URL, tokenA)
+	if out := h.command(message{Op: "offline", HostID: hostA}); !out.OK {
+		t.Fatal(out.Message)
+	}
+	checkBody("host_offline_predial", http.MethodPost, prefix+"/"+hostA+"/projects", 503, "host_offline", true)
+
+	// Post-dial proxy errors must emit error alongside message, and must NOT set notSent.
+	h.bind(hostA, slow.URL, tokenA)
+	checkBody("host_timeout_postdial", http.MethodGet, prefix+"/"+hostA+"/slow", 504, "host_timeout", false)
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := ln.Addr().String()
+	ln.Close()
+	h.bind(hostA, "http://"+deadAddr, tokenA)
+	checkBody("host_unreachable_postdial", http.MethodPost, prefix+"/"+hostA+"/projects", 502, "host_unreachable", false)
+
+	// Mid-flight host offline after upstream received request must NOT set notSent.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	inflight := upstream(t, tokenB, func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-release
+	})
+	defer close(release)
+	h.bind(hostB, inflight.URL, tokenB)
+	done := make(chan struct {
+		status int
+		body   []byte
+	}, 1)
+	go func() {
+		resp, body := h.request(http.MethodPost, prefix+"/"+hostB+"/projects", nil)
+		done <- struct {
+			status int
+			body   []byte
+		}{resp.StatusCode, body}
+	}()
+	<-entered
+	if out := h.command(message{Op: "offline", HostID: hostB}); !out.OK {
+		t.Fatal(out.Message)
+	}
+	res := <-done
+	if res.status != 503 {
+		t.Fatalf("inflight offline: status=%d body=%s", res.status, res.body)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(res.body, &raw); err != nil {
+		t.Fatalf("inflight offline decode: %v", err)
+	}
+	if raw["code"] != "host_offline" || raw["error"] != raw["message"] || raw["error"] == "" {
+		t.Fatalf("inflight offline body=%s", res.body)
+	}
+	if _, hasNotSent := raw["notSent"]; hasNotSent {
+		t.Fatalf("inflight offline must omit notSent, got body=%s", res.body)
+	}
+
+	// Direct pre-dial proxy call on already-closed route must set notSent: true.
+	h.d.mu.Lock()
+	closedRoute := h.d.hosts[hostB]
+	h.d.mu.Unlock()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/projects", nil)
+	closedRoute.proxy(rec, req, false)
+	var direct map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &direct); err != nil {
+		t.Fatalf("direct closed route decode: %v", err)
+	}
+	if rec.Code != 503 || direct["notSent"] != true || direct["error"] != direct["message"] || direct["error"] == "" {
+		t.Fatalf("direct closed route: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+

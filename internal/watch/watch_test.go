@@ -2,6 +2,7 @@ package watch
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -476,5 +477,147 @@ func TestSubscribePathsReportsChangedFiles(t *testing.T) {
 	case paths := <-got:
 		t.Fatalf("change reported after Close: %v", paths)
 	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func TestBulkDirCreateBatchesCheckIgnoreAndDeliversRapidFiles(t *testing.T) {
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	write(t, filepath.Join(repo, ".gitignore"), "ignored_bulk/\n")
+	write(t, filepath.Join(repo, "seed.txt"), "seed\n")
+	git(t, repo, "init", "-q")
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-qm", "init")
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(base, "bin")
+	logPath := filepath.Join(base, "git-calls.log")
+	write(t, filepath.Join(binDir, "git"), fmt.Sprintf("#!/bin/sh\necho \"$*\" >> %q\nexec %q \"$@\"\n", logPath, realGit))
+	if err := os.Chmod(filepath.Join(binDir, "git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	h, rec := setup(t)
+
+	sub, err := h.Subscribe([]string{repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	if err := sub.Ready(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Reset git log after initial activate.
+	_ = os.WriteFile(logPath, nil, 0600)
+
+	// Create 120 top-level directories in a tight burst and immediately write files inside them
+	// (no sleep between MkdirAll and WriteFile) plus an ignored directory.
+	const dirCount = 120
+	for i := 0; i < dirCount; i++ {
+		d := filepath.Join(repo, fmt.Sprintf("bulk_%03d", i))
+		if err := os.Mkdir(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 || i == dirCount-1 {
+			if err := os.WriteFile(filepath.Join(d, "rapid.txt"), []byte("fast\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "ignored_bulk", "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "ignored_bulk", "sub", "skip.txt"), []byte("no\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	firstRapid := filepath.Join(repo, "bulk_000", "rapid.txt")
+	lastRapid := filepath.Join(repo, fmt.Sprintf("bulk_%03d", dirCount-1), "rapid.txt")
+	eventually(t, "rapid file in first dir", func() bool { return rec.has(repo, firstRapid) })
+	eventually(t, "rapid file in last dir", func() bool { return rec.has(repo, lastRapid) })
+
+	// Also verify the newly watched leaf dir receives subsequent writes.
+	later := filepath.Join(repo, fmt.Sprintf("bulk_%03d", dirCount-1), "later.txt")
+	write(t, later, "later\n")
+	eventually(t, "later write in new dir", func() bool { return rec.has(repo, later) })
+
+	if st := h.Status(repo); st.Truncated {
+		t.Fatalf("hub truncated during bulk dir create: %+v", st)
+	}
+	if rec.has(repo, filepath.Join(repo, "ignored_bulk", "sub", "skip.txt")) {
+		t.Fatal("ignored directory file was reported")
+	}
+	rawLog, _ := os.ReadFile(logPath)
+	checkIgnores := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(rawLog)), "\n") {
+		if strings.Contains(line, "check-ignore") {
+			checkIgnores++
+		}
+	}
+	if checkIgnores >= dirCount/2 {
+		t.Fatalf("expected batched check-ignore calls << %d dirs, got %d", dirCount, checkIgnores)
+	}
+}
+
+func TestReleaseLockedScalesWithReleasedRoot(t *testing.T) {
+	h := NewHub()
+	defer h.Close()
+
+	big := &root{path: "/big", real: "/big", refs: 1, ignored: map[string]bool{}, dirs: map[string]struct{}{}, gitDirs: map[string]struct{}{}, ready: make(chan struct{}), files: map[string]struct{}{}}
+	small := &root{path: "/small", real: "/small", refs: 1, ignored: map[string]bool{}, dirs: map[string]struct{}{}, gitDirs: map[string]struct{}{}, ready: make(chan struct{}), files: map[string]struct{}{}}
+	h.roots[big.path] = big
+	h.roots[small.path] = small
+
+	const bigN = 20000
+	for i := 0; i < bigN; i++ {
+		d := fmt.Sprintf("/big/d%05d", i)
+		h.attachOwnerLocked(false, d, big)
+	}
+	for i := 0; i < 3; i++ {
+		d := fmt.Sprintf("/small/s%d", i)
+		h.attachOwnerLocked(false, d, small)
+	}
+	if got := h.Status(big.path).Watched; got != bigN {
+		t.Fatalf("big watched = %d, want %d", got, bigN)
+	}
+	if got := h.Status(small.path).Watched; got != 3 {
+		t.Fatalf("small watched = %d, want 3", got)
+	}
+
+	var toRemove []string
+	start := time.Now()
+	h.releaseLocked(small, &toRemove)
+	elapsed := time.Since(start)
+	if len(toRemove) != 3 {
+		t.Fatalf("toRemove = %v, want 3 small dirs", toRemove)
+	}
+	if len(h.dirs) != bigN {
+		t.Fatalf("h.dirs = %d, want %d", len(h.dirs), bigN)
+	}
+	if elapsed > 20*time.Millisecond {
+		t.Fatalf("releaseLocked took %v for 3-dir root (scanned global dirs?)", elapsed)
+	}
+}
+
+func BenchmarkReleaseSmallRootAmong50kDirs(b *testing.B) {
+	h := NewHub()
+	defer h.Close()
+	big := &root{path: "/big", real: "/big", refs: 1, ignored: map[string]bool{}, dirs: map[string]struct{}{}, gitDirs: map[string]struct{}{}, ready: make(chan struct{}), files: map[string]struct{}{}}
+	h.roots[big.path] = big
+	for i := 0; i < 50000; i++ {
+		h.attachOwnerLocked(false, fmt.Sprintf("/big/d%05d", i), big)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		small := &root{path: "/small", real: "/small", refs: 1, ignored: map[string]bool{}, dirs: map[string]struct{}{}, gitDirs: map[string]struct{}{}, ready: make(chan struct{}), files: map[string]struct{}{}}
+		h.roots[small.path] = small
+		h.attachOwnerLocked(false, "/small/a", small)
+		h.attachOwnerLocked(false, "/small/b", small)
+		var toRemove []string
+		h.releaseLocked(small, &toRemove)
 	}
 }

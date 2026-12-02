@@ -450,4 +450,34 @@ final class HostLayoutWriterTests: XCTestCase {
         XCTAssertEqual(ctx(record(), "w3"), "root:/fresh")
     }
 
+    func testConsecutiveMergeFlushesSkipFullDiskReadsWhileExternalNewerBlocksWrite() throws {
+        let failed = expectation(description: "newer file blocks write")
+        let w = writer(failures: failed)
+        w.save(hostID: host, snapshot: snapshot(["w1": (10, ui("root:/a"))], savedAt: 10), merge: true)
+        XCTAssertTrue(flush(w))
+        let readsAfterFirst = writerQueue.sync { store.diskReads }
+
+        // Consecutive merge flushes should hit the lstat cache in both HostLayoutWriter and HostLayoutStore.write.
+        for i in 2...5 {
+            w.save(hostID: host, snapshot: snapshot(["w\(i)": (i * 10, ui("root:/\(i)"))], savedAt: i * 10), merge: true)
+            XCTAssertTrue(flush(w))
+        }
+        let readsAfterCached = writerQueue.sync { store.diskReads }
+        XCTAssertEqual(readsAfterCached, readsAfterFirst, "lstat-validated merge writes must perform zero full disk reads")
+        XCTAssertEqual(hits(w), 4)
+
+        // An externally written v2 file invalidates the stat and still blocks overwrite.
+        let newerData = try JSONSerialization.data(withJSONObject: [
+            "version": HostLayoutStore.version + 1,
+            "hostID": host.uuidString.lowercased(),
+            "savedAt": 999,
+            "workspaces": [String: Any](),
+        ])
+        try newerData.write(to: store.fileURL(host), options: [.atomic])
+        w.save(hostID: host, snapshot: snapshot(["w6": (60, ui("root:/6"))], savedAt: 60), merge: true)
+        XCTAssertFalse(flush(w))
+        wait(for: [failed], timeout: 10)
+        XCTAssertEqual(store.fileState(hostID: host), .newer)
+    }
+
 }

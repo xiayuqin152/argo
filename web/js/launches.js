@@ -7,28 +7,29 @@
 // (terminals.launchStarted). The placeholder is rendered from loomd's record,
 // so it is back after a reload, in another window, or after loomd restarts.
 import { h, bus, basename, cliLogo, debounce } from './util.js';
-import { api, ApiError } from './api.js';
-import { app } from './state.js';
+import { apiFor, ApiError } from './api.js';
+import { activeHostID, HostScopedMap } from './host-client.js';
+import { app, hostFocused } from './state.js';
 import { registerPaneType, addPane, addPaneColumn, closePane, notePaneFocus, revealPane, launchStarted, dropLaunch, watchSetup, statusEl, workspaceStatus, leafKeysOf } from './terminals.js';
 import { createPaneCloseButton } from './pane-close.js';
 import { contextExists, contextOf } from './contexts.js';
 import { toast } from './ui.js';
 import { logLines, launchPhase, waitStart, clockText, planLaunches } from './launches-model.js';
 
-const records = new Map(); // id -> launch view (every workspace this page read)
-const shown = new Map();   // id -> LaunchPane
+const records = new HostScopedMap(); // id -> launch view (per host)
+const shown = new HostScopedMap();   // id -> LaunchPane (per host)
 // FT72-03: the launches of one task share a batch ({task}); its failed
 // initialisations get one summary toast, replaced (not stacked) as more fail.
-const batchOf = new Map(); // launch id -> batch
-function noteSetupFailed(id) {
-  const b = batchOf.get(id);
-  if (!b) return;
+const batchOf = new HostScopedMap(); // launch id -> batch (per host)
+function noteSetupFailed(id, hostID = activeHostID()) {
+  const b = batchOf.bound(hostID).get(id);
+  if (!b || !hostFocused(hostID)) return;
   b.failed ||= [];
   if (b.failed.includes(id)) return;
   b.failed.push(id);
   b.toast?.remove();
   b.toast = toast(`任务 ${b.task}：${b.failed.length} 个仓库初始化失败`, 'err', {
-    action: { label: '查看', run: () => { const first = b.failed.find((x) => shown.has(x)); if (first) revealPane('launch:' + first, { focus: true }); } },
+    action: { label: '查看', run: () => { if (!hostFocused(hostID)) return; const hostShown = shown.bound(hostID); const first = b.failed.find((x) => hostShown.has(x)); if (first) revealPane('launch:' + first, { focus: true }); } },
   });
 }
 
@@ -45,9 +46,10 @@ class LaunchPane {
     this.kind = 'launch';
     this.id = leaf.id;
     this.key = 'launch:' + leaf.id;
+    this.hostID = activeHostID();
     this.ctx = ctx;
     this.leaf = leaf;
-    this.info = { cwd: records.get(leaf.id)?.cwd || leaf.cwd || '' };
+    this.info = { cwd: records.bound(this.hostID).get(leaf.id)?.cwd || leaf.cwd || '' };
     this.phase = null;
     this.busy = false;
     this.timer = 0;
@@ -61,10 +63,10 @@ class LaunchPane {
       this.body);
     this.el.addEventListener('focusin', () => notePaneFocus(this.key));
     this.el.addEventListener('mousedown', () => notePaneFocus(this.key));
-    shown.set(this.id, this);
+    shown.bound(this.hostID).set(this.id, this);
     this.render();
   }
-  view() { return records.get(this.id) || { id: this.id, state: 'waiting', profile: this.leaf.cli, created: this.leaf.created, cwd: this.leaf.cwd }; }
+  view() { return records.bound(this.hostID).get(this.id) || { id: this.id, state: 'waiting', profile: this.leaf.cli, created: this.leaf.created, cwd: this.leaf.cwd }; }
   cli() { const v = this.view(); return v.profile || this.leaf.cli || 'Agent'; }
   label() { return `等初始化 · ${this.cli()}`; }
   logo() { const v = this.view(); return cliLogo(v.command || this.leaf.command || v.profile || '', v.engine || this.leaf.engine || ''); }
@@ -82,7 +84,8 @@ class LaunchPane {
     this.timer = 0;
     this.unwatch?.();
     this.unwatch = null;
-    if (shown.get(this.id) === this) shown.delete(this.id);
+    const hostShown = shown.bound(this.hostID);
+    if (hostShown.get(this.id) === this) hostShown.delete(this.id);
     this.el.remove();
   }
 
@@ -95,7 +98,7 @@ class LaunchPane {
     const phase = launchPhase(v);
     if (phase !== this.phase) {
       this.build(phase);
-      if (phase === 'setup-failed') noteSetupFailed(this.id);
+      if (phase === 'setup-failed') noteSetupFailed(this.id, this.hostID);
     }
     this.fill(v);
     this.watch(v);
@@ -172,38 +175,50 @@ class LaunchPane {
     this.unwatch = null;
     this.watching = want;
     if (!want) return;
+    const hostID = this.hostID;
     this.unwatch = watchSetup(want, (st) => {
-      const cur = records.get(this.id);
+      if (!hostFocused(hostID)) return;
+      const hostRecords = records.bound(hostID);
+      const cur = hostRecords.get(this.id);
       if (!cur || this.phase !== 'waiting') return;
-      records.set(this.id, { ...cur, setup: st });
-      this.fill(records.get(this.id));
+      hostRecords.set(this.id, { ...cur, setup: st });
+      this.fill(hostRecords.get(this.id));
       // loomd turns the record into blocked (or starts the Agent) itself and
       // says so on the agents socket; read it at once instead of waiting.
-      if (st.state !== 'pending' && st.state !== 'running') refreshSoon(cur.ws);
+      if (st.state !== 'pending' && st.state !== 'running') refreshSoon(cur.ws, hostID);
     });
   }
 
   async act(kind) {
     if (this.busy) return;
+    const hostID = this.hostID;
+    const hostRecords = records.bound(hostID);
+    const bound = apiFor(hostID);
     this.busy = true;
     this.errEl.textContent = '';
     this.fill(this.view());
     try {
       if (kind === 'skip') {
-        const info = await api.skipLaunch(this.id);
-        records.delete(this.id);
+        const info = await bound.skipLaunch(this.id);
+        hostRecords.delete(this.id);
+        if (!hostFocused(hostID)) return;
         launchStarted(this.id, info);
         return;
       }
-      const v = await api.retryLaunch(this.id);
-      records.set(this.id, v);
+      const v = await bound.retryLaunch(this.id);
+      hostRecords.set(this.id, v);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 404) { this.gone = true; records.delete(this.id); dropLaunch(this.id); return; }
-      this.errEl.textContent = (kind === 'skip' ? '启动失败：' : '重试失败：') + e.message;
+      if (e instanceof ApiError && e.status === 404) {
+        this.gone = true;
+        hostRecords.delete(this.id);
+        if (hostFocused(hostID)) dropLaunch(this.id);
+        return;
+      }
+      if (hostFocused(hostID)) this.errEl.textContent = (kind === 'skip' ? '启动失败：' : '重试失败：') + e.message;
     } finally {
       this.busy = false;
     }
-    if (this.el.isConnected || records.has(this.id)) this.render();
+    if (hostFocused(hostID) && (this.el.isConnected || hostRecords.has(this.id))) this.render();
   }
   // Every 取消启动 (buttons, pane ✕, tab ✕) is one path: closePane →
   // beforeClose → requestCancel.
@@ -211,13 +226,17 @@ class LaunchPane {
   // true when the launch no longer exists (cancelled now, or gone already).
   async requestCancel() {
     if (this.busy) return false;
+    const hostID = this.hostID;
+    const hostRecords = records.bound(hostID);
+    const bound = apiFor(hostID);
     this.busy = true;
     this.errEl.textContent = '';
     this.fill(this.view());
-    try { await api.cancelLaunch(this.id); }
+    try { await bound.cancelLaunch(this.id); }
     catch (e) {
       if (!(e instanceof ApiError && e.status === 404)) {
         this.busy = false;
+        if (!hostFocused(hostID)) return false;
         const msg = e instanceof ApiError && e.body?.code === 'launch_launching'
           ? '没有取消：Agent 正在启动，启动后会出现在这个标签里'
           : '取消失败：' + e.message;
@@ -230,7 +249,7 @@ class LaunchPane {
     }
     this.busy = false;
     this.gone = true;
-    records.delete(this.id);
+    hostRecords.delete(this.id);
     return true;
   }
 }
@@ -260,41 +279,70 @@ function place(v, ctx, focus, tab = '') {
   return (tab && addPaneColumn(leaf, c, tab)) || addPane(leaf, { ctx: c, focus: focus && !tab });
 }
 
-export async function refreshLaunches(ws = app.wsId) {
-  if (!ws) return;
+export async function refreshLaunches(ws = app.wsId, hostID = activeHostID()) {
+  if (!ws || !hostID) return;
   let list;
-  try { list = await api.launches(ws); } catch { return; } // keep what is shown
+  try { list = await apiFor(hostID).launches(ws); } catch { return; } // keep what is shown
   if (!Array.isArray(list)) return;
-  for (const v of list) records.set(v.id, v);
-  if (ws !== app.wsId || workspaceStatus() !== 'ready') return;
+  const hostRecords = records.bound(hostID);
+  for (const v of list) hostRecords.set(v.id, v);
+  if (!hostFocused(hostID) || ws !== app.wsId || workspaceStatus() !== 'ready') return;
+  const hostReq = requesting.bound(hostID);
+  const hostShown = shown.bound(hostID);
   const plan = planLaunches(list, shownIds());
   // A record whose own request is still waiting for its reply is placed by
   // that reply (with its tab and focus), not here.
-  plan.add = plan.add.filter((v) => !requesting.has(v.cwd));
+  plan.add = plan.add.filter((v) => !hostReq.has(v.cwd));
   // The Agent may already have a pane (its terminal came in a list read
   // first): the placeholder then just goes.
-  for (const v of plan.start) if (!launchStarted(v.id, v.terminal)) { records.delete(v.id); dropLaunch(v.id); }
-  for (const id of plan.drop) { records.delete(id); dropLaunch(id); }
+  for (const v of plan.start) if (!launchStarted(v.id, v.terminal)) { hostRecords.delete(v.id); dropLaunch(v.id); }
+  for (const id of plan.drop) { hostRecords.delete(id); dropLaunch(id); }
   for (const v of plan.add) place(v, null, false);
-  for (const v of list) if (v.state !== 'started') shown.get(v.id)?.render();
+  for (const v of list) if (v.state !== 'started') hostShown.get(v.id)?.render();
 }
-const requesting = new Map(); // cwd -> this page's createAgent requests in flight
-bus.on('agent-request', ({ cwd, active }) => {
-  const n = (requesting.get(cwd) || 0) + (active ? 1 : -1);
-  if (n > 0) requesting.set(cwd, n); else requesting.delete(cwd);
+const requesting = new HostScopedMap(); // cwd -> this page's createAgent requests in flight (per host)
+bus.on('agent-request', ({ cwd, active, hostID = activeHostID() }) => {
+  const hostReq = requesting.bound(hostID);
+  const n = (hostReq.get(cwd) || 0) + (active ? 1 : -1);
+  if (n > 0) hostReq.set(cwd, n); else hostReq.delete(cwd);
 });
-const pending = new Set();
-const flush = debounce(() => { for (const ws of pending) { pending.delete(ws); void refreshLaunches(ws); } }, 100);
-function refreshSoon(ws) { if (ws) { pending.add(ws); flush(); } }
+const pending = new Map(); // `${hostID}\0${ws}` -> { hostID, ws }
+const flush = debounce(() => {
+  for (const [k, { hostID, ws }] of [...pending]) {
+    pending.delete(k);
+    if (hostFocused(hostID)) void refreshLaunches(ws, hostID);
+  }
+}, 100);
+function refreshSoon(ws, hostID = activeHostID()) {
+  if (ws && hostID) { pending.set(`${hostID}\0${ws}`, { hostID, ws }); flush(); }
+}
 
-bus.on('launches-changed', (e) => { if (e?.ws === app.wsId) refreshSoon(e.ws); });
-bus.on('launch-pending', ({ launch, ctx, tab, batch }) => {
-  if (!launch?.id) return;
-  records.set(launch.id, launch);
-  if (batch) batchOf.set(launch.id, batch);
+bus.on('host', () => {
+  pending.clear();
+});
+bus.on('hosts-removed', (ids) => {
+  for (const id of ids || []) {
+    for (const p of [...shown.bound(id).values()]) p.dispose();
+    shown.bound(id).clear();
+    records.bound(id).clear();
+    batchOf.bound(id).clear();
+    requesting.bound(id).clear();
+    for (const [k, entry] of [...pending]) if (entry.hostID === id) pending.delete(k);
+  }
+});
+
+bus.on('launches-changed', (e) => {
+  const hostID = e?.hostID || activeHostID();
+  if (hostFocused(hostID) && e?.ws === app.wsId) refreshSoon(e.ws, hostID);
+});
+bus.on('launch-pending', ({ launch, ctx, tab, batch, hostID = activeHostID() }) => {
+  if (!launch?.id || !hostFocused(hostID)) return;
+  records.bound(hostID).set(launch.id, launch);
+  if (batch) batchOf.bound(hostID).set(launch.id, batch);
   place(launch, ctx, true, tab);
 });
-bus.on('launch-duplicate', ({ id, message }) => {
+bus.on('launch-duplicate', ({ id, message, hostID = activeHostID() }) => {
+  if (!hostFocused(hostID)) return;
   toast(message || '已有一个 Agent 在等这个工作树初始化', 'warn');
   if (id) revealPane('launch:' + id, { focus: true });
 });

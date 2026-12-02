@@ -22,7 +22,7 @@ func (e *env) stranger(from string) *client {
 	return &client{t: e.t, addr: e.addr, fp: e.g.fp, from: from}
 }
 
-func dialFrom(t *testing.T, from, addr string) net.Conn {
+func dialFrom(t testing.TB, from, addr string) net.Conn {
 	t.Helper()
 	d := net.Dialer{Timeout: 3 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}
 	c, err := d.Dial("tcp", addr)

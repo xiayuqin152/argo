@@ -18,7 +18,9 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -427,22 +429,8 @@ func (ix *Index) scanWork(ctx context.Context, claudeHomes, codexHomes []string,
 			ix.recordSourceReadErrorFrom("claude", home, err, prevStates, next)
 		}
 		ix.vaultTotal(len(files))
-		for _, path := range files {
-			if err := ctx.Err(); err != nil {
-				return nil, false, err
-			}
-			st, changed, readErr := ix.update(ctx, "claude", home, path, prevStates[path])
-			if ctx.Err() != nil {
-				return nil, false, ctx.Err()
-			}
-			if readErr != nil {
-				ix.recordSourceReadErrorFrom("claude", home, readErr, prevStates, next)
-			}
-			if st != nil {
-				next[path] = st
-			}
-			dirty = dirty || changed
-			ix.vaultScannedFrom(prevStates, next)
+		if err := ix.scanHomeFiles(ctx, "claude", home, files, nil, prevStates, next, &dirty); err != nil {
+			return nil, false, err
 		}
 	}
 	for _, home := range codexHomes {
@@ -455,28 +443,8 @@ func (ix *Index) scanWork(ctx context.Context, claudeHomes, codexHomes []string,
 		}
 		ix.vaultTotal(len(files))
 		titles := ix.threadTitles(home)
-		for _, path := range files {
-			if err := ctx.Err(); err != nil {
-				return nil, false, err
-			}
-			st, changed, readErr := ix.update(ctx, "codex", home, path, prevStates[path])
-			if ctx.Err() != nil {
-				return nil, false, ctx.Err()
-			}
-			if readErr != nil {
-				ix.recordSourceReadErrorFrom("codex", home, readErr, prevStates, next)
-			}
-			if st != nil {
-				if readErr == nil {
-					if title := titles[st.ID]; st.CustomTitle != title {
-						st.CustomTitle = title
-						dirty = true
-					}
-				}
-				next[path] = st
-			}
-			dirty = dirty || changed
-			ix.vaultScannedFrom(prevStates, next)
+		if err := ix.scanHomeFiles(ctx, "codex", home, files, titles, prevStates, next, &dirty); err != nil {
+			return nil, false, err
 		}
 	}
 	if len(next) != len(prevStates) {
@@ -491,6 +459,141 @@ func (ix *Index) scanWork(ctx context.Context, claudeHomes, codexHomes []string,
 		}
 	}
 	return next, dirty, nil
+}
+
+type scanFileResult struct {
+	idx     int
+	st      *fileState
+	changed bool
+	err     error
+}
+
+func scanWorkerCount(fileCount int) int {
+	if fileCount <= 1 || !isDefaultRecordReader() {
+		return 1
+	}
+	w := min(runtime.GOMAXPROCS(0), 8)
+	if w < 1 {
+		return 1
+	}
+	return min(w, fileCount)
+}
+
+func (ix *Index) applyScannedFile(engine, home, path string, titles map[string]string, prevStates, next map[string]*fileState, dirty *bool, st *fileState, changed bool, readErr error) {
+	if readErr != nil {
+		ix.recordSourceReadErrorFrom(engine, home, readErr, prevStates, next)
+	}
+	if st != nil {
+		if titles != nil && readErr == nil {
+			if title := titles[st.ID]; st.CustomTitle != title {
+				if st == prevStates[path] {
+					cp := *st
+					st = &cp
+				}
+				st.CustomTitle = title
+				*dirty = true
+			}
+		}
+		next[path] = st
+	}
+	*dirty = *dirty || changed
+	ix.vaultScannedFrom(prevStates, next)
+}
+
+func (ix *Index) scanHomeFiles(ctx context.Context, engine, home string, files []string, titles map[string]string, prevStates, next map[string]*fileState, dirty *bool) error {
+	workers := scanWorkerCount(len(files))
+	if workers <= 1 {
+		for _, path := range files {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			st, changed, readErr := ix.update(ctx, engine, home, path, prevStates[path])
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			ix.applyScannedFile(engine, home, path, titles, prevStates, next, dirty, st, changed, readErr)
+		}
+		return nil
+	}
+
+	scanCtx, cancel := context.WithCancel(ctx)
+	maxInFlight := workers * 2
+	jobs := make(chan int, maxInFlight)
+	results := make(chan scanFileResult, maxInFlight)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if scanCtx.Err() != nil {
+					return
+				}
+				path := files[idx]
+				st, changed, readErr := ix.update(scanCtx, engine, home, path, prevStates[path])
+				select {
+				case results <- scanFileResult{idx: idx, st: st, changed: changed, err: readErr}:
+				case <-scanCtx.Done():
+					return
+				}
+			}
+		}()
+	}
+
+	finish := func() {
+		cancel()
+		close(jobs)
+		wg.Wait()
+	}
+
+	nextSend := 0
+	nextEmit := 0
+	inFlight := 0
+	pending := make(map[int]scanFileResult, maxInFlight)
+
+	for nextEmit < len(files) {
+		for nextSend < len(files) && inFlight < maxInFlight {
+			if err := ctx.Err(); err != nil {
+				finish()
+				return err
+			}
+			jobs <- nextSend
+			nextSend++
+			inFlight++
+		}
+		var res scanFileResult
+		select {
+		case <-scanCtx.Done():
+			err := ctx.Err()
+			if err == nil {
+				err = scanCtx.Err()
+			}
+			finish()
+			return err
+		case res = <-results:
+			inFlight--
+		}
+		if err := ctx.Err(); err != nil {
+			finish()
+			return err
+		}
+		pending[res.idx] = res
+		for {
+			r, ok := pending[nextEmit]
+			if !ok {
+				break
+			}
+			delete(pending, nextEmit)
+			ix.applyScannedFile(engine, home, files[nextEmit], titles, prevStates, next, dirty, r.st, r.changed, r.err)
+			nextEmit++
+			if err := ctx.Err(); err != nil {
+				finish()
+				return err
+			}
+		}
+	}
+	finish()
+	return nil
 }
 
 // loadLocked reads the cache once per location. A different HOME/cache
@@ -889,9 +992,13 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 				return good, false, readFailure(path, err)
 			}
 		}
+		if prev.Head == "" && computedHead != "" {
+			prev.Head = computedHead
+		}
+		var hr *headHashReader
 		if prev.Head == "" {
-			if computedHead != "" {
-				prev.Head = computedHead
+			if prev.Offset == 0 {
+				hr = &headHashReader{}
 			} else {
 				prev.Head, err = headHashFile(f)
 				if err != nil {
@@ -899,9 +1006,12 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 				}
 			}
 		}
-		offset, err := consumeFile(ctx, f, prev.Offset, func(line []byte) { parseLine(engine, prev, line) })
+		offset, err := consumeFileHead(ctx, f, prev.Offset, hr, func(line []byte) { parseLine(engine, prev, line) })
 		if err != nil {
 			return good, false, readFailure(path, err)
+		}
+		if hr != nil {
+			prev.Head = hr.hash()
 		}
 		if offset != prev.Offset {
 			prev.Offset = offset
@@ -925,8 +1035,35 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 	return prev, changed, nil
 }
 
+func defaultRecordReader(f *os.File) io.Reader { return f }
+
 // recordReader is how consume reads a record file; tests inject read faults.
-var recordReader = func(f *os.File) io.Reader { return f }
+var recordReader = defaultRecordReader
+
+func isDefaultRecordReader() bool {
+	return reflect.ValueOf(recordReader).Pointer() == reflect.ValueOf(defaultRecordReader).Pointer()
+}
+
+type headHashReader struct {
+	r   io.Reader
+	buf [headBytes]byte
+	n   int
+}
+
+func (h *headHashReader) Read(p []byte) (int, error) {
+	n, err := h.r.Read(p)
+	if n > 0 && h.n < len(h.buf) {
+		h.n += copy(h.buf[h.n:], p[:n])
+	}
+	return n, err
+}
+
+func (h *headHashReader) hash() string {
+	sum := sha256.Sum256(h.buf[:h.n])
+	var hexBuf [sha256.Size * 2]byte
+	hex.Encode(hexBuf[:], sum[:])
+	return string(hexBuf[:])
+}
 
 // consume visits complete newline-terminated records from offset and returns
 // the offset after the last complete one. A partially written tail is left
@@ -937,15 +1074,24 @@ func consume(ctx context.Context, path string, offset int64, visit func([]byte))
 		return offset, err
 	}
 	defer f.Close()
-	return consumeFile(ctx, f, offset, visit)
+	return consumeFileHead(ctx, f, offset, nil, visit)
 }
 
 func consumeFile(ctx context.Context, f *os.File, offset int64, visit func([]byte)) (int64, error) {
+	return consumeFileHead(ctx, f, offset, nil, visit)
+}
+
+func consumeFileHead(ctx context.Context, f *os.File, offset int64, hr *headHashReader, visit func([]byte)) (int64, error) {
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return offset, err
 	}
+	src := recordReader(f)
+	if hr != nil {
+		hr.r = src
+		src = hr
+	}
 	r := consumeReaderPool.Get().(*bufio.Reader)
-	r.Reset(recordReader(f))
+	r.Reset(src)
 	defer func() {
 		r.Reset(nil)
 		consumeReaderPool.Put(r)
@@ -1150,10 +1296,177 @@ func sessionTitle(st *fileState, native string) string {
 	return ""
 }
 
+type sessionRawJSON []byte
+
+func (r *sessionRawJSON) UnmarshalJSON(b []byte) error {
+	*r = b
+	return nil
+}
+
+type indexTextBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type claudeIndexWire struct {
+	Type              string         `json:"type"`
+	Timestamp         string         `json:"timestamp"`
+	UUID              string         `json:"uuid"`
+	SessionID         string         `json:"sessionId"`
+	CWD               string         `json:"cwd"`
+	Entrypoint        string         `json:"entrypoint"`
+	CustomTitle       string         `json:"customTitle"`
+	AITitle           string         `json:"aiTitle"`
+	Summary           string         `json:"summary"`
+	IsSidechain       bool           `json:"isSidechain"`
+	IsCompactSummary  bool           `json:"isCompactSummary"`
+	IsMeta            bool           `json:"isMeta"`
+	IsAPIErrorMessage bool           `json:"isApiErrorMessage"`
+	PromptSource      string         `json:"promptSource"`
+	TurnOrigin        string         `json:"turnOrigin"`
+	Origin            sessionRawJSON `json:"origin"`
+	Message           sessionRawJSON `json:"message"`
+}
+
+type codexIndexWire struct {
+	Type      string         `json:"type"`
+	Timestamp string         `json:"timestamp"`
+	Payload   sessionRawJSON `json:"payload"`
+}
+
+func decodeIndexContent(raw sessionRawJSON) (isStr bool, strVal string, blocks []indexTextBlock, fallback bool) {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		return false, "", nil, false
+	}
+	switch b[0] {
+	case '"':
+		if err := json.Unmarshal(b, &strVal); err != nil {
+			var te *json.UnmarshalTypeError
+			return false, "", nil, errors.As(err, &te)
+		}
+		return true, strVal, nil, false
+	case '[':
+		if err := json.Unmarshal(b, &blocks); err != nil {
+			var te *json.UnmarshalTypeError
+			return false, "", nil, errors.As(err, &te)
+		}
+		return false, "", blocks, false
+	}
+	return false, "", nil, false
+}
+
+func replyPreviewWire(isStr bool, strVal string, blocks []indexTextBlock) string {
+	oneLine := func(raw string) string {
+		return model.OneLineBounded(redact.Text(raw), firstReplyLimit)
+	}
+	if isStr {
+		return oneLine(strVal)
+	}
+	for i := range blocks {
+		switch blocks[i].Type {
+		case "text", "output_text", "Text":
+			if text := oneLine(blocks[i].Text); text != "" {
+				return text
+			}
+		}
+	}
+	return ""
+}
+
+func contentTextWire(isStr bool, strVal string, blocks []indexTextBlock) string {
+	if isStr {
+		return strVal
+	}
+	var parts []string
+	for i := range blocks {
+		switch blocks[i].Type {
+		case "text", "input_text", "output_text":
+			if blocks[i].Text != "" {
+				parts = append(parts, blocks[i].Text)
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func claudeUserPromptTextWire(isStr bool, strVal string, blocks []indexTextBlock) string {
+	if isStr {
+		if strVal == "" || providers.IsHarnessInjectedUserText(strVal) {
+			return ""
+		}
+		return strVal
+	}
+	var first string
+	var parts []string
+	for i := range blocks {
+		if blocks[i].Type != "text" {
+			continue
+		}
+		t := blocks[i].Text
+		if strings.TrimSpace(t) == "" || providers.IsHarnessInjectedUserText(t) {
+			continue
+		}
+		if first == "" && parts == nil {
+			first = t
+		} else {
+			if parts == nil {
+				parts = []string{first}
+			}
+			parts = append(parts, t)
+		}
+	}
+	if parts != nil {
+		return strings.Join(parts, "\n")
+	}
+	return first
+}
+
+func noteClaudeSessionPromptKeys(st *fileState, uuid, originMsgID string) bool {
+	if uuid == "" && originMsgID == "" {
+		return true
+	}
+	var peerKey string
+	if originMsgID != "" {
+		peerKey = "peer_msg:" + originMsgID
+	}
+	if st.seenPrompts != nil {
+		if uuid != "" && st.seenPrompts.seen[uuid] {
+			return false
+		}
+		if peerKey != "" && st.seenPrompts.seen[peerKey] {
+			return false
+		}
+	} else {
+		st.seenPrompts = &promptSet{seen: map[string]bool{}}
+	}
+	if uuid != "" {
+		st.seenPrompts.seen[uuid] = true
+	}
+	if peerKey != "" {
+		st.seenPrompts.seen[peerKey] = true
+	}
+	return true
+}
+
 func parseLine(engine string, st *fileState, line []byte) {
 	if !relevant(engine, st, line) {
 		return // tool traffic and attachments are never decoded
 	}
+	switch engine {
+	case "claude":
+		if parseClaudeWire(st, line) {
+			return
+		}
+	case "codex":
+		if parseCodexWire(st, line) {
+			return
+		}
+	}
+	parseLineObject(engine, st, line)
+}
+
+func parseLineObject(engine string, st *fileState, line []byte) {
 	var o map[string]any
 	if json.Unmarshal(line, &o) != nil {
 		return
@@ -1173,6 +1486,334 @@ func parseLine(engine string, st *fileState, line []byte) {
 		parseClaude(st, o)
 	case "codex":
 		parseCodex(st, o)
+	}
+}
+
+func parseClaudeWire(st *fileState, line []byte) bool {
+	var w claudeIndexWire
+	if err := json.Unmarshal(line, &w); err != nil {
+		var te *json.UnmarshalTypeError
+		return !errors.As(err, &te) // non-type syntax errors don't need untyped fallback
+	}
+	if w.Type == "attachment" {
+		return false
+	}
+	var origin struct {
+		Kind  string `json:"kind"`
+		MsgID string `json:"msg_id"`
+	}
+	if ob := bytes.TrimSpace(w.Origin); len(ob) > 0 && ob[0] == '{' {
+		if err := json.Unmarshal(ob, &origin); err != nil {
+			var te *json.UnmarshalTypeError
+			if errors.As(err, &te) {
+				return false
+			}
+		}
+	}
+	if w.Type == "user" && origin.Kind == "peer" {
+		return false
+	}
+	var isStr bool
+	var strVal string
+	var blocks []indexTextBlock
+	needContent := (w.Type == "user" && !w.IsSidechain && !w.IsCompactSummary && !w.IsMeta && !(origin.Kind == "task-notification" && w.PromptSource == "system" && w.TurnOrigin == "task_notification")) ||
+		(w.Type == "assistant" && st.FirstReply == "" && st.FirstPrompt != "" && !w.IsSidechain && !w.IsAPIErrorMessage)
+	if needContent {
+		if mb := bytes.TrimSpace(w.Message); len(mb) > 0 && mb[0] == '{' {
+			var msg struct {
+				Content sessionRawJSON `json:"content"`
+			}
+			if err := json.Unmarshal(mb, &msg); err != nil {
+				var te *json.UnmarshalTypeError
+				if errors.As(err, &te) {
+					return false
+				}
+			} else {
+				var fb bool
+				isStr, strVal, blocks, fb = decodeIndexContent(msg.Content)
+				if fb {
+					return false
+				}
+			}
+		}
+	}
+
+	stamp := parseTimestamp(w.Timestamp)
+	if stamp.After(st.Updated) {
+		st.Updated = stamp
+	}
+	if !stamp.IsZero() && (st.Created.IsZero() || stamp.Before(st.Created)) {
+		st.Created = stamp
+	}
+	if w.SessionID != "" {
+		st.ID = w.SessionID
+	}
+	if w.CWD != "" {
+		st.CWD = w.CWD
+	}
+	noteOrigin(st, "claude", w.Entrypoint)
+	switch w.Type {
+	case "custom-title":
+		if v := model.TitleLine(w.CustomTitle); v != "" {
+			st.CustomTitle = v
+		}
+	case "ai-title":
+		if v := model.TitleLine(w.AITitle); v != "" {
+			st.AITitle = v
+		}
+	case "summary":
+		if v := model.TitleLine(w.Summary); v != "" {
+			st.Summary = v
+		}
+	case "assistant":
+		if needContent {
+			st.FirstReply = replyPreviewWire(isStr, strVal, blocks)
+		}
+	case "user":
+		if !needContent {
+			return true
+		}
+		raw := claudeUserPromptTextWire(isStr, strVal, blocks)
+		if strings.TrimSpace(raw) == "" {
+			return true
+		}
+		text, ok := promptText(raw)
+		if !ok {
+			return true
+		}
+		if !noteClaudeSessionPromptKeys(st, w.UUID, origin.MsgID) {
+			return true
+		}
+		st.Messages++
+		st.RecentPrompt = text
+		if st.FirstPrompt == "" {
+			st.FirstPrompt = text
+		}
+	}
+	return true
+}
+
+func parseCodexWire(st *fileState, line []byte) bool {
+	var w codexIndexWire
+	if err := json.Unmarshal(line, &w); err != nil {
+		var te *json.UnmarshalTypeError
+		return !errors.As(err, &te)
+	}
+	pb := bytes.TrimSpace(w.Payload)
+	isObj := len(pb) > 0 && pb[0] == '{'
+
+	switch w.Type {
+	case "session_meta":
+		var p struct {
+			ID             string         `json:"id"`
+			CWD            string         `json:"cwd"`
+			Originator     string         `json:"originator"`
+			Source         sessionRawJSON `json:"source"`
+			ParentThreadID string         `json:"parent_thread_id"`
+		}
+		if isObj {
+			if err := json.Unmarshal(pb, &p); err != nil {
+				var te *json.UnmarshalTypeError
+				if errors.As(err, &te) {
+					return false
+				}
+			}
+		}
+		origin := p.Originator
+		parent := p.ParentThreadID
+		if sb := bytes.TrimSpace(p.Source); len(sb) > 0 {
+			switch sb[0] {
+			case '"':
+				if origin == "" {
+					_ = json.Unmarshal(sb, &origin)
+				}
+			case '{':
+				if parent == "" {
+					var src struct {
+						Subagent struct {
+							ThreadSpawn struct {
+								ParentThreadID string `json:"parent_thread_id"`
+							} `json:"thread_spawn"`
+						} `json:"subagent"`
+					}
+					if err := json.Unmarshal(sb, &src); err != nil {
+						var te *json.UnmarshalTypeError
+						if errors.As(err, &te) {
+							return false
+						}
+					}
+					parent = src.Subagent.ThreadSpawn.ParentThreadID
+				}
+			}
+		}
+		stamp := parseTimestamp(w.Timestamp)
+		if stamp.After(st.Updated) {
+			st.Updated = stamp
+		}
+		if !stamp.IsZero() && (st.Created.IsZero() || stamp.Before(st.Created)) {
+			st.Created = stamp
+		}
+		if p.ID != "" {
+			st.ID = p.ID
+		}
+		if p.CWD != "" {
+			st.CWD = p.CWD
+		}
+		noteOrigin(st, "codex", origin)
+		st.Root = parent == ""
+		return true
+
+	case "response_item":
+		var p struct {
+			Type    string         `json:"type"`
+			Role    string         `json:"role"`
+			Content sessionRawJSON `json:"content"`
+		}
+		if isObj {
+			if err := json.Unmarshal(pb, &p); err != nil {
+				var te *json.UnmarshalTypeError
+				if errors.As(err, &te) {
+					return false
+				}
+			}
+		}
+		var isStr bool
+		var strVal string
+		var blocks []indexTextBlock
+		if p.Type == "message" && (p.Role == "user" || (p.Role == "assistant" && st.FirstReply == "" && st.FirstPrompt != "")) {
+			var fb bool
+			isStr, strVal, blocks, fb = decodeIndexContent(p.Content)
+			if fb {
+				return false
+			}
+		}
+		stamp := parseTimestamp(w.Timestamp)
+		if stamp.After(st.Updated) {
+			st.Updated = stamp
+		}
+		if !stamp.IsZero() && (st.Created.IsZero() || stamp.Before(st.Created)) {
+			st.Created = stamp
+		}
+		if p.Type != "message" {
+			return true
+		}
+		if p.Role == "assistant" {
+			if st.FirstReply == "" && st.FirstPrompt != "" {
+				st.FirstReply = replyPreviewWire(isStr, strVal, blocks)
+			}
+			return true
+		}
+		if p.Role != "user" {
+			return true
+		}
+		text, ok := promptText(contentTextWire(isStr, strVal, blocks))
+		if !ok {
+			return true
+		}
+		st.Messages++
+		st.RecentPrompt = text
+		if st.FirstPrompt == "" {
+			st.FirstPrompt = text
+		}
+		return true
+
+	case "event_msg":
+		var p struct {
+			Type            string         `json:"type"`
+			Message         string         `json:"message"`
+			TurnAttribution sessionRawJSON `json:"turn_attribution"`
+			Item            sessionRawJSON `json:"item"`
+		}
+		if isObj {
+			if err := json.Unmarshal(pb, &p); err != nil {
+				var te *json.UnmarshalTypeError
+				if errors.As(err, &te) {
+					return false
+				}
+			}
+		}
+		var turnTrigger string
+		var itemType string
+		var isStr bool
+		var strVal string
+		var blocks []indexTextBlock
+		switch p.Type {
+		case "task_started":
+			if tb := bytes.TrimSpace(p.TurnAttribution); len(tb) > 0 && tb[0] == '{' {
+				var ta struct {
+					TurnTrigger string `json:"turn_trigger"`
+				}
+				if err := json.Unmarshal(tb, &ta); err != nil {
+					var te *json.UnmarshalTypeError
+					if errors.As(err, &te) {
+						return false
+					}
+				}
+				turnTrigger = ta.TurnTrigger
+			}
+		case "item_completed":
+			if st.FirstReply == "" && st.FirstPrompt != "" {
+				if ib := bytes.TrimSpace(p.Item); len(ib) > 0 && ib[0] == '{' {
+					var item struct {
+						Type    string         `json:"type"`
+						Content sessionRawJSON `json:"content"`
+					}
+					if err := json.Unmarshal(ib, &item); err != nil {
+						var te *json.UnmarshalTypeError
+						if errors.As(err, &te) {
+							return false
+						}
+					}
+					itemType = item.Type
+					if itemType == "AgentMessage" {
+						var fb bool
+						isStr, strVal, blocks, fb = decodeIndexContent(item.Content)
+						if fb {
+							return false
+						}
+					}
+				}
+			}
+		}
+		stamp := parseTimestamp(w.Timestamp)
+		if stamp.After(st.Updated) {
+			st.Updated = stamp
+		}
+		if !stamp.IsZero() && (st.Created.IsZero() || stamp.Before(st.Created)) {
+			st.Created = stamp
+		}
+		switch p.Type {
+		case "task_started":
+			if turnTrigger == "user" {
+				st.Interactive = true
+			}
+		case "agent_message":
+			if st.FirstReply == "" && st.FirstPrompt != "" {
+				st.FirstReply = replyPreviewWire(true, p.Message, nil)
+			}
+		case "item_completed":
+			if st.FirstReply == "" && st.FirstPrompt != "" && itemType == "AgentMessage" {
+				st.FirstReply = replyPreviewWire(isStr, strVal, blocks)
+			}
+		case "user_message":
+			if text, ok := promptText(p.Message); ok {
+				st.RecentPrompt = text
+				if st.FirstPrompt == "" {
+					st.FirstPrompt = text
+				}
+			}
+		}
+		return true
+
+	default:
+		stamp := parseTimestamp(w.Timestamp)
+		if stamp.After(st.Updated) {
+			st.Updated = stamp
+		}
+		if !stamp.IsZero() && (st.Created.IsZero() || stamp.Before(st.Created)) {
+			st.Created = stamp
+		}
+		return true
 	}
 }
 
@@ -1570,11 +2211,26 @@ func codexMetaID(path string) string {
 	if len(line) > maxRecord || err != nil && line == "" {
 		return ""
 	}
-	var o map[string]any
-	if json.Unmarshal([]byte(line), &o) != nil || str(o["type"]) != "session_meta" {
+	var meta struct {
+		Type    string `json:"type"`
+		Payload struct {
+			ID string `json:"id"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal([]byte(line), &meta); err != nil {
+		var te *json.UnmarshalTypeError
+		if errors.As(err, &te) {
+			var o map[string]any
+			if json.Unmarshal([]byte(line), &o) == nil && str(o["type"]) == "session_meta" {
+				return str(obj(o["payload"])["id"])
+			}
+		}
 		return ""
 	}
-	return str(obj(o["payload"])["id"])
+	if meta.Type != "session_meta" {
+		return ""
+	}
+	return meta.Payload.ID
 }
 
 // threadTitles is codexThreadTitles, read again only when session_index.jsonl
@@ -1612,17 +2268,38 @@ func codexThreadTitles(home string) map[string]string {
 		return nil
 	}
 	out := map[string]string{}
-	for _, line := range bytes.Split(b, []byte{'\n'}) {
-		if len(bytes.TrimSpace(line)) == 0 {
+	type indexRow struct {
+		ID         string `json:"id"`
+		ThreadName string `json:"thread_name"`
+	}
+	for len(b) > 0 {
+		var line []byte
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
+			line = b[:i]
+			b = b[i+1:]
+		} else {
+			line = b
+			b = nil
+		}
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
 			continue
 		}
-		var o map[string]any
-		if json.Unmarshal(line, &o) != nil {
+		var row indexRow
+		if err := json.Unmarshal(line, &row); err != nil {
+			var te *json.UnmarshalTypeError
+			if errors.As(err, &te) {
+				var o map[string]any
+				if json.Unmarshal(line, &o) == nil {
+					if id := str(o["id"]); id != "" {
+						out[id] = model.TitleLine(str(o["thread_name"]))
+					}
+				}
+			}
 			continue
 		}
-		id, name := str(o["id"]), model.TitleLine(str(o["thread_name"]))
-		if id != "" {
-			out[id] = name
+		if row.ID != "" {
+			out[row.ID] = model.TitleLine(row.ThreadName)
 		}
 	}
 	return out
@@ -1642,14 +2319,19 @@ func nested(v any, keys ...string) any {
 	return v
 }
 
-func stampOf(v any) time.Time {
-	s := str(v)
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t
-		}
+func parseTimestamp(s string) time.Time {
+	if s == "" {
+		return time.Time{}
 	}
-	return time.Time{}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+func stampOf(v any) time.Time {
+	return parseTimestamp(str(v))
 }
 
 func (ix *Index) cacheLocation() (string, error) {

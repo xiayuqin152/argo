@@ -68,19 +68,49 @@ func (g *Gateway) pipeWarm(s *stream) {
 		s.fail(CodeBusy, "空闲的预热通道太多")
 		return
 	}
-	defer g.warm.release(s.device)
-	if err := s.reply(map[string]any{"ok": true}); err != nil {
+	released := false
+	releaseWarm := func() {
+		if !released {
+			released = true
+			g.warm.release(s.device)
+		}
+	}
+	defer releaseWarm()
+	if err := s.replyOK(); err != nil {
 		return
 	}
-	s.Conn.SetReadDeadline(time.Now().Add(g.o.WarmIdle))
-	if _, err := s.r.Peek(1); err != nil {
-		return // unused for too long, or the Mac let it go
+	s.rmu.Lock()
+	hasBuffered := s.r != nil && s.r.Buffered() > 0
+	if !hasBuffered {
+		s.releaseReaderLocked()
 	}
-	s.Conn.SetReadDeadline(time.Time{})
+	s.rmu.Unlock()
+	if !hasBuffered {
+		s.Conn.SetReadDeadline(time.Now().Add(g.o.WarmIdle))
+		var b [1]byte
+		for {
+			n, err := s.Conn.Read(b[:])
+			if n > 0 {
+				s.rmu.Lock()
+				s.firstByte = b[0]
+				s.hasFirst = true
+				s.directRead.Store(false)
+				s.rmu.Unlock()
+				break
+			}
+			if err != nil {
+				return // unused for too long, or the Mac let it go
+			}
+		}
+		s.Conn.SetReadDeadline(time.Time{})
+	}
 	up, err := g.dialUpstream(g.o.API, "http")
 	if err != nil {
 		return
 	}
 	defer up.Close()
+	// Promoted into an active HTTP/WebSocket pipe: release the idle warm slot
+	// so long-lived connections do not saturate MaxWarmPerDevice.
+	releaseWarm()
 	Pipe(g.ctx, s, up)
 }

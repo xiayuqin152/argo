@@ -35,3 +35,25 @@ export function workspacePinItems(ws) {
     pinned ? { label: '固定区下移', icon: 'chevron', disabled: index < 0 || index === ids.length - 1, onClick: () => moveWorkspacePin(ws, 1) } : null,
   ].filter(Boolean);
 }
+
+function moveProjectPin(project, delta) {
+  const ids = app.projectLayout.pinnedProjects || [], from = ids.indexOf(project.id);
+  const next = moveID(ids, project.id, delta), to = next.indexOf(project.id);
+  if (from < 0 || from === to) return;
+  const beforeId = next[to + 1] || '';
+  void mutate((api) => api.setProjectPinned(project.id, true, beforeId), '调整置顶顺序失败：');
+}
+
+export function toggleProjectPin(project) {
+  const pinned = (app.projectLayout.pinnedProjects || []).includes(project.id);
+  return mutate((api) => api.setProjectPinned(project.id, !pinned), pinned ? '取消置顶项目失败：' : '置顶项目失败：');
+}
+
+export function projectPinItems(project) {
+  const ids = app.projectLayout.pinnedProjects || [], pinned = ids.includes(project.id), index = ids.indexOf(project.id);
+  return [
+    { label: pinned ? '取消置顶项目' : '置顶项目', icon: 'pin', onClick: () => toggleProjectPin(project) },
+    pinned ? { label: '置顶顺序上移', icon: 'chevron', disabled: index <= 0, onClick: () => moveProjectPin(project, -1) } : null,
+    pinned ? { label: '置顶顺序下移', icon: 'chevron', disabled: index < 0 || index === ids.length - 1, onClick: () => moveProjectPin(project, 1) } : null,
+  ].filter(Boolean);
+}

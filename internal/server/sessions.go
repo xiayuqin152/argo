@@ -197,20 +197,9 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	allWorkspaces := r.URL.Query().Get("all") == "1"
 	scopes := []workspace.Workspace{ws}
-	if r.URL.Query().Get("all") == "1" {
-		all, err := s.WS.List()
-		if err != nil {
-			fail(w, err)
-			return
-		}
-		for _, other := range all {
-			if other.ID != ws.ID {
-				scopes = append(scopes, other)
-			}
-		}
-	}
-	out, err := s.sessionViewsWith(r.Context(), ws, scopes, r.URL.Query().Get("q"), true)
+	out, err := s.sessionViewsWithAll(r.Context(), ws, scopes, allWorkspaces, r.URL.Query().Get("q"), true)
 	if err != nil {
 		fail(w, err)
 		return
@@ -415,8 +404,42 @@ func (s *Server) sessionViews(ctx context.Context, ws workspace.Workspace, scope
 }
 
 func (s *Server) sessionViewsWith(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, q string, includeEnd bool) ([]sessionView, error) {
+	return s.sessionViewsWithAll(ctx, ws, scopes, false, q, includeEnd)
+}
+
+func (s *Server) sessionViewsWithAll(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, allWorkspaces bool, q string, includeEnd bool) ([]sessionView, error) {
+	var vaultIdx *vaultIndex
+	var wsSharedRoots map[string]string
+	if allWorkspaces {
+		var err error
+		vaultIdx, err = s.vaultDecorator().index()
+		if err != nil {
+			return nil, err
+		}
+		// all=1 puts the current workspace ws ahead of Store.List order so a
+		// root shared with an earlier workspace attributes to ws. Only record
+		// spellings where idx.roots chose a different workspace.
+		for _, root := range ws.Roots {
+			for _, spelling := range paths.Spellings(filepath.Clean(root.Path)) {
+				key := filepath.Clean(spelling)
+				if entry, ok := vaultIdx.roots[key]; ok && entry.ws.ID != ws.ID {
+					if wsSharedRoots == nil {
+						wsSharedRoots = map[string]string{}
+					}
+					if _, exists := wsSharedRoots[key]; !exists {
+						wsSharedRoots[key] = "root:" + root.Path
+					}
+				}
+			}
+		}
+	}
 	projects := map[string]string{}
 	project := func(w workspace.Workspace) string {
+		if vaultIdx != nil {
+			if name, ok := vaultIdx.projectName[w.ID]; ok {
+				return name
+			}
+		}
 		if name, ok := projects[w.ID]; ok {
 			return name
 		}
@@ -446,19 +469,40 @@ func (s *Server) sessionViewsWith(ctx context.Context, ws workspace.Workspace, s
 	if err != nil {
 		return nil, err
 	}
+	var homes canonicalHomes
+	originMatcher := newOriginProfileMatcher(profiles, &homes)
 	// Roots match in their saved and their symlink-resolved spelling
 	// (sessionScope, sessions_ux S3).
-	spelled := vaultScopes(scopes)
+	var spelled []vaultScope
+	if vaultIdx == nil {
+		spelled = vaultScopes(scopes)
+	}
 	var live *liveSessionSet
 	for _, sess := range list {
-		owner, context := vaultOwner(sess.CWD, spelled)
-		if context == "" {
-			continue
+		var owner workspace.Workspace
+		var context string
+		if vaultIdx != nil {
+			var matchedDir string
+			owner, context, matchedDir = vaultIdx.ownerMatchedDir(sess.CWD)
+			if context == "" {
+				continue
+			}
+			if wsSharedRoots != nil && owner.ID != ws.ID {
+				if wsCtx, ok := wsSharedRoots[matchedDir]; ok {
+					owner, context = ws, wsCtx
+				}
+			}
+		} else {
+			owner, context = vaultOwner(sess.CWD, spelled)
+			if context == "" {
+				continue
+			}
 		}
-		run, hasRun := newest[sessionHomeKey(sess.Engine, sess.ID, sess.Home)]
+		homeKey := homes.key(sess.Engine, sess.ID, sess.Home)
+		run, hasRun := newest[homeKey]
 		// A background task on the session only names it: whether a person
 		// typed into it is the transcript's to say (BG120-01).
-		worker := workers[sessionHomeKey(sess.Engine, sess.ID, sess.Home)]
+		worker := workers[homeKey]
 		sess.Title = displaySessionTitle(sess, run, hasRun, worker, project(owner))
 		// Search the displayed title (including a manual name) and the first
 		// prompt, not only the native source title.
@@ -483,7 +527,7 @@ func (s *Server) sessionViewsWith(ctx context.Context, ws workspace.Workspace, s
 				}
 			}
 		}
-		v.Profile, v.ProfileMissing = originProfile(profiles, sess.Engine, sess.Home, run, hasRun)
+		v.Profile, v.ProfileMissing = originMatcher.match(sess.Engine, sess.Home, run, hasRun)
 		out = append(out, v)
 	}
 	return out, nil
@@ -540,12 +584,98 @@ func previousRunOfSession(sess sessions.Session) (model.Manifest, bool, error) {
 	return m, found, nil
 }
 
+// canonicalHomeFn resolves native home symlinks; replaceable in tests to assert
+// O(distinct homes) memoization across large session listings.
+var canonicalHomeFn = paths.Canonical
+
+// canonicalHomes memoizes paths.Canonical(home) for the lifetime of a single
+// HTTP request so O(N) session loops run EvalSymlinks once per distinct home.
+type canonicalHomes struct {
+	m map[string]string
+}
+
+func (c *canonicalHomes) get(home string) string {
+	if home == "" {
+		return ""
+	}
+	if c.m == nil {
+		c.m = map[string]string{}
+	}
+	if v, ok := c.m[home]; ok {
+		return v
+	}
+	v := canonicalHomeFn(home)
+	c.m[home] = v
+	return v
+}
+
+func (c *canonicalHomes) key(engine, sessionID, home string) string {
+	return sessionTitleKey(engine, sessionID) + "\x00" + c.get(home)
+}
+
+type profileHomeEntry struct {
+	name      string
+	canonHome string
+}
+
+// originProfileMatcher pre-canonicalizes each profile's NativeHome once per
+// request so originProfile matching over thousands of rows runs zero repeated
+// EvalSymlinks calls.
+type originProfileMatcher struct {
+	homes    *canonicalHomes
+	byEngine map[string][]profileHomeEntry
+}
+
+func newOriginProfileMatcher(profiles []model.Profile, homes *canonicalHomes) originProfileMatcher {
+	if homes == nil {
+		homes = &canonicalHomes{}
+	}
+	byEngine := make(map[string][]profileHomeEntry, 2)
+	for _, p := range profiles {
+		canon := ""
+		if p.NativeHome != "" {
+			canon = homes.get(p.NativeHome)
+		}
+		byEngine[p.Engine] = append(byEngine[p.Engine], profileHomeEntry{name: p.Name, canonHome: canon})
+	}
+	return originProfileMatcher{homes: homes, byEngine: byEngine}
+}
+
+func (m originProfileMatcher) match(engine, home string, run model.Manifest, hasRun bool) (name, missing string) {
+	entries := m.byEngine[engine]
+	if hasRun && run.Profile.Engine == engine {
+		for _, p := range entries {
+			if p.name == run.Profile.Name {
+				return p.name, ""
+			}
+		}
+		return "", run.Profile.Name
+	}
+	ch := ""
+	if home != "" {
+		ch = m.homes.get(home)
+	}
+	var byHome []string
+	for _, p := range entries {
+		if ch != "" && p.canonHome != "" && p.canonHome == ch {
+			byHome = append(byHome, p.name)
+		}
+	}
+	if len(byHome) == 1 {
+		return byHome[0], ""
+	}
+	if len(entries) == 1 {
+		return entries[0].name, ""
+	}
+	return "", ""
+}
+
 func sessionTitleKey(engine, sessionID string) string {
 	return engine + "\x00" + sessionID
 }
 
 func sessionHomeKey(engine, sessionID, home string) string {
-	return sessionTitleKey(engine, sessionID) + "\x00" + paths.Canonical(home)
+	return sessionTitleKey(engine, sessionID) + "\x00" + canonicalHomeFn(home)
 }
 
 // newestRunsBySession maps native session identity to the newest Loom run
@@ -564,15 +694,7 @@ func newestRunsBySession() (map[string]model.Manifest, error) {
 
 func newestRunsBySessionFrom(runs []model.Manifest) map[string]model.Manifest {
 	out := map[string]model.Manifest{}
-	canon := map[string]string{}
-	canonical := func(home string) string {
-		if c, ok := canon[home]; ok {
-			return c
-		}
-		c := paths.Canonical(home)
-		canon[home] = c
-		return c
-	}
+	var homes canonicalHomes
 	for _, m := range runs { // newest first
 		if m.Profile.Engine == "" {
 			continue
@@ -583,7 +705,7 @@ func newestRunsBySessionFrom(runs []model.Manifest) map[string]model.Manifest {
 		if b.SessionID == "" {
 			continue
 		}
-		key := sessionTitleKey(m.Profile.Engine, b.SessionID) + "\x00" + canonical(providers.RunSessionHomeFor(m, b))
+		key := homes.key(m.Profile.Engine, b.SessionID, providers.RunSessionHomeFor(m, b))
 		if _, seen := out[key]; seen {
 			continue
 		}

@@ -21,36 +21,36 @@ func sameScope(a, b *Sub) bool {
 	return true
 }
 
-func (h *Hub) dropSubLocked(s *Sub) {
+func (h *Hub) dropSubLocked(s *Sub, toRemove *[]string) {
 	for _, r := range s.roots {
 		if s.files {
 			r.fileSubs--
 		}
 		r.refs--
 		if r.refs == 0 {
-			h.releaseLocked(r)
+			h.releaseLocked(r, toRemove)
 		}
 	}
 }
 
-func (h *Hub) forgetRecentLocked(s *Sub) {
+func (h *Hub) forgetRecentLocked(s *Sub, toRemove *[]string) {
 	for i, old := range h.recent {
 		if sameScope(s, old) {
 			h.recent = append(h.recent[:i], h.recent[i+1:]...)
-			h.dropSubLocked(old)
+			h.dropSubLocked(old, toRemove)
 			return
 		}
 	}
 }
 
-func (h *Hub) closeSubLocked(s *Sub) {
+func (h *Hub) closeSubLocked(s *Sub, toRemove *[]string) {
 	if !s.keep || h.closed {
-		h.dropSubLocked(s)
+		h.dropSubLocked(s, toRemove)
 		return
 	}
 	for other := range h.subs {
 		if sameScope(s, other) {
-			h.dropSubLocked(s)
+			h.dropSubLocked(s, toRemove)
 			return
 		}
 	}
@@ -59,6 +59,6 @@ func (h *Hub) closeSubLocked(s *Sub) {
 	if len(h.recent) > 3 {
 		old := h.recent[len(h.recent)-1]
 		h.recent = h.recent[:len(h.recent)-1]
-		h.dropSubLocked(old)
+		h.dropSubLocked(old, toRemove)
 	}
 }

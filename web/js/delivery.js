@@ -1122,7 +1122,8 @@ function composer(p, compact) {
   // Dropped dev-machine paths as written into the draft ({abs, word}), so a
   // multi-send can write them for each target (FT136-01).
   const drops = [];
-  let lastHeight = 0, lastLen = 0, lastLines = 0, lastSizeLabel = '', lastSizeOver = false, hadDraftText = false;
+  let lastHeight = 0, minHeight = 0, lastLen = 0, lastLines = 0, lastSizeLabel = '', lastSizeOver = false, hadDraftText = false;
+  let growFrame = 0, pendingGrowEvent = undefined;
   const countNewlines = (s) => {
     let n = 0;
     for (let i = s.indexOf('\n'); i >= 0; i = s.indexOf('\n', i + 1)) n++;
@@ -1135,12 +1136,11 @@ function composer(p, compact) {
       bus.emit('composer-draft');
     }
   };
+  const showSizeSoon = debounce(() => showSize(), 120);
   const PURE_GROW = new Set(['insertText', 'insertLineBreak', 'insertCompositionText']);
-  const grow = (e = null) => {
+  const applyGrow = (e = null) => {
     const val = ta.value;
     const newlines = countNewlines(val);
-    showSize(val, newlines);
-    syncDraftPresence(val);
     const prevLen = lastLen, prevLines = lastLines;
     lastLen = val.length;
     lastLines = newlines;
@@ -1158,14 +1158,41 @@ function composer(p, compact) {
       }
       return;
     }
+    // A single-line textarea already at its minimum height cannot shrink further;
+    // skip the sync `height = 'auto'` reflow on backspace/delete.
+    if (lastHeight > 0 && minHeight > 0 && lastHeight <= minHeight && newlines === 0 && ta.scrollHeight <= lastHeight) return;
     ta.style.height = 'auto';
     const next = Math.min(ta.scrollHeight, 200);
     if (Number.isFinite(next) && next > 0) {
+      if (newlines === 0 && (!minHeight || next < minHeight)) minHeight = next;
       ta.style.height = next + 'px';
       lastHeight = next;
     } else {
       lastHeight = 0;
     }
+  };
+  const grow = (e = null) => {
+    const val = ta.value;
+    syncDraftPresence(val);
+    if (!e || !val || typeof requestAnimationFrame !== 'function' || typeof cancelAnimationFrame !== 'function') {
+      if (growFrame && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(growFrame); growFrame = 0; }
+      pendingGrowEvent = undefined;
+      showSizeSoon.cancel?.();
+      showSize(val);
+      applyGrow(e);
+      return;
+    }
+    showSizeSoon();
+    // If multiple inputs land in one frame and any may shrink, keep `null` so shrink runs.
+    if (pendingGrowEvent === undefined) pendingGrowEvent = e;
+    else if (pendingGrowEvent && !PURE_GROW.has(e.inputType)) pendingGrowEvent = null;
+    if (growFrame) return;
+    growFrame = requestAnimationFrame(() => {
+      const ev = pendingGrowEvent;
+      growFrame = 0;
+      pendingGrowEvent = undefined;
+      if (ta.isConnected !== false) applyGrow(ev || null);
+    });
   };
   function showSize(val = ta.value, newlines = countNewlines(val)) {
     let label = '', over = false;
@@ -1565,9 +1592,25 @@ function composer(p, compact) {
           if (M.isImageType(files[i]?.type)) chips.push(await imageChip(files[i], dropText([x.path], opts).trim(), files[i].name));
           else rest.push(x.path);
         }
-        if (!currentImageOwner(owner, generation)) return;
-        if (chips.length) saveImages(id, [...imagesOf(id, hostID), ...chips], hostID);
-        if (rest.length) current = stageDropText(dropOwner, dropText(rest, opts));
+        current = composers.bound(hostID).get(id);
+        const ownerAlive = imageOwners.bound(hostID).get(id) === owner;
+        const clearStaleNotice = () => {
+          if (current && current.notice.textContent === '正在上传文件…') current.notice.textContent = '';
+        };
+        // Image drops hold `owner.pending` and require the original generation.
+        // Non-image drops do not block sending an earlier draft, so check owner
+        // liveness rather than generation and stage @path into the next draft.
+        if (chips.length) {
+          if (!currentImageOwner(owner, generation)) { clearStaleNotice(); return; }
+          saveImages(id, [...imagesOf(id, hostID), ...chips], hostID);
+        }
+        if (rest.length) {
+          if (!ownerAlive) { clearStaleNotice(); return; }
+          current = stageDropText(dropOwner, dropText(rest, opts));
+        } else if (!chips.length && !ownerAlive) {
+          clearStaleNotice();
+          return;
+        }
       } else {
         const paths = vscodePaths((k) => dt.getData(k), dt.types).filter(safeForTerminal);
         if (!paths.length) { notice.textContent = '拖入的内容里没有文件路径'; notice.dataset.kind = 'warn'; return; }
@@ -1581,6 +1624,7 @@ function composer(p, compact) {
         current.ta.focus();
       } else toast('文件引用已保留在原 Agent 的草稿，重新打开输入框后可继续编辑');
     } catch (err) {
+      current = composers.bound(hostID).get(id);
       if (current && activeHostID() === hostID && document.contains(current.el)) {
         showError(current.notice, err, '添加引用失败：');
         current.notice.dataset.kind = 'err';
@@ -1822,7 +1866,7 @@ function composer(p, compact) {
   state.view = view;
   view.busy(state.sending);
   if (state.lastView) renderLast();
-  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, unmask: () => { lookup.cancel?.(); resumeTyped.cancel?.(); if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } slashSeq++; for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
+  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, unmask: () => { lookup.cancel?.(); resumeTyped.cancel?.(); showSizeSoon.cancel?.(); if (growFrame && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(growFrame); growFrame = 0; } pendingGrowEvent = undefined; if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } slashSeq++; for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
 }
 
 register('agentComposer', {
@@ -1842,7 +1886,8 @@ register('agentQueue', {
 export const SCREEN_DENIED_TEXT = '需要在「系统设置 › 隐私与安全性 › 屏幕与系统录音」里允许 Argo 录制屏幕，然后再试一次';
 export async function screenshotToAgent(termId) {
   if (!shellHas(SHELL_CAP.screenCapture)) { toast(shellUpgradeToast('截图发给 Agent'), 'warn'); return; }
-  const hostID = activeHostID(), owner = imageOwner(termId, hostID), generation = owner.generation;
+  const hostID = activeHostID(), owner = imageOwner(termId, hostID);
+  const startRun = paneOf(termId, hostID)?.agent?.run || '';
   const r = await screenCapture();
   if (!r || r.cancelled || r.busy) return;
   if (r.denied) { toast(SCREEN_DENIED_TEXT, 'warn'); return; }
@@ -1850,8 +1895,14 @@ export async function screenshotToAgent(termId) {
   const file = clipboardImageFile(r.png, 'screenshot.png');
   if (!file) { toast('截图失败：' + (r.failed || '没有收到图片'), 'err'); return; }
   const p = paneOf(termId, hostID);
-  if (!currentImageOwner(owner, generation) || !p?.agent || !p.info.alive) { toast('截图期间这个 Agent 已经结束，截图没有放进输入框', 'warn'); return; }
+  // Sending a message while framing a screenshot bumps owner.generation; only a
+  // dead/replaced Agent or dropped host owner invalidates the capture.
+  if (imageOwners.bound(hostID).get(termId) !== owner || !p?.agent || !p.info.alive || (startRun && p.agent.run !== startRun)) {
+    toast('截图期间这个 Agent 已经结束，截图没有放进输入框', 'warn');
+    return;
+  }
   if (activeHostID() === hostID && !toggleComposer(termId, true, { focus: true })) return;
+  const generation = owner.generation;
   await uploadImages(owner, [file], '', generation);
 }
 register('agentScreenshot', {

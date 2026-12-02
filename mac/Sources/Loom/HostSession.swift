@@ -1035,7 +1035,11 @@ final class HostSession {
         do {
             let endpoint = try await LocalRuntimeCenter.shared.probe()
             guard !Task.isCancelled, !stopped, core.isCurrentLocalWatch(generation) else { return }
+            let wasOnline = core.state == .online
+            let wasLive = core.link == .live
+            let hadNotice = localLifeNotice != nil
             let changed = localConnection.verified(endpoint)
+            var reregistered = false
             if changed {
                 // A replacement/restart is a new local connection boundary:
                 // revoke the old browser epoch and drop all immutable endpoint
@@ -1056,11 +1060,14 @@ final class HostSession {
                 // no remote can register before the local host is declared.
                 core.localOnline(port: endpoint.port, token: endpoint.token,
                                  capabilities: endpoint.health.capabilities ?? [])
+                reregistered = true
             }
             core.localProbeSucceeded()
             localLifeNotice = nil
-            refreshBanner()
-            pushConnection()
+            if changed || reregistered || hadNotice || !wasOnline || !wasLive {
+                refreshBanner()
+                pushConnection()
+            }
             if browserHost == nil { startBrowserHost() }
         } catch {
             guard !Task.isCancelled, !stopped, core.isCurrentLocalWatch(generation) else { return }

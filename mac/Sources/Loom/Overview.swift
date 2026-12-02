@@ -9,6 +9,9 @@ import LoomKit
 final class Overview {
     static let shared = Overview()
     private var state = MenuBarState()
+    private var batchDepth = 0
+    private var batchDirty = false
+    private var batchNotify = false
     var onChange: (() -> Void)?
 
     private init() {}
@@ -31,15 +34,46 @@ final class Overview {
         refresh()
     }
 
+    /// Coalesces multiple `update(...)` calls across hosts into at most one Dock
+    /// and observer notification. Pass `notify: false` when the caller notifies
+    /// the menu bar directly right afterward.
+    func batch(notify: Bool = true, _ body: () -> Void) {
+        batchDepth += 1
+        if notify { batchNotify = true }
+        body()
+        batchDepth -= 1
+        guard batchDepth == 0 else { return }
+        let dirty = batchDirty
+        let shouldNotify = batchNotify
+        batchDirty = false
+        batchNotify = false
+        guard dirty else { return }
+        if shouldNotify {
+            refresh()
+        } else {
+            refreshDock()
+        }
+    }
+
     /// Attention counts may arrive separately and never overwrite the status.
     func update(_ id: UUID, status: MenuBarHostStatus? = nil,
                 waiting: Int? = nil, error: Int? = nil) {
-        state.updateHost(id, status: status, waiting: waiting, errors: error)
-        refresh()
+        var next = state
+        next.updateHost(id, status: status, waiting: waiting, errors: error)
+        guard next != state else { return }
+        state = next
+        if batchDepth > 0 {
+            batchDirty = true
+        } else {
+            refresh()
+        }
     }
 
     func refreshDock() {
-        NSApp.dockTile.badgeLabel = state.dockBadge
+        let badge = state.dockBadge
+        if NSApp.dockTile.badgeLabel != badge {
+            NSApp.dockTile.badgeLabel = badge
+        }
     }
 
     private func refresh() {

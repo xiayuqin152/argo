@@ -747,3 +747,92 @@ func TestUnreadableStateIsUnknownNotNone(t *testing.T) {
 		})
 	}
 }
+
+func TestReleaseAndStatusForPathOnDeletedSymlinkedWorktree(t *testing.T) {
+	testEnv(t)
+	repo := testRepo(t)
+	if _, err := SaveConfig(repo, Config{Init: "echo init", Archive: "echo archive"}); err != nil {
+		t.Fatal(err)
+	}
+	realParent := t.TempDir()
+	aliasParent := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(realParent, aliasParent); err != nil {
+		t.Fatal(err)
+	}
+	wtAlias := filepath.Join(aliasParent, "wt-sym")
+	gitRun(t, repo, "worktree", "add", "-q", "-b", "feat/sym-release", wtAlias)
+
+	st, err := RunSync(repo, wtAlias)
+	if err != nil || st.State != StateSucceeded {
+		t.Fatalf("RunSync: st=%+v err=%v", st, err)
+	}
+	if err := BeforeRemove(wtAlias); err != nil {
+		t.Fatalf("BeforeRemove: %v", err)
+	}
+	initLog, err := logPath(st.Worktree, "init")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveLog, err := logPath(st.Worktree, "archive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(initLog); err != nil {
+		t.Fatalf("expected init log at %s: %v", initLog, err)
+	}
+	if _, err := os.Stat(archiveLog); err != nil {
+		t.Fatalf("expected archive log at %s: %v", archiveLog, err)
+	}
+
+	// Remove the worktree directory before calling StatusForPath and Release via the symlink path.
+	gitRun(t, repo, "worktree", "remove", "--force", wtAlias)
+	if _, err := os.Stat(wtAlias); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worktree still exists: %v", err)
+	}
+
+	got, ok := StatusForPath(wtAlias)
+	if !ok || got.Port != st.Port || got.State != StateSucceeded {
+		t.Fatalf("StatusForPath on deleted symlinked worktree = (%+v, %v), want port=%d", got, ok, st.Port)
+	}
+	if err := Release(wtAlias); err != nil {
+		t.Fatalf("Release(%s): %v", wtAlias, err)
+	}
+	if _, ok := StatusForPath(wtAlias); ok {
+		t.Fatal("allocation leaked after Release via symlinked path")
+	}
+	if allocs, err := ListAllocations(); err != nil || len(allocs) != 0 {
+		t.Fatalf("allocations remaining after Release: %+v err=%v", allocs, err)
+	}
+	if _, err := os.Stat(initLog); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("init log leaked at %s: %v", initLog, err)
+	}
+	if _, err := os.Stat(archiveLog); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("archive log leaked at %s: %v", archiveLog, err)
+	}
+}
+
+func TestAllocateLockedAvoidsOverlappingPortSegments(t *testing.T) {
+	testEnv(t)
+	repo := testRepo(t)
+	wt1 := testWorktree(t, repo, "feat/port1")
+	wt2 := testWorktree(t, repo, "feat/port2")
+
+	if err := SetPortBase(20000); err != nil {
+		t.Fatal(err)
+	}
+	st1, err := RunSync(repo, wt1)
+	if err != nil {
+		t.Fatalf("RunSync wt1: %v", err)
+	}
+	if err := SetPortBase(st1.Port + 5); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := RunSync(repo, wt2)
+	if err != nil {
+		t.Fatalf("RunSync wt2: %v", err)
+	}
+	if st1.Port < st2.Port+SegmentSize && st2.Port < st1.Port+SegmentSize {
+		t.Fatalf("overlapping port segments: wt1=%d..%d wt2=%d..%d",
+			st1.Port, st1.Port+SegmentSize-1, st2.Port, st2.Port+SegmentSize-1)
+	}
+}

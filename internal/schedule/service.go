@@ -210,8 +210,8 @@ func (s *Service) Start() {
 		return
 	}
 	s.started = true
-	s.mu.Unlock()
 	s.wg.Add(1)
+	s.mu.Unlock()
 	go s.run()
 }
 
@@ -431,9 +431,15 @@ func (s *Service) Tick(now time.Time) {
 	for _, p := range starts {
 		s.inflight[p.item.ID] = p.runID
 	}
+	if len(starts) > 0 {
+		s.wg.Add(1)
+	}
 	s.mu.Unlock()
-	for _, p := range starts {
-		s.start(p.item, p.runID)
+	if len(starts) > 0 {
+		defer s.wg.Done()
+		for _, p := range starts {
+			s.start(p.item, p.runID)
+		}
 	}
 }
 
@@ -1730,8 +1736,12 @@ func (s *Service) RunNow(itemID string) (Run, error) {
 	s.seen[planKey(run)] = true
 	s.inflight[itemID] = run.ID
 	s.rememberPrecheckForLocked(item, check)
+	s.wg.Add(1)
 	s.mu.Unlock()
-	s.start(item, run.ID)
+	func() {
+		defer s.wg.Done()
+		s.start(item, run.ID)
+	}()
 	updated, err := s.Run(run.ID)
 	if err != nil {
 		return run, nil

@@ -79,7 +79,7 @@ export function createDragController({
         const tabBoxes = [];
         for (const n of tabsEl.querySelectorAll('.tab')) {
           const id = n.dataset.tab;
-          if (excludeId != null && id === excludeId) continue;
+          if ((excludeId != null && id === excludeId) || n.classList?.contains('tab-dragging')) continue;
           const r = n.getBoundingClientRect();
           tabIds.push(id);
           tabBoxes.push({ left: r.left, width: r.width });
@@ -88,9 +88,10 @@ export function createDragController({
         return stripCache;
       },
       paneData(into) {
-        if (paneCache && paneCache.into === into && paneCache.tree === into.tree) return paneCache.panes;
-        const measured = tabPanes(into).map((p) => ({ key: p.key, r: p.el.getBoundingClientRect() }));
-        paneCache = { into, tree: into.tree, panes: measured };
+        const host = activeHostID();
+        if (paneCache && paneCache.into === into && paneCache.tree === into.tree && paneCache.host === host) return paneCache.panes;
+        const measured = tabPanes(into).map((p) => ({ key: p.key, pane: p, r: p.el.getBoundingClientRect() }));
+        paneCache = { into, tree: into.tree, host, panes: measured };
         return measured;
       },
       dispose() {
@@ -218,28 +219,45 @@ export function createDragController({
   // Native history rows use the same strip markers and pane-half overlay as a
   // dragged tab. A center drop opens a tab; the outer band docks on splitEdgeAt's
   // edge. Only the host that owns the transcript can receive the drop.
+  let sessionGeom = null;
+  let sessionGeomTabsEl = null;
+  function clearSessionGeom() {
+    sessionGeom?.dispose();
+    sessionGeom = null;
+    sessionGeomTabsEl = null;
+  }
+  function getSessionGeom(tabsEl) {
+    if (sessionGeom && sessionGeomTabsEl === tabsEl) return sessionGeom;
+    clearSessionGeom();
+    sessionGeomTabsEl = tabsEl;
+    sessionGeom = createDragGeometry(tabsEl, () => null);
+    return sessionGeom;
+  }
+
   function sessionDropTarget(hostID, x, y) {
     const tabsEl = getTabsEl();
     if (!tabsEl || !sessionDropHostMatches(hostID, activeHostID())) return null;
-    const strip = tabsEl.getBoundingClientRect();
-    if (x >= strip.left && x <= strip.right && y >= strip.top - 8 && y <= strip.bottom + 8) {
-      const tabs = [...tabsEl.querySelectorAll('.tab:not(.tab-dragging)')];
-      const i = dropIndex(tabs.map((n) => n.getBoundingClientRect()), x);
-      return { kind: 'strip', beforeId: tabs[i]?.dataset.tab || null, context: cur() || '' };
+    const geom = getSessionGeom(tabsEl);
+    const sd = geom.stripData();
+    if (x >= sd.strip.left && x <= sd.strip.right && y >= sd.strip.top - 8 && y <= sd.strip.bottom + 8) {
+      const scroll = sd.maxScroll > 0 ? tabsEl.scrollLeft : sd.baseScroll;
+      const i = dropIndex(sd.tabBoxes, x + (scroll - sd.baseScroll));
+      return { kind: 'strip', beforeId: sd.tabIds[i] || null, context: cur() || '' };
     }
     const into = activeTab();
-    for (const p of tabPanes(into)) {
-      if (!sessionDropHostMatches(hostID, activeHostID(), p.hostID || activeHostID())) continue;
-      const r = p.el.getBoundingClientRect();
+    if (!into) return null;
+    for (const { key, pane, r } of geom.paneData(into)) {
+      if (!sessionDropHostMatches(hostID, activeHostID(), pane?.hostID || activeHostID())) continue;
       if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
         const edge = splitEdgeAt(r, x, y);
-        return { kind: 'pane', tabId: into.id, key: p.key, nextTo: p.key, edge, box: edge ? edgeBox(r, edge) : r, context: p.ctx || cur() || '' };
+        return { kind: 'pane', tabId: into.id, key, nextTo: key, edge, box: edge ? edgeBox(r, edge) : r, context: pane?.ctx || cur() || '' };
       }
     }
     return null;
   }
 
   function showSessionDrop(target) {
+    if (!target && !document.body?.classList?.contains('tab-drag')) clearSessionGeom();
     if (!getTabsEl()) { clearMarkedTab(); clearPaneMark(); return; }
     showTabDrop(target);
   }

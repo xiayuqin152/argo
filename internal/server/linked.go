@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"loom/internal/discover"
@@ -36,6 +37,8 @@ type linkedWorktrees struct {
 	inspectFn    func(string) (discover.Checkout, error)
 	evalSymlinks func(string) (string, error)
 	kick         chan struct{}
+	onRefresh    func()
+	rev          atomic.Uint64 // lock-free generation bumped on linked/external root changes
 
 	mu        sync.Mutex
 	repos     map[string]*linkedRepo     // by git common directory
@@ -44,6 +47,10 @@ type linkedWorktrees struct {
 	external  map[string]map[string]bool // Project ID → canonical external worktree paths
 	byPath    map[string]string          // checkout path (canonical and saved spelling) → common
 	canonical map[string]canonicalEntry  // raw path → canonical path resolution cache
+	// fullSeq tracks non-file-only worktree refreshes per common directory so
+	// watchFeed can tag working-tree-only notifications with scope="files"
+	// without ever downgrading a real worktree list or git metadata refresh.
+	fullSeq map[string]uint64
 	// activity is one debounced timer per repository: relist asks for a
 	// re-read of the linked checkout list (a commit, checkout or reset), and
 	// signal asks for a {type:"worktrees"} frame afterwards (the merge
@@ -114,9 +121,53 @@ func newLinkedWorktrees(store *workspace.Store, hub *watch.Hub) *linkedWorktrees
 		external:     map[string]map[string]bool{},
 		byPath:       map[string]string{},
 		canonical:    map[string]canonicalEntry{},
+		fullSeq:      map[string]uint64{},
 		activity:     map[string]*pendingActivity{},
 		inspect:      map[string]inspectEntry{},
 	}
+}
+
+// Revision returns a lock-free monotonic generation that advances whenever
+// linked or external worktree roots change. Callers snapshotting it before
+// Store.ListReadOnlyWithRevision can detect concurrent refreshes without
+// inverting lock ordering between workspace.Store and linkedWorktrees.
+func (l *linkedWorktrees) Revision() uint64 {
+	if l == nil {
+		return 0
+	}
+	return l.rev.Load()
+}
+
+func (l *linkedWorktrees) snapshotFullSeq() map[string]uint64 {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make(map[string]uint64, len(l.fullSeq))
+	for k, v := range l.fullSeq {
+		out[k] = v
+	}
+	return out
+}
+
+func (l *linkedWorktrees) fullSignalSeq(common string) uint64 {
+	if l == nil || common == "" {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.fullSeq[common]
+}
+
+func (l *linkedWorktrees) markFullSignalLocked(common string) {
+	if common == "" {
+		return
+	}
+	if l.fullSeq == nil {
+		l.fullSeq = map[string]uint64{}
+	}
+	l.fullSeq[common]++
 }
 
 // Kick asks for a resync of the repositories (a Project's directories
@@ -224,6 +275,7 @@ func (l *linkedWorktrees) invalidateExternal(projectID, rawPath string) {
 	if ext != nil && len(ext) == 0 {
 		delete(l.external, projectID)
 	}
+	l.rev.Add(1)
 }
 
 func (l *linkedWorktrees) evictDroppedCheckoutsLocked(prev, next *linkedRepo) {
@@ -360,11 +412,18 @@ func (l *linkedWorktrees) sync(ctx context.Context) {
 		l.inspect[path] = ent
 	}
 	l.reindexLocked()
+	l.rev.Add(1)
+	for c := range changed {
+		l.markFullSignalLocked(c)
+	}
 	watched := make([]string, 0, len(listed))
 	for c := range listed {
 		watched = append(watched, c)
 	}
 	l.mu.Unlock()
+	if l.onRefresh != nil {
+		l.onRefresh()
+	}
 	if err := l.hub.WatchWorktrees(watched); err != nil {
 		log.Printf("linked worktrees: %v", err)
 	}
@@ -388,12 +447,19 @@ func (l *linkedWorktrees) refresh(common string) {
 		return
 	}
 	l.mu.Lock()
+	refreshed := false
 	if prev := l.repos[common]; prev != nil {
 		l.evictDroppedCheckoutsLocked(prev, repo)
 		l.repos[common] = repo
 		l.reindexLocked()
+		l.rev.Add(1)
+		l.markFullSignalLocked(common)
+		refreshed = true
 	}
 	l.mu.Unlock()
+	if refreshed && l.onRefresh != nil {
+		l.onRefresh()
+	}
 }
 
 // removed is told that this server just removed the checkout at path (the
@@ -433,8 +499,12 @@ func (l *linkedWorktrees) removed(path string) {
 			delete(l.canonical, k)
 		}
 	}
+	l.rev.Add(1)
 	l.mu.Unlock()
 	if common == "" {
+		if l.onRefresh != nil {
+			l.onRefresh()
+		}
 		return
 	}
 	l.refresh(common)
@@ -479,6 +549,11 @@ func (l *linkedWorktrees) scheduleLocked(common string, relist, signal bool) {
 		l.mu.Unlock()
 		if pending.relist {
 			l.relist(common)
+			l.mu.Lock()
+			if l.repos[common] != nil {
+				l.markFullSignalLocked(common)
+			}
+			l.mu.Unlock()
 		}
 		if pending.signal && l.known(common) {
 			l.hub.NotifyWorktrees(common)
@@ -500,13 +575,18 @@ func (l *linkedWorktrees) relist(common string) {
 		return
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.repos[common] != before {
+		l.mu.Unlock()
 		return
 	}
 	l.evictDroppedCheckoutsLocked(before, repo)
 	l.repos[common] = repo
 	l.reindexLocked()
+	l.rev.Add(1)
+	l.mu.Unlock()
+	if l.onRefresh != nil {
+		l.onRefresh()
+	}
 }
 
 func (l *linkedWorktrees) known(common string) bool {
@@ -818,6 +898,7 @@ func (l *linkedWorktrees) roots(p workspace.Project) []workspace.Root {
 	if len(p.ExternalWorktrees) == 0 {
 		if _, ok := l.external[p.ID]; ok {
 			delete(l.external, p.ID)
+			l.rev.Add(1)
 		}
 		l.mu.Unlock()
 		return out
@@ -863,8 +944,17 @@ func (l *linkedWorktrees) roots(p workspace.Project) []workspace.Root {
 			probed[path] = inspectEntry{root: r, ok: ok, checkedAt: now}
 		}
 		l.mu.Lock()
+		changedInspect := false
 		for _, path := range missInspect {
-			l.inspect[path] = probed[path]
+			prev, had := l.inspect[path]
+			next := probed[path]
+			if !had || prev.ok != next.ok || prev.root.Path != next.root.Path {
+				changedInspect = true
+			}
+			l.inspect[path] = next
+		}
+		if changedInspect {
+			l.rev.Add(1)
 		}
 	}
 
@@ -900,6 +990,7 @@ func (l *linkedWorktrees) roots(p workspace.Project) []workspace.Root {
 			next[canonFor[ext.Path]] = true
 		}
 		l.external[p.ID] = next
+		l.rev.Add(1)
 	}
 
 	for _, ext := range p.ExternalWorktrees {

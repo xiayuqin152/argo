@@ -16,6 +16,7 @@ import (
 
 	"loom/internal/apierr"
 	"loom/internal/gitx"
+	"loom/internal/paths"
 )
 
 // busyError explains why a repository is not in a safe state for a snapshot
@@ -137,43 +138,61 @@ func (s *Service) snapshot(ctx context.Context, repo string, allowBusy bool) (sn
 // hash files whose stat data changed) or empty (benchmark/comparison only).
 func (s *Service) snapshotWith(ctx context.Context, repo string, allowBusy, copyIndex bool) (snapshot, error) {
 	var snap snapshot
-	metaOut, err := s.git(ctx, repo, nil, nil, "rev-parse", "--show-toplevel", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir")
-	if err != nil {
-		if ctx.Err() != nil {
-			return snap, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return snap, err
+	}
+	var top, gitDir, commonDir string
+	if info, err := os.Stat(repo); err == nil && info.IsDir() {
+		if canon := paths.Canonical(repo); canon != "" {
+			if wt := gitx.WorkTreeOf(canon); wt != "" {
+				dotgit := filepath.Join(wt, ".git")
+				if canon != dotgit && !strings.HasPrefix(canon, dotgit+string(filepath.Separator)) {
+					if gd, cd, ok := gitx.Dirs(wt); ok && gitx.IsGitDir(gd, cd) {
+						top = filepath.Clean(wt)
+						gitDir = filepath.Clean(paths.Canonical(gd))
+						commonDir = filepath.Clean(paths.Canonical(cd))
+					}
+				}
+			}
 		}
-		return snap, fmt.Errorf("不是 Git 工作区：%s", repo)
 	}
-	lines := strings.Split(strings.TrimSuffix(string(metaOut), "\n"), "\n")
-	if len(lines) != 3 {
-		return snap, fmt.Errorf("不是 Git 工作区：%s", repo)
+	if top == "" || gitDir == "" {
+		metaOut, err := s.git(ctx, repo, nil, nil, "rev-parse", "--show-toplevel", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir")
+		if err != nil {
+			if ctx.Err() != nil {
+				return snap, ctx.Err()
+			}
+			return snap, fmt.Errorf("不是 Git 工作区：%s", repo)
+		}
+		lines := strings.Split(strings.TrimSuffix(string(metaOut), "\n"), "\n")
+		if len(lines) != 3 {
+			return snap, fmt.Errorf("不是 Git 工作区：%s", repo)
+		}
+		for i := range lines {
+			lines[i] = strings.TrimSuffix(lines[i], "\r")
+		}
+		if lines[0] == "" || lines[1] == "" {
+			return snap, fmt.Errorf("不是 Git 工作区：%s", repo)
+		}
+		top = filepath.Clean(lines[0])
+		gitDir = filepath.Clean(lines[1])
+		if lines[2] != "" {
+			commonDir = filepath.Clean(lines[2])
+		}
 	}
-	for i := range lines {
-		lines[i] = strings.TrimSuffix(lines[i], "\r")
-	}
-	if lines[0] == "" || lines[1] == "" {
-		return snap, fmt.Errorf("不是 Git 工作区：%s", repo)
-	}
-	top := filepath.Clean(lines[0])
-	gitDir := filepath.Clean(lines[1])
 	snap.GitDir = gitDir
-	if lines[2] != "" {
-		snap.CommonDir = filepath.Clean(lines[2])
-	}
+	snap.CommonDir = commonDir
 	if !allowBusy {
 		if reason := gitx.BusyReason(gitDir); reason != "" {
 			return snap, &busyError{Reason: reason}
 		}
 	}
-	if head, err := s.gitText(ctx, top, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
-		snap.Head = head
-	} else if ctx.Err() != nil {
-		return snap, ctx.Err()
+	headOID, branch, err := s.readHead(ctx, top, gitDir, snap.CommonDir)
+	if err != nil {
+		return snap, err
 	}
-	snap.Branch = s.readHeadBranch(ctx, top, gitDir)
-	if ctx.Err() != nil {
-		return snap, ctx.Err()
-	}
+	snap.Head = headOID
+	snap.Branch = branch
 	idx, err := s.tempIndex()
 	if err != nil {
 		return snap, err
@@ -475,6 +494,137 @@ func (s *Service) treeDelta(ctx context.Context, repo, a, b string) (Delta, erro
 		}
 	}
 	return d, nil
+}
+
+// addedBlobBytes estimates the on-disk size of blobs introduced by tree
+// relative to base (previous checkpoint tree if available, else HEAD; on an
+// unborn first checkpoint, every blob in tree). It inspects only changed blobs
+// via diff-tree + cat-file --batch-check instead of walking all 256 loose-object
+// fanout directories via `git count-objects -v`.
+func (s *Service) addedBlobBytes(ctx context.Context, repo, base, tree string) int64 {
+	if tree == "" || base == tree {
+		return 0
+	}
+	var oids []string
+	seen := map[string]bool{}
+	addOID := func(oid string) {
+		if oid == "" || seen[oid] || strings.Trim(oid, "0") == "" {
+			return
+		}
+		seen[oid] = true
+		oids = append(oids, oid)
+	}
+	if base != "" {
+		out, err := s.git(ctx, repo, nil, nil, "diff-tree", "-r", "-z", "--no-renames", base, tree)
+		if err != nil {
+			return 0
+		}
+		fields := splitZ(out)
+		for i := 0; i+1 < len(fields); i += 2 {
+			meta := strings.TrimPrefix(fields[i], ":")
+			parts := strings.Fields(meta)
+			if len(parts) < 5 {
+				continue
+			}
+			dstMode, dstOID, status := parts[1], parts[3], parts[4]
+			if status == "D" || dstMode == "000000" || dstMode == "160000" {
+				continue
+			}
+			addOID(dstOID)
+		}
+	} else {
+		out, err := s.git(ctx, repo, nil, nil, "ls-tree", "-r", "-z", tree)
+		if err != nil {
+			return 0
+		}
+		for _, rec := range splitZ(out) {
+			meta, _, ok := strings.Cut(rec, "\t")
+			if !ok {
+				continue
+			}
+			parts := strings.Fields(meta)
+			if len(parts) < 3 || parts[1] != "blob" {
+				continue
+			}
+			addOID(parts[2])
+		}
+	}
+	if len(oids) == 0 {
+		return 0
+	}
+	var stdin bytes.Buffer
+	for _, oid := range oids {
+		stdin.WriteString(oid)
+		stdin.WriteByte('\n')
+	}
+	out, err := s.git(ctx, repo, nil, stdin.Bytes(), "cat-file", "--batch-check=%(objectsize:disk)")
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, line := range strings.Split(string(out), "\n") {
+		if n, err := strconv.ParseInt(strings.TrimSpace(line), 10, 64); err == nil && n > 0 {
+			total += n
+		}
+	}
+	return total
+}
+
+// readHead returns HEAD's commit OID ("" on an unborn branch) and symbolic
+// branch ref ("refs/heads/...", or "HEAD" when detached). For simple regular
+// <gitDir>/HEAD + loose ref files it avoids spawning git, falling back to
+// `rev-parse --verify --quiet HEAD` / `symbolic-ref` for packed-refs, unborn
+// branches, symlinks, and Git 2.45+ reftable repos.
+func (s *Service) readHead(ctx context.Context, top, gitDir, commonDir string) (headOID, branch string, err error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	headPath := filepath.Join(gitDir, "HEAD")
+	if info, statErr := os.Lstat(headPath); statErr == nil && info.Mode().IsRegular() {
+		if raw, readErr := os.ReadFile(headPath); readErr == nil {
+			line := strings.TrimSpace(string(raw))
+			if isHexOID(line) {
+				return line, "HEAD", nil
+			}
+			if target, ok := strings.CutPrefix(line, "ref:"); ok {
+				target = strings.TrimSpace(target)
+				if target != "" && !strings.ContainsAny(target, "\r\n") && target != "refs/heads/.invalid" {
+					branch = target
+					if !strings.Contains(target, "..") && strings.HasPrefix(target, "refs/heads/") {
+						refBase := commonDir
+						if refBase == "" {
+							refBase = gitDir
+						}
+						refPath := filepath.Join(refBase, filepath.FromSlash(target))
+						if rinfo, rerr := os.Lstat(refPath); rerr == nil && rinfo.Mode().IsRegular() {
+							if rraw, rerr := os.ReadFile(refPath); rerr == nil {
+								oid := strings.TrimSpace(string(rraw))
+								if isHexOID(oid) {
+									return oid, branch, nil
+								}
+							}
+						}
+					}
+					if head, gerr := s.gitText(ctx, top, "rev-parse", "--verify", "--quiet", "HEAD"); gerr == nil {
+						return head, branch, nil
+					} else if ctx.Err() != nil {
+						return "", "", ctx.Err()
+					}
+					return "", branch, nil
+				}
+			}
+		}
+	}
+	if head, gerr := s.gitText(ctx, top, "rev-parse", "--verify", "--quiet", "HEAD"); gerr == nil {
+		headOID = head
+	} else if ctx.Err() != nil {
+		return "", "", ctx.Err()
+	}
+	branch = s.readHeadBranch(ctx, top, gitDir)
+	if ctx.Err() != nil {
+		return "", "", ctx.Err()
+	}
+	return headOID, branch, nil
 }
 
 // looseBytes is the size of the repository's loose objects (`git

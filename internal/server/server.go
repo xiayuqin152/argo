@@ -273,6 +273,7 @@ type Server struct {
 	events     *events.Mux      // the window socket; every feed of a window is multiplexed on it
 	linked     *linkedWorktrees // D65 linked worktrees of the Projects' repositories (linked.go)
 	gitCache   *gitStatusCache
+	headCache  *gitHeadCache
 	agents     *agentHub
 	bgWatch    *backgroundWatch // FT149-02 host-wide Claude --bg jobs (background.go)
 	bgFeed     *backgroundHub   // shared per-profile background feed pollers (background.go)
@@ -580,9 +581,16 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 	}
 	s.events.Add("review-debates", debateFeed{s.debates}, events.Options{Window: true})
 	s.gitCache = newGitStatusCache()
-	s.watches.OnGit = func(root string) { idx.Invalidate(root); s.gitCache.invalidate(root); s.linked.touch(root) }
+	s.headCache = newGitHeadCache()
+	s.watches.OnGit = func(root string) {
+		idx.Invalidate(root)
+		s.gitCache.invalidate(root)
+		s.headCache.invalidate(root)
+		s.linked.touch(root)
+	}
 	s.watches.OnFiles = func(root string, paths []string) { s.gitCache.invalidate(root); s.linked.filesChanged(root) }
 	s.linked = newLinkedWorktrees(ws, s.watches)
+	s.linked.onRefresh = s.headCache.invalidateAll
 	s.watches.OnWorktrees = s.linked.refresh
 	sessionsIdx := s.sessions
 	s.goBG(func() {

@@ -47,6 +47,24 @@ var snapshotCommit = func(ctx context.Context, repo string, override map[string]
 	return c, err
 }
 
+// worktreeIndexFn is a hookable alias of checkpoints.WorktreeIndex for tests.
+var worktreeIndexFn = checkpoints.WorktreeIndex
+
+// worktreeIndexCache keeps one prepared WorktreeIndex alive across multiple
+// diffEnv calls inside a single request (e.g. resolve/changedFiles + Files).
+type worktreeIndexCache struct {
+	idx  string
+	done func()
+}
+
+func (c *worktreeIndexCache) close() {
+	if c != nil && c.done != nil {
+		c.done()
+		c.done = nil
+		c.idx = ""
+	}
+}
+
 // diffEnv is the environment of c's diff commands: with a snapshot base a
 // private index that sees the untracked files a snapshot holds
 // (checkpoints.WorktreeIndex, which writes no objects); done cleans up.
@@ -54,7 +72,18 @@ func (c *Compare) diffEnv(ctx context.Context) (env []string, done func(), err e
 	if !c.snapshotBase {
 		return nil, func() {}, nil
 	}
-	idx, done, err := checkpoints.WorktreeIndex(ctx, c.Repo, 0)
+	if c.sharedIdx != nil {
+		if c.sharedIdx.idx == "" {
+			idx, cleanup, err := worktreeIndexFn(ctx, c.Repo, 0)
+			if err != nil {
+				return nil, nil, err
+			}
+			c.sharedIdx.idx = idx
+			c.sharedIdx.done = cleanup
+		}
+		return []string{"GIT_INDEX_FILE=" + c.sharedIdx.idx}, func() {}, nil
+	}
+	idx, done, err := worktreeIndexFn(ctx, c.Repo, 0)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -79,10 +108,14 @@ func (s *Service) markReviewed(ctx context.Context, repo, why string) error {
 
 // resolve is Resolve plus the comparisons that need the service's state.
 func (s *Service) resolve(ctx context.Context, repo string, spec Spec) (Compare, error) {
+	return s.resolveWithCache(ctx, repo, spec, nil)
+}
+
+func (s *Service) resolveWithCache(ctx context.Context, repo string, spec Spec, sharedIdx *worktreeIndexCache) (Compare, error) {
 	if spec.Kind != KindSince {
-		return Resolve(ctx, repo, spec)
+		return resolveCompare(ctx, repo, spec, sharedIdx)
 	}
-	c := Compare{Kind: KindSince, Repo: repo, Branch: currentBranch(ctx, repo), Uncommitted: true}
+	c := Compare{Kind: KindSince, Repo: repo, Branch: currentBranch(ctx, repo), Uncommitted: true, sharedIdx: sharedIdx}
 	p, err := s.Notes.Since(repo)
 	if err != nil {
 		return c, err

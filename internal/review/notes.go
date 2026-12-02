@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"loom/internal/paths"
@@ -135,11 +136,70 @@ type notesFile struct {
 	Since   *SincePoint       `json:"since,omitempty"`  // the last review point (RV-01)
 }
 
+var notesTextGen atomic.Uint64
+
+// openNotes lists the Notes stores opened in this process: the purge of
+// internal data rewrites notes/<key>.json holding the lock of every store on
+// its directory, so none of their read-modify-writes interleaves with it
+// (BG212-02) and their cached entries are invalidated under lock.
+var openNotes struct {
+	mu     sync.Mutex
+	stores []*Notes
+}
+
+func init() {
+	statefile.OnTextRewritten(func() {
+		notesTextGen.Add(1)
+	})
+	statefile.LockText(notesKind.Name, func(path string, fn func() error) error {
+		dir := filepath.Clean(filepath.Dir(path))
+		key, isNoteFile := strings.CutSuffix(filepath.Base(path), ".json")
+		openNotes.mu.Lock()
+		var held []*Notes
+		for _, n := range openNotes.stores {
+			if filepath.Clean(n.dir) == dir {
+				held = append(held, n)
+			}
+		}
+		openNotes.mu.Unlock()
+		for _, n := range held {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+		}
+		defer func() {
+			for _, n := range held {
+				if isNoteFile {
+					delete(n.cache, key)
+				} else {
+					clear(n.cache)
+				}
+			}
+			notesTextGen.Add(1)
+		}()
+		return fn()
+	})
+}
+
+type cachedNotesFile struct {
+	info os.FileInfo
+	gen  uint64
+	doc  notesFile
+}
+
 // Notes stores threads per repository with atomic 0600 writes.
 type Notes struct {
-	mu  sync.Mutex
-	dir string
-	now func() time.Time
+	mu    sync.Mutex
+	dir   string
+	now   func() time.Time
+	cache map[string]cachedNotesFile
+}
+
+func openNotesAt(dir string) *Notes {
+	n := &Notes{dir: filepath.Clean(dir), now: time.Now}
+	openNotes.mu.Lock()
+	openNotes.stores = append(openNotes.stores, n)
+	openNotes.mu.Unlock()
+	return n
 }
 
 // OpenNotes uses $XDG_STATE_HOME/loom/notes.
@@ -148,7 +208,7 @@ func OpenNotes() (*Notes, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Notes{dir: filepath.Join(dir, "notes"), now: time.Now}, nil
+	return openNotesAt(filepath.Join(dir, "notes")), nil
 }
 
 // RepoKey names a repository's notes file: 16 hex of sha256(top level).
@@ -176,17 +236,118 @@ var notesKind = statefile.Register(statefile.Kind{
 	Steps: []statefile.Step{{From: 0, Up: statefile.SameShape}},
 })
 
-func (n *Notes) read(key string) (notesFile, error) {
+func sameNotesFile(a, b os.FileInfo) bool {
+	return a != nil && b != nil &&
+		os.SameFile(a, b) &&
+		a.Size() == b.Size() &&
+		a.Mode() == b.Mode() &&
+		a.ModTime().Equal(b.ModTime()) &&
+		sameFileCtime(a, b)
+}
+
+func cloneNote(src Note) Note {
+	dst := src
+	if src.Anchor.Before != nil {
+		dst.Anchor.Before = append([]string(nil), src.Anchor.Before...)
+	}
+	if src.Anchor.After != nil {
+		dst.Anchor.After = append([]string(nil), src.Anchor.After...)
+	}
+	if src.Messages != nil {
+		dst.Messages = append([]Message(nil), src.Messages...)
+	}
+	if src.SentAt != nil {
+		v := *src.SentAt
+		dst.SentAt = &v
+	}
+	if src.SentTo != nil {
+		v := *src.SentTo
+		dst.SentTo = &v
+	}
+	if src.SentLines != nil {
+		v := *src.SentLines
+		dst.SentLines = &v
+	}
+	if src.FixTo != nil {
+		v := *src.FixTo
+		dst.FixTo = &v
+	}
+	if src.MR != nil {
+		v := *src.MR
+		dst.MR = &v
+	}
+	return dst
+}
+
+func cloneNotesFile(src notesFile) notesFile {
+	dst := src
+	if src.Notes != nil {
+		dst.Notes = make([]Note, len(src.Notes))
+		for i := range src.Notes {
+			dst.Notes[i] = cloneNote(src.Notes[i])
+		}
+	}
+	if src.Viewed != nil {
+		dst.Viewed = make(map[string]string, len(src.Viewed))
+		for k, v := range src.Viewed {
+			dst.Viewed[k] = v
+		}
+	}
+	if src.Since != nil {
+		v := *src.Since
+		dst.Since = &v
+	}
+	return dst
+}
+
+// readView returns the parsed notes file from the stat-stamp-validated cache
+// when the on-disk file has not changed. Callers hold n.mu and must not mutate
+// the returned slices, maps, or pointers.
+func (n *Notes) readView(key string) (notesFile, error) {
+	path := n.file(key)
+	gen := notesTextGen.Load()
+	info, statErr := os.Stat(path)
+	if errors.Is(statErr, os.ErrNotExist) {
+		delete(n.cache, key)
+		return notesFile{}, nil
+	}
+	if statErr == nil && info.Mode().IsRegular() && n.cache != nil {
+		if e, ok := n.cache[key]; ok && e.gen == gen && sameNotesFile(e.info, info) {
+			return e.doc, nil
+		}
+	}
 	var f notesFile
-	doc, err := notesKind.Load(n.file(key))
+	doc, err := notesKind.Load(path)
 	if err != nil || doc.Data == nil {
+		delete(n.cache, key)
 		return f, err
 	}
 	if err := json.Unmarshal(doc.Data, &f); err != nil {
-		_, err = notesKind.Reject(n.file(key), doc, err)
+		delete(n.cache, key)
+		_, err = notesKind.Reject(path, doc, err)
 		return notesFile{}, err
 	}
+	if statErr == nil && info.Mode().IsRegular() && doc.From == notesKind.Current && !doc.ReadOnly && doc.Warning == nil {
+		if after, err := os.Stat(path); err == nil && sameNotesFile(info, after) && notesTextGen.Load() == gen {
+			if n.cache == nil {
+				n.cache = map[string]cachedNotesFile{}
+			}
+			n.cache[key] = cachedNotesFile{info: info, gen: gen, doc: f}
+		} else {
+			delete(n.cache, key)
+		}
+	} else {
+		delete(n.cache, key)
+	}
 	return f, nil
+}
+
+func (n *Notes) read(key string) (notesFile, error) {
+	f, err := n.readView(key)
+	if err != nil {
+		return notesFile{}, err
+	}
+	return cloneNotesFile(f), nil
 }
 
 // write saves f as the repository's file. It writes only a change (UD-13):
@@ -195,6 +356,7 @@ func (n *Notes) read(key string) (notesFile, error) {
 // empty (no file stands for an unused repository).
 func (n *Notes) write(key string, f notesFile) error {
 	path := n.file(key)
+	delete(n.cache, key)
 	if len(f.Notes) == 0 && len(f.Viewed) == 0 && f.Since == nil {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -209,7 +371,17 @@ func (n *Notes) write(key string, f notesFile) error {
 	if old, err := os.ReadFile(path); err == nil && bytes.Equal(bytes.TrimRight(old, "\n"), b) {
 		return nil
 	}
-	return notesKind.WriteRaw(path, b)
+	gen := notesTextGen.Load()
+	if err := notesKind.WriteRaw(path, b); err != nil {
+		return err
+	}
+	if after, err := os.Stat(path); err == nil && after.Mode().IsRegular() && after.Size() == int64(len(b)+1) && notesTextGen.Load() == gen {
+		if n.cache == nil {
+			n.cache = map[string]cachedNotesFile{}
+		}
+		n.cache[key] = cachedNotesFile{info: after, gen: gen, doc: cloneNotesFile(f)}
+	}
+	return nil
 }
 
 // errUnchanged from an update function: nothing changed, keep the file
@@ -281,13 +453,13 @@ func (n *Notes) Get(id string) (Note, error) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	f, err := n.read(m[1])
+	f, err := n.readView(m[1])
 	if err != nil {
 		return Note{}, err
 	}
 	for _, note := range f.Notes {
 		if note.ID == id {
-			return note, nil
+			return cloneNote(note), nil
 		}
 	}
 	return Note{}, ErrNoNote
@@ -297,17 +469,18 @@ func (n *Notes) Get(id string) (Note, error) {
 // means all files, open drops resolved threads.
 func (n *Notes) List(repo, path string, open bool) ([]Note, error) {
 	n.mu.Lock()
-	f, err := n.read(RepoKey(repo))
-	n.mu.Unlock()
+	f, err := n.readView(RepoKey(repo))
 	if err != nil {
+		n.mu.Unlock()
 		return nil, err
 	}
 	out := []Note{}
 	for _, note := range f.Notes {
 		if (path == "" || note.Path == path) && (!open || note.Status != StatusResolved) {
-			out = append(out, note)
+			out = append(out, cloneNote(note))
 		}
 	}
+	n.mu.Unlock()
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Path != out[j].Path {
 			return out[i].Path < out[j].Path
@@ -745,9 +918,14 @@ func (n *Notes) SetSince(repo string, p SincePoint) error {
 // Since is repo's review point, nil before the first one.
 func (n *Notes) Since(repo string) (*SincePoint, error) {
 	n.mu.Lock()
-	f, err := n.read(RepoKey(repo))
+	f, err := n.readView(RepoKey(repo))
+	var out *SincePoint
+	if f.Since != nil {
+		v := *f.Since
+		out = &v
+	}
 	n.mu.Unlock()
-	return f.Since, err
+	return out, err
 }
 
 // Reanchor moves a thread onto lines of the current content (RV-08: an
@@ -763,15 +941,16 @@ func (n *Notes) Reanchor(id string, start, end int, a Anchor) (Note, error) {
 // Viewed returns the marked paths with their recorded blob ids.
 func (n *Notes) Viewed(repo string) (map[string]string, error) {
 	n.mu.Lock()
-	f, err := n.read(RepoKey(repo))
-	n.mu.Unlock()
+	f, err := n.readView(RepoKey(repo))
 	if err != nil {
+		n.mu.Unlock()
 		return nil, err
 	}
-	out := map[string]string{}
+	out := make(map[string]string, len(f.Viewed))
 	for k, v := range f.Viewed {
 		out[k] = v
 	}
+	n.mu.Unlock()
 	return out, nil
 }
 
@@ -786,14 +965,14 @@ func (n *Notes) FixedBy(run string) ([]Note, error) {
 	}
 	var out []Note
 	for _, key := range keys {
-		f, err := n.read(key)
+		f, err := n.readView(key)
 		if err != nil {
 			log.Printf("review: %v", err) // one damaged file does not hide the others
 			continue
 		}
 		for _, note := range f.Notes {
 			if note.FixTo != nil && note.FixTo.Run == run {
-				out = append(out, note)
+				out = append(out, cloneNote(note))
 			}
 		}
 	}

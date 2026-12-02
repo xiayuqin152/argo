@@ -141,13 +141,13 @@ function resolveDirectory(p, what) {
 }
 
 // ---------- workspaces ----------
-let workspaces = [], projects = [], projectLayout = {groups: [], pinnedWorkspaces: []};
+let workspaces = [], projects = [], projectLayout = {groups: [], pinnedProjects: [], pinnedWorkspaces: []};
 try {
   const saved = JSON.parse(fs.readFileSync(WS_FILE, 'utf8'));
   if (saved.version !== 3) throw new Error(`不支持的项目数据版本：${saved.version}；需要版本 3，旧文件保持原样`);
   workspaces = saved.workspaces || [];
   projects = saved.projects || [];
-  projectLayout = {groups: saved.groups || [], pinnedWorkspaces: saved.pinnedWorkspaces || []};
+  projectLayout = {groups: saved.groups || [], pinnedProjects: saved.pinnedProjects || [], pinnedWorkspaces: saved.pinnedWorkspaces || []};
 } catch (e) { if (e.code !== 'ENOENT') throw e; }
 function saveWorkspaces(nextWorkspaces = workspaces, nextProjects = projects) {
   fs.mkdirSync(CONFIG, { recursive: true, mode: 0o700 });
@@ -175,10 +175,11 @@ function currentProjectLayout() {
   const projectIds = new Set(projects.map(p => p.id)), workspaceIds = new Set(workspaces.map(w => w.id));
   const claimed = new Set(), seen = new Set();
   const groups = projectLayout.groups.filter(g => g && g.id && !seen.has(g.id) && seen.add(g.id)).map(g => ({...g, projectIds: (g.projectIds || []).filter(id => projectIds.has(id) && !claimed.has(id) && claimed.add(id))}));
-  return {groups, pinnedWorkspaces: projectLayout.pinnedWorkspaces.filter((id, i, all) => workspaceIds.has(id) && all.indexOf(id) === i)};
+  const pinnedProjects = (projectLayout.pinnedProjects || []).filter((id, i, all) => projectIds.has(id) && all.indexOf(id) === i);
+  return {groups, pinnedProjects, pinnedWorkspaces: projectLayout.pinnedWorkspaces.filter((id, i, all) => workspaceIds.has(id) && all.indexOf(id) === i)};
 }
 function saveProjectLayout(next) {
-  projectLayout = {groups: next.groups || [], pinnedWorkspaces: next.pinnedWorkspaces || []};
+  projectLayout = {groups: next.groups || [], pinnedProjects: next.pinnedProjects || [], pinnedWorkspaces: next.pinnedWorkspaces || []};
   saveWorkspaces();
   return currentProjectLayout();
 }
@@ -1392,6 +1393,19 @@ async function api(req, res, url) {
     if (b.groupId && !layout.groups.some(g => g.id === b.groupId)) fail(404, '项目组不存在');
     for (const g of layout.groups) g.projectIds = g.projectIds.filter(id => id !== mm[1]);
     if (b.groupId) layout.groups.find(g => g.id === b.groupId).projectIds.push(mm[1]);
+    return sendJSON(res, 200, saveProjectLayout(layout));
+  }
+  if ((mm = p.match(/^\/api\/projects\/([\w-]+)\/pin$/)) && m === 'PUT') {
+    const b = await readBody(req); rejectUnknown(b, ['pinned', 'beforeId']); projectOf(mm[1]);
+    if (typeof b.pinned !== 'boolean') fail(400, '需要 pinned');
+    const layout = currentProjectLayout();
+    if (b.beforeId === mm[1]) fail(400, '项目不能排到自身之前');
+    if (b.pinned && b.beforeId && !layout.pinnedProjects.includes(b.beforeId)) fail(400, '目标项目未置顶');
+    layout.pinnedProjects = layout.pinnedProjects.filter(id => id !== mm[1]);
+    if (b.pinned) {
+      const at = b.beforeId ? layout.pinnedProjects.indexOf(b.beforeId) : layout.pinnedProjects.length;
+      layout.pinnedProjects.splice(at, 0, mm[1]);
+    }
     return sendJSON(res, 200, saveProjectLayout(layout));
   }
   if ((mm = p.match(/^\/api\/workspaces\/([\w-]+)\/pin$/)) && m === 'PUT') {

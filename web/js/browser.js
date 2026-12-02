@@ -121,6 +121,22 @@ function stopRecording() {
     nativeBrowser('record', { tab: recording.tab, ws: recording.ws, on: false });
   }
 }
+// S1 / BUG-08: allow explicit keyboard Tab/Shift+Tab navigation into the
+// address bar while the in-page find bar is open, without weakening the guard
+// against programmatic/implicit focus restoration.
+let keyboardTabFocus = false;
+let keyboardTabFocusTimer = 0;
+let keyboardTabFocusBound = false;
+function ensureKeyboardTabWatch() {
+  if (keyboardTabFocusBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  keyboardTabFocusBound = true;
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab' || e.metaKey || e.ctrlKey || e.altKey) return;
+    keyboardTabFocus = true;
+    clearTimeout(keyboardTabFocusTimer);
+    keyboardTabFocusTimer = setTimeout(() => { keyboardTabFocus = false; keyboardTabFocusTimer = 0; }, 0);
+  }, true);
+}
 let raf = 0;
 let expiryTimer = 0;
 const inShell = () => inNativeShell();
@@ -218,7 +234,7 @@ const overlayOpen = () => overlayRects().length > 0;
 // — the same space as browserFrame.rect. The native side intersects them with
 // each shown pane, so a menu or toast that misses the page changes nothing.
 const overlayRect = (el) => {
-  if (!el.isConnected) return null;
+  if (!el.isConnected || el.hidden) return null;
   const s = getComputedStyle(el);
   if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) return null;
   const r = el.getBoundingClientRect();
@@ -263,9 +279,9 @@ function focusState() {
 // native view never covers a popup for a frame. Only a changed geometry or focus is
 // posted; a popup that comes and goes with the same rectangle is one message. The message that
 // says the popups are gone carries where the page's focus went (`view`), once.
-export function publishOverlay() {
+export function publishOverlay(precomputedPaneRects = null) {
   if (!hasNativePane() && overlaySent === NO_OVERLAY) return false;
-  const paneRects = activePaneRects();
+  const paneRects = precomputedPaneRects ?? activePaneRects();
   if (!paneRects.length && overlaySent === NO_OVERLAY) return false;
   const rects = paneRects.length ? overlayRects().filter((r) => paneRects.some((b) => M.rectsOverlap(r, b))) : [];
   const { focus, view } = rects.length || overlaySent !== NO_OVERLAY ? focusState() : { focus: false, view: null };
@@ -545,15 +561,19 @@ class BrowserPane {
     });
     bindImeGuard(this.addr, addrIme);
     // S1: while the in-page find bar is open, only the user may move the
-    // keyboard to the address (a click or ⌘L). A layout/tab update can restore
-    // focus to the address implicitly; that implicit focus is bounced back to
-    // the query so Esc still reaches the find bar.
+    // keyboard to the address (a click, ⌘L, or Tab/Shift+Tab). A layout/tab
+    // update can restore focus to the address implicitly; that implicit focus
+    // is bounced back to the query so Esc still reaches the find bar.
+    ensureKeyboardTabWatch();
     this.addrFocusAllowed = false;
     this.addr.addEventListener('pointerdown', () => { this.addrFocusAllowed = true; });
     this.addr.addEventListener('pointerup', () => { setTimeout(() => { this.addrFocusAllowed = false; }, 0); });
     this.addr.addEventListener('focus', () => {
-      const allowed = this.addrFocusAllowed;
+      const allowed = this.addrFocusAllowed || keyboardTabFocus;
       this.addrFocusAllowed = false;
+      keyboardTabFocus = false;
+      clearTimeout(keyboardTabFocusTimer);
+      keyboardTabFocusTimer = 0;
       if (!allowed && this.findUI?.state.open) this.findUI.input.focus();
     });
     // The standard IME order ends with compositionend and no input after it;
@@ -869,15 +889,8 @@ class BrowserPane {
       this.view.isConnected && this.view.offsetParent !== null && b.width > 0 && b.height > 0;
     return { tab: t ? t.id : null, rect: { x: b.left, y: b.top, width: b.width, height: b.height }, visible };
   }
-  // The shell answers every browserFrame by laying out its native view and
-  // pushing the tab list back, and a tab push re-renders this pane, which
-  // sends a frame again. A frame that says nothing new is therefore never
-  // posted: only a changed tab, rect or visibility, or `force` (the user
-  // focused this pane, so the shell must make it the owner of the tab's view).
-  sendFrame(force = false) {
-    if (!this.native) return;
+  applyToolbarForWidth(barWidth) {
     const cur = this.cur();
-    const barWidth = this.bar.clientWidth;
     const rec = recording?.tab === cur?.id && recording?.ws === this.ws;
     const plan = M.toolbarPlan({
       width: barWidth, single: this.singleMode === true, native: this.native, recording: !!rec,
@@ -902,26 +915,44 @@ class BrowserPane {
       const hidden = barWidth < M.NARROW_BAR || !action.visible(this, cur);
       if (el.hidden !== hidden) el.hidden = hidden;
     }
+  }
+  commitFrame(force = false) {
     const f = this.frame();
     if (recording?.pane === this.key && !f.visible && !overlayOpen() && !document.hidden) stopRecording();
     const key = `${f.tab}|${f.visible}|${f.rect.x},${f.rect.y},${f.rect.width},${f.rect.height}`;
-    if (!force && key === this.sentFrame) { count('browser.frameSkipped'); return; }
+    if (!force && key === this.sentFrame) { count('browser.frameSkipped'); return f; }
     this.sentFrame = key;
     nativeAction({ type: 'browserFrame', hostID: this.hostID, pane: this.key, ws: this.ws, tab: f.tab, rect: f.rect, visible: f.visible });
     // B-01: which tab is on screen decides whether a browser ask-user is being read.
     const shown = `${f.tab}|${f.visible}`;
     if (shown !== this.shownKey) { this.shownKey = shown; bus.emit('browser-shown'); }
+    return f;
+  }
+  // The shell answers every browserFrame by laying out its native view and
+  // pushing the tab list back, and a tab push re-renders this pane, which
+  // sends a frame again. A frame that says nothing new is therefore never
+  // posted: only a changed tab, rect or visibility, or `force` (the user
+  // focused this pane, so the shell must make it the owner of the tab's view).
+  sendFrame(force = false) {
+    if (!this.native) return null;
+    this.applyToolbarForWidth(this.bar.clientWidth);
+    return this.commitFrame(force);
   }
   // A ResizeObserver tick only matters when this pane places a native view.
   // With no tab there is nothing to position; telling the native side once is
   // enough. Re-sending on every tick made the toolbar's width-dependent button
   // visibility oscillate against the observer and could peg the renderer on a
   // reload that restored an empty browser pane.
-  syncVisibility() {
-    if (this.cur()) { this.emptyFrameSent = false; this.sendFrame(); return; }
-    if (this.emptyFrameSent) return;
+  needsFrameSync() {
+    if (!this.native) return false;
+    if (this.cur()) { this.emptyFrameSent = false; return true; }
+    if (this.emptyFrameSent) return false;
     this.emptyFrameSent = true;
-    this.sendFrame();
+    return true;
+  }
+  syncVisibility() {
+    if (this.needsFrameSync()) return this.sendFrame();
+    return null;
   }
   show(id, { quiet = false } = {}) {
     this.navigationRequest = null;
@@ -1574,7 +1605,7 @@ class BrowserPane {
       }
     }
     this.el.setAttribute('aria-label', `浏览器：${this.label()}`);
-    this.sendFrame();
+    scheduleFrames();
   }
   // The Mac owns the page and its native error banner. A long spinner is the
   // one failure signal the web can see, so offer the settings entry there.
@@ -1679,7 +1710,26 @@ function scheduleFrames() {
   if (document.hidden) { flushFrames(); return; }
   if (!raf) raf = requestAnimationFrame(() => { raf = 0; flushFrames(); });
 }
-function flushFrames() { count('browser.flushFrames'); for (const p of bpanes.values()) p.syncVisibility(); publishOverlay(); }
+function flushFrames() {
+  count('browser.flushFrames');
+  const syncing = [];
+  // Phase 1 (READ): measure all toolbar widths before any DOM writes.
+  for (const p of bpanes.values()) {
+    if (p.needsFrameSync()) syncing.push({ pane: p, barWidth: p.bar.clientWidth });
+  }
+  // Phase 2 (WRITE): apply toolbar visibility/labels across all panes.
+  for (const item of syncing) item.pane.applyToolbarForWidth(item.barWidth);
+  // Phase 3 (READ + POST): measure each pane view once and pass active rects directly to publishOverlay.
+  const paneRects = [];
+  for (const item of syncing) {
+    const p = item.pane;
+    const f = p.commitFrame();
+    if (f && !p.disposed && p.native && p.ws === app.wsId && p.cur() && f.rect.width > 0 && f.rect.height > 0) {
+      paneRects.push(f.rect);
+    }
+  }
+  publishOverlay(paneRects);
+}
 function onTabs(ev) {
   if (!ev || !Array.isArray(ev.tabs) || ev.tabs.some((t) => !t || t.ws !== workspace || typeof t.id !== 'string')) {
     sock?.protocolError('浏览器目录包含无效或其他工作区的标签');
@@ -1799,13 +1849,15 @@ function onEvent(m) {
 // files of this host under the workspace roots (the shell's download path
 // enforces the scope); the answer goes back to the waiting chooser.
 async function openRemoteChooser(ev) {
+  const hostID = ev.hostID;
+  const ws = ev.ws;
   const roots = (app.ws?.roots || []).map((r) => r.path).filter(Boolean);
   let chosen = [];
   let answered = false;
   const answer = (files) => {
     if (answered) return;
     answered = true;
-    nativeBrowser('remoteChooser', files ? { id: ev.id, files } : { id: ev.id, cancel: true });
+    nativeAction({ type: 'browser', hostID, ws, op: 'remoteChooser', id: ev.id, ...(files ? { files } : { cancel: true }) });
   };
   const list = h('div.session-list.remote-pick', { role: 'listbox', 'aria-label': '远程上的文件', 'aria-multiselectable': ev.multiple ? 'true' : 'false' });
   const where = h('div.sub.remote-where');
@@ -1814,7 +1866,8 @@ async function openRemoteChooser(ev) {
   const show = async (path) => {
     list.replaceChildren(h('div.sub', '正在读取…'));
     let v;
-    try { v = await api.browse(path, { files: true }); } catch (e) { list.replaceChildren(h('div.sub', `读取失败：${e.message || e}`)); return; }
+    try { v = await apiFor(hostID).browse(path, { files: true }); } catch (e) { if (!answered) list.replaceChildren(h('div.sub', `读取失败：${e.message || e}`)); return; }
+    if (answered) return;
     where.textContent = v.path;
     const inRoots = (p) => roots.some((r) => p === r || p.startsWith(r.endsWith('/') ? r : r + '/'));
     const rows = [];
@@ -1838,6 +1891,17 @@ async function openRemoteChooser(ev) {
   });
   if (start) show(start); else list.replaceChildren(h('div.sub', '这个工作区没有目录可选'));
   answer(await done);
+}
+function handleRemoteChooser(ev) {
+  if (typeof ev.id !== 'string') return false;
+  // BG62-01 / BUG-05: a chooser for another host or workspace must be
+  // cancelled back to its originating host/ws so its native picker never hangs.
+  if (ev.hostID !== (workspaceHost || activeHostID()) || ev.ws !== workspace || !workspace) {
+    nativeAction({ type: 'browser', hostID: ev.hostID, ws: ev.ws, op: 'remoteChooser', id: ev.id, cancel: true });
+    return true;
+  }
+  openRemoteChooser(ev);
+  return true;
 }
 // FT46-02: the web tabs the user closed in this workspace, as the shell keeps
 // them (memory only). ⌘⇧T in a browser pane reopens the newest; 最近关闭 lists them.
@@ -2550,15 +2614,18 @@ function syncWorkspace() {
   sock.start();
 }
 export function initBrowser() {
+  ensureKeyboardTabWatch();
   publishBrowserDark();
+  const ISOLATED_SUBTREE = '.xterm, .chat-list, .sb-tree, .files-list, .file-code, .file-markdown, .vault-list, .sv-list, .wt-scroll';
   // xterm rewrites its root's class on every pointer move without changing it, so a mutation record is
   // a change only when the attribute's value differs; a pointer over a terminal then costs no frame flush.
   const changed = (records) => records.some((r) => {
     const node = r.target.nodeType === 1 ? r.target : r.target.parentElement;
-    // xterm's DOM rows, selection and scrollbar repaint inside a fixed pane.
-    // They do not move a sibling native browser view. Pane/layout changes
-    // remain observed, as do the xterm root's own visibility changes.
-    if (node?.closest('.xterm') && !node.matches('.xterm')) return false;
+    // Isolated scrollable/list subtrees and descendants of non-browser panes
+    // repaint inside a fixed container and cannot move a sibling native browser
+    // view. Pane/layout container attribute changes remain observed.
+    if (node?.closest?.(ISOLATED_SUBTREE) && (r.type === 'childList' || !node.matches?.(ISOLATED_SUBTREE))) return false;
+    if (node?.closest?.('.pane:not(.bw-pane)') && (r.type === 'childList' || !node.matches?.('.pane'))) return false;
     return r.type !== 'attributes' || r.target.getAttribute(r.attributeName) !== r.oldValue;
   });
   mainMo = new MutationObserver((records) => { if (changed(records)) { count('browser.mutation'); scheduleFrames(); } });
@@ -2590,12 +2657,13 @@ export function initBrowser() {
     for (let i = 0; i < list.length; i++) if (isRegistered(list[i])) return true;
     return false;
   };
+  const OVERLAY_ISOLATED_SUBTREE = '.xterm, .chat-list, .sb-tree, .files-list, .file-code, .file-markdown, .vault-list, .sv-list, .wt-scroll';
   const hasOverlayMutation = (records) => {
     for (let i = 0; i < records.length; i++) {
       const r = records[i];
       if (r.type === 'attributes') return true;
-      // xterm owns these descendants; its row/selection repaints add no popup roots.
-      if (r.target.closest?.('.xterm')) continue;
+      // Isolated panel/list subtrees never mount [data-native-overlay] roots.
+      if (r.target?.closest?.(OVERLAY_ISOLATED_SUBTREE)) continue;
       if (hasRegistered(r.addedNodes) || hasRegistered(r.removedNodes)) return true;
     }
     return false;
@@ -2727,6 +2795,7 @@ export function onNativeBrowser(ev) {
     if (deadFocus(document.activeElement)) focusCurrent();
     return true;
   }
+  if (ev.type === 'remoteChooser') return handleRemoteChooser(ev);
   if (ev.hostID !== (workspaceHost || activeHostID())) return false;
   if (ev?.type === 'history') {
     if (ev.ws !== workspace) return false;
@@ -2792,13 +2861,6 @@ export function onNativeBrowser(ev) {
   if (ev?.type === 'findReset') {
     if (ev.ws !== workspace || ev.ws !== app.wsId || typeof ev.tab !== 'string') return false;
     findPane((p) => p.cur()?.id === ev.tab)?.findUI?.resetResult();
-    return true;
-  }
-  if (ev?.type === 'remoteChooser') {
-    if (typeof ev.id !== 'string') return false;
-    // BG62-01: a chooser this page cannot serve is answered, never left waiting.
-    if (ev.ws !== workspace || !workspace) { nativeBrowser('remoteChooser', { id: ev.id, cancel: true }); return true; }
-    openRemoteChooser(ev);
     return true;
   }
   if (ev?.type === 'closedTabs') {

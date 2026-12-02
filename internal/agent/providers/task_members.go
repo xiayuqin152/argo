@@ -38,14 +38,16 @@ type taskMember struct {
 	meta            TaskMeta
 	metaRead        bool   // this refresh verified meta under the generation lock
 	stamp           string // successfully read meta.json identity, size, mtime and ctime
+	settledStamp    string // meta.json stamp after a clean locked pass on an ended task
+	settledDetail   bool   // whether settledStamp already included detail (events/prompt/output)
 	outputReadStamp string // meta.json stamp when output.md was already probed
 	promptRead      bool
-	prompt       string
-	claude       *claudeFile // a Claude-engine task's own transcript
-	events       *jsonlFile  // this execution only, for either engine
-	generation   int
-	agent        model.Agent
-	missingSince time.Time
+	prompt          string
+	claude          *claudeFile // a Claude-engine task's own transcript
+	events          *jsonlFile  // this execution only, for either engine
+	generation      int
+	agent           model.Agent
+	missingSince    time.Time
 	// readOnly skips reconcileTask: a query must not converge anything
 	// (TaskAgents, FT129-02).
 	readOnly bool
@@ -272,10 +274,29 @@ func (t *taskMember) refreshContents(ctx context.Context, id, parent string, det
 	if taskCtx == nil {
 		taskCtx = context.Background()
 	}
+	if err := taskCtx.Err(); err != nil {
+		return err
+	}
 	t.metaRead = false
 	path, err := TaskFile(id, "meta.json")
 	if err != nil {
 		return err
+	}
+	// When detail is false (non-selected historical tasks in LoadMember),
+	// events.jsonl is not read or paired with meta.json; an already-ended task
+	// with an unchanged meta.json stamp needs only a single stat and zero flock.
+	if !detail && t.stamp != "" && t.meta.Ended() && t.settledStamp == t.stamp {
+		if info, statErr := os.Stat(path); statErr == nil && taskMetaStamp(info) == t.stamp {
+			a := &t.agent
+			a.ParentID, a.ParentUnrecorded = parent, t.meta.ParentTaskID == nil
+			if t.meta.ParentTaskID != nil && *t.meta.ParentTaskID != "" {
+				a.ParentID = TaskMemberID(*t.meta.ParentTaskID)
+			}
+			t.metaRead = true
+			return nil
+		}
+		t.settledStamp = ""
+		t.settledDetail = false
 	}
 	if !t.readOnly || t.stamp == "" {
 		if err := t.readMeta(id, path); err != nil {
@@ -433,6 +454,13 @@ func (t *taskMember) refreshContents(ctx context.Context, id, parent string, det
 	}
 	if (t.meta.Status == TaskFailed || t.meta.Status == TaskCrashed) && t.meta.Error != "" && !hasEntry(*a, "error", t.meta.Error) {
 		a.Entries = model.AddEntry(a.Entries, model.Entry{Time: a.StatusAt, Role: "error", Text: t.meta.Error})
+	}
+	if t.stamp != "" && t.meta.Ended() && parseErr == nil && (!detail || t.outputReadStamp == t.stamp || lastAssistant(*a) != "") {
+		t.settledStamp = t.stamp
+		t.settledDetail = detail
+	} else {
+		t.settledStamp = ""
+		t.settledDetail = false
 	}
 	return parseErr
 }

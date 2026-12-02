@@ -129,7 +129,7 @@ func (g *Gateway) handleControl(s *stream, dev Device) {
 		g.mu.Unlock()
 		ss.closeControl("server_close", nil)
 	}()
-	if err := s.reply(map[string]any{"ok": true}); err != nil {
+	if err := s.replyOK(); err != nil {
 		ss.closeControl("write_error", err)
 		return
 	}
@@ -324,7 +324,7 @@ func (g *Gateway) handleAttach(s *stream, id string) {
 	if g.o.afterClaim != nil {
 		g.o.afterClaim()
 	}
-	if err := s.reply(map[string]any{"ok": true}); err != nil {
+	if err := s.replyOK(); err != nil {
 		s.Close()
 		p.fail <- err
 		return

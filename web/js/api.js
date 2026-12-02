@@ -387,6 +387,19 @@ async function repositoryStream(hostClient, method, path, body, { signal, onEven
 // indentation so the table itself reads as before.
 export function createApi(hostClient) {
   const req = (method, path, body, options) => request(hostClient, method, path, body, options);
+  // Shallow-clone conditional response envelopes so dedupeRead callers do not
+  // share mutable `{ notModified, etag, data }` wrappers when seen receipts apply.
+  const cloneEnvelope = (value) => (value && typeof value === 'object' && 'notModified' in value ? { ...value } : value);
+  // Seen writes may still fail. Whenever a pending seen receipt overlaps a
+  // conditional listing read, drop the server's pre-seen ETag and clone `data`
+  // before mutating so a later recovery GET never validates a stale 304.
+  const conditionalSeenData = (value) => {
+    if (!value || typeof value !== 'object' || !('notModified' in value)) return value;
+    value.etag = '';
+    if (value.notModified) return [];
+    value.data = structuredClone(value.data || []);
+    return value.data;
+  };
   const launchRequest = async (path, body, options) => {
     if (body?.awaitViewer) {
       const health = await req('GET', '/api/health', undefined, { quiet: true });
@@ -471,6 +484,7 @@ export function createApi(hostClient) {
   perfDiag: (report) => req('POST', '/api/diag/perf', report), // 性能诊断 (perfdiag.js)
   projects: () => req('GET', '/api/projects'),
   projectLayout: () => req('GET', '/api/project-layout'),
+  setProjectPinned: (id, pinned, beforeId = '') => req('PUT', `/api/projects/${enc(id)}/pin`, { pinned, beforeId }),
   setWorkspacePinned: (id, pinned, beforeId = '') => req('PUT', `/api/workspaces/${enc(id)}/pin`, { pinned, beforeId }),
   createProject: (body) => req('POST', '/api/projects', body),
   importRepositories: (body) => req('POST', '/api/projects/import', body),
@@ -585,9 +599,11 @@ export function createApi(hostClient) {
   editorWindow: (body, options) => req('POST', '/api/vscode/editor', body, options),
   codeImage: (body) => req('POST', '/api/vscode/image', body),
   manualCodeContext: (run, ws, context, path, source) => req('POST', `/api/agents/${enc(run)}/ide/manual-context`, { ws, context, path, source }),
-  terminals: (ws, context, opts) => waitingSeenRead(hostClient.hostID, () => req('GET', `/api/terminals?${qs({ ws, context })}`, undefined, opts)),
-  allTerminals: (opts) => waitingSeenRead(hostClient.hostID, () => req('GET', '/api/terminals', undefined, opts),
-    (value) => value && typeof value === 'object' && 'notModified' in value ? (value.data || []) : value),
+  terminals: (ws, context, opts) => waitingSeenRead(hostClient.hostID, async () => {
+    const query = qs({ ws, context });
+    return cloneEnvelope(await req('GET', `/api/terminals${query ? '?' + query : ''}`, undefined, opts));
+  }, conditionalSeenData),
+  allTerminals: (opts) => waitingSeenRead(hostClient.hostID, async () => cloneEnvelope(await req('GET', '/api/terminals', undefined, opts)), conditionalSeenData),
   terminalChat: (id, q = {}, signal = null) => req('GET', `/api/terminals/${enc(id)}/chat?${qs(q)}`, undefined, { quiet: true, signal }),
   terminalChatNavigation: (id, q = {}, signal = null) => req('GET', `/api/terminals/${enc(id)}/chat/navigation?${qs(q)}`, undefined, { quiet: true, signal }),
   agentApprovals: () => req('GET', '/api/agent-approvals', undefined, { quiet: true }),
@@ -616,10 +632,7 @@ export function createApi(hostClient) {
   compactTerminal: (id) => req('POST', `/api/terminals/${enc(id)}/compact`, {}),
   profiles: ({ rescan = false } = {}) => req('GET', rescan ? '/api/agents/profiles?rescan=1' : '/api/agents/profiles'),
   editProfile: (body) => req('POST', '/api/agents/profiles', body),
-  agents: (ws, opts) => waitingSeenRead(hostClient.hostID, () => req('GET', `/api/agents?${qs({ ws: ws || undefined, members: 'summary' })}`, undefined, opts),
-    // Conditional reads answer with an envelope; a 304 carries no cards to
-    // annotate, while ordinary callers still receive the bare array.
-    (value) => value && typeof value === 'object' && 'notModified' in value ? (value.data || []) : value),
+  agents: (ws, opts) => waitingSeenRead(hostClient.hostID, async () => cloneEnvelope(await req('GET', `/api/agents?${qs({ ws: ws || undefined, members: 'summary' })}`, undefined, opts)), conditionalSeenData),
   // FT33-01/FT21-01: who works in each checkout, and per CLI load and model; read once per ＋ menu.
   launchHints: (ws) => req('GET', `/api/agents/launch-hints?ws=${enc(ws)}`, undefined, { quiet: true }),
   createAgent: (body, options) => launchRequest('/api/agents', body, options),
@@ -632,7 +645,7 @@ export function createApi(hostClient) {
   backgroundAction: (action, body) => req('POST', `/api/agents/background/${action}`, body),
   // kit: also what the Agent carries (tools, permission, rule files; FT68-02/FT77-01).
   agent: (run, { kit = false, signal = null, conditional = null } = {}) => waitingSeenRead(hostClient.hostID, async () => {
-    const reply = await req('GET', `/api/agents/${enc(run)}${kit ? '?kit=1' : ''}`, undefined, { signal, conditional });
+    const reply = cloneEnvelope(await req('GET', `/api/agents/${enc(run)}${kit ? '?kit=1' : ''}`, undefined, { signal, conditional }));
     if (conditional && reply.notModified) reply.data = conditional.data;
     return reply;
   }, (reply) => {

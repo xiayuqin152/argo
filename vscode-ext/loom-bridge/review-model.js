@@ -6,6 +6,7 @@
 'use strict';
 
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+const NAME_COLLATOR = new Intl.Collator(undefined);
 
 // Comparison kinds of /api/review (internal/review compare.go).
 const KINDS = ['worktree', 'branch', 'refs', 'agent', 'mr', 'since'];
@@ -129,7 +130,7 @@ function buildTree(files, layout) {
     let fileCount = 0;
     for (const ch of children) fileCount += ch.kind === 'file' ? 1 : ch.fileCount;
     return { kind: 'dir', name: d.name, path: d.path, children, fileCount };
-  }).sort((a, b) => (a.kind !== b.kind ? (a.kind === 'dir' ? -1 : 1) : a.name.localeCompare(b.name)));
+  }).sort((a, b) => (a.kind !== b.kind ? (a.kind === 'dir' ? -1 : 1) : NAME_COLLATOR.compare(a.name, b.name)));
   return finish(root);
 }
 

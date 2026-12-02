@@ -1013,15 +1013,48 @@ public struct AgentNotifier: Sendable {
 /// the window that sent the bridge message; the shell keeps the value across
 /// windows and app restarts.
 public struct AgentNotificationSettingsStore {
+    private final class Cache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [UUID: AgentNotificationSettings] = [:]
+        private(set) var reads = 0
+
+        func get(_ host: UUID) -> AgentNotificationSettings? {
+            lock.lock(); defer { lock.unlock() }
+            return values[host]
+        }
+
+        func store(_ settings: AgentNotificationSettings, for host: UUID, countedRead: Bool) {
+            lock.lock()
+            if countedRead { reads += 1 }
+            values[host] = settings
+            lock.unlock()
+        }
+
+        func remove(_ host: UUID) {
+            lock.lock()
+            values.removeValue(forKey: host)
+            lock.unlock()
+        }
+
+        var defaultsReads: Int {
+            lock.lock(); defer { lock.unlock() }
+            return reads
+        }
+    }
+
     private let defaults: UserDefaults
     private let prefix: String
+    private let cache = Cache()
 
     public init(defaults: UserDefaults = .standard, prefix: String = "loom.agentNotify") {
         self.defaults = defaults
         self.prefix = prefix
     }
 
+    var defaultsReads: Int { cache.defaultsReads }
+
     public func settings(for host: UUID) -> AgentNotificationSettings {
+        if let cached = cache.get(host) { return cached }
         let stored = { (field: String) -> Bool in
             let k = self.key(host, field)
             return self.defaults.object(forKey: k) != nil ? self.defaults.bool(forKey: k) : true
@@ -1034,20 +1067,28 @@ public struct AgentNotificationSettingsStore {
             let k = self.key(host, field)
             return self.defaults.object(forKey: k) == nil ? 100 : AgentNotificationSettings.normalizedVolume(self.defaults.integer(forKey: k))
         }
-        return AgentNotificationSettings(needsYou: stored("needsYou"), done: stored("done"), asking: stored("asking"), reply: stored("reply"),
-                                        needsYouSound: sound("needsYouSound", .systemDefault), needsYouVolume: volume("needsYouVolume"),
-                                        doneSound: sound("doneSound", .none), doneVolume: volume("doneVolume"))
+        let loaded = AgentNotificationSettings(needsYou: stored("needsYou"), done: stored("done"), asking: stored("asking"), reply: stored("reply"),
+                                               needsYouSound: sound("needsYouSound", .systemDefault), needsYouVolume: volume("needsYouVolume"),
+                                               doneSound: sound("doneSound", .none), doneVolume: volume("doneVolume"))
+        cache.store(loaded, for: host, countedRead: true)
+        return loaded
     }
 
     public func set(_ settings: AgentNotificationSettings, for host: UUID) {
+        let needsYouVolume = AgentNotificationSettings.normalizedVolume(settings.needsYouVolume)
+        let doneVolume = AgentNotificationSettings.normalizedVolume(settings.doneVolume)
         defaults.set(settings.needsYou, forKey: key(host, "needsYou"))
         defaults.set(settings.done, forKey: key(host, "done"))
         defaults.set(settings.asking, forKey: key(host, "asking"))
         defaults.set(settings.reply, forKey: key(host, "reply"))
         defaults.set(settings.needsYouSound.rawValue, forKey: key(host, "needsYouSound"))
-        defaults.set(settings.needsYouVolume, forKey: key(host, "needsYouVolume"))
+        defaults.set(needsYouVolume, forKey: key(host, "needsYouVolume"))
         defaults.set(settings.doneSound.rawValue, forKey: key(host, "doneSound"))
-        defaults.set(settings.doneVolume, forKey: key(host, "doneVolume"))
+        defaults.set(doneVolume, forKey: key(host, "doneVolume"))
+        var normalized = settings
+        normalized.needsYouVolume = needsYouVolume
+        normalized.doneVolume = doneVolume
+        cache.store(normalized, for: host, countedRead: false)
     }
 
     /// Whether the shell already owns a value for this host.
@@ -1067,6 +1108,7 @@ public struct AgentNotificationSettingsStore {
         for field in ["needsYou", "done", "asking", "reply", "needsYouSound", "needsYouVolume", "doneSound", "doneVolume"] {
             defaults.removeObject(forKey: key(host, field))
         }
+        cache.remove(host)
     }
 
     private func key(_ host: UUID, _ field: String) -> String {

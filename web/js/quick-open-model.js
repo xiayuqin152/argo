@@ -7,6 +7,125 @@ import { store } from './util.js';
 export const RECENT_MAX = 50;
 export const QUICK_LIMIT = 100;
 const RECENT_BONUS = 1000;
+const REL_COLLATOR = new Intl.Collator(undefined);
+const entryMeta = new WeakMap();
+
+function asciiMask(s, start) {
+  let mask = 0;
+  for (let i = start; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 128) mask |= 1 << (c & 31);
+  }
+  return mask;
+}
+
+function buildMeta(target) {
+  const relLower = target.toLowerCase();
+  const base = relLower.lastIndexOf('/') + 1;
+  const baseMask = asciiMask(relLower, base);
+  let mask = baseMask;
+  for (let i = 0; i < base; i++) {
+    const c = relLower.charCodeAt(i);
+    if (c < 128) mask |= 1 << (c & 31);
+  }
+  return { target, relLower, base, mask, baseMask };
+}
+
+function cacheEntryMeta(entry) {
+  const meta = buildMeta(entry.rel || entry.path || '');
+  entryMeta.set(entry, meta);
+  return meta;
+}
+
+function metaOf(f) {
+  const target = f.rel || f.path || '';
+  const cached = entryMeta.get(f);
+  if (cached && cached.target === target) return cached;
+  const meta = buildMeta(target);
+  entryMeta.set(f, meta);
+  return meta;
+}
+
+function isBoundaryCode(c) {
+  return c === 47 || c === 46 || c === 95 || c === 45 || c === 32 || c === 183;
+}
+
+// Zero-allocation fuzzy score matching fuzzy(q, s).score exactly.
+function fuzzyScore(qNorm, qCpLen, qMask, t, base, baseMask) {
+  const tLen = t.length;
+  const at = t.indexOf(qNorm);
+  if (at >= 0) {
+    let score = 0;
+    let prev = -2;
+    for (let k = 0; k < qCpLen; k++) {
+      const i = at + k;
+      score += 1;
+      if (i === prev + 1) score += 3;
+      if (i === 0 || isBoundaryCode(t.charCodeAt(i - 1))) score += 2;
+      if (i >= base) score += 2;
+      prev = i;
+    }
+    return score - tLen * 0.01;
+  }
+  const qLen = qNorm.length;
+  for (let pass = 0; pass < 2; pass++) {
+    if (pass === 0 && (baseMask & qMask) !== qMask) continue;
+    const start = pass === 0 ? base : 0;
+    if (pass === 1 && base === 0) break;
+    let qi = 0;
+    let qCh = qNorm.charCodeAt(0);
+    let score = 0;
+    let prev = -2;
+    for (let i = start; i < tLen; i++) {
+      if (t.charCodeAt(i) === qCh) {
+        score += 1;
+        if (i === prev + 1) score += 3;
+        if (i === 0 || isBoundaryCode(t.charCodeAt(i - 1))) score += 2;
+        if (i >= base) score += 2;
+        prev = i;
+        qi++;
+        if (qi === qLen) return score - tLen * 0.01;
+        qCh = qNorm.charCodeAt(qi);
+      }
+    }
+  }
+  return NaN;
+}
+
+// Negative if `a` ranks before (is better than) `b`.
+function compareBest(a, b) {
+  if (a.score !== b.score) return b.score - a.score;
+  const cmp = REL_COLLATOR.compare(a.rel, b.rel);
+  return cmp !== 0 ? cmp : a.idx - b.idx;
+}
+
+// Max-heap in compareBest order so heap[0] is the worst among the top-K winners.
+function heapSiftUp(heap, i) {
+  const item = heap[i];
+  while (i > 0) {
+    const p = (i - 1) >> 1;
+    if (compareBest(item, heap[p]) <= 0) break;
+    heap[i] = heap[p];
+    i = p;
+  }
+  heap[i] = item;
+}
+
+function heapSiftDown(heap, i) {
+  const n = heap.length;
+  const item = heap[i];
+  while (true) {
+    let worst = i;
+    const l = (i << 1) + 1;
+    const r = l + 1;
+    if (l < n && compareBest(heap[l], item) > 0) worst = l;
+    if (r < n && compareBest(heap[r], worst === i ? item : heap[worst]) > 0) worst = r;
+    if (worst === i) break;
+    heap[i] = heap[worst];
+    i = worst;
+  }
+  heap[i] = item;
+}
 
 // parseQuery splits the trailing :line off a query ("src/app.js:120"). A bare
 // ":42" keeps an empty query (the recent list) and only sets the line.
@@ -50,11 +169,21 @@ export function entryOfSorted(path, sorted, prefixes) {
   const list = sorted || [];
   for (let i = 0; i < list.length; i++) {
     const r = list[i];
-    if (path === r) return { path, name, rel: name, root: r };
+    if (path === r) {
+      const entry = { path, name, rel: name, root: r };
+      cacheEntryMeta(entry);
+      return entry;
+    }
     const prefix = prefixes ? prefixes[i] : r + '/';
-    if (path.startsWith(prefix)) return { path, name, rel: path.slice(prefix.length), root: r };
+    if (path.startsWith(prefix)) {
+      const entry = { path, name, rel: path.slice(prefix.length), root: r };
+      cacheEntryMeta(entry);
+      return entry;
+    }
   }
-  return { path, name, rel: path, root: '' };
+  const entry = { path, name, rel: path, root: '' };
+  cacheEntryMeta(entry);
+  return entry;
 }
 
 // entryOf is the row model for one absolute path: the name shown, the path
@@ -123,18 +252,50 @@ export function rankFiles(query, files, { limit = QUICK_LIMIT, recent = [] } = {
     }
     return { q, line, total, items };
   }
-  const recentAt = new Map(recent.map((p, i) => [p, i]));
-  const scored = [];
+  const cap = Math.max(0, limit);
+  const qNorm = q.replace(/\s+/g, '').toLowerCase();
+  const qCpLen = [...qNorm].length;
+  const qMask = asciiMask(qNorm, 0);
+  let recentAt = null;
+  if (Array.isArray(recent) && recent.length) {
+    recentAt = new Map();
+    for (let i = 0; i < recent.length; i++) recentAt.set(recent[i], i);
+  }
+  const heap = [];
+  let total = 0;
   for (let i = 0; i < src.length; i++) {
     const f = src[i];
     if (!f?.path) continue;
-    const m = fuzzy(q, f.rel || f.path);
-    if (!m) continue;
-    let score = m.score;
-    const at = recentAt.get(f.path);
+    const meta = metaOf(f);
+    if ((meta.mask & qMask) !== qMask) continue;
+    let score = qNorm ? fuzzyScore(qNorm, qCpLen, qMask, meta.relLower, meta.base, meta.baseMask) : 0;
+    if (score !== score) continue; // NaN = no match
+    total++;
+    if (cap === 0) continue;
+    const at = recentAt ? recentAt.get(f.path) : undefined;
     if (at !== undefined) score += RECENT_BONUS - Math.min(at, RECENT_MAX - 1);
-    scored.push({ ...f, recent: at !== undefined, score, pos: m.pos });
+    const rel = f.rel || '';
+    if (heap.length < cap) {
+      heap.push({ f, rel, recent: at !== undefined, score, idx: i });
+      heapSiftUp(heap, heap.length - 1);
+    } else {
+      const worst = heap[0];
+      if (score < worst.score) continue;
+      if (score === worst.score && REL_COLLATOR.compare(rel, worst.rel) >= 0) continue;
+      worst.f = f;
+      worst.rel = rel;
+      worst.recent = at !== undefined;
+      worst.score = score;
+      worst.idx = i;
+      heapSiftDown(heap, 0);
+    }
   }
-  scored.sort((a, b) => b.score - a.score || a.rel.localeCompare(b.rel));
-  return { q, line, total: scored.length, items: scored.slice(0, limit) };
+  heap.sort(compareBest);
+  const items = new Array(heap.length);
+  for (let i = 0; i < heap.length; i++) {
+    const w = heap[i];
+    const m = fuzzy(q, w.f.rel || w.f.path);
+    items[i] = { ...w.f, recent: w.recent, score: w.score, pos: m ? m.pos : [] };
+  }
+  return { q, line, total, items };
 }

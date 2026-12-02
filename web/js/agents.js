@@ -125,11 +125,21 @@ for (const event of ['agents', 'agents-changed', 'terminal-focus', 'terminal-wil
                      'browser-shown', 'pane-zoom']) {
   bus.on(event, (detail) => {
     if (event === 'agents' && detail?.wsID && detail.wsID !== app.wsId) return;
+    if (event === 'agents' && !detail) updateBadge();
     if (event === 'workspace') expireResultVisits();
     publishVisible();
   });
 }
 bus.on('host', () => { expireResultVisits(); publishVisible(true); });
+bus.on('host', () => updateBadge());
+bus.on('agent-seen', ({ hostID, run } = {}) => {
+  const targetHost = hostID || activeHostID();
+  const cache = app.agentsByWs.bound(targetHost);
+  for (const [wsId, list] of cache) {
+    if (!run || list.some((a) => a.run === run)) invalidateAgentListing(targetHost, wsId);
+  }
+  if (hostFocused(targetHost)) updateBadge();
+});
 // FT79-01: whether a turn ending with a question counts as 「等你回答」 here
 // (sidebar order, overview, badge) follows the same sub-switch.
 const applyAsking = (s) => {
@@ -160,7 +170,8 @@ const autoLimitNotified = new HostScopedMap(); // run -> error whose automatic-r
 // live (agents-feed.js). Called whenever the workspace list changed.
 export function syncWorkspaces() {
   const hostID = activeHostID();
-  if (feed && feedHost !== hostID) {
+  const hostChanged = !!feed && feedHost !== hostID;
+  if (hostChanged) {
     feedGeneration++;
     feed.close();
     feed = null;
@@ -176,6 +187,7 @@ export function syncWorkspaces() {
     removed = true;
   }
   if (removed) { updateBadge(); scheduleExpiry(); bus.emit('agents'); }
+  else if (hostChanged || !ids.size) updateBadge();
   if (!feed) {
     const generation = ++feedGeneration;
     feed = agentEventsFeed({ client: clientFor(hostID),
@@ -185,6 +197,12 @@ export function syncWorkspaces() {
         if (generation !== feedGeneration || hostID !== activeHostID()) return;
         refreshWs(id, undefined, hostID); bus.emit('launches-changed', { ws: id });
       },
+      // Initial/reconnect multi-workspace reads use one unscoped GET /api/agents?members=summary.
+      readAll: typeof refreshAllWorkspaces === 'function' ? (wsIds) => {
+        if (generation !== feedGeneration || hostID !== activeHostID()) return;
+        refreshAllWorkspaces(wsIds, hostID);
+        for (const id of wsIds) bus.emit('launches-changed', { ws: id });
+      } : undefined,
       // A (re)subscription may follow a loomd restart, which forgot 「跟随」:
       // send it again for every followed agent.
       onOpen: () => { if (generation === feedGeneration && hostID === activeHostID()) followSynced.bound(hostID).clear(); },
@@ -248,6 +266,8 @@ export function queueAgentEvent(hostID, wsId, m) { onEvent(wsId, m, hostID); }
 // no focus-host maps, badges or notifications.
 export async function refreshWs(wsId, runs, hostID = activeHostID()) {
   const key = workspaceKey(hostID, wsId);
+  const seqs = workspaceReads._seqs ||= new Map();
+  seqs.set(key, (seqs.get(key) || 0) + 1);
   const current = workspaceReads.get(key);
   if (current) {
     current.pending = true;
@@ -293,28 +313,37 @@ async function readWorkspaceAgents(wsId, runs, hostID) {
     // Defense in depth: a 304 with no local representation cannot preserve
     // anything. Drop the validator so the next pass re-reads a full 200.
     if (!cache.has(wsId)) { agentsEtags.delete(key); return false; }
-    if (hostFocused(hostID) && wsId === app.wsId) {
-      // The summary listing is unchanged, but members=summary carries no detail
-      // revision/process/result, so a worker's full record can keep growing
-      // while its summary stays equal. Drive the detail consumers from the
-      // cached cards, but skip list reprocessing and the agents broadcast.
-      confirmAgents(wsId);
-      for (const p of allPanes()) if (p.kind === 'agent-session') p.onAgents(runs, { summaryChanged: false });
-      for (const a of cache.get(wsId)) {
-        if (app.ui.follow?.[a.run] && (!runs || runs.has(a.run))) loadFollowDetail(a.run);
+    if (hostFocused(hostID)) {
+      if (wsId === app.wsId) {
+        // The summary listing is unchanged, but members=summary carries no detail
+        // revision/process/result, so a worker's full record can keep growing
+        // while its summary stays equal. Drive the detail consumers from the
+        // cached cards, but skip list reprocessing and the agents broadcast.
+        confirmAgents(wsId);
+        for (const p of allPanes()) if (p.kind === 'agent-session') p.onAgents(runs, { summaryChanged: false });
+        for (const a of cache.get(wsId)) {
+          if (app.ui.follow?.[a.run] && (!runs || runs.has(a.run))) loadFollowDetail(a.run);
+        }
       }
+      updateBadge();
     }
     return true;
   }
-  const list = stampHost(keepUnread(res.data, hostID), hostID);
-  if (res.etag) agentsEtags.set(key, res.etag); else agentsEtags.delete(key);
+  applyWorkspaceAgents(wsId, res.data, res.etag || '', runs, hostID);
+  return true;
+}
+function applyWorkspaceAgents(wsId, rawList, etag, runs, hostID, { batch = false } = {}) {
+  const key = workspaceKey(hostID, wsId);
+  const cache = app.agentsByWs.bound(hostID);
+  const list = stampHost(keepUnread(Array.isArray(rawList) ? rawList : [], hostID), hostID);
+  if (etag) agentsEtags.set(key, etag); else agentsEtags.delete(key);
   const before = cache.get(wsId) || [];
   prepareAgentMembers(list, before);
   if (!hostFocused(hostID)) {
     // A background feed writes only its own host cache.
     cache.set(wsId, list);
     bus.emit('agents-host', { hostID, wsID: wsId });
-    return true;
+    return;
   }
   cache.set(wsId, list);
   if (before.length) {
@@ -335,10 +364,56 @@ async function readWorkspaceAgents(wsId, runs, hostID) {
     // and only when an event or reconnect asks for them.
     for (const a of list) if (app.ui.follow?.[a.run] && (!runs || runs.has(a.run))) loadFollowDetail(a.run);
   }
-  updateBadge();
-  scheduleExpiry();
-  bus.emit('agents', { wsID: wsId, hostID });
-  return true;
+  if (!batch) {
+    updateBadge();
+    scheduleExpiry();
+    bus.emit('agents', { wsID: wsId, hostID });
+  }
+}
+async function refreshAllWorkspaces(wsIds, hostID) {
+  const list = [...new Set((wsIds || []).filter(Boolean))];
+  if (!list.length) return false;
+  const hostApi = apiFor(hostID);
+  if (typeof hostApi?.agents !== 'function') {
+    for (const id of list) if (typeof refreshWs === 'function') refreshWs(id, undefined, hostID);
+    return false;
+  }
+  const seqs = typeof workspaceReads !== 'undefined' ? (workspaceReads._seqs ||= new Map()) : null;
+  const started = new Map();
+  if (seqs) {
+    for (const wsId of list) {
+      const key = workspaceKey(hostID, wsId);
+      const n = (seqs.get(key) || 0) + 1;
+      seqs.set(key, n);
+      started.set(wsId, n);
+    }
+  }
+  let res;
+  try { res = await hostApi.agents(); } catch { return false; }
+  const raw = res && typeof res === 'object' && 'notModified' in res ? res.data : res;
+  if (!Array.isArray(raw)) return false;
+  const byWs = new Map();
+  for (const card of raw) {
+    const ws = card?.ws;
+    if (typeof ws !== 'string' || !ws) continue;
+    let bucket = byWs.get(ws);
+    if (!bucket) { bucket = []; byWs.set(ws, bucket); }
+    bucket.push(card);
+  }
+  let applied = false;
+  for (const wsId of list) {
+    if (!hasAgentWorkspace(hostID, wsId)) continue;
+    const key = workspaceKey(hostID, wsId);
+    if (seqs && seqs.get(key) !== started.get(wsId)) continue;
+    applyWorkspaceAgents(wsId, byWs.get(wsId) || [], '', undefined, hostID, { batch: true });
+    applied = true;
+  }
+  if (applied && hostFocused(hostID)) {
+    updateBadge();
+    scheduleExpiry();
+    bus.emit('agents', { hostID });
+  }
+  return applied;
 }
 async function loadFollowDetail(run) {
   if (followLoading.has(run)) return;
@@ -1498,47 +1573,51 @@ class AgentSessionPane {
     const newWorkspace = nextBody.querySelector('.team-workspace');
     const workspace = oldWorkspace && newWorkspace ? reconcileTeamWorkspace(oldWorkspace, newWorkspace) : null;
     const targetBody = workspace?.target || this.body;
-    const children = [...(workspace?.next || nextBody).childNodes];
-    const nextContent = (workspace?.next || nextBody).querySelector('[data-key="member-content"]');
-    if (nextContent) {
-      nextContent._member = { ...this.member, workspace: isLeader(this.agent, this.detail) };
-      // Both layouts keep this slot as a direct child. Passing the live node
-      // to patchChildren preserves selection, expansion and async card work.
-      if (keepMember) children[children.indexOf(nextContent)] = oldContent;
-      else if (disclosures) for (const el of nextContent.querySelectorAll('details')) {
-        if (disclosures.has(el.dataset.key)) el.open = disclosures.get(el.dataset.key);
+    const skipSelectionPatch = !!(workspace && workspace.sameSelection && keepMember && workspace.sameDetailSummary && !navigation);
+    if (!skipSelectionPatch) {
+      const restoreScroll = workspace
+        ? (navigation ? () => { targetBody.scrollTop = 0; } : workspace.captureScroll())
+        : null;
+      const children = [...(workspace?.next || nextBody).childNodes];
+      const nextContent = (workspace?.next || nextBody).querySelector('[data-key="member-content"]');
+      if (nextContent) {
+        nextContent._member = { ...this.member, workspace: isLeader(this.agent, this.detail) };
+        // Both layouts keep this slot as a direct child. Passing the live node
+        // to patchChildren/morph preserves selection, expansion and async card work.
+        if (keepMember) children[children.indexOf(nextContent)] = oldContent;
+        else if (disclosures) for (const el of nextContent.querySelectorAll('details')) {
+          if (disclosures.has(el.dataset.key)) el.open = disclosures.get(el.dataset.key);
+        }
       }
-    }
-    const oldAsk = reply && reply === this.askReply ? reply.input.closest('.ask') : null;
-    const nextAsk = (workspace?.next || nextBody).querySelector('.ask-free')?.closest('.ask');
-    if (oldAsk && nextAsk) {
-      // The question alone owns its morph hold/replay. The rest of the body
-      // is rebuilt separately, so a later hold release cannot replay it.
-      oldAsk.className = nextAsk.className;
-      oldAsk.setAttribute('aria-label', nextAsk.getAttribute('aria-label'));
-      morph(oldAsk, [...nextAsk.childNodes]);
-      children[children.indexOf(nextAsk)] = oldAsk;
-    }
-    if (!newWorkspace) {
-      const oldMembers = this.body.querySelector('[data-key="member-list"]');
-      const nextMembers = nextBody.querySelector('[data-key="member-list"]');
-      if (oldMembers && nextMembers) {
-        // Only keyed member rows/groups and their display/clock children obey
-        // morph's handler contract. Plan chips and member extensions own their
-        // captured nodes; replace those before matching the new list children.
-        for (const node of oldMembers._x) node.remove();
-        oldMembers._x = nextMembers._x;
-        oldMembers.setAttribute('aria-label', nextMembers.getAttribute('aria-label'));
-        morph(oldMembers, [...nextMembers.childNodes]);
-        children[children.indexOf(nextMembers)] = oldMembers;
+      const oldAsk = reply && reply === this.askReply ? reply.input.closest('.ask') : null;
+      const nextAsk = (workspace?.next || nextBody).querySelector('.ask-free')?.closest('.ask');
+      if (oldAsk && nextAsk) {
+        // The question alone owns its morph hold/replay. The rest of the body
+        // is rebuilt separately, so a later hold release cannot replay it.
+        oldAsk.className = nextAsk.className;
+        oldAsk.setAttribute('aria-label', nextAsk.getAttribute('aria-label'));
+        morph(oldAsk, [...nextAsk.childNodes]);
+        children[children.indexOf(nextAsk)] = oldAsk;
       }
-    }
-    // Dynamic cards keep their own DOM/async lifetime. Summary refreshes keep
-    // committed member content; explicit content actions render it afresh.
-    patchChildren(targetBody, children);
-    if (workspace) {
-      if (navigation) targetBody.scrollTop = 0;
-      else workspace.restoreScroll();
+      if (!newWorkspace) {
+        const oldMembers = this.body.querySelector('[data-key="member-list"]');
+        const nextMembers = nextBody.querySelector('[data-key="member-list"]');
+        if (oldMembers && nextMembers) {
+          // Only keyed member rows/groups and their display/clock children obey
+          // morph's handler contract. Plan chips and member extensions own their
+          // captured nodes; replace those before matching the new list children.
+          for (const node of oldMembers._x) node.remove();
+          oldMembers._x = nextMembers._x;
+          oldMembers.setAttribute('aria-label', nextMembers.getAttribute('aria-label'));
+          morph(oldMembers, [...nextMembers.childNodes]);
+          children[children.indexOf(nextMembers)] = oldMembers;
+        }
+      }
+      // Dynamic cards keep their own DOM/async lifetime. Summary refreshes keep
+      // committed member content; explicit content actions render it afresh.
+      if (workspace?.memberDetail) morph(targetBody, children, { hold: 'none' });
+      else patchChildren(targetBody, children);
+      if (restoreScroll) restoreScroll();
     }
     if (this.askReply && !this.body.contains(this.askReply.input)) {
       // A member view temporarily unmounts this question; its draft and
@@ -1547,8 +1626,9 @@ class AgentSessionPane {
       else this.askDraft.focused = false;
     }
     this.rendering = false;
-    this.body.scrollTop = keep;
-    const canFocus = this.el.isConnected && this.el.offsetParent !== null
+    if (this.body.scrollTop !== keep) this.body.scrollTop = keep;
+    // detailVisible() already confirmed offsetParent !== null synchronously at entry.
+    const canFocus = this.el.isConnected
       && (document.activeElement === active || document.activeElement === document.body);
     if (canFocus && navigation?.focus && navigation.active === active) {
       // Explicit navigation owns one focus move. If the user moved to

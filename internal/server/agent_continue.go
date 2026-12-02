@@ -7,6 +7,7 @@ package server
 // another path.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -139,10 +140,12 @@ type continueEngine struct {
 	// errorClaims keeps a settings update ordered with the final settings
 	// check and write of a daemon error claim. Initial transcript/screen reads
 	// stay outside it, so switching off can cancel an evaluation in flight.
-	errorClaims sync.RWMutex
-	hostedMu    sync.Mutex
-	hostedAt    time.Time
-	hostedLive  *sessions.Live
+	errorClaims    sync.RWMutex
+	hostedMu       sync.Mutex
+	hostedAt       time.Time
+	hostedLive     *sessions.Live
+	hostedWake     chan struct{}
+	hostedExternal func(context.Context, time.Time) (sessions.ExternalReport, error) // nil: c.hostedLive.External
 
 	mu       sync.Mutex
 	settings continueSettings
@@ -159,7 +162,13 @@ type continueEngine struct {
 }
 
 func newContinueEngine(s *Server) *continueEngine {
-	c := &continueEngine{s: s, states: map[string]*continueState{}, retries: map[string]*continueTimer{}, now: time.Now}
+	c := &continueEngine{
+		s:          s,
+		states:     map[string]*continueState{},
+		retries:    map[string]*continueTimer{},
+		hostedWake: make(chan struct{}, 1),
+		now:        time.Now,
+	}
 	c.after = func(d time.Duration, f func()) *continueTimer {
 		// The callback runs as a Server goroutine, so Close waits for one
 		// that already fired and refuses one that fires afterwards.
@@ -179,7 +188,28 @@ func (c *continueEngine) Start() {
 		}
 		c.stopState = c.s.OnAgentState(func(ws, run, state string, _ time.Time) { c.onState(ws, run, state) })
 		c.s.goBG(c.evaluateAll)
+		c.s.goBG(c.runHostedErrors)
 	})
+}
+
+// runHostedErrors polls hosted (tmux) sessions for upstream errors on its own
+// goroutine so /proc+tmux scans never stall agentHub.poll's 1 Hz tick loop.
+func (c *continueEngine) runHostedErrors() {
+	every := c.s.timing.ExternalEvery
+	if every <= 0 {
+		every = 5 * time.Second
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		c.observeHostedErrors(c.now())
+		select {
+		case <-c.s.ctx.Done():
+			return
+		case <-t.C:
+		case <-c.hostedWake:
+		}
+	}
 }
 
 func (c *continueEngine) Close() {
@@ -385,6 +415,11 @@ func (c *continueEngine) updateSettings(plan *bool, limit *int, errs *bool) (con
 	if !st.Errors {
 		if err := c.s.wakes.cancelContinues(); err != nil {
 			return st, err
+		}
+	} else if c.hostedWake != nil {
+		select {
+		case c.hostedWake <- struct{}{}:
+		default:
 		}
 	}
 	return st, nil

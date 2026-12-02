@@ -18,13 +18,9 @@ func (h *Hub) Status(path string) Status {
 		return st
 	}
 	st.Truncated, st.Error = r.truncated, r.watchErr
-	for _, owners := range h.dirs {
-		if owners[r] {
-			st.Watched++
-		}
-	}
-	for dir, owners := range h.gitDirs {
-		if owners[r] && !h.dirs[dir][r] {
+	st.Watched = len(r.dirs)
+	for dir := range r.gitDirs {
+		if _, dup := r.dirs[dir]; !dup {
 			st.Watched++
 		}
 	}

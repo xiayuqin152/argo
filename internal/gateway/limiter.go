@@ -1,7 +1,7 @@
 package gateway
 
 import (
-	"net"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -22,14 +22,18 @@ const (
 // address by its /64 (one subscriber owns a whole /64 and can rotate within
 // it for free).
 func ipKey(ip string) string {
-	a := net.ParseIP(ip)
-	if a == nil {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || addr.Zone() != "" {
 		return ip
 	}
-	if v4 := a.To4(); v4 != nil {
-		return v4.String()
+	if addr.Is4() {
+		return ip
 	}
-	return a.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	if addr.Is4In6() {
+		return addr.Unmap().String()
+	}
+	p, _ := addr.Prefix(64)
+	return p.String()
 }
 
 type ipState struct {
@@ -49,10 +53,13 @@ func newLimiter() *limiter { return &limiter{ips: map[string]*ipState{}} }
 
 // banned reports whether ip is banned at now.
 func (l *limiter) banned(ip string, now time.Time) bool {
-	ip = ipKey(ip)
+	return l.bannedKey(ipKey(ip), now)
+}
+
+func (l *limiter) bannedKey(key string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	s := l.ips[ip]
+	s := l.ips[key]
 	return s != nil && now.Before(s.banned)
 }
 
@@ -159,7 +166,10 @@ func newHandshakeGate() *handshakeGate {
 // authenticated from ip. ok is false when a limit is reached. release is
 // idempotent.
 func (g *handshakeGate) acquire(ip string, known bool) (release func(), ok bool) {
-	key := ipKey(ip)
+	return g.acquireKey(ipKey(ip), known)
+}
+
+func (g *handshakeGate) acquireKey(key string, known bool) (release func(), ok bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.total >= MaxHandshakes || g.perIP[key] >= MaxHandshakesPerIP {
@@ -212,7 +222,13 @@ func (k *knownAddrs) add(ip, device string, last time.Time) {
 	if ip == "" {
 		return
 	}
-	key := ipKey(ip)
+	k.addKey(ipKey(ip), device, last)
+}
+
+func (k *knownAddrs) addKey(key, device string, last time.Time) {
+	if key == "" {
+		return
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.m == nil {
@@ -229,7 +245,10 @@ func (k *knownAddrs) add(ip, device string, last time.Time) {
 func fresh(last, now time.Time) bool { return now.Sub(last) < KnownAddrTTL }
 
 func (k *knownAddrs) has(ip string, now time.Time) bool {
-	key := ipKey(ip)
+	return k.hasKey(ipKey(ip), now)
+}
+
+func (k *knownAddrs) hasKey(key string, now time.Time) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	for _, last := range k.m[key] {
@@ -242,7 +261,10 @@ func (k *knownAddrs) has(ip string, now time.Time) bool {
 
 // hasDevice reports whether device is known at ip at now.
 func (k *knownAddrs) hasDevice(ip, device string, now time.Time) bool {
-	key := ipKey(ip)
+	return k.hasDeviceKey(ipKey(ip), device, now)
+}
+
+func (k *knownAddrs) hasDeviceKey(key, device string, now time.Time) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	last, ok := k.m[key][device]

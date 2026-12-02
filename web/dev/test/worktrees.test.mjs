@@ -2,7 +2,10 @@
 // removal plans and formatting. Pure functions only.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
 import * as M from '../../js/worktrees-model.js';
+import * as PM from '../../js/worktree-precheck-model.js';
 
 const entry = (over = {}) => ({
   path: '/x/wt', repo: '/x/repo', repoName: 'repo', branch: 'feat', head: 'abc',
@@ -376,6 +379,51 @@ test('rescuedRows and sortEntries do not mutate caller arrays and handle toStrin
     entry({ path: '/n2', branch: 'n2', sizeBytes: Number.NaN }),
   ];
   assert.deepEqual(M.sortEntries(nanList, 'size').map((e) => e.branch), ['n1', 'n2']);
+});
+
+test('WPBV-06: O(1) indexPrecheck matches PM.mergeBadge and PM.sameFileHints at 400 worktrees x 100 sameFiles', () => {
+  const src = fs.readFileSync(new URL('../../js/worktrees.js', import.meta.url), 'utf8');
+  const start = src.indexOf('export function indexPrecheck(');
+  const end = src.indexOf('\nfunction projectOptions(', start);
+  assert.ok(start >= 0 && end > start);
+  const ctx = vm.createContext({ PM });
+  const indexPrecheck = vm.runInContext(`(${src.slice(start, end).replace('export ', '')})`, ctx);
+
+  const worktrees = Array.from({ length: 400 }, (_, i) => entry({ path: `/repo/wt-${i}`, branch: `b-${i}` }));
+  const precheck = {
+    supported: true,
+    merges: worktrees.slice(0, 350).map((w, i) => (
+      i % 10 === 0 ? { path: w.path, error: 'git failed' }
+        : i % 7 === 0 ? { path: w.path, supported: false }
+          : i % 3 === 0 ? { path: w.path, supported: true, clean: false, base: 'main', conflicts: ['a.go', 'b.go'] }
+            : { path: w.path, supported: true, clean: true, base: 'main' }
+    )),
+    sameFiles: Array.from({ length: 100 }, (_, i) => ({
+      path: `src/shared_${i}.go`,
+      worktrees: [`/repo/wt-${i}`, `/repo/wt-${i + 1}`, `/repo/wt-${i}`, `/repo/wt-${(i * 3) % 400}`],
+    })),
+  };
+
+  const t0 = performance.now();
+  const { mergeByPath, sameFilesByPath } = indexPrecheck(precheck);
+  const indexMs = performance.now() - t0;
+  assert.ok(indexMs < 50, `indexPrecheck should build quickly, got ${indexMs.toFixed(2)}ms`);
+
+  // Verify exact parity on a representative sample (and all conflict/error/missing/sameFile rows).
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+  for (const idx of [0, 1, 2, 3, 7, 10, 14, 21, 99, 100, 299, 349, 350, 399]) {
+    const w = worktrees[idx];
+    assert.deepEqual(plain(mergeByPath.get(w.path) || null), PM.mergeBadge(w, precheck), `mergeBadge parity for wt-${idx}`);
+    assert.deepEqual(plain(sameFilesByPath.get(w.path) || []), PM.sameFileHints(w.path, precheck), `sameFileHints parity for wt-${idx}`);
+  }
+});
+
+test('WPBV-06: worktrees.js uses memoChildren for row cells and avoids duplicate M.counts() in paint()', () => {
+  const src = fs.readFileSync(new URL('../../js/worktrees.js', import.meta.url), 'utf8');
+  const paintSrc = src.slice(src.indexOf('  function paint() {'), src.indexOf('  function paintExternal() {'));
+  assert.doesNotMatch(paintSrc, /M\.summaryText\(/, 'paint() reuses precomputed counts instead of calling M.counts() twice');
+  assert.match(src, /memoChildren\(tr,\s*existingRows\?\.get\(rowKey\),\s*sig,/);
+  assert.match(src, /state\.precheckRev/);
 });
 
 test('removalPlan preserves malformed keepReasons protection parity, group ordering and gitReasons isolation', () => {

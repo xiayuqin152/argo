@@ -122,15 +122,18 @@ public final class TailcatForward: @unchecked Sendable {
     }
 
     public func stop() {
+        let old = process
+        process = nil
         let callback = completion
         completion = nil; exited = nil; ready = false
         releasePipes()
-        callback?(.failure(.message("Tailcat 连接已取消")))
-        guard let p = process, p.isRunning else { return }
-        p.terminate()
-        queue.asyncAfter(deadline: .now() + 2) {
-            if p.isRunning { _ = kill(p.processIdentifier, SIGKILL) }
+        if let old, old.isRunning {
+            old.terminate()
+            queue.asyncAfter(deadline: .now() + 2) {
+                if old.isRunning { _ = kill(old.processIdentifier, SIGKILL) }
+            }
         }
+        callback?(.failure(.message("Tailcat 连接已取消")))
     }
 
     private func releasePipes() {

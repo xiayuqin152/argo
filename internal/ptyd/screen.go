@@ -14,6 +14,84 @@ import (
 // SetScrollbackSize only bounds the main screen's scrollback.
 const maxAltScreenIncrementalBytes = 16 << 20
 
+// maxCachedScreenEmulators bounds how many live terminals simultaneously pin a
+// ~4.2 MiB VT emulator in memory. Evicted terminals keep their cached Screen
+// snapshot so idle cache hits remain O(1) while pinning zero emulator bytes.
+var maxCachedScreenEmulators = 4
+
+var screenEmuCache struct {
+	mu    sync.Mutex
+	order []*terminalScreen // MRU at index 0, LRU at tail
+}
+
+func screenCacheTouch(st *terminalScreen) []*terminalScreen {
+	screenEmuCache.mu.Lock()
+	defer screenEmuCache.mu.Unlock()
+	idx := -1
+	for i, cur := range screenEmuCache.order {
+		if cur == st {
+			idx = i
+			break
+		}
+	}
+	if idx == 0 {
+		// Already MRU.
+	} else if idx > 0 {
+		copy(screenEmuCache.order[1:idx+1], screenEmuCache.order[0:idx])
+		screenEmuCache.order[0] = st
+	} else {
+		screenEmuCache.order = append(screenEmuCache.order, nil)
+		copy(screenEmuCache.order[1:], screenEmuCache.order[:len(screenEmuCache.order)-1])
+		screenEmuCache.order[0] = st
+	}
+	limit := maxCachedScreenEmulators
+	if limit < 1 {
+		limit = 1
+	}
+	if len(screenEmuCache.order) <= limit {
+		return nil
+	}
+	evict := append([]*terminalScreen(nil), screenEmuCache.order[limit:]...)
+	clear(screenEmuCache.order[limit:])
+	screenEmuCache.order = screenEmuCache.order[:limit]
+	return evict
+}
+
+func screenCacheRemove(st *terminalScreen) {
+	screenEmuCache.mu.Lock()
+	for i, cur := range screenEmuCache.order {
+		if cur == st {
+			copy(screenEmuCache.order[i:], screenEmuCache.order[i+1:])
+			screenEmuCache.order[len(screenEmuCache.order)-1] = nil
+			screenEmuCache.order = screenEmuCache.order[:len(screenEmuCache.order)-1]
+			break
+		}
+	}
+	screenEmuCache.mu.Unlock()
+}
+
+func screenCacheContains(st *terminalScreen) bool {
+	screenEmuCache.mu.Lock()
+	defer screenEmuCache.mu.Unlock()
+	for _, cur := range screenEmuCache.order {
+		if cur == st {
+			return true
+		}
+	}
+	return false
+}
+
+func evictScreenEmulators(victims []*terminalScreen) {
+	for _, v := range victims {
+		v.mu.Lock()
+		if !screenCacheContains(v) {
+			v.emu = nil
+			v.fedBytes = 0
+		}
+		v.mu.Unlock()
+	}
+}
+
 // Screen is what a terminal shows now, rebuilt from its buffered output: the
 // rows as text and where the cursor is (0-based). Only as faithful as the
 // buffered output is complete; a TUI that redraws its bottom lines is
@@ -29,10 +107,11 @@ type Screen struct {
 
 // terminalScreen maintains an incremental VT emulator and the last rendered
 // screen snapshot for one terminal. Zero-value safe; its mutex is always
-// acquired outside terminal.mu.
+// acquired outside terminal.mu (lock order: st.mu -> t.mu -> t.replayMu,
+// and st.mu -> screenEmuCache.mu).
 type terminalScreen struct {
 	mu       sync.Mutex
-	emu      *termvt.SafeEmulator
+	emu      *termvt.Emulator
 	valid    bool
 	end      int64
 	cols     int
@@ -41,8 +120,8 @@ type terminalScreen struct {
 	screen   Screen
 }
 
-func newScreenEmulator(cols, rows int) *termvt.SafeEmulator {
-	emu := termvt.NewSafeEmulator(cols, rows)
+func newScreenEmulator(cols, rows int) *termvt.Emulator {
+	emu := termvt.NewEmulator(cols, rows)
 	// SetScrollbackSize(0) is a no-op in charmbracelet/x/vt; 1 caps main-screen
 	// scrollback growth on long-running terminals.
 	emu.SetScrollbackSize(1)
@@ -55,7 +134,7 @@ func newScreenEmulator(cols, rows int) *termvt.SafeEmulator {
 	return emu
 }
 
-func snapshotEmulator(emu *termvt.SafeEmulator, cols, rows int) Screen {
+func snapshotEmulator(emu *termvt.Emulator, cols, rows int) Screen {
 	pos := emu.CursorPosition()
 	return Screen{
 		Cols:         cols,
@@ -79,6 +158,7 @@ func (t *terminal) releaseScreenEmulator() {
 	st.mu.Lock()
 	st.emu = nil
 	st.fedBytes = 0
+	screenCacheRemove(st)
 	st.mu.Unlock()
 }
 
@@ -93,13 +173,14 @@ func (t *terminal) resetScreen() {
 	st.rows = 0
 	st.fedBytes = 0
 	st.screen = Screen{}
+	screenCacheRemove(st)
 	st.mu.Unlock()
 }
 
 func (t *terminal) screen() Screen {
 	st := &t.screenState
+	var victims []*terminalScreen
 	st.mu.Lock()
-	defer st.mu.Unlock()
 
 	t.mu.Lock()
 	start := t.replay.Start()
@@ -112,18 +193,29 @@ func (t *terminal) screen() Screen {
 		if done {
 			st.emu = nil
 			st.fedBytes = 0
+			screenCacheRemove(st)
+		} else if st.emu != nil {
+			victims = screenCacheTouch(st)
 		}
-		return cloneScreen(st.screen)
+		out := cloneScreen(st.screen)
+		st.mu.Unlock()
+		evictScreenEmulators(victims)
+		return out
 	}
 
 	if st.emu != nil && st.cols == cols && st.rows == rows && st.end >= start && st.end < end && (!st.emu.IsAltScreen() || st.fedBytes < maxAltScreenIncrementalBytes) {
-		delta := t.replay.ReadAt(st.end, int(end-st.end))
+		readStart, readLen := st.end, int(end-st.end)
+		t.replay.RLock()
 		t.mu.Unlock()
+		delta := t.replay.readAtLocked(readStart, readLen)
+		t.replay.RUnlock()
 		st.emu.Write(delta) //nolint:errcheck
 		st.fedBytes += int64(len(delta))
 	} else {
-		full := t.replay.Bytes()
+		t.replay.RLock()
 		t.mu.Unlock()
+		full := t.replay.bytesLocked()
+		t.replay.RUnlock()
 		full = full[leadingUTF8Continuations(full):]
 		st.emu = newScreenEmulator(cols, rows)
 		st.emu.Write(full) //nolint:errcheck
@@ -139,8 +231,14 @@ func (t *terminal) screen() Screen {
 	if done {
 		st.emu = nil
 		st.fedBytes = 0
+		screenCacheRemove(st)
+	} else {
+		victims = screenCacheTouch(st)
 	}
-	return cloneScreen(sc)
+	out := cloneScreen(sc)
+	st.mu.Unlock()
+	evictScreenEmulators(victims)
+	return out
 }
 
 // RenderScreen replays terminal output into a cols×rows emulator and returns

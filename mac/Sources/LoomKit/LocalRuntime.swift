@@ -268,6 +268,50 @@ extension LocalRuntimeEndpoint {
     }
 }
 
+/// OS-verified process incarnation (PID + kernel start timestamp).
+/// Matching `(pid, startSec, startUsec)` guarantees the exact OS process is
+/// still alive and its PID has not been reused.
+public struct LocalRuntimeProcessIncarnation: Equatable, Sendable {
+    public let pid: Int32
+    public let startSec: UInt64
+    public let startUsec: UInt64
+
+    public init(pid: Int32, startSec: UInt64, startUsec: UInt64) {
+        self.pid = pid
+        self.startSec = startSec
+        self.startUsec = startUsec
+    }
+
+    public static func current(pid: Int) -> LocalRuntimeProcessIncarnation? {
+        #if canImport(Darwin)
+        guard pid > 0, pid <= Int(Int32.max) else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let got = proc_pidinfo(Int32(pid), PROC_PIDTBSDINFO, 0, &info, size)
+        guard got == size else { return nil }
+        return LocalRuntimeProcessIncarnation(
+            pid: Int32(pid),
+            startSec: UInt64(info.pbi_start_tvsec),
+            startUsec: UInt64(info.pbi_start_tvusec)
+        )
+        #else
+        return nil
+        #endif
+    }
+}
+
+/// Previously verified local daemon endpoint paired with its OS process incarnation
+/// so steady-state 15 s monitor probes can verify liveness in-process.
+public struct LocalRuntimeVerifiedProbe: Equatable, Sendable {
+    public let endpoint: LocalRuntimeEndpoint
+    public let incarnation: LocalRuntimeProcessIncarnation
+
+    public init(endpoint: LocalRuntimeEndpoint, incarnation: LocalRuntimeProcessIncarnation) {
+        self.endpoint = endpoint
+        self.incarnation = incarnation
+    }
+}
+
 /// Tracks whether a healthy local probe is the same verified serve identity.
 /// Only a changed identity or an explicit invalidation may rebind dependent
 /// clients; an unchanged 15 s probe leaves file/attention/MacCap/browser
@@ -479,6 +523,8 @@ public actor LocalRuntimeStarter {
                              port: port, baseEnvironment: baseEnvironment)
     }
 
+    public typealias ProcessIncarnationProbe = @Sendable (Int) -> LocalRuntimeProcessIncarnation?
+
     public static func probe(paths: LocalRuntimePaths, runner: any LocalRuntimeCommandRunning,
                              healthProbe: HealthProbe, port: Int? = nil,
                              baseEnvironment: [String: String]) async throws -> LocalRuntimeEndpoint {
@@ -489,6 +535,51 @@ public actor LocalRuntimeStarter {
             throw LocalRuntimeError.invalidStatus("本地 Argo 状态未通过 role/start/port 验证")
         }
         return try await endpoint(status, paths: paths, healthProbe: healthProbe)
+    }
+
+    /// Steady-state monitor probe: when `cached` holds a previously verified
+    /// endpoint and OS process incarnation, verifies in-process that:
+    /// (a) `incarnationProbe` matches `(pid, startSec, startUsec)`,
+    /// (b) `readToken(paths:)` permissions/contents match the cached token, and
+    /// (c) `healthProbe(port, token)` confirms `serve.local`.
+    /// On any mismatch, failure, missing cache, or non-Darwin platform, falls
+    /// back immediately to full `paths.ensure()` + `argo status --json`.
+    public static func probeSteadyState(
+        cached: LocalRuntimeVerifiedProbe?,
+        paths: LocalRuntimePaths,
+        runner: any LocalRuntimeCommandRunning,
+        healthProbe: HealthProbe,
+        port: Int? = nil,
+        baseEnvironment: [String: String],
+        incarnationProbe: ProcessIncarnationProbe = { LocalRuntimeProcessIncarnation.current(pid: $0) }
+    ) async throws -> (endpoint: LocalRuntimeEndpoint, verified: LocalRuntimeVerifiedProbe?) {
+        if let cached,
+           port == nil || cached.endpoint.port == port,
+           let liveIncarnation = incarnationProbe(Int(cached.incarnation.pid)),
+           liveIncarnation == cached.incarnation,
+           let liveToken = try? readToken(paths: paths),
+           liveToken == cached.endpoint.token,
+           let health = await healthProbe(cached.endpoint.port, liveToken),
+           health.has("serve.local") {
+            var ep = cached.endpoint
+            ep.health = health
+            return (ep, LocalRuntimeVerifiedProbe(endpoint: ep, incarnation: cached.incarnation))
+        }
+        let fresh = try await probe(
+            paths: paths,
+            runner: runner,
+            healthProbe: healthProbe,
+            port: port,
+            baseEnvironment: baseEnvironment
+        )
+        let snapshot: LocalRuntimeVerifiedProbe?
+        if let pid = fresh.status.serve?.pid,
+           let incarnation = incarnationProbe(pid) {
+            snapshot = LocalRuntimeVerifiedProbe(endpoint: fresh, incarnation: incarnation)
+        } else {
+            snapshot = nil
+        }
+        return (fresh, snapshot)
     }
 
     /// Read-only launch prewarm probe: checks whether the already-installed

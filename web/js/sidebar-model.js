@@ -311,9 +311,12 @@ export function agentRows(wsId, managed = [], terminals = [], now = Date.now()) 
   // Rows stay in the order the user created them (U172): oldest first, a new
   // Agent at the end. No state pins a row to the top; the row's own state mark
   // and ⌃⌘J / ⌃⌥Space (D81) point at the ones that need the user.
-  const time = (r) => Date.parse(r.createdAt) || 0;
-  return [...byTerminal.values()].sort((a, b) =>
-    (time(a) - time(b))
+  const rows = [...byTerminal.values()];
+  if (rows.length <= 1) return rows;
+  const createdMs = new Map();
+  for (const r of rows) createdMs.set(r, Date.parse(r.createdAt) || 0);
+  return rows.sort((a, b) =>
+    (createdMs.get(a) - createdMs.get(b))
     || a.titleSource.localeCompare(b.titleSource, 'zh-CN'));
 }
 
@@ -380,10 +383,20 @@ export function rowTitle(item, cli = (s) => s) {
 // FT67-02: terminal id → the suffix that tells same-titled Agents of one
 // workspace apart (name-tags.js). clock renders a start time as HH:MM.
 export function agentNameTags(wsId, rows, { cli = (s) => s, clock = () => '' } = {}) {
-  return nameTags(rows.map((r) => ({
-    key: r.terminalId, group: wsId, title: rowTitle(r, cli), place: contextName(r.context),
-    cli: cli(r.profile || r.engine) || '', time: ZERO(r.createdAt) ? '' : clock(r.createdAt),
-  })));
+  if (rows.length <= 1) return new Map();
+  const titles = rows.map((r) => rowTitle(r, cli));
+  const counts = new Map();
+  for (const t of titles) counts.set(t, (counts.get(t) || 0) + 1);
+  let hasDup = false;
+  for (const n of counts.values()) if (n > 1) { hasDup = true; break; }
+  if (!hasDup) return new Map();
+  return nameTags(rows.map((r, i) => {
+    const dup = counts.get(titles[i]) > 1;
+    return {
+      key: r.terminalId, group: wsId, title: titles[i], place: dup ? contextName(r.context) : '',
+      cli: dup ? (cli(r.profile || r.engine) || '') : '', time: dup && !ZERO(r.createdAt) ? clock(r.createdAt) : '',
+    };
+  }));
 }
 
 // FT137-02: the same suffixes keyed by run, for the places that name an

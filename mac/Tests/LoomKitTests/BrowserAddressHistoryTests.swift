@@ -182,4 +182,142 @@ final class BrowserAddressHistoryTests: XCTestCase {
         XCTAssertEqual(Set(result.prefs.entries.map(\.url)), ["https://notcorp.example/c", "https://example.com/d"])
         XCTAssertEqual(prefs.removing(domains: ["nothing.example"]).removed, 0)
     }
+
+    func testHistoryCacheSuggestsIdenticallyWithoutRepeatedDecodesAndInvalidatesOnExternalChange() {
+        let suite = "loom.browser.history.cache." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let host = UUID()
+        var seeded = BrowserVisitPrefs()
+        for i in 0..<BrowserVisitPrefs.maxEntries {
+            seeded.record(url: "https://app-\(i).example.com/path/\(i)", title: "Service \(i)", at: Double(i + 1))
+        }
+        seeded.record(url: "https://www.console.example.com/dash", title: "Console Home", at: 2000)
+        seeded.record(url: "https://www.console.example.com/dash", title: "Console Home", at: 2001)
+        let settings = BrowserHistorySettings(host: host, defaults: defaults)
+        settings.visits = seeded
+
+        let cache = BrowserHistoryCache(host: host, defaults: defaults, writeDelay: 0.05)
+        let tabs = [BrowserAddressSuggest.Item(url: "https://console.example.com/live", title: "Live Tab", source: .tab)]
+        let rawHistory = seeded.entries.map {
+            BrowserAddressSuggest.Item(url: $0.url, title: $0.title, source: .history, visits: $0.visits, lastVisited: $0.lastVisited)
+        }
+
+        // Multiple queries reuse the single in-memory decode and match BrowserAddressSuggest.candidates identically.
+        for q in ["console", "app-99", "service 500", "example.com"] {
+            let expected = BrowserAddressSuggest.candidates(query: q, tabs: tabs, history: rawHistory)
+            let actual = cache.suggest(query: q, tabs: tabs)
+            XCTAssertEqual(actual, expected, "query \(q)")
+        }
+        XCTAssertEqual(cache.decodeCount, 1, "repeated queries must perform zero additional JSON decodes")
+
+        // record and updateTitle update in-memory state immediately and flush to UserDefaults.
+        cache.record(url: "https://fresh.example.com/run", title: "", at: 3000)
+        XCTAssertTrue(cache.updateTitle(url: "https://fresh.example.com/run", title: "Fresh Page"))
+        XCTAssertEqual(cache.suggest(query: "fresh", tabs: []).first?.title, "Fresh Page")
+        cache.flushSync()
+        XCTAssertTrue(settings.visits.entries.contains { $0.url == "https://fresh.example.com/run" && $0.title == "Fresh Page" })
+
+        // External DomainCleanup mutation invalidates the cache immediately.
+        let filtered = settings.visits.removing(domains: ["fresh.example.com"])
+        settings.visits = filtered.prefs
+        XCTAssertTrue(cache.suggest(query: "fresh", tabs: []).isEmpty, "external purge must invalidate cached history")
+        XCTAssertEqual(cache.decodeCount, 2)
+
+        // External removeAll invalidates the cache too.
+        settings.removeAll()
+        XCTAssertTrue(cache.suggest(query: "console", tabs: []).isEmpty)
+        XCTAssertEqual(cache.decodeCount, 3)
+    }
+
+    func testNotificationNameUsesArgoPrefix() {
+        XCTAssertEqual(BrowserHistorySettings.didChangeNotification.rawValue, "Argo.BrowserHistorySettings.didChange")
+    }
+
+    func testDomainPurgeFlushesAndDropsBufferedHistoryBeforeDebounceFires() throws {
+        let suite = "loom.browser.history.purge.buffered." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let host = UUID()
+        let settings = BrowserHistorySettings(host: host, defaults: defaults)
+        let writeQueue = DispatchQueue(label: "test.history.buffered.\(host.uuidString)")
+        let cache = BrowserHistoryCache(host: host, defaults: defaults, writeQueue: writeQueue, writeDelay: 0.25)
+
+        // Buffer visits inside the 250ms debounce window without flushing to UserDefaults yet.
+        cache.record(url: "https://corp.internal/secret", title: "Secret", at: 100)
+        cache.record(url: "https://public.example.com/ok", title: "Public", at: 101)
+        XCTAssertEqual(cache.suggest(query: "corp", tabs: []).count, 1)
+
+        // DomainPurge reads settings.visits (which flushes active caches first),
+        // removes matching domains, and writes back or invalidates caches.
+        let purged = settings.visits.removing(domains: ["corp.internal"])
+        XCTAssertEqual(purged.removed, 1)
+        settings.visits = purged.prefs
+        XCTAssertTrue(cache.suggest(query: "corp", tabs: []).isEmpty)
+        XCTAssertEqual(cache.suggest(query: "public", tabs: []).map(\.url), ["https://public.example.com/ok"])
+
+        // Wait past the 250ms debounce window so any uncancelled work item would have executed.
+        Thread.sleep(forTimeInterval: 0.35)
+        writeQueue.sync {}
+        XCTAssertEqual(settings.visits.entries.map(\.url), ["https://public.example.com/ok"])
+        XCTAssertTrue(cache.suggest(query: "corp", tabs: []).isEmpty)
+
+        // Even when removed == 0 on disk, invalidateCaches() bumps version and invalidates active caches.
+        let beforeCount = cache.decodeCount
+        let beforeVer = settings.storageVersion
+        let noMatch = settings.visits.removing(domains: ["absent.invalid"])
+        XCTAssertEqual(noMatch.removed, 0)
+        settings.invalidateCaches()
+        XCTAssertNotEqual(settings.storageVersion, beforeVer)
+        XCTAssertEqual(cache.suggest(query: "public", tabs: []).map(\.url), ["https://public.example.com/ok"])
+        XCTAssertEqual(cache.decodeCount, beforeCount + 1)
+
+        // Verify DomainPurge.perform invalidates cached history even when removed == 0 on disk.
+        let purgeSource = try LoomSource.read("DomainCleanup/Purge.swift")
+        XCTAssertTrue(purgeSource.contains("let visits = history.visits.removing(domains: domains)"))
+        XCTAssertTrue(purgeSource.contains("else { history.invalidateCaches() }"))
+    }
+
+    func testStaleBackgroundWriteCannotResurrectPurgedOrDeletedHistory() throws {
+        let suite = "loom.browser.history.race." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let host = UUID()
+        let settings = BrowserHistorySettings(host: host, defaults: defaults)
+        let writeQueue = DispatchQueue(label: "test.history.race.\(host.uuidString)")
+        let cache = BrowserHistoryCache(host: host, defaults: defaults, writeQueue: writeQueue, writeDelay: 0)
+
+        // 1. Suspended writeQueue deterministically models persistIfCurrent running after removeAll().
+        writeQueue.suspend()
+        cache.record(url: "https://corp.internal/secret", title: "Secret", at: 100)
+        let preDeleteVersion = settings.storageVersion
+        settings.removeAll()
+        writeQueue.resume()
+        writeQueue.sync {}
+
+        XCTAssertTrue(settings.visits.entries.isEmpty, "stale debounced write must not resurrect deleted host history")
+        XCTAssertTrue(cache.suggest(query: "corp", tabs: []).isEmpty)
+
+        // 2. Even if an in-flight write already captured data before removeAll / visits= / removeDomains,
+        //    the shared storage lock + version check rejects it atomically.
+        var stale = BrowserVisitPrefs()
+        stale.record(url: "https://corp.internal/secret", title: "Secret", at: 200)
+        let staleData = try JSONEncoder().encode(stale)
+        XCTAssertFalse(settings.writeEncodedIfUnchanged(staleData, expectedVersion: preDeleteVersion))
+        XCTAssertTrue(settings.visits.entries.isEmpty)
+
+        var kept = BrowserVisitPrefs()
+        kept.record(url: "https://public.example.com/ok", title: "OK", at: 201)
+        let beforeOverwriteVersion = settings.storageVersion
+        settings.visits = kept
+        XCTAssertFalse(settings.writeEncodedIfUnchanged(staleData, expectedVersion: beforeOverwriteVersion))
+        XCTAssertEqual(settings.visits.entries.map(\.url), ["https://public.example.com/ok"])
+
+        // 3. cache.removeAll() advances storageVersion so subsequent visits on the same cache persist.
+        cache.removeAll()
+        XCTAssertTrue(settings.visits.entries.isEmpty)
+        cache.record(url: "https://after.example.com/new", title: "After", at: 300)
+        cache.flushSync()
+        XCTAssertEqual(settings.visits.entries.map(\.url), ["https://after.example.com/new"])
+    }
 }

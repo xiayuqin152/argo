@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -86,5 +87,87 @@ func TestWatchUnavailableRefusesOnlyTheSubscription(t *testing.T) {
 	}
 	if c.Closed() {
 		t.Fatal("the window socket closed with the watch refusal")
+	}
+}
+
+func TestWatchTruncatedInvalidatesGitStatusCacheOnResubscribe(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	old := watch.MaxWatches
+	watch.MaxWatches = 3 // git dir + branch ref dir + checkout; src is unwatched
+	t.Cleanup(func() { watch.MaxWatches = old })
+	e := newEnv(t)
+	a, _ := e.repos()
+	id := e.workspace(a)
+	query := "?ws=" + id + "&roots=" + url.QueryEscape(a)
+
+	open := func() *feedConn {
+		t.Helper()
+		return e.feed(t, "watch", id, map[string]any{"roots": []string{a}})
+	}
+	conn1 := open()
+	defer conn1.CloseNow()
+
+	var status []indexStatusView
+	eventually(t, "truncation visible and git watch ready", func() bool {
+		e.api(http.MethodGet, "/api/index/status"+query, nil, &status)
+		return len(status) == 1 && status[0].Truncated && status[0].Error != "" && e.s.watches.Watching(a)
+	})
+
+	// Prime /api/git/status cache while clean.
+	var gitSt []repoStatus
+	e.api(http.MethodGet, "/api/git/status"+query, nil, &gitSt)
+	if len(gitSt) != 1 || len(gitSt[0].Files) != 0 {
+		t.Fatalf("initial clean status = %+v", gitSt)
+	}
+	e.s.gitCache.mu.Lock()
+	ent := e.s.gitCache.roots[a]
+	cachedClean := ent != nil && ent.cached != nil
+	e.s.gitCache.mu.Unlock()
+	if !cachedClean {
+		t.Fatal("expected /api/git/status to cache clean truncated root")
+	}
+
+	// Write an unstaged file inside the unwatched src/ subdirectory (no git metadata change).
+	unwatched := filepath.Join(a, "src", "unwatched_edit.go")
+	write(t, unwatched, "package p\nfunc UnwatchedEdit() {}\n")
+
+	// Close conn1 and re-open watch subscription while root a stays in watch.Hub's recent list
+	// (Watching(a) remains true, but Status(a).Truncated is true).
+	conn1.Close(websocket.StatusNormalClosure, "")
+	if !e.s.watches.Watching(a) {
+		t.Fatal("expected root a to stay watched in recent list across resubscribe")
+	}
+	conn2 := open()
+	defer conn2.CloseNow()
+	// Wait for the initial {type:"git", root:a} frame sent after watchFeed.Open
+	// invalidates s.gitCache for the truncated root.
+	readCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, frame, err := conn2.Read(readCtx)
+	if err != nil {
+		t.Fatalf("read initial git frame on resubscribe: %v", err)
+	}
+	var ev watch.Event
+	if err := json.Unmarshal(frame, &ev); err != nil || ev.Type != "git" || ev.Root != a {
+		t.Fatalf("unexpected initial watch frame: %s (%v)", frame, err)
+	}
+
+	// watchFeed.Open must have invalidated s.gitCache for truncated root a.
+	var after []repoStatus
+	e.api(http.MethodGet, "/api/git/status"+query, nil, &after)
+	if len(after) != 1 {
+		t.Fatalf("status after resubscribe = %+v", after)
+	}
+	found := false
+	for _, f := range after[0].Files {
+		if f.Path == unwatched {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("stale git status cache survived resubscribe on truncated root: %+v", after[0].Files)
 	}
 }

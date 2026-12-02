@@ -2,7 +2,6 @@ package server
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"sort"
@@ -75,11 +74,23 @@ type taskRowCheck struct {
 type taskIndex struct {
 	mu    sync.Mutex
 	known map[string]taskEntry
-	where map[string]bool // workspace roots + task directories → inside
+	where map[taskWhereKey]bool // workspace roots + task directories → inside
+}
+
+type taskMetaStamp struct {
+	ino  uint64
+	size int64
+	mod  int64
+}
+
+type taskWhereKey struct {
+	wsKey   string
+	workdir string
+	repo    string
 }
 
 type taskEntry struct {
-	stamp string
+	stamp taskMetaStamp
 	meta  providers.TaskMeta
 }
 
@@ -116,9 +127,15 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 		return nil, nil, err
 	}
 	x.mu.Lock()
-	defer x.mu.Unlock()
+	snapshot := make(map[string]taskEntry, len(x.known))
+	for id, entry := range x.known {
+		snapshot[id] = entry
+	}
+	x.mu.Unlock()
+
 	now := time.Now()
-	next := make(map[string]taskEntry, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	var updated map[string]taskEntry
 	var out []providers.TaskMeta
 	var broken []string
 	for _, e := range entries {
@@ -126,8 +143,8 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 			continue
 		}
 		id := e.Name()
-		if entry, ok := x.known[id]; ok && old(entry.meta, now) {
-			next[id] = entry // finished long ago: not read, not listed
+		if entry, ok := snapshot[id]; ok && old(entry.meta, now) {
+			seen[id] = struct{}{} // finished long ago: not read, not listed
 			continue
 		}
 		path, err := providers.TaskFile(id, "meta.json")
@@ -138,8 +155,11 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 		if err != nil {
 			continue // being created
 		}
-		stamp := fmt.Sprintf("%d/%d/%d", info.Sys().(*syscall.Stat_t).Ino, info.Size(), info.ModTime().UnixNano())
-		entry, ok := x.known[id]
+		stamp := taskMetaStamp{size: info.Size(), mod: info.ModTime().UnixNano()}
+		if sys, ok := info.Sys().(*syscall.Stat_t); ok && sys != nil {
+			stamp.ino = uint64(sys.Ino)
+		}
+		entry, ok := snapshot[id]
 		if !ok || entry.stamp != stamp {
 			meta, err := providers.ReadTask(id)
 			if err != nil {
@@ -147,22 +167,46 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 				continue
 			}
 			entry = taskEntry{stamp: stamp, meta: meta}
+			if updated == nil {
+				updated = map[string]taskEntry{}
+			}
+			updated[id] = entry
 		}
-		next[id] = entry
+		seen[id] = struct{}{}
 		if !old(entry.meta, now) {
 			out = append(out, entry.meta)
 		}
 	}
-	x.known = next
+	x.mu.Lock()
+	if x.known == nil && len(updated) > 0 {
+		x.known = make(map[string]taskEntry, len(seen))
+	}
+	for id, entry := range updated {
+		x.known[id] = entry
+	}
+	for id := range x.known {
+		if _, ok := seen[id]; !ok {
+			delete(x.known, id)
+		}
+	}
+	x.mu.Unlock()
 	return out, broken, nil
+}
+
+func workspaceLocationKey(ws workspace.Workspace) string {
+	return strings.Join(ws.Paths(), "\x00")
 }
 
 // inWorkspace is taskInWorkspace, cached by the workspace's roots and the
 // task's directories.
 func (x *taskIndex) inWorkspace(ws workspace.Workspace, t providers.TaskMeta) bool {
-	key := strings.Join(ws.Paths(), "\x00") + "\x01" + t.Workdir
+	return x.inWorkspaceWithKey(ws, workspaceLocationKey(ws), t)
+}
+
+func (x *taskIndex) inWorkspaceWithKey(ws workspace.Workspace, wsKey string, t providers.TaskMeta) bool {
+	key := taskWhereKey{wsKey: wsKey, workdir: t.Workdir}
 	if t.Worktree != nil {
-		key += "\x01" + t.Worktree.Repo
+		key.repo = t.Worktree.Repo
 	}
 	x.mu.Lock()
 	in, ok := x.where[key]
@@ -173,7 +217,7 @@ func (x *taskIndex) inWorkspace(ws workspace.Workspace, t providers.TaskMeta) bo
 	in = taskInWorkspace(ws, t)
 	x.mu.Lock()
 	if x.where == nil || len(x.where) > 8192 {
-		x.where = map[string]bool{}
+		x.where = map[taskWhereKey]bool{}
 	}
 	x.where[key] = in
 	x.mu.Unlock()
@@ -226,8 +270,9 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		return tasks[i].Created.After(tasks[j].Created)
 	})
 	rows, more := []taskRow{}, 0
+	wsKey := workspaceLocationKey(ws)
 	for _, t := range tasks {
-		if !s.tasks.inWorkspace(ws, t) {
+		if !s.tasks.inWorkspaceWithKey(ws, wsKey, t) {
 			continue
 		}
 		if len(rows) == maxTaskRows {

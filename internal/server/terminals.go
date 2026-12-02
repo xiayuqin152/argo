@@ -676,6 +676,10 @@ const agentLoadingText = "正在读取"
 // whose first transcript read has not finished by wait is returned as 「正在读取」
 // instead of making the listing wait for it.
 func (s *Server) terminalViewCached(info ptyd.Info, cache *setupSummaryCache, wait time.Time) terminalView {
+	return s.terminalViewCachedWithPID(info, 0, cache, wait)
+}
+
+func (s *Server) terminalViewCachedWithPID(info ptyd.Info, pid int, cache *setupSummaryCache, wait time.Time) terminalView {
 	if info.External && info.WS == "" {
 		info = s.resolveExternalTerminal(info, "")
 	}
@@ -712,7 +716,7 @@ func (s *Server) terminalViewCached(info ptyd.Info, cache *setupSummaryCache, wa
 		}
 		if !s.agents.ensureLoadedBy(m.Run, wait) {
 			a.View = state.View{Text: agentLoadingText}
-		} else if team, err := s.agents.team(m.Run, info.ID); err == nil {
+		} else if team, _, err := s.agents.teamWithInfo(m.Run, info.ID, &info, pid, false); err == nil {
 			if !v.Pinned {
 				v.Title = team.Title
 			}
@@ -760,7 +764,7 @@ func (s *Server) terminalViewCached(info ptyd.Info, cache *setupSummaryCache, wa
 func (s *Server) listTerminals(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	ws, ctxName := q.Get("ws"), q.Get("context")
-	list, err := s.PTY.List()
+	list, pid, err := s.PTY.ListWithPID()
 	if err != nil {
 		fail(w, err)
 		return
@@ -784,7 +788,7 @@ func (s *Server) listTerminals(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if (ws == "" || info.WS == ws) && (!q.Has("context") || info.Context == ctxName) {
-			out = append(out, s.terminalViewCached(info, setupCache, wait))
+			out = append(out, s.terminalViewCachedWithPID(info, pid, setupCache, wait))
 		}
 	}
 	s.remotes.keep(alive)

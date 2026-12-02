@@ -1074,8 +1074,10 @@ type terminal struct {
 	autoTitle     string
 	pinned        bool       // renamed by the user; OSC titles no longer apply
 	removing      bool       // guarded by server.mu
-	cond          *sync.Cond // on mu: output, acknowledgements, clients leaving
+	cond          *sync.Cond // on mu: awaitViewer state changes
 	readerWaiting bool       // readLoop waits for flow-controlled clients
+	readerNotify  chan struct{}
+	mayStop       atomic.Bool
 	replay        *ring
 	outputTimes   outputTimes
 	vt            *vt
@@ -1289,8 +1291,12 @@ func (t *terminal) readLoop() {
 	}
 	buf := make([]byte, frameMax)
 	firstChunk := true
+	needWait := true
 	for {
-		t.waitReaders()
+		if needWait || t.outputPaused.Load() || t.mayStop.Swap(false) {
+			t.waitReaders()
+			needWait = false
+		}
 		n, err := sess.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
@@ -1309,7 +1315,8 @@ func (t *terminal) readLoop() {
 			if t.vt.hasBell {
 				t.bellAt = now
 			}
-			t.vt.Prune(t.replay.Start())
+			start := t.replay.Start()
+			t.vt.Prune(start)
 			cdDone := false
 			if t.vt.cwd != "" && t.vt.cwd != t.oscCwd {
 				t.oscCwd, cdDone = t.vt.cwd, true
@@ -1319,7 +1326,7 @@ func (t *terminal) readLoop() {
 				marks = []oscMark{{kind: 'A', off: t.replay.End(), cwd: t.vt.lastCwd}}
 			}
 			failures := t.applyMarksAtLocked(marks, now)
-			t.blocks.prune(t.replay.Start())
+			t.blocks.prune(start)
 			title, changed := t.vt.title, false
 			if t.vt.hasTitle && !t.pinned && title != "" {
 				if sig := titleSignature(title); sig != t.titleSig {
@@ -1329,12 +1336,32 @@ func (t *terminal) readLoop() {
 				}
 			}
 			end := t.replay.End()
-			needPauseSync := t.allStoppedLocked()
-			if len(t.clients) > 0 || t.viewer != nil {
-				t.cond.Broadcast()
+			allStopped := false
+			if !t.closedClients {
+				hasActiveFlow := false
+				hasStoppedFlow := false
+				for c := range t.clients {
+					if c.gone {
+						continue
+					}
+					if c.flow && !c.stalled {
+						if !c.blocked && end-c.pos < ReplaySize/2 {
+							hasActiveFlow = true
+						} else {
+							hasStoppedFlow = true
+						}
+					}
+					if !c.blocked && (!c.coalescing || end-c.pos >= frameMax || len(c.events) > 0 || c.resync || c.awaitBoundary || c.pos < start) {
+						c.signalLocked()
+					}
+				}
+				allStopped = hasStoppedFlow && !hasActiveFlow
+			} else {
+				t.signalAllClientsLocked()
 			}
 			t.mu.Unlock()
-			if needPauseSync {
+			needWait = allStopped
+			if allStopped {
 				t.syncOutputPaused()
 			}
 			if t.trust != nil {
@@ -1400,6 +1427,9 @@ func (t *terminal) recordExitLocked(code int) {
 	if t.outputDone {
 		t.queueLocked(t.outputEndEventLocked())
 	}
+	if t.viewer != nil {
+		t.cond.Broadcast()
+	}
 }
 
 func (t *terminal) finishOutput(readErr error) {
@@ -1423,7 +1453,10 @@ func (t *terminal) finishOutput(readErr error) {
 	} else if !t.meta.Alive {
 		t.queueLocked(t.outputEndEventLocked())
 	}
-	t.cond.Broadcast()
+	t.signalAllClientsLocked()
+	if t.viewer != nil {
+		t.cond.Broadcast()
+	}
 }
 
 func (t *terminal) outputEndEventLocked() Event {
@@ -1438,11 +1471,33 @@ func (t *terminal) outputEndEventLocked() Event {
 // hangup cannot do it later (the id may name another group by then).
 func (t *terminal) endGroup() {
 	pid := t.meta.PID
+	if pid <= 0 {
+		return
+	}
 	if syscall.Kill(-pid, 0) != nil {
 		return
 	}
 	syscall.Kill(-pid, syscall.SIGHUP)
-	time.AfterFunc(killGrace, func() { syscall.Kill(-pid, syscall.SIGKILL) })
+	grace := killGrace
+	go func() {
+		deadline := time.Now().Add(grace)
+		for {
+			if syscall.Kill(-pid, 0) != nil {
+				return
+			}
+			if !time.Now().Before(deadline) {
+				syscall.Kill(-pid, syscall.SIGKILL)
+				return
+			}
+			step := 50 * time.Millisecond
+			if rem := time.Until(deadline); rem < step {
+				step = rem
+			}
+			if step > 0 {
+				time.Sleep(step)
+			}
+		}
+	}()
 }
 
 // hangup sends SIGHUP to the process group, then SIGKILL after killGrace.
@@ -1533,7 +1588,11 @@ func (t *terminal) close() {
 			t.mu.Unlock()
 		})
 	}
-	t.cond.Broadcast()
+	t.signalAllClientsLocked()
+	t.signalReaderLocked()
+	if t.viewer != nil {
+		t.cond.Broadcast()
+	}
 	t.mu.Unlock()
 	t.resetScreen()
 }
@@ -1545,8 +1604,12 @@ func (t *terminal) detach(c *client) {
 	t.mu.Lock()
 	t.dropLocked(c)
 	delete(t.clients, c)
+	t.signalReaderLocked()
+	needPauseSync := c.flow || t.outputPaused.Load()
 	t.mu.Unlock()
-	t.syncOutputPaused()
+	if needPauseSync {
+		t.syncOutputPaused()
+	}
 }
 
 // inputQueueLen bounds the frames of attached clients waiting for the PTY.

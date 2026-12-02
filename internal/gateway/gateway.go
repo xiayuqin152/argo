@@ -33,6 +33,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -237,9 +238,10 @@ func (g *Gateway) serve() {
 			continue
 		}
 		ip := remoteIP(raw)
+		key := ipKey(ip)
 		now := g.o.Now()
-		known := g.known.has(ip, now)
-		banned := g.limit.banned(ip, now)
+		known := g.known.hasKey(key, now)
+		banned := g.limit.bannedKey(key, now)
 		if banned && !known {
 			// A banned stranger gets no TLS handshake and no header read:
 			// it costs one accept and one close, and takes no pre-auth slot.
@@ -250,7 +252,7 @@ func (g *Gateway) serve() {
 		// Whatever happens next, a connection that has not authenticated
 		// within headerTimeout is cut (TLS handshake included).
 		raw.SetDeadline(time.Now().Add(headerTimeout))
-		release, ok := g.gate.acquire(ip, known)
+		release, ok := g.gate.acquireKey(key, known)
 		if !ok {
 			// The Mac only sees a connection that closes during its TLS
 			// handshake; say why here, since nothing else will.
@@ -261,7 +263,7 @@ func (g *Gateway) serve() {
 		g.wg.Add(1)
 		go func() {
 			defer g.wg.Done()
-			g.handle(raw, ip, banned, release)
+			g.handle(raw, ip, key, banned, release)
 		}()
 	}
 }
@@ -346,25 +348,87 @@ const (
 	CodeState       = "state_incompatible"
 )
 
+var headerReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, maxHeader)
+	},
+}
+
+var okReplyLine = []byte("{\"ok\":true}\n")
+
 // stream is one authenticated connection after its header.
 type stream struct {
 	net.Conn     // *tls.Conn
 	r            *bufio.Reader
+	rPooled      bool
+	rmu          sync.Mutex
+	directRead   atomic.Bool
+	firstByte    byte
+	hasFirst     bool
 	g            *Gateway
 	device       string
 	once         sync.Once
 	serverClosed bool // guarded by g.mu; revoke closes before a reader can report its cause
 }
 
-func (s *stream) Read(p []byte) (int, error) {
+func (s *stream) releaseReaderLocked() {
 	if s.r != nil {
-		if s.r.Buffered() > 0 {
-			return s.r.Read(p)
+		if s.rPooled {
+			s.r.Reset(nil)
+			headerReaderPool.Put(s.r)
+			s.rPooled = false
 		}
-		// Header bytes are fully drained; release the 64 KiB bufio.Reader so
-		// subsequent tunnel reads go straight from TLS to the copy buffer.
 		s.r = nil
 	}
+	if !s.hasFirst {
+		s.directRead.Store(true)
+	}
+}
+
+func (s *stream) releaseReader() {
+	s.rmu.Lock()
+	s.releaseReaderLocked()
+	s.rmu.Unlock()
+}
+
+func (s *stream) Read(p []byte) (int, error) {
+	if s.directRead.Load() {
+		return s.Conn.Read(p)
+	}
+	s.rmu.Lock()
+	if s.hasFirst {
+		if len(p) == 0 {
+			s.rmu.Unlock()
+			return 0, nil
+		}
+		p[0] = s.firstByte
+		s.hasFirst = false
+		if s.r == nil {
+			s.directRead.Store(true)
+		}
+		s.rmu.Unlock()
+		return 1, nil
+	}
+	if s.r != nil {
+		if s.r.Buffered() > 0 {
+			if len(p) == 0 {
+				s.rmu.Unlock()
+				return 0, nil
+			}
+			n, err := s.r.Read(p)
+			if s.r.Buffered() == 0 {
+				// Header bytes are fully drained; return the 64 KiB bufio.Reader
+				// to the pool so subsequent tunnel reads go straight from TLS.
+				s.releaseReaderLocked()
+			}
+			s.rmu.Unlock()
+			return n, err
+		}
+		s.releaseReaderLocked()
+	} else {
+		s.directRead.Store(true)
+	}
+	s.rmu.Unlock()
 	return s.Conn.Read(p)
 }
 
@@ -376,8 +440,14 @@ func (s *stream) Close() error {
 		s.g.mu.Lock()
 		delete(s.g.streams, s)
 		s.g.mu.Unlock()
+		s.releaseReader()
 	})
 	return s.Conn.Close()
+}
+
+func (s *stream) replyOK() error {
+	_, err := s.Conn.Write(okReplyLine)
+	return err
 }
 
 func (s *stream) reply(v map[string]any) error {
@@ -472,7 +542,7 @@ func (g *Gateway) Unban(address string) error {
 // shared address cannot lock the paired Mac out, and a revoked device gets
 // the definite CodeAuth the Mac stops retrying on (on a banned address no
 // remaining device uses, it is closed at accept until the ban ends).
-func (g *Gateway) handle(raw net.Conn, ip string, banned bool, release func()) {
+func (g *Gateway) handle(raw net.Conn, ip, ipkey string, banned bool, release func()) {
 	defer release()
 	tc := tls.Server(raw, g.tlsConf)
 	tc.SetDeadline(time.Now().Add(headerTimeout))
@@ -481,17 +551,20 @@ func (g *Gateway) handle(raw net.Conn, ip string, banned bool, release func()) {
 	cancel()
 	if err != nil {
 		now := g.o.Now()
-		if !g.known.has(ip, now) && g.limit.failTLS(ip, now) {
+		if !g.known.hasKey(ipkey, now) && g.limit.failTLS(ip, now) {
 			g.o.Logf("gateway: %s banned for %s after repeated failed TLS handshakes", ip, BanTime)
 		}
 		g.refuse(ip, RefusalTLS, "TLS handshake failed", now)
 		tc.Close()
 		return
 	}
-	s := &stream{Conn: tc, r: bufio.NewReaderSize(tc, maxHeader), g: g}
+	br := headerReaderPool.Get().(*bufio.Reader)
+	br.Reset(tc)
+	s := &stream{Conn: tc, r: br, rPooled: true, g: g}
 	g.mu.Lock()
 	if g.ctx.Err() != nil {
 		g.mu.Unlock()
+		s.releaseReader()
 		tc.Close()
 		return
 	}
@@ -513,6 +586,9 @@ func (g *Gateway) handle(raw net.Conn, ip string, banned bool, release func()) {
 		s.Close()
 		return
 	}
+	if s.r.Buffered() == 0 {
+		s.releaseReader()
+	}
 	if h.V != Protocol {
 		s.reply(map[string]any{"ok": false, "code": CodeVersion, "error": fmt.Sprintf("网关协议版本 %d 不支持（支持 %d）", h.V, Protocol), "versions": []int{Protocol}})
 		s.Close()
@@ -526,6 +602,17 @@ func (g *Gateway) handle(raw net.Conn, ip string, banned bool, release func()) {
 		}
 		g.handlePair(s, h, ip)
 		return
+	}
+	// Tag s.device before Verify so Revoke never misses this stream without
+	// ever holding g.mu across disk I/O in devices.Verify:
+	// - If Revoke walked g.streams before we set s.device, it already removed
+	//   the device from devices.json before unlocking g.mu, so Verify sees it.
+	// - If Revoke walks g.streams after we set s.device, it marks s.serverClosed
+	//   and closes s.Conn, which we observe under g.mu below before proceeding.
+	if h.Device != "" {
+		g.mu.Lock()
+		s.device = h.Device
+		g.mu.Unlock()
 	}
 	dev, ok, err := g.devices.Verify(h.Device, h.Token)
 	if err != nil {
@@ -547,29 +634,29 @@ func (g *Gateway) handle(raw net.Conn, ip string, banned bool, release func()) {
 	}
 	if g.o.afterVerify != nil {
 		g.o.afterVerify()
+		_, still, verifyErr := g.devices.Verify(h.Device, h.Token)
+		if verifyErr != nil {
+			s.fail(CodeFailed, "远程暂时读不了设备表，请稍后重试")
+			g.o.Logf("gateway: %s re-reading the device table: %v", ip, verifyErr)
+			s.Close()
+			return
+		}
+		if !still {
+			s.fail(CodeAuth, "设备凭据无效或已撤销，请重新配对")
+			s.Close()
+			return
+		}
 	}
-	// Revoke removes the device first and then closes the streams tagged with
-	// it. Tagging and re-checking under g.mu closes the window between Verify
-	// and the tag: either Revoke already removed the device (seen here) or it
-	// has not yet walked the streams (it will find this one).
-	// The address becomes known under the same lock, so a Revoke either
-	// came first (still is false) or removes it afterwards.
 	g.mu.Lock()
-	s.device = dev.ID
-	_, still, verifyErr := g.devices.Verify(h.Device, h.Token)
+	revoked := s.serverClosed
 	now := g.o.Now()
-	newAddr := verifyErr == nil && still && !g.known.hasDevice(ip, dev.ID, now)
-	if verifyErr == nil && still {
-		g.known.add(ip, dev.ID, now)
+	var newAddr bool
+	if !revoked {
+		newAddr = !g.known.hasDeviceKey(ipkey, dev.ID, now)
+		g.known.addKey(ipkey, dev.ID, now)
 	}
 	g.mu.Unlock()
-	if verifyErr != nil {
-		s.fail(CodeFailed, "远程暂时读不了设备表，请稍后重试")
-		g.o.Logf("gateway: %s re-reading the device table: %v", ip, verifyErr)
-		s.Close()
-		return
-	}
-	if !still {
+	if revoked {
 		s.fail(CodeAuth, "设备凭据无效或已撤销，请重新配对")
 		s.Close()
 		return
@@ -650,7 +737,7 @@ func (g *Gateway) pipeTo(s *stream, addr, op string) {
 		return
 	}
 	defer up.Close()
-	if err := s.reply(map[string]any{"ok": true}); err != nil {
+	if err := s.replyOK(); err != nil {
 		return
 	}
 	Pipe(g.ctx, s, up)

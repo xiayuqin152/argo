@@ -315,7 +315,9 @@ func (s *Service) httpFiles(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	c, err := s.resolve(r.Context(), top, specOf(r))
+	idxCache := &worktreeIndexCache{}
+	defer idxCache.close()
+	c, err := s.resolveWithCache(r.Context(), top, specOf(r), idxCache)
 	if err != nil {
 		fail(w, err)
 		return

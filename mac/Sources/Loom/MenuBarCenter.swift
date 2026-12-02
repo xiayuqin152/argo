@@ -20,6 +20,22 @@ final class MenuBarCenter: NSObject, NSMenuDelegate {
     /// `NSMenu.update()` can call the delegate again; never rebuild from
     /// inside an update loop.
     private var updatingMenu = false
+    /// Cached TCC permissions (AXIsProcessTrusted / CGPreflightScreenCaptureAccess)
+    /// refreshed on start, app activation, onboarding change, and menuNeedsUpdate
+    /// rather than making two synchronous Mach IPCs on every background refresh.
+    private var cachedAccessibility = false
+    private var cachedScreenRecording = false
+    private var permissionsLoaded = false
+    private var activeObserver: NSObjectProtocol?
+    private var permissionObserver: NSObjectProtocol?
+    private struct RenderedButtonKey: Equatable {
+        let symbol: String
+        let attentionBadge: Bool
+        let faultBadge: Bool
+        let foregroundEmphasis: Bool
+        let tooltip: String
+    }
+    private var lastRenderedButton: RenderedButtonKey?
 
     func start() {
         guard item == nil else { return }
@@ -29,6 +45,17 @@ final class MenuBarCenter: NSObject, NSMenuDelegate {
         menu.delegate = self
         item.menu = menu
         savedHosts = HostStore.shared.hosts
+        loadPermissions()
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.refreshPermissionsIfChanged() }
+        }
+        permissionObserver = NotificationCenter.default.addObserver(
+            forName: MacCapPermissions.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.refreshPermissionsIfChanged() }
+        }
         Overview.shared.onChange = { [weak self] in self?.refresh() }
         AppUpdateCenter.shared.onChange = { [weak self] in self?.refresh() }
         AppUpdateCenter.shared.start()
@@ -39,6 +66,7 @@ final class MenuBarCenter: NSObject, NSMenuDelegate {
         KeepAwakeCenter.shared.onChange = { [weak self] in self?.refresh() }
         hostObservation = HostStore.shared.$hosts.dropFirst().sink { [weak self] hosts in
             self?.savedHosts = hosts
+            AttentionCenter.shared.hostsOrderChanged(savedOrder: hosts.map(\.id))
             self?.refresh()
         }
         HostSessionCenter.shared.onChange = { [weak self] in self?.refresh() }
@@ -50,6 +78,12 @@ final class MenuBarCenter: NSObject, NSMenuDelegate {
         menu.cancelTracking()
         menuTracking = false
         AttentionCenter.shared.closePanel()
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+        activeObserver = nil
+        if let permissionObserver { NotificationCenter.default.removeObserver(permissionObserver) }
+        permissionObserver = nil
+        permissionsLoaded = false
+        lastRenderedButton = nil
         Overview.shared.onChange = nil
         AppUpdateCenter.shared.onChange = nil
         AppUpdateCenter.shared.stop()
@@ -114,32 +148,63 @@ final class MenuBarCenter: NSObject, NSMenuDelegate {
 
     private func refresh() {
         guard let button = item?.button else { return }
+        if !permissionsLoaded { loadPermissions() }
         let state = snapshot
         // Existing symbols retain Mac on/off feedback; a small attention dot
         // stays inside the square item, including while Mac work has priority.
         let symbol = state.iconSymbol(macEnabled: MacCapCenter.shared.anyEnabled)
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Argo")
-        if let image {
-            if state.needsAttentionBadge || state.needsHostFaultBadge {
-                button.image = badged(image, attention: state.needsAttentionBadge,
-                                      fault: state.needsHostFaultBadge)
-            } else {
-                image.isTemplate = true
-                button.image = image
-            }
-        }
-        button.title = ""
-        button.contentTintColor = state.emphasis == .foreground ? .systemOrange : nil
-        let permissions = "辅助功能\(MacCapPermissions.accessibility ? "已授权" : "未授权") · 屏幕录制\(MacCapPermissions.screenRecording ? "已授权" : "未授权")"
+        let permissions = "辅助功能\(cachedAccessibility ? "已授权" : "未授权") · 屏幕录制\(cachedScreenRecording ? "已授权" : "未授权")"
         let enabled = MacCapCenter.shared.anyEnabled ? "；Mac 能力已开启" : "；Mac 能力已关闭"
         let shortcuts = "；\(AttentionHotKey.display) 跳到下一个；\(MacCapHotKey.display) 全部关闭"
         let hotKey = MacCapHotKey.registered ? "" : "；全部关闭快捷键未注册，请使用菜单"
-        button.toolTip = state.tooltip + enabled + "；" + permissions + shortcuts + hotKey
-        button.setAccessibilityLabel(button.toolTip)
+        let tooltip = state.tooltip + enabled + "；" + permissions + shortcuts + hotKey
+        let key = RenderedButtonKey(
+            symbol: symbol,
+            attentionBadge: state.needsAttentionBadge,
+            faultBadge: state.needsHostFaultBadge,
+            foregroundEmphasis: state.emphasis == .foreground,
+            tooltip: tooltip
+        )
+        if key != lastRenderedButton {
+            let needsImage = lastRenderedButton == nil
+                || lastRenderedButton?.symbol != key.symbol
+                || lastRenderedButton?.attentionBadge != key.attentionBadge
+                || lastRenderedButton?.faultBadge != key.faultBadge
+            if needsImage,
+               let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Argo") {
+                if key.attentionBadge || key.faultBadge {
+                    button.image = badged(image, attention: key.attentionBadge,
+                                          fault: key.faultBadge)
+                } else {
+                    image.isTemplate = true
+                    button.image = image
+                }
+            }
+            button.title = ""
+            button.contentTintColor = key.foregroundEmphasis ? .systemOrange : nil
+            button.toolTip = tooltip
+            button.setAccessibilityLabel(tooltip)
+            lastRenderedButton = key
+        }
 
         if menuTracking, renderedState != state { syncMenu(state) }
         AppUpdateCenter.shared.connectionStateChanged()
         AppUpdateCenter.shared.agentsChanged()
+    }
+
+    @discardableResult
+    private func loadPermissions() -> Bool {
+        let ax = MacCapPermissions.accessibility
+        let sr = MacCapPermissions.screenRecording
+        let changed = !permissionsLoaded || ax != cachedAccessibility || sr != cachedScreenRecording
+        permissionsLoaded = true
+        cachedAccessibility = ax
+        cachedScreenRecording = sr
+        return changed
+    }
+
+    private func refreshPermissionsIfChanged() {
+        if loadPermissions() { refresh() }
     }
 
     /// Two independent marks share the 18 pt square: a dot for agent work and
@@ -167,6 +232,7 @@ final class MenuBarCenter: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === self.menu else { return }
+        loadPermissions()
         refresh()
         rebuildMenu(snapshot)
     }

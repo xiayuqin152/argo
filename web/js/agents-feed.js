@@ -18,7 +18,11 @@ export function agentEventsFeed(h) {
   const known = new Set();
   let state = '';
   const readNew = () => {
-    for (const id of h.workspaces()) if (!known.has(id)) { known.add(id); h.read(id); }
+    const added = [];
+    for (const id of h.workspaces()) if (!known.has(id)) { known.add(id); added.push(id); }
+    if (!added.length) return;
+    if (added.length > 1 && typeof h.readAll === 'function') h.readAll(added);
+    else for (const id of added) h.read(id);
   };
   const subscription = subscribeFeed('agents', '', {}, {
     core: h.core !== false, client: h.client,

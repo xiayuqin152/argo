@@ -325,11 +325,13 @@ func (e *allFailed) Error() string {
 }
 func (e *allFailed) Unwrap() []error { return append([]error{ErrAllFailed}, e.errs...) }
 
-// users includes the owner and waiters, so the entry can be removed only
-// after the last operation using this workspace's mutex has finished.
+// users includes the owner and waiters across both opMu and stateMu, so the
+// entry can be removed only after the last operation using this workspace has
+// finished. Lock order is strictly opMu -> stateMu; locksMu is always a leaf.
 type workspaceLock struct {
-	mu    sync.Mutex
-	users int
+	opMu    sync.Mutex
+	stateMu sync.Mutex
+	users   int
 }
 
 // New creates the service, its state directory and the settings file.
@@ -568,10 +570,33 @@ func (s *Service) lock(wsID string) func() {
 	}
 	l.users++
 	s.locksMu.Unlock()
-	l.mu.Lock()
+	l.opMu.Lock()
 	return func() {
 		s.locksMu.Lock()
-		l.mu.Unlock()
+		l.opMu.Unlock()
+		l.users--
+		if l.users == 0 {
+			delete(s.locks, wsID)
+		}
+		s.locksMu.Unlock()
+	}
+}
+
+// lockState serializes only state-file loads/rejects/writes for one workspace
+// so List/Get never block behind multi-second git snapshots held under opMu.
+func (s *Service) lockState(wsID string) func() {
+	s.locksMu.Lock()
+	l := s.locks[wsID]
+	if l == nil {
+		l = &workspaceLock{}
+		s.locks[wsID] = l
+	}
+	l.users++
+	s.locksMu.Unlock()
+	l.stateMu.Lock()
+	return func() {
+		s.locksMu.Lock()
+		l.stateMu.Unlock()
 		l.users--
 		if l.users == 0 {
 			delete(s.locks, wsID)
@@ -597,6 +622,8 @@ func (s *Service) readState(wsID string) (stateFile, error) {
 	if err != nil {
 		return stateFile{}, err
 	}
+	unlock := s.lockState(wsID)
+	defer unlock()
 	st := stateFile{Version: indexKind.Current, Checkpoints: []Checkpoint{}}
 	doc, err := indexKind.Load(path)
 	if err != nil || doc.Data == nil {
@@ -617,6 +644,8 @@ func (s *Service) writeState(wsID string, st stateFile) error {
 	if err != nil {
 		return err
 	}
+	unlock := s.lockState(wsID)
+	defer unlock()
 	if !st.newer() {
 		st.Version = indexKind.Current
 	}
@@ -628,8 +657,6 @@ func (s *Service) List(wsID string) ([]Checkpoint, error) {
 	if _, err := s.ws.Get(wsID); err != nil {
 		return nil, err
 	}
-	unlock := s.lock(wsID)
-	defer unlock()
 	st, err := s.readState(wsID)
 	if err != nil {
 		return nil, err
@@ -710,7 +737,16 @@ func (s *Service) watchedRepos(w workspace.Workspace) []repoTarget {
 			out = append(out, repoTarget{Root: p, Path: p, Name: filepath.Base(p), Skip: "项目根目录不可用：" + err.Error()})
 			continue
 		}
-		top := gitx.Toplevel(real)
+		top := gitx.WorkTreeOf(real)
+		if top != "" {
+			dotgit := filepath.Join(top, ".git")
+			if real == dotgit || strings.HasPrefix(real, dotgit+string(filepath.Separator)) {
+				top = ""
+			}
+		}
+		if top == "" {
+			top = gitx.Toplevel(real)
+		}
 		if top == "" {
 			continue // not a Git checkout: not a repository to snapshot
 		}
@@ -848,44 +884,51 @@ func (s *Service) createLocked(w workspace.Workspace, trigger, note, restoreOf s
 		Run: origin.Run, Agent: origin.Title, CLI: origin.CLI, Turn: origin.Turn, Prompt: promptSummary(origin.Prompt)}
 	var reasons []string
 	var repoErrs []error // the git failures among reasons
-	// Snapshot every repository first. The dedupe decision below must happen
-	// before any commit or ref is written: docs/api.md promises that an
-	// identical tree returns the previous checkpoint without adding a record
-	// or a reference.
+	// Snapshot every repository first (in parallel across up to maxRepoWorkers
+	// workers). The dedupe decision below must happen before any commit, ref, or
+	// added-bytes work: docs/api.md promises that an identical tree returns the
+	// previous checkpoint without adding a record or a reference.
+	type snapRes struct {
+		snap   snapshot
+		millis int64
+		err    error
+	}
+	snapResults := make([]snapRes, len(targets))
+	runRepoWorkers(context.Background(), len(targets), func(i int) {
+		t := targets[i]
+		if t.Skip != "" {
+			return
+		}
+		started := time.Now()
+		snap, err := s.snapshot(context.Background(), t.Path, false)
+		snapResults[i] = snapRes{snap: snap, millis: time.Since(started).Milliseconds(), err: err}
+	})
 	pending := make([]snapshot, 0, len(targets))
-	for _, t := range targets {
+	for i, t := range targets {
 		if t.Skip != "" {
 			cp.Skipped = append(cp.Skipped, Skipped{Root: t.Root, Path: t.Path, Name: t.Name, Reason: t.Skip})
 			reasons = append(reasons, fmt.Sprintf("%s：%s", t.Name, t.Skip))
 			continue
 		}
-		loose := s.looseBytes(context.Background(), t.Path)
-		started := time.Now()
-		snap, err := s.snapshot(context.Background(), t.Path, false)
-		millis := time.Since(started).Milliseconds()
-		if err != nil {
+		res := snapResults[i]
+		if res.err != nil {
 			var busy *busyError
-			if errors.As(err, &busy) {
+			if errors.As(res.err, &busy) {
 				cp.Skipped = append(cp.Skipped, Skipped{Root: t.Root, Path: t.Path, Name: t.Name, Reason: busy.Reason})
 				reasons = append(reasons, fmt.Sprintf("%s：%s", t.Name, busy.Reason))
 				continue
 			}
-			cp.Skipped = append(cp.Skipped, Skipped{Root: t.Root, Path: t.Path, Name: t.Name, Reason: err.Error()})
-			reasons = append(reasons, fmt.Sprintf("%s：%v", t.Name, err))
-			repoErrs = append(repoErrs, err)
+			cp.Skipped = append(cp.Skipped, Skipped{Root: t.Root, Path: t.Path, Name: t.Name, Reason: res.err.Error()})
+			reasons = append(reasons, fmt.Sprintf("%s：%v", t.Name, res.err))
+			repoErrs = append(repoErrs, res.err)
 			continue
 		}
-		var added int64
-		if loose >= 0 {
-			if after := s.looseBytes(context.Background(), t.Path); after > loose {
-				added = after - loose
-			}
-		}
+		snap := res.snap
 		pending = append(pending, snap)
 		cp.Repos = append(cp.Repos, Repo{Root: t.Root, Path: t.Path, Name: t.Name, CommonDir: snap.CommonDir, Head: snap.Head, Branch: snap.Branch,
 			Tree: snap.Tree, Index: snap.Index, Files: snap.Files, SkippedFiles: snap.Oversize, SkippedDirs: snap.SkippedDirs,
 			SkippedSecrets: snap.Secrets, Untracked: capList(snap.Untracked, MaxUntrackedList), UntrackedCount: len(snap.Untracked),
-			Millis: millis, AddedBytes: added})
+			Millis: res.millis})
 		cp.Files += snap.Files
 	}
 	if len(cp.Repos) == 0 {
@@ -901,16 +944,44 @@ func (s *Service) createLocked(w workspace.Workspace, trigger, note, restoreOf s
 	if prev := previousFor(st, cp); prev != nil && reuses(*prev, cp) {
 		return CreateResult{Checkpoint: *prev, Unchanged: true}, nil
 	}
+	prevTrees := map[string]string{}
+	for _, oldCP := range st.Checkpoints {
+		for _, r := range oldCP.Repos {
+			if _, ok := prevTrees[r.Path]; !ok && r.Tree != "" {
+				prevTrees[r.Path] = r.Tree
+			}
+		}
+	}
+	type commitRes struct {
+		commit string
+		added  int64
+		err    error
+	}
+	commitResults := make([]commitRes, len(cp.Repos))
+	runRepoWorkers(context.Background(), len(cp.Repos), func(i int) {
+		repo := cp.Repos[i]
+		snap := pending[i]
+		commit, err := s.commit(context.Background(), repo.Path, snap.Tree, snap.Head, snap.Index, w.ID, cp.ID)
+		if err != nil {
+			commitResults[i] = commitRes{err: err}
+			return
+		}
+		base := prevTrees[repo.Path]
+		if base == "" {
+			base = snap.Head
+		}
+		added := s.addedBlobBytes(context.Background(), repo.Path, base, snap.Tree)
+		commitResults[i] = commitRes{commit: commit, added: added}
+	})
 	committed := make([]Repo, 0, len(cp.Repos))
 	committedFiles := 0
 	sharing := map[string]int{} // refs per shared git directory
 	for i, repo := range cp.Repos {
-		snap := pending[i]
-		commit, err := s.commit(context.Background(), repo.Path, snap.Tree, snap.Head, snap.Index, w.ID, cp.ID)
-		if err != nil {
-			cp.Skipped = append(cp.Skipped, Skipped{Root: repo.Root, Path: repo.Path, Name: repo.Name, Reason: err.Error()})
-			reasons = append(reasons, fmt.Sprintf("%s：%v", repo.Name, err))
-			repoErrs = append(repoErrs, err)
+		cr := commitResults[i]
+		if cr.err != nil {
+			cp.Skipped = append(cp.Skipped, Skipped{Root: repo.Root, Path: repo.Path, Name: repo.Name, Reason: cr.err.Error()})
+			reasons = append(reasons, fmt.Sprintf("%s：%v", repo.Name, cr.err))
+			repoErrs = append(repoErrs, cr.err)
 			continue
 		}
 		ref := refName(w.ID, cp.ID)
@@ -922,13 +993,14 @@ func (s *Service) createLocked(w workspace.Workspace, trigger, note, restoreOf s
 			ref = fmt.Sprintf("%s.%d", ref, n+1)
 		}
 		sharing[store]++
-		if err := s.updateRef(context.Background(), repo.Path, ref, commit); err != nil {
+		if err := s.updateRef(context.Background(), repo.Path, ref, cr.commit); err != nil {
 			cp.Skipped = append(cp.Skipped, Skipped{Root: repo.Root, Path: repo.Path, Name: repo.Name, Reason: err.Error()})
 			reasons = append(reasons, fmt.Sprintf("%s：%v", repo.Name, err))
 			repoErrs = append(repoErrs, err)
 			continue
 		}
-		repo.Commit = commit
+		repo.Commit = cr.commit
+		repo.AddedBytes = cr.added
 		if ref != refName(w.ID, cp.ID) {
 			repo.Ref = ref
 		}
@@ -1368,7 +1440,10 @@ func (s *Service) CleanupWorkspace(wsID string) error {
 		}
 	}
 	if path, perr := s.statePath(wsID); perr == nil && len(errs) == 0 {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		unlockState := s.lockState(wsID)
+		err := os.Remove(path)
+		unlockState()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err.Error())
 		}
 	}
@@ -1442,9 +1517,7 @@ func (s *Service) usage(ctx context.Context, wsID string) (Usage, error) {
 	if _, err := s.ws.Get(wsID); err != nil {
 		return Usage{}, err
 	}
-	unlock := s.lock(wsID)
 	st, err := s.readState(wsID)
-	unlock()
 	if err != nil {
 		return Usage{}, err
 	}
@@ -1541,9 +1614,7 @@ func (s *Service) PlanPruneContext(ctx context.Context, wsID string, keep int) (
 	if _, err := s.ws.Get(wsID); err != nil {
 		return PrunePlan{}, err
 	}
-	unlock := s.lock(wsID)
 	st, err := s.readState(wsID)
-	unlock()
 	if err != nil {
 		return PrunePlan{}, err
 	}

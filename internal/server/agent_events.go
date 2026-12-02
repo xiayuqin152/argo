@@ -217,7 +217,7 @@ func (h *agentHub) resync(sub *agentSub, ws string, known map[string]string) []a
 		break
 	}
 	var out []agentEvent
-	terms, err := h.s.activeAgentCardTerminals()
+	terms, pid, err := h.s.activeAgentCardTerminalsWithPID()
 	if err != nil {
 		return nil
 	}
@@ -229,7 +229,7 @@ func (h *agentHub) resync(sub *agentSub, ws string, known map[string]string) []a
 		if !h.ensureLoadedBy(run, wait) {
 			continue // its first read is running; the poll publishes it
 		}
-		v, err := h.team(run, info.ID)
+		v, _, err := h.teamWithInfo(run, info.ID, &info, pid, false)
 		if err != nil {
 			continue
 		}
@@ -452,6 +452,10 @@ type unmanagedTracker struct {
 }
 
 func (tr *unmanagedTracker) observe(h *agentHub, list []ptyd.Info, now time.Time) {
+	tr.observeWith(h, list, now, nil)
+}
+
+func (tr *unmanagedTracker) observeWith(h *agentHub, list []ptyd.Info, now time.Time, polled map[string]*terminalUnmanaged) {
 	throttle := min(time.Second, h.s.timing.PollEvery)
 	if throttle <= 0 {
 		throttle = time.Second
@@ -484,8 +488,13 @@ func (tr *unmanagedTracker) observe(h *agentHub, list []ptyd.Info, now time.Time
 			}
 			info = matcher.resolve(info, "")
 		}
-		procs := h.s.terminalObservations.foreground(info, providers.ForegroundProcesses)
-		u := h.s.unmanagedPollRead(info, procs)
+		var u *terminalUnmanaged
+		if cached, ok := polled[info.ID]; ok {
+			u = cached
+		} else {
+			procs := h.s.terminalObservations.foreground(info, providers.ForegroundProcesses)
+			u = h.s.unmanagedPollRead(info, procs)
+		}
 		if u == nil {
 			continue
 		}
@@ -546,8 +555,9 @@ func (h *agentHub) poll(stop chan struct{}) {
 	for {
 		list, pid, err := h.s.PTY.ListWithPID()
 		if err == nil {
+			var polled map[string]*terminalUnmanaged
 			if h.s.continues != nil {
-				h.s.continues.observeTerminalErrors(list)
+				polled = h.s.continues.observeLocalTerminalErrors(list)
 			}
 			if ptyPID != 0 && pid != ptyPID {
 				// Take the final state from the old PTY's last successful
@@ -640,7 +650,7 @@ func (h *agentHub) poll(stop chan struct{}) {
 				if !h.ensureLoadedBy(run, wait) {
 					continue
 				}
-				v, err := h.team(run, info.ID)
+				v, _, err := h.teamWithInfo(run, info.ID, &info, pid, false)
 				if err != nil {
 					continue
 				}
@@ -679,7 +689,7 @@ func (h *agentHub) poll(stop chan struct{}) {
 				// A stale pass would forget the Agents the gone ptyd ended.
 				h.s.ends.observePTYD(pid, alive, time.Now())
 			}
-			unmanaged.observe(h, list, time.Now())
+			unmanaged.observeWith(h, list, time.Now(), polled)
 		}
 		select {
 		case <-stop:
@@ -748,7 +758,7 @@ func (s *Server) streamAgentEvents(ctx context.Context, sub *agentSub, ws string
 		defer stop()
 		raceWake = ch
 	}
-	if terms, err := s.activeAgentCardTerminals(); err == nil {
+	if terms, pid, err := s.activeAgentCardTerminalsWithPID(); err == nil {
 		wait := time.Now().Add(firstLoadWait)
 		for run, info := range terms {
 			if ws != "" && info.WS != ws {
@@ -757,7 +767,7 @@ func (s *Server) streamAgentEvents(ctx context.Context, sub *agentSub, ws string
 			if !s.agents.ensureLoadedBy(run, wait) {
 				continue // the first read is in flight; the poll publishes it
 			}
-			if v, err := s.agents.team(run, info.ID); err == nil {
+			if v, _, err := s.agents.teamWithInfo(run, info.ID, &info, pid, false); err == nil {
 				if !emit(newAgentEvent(run, info.WS, v)) {
 					return false
 				}

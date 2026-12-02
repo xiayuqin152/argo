@@ -53,21 +53,19 @@ func (m *Manager) Lookup(ctx context.Context, name string, kinds []Kind, roots [
 	}
 	var all []found
 	for ri, rs := range snaps {
-		for _, f := range rs.snap.files {
-			if err := ctx.Err(); err != nil {
-				return nil, 0, err
-			}
-			for k := range f.syms {
-				e := &f.syms[k]
-				if e.name != name || (len(want) > 0 && !want[e.kind]) {
-					continue
-				}
-				if qual != "" && !qualifies(e.container, qual, f) {
-					continue
-				}
-				all = append(all, found{ri, f, e})
-			}
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
 		}
+		rs.snap.forEachExactName(name, func(f *fileData, e *entry) bool {
+			if len(want) > 0 && !want[e.kind] {
+				return true
+			}
+			if qual != "" && !qualifies(e.container, qual, f) {
+				return true
+			}
+			all = append(all, found{ri, f, e})
+			return true
+		})
 	}
 	sort.SliceStable(all, func(i, j int) bool {
 		a, b := all[i], all[j]

@@ -1534,6 +1534,7 @@
       "$.groups[].id",
       "$.groups[].name",
       "$.groups[].projectIds",
+      "$.pinnedProjects",
       "$.pinnedWorkspaces",
       "$.projects",
       "$.projects[].externalWorktrees",
@@ -1593,7 +1594,10 @@
       "$.workspaces[].projectId",
       "$.workspaces[].status",
       "$.workspaces[].updated"
-    ]
+    ],
+    "discardSafe": {
+      "$.pinnedProjects": "旧版本丢弃此字段是安全的：只是侧栏项目置顶顺序，项目与工作区记录完整保留，用户在新版重新置顶即可。"
+    }
   },
   "worktree-setup": {
     "current": 1,

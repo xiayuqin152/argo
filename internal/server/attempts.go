@@ -125,10 +125,11 @@ func (s *Server) idempotent(next http.HandlerFunc) http.HandlerFunc {
 				fail(w, errors.New("请求已取消"))
 				return
 			}
-			c.mu.Lock()
-			finished := c.m[key] == o
-			c.mu.Unlock()
-			if finished {
+			// o.status, o.header, o.body and o.queueJSON are written before
+			// close(o.done) and never mutated afterwards. Check o.status directly
+			// so a cache eviction in c.expire() cannot make a waiter re-execute a
+			// succeeded 2xx leader.
+			if o.status/100 == 2 {
 				if s.replayQueueAttempt(w, r) {
 					return
 				}

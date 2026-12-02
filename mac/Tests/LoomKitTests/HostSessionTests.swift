@@ -453,4 +453,28 @@ extension HostSessionTests {
         XCTAssertTrue(session.transportCycleLabel.hasPrefix("transport-"))
         XCTAssertTrue(session.transportCycleLabel.contains(remoteID.uuidString.prefix(8).lowercased()))
     }
+
+    func testLocalProbeSucceededDoesNotEmitOnChangeWhenAlreadySteadyOnline() async {
+        let local = HostSessionCore(hostID: localID, kind: .local, name: "本机")
+        _ = local.beginLocalWatch()
+        local.localOnline(port: 51001, token: tokenA, capabilities: ["serve.local"])
+        local.localProbeSucceeded()
+
+        var changes = 0
+        local.onChange = { changes += 1 }
+
+        // Steady-state probe when already online, live, and 0 failures must emit zero onChange notifications.
+        local.localProbeSucceeded()
+        XCTAssertEqual(changes, 0)
+
+        // Recovering from a failure must emit onChange once.
+        _ = local.localProbeFailed("探活失败")
+        let afterFail = changes
+        local.localProbeSucceeded()
+        XCTAssertEqual(changes, afterFail + 1)
+
+        // Next steady-state probe again emits nothing.
+        local.localProbeSucceeded()
+        XCTAssertEqual(changes, afterFail + 1)
+    }
 }

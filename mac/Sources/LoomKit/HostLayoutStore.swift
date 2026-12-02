@@ -1,4 +1,51 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
+struct RegularFileStat: Equatable {
+    let dev: Int64
+    let ino: UInt64
+    let size: Int64
+    let mode: UInt32
+    let uid: UInt32
+    let gid: UInt32
+    let mtimeSec: Int64
+    let mtimeNsec: Int64
+    let ctimeSec: Int64
+    let ctimeNsec: Int64
+
+    static func read(path: String) -> RegularFileStat? {
+        #if canImport(Darwin) || canImport(Glibc)
+        var st = stat()
+        guard lstat(path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        #if canImport(Darwin)
+        let mtime = st.st_mtimespec
+        let ctime = st.st_ctimespec
+        #else
+        let mtime = st.st_mtim
+        let ctime = st.st_ctim
+        #endif
+        return RegularFileStat(
+            dev: Int64(truncatingIfNeeded: st.st_dev),
+            ino: UInt64(truncatingIfNeeded: st.st_ino),
+            size: Int64(truncatingIfNeeded: st.st_size),
+            mode: UInt32(truncatingIfNeeded: st.st_mode),
+            uid: UInt32(truncatingIfNeeded: st.st_uid),
+            gid: UInt32(truncatingIfNeeded: st.st_gid),
+            mtimeSec: Int64(truncatingIfNeeded: mtime.tv_sec),
+            mtimeNsec: Int64(truncatingIfNeeded: mtime.tv_nsec),
+            ctimeSec: Int64(truncatingIfNeeded: ctime.tv_sec),
+            ctimeNsec: Int64(truncatingIfNeeded: ctime.tv_nsec)
+        )
+        #else
+        return nil
+        #endif
+    }
+}
 
 /// Host-scoped layout mirror for the macOS shell (T11).
 ///
@@ -28,6 +75,8 @@ public final class HostLayoutStore {
     public let directory: URL
     private let manager: FileManager
     private let diagnostics: ShellDiagnostics
+    /// Full file reads performed by `read` (tests inspect this to verify lstat-validated writes skip re-reads).
+    private(set) var diskReads = 0
 
     public init(directory: URL? = nil, fileManager: FileManager = .default, diagnostics: ShellDiagnostics = .shared) {
         self.manager = fileManager
@@ -49,6 +98,7 @@ public final class HostLayoutStore {
     func read(_ hostID: UUID) -> (FileState, [String: Any]?) {
         let url = fileURL(hostID)
         guard manager.fileExists(atPath: url.path) else { return (.absent, nil) }
+        diskReads += 1
         guard let data = try? Data(contentsOf: url) else { return (.unreadable, nil) }
         guard let object = (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? [String: Any],
               let version = HostLayoutSanitizer.int(object["version"]), version >= 1 else {
@@ -95,18 +145,29 @@ public final class HostLayoutStore {
 
     /// Persist a snapshot the sanitizer has already accepted (or merged).
     /// False when it encodes over the limit or the write fails; the previous
-    /// file is untouched.
-    func write(_ clean: [String: Any], hostID: UUID) -> Bool {
+    /// file is untouched. When `validatedStat` is supplied by a caller that
+    /// already verified the file as `.current` on a serial queue, a matching
+    /// `lstat` avoids re-reading and re-parsing the full file from disk.
+    func write(_ clean: [String: Any], hostID: UUID, validatedStat: RegularFileStat? = nil) -> Bool {
         // A newer or unreadable file is never replaced.
-        let state = read(hostID).0
-        guard state == .absent || state == .current else { return false }
+        let url = fileURL(hostID)
+        let statMatches: Bool
+        if let validatedStat, let current = RegularFileStat.read(path: url.path), current == validatedStat {
+            statMatches = true
+        } else {
+            statMatches = false
+        }
+        if !statMatches {
+            let state = read(hostID).0
+            guard state == .absent || state == .current else { return false }
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: clean, options: [.sortedKeys]),
               data.count <= Self.maxBytes else { return false }
         do {
             try manager.createDirectory(at: directory, withIntermediateDirectories: true,
                                         attributes: [.posixPermissions: 0o700])
-            try data.write(to: fileURL(hostID), options: [.atomic])
-            try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL(hostID).path)
+            try data.write(to: url, options: [.atomic])
+            try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             return true
         } catch {
             return false

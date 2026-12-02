@@ -158,13 +158,18 @@ final class AttentionHost {
         try Task.checkCancellation()
         guard gen == generation else { throw CancellationError() }
         recovery.validated()
+        let wasOnline = online
+        let previousStatus = status
+        let previousSnapshot = snapshot
         online = true; status = "已连接"
         // O1: a response requested before one already applied is older state.
         if case .apply(let fresh) = plan.accept(ticket) {
             snapshot = value
             onSnapshot?(value, fresh)
         }
-        onChange?()
+        if !wasOnline || previousStatus != status || previousSnapshot != snapshot {
+            onChange?()
+        }
     }
 
     private func changed() {
