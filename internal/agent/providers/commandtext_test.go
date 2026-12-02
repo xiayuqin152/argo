@@ -102,3 +102,34 @@ func TestCommandReaderSeesEachEngine(t *testing.T) {
 		t.Fatalf("codex returned %q", r.returned)
 	}
 }
+
+func TestCodexCodeModeCommandReaderSeesOutputAfterCommandExecution(t *testing.T) {
+	r := &recordingReader{}
+	SetCommandReader(r)
+	t.Cleanup(func() { SetCommandReader(nil) })
+
+	path := filepath.Join(t.TempDir(), "codemode.jsonl")
+	writeLines(t, path,
+		codexMeta("root", "", ""),
+		execCall(`await tools.exec_command({cmd:"make build"}); await tools.exec_command({cmd:"make test"})`, 1),
+		native("event_msg", object{"type": "item_completed", "item": object{
+			"type": "CommandExecution", "id": "cmd1", "command": []any{"/bin/bash", "-lc", "make build"},
+			"status": "completed", "exit_code": 0, "aggregated_output": "ok\n",
+		}}, 2),
+		native("event_msg", object{"type": "item_completed", "item": object{
+			"type": "CommandExecution", "id": "cmd2", "command": []any{"/bin/bash", "-lc", "make test"},
+			"status": "completed", "exit_code": 0, "aggregated_output": "pass\n",
+		}}, 3),
+		native("response_item", object{"type": "custom_tool_call_output", "call_id": "cawa", "output": "Script completed\nOutput:\n{\"version\":\"9.9.9\"}"}, 4),
+	)
+	c := newCodexCollector(model.Agent{ID: "root"})
+	if err := c.parse(path, "root"); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.started) != 1 || len(r.returned) != 1 {
+		t.Fatalf("expected 1 started and 1 returned after CommandExecution items, got started=%q returned=%q", r.started, r.returned)
+	}
+	if want := `root cawa false "Script completed\nOutput:\n{\"version\":\"9.9.9\"}\n"`; r.returned[0] != want {
+		t.Fatalf("returned[0] = %s, want %s", r.returned[0], want)
+	}
+}

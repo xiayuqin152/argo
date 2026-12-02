@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -42,9 +41,6 @@ type manualTail struct {
 	subDirMod      time.Time
 	subFiles       []string
 	codex          *codexCollector
-	codexScanAt    time.Time
-	codexFiles     []string
-	codexMissing   map[string]bool
 	lastSnap       model.Snapshot // immutable deep clone of last committed raw snapshot, guarded by ManualTails.mu
 	ready, loading bool
 	used           time.Time
@@ -52,9 +48,8 @@ type manualTail struct {
 }
 
 const (
-	maxManualTails    = 32
-	manualTailIdle    = 10 * time.Minute
-	manualCodexScanTT = 5 * time.Second
+	maxManualTails = 32
+	manualTailIdle = 10 * time.Minute
 )
 
 // Close stops admission before cancelling and joining every admitted read.
@@ -132,15 +127,31 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 		t.tails[key] = tail
 	}
 	tail.used, tail.loading = now, true
-	readCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(t.ctx, cancel)
-	tail.cancel = cancel
 	cold := !tail.ready
+	prevSnap := tail.lastSnap
+	var readCtx context.Context
+	var cancel context.CancelFunc
+	var stop func() bool
+	if cold {
+		// Detached background warmup: derive from t.ctx only so a returning
+		// caller's transient HTTP/RPC context cannot abort warmup, while Close()
+		// and identity replacement (tail.cancel()) still cancel it immediately.
+		readCtx, cancel = context.WithCancel(t.ctx)
+	} else {
+		readCtx, cancel = context.WithCancel(ctx)
+		stop = context.AfterFunc(t.ctx, cancel)
+	}
+	tail.cancel = cancel
 	t.workers.Add(1) // Admission and Close's closed flag share this mutex.
 	t.mu.Unlock()
 	read := func() (model.Snapshot, bool) {
 		defer t.workers.Done()
-		defer func() { stop(); cancel() }()
+		defer func() {
+			if stop != nil {
+				stop()
+			}
+			cancel()
+		}()
 		committed := false
 		// Keep the entry pinned even if the parser panics; never swallow a panic.
 		defer func() {
@@ -151,11 +162,15 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 				t.mu.Unlock()
 			}
 		}()
-		err := tail.read(readCtx, s.Transcript, t.reader)
+		changed, err := tail.read(readCtx, s.Transcript, t.reader, cold || len(prevSnap.Agents) == 0, len(prevSnap.Tasks))
 		canceled := readCtx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 		var raw model.Snapshot
 		if !canceled {
-			raw = tail.snapshot()
+			if cold || changed || len(prevSnap.Agents) == 0 {
+				raw = tail.snapshot()
+			} else {
+				raw = prevSnap
+			}
 		}
 		t.mu.Lock()
 		if canceled || readCtx.Err() != nil {
@@ -166,8 +181,6 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 			tail.subDirMod = time.Time{}
 			tail.subFiles = nil
 			tail.codex = nil
-			tail.codexFiles = nil
-			tail.codexMissing = nil
 			tail.loading = false
 			tail.cancel = nil
 			committed = true
@@ -175,7 +188,9 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 			return model.Snapshot{}, false
 		}
 		tail.ready = true
-		tail.lastSnap = raw
+		if cold || changed || len(prevSnap.Agents) == 0 {
+			tail.lastSnap = raw
+		}
 		tail.loading = false
 		tail.cancel = nil
 		committed = true
@@ -195,13 +210,15 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 
 // read keeps the managed parser's incremental offsets and truncated-file
 // retry. Context checks are cooperative; an OS read itself is not interrupted.
-func (t *manualTail) read(ctx context.Context, path string, reader func(context.Context, *os.File) io.Reader) error {
+func (t *manualTail) read(ctx context.Context, path string, reader func(context.Context, *os.File) io.Reader, forceSnap bool, prevTasks int) (bool, error) {
 	root := model.Agent{ID: t.id, Name: "Lead", Kind: t.engine, Status: model.Unknown, Source: path}
 	switch t.engine {
 	case "claude":
+		changed := forceSnap
 		if t.claude == nil {
 			t.claude = newClaudeSession(path, root, time.Time{})
 			t.subDirMod, t.subFiles = time.Time{}, nil
+			changed = true
 		}
 		t.claude.readContext, t.claude.readSource = ctx, reader
 		defer func() {
@@ -209,6 +226,7 @@ func (t *manualTail) read(ctx context.Context, path string, reader func(context.
 				t.claude.readContext, t.claude.readSource = nil, nil
 			}
 		}()
+		beforeOffset := t.claude.main.jsonl.offset
 		t.claude.main.jsonl.ctx, t.claude.main.jsonl.reader = ctx, reader
 		err := t.claude.main.parse(&t.claude.root, &t.claude.base, t.claude.links, time.Time{})
 		if errors.Is(err, errTruncated) {
@@ -217,19 +235,34 @@ func (t *manualTail) read(ctx context.Context, path string, reader func(context.
 			t.claude.readContext, t.claude.readSource = ctx, reader
 			t.claude.main.jsonl.ctx, t.claude.main.jsonl.reader = ctx, reader
 			err = t.claude.main.parse(&t.claude.root, &t.claude.base, t.claude.links, time.Time{})
+			changed = true
+		} else if t.claude.main.jsonl.offset != beforeOffset {
+			changed = true
 		}
 		if ctx != nil && ctx.Err() != nil {
-			return ctx.Err()
+			return false, ctx.Err()
 		}
-		t.claudeSnap = t.buildClaudeSnapshot(path)
+		if len(t.claude.base.Tasks) != prevTasks || len(t.claude.runs) > 0 || len(t.claude.main.workflowRuns) > 0 || len(t.subFiles) > 0 {
+			changed = true
+		}
+		if !changed {
+			sessionDir := filepath.Join(filepath.Dir(path), strings.TrimSuffix(filepath.Base(path), ".jsonl"))
+			subDir := filepath.Join(sessionDir, "subagents")
+			if info, statErr := os.Stat(subDir); statErr == nil && info.IsDir() {
+				changed = true
+			}
+		}
+		if changed {
+			t.claudeSnap = t.buildClaudeSnapshot(path)
+		}
 		if ctx != nil && ctx.Err() != nil {
-			return ctx.Err()
+			return false, ctx.Err()
 		}
-		return err
+		return changed, err
 	case "codex":
-		return t.readCodex(ctx, path, reader, root)
+		return t.readCodex(ctx, path, reader, root, forceSnap)
 	}
-	return nil
+	return false, nil
 }
 
 func (t *manualTail) buildClaudeSnapshot(path string) model.Snapshot {
@@ -292,62 +325,102 @@ func (t *manualTail) buildClaudeSnapshot(path string) model.Snapshot {
 	return snap
 }
 
-func (t *manualTail) readCodex(ctx context.Context, path string, reader func(context.Context, *os.File) io.Reader, root model.Agent) error {
+func (t *manualTail) readCodex(ctx context.Context, path string, reader func(context.Context, *os.File) io.Reader, root model.Agent, forceSnap bool) (bool, error) {
+	changed := forceSnap
+	rootDir := filepath.Dir(path)
+	home := manualCodexHome(path)
 	for attempt := 0; attempt < 2; attempt++ {
 		if t.codex == nil {
 			t.codex = newCodexCollector(root)
-			t.codexFiles = nil
-			t.codexMissing = nil
-			t.codexScanAt = time.Time{}
+			changed = true
 		}
 		c := t.codex
 		c.readContext, c.readSource = ctx, reader
-		scannedThisPass := false
+		var rootDirFiles []string
+		rootDirChecked := false
+		var fallbackPaths []string
+		fallbackListed := false
+		fallbackMisses := 0
+		now := time.Now()
+		prevOrder := len(c.order)
 		var firstErr error
 		truncated := false
 		for i := 0; i < len(c.order); i++ {
 			if ctx != nil && ctx.Err() != nil {
 				c.readContext, c.readSource = nil, nil
-				return ctx.Err()
+				return false, ctx.Err()
 			}
 			id := c.order[i]
 			a := c.agents[id]
 			if a.Source == "" {
-				if !scannedThisPass && (!t.codexMissing[id] || time.Since(t.codexScanAt) >= manualCodexScanTT) {
-					t.codexFiles = manualCodexTranscripts(path)
-					t.codexScanAt = time.Now()
-					t.codexMissing = map[string]bool{}
-					scannedThisPass = true
-				}
-				a.Source = findCodexTranscript(t.codexFiles, id)
-				if a.Source == "" {
-					if t.codexMissing == nil {
-						t.codexMissing = map[string]bool{}
-					}
-					t.codexMissing[id] = true
+				if id == "" || strings.ContainsAny(id, `/\`) {
 					continue
 				}
+				if !rootDirChecked {
+					rootDirFiles = c.codexDirJSONL(rootDir)
+					rootDirChecked = true
+				}
+				if found := codexFindTranscriptInDir(rootDir, rootDirFiles, id); found != "" {
+					a.Source = found
+					delete(c.missing, id)
+					changed = true
+				} else if lastMiss, missed := c.missing[id]; !missed || now.Sub(lastMiss) >= codexMissingScanTTL {
+					if home != "" {
+						if fallbackMisses == 0 {
+							a.Source = codexFindTranscriptFallback(home, id)
+						} else {
+							if !fallbackListed {
+								fallbackPaths, fallbackListed = codexFallbackTranscripts(home), true
+							}
+							a.Source = findCodexTranscript(fallbackPaths, id)
+						}
+						fallbackMisses++
+					}
+					if a.Source != "" {
+						delete(c.missing, id)
+						changed = true
+					} else {
+						if c.missing == nil {
+							c.missing = map[string]time.Time{}
+						}
+						c.missing[id] = now
+						continue
+					}
+				} else {
+					continue
+				}
+			}
+			prevOffset := int64(-1)
+			if f := c.files[id]; f != nil {
+				prevOffset = f.jsonl.offset
 			}
 			parseErr := c.parse(a.Source, id)
 			if ctx != nil && ctx.Err() != nil {
 				c.readContext, c.readSource = nil, nil
-				return ctx.Err()
+				return false, ctx.Err()
 			}
 			if errors.Is(parseErr, errTruncated) {
 				truncated = true
 				break
 			}
+			if f := c.files[id]; f != nil && f.jsonl.offset != prevOffset {
+				changed = true
+			}
 			if parseErr != nil && firstErr == nil {
 				firstErr = parseErr
 			}
 		}
+		if len(c.order) != prevOrder {
+			changed = true
+		}
 		c.readContext, c.readSource = nil, nil
 		if !truncated {
-			return firstErr
+			return changed, firstErr
 		}
 		t.codex = nil
+		changed = true
 	}
-	return errTruncated
+	return true, errTruncated
 }
 
 // manualCodexHome derives codexHome from a root rollout path
@@ -367,15 +440,6 @@ func manualCodexHome(rootPath string) string {
 	}
 }
 
-func manualCodexTranscripts(rootPath string) []string {
-	if home := manualCodexHome(rootPath); home != "" {
-		return codexTranscripts(home, rootPath)
-	}
-	matches, _ := filepath.Glob(filepath.Join(filepath.Dir(rootPath), "*.jsonl"))
-	sort.Strings(matches)
-	return matches
-}
-
 // snapshot returns the full observed conversation state: lead, discovered
 // subagents, and (for Claude) workflows.
 func (t *manualTail) snapshot() model.Snapshot {
@@ -385,13 +449,6 @@ func (t *manualTail) snapshot() model.Snapshot {
 		t.claudeSnap = model.Snapshot{}
 		if len(snap.Agents) == 0 {
 			return model.Snapshot{}
-		}
-		for i := range snap.Tasks {
-			snap.Tasks[i].BlockedBy = slices.Clone(snap.Tasks[i].BlockedBy)
-			snap.Tasks[i].Entries = slices.Clone(snap.Tasks[i].Entries)
-		}
-		for i := range snap.Workflows {
-			snap.Workflows[i].Phases = slices.Clone(snap.Workflows[i].Phases)
 		}
 		return model.Snapshot{
 			Observed:    true,

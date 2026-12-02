@@ -32,13 +32,16 @@ func claudeBashCommand(part object, at time.Time, cwd string) (model.Command, bo
 // claudeBashResult ends the command of a tool_result part. A background
 // start's result only says it started, so that command stays running.
 func claudeBashResult(l model.Commands, part object, at time.Time) *model.Command {
-	id := str(part["tool_use_id"])
+	failed, _ := part["is_error"].(bool)
+	return claudeBashResultID(l, str(part["tool_use_id"]), failed, at)
+}
+
+func claudeBashResultID(l model.Commands, id string, failed bool, at time.Time) *model.Command {
 	for i := len(l) - 1; i >= 0; i-- {
 		if l[i].ID == id && l[i].Background {
 			return nil
 		}
 	}
-	failed, _ := part["is_error"].(bool)
 	return l.End(id, failed, nil, at)
 }
 

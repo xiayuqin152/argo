@@ -1,0 +1,836 @@
+package providers
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/store"
+	"loom/internal/agent/usage"
+	"loom/internal/logrotate"
+)
+
+func TestTaskStreamWriterAvoidsFsyncStorm(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	now := time.Now().UTC()
+	meta := TaskMeta{
+		ID:        "storm-claude",
+		CLI:       "claude",
+		Engine:    "claude",
+		Workdir:   dir,
+		Status:    TaskRunning,
+		SessionID: "sess-1",
+		Attempts:  1,
+		Created:   now,
+	}
+	taskDir := writeTaskFixture(t, meta, "do work")
+	eventsPath := filepath.Join(taskDir, "events.jsonl")
+	metaPath := filepath.Join(taskDir, "meta.json")
+	f, err := os.Create(eventsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	w := &taskStreamWriter{file: f, task: meta}
+
+	var writeCount int
+	var lastStamp string
+	statMeta := func() {
+		info, err := os.Stat(metaPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stamp := taskFileStamp(info)
+		if lastStamp != "" && stamp != lastStamp {
+			writeCount++
+		}
+		lastStamp = stamp
+	}
+	statMeta()
+
+	// Feed 500 streaming lines: thinking_tokens, tool_result, plain assistant text
+	// (no argo-task frame), 1 argo-task progress frame, and 1 result line.
+	bigTool := strings.Repeat("x", 16<<10)
+	for i := 0; i < 498; i++ {
+		var line string
+		switch i % 3 {
+		case 0:
+			line = fmt.Sprintf(`{"type":"system","subtype":"thinking_tokens","estimated_tokens":%d,"session_id":"sess-1","uuid":"u-%d"}`+"\n", i, i)
+		case 1:
+			line = fmt.Sprintf(`{"type":"user","session_id":"sess-1","uuid":"tr-%d","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t%d","content":%q}]}}`+"\n", i, i, bigTool)
+		case 2:
+			line = fmt.Sprintf(`{"type":"assistant","session_id":"sess-1","uuid":"a-%d","message":{"role":"assistant","content":[{"type":"text","text":"working step %d"}]}}`+"\n", i, i)
+		}
+		if _, err := w.Write([]byte(line)); err != nil {
+			t.Fatal(err)
+		}
+		statMeta()
+	}
+	frameText := "```argo-task\n{\"v\":1,\"kind\":\"progress\",\"summary\":\"halfway\"}\n```"
+	frameLine, _ := json.Marshal(map[string]any{
+		"type":       "assistant",
+		"session_id": "sess-1",
+		"uuid":       "a-frame",
+		"message":    map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "text", "text": frameText}}},
+	})
+	if _, err := w.Write(append(frameLine, '\n')); err != nil {
+		t.Fatal(err)
+	}
+	statMeta()
+
+	resLine := `{"type":"result","subtype":"success","session_id":"sess-1","is_error":false,"result":"done"}` + "\n"
+	if _, err := w.Write([]byte(resLine)); err != nil {
+		t.Fatal(err)
+	}
+	statMeta()
+
+	if writeCount > 3 {
+		t.Fatalf("meta.json rewritten %d times for 500 lines, want <= 3", writeCount)
+	}
+	got, err := ReadTask(meta.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Coordination == nil || !got.Coordination.NativeComplete || got.Coordination.Progress == nil || got.Coordination.Progress.Summary != "halfway" {
+		t.Fatalf("coordination = %+v", got.Coordination)
+	}
+
+	// Conflicting session_id must still be caught and persisted.
+	conflictLine := `{"type":"assistant","session_id":"sess-hijacked","uuid":"a-bad","message":{"role":"assistant","content":[{"type":"text","text":"oops"}]}}` + "\n"
+	if _, err := w.Write([]byte(conflictLine)); err != nil {
+		t.Fatal(err)
+	}
+	got, err = ReadTask(meta.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Coordination == nil || got.Coordination.Error != "native session identity changed during execution" {
+		t.Fatalf("session conflict not recorded: %+v", got.Coordination)
+	}
+
+	// Codex thread.started must persist SessionID on initial empty SessionID, then skip subsequent no-op lines.
+	cmeta := TaskMeta{ID: "storm-codex", CLI: "codex", Engine: "codex", Workdir: dir, Status: TaskRunning, Attempts: 1, Created: now}
+	ctaskDir := writeTaskFixture(t, cmeta, "codex work")
+	cf, err := os.Create(filepath.Join(ctaskDir, "events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cf.Close()
+	cw := &taskStreamWriter{file: cf, task: cmeta}
+	if _, err := cw.Write([]byte(`{"type":"thread.started","thread_id":"th-99"}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	cgot, err := ReadTask(cmeta.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cgot.SessionID != "th-99" {
+		t.Fatalf("codex SessionID = %q, want th-99", cgot.SessionID)
+	}
+	if cw.sessionID != "th-99" {
+		t.Fatalf("cached cw.sessionID = %q, want th-99", cw.sessionID)
+	}
+}
+
+func BenchmarkTaskStreamWriter500Lines(b *testing.B) {
+	dir := b.TempDir()
+	b.Setenv("XDG_STATE_HOME", dir)
+	b.Setenv("HOME", dir)
+	var payload bytes.Buffer
+	for i := 0; i < 500; i++ {
+		switch i % 3 {
+		case 0:
+			fmt.Fprintf(&payload, `{"type":"system","subtype":"thinking_tokens","estimated_tokens":%d,"session_id":"sess-bench","uuid":"u-%d"}`+"\n", i, i)
+		case 1:
+			fmt.Fprintf(&payload, `{"type":"user","session_id":"sess-bench","uuid":"tr-%d","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t%d","content":"ok"}]}}`+"\n", i, i)
+		case 2:
+			fmt.Fprintf(&payload, `{"type":"assistant","session_id":"sess-bench","uuid":"a-%d","message":{"role":"assistant","content":[{"type":"text","text":"step %d"}]}}`+"\n", i, i)
+		}
+	}
+	data := payload.Bytes()
+	meta := TaskMeta{ID: "bench-stream", CLI: "claude", Engine: "claude", Workdir: dir, Status: TaskRunning, SessionID: "sess-bench", Attempts: 1, Created: time.Now().UTC()}
+	metaPath, err := TaskFile(meta.ID, "meta.json")
+	if err != nil {
+		b.Fatal(err)
+	}
+	tdir := filepath.Dir(metaPath)
+	if err := os.MkdirAll(tdir, 0o700); err != nil {
+		b.Fatal(err)
+	}
+	raw, _ := json.Marshal(meta)
+	if err := os.WriteFile(metaPath, raw, 0o600); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		f, err := os.Create(filepath.Join(tdir, "events.jsonl"))
+		if err != nil {
+			b.Fatal(err)
+		}
+		w := &taskStreamWriter{file: f, task: meta}
+		if _, err := w.Write(data); err != nil {
+			f.Close()
+			b.Fatal(err)
+		}
+		f.Close()
+	}
+}
+
+func TestHookLogCompactionMatchesFullReplayAcross5000EventsAndRotation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	oldLog := HookEventsLog
+	HookEventsLog = logrotate.Options{MaxSize: 64 << 10, Files: 16}
+	t.Cleanup(func() { HookEventsLog = oldLog })
+
+	m := hookRun(t, "hook-compact-equiv")
+	dir, err := store.Dir(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventsPath := filepath.Join(dir, "events.jsonl")
+	base := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+
+	var all []HookEvent
+	tick := 0
+	nextAt := func() time.Time {
+		tick++
+		return base.Add(time.Duration(tick) * 10 * time.Millisecond)
+	}
+	bg := []HookBackgroundTask{{ID: "bg1", Type: "local_bash", Status: "running", Description: "server"}}
+	all = append(all, HookEvent{Received: nextAt(), Event: "SessionStart", SessionID: "root", Source: "clear"})
+	all = append(all, HookEvent{Received: nextAt(), Event: "CwdChanged", SessionID: "root", NewCwd: "/repo/a"})
+	// 140 turns * ~38 events (>5,300 events) covering PreToolUse/PostToolUse, Stop,
+	// StopFailure, SubagentStart/Stop, PreCompact/PostCompact, TaskCreated, idle_prompt.
+	for turn := 0; turn < 140; turn++ {
+		all = append(all, HookEvent{Received: nextAt(), Event: "UserPromptSubmit", SessionID: "root"})
+		for step := 0; step < 18; step++ {
+			id := fmt.Sprintf("t%d_%d", turn, step)
+			all = append(all,
+				HookEvent{Received: nextAt(), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: id, Activity: "读 f.go"},
+				HookEvent{Received: nextAt(), Event: "PostToolUse", SessionID: "root", Tool: "Read", ToolUseID: id},
+			)
+		}
+		if turn%25 == 5 {
+			subID := fmt.Sprintf("sub-%d", turn)
+			all = append(all,
+				HookEvent{Received: nextAt(), Event: "SubagentStart", SessionID: "root", AgentID: subID, AgentType: "explorer"},
+				HookEvent{Received: nextAt(), Event: "PreToolUse", SessionID: "root", AgentID: subID, Tool: "Grep", ToolUseID: "sg-" + subID},
+				HookEvent{Received: nextAt(), Event: "PostToolUse", SessionID: "root", AgentID: subID, Tool: "Grep", ToolUseID: "sg-" + subID},
+				HookEvent{Received: nextAt(), Event: "SubagentStop", SessionID: "root", AgentID: subID},
+			)
+		}
+		if turn%30 == 10 {
+			all = append(all,
+				HookEvent{Received: nextAt(), Event: "PreCompact", SessionID: "root"},
+				HookEvent{Received: nextAt(), Event: "PostCompact", SessionID: "root"},
+				HookEvent{Received: nextAt(), Event: "TaskCreated", SessionID: "root", TaskID: "tk1"},
+			)
+		}
+		if turn%40 == 15 {
+			all = append(all, HookEvent{Received: nextAt(), Event: "StopFailure", SessionID: "root", Error: "rate_limit", Message: "429 too many"})
+		} else {
+			all = append(all, HookEvent{Received: nextAt(), Event: "Stop", SessionID: "root", Background: &bg})
+		}
+	}
+	// Active parallel turn at the tail with PermissionRequest + sibling PreToolUse.
+	all = append(all,
+		HookEvent{Received: nextAt(), Event: "UserPromptSubmit", SessionID: "root"},
+		HookEvent{Received: nextAt(), Event: "CwdChanged", SessionID: "root", NewCwd: "/repo/b"},
+		HookEvent{Received: nextAt(), Event: "PreToolUse", SessionID: "root", Tool: "Bash", ToolUseID: "live-b1"},
+		HookEvent{Received: nextAt(), Event: "PermissionRequest", SessionID: "root", Tool: "Bash", Message: "要执行：git push"},
+		HookEvent{Received: nextAt(), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "live-r1"},
+		HookEvent{Received: nextAt(), Event: "Notification", SessionID: "root", NotificationType: "idle_prompt"},
+	)
+
+	// Append via logrotate so multiple rotated files are created.
+	for _, ev := range all {
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := logrotate.Append(eventsPath, append(raw, '\n'), HookEventsLog); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var live hookLog
+	openCalls := map[string]map[string]bool{"": {"live-b1": true}}
+	makeSnap := func(status model.Status, statusAt time.Time) model.Snapshot {
+		return model.Snapshot{Agents: []model.Agent{{
+			ID:       "root",
+			Kind:     "claude",
+			Status:   status,
+			StatusAt: statusAt,
+			Seen:     base.Add(5 * time.Second),
+			Open:     []model.ToolCall{{ID: "t119_17", Name: "Read", At: base}},
+		}}}
+	}
+
+	sCompact := makeSnap(model.Active, base)
+	readHooksWith(m, &sCompact, &live, openCalls)
+
+	if len(live.events) < 5000 {
+		t.Fatalf("expected >= 5000 events, got %d", len(live.events))
+	}
+	if len(live.tail) > 50 {
+		t.Fatalf("compacted tail too large: len(tail)=%d for %d events", len(live.tail), len(live.events))
+	}
+
+	// Compare against uncompacted full replay (replayUnordered=true forces full h.events loop).
+	full := hookLog{
+		file:            live.file,
+		events:          live.events,
+		rotated:         true,
+		latestProgress:  live.latestProgress,
+		replayUnordered: true,
+	}
+	sFull := makeSnap(model.Active, base)
+	readHooksWith(m, &sFull, &full, openCalls)
+
+	if !reflect.DeepEqual(sCompact, sFull) {
+		b1, _ := json.MarshalIndent(sCompact, "", "  ")
+		b2, _ := json.MarshalIndent(sFull, "", "  ")
+		if string(b1) != string(b2) {
+			l1 := strings.Split(string(b1), "\n")
+			l2 := strings.Split(string(b2), "\n")
+			for i := 0; i < max(len(l1), len(l2)); i++ {
+				var s1, s2 string
+				if i < len(l1) {
+					s1 = l1[i]
+				}
+				if i < len(l2) {
+					s2 = l2[i]
+				}
+				if s1 != s2 {
+					t.Fatalf("first JSON diff at line %d:\ncompact: %s\nfull:    %s", i+1, s1, s2)
+				}
+			}
+		}
+		t.Fatalf("compacted replay diverged from full replay (non-JSON/nil-slice diff): compact=%#v\nfull=%#v", sCompact, sFull)
+	}
+	if sCompact.Agents[0].Ask == nil || sCompact.Agents[0].Ask.Text != "要执行：git push" {
+		t.Fatalf("active parallel permission lost: %+v", sCompact.Agents[0].Ask)
+	}
+	if sCompact.Agents[0].Cwd != "/repo/b" {
+		t.Fatalf("cwd = %q, want /repo/b", sCompact.Agents[0].Cwd)
+	}
+	if len(sCompact.Agents[0].Open) != 2 {
+		t.Fatalf("open tools = %+v, want [live-b1, live-r1] (folded t119_17 settled)", sCompact.Agents[0].Open)
+	}
+}
+
+func TestReceiveHookTypedWireLargePayloadsAndSemantics(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "receive-hook-wire")
+	t.Setenv("LOOM_RUN_ID", m.ID)
+
+	// Invalid JSON must still fail with "invalid native hook JSON".
+	if err := ReceiveHook(strings.NewReader(`{broken`)); err == nil || !strings.Contains(err.Error(), "invalid native hook JSON") {
+		t.Fatalf("invalid JSON err = %v, want invalid native hook JSON", err)
+	}
+	if err := ReceiveHook(strings.NewReader(`[1,2,3]`)); err == nil || !strings.Contains(err.Error(), "invalid native hook JSON") {
+		t.Fatalf("non-object JSON err = %v, want invalid native hook JSON", err)
+	}
+
+	// 4 MiB PostToolUse(Read) tool_response + 2 MiB PreToolUse(Write) tool_input.
+	big4M := strings.Repeat("A", 4<<20)
+	big2M := strings.Repeat("B", 2<<20)
+	payloads := []string{
+		fmt.Sprintf(`{"hook_event_name":"PreToolUse","session_id":"root","tool_name":"Write","tool_use_id":"w1","tool_input":{"file_path":"/repo/big.go","content":%q}}`, big2M),
+		fmt.Sprintf(`{"hook_event_name":"PostToolUse","session_id":"root","tool_name":"Read","tool_use_id":"r1","tool_input":{"file_path":"/repo/big.go"},"tool_response":{"file":{"content":%q}}}`, big4M),
+		`{"hook_event_name":"PostToolUse","session_id":"root","tool_name":"TaskCreate","tool_use_id":"tc1","tool_input":{"subject":"Build feature","owner":"dev","status":"pending"},"tool_response":{"task":{"id":"42"}}}`,
+		`{"hook_event_name":"PostToolUse","session_id":"root","tool_name":"TaskUpdate","tool_use_id":"tu1","tool_input":{"taskId":"42","status":"completed"},"tool_response":{"success":true}}`,
+		`{"hook_event_name":"PostToolUse","session_id":"root","tool_name":"TaskUpdate","tool_use_id":"tu2","tool_input":{"taskId":"42","status":"completed"},"tool_response":{"success":false}}`,
+		`{"hook_event_name":"PermissionRequest","session_id":"root","cwd":"/repo","tool_name":"Write","tool_input":{"file_path":"/outside/x.txt","content":"huge"}}`,
+		`{"hook_event_name":"PreToolUse","session_id":"root","tool_name":"AskUserQuestion","tool_use_id":"q1","tool_input":{"questions":[{"question":"Ship?","options":[{"label":"Yes","description":"now"},{"label":"No"}]}]}}`,
+		`{"hook_event_name":"SessionStart","session_id":"root","source":"resume","seconds_since_last_response":400,"context_tokens":12000,"prompt_cache_likely_expired":true,"estimated_cache_write_usd":0.15}`,
+		`{"hook_event_name":"Stop","session_id":"root","background_tasks":[]}`,
+	}
+	for _, p := range payloads {
+		if err := ReceiveHook(strings.NewReader(p)); err != nil {
+			t.Fatalf("ReceiveHook failed on payload %.60s: %v", p, err)
+		}
+	}
+	evs := events(t, m)
+	if len(evs) != len(payloads) {
+		t.Fatalf("got %d hook events, want %d", len(evs), len(payloads))
+	}
+	if evs[0].Activity != "改 big.go" {
+		t.Fatalf("Write PreToolUse activity = %q, want 改 big.go", evs[0].Activity)
+	}
+	if evs[2].TaskID != "42" || evs[2].TaskSubject != "Build feature" {
+		t.Fatalf("TaskCreate = %+v", evs[2])
+	}
+	if evs[3].TaskStatus != "completed" || evs[4].TaskStatus != "" {
+		t.Fatalf("TaskUpdate success/fail = %q / %q", evs[3].TaskStatus, evs[4].TaskStatus)
+	}
+	if evs[5].Risk == "" || !strings.Contains(evs[5].Message, "/outside/x.txt") {
+		t.Fatalf("PermissionRequest = %+v", evs[5])
+	}
+	if evs[6].Message != "Ship?" || len(evs[6].Options) != 2 || len(evs[6].OptionNotes) != 2 {
+		t.Fatalf("AskUserQuestion = %+v", evs[6])
+	}
+	if evs[7].Recache == nil || evs[7].Recache.Tokens != 12000 || evs[7].Recache.Idle == nil || *evs[7].Recache.Idle != 400 {
+		t.Fatalf("SessionStart(resume) recache = %+v", evs[7].Recache)
+	}
+	if evs[8].Background == nil || len(*evs[8].Background) != 0 {
+		t.Fatalf("Stop empty background_tasks must preserve non-nil empty slice, got %+v", evs[8].Background)
+	}
+}
+
+func BenchmarkReceiveHook4MiBPostToolUse(b *testing.B) {
+	dir := b.TempDir()
+	b.Setenv("XDG_STATE_HOME", dir)
+	b.Setenv("HOME", dir)
+	m := model.Manifest{Version: 1, ID: "bench-hook", Profile: model.Profile{Engine: "claude"}, RootSessionID: "root"}
+	if err := store.Create(m); err != nil {
+		b.Fatal(err)
+	}
+	b.Setenv("LOOM_RUN_ID", m.ID)
+	payload := []byte(fmt.Sprintf(`{"hook_event_name":"PostToolUse","session_id":"root","tool_name":"Read","tool_use_id":"r1","tool_response":{"file":{"content":%q}}}`, strings.Repeat("Z", 4<<20)))
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if err := ReceiveHook(bytes.NewReader(payload)); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestEndedTaskMemberSettledFastPathSkipsFlockAndInvalidates(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	at := time.Date(2026, 11, 8, 9, 0, 0, 0, time.UTC)
+	meta := TaskMeta{ID: "settled-1", CLI: "claude", Engine: "claude", Workdir: dir, Status: TaskDone, Attempts: 1, Created: at}
+	taskDir := writeTaskFixture(t, meta, "finish slice")
+	if err := os.WriteFile(filepath.Join(taskDir, "output.md"), []byte("done answer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Poll 1 with detail=false settles without reading events/output.
+	member := &taskMember{readOnly: true}
+	if err := member.refreshContents(context.Background(), meta.ID, "lead-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if !member.metaRead || member.settledStamp == "" || member.settledDetail {
+		t.Fatalf("after detail=false poll: metaRead=%v settledStamp=%q settledDetail=%v", member.metaRead, member.settledStamp, member.settledDetail)
+	}
+
+	// Hold an exclusive LOCK_EX flock on tasks/<id>/lock via an independent FD.
+	// If Poll 2 attempted withTaskReadLockContext, it would block and cancel!
+	lockPath, err := TaskFile(meta.ID, "lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lf.Close()
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := member.refreshContents(ctx, meta.ID, "lead-2", false); err != nil {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		lf.Close()
+		t.Fatalf("settled fast path unexpectedly acquired flock or failed: %v", err)
+	}
+	if !member.metaRead || member.agent.ParentID != "lead-2" {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		lf.Close()
+		t.Fatalf("settled fast path did not preserve metaRead/ParentID: metaRead=%v parent=%q", member.metaRead, member.agent.ParentID)
+	}
+
+	// Release lock and verify detail escalation false -> true breaks out of fast path and reads output.md.
+	_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	lf.Close()
+	if err := member.refreshContents(context.Background(), meta.ID, "lead-2", true); err != nil {
+		t.Fatal(err)
+	}
+	if !member.settledDetail || lastAssistant(member.agent) != "done answer" {
+		t.Fatalf("detail escalation did not read output.md: settledDetail=%v assistant=%q", member.settledDetail, lastAssistant(member.agent))
+	}
+
+	// Updating meta.json atomically breaks out of settled fast path and picks up changes.
+	meta.Name = "Updated Name"
+	raw, _ := json.Marshal(meta)
+	tmp := filepath.Join(taskDir, "meta.json.tmp")
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(taskDir, "meta.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := member.refreshContents(context.Background(), meta.ID, "lead-2", true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(member.agent.Name, "Updated Name") {
+		t.Fatalf("meta.json update not picked up: name=%q", member.agent.Name)
+	}
+}
+
+func TestRunStateCachesRuntimeAndStatuslineByStatStamp(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	m := model.Manifest{Version: 1, ID: "stat-cache-run", LaunchID: "L1", Profile: model.Profile{Engine: "claude"}, RootSessionID: "s"}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)
+	if err := store.Write(m.ID, "runtime.json", model.Runtime{LaunchID: "L1", PID: 101, Started: started}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(m.ID, usage.StatusFile, usage.Status{Received: started, Window: 200000, Context: 12000, Model: "claude-opus"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var st runState
+	rt1, err := st.readLaunchRuntimeCached(m)
+	if err != nil || rt1.PID != 101 || !st.runtimeCache.valid {
+		t.Fatalf("first runtime read: rt=%+v err=%v valid=%v", rt1, err, st.runtimeCache.valid)
+	}
+	var u1 model.Usage
+	st.applyStatuslineCached(m, &u1, started.Add(time.Second))
+	if u1.Context != 12000 || u1.Window != 200000 || !st.statuslineCache.valid {
+		t.Fatalf("first statusline read: u=%+v valid=%v", u1, st.statuslineCache.valid)
+	}
+
+	// Update both files atomically via store.Write -> cache must invalidate immediately.
+	if err := store.Write(m.ID, "runtime.json", model.Runtime{LaunchID: "L1", PID: 202, Started: started}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(m.ID, usage.StatusFile, usage.Status{Received: started.Add(time.Minute), Window: 200000, Context: 55000, Model: "claude-sonnet"}); err != nil {
+		t.Fatal(err)
+	}
+	rt2, err := st.readLaunchRuntimeCached(m)
+	if err != nil || rt2.PID != 202 {
+		t.Fatalf("updated runtime not observed: rt=%+v err=%v", rt2, err)
+	}
+	var u2 model.Usage
+	st.applyStatuslineCached(m, &u2, started.Add(2*time.Minute))
+	if u2.Context != 55000 || u2.Model != "claude-sonnet" {
+		t.Fatalf("updated statusline not observed: u=%+v", u2)
+	}
+}
+
+func TestClaudeApplyWireMatchesApplyRecordEquivalence(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "claude-diff.jsonl")
+	ts := func(sec int) string { return time.Date(2026, 11, 9, 8, 0, sec, 0, time.UTC).Format(time.RFC3339) }
+
+	lines := []object{
+		{"type": "attachment", "timestamp": ts(0), "attachment": object{"type": "instructions", "files": []any{object{"path": "/repo/CLAUDE.md", "type": "project", "content": "rules text"}}}},
+		{"type": "attachment", "timestamp": ts(1), "attachment": object{"type": "hook_non_blocking_error", "command": "loomd hook", "hookEvent": "PreToolUse", "stderr": "boom"}},
+		claudePrompt(ts(2), "implement feature X"),
+		{"type": "assistant", "timestamp": ts(3), "uuid": "a1", "cwd": "/repo", "message": object{
+			"id": "m1", "model": "claude-opus-4", "stop_reason": "tool_use",
+			"usage": object{"input_tokens": 1000, "cache_creation_input_tokens": 200, "cache_read_input_tokens": 300},
+			"content": []any{
+				object{"type": "thinking", "thinking": "internal thought"},
+				object{"type": "text", "text": "Checking files"},
+				object{"type": "tool_use", "id": "tu_read", "name": "Read", "input": object{"file_path": "/repo/CLAUDE.md"}},
+				object{"type": "tool_use", "id": "tu_bash", "name": "Bash", "input": object{"command": "go test ./..."}},
+				object{"type": "tool_use", "id": "tu_edit", "name": "Edit", "input": object{"file_path": "/repo/a.go", "old_string": "a\nb", "new_string": "a\nb\nc"}},
+				object{"type": "tool_use", "id": "tu_write", "name": "Write", "input": object{"file_path": "/repo/b.go", "content": "line1\nline2"}},
+				object{"type": "tool_use", "id": "tu_ag", "name": "Agent", "input": object{"description": "sub worker", "subagent_type": "coder", "prompt": "do work"}},
+				object{"type": "tool_use", "id": "tu_todo", "name": "TodoWrite", "input": object{"todos": []any{object{"content": "Step 1", "status": "in_progress"}}}},
+				object{"type": "tool_use", "id": "tu_ws", "name": "WebSearch", "input": object{"query": "golang json"}},
+				object{"type": "tool_use", "id": "tu_ask", "name": "AskUserQuestion", "input": object{"questions": []any{object{"question": "Confirm?", "options": []any{object{"label": "Yes"}}}}}},
+			},
+		}},
+		claudeRec("user", ts(4), object{"role": "user", "content": []any{
+			object{"type": "tool_result", "tool_use_id": "tu_read", "content": "rules text updated"},
+		}}, object{"toolUseResult": object{"type": "text", "file": object{"filePath": "/repo/CLAUDE.md", "startLine": 1, "numLines": 10, "totalLines": 10, "content": "rules text updated"}}}),
+		claudeRec("user", ts(5), object{"role": "user", "content": []any{
+			object{"type": "tool_result", "tool_use_id": "tu_bash", "content": "ok"},
+			object{"type": "tool_result", "tool_use_id": "tu_edit", "content": "edited"},
+			object{"type": "tool_result", "tool_use_id": "tu_write", "content": "written"},
+			object{"type": "tool_result", "tool_use_id": "tu_ask", "content": "Yes"},
+		}}, nil),
+		claudeRec("user", ts(6), object{"role": "user", "content": []any{
+			object{"type": "tool_result", "tool_use_id": "tu_ag", "content": "spawned"},
+		}}, object{"toolUseResult": object{"agentId": "child-1", "status": "completed"}}),
+		claudeRec("user", ts(7), object{"role": "user", "content": []any{
+			object{"type": "tool_result", "tool_use_id": "tu_ws", "content": "results"},
+		}}, object{"toolUseResult": object{"searchCount": 2}}),
+		{"type": "system", "subtype": "compact_boundary", "timestamp": ts(8), "compactMetadata": object{"trigger": "auto"}},
+		{"type": "system", "subtype": "model_fallback", "timestamp": ts(9), "originalModel": "claude-opus-4", "fallbackModel": "claude-sonnet-4", "trigger": "overloaded"},
+		{"type": "custom-title", "timestamp": ts(10), "customTitle": "My Feature"},
+		claudeAssistant(ts(11), "end_turn", object{"type": "text", "text": "All done."}),
+		{"type": "system", "subtype": "turn_duration", "timestamp": ts(12)},
+		{"type": "user", "isSidechain": true, "timestamp": ts(13), "message": object{"role": "user", "content": "ignored sidechain"}},
+	}
+	var rawLines [][]byte
+	for _, rec := range lines {
+		b, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawLines = append(rawLines, b)
+	}
+	if err := os.WriteFile(path, append(bytes.Join(rawLines, []byte("\n")), '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Path A: production typed applyWire via claudeFile.parse.
+	fWire := newClaudeFile(path)
+	aWire := model.Agent{ID: "root", Kind: "claude"}
+	sWire := model.Snapshot{Agents: []model.Agent{aWire}}
+	linksWire := map[string]string{}
+	if err := fWire.parse(&aWire, &sWire, linksWire, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Path B: untyped applyRecord directly on every line.
+	fObj := newClaudeFile(path)
+	aObj := model.Agent{ID: "root", Kind: "claude"}
+	sObj := model.Snapshot{Agents: []model.Agent{aObj}}
+	linksObj := map[string]string{}
+	for _, line := range rawLines {
+		var o object
+		if err := json.Unmarshal(line, &o); err != nil {
+			t.Fatal(err)
+		}
+		fObj.applyRecord(o, &aObj, &sObj, linksObj, time.Time{})
+	}
+
+	if !reflect.DeepEqual(aWire, aObj) {
+		t.Fatalf("Agent mismatch between applyWire and applyRecord:\nwire=%+v\nobj=%+v", aWire, aObj)
+	}
+	if !reflect.DeepEqual(sWire, sObj) {
+		t.Fatalf("Snapshot mismatch:\nwire=%+v\nobj=%+v", sWire, sObj)
+	}
+	if !reflect.DeepEqual(linksWire, linksObj) {
+		t.Fatalf("links mismatch: wire=%v obj=%v", linksWire, linksObj)
+	}
+	if !reflect.DeepEqual(fWire.rules, fObj.rules) {
+		t.Fatalf("rules mismatch: wire=%+v obj=%+v", fWire.rules, fObj.rules)
+	}
+	if fWire.claudeTitles != fObj.claudeTitles {
+		t.Fatalf("titles mismatch: wire=%+v obj=%+v", fWire.claudeTitles, fObj.claudeTitles)
+	}
+}
+
+func TestNativeTurnsPerSessionConcurrencyNoGlobalBlock(t *testing.T) {
+	sA, addA := nativeTurnFixture(t, "claude")
+	sB, addB := nativeTurnFixture(t, "claude")
+	addA(map[string]any{"type": "assistant", "sessionId": sA.ID, "uuid": "a1", "timestamp": "2026-11-12T00:00:00Z", "message": map[string]any{"role": "assistant", "content": "A done", "stop_reason": "end_turn"}})
+	addB(map[string]any{"type": "assistant", "sessionId": sB.ID, "uuid": "b1", "timestamp": "2026-11-12T00:00:00Z", "message": map[string]any{"role": "assistant", "content": "B done", "stop_reason": "end_turn"}})
+
+	var tails NativeTurns
+	if _, err := tails.Snapshot(context.Background(), sA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tails.Snapshot(context.Background(), sB); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold session A's per-entry mutex to simulate session A blocked on disk I/O.
+	keyA := sA.Engine + "\x00" + sA.ID + "\x00" + sA.Transcript
+	tails.mu.Lock()
+	tA := tails.tails[keyA]
+	tails.mu.Unlock()
+
+	tA.mu.Lock()
+	defer tA.mu.Unlock()
+
+	// Cached(sA) must return false (busy), while Cached(sB) and Snapshot(sB) must succeed without blocking!
+	if _, ok := tails.Cached(sA); ok {
+		t.Fatal("Cached(sA) succeeded while sA was busy")
+	}
+	if leadB, ok := tails.Cached(sB); !ok || leadB.Status != model.Done {
+		t.Fatalf("Cached(sB) blocked or missed while sA busy: ok=%v status=%s", ok, leadB.Status)
+	}
+	leadB, err := tails.Snapshot(context.Background(), sB)
+	if err != nil || leadB.Status != model.Done {
+		t.Fatalf("Snapshot(sB) failed while sA busy: status=%s err=%v", leadB.Status, err)
+	}
+}
+
+func TestManualTailsCodexMissingSubagentUsesTwoTierLookupAndTTL(t *testing.T) {
+	t.Parallel()
+	codexHome := t.TempDir()
+	day1 := filepath.Join(codexHome, "sessions", "2026", "11", "06")
+	if err := os.MkdirAll(day1, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rootID := "019b0000-0000-7000-8000-000000000001"
+	missingID := "019b0000-0000-7000-8000-000000000099"
+	rootPath := filepath.Join(day1, "rollout-2026-11-06T06-00-00-"+rootID+".jsonl")
+	writeLines(t, rootPath,
+		codexMeta(rootID, "", ""),
+		native("event_msg", object{"type": "item_completed", "item": object{
+			"type": "SubAgentActivity", "id": "sub-1", "kind": "started",
+			"agent_thread_id": missingID, "agent_path": "/root/ghost",
+		}}, 1),
+	)
+
+	var tails ManualTails
+	t.Cleanup(tails.Close)
+	cs := ManualSession{Engine: "codex", ID: rootID, Transcript: rootPath}
+	snap1 := waitManual(t, &tails, cs)
+	if len(snap1.Agents) != 2 {
+		t.Fatalf("agents = %d, want 2", len(snap1.Agents))
+	}
+
+	// Verify missingID is recorded in c.missing with TTL backoff.
+	key := cs.Engine + "\x00" + cs.Transcript
+	tails.mu.Lock()
+	missAt1 := tails.tails[key].codex.missing[missingID]
+	tails.mu.Unlock()
+	if missAt1.IsZero() {
+		t.Fatal("missing Codex subagent was not recorded in codexCollector.missing")
+	}
+
+	// Warm poll within TTL must not re-run fallback scan (missAt unchanged) and must reuse cached snapshot.
+	snap2, ok := tails.Snapshot(cs)
+	if !ok || len(snap2.Agents) != 2 {
+		t.Fatalf("warm poll = ok=%v agents=%d", ok, len(snap2.Agents))
+	}
+	tails.mu.Lock()
+	missAt2 := tails.tails[key].codex.missing[missingID]
+	tails.mu.Unlock()
+	if !missAt2.Equal(missAt1) {
+		t.Fatalf("fallback rescanned within TTL: %v -> %v", missAt1, missAt2)
+	}
+
+	// Creating child rollout in same rootDir is found immediately on next poll via codexDirJSONL without waiting for fallback TTL.
+	childPath := filepath.Join(day1, "rollout-2026-11-06T06-01-00-"+missingID+".jsonl")
+	writeLines(t, childPath, codexMeta(missingID, rootID, ""), native("event_msg", object{"type": "task_started", "turn_id": "ct1"}, 2))
+	// Bump dir mtime so codexDirJSONL refreshes (guaranteed on file create, bump explicitly for coarse fs clocks).
+	future := time.Now().Add(time.Second)
+	_ = os.Chtimes(day1, future, future)
+	snap3, ok := tails.Snapshot(cs)
+	if !ok {
+		t.Fatal("third poll failed")
+	}
+	child := agentOf(snap3, missingID)
+	if child == nil || child.Source != childPath || child.Status != model.Active {
+		t.Fatalf("same-dir child not discovered via two-tier lookup: %+v", child)
+	}
+}
+
+func BenchmarkNativeTurns2MiBFilteredTranscript(b *testing.B) {
+	dir := b.TempDir()
+	path := filepath.Join(dir, "big.jsonl")
+	var buf bytes.Buffer
+	pad := strings.Repeat("p", 16<<10)
+	for i := 0; i < 100; i++ {
+		fmt.Fprintf(&buf, `{"type":"progress","sessionId":"s1","data":{"payload":%q}}`+"\n", pad)
+	}
+	buf.WriteString(`{"type":"user","sessionId":"s1","uuid":"u1","timestamp":"2026-11-12T00:00:00Z","message":{"role":"user","content":"hello"}}` + "\n")
+	buf.WriteString(`{"type":"assistant","sessionId":"s1","uuid":"a1","timestamp":"2026-11-12T00:00:01Z","message":{"role":"assistant","stop_reason":"end_turn","usage":{"input_tokens":100,"cache_creation":{"ephemeral_5m_input_tokens":50}},"content":[{"type":"thinking","thinking":"` + pad + `"},{"type":"text","text":"done"}]}}` + "\n")
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	ms := ManualSession{Engine: "claude", ID: "s1", Transcript: path}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		var nt NativeTurns
+		if _, err := nt.Snapshot(context.Background(), ms); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkClaudeFileParseWire(b *testing.B) {
+	dir := b.TempDir()
+	path := filepath.Join(dir, "transcript.jsonl")
+	var buf bytes.Buffer
+	ts := time.Date(2026, 11, 9, 8, 0, 0, 0, time.UTC)
+	for i := 0; i < 400; i++ {
+		t1 := ts.Add(time.Duration(i*3) * time.Second).Format(time.RFC3339)
+		t2 := ts.Add(time.Duration(i*3+1) * time.Second).Format(time.RFC3339)
+		t3 := ts.Add(time.Duration(i*3+2) * time.Second).Format(time.RFC3339)
+		fmt.Fprintf(&buf, `{"type":"assistant","timestamp":%q,"uuid":"a%d","message":{"id":"m%d","model":"claude-opus-4","stop_reason":"tool_use","usage":{"input_tokens":500,"cache_read_input_tokens":1000},"content":[{"type":"tool_use","id":"c%d","name":"Read","input":{"file_path":"/repo/file%d.go"}}]}}`+"\n", t1, i, i, i, i)
+		fmt.Fprintf(&buf, `{"type":"user","timestamp":%q,"uuid":"u%d","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"c%d","content":"file contents here"}]}}`+"\n", t2, i, i)
+		fmt.Fprintf(&buf, `{"type":"system","subtype":"turn_duration","timestamp":%q}`+"\n", t3)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		f := newClaudeFile(path)
+		a := model.Agent{ID: "root", Kind: "claude"}
+		s := model.Snapshot{Agents: []model.Agent{a}}
+		if err := f.parse(&a, &s, map[string]string{}, time.Time{}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkReadHooks5000EventsUnchangedPoll(b *testing.B) {
+	dir := b.TempDir()
+	b.Setenv("XDG_STATE_HOME", dir)
+	b.Setenv("HOME", dir)
+	m := model.Manifest{Version: 1, ID: "bench-hooks", Profile: model.Profile{Engine: "claude"}, RootSessionID: "root"}
+	if err := store.Create(m); err != nil {
+		b.Fatal(err)
+	}
+	runDir, err := store.Dir(m.ID)
+	if err != nil {
+		b.Fatal(err)
+	}
+	base := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	var buf bytes.Buffer
+	tick := 0
+	emit := func(ev HookEvent) {
+		tick++
+		ev.Received = base.Add(time.Duration(tick) * time.Millisecond)
+		raw, _ := json.Marshal(ev)
+		buf.Write(raw)
+		buf.WriteByte('\n')
+	}
+	for turn := 0; turn < 250; turn++ {
+		emit(HookEvent{Event: "UserPromptSubmit", SessionID: "root"})
+		for step := 0; step < 9; step++ {
+			id := fmt.Sprintf("c%d_%d", turn, step)
+			emit(HookEvent{Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: id, Activity: "读 f.go"})
+			emit(HookEvent{Event: "PostToolUse", SessionID: "root", Tool: "Read", ToolUseID: id})
+		}
+		emit(HookEvent{Event: "Stop", SessionID: "root"})
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "events.jsonl"), buf.Bytes(), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	var hl hookLog
+	warm := model.Snapshot{Agents: []model.Agent{{ID: "root", Kind: "claude"}}}
+	readHooksWith(m, &warm, &hl, nil)
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		s := model.Snapshot{Agents: []model.Agent{{ID: "root", Kind: "claude"}}}
+		readHooksWith(m, &s, &hl, nil)
+	}
+}
+
+var _ = io.EOF

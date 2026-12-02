@@ -1,13 +1,16 @@
 package providers
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -392,6 +395,347 @@ func codexContextArgs(args []string, context *model.CodexContext) []string {
 	return out
 }
 
+type hookBackgroundTaskWire struct {
+	ID          string `json:"id"`
+	Type        string `json:"type"`
+	Status      string `json:"status"`
+	Description string `json:"description"`
+}
+
+// hookInputWire decodes only the allowlisted hook fields while leaving
+// tool_input and tool_response as zero-copy raw slices so multi-MiB payloads
+// (e.g. PostToolUse Read/Bash tool_response or PreToolUse Write content) are
+// fast-skipped without allocating maps or strings.
+type hookInputWire struct {
+	Event            string        `json:"hook_event_name"`
+	SessionID        string        `json:"session_id"`
+	Transcript       string        `json:"transcript_path"`
+	AgentID          string        `json:"agent_id"`
+	AgentType        string        `json:"agent_type"`
+	Tool             string        `json:"tool_name"`
+	ToolUseID        string        `json:"tool_use_id"`
+	TaskID           string        `json:"task_id"`
+	TaskSubject      string        `json:"task_subject"`
+	TaskDescription  string        `json:"task_description"`
+	NewCwd           string        `json:"new_cwd"`
+	Reason           string        `json:"reason"`
+	Trigger          string        `json:"trigger"`
+	MCPServer        string        `json:"mcp_server_name"`
+	TeammateName     string        `json:"teammate_name"`
+	TeamName         string        `json:"team_name"`
+	Message          string        `json:"message"`
+	NotificationType string        `json:"notification_type"`
+	CWD              string        `json:"cwd"`
+	Error            string        `json:"error"`
+	ErrorDetails     string        `json:"error_details"`
+	LastAssistant    string        `json:"last_assistant_message"`
+	Source           string        `json:"source"`
+	BackgroundTasks  claudeRawJSON `json:"background_tasks"`
+	ToolInput        claudeRawJSON `json:"tool_input"`
+	ToolResponse     claudeRawJSON `json:"tool_response"`
+	// SessionStart(resume) recache fields: kept raw so malformed values are
+	// omitted individually without failing the whole wire decode.
+	SecondsSinceLastResponse claudeRawJSON `json:"seconds_since_last_response"`
+	ContextTokens            claudeRawJSON `json:"context_tokens"`
+	PromptCacheLikelyExpired claudeRawJSON `json:"prompt_cache_likely_expired"`
+	EstimatedCacheWriteUSD   claudeRawJSON `json:"estimated_cache_write_usd"`
+}
+
+func hookRecacheWire(w *hookInputWire) *HookRecache {
+	var r HookRecache
+	count := func(raw claudeRawJSON) (int, bool) {
+		b := bytes.TrimSpace(raw)
+		if len(b) == 0 {
+			return 0, false
+		}
+		var n float64
+		if json.Unmarshal(b, &n) != nil {
+			return 0, false
+		}
+		return int(n), n >= 0 && n < 1e12
+	}
+	if n, ok := count(w.SecondsSinceLastResponse); ok {
+		r.Idle = &n
+	}
+	if n, ok := count(w.ContextTokens); ok {
+		r.Tokens = n
+	}
+	if b := bytes.TrimSpace(w.PromptCacheLikelyExpired); len(b) > 0 {
+		var v bool
+		if json.Unmarshal(b, &v) == nil {
+			r.Expired = &v
+		}
+	}
+	if b := bytes.TrimSpace(w.EstimatedCacheWriteUSD); len(b) > 0 {
+		var f float64
+		if json.Unmarshal(b, &f) == nil && f >= 0 {
+			r.USD = &f
+		}
+	}
+	if r == (HookRecache{}) {
+		return nil
+	}
+	return &r
+}
+
+func decodeHookObject(raw claudeRawJSON) object {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '{' {
+		return nil
+	}
+	var o object
+	if json.Unmarshal(b, &o) != nil {
+		return nil
+	}
+	return o
+}
+
+func hookToolActivityWire(name string, raw claudeRawJSON) string {
+	b := bytes.TrimSpace(raw)
+	isObj := len(b) > 0 && b[0] == '{'
+	fallback := func() string {
+		return claudeToolActivity(name, decodeHookObject(raw))
+	}
+	switch name {
+	case "Bash":
+		if !isObj {
+			return describeCommand("")
+		}
+		var in struct {
+			Command string `json:"command"`
+		}
+		if err := json.Unmarshal(b, &in); err != nil {
+			return fallback()
+		}
+		return describeCommand(in.Command)
+	case "Read":
+		if !isObj {
+			return "读 " + filepath.Base("")
+		}
+		var in struct {
+			FilePath string `json:"file_path"`
+		}
+		if err := json.Unmarshal(b, &in); err != nil {
+			return fallback()
+		}
+		return "读 " + filepath.Base(in.FilePath)
+	case "Edit", "MultiEdit", "Write":
+		if !isObj {
+			return "改 " + filepath.Base("")
+		}
+		var in struct {
+			FilePath string `json:"file_path"`
+		}
+		if err := json.Unmarshal(b, &in); err != nil {
+			return fallback()
+		}
+		return "改 " + filepath.Base(in.FilePath)
+	case "NotebookEdit":
+		if !isObj {
+			return "改 " + filepath.Base("")
+		}
+		var in struct {
+			NotebookPath string `json:"notebook_path"`
+		}
+		if err := json.Unmarshal(b, &in); err != nil {
+			return fallback()
+		}
+		return "改 " + filepath.Base(in.NotebookPath)
+	case "Grep":
+		if !isObj {
+			return "搜 "
+		}
+		var in struct {
+			Pattern string `json:"pattern"`
+		}
+		if err := json.Unmarshal(b, &in); err != nil {
+			return fallback()
+		}
+		return "搜 " + in.Pattern
+	case "Glob":
+		if !isObj {
+			return "找 "
+		}
+		var in struct {
+			Pattern string `json:"pattern"`
+		}
+		if err := json.Unmarshal(b, &in); err != nil {
+			return fallback()
+		}
+		return "找 " + in.Pattern
+	case "Agent", "Task":
+		if !isObj {
+			return "派出 子 Agent"
+		}
+		var in struct {
+			Description  string `json:"description"`
+			SubagentType string `json:"subagent_type"`
+		}
+		if err := json.Unmarshal(b, &in); err != nil {
+			return fallback()
+		}
+		return "派出 " + firstNonEmpty(in.Description, in.SubagentType, "子 Agent")
+	case "WebFetch":
+		if !isObj {
+			return "读网页"
+		}
+		var in struct {
+			URL string `json:"url"`
+		}
+		if err := json.Unmarshal(b, &in); err != nil {
+			return fallback()
+		}
+		if u, err := url.Parse(in.URL); err == nil && u.Host != "" {
+			return "读网页 " + u.Host
+		}
+		return "读网页"
+	case "WebSearch":
+		if !isObj {
+			return "搜索 "
+		}
+		var in struct {
+			Query string `json:"query"`
+		}
+		if err := json.Unmarshal(b, &in); err != nil {
+			return fallback()
+		}
+		return "搜索 " + in.Query
+	case "TodoWrite", "TaskCreate", "TaskUpdate":
+		return "更新任务"
+	case "AskUserQuestion":
+		return "向你提问"
+	case "ExitPlanMode":
+		return "提交计划"
+	case "Skill":
+		if !isObj {
+			return "使用技能 "
+		}
+		var in struct {
+			Skill string `json:"skill"`
+		}
+		if err := json.Unmarshal(b, &in); err != nil {
+			return fallback()
+		}
+		return "使用技能 " + in.Skill
+	case "Workflow":
+		return workflowActivity(decodeHookObject(raw))
+	}
+	if server, tool, ok := strings.Cut(strings.TrimPrefix(name, "mcp__"), "__"); ok && strings.HasPrefix(name, "mcp__") {
+		return server + " · " + tool
+	}
+	return name
+}
+
+func hookBashPreToolWire(raw claudeRawJSON) (activity string, expect, sleep time.Duration) {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '{' {
+		return describeCommand(""), 0, 0
+	}
+	var in struct {
+		Command         string        `json:"command"`
+		Timeout         claudeRawJSON `json:"timeout"`
+		RunInBackground claudeRawJSON `json:"run_in_background"`
+	}
+	if err := json.Unmarshal(b, &in); err != nil {
+		o := decodeHookObject(raw)
+		expect, sleep = claudeBashWait(o)
+		return claudeToolActivity("Bash", o), expect, sleep
+	}
+	activity = describeCommand(in.Command)
+	if bgRaw := bytes.TrimSpace(in.RunInBackground); len(bgRaw) > 0 {
+		var bg bool
+		if json.Unmarshal(bgRaw, &bg) == nil && bg {
+			return activity, 0, 0
+		}
+	}
+	var limit time.Duration
+	if toRaw := bytes.TrimSpace(in.Timeout); len(toRaw) > 0 {
+		if toRaw[0] == '"' {
+			var s string
+			if json.Unmarshal(toRaw, &s) == nil {
+				if ms, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil {
+					limit = time.Duration(ms) * time.Millisecond
+				}
+			}
+		} else {
+			var v float64
+			if json.Unmarshal(toRaw, &v) == nil {
+				limit = time.Duration(v) * time.Millisecond
+			}
+		}
+	}
+	w := waitOf(in.Command)
+	return activity, max(limit, w.Declared, 0), w.Sleep
+}
+
+func hookPermissionWire(name string, raw claudeRawJSON, cwd string) (string, string) {
+	b := bytes.TrimSpace(raw)
+	isObj := len(b) > 0 && b[0] == '{'
+	fallback := func() (string, string) {
+		return claudePermission(name, decodeHookObject(raw), cwd)
+	}
+	switch name {
+	case "Bash":
+		if !isObj {
+			return claudePermission(name, nil, cwd)
+		}
+		var in struct {
+			Command string `json:"command"`
+		}
+		if err := json.Unmarshal(b, &in); err != nil {
+			return fallback()
+		}
+		return claudePermission(name, object{"command": in.Command}, cwd)
+	case "Edit", "MultiEdit", "Write", "NotebookEdit":
+		if !isObj {
+			return claudePermission(name, nil, cwd)
+		}
+		var in struct {
+			FilePath     string `json:"file_path"`
+			NotebookPath string `json:"notebook_path"`
+		}
+		if err := json.Unmarshal(b, &in); err != nil {
+			return fallback()
+		}
+		return claudePermission(name, object{"file_path": in.FilePath, "notebook_path": in.NotebookPath}, cwd)
+	case "Read":
+		if !isObj {
+			return claudePermission(name, nil, cwd)
+		}
+		var in struct {
+			FilePath string `json:"file_path"`
+		}
+		if err := json.Unmarshal(b, &in); err != nil {
+			return fallback()
+		}
+		return claudePermission(name, object{"file_path": in.FilePath}, cwd)
+	case "WebFetch":
+		if !isObj {
+			return claudePermission(name, nil, cwd)
+		}
+		var in struct {
+			URL string `json:"url"`
+		}
+		if err := json.Unmarshal(b, &in); err != nil {
+			return fallback()
+		}
+		return claudePermission(name, object{"url": in.URL}, cwd)
+	case "ExitPlanMode":
+		if !isObj {
+			return claudePermission(name, nil, cwd)
+		}
+		var in struct {
+			Plan string `json:"plan"`
+		}
+		if err := json.Unmarshal(b, &in); err != nil {
+			return fallback()
+		}
+		return claudePermission(name, object{"plan": in.Plan}, cwd)
+	default:
+		return hookToolActivityWire(name, raw), ""
+	}
+}
+
 func ReceiveHook(input io.Reader) error {
 	id := os.Getenv("LOOM_RUN_ID")
 	if id == "" {
@@ -419,11 +763,168 @@ func ReceiveHook(input io.Reader) error {
 	if len(b) > maxHookInput {
 		return errors.New("hook payload exceeds 16 MiB")
 	}
-	var raw object
-	if err := json.Unmarshal(b, &raw); err != nil {
+	var w hookInputWire
+	if err := json.Unmarshal(b, &w); err != nil {
+		var te *json.UnmarshalTypeError
+		if errors.As(err, &te) {
+			var raw object
+			if err := json.Unmarshal(b, &raw); err != nil {
+				return fmt.Errorf("invalid native hook JSON: %w", err)
+			}
+			return store.WithRunLock(id, func() error { return recordHook(m, dir, raw) })
+		}
 		return fmt.Errorf("invalid native hook JSON: %w", err)
 	}
-	return store.WithRunLock(id, func() error { return recordHook(m, dir, raw) })
+	return store.WithRunLock(id, func() error { return recordHookWire(m, dir, &w) })
+}
+
+func recordHookWire(m model.Manifest, dir string, w *hookInputWire) error {
+	e := HookEvent{
+		Received: time.Now().UTC(), Event: w.Event,
+		SessionID: w.SessionID, Transcript: w.Transcript,
+		AgentID: w.AgentID, AgentType: w.AgentType, Tool: w.Tool,
+		TaskID: w.TaskID, TaskSubject: w.TaskSubject, TaskDescription: w.TaskDescription,
+		NewCwd: w.NewCwd, Reason: w.Reason, Trigger: w.Trigger,
+		MCPServer: w.MCPServer, TeammateName: w.TeammateName, TeamName: w.TeamName,
+		ToolUseID: w.ToolUseID,
+	}
+	if bg := bytes.TrimSpace(w.BackgroundTasks); len(bg) > 0 && bg[0] == '[' {
+		var tasks []hookBackgroundTaskWire
+		if err := json.Unmarshal(bg, &tasks); err == nil {
+			list := make([]HookBackgroundTask, 0, len(tasks))
+			for _, t := range tasks {
+				list = append(list, HookBackgroundTask{ID: t.ID, Type: t.Type, Status: t.Status, Description: model.Clip(model.OneLine(t.Description), 100)})
+			}
+			e.Background = &list
+		} else {
+			var anyTasks []any
+			if json.Unmarshal(bg, &anyTasks) == nil {
+				list := make([]HookBackgroundTask, 0, len(anyTasks))
+				for _, task := range anyTasks {
+					t := obj(task)
+					list = append(list, HookBackgroundTask{ID: str(t["id"]), Type: str(t["type"]), Status: str(t["status"]), Description: model.Clip(model.OneLine(str(t["description"])), 100)})
+				}
+				e.Background = &list
+			}
+		}
+	}
+	if e.Tool == "TaskUpdate" || e.Tool == "TaskCreate" {
+		if rawIn := bytes.TrimSpace(w.ToolInput); len(rawIn) > 0 && rawIn[0] == '{' {
+			var in struct {
+				TaskID  string `json:"taskId"`
+				Subject string `json:"subject"`
+				Owner   string `json:"owner"`
+				Status  string `json:"status"`
+			}
+			if json.Unmarshal(rawIn, &in) == nil {
+				e.TaskID, e.TaskSubject, e.TaskOwner, e.TaskStatus = in.TaskID, in.Subject, in.Owner, in.Status
+			} else {
+				o := decodeHookObject(rawIn)
+				e.TaskID, e.TaskSubject, e.TaskOwner, e.TaskStatus = str(o["taskId"]), str(o["subject"]), str(o["owner"]), str(o["status"])
+			}
+		} else {
+			e.TaskID, e.TaskSubject, e.TaskOwner, e.TaskStatus = "", "", "", ""
+		}
+		var respObj object
+		getResp := func() object {
+			if respObj == nil {
+				respObj = decodeHookObject(w.ToolResponse)
+			}
+			return respObj
+		}
+		if rawResp := bytes.TrimSpace(w.ToolResponse); len(rawResp) > 0 && rawResp[0] == '{' {
+			var resp struct {
+				Success claudeRawJSON `json:"success"`
+				Task    claudeRawJSON `json:"task"`
+			}
+			if json.Unmarshal(rawResp, &resp) == nil {
+				if e.TaskID == "" {
+					if taskRaw := bytes.TrimSpace(resp.Task); len(taskRaw) > 0 && taskRaw[0] == '{' {
+						var tk struct {
+							ID string `json:"id"`
+						}
+						if json.Unmarshal(taskRaw, &tk) == nil {
+							e.TaskID = tk.ID
+						} else {
+							e.TaskID = str(nested(getResp(), "task", "id"))
+						}
+					}
+				}
+				if e.Tool == "TaskUpdate" {
+					var success bool
+					if sRaw := bytes.TrimSpace(resp.Success); len(sRaw) > 0 {
+						_ = json.Unmarshal(sRaw, &success)
+					}
+					if !success {
+						e.TaskStatus = ""
+					}
+				}
+			} else {
+				if e.TaskID == "" {
+					e.TaskID = str(nested(getResp(), "task", "id"))
+				}
+				if e.Tool == "TaskUpdate" {
+					success, _ := getResp()["success"].(bool)
+					if !success {
+						e.TaskStatus = ""
+					}
+				}
+			}
+		} else if e.Tool == "TaskUpdate" {
+			e.TaskStatus = ""
+		}
+	}
+	switch e.Event {
+	case "Notification":
+		e.Message = model.Clip(model.OneLine(w.Message), 300)
+		e.NotificationType = w.NotificationType
+	case "PermissionRequest":
+		text, risk := hookPermissionWire(e.Tool, w.ToolInput, w.CWD)
+		e.Message, e.Risk = model.Clip(model.OneLine(text), 300), risk
+	case "PermissionDenied":
+		msg := w.Reason
+		if msg == "" {
+			msg = hookToolActivityWire(e.Tool, w.ToolInput)
+		}
+		e.Message = model.Clip(model.OneLine(msg), 300)
+	case "Elicitation":
+		// An MCP server asks the user for input; this blocks the agent like a
+		// question.
+		e.Message = model.Clip(model.OneLine(w.Message), 300)
+		if e.Message == "" && e.MCPServer != "" {
+			e.Message = model.Clip(model.OneLine(e.MCPServer+" 请求输入"), 300)
+		}
+	case "PreToolUse":
+		if e.Tool == "Bash" {
+			act, expect, sleep := hookBashPreToolWire(w.ToolInput)
+			e.Activity = model.ClipMasked(model.OneLine(act), 160)
+			e.Expect, e.Sleep = int(expect/time.Second), int(sleep/time.Second)
+		} else {
+			e.Activity = model.ClipMasked(model.OneLine(hookToolActivityWire(e.Tool, w.ToolInput)), 160)
+		}
+		if e.Tool == "AskUserQuestion" {
+			if ask := claudeAsk(decodeHookObject(w.ToolInput), e.Received); ask != nil {
+				e.Message, e.Options, e.OptionNotes, e.Multi, e.Preview, e.Questions = model.Clip(model.OneLine(ask.Text), 300), ask.Options, ask.OptionNotes, ask.Multi, ask.Preview, ask.Questions
+				e.Items = ask.Items
+			}
+		}
+	case "StopFailure":
+		e.Error = model.Clip(model.OneLine(w.Error), 80)
+		e.Message = model.Clip(model.OneLine(firstNonEmpty(w.ErrorDetails, w.LastAssistant)), 300)
+	case "SessionStart":
+		if !sessionStartSources[w.Source] {
+			return nil // compaction and unknown sources do not start a session
+		}
+		e.Source = w.Source
+		if e.Source == "resume" {
+			e.Recache = hookRecacheWire(w)
+		}
+	case "":
+		return errors.New("hook_event_name is missing")
+	case interruptedEvent:
+		return errors.New("reserved hook event name")
+	}
+	return persistHookEvent(m, dir, e, w.Source)
 }
 
 func recordHook(m model.Manifest, dir string, raw object) error {
@@ -504,9 +1005,13 @@ func recordHook(m model.Manifest, dir string, raw object) error {
 	case interruptedEvent:
 		return errors.New("reserved hook event name")
 	}
+	return persistHookEvent(m, dir, e, str(raw["source"]))
+}
+
+func persistHookEvent(m model.Manifest, dir string, e HookEvent, source string) error {
 	if m.Profile.Engine == "claude" && e.SessionID != "" && e.AgentID == "" && e.SessionID != store.CurrentSession(m) {
 		switch {
-		case e.Event == "SessionStart" && rootSwitchSources[str(raw["source"])] && claudeTranscriptOf(e.SessionID, e.Transcript):
+		case e.Event == "SessionStart" && rootSwitchSources[source] && claudeTranscriptOf(e.SessionID, e.Transcript):
 			// The running CLI moved to another session: it is the run's
 			// session from now on. The write is under the run lock, so
 			// no hook of the old session binds after it.
@@ -563,39 +1068,571 @@ func codexRoot(path, id string) bool {
 	return err == nil && str(p["id"]) == id && str(p["parent_thread_id"]) == "" && str(nested(p["source"], "subagent", "thread_spawn", "parent_thread_id")) == ""
 }
 
+// hookActiveMarker is an in-memory compacted replay event representing a folded
+// Active status transition (never persisted to events.jsonl).
+const hookActiveMarker = "loom:_active_at"
+
+type hookAgentFold struct {
+	subagentStarted    bool
+	subagentType       string
+	earliestActive     time.Time
+	latestHookSeen     time.Time
+	latestToolSeen     time.Time
+	latestCwd          string
+	compactingSet      bool
+	compacting         bool
+	latestPlanCall     string
+	closedCalls        map[string]struct{}
+	latestAskToolClose time.Time
+	failureEntries     []model.Entry
+}
+
+func (f *hookAgentFold) noteHook(at time.Time) {
+	if at.After(f.latestHookSeen) {
+		f.latestHookSeen = at
+	}
+}
+
+func (f *hookAgentFold) noteActive(at time.Time) {
+	if !at.IsZero() && (f.earliestActive.IsZero() || at.Before(f.earliestActive)) {
+		f.earliestActive = at
+	}
+}
+
+func (f *hookAgentFold) noteToolSeen(at time.Time) {
+	if at.After(f.latestToolSeen) {
+		f.latestToolSeen = at
+	}
+}
+
+func (f *hookAgentFold) closeCall(id, tool string, at time.Time) {
+	if id != "" {
+		if f.closedCalls == nil {
+			f.closedCalls = map[string]struct{}{}
+		}
+		f.closedCalls[id] = struct{}{}
+	} else if tool == "AskUserQuestion" && at.After(f.latestAskToolClose) {
+		f.latestAskToolClose = at
+	}
+}
+
+func (f *hookAgentFold) addFailureEntry(e HookEvent) {
+	text := firstNonEmpty(strings.TrimSpace(e.Message), e.Error, "Claude 回合出错")
+	f.failureEntries = model.AddEntry(f.failureEntries, model.Entry{Time: e.Received, Role: "error", Text: text})
+}
+
+func cloneRecache(r *HookRecache, at time.Time) *model.Recache {
+	if r == nil {
+		return nil
+	}
+	return &model.Recache{At: at, Idle: r.Idle, Tokens: r.Tokens, Expired: r.Expired, USD: r.USD}
+}
+
 // hookLog is the run's hook events read so far; each poll decodes only the
 // events appended since the previous one.
 type hookLog struct {
 	file    jsonlFile
 	events  []HookEvent
 	rotated bool // the rotated files (events.jsonl.N … .1) were read
+
+	// Incremental O(1) summaries updated as events append (reset on truncation).
+	latestProgress    map[string]time.Time
+	ownSessions       map[string]bool
+	latestStop        HookEvent
+	hasLatestStop     bool
+	latestEnd         time.Time
+	lastNonLoomHookAt time.Time
+
+	// Compacted replay state: O(A + active_tail) per poll with exact equivalence
+	// to replaying h.events. Falls back to h.events if out-of-order timestamps arrive.
+	lastReceived    time.Time
+	replayUnordered bool
+	fold            map[string]*hookAgentFold
+	foldOrder       []string
+	clearedAt       map[string]time.Time
+	hasLeadStart    bool
+	leadRecache     *model.Recache
+	tail          []HookEvent
+	tailStart     int // index in tail right after the last SessionEnd/interruptedEvent (0 if none)
+}
+
+func (h *hookLog) reset(path string) {
+	*h = hookLog{
+		file: jsonlFile{path: path},
+	}
+}
+
+func (h *hookLog) agentFold(key string) *hookAgentFold {
+	if h.fold == nil {
+		h.fold = map[string]*hookAgentFold{}
+	}
+	f := h.fold[key]
+	if f == nil {
+		f = &hookAgentFold{}
+		h.fold[key] = f
+		h.foldOrder = append(h.foldOrder, key)
+	}
+	return f
+}
+
+func (h *hookLog) latestStopEvent() *HookEvent {
+	if !h.hasLatestStop {
+		return nil
+	}
+	cp := h.latestStop
+	return &cp
+}
+
+func isHookNoOp(e HookEvent) bool {
+	switch e.Event {
+	case "UserPromptSubmit", "PreToolUse", "PreCompact", "PostCompact",
+		"SessionStart", "CwdChanged", "SessionEnd",
+		"PostToolUse", "PostToolUseFailure", "PermissionDenied",
+		"Stop", "StopFailure", "Elicitation", interruptedEvent:
+		return false
+	case "Notification":
+		return e.NotificationType != "idle_prompt" && !waitsForUser(e)
+	case "PermissionRequest":
+		return e.Tool == "AskUserQuestion"
+	case "SubagentStart", "SubagentStop":
+		return e.AgentID == ""
+	default:
+		return true
+	}
+}
+
+func isHookAskProducer(e HookEvent) bool {
+	switch e.Event {
+	case "PermissionRequest", "Notification", "Elicitation":
+		return true
+	case "PreToolUse":
+		return e.Tool == "AskUserQuestion"
+	}
+	return false
+}
+
+func isHookStatusBarrier(e HookEvent) bool {
+	switch e.Event {
+	case "Stop", "StopFailure", "SessionEnd", interruptedEvent, "SubagentStop", "UserPromptSubmit", "SessionStart":
+		return true
+	case "Notification":
+		return e.NotificationType == "idle_prompt"
+	}
+	return false
+}
+
+func isHookActiveEvent(e HookEvent) bool {
+	switch e.Event {
+	case "UserPromptSubmit", "PreToolUse", hookActiveMarker, "SubagentStart":
+		return true
+	}
+	return false
+}
+
+func (h *hookLog) foldOneEvent(f *hookAgentFold, e HookEvent, foldCompacting bool) {
+	f.noteHook(e.Received)
+	switch e.Event {
+	case "UserPromptSubmit", "PreToolUse", hookActiveMarker, "SubagentStart":
+		f.noteActive(e.Received)
+		if e.Event == "PreToolUse" && e.Tool == "ExitPlanMode" {
+			f.latestPlanCall = e.ToolUseID
+		}
+	case "PostToolUse", "PostToolUseFailure", "PermissionDenied":
+		f.noteToolSeen(e.Received)
+		f.closeCall(e.ToolUseID, e.Tool, e.Received)
+	case "PreCompact":
+		if foldCompacting {
+			f.compactingSet = true
+			f.compacting = true
+		}
+	case "PostCompact", "Stop":
+		if foldCompacting {
+			f.compactingSet = true
+			f.compacting = false
+		}
+	case "StopFailure":
+		if foldCompacting {
+			f.compactingSet = true
+			f.compacting = false
+		}
+		f.addFailureEntry(e)
+	case "CwdChanged":
+		if e.NewCwd != "" && filepath.IsAbs(e.NewCwd) {
+			f.latestCwd = e.NewCwd
+		}
+	case "SessionStart":
+		if e.AgentID == "" {
+			if e.Source == "clear" && e.SessionID != "" {
+				if h.clearedAt == nil {
+					h.clearedAt = map[string]time.Time{}
+				}
+				h.clearedAt[e.SessionID] = e.Received
+			}
+			h.hasLeadStart = true
+			h.leadRecache = cloneRecache(e.Recache, e.Received)
+		}
+	}
+}
+
+func (h *hookLog) dropEarlierActiveMarkers(key string, start, end int) int {
+	// Drop earlier hookActiveMarker events for key in h.tail[start:end] if no
+	// status barrier or ask producer for key occurred after them before end.
+	for i := end - 1; i >= start; i-- {
+		ev := h.tail[i]
+		if ev.AgentID != key {
+			continue
+		}
+		if isHookStatusBarrier(ev) || isHookAskProducer(ev) {
+			break
+		}
+		if ev.Event == hookActiveMarker {
+			h.agentFold(key).noteActive(ev.Received)
+			h.agentFold(key).noteHook(ev.Received)
+			h.tail = append(h.tail[:i], h.tail[i+1:]...)
+			end--
+		}
+	}
+	return end
+}
+
+func (h *hookLog) appendEvent(e HookEvent) {
+	h.events = append(h.events, e)
+	if !nonProgressHook(e) {
+		if h.latestProgress == nil {
+			h.latestProgress = map[string]time.Time{}
+		}
+		if e.Received.After(h.latestProgress[e.AgentID]) {
+			h.latestProgress[e.AgentID] = e.Received
+		}
+	}
+	if e.AgentID == "" && e.SessionID != "" {
+		if h.ownSessions == nil {
+			h.ownSessions = map[string]bool{}
+		}
+		h.ownSessions[e.SessionID] = true
+	}
+	if e.Event == "Stop" && e.AgentID == "" && e.Background != nil && (!h.hasLatestStop || !e.Received.Before(h.latestStop.Received)) {
+		h.latestStop = e
+		h.hasLatestStop = true
+	}
+	if (e.Event == "SessionEnd" || e.Event == interruptedEvent) && e.Received.After(h.latestEnd) {
+		h.latestEnd = e.Received
+	}
+	if !strings.HasPrefix(e.Event, "loom:") {
+		h.lastNonLoomHookAt = e.Received
+	}
+	if !h.lastReceived.IsZero() && e.Received.Before(h.lastReceived) {
+		h.replayUnordered = true
+		return
+	}
+	if e.Received.After(h.lastReceived) {
+		h.lastReceived = e.Received
+	}
+	if h.replayUnordered {
+		return
+	}
+	h.appendCompact(e)
+}
+
+func (h *hookLog) appendCompact(e HookEvent) {
+	k := e.AgentID
+	start := h.tailStart
+	hasGlobal := start > 0
+	ready := k == "" || (h.fold[k] != nil && h.fold[k].subagentStarted)
+
+	if isHookNoOp(e) {
+		if ready {
+			h.agentFold(k).noteHook(e.Received)
+			return
+		}
+		h.tail = append(h.tail, e)
+		return
+	}
+
+	switch e.Event {
+	case "SessionEnd", interruptedEvent:
+		h.tail = append(h.tail, e)
+		h.tailStart = len(h.tail)
+		return
+
+	case "CwdChanged":
+		if ready {
+			f := h.agentFold(k)
+			f.noteHook(e.Received)
+			if e.NewCwd != "" && filepath.IsAbs(e.NewCwd) {
+				f.latestCwd = e.NewCwd
+			}
+			return
+		}
+
+	case "SubagentStart":
+		if k != "" && !ready && !hasGlobal {
+			seenEarlier := false
+			for _, ev := range h.tail {
+				if ev.AgentID == k {
+					seenEarlier = true
+					break
+				}
+			}
+			if !seenEarlier {
+				f := h.agentFold(k)
+				f.subagentStarted = true
+				f.subagentType = e.AgentType
+				f.noteHook(e.Received)
+				f.noteActive(e.Received)
+				h.tail = append(h.tail, HookEvent{Event: hookActiveMarker, AgentID: k, Received: e.Received})
+				return
+			}
+		}
+
+	case "UserPromptSubmit":
+		if ready {
+			f := h.agentFold(k)
+			foldCompacting := !hasGlobal
+			var lastPreCompact *HookEvent
+			out := h.tail[:start]
+			for i := start; i < len(h.tail); i++ {
+				ev := h.tail[i]
+				if ev.AgentID != k {
+					out = append(out, ev)
+					continue
+				}
+				if !foldCompacting {
+					switch ev.Event {
+					case "PreCompact":
+						cp := ev
+						lastPreCompact = &cp
+					case "PostCompact", "Stop", "StopFailure":
+						lastPreCompact = nil
+					}
+				}
+				h.foldOneEvent(f, ev, foldCompacting)
+			}
+			if lastPreCompact != nil {
+				out = append(out, *lastPreCompact)
+			}
+			h.tail = append(out, e)
+			if len(f.closedCalls) > 4096 {
+				clear(f.closedCalls)
+			}
+			return
+		}
+
+	case "PreToolUse":
+		if ready {
+			if e.Tool != "AskUserQuestion" {
+				h.dropEarlierActiveMarkers(k, start, len(h.tail))
+			}
+			h.tail = append(h.tail, e)
+			return
+		}
+
+	case "PostToolUse", "PostToolUseFailure", "PermissionDenied":
+		if ready && e.ToolUseID != "" {
+			preIdx := -1
+			openCount := 0
+			hasAsk := false
+			hasBarrierAfter := false
+			hasActiveAfter := false
+			for i := start; i < len(h.tail); i++ {
+				ev := h.tail[i]
+				if ev.AgentID != k {
+					continue
+				}
+				if isHookAskProducer(ev) {
+					hasAsk = true
+				}
+				if ev.Event == "PreToolUse" {
+					openCount++
+					if ev.ToolUseID == e.ToolUseID {
+						preIdx = i
+						hasBarrierAfter = false
+						hasActiveAfter = false
+					} else if preIdx >= 0 {
+						hasActiveAfter = true
+					}
+				} else if preIdx >= 0 {
+					if isHookStatusBarrier(ev) {
+						hasBarrierAfter = true
+					}
+					if isHookActiveEvent(ev) {
+						hasActiveAfter = true
+					}
+				}
+			}
+			if preIdx >= 0 && openCount < 32 && !hasAsk && !hasBarrierAfter && h.tail[preIdx].Tool != "AskUserQuestion" {
+				pre := h.tail[preIdx]
+				f := h.agentFold(k)
+				f.noteActive(pre.Received)
+				f.noteHook(e.Received)
+				f.noteToolSeen(e.Received)
+				f.closeCall(e.ToolUseID, pre.Tool, e.Received)
+				if pre.Tool == "ExitPlanMode" {
+					f.latestPlanCall = pre.ToolUseID
+				}
+				if hasActiveAfter {
+					h.tail = append(h.tail[:preIdx], h.tail[preIdx+1:]...)
+				} else {
+					h.tail[preIdx] = HookEvent{Event: hookActiveMarker, AgentID: k, Received: pre.Received}
+					h.dropEarlierActiveMarkers(k, start, preIdx)
+				}
+				return
+			}
+		}
+
+	case "Stop", "SubagentStop":
+		if ready {
+			lastActIdx := -1
+			hasFailureAfterAct := false
+			for i := start; i < len(h.tail); i++ {
+				ev := h.tail[i]
+				if ev.AgentID != k {
+					continue
+				}
+				if isHookActiveEvent(ev) {
+					lastActIdx = i
+					hasFailureAfterAct = false
+				} else if ev.Event == "StopFailure" {
+					hasFailureAfterAct = true
+				}
+			}
+			foldEnd := -1
+			if lastActIdx >= start && !hasFailureAfterAct {
+				foldEnd = lastActIdx
+			} else if lastActIdx < 0 && !hasFailureAfterAct {
+				foldEnd = len(h.tail)
+			}
+			if foldEnd > start {
+				// Only fold when no unclosed PreToolUse for k sits in [start:foldEnd).
+				openPre := map[string]bool{}
+				unclosed := false
+				for i := start; i < foldEnd; i++ {
+					ev := h.tail[i]
+					if ev.AgentID != k {
+						continue
+					}
+					switch ev.Event {
+					case "PreToolUse":
+						if ev.ToolUseID == "" {
+							unclosed = true
+						} else {
+							openPre[ev.ToolUseID] = true
+						}
+					case "PostToolUse", "PostToolUseFailure", "PermissionDenied":
+						if ev.ToolUseID != "" {
+							delete(openPre, ev.ToolUseID)
+						}
+					}
+				}
+				if !unclosed && len(openPre) == 0 {
+					f := h.agentFold(k)
+					// Stop itself clears Compacting; SubagentStop does not, so keep
+					// any active PreCompact after a global event intact.
+					foldCompacting := !hasGlobal || e.Event == "Stop"
+					var lastPreCompact *HookEvent
+					out := h.tail[:start]
+					for i := start; i < foldEnd; i++ {
+						ev := h.tail[i]
+						if ev.AgentID != k {
+							out = append(out, ev)
+							continue
+						}
+						if !foldCompacting {
+							switch ev.Event {
+							case "PreCompact":
+								cp := ev
+								lastPreCompact = &cp
+							case "PostCompact", "Stop", "StopFailure":
+								lastPreCompact = nil
+							}
+						}
+						h.foldOneEvent(f, ev, foldCompacting)
+					}
+					if lastPreCompact != nil {
+						out = append(out, *lastPreCompact)
+					}
+					out = append(out, h.tail[foldEnd:]...)
+					h.tail = append(out, e)
+					return
+				}
+			}
+		}
+
+	case "StopFailure":
+		if ready {
+			openPre := map[string]bool{}
+			unclosed := false
+			for i := start; i < len(h.tail); i++ {
+				ev := h.tail[i]
+				if ev.AgentID != k {
+					continue
+				}
+				switch ev.Event {
+				case "PreToolUse":
+					if ev.ToolUseID == "" {
+						unclosed = true
+					} else {
+						openPre[ev.ToolUseID] = true
+					}
+				case "PostToolUse", "PostToolUseFailure", "PermissionDenied":
+					if ev.ToolUseID != "" {
+						delete(openPre, ev.ToolUseID)
+					}
+				}
+			}
+			if !unclosed && len(openPre) == 0 {
+				f := h.agentFold(k)
+				out := h.tail[:start]
+				for i := start; i < len(h.tail); i++ {
+					ev := h.tail[i]
+					if ev.AgentID != k {
+						out = append(out, ev)
+						continue
+					}
+					h.foldOneEvent(f, ev, true)
+				}
+				h.tail = append(out, e)
+				return
+			}
+		}
+	}
+
+	h.tail = append(h.tail, e)
 }
 
 func (h *hookLog) read(path string) error {
 	if h.file.path != path {
-		*h = hookLog{file: jsonlFile{path: path}}
+		h.reset(path)
 	}
-	visit := func(o object) {
+	visit := func(line []byte) error {
 		var e HookEvent
-		b, _ := json.Marshal(o)
-		if json.Unmarshal(b, &e) == nil {
-			h.events = append(h.events, e)
+		if err := json.Unmarshal(line, &e); err != nil {
+			var te *json.UnmarshalTypeError
+			if errors.As(err, &te) {
+				trimmed := bytes.TrimSpace(line)
+				if len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(trimmed) {
+					return nil
+				}
+			}
+			return err
 		}
+		h.appendEvent(e)
+		return nil
 	}
 	h.readRotated(path, visit)
-	err := h.file.read(nil, visit)
+	err := h.file.readRecords(nil, visit)
 	if errors.Is(err, errTruncated) {
 		// Rotated (or replaced): read the whole history again.
-		*h = hookLog{file: jsonlFile{path: path}}
+		h.reset(path)
 		h.readRotated(path, visit)
-		err = h.file.read(nil, visit)
+		err = h.file.readRecords(nil, visit)
 	}
 	return err
 }
 
 // readRotated reads the older files of the log once, oldest first, before
 // the current one.
-func (h *hookLog) readRotated(path string, visit func(object)) {
+func (h *hookLog) readRotated(path string, visit func([]byte) error) {
 	if h.rotated {
 		return
 	}
@@ -603,15 +1640,16 @@ func (h *hookLog) readRotated(path string, visit func(object)) {
 	for _, name := range logrotate.Files(path, HookEventsLog) {
 		if name != path {
 			old := jsonlFile{path: name}
-			old.read(nil, visit)
+			_ = old.readRecords(nil, visit)
 		}
 	}
 }
 
 type hookAsk struct {
-	ask    *model.Ask
-	tool   string
-	callID string
+	ask        *model.Ask
+	tool       string
+	callID     string
+	workerPerm bool
 }
 
 // readHooks applies the run's hook events to s; log keeps them between polls
@@ -637,24 +1675,30 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 		h = hl
 	}
 	err = h.read(filepath.Join(dir, "events.jsonl"))
-	// The latest progress hook of each agent: non-progress hooks (notifications,
-	// task/compact/cwd notices, AskUserQuestion's own permission echo) do not
-	// advance latest and cannot cancel a pending wait.
-	latest := map[string]time.Time{}
-	for _, e := range h.events {
-		if nonProgressHook(e) {
-			continue
-		}
-		if e.Received.After(latest[e.AgentID]) {
-			latest[e.AgentID] = e.Received
-		}
-	}
-	// Snapshot pre-hook native Seen per agent key before pass 2 mutates Seen via
+	// The latest progress hook of each agent (maintained incrementally by hookLog):
+	// non-progress hooks do not advance latest and cannot cancel a pending wait.
+	latest := h.latestProgress
+	// Snapshot pre-hook native Seen per agent key before replay mutates Seen via
 	// PostToolUse/PostToolUseFailure hooks.
 	nativeSeen := make(map[string]time.Time, len(s.Agents))
+	agentIdx := make(map[string]int, len(s.Agents))
 	nativeSeen[""] = s.Agents[0].Seen
+	agentIdx[""] = 0
 	for i := 1; i < len(s.Agents); i++ {
-		nativeSeen[s.Agents[i].ID] = s.Agents[i].Seen
+		id := s.Agents[i].ID
+		nativeSeen[id] = s.Agents[i].Seen
+		if _, dup := agentIdx[id]; !dup {
+			agentIdx[id] = i
+		}
+	}
+	lookupAgent := func(id string) *model.Agent {
+		if id == "" {
+			return &s.Agents[0]
+		}
+		if idx, ok := agentIdx[id]; ok {
+			return &s.Agents[idx]
+		}
+		return nil
 	}
 	// Track hook-originated asks and side permissions chronologically per agent
 	// key ("" for lead, AgentID for subagents) so parallel tool completions and
@@ -665,17 +1709,103 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 	// carries no tool_use_id (Claude 2.1.289); the PreToolUse right before it
 	// does.
 	planCalls := map[string]string{}
-	current := store.CurrentSession(m)
-	for _, e := range h.events {
-		root := &s.Agents[0]
-		target := root
-		if e.AgentID != "" {
-			target = agentByID(s, e.AgentID)
+	current := BindExplicit(m).SessionID
+
+	replayEvents := h.events
+	if !h.replayUnordered {
+		replayEvents = h.tail
+		if current != "" {
+			if at, ok := h.clearedAt[current]; ok {
+				s.Cleared = at
+			}
 		}
+		if h.hasLeadStart {
+			if h.leadRecache != nil {
+				cp := *h.leadRecache
+				s.Agents[0].Usage.Recache = &cp
+			} else {
+				s.Agents[0].Usage.Recache = nil
+			}
+		}
+		for _, key := range h.foldOrder {
+			f := h.fold[key]
+			target := lookupAgent(key)
+			if target == nil && key != "" && f.subagentStarted {
+				s.Agents = append(s.Agents, model.Agent{ID: key, ParentID: s.Agents[0].ID, Name: f.subagentType, Kind: f.subagentType})
+				idx := len(s.Agents) - 1
+				agentIdx[key] = idx
+				target = &s.Agents[idx]
+			}
+			if target == nil {
+				continue
+			}
+			if !f.latestHookSeen.IsZero() {
+				target.NoteHook(f.latestHookSeen)
+			}
+			if !f.earliestActive.IsZero() && (target.Started.IsZero() || f.earliestActive.Before(target.Started)) {
+				target.Started = f.earliestActive
+			}
+			if !f.latestToolSeen.IsZero() {
+				target.Note(f.latestToolSeen)
+			}
+			if f.latestCwd != "" {
+				target.Cwd = f.latestCwd
+			}
+			if f.compactingSet {
+				target.Compacting = f.compacting
+			}
+			if f.latestPlanCall != "" {
+				planCalls[key] = f.latestPlanCall
+			}
+			if len(f.closedCalls) > 0 && len(target.Open) > 0 {
+				n := 0
+				for _, tc := range target.Open {
+					if tc.ID != "" {
+						if _, closed := f.closedCalls[tc.ID]; closed {
+							continue
+						}
+					}
+					target.Open[n] = tc
+					n++
+				}
+				clear(target.Open[n:])
+				target.Open = target.Open[:n]
+			}
+			if len(f.closedCalls) > 0 || !f.latestAskToolClose.IsZero() {
+				clearFoldedAsk := func(ask *model.Ask) bool {
+					if ask == nil || ask.Async {
+						return false
+					}
+					if ask.ID != "" {
+						_, closed := f.closedCalls[ask.ID]
+						return closed
+					}
+					return !f.latestAskToolClose.IsZero() && !ask.At.After(f.latestAskToolClose)
+				}
+				if clearFoldedAsk(target.Ask) {
+					target.Ask = nil
+				}
+				if clearFoldedAsk(target.Permission) {
+					target.Permission = nil
+				}
+			}
+			for _, entry := range f.failureEntries {
+				target.Entries = model.AddEntry(target.Entries, entry)
+			}
+		}
+	}
+
+	for _, e := range replayEvents {
+		root := &s.Agents[0]
+		target := lookupAgent(e.AgentID)
 		if target != nil {
 			target.NoteHook(e.Received)
 		}
 		switch e.Event {
+		case hookActiveMarker:
+			if target != nil {
+				model.SetAgentStatus(target, model.Active, e.Received)
+			}
 		case "UserPromptSubmit":
 			clearHookAsksBefore(asks, e.AgentID, e.Received)
 			clearHookAsksBefore(perms, e.AgentID, e.Received)
@@ -686,10 +1816,10 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 			model.SetAgentStatus(target, model.Active, e.Received)
 			target.SettleTools(e.Received) // a new prompt: the previous turn's calls are over
 		case "PreToolUse":
-			// Clear older hook-originated asks/perms only; never clear a
-			// transcript-originated AskUserQuestion when a sibling tool starts.
-			clearHookAsksBefore(asks, e.AgentID, e.Received)
-			clearHookAsksBefore(perms, e.AgentID, e.Received)
+			// Clear older hook-originated asks/perms only; preserve active parallel
+			// sibling calls confirmed still open in the transcript and worker_permission_prompt.
+			clearHookAsksForPreToolUse(asks, e.AgentID, e.ToolUseID, e.Received, openCalls[e.AgentID])
+			clearHookAsksForPreToolUse(perms, e.AgentID, e.ToolUseID, e.Received, openCalls[e.AgentID])
 			if target == nil {
 				continue
 			}
@@ -847,10 +1977,12 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 					upsertHookAsk(asks, e.AgentID, item)
 				}
 			case e.Event == "Notification":
+				workerPerm := e.NotificationType == "worker_permission_prompt"
 				if questionOpen && besideQuestion(e) {
 					if !hasLiveAsk(target, seen, open, perms[e.AgentID]) {
 						perms[e.AgentID] = append(perms[e.AgentID], hookAsk{
-							ask: &model.Ask{ID: e.ToolUseID, Kind: "permission", Text: e.Message, Risk: e.Risk, At: e.Received},
+							ask:        &model.Ask{ID: e.ToolUseID, Kind: "permission", Text: e.Message, Risk: e.Risk, At: e.Received},
+							workerPerm: workerPerm,
 						})
 					}
 				} else if target.Ask == nil && !hasLiveAsk(target, seen, open, asks[e.AgentID]) {
@@ -862,9 +1994,10 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 						callID = e.ToolUseID
 					}
 					asks[e.AgentID] = append(asks[e.AgentID], hookAsk{
-						ask:    &model.Ask{ID: e.ToolUseID, Kind: "permission", Text: notificationText(target, e.Message), At: e.Received},
-						tool:   tool,
-						callID: callID,
+						ask:        &model.Ask{ID: e.ToolUseID, Kind: "permission", Text: notificationText(target, e.Message), At: e.Received},
+						tool:       tool,
+						callID:     callID,
+						workerPerm: workerPerm,
 					})
 				}
 			}
@@ -930,8 +2063,10 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 				continue
 			}
 			if a == nil {
-				s.Agents = append(s.Agents, model.Agent{ID: e.AgentID, ParentID: root.ID, Name: e.AgentType, Kind: e.AgentType})
-				a = &s.Agents[len(s.Agents)-1]
+				s.Agents = append(s.Agents, model.Agent{ID: e.AgentID, ParentID: s.Agents[0].ID, Name: e.AgentType, Kind: e.AgentType})
+				idx := len(s.Agents) - 1
+				agentIdx[e.AgentID] = idx
+				a = &s.Agents[idx]
 			}
 			a.NoteHook(e.Received)
 			if e.Event == "SubagentStart" {
@@ -990,6 +2125,9 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 		if a.Status != model.Active {
 			a.SettleTools(a.StatusAt)
 		}
+		if len(a.Open) == 0 {
+			a.Open = nil
+		}
 	}
 	if err != nil && !os.IsNotExist(err) {
 		s.Warnings = append(s.Warnings, "观察事件："+err.Error())
@@ -1037,6 +2175,24 @@ func clearHookAsksBefore(m map[string][]hookAsk, key string, at time.Time) {
 	out := list[:0]
 	for _, p := range list {
 		if p.ask.At.After(at) {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		delete(m, key)
+	} else {
+		m[key] = out
+	}
+}
+
+func clearHookAsksForPreToolUse(m map[string][]hookAsk, key, toolUseID string, at time.Time, open map[string]bool) {
+	list := m[key]
+	if len(list) == 0 {
+		return
+	}
+	out := list[:0]
+	for _, p := range list {
+		if p.ask.At.After(at) || p.workerPerm || (p.callID != "" && p.callID != toolUseID && open[p.callID]) {
 			out = append(out, p)
 		}
 	}

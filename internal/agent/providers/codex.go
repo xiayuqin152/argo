@@ -192,12 +192,30 @@ type codexFile struct {
 // output, whose status line is then its result.
 type codexScriptCall struct {
 	ID, Activity string
-	Commands     int // CommandExecution items since the call
+	Commands     int  // CommandExecution items since the call
+	hasCommand   bool // execScriptCommands(input) was non-empty
 }
 
 // silent reports a pending script that has run no command: the next output
 // is its only result, so it is the one custom tool output worth decoding.
 func (s codexScriptCall) silent() bool { return s.ID != "" && s.Commands == 0 }
+
+func hasAnyPendingSCM(a *model.Agent) bool {
+	return a != nil && slices.ContainsFunc(a.SCMBuilds, func(b model.SCMBuild) bool { return b.Result == "" })
+}
+
+func codexNeedsScriptOutput(a *model.Agent, script codexScriptCall) bool {
+	b := commandReader.Load()
+	if b == nil {
+		return false
+	}
+	switch b.r.(type) {
+	case RuleCommandReader, *RuleCommandReader:
+		return a != nil && (a.AwaitsSCMResult(script.ID) || hasAnyPendingSCM(a))
+	default:
+		return script.hasCommand
+	}
+}
 
 // codexScriptStatus reads the status line code mode puts first in an exec
 // call's output ("Script completed", "Script failed", "Script running with
@@ -836,7 +854,6 @@ func (c *codexCollector) clone() *codexCollector {
 		copied := *l
 		n.links[id] = &copied
 	}
-	n.execActs, n.cells = c.execActs.clone(), c.cells.clone()
 	return &n
 }
 
@@ -1485,7 +1502,7 @@ func (c *codexCollector) parse(path, id string) error {
 			return false
 		}
 		// A script still running (FT94-02) says so at the start of its output.
-		return len(c.launchCalls) > 0 || f.script.silent() || bytes.Contains(prefix[:min(len(prefix), 1024)], scriptRunning)
+		return len(c.launchCalls) > 0 || f.script.silent() || codexNeedsScriptOutput(c.agents[id], f.script) || bytes.Contains(prefix[:min(len(prefix), 1024)], scriptRunning)
 	}
 	fallback := func(line []byte) error {
 		if f.jsonl.trim != nil {
@@ -1690,8 +1707,9 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 			for i, command := range execCommandList(tc.Input) {
 				noteCommandEffect(a, fmt.Sprintf("%s#%d", tc.CallID, i), command, at)
 			}
-			commandStarted(a, tc.CallID, execScriptCommands(tc.Input), at)
-			f.script = codexScriptCall{ID: tc.CallID, Activity: act}
+			cmds := execScriptCommands(tc.Input)
+			commandStarted(a, tc.CallID, cmds, at)
+			f.script = codexScriptCall{ID: tc.CallID, Activity: act, hasCommand: cmds != ""}
 			if cli := externalTaskCLI(tc.Input); cli != "" {
 				c.launchCalls[tc.CallID] = taskCall{parent: id, cli: cli}
 			}
@@ -2425,8 +2443,9 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 			for i, command := range execCommandList(str(p["input"])) {
 				noteCommandEffect(a, fmt.Sprintf("%s#%d", str(p["call_id"]), i), command, at)
 			}
-			commandStarted(a, str(p["call_id"]), execScriptCommands(str(p["input"])), at)
-			f.script = codexScriptCall{ID: str(p["call_id"]), Activity: act}
+			cmds := execScriptCommands(str(p["input"]))
+			commandStarted(a, str(p["call_id"]), cmds, at)
+			f.script = codexScriptCall{ID: str(p["call_id"]), Activity: act, hasCommand: cmds != ""}
 			if cli := externalTaskCLI(str(p["input"])); cli != "" {
 				c.launchCalls[str(p["call_id"])] = taskCall{parent: id, cli: cli}
 			}

@@ -429,3 +429,67 @@ func TestClaudeInstanceCommandsConcurrentRace(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestCodexCodeModeRuleCommandReaderPopulatesSCMResultAfterCommandExecution(t *testing.T) {
+	ClearCLIRules()
+	t.Cleanup(ClearCLIRules)
+	RegisterCLIRules(CLIRuleSet{
+		SCMBuilds: []SCMBuildRule{{
+			Binary:      "acme-cli",
+			ValueFlags:  []string{"--site"},
+			Path:        []string{"build", "submit"},
+			RepoPos:     2,
+			BranchFlags: []string{"--branch", "-b"},
+			TypeFlags:   []string{"--type", "-t"},
+			SiteFlags:   []string{"--site"},
+			DefaultType: "test",
+		}},
+	})
+	SetCommandReader(RuleCommandReader{})
+	t.Cleanup(func() { SetCommandReader(nil) })
+
+	path := filepath.Join(t.TempDir(), "codemode-scm.jsonl")
+	writeLines(t, path,
+		codexMeta("root", "", ""),
+		// Build 1: succeeds with version after CommandExecution increments script.Commands.
+		native("response_item", object{
+			"type": "custom_tool_call", "name": "exec", "call_id": "call_ok",
+			"input": `await tools.exec_command({cmd:"acme-cli --site us build submit org/svc -b feat/a"})`,
+		}, 1),
+		native("event_msg", object{"type": "item_completed", "item": object{
+			"type": "CommandExecution", "id": "ce1", "command": []any{"/bin/bash", "-lc", "acme-cli --site us build submit org/svc -b feat/a"},
+			"status": "completed", "exit_code": 0, "aggregated_output": "submitted\n",
+		}}, 2),
+		native("response_item", object{
+			"type": "custom_tool_call_output", "call_id": "call_ok",
+			"output": "Script completed\nOutput:\n{\"data\":{\"version\":\"2.3.4.5\"}}",
+		}, 3),
+		// Build 2: fails after CommandExecution increments script.Commands.
+		native("response_item", object{
+			"type": "custom_tool_call", "name": "exec", "call_id": "call_fail",
+			"input": `await tools.exec_command({cmd:"acme-cli --site us build submit org/svc -b feat/b"})`,
+		}, 4),
+		native("event_msg", object{"type": "item_completed", "item": object{
+			"type": "CommandExecution", "id": "ce2", "command": []any{"/bin/bash", "-lc", "acme-cli --site us build submit org/svc -b feat/b"},
+			"status": "failed", "exit_code": 1, "aggregated_output": "rejected\n",
+		}}, 5),
+		native("response_item", object{
+			"type": "custom_tool_call_output", "call_id": "call_fail",
+			"output": "Script failed\nOutput:\n{\"exit_code\":1,\"output\":\"rejected\"}",
+		}, 6),
+	)
+	c := newCodexCollector(model.Agent{ID: "root"})
+	if err := c.parse(path, "root"); err != nil {
+		t.Fatal(err)
+	}
+	a := c.agents["root"]
+	if len(a.SCMBuilds) != 2 {
+		t.Fatalf("SCMBuilds = %+v, want 2 builds", a.SCMBuilds)
+	}
+	if a.SCMBuilds[0].Result != model.SCMSubmitted || a.SCMBuilds[0].Version != "2.3.4.5" {
+		t.Fatalf("build[0] = %+v, want submitted version 2.3.4.5", a.SCMBuilds[0])
+	}
+	if a.SCMBuilds[1].Result != model.SCMRejected || a.SCMBuilds[1].Version != "" {
+		t.Fatalf("build[1] = %+v, want rejected with empty version", a.SCMBuilds[1])
+	}
+}

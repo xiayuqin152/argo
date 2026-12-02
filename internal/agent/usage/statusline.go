@@ -311,6 +311,11 @@ func Apply(m model.Manifest, u *model.Usage, now time.Time) {
 	if store.Read(m.ID, StatusFile, &st) != nil {
 		return
 	}
+	ApplyStatus(st, u, now)
+}
+
+// ApplyStatus merges an already-decoded statusLine snapshot into u.
+func ApplyStatus(st Status, u *model.Usage, now time.Time) {
 	if st.Window > 0 {
 		u.Window = st.Window
 	}

@@ -95,10 +95,15 @@ func (p *claudePlan) call(agent *model.Agent, name, callID string, in object, at
 
 // result applies the plan tool call callID once its result is in.
 func (p *claudePlan) result(agent *model.Agent, callID string, failed bool, result object, at time.Time) {
+	success, _ := result["success"].(bool)
+	p.resultFields(agent, callID, failed, str(nested(result, "task", "id")), success, at)
+}
+
+func (p *claudePlan) resultFields(agent *model.Agent, callID string, failed bool, taskID string, success bool, at time.Time) {
 	if in, ok := p.creates[callID]; ok {
 		delete(p.creates, callID)
-		if id := str(nested(result, "task", "id")); id != "" && !failed {
-			p.steps = append(p.steps, planStep{id: id, PlanItem: model.PlanItem{Text: str(in["subject"]), Status: model.PlanPending}})
+		if taskID != "" && !failed {
+			p.steps = append(p.steps, planStep{id: taskID, PlanItem: model.PlanItem{Text: str(in["subject"]), Status: model.PlanPending}})
 			p.publish(agent, at)
 		}
 	}
@@ -107,7 +112,7 @@ func (p *claudePlan) result(agent *model.Agent, callID string, failed bool, resu
 		return
 	}
 	delete(p.updates, callID)
-	if success, _ := result["success"].(bool); failed || !success {
+	if failed || !success {
 		return
 	}
 	id := str(in["taskId"])

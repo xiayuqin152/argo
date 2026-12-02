@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,13 +21,23 @@ import (
 
 const NativeTurnBytes = 2 << 20
 
+var (
+	ephemeral1hNeedle = []byte("ephemeral_1h_")
+	nativeTurnBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 64<<10)
+			return &b
+		},
+	}
+)
+
 type NativeTurns struct {
-	mu      sync.Mutex
-	tails   map[string]*nativeTurn
-	scratch []byte
+	mu    sync.Mutex
+	tails map[string]*nativeTurn
 }
 
 type nativeTurn struct {
+	mu        sync.Mutex
 	info      os.FileInfo
 	ready     bool // the last read completed successfully for info
 	offset    int64
@@ -39,14 +50,26 @@ type nativeTurn struct {
 }
 
 func newNativeTurn(s ManualSession) *nativeTurn {
-	t := &nativeTurn{lead: model.Agent{ID: s.ID, Kind: s.Engine, Source: s.Transcript}}
+	t := &nativeTurn{}
+	t.reset(s)
+	return t
+}
+
+func (t *nativeTurn) reset(s ManualSession) {
+	t.info = nil
+	t.ready = false
+	t.offset = 0
+	t.bytesRead = 0
+	t.lead = model.Agent{ID: s.ID, Kind: s.Engine, Source: s.Transcript}
 	if s.Engine == "claude" {
 		t.claude = newClaudeFile(s.Transcript)
+		t.codex = nil
+		t.cfile = nil
 	} else {
+		t.claude = nil
 		t.codex = newCodexCollector(t.lead)
 		t.cfile = &codexFile{seen: map[string]bool{}}
 	}
-	return t
 }
 
 // Cached returns only a previously parsed, unchanged native file. Fast live
@@ -55,9 +78,13 @@ func (n *NativeTurns) Cached(s ManualSession) (model.Agent, bool) {
 	if !n.mu.TryLock() {
 		return model.Agent{}, false
 	}
-	defer n.mu.Unlock()
 	t := n.tails[s.Engine+"\x00"+s.ID+"\x00"+s.Transcript]
-	if t == nil || !t.ready {
+	n.mu.Unlock()
+	if t == nil || !t.mu.TryLock() {
+		return model.Agent{}, false
+	}
+	defer t.mu.Unlock()
+	if !t.ready {
 		return model.Agent{}, false
 	}
 	info, err := os.Stat(s.Transcript)
@@ -73,18 +100,43 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 	if s.ID == "" || s.Transcript == "" || (s.Engine != "claude" && s.Engine != "codex") {
 		return model.Agent{}, fmt.Errorf("没有已绑定的原生会话")
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	info, err := os.Stat(s.Transcript)
-	if err != nil {
-		return model.Agent{}, err
-	}
 	key := s.Engine + "\x00" + s.ID + "\x00" + s.Transcript
+	n.mu.Lock()
 	if n.tails == nil {
 		n.tails = map[string]*nativeTurn{}
 	}
 	t := n.tails[key]
-	if t == nil || !os.SameFile(t.info, info) || info.Size() < t.offset || (info.Size() == t.info.Size() && !info.ModTime().Equal(t.info.ModTime())) || info.Size()-t.offset > NativeTurnBytes {
+	if t == nil {
+		t = newNativeTurn(s)
+		t.used = time.Now()
+		n.tails[key] = t
+		// Cache lifetime follows the external list's retention window. No
+		// small LRU that would replay every row on a machine with many CLIs.
+		for k, old := range n.tails {
+			if k == key {
+				continue
+			}
+			if old.mu.TryLock() {
+				stale := time.Since(old.used) > 30*time.Minute
+				old.mu.Unlock()
+				if stale {
+					delete(n.tails, k)
+				}
+			}
+		}
+	}
+	n.mu.Unlock()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.ready = false
+	t.used = time.Now()
+
+	info, err := os.Stat(s.Transcript)
+	if err != nil {
+		return model.Agent{}, err
+	}
+	if t.info == nil || !os.SameFile(t.info, info) || info.Size() < t.offset || (info.Size() == t.info.Size() && !info.ModTime().Equal(t.info.ModTime())) || info.Size()-t.offset > NativeTurnBytes {
 		if s.Engine == "codex" {
 			meta, err := readCodexMeta(s.Transcript)
 			if err != nil {
@@ -94,19 +146,10 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 				return model.Agent{}, fmt.Errorf("记录所属线程与会话不符")
 			}
 		}
-		t = newNativeTurn(s)
+		t.reset(s)
 		t.info = info
-		n.tails[key] = t
-		// Cache lifetime follows the external list's retention window. No
-		// small LRU that would replay every row on a machine with many CLIs.
-		for k, old := range n.tails {
-			if time.Since(old.used) > 30*time.Minute && k != key {
-				delete(n.tails, k)
-			}
-		}
+		t.used = time.Now()
 	}
-	t.ready = false
-	t.used = time.Now()
 	if info.Size() == t.offset {
 		t.info, t.ready = info, true
 		return t.agent(), nil
@@ -131,10 +174,17 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 		}
 	}
 	size := int(info.Size() - start)
-	if cap(n.scratch) < size {
-		n.scratch = make([]byte, size)
+	bp := nativeTurnBufPool.Get().(*[]byte)
+	if cap(*bp) < size {
+		*bp = make([]byte, size)
 	}
-	data := n.scratch[:size]
+	data := (*bp)[:size]
+	defer func() {
+		if cap(*bp) <= 256<<10 {
+			*bp = (*bp)[:0]
+			nativeTurnBufPool.Put(bp)
+		}
+	}()
 	read, err := f.ReadAt(data, start)
 	if err != nil && err != io.EOF {
 		return model.Agent{}, err
@@ -166,30 +216,120 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 		line := data[:i]
 		data = data[i+1:]
 		start += int64(i + 1)
-		var o object
-		if len(bytes.TrimSpace(line)) == 0 {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
 			t.offset = start
 			continue
 		}
-		if err := json.Unmarshal(line, &o); err != nil {
-			return model.Agent{}, fmt.Errorf("原生记录格式无效：%w", err)
-		}
-		{
-			if s.Engine == "claude" {
-				// Sidechains belong to another conversation; the registry binds the
-				// root. Never treat their answers as this CLI's completion.
-				if o["isSidechain"] != true && (str(o["sessionId"]) == "" || str(o["sessionId"]) == s.ID) {
-					t.claude.applyRecord(o, &t.lead, nil, map[string]string{}, time.Time{})
-					t.claudeCache(o)
+		if s.Engine == "claude" {
+			if !claudeParseRecord(trimmed) {
+				if !json.Valid(trimmed) || (trimmed[0] != '{' && !bytes.Equal(trimmed, []byte("null"))) {
+					return model.Agent{}, fmt.Errorf("原生记录格式无效：invalid json")
 				}
-			} else {
-				t.codex.apply(t.cfile, s.ID, o)
+				t.offset = start
+				continue
+			}
+			if err := t.applyClaudeLine(s.ID, trimmed); err != nil {
+				return model.Agent{}, fmt.Errorf("原生记录格式无效：%w", err)
+			}
+		} else {
+			t0, t1, t2 := codexLeadingTypes(trimmed)
+			keep := codexRecordTypes(t0, t1, t2) || (string(t0) == "response_item" && string(t1) == "custom_tool_call_output" && (t.cfile.script.silent() || bytes.Contains(trimmed[:min(len(trimmed), 1024)], scriptRunning)))
+			if !keep {
+				if !json.Valid(trimmed) || (trimmed[0] != '{' && !bytes.Equal(trimmed, []byte("null"))) {
+					return model.Agent{}, fmt.Errorf("原生记录格式无效：invalid json")
+				}
+				t.offset = start
+				continue
+			}
+			if err := t.applyCodexLine(s.ID, trimmed); err != nil {
+				return model.Agent{}, fmt.Errorf("原生记录格式无效：%w", err)
 			}
 		}
 		t.offset = start
 	}
 	t.info, t.ready = info, true
 	return t.agent(), nil
+}
+
+func (t *nativeTurn) applyClaudeLine(sessionID string, line []byte) error {
+	fallback := func() error {
+		var o object
+		if err := json.Unmarshal(line, &o); err != nil {
+			return err
+		}
+		// Sidechains belong to another conversation; the registry binds the
+		// root. Never treat their answers as this CLI's completion.
+		if o["isSidechain"] != true && (str(o["sessionId"]) == "" || str(o["sessionId"]) == sessionID) {
+			t.claude.applyRecord(o, &t.lead, nil, nil, time.Time{})
+			t.claudeCache(o)
+		}
+		return nil
+	}
+	var w claudeWireRecord
+	if err := json.Unmarshal(line, &w); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			return fallback()
+		}
+		return err
+	}
+	if w.IsSidechain || (w.SessionID != "" && w.SessionID != sessionID) {
+		return nil
+	}
+	needFallback, err := t.claude.applyWire(&w, &t.lead, nil, nil, time.Time{})
+	if err != nil {
+		return err
+	}
+	if needFallback {
+		return fallback()
+	}
+	t.claudeCacheWire(&w)
+	return nil
+}
+
+func (t *nativeTurn) applyCodexLine(sessionID string, line []byte) error {
+	if err := t.codex.codexApplyWire(t.cfile, sessionID, line); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			trimmed := trimCodexCommand(line)
+			var o object
+			if err := json.Unmarshal(trimmed, &o); err != nil {
+				return err
+			}
+			t.codex.apply(t.cfile, sessionID, o)
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func (t *nativeTurn) claudeCacheWire(w *claudeWireRecord) {
+	if w.Type != "assistant" || w.Message == nil || w.Message.Usage == nil {
+		return
+	}
+	u := &t.lead.Usage
+	uw := w.Message.Usage
+	u.Context = int(uw.InputTokens) + int(uw.CacheCreationInputTokens) + int(uw.CacheReadInputTokens)
+	u.At = when(w.Timestamp)
+	u.Cache = nil
+	if u.At.IsZero() {
+		return
+	}
+	ttl := 5 * time.Minute
+	if cb := bytes.TrimSpace(uw.CacheCreation); len(cb) > 0 && cb[0] == '{' && bytes.Contains(cb, ephemeral1hNeedle) {
+		var cc map[string]any
+		if json.Unmarshal(cb, &cc) == nil {
+			for key, value := range cc {
+				if n, ok := value.(float64); ok && n > 0 && strings.HasPrefix(key, "ephemeral_1h_") {
+					ttl = time.Hour
+					break
+				}
+			}
+		}
+	}
+	u.Cache = &model.PromptCache{ExpiresAt: u.At.Add(ttl)}
 }
 
 // Only this external-session reader infers an expiry. The timestamp is the

@@ -24,6 +24,7 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/state"
 	"loom/internal/binname"
 	"loom/internal/paths"
 	"loom/internal/procid"
@@ -154,8 +155,9 @@ type Live struct {
 	bound   map[string]boundTree
 	ended   []Session // the index's recent sessions at the last idle look
 	// registry is Claude's registry files as last read.
-	registry map[string]registryFile
-	recent   map[sessionKey]External
+	registry    map[string]registryFile
+	recent      map[sessionKey]External
+	recentRound int // latest round that updated recent; prevents out-of-order regression
 	// Codex has no Claude-style process registry. Reuse the same bounded,
 	// incremental native parser that supplies hand-started terminal state.
 	tails providers.ManualTails
@@ -681,9 +683,10 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 	l.calls.Add(1)
 	defer l.calls.Done()
 	l.round++
+	round := l.round
 	ix := l.ix
 	argoHC := l.argoHC
-	rep := ExternalReport{Observation: uint64(l.round), Sessions: []External{}}
+	rep := ExternalReport{Observation: uint64(round), Sessions: []External{}}
 	ix.mu.Lock()
 	claudeHomes, codexHomes := ix.homes()
 	ix.mu.Unlock()
@@ -749,6 +752,13 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 	}
 
 	var cold []touchTask
+	type hostTask struct {
+		row        int
+		proc       procid.Info
+		engine     string
+		entrypoint string
+	}
+	var needHosts []hostTask
 	seen := map[sessionKey]bool{}
 	add := func(e External) {
 		if l.inHomes && e.Live {
@@ -769,11 +779,11 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 			p := table.byPID[e.PID]
 			e.ProcessStart = p.Start
 			cur := l.procs[e.PID]
-			if cur.host == "" {
-				cur.host = table.hostOf(ctx, p, e.Engine, e.Entrypoint)
-				l.procs[e.PID] = cur
+			if cur.host != "" {
+				e.Host = cur.host
+			} else {
+				needHosts = append(needHosts, hostTask{row: len(rep.Sessions), proc: p, engine: e.Engine, entrypoint: e.Entrypoint})
 			}
-			e.Host = cur.host
 		}
 		rep.Sessions = append(rep.Sessions, e)
 	}
@@ -874,23 +884,6 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 			}{row, m})
 		}
 	}
-	// Project ready native state before publication. Cold native parsers have
-	// their own bounded owner and do not block the first observation.
-	for _, state := range codexStates {
-		if snap, ready := l.tails.SnapshotContext(parentCtx, state.session); ready && len(snap.Agents) == 1 {
-			e, a := &rep.Sessions[state.row], snap.Agents[0]
-			e.StatusAt = a.StatusAt
-			switch {
-			case a.Ask != nil:
-				e.Status, e.WaitingFor, e.StatusAt = "waiting", a.Ask.Text, a.Ask.At
-			case a.Status == model.Active:
-				e.Status = "busy"
-			case a.Status == model.Done || a.Status.Ended():
-				e.Status = "idle"
-			}
-		}
-	}
-
 	// 3. Recently ended, from the index's published state; the last round's
 	// while a scan holds it.
 	if recent, busy := ix.recent(now.Add(-RecentlyEnded)); !busy {
@@ -909,49 +902,50 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 			Created: s.Created, Updated: s.Updated, Home: s.Home, Transcript: s.Transcript,
 		})
 	}
-	// Remember only sessions with process evidence. An index row alone is
-	// not proof that an exit happened during this observer's lifetime.
-	if l.recent == nil {
-		l.recent = map[sessionKey]External{}
+
+	// Run potentially slow host resolution (tmux subprocesses) and warm Codex
+	// transcript tail reads without holding Live.mu so concurrent observers are
+	// never blocked on I/O.
+	type resolvedHost struct {
+		pid   int
+		start string
+		host  string
 	}
-	liveNow := map[sessionKey]bool{}
-	for _, row := range rep.Sessions {
-		if row.Live {
-			key := sessionKey{row.Engine, row.ID}
-			liveNow[key] = true
-			l.recent[key] = row
-		}
-	}
-	for key, old := range l.recent {
-		if known[key] {
-			delete(l.recent, key)
-			continue
-		} // resumed/adopted by Argo
-		if liveNow[key] {
-			continue
-		}
-		if old.EndedAt.IsZero() {
-			if current, alive := table.byPID[old.PID]; alive && current.Start == old.ProcessStart {
-				// /clear or rebinding in a still-running CLI is not a process exit.
-				delete(l.recent, key)
-				continue
+	var resolvedHosts []resolvedHost
+	if len(needHosts) > 0 || len(codexStates) > 0 {
+		unlock()
+		for _, h := range needHosts {
+			if err := ctx.Err(); err != nil {
+				return ExternalReport{}, err
 			}
-			old.EndedAt = now
-			old.Live = false
-			old.PID = 0
-			l.recent[key] = old
+			host := table.hostOf(ctx, h.proc, h.engine, h.entrypoint)
+			rep.Sessions[h.row].Host = host
+			if host != "" {
+				resolvedHosts = append(resolvedHosts, resolvedHost{pid: h.proc.PID, start: h.proc.Start, host: host})
+			}
 		}
-		if now.Sub(old.EndedAt) > RecentlyEnded {
-			delete(l.recent, key)
-			continue
+		// Project ready native state before publication. Cold native parsers have
+		// their own bounded owner and do not block the first observation.
+		for _, st := range codexStates {
+			if err := ctx.Err(); err != nil {
+				return ExternalReport{}, err
+			}
+			if snap, ready := l.tails.SnapshotContext(parentCtx, st.session); ready && len(snap.Agents) > 0 {
+				projectExternalCodexStatus(&rep.Sessions[st.row], snap, now)
+			}
 		}
-		// Keep the actual CLI/home/record identity, even if the library's last
-		// scan did not include this file or it was idle longer than 30 minutes.
-		if i := slices.IndexFunc(rep.Sessions, func(r External) bool { return r.Engine == key.engine && r.ID == key.id }); i >= 0 {
-			rep.Sessions[i] = old
-		} else {
-			rep.Sessions = append(rep.Sessions, old)
+		l.mu.Lock()
+		for _, rh := range resolvedHosts {
+			if cur, ok := l.procs[rh.pid]; ok && cur.info.Start == rh.start && cur.host == "" {
+				cur.host = rh.host
+				l.procs[rh.pid] = cur
+			}
 		}
+		l.mergeRecentLocked(&rep, round, now, table, known)
+		l.mu.Unlock()
+	} else {
+		l.mergeRecentLocked(&rep, round, now, table, known)
+		unlock()
 	}
 	sortSessions := func() {
 		sort.SliceStable(rep.Sessions, func(i, j int) bool {
@@ -969,7 +963,6 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 		})
 	}
 	sortSessions()
-	unlock()
 	if len(publish) > 0 && publish[0] != nil {
 		publish[0](cloneExternalReport(rep))
 	}
@@ -1095,6 +1088,109 @@ func newProcTable(procs []procid.Info) procTable {
 		}
 	}
 	return t
+}
+
+// projectExternalCodexStatus projects multi-agent Codex status (lead + any
+// discovered subagents) onto an External session row via state.Of.
+func projectExternalCodexStatus(e *External, snap model.Snapshot, now time.Time) {
+	if len(snap.Agents) == 0 {
+		return
+	}
+	lead := snap.Agents[0]
+	res := state.Of(snap, time.Time{}, now)
+	switch res.State {
+	case state.Waiting:
+		var ask *model.Ask
+		for i := range snap.Agents {
+			a := &snap.Agents[i]
+			if a.OwnsRunner() || a.Ask == nil || a.Status.Ended() || a.Ask.At.IsZero() {
+				continue
+			}
+			if ask == nil || a.Ask.At.Before(ask.At) {
+				ask = a.Ask
+			}
+		}
+		if ask != nil {
+			e.Status, e.WaitingFor, e.StatusAt = "waiting", ask.Text, ask.At
+		}
+	case state.Working:
+		e.Status = "busy"
+		e.StatusAt = res.At
+	case state.Done, state.Error:
+		e.StatusAt = lead.StatusAt
+		if lead.Status == model.Done || lead.Status.Ended() {
+			e.Status = "idle"
+		}
+	}
+}
+
+// mergeRecentLocked merges process-proven live rows and recently-ended
+// transitions into l.recent under l.mu, guarded by round monotonicity so
+// overlapping External calls never regress l.recent.
+func (l *Live) mergeRecentLocked(rep *ExternalReport, round int, now time.Time, table procTable, known map[sessionKey]bool) {
+	if l.recent == nil {
+		l.recent = map[sessionKey]External{}
+	}
+	liveNow := make(map[sessionKey]bool, len(rep.Sessions))
+	if round > l.recentRound {
+		l.recentRound = round
+		for _, row := range rep.Sessions {
+			if row.Live {
+				key := sessionKey{row.Engine, row.ID}
+				liveNow[key] = true
+				l.recent[key] = row
+			}
+		}
+		for key, old := range l.recent {
+			if known[key] {
+				delete(l.recent, key)
+				continue
+			} // resumed/adopted by Argo
+			if liveNow[key] {
+				continue
+			}
+			if old.EndedAt.IsZero() {
+				if current, alive := table.byPID[old.PID]; alive && current.Start == old.ProcessStart {
+					// /clear or rebinding in a still-running CLI is not a process exit.
+					delete(l.recent, key)
+					continue
+				}
+				old.EndedAt = now
+				old.Live = false
+				old.PID = 0
+				l.recent[key] = old
+			}
+			if now.Sub(old.EndedAt) > RecentlyEnded {
+				delete(l.recent, key)
+				continue
+			}
+			// Keep the actual CLI/home/record identity, even if the library's last
+			// scan did not include this file or it was idle longer than 30 minutes.
+			if i := slices.IndexFunc(rep.Sessions, func(r External) bool { return r.Engine == key.engine && r.ID == key.id }); i >= 0 {
+				rep.Sessions[i] = old
+			} else {
+				rep.Sessions = append(rep.Sessions, old)
+			}
+		}
+		return
+	}
+	// A newer round already committed to l.recent; keep l.recent untouched and
+	// merge only already-ended rows for this older observation.
+	for _, row := range rep.Sessions {
+		if row.Live {
+			liveNow[sessionKey{row.Engine, row.ID}] = true
+		}
+	}
+	for key, old := range l.recent {
+		if known[key] || liveNow[key] || old.EndedAt.IsZero() || now.Sub(old.EndedAt) > RecentlyEnded {
+			continue
+		}
+		if i := slices.IndexFunc(rep.Sessions, func(r External) bool { return r.Engine == key.engine && r.ID == key.id }); i >= 0 {
+			rep.Sessions[i] = old
+		} else {
+			rep.Sessions = append(rep.Sessions, old)
+		}
+	}
 }
 
 // isPtyd recognises Argo's terminal daemon (`loomd ptyd`, internal/ptyd).

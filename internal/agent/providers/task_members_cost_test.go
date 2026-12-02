@@ -117,16 +117,25 @@ func TestTaskMembersOutputMDReadOnceAndInvalidation(t *testing.T) {
 		t.Fatalf("output.md was re-read despite unchanged meta stamp: %+v", member.agent.Entries)
 	}
 
+	writeMetaAtomic := func(m TaskMeta) {
+		t.Helper()
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmp := filepath.Join(task, "meta.json.tmp")
+		if err := os.WriteFile(tmp, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, filepath.Join(task, "meta.json")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	// Updating meta.json invalidates stamp and triggers reading output.md.
 	finished := at.Add(time.Minute)
 	meta.Finished = &finished
-	raw, err := json.Marshal(meta)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(task, "meta.json"), raw, 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeMetaAtomic(meta)
 	if err := member.refresh(meta.ID, "lead"); err != nil {
 		t.Fatal(err)
 	}
@@ -136,13 +145,7 @@ func TestTaskMembersOutputMDReadOnceAndInvalidation(t *testing.T) {
 
 	// Generation change resets outputReadStamp and re-reads output.md for the new attempt.
 	meta.Attempts = 2
-	raw, err = json.Marshal(meta)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(task, "meta.json"), raw, 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeMetaAtomic(meta)
 	if err := os.WriteFile(outPath, []byte("attempt 2 answer"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -156,13 +159,7 @@ func TestTaskMembersOutputMDReadOnceAndInvalidation(t *testing.T) {
 	// Transient permission error on output.md must not cache outputReadStamp.
 	if os.Geteuid() != 0 {
 		meta.Attempts = 3
-		raw, err = json.Marshal(meta)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(task, "meta.json"), raw, 0600); err != nil {
-			t.Fatal(err)
-		}
+		writeMetaAtomic(meta)
 		if err := os.Chmod(outPath, 0000); err != nil {
 			t.Fatal(err)
 		}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -347,9 +348,9 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 			}
 		}
 		readHooksWith(m, s, &state.hooks, c.openCalls())
-		c.main.reconcileBackground(&s.Agents[0], state.hooks.events)
-		c.settleWorkflows(s, state.hooks.events)
-		s.HookFailure, s.UserHookFailures = c.hookFailures(m, state.hooks.events)
+		c.main.reconcileBackgroundWithStop(&s.Agents[0], state.hooks.latestStopEvent())
+		c.settleWorkflowsWithHookSummary(s, state.hooks.latestStopEvent(), state.hooks.latestEnd)
+		s.HookFailure, s.UserHookFailures = c.hookFailuresAt(m, state.hooks.lastNonLoomHookAt)
 		loadClaudeTasks(m, s)
 		launches := slices.Clone(c.main.launches)
 		for _, sub := range c.subs {
@@ -492,9 +493,9 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 		return
 	}
 	readHooksWith(m, s, &state.hooks, c.openCalls())
-	c.main.reconcileBackground(&s.Agents[0], state.hooks.events)
-	c.settleWorkflows(s, state.hooks.events)
-	s.HookFailure, s.UserHookFailures = c.hookFailures(m, state.hooks.events)
+	c.main.reconcileBackgroundWithStop(&s.Agents[0], state.hooks.latestStopEvent())
+	c.settleWorkflowsWithHookSummary(s, state.hooks.latestStopEvent(), state.hooks.latestEnd)
+	s.HookFailure, s.UserHookFailures = c.hookFailuresAt(m, state.hooks.lastNonLoomHookAt)
 	loadClaudeTasks(m, s)
 	launches := slices.Clone(c.main.launches)
 	for _, sub := range c.subs {
@@ -847,9 +848,10 @@ func claudeJoinNonEmpty(sep string, parts ...string) string {
 }
 
 type claudeUsageWire struct {
-	InputTokens              float64 `json:"input_tokens"`
-	CacheCreationInputTokens float64 `json:"cache_creation_input_tokens"`
-	CacheReadInputTokens     float64 `json:"cache_read_input_tokens"`
+	InputTokens              float64       `json:"input_tokens"`
+	CacheCreationInputTokens float64       `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     float64       `json:"cache_read_input_tokens"`
+	CacheCreation            claudeRawJSON `json:"cache_creation"`
 }
 
 type claudeContentBlockWire struct {
@@ -908,9 +910,42 @@ type claudeToolUseResultWire struct {
 	Summary           string        `json:"summary"`
 }
 
+type claudeOriginWire struct {
+	Kind               string `json:"kind"`
+	MsgID              string `json:"msg_id"`
+	Handback           bool   `json:"handback"`
+	SenderTaskID       string `json:"senderTaskId"`
+	HandbackReportText string `json:"handbackReportText"`
+	Plugin             string `json:"plugin"`
+	InboundOrigin      string `json:"inbound_origin"`
+	Name               string `json:"name"`
+	Body               string `json:"body"`
+}
+
+type claudeAttachmentWire struct {
+	Type        string        `json:"type"`
+	Timestamp   string        `json:"timestamp"`
+	Files       claudeRawJSON `json:"files"`
+	Content     claudeRawJSON `json:"content"`
+	Command     string        `json:"command"`
+	HookEvent   string        `json:"hookEvent"`
+	HookName    string        `json:"hookName"`
+	Stderr      string        `json:"stderr"`
+	CommandMode string        `json:"commandMode"`
+	Origin      claudeRawJSON `json:"origin"`
+	Prompt      claudeRawJSON `json:"prompt"`
+}
+
+type claudeRuleFileWire struct {
+	Path    string `json:"path"`
+	Type    string `json:"type"`
+	Content string `json:"content"`
+}
+
 type claudeWireRecord struct {
 	Type                string             `json:"type"`
 	Timestamp           string             `json:"timestamp"`
+	SessionID           string             `json:"sessionId"`
 	UUID                string             `json:"uuid"`
 	CWD                 string             `json:"cwd"`
 	IsMeta              bool               `json:"isMeta"`
@@ -929,107 +964,1166 @@ type claudeWireRecord struct {
 	Message             *claudeMessageWire `json:"message"`
 	ToolUseResult       claudeRawJSON      `json:"toolUseResult"`
 	ToolUseResultSnake  claudeRawJSON      `json:"tool_use_result"`
+	// system record fields
+	Subtype         string        `json:"subtype"`
+	CompactMetadata claudeRawJSON `json:"compactMetadata"`
+	OriginalModel   string        `json:"originalModel"`
+	FallbackModel   string        `json:"fallbackModel"`
+	Trigger         string        `json:"trigger"`
+	RetryAttempt    float64       `json:"retryAttempt"`
+	MaxRetries      float64       `json:"maxRetries"`
+	// queue-operation record fields
+	Operation string        `json:"operation"`
+	Content   claudeRawJSON `json:"content"`
+	// attachment record field
+	Attachment claudeRawJSON `json:"attachment"`
 }
 
-func claudeDecodeToolUseResult(raw claudeRawJSON, hasRules bool) object {
-	b := bytes.TrimSpace(raw)
-	if len(b) == 0 || b[0] != '{' {
-		return nil
+func claudePlanOwnerWire(agent *model.Agent, w *claudeWireRecord) bool {
+	if agent.ParentID != "" {
+		return true
 	}
-	var tur claudeToolUseResultWire
-	if err := json.Unmarshal(b, &tur); err != nil {
-		var fallback object
-		if json.Unmarshal(b, &fallback) == nil {
-			return fallback
-		}
-		return nil
-	}
-	res := object{}
-	if tur.Type != "" {
-		res["type"] = tur.Type
-	}
-	if hasRules && tur.Type == "text" && len(tur.File) > 0 {
-		fb := bytes.TrimSpace(tur.File)
-		if len(fb) > 0 && fb[0] == '{' {
-			var fwire claudeToolUseResultFileWire
-			if json.Unmarshal(fb, &fwire) == nil {
-				fo := object{
-					"startLine":  fwire.StartLine,
-					"numLines":   fwire.NumLines,
-					"totalLines": fwire.TotalLines,
-					"filePath":   fwire.FilePath,
-				}
-				if len(fwire.Content) > 0 {
-					fo["content"] = &claudeLazyString{raw: fwire.Content}
-				}
-				res["file"] = fo
+	return !w.IsSidechain && w.ParentToolUseID == ""
+}
+
+func claudeContentTextBlocks(blocks []claudeContentBlockWire) string {
+	var parts []string
+	for i := range blocks {
+		switch blocks[i].Type {
+		case "input_text", "output_text", "text", "Text":
+			if blocks[i].Text != "" {
+				parts = append(parts, blocks[i].Text)
 			}
 		}
 	}
-	if tur.BackgroundTaskID != "" {
-		res["backgroundTaskId"] = tur.BackgroundTaskID
+	return strings.Join(parts, "\n")
+}
+
+func claudeInterruptWire(contentStr string, blocks []claudeContentBlockWire) bool {
+	const mark = "[request interrupted by user"
+	if contentStr != "" {
+		return strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentStr)), mark)
 	}
-	if tur.Description != "" {
-		res["description"] = tur.Description
+	for i := range blocks {
+		if blocks[i].Type == "text" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(blocks[i].Text)), mark) {
+			return true
+		}
 	}
-	if tur.TaskID != "" {
-		res["taskId"] = tur.TaskID
+	return false
+}
+
+func claudeHarnessTurnWire(w *claudeWireRecord, contentStr string, blocks []claudeContentBlockWire) bool {
+	if w.IsCompactSummary || w.QueueTranscriptOnly || claudeInterruptWire(contentStr, blocks) {
+		return false
 	}
-	if tur.TaskIDSnake != "" {
-		res["task_id"] = tur.TaskIDSnake
+	for i := range blocks {
+		if blocks[i].Type == "tool_result" {
+			return false
+		}
 	}
-	if tur.ShellID != "" {
-		res["shell_id"] = tur.ShellID
+	switch w.TurnOrigin {
+	case "scheduled", "peer":
+		return true
 	}
-	if len(tur.Stdout) > 0 {
-		res["stdout"] = &claudeLazyString{raw: tur.Stdout}
+	if w.IsMeta {
+		return false
 	}
-	if tur.Success {
-		res["success"] = true
+	text := contentStr
+	if text == "" {
+		text = claudeContentTextBlocks(blocks)
 	}
-	if tur.AgentID != "" {
-		res["agentId"] = tur.AgentID
+	switch leadingTagName(harnessTextHead(text)) {
+	case "teammate-message", "agent-message", "cross-session-message":
+		return true
 	}
-	if tur.AgentIDSnake != "" {
-		res["agent_id"] = tur.AgentIDSnake
+	return false
+}
+
+func claudeUserPromptWire(contentStr string, blocks []claudeContentBlockWire) (string, []model.Image) {
+	if contentStr != "" {
+		if isHarnessInjectedUserText(contentStr) {
+			return "", nil
+		}
+		return contentStr, nil
 	}
-	if tur.Status != "" {
-		res["status"] = tur.Status
+	if len(blocks) == 0 {
+		return "", nil
 	}
-	if len(tur.Task) > 0 {
-		tb := bytes.TrimSpace(tur.Task)
-		if len(tb) > 0 && tb[0] == '{' {
-			var tw claudeToolUseResultTaskWire
-			if json.Unmarshal(tb, &tw) == nil && tw.ID != "" {
-				res["task"] = object{"id": tw.ID}
+	var parts []string
+	hasImage := false
+	for i := range blocks {
+		switch blocks[i].Type {
+		case "tool_result":
+			continue
+		case "text":
+			text := blocks[i].Text
+			if strings.TrimSpace(text) == "" || isHarnessInjectedUserText(text) {
+				continue
+			}
+			parts = append(parts, text)
+		case "image":
+			hasImage = true
+		}
+	}
+	var imgs []model.Image
+	if hasImage {
+		imgs = claudeImagesWire(blocks, false)
+	}
+	return strings.Join(parts, "\n"), imgs
+}
+
+func claudePersonaPeerWire(origin *claudeOriginWire, hasOrigin bool, contentStr string, blocks []claudeContentBlockWire) (text string, stop, ok bool) {
+	if !hasOrigin || origin.Kind != "peer" || origin.Handback {
+		return "", false, false
+	}
+	if origin.SenderTaskID != "" || origin.HandbackReportText != "" || origin.Plugin != "" || origin.InboundOrigin != "" {
+		return "", false, false
+	}
+	envelope := contentStr
+	if envelope == "" && len(blocks) > 0 {
+		var parts []string
+		for i := range blocks {
+			if blocks[i].Type == "text" && blocks[i].Text != "" {
+				parts = append(parts, blocks[i].Text)
+			}
+		}
+		envelope = strings.Join(parts, "\n")
+	}
+	envFrom, tagged, hasFromName, hasTag := claudeCrossSession(envelope)
+	if !hasTag {
+		return "", false, false
+	}
+	if hasFromName && envFrom != personaPeerName {
+		return "", false, false
+	}
+	from := envFrom
+	if origin.Name != "" {
+		if origin.Name != personaPeerName {
+			return "", false, false
+		}
+		from = origin.Name
+	}
+	if from != personaPeerName {
+		return "", false, false
+	}
+	if strings.TrimSpace(origin.Body) != "" {
+		tagged = origin.Body
+	}
+	return personaPeerBody(tagged)
+}
+
+func (f *claudeFile) noteRuleRereadWire(tur *claudeToolUseResultWire, at time.Time) {
+	if tur == nil || tur.Type != "text" || len(tur.File) == 0 {
+		return
+	}
+	fb := bytes.TrimSpace(tur.File)
+	if len(fb) == 0 || fb[0] != '{' {
+		return
+	}
+	var fw claudeToolUseResultFileWire
+	if json.Unmarshal(fb, &fw) != nil {
+		return
+	}
+	if fw.StartLine != 1 || fw.NumLines < fw.TotalLines {
+		return
+	}
+	if i := slices.IndexFunc(f.rules, func(x model.RuleFile) bool { return x.Path == fw.FilePath }); i >= 0 && at.After(f.rules[i].Read) {
+		ls := claudeLazyString{raw: fw.Content}
+		f.rules[i].Read, f.rules[i].Bytes = at, len(ls.value())
+	}
+}
+
+func (f *claudeFile) applyToolUseWire(w *claudeWireRecord, blk *claudeContentBlockWire, agent *model.Agent, s *model.Snapshot, stamp time.Time) (asked bool) {
+	name := blk.Name
+	callID := blk.ID
+	rawIn := bytes.TrimSpace(blk.Input)
+	isObj := len(rawIn) > 0 && rawIn[0] == '{'
+
+	var (
+		activity string
+		bgDesc   string
+		edits    []model.Change
+		wakeup   *model.Wakeup
+		inObj    object
+		needObj  bool
+	)
+
+	decodeObj := func() object {
+		if inObj == nil && isObj {
+			_ = json.Unmarshal(rawIn, &inObj)
+		}
+		return inObj
+	}
+
+	switch name {
+	case "Bash":
+		var in struct {
+			Command         string `json:"command"`
+			Description     string `json:"description"`
+			RunInBackground bool   `json:"run_in_background"`
+		}
+		if isObj && json.Unmarshal(rawIn, &in) == nil {
+			cwd := firstNonEmpty(w.CWD, agent.Cwd)
+			noteCommandEffect(agent, callID, in.Command, stamp)
+			f.shellCalls[callID] = shellCall{command: in.Command, cwd: cwd}
+			if in.Command != "" {
+				agent.Commands.Start(model.Command{ID: callID, Command: in.Command, Cwd: cwd, Started: stamp, Background: in.RunInBackground})
+			}
+			activity = describeCommand(in.Command)
+			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
+			if dispatchCommand(in.Command) {
+				f.dispatchCalls[callID] = true
+			}
+			if cli := externalTaskCLI(in.Command); cli != "" {
+				f.launchCalls[callID] = cli
+			}
+			if ops := ephemeralOps(in.Command); len(ops) > 0 {
+				f.ephemeralCalls[callID] = ephemeralCall{ops: ops, at: stamp}
+			}
+			commandStarted(agent, callID, in.Command, stamp)
+		} else {
+			needObj = true
+		}
+	case "Read":
+		var in struct {
+			FilePath    string `json:"file_path"`
+			Description string `json:"description"`
+			Command     string `json:"command"`
+		}
+		if !isObj || json.Unmarshal(rawIn, &in) == nil {
+			activity = "读 " + filepath.Base(in.FilePath)
+			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
+		} else {
+			needObj = true
+		}
+	case "Edit":
+		var in struct {
+			FilePath    string `json:"file_path"`
+			NewString   string `json:"new_string"`
+			OldString   string `json:"old_string"`
+			Description string `json:"description"`
+			Command     string `json:"command"`
+		}
+		if !isObj || json.Unmarshal(rawIn, &in) == nil {
+			activity = "改 " + filepath.Base(in.FilePath)
+			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
+			edits = []model.Change{{Path: in.FilePath, Kind: "update", Added: lineCount(in.NewString), Removed: lineCount(in.OldString), At: stamp}}
+		} else {
+			needObj = true
+		}
+	case "MultiEdit":
+		var in struct {
+			FilePath    string `json:"file_path"`
+			Description string `json:"description"`
+			Command     string `json:"command"`
+			Edits       []struct {
+				NewString string `json:"new_string"`
+				OldString string `json:"old_string"`
+			} `json:"edits"`
+		}
+		if !isObj || json.Unmarshal(rawIn, &in) == nil {
+			activity = "改 " + filepath.Base(in.FilePath)
+			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
+			c := model.Change{Path: in.FilePath, Kind: "update", At: stamp}
+			for _, e := range in.Edits {
+				c.Added += lineCount(e.NewString)
+				c.Removed += lineCount(e.OldString)
+			}
+			edits = []model.Change{c}
+		} else {
+			needObj = true
+		}
+	case "Write":
+		var in struct {
+			FilePath    string `json:"file_path"`
+			Content     string `json:"content"`
+			Description string `json:"description"`
+			Command     string `json:"command"`
+		}
+		if !isObj || json.Unmarshal(rawIn, &in) == nil {
+			activity = "改 " + filepath.Base(in.FilePath)
+			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
+			edits = []model.Change{{Path: in.FilePath, Kind: "write", Added: lineCount(in.Content), At: stamp}}
+		} else {
+			needObj = true
+		}
+	case "NotebookEdit":
+		var in struct {
+			NotebookPath string `json:"notebook_path"`
+			Description  string `json:"description"`
+			Command      string `json:"command"`
+		}
+		if !isObj || json.Unmarshal(rawIn, &in) == nil {
+			activity = "改 " + filepath.Base(in.NotebookPath)
+			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
+			edits = []model.Change{{Path: in.NotebookPath, Kind: "update", At: stamp}}
+		} else {
+			needObj = true
+		}
+	case "Grep":
+		var in struct {
+			Pattern     string `json:"pattern"`
+			Description string `json:"description"`
+			Command     string `json:"command"`
+		}
+		if !isObj || json.Unmarshal(rawIn, &in) == nil {
+			activity = "搜 " + in.Pattern
+			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
+		} else {
+			needObj = true
+		}
+	case "Glob":
+		var in struct {
+			Pattern     string `json:"pattern"`
+			Description string `json:"description"`
+			Command     string `json:"command"`
+		}
+		if !isObj || json.Unmarshal(rawIn, &in) == nil {
+			activity = "找 " + in.Pattern
+			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
+		} else {
+			needObj = true
+		}
+	case "WebFetch":
+		var in struct {
+			URL         string `json:"url"`
+			Description string `json:"description"`
+			Command     string `json:"command"`
+		}
+		if !isObj || json.Unmarshal(rawIn, &in) == nil {
+			if u, err := url.Parse(in.URL); err == nil && u.Host != "" {
+				activity = "读网页 " + u.Host
+			} else {
+				activity = "读网页"
+			}
+			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
+		} else {
+			needObj = true
+		}
+	case "WebSearch":
+		var in struct {
+			Query       string `json:"query"`
+			Description string `json:"description"`
+			Command     string `json:"command"`
+		}
+		if !isObj || json.Unmarshal(rawIn, &in) == nil {
+			activity = "搜索 " + in.Query
+			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
+			f.searches[callID] = model.Entry{Time: stamp, Text: activity}
+		} else {
+			needObj = true
+		}
+	case "Skill":
+		var in struct {
+			Skill       string `json:"skill"`
+			Description string `json:"description"`
+			Command     string `json:"command"`
+		}
+		if !isObj || json.Unmarshal(rawIn, &in) == nil {
+			activity = "使用技能 " + in.Skill
+			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
+		} else {
+			needObj = true
+		}
+	case "KillShell", "TaskStop":
+		var in struct {
+			ShellID     string `json:"shell_id"`
+			TaskIDSnake string `json:"task_id"`
+			TaskID      string `json:"taskId"`
+			Description string `json:"description"`
+			Command     string `json:"command"`
+		}
+		if !isObj || json.Unmarshal(rawIn, &in) == nil {
+			f.stopCalls[callID] = firstNonEmpty(in.ShellID, in.TaskIDSnake, in.TaskID)
+			activity = name
+			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
+		} else {
+			needObj = true
+		}
+	case "Agent", "Task":
+		var in struct {
+			Description  string `json:"description"`
+			SubagentType string `json:"subagent_type"`
+			Prompt       string `json:"prompt"`
+			Command      string `json:"command"`
+		}
+		if !isObj || json.Unmarshal(rawIn, &in) == nil {
+			activity = "派出 " + firstNonEmpty(in.Description, in.SubagentType, "子 Agent")
+			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
+			f.dispatchCalls[callID] = true
+			title := in.Description
+			if title == "" {
+				title = in.Prompt
+			}
+			f.toolTitles[callID] = model.Clip(model.OneLine(title), 100)
+			agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "delegated · " + in.SubagentType, Text: title})
+			if s != nil {
+				taskID := "delegate:" + callID
+				s.Tasks = append(s.Tasks, model.Task{ID: taskID, DisplayID: "D" + fmt.Sprint(len(f.toolTitles)), Title: f.toolTitles[callID], Description: in.Prompt, Status: model.Active, StatusAt: stamp, Entries: []model.Entry{{Time: stamp, Role: "native call", Text: callID}}})
+			}
+		} else {
+			needObj = true
+		}
+	case "ScheduleWakeup":
+		var in struct {
+			DelaySeconds float64 `json:"delaySeconds"`
+			Prompt       string  `json:"prompt"`
+			Description  string  `json:"description"`
+			Command      string  `json:"command"`
+		}
+		if !isObj || json.Unmarshal(rawIn, &in) == nil {
+			activity = name
+			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
+			wakeup = &model.Wakeup{At: stamp.Add(time.Duration(in.DelaySeconds * float64(time.Second))), Prompt: in.Prompt, CallID: callID}
+		} else {
+			needObj = true
+		}
+	case "ExitPlanMode":
+		var in struct {
+			Description string `json:"description"`
+			Command     string `json:"command"`
+		}
+		if !isObj || json.Unmarshal(rawIn, &in) == nil {
+			activity = "提交计划"
+			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
+		} else {
+			needObj = true
+		}
+	case "TodoWrite", "TaskCreate", "TaskUpdate", "AskUserQuestion", "Workflow":
+		needObj = true
+	default:
+		if server, tool, ok := strings.Cut(strings.TrimPrefix(name, "mcp__"), "__"); ok && strings.HasPrefix(name, "mcp__") {
+			activity = server + " · " + tool
+		} else {
+			activity = name
+		}
+		if isObj {
+			var in struct {
+				Description string `json:"description"`
+				Command     string `json:"command"`
+			}
+			if json.Unmarshal(rawIn, &in) == nil {
+				bgDesc = firstNonEmpty(in.Description, in.Command, activity)
+			} else {
+				in := decodeObj()
+				bgDesc = firstNonEmpty(str(in["description"]), str(in["command"]), activity)
+			}
+		} else {
+			bgDesc = activity
+		}
+	}
+
+	if needObj {
+		in := decodeObj()
+		if name == "Bash" {
+			cwd := firstNonEmpty(w.CWD, agent.Cwd)
+			noteCommandEffect(agent, callID, str(in["command"]), stamp)
+			f.shellCalls[callID] = shellCall{command: str(in["command"]), cwd: cwd}
+			if str(in["command"]) != "" {
+				bg, _ := in["run_in_background"].(bool)
+				agent.Commands.Start(model.Command{ID: callID, Command: str(in["command"]), Cwd: cwd, Started: stamp, Background: bg})
+			}
+		}
+		if name == "KillShell" || name == "TaskStop" {
+			f.stopCalls[callID] = firstNonEmpty(str(in["shell_id"]), str(in["task_id"]), str(in["taskId"]))
+		}
+		model.SetAgentStatus(agent, model.Active, stamp)
+		activity = claudeToolActivity(name, in)
+		agent.Act(activity, stamp)
+		f.calls[callID] = activity
+		f.backgroundCalls[callID] = model.BackgroundTask{Description: firstNonEmpty(str(in["description"]), str(in["command"]), activity), Started: stamp}
+		agent.Wakeup = claudeWakeup(name, callID, in, stamp)
+		if name == "WebSearch" {
+			f.searches[callID] = model.Entry{Time: stamp, Text: activity}
+		}
+		if ed := claudeChanges(name, in, stamp); len(ed) > 0 {
+			f.edits[callID] = ed
+		}
+		if name == "Agent" || name == "Task" || name == "Workflow" || name == "Bash" && dispatchCommand(str(in["command"])) {
+			f.dispatchCalls[callID] = true
+		}
+		if cli := externalTaskCLI(str(in["command"])); name == "Bash" && cli != "" {
+			f.launchCalls[callID] = cli
+		}
+		if ops := ephemeralOps(str(in["command"])); name == "Bash" && len(ops) > 0 {
+			f.ephemeralCalls[callID] = ephemeralCall{ops: ops, at: stamp}
+		}
+		if name == "Workflow" {
+			f.workflowCall(callID, in, stamp)
+		}
+		if name == "Bash" {
+			commandStarted(agent, callID, str(in["command"]), stamp)
+		}
+		if name == "AskUserQuestion" {
+			if ask := claudeAsk(in, stamp); ask != nil {
+				ask.ID = callID
+				agent.Ask = ask
+				f.asks[callID] = true
+				asked = true
+			}
+		}
+		if name == "Agent" || name == "Task" {
+			title := str(in["description"])
+			if title == "" {
+				title = str(in["prompt"])
+			}
+			f.toolTitles[callID] = model.Clip(model.OneLine(title), 100)
+			agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "delegated · " + str(in["subagent_type"]), Text: title})
+			if s != nil {
+				taskID := "delegate:" + callID
+				s.Tasks = append(s.Tasks, model.Task{ID: taskID, DisplayID: "D" + fmt.Sprint(len(f.toolTitles)), Title: f.toolTitles[callID], Description: str(in["prompt"]), Status: model.Active, StatusAt: stamp, Entries: []model.Entry{{Time: stamp, Role: "native call", Text: callID}}})
+			}
+		}
+		if s != nil && name == "TaskUpdate" {
+			f.taskUpdates[callID] = in
+		}
+		if claudePlanOwnerWire(agent, w) {
+			f.plan.call(agent, name, callID, in, stamp)
+		}
+		return asked
+	}
+
+	model.SetAgentStatus(agent, model.Active, stamp)
+	agent.Act(activity, stamp)
+	f.calls[callID] = activity
+	f.backgroundCalls[callID] = model.BackgroundTask{Description: bgDesc, Started: stamp}
+	agent.Wakeup = wakeup
+	if len(edits) > 0 {
+		f.edits[callID] = edits
+	}
+	return false
+}
+
+func (f *claudeFile) applyUserOrAssistantWire(
+	w *claudeWireRecord,
+	contentStr string,
+	blocks []claudeContentBlockWire,
+	origin *claudeOriginWire,
+	hasOrigin bool,
+	tur *claudeToolUseResultWire,
+	hasTUR bool,
+	errStr string,
+	agent *model.Agent,
+	s *model.Snapshot,
+	links map[string]string,
+	after time.Time,
+) {
+	stamp := when(w.Timestamp)
+	if !stamp.IsZero() && (after.IsZero() || !stamp.Before(after)) && (f.created.IsZero() || stamp.Before(f.created)) {
+		f.created = stamp
+	}
+	if w.Type == "user" && hasTUR && len(f.rules) > 0 {
+		f.noteRuleRereadWire(tur, stamp)
+	}
+	if !after.IsZero() && (stamp.IsZero() || stamp.Before(after)) {
+		return
+	}
+	agent.Note(stamp)
+	msg := w.Message
+	nativeID := w.UUID
+	if w.Type == "assistant" {
+		f.replied = true
+		if msg != nil {
+			if agent.Fallback.From != "" && msg.Model == agent.Fallback.From {
+				agent.Fallback = model.ModelFallback{}
+			}
+			if u := msg.Usage; u != nil {
+				if total := int(u.InputTokens) + int(u.CacheCreationInputTokens) + int(u.CacheReadInputTokens); total > 0 {
+					agent.Usage.Context = total
+					agent.Usage.At = stamp
+				}
+				if msg.Model != "" && msg.Model != "<synthetic>" {
+					agent.Usage.Model = model.Clip(model.OneLine(msg.Model), 120)
+				}
 			}
 		}
 	}
-	if tur.SearchCount != nil {
-		res["searchCount"] = *tur.SearchCount
+	if w.Type == "user" && hasOrigin && origin.Kind == "task-notification" && w.PromptSource == "system" && w.TurnOrigin == "task_notification" {
+		if len(blocks) > 0 {
+			addClaudeImagesList(agent, claudeImagesWire(blocks, true), model.Entry{Time: stamp, Role: w.Type})
+		}
+		text := contentStr
+		if text == "" {
+			text = claudeContentTextBlocks(blocks)
+		}
+		if n, ok := parseClaudeNotification(text); ok {
+			f.settleWorkflowNotification(n, stamp)
+		}
+		if s != nil {
+			applyClaudeNotification(s, agent.ID, text, stamp)
+		}
+		f.endBackground(agent, text, stamp)
+		model.SetAgentStatus(agent, model.Active, stamp)
+		f.replied = false
+		return
 	}
-	if tur.RunID != "" {
-		res["runId"] = tur.RunID
+	if w.Type == "user" && hasOrigin && origin.Kind == "peer" {
+		text, stop, ok := claudePersonaPeerWire(origin, hasOrigin, contentStr, blocks)
+		if !ok || !f.noteCommandKeys(w.UUID, "", "", origin.MsgID, "") {
+			return
+		}
+		agent.Wakeup = nil
+		if !stop {
+			agent.UserTurns = model.AddUserTurn(agent.UserTurns, model.Entry{Time: stamp, Text: text, NativeID: nativeID})
+			if s != nil && agent.Task == "" && text != "" {
+				agent.Task = promptTitle(text)
+			}
+		} else {
+			f.clearAsk(agent, stamp)
+		}
+		agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "user", Text: text, NativeID: nativeID})
+		model.SetAgentStatus(agent, model.Active, stamp)
+		f.replied = false
+		return
 	}
-	if tur.RunIDSnake != "" {
-		res["run_id"] = tur.RunIDSnake
+	var prompted bool
+	if w.Type == "user" && !w.IsMeta && !w.IsCompactSummary {
+		uText, uImages := claudeUserPromptWire(contentStr, blocks)
+		if uText != "" || len(uImages) > 0 {
+			var originMsgID string
+			if hasOrigin {
+				originMsgID = origin.MsgID
+			}
+			if !f.noteCommandKeys(w.UUID, "", "", originMsgID, "") {
+				return
+			}
+			addUserTurn(agent, nativeID, uText, stamp, uImages)
+			prompted = true
+		}
 	}
-	if tur.ScriptPath != "" {
-		res["scriptPath"] = tur.ScriptPath
+	if len(blocks) > 0 {
+		addClaudeImagesList(agent, claudeImagesWire(blocks, true), model.Entry{Time: stamp, Role: w.Type})
 	}
-	if tur.ScriptPathSnake != "" {
-		res["script_path"] = tur.ScriptPathSnake
+	titled := w.Type == "user" && s != nil && agent.Task == "" && !w.IsMeta && !w.IsCompactSummary
+	started := prompted || (w.Type == "user" && claudeHarnessTurnWire(w, contentStr, blocks))
+	if started {
+		agent.Wakeup = nil
 	}
-	if tur.WorkflowName != "" {
-		res["workflowName"] = tur.WorkflowName
+	if contentStr != "" {
+		agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: w.Type, Text: contentStr, NativeID: nativeID})
+		if titled {
+			agent.Task = promptTitle(contentStr)
+		}
 	}
-	if tur.WorkflowNameSnake != "" {
-		res["workflow_name"] = tur.WorkflowNameSnake
+	asked := false
+	for i := range blocks {
+		blk := &blocks[i]
+		switch blk.Type {
+		case "text":
+			agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: w.Type, Text: blk.Text, NativeID: nativeID})
+			if w.Type == "assistant" && agent.ParentID != "" {
+				msgID := ""
+				if msg != nil {
+					msgID = msg.ID
+				}
+				f.reply(agent, msgID, blk.Text, stamp)
+			}
+			if titled && agent.Task == "" {
+				agent.Task = promptTitle(blk.Text)
+			}
+		case "tool_use":
+			if f.applyToolUseWire(w, blk, agent, s, stamp) {
+				asked = true
+			}
+		case "tool_result":
+			callID := blk.ToolUseID
+			failed := blk.IsError
+			var lazy *claudeLazyContent
+			if len(blk.Content) > 0 {
+				lazy = &claudeLazyContent{raw: blk.Content}
+			}
+			if failed {
+				agent.FailEffect(callID)
+			}
+			commandReturned(agent, callID, func() (bool, string) { return failed, lazy.resultText() })
+			if cmd := claudeBashResultID(agent.Commands, callID, failed, stamp); cmd != nil {
+				noteCheck(agent, *cmd)
+			}
+			if wk := agent.Wakeup; wk != nil && wk.CallID == callID {
+				agent.Wakeup = wakeupResult(wk, lazy.resultText(), failed, stamp)
+			}
+			if activity, ok := f.calls[callID]; ok {
+				delete(f.calls, callID)
+				r := model.ToolResult{Text: activity, At: stamp, Failed: failed, Wait: waitActivity(activity), Dispatch: f.dispatchCalls[callID] && !failed}
+				if failed {
+					r.Error = failureLine(lazy.resultText())
+				}
+				if call, ok := f.shellCalls[callID]; ok {
+					var code *int
+					var silent bool
+					if failed {
+						code, silent = claudeExit(lazy.resultText())
+					}
+					r = commandResult(call.command, stamp, commandEnd{Cwd: call.cwd, Code: code, Failed: failed, Silent: silent, Reason: r.Error})
+				}
+				agent.Result(r)
+			}
+			task, hadBgCall := f.backgroundCalls[callID]
+			if hadBgCall {
+				delete(f.backgroundCalls, callID)
+			}
+			if hasTUR && tur.BackgroundTaskID != "" && !failed {
+				id := tur.BackgroundTaskID
+				if !hadBgCall {
+					task = model.BackgroundTask{Description: firstNonEmpty(tur.Description, id), Started: stamp}
+				}
+				if agent.Background == nil {
+					agent.Background = map[string]model.BackgroundTask{}
+				}
+				task.Output = claudeTaskOutput(f.jsonl.path, lazy.resultText(), id)
+				agent.Background[id] = task
+				f.backgroundChanges[id] = stamp
+				if f.launchedBackground == nil {
+					f.launchedBackground = map[string]bool{}
+				}
+				f.launchedBackground[id] = true
+			}
+			if id, ok := f.stopCalls[callID]; ok {
+				delete(f.stopCalls, callID)
+				if hasTUR {
+					id = firstNonEmpty(id, tur.TaskIDSnake, tur.TaskID, tur.ShellID)
+				}
+				if id != "" && !failed {
+					delete(agent.Background, id)
+					f.backgroundChanges[id] = stamp
+					if runID := f.workflowTasks[id]; runID != "" {
+						f.noteWorkflowState(runID, model.WorkflowKilled, stamp)
+					} else if _, isRun := f.workflowRuns[id]; isRun {
+						f.noteWorkflowState(id, model.WorkflowKilled, stamp)
+					}
+					if s != nil {
+						if child := agentByID(s, id); child != nil && child.ID != agent.ID && !child.Status.Ended() {
+							model.SetAgentStatus(child, model.Stopped, stamp)
+						}
+						for i := range s.Tasks {
+							t := &s.Tasks[i]
+							if t.Owner == id && !t.Status.Ended() {
+								model.SetTaskStatus(t, model.Stopped, stamp)
+							}
+						}
+					}
+				}
+			}
+			if edits, ok := f.edits[callID]; ok {
+				delete(f.edits, callID)
+				for _, edit := range edits {
+					if !failed && edit.Path != "" {
+						agent.Changes = model.AddChange(agent.Changes, edit)
+					}
+				}
+			}
+			if len(f.plan.creates) > 0 || len(f.plan.updates) > 0 {
+				var taskID string
+				var success bool
+				if hasTUR {
+					success = tur.Success
+					if len(tur.Task) > 0 {
+						tb := bytes.TrimSpace(tur.Task)
+						if len(tb) > 0 && tb[0] == '{' {
+							var tw claudeToolUseResultTaskWire
+							if json.Unmarshal(tb, &tw) == nil {
+								taskID = tw.ID
+							}
+						}
+					}
+				}
+				f.plan.resultFields(agent, callID, failed, taskID, success, stamp)
+			}
+			if call, ok := f.searches[callID]; ok {
+				delete(f.searches, callID)
+				var sc *float64
+				if hasTUR {
+					sc = tur.SearchCount
+				} else if sb := bytes.TrimSpace(w.ToolUseResultSnake); len(sb) > 0 && sb[0] == '{' {
+					var sw struct {
+						SearchCount *float64 `json:"searchCount"`
+					}
+					if json.Unmarshal(sb, &sw) == nil {
+						sc = sw.SearchCount
+					}
+				}
+				if sc != nil && !failed {
+					agent.NoteSearch(callID, call.Text, call.Time, stamp, *sc > 0)
+				}
+			}
+			if f.asks[callID] {
+				delete(f.asks, callID)
+				agent.Ask = nil
+			}
+			delete(f.dispatchCalls, callID)
+			delete(f.shellCalls, callID)
+			var turPtr *claudeToolUseResultWire
+			if hasTUR {
+				turPtr = tur
+			}
+			f.workflowStartedWire(callID, failed, turPtr, lazy, stamp)
+			if cli := f.launchCalls[callID]; cli != "" {
+				delete(f.launchCalls, callID)
+				var stdout string
+				if hasTUR && len(tur.Stdout) > 0 {
+					ls := claudeLazyString{raw: tur.Stdout}
+					stdout = ls.value()
+				}
+				output := claudeJoinNonEmpty("\n", claudeToolResultText(lazy), stdout)
+				f.launches = append(f.launches, externalLaunches(output, cli, agent.ID, stamp)...)
+			}
+			if call, ok := f.ephemeralCalls[callID]; ok {
+				delete(f.ephemeralCalls, callID)
+				var stdout string
+				if hasTUR && len(tur.Stdout) > 0 {
+					ls := claudeLazyString{raw: tur.Stdout}
+					stdout = ls.value()
+				}
+				noteEphemeralEnv(agent, call, claudeJoinNonEmpty("\n", claudeToolResultText(lazy), stdout), failed, stamp)
+			}
+			if s != nil {
+				if in := f.taskUpdates[callID]; in != nil && !failed && hasTUR && tur.Success {
+					applyClaudeTaskTool(s, "TaskUpdate", in, stamp)
+				}
+			}
+			var childID, statusStr string
+			if hasTUR {
+				childID = tur.AgentID
+				if childID == "" {
+					childID = tur.AgentIDSnake
+				}
+				statusStr = tur.Status
+			}
+			childStatus := claudeSubagentResultStatus(statusStr, failed)
+			if s != nil {
+				for i := range s.Tasks {
+					t := &s.Tasks[i]
+					if len(t.Entries) == 0 || t.Entries[0].Text != callID {
+						continue
+					}
+					if childID != "" {
+						t.Owner = childID
+					}
+					if childStatus.Ended() {
+						model.SetTaskStatus(t, childStatus, stamp)
+					}
+				}
+			}
+			if childID != "" {
+				title := f.toolTitles[callID]
+				if links != nil {
+					links[childID] = title
+				}
+				if childStatus == model.Active {
+					if f.asyncAgents == nil {
+						f.asyncAgents = map[string]bool{}
+					}
+					f.asyncAgents[childID] = true
+				}
+				if s != nil && childID != agent.ID {
+					child := agentByID(s, childID)
+					if child == nil {
+						s.Agents = append(s.Agents, model.Agent{ID: childID, ParentID: agent.ID, Name: title, Kind: "subagent", Status: model.Unknown, Task: title})
+						child = &s.Agents[len(s.Agents)-1]
+					}
+					if childStatus != "" {
+						model.SetAgentStatus(child, childStatus, stamp)
+						if child.Status.Ended() && child.Ask != nil && !child.Ask.At.After(child.StatusAt) {
+							child.Ask = nil
+						}
+					}
+				}
+			}
+		}
 	}
-	if tur.Summary != "" {
-		res["summary"] = tur.Summary
+	stopReason := ""
+	if msg != nil {
+		stopReason = msg.StopReason
 	}
-	return res
+	switch {
+	case w.Type == "user":
+		switch {
+		case claudeInterruptWire(contentStr, blocks):
+			model.SetAgentStatus(agent, model.Done, stamp)
+			if agent.Status == model.Done && agent.StatusAt.Equal(stamp) {
+				agent.Interrupted = true
+			}
+			f.clearAsk(agent, stamp)
+		case started:
+			f.clearAsk(agent, stamp)
+			model.SetAgentStatus(agent, model.Active, stamp)
+			f.replied = false
+		}
+	case w.IsAPIErrorMessage:
+		f.clearAsk(agent, stamp)
+		text := claudeContentTextBlocks(blocks)
+		claudeFail(agent, stamp, classifyAPIError(errStr, text, stamp, true), text)
+	case stopReason == "refusal":
+		f.clearAsk(agent, stamp)
+		claudeFail(agent, stamp, policyRefusal, firstNonEmpty(claudeContentTextBlocks(blocks), "模型拒绝了这次请求"))
+	case claudeTurnEnd(stopReason):
+		if !asked {
+			f.clearAsk(agent, stamp)
+		}
+		model.SetAgentStatus(agent, model.Done, stamp)
+	}
+}
+
+// applyWire applies a pre-decoded claudeWireRecord directly without re-boxing
+// to map[string]any. It returns needFallback=true (before mutating non-idempotent
+// state) when a field type mismatch or rare queued_command prompt requires
+// untyped applyRecord fallback.
+func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model.Snapshot, links map[string]string, after time.Time) (needFallback bool, err error) {
+	if err := f.checkCutoff(when(w.Timestamp)); err != nil {
+		return false, err
+	}
+	switch w.Type {
+	case "custom-title", "ai-title", "summary":
+		if !claudePlanOwnerWire(agent, w) {
+			return false, nil
+		}
+		f.seenAny = true
+		if w.Timestamp != "" {
+			if first := when(w.Timestamp); !first.IsZero() && (after.IsZero() || !first.Before(after)) && (f.created.IsZero() || first.Before(f.created)) {
+				f.created = first
+			}
+		}
+		switch w.Type {
+		case "custom-title":
+			if title := model.TitleLine(w.CustomTitle); title != "" {
+				f.customTitle = title
+			}
+		case "ai-title":
+			if title := model.TitleLine(w.AITitle); title != "" {
+				f.aiTitle = title
+			}
+		case "summary":
+			if title := model.TitleLine(w.Summary); title != "" {
+				f.summaryTitle = title
+			}
+		}
+		return false, nil
+	case "queue-operation":
+		if !claudePlanOwnerWire(agent, w) {
+			return false, nil
+		}
+		f.seenAny = true
+		stamp := when(w.Timestamp)
+		if !stamp.IsZero() && (after.IsZero() || !stamp.Before(after)) && (f.created.IsZero() || stamp.Before(f.created)) {
+			f.created = stamp
+		}
+		if w.Operation == "enqueue" && (after.IsZero() || (!stamp.IsZero() && !stamp.Before(after))) {
+			var lc claudeLazyContent
+			if len(w.Content) > 0 {
+				lc = claudeLazyContent{raw: w.Content}
+			}
+			text := claudeToolResultText(&lc)
+			if n, ok := parseClaudeNotification(text); ok {
+				f.applyQueuedNotification(agent, s, n, stamp)
+			}
+		}
+		return false, nil
+	case "system":
+		if !claudePlanOwnerWire(agent, w) {
+			return false, nil
+		}
+		f.seenAny = true
+		stamp := when(w.Timestamp)
+		if !stamp.IsZero() && (after.IsZero() || !stamp.Before(after)) && (f.created.IsZero() || stamp.Before(f.created)) {
+			f.created = stamp
+		}
+		if after.IsZero() || (!stamp.IsZero() && !stamp.Before(after)) {
+			agent.Note(stamp)
+			switch w.Subtype {
+			case "turn_duration":
+				f.clearAsk(agent, stamp)
+				if agent.ParentID == "" && agent.Status == model.Active {
+					model.SetAgentStatus(agent, model.Done, stamp)
+				}
+			case "compact_boundary":
+				agent.Usage.Compactions++
+				if cb := bytes.TrimSpace(w.CompactMetadata); len(cb) > 0 && cb[0] == '{' {
+					var cm struct {
+						Trigger string `json:"trigger"`
+					}
+					if json.Unmarshal(cb, &cm) == nil && cm.Trigger == "manual" && agent.Status == model.Active && !f.replied {
+						model.SetAgentStatus(agent, model.Done, stamp)
+					}
+				}
+			case "model_fallback":
+				agent.Fallback = model.ModelFallback{From: w.OriginalModel, To: w.FallbackModel, Trigger: w.Trigger, At: stamp}
+				if agent.Status != model.Active {
+					model.SetAgentStatus(agent, model.Active, stamp)
+				}
+			case "scheduled_task_fire":
+				agent.Wakeup = nil
+				model.SetAgentStatus(agent, model.Active, stamp)
+				f.replied = false
+			case "api_error":
+				if w.MaxRetries > 0 && w.RetryAttempt >= w.MaxRetries {
+					var errMsg string
+					if eb := bytes.TrimSpace(w.Error); len(eb) > 0 && eb[0] == '{' {
+						var eo struct {
+							Message string `json:"message"`
+						}
+						if json.Unmarshal(eb, &eo) == nil {
+							errMsg = eo.Message
+						}
+					}
+					text := firstNonEmpty(errMsg, "请求重试次数用尽")
+					f.clearAsk(agent, stamp)
+					claudeFail(agent, stamp, classifyAPIError("", text, stamp, true), text)
+				}
+			}
+		}
+		return false, nil
+	case "attachment":
+		var att claudeAttachmentWire
+		if ab := bytes.TrimSpace(w.Attachment); len(ab) > 0 && ab[0] == '{' {
+			if err := json.Unmarshal(ab, &att); err != nil {
+				var typeErr *json.UnmarshalTypeError
+				if errors.As(err, &typeErr) {
+					return true, nil
+				}
+				return false, err
+			}
+		}
+		stamp := when(w.Timestamp)
+		if stamp.IsZero() {
+			stamp = when(att.Timestamp)
+		}
+		if err := f.checkCutoff(stamp); err != nil {
+			return false, err
+		}
+		if !claudePlanOwnerWire(agent, w) {
+			return false, nil
+		}
+		if att.Type == "queued_command" {
+			var originKind string
+			if ob := bytes.TrimSpace(att.Origin); len(ob) > 0 && ob[0] == '{' {
+				var orig struct {
+					Kind string `json:"kind"`
+				}
+				if json.Unmarshal(ob, &orig) == nil {
+					originKind = orig.Kind
+				}
+			}
+			if att.CommandMode == "task-notification" && originKind == "task-notification" {
+				f.seenAny = true
+				if !stamp.IsZero() && (after.IsZero() || !stamp.Before(after)) && (f.created.IsZero() || stamp.Before(f.created)) {
+					f.created = stamp
+				}
+				if after.IsZero() || (!stamp.IsZero() && !stamp.Before(after)) {
+					var text string
+					if pb := bytes.TrimSpace(att.Prompt); len(pb) > 0 && pb[0] == '"' {
+						_ = json.Unmarshal(pb, &text)
+					}
+					if n, ok := parseClaudeNotification(text); ok {
+						f.settleWorkflowNotification(n, stamp)
+					}
+					if s != nil {
+						applyClaudeNotification(s, agent.ID, text, stamp)
+					}
+					f.endBackground(agent, text, stamp)
+				}
+				return false, nil
+			}
+			return true, nil
+		}
+		f.seenAny = true
+		if !stamp.IsZero() && (after.IsZero() || !stamp.Before(after)) && (f.created.IsZero() || stamp.Before(f.created)) {
+			f.created = stamp
+		}
+		topStamp := when(w.Timestamp)
+		switch att.Type {
+		case "instructions":
+			if fb := bytes.TrimSpace(att.Files); len(fb) > 0 && fb[0] == '[' {
+				var files []claudeRuleFileWire
+				if json.Unmarshal(fb, &files) == nil {
+					for _, rf := range files {
+						f.noteRuleFields(rf.Path, rf.Type, len(rf.Content), topStamp)
+					}
+				} else {
+					return true, nil
+				}
+			}
+		case "nested_memory":
+			if cb := bytes.TrimSpace(att.Content); len(cb) > 0 && cb[0] == '{' {
+				var rf claudeRuleFileWire
+				if json.Unmarshal(cb, &rf) == nil {
+					f.noteRuleFields(rf.Path, rf.Type, len(rf.Content), topStamp)
+				} else {
+					return true, nil
+				}
+			}
+		case "hook_non_blocking_error":
+			f.hookFailedFields(att.Command, firstNonEmpty(att.HookEvent, att.HookName), att.Stderr, topStamp)
+		}
+		return false, nil
+	case "user", "assistant":
+		if !claudePlanOwnerWire(agent, w) {
+			return false, nil
+		}
+		// Decode nested slices/objects BEFORE mutating non-idempotent state so
+		// any *json.UnmarshalTypeError cleanly falls back to applyRecord.
+		var contentStr string
+		var blocks []claudeContentBlockWire
+		if w.Message != nil {
+			if rawContent := bytes.TrimSpace(w.Message.Content); len(rawContent) > 0 && !bytes.Equal(rawContent, []byte("null")) {
+				switch rawContent[0] {
+				case '"':
+					if err := json.Unmarshal(rawContent, &contentStr); err != nil {
+						return true, nil
+					}
+				case '[':
+					if err := json.Unmarshal(rawContent, &blocks); err != nil {
+						var typeErr *json.UnmarshalTypeError
+						if errors.As(err, &typeErr) {
+							return true, nil
+						}
+						return false, err
+					}
+				}
+			}
+		}
+		var origin claudeOriginWire
+		hasOrigin := false
+		if ob := bytes.TrimSpace(w.Origin); len(ob) > 0 && ob[0] == '{' {
+			if err := json.Unmarshal(ob, &origin); err != nil {
+				var typeErr *json.UnmarshalTypeError
+				if errors.As(err, &typeErr) {
+					return true, nil
+				}
+				return false, err
+			}
+			hasOrigin = true
+		}
+		var tur claudeToolUseResultWire
+		hasTUR := false
+		if tb := bytes.TrimSpace(w.ToolUseResult); len(tb) > 0 && tb[0] == '{' {
+			if err := json.Unmarshal(tb, &tur); err != nil {
+				var typeErr *json.UnmarshalTypeError
+				if errors.As(err, &typeErr) {
+					return true, nil
+				}
+				return false, err
+			}
+			hasTUR = true
+		}
+		var errStr string
+		if eb := bytes.TrimSpace(w.Error); len(eb) > 0 && eb[0] == '"' {
+			_ = json.Unmarshal(eb, &errStr)
+		}
+		f.seenAny = true
+		f.applyUserOrAssistantWire(w, contentStr, blocks, &origin, hasOrigin, &tur, hasTUR, errStr, agent, s, links, after)
+		return false, nil
+	default:
+		if !claudePlanOwnerWire(agent, w) {
+			return false, nil
+		}
+		f.seenAny = true
+		if w.Timestamp != "" {
+			if first := when(w.Timestamp); !first.IsZero() && (after.IsZero() || !first.Before(after)) && (f.created.IsZero() || first.Before(f.created)) {
+				f.created = first
+			}
+		}
+		return false, nil
+	}
 }
 
 func (f *claudeFile) checkCutoff(ts time.Time) error {
@@ -1104,205 +2198,17 @@ func (f *claudeFile) parse(agent *model.Agent, s *model.Snapshot, links map[stri
 			}
 			return err
 		}
-		if err := f.checkCutoff(when(w.Timestamp)); err != nil {
+		needFallback, err := f.applyWire(&w, agent, s, links, after)
+		if err != nil {
 			return err
 		}
-
-		switch w.Type {
-		case "custom-title", "ai-title", "summary":
-			f.seenAny = true
-			if w.Timestamp != "" {
-				if first := when(w.Timestamp); !first.IsZero() && (after.IsZero() || !first.Before(after)) && (f.created.IsZero() || first.Before(f.created)) {
-					f.created = first
-				}
-			}
-			switch w.Type {
-			case "custom-title":
-				if title := model.TitleLine(w.CustomTitle); title != "" {
-					f.customTitle = title
-				}
-			case "ai-title":
-				if title := model.TitleLine(w.AITitle); title != "" {
-					f.aiTitle = title
-				}
-			case "summary":
-				if title := model.TitleLine(w.Summary); title != "" {
-					f.summaryTitle = title
-				}
-			}
-			if f.jsonl.mark != nil {
-				f.jsonl.mark()
-			}
-			return nil
-		case "attachment", "queue-operation", "system":
+		if needFallback {
 			return fallback()
-		case "user", "assistant":
-			if agent.ParentID == "" && (w.IsSidechain || w.ParentToolUseID != "") {
-				if f.jsonl.mark != nil {
-					f.jsonl.mark()
-				}
-				return nil
-			}
-			f.seenAny = true
-			o := object{"type": w.Type}
-			if w.Timestamp != "" {
-				o["timestamp"] = w.Timestamp
-			}
-			if w.UUID != "" {
-				o["uuid"] = w.UUID
-			}
-			if w.CWD != "" {
-				o["cwd"] = w.CWD
-			}
-			if w.IsMeta {
-				o["isMeta"] = true
-			}
-			if w.IsCompactSummary {
-				o["isCompactSummary"] = true
-			}
-			if w.QueueTranscriptOnly {
-				o["queueTranscriptOnly"] = true
-			}
-			if w.IsSidechain {
-				o["isSidechain"] = true
-			}
-			if w.ParentToolUseID != "" {
-				o["parent_tool_use_id"] = w.ParentToolUseID
-			}
-			if w.IsAPIErrorMessage {
-				o["isApiErrorMessage"] = true
-			}
-			if eb := bytes.TrimSpace(w.Error); len(eb) > 0 && eb[0] == '"' {
-				var errStr string
-				if json.Unmarshal(eb, &errStr) == nil {
-					o["error"] = errStr
-				}
-			}
-			if w.TurnOrigin != "" {
-				o["turnOrigin"] = w.TurnOrigin
-			}
-			if w.PromptSource != "" {
-				o["promptSource"] = w.PromptSource
-			}
-			if ob := bytes.TrimSpace(w.Origin); len(ob) > 0 && ob[0] == '{' {
-				var origin object
-				if json.Unmarshal(ob, &origin) == nil && origin != nil {
-					o["origin"] = origin
-				}
-			}
-			if len(w.ToolUseResult) > 0 {
-				if res := claudeDecodeToolUseResult(w.ToolUseResult, len(f.rules) > 0); res != nil {
-					o["toolUseResult"] = res
-				}
-			}
-			if len(w.ToolUseResultSnake) > 0 {
-				if res := claudeDecodeToolUseResult(w.ToolUseResultSnake, len(f.rules) > 0); res != nil {
-					o["tool_use_result"] = res
-				}
-			}
-			if w.Message != nil {
-				msg := object{}
-				if w.Message.ID != "" {
-					msg["id"] = w.Message.ID
-				}
-				if w.Message.Model != "" {
-					msg["model"] = w.Message.Model
-				}
-				if w.Message.StopReason != "" {
-					msg["stop_reason"] = w.Message.StopReason
-				}
-				if w.Message.Usage != nil {
-					u := w.Message.Usage
-					usageObj := object{}
-					if u.InputTokens != 0 || u.CacheCreationInputTokens != 0 || u.CacheReadInputTokens != 0 {
-						usageObj["input_tokens"] = u.InputTokens
-						usageObj["cache_creation_input_tokens"] = u.CacheCreationInputTokens
-						usageObj["cache_read_input_tokens"] = u.CacheReadInputTokens
-					}
-					msg["usage"] = usageObj
-				}
-				if rawContent := bytes.TrimSpace(w.Message.Content); len(rawContent) > 0 && !bytes.Equal(rawContent, []byte("null")) {
-					switch rawContent[0] {
-					case '"':
-						var text string
-						if err := json.Unmarshal(rawContent, &text); err != nil {
-							return fallback()
-						}
-						msg["content"] = text
-					case '[':
-						var blocks []claudeContentBlockWire
-						if err := json.Unmarshal(rawContent, &blocks); err != nil {
-							var typeErr *json.UnmarshalTypeError
-							if errors.As(err, &typeErr) {
-								return fallback()
-							}
-							return err
-						}
-						projected := make([]any, 0, len(blocks))
-						for _, blk := range blocks {
-							switch blk.Type {
-							case "thinking", "redacted_thinking":
-								continue
-							case "text", "input_text", "output_text", "Text":
-								projected = append(projected, object{"type": blk.Type, "text": blk.Text})
-							case "tool_use":
-								chunk := object{"type": "tool_use", "id": blk.ID, "name": blk.Name}
-								if rawIn := bytes.TrimSpace(blk.Input); len(rawIn) > 0 && rawIn[0] == '{' {
-									var in object
-									if json.Unmarshal(rawIn, &in) == nil && in != nil {
-										chunk["input"] = in
-									}
-								}
-								projected = append(projected, chunk)
-							case "tool_result":
-								chunk := object{"type": "tool_result", "tool_use_id": blk.ToolUseID}
-								if blk.IsError {
-									chunk["is_error"] = true
-								}
-								if len(blk.Content) > 0 {
-									if bytes.Contains(blk.Content, claudeImageNeedle) {
-										var eager any
-										if json.Unmarshal(blk.Content, &eager) == nil {
-											chunk["content"] = eager
-										}
-									} else {
-										chunk["content"] = &claudeLazyContent{raw: blk.Content}
-									}
-								}
-								projected = append(projected, chunk)
-							case "image":
-								chunk := object{"type": "image"}
-								if rawSrc := bytes.TrimSpace(blk.Source); len(rawSrc) > 0 && rawSrc[0] == '{' {
-									var src object
-									if json.Unmarshal(rawSrc, &src) == nil && src != nil {
-										chunk["source"] = src
-									}
-								}
-								projected = append(projected, chunk)
-							}
-						}
-						msg["content"] = projected
-					}
-				}
-				o["message"] = msg
-			}
-			f.applyRecord(o, agent, s, links, after)
-			if f.jsonl.mark != nil {
-				f.jsonl.mark()
-			}
-			return nil
-		default:
-			f.seenAny = true
-			if w.Timestamp != "" {
-				if first := when(w.Timestamp); !first.IsZero() && (after.IsZero() || !first.Before(after)) && (f.created.IsZero() || first.Before(f.created)) {
-					f.created = first
-				}
-			}
-			if f.jsonl.mark != nil {
-				f.jsonl.mark()
-			}
-			return nil
 		}
+		if f.jsonl.mark != nil {
+			f.jsonl.mark()
+		}
+		return nil
 	})
 }
 
@@ -1344,11 +2250,14 @@ func (t *claudeTitles) title() string {
 // noteRule keeps where, which kind and when of one instruction file; the
 // text itself is not kept.
 func (f *claudeFile) noteRule(file object, at time.Time) {
-	path := str(file["path"])
+	f.noteRuleFields(str(file["path"]), str(file["type"]), len(str(file["content"])), at)
+}
+
+func (f *claudeFile) noteRuleFields(path, kind string, bytesLen int, at time.Time) {
 	if path == "" {
 		return
 	}
-	r := model.RuleFile{Path: path, Kind: str(file["type"]), Bytes: len(str(file["content"])), Read: at}
+	r := model.RuleFile{Path: path, Kind: kind, Bytes: bytesLen, Read: at}
 	if i := slices.IndexFunc(f.rules, func(x model.RuleFile) bool { return x.Path == path }); i >= 0 {
 		f.rules[i] = r
 		return
@@ -2026,13 +2935,16 @@ func claudeFail(agent *model.Agent, stamp time.Time, f apiFailure, text string) 
 // hookFailed counts one failed hook run (Claude Code's attachment record for
 // a hook that exited non-zero: hookEvent, command, exitCode, stderr).
 func (f *claudeFile) hookFailed(att object, at time.Time) {
+	f.hookFailedFields(str(att["command"]), firstNonEmpty(str(att["hookEvent"]), str(att["hookName"])), str(att["stderr"]), at)
+}
+
+func (f *claudeFile) hookFailedFields(command, event, stderr string, at time.Time) {
 	if at.IsZero() || at.Before(f.hookSince) {
 		return
 	}
 	if f.hookFailures == nil {
 		f.hookFailures = map[string]*claudeHookFailures{}
 	}
-	command := str(att["command"])
 	h := f.hookFailures[command]
 	if h == nil {
 		h = &claudeHookFailures{}
@@ -2040,7 +2952,7 @@ func (f *claudeFile) hookFailed(att object, at time.Time) {
 	}
 	h.count++
 	if !at.Before(h.last.At) {
-		h.last = model.HookFailure{Event: firstNonEmpty(str(att["hookEvent"]), str(att["hookName"])), At: at, Stderr: model.Clip(strings.TrimSpace(model.Clean(str(att["stderr"]))), 200)}
+		h.last = model.HookFailure{Event: event, At: at, Stderr: model.Clip(strings.TrimSpace(model.Clean(stderr)), 200)}
 	}
 }
 
@@ -2048,6 +2960,18 @@ func (f *claudeFile) hookFailed(att object, at time.Time) {
 // Argo hook — its latest failure, unless a hook event arrived after it, which
 // proves the hook works again — and a count of the user's own hooks.
 func (c *claudeSession) hookFailures(m model.Manifest, events []HookEvent) (*model.HookFailure, int) {
+	var latestNonLoom time.Time
+	for i := len(events) - 1; i >= 0; i-- {
+		if strings.HasPrefix(events[i].Event, "loom:") {
+			continue // written by loomd itself, not by the hook
+		}
+		latestNonLoom = events[i].Received
+		break
+	}
+	return c.hookFailuresAt(m, latestNonLoom)
+}
+
+func (c *claudeSession) hookFailuresAt(m model.Manifest, latestNonLoom time.Time) (*model.HookFailure, int) {
 	if c.argoHooks == nil {
 		c.argoHooks = registeredHooks(m)
 	}
@@ -2072,14 +2996,8 @@ func (c *claudeSession) hookFailures(m model.Manifest, events []HookEvent) (*mod
 	if last == nil {
 		return nil, user
 	}
-	for i := len(events) - 1; i >= 0; i-- {
-		if strings.HasPrefix(events[i].Event, "loom:") {
-			continue // written by loomd itself, not by the hook
-		}
-		if events[i].Received.After(last.At) {
-			return nil, user
-		}
-		break
+	if !latestNonLoom.IsZero() && latestNonLoom.After(last.At) {
+		return nil, user
 	}
 	return last, user
 }
@@ -2278,7 +3196,11 @@ func (f *claudeFile) reconcileBackground(a *model.Agent, events []HookEvent) {
 		}
 		latest = e
 	}
-	if latest == nil {
+	f.reconcileBackgroundWithStop(a, latest)
+}
+
+func (f *claudeFile) reconcileBackgroundWithStop(a *model.Agent, latest *HookEvent) {
+	if latest == nil || latest.Background == nil {
 		return
 	}
 	if a.Background == nil {

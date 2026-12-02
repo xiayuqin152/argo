@@ -481,3 +481,109 @@ func TestEndedCodexRunFreezesAtExitCutoffAndRebuildsOnLateRuntime(t *testing.T) 
 	}
 }
 
+func TestLoadForExitStatusAtEarlyCrashAndPostReset(t *testing.T) {
+	started := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+	turnAt := started.Add(time.Minute)
+	resetAt := started.Add(2 * time.Minute)
+	exitAt := started.Add(3 * time.Minute)
+	now := started.Add(4 * time.Minute)
+	code0 := 0
+	code1 := 1
+
+	// (1) Empty transcript + non-zero exit code -> state.Error with At == exitAt.
+	t.Run("empty-transcript-nonzero-exit", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		path := filepath.Join(t.TempDir(), "empty.jsonl")
+		m := model.Manifest{Version: 1, ID: "early-crash", LaunchID: "L1", Profile: model.Profile{Engine: "claude"}, RootSessionID: "s", Transcript: path, Created: started}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Write(m.ID, "runtime.json", model.Runtime{LaunchID: "L1", PID: 1, Started: started, Exited: &exitAt, ExitCode: &code1, EndReason: model.EndExit}); err != nil {
+			t.Fatal(err)
+		}
+		s := Load(m)
+		r := state.Of(s, time.Time{}, now)
+		if r.State != state.Error || !r.At.Equal(exitAt) {
+			t.Fatalf("empty crash state = %+v, want Error at %v", r, exitAt)
+		}
+	})
+
+	// (2) Idle turn + Reset(resetAt) + later crash/OOM at exitAt > resetAt.
+	t.Run("post-reset-crash-and-oom", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			exitCode    *int
+			endReason   string
+			wantState   state.State
+			interrupted bool
+		}{
+			{"crash-nonzero", &code1, model.EndExit, state.Error, false},
+			{"oom-abnormal", nil, model.EndOOM, state.Done, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("HOME", t.TempDir())
+				t.Setenv("XDG_STATE_HOME", t.TempDir())
+				path := filepath.Join(t.TempDir(), "s.jsonl")
+				writeLines(t, path,
+					claudePrompt(started.Add(30*time.Second).Format(time.RFC3339), "hi"),
+					claudeAssistant(turnAt.Format(time.RFC3339), "end_turn", object{"type": "text", "text": "hello"}),
+				)
+				m := model.Manifest{Version: 1, ID: "post-reset-" + tc.name, LaunchID: "L1", Profile: model.Profile{Engine: "claude"}, RootSessionID: "s", Transcript: path, Created: started}
+				if err := store.Create(m); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.Write(m.ID, "runtime.json", model.Runtime{LaunchID: "L1", PID: 1, Started: started, Exited: &exitAt, ExitCode: tc.exitCode, EndReason: tc.endReason}); err != nil {
+					t.Fatal(err)
+				}
+				s := Load(m)
+				r := state.Of(s, resetAt, now)
+				if r.State != tc.wantState || r.Interrupted != tc.interrupted || !r.At.Equal(exitAt) {
+					t.Fatalf("post-reset %s: state = %+v, want %s interrupted=%v at %v", tc.name, r, tc.wantState, tc.interrupted, exitAt)
+				}
+			})
+		}
+	})
+
+	// (3) Empty transcript + clean EndUserClose(exit 0) -> Done with Interrupted:false.
+	t.Run("empty-transcript-clean-user-close", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		path := filepath.Join(t.TempDir(), "empty.jsonl")
+		m := model.Manifest{Version: 1, ID: "clean-unused", LaunchID: "L1", Profile: model.Profile{Engine: "claude"}, RootSessionID: "s", Transcript: path, Created: started}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Write(m.ID, "runtime.json", model.Runtime{LaunchID: "L1", PID: 1, Started: started, Exited: &exitAt, ExitCode: &code0, EndReason: model.EndUserClose}); err != nil {
+			t.Fatal(err)
+		}
+		s := Load(m)
+		r := state.Of(s, time.Time{}, now)
+		if r.State != state.Done || r.Interrupted {
+			t.Fatalf("unused clean close = %+v, want Done(Interrupted=false)", r)
+		}
+	})
+
+	// (4) Clean EndExit after completed turn preserves prior StatusAt (no false Unread).
+	t.Run("clean-exit-preserves-turn-statusat", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		path := filepath.Join(t.TempDir(), "s.jsonl")
+		writeLines(t, path,
+			claudePrompt(started.Add(30*time.Second).Format(time.RFC3339), "hi"),
+			claudeAssistant(turnAt.Format(time.RFC3339), "end_turn", object{"type": "text", "text": "hello"}),
+		)
+		m := model.Manifest{Version: 1, ID: "clean-keep-at", LaunchID: "L1", Profile: model.Profile{Engine: "claude"}, RootSessionID: "s", Transcript: path, Created: started}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Write(m.ID, "runtime.json", model.Runtime{LaunchID: "L1", PID: 1, Started: started, Exited: &exitAt, ExitCode: &code0, EndReason: model.EndExit}); err != nil {
+			t.Fatal(err)
+		}
+		s := Load(m)
+		if s.Agents[0].Status != model.Complete || !s.Agents[0].StatusAt.Equal(turnAt) {
+			t.Fatalf("clean exit status=%s at=%v, want Complete at %v", s.Agents[0].Status, s.Agents[0].StatusAt, turnAt)
+		}
+	})
+}
+

@@ -196,9 +196,9 @@ func TestInArgoTerminalCachesProcEnvPerIncarnation(t *testing.T) {
 	matchHC = false
 	cachedEnv = map[string]string{"LOOM_TERMINAL_ID": "loom-reincarnated"}
 	p := table[pidCached]
-	p.Start = "s2"
+	p.Start = "s2-reincarnated"
 	table[pidCached] = p
-	register(t, claude, pidCached, map[string]any{"sessionId": sidCached, "cwd": "/work/a", "procStart": "s2"})
+	register(t, claude, pidCached, map[string]any{"sessionId": sidCached, "cwd": "/work/a", "procStart": "s2-reincarnated"})
 
 	rep, err = src.External(context.Background(), nil, now.Add(2*time.Second))
 	if err != nil {

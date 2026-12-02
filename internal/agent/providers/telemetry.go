@@ -30,11 +30,9 @@ func telemetryKey(r model.RequestUsage) string {
 // the one it is on and every one its own hooks reported. A nested Claude a
 // tool call starts inherits the exporter settings but is none of these.
 func (st *runState) runSessions(m model.Manifest) map[string]bool {
-	own := map[string]bool{m.RootSessionID: true, store.CurrentSession(m): true}
-	for _, e := range st.hooks.events {
-		if e.AgentID == "" && e.SessionID != "" {
-			own[e.SessionID] = true
-		}
+	own := map[string]bool{m.RootSessionID: true, BindExplicit(m).SessionID: true}
+	for sid := range st.hooks.ownSessions {
+		own[sid] = true
 	}
 	return own
 }
@@ -46,11 +44,33 @@ func (st *runState) loadTelemetry(m model.Manifest, s *model.Snapshot) {
 		return
 	}
 	t := &st.telemetry
+	path := filepath.Join(dir, "otel.jsonl")
+	t.file.path = path
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		if !os.IsNotExist(statErr) {
+			s.Warnings = append(s.Warnings, fmt.Sprintf("OTel 用量：%v", statErr))
+		}
+		if t.usage.Requests > 0 {
+			usage := t.usage // snapshots never share the mutable accumulator
+			s.Agents[0].Usage.Telemetry = &usage
+		}
+		return
+	}
+	if t.file.identity != nil && info.Size() == t.file.offset && os.SameFile(t.file.identity, info) {
+		if err := t.file.err(); err != nil {
+			s.Warnings = append(s.Warnings, fmt.Sprintf("OTel 用量：%v", err))
+		}
+		if t.usage.Requests > 0 {
+			usage := t.usage // snapshots never share the mutable accumulator
+			s.Agents[0].Usage.Telemetry = &usage
+		}
+		return
+	}
 	if t.seen == nil {
 		t.seen = map[string]bool{}
 	}
 	own := st.runSessions(m)
-	t.file.path = filepath.Join(dir, "otel.jsonl")
 	err = t.file.readRecords(nil, func(b []byte) error {
 		var request model.RequestUsage
 		if err := json.Unmarshal(b, &request); err != nil {

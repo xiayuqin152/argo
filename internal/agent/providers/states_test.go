@@ -991,3 +991,74 @@ func TestCodexHarnessUserMessagesAndSubagentTerminalStates(t *testing.T) {
 		t.Fatalf("s-cint = %+v, want Stopped(Interrupted)", a)
 	}
 }
+
+func TestSiblingPreToolUsePreservesParallelPermissionsAndWorkerPrompts(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "bug03-parallel-pretool")
+	base := time.Date(2026, 11, 2, 11, 0, 0, 0, time.UTC)
+
+	// (1) Parallel [Bash(b1), Read(r1)]: PreToolUse(Bash, b1) -> PermissionRequest(Bash)
+	// -> PreToolUse(Read, r1) while b1 is still open in openCalls[""] must preserve Waiting/Bash permission.
+	writeHookEvents(t, m,
+		HookEvent{Received: base, Event: "UserPromptSubmit", SessionID: "root"},
+		HookEvent{Received: base.Add(1 * time.Second), Event: "PreToolUse", SessionID: "root", Tool: "Bash", ToolUseID: "b1"},
+		HookEvent{Received: base.Add(2 * time.Second), Event: "PermissionRequest", SessionID: "root", Tool: "Bash", Message: "要执行：make deploy"},
+		HookEvent{Received: base.Add(3 * time.Second), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r1"},
+	)
+	s1 := model.Snapshot{Agents: []model.Agent{{ID: "root", Status: model.Active, StatusAt: base}}}
+	readHooksWith(m, &s1, nil, map[string]map[string]bool{"": {"b1": true}})
+	if s1.Agents[0].Ask == nil || s1.Agents[0].Ask.Kind != "permission" || s1.Agents[0].Ask.Text != "要执行：make deploy" {
+		t.Fatalf("parallel Bash permission wiped by sibling PreToolUse(Read): %+v", s1.Agents[0].Ask)
+	}
+	if r := state.Of(s1, time.Time{}, base.Add(5*time.Second)); r.State != state.Waiting {
+		t.Fatalf("state = %+v, want Waiting", r)
+	}
+
+	// (2) BG1-02 parallel [Bash(b1), AskUserQuestion(a1)]: transcript already set target.Ask
+	// to the question; PermissionRequest(Bash) records Bash in perms[""]; subsequent
+	// PreToolUse(AskUserQuestion, a1) and PreToolUse(Read, r1) must preserve a.Permission != nil.
+	writeHookEvents(t, m,
+		HookEvent{Received: base, Event: "UserPromptSubmit", SessionID: "root"},
+		HookEvent{Received: base.Add(1 * time.Second), Event: "PreToolUse", SessionID: "root", Tool: "Bash", ToolUseID: "b1"},
+		HookEvent{Received: base.Add(2 * time.Second), Event: "PermissionRequest", SessionID: "root", Tool: "Bash", Message: "要执行：rm -rf dist"},
+		HookEvent{Received: base.Add(3 * time.Second), Event: "PreToolUse", SessionID: "root", Tool: "AskUserQuestion", ToolUseID: "a1", Message: "Choose env?"},
+		HookEvent{Received: base.Add(4 * time.Second), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r1"},
+	)
+	s2 := model.Snapshot{Agents: []model.Agent{{
+		ID:       "root",
+		Status:   model.Active,
+		StatusAt: base,
+		Ask:      &model.Ask{ID: "a1", Kind: "question", Text: "Choose env?", Options: []string{"staging", "prod"}, At: base.Add(1 * time.Second)},
+	}}}
+	readHooksWith(m, &s2, nil, map[string]map[string]bool{"": {"b1": true, "a1": true}})
+	if s2.Agents[0].Ask == nil || s2.Agents[0].Ask.Kind != "question" {
+		t.Fatalf("question ask lost: %+v", s2.Agents[0].Ask)
+	}
+	if s2.Agents[0].Permission == nil || s2.Agents[0].Permission.Text != "要执行：rm -rf dist" {
+		t.Fatalf("BG1-02 side Permission wiped by sibling PreToolUse: %+v", s2.Agents[0].Permission)
+	}
+
+	// (3) worker_permission_prompt survives subsequent lead PreToolUse (both beside a question and standalone).
+	writeHookEvents(t, m,
+		HookEvent{Received: base, Event: "UserPromptSubmit", SessionID: "root"},
+		HookEvent{Received: base.Add(2 * time.Second), Event: "Notification", SessionID: "root", NotificationType: "worker_permission_prompt", Message: "Worker needs bash approval"},
+		HookEvent{Received: base.Add(3 * time.Second), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r2"},
+	)
+	s3 := model.Snapshot{Agents: []model.Agent{{
+		ID:       "root",
+		Status:   model.Active,
+		StatusAt: base,
+		Ask:      &model.Ask{ID: "q1", Kind: "question", Text: "Lead question?", At: base.Add(1 * time.Second)},
+	}}}
+	readHooksWith(m, &s3, nil, nil)
+	if s3.Agents[0].Permission == nil || s3.Agents[0].Permission.Text != "Worker needs bash approval" {
+		t.Fatalf("worker_permission_prompt in perms wiped by lead PreToolUse: %+v", s3.Agents[0].Permission)
+	}
+	s4 := model.Snapshot{Agents: []model.Agent{{ID: "root", Status: model.Active, StatusAt: base}}}
+	readHooksWith(m, &s4, nil, nil)
+	if s4.Agents[0].Ask == nil || s4.Agents[0].Ask.Text != "Worker needs bash approval" {
+		t.Fatalf("standalone worker_permission_prompt wiped by lead PreToolUse: %+v", s4.Agents[0].Ask)
+	}
+}
