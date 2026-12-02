@@ -140,6 +140,7 @@ func (s *Server) awaitViewer(conn net.Conn, req Request, peer peercred.Process) 
 		if ev.Viewer != nil {
 			ev.Type = "viewer-request"
 			c.queueLocked(t.replay.End(), ev)
+			c.signalLocked()
 		}
 	}
 	t.cond.Broadcast()

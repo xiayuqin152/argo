@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -822,10 +823,11 @@ func IdentityChanged(err error) bool {
 
 // Stream is an attached terminal.
 type Stream struct {
-	conn net.Conn
-	br   *bufio.Reader
-	wmu  sync.Mutex
-	stop func() bool
+	conn   net.Conn
+	br     *bufio.Reader
+	wmu    sync.Mutex
+	ackBuf [frameHeaderSize + 48]byte
+	stop   func() bool
 }
 
 // AttachOptions are the optional parts of an attach.
@@ -931,7 +933,11 @@ func (s *Stream) Resize(cols, rows int) error {
 func (s *Stream) Ack(n int) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	return WriteJSON(s.conn, Event{Type: "ack", N: n})
+	payload := s.ackBuf[frameHeaderSize:frameHeaderSize]
+	payload = append(payload, `{"type":"ack","n":`...)
+	payload = strconv.AppendInt(payload, int64(n), 10)
+	payload = append(payload, '}')
+	return writePrependFrame(s.conn, FrameJSON, s.ackBuf[:], len(payload))
 }
 
 // Close detaches; the terminal keeps running.

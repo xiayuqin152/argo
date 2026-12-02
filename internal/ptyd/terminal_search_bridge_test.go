@@ -49,7 +49,7 @@ func TestTerminalSearchExitOnlyBridge(t *testing.T) {
 	term.meta.Alive, term.meta.ExitCode = false, &code
 	term.queueLocked(Event{Type: "exit", Code: &code})
 	term.closedClients = true
-	term.cond.Broadcast()
+	term.notifyAllLocked()
 	term.mu.Unlock()
 	kind, data, err := ReadFrame(viewer)
 	if err != nil || kind == FrameData {

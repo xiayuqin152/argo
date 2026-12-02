@@ -61,7 +61,7 @@ func (l *logBuf) String() string {
 }
 
 type env struct {
-	t        *testing.T
+	t        testing.TB
 	g        *Gateway
 	dir      string
 	apiToken string
@@ -74,7 +74,7 @@ const testAPIToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789
 
 // newEnv starts a gateway on a random loopback port in front of a fake
 // loomd API that uses the real auth guard (Host and Origin checks).
-func newEnv(t *testing.T, opt func(*Options)) *env {
+func newEnv(t testing.TB, opt func(*Options)) *env {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
@@ -133,7 +133,7 @@ func (e *env) awaitPendingHandshakes(n int) {
 
 // client is a fake Mac: TLS 1.3 with the certificate pinned by fingerprint.
 type client struct {
-	t      *testing.T
+	t      testing.TB
 	addr   string
 	fp     string
 	device string

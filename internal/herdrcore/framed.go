@@ -106,10 +106,15 @@ type framedConn struct {
 	closed atomic.Bool
 	done   chan struct{}
 
-	writeMu sync.Mutex
+	writeMu     sync.Mutex
+	writeInline [FrameHeaderSize + 256]byte
+	writeBufs   [2][]byte
+	writeVec    net.Buffers
+
+	pendingMu sync.Mutex
+	pending   map[string]*pendingRPC
 
 	mu           sync.Mutex
-	pending      map[string]*pendingRPC
 	pendingOpens int
 	stashed      map[uint32][]rawFrame
 	channels     map[uint32]channelSink
@@ -141,30 +146,33 @@ func (fc *framedConn) writeFrame(channel uint32, kind uint8, payload []byte) err
 	if fc.closed.Load() {
 		return fc.errOrDisconnected()
 	}
-	var hdr [FrameHeaderSize]byte
-	binary.LittleEndian.PutUint32(hdr[0:4], channel)
-	hdr[4] = kind
-	binary.LittleEndian.PutUint32(hdr[5:9], uint32(len(payload)))
 
 	fc.writeMu.Lock()
 	if fc.closed.Load() {
 		fc.writeMu.Unlock()
 		return fc.errOrDisconnected()
 	}
+	binary.LittleEndian.PutUint32(fc.writeInline[0:4], channel)
+	fc.writeInline[4] = kind
+	binary.LittleEndian.PutUint32(fc.writeInline[5:9], uint32(len(payload)))
+
 	var err error
 	const inlinePayloadMax = 256
 	if len(payload) == 0 {
-		_, err = fc.conn.Write(hdr[:])
+		_, err = fc.conn.Write(fc.writeInline[:FrameHeaderSize])
 	} else if len(payload) <= inlinePayloadMax {
 		// Pack header + small payload (CREDIT, RESIZE, FOCUS, keystrokes, short RPC)
-		// into a single stack buffer to halve write syscalls.
-		var buf [FrameHeaderSize + inlinePayloadMax]byte
-		copy(buf[:FrameHeaderSize], hdr[:])
-		copy(buf[FrameHeaderSize:], payload)
-		_, err = fc.conn.Write(buf[:FrameHeaderSize+len(payload)])
+		// into the embedded inline buffer to halve write syscalls with zero allocs.
+		copy(fc.writeInline[FrameHeaderSize:], payload)
+		_, err = fc.conn.Write(fc.writeInline[:FrameHeaderSize+len(payload)])
 	} else {
-		bufs := net.Buffers{hdr[:], payload}
-		_, err = bufs.WriteTo(fc.conn)
+		fc.writeBufs[0] = fc.writeInline[:FrameHeaderSize]
+		fc.writeBufs[1] = payload
+		fc.writeVec = fc.writeBufs[:]
+		_, err = fc.writeVec.WriteTo(fc.conn)
+		fc.writeBufs[0] = nil
+		fc.writeBufs[1] = nil
+		fc.writeVec = nil
 	}
 	fc.writeMu.Unlock()
 	if err != nil {
@@ -229,12 +237,12 @@ func (fc *framedConn) dispatch(f rawFrame) {
 			return
 		}
 		rawID := string(bytes.TrimSpace(env.ID))
-		fc.mu.Lock()
+		fc.pendingMu.Lock()
 		waiter := fc.pending[rawID]
 		if waiter != nil {
 			delete(fc.pending, rawID)
 		}
-		fc.mu.Unlock()
+		fc.pendingMu.Unlock()
 		if waiter != nil {
 			waiter.ch <- env
 		}
@@ -263,6 +271,15 @@ func (fc *framedConn) dispatch(f rawFrame) {
 	}
 }
 
+func (fc *framedConn) clearStashedLocked() {
+	for _, frames := range fc.stashed {
+		for _, f := range frames {
+			putFrameDataBuf(f.poolBuf)
+		}
+	}
+	clear(fc.stashed)
+}
+
 func (fc *framedConn) shutdown(err error) {
 	if !fc.closed.CompareAndSwap(false, true) {
 		return
@@ -279,9 +296,12 @@ func (fc *framedConn) shutdown(err error) {
 		sinks = append(sinks, s)
 		delete(fc.channels, ch)
 	}
-	clear(fc.stashed)
-	clear(fc.pending)
+	fc.clearStashedLocked()
 	fc.mu.Unlock()
+
+	fc.pendingMu.Lock()
+	clear(fc.pending)
+	fc.pendingMu.Unlock()
 
 	close(fc.done)
 	for _, s := range sinks {
@@ -325,32 +345,49 @@ func (fc *framedConn) callOpeningChannel(
 	}
 
 	waiter := &pendingRPC{ch: make(chan rpcEnvelope, 1)}
-	fc.mu.Lock()
-	if fc.closed.Load() {
-		err := fc.closeErr
-		fc.mu.Unlock()
-		putReqEncoder(enc)
-		if err == nil {
-			err = ErrDisconnected
-		}
-		return nil, err
-	}
-	fc.pending[idStr] = waiter
 	if install != nil {
-		fc.pendingOpens++
-	}
-	fc.mu.Unlock()
-
-	cleanupPending := func() {
 		fc.mu.Lock()
-		delete(fc.pending, idStr)
+		if fc.closed.Load() {
+			err := fc.closeErr
+			fc.mu.Unlock()
+			putReqEncoder(enc)
+			if err == nil {
+				err = ErrDisconnected
+			}
+			return nil, err
+		}
+		fc.pendingOpens++
+		fc.mu.Unlock()
+	}
+	fc.pendingMu.Lock()
+	if fc.closed.Load() {
+		fc.pendingMu.Unlock()
 		if install != nil {
+			fc.mu.Lock()
 			fc.pendingOpens--
 			if fc.pendingOpens == 0 {
-				clear(fc.stashed)
+				fc.clearStashedLocked()
 			}
+			fc.mu.Unlock()
 		}
-		fc.mu.Unlock()
+		putReqEncoder(enc)
+		return nil, fc.errOrDisconnected()
+	}
+	fc.pending[idStr] = waiter
+	fc.pendingMu.Unlock()
+
+	cleanupPending := func() {
+		fc.pendingMu.Lock()
+		delete(fc.pending, idStr)
+		fc.pendingMu.Unlock()
+		if install != nil {
+			fc.mu.Lock()
+			fc.pendingOpens--
+			if fc.pendingOpens == 0 {
+				fc.clearStashedLocked()
+			}
+			fc.mu.Unlock()
+		}
 	}
 
 	err = fc.writeFrame(0, FrameData, req)
@@ -367,7 +404,7 @@ func (fc *framedConn) callOpeningChannel(
 				fc.mu.Lock()
 				fc.pendingOpens--
 				if fc.pendingOpens == 0 {
-					clear(fc.stashed)
+					fc.clearStashedLocked()
 				}
 				fc.mu.Unlock()
 			}
@@ -382,7 +419,7 @@ func (fc *framedConn) callOpeningChannel(
 		delete(fc.stashed, chID)
 		fc.pendingOpens--
 		if fc.pendingOpens == 0 {
-			clear(fc.stashed)
+			fc.clearStashedLocked()
 		}
 		sink := builder(early)
 		// If early frames already ended with FrameClose, do not leave channel registered.
@@ -441,6 +478,12 @@ func isTransientDisconnect(err error) bool {
 		errors.Is(err, syscall.ECONNABORTED)
 }
 
+type connectAttempt struct {
+	done chan struct{}
+	conn *framedConn
+	err  error
+}
+
 // FramedClient maintains a persistent multiplexed binary framed connection to
 // herdr-core and transparently reconnects with fast backoff (25ms..250ms up to 5s)
 // across planned hot restarts (`hc update` / `server.restart`).
@@ -451,8 +494,7 @@ type FramedClient struct {
 
 	mu            sync.Mutex
 	active        *framedConn
-	connecting    chan struct{}
-	connectErr    error
+	connecting    *connectAttempt
 	everConnected atomic.Bool
 	closed        atomic.Bool
 	reconnectGen  atomic.Uint64
@@ -532,63 +574,84 @@ func (fc *FramedClient) ensureConn(ctx context.Context) (*framedConn, error) {
 		}
 
 		fc.mu.Lock()
+		if fc.closed.Load() {
+			fc.mu.Unlock()
+			return nil, net.ErrClosed
+		}
 		if fc.active != nil && !fc.active.closed.Load() {
 			conn := fc.active
 			fc.mu.Unlock()
 			return conn, nil
 		}
-		if fc.connecting != nil {
-			wait := fc.connecting
+		attempt := fc.connecting
+		if attempt == nil {
+			attempt = &connectAttempt{done: make(chan struct{})}
+			fc.connecting = attempt
+			wasConnected := fc.everConnected.Load()
+			parent := fc.clientCtx
+			if parent == nil {
+				parent = context.Background()
+			}
+			go fc.runConnectAttempt(parent, attempt, wasConnected)
+		}
+		fc.mu.Unlock()
+
+		select {
+		case <-attempt.done:
+			if fc.closed.Load() {
+				return nil, net.ErrClosed
+			}
+			if attempt.conn != nil && !attempt.conn.closed.Load() {
+				return attempt.conn, nil
+			}
+			fc.mu.Lock()
+			active := fc.active
 			fc.mu.Unlock()
-			select {
-			case <-wait:
-				fc.mu.Lock()
-				conn := fc.active
-				cerr := fc.connectErr
-				fc.mu.Unlock()
-				if conn != nil && !conn.closed.Load() {
-					return conn, nil
-				}
-				if cerr != nil {
-					return nil, cerr
-				}
-				continue
-			case <-ctx.Done():
-				return nil, ctx.Err()
+			if active != nil && !active.closed.Load() {
+				return active, nil
 			}
+			if attempt.err != nil {
+				if errors.Is(attempt.err, context.Canceled) {
+					continue
+				}
+				return nil, attempt.err
+			}
+			continue
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		wait := make(chan struct{})
-		fc.connecting = wait
-		fc.connectErr = nil
-		wasConnected := fc.everConnected.Load()
-		fc.mu.Unlock()
+	}
+}
 
-		conn, err := fc.dialFramedWithResilience(ctx, wasConnected)
+func (fc *FramedClient) runConnectAttempt(parent context.Context, attempt *connectAttempt, wasConnected bool) {
+	dialTimeout := reconnectWindow + defaultDialTimeout + defaultHelloTimeout
+	if fc.base != nil && fc.base.AutoStart {
+		dialTimeout = defaultStartTimeout + reconnectWindow + defaultHelloTimeout
+	}
+	dialCtx, cancel := context.WithTimeout(parent, dialTimeout)
+	defer cancel()
 
-		fc.mu.Lock()
-		closedAfterDial := fc.closed.Load()
-		if closedAfterDial {
-			err = net.ErrClosed
-		} else if err == nil {
-			fc.active = conn
-			fc.everConnected.Store(true)
-			fc.reconnectGen.Add(1)
-		}
-		fc.connectErr = err
+	conn, err := fc.dialFramedWithResilience(dialCtx, wasConnected)
+
+	fc.mu.Lock()
+	closedAfterDial := fc.closed.Load()
+	if closedAfterDial {
+		err = net.ErrClosed
+	} else if err == nil {
+		fc.active = conn
+		fc.everConnected.Store(true)
+		fc.reconnectGen.Add(1)
+	}
+	attempt.conn = conn
+	attempt.err = err
+	if fc.connecting == attempt {
 		fc.connecting = nil
-		close(wait)
-		fc.mu.Unlock()
+	}
+	close(attempt.done)
+	fc.mu.Unlock()
 
-		if closedAfterDial {
-			if conn != nil {
-				conn.shutdown(net.ErrClosed)
-			}
-			return nil, net.ErrClosed
-		}
-		if err != nil {
-			return nil, err
-		}
-		return conn, nil
+	if closedAfterDial && conn != nil {
+		conn.shutdown(net.ErrClosed)
 	}
 }
 
@@ -1061,6 +1124,54 @@ func (a *Attachment) Read(p []byte) (int, error) {
 			return 0, io.EOF
 		}
 	}
+}
+
+// HasQueued reports whether at least one event is currently buffered in memory.
+func (a *Attachment) HasQueued() bool {
+	a.mu.Lock()
+	has := a.queueLenLocked() > 0
+	a.mu.Unlock()
+	return has
+}
+
+// DrainDataInto copies one or more already-queued FrameData payloads into dst
+// under a single a.mu lock, stopping before any non-FrameData event
+// (RESIZE/FACTS/CLOSE) or when dst is full. Any remainder of a partially copied
+// frame is appended onto overflowBuf[:0] and returned as overflow. Pooled
+// FrameData buffers are released after unlocking a.mu.
+func (a *Attachment) DrainDataInto(dst, overflowBuf []byte) (n int, overflow []byte) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	var stackRelease [16]*[]byte
+	release := stackRelease[:0]
+
+	a.mu.Lock()
+	for n < len(dst) && a.queueLenLocked() > 0 && a.queue[a.queueHead].Kind == FrameData {
+		ev := a.popQueueLocked()
+		if len(ev.Data) > 0 {
+			c := copy(dst[n:], ev.Data)
+			n += c
+			if c < len(ev.Data) {
+				overflow = append(overflowBuf[:0], ev.Data[c:]...)
+			}
+		}
+		if ev.poolBuf != nil {
+			release = append(release, ev.poolBuf)
+		}
+		if overflow != nil {
+			break
+		}
+	}
+	if a.queueLenLocked() > 0 || a.serverDone || a.discErr != nil || a.closed {
+		a.signalLocked()
+	}
+	a.mu.Unlock()
+
+	for _, bp := range release {
+		putFrameDataBuf(bp)
+	}
+	return n, overflow
 }
 
 // TryNextDataEventWithManualCredit pops the next queued event ONLY if it is a

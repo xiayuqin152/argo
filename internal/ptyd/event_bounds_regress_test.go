@@ -186,7 +186,7 @@ func TestResyncSnapshotCarriesResizeBoundaries(t *testing.T) {
 	term.mu.Lock()
 	term.replay.Write([]byte("z"))
 	term.vt.Feed([]byte("z"))
-	term.cond.Broadcast()
+	term.notifyAllLocked()
 	term.mu.Unlock()
 	kind, payload, err := ReadFrame(cliConn)
 	if err != nil || kind != FrameData || string(payload) != "z" {

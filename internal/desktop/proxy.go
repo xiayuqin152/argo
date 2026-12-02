@@ -194,7 +194,7 @@ func (rt *route) proxy(w http.ResponseWriter, r *http.Request, isEditor bool) {
 	rt.mu.Lock()
 	if rt.closed {
 		rt.mu.Unlock()
-		fail(w, 503, rt.id, "host_offline", "宿主已断线，请重新连接该宿主")
+		failNotSent(w, 503, rt.id, "host_offline", "宿主已断线，请重新连接该宿主")
 		return
 	}
 	address, bearer := rt.address, rt.bearer
@@ -204,7 +204,7 @@ func (rt *route) proxy(w http.ResponseWriter, r *http.Request, isEditor bool) {
 	defer stop()
 	defer cancel(nil)
 	if rt.ctx.Err() != nil {
-		fail(w, 503, rt.id, "host_offline", "宿主已断线，请重新连接该宿主")
+		failNotSent(w, 503, rt.id, "host_offline", "宿主已断线，请重新连接该宿主")
 		return
 	}
 	// Connection acquisition is always bounded. For audited slow APIs the

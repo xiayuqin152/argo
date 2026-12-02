@@ -197,7 +197,54 @@ func TestTrustTimeoutClosesEmulator(t *testing.T) {
 	tr.timeout()
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	if !tr.closed || tr.phase != trustRejected {
-		t.Fatalf("timeout left observer alive: closed=%v phase=%d", tr.closed, tr.phase)
+	if !tr.closed || tr.phase != trustRejected || tr.emu != nil || tr.term != nil {
+		t.Fatalf("timeout left observer or emulator alive: closed=%v phase=%d emu=%v term=%v", tr.closed, tr.phase, tr.emu != nil, tr.term != nil)
 	}
+}
+
+func TestTrustObserverReleasesEmulatorAndDoneFastPath(t *testing.T) {
+	cwd := t.TempDir()
+	meta, _ := json.Marshal(map[string]string{"run": "run-fast", "engine": "claude"})
+	spec := &TrustSpec{Kind: "claude-trust", Run: "run-fast", Engine: "claude", Path: cwd}
+	argv := []string{"/bin/argo", "_agent", "run-fast", "--", "claude"}
+
+	// 1. close() releases emu and term and enables lock-free done fast-path.
+	tr1, err := newTrustObserver(spec, argv, meta, cwd, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr1.term = &terminal{}
+	tr1.close()
+	tr1.mu.Lock()
+	if tr1.emu != nil || tr1.term != nil || !tr1.closed {
+		tr1.mu.Unlock()
+		t.Fatalf("close() retained references: emu=%v term=%v closed=%v", tr1.emu != nil, tr1.term != nil, tr1.closed)
+	}
+	// While tr1.mu is held, active() and observe() must return immediately via
+	// the atomic done fast-path without acquiring tr1.mu (no deadlock).
+	if tr1.active() {
+		tr1.mu.Unlock()
+		t.Fatal("active() returned true after close()")
+	}
+	tr1.observe(nil, []byte("hello"), 5)
+	tr1.mu.Unlock()
+
+	// 2. finishLocked() (e.g. composer accept) releases emu and term immediately.
+	tr2, err := newTrustObserver(spec, argv, meta, cwd, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr2.term = &terminal{}
+	tr2.mu.Lock()
+	tr2.finishLocked(trustAccepted, "")
+	if tr2.emu != nil || tr2.term != nil || !tr2.closed || !tr2.done.Load() {
+		tr2.mu.Unlock()
+		t.Fatalf("finishLocked() retained references: emu=%v term=%v closed=%v done=%v", tr2.emu != nil, tr2.term != nil, tr2.closed, tr2.done.Load())
+	}
+	if tr2.active() {
+		tr2.mu.Unlock()
+		t.Fatal("active() returned true after finishLocked()")
+	}
+	tr2.observe(nil, []byte("more"), 9)
+	tr2.mu.Unlock()
 }

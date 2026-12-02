@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -41,15 +42,36 @@ func flushAgentInput(master *os.File) error {
 	return flushErr
 }
 
+var (
+	darwinTTYCacheMu sync.Mutex
+	darwinTTYCache   = map[uint64]string{}
+)
+
 func resolveDarwinSlaveTTY(tdev uint64) (string, error) {
 	if tdev == 0 {
 		return "", unix.ENOTTY
 	}
 	uid := uint32(os.Getuid())
+	darwinTTYCacheMu.Lock()
+	cached := darwinTTYCache[tdev]
+	darwinTTYCacheMu.Unlock()
+	if cached != "" {
+		if fi, err := os.Stat(cached); err == nil {
+			if st, ok := fi.Sys().(*syscall.Stat_t); ok && uint64(uint32(st.Rdev)) == tdev && st.Uid == uid {
+				return cached, nil
+			}
+		}
+		darwinTTYCacheMu.Lock()
+		if darwinTTYCache[tdev] == cached {
+			delete(darwinTTYCache, tdev)
+		}
+		darwinTTYCacheMu.Unlock()
+	}
 	minor := tdev & 0xffffff
 	fast := fmt.Sprintf("/dev/ttys%03d", minor)
 	if fi, err := os.Stat(fast); err == nil {
 		if st, ok := fi.Sys().(*syscall.Stat_t); ok && uint64(uint32(st.Rdev)) == tdev && st.Uid == uid {
+			cacheDarwinSlaveTTY(tdev, fast)
 			return fast, nil
 		}
 	}
@@ -60,10 +82,20 @@ func resolveDarwinSlaveTTY(tdev uint64) (string, error) {
 			continue
 		}
 		if st, ok := fi.Sys().(*syscall.Stat_t); ok && uint64(uint32(st.Rdev)) == tdev && st.Uid == uid {
+			cacheDarwinSlaveTTY(tdev, m)
 			return m, nil
 		}
 	}
 	return "", unix.ENOTTY
+}
+
+func cacheDarwinSlaveTTY(tdev uint64, path string) {
+	darwinTTYCacheMu.Lock()
+	if len(darwinTTYCache) >= 256 {
+		clear(darwinTTYCache)
+	}
+	darwinTTYCache[tdev] = path
+	darwinTTYCacheMu.Unlock()
 }
 
 func openSlaveTTYByPID(pid int, start string, mode int) (int, error) {

@@ -19,7 +19,10 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"runtime"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -182,7 +185,11 @@ func (s *Server) search(ctx context.Context, req Request) Response {
 
 	infos := make([]Info, 0, len(list))
 	for _, t := range list {
-		infos = append(infos, t.info())
+		// Search only needs static/in-memory terminal metadata (ID, WS, Title,
+		// CWD, Alive, ExitCode); avoid t.info()'s foregroundGroup RPC / lsof probes.
+		t.mu.Lock()
+		infos = append(infos, t.infoLocked())
+		t.mu.Unlock()
 	}
 	sortInfos(infos)
 	byID := make(map[string]*terminal, len(list))
@@ -191,13 +198,9 @@ func (s *Server) search(ctx context.Context, req Request) Response {
 	}
 
 	// Compile the matcher once across all terminals in this search.
-	var re *regexp.Regexp
-	if opts.Regex || !opts.CaseSensitive {
-		var err error
-		re, err = searchPattern(opts)
-		if err != nil {
-			return errResponse(err)
-		}
+	matcher, err := newSearchMatcher(opts)
+	if err != nil {
+		return errResponse(err)
 	}
 
 	// Every terminal is scanned (FT168-01): the limit decides how many
@@ -206,27 +209,69 @@ func (s *Server) search(ctx context.Context, req Request) Response {
 	if opts.ID != "" {
 		per = opts.Limit
 	}
-	found := make([]SearchTerminal, 0, len(infos))
-	for _, info := range infos {
-		if s.searchGate != nil {
-			s.searchGate(ctx, info.WS)
-		}
-		if err := ctx.Err(); err != nil {
-			return errResponse(err)
-		}
+	scanOne := func(info Info) (SearchTerminal, bool) {
 		raw, start, modes := byID[info.ID].searchSnapshot()
-		matches, total := searchReplayCompiled(raw, start, modes, opts, re, per)
+		matches, total := searchReplayCompiled(raw, start, modes, matcher, per)
 		if total == 0 {
-			continue
+			return SearchTerminal{}, false
 		}
 		ws := info.WS
 		if ws == "" && info.External && opts.WS != "" {
 			ws = opts.WS
 		}
-		found = append(found, SearchTerminal{
+		return SearchTerminal{
 			ID: info.ID, WS: ws, Title: info.Title, CWD: info.CWD,
 			Alive: info.Alive, ExitCode: info.ExitCode, Matches: matches, Total: total,
-		})
+		}, true
+	}
+
+	found := make([]SearchTerminal, 0, len(infos))
+	if s.searchGate != nil || len(infos) <= 1 {
+		for _, info := range infos {
+			if s.searchGate != nil {
+				s.searchGate(ctx, info.WS)
+			}
+			if err := ctx.Err(); err != nil {
+				return errResponse(err)
+			}
+			if st, ok := scanOne(info); ok {
+				found = append(found, st)
+			}
+		}
+	} else {
+		results := make([]SearchTerminal, len(infos))
+		matched := make([]bool, len(infos))
+		workers := min(len(infos), min(max(1, runtime.GOMAXPROCS(0)), 4))
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					if ctx.Err() != nil {
+						return
+					}
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(infos) {
+						return
+					}
+					if st, ok := scanOne(infos[i]); ok {
+						results[i] = st
+						matched[i] = true
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if err := ctx.Err(); err != nil {
+			return errResponse(err)
+		}
+		for i := range infos {
+			if matched[i] {
+				found = append(found, results[i])
+			}
+		}
 	}
 	out, truncated := FairShare(found, opts.Limit)
 	return Response{OK: true, Search: out, Truncated: truncated, TerminalsMatched: len(found), Ms: time.Since(started).Milliseconds()}
@@ -315,17 +360,133 @@ func searchPattern(opts SearchOptions) (*regexp.Regexp, error) {
 	return re, nil
 }
 
-// searchSnapshot copies one terminal's replay and the mode history under its
-// lock. Searching happens outside the lock: a large buffer must not stall the
-// PTY reader.
+// searchSnapshot copies one terminal's replay and the mode history while
+// holding terminal.mu only for the metadata snapshot + ring RLock handoff.
+// Both the replay copy and UTF-8 boundary trimming happen outside terminal.mu.
 func (t *terminal) searchSnapshot() ([]byte, int64, []modePoint) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	raw := t.replay.Bytes()
+	start := t.replay.Start()
+	modes := t.vt.modeSnapshot()
+	t.replay.RLock()
+	t.mu.Unlock()
+	raw := t.replay.bytesLocked()
+	t.replay.RUnlock()
 	skip := leadingUTF8Continuations(raw)
 	raw = raw[skip:]
 	raw = raw[:len(raw)-incompleteUTF8Suffix(raw)]
-	return raw, t.replay.Start() + int64(skip), t.vt.modeSnapshot()
+	return raw, start + int64(skip), modes
+}
+
+var (
+	newlineByte     = []byte{'\n'}
+	searchLowerPool = sync.Pool{}
+)
+
+type searchMatcher struct {
+	opts             SearchOptions
+	re               *regexp.Regexp
+	needle           []byte
+	lowerNeedle      []byte
+	asciiFoldQuery   bool // query is pure ASCII
+	hasUnicodeFolder bool // query contains k/K or s/S which RE2 (?i) folds to U+212A / U+017F
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func hasSpecialUnicodeFoldASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case 'k', 'K', 's', 'S':
+			return true
+		}
+	}
+	return false
+}
+
+func toLowerASCII(dst, src []byte) {
+	for i, b := range src {
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		dst[i] = b
+	}
+}
+
+func newSearchMatcher(opts SearchOptions) (searchMatcher, error) {
+	m := searchMatcher{opts: opts}
+	if !opts.Regex && opts.CaseSensitive {
+		m.needle = []byte(opts.Query)
+		return m, nil
+	}
+	if !opts.Regex && !opts.CaseSensitive && isASCIIString(opts.Query) {
+		m.asciiFoldQuery = true
+		m.hasUnicodeFolder = hasSpecialUnicodeFoldASCII(opts.Query)
+		m.lowerNeedle = make([]byte, len(opts.Query))
+		for i := 0; i < len(opts.Query); i++ {
+			b := opts.Query[i]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			m.lowerNeedle[i] = b
+		}
+		if !m.hasUnicodeFolder {
+			return m, nil
+		}
+	}
+	re, err := searchPattern(opts)
+	if err != nil {
+		return searchMatcher{}, err
+	}
+	m.re = re
+	return m, nil
+}
+
+func getSearchLowerBuf(n int) (*[]byte, []byte) {
+	if bp, ok := searchLowerPool.Get().(*[]byte); ok && cap(*bp) >= n {
+		return bp, (*bp)[:n]
+	}
+	b := make([]byte, n)
+	return &b, b
+}
+
+func putSearchLowerBuf(bp *[]byte) {
+	if bp == nil || cap(*bp) > ReplaySize*2 {
+		return
+	}
+	searchLowerPool.Put(bp)
+}
+
+func matchBytesLiteral(haystack, needle []byte, want int) ([][2]int, int) {
+	if len(needle) == 0 {
+		return nil, 0
+	}
+	var spans [][2]int
+	total := 0
+	for pos := 0; pos <= len(haystack)-len(needle); {
+		idx := bytes.Index(haystack[pos:], needle)
+		if idx < 0 {
+			break
+		}
+		s := pos + idx
+		e := s + len(needle)
+		total++
+		if len(spans) < want {
+			spans = append(spans, [2]int{s, e})
+		}
+		pos = e
+		if len(spans) == want {
+			total += bytes.Count(haystack[pos:], needle)
+			break
+		}
+	}
+	return spans, total
 }
 
 // searchReplay returns at most want matches from one replay buffer and how
@@ -334,56 +495,40 @@ func searchReplay(raw []byte, start int64, modes []modePoint, opts SearchOptions
 	if want <= 0 {
 		return nil, 0, nil
 	}
-	var re *regexp.Regexp
-	if opts.Regex || !opts.CaseSensitive {
-		var err error
-		re, err = searchPattern(opts)
-		if err != nil {
-			return nil, 0, err
-		}
+	matcher, err := newSearchMatcher(opts)
+	if err != nil {
+		return nil, 0, err
 	}
-	matches, total := searchReplayCompiled(raw, start, modes, opts, re, want)
+	matches, total := searchReplayCompiled(raw, start, modes, matcher, want)
 	return matches, total, nil
 }
 
-func searchReplayCompiled(raw []byte, start int64, modes []modePoint, opts SearchOptions, re *regexp.Regexp, want int) ([]SearchMatch, int) {
+func searchReplayCompiled(raw []byte, start int64, modes []modePoint, m searchMatcher, want int) ([]SearchMatch, int) {
 	if want <= 0 {
 		return nil, 0
 	}
-	text, offs := stripANSI(raw, start)
+	var v visibleText
+	v.feed(raw, start)
+	text := v.text
 	var spans [][2]int
 	total := 0
 	switch {
-	case !opts.Regex && opts.CaseSensitive:
-		// Literal case-sensitive search: scan directly with bytes.Index and count
-		// remaining hits with bytes.Count without allocating per-match slices.
-		needle := []byte(opts.Query)
-		if len(needle) == 0 {
-			return nil, 0
-		}
-		for pos := 0; pos <= len(text)-len(needle); {
-			idx := bytes.Index(text[pos:], needle)
-			if idx < 0 {
-				break
-			}
-			s := pos + idx
-			e := s + len(needle)
-			total++
-			if len(spans) < want {
-				spans = append(spans, [2]int{s, e})
-			}
-			pos = e
-			if len(spans) == want {
-				total += bytes.Count(text[pos:], needle)
-				break
-			}
-		}
-	case !opts.Regex:
-		// Case-insensitive literal search: re is (?i)+QuoteMeta(nonEmptyQuery),
-		// so it has no anchors or zero-width matches; advance slice-by-slice to
-		// retain only the first want spans without allocating all match slices.
+	case !m.opts.Regex && m.opts.CaseSensitive:
+		// Literal case-sensitive search: scan directly with SIMD bytes.Index
+		// and count remaining hits with bytes.Count.
+		spans, total = matchBytesLiteral(text, m.needle, want)
+	case !m.opts.Regex && m.asciiFoldQuery && (!v.hasNonASCII || !m.hasUnicodeFolder):
+		// Case-insensitive literal search where RE2 (?i) is mathematically
+		// identical to ASCII lowercasing (either text is pure ASCII or query
+		// has none of k/K/s/S that fold to non-ASCII runes).
+		bp, lower := getSearchLowerBuf(len(text))
+		toLowerASCII(lower, text)
+		spans, total = matchBytesLiteral(lower, m.lowerNeedle, want)
+		putSearchLowerBuf(bp)
+	case !m.opts.Regex:
+		// Unicode case-insensitive literal fallback via RE2.
 		for pos := 0; pos < len(text); {
-			loc := re.FindIndex(text[pos:])
+			loc := m.re.FindIndex(text[pos:])
 			if loc == nil {
 				break
 			}
@@ -401,7 +546,7 @@ func searchReplayCompiled(raw []byte, start int64, modes []modePoint, opts Searc
 	default:
 		// Full regex: keep FindAllIndex so ^, $, \A, \b, and zero-width matches
 		// keep exact whole-buffer anchor semantics.
-		locs := re.FindAllIndex(text, -1)
+		locs := m.re.FindAllIndex(text, -1)
 		total = len(locs)
 		n := min(total, want)
 		if n > 0 {
@@ -414,10 +559,24 @@ func searchReplayCompiled(raw []byte, start int64, modes []modePoint, opts Searc
 	if total == 0 {
 		return nil, 0
 	}
-	starts := lineStarts(text)
 	out := make([]SearchMatch, 0, len(spans))
+	lineNo := 0
+	prevIdx := 0
 	for i, loc := range spans {
-		m, ok := matchAt(text, offs, starts, loc[0], loc[1], modes)
+		startIdx, endIdx := loc[0], loc[1]
+		if startIdx < 0 || endIdx > len(text) || startIdx >= len(text) {
+			continue
+		}
+		if startIdx > prevIdx {
+			lineNo += bytes.Count(text[prevIdx:startIdx], newlineByte)
+			prevIdx = startIdx
+		}
+		lineStart := bytes.LastIndexByte(text[:startIdx], '\n') + 1
+		lineEnd := len(text)
+		if nl := bytes.IndexByte(text[startIdx:], '\n'); nl >= 0 {
+			lineEnd = startIdx + nl
+		}
+		m, ok := matchAtLine(text, &v, lineNo, lineStart, lineEnd, startIdx, endIdx, modes)
 		if ok {
 			m.Occurrence = i
 			out = append(out, m)
@@ -447,29 +606,9 @@ func altAt(points []modePoint, off int64) bool {
 	return points[i].modes&altModes != 0
 }
 
-// lineStarts lists the visible byte index at which each line starts.
-func lineStarts(text []byte) []int {
-	out := make([]int, 1, bytes.Count(text, []byte{'\n'})+1)
-	for i, b := range text {
-		if b == '\n' {
-			out = append(out, i+1)
-		}
-	}
-	return out
-}
-
-func matchAt(text []byte, offs []int64, starts []int, start, end int, modes []modePoint) (SearchMatch, bool) {
-	if start < 0 || end > len(text) || start >= len(offs) || end > len(offs) {
+func matchAtLine(text []byte, v *visibleText, li, lineStart, lineEnd, start, end int, modes []modePoint) (SearchMatch, bool) {
+	if start < 0 || end > len(text) || start >= len(text) {
 		return SearchMatch{}, false
-	}
-	li := sort.Search(len(starts), func(i int) bool { return starts[i] > start }) - 1
-	if li < 0 {
-		li = 0
-	}
-	lineStart := starts[li]
-	lineEnd := len(text)
-	if li+1 < len(starts) {
-		lineEnd = starts[li+1] - 1 // drop the '\n'
 	}
 	if lineEnd > len(text) {
 		lineEnd = len(text)
@@ -521,14 +660,15 @@ func matchAt(text []byte, offs []int64, starts []int, start, end int, modes []mo
 	if re < rs {
 		re = rs
 	}
+	off := v.offsetAt(start)
 	return SearchMatch{
-		Offset: offs[start],
+		Offset: off,
 		Line:   li,
 		Column: rs,
 		Text:   string(shown),
 		Ranges: [][2]int{{rs, re}},
 		Match:  string(shown[rs:re]),
-		Alt:    altAt(modes, offs[start]),
+		Alt:    altAt(modes, off),
 	}, true
 }
 
@@ -536,43 +676,112 @@ func isSpaceByte(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\v' || b == '\f'
 }
 
-// visibleText is the ANSI-stripped stream and the original offset of every
-// visible byte. feed is incremental: chunk boundaries inside an escape
-// sequence or a UTF-8 character keep their state and bytes.
+// offsetRun maps a contiguous range of visible bytes starting at textIdx to
+// stream offsets starting at streamOff. Only created when bytes are stripped
+// or skipped, avoiding an 8-byte-per-byte offset table over 1 MiB replays.
+type offsetRun struct {
+	textIdx   int
+	streamOff int64
+}
+
+// visibleText is the ANSI-stripped stream and sparse stream-offset checkpoints
+// for resolving any visible byte's original stream offset in O(log runs).
+// feed is incremental: chunk boundaries inside an escape sequence or a UTF-8
+// character keep their state and bytes.
 type visibleText struct {
-	text  []byte
-	offs  []int64
-	state int
+	text        []byte
+	runs        []offsetRun
+	state       int
+	hasNonASCII bool
+}
+
+func (v *visibleText) recordRun(textIdx int, streamOff int64) {
+	if n := len(v.runs); n > 0 {
+		last := v.runs[n-1]
+		if last.streamOff+int64(textIdx-last.textIdx) == streamOff {
+			return
+		}
+	}
+	v.runs = append(v.runs, offsetRun{textIdx: textIdx, streamOff: streamOff})
 }
 
 func (v *visibleText) append(b byte, off int64) {
+	if b >= 0x80 {
+		v.hasNonASCII = true
+	}
+	v.recordRun(len(v.text), off)
 	v.text = append(v.text, b)
-	v.offs = append(v.offs, off)
+}
+
+func (v *visibleText) offsetAt(i int) int64 {
+	if len(v.runs) == 0 {
+		return 0
+	}
+	idx := sort.Search(len(v.runs), func(k int) bool { return v.runs[k].textIdx > i }) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	r := v.runs[idx]
+	return r.streamOff + int64(i-r.textIdx)
+}
+
+func (v *visibleText) expandOffsets() []int64 {
+	if len(v.text) == 0 {
+		return nil
+	}
+	offs := make([]int64, len(v.text))
+	for ri, r := range v.runs {
+		end := len(v.text)
+		if ri+1 < len(v.runs) {
+			end = v.runs[ri+1].textIdx
+		}
+		for i := r.textIdx; i < end; i++ {
+			offs[i] = r.streamOff + int64(i-r.textIdx)
+		}
+	}
+	return offs
 }
 
 func (v *visibleText) feed(raw []byte, start int64) {
 	if v.state == 0 && v.text == nil {
 		v.state = vtGround
 	}
+	if v.text == nil && len(raw) > 0 {
+		v.text = make([]byte, 0, len(raw))
+	}
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
 		switch v.state {
 		case vtGround:
+			if (c >= 0x20 && c != 0x7f) || c == '\n' || c == '\t' {
+				runStart := i
+				var nonASCII byte
+				for i < len(raw) {
+					b := raw[i]
+					if (b >= 0x20 && b != 0x7f) || b == '\n' || b == '\t' {
+						nonASCII |= b
+						i++
+						continue
+					}
+					break
+				}
+				if nonASCII&0x80 != 0 {
+					v.hasNonASCII = true
+				}
+				v.recordRun(len(v.text), start+int64(runStart))
+				v.text = append(v.text, raw[runStart:i]...)
+				i--
+				continue
+			}
 			switch {
 			case c == 0x1b:
 				v.state = vtEsc
-			case c == '\n':
-				v.append(c, start+int64(i))
 			case c == '\r':
 				if i+1 >= len(raw) || raw[i+1] != '\n' {
 					v.append('\n', start+int64(i))
 				}
-			case c == '\t':
-				v.append(c, start+int64(i))
-			case c < 0x20 || c == 0x7f:
-				// Other C0 controls and DEL are not text.
 			default:
-				v.append(c, start+int64(i))
+				// Other C0 controls and DEL are not text.
 			}
 		case vtEsc:
 			switch {
@@ -639,12 +848,4 @@ func (v *visibleText) feed(raw []byte, start int64) {
 			}
 		}
 	}
-}
-
-// stripANSI removes escape sequences and control bytes and keeps, for every
-// visible byte, the stream offset it came from.
-func stripANSI(raw []byte, start int64) ([]byte, []int64) {
-	var v visibleText
-	v.feed(raw, start)
-	return v.text, v.offs
 }

@@ -2,11 +2,11 @@ package ptyd
 
 import (
 	"bytes"
-	"encoding/binary"
 	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unsafe"
 )
 
 // vt follows a terminal's output just far enough to know three things: the
@@ -183,14 +183,29 @@ func (v *vt) Feed(p []byte) {
 			if rem := v.lastCP + checkpointEvery - v.pos; rem > 0 {
 				s := p[i : i+int(min(int64(len(p)-i), rem))]
 				j := 0
-				for ; j+8 <= len(s); j += 8 {
-					w := binary.LittleEndian.Uint64(s[j:])
-					x1 := w ^ escPat
-					x2 := w ^ belPat
-					if (w|((x1-loBits)&^x1)|((x2-loBits)&^x2))&hiBits != 0 {
-						break
+				if len(s) >= 16 {
+					// Align to an 8-byte boundary before word-wise SWAR scanning
+					// so every uint64 load is naturally aligned and checkptr-clean.
+					if mis := int(uintptr(unsafe.Pointer(&s[0])) & 7); mis != 0 {
+						align := 8 - mis
+						for ; j < align; j++ {
+							c := s[j]
+							if c >= 0x80 || c == 0x1b || c == 0x07 {
+								goto scalarTail
+							}
+						}
+					}
+					words := unsafe.Slice((*uint64)(unsafe.Pointer(&s[j])), (len(s)-j)/8)
+					for _, w := range words {
+						x1 := w ^ escPat
+						x2 := w ^ belPat
+						if (w|((x1-loBits)&^x1)|((x2-loBits)&^x2))&hiBits != 0 {
+							break
+						}
+						j += 8
 					}
 				}
+			scalarTail:
 				for ; j < len(s); j++ {
 					c := s[j]
 					if c >= 0x80 || c == 0x1b || c == 0x07 {

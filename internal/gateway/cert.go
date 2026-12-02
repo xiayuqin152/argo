@@ -60,6 +60,10 @@ func checkPrivateFile(path string) error {
 	if err != nil {
 		return err
 	}
+	return checkPrivateFileInfo(path, info)
+}
+
+func checkPrivateFileInfo(path string, info os.FileInfo) error {
 	if info.Mode().Perm()&0077 != 0 {
 		return fmt.Errorf("%s 对其他用户可读（权限 %v）；请执行 chmod 600", path, info.Mode().Perm())
 	}

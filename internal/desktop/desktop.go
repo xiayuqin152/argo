@@ -99,10 +99,16 @@ type fault struct {
 	HostID  string `json:"hostID"`
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	Error   string `json:"error"`
+	NotSent bool   `json:"notSent,omitempty"`
 }
 
 func fail(w http.ResponseWriter, status int, id, code, message string) {
-	writeJSON(w, status, fault{id, code, message})
+	writeJSON(w, status, fault{HostID: id, Code: code, Message: message, Error: message})
+}
+
+func failNotSent(w http.ResponseWriter, status int, id, code, message string) {
+	writeJSON(w, status, fault{HostID: id, Code: code, Message: message, Error: message, NotSent: true})
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -159,25 +165,25 @@ func splitPath(path string) (id, rest string) {
 func (d *Router) dispatch(w http.ResponseWriter, r *http.Request, leaf http.Handler) {
 	id, rest := splitPath(r.URL.Path)
 	if id == "" {
-		fail(w, 400, "", "host_missing", "缺少宿主标识")
+		failNotSent(w, 400, "", "host_missing", "缺少宿主标识")
 		return
 	}
 	// The suffix is a leaf /api/ path, never an arbitrary URL or a second
 	// desktop router. Reject before selecting either local or remote execution.
 	if rest == "/" || path.Clean(rest) != rest || strings.ContainsAny(rest, "\\\x00") || strings.HasPrefix(rest, "//") ||
 		rest == "/hosts" || strings.HasPrefix(rest, "/hosts/") {
-		fail(w, 400, id, "host_path_invalid", "宿主路径必须指向叶子接口，不能转发宿主注册或目录")
+		failNotSent(w, 400, id, "host_path_invalid", "宿主路径必须指向叶子接口，不能转发宿主注册或目录")
 		return
 	}
 	d.mu.Lock()
 	rt := d.hosts[id]
 	d.mu.Unlock()
 	if rt == nil {
-		fail(w, 404, id, "host_unknown", "宿主未登记或已移除")
+		failNotSent(w, 404, id, "host_unknown", "宿主未登记或已移除")
 		return
 	}
 	if !rt.online() {
-		fail(w, 503, id, "host_offline", "宿主已断线，请重新连接该宿主")
+		failNotSent(w, 503, id, "host_offline", "宿主已断线，请重新连接该宿主")
 		return
 	}
 	if rest == "/editor" {
@@ -206,7 +212,7 @@ func (d *Router) dispatch(w http.ResponseWriter, r *http.Request, leaf http.Hand
 		defer stop()
 		defer cancel()
 		if rt.ctx.Err() != nil {
-			fail(w, 503, id, "host_offline", "宿主已断线，请重新连接该宿主")
+			failNotSent(w, 503, id, "host_offline", "宿主已断线，请重新连接该宿主")
 			return
 		}
 		leaf.ServeHTTP(&streamWriter{ResponseWriter: w, route: rt}, request.WithContext(ctx))
