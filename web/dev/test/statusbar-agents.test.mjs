@@ -256,3 +256,127 @@ test('r10-web-sb-07: statusbar updates rtt/hostres in place via patch.same fast-
   assert.equal(summaryTopCalls, 1, 'openAgentsOverview computes top lazily on click');
   assert.deepEqual(overviewCalls.map((x) => ({ focus: x.focus, allProjects: x.allProjects })), [{ focus: 'r1', allProjects: true }]);
 });
+
+test('statusbar refreshes broadcast slot on context/workspace switches and cap slot on workspace switches', async () => {
+  const dom = createDOM();
+  dom.Node.prototype.after = function (...nodes) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    const at = parent.childNodes.indexOf(this);
+    for (const n of nodes) { parent.childNodes.splice(at + 1, 0, n); n.parentNode = parent; }
+  };
+  dom.Node.prototype.insertBefore = function (node, ref) {
+    if (node.parentNode) node.remove();
+    const at = ref ? this.childNodes.indexOf(ref) : -1;
+    this.childNodes.splice(at < 0 ? this.childNodes.length : at, 0, node);
+    node.parentNode = this;
+    return node;
+  };
+  dom.Node.prototype.isEqualNode = function () { return false; };
+
+  let broadcast = { count: 2, total: 2, note: '' };
+  let capacity = { active: 2, max: 4 };
+  const app = { wsId: 'w1', ws: { id: 'w1', name: 'WS 1', roots: [] }, ui: { ctx: 'root:/a' }, git: new Map(), agentsByWs: new Map(), pageHostName: 'local' };
+  const bar = dom.document.createElement('footer');
+  dom.document.body.append(bar);
+  const context = vm.createContext({
+    ...dom, console, navigator: { platform: 'Linux' }, CSS: { escape: String },
+    setTimeout: (fn) => { fn(); return 0; }, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+  });
+  const utilSrc = await fs.readFile(new URL('../../js/util.js', import.meta.url), 'utf8');
+  const sbSrc = await fs.readFile(new URL('../../js/statusbar.js', import.meta.url), 'utf8');
+  const noop = () => {};
+  const modules = new Map();
+  const special = {
+    './state.js': { app },
+    './host-client.js': { activeHostID: () => 'h1', hostDirectory: () => ({ list: () => [] }), pageHostID: () => 'h1' },
+    './hosts.js': { hostViews: () => [], hostView: () => null, hostAction: noop, readRouter: noop, routerProblem: () => '' },
+    './host-auth.js': { authFailed: () => false },
+    './hosts-model.js': { stateText: () => '', summarize: () => null, statusLine: () => '' },
+    './api.js': { connection: () => 'ok', connectionDetail: () => ({ state: 'ok' }), api: {} },
+    './bridge.js': { post: noop },
+    './link.js': { linkRtt: () => null, linkUnknown: () => false, linkExhausted: () => false, linkDetail: () => ({}), linkMismatch: () => null, linkMismatchDowngrade: () => false, linkMismatchReplace: () => false, rttValues: () => [] },
+    './rtt-model.js': { rttStats: () => null, rttSummary: () => '' },
+    './terminals.js': { broadcastSummary: () => broadcast },
+    './statusbar-agents-model.js': { hostAgentCards, agentSummary },
+    './overview.js': { openOverview: noop, overviewOpen: () => false, closeOverview: noop },
+    './commands.js': { run: noop },
+    './contexts.js': { contextLabel: (_ws, ctx) => ({ name: ctx || 'main' }), contextRoots: () => [], parseKey: () => ({}) },
+    './index-warning.js': { indexWarning: () => null, indexReady: () => ({ text: '', title: '' }) },
+    './hostres.js': { hostResources: () => ({ cpu: 10 }), ownLevels: () => ({}) },
+    './hostmon-model.js': { barReading: () => ({ text: 'CPU 10%', title: 'CPU 10%', level: '' }), hostChoicesForPage: () => [], hostChoiceFor: () => null },
+    './monitor.js': { openMonitor: noop },
+    './ports.js': { portsItem: () => null },
+    './press.js': { deferRender: () => false },
+    './perf.js': { count: noop },
+    './usagestats.js': { usageIndicator: () => null },
+    './profile-switch.js': { profileSwitchItem: () => null },
+    './health-warnings.js': { healthWarnings: () => [], warningMenuItems: () => [], retryWarning: noop, retriesInFlight: () => false },
+    './digest.js': { digestHintItem: () => null },
+    './ui.js': { contextMenu: noop, toast: noop, backgroundJobs: () => [] },
+    './git-op.js': { gitOpBadge: () => null },
+    './reconnect.js': { manualReconnect: noop },
+    './bgtasks.js': { bgTasks: () => [], openBgTask: noop, bgCapacity: () => capacity },
+    './bgtasks-model.js': { waitingItem: () => null, capacityText: (c) => (c ? `后台 ${c.active}/${c.max}` : '') },
+    './leave.js': { leaveItem: () => null },
+    './announce-model.js': { createAnnouncer },
+    './presentation.js': { presenting: () => false, setPresenting: noop },
+    './sidebar.js': { agentTerminals: () => [] },
+    './keep-awake.js': { setKeepAwakeMode: noop },
+    './keep-awake-model.js': { keepAwakeState: () => null, keepAwakeStatusText: () => '' },
+    './page-state.js': { hydratePageState: noop, mirrorWrite: noop },
+    './clis.js': { cliIcon: () => '' },
+    './cli-brand-icons.js': { CLI_BRAND_PATHS: {} },
+    './fuzzy.js': { fuzzy: noop },
+    './time-text.js': { whenText: () => '', relText: () => '', waitText: () => '', fullText: () => '', overnight: () => false },
+  };
+  async function load(spec) {
+    if (modules.has(spec)) return modules.get(spec);
+    let mod;
+    if (spec === './statusbar.js') mod = new vm.SourceTextModule(sbSrc, { context, identifier: 'statusbar.js' });
+    else if (spec === './util.js') mod = new vm.SourceTextModule(utilSrc, { context, identifier: 'util.js' });
+    else {
+      const vals = special[spec] || {};
+      mod = new vm.SyntheticModule(Object.keys(vals), function () { for (const [k, v] of Object.entries(vals)) this.setExport(k, v); }, { context, identifier: spec });
+    }
+    modules.set(spec, mod);
+    if (mod instanceof vm.SourceTextModule) await mod.link(load);
+    return mod;
+  }
+  const sb = await load('./statusbar.js');
+  await sb.evaluate();
+  const { bus } = modules.get('./util.js').namespace;
+  sb.namespace.initStatusbar(bar);
+
+  assert.match(bar.querySelector('[data-key="broadcast"]').textContent, /广播 2\/2 个终端/);
+  assert.equal(bar.querySelector('.sb-cap').textContent, '后台 2/4');
+
+  // Switch to Context B (not broadcasting): only 'context' fires.
+  app.ui.ctx = 'root:/b';
+  broadcast = null;
+  bus.emit('context');
+  assert.equal(bar.querySelector('[data-key="broadcast"]'), null, 'broadcast badge clears on context switch');
+
+  // Switch back to Context A (broadcasting): only 'context' fires.
+  app.ui.ctx = 'root:/a';
+  broadcast = { count: 2, total: 2, note: '' };
+  bus.emit('context');
+  assert.match(bar.querySelector('[data-key="broadcast"]').textContent, /广播 2\/2 个终端/, 'broadcast badge returns on context switch');
+
+  // Switch workspace (or clear wsId): only 'workspace' fires; both broadcast and cap update.
+  app.wsId = null;
+  app.ws = null;
+  broadcast = null;
+  capacity = null;
+  bus.emit('workspace');
+  assert.equal(bar.querySelector('[data-key="broadcast"]'), null, 'broadcast badge clears on workspace switch');
+  assert.equal(bar.querySelector('.sb-cap'), null, 'capacity badge clears on workspace switch');
+
+  // Switching into another workspace restores cap when workspace fires.
+  app.wsId = 'w2';
+  app.ws = { id: 'w2', name: 'WS 2', roots: [] };
+  capacity = { active: 1, max: 3 };
+  bus.emit('workspace');
+  assert.equal(bar.querySelector('.sb-cap').textContent, '后台 1/3', 'capacity badge updates on workspace switch');
+});
+

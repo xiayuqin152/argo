@@ -168,7 +168,7 @@ async function checkFiles(base, files, run = git) {
       if (unresolved.size > 1) {
         const batchOut = await run(root, [
           'log', '--exclude=refs/argo/*', '--all', `--before=${before}`,
-          '--format=%x1e%H', '--name-only', '-z', '-n', String(BATCH_LOG_LIMIT),
+          '--format=%x1e%H', '--cc', '--name-only', '-z', '-n', String(BATCH_LOG_LIMIT),
         ]).catch(() => null);
         if (batchOut === null) {
           needFallback = true;

@@ -441,6 +441,7 @@ export function openPalette(mode = 'contexts', initial = '') {
   }
   let commandQuery = null;
   function updateCommands(q) {
+    emptyContextState = null;
     updateSeq++; // invalidate a pending provider result from the context list
     selectionToRestore = null;
     selectionReason = '';
@@ -571,6 +572,7 @@ export function openPalette(mode = 'contexts', initial = '') {
   unwatch.push(() => { cancelRecentRefresh(); emptyContextState = null; });
   for (const event of ['agents', 'agents-changed', 'agent-terminals', 'terminal-title', 'terminals-changed']) unwatch.push(bus.on(event, refreshRecent));
   const refreshWorkspaceMatch = () => {
+    emptyContextState = null;
     const p = commandPrefix(input.value);
     if (ime.composing || p.command || !p.query) return;
     const selected = items[sel];
@@ -584,6 +586,7 @@ export function openPalette(mode = 'contexts', initial = '') {
     updateContexts(p.query, selected?.id || selectionToRestore);
   };
   for (const event of ['workspace-lists', 'hosts', 'link']) unwatch.push(bus.on(event, refreshWorkspaceMatch));
+  unwatch.push(bus.on('workspace-updated', () => { emptyContextState = null; }));
   unwatch.push(bus.on('host', () => close(false)));
   unwatch.push(bus.on('workspace', () => close(false)));
   document.getElementById('overlays').append(back);

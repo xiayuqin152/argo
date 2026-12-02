@@ -503,3 +503,74 @@ test('WTC-05: linkLine avoids per-cell walks on plain rows, preserves CJK/combin
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('linkLine keys _linkBlockCache on post-parse parsedVersion so in-place overwrites, buffer switches, and resets never serve stale links', async () => {
+  const term = new Terminal({ cols: 60, rows: 10, scrollback: 100, allowProposedApi: true });
+  try {
+    await new Promise((resolve) => term.write('plain placeholder before link', resolve));
+    const probe = new LinkProbe();
+    probe.term = term;
+    probe.host = { querySelector: () => ({ getBoundingClientRect: () => ({ left: 0, top: 0, width: 600, height: 100 }) }) };
+    probe.info = { cwd: '/repo' };
+    probe.ctx = 'fixture-context';
+    probe.pathLinks = () => Promise.resolve([]);
+    probe.parsedVersion = 0;
+
+    // Mirror terminals.js wiring: parsedVersion advances and _linkBlockCache clears on parse and buffer change.
+    term.onWriteParsed(() => {
+      probe.parsedVersion = (probe.parsedVersion || 0) + 1;
+      probe._linkBlockCache = null;
+    });
+    term.buffer.onBufferChange(() => {
+      probe.parsedVersion = (probe.parsedVersion || 0) + 1;
+      probe._linkBlockCache = null;
+    });
+
+    // Simulate TerminalPane.write() incrementing enqueue-time writeVersion BEFORE xterm parses the chunk.
+    probe.writeVersion = 1;
+    const lenBefore = term.buffer.active.length;
+    const baseYBefore = term.buffer.active.baseY;
+
+    // Hover/collect runs BEFORE xterm finishes parsing the queued chunk: caches pre-parse text.
+    const preParse = probe.lineLinks(1);
+    assert.equal(preParse.now.length, 0);
+    assert.ok(probe._linkBlockCache, 'cache populated with pre-parse state');
+    assert.equal(probe._linkBlockCache.parsedVersion, 0);
+
+    // Xterm parses an in-place overwrite (\r) on row 1 without changing buf.length, baseY, or writeVersion.
+    const updatedUrl = 'https://example.invalid/post-parse-link';
+    await new Promise((resolve) => term.write('\r' + updatedUrl, resolve));
+    assert.equal(term.buffer.active.length, lenBefore, 'in-place overwrite keeps buf.length unchanged');
+    assert.equal(term.buffer.active.baseY, baseYBefore, 'in-place overwrite keeps buf.baseY unchanged');
+    assert.equal(probe.writeVersion, 1, 'writeVersion remained at enqueue-time value');
+    assert.ok(probe.parsedVersion > 0, 'onWriteParsed bumped parsedVersion');
+
+    const postParse = probe.lineLinks(1);
+    assert.equal(postParse.now.length, 1, 'post-parse hover sees new URL after in-place overwrite');
+    assert.equal(postParse.now[0].text, updatedUrl);
+
+    // Alternate screen switch clears/invalidates cache and parses alt buffer content cleanly.
+    const altUrl = 'https://example.invalid/alt-screen';
+    await new Promise((resolve) => term.write('\x1b[?1049h' + altUrl, resolve));
+    const altLinks = probe.lineLinks(1);
+    assert.equal(altLinks.now.length, 1);
+    assert.equal(altLinks.now[0].text, altUrl);
+
+    // Direct CAN + RIS reset (as in flow.reset()) invalidates cached links.
+    await new Promise((resolve) => term.write(Uint8Array.of(0x18, 0x1b, 0x63), resolve));
+    assert.equal(probe.lineLinks(1).now.length, 0, 'CAN + RIS reset clears stale links');
+
+    // Verify terminals.js wires parsedVersion and clears _linkBlockCache in all lifecycle hooks.
+    const makeTermSrc = part('    term.onWriteParsed(', '    this.released = false;');
+    assert.match(makeTermSrc, /term\.onWriteParsed\([\s\S]*?this\.parsedVersion[\s\S]*?this\._linkBlockCache = null/);
+    assert.match(makeTermSrc, /term\.buffer\.onBufferChange\([\s\S]*?this\._linkBlockCache = null/);
+    assert.match(makeTermSrc, /0x18, 0x1b, 0x63[\s\S]*?this\._linkBlockCache = null/);
+    const releaseSrc = part('  release() {', '  revive() {');
+    assert.match(releaseSrc, /this\._linkBlockCache = null/);
+    const disposeSrc = part('  dispose({ closed = false } = {}) {', 'registerPaneType(');
+    assert.match(disposeSrc, /this\._linkBlockCache = null/);
+  } finally {
+    term.dispose();
+  }
+});
+

@@ -34,9 +34,9 @@ const noop = () => null;
 
 // The existing DOM fixture and complete production util/sidebar scripts run in
 // one isolated page. Only platform APIs and unrelated views are substituted.
-function page({ workspaces = 4, sessions = 6 } = {}) {
+function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null } = {}) {
   const dom = createDOM(), counts = {}, timers = new Map(), calls = [], removed = [];
-  let nextTimer = 0, created = 0;
+  let nextTimer = 0, created = 0, lineageCalls = 0;
   // patchChildren needs DOM equality, attributes and sibling insertion; the
   // overlay fixture's original consumers only needed append/remove/focus.
   Object.defineProperty(dom.Node.prototype, 'attributes', { get() {
@@ -83,8 +83,12 @@ function page({ workspaces = 4, sessions = 6 } = {}) {
     navigator: { platform: 'Linux' }, localStorage: dom.storage,
     HostScopedMap: class extends HostScopedMap { constructor() { super(() => 'host'); } },
     activeHostID: () => 'host', hostFocused: () => true, stampHost: rows => rows,
-    hostViews: () => [{ id: 'host', name: 'Local', kind: 'local', online: true }],
-    workspaceLineage, visibleLineage, orderedProjects, pinnedItems, leadBadge, workerCounts,
+    hostViews: () => hosts || [{ id: 'host', name: 'Local', kind: 'local', online: true }],
+    catalogOf: id => catalogs?.get(id) || null,
+    catalogIssue: () => null, authFailed: () => false, stateText: () => '', ageText: () => '',
+    ambiguousProjectNames: () => new Set(),
+    workspaceLineage: (list) => { lineageCalls++; return workspaceLineage(list); },
+    visibleLineage, orderedProjects, pinnedItems, leadBadge, workerCounts,
     cliIcon, CLI_BRAND_PATHS, statusShape, startClock, cacheSoonText, riskyTip, terminalContinueText, earlyEnd, endReason,
     askText, unmanagedAgents, captureFocusTarget, findFocusTarget,
     createImeGuard, bindImeGuard,
@@ -100,7 +104,8 @@ function page({ workspaces = 4, sessions = 6 } = {}) {
     sameHostID: (a, b) => a === b, isFocusedWs: ws => ws.id === app.wsId, workspaceSettling: () => false,
     openTerminal: async (id, options) => { calls.push(['open', id, options.ws]); return true; },
     focusPaths: ws => ws.roots.map(root => root.path), opsOf: () => [], sparseRoots, sparseLabel, sparseTitle,
-    hasDetails, detailsText, workspaceStatusMark: noop,
+    hasDetails, detailsText, workspaceStatusMark: ws => (ws.status ? dom.document.createElement('span') : null),
+    workspaceStatusLabel: st => st,
     planOf: noop, continueChip: noop, scheduledText: noop,
     initWorkspaceLineage: noop, initBgTasks: noop, awayTip: noop, shortcutOf: () => '',
     externalSessionsGroup: () => dom.document.createElement('details'),
@@ -119,9 +124,10 @@ function page({ workspaces = 4, sessions = 6 } = {}) {
   const fixture = sandbox.fixture;
   fixture.init();
   fixture.render();
-  const reset = () => { created = 0; removed.length = 0; for (const key of Object.keys(counts)) delete counts[key]; };
+  const reset = () => { created = 0; lineageCalls = 0; removed.length = 0; for (const key of Object.keys(counts)) delete counts[key]; };
   return { ...dom, ...fixture, app, counts, calls, timers, removed, reset,
     get created() { return created; },
+    get lineageCalls() { return lineageCalls; },
     row: terminal => fixture.getTree().querySelector(`[data-id="agent:${terminal}"]`),
     card: ws => fixture.getTree().querySelector(`[data-ws-card="${ws}"]`),
   };
@@ -375,3 +381,62 @@ test('sidebar filter input guards CJK IME composition keys from hijacking focus 
   assert.equal(search.value, '测试', 'IME Escape must not wipe filter input');
   p.dispatch(search, 'compositionend');
 });
+
+test('cachedWorkspaceLineage validates object identity and isolates pinned and multi-host slots', () => {
+  // 1. Replacing a workspace object with the same id/parentId/projectId updates both pinned and project rows.
+  const p = page({ workspaces: 2, sessions: 0 });
+  p.app.projectLayout.pinnedWorkspaces = ['w0'];
+  p.render();
+  assert.match(p.card('w0').querySelector('.ws-row').getAttribute('aria-label'), /Workspace 0/);
+  assert.match(p.getTree().querySelector('.pinned-ws-row').getAttribute('aria-label'), /Workspace 0/);
+
+  // Repeated render with identical object references hits both pinned and project lineage caches.
+  p.reset();
+  p.render();
+  assert.equal(p.lineageCalls, 0, 'unchanged workspace objects reuse cached lineage for both pinned and projects');
+
+  // Replace app.workspaces[0] with a fresh object keeping the same id/parentId/projectId.
+  const prev = p.app.workspaces[0];
+  p.app.workspaces = [
+    { ...prev, name: 'Renamed WS', status: 'review', details: { notes: true, links: 1 }, roots: [{ path: '/repo/new' }] },
+    p.app.workspaces[1],
+  ];
+  p.app.ws = p.app.workspaces[0];
+  p.render();
+  const wsRow = p.card('w0').querySelector('.ws-row');
+  const pinnedRow = p.getTree().querySelector('.pinned-ws-row');
+  assert.match(wsRow.getAttribute('aria-label'), /Renamed WS/, 'project row reflects replacement workspace name');
+  assert.match(wsRow.getAttribute('aria-label'), /review/, 'project row reflects replacement workspace status');
+  assert.ok(p.card('w0').querySelector('.ws-detail-mark'), 'project row reflects replacement workspace details');
+  assert.match(pinnedRow.getAttribute('aria-label'), /Renamed WS/, 'pinned row reflects replacement workspace name');
+  assert.match(pinnedRow.getAttribute('aria-label'), /review/, 'pinned row reflects replacement workspace status');
+
+  // 2. Multi-host render: two hosts with identical workspace id/parentId/projectId never collide in lineage cache.
+  const catalogs = new Map([
+    ['remote-b', {
+      projects: [{ id: 'p', name: 'Remote Project', path: '/remote' }],
+      workspaces: [{ id: 'w0', projectId: 'p', parentId: '', name: 'Remote Host B WS', path: '/remote/w0', roots: [] }],
+    }],
+  ]);
+  const multi = page({
+    workspaces: 1, sessions: 0,
+    hosts: [
+      { id: 'host', name: 'Host A', kind: 'local', online: true },
+      { id: 'remote-b', name: 'Host B', kind: 'remote', online: true },
+    ],
+    catalogs,
+  });
+  multi.app.workspaces = [{ id: 'w0', projectId: 'p', parentId: '', name: 'Local Host A WS', path: '/local/w0', roots: [] }];
+  multi.app.ws = multi.app.workspaces[0];
+  multi.render();
+  const hostACard = multi.getTree().querySelector('[data-ws-card-host="host"][data-ws-card="w0"]');
+  const hostBCard = multi.getTree().querySelector('[data-ws-card-host="remote-b"][data-ws-card="w0"]');
+  assert.ok(hostACard && hostBCard);
+  assert.match(hostACard.querySelector('.ws-row').getAttribute('aria-label'), /Local Host A WS/);
+  assert.match(hostBCard.querySelector('.ws-row').getAttribute('aria-label'), /Remote Host B WS/);
+  // Unchanged multi-host re-render hits both host slots without cross-host thrashing.
+  multi.reset();
+  multi.render();
+  assert.equal(multi.lineageCalls, 0, 'multi-host lineage caches stay warm across both hosts');
+});
+

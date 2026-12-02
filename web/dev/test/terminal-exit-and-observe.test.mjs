@@ -397,3 +397,89 @@ test('WTC-08: CSS containment and flat attribute/class chrome rules replace hot 
   assert.match(cssSource, /\.tab\.has-lead\s*>\s*\.logo/);
   assert.match(cssSource, /\.tab\[data-agent-st="waiting"\]::before/);
 });
+
+test('refitAll refits visible non-terminal panes and non-collapsed floating pane while shownPanes stays terminal-only', () => {
+  const paneHelpers = slice(termSource, 'const termPane = (p) =>', '// Panes still without a stream');
+  const refitAllSrc = slice(termSource, 'export function refitAll()', 'export function endResizeDrag()').replace(/^export /, '');
+
+  const makePane = (kind, extra = {}) => ({ kind, released: false, refits: 0, refit() { this.refits++; }, ...extra });
+  const termLive = makePane('terminal');
+  const termReleased = makePane('terminal', { released: true });
+  const agentPane = makePane('agent-session');
+  const browserPane = makePane('browser');
+  const hiddenTerm = makePane('terminal');
+  const floatPane = makePane('terminal');
+
+  const floatingState = { pane: floatPane, state: { collapsed: false } };
+  const ctx = {
+    activeTab: () => 'active',
+    tabPanes: (tab) => (tab === 'active' ? [termLive, termReleased, agentPane, browserPane] : [hiddenTerm]),
+    isFloating: (p) => p === floatPane,
+    floating: floatingState,
+  };
+  const { visiblePanes, shownPanes, refitAll } = vm.runInNewContext(
+    `${paneHelpers}\n${refitAllSrc}\n({ visiblePanes, shownPanes, refitAll })`,
+    ctx,
+  );
+
+  assert.deepEqual([...visiblePanes()], [termLive, agentPane, browserPane, floatPane]);
+  assert.deepEqual([...shownPanes()], [termLive, floatPane], 'shownPanes remains terminal-only');
+
+  refitAll();
+  assert.equal(termLive.refits, 1, 'visible terminal pane refitted');
+  assert.equal(agentPane.refits, 1, 'visible AgentSessionPane refitted');
+  assert.equal(browserPane.refits, 1, 'visible BrowserPane refitted');
+  assert.equal(floatPane.refits, 1, 'non-collapsed floating pane refitted');
+  assert.equal(termReleased.refits, 0, 'released pane skipped');
+  assert.equal(hiddenTerm.refits, 0, 'hidden-tab pane skipped');
+
+  // Collapsed floating pane is excluded from refitAll and shownPanes.
+  floatingState.state.collapsed = true;
+  refitAll();
+  assert.equal(floatPane.refits, 1, 'collapsed floating pane skipped');
+  assert.equal(agentPane.refits, 2);
+  assert.equal(browserPane.refits, 2);
+  assert.deepEqual([...shownPanes()], [termLive]);
+});
+
+test('alignComposerToGrid applies --term-right-remainder to a recreated .dq-composer element at the same width', () => {
+  const alignSrc = slice(termSource, '  alignComposerToGrid(cols) {', '  // A view that is not visible/focused');
+  const { alignComposerToGrid } = vm.runInNewContext(`({ ${alignSrc} })`, {
+    getComputedStyle: () => ({ paddingLeft: '4px', paddingRight: '4px' }),
+  });
+
+  const makeComposer = () => {
+    const props = new Map();
+    let setCalls = 0;
+    return {
+      props,
+      get setCalls() { return setCalls; },
+      style: { setProperty(k, v) { setCalls++; props.set(k, v); } },
+    };
+  };
+
+  let currentComposer = makeComposer();
+  const pane = {
+    _hostRect: { width: 653.2 },
+    fit: { padding: () => ({ horizontal: 8 }) },
+    term: { element: {}, _core: { _renderService: { dimensions: { css: { cell: { width: 8 } } } } } },
+    el: { querySelector: (sel) => (sel === ':scope > .dq-composer' ? currentComposer : null) },
+  };
+
+  // First composer receives the computed remainder (653.2 - 8 - 80 * 8 = 5.20px).
+  alignComposerToGrid.call(pane, 80);
+  assert.equal(currentComposer.props.get('--term-right-remainder'), '5.20px');
+  assert.equal(currentComposer.setCalls, 1);
+
+  // Same composer at the same width hits the per-element cache.
+  alignComposerToGrid.call(pane, 80);
+  assert.equal(currentComposer.setCalls, 1, 'repeated alignment on same composer skips redundant style write');
+
+  // Closing and recreating .dq-composer at the exact same pane width must apply --term-right-remainder to the new element.
+  const composer2 = makeComposer();
+  currentComposer = composer2;
+  alignComposerToGrid.call(pane, 80);
+  assert.equal(composer2.props.get('--term-right-remainder'), '5.20px', 'recreated composer gets --term-right-remainder');
+  assert.equal(composer2.setCalls, 1);
+});
+

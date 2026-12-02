@@ -561,25 +561,32 @@ function scheduleWordTick(items) {
   const t = nextRowTick(items);
   if (t !== null) wordTimer = setTimeout(render, Math.max(1000, t - Date.now() + 50));
 }
-let lastLineageInput = null;
-let lastLineageValue = null;
-function cachedWorkspaceLineage(workspaces) {
+let lineageCache = new Map();
+function cachedWorkspaceLineage(workspaces, slot = 'default', nextCache = null) {
   if (!Array.isArray(workspaces)) return workspaceLineage(workspaces);
-  if (lastLineageInput && lastLineageInput.length === workspaces.length) {
+  const prev = lineageCache.get(slot);
+  if (prev && prev.input.length === workspaces.length) {
     let same = true;
     for (let i = 0; i < workspaces.length; i++) {
-      const w = workspaces[i], p = lastLineageInput[i];
-      if (!w || w.id !== p.id || (w.parentId || '') !== p.parentId || (w.projectId || '') !== p.projectId) {
+      const w = workspaces[i], p = prev.input[i];
+      if (w !== p.ws || w?.id !== p.id || (w?.parentId || '') !== p.parentId || (w?.projectId || '') !== p.projectId) {
         same = false;
         break;
       }
     }
-    if (same) return lastLineageValue;
+    if (same) {
+      if (nextCache) nextCache.set(slot, prev);
+      return prev.value;
+    }
   }
-  const built = workspaceLineage(workspaces);
-  lastLineageInput = workspaces.map((w) => ({ id: w?.id, parentId: w?.parentId || '', projectId: w?.projectId || '' }));
-  lastLineageValue = built;
-  return built;
+  const value = workspaceLineage(workspaces);
+  const entry = {
+    input: workspaces.map((w) => ({ ws: w, id: w?.id, parentId: w?.parentId || '', projectId: w?.projectId || '' })),
+    value,
+  };
+  if (nextCache) nextCache.set(slot, entry);
+  else lineageCache.set(slot, entry);
+  return value;
 }
 
 // Preserve sidebar scroll position across background re-renders:
@@ -695,13 +702,15 @@ export function render() {
   if (projectCountEl.textContent !== projectCount) projectCountEl.textContent = projectCount;
   const cards = new Map([...treeEl.children].filter((n) => n.dataset.wsCard).map((n) => [`${n.dataset.wsCardHost}|${n.dataset.wsCard}`, n]));
   const nextGroups = new Map();
+  const nextLineage = new Map();
   const drawnItems = [];
   let hostRows = 0;
   for (const list of lists) {
     const row = multi ? hostStatusRow(list) : null;
     if (row) { out.push(row); hostRows++; }
-    renderProjects(list, { multi, needle, tagged, out, currentAgent, nextGroups, drawnItems, cards });
+    renderProjects(list, { multi, needle, tagged, out, currentAgent, nextGroups, nextLineage, drawnItems, cards });
   }
+  lineageCache = nextLineage;
   if (!lists.some((l) => l.projects.length) && !loadError && !hostRows) out.push(h('div.sb-empty', '新建的项目会列在这里；在主区新建即可。'));
   const rowsOf = (n) => n.classList.contains('t-row') ? [n] : [...n.querySelectorAll('.t-row')];
   const rs = out.flatMap((n) => n._sidebarChildren ? n._sidebarChildren.flatMap(rowsOf) : rowsOf(n));
@@ -786,13 +795,13 @@ function hostStatusRow({ view, cat, focused, projects }) {
 // or counts. Its rows have distinct DOM ids; selection stays on the original row.
 // Only pinned records enter this forest, so an unpinned parent/child never adds
 // an extra row here. Pinned descendants still indent and collapse by lineage.
-function renderPinned({ view, focused, projects, workspaces }, { multi, needle, out, activityOf, wsSigOf, liveWs }) {
+function renderPinned({ view, focused, projects, workspaces }, { multi, needle, out, activityOf, wsSigOf, liveWs, nextLineage }) {
   if (!focused) return;
   const projectMap = new Map(projects.map((p) => [p.id, p]));
   const projectOf = (id) => projectMap.get(id);
   const items = pinnedItems(workspaces, app.projectLayout.pinnedWorkspaces).filter((ws) => !needle || ws.name.toLocaleLowerCase().includes(needle) || (projectOf(ws.projectId)?.name || '').toLocaleLowerCase().includes(needle));
   if (!items.length) return;
-  const shown = visibleLineage(cachedWorkspaceLineage(items), collapsedWorkspaces(view.id), !!needle);
+  const shown = visibleLineage(cachedWorkspaceLineage(items, `pinned:${view.id}`, nextLineage), collapsedWorkspaces(view.id), !!needle);
   out.push(stamp(h('div.pinned-head', { 'aria-hidden': 'true' }, icon('pin'), h('span', '已固定'), h('span.count-pill', String(items.length))), items.length));
   for (const entry of shown) {
     const ws = entry.ws, project = projectOf(ws.projectId), a = activityOf(ws);
@@ -816,7 +825,7 @@ function renderPinned({ view, focused, projects, workspaces }, { multi, needle, 
 // The projects of one host with their workspaces. The focused host also shows
 // its Agents and what needs the user; another host's rows are what its catalog
 // last said, and opening one moves the page to that host first.
-function renderProjects({ view, focused, projects, workspaces }, { multi, needle, tagged, out, currentAgent, nextGroups, drawnItems, cards }) {
+function renderProjects({ view, focused, projects, workspaces }, { multi, needle, tagged, out, currentAgent, nextGroups, nextLineage, drawnItems, cards }) {
   const hostID = view.id;
   const remote = multi && view.kind === 'remote';
   const rid = (kind, id) => (multi ? `${kind}:${hostID}:${id}` : `${kind}:${id}`);
@@ -873,9 +882,9 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
   ];
   const liveWs = (ws) => app.workspaces.find((w) => w.id === ws.id) || ws;
   const liveProject = (project) => app.projects.find((p) => p.id === project.id) || project;
-  renderPinned({ view, focused, projects, workspaces }, { multi, needle, out, activityOf, wsSigOf, liveWs });
+  renderPinned({ view, focused, projects, workspaces }, { multi, needle, out, activityOf, wsSigOf, liveWs, nextLineage });
   const pinned = new Set(focused ? app.projectLayout.pinnedWorkspaces : []);
-  const lineage = cachedWorkspaceLineage(workspaces);
+  const lineage = cachedWorkspaceLineage(workspaces, `projects:${hostID}`, nextLineage);
   const ownByProject = new Map(), lineageByProject = new Map();
   for (const ws of workspaces) {
     const list = ownByProject.get(ws.projectId);

@@ -1063,14 +1063,19 @@ class TerminalPane {
     });
     // Reflow changes cell ranges even when the logical text is identical.
     // Replace old precise covers synchronously; invalidate in-flight answers.
-    this.term.onResize(() => { this.mask.restart(); if (!this.syncing && !this.remoteResize) this.sendResize(); });
+    this.term.onResize(() => { this._linkBlockCache = null; this.mask.restart(); if (!this.syncing && !this.remoteResize) this.sendResize(); });
     this.term.registerLinkProvider({ provideLinks: (y, cb) => this.provideLinks(y, cb) });
     // MAC-01: OSC 52 is always consumed here; a query is never answered.
     this.term.parser.registerOscHandler(52, (data) => { this.onOsc52(data); return true; });
     // TM-08: one comparison per parsed write; the DOM changes only when the
     // button's state does.
     const scrolledUp = () => { const b = term.buffer.active; return b.type === 'normal' && b.viewportY < b.baseY; };
-    term.onWriteParsed(() => { if (!this.syncing && scrolledUp()) this.setNewOutput(true); this.mask.output(); });
+    term.onWriteParsed(() => {
+      this.parsedVersion = (this.parsedVersion || 0) + 1;
+      this._linkBlockCache = null;
+      if (!this.syncing && scrolledUp()) this.setNewOutput(true);
+      this.mask.output();
+    });
     // onScroll also fires for every output line; hints need the frame's final viewport.
     term.onScroll(() => {
       this.mask.scroll();
@@ -1086,7 +1091,11 @@ class TerminalPane {
         this.setTopNote(normal && b.viewportY === 0 && b.baseY > 0 && b.length >= term.rows + term.options.scrollback);
       });
     });
-    term.buffer.onBufferChange(() => { this.setNewOutput(false); this.setTopNote(false); this.mask.restart(); });
+    term.buffer.onBufferChange(() => {
+      this.parsedVersion = (this.parsedVersion || 0) + 1;
+      this._linkBlockCache = null;
+      this.setNewOutput(false); this.setTopNote(false); this.mask.restart();
+    });
     // FT124-03: covers for credentials while presenting, for this xterm.
     (this.mask ||= new TermMask(this)).restart();
     // stream bytes go through the command blocks (v1.22), which interleave their marks
@@ -1105,6 +1114,8 @@ class TerminalPane {
         // old bytes already handed to xterm must finish before the new replay.
         // Keep this binary so an unfinished UTF-8 character is cancelled too.
         term.write(Uint8Array.of(0x18, 0x1b, 0x63)); // CAN + RIS
+        this.parsedVersion = (this.parsedVersion || 0) + 1;
+        this._linkBlockCache = null;
         this.blocks.reset(); this.setNewOutput(false); this.setTopNote(false); this.mask.restart();
       },
       ack: (n) => this.sock?.sendJSON({ type: 'ack', n }),
@@ -1128,6 +1139,8 @@ class TerminalPane {
         if (r) this.showResync(r.dropped);
       },
     });
+    this.parsedVersion = (this.parsedVersion || 0) + 1;
+    this._linkBlockCache = null;
     this.released = false;
   }
   // Only a parsed current snapshot, native color service and a live reply
@@ -1191,7 +1204,7 @@ class TerminalPane {
     this.fit?.setMeasuredRect?.(null);
     this.unbindTermTheme?.(); this.unbindTermTheme = null;
     this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null;
-    this.opened = false; this.released = true; this._gridCache = null;
+    this.opened = false; this.released = true; this._gridCache = null; this._linkBlockCache = null;
     this.chat?.cancelRead();
     this.unwatchSetup?.();
     this.unwatchSetup = null;
@@ -2616,8 +2629,8 @@ class TerminalPane {
       if (!(cell > 0)) return;
       const remainder = Math.max(0, content - cols * cell);
       const value = remainder.toFixed(2) + 'px';
-      if (this._composerRemainder !== value) {
-        this._composerRemainder = value;
+      if (composer._termRightRemainder !== value) {
+        composer._termRightRemainder = value;
         composer.style.setProperty('--term-right-remainder', value);
       }
     } catch { /* an unmeasurable pane keeps its last composer alignment */ }
@@ -3131,10 +3144,10 @@ class TerminalPane {
     for (let n = 0; n < radius && bottom + 1 < buf.length && lineAt(bottom + 1)?.isWrapped; n++) bottom++;
     const clippedStart = row - top === radius && top > 0 && !!lineAt(top)?.isWrapped;
     const clippedEnd = bottom - row === radius && bottom + 1 < buf.length && !!lineAt(bottom + 1)?.isWrapped;
-    const writeVersion = this.writeVersion || 0;
+    const parsedVersion = this.parsedVersion || 0;
     const baseY = buf.baseY ?? 0;
     let block = this._linkBlockCache;
-    if (!block || block.buf !== buf || block.writeVersion !== writeVersion || block.cols !== cols
+    if (!block || block.buf !== buf || block.parsedVersion !== parsedVersion || block.cols !== cols
         || block.length !== buf.length || block.baseY !== baseY || block.top !== top || block.bottom !== bottom) {
       let str = '';
       const rowsMeta = [];
@@ -3217,7 +3230,7 @@ class TerminalPane {
           return undefined;
         },
       });
-      block = { buf, writeVersion, cols, length: buf.length, baseY, top, bottom, str, rowsMeta, rowAt, cellAt, offsetAt, cells };
+      block = { buf, parsedVersion, cols, length: buf.length, baseY, top, bottom, str, rowsMeta, rowAt, cellAt, offsetAt, cells };
       this._linkBlockCache = block;
     }
     const { str, cells, rowAt, cellAt, offsetAt } = block;
@@ -3477,7 +3490,7 @@ class TerminalPane {
     }
     return out;
   }
-  dispose({ closed = false } = {}) { switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed }); this.cancelGeometryInput(); cancelAnimationFrame(this.raf); this.raf = 0; cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; if (this._headUpdaters) this._headUpdaters.length = 0; this.inputHold.drop(); this.chat?.dispose(); this.mask?.dispose(); if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer); this.hintTimer = 0; clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; if (typeof checkPanes !== 'undefined') checkPanes.delete(this); this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this._hostRect = null; this.fit?.setMeasuredRect?.(null); this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); if (typeof syncRemotePoller === 'function') syncRemotePoller(); }
+  dispose({ closed = false } = {}) { switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed }); this.cancelGeometryInput(); cancelAnimationFrame(this.raf); this.raf = 0; cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; if (this._headUpdaters) this._headUpdaters.length = 0; this.inputHold.drop(); this.chat?.dispose(); this.mask?.dispose(); if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer); this.hintTimer = 0; clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; if (typeof checkPanes !== 'undefined') checkPanes.delete(this); this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this._hostRect = null; this._linkBlockCache = null; this.fit?.setMeasuredRect?.(null); this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); if (typeof syncRemotePoller === 'function') syncRemotePoller(); }
 }
 registerPaneType('terminal', { create: (leaf, _ctx, opts = {}) => {
   const info = app.terms.get(leaf.id);
@@ -5393,7 +5406,8 @@ const bg = { armed: false, timer: 0, at: 0, started: new Set(), deferFrom: 0, la
 const termPane = (p) => p?.kind === 'terminal' && !p.released;
 // a stream that is still opening or replaying its first screen
 const streaming = (p) => { const st = p.sock?.state; return st === 'idle' || st === 'connecting' || st === 'retry' || (st === 'open' && !!p.syncing); };
-const shownPanes = () => [...new Set([...tabPanes(activeTab()).filter(p => !isFloating(p)), ...(floating?.pane && !floating.state.collapsed ? [floating.pane] : [])])].filter(termPane);
+const visiblePanes = () => [...new Set([...tabPanes(activeTab()).filter(p => !isFloating(p)), ...(floating?.pane && !floating.state.collapsed ? [floating.pane] : [])])].filter((p) => p && !p.released);
+const shownPanes = () => visiblePanes().filter(termPane);
 // Panes still without a stream, in the order they should get one: the tabs
 // after the active one (the likeliest next switch), the rest of this
 // workspace, then parked panes of other workspaces.
@@ -7592,7 +7606,7 @@ export function revealPane(key, { focus = false, intent, valid = () => true } = 
 export const tabOfPane = (key) => { const p = panes.get(key); return p ? tabOf(p.ctx, key) || null : null; };
 export const leafKeysOf = (tab) => leafKeys(tab?.tree);
 export { split as splitPane, closePane, onFocus as notePaneFocus, renderTabs as refreshTabs };
-export function refitAll() { for (const p of shownPanes()) p.refit(); }
+export function refitAll() { for (const p of visiblePanes()) p.refit?.(); }
 export function endResizeDrag() { resizeGate.dragEnded(); }
 // TM-04: PTY resizes wait for the end of a drag / window resize (ptyresize.js).
 window.addEventListener('resize', () => resizeGate.windowResized());
