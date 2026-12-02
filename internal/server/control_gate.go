@@ -147,6 +147,8 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		if task != nil {
 			req.Task, req.TaskRun, req.Agent = task.ID, task.Run, true
 			ownedTask = true
+		} else {
+			req.TaskUnowned = true
 		}
 	}
 	var target struct{ Method, Path string }

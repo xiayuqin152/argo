@@ -63,3 +63,24 @@ for (const [scenario, creator, changed] of [
     if (!changed) assert.equal(f.tabTitle, oldTitle);
   });
 }
+
+test('UX-38: observeTerminal clears omitted setup and scheduled fields, clears setupText, and stops watchSetup poller', () => {
+  const f = fixture();
+  let unwatched = 0;
+  f.pane.info.setup = { state: 'running', summary: 'npm install' };
+  f.pane.info.scheduled = { id: 'sched-1', nextAt: '2026-12-01T00:00:00Z' };
+  f.pane.setupText = '正在初始化工作树…';
+  f.pane.unwatchSetup = () => { unwatched++; };
+  f.pane.applySetupSummary = function () {
+    if (!this.info.setup) {
+      this.unwatchSetup?.();
+      this.setupText = '';
+    }
+  };
+  const next = { id: 'fixture-terminal', ws: 'fixture-ws', alive: true, title: 'shell', cwdNow: '/ordinary/dir', creator: f.pane.info.creator };
+  f.pane.observeTerminal(next);
+  assert.equal(f.pane.info.setup, undefined, 'omitted setup must be cleared on pane.info');
+  assert.equal(f.pane.info.scheduled, undefined, 'omitted scheduled must be cleared on pane.info');
+  assert.equal(f.pane.setupText, '', 'setup banner text must clear when setup is omitted');
+  assert.equal(unwatched, 1, 'active watchSetup poller must stop');
+});

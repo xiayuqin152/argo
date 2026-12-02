@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -674,3 +675,34 @@ func TestCodexRenameGoesToTheTUI(t *testing.T) {
 		t.Fatalf("codex queue ran %d times for /rename: %q", n, c.nativeCalls())
 	}
 }
+
+func TestQueueCodexApprovalModePasteAttachmentUsesScreenEvidence(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	// Start Codex with default approval mode (!dialogsVisible).
+	c := startCodexAgentArgs(t, true, []string{"--sandbox", "read-only"})
+	c.working()
+	c.waitState("working")
+
+	// When screen shows Codex input box with cursor inside, paste-image delivers directly.
+	stubScreen(t, ptyd.Screen{
+		Lines:   []string{"• Working (esc to interrupt)", "› draft", "gpt-5.4 high · 95% left · ~/repo"},
+		CursorX: 7, CursorY: 1,
+	}, nil)
+	const img1 = "/tmp/uploads/codex-open-box.png "
+	res := c.post(map[string]any{"text": img1, "submit": false, "source": "paste-image", "when": "auto"})
+	if !res.Delivered {
+		t.Fatalf("paste-image with open Codex input box should deliver directly: %+v", res)
+	}
+	waitLog(t, c.ptyLog, ps+img1+pe)
+
+	// When screen is unreadable or shows an approval dialog, paste-image must fail closed and queue.
+	stubScreen(t, ptyd.Screen{}, errors.New("screen unavailable"))
+	const img2 = "/tmp/uploads/codex-unreadable.png "
+	res = c.post(map[string]any{"text": img2, "submit": false, "source": "paste-image", "when": "auto"})
+	if res.Delivered || res.Item == nil {
+		t.Fatalf("paste-image with unreadable Codex screen should queue: %+v", res)
+	}
+}
+

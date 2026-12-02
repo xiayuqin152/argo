@@ -156,7 +156,7 @@ func (h *terminalWakes) addCondition(id string, origin terminalAgentIdentity, te
 		}
 	}
 	if q != nil {
-		n += len(q.doc.Items) + len(q.later)
+		n += pendingCount(q.doc.Items) + len(q.later)
 	}
 	if n >= agentPendingMax {
 		return terminalWake{}, invalid("Agent 待发消息最多 %d 条", agentPendingMax)
@@ -655,6 +655,9 @@ func (c *conditionHub) loop() {
 				if ev.Type == "title" && ev.Source == "herdr-app" {
 					c.s.applyHerdrAppTitleEvent(ev)
 					continue
+				}
+				if ev.Type == "agent-released" && c.s.agents != nil {
+					c.s.agents.wakeSoon()
 				}
 				if !hasPending {
 					continue

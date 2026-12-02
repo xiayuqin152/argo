@@ -50,10 +50,11 @@ func newAttemptCache() *attemptCache {
 
 // recorder captures what a handler writes so a later duplicate can replay it.
 type recorder struct {
-	header    http.Header
-	status    int
-	body      bytes.Buffer
-	queueJSON any
+	header       http.Header
+	status       int
+	body         bytes.Buffer
+	queueJSON    any
+	noQueueClone bool
 }
 
 func (r *recorder) Header() http.Header         { return r.header }
@@ -74,7 +75,7 @@ func (s *Server) idempotent(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if !attemptPattern.MatchString(id) {
-			fail(w, invalid("%s 只能是 8–64 个字母、数字、- 或 _", attemptHeader))
+			fail(w, markNotSent(invalid("%s 只能是 8–64 个字母、数字、- 或 _", attemptHeader)))
 			return
 		}
 		key := r.Method + " " + r.URL.Path + " " + id
@@ -114,7 +115,7 @@ func (s *Server) idempotent(next http.HandlerFunc) http.HandlerFunc {
 			}
 			if o.fingerprint != fingerprint {
 				c.mu.Unlock()
-				queueFail(w, errHeld{"同一 X-Loom-Attempt 的消息内容或投递参数已改变，没有写入"})
+				queueFail(w, markNotSent(errHeld{"同一 X-Loom-Attempt 的消息内容或投递参数已改变，没有写入"}))
 				return
 			}
 			c.mu.Unlock()

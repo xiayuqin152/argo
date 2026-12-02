@@ -274,3 +274,31 @@ test('worker factory delegates its fixed page path to the supplied asset resolve
   assert.deepEqual(paths, ['/js/termsrch-worker.js']);
   assert.deepEqual(calls, [['/js/termsrch-worker.js?v=content-hash', { type: 'module', name: 'terminal-search' }]]);
 });
+
+test('multi-hundred-row wrapped CJK line preserves exact parity and completes within deadline', { timeout: 10000 }, async (t) => {
+  const acute = String.fromCharCode(0x0301);
+  const output = `中文测试😀e${acute}ab`.repeat(1600) + '目标needle甲' + '汉字宽度测试'.repeat(600) + '目标needle乙' + '尾段测试'.repeat(300);
+  const terminalOptions = { cols: 80, rows: 24, scrollback: 2000 };
+  const f = await fixture(t, output, { terminalOptions, deadline: 2000 });
+  const originalTerm = new Terminal({ allowProposedApi: true, ...terminalOptions });
+  stubSelection(originalTerm);
+  const original = new OriginalAddon();
+  originalTerm.loadAddon(original);
+  t.after(() => originalTerm.dispose());
+  await write(originalTerm, output);
+  assert.ok(f.term.buffer.active.length >= 300, `expected >= 300 wrapped rows, got ${f.term.buffer.active.length}`);
+
+  const started = performance.now();
+  for (const direction of [1, 1, -1, -1, 1]) {
+    const method = direction > 0 ? 'findNext' : 'findPrevious';
+    const want = original[method]('目标needle', options);
+    const got = await f.addon[method]('目标needle', options);
+    assert.equal(got, want);
+    assert.deepEqual(selected(f.addon), selected(original));
+    assert.deepEqual(f.term.getSelectionPosition(), originalTerm.getSelectionPosition());
+    assert.deepEqual(hits(f.addon), hits(original));
+    assert.equal(hits(f.addon).length, 2);
+  }
+  const elapsedMs = performance.now() - started;
+  assert.ok(elapsedMs < 2000, `multi-hundred-row wrapped CJK search took ${elapsedMs.toFixed(1)}ms`);
+});

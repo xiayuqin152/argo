@@ -128,6 +128,8 @@ func setupSummaryFor(cwd string) *worktreeSetupSummary {
 
 type terminalUnmanaged struct {
 	identity       terminalAgentIdentity
+	ownerPID       int
+	ownerStart     string
 	waitingCurrent []string
 	waitingAsks    []askView
 	Engine         string `json:"engine"`
@@ -204,6 +206,75 @@ func (s *Server) unmanagedFrom(info ptyd.Info, procs []providers.ForegroundProce
 	return u
 }
 
+func unmanagedDisplayName(process string) string {
+	if name := providers.AgentDisplayName(process); name != "" {
+		return name
+	}
+	return strings.TrimSpace(process)
+}
+
+type manualRunTitles struct {
+	loaded bool
+	byKey  map[string]model.Manifest
+}
+
+func (c *manualRunTitles) titleFor(ms providers.ManualSession) string {
+	if c == nil || ms.Engine == "" || ms.ID == "" {
+		return ""
+	}
+	if !c.loaded {
+		c.loaded = true
+		if runs, err := newestRunsBySession(); err == nil {
+			c.byKey = runs
+		}
+	}
+	if len(c.byKey) == 0 {
+		return ""
+	}
+	home := providers.RunSessionHomeFor(
+		model.Manifest{Profile: model.Profile{Engine: ms.Engine}},
+		providers.Binding{SessionID: ms.ID, Transcript: ms.Transcript},
+	)
+	if m, ok := c.byKey[sessionHomeKey(ms.Engine, ms.ID, home)]; ok && m.Title != "" {
+		return m.Title
+	}
+	return ""
+}
+
+func unmanagedFallbackTitle(native *model.Snapshot) string {
+	if native == nil || len(native.Agents) == 0 || native.Agents[0].Task == "" {
+		return ""
+	}
+	title := model.FormatAutoTitle(native.Agents[0].Task, time.Time{}, "", time.Local)
+	if title == "" || title == "新会话" {
+		return ""
+	}
+	return title
+}
+
+// unmanagedIdentity resolves only the foreground CLI engine, display name,
+// proven native session identity, and transcript path without parsing the
+// transcript, settling workflows, or replaying the VT screen.
+func (s *Server) unmanagedIdentity(info ptyd.Info) (engine, process, name string, identity terminalAgentIdentity, transcript string) {
+	if !info.Alive || info.PID <= 0 {
+		return "", "", "", terminalAgentIdentity{}, ""
+	}
+	procs := providers.ForegroundProcesses(info.PID)
+	engine, process = providers.UnmanagedProcessEngine(procs)
+	if engine == "" {
+		return "", "", "", terminalAgentIdentity{}, ""
+	}
+	name = unmanagedDisplayName(process)
+	ms, ok := providers.BindManualSessionWithManaged(engine, procs, s.managedNativeSessions(info.CwdNow)...)
+	if ok {
+		transcript = ms.Transcript
+		if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) == ms.ProcessStart {
+			identity = ms.Identity()
+		}
+	}
+	return engine, process, name, identity, transcript
+}
+
 // unmanagedNative is what unmanagedRead read of the bound native session: the
 // session itself and its transcript's snapshot (nil until the first read of a
 // large transcript finished).
@@ -216,23 +287,27 @@ type unmanagedNative struct {
 // callers that read the conversation itself (the adversarial review). The
 // second result is nil without a proven session.
 func (s *Server) unmanagedRead(info ptyd.Info, procs []providers.ForegroundProcess) (*terminalUnmanaged, *unmanagedNative) {
-	return s.unmanagedReadWith(info, procs, false)
+	return s.unmanagedReadWithCache(info, procs, false, nil)
 }
 
 // unmanagedPollRead is the read-only observation used by agentHub.poll(): it
 // reuses terminalObservations' cached manual session binding and never blocks
 // on initial OSC replay or triggers side effects such as compact observation.
 func (s *Server) unmanagedPollRead(info ptyd.Info, procs []providers.ForegroundProcess) *terminalUnmanaged {
-	u, _ := s.unmanagedReadWith(info, procs, true)
+	u, _ := s.unmanagedReadWithCache(info, procs, true, nil)
 	return u
 }
 
 func (s *Server) unmanagedReadWith(info ptyd.Info, procs []providers.ForegroundProcess, pollOnly bool) (*terminalUnmanaged, *unmanagedNative) {
+	return s.unmanagedReadWithCache(info, procs, pollOnly, nil)
+}
+
+func (s *Server) unmanagedReadWithCache(info ptyd.Info, procs []providers.ForegroundProcess, pollOnly bool, runTitles *manualRunTitles) (*terminalUnmanaged, *unmanagedNative) {
 	engine, process := providers.UnmanagedProcessEngine(procs)
 	if engine == "" {
 		return nil, nil
 	}
-	u := &terminalUnmanaged{Engine: engine, Process: process, Name: providers.AgentDisplayName(process)}
+	u := &terminalUnmanaged{Engine: engine, Process: process, Name: unmanagedDisplayName(process)}
 	if len(procs) > 0 {
 		u.CWD = procs[0].CWD
 	}
@@ -264,6 +339,7 @@ func (s *Server) unmanagedReadWith(info ptyd.Info, procs []providers.ForegroundP
 			break
 		}
 	}
+	u.ownerPID, u.ownerStart = ownerPID, ownerStart
 	var native *model.Snapshot
 	var proven *unmanagedNative
 	var session providers.ManualSession
@@ -276,9 +352,12 @@ func (s *Server) unmanagedReadWith(info ptyd.Info, procs []providers.ForegroundP
 			return providers.BindManualSessionWithManaged(engine, procs, s.managedNativeSessions(info.CwdNow)...)
 		})
 	} else {
+		detectStart := time.Now()
 		ms, ok = providers.DetectManualSession(engine, procs, s.managedNativeSessions(info.CwdNow)...)
 		if ok {
-			s.terminalObservations.noteManualSession(info, engine, ownerPID, ownerStart, ms)
+			s.terminalObservations.noteManualSessionAt(info, engine, ownerPID, ownerStart, ms, detectStart)
+		} else {
+			s.terminalObservations.clearManualSession(info.ID, detectStart)
 		}
 	}
 	if ok {
@@ -289,12 +368,6 @@ func (s *Server) unmanagedReadWith(info ptyd.Info, procs []providers.ForegroundP
 		}
 		if ms.CWD != "" {
 			u.CWD = ms.CWD
-		}
-		// Only an explicit native custom title is user input. Automatic native
-		// titles keep the legacy date cleanup; fallback cleanup stays unchanged.
-		u.Title = ms.Title
-		if !ms.TitleManual {
-			u.Title = model.WithoutAutoTitleDate(ms.Title)
 		}
 		u.Session = &unmanagedSession{Engine: ms.Engine, ID: ms.ID, Binding: ms.Binding, Source: sessionSourceOf(ms.Engine, providers.Binding{SessionID: ms.ID, Transcript: ms.Transcript})}
 		// Expose the same proven process that supplied this observation. A
@@ -315,13 +388,53 @@ func (s *Server) unmanagedReadWith(info ptyd.Info, procs []providers.ForegroundP
 			native = &settled
 			proven.Snap = native
 		}
+		if pollOnly {
+			// pollOnly must never read ms.Title (which alternates between
+			// DetectManualSession enrich=true and BindManualSessionWithManaged
+			// enrich=false on quietProcessCheck expiry). Resolve solely from
+			// native.Title and first-prompt fallback so cache hit == cache miss.
+			if native != nil {
+				if native.Title != "" {
+					if native.TitleManual {
+						u.Title = native.Title
+					} else {
+						u.Title = model.WithoutAutoTitleDate(native.Title)
+					}
+				} else {
+					u.Title = unmanagedFallbackTitle(native)
+				}
+			}
+		} else {
+			if runTitles == nil {
+				var localTitles manualRunTitles
+				runTitles = &localTitles
+			}
+			// Precedence: (1) live /rename (ms.TitleManual), (2) prior Argo
+			// manifest.Title via newestRunsBySession, (3) automatic native title,
+			// (4) first-prompt fallback.
+			if ms.TitleManual && ms.Title != "" {
+				u.Title = ms.Title
+			} else if title := runTitles.titleFor(ms); title != "" {
+				u.Title = title
+			} else if ms.Title != "" {
+				u.Title = model.WithoutAutoTitleDate(ms.Title)
+			} else if native != nil && native.Title != "" {
+				if native.TitleManual {
+					u.Title = native.Title
+				} else {
+					u.Title = model.WithoutAutoTitleDate(native.Title)
+				}
+			} else {
+				u.Title = unmanagedFallbackTitle(native)
+			}
+		}
 	}
 	gs := genericTerminalState(info, seen, now)
 	if native != nil {
 		gs, u.Ask = manualTerminalState(*native, session, info, seen, gs, now)
 		u.BackgroundCommands = countBackgroundCommands(*native)
-		u.Workflows = workflowViews(native.Workflows)
-		u.Members = unmanagedMembers(*native)
+		u.Workflows = currentWorkflows(workflowViews(native.Workflows), *native, time.Time{})
+		u.Members = unmanagedMembersAt(*native, now)
 	}
 	recorded := native != nil && len(native.Agents) > 0 && !native.Agents[0].StatusAt.IsZero()
 	gs, u.Ask = s.manualInputState(engine, info, gs, u.Ask, recorded)
@@ -490,6 +603,7 @@ type setupSummaryCache struct {
 	byDir      map[string]*worktreeSetupSummary
 	byWorktree map[string]*worktreeSetupSummary
 	creators   map[string]*terminalCreator
+	runTitles  manualRunTitles
 }
 
 func newSetupSummaryCache() *setupSummaryCache {
@@ -614,7 +728,11 @@ func (s *Server) terminalViewCached(info ptyd.Info, cache *setupSummaryCache, wa
 		// One process-table read serves both: a recognised CLI owns the
 		// keyboard locally, so only a terminal without one can be remote.
 		procs := s.terminalObservations.foreground(info, providers.ForegroundProcesses)
-		if u := s.unmanagedFrom(info, procs); u != nil {
+		var runTitles *manualRunTitles
+		if cache != nil {
+			runTitles = &cache.runTitles
+		}
+		if u, _ := s.unmanagedReadWithCache(info, procs, false, runTitles); u != nil {
 			v.Unmanaged = u
 		} else {
 			r, proc := remoteOf(procs)
@@ -1257,11 +1375,11 @@ type terminalInput struct {
 func (s *Server) inputTerminal(w http.ResponseWriter, r *http.Request) {
 	var body terminalInput
 	if err := decode(r, 1<<20, &body); err != nil {
-		fail(w, err)
+		fail(w, markNotSent(err))
 		return
 	}
 	if body.Data == nil {
-		fail(w, invalid("缺少 data"))
+		fail(w, markNotSent(invalid("缺少 data")))
 		return
 	}
 	err := s.writeTerminalInput(r.PathValue("id"), body)
@@ -1271,20 +1389,36 @@ func (s *Server) inputTerminal(w http.ResponseWriter, r *http.Request) {
 	// the page shows error as it is either way.
 	var refused refusal
 	if errors.As(err, &refused) {
-		body := map[string]string{"error": refused.Error(), "code": "guard"}
+		resp := map[string]any{"error": refused.Error(), "code": "guard"}
 		if refused.dialog {
-			body["code"] = "dialog"
+			resp["code"] = "dialog"
 			if refused.stage == errAgentWaitingEnter {
-				body["code"] = "dialog_enter"
+				resp["code"] = "dialog_enter"
 			}
 		}
-		writeJSON(w, http.StatusConflict, body)
+		if refused.stage == errAgentWaiting {
+			resp["notSent"] = true
+		}
+		writeJSON(w, http.StatusConflict, resp)
 		return
 	}
 	if err != nil {
 		var held errHeld
-		if errors.As(err, &held) || errors.Is(err, errProgramInput) {
-			writeError(w, http.StatusConflict, err)
+		var postPaste postPasteErr
+		if errors.As(err, &held) {
+			if errors.As(err, &postPaste) {
+				writeError(w, http.StatusConflict, err)
+				return
+			}
+			apierr.WriteBody(w, http.StatusConflict, apierr.BodyOf(err), map[string]any{"notSent": true})
+			return
+		}
+		if errors.Is(err, errProgramInput) {
+			if errors.As(err, &postPaste) {
+				writeError(w, http.StatusConflict, err)
+				return
+			}
+			apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: errProgramInput.Error(), Code: "program_input"}, map[string]any{"notSent": true})
 			return
 		}
 		var remote *ptyd.RemoteError
@@ -1307,6 +1441,8 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 	}
 	engine := ""
 	var pending *compactPending
+	var resolvedAlive bool
+	var resolvedTarget *terminalAgentIdentity
 	if body.Submit || body.Guard || body.Program || body.automatic || body.Target != nil {
 		// One submit at a time per terminal, from the paste to its Enter
 		// (BG57-02), and none while its CLI is taken over (BG138-01).
@@ -1320,6 +1456,7 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 		if err != nil {
 			return err
 		}
+		resolvedAlive = info.Alive
 		if agentOf(info) != nil {
 			write = func(data []byte, _ error) error {
 				return s.writeAgentInput(info, data, user)
@@ -1345,6 +1482,11 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 				if v.State != state.Done || len(v.Asks) > 0 || !s.composerIdle(id, man.Profile) {
 					return errHeld{"源 Agent 正忙、有草稿或在等你，条件结果继续等待"}
 				}
+			} else if body.Target != nil && info.Alive {
+				if man, err := s.agents.manifest(m.Run); err == nil {
+					origin := managedOrigin(man)
+					resolvedTarget = &origin
+				}
 			}
 			engine = m.Engine
 			if noHooks(m.Engine) {
@@ -1353,6 +1495,19 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 					return err
 				}
 				cli = &noHookCLI{kind: providers.ComposerKind(p), name: profileName(p), engine: m.Engine, managed: &info}
+			}
+		} else if !body.automatic && !body.compact {
+			uEngine, uProcess, uName, uIdentity, _ := s.unmanagedIdentity(info)
+			idCopy := uIdentity
+			resolvedTarget = &idCopy
+			if uEngine != "" {
+				engine = uEngine
+				if noHooks(uEngine) {
+					// Typed by hand it is the same CLI with the same dialogs: the
+					// same checks; an unreadable one gets the paste only (BG57-02).
+					p := model.Profile{Name: uName, Engine: uEngine, Command: uProcess}
+					cli = &noHookCLI{kind: providers.ComposerKind(p), name: profileName(p), engine: uEngine, byHand: true}
+				}
 			}
 		} else if u := s.unmanagedOf(info); u != nil {
 			engine = u.Engine
@@ -1412,8 +1567,32 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 			}
 		} else if engine != "" {
 			allowDraft := !body.Submit && !body.automatic
+			allowParkedEmpty := body.Submit && !body.automatic
+			managedRun := ""
+			if m := agentOf(info); m != nil {
+				managedRun = m.Run
+			}
 			write = func(data []byte, waiting error) error {
-				return s.quickWrite(info, engine, data, user, waiting, allowDraft)
+				if waiting == errAgentWaitingEnter && body.Target == nil && !body.automatic {
+					fresh, gerr := s.PTY.Get(info.ID)
+					if gerr != nil || !fresh.Alive {
+						return guardRefusal(waiting, "终端已退出")
+					}
+					if managedRun != "" {
+						if fm := agentOf(fresh); fm == nil || fm.Run != managedRun {
+							return guardRefusal(waiting, "原 Agent 已退出或启动身份已变化")
+						}
+					} else {
+						if agentOf(fresh) != nil {
+							return guardRefusal(waiting, "终端里的 Agent 状态已变化")
+						}
+						fEngine, _ := providers.UnmanagedProcessEngine(providers.ForegroundProcesses(fresh.PID))
+						if fEngine != engine {
+							return guardRefusal(waiting, "Agent 已退出到 shell")
+						}
+					}
+				}
+				return s.quickWrite(info, engine, data, user, waiting, allowDraft, allowParkedEmpty)
 			}
 		}
 	}
@@ -1488,7 +1667,15 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 	if body.Target != nil {
 		guarded := write
 		write = func(data []byte, stage error) error {
-			if err := s.verifyChatTarget(id, *body.Target); err != nil {
+			var err error
+			if stage == errAgentWaiting && resolvedTarget != nil {
+				if !resolvedAlive || !body.Target.Matches(*resolvedTarget) {
+					err = errWakeOrigin
+				}
+			} else {
+				err = s.verifyChatTarget(id, *body.Target)
+			}
+			if err != nil {
 				return guardRefusal(stage, err.Error())
 			}
 			if stage == errAgentWaiting && body.Submit {
@@ -1504,10 +1691,20 @@ func (s *Server) writeTerminalInput(id string, body terminalInput) error {
 		if !s.sleep(s.timing.enterDelay(engine)) {
 			return errors.New("Argo 正在退出")
 		}
-		err = write([]byte("\r"), errAgentWaitingEnter)
+		if err = write([]byte("\r"), errAgentWaitingEnter); err != nil {
+			err = postPasteErr{err}
+		}
 	}
 	return err
 }
+
+// postPasteErr marks an error from the Enter write after the paste bytes were
+// already sent, so HTTP callers omit notSent while non-HTTP callers unwrapping
+// errHeld or refusal stay unaffected.
+type postPasteErr struct{ err error }
+
+func (e postPasteErr) Error() string { return e.err.Error() }
+func (e postPasteErr) Unwrap() error { return e.err }
 
 const automaticInputUnavailable = "Agent 输入框有内容、对话框或尚未空闲，没有自动写入"
 
@@ -1519,9 +1716,9 @@ const automaticInputUnavailable = "Agent 输入框有内容、对话框或尚未
 // input box (Codex approvals and CLIs typed by hand leave no native record).
 // A managed run is also checked against its native record, under the hook's
 // lock.
-func (s *Server) quickWrite(info ptyd.Info, engine string, data []byte, user bool, stage error, allowMultiLineDraft bool) error {
+func (s *Server) quickWrite(info ptyd.Info, engine string, data []byte, user bool, stage error, allowMultiLineDraft, allowParkedEmptyBox bool) error {
 	atInput := func() error {
-		if err := s.screenTakesInputFor(info.ID, engine, stage, allowMultiLineDraft); err != nil {
+		if err := s.screenTakesInputFor(info.ID, engine, stage, allowMultiLineDraft, allowParkedEmptyBox); err != nil {
 			return err
 		}
 		if agentOf(info) != nil {
@@ -1542,21 +1739,31 @@ func (s *Server) quickWrite(info ptyd.Info, engine string, data []byte, user boo
 // the cursor off their input box, or a screen ptyd cannot give, is a guard
 // refusal in loomd's words (BG205-01).
 func (s *Server) screenTakesInput(id, engine string, stage error) error {
-	return s.screenTakesInputFor(id, engine, stage, false)
+	return s.screenTakesInputFor(id, engine, stage, false, false)
 }
 
-func (s *Server) screenTakesInputFor(id, engine string, stage error, allowMultiLineDraft bool) error {
+func (s *Server) screenTakesInputFor(id, engine string, stage error, allowMultiLineDraft, allowParkedEmptyBox bool) error {
 	screen, err := resumeScreen(s, id)
 	if err != nil {
 		return guardRefusal(stage, "读不到终端画面（"+err.Error()+"）")
 	}
-	if providers.DialogShown(engine, screen.Lines) {
+	if providers.DialogShown(engine, screen.Lines) || (engine == "claude" && providers.ClaudePermissionShown(screen.Lines)) {
 		return dialogRefusal(stage)
 	}
 	if engine == "claude" || engine == "codex" {
 		atInput := providers.ComposerAtPrompt(engine, screen.Lines, screen.CursorY)
-		if !atInput && allowMultiLineDraft && stage == errAgentWaiting {
-			atInput = providers.ComposerInBox(engine, screen.Lines, screen.CursorX, screen.CursorY)
+		if !atInput {
+			switch {
+			case stage == errAgentWaitingEnter:
+				atInput = providers.ComposerInBox(engine, screen.Lines, screen.CursorX, screen.CursorY) ||
+					(engine == "claude" && providers.ClaudeInputBoxOpen(screen.Lines))
+			case stage == errAgentWaiting && allowMultiLineDraft:
+				atInput = providers.ComposerInBox(engine, screen.Lines, screen.CursorX, screen.CursorY) ||
+					(engine == "claude" && providers.ClaudeInputBoxOpen(screen.Lines)) ||
+					(engine == "codex" && providers.CodexInputBoxOpen(screen.Lines))
+			case stage == errAgentWaiting && allowParkedEmptyBox:
+				atInput = engine == "claude" && providers.ClaudeInputBoxEmpty(screen.Lines)
+			}
 		}
 		if !atInput {
 			return guardRefusal(stage, "Agent 没有停在输入框上")
@@ -1793,10 +2000,20 @@ type pageBlockEvent struct {
 	Block *ptyd.Block `json:"block"`
 }
 
+type pageAgentReleasedEvent struct {
+	Type    string   `json:"type"`
+	Title   string   `json:"title,omitempty"`
+	Pinned  bool     `json:"pinned"`
+	Command []string `json:"command,omitempty"`
+}
+
 // pageEvent is the page's form of a ptyd stream event; nil for events the
 // page does not get.
 func pageEvent(ev *ptyd.Event) any {
 	switch ev.Type {
+	case "agent-released":
+		pinned := ev.Pinned != nil && *ev.Pinned
+		return pageAgentReleasedEvent{Type: "agent-released", Title: ev.Title, Pinned: pinned, Command: ev.Command}
 	case "exit":
 		code := 0
 		if ev.Code != nil {

@@ -217,7 +217,7 @@ func (h *agentHub) resync(sub *agentSub, ws string, known map[string]string) []a
 		break
 	}
 	var out []agentEvent
-	terms, err := h.s.agentCardTerminals()
+	terms, err := h.s.activeAgentCardTerminals()
 	if err != nil {
 		return nil
 	}
@@ -383,6 +383,11 @@ func stuckNoticeText(v *stuckView, now time.Time) string {
 type unmanagedFingerprint struct {
 	ws                 string
 	engine             string
+	sessionID          string
+	ownerPID           int
+	ownerStart         string
+	cwd                string
+	title              string
 	state              string
 	hasAsk             bool
 	backgroundCommands int
@@ -397,9 +402,20 @@ func fingerprintUnmanaged(ws string, u *terminalUnmanaged) unmanagedFingerprint 
 	fp := unmanagedFingerprint{
 		ws:                 ws,
 		engine:             u.Engine,
+		ownerPID:           u.ownerPID,
+		ownerStart:         u.ownerStart,
+		cwd:                u.CWD,
+		title:              u.Title,
 		state:              u.State,
 		hasAsk:             u.Ask != nil,
 		backgroundCommands: u.BackgroundCommands,
+	}
+	if u.Session != nil {
+		fp.sessionID = u.Session.ID
+	}
+	if u.identity.PID != 0 {
+		fp.ownerPID = u.identity.PID
+		fp.ownerStart = u.identity.Start
 	}
 	if len(u.Workflows) > 0 {
 		var wb strings.Builder
@@ -475,10 +491,16 @@ func (tr *unmanagedTracker) observe(h *agentHub, list []ptyd.Info, now time.Time
 		}
 		seen[info.ID] = true
 		fp := fingerprintUnmanaged(info.WS, u)
+		if fp.cwd == "" {
+			fp.cwd = info.CwdNow
+		}
 		if prev, ok := tr.last[info.ID]; !ok || prev != fp {
 			tr.last[info.ID] = fp
 			if tr.seeded {
 				changed[fp.ws] = info.ID
+				if ok && prev.ws != fp.ws {
+					changed[prev.ws] = info.ID
+				}
 			}
 		}
 	}
@@ -550,7 +572,35 @@ func (h *agentHub) poll(stop chan struct{}) {
 				h.forget(map[string]bool{})
 			}
 			ptyPID = pid
-			terms := h.s.agentsFromTerminals(list)
+			allTerms := latestAgentTerminals(list)
+			for run := range shells {
+				if _, ok := allTerms[run]; !ok {
+					delete(shells, run)
+				}
+			}
+			terms := make(map[string]ptyd.Info, len(allTerms))
+			for run, info := range allTerms {
+				if endedAgentOf(info) != nil {
+					if !shells[run] {
+						shells[run] = true
+						h.ptyExited(run)
+						// A state revision alone does not make the page re-read
+						// terminals. This lifecycle event turns the existing pane
+						// into a shell while the exited Agent card stays readable.
+						h.publish(agentEvent{WS: info.WS, Terminal: info.ID, TerminalState: true})
+						h.s.agentTerminalEnded(info, false)
+					}
+					if h.s.releasedShellHasUnmanagedCLI(info) {
+						continue
+					}
+				} else {
+					delete(shells, run)
+					if !info.Alive {
+						h.ptyExited(run)
+					}
+				}
+				terms[run] = info
+			}
 			keep := map[string]bool{}
 			alive := map[string]string{} // run → launch alive in this ptyd (UD-02)
 			stale := false               // the listing's ptyd is gone already
@@ -585,18 +635,6 @@ func (h *agentHub) poll(stop chan struct{}) {
 			var needConfirm []pendingConfirm
 			for run, info := range terms {
 				keep[run] = true
-				if endedAgentOf(info) != nil {
-					if !shells[run] {
-						shells[run] = true
-						// A state revision alone does not make the page re-read
-						// terminals. This lifecycle event turns the existing pane
-						// into a shell while the exited Agent card stays readable.
-						h.publish(agentEvent{WS: info.WS, Terminal: info.ID, TerminalState: true})
-						h.s.agentTerminalEnded(info, false)
-					}
-				} else {
-					delete(shells, run)
-				}
 				// A first read of a huge rollout runs in the background; the
 				// poll keeps serving every other run meanwhile.
 				if !h.ensureLoadedBy(run, wait) {
@@ -612,7 +650,8 @@ func (h *agentHub) poll(stop chan struct{}) {
 				// replacing the old working observation with an exit error.
 				// Buffer runs needing confirmation and Ping once after the loop
 				// so a ptyd restart occurring mid-loop is still caught.
-				if !info.Alive || v.processExited || v.observed.Interrupted {
+				ev := newAgentEvent(run, info.WS, v)
+				if (!info.Alive || v.processExited || v.observed.Interrupted) && !last[run].sameAs(ev) {
 					needConfirm = append(needConfirm, pendingConfirm{run: run, info: info, v: v})
 					continue
 				}
@@ -631,7 +670,6 @@ func (h *agentHub) poll(stop chan struct{}) {
 			for run, ev := range last {
 				if !keep[run] {
 					delete(last, run)
-					delete(shells, run)
 					h.publish(agentEvent{Run: run, WS: ev.WS, Removed: true})
 				}
 			}
@@ -710,7 +748,7 @@ func (s *Server) streamAgentEvents(ctx context.Context, sub *agentSub, ws string
 		defer stop()
 		raceWake = ch
 	}
-	if terms, err := s.agentCardTerminals(); err == nil {
+	if terms, err := s.activeAgentCardTerminals(); err == nil {
 		wait := time.Now().Add(firstLoadWait)
 		for run, info := range terms {
 			if ws != "" && info.WS != ws {

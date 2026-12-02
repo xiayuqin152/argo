@@ -20,12 +20,11 @@ const SETTING_KEY = 'customShortcuts';
 const editableCommands = () => allCommands().filter((c) => c.title && !(typeof c.hidden === 'function' ? c.hidden() : c.hidden));
 const knownIds = () => new Set(editableCommands().map((c) => c.id));
 
-function storedMap() {
-  return normalizeOverrides(app.settings[SETTING_KEY] || {}, knownIds());
+function storedMap(known = knownIds()) {
+  return normalizeOverrides(app.settings[SETTING_KEY] || {}, known);
 }
 // 有效键的展示文本（无键返回空串）。
 const keyText = (c) => displayKeyOf(c);
-const isOverridden = (id) => storedMap().has(id);
 
 // ---------- 持久化与壳同步 ----------
 function persist(next) {
@@ -68,8 +67,9 @@ bus.on('settings-external', ({ keys } = {}) => {
 window.addEventListener('loom:native', (e) => {
   const d = e.detail;
   if (d?.type !== 'shortcutOverrides' || !d.overrides || typeof d.overrides !== 'object') return;
-  const incoming = normalizeOverrides(d.overrides, knownIds());
-  const current = storedMap();
+  const known = knownIds();
+  const incoming = normalizeOverrides(d.overrides, known);
+  const current = storedMap(known);
   const same = incoming.size === current.size && [...incoming].every(([id, spec]) => current.get(id) === spec);
   if (same) return;
   closeConflict();
@@ -131,17 +131,31 @@ function armRepeat(event) {
   window.addEventListener('blur', onBlur, true);
   setShortcutCapture(true, code);
 }
+function observeAncestors(root, options, callback) {
+  const list = [];
+  for (let p = root; p; p = p.parentNode || p.parent) {
+    const obs = new MutationObserver(callback);
+    const isDoc = p.nodeType === 9 || p === document;
+    obs.observe(p, isDoc ? { childList: true } : options);
+    list.push(obs);
+  }
+  return {
+    disconnect() {
+      for (const obs of list) obs.disconnect();
+      list.length = 0;
+    },
+  };
+}
 function startCapture(id, anchor) {
   if (capturingId || repeatAbort) cancelCapture();
   capturingId = id;
   setShortcutCapture(true);
   renderMounted();
-  // Watch only while a capture gesture owns the dispatcher. Observing the
-  // document also catches removal of any ancestor of the owning settings view.
-  captureViewObserver = new MutationObserver(() => {
-    if (!mounted?.isConnected) cancelCapture();
+  // Watch only the owning settings view and its ancestor chain while a capture
+  // gesture owns the dispatcher, avoiding document-wide subtree callbacks.
+  captureViewObserver = observeAncestors(mounted, { childList: true }, () => {
+    if (!mounted?.isConnected && (capturingId || repeatAbort)) cancelCapture();
   });
-  captureViewObserver.observe(document, { childList: true, subtree: true });
   const onKey = (e) => {
     if (isImeOwned(e)) return;
     e.preventDefault();
@@ -173,8 +187,9 @@ function renderHint(id, text) {
 }
 function finishCapture(id, spec, event) {
   const commands = editableCommands();
+  const known = new Set(commands.map((c) => c.id));
   const titles = new Map(commands.map((c) => [c.id, c.title]));
-  const plan = planReassign(commands.map((c) => ({ id: c.id, defaultSpecs: defaultSpecOf(c.id) })), storedMap(), id, spec, isMac, titles);
+  const plan = planReassign(commands.map((c) => ({ id: c.id, defaultSpecs: defaultSpecOf(c.id) })), storedMap(known), id, spec, isMac, titles);
   captureAbort?.();
   captureAbort = null;
   capturingId = null;
@@ -206,9 +221,12 @@ function askConflict(id, spec, plan) {
       h('button.btn.sm.primary', { type: 'button', onclick: () => { if (conflictAbort !== close) return; close(); persist(plan.next); renderMounted(); } },
         `替换为「${getCommand(id)?.title || id}」`),
       h('button.btn.sm', { type: 'button', onclick: () => { if (conflictAbort !== close) return; close(); renderMounted(); } }, '取消')));
-  const observer = new MutationObserver(() => { if (!pop.isConnected || !pop.getClientRects().length) close(); });
+  let observer = null;
+  let closed = false;
   const close = () => {
-    observer.disconnect();
+    if (closed) return;
+    closed = true;
+    observer?.disconnect();
     pop.remove();
     window.removeEventListener('pointerdown', outside, true);
     window.removeEventListener('keydown', escape, true);
@@ -220,7 +238,10 @@ function askConflict(id, spec, plan) {
   row.append(pop);
   window.addEventListener('pointerdown', outside, true);
   window.addEventListener('keydown', escape, true);
-  observer.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'hidden', 'style'] });
+  observer = observeAncestors(pop, { childList: true, attributes: true, attributeFilter: ['class', 'hidden', 'style'] }, (records) => {
+    if (!pop.isConnected) { close(); return; }
+    if ((!records?.length || records.some((r) => r.type === 'attributes')) && pop.getClientRects && !pop.getClientRects().length) close();
+  });
   pop.querySelector('button.primary')?.focus();
 }
 
@@ -245,25 +266,37 @@ function resetAll() {
 
 // ---------- 设置页渲染 ----------
 let mounted = null;
+let mountedState = null;
 function renderMounted() { if (mounted?.isConnected) fill(mounted); }
 
-function commandRow(c, conflicts) {
+function rowSig(c, overridden, hasConflict) {
+  return `${capturingId === c.id ? 1 : 0}\0${c.keys.length ? 1 : 0}\0${keyText(c)}\0${hasConflict ? 1 : 0}\0${overridden ? 1 : 0}`;
+}
+
+function renderKeyArea(c, overridden, hasConflict) {
   const id = c.id;
-  const overridden = isOverridden(id);
-  const conflictCanons = [...conflicts.entries()].filter(([, ids]) => ids.includes(id)).map(([canon]) => canon);
-  const keyArea = capturingId === id
+  return capturingId === id
     ? h('button.sc-capture', { type: 'button', dataset: { capture: id }, 'aria-label': `为「${c.title}」捕获新快捷键` },
         h('span.sc-capture-text', '按下新的快捷键…'),
         h('span.sc-hint', { role: 'status' }, 'Esc 取消'))
     : h('div.sc-key-cell', { dataset: { capture: id } },
         h('span.key', c.keys.length ? h('kbd', keyText(c)) : h('span.sc-empty', '无快捷键')),
-        conflictCanons.length ? h('span.sc-warn', { title: '与其他命令冲突' }, '冲突') : null,
+        hasConflict ? h('span.sc-warn', { title: '与其他命令冲突' }, '冲突') : null,
         h('button.btn.sm', { type: 'button', 'aria-label': `修改「${c.title}」的快捷键`, onclick: (e) => startCapture(id, e.currentTarget) }, '改键'),
         c.keys.length ? h('button.btn.sm', { type: 'button', 'aria-label': `清除「${c.title}」的快捷键`, onclick: () => clearOne(id) }, '清除') : null,
         overridden ? h('button.btn.sm', { type: 'button', 'aria-label': `恢复「${c.title}」的默认快捷键`, onclick: () => resetOne(id) }, '恢复默认') : null);
-  return h('div.set-row.sc-row', { dataset: { cmdRow: id, keywords: '快捷键 按键 绑定 冲突 shortcut keybinding ' + c.title } },
-    h('div.lbl', h('span.sc-title', c.title), h('small', c.category || '其他')),
+}
+
+function commandRow(c, stored, conflictIds) {
+  const id = c.id;
+  const overridden = stored.has(id);
+  const hasConflict = conflictIds.has(id);
+  const keyArea = renderKeyArea(c, overridden, hasConflict);
+  const category = c.category || '其他';
+  const row = h('div.set-row.sc-row', { dataset: { cmdRow: id, keywords: '快捷键 按键 绑定 冲突 shortcut keybinding ' + c.title } },
+    h('div.lbl', h('span.sc-title', c.title), h('small', category)),
     keyArea);
+  return { row, keyArea, title: c.title, category, sig: rowSig(c, overridden, hasConflict) };
 }
 
 function fill(box) {
@@ -272,30 +305,84 @@ function fill(box) {
   if (mounted && mounted !== box && (capturingId || repeatAbort)) cancelCapture();
   mounted = box;
   const commands = editableCommands();
-  const conflicts = findConflicts(commands.map((c) => ({ id: c.id, defaultSpecs: defaultSpecOf(c.id) })), storedMap(), isMac);
+  const known = new Set(commands.map((c) => c.id));
+  const stored = storedMap(known);
+  const conflicts = findConflicts(commands.map((c) => ({ id: c.id, defaultSpecs: defaultSpecOf(c.id) })), stored, isMac);
+  const conflictIds = new Set();
+  for (const ids of conflicts.values()) for (const cid of ids) conflictIds.add(cid);
   const groups = new Map();
   for (const c of commands) {
     const cat = c.category || '其他';
     if (!groups.has(cat)) groups.set(cat, []);
     groups.get(cat).push(c);
   }
-  const shellNote = inNativeShell() && !shellHas(SHELL_CAP.shortcutOverrides)
+  const ordered = [];
+  for (const list of groups.values()) for (const c of list) ordered.push(c);
+  const shellNoteOn = inNativeShell() && !shellHas(SHELL_CAP.shortcutOverrides);
+  const resetAllDisabled = stored.size === 0;
+
+  const canPatch = !!mountedState
+    && mountedState.box === box
+    && (mountedState.group.parentNode === box || mountedState.group.parent === box)
+    && mountedState.shellNoteOn === shellNoteOn
+    && mountedState.order.length === ordered.length
+    && ordered.every((c, i) => {
+      if (mountedState.order[i] !== c.id) return false;
+      const entry = mountedState.rows.get(c.id);
+      return !!entry && entry.title === c.title && entry.category === (c.category || '其他');
+    });
+
+  if (canPatch) {
+    if (mountedState.resetAllDisabled !== resetAllDisabled) {
+      mountedState.resetAllDisabled = resetAllDisabled;
+      mountedState.resetAllBtn.disabled = resetAllDisabled;
+      if (typeof mountedState.resetAllBtn.setAttribute === 'function') {
+        if (resetAllDisabled) mountedState.resetAllBtn.setAttribute('disabled', '');
+        else mountedState.resetAllBtn.removeAttribute('disabled');
+      }
+    }
+    for (const c of ordered) {
+      const entry = mountedState.rows.get(c.id);
+      const overridden = stored.has(c.id);
+      const hasConflict = conflictIds.has(c.id);
+      const nextSig = rowSig(c, overridden, hasConflict);
+      if (nextSig === entry.sig) continue;
+      const nextKeyArea = renderKeyArea(c, overridden, hasConflict);
+      entry.keyArea.remove();
+      entry.row.append(nextKeyArea);
+      entry.keyArea = nextKeyArea;
+      entry.sig = nextSig;
+    }
+    return;
+  }
+
+  const shellNote = shellNoteOn
     ? h('p.settings-desc', '这台 Mac 上的 Argo 版本较旧：页面快捷键已生效，原生菜单要升级后才会同步。')
     : null;
+  const resetAllBtn = h('button.btn.sm', { type: 'button', disabled: resetAllDisabled, onclick: resetAll }, '恢复全部默认');
+  const rows = new Map();
+  const order = [];
+  const group = h('div.set-group',
+    h('h3', '全部命令'),
+    h('div.sc-toolbar',
+      resetAllBtn,
+      h('span.sc-toolbar-note', isMac ? '⌘ 是 Command 键；菜单与页面使用同一份配置' : 'Ctrl 是主修饰键；终端里纯 Ctrl 组合仍归 shell，页面自动补 Ctrl+Alt 别名')),
+    ...[...groups.entries()].flatMap(([cat, list]) => [
+      h('h4.sc-cat-head', cat),
+      ...list.map((c) => {
+        const entry = commandRow(c, stored, conflictIds);
+        rows.set(c.id, entry);
+        order.push(c.id);
+        return entry.row;
+      }),
+    ]));
   box.replaceChildren(...[
     h('h2.settings-h', '键盘快捷键'),
     h('p.settings-desc', '列出 Argo 全局命令和当前快捷键，可改键、清除或恢复默认；修改随页面设置一起保存，并同步到 Mac 原生菜单。内嵌 VS Code 自己的快捷键不在这里。'),
     shellNote,
-    h('div.set-group',
-      h('h3', '全部命令'),
-      h('div.sc-toolbar',
-        h('button.btn.sm', { type: 'button', disabled: storedMap().size === 0, onclick: resetAll }, '恢复全部默认'),
-        h('span.sc-toolbar-note', isMac ? '⌘ 是 Command 键；菜单与页面使用同一份配置' : 'Ctrl 是主修饰键；终端里纯 Ctrl 组合仍归 shell，页面自动补 Ctrl+Alt 别名')),
-      ...[...groups.entries()].flatMap(([cat, list]) => [
-        h('h4.sc-cat-head', cat),
-        ...list.map((c) => commandRow(c, conflicts)),
-      ])),
+    group,
   ].filter(Boolean));
+  mountedState = { box, group, shellNoteOn, resetAllBtn, resetAllDisabled, order, rows };
 }
 
 settingsCategories.push({

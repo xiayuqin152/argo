@@ -333,10 +333,23 @@ bus.on('fork-open', ({ run, mode } = {}) => openForkDialog(run, { mode }));
 register('forkAgent', { title: '分叉 Agent…', run: () => openForkDialog(), icon: 'branch', category: 'Agent', enabled: () => !!app.ui.ctx });
 
 // title-bar button of agent panes
-term.paneActions.push((pane) => (pane.agent ? h('button.icon-btn.fork-btn', {
-  type: 'button', title: '分叉：带上下文开另一个 Agent', 'aria-label': '分叉 Agent',
-  onclick: () => openForkDialog(pane.agent.run),
-}, icon('branch')) : null));
+const forkBtns = new WeakMap(); // pane -> button
+function paintForkBtn(pane) {
+  const btn = forkBtns.get(pane);
+  if (btn) btn.hidden = !pane.agent;
+}
+term.paneActions.push((pane) => {
+  if (!pane.agent) return null;
+  const btn = h('button.icon-btn.fork-btn', {
+    type: 'button', title: '分叉：带上下文开另一个 Agent', 'aria-label': '分叉 Agent',
+    onclick: () => { const run = pane.agent?.run; if (run) openForkDialog(run); },
+  }, icon('branch'));
+  forkBtns.set(pane, btn);
+  pane.onHeadUpdate?.(() => paintForkBtn(pane));
+  paintForkBtn(pane);
+  return btn;
+});
+bus.on('terminals-changed', () => { for (const p of term.allPanes()) if (forkBtns.has(p)) paintForkBtn(p); });
 
 // drawer: the button, where this agent came from, and its forks
 drawerExtras.push((a) => {

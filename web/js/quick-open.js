@@ -11,7 +11,7 @@ import { contextRoots } from './contexts.js';
 import { openFileView } from './file-view.js';
 import { modal, toast } from './ui.js';
 import { fuzzy } from './fuzzy.js';
-import { rankFiles, readRecent, entryOf, parseQuery, QUICK_LIMIT } from './quick-open-model.js';
+import { rankFiles, readRecent, normalizeRoots, entryOfSorted, parseQuery, QUICK_LIMIT } from './quick-open-model.js';
 import { fileApiErrorMessage } from './file-api-error.js';
 
 const LIST_TTL = 30000;
@@ -52,13 +52,29 @@ function fetchRoot(host, ws, root, { refresh = false, signal } = {}) {
   return read.promise;
 }
 
+function entriesForRoot(hit, sortedRoots, sortedPrefixes, rootsKey) {
+  if (hit.compiled && hit.compiled.rootsKey === rootsKey) return hit.compiled.list;
+  const list = [];
+  for (const it of hit.items) {
+    if (!it?.path) continue;
+    const e = entryOfSorted(it.path, sortedRoots, sortedPrefixes);
+    if (e.root) list.push(e);
+  }
+  hit.compiled = { rootsKey, list };
+  return list;
+}
+
 export function openQuickOpen() {
   if (!quickOpenAvailable()) { toast('先打开一个有文件夹的工作区', 'warn'); return false; }
   if (current) { current.refresh(); return true; }
   const host = activeHostID(), ws = app.wsId, ctx = app.ui.ctx, roots = contextRoots(app.ws, ctx) || [];
+  const sortedRoots = normalizeRoots(roots);
+  const sortedPrefixes = sortedRoots.map((r) => r + '/');
+  const rootsKey = sortedRoots.join('\0');
   const recent = readRecent(host, ws);
   const abort = new AbortController();
   let sel = 0, rows = [], loading = 0, errors = [];
+  let rowEls = [], markedSel = -1, renderScheduled = false, renderDirty = false;
   let ctl = null, closed = false;
 
   const input = h('input', { type: 'text', role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'qo-list',
@@ -68,32 +84,44 @@ export function openQuickOpen() {
   const body = h('div.qo', h('div.qo-search', icon('search'), input), list, foot);
 
   // entries is the union of the cached root lists plus the recent paths of
-  // this context; a path in two roots keeps its deepest root (entryOf). It is
-  // rebuilt only when a list arrives, not on every keystroke.
+  // this context; a path in two roots keeps its deepest root (entryOfSorted).
+  // It is rebuilt only when a list arrives, not on every keystroke.
   let entryCache = null;
   function entries() {
     if (entryCache) return entryCache;
+    const complete = roots.every((r) => cache.has(cacheKey(host, ws, r)));
+    if (roots.length === 1 && complete) {
+      const hit = cache.get(cacheKey(host, ws, roots[0]));
+      entryCache = entriesForRoot(hit, sortedRoots, sortedPrefixes, rootsKey);
+      return entryCache;
+    }
     const map = new Map();
     for (const root of roots) {
       const hit = cache.get(cacheKey(host, ws, root));
       if (!hit) continue;
-      for (const it of hit.items) {
-        if (!it?.path) continue;
-        const e = entryOf(it.path, roots);
-        if (e.root) map.set(e.path, e);
-      }
+      for (const e of entriesForRoot(hit, sortedRoots, sortedPrefixes, rootsKey)) map.set(e.path, e);
     }
     // Recent files show before the first list arrives; once every root is
     // listed, one that is gone (an Agent deleted it) is dropped.
-    const complete = roots.every((r) => cache.has(cacheKey(host, ws, r)));
-    for (const path of recent) {
-      if (map.has(path)) continue;
-      if (complete) continue;
-      const e = entryOf(path, roots);
-      if (e.root) map.set(path, e);
+    if (!complete) {
+      for (const path of recent) {
+        if (map.has(path)) continue;
+        const e = entryOfSorted(path, sortedRoots, sortedPrefixes);
+        if (e.root) map.set(path, e);
+      }
     }
     entryCache = [...map.values()];
     return entryCache;
+  }
+
+  function scheduleRender() {
+    renderDirty = true;
+    if (renderScheduled || closed) return;
+    renderScheduled = true;
+    Promise.resolve().then(() => {
+      renderScheduled = false;
+      if (!closed && renderDirty) render();
+    });
   }
 
   function hint(res) {
@@ -110,33 +138,52 @@ export function openQuickOpen() {
   }
 
   function mark() {
-    const options = [...list.querySelectorAll('.qo-row')];
-    options.forEach((el, i) => el.setAttribute('aria-selected', String(i === sel)));
-    if (options[sel]) { input.setAttribute('aria-activedescendant', options[sel].id); options[sel].scrollIntoView({ block: 'nearest' }); }
+    if (markedSel !== sel && markedSel >= 0 && rowEls[markedSel]) {
+      rowEls[markedSel].setAttribute('aria-selected', 'false');
+    }
+    const el = rowEls[sel];
+    if (el) {
+      if (markedSel !== sel) el.setAttribute('aria-selected', 'true');
+      markedSel = sel;
+      input.setAttribute('aria-activedescendant', el.id);
+      el.scrollIntoView({ block: 'nearest' });
+    } else {
+      markedSel = -1;
+    }
   }
 
   function render() {
+    renderDirty = false;
     if (closed) return;
     const res = rankFiles(input.value, entries(), { recent, limit: QUICK_LIMIT });
     rows = res.items;
     if (sel >= rows.length) sel = Math.max(0, rows.length - 1);
-    list.replaceChildren();
     if (!rows.length) {
-      list.append(h('li.qo-none', { role: 'presentation' }, loading ? '正在读取文件…' : input.value.trim() ? '没有匹配的文件' : '还没有文件'));
+      list.replaceChildren(h('li.qo-none', { role: 'presentation' }, loading ? '正在读取文件…' : input.value.trim() ? '没有匹配的文件' : '还没有文件'));
+      rowEls = [];
+      markedSel = -1;
       input.removeAttribute('aria-activedescendant');
     } else {
+      const nodes = [];
+      const nextRowEls = [];
       let group = null;
-      rows.forEach((it, i) => {
+      for (let i = 0; i < rows.length; i++) {
+        const it = rows[i];
         const g = it.recent ? '最近打开' : (res.q ? null : '文件');
-        if (g && g !== group) list.append(h('li.qo-group', { role: 'presentation' }, g));
+        if (g && g !== group) nodes.push(h('li.qo-group', { role: 'presentation' }, g));
         group = g || null;
         const dir = it.rel.slice(0, Math.max(0, it.rel.length - it.name.length)).replace(/\/$/, '');
-        const namePos = fuzzy(res.q, it.name)?.pos || [];
-        list.append(h('li.qo-row', { role: 'option', id: 'qo-' + i, 'aria-selected': String(i === sel), 'aria-label': it.rel,
+        const namePos = res.q ? (fuzzy(res.q, it.name)?.pos || []) : [];
+        const rowEl = h('li.qo-row', { role: 'option', id: 'qo-' + i, 'aria-selected': String(i === sel), 'aria-label': it.rel,
           title: it.path, onmousemove: () => { if (sel !== i) { sel = i; mark(); } }, onclick: () => choose(it) },
         icon('file'), h('span.qo-name', highlight(it.name, namePos)), dir ? h('span.qo-dir', dir) : null,
-        it.recent ? h('span.qo-badge', '最近') : null));
-      });
+        it.recent ? h('span.qo-badge', '最近') : null);
+        nodes.push(rowEl);
+        nextRowEls.push(rowEl);
+      }
+      list.replaceChildren(...nodes);
+      rowEls = nextRowEls;
+      markedSel = sel;
     }
     hint(res);
     mark();
@@ -150,11 +197,14 @@ export function openQuickOpen() {
   }
 
   function ensure({ refresh = false } = {}) {
+    const now = Date.now();
     for (const root of roots) {
+      const hit = cache.get(cacheKey(host, ws, root));
+      if (!refresh && hit && now - hit.at < LIST_TTL) continue;
       loading++;
       fetchRoot(host, ws, root, { refresh, signal: abort.signal })
         .catch((e) => { if (e?.name !== 'AbortError') errors.push(`部分文件夹读取失败：${fileApiErrorMessage(e, host)}`); })
-        .finally(() => { loading--; entryCache = null; render(); });
+        .finally(() => { loading--; entryCache = null; scheduleRender(); });
     }
     render();
   }

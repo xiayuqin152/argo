@@ -17,7 +17,8 @@ export function isImeOwned(event) {
 }
 
 const isPlainEnter = (e) => e.key === 'Enter' && e.keyCode !== 229 && !e.shiftKey;
-const isMarkedEnter = (e) => isPlainEnter(e) || (e.key === 'Enter' && e.keyCode === 229) || (e.key === 'Process' && e.keyCode === 229);
+const isEnterCode = (e) => !e.code || e.code === 'Enter' || e.code === 'NumpadEnter';
+const isMarkedEnter = (e) => isPlainEnter(e) || (!e.shiftKey && e.keyCode === 229 && (e.key === 'Enter' || (e.key === 'Process' && isEnterCode(e))));
 const isChord = (e) => !!(e.altKey || e.ctrlKey || e.metaKey);
 const frame = (fn) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(fn) : setTimeout(fn, 0));
 
@@ -38,7 +39,7 @@ export function createImeGuard({ schedule = frame } = {}) {
     // finish the candidate; only the later unmarked redispatch is prevented.
     ownsKeyDown(e) {
       if (composing || isImeOwned(e)) {
-        if (isMarkedEnter(e)) pending = {};
+        if (isMarkedEnter(e) && (composing || e.isComposing || e.key === 'Enter')) pending = {};
         // Tab during composition is navigation, not candidate selection: it
         // must not move focus away and end the composition mid-word.
         if (e.key === 'Tab') e.preventDefault?.();

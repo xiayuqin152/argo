@@ -620,7 +620,7 @@ func (h *queueHub) deliverAll() {
 	var runs, steering []string
 	for run, q := range all {
 		q.mu.Lock()
-		if len(q.doc.Items) > 0 || q.laterDue(time.Now()) {
+		if pendingCount(q.doc.Items) > 0 || !q.doc.HeldAt.IsZero() || q.laterDue(time.Now()) {
 			runs = append(runs, run)
 		}
 		if q.steerPending(time.Now()) {
@@ -654,6 +654,12 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 	if err != nil {
 		return 0, err
 	}
+	notify := false
+	defer func() {
+		if notify {
+			h.changed(run, terms)
+		}
+	}()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for _, it := range slices.Clone(q.doc.Items) {
@@ -729,7 +735,10 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 		// The native queue is offered first, before autoHold: while the Agent
 		// is working, autoHold would keep the paste back, but Codex's own
 		// queue takes the message without interrupting the current turn.
-		handled, err := h.native(run, q, t, it)
+		handled, changed, err := h.nativeDeliver(run, q, t, it)
+		if changed {
+			notify = true
+		}
 		if errors.Is(err, errWakeOrigin) {
 			return n, h.discardSession(run, q, it, err)
 		}
@@ -749,7 +758,7 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 			n++
 			continue // retained native records cannot be handed over again
 		}
-		if autoHold(t, q.doc, time.Now()) != "" || h.draftHold(t) != "" {
+		if autoHold(t, q.doc, time.Now()) != "" || (!pasteAppendsDraft(it) && h.draftHold(t) != "") {
 			return n, nil
 		}
 		notice := q.doc.Notice
@@ -762,7 +771,7 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 				return n, errors.Join(err, q.save(run))
 			}
 			if q.doc.Notice != notice {
-				h.changed(run, terms)
+				notify = true
 				if saveErr := q.save(run); saveErr != nil {
 					return n, errors.Join(err, saveErr)
 				}
@@ -796,6 +805,37 @@ func (h *queueHub) changed(run string, terms map[string]ptyd.Info) {
 	// transcript revision: handoffs change before that transcript does.
 	if info, ok := terms[run]; ok {
 		h.s.agents.publish(agentEvent{Run: run, WS: info.WS})
+	}
+	hasOther := false
+	for id := range terms {
+		if id != run {
+			hasOther = true
+			break
+		}
+	}
+	if !hasOther {
+		return
+	}
+	src, err := store.ManifestReadOnly(run)
+	if err != nil {
+		return
+	}
+	candidate := false
+	for id := range terms {
+		if id == run {
+			continue
+		}
+		other, err := store.ManifestReadOnly(id)
+		if err != nil {
+			continue
+		}
+		if other.Resume && other.WorkspaceID == src.WorkspaceID && other.Profile.Engine == src.Profile.Engine && src.Created.Before(other.Created) {
+			candidate = true
+			break
+		}
+	}
+	if !candidate {
+		return
 	}
 	// A closed source has no card, but hiding its history changes a resumed
 	// terminal's read-only references. Notify those existing team readers too.
@@ -833,9 +873,12 @@ func (h *queueHub) view(run string, q *runQueue, t target) queueView {
 			v.Hold = "Agent 在等你确认（画面上有对话框），处理后送达"
 		}
 		if v.Hold == "" && !q.interrupting && !q.starting {
-			v.Hold = h.draftHold(t)
+			head := items[nextLive(items)]
+			if !pasteAppendsDraft(head) {
+				v.Hold = h.draftHold(t)
+			}
 			if v.Hold == "" {
-				v.Hold = h.automaticPageHold(t, items[nextLive(items)])
+				v.Hold = h.automaticPageHold(t, head)
 			}
 		}
 		if why := h.debateHold(t, items[nextLive(items)]); why != "" {
@@ -846,6 +889,21 @@ func (h *queueHub) view(run string, q *runQueue, t target) queueView {
 		}
 	}
 	return cloneQueueView(v)
+}
+
+// pasteAppendsDraft reports whether a paste-only queue item is meant to append
+// into an active terminal draft (paste-image, dropped files, or target-bound
+// paste-only items) rather than waiting for the user's draft to clear.
+func pasteAppendsDraft(it queueItem) bool {
+	return !it.Submit && (it.Target != nil || it.Source == "paste-image" || it.Source == "drop")
+}
+
+// hasLivePaste reports whether a non-accepted paste-only item is currently
+// queued ahead of a new attachment paste, keeping multiple pastes FIFO.
+func hasLivePaste(items []queueItem) bool {
+	return slices.ContainsFunc(items, func(it queueItem) bool {
+		return !it.Submit && (!it.Parked || it.Native != nil) && !it.nativeAccepted()
+	})
 }
 
 // nextLive is the index of the first queued message that may be sent on its
@@ -938,7 +996,7 @@ func (h *queueHub) checkDeliverLocked(run string, q *runQueue, t target, opt Del
 			return DeliverResult{}, false, err
 		}
 		if found {
-			return row.attemptResult(h.view(run, q, t)), true, nil
+			return row.attemptResult(h.view(run, q, t), opt.attempt.normalizedText), true, nil
 		}
 		if err := q.queueAttemptRoom(opt.attempt); err != nil {
 			return DeliverResult{}, false, err
@@ -959,8 +1017,8 @@ func (h *queueHub) checkDeliverLocked(run string, q *runQueue, t target, opt Del
 			return DeliverResult{Delivered: true, Queue: h.view(run, q, t)}, true, nil
 		}
 	}
-	if opt.MaxPending > 0 && len(q.doc.Items)+len(q.later)+h.s.wakes.conditionCount(run) >= opt.MaxPending {
-		return DeliverResult{}, false, invalid("Agent 待发消息最多 %d 条，请先取消或等待送达", opt.MaxPending)
+	if opt.MaxPending > 0 && pendingCount(q.doc.Items)+len(q.later)+h.s.wakes.conditionCount(run) >= opt.MaxPending {
+		return DeliverResult{}, false, markNotSent(invalid("Agent 待发消息最多 %d 条，请先取消或等待送达", opt.MaxPending))
 	}
 	return DeliverResult{}, false, nil
 }
@@ -975,10 +1033,10 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 	}
 	text, err := checkQueueText(text)
 	if err != nil {
-		return DeliverResult{}, err
+		return DeliverResult{}, markNotSent(err)
 	}
 	if err := checkSource(opt.Source); err != nil {
-		return DeliverResult{}, err
+		return DeliverResult{}, markNotSent(err)
 	}
 	switch opt.When {
 	case "":
@@ -986,15 +1044,15 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 	case "auto", "queue", "now", "interrupt":
 	case "steer":
 		if err := steerable(run); err != nil {
-			return DeliverResult{}, err
+			return DeliverResult{}, markNotSent(err)
 		}
 	default:
-		return DeliverResult{}, invalid("when 只能是 auto、queue、now、steer 或 interrupt")
+		return DeliverResult{}, markNotSent(invalid("when 只能是 auto、queue、now、steer 或 interrupt"))
 	}
 
 	q, err := h.get(run)
 	if err != nil {
-		return DeliverResult{}, err
+		return DeliverResult{}, markNotSent(err)
 	}
 	defer h.release(run, q)
 	if opt.attempt != nil {
@@ -1015,7 +1073,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 				return DeliverResult{}, targetErr
 			}
 			q.mu.Lock()
-			res := row.attemptResult(h.view(run, q, t))
+			res := row.attemptResult(h.view(run, q, t), opt.attempt.normalizedText)
 			q.mu.Unlock()
 			return res, nil
 		}
@@ -1025,13 +1083,13 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 	}
 	if !opt.NotBefore.IsZero() {
 		if err := checkNotBefore(opt.NotBefore, time.Now()); err != nil {
-			return DeliverResult{}, err
+			return DeliverResult{}, markNotSent(err)
 		}
 	}
 
 	terms, err := s.agentTerminals()
 	if err != nil {
-		return DeliverResult{}, err
+		return DeliverResult{}, markNotSent(err)
 	}
 	t, err := h.targetOf(run, terms)
 	if !opt.NotBefore.IsZero() {
@@ -1043,23 +1101,28 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		}
 		it := queueItem{ID: id, Text: text, Submit: opt.Submit, Source: opt.Source, Origin: opt.Origin, Target: opt.Target, attempt: opt.attempt, Created: time.Now().UTC(), NotBefore: opt.NotBefore.UTC()}
 		q.mu.Lock()
-		defer q.mu.Unlock()
 		if q.switchingModel {
-			return DeliverResult{}, errHeld{modelSwitchHold}
+			q.mu.Unlock()
+			return DeliverResult{}, markNotSent(errHeld{modelSwitchHold})
 		}
 		if existingRes, existing, err := h.checkDeliverLocked(run, q, t, opt, true); err != nil {
+			q.mu.Unlock()
 			return DeliverResult{}, err
 		} else if existing {
+			q.mu.Unlock()
 			return existingRes, nil
 		}
 		if err := q.schedule(run, it); err != nil {
+			q.mu.Unlock()
 			return DeliverResult{}, err
 		}
+		res := DeliverResult{Item: &it, Queue: h.view(run, q, t)}
+		q.mu.Unlock()
 		h.changed(run, terms)
-		return DeliverResult{Item: &it, Queue: h.view(run, q, t)}, nil
+		return res, nil
 	}
 	if err != nil {
-		return DeliverResult{}, err
+		return DeliverResult{}, markNotSent(err)
 	}
 	interrupted := false
 	if opt.When == "interrupt" {
@@ -1069,10 +1132,10 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		unknown := q.nativeUnknownHold()
 		q.mu.Unlock()
 		if unknown != "" {
-			return DeliverResult{}, errHeld{unknown}
+			return DeliverResult{}, markNotSent(errHeld{unknown})
 		}
 		if pasted {
-			return DeliverResult{}, errHeld{pastedHold}
+			return DeliverResult{}, markNotSent(errHeld{pastedHold})
 		}
 		// On success the run's queue stays marked interrupting until the
 		// write below, so nothing else goes into the stopped turn's gap.
@@ -1081,15 +1144,22 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		}
 		opt.When = "now"
 	}
+	preWrite := func(err error) error {
+		if interrupted {
+			return markMaybeSent(err)
+		}
+		return markNotSent(err)
+	}
 	id := opt.ID
 	if id == "" {
 		id = queueID()
 	}
 	it := queueItem{ID: id, Text: text, Submit: opt.Submit, Source: opt.Source, Origin: opt.Origin, Target: opt.Target, attempt: opt.attempt, Created: time.Now().UTC()}
+	nativeChanged := false
 	q.mu.Lock()
 	if q.switchingModel {
 		q.mu.Unlock()
-		return DeliverResult{}, errHeld{modelSwitchHold}
+		return DeliverResult{}, preWrite(errHeld{modelSwitchHold})
 	}
 	// The user's own message after 「打断」 is the user talking again: the
 	// held messages go first, in order, under the usual rules.
@@ -1102,6 +1172,9 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 	}
 	res, err := func() (DeliverResult, error) {
 		if existingRes, existing, err := h.checkDeliverLocked(run, q, t, opt, false); err != nil {
+			if interrupted {
+				return DeliverResult{}, markMaybeSent(err)
+			}
 			return DeliverResult{}, err
 		} else if existing {
 			return existingRes, nil
@@ -1116,30 +1189,30 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		// late the 「打断」 came (BG411-01): checked here, under the lock the
 		// write holds.
 		if opt.UserFirst && q.heldNow() {
-			return DeliverResult{}, errInterruptHeld{}
+			return DeliverResult{}, preWrite(errInterruptHeld{})
 		}
 		if opt.When == "now" || opt.When == "steer" {
 			if why := q.nativeUnknownHold(); why != "" {
-				return DeliverResult{}, errHeld{why}
+				return DeliverResult{}, preWrite(errHeld{why})
 			}
 		}
 		if opt.When == "now" {
 			if hold := nowHold(t); hold != "" {
-				return DeliverResult{}, errHeld{hold}
+				return DeliverResult{}, preWrite(errHeld{hold})
 			}
 			if q.pastedHead() != nil {
-				return DeliverResult{}, errHeld{pastedHold}
+				return DeliverResult{}, preWrite(errHeld{pastedHold})
 			}
 		}
 		if opt.UserFirst {
 			if why := userFirst(q, t, time.Now()); why != "" {
-				return DeliverResult{}, errUserFirst{why}
+				return DeliverResult{}, preWrite(errUserFirst{why})
 			}
 		}
 		note := ""
 		if opt.When == "steer" {
 			if t.hold != "" {
-				return DeliverResult{}, errHeld{t.hold + "，没有写入"}
+				return DeliverResult{}, preWrite(errHeld{t.hold + "，没有写入"})
 			}
 			hold := steerHold(run, q, t, time.Now())
 			if hold == "" {
@@ -1168,20 +1241,36 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		now := time.Now()
 		pasteWhileWorking := opt.When == "auto" && !opt.Submit && t.hold == "" && t.view.State == state.Working && nextLive(q.doc.Items) < 0 && dialogsVisible(run)
 		pasteNoHookReady := opt.When == "auto" && !opt.Submit && noHooks(t.engine) && t.prompt != "" && t.hold == "" && q.doc.HeldAt.IsZero() && (t.view.State == state.Done || t.view.State == state.Working) && nextLive(q.doc.Items) < 0 && !justSubmitted(q.doc, t, now) && h.promptWaitFor(t, false, true) == ""
-		direct := opt.When == "now" || pasteWhileWorking || pasteNoHookReady || (opt.When == "auto" && nextLive(q.doc.Items) < 0 && (t.hold != "" || autoHold(t, q.doc, now) == ""))
+		pasteAttachment := false
+		if opt.When == "auto" && !opt.Submit && opt.User && (opt.Source == "paste-image" || opt.Source == "drop") && t.hold == "" && !q.starting && !q.interrupting && q.doc.HeldAt.IsZero() && q.pastedHead() == nil && q.nativeUnknownHold() == "" && !hasLivePaste(q.doc.Items) {
+			if noHooks(t.engine) {
+				pasteAttachment = t.prompt != "" && t.view.State != state.Waiting && !justSubmitted(q.doc, t, now) && h.promptWaitFor(t, false, true) == ""
+			} else {
+				switch t.view.State {
+				case state.Done, state.Error:
+					pasteAttachment = true
+				case state.Working:
+					pasteAttachment = dialogsVisible(run) || h.codexInputBoxOpen(t)
+				}
+			}
+		}
+		direct := opt.When == "now" || pasteWhileWorking || pasteNoHookReady || pasteAttachment || (opt.When == "auto" && nextLive(q.doc.Items) < 0 && (t.hold != "" || autoHold(t, q.doc, now) == ""))
 		if !opt.User && opt.When != "now" && h.automaticPageHold(t, it) != "" {
 			direct = false
 		}
 		if opt.UserFirst {
 			if why := s.pageDraftHold(t.info.ID); why != "" {
-				return DeliverResult{}, errHeld{managedAutomaticInputUnavailable}
+				return DeliverResult{}, preWrite(errHeld{managedAutomaticInputUnavailable})
 			}
 		}
 		if direct {
 			if t.hold != "" {
-				return DeliverResult{}, errHeld{t.hold + "，没有写入"}
+				return DeliverResult{}, preWrite(errHeld{t.hold + "，没有写入"})
 			}
-			handled, nativeErr := h.native(run, q, t, it)
+			handled, changed, nativeErr := h.nativeDeliver(run, q, t, it)
+			if changed {
+				nativeChanged = true
+			}
 			if nativeErr != nil {
 				return DeliverResult{}, nativeErr
 			}
@@ -1201,19 +1290,28 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 				case errors.Is(err, errAgentInputUnknown) && persistPTY:
 					it = q.markUnknown(it, err)
 					if err := q.save(run); err != nil {
-						return DeliverResult{}, err
+						return DeliverResult{}, markMaybeSent(err)
 					}
 					return DeliverResult{Item: &it, Queue: h.view(run, q, t), Note: unknownDeliveryHold(it)}, nil
-				case errors.As(err, &notAt) && opt.When != "now" && len(q.doc.Items) < queueMaxItems:
-					// The input box went away since the look: wait for it.
-					q.doc.Items = append(q.doc.Items, it)
-					if err := q.save(run); err != nil {
-						q.doc.Items = q.doc.Items[:len(q.doc.Items)-1]
-						return DeliverResult{}, err
+				case errors.As(err, &notAt) && opt.When != "now":
+					beforeItems := slices.Clone(q.doc.Items)
+					beforeHidden := slices.Clone(q.hidden)
+					q.makeRoomFromNativeAccepted(queueMaxItems - 1)
+					if len(q.doc.Items) < queueMaxItems {
+						// The input box went away since the look: wait for it.
+						q.doc.Items = append(q.doc.Items, it)
+						if err := q.save(run); err != nil {
+							q.doc.Items = beforeItems
+							q.hidden = beforeHidden
+							return DeliverResult{}, err
+						}
+						return DeliverResult{Item: &it, Queue: h.view(run, q, t)}, nil
 					}
-					return DeliverResult{Item: &it, Queue: h.view(run, q, t)}, nil
+					q.doc.Items = beforeItems
+					q.hidden = beforeHidden
+					return DeliverResult{}, preWrite(errHeld{notAt.msg + "，没有写入"})
 				case errors.As(err, &notAt):
-					return DeliverResult{}, errHeld{notAt.msg + "，没有写入"}
+					return DeliverResult{}, preWrite(errHeld{notAt.msg + "，没有写入"})
 				case errors.As(err, &noEnter):
 					q.doc.Notice = noEnter.msg
 					var saveErr error
@@ -1223,10 +1321,10 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 						saveErr = q.save(run)
 					}
 					if err := saveErr; err != nil {
-						return DeliverResult{}, err
+						return DeliverResult{}, markMaybeSent(err)
 					}
-					return DeliverResult{}, errHeld{noEnter.msg}
-				case err == errDialog && opt.When != "now":
+					return DeliverResult{}, markMaybeSent(errHeld{noEnter.msg})
+				case errors.Is(err, errDialog) && opt.When != "now":
 					// An automatic delivery waits behind the dialog instead.
 					return h.enqueue(run, q, t, it, "终端里有权限框，没有写入，已排队")
 				}
@@ -1234,11 +1332,11 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 			}
 			if persistPTY {
 				if err := q.completePTY(run, it, true, ""); err != nil {
-					return DeliverResult{}, err
+					return DeliverResult{}, markMaybeSent(err)
 				}
 			} else if it.Submit {
 				if err := q.save(run); err != nil {
-					return DeliverResult{}, err
+					return DeliverResult{}, markMaybeSent(err)
 				}
 			}
 			return DeliverResult{Delivered: true, Queue: h.view(run, q, t)}, nil
@@ -1252,11 +1350,17 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 		if !slices.Contains(q.doc.Sent, it.ID) && (claimed < 0 || q.doc.Items[claimed].DeliveryUnknown == "" && q.doc.Items[claimed].Native == nil) {
 			q.doc.HeldAt, q.doc.HeldSession, q.doc.Items = held.HeldAt, held.HeldSession, held.Items
 		}
+		if interrupted {
+			err = markMaybeSent(err)
+		}
 	} else if !held.HeldAt.IsZero() && q.doc.HeldAt.IsZero() {
 		err = q.save(run) // a direct paste without Enter does not save
 	}
 	q.mu.Unlock()
 	if err != nil {
+		if nativeChanged {
+			h.changed(run, terms)
+		}
 		return res, err
 	}
 	if !res.Delivered {
@@ -1272,7 +1376,7 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 				return res, lookupErr
 			}
 			if found {
-				res = row.attemptResult(h.view(run, q, t))
+				res = row.attemptResult(h.view(run, q, t), opt.attempt.normalizedText)
 			}
 		} else if res.Item != nil {
 			if i := indexOf(q.doc.Items, res.Item.ID); i >= 0 {
@@ -1293,12 +1397,18 @@ func (s *Server) Deliver(run, text string, opt DeliverOptions) (DeliverResult, e
 // enqueue appends it to run's queue; q is locked. note says why it was not
 // written now ("" for an ordinary queued message).
 func (h *queueHub) enqueue(run string, q *runQueue, t target, it queueItem, note string) (DeliverResult, error) {
+	beforeItems := slices.Clone(q.doc.Items)
+	beforeHidden := slices.Clone(q.hidden)
+	q.makeRoomFromNativeAccepted(queueMaxItems - 1)
 	if len(q.doc.Items) >= queueMaxItems {
-		return DeliverResult{}, invalid("排队消息已满（%d 条），先发送或撤回一些", queueMaxItems)
+		q.doc.Items = beforeItems
+		q.hidden = beforeHidden
+		return DeliverResult{}, markNotSent(invalid("排队消息已满（%d 条），先发送或撤回一些", queueMaxItems))
 	}
 	q.doc.Items = append(q.doc.Items, it)
 	if err := q.save(run); err != nil {
-		q.doc.Items = q.doc.Items[:len(q.doc.Items)-1]
+		q.doc.Items = beforeItems
+		q.hidden = beforeHidden
 		return DeliverResult{}, err
 	}
 	return DeliverResult{Item: &it, Queue: h.view(run, q, t), Note: note}, nil
@@ -1332,25 +1442,25 @@ func interruptKey(engine string) string {
 func (h *queueHub) interrupt(run string, q *runQueue, terms map[string]ptyd.Info, t target) (target, bool, error) {
 	m, err := store.Manifest(run)
 	if err != nil {
-		return t, false, errNoAgent
+		return t, false, markNotSent(errNoAgent)
 	}
 	engine := m.Profile.Engine
 	key := interruptKey(engine)
 	if key == "" {
-		return t, false, invalid("这个 CLI 不支持「打断并发送」，可以用「插话」或排队")
+		return t, false, markNotSent(invalid("这个 CLI 不支持「打断并发送」，可以用「插话」或排队"))
 	}
 	q.mu.Lock()
 	if q.switchingModel {
 		q.mu.Unlock()
-		return t, false, errHeld{modelSwitchHold}
+		return t, false, markNotSent(errHeld{modelSwitchHold})
 	}
 	if hold := nowHold(t); hold != "" {
 		q.mu.Unlock()
-		return t, false, errHeld{hold}
+		return t, false, markNotSent(errHeld{hold})
 	}
 	if q.interrupting {
 		q.mu.Unlock()
-		return t, false, errHeld{"上一条「打断并发送」还在进行，稍后再试"}
+		return t, false, markNotSent(errHeld{"上一条「打断并发送」还在进行，稍后再试"})
 	}
 	if t.view.State != state.Working || h.s.composerIdle(t.info.ID, m.Profile) {
 		q.mu.Unlock()
@@ -1359,7 +1469,7 @@ func (h *queueHub) interrupt(run string, q *runQueue, terms map[string]ptyd.Info
 	// Esc on a permission dialog declines the tool call (BG86-01).
 	if h.permissionShown(t) {
 		q.mu.Unlock()
-		return t, false, errDialog
+		return t, false, markNotSent(errDialog)
 	}
 	q.interrupting = true
 	err = h.s.writeAgentInput(t.info, []byte(key), true)
@@ -1369,7 +1479,7 @@ func (h *queueHub) interrupt(run string, q *runQueue, terms map[string]ptyd.Info
 		q.interrupting = false
 		q.mu.Unlock()
 		h.kick(run) // queued messages held back by the mark may go now
-		return t, false, err
+		return t, false, markMaybeSent(err)
 	}
 	if err != nil {
 		return fail(err)

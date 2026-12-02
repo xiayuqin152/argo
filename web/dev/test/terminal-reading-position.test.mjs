@@ -546,3 +546,43 @@ test('真实 Viewport 用户滚到底部取消恢复，回放输出同步保留�
   assert.equal(p.syncing, false);
   v.aligned(p.term.buffer.active.baseY);
 });
+
+test('CSI 3 J 清除新输出与顶部截断提示，并在回放期间保留 readBack 意图', async t => {
+  const f = fixture(t, { scrollback: 100, cols: 20, rows: 6 }), { p } = f;
+  await f.attach(lines(120));
+  p.term.scrollToTop();
+  await f.output(lines(10, 120));
+  f.flushFrames();
+  assert.equal(p.term.buffer.active.viewportY, 0);
+  assert.ok(p.term.buffer.active.baseY > 0);
+  assert.equal(p.newOut.hidden, false, '回看时有新输出提示');
+  assert.equal(p.topNote.hidden, false, '顶部满 scrollback 时显示更早输出提示');
+
+  await f.output('\x1b[3J');
+  f.flushFrames();
+  assert.equal(p.term.buffer.active.baseY, 0);
+  assert.equal(p.term.buffer.active.viewportY, 0);
+  assert.equal(p.newOut.hidden, true, 'CSI 3 J 后清除新输出提示');
+  assert.equal(p.topNote.hidden, true, 'CSI 3 J 后清除顶部截断提示');
+
+  await f.output(lines(15, 200));
+  f.flushFrames();
+  assert.ok(p.term.buffer.active.baseY > 0);
+  assert.equal(p.term.buffer.active.viewportY, p.term.buffer.active.baseY, 'CSI 3 J 后新输出恢复自动跟随');
+  assert.equal(p.newOut.hidden, true);
+
+  // 回放期间如果远端输出包含 CSI 3 J，不得误消费 pending readBack（_isHandlingScroll === false）。
+  const f2 = fixture(t, { scrollback: 100, cols: 20, rows: 6, batched: true });
+  await f2.attach(lines(120));
+  const v2 = await viewportFixture(t, { term: f2.p.term });
+  f2.p.term.scrollToLine(40); v2.flush();
+  const ready = [];
+  f2.p.blocks.feed = (data, done) => f2.p.write(data, () => ready.push(done));
+  f2.attachQueued(lines(30, 500) + '\x1b[3J' + lines(30, 600));
+  await f2.flush(); v2.flush();
+  assert.equal(f2.p.readBack, true, 'CSI 3 J 属于输出驱动，不取消待恢复的 readBack');
+  assert.equal(ready.length, 1);
+  ready[0](); v2.flush();
+  assert.equal(f2.p.readBack, false);
+  v2.aligned(0);
+});

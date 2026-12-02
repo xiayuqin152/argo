@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -360,5 +361,225 @@ func TestManualTailsSubDirNotRescannedWhenMtimeUnchanged(t *testing.T) {
 	snap3, ok := tails.Snapshot(ms)
 	if !ok || agentOf(snap3, "late") == nil {
 		t.Fatalf("subDir not rescanned after mtime changed: %v %+v", ok, snap3.Agents)
+	}
+}
+
+func TestManualTailsSnapshotMutationIsolation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s.jsonl")
+	session := filepath.Join(dir, "s")
+	runID := "wf_iso_1"
+	wfDir := filepath.Join(session, "subagents", "workflows", runID)
+	ts := func(sec int) string { return time.Date(2026, 11, 6, 9, 0, sec, 0, time.UTC).Format(time.RFC3339) }
+
+	writeLines(t, path,
+		claudePrompt(ts(0), "create tasks and workflow"),
+		claudeAssistant(ts(1), "tool_use",
+			object{"type": "tool_use", "id": "t1", "name": "TaskCreate", "input": object{"subject": "First task", "activeForm": "Doing first"}},
+			object{"type": "tool_use", "id": "t2", "name": "TaskCreate", "input": object{"subject": "Second task"}},
+			object{"type": "tool_use", "id": "tu2", "name": "TaskUpdate", "input": object{"taskId": "2", "addBlockedBy": []any{"1"}}},
+			object{"type": "tool_use", "id": "wf1", "name": "Workflow", "input": object{"script": testWorkflowScript}},
+		),
+		claudeRec("user", ts(2), object{"role": "user", "content": []any{
+			object{"type": "tool_result", "tool_use_id": "t1", "content": "Task #1 created"},
+			object{"type": "tool_result", "tool_use_id": "t2", "content": "Task #2 created"},
+			object{"type": "tool_result", "tool_use_id": "tu2", "content": "Updated task #2"},
+			object{"type": "tool_result", "tool_use_id": "wf1", "content": "launched"},
+		}}, object{"toolUseResult": object{"taskId": "tw1", "runId": runID}}),
+		claudeAssistant(ts(3), "end_turn", object{"type": "text", "text": "dispatched"}),
+	)
+	appendFile(t, filepath.Join(wfDir, "journal.jsonl"),
+		`{"type":"launched"}`+"\n"+`{"type":"started","key":"v2:k1","agentId":"wfa1","label":"facts:check","phase":"Facts"}`+"\n")
+	appendFile(t, filepath.Join(wfDir, "agent-wfa1.jsonl"),
+		jsonLine(t, object{"type": "user", "isSidechain": true, "agentId": "wfa1", "timestamp": ts(4), "uuid": "wu", "message": object{"role": "user", "content": "check"}}))
+
+	var tails ManualTails
+	t.Cleanup(tails.Close)
+	ms := ManualSession{Engine: "claude", ID: "s", Transcript: path}
+	if initSnap := waitManual(t, &tails, ms); len(initSnap.Workflows) != 1 || len(initSnap.Workflows[0].Phases) == 0 {
+		t.Fatalf("unexpected initial snapshot: workflows=%+v", initSnap.Workflows)
+	}
+	// Populate base.Tasks with BlockedBy and Entries to exercise snapshot() in-place slice cloning.
+	key := ms.Engine + "\x00" + ms.Transcript
+	tails.mu.Lock()
+	tails.tails[key].claude.base.Tasks = []model.Task{
+		{ID: "1", Title: "First task", Status: model.Pending},
+		{ID: "2", Title: "Second task", Status: model.Pending, BlockedBy: []string{"1"}, Entries: []model.Entry{{Role: "assistant", Text: "initial entry"}}},
+	}
+	tails.mu.Unlock()
+
+	snap1, ok := tails.Snapshot(ms)
+	if !ok || len(snap1.Tasks) != 2 || len(snap1.Tasks[1].BlockedBy) != 1 || len(snap1.Tasks[1].Entries) != 1 || len(snap1.Workflows) != 1 || len(snap1.Workflows[0].Phases) == 0 {
+		t.Fatalf("unexpected snapshot after task seed: ok=%v tasks=%+v workflows=%+v", ok, snap1.Tasks, snap1.Workflows)
+	}
+	origBlockedBy := snap1.Tasks[1].BlockedBy[0]
+	origEntryText := snap1.Tasks[1].Entries[0].Text
+	origPhase := snap1.Workflows[0].Phases[0]
+	origAgentName := snap1.Agents[0].Name
+
+	// Mutate every slice/field in snap1; next snapshot must remain pristine.
+	snap1.Agents[0].Name = "CORRUPTED"
+	snap1.Tasks[1].BlockedBy[0] = "999"
+	snap1.Tasks[1].Entries[0].Text = "CORRUPTED"
+	snap1.Workflows[0].Phases[0] = "CORRUPTED"
+
+	snap2, ok := tails.Snapshot(ms)
+	if !ok {
+		t.Fatal("second snapshot failed")
+	}
+	if snap2.Agents[0].Name != origAgentName {
+		t.Fatalf("agent name leaked mutation: got %q, want %q", snap2.Agents[0].Name, origAgentName)
+	}
+	if len(snap2.Tasks) != 2 || len(snap2.Tasks[1].BlockedBy) != 1 || snap2.Tasks[1].BlockedBy[0] != origBlockedBy {
+		t.Fatalf("task BlockedBy leaked mutation: %+v", snap2.Tasks)
+	}
+	if len(snap2.Tasks[1].Entries) != 1 || snap2.Tasks[1].Entries[0].Text != origEntryText {
+		t.Fatalf("task Entries leaked mutation: %+v", snap2.Tasks[1].Entries)
+	}
+	if len(snap2.Workflows) != 1 || len(snap2.Workflows[0].Phases) == 0 || snap2.Workflows[0].Phases[0] != origPhase {
+		t.Fatalf("workflow Phases leaked mutation: %+v", snap2.Workflows)
+	}
+
+	// Removing subagents dir clears cached wfRootMod/wfRunIDs while still settling known runs.
+	if err := os.RemoveAll(filepath.Join(session, "subagents")); err != nil {
+		t.Fatal(err)
+	}
+	snap3, ok := tails.Snapshot(ms)
+	if !ok || len(snap3.Workflows) != 1 || snap3.Workflows[0].ID != runID {
+		t.Fatalf("after subDir deletion: ok=%v workflows=%+v", ok, snap3.Workflows)
+	}
+
+	// Codex snapshot isolation and default clipped name.
+	codexPath := filepath.Join(dir, "rollout-iso.jsonl")
+	longID := "019a0000-0000-7000-8000-000000000099"
+	writeLines(t, codexPath,
+		codexMeta(longID, "", ""),
+		native("event_msg", object{"type": "task_started", "turn_id": "t1"}, 1),
+	)
+	cs := ManualSession{Engine: "codex", ID: longID, Transcript: codexPath}
+	csnap1 := waitManual(t, &tails, cs)
+	if len(csnap1.Agents) != 1 || csnap1.Agents[0].Name == "" {
+		t.Fatalf("codex snap1 = %+v", csnap1.Agents)
+	}
+	origCodexName := csnap1.Agents[0].Name
+	csnap1.Agents[0].Name = "CORRUPTED"
+	csnap2, ok := tails.Snapshot(cs)
+	if !ok || len(csnap2.Agents) != 1 || csnap2.Agents[0].Name != origCodexName {
+		t.Fatalf("codex snapshot leaked mutation: ok=%v agents=%+v", ok, csnap2.Agents)
+	}
+}
+
+func TestManualTailsReadsNoSubagentDirWorkflowSummary(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s.jsonl")
+	session := filepath.Join(dir, "s")
+	runID := "wf_nosub_1"
+	ts := func(sec int) string { return time.Date(2026, 11, 6, 9, 30, sec, 0, time.UTC).Format(time.RFC3339) }
+
+	writeLines(t, path,
+		claudePrompt(ts(0), "run no-subagent workflow"),
+		claudeAssistant(ts(1), "tool_use", object{"type": "tool_use", "id": "wf1", "name": "Workflow", "input": object{"script": testWorkflowScript}}),
+		claudeRec("user", ts(2), object{"role": "user", "content": []any{
+			object{"type": "tool_result", "tool_use_id": "wf1", "content": "Workflow launched. Run ID: " + runID},
+		}}, object{"toolUseResult": object{"taskId": "tw1", "runId": runID}}),
+		claudeAssistant(ts(3), "end_turn", object{"type": "text", "text": "started"}),
+	)
+	// No subagents/ directory exists at all — only workflows/<runID>.json.
+	appendFile(t, filepath.Join(session, "workflows", runID+".json"),
+		jsonLine(t, object{"runId": runID, "workflowName": "empty-trace-analyzability", "status": "failed", "taskId": "tw1"}))
+
+	var tails ManualTails
+	t.Cleanup(tails.Close)
+	ms := ManualSession{Engine: "claude", ID: "s", Transcript: path}
+	snap := waitManual(t, &tails, ms)
+	if len(snap.Workflows) != 1 || snap.Workflows[0].ID != runID || snap.Workflows[0].Status != "failed" {
+		t.Fatalf("no-subagent-dir manual workflow = %+v, want failed", snap.Workflows)
+	}
+}
+
+type panicReader struct{}
+
+func (panicReader) Read([]byte) (int, error) {
+	panic("injected manual reader panic")
+}
+
+func TestManualTailsPanicSafety(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s.jsonl")
+	ts := func(sec int) string { return time.Date(2026, 11, 6, 10, 0, sec, 0, time.UTC).Format(time.RFC3339) }
+	writeLines(t, path, claudePrompt(ts(0), "hi"), claudeText(ts(1)))
+
+	var tails ManualTails
+	t.Cleanup(tails.Close)
+	ms := ManualSession{Engine: "claude", ID: "s", Transcript: path}
+	if snap := waitManual(t, &tails, ms); len(snap.Agents) != 1 {
+		t.Fatalf("cold snapshot failed: %+v", snap.Agents)
+	}
+
+	// Trigger a panic on the next synchronous warm read; it must propagate and
+	// release tail.loading/tail.cancel cleanly.
+	appendFile(t, path, jsonLine(t, claudePrompt(ts(2), "next")))
+	tails.reader = func(context.Context, *os.File) io.Reader { return panicReader{} }
+	panicked := false
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				panicked = true
+			}
+		}()
+		tails.Snapshot(ms)
+	}()
+	if !panicked {
+		t.Fatal("expected reader panic to propagate")
+	}
+
+	// Restore normal reader; subsequent Snapshot must not stay stuck in loading=true.
+	tails.reader = nil
+	snap, ok := tails.Snapshot(ms)
+	if !ok || len(snap.Agents) != 1 || snap.Agents[0].Status != model.Active {
+		t.Fatalf("snapshot after recovered panic: ok=%v agents=%+v", ok, snap.Agents)
+	}
+}
+
+func TestManualTailsManySubagents(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s.jsonl")
+	session := filepath.Join(dir, "s")
+	subDir := filepath.Join(session, "subagents")
+	ts := func(sec int) string { return time.Date(2026, 11, 6, 11, 0, sec, 0, time.UTC).Format(time.RFC3339) }
+
+	writeLines(t, path, claudePrompt(ts(0), "fan out"), claudeAssistant(ts(1), "end_turn", object{"type": "text", "text": "ok"}))
+	const numSubs = 55
+	for i := range numSubs {
+		id := fmt.Sprintf("sub-%03d", i)
+		appendFile(t, filepath.Join(subDir, "agent-"+id+".jsonl"),
+			jsonLine(t, object{"type": "user", "isSidechain": true, "agentId": id, "timestamp": ts(2 + i), "uuid": "u-" + id, "message": object{"role": "user", "content": "work"}}))
+		appendFile(t, filepath.Join(subDir, "agent-"+id+".meta.json"),
+			fmt.Sprintf(`{"description":"Worker %03d","agentType":"explorer"}`, i))
+	}
+
+	var tails ManualTails
+	t.Cleanup(tails.Close)
+	ms := ManualSession{Engine: "claude", ID: "s", Transcript: path}
+	snap := waitManual(t, &tails, ms)
+	if len(snap.Agents) != numSubs+1 {
+		t.Fatalf("got %d agents, want %d", len(snap.Agents), numSubs+1)
+	}
+	for i := range numSubs {
+		id := fmt.Sprintf("sub-%03d", i)
+		a := agentOf(snap, id)
+		if a == nil || a.Name != fmt.Sprintf("Worker %03d", i) || a.Kind != "explorer" {
+			t.Fatalf("subagent %s = %+v", id, a)
+		}
+	}
+
+	// Warm incremental poll with all 55 subagents remains consistent.
+	snap2, ok := tails.Snapshot(ms)
+	if !ok || len(snap2.Agents) != numSubs+1 {
+		t.Fatalf("warm poll got ok=%v agents=%d", ok, len(snap2.Agents))
 	}
 }

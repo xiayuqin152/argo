@@ -180,6 +180,10 @@ func (t *Tracker) Update(raw Result, now time.Time) View {
 	case t.shown.State == "":
 		t.show(raw, raw.At)
 	case raw.State == t.shown.State:
+		if raw.State != Working && raw.At.After(t.shown.At) {
+			t.shown.At = raw.At
+			t.since = latest(raw.At, t.since)
+		}
 		t.shown.Interrupted, t.shown.Upstream, t.shown.Quota, t.shown.ResetsAt = raw.Interrupted, raw.Upstream, raw.Quota, raw.ResetsAt
 		t.shown.FailKind, t.shown.FailNote = raw.FailKind, raw.FailNote
 		t.shown.Background = raw.Background
@@ -236,11 +240,11 @@ func Text(r Result) string {
 		}
 		return "出错"
 	}
-	if r.Interrupted {
-		return "已中断"
-	}
 	if r.Background > 0 {
 		return fmt.Sprintf("回合结束 · 后台 %d 个命令运行中", r.Background)
+	}
+	if r.Interrupted {
+		return "已中断"
 	}
 	if r.At.IsZero() {
 		return "空闲"

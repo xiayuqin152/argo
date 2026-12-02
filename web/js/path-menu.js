@@ -105,7 +105,7 @@ export function openPathMenu(file, ev, route, focusTerminal) {
   // Escape and the menu's own actions give the keyboard back to the terminal.
   el._restore = (reason) => {
     if ((reason === 'escape' || reason === 'action') && focusTerminal) { try { focusTerminal(); return; } catch { /* closed */ } }
-    if (reason === 'outside') base?.();
+    base?.(reason);
   };
 }
 

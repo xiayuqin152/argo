@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"reflect"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"loom/internal/agent/model"
 	"loom/internal/redact"
@@ -125,6 +127,428 @@ type streamResult struct {
 	EmptySearches int
 }
 
+// streamRawJSON aliases a JSON value inside the current line buffer without
+// copying. Slices MUST NOT outlive the current readStream loop iteration.
+type streamRawJSON []byte
+
+func (m *streamRawJSON) UnmarshalJSON(data []byte) error {
+	*m = data
+	return nil
+}
+
+func firstJSONByte(b streamRawJSON) byte {
+	for _, c := range b {
+		switch c {
+		case ' ', '\t', '\r', '\n':
+			continue
+		default:
+			return c
+		}
+	}
+	return 0
+}
+
+var streamSearchCountKey = []byte("searchCount")
+
+type streamEventWire struct {
+	Type               string        `json:"type"`
+	ParentToolUseID    string        `json:"parent_tool_use_id"`
+	SessionID          string        `json:"session_id"`
+	Timestamp          string        `json:"timestamp"`
+	Result             string        `json:"result"`
+	Subtype            string        `json:"subtype"`
+	IsError            bool          `json:"is_error"`
+	IsAPIErrorMessage  bool          `json:"isApiErrorMessage"`
+	ThreadID           string        `json:"thread_id"`
+	Message            streamRawJSON `json:"message"`
+	Error              streamRawJSON `json:"error"`
+	Item               streamRawJSON `json:"item"`
+	ToolUseResult      streamRawJSON `json:"toolUseResult"`
+	ToolUseResultSnake streamRawJSON `json:"tool_use_result"`
+}
+
+type streamMessageWire struct {
+	Role    string        `json:"role"`
+	Content streamRawJSON `json:"content"`
+}
+
+type streamContentPartWire struct {
+	Type      string        `json:"type"`
+	ID        string        `json:"id"`
+	Name      string        `json:"name"`
+	Input     streamRawJSON `json:"input"`
+	ToolUseID string        `json:"tool_use_id"`
+	IsError   bool          `json:"is_error"`
+	Text      string        `json:"text"`
+}
+
+type streamBashInputWire struct {
+	Command         string `json:"command"`
+	RunInBackground bool   `json:"run_in_background"`
+}
+
+type streamCodexItemWire struct {
+	Type     string        `json:"type"`
+	ID       string        `json:"id"`
+	Message  string        `json:"message"`
+	Text     streamRawJSON `json:"text"`
+	Command  streamRawJSON `json:"command"`
+	Cwd      string        `json:"cwd"`
+	Duration streamRawJSON `json:"duration"`
+	ExitCode *float64      `json:"exit_code"`
+	Status   string        `json:"status"`
+}
+
+type streamCodexDurationWire struct {
+	Secs  float64 `json:"secs"`
+	Nanos float64 `json:"nanos"`
+}
+
+type streamSearchCountWire struct {
+	SearchCount *float64 `json:"searchCount"`
+}
+
+type streamErrorObjWire struct {
+	Message string `json:"message"`
+}
+
+type streamDecodedBash struct {
+	partIdx    int
+	command    string
+	background bool
+}
+
+type streamLineDecoder struct {
+	ev           streamEventWire
+	msg          streamMessageWire
+	hasMsg       bool
+	msgHasText   bool
+	msgText      string
+	parts        []streamContentPartWire
+	bashCmds     []streamDecodedBash
+	item         streamCodexItemWire
+	hasItem      bool
+	codexCmd     model.Command
+	hasAgentText bool
+	agentText    string
+	errObj       streamErrorObjWire
+	errText      string
+	emptySearch  bool
+}
+
+func (d *streamLineDecoder) reset() {
+	d.ev = streamEventWire{}
+	d.msg = streamMessageWire{}
+	d.hasMsg = false
+	d.msgHasText = false
+	d.msgText = ""
+	clear(d.parts)
+	d.parts = d.parts[:0]
+	clear(d.bashCmds)
+	d.bashCmds = d.bashCmds[:0]
+	d.item = streamCodexItemWire{}
+	d.hasItem = false
+	d.codexCmd = model.Command{}
+	d.hasAgentText = false
+	d.agentText = ""
+	d.errObj = streamErrorObjWire{}
+	d.errText = ""
+	d.emptySearch = false
+}
+
+// decode parses one JSONL line into d without mutating streamResult.
+// A *json.UnmarshalTypeError signals the caller to fall back to the untyped
+// object path; any other error is a JSON syntax error.
+func (d *streamLineDecoder) decode(line []byte, engine string) error {
+	d.reset()
+	if err := json.Unmarshal(line, &d.ev); err != nil {
+		return err
+	}
+	switch engine {
+	case "claude":
+		// WebSearch empty-search tracking runs on subagent records too.
+		var wsRaw streamRawJSON
+		if firstJSONByte(d.ev.ToolUseResult) == '{' {
+			wsRaw = d.ev.ToolUseResult
+		} else if firstJSONByte(d.ev.ToolUseResultSnake) == '{' {
+			wsRaw = d.ev.ToolUseResultSnake
+		}
+		if len(wsRaw) > 0 && bytes.Contains(wsRaw, streamSearchCountKey) {
+			var sc streamSearchCountWire
+			if err := json.Unmarshal(wsRaw, &sc); err != nil {
+				return err
+			}
+			if sc.SearchCount != nil && !(*sc.SearchCount > 0) {
+				d.emptySearch = true
+			}
+		}
+		if d.ev.ParentToolUseID != "" || (d.ev.Type != "assistant" && d.ev.Type != "user") {
+			return nil
+		}
+		if firstJSONByte(d.ev.Message) != '{' {
+			return nil
+		}
+		if err := json.Unmarshal(d.ev.Message, &d.msg); err != nil {
+			return err
+		}
+		d.hasMsg = true
+		switch firstJSONByte(d.msg.Content) {
+		case '"':
+			if d.ev.Type == "assistant" && !d.ev.IsAPIErrorMessage && (d.msg.Role == "" || d.msg.Role == "assistant") {
+				if err := json.Unmarshal(d.msg.Content, &d.msgText); err != nil {
+					return err
+				}
+				d.msgHasText = true
+			}
+		case '[':
+			if err := json.Unmarshal(d.msg.Content, &d.parts); err != nil {
+				return err
+			}
+			if d.ev.Type == "assistant" {
+				for i := range d.parts {
+					p := &d.parts[i]
+					if p.Type == "tool_use" && p.Name == "Bash" && firstJSONByte(p.Input) == '{' {
+						var in streamBashInputWire
+						if err := json.Unmarshal(p.Input, &in); err != nil {
+							return err
+						}
+						if in.Command != "" {
+							d.bashCmds = append(d.bashCmds, streamDecodedBash{
+								partIdx:    i,
+								command:    in.Command,
+								background: in.RunInBackground,
+							})
+						}
+					}
+				}
+			}
+		}
+	case "codex":
+		if d.ev.ParentToolUseID != "" {
+			return nil
+		}
+		switch d.ev.Type {
+		case "turn.failed":
+			if firstJSONByte(d.ev.Error) == '{' {
+				if err := json.Unmarshal(d.ev.Error, &d.errObj); err != nil {
+					return err
+				}
+			}
+		case "error":
+			if firstJSONByte(d.ev.Message) == '"' {
+				if err := json.Unmarshal(d.ev.Message, &d.errText); err != nil {
+					return err
+				}
+			}
+		case "item.completed":
+			if firstJSONByte(d.ev.Item) != '{' {
+				return nil
+			}
+			if err := json.Unmarshal(d.ev.Item, &d.item); err != nil {
+				return err
+			}
+			d.hasItem = true
+			switch d.item.Type {
+			case "command_execution":
+				var cmdText string
+				switch firstJSONByte(d.item.Command) {
+				case '"':
+					var s string
+					if err := json.Unmarshal(d.item.Command, &s); err != nil {
+						return err
+					}
+					if s != "" {
+						cmdText = codexScriptString(s)
+					}
+				case '[':
+					var parts []string
+					if err := json.Unmarshal(d.item.Command, &parts); err != nil {
+						return err
+					}
+					if len(parts) == 3 && (parts[1] == "-lc" || parts[1] == "-c") {
+						cmdText = parts[2]
+					} else {
+						cmdText = strings.Join(parts, " ")
+					}
+				}
+				cwd := d.item.Cwd
+				if cwd != "" {
+					if u, err := url.Parse(cwd); err == nil && u.Scheme == "file" {
+						cwd = u.Path
+					}
+				}
+				var dur time.Duration
+				if firstJSONByte(d.item.Duration) == '{' {
+					var dw streamCodexDurationWire
+					if err := json.Unmarshal(d.item.Duration, &dw); err != nil {
+						return err
+					}
+					dur = time.Duration(dw.Secs)*time.Second + time.Duration(dw.Nanos)
+				}
+				var exitCode *int
+				if d.item.ExitCode != nil {
+					code := int(*d.item.ExitCode)
+					exitCode = &code
+				}
+				failed := exitCode != nil && *exitCode != 0 || d.item.Status == "failed"
+				d.codexCmd = model.Command{
+					ID:       d.item.ID,
+					Command:  cmdText,
+					Cwd:      cwd,
+					Started:  time.Time{}.Add(-dur),
+					Duration: dur,
+					ExitCode: exitCode,
+					Done:     true,
+					Failed:   failed,
+				}
+			case "agent_message":
+				if !d.ev.IsAPIErrorMessage {
+					d.hasAgentText = true
+					if firstJSONByte(d.item.Text) == '"' {
+						if err := json.Unmarshal(d.item.Text, &d.agentText); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (d *streamLineDecoder) apply(engine string, session *string, r *streamResult) {
+	if d.ev.ParentToolUseID == "" {
+		switch engine {
+		case "claude":
+			if d.ev.SessionID != "" {
+				r.Session = d.ev.SessionID
+			}
+			if d.ev.Type == "result" {
+				r.Found = true
+				r.Result = d.ev.Result
+				r.IsError = d.ev.IsError
+				if r.IsError {
+					r.Errors = append(r.Errors, firstNonEmpty(r.Result, d.ev.Subtype))
+				}
+			}
+		case "codex":
+			switch d.ev.Type {
+			case "thread.started":
+				r.Session = d.ev.ThreadID
+			case "turn.completed":
+				r.Found, r.IsError = true, false
+			case "turn.failed":
+				r.Found, r.IsError = true, true
+				r.Errors = append(r.Errors, d.errObj.Message)
+			case "error":
+				r.IsError = true
+				r.Errors = append(r.Errors, d.errText)
+			case "item.completed":
+				if d.hasItem && d.item.Type == "error" {
+					r.Errors = append(r.Errors, d.item.Message)
+				}
+			}
+		}
+	}
+	if r.source.accepts(*session, r.Session) {
+		if r.Session != "" {
+			*session = r.Session
+		}
+		switch engine {
+		case "claude":
+			if d.ev.ParentToolUseID == "" && len(d.parts) > 0 {
+				var at time.Time
+				atParsed := false
+				getAt := func() time.Time {
+					if !atParsed {
+						at, _ = time.Parse(time.RFC3339Nano, d.ev.Timestamp)
+						atParsed = true
+					}
+					return at
+				}
+				bi := 0
+				for i := range d.parts {
+					p := &d.parts[i]
+					if d.ev.Type == "assistant" && p.Type == "tool_use" {
+						r.Tools.Tools++
+						if bi < len(d.bashCmds) && d.bashCmds[bi].partIdx == i {
+							bc := d.bashCmds[bi]
+							bi++
+							r.Tools.addClaudeBash(model.Command{
+								ID:         p.ID,
+								Command:    bc.command,
+								Started:    getAt(),
+								Background: bc.background,
+							})
+						}
+					} else if d.ev.Type == "user" && p.Type == "tool_result" {
+						r.Tools.Tools++
+						if idx, ok := r.Tools.cmdIndex[p.ToolUseID]; ok && idx >= 0 {
+							r.Tools.endClaudeBash(p.ToolUseID, p.IsError, getAt())
+						}
+					}
+				}
+			}
+			if d.emptySearch {
+				r.EmptySearches++
+			}
+		case "codex":
+			if d.ev.ParentToolUseID == "" && d.ev.Type == "item.completed" && d.hasItem {
+				switch d.item.Type {
+				case "file_change", "mcp_tool_call", "web_search":
+					r.Tools.Tools++
+				case "command_execution":
+					r.Tools.Tools++
+					r.Tools.Commands = append(r.Tools.Commands, d.codexCmd)
+				}
+			}
+		}
+	}
+	if d.ev.ParentToolUseID == "" && !d.ev.IsAPIErrorMessage {
+		switch engine {
+		case "claude":
+			if d.ev.Type == "assistant" && d.hasMsg && (d.msg.Role == "" || d.msg.Role == "assistant") {
+				if d.msgHasText {
+					r.Assistant = append(r.Assistant, d.msgText)
+				} else {
+					for i := range d.parts {
+						if d.parts[i].Type == "text" {
+							r.Assistant = append(r.Assistant, d.parts[i].Text)
+						}
+					}
+				}
+			}
+		case "codex":
+			if d.ev.Type == "item.completed" && d.hasAgentText {
+				r.Assistant = append(r.Assistant, d.agentText)
+			}
+		}
+	}
+}
+
+func readStreamLineObject(line []byte, engine string, session *string, r *streamResult, raw *bytes.Buffer) {
+	var o object
+	if json.Unmarshal(line, &o) != nil {
+		if raw.Len() < 1<<20 {
+			raw.Write(line)
+		}
+		return
+	}
+	r.apply(o, engine)
+	if r.source.accepts(*session, r.Session) {
+		if r.Session != "" {
+			*session = r.Session
+		}
+		r.Tools.apply(o, engine)
+		if ran, known := webSearchRan(o); engine == "claude" && known && !ran {
+			r.EmptySearches++
+		}
+	}
+	for _, part := range taskAssistantTexts(o, engine) {
+		r.Assistant = append(r.Assistant, part.Text)
+	}
+}
+
 // readStream scans a task's events.jsonl (Claude stream-json or codex exec
 // --json). Command evidence uses the same session boundary as live receipts;
 // raw diagnostics and native failures remain available across that boundary.
@@ -137,28 +561,31 @@ func readStream(path, engine, session string) (streamResult, error) {
 	defer f.Close()
 	var raw bytes.Buffer
 	reader := bufio.NewReaderSize(f, 64<<10)
+	var long []byte
+	var dec streamLineDecoder
 	for {
-		line, err := reader.ReadBytes('\n')
+		frag, err := reader.ReadSlice('\n')
+		var line []byte
+		if errors.Is(err, bufio.ErrBufferFull) {
+			long = append(long[:0], frag...)
+			for errors.Is(err, bufio.ErrBufferFull) {
+				frag, err = reader.ReadSlice('\n')
+				long = append(long, frag...)
+			}
+			line = long
+		} else {
+			line = frag
+		}
 		if len(bytes.TrimSpace(line)) > 0 {
-			var o object
-			if json.Unmarshal(line, &o) != nil {
-				if raw.Len() < 1<<20 {
+			if decErr := dec.decode(line, engine); decErr != nil {
+				var typeErr *json.UnmarshalTypeError
+				if errors.As(decErr, &typeErr) {
+					readStreamLineObject(line, engine, &session, &r, &raw)
+				} else if raw.Len() < 1<<20 {
 					raw.Write(line)
 				}
 			} else {
-				r.apply(o, engine)
-				if r.source.accepts(session, r.Session) {
-					if r.Session != "" {
-						session = r.Session
-					}
-					r.Tools.apply(o, engine)
-					if ran, known := webSearchRan(o); engine == "claude" && known && !ran {
-						r.EmptySearches++
-					}
-				}
-				for _, part := range taskAssistantTexts(o, engine) {
-					r.Assistant = append(r.Assistant, part.Text)
-				}
+				dec.apply(engine, &session, &r)
 			}
 		}
 		if err == io.EOF {

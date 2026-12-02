@@ -14,20 +14,22 @@ export function sameSource(term, stamp) {
   return now.every((value, i) => value === stamp[i]);
 }
 
-function readRow(term, y) {
+const NON_ASCII = /[^\x20-\x7e]/;
+
+function readRow(term, y, reusable) {
   const buffer = term.buffer.active, line = buffer.getLine(y);
   const span = buffer.type === 'normal' ? lineSpan(buffer, line) : term.cols;
   const text = line.translateToString(false, 0, span);
   const cells = [];
   // ASCII cells are implicit. Keep only wide tails, surrogate pairs and
   // combining sequences, without a per-character retained object graph.
-  if (/[^\x20-\x7e]/.test(text)) {
+  if (NON_ASCII.test(text)) {
     for (let x = 0; x < span; x++) {
-      const cell = line.getCell(x), chars = cell.getChars(), width = cell.getWidth();
+      const cell = line.getCell(x, reusable), chars = cell.getChars(), width = cell.getWidth();
       if (width !== 1 || (chars && (chars.length !== 1 || chars.charCodeAt(0) > 126))) cells.push(x, chars, width);
     }
   }
-  return { text, cells, span, isWrapped: line.isWrapped, empty: line.getCell(span - 1)?.getCode() === 0 };
+  return { text, cells, span, isWrapped: line.isWrapped, empty: line.getCell(span - 1, reusable)?.getCode() === 0 };
 }
 
 function snapshot(term, getRow) {
@@ -52,7 +54,10 @@ function snapshot(term, getRow) {
   return { cols: term.cols, height: term.rows, baseY: buffer.baseY, rows, wrapped, lastEmpty, empty, spans, cells };
 }
 
-export function readSearchBuffer(term) { return snapshot(term, y => readRow(term, y)); }
+export function readSearchBuffer(term) {
+  const reusable = term.buffer.active.getNullCell?.();
+  return snapshot(term, y => readRow(term, y, reusable));
+}
 
 // One live source subscription per terminal, shared by the addon and temporary
 // workspace reveal. clear/reset have no sufficient public mutation event;
@@ -195,10 +200,11 @@ export class SearchBufferReader {
       for (let y = 0; y < this.length; y++) this.dirty.add(this.base + y);
     }
     const rows = [];
+    const reusable = this.dirty.size ? this.term.buffer.active.getNullCell?.() : undefined;
     for (const key of this.dirty) {
       const y = key - this.base;
       if (y < 0 || y >= this.length) continue;
-      const row = readRow(this.term, y);
+      const row = readRow(this.term, y, reusable);
       this.rows.set(key, row);
       rows.push([y, row]);
     }

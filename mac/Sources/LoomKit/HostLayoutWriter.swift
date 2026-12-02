@@ -1,5 +1,10 @@
 import Dispatch
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Writes the page's layout saves to the host's snapshot file off the main
 /// thread. The page saves on every sidebar click and every sash drag; the
@@ -44,10 +49,60 @@ public final class HostLayoutWriter: @unchecked Sendable {
 
     // Confined to `queue`.
     private enum FailedSave: Hashable { case workspace(String), replacement }
+    private struct FileStat: Equatable {
+        let dev: Int64
+        let ino: UInt64
+        let size: Int64
+        let mode: UInt32
+        let uid: UInt32
+        let gid: UInt32
+        let mtimeSec: Int64
+        let mtimeNsec: Int64
+        let ctimeSec: Int64
+        let ctimeNsec: Int64
+    }
+    private struct Draft {
+        var savedAt: Int
+        var lastWs: String?
+        var workspaces: [String: Any]
+
+        init(_ record: [String: Any]?) {
+            self.savedAt = max(0, HostLayoutSanitizer.int(record?["savedAt"]) ?? 0)
+            self.lastWs = record?["lastWs"] as? String
+            self.workspaces = (record?["workspaces"] as? [String: Any]) ?? [:]
+        }
+
+        mutating func apply(savedAt: Int, lastWs: String?, changed: [String: Any]) {
+            for (key, record) in changed { workspaces[key] = record }
+            self.savedAt = max(self.savedAt, max(0, savedAt))
+            if let lastWs, !lastWs.isEmpty, lastWs.count <= 200 {
+                self.lastWs = lastWs
+            }
+        }
+
+        func snapshot(hostID: UUID) -> [String: Any] {
+            var out: [String: Any] = [
+                "version": HostLayoutStore.version,
+                "hostID": hostID.uuidString.lowercased(),
+                "savedAt": savedAt,
+                "workspaces": workspaces,
+            ]
+            if let lastWs { out["lastWs"] = lastWs }
+            return out
+        }
+    }
+    private struct CachedSnapshot {
+        var draft: Draft
+        var stat: FileStat
+    }
+
     private var failures: [UUID: Set<FailedSave>] = [:]
-    private var work: [UUID: [String: Any]] = [:]
+    private var work: [UUID: Draft] = [:]
+    private var cached: [UUID: CachedSnapshot] = [:]
     /// Writes to disk so far (tests read it to see that a backlog is one write).
     private(set) var writes = 0
+    /// Validated snapshot cache hits so far (tests read it to see disk reads skipped).
+    private(set) var cacheHits = 0
 
     /// `onFailure` and every barrier completion run on `callbackQueue` (the main queue in the app).
     /// Page-state writes (`savePageState`) go through the same queue, so a
@@ -104,6 +159,45 @@ public final class HostLayoutWriter: @unchecked Sendable {
         }
     }
 
+    private func fileStat(for host: UUID) -> FileStat? {
+        #if canImport(Darwin) || canImport(Glibc)
+        var st = stat()
+        guard lstat(store.fileURL(host).path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        #if canImport(Darwin)
+        let mtime = st.st_mtimespec
+        let ctime = st.st_ctimespec
+        #else
+        let mtime = st.st_mtim
+        let ctime = st.st_ctim
+        #endif
+        return FileStat(
+            dev: Int64(truncatingIfNeeded: st.st_dev),
+            ino: UInt64(truncatingIfNeeded: st.st_ino),
+            size: Int64(truncatingIfNeeded: st.st_size),
+            mode: UInt32(truncatingIfNeeded: st.st_mode),
+            uid: UInt32(truncatingIfNeeded: st.st_uid),
+            gid: UInt32(truncatingIfNeeded: st.st_gid),
+            mtimeSec: Int64(truncatingIfNeeded: mtime.tv_sec),
+            mtimeNsec: Int64(truncatingIfNeeded: mtime.tv_nsec),
+            ctimeSec: Int64(truncatingIfNeeded: ctime.tv_sec),
+            ctimeNsec: Int64(truncatingIfNeeded: ctime.tv_nsec)
+        )
+        #else
+        return nil
+        #endif
+    }
+
+    private static func fits(_ workspaces: [String: Any], adding changed: [String: Any]) -> Bool {
+        var total = workspaces.count
+        if total + changed.count <= HostLayoutStore.maxWorkspaces { return true }
+        for key in changed.keys where workspaces[key] == nil {
+            total += 1
+            if total > HostLayoutStore.maxWorkspaces { return false }
+        }
+        return total <= HostLayoutStore.maxWorkspaces
+    }
+
     private func run(_ items: [Item]) {
         var dirty = Set<UUID>()
         var dirtyWorkspaces: [UUID: Set<FailedSave>] = [:]
@@ -122,12 +216,18 @@ public final class HostLayoutWriter: @unchecked Sendable {
             }
             pageWrites.removeAll()
             for host in dirty {
-                guard let merged = work[host] else { continue }
+                guard let draft = work.removeValue(forKey: host) else { continue }
+                let merged = draft.snapshot(hostID: host)
                 if store.write(merged, hostID: host) {
                     writes += 1
                     cleared(host, dirtyWorkspaces[host] ?? [])
+                    if let stat = fileStat(for: host) {
+                        cached[host] = CachedSnapshot(draft: draft, stat: stat)
+                    } else {
+                        cached[host] = nil
+                    }
                 } else {
-                    work[host] = nil
+                    cached[host] = nil
                     let affected = dirtyWorkspaces[host] ?? []
                     failed(host, affected.isEmpty ? [.replacement] : affected)
                 }
@@ -147,15 +247,48 @@ public final class HostLayoutWriter: @unchecked Sendable {
                 if merge {
                     let keys = (payload.value["workspaces"] as? [String: Any]).map { Set($0.keys.map { FailedSave.workspace($0) }) } ?? []
                     let affected: Set<FailedSave> = keys.isEmpty ? [.replacement] : keys
-                    let base = work[host] ?? store.record(hostID: host)
-                    guard let merged = HostLayoutSanitizer.merged(base, with: payload.value, hostID: host.uuidString.lowercased()) else {
+                    let hostID = host.uuidString.lowercased()
+                    guard HostLayoutSanitizer.int(payload.value["version"]) == HostLayoutStore.version,
+                          let got = payload.value["hostID"] as? String,
+                          got.lowercased() == hostID,
+                          let savedAt = HostLayoutSanitizer.int(payload.value["savedAt"]),
+                          let incoming = payload.value["workspaces"] as? [String: Any],
+                          let changed = HostLayoutSanitizer.records(incoming) else {
                         // Persist earlier valid queued changes before reporting
                         // this later invalid save; neither may hide the other.
                         flush()
                         failed(host, affected)
                         continue
                     }
-                    work[host] = merged
+                    let lastWs = payload.value["lastWs"] as? String
+                    var draft: Draft
+                    if work[host] != nil {
+                        guard Self.fits(work[host]!.workspaces, adding: changed) else {
+                            flush()
+                            failed(host, affected)
+                            continue
+                        }
+                        draft = work.removeValue(forKey: host)!
+                    } else if let stat = cached[host]?.stat, let currentStat = fileStat(for: host), stat == currentStat {
+                        cacheHits += 1
+                        guard Self.fits(cached[host]!.draft.workspaces, adding: changed) else {
+                            flush()
+                            failed(host, affected)
+                            continue
+                        }
+                        draft = cached.removeValue(forKey: host)!.draft
+                    } else {
+                        cached[host] = nil
+                        let loaded = Draft(store.record(hostID: host))
+                        guard Self.fits(loaded.workspaces, adding: changed) else {
+                            flush()
+                            failed(host, affected)
+                            continue
+                        }
+                        draft = loaded
+                    }
+                    draft.apply(savedAt: savedAt, lastWs: lastWs, changed: changed)
+                    work[host] = draft
                     dirty.insert(host)
                     dirtyWorkspaces[host, default: []].formUnion(keys)
                 } else {
@@ -163,6 +296,7 @@ public final class HostLayoutWriter: @unchecked Sendable {
                     // be rejected, so an invalid later save cannot discard them.
                     flush()
                     work[host] = nil
+                    cached[host] = nil
                     if store.save(hostID: host, snapshot: payload.value) {
                         writes += 1
                         failures[host] = nil

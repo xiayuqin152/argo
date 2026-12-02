@@ -144,7 +144,7 @@ func (s *Service) Relocate() {
 	}
 	next := s.nextAfter(s.opts.Now())
 	s.state.NextPlan = &next
-	if err := s.persistLocked(); err != nil {
+	if err := s.persistStateLocked(); err != nil {
 		s.opts.Logf("digest: 保存调度状态失败：%v", err)
 	}
 }
@@ -198,36 +198,45 @@ func (s *Service) tick(now time.Time, startup bool) {
 		if s.state.NextPlan == nil {
 			next := s.nextAfter(now)
 			s.state.NextPlan = &next
-			if err := s.persistLocked(); err != nil {
+			if err := s.persistStateLocked(); err != nil {
 				s.opts.Logf("digest: 保存调度状态失败：%v", err)
 			}
 			s.mu.Unlock()
 			return
 		}
-		if s.state.NextPlan.After(now) {
+		dirty := false
+		var plan time.Time
+		sendDue := false
+		for {
+			if s.state.NextPlan.After(now) {
+				break
+			}
+			plan = *s.state.NextPlan
+			// Already handled for this exact plan: a restart in the same minute
+			// must not send twice.
+			if s.state.LastSentPlan != nil && plan.Equal(*s.state.LastSentPlan) {
+				s.advanceLocked()
+				dirty = true
+				continue
+			}
+			if startup || now.Sub(plan) > s.opts.Grace {
+				s.state.Missed = appendMissed(s.state.Missed, plan)
+				s.state.LastSkipped = "missed"
+				s.advanceLocked()
+				dirty = true
+				continue
+			}
+			sendDue = true
+			break
+		}
+		if dirty {
+			if err := s.persistStateLocked(); err != nil {
+				s.opts.Logf("digest: 保存调度状态失败：%v", err)
+			}
+		}
+		if !sendDue {
 			s.mu.Unlock()
 			return
-		}
-		plan := *s.state.NextPlan
-		// Already handled for this exact plan: a restart in the same minute
-		// must not send twice.
-		if s.state.LastSentPlan != nil && plan.Equal(*s.state.LastSentPlan) {
-			s.advanceLocked()
-			if err := s.persistLocked(); err != nil {
-				s.opts.Logf("digest: 保存调度状态失败：%v", err)
-			}
-			s.mu.Unlock()
-			continue
-		}
-		if startup || now.Sub(plan) > s.opts.Grace {
-			s.state.Missed = appendMissed(s.state.Missed, plan)
-			s.state.LastSkipped = "missed"
-			s.advanceLocked()
-			if err := s.persistLocked(); err != nil {
-				s.opts.Logf("digest: 保存调度状态失败：%v", err)
-			}
-			s.mu.Unlock()
-			continue
 		}
 		cfg := s.cfg
 		targets := append([]string{}, cfg.Targets...)
@@ -270,7 +279,7 @@ func (s *Service) tick(now time.Time, startup bool) {
 				s.state.Missed = nil
 			}
 		}
-		if err := s.persistLocked(); err != nil {
+		if err := s.persistStateLocked(); err != nil {
 			s.opts.Logf("digest: 保存调度状态失败：%v", err)
 		}
 		s.mu.Unlock()
@@ -320,11 +329,15 @@ func daysName(days string) string {
 	return "daily"
 }
 
+func (s *Service) persistStateLocked() error {
+	return stateKind.Write(s.opts.StateFile, s.state)
+}
+
 func (s *Service) persistLocked() error {
 	if err := configKind.Write(s.opts.ConfigFile, s.cfg); err != nil {
 		return err
 	}
-	return stateKind.Write(s.opts.StateFile, s.state)
+	return s.persistStateLocked()
 }
 
 // report builds the window and prepends the durable offline-skip notes.
@@ -525,7 +538,7 @@ func (s *Service) SendNow(targets []string, w Window, ws string) (SendResponse, 
 		resp.Skipped = "empty"
 		return resp, nil
 	}
-	resp.Results = s.opts.Send.SendDigest(targets, report.Title(), report.OutboundMarkdown(), report.PlainSummary())
+	resp.Results = s.opts.Send.SendDigest(targets, report.Title(), resp.Markdown, report.PlainSummary())
 	defer s.healthChanged()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -537,7 +550,7 @@ func (s *Service) SendNow(targets []string, w Window, ws string) (SendResponse, 
 	if ok {
 		s.state.Missed = nil
 	}
-	if err := s.persistLocked(); err != nil {
+	if err := s.persistStateLocked(); err != nil {
 		s.opts.Logf("digest: 保存调度状态失败：%v", err)
 	}
 	return resp, nil

@@ -73,7 +73,7 @@ class TerminalSearchBar {
     // FT60-05: nothing here; the same words over every terminal (ptyd's replay too).
     this.allBtn = h('button.ts-all', { type: 'button', hidden: true, title: '在全部终端里搜索同样的内容（包括已滚出回看的输出）',
       onclick: () => { const q = this.state.query; this.close(false); openWorkspaceSearch(q); } }, '在全部终端里搜');
-    this.el = h('div.term-search', { role: 'search', 'aria-label': '终端搜索' },
+    this.el = h('div.term-search', { role: 'search', 'aria-label': '终端搜索', onmousedown: (e) => e.stopPropagation() },
       icon('search'), this.input, this.count, this.allBtn, this.caseBtn, this.regexBtn, this.prevBtn, this.nextBtn,
       h('button.ts-close', { type: 'button', title: '关闭 (Esc)', 'aria-label': '关闭搜索', onclick: () => this.close(true) }, icon('x')));
     this.onInputEvent = (e) => { if (!e.isComposing) this.onInput(); };

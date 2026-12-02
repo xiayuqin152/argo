@@ -67,7 +67,7 @@ function fixture() {
   };
   const card = { state: 'waiting', ask: { kind: 'question', text: 'Continue?', questionID: 'q1', options: ['Yes'] } };
   const context = { document, window: { localStorage: { getItem: () => null }, addEventListener: (name, fn) => on(windowListeners, name, fn), removeEventListener: (name, fn) => off(windowListeners, name, fn) },
-    h, icon: () => new Node('svg'), ChatWindow, chatScope: () => 'fixture', apiFor: () => ({}),
+    h, icon: () => new Node('svg'), ChatWindow, chatScope: () => 'fixture', apiFor: () => ({}), isMac: false,
     createImeGuard: () => createImeGuard({ schedule: fn => frames.push(fn) }), bindImeGuard, askChoices, askLabels,
     app: { wsId: 'workspace', agents: { bound: () => new Map([['run', card]]) } }, activeHostID: () => hostID, visiblePane: () => true, bus: { on: () => () => {}, emit() {} },
     chatModelOptions, chatModelBlock, chatModelNameOK, toast() {},
@@ -357,3 +357,30 @@ for (const disableBlurs of [true, false]) {
     assertModelListenersReleased(f);
   });
 }
+
+test('UX-21: Alt+Enter does not send in AgentChat input, while bare Enter sends', () => {
+  const f = fixture();
+  let sendCalls = 0;
+  f.chat.send = () => { sendCalls++; };
+  const altEnter = f.chat.input.event('keydown', { key: 'Enter', altKey: true });
+  assert.equal(altEnter.defaultPrevented, false, 'Alt+Enter stays unprevented for textarea newline');
+  assert.equal(sendCalls, 0);
+  const shiftEnter = f.chat.input.event('keydown', { key: 'Enter', shiftKey: true });
+  assert.equal(shiftEnter.defaultPrevented, false);
+  assert.equal(sendCalls, 0);
+  const bareEnter = f.chat.input.event('keydown', { key: 'Enter' });
+  assert.equal(bareEnter.defaultPrevented, true);
+  assert.equal(sendCalls, 1);
+});
+
+test('UX-21: renderRun shows distinct unmanaged busy tooltip and notSent restore includes result.error', async () => {
+  const f = fixture();
+  f.chat.renderRun({ state: 'working' });
+  assert.match(f.chat.sendBtn.title, /现有投递规则/);
+  // Switch to unmanaged CLI: no run on pane or identity.
+  f.chat.p.agent = null;
+  f.chat.identity = { engine: 'claude', session: 'manual-1' };
+  f.chat.renderRun({ state: 'working' });
+  assert.match(f.chat.sendBtn.title, /不支持排队/);
+  assert.match(f.chat.sendBtn.title, /空输入框/);
+});

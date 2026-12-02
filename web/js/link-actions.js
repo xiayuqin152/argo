@@ -72,11 +72,8 @@ async function copy(raw) {
 }
 
 function restore(focusTerminal, reason) {
-  // Escape and explicit menu actions return to the originating terminal.
-  // An outside click must use contextMenu's synchronous restore so the new
-  // click target's default focus wins; blur/replace/programmatic closes keep
-  // whatever the user has already focused.
-  if (reason === 'outside') return false;
+  // Escape and explicit menu actions return to the originating terminal;
+  // outside/blur/replace/programmatic closes leave focus where the user moved it.
   if (reason !== 'escape' && reason !== 'action') return false;
   if (typeof focusTerminal === 'function') { try { focusTerminal(); return true; } catch { /* pane may have closed */ } }
   return false;
@@ -89,9 +86,7 @@ function placeMenu(ev, items, focusTerminal) {
   const baseRestore = el._restore;
   el._restore = (reason) => {
     if (restore(focusTerminal, reason)) return;
-    // Outside follows the old synchronous behavior: restore the previous
-    // element now, then the click target's default/handler focus supersedes it.
-    if (reason === 'outside') baseRestore?.();
+    baseRestore?.(reason);
   };
 }
 

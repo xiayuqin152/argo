@@ -282,3 +282,55 @@ test('R1: confirmed textarea boundary preserves offset and already-sent astral t
   await turn(30);
   assert.deepEqual(f.wire, [{ text: 'A🙂', user: true }, { text: '你𠀀B', user: true }]);
 });
+
+test('UX-05: direct-commit CJK punctuation via keyCode 229 reaches xterm and immediate Enter submits', async t => {
+  const f = inputFixture(t);
+  for (const [char, code] of [['，', 'Comma'], ['。', 'Period'], ['？', 'Slash'], ['！', 'Digit1'], ['……', 'Digit6']]) {
+    f.key('Process', { code, keyCode: 229, isComposing: false });
+    f.input.ta.value += char;
+    await turn(20);
+  }
+  assert.deepEqual(f.wire.map(x => x.text), ['，', '。', '？', '！', '……']);
+  f.key('Enter', { code: 'Enter', keyCode: 13 });
+  assert.deepEqual(f.wire.map(x => x.text), ['，', '。', '？', '！', '……', '\r']);
+});
+
+test('UX-05: Space and Digit1 candidate commit allows immediate Enter without swallowing', async t => {
+  for (const code of ['Space', 'Digit1']) {
+    const f = inputFixture(t);
+    await f.preedit();
+    f.key('Process', { code, keyCode: 229, isComposing: true });
+    f.commit('你好');
+    f.key('Enter', { code: 'Enter', keyCode: 13 });
+    await turn(20);
+    assert.deepEqual(f.wire.map(x => x.text), ['你好', '\r'], `Enter immediately after ${code} commit must submit`);
+  }
+});
+
+test('UX-05: first keystroke of pinyin composition (Process/229 before compositionstart) does not leak preedit', async t => {
+  const f = inputFixture(t);
+  f.key('Process', { code: 'KeyN', keyCode: 229, isComposing: false });
+  f.event('compositionstart');
+  f.input.ta.value = 'n';
+  f.event('compositionupdate', { data: 'n' });
+  await turn(20);
+  assert.deepEqual(f.wire, [], 'preedit must not leak before compositionend');
+  f.commit('你');
+  await turn(20);
+  assert.deepEqual(f.wire, [{ text: '你', user: true }]);
+});
+
+test('UX-05: non-composing late WKWebView Enter/229 and Process/229 with Enter codes stay blocked', async t => {
+  const f = inputFixture(t);
+  for (const init of [
+    { key: 'Enter', code: 'Enter', keyCode: 229, isComposing: false },
+    { key: 'Process', code: 'Enter', keyCode: 229, isComposing: false },
+    { key: 'Process', code: 'NumpadEnter', keyCode: 229, isComposing: false },
+  ]) {
+    f.key(init.key, init);
+    f.input.ta.value = 'x';
+    await turn(20);
+    f.input.ta.value = '';
+  }
+  assert.deepEqual(f.wire, [], 'late Enter/229 must never fall through to xterm');
+});

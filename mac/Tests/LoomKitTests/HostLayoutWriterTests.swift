@@ -315,4 +315,139 @@ final class HostLayoutWriterTests: XCTestCase {
         XCTAssertTrue(flush(w), "the failed workspace was successfully retried")
     }
 
+    // MARK: lstat-validated snapshot cache
+
+    private func hits(_ writer: HostLayoutWriter) -> Int {
+        writerQueue.sync { writer.cacheHits }
+    }
+
+    func testSequentialMergesHitCacheAndReplacementInvalidatesIt() {
+        let w = writer()
+        w.save(hostID: host, snapshot: snapshot(["w1": (10, ui("root:/a"))], savedAt: 10), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(hits(w), 0, "first save has no cached file yet")
+
+        w.save(hostID: host, snapshot: snapshot(["w2": (20, ui("root:/b"))], savedAt: 20), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(hits(w), 1)
+
+        w.save(hostID: host, snapshot: snapshot(["w3": (30, ui("root:/c"))], savedAt: 30), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(hits(w), 2)
+        XCTAssertEqual(Set(workspaces(record()).keys), ["w1", "w2", "w3"])
+
+        // Full replacement clears the cached draft so the next merge reads the replacement from disk.
+        w.save(hostID: host, snapshot: snapshot(["w9": (40, ui("root:/z"))], savedAt: 40), merge: false)
+        XCTAssertTrue(flush(w))
+        w.save(hostID: host, snapshot: snapshot(["w10": (50, ui("root:/y"))], savedAt: 50), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(hits(w), 2, "merge after merge==false must miss cache")
+        XCTAssertEqual(Set(workspaces(record()).keys), ["w9", "w10"])
+    }
+
+    func testExternalFileChangesInvalidateSnapshotCache() throws {
+        let w = writer()
+        let file = store.fileURL(host)
+
+        func seed() {
+            w.save(hostID: host, snapshot: snapshot(["w1": (10, ui("root:/a"))], savedAt: 10), merge: true)
+            XCTAssertTrue(flush(w))
+            w.save(hostID: host, snapshot: snapshot(["w2": (20, ui("root:/b"))], savedAt: 20), merge: true)
+            XCTAssertTrue(flush(w))
+        }
+
+        // 1. External rewrite with different content
+        seed()
+        let beforeRewrite = hits(w)
+        XCTAssertTrue(store.save(hostID: host, snapshot: snapshot(["ext": (30, ui("root:/ext"))], savedAt: 30)))
+        w.save(hostID: host, snapshot: snapshot(["w3": (40, ui("root:/c"))], savedAt: 40), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(hits(w), beforeRewrite, "external rewrite must miss cache")
+        XCTAssertEqual(Set(workspaces(record()).keys), ["ext", "w3"])
+
+        // 2. External truncate
+        let beforeTruncate = hits(w)
+        try Data().write(to: file)
+        w.save(hostID: host, snapshot: snapshot(["w4": (50, ui("root:/d"))], savedAt: 50), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(hits(w), beforeTruncate, "external truncate must miss cache")
+        XCTAssertEqual(Set(workspaces(record()).keys), ["w4"])
+
+        // 3. External delete
+        let beforeDelete = hits(w)
+        try FileManager.default.removeItem(at: file)
+        w.save(hostID: host, snapshot: snapshot(["w5": (60, ui("root:/e"))], savedAt: 60), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(hits(w), beforeDelete, "external delete must miss cache")
+        XCTAssertEqual(Set(workspaces(record()).keys), ["w5"])
+
+        // 4. External chmod
+        let beforeChmod = hits(w)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        w.save(hostID: host, snapshot: snapshot(["w6": (70, ui("root:/f"))], savedAt: 70), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(hits(w), beforeChmod, "external chmod must miss cache")
+        XCTAssertEqual(Set(workspaces(record()).keys), ["w5", "w6"])
+
+        // 5. External symlink replacement
+        let beforeSymlink = hits(w)
+        let target = dir.appendingPathComponent("real-target.json")
+        let targetData = try JSONSerialization.data(withJSONObject: snapshot(["sym": (80, ui("root:/sym"))], savedAt: 80))
+        try targetData.write(to: target)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: target)
+        w.save(hostID: host, snapshot: snapshot(["w7": (90, ui("root:/g"))], savedAt: 90), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(hits(w), beforeSymlink, "symlink must fail S_IFREG lstat check and miss cache")
+        XCTAssertEqual(Set(workspaces(record()).keys), ["sym", "w7"])
+    }
+
+    func testInBatchMaxWorkspacesRejectionPreservesEarlierQueuedMerges() {
+        let failed = expectation(description: "the page is told")
+        let w = writer(failures: failed)
+        let gate = DispatchSemaphore(value: 0)
+        writerQueue.async { gate.wait() }
+        // Queue maxWorkspaces valid merges followed by one-too-many in the same batch.
+        for i in 0..<HostLayoutStore.maxWorkspaces {
+            w.save(hostID: host, snapshot: snapshot(["w\(i)": (i + 1, ui("root:/\(i)"))], savedAt: i + 1), merge: true)
+        }
+        w.save(hostID: host, snapshot: snapshot(["overflow": (999, ui("root:/over"))], savedAt: 999), merge: true)
+        gate.signal()
+        XCTAssertFalse(flush(w), "overflow merge must be rejected")
+        wait(for: [failed], timeout: 10)
+        let r = record()
+        XCTAssertEqual(workspaces(r).count, HostLayoutStore.maxWorkspaces, "earlier valid merges in the same batch survive")
+        XCTAssertNil(workspaces(r)["overflow"])
+        XCTAssertEqual(ctx(r, "w0"), "root:/0")
+        XCTAssertEqual(ctx(r, "w\(HostLayoutStore.maxWorkspaces - 1)"), "root:/\(HostLayoutStore.maxWorkspaces - 1)")
+    }
+
+    func testWriteFailureInvalidatesCacheAndPreservesNewerFile() throws {
+        let failed = expectation(description: "write failure reported")
+        let w = writer(failures: failed)
+        w.save(hostID: host, snapshot: snapshot(["w1": (10, ui("root:/a"))], savedAt: 10), merge: true)
+        XCTAssertTrue(flush(w))
+        w.save(hostID: host, snapshot: snapshot(["w2": (20, ui("root:/b"))], savedAt: 20), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(hits(w), 1)
+
+        // Replace file with a newer schema version (D68 protection).
+        let newerData = try JSONSerialization.data(withJSONObject: ["version": HostLayoutStore.version + 1, "hostID": host.uuidString.lowercased(), "savedAt": 999, "workspaces": [String: Any]()])
+        try newerData.write(to: store.fileURL(host), options: [.atomic])
+        let beforeFail = hits(w)
+        w.save(hostID: host, snapshot: snapshot(["w3": (30, ui("root:/c"))], savedAt: 30), merge: true)
+        XCTAssertFalse(flush(w), "newer file must never be overwritten")
+        wait(for: [failed], timeout: 10)
+        XCTAssertEqual(hits(w), beforeFail)
+        XCTAssertEqual(store.fileState(hostID: host), .newer)
+
+        // After newer file is removed, cache must stay invalidated so the next save starts cleanly.
+        try FileManager.default.removeItem(at: store.fileURL(host))
+        w.save(hostID: host, snapshot: snapshot(["w3": (40, ui("root:/fresh"))], savedAt: 40), merge: true)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(hits(w), beforeFail)
+        XCTAssertEqual(Set(workspaces(record()).keys), ["w3"])
+        XCTAssertEqual(ctx(record(), "w3"), "root:/fresh")
+    }
+
 }

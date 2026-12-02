@@ -31,13 +31,33 @@ export class FloatingTerminal {
       // frame's controls it minimizes and returns the keyboard to its trigger.
       if (e.key === 'Escape' && !e.target.closest('.pane')) { e.preventDefault(); this.collapse(); }
     });
-    this.observer = new ResizeObserver(() => this.layout());
-    for (const el of [document.getElementById('main'), document.getElementById('sidebar')]) if (el) this.observer.observe(el);
-    window.addEventListener('resize', () => this.layout());
+    this.mainEl = document.getElementById('main');
+    this.sideEl = document.getElementById('sidebar');
+    this.layoutFrame = 0;
+    this._layoutState = null;
+    this._layoutCollapsed = null;
+    this._layoutActivity = null;
+    this._placedEl = null;
+    this._placedTrigger = null;
+    this.observer = new ResizeObserver(() => {
+      if (this.layoutFrame) { cancelAnimationFrame(this.layoutFrame); this.layoutFrame = 0; }
+      this.layout();
+    });
+    for (const el of [this.mainEl, this.sideEl]) if (el) this.observer.observe(el);
+    window.addEventListener('resize', () => this.scheduleLayout());
+  }
+  scheduleLayout() {
+    if (!this.state || this.dragging || this.layoutFrame) return;
+    if (typeof requestAnimationFrame !== 'function') { this.layout(); return; }
+    this.layoutFrame = requestAnimationFrame(() => {
+      this.layoutFrame = 0;
+      this.layout();
+    });
   }
   bounds() {
-    const main = document.getElementById('main').getBoundingClientRect();
-    const side = document.getElementById('sidebar');
+    const mainEl = this.mainEl?.isConnected ? this.mainEl : (this.mainEl = document.getElementById('main'));
+    const side = this.sideEl?.isConnected ? this.sideEl : (this.sideEl = document.getElementById('sidebar'));
+    const main = mainEl.getBoundingClientRect();
     const left = side?.offsetWidth ? side.getBoundingClientRect().right : main.left;
     return { x: left + 8, y: main.top + 8, width: Math.max(1, main.right - left - 16), height: Math.max(1, main.height - 16) };
   }
@@ -46,25 +66,51 @@ export class FloatingTerminal {
   visible(pane) { return this.owns(pane) && !this.state.collapsed && !document.hidden; }
   hasFocus() { return this.el.contains(document.activeElement); }
   paint() {
-    this.el.hidden = !this.state || this.state.collapsed;
-    this.trigger.hidden = !this.state || !this.state.collapsed;
+    const collapsed = !!this.state?.collapsed;
+    const elHidden = !this.state || collapsed;
+    const triggerHidden = !this.state || !collapsed;
+    if (this.el.hidden !== elHidden) this.el.hidden = elHidden;
+    if (this.trigger.hidden !== triggerHidden) this.trigger.hidden = triggerHidden;
     this.trigger.classList.toggle('new-activity', this.activity);
     const name = this.pane?.label() || '终端';
-    this.title.textContent = `${name} · ${this.state?.ctx?.replace(/^root:/, '') || ''}`;
+    const titleText = `${name} · ${this.state?.ctx?.replace(/^root:/, '') || ''}`;
+    if (this.title.textContent !== titleText) this.title.textContent = titleText;
     const label = `展开浮动终端${this.activity ? '，有新输出' : ''}：${name}`;
-    this.trigger.setAttribute('aria-label', label);
-    this.trigger.title = label;
-    this.search.disabled = !this.pane;
-    this.layout();
+    if (this.trigger.title !== label) {
+      this.trigger.setAttribute('aria-label', label);
+      this.trigger.title = label;
+    }
+    const disabled = !this.pane;
+    if (this.search.disabled !== disabled) this.search.disabled = disabled;
+    if (this.state && (this._layoutState !== this.state || this._layoutCollapsed !== collapsed || (collapsed && this._layoutActivity !== this.activity))) {
+      this.layout();
+    }
   }
   layout() {
     if (!this.state || this.dragging) return;
     const r = floatingRect(this.state.rect, this.bounds());
     this.place(r);
+    this._layoutState = this.state;
+    this._layoutCollapsed = !!this.state.collapsed;
+    this._layoutActivity = this.activity;
   }
   place(r) {
-    Object.assign(this.el.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.width}px`, height: `${r.height}px` });
-    if (this.state.collapsed) Object.assign(this.trigger.style, { left: `${Math.max(r.x, r.x + r.width - this.trigger.offsetWidth)}px`, top: `${Math.max(r.y, r.y + r.height - this.trigger.offsetHeight)}px` });
+    if (this.state.collapsed) {
+      const w = this.trigger.offsetWidth, h = this.trigger.offsetHeight;
+      const left = Math.max(r.x, r.x + r.width - w);
+      const top = Math.max(r.y, r.y + r.height - h);
+      const prev = this._placedTrigger;
+      if (!prev || prev.left !== left || prev.top !== top) {
+        this._placedTrigger = { left, top };
+        Object.assign(this.trigger.style, { left: `${left}px`, top: `${top}px` });
+      }
+      return;
+    }
+    const prev = this._placedEl;
+    if (!prev || prev.x !== r.x || prev.y !== r.y || prev.width !== r.width || prev.height !== r.height) {
+      this._placedEl = { x: r.x, y: r.y, width: r.width, height: r.height };
+      Object.assign(this.el.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.width}px`, height: `${r.height}px` });
+    }
   }
   attach(pane, { focus = true } = {}) {
     this.pane = pane;
@@ -154,6 +200,12 @@ export class FloatingTerminal {
   close({ focus = true } = {}) {
     if (!this.state) return false;
     this.endDrag?.();
+    if (this.layoutFrame) { cancelAnimationFrame(this.layoutFrame); this.layoutFrame = 0; }
+    this._layoutState = null;
+    this._layoutCollapsed = null;
+    this._layoutActivity = null;
+    this._placedEl = null;
+    this._placedTrigger = null;
     const pane = this.pane, state = this.state;
     this.serial++;
     this.state = null;
@@ -210,14 +262,17 @@ export class FloatingTerminal {
       });
     });
     control.addEventListener('keydown', e => {
-      if (!this.state) return;
+      if (!this.state || this.dragging) return;
       const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
       if (!delta) { if (e.key === 'Enter') { e.preventDefault(); this.pane?.focus(); } return; }
       e.preventDefault();
       const step = e.shiftKey ? 40 : 10;
       const bounds = this.bounds();
-      this.state.rect = next(floatingRect(this.state.rect, bounds), delta[0] * step, delta[1] * step, bounds);
-      this.layout();
+      const r = this.state.rect = next(floatingRect(this.state.rect, bounds), delta[0] * step, delta[1] * step, bounds);
+      this.place(r);
+      this._layoutState = this.state;
+      this._layoutCollapsed = !!this.state.collapsed;
+      this._layoutActivity = this.activity;
       this.save();
     });
   }

@@ -145,7 +145,7 @@ async function choose(state, name) {
   let check, cards;
   try { [check, cards] = await Promise.all([api.profileSwitch(name), api.agents()]); }
   catch (e) {
-    if (live(state)) closeMenu();
+    if (live(state)) closeMenu('action');
     toastError(`默认已切到 ${cliLabel(name)}，但没能读取哪些 Agent 还在用别的 CLI：`, e);
     return;
   }
@@ -154,7 +154,7 @@ async function choose(state, name) {
   state.cards = new Map(cards.map((a) => [a.run, a]));
   state.rows = switchRows(check, cards, { label: cliLabel, wsName });
   if (!state.rows.length) {
-    closeMenu();
+    closeMenu('action');
     toast(`新建 Agent 默认用 ${cliLabel(name)}`);
     return;
   }

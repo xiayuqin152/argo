@@ -38,6 +38,11 @@ type ledgerSyncCache struct {
 	synced map[string]struct{}
 }
 
+// exitFlushGrace allows late-flushed transcript lines written right as an
+// exited managed CLI terminates to still be captured before native polling
+// freezes on the run's exit cutoff.
+const exitFlushGrace = 5 * time.Second
+
 // runState keeps one run's parsed native state between polls, so each poll
 // reads only the records appended since the previous one.
 type runState struct {
@@ -54,6 +59,12 @@ type runState struct {
 	autoInputs autoInputCache
 	ledger     ledgerSyncCache
 	rebound    time.Time // last Codex process re-check for a /new
+	// exitCutoff is runtime.Exited + exitFlushGrace for an ended managed run;
+	// once past the cutoff (or after hitting a post-cutoff record), nativeFrozen
+	// freezes native transcript/subagent/workflow disk reads so a later manual
+	// `claude --resume` or `codex resume` cannot mutate the ended run.
+	exitCutoff   time.Time
+	nativeFrozen bool
 	// keep makes a load refuse to discard the parsed transcript: when the file
 	// was replaced, truncated or the run rebound to another session, it sets
 	// rebuild and returns, leaving the parser as it was (see Loader.Refresh).
@@ -63,6 +74,38 @@ type runState struct {
 	prompts []string
 	take    func(i int, lead model.Agent)
 	taken   int
+}
+
+func (st *runState) maxNativeTime() time.Time {
+	var latest time.Time
+	note := func(t time.Time) {
+		if t.After(latest) {
+			latest = t
+		}
+	}
+	if st.claude != nil {
+		if st.claude.main != nil {
+			note(st.claude.main.maxTime)
+		}
+		for _, sub := range st.claude.subs {
+			if sub != nil && sub.file != nil {
+				note(sub.file.maxTime)
+			}
+		}
+		for _, run := range st.claude.runs {
+			if run != nil && !run.postExit {
+				note(run.maxTs)
+			}
+		}
+	}
+	if st.codex != nil {
+		for _, f := range st.codex.files {
+			if f != nil {
+				note(f.maxTime)
+			}
+		}
+	}
+	return latest
 }
 
 // boundary hands take the lead once the next boundary's prompt is its
@@ -286,6 +329,27 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 		s.Agents[0].ID = "main"
 	}
 	files := fileRevision(m)
+	runtime, runtimeErr := store.ReadLaunchRuntime(m)
+	var exitCutoff time.Time
+	if runtimeErr == nil && runtime.Exited != nil && !runtime.Exited.IsZero() {
+		exitCutoff = runtime.Exited.Add(exitFlushGrace)
+	}
+	reopened := !state.exitCutoff.IsZero() && exitCutoff.IsZero()
+	cutoffChanged := !exitCutoff.IsZero() && !state.exitCutoff.IsZero() && !exitCutoff.Equal(state.exitCutoff)
+	lateCutoff := state.exitCutoff.IsZero() && !exitCutoff.IsZero() && state.maxNativeTime().After(exitCutoff)
+	if reopened || cutoffChanged || lateCutoff {
+		if state.keep && (state.claude != nil || state.codex != nil) {
+			state.rebuild = true
+			return model.Snapshot{}, nil, false
+		}
+		state.claude = nil
+		state.codex = nil
+		state.nativeFrozen = false
+	}
+	if exitCutoff.IsZero() {
+		state.nativeFrozen = false
+	}
+	state.exitCutoff = exitCutoff
 	switch m.Profile.Engine {
 	case "claude":
 		loadClaude(m, &s, state, ctx)
@@ -302,7 +366,13 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 	if state.rebuild {
 		return model.Snapshot{}, nil, false
 	}
-	runtime, runtimeErr := store.ReadLaunchRuntime(m)
+	if !exitCutoff.IsZero() && !state.nativeFrozen {
+		if time.Now().After(exitCutoff) ||
+			(state.claude != nil && state.claude.main != nil && state.claude.main.pastCutoff) ||
+			(state.codex != nil && state.codex.rootPastCutoff()) {
+			state.nativeFrozen = true
+		}
+	}
 	if runtimeErr == nil {
 		settleBeforeLaunch(&s, runtime.Started)
 	}
@@ -334,9 +404,14 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 			for i := range s.Agents {
 				s.Agents[i].Background = nil
 			}
-			s.Agents[0].Status = model.Stopped
-			if runtime.ExitCode != nil && *runtime.ExitCode != 0 {
+			cleanEnd := runtime.EndReason == "" || runtime.EndReason == model.EndExit || runtime.EndReason == model.EndUserClose
+			switch {
+			case runtime.ExitCode != nil && *runtime.ExitCode != 0:
 				s.Agents[0].Status = model.Failed
+			case cleanEnd && !s.Agents[0].PTYInterrupted && (s.Agents[0].Status == model.Done || s.Agents[0].Status == model.Complete):
+				s.Agents[0].Status = model.Complete
+			default:
+				s.Agents[0].Status = model.Stopped
 			}
 			// A Workflow run without a summary died with the CLI (FT99-01).
 			for i := range s.Workflows {
@@ -348,12 +423,20 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 			// external task runs on in its own runner and keeps its state.
 			for i := 1; i < len(s.Agents); i++ {
 				if a := &s.Agents[i]; !a.Status.Ended() && !a.OwnsRunner() {
-					a.Status, a.StatusAt = model.Stopped, *runtime.Exited
+					endAt := *runtime.Exited
+					if a.Started.After(endAt) {
+						endAt = a.Started
+					}
+					a.Status, a.StatusAt = model.Stopped, endAt
 				}
 			}
 			for i := range s.Tasks {
 				if t := &s.Tasks[i]; !t.Status.Ended() {
-					t.Status, t.StatusAt = model.Stopped, *runtime.Exited
+					endAt := *runtime.Exited
+					if t.StatusAt.After(endAt) {
+						endAt = t.StatusAt
+					}
+					t.Status, t.StatusAt = model.Stopped, endAt
 				}
 			}
 		}

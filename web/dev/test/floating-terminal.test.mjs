@@ -334,3 +334,337 @@ test('quote direct shortcut and palette preserve their terminal source and resto
     assert.equal(p.document.activeElement, opener, 'the successor dialog inherits the terminal, not the removed palette input');
   });
 });
+
+function layoutPerfFixture() {
+  const saves = [];
+  const rafQueue = [];
+  let rafSeq = 0;
+  const winListeners = new Map();
+  let roCallback = null;
+  let mainRect = { left: 280, top: 34, right: 1400, height: 836 };
+  let sideRect = { right: 280 };
+  let sideOffsetWidth = 280;
+  let getElementCalls = 0;
+
+  function makeStyle(writes) {
+    const store = {};
+    return new Proxy(store, {
+      set(target, prop, value) {
+        writes.push([prop, value]);
+        target[prop] = value;
+        return true;
+      },
+    });
+  }
+
+  function makeEl(tag, attrs = {}) {
+    const classes = new Set();
+    const listeners = new Map();
+    const styleWrites = [];
+    const el = {
+      tag,
+      isConnected: true,
+      hidden: Boolean(attrs.hidden),
+      disabled: false,
+      title: attrs.title || '',
+      textContent: '',
+      attrs: { ...attrs },
+      styleWrites,
+      style: makeStyle(styleWrites),
+      children: [],
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+      },
+      setAttribute(k, v) { this.attrs[k] = v; },
+      getAttribute(k) { return this.attrs[k]; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, event) {
+        for (const fn of listeners.get(type) || []) fn(event);
+      },
+      replaceChildren(...kids) { this.children = kids; },
+      replaceWith() { this.isConnected = false; },
+      remove() { this.isConnected = false; },
+      focus() {},
+      contains() { return false; },
+      closest() { return null; },
+    };
+    return el;
+  }
+
+  const mainEl = {
+    isConnected: true,
+    getBoundingClientRect: () => ({ ...mainRect }),
+  };
+  const sideEl = {
+    isConnected: true,
+    get offsetWidth() { return sideOffsetWidth; },
+    getBoundingClientRect: () => ({ ...sideRect }),
+  };
+
+  const doc = {
+    hidden: false,
+    activeElement: null,
+    body: {
+      children: [],
+      classList: { add() {}, remove() {} },
+      append(...els) { this.children.push(...els); },
+    },
+    getElementById(id) {
+      getElementCalls++;
+      if (id === 'main') return mainEl;
+      if (id === 'sidebar') return sideEl;
+      return null;
+    },
+  };
+
+  const win = {
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    dispatch(type) {
+      for (const fn of winListeners.get(type) || []) fn();
+    },
+  };
+
+  const c = vm.createContext({
+    document: doc,
+    window: win,
+    ResizeObserver: class {
+      constructor(cb) { roCallback = cb; }
+      observe() {}
+      disconnect() {}
+    },
+    requestAnimationFrame(fn) {
+      const id = ++rafSeq;
+      rafQueue.push({ id, fn, cancelled: false });
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      for (const item of rafQueue) if (item.id === id) item.cancelled = true;
+    },
+    h: (tag, attrs, ...kids) => {
+      const isAttrObj = attrs && typeof attrs === 'object' && !attrs.tag && !Array.isArray(attrs);
+      const el = makeEl(tag, isAttrObj ? attrs : {});
+      if (tag.includes('floating-terminal-trigger')) {
+        Object.defineProperty(el, 'offsetWidth', { get() { return el.classList.contains('new-activity') ? 120 : 110; } });
+        Object.defineProperty(el, 'offsetHeight', { get() { return 36; } });
+      }
+      el.children = isAttrObj ? kids : [attrs, ...kids].filter(Boolean);
+      return el;
+    },
+    icon: name => ({ tag: 'svg', name }),
+    floatingRect,
+    sanitizeFloatingTerminal,
+    trackPointer: () => () => {},
+  });
+  vm.runInContext(viewSource.slice(viewSource.indexOf('export class')).replace('export class', 'this.FloatingTerminal = class'), c);
+
+  const env = {
+    save: s => saves.push(structuredClone(s)),
+    pin() {},
+    returnPane() {},
+    search() {},
+    focus() {},
+    dragEnded() {},
+    layoutChanged() {},
+  };
+  const floating = new c.FloatingTerminal(env);
+
+  let boundsCalls = 0;
+  let placeCalls = 0;
+  const origBounds = floating.bounds.bind(floating);
+  const origPlace = floating.place.bind(floating);
+  floating.bounds = () => { boundsCalls++; return origBounds(); };
+  floating.place = r => { placeCalls++; return origPlace(r); };
+
+  let currentLabel = 'Shell 1';
+  const pane = {
+    kind: 'terminal',
+    hostID: 'host-a',
+    ws: 'ws-a',
+    id: 'term-1',
+    ctx: 'root:/repo',
+    el: makeEl('div.pane'),
+    host: { offsetWidth: 100 },
+    label: () => currentLabel,
+    ensureOpen() {},
+    refit() {},
+    focus() {},
+    connect() {},
+  };
+
+  return {
+    floating, pane, saves, win,
+    setLabel: v => { currentLabel = v; },
+    setMainRect: r => { mainRect = { ...mainRect, ...r }; },
+    triggerResizeObserver: () => roCallback(),
+    flushRaf: () => {
+      const items = rafQueue.splice(0);
+      for (const item of items) if (!item.cancelled) item.fn();
+    },
+    counts: () => ({
+      bounds: boundsCalls,
+      place: placeCalls,
+      elWrites: floating.el.styleWrites.length,
+      triggerWrites: floating.trigger.styleWrites.length,
+      getElementCalls,
+    }),
+    resetCounts: () => {
+      boundsCalls = 0;
+      placeCalls = 0;
+      floating.el.styleWrites.length = 0;
+      floating.trigger.styleWrites.length = 0;
+      getElementCalls = 0;
+    },
+  };
+}
+
+test('paint skips layout on repeated title updates (open & collapsed) and re-layouts on collapse, show and collapsed activity', () => {
+  const f = layoutPerfFixture();
+  f.floating.open(f.pane);
+  assert.ok(f.counts().elWrites > 0, 'initial open places el');
+
+  // Repeated title updates while open: 0 bounds/place/style writes
+  f.resetCounts();
+  for (let i = 0; i < 5; i++) {
+    f.setLabel(`Shell ${i}`);
+    f.floating.paint();
+  }
+  assert.equal(f.floating.title.textContent, 'Shell 4 · /repo');
+  assert.equal(f.counts().bounds, 0, 'open title paint must not call bounds()');
+  assert.equal(f.counts().place, 0, 'open title paint must not call place()');
+  assert.equal(f.counts().elWrites, 0);
+
+  // Collapse triggers layout & positions trigger without touching el.style
+  f.resetCounts();
+  f.floating.collapse();
+  assert.equal(f.counts().bounds, 1);
+  assert.equal(f.counts().place, 1);
+  assert.equal(f.counts().elWrites, 0, 'collapsed placement must not write el.style');
+  assert.ok(f.counts().triggerWrites > 0, 'collapsed placement writes trigger.style');
+  const leftBeforeDot = parseFloat(f.floating.trigger.style.left);
+
+  // Repeated title updates while collapsed: 0 bounds/place/style writes
+  f.resetCounts();
+  for (let i = 0; i < 5; i++) {
+    f.setLabel(`Collapsed ${i}`);
+    f.floating.paint();
+  }
+  assert.equal(f.counts().bounds, 0, 'collapsed title paint must not call bounds()');
+  assert.equal(f.counts().place, 0, 'collapsed title paint must not call place()');
+  assert.equal(f.counts().elWrites, 0);
+  assert.equal(f.counts().triggerWrites, 0);
+
+  // Collapsed noteOutput toggles activity dot width (+10px) -> re-anchors trigger.style.left without writing el.style
+  f.resetCounts();
+  f.floating.noteOutput(f.pane);
+  assert.equal(f.counts().bounds, 1, 'collapsed activity transition must re-layout trigger');
+  assert.equal(f.counts().place, 1);
+  assert.equal(f.counts().elWrites, 0, 'collapsed activity re-layout must not write el.style');
+  assert.ok(f.counts().triggerWrites > 0);
+  const leftAfterDot = parseFloat(f.floating.trigger.style.left);
+  assert.equal(leftAfterDot, leftBeforeDot - 10, 'trigger.style.left shifts left by activity dot width');
+
+  // Subsequent noteOutput while already active is a no-op
+  f.resetCounts();
+  f.floating.noteOutput(f.pane);
+  assert.equal(f.counts().bounds, 0);
+  assert.equal(f.counts().triggerWrites, 0);
+
+  // show() transitions collapsed -> open and runs layout
+  f.resetCounts();
+  f.floating.show();
+  assert.equal(f.counts().bounds, 1);
+  assert.equal(f.counts().place, 1);
+});
+
+test('place memoizes unchanged geometry and updates el.style after expanding when bounds changed while collapsed', () => {
+  const f = layoutPerfFixture();
+  f.floating.open(f.pane);
+
+  // Repeated layout with unchanged bounds skips style writes and reuses cached DOM refs
+  f.resetCounts();
+  f.floating.layout();
+  assert.equal(f.counts().bounds, 1);
+  assert.equal(f.counts().getElementCalls, 0, 'bounds() reuses connected cached DOM refs');
+  assert.equal(f.counts().elWrites, 0, 'place() skips el.style writes when geometry is unchanged');
+
+  // Collapse and resize container while collapsed
+  f.floating.collapse();
+  f.resetCounts();
+  f.floating.layout();
+  assert.equal(f.counts().triggerWrites, 0, 'place() skips trigger.style writes when trigger coords are unchanged');
+
+  f.setMainRect({ right: 900, height: 500 });
+  f.resetCounts();
+  f.win.dispatch('resize');
+  f.win.dispatch('resize');
+  assert.equal(f.counts().bounds, 0, 'window resize is rAF-coalesced');
+  f.flushRaf();
+  assert.equal(f.counts().bounds, 1, 'multiple window resizes coalesce into one layout');
+  assert.equal(f.counts().elWrites, 0, 'el.style is not written while collapsed');
+  assert.ok(f.counts().triggerWrites > 0, 'trigger.style updates for resized bounds');
+
+  // ResizeObserver cancels pending rAF and runs synchronously
+  f.setMainRect({ right: 820, height: 480 });
+  f.resetCounts();
+  f.win.dispatch('resize');
+  f.triggerResizeObserver();
+  assert.equal(f.counts().bounds, 1, 'ResizeObserver runs synchronously');
+  f.flushRaf();
+  assert.equal(f.counts().bounds, 1, 'ResizeObserver cancelled pending window resize rAF');
+
+  // Expanding updates el.style to match the bounds that changed while collapsed
+  f.resetCounts();
+  f.floating.show();
+  assert.equal(f.counts().bounds, 1);
+  assert.ok(f.counts().elWrites > 0, 'show() updates el.style after bounds changed while collapsed');
+  assert.ok(parseFloat(f.floating.el.style.left) + parseFloat(f.floating.el.style.width) <= 820 - 8);
+
+  // Close cancels pending rAF and resets memo state
+  f.win.dispatch('resize');
+  f.floating.close({ focus: false });
+  f.resetCounts();
+  f.flushRaf();
+  assert.equal(f.counts().bounds, 0, 'close() cancels pending layout rAF');
+});
+
+test('keyboard move/resize calls bounds() once per keydown and saves synchronously', () => {
+  const f = layoutPerfFixture();
+  f.floating.open(f.pane);
+  f.saves.length = 0;
+
+  for (const [control, key, expectedField] of [[f.floating.move, 'ArrowLeft', 'x'], [f.floating.resize, 'ArrowDown', 'height']]) {
+    const before = f.floating.state.rect[expectedField];
+    const savesBefore = f.saves.length;
+    f.resetCounts();
+    let prevented = false;
+    control.dispatch('keydown', { key, shiftKey: false, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(f.counts().bounds, 1, `${key} calls bounds() exactly once`);
+    assert.equal(f.counts().place, 1);
+    assert.ok(f.counts().elWrites > 0);
+    assert.notEqual(f.floating.state.rect[expectedField], before);
+    assert.equal(f.saves.length, savesBefore + 1, `${key} saves synchronously`);
+    assert.deepEqual(f.saves.at(-1).rect, f.floating.state.rect);
+  }
+
+  // Ignored while dragging
+  f.floating.dragging = true;
+  f.resetCounts();
+  const savesBeforeDrag = f.saves.length;
+  f.floating.move.dispatch('keydown', { key: 'ArrowRight', shiftKey: false, preventDefault() {} });
+  assert.equal(f.counts().bounds, 0, 'keydown ignored while dragging');
+  assert.equal(f.saves.length, savesBeforeDrag);
+});

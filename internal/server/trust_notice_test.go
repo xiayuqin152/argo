@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -577,4 +578,199 @@ func TestClaudeTrustReadShared(t *testing.T) {
 	if got, _ := c.read(path); !got["/b"] || c.parses != 2 {
 		t.Fatalf("after rewrite: %v, %d parses", got, c.parses)
 	}
+}
+
+func TestTrustNoticeBrokenCacheAndRepair(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	tn := newTrustNotices()
+	run := store.NewID()
+	dir := mustDir(t, run)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, trustNoticeFile)
+	write(t, path, `{broken`)
+
+	// First card call caches the broken stamp.
+	c1 := tn.card(run)
+	if c1 == nil || !c1.Broken || c1 != &brokenTrustCounts {
+		t.Fatalf("first broken card = %+v", c1)
+	}
+	tn.mu.RLock()
+	br1, hasBroken := tn.broken[run]
+	tn.mu.RUnlock()
+	if !hasBroken || !br1.stamp.ok {
+		t.Fatalf("expected cached broken stamp, got %+v %v", br1, hasBroken)
+	}
+
+	// Second call hits cached broken stamp without erroring differently.
+	if c2 := tn.card(run); c2 != &brokenTrustCounts {
+		t.Fatalf("second broken card = %+v", c2)
+	}
+
+	// Chmod changes mode/ctime -> invalidates broken stamp.
+	if os.Getuid() != 0 {
+		if err := os.Chmod(path, 0000); err != nil {
+			t.Fatal(err)
+		}
+		if c := tn.card(run); c != &brokenTrustCounts {
+			t.Fatalf("chmod 0000 card = %+v", c)
+		}
+		tn.mu.RLock()
+		br2 := tn.broken[run]
+		tn.mu.RUnlock()
+		if br2.stamp == br1.stamp {
+			t.Fatal("chmod did not invalidate cached broken stamp")
+		}
+		if err := os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Repairing the file clears broken cache and caches immutable counts.
+	write(t, path, `{"path":"/r","items":[{"kind":"hook","file":"/r/.claude/settings.json"}]}`)
+	cRepaired := tn.card(run)
+	if cRepaired == nil || *cRepaired != (trustCounts{Hooks: 1}) {
+		t.Fatalf("repaired card = %+v", cRepaired)
+	}
+	if cAgain := tn.card(run); cAgain != cRepaired {
+		t.Fatalf("card did not reuse cached immutable counts pointer: %p vs %p", cAgain, cRepaired)
+	}
+
+	// Deleting a broken file transitions cleanly to nil notice.
+	runDel := store.NewID()
+	delDir := mustDir(t, runDel)
+	if err := os.MkdirAll(delDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	delPath := filepath.Join(delDir, trustNoticeFile)
+	write(t, delPath, `{bad`)
+	if c := tn.card(runDel); c == nil || !c.Broken {
+		t.Fatalf("broken before delete = %+v", c)
+	}
+	if err := os.Remove(delPath); err != nil {
+		t.Fatal(err)
+	}
+	if c := tn.card(runDel); c != nil {
+		t.Fatalf("after delete card = %+v, want nil", c)
+	}
+
+	// Direct test field access (runs + read without counts) falls back to n.counts().
+	tn.runs["direct"] = &trustNotice{Items: []trustItem{{Kind: "mcp", File: "/x"}}}
+	tn.read["direct"] = true
+	if c := tn.card("direct"); c == nil || *c != (trustCounts{MCP: 1}) {
+		t.Fatalf("direct field fallback = %+v", c)
+	}
+}
+
+func TestTrustNoticePrepareSkipAndNonExecConfig(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	home, _ := filepath.EvalSymlinks(t.TempDir())
+	t.Setenv("HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+
+	// 1. No project config files: must return nil with zero reads of ~/.claude.json.
+	oldCache := claudeTrust
+	claudeTrust = newClaudeTrustCache()
+	t.Cleanup(func() { claudeTrust = oldCache })
+	write(t, filepath.Join(home, ".claude.json"), `{"projects":{}}`)
+	emptyRepo := filepath.Join(home, "empty-repo")
+	os.MkdirAll(filepath.Join(emptyRepo, ".git"), 0700)
+	m := claudeManifest("")
+	m.CWD = emptyRepo
+	if w := prepareTrustWatch(m, "ws"); w != nil {
+		t.Fatalf("empty repo should not watch: %+v", w)
+	}
+	if claudeTrust.parses != 0 {
+		t.Fatalf("empty repo parsed ~/.claude.json %d times, want 0", claudeTrust.parses)
+	}
+
+	// 2. Untrusted repo with non-executable settings only: still returns nil (no idle watcher).
+	nonExecRepo := filepath.Join(home, "non-exec")
+	os.MkdirAll(filepath.Join(nonExecRepo, ".git"), 0700)
+	write(t, filepath.Join(nonExecRepo, ".claude", "settings.json"), `{"model":"opus"}`)
+	m.CWD = nonExecRepo
+	if w := prepareTrustWatch(m, "ws"); w != nil {
+		t.Fatalf("non-executable settings should not spawn watch: %+v", w)
+	}
+
+	// 3. Untrusted repo where .claude is a regular file (ENOTDIR): hasProjectConfigFile
+	// returns true so scanProjectConfig records an unread item and spawns watch.
+	badClaudeRepo := filepath.Join(home, "bad-claude")
+	os.MkdirAll(filepath.Join(badClaudeRepo, ".git"), 0700)
+	write(t, filepath.Join(badClaudeRepo, ".claude"), "not a dir")
+	m.CWD = badClaudeRepo
+	if w := prepareTrustWatch(m, "ws"); w == nil {
+		t.Fatal("non-dir .claude in untrusted repo should produce unread item and watch")
+	}
+
+	// 4. Already-trusted repo with a FIFO .mcp.json: returns nil before scanning project config.
+	trustedRepo := filepath.Join(home, "trusted-fifo")
+	os.MkdirAll(filepath.Join(trustedRepo, ".git"), 0700)
+	if err := syscall.Mkfifo(filepath.Join(trustedRepo, ".mcp.json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(home, ".claude.json"), `{"projects":{"`+trustedRepo+`":{"hasTrustDialogAccepted":true}}}`)
+	m.CWD = trustedRepo
+	if w := prepareTrustWatch(m, "ws"); w != nil {
+		t.Fatalf("already trusted repo should skip watch: %+v", w)
+	}
+}
+
+func TestTrustNoticeClaudeCacheConcurrentSingleflight(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), ".claude.json")
+	write(t, path, `{"projects":{"/a":{"hasTrustDialogAccepted":true}}}`)
+	c := newClaudeTrustCache()
+
+	const workers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			got, err := c.read(path)
+			if err != nil || !got["/a"] {
+				t.Errorf("concurrent read failed: %v %v", got, err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if c.parses != 1 {
+		t.Fatalf("concurrent reads of same stamp parsed %d times, want 1", c.parses)
+	}
+
+	// Concurrent reads while rewriting the file must be race-free.
+	var wg2 sync.WaitGroup
+	wg2.Add(workers + 1)
+	go func() {
+		defer wg2.Done()
+		for i := 0; i < 20; i++ {
+			tmp := path + ".tmp"
+			body := `{"numStartups":` + string(rune('1'+(i%9))) + `,"projects":{"/a":{"hasTrustDialogAccepted":true}}}`
+			if err := os.WriteFile(tmp, []byte(body), 0600); err == nil {
+				_ = os.Rename(tmp, path)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg2.Done()
+			for j := 0; j < 20; j++ {
+				if got, err := c.read(path); err == nil && !got["/a"] {
+					t.Errorf("missing /a in concurrent read: %v", got)
+				}
+			}
+		}()
+	}
+	wg2.Wait()
 }

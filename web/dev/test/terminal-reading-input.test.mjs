@@ -11,6 +11,7 @@ import { TermBatch } from '../../js/termbatch.js';
 import { InputHold } from '../../js/clip-model.js';
 import { frameBatcher, joinBytes, splitInput, INPUT_MAX } from '../../js/inputbatch.js';
 import { stripPasteMarkers, pasteDecision, pasteGuard, pasteLarge, pasteMatchesSelection, referenceFor } from '../../js/linkage.js';
+import { tidyAgentCopy } from '../../js/termselect.js';
 import { isMouseReport } from '../../js/broadcast.js';
 
 const noop = () => {};
@@ -42,7 +43,7 @@ function fixture(t) {
     closeTerminalSearch: noop, closeTermHints: noop, pool: { touch: noop }, poolKey: id => id,
     floating: null, isFloating: () => false, enc: new TextEncoder(), bus: { emit: noop },
     inputHold: () => state.handed, isXtermMouseReport: isMouseReport, INPUT_MAX, splitInput,
-    stripPasteMarkers, pasteDecision, pasteGuard, pasteLarge, pasteMatchesSelection, referenceFor,
+    stripPasteMarkers, pasteDecision, pasteGuard, pasteLarge, pasteMatchesSelection, referenceFor, tidyAgentCopy,
     pasteWatchers: [], agentPaste: null, activeHostID: () => 'scratch', lastSelection: () => null,
     termCtx: { bound: () => ({ get: () => 'ctx' }) }, tabOf: () => null, broadcasts: new Map(),
     pasteModes: p => ({ pane: p, bracketedMode: p.bracketedMode, alternate: false }),
@@ -204,4 +205,34 @@ test('input at the existing byte limit is accepted and cancels restoration', asy
   assert.ok(f.wire.every(item => item.user === true));
   assert.deepEqual(f.warnings, []);
   await f.finish(true);
+});
+
+test('UX-27: unmanaged CLI gets bracketed multi-line paste, TUI copy cleanup, and VS Code reference paste using unmanaged cwd', async t => {
+  const f = fixture(t), { p, wire, dialogs } = f;
+  p.ws = 'workspace';
+  p.info = { alive: true, cwd: '/repo', cwdNow: '/repo', unmanaged: { engine: 'claude', cwd: '/repo/sub' } };
+  assert.equal(p.bracketedMode, false);
+
+  // Single line without newline returns false (no needless bracketing).
+  assert.equal(p.pasteText('plain'), false);
+  assert.deepEqual(wire, []);
+
+  // Multi-line paste wraps in bracketed paste without pasteGuard confirmation.
+  assert.equal(p.pasteText('line1\nline2'), true);
+  assert.equal(dialogs.length, 0);
+  assert.deepEqual(wire, [{ text: '\x1b[200~line1\rline2\x1b[201~', user: true }]);
+
+  // Single line with trailing newline wraps in bracketed paste.
+  wire.length = 0;
+  assert.equal(p.pasteText('cmd\n'), true);
+  assert.deepEqual(wire, [{ text: '\x1b[200~cmd\r\x1b[201~', user: true }]);
+
+  // TUI copy cleanup strips Claude ⏺/⎿ markers on unmanaged panes, not plain shells.
+  p.term.hasSelection = () => true;
+  p.term.getSelection = () => '⏺ 第一行\n  第二行';
+  p.term.getSelectionPosition = () => ({ start: { x: 0 } });
+  const tidied = p.tidySelection();
+  assert.ok(tidied && !tidied.includes('⏺'), 'unmanaged Agent cleans TUI markers');
+  p.info.unmanaged = null;
+  assert.equal(p.tidySelection(), null, 'plain shell keeps raw copy');
 });

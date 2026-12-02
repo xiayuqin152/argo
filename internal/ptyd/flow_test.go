@@ -952,7 +952,6 @@ func TestRingReadAt(t *testing.T) {
 }
 
 func TestRingReadInto(t *testing.T) {
-	t.Parallel()
 	r := newRing(8)
 	r.Write([]byte("abcdef"))
 	dst := make([]byte, 16)

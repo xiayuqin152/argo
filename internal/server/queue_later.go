@@ -81,14 +81,21 @@ func checkNotBefore(at, now time.Time) error {
 // schedule adds it to run's scheduled messages; q is locked.
 func (q *runQueue) schedule(run string, it queueItem) error {
 	if q.laterErr != "" {
-		return invalid("%s", q.laterErr)
+		return markNotSent(invalid("%s", q.laterErr))
 	}
+	beforeItems := slices.Clone(q.doc.Items)
+	beforeHidden := slices.Clone(q.hidden)
+	q.makeRoomFromNativeAccepted(queueMaxItems - len(q.later) - 1)
 	if len(q.doc.Items)+len(q.later) >= queueMaxItems {
-		return invalid("排队消息已满（%d 条），先发送或撤回一些", queueMaxItems)
+		q.doc.Items = beforeItems
+		q.hidden = beforeHidden
+		return markNotSent(invalid("排队消息已满（%d 条），先发送或撤回一些", queueMaxItems))
 	}
 	q.later = append(append([]queueItem{}, q.later...), it)
 	if err := q.saveLater(run); err != nil {
 		q.later = q.later[:len(q.later)-1]
+		q.doc.Items = beforeItems
+		q.hidden = beforeHidden
 		return err
 	}
 	return nil

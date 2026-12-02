@@ -24,6 +24,25 @@ test('the attention queue merges hand-started CLIs across workspaces by terminal
   const queue = attentionQueue(new Map([['ws', [{ run: 'r', terminal: 'managed', state: 'waiting' }]]]), [], Date.now(), terms);
   assert.deepEqual(queue.map((a) => a.run), ['r', 'unmanaged:hand']);
 });
+
+test('the attention queue drops superseded released/exited managed cards in favor of live unmanaged CLIs without mutating input', () => {
+  const now = Date.now();
+  const at = new Date(now - 60_000).toISOString();
+  for (const marker of [{ released: true }, { endReason: 'exit' }, { exitCode: 1 }]) {
+    const managedList = [
+      { run: 'r-superseded', terminal: 't-rel', state: 'error', stateStartedAt: at, ...marker },
+      { run: 'r-active', terminal: 't-act', state: 'waiting', stateStartedAt: at },
+    ];
+    const byWs = new Map([['ws', managedList]]);
+    const terms = [
+      { id: 't-rel', ws: 'ws', alive: true, unmanaged: { engine: 'claude', state: 'waiting', stateAt: at } },
+      { id: 't-act', ws: 'ws', alive: true, unmanaged: { engine: 'codex', state: 'waiting', stateAt: at } },
+    ];
+    const queue = attentionQueue(byWs, [{ id: 'ws' }], now, terms);
+    assert.deepEqual(queue.map((a) => a.run), ['r-active', 'unmanaged:t-rel'], JSON.stringify(marker));
+    assert.equal(byWs.get('ws').length, 2, 'byWs input list is never mutated');
+  }
+});
 function fakeIO(overrides = {}) {
   const calls = [];
   let ws = 'current-ws';

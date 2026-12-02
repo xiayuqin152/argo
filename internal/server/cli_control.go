@@ -23,14 +23,52 @@ import (
 // handler. Workspace is derived from the run/terminal or verified task team,
 // never from request JSON.
 type cliCaller struct {
-	Run       string
-	Terminal  string
-	Task      string
-	Workspace string
-	Agent     bool
-	Peer      int
-	Creator   *ptyd.TerminalCreator
-	External  *hostedCaller
+	Run         string
+	Terminal    string
+	Task        string
+	Workspace   string
+	Agent       bool
+	Peer        int
+	Creator     *ptyd.TerminalCreator
+	External    *hostedCaller
+	taskUnowned bool
+}
+
+var cliReadExternalPeerPatterns = []string{
+	"GET /api/agents/{run}/queue",
+	"GET /api/agents/{run}/queue/{id}",
+	"GET /api/terminals/{id}/wakes",
+	"GET /api/terminals/{id}/continue",
+	"GET /api/sessions/{id}/wakes",
+	"GET /api/agent-approvals/{id}",
+	"GET /api/workspaces/{id}/simulator/devices",
+	"GET /api/workspaces/{id}/simulator/status",
+	"GET /api/workspaces/{id}/simulator/screenshot",
+	"GET /api/agents/{run}/task-reports/{execution}/previous",
+}
+
+// cliRouteNeedsExternalPeer reports whether a CLI route needs externalPeer
+// discovery when no Run/Terminal/Task is set. All non-Read capabilities fail
+// closed (return true); Read routes need it only when they inspect cliCallerFrom.
+func cliRouteNeedsExternalPeer(route argocli.Route) bool {
+	if route.Capability != argocli.Read {
+		return true
+	}
+	switch route.Pattern {
+	case "GET /api/agents/{run}/queue",
+		"GET /api/agents/{run}/queue/{id}",
+		"GET /api/terminals/{id}/wakes",
+		"GET /api/terminals/{id}/continue",
+		"GET /api/sessions/{id}/wakes",
+		"GET /api/agent-approvals/{id}",
+		"GET /api/workspaces/{id}/simulator/devices",
+		"GET /api/workspaces/{id}/simulator/status",
+		"GET /api/workspaces/{id}/simulator/screenshot",
+		"GET /api/agents/{run}/task-reports/{execution}/previous":
+		return true
+	default:
+		return false
+	}
 }
 
 type cliCallerKey struct{}
@@ -49,14 +87,19 @@ func (s *Server) RegisterCLIControl(c *control.Server) {
 		if err := decodeControl(req, &p); err != nil {
 			return nil, err
 		}
-		caller, err := s.resolveCLICaller(ctx, req, isTaskReportComparison(p.Method, p.Path))
-		if err != nil {
-			return nil, err
-		}
 		s.Handler() // initialise the full API mux once, including fixed endpoints
 		// clone is write-global, denied to Agent/task callers by default.
 		ctx = context.WithValue(ctx, repoCloneCLIKey{}, req.Run == "" && req.Task == "")
-		return s.cliRequest(ctx, s.apiMux, p, caller)
+		r, handler, route, err := s.prepareCLIRequest(ctx, s.apiMux, p)
+		if err != nil {
+			return nil, err
+		}
+		reportRead := route.Pattern == "GET /api/agents/{run}/task-reports/{execution}/previous"
+		caller, err := s.resolveCLICallerWithOptions(ctx, req, reportRead, cliRouteNeedsExternalPeer(route))
+		if err != nil {
+			return nil, err
+		}
+		return s.cliRequestPrepared(r, handler, route, p, caller)
 	})
 	c.Handle("cli.context", func(ctx context.Context, req control.Request) (any, error) {
 		out := map[string]any{"run": req.Run, "terminal": req.Terminal, "task": req.Task}
@@ -77,7 +120,18 @@ func (s *Server) RegisterCLIControl(c *control.Server) {
 }
 
 func (s *Server) resolveCLICaller(ctx context.Context, req control.Request, reportRead bool) (cliCaller, error) {
-	caller := cliCaller{Run: req.Run, Terminal: req.Terminal, Task: req.Task, Agent: req.Run != "" || req.Agent, Peer: req.Peer}
+	return s.resolveCLICallerWithOptions(ctx, req, reportRead, true)
+}
+
+func (s *Server) resolveCLICallerWithOptions(ctx context.Context, req control.Request, reportRead, needExternal bool) (cliCaller, error) {
+	caller := cliCaller{
+		Run:         req.Run,
+		Terminal:    req.Terminal,
+		Task:        req.Task,
+		Agent:       req.Run != "" || req.Agent,
+		Peer:        req.Peer,
+		taskUnowned: req.TaskUnowned,
+	}
 	if req.Run != "" || req.Terminal != "" || req.TaskRun != "" {
 		var ws string
 		var err error
@@ -91,7 +145,7 @@ func (s *Server) resolveCLICaller(ctx context.Context, req control.Request, repo
 		}
 		caller.Workspace = ws
 	}
-	if caller.Run == "" && caller.Terminal == "" && caller.Task == "" {
+	if needExternal && caller.Run == "" && caller.Terminal == "" && caller.Task == "" {
 		caller.External = s.externalPeer(req.Peer)
 		if caller.External != nil {
 			caller.Workspace, caller.Agent = caller.External.Workspace, true
@@ -147,11 +201,15 @@ func (s *Server) cliRequest(ctx context.Context, mux *http.ServeMux, p argocli.R
 	if err != nil {
 		return argocli.Response{}, err
 	}
+	return s.cliRequestPrepared(r, handler, route, p, caller)
+}
+
+func (s *Server) cliRequestPrepared(r *http.Request, handler http.Handler, route argocli.Route, p argocli.Request, caller cliCaller) (argocli.Response, error) {
 	terminalCreate := route.Pattern == "POST /api/terminals"
 	if terminalCreate && caller.Task != "" {
 		return argocli.Response{}, &control.Error{Msg: "后台任务不能新建可见终端标签。执行命令请用当前任务的原生 shell 工具；验收复用 task 的 --check（argo task check <id> 查看既有复核）；读取任务输出用 argo task read <id>。需要交互终端时由用户在页面新建", Code: control.CodeFailed}
 	}
-	if terminalCreate {
+	if terminalCreate && !caller.taskUnowned {
 		task, owned, err := providers.TaskExecutionFromPeer(caller.Peer)
 		if err != nil {
 			return argocli.Response{}, fmt.Errorf("确认终端创建任务失败，未创建终端：%w", err)

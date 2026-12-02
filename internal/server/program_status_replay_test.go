@@ -16,6 +16,11 @@ import (
 // hello, an attach whose replay already contains the CLI's question while the
 // attach Info still predates it (the load-induced ordering: the reader
 // attaches only after the question was printed), and a current get.
+type fakeStreamFrame struct {
+	event *ptyd.Event
+	data  []byte
+}
+
 type fakeSignalPTYD struct {
 	ln          net.Listener
 	attachInfo  ptyd.Info // stale snapshot returned together with attach
@@ -25,6 +30,7 @@ type fakeSignalPTYD struct {
 
 	gets      chan struct{}
 	snapshots chan struct{}
+	live      chan fakeStreamFrame
 	conns     map[net.Conn]bool
 	mu        sync.Mutex
 	closed    bool
@@ -46,6 +52,7 @@ func newFakeSignalPTYD(t *testing.T, attachInfo, currentInfo ptyd.Info, replay [
 		end:         int64(len(replay)),
 		gets:        make(chan struct{}, 8),
 		snapshots:   make(chan struct{}, 8),
+		live:        make(chan fakeStreamFrame, 16),
 		conns:       map[net.Conn]bool{},
 	}
 	f.wg.Add(1)
@@ -125,10 +132,28 @@ func (f *fakeSignalPTYD) handle(conn net.Conn) {
 			if ptyd.WriteFrame(conn, ptyd.FrameData, f.replay[from:]) != nil {
 				return
 			}
-			// Keep the stream open like a live terminal until the test ends.
+			// Keep the stream open like a live terminal and forward any test-injected frames.
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for {
+					if _, _, err := ptyd.ReadFrame(conn); err != nil {
+						return
+					}
+				}
+			}()
 			for {
-				if _, _, err := ptyd.ReadFrame(conn); err != nil {
+				select {
+				case <-done:
 					return
+				case fr := <-f.live:
+					if fr.event != nil {
+						if ptyd.WriteJSON(conn, *fr.event) != nil {
+							return
+						}
+					} else if ptyd.WriteFrame(conn, ptyd.FrameData, fr.data) != nil {
+						return
+					}
 				}
 			}
 		case "get":
@@ -203,4 +228,85 @@ func TestReadSignalsReplayUsesCurrentInfo(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("readSignals goroutine did not stop after context cancel")
+}
+
+func TestProgramStatusPostReadyGapClearsSecondary(t *testing.T) {
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	info := ptyd.Info{ID: "term-gap", Alive: true, OutputAt: base}
+	// Initial replay has a secondary working job and a secondary blocked job.
+	replay := []byte("\x1b]7501;state=working:id=job-work\x1b\\\x1b]7501;state=blocked:id=job-blk\x1b\\")
+	fake := newFakeSignalPTYD(t, info, info, replay)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	s := &Server{
+		PTY:         &ptyd.Client{Socket: fake.ln.Addr().String()},
+		ctx:         ctx,
+		cancel:      cancel,
+		signalWatch: map[string]*signalWatch{},
+	}
+
+	seen := s.terminalSignals("term-gap", "", true)
+	if !seen.ok {
+		t.Fatal("replay signals never became ready")
+	}
+	if at, ok := seen.secondaryWorking(); !ok || !at.Equal(base) {
+		t.Fatalf("replay secondaryWorking = (%v, %v), want (%v, true)", at, ok, base)
+	}
+	if at, ok := seen.secondaryBlocked(); !ok || !at.Equal(base) {
+		t.Fatalf("replay secondaryBlocked = (%v, %v), want (%v, true)", at, ok, base)
+	}
+
+	waitFor := func(desc string, pred func(termSignals) bool) termSignals {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			cur := s.terminalSignals("term-gap", "", false)
+			if pred(cur) {
+				return cur
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s; last=%+v", desc, s.terminalSignals("term-gap", "", false))
+		return termSignals{}
+	}
+
+	// Post-ready Resume=true snapshot preserves existing secondary jobs.
+	resumeEnd := int64(len(replay))
+	fake.live <- fakeStreamFrame{event: &ptyd.Event{Type: "snapshot", Offset: resumeEnd, End: &resumeEnd, Resume: true}}
+	fake.live <- fakeStreamFrame{data: []byte("\x1b]7501;state=done\x1b\\")}
+	cur := waitFor("resume primary done", func(sig termSignals) bool { return sig.status.State == "done" })
+	if _, ok := cur.secondaryWorking(); !ok {
+		t.Fatal("Resume=true snapshot must preserve secondaryWorking")
+	}
+	if _, ok := cur.secondaryBlocked(); !ok {
+		t.Fatal("Resume=true snapshot must preserve secondaryBlocked")
+	}
+
+	// Post-ready non-resume snapshot (gap resync) clears stale secondary jobs,
+	// and replayed bytes after it repopulate only still-active jobs.
+	gapEnd := int64(len(replay) + 100)
+	fake.live <- fakeStreamFrame{event: &ptyd.Event{Type: "snapshot", Offset: gapEnd, End: &gapEnd, Resume: false}}
+	cur = waitFor("gap clear secondary", func(sig termSignals) bool {
+		_, w := sig.secondaryWorking()
+		_, b := sig.secondaryBlocked()
+		return !w && !b
+	})
+
+	// Replayed bytes after the gap repopulate a still-active job.
+	fake.live <- fakeStreamFrame{data: []byte("\x1b]7501;state=working:id=job-alive\x1b\\")}
+	cur = waitFor("post-gap repopulated job", func(sig termSignals) bool {
+		_, w := sig.secondaryWorking()
+		return w
+	})
+	if _, b := cur.secondaryBlocked(); b {
+		t.Fatal("stale blocked job should not return after gap resync")
+	}
+
+	// Primary state=clear clears remaining secondary jobs.
+	fake.live <- fakeStreamFrame{data: []byte("\x1b]7501;state=clear\x1b\\")}
+	waitFor("primary clear removes secondary", func(sig termSignals) bool {
+		_, w := sig.secondaryWorking()
+		return sig.status.State == "" && !w
+	})
 }

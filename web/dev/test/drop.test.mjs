@@ -1,6 +1,8 @@
 // node --test web/dev/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
 import {
   hasFiles, isVscodeDrag, uriToPath, vscodePaths, safeForTerminal, mention, shellWord, dropText, dropPaste, overlayText, targetName, checkFiles,
   MAX_FILES, MAX_FILE_BYTES,
@@ -100,4 +102,99 @@ test('overlay and file checks', () => {
   assert.match(checkFiles([f('a', 1), f('big.mov', MAX_FILE_BYTES + 1)]), /big\.mov.*50 MiB/);
   assert.match(checkFiles(Array.from({ length: MAX_FILES + 1 }, (_, i) => f('f' + i, 1))), /最多上传 20 个/);
   assert.equal(checkFiles([]), '没有文件');
+});
+
+function dropTargetFixture() {
+  const source = fs.readFileSync(new URL('../../js/terminals.js', import.meta.url), 'utf8');
+  const start = source.indexOf('let dropContextGeneration = 0;');
+  const end = source.indexOf('export async function writeTo(', start);
+  assert.ok(start >= 0 && end > start, 'captureDropTarget slice markers');
+  const listeners = new Map();
+  let host = 'host-a', paneRef = null;
+  const app = { wsId: 'ws-1' };
+  const warnings = [];
+  const sandbox = {
+    app,
+    bus: { on: (name, fn) => listeners.set(name, fn) },
+    activeHostID: () => host,
+    paneOf: (id, h) => (paneRef && paneRef.id === id && paneRef.hostID === h ? paneRef : null),
+    toast: (m) => warnings.push(m),
+  };
+  const api = vm.runInNewContext(source.slice(start, end).replace(/^export /gm, '') + '\n({ captureDropTarget, validUnmanagedDropIdentity, unmanagedTargetIdentity, sameDropIdentity })', sandbox);
+  return {
+    ...api, app, warnings,
+    setPane(p) { paneRef = p; return p; },
+    setHost(h) { host = h; },
+    emit(name) { listeners.get(name)?.(); },
+  };
+}
+
+test('UX-06: captureDropTarget resolves unmanaged identity in Terminal mode, survives polling object churn, and uses @path + unmanaged cwd', () => {
+  const f = dropTargetFixture();
+  const id = { engine: 'claude', session: 'sess-1', pid: 4242, start: '12345', started: '2026-11-20T10:00:00Z' };
+  const pane = f.setPane({
+    hostID: 'host-a', ws: 'ws-1', id: 't1', ctx: 'root:/repo', term: {}, released: false,
+    agent: null, isAgentPane: true, chat: null,
+    info: { alive: true, cwd: '/repo', cwdNow: '/repo', unmanaged: { engine: 'claude', cwd: '/repo/sub', session: { engine: 'claude', id: 'sess-1', identity: { ...id } } } },
+  });
+  const ctx = f.captureDropTarget(pane);
+  assert.ok(ctx);
+  assert.deepEqual(JSON.parse(JSON.stringify(ctx.target)), id);
+  assert.equal(ctx.agent, true, 'unmanaged CLI gets @path mentions');
+  assert.equal(ctx.cwd, '/repo/sub', 'unmanaged CLI uses its process cwd');
+  assert.equal(ctx.valid(), true);
+  assert.deepEqual(f.warnings, []);
+
+  // Polling replaces info.unmanaged with a brand-new object carrying the same fields.
+  pane.info.unmanaged = { engine: 'claude', cwd: '/repo/sub', session: { engine: 'claude', id: 'sess-1', identity: { ...id } } };
+  assert.equal(ctx.valid(), true, 'polling object churn must not invalidate upload');
+
+  // PID rotation on --resume <same-id> invalidates valid().
+  pane.info.unmanaged = { engine: 'claude', cwd: '/repo/sub', session: { engine: 'claude', id: 'sess-1', identity: { ...id, pid: 9999 } } };
+  assert.equal(ctx.valid(), false, 'restarted CLI with new PID must invalidate');
+});
+
+test('UX-06: captureDropTarget prefers valid unmanaged.session.identity over stale chat.identity and validates fields', () => {
+  const f = dropTargetFixture();
+  const fresh = { engine: 'claude', session: 's1', pid: 100, start: '11', started: '2026-11-20T10:00:00Z' };
+  const staleChat = { engine: 'claude', session: 's1', pid: 50, start: '10', started: '2026-11-20T09:00:00Z' };
+  const pane = f.setPane({
+    hostID: 'host-a', ws: 'ws-1', id: 't1', ctx: 'root:/repo', term: {}, released: false,
+    agent: null, isAgentPane: true, chat: { identity: staleChat },
+    info: { alive: true, cwd: '/repo', unmanaged: { engine: 'claude', session: { engine: 'claude', id: 's1', identity: fresh } } },
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(f.captureDropTarget(pane).target)), fresh);
+
+  // Invalid unmanaged identity (zero pid / zero timestamp) falls back to valid chat.identity.
+  pane.info.unmanaged.session.identity = { ...fresh, pid: 0 };
+  assert.deepEqual(JSON.parse(JSON.stringify(f.captureDropTarget(pane).target)), staleChat);
+  pane.info.unmanaged.session.identity = { ...fresh, started: '0001-01-01T00:00:00Z' };
+  assert.deepEqual(JSON.parse(JSON.stringify(f.captureDropTarget(pane).target)), staleChat);
+});
+
+test('UX-06: captureDropTarget allows fresh sessions, Gemini/OpenCode CLIs, and plain shells', () => {
+  const f = dropTargetFixture();
+  for (const engine of ['claude', 'gemini', 'opencode']) {
+    const pane = f.setPane({
+      hostID: 'host-a', ws: 'ws-1', id: 't1', ctx: 'root:/repo', term: {}, released: false,
+      agent: null, isAgentPane: true, chat: null,
+      info: { alive: true, cwd: '/repo', unmanaged: { engine } },
+    });
+    const ctx = f.captureDropTarget(pane);
+    assert.ok(ctx, `${engine} without session must still accept drops`);
+    assert.equal(ctx.target, null);
+    assert.equal(ctx.agent, true);
+    assert.equal(ctx.valid(), true);
+  }
+
+  const shell = f.setPane({
+    hostID: 'host-a', ws: 'ws-1', id: 't2', ctx: 'root:/repo', term: {}, released: false,
+    agent: null, isAgentPane: false, chat: null,
+    info: { alive: true, cwd: '/repo', cwdNow: '/repo/dir' },
+  });
+  const shellCtx = f.captureDropTarget(shell);
+  assert.equal(shellCtx.agent, false);
+  assert.equal(shellCtx.target, null);
+  assert.equal(shellCtx.cwd, '/repo/dir');
+  assert.equal(shellCtx.valid(), true);
 });

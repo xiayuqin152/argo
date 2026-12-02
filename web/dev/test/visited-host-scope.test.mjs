@@ -311,3 +311,55 @@ test('权威对账保留读取期间本地新创建的终端，不误清其他�
   assert.equal(f.poolPane('shared-term')?.disposed, false, '存活面板不被回收');
   assert.equal(f.poolPane('b2')?.disposed, false, '存活面板不被回收');
 });
+
+test('UX-36: settleWorkspace redraws newly revealed fallback tab, skips unchanged visible active tab, and honors pendingNewTab', () => {
+  const setup = ({ active = 't1', hideFallback = true, pendingNewTab = null } = {}) => {
+    const f = fixture();
+    f.aInfo.context = 'root:/repo'; f.aInfo.cwd = '/repo';
+    f.app.ui = { ctx: 'root:/repo', contexts: { 'root:/repo': {
+      active,
+      tabs: [
+        { id: 't1', tree: { k: 'terminal', id: 'shared-term' }, focus: 'terminal:shared-term' },
+        { id: 't2', tree: { k: 'terminal', id: 'b2' }, focus: 'terminal:b2' },
+      ],
+    } } };
+    const rendered = [];
+    const el1 = { hidden: active !== 't1', remove() {}, contains: (el) => el === f.poolPane('shared-term')?.el };
+    const el2 = { hidden: hideFallback, remove() {}, contains: (el) => el === f.poolPane('b2')?.el };
+    f.sandbox.spaces.set('root:/repo', { tabEls: new Map([['t1', el1], ['t2', el2]]) });
+    f.sandbox.renderTab = (ctx, tab) => rendered.push({ ctx, id: tab.id });
+    f.sandbox.syncPaneCloseButtons = () => {};
+    f.sandbox.syncTermBodyRail = () => {};
+    f.sandbox.isFloating = () => false;
+    f.sandbox.pendingNewTab = pendingNewTab;
+    f.leave();
+    assert.equal(f.sandbox.showVisited('shared'), true);
+    return { f, rendered, el1, el2 };
+  };
+
+  // 1. Active tab t1 exited on server -> fallback t2 becomes active and must call renderTab + unhide.
+  {
+    const { f, rendered, el2 } = setup();
+    assert.equal(f.sandbox.showWorkspace([f.app.terms.get('b2')]), true);
+    assert.equal(f.app.ui.contexts['root:/repo'].active, 't2');
+    assert.deepEqual(rendered, [{ ctx: 'root:/repo', id: 't2' }], 'fallback tab must invoke renderTab to ensureOpen');
+    assert.equal(el2.hidden, false, 'fallback tab is unhidden');
+  }
+
+  // 2. Unchanged visible active tab skips renderTab.
+  {
+    const { f, rendered, el1, el2 } = setup();
+    assert.equal(f.sandbox.showWorkspace([f.aInfo, f.app.terms.get('b2')]), true);
+    assert.deepEqual(rendered, [], 'unchanged visible active tab must skip renderTab');
+    assert.equal(el1.hidden, false);
+    assert.equal(el2.hidden, true);
+  }
+
+  // 3. pendingNewTab selected for ctx keeps fallback hidden and skips renderTab on fallback.
+  {
+    const { f, rendered, el2 } = setup({ pendingNewTab: { selected: true, ctx: 'root:/repo' } });
+    assert.equal(f.sandbox.showWorkspace([f.app.terms.get('b2')]), true);
+    assert.deepEqual(rendered, [], 'pendingNewTab suppresses fallback reveal redraw');
+    assert.equal(el2.hidden, true, 'fallback tab stays hidden while inline new-tab is selected');
+  }
+});

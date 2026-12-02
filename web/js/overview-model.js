@@ -11,7 +11,8 @@
 // reset clears the card without touching the raw status.
 
 import { usageMetrics, formatTokens, isStuck, stuckText, busyText, elapsed, patrolOf, patrolText } from './usage.js';
-import { attention, attentionKind, isNeedsYou, uiStatus } from './agentstate.js';
+import { attention, attentionKind, isNeedsYou } from './agentstate.js';
+import { agentDisplayStatus } from './sidebar-model.js';
 import { unexpectedEnd } from './end-reason-model.js';
 import { normHostID } from './host-client.js';
 
@@ -283,9 +284,11 @@ export const OVERVIEW_STATES = Object.freeze([
 export function stateBucket(a) {
   if (!a) return '';
   if (a.state === 'waiting' || isNeedsYou(a)) return 'waiting';
-  if (a.state === 'working') return 'working';
-  if (a.state === 'error') return 'error';
-  if (a.state === 'done') return uiStatus(a) === 'idle' ? 'idle' : 'done';
+  const st = agentDisplayStatus(a);
+  if (st === 'waiting') return 'waiting';
+  if (st === 'error') return 'error';
+  if (st === 'working') return 'working';
+  if (a.state === 'done') return st === 'idle' ? 'idle' : 'done';
   return '';
 }
 

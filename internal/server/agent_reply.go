@@ -33,53 +33,54 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		Text       string `json:"text"`
 	}
 	if err := decode(r, 256<<10, &body); err != nil {
-		fail(w, err)
+		fail(w, markNotSent(err))
 		return
 	}
 	text, err := messageText(body.Terminal, body.Text)
 	if err != nil {
-		fail(w, err)
+		fail(w, markNotSent(err))
 		return
 	}
 	if body.QuestionID == "" {
-		writeError(w, http.StatusConflict, errStaleQuestion)
+		writeError(w, http.StatusConflict, markNotSent(errStaleQuestion))
 		return
 	}
 	run := r.PathValue("run")
 	info, err := s.agentTerminal(run)
 	if err != nil {
-		agentFail(w, err)
+		agentFail(w, markNotSent(err))
 		return
 	}
 	if info.ID != body.Terminal || !info.Alive {
-		writeError(w, http.StatusConflict, errStaleQuestion)
+		writeError(w, http.StatusConflict, markNotSent(errStaleQuestion))
 		return
 	}
 	defer s.lockSubmit(body.Terminal)()
 	if s.isAdopting(body.Terminal) {
-		writeError(w, http.StatusConflict, errStaleQuestion)
+		writeError(w, http.StatusConflict, markNotSent(errStaleQuestion))
 		return
 	}
 	info, err = s.agentTerminal(run)
 	if err != nil {
 		if errors.Is(err, errNoAgent) {
-			writeError(w, http.StatusConflict, errStaleQuestion)
+			writeError(w, http.StatusConflict, markNotSent(errStaleQuestion))
 			return
 		}
-		agentFail(w, err)
+		agentFail(w, markNotSent(err))
 		return
 	}
 	if info.ID != body.Terminal || !info.Alive {
-		writeError(w, http.StatusConflict, errStaleQuestion)
+		writeError(w, http.StatusConflict, markNotSent(errStaleQuestion))
 		return
 	}
 	e, err := s.agents.entry(run)
 	if err != nil {
-		agentFail(w, err)
+		agentFail(w, markNotSent(err))
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	wrote := false
 	err = store.WithRunLock(run, func() error {
 		if now, gerr := s.PTY.Get(info.ID); gerr == nil {
 			if !now.Alive || AgentRunOf(now) != run {
@@ -177,6 +178,7 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		claims[body.Agent] = claim
+		wrote = true
 		if err := store.Write(run, "question-replies.json", claims); err != nil {
 			return err
 		}
@@ -202,6 +204,13 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		}
 		return e.acknowledgeWaiting([]string{body.QuestionID})
 	})
+	if err != nil {
+		if wrote {
+			err = markMaybeSent(err)
+		} else {
+			err = markNotSent(err)
+		}
+	}
 	var refused terminalOnly
 	if errors.As(err, &refused) {
 		writeError(w, refused.status, err)

@@ -264,3 +264,110 @@ func TestTeamReportSearchMissingWorkdirDoesNotGuessPreviewRoot(t *testing.T) {
 		t.Fatalf("explicit absolute reference lost: %+v", matches)
 	}
 }
+
+func referenceReportSnippet(text, query string) string {
+	text = model.Clean(text)
+	lower := strings.ToLower(text)
+	at := strings.Index(lower, strings.ToLower(query))
+	if at < 0 {
+		return ""
+	}
+	chars := []rune(text)
+	atRune := utf8.RuneCountInString(lower[:at])
+	prefix, tail := chars[:atRune], chars[atRune:]
+	start := max(0, len(prefix)-35)
+	snippet := string(prefix[start:]) + string(tail[:min(len(tail), 125)])
+	if start > 0 {
+		snippet = "…" + snippet
+	}
+	if len(tail) > 125 {
+		snippet += "…"
+	}
+	return snippet
+}
+
+func TestTeamReportSearchUnicodeCaseLengthShiftParity(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		text  string
+		query string
+	}{
+		{"I-dot prefix 2B->1B", strings.Repeat("İ", 45) + "NEEDLE" + strings.Repeat("尾", 140), "needle"},
+		{"A-stroke prefix 2B->3B", strings.Repeat("Ⱥ", 50) + "NEEDLE" + strings.Repeat("a", 130), "needle"},
+		{"Kelvin prefix 3B->1B", strings.Repeat("K", 40) + "NEEDLE" + strings.Repeat("中", 130), "needle"},
+		{"mixed shift exact boundary 35/125", strings.Repeat("İȺK", 11) + "ab" + "NEEDLE" + strings.Repeat("x", 119), "needle"},
+		{"mixed shift boundary 36/126", strings.Repeat("İȺK", 12) + "NEEDLE" + strings.Repeat("x", 120), "needle"},
+		{"short no ellipsis", "İȺK NEEDLE ok", "needle"},
+		{"match inside Kelvin", strings.Repeat("Ⱥ", 38) + "KELVIN" + strings.Repeat("İ", 150), "kelvin"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			want := referenceReportSnippet(tc.text, tc.query)
+			matches, more := matchTaskReport(providers.TaskMeta{
+				Report: &providers.TaskReport{Summary: tc.text},
+			}, tc.query)
+			if more != 0 || len(matches) != 1 {
+				t.Fatalf("matches = %+v, more = %d", matches, more)
+			}
+			if matches[0].Snippet != want {
+				t.Fatalf("snippet mismatch:\n got: %q\nwant: %q", matches[0].Snippet, want)
+			}
+			if !utf8.ValidString(matches[0].Snippet) {
+				t.Fatalf("invalid UTF-8 snippet: %q", matches[0].Snippet)
+			}
+		})
+	}
+}
+
+func TestTeamReportSearchEqualTimestampLatestTieBreakAndCacheCancel(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, ws, task := reportSearchEnv(t)
+	sameTime := task.Created
+
+	// Equal timestamps in one family: larger ID ("tie-z") must win as latest.
+	rA := task
+	rA.ID, rA.TaskID = "tie-a", "fam-tie"
+	rA.Created = sameTime
+	rA.Report = &providers.TaskReport{Status: "done", Summary: "older-id OLDONLY"}
+	protocolTaskFixture(t, rA, "")
+
+	rZ := task
+	rZ.ID, rZ.TaskID = "tie-z", "fam-tie"
+	rZ.Created = sameTime
+	rZ.Report = &providers.TaskReport{Status: "done", Summary: "newer-id NEWONLY"}
+	protocolTaskFixture(t, rZ, "")
+
+	out, w := reportSearchRead(t, s, task.Run, ws.ID, "OLDONLY", "")
+	if w.Code != 200 || len(out.Rows) != 0 || out.Coverage.Executions != 2 || out.Coverage.Searched != 1 {
+		t.Fatalf("discarded equal-ts round should not match in !history: %d %+v", w.Code, out)
+	}
+	out, w = reportSearchRead(t, s, task.Run, ws.ID, "NEWONLY", "")
+	if w.Code != 200 || len(out.Rows) != 1 || out.Rows[0].ID != "tie-z" || out.Rows[0].Round != 2 || out.Rows[0].Rounds != 2 || out.Rows[0].Latest != "tie-z" {
+		t.Fatalf("equal-ts winner mismatch: %d %+v", w.Code, out)
+	}
+
+	// Cached path must still honor canceled context before returning cached entry.
+	cache := map[string]error{}
+	ok, err := taskInWorkspaceContextCached(context.Background(), ws, rZ, cache)
+	if !ok || err != nil || len(cache) == 0 {
+		t.Fatalf("expected cached workspace hit: ok=%v err=%v cache=%v", ok, err, cache)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if ok, err := taskInWorkspaceContextCached(canceled, ws, rZ, cache); ok || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled context should not use cached entry: ok=%v err=%v", ok, err)
+	}
+	// Never cache context.Canceled for a fresh path.
+	freshTask := rZ
+	freshTask.Workdir = filepath.Join(rZ.Workdir, "sub-fresh")
+	if _, err := taskInWorkspaceContextCached(canceled, ws, freshTask, cache); !errors.Is(err, context.Canceled) {
+		t.Fatalf("fresh canceled err = %v", err)
+	}
+	if _, cached := cache[freshTask.Workdir]; cached {
+		t.Fatal("context.Canceled must not be stored in resolve cache")
+	}
+}

@@ -41,7 +41,7 @@ public final class HostLayoutStore {
         }
     }
 
-    private func fileURL(_ hostID: UUID) -> URL {
+    func fileURL(_ hostID: UUID) -> URL {
         directory.appendingPathComponent("\(hostID.uuidString.lowercased()).json", isDirectory: false)
     }
 

@@ -129,48 +129,156 @@ func (n *trustNotice) counts() *trustCounts {
 	return &c
 }
 
+// brokenTrust caches the last read failure for a run's trust-notice.json keyed
+// by the full fileStamp observed BEFORE store.Read. Any change to the file
+// (repair, chmod, delete, symlink swap) invalidates the cached error.
+type brokenTrust struct {
+	stamp fileStamp
+	err   error
+}
+
+var brokenTrustCounts = trustCounts{Broken: true}
+
+func statPathStamp(path string) (fileStamp, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileStamp{}, err
+	}
+	st := fileStamp{
+		mod:  info.ModTime().UnixNano(),
+		size: info.Size(),
+		mode: info.Mode(),
+		ok:   true,
+	}
+	fillSysStamp(&st, info)
+	return st, nil
+}
+
 // trustNotices caches each run's notice file (absent included) and the
 // directories noticed by this loomd, so two Agents started at once in one new
-// repository give one notice. A record that cannot be read is not cached: it
-// is read again on the next use, so a repaired file shows up by itself.
+// repository give one notice. A record that cannot be read is cached only for
+// its exact fileStamp so polling does not re-read unchanged broken files while
+// any repair, chmod, delete or symlink swap takes effect immediately.
 type trustNotices struct {
-	mu    sync.Mutex
-	runs  map[string]*trustNotice
-	read  map[string]bool
-	errs  map[string]string // last logged read error per run
-	paths map[string]bool
+	mu     sync.RWMutex
+	runs   map[string]*trustNotice
+	counts map[string]*trustCounts
+	read   map[string]bool
+	broken map[string]brokenTrust
+	errs   map[string]string // last logged read error per run
+	paths  map[string]bool
 }
 
 func newTrustNotices() *trustNotices {
-	return &trustNotices{runs: map[string]*trustNotice{}, read: map[string]bool{}, errs: map[string]string{}, paths: map[string]bool{}}
+	return &trustNotices{
+		runs:   map[string]*trustNotice{},
+		counts: map[string]*trustCounts{},
+		read:   map[string]bool{},
+		broken: map[string]brokenTrust{},
+		errs:   map[string]string{},
+		paths:  map[string]bool{},
+	}
 }
 
-func (t *trustNotices) getLocked(run string) (*trustNotice, error) {
-	if t.read[run] {
-		return t.runs[run], nil
+func (t *trustNotices) cachedReadLocked(run string) (*trustNotice, *trustCounts) {
+	n := t.runs[run]
+	c, ok := t.counts[run]
+	if !ok && n != nil {
+		c = n.counts()
 	}
+	return n, c
+}
+
+// load returns the cached immutable *trustNotice and *trustCounts for run,
+// performing all disk I/O outside t.mu.
+func (t *trustNotices) load(run string) (*trustNotice, *trustCounts, error) {
+	t.mu.RLock()
+	if t.read[run] {
+		n, c := t.cachedReadLocked(run)
+		t.mu.RUnlock()
+		return n, c, nil
+	}
+	br, hasBroken := t.broken[run]
+	t.mu.RUnlock()
+
+	var preStamp fileStamp
+	if dir, err := store.Dir(run); err == nil {
+		st, statErr := statPathStamp(filepath.Join(dir, trustNoticeFile))
+		if errors.Is(statErr, os.ErrNotExist) {
+			t.mu.Lock()
+			if t.read[run] {
+				n, c := t.cachedReadLocked(run)
+				t.mu.Unlock()
+				return n, c, nil
+			}
+			delete(t.errs, run)
+			delete(t.broken, run)
+			t.counts[run] = nil
+			t.read[run] = true
+			t.mu.Unlock()
+			return nil, nil, nil
+		}
+		preStamp = st
+		if hasBroken && preStamp.ok && preStamp == br.stamp {
+			return nil, &brokenTrustCounts, br.err
+		}
+	}
+
 	var n trustNotice
 	err := store.Read(run, trustNoticeFile, &n)
 	switch {
 	case err == nil:
+		c := n.counts()
+		t.mu.Lock()
+		if t.read[run] {
+			cur, curC := t.cachedReadLocked(run)
+			t.mu.Unlock()
+			return cur, curC, nil
+		}
+		delete(t.errs, run)
+		delete(t.broken, run)
 		t.runs[run] = &n
-	case !errors.Is(err, os.ErrNotExist):
+		t.counts[run] = c
+		t.read[run] = true
+		t.mu.Unlock()
+		return &n, c, nil
+	case errors.Is(err, os.ErrNotExist):
+		t.mu.Lock()
+		if t.read[run] {
+			cur, curC := t.cachedReadLocked(run)
+			t.mu.Unlock()
+			return cur, curC, nil
+		}
+		delete(t.errs, run)
+		delete(t.broken, run)
+		t.counts[run] = nil
+		t.read[run] = true
+		t.mu.Unlock()
+		return nil, nil, nil
+	default:
+		t.mu.Lock()
+		if t.read[run] {
+			cur, curC := t.cachedReadLocked(run)
+			t.mu.Unlock()
+			return cur, curC, nil
+		}
 		if t.errs[run] != err.Error() {
 			t.errs[run] = err.Error()
 			log.Printf("agent %s: trust notice: %v", run, err)
 		}
-		return nil, err
+		if preStamp.ok {
+			t.broken[run] = brokenTrust{stamp: preStamp, err: err}
+		} else {
+			delete(t.broken, run)
+		}
+		t.mu.Unlock()
+		return nil, &brokenTrustCounts, err
 	}
-	delete(t.errs, run)
-	t.read[run] = true
-	return t.runs[run], nil
 }
 
 func (t *trustNotices) get(run string) (*trustNotice, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	n, err := t.getLocked(run)
-	if n == nil {
+	n, _, err := t.load(run)
+	if err != nil || n == nil {
 		return nil, err
 	}
 	c := *n
@@ -179,36 +287,39 @@ func (t *trustNotices) get(run string) (*trustNotice, error) {
 }
 
 func (t *trustNotices) card(run string) *trustCounts {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	n, err := t.getLocked(run)
+	_, c, err := t.load(run)
 	if err != nil {
-		return &trustCounts{Broken: true}
+		return &brokenTrustCounts
 	}
-	return n.counts()
+	return c
 }
 
 // add records a new notice unless this directory was already noticed. It
 // reports whether a notice was written.
 func (t *trustNotices) add(run string, n trustNotice) (bool, error) {
+	c := n
+	c.Items = slices.Clone(n.Items)
+	counts := c.counts()
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.paths[n.Path] {
+	if t.paths[c.Path] {
 		return false, nil
 	}
-	if err := store.Write(run, trustNoticeFile, n); err != nil {
+	if err := store.Write(run, trustNoticeFile, c); err != nil {
 		return false, err
 	}
-	t.paths[n.Path] = true
-	t.runs[run], t.read[run] = &n, true
+	t.paths[c.Path] = true
+	t.runs[run] = &c
+	t.counts[run] = counts
+	t.read[run] = true
+	delete(t.errs, run)
+	delete(t.broken, run)
 	return true, nil
 }
 
 // seen marks the run's notice seen; a missing notice is os.ErrNotExist.
 func (t *trustNotices) seen(run string) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	n, err := t.getLocked(run)
+	n, _, err := t.load(run)
 	if err != nil {
 		return err // kept as it is, never overwritten
 	}
@@ -218,12 +329,25 @@ func (t *trustNotices) seen(run string) error {
 	if n.Seen {
 		return nil
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if cur := t.runs[run]; cur != nil {
+		if cur.Seen {
+			return nil
+		}
+		n = cur
+	}
 	c := *n
+	c.Items = slices.Clone(n.Items)
 	c.Seen = true
 	if err := store.Write(run, trustNoticeFile, c); err != nil {
 		return err
 	}
 	t.runs[run] = &c
+	t.counts[run] = nil
+	t.read[run] = true
+	delete(t.errs, run)
+	delete(t.broken, run)
 	return nil
 }
 
@@ -234,8 +358,26 @@ type trustWatch struct {
 	dirs         []string        // directories whose project files are listed
 	keys         []string        // trust keys that can cover cwd, most specific first
 	before       map[string]bool // keys already trusted
-	mod          time.Time
-	size         int64
+	stamp        fileStamp
+	every        time.Duration
+}
+
+// hasProjectConfigFile cheaply checks via os.Lstat whether any candidate
+// project config file exists or returns a non-ENOENT error (so unreadable or
+// non-dir .claude still reaches scanProjectConfig without blocking on FIFOs).
+func hasProjectConfigFile(dirs []string) bool {
+	for _, d := range dirs {
+		for _, p := range [3]string{
+			filepath.Join(d, ".claude", "settings.json"),
+			filepath.Join(d, ".claude", "settings.local.json"),
+			filepath.Join(d, ".mcp.json"),
+		} {
+			if _, err := os.Lstat(p); err == nil || !errors.Is(err, os.ErrNotExist) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // prepareTrustWatch is the read-only pre-launch check. It returns nil when
@@ -245,47 +387,69 @@ func prepareTrustWatch(m model.Manifest, ws string) *trustWatch {
 	cwd := filepath.Clean(m.CWD)
 	top, main := gitRoots(cwd)
 	dirs := uniquePaths(cwd, top, main)
-	if len(scanProjectConfig(dirs)) == 0 {
+	if !hasProjectConfigFile(dirs) {
 		return nil
 	}
-	w := &trustWatch{run: m.ID, ws: ws, cwd: cwd, global: claudeGlobalFile(m), dirs: dirs, keys: trustKeys(cwd, main)}
-	if fi, err := os.Stat(w.global); err == nil {
-		w.mod, w.size = fi.ModTime(), fi.Size()
-	}
-	trusted, err := claudeTrust.read(w.global)
+	global := claudeGlobalFile(m)
+	trusted, fi, err := claudeTrust.readStat(global)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Printf("agent %s: trust notice: %v", m.ID, err)
 		return nil // unknown before-state: cannot tell a new trust from an old one
 	}
-	w.before = map[string]bool{}
-	for _, k := range w.keys {
-		if trusted[k] {
-			w.before[k] = true
-		}
-	}
-	real, _ := filepath.EvalSymlinks(cwd)
-	for _, k := range []string{cwd, real, top, main} {
-		if k != "" && w.before[k] {
+	for _, k := range [3]string{cwd, top, main} {
+		if k != "" && trusted[k] {
 			return nil
 		}
 	}
-	return w
+	real, _ := filepath.EvalSymlinks(cwd)
+	if real != "" && trusted[real] {
+		return nil
+	}
+	if len(scanProjectConfig(dirs)) == 0 {
+		return nil
+	}
+	keys := trustKeysWithReal(cwd, real, main)
+	before := map[string]bool{}
+	for _, k := range keys {
+		if trusted[k] {
+			before[k] = true
+		}
+	}
+	return &trustWatch{
+		run:    m.ID,
+		ws:     ws,
+		cwd:    cwd,
+		global: global,
+		dirs:   dirs,
+		keys:   keys,
+		before: before,
+		stamp:  stampFromInfo(fi),
+		every:  trustWatchEvery,
+	}
 }
 
 // watchTrust waits for the trust write of this launch and records the
 // notice when Argo confirmed it.
 func (s *Server) watchTrust(w *trustWatch, terminal string) {
+	every := w.every
+	if every <= 0 {
+		every = trustWatchEvery
+	}
 	deadline := time.Now().Add(trustWatchWindow)
-	for time.Now().Before(deadline) && s.sleep(trustWatchEvery) {
+	for time.Now().Before(deadline) && s.sleep(every) {
 		fi, err := os.Stat(w.global)
-		if err != nil || fi.ModTime().Equal(w.mod) && fi.Size() == w.size {
+		if err != nil {
 			continue
 		}
-		trusted, err := claudeTrust.read(w.global)
+		st := stampFromInfo(fi)
+		if st == w.stamp {
+			continue
+		}
+		trusted, err := claudeTrust.readInfo(w.global, fi)
 		if err != nil {
 			continue // a write in progress; the next change is read again
 		}
-		w.mod, w.size = fi.ModTime(), fi.Size()
+		w.stamp = st
 		key := newTrustKey(w.keys, w.before, trusted)
 		if key == "" {
 			continue
@@ -311,7 +475,7 @@ func (s *Server) watchTrust(w *trustWatch, terminal string) {
 				return
 			}
 			log.Printf("agent %s: trust notice: %v", w.run, err)
-			if !time.Now().Before(deadline) || !s.sleep(trustWatchEvery) {
+			if !time.Now().Before(deadline) || !s.sleep(every) {
 				return
 			}
 		}
@@ -347,45 +511,122 @@ func confirmedByArgo(info ptyd.Info, written time.Time) bool {
 	return false
 }
 
-// claudeTrustCache shares one parse per version (mtime, size) of a global
+// claudeTrustCache shares one parse per version (fileStamp) of a global
 // config file between the pre-launch checks and every watcher (BG128-04):
 // Claude rewrites the file often, and several Agents may start at once.
 type claudeTrustCache struct {
-	mu     sync.Mutex
-	files  map[string]claudeTrustFile
-	parses int // for tests
+	mu       sync.RWMutex
+	files    map[string]claudeTrustFile
+	inflight map[trustFlightKey]*trustFlight
+	parses   int // for tests
 }
 
 type claudeTrustFile struct {
-	mod     time.Time
-	size    int64
+	stamp   fileStamp
 	trusted map[string]bool
+}
+
+type trustFlightKey struct {
+	path  string
+	stamp fileStamp
+}
+
+type trustFlight struct {
+	done    chan struct{}
+	trusted map[string]bool
+	err     error
 }
 
 var claudeTrust = newClaudeTrustCache()
 
 func newClaudeTrustCache() *claudeTrustCache {
-	return &claudeTrustCache{files: map[string]claudeTrustFile{}}
+	return &claudeTrustCache{
+		files:    map[string]claudeTrustFile{},
+		inflight: map[trustFlightKey]*trustFlight{},
+	}
 }
 
 // read returns the trusted keys of path. The map is shared: callers only read it.
 func (c *claudeTrustCache) read(path string) (map[string]bool, error) {
+	trusted, _, err := c.readStat(path)
+	return trusted, err
+}
+
+// readStat stats path and returns its trusted keys along with the FileInfo.
+func (c *claudeTrustCache) readStat(path string) (map[string]bool, os.FileInfo, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	trusted, err := c.readInfo(path, fi)
+	return trusted, fi, err
+}
+
+// readInfo returns the trusted keys of path using an already-fetched FileInfo,
+// performing disk I/O and JSON parsing outside c.mu with per-(path, stamp)
+// singleflight deduplication.
+func (c *claudeTrustCache) readInfo(path string, fi os.FileInfo) (map[string]bool, error) {
+	wantStamp := stampFromInfo(fi)
+	if wantStamp.ok {
+		c.mu.RLock()
+		if f, ok := c.files[path]; ok && f.stamp == wantStamp {
+			c.mu.RUnlock()
+			return f.trusted, nil
+		}
+		c.mu.RUnlock()
+	}
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if f, ok := c.files[path]; ok && f.mod.Equal(fi.ModTime()) && f.size == fi.Size() {
-		return f.trusted, nil
+	if wantStamp.ok {
+		if f, ok := c.files[path]; ok && f.stamp == wantStamp {
+			c.mu.Unlock()
+			return f.trusted, nil
+		}
 	}
-	trusted, err := readClaudeTrust(path)
-	if err != nil {
-		return nil, err
+	if c.inflight == nil {
+		c.inflight = map[trustFlightKey]*trustFlight{}
 	}
-	c.parses++
-	c.files[path] = claudeTrustFile{mod: fi.ModTime(), size: fi.Size(), trusted: trusted}
-	return trusted, nil
+	key := trustFlightKey{path: path, stamp: wantStamp}
+	if call, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		<-call.done
+		return call.trusted, call.err
+	}
+	call := &trustFlight{done: make(chan struct{})}
+	c.inflight[key] = call
+	c.mu.Unlock()
+
+	var (
+		trusted   map[string]bool
+		readStamp fileStamp
+		err       error
+		done      bool
+	)
+	defer func() {
+		c.mu.Lock()
+		if done {
+			call.trusted, call.err = trusted, err
+			if err == nil {
+				c.parses++
+				st := readStamp
+				if !st.ok {
+					st = wantStamp
+				}
+				if cur, ok := c.files[path]; !ok || !cur.stamp.ok || cur.stamp.mod <= st.mod {
+					c.files[path] = claudeTrustFile{stamp: st, trusted: trusted}
+				}
+			}
+		} else {
+			call.err = errors.New("claude trust refresh aborted")
+		}
+		delete(c.inflight, key)
+		c.mu.Unlock()
+		close(call.done)
+	}()
+
+	trusted, readStamp, err = readClaudeTrustStamped(path)
+	done = true
+	return trusted, err
 }
 
 // claudeGlobalFile is Claude Code's global config file for the run's home:
@@ -404,10 +645,10 @@ func claudeGlobalFile(m model.Manifest) string {
 	return filepath.Join(home, ".claude.json")
 }
 
-func readClaudeTrust(path string) (map[string]bool, error) {
-	b, err := readRegular(path, trustGlobalMax)
+func readClaudeTrustStamped(path string) (map[string]bool, fileStamp, error) {
+	b, st, err := readRegularStamped(path, trustGlobalMax)
 	if err != nil {
-		return nil, err
+		return nil, fileStamp{}, err
 	}
 	var cfg struct {
 		Projects map[string]struct {
@@ -415,7 +656,7 @@ func readClaudeTrust(path string) (map[string]bool, error) {
 		} `json:"projects"`
 	}
 	if err := json.Unmarshal(b, &cfg); err != nil {
-		return nil, err
+		return nil, fileStamp{}, err
 	}
 	out := map[string]bool{}
 	for k, p := range cfg.Projects {
@@ -423,7 +664,12 @@ func readClaudeTrust(path string) (map[string]bool, error) {
 			out[filepath.Clean(k)] = true
 		}
 	}
-	return out, nil
+	return out, st, nil
+}
+
+func readClaudeTrust(path string) (map[string]bool, error) {
+	trusted, _, err := readClaudeTrustStamped(path)
+	return trusted, err
 }
 
 // gitRoots: top is the nearest ancestor of dir with a .git entry (Claude's
@@ -472,6 +718,11 @@ func gitRoots(dir string) (top, main string) {
 // ancestors (also through symlinks), and the main checkout of a linked
 // worktree with its ancestors.
 func trustKeys(cwd, main string) []string {
+	real, _ := filepath.EvalSymlinks(cwd)
+	return trustKeysWithReal(cwd, real, main)
+}
+
+func trustKeysWithReal(cwd, real, main string) []string {
 	var out []string
 	seen := map[string]bool{}
 	add := func(d string) {
@@ -488,7 +739,7 @@ func trustKeys(cwd, main string) []string {
 		}
 	}
 	add(cwd)
-	if real, err := filepath.EvalSymlinks(cwd); err == nil {
+	if real != "" {
 		add(real)
 	}
 	add(main)
@@ -505,25 +756,37 @@ func uniquePaths(list ...string) []string {
 	return out
 }
 
-// readRegular reads a regular file of at most max bytes. The open never
-// blocks (a FIFO in a cloned repository must not stall a launch).
-func readRegular(path string, max int64) ([]byte, error) {
+// readRegularStamped reads a regular file of at most max bytes and returns the
+// fileStamp of the opened descriptor. The open never blocks (a FIFO in a cloned
+// repository must not stall a launch).
+func readRegularStamped(path string, max int64) ([]byte, fileStamp, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, err
+		return nil, fileStamp{}, err
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, fileStamp{}, err
 	}
 	if !fi.Mode().IsRegular() {
-		return nil, errNotRegular
+		return nil, fileStamp{}, errNotRegular
 	}
 	if fi.Size() > max {
-		return nil, errTooLarge
+		return nil, fileStamp{}, errTooLarge
 	}
-	return io.ReadAll(io.LimitReader(f, max+1))
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, fileStamp{}, err
+	}
+	return b, stampFromInfo(fi), nil
+}
+
+// readRegular reads a regular file of at most max bytes. The open never
+// blocks (a FIFO in a cloned repository must not stall a launch).
+func readRegular(path string, max int64) ([]byte, error) {
+	b, _, err := readRegularStamped(path, max)
+	return b, err
 }
 
 // shownCommand is a command, URL or value as the notice shows and stores it:

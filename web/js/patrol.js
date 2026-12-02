@@ -13,6 +13,7 @@ const chips = new WeakMap(); // pane -> {box, text}
 function paint(pane) {
   const c = chips.get(pane);
   if (!c) return;
+  if (!pane.agent) { c.box.hidden = true; return; }
   const p = patrolOf(pane.card?.());
   c.box.hidden = !p;
   if (p) c.text.textContent = patrolText(p);
@@ -24,10 +25,12 @@ paneChips.push((pane) => {
   const box = h('span.pane-patrol', { hidden: true }, text,
     h('button.pane-link', { type: 'button', title: `向这个 Agent 发送「${PATROL_STOP_TEXT}」`, onclick: () => stopPatrol(pane.agent?.run) }, '停止巡视'));
   chips.set(pane, { box, text });
+  pane.onHeadUpdate?.(() => paint(pane));
   paint(pane);
   return box;
 });
 bus.on('agents', (d) => { for (const p of allPanes()) if (!d?.wsID || p.ws === d.wsID) paint(p); });
+bus.on('terminals-changed', () => { for (const p of allPanes()) if (chips.has(p)) paint(p); });
 
 async function stopPatrol(run) {
   if (!run) return;

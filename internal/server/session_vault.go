@@ -357,6 +357,7 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 	if filter.selective() || taskScope != nil || endFilter != "" {
 		capHint = min(len(rows), 64)
 	}
+	var live *liveSessionSet
 	filtered := make([]vaultRow, 0, capHint)
 	for _, row := range rows {
 		if !vaultMatches(row, filter) || (taskScope != nil && taskScope.context(row.CWD) == "") {
@@ -377,6 +378,12 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if row.Ended.IsZero() || row.EndReason == model.EndPTYDLost || endFilter == "exit" && (row.EndReason != model.EndExit || row.ExitCode == nil || *row.ExitCode != 0) {
+				continue
+			}
+			if live == nil {
+				live = s.liveSessionSet()
+			}
+			if live.has(row.Session) {
 				continue
 			}
 		}

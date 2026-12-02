@@ -14,15 +14,62 @@ public enum BrowserRedact {
     ]
     public static let mask = "***"
 
+    private static let jwtRegex = try! NSRegularExpression(pattern: #"^eyJ[\w-]+\.[\w-]+\.[\w-]*$"#)
+    private static let tokenCharsRegex = try! NSRegularExpression(pattern: #"^[\w\-+/=.]+$"#)
+    private static let userinfoRegex = try! NSRegularExpression(pattern: #"^[A-Za-z][A-Za-z0-9+.-]*://[^/?#@]*@"#)
+    private static let bearerRegex = try! NSRegularExpression(pattern: #"(?i)\b(bearer|basic)\s+[A-Za-z0-9\-._~+/=]+"#)
+    private static let urlRegex = try! NSRegularExpression(pattern: #"[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>()]+"#)
+    private static let kvRegex = try! NSRegularExpression(pattern: #"([A-Za-z_][\w-]*)=([^\s&"',;]+)"#)
+    private static let jsonKVRegex = try! NSRegularExpression(pattern: #""([A-Za-z_][\w-]*)"\s*:\s*"[^"]*""#)
+    private static let tokenRegex = try! NSRegularExpression(pattern: #"[\w\-+/=.]{32,}"#)
+
     public static func isSecretName(_ name: String) -> Bool {
         secretNames.contains(name.lowercased().replacingOccurrences(of: "_", with: ""))
+    }
+
+    /// Raw UTF-8 pre-check for `bearerRegex`: minimum match length is 7 ("basic x")
+    /// and every match contains ASCII `b`/`B` immediately followed by `e`/`E` or `a`/`A`.
+    private static func hasBearerOrBasic(_ s: String) -> Bool {
+        let utf8 = s.utf8
+        guard utf8.count >= 7 else { return false }
+        var prevB = false
+        for b in utf8 {
+            if prevB && (b == 0x65 || b == 0x45 || b == 0x61 || b == 0x41) { return true }
+            prevB = (b == 0x62 || b == 0x42)
+        }
+        return false
+    }
+
+    /// Raw UTF-8 3-state scan for `://`.
+    private static func hasSchemeSeparator(_ s: String) -> Bool {
+        var state = 0
+        for b in s.utf8 {
+            if b == 0x3A {
+                state = 1
+            } else if b == 0x2F {
+                if state == 1 { state = 2 }
+                else if state == 2 { return true }
+                else { state = 0 }
+            } else {
+                state = 0
+            }
+        }
+        return false
     }
 
     /// A JWT, or 32+ characters of token alphabet mixing upper, lower case and
     /// digits (hex commit hashes and UUIDs stay readable).
     public static func looksLikeToken(_ value: String) -> Bool {
-        if value.range(of: #"^eyJ[\w-]+\.[\w-]+\.[\w-]*$"#, options: .regularExpression) != nil { return true }
-        guard value.count >= 32, value.range(of: #"^[\w\-+/=.]+$"#, options: .regularExpression) != nil else { return false }
+        let utf8 = value.utf8
+        if utf8.starts(with: "eyJ".utf8) {
+            let ns = value as NSString
+            if jwtRegex.firstMatch(in: value, range: NSRange(location: 0, length: ns.length)) != nil {
+                return true
+            }
+        }
+        guard utf8.count >= 32, value.count >= 32 else { return false }
+        let ns = value as NSString
+        guard tokenCharsRegex.firstMatch(in: value, range: NSRange(location: 0, length: ns.length)) != nil else { return false }
         return value.rangeOfCharacter(from: .uppercaseLetters) != nil
             && value.rangeOfCharacter(from: .lowercaseLetters) != nil
             && value.rangeOfCharacter(from: .decimalDigits) != nil
@@ -30,9 +77,9 @@ public enum BrowserRedact {
 
     static func params(_ text: String) -> String {
         text.split(separator: "&", omittingEmptySubsequences: false).map { pair -> String in
-            guard let eq = pair.firstIndex(of: "=") else { return String(pair) }
+            guard let eq = pair.utf8.firstIndex(of: UInt8(ascii: "=")) else { return String(pair) }
             let name = String(pair[..<eq])
-            let value = String(pair[pair.index(after: eq)...])
+            let value = String(pair[pair.utf8.index(after: eq)...])
             let decoded = value.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? value
             return isSecretName(name) || looksLikeToken(decoded) ? name + "=" + mask : String(pair)
         }.joined(separator: "&")
@@ -40,21 +87,27 @@ public enum BrowserRedact {
 
     /// Drops userinfo and masks credential-like query/fragment parameters.
     public static func url(_ raw: String) -> String {
-        var s = String(raw.prefix(4000))
-        if let r = s.range(of: #"^[A-Za-z][A-Za-z0-9+.-]*://[^/?#@]*@"#, options: .regularExpression) {
-            let scheme = s[r].prefix { $0 != ":" }
-            s.replaceSubrange(r, with: scheme + "://")
+        var s = raw.utf8.count > 4000 ? String(raw.prefix(4000)) : raw
+        if s.utf8.contains(UInt8(ascii: "@")) {
+            let ns = s as NSString
+            if let m = userinfoRegex.firstMatch(in: s, range: NSRange(location: 0, length: ns.length)) {
+                let matched = ns.substring(with: m.range)
+                let scheme = matched.prefix { $0 != ":" }
+                s = String(scheme) + "://" + ns.substring(from: m.range.location + m.range.length)
+            }
         }
         var fragment: String?
-        if let hash = s.firstIndex(of: "#") {
-            fragment = String(s[s.index(after: hash)...])
+        if let hash = s.utf8.firstIndex(of: UInt8(ascii: "#")) {
+            fragment = String(s[s.utf8.index(after: hash)...])
             s = String(s[..<hash])
         }
-        if let q = s.firstIndex(of: "?") {
-            s = String(s[...q]) + params(String(s[s.index(after: q)...]))
+        if let q = s.utf8.firstIndex(of: UInt8(ascii: "?")) {
+            s = String(s[..<q]) + "?" + params(String(s[s.utf8.index(after: q)...]))
         }
-        if let fragment { s += "#" + (fragment.contains("=") ? params(fragment) : fragment) }
-        return String(s.prefix(2000))
+        if let fragment {
+            s += "#" + (fragment.utf8.contains(UInt8(ascii: "=")) ? params(fragment) : fragment)
+        }
+        return s.utf8.count > 2000 ? String(s.prefix(2000)) : s
     }
 
     /// A URL persisted for the address bar's completion: no userinfo, no
@@ -94,34 +147,55 @@ public enum BrowserRedact {
     /// Console text: bearer credentials, URLs, name=value and "name":"value"
     /// secrets, and bare token-looking words.
     public static func text(_ raw: String) -> String {
-        var s = String(raw.prefix(4000))
-        s = replace(s, #"(?i)\b(bearer|basic)\s+[A-Za-z0-9\-._~+/=]+"#) { m in
-            String(m.prefix { !$0.isWhitespace }) + " " + mask
+        var s = raw.utf8.count > 4000 ? String(raw.prefix(4000)) : raw
+        if hasBearerOrBasic(s) {
+            s = replace(s, bearerRegex) { m in
+                String(m.prefix { !$0.isWhitespace }) + " " + mask
+            }
         }
-        s = replace(s, #"[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>()]+"#) { url($0) }
-        s = replace(s, #"([A-Za-z_][\w-]*)=([^\s&"',;]+)"#) { m in
-            guard let eq = m.firstIndex(of: "=") else { return m }
-            let name = String(m[..<eq]), value = String(m[m.index(after: eq)...])
-            return isSecretName(name) && value != mask ? name + "=" + mask : m
+        if hasSchemeSeparator(s) {
+            s = replace(s, urlRegex) { url($0) }
         }
-        s = replace(s, #""([A-Za-z_][\w-]*)"\s*:\s*"[^"]*""#) { m in
-            let name = m.dropFirst().prefix { $0 != "\"" }
-            return isSecretName(String(name)) ? "\"\(name)\":\"\(mask)\"" : m
+        if s.utf8.contains(UInt8(ascii: "=")) {
+            s = replace(s, kvRegex) { m in
+                guard let eq = m.utf8.firstIndex(of: UInt8(ascii: "=")) else { return m }
+                let name = String(m[..<eq]), value = String(m[m.utf8.index(after: eq)...])
+                return isSecretName(name) && value != mask ? name + "=" + mask : m
+            }
         }
-        s = replace(s, #"[\w\-+/=.]{32,}"#) { looksLikeToken($0) ? mask : $0 }
-        return String(s.prefix(2000))
+        if s.utf8.contains(UInt8(ascii: "\"")), s.utf8.contains(UInt8(ascii: ":")) {
+            s = replace(s, jsonKVRegex) { m in
+                let afterOpen = m.utf8.index(after: m.utf8.startIndex)
+                guard let close = m.utf8[afterOpen...].firstIndex(of: UInt8(ascii: "\"")) else { return m }
+                let name = String(m[afterOpen..<close])
+                return isSecretName(name) ? "\"\(name)\":\"\(mask)\"" : m
+            }
+        }
+        if s.utf8.count >= 32 {
+            s = replace(s, tokenRegex) { looksLikeToken($0) ? mask : $0 }
+        }
+        return s.utf8.count > 2000 ? String(s.prefix(2000)) : s
     }
 
-    static func replace(_ s: String, _ pattern: String, _ transform: (String) -> String) -> String {
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return s }
+    static func replace(_ s: String, _ re: NSRegularExpression, _ transform: (String) -> String) -> String {
         let ns = s as NSString
-        var out = "", last = 0
-        for m in re.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+        let matches = re.matches(in: s, range: NSRange(location: 0, length: ns.length))
+        if matches.isEmpty { return s }
+        var out = ""
+        out.reserveCapacity(s.utf8.count)
+        var last = 0
+        for m in matches {
             out += ns.substring(with: NSRange(location: last, length: m.range.location - last))
             out += transform(ns.substring(with: m.range))
             last = m.range.location + m.range.length
         }
-        return out + ns.substring(from: last)
+        out += ns.substring(from: last)
+        return out
+    }
+
+    static func replace(_ s: String, _ pattern: String, _ transform: (String) -> String) -> String {
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return s }
+        return replace(s, re, transform)
     }
 }
 
@@ -198,10 +272,13 @@ public struct BrowserObserveBodyRule: Sendable {
 
     /// Redacted first, then cut on a character so it stays within maxBytes.
     static func clip(_ body: String) -> String {
+        let redacted = BrowserRedact.text(body)
+        if redacted.utf8.count <= maxBytes { return redacted }
         var out = ""
+        out.reserveCapacity(maxBytes)
         var bytes = 0
-        for ch in BrowserRedact.text(body) {
-            let n = String(ch).utf8.count
+        for ch in redacted {
+            let n = ch.utf8.count
             if bytes + n > maxBytes { break }
             out.append(ch)
             bytes += n
@@ -239,7 +316,11 @@ public struct BrowserObserveBuffer {
     }
 
     static let levels: Set<String> = ["log", "info", "warn", "error", "debug"]
-    static let methods = #"^[A-Z]{1,20}$"#
+
+    static func validMethod(_ method: String) -> Bool {
+        let utf8 = method.utf8
+        return (1...20).contains(utf8.count) && utf8.allSatisfy { $0 >= 65 && $0 <= 90 }
+    }
 
     /// One batch posted by the page-world hook. The page is untrusted: unknown
     /// shapes are skipped, strings are redacted and truncated, one batch adds
@@ -257,10 +338,9 @@ public struct BrowserObserveBuffer {
                 console.append(BrowserConsoleEntry(seq: consoleSeq, level: level, text: BrowserRedact.text(text),
                                                    uncaught: (e["uncaught"] as? Bool) ?? false, at: now, source: source,
                                                    stack: stack.flatMap { $0.isEmpty ? nil : $0 }))
-                if console.count > Self.capacity { console.removeFirst(); consoleDropped += 1 }
             case "network":
                 guard let url = e["url"] as? String, let method = e["method"] as? String,
-                      method.range(of: Self.methods, options: .regularExpression) != nil else { continue }
+                      Self.validMethod(method) else { continue }
                 let type = (e["type"] as? String) == "xhr" ? "xhr" : "fetch"
                 let status = Self.int(e["status"]).map { max(0, min(999, $0)) } ?? 0
                 let contentType = (e["contentType"] as? String).map { String($0.prefix(100)) }
@@ -277,12 +357,21 @@ public struct BrowserObserveBuffer {
                     contentType: contentType,
                     error: (e["error"] as? String).map { String($0.prefix(200)) }, at: now, source: source, body: body,
                     redirect: (e["redirect"] as? String).flatMap { $0.isEmpty ? nil : BrowserRedact.url($0) }))
-                if network.count > Self.capacity { network.removeFirst(); networkDropped += 1 }
             case "dropped":
                 burstDropped += max(0, min(1_000_000, Self.int(e["count"]) ?? 0))
             default:
                 continue
             }
+        }
+        if console.count > Self.capacity {
+            let excess = console.count - Self.capacity
+            console.removeFirst(excess)
+            consoleDropped += excess
+        }
+        if network.count > Self.capacity {
+            let excess = network.count - Self.capacity
+            network.removeFirst(excess)
+            networkDropped += excess
         }
     }
 

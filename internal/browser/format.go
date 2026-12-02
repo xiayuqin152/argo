@@ -12,12 +12,23 @@ import (
 // ask for less next time.
 const bigSnapshotLines = 120
 
+// BG51-01: the Mac reloaded the tab after its web process crashed.
+const crashedNotice = "注意：这个标签的网页进程崩溃过，Argo 已重新加载；之前的页面状态（表单内容、滚动位置）可能已丢失，请重新 snapshot 确认。\n"
+
+var effectBoolFields = [...]string{"checked", "expanded", "pressed", "invalid", "disabled"}
+
 // Format renders one command result the way `loomd browser` prints it; the
 // MCP tools return the same text, so an Agent sees one compact form.
 func Format(op string, out map[string]any) string {
 	var b strings.Builder
+	if out["crashed"] == true {
+		b.WriteString(crashedNotice)
+	}
 	str := func(k string) string { s, _ := out[k].(string); return s }
-	line := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
+	line := func(format string, args ...any) {
+		fmt.Fprintf(&b, format, args...)
+		b.WriteByte('\n')
+	}
 	switch op {
 	case "history":
 		entries, _ := out["entries"].([]any)
@@ -106,8 +117,15 @@ func Format(op string, out map[string]any) string {
 		}
 	case "snapshot":
 		text := strings.TrimRight(str("snapshot"), "\n")
-		line("%s", text)
-		if n := strings.Count(text, "\n") + 1; n > bigSnapshotLines {
+		n := strings.Count(text, "\n") + 1
+		extra := 1
+		if n > bigSnapshotLines {
+			extra += 192
+		}
+		b.Grow(len(text) + extra)
+		b.WriteString(text)
+		b.WriteByte('\n')
+		if n > bigSnapshotLines {
 			line("[快照 %d 行；只为操作用 snapshot -i，只看某个区域用 --root @ref，操作后只看变化用 --diff，比整页重拍省 token]", n)
 		}
 	case "find":
@@ -164,7 +182,8 @@ func Format(op string, out map[string]any) string {
 		}
 		for _, e := range entries {
 			m, _ := e.(map[string]any)
-			line("%s", observeLine(op, m))
+			writeObserveLine(&b, op, m)
+			b.WriteByte('\n')
 		}
 		if op == "network" {
 			for _, l := range networkSummary(entries) {
@@ -181,7 +200,10 @@ func Format(op string, out map[string]any) string {
 		}
 		line("%s]", note)
 	case "text":
-		line("%s", strings.TrimRight(str("text"), "\n"))
+		text := strings.TrimRight(str("text"), "\n")
+		b.Grow(len(text) + 1)
+		b.WriteString(text)
+		b.WriteByte('\n')
 	case "eval":
 		v, _ := json.Marshal(out["value"])
 		line("%s", v)
@@ -216,10 +238,6 @@ func Format(op string, out map[string]any) string {
 		writeFeedback(&b, out)
 	default:
 		line("ok")
-	}
-	// BG51-01: the Mac reloaded the tab after its web process crashed.
-	if out["crashed"] == true {
-		return "注意：这个标签的网页进程崩溃过，Argo 已重新加载；之前的页面状态（表单内容、滚动位置）可能已丢失，请重新 snapshot 确认。\n" + b.String()
 	}
 	return b.String()
 }
@@ -297,54 +315,113 @@ func dragLine(out map[string]any) string {
 	return fmt.Sprintf("%s %s → %s，终点元素不接受放下（dragover 未调用 preventDefault）", how, at("from"), at("to"))
 }
 
-func observeLine(op string, m map[string]any) string {
+func writeIndented(b *strings.Builder, s string) {
+	for {
+		i := strings.IndexByte(s, '\n')
+		if i < 0 {
+			b.WriteString(s)
+			return
+		}
+		b.WriteString(s[:i])
+		b.WriteString("\n    ")
+		s = s[i+1:]
+	}
+}
+
+func writeObserveLine(b *strings.Builder, op string, m map[string]any) {
+	var numBuf [32]byte
 	seq, _ := m["seq"].(float64)
+	b.WriteByte('#')
+	b.Write(strconv.AppendInt(numBuf[:0], int64(int(seq)), 10))
+	b.WriteByte(' ')
 	at, _ := m["at"].(string)
 	if t, err := time.Parse(time.RFC3339Nano, at); err == nil {
-		at = t.Local().Format("15:04:05")
-	}
-	// v1.42: records from an iframe name it.
-	from := ""
-	if f, _ := m["frame"].(string); f != "" {
-		from = " [" + f + "]"
-	} else if u, _ := m["frameURL"].(string); u != "" {
-		from = " [frame " + clip(u, 80) + "]"
+		b.Write(t.Local().AppendFormat(numBuf[:0], "15:04:05"))
+	} else {
+		b.WriteString(at)
 	}
 	if op == "console" {
 		level, _ := m["level"].(string)
 		text, _ := m["text"].(string)
+		b.WriteString(" [")
+		b.WriteString(level)
+		b.WriteByte(']')
+		// v1.42: records from an iframe name it.
+		if f, _ := m["frame"].(string); f != "" {
+			b.WriteString(" [")
+			b.WriteString(f)
+			b.WriteByte(']')
+		} else if u, _ := m["frameURL"].(string); u != "" {
+			b.WriteString(" [frame ")
+			b.WriteString(clip(u, 80))
+			b.WriteByte(']')
+		}
+		b.WriteByte(' ')
+		b.WriteString(text)
 		// FT119-01: an error's stack (the Mac keeps at most 20 lines), indented.
 		if stack, _ := m["stack"].(string); stack != "" {
-			text += "\n    " + strings.ReplaceAll(strings.TrimRight(stack, "\n"), "\n", "\n    ")
+			b.WriteString("\n    ")
+			writeIndented(b, strings.TrimRight(stack, "\n"))
 		}
-		return fmt.Sprintf("#%d %s [%s]%s %s", int(seq), at, level, from, text)
+		return
+	}
+	// v1.42: records from an iframe name it.
+	if f, _ := m["frame"].(string); f != "" {
+		b.WriteString(" [")
+		b.WriteString(f)
+		b.WriteByte(']')
+	} else if u, _ := m["frameURL"].(string); u != "" {
+		b.WriteString(" [frame ")
+		b.WriteString(clip(u, 80))
+		b.WriteByte(']')
 	}
 	method, _ := m["method"].(string)
 	u, _ := m["url"].(string)
-	status := fmt.Sprintf("%v", m["status"])
+	b.WriteByte(' ')
+	b.WriteString(method)
+	b.WriteByte(' ')
 	if e, _ := m["error"].(string); e != "" {
-		status = "失败(" + e + ")"
+		b.WriteString("失败(")
+		b.WriteString(e)
+		b.WriteByte(')')
+	} else if st, ok := m["status"].(float64); ok && st >= 0 && st < 1e6 && st == float64(int(st)) {
+		b.Write(strconv.AppendInt(numBuf[:0], int64(int(st)), 10))
+	} else {
+		fmt.Fprintf(b, "%v", m["status"])
 	}
-	extra := []string{}
+	b.WriteByte(' ')
+	extraWritten := false
 	if c, _ := m["contentType"].(string); c != "" {
-		extra = append(extra, c)
+		b.WriteString(c)
+		extraWritten = true
 	}
 	if s, ok := m["size"].(float64); ok {
-		extra = append(extra, fmt.Sprintf("%dB", int(s)))
+		if extraWritten {
+			b.WriteByte(' ')
+		}
+		b.Write(strconv.AppendInt(numBuf[:0], int64(int(s)), 10))
+		b.WriteByte('B')
+		extraWritten = true
 	}
 	if d, ok := m["duration"].(float64); ok {
-		extra = append(extra, fmt.Sprintf("%dms", int(d)))
+		if extraWritten {
+			b.WriteByte(' ')
+		}
+		b.Write(strconv.AppendInt(numBuf[:0], int64(int(d)), 10))
+		b.WriteString("ms")
 	}
-	line := fmt.Sprintf("#%d %s%s %s %s %s %s", int(seq), at, from, method, status, strings.Join(extra, " "), u)
+	b.WriteByte(' ')
+	b.WriteString(u)
 	// A request the server redirected elsewhere (a sign-in page, usually).
 	if to, _ := m["redirect"].(string); to != "" {
-		line += " → " + to
+		b.WriteString(" → ")
+		b.WriteString(to)
 	}
 	// FT119-02: what a local or project host answered a failed request with.
 	if body, _ := m["body"].(string); body != "" {
-		line += "\n    响应：" + strings.ReplaceAll(strings.TrimRight(body, "\n"), "\n", "\n    ")
+		b.WriteString("\n    响应：")
+		writeIndented(b, strings.TrimRight(body, "\n"))
 	}
-	return line
 }
 
 // writeFeedback adds what a write op changed: the page after it, and the
@@ -416,7 +493,10 @@ func writeFeedback(b *strings.Builder, out map[string]any) {
 		fmt.Fprintf(b, "页面开始下载 %s（argo browser downloads --since %d --wait 30）\n", strings.Join(names, "、"), first-1)
 	}
 	if s, _ := out["snapshot"].(string); s != "" {
-		b.WriteString(strings.TrimRight(s, "\n") + "\n")
+		trimmed := strings.TrimRight(s, "\n")
+		b.Grow(len(trimmed) + 1)
+		b.WriteString(trimmed)
+		b.WriteByte('\n')
 	}
 }
 
@@ -460,100 +540,179 @@ func writeNotices(b *strings.Builder, raw any) {
 	flush()
 }
 
+func writeQuoted(b *strings.Builder, s string) {
+	var buf [64]byte
+	b.Write(strconv.AppendQuote(buf[:0], s))
+}
+
+func writeControl(b *strings.Builder, role, name, ref any) {
+	if s, ok := role.(string); ok {
+		b.WriteString(s)
+	} else {
+		fmt.Fprintf(b, "%v", role)
+	}
+	if n, _ := name.(string); n != "" {
+		b.WriteByte(' ')
+		writeQuoted(b, n)
+	}
+	if r, _ := ref.(string); r != "" {
+		b.WriteString(" [ref=")
+		b.WriteString(r)
+		b.WriteByte(']')
+	}
+}
+
 // writeEffect lists what the action changed on the page (the reply's
 // `effect`): controls that now hold another value, dialogs that opened or
 // closed, dropdown options that appeared, validation errors. Each line carries
 // a ref the Agent can act on at once, so a follow-up snapshot is rarely needed.
 func writeEffect(b *strings.Builder, effect map[string]any) {
-	list := func(key string, in map[string]any) []map[string]any {
-		var rows []map[string]any
-		items, _ := in[key].([]any)
+	if items, _ := effect["changed"].([]any); len(items) > 0 {
 		for _, v := range items {
-			if m, _ := v.(map[string]any); m != nil {
-				rows = append(rows, m)
+			m, _ := v.(map[string]any)
+			if m == nil {
+				continue
 			}
-		}
-		return rows
-	}
-	control := func(m map[string]any) string {
-		line := fmt.Sprintf("%v", m["role"])
-		if name, _ := m["name"].(string); name != "" {
-			line += " " + strconv.Quote(name)
-		}
-		if ref, _ := m["ref"].(string); ref != "" {
-			line += " [ref=" + ref + "]"
-		}
-		return line
-	}
-	for _, m := range list("changed", effect) {
-		line := "状态变化：" + control(m)
-		if m["masked"] == true {
-			line += " 已变化（内容不回显）"
-		}
-		if v, ok := m["value"].(string); ok {
-			line += " 值=" + strconv.Quote(v)
-		}
-		if sel, _ := m["selected"].([]any); sel != nil {
-			line += " 已选=" + strconv.Quote(joinAny(sel, "、"))
-		}
-		for _, f := range []string{"checked", "expanded", "pressed", "invalid", "disabled"} {
-			if v, ok := m[f].(bool); ok {
-				line += fmt.Sprintf(" %s=%v", f, v)
+			b.WriteString("状态变化：")
+			writeControl(b, m["role"], m["name"], m["ref"])
+			if m["masked"] == true {
+				b.WriteString(" 已变化（内容不回显）")
 			}
+			if val, ok := m["value"].(string); ok {
+				b.WriteString(" 值=")
+				writeQuoted(b, val)
+			}
+			if sel, _ := m["selected"].([]any); sel != nil {
+				b.WriteString(" 已选=")
+				writeQuoted(b, joinAny(sel, "、"))
+			}
+			for _, f := range effectBoolFields {
+				if bv, ok := m[f].(bool); ok {
+					b.WriteByte(' ')
+					b.WriteString(f)
+					if bv {
+						b.WriteString("=true")
+					} else {
+						b.WriteString("=false")
+					}
+				}
+			}
+			b.WriteByte('\n')
 		}
-		b.WriteString(line + "\n")
 	}
 	if dialogs, _ := effect["dialogs"].(map[string]any); dialogs != nil {
-		for _, m := range list("opened", dialogs) {
-			line := "弹出对话框：" + control(map[string]any{"role": m["role"], "name": m["name"]})
-			if text, _ := m["text"].(string); text != "" {
-				line += "：" + clip(text, 120)
-			}
-			b.WriteString(line + "\n")
-			for _, f := range list("fields", m) {
-				req := ""
-				if f["required"] == true {
-					req = " 必填"
+		if opened, _ := dialogs["opened"].([]any); len(opened) > 0 {
+			for _, v := range opened {
+				m, _ := v.(map[string]any)
+				if m == nil {
+					continue
 				}
-				b.WriteString("  - 输入 " + control(f) + req + "\n")
-			}
-			for _, btn := range list("buttons", m) {
-				b.WriteString("  - 按钮 " + control(map[string]any{"role": "button", "name": btn["name"], "ref": btn["ref"]}) + "\n")
+				b.WriteString("弹出对话框：")
+				writeControl(b, m["role"], m["name"], nil)
+				if text, _ := m["text"].(string); text != "" {
+					b.WriteString("：")
+					b.WriteString(clip(text, 120))
+				}
+				b.WriteByte('\n')
+				if fields, _ := m["fields"].([]any); len(fields) > 0 {
+					for _, fv := range fields {
+						f, _ := fv.(map[string]any)
+						if f == nil {
+							continue
+						}
+						b.WriteString("  - 输入 ")
+						writeControl(b, f["role"], f["name"], f["ref"])
+						if f["required"] == true {
+							b.WriteString(" 必填")
+						}
+						b.WriteByte('\n')
+					}
+				}
+				if btns, _ := m["buttons"].([]any); len(btns) > 0 {
+					for _, bv := range btns {
+						btn, _ := bv.(map[string]any)
+						if btn == nil {
+							continue
+						}
+						b.WriteString("  - 按钮 ")
+						writeControl(b, "button", btn["name"], btn["ref"])
+						b.WriteByte('\n')
+					}
+				}
 			}
 		}
-		for _, m := range list("closed", dialogs) {
-			b.WriteString("对话框已关闭：" + control(map[string]any{"role": m["role"], "name": m["name"]}) + "\n")
+		if closed, _ := dialogs["closed"].([]any); len(closed) > 0 {
+			for _, v := range closed {
+				m, _ := v.(map[string]any)
+				if m == nil {
+					continue
+				}
+				b.WriteString("对话框已关闭：")
+				writeControl(b, m["role"], m["name"], nil)
+				b.WriteByte('\n')
+			}
 		}
 	}
 	if options, _ := effect["options"].(map[string]any); options != nil {
-		items := list("items", options)
-		total, _ := options["total"].(float64)
-		head := fmt.Sprintf("出现 %d 个选项", len(items))
-		if int(total) > len(items) {
-			head = fmt.Sprintf("出现 %d 个选项（列前 %d 个，缩小范围用 find --root）", int(total), len(items))
-		}
-		b.WriteString(head + "：\n")
-		for _, m := range items {
-			mark := ""
-			if m["selected"] == true {
-				mark = " 已选中"
+		rawItems, _ := options["items"].([]any)
+		count := 0
+		for _, v := range rawItems {
+			if m, _ := v.(map[string]any); m != nil {
+				count++
 			}
-			b.WriteString("  - " + control(m) + mark + "\n")
+		}
+		total, _ := options["total"].(float64)
+		if int(total) > count {
+			fmt.Fprintf(b, "出现 %d 个选项（列前 %d 个，缩小范围用 find --root）：\n", int(total), count)
+		} else {
+			fmt.Fprintf(b, "出现 %d 个选项：\n", count)
+		}
+		for _, v := range rawItems {
+			m, _ := v.(map[string]any)
+			if m == nil {
+				continue
+			}
+			b.WriteString("  - ")
+			writeControl(b, m["role"], m["name"], m["ref"])
+			if m["selected"] == true {
+				b.WriteString(" 已选中")
+			}
+			b.WriteByte('\n')
 		}
 	}
-	for _, m := range list("errors", effect) {
-		line := "校验错误：" + control(m)
-		if msg, _ := m["message"].(string); msg != "" {
-			line += "：" + clip(msg, 120)
+	if errs, _ := effect["errors"].([]any); len(errs) > 0 {
+		for _, v := range errs {
+			m, _ := v.(map[string]any)
+			if m == nil {
+				continue
+			}
+			b.WriteString("校验错误：")
+			writeControl(b, m["role"], m["name"], m["ref"])
+			if msg, _ := m["message"].(string); msg != "" {
+				b.WriteString("：")
+				b.WriteString(clip(msg, 120))
+			}
+			b.WriteByte('\n')
 		}
-		b.WriteString(line + "\n")
 	}
-	if buttons := list("buttons", effect); len(buttons) > 0 {
-		parts := make([]string, 0, len(buttons))
-		for _, btn := range buttons {
-			parts = append(parts, control(map[string]any{"role": "button", "name": btn["name"], "ref": btn["ref"]}))
+	if btns, _ := effect["buttons"].([]any); len(btns) > 0 {
+		wrote := false
+		for _, v := range btns {
+			btn, _ := v.(map[string]any)
+			if btn == nil {
+				continue
+			}
+			if !wrote {
+				b.WriteString("表单按钮：")
+				wrote = true
+			} else {
+				b.WriteString("；")
+			}
+			writeControl(b, "button", btn["name"], btn["ref"])
 		}
-		b.WriteString("表单按钮：" + strings.Join(parts, "；") + "\n")
+		if wrote {
+			b.WriteByte('\n')
+		}
 	}
 }
 
@@ -621,11 +780,23 @@ func dialogLine(d map[string]any) string {
 }
 
 func clip(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
+	if n <= 0 {
+		if s == "" {
+			return ""
+		}
+		return "…"
+	}
+	if len(s) <= n {
 		return s
 	}
-	return string(r[:n]) + "…"
+	count := 0
+	for i := range s {
+		if count == n {
+			return s[:i] + "…"
+		}
+		count++
+	}
+	return s
 }
 
 // navigationLine is the one line that says how a navigation ended.

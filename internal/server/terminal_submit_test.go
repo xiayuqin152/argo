@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -127,7 +128,9 @@ func TestTerminalSubmitNeverAnswersAWaitingAgent(t *testing.T) {
 		t.Run(name+" open before the send", func(t *testing.T) {
 			term, m := notificationAgent(t, e, ws, a)
 			open(m)
-			refused(t, submit(term.ID), "dialog")
+			w := submit(term.ID)
+			refused(t, w, "dialog")
+			assertNotSent(t, w, true)
 			stayNotificationInput(t, e, m.ID, "")
 		})
 	}
@@ -137,7 +140,9 @@ func TestTerminalSubmitNeverAnswersAWaitingAgent(t *testing.T) {
 		go func() { done <- submit(term.ID) }()
 		waitNotificationInput(t, e, m.ID, paste)
 		permissionQuestion(t, m, "p2")
-		refused(t, <-done, "dialog_enter")
+		w := <-done
+		refused(t, w, "dialog_enter")
+		assertNotSent(t, w, false)
 		stayNotificationInput(t, e, m.ID, paste)
 	})
 	t.Run("answered in the terminal", func(t *testing.T) {
@@ -156,10 +161,28 @@ func TestTerminalSubmitNeverAnswersAWaitingAgent(t *testing.T) {
 // back (FT142-02), "guard" for any other refusal of the guard (BG205-01).
 func quickRefused(t *testing.T, w *httptest.ResponseRecorder, code string) {
 	t.Helper()
-	var body struct{ Error, Code string }
+	var body struct {
+		Error   string
+		Code    string
+		NotSent *bool `json:"notSent"`
+	}
 	json.Unmarshal(w.Body.Bytes(), &body)
 	if w.Code != http.StatusConflict || body.Code != code || body.Error == "" {
 		t.Fatalf("quick input refused: %d %s, want code %q", w.Code, w.Body, code)
+	}
+}
+
+func assertNotSent(t *testing.T, w *httptest.ResponseRecorder, want bool) {
+	t.Helper()
+	var body map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &body)
+	got, present := body["notSent"]
+	if want {
+		if !present || got != true {
+			t.Fatalf("expected notSent:true in %d %s", w.Code, w.Body)
+		}
+	} else if present {
+		t.Fatalf("expected notSent omitted in %d %s", w.Code, w.Body)
 	}
 }
 
@@ -254,7 +277,9 @@ func TestTerminalQuickInputReadsTheScreen(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			term, log := cli(t, tc.cli, tc.screen, 1, "")
-			refused(t, send(term, tc.body), tc.code)
+			w := send(term, tc.body)
+			refused(t, w, tc.code)
+			assertNotSent(t, w, true)
 			stayLog(t, log, "", 200*time.Millisecond)
 		})
 	}
@@ -273,12 +298,16 @@ func TestTerminalQuickInputReadsTheScreen(t *testing.T) {
 	}
 	t.Run("claude dialog opens before the Enter", func(t *testing.T) {
 		term, log := cli(t, "claude", prompt, len(paste), dialog)
-		refused(t, send(term, submit), "dialog_enter")
+		w := send(term, submit)
+		refused(t, w, "dialog_enter")
+		assertNotSent(t, w, false)
 		stayLog(t, log, paste, 200*time.Millisecond)
 	})
 	t.Run("claude leaves its input box before the Enter", func(t *testing.T) {
 		term, log := cli(t, "claude", prompt, len(paste), "\n  working…")
-		refused(t, send(term, submit), "guard")
+		w := send(term, submit)
+		refused(t, w, "guard")
+		assertNotSent(t, w, false)
 		stayLog(t, log, paste, 200*time.Millisecond)
 	})
 	// A CLI without hooks whose box Loom cannot read (OpenCode, typed by
@@ -431,3 +460,99 @@ func TestPageWritesNeverAnswerAnAgentDialog(t *testing.T) {
 		}
 	})
 }
+
+func TestTerminalSubmitReleaseHelper(t *testing.T) {
+	socket := os.Getenv("LOOM_TEST_RELEASE_SOCKET")
+	if socket == "" {
+		return
+	}
+	n, err := strconv.Atoi(os.Getenv("LOOM_TEST_RELEASE_BYTES"))
+	if err != nil || n <= 0 {
+		t.Fatalf("bad LOOM_TEST_RELEASE_BYTES: %v", err)
+	}
+	os.Stdout.WriteString("notify-ready\r\n❯ ")
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(os.Stdin, buf); err != nil {
+		t.Fatalf("read paste: %v", err)
+	}
+	capture := filepath.Join(os.Getenv("HOME"), "input-"+os.Getenv("LOOM_RUN_ID"))
+	if err := os.WriteFile(capture, buf, 0600); err != nil {
+		t.Fatalf("write capture: %v", err)
+	}
+	if _, _, err := (&ptyd.Client{Socket: socket}).ReleaseAgent(os.Getenv("LOOM_TERMINAL_ID")); err != nil {
+		t.Fatalf("release agent: %v", err)
+	}
+	if marker := os.Getenv("LOOM_TEST_RELEASE_MARKER"); marker != "" {
+		_ = os.WriteFile(marker, []byte("ok"), 0600)
+	}
+	time.Sleep(time.Minute)
+}
+
+// When a managed agent releases into a shell between the paste write and its
+// delayed Enter, writeAgentInput returns errHeld on the Enter write. Because
+// the paste bytes were already written to the PTY, the 409 response must omit
+// notSent while non-HTTP callers still match errHeld via errors.As.
+func TestTerminalSubmitPostPasteReleaseOmitsNotSent(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: 20 * time.Millisecond, QueueEvery: 20 * time.Millisecond, KnownEnterDelay: time.Second})
+	a, _ := e.repos()
+	ws := e.workspace(a)
+	paste := ps + "make check" + pe
+	marker := filepath.Join(e.home, "released")
+	write(t, filepath.Join(filepath.Dir(e.s.Exe), "fakecc"),
+		"#!/bin/sh\nstty raw -echo\nLOOM_REPLY_HOOK_CHILD=1 LOOM_TEST_RELEASE_SOCKET="+strconv.Quote(e.s.PTY.Socket)+
+			" LOOM_TEST_RELEASE_BYTES="+strconv.Itoa(len(paste))+
+			" LOOM_TEST_RELEASE_MARKER="+strconv.Quote(marker)+
+			" exec "+strconv.Quote(os.Args[0])+" -test.run=^TestTerminalSubmitReleaseHelper$\n")
+	term, m := notificationAgent(t, e, ws, a)
+
+	w := e.do(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{"data": paste, "submit": true}, bearer)
+	waitFile(t, marker)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("post-paste identity change status = %d %s, want 409", w.Code, w.Body)
+	}
+	assertNotSent(t, w, false)
+	if !strings.Contains(w.Body.String(), "原 Agent 已退出或启动身份已变化") {
+		t.Fatalf("post-paste identity change body = %s, want errHeld message", w.Body)
+	}
+	stayNotificationInput(t, e, m.ID, paste)
+
+	// Verify non-HTTP callers inspecting errHeld via errors.As still match postPasteErr.
+	var held errHeld
+	if !errors.As(postPasteErr{errHeld{"held"}}, &held) || held.msg != "held" {
+		t.Fatalf("postPasteErr failed to unwrap to errHeld: %+v", held)
+	}
+}
+
+func TestTerminalSubmitProgramInputAndBadRequestSetNotSent(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnv(t)
+	a, _ := e.repos()
+	ws := e.workspace(a)
+	term, _ := notificationAgent(t, e, ws, a)
+
+	// Missing data field -> 400 with notSent:true.
+	w := e.do(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{"submit": true}, bearer)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("missing data status = %d %s, want 400", w.Code, w.Body)
+	}
+	assertNotSent(t, w, true)
+
+	// program:true against an Agent terminal -> 409 with code="program_input" and notSent:true.
+	w = e.do(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{"data": "/tmp/a.png", "program": true}, bearer)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("program_input status = %d %s, want 409", w.Code, w.Body)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["code"] != "program_input" || body["notSent"] != true || body["error"] != errProgramInput.Error() {
+		t.Fatalf("program_input body = %s, want code=program_input, notSent=true, exact error", w.Body.String())
+	}
+}
+

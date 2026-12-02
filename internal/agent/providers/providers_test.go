@@ -1512,7 +1512,11 @@ func TestCodexTypedWireParity(t *testing.T) {
 		// item_completed: ContextCompaction, SubAgentActivity, CollabAgentToolCall (string & object states), AgentMessage (async + normal + dup).
 		`{"type":"event_msg","timestamp":"` + ts(38) + `","payload":{"type":"item_completed","item":{"type":"ContextCompaction"}}}`,
 		`{"type":"event_msg","timestamp":"` + ts(39) + `","payload":{"type":"item_completed","item":{"type":"SubAgentActivity","id":"call-spawn","kind":"started","agent_thread_id":"child","agent_path":"/root/worker"}}}`,
-		`{"type":"event_msg","timestamp":"` + ts(40) + `","payload":{"type":"item_completed","item":{"type":"CollabAgentToolCall","agents_states":{"child":"completed","child2":{"status":"failed"}}}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(39) + `","payload":{"type":"item_completed","item":{"type":"SubAgentActivity","id":"call-fail","kind":"failed","agent_thread_id":"child-fail","agent_path":"/root/failer"}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(39) + `","payload":{"type":"item_completed","item":{"type":"SubAgentActivity","id":"call-int","kind":"interrupted","agent_thread_id":"child-int","agent_path":"/root/interrupter"}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(40) + `","payload":{"type":"item_completed","item":{"type":"CollabAgentToolCall","agents_states":{"child":"completed","child2":{"status":"failed"},"child3":"shutdown","child4":{"status":"interrupted"}}}}}`,
+		`{"type":"response_item","timestamp":"` + ts(40) + `","payload":{"type":"message","id":"m-harness","role":"user","content":[{"type":"input_text","text":"<subagent_notification>done</subagent_notification>"}]}}`,
+		`{"type":"response_item","timestamp":"` + ts(40) + `","payload":{"type":"message","id":"m-reply","role":"user","content":[{"type":"input_text","text":"<send_user_message_question_reply>ok</send_user_message_question_reply>"}]}}`,
 		`{"type":"event_msg","timestamp":"` + ts(41) + `","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"am-async","delivery":"async","content":[{"type":"output_text","text":"skip me"}]}}}`,
 		`{"type":"event_msg","timestamp":"` + ts(42) + `","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"am-1","phase":"final_answer","content":[{"type":"output_text","text":"done text"}]}}}`,
 		`{"type":"event_msg","timestamp":"` + ts(43) + `","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"am-1","content":[{"type":"output_text","text":"dup text"}]}}}`,
@@ -1642,6 +1646,56 @@ func TestCodexTypedWireParity(t *testing.T) {
 		if got := codexRawOutputSilent(codexRawJSON(tc.raw)); got != tc.want {
 			t.Errorf("codexRawOutputSilent(%s) = %v, want %v", tc.raw, got, tc.want)
 		}
+	}
+}
+
+func TestLoadReadOnlyTeamsForFiltersWorkspaceEngineAndResolvesSymlinkLeaves(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	home := t.TempDir()
+	projDir := filepath.Join(home, "projects", "p1")
+	if err := os.MkdirAll(projDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	realTranscript := filepath.Join(projDir, "s1.jsonl")
+	if err := os.WriteFile(realTranscript, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	symTranscript := filepath.Join(projDir, "s1-link.jsonl")
+	if err := os.Symlink(realTranscript, symTranscript); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	m1 := model.Manifest{Version: 1, ID: "r1", WorkspaceID: "ws-a", NativeHome: home, Profile: model.Profile{Engine: "claude"}, RootSessionID: "s1", Transcript: realTranscript, Created: t0}
+	m2 := model.Manifest{Version: 1, ID: "r2", WorkspaceID: "ws-a", NativeHome: home, Profile: model.Profile{Engine: "claude"}, RootSessionID: "s1", Transcript: symTranscript, Resume: true, Created: t0.Add(time.Minute)}
+	mOtherWS := model.Manifest{Version: 1, ID: "r-other-ws", WorkspaceID: "ws-b", NativeHome: home, Profile: model.Profile{Engine: "claude"}, RootSessionID: "s2", Transcript: realTranscript, Created: t0}
+	mOtherEng := model.Manifest{Version: 1, ID: "r-other-eng", WorkspaceID: "ws-a", NativeHome: home, Profile: model.Profile{Engine: "codex"}, RootSessionID: "s3", Transcript: realTranscript, Created: t0}
+	for _, m := range []model.Manifest{m1, m2, mOtherWS, mOtherEng} {
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	teamBindingReads.Store(0)
+	ro, err := LoadReadOnlyTeamsFor(t.Context(), "ws-a", "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reads := teamBindingReads.Load(); reads != 2 {
+		t.Fatalf("filtered LoadReadOnlyTeamsFor read %d bindings, want 2", reads)
+	}
+	runs, unreadable, ok := ro.RunsFor(m2)
+	if !ok || unreadable || !runs["r1"] || !runs["r2"] || len(runs) != 2 {
+		t.Fatalf("symlink leaf resume team = %v unreadable=%v ok=%v, want {r1, r2}", runs, unreadable, ok)
+	}
+	if _, exists := ro.Manifest("r-other-ws"); exists {
+		t.Fatal("other workspace manifest leaked into filtered ReadOnlyTeams")
+	}
+	if _, exists := ro.Manifest("r-other-eng"); exists {
+		t.Fatal("other engine manifest leaked into filtered ReadOnlyTeams")
 	}
 }
 

@@ -564,3 +564,128 @@ func TestClaudeSubMetaMissingCacheAndSettledWorkflowCache(t *testing.T) {
 		t.Fatalf("settled workflow agent on second poll = %+v", a)
 	}
 }
+
+func TestClaudeWorkflowLifecycleFailedNoSubagentResumeAndJournalStates(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s.jsonl")
+	session := filepath.Join(dir, "s")
+	at := func(sec int) string { return time.Date(2026, 11, 6, 6, 0, sec, 0, time.UTC).Format(time.RFC3339) }
+	m := model.Manifest{Version: 1, ID: "wf-life", Created: time.Date(2026, 11, 6, 5, 0, 0, 0, time.UTC), RootSessionID: "s", Transcript: path, Profile: model.Profile{Engine: "claude", Command: "claude"}}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Failed Workflow tool_result and non-Workflow Read tool_result mentioning
+	// "Run ID: wf_phantom" must NOT create workflows.
+	// 2. Valid no-subagent-dir workflow wf_nosub starts cleanly and settles via workflows/wf_nosub.json.
+	// 3. Valid workflow wf_res starts with taskId t_old, gets killed, then is resumed with taskId t_new.
+	appendFile(t, path,
+		jsonLine(t, claudePrompt(at(0), "run workflows"))+
+			jsonLine(t, claudeAssistant(at(1), "tool_use",
+				object{"type": "tool_use", "id": "wf-err", "name": "Workflow", "input": object{"script": testWorkflowScript}},
+				object{"type": "tool_use", "id": "read-1", "name": "Read", "input": object{"file_path": "/tmp/log.txt"}},
+				object{"type": "tool_use", "id": "wf-nosub", "name": "Workflow", "input": object{"script": testWorkflowScript}},
+				object{"type": "tool_use", "id": "wf-res1", "name": "Workflow", "input": object{"script": testWorkflowScript}},
+			))+
+			jsonLine(t, claudeRec("user", at(2), object{"role": "user", "content": []any{
+				object{"type": "tool_result", "tool_use_id": "wf-err", "is_error": true, "content": "SyntaxError\nRun ID: wf_failed_call"},
+				object{"type": "tool_result", "tool_use_id": "read-1", "content": "Previous log mentioned Run ID: wf_phantom\n"},
+				object{"type": "tool_result", "tool_use_id": "wf-nosub", "content": "Launched\nRun ID: wf_nosub\nTask ID: t_nosub\n"},
+				object{"type": "tool_result", "tool_use_id": "wf-res1", "content": "Launched\nRun ID: wf_res\nTask ID: t_old\n"},
+			}}, nil)),
+	)
+	// No subagents/ directory exists yet; wf_nosub writes a failed summary.
+	appendFile(t, filepath.Join(session, "workflows", "wf_nosub.json"),
+		jsonLine(t, object{"runId": "wf_nosub", "workflowName": "empty-trace-analyzability", "status": "failed", "taskId": "t_nosub", "timestamp": at(5)}))
+	// wf_res writes a killed summary for attempt 1.
+	wfResDir := filepath.Join(session, "subagents", "workflows", "wf_res")
+	appendFile(t, filepath.Join(wfResDir, "journal.jsonl"),
+		`{"type":"launched"}`+"\n"+
+			`{"type":"started","agentId":"a_abort","label":"aborted-step","phase":"Facts"}`+"\n"+
+			`{"type":"aborted","agentId":"a_abort"}`+"\n"+
+			`{"type":"started","agentId":"a_live","label":"running-step","phase":"Simulate"}`+"\n")
+	appendFile(t, filepath.Join(wfResDir, "agent-a_abort.jsonl"),
+		jsonLine(t, object{"type": "user", "isSidechain": true, "agentId": "a_abort", "timestamp": at(3), "uuid": "ab1", "message": object{"role": "user", "content": "go"}}))
+	appendFile(t, filepath.Join(wfResDir, "agent-a_live.jsonl"),
+		jsonLine(t, object{"type": "user", "isSidechain": true, "agentId": "a_live", "timestamp": at(3), "uuid": "lv1", "message": object{"role": "user", "content": "go"}}))
+	appendFile(t, filepath.Join(session, "workflows", "wf_res.json"),
+		jsonLine(t, object{"runId": "wf_res", "workflowName": "empty-trace-analyzability", "status": "killed", "taskId": "t_old", "timestamp": at(6),
+			"workflowProgress": []any{
+				// Summary tries to downgrade terminal journal state "aborted" to "progress": journal must win.
+				object{"type": "workflow_agent", "agentId": "a_abort", "state": "progress"},
+			}}))
+
+	var loader Loader
+	s1 := loader.Load(m)
+	if len(s1.Workflows) != 2 {
+		t.Fatalf("workflows = %+v, want only wf_nosub and wf_res (no phantom/failed call)", s1.Workflows)
+	}
+	wfByID := map[string]model.Workflow{}
+	for _, w := range s1.Workflows {
+		wfByID[w.ID] = w
+	}
+	if wfByID["wf_nosub"].Status != "failed" {
+		t.Fatalf("wf_nosub = %+v, want failed", wfByID["wf_nosub"])
+	}
+	if wfByID["wf_res"].Status != model.WorkflowKilled {
+		t.Fatalf("wf_res attempt 1 = %+v, want killed", wfByID["wf_res"])
+	}
+	if a := agentOf(s1, "a_abort"); a == nil || a.Status != model.Stopped {
+		t.Fatalf("aborted journal agent = %+v, want Stopped", a)
+	}
+	if a := agentOf(s1, "a_live"); a == nil || a.Status != model.Stopped {
+		t.Fatalf("unfinished agent of killed workflow = %+v, want Stopped", a)
+	}
+
+	// Late-flushed journal entry after settled summary wakes up settled cache.
+	appendFile(t, filepath.Join(wfResDir, "journal.jsonl"),
+		`{"type":"skipped","agentId":"a_skip","label":"skipped-step","phase":"Simulate"}`+"\n")
+	appendFile(t, filepath.Join(wfResDir, "agent-a_skip.jsonl"),
+		jsonLine(t, object{"type": "user", "isSidechain": true, "agentId": "a_skip", "timestamp": at(7), "uuid": "sk1", "message": object{"role": "user", "content": "skip"}}))
+	sLate, _ := loader.Refresh(m)
+	if a := agentOf(sLate, "a_skip"); a == nil || a.Status != model.Stopped {
+		t.Fatalf("late-flushed skipped agent = %+v, want Stopped", a)
+	}
+
+	// Warm resume wf_res with a new Task ID (t_new): stale summary (t_old) must be
+	// ignored, and a delayed notification for t_old must NOT kill the resumed run.
+	appendFile(t, path,
+		jsonLine(t, claudeAssistant(at(10), "tool_use",
+			object{"type": "tool_use", "id": "wf-res2", "name": "Workflow", "input": object{"resume": "wf_res"}},
+		))+
+			jsonLine(t, claudeRec("user", at(11), object{"role": "user", "content": []any{
+				object{"type": "tool_result", "tool_use_id": "wf-res2", "content": "Resumed\nRun ID: wf_res\nTask ID: t_new\n"},
+			}}, nil))+
+			jsonLine(t, claudeRec("queue-operation", at(12), nil, object{
+				"operation": "enqueue",
+				"content":   "<task-notification><task-id>t_old</task-id><status>killed</status><summary>old attempt</summary></task-notification>",
+			})),
+	)
+	sResumed, _ := loader.Refresh(m)
+	for _, w := range sResumed.Workflows {
+		if w.ID == "wf_res" {
+			if w.Status != model.WorkflowRunning || w.Name != "empty-trace-analyzability" {
+				t.Fatalf("resumed wf_res = %+v, want running with preserved name", w)
+			}
+		}
+	}
+
+	// New summary for t_new with status "error" settles wf_res and stops unfinished agents.
+	if err := os.WriteFile(filepath.Join(session, "workflows", "wf_res.json"),
+		[]byte(jsonLine(t, object{"runId": "wf_res", "workflowName": "empty-trace-analyzability", "status": "error", "taskId": "t_new", "timestamp": at(15)})), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sEnded, _ := loader.Refresh(m)
+	for _, w := range sEnded.Workflows {
+		if w.ID == "wf_res" && w.Status != "error" {
+			t.Fatalf("new summary status = %+v, want error", w)
+		}
+	}
+	if a := agentOf(sEnded, "a_live"); a == nil || a.Status != model.Stopped {
+		t.Fatalf("unfinished agent of error workflow = %+v, want Stopped", a)
+	}
+}

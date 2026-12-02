@@ -39,6 +39,7 @@ import (
 	"loom/internal/paths"
 	"loom/internal/quickcommands"
 	"loom/internal/tpsmeter"
+	"loom/internal/workspace"
 	"loom/internal/worktreesetup"
 )
 
@@ -542,45 +543,76 @@ type quickValue struct {
 	Item    quickcommands.Item `json:"item"`
 }
 
-func (s *Server) projectAt(path string) (id, own string, ok bool) {
-	list, err := s.WS.Projects()
-	if err != nil {
-		return "", "", false
-	}
-	for _, p := range list {
-		if paths.SameDir(p.Path, path) {
-			return p.ID, p.Path, true
-		}
-	}
-	return "", "", false
-}
-
-// quickImport resolves and checks one incoming command for this host.
-func (s *Server) quickImport(e configxfer.Entry) (quickcommands.Imported, error) {
-	var v quickValue
-	if err := json.Unmarshal(e.Value, &v); err != nil {
-		return quickcommands.Imported{}, errors.New("内容无效")
-	}
-	if v.Project != "" && !containsPath(e.Paths, v.Project) || v.Item.CWD.Path != "" && !containsPath(e.Paths, v.Item.CWD.Path) {
-		return quickcommands.Imported{}, errors.New("内容无效")
-	}
-	projectID := ""
-	if v.Project != "" {
-		id, _, ok := s.projectAt(v.Project)
-		if !ok {
-			return quickcommands.Imported{}, fmt.Errorf("这台主机没有目录为 %s 的项目", v.Project)
-		}
-		projectID = id
-	}
-	it := v.Item
-	it.ID = ""
-	if err := s.validateQuickCommand(&it, projectID); err != nil {
-		return quickcommands.Imported{}, errors.New(strings.TrimPrefix(err.Error(), errInvalid.Error()+"："))
-	}
-	return quickcommands.Imported{ProjectID: projectID, Item: it}, nil
-}
-
 func (s *Server) quickSection() configSection {
+	var (
+		projects       []workspace.Project
+		projectsLoaded bool
+		projectsErr    error
+		byCanon        map[string]workspace.Project
+		canonCache     map[string]string
+	)
+	loadProjects := func() ([]workspace.Project, error) {
+		if !projectsLoaded {
+			projects, projectsErr = s.WS.Projects()
+			projectsLoaded = true
+		}
+		return projects, projectsErr
+	}
+	lookupProject := func(path string) (workspace.Project, bool) {
+		if path == "" {
+			return workspace.Project{}, false
+		}
+		list, err := loadProjects()
+		if err != nil {
+			return workspace.Project{}, false
+		}
+		if byCanon == nil {
+			byCanon = make(map[string]workspace.Project, len(list))
+			canonCache = make(map[string]string, len(list))
+			for _, p := range list {
+				if p.Path == "" {
+					continue
+				}
+				c := paths.Canonical(p.Path)
+				canonCache[p.Path] = c
+				if _, exists := byCanon[c]; !exists {
+					byCanon[c] = p
+				}
+			}
+		}
+		c, ok := canonCache[path]
+		if !ok {
+			c = paths.Canonical(path)
+			canonCache[path] = c
+		}
+		p, ok := byCanon[c]
+		return p, ok
+	}
+	quickImport := func(e configxfer.Entry) (quickcommands.Imported, error) {
+		var v quickValue
+		if err := json.Unmarshal(e.Value, &v); err != nil {
+			return quickcommands.Imported{}, errors.New("内容无效")
+		}
+		if v.Project != "" && !containsPath(e.Paths, v.Project) || v.Item.CWD.Path != "" && !containsPath(e.Paths, v.Item.CWD.Path) {
+			return quickcommands.Imported{}, errors.New("内容无效")
+		}
+		projectID := ""
+		var preloaded *workspace.Project
+		if v.Project != "" {
+			proj, ok := lookupProject(v.Project)
+			if !ok {
+				return quickcommands.Imported{}, fmt.Errorf("这台主机没有目录为 %s 的项目", v.Project)
+			}
+			projectID = proj.ID
+			preloaded = &proj
+		}
+		it := v.Item
+		it.ID = ""
+		if err := s.validateQuickCommandWithProject(&it, projectID, preloaded); err != nil {
+			return quickcommands.Imported{}, errors.New(strings.TrimPrefix(err.Error(), errInvalid.Error()+"："))
+		}
+		return quickcommands.Imported{ProjectID: projectID, Item: it}, nil
+	}
 	return configSection{id: "quickCommands", label: "常用命令",
 		files: func() []string { return []string{s.quick.Path()} },
 		export: func() ([]configxfer.Entry, []configxfer.Omitted, error) {
@@ -588,7 +620,7 @@ func (s *Server) quickSection() configSection {
 			if err != nil {
 				return nil, nil, err
 			}
-			plist, err := s.WS.Projects()
+			plist, err := loadProjects()
 			if err != nil {
 				return nil, nil, err
 			}
@@ -642,7 +674,8 @@ func (s *Server) quickSection() configSection {
 			if json.Unmarshal(e.Value, &v) != nil || v.Project == "" || !containsPath(e.Paths, v.Project) {
 				return e
 			}
-			_, own, ok := s.projectAt(v.Project)
+			proj, ok := lookupProject(v.Project)
+			own := proj.Path
 			if !ok || own == v.Project {
 				return e
 			}
@@ -659,7 +692,7 @@ func (s *Server) quickSection() configSection {
 			return e
 		},
 		skip: func(e configxfer.Entry) string {
-			if _, err := s.quickImport(e); err != nil {
+			if _, err := quickImport(e); err != nil {
 				return "已跳过：" + err.Error()
 			}
 			return ""
@@ -675,7 +708,7 @@ func (s *Server) quickSection() configSection {
 		apply: func(entries []configxfer.Entry) error {
 			list := make([]quickcommands.Imported, 0, len(entries))
 			for _, e := range entries {
-				in, err := s.quickImport(e)
+				in, err := quickImport(e)
 				if err != nil {
 					return fmt.Errorf("%s：%w", e.Label, err)
 				}
@@ -690,6 +723,21 @@ func (s *Server) quickSection() configSection {
 const portBaseKey = "portBase"
 
 func (s *Server) worktreeSetupSection() configSection {
+	resolved := map[string]struct {
+		c   worktreesetup.Checkout
+		err error
+	}{}
+	resolve := func(path string) (worktreesetup.Checkout, error) {
+		if r, ok := resolved[path]; ok {
+			return r.c, r.err
+		}
+		c, err := worktreesetup.Resolve(path)
+		resolved[path] = struct {
+			c   worktreesetup.Checkout
+			err error
+		}{c: c, err: err}
+		return c, err
+	}
 	return configSection{id: "worktreeSetup", label: "工作树初始化",
 		files: func() []string {
 			p, _ := worktreesetup.StatePath()
@@ -725,7 +773,7 @@ func (s *Server) worktreeSetupSection() configSection {
 		},
 		localize: func(e configxfer.Entry) configxfer.Entry {
 			if strings.HasPrefix(e.Key, "repo:") && len(e.Paths) == 1 {
-				if c, err := worktreesetup.Resolve(e.Paths[0]); err == nil {
+				if c, err := resolve(e.Paths[0]); err == nil {
 					e.Key = "repo:" + c.Repo
 				}
 			}
@@ -743,7 +791,7 @@ func (s *Server) worktreeSetupSection() configSection {
 			if !strings.HasPrefix(e.Key, "repo:") || len(e.Paths) != 1 || json.Unmarshal(e.Value, &cfg) != nil {
 				return "已跳过：内容无效"
 			}
-			if _, err := worktreesetup.Resolve(e.Paths[0]); err != nil {
+			if _, err := resolve(e.Paths[0]); err != nil {
 				return "已跳过：" + err.Error()
 			}
 			return ""
@@ -887,6 +935,7 @@ func (s *Server) continueSection() configSection {
 func notifyKey(o notify.TargetOptions) string { return o.Kind + "/" + o.Name }
 
 func (s *Server) notifySection() configSection {
+	var existing map[string]bool
 	return configSection{id: "notify", label: "通知事件",
 		files: func() []string { return []string{s.ConfigNotify.ConfigFile()} },
 		export: func() ([]configxfer.Entry, []configxfer.Omitted, error) {
@@ -903,6 +952,7 @@ func (s *Server) notifySection() configSection {
 				}
 				out = append(out, e)
 			}
+			existing = seen
 			return out, nil, nil
 		},
 		skip: func(e configxfer.Entry) string {
@@ -913,10 +963,14 @@ func (s *Server) notifySection() configSection {
 			if err := notify.ValidateEvents(o.Events); err != nil {
 				return "已跳过：" + err.Error()
 			}
-			for _, cur := range s.ConfigNotify.ExportTargetOptions() {
-				if notifyKey(cur) == e.Key {
-					return ""
+			if existing == nil {
+				existing = map[string]bool{}
+				for _, cur := range s.ConfigNotify.ExportTargetOptions() {
+					existing[notifyKey(cur)] = true
 				}
+			}
+			if existing[e.Key] {
+				return ""
 			}
 			return "已跳过：这台主机没有这个通知目标；先在「通知」里添加并填写地址（凭据需重新填写）"
 		},
@@ -961,19 +1015,33 @@ type configPlan struct {
 	entries []configxfer.Entry
 }
 
-// planConfig previews every section the file has. A section the file lacks
-// is left out; an unknown one is an error (a newer Argo wrote the file).
-func (s *Server) planConfig(m configxfer.Machine) ([]configPlan, map[string]configSection, error) {
+// planConfig previews the requested sections the file has (all sections when
+// selected is nil). A section the file lacks is left out; an unknown one in
+// m.Sections is an error (a newer Argo wrote the file).
+func (s *Server) planConfig(m configxfer.Machine, selected map[string]struct{}, detail bool) ([]configPlan, map[string]configSection, error) {
 	if err := m.Validate(); err != nil {
 		return nil, nil, invalid("%s", err.Error())
 	}
-	known := map[string]configSection{}
-	var out []configPlan
-	for _, sec := range s.configSections() {
+	secs := s.configSections()
+	known := make(map[string]configSection, len(secs))
+	for _, sec := range secs {
 		known[sec.id] = sec
+	}
+	for id := range m.Sections {
+		if _, ok := known[id]; !ok {
+			return nil, nil, invalid("这台主机的 Argo 不认识配置类别 %q；升级后再导入", id)
+		}
+	}
+	var out []configPlan
+	for _, sec := range secs {
 		raw, ok := m.Sections[sec.id]
 		if !ok {
 			continue
+		}
+		if selected != nil {
+			if _, ok := selected[sec.id]; !ok {
+				continue
+			}
 		}
 		incoming := raw
 		if sec.localize != nil {
@@ -999,13 +1067,12 @@ func (s *Server) planConfig(m configxfer.Machine) ([]configPlan, map[string]conf
 		if err != nil {
 			return nil, nil, fmt.Errorf("读取%s失败：%w", sec.label, err)
 		}
-		out = append(out, configPlan{ID: sec.id, Label: sec.label, Token: configxfer.Token(current),
-			Items: configxfer.Plan(incoming, current, pathExists, sec.skip, sec.runs), entries: incoming})
-	}
-	for id := range m.Sections {
-		if _, ok := known[id]; !ok {
-			return nil, nil, invalid("这台主机的 Argo 不认识配置类别 %q；升级后再导入", id)
+		var runs func(configxfer.Entry) []configxfer.Run
+		if detail {
+			runs = sec.runs
 		}
+		items, token := configxfer.PlanWithToken(incoming, current, pathExists, sec.skip, runs, detail)
+		out = append(out, configPlan{ID: sec.id, Label: sec.label, Token: token, Items: items, entries: incoming})
 	}
 	return out, known, nil
 }
@@ -1018,7 +1085,7 @@ func (s *Server) configImportPreview(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	plans, _, err := s.planConfig(body.Machine)
+	plans, _, err := s.planConfig(body.Machine, nil, true)
 	if err != nil {
 		fail(w, err)
 		return
@@ -1053,7 +1120,11 @@ func (s *Server) configImport(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("page 不是有效的 JSON"))
 		return
 	}
-	plans, known, err := s.planConfig(body.Machine)
+	selected := make(map[string]struct{}, len(body.Apply))
+	for id := range body.Apply {
+		selected[id] = struct{}{}
+	}
+	plans, known, err := s.planConfig(body.Machine, selected, false)
 	if err != nil {
 		fail(w, err)
 		return

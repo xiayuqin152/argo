@@ -34,7 +34,8 @@ import { attentionCounts, groupByWorkspace, filterAgents, sortCards, SORTS, usag
   hostResultCurrent, mapLimit, hostOptions } from './overview-model.js';
 import { changedSince } from './away-model.js';
 import { askRiskClass } from './effects-model.js';
-import { stateLabel, asking as endsWithQuestion, wakeupOf, wakeupText } from './agentstate.js';
+import { uiStatus, stateLabel, asking as endsWithQuestion, wakeupOf, wakeupText } from './agentstate.js';
+import { agentDisplayStatus, agentDisplayText } from './sidebar-model.js';
 import { count } from './perf.js';
 import { statusText } from './status-words.js';
 import { interruptAgent, interruptItem, openInterruptPicker } from './interrupt.js';
@@ -477,8 +478,10 @@ async function loadCurrentHost(my) {
     const extra = unmanagedAgents(Array.isArray(terminals) ? terminals : [], managed).map((a) => ({
       ...a, run: 'unmanaged:' + a.terminal, profile: a.name || a.engine, unmanaged: true,
     }));
-    const capped = capHostCards([...managed, ...extra].map((a) => ({ ...a, hostID })));
-    hostResults.set(hostID, { status: 'ok', name: hostNameOf(hostID), error: '', agents: capped.agents, truncated: capped.dropped, total: managed.length + extra.length });
+    const extraTerms = extra.length ? new Set(extra.map((a) => a.terminal)) : null;
+    const activeManaged = extraTerms ? managed.filter((a) => !extraTerms.has(a?.terminal)) : managed;
+    const capped = capHostCards([...activeManaged, ...extra].map((a) => ({ ...a, hostID })));
+    hostResults.set(hostID, { status: 'ok', name: hostNameOf(hostID), error: '', agents: capped.agents, truncated: capped.dropped, total: activeManaged.length + extra.length });
     error = '';
   } catch (e) {
     if (!hostResultCurrent({ gen: my, loadGen: seq, hostID, scope: HOST_SCOPE_CURRENT, activeHostID: activeHostID() })) return;
@@ -515,10 +518,12 @@ async function loadOneHost(entry, my, hostIDs) {
     const extra = unmanagedAgents(Array.isArray(terminals) ? terminals : [], managed).map((a) => ({
       ...a, run: 'unmanaged:' + a.terminal, profile: a.name || a.engine, unmanaged: true,
     }));
-    const capped = capHostCards([...managed, ...extra].map((a) => ({ ...a, hostID })));
+    const extraTerms = extra.length ? new Set(extra.map((a) => a.terminal)) : null;
+    const activeManaged = extraTerms ? managed.filter((a) => !extraTerms.has(a?.terminal)) : managed;
+    const capped = capHostCards([...activeManaged, ...extra].map((a) => ({ ...a, hostID })));
     hostResults.set(hostID, {
       status: partial ? 'partial' : 'ok', name: entry.name, error: partial,
-      agents: capped.agents, truncated: capped.dropped, total: managed.length + extra.length,
+      agents: capped.agents, truncated: capped.dropped, total: activeManaged.length + extra.length,
     });
   } catch (e) {
     if (!current()) return;
@@ -1068,7 +1073,11 @@ function card(a, ws, n, ctx) {
   // 「打断」 sits beside the card button (a button cannot hold another one).
   const stop = !a.unmanaged && a.state === 'working' ? h('button.ov-stop', { type: 'button', title: '向这个 Agent 发送 Esc，停下正在运行的这一轮',
     'aria-label': `打断「${title}」`, onclick: () => interruptAgent(a) }, icon('stop'), '打断') : null;
-  const stateText = stateLabel(a);
+  const displayStatus = agentDisplayStatus(a);
+  const stateClass = (displayStatus === 'waiting' || displayStatus === 'error' || displayStatus === 'working')
+    ? displayStatus
+    : (a.state || 'done');
+  const stateText = displayStatus !== uiStatus(a) ? agentDisplayText(a) : stateLabel(a);
   const activityText = a.activity && !(asking && a.activity === a.ask.text) ? a.activity : '';
   const askRisk = asking ? (askRiskClass(a.ask) || '') : '';
   const askText = asking ? (a.ask.text || '问题内容见终端') : '';
@@ -1079,9 +1088,9 @@ function card(a, ws, n, ctx) {
   const used = usageLine(a.usage);
   const time = cardClock(a);
   const shortcut = n <= 9 ? n : 0;
-  const sig = JSON.stringify([a.profile || '', title, a.state || 'done', stateText, shortcut, where, activityText, asking ? [askRisk, askText, askAt] : null, endsAskingText, wakeupLine, continueLine, time ? time.text : null, used, !!a.unmanaged, members]);
+  const sig = JSON.stringify([a.profile || '', title, stateClass, stateText, shortcut, where, activityText, asking ? [askRisk, askText, askAt] : null, endsAskingText, wakeupLine, continueLine, time ? time.text : null, used, !!a.unmanaged, members]);
   const el = memoChildren(h('button.ov-card', {
-    type: 'button', dataset: { state: a.state || 'done', attention: String(a.attention || 0), run: a.run, host: a.hostID || '', ...(time?.stuck ? { stuck: '' } : {}) },
+    type: 'button', dataset: { state: stateClass, attention: String(a.attention || 0), run: a.run, host: a.hostID || '', ...(time?.stuck ? { stuck: '' } : {}) },
     title: `${title}\n${where}${a.cwd ? '\n' + a.cwd : ''}\n点击切到这个 Agent 的终端`,
     'aria-keyshortcuts': shortcut ? String(shortcut) : undefined,
     onclick: () => choose(a),
@@ -1105,7 +1114,7 @@ function card(a, ws, n, ctx) {
     return [
       h('div.ov-card-top', cliLogo(a.profile),
         h('span.ov-card-title', title),
-        h('span.ov-state.' + (a.state || 'done'), h('i'), stateText),
+        h('span.ov-state.' + stateClass, h('i'), stateText),
         shortcut ? h('span.ov-key', { 'aria-hidden': 'true' }, String(shortcut)) : null),
       h('div.ov-where', where),
       activityText ? h('div.ov-now', activityText) : null,

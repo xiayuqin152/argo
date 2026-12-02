@@ -154,6 +154,49 @@ test('manual Agent quickSend preserves unknown and local cancellation without an
   assert.equal(cancelled.notSent, true); assert.equal(cancelled.cancelled, true); assert.equal(f.calls.length, 1);
 });
 
+test('HTTP 409 with explicit notSent: true is proven notSent (never unknown) while 409 without notSent stays unknown', async () => {
+  const proven = fixture(() => response({ error: 'private pre-write guard', code: 'guard', notSent: true }, 409));
+  await assert.rejects(
+    proven.api.terminalInput('manual-terminal', { data: body }),
+    (e) => e.status === 409 && e.code === 'guard' && e.notSent === true && !e.mayHaveBeenDelivered,
+  );
+  const deliveredResult = await productionDeliver(proven.api);
+  assert.equal(deliveredResult.ok, false);
+  assert.equal(deliveredResult.notSent, true);
+  assert.equal(M.isDeliveryUnknown(deliveredResult), false);
+  assert.equal(deliveredResult.code, 'guard');
+
+  const source = read('terminals.js'), a = source.indexOf('export async function quickSend('), b = source.indexOf('// Put a non-terminal pane', a);
+  const quickSend = vm.runInNewContext(`${source.slice(a, b).replace('export ', '')}; quickSend`, {
+    apiFor: () => proven.api, activeHostID: () => 'self', paneOf: () => null, toast() {}, toastError() {}, REQUEST_TIMEOUT_MS: 1000,
+  });
+  const qsResult = await quickSend('manual-terminal', body, true, { attempt: 'manual-prewrite' });
+  assert.equal(qsResult.ok, false);
+  assert.equal(qsResult.notSent, true);
+  assert.equal(qsResult.unknown, false);
+  assert.equal(qsResult.code, 'guard');
+
+  // Post-paste 409 omitting notSent stays consumed unknown.
+  const ambiguous = fixture(() => response({ error: 'private post-paste guard', code: 'dialog_enter' }, 409));
+  await assert.rejects(
+    ambiguous.api.terminalInput('manual-terminal', { data: body }),
+    (e) => e.status === 409 && e.code === 'dialog_enter' && !e.notSent && e.mayHaveBeenDelivered === true,
+  );
+  const unknownResult = await productionDeliver(ambiguous.api);
+  assert.equal(unknownResult.ok, true);
+  assert.equal(unknownResult.unknown, true);
+  assert.equal(unknownResult.notSent, undefined);
+
+  // Pre-write 400/401/403/404 with notSent: true are all proven notSent.
+  for (const status of [400, 401, 403, 404]) {
+    const pre = fixture(() => response({ error: `pre-write ${status}`, notSent: true }, status));
+    const res = await productionDeliver(pre.api);
+    assert.equal(res.ok, false, `HTTP ${status} with notSent: true fails cleanly`);
+    assert.equal(res.notSent, true);
+    assert.equal(M.isDeliveryUnknown(res), false);
+  }
+});
+
 test('manual Agent quickSend keeps a dispatched unknown consumed after its caller becomes stale', async () => {
   let valid = true, dispatches = 0;
   const f = fixture(() => { valid = false; throw new TypeError('fixture lost acknowledgement'); });

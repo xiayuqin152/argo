@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Markdown renders the review for this machine: the web overlay's copy and
@@ -38,7 +39,8 @@ func (r Report) markdown(local bool) string {
 	if len(r.Workspaces) == 0 && !merged {
 		b.WriteString("\n这段时间没有需要回顾的内容。\n")
 	}
-	for _, w := range r.Workspaces {
+	for i := range r.Workspaces {
+		w := &r.Workspaces[i]
 		fmt.Fprintf(&b, "\n## %s\n", mdInline(w.Name))
 		if line := LocalLine(w.Local); line != "" {
 			fmt.Fprintf(&b, "\n%s\n", mdInline(line))
@@ -47,13 +49,36 @@ func (r Report) markdown(local bool) string {
 			b.WriteString("\n这段时间没有需要回顾的内容。\n")
 			continue
 		}
-		writeAgents(&b, "等你处理", r.collect(w, StateWaiting), r.Usage.Currency)
-		writeAgents(&b, "等你看结果", r.collect(w, StateIdle), r.Usage.Currency)
-		writeAgents(&b, "出错/卡住", r.collect(w, StateError, StateStuck), r.Usage.Currency)
-		writeAgents(&b, "运行中", r.collect(w, StateRunning), r.Usage.Currency)
-		writeAgents(&b, "已完成", r.collect(w, StateDone), r.Usage.Currency)
-		if n := len(r.collect(w, StateOpen)); n > 0 {
-			fmt.Fprintf(&b, "\n- 另有 %d 个空闲 Agent（结果已看过，CLI 仍开着）\n", n)
+		var waiting, idle, problems, running, done []*Agent
+		openCount := 0
+		partition := func(list []Agent) {
+			for j := range list {
+				a := &list[j]
+				switch a.State {
+				case StateWaiting:
+					waiting = append(waiting, a)
+				case StateIdle:
+					idle = append(idle, a)
+				case StateError, StateStuck:
+					problems = append(problems, a)
+				case StateRunning:
+					running = append(running, a)
+				case StateDone:
+					done = append(done, a)
+				case StateOpen:
+					openCount++
+				}
+			}
+		}
+		partition(w.Agents)
+		partition(w.Tasks)
+		writeAgents(&b, "等你处理", waiting, r.Usage.Currency)
+		writeAgents(&b, "等你看结果", idle, r.Usage.Currency)
+		writeAgents(&b, "出错/卡住", problems, r.Usage.Currency)
+		writeAgents(&b, "运行中", running, r.Usage.Currency)
+		writeAgents(&b, "已完成", done, r.Usage.Currency)
+		if openCount > 0 {
+			fmt.Fprintf(&b, "\n- 另有 %d 个空闲 Agent（结果已看过，CLI 仍开着）\n", openCount)
 		}
 		writeOutgoing(&b, w, r.To.Sub(r.From) > 24*time.Hour, local)
 		writeRaces(&b, w.Races)
@@ -72,24 +97,7 @@ func (r Report) markdown(local bool) string {
 	return b.String()
 }
 
-// collect gathers managed Agents and background tasks in state order, already
-// normalized by Build. Tasks keep a「外派」marker so the two sources stay
-// distinguishable without another section.
-func (r Report) collect(w WorkspaceReport, states ...string) []Agent {
-	want := map[string]bool{}
-	for _, s := range states {
-		want[s] = true
-	}
-	out := []Agent{}
-	for _, a := range append(append([]Agent{}, w.Agents...), w.Tasks...) {
-		if want[a.State] {
-			out = append(out, a)
-		}
-	}
-	return out
-}
-
-func writeAgents(b *strings.Builder, heading string, list []Agent, currency string) {
+func writeAgents(b *strings.Builder, heading string, list []*Agent, currency string) {
 	if len(list) == 0 {
 		return
 	}
@@ -104,7 +112,7 @@ func writeAgents(b *strings.Builder, heading string, list []Agent, currency stri
 		}
 		line := fmt.Sprintf("- **%s** · %s%s", mdInline(nametags.Join(a.Title, a.NameTag)), mdInline(firstNonEmpty(a.CLI, "未知 CLI")), kind)
 		if !a.Started.IsZero() {
-			line += " · 用时 " + duration(a)
+			line += " · 用时 " + duration(a.DurationSec)
 		}
 		if a.HasPlan {
 			line += fmt.Sprintf(" · 计划 %d/%d", a.PlanDone, a.PlanTotal)
@@ -123,14 +131,23 @@ func writeAgents(b *strings.Builder, heading string, list []Agent, currency stri
 	}
 }
 
+func isOutgoing(a *Agent) bool {
+	return len(a.Effects) > 0 || (a.Commits != nil && *a.Commits > 0)
+}
+
 // Outgoing (FT4-05 with WF-22) is the workspace's 「提交与对外操作」: every
 // Agent or task with commits or with external/destructive commands in the
 // window, in the report's order.
 func (w WorkspaceReport) Outgoing() []Agent {
 	out := []Agent{}
-	for _, a := range append(append([]Agent{}, w.Agents...), w.Tasks...) {
-		if len(a.Effects) > 0 || (a.Commits != nil && *a.Commits > 0) {
-			out = append(out, a)
+	for i := range w.Agents {
+		if isOutgoing(&w.Agents[i]) {
+			out = append(out, w.Agents[i])
+		}
+	}
+	for i := range w.Tasks {
+		if isOutgoing(&w.Tasks[i]) {
+			out = append(out, w.Tasks[i])
 		}
 	}
 	return out
@@ -155,8 +172,18 @@ func EffectCounts(list []Effect) string {
 
 // writeOutgoing renders Outgoing. This machine's copy lists each command
 // under its Agent; the outbound one keeps the counts (local false).
-func writeOutgoing(b *strings.Builder, w WorkspaceReport, days, local bool) {
-	list := w.Outgoing()
+func writeOutgoing(b *strings.Builder, w *WorkspaceReport, days, local bool) {
+	var list []*Agent
+	for i := range w.Agents {
+		if isOutgoing(&w.Agents[i]) {
+			list = append(list, &w.Agents[i])
+		}
+	}
+	for i := range w.Tasks {
+		if isOutgoing(&w.Tasks[i]) {
+			list = append(list, &w.Tasks[i])
+		}
+	}
 	if len(list) == 0 {
 		return
 	}
@@ -409,7 +436,7 @@ func writeUsage(b *strings.Builder, u Usage, local bool) {
 				bits = append(bits, word)
 			}
 			if a.DurationSec > 0 {
-				bits = append(bits, "用时 "+duration(Agent{DurationSec: a.DurationSec}))
+				bits = append(bits, "用时 "+duration(a.DurationSec))
 			}
 			part := mdInline(nametags.Join(a.Name, a.NameTag)) + " " + human(a.Total)
 			if a.Cost != nil {
@@ -503,11 +530,7 @@ func stamp(t time.Time) string {
 	return t.Format("2006-01-02 15:04")
 }
 
-func duration(a Agent) string {
-	if a.DurationSec <= 0 {
-		return "不到 1 分钟"
-	}
-	sec := a.DurationSec
+func duration(sec int64) string {
 	if sec < 60 {
 		return "不到 1 分钟"
 	}
@@ -607,21 +630,34 @@ func ratio(v *float64) string {
 }
 
 func human(n int64) string {
-	s := strconv.FormatInt(n, 10)
-	neg := strings.HasPrefix(s, "-")
+	var u uint64
+	neg := n < 0
 	if neg {
-		s = s[1:]
+		u = uint64(-n)
+	} else {
+		u = uint64(n)
 	}
-	var parts []string
-	for len(s) > 3 {
-		parts = append([]string{s[len(s)-3:]}, parts...)
-		s = s[:len(s)-3]
+	var buf [32]byte
+	i := len(buf)
+	digits := 0
+	for {
+		if digits > 0 && digits%3 == 0 {
+			i--
+			buf[i] = ','
+		}
+		i--
+		buf[i] = byte('0' + u%10)
+		u /= 10
+		digits++
+		if u == 0 {
+			break
+		}
 	}
-	parts = append([]string{s}, parts...)
 	if neg {
-		return "-" + strings.Join(parts, ",")
+		i--
+		buf[i] = '-'
 	}
-	return strings.Join(parts, ",")
+	return string(buf[i:])
 }
 
 func firstNonEmpty(values ...string) string {
@@ -636,7 +672,11 @@ func firstNonEmpty(values ...string) string {
 // mdInline keeps user-visible titles from changing the document structure.
 // It escapes the characters that matter in inline Markdown.
 func mdInline(s string) string {
+	if !strings.ContainsAny(s, "\\*_`[]<>#|") && utf8.ValidString(s) {
+		return s
+	}
 	var b strings.Builder
+	b.Grow(len(s) + 4)
 	for _, r := range s {
 		switch r {
 		case '\\', '*', '_', '`', '[', ']', '<', '>', '#', '|':

@@ -17,6 +17,7 @@ import { app, saveUiNow, saveSettings, hostFocused, stampHost } from './state.js
 import { focusedPane, focusTerminal, openTerminal, statusText, statusEl, paneOf, shortPath, visiblePane, registerPaneType, addPane, revealPane, closePane, notePaneFocus, allPanes, stClass, stIcon, targetTerminal, savePaneLeaf, setAgentRename } from './terminals.js';
 import { createPaneCloseButton } from './pane-close.js';
 import { uiStatus, stateLabel, isUnread, nextExpiry, nextFreshExpiry, visibleRuns, autoResumeNote, modelChoices, modelIdOK, failLine, setAskingCounts, wakeupOf, wakeupText } from './agentstate.js';
+import { agentDisplayStatus, agentDisplayText } from './sidebar-model.js';
 import { laterChoices, laterText, isDeliveryUnknown, nativeLabel, UNKNOWN_DELIVERY_MESSAGE } from './delivery-model.js';
 import { LINK_WAIT_MS, newAttemptID } from './link.js';
 import { agentEventsFeed } from './agents-feed.js';
@@ -917,7 +918,7 @@ class AgentSessionPane {
   }
   viewLabel() { return isLeader(this.agent, this.detail) ? '团队' : '会话信息'; }
   logo() { return isLeader(this.agent, this.detail) ? icon('agents', 'logo') : this.agent?.profile ? cliLogo(this.agent.profile) : icon('agents'); }
-  status() { return this.agent ? uiStatus(this.agent) : null; }
+  status() { return this.agent ? (typeof agentDisplayStatus === 'function' ? agentDisplayStatus(this.agent) : uiStatus(this.agent)) : null; }
   card() { return this.agent || null; } // renderTabs reads agent panes the same way as terminal panes
   clearNewOut() {
     this.newOutPending = false;
@@ -1603,8 +1604,9 @@ function renderSessionView(p, body, { leadOnly = false, retainMember = false } =
   if (leadOnly) body.append(h('div.team-eyebrow', '模型：' + memberModel(d, a)));
   if (a) {
     const cwd = agentCwd(app.ws, d?.cwd, effectiveCwd(a));
-    const st = uiStatus(a);
-    body.append(h('div.dr-meta', statusEl(st, { label: stateLabel(a) }), h('span', { class: st === 'error' ? 'err-text' : undefined }, stateLabel(a)),
+    const st = typeof agentDisplayStatus === 'function' ? agentDisplayStatus(a) : uiStatus(a);
+    const label = typeof agentDisplayText === 'function' ? agentDisplayText(a) : stateLabel(a);
+    body.append(h('div.dr-meta', statusEl(st, { label }), h('span', { class: st === 'error' ? 'err-text' : undefined }, label),
       h('span', '·'), h('span', cliLabel(a.profile)),
       cwd ? [h('span', '·'), h('span', { title: cwd }, shortPath(cwd))] : null,
       planChip(d?.plan || a.plan, 'lead:' + a.run, () => (p.detail?.plan || p.agent?.plan), { tabStop: true }),

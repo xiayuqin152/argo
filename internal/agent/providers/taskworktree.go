@@ -261,6 +261,57 @@ func planTaskWorktreeAtSparse(repoDir, branch, base, pinned, root, sparse string
 	return &TaskWorktree{Repo: repo, Branch: branch, Base: baseRef, BaseCommit: commit, Path: dest, Sparse: sparseDirs}, nil
 }
 
+func gitWorktreeEnvClean() bool {
+	for _, name := range []string{"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"} {
+		if os.Getenv(name) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func worktreeMutationLockKey(dir string) string {
+	if dir != "" {
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
+			return dir
+		}
+		if gitWorktreeEnvClean() {
+			if abs, err := filepath.Abs(dir); err == nil {
+				real := abs
+				if r, err := filepath.EvalSymlinks(abs); err == nil {
+					real = r
+				}
+				if !gitx.IsGitDir(real, real) {
+					if top := gitx.WorkTreeOf(real); top != "" {
+						if gitDir, common, ok := gitx.Dirs(top); ok && gitx.IsGitDir(gitDir, common) {
+							if r, err := filepath.EvalSymlinks(common); err == nil {
+								common = r
+							}
+							return filepath.Clean(common)
+						}
+					}
+				}
+			}
+		}
+	}
+	if out, err := gitTrim(dir, "rev-parse", "--git-common-dir"); err == nil && out != "" {
+		if !filepath.IsAbs(out) {
+			out = filepath.Join(dir, out)
+		}
+		if real, err := filepath.EvalSymlinks(out); err == nil {
+			out = real
+		}
+		return filepath.Clean(out)
+	} else if top := gitx.Toplevel(dir); top != "" {
+		if real, err := filepath.EvalSymlinks(top); err == nil {
+			return real
+		}
+		return top
+	}
+	return dir
+}
+
 // LockWorktreeMutation serializes task-worktree creation and deletion for the
 // repository containing dir, across the CLI and loomd. A start holds it from
 // planning until the task record is written; `worktree remove` holds it while
@@ -272,21 +323,7 @@ func planTaskWorktreeAtSparse(repoDir, branch, base, pinned, root, sparse string
 // of one repository shares the lock. A path outside any repository falls back
 // to its clean spelling, which still serializes callers for that path.
 func LockWorktreeMutation(dir string) (func(), error) {
-	key := dir
-	if out, err := gitTrim(dir, "rev-parse", "--git-common-dir"); err == nil && out != "" {
-		if !filepath.IsAbs(out) {
-			out = filepath.Join(dir, out)
-		}
-		if real, err := filepath.EvalSymlinks(out); err == nil {
-			out = real
-		}
-		key = filepath.Clean(out)
-	} else if top := gitx.Toplevel(dir); top != "" {
-		key = top
-		if real, err := filepath.EvalSymlinks(top); err == nil {
-			key = real
-		}
-	}
+	key := worktreeMutationLockKey(dir)
 	tasks, err := TasksDir()
 	if err != nil {
 		return nil, err
@@ -566,15 +603,20 @@ func checkReusableWorktree(w *TaskWorktree) error {
 	if !info.IsDir() {
 		return fmt.Errorf("任务的工作树不是目录：%s", w.Path)
 	}
+	want, err := filepath.EvalSymlinks(w.Path)
+	if err != nil {
+		return err
+	}
+	if gitWorktreeEnvClean() {
+		if gitDir, common, ok := gitx.Dirs(want); ok && gitx.IsGitDir(gitDir, common) {
+			return nil
+		}
+	}
 	top := gitx.Toplevel(w.Path)
 	if top == "" {
 		return fmt.Errorf("%s 不是 git 工作树", w.Path)
 	}
 	real, err := filepath.EvalSymlinks(top)
-	if err != nil {
-		return err
-	}
-	want, err := filepath.EvalSymlinks(w.Path)
 	if err != nil {
 		return err
 	}
@@ -743,12 +785,14 @@ func removeTaskWorktree(id string, requireMerged bool, o RemoveOptions) (TaskMet
 				return fmt.Errorf("无法读取 HEAD，保留不删：%v", headErr)
 			}
 		}
-		cfg, _, _ := worktreesetup.LoadConfig(w.Path)
+		cfg, _, cfgErr := worktreesetup.LoadConfig(w.Path)
 		archives := strings.TrimSpace(cfg.Archive) != ""
 		// The archive command runs before anything is deleted; a failure
 		// keeps the worktree and is reported to the caller.
-		if err := worktreesetup.BeforeRemove(w.Path); err != nil {
-			return err
+		if cfgErr != nil || archives {
+			if err := worktreesetup.BeforeRemove(w.Path); err != nil {
+				return err
+			}
 		}
 		if err := checkQuietAfterArchive(context.Background(), w.Path, head, archives, t, requireMerged, o); err != nil {
 			return err

@@ -634,3 +634,35 @@ test('real user input cancels pending focus while programmatic input keeps its o
     assert.equal(intent(), false, 'a later interaction never revives the old check');
   }
 });
+
+test('UX-35: cycleContext passes { focus: true } to switchContext and invokes focusHere, returning false for < 2 contexts', () => {
+  let focused = 0;
+  let order = [{ key: 'root:/a' }, { key: 'root:/b' }, { key: 'root:/c' }];
+  const localApp = { wsId: 'ws', ws: { name: 'W' }, ui: { ctx: 'root:/a', moreOpen: false, collapsed: [] } };
+  const calls = [];
+  const code = cut(source('main.js'), 'function switchContext(', '\n// git: the "watch" feed');
+  const { cycleContext } = vm.runInNewContext(`${code}\n({ cycleContext });`, {
+    app: localApp, beginNavigation, closeSettingsForNavigation() {}, contextExists: () => true,
+    focusHere() { focused++; }, performance, saveUiNow() {}, touchMru() {},
+    term: { showContext(ctx) { calls.push(ctx); } }, code: { show() {} },
+    sidebar: { currentTree: () => ({}), render() {} },
+    visibleOrder: () => order,
+    contextLabel: (_ws, ctx) => ({ name: ctx }), setTitle() {}, titlebar: {}, bus: { emit() {} },
+    watchContext() {}, refreshIndex() {}, window: {},
+  });
+  assert.equal(cycleContext(1), true);
+  assert.equal(localApp.ui.ctx, 'root:/b');
+  assert.equal(focused, 1, 'cycleContext(1) must focus the new context');
+
+  assert.equal(cycleContext(-1), true);
+  assert.equal(localApp.ui.ctx, 'root:/a');
+  assert.equal(focused, 2, 'cycleContext(-1) must focus the previous context');
+
+  assert.equal(cycleContext(-1), true);
+  assert.equal(localApp.ui.ctx, 'root:/c');
+  assert.equal(focused, 3, 'wrapping backward must focus the wrapped context');
+
+  order = [{ key: 'root:/c' }];
+  assert.equal(cycleContext(1), false, '< 2 contexts returns false');
+  assert.equal(focused, 3);
+});

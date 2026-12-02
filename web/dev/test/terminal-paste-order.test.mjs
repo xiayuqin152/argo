@@ -638,3 +638,76 @@ test('mixed shell text enters orderedInput before the next image batch with an o
     assert.deepEqual(h.warnings, []);
   });
 });
+
+test('UX-28: Ctrl+V clipboard image holds typed text and Enter until image upload and delivery settle', async () => {
+  const h = page({ agent: true }), p = h.pane;
+  const pngB64 = Buffer.from('89504e470d0a1a0a', 'hex').toString('base64');
+  let decideImage;
+  p.inputHold = new InputHold({
+    run: ({ d, user, source }) => p.takeInput(d, user, source),
+    settle: (answer) => p.settleControlV(answer),
+    settleTimeoutMs: 5000,
+  });
+  p.inputHold.decide(new Promise((r) => { decideImage = r; }));
+  p.inputHold.push({ d: 'describe this', user: true, source: 'keyboard' });
+  p.inputHold.push({ d: '\r', user: true, source: 'keyboard' });
+  decideImage({ png: pngB64 });
+  await turn();
+  // Upload hasn't resolved yet: typed text + Enter must still be held behind the image!
+  assert.deepEqual(h.lines(), []);
+  h.upload('clipboard.png').resolve({ path: '/uploads/clipboard.png' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(h.lines(), ['/uploads/clipboard.png ', 'describe this', '\r']);
+  assert.equal(p.inputHold.holding, false);
+});
+
+test('UX-27: unmanaged CLI pasteText routes VS Code selection through agentPaste using unmanaged cwd, and avoids unguarded raw code-fence without agentPaste', () => {
+  const h = page({ agent: true, realText: true }), p = h.pane;
+  p.info.cwd = '/repo';
+  p.info.cwdNow = '/repo';
+  p.info.unmanaged = { engine: 'claude', cwd: '/repo/pkg' };
+  p.ws = 'workspace';
+  p.bracketedMode = false;
+  const sel = { path: '/repo/pkg/app.js', startLine: 10, endLine: 12, text: 'const x = 1;\nconst y = 2;' };
+  const calls = [];
+  // Inject lastSelection and agentPaste into the sandbox via pasteText behavior check.
+  // Use a dedicated VM run with lastSelection and agentPaste wired.
+  const methods2 = [
+    part(source, '  pasteText(text,', '\n  async pasteImages('),
+  ].join('\n');
+  const sent = [];
+  const makePane = (agentPaste) => {
+    const ctx = vm.createContext({
+      app: { wsId: 'workspace', settings: {} },
+      activeHostID: () => 'A',
+      lastSelection: () => sel,
+      agentPaste,
+      pasteWatchers: [],
+      pasteMatchesSelection, referenceFor, stripPasteMarkers, pasteDecision, pasteGuard, pasteLarge,
+      broadcasts: new Map(), isFloating: () => false, tabOf: () => null,
+      pasteModes: pane => ({ pane, bracketedMode: pane.bracketedMode, alternate: false }),
+      enc, toastError: (_m, e) => { throw e; },
+    });
+    const proto = vm.runInNewContext(`(class {\n${methods2}\n}).prototype`, ctx);
+    const pane = Object.create(proto);
+    Object.assign(pane, {
+      id: 't1', hostID: 'A', ws: 'workspace', ctx: 'root:/repo', agent: null, isAgentPane: true,
+      info: { cwd: '/repo', cwdNow: '/repo', unmanaged: { engine: 'claude', cwd: '/repo/pkg' } },
+      bracketedMode: false,
+      sendInput: (b) => sent.push(new TextDecoder().decode(b)),
+      fanOut: noop,
+    });
+    return pane;
+  };
+  const paneWithHook = makePane((id, ref, s) => calls.push({ id, ref, s }));
+  assert.equal(paneWithHook.pasteText(sel.text), true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].id, 't1');
+  assert.match(calls[0].ref, /app\.js/, 'uses unmanaged cwd for relative reference');
+
+  // Without agentPaste, unmanaged pane passes sel=null to pasteDecision -> bracketed raw paste, not code-fence conversion.
+  const paneNoHook = makePane(null);
+  assert.equal(paneNoHook.pasteText(sel.text), true);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0], '\x1b[200~const x = 1;\rconst y = 2;\x1b[201~');
+});

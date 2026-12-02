@@ -547,3 +547,302 @@ func TestSummarizeMembersWorkflowPhaseActivity(t *testing.T) {
 		t.Fatalf("completed summary member = %+v", got.Members[1])
 	}
 }
+
+func TestGenericStateSecondaryBlockedAndStaleness(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	at := now.Add(-time.Minute)
+	freshBlkAt := now.Add(-2 * time.Minute)
+	staleAt := now.Add(-genericSignalFor - time.Minute)
+
+	// Fresh secondaryBlocked surfaces as Waiting (rank 5) over primary Done, Working, or unset.
+	for _, tc := range []struct {
+		name    string
+		primary string
+	}{
+		{"over primary done", "done"},
+		{"over primary idle", "idle"},
+		{"over primary working", "working"},
+		{"over unset primary", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sig := termSignals{ok: true, status: termStatus{State: tc.primary, At: at}}
+			sig.applyStatus(termStatus{ID: "job-blk", State: "blocked"}, freshBlkAt)
+			got := genericTerminalState(ptyd.Info{OutputAt: at}, sig, now)
+			if got.State != state.Waiting || got.Attention != 5 || got.StateText != "等你回答" || !got.StateAt.Equal(freshBlkAt) {
+				t.Fatalf("%s: got %+v, want Waiting(5) at %v", tc.name, got, freshBlkAt)
+			}
+		})
+	}
+
+	// Primary Waiting keeps primary timestamp even when secondary is also blocked.
+	sigPrimBlk := termSignals{ok: true, status: termStatus{State: "blocked", At: at}}
+	sigPrimBlk.applyStatus(termStatus{ID: "job-blk", State: "blocked"}, freshBlkAt)
+	if got := genericTerminalState(ptyd.Info{OutputAt: at}, sigPrimBlk, now); got.State != state.Waiting || !got.StateAt.Equal(at) {
+		t.Fatalf("primary blocked should keep primary At: got %+v", got)
+	}
+
+	// Stale secondaryBlocked (>= genericSignalFor) falls back to primary or generic.
+	sigStaleBlk := termSignals{ok: true, status: termStatus{State: "done", At: at}}
+	sigStaleBlk.applyStatus(termStatus{ID: "job-blk", State: "blocked"}, staleAt)
+	if got := genericTerminalState(ptyd.Info{OutputAt: at}, sigStaleBlk, now); got.State != state.Done {
+		t.Fatalf("stale secondaryBlocked should expire to Done, got %+v", got)
+	}
+
+	// Stale secondaryWorking (>= genericSignalFor) expires over Done and unset primary.
+	sigStaleWork := termSignals{ok: true, status: termStatus{State: "done", At: at}}
+	sigStaleWork.applyStatus(termStatus{ID: "job-work", State: "working"}, staleAt)
+	if got := genericTerminalState(ptyd.Info{OutputAt: at}, sigStaleWork, now); got.State != state.Done {
+		t.Fatalf("stale secondaryWorking over Done should expire, got %+v", got)
+	}
+	sigStaleWorkUnset := termSignals{ok: true}
+	sigStaleWorkUnset.applyStatus(termStatus{ID: "job-work", State: "working"}, staleAt)
+	if got := genericTerminalState(ptyd.Info{OutputAt: at}, sigStaleWorkUnset, now); got.State != state.Done || got.StateText != "空闲" {
+		t.Fatalf("stale secondaryWorking over unset primary should fall back to idle, got %+v", got)
+	}
+
+	// Zero-At secondaryWorking / secondaryBlocked is treated as non-expired.
+	sigZeroWork := termSignals{ok: true, status: termStatus{State: "done", At: at}}
+	sigZeroWork.applyStatus(termStatus{ID: "job-z", State: "working"}, time.Time{})
+	if got := genericTerminalState(ptyd.Info{OutputAt: at}, sigZeroWork, now); got.State != state.Working || !got.StateAt.Equal(at) {
+		t.Fatalf("zero-At secondaryWorking should stay Working at %v, got %+v", at, got)
+	}
+	sigZeroBlk := termSignals{ok: true, status: termStatus{State: "working", At: at}}
+	sigZeroBlk.applyStatus(termStatus{ID: "job-zb", State: "blocked"}, time.Time{})
+	if got := genericTerminalState(ptyd.Info{OutputAt: at}, sigZeroBlk, now); got.State != state.Waiting || got.Attention != 5 || !got.StateAt.Equal(at) {
+		t.Fatalf("zero-At secondaryBlocked should surface as Waiting at %v, got %+v", at, got)
+	}
+}
+
+func TestManualTerminalStateUX16(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("workflow running with lead Done ignores end_turn BEL/notify", func(t *testing.T) {
+		leadAt := now.Add(-30 * time.Second)
+		wfAt := now.Add(-20 * time.Second)
+		snap := model.Snapshot{
+			Agents: []model.Agent{
+				{ID: "lead", Status: model.Done, StatusAt: leadAt, Seen: leadAt},
+			},
+			Workflows: []model.Workflow{
+				{ID: "wf-1", Status: model.WorkflowRunning, Started: wfAt, Updated: wfAt},
+			},
+		}
+		info := ptyd.Info{InputAt: now.Add(-time.Minute), BellAt: now.Add(-5 * time.Second), NotifyAt: now.Add(-5 * time.Second)}
+		got, _ := manualTerminalState(snap, providers.ManualSession{}, info, termSignals{}, terminalState{}, now)
+		if got.State != state.Working {
+			t.Fatalf("running workflow with lead Done and BEL should stay Working, got %+v", got)
+		}
+	})
+
+	t.Run("background subagent running with lead Done ignores end_turn BEL", func(t *testing.T) {
+		leadAt := now.Add(-30 * time.Second)
+		subAt := now.Add(-15 * time.Second)
+		snap := model.Snapshot{
+			Agents: []model.Agent{
+				{ID: "lead", Status: model.Done, StatusAt: leadAt, Seen: leadAt},
+				{ID: "sub-1", ParentID: "lead", Status: model.Active, StatusAt: subAt, Seen: subAt},
+			},
+		}
+		info := ptyd.Info{InputAt: now.Add(-time.Minute), BellAt: now.Add(-5 * time.Second)}
+		got, _ := manualTerminalState(snap, providers.ManualSession{}, info, termSignals{}, terminalState{}, now)
+		if got.State != state.Working {
+			t.Fatalf("active subagent with lead Done and BEL should stay Working, got %+v", got)
+		}
+	})
+
+	t.Run("active lead folds active non-runner subagent and running workflow into BEL cutoff", func(t *testing.T) {
+		leadAt := now.Add(-30 * time.Second)
+		bellAt := now.Add(-20 * time.Second)
+		childAt := now.Add(-10 * time.Second)
+
+		// Active non-runner subagent newer than BEL suppresses Waiting.
+		snapSub := model.Snapshot{
+			Agents: []model.Agent{
+				{ID: "lead", Status: model.Active, StatusAt: leadAt, Seen: leadAt},
+				{ID: "sub-1", ParentID: "lead", Status: model.Active, StatusAt: childAt, ActivityAt: childAt},
+			},
+		}
+		info := ptyd.Info{InputAt: now.Add(-time.Minute), BellAt: bellAt}
+		if got, _ := manualTerminalState(snapSub, providers.ManualSession{}, info, termSignals{}, terminalState{}, now); got.State != state.Working {
+			t.Fatalf("active subagent newer than BEL should keep Working, got %+v", got)
+		}
+
+		// Running workflow activity newer than BEL suppresses Waiting.
+		snapWF := model.Snapshot{
+			Agents: []model.Agent{
+				{ID: "lead", Status: model.Active, StatusAt: leadAt, Seen: leadAt},
+			},
+			Workflows: []model.Workflow{
+				{ID: "wf-1", Status: model.WorkflowRunning, Started: leadAt, Updated: childAt},
+			},
+		}
+		if got, _ := manualTerminalState(snapWF, providers.ManualSession{}, info, termSignals{}, terminalState{}, now); got.State != state.Working {
+			t.Fatalf("running workflow newer than BEL should keep Working, got %+v", got)
+		}
+
+		// Detached runner subagent (OwnsRunner) does NOT suppress lead's BEL.
+		snapRunner := model.Snapshot{
+			Agents: []model.Agent{
+				{ID: "lead", Status: model.Active, StatusAt: leadAt, Seen: leadAt},
+				{ID: "runner-1", ParentID: "lead", Kind: model.ExternalKind + "codex", Status: model.Active, StatusAt: childAt, ActivityAt: childAt},
+			},
+		}
+		if got, _ := manualTerminalState(snapRunner, providers.ManualSession{}, info, termSignals{}, terminalState{}, now); got.State != state.Waiting {
+			t.Fatalf("detached runner must not suppress lead BEL Waiting, got %+v", got)
+		}
+	})
+
+	t.Run("explicit OSC 7501 working/done/idle suppresses BEL/notify while non-OSC-7501 keeps heuristic", func(t *testing.T) {
+		leadAt := now.Add(-30 * time.Second)
+		snap := model.Snapshot{
+			Agents: []model.Agent{{ID: "lead", Status: model.Active, StatusAt: leadAt, Seen: leadAt}},
+		}
+		info := ptyd.Info{InputAt: now.Add(-time.Minute), BellAt: now.Add(-5 * time.Second)}
+
+		// Non-OSC-7501 CLI (seen.ok && State == "") still triggers Waiting on BEL.
+		seenNoOSC := termSignals{ok: true}
+		if got, _ := manualTerminalState(snap, providers.ManualSession{}, info, seenNoOSC, terminalState{}, now); got.State != state.Waiting {
+			t.Fatalf("non-OSC-7501 CLI with active lead and BEL should report Waiting, got %+v", got)
+		}
+
+		// Explicit OSC 7501 working / done / idle returns Working without falling through to BEL.
+		for _, stName := range []string{"working", "done", "idle"} {
+			seen := termSignals{ok: true, status: termStatus{State: stName, At: now.Add(-10 * time.Second)}}
+			if got, _ := manualTerminalState(snap, providers.ManualSession{}, info, seen, terminalState{}, now); got.State != state.Working {
+				t.Fatalf("explicit OSC 7501 %q should suppress BEL and stay Working, got %+v", stName, got)
+			}
+		}
+
+		// Explicit OSC 7501 working + fresh secondaryBlocked surfaces Waiting (rank 5).
+		seenSecBlk := termSignals{ok: true, status: termStatus{State: "working", At: now.Add(-10 * time.Second)}}
+		seenSecBlk.applyStatus(termStatus{ID: "sub-job", State: "blocked"}, now.Add(-3*time.Second))
+		if got, _ := manualTerminalState(snap, providers.ManualSession{}, info, seenSecBlk, terminalState{}, now); got.State != state.Waiting || got.Attention != 5 {
+			t.Fatalf("fresh secondaryBlocked over explicit OSC working should return Waiting(5), got %+v", got)
+		}
+	})
+
+	t.Run("OSC 7501 primary blocked compares against leadLast not workflow/InputAt", func(t *testing.T) {
+		leadAt := now.Add(-30 * time.Second)
+		wfAt := now.Add(-5 * time.Second)
+		snap := model.Snapshot{
+			Agents: []model.Agent{
+				{ID: "lead", Status: model.Active, StatusAt: leadAt, Seen: leadAt},
+			},
+			Workflows: []model.Workflow{
+				{ID: "wf-1", Status: model.WorkflowRunning, Started: now.Add(-time.Minute), Updated: wfAt},
+			},
+		}
+
+		// Stale OSC blocked (<= leadLast) must NOT flip to Waiting.
+		staleBlocked := termSignals{ok: true, status: termStatus{State: "blocked", At: leadAt}}
+		if got, _ := manualTerminalState(snap, providers.ManualSession{}, ptyd.Info{}, staleBlocked, terminalState{}, now); got.State != state.Working {
+			t.Fatalf("stale OSC blocked (<= leadLast) should stay Working, got %+v", got)
+		}
+
+		// Live OSC blocked (> leadLast) stays Waiting even if InputAt (arrow key) and workflow heartbeat are newer.
+		liveBlocked := termSignals{ok: true, status: termStatus{State: "blocked", At: now.Add(-15 * time.Second)}}
+		info := ptyd.Info{InputAt: now.Add(-2 * time.Second)}
+		if got, _ := manualTerminalState(snap, providers.ManualSession{}, info, liveBlocked, terminalState{}, now); got.State != state.Waiting || got.Attention != 5 {
+			t.Fatalf("live OSC blocked (> leadLast) must remain Waiting despite InputAt and workflow heartbeat, got %+v", got)
+		}
+	})
+
+	t.Run("Done branch secondaryBlocked and ProcessStatus-dependent staleness bounds", func(t *testing.T) {
+		doneAt := now.Add(-20 * time.Minute)
+		doneSnap := model.Snapshot{Agents: []model.Agent{{ID: "lead", Status: model.Done, StatusAt: doneAt}}}
+
+		// Fresh secondaryBlocked overrides primary OSC Working in Done branch.
+		seenBlkOverWork := termSignals{ok: true, status: termStatus{State: "working", At: now.Add(-2 * time.Minute)}}
+		seenBlkOverWork.applyStatus(termStatus{ID: "wf-blk", State: "blocked"}, now.Add(-3*time.Minute))
+		if got, _ := manualTerminalState(doneSnap, providers.ManualSession{}, ptyd.Info{}, seenBlkOverWork, terminalState{}, now); got.State != state.Waiting || got.Attention != 5 {
+			t.Fatalf("fresh secondaryBlocked must override primary OSC Working in Done branch, got %+v", got)
+		}
+
+		// 15-minute-old secondaryWorking: stays Working when ProcessStatus != "idle" (< 30m), expires when ProcessStatus == "idle" (>= 10m).
+		seen15m := termSignals{ok: true, status: termStatus{State: "done", At: doneAt}}
+		seen15m.applyStatus(termStatus{ID: "wf-15m", State: "working"}, now.Add(-15*time.Minute))
+		if got, _ := manualTerminalState(doneSnap, providers.ManualSession{ProcessStatus: "busy"}, ptyd.Info{}, seen15m, terminalState{}, now); got.State != state.Working {
+			t.Fatalf("15m secondaryWorking with busy process should stay Working, got %+v", got)
+		}
+		if got, _ := manualTerminalState(doneSnap, providers.ManualSession{ProcessStatus: "idle"}, ptyd.Info{}, seen15m, terminalState{}, now); got.State != state.Done {
+			t.Fatalf("15m secondaryWorking with idle process should expire to Done, got %+v", got)
+		}
+
+		// 35-minute-old secondaryWorking expires even when ProcessStatus is empty/busy.
+		seen35m := termSignals{ok: true, status: termStatus{State: "done", At: doneAt}}
+		seen35m.applyStatus(termStatus{ID: "wf-35m", State: "working"}, now.Add(-35*time.Minute))
+		if got, _ := manualTerminalState(doneSnap, providers.ManualSession{}, ptyd.Info{}, seen35m, terminalState{}, now); got.State != state.Done {
+			t.Fatalf("35m secondaryWorking should expire to Done, got %+v", got)
+		}
+
+		// 15-minute-old secondaryBlocked expires when ProcessStatus == "idle" (>= 10m).
+		seenBlk15m := termSignals{ok: true, status: termStatus{State: "done", At: doneAt}}
+		seenBlk15m.applyStatus(termStatus{ID: "wf-blk-15m", State: "blocked"}, now.Add(-15*time.Minute))
+		if got, _ := manualTerminalState(doneSnap, providers.ManualSession{ProcessStatus: "idle"}, ptyd.Info{}, seenBlk15m, terminalState{}, now); got.State != state.Done {
+			t.Fatalf("15m secondaryBlocked with idle process should expire to Done, got %+v", got)
+		}
+		if got, _ := manualTerminalState(doneSnap, providers.ManualSession{}, ptyd.Info{}, seenBlk15m, terminalState{}, now); got.State != state.Waiting {
+			t.Fatalf("15m secondaryBlocked with non-idle process should stay Waiting, got %+v", got)
+		}
+
+		// Zero-At secondaryWorking stays Working even when ProcessStatus == "idle".
+		seenZero := termSignals{ok: true, status: termStatus{State: "done", At: doneAt}}
+		seenZero.applyStatus(termStatus{ID: "wf-zero", State: "working"}, time.Time{})
+		if got, _ := manualTerminalState(doneSnap, providers.ManualSession{ProcessStatus: "idle"}, ptyd.Info{}, seenZero, terminalState{}, now); got.State != state.Working {
+			t.Fatalf("zero-At secondaryWorking should stay Working, got %+v", got)
+		}
+	})
+
+	t.Run("settleManualWorkflows bounds secondaryWorking and secondaryBlocked by manualWorkflowStale", func(t *testing.T) {
+		launched := now.Add(-20 * time.Minute)
+		wfAt := now.Add(-12 * time.Minute)
+		snap := model.Snapshot{
+			Agents: []model.Agent{
+				{ID: "lead", Status: model.Done, StatusAt: now.Add(-11 * time.Minute)},
+				{ID: "sub-1", ParentID: "lead", Status: model.Active, StatusAt: wfAt, Seen: wfAt, Workflow: "wf_sec", Phase: "Build"},
+			},
+			Workflows: []model.Workflow{
+				{ID: "wf_sec", Name: "deploy", Status: model.WorkflowRunning, Started: wfAt, Updated: wfAt},
+			},
+		}
+		sess := providers.ManualSession{Engine: "claude", Started: launched, ProcessStatus: "idle"}
+		info := ptyd.Info{ID: "t1", OutputAt: now.Add(-11 * time.Minute)}
+		idleScreen := ptyd.Screen{
+			Lines:   []string{"All done.", "────────────────────", "❯ ", "────────────────────"},
+			CursorX: 2,
+			CursorY: 2,
+		}
+		prev := resumeScreen
+		defer func() { resumeScreen = prev }()
+		resumeScreen = func(*Server, string) (ptyd.Screen, error) { return idleScreen, nil }
+
+		// Fresh secondaryWorking (< 10m) prevents settling.
+		freshWork := termSignals{ok: true}
+		freshWork.applyStatus(termStatus{ID: "j1", State: "working"}, now.Add(-5*time.Minute))
+		if kept := new(Server).settleManualWorkflows(snap, sess, info, freshWork, now); kept.Workflows[0].Status != model.WorkflowRunning {
+			t.Fatalf("fresh secondaryWorking must prevent settling, got %+v", kept.Workflows[0])
+		}
+
+		// Fresh secondaryBlocked (< 10m) prevents settling.
+		freshBlk := termSignals{ok: true}
+		freshBlk.applyStatus(termStatus{ID: "j2", State: "blocked"}, now.Add(-5*time.Minute))
+		if kept := new(Server).settleManualWorkflows(snap, sess, info, freshBlk, now); kept.Workflows[0].Status != model.WorkflowRunning {
+			t.Fatalf("fresh secondaryBlocked must prevent settling, got %+v", kept.Workflows[0])
+		}
+
+		// Stale secondaryWorking (>= 10m) allows settling.
+		staleWork := termSignals{ok: true}
+		staleWork.applyStatus(termStatus{ID: "j1", State: "working"}, now.Add(-11*time.Minute))
+		if settled := new(Server).settleManualWorkflows(snap, sess, info, staleWork, now); settled.Workflows[0].Status != model.WorkflowStopped {
+			t.Fatalf("stale secondaryWorking must not block settling, got %+v", settled.Workflows[0])
+		}
+
+		// Stale secondaryBlocked (>= 10m) allows settling.
+		staleBlk := termSignals{ok: true}
+		staleBlk.applyStatus(termStatus{ID: "j2", State: "blocked"}, now.Add(-11*time.Minute))
+		if settled := new(Server).settleManualWorkflows(snap, sess, info, staleBlk, now); settled.Workflows[0].Status != model.WorkflowStopped {
+			t.Fatalf("stale secondaryBlocked must not block settling, got %+v", settled.Workflows[0])
+		}
+	})
+}

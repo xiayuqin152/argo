@@ -846,3 +846,210 @@ func TestRollbackPreparesTheStateBeforeThePreviousBinaryStarts(t *testing.T) {
 		t.Fatalf("rollback event %+v", last)
 	}
 }
+
+func TestWatchPTYDTransientTimeoutWhileAliveNoFalseAlert(t *testing.T) {
+	ptyd := sleeper(t)
+	exited := make(chan struct{})
+	go func() { ptyd.Process.Wait(); close(exited) }()
+
+	dir := t.TempDir()
+	logFile, err := logrotate.Open(filepath.Join(dir, "sup.log"), logrotate.Options{MaxSize: 1 << 20, Files: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+
+	var timedOut atomic.Bool
+	var pings atomic.Int32
+	s := &supervisor{
+		o: Options{
+			StateDir:  dir,
+			Log:       logFile,
+			PTYDEvery: 5 * time.Millisecond,
+			PTYDPing: func() (int, error) {
+				pings.Add(1)
+				if timedOut.Load() {
+					return 0, errors.New("i/o timeout")
+				}
+				select {
+				case <-exited:
+					return 0, errors.New("connection refused")
+				default:
+					return ptyd.Process.Pid, nil
+				}
+			},
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		s.watchPTYD(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	waitUntil := func(desc string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+
+	waitUntil("initial ptyd pid", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.status.PTYD == ptyd.Process.Pid
+	})
+
+	// Simulate several transient health-check timeouts while ptyd stays alive.
+	timedOut.Store(true)
+	before := pings.Load()
+	waitUntil("multiple timeout ticks", func() bool { return pings.Load() >= before+5 })
+
+	s.mu.Lock()
+	if len(s.status.Events) != 0 || s.status.PTYD != ptyd.Process.Pid {
+		s.mu.Unlock()
+		t.Fatalf("transient timeout fired alert or cleared PTYD: pid=%d events=%+v", s.status.PTYD, s.status.Events)
+	}
+	s.mu.Unlock()
+
+	// Recover from transient timeout: still 0 alerts.
+	timedOut.Store(false)
+	before = pings.Load()
+	waitUntil("recovery ticks", func() bool { return pings.Load() >= before+3 })
+	s.mu.Lock()
+	if len(s.status.Events) != 0 || s.status.PTYD != ptyd.Process.Pid {
+		s.mu.Unlock()
+		t.Fatalf("recovery fired alert or changed PTYD: pid=%d events=%+v", s.status.PTYD, s.status.Events)
+	}
+	s.mu.Unlock()
+
+	// Real exit: emits exactly 1 KindPTYDExit and clears Status.PTYD.
+	ptyd.Process.Kill()
+	waitUntil("real ptyd exit alert", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return len(s.status.Events) == 1 && s.status.Events[0].Kind == KindPTYDExit && s.status.PTYD == 0
+	})
+}
+
+func TestWatchPTYDEdgeCases(t *testing.T) {
+	runSteps := func(t *testing.T, steps []struct {
+		pid   int
+		err   error
+		start map[int]string
+	}) []Event {
+		t.Helper()
+		dir := t.TempDir()
+		logFile, err := logrotate.Open(filepath.Join(dir, "sup.log"), logrotate.Options{MaxSize: 1 << 20, Files: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer logFile.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var idx atomic.Int32
+		var mu sync.Mutex
+		curStart := map[int]string{}
+		s := &supervisor{
+			o: Options{
+				StateDir:  dir,
+				Log:       logFile,
+				PTYDEvery: time.Millisecond,
+				PTYDPing: func() (int, error) {
+					i := int(idx.Add(1)) - 1
+					if i >= len(steps) {
+						cancel()
+						return 0, errors.New("done")
+					}
+					mu.Lock()
+					curStart = steps[i].start
+					mu.Unlock()
+					return steps[i].pid, steps[i].err
+				},
+			},
+			procStart: func(pid int) string {
+				mu.Lock()
+				defer mu.Unlock()
+				return curStart[pid]
+			},
+		}
+		done := make(chan struct{})
+		go func() {
+			s.watchPTYD(ctx)
+			close(done)
+		}()
+		<-done
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return append([]Event(nil), s.status.Events...)
+	}
+
+	t.Run("timeout then replacement fires one alert", func(t *testing.T) {
+		ev := runSteps(t, []struct {
+			pid   int
+			err   error
+			start map[int]string
+		}{
+			{100, nil, map[int]string{100: "s1"}},
+			{0, errors.New("timeout"), map[int]string{100: "s1"}},
+			{200, nil, map[int]string{200: "s2"}},
+		})
+		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 || !strings.Contains(ev[0].Message, "新的 ptyd 200") {
+			t.Fatalf("timeout+replacement events: %+v", ev)
+		}
+	})
+
+	t.Run("empty procStart still alerts on timeout", func(t *testing.T) {
+		ev := runSteps(t, []struct {
+			pid   int
+			err   error
+			start map[int]string
+		}{
+			{100, nil, map[int]string{}},
+			{0, errors.New("timeout"), map[int]string{}},
+		})
+		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 {
+			t.Fatalf("empty procStart suppressed alert: %+v", ev)
+		}
+	})
+
+	t.Run("same PID reused with different start token alerts", func(t *testing.T) {
+		ev := runSteps(t, []struct {
+			pid   int
+			err   error
+			start map[int]string
+		}{
+			{100, nil, map[int]string{100: "s1"}},
+			{100, nil, map[int]string{100: "s2"}},
+		})
+		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 || !strings.Contains(ev[0].Message, "新的 ptyd 100") {
+			t.Fatalf("same-PID reuse events: %+v", ev)
+		}
+	})
+
+	t.Run("empty start does not wipe existing start and late start populates", func(t *testing.T) {
+		ev := runSteps(t, []struct {
+			pid   int
+			err   error
+			start map[int]string
+		}{
+			{100, nil, map[int]string{}},
+			{100, nil, map[int]string{100: "s1"}},
+			{100, nil, map[int]string{}},
+			{0, errors.New("timeout"), map[int]string{100: "s1"}},
+		})
+		if len(ev) != 0 {
+			t.Fatalf("unexpected alert after late start population: %+v", ev)
+		}
+	})
+}

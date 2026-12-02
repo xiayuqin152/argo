@@ -95,6 +95,14 @@ func TestUnknownLeadingTagStaysRealUserContent(t *testing.T) {
 	if !isHarnessInjectedUserText("  <system-reminder>x</system-reminder>") {
 		t.Fatal("known system reminder was not filtered")
 	}
+	for _, injected := range []string{
+		"<subagent_notification>{\"agent_id\":\"c1\"}</subagent_notification>",
+		"<turn_aborted>The user interrupted the previous turn.</turn_aborted>",
+	} {
+		if !isHarnessInjectedUserText(injected) {
+			t.Fatalf("expected harness-injected tag to be filtered: %q", injected)
+		}
+	}
 }
 
 func TestClaudeMultiTextUserRecordIsOneTurnWithRealBlocksAndImages(t *testing.T) {

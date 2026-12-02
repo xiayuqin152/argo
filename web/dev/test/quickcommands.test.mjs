@@ -431,3 +431,46 @@ test('contextMenu._setItems detects SVG className changes when className is SVGA
   assert.ok(btnA.contains(logo2), 'updated SVG logo must replace previous node');
   assert.equal(btnA.querySelector('svg').getAttribute('class'), 'i cls-b');
 });
+
+test('UX-01: typeCommand routes dialog_enter, guard, and verified non-unknown dialog to blocked() ahead of unknown toast', async () => {
+  const fs = await import('node:fs');
+  const vm = await import('node:vm');
+  const src = fs.readFileSync(new URL('../../js/quickcommands.js', import.meta.url), 'utf8');
+  const start = src.indexOf('async function typeCommand(');
+  const end = src.indexOf('// ---------- command palette entry ----------', start);
+  assert.ok(start >= 0 && end > start);
+
+  for (const [label, quickResult, expectBlocked, expectToast, expectOk] of [
+    ['verified pre-write dialog -> blocked (答完后自动发)', { ok: false, notSent: true, unknown: false, code: 'dialog', message: 'dialog waiting' }, true, '答完后自动发', false],
+    ['unverified dialog+unknown -> unknown toast only, never blocked', { ok: false, notSent: false, unknown: true, code: 'dialog', message: 'maybe sent' }, false, '接收结果未知', true],
+    ['post-paste dialog_enter+unknown -> blocked (去处理)', { ok: false, notSent: false, unknown: true, code: 'dialog_enter', message: 'pasted no enter' }, true, '去处理', false],
+    ['guard+unknown -> blocked (去处理)', { ok: false, notSent: false, unknown: true, code: 'guard', message: 'screen unreadable' }, true, '去处理', false],
+    ['non-guard host_offline+unknown -> unknown toast only', { ok: false, notSent: false, unknown: true, code: 'host_offline', message: 'offline' }, false, '接收结果未知', true],
+  ]) {
+    const toasts = [];
+    const typeCommand = vm.runInNewContext(`${src.slice(start, end)}; typeCommand`, {
+      M: { shellInput: () => ({ data: 'make test', submit: true }), blockedNotice, blockedText },
+      term: {
+        quickSend: async () => quickResult,
+        paneOf: () => ({ agent: { run: 'run-1' }, card: () => ({ state: 'waiting' }) }),
+        focusTerminal() {},
+      },
+      uiStatus: () => 'waiting',
+      activeHostID: () => 'self',
+      writesPaused: () => false,
+      newAttemptID: () => 'att-1',
+      LINK_WAIT_MS: 20000,
+      toast: (msg, kind, opts) => toasts.push({ msg, kind, actionLabel: opts?.action?.label || '' }),
+    });
+    const ok = await typeCommand('term-1', shell('t'), { agent: true }, true);
+    assert.equal(ok, expectOk, label);
+    assert.equal(toasts.length, 1, label);
+    if (expectBlocked) {
+      assert.equal(toasts[0].actionLabel, expectToast, label);
+      assert.doesNotMatch(toasts[0].msg, /接收结果未知/, label);
+    } else {
+      assert.match(toasts[0].msg, new RegExp(expectToast), label);
+      assert.equal(toasts[0].actionLabel, '', label);
+    }
+  }
+});

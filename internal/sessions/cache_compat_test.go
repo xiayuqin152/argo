@@ -275,3 +275,60 @@ func TestIndexInvalidationCreateDeleteRestore(t *testing.T) {
 		}
 	}
 }
+
+func TestV9ToV10CacheUpgradeRebuildsPastedFirstPromptOnce(t *testing.T) {
+	ix, home, cache := newIndex(t)
+	ctx := context.Background()
+	sid := "6f0c6a7e-0000-4000-8000-000000000710"
+	transcript := filepath.Join(home, ".claude", "projects", "-w", sid+".jsonl")
+	writeFile(t, transcript, ""+
+		`{"type":"user","entrypoint":"cli","sessionId":"`+sid+`","cwd":"/w","message":{"role":"user","content":"<pasted_content id=\"p1\">第一轮粘贴内容</pasted_content id=\"p1\">"}}`+"\n"+
+		`{"parentUuid":null,"isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"第一轮回复"}]},"type":"assistant","sessionId":"`+sid+`","cwd":"/w"}`+"\n"+
+		`{"type":"user","entrypoint":"cli","sessionId":"`+sid+`","cwd":"/w","message":{"role":"user","content":"第二轮提示"}}`+"\n")
+
+	if _, err := ix.List(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(cache, "index.json")
+	var old cacheFile
+	b, err := os.ReadFile(file)
+	if err != nil || json.Unmarshal(b, &old) != nil {
+		t.Fatal(err)
+	}
+	old.Version = 9
+	for _, st := range old.Files {
+		st.FirstPrompt = "第二轮提示"
+		st.FirstReply = "第一轮回复"
+	}
+	b, err = json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, file, string(b))
+
+	var opens int
+	orig := recordReader
+	recordReader = func(f *os.File) io.Reader {
+		opens++
+		return orig(f)
+	}
+	t.Cleanup(func() { recordReader = orig })
+
+	fresh := New(Options{CacheDir: cache})
+	list, err := fresh.List(ctx, "")
+	if err != nil || len(list) != 1 || list[0].FirstPrompt != "第一轮粘贴内容" || list[0].FirstReply != "第一轮回复" {
+		t.Fatalf("v9->v10 rebuild failed: %+v err=%v", list, err)
+	}
+	if opens != 1 {
+		t.Fatalf("v9->v10 upgrade opened transcript %d times, want 1", opens)
+	}
+	// Warm scan stays stat-only.
+	if _, err := fresh.List(ctx, ""); err != nil || opens != 1 {
+		t.Fatalf("warm scan reopened transcript: opens=%d err=%v", opens, err)
+	}
+	var saved cacheFile
+	b, err = os.ReadFile(file)
+	if err != nil || json.Unmarshal(b, &saved) != nil || saved.Version != 10 {
+		t.Fatalf("cache not saved at v10: version=%d err=%v", saved.Version, err)
+	}
+}

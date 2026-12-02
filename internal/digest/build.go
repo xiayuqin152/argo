@@ -87,24 +87,33 @@ func Build(in Input, now time.Time) Report {
 	}
 
 	for _, a := range in.Agents {
-		a = normalizeAgent(a, now)
-		a.Effects = windowEffects(a.Effects, from, to)
+		if in.FilterWorkspace != "" && a.WorkspaceID != in.FilterWorkspace {
+			continue
+		}
 		if !keepAgent(a, from, to) {
 			continue
 		}
+		a = normalizeAgent(a, now)
+		a.Effects = windowEffects(a.Effects, from, to)
 		r := ensure(a.WorkspaceID)
 		r.Agents = append(r.Agents, a)
 	}
 	for _, t := range in.Tasks {
-		t = normalizeAgent(t, now)
-		t.Kind = KindTask
+		if in.FilterWorkspace != "" && t.WorkspaceID != in.FilterWorkspace {
+			continue
+		}
 		if !keepAgent(t, from, to) {
 			continue
 		}
+		t = normalizeAgent(t, now)
+		t.Kind = KindTask
 		r := ensure(t.WorkspaceID)
 		r.Tasks = append(r.Tasks, t)
 	}
 	for _, race := range in.Races {
+		if in.FilterWorkspace != "" && race.WorkspaceID != in.FilterWorkspace {
+			continue
+		}
 		r := ensure(race.WorkspaceID)
 		race.Members = append([]RaceMember{}, race.Members...)
 		if race.Reason == "" {
@@ -113,12 +122,18 @@ func Build(in Input, now time.Time) Report {
 		r.Races = append(r.Races, race)
 	}
 	for _, run := range in.Schedules {
+		if in.FilterWorkspace != "" && run.WorkspaceID != in.FilterWorkspace {
+			continue
+		}
 		r := ensure(run.WorkspaceID)
 		run.Reason = scheduleReason(run)
 		r.Schedules = append(r.Schedules, run)
 	}
 
 	for _, q := range in.Requirements {
+		if in.FilterWorkspace != "" && q.WorkspaceID != in.FilterWorkspace {
+			continue
+		}
 		if q.Status == ReqDismissed || !inWindow(q.Created, from, to) && !inWindow(q.Updated, from, to) {
 			continue
 		}
@@ -131,6 +146,9 @@ func Build(in Input, now time.Time) Report {
 	}
 
 	for _, l := range in.Local {
+		if in.FilterWorkspace != "" && l.WorkspaceID != in.FilterWorkspace {
+			continue
+		}
 		r := ensure(l.WorkspaceID)
 		l.Name = model.Clip(model.OneLine(l.Name), 60)
 		r.Local = append(r.Local, l)

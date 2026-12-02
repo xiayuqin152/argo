@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/store"
 	"loom/internal/paths"
 )
 
@@ -842,5 +843,94 @@ func TestCleanUploadsAndTrimKeepConcurrentLiveClaims(t *testing.T) {
 	}
 	if dirs := storedDirs(root); len(dirs) != 1 || filepath.Base(dirs[0]) != "keep-date" {
 		t.Fatalf("released crash residue survived: %v", dirs)
+	}
+}
+
+func TestUploadLazyQueueScanAndSizeCache(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e, root := uploadEnv(t)
+	// Plant a corrupt queue.json so any unnecessary queuedUploadDirs call fails.
+	runsRoot, err := store.Root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRunDir := filepath.Join(runsRoot, "corrupt-run")
+	if err := os.MkdirAll(badRunDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badRunDir, queueFileName), []byte("{not-json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-expired, under-cap upload succeeds without invoking queuedUploadDirs.
+	w := e.upload("/api/upload", []upFile{{"one.png", "image/png", testPNG}}, bearer)
+	first := decodeUploads(t, w)
+	if err := cleanUploads(root, time.Now()); err != nil {
+		t.Fatalf("cleanUploads with no expired dirs failed on corrupt queue: %v", err)
+	}
+	if rem := trimUploads(root, uploadCap, nil); rem != int64(len(testPNG)) {
+		t.Fatalf("trimUploads under cap = %d, want %d", rem, len(testPNG))
+	}
+
+	// Verify uploadSizeCache is warm and increments on a second under-cap upload.
+	uploadSizeCache.Lock()
+	entry := uploadSizeCache.byRoot[root]
+	warm1 := entry != nil && entry.valid && entry.size == int64(len(testPNG))
+	uploadSizeCache.Unlock()
+	if !warm1 {
+		t.Fatalf("uploadSizeCache not warmed after first upload")
+	}
+
+	decodeUploads(t, e.upload("/api/upload", []upFile{{"two.png", "image/png", testPNG}}, bearer))
+	uploadSizeCache.Lock()
+	entry = uploadSizeCache.byRoot[root]
+	warm2 := entry != nil && entry.valid && entry.size == int64(2*len(testPNG))
+	uploadSizeCache.Unlock()
+	if !warm2 {
+		t.Fatalf("uploadSizeCache did not accumulate second upload")
+	}
+
+	// Failed upload calls undo() which invalidates the cache.
+	bad := e.upload("/api/upload", []upFile{{"bad.png", "image/png", []byte("not-a-png")}}, bearer)
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("invalid image status = %d, want 400", bad.Code)
+	}
+	uploadSizeCache.Lock()
+	entry = uploadSizeCache.byRoot[root]
+	invalidAfterUndo := entry != nil && !entry.valid
+	uploadSizeCache.Unlock()
+	if !invalidAfterUndo {
+		t.Fatalf("uploadSizeCache was not invalidated by undo()")
+	}
+
+	// Removing an expired completed dir DOES invoke queuedUploadDirs and surfaces the corrupt queue error.
+	expiredDir := filepath.Dir(first[0].Path)
+	old := time.Now().Add(-(uploadKeep + time.Hour))
+	if err := os.Chtimes(expiredDir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanUploads(root, time.Now()); err == nil {
+		t.Fatal("cleanUploads with an expired completed dir should fail when queue file is unreadable")
+	}
+	// Fix queue file, clean the expired dir, and verify cache is invalidated.
+	if err := os.Remove(filepath.Join(badRunDir, queueFileName)); err != nil {
+		t.Fatal(err)
+	}
+	uploadSizeCache.Lock()
+	entry = uploadSizeEntryLocked(root)
+	entry.valid = true
+	entry.size = 999
+	entry.at = time.Now()
+	uploadSizeCache.Unlock()
+	if err := cleanUploads(root, time.Now()); err != nil {
+		t.Fatalf("cleanUploads after fixing queue: %v", err)
+	}
+	uploadSizeCache.Lock()
+	invalidAfterClean := !uploadSizeEntryLocked(root).valid
+	uploadSizeCache.Unlock()
+	if !invalidAfterClean {
+		t.Fatal("uploadSizeCache was not invalidated when cleanUploads removed a directory")
 	}
 }

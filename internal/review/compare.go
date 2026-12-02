@@ -241,7 +241,8 @@ func agentCompare(ctx context.Context, c *Compare, run, head string) error {
 	}
 	start := m.Created
 	var rt model.Runtime
-	if err := store.Read(run, "runtime.json", &rt); err == nil && !rt.Started.IsZero() {
+	hasRT := store.Read(run, "runtime.json", &rt) == nil
+	if hasRT && !rt.Started.IsZero() {
 		start = rt.Started
 	}
 	c.Uncommitted, c.HeadRef = true, ""
@@ -269,7 +270,7 @@ func agentCompare(ctx context.Context, c *Compare, run, head string) error {
 			c.BaseRef, c.Base, c.Inferred = sha, sha, "start"
 		}
 	}
-	return commandChanges(ctx, c, m, snap)
+	return commandChanges(ctx, c, m, rt, hasRT, snap)
 }
 
 // How an Agent comparison's base was found (Compare.Inferred).

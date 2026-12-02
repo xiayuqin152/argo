@@ -303,7 +303,11 @@ func (w trackedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func fail(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	body := map[string]any{"error": msg}
+	if status == http.StatusBadRequest || status == http.StatusUnauthorized || status == http.StatusForbidden {
+		body["notSent"] = true
+	}
+	json.NewEncoder(w).Encode(body)
 }
 
 // websocket reports whether r asks to upgrade to a WebSocket.

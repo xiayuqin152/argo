@@ -57,7 +57,7 @@ import { liveZoom, toggledZoom, paneZoomTitle, paneZoomHint, escRestoresZoom, ES
 import { recordClosed, recordKey, placementOf, reinsert, normalizeClosed, raceOfRun, groupClosed, rebuildTree, tidyRow, newClosedId, slotIndex, BATCH_WHY, reopenIndex } from './termclosed-model.js';
 import { exportSnapshot, exportFilename, MAX_EXPORT_LINES, prevOutputTail, bufferCut, cutNote, withCutNote } from './termexport-model.js';
 import { shortCwd } from './sessions-model.js';
-import { unmanagedTitle, agentRows, agentNameTags } from './sidebar-model.js';
+import { unmanagedTitle, agentRows, agentNameTags, agentDisplayStatus, agentDisplayText, unmanagedDisplayStatus } from './sidebar-model.js';
 import { leadBadge } from './lead-badge-model.js';
 import { startClock } from './name-tags.js';
 import { whenText, fullText } from './time-text.js';
@@ -181,8 +181,11 @@ function bindTerminalIme(term, newline, onKey) {
   term.attachCustomKeyEventHandler((e) => {
     const meta = isMac ? optionMetaOnKey(app.settings.termOptionMeta, e) : null;
     if (meta !== null && term.options.macOptionIsMeta !== meta) term.options.macOptionIsMeta = meta;
-    if (e.type === 'keydown' && guard.ownsKeyDown(e)) return false;
-    if (e.type === 'keydown' && onKey?.(e)) return false;
+    if (e.type === 'keydown') {
+      if (e.keyCode === 229 && !guard.composing && !e.isComposing && e.key !== 'Enter' && e.code !== 'Enter' && e.code !== 'NumpadEnter') return true;
+      if (guard.ownsKeyDown(e)) return false;
+      if (onKey?.(e)) return false;
+    }
     const nl = isShiftEnter(e) && newline();
     if (!nl) return true;
     if (e.type === 'keydown') { e.preventDefault(); term.input(nl, true); }
@@ -687,6 +690,7 @@ function setText(node, text) { if (node.textContent !== text) node.textContent =
 
 class TerminalPane {
   static NO_BROADCAST = Object.freeze({ tab: null, targets: Object.freeze([]) });
+  static FOCUS_EXEMPT = 'button, input, textarea, select, a[href], [role="button"], [tabindex="0"], [contenteditable], .term-search, .term-hints, .dq-composer, .agent-rail, .pane-prev, .pane-banner';
   constructor(info, { lazy = false } = {}) {
     this.kind = 'terminal';
     this.id = info.id;
@@ -805,19 +809,24 @@ class TerminalPane {
     this.inputHold = new InputHold({
       run: ({ d, user, source }) => this.takeInput(d, user, source),
       settle: (answer) => this.settleControlV(answer),
+      settleTimeoutMs: 5000,
     });
     this.clipNoted = false;
     this.pointerHeld = false;
     this.selectHint = ''; // FT69-03 hover text set while Option/Alt is held
     this.pointerMove = null;
     this.pointerUp = null;
+    this._headUpdaters = [];
+    this._headHadAgent = !!this.agent;
     this.head = h('div.pane-head', this.logoEl, this.st, this.bcastHint, this.bcastBtn, this.bcastBusy, this.nameEl, this.stateChip, this.modelEl, this.permEl, this.remoteEl, this.tagEl, this.dirEl, this.gitOpEl, this.linkChip, this.unsavedHint, this.stopChip, ...paneChips.map((fn) => fn(this)).filter(Boolean), this.cacheEl, this.usageEl, this.checkEl, this.changeBtn, this.membersBtn, this.moreBtn,
         h('div.acts', ...paneActions.map((fn) => fn(this)).filter(Boolean)), this.closeBtn);
     this.el = h('div.pane.pane-term', { dataset: { pane: this.key, term: this.id } },
       this.head, this.sshEl, this.host, this.banner);
     this.el.addEventListener('mousedown', (e) => {
-      if (e.target.closest('.agent-chat')) this.markSeen();
-      else if (!e.target.closest('button')) focusNextFrame(() => this.focus(), { valid: () => this.el.isConnected });
+      const target = e.target?.closest ? e.target : e.target?.parentElement;
+      if (!target) return;
+      if (target.closest('.agent-chat')) this.markSeen();
+      else if (!target.closest(TerminalPane.FOCUS_EXEMPT)) focusNextFrame(() => this.focus(), { valid: () => this.el.isConnected });
     });
     // The capture route is the single action route for terminal HTTP links.
     // xterm's own linkifier remains responsible for hover/underline but its
@@ -844,10 +853,6 @@ class TerminalPane {
     this.host.addEventListener('mousemove', (ev) => this.syncSelectMode(ev), true);
     this.el.addEventListener('paste', () => this.markInputSource('paste'), true);
     this.el.addEventListener('paste', (e) => this.onPaste(e), true);
-    // FT69-01: right after xterm's own double-click selection (now stopping
-    // at Chinese punctuation; the same press, so nothing wider is drawn), a
-    // Han cell narrows it to the word.
-    this.host.addEventListener('mousedown', (e) => { if (e.detail === 2) this.selectCjkWord(e); });
     // FT69-02: ⌘C / Ctrl+C on xterm's textarea; this runs before xterm's copy.
     this.host.addEventListener('copy', (e) => {
       const tidy = this.tidySelection();
@@ -1278,7 +1283,7 @@ class TerminalPane {
   settleControlV(answer) {
     if (this.released) return;
     const file = clipboardImageFile(answer?.png);
-    if (file) { this.pasteImage(file); return; }
+    if (file) return this.pasteImage(file);
     if (answer?.tooLarge) { toast('图片超过 10 MiB，没有粘贴', 'warn'); return; }
     if (!answer?.none) {
       const message = answer?.denied ? '未能读取剪贴板图片，请在当前 Argo 窗口重新按 Ctrl-V，或用 ⌘V 粘贴'
@@ -1404,16 +1409,18 @@ class TerminalPane {
     const before = JSON.stringify(term?.getSelectionPosition());
     let moved = false;
     this.pointerMove = (ev) => {
-      const pane = ev.target.closest?.('.pane');
-      if (!(ev.buttons & 1) || selecting && pane && pane !== this.el) { this.endPointerDrag(); return; }
+      if (!(ev.buttons & 1)) { this.endPointerDrag(); return; }
       moved ||= Math.abs(ev.clientX - down.clientX) > 2 || Math.abs(ev.clientY - down.clientY) > 2;
       this.markInputSource('mouse');
     };
     this.pointerUp = (ev) => {
       if (ev.button !== 0) return;
       this.markInputSource('mouse');
-      const inside = this.host.contains(ev.target);
-      const copy = inside && selecting && term.hasSelection() && (moved || down.detail > 1 || before !== JSON.stringify(term.getSelectionPosition()));
+      const inside = !!ev.target && this.host.contains(ev.target);
+      const targetEl = ev.target?.nodeType === 1 ? ev.target : ev.target?.parentElement;
+      const otherPane = targetEl?.closest?.('.pane');
+      const inOtherPane = !!(otherPane && otherPane !== this.el);
+      const copy = !inOtherPane && selecting && term.hasSelection() && (moved || down.detail > 1 || before !== JSON.stringify(term.getSelectionPosition()));
       this.endPointerDrag(!inside);
       // Still in the release's trusted gesture: WebKit requires this for clipboard writes.
       if (copy && app.settings.termCopyOnSelect) this.copyOnSelect();
@@ -1545,6 +1552,7 @@ class TerminalPane {
         }
         else if (m.type === 'block' && m.block) { this.blocks.onBlock(m.block); this.updateSshDrop(); } // v1.22 command blocks
         else if (m.type === 'title' && typeof m.title === 'string') noteTitle(this, m.title);
+        else if (m.type === 'agent-released') this.onAgentReleased(m);
         else if (m.type === 'exit') {
           const hadManual = unmanagedSignature(this.info.unmanaged) !== '';
           this.info.alive = false; this.info.exitCode = m.code;
@@ -1744,10 +1752,12 @@ class TerminalPane {
   status() {
     if (linkUnknown(this.hostID)) return 'unknown';
     if (!this.info.alive) return 'exited';
-    if (this.agent) return uiStatus(this.card());
+    if (this.agent) return typeof agentDisplayStatus === 'function' ? agentDisplayStatus(this.card()) : uiStatus(this.card());
     // v1.21: a hand-started CLI has a generic terminal state; a plain shell
     // has none (null) and never shows a status dot.
-    return this.info.unmanaged?.engine ? (this.info.unmanaged.state || 'unknown') : null;
+    return this.info.unmanaged?.engine
+      ? (typeof unmanagedDisplayStatus === 'function' ? unmanagedDisplayStatus(this.info.unmanaged) : (this.info.unmanaged.state || 'unknown'))
+      : null;
   }
   attention() { return this.agent && this.info.alive ? attention(this.card()) : -1; }
   // FT66-01: what this pane's keyboard reaches when it is another machine.
@@ -1777,8 +1787,9 @@ class TerminalPane {
     // A manual CLI in a plain terminal is named by its engine, like a managed
     // Agent is named by its profile; otherwise the header names the shell.
     const um = !this.agent && this.info.alive && this.info.unmanaged;
-    const background = st === 'done' && this.card()?.backgroundCommands > 0;
-    const indicator = background ? 'background' : st;
+    const background = (st === 'done' || st === 'interrupted') && this.card()?.backgroundCommands > 0;
+    const umBackground = !!um && st === 'done' && um.backgroundCommands > 0;
+    const indicator = (background || umBackground) ? 'background' : st;
     const stKey = `${st || ''}\0${indicator || ''}`;
     if (this._stIndicatorKey !== stKey) {
       this._stIndicatorKey = stKey;
@@ -1884,12 +1895,42 @@ class TerminalPane {
     this.gitOpEl.hidden = !op;
     return true;
   }
+  onAgentReleased(m) {
+    this.agentReleased = true;
+    this.refreshing?.abort();
+    this.refreshing = null;
+    this.info.agent = undefined;
+    this.info.pinned = m?.pinned === true;
+    if (typeof m?.title === 'string') this.info.title = m.title;
+    if (Array.isArray(m?.command) && m.command.length) this.info.command = m.command;
+    this.inputHold.drop();
+    this.rail?.dispose();
+    this.rail = null;
+    const current = hostFocused(this.hostID) && app.wsId === this.info.ws && panes.get(this.key) === this;
+    if (current) app.terms.set(this.id, this.info);
+    if (this.info.alive !== false && typeof AgentChat === 'function') AgentChat.clearStoredPreference?.(this);
+    this.update();
+    if (isFloating(this)) floating.paint();
+    if (!current) return;
+    renderTabs();
+    const tab = tabOf(this.ctx, this.key);
+    applyBroadcast(tab);
+    reconcileBroadcast(tab);
+    bus.emit('terminals-changed');
+  }
+  onHeadUpdate(fn) {
+    if (typeof fn === 'function') (this._headUpdaters ||= []).push(fn);
+  }
   // Pane-head usage and explicit session entries (T10). The usage entry
   // appears only after the first report; a manually started CLI also needs a
   // native session that proves its accounting.
   updateAgentInfo() {
     const a = this.card();
     const on = !!this.agent;
+    if (on !== this._headHadAgent) {
+      this._headHadAgent = on;
+      for (const fn of this._headUpdaters || []) fn(this);
+    }
     // FT4-04: 「需确认」/「只读」 for a launch without full permission.
     const perm = on ? permissionMark(a) : null;
     this.permEl.hidden = !perm;
@@ -1983,7 +2024,7 @@ class TerminalPane {
     if (this.released || this.agent) return; // managed Agent state is pushed by loomd
     for (const timer of this.probes) clearTimeout(timer);
     this.probes = [];
-    for (const ms of [1600, 4000, 8000]) {
+    for (const ms of [600, 1600, 4000, 8000]) {
       this.probes.push(setTimeout(() => {
         if (isFloating(this) || panes.get(this.key) === this) this.refreshCwd();
       }, ms));
@@ -2010,6 +2051,7 @@ class TerminalPane {
   // external writer or a wrapper that outlasted the startup probes. Reuse
   // that read for panes and delivery targets rather than keeping two views.
   observeTerminal(t, after = null) {
+    if (this.agentReleased && t.agent) return;
     const current = hostFocused(this.hostID) && app.wsId === this.info.ws && panes.get(this.key) === this;
     if ((!current && !isFloating(this)) || t.ws !== this.info.ws || t.id !== this.id) return;
     // A complete observation supersedes the pending single-terminal read.
@@ -2033,10 +2075,16 @@ class TerminalPane {
     this.info.unmanaged = t.unmanaged;
     this.info.remote = t.remote;
     this.info.remoteEnded = t.remoteEnded;
+    this.info.setup = t.setup;
+    this.info.scheduled = t.scheduled;
     if (current) app.terms.set(this.id, this.info);
     // A complete list installs every pane's identity before any observation
     // renders or reconciles the group. Single-terminal observations run now.
     const batch = after && !Array.isArray(after) ? after : null;
+    const chatEngine = t.agent?.engine || t.unmanaged?.engine;
+    if (batch?.save !== false && t.alive !== false && chatEngine !== 'claude' && chatEngine !== 'codex' && typeof AgentChat === 'function') {
+      AgentChat.clearStoredPreference?.(this);
+    }
     const observed = () => {
       if (wasAgent && !t.agent) {
         this.inputHold.drop();
@@ -2204,6 +2252,11 @@ class TerminalPane {
     if (!this.term || this.term.element) return;
     this._gridCache = null;
     this.term.open(this.host);
+    // FT69-01: right after xterm's own double-click selection (now stopping
+    // at Chinese punctuation; the same press, so nothing wider is drawn), a
+    // Han cell narrows it to the word. Attach on term.element so forced
+    // selection in mouse-reporting TUIs still reaches this handler.
+    this.term.element?.addEventListener?.('mousedown', (e) => { if (e.detail === 2) this.selectCjkWord(e); });
     // DPR rounding can change cell height without resizing the CSS host.
     const core = this.term._core;
     core._register(core._coreBrowserService.onDprChange(() => { this._gridCache = null; this.refit(); }));
@@ -2214,6 +2267,7 @@ class TerminalPane {
       this._gridCache = null;
       this.fontMeasurementPending = !this.host.isConnected || !this.host.offsetWidth || !this.host.offsetHeight || !core._charSizeService.hasValidSize;
     }));
+    core._register(core.optionsService.onMultipleOptionChange(['lineHeight', 'letterSpacing'], () => { this._gridCache = null; }));
     bindTerminalIme(this.term, () => agentNewline(this.agent, this.info?.unmanaged), (e) => this.onKey(e));
     this.term.textarea?.addEventListener('focus', () => onFocus(this.key));
     this.term.textarea?.setAttribute('aria-label', `终端：${this.label()}`);
@@ -2483,7 +2537,8 @@ class TerminalPane {
   // selection on the Mac, like xterm's).
   selectCjkWord(e) {
     const t = this.term;
-    if (!t || e.button !== 0 || (t._core?.coreMouseService?.areMouseEventsActive && !(isMac && e.altKey))) return;
+    const sel = t?._core?._selectionService;
+    if (!t || e.button !== 0 || (t._core?.coreMouseService?.areMouseEventsActive && !(sel ? sel.shouldForceSelection(e) : (isMac && e.altKey)))) return;
     const r = this.host.querySelector('.xterm-screen')?.getBoundingClientRect();
     if (!r?.width || !r.height) return;
     const col = Math.floor((e.clientX - r.left) / (r.width / t.cols)), y = Math.floor((e.clientY - r.top) / (r.height / t.rows));
@@ -2510,7 +2565,7 @@ class TerminalPane {
   // null when copying it as is (a plain shell, one line, nothing to drop).
   tidySelection() {
     const t = this.term;
-    if (!this.agent || !t?.hasSelection()) return null;
+    if (!this.isAgentPane || !t?.hasSelection()) return null;
     const raw = t.getSelection(), tidy = tidyAgentCopy(raw, t.getSelectionPosition()?.start.x || 0);
     return tidy === raw ? null : tidy;
   }
@@ -2549,8 +2604,8 @@ class TerminalPane {
     if (!valid()) return true;
     if (!confirmed && typeof text === 'string') for (const fn of pasteWatchers) fn(this, text);
     const sel = this.ws === app.wsId && this.hostID === activeHostID() ? lastSelection(this.ctx) : null;
-    const cwd = this.info.cwdNow || this.info.cwd;
-    if (this.agent && agentPaste && pasteMatchesSelection(text, sel)) {
+    const cwd = (!this.agent && this.info.unmanaged?.cwd) || this.info.cwdNow || this.info.cwd;
+    if (this.isAgentPane && agentPaste && pasteMatchesSelection(text, sel)) {
       // 「复制即引用」 goes through delivery.js (v1.22 #6: queued while the
       // Agent works); it registers the handler, which keeps this module free
       // of that dependency.
@@ -2574,7 +2629,7 @@ class TerminalPane {
       done.catch((e) => toastError('粘贴文本失败：', e));
       return true;
     }
-    const out = pasteDecision(text, sel, { agent: !!this.agent, cwd, bracketedMode: this.bracketedMode });
+    const out = pasteDecision(text, this.agent ? sel : null, { agent: this.isAgentPane, cwd, bracketedMode: this.bracketedMode });
     if (out === null) {
       // xterm pastes as is (and wraps it itself in 2004 mode), without removing
       // an ESC[201~ in the text; such a paste goes through xterm sanitized.
@@ -2649,9 +2704,14 @@ class TerminalPane {
   async pasteImages(files, text = '') {
     const hostID = this.hostID, wsID = this.info.ws, terminal = this.id, term = this.term;
     const run = this.agent?.run || '', engine = this.agent?.engine || this.info.unmanaged?.engine || '', session = this.agent?.session || this.info.unmanaged?.session?.id || '';
-    const valid = () => !this.released && this.term === term && this.hostID === hostID && this.id === terminal && this.info.ws === wsID
-      && (this.agent?.run || '') === run && (this.agent?.engine || this.info.unmanaged?.engine || '') === engine && (this.agent?.session || this.info.unmanaged?.session?.id || '') === session
-      && this.info.alive !== false && (this.floating || (activeHostID() === hostID && app.wsId === wsID && panes.get(this.key) === this));
+    let resolvedSession = session;
+    const valid = () => {
+      const curSession = this.agent?.session || this.info.unmanaged?.session?.id || '';
+      return !this.released && this.term === term && this.hostID === hostID && this.id === terminal && this.info.ws === wsID
+        && (this.agent?.run || '') === run && (this.agent?.engine || this.info.unmanaged?.engine || '') === engine
+        && (resolvedSession ? (!session && !curSession) || curSession === resolvedSession : true)
+        && this.info.alive !== false && (this.floating || (activeHostID() === hostID && app.wsId === wsID && panes.get(this.key) === this));
+    };
     const checkTarget = () => {
       if (valid()) return true;
       toast('页面或终端已切换，图片和文字没有继续粘贴；请回到原终端重试', 'warn');
@@ -2663,15 +2723,19 @@ class TerminalPane {
     // Capture the authoritative native origin once, when this paste starts.
     // The chat endpoint only returns an identity when its full server-side
     // contract is valid. Later retries must never sample a replacement CLI.
-    const origin = this.isAgentPane ? (async () => {
+    const origin = this.isAgentPane && (engine === 'claude' || engine === 'codex') ? (async () => {
       try {
-        const page = await apiFor(hostID).terminalChat(terminal, { session });
+        const page = await apiFor(hostID).terminalChat(terminal, { session, identity: 1 });
         const target = page.identity;
-        if (!target) throw Error(page.waiting || '无法确认原 Agent 会话身份');
+        if (!target) {
+          if (!session && page.waiting) return { target: null };
+          throw Error(page.waiting || '无法确认原 Agent 会话身份');
+        }
         if ((target.run || '') !== run || target.engine !== engine || session && target.session !== session) throw Error('原 Agent 会话已切换');
+        if (!resolvedSession && target.session) resolvedSession = target.session;
         return { target: { ...target } };
       } catch (e) { return { error: e.message }; }
-    })() : Promise.resolve({});
+    })() : Promise.resolve({ target: null });
     try {
       for (const file of files) {
         if (!file) continue;
@@ -2731,9 +2795,9 @@ class TerminalPane {
   // This closure owns one uploaded path (or accompanying Agent text), never a
   // content-derived identity. A fresh paste always creates a fresh attempt.
   async deliverPastedMessage(text, valid, origin) {
-    const hostID = this.hostID, terminal = this.id, agent = this.isAgentPane, attempt = newAttemptID();
+    const hostID = this.hostID, terminal = this.id, agent = this.isAgentPane, run = this.agent?.run || '', attempt = newAttemptID();
     const { target, error: originError } = await origin;
-    if (agent && !target) {
+    if (agent && originError) {
       this.recoverPastedMessage(text, originError);
       return;
     }
@@ -2747,19 +2811,30 @@ class TerminalPane {
       }
       sending = true;
       let error = '';
+      let programRefused = false;
       try {
         let ok;
         if (agent) {
-          const result = await agentDeliver({ terminal, hostID, text, source: 'paste-image', attempt, target, valid });
+          const result = await agentDeliver({ terminal, ...(run ? { run } : {}), hostID, text, source: 'paste-image', attempt, target, valid });
           ok = result.ok; error = result.error || '';
         } else {
           ok = await orderedWrite(terminal, (signal) => valid() ? apiFor(hostID).terminalWrite(terminal, text, { signal, attempt }) : false,
-            (e) => { error = e.message; return true; }, hostID);
+            (e) => {
+              error = e.message;
+              programRefused = (e?.code || e?.body?.code) === 'program_input';
+              return true;
+            }, hostID);
           if (ok && valid()) this.fanOut(text, { user: true, source: 'paste' });
         }
         if (ok) { completed = true; return; }
       } catch (e) { error = e.message; }
       finally { sending = false; }
+      if (programRefused) {
+        const reason = '终端里已启动 Agent，已取消普通终端写入';
+        this.refreshCwd?.();
+        this.recoverPastedMessage(text, reason);
+        return { cancelled: true, error: reason };
+      }
       toast(`图片粘贴消息未完成：${error || '请检查终端中的送达情况'} · ${text.replace(/\s+/g, ' ').slice(0, 100)}`, 'err', {
         action: { label: '重试这条消息', run: retry },
       });
@@ -3081,7 +3156,7 @@ class TerminalPane {
     }
     return out;
   }
-  dispose({ closed = false } = {}) { switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed }); this.cancelGeometryInput(); cancelAnimationFrame(this.raf); this.raf = 0; cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; this.inputHold.drop(); this.chat?.dispose(); this.mask?.dispose(); if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer); this.hintTimer = 0; clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; if (typeof checkPanes !== 'undefined') checkPanes.delete(this); this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); }
+  dispose({ closed = false } = {}) { switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed }); this.cancelGeometryInput(); cancelAnimationFrame(this.raf); this.raf = 0; cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; if (this._headUpdaters) this._headUpdaters.length = 0; this.inputHold.drop(); this.chat?.dispose(); this.mask?.dispose(); if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer); this.hintTimer = 0; clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; if (typeof checkPanes !== 'undefined') checkPanes.delete(this); this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); }
 }
 registerPaneType('terminal', { create: (leaf, _ctx, opts = {}) => {
   const info = app.terms.get(leaf.id);
@@ -4046,7 +4121,9 @@ function tabState(tab) {
     if (!unread && x.unread?.()) unread = true;
   }
   const st = unknown ? 'unknown' : topSt || firstSt || null;
-  const stText = top?.agent && st === (unknown ? top.status() : topSt) ? stateLabel(top.card()) : statusText(st);
+  const stText = top?.agent && st === (unknown ? top.status() : topSt)
+    ? (typeof agentDisplayText === 'function' ? agentDisplayText(top.card()) : stateLabel(top.card()))
+    : statusText(st);
   return { keys, p, ps, st, stText, unread };
 }
 function renderTabs() {
@@ -4245,7 +4322,7 @@ function renderTabs() {
       if (restore.select) input.select();
       else if (restore.start !== null && restore.start !== undefined) { try { input.setSelectionRange(restore.start, restore.end); } catch { /* number input? no */ } }
     }
-  } else if (focusedTab) {
+  } else if (focusedTab && !terminalFocusPending()) {
     tabsEl.querySelector(`.tab[data-tab="${CSS.escape(focusedTab)}"]`)?.focus({ preventScroll: true });
   }
   if (renaming) renaming.rendering = false;
@@ -4645,7 +4722,7 @@ function splitDivider(n, tab) {
   return h('div.pane-divider', { role: 'separator', tabindex: '0', title: '拖动调整大小，双击均分窗格', 'aria-orientation': n.d === 'h' ? 'vertical' : 'horizontal', 'aria-label': '调整终端拆分', 'aria-valuenow': Math.round(n.r * 100), 'aria-valuemin': 10, 'aria-valuemax': 90, ondblclick: () => equalizeTab(tab) });
 }
 function bindSplitDivider(sash, n, a, b, box) {
-  dragSash(sash, n.d === 'h', (ratio) => { n.r = ratio; a.style.flex = `${ratio} 1 0`; b.style.flex = `${1 - ratio} 1 0`; sash.setAttribute('aria-valuenow', Math.round(ratio * 100)); saveUi(); }, () => box.getBoundingClientRect(), () => saveUiNow(), () => n.r);
+  dragSash(sash, n.d === 'h', (ratio) => { n.r = ratio; if (box._splitMount) box._splitMount.r = ratio; a.style.flex = `${ratio} 1 0`; b.style.flex = `${1 - ratio} 1 0`; sash.setAttribute('aria-valuenow', Math.round(ratio * 100)); saveUi(); }, () => box.getBoundingClientRect(), () => saveUiNow(), () => n.r);
 }
 // generic draggable sash; horizontal = splits along x
 export function dragSash(sash, horizontal, apply, rect, done, current) {
@@ -4659,7 +4736,7 @@ export function dragSash(sash, horizontal, apply, rect, done, current) {
         const ratio = horizontal ? (ev.clientX - r.left) / r.width : (ev.clientY - r.top) / r.height;
         apply(Math.min(0.9, Math.max(0.1, ratio)));
       },
-      end: () => { sash.classList.remove('drag'); document.body.classList.remove('dragging'); done?.(); },
+      end: () => { sash.classList.remove('drag'); document.body.classList.remove('dragging'); resizeGate.dragEnded(); done?.(); },
     });
   });
   sash.addEventListener('keydown', (e) => {
@@ -5200,8 +5277,12 @@ export function showWorkspace(list, { save = true } = {}) {
   const stamped = valid.map((t) => withHost(t, hostID));
   app.terms = new HostScopedMap(undefined, stamped.map((t) => [t.id, t]));
   reconcile(stamped);
-  const observations = { runs: [], dirtyTabs: false, dirtyBroadcastTabs: null, changed: false };
+  const observations = { runs: [], dirtyTabs: false, dirtyBroadcastTabs: null, changed: false, save };
   for (const t of stamped) {
+    if (save && typeof AgentChat === 'function') {
+      const engine = t.agent?.engine || t.unmanaged?.engine;
+      if (t.alive !== false && engine !== 'claude' && engine !== 'codex') AgentChat.clearStoredPreference?.(t);
+    }
     const old = pool.get(poolKey(t.id, hostID));
     if (old) {
       panes.set(old.key, old);
@@ -5276,6 +5357,10 @@ function settleWorkspace(list) {
   reconcile(stamped);
   const observations = { runs: [], dirtyTabs: false, dirtyBroadcastTabs: null, changed: false };
   for (const t of stamped) {
+    if (typeof AgentChat === 'function') {
+      const engine = t.agent?.engine || t.unmanaged?.engine;
+      if (t.alive !== false && engine !== 'claude' && engine !== 'codex') AgentChat.clearStoredPreference?.(t);
+    }
     const old = pool.get(poolKey(t.id, t.hostID || hostID));
     if (old) {
       panes.set(old.key, old);
@@ -5321,7 +5406,9 @@ function settleWorkspace(list) {
         return isFloating(p) || el.contains(p?.el || null);
       });
     };
-    const redraw = c.tabs.filter((tab) => was?.tabs.get(tab.id) !== sig(tab) || !drawn(tab));
+    const hideAll = typeof pendingNewTab !== 'undefined' && !!(pendingNewTab?.selected && pendingNewTab.ctx === ctx);
+    const revealed = (tab) => tab.id === c.active && !hideAll && (was?.active !== c.active || !!s?.tabEls.get(tab.id)?.hidden);
+    const redraw = c.tabs.filter((tab) => was?.tabs.get(tab.id) !== sig(tab) || !drawn(tab) || revealed(tab));
     const dropped = [];
     if (was && was.tabs.size) {
       const liveTabIds = new Set(c.tabs.map((tab) => tab.id));
@@ -5334,7 +5421,7 @@ function settleWorkspace(list) {
     for (const tab of redraw) renderTab(ctx, tab, false);
     if (redraw.length) syncPaneCloseButtons(s.tabEls.values());
     else if (dropped.length) syncTermBodyRail(bodyEl);
-    for (const [id, el] of s.tabEls) el.hidden = id !== c.active;
+    for (const [id, el] of s.tabEls) el.hidden = hideAll || id !== c.active;
     renderEmpty(ctx);
   }
   renderTabs();
@@ -5943,19 +6030,32 @@ async function split(key, dir, { connect = '' } = {}) {
   const splitTree = { d: dir, r: 0.5, a: source, b: leaf };
   const plain = replaceLeaf(tab.tree, key, splitTree);
   const inPlace = JSON.stringify(plain) === JSON.stringify(even);
-  tab.tree = inPlace ? plain : even;
+  const canInPlace = inPlace && pending.box?.isConnected && pending.el.isConnected && !(pendingSplits.get(key) || []).length && tabOf(ctx, key) === tab;
+  const replaceLeafInPlace = (n, target, replacement) => {
+    if (!n) return n;
+    if (n.k) return paneKey(n) === target ? replacement : n;
+    if (n.a?.k && paneKey(n.a) === target) { n.a = replacement; return n; }
+    if (n.b?.k && paneKey(n.b) === target) { n.b = replacement; return n; }
+    replaceLeafInPlace(n.a, target, replacement);
+    replaceLeafInPlace(n.b, target, replacement);
+    return n;
+  };
+  tab.tree = canInPlace ? replaceLeafInPlace(tab.tree, key, splitTree) : (inPlace ? plain : even);
   tab.focus = np.key;
   saveUiNow();
-  if (inPlace && pending.box?.isConnected && pending.el.isConnected && !(pendingSplits.get(key) || []).length && tabOf(ctx, np.key) === tab) {
+  if (canInPlace) {
     // Keep the original xterm mounted: only the placeholder and its temporary
     // divider change when the PTY arrives.
+    np.el._paneMount = { pane: np, generation: np.mountGeneration };
     pending.el.replaceWith(np.el);
     const sash = splitDivider(splitTree, tab);
     pending.sash.replaceWith(sash);
+    pending.box._splitMount = { node: splitTree, d: dir, r: 0.5, a: pending.a, sash, b: pending.b };
     bindSplitDivider(sash, splitTree, pending.a, pending.b, pending.box);
     const view = space(ctx).tabEls.get(tab.id);
     view?.classList.remove('single');
     for (const k of leafKeys(tab.tree)) panes.get(k)?.el.classList.toggle('focused', k === np.key);
+    if (view) syncPaneCloseButtons([view]);
     dedupeHeads(tab);
     applyBroadcast(tab);
     if (ctx !== cur()) bus.emit('want-context', ctx);
@@ -6885,22 +6985,44 @@ function checkCodexRules(ws, root, done) {
 // and navigation away/back to equal host/workspace/context IDs.
 let dropContextGeneration = 0;
 for (const event of ['host', 'workspace', 'context']) bus.on(event, () => { dropContextGeneration++; });
+function validUnmanagedDropIdentity(id, engine, session) {
+  return !!id && !id.run && !!engine && !!session
+    && id.engine === engine && id.session === session
+    && Number.isInteger(id.pid) && id.pid > 0
+    && typeof id.start === 'string' && id.start !== ''
+    && typeof id.started === 'string' && id.started !== ''
+    && !id.started.startsWith('0001-01-01');
+}
+function unmanagedTargetIdentity(p, engine, session) {
+  const observed = p.info.unmanaged?.session;
+  if (observed?.engine === engine && validUnmanagedDropIdentity(observed.identity, engine, session)) return observed.identity;
+  const chatIdentity = p.chat?.identity;
+  return validUnmanagedDropIdentity(chatIdentity, engine, session) ? chatIdentity : null;
+}
+function sameDropIdentity(a, b) {
+  return !!a && !!b
+    && (a.run || '') === (b.run || '')
+    && a.engine === b.engine
+    && a.session === b.session
+    && a.pid === b.pid
+    && a.start === b.start
+    && a.started === b.started;
+}
 export function captureDropTarget(p) {
   const hostID = p.hostID, ws = p.ws, terminal = p.id, ctx = p.ctx, term = p.term;
   const pageWS = app.wsId; // a floating pane may belong to another workspace
   const generation = dropContextGeneration;
   const run = p.agent?.run || '', engine = p.agent?.engine || p.info.unmanaged?.engine || '';
   const session = p.agent?.session || p.info.unmanaged?.session?.id || '';
-  const chatIdentity = p.chat?.identity;
+  const unmanagedIdentity = !run ? unmanagedTargetIdentity(p, engine, session) : null;
   const target = run && session ? { run, engine, session }
-    : !run && chatIdentity?.session && !chatIdentity.run && chatIdentity.engine === engine && chatIdentity.session === session ? { ...chatIdentity } : null;
-  if (p.isAgentPane && !target) { toast('正在等待原生会话身份，请稍后再拖入文件', 'warn'); return null; }
+    : unmanagedIdentity ? { ...unmanagedIdentity } : null;
   const valid = () => generation === dropContextGeneration && activeHostID() === hostID && app.wsId === pageWS && p.ws === ws
     && paneOf(terminal, hostID) === p && !p.released && p.term === term && p.ctx === ctx && p.info.alive !== false
     && (p.agent?.run || '') === run && (p.agent?.engine || p.info.unmanaged?.engine || '') === engine
     && (p.agent?.session || p.info.unmanaged?.session?.id || '') === session
-    && (!!run || p.chat?.identity === chatIdentity);
-  return { hostID, ws, terminal, run, target, valid, agent: !!p.agent, cwd: p.info.cwdNow || p.info.cwd };
+    && (!!run || !unmanagedIdentity || sameDropIdentity(unmanagedTargetIdentity(p, engine, session), unmanagedIdentity));
+  return { hostID, ws, terminal, run, target, valid, agent: !!p.isAgentPane, cwd: (!p.agent && p.info.unmanaged?.cwd) || p.info.cwdNow || p.info.cwd };
 }
 // Text the page writes on its own (a dropped path, a command into a terminal
 // it just created), never over the socket: the socket carries what the user
@@ -7073,11 +7195,12 @@ export const tabOfPane = (key) => { const p = panes.get(key); return p ? tabOf(p
 export const leafKeysOf = (tab) => leafKeys(tab?.tree);
 export { split as splitPane, closePane, onFocus as notePaneFocus, renderTabs as refreshTabs };
 export function refitAll() { for (const p of viewPanes()) p.refit(); }
+export function endResizeDrag() { resizeGate.dragEnded(); }
 // TM-04: PTY resizes wait for the end of a drag / window resize (ptyresize.js).
 window.addEventListener('resize', () => resizeGate.windowResized());
 // Bubble phase: the divider's own pointerup (dragSash, main.js dragColumn) has
 // already cleared body.dragging when this runs.
-document.addEventListener('pointerup', () => resizeGate.dragEnded());
+for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) document.addEventListener(ev, () => resizeGate.dragEnded());
 // The view the user returns to re-claims the shared PTY size. Without this a
 // window that was refitted while another view owned the terminal would stay
 // at the other view's grid until its layout happened to change.

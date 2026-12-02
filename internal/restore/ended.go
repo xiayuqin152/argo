@@ -33,6 +33,9 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"path/filepath"
+	"sort"
+	"sync"
 	"time"
 
 	"loom/internal/agent/model"
@@ -97,57 +100,206 @@ func sessionKey(m model.Manifest) string {
 	return m.Profile.Engine + "\x00" + sid
 }
 
+type offeredEnded struct {
+	ws         string
+	run        EndedRun
+	sessionKey string
+	created    time.Time
+}
+
+// recentEnded remembers recently offered EndedRuns keyed by manifest path so
+// different store roots stay isolated and a run whose manifest becomes
+// unreadable after being offered stays offered and reports failure on reopen
+// (BG491-01), regardless of how its mode, ctime, mtime, or size changed.
+var recentEnded = struct {
+	sync.Mutex
+	byPath map[string]offeredEnded
+}{byPath: map[string]offeredEnded{}}
+
+func forgetEnded(run string) {
+	dir, err := store.Dir(run)
+	if err != nil {
+		return
+	}
+	path := filepath.Join(dir, "manifest.json")
+	recentEnded.Lock()
+	delete(recentEnded.byPath, path)
+	recentEnded.Unlock()
+}
+
 // endedRuns lists the workspace's Agents ended by a ptyd restart, newest
 // first. live holds the runs with a live terminal.
 func endedRuns(ws string, live map[string]bool, now time.Time) ([]EndedRun, error) {
-	runs, err := store.List() // newest first
+	list, _, err := endedRunsChecked(ws, live, now)
+	return list, err
+}
+
+func endedRunsChecked(ws string, live map[string]bool, now time.Time) ([]EndedRun, map[string]*store.CorruptError, error) {
+	runs, broken, err := store.ListChecked() // newest first
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	root, err := store.Root()
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanRoot := filepath.Clean(root)
+	brokenByPath := make(map[string]*store.CorruptError, len(broken))
+	brokenByRun := make(map[string]*store.CorruptError, len(broken))
+	for _, c := range broken {
+		if c.Path != "" {
+			brokenByPath[c.Path] = c
+		}
+		if c.Run != "" {
+			brokenByRun[c.Run] = c
+		}
+	}
+	readableByPath := make(map[string]string, len(runs))
+	newestSessionCreated := map[string]time.Time{}
 	seen := map[string]bool{}
 	var mine []model.Manifest
+	var mineKey []string
 	for _, m := range runs {
+		readableByPath[filepath.Join(cleanRoot, m.ID, "manifest.json")] = m.WorkspaceID
+		if m.Profile.Engine != "claude" && m.Profile.Engine != "codex" {
+			continue
+		}
 		key := sessionKey(m)
 		newest := key == "" || !seen[key]
 		if key != "" {
 			seen[key] = true
+			if _, ok := newestSessionCreated[key]; !ok {
+				newestSessionCreated[key] = m.Created
+			}
 		}
-		if newest && m.WorkspaceID == ws && (m.Profile.Engine == "claude" || m.Profile.Engine == "codex") {
+		if newest && m.WorkspaceID == ws && !live[m.ID] && m.LaunchID != "" {
 			mine = append(mine, m)
+			mineKey = append(mineKey, key)
 		}
 	}
-	out := []EndedRun{}
-	for i, rt := range store.ReadLaunchRuntimes(mine) {
-		m := mine[i]
-		if live[m.ID] || rt.LaunchID == "" || !rt.EndTime().IsZero() && !offered(rt.EndReason) {
-			continue // here, never launched, or ended for another reason
-		}
-		note, err := store.ReadEndNote(m)
-		if err != nil {
-			return nil, err
-		}
-		reason, ended := rt.End(note)
-		if note.Dismissed || !offered(reason) {
-			continue
-		}
-		if now.Sub(ended) > EndedWindow {
-			continue
-		}
-		// A wrapper that wrote its exit is gone; one serve recorded without
-		// an exit may still run (it outlived the cause). A lost one runs by
-		// definition: it is offered, and resuming it is refused while it
-		// still writes its session.
-		if reason == model.EndPTYDRestart && rt.Exited == nil && providers.RunProcessAlive(m.ID) {
-			continue
-		}
-		title := m.Title
-		if title == "" {
-			title = m.Profile.Name
-		}
-		sid, _ := session(m)
-		out = append(out, EndedRun{Run: m.ID, launch: rt.LaunchID, Title: title, Profile: m.Profile.Name, Engine: m.Profile.Engine, Session: sid, Reason: reason, Ended: ended})
+	type endedItem struct {
+		run     EndedRun
+		created time.Time
 	}
-	return out, nil
+	var items []endedItem
+	offeredReadable := map[string]offeredEnded{}
+	if len(mine) > 0 {
+		for i, rt := range store.ReadLaunchRuntimes(mine) {
+			m := mine[i]
+			if rt.LaunchID == "" {
+				continue // never launched (or runtime unreadable)
+			}
+			if at := rt.EndTime(); (!at.IsZero() || rt.EndReason != "") && (!offered(rt.EndReason) || now.Sub(at) > EndedWindow) {
+				continue // ended for another reason or past EndedWindow
+			}
+			note, err := store.ReadEndNote(m)
+			if err != nil {
+				return nil, nil, err
+			}
+			reason, ended := rt.End(note)
+			if note.Dismissed || !offered(reason) {
+				continue
+			}
+			if now.Sub(ended) > EndedWindow {
+				continue
+			}
+			// A wrapper that wrote its exit is gone; one serve recorded without
+			// an exit may still run (it outlived the cause). A lost one runs by
+			// definition: it is offered, and resuming it is refused while it
+			// still writes its session.
+			if reason == model.EndPTYDRestart && rt.Exited == nil && providers.RunProcessAlive(m.ID) {
+				continue
+			}
+			title := m.Title
+			if title == "" {
+				title = m.Profile.Name
+			}
+			sid, _ := session(m)
+			er := EndedRun{Run: m.ID, launch: rt.LaunchID, Title: title, Profile: m.Profile.Name, Engine: m.Profile.Engine, Session: sid, Reason: reason, Ended: ended}
+			items = append(items, endedItem{run: er, created: m.Created})
+			path := filepath.Join(cleanRoot, m.ID, "manifest.json")
+			offeredReadable[path] = offeredEnded{ws: ws, run: er, sessionKey: mineKey[i], created: m.Created}
+		}
+	}
+
+	type brokenCandidate struct {
+		path string
+		item offeredEnded
+	}
+	var brokenCandidates []brokenCandidate
+	recentEnded.Lock()
+	for path, prev := range recentEnded.byPath {
+		if filepath.Dir(filepath.Dir(path)) != cleanRoot {
+			continue
+		}
+		rws, isReadable := readableByPath[path]
+		_, isBroken := brokenByPath[path]
+		if !isReadable && !isBroken {
+			delete(recentEnded.byPath, path)
+			continue
+		}
+		if isReadable {
+			if prev.ws == ws {
+				if _, stillOffered := offeredReadable[path]; !stillOffered {
+					delete(recentEnded.byPath, path)
+				}
+			} else if rws != prev.ws {
+				delete(recentEnded.byPath, path)
+			}
+			continue
+		}
+		if prev.ws != ws {
+			continue
+		}
+		if live[prev.run.Run] || now.Sub(prev.run.Ended) > EndedWindow {
+			delete(recentEnded.byPath, path)
+			continue
+		}
+		if prev.sessionKey != "" {
+			if newest, ok := newestSessionCreated[prev.sessionKey]; ok && !newest.Before(prev.created) {
+				delete(recentEnded.byPath, path)
+				continue
+			}
+		}
+		brokenCandidates = append(brokenCandidates, brokenCandidate{path: path, item: prev})
+	}
+	for path, entry := range offeredReadable {
+		recentEnded.byPath[path] = entry
+	}
+	recentEnded.Unlock()
+
+	var dismissedCandidates []brokenCandidate
+	addedBroken := false
+	for _, cand := range brokenCandidates {
+		if note, err := store.ReadEndNote(model.Manifest{ID: cand.item.run.Run, LaunchID: cand.item.run.launch}); err == nil && note.Dismissed {
+			dismissedCandidates = append(dismissedCandidates, cand)
+			continue
+		}
+		items = append(items, endedItem{run: cand.item.run, created: cand.item.created})
+		addedBroken = true
+	}
+	if len(dismissedCandidates) > 0 {
+		recentEnded.Lock()
+		for _, cand := range dismissedCandidates {
+			if cur, ok := recentEnded.byPath[cand.path]; ok && cur.run.launch == cand.item.run.launch {
+				delete(recentEnded.byPath, cand.path)
+			}
+		}
+		recentEnded.Unlock()
+	}
+	if addedBroken {
+		sort.SliceStable(items, func(i, j int) bool {
+			if !items[i].created.Equal(items[j].created) {
+				return items[i].created.After(items[j].created)
+			}
+			return items[i].run.Run < items[j].run.Run
+		})
+	}
+	out := make([]EndedRun, len(items))
+	for i, it := range items {
+		out[i] = it.run
+	}
+	return out, brokenByRun, nil
 }
 
 // lostMessage refuses a lost Agent: its CLI still writes the session from
@@ -158,44 +310,51 @@ const lostMessage = "这个 Agent 还在旧版本的 ptyd 里运行，Argo 接�
 func liveRuns(list []ptyd.Info) map[string]bool {
 	live := map[string]bool{}
 	for _, info := range list {
-		if a := agentOf(ptyd.ManifestEntry{Agent: info.Agent}); a != nil && info.Alive {
+		if !info.Alive {
+			continue
+		}
+		if a := agentOf(ptyd.ManifestEntry{Agent: info.Agent}); a != nil {
 			live[a.Run] = true
 		}
 	}
 	return live
 }
 
-// endedTerminal accepts only an exact run/launch/workspace binding from this
+type runLaunchKey struct {
+	run, launch string
+}
+
+// endedTerminals accepts only an exact run/launch/workspace binding from this
 // host's pending manifest or exited PTYs. Native sessions can span runs and a
 // run can have several launches; neither identity alone proves an old pane.
-// Released shells' EndedAgent is display history, not a restorable Agent.
-func endedTerminal(x EndedRun, ws string, pending []ptyd.ManifestEntry, current []ptyd.Info) string {
-	if x.launch == "" {
-		return ""
-	}
-	id, ambiguous := "", false
-	add := func(e ptyd.ManifestEntry) {
-		a := agentOf(e)
-		if e.ID == "" || e.WS != ws || a == nil || a.Run != x.Run || a.Launch != x.launch {
+// Conflicting terminal ids resolve to "". Released shells' EndedAgent is
+// display history, not a restorable Agent.
+func endedTerminals(ws string, pending []ptyd.ManifestEntry, current []ptyd.Info) map[runLaunchKey]string {
+	ids := map[runLaunchKey]string{}
+	add := func(id, entryWS string, raw json.RawMessage) {
+		if id == "" || entryWS != ws {
 			return
 		}
-		if id != "" && id != e.ID {
-			ambiguous = true
+		a := agentOf(ptyd.ManifestEntry{Agent: raw})
+		if a == nil || a.Launch == "" {
+			return
 		}
-		id = e.ID
+		key := runLaunchKey{run: a.Run, launch: a.Launch}
+		if prev, ok := ids[key]; !ok {
+			ids[key] = id
+		} else if prev != id {
+			ids[key] = ""
+		}
 	}
 	for _, e := range pending {
-		add(e)
+		add(e.ID, e.WS, e.Agent)
 	}
 	for _, info := range current {
 		if !info.Alive {
-			add(ptyd.ManifestEntry{ID: info.ID, WS: info.WS, Agent: info.Agent})
+			add(info.ID, info.WS, info.Agent)
 		}
 	}
-	if ambiguous {
-		return ""
-	}
-	return id
+	return ids
 }
 
 func (s *Service) listEnded(w http.ResponseWriter, r *http.Request) {
@@ -214,12 +373,15 @@ func (s *Service) listEnded(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, fmt.Errorf("读取 Agent 记录失败：%w", err))
 		return
 	}
-	pending, err := ptyd.Restorable(s.o.Paths)
-	if err != nil {
-		log.Printf("restore: read old terminal identities for ended agents: %v", err)
-	}
-	for i := range list {
-		list[i].TerminalFrom = endedTerminal(list[i], ws, pending, current)
+	if len(list) > 0 {
+		pending, err := ptyd.Restorable(s.o.Paths)
+		if err != nil {
+			log.Printf("restore: read old terminal identities for ended agents: %v", err)
+		}
+		terms := endedTerminals(ws, pending, current)
+		for i := range list {
+			list[i].TerminalFrom = terms[runLaunchKey{run: list[i].Run, launch: list[i].launch}]
+		}
 	}
 	if s.o.Usage != nil {
 		by := time.Now().Add(usageWait)
@@ -287,7 +449,8 @@ func (s *Service) reopenEnded(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	list, err := endedRuns(body.WS, liveRuns(current), time.Now())
+	live := liveRuns(current)
+	list, broken, err := endedRunsChecked(body.WS, live, time.Now())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Errorf("读取 Agent 记录失败：%w", err))
 		return
@@ -299,18 +462,25 @@ func (s *Service) reopenEnded(w http.ResponseWriter, r *http.Request) {
 	if body.Dismiss {
 		// BG263-02: a run continued elsewhere or past EndedWindow since the
 		// bar was drawn is gone; the rest are still dismissed.
-		var runs []string
+		var runs []EndedRun
 		for _, x := range list {
 			if want[x.Run] {
-				runs = append(runs, x.Run)
+				runs = append(runs, x)
 				delete(want, x.Run)
 			}
 		}
-		for _, run := range runs {
-			if err := dismissRun(run); err != nil {
+		for _, x := range runs {
+			if err := dismissRun(x.Run); err != nil {
 				writeError(w, http.StatusInternalServerError, fmt.Errorf("记录忽略失败：%w", err))
 				return
 			}
+			if _, ok := broken[x.Run]; ok && x.launch != "" {
+				if err := store.UpdateEndNote(x.Run, x.launch, func(n *model.EndNote) { n.Dismissed = true }); err != nil {
+					writeError(w, http.StatusInternalServerError, fmt.Errorf("记录忽略失败：%w", err))
+					return
+				}
+			}
+			forgetEnded(x.Run)
 		}
 		writeJSON(w, http.StatusOK, dismissed{Dismissed: len(runs), Gone: gone(want)})
 		return
@@ -319,15 +489,22 @@ func (s *Service) reopenEnded(w http.ResponseWriter, r *http.Request) {
 	// goes to the deepest workspace root containing its directory, as a
 	// resume from the session library does.
 	contexts := map[string]string{}
-	pending, err := ptyd.Restorable(s.o.Paths)
-	if err == nil {
-		for _, e := range pending {
-			if a := agentOf(e); a != nil && e.WS == body.WS {
-				contexts[a.Run] = e.Context
+	var terms map[runLaunchKey]string
+	if len(list) > 0 {
+		pending, err := ptyd.Restorable(s.o.Paths)
+		if err == nil {
+			for _, e := range pending {
+				if e.WS != body.WS {
+					continue
+				}
+				if a := agentOf(e); a != nil {
+					contexts[a.Run] = e.Context
+				}
 			}
+		} else {
+			log.Printf("restore: read old terminal identities for ended agents: %v", err)
 		}
-	} else {
-		log.Printf("restore: read old terminal identities for ended agents: %v", err)
+		terms = endedTerminals(body.WS, pending, current)
 	}
 	terminalFrom := map[string]string{}
 	var chosen []ptyd.ManifestEntry
@@ -353,9 +530,22 @@ func (s *Service) reopenEnded(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			context, _ = wsp.RootContext(m.CWD)
 		}
-		terminalFrom[m.ID] = endedTerminal(x, body.WS, pending, current)
+		terminalFrom[m.ID] = terms[runLaunchKey{run: x.Run, launch: x.launch}]
 		meta, _ := json.Marshal(agentMeta{Run: m.ID, Launch: x.launch, Profile: m.Profile.Name, Engine: m.Profile.Engine, Leader: m.Leader})
 		chosen = append(chosen, ptyd.ManifestEntry{ID: "run:" + m.ID, WS: body.WS, Context: context, CWD: m.CWD, Agent: meta, Created: m.Created})
+	}
+	// An explicitly picked run whose manifest is unreadable fails here rather
+	// than disappearing as gone/404 even without a prior listEnded.
+	if len(want) > 0 {
+		for _, run := range body.Runs {
+			if !want[run] {
+				continue
+			}
+			if c, ok := broken[run]; ok && !live[run] {
+				delete(want, run)
+				failed = append(failed, Failed{From: "run:" + run, Error: "读不到这个 Agent 的记录：" + c.Error()})
+			}
+		}
 	}
 	// A pick that left the offer since the confirm (resumed elsewhere, past
 	// the window; FT149-03) is reported as gone and the rest still resume;
@@ -379,12 +569,19 @@ func (s *Service) reopenEnded(w http.ResponseWriter, r *http.Request) {
 	for _, x := range res.Skipped {
 		done[x.From[len("run:"):]] = true
 	}
+	for run := range done {
+		forgetEnded(run)
+	}
 	if len(done) > 0 {
 		// Reopened here, so the restore bar must not offer them again.
 		err := ptyd.UpdateRestorable(s.o.Paths, func(list []ptyd.ManifestEntry) []ptyd.ManifestEntry {
 			out := list[:0]
 			for _, e := range list {
-				if a := agentOf(e); a == nil || e.WS != body.WS || !done[a.Run] {
+				if e.WS != body.WS {
+					out = append(out, e)
+					continue
+				}
+				if a := agentOf(e); a == nil || !done[a.Run] {
 					out = append(out, e)
 				}
 			}
@@ -417,8 +614,11 @@ func (s *Service) closeExited(chosen []ptyd.ManifestEntry) {
 		return
 	}
 	for _, info := range list {
+		if info.Alive {
+			continue
+		}
 		a := agentOf(ptyd.ManifestEntry{Agent: info.Agent})
-		if a == nil || info.Alive || !runs[info.WS+"\x00"+a.Run] {
+		if a == nil || !runs[info.WS+"\x00"+a.Run] {
 			continue
 		}
 		if err := s.o.PTY().Kill(info.ID); err != nil {

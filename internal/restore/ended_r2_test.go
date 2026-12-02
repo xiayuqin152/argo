@@ -291,6 +291,11 @@ func TestResumeReportsARecordItCannotRead(t *testing.T) {
 			}
 			os.Chtimes(path, info.ModTime(), info.ModTime())
 		}, true},
+		{"corrupt, different size", func(t *testing.T, path string) {
+			if err := os.WriteFile(path, []byte("{corrupt"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
 		{"deleted", func(t *testing.T, path string) {
 			if err := os.Remove(path); err != nil {
 				t.Fatal(err)

@@ -85,6 +85,33 @@ type codexCollector struct {
 	rootDirMod   time.Time
 	rootDirFiles []string
 	missing      map[string]time.Time
+	before       time.Time
+	title        string
+	observed     bool
+	warnings     []string
+}
+
+func (c *codexCollector) rootPastCutoff() bool {
+	if c == nil {
+		return false
+	}
+	if f := c.files[c.rootID]; f != nil && f.pastCutoff {
+		return true
+	}
+	return false
+}
+
+func (c *codexCollector) checkCutoff(f *codexFile, at time.Time) error {
+	if !at.IsZero() {
+		if !c.before.IsZero() && at.After(c.before) {
+			f.pastCutoff = true
+			return errStopScan
+		}
+		if at.After(f.maxTime) {
+			f.maxTime = at
+		}
+	}
+	return nil
 }
 
 const codexMissingScanTTL = 5 * time.Second
@@ -154,7 +181,9 @@ type codexFile struct {
 	// spend accumulates the thread's token_count accounting.
 	spend codexSpend
 	// script is the latest code-mode call still waiting for its output.
-	script codexScriptCall
+	script     codexScriptCall
+	pastCutoff bool
+	maxTime    time.Time
 }
 
 // codexScriptCall is a code-mode `exec` call whose output has not come yet.
@@ -569,14 +598,62 @@ func codexRebindInterval(goos string) time.Duration {
 var codexRebindEvery = codexRebindInterval(runtime.GOOS)
 
 func loadCodex(m model.Manifest, s *model.Snapshot, state *runState, ctx context.Context) {
+	if state.nativeFrozen && state.codex != nil {
+		c := state.codex
+		if root := c.agents[c.rootID]; root != nil {
+			s.Source = root.Source
+		}
+		s.Title = c.title
+		if m.ForkSourceID != "" {
+			s.Created = m.Created
+		} else if f := c.files[c.rootID]; f != nil && !f.created.IsZero() {
+			s.Created = f.created
+		}
+		if f := c.files[c.rootID]; f != nil && f.rules != nil {
+			r := *f.rules
+			s.CodexRules = &r
+		}
+		s.Warnings = append(s.Warnings, c.warnings...)
+		s.Observed = c.observed
+		view := c.clone()
+		view.finalize()
+		s.Agents = nil
+		for _, id := range view.order {
+			a := view.agents[id].Clone()
+			if a.Name == "" {
+				a.Name = model.Clip(id, 12)
+			}
+			s.Agents = append(s.Agents, a)
+		}
+		order := slices.Clone(view.taskOrder)
+		sort.SliceStable(order, func(i, j int) bool { return view.links[order[i]].Created.Before(view.links[order[j]].Created) })
+		for index, id := range order {
+			t := *view.tasks[id]
+			t.DisplayID = fmt.Sprintf("D%d", index+1)
+			s.Tasks = append(s.Tasks, t)
+		}
+		readHooks(m, s, &state.hooks)
+		state.launches = slices.Clone(c.launches)
+		if state.external == nil {
+			state.external = map[string]*externalTask{}
+		}
+		loadTasks(m, s, &state.tasks)
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		loadExternal(s, state.launches, state.external, externalHome())
+		return
+	}
 	b := BindExplicit(m)
 	if b.Transcript == "" {
-		var err error
-		b, err = discoverCodexProcess(m)
-		if err != nil {
-			s.Warnings = append(s.Warnings, err.Error())
+		if state.exitCutoff.IsZero() {
+			var err error
+			b, err = discoverCodexProcess(m)
+			if err != nil {
+				s.Warnings = append(s.Warnings, err.Error())
+			}
 		}
-	} else if time.Since(state.rebound) >= codexRebindEvery {
+	} else if state.exitCutoff.IsZero() && time.Since(state.rebound) >= codexRebindEvery {
 		// A /new inside the running CLI opens another rollout.
 		state.rebound = time.Now()
 		b, _ = rebindCodexProcess(m, b)
@@ -603,6 +680,7 @@ func loadCodex(m model.Manifest, s *model.Snapshot, state *runState, ctx context
 		c = newCodexRun(m, s.Agents[0], b)
 		c.mark = state.mark(func() *model.Agent { return c.agents[c.rootID] })
 	}
+	c.before = state.exitCutoff
 	read := func() ([]string, bool, error) {
 		c.readContext = ctx
 		defer func() { c.readContext = nil }()
@@ -615,9 +693,13 @@ func loadCodex(m model.Manifest, s *model.Snapshot, state *runState, ctx context
 			return
 		}
 		c = newCodexRun(m, s.Agents[0], b)
+		c.before = state.exitCutoff
 		c.mark = state.mark(func() *model.Agent { return c.agents[c.rootID] })
 		warnings, observed, _ = read()
 	}
+	c.title = s.Title
+	c.warnings = slices.Clone(warnings)
+	c.observed = observed
 	state.codex = c
 	if ctx != nil && ctx.Err() != nil {
 		return
@@ -1387,6 +1469,9 @@ func (c *codexCollector) parse(path, id string) error {
 		}
 		c.files[id] = f
 	}
+	if f.pastCutoff {
+		return f.jsonl.err()
+	}
 	f.jsonl.ctx, f.jsonl.reader = c.readContext, c.readSource
 	defer func() { f.jsonl.ctx = nil }()
 	// Tool output is skipped undecoded, except while a command that starts an
@@ -1408,6 +1493,9 @@ func (c *codexCollector) parse(path, id string) error {
 		}
 		var record object
 		if err := json.Unmarshal(line, &record); err != nil {
+			return err
+		}
+		if err := c.checkCutoff(f, when(record["timestamp"])); err != nil {
 			return err
 		}
 		c.apply(f, id, record)
@@ -1456,6 +1544,9 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 	}
 	a := c.agents[id]
 	at := codexWhen(env.Timestamp)
+	if err := c.checkCutoff(f, at); err != nil {
+		return err
+	}
 	if id == c.rootID && !at.IsZero() && (c.rootAfter.IsZero() || !at.Before(c.rootAfter)) && (f.created.IsZero() || at.Before(f.created)) {
 		f.created = at
 	}
@@ -1791,16 +1882,20 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 			text := codexContentText(chunks)
 			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: role, Text: text, NativeID: msg.ID})
 			if role == "user" {
-				model.SetAgentStatus(a, model.Active, at)
-				addUserTurn(a, msg.ID, text, at, nil)
-				if id == c.rootID && a.Task == "" {
-					a.Task = promptTitle(text)
-				}
+				trimmed := strings.TrimSpace(text)
 				switch {
-				case strings.HasPrefix(strings.TrimSpace(text), "<send_user_message_question_reply>"):
+				case strings.HasPrefix(trimmed, "<send_user_message_question_reply>"):
 					a.Ask = nil
-				case a.Ask != nil && !at.Before(a.Ask.At):
-					c.answered[id] = true
+					delete(c.answered, id)
+				case !isCodexHarnessUserText(text):
+					model.SetAgentStatus(a, model.Active, at)
+					addUserTurn(a, msg.ID, text, at, nil)
+					if id == c.rootID && a.Task == "" {
+						a.Task = promptTitle(text)
+					}
+					if a.Ask != nil && !at.Before(a.Ask.At) {
+						c.answered[id] = true
+					}
 				}
 			}
 			if role == "assistant" && (msg.Phase == "final_answer" || msg.Phase == "final") {
@@ -2158,6 +2253,19 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 				if strings.HasPrefix(sa.ID, "subagent-completed-") {
 					c.completions = append(c.completions, codexCompletion{Child: sa.AgentThreadID, Turn: strings.TrimPrefix(sa.ID, "subagent-completed-"), At: at})
 				}
+			case "failed", "errored":
+				model.SetAgentStatus(child, model.Failed, at)
+				if call.TaskID != "" {
+					model.SetTaskStatus(c.tasks[call.TaskID], model.Failed, at)
+				}
+			case "interrupted", "stopped", "closed", "shutdown", "cancelled", "canceled":
+				model.SetAgentStatus(child, model.Stopped, at)
+				if sa.Kind == "interrupted" && !at.Before(child.StatusAt) {
+					child.Interrupted = true
+				}
+				if call.TaskID != "" {
+					model.SetTaskStatus(c.tasks[call.TaskID], model.Stopped, at)
+				}
 			}
 		case "CollabAgentToolCall":
 			var col struct {
@@ -2194,13 +2302,19 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 				}
 				decoded[childID] = st
 			}
-			for childID, st := range decoded {
+			childIDs := make([]string, 0, len(decoded))
+			for childID := range decoded {
+				childIDs = append(childIDs, childID)
+			}
+			sort.Strings(childIDs)
+			for _, childID := range childIDs {
+				st := decoded[childID]
 				child := c.ensure(childID, id, "")
-				if st == "errored" || st == "failed" {
-					model.SetAgentStatus(child, model.Failed, at)
-				}
-				if st == "completed" {
-					model.SetAgentStatus(child, model.Complete, at)
+				if status := codexCollabStatus(st); status != "" {
+					model.SetAgentStatus(child, status, at)
+					if st == "interrupted" && !at.Before(child.StatusAt) {
+						child.Interrupted = true
+					}
 				}
 			}
 		case "AgentMessage":
@@ -2442,21 +2556,25 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 			if role == "" {
 				role = str(p["author"]) + " → " + str(p["recipient"])
 			}
-			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: role, Text: contentText(p["content"]), NativeID: messageID})
+			text := contentText(p["content"])
+			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: role, Text: text, NativeID: messageID})
 			if role == "user" {
-				model.SetAgentStatus(a, model.Active, at)
-				text := contentText(p["content"])
-				addUserTurn(a, messageID, text, at, nil)
-				if id == c.rootID && a.Task == "" {
-					a.Task = promptTitle(text)
-				}
+				trimmed := strings.TrimSpace(text)
 				switch {
-				case strings.HasPrefix(strings.TrimSpace(text), "<send_user_message_question_reply>"):
+				case strings.HasPrefix(trimmed, "<send_user_message_question_reply>"):
 					a.Ask = nil
-				case a.Ask != nil && !at.Before(a.Ask.At):
-					// A message may steer the running turn rather than answer;
-					// once the turn it joins ends, the question is behind the user.
-					c.answered[id] = true
+					delete(c.answered, id)
+				case !isCodexHarnessUserText(text):
+					model.SetAgentStatus(a, model.Active, at)
+					addUserTurn(a, messageID, text, at, nil)
+					if id == c.rootID && a.Task == "" {
+						a.Task = promptTitle(text)
+					}
+					if a.Ask != nil && !at.Before(a.Ask.At) {
+						// A message may steer the running turn rather than answer;
+						// once the turn it joins ends, the question is behind the user.
+						c.answered[id] = true
+					}
 				}
 			}
 			if role == "assistant" && (str(p["phase"]) == "final_answer" || str(p["phase"]) == "final") {
@@ -2603,7 +2721,8 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 			if call.TaskID != "" {
 				c.bindTask(child, call, at)
 			}
-			switch str(item["kind"]) {
+			kind := str(item["kind"])
+			switch kind {
 			case "started":
 				model.SetAgentStatus(child, model.Active, at)
 				if call.TaskID != "" {
@@ -2614,19 +2733,39 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 				if completionID := str(item["id"]); strings.HasPrefix(completionID, "subagent-completed-") {
 					c.completions = append(c.completions, codexCompletion{Child: childID, Turn: strings.TrimPrefix(completionID, "subagent-completed-"), At: at})
 				}
+			case "failed", "errored":
+				model.SetAgentStatus(child, model.Failed, at)
+				if call.TaskID != "" {
+					model.SetTaskStatus(c.tasks[call.TaskID], model.Failed, at)
+				}
+			case "interrupted", "stopped", "closed", "shutdown", "cancelled", "canceled":
+				model.SetAgentStatus(child, model.Stopped, at)
+				if kind == "interrupted" && !at.Before(child.StatusAt) {
+					child.Interrupted = true
+				}
+				if call.TaskID != "" {
+					model.SetTaskStatus(c.tasks[call.TaskID], model.Stopped, at)
+				}
 			}
 		case "CollabAgentToolCall":
-			for childID, v := range obj(item["agents_states"]) {
-				state := str(v)
-				if state == "" {
-					state = str(obj(v)["status"])
+			states := obj(item["agents_states"])
+			childIDs := make([]string, 0, len(states))
+			for childID := range states {
+				childIDs = append(childIDs, childID)
+			}
+			sort.Strings(childIDs)
+			for _, childID := range childIDs {
+				v := states[childID]
+				st := str(v)
+				if st == "" {
+					st = str(obj(v)["status"])
 				}
 				child := c.ensure(childID, id, "")
-				if state == "errored" || state == "failed" {
-					model.SetAgentStatus(child, model.Failed, at)
-				}
-				if state == "completed" {
-					model.SetAgentStatus(child, model.Complete, at)
+				if status := codexCollabStatus(st); status != "" {
+					model.SetAgentStatus(child, status, at)
+					if st == "interrupted" && !at.Before(child.StatusAt) {
+						child.Interrupted = true
+					}
 				}
 			}
 		case "AgentMessage":
@@ -2648,6 +2787,23 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 				model.SetAgentStatus(a, model.Done, at)
 			}
 		}
+	}
+}
+
+func isCodexHarnessUserText(text string) bool {
+	return isHarnessInjectedUserText(text) || strings.HasPrefix(strings.TrimSpace(text), "# AGENTS.md")
+}
+
+func codexCollabStatus(st string) model.Status {
+	switch st {
+	case "errored", "failed":
+		return model.Failed
+	case "completed":
+		return model.Complete
+	case "shutdown", "closed", "stopped", "interrupted", "cancelled", "canceled", "not_found":
+		return model.Stopped
+	default:
+		return ""
 	}
 }
 

@@ -881,3 +881,111 @@ func TestWorkingAgentsReportsAListItCannotRead(t *testing.T) {
 		})
 	}
 }
+
+func TestAttentionReconcileMembersAndWorkflows(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	now := t0.Add(10 * time.Minute)
+	reset := t0.Add(2 * time.Minute)
+
+	// 1. ChildTTL expiry settles orphaned Active non-workflow subagent with deterministic Ended,
+	//    while exempting active-workflow members, live unanswered Ask, and detached OwnsRunner.
+	snap := model.Snapshot{
+		Workflows: []model.Workflow{
+			{ID: "wf-live", Name: "deploy", Status: model.WorkflowRunning, Started: t0.Add(3 * time.Minute), Updated: t0.Add(4 * time.Minute)},
+			{ID: "wf-old", Name: "pre-reset", Status: model.WorkflowRunning, Started: t0, Updated: t0.Add(time.Minute)},
+		},
+		Agents: []model.Agent{
+			{ID: "lead", Status: model.Done, StatusAt: t0.Add(5 * time.Minute)},
+			{ID: "orphan", ParentID: "lead", Status: model.Active, Started: t0.Add(3 * time.Minute), StatusAt: t0.Add(3 * time.Minute)},
+			{ID: "wf-member", ParentID: "lead", Status: model.Active, Started: t0.Add(3 * time.Minute), StatusAt: t0.Add(3 * time.Minute), Workflow: "wf-live"},
+			{ID: "asking", ParentID: "lead", Status: model.Waiting, Started: t0.Add(3 * time.Minute), Ask: &model.Ask{Kind: "question", Text: "Continue?", At: t0.Add(3 * time.Minute)}},
+			{ID: "runner", ParentID: "lead", Kind: "task:codex", Status: model.Active, Started: t0, StatusAt: t0},
+			{ID: "pre-reset-member", ParentID: "lead", Status: model.Active, Started: t0, StatusAt: t0.Add(time.Minute)},
+		},
+	}
+
+	wfs := currentWorkflows(workflowViews(snap.Workflows), snap, reset)
+	if wfs[0].Status != model.WorkflowRunning || wfs[1].Status != model.WorkflowStopped {
+		t.Fatalf("currentWorkflows = %+v, want [running, stopped]", wfs)
+	}
+
+	members := []memberView{
+		{ID: "orphan", Status: model.Active, Started: t0.Add(3 * time.Minute)},
+		{ID: "wf-member", Status: model.Active, Started: t0.Add(3 * time.Minute), Workflow: "wf-live"},
+		{ID: "asking", Status: model.Waiting, Started: t0.Add(3 * time.Minute), Ask: true},
+		{ID: "runner", Status: model.Active, Started: t0},
+		{ID: "pre-reset-member", Status: model.Active, Started: t0},
+	}
+	got := currentMembers(members, snap, "claude", reset, now)
+	if got[0].Status != model.Stopped || !got[0].Ended.Equal(t0.Add(3*time.Minute).Add(state.ChildTTL)) {
+		t.Fatalf("orphan member = %+v, want Stopped with deterministic ChildTTL Ended", got[0])
+	}
+	if got[1].Status != model.Active {
+		t.Fatalf("active-workflow member settled prematurely: %+v", got[1])
+	}
+	if got[2].Status != model.Waiting || !got[2].Ask {
+		t.Fatalf("live unanswered Ask expired prematurely: %+v", got[2])
+	}
+	if got[3].Status != model.Active {
+		t.Fatalf("detached runner settled prematurely: %+v", got[3])
+	}
+	if got[4].Status != model.Stopped || !got[4].Ended.Equal(reset) {
+		t.Fatalf("pre-reset member = %+v, want Stopped at reset", got[4])
+	}
+
+	// 2. Stopped lead settles both active workflows and active-workflow members.
+	stoppedSnap := snap
+	stoppedSnap.Agents = append([]model.Agent(nil), snap.Agents...)
+	stoppedSnap.Agents[0].Status = model.Stopped
+	stoppedSnap.Agents[0].StatusAt = t0.Add(6 * time.Minute)
+	if swfs := currentWorkflows(workflowViews(stoppedSnap.Workflows), stoppedSnap, time.Time{}); swfs[0].Status != model.WorkflowStopped {
+		t.Fatalf("stopped lead left workflow running: %+v", swfs[0])
+	}
+	sgot := currentMembers(members, stoppedSnap, "claude", time.Time{}, now)
+	if sgot[1].Status != model.Stopped || !sgot[1].Ended.Equal(t0.Add(6*time.Minute)) {
+		t.Fatalf("stopped lead left workflow member active: %+v", sgot[1])
+	}
+
+	// 3. unmanagedMembersAt moves expired subagents into completed pool with non-zero Ended and empty Activity.
+	uMembers := unmanagedMembersAt(model.Snapshot{
+		Agents: []model.Agent{
+			{ID: "lead", Status: model.Done, StatusAt: t0},
+			{ID: "stale", ParentID: "lead", Name: "worker", Status: model.Active, Started: t0, StatusAt: t0, Activity: "reading"},
+		},
+	}, now)
+	if len(uMembers) != 1 || uMembers[0].Status != model.Stopped || uMembers[0].Ended.IsZero() || uMembers[0].Activity != "" {
+		t.Fatalf("unmanagedMembersAt stale = %+v, want Stopped with Ended and empty Activity", uMembers)
+	}
+
+	// 4. Done subagents keep model.Done and their original StatusAt/Ended in both
+	//    reconcileMember and unmanagedMembersAt when lead is Stopped or reset is set,
+	//    while stale asks on non-Active/non-Waiting members are still cleared.
+	doneAt := t0.Add(time.Minute)
+	doneMember := model.Agent{
+		ID:       "done-worker",
+		ParentID: "lead",
+		Name:     "worker",
+		Status:   model.Done,
+		Started:  t0,
+		StatusAt: doneAt,
+	}
+	doneSnap := model.Snapshot{
+		Agents: []model.Agent{
+			{ID: "lead", Status: model.Stopped, StatusAt: t0.Add(6 * time.Minute)},
+			doneMember,
+		},
+	}
+	if rec, changed := reconcileMember(doneSnap, doneMember, nil, reset, now); changed || rec.Status != model.Done || !rec.StatusAt.Equal(doneAt) {
+		t.Fatalf("reconcileMember(Done) = (%+v, %v), want unchanged Done at %v", rec, changed, doneAt)
+	}
+	doneWithStaleAsk := doneMember
+	doneWithStaleAsk.Ask = &model.Ask{Kind: "question", Text: "Stale?", At: t0.Add(time.Minute)}
+	if rec, changed := reconcileMember(doneSnap, doneWithStaleAsk, nil, reset, now); !changed || rec.Status != model.Done || !rec.StatusAt.Equal(doneAt) || rec.Ask != nil {
+		t.Fatalf("reconcileMember(Done+staleAsk) = (%+v, %v), want Done at %v with cleared Ask", rec, changed, doneAt)
+	}
+	uDone := unmanagedMembersAt(doneSnap, now)
+	if len(uDone) != 1 || uDone[0].Status != model.Done || !uDone[0].Ended.Equal(doneAt) {
+		t.Fatalf("unmanagedMembersAt(Done, stopped lead) = %+v, want Done with Ended=%v", uDone, doneAt)
+	}
+}
+

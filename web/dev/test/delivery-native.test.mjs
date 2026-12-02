@@ -103,3 +103,31 @@ test('native acceptance/ambiguity stays distinct from pending and cannot enter m
   assert.equal(chatReceiptStatus(all[0].r), 'Codex 已接收');
   assert.equal(chatReceiptStatus(all[1].r), '接收结果未知 · 请查看原会话');
 });
+
+test('UX-04: badge marks accepted-only history as quiet and re-renders when nativeUnknown transitions', () => {
+  const agent = { queued: 0, nativeHistory: 3, nativeUnknown: 0, nativeSourcesError: '' };
+  const head = { badge: null, querySelector: s => s === '.dq-badge' ? head.badge : null, insertBefore: node => { head.badge = node; } };
+  const pane = { id: 'p1', kind: 'terminal', agent: { run: 'run-q' }, el: { querySelector: () => head }, head };
+  const hWithRemove = (...args) => ({ ...h(...args), remove() { if (head.badge === this) head.badge = null; } });
+  const render = vm.runInNewContext(`${section('function badge(', '\naddAgentRowExtra')}
+    ${section('function render() {', '\nconst renderSoon')}; render`, {
+    M, h: hWithRemove, icon: () => '', agentName: () => 'Codex',
+    queuedOf: () => agent.queued, historyOf: () => agent.nativeHistory, unknownOf: () => agent.nativeUnknown, historyErrorOf: () => agent.nativeSourcesError,
+    openQueue() {}, allPanes: () => [pane], deferRender: () => false, count() {}, composers: new Map(),
+  });
+  render();
+  assert.equal(head.badge.dataset.quiet, '1', 'accepted-only history is quiet');
+  assert.equal(head.badge.dataset.n, '0:3:0:');
+  agent.nativeUnknown = 1;
+  render();
+  assert.equal(head.badge.dataset.quiet, undefined, 'nativeUnknown clears quiet styling');
+  assert.equal(head.badge.dataset.n, '0:3:1:');
+  agent.nativeUnknown = 0;
+  agent.queued = 1;
+  render();
+  assert.equal(head.badge.dataset.quiet, undefined, 'pending queued clears quiet styling');
+  assert.equal(head.badge.dataset.n, '1:3:0:');
+  agent.queued = 0;
+  render();
+  assert.equal(head.badge.dataset.quiet, '1', 'returning to accepted-only restores quiet styling');
+});

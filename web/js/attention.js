@@ -110,8 +110,17 @@ export async function focusAttention(target, io, intent = io.beginNavigation()) 
 // (LoomKit AttentionQueue; shared fixture attention-queue.json).
 export function attentionQueue(byWs, workspaces = [], now = Date.now(), terminals = []) {
   const combined = new Map(byWs || []);
-  for (const a of unmanagedAgents(terminals, [...combined.values()].flat())) {
-    combined.set(a.ws, [...(combined.get(a.ws) || []), { ...a, run: 'unmanaged:' + a.terminal, stateStartedAt: a.stateAt }]);
+  const manual = unmanagedAgents(terminals, [...combined.values()].flat());
+  if (manual.length) {
+    const manualTerms = new Set(manual.map((a) => a.terminal));
+    for (const [ws, list] of combined) {
+      if (Array.isArray(list) && list.some((a) => manualTerms.has(a?.terminal))) {
+        combined.set(ws, list.filter((a) => !manualTerms.has(a?.terminal)));
+      }
+    }
+    for (const a of manual) {
+      combined.set(a.ws, [...(combined.get(a.ws) || []), { ...a, run: 'unmanaged:' + a.terminal, stateStartedAt: a.stateAt }]);
+    }
   }
   const order = new Map((workspaces || []).map((w, i) => [w.id, i]));
   const rows = [];

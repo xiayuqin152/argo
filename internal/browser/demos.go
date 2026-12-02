@@ -381,9 +381,22 @@ func storeDemo(l Layout, ws string, e DemoEntry, demo []byte, md string, live fu
 		return e, fmt.Errorf("保存演示失败：%w", err)
 	}
 	e.JSON, e.Markdown = filepath.Join(dir, "demo.json"), filepath.Join(dir, "demo.md")
-	if list, err := listDemosLocked(l, ws); err == nil {
-		for _, old := range list[min(len(list), maxDemos):] {
-			_ = os.RemoveAll(filepath.Dir(old.JSON))
+	if dirs, err := os.ReadDir(root); err == nil {
+		count := 0
+		for _, d := range dirs {
+			if d.IsDir() && demoIDPattern.MatchString(d.Name()) {
+				count++
+				if count > maxDemos {
+					break
+				}
+			}
+		}
+		if count > maxDemos {
+			if list, err := listDemosLocked(l, ws); err == nil {
+				for _, old := range list[min(len(list), maxDemos):] {
+					_ = os.RemoveAll(filepath.Dir(old.JSON))
+				}
+			}
 		}
 	}
 	return e, nil

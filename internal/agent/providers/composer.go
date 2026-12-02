@@ -155,6 +155,121 @@ func ComposerAtPrompt(engine string, lines []string, y int) bool {
 	return y >= 0 && y < len(lines) && promptRow(marker, lines[y])
 }
 
+func isRegexpSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\f' || b == '\r'
+}
+
+func parseClaudeMenuOption(row string) (marked bool, num int, ok bool) {
+	s := row
+	if strings.HasPrefix(s, "❯") {
+		marked = true
+		s = s[len("❯"):]
+		for len(s) > 0 && isRegexpSpace(s[0]) {
+			s = s[1:]
+		}
+	}
+	digits := 0
+	for digits < len(s) && s[digits] >= '0' && s[digits] <= '9' {
+		digits++
+	}
+	if digits == 0 || digits+1 >= len(s) || s[digits] != '.' || !isRegexpSpace(s[digits+1]) {
+		return false, 0, false
+	}
+	n := 0
+	for k := 0; k < digits; k++ {
+		if n > 1<<30 {
+			return marked, 0, true
+		}
+		n = n*10 + int(s[k]-'0')
+	}
+	return marked, n, true
+}
+
+// claudePermissionShown is a zero-alloc equivalent of ClaudePermissionShown
+// for hot composer screen checks.
+func claudePermissionShown(lines []string) bool {
+	for i := 0; i < len(lines); i++ {
+		want, options, marked := 0, 0, false
+		j := i
+		for ; j < len(lines); j++ {
+			row := strings.TrimSpace(lines[j])
+			isMarked, n, ok := parseClaudeMenuOption(row)
+			if !ok {
+				if options > 0 && row != "" && strings.HasPrefix(lines[j], "     ") {
+					continue
+				}
+				break
+			}
+			if options > 0 && n != want {
+				break
+			}
+			want, options = n+1, options+1
+			marked = marked || isMarked
+		}
+		if options < 2 || !marked {
+			continue
+		}
+		if !inputBoxBelow(lines[j:]) {
+			return true
+		}
+		i = j - 1
+	}
+	return false
+}
+
+func isIndentedBoxRow(line string) bool {
+	r, size := utf8.DecodeRuneInString(line)
+	return size > 0 && (r == ' ' || r == '\t' || r == ' ' || r == '│' || r == '┃')
+}
+
+func isDashedBorder(row string) bool {
+	row = strings.TrimSpace(row)
+	if row == "" {
+		return false
+	}
+	n := 0
+	for _, r := range row {
+		if r != '╌' && r != '┄' && r != '┈' {
+			return false
+		}
+		n++
+	}
+	return n >= 10
+}
+
+func isModalOverlayHint(row string) bool {
+	return containsFoldASCII(row, "enter to select") ||
+		containsFoldASCII(row, "esc to close") ||
+		containsFoldASCII(row, "tab/arrow keys to navigate")
+}
+
+func isClaudeTranscriptRow(line, trimmed string) bool {
+	return strings.HasPrefix(line, "● ") ||
+		strings.HasPrefix(trimmed, "⏺ ") ||
+		strings.HasPrefix(trimmed, "⎿")
+}
+
+// boxedDraftEnd returns the row index of the closing box border for a closed
+// top-and-bottom Claude or Codex input frame around prompt, or -1 if the
+// prompt is not inside a proven closed box with only blank/indented rows.
+func boxedDraftEnd(engine string, lines []string, prompt int) int {
+	if engine != "claude" && engine != "codex" {
+		return -1
+	}
+	if prompt <= 0 || prompt >= len(lines) || !isTopBoxBorder(lines[prompt-1]) {
+		return -1
+	}
+	for i := prompt + 1; i < len(lines); i++ {
+		if isBoxBorder(lines[i]) {
+			return i
+		}
+		if strings.TrimSpace(lines[i]) != "" && !isIndentedBoxRow(lines[i]) {
+			return -1
+		}
+	}
+	return -1
+}
+
 // ComposerInBox reports that the cursor of Claude Code or Codex stands inside
 // its input box — either on the prompt row (ComposerAtPrompt) or on a
 // continuation row of a wrapped/multi-line draft (including a blank trailing
@@ -175,43 +290,52 @@ func ComposerInBox(engine string, lines []string, x, y int) bool {
 	if x < 0 || y < 0 || y >= len(lines) {
 		return false
 	}
-	if DialogShown(engine, lines) || (engine == "claude" && ClaudePermissionShown(lines)) {
+	if DialogShown(engine, lines) || (engine == "claude" && claudePermissionShown(lines)) {
 		return false
 	}
 	if ComposerAtPrompt(engine, lines, y) {
 		return true
 	}
 	prompt := lastPromptRow(marker, lines)
-	if prompt < 0 || y <= prompt || y-prompt > 10 {
+	if prompt < 0 || y <= prompt {
 		return false
 	}
 	if engine == "claude" {
+		if y-prompt > 30 {
+			return false
+		}
 		if prompt == 0 || !isTopBoxBorder(lines[prompt-1]) {
 			return false
 		}
 		for i := prompt + 1; i <= y; i++ {
 			row := strings.TrimSpace(lines[i])
-			if isBoxBorder(row) || hasBusyScreenText(row) {
+			if isBoxBorder(row) {
 				return false
 			}
-			if row != "" && lines[i][0] != ' ' && lines[i][0] != '\t' {
+			if row != "" && !isIndentedBoxRow(lines[i]) {
 				return false
 			}
 		}
-		for i := y + 1; i < len(lines) && i-y <= 10; i++ {
+		for i := y + 1; i < len(lines) && i-prompt <= 30; i++ {
 			row := strings.TrimSpace(lines[i])
 			if isBoxBorder(row) {
 				return true
 			}
-			if hasBusyScreenText(row) {
+			if row != "" && !isIndentedBoxRow(lines[i]) {
 				return false
 			}
 		}
 		return false
 	}
+	if y-prompt > 10 {
+		return false
+	}
 	// Codex continuation rows are indented under the two-column "› " gutter.
 	if x < 2 {
 		return false
+	}
+	if end := boxedDraftEnd("codex", lines, prompt); end > y && end-y <= 10 {
+		return true
 	}
 	_, text, _ := strings.Cut(lines[prompt], marker)
 	text = strings.TrimSpace(text)
@@ -223,7 +347,7 @@ func ComposerInBox(engine string, lines []string, x, y int) bool {
 		if isBoxBorder(row) || isCodexFooterRow(row) || isCodexSlashMenuRow(row) || isComposerStatusRow(row) {
 			return false
 		}
-		if row != "" && lines[i][0] != ' ' && lines[i][0] != '\t' {
+		if row != "" && !isIndentedBoxRow(lines[i]) {
 			return false
 		}
 	}
@@ -248,7 +372,7 @@ func ComposerInBox(engine string, lines []string, x, y int) bool {
 			return false
 		}
 		if isCodexFooterRow(row) {
-			break
+			return text != "" && strings.TrimSpace(lines[y]) != ""
 		}
 	}
 	// Positive evidence 2 (borderless Codex with a draft): the prompt row holds
@@ -260,6 +384,105 @@ func ComposerInBox(engine string, lines []string, x, y int) bool {
 	}
 	for i := prompt + 1; i < y; i++ {
 		if strings.TrimSpace(lines[i]) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func claudeInputBoxBounds(lines []string) (prompt, end int, ok bool) {
+	if len(lines) == 0 || DialogShown("claude", lines) || claudePermissionShown(lines) {
+		return -1, -1, false
+	}
+	prompt = lastPromptRow("❯", lines)
+	end = boxedDraftEnd("claude", lines, prompt)
+	if end <= prompt || end-prompt > 30 {
+		return -1, -1, false
+	}
+	for i := end + 1; i < len(lines); i++ {
+		line := lines[i]
+		row := strings.TrimSpace(line)
+		if row == "" {
+			continue
+		}
+		if isTopBoxBorder(row) || isBoxBorder(row) || isDashedBorder(row) ||
+			isModalOverlayHint(row) || isClaudeTranscriptRow(line, row) ||
+			containsFoldASCII(row, "-- normal --") {
+			return -1, -1, false
+		}
+	}
+	return prompt, end, true
+}
+
+// ClaudeInputBoxOpen reports that Claude Code's bordered composer box is open
+// near the bottom of the screen with no dialog or permission prompt shown,
+// regardless of where the terminal cursor is parked (e.g., Ink hidden cursor,
+// evicted DECTCEM after replay wrap, or footer/origin cursor parking).
+func ClaudeInputBoxOpen(lines []string) bool {
+	_, _, ok := claudeInputBoxBounds(lines)
+	return ok
+}
+
+// ClaudeInputBoxEmpty reports that Claude Code's bordered composer box is open
+// and empty (single prompt row with no draft text), allowing safe submission
+// even when Ink hides or parks the terminal cursor.
+func ClaudeInputBoxEmpty(lines []string) bool {
+	prompt, end, ok := claudeInputBoxBounds(lines)
+	if !ok || end != prompt+1 {
+		return false
+	}
+	_, afterPrompt, found := strings.Cut(lines[prompt], "❯")
+	return found && strings.TrimSpace(afterPrompt) == ""
+}
+
+// CodexInputBoxOpen reports that Codex's composer box is open near the bottom
+// of the screen with no dialog shown, supporting paste-only writes even when
+// the terminal cursor is parked away from the prompt.
+func CodexInputBoxOpen(lines []string) bool {
+	if len(lines) == 0 || DialogShown("codex", lines) {
+		return false
+	}
+	prompt := lastPromptRow("›", lines)
+	if prompt < 0 {
+		return false
+	}
+	end := boxedDraftEnd("codex", lines, prompt)
+	if end >= 0 {
+		if end <= prompt || end-prompt > 30 {
+			return false
+		}
+	} else {
+		for i := prompt + 1; i < len(lines) && i-prompt <= 30; i++ {
+			line := lines[i]
+			row := strings.TrimSpace(line)
+			if row == "" {
+				continue
+			}
+			if isCodexFooterRow(row) {
+				end = i
+				break
+			}
+			if isBoxBorder(row) || isTopBoxBorder(row) || isDashedBorder(row) ||
+				isCodexSlashMenuRow(row) || isComposerStatusRow(row) || isModalOverlayHint(row) {
+				return false
+			}
+			if !isIndentedBoxRow(line) {
+				return false
+			}
+		}
+		if end < 0 {
+			return false
+		}
+	}
+	for i := end + 1; i < len(lines); i++ {
+		row := strings.TrimSpace(lines[i])
+		if row == "" {
+			continue
+		}
+		if isTopBoxBorder(row) || isBoxBorder(row) || isDashedBorder(row) ||
+			isCodexSlashMenuRow(row) || isModalOverlayHint(row) ||
+			strings.HasPrefix(row, "• ") || strings.HasPrefix(row, "● ") ||
+			(isComposerStatusRow(row) && !isCodexFooterRow(row) && !isInterruptBanner(row)) {
 			return false
 		}
 	}
@@ -499,7 +722,7 @@ func composerBannerScan(engine string, lines []string, y int, includeInterrupt b
 	if engine != "claude" && engine != "codex" {
 		return false
 	}
-	if DialogShown(engine, lines) || (engine == "claude" && ClaudePermissionShown(lines)) {
+	if DialogShown(engine, lines) || (engine == "claude" && claudePermissionShown(lines)) {
 		return false
 	}
 	marks := promptMarks(engine)
@@ -563,7 +786,11 @@ func composerBannerScan(engine string, lines []string, y int, includeInterrupt b
 // dialog takes the box's place, while the Agent's own answer ("Do you want
 // to …", a numbered list) stays above it (BG43-01).
 func DialogShown(engine string, lines []string) bool {
-	from := lastPromptRow(promptMarks(engine), lines) + 1
+	prompt := lastPromptRow(promptMarks(engine), lines)
+	from := prompt + 1
+	if end := boxedDraftEnd(engine, lines, prompt); end >= 0 {
+		from = end + 1
+	}
 	for _, line := range lines[from:] {
 		for _, text := range dialogScreenText {
 			if containsFoldASCII(line, text) {

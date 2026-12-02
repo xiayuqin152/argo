@@ -102,6 +102,26 @@ export function queueCounts(v, source = false) {
   return { pending: (v?.items?.length || 0) - history + (v?.later?.length || 0), history: history + earlier };
 }
 
+// Structural key for the queue dialog's <ol.dq-list>: excludes header-only
+// fields (state/hold/notice/ended/pastedOut) so background status ticks never
+// tear down active edits, expanded previews, or pending confirmations.
+export function queueListKey(v) {
+  const items = v?.items || [], later = v?.later || [], nativeSources = v?.nativeSources || [];
+  const laterError = v?.laterError || '', nativeSourcesError = v?.nativeSourcesError || '';
+  const empty = !items.length && !later.length && !laterError && !nativeSources.length && !nativeSourcesError;
+  return JSON.stringify({
+    run: v?.run || '',
+    ws: v?.ws || '',
+    identity: v?.identity || null,
+    items,
+    later,
+    laterError,
+    nativeSources,
+    nativeSourcesError,
+    moved: empty ? (v?.moved || null) : null,
+  });
+}
+
 // This is a view over the source run, never a queue item of its successor.
 // Existing full-read guards still bind the row and the source's own reading.
 export function nativeSourceView(view, source, ws) {
@@ -356,6 +376,7 @@ export function interjectActions(state, engine) {
 // The runs whose composer adds handoff.DiscussPrefix (loomd puts it in front
 // of each message sent with readonly), kept per host like the drafts, until
 // the user turns it off; the newest DISCUSS_MAX.
+export const DISCUSS_PREFIX = '只读调查，不修改文件。只回答，不执行修改或会改变外部状态的命令。';
 export const DISCUSS_KEY = 'loom.discuss';
 export const DISCUSS_MAX = 200;
 export const discussKey = (host) => (draftHost(host) ? `${DISCUSS_KEY}:${encodeURIComponent(host)}` : null);

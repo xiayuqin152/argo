@@ -120,7 +120,17 @@ final class MacClipboardTests: XCTestCase {
         XCTAssertTrue(answer.contains("NativeBridge.clipboardImage(id: id, .denied)"), answer)
         XCTAssertTrue(answer.contains("NativeBridge.clipboardImage(id: id, .none)"), answer)
         // Every request is answered: the page holds the pane's input behind it.
-        XCTAssertEqual(answer.components(separatedBy: "evaluate(NativeBridge.clipboardImage(").count - 1, 3, answer)
+        XCTAssertEqual(answer.components(separatedBy: "NativeBridge.clipboardImage(").count - 1, 3, answer)
+        XCTAssertTrue(answer.contains("evaluate("), answer)
+        let lastRead = try XCTUnwrap(answer.range(of: "board.data(forType:", options: .backwards))
+        let bg = try XCTUnwrap(answer.range(of: "DispatchQueue.global("))
+        let convert = try XCTUnwrap(answer.range(of: "NSBitmapImageRep("))
+        let backToMain = try XCTUnwrap(answer.range(of: "DispatchQueue.main.async"))
+        XCTAssertLessThan(lastRead.lowerBound, bg.lowerBound, "pasteboard data is read on the main thread before background conversion")
+        XCTAssertLessThan(bg.lowerBound, convert.lowerBound, "TIFF->PNG conversion runs off the main thread")
+        XCTAssertLessThan(convert.lowerBound, backToMain.lowerBound, "evaluation dispatches back to the main thread after encoding")
+        XCTAssertTrue(answer.contains("@Sendable"), "background dispatch closure must be explicitly @Sendable so it does not inherit @MainActor")
+        XCTAssertTrue(answer.contains("MainActor.assumeIsolated"), "main-queue callback must re-enter @MainActor isolation")
     }
 
     func testPasteKeyMonitorObservesWithoutChangingKeys() throws {

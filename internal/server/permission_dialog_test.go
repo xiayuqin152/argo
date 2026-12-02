@@ -131,14 +131,14 @@ func TestNoEnterOntoAPermissionDialog(t *testing.T) {
 	// CLI's input box and stays there after the dialog (measured, report
 	// r9): no Enter, and the message is never pasted again — a second paste
 	// would double it (BG103-04); it stays first, marked pasted (BG129-01).
-	// It says where the text is. The reads
-	// before the Enter's see the prompt: steer reads the draft, the dialog
-	// and write's two pre-paste checks (Claude's permission dialog, any
-	// dialog: D69); "now" only write's two.
+	// It says where the text is. The reads before the Enter's see the prompt:
+	// steer reads the draft, permissionShown and write's single pre-paste
+	// screenDialogBlock check (Claude's permission dialog + any dialog: D69);
+	// "now" only write's single pre-paste check.
 	for _, tc := range []struct {
 		when  string
 		reads int32
-	}{{"steer", 4}, {"now", 2}} {
+	}{{"steer", 3}, {"now", 1}} {
 		var reads atomic.Int32
 		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
 			if reads.Add(1) <= tc.reads {

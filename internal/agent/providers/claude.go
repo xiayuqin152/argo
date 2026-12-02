@@ -86,6 +86,9 @@ type claudeSession struct {
 	readSource  func(context.Context, *os.File) io.Reader
 	path        string
 	since       time.Time // the launch: hook failures before it belong to earlier runs
+	before      time.Time // exit cutoff for an ended managed run; zero while live
+	observed    bool
+	mainWarning string
 	// argoHooks are the hook commands this run registered (its observer
 	// plugin's hooks.json), read once (FT68-01).
 	argoHooks map[string]bool
@@ -165,6 +168,11 @@ type claudeFile struct {
 	launchedBackground map[string]bool
 	// seenCommands deduplicates user prompts across uuid/source_uuid/delivery_id.
 	seenCommands map[string]bool
+	// before stops scanning at the first record with timestamp > before (UX-09).
+	before     time.Time
+	pastCutoff bool
+	seenAny    bool
+	maxTime    time.Time
 }
 
 type claudeHookFailures struct {
@@ -288,6 +296,79 @@ func claudeTranscript(m model.Manifest, binding Binding) string {
 }
 
 func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx context.Context) {
+	if state.nativeFrozen && state.claude != nil {
+		c := state.claude
+		s.Agents[0].ID = c.root.ID
+		s.Agents[0].Source = c.path
+		s.Source = c.path
+		s.Title = c.main.claudeTitles.title()
+		s.TitleManual = c.main.customTitle != ""
+		if m.ForkSourceID != "" {
+			s.Created = m.Created
+		} else if !c.main.created.IsZero() {
+			s.Created = c.main.created
+		}
+		s.Agents = cloneAgents(c.base.Agents)
+		s.Agents[0] = c.root.Clone()
+		agentIdx := claudeBuildAgentIndex(s.Agents)
+		s.Rules = slices.Clone(c.main.rules)
+		s.Tasks = slices.Clone(c.base.Tasks)
+		if c.mainWarning != "" {
+			s.Warnings = append(s.Warnings, c.mainWarning)
+		}
+		s.Observed = c.observed
+		if !c.observed && c.mainWarning == "" {
+			s.Source = "Waiting for Claude's first message"
+		}
+		for _, name := range c.subFiles {
+			id := strings.TrimSuffix(strings.TrimPrefix(name, "agent-"), ".jsonl")
+			if sub := c.subs[id]; sub != nil && !(sub.file.pastCutoff && !sub.file.seenAny) {
+				c.mergeSubIndexed(s, agentIdx, id, sub)
+			}
+		}
+		wfIDs := make([]string, 0, len(c.runs))
+		for id, r := range c.runs {
+			if r == nil || r.postExit {
+				continue
+			}
+			wfIDs = append(wfIDs, id)
+		}
+		sort.Strings(wfIDs)
+		for _, id := range wfIDs {
+			r := c.runs[id]
+			for _, agent := range r.order {
+				if !r.have[agent] {
+					continue
+				}
+				if sub := c.subs[agent]; sub != nil && !(sub.file.pastCutoff && !sub.file.seenAny) {
+					c.mergeSubIndexed(s, agentIdx, agent, sub)
+					r.applyWorkflowAgentMetaIndexed(s, agentIdx, id, agent)
+				}
+			}
+		}
+		readHooksWith(m, s, &state.hooks, c.openCalls())
+		c.main.reconcileBackground(&s.Agents[0], state.hooks.events)
+		c.settleWorkflows(s, state.hooks.events)
+		s.HookFailure, s.UserHookFailures = c.hookFailures(m, state.hooks.events)
+		loadClaudeTasks(m, s)
+		launches := slices.Clone(c.main.launches)
+		for _, sub := range c.subs {
+			if sub.file.pastCutoff && !sub.file.seenAny {
+				continue
+			}
+			launches = append(launches, sub.file.launches...)
+		}
+		state.launches = launches
+		if state.external == nil {
+			state.external = map[string]*externalTask{}
+		}
+		loadTasks(m, s, &state.tasks)
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		loadExternal(s, launches, state.external, externalHome())
+		return
+	}
 	binding := BindExplicit(m)
 	path := claudeTranscript(m, binding)
 	if path == "" {
@@ -310,6 +391,13 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 		c = newClaudeSession(path, s.Agents[0], m.Created)
 		c.main.jsonl.mark = state.mark(func() *model.Agent { return &c.root })
 	}
+	c.before = state.exitCutoff
+	c.main.before = c.before
+	for _, sub := range c.subs {
+		if sub != nil && sub.file != nil {
+			sub.file.before = c.before
+		}
+	}
 	err := c.main.parseContext(ctx, &c.root, &c.base, c.links, after)
 	if errors.Is(err, errTruncated) {
 		if state.keep {
@@ -317,6 +405,8 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 			return
 		}
 		c = newClaudeSession(path, s.Agents[0], m.Created)
+		c.before = state.exitCutoff
+		c.main.before = c.before
 		c.main.jsonl.mark = state.mark(func() *model.Agent { return &c.root })
 		err = c.main.parseContext(ctx, &c.root, &c.base, c.links, after)
 	}
@@ -342,9 +432,12 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 	s.Tasks = slices.Clone(c.base.Tasks)
 	if os.IsNotExist(err) {
 		s.Source = "Waiting for Claude's first message"
+		c.observed, c.mainWarning = false, ""
 	} else if err != nil {
-		s.Warnings = append(s.Warnings, "主会话记录："+err.Error())
+		c.observed, c.mainWarning = false, "主会话记录："+err.Error()
+		s.Warnings = append(s.Warnings, c.mainWarning)
 	} else {
+		c.observed, c.mainWarning = true, ""
 		s.Observed = true
 	}
 	// Native subagent transcripts live below this exact root session directory.
@@ -398,13 +491,16 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 	if ctx != nil && ctx.Err() != nil {
 		return
 	}
-	readHooks(m, s, &state.hooks)
+	readHooksWith(m, s, &state.hooks, c.openCalls())
 	c.main.reconcileBackground(&s.Agents[0], state.hooks.events)
 	c.settleWorkflows(s, state.hooks.events)
 	s.HookFailure, s.UserHookFailures = c.hookFailures(m, state.hooks.events)
 	loadClaudeTasks(m, s)
 	launches := slices.Clone(c.main.launches)
 	for _, sub := range c.subs {
+		if sub.file.pastCutoff && !sub.file.seenAny {
+			continue
+		}
 		launches = append(launches, sub.file.launches...)
 	}
 	state.launches = launches
@@ -416,6 +512,36 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 		return
 	}
 	loadExternal(s, launches, state.external, externalHome())
+}
+
+func (c *claudeSession) openCalls() map[string]map[string]bool {
+	out := map[string]map[string]bool{}
+	if c.main != nil && len(c.main.calls) > 0 {
+		m := make(map[string]bool, len(c.main.calls))
+		for id := range c.main.calls {
+			if id != "" {
+				m[id] = true
+			}
+		}
+		if len(m) > 0 {
+			out[""] = m
+		}
+	}
+	for subID, sub := range c.subs {
+		if sub == nil || sub.file == nil || len(sub.file.calls) == 0 {
+			continue
+		}
+		m := make(map[string]bool, len(sub.file.calls))
+		for id := range sub.file.calls {
+			if id != "" {
+				m[id] = true
+			}
+		}
+		if len(m) > 0 {
+			out[subID] = m
+		}
+	}
+	return out
 }
 
 func claudeBuildAgentIndex(agents []model.Agent) map[string]int {
@@ -438,9 +564,10 @@ func (c *claudeSession) readSubIndexed(s *model.Snapshot, agentIdx map[string]in
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
 		if sub == nil {
-			sub = &claudeSub{file: newClaudeFile(source), agent: model.Agent{ID: id, ParentID: s.Agents[0].ID, Kind: "subagent", Status: model.Unknown, Source: source}}
+			sub = &claudeSub{file: newClaudeFile(source), agent: model.Agent{ID: id, ParentID: firstNonEmpty(s.Agents[0].ID, "main"), Kind: "subagent", Status: model.Unknown, Source: source}}
 			sub.file.hookSince = c.since
 		}
+		sub.file.before = c.before
 		if c.readSource != nil {
 			sub.file.jsonl.reader = c.readSource
 		}
@@ -452,6 +579,9 @@ func (c *claudeSession) readSubIndexed(s *model.Snapshot, agentIdx map[string]in
 	}
 	c.subs[id] = sub
 	if c.readContext != nil && c.readContext.Err() != nil {
+		return
+	}
+	if sub.file.pastCutoff && !sub.file.seenAny {
 		return
 	}
 	if err != nil {
@@ -527,6 +657,12 @@ func (c *claudeSession) mergeSubIndexed(s *model.Snapshot, agentIdx map[string]i
 		if !old.StatusAt.Before(a.StatusAt) && old.Status != model.Unknown {
 			a.Status = old.Status
 			a.StatusAt = old.StatusAt
+			if a.Status != model.Active {
+				a.SettleTools(a.StatusAt)
+			}
+			if a.Status.Ended() && a.Ask != nil && !a.Ask.At.After(a.StatusAt) {
+				a.Ask = nil
+			}
 		}
 		*existing = a
 	} else {
@@ -896,9 +1032,25 @@ func claudeDecodeToolUseResult(raw claudeRawJSON, hasRules bool) object {
 	return res
 }
 
+func (f *claudeFile) checkCutoff(ts time.Time) error {
+	if !ts.IsZero() {
+		if !f.before.IsZero() && ts.After(f.before) {
+			f.pastCutoff = true
+			return errStopScan
+		}
+		if ts.After(f.maxTime) {
+			f.maxTime = ts
+		}
+	}
+	return nil
+}
+
 // parse applies records appended since the last call. s receives delegations
 // and task updates of a main transcript; it is nil for subagent transcripts.
 func (f *claudeFile) parse(agent *model.Agent, s *model.Snapshot, links map[string]string, after time.Time) error {
+	if f.pastCutoff {
+		return f.jsonl.err()
+	}
 	return f.jsonl.readRecords(claudeParseRecord, func(line []byte) error {
 		if int64(len(line)) > maxRecord && f.jsonl.acceptLarge != nil {
 			trimmed := bytes.TrimSpace(line)
@@ -917,6 +1069,10 @@ func (f *claudeFile) parse(agent *model.Agent, s *model.Snapshot, links map[stri
 				f.jsonl.oversized++
 				return nil
 			}
+			if err := f.checkCutoff(claudeRecordTime(record)); err != nil {
+				return err
+			}
+			f.seenAny = true
 			f.applyRecord(record, agent, s, links, after)
 			if f.jsonl.mark != nil {
 				f.jsonl.mark()
@@ -929,6 +1085,10 @@ func (f *claudeFile) parse(agent *model.Agent, s *model.Snapshot, links map[stri
 			if err := json.Unmarshal(line, &record); err != nil {
 				return err
 			}
+			if err := f.checkCutoff(claudeRecordTime(record)); err != nil {
+				return err
+			}
+			f.seenAny = true
 			f.applyRecord(record, agent, s, links, after)
 			if f.jsonl.mark != nil {
 				f.jsonl.mark()
@@ -944,9 +1104,13 @@ func (f *claudeFile) parse(agent *model.Agent, s *model.Snapshot, links map[stri
 			}
 			return err
 		}
+		if err := f.checkCutoff(when(w.Timestamp)); err != nil {
+			return err
+		}
 
 		switch w.Type {
 		case "custom-title", "ai-title", "summary":
+			f.seenAny = true
 			if w.Timestamp != "" {
 				if first := when(w.Timestamp); !first.IsZero() && (after.IsZero() || !first.Before(after)) && (f.created.IsZero() || first.Before(f.created)) {
 					f.created = first
@@ -973,6 +1137,13 @@ func (f *claudeFile) parse(agent *model.Agent, s *model.Snapshot, links map[stri
 		case "attachment", "queue-operation", "system":
 			return fallback()
 		case "user", "assistant":
+			if agent.ParentID == "" && (w.IsSidechain || w.ParentToolUseID != "") {
+				if f.jsonl.mark != nil {
+					f.jsonl.mark()
+				}
+				return nil
+			}
+			f.seenAny = true
 			o := object{"type": w.Type}
 			if w.Timestamp != "" {
 				o["timestamp"] = w.Timestamp
@@ -1121,6 +1292,7 @@ func (f *claudeFile) parse(agent *model.Agent, s *model.Snapshot, links map[stri
 			}
 			return nil
 		default:
+			f.seenAny = true
 			if w.Timestamp != "" {
 				if first := when(w.Timestamp); !first.IsZero() && (after.IsZero() || !first.Before(after)) && (f.created.IsZero() || first.Before(f.created)) {
 					f.created = first
@@ -1204,8 +1376,46 @@ func (f *claudeFile) noteRuleReread(result object, at time.Time) {
 	}
 }
 
+func (f *claudeFile) clearAsk(agent *model.Agent, stamp time.Time) {
+	if agent != nil && agent.Ask != nil && agent.Ask.At.After(stamp) {
+		return
+	}
+	if agent != nil {
+		agent.Ask = nil
+	}
+	if len(f.asks) > 0 {
+		f.asks = map[string]bool{}
+	}
+}
+
+func claudeSubagentResultStatus(status string, failed bool) model.Status {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "killed", "stopped", "aborted", "cancelled", "canceled":
+		return model.Stopped
+	case "failed", "error":
+		return model.Failed
+	case "completed":
+		if !failed {
+			return model.Complete
+		}
+		return model.Failed
+	case "async_launched":
+		if !failed {
+			return model.Active
+		}
+		return model.Failed
+	}
+	if failed {
+		return model.Failed
+	}
+	return ""
+}
+
 // applyRecord is shared by native history and the exact per-execution stream.
 func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot, links map[string]string, after time.Time) {
+	if !claudePlanOwner(agent, o) {
+		return
+	}
 	toolTitles := f.toolTitles
 	taskUpdates := f.taskUpdates
 	first := claudeRecordTime(o)
@@ -1284,10 +1494,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 						agent.Task = promptTitle(p.text)
 					}
 				} else {
-					if agent.Ask != nil && !agent.Ask.At.After(stamp) {
-						agent.Ask = nil
-					}
-					f.asks = map[string]bool{}
+					f.clearAsk(agent, stamp)
 				}
 				agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "user", Text: p.text, NativeID: nativeID})
 			} else {
@@ -1341,6 +1548,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		case "turn_duration":
 			// Written after every interactive turn, also right after an API
 			// error: it completes a running turn and never hides a failure.
+			f.clearAsk(agent, stamp)
 			if agent.ParentID == "" && agent.Status == model.Active {
 				model.SetAgentStatus(agent, model.Done, stamp)
 			}
@@ -1355,6 +1563,9 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		case "model_fallback":
 			// --fallback-model (FT150-01): the request went to the next model.
 			agent.Fallback = model.ModelFallback{From: str(o["originalModel"]), To: str(o["fallbackModel"]), Trigger: str(o["trigger"]), At: stamp}
+			if agent.Status != model.Active {
+				model.SetAgentStatus(agent, model.Active, stamp)
+			}
 		case "scheduled_task_fire":
 			agent.Wakeup = nil
 			model.SetAgentStatus(agent, model.Active, stamp)
@@ -1366,6 +1577,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			limit, _ := o["maxRetries"].(float64)
 			if limit > 0 && attempt >= limit {
 				text := firstNonEmpty(str(nested(o["error"], "message")), "请求重试次数用尽")
+				f.clearAsk(agent, stamp)
 				claudeFail(agent, stamp, classifyAPIError("", text, stamp, true), text)
 			}
 		}
@@ -1411,10 +1623,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 				agent.Task = promptTitle(text)
 			}
 		} else {
-			if agent.Ask != nil && !agent.Ask.At.After(stamp) {
-				agent.Ask = nil
-			}
-			f.asks = map[string]bool{}
+			f.clearAsk(agent, stamp)
 		}
 		agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "user", Text: text, NativeID: nativeID})
 		model.SetAgentStatus(agent, model.Active, stamp)
@@ -1446,6 +1655,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			agent.Task = promptTitle(text)
 		}
 	}
+	asked := false
 	for _, chunk := range arr(content) {
 		c := obj(chunk)
 		switch str(c["type"]) {
@@ -1503,6 +1713,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 					ask.ID = str(c["id"])
 					agent.Ask = ask
 					f.asks[str(c["id"])] = true
+					asked = true
 				}
 			}
 			if name == "Agent" || name == "Task" {
@@ -1619,7 +1830,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			}
 			delete(f.dispatchCalls, callID)
 			delete(f.shellCalls, callID)
-			f.workflowStarted(callID, result, c["content"], stamp)
+			f.workflowStarted(callID, failed, result, c["content"], stamp)
 			if cli := f.launchCalls[callID]; cli != "" {
 				delete(f.launchCalls, callID)
 				output := claudeJoinNonEmpty("\n", claudeToolResultText(c["content"]), claudeLazyStr(result["stdout"]))
@@ -1640,44 +1851,43 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			if childID == "" {
 				childID = str(result["agent_id"])
 			}
+			childStatus := claudeSubagentResultStatus(str(result["status"]), failed)
 			if s != nil {
 				for i := range s.Tasks {
 					t := &s.Tasks[i]
-					if len(t.Entries) == 0 || t.Entries[0].Text != str(c["tool_use_id"]) {
+					if len(t.Entries) == 0 || t.Entries[0].Text != callID {
 						continue
 					}
 					if childID != "" {
 						t.Owner = childID
 					}
-					if bad, _ := c["is_error"].(bool); bad {
-						model.SetTaskStatus(t, model.Failed, stamp)
-					} else if str(result["status"]) == "completed" {
-						model.SetTaskStatus(t, model.Complete, stamp)
+					if childStatus.Ended() {
+						model.SetTaskStatus(t, childStatus, stamp)
 					}
 				}
 			}
 			if childID != "" {
-				title := toolTitles[str(c["tool_use_id"])]
+				title := toolTitles[callID]
 				if links != nil {
 					links[childID] = title
 				}
-				if str(result["status"]) == "async_launched" {
+				if childStatus == model.Active {
 					if f.asyncAgents == nil {
 						f.asyncAgents = map[string]bool{}
 					}
 					f.asyncAgents[childID] = true
 				}
-				if s != nil {
+				if s != nil && childID != agent.ID {
 					child := agentByID(s, childID)
 					if child == nil {
 						s.Agents = append(s.Agents, model.Agent{ID: childID, ParentID: agent.ID, Name: title, Kind: "subagent", Status: model.Unknown, Task: title})
 						child = &s.Agents[len(s.Agents)-1]
 					}
-					if str(result["status"]) == "completed" {
-						model.SetAgentStatus(child, model.Complete, stamp)
-					}
-					if str(result["status"]) == "async_launched" {
-						model.SetAgentStatus(child, model.Active, stamp)
+					if childStatus != "" {
+						model.SetAgentStatus(child, childStatus, stamp)
+						if child.Status.Ended() && child.Ask != nil && !child.Ask.At.After(child.StatusAt) {
+							child.Ask = nil
+						}
 					}
 				}
 			}
@@ -1694,13 +1904,11 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			if agent.Status == model.Done && agent.StatusAt.Equal(stamp) {
 				agent.Interrupted = true
 			}
-			if agent.Ask != nil && !agent.Ask.At.After(stamp) {
-				agent.Ask = nil
-			}
-			f.asks = map[string]bool{}
+			f.clearAsk(agent, stamp)
 		case started:
 			// A text prompt, one with images (an array content), or a
 			// harness-triggered turn (scheduled wakeup, peer, teammate/agent).
+			f.clearAsk(agent, stamp)
 			model.SetAgentStatus(agent, model.Active, stamp)
 			f.replied = false
 		}
@@ -1708,13 +1916,18 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		// Claude Code records a failed model call (429/503, a cut-off
 		// stream) as a synthetic assistant message and ends the turn.
 		// The record's "error" is the kind StopFailure reports too.
+		f.clearAsk(agent, stamp)
 		text := contentText(content)
 		claudeFail(agent, stamp, classifyAPIError(str(o["error"]), text, stamp, true), text)
 	case str(message["stop_reason"]) == "refusal":
+		f.clearAsk(agent, stamp)
 		claudeFail(agent, stamp, policyRefusal, firstNonEmpty(contentText(content), "模型拒绝了这次请求"))
 	case claudeTurnEnd(str(message["stop_reason"])):
 		// An assistant turn ended; a subagent can receive another prompt, so
 		// only a parent's completion result or native Stop hook completes it.
+		if !asked {
+			f.clearAsk(agent, stamp)
+		}
 		model.SetAgentStatus(agent, model.Done, stamp)
 	}
 }

@@ -69,6 +69,7 @@ setChatDelivery(deliver);
 const agentName = displayName;
 const queuedOf = (run) => app.agents.get(run)?.queued || 0;
 const historyOf = (run) => app.agents.get(run)?.nativeHistory || 0;
+const unknownOf = (run) => app.agents.get(run)?.nativeUnknown || 0;
 const historyErrorOf = (run) => app.agents.get(run)?.nativeSourcesError || '';
 
 // deliver({terminal? | run? | ctx?, text, submit?, source?, when?, focus?})
@@ -89,7 +90,10 @@ const historyErrorOf = (run) => app.agents.get(run)?.nativeSourcesError || '';
 // duplicate check, how long it may wait for an unknown link, and a cancel.
 export async function deliver({ terminal, run, ctx, text, submit = false, source = '', when = 'auto', notBefore = null, readonly = false, focus = true, notify = true, attempt = '', waitLink = 0, signal = null, onDispatch = null, valid = () => true, hostID = activeHostID(), target = null } = {}) {
   const hostApi = apiFor(hostID);
-  const t = target ? { terminal, run: target.run || null } : M.resolveTarget({ terminal, run, ctx: ctx ?? app.ui.ctx }, { terms: app.terms, agents: app.agents, pick: targetTerminal });
+  const pane = !target && terminal ? paneOf(terminal, hostID) : null;
+  const t = target ? { terminal, run: target.run || null }
+    : pane?.floating ? { terminal, run: run || pane.agent?.run || null }
+    : M.resolveTarget({ terminal, run, ctx: ctx ?? app.ui.ctx }, { terms: app.terms, agents: app.agents, pick: targetTerminal });
   if (t.error) { toast(t.error, 'warn'); return { ok: false, notSent: true, error: t.error }; }
   const p = paneOf(t.terminal, hostID);
   const cwd = p?.info.cwdNow || p?.info.cwd || app.terms.get(t.terminal)?.cwdNow || app.terms.get(t.terminal)?.cwd || '';
@@ -101,16 +105,27 @@ export async function deliver({ terminal, run, ctx, text, submit = false, source
   };
   if (!t.run) {
     const manual = !!target || !!(p?.isAgentPane || app.terms.get(t.terminal)?.unmanaged?.engine);
+    const name = p?.info?.title || '终端';
+    const unsupportedMode = notBefore ? '稍后发送' : when === 'queue' ? '排队发送' : when === 'interrupt' ? '打断并发送' : when === 'steer' ? '插话' : '';
+    if (unsupportedMode) {
+      const error = manual
+        ? `手动启动的 CLI 不支持「${unsupportedMode}」，消息未发送`
+        : `普通终端不支持「${unsupportedMode}」，消息未发送`;
+      if (notify) toast(error, 'warn');
+      return { ok: false, notSent: true, error, terminal: t.terminal, run: null, name };
+    }
+    const discussPrefix = M.DISCUSS_PREFIX || '只读调查，不修改文件。只回答，不执行修改或会改变外部状态的命令。';
+    const textBody = readonly ? discussPrefix + body : body;
     // A manual write can wait behind earlier terminal input. Check the caller
     // now and again in the queued callback immediately before its HTTP write.
-    if (manual && (!valid() || activeHostID() !== hostID)) return { ok: false, notSent: true, error: '已取消', terminal: t.terminal, run: null };
-    const sent = manual ? await quickSend(t.terminal, M.directPayload(body, { agent: true }), submit, { hostID, target, attempt, waitLink, onDispatch: dispatch, valid: () => valid() && activeHostID() === hostID }) : null;
-    const ok = manual ? sent.ok : await writeTo(t.terminal, M.directPayload(body, { bracketedMode: !!p?.bracketedMode, submit }));
+    if (manual && (!valid() || activeHostID() !== hostID)) return { ok: false, notSent: true, error: '已取消', terminal: t.terminal, run: null, name };
+    const sent = manual ? await quickSend(t.terminal, M.directPayload(textBody, { agent: true }), submit, { hostID, target, attempt, waitLink, onDispatch: dispatch, valid: () => valid() && activeHostID() === hostID }) : null;
+    const ok = manual ? sent.ok : await writeTo(t.terminal, M.directPayload(textBody, { bracketedMode: !!p?.bracketedMode, submit }));
     const unknown = manual ? M.isDeliveryUnknown(sent) : !ok;
     if (unknown && notify) toast(M.UNKNOWN_DELIVERY_MESSAGE, 'warn');
     else if (!ok && sent?.message && notify) toast(sent.message, 'warn');
     if (ok && focus && valid() && activeHostID() === hostID) focusTerminal(t.terminal);
-    return { ok: ok || unknown, delivered: ok, queued: false, unknown, notSent: !!sent?.notSent, status: sent?.status, code: sent?.code, attempt, hostID, target, error: unknown ? '' : sent?.cancelled ? '已取消' : sent?.message || '', note: sent?.message || '', ...(sent?.cancelled ? { cancelled: true } : {}), terminal: t.terminal, run: null, name: p?.info?.title || '终端' };
+    return { ok: ok || unknown, delivered: ok, queued: false, unknown, notSent: !!sent?.notSent, status: sent?.status, code: sent?.code, attempt, hostID, target, error: unknown ? '' : sent?.cancelled ? '已取消' : sent?.message || '', note: sent?.message || '', ...(sent?.cancelled ? { cancelled: true } : {}), terminal: t.terminal, run: null, name };
   }
   // FT34-04: an Agent handed to a fork asks once before taking a message.
   const name = agentName(t.run);
@@ -155,8 +170,9 @@ function setQueued(run, n, history = historyOf(run), error = historyErrorOf(run)
 
 // ---------- badges ----------
 function badge(run, { tabbable = true } = {}) {
-  const n = queuedOf(run), history = historyOf(run), error = historyErrorOf(run);
-  return h('button.dq-badge', { type: 'button', dataset: { run }, tabIndex: tabbable ? 0 : -1, title: '查看排队消息和只读的原生交接记录',
+  const n = queuedOf(run), history = historyOf(run), unknown = typeof unknownOf === 'function' ? unknownOf(run) : 0, error = historyErrorOf(run);
+  const quiet = !n && !error && !unknown;
+  return h('button.dq-badge', { type: 'button', dataset: { run, ...(quiet ? { quiet: '1' } : {}) }, tabIndex: tabbable ? 0 : -1, title: '查看排队消息和只读的原生交接记录',
     'aria-label': `${agentName(run)}：${M.queueLabel(n, history, error)}，打开消息状态`,
     onclick: (e) => { e.stopPropagation(); openQueue(run); }, onmousedown: (e) => e.stopPropagation() }, icon('send'), M.queueLabel(n, history, error));
 }
@@ -174,18 +190,25 @@ function render() {
     const run = p.agent?.run;
     const n = run ? queuedOf(run) : 0;
     const history = run ? historyOf(run) : 0;
+    const unknown = run && typeof unknownOf === 'function' ? unknownOf(run) : 0;
     const error = run ? historyErrorOf(run) : '';
     let b = head.querySelector('.dq-badge');
     if (!n && !history && !error) b?.remove();
-    else if (!b || b.dataset.run !== run || b.dataset.n !== `${n}:${history}:${error}`) {
+    else if (!b || b.dataset.run !== run || b.dataset.n !== `${n}:${history}:${unknown}:${error}`) {
       b?.remove();
       b = badge(run);
-      b.dataset.n = `${n}:${history}:${error}`;
+      b.dataset.n = `${n}:${history}:${unknown}:${error}`;
       head.insertBefore(b, head.querySelector('.acts'));
     }
     const acts = head.querySelector('.acts');
     let tg = acts?.querySelector('.dq-toggle');
-    if (!run) { tg?.remove(); continue; }
+    if (!run) {
+      tg?.remove();
+      if (composers.has(p.id)) closeComposer(p.id, { refocus: false });
+      const tag = discussTags.get(p);
+      if (tag) tag.hidden = true;
+      continue;
+    }
     if (acts && !tg) {
       tg = h('button.icon-btn.dq-toggle', { type: 'button', title: `消息输入框 (${shortcutOf('agentComposer')})：Enter 发送，Shift+Enter 换行`, 'aria-label': '打开消息输入框',
         onclick: () => toggleComposer(p.id) }, icon('edit'));
@@ -193,8 +216,17 @@ function render() {
       markDraft(p.id);
     }
     const previous = composers.get(p.id);
-    if (previous && !document.contains(previous.el)) toggleComposer(p.id, true, { focus: false, compact: previous.compact });
+    if (previous && previous.run !== run) closeComposer(p.id, { refocus: false });
+    else if (previous && !document.contains(previous.el)) toggleComposer(p.id, true, { focus: false, compact: previous.compact });
     else previous?.sync(); // its placeholder too (FT99-02 wake-up hint, FT75-01 steer)
+  }
+  for (const [id, c] of [...composers]) {
+    const p = paneOf(id);
+    if (p && p.agent?.run !== c.run) {
+      const tag = discussTags.get(p);
+      if (tag) tag.hidden = true;
+      closeComposer(id, { refocus: false });
+    }
   }
 }
 const renderSoon = soon(() => render());
@@ -235,6 +267,8 @@ export async function openQueue(run, { source = null } = {}) {
   let revision = 0, request = 0, detached = false;
   let reading = null, dirty = false, receipt = 0;
   let writeRevision = 0, writing = 0;
+  me._renderedKey = null; me._editingLi = null; me._deferredView = null; me._sendButtons = [];
+  const hasActiveEdit = () => !!(me._editingLi && me._editingLi._queueEditing && list.contains(me._editingLi));
   // A dialog owns its reads: its replacement must not join an older snapshot
   // through the API's global dedupe, even when transport cancellation is late.
   const reads = new AbortController();
@@ -249,8 +283,8 @@ export async function openQueue(run, { source = null } = {}) {
       receipt++;
       if (reading) dirty = true;
       if (okMsg) toast(v.item?.native ? M.nativeLabel(v.item) : M.isDeliveryUnknown(v) ? M.UNKNOWN_DELIVERY_MESSAGE : v.delivered === false && v.queue?.nativeHistory ? '交接状态已更新，请查看记录' : okMsg);
-      show(v.queue || v);
-    } catch (e) { if (current()) { if (M.isDeliveryUnknown(e)) toast(`${M.UNKNOWN_DELIVERY_MESSAGE}：${errorLine(e)}`, 'warn'); else toastError('', e); refresh(); } }
+      show(v.queue || v, { force: true });
+    } catch (e) { if (current()) { if (M.isDeliveryUnknown(e)) toast(`${M.UNKNOWN_DELIVERY_MESSAGE}：${errorLine(e)}`, 'warn'); else toastError('', e); if (!hasActiveEdit()) me._renderedKey = null; refresh(); } }
     finally { writing--; }
   };
   function refresh() {
@@ -274,7 +308,7 @@ export async function openQueue(run, { source = null } = {}) {
           } catch (e) {
             if (!current()) return;
             if (before !== receipt || mine !== request) dirty = true;
-            else if (!dirty) list.replaceChildren(h('li.dq-empty', errorView(e, '读取失败：')));
+            else if (!dirty && !hasActiveEdit()) { me._renderedKey = null; me._sendButtons = []; list.replaceChildren(h('li.dq-empty', errorView(e, '读取失败：'))); }
           }
         }
       } finally { reading = null; }
@@ -287,27 +321,76 @@ export async function openQueue(run, { source = null } = {}) {
   let blocked = '';
   function show(v) {
     if (!current()) return;
+    const { force = false } = arguments[1] || {};
     if (source) {
       v = M.nativeSourceView(v, source, ws);
-      if (!v) { list.replaceChildren(h('li.dq-empty', { role: 'alert' }, '原交接记录的来源已变化，请从当前会话重新打开')); return; }
+      if (!v) { me._renderedKey = null; me._sendButtons = []; list.replaceChildren(h('li.dq-empty', { role: 'alert' }, '原交接记录的来源已变化，请从当前会话重新打开')); return; }
     }
-    request++; revision++;
-    me.view = v;
     const counts = M.queueCounts(v, !!source);
-    if (!source) setQueued(run, counts.pending, counts.history, v.nativeSourcesError || '');
-    blocked = M.sendNowBlocked(v.state) || (v.items.some(it => it.deliveryUnknown || it.native && it.native.state !== 'accepted') ? '有接收结果未知的记录，请查看原会话；不会再次发送' : '');
-    if (me.flush) { me.flush.disabled = !!blocked || !v.items.some(it => !M.queuedActions(it).readonly); me.flush.title = blocked || '按顺序立即发送全部排队消息'; }
+    const waitingBlocked = M.sendNowBlocked(v.state);
+    const unknownItems = !source ? (v.items || []).filter(it => it.deliveryUnknown || it.native && it.native.state !== 'accepted') : [];
+    const unknownBlocked = unknownItems.length ? '有接收结果未知的记录，请查看原会话；不会再次发送' : '';
+    blocked = waitingBlocked || unknownBlocked;
+    if (!source) {
+      const card = app.agents.get(run);
+      if (card && (card.nativeUnknown || 0) !== unknownItems.length) {
+        card.nativeUnknown = unknownItems.length;
+        if (typeof render === 'function') render();
+      }
+      setQueued(run, counts.pending, counts.history, v.nativeSourcesError || '');
+    }
+    const pending = !source && v.items.some(it => !M.queuedActions(it).readonly);
+    if (me.flush) { me.flush.disabled = !!blocked || !pending; me.flush.title = blocked || '按顺序立即发送全部排队消息'; }
+    const acceptedIds = !source ? (v.items || []).filter(it => it.native?.state === 'accepted').map(it => it.id) : [];
+    if (me.clearNative) { me.clearNative.hidden = !acceptedIds.length; me.clearNative.disabled = !acceptedIds.length; me.clearNative.title = '隐藏所有 Codex 已接收的只读记录；不会撤回已发送给 Codex 的消息'; }
+    for (const sb of me._sendButtons || []) {
+      sb.btn.disabled = !!blocked;
+      sb.btn.title = blocked || sb.sendTitle;
+    }
     const term = app.agents.get(run)?.terminal;
     // FT16-02: a closed or exited Agent delivers nothing; resuming its
     // session moves the messages to the new run.
     const out = M.pastedOutNote(v.pastedOut, Date.now());
-    const pending = !source && v.items.some(it => !M.queuedActions(it).readonly);
     const reason = v.hold || v.notice || (pending ? '马上送达' : '交接记录只供查看；移除记录不会撤回已输入或可能已输入的消息');
     // Keep the current wait reason first, with a distinct delivery notice after it.
     hold.replaceChildren(out ? h('span.dq-out', out) : '', out && v.items.length ? ' · ' : '', v.items.length ? reason : (v.notice || ''),
       v.items.length && v.notice && v.notice !== reason ? ` · ${v.notice}` : '',
-      blocked && pending && term ? h('button.dq-last-act.dq-answer', { type: 'button', onclick: () => { me.close?.(); focusTerminal(term); } }, '去回答') : '',
+      waitingBlocked && pending && term ? h('button.dq-last-act.dq-answer', { type: 'button', onclick: () => { me.close?.(); focusTerminal(term); } }, '去回答') : '',
+      !waitingBlocked && unknownItems.length && term ? h('button.dq-last-act.dq-inspect-term', { type: 'button', onclick: () => { me.close?.(); focusTerminal(term); } }, '查看终端') : '',
+      unknownItems.length && pending ? h('button.dq-last-act.dq-clear-unknown', { type: 'button', onclick: async () => {
+        if (typeof writing === 'number' && writing) return;
+        if (me._deferredView || !me.view) { toast('排队列表正在编辑或有未应用更新，请先完成或取消编辑后再操作', 'warn'); return; }
+        const snapView = me.view;
+        const snapWrite = typeof writeRevision === 'number' ? writeRevision : 0;
+        const targets = (snapView.items || []).filter(it => it.deliveryUnknown || it.native && it.native.state !== 'accepted');
+        if (!targets.length) return;
+        const body = `仅移除这 ${targets.length} 条接收结果未知的 Argo 记录；不会撤回已输入或可能已输入的消息，也不会重新发送它们。移除后其余排队消息可继续发送。`;
+        if (!await confirmDialog('移除未知记录并继续？', body, { ok: '移除未知记录' })) return;
+        if (!current() || (typeof writing === 'number' && writing) || (typeof writeRevision === 'number' && writeRevision !== snapWrite) || me.view !== snapView || me._deferredView) {
+          toast('消息状态已变化，未移除记录；请确认后重试', 'warn');
+          return;
+        }
+        await act(async () => {
+          let latest = snapView;
+          for (const u of targets) {
+            latest = u.native ? await hostApi.hideNativeQueued(run, u.id) : await hostApi.withdrawQueued(run, u.id);
+          }
+          return latest;
+        }, '已移除未知记录；不会撤回已发消息，其余排队消息可继续发送');
+      } }, '已核对，移除未知记录并继续') : '',
       v.ended && pending ? h('button.dq-last-act.dq-resume', { type: 'button', title: '续接这个 Agent 的会话，排队消息随它移过去', onclick: () => { me.close?.(); resumeRun(run); } }, '续接并送达') : '');
+    const key = typeof M.queueListKey === 'function' ? M.queueListKey(v) : null;
+    if (!force && typeof hasActiveEdit === 'function' && hasActiveEdit()) {
+      me._deferredView = key !== null && key === me._renderedKey ? null : v;
+      return;
+    }
+    if (!force && key !== null && key === me._renderedKey) return;
+    request++; revision++;
+    me.view = v;
+    me._renderedKey = key;
+    me._deferredView = null;
+    me._editingLi = null;
+    me._sendButtons = [];
     const later = (v.later || []).map(laterItem);
     const earlier = (v.nativeSources || []).map(ref => h('li.dq-item.dq-native-source',
       h('div.dq-meta', `续接前交接 ${ref.nativeHistory} 条 · ${ref.sourceRun}`),
@@ -376,8 +459,10 @@ export async function openQueue(run, { source = null } = {}) {
     const native = !!it.native, label = native ? M.nativeLabel(it) : '终端接收结果未知', rev = revision, write = writeRevision;
     const status = full => (native ? full.native?.note : full.deliveryUnknown) || '请查看原会话';
     const note = h('p.dq-hold', status(it));
-    const removal = native ? '仅隐藏这条 Argo 记录；不会撤回已经或可能交给 Codex 的消息。'
-      : '仅移除这条 Argo 记录；不会撤回已输入或可能已输入原终端的消息，也不会再次发送。';
+    const unknown = !native || it.native.state !== 'accepted';
+    const removal = (native ? '仅隐藏这条 Argo 记录；不会撤回已经或可能交给 Codex 的消息。'
+      : '仅移除这条 Argo 记录；不会撤回已输入或可能已输入原终端的消息，也不会再次发送。')
+      + (unknown ? '移除后其余排队消息可继续发送。' : '');
     let li;
     li = h('li.dq-item.dq-native',
       h('div.dq-meta', h('strong', label), it.source ? h('span.dq-src', M.sourceLabel(it.source)) : null),
@@ -408,9 +493,11 @@ export async function openQueue(run, { source = null } = {}) {
       ? h(auto.jump ? 'button.dq-src.dq-origin' : 'span.dq-src.dq-origin', { type: auto.jump ? 'button' : undefined, title: auto.title, onclick: auto.jump ? () => openOrigin(auto.jump) : undefined }, auto.text)
       : it.source ? h('span.dq-src', M.sourceLabel(it.source)) : null;
     const meta = h('div.dq-meta', it.parked ? h('span.dq-parked', { title: '这条在打断前排队，会话随后被清空（/clear）：不会自动送进新会话，要送就点「立即发送」，不要就撤回' }, '会话已清空，不会自动送出') : null, a.mark ? h('span.dq-pasted', a.mark) : null, src, it.submit ? h('span.dq-enter', { title: '送达后按回车提交' }, '发送后回车') : h('span', '只粘贴，不回车'));
+    const sendBtn = h('button.btn.sm.dq-send-now', { type: 'button', disabled: !!blocked, title: blocked || a.sendTitle, onclick: () => { if (actionable() && !blocked) return act(() => hostApi.sendQueued(run, it.id), '已发送'); } }, a.send);
+    (me._sendButtons ||= []).push({ btn: sendBtn, sendTitle: a.sendTitle });
     li = h('li.dq-item', text, meta,
       h('div.dq-acts',
-        h('button.btn.sm.dq-send-now', { type: 'button', disabled: !!blocked, title: blocked || a.sendTitle, onclick: () => { if (actionable() && !blocked) return act(() => hostApi.sendQueued(run, it.id), '已发送'); } }, a.send),
+        sendBtn,
         a.editable ? h('button.btn.sm', { type: 'button', onclick: () => edit() }, '编辑') : null,
         i > 0 && !me.view.items.some(x => x.deliveryUnknown || x.native && x.native.state !== 'accepted') && !M.queuedActions(me.view.items[i - 1]).readonly ? h('button.btn.sm', { type: 'button', 'aria-label': '上移', title: '上移', onclick: () => { if (!actionable() || blocked) return; const o = [...order]; [o[i - 1], o[i]] = [o[i], o[i - 1]]; act(() => hostApi.reorderQueue(run, o)); } }, '↑') : null,
         i < order.length - 1 && !me.view.items.some(x => x.deliveryUnknown || x.native && x.native.state !== 'accepted') && !M.queuedActions(me.view.items[i + 1]).readonly ? h('button.btn.sm', { type: 'button', 'aria-label': '下移', title: '下移', onclick: () => { if (!actionable() || blocked) return; const o = [...order]; [o[i + 1], o[i]] = [o[i], o[i + 1]]; act(() => hostApi.reorderQueue(run, o)); } }, '↓') : null,
@@ -423,18 +510,30 @@ export async function openQueue(run, { source = null } = {}) {
       catch (e) { if (rowCurrent(li, rev)) toastError('读取全文失败：', e); return; }
       if (!rowCurrent(li, rev) || li._queueEditing || !M.queuedActions(full).editable || full.deliveryUnknown) return;
       li._queueEditing = true;
+      me._editingLi = li;
       const ta = h('textarea.text.dq-edit', { 'aria-label': '编辑排队消息', rows: Math.min(12, Math.max(3, full.text.split('\n').length)) });
       ta.value = full.text;
       const enter = h('input', { type: 'checkbox', checked: full.submit });
       li.replaceChildren(ta, h('label.dq-check', enter, '送达后按回车'),
         h('div.dq-acts',
-          h('button.btn.sm.primary', { type: 'button', onclick: () => { if (rowCurrent(li, rev)) act(() => hostApi.editQueued(run, it.id, { text: ta.value, submit: enter.checked })); } }, '保存'),
-          h('button.btn.sm', { type: 'button', onclick: () => refresh() }, '取消')));
+          h('button.btn.sm.primary', { type: 'button', onclick: () => { if (current() && !writing && list.contains(li) && li._queueEditing) act(() => hostApi.editQueued(run, it.id, { text: ta.value, submit: enter.checked })); } }, '保存'),
+          h('button.btn.sm', { type: 'button', onclick: () => {
+            li._queueEditing = false;
+            if (me._editingLi === li) me._editingLi = null;
+            const next = me._deferredView || me.view;
+            me._deferredView = null;
+            if (next) show(next, { force: true });
+            else refresh();
+          } }, '取消')));
       ta.focus();
     }
     return li;
   }
-  const onAgents = () => { if (dialog === me) refresh(); };
+  const onAgents = (d) => {
+    if (d?.hostID && d.hostID !== hostID) return;
+    if (d?.wsID && d.wsID !== ws) return;
+    if (dialog === me) refresh();
+  };
   const offAgents = bus.on('agents', onAgents);
   const leave = () => { detach(); me.close?.(); };
   const offHost = bus.on('host', leave), offWorkspace = bus.on('workspace', leave);
@@ -444,18 +543,39 @@ export async function openQueue(run, { source = null } = {}) {
     onDispose: detach,
     init: (ctl) => {
       me.close = () => ctl.close(null);
-      me.flush = [...ctl.box.querySelectorAll('footer .btn')].find((b) => b.textContent === '全部立即发送') || null;
+      const footerBtns = [...ctl.box.querySelectorAll('footer .btn')];
+      me.flush = footerBtns.find((b) => b.textContent === '全部立即发送') || null;
+      me.clearNative = footerBtns.find((b) => b.textContent === '清除已接收记录') || null;
+      if (me.clearNative) { me.clearNative.hidden = true; me.clearNative.disabled = true; }
       refresh();
     },
     buttons: [
       // AG-16: asks first; only the messages it named are withdrawn.
       ...(source ? [] : [{ label: '清空', danger: true, onClick: async () => {
         const v = me.view;
+        if (me._deferredView) { toast('排队列表正在编辑或有未应用更新，请先完成或取消编辑后再清空', 'warn'); return false; }
         const ids = [...(v?.items || []).filter(it => !M.queuedActions(it).readonly), ...(v?.later || [])].map((x) => x.id);
         if (!ids.length) return false;
         if (await confirmDialog('清空排队消息？', M.clearQuestion(v), { ok: '清空', danger: true })) {
-          if (!current() || writing || me.view !== v) return false;
+          if (!current() || writing) return false;
+          if (me._deferredView || me.view !== v) { toast('排队消息已变化，未清空；请确认后再试', 'warn'); return false; }
           await act(() => hostApi.clearQueue(run, ids), '已清空');
+        }
+        return false;
+      } },
+      { label: '清除已接收记录', onClick: async () => {
+        if (writing) return false;
+        const v = me.view;
+        if (me._deferredView || !v) { toast('排队列表正在编辑或有未应用更新，请先完成或取消编辑后再清除', 'warn'); return false; }
+        const ids = (v.items || []).filter(it => it.native?.state === 'accepted').map(it => it.id);
+        if (!ids.length) return false;
+        const snapWrite = writeRevision;
+        if (await confirmDialog('清除已接收记录？', `隐藏这 ${ids.length} 条 Codex 已接收的 Argo 记录？不会撤回已发送给 Codex 的消息。`, { ok: '清除记录' })) {
+          if (!current() || writing || writeRevision !== snapWrite || me.view !== v || me._deferredView) {
+            toast('消息状态已变化，未清除记录；请确认后重试', 'warn');
+            return false;
+          }
+          await act(() => hostApi.hideNativeAccepted(run, ids), '已清除已接收的 Argo 记录；Codex 消息未撤回');
         }
         return false;
       } },
@@ -597,13 +717,24 @@ function setDiscussOn(run, on) {
     if (box) box.checked = on;
   }
 }
+function paintDiscussTag(pane) {
+  const tag = discussTags.get(pane);
+  if (!tag) return;
+  tag.hidden = !pane.agent || !discussOn(pane.agent.run);
+}
 paneChips.push((pane) => {
   if (!pane.agent) return null;
   const tag = h('span.dq-discuss-tag', { hidden: !discussOn(pane.agent.run), title: '「只讨论」开着：每条消息都请 Agent 只回答、先别动手；在输入框里关掉' }, '讨论中');
   discussTags.set(pane, tag);
+  pane.onHeadUpdate?.(() => paintDiscussTag(pane));
   return tag;
 });
-window.addEventListener('storage', (e) => { if (e.key && e.key === discussStore.key) discussStore = { key: e.key, set: M.loadDiscuss(localStore, e.key) }; });
+window.addEventListener('storage', (e) => {
+  if (e.key && e.key === discussStore.key) {
+    discussStore = { key: e.key, set: M.loadDiscuss(localStore, e.key) };
+    for (const p of allPanes()) paintDiscussTag(p);
+  }
+});
 // ---------- image chips (FT22-01) ----------
 // Pasted and dropped images wait as chips (thumbnail, name, size, ×) on the
 // reference chips' line, kept per terminal like the draft; a send appends
@@ -897,6 +1028,7 @@ function composer(p, compact) {
   const id = p.id;
   const owner = imageOwner(id, hostID);
   const run = p.agent.run;
+  const engine = p.agent.engine;
   const ws = p.ws;
   const draftKey = M.draftKey(hostIdentity());
   const draftOwner = { terminal: id, hostID, run, ws, key: draftKey };
@@ -908,13 +1040,14 @@ function composer(p, compact) {
   }
   const currentSendOwner = () => currentImageOwner(owner) && owner.composer === state;
   const cli = cliLabel(p.agent.profile);
+  const agentActive = () => p.agent?.run === run && paneOf(id, hostID)?.agent?.run === run;
   const title = p.label();
   const target = title && title !== cli ? `${title} · ${cli}` : cli;
   const lb = h('ul.dq-complete', { role: 'listbox', id: `dq-lb-${id}`, hidden: true, 'aria-label': '文件补全' });
   // One bordered box: the reference chip sits on the first line, the close
   // button in its top-right corner, and the textarea fills the rest.
   const ta = h('textarea.dq-input', {
-    rows: '1', placeholder: wakeupPlaceholder(app.agents.get(run)) || M.composerPlaceholder(app.agents.get(run)?.state, p.agent.engine, title && title !== cli ? title : cli, isMac),
+    rows: '1', placeholder: wakeupPlaceholder(app.agents.get(run)) || M.composerPlaceholder(app.agents.get(run)?.state, p.agent?.engine || engine, title && title !== cli ? title : cli, isMac),
     title: `发给 ${target}`,
     'aria-label': `给 ${target} 的消息`, 'aria-autocomplete': 'list', 'aria-controls': lb.id, 'aria-expanded': 'false', spellcheck: 'false',
   });
@@ -925,7 +1058,7 @@ function composer(p, compact) {
   const lastTime = h('time.dq-last-time');
   const lastText = h('span.dq-last-text');
   const lastRef = h('span.dq-last-ref', { hidden: true });
-  const lastQueue = h('button.dq-last-act.dq-queue-open', { type: 'button', hidden: true, title: '查看排队的消息', 'aria-label': `查看 ${target} 的排队消息`, onclick: () => openQueue(run) }, '查看队列');
+  const lastQueue = h('button.dq-last-act.dq-queue-open', { type: 'button', hidden: true, title: '查看排队的消息', 'aria-label': `查看 ${target} 的排队消息`, onclick: () => { const targetRun = state.lastView?.queueRun ?? run; if (targetRun) openQueue(targetRun); } }, '查看队列');
   const lastRetry = h('button.dq-last-act.dq-retry', { type: 'button', hidden: true, title: '重试发送这条消息', 'aria-label': '重试发送这条消息', onclick: () => retry() }, '重试');
   const lastWithdraw = h('button.dq-last-act.dq-withdraw', { type: 'button', hidden: true, title: '撤回这条排队消息，原文回到输入框', 'aria-label': '撤回这条排队消息', onclick: () => withdraw() }, '撤回');
   const lastCancel = h('button.dq-last-act.dq-cancel', { type: 'button', hidden: true, title: '不等连接恢复，取消这次发送（原文保留）', 'aria-label': '取消发送', onclick: () => state.attempt?.wait?.abort() }, '取消');
@@ -1066,7 +1199,7 @@ function composer(p, compact) {
       if (answerTo.hidden !== !ans) { answerTo.hidden = !ans; p.refit?.(); }
     }
     // FT99-02: a wake-up the Agent waits for is said first (it never blocks a message).
-    const ph = wakeupPlaceholder(card) || M.composerPlaceholder(card?.state, p.agent.engine, title && title !== cli ? title : cli, isMac);
+    const ph = wakeupPlaceholder(card) || M.composerPlaceholder(card?.state, p.agent?.engine || engine, title && title !== cli ? title : cli, isMac);
     if (ta.placeholder !== ph) ta.placeholder = ph;
     const c = coldSend(card);
     const showCold = !!c && coldUsed.get(run) !== c.key;
@@ -1076,7 +1209,7 @@ function composer(p, compact) {
       coldText.textContent = c.text;
       cold.title = c.title;
     }
-    const v = M.interjectActions(card?.state, p.agent.engine);
+    const v = M.interjectActions(card?.state, p.agent?.engine || engine);
     for (const [b, a] of [[nowBtn, v.now], [interruptBtn, v.interrupt]]) {
       if (b.hidden !== !v.show) b.hidden = !v.show;
       b.disabled = state.sending || a.disabled;
@@ -1085,7 +1218,8 @@ function composer(p, compact) {
   }
   // 「插话」: steer for Claude, now for other CLIs; offered only while it works.
   function interject() {
-    const v = M.interjectActions(app.agents.get(run)?.state, p.agent.engine).now;
+    if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
+    const v = M.interjectActions(app.agents.get(run)?.state, p.agent?.engine || engine).now;
     if (v.disabled) { notice.textContent = v.title; notice.dataset.kind = 'warn'; return; }
     send(v.when);
   }
@@ -1102,10 +1236,11 @@ function composer(p, compact) {
   }
   const setBusy = (busy) => { state.sending = busy; state.view?.busy(busy); };
   function laterMenu() {
+    if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
     const now = Date.now();
     const pick = (at) => { if (at) send('queue', at); };
     const items = M.laterChoices(now, quotaResetAt(app.agents.get(run)?.usage, now)).map((c) => ({ label: c.label, sub: c.sub, title: c.title, disabled: !c.at, onClick: () => pick(c.at) }));
-    const v = M.interjectActions(app.agents.get(run)?.state, p.agent.engine).now;
+    const v = M.interjectActions(app.agents.get(run)?.state, p.agent?.engine || engine).now;
     items.unshift({ label: '插话', key: steerKey, disabled: v.disabled || v.when !== 'steer', title: v.when !== 'steer' ? '「插话」只用于 Claude Code' : v.title, onClick: () => interject() }, '-', { header: '稍后发送' });
     items.splice(5, 0, { label: '指定时间…', onClick: async () => {
       const v = await promptDialog('稍后发送', { label: '发送时间（HH:MM，已过的时间算明天）', placeholder: '07:00', validate: (x) => (M.parseLaterTime(x, Date.now()) ? '' : '请输入 00:00–23:59 之间的时间') });
@@ -1135,7 +1270,7 @@ function composer(p, compact) {
     lastRef.title = attached;
     // A multi-send lists its queues per target (multisend.js), and its
     // retry says who it goes to (FT102-02).
-    lastQueue.hidden = !['queued', 'native', 'unknown'].includes(lastView.kind) || !!lastView.multi;
+    lastQueue.hidden = !['queued', 'native', 'unknown'].includes(lastView.kind) || !!lastView.multi || lastView.queueRun === null;
     lastWithdraw.hidden = lastView.kind !== 'queued' || !state.attempt?.item;
     lastRetry.hidden = lastView.kind !== 'failed';
     lastRetry.textContent = lastView.retry || '重试';
@@ -1153,6 +1288,7 @@ function composer(p, compact) {
     return true;
   }
   async function send(when, notBefore = null, submit = true) {
+    if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
     if (!currentSendOwner() || waitForImages()) return;
     const text = ta.value;
     // FT76-03: Enter answers the question the Agent waits on (⌘Enter still
@@ -1198,6 +1334,7 @@ function composer(p, compact) {
     if (runs.length === 1 && runs[0] === run) {
       setBusy(true);
       const go = await resume.gate(text).finally(() => { setBusy(false); });
+      if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
       if (!go || !currentSendOwner()) return;
     }
     // A paste may have started while the resume confirmation was open.
@@ -1218,8 +1355,10 @@ function composer(p, compact) {
     try {
       const pinTexts = await preparePins(pins);
       prepared = await prepareCodeContext(id, entry);
+      if (!agentActive()) { finishCodeContext(prepared, false); closeComposer(id, { refocus: false }); return; }
       const body = withCodeContext(M.withImages(text, images), joinCodeContexts([...pinTexts, prepared?.text]));
-      const picker = !!M.slashOf(await slashTable(p.agent.engine), text)?.picker;
+      const picker = !!M.slashOf(await slashTable(p.agent?.engine || engine), text)?.picker;
+      if (!agentActive()) { finishCodeContext(prepared, false); closeComposer(id, { refocus: false }); return; }
       // FT136-01: another target reads the dropped files and the ⌘L
       // reference from its own directory (multisend-model mapPath), with the
       // code text when its CLI cannot open the file itself.
@@ -1270,15 +1409,16 @@ function composer(p, compact) {
       if (!r.ok) { failed(r.error); return; }
       // delivered means both the paste and its Enter reached the PTY.
       a.item = r.queued ? r.item : null;
-      if (r.native) showLast({ kind: 'native', state: M.nativeLabel(r.item), title: r.native.note || '' });
-      else if (r.unknown) showLast({ kind: 'unknown', state: M.UNKNOWN_DELIVERY_MESSAGE, title: r.item?.deliveryUnknown || '' });
-      else if (a.notBefore) showLast({ kind: 'queued', state: `已定时 · ${M.laterText(a.notBefore)}` });
-      else if (r.pasted) showLast({ kind: 'pasted', state: r.note });
-      else if (r.steered) { a.steerId = r.item?.id || null; showLast({ kind: 'steered', state: '已插话，等它下一步看到' }); }
-      else if (r.delivered && a.picker) { focusTerminal(id); showLast({ kind: 'delivered', state: '已发送，在终端里选' }); } // FT118-01
-      else if (r.delivered) showLast({ kind: 'delivered', state: '已送达' });
-      else if (r.queued) showLast({ kind: 'queued', state: (r.note || `已排队${r.position ? `（第 ${r.position} 条）` : ''}`) + (a.picker ? '；送达后在终端里选' : '') });
-      else showLast({ kind: 'delivered', state: '已发送' });
+      const queueRun = r.run || null;
+      if (r.native) showLast({ kind: 'native', state: M.nativeLabel(r.item), title: r.native.note || '', queueRun });
+      else if (r.unknown) showLast({ kind: 'unknown', state: M.UNKNOWN_DELIVERY_MESSAGE, title: r.item?.deliveryUnknown || r.note || '', queueRun });
+      else if (a.notBefore) showLast({ kind: 'queued', state: `已定时 · ${M.laterText(a.notBefore)}`, queueRun });
+      else if (r.pasted) showLast({ kind: 'pasted', state: r.note, queueRun });
+      else if (r.steered) { a.steerId = r.item?.id || null; showLast({ kind: 'steered', state: '已插话，等它下一步看到', queueRun }); }
+      else if (r.delivered && a.picker) { focusTerminal(id); showLast({ kind: 'delivered', state: '已发送，在终端里选', queueRun }); } // FT118-01
+      else if (r.delivered) showLast({ kind: 'delivered', state: '已送达', queueRun });
+      else if (r.queued) showLast({ kind: 'queued', state: (r.note || `已排队${r.position ? `（第 ${r.position} 条）` : ''}`) + (a.picker ? '；送达后在终端里选' : ''), queueRun });
+      else showLast({ kind: 'delivered', state: '已发送', queueRun });
     } catch (e) {
       finishCodeContext(a.prepared, false);
       if ([...a.done.values()].some(M.isDeliveryUnknown)) showLast({ kind: 'unknown', state: M.UNKNOWN_DELIVERY_MESSAGE, title: errorLine(e) });
@@ -1290,6 +1430,7 @@ function composer(p, compact) {
   // draft as it was; a failed send leaves the short note, whose retry does not
   // upload again. The draft is read-only while it uploads.
   async function sendAsFile() {
+    if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
     if (state.sending) return;
     const text = ta.value, s = M.textSize(text);
     if (s.bytes <= M.TEXT_MAX) { showSize(); return; }
@@ -1307,6 +1448,7 @@ function composer(p, compact) {
       notice.dataset.kind = 'err';
       return;
     } finally { setBusy(false); asFile.disabled = false; ta.readOnly = false; }
+    if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
     if (ta.value !== text) {
       // Changed while uploading (another add-on wrote the draft): keep it.
       notice.textContent = `已存为附件，但正文在上传时改了，没有发送：${path}`;
@@ -1377,7 +1519,7 @@ function composer(p, compact) {
     } finally { setBusy(false); }
   }
   function retry() {
-    if (!currentSendOwner() || state.sending || state.lastView?.kind !== 'failed') return;
+    if (!currentSendOwner() || p.agent?.run !== run || state.sending || state.lastView?.kind !== 'failed') return;
     // A failed prepare left no composed payload: re-run the normal send with
     // the draft and reference the user can still see.
     if (state.attempt) { setBusy(true); perform(state.attempt).finally(() => { setBusy(false); }); }
@@ -1511,12 +1653,13 @@ function composer(p, compact) {
     } catch (e) { notice.textContent = '会话引用失败：' + e.message; notice.dataset.kind = 'err'; }
   }
   const lookup = debounce(async () => {
+    if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
     // FT118-01: "/" first completes the CLI's own commands.
     const sq = M.slashQuery(ta.value, ta.selectionStart);
     if (sq) {
       const mine = ++seq;
-      const table = await slashTable(p.agent.engine);
-      if (mine !== seq) return;
+      const table = await slashTable(p.agent?.engine || engine);
+      if (mine !== seq || !agentActive()) return;
       at = sq; cut = '';
       items = M.slashMatches(table, sq.q).map((c) => ({ slash: c }));
       sel = items.length ? 0 : -1; showList();
@@ -1530,7 +1673,7 @@ function composer(p, compact) {
       const sessions = M.sessionQuery(at.q) ? hostApi.completeSessions(app.wsId, at.q, run).catch((e) => e) : [];
       const list = await hostApi.complete(app.wsId, cwd, at.q);
       const got = await sessions;
-      if (mine !== seq) return;
+      if (mine !== seq || !agentActive()) return;
       sessionList = got instanceof Error ? [] : got;
       if (got instanceof Error) { notice.textContent = '会话列表读取失败：' + errorLine(got); notice.dataset.kind = 'warn'; }
       // FT121-01: a list loomd cut ends with a note entry, never silently.
@@ -1565,6 +1708,7 @@ function composer(p, compact) {
   // FT118-01: a message that is one of the CLI's commands says where it goes.
   let slashNote = '', slashSeq = 0, blurTimer = 0;
   async function noteSlash() {
+    if (!agentActive()) { closeComposer(id, { refocus: false }); return; }
     const mine = ++slashSeq;
     const val = ta.value;
     if (!val.trimStart().startsWith('/')) {
@@ -1572,8 +1716,8 @@ function composer(p, compact) {
       slashNote = '';
       return;
     }
-    const c = M.slashOf(await slashTable(p.agent.engine), val);
-    if (mine !== slashSeq || !el.isConnected) return;
+    const c = M.slashOf(await slashTable(p.agent?.engine || engine), val);
+    if (mine !== slashSeq || !el.isConnected || !agentActive()) return;
     const text = c ? `作为命令发给 ${cli}，会在终端里执行${c.picker ? '；发出后在终端里选' : ''}` : '';
     if (notice.textContent === slashNote) { notice.textContent = text; notice.dataset.kind = ''; }
     slashNote = text;

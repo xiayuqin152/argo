@@ -12,6 +12,7 @@ const owned = new WeakMap(); // pane -> button
 function paint(pane) {
   const btn = owned.get(pane);
   if (!btn) return;
+  if (!pane.agent) { btn.hidden = true; btn.setAttribute('aria-label', IDLE_LABEL); return; }
   const b = budgetOf(pane.card?.());
   const chip = budgetChip(b);
   btn.hidden = !chip;
@@ -26,11 +27,13 @@ paneChips.push((pane) => {
   if (!pane.agent) return null;
   const btn = h('button.pane-budget', {
     type: 'button', hidden: true, 'aria-haspopup': 'dialog', 'aria-label': IDLE_LABEL,
-    onclick: () => openBudgetPanel({ run: pane.agent.run, view: budgetOf(pane.card?.()), card: pane.card?.(), anchor: btn }),
+    onclick: () => { const run = pane.agent?.run; if (run) openBudgetPanel({ run, view: budgetOf(pane.card?.()), card: pane.card?.(), anchor: btn }); },
   });
   owned.set(pane, btn);
+  pane.onHeadUpdate?.(() => paint(pane));
   paint(pane);
   return btn;
 });
 
 bus.on('agents', (d) => { for (const p of allPanes()) if (owned.has(p) && (!d?.wsID || p.ws === d.wsID)) paint(p); });
+bus.on('terminals-changed', () => { for (const p of allPanes()) if (owned.has(p)) paint(p); });

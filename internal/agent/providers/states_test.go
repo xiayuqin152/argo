@@ -817,3 +817,177 @@ func TestAskKeepsEveryQuestion(t *testing.T) {
 		t.Fatalf("hook path items = %+v", h)
 	}
 }
+
+func TestParallelToolHooksPermissionDeniedElicitationAndSubagentStop(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "parallel-hooks")
+	base := time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC)
+
+	// Parallel Read(r1) + Bash(b1): PermissionRequest(Bash) survives PostToolUse(r1),
+	// non-progress hooks (TaskCreated, CwdChanged, PreCompact, PostCompact, idle_prompt),
+	// and transcript tool_result(r1) advancing nativeSeen while b1 is still in openCalls.
+	writeHookEvents(t, m,
+		HookEvent{Received: base, Event: "UserPromptSubmit", SessionID: "root"},
+		HookEvent{Received: base.Add(1 * time.Second), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r1"},
+		HookEvent{Received: base.Add(2 * time.Second), Event: "PreToolUse", SessionID: "root", Tool: "Bash", ToolUseID: "b1"},
+		HookEvent{Received: base.Add(3 * time.Second), Event: "PermissionRequest", SessionID: "root", Tool: "Bash", Message: "要执行：rm -rf build"},
+		HookEvent{Received: base.Add(4 * time.Second), Event: "PostToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r1"},
+		HookEvent{Received: base.Add(5 * time.Second), Event: "TaskCreated", SessionID: "root", TaskID: "t1"},
+		HookEvent{Received: base.Add(6 * time.Second), Event: "CwdChanged", SessionID: "root", NewCwd: "/tmp"},
+		HookEvent{Received: base.Add(7 * time.Second), Event: "PreCompact", SessionID: "root"},
+		HookEvent{Received: base.Add(8 * time.Second), Event: "PostCompact", SessionID: "root"},
+		HookEvent{Received: base.Add(65 * time.Second), Event: "Notification", SessionID: "root", NotificationType: "idle_prompt"},
+	)
+	s := model.Snapshot{Agents: []model.Agent{{ID: "root", Status: model.Active, StatusAt: base, Seen: base.Add(10 * time.Second)}}}
+	readHooksWith(m, &s, nil, map[string]map[string]bool{"": {"b1": true}})
+	if s.Agents[0].Ask == nil || s.Agents[0].Ask.Kind != "permission" || s.Agents[0].Ask.Text != "要执行：rm -rf build" {
+		t.Fatalf("parallel Bash permission dropped: %+v", s.Agents[0].Ask)
+	}
+	if r := state.Of(s, time.Time{}, base.Add(70*time.Second)); r.State != state.Waiting {
+		t.Fatalf("state = %+v, want Waiting", r)
+	}
+
+	// PermissionDenied for b1 closes the open call and clears the permission ask.
+	writeHookEvents(t, m,
+		HookEvent{Received: base, Event: "UserPromptSubmit", SessionID: "root"},
+		HookEvent{Received: base.Add(1 * time.Second), Event: "PreToolUse", SessionID: "root", Tool: "Bash", ToolUseID: "b1"},
+		HookEvent{Received: base.Add(2 * time.Second), Event: "PermissionRequest", SessionID: "root", Tool: "Bash", Message: "要执行：rm -rf build"},
+		HookEvent{Received: base.Add(5 * time.Second), Event: "PermissionDenied", SessionID: "root", Tool: "Bash", ToolUseID: "b1"},
+	)
+	s2 := model.Snapshot{Agents: []model.Agent{{ID: "root", Status: model.Active, StatusAt: base}}}
+	readHooksWith(m, &s2, nil, nil)
+	if s2.Agents[0].Ask != nil || len(s2.Agents[0].Open) != 0 {
+		t.Fatalf("PermissionDenied did not clear ask/open: ask=%+v open=%+v", s2.Agents[0].Ask, s2.Agents[0].Open)
+	}
+
+	// Elicitation bound to an MCP tool survives unrelated PostToolUse and clears on its own PostToolUse.
+	writeHookEvents(t, m,
+		HookEvent{Received: base, Event: "UserPromptSubmit", SessionID: "root"},
+		HookEvent{Received: base.Add(1 * time.Second), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r1"},
+		HookEvent{Received: base.Add(2 * time.Second), Event: "PreToolUse", SessionID: "root", Tool: "mcp__db__query", ToolUseID: "m1"},
+		HookEvent{Received: base.Add(3 * time.Second), Event: "Elicitation", SessionID: "root", MCPServer: "db", Message: "Enter DB password"},
+		HookEvent{Received: base.Add(4 * time.Second), Event: "PostToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r1"},
+	)
+	s3 := model.Snapshot{Agents: []model.Agent{{ID: "root", Status: model.Active, StatusAt: base}}}
+	readHooksWith(m, &s3, nil, map[string]map[string]bool{"": {"m1": true}})
+	if s3.Agents[0].Ask == nil || s3.Agents[0].Ask.Text != "Enter DB password" {
+		t.Fatalf("Elicitation dropped by unrelated PostToolUse: %+v", s3.Agents[0].Ask)
+	}
+
+	// SubagentStop clears subagent's pending Ask.
+	writeHookEvents(t, m,
+		HookEvent{Received: base, Event: "SubagentStart", SessionID: "root", AgentID: "sub1", AgentType: "worker"},
+		HookEvent{Received: base.Add(1 * time.Second), Event: "PermissionRequest", SessionID: "root", AgentID: "sub1", Tool: "Bash", Message: "sub perm"},
+		HookEvent{Received: base.Add(2 * time.Second), Event: "SubagentStop", SessionID: "root", AgentID: "sub1"},
+	)
+	s4 := model.Snapshot{Agents: []model.Agent{{ID: "root", Status: model.Active, StatusAt: base}}}
+	readHooksWith(m, &s4, nil, nil)
+	if sub := agentByID(&s4, "sub1"); sub == nil || sub.Ask != nil || sub.Status != model.Done {
+		t.Fatalf("SubagentStop did not clear subagent ask: %+v", sub)
+	}
+
+	// PostToolUse clears matching transcript AskUserQuestion by exact ToolUseID
+	// even when transcript timestamp has slight positive clock jitter, without
+	// clearing a different AskUserQuestion.
+	writeHookEvents(t, m,
+		HookEvent{Received: base.Add(2 * time.Second), Event: "PostToolUse", SessionID: "root", Tool: "AskUserQuestion", ToolUseID: "ask1"},
+	)
+	s5 := model.Snapshot{Agents: []model.Agent{{ID: "root", Status: model.Active, StatusAt: base, Ask: &model.Ask{ID: "ask1", Kind: "question", Text: "q?", At: base.Add(3 * time.Second)}}}}
+	readHooksWith(m, &s5, nil, nil)
+	if s5.Agents[0].Ask != nil {
+		t.Fatalf("exact ToolUseID PostToolUse did not clear transcript Ask with jitter: %+v", s5.Agents[0].Ask)
+	}
+}
+
+func TestCodexHarnessUserMessagesAndSubagentTerminalStates(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	writeLines(t, path,
+		codexMeta("root", "", ""),
+		native("response_item", object{"type": "message", "id": "m0", "role": "user",
+			"content": []any{object{"type": "input_text", "text": "# AGENTS.md instructions for /repo\n<INSTRUCTIONS>rules</INSTRUCTIONS>"}}}, 1),
+		native("response_item", object{"type": "message", "id": "m1", "role": "user",
+			"content": []any{object{"type": "input_text", "text": "<environment_context><cwd>/repo</cwd></environment_context>"}}}, 2),
+		native("event_msg", object{"type": "task_started", "turn_id": "t1"}, 3),
+		native("response_item", object{"type": "message", "id": "m2", "role": "user",
+			"content": []any{object{"type": "input_text", "text": "real task"}}}, 4),
+		native("response_item", object{"type": "function_call", "call_id": "q1", "name": "request_user_input_async",
+			"arguments": `{"questions":[{"question":"pick a color","options":[{"label":"red"},{"label":"blue"}]}]}`}, 5),
+		// Harness-injected messages must NOT flip status or mark async ask answered.
+		native("response_item", object{"type": "message", "id": "m3", "role": "user",
+			"content": []any{object{"type": "input_text", "text": "<subagent_notification>done</subagent_notification>"}}}, 6),
+		native("response_item", object{"type": "message", "id": "m4", "role": "user",
+			"content": []any{object{"type": "input_text", "text": "<turn_aborted>cancelled</turn_aborted>"}}}, 7),
+		native("event_msg", object{"type": "task_complete"}, 8),
+		// After turn ended, another harness message must NOT flip lead back to Active.
+		native("response_item", object{"type": "message", "id": "m5", "role": "user",
+			"content": []any{object{"type": "input_text", "text": "<subagent_notification>late</subagent_notification>"}}}, 9),
+	)
+	c := newCodexCollector(model.Agent{ID: "root"})
+	if err := c.parse(path, "root"); err != nil {
+		t.Fatal(err)
+	}
+	root := c.agents["root"]
+	if root.Status != model.Done {
+		t.Fatalf("harness message flipped idle codex agent to %s", root.Status)
+	}
+	if root.Ask == nil || root.Ask.Text != "pick a color" {
+		t.Fatalf("harness message cleared pending async ask: %+v", root.Ask)
+	}
+	if root.Task != "real task" {
+		t.Fatalf("AGENTS.md overwrote Task: %q", root.Task)
+	}
+
+	// <send_user_message_question_reply> clears Ask without flipping Done -> Active.
+	appendRaw(t, path, encoded(t,
+		native("response_item", object{"type": "message", "id": "m6", "role": "user",
+			"content": []any{object{"type": "input_text", "text": "<send_user_message_question_reply>red</send_user_message_question_reply>"}}}, 10),
+	))
+	if err := c.parse(path, "root"); err != nil {
+		t.Fatal(err)
+	}
+	if root.Ask != nil || root.Status != model.Done {
+		t.Fatalf("question reply: ask=%+v status=%s, want nil / done", root.Ask, root.Status)
+	}
+
+	// Image-only user message (empty text) still starts an Active turn.
+	appendRaw(t, path, encoded(t,
+		native("response_item", object{"type": "message", "id": "m7", "role": "user",
+			"content": []any{object{"type": "input_image", "image_url": "data:image/png;base64,AA=="}}}, 11),
+	))
+	if err := c.parse(path, "root"); err != nil {
+		t.Fatal(err)
+	}
+	if root.Status != model.Active {
+		t.Fatalf("image-only prompt status = %s, want active", root.Status)
+	}
+
+	// SubAgentActivity & CollabAgentToolCall terminal states settle subagents cleanly.
+	appendRaw(t, path, encoded(t,
+		native("event_msg", object{"type": "item_completed", "item": object{"type": "SubAgentActivity", "id": "c1", "kind": "started", "agent_thread_id": "s-fail", "agent_path": "/root/f"}}, 12),
+		native("event_msg", object{"type": "item_completed", "item": object{"type": "SubAgentActivity", "id": "c1", "kind": "failed", "agent_thread_id": "s-fail", "agent_path": "/root/f"}}, 13),
+		native("event_msg", object{"type": "item_completed", "item": object{"type": "SubAgentActivity", "id": "c2", "kind": "started", "agent_thread_id": "s-int", "agent_path": "/root/i"}}, 14),
+		native("event_msg", object{"type": "item_completed", "item": object{"type": "SubAgentActivity", "id": "c2", "kind": "interrupted", "agent_thread_id": "s-int", "agent_path": "/root/i"}}, 15),
+		native("event_msg", object{"type": "item_completed", "item": object{"type": "CollabAgentToolCall", "agents_states": object{"s-shut": "shutdown", "s-notfound": object{"status": "not_found"}, "s-cint": "interrupted"}}}, 16),
+	))
+	if err := c.parse(path, "root"); err != nil {
+		t.Fatal(err)
+	}
+	if a := c.agents["s-fail"]; a == nil || a.Status != model.Failed {
+		t.Fatalf("s-fail = %+v, want Failed", a)
+	}
+	if a := c.agents["s-int"]; a == nil || a.Status != model.Stopped || !a.Interrupted {
+		t.Fatalf("s-int = %+v, want Stopped(Interrupted)", a)
+	}
+	if a := c.agents["s-shut"]; a == nil || a.Status != model.Stopped || a.Interrupted {
+		t.Fatalf("s-shut = %+v, want Stopped(!Interrupted)", a)
+	}
+	if a := c.agents["s-notfound"]; a == nil || a.Status != model.Stopped {
+		t.Fatalf("s-notfound = %+v, want Stopped", a)
+	}
+	if a := c.agents["s-cint"]; a == nil || a.Status != model.Stopped || !a.Interrupted {
+		t.Fatalf("s-cint = %+v, want Stopped(Interrupted)", a)
+	}
+}

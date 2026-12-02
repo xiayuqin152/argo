@@ -23,6 +23,7 @@ package ptyd
 // <state>/ptyd-v1-restore.lock, by ptyd at start and by loomd.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -89,6 +90,17 @@ type persister struct {
 	flush chan chan error
 	stop  chan struct{}
 	done  chan struct{}
+
+	// Single-goroutine fields owned exclusively by persistLoop.
+	lastEntries []byte
+	written     bool
+}
+
+func (p *persister) drainKick() {
+	select {
+	case <-p.kick:
+	default:
+	}
 }
 
 // startPersist claims the list a dead ptyd left and starts writing this
@@ -158,23 +170,38 @@ func (s *Server) stopPersist() {
 
 func (s *Server) persistLoop(p *persister) {
 	defer close(p.done)
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		select {
 		case <-p.stop:
 			return
 		case answer := <-p.flush:
+			p.drainKick()
 			answer <- s.writeManifest(p)
 			continue
 		case <-p.kick:
+		}
+		if timer == nil {
+			timer = time.NewTimer(manifestDelay)
+		} else {
+			timer.Reset(manifestDelay)
 		}
 		select {
 		case <-p.stop:
 			return
 		case answer := <-p.flush:
+			timer.Stop()
+			p.drainKick()
 			answer <- s.writeManifest(p)
 			continue
-		case <-time.After(manifestDelay):
+		case <-timer.C:
 		}
+		p.drainKick()
 		if err := s.writeManifest(p); err != nil {
 			log.Printf("ptyd: write terminal list: %v", err)
 		}
@@ -186,8 +213,24 @@ func (s *Server) writeManifest(p *persister) error {
 	if !ok {
 		return ErrUnavailable
 	}
+	cur, err := json.Marshal(entries)
+	if err != nil {
+		p.written = false
+		p.lastEntries = nil
+		return err
+	}
+	if p.written && bytes.Equal(cur, p.lastEntries) {
+		return nil
+	}
 	f := manifestFile{Version: 1, PID: os.Getpid(), Saved: time.Now().UTC(), Terminals: entries}
-	return writeAtomic(p.paths.Manifest, f)
+	if err := writeAtomic(p.paths.Manifest, f); err != nil {
+		p.written = false
+		p.lastEntries = nil
+		return err
+	}
+	p.written = true
+	p.lastEntries = cur
+	return nil
 }
 
 // flushPersist makes an Agent→shell transition durable before its wrapper
@@ -213,6 +256,40 @@ func (s *Server) flushPersist() error {
 	}
 }
 
+func (t *terminal) manifestEntry() (ManifestEntry, bool) {
+	t.mu.Lock()
+	if !t.meta.Alive || t.meta.External {
+		t.mu.Unlock()
+		return ManifestEntry{}, false
+	}
+	entry := ManifestEntry{
+		ID:         t.meta.ID,
+		WS:         t.meta.WS,
+		WSName:     t.wsName,
+		Context:    t.meta.Context,
+		CWD:        t.meta.CWD,
+		CwdNow:     t.meta.CWD,
+		Command:    append([]string(nil), t.meta.Command...),
+		Title:      t.meta.Title,
+		Pinned:     t.pinned,
+		Agent:      t.meta.Agent,
+		EndedAgent: t.meta.EndedAgent,
+		Created:    t.meta.Created,
+		Creator:    t.meta.Creator,
+	}
+	pid := t.meta.PID
+	osc := t.oscCwd
+	t.mu.Unlock()
+
+	pgrp := t.foregroundGroup()
+	if osc != "" && pgrp == pid && isDirectory(osc) {
+		entry.CwdNow = osc
+	} else if dir := t.foregroundCwd(pgrp); dir != "" {
+		entry.CwdNow = dir
+	}
+	return entry, true
+}
+
 // liveEntries lists the terminals still running; false once closing.
 func (s *Server) liveEntries() ([]ManifestEntry, bool) {
 	s.mu.Lock()
@@ -227,19 +304,18 @@ func (s *Server) liveEntries() ([]ManifestEntry, bool) {
 		}
 	}
 	s.mu.Unlock()
-	out := []ManifestEntry{}
+	out := make([]ManifestEntry, 0, len(terms))
 	for _, t := range terms {
-		info := t.info()
-		if !info.Alive || info.External {
-			continue
+		if entry, ok := t.manifestEntry(); ok {
+			out = append(out, entry)
 		}
-		t.mu.Lock()
-		pinned := t.pinned
-		wsName := t.wsName
-		t.mu.Unlock()
-		out = append(out, ManifestEntry{ID: info.ID, WS: info.WS, WSName: wsName, Context: info.Context, CWD: info.CWD, CwdNow: info.CwdNow, Command: info.Command, Title: info.Title, Pinned: pinned, Agent: info.Agent, EndedAgent: info.EndedAgent, Created: info.Created, Creator: info.Creator})
 	}
-	sortEntries(out)
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].Created.Equal(out[j].Created) {
+			return out[i].Created.Before(out[j].Created)
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out, true
 }
 

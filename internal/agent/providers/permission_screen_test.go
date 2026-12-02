@@ -31,6 +31,8 @@ func TestClaudePermissionShown(t *testing.T) {
 		{"a numbered list in an answer", lines("Do you want to proceed? Here are the steps:", "1. build", "2. test"), false},
 		{"a numbered prompt sent earlier, above the input box", lines("❯ 1. build the image", "  2. run the tests", "", "● Done.", rule, "❯ ", rule), false},
 		{"a numbered draft in the input box", lines(rule, "❯ 1. build", "  2. test", rule, "  ⏵⏵ auto mode on"), false},
+		{"a numbered draft in a heavy-bordered input box", lines("━━━━━━━━━━━━━━", "❯ 1. build", "  2. test", "━━━━━━━━━━━━━━", "  ⏵⏵ auto mode on"), false},
+		{"a numbered draft in a rounded input box", lines("╭──────────────╮", "❯ 1. build", "  2. test", "╰──────────────╯", "  ⏵⏵ auto mode on"), false},
 		{"a highlighted menu without question or footer (unknown dialog)", lines("", " ❯ 1. Keep", "   2. Discard", ""), true},
 		{"a single option", lines(" Do you want to proceed?", " ❯ 1. Yes", "", " Esc to cancel"), false},
 	} {

@@ -2,6 +2,7 @@ package ptyd
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"os"
@@ -85,18 +86,29 @@ func (p *pipeSession) Read(buf []byte) (int, error) {
 	return p.ptmx.Read(buf)
 }
 
+// isClosedFileErr recognizes both os.ErrClosed (returned by *os.File wrappers)
+// and internal/poll.ErrFileClosing ("use of closed file", returned directly by
+// (*os.File).SyscallConn().Write without *os.File.wrapErr).
+func isClosedFileErr(err error) bool {
+	return err != nil && (errors.Is(err, os.ErrClosed) || err.Error() == "use of closed file")
+}
+
 func (p *pipeSession) WriteInput(t *terminal, data []byte, user bool, handoff uint64, check func() error) error {
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
 	if p.ptmx == nil {
-		return os.ErrClosed
+		return errTerminalExited
 	}
 	raw, err := p.ptmx.SyscallConn()
 	if err != nil {
+		if isClosedFileErr(err) {
+			return errTerminalExited
+		}
 		return err
 	}
 	var writeErr error
 	var at time.Time
+	wrote := false
 	err = raw.Write(func(fd uintptr) bool {
 		t.inputMu.Lock()
 		defer t.inputMu.Unlock()
@@ -129,6 +141,7 @@ func (p *pipeSession) WriteInput(t *terminal, data []byte, user bool, handoff ui
 			}
 		}
 		if n > 0 {
+			wrote = true
 			data = data[n:]
 		}
 		if writeErr == unix.EAGAIN || writeErr == unix.EWOULDBLOCK {
@@ -147,6 +160,9 @@ func (p *pipeSession) WriteInput(t *terminal, data []byte, user bool, handoff ui
 		return true
 	})
 	if err != nil {
+		if !wrote && isClosedFileErr(err) {
+			return errTerminalExited
+		}
 		return err
 	}
 	return writeErr

@@ -295,6 +295,7 @@ export function promptDialog(title, { value = '', placeholder = '', label = '', 
 
 // ---------- context menu ----------
 let menuEl = null;
+const NO_RESTORE_MENU_REASONS = new Set(['blur', 'outside', 'replace', 'programmatic']);
 export const menuOpen = () => !!menuEl;
 export function closeMenu(reason = 'programmatic') { if (menuEl) { const m = menuEl; menuEl = null; m._restore?.(reason); m.remove(); } }
 // items: [{label, id, icon, logo, key, sub, warn, mark, onClick, disabled, danger, checked, keep} | '-' | {header}]
@@ -392,9 +393,10 @@ function makeMenuItem(it) {
 }
 
 export function contextMenu(x, y, items, { wide = false, anchor = null, label = '菜单', focusIndex = 0 } = {}) {
+  const carried = menuEl?.contains(document.activeElement) ? menuEl._origin : null;
   closeMenu('replace');
-  const prev = document.activeElement;
-  const prevTarget = captureFocusTarget(prev);
+  const prev = carried ? carried.prev : document.activeElement;
+  const prevTarget = carried ? carried.prevTarget : captureFocusTarget(prev);
   const el = h('div.menu' + (wide ? '.wide' : ''), { 'data-native-overlay': true, role: 'menu', 'aria-label': label });
   for (const it of items) el.append(makeMenuItem(it));
   const enabledButtons = () => $$('[role^="menuitem"]:not([aria-disabled])', el);
@@ -448,7 +450,12 @@ export function contextMenu(x, y, items, { wide = false, anchor = null, label = 
     const byLabel = focusLabel ? enabledButtons().find((b) => b.dataset.itemKey === focusLabel) : null;
     (byLabel || enabledButtons()[0])?.focus({ preventScroll: true });
   };
-  el._restore = () => { anchor?.setAttribute('aria-expanded', 'false'); restoreFocus(prev, prevTarget); };
+  el._origin = { prev, prevTarget };
+  el._restore = (reason) => {
+    anchor?.setAttribute('aria-expanded', 'false');
+    if (!reason || NO_RESTORE_MENU_REASONS.has(reason)) return;
+    restoreFocus(prev, prevTarget);
+  };
   anchor?.setAttribute('aria-expanded', 'true');
   document.getElementById('overlays').append(el);
   const r = el.getBoundingClientRect();

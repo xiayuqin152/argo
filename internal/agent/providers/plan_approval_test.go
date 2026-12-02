@@ -57,6 +57,30 @@ func TestPlanApprovalAskKeepsTheCallID(t *testing.T) {
 	}
 }
 
+func TestPlanApprovalIsUntimedAndSurvivesIdlePrompt(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	if !untimedTools["ExitPlanMode"] {
+		t.Fatal("ExitPlanMode must be in untimedTools")
+	}
+	m := hookRun(t, "plan-idle-run")
+	in := map[string]any{"plan": "# Long review\n1. Step one", "planFilePath": "/home/u/.claude/plans/long.md"}
+	hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "root"})
+	hook(t, map[string]any{"hook_event_name": "PreToolUse", "session_id": "root", "tool_name": "ExitPlanMode", "tool_input": in, "tool_use_id": "toolu_plan"})
+	hook(t, map[string]any{"hook_event_name": "PermissionRequest", "session_id": "root", "tool_name": "ExitPlanMode", "tool_input": in})
+	// 60s later Claude emits idle_prompt notification while plan approval still waits.
+	hook(t, map[string]any{"hook_event_name": "Notification", "session_id": "root", "notification_type": "idle_prompt", "message": "Claude is waiting for your input"})
+	s := team(m)
+	a := s.Agents[0]
+	if a.Ask == nil || a.Ask.Kind != "permission" || a.Ask.Plan != "toolu_plan" {
+		t.Fatalf("plan ask lost after idle_prompt: %+v", a.Ask)
+	}
+	if len(a.Open) != 1 || !a.Open[0].Untimed {
+		t.Fatalf("ExitPlanMode open call not untimed: %+v", a.Open)
+	}
+}
+
 // FT76-01: the plan is the input of its ExitPlanMode tool_use, read back from
 // the transcript whatever chunk boundary cuts it; a tool_result or a later
 // plan naming the id, another tool's call and a record still being written

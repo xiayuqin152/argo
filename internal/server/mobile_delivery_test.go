@@ -182,3 +182,103 @@ func TestPasteImageAppendsIntoTerminalDraft(t *testing.T) {
 	}
 	waitNotificationInput(t, e, m.ID, want+ps+secondPath+pe)
 }
+
+func TestMobileDeliveryPasteOnlyNotHeldByDraftHold(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: time.Hour, QueueEvery: time.Hour, EnterDelay: time.Millisecond})
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	_, m := notificationAgent(t, e, ws, root)
+
+	// Hold the run in waiting so both items enqueue first.
+	notificationHook(t, m, "PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": map[string]any{"command": "ls"}})
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Waiting })
+
+	draft := ptyd.Screen{Lines: []string{"", "❯ unfinished draft"}, CursorX: 18, CursorY: 1}
+	stubScreen(t, draft, nil)
+
+	const imgPath = "/tmp/uploads/queued-paste.png "
+	var pasteQueued DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue", map[string]any{
+		"text": imgPath, "submit": false, "source": "paste-image", "when": "auto", "target": managedOrigin(m),
+	}, &pasteQueued)
+	if pasteQueued.Delivered || pasteQueued.Item == nil {
+		t.Fatalf("paste-image during permission dialog should queue: %+v", pasteQueued)
+	}
+	var submitQueued DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue", map[string]any{
+		"text": "queued submit message", "submit": true, "source": "ios", "when": "auto", "target": managedOrigin(m),
+	}, &submitQueued)
+	if submitQueued.Delivered || submitQueued.Item == nil {
+		t.Fatalf("submit message during permission dialog should queue: %+v", submitQueued)
+	}
+
+	// Dialog clears while terminal still has a draft.
+	notificationHook(t, m, "Stop", nil)
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Done })
+
+	// Queue view must NOT report draftHold when head is submit=false.
+	q := getQueue(t, e, m.ID)
+	if strings.Contains(q.Hold, "还没发出") {
+		t.Fatalf("queue view held submit=false head with draftHold: %+v", q)
+	}
+
+	// deliverAll delivers the submit=false paste-image item immediately,
+	// while keeping the following submit=true item held by draftHold.
+	e.s.queue.deliverAll()
+	waitNotificationInput(t, e, m.ID, ps+imgPath+pe)
+
+	q = getQueue(t, e, m.ID)
+	if len(q.Items) != 1 || q.Items[0].ID != submitQueued.Item.ID || !strings.Contains(q.Hold, "还没发出") {
+		t.Fatalf("submit=true item should remain held by draftHold: %+v", q)
+	}
+}
+
+func TestMobileDeliveryPasteAttachmentDirectInErrorAndBehindQueuedSubmit(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: time.Hour, QueueEvery: time.Hour, EnterDelay: time.Millisecond})
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	_, m := notificationAgent(t, e, ws, root)
+
+	// Put run in Working with a queued Submit:true follow-up message.
+	notificationHook(t, m, "UserPromptSubmit", nil)
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Working })
+
+	var followUp DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue", map[string]any{
+		"text": "follow up task", "submit": true, "source": "composer", "when": "auto",
+	}, &followUp)
+	if followUp.Delivered || followUp.Item == nil {
+		t.Fatalf("expected follow-up to queue while working: %+v", followUp)
+	}
+
+	// paste-image (submit=false) must deliver directly even with the queued follow-up.
+	const img1 = "/tmp/uploads/direct-behind-submit.png "
+	var pasted DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue", map[string]any{
+		"text": img1, "submit": false, "source": "paste-image", "when": "auto",
+	}, &pasted)
+	if !pasted.Delivered || len(pasted.Queue.Items) != 1 || pasted.Queue.Items[0].ID != followUp.Item.ID {
+		t.Fatalf("paste-image should deliver directly past queued submit: %+v", pasted)
+	}
+	waitNotificationInput(t, e, m.ID, ps+img1+pe)
+
+	// In Error state, drop (submit=false) must also deliver directly.
+	notificationHook(t, m, "StopFailure", map[string]any{"error": "rate_limit", "error_details": "429"})
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Error })
+	const img2 = "/tmp/uploads/direct-in-error.png "
+	var dropped DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue", map[string]any{
+		"text": img2, "submit": false, "source": "drop", "when": "auto",
+	}, &dropped)
+	if !dropped.Delivered {
+		t.Fatalf("drop in Error state should deliver directly: %+v", dropped)
+	}
+	waitNotificationInput(t, e, m.ID, ps+img1+pe+ps+img2+pe)
+}
+

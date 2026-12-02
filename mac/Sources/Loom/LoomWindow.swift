@@ -288,12 +288,13 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             evaluate(NativeBridge.clipboardImage(id: id, .none))
             return
         }
-        let png: Data?
-        switch kind {
-        case .png: png = board.data(forType: .png)
-        case .tiff: png = board.data(forType: .tiff).flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }
+        let isPNG = (kind == .png)
+        let raw: Data? = isPNG ? board.data(forType: .png) : board.data(forType: .tiff)
+        DispatchQueue.global(qos: .userInitiated).async { @Sendable [weak self] in
+            let png: Data? = isPNG ? raw : raw.flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }
+            let script = NativeBridge.clipboardImage(id: id, ClipboardImage.result(png: png))
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.evaluate(script) } }
         }
-        evaluate(NativeBridge.clipboardImage(id: id, ClipboardImage.result(png: png)))
     }
 
     private var presentationObserver: NSObjectProtocol?

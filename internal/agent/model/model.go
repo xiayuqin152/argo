@@ -500,6 +500,10 @@ type Agent struct {
 	// Interrupted marks a Done or Stopped turn that ended without the agent
 	// finishing it (aborted, PTY exited, foreground went back to the shell).
 	Interrupted bool
+	// PTYInterrupted marks an unfinished turn settled only by loom:interrupted
+	// (PTY exit / shell handoff) so exit finalization keeps it Stopped rather
+	// than promoting it to Complete.
+	PTYInterrupted bool `json:"-"`
 	// Upstream marks a Failed status caused by the model service (429/503,
 	// a truncated response), shown as 「上游出错」.
 	Upstream bool
@@ -1267,7 +1271,7 @@ func SetAgentStatus(a *Agent, status Status, at time.Time) {
 	if !at.Before(a.StatusAt) {
 		a.Status = status
 		a.StatusAt = at
-		a.Interrupted, a.Upstream, a.Quota = false, false, false
+		a.Interrupted, a.PTYInterrupted, a.Upstream, a.Quota = false, false, false, false
 		a.QuotaResetsAt, a.FailKind, a.FailNote = time.Time{}, "", ""
 		if status != Active {
 			a.SettleTools(at) // the turn ended: nothing it started still runs

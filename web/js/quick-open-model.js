@@ -2,7 +2,7 @@
 // matching and ranking. The picker module only builds DOM from these answers,
 // so node tests cover the behaviour without a browser.
 import { fuzzy } from './fuzzy.js';
-import { store, basename } from './util.js';
+import { store } from './util.js';
 
 export const RECENT_MAX = 50;
 export const QUICK_LIMIT = 100;
@@ -17,27 +17,50 @@ export function parseQuery(raw) {
   return { q: m[1].replace(/\\/g, '/'), line: Number(m[2]) || 0 };
 }
 
-const rootsOf = (roots) => (roots || []).filter((r) => typeof r === 'string' && r).map((r) => r.replace(/\/+$/, '')).sort((a, b) => b.length - a.length);
+export function normalizeRoots(roots) {
+  return (roots || [])
+    .filter((r) => typeof r === 'string' && r)
+    .map((r) => r.replace(/\/+$/, ''))
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+}
+
+function fastBasename(p) {
+  let end = p.length;
+  while (end > 0 && p.charCodeAt(end - 1) === 47) end--;
+  if (end === 0) return '';
+  const idx = p.lastIndexOf('/', end - 1);
+  return idx === -1 ? (end === p.length ? p : p.slice(0, end)) : p.slice(idx + 1, end);
+}
 
 // relativePath is the path inside the deepest root that holds it; a path in no
 // root keeps its absolute form.
 export function relativePath(path, roots) {
-  for (const root of rootsOf(roots)) {
-    if (path === root) return basename(path);
+  for (const root of normalizeRoots(roots)) {
+    if (path === root) return fastBasename(path);
     if (path.startsWith(root + '/')) return path.slice(root.length + 1);
   }
   return path;
 }
 
+// entryOfSorted builds one row model against pre-normalized roots (and optional
+// `root + '/'` prefixes) without re-normalizing on every file.
+export function entryOfSorted(path, sorted, prefixes) {
+  const name = fastBasename(path);
+  const list = sorted || [];
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
+    if (path === r) return { path, name, rel: name, root: r };
+    const prefix = prefixes ? prefixes[i] : r + '/';
+    if (path.startsWith(prefix)) return { path, name, rel: path.slice(prefix.length), root: r };
+  }
+  return { path, name, rel: path, root: '' };
+}
+
 // entryOf is the row model for one absolute path: the name shown, the path
 // relative to its deepest root, and that root.
 export function entryOf(path, roots) {
-  const sorted = rootsOf(roots);
-  let root = '';
-  for (const r of sorted) {
-    if (path === r || path.startsWith(r + '/')) { root = r; break; }
-  }
-  return { path, name: basename(path), rel: relativePath(path, sorted), root };
+  return entryOfSorted(path, normalizeRoots(roots));
 }
 
 // recentKey keeps one MRU per host and workspace; absolute paths are unique
@@ -66,26 +89,45 @@ export function noteRecentFile(file) {
 // consecutive runs in front.
 export function rankFiles(query, files, { limit = QUICK_LIMIT, recent = [] } = {}) {
   const { q, line } = parseQuery(query);
-  const list = Array.isArray(files) ? files.filter((f) => f?.path) : [];
+  const src = Array.isArray(files) ? files : [];
   if (!q) {
-    const byPath = new Map(list.map((f) => [f.path, f]));
-    const rows = [];
-    const seen = new Set();
-    for (const path of recent) {
-      const f = byPath.get(path);
-      if (!f || seen.has(path)) continue;
-      rows.push({ ...f, recent: true, score: 0, pos: [] });
-      seen.add(path);
+    const cap = Math.max(0, limit);
+    const recentList = Array.isArray(recent) ? recent : [];
+    const recentSet = recentList.length ? new Set(recentList) : null;
+    const byPath = recentSet ? new Map() : null;
+    let total = 0;
+    for (let i = 0; i < src.length; i++) {
+      const f = src[i];
+      if (!f?.path) continue;
+      total++;
+      if (recentSet && recentSet.has(f.path)) byPath.set(f.path, f);
     }
-    for (const f of list) {
-      if (seen.has(f.path)) continue;
-      rows.push({ ...f, recent: false, score: 0, pos: [] });
+    const items = [];
+    const seen = recentSet ? new Set() : null;
+    if (cap > 0) {
+      if (byPath && byPath.size) {
+        for (let i = 0; i < recentList.length && items.length < cap; i++) {
+          const path = recentList[i];
+          if (seen.has(path)) continue;
+          const f = byPath.get(path);
+          if (!f) continue;
+          seen.add(path);
+          items.push({ ...f, recent: true, score: 0, pos: [] });
+        }
+      }
+      for (let i = 0; i < src.length && items.length < cap; i++) {
+        const f = src[i];
+        if (!f?.path || (seen && seen.has(f.path))) continue;
+        items.push({ ...f, recent: false, score: 0, pos: [] });
+      }
     }
-    return { q, line, total: list.length, items: rows.slice(0, limit) };
+    return { q, line, total, items };
   }
   const recentAt = new Map(recent.map((p, i) => [p, i]));
   const scored = [];
-  for (const f of list) {
+  for (let i = 0; i < src.length; i++) {
+    const f = src[i];
+    if (!f?.path) continue;
     const m = fuzzy(q, f.rel || f.path);
     if (!m) continue;
     let score = m.score;

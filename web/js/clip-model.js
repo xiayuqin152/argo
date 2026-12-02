@@ -56,10 +56,12 @@ export function isControlV(e) {
 // it, so a key typed during the round trip cannot overtake the ⌃V byte.
 // `run(item)` forwards a plain item, `settle(answer)` acts on a ⌃V answer.
 export class InputHold {
-  constructor({ run, settle }) {
+  constructor({ run, settle, settleTimeoutMs = 0 }) {
     this.run = run;
     this.settle = settle;
+    this.settleTimeoutMs = settleTimeoutMs;
     this.queue = null;
+    this.cancelSettle = null;
   }
   get holding() { return !!this.queue; }
   decide(promise) {
@@ -75,7 +77,11 @@ export class InputHold {
     return true;
   }
   // The pane went away: nothing queued is sent any more.
-  drop() { this.queue = null; }
+  drop() {
+    this.queue = null;
+    this.cancelSettle?.();
+    this.cancelSettle = null;
+  }
   async drain() {
     const q = this.queue;
     while (q.length) {
@@ -83,7 +89,23 @@ export class InputHold {
       if (next.pending) {
         const answer = await next.pending;
         if (this.queue !== q) return;
-        this.settle(answer);
+        const done = this.settle(answer);
+        if (done && typeof done.then === 'function') {
+          let timer = 0;
+          let cancel;
+          const settled = Promise.resolve(done).catch(() => {});
+          const stop = new Promise((resolve) => {
+            cancel = resolve;
+            if (this.settleTimeoutMs > 0) timer = setTimeout(resolve, this.settleTimeoutMs);
+          });
+          this.cancelSettle = cancel;
+          try { await Promise.race([settled, stop]); }
+          finally {
+            if (timer) clearTimeout(timer);
+            if (this.cancelSettle === cancel) this.cancelSettle = null;
+          }
+          if (this.queue !== q) return;
+        }
       } else this.run(next.item);
       q.shift();
     }
@@ -114,10 +136,15 @@ export function pastedImages(files) {
 // paste already uploads.
 export function clipboardImageFile(base64, name = 'clipboard.png') {
   if (typeof base64 !== 'string' || !base64) return null;
-  let bin;
-  try { bin = atob(base64); } catch { return null; }
-  if (!bin.length) return null;
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  let bytes;
+  if (typeof Uint8Array.fromBase64 === 'function') {
+    try { bytes = Uint8Array.fromBase64(base64); } catch { return null; }
+  } else {
+    let bin;
+    try { bin = atob(base64); } catch { return null; }
+    bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  }
+  if (!bytes.length) return null;
   return new File([bytes], name, { type: 'image/png' });
 }

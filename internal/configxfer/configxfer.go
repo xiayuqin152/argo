@@ -181,7 +181,7 @@ func Plan(incoming, current []Entry, exists func(string) bool, skip func(Entry) 
 				if runs != nil {
 					it.Runs = runs(e)
 				}
-			case bytes.Equal(Canonical(cur.Value), Canonical(e.Value)):
+			case bytes.Equal(cur.Value, e.Value) || bytes.Equal(Canonical(cur.Value), Canonical(e.Value)):
 				it.Status = StatusSame
 			default:
 				it.Status, it.Current = StatusDiffers, cur.Value
@@ -194,6 +194,72 @@ func Plan(incoming, current []Entry, exists func(string) bool, skip func(Entry) 
 		out = append(out, it)
 	}
 	return out
+}
+
+// PlanWithToken compares incoming with current and computes Token(current) in
+// one pass over current's canonical JSON values. When detail is false, Changes
+// and Runs are omitted.
+func PlanWithToken(incoming, current []Entry, exists func(string) bool, skip func(Entry) string, runs func(Entry) []Run, detail bool) ([]Item, string) {
+	type canonEntry struct {
+		entry Entry
+		canon []byte
+	}
+	list := make([]canonEntry, len(current))
+	have := make(map[string]canonEntry, len(current))
+	for i, e := range current {
+		ce := canonEntry{entry: e, canon: Canonical(e.Value)}
+		list[i] = ce
+		have[e.Key] = ce
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].entry.Key < list[j].entry.Key })
+	h := sha256.New()
+	for _, ce := range list {
+		h.Write([]byte(ce.entry.Key))
+		h.Write([]byte{0})
+		h.Write(ce.canon)
+		h.Write([]byte{0})
+		h.Write([]byte(strings.Join(ce.entry.Paths, "\x00")))
+		h.Write([]byte{1})
+	}
+	token := hex.EncodeToString(h.Sum(nil))[:24]
+
+	out := make([]Item, 0, len(incoming))
+	for _, e := range incoming {
+		it := Item{Key: e.Key, Label: e.Label, Incoming: e.Value}
+		for _, p := range e.Paths {
+			if !exists(p) {
+				it.Status, it.Reason = StatusSkipped, "已跳过：路径不存在："+p
+				break
+			}
+		}
+		if it.Status == "" && skip != nil {
+			if why := skip(e); why != "" {
+				it.Status, it.Reason = StatusSkipped, why
+			}
+		}
+		if it.Status == "" {
+			cur, ok := have[e.Key]
+			switch {
+			case !ok:
+				it.Status = StatusNew
+				if detail && runs != nil {
+					it.Runs = runs(e)
+				}
+			case bytes.Equal(cur.entry.Value, e.Value) || bytes.Equal(cur.canon, Canonical(e.Value)):
+				it.Status = StatusSame
+			default:
+				it.Status, it.Current = StatusDiffers, cur.entry.Value
+				if detail {
+					it.Changes = Changes(cur.entry.Value, e.Value)
+					if runs != nil {
+						it.Runs = changedRuns(runs(cur.entry), runs(e))
+					}
+				}
+			}
+		}
+		out = append(out, it)
+	}
+	return out, token
 }
 
 // changedRuns is every incoming run whose text differs from the host's run
@@ -220,6 +286,9 @@ func Changes(current, incoming json.RawMessage) []Change {
 	var out []Change
 	var walk func(path string, cur, inc json.RawMessage)
 	walk = func(path string, cur, inc json.RawMessage) {
+		if bytes.Equal(cur, inc) {
+			return
+		}
 		var co, io map[string]json.RawMessage
 		if json.Unmarshal(cur, &co) == nil && json.Unmarshal(inc, &io) == nil && co != nil && io != nil {
 			keys := map[string]bool{}

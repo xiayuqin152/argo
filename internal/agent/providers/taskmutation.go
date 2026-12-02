@@ -265,12 +265,15 @@ func RunTaskMutation(id string) error {
 			fmt.Fprintln(os.Stderr, "argo task: record mutation:", err)
 		}
 	}
+	treeCreated := false
 	finish := func(state string, code *int, cause, log string) {
 		now := time.Now().UTC()
 		// The worktree goes first: a result is only recorded once nothing
 		// is left behind, or says what was.
-		if err := removeMutationTree(t.Worktree.Repo, tree); err != nil {
-			cause = strings.TrimPrefix(cause+"；临时工作树没有删掉："+err.Error(), "；")
+		if treeCreated {
+			if err := removeMutationTree(t.Worktree.Repo, tree); err != nil {
+				cause = strings.TrimPrefix(cause+"；临时工作树没有删掉："+err.Error(), "；")
+			}
 		}
 		record(func(x *TaskMutation) {
 			x.State, x.ExitCode, x.Error, x.Finished, x.QueueMessage = state, code, cause, &now, ""
@@ -299,7 +302,7 @@ func RunTaskMutation(id string) error {
 			x.Slot = MutationSlot
 		}
 	})
-	reverted, tests, list, err := checkoutMutationTree(t, tree)
+	reverted, tests, list, err := diffMutationPaths(t)
 	if err != nil {
 		finish(MutationError, nil, err.Error(), m.Log)
 		return nil
@@ -309,6 +312,11 @@ func RunTaskMutation(id string) error {
 	})
 	if len(reverted) == 0 {
 		finish(MutationError, nil, "分支相对 base 只改了测试文件，没有可以去掉的修复", m.Log)
+		return nil
+	}
+	treeCreated = true
+	if err := checkoutMutationTree(t, tree); err != nil {
+		finish(MutationError, nil, err.Error(), m.Log)
 		return nil
 	}
 	baseLog := filepath.Join(filepath.Dir(m.Log), "mutation-baseline.log")
@@ -361,24 +369,14 @@ func acquireMutationSlot(id string, record func(func(*TaskMutation))) (*slots.He
 	return held, "", err
 }
 
-// checkoutMutationTree checks out the branch's commit into tree and lists
-// its changes against the base: the non-test paths revertMutationTree puts
-// back (also as NUL-separated pathspecs) and the kept test files.
-func checkoutMutationTree(t TaskMeta, tree string) (reverted, tests []string, list []byte, err error) {
+// diffMutationPaths lists the branch commit's changes against the base directly
+// from the repository object database: the non-test paths revertMutationTree
+// puts back (also as NUL-separated pathspecs) and the kept test files.
+func diffMutationPaths(t TaskMeta) (reverted, tests []string, list []byte, err error) {
 	m, w := t.Mutation, t.Worktree
-	ctx := context.Background()
-	// No hooks: the repository's post-checkout must not see this tree.
-	if _, err := gitx.Run(ctx, w.Repo, nil, "-c", "core.hooksPath="+os.DevNull, "worktree", "add", "--detach", "--force", tree, m.Commit); err != nil {
-		return nil, nil, nil, fmt.Errorf("建临时工作树失败：%w", err)
-	}
-	if mutationFault != nil {
-		if err := mutationFault("worktree"); err != nil {
-			return nil, nil, nil, err
-		}
-	}
 	// -z: names come raw (no quoting of unusual characters); --no-renames: a
 	// rename is a deletion and an addition, each judged by its own path.
-	out, err := gitx.Run(ctx, tree, nil, "diff", "--name-only", "-z", "--no-renames", m.Base, m.Commit)
+	out, err := gitx.Run(context.Background(), w.Repo, nil, "diff", "--name-only", "-z", "--no-renames", m.Base, m.Commit)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("读改动列表失败：%w", err)
 	}
@@ -395,6 +393,22 @@ func checkoutMutationTree(t TaskMeta, tree string) (reverted, tests []string, li
 		}
 	}
 	return reverted, tests, names.Bytes(), nil
+}
+
+// checkoutMutationTree checks out the branch's commit into tree.
+func checkoutMutationTree(t TaskMeta, tree string) error {
+	m, w := t.Mutation, t.Worktree
+	ctx := context.Background()
+	// No hooks: the repository's post-checkout must not see this tree.
+	if _, err := gitx.Run(ctx, w.Repo, nil, "-c", "core.hooksPath="+os.DevNull, "worktree", "add", "--detach", "--force", tree, m.Commit); err != nil {
+		return fmt.Errorf("建临时工作树失败：%w", err)
+	}
+	if mutationFault != nil {
+		if err := mutationFault("worktree"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // revertMutationTree puts the listed non-test paths back to the base.
@@ -501,7 +515,11 @@ func mutationDir(t TaskMeta, tree string) (string, error) {
 func removeMutationTree(repo, tree string) error {
 	if _, err := os.Lstat(tree); err == nil {
 		// Fails for a half-made tree git does not know yet; RemoveAll follows.
-		_, _ = gitx.Run(context.Background(), repo, nil, "worktree", "remove", "--force", "--force", tree)
+		if _, removeErr := gitx.Run(context.Background(), repo, nil, "worktree", "remove", "--force", "--force", tree); removeErr == nil {
+			if _, statErr := os.Lstat(tree); errors.Is(statErr, os.ErrNotExist) {
+				return nil
+			}
+		}
 		if err := os.RemoveAll(tree); err != nil {
 			return err
 		}

@@ -320,3 +320,109 @@ func TestTaskMutationTakesTheHeavySlot(t *testing.T) {
 		t.Fatalf("result: %+v", m)
 	}
 }
+
+func TestTaskMutationTestOnlyDiffExitsEarlyWithoutCheckout(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_TASK_TEST_RUNNER", "1")
+	t.Setenv("TASK_TEST_EXECUTABLE", binary)
+	// Inject a worktree-stage fault: if checkoutMutationTree were reached on a
+	// test-only diff, this would fail with "injected failure at worktree" instead
+	// of returning the test-only error early.
+	t.Setenv("LOOM_TASK_TEST_MUTATION_FAULT", "worktree")
+
+	repo := newGitRepo(t)
+	base := gitFixture(t, repo, "rev-parse", "HEAD")
+	wt := filepath.Join(t.TempDir(), "wt")
+	gitFixture(t, repo, "worktree", "add", "-q", "-b", "feat-tests-only", wt)
+	if err := os.MkdirAll(filepath.Join(wt, "tests"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "tests", "only_test.sh"), []byte("true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "foo_test.go"), []byte("package x\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, wt, "add", "-A")
+	gitFixture(t, wt, "commit", "-qm", "tests only")
+
+	runner := taskTestScript(t, filepath.Join(dir, "runner"), `exec "$TASK_TEST_EXECUTABLE" -test.run='^TestTaskRunnerProcess$' -- "$@"`)
+	done := time.Now()
+	writeTaskFixture(t, TaskMeta{
+		ID: "testonly", CLI: "dscc", Engine: "claude", Workdir: wt, Status: TaskDone, Created: done, Finished: &done, Outcome: OutcomeReportedDone,
+		CheckSpec: &TaskCheckSpec{Command: "true", Source: CheckSourceTask},
+		Worktree:  &TaskWorktree{Repo: repo, Branch: "feat-tests-only", Base: "master", BaseCommit: base, Path: wt},
+	}, "p")
+
+	offer := OfferMutation(mustRead(t, "testonly"))
+	if offer.Reason != "" {
+		t.Fatalf("offer: %+v", offer)
+	}
+	if _, err := StartTaskMutation("testonly", offer.Command, offer.Commit, runner); err != nil {
+		t.Fatal(err)
+	}
+	var m *TaskMutation
+	awaitTaskCondition(t, func() bool { m = MutationView(mustRead(t, "testonly")); return m.State != MutationRunning })
+	if m.State != MutationError || !strings.Contains(m.Error, "只改了测试文件") {
+		t.Fatalf("expected test-only early exit without checkout, got %+v", m)
+	}
+	if m.RevertedTotal != 0 || len(m.Tests) != 2 {
+		t.Fatalf("expected 0 reverted and 2 test files, got reverted=%d tests=%v", m.RevertedTotal, m.Tests)
+	}
+	tree, _ := TaskFile("testonly", "mutation-tree")
+	if _, statErr := os.Lstat(tree); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("mutation-tree should never have been created: %v", statErr)
+	}
+	if list := gitFixture(t, repo, "worktree", "list", "--porcelain"); strings.Contains(list, "mutation-tree") {
+		t.Fatalf("git should not list mutation-tree:\n%s", list)
+	}
+}
+
+func TestTaskMutationRemoveMutationTreeFastPathAndFallback(t *testing.T) {
+	t.Parallel()
+	repo := newGitRepo(t)
+	base := gitFixture(t, repo, "rev-parse", "HEAD")
+
+	// Fast path: git worktree remove succeeds and deletes the directory.
+	tree1 := filepath.Join(t.TempDir(), "mutation-tree-fast")
+	gitFixture(t, repo, "worktree", "add", "-q", "--detach", tree1, base)
+	if err := removeMutationTree(repo, tree1); err != nil {
+		t.Fatalf("fast path removeMutationTree: %v", err)
+	}
+	if _, err := os.Lstat(tree1); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("tree1 still exists: %v", err)
+	}
+	if list := gitFixture(t, repo, "worktree", "list", "--porcelain"); strings.Contains(list, "mutation-tree-fast") {
+		t.Fatalf("tree1 still listed by git:\n%s", list)
+	}
+
+	// Fallback path: tree directory already deleted externally, leaving stale admin
+	// record; removeMutationTree must drop only tree2's record and keep user's stale one.
+	userStale := filepath.Join(t.TempDir(), "user-stale")
+	gitFixture(t, repo, "worktree", "add", "-q", "--detach", userStale, base)
+	if err := os.RemoveAll(userStale); err != nil {
+		t.Fatal(err)
+	}
+	tree2 := filepath.Join(t.TempDir(), "mutation-tree-fallback")
+	gitFixture(t, repo, "worktree", "add", "-q", "--detach", tree2, base)
+	if err := os.RemoveAll(tree2); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeMutationTree(repo, tree2); err != nil {
+		t.Fatalf("fallback removeMutationTree: %v", err)
+	}
+	list := gitFixture(t, repo, "worktree", "list", "--porcelain")
+	if strings.Contains(list, "mutation-tree-fallback") {
+		t.Fatalf("tree2 stale record not cleaned:\n%s", list)
+	}
+	if !strings.Contains(list, "user-stale") {
+		t.Fatalf("unrelated user stale worktree was pruned:\n%s", list)
+	}
+}

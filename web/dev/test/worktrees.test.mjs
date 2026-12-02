@@ -338,3 +338,80 @@ test('occupants: unknown is named, not treated as empty or blocking', () => {
   assert.equal(M.hasOccupants(e), false);
   assert.deepEqual(M.batchPlan([e], 'all').entries, []);
 });
+
+test('rescuedRows and sortEntries do not mutate caller arrays and handle toString/sizeBytes:0/NaN safely', () => {
+  const rescued = [
+    { repo: '/r/a', repoName: 'a', name: 'old', subject: 's1', time: '2026-11-01T00:00:00Z' },
+    { repo: '/r/b', repoName: 'b', name: 'new', subject: 's2', time: '2026-11-05T00:00:00Z' },
+  ];
+  const sortedRescued = M.rescuedRows(rescued, '');
+  assert.deepEqual(sortedRescued.map((r) => r.name), ['new', 'old']);
+  assert.deepEqual(rescued.map((r) => r.name), ['old', 'new'], 'caller rescued array order stays intact');
+
+  const list = [
+    entry({ path: '/z', branch: 'z', sizeBytes: null, lastCommit: '' }),
+    entry({ path: '/zero', branch: 'zero', sizeBytes: 0, lastCommit: '2026-10-01T00:00:00Z' }),
+    entry({ path: '/big', branch: 'big', sizeBytes: 42, lastCommit: '2026-11-01T00:00:00Z' }),
+    entry({ path: '/undef', branch: 'undef', sizeBytes: undefined, lastCommit: 'not-a-date' }),
+  ];
+  const origPaths = list.map((e) => e.path);
+
+  const byPath = M.sortEntries(list, 'path');
+  assert.notEqual(byPath, list);
+  byPath.reverse();
+  assert.deepEqual(list.map((e) => e.path), origPaths, 'path sort returns a shallow copy');
+
+  const byProto = M.sortEntries(list, 'toString');
+  assert.notEqual(byProto, list);
+  assert.deepEqual(byProto.map((e) => e.path), origPaths, 'prototype key falls back to copy');
+
+  assert.deepEqual(M.sortEntries(list, 'size').map((e) => e.branch), ['big', 'zero', 'z', 'undef']);
+  assert.deepEqual(M.sortEntries(list, 'recent').map((e) => e.branch), ['big', 'zero', 'z', 'undef']);
+  assert.deepEqual(M.sortEntries(list, 'oldest').map((e) => e.branch), ['zero', 'big', 'z', 'undef']);
+  assert.deepEqual(list.map((e) => e.path), origPaths, 'caller entries array order stays intact');
+
+  // NaN sizeBytes keeps original tie-break order.
+  const nanList = [
+    entry({ path: '/n1', branch: 'n1', sizeBytes: Number.NaN }),
+    entry({ path: '/n2', branch: 'n2', sizeBytes: Number.NaN }),
+  ];
+  assert.deepEqual(M.sortEntries(nanList, 'size').map((e) => e.branch), ['n1', 'n2']);
+});
+
+test('removalPlan preserves malformed keepReasons protection parity, group ordering and gitReasons isolation', () => {
+  const malformed = entry({
+    safe: false, gitSafe: true,
+    keepReasons: [null, { kind: 'editor' }, { kind: 'review', label: 123 }],
+  });
+  const mPlan = M.removalPlan(malformed);
+  assert.equal(mPlan.protected, true, 'protected tracks raw keepReasons presence');
+  assert.deepEqual(mPlan.keepReasons, []);
+  assert.deepEqual(mPlan.groups, []);
+
+  const multi = entry({
+    safe: false, gitSafe: false, tracked: 1,
+    keepReasons: [
+      { kind: 'context', label: 'ctx-1', items: [{ label: 'c1' }] },
+      null,
+      { kind: 'link', label: 'link-1', items: [{ label: 'l1' }] },
+      { kind: 'link', label: 'link-2', items: [{ label: 'l2' }, { label: 'l3' }] },
+      { kind: 'editor', label: 'ed-1', items: 'not-array' },
+      { kind: 'unknown-kind', label: 'extra-reason' },
+    ],
+    occupants: [null, { pid: 'bad' }, { pid: 99, command: 'vim', host: 'terminal' }],
+  });
+  const plan = M.removalPlan(multi);
+  assert.equal(plan.protected, true);
+  assert.equal(plan.force, true);
+  assert.deepEqual(plan.gitReasons, ['1 个已跟踪改动']);
+  assert.deepEqual(plan.reasons, ['1 个已跟踪改动', 'ctx-1', 'link-1', 'link-2', 'ed-1', 'extra-reason']);
+  assert.notEqual(plan.reasons, plan.gitReasons);
+  assert.deepEqual(plan.groups.map((g) => g.kind), ['git', 'process', 'editor', 'link', 'context']);
+  const linkGroup = plan.groups.find((g) => g.kind === 'link');
+  assert.deepEqual(linkGroup.reasons, ['link-1', 'link-2']);
+  assert.deepEqual(linkGroup.items, [{ label: 'l1' }, { label: 'l2' }, { label: 'l3' }]);
+  assert.equal(M.hasOccupants(multi), true);
+  assert.deepEqual(M.occupantsOf(multi).map((o) => o.pid), [99]);
+  assert.deepEqual(M.agentOccupants(multi), []);
+  assert.deepEqual(M.otherOccupants(multi).map((o) => o.pid), [99]);
+});

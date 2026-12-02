@@ -827,3 +827,43 @@ func TestAgentCardSaysPreviewAndQuestionCount(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentReplyPreWriteRefusalsSetNotSent(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnv(t)
+	a, _ := e.repos()
+	ws := e.workspace(a)
+	term, m := notificationAgent(t, e, ws, a)
+
+	// Stale/empty questionID -> 409 with notSent:true.
+	w := e.do(http.MethodPost, "/api/agents/"+m.ID+"/reply", map[string]any{
+		"terminal": term.ID, "agent": "", "questionID": "", "text": "yes",
+	}, bearer)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("empty questionID status = %d %s", w.Code, w.Body)
+	}
+	assertNotSent(t, w, true)
+
+	// Stale question when agent is not waiting -> 409 with notSent:true.
+	w = e.do(http.MethodPost, "/api/agents/"+m.ID+"/reply", map[string]any{
+		"terminal": term.ID, "agent": "", "questionID": "nonexistent-q", "text": "yes",
+	}, bearer)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("stale question status = %d %s", w.Code, w.Body)
+	}
+	assertNotSent(t, w, true)
+
+	// Permission ask (terminalOnly refusal) -> 409 with notSent:true.
+	notificationHook(t, m, "PermissionRequest", map[string]any{"tool_name": "Bash", "tool_input": map[string]any{"command": "rm -rf /tmp/x"}})
+	q := waitingQuestion(t, e, m.ID)
+	w = e.do(http.MethodPost, "/api/agents/"+m.ID+"/reply", map[string]any{
+		"terminal": term.ID, "agent": "", "questionID": q.QuestionID, "text": "1",
+	}, bearer)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("terminalOnly status = %d %s, want 409", w.Code, w.Body)
+	}
+	assertNotSent(t, w, true)
+}
+

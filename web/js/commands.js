@@ -117,9 +117,8 @@ export function runFrom(id, source, ...args) { return invoke(id, source, args); 
 export const runShortcut = (id, source = 'command', event) => (consumeDialogShortcut(id, event) || runFrom(id, source));
 
 // On non-Mac, "Mod+Ctrl" (Ctrl+Cmd on Mac) becomes Ctrl+Alt.
-function matches(k, e) {
-  const key = codeKey(e.code || '');
-  if (key !== k.key) return false;
+function matches(k, e, eventKey = codeKey(e.code || '')) {
+  if (eventKey !== k.key) return false;
   if (isMac) return e.metaKey === k.mod && e.ctrlKey === k.ctrl && e.shiftKey === k.shift && e.altKey === k.alt;
   const wantAlt = k.alt || (k.mod && k.ctrl);
   return e.ctrlKey === (k.mod || k.ctrl) && !e.metaKey && e.shiftKey === k.shift && e.altKey === wantAlt;
@@ -164,11 +163,13 @@ function onKeyDown(e) {
   const captureOwned = capturingShortcut && (!captureRepeatCode || (e.repeat && e.code === captureRepeatCode));
   if (isImeOwned(e) || captureOwned) return;
   if (!(e.metaKey || e.ctrlKey || e.altKey)) return;
+  const eventKey = codeKey(e.code || '');
+  if (!eventKey) return;
   const inTerminal = !!e.target.closest?.('.xterm');
   const inText = !inTerminal && !!e.target.closest?.(TEXT_FIELD);
   for (const c of cmds.values()) {
     for (const k of c.keys) {
-      if (!matches(k, e)) continue;
+      if (!matches(k, e, eventKey)) continue;
       if (!isMac && inTerminal && !(e.shiftKey || e.altKey)) return; // leave plain Ctrl+X to the shell
       if (c.textKey && inText) continue;
       if (!dialogOpen() && c.enabled && !c.enabled()) continue;

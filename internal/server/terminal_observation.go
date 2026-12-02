@@ -91,13 +91,33 @@ func (c *terminalObservations) foreground(info ptyd.Info, load func(int) []provi
 // reuse the binding while the CLI process identity is unchanged without
 // re-running proc/lsof scans.
 func (c *terminalObservations) noteManualSession(info ptyd.Info, engine string, ownerPID int, ownerStart string, ms providers.ManualSession) {
+	c.noteManualSessionAt(info, engine, ownerPID, ownerStart, ms, time.Now())
+}
+
+func (c *terminalObservations) noteManualSessionAt(info ptyd.Info, engine string, ownerPID int, ownerStart string, ms providers.ManualSession, at time.Time) {
 	o := c.entry(info.ID)
 	o.mu.Lock()
-	o.sessionPID, o.sessionEngine = info.PID, engine
-	o.sessionOwnerPID, o.sessionOwnerStart = ownerPID, ownerStart
-	o.sessionInput = info.InputAt
-	o.sessionChecked = time.Now()
-	o.session, o.sessionOK = ms, true
+	if !o.sessionChecked.After(at) {
+		o.sessionPID, o.sessionEngine = info.PID, engine
+		o.sessionOwnerPID, o.sessionOwnerStart = ownerPID, ownerStart
+		o.sessionInput = info.InputAt
+		o.sessionChecked = time.Now()
+		o.session, o.sessionOK = ms, true
+	}
+	o.mu.Unlock()
+}
+
+// clearManualSession drops a cached manual session when a fresh foreground
+// probe started at `at` proved no session is bound, without clobbering newer
+// observations.
+func (c *terminalObservations) clearManualSession(id string, at time.Time) {
+	o := c.entry(id)
+	o.mu.Lock()
+	if o.sessionOK && !o.sessionChecked.After(at) {
+		o.session = providers.ManualSession{}
+		o.sessionOK = false
+		o.sessionChecked = time.Now()
+	}
 	o.mu.Unlock()
 }
 

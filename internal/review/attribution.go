@@ -117,14 +117,6 @@ func SavedSince(path string, t time.Time) (time.Time, bool) {
 	return at, ok && !at.Before(t)
 }
 
-// savedLast reports whether an editor save is the file's last write.
-func savedLast(path string, mtime time.Time) bool {
-	saves.Lock()
-	t, ok := saves.at[path]
-	saves.Unlock()
-	return ok && !t.Before(mtime.Add(-busySlack))
-}
-
 type span struct{ from, to time.Time }
 
 func covers(spans []span, t time.Time) bool {
@@ -134,6 +126,45 @@ func covers(spans []span, t time.Time) bool {
 		}
 	}
 	return false
+}
+
+func mergeSpans(spans []span) []span {
+	valid := spans[:0]
+	for _, s := range spans {
+		if !s.from.After(s.to) {
+			valid = append(valid, s)
+		}
+	}
+	if len(valid) <= 1 {
+		clear(spans[len(valid):])
+		return valid
+	}
+	sort.Slice(valid, func(i, j int) bool {
+		if !valid[i].from.Equal(valid[j].from) {
+			return valid[i].from.Before(valid[j].from)
+		}
+		return valid[i].to.Before(valid[j].to)
+	})
+	merged := valid[:1]
+	for _, s := range valid[1:] {
+		last := &merged[len(merged)-1]
+		if !s.from.After(last.to) {
+			if s.to.After(last.to) {
+				last.to = s.to
+			}
+		} else {
+			merged = append(merged, s)
+		}
+	}
+	clear(spans[len(merged):])
+	return merged
+}
+
+func coversMerged(spans []span, t time.Time) bool {
+	i := sort.Search(len(spans), func(i int) bool {
+		return spans[i].from.After(t)
+	})
+	return i > 0 && !t.After(spans[i-1].to)
 }
 
 // busySpans are the periods an Agent worked, from its native records. A turn
@@ -189,24 +220,23 @@ func busySpans(s model.Snapshot, now time.Time) []span {
 	}
 	sort.Slice(starts, func(i, j int) bool { return starts[i].Before(starts[j]) })
 	sort.Slice(marks, func(i, j int) bool { return marks[i].Before(marks[j]) })
+	mi := 0
 	for i, from := range starts {
 		to := from
 		last := i == len(starts)-1
-		for _, m := range marks {
-			if m.Before(from) {
-				continue
-			}
-			if !last && !m.Before(starts[i+1]) {
-				break
-			}
-			to = m
+		for mi < len(marks) && marks[mi].Before(from) {
+			mi++
+		}
+		for mi < len(marks) && (last || marks[mi].Before(starts[i+1])) {
+			to = marks[mi]
+			mi++
 		}
 		if last && working {
 			to = now
 		}
 		out = append(out, span{from.Add(-busySlack), to.Add(busySlack)})
 	}
-	return out
+	return mergeSpans(out)
 }
 
 // nativeRecords tells whether Loom reads the run's native records, the only
@@ -221,9 +251,14 @@ func nativeRecords(m model.Manifest) bool {
 // engine without native records: its own comparison takes every file changed
 // while it ran, minus the other Agents' work.
 func runSpans(m model.Manifest, snap model.Snapshot, ok bool, now time.Time) []span {
-	start, end := m.Created, now
 	var rt model.Runtime
-	if err := store.Read(m.ID, "runtime.json", &rt); err == nil {
+	hasRT := store.Read(m.ID, "runtime.json", &rt) == nil
+	return runSpansWithRuntime(m, rt, hasRT, snap, ok, now)
+}
+
+func runSpansWithRuntime(m model.Manifest, rt model.Runtime, hasRT bool, snap model.Snapshot, ok bool, now time.Time) []span {
+	start, end := m.Created, now
+	if hasRT {
 		if !rt.Started.IsZero() && rt.Started.Before(start) {
 			start = rt.Started
 		}
@@ -231,22 +266,33 @@ func runSpans(m model.Manifest, snap model.Snapshot, ok bool, now time.Time) []s
 			end = *rt.Exited
 		}
 	}
+	limit := end.Add(busySlack)
 	if !ok || !nativeRecords(m) {
-		return []span{{start.Add(-busySlack), end.Add(busySlack)}}
+		from := start.Add(-busySlack)
+		if from.After(limit) {
+			return nil
+		}
+		return []span{{from, limit}}
 	}
 	spans := busySpans(snap, end)
-	for i := range spans {
-		if spans[i].to.After(end.Add(busySlack)) {
-			spans[i].to = end.Add(busySlack)
+	kept := spans[:0]
+	for _, s := range spans {
+		if s.from.After(limit) {
+			break
 		}
+		if s.to.After(limit) {
+			s.to = limit
+		}
+		kept = append(kept, s)
 	}
-	return spans
+	clear(spans[len(kept):])
+	return kept
 }
 
 // BusyAt reports whether run m was working at t by the same busy spans that
 // attribute command changes (loomd's checkout notices name who moved HEAD).
 func BusyAt(m model.Manifest, snap model.Snapshot, t time.Time) bool {
-	return covers(runSpans(m, snap, true, time.Now()), t)
+	return coversMerged(runSpans(m, snap, true, time.Now()), t)
 }
 
 // overlaps reports whether directory a contains b or b contains a.
@@ -319,7 +365,7 @@ func (c *Compare) startHead(ctx context.Context) string {
 
 // commandChanges adds the Agent's command changes to c.Paths/c.Shell and
 // counts what it leaves out (rules at the top of this file).
-func commandChanges(ctx context.Context, c *Compare, m model.Manifest, snap model.Snapshot) error {
+func commandChanges(ctx context.Context, c *Compare, m model.Manifest, rt model.Runtime, hasRT bool, snap model.Snapshot) error {
 	changed, err := changedFiles(ctx, c)
 	if err != nil {
 		return err
@@ -329,13 +375,13 @@ func commandChanges(ctx context.Context, c *Compare, m model.Manifest, snap mode
 	for _, p := range c.Paths {
 		recorded[p] = true
 	}
-	mine := runSpans(m, snap, true, now)
+	mine := runSpansWithRuntime(m, rt, hasRT, snap, true, now)
 	type cand struct {
 		rel   string
+		abs   string
 		mtime time.Time
 	}
 	var cands []cand
-	var earliest time.Time
 	for _, rel := range changed {
 		if recorded[rel] {
 			continue
@@ -346,17 +392,35 @@ func commandChanges(ctx context.Context, c *Compare, m model.Manifest, snap mode
 			continue // deleted: no modification time
 		}
 		t := info.ModTime()
-		if !covers(mine, t) || savedLast(abs, t) {
+		if !coversMerged(mine, t) {
 			continue
 		}
 		recorded[rel] = true // a path listed twice by git counts once
-		cands = append(cands, cand{rel, t})
-		if earliest.IsZero() || t.Before(earliest) {
-			earliest = t
-		}
+		cands = append(cands, cand{rel, abs, t})
 	}
 	if len(cands) == 0 {
 		return nil
+	}
+	saves.Lock()
+	if len(saves.at) > 0 {
+		kept := cands[:0]
+		for _, f := range cands {
+			if st, ok := saves.at[f.abs]; ok && !st.Before(f.mtime.Add(-busySlack)) {
+				continue
+			}
+			kept = append(kept, f)
+		}
+		cands = kept
+	}
+	saves.Unlock()
+	if len(cands) == 0 {
+		return nil
+	}
+	var earliest time.Time
+	for _, f := range cands {
+		if earliest.IsZero() || f.mtime.Before(earliest) {
+			earliest = f.mtime
+		}
 	}
 	// RF-2: files that came in with commits after the start (a pull, a
 	// checkout, a rebase, a commit) are not the Agent's command changes.
@@ -393,8 +457,9 @@ func commandChanges(ctx context.Context, c *Compare, m model.Manifest, snap mode
 			// files for its whole run (its own review lists them instead).
 			continue
 		}
-		var rt model.Runtime
-		if store.Read(o.ID, "runtime.json", &rt) == nil && rt.Exited != nil && rt.Exited.Add(busySlack).Before(earliest) {
+		var ort model.Runtime
+		hasORT := store.Read(o.ID, "runtime.json", &ort) == nil
+		if hasORT && ort.Exited != nil && ort.Exited.Add(busySlack).Before(earliest) {
 			continue // ended before any candidate was written
 		}
 		snap, ok := snapshotOf(o, max(time.Until(deadline), time.Millisecond))
@@ -407,17 +472,19 @@ func commandChanges(ctx context.Context, c *Compare, m model.Manifest, snap mode
 			edited[p] = true
 		}
 		if overlaps(o.CWD, c.Repo) || len(touched) > 0 {
-			others = append(others, runSpans(o, snap, ok, now)...)
+			others = append(others, runSpansWithRuntime(o, ort, hasORT, snap, ok, now)...)
 		}
 	}
+	others = mergeSpans(others)
+	unknown = mergeSpans(unknown)
 	sort.Slice(cands, func(i, j int) bool { return cands[i].rel < cands[j].rel })
 	for _, f := range cands {
 		switch {
 		case viaCommits[f.rel]:
 			c.ViaCommits++
-		case edited[f.rel] || covers(others, f.mtime):
+		case edited[f.rel] || coversMerged(others, f.mtime):
 			c.Unlisted++
-		case covers(unknown, f.mtime):
+		case coversMerged(unknown, f.mtime):
 			c.Unknown++
 		case len(c.Shell) >= maxShellPaths:
 			c.Truncated++

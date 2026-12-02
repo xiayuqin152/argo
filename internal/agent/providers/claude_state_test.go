@@ -228,3 +228,151 @@ func TestClaudeEscClearsAQuestionTheUserNeverAnswered(t *testing.T) {
 		t.Fatalf("after Esc: ask=%v state=%s", a.Ask, r.State)
 	}
 }
+
+func TestClaudeUnmatchedAskClearedByTurnDurationRewindErrorAndTurnEnd(t *testing.T) {
+	t.Parallel()
+	ask := claudeAssistant("2026-11-01T10:00:01Z", "tool_use", object{"type": "tool_use", "id": "q1", "name": "AskUserQuestion", "input": object{"questions": []any{object{"question": "which?", "options": []any{object{"label": "a"}, object{"label": "b"}}}}}})
+
+	cases := []struct {
+		name  string
+		extra []any
+		want  state.State
+	}{
+		{"turn_duration", []any{claudeRec("system", "2026-11-01T10:00:05Z", nil, object{"subtype": "turn_duration"})}, state.Done},
+		{"rewind_new_prompt", []any{claudePrompt("2026-11-01T10:00:05Z", "new prompt after rewind")}, state.Working},
+		{"api_error_message", []any{claudeRec("assistant", "2026-11-01T10:00:05Z", object{"role": "assistant", "content": []any{object{"type": "text", "text": "API Error: 503"}}}, object{"isApiErrorMessage": true, "error": "overloaded"})}, state.Error},
+		{"refusal", []any{claudeAssistant("2026-11-01T10:00:05Z", "refusal")}, state.Error},
+		{"retries_exhausted", []any{claudeRec("system", "2026-11-01T10:00:05Z", nil, object{"subtype": "api_error", "retryAttempt": 3.0, "maxRetries": 3.0, "error": object{"message": "overloaded"}})}, state.Error},
+		{"subsequent_end_turn", []any{claudeAssistant("2026-11-01T10:00:05Z", "end_turn", object{"type": "text", "text": "moving on"})}, state.Done},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			recs := append([]any{claudePrompt("2026-11-01T10:00:00Z", "go"), ask}, tc.extra...)
+			a, r := claudeStateOf(t, recs...)
+			if a.Ask != nil || r.State != tc.want {
+				t.Fatalf("%s: ask=%+v state=%s, want nil / %s", tc.name, a.Ask, r.State, tc.want)
+			}
+		})
+	}
+	// Same-record AskUserQuestion with end_turn must NOT immediately clear itself.
+	sameRec := claudeAssistant("2026-11-01T10:00:01Z", "end_turn", object{"type": "tool_use", "id": "q-same", "name": "AskUserQuestion", "input": object{"questions": []any{object{"question": "pick one?"}}}})
+	if a, r := claudeStateOf(t, claudePrompt("2026-11-01T10:00:00Z", "go"), sameRec); a.Ask == nil || r.State != state.Waiting {
+		t.Fatalf("same-record ask was cleared: ask=%+v state=%s", a.Ask, r.State)
+	}
+}
+
+func TestClaudeEscClearsPendingPermissionAndElicitation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "esc-perm-run")
+	hook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "root"})
+	hook(t, map[string]any{"hook_event_name": "PreToolUse", "session_id": "root", "tool_name": "Bash", "tool_use_id": "b1", "tool_input": map[string]any{"command": "rm -rf build"}})
+	hook(t, map[string]any{"hook_event_name": "PermissionRequest", "session_id": "root", "tool_name": "Bash", "tool_input": map[string]any{"command": "rm -rf build"}})
+	p := filepath.Join(t.TempDir(), "s.jsonl")
+	writeLines(t, p,
+		claudePrompt(time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano), "go"),
+		claudeToolUse(time.Now().Add(-30*time.Second).UTC().Format(time.RFC3339Nano), "b1"),
+		claudeText(time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)),
+	)
+	s := model.Snapshot{Agents: []model.Agent{{ID: "root"}}}
+	f := newClaudeFile(p)
+	if err := f.parse(&s.Agents[0], &s, map[string]string{}, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	readHooksWith(m, &s, nil, map[string]map[string]bool{"": {"b1": true}})
+	if s.Agents[0].Ask != nil || s.Agents[0].Status != model.Done || !s.Agents[0].Interrupted {
+		t.Fatalf("Esc during PermissionRequest stranded wait: status=%s interrupted=%v ask=%+v", s.Agents[0].Status, s.Agents[0].Interrupted, s.Agents[0].Ask)
+	}
+}
+
+func TestClaudeSubagentFailureAbortSidechainAndMergeSettle(t *testing.T) {
+	t.Parallel()
+	ts := func(sec int) string { return time.Date(2026, 11, 1, 10, 0, sec, 0, time.UTC).Format(time.RFC3339) }
+	p := filepath.Join(t.TempDir(), "s.jsonl")
+	writeLines(t, p,
+		claudePrompt(ts(0), "delegate work"),
+		claudeAssistant(ts(1), "tool_use",
+			object{"type": "tool_use", "id": "ag-fail", "name": "Agent", "input": object{"description": "failing sub"}},
+			object{"type": "tool_use", "id": "ag-abort", "name": "Agent", "input": object{"description": "aborted sub"}},
+			object{"type": "tool_use", "id": "ag-self", "name": "Agent", "input": object{"description": "malformed self id"}},
+		),
+		// Main-transcript sidechain / parent_tool_use_id records must NOT end or fail the lead!
+		claudeRec("assistant", ts(2), object{"role": "assistant", "stop_reason": "end_turn", "content": []any{object{"type": "text", "text": "sidechain end"}}}, object{"isSidechain": true}),
+		claudeRec("assistant", ts(3), object{"role": "assistant", "content": []any{object{"type": "text", "text": "API Error: 500"}}}, object{"parent_tool_use_id": "ag-fail", "isApiErrorMessage": true}),
+		// Failed subagent tool_result: marks child and task Failed; never marks asyncAgents.
+		claudeRec("user", ts(4), object{"role": "user", "content": []any{
+			object{"type": "tool_result", "tool_use_id": "ag-fail", "is_error": true, "content": "boom"},
+		}}, object{"toolUseResult": object{"agentId": "sub-fail", "status": "async_launched"}}),
+		// Aborted subagent with is_error=true: explicit aborted takes precedence -> Stopped.
+		claudeRec("user", ts(5), object{"role": "user", "content": []any{
+			object{"type": "tool_result", "tool_use_id": "ag-abort", "is_error": true, "content": "aborted"},
+		}}, object{"toolUseResult": object{"agentId": "sub-abort", "status": "aborted"}}),
+		// Malformed tool_result naming lead ID must NOT mutate lead status.
+		claudeRec("user", ts(6), object{"role": "user", "content": []any{
+			object{"type": "tool_result", "tool_use_id": "ag-self", "is_error": true, "content": "bad"},
+		}}, object{"toolUseResult": object{"agentId": "root", "status": "failed"}}),
+	)
+	s := model.Snapshot{Agents: []model.Agent{{ID: "root"}}}
+	f := newClaudeFile(p)
+	if err := f.parse(&s.Agents[0], &s, map[string]string{}, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if s.Agents[0].Status != model.Active {
+		t.Fatalf("lead status corrupted by sidechain or self-id tool_result: %s", s.Agents[0].Status)
+	}
+	if f.asyncAgents["sub-fail"] {
+		t.Fatal("failed async_launched subagent was recorded in asyncAgents")
+	}
+	if a := agentOf(s, "sub-fail"); a == nil || a.Status != model.Failed {
+		t.Fatalf("sub-fail = %+v, want Failed", a)
+	}
+	if a := agentOf(s, "sub-abort"); a == nil || a.Status != model.Stopped {
+		t.Fatalf("sub-abort = %+v, want Stopped", a)
+	}
+	for _, task := range s.Tasks {
+		switch task.ID {
+		case "delegate:ag-fail":
+			if task.Status != model.Failed {
+				t.Fatalf("task ag-fail status = %s, want Failed", task.Status)
+			}
+		case "delegate:ag-abort":
+			if task.Status != model.Stopped {
+				t.Fatalf("task ag-abort status = %s, want Stopped", task.Status)
+			}
+		}
+	}
+
+	// mergeSubIndexed settles open tools and stale Ask when parent override applies.
+	c := newClaudeSession(p, model.Agent{ID: "root"}, time.Time{})
+	sub := &claudeSub{
+		file: newClaudeFile("sub.jsonl"),
+		agent: model.Agent{
+			ID:       "sub-abort",
+			ParentID: "root",
+			Status:   model.Active,
+			StatusAt: time.Date(2026, 11, 1, 10, 0, 4, 0, time.UTC),
+			Open:     []model.ToolCall{{ID: "t1", Name: "Bash", At: time.Date(2026, 11, 1, 10, 0, 4, 0, time.UTC)}},
+			Ask:      &model.Ask{ID: "q1", Kind: "question", Text: "pending?", At: time.Date(2026, 11, 1, 10, 0, 4, 0, time.UTC)},
+		},
+	}
+	c.mergeSub(&s, "sub-abort", sub)
+	merged := agentOf(s, "sub-abort")
+	if merged == nil || merged.Status != model.Stopped || len(merged.Open) != 0 || merged.Ask != nil {
+		t.Fatalf("mergeSub did not settle open tools / stale Ask: %+v", merged)
+	}
+
+	// readSubIndexed hardens ParentID when s.Agents[0].ID is empty so sidechain
+	// subagent transcripts still parse normally.
+	subPath := filepath.Join(t.TempDir(), "agent-child1.jsonl")
+	writeLines(t, subPath,
+		claudeRec("user", ts(1), object{"role": "user", "content": "do sub work"}, object{"isSidechain": true}),
+		claudeRec("assistant", ts(2), object{"role": "assistant", "stop_reason": "end_turn", "content": []any{object{"type": "text", "text": "done"}}}, object{"isSidechain": true}),
+	)
+	sEmpty := model.Snapshot{Agents: []model.Agent{{ID: ""}}}
+	c.readSub(&sEmpty, "child1", subPath, time.Time{})
+	child := agentOf(sEmpty, "child1")
+	if child == nil || child.ParentID != "main" || child.Status != model.Done {
+		t.Fatalf("readSub with empty lead ID = %+v", child)
+	}
+}

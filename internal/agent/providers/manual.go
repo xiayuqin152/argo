@@ -927,7 +927,7 @@ func newClaudeTranscript(p ForegroundProcess, cwd, config string, skip []string)
 		if !ok || born.Before(started) {
 			continue
 		}
-		if _, transcriptCWD, ok := claudeTranscriptIdentity(f); !ok || !paths.SameDir(transcriptCWD, cwd) {
+		if _, headCWD, tailCWD, ok := claudeTranscriptCWDs(f); !ok || !claudeTranscriptMatchesCWD(headCWD, tailCWD, cwd) {
 			continue
 		}
 		info, err := os.Stat(f)
@@ -1035,17 +1035,6 @@ func verifyClaudeTranscript(path, id, cwd string) bool {
 
 func claudeTranscriptMatchesCWD(headCWD, tailCWD, cwd string) bool {
 	return (tailCWD != "" && paths.SameDir(tailCWD, cwd)) || (headCWD != "" && paths.SameDir(headCWD, cwd))
-}
-
-// claudeTranscriptIdentity reads the session id near the start and the latest
-// cwd near the end. The start may still describe an earlier cwd after a
-// resume, so the tail wins when both exist.
-func claudeTranscriptIdentity(path string) (id, cwd string, ok bool) {
-	id, headCWD, tailCWD, ok := claudeTranscriptCWDs(path)
-	if tailCWD != "" {
-		return id, tailCWD, ok
-	}
-	return id, headCWD, ok
 }
 
 var (

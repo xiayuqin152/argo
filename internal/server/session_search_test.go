@@ -363,3 +363,181 @@ func TestSessionSearchWithoutPtydStillSearchesHistory(t *testing.T) {
 		t.Fatalf("running=1 without ptyd: %d %s", w.Code, w.Body)
 	}
 }
+
+func TestSessionSearchLiveRunIndexParityAndTieBreak(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	realHome := t.TempDir()
+	linkHome := filepath.Join(t.TempDir(), "home-link")
+	if err := os.Symlink(realHome, linkHome); err != nil {
+		t.Fatal(err)
+	}
+	// Run whose binding.json moved it from root-a to cur-b.
+	boundManifest := model.Manifest{
+		ID:            "run-bound",
+		RootSessionID: "root-a",
+		NativeHome:    linkHome,
+		Profile:       model.Profile{Name: "c", Engine: "claude"},
+	}
+	if err := store.Create(boundManifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(boundManifest.ID, "binding.json", map[string]string{
+		"session_id": "cur-b",
+		"transcript": filepath.Join(realHome, "projects", "p", "cur-b.jsonl"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	otherProfile := model.Profile{Name: "custom", Engine: "other"}
+	claudeProfile := model.Profile{Name: "c", Engine: "claude"}
+
+	runs := liveRuns{
+		// idx 0: unresolved home for engine "other", matches ID "tie-other" (triggers error path)
+		{m: model.Manifest{ID: "unresolved-0", RootSessionID: "tie-other", Profile: otherProfile}, terminal: "t0", ws: "w0"},
+		// idx 1: matches "tie-other" by transcript source
+		{m: model.Manifest{ID: "source-1", Profile: otherProfile}, source: "/x/tie-other.jsonl", terminal: "t1", ws: "w1"},
+		// idx 2: matches "tie-1" by session ID (earlier than idx 3 source)
+		{m: model.Manifest{ID: "id-first-2", RootSessionID: "tie-1", NativeHome: linkHome, Profile: claudeProfile}, terminal: "t2", ws: "w2"},
+		// idx 3: matches "tie-1" by transcript source (later than idx 2)
+		{m: model.Manifest{ID: "source-later-3", Profile: claudeProfile}, source: "/x/tie-1.jsonl", terminal: "t3", ws: "w3"},
+		// idx 4: matches "tie-2" by transcript source (earlier than idx 5 ID)
+		{m: model.Manifest{ID: "source-first-4", Profile: claudeProfile}, source: "/x/tie-2.jsonl", terminal: "t4", ws: "w4"},
+		// idx 5: matches "tie-2" by session ID (later than idx 4)
+		{m: model.Manifest{ID: "id-later-5", RootSessionID: "tie-2", NativeHome: realHome, Profile: claudeProfile}, terminal: "t5", ws: "w5"},
+		// idx 6: duplicate source of idx 4 (idx 4 must win)
+		{m: model.Manifest{ID: "source-dup-6", Profile: claudeProfile}, source: "/x/./tie-2.jsonl", terminal: "t6", ws: "w6"},
+		// idx 7: run with binding.json moved from root-a to cur-b and symlinked NativeHome
+		{m: boundManifest, terminal: "t7", ws: "w7"},
+	}
+
+	ix := runs.index()
+	cases := []struct {
+		name string
+		sess sessions.Session
+		want string
+	}{
+		{"unresolved idx 0 falls through to source idx 1", sessions.Session{Engine: "other", ID: "tie-other", Home: realHome, Transcript: "/x/tie-other.jsonl"}, "source-1"},
+		{"unresolved idx 0 with no source match returns empty", sessions.Session{Engine: "other", ID: "tie-other", Home: realHome, Transcript: "/x/other.jsonl"}, ""},
+		{"empty sess.Home fails MatchesNativeSession", sessions.Session{Engine: "claude", ID: "tie-1", Home: "", Transcript: "/x/other.jsonl"}, ""},
+		{"earlier ID beats later source", sessions.Session{Engine: "claude", ID: "tie-1", Home: realHome, Transcript: "/x/tie-1.jsonl"}, "id-first-2"},
+		{"earlier source beats later ID and duplicate source", sessions.Session{Engine: "claude", ID: "tie-2", Home: realHome, Transcript: "/x/tie-2.jsonl"}, "source-first-4"},
+		{"binding root session via symlink home", sessions.Session{Engine: "claude", ID: "root-a", Home: realHome, Transcript: "/x/root-a.jsonl"}, "run-bound"},
+		{"binding current session via symlink home", sessions.Session{Engine: "claude", ID: "cur-b", Home: realHome, Transcript: "/x/cur-b.jsonl"}, "run-bound"},
+		{"binding current session wrong home", sessions.Session{Engine: "claude", ID: "cur-b", Home: t.TempDir(), Transcript: "/x/cur-b.jsonl"}, ""},
+	}
+	for _, tc := range cases {
+		wantOwner, wantOK := runs.owner(tc.sess)
+		gotOwner, gotOK := ix.owner(tc.sess)
+		if gotOK != wantOK || gotOwner != wantOwner {
+			t.Fatalf("%s: index.owner = (%+v, %v), liveRuns.owner = (%+v, %v)", tc.name, gotOwner, gotOK, wantOwner, wantOK)
+		}
+		gotID := ""
+		if gotOK {
+			gotID = gotOwner.run
+		}
+		if gotID != tc.want {
+			t.Fatalf("%s: owner = %q, want %q", tc.name, gotID, tc.want)
+		}
+	}
+}
+
+func TestSessionSearchMarkAutoMatchesSymlinkBindingAndEmptyHome(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	clear(autoInputCache.m)
+
+	realHome := t.TempDir()
+	linkHome := filepath.Join(t.TempDir(), "home-link")
+	if err := os.Symlink(realHome, linkHome); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 11, 8, 3, 0, 0, 0, time.UTC)
+
+	// Run 1: binding moves session from s-root to s-cur, transcript lives under linkHome.
+	if err := store.Create(model.Manifest{
+		ID:            "r-bound",
+		RootSessionID: "s-root",
+		NativeHome:    linkHome,
+		Profile:       model.Profile{Engine: "claude"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write("r-bound", "binding.json", map[string]string{
+		"session_id": "s-cur",
+		"transcript": filepath.Join(linkHome, "projects", "p", "s-cur.jsonl"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendAutoInput("r-bound", model.AutoInput{At: t0, Text: "继续执行", Reason: model.AutoErrorResume}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 2: binding has same session_id == RootSessionID (must not duplicate run ID).
+	if err := store.Create(model.Manifest{
+		ID:            "r-same",
+		RootSessionID: "s-same",
+		NativeHome:    realHome,
+		Profile:       model.Profile{Engine: "claude"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write("r-same", "binding.json", map[string]string{
+		"session_id": "s-same",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendAutoInput("r-same", model.AutoInput{At: t0, Text: "同会话续跑", Reason: model.AutoErrorResume}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 3: empty NativeHome (must never match empty ss.Home).
+	if err := store.Create(model.Manifest{
+		ID:            "r-empty",
+		RootSessionID: "s-empty",
+		Profile:       model.Profile{Engine: "other"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendAutoInput("r-empty", model.AutoInput{At: t0, Text: "空目录", Reason: model.AutoErrorResume}); err != nil {
+		t.Fatal(err)
+	}
+
+	readsByRun := map[string]int{}
+	old := readAutoInputs
+	t.Cleanup(func() { readAutoInputs = old })
+	readAutoInputs = func(run string) ([]model.AutoInput, error) {
+		readsByRun[run]++
+		return old(run)
+	}
+
+	res := sessions.SearchResult{Sessions: []sessions.SearchSession{
+		{Engine: "claude", ID: "s-root", Home: realHome, Matches: []sessions.SearchMatch{{Role: "user", At: t0.Add(time.Second), Snippet: "继续执行"}}},
+		{Engine: "claude", ID: "s-cur", Home: realHome, Matches: []sessions.SearchMatch{{Role: "user", At: t0.Add(time.Second), Snippet: "继续执行"}}},
+		{Engine: "claude", ID: "s-same", Home: linkHome, Matches: []sessions.SearchMatch{{Role: "user", At: t0.Add(time.Second), Snippet: "同会话续跑"}}},
+		{Engine: "other", ID: "s-empty", Home: "", Matches: []sessions.SearchMatch{{Role: "user", At: t0.Add(time.Second), Snippet: "空目录"}}},
+	}}
+	markAutoMatches(&res)
+	if res.Sessions[0].Matches[0].By != "argo" {
+		t.Fatalf("root session not marked via symlink home: %+v", res.Sessions[0].Matches[0])
+	}
+	if res.Sessions[1].Matches[0].By != "argo" {
+		t.Fatalf("bound current session not marked via symlink home: %+v", res.Sessions[1].Matches[0])
+	}
+	if res.Sessions[2].Matches[0].By != "argo" {
+		t.Fatalf("same-id session not marked via symlink home: %+v", res.Sessions[2].Matches[0])
+	}
+	if res.Sessions[3].Matches[0].By != "" {
+		t.Fatalf("empty home must never match: %+v", res.Sessions[3].Matches[0])
+	}
+	if readsByRun["r-same"] != 1 {
+		t.Fatalf("r-same read %d times (duplicate run ID suspected)", readsByRun["r-same"])
+	}
+	if readsByRun["r-empty"] != 0 {
+		t.Fatalf("r-empty should not have been read: %d", readsByRun["r-empty"])
+	}
+}

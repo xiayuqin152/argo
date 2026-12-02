@@ -141,12 +141,24 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 	read := func() (model.Snapshot, bool) {
 		defer t.workers.Done()
 		defer func() { stop(); cancel() }()
+		committed := false
 		// Keep the entry pinned even if the parser panics; never swallow a panic.
-		defer func() { t.mu.Lock(); tail.loading = false; tail.cancel = nil; t.mu.Unlock() }()
+		defer func() {
+			if !committed {
+				t.mu.Lock()
+				tail.loading = false
+				tail.cancel = nil
+				t.mu.Unlock()
+			}
+		}()
 		err := tail.read(readCtx, s.Transcript, t.reader)
+		canceled := readCtx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+		var raw model.Snapshot
+		if !canceled {
+			raw = tail.snapshot()
+		}
 		t.mu.Lock()
-		defer t.mu.Unlock()
-		if readCtx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if canceled || readCtx.Err() != nil {
 			tail.ready = false
 			tail.lastSnap = model.Snapshot{}
 			tail.claude = nil
@@ -156,11 +168,21 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 			tail.codex = nil
 			tail.codexFiles = nil
 			tail.codexMissing = nil
+			tail.loading = false
+			tail.cancel = nil
+			committed = true
+			t.mu.Unlock()
 			return model.Snapshot{}, false
 		}
 		tail.ready = true
-		raw := cloneManualSnapshot(tail.snapshot())
 		tail.lastSnap = raw
+		tail.loading = false
+		tail.cancel = nil
+		committed = true
+		t.mu.Unlock()
+		if cold || len(raw.Agents) == 0 {
+			return model.Snapshot{}, false
+		}
 		snap := settleManualSnapshot(raw, s.Started)
 		return snap, len(snap.Agents) > 0
 	}
@@ -229,7 +251,10 @@ func (t *manualTail) buildClaudeSnapshot(path string) model.Snapshot {
 	}
 	sessionDir := filepath.Join(filepath.Dir(path), strings.TrimSuffix(filepath.Base(path), ".jsonl"))
 	subDir := filepath.Join(sessionDir, "subagents")
+	var agentIdx map[string]int
+	hasSubDir := false
 	if info, err := os.Stat(subDir); err == nil && info.IsDir() {
+		hasSubDir = true
 		if !info.ModTime().Equal(t.subDirMod) || t.subFiles == nil {
 			entries, _ := os.ReadDir(subDir)
 			files := make([]string, 0, len(entries))
@@ -241,24 +266,29 @@ func (t *manualTail) buildClaudeSnapshot(path string) model.Snapshot {
 			t.subFiles = files
 			t.subDirMod = info.ModTime()
 		}
-		for _, name := range t.subFiles {
-			if c.readContext != nil && c.readContext.Err() != nil {
-				return model.Snapshot{}
+		if len(t.subFiles) > 0 {
+			agentIdx = claudeBuildAgentIndex(snap.Agents)
+			for _, name := range t.subFiles {
+				if c.readContext != nil && c.readContext.Err() != nil {
+					return model.Snapshot{}
+				}
+				id := strings.TrimSuffix(strings.TrimPrefix(name, "agent-"), ".jsonl")
+				c.readSubIndexed(&snap, agentIdx, id, filepath.Join(subDir, name), t.subDirMod)
 			}
-			id := strings.TrimSuffix(strings.TrimPrefix(name, "agent-"), ".jsonl")
-			c.readSub(&snap, id, filepath.Join(subDir, name), t.subDirMod)
 		}
 	} else {
 		t.subDirMod, t.subFiles = time.Time{}, nil
+		c.wfRootMod, c.wfRunIDs = time.Time{}, nil
 	}
-	wfRoot := filepath.Join(subDir, "workflows")
-	if info, err := os.Stat(wfRoot); (err == nil && info.IsDir()) || len(c.runs) > 0 {
-		c.readWorkflows(&snap, sessionDir)
+	if hasSubDir || len(c.main.workflowRuns) > 0 || len(c.runs) > 0 {
+		c.readWorkflowsIndexed(&snap, agentIdx, sessionDir)
 	}
 	if c.readContext != nil && c.readContext.Err() != nil {
 		return model.Snapshot{}
 	}
-	c.settleWorkflows(&snap, nil)
+	if len(c.runs) > 0 || len(c.main.workflowRuns) > 0 {
+		c.settleWorkflows(&snap, nil)
+	}
 	return snap
 }
 
@@ -351,30 +381,37 @@ func manualCodexTranscripts(rootPath string) []string {
 func (t *manualTail) snapshot() model.Snapshot {
 	switch {
 	case t.claude != nil:
-		if len(t.claudeSnap.Agents) == 0 {
+		snap := t.claudeSnap
+		t.claudeSnap = model.Snapshot{}
+		if len(snap.Agents) == 0 {
 			return model.Snapshot{}
+		}
+		for i := range snap.Tasks {
+			snap.Tasks[i].BlockedBy = slices.Clone(snap.Tasks[i].BlockedBy)
+			snap.Tasks[i].Entries = slices.Clone(snap.Tasks[i].Entries)
+		}
+		for i := range snap.Workflows {
+			snap.Workflows[i].Phases = slices.Clone(snap.Workflows[i].Phases)
 		}
 		return model.Snapshot{
 			Observed:    true,
-			Title:       t.claudeSnap.Title,
-			TitleManual: t.claudeSnap.TitleManual,
-			Agents:      cloneAgents(t.claudeSnap.Agents),
-			Tasks:       slices.Clone(t.claudeSnap.Tasks),
-			Workflows:   slices.Clone(t.claudeSnap.Workflows),
+			Title:       snap.Title,
+			TitleManual: snap.TitleManual,
+			Agents:      snap.Agents,
+			Tasks:       snap.Tasks,
+			Workflows:   snap.Workflows,
 		}
 	case t.codex != nil:
-		view := t.codex.clone()
-		view.finalize()
-		agents := make([]model.Agent, 0, len(view.order))
-		for _, id := range view.order {
-			a := view.agents[id].Clone()
+		if len(t.codex.order) == 0 {
+			return model.Snapshot{}
+		}
+		agents := make([]model.Agent, 0, len(t.codex.order))
+		for _, id := range t.codex.order {
+			a := t.codex.agents[id].Clone()
 			if a.Name == "" {
 				a.Name = model.Clip(id, 12)
 			}
 			agents = append(agents, a)
-		}
-		if len(agents) == 0 {
-			return model.Snapshot{}
 		}
 		return model.Snapshot{Observed: true, Agents: agents}
 	}

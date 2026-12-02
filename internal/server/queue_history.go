@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 
@@ -26,7 +27,27 @@ var errNativeSourcesUnreadable = errors.New("部分续接前交接记录暂不�
 // time; taking predecessor locks from a locked queue view reverses adopt's
 // source-before-destination order.
 func (h *queueHub) nativeHistorySources(ctx context.Context, run string) ([]nativeHistorySource, error) {
-	var teamsCache *providers.ReadOnlyTeams
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m, err := store.ManifestReadOnly(run)
+	if err != nil {
+		return nil, err
+	}
+	if !m.Resume {
+		return nil, nil
+	}
+	origin, home := managedOrigin(m), providers.NativeHome(m)
+	if !origin.Valid() || home == "" {
+		return nil, nil
+	}
+	teamsCache, err := providers.LoadReadOnlyTeamsFor(ctx, m.WorkspaceID, m.Profile.Engine)
+	if cancel := ctx.Err(); cancel != nil {
+		return nil, cancel
+	}
+	if err != nil {
+		return nil, errNativeSourcesUnreadable
+	}
 	return h.nativeHistorySourcesFrom(ctx, run, &teamsCache)
 }
 
@@ -93,6 +114,16 @@ func (h *queueHub) nativeHistorySourcesFrom(ctx context.Context, run string, tea
 		}
 		if previous.WorkspaceID != m.WorkspaceID || previous.Profile.Engine != origin.Engine || !previous.Created.Before(m.Created) {
 			continue
+		}
+		h.mu.Lock()
+		_, loaded := h.runs[id]
+		h.mu.Unlock()
+		if !loaded {
+			if path, perr := sessionQueuePath(id); perr == nil {
+				if _, serr := os.Stat(path); errors.Is(serr, os.ErrNotExist) {
+					continue
+				}
+			}
 		}
 		q, err := h.getContext(ctx, id)
 		if err != nil {

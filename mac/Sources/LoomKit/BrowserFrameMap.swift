@@ -86,7 +86,17 @@ public struct BrowserFrameLevel: Equatable, Sendable {
 /// call never overlaps an inout access.
 @MainActor
 public final class BrowserFrameMap {
+    private struct DeadEntry {
+        let id: Int
+        let token: String
+    }
+
     public private(set) var docs: [String: BrowserFrameDoc] = [:]
+    private var liveTokens: Set<String> = []
+    private var liveMainTokens: Set<String> = []
+    private var deadCount = 0
+    private var deadHeap: [DeadEntry] = []
+    private var inDeadHeap: Set<String> = []
     private var names: [Int: Name] = [:]
     private var locals: [String: Int] = [:]
     private var next = 1
@@ -106,24 +116,41 @@ public final class BrowserFrameMap {
     @discardableResult
     public func report(token: String, isMain: Bool, url: String, path: [Int]?, width: Double, height: Double) -> Int {
         if isMain, token != mainToken {
-            for k in docs.keys { docs[k]?.alive = false }
+            let oldMain = Array(liveMainTokens)
+            for k in oldMain { markDocDead(k) }
+            let oldSub = Array(liveTokens)
+            for k in oldSub { markDocDead(k) }
             mainToken = token
         }
-        var doc = docs[token] ?? BrowserFrameDoc(token: token, id: isMain ? 0 : take(), isMain: isMain, url: url,
-                                                 path: nil, width: 0, height: 0, alive: true)
-        if docs[token] == nil, !isMain { names[doc.id] = .doc(token) }
+        var doc: BrowserFrameDoc
+        if let existing = docs[token] {
+            doc = existing
+            if !doc.alive, !doc.isMain {
+                deadCount -= 1
+            }
+        } else {
+            let id = isMain ? 0 : take()
+            doc = BrowserFrameDoc(token: token, id: id, isMain: isMain, url: url,
+                                  path: nil, width: 0, height: 0, alive: true)
+            if !isMain { names[id] = .doc(token) }
+        }
         doc.url = url
         doc.path = isMain ? [] : path
         doc.width = width
         doc.height = height
         doc.alive = true
         docs[token] = doc
+        if doc.isMain {
+            liveMainTokens.insert(token)
+        } else {
+            liveTokens.insert(token)
+        }
         prune()
         return doc.id
     }
 
     /// A "gone" message (pagehide).
-    public func gone(token: String) { docs[token]?.alive = false }
+    public func gone(token: String) { markDocDead(token) }
 
     /// Fresh path and viewport of a live document (read before composing).
     public func update(token: String, url: String, path: [Int]?, width: Double, height: Double) {
@@ -135,7 +162,22 @@ public final class BrowserFrameMap {
         docs[token] = d
     }
 
-    public func markDead(token: String) { docs[token]?.alive = false }
+    public func markDead(token: String) { markDocDead(token) }
+
+    private func markDocDead(_ token: String) {
+        guard var doc = docs[token], doc.alive else { return }
+        doc.alive = false
+        docs[token] = doc
+        if doc.isMain {
+            liveMainTokens.remove(token)
+        } else {
+            liveTokens.remove(token)
+            deadCount += 1
+            if inDeadHeap.insert(token).inserted {
+                deadHeapPush(DeadEntry(id: doc.id, token: token))
+            }
+        }
+    }
 
     /// The main document; one without a report (no frame script yet) is the
     /// main frame without a token.
@@ -146,7 +188,7 @@ public final class BrowserFrameMap {
 
     /// Live subframe documents by name.
     public var liveFrames: [BrowserFrameDoc] {
-        docs.values.filter { $0.alive && !$0.isMain }.sorted { $0.id < $1.id }
+        liveTokens.compactMap { docs[$0] }.sorted { $0.id < $1.id }
     }
 
     /// ctx.remote for the page side: paths of frames with their own instance.
@@ -155,10 +197,120 @@ public final class BrowserFrameMap {
     }
 
     public func doc(atPath path: String) -> BrowserFrameDoc? {
-        liveFrames.first { $0.path.map(Self.pathKey) == path }
+        var best: BrowserFrameDoc?
+        for token in liveTokens {
+            guard let d = docs[token], let p = d.path, Self.pathMatches(p, key: path) else { continue }
+            if best == nil || d.id < best!.id { best = d }
+        }
+        return best
     }
 
     static func pathKey(_ p: [Int]) -> String { p.map(String.init).joined(separator: ".") }
+
+    static func pathMatches(_ p: [Int], key: String) -> Bool {
+        let utf8 = key.utf8
+        if p.isEmpty { return utf8.isEmpty }
+        if utf8.isEmpty { return false }
+        var i = utf8.startIndex
+        let end = utf8.endIndex
+        for (idx, expected) in p.enumerated() {
+            if idx > 0 {
+                guard i < end, utf8[i] == 0x2E else { return false }
+                utf8.formIndex(after: &i)
+            }
+            guard i < end else { return false }
+            let negative: Bool
+            if utf8[i] == 0x2D {
+                negative = true
+                utf8.formIndex(after: &i)
+                guard i < end else { return false }
+            } else {
+                negative = false
+            }
+            let first = utf8[i]
+            guard first >= 0x30 && first <= 0x39 else { return false }
+            if negative && first == 0x30 { return false }
+            var value = Int(first - 0x30)
+            if negative { value = -value }
+            utf8.formIndex(after: &i)
+            if first == 0x30 {
+                if i < end && utf8[i] != 0x2E { return false }
+            } else {
+                while i < end && utf8[i] != 0x2E {
+                    let b = utf8[i]
+                    guard b >= 0x30 && b <= 0x39 else { return false }
+                    let digit = Int(b - 0x30)
+                    let (scaled, mulOverflow) = value.multipliedReportingOverflow(by: 10)
+                    if mulOverflow { return false }
+                    let (next, addOverflow) = negative
+                        ? scaled.subtractingReportingOverflow(digit)
+                        : scaled.addingReportingOverflow(digit)
+                    if addOverflow { return false }
+                    value = next
+                    utf8.formIndex(after: &i)
+                }
+            }
+            if value != expected { return false }
+        }
+        return i == end
+    }
+
+    /// Parses `(f[0-9]{1,6})?e[0-9]{1,9}` in raw UTF-8.
+    /// Returns nil when invalid, `.some(nil)` for main-frame refs, or `.some(frameID)` for subframe refs.
+    static func parseRouteRef(_ ref: String) -> Int?? {
+        let utf8 = ref.utf8
+        var i = utf8.startIndex
+        let end = utf8.endIndex
+        guard i < end else { return nil }
+        var frameID: Int? = nil
+        if utf8[i] == 0x66 { // 'f'
+            utf8.formIndex(after: &i)
+            var digits = 0
+            var id = 0
+            while i < end {
+                let b = utf8[i]
+                if b >= 0x30 && b <= 0x39 {
+                    digits += 1
+                    if digits > 6 { return nil }
+                    id = id * 10 + Int(b - 0x30)
+                    utf8.formIndex(after: &i)
+                } else {
+                    break
+                }
+            }
+            guard digits >= 1 else { return nil }
+            frameID = id
+        }
+        guard i < end, utf8[i] == 0x65 else { return nil } // 'e'
+        utf8.formIndex(after: &i)
+        var eDigits = 0
+        while i < end {
+            let b = utf8[i]
+            guard b >= 0x30 && b <= 0x39 else { return nil }
+            eDigits += 1
+            if eDigits > 9 { return nil }
+            utf8.formIndex(after: &i)
+        }
+        guard eDigits >= 1 else { return nil }
+        return .some(frameID)
+    }
+
+    /// Parses `f[0-9]{1,6}` in raw UTF-8.
+    static func parseFrameName(_ name: String) -> Int? {
+        let utf8 = name.utf8
+        guard utf8.count >= 2 && utf8.count <= 7 else { return nil }
+        var i = utf8.startIndex
+        guard utf8[i] == 0x66 else { return nil } // 'f'
+        utf8.formIndex(after: &i)
+        var id = 0
+        while i < utf8.endIndex {
+            let b = utf8[i]
+            guard b >= 0x30 && b <= 0x39 else { return nil }
+            id = id * 10 + Int(b - 0x30)
+            utf8.formIndex(after: &i)
+        }
+        return id
+    }
 
     /// Target of a whole document (its own instance).
     public func target(_ doc: BrowserFrameDoc) -> BrowserFrameTarget {
@@ -183,19 +335,19 @@ public final class BrowserFrameMap {
     /// f3e12 / @f3e12 / ref=e12 → the document (and local frame) that owns it.
     public func route(_ raw: String) throws -> (target: BrowserFrameTarget, ref: String) {
         let ref = Self.clean(raw)
-        guard let m = ref.range(of: #"^(f[0-9]{1,6})?e[0-9]{1,9}$"#, options: .regularExpression), m.lowerBound == ref.startIndex else {
+        guard let frameID = Self.parseRouteRef(ref) else {
             throw BrowserError.badArgs("不是有效的元素引用：\(raw)（例如 @e12 或 @f3e12）")
         }
-        guard ref.hasPrefix("f"), let e = ref.firstIndex(of: "e") else { return (.main, ref) }
-        return (try frame(Int(ref[ref.index(after: ref.startIndex)..<e]) ?? -1, shown: ref), ref)
+        guard let id = frameID else { return (.main, ref) }
+        return (try frame(id, shown: ref), ref)
     }
 
     /// `find --frame f3`.
     public func frame(named name: String) throws -> BrowserFrameTarget {
-        guard name.range(of: #"^f[0-9]{1,6}$"#, options: .regularExpression) != nil else {
+        guard let id = Self.parseFrameName(name) else {
             throw BrowserError.badArgs("--frame 应为 f2 这样的 frame 名：\(name)")
         }
-        return try frame(Int(name.dropFirst()) ?? -1, shown: name)
+        return try frame(id, shown: name)
     }
 
     private func frame(_ id: Int, shown: String) throws -> BrowserFrameTarget {
@@ -221,14 +373,17 @@ public final class BrowserFrameMap {
     public func owner(of d: BrowserFrameDoc) -> (owner: BrowserFrameDoc, rel: [Int], slot: Int)? {
         guard let path = d.path, let slot = path.last else { return nil }
         var best = main
-        for o in liveFrames where o.token != d.token {
-            guard let op = o.path else { continue }
-            let n = op.count, bestN = best.path?.count ?? 0
-            guard n < path.count, n > bestN, Array(path.prefix(n)) == op else { continue }
+        var bestN = best.path?.count ?? 0
+        for token in liveTokens where token != d.token {
+            guard let o = docs[token], let op = o.path else { continue }
+            let n = op.count
+            guard n < path.count,
+                  n > bestN || (!best.isMain && n == bestN && o.id < best.id),
+                  path.starts(with: op) else { continue }
             best = o
+            bestN = n
         }
-        let start = best.path?.count ?? 0
-        return (best, Array(path[start..<(path.count - 1)]), slot)
+        return (best, Array(path[bestN..<(path.count - 1)]), slot)
     }
 
     /// Main frame → document, top level first; nil when a path is unknown.
@@ -282,10 +437,52 @@ public final class BrowserFrameMap {
         return next
     }
 
+    private func deadHeapPush(_ entry: DeadEntry) {
+        deadHeap.append(entry)
+        var i = deadHeap.count - 1
+        while i > 0 {
+            let parent = (i - 1) >> 1
+            if deadHeap[i].id < deadHeap[parent].id {
+                deadHeap.swapAt(i, parent)
+                i = parent
+            } else {
+                break
+            }
+        }
+    }
+
+    private func deadHeapPop() -> DeadEntry? {
+        guard !deadHeap.isEmpty else { return nil }
+        let top = deadHeap[0]
+        if deadHeap.count == 1 {
+            deadHeap.removeLast()
+        } else {
+            deadHeap[0] = deadHeap.removeLast()
+            var i = 0
+            let n = deadHeap.count
+            while true {
+                let left = (i << 1) + 1
+                if left >= n { break }
+                let right = left + 1
+                let smallest = (right < n && deadHeap[right].id < deadHeap[left].id) ? right : left
+                if deadHeap[smallest].id < deadHeap[i].id {
+                    deadHeap.swapAt(i, smallest)
+                    i = smallest
+                } else {
+                    break
+                }
+            }
+        }
+        inDeadHeap.remove(top.token)
+        return top
+    }
+
     private func prune() {
-        let dead = docs.values.filter { !$0.alive && !$0.isMain }.sorted { $0.id < $1.id }
-        guard dead.count > Self.keepDead else { return }
-        for d in dead.prefix(dead.count - Self.keepDead) { docs[d.token] = nil }
+        while deadCount > Self.keepDead, let entry = deadHeapPop() {
+            guard let doc = docs[entry.token], !doc.alive, !doc.isMain else { continue }
+            docs[entry.token] = nil
+            deadCount -= 1
+        }
     }
 }
 
@@ -330,6 +527,37 @@ public struct BrowserFrameLines: Equatable, Sendable {
 public enum BrowserFrameCompose {
     public static let maxFrames = 64
     public static let maxDepth = 12
+
+    static func extractIframeRef(_ raw: String) -> String? {
+        let utf8 = raw.utf8
+        var i = utf8.startIndex
+        let end = utf8.endIndex
+        while i < end {
+            guard utf8[i] == 0x5B else { // '['
+                utf8.formIndex(after: &i)
+                continue
+            }
+            var j = utf8.index(after: i)
+            guard j < end, utf8[j] == 0x72 else { i = j; continue } // 'r'
+            utf8.formIndex(after: &j)
+            guard j < end, utf8[j] == 0x65 else { i = j; continue } // 'e'
+            utf8.formIndex(after: &j)
+            guard j < end, utf8[j] == 0x66 else { i = j; continue } // 'f'
+            utf8.formIndex(after: &j)
+            guard j < end, utf8[j] == 0x3D else { i = j; continue } // '='
+            let valStart = utf8.index(after: j)
+            var close = valStart
+            while close < end && utf8[close] != 0x5D { // ']'
+                utf8.formIndex(after: &close)
+            }
+            guard close < end else { return nil }
+            if close > valStart {
+                return String(decoding: utf8[valStart..<close], as: UTF8.self)
+            }
+            i = utf8.index(after: close)
+        }
+        return nil
+    }
 
     /// The snapshot of a document with every reachable frame's lines indented
     /// below its iframe line. `load(target, root)` runs frameLines in that
@@ -382,9 +610,7 @@ public enum BrowserFrameCompose {
                 lines.append(sub.lines.isEmpty ? head : head + ":")
                 lines.append(contentsOf: sub.lines)
                 // A frame's content is near the viewport only when its iframe is.
-                let iframeRef = raw.range(of: #"\[ref=[^\]]+\]"#, options: .regularExpression)
-                    .map { String(raw[$0].dropFirst(5).dropLast()) }
-                if !viewport || iframeRef == nil || near.contains(iframeRef!) {
+                if !viewport || Self.extractIframeRef(raw).map({ near.contains($0) }) ?? true {
                     for n in sub.near where !near.contains(n) { near.insert(n); order.append(n) }
                 }
             }

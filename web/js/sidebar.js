@@ -30,7 +30,7 @@ import { projectRootRemovalText } from './project-root-model.js';
 import { shortcutOf } from './commands.js';
 import { uiStatus, stateLabel, attention, asking, wakeupOf } from './agentstate.js';
 import { riskyTip } from './effects-model.js';
-import { agentRows, sidebarGroupItem, agentBusy, agentWaiting, agentDisplayStatus, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, rowTitle, agentNameTags, tagsByRun, taggedName, selectsOnPress, rowWord, rowAge, rowModel, topicParts, nextRowTick, enterTarget, justStarted } from './sidebar-model.js';
+import { agentRows, sidebarGroupItem, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, rowTitle, agentNameTags, tagsByRun, taggedName, selectsOnPress, rowWord, rowAge, rowModel, topicParts, nextRowTick, enterTarget, justStarted } from './sidebar-model.js';
 import { projectSubagents, subagentAgeSig } from './sidebar-subagents-model.js';
 import { leadBadge, workerCounts } from './lead-badge-model.js';
 import { setRunTags } from './agent-name.js';
@@ -467,7 +467,9 @@ export const refreshAgentExtras = () => bus.emit('agent-extras');
 
 function activity(ws, terminals = agentTerminals()) {
   const managed = app.agentsByWs.get(ws.id) || [];
-  const list = [...managed, ...unmanagedAgents(terminals, managed, ws.id)];
+  const extra = unmanagedAgents(terminals, managed, ws.id);
+  const extraTerms = extra.length ? new Set(extra.map((a) => a.terminal)) : null;
+  const list = [...(extraTerms ? managed.filter((a) => !extraTerms.has(a?.terminal)) : managed), ...extra];
   const waiting = list.filter(agentWaiting).length;
   const active = list.filter(agentBusy).length;
   const errors = list.filter((a) => agentDisplayStatus(a) === 'error').length;
@@ -1070,8 +1072,9 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null) {
   const lead = leadBadge(item.agent);
   const workers = lead ? workerCounts(item.agent) : null;
   // Keep the existing detail formatters, without competing with the name.
+  const hasBg = (item.status === 'done' || item.status === 'interrupted') && bgCount > 0;
   const details = [
-    cache, item.status === 'done' && bgCount > 0 ? `后台 ${bgCount} 个命令` : '',
+    cache, hasBg ? `后台 ${bgCount} 个命令` : '',
     item.handed ? handedText(item.agent.handedTo) : '', riskyTip(item.agent?.risky),
     run && workflowLine(run).title, scheduledText(item.scheduled),
     terminalContinueText(item.terminalContinue),
@@ -1092,7 +1095,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null) {
     selected,
     label: aria,
     title: [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, lead?.title, status, ...details, ...childRunLines(managed ? item.agent : item), said?.text, managed ? '' : askText(item.ask), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean).join('\n'),
-    kids: [statusEl(item.status === 'done' && bgCount > 0 ? 'background' : (item.status || 'unknown'), { sm: true, label: status }),
+    kids: [statusEl(hasBg ? 'background' : (item.status || 'unknown'), { sm: true, label: status }),
       cliLogo(item.profile || item.engine, item.engine),
       titleNode, h('span.agent-model', { title: model || '模型未知' }, modelText),
       managed && lead ? h('button.agent-team-entry', {
@@ -1564,7 +1567,7 @@ export async function openActivities(ws) {
       const extra = agentExtras.map((fn) => fn(a)).filter(Boolean);
       for (const { node } of extra) if (node.matches('button, a, [role="button"]')) node.tabIndex = 0;
       list.append(h('div.directory-entry.activity-entry', { dataset: { run: a.run } }, h('button.directory-option', { type: 'button',
-        'aria-label': `${a.title || a.profile}，${stateLabel(a)}${extra.map((x) => '，' + x.label).join('')}`,
+        'aria-label': `${a.title || a.profile}，${typeof agentDisplayText === 'function' ? agentDisplayText(a) : stateLabel(a)}${extra.map((x) => '，' + x.label).join('')}`,
         onclick: async () => {
           ctl.close(null);
           const seq = ++navSeq;
@@ -1573,7 +1576,7 @@ export async function openActivities(ws) {
           catch (e) { toastError('打开会话失败：', e); return; }
           if (seq !== navSeq || !hostFocused(ws.hostID || activeHostID()) || app.wsId !== targetWs || app.ui.ctx !== ctx) return;
           await openTerminal(a.terminal, { hostID: ws.hostID, ws: targetWs, valid: () => seq === navSeq });
-        } }, icon('agents'), h('span.directory-label', a.title || a.profile), statusEl(uiStatus(a), { sm: true })), ...extra.map((x) => x.node)));
+        } }, icon('agents'), h('span.directory-label', a.title || a.profile), statusEl(typeof agentDisplayStatus === 'function' ? agentDisplayStatus(a) : uiStatus(a), { sm: true })), ...extra.map((x) => x.node)));
     }
     for (const { a } of unique.filter(({ a }) => a.background)) {
       const entry = backgroundRow(a, 0);

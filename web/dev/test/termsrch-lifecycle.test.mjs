@@ -210,3 +210,60 @@ test('closing a scheduled output refresh releases its reader, decorations and ti
   assert.ok(decorations.every(decoration => decoration.isDisposed && decoration.marker.isDisposed));
   assert.equal(f.workers.length, 1);
 });
+
+test('canRefresh short-circuits before reading offsetParent when inactive, clean, in-flight, cleared or undecorated', { timeout: 5000 }, async t => {
+  const f = await fixture(t, 'needle first\r\nneedle second\r\nplain');
+  let reads = 0;
+  let visible = true;
+  Object.defineProperty(f.term, 'element', {
+    configurable: true,
+    value: { get offsetParent() { reads++; return visible ? {} : null; } },
+  });
+
+  // Unopened search
+  f.term._core._onRender.fire({ start: 0, end: 3 });
+  assert.equal(reads, 0, 'unopened search must not read offsetParent on render');
+  assert.strictEqual(f.addon.canRefresh(), false);
+  assert.equal(reads, 0);
+
+  // Clean active decorated search
+  await f.addon.findNext('needle', options);
+  reads = 0;
+  f.term._core._onRender.fire({ start: 0, end: 3 });
+  assert.equal(reads, 0, 'clean search must not read offsetParent on render');
+
+  // In-flight navigationTail while dirty
+  visible = false;
+  await write(f.term, '\r\nin-flight output');
+  visible = true;
+  const pending = f.addon.findNext('needle', options);
+  assert.ok(f.addon.navigationTail);
+  assert.equal(f.addon.highlightsDirty, true);
+  reads = 0;
+  f.term._core._onRender.fire({ start: 0, end: 3 });
+  assert.equal(reads, 0, 'in-flight navigationTail must not read offsetParent on render');
+  await pending;
+
+  // Dirty with an active decorated search: exactly 1 read on render
+  visible = false;
+  await write(f.term, '\r\ndirty hidden output');
+  assert.equal(f.addon.refreshTimer, null);
+  visible = true;
+  reads = 0;
+  f.term._core._onRender.fire({ start: 0, end: 3 });
+  assert.equal(reads, 1, 'dirty active decorated search reads offsetParent once on render');
+  assert.ok(f.addon.refreshTimer);
+
+  // Cleared search
+  f.addon.clearDecorations();
+  reads = 0;
+  f.term._core._onRender.fire({ start: 0, end: 3 });
+  assert.equal(reads, 0, 'cleared search must not read offsetParent on render');
+
+  // Closed-bar undecorated search
+  await f.addon.findNext('needle', { incremental: true });
+  reads = 0;
+  await write(f.term, '\r\nundecorated output');
+  f.term._core._onRender.fire({ start: 0, end: 3 });
+  assert.equal(reads, 0, 'closed-bar undecorated search must not read offsetParent on render');
+});

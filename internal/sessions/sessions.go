@@ -18,6 +18,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -33,13 +34,14 @@ import (
 )
 
 const (
-	// cacheVersion 9 indexes Persona peer-inbox user rows and mid-turn
-	// queued_command prompts. The index is cache state (D68): a cache older
-	// than minCacheVersion is dropped and rebuilt by the next normal scan.
-	cacheVersion = 9
-	// v8 and older skipped Persona isMeta user rows and mid-turn queued_command
-	// attachments behind their offsets; an ordinary rebuild recovers them.
-	minCacheVersion = 9
+	// cacheVersion 10 keeps first prompts starting with <pasted_content> or
+	// <image> and aligns first_reply with the first kept user prompt. The index
+	// is cache state (D68): a cache older than minCacheVersion is dropped and
+	// rebuilt by the next normal scan.
+	cacheVersion = 10
+	// v9 and older dropped prompts beginning with '<' (including <pasted_content>
+	// and <image>), leaving first_prompt mismatched behind cached offsets.
+	minCacheVersion = 10
 	// maxRecord bounds one decoded JSONL record. Longer records are skipped
 	// (their bytes still advance the offset); native attachments can be large.
 	maxRecord = 8 << 20
@@ -1266,7 +1268,7 @@ func parseClaude(st *fileState, o map[string]any) {
 			st.Summary = v
 		}
 	case "assistant":
-		if st.FirstReply != "" {
+		if st.FirstReply != "" || st.FirstPrompt == "" {
 			return
 		}
 		// Reuse the record rules the full-text search already applies: a
@@ -1345,7 +1347,7 @@ func parseCodex(st *fileState, o map[string]any) {
 			return
 		}
 		if str(p["role"]) == "assistant" {
-			if st.FirstReply == "" {
+			if st.FirstReply == "" && st.FirstPrompt != "" {
 				st.FirstReply = replyPreview(p["content"])
 			}
 			return
@@ -1376,13 +1378,13 @@ func parseCodex(st *fileState, o map[string]any) {
 			return
 		}
 		if str(p["type"]) == "agent_message" {
-			if st.FirstReply == "" {
+			if st.FirstReply == "" && st.FirstPrompt != "" {
 				st.FirstReply = replyPreview(str(p["message"]))
 			}
 			return
 		}
 		if str(p["type"]) == "item_completed" {
-			if st.FirstReply != "" {
+			if st.FirstReply != "" || st.FirstPrompt == "" {
 				return
 			}
 			// Codex 0.163 writes the visible assistant item as AgentMessage
@@ -1454,15 +1456,60 @@ func noteOrigin(st *fileState, engine, origin string) {
 	}
 }
 
+var pastedContentTagRe = regexp.MustCompile(`</?pasted_content(?:\s[^<>]*)?>`)
+
+// stripLeadingPastedTags slices off leading <pasted_content...> and
+// </pasted_content...> wrappers (plus intervening ASCII whitespace) in O(tag)
+// without matching tags like <pasted_content_extra>.
+func stripLeadingPastedTags(s string) string {
+	for {
+		s = strings.TrimLeft(s, " \t\r\n\f\v")
+		if len(s) == 0 || s[0] != '<' {
+			return s
+		}
+		rest := s[1:]
+		if strings.HasPrefix(rest, "/") {
+			rest = rest[1:]
+		}
+		const name = "pasted_content"
+		if !strings.HasPrefix(rest, name) {
+			return s
+		}
+		after := rest[len(name):]
+		if len(after) == 0 {
+			return s
+		}
+		switch after[0] {
+		case '>':
+			s = after[1:]
+		case ' ', '\t', '\r', '\n', '\f', '\v':
+			closeIdx := strings.IndexByte(after, '>')
+			if closeIdx < 0 || strings.IndexByte(after[:closeIdx], '<') >= 0 {
+				return s
+			}
+			s = after[closeIdx+1:]
+		default:
+			return s
+		}
+	}
+}
+
 // promptText normalizes one native user message into the bounded one-line form
-// the index stores, and reports whether it is a prompt worth keeping. The
-// normalization runs once and is bounded to the stored length; the old path
-// ran an unbounded OneLine for the validity check and again for every stored
-// field, which dominated the cold scan's allocations on long pasted prompts.
-// The rejection rules are applied to the normalized text, exactly as before.
+// the index stores, and reports whether it is a prompt worth keeping. Harness
+// rejection runs before stripping <pasted_content> so user-pasted logs stay
+// indexed while top-level harness injections remain excluded.
 func promptText(raw string) (string, bool) {
-	text := model.OneLineBounded(raw, firstPromptLimit)
-	if text == "" || strings.HasPrefix(text, "<") || strings.HasPrefix(text, "# AGENTS.md") || strings.HasPrefix(text, "Caveat:") {
+	trimmed := strings.TrimLeft(raw, " \t\r\n\f\v")
+	if trimmed == "" || !providers.ChatUserTextWanted(trimmed) || strings.HasPrefix(trimmed, "Caveat:") || strings.HasPrefix(trimmed, "<permissions instructions>") {
+		return "", false
+	}
+	s := stripLeadingPastedTags(trimmed)
+	text := model.OneLineBounded(s, firstPromptLimit)
+	if strings.Contains(text, "pasted_content") {
+		bounded := model.OneLineBounded(s, firstPromptLimit+128)
+		text = model.OneLineBounded(pastedContentTagRe.ReplaceAllString(bounded, " "), firstPromptLimit)
+	}
+	if text == "" {
 		return "", false
 	}
 	return text, true

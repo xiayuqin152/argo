@@ -526,17 +526,20 @@ const replied = new Map(); // run -> {note, repo, path, line}
 const repliedBtns = new WeakMap(); // pane -> button
 const paintReplied = (pane) => {
   const b = repliedBtns.get(pane);
-  if (b) b.hidden = !replied.has(pane.agent?.run);
+  if (b) b.hidden = !pane.agent || !replied.has(pane.agent.run);
 };
 paneChips.push((pane) => {
   if (!pane.agent) return null;
   const btn = h('button.pane-link.rv-replied', { type: 'button', hidden: !replied.has(pane.agent.run), title: '这个 Agent 回复了你在审阅里的评论；点击在编辑器里查看并清除提示',
     onclick: () => openReplied(pane) }, icon('bell'), h('span', '回复了你的评论 · 查看'));
   repliedBtns.set(pane, btn);
+  pane.onHeadUpdate?.(() => paintReplied(pane));
+  paintReplied(pane);
   return btn;
 });
 function openReplied(pane) {
   const run = pane.agent?.run;
+  if (!run) return;
   const r = replied.get(run);
   replied.delete(run);
   for (const p of allPanes()) if (p.agent?.run === run) paintReplied(p);
@@ -551,6 +554,7 @@ bus.on('review-replied', ({ run, note, repo, path, line } = {}) => {
   replied.set(run, { note, repo, path, line });
   for (const p of allPanes()) if (p.agent?.run === run) paintReplied(p);
 });
+bus.on('terminals-changed', () => { for (const p of allPanes()) if (repliedBtns.has(p)) paintReplied(p); });
 
 // ---------- 问 Agent: target picker (bridge pickAgent → pickedAgent) ----------
 const CLI_KEY = () => activeSlot('loom.review.cli');
