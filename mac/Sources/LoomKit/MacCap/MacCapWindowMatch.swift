@@ -25,6 +25,27 @@ public enum MacCapWindowMatch {
         guard candidatePid == pid, frameMatches(frame, candidateBounds) else { return false }
         return title == candidateTitle
     }
+
+    /// Single-window hint reuse is safe only when the caller asks for the exact
+    /// same AX window (`sameElement`) and the app currently exposes a single AX
+    /// window (`axWindowCount == 1`), preserving uniqueness when two windows
+    /// share `(pid, frame, title)`.
+    public static func canUseSingleWindowHint(
+        sameElement: Bool,
+        axWindowCount: Int,
+        pid: Int32, frame: CGRect, title: String?,
+        candidatePid: Int32, candidateBounds: CGRect, candidateTitle: String?
+    ) -> Bool {
+        guard sameElement, axWindowCount == 1 else { return false }
+        return matchesHint(pid: pid, frame: frame, title: title,
+                           candidatePid: candidatePid, candidateBounds: candidateBounds, candidateTitle: candidateTitle)
+    }
+
+    /// Only cache a single-window hint when both CoreGraphics and Accessibility
+    /// report a single window for the pid.
+    public static func canCacheSingleWindowHint(cgWindowCount: Int, axWindowCount: Int) -> Bool {
+        cgWindowCount == 1 && axWindowCount == 1
+    }
 }
 
 /// Pure decoder for multi-attribute AX results: filters out error sentinels

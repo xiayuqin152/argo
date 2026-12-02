@@ -239,18 +239,28 @@ enum MacCapWindows {
     }
 
     private final class WindowHintCache: @unchecked Sendable {
+        struct Entry {
+            let info: Info
+            let element: AXUIElement
+        }
         static let shared = WindowHintCache()
         private let lock = NSLock()
-        private var byPid: [pid_t: Info] = [:]
+        private var byPid: [pid_t: Entry] = [:]
 
-        func get(pid: pid_t) -> Info? {
+        func get(pid: pid_t) -> Entry? {
             lock.lock(); defer { lock.unlock() }
             return byPid[pid]
         }
 
-        func set(_ info: Info) {
+        func set(_ info: Info, element: AXUIElement) {
             lock.lock()
-            byPid[info.pid] = info
+            byPid[info.pid] = Entry(info: info, element: element)
+            lock.unlock()
+        }
+
+        func remove(pid: pid_t) {
+            lock.lock()
+            byPid.removeValue(forKey: pid)
             lock.unlock()
         }
     }
@@ -303,7 +313,7 @@ enum MacCapWindows {
         throw MacCapError(.notFound, "没有正在运行的 App：\(query)")
     }
 
-    private static func windowFrameAndTitle(_ window: AXUIElement) -> (frame: CGRect, title: String?)? {
+    static func windowFrameAndTitle(_ window: AXUIElement) -> (frame: CGRect, title: String?)? {
         if let values = AX.multiple(window, [kAXPositionAttribute, kAXSizeAttribute, kAXTitleAttribute]) {
             guard let frame = AX.decodeFrame(position: values[0], size: values[1]) else { return nil }
             return (frame, AX.decodeString(values[2]))
@@ -315,39 +325,68 @@ enum MacCapWindows {
     /// The AX window that is the CG window `info`: same frame (and title when
     /// several match). AX has no public window-number attribute.
     static func axWindow(for info: Info) -> AXUIElement? {
-        let candidates: [(element: AXUIElement, title: String?)] = AX.elements(AX.app(info.pid), kAXWindowsAttribute).compactMap { window in
+        let axWindows = AX.elements(AX.app(info.pid), kAXWindowsAttribute)
+        let candidates: [(element: AXUIElement, title: String?)] = axWindows.compactMap { window in
             guard let meta = windowFrameAndTitle(window),
                   MacCapWindowMatch.frameMatches(meta.frame, info.bounds) else { return nil }
             return (window, meta.title)
         }
+        if axWindows.count != 1 { WindowHintCache.shared.remove(pid: info.pid) }
         guard let matched = MacCapWindowMatch.unique(candidates, expectedTitle: info.title, title: { $0.title }) else {
+            WindowHintCache.shared.remove(pid: info.pid)
             return nil
         }
-        WindowHintCache.shared.set(info)
         return matched.element
     }
 
     /// The CG window id of an AX window (by frame), for screenshots and focus checks.
-    static func cgWindow(for window: AXUIElement, pid: pid_t) -> Info? {
+    static func cgWindow(for window: AXUIElement, pid: pid_t, knownAXWindowCount: Int? = nil) -> Info? {
         guard let meta = windowFrameAndTitle(window) else { return nil }
-        // Fast path: verify the previously uniquely matched CGWindowID for this pid
-        // via a single-window `.optionIncludingWindow` query instead of scanning all macOS windows.
-        if let hint = WindowHintCache.shared.get(pid: pid),
-           MacCapWindowMatch.matchesHint(pid: pid, frame: meta.frame, title: meta.title,
-                                         candidatePid: hint.pid, candidateBounds: hint.bounds, candidateTitle: hint.title),
-           let live = Self.window(hint.id),
-           MacCapWindowMatch.matchesHint(pid: pid, frame: meta.frame, title: meta.title,
-                                         candidatePid: live.pid, candidateBounds: live.bounds, candidateTitle: live.title) {
-            WindowHintCache.shared.set(live)
-            return live
+        var cachedAXWindowCount = knownAXWindowCount
+        func currentAXWindowCount() -> Int {
+            if let cachedAXWindowCount { return cachedAXWindowCount }
+            let count = AX.elements(AX.app(pid), kAXWindowsAttribute).count
+            cachedAXWindowCount = count
+            return count
         }
-        let matches = list(all: true, pids: [pid]).filter { info in
+        // Fast path: reuse a single-window CGWindowID hint only when the cached
+        // AXUIElement is this exact window (CFEqual) AND the app still exposes
+        // only one AX window, preserving MacCapWindowMatch's uniqueness contract.
+        if let hint = WindowHintCache.shared.get(pid: pid),
+           CFEqual(hint.element, window),
+           MacCapWindowMatch.matchesHint(pid: pid, frame: meta.frame, title: meta.title,
+                                         candidatePid: hint.info.pid, candidateBounds: hint.info.bounds, candidateTitle: hint.info.title) {
+            let axCount = currentAXWindowCount()
+            if MacCapWindowMatch.canUseSingleWindowHint(
+                sameElement: true,
+                axWindowCount: axCount,
+                pid: pid, frame: meta.frame, title: meta.title,
+                candidatePid: hint.info.pid, candidateBounds: hint.info.bounds, candidateTitle: hint.info.title
+            ),
+               let live = Self.window(hint.info.id),
+               MacCapWindowMatch.matchesHint(pid: pid, frame: meta.frame, title: meta.title,
+                                             candidatePid: live.pid, candidateBounds: live.bounds, candidateTitle: live.title) {
+                WindowHintCache.shared.set(live, element: window)
+                return live
+            }
+            if axCount != 1 {
+                WindowHintCache.shared.remove(pid: pid)
+            }
+        }
+        let pidWindows = list(all: true, pids: [pid])
+        let matches = pidWindows.filter { info in
             MacCapWindowMatch.frameMatches(meta.frame, info.bounds)
         }
         guard let matched = MacCapWindowMatch.unique(matches, expectedTitle: meta.title, title: { $0.title }) else {
+            WindowHintCache.shared.remove(pid: pid)
             return nil
         }
-        if matches.count == 1 { WindowHintCache.shared.set(matched) }
+        if pidWindows.count == 1 && matches.count == 1,
+           MacCapWindowMatch.canCacheSingleWindowHint(cgWindowCount: pidWindows.count, axWindowCount: currentAXWindowCount()) {
+            WindowHintCache.shared.set(matched, element: window)
+        } else {
+            WindowHintCache.shared.remove(pid: pid)
+        }
         return matched
     }
 }

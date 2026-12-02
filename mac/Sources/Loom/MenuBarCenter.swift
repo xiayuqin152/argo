@@ -66,7 +66,7 @@ final class MenuBarCenter: NSObject, NSMenuDelegate {
         KeepAwakeCenter.shared.onChange = { [weak self] in self?.refresh() }
         hostObservation = HostStore.shared.$hosts.dropFirst().sink { [weak self] hosts in
             self?.savedHosts = hosts
-            AttentionCenter.shared.hostsOrderChanged()
+            AttentionCenter.shared.hostsOrderChanged(savedOrder: hosts.map(\.id))
             self?.refresh()
         }
         HostSessionCenter.shared.onChange = { [weak self] in self?.refresh() }

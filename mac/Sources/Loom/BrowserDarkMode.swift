@@ -84,7 +84,7 @@ final class BrowserDarkModeController {
                   self.configuration.darkens,
                   let latestJSON = Self.json(self.configuration.json),
                   let library = Self.librarySource else { return }
-            let bootstrap = "globalThis.__argoDarkConfig=\(latestJSON);\n" + library + "\n;0"
+            let bootstrap = "if (globalThis.__argoDarkMode) { globalThis.__argoDarkMode.set(\(latestJSON)); } else { globalThis.__argoDarkConfig=\(latestJSON);\n\(library)\n } 0"
             _ = try? await view.evaluateJavaScript(bootstrap, in: nil, contentWorld: Self.world)
         }
     }

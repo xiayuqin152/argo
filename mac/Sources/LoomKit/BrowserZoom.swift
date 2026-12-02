@@ -687,7 +687,7 @@ public struct BrowserTabZoom: Equatable, Sendable {
 /// The stored levels of one Loom host (the Mac's preferences, like the
 /// third-party cookie switch). A damaged value is no levels, not an error.
 public struct BrowserZoomSettings {
-    public static let didChangeNotification = Notification.Name("Loom.BrowserZoomSettings.didChange")
+    public static let didChangeNotification = Notification.Name("Argo.BrowserZoomSettings.didChange")
 
     private let host: UUID
     private let defaults: UserDefaults

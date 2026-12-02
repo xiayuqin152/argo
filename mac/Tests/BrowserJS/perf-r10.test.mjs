@@ -236,3 +236,97 @@ test('mac-r10-06: snapshot reuses _ariaRef names, hideFixed batches reads/writes
   assert.equal(effRes.dialogs.opened[0].buttons?.length, 4);
   assert.deepEqual(effRes.dialogs.opened[0].buttons.map(b => b.name), ['操作 0', '操作 1', '操作 2', '操作 3']);
 });
+
+test('mac-r10-fix4: loom-demo discovers shadowRoot on descendants of dynamically inserted wrappers for metadata and recording', async () => {
+  await page.goto(server.origin + '/demo-perf');
+  await page.snapshot();
+
+  const res = await page.frames.world(`await (async () => {
+    const sent = [];
+    const origWebkit = globalThis.webkit;
+    globalThis.webkit = { messageHandlers: { loomDemo: { postMessage: m => sent.push(m) } } };
+    const shadowListeners = [];
+    const origAdd = ShadowRoot.prototype.addEventListener;
+    ShadowRoot.prototype.addEventListener = function(name, fn, opts) {
+      shadowListeners.push({ root: this, name });
+      return origAdd.call(this, name, fn, opts);
+    };
+    try {
+      const host = document.getElementById('host');
+
+      // 1. Metadata observer: wrapper <div> containing custom element with open shadowRoot
+      // holding a password input AND a nested shadowRoot holding another password input.
+      const modal = document.createElement('div');
+      modal.className = 'modal';
+      const login = document.createElement('my-login');
+      const sr = login.attachShadow({ mode: 'open' });
+      const pw = document.createElement('input');
+      pw.type = 'password';
+      const innerWrap = document.createElement('section');
+      const innerHost = document.createElement('my-inner');
+      const innerSR = innerHost.attachShadow({ mode: 'open' });
+      const innerPw = document.createElement('input');
+      innerPw.type = 'password';
+      innerSR.append(innerPw);
+      innerWrap.append(innerHost);
+      sr.append(pw, innerWrap);
+      modal.append(login);
+      host.append(modal);
+
+      await new Promise(r => setTimeout(r, 30));
+      // Simulate "show password" toggle after mount; metadata must have remembered both inputs.
+      pw.type = 'text';
+      innerPw.type = 'text';
+      await new Promise(r => setTimeout(r, 30));
+
+      // 2. Demo recorder: start recording, then dynamically insert wrapper containing a shadowRoot with <select>.
+      __loomDemo.start('s-shadow');
+      const pickerWrap = document.createElement('div');
+      const picker = document.createElement('my-picker');
+      const pickerSR = picker.attachShadow({ mode: 'open' });
+      const sel = document.createElement('select');
+      const opt1 = document.createElement('option');
+      opt1.value = 'a';
+      opt1.textContent = 'A';
+      const opt2 = document.createElement('option');
+      opt2.value = 'b';
+      opt2.textContent = 'B';
+      sel.append(opt1, opt2);
+      const pw2 = document.createElement('input');
+      pw2.type = 'password';
+      pickerSR.append(sel, pw2);
+      pickerWrap.append(picker);
+      host.append(pickerWrap);
+
+      await new Promise(r => setTimeout(r, 30));
+      pw2.type = 'text';
+      await new Promise(r => setTimeout(r, 30));
+
+      const pickerHasChangeListener = shadowListeners.some(x => x.root === pickerSR && x.name === 'change');
+      const loginHasChangeListener = shadowListeners.some(x => x.root === sr && x.name === 'change');
+      const innerHasChangeListener = shadowListeners.some(x => x.root === innerSR && x.name === 'change');
+
+      __loomDemo.stop();
+      return {
+        pwSecret: __loomDemo.secret(pw),
+        innerPwSecret: __loomDemo.secret(innerPw),
+        pw2Secret: __loomDemo.secret(pw2),
+        pickerHasChangeListener,
+        loginHasChangeListener,
+        innerHasChangeListener,
+      };
+    } finally {
+      __loomDemo.stop();
+      ShadowRoot.prototype.addEventListener = origAdd;
+      globalThis.webkit = origWebkit;
+    }
+  })()`);
+
+  assert.equal(res.pwSecret, 'password', 'descendant shadowRoot password input must stay classified after type -> text');
+  assert.equal(res.innerPwSecret, 'password', 'nested descendant shadowRoot password input must stay classified after type -> text');
+  assert.equal(res.pw2Secret, 'password', 'recorder dynamically inserted descendant shadowRoot password must stay classified');
+  assert.equal(res.pickerHasChangeListener, true, 'recorder must attach change listener to dynamically inserted descendant shadowRoot');
+  assert.equal(res.loginHasChangeListener, true, 'recorder must attach change listener to pre-existing shadowRoot');
+  assert.equal(res.innerHasChangeListener, true, 'recorder must attach change listener to nested shadowRoot');
+});
+

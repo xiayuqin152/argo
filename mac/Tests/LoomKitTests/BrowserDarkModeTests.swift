@@ -142,7 +142,8 @@ final class BrowserDarkModeWiringTests: XCTestCase {
                        "forMainFrameOnly: true", "BrowserResources.darkReader", "BrowserResources.darkDetector",
                        "BrowserResources.darkMode", "globalThis.__argoDarkMode?.set", "if persist { settings.configuration = next }",
                        "next.rendersAs(configuration)", "guard configuration.darkens else",
-                       "private static let libraryScript: WKUserScript?", "next.needsApply(for: view.url, after: previous)"] {
+                       "private static let libraryScript: WKUserScript?", "next.needsApply(for: view.url, after: previous)",
+                       "if (globalThis.__argoDarkMode) { globalThis.__argoDarkMode.set(\\(latestJSON)); } else {"] {
             XCTAssertTrue(dark.contains(needle), needle)
         }
         XCTAssertFalse(dark.contains("agentWorld"))

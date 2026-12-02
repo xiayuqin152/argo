@@ -132,6 +132,9 @@ private struct AttentionQuestionRow: View {
             let next = center.drafts[entry.id] ?? initialText
             if draftText != next { draftText = next }
         }
+        .onChange(of: initialText) { _, next in
+            if center.drafts[entry.id] == nil, draftText != next { draftText = next }
+        }
     }
 
     @ViewBuilder private func replyControls(_ q: AttentionQuestion, label: String) -> some View {

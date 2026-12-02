@@ -23,5 +23,13 @@ final class MenuBarOrderWiringTests: XCTestCase {
                                         from: "var orderedHosts: [AttentionHost] {", to: "var entries: [AttentionEntry]")
         XCTAssertTrue(body.contains("MenuBarState.ordered(") && body.contains("savedOrder: HostStore.shared.hosts.map(\\.id)"), body)
         XCTAssertFalse(body.contains("$0.name"), "hosts must not be sorted by name: \(body)")
+
+        // Combine @Published $hosts fires in willSet before HostStore.shared.hosts mutates:
+        // MenuBarCenter must pass the sink's new order into AttentionCenter.hostsOrderChanged(savedOrder:).
+        let menu = try LoomSource.read("MenuBarCenter.swift")
+        XCTAssertTrue(menu.contains("AttentionCenter.shared.hostsOrderChanged(savedOrder: hosts.map(\\.id))"))
+        let center = try LoomSource.read("AttentionCenter.swift")
+        XCTAssertTrue(center.contains("func hostsOrderChanged(savedOrder: [UUID])"))
+        XCTAssertTrue(center.contains("savedOrder ?? HostStore.shared.hosts.map(\\.id)"))
     }
 }

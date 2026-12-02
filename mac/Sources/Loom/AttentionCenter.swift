@@ -115,9 +115,10 @@ final class AttentionCenter: NSObject, ObservableObject, NSPopoverDelegate {
         }, now: now)
     }
 
-    private func rebuildDerived(now: Date = Date()) {
-        cachedOrderedHosts = nil
-        let ordered = orderedHosts
+    private func rebuildDerived(now: Date = Date(), savedOrder: [UUID]? = nil) {
+        let order = savedOrder ?? HostStore.shared.hosts.map(\.id)
+        let ordered = MenuBarState.ordered(Array(hosts.values), id: \.id, name: \.name,
+                                           savedOrder: order)
         cachedOrderedHosts = ordered
         let onlineHosts = ordered.filter(\.online)
 
@@ -165,8 +166,8 @@ final class AttentionCenter: NSObject, ObservableObject, NSPopoverDelegate {
         cachedDetachedFailures = failures.values.filter { !visible.contains($0.id) }.sorted { $0.id < $1.id }
     }
 
-    func hostsOrderChanged() {
-        rebuildDerived()
+    func hostsOrderChanged(savedOrder: [UUID]) {
+        rebuildDerived(savedOrder: savedOrder)
         if popover?.isShown == true { objectWillChange.send() }
     }
 

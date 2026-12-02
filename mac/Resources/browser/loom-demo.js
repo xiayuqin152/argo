@@ -51,7 +51,12 @@
     if (root.nodeType === 1) {
       if (root.matches?.(FORM_SEL)) secret(root);
       if (root.shadowRoot) rememberMetadata(root.shadowRoot);
-      if (root.firstElementChild) for (const el of root.querySelectorAll(FORM_SEL)) secret(el);
+      if (root.firstElementChild) {
+        for (const el of root.querySelectorAll(FORM_SEL)) secret(el);
+        const doc = root.ownerDocument || document;
+        const walker = doc.createTreeWalker(root, 1);
+        for (let el = walker.nextNode(); el; el = walker.nextNode()) if (el.shadowRoot) rememberMetadata(el.shadowRoot);
+      }
     }
   }
   rememberMetadata(document);
@@ -75,7 +80,11 @@
     if (root.nodeType === 1) {
       if (root.matches?.(FORM_SEL)) secret(root);
       if (root.shadowRoot) remember(root.shadowRoot);
-      if (root.firstElementChild) for (const el of root.querySelectorAll(FORM_SEL)) secret(el);
+      if (root.firstElementChild) {
+        for (const el of root.querySelectorAll(FORM_SEL)) secret(el);
+        const walker = (root.ownerDocument || document).createTreeWalker(root, 1);
+        for (let el = walker.nextNode(); el; el = walker.nextNode()) if (el.shadowRoot) remember(el.shadowRoot);
+      }
     }
   };
   const target = el => globalThis.__loomAgent.demoTarget(el);

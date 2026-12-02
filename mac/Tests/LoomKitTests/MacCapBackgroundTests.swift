@@ -210,15 +210,45 @@ final class MacCapBackgroundTests: XCTestCase {
             candidatePid: 42, candidateBounds: frame, candidateTitle: "Other"
         ))
 
-        // Pin the AX batching, single-window lookup, and off-MainActor validation wiring.
+        // Single-window hint reuse requires exact AXUIElement identity AND single AX window
+        // so two stacked windows sharing (pid, frame, title) never bypass uniqueness checks.
+        XCTAssertTrue(MacCapWindowMatch.canUseSingleWindowHint(
+            sameElement: true, axWindowCount: 1,
+            pid: 42, frame: frame, title: "Editor",
+            candidatePid: 42, candidateBounds: frame, candidateTitle: "Editor"
+        ))
+        XCTAssertFalse(MacCapWindowMatch.canUseSingleWindowHint(
+            sameElement: false, axWindowCount: 1,
+            pid: 42, frame: frame, title: "Editor",
+            candidatePid: 42, candidateBounds: frame, candidateTitle: "Editor"
+        ))
+        XCTAssertFalse(MacCapWindowMatch.canUseSingleWindowHint(
+            sameElement: true, axWindowCount: 2,
+            pid: 42, frame: frame, title: "Editor",
+            candidatePid: 42, candidateBounds: frame, candidateTitle: "Editor"
+        ))
+        XCTAssertTrue(MacCapWindowMatch.canCacheSingleWindowHint(cgWindowCount: 1, axWindowCount: 1))
+        XCTAssertFalse(MacCapWindowMatch.canCacheSingleWindowHint(cgWindowCount: 2, axWindowCount: 1))
+        XCTAssertFalse(MacCapWindowMatch.canCacheSingleWindowHint(cgWindowCount: 1, axWindowCount: 2))
+
+        // Pin the AX batching, single-window lookup, ambiguity-safe hint caching, and off-MainActor validation wiring.
         let ax = try LoomSource.read("MacCap/MacCapAX.swift")
         XCTAssertTrue(ax.contains("AXUIElementCopyMultipleAttributeValues("))
         XCTAssertTrue(ax.contains("AXValueGetType(value as! AXValue) == .axError"))
         XCTAssertTrue(ax.contains("CGWindowListCopyWindowInfo([.optionIncludingWindow], id)"))
+        XCTAssertTrue(ax.contains("CFEqual(hint.element, window)"))
+        XCTAssertTrue(ax.contains("MacCapWindowMatch.canUseSingleWindowHint("))
+        XCTAssertTrue(ax.contains("MacCapWindowMatch.canCacheSingleWindowHint("))
+        let axWindowSlice = try LoomSource.slice(ax, from: "static func axWindow(for info: Info)", to: "static func cgWindow(for window:")
+        XCTAssertFalse(axWindowSlice.contains("WindowHintCache.shared.set("), "axWindow must not blindly populate single-window hint cache")
 
         let control = try LoomSource.read("MacCap/MacCapControl.swift")
         XCTAssertTrue(control.contains("AX.multiple(app, [kAXFocusedUIElementAttribute, kAXFocusedWindowAttribute])"))
+        let verifySyncSlice = try LoomSource.slice(control, from: "nonisolated private static func verifyFocusSync(", to: "private func type(")
+        XCTAssertTrue(verifySyncSlice.contains("if let windowID"), "known CGWindowID must be verified directly without re-resolving via cgWindow(for:)")
         let native = try LoomSource.read("MacCap/MacCapBackgroundInput.swift")
         XCTAssertTrue(native.contains("Task.detached(priority: .userInitiated)"))
+        let onboarding = try LoomSource.read("MacCap/MacCapOnboarding.swift")
+        XCTAssertTrue(onboarding.contains("Notification.Name(\"Argo.MacCapPermissions.didChange\")"))
     }
 }

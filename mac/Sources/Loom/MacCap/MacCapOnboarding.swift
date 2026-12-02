@@ -43,7 +43,7 @@ enum MacCapOnboarding {
 }
 
 enum MacCapPermissions {
-    static let didChangeNotification = Notification.Name("Loom.MacCapPermissions.didChange")
+    static let didChangeNotification = Notification.Name("Argo.MacCapPermissions.didChange")
 
     static var accessibility: Bool { AXIsProcessTrusted() }
     static var screenRecording: Bool { CGPreflightScreenCaptureAccess() }

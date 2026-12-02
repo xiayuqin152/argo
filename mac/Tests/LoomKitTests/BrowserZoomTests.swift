@@ -994,5 +994,6 @@ final class BrowserZoomTests: XCTestCase {
         BrowserZoomSettings.remove(host: host, defaults: defaults)
         XCTAssertNil(cache.prefs.level(for: console))
         XCTAssertEqual(cache.decodeCount, 2)
+        XCTAssertEqual(BrowserZoomSettings.didChangeNotification.rawValue, "Argo.BrowserZoomSettings.didChange")
     }
 }

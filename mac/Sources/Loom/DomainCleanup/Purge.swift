@@ -40,6 +40,7 @@ enum DomainPurge {
             let history = BrowserHistorySettings(host: hostID)
             let visits = history.visits.removing(domains: domains)
             if visits.removed > 0 { history.visits = visits.prefs }
+            else { history.invalidateCaches() }
             // Looking up a non-existent identifier would create a new store.
             // Enumerate first; no WKWebView or ordinary browser runtime is made.
             let identifiers: [UUID] = await withCheckedContinuation { continuation in

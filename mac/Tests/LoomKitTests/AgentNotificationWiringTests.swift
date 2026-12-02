@@ -379,5 +379,10 @@ final class AgentNotificationWiringTests: XCTestCase {
         XCTAssertFalse(refresh.contains("MacCapPermissions.accessibility"), "refresh must use cached TCC permission state")
         XCTAssertFalse(refresh.contains("MacCapPermissions.screenRecording"), "refresh must use cached TCC permission state")
         XCTAssertTrue(refresh.contains("if key != lastRenderedButton"))
+
+        let panel = try LoomSource.read("AttentionPanel.swift")
+        let row = try LoomSource.slice(panel, from: "private struct AttentionQuestionRow", to: "@ViewBuilder private func replyControls")
+        XCTAssertTrue(row.contains(".onChange(of: initialText)"), "initialText changes from failed replies must prefill draftText when no explicit draft exists")
+        XCTAssertTrue(row.contains("if center.drafts[entry.id] == nil, draftText != next { draftText = next }"))
     }
 }

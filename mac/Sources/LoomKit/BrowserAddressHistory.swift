@@ -346,14 +346,104 @@ public enum BrowserAddressSuggest {
     }
 }
 
+/// Serializes all `UserDefaults` history reads, writes, and removals across
+/// `BrowserHistorySettings` and `BrowserHistoryCache` instances, tracking a
+/// monotonic version per host key so a debounced background write can never
+/// overwrite an authoritative purge or host deletion.
+///
+/// Lock hierarchy: `BrowserHistoryCache.lock` (outer) -> `BrowserHistoryStorage.lock` (leaf).
+/// `BrowserHistoryStorage.lock` is never held while calling into a cache or posting notifications.
+private final class BrowserHistoryStorage: @unchecked Sendable {
+    static let shared = BrowserHistoryStorage()
+    private let lock = NSLock()
+    private var versions: [String: UInt64] = [:]
+    private struct WeakCache {
+        let id: ObjectIdentifier
+        weak var value: BrowserHistoryCache?
+    }
+    private var caches: [String: [WeakCache]] = [:]
+
+    func register(_ cache: BrowserHistoryCache, for key: String) {
+        let id = ObjectIdentifier(cache)
+        lock.lock()
+        var list = (caches[key] ?? []).filter { $0.value != nil && $0.id != id }
+        list.append(WeakCache(id: id, value: cache))
+        caches[key] = list
+        lock.unlock()
+    }
+
+    func unregister(_ id: ObjectIdentifier, for key: String) {
+        lock.lock()
+        if var list = caches[key] {
+            list.removeAll { $0.value == nil || $0.id == id }
+            if list.isEmpty { caches.removeValue(forKey: key) } else { caches[key] = list }
+        }
+        lock.unlock()
+    }
+
+    func activeCaches(for key: String) -> [BrowserHistoryCache] {
+        lock.lock()
+        defer { lock.unlock() }
+        return (caches[key] ?? []).compactMap(\.value)
+    }
+
+    func version(for key: String) -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return versions[key] ?? 0
+    }
+
+    func read(key: String, defaults: UserDefaults) -> (prefs: BrowserVisitPrefs, version: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        let prefs = CorruptPreference.decode(BrowserVisitPrefs.self, raw: defaults.data(forKey: key),
+                                             key: key, defaults: defaults) ?? BrowserVisitPrefs()
+        return (prefs, versions[key] ?? 0)
+    }
+
+    @discardableResult
+    func writeIfUnchanged(key: String, defaults: UserDefaults, data: Data?, expectedVersion: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard (versions[key] ?? 0) == expectedVersion else { return false }
+        defaults.set(data, forKey: key)
+        return true
+    }
+
+    func writeAuthoritative(key: String, defaults: UserDefaults, data: Data?) {
+        lock.lock()
+        versions[key] = (versions[key] ?? 0) &+ 1
+        defaults.set(data, forKey: key)
+        lock.unlock()
+    }
+
+    @discardableResult
+    func removeAuthoritative(key: String, defaults: UserDefaults) -> UInt64 {
+        lock.lock()
+        let next = (versions[key] ?? 0) &+ 1
+        versions[key] = next
+        defaults.removeObject(forKey: key)
+        // K-5: the backup of a damaged value contains the same URLs.
+        defaults.removeObject(forKey: key + ".corrupt")
+        lock.unlock()
+        return next
+    }
+
+    func bumpVersion(for key: String) {
+        lock.lock()
+        versions[key] = (versions[key] ?? 0) &+ 1
+        lock.unlock()
+    }
+}
+
 /// The visited pages of one Loom host (the Mac's preferences, like the zoom
 /// levels and the third-party cookie switch).
 public struct BrowserHistorySettings {
-    public static let didChangeNotification = Notification.Name("Loom.BrowserHistorySettings.didChange")
+    public static let didChangeNotification = Notification.Name("Argo.BrowserHistorySettings.didChange")
 
     private let host: UUID
     private let defaults: UserDefaults
-    private let key: String
+    let key: String
 
     public init(host: UUID, defaults: UserDefaults = .standard) {
         self.host = host
@@ -363,32 +453,56 @@ public struct BrowserHistorySettings {
 
     public var visits: BrowserVisitPrefs {
         get {
-            CorruptPreference.decode(BrowserVisitPrefs.self, raw: defaults.data(forKey: key),
-                                     key: key, defaults: defaults) ?? BrowserVisitPrefs()
+            Self.flushActiveCaches(for: key)
+            return BrowserHistoryStorage.shared.read(key: key, defaults: defaults).prefs
         }
         nonmutating set { write(newValue, notify: true) }
     }
 
+    func readStored() -> (prefs: BrowserVisitPrefs, version: UInt64) {
+        BrowserHistoryStorage.shared.read(key: key, defaults: defaults)
+    }
+
+    var storageVersion: UInt64 {
+        BrowserHistoryStorage.shared.version(for: key)
+    }
+
     func write(_ value: BrowserVisitPrefs, notify: Bool, sender: ObjectIdentifier? = nil) {
-        defaults.set(try? JSONEncoder().encode(value), forKey: key)
+        let data = try? JSONEncoder().encode(value)
+        BrowserHistoryStorage.shared.writeAuthoritative(key: key, defaults: defaults, data: data)
         if notify { Self.notifyChange(host: host, sender: sender) }
     }
 
-    func writeEncoded(_ data: Data?) {
-        defaults.set(data, forKey: key)
+    @discardableResult
+    func writeEncodedIfUnchanged(_ data: Data?, expectedVersion: UInt64) -> Bool {
+        BrowserHistoryStorage.shared.writeIfUnchanged(key: key, defaults: defaults, data: data,
+                                                      expectedVersion: expectedVersion)
+    }
+
+    /// Bumps the shared storage version under the storage lock and invalidates
+    /// active in-memory caches for this host (used by DomainPurge even when
+    /// zero entries matched on disk, preventing stale debounced writes from committing).
+    public func invalidateCaches() {
+        BrowserHistoryStorage.shared.bumpVersion(for: key)
+        Self.notifyChange(host: host, sender: nil)
     }
 
     /// Removing a saved host must not leave its URL/title history behind; the
     /// history is the most sensitive per-host preference.
     public func removeAll() {
-        removeStoredData()
+        BrowserHistoryStorage.shared.removeAuthoritative(key: key, defaults: defaults)
         Self.notifyChange(host: host, sender: nil)
     }
 
-    func removeStoredData() {
-        defaults.removeObject(forKey: key)
-        // K-5: the backup of a damaged value contains the same URLs.
-        defaults.removeObject(forKey: key + ".corrupt")
+    @discardableResult
+    func removeStoredDataAuthoritative() -> UInt64 {
+        BrowserHistoryStorage.shared.removeAuthoritative(key: key, defaults: defaults)
+    }
+
+    private static func flushActiveCaches(for key: String) {
+        for cache in BrowserHistoryStorage.shared.activeCaches(for: key) {
+            cache.flushSync()
+        }
     }
 
     static func notifyChange(host: UUID, sender: ObjectIdentifier?) {
@@ -415,6 +529,7 @@ public final class BrowserHistoryCache: @unchecked Sendable {
     private var prefs = BrowserVisitPrefs()
     private var indexed: [BrowserAddressSuggest.IndexedHistoryItem] = []
     private var indexByURL: [String: Int] = [:]
+    private var storageVersion: UInt64 = 0
     private var writeGeneration: UInt64 = 0
     private var pendingSnapshot: BrowserVisitPrefs?
     private var pendingWork: DispatchWorkItem?
@@ -439,9 +554,11 @@ public final class BrowserHistoryCache: @unchecked Sendable {
                   (note.userInfo?["sender"] as? ObjectIdentifier) != selfID else { return }
             self.invalidate()
         }
+        BrowserHistoryStorage.shared.register(self, for: settings.key)
     }
 
     deinit {
+        BrowserHistoryStorage.shared.unregister(ObjectIdentifier(self), for: settings.key)
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
 
@@ -516,7 +633,7 @@ public final class BrowserHistoryCache: @unchecked Sendable {
         return false
     }
 
-    /// Synchronously encodes and persists any coalesced pending write (e.g. on shutdown).
+    /// Synchronously encodes and persists any coalesced pending write (e.g. on shutdown or before purge).
     public func flushSync() {
         lock.lock()
         pendingWork?.cancel()
@@ -525,15 +642,19 @@ public final class BrowserHistoryCache: @unchecked Sendable {
             lock.unlock()
             return
         }
-        pendingSnapshot = nil
         writeGeneration &+= 1
         let gen = writeGeneration
+        let expectedVersion = storageVersion
         lock.unlock()
 
         let data = try? JSONEncoder().encode(snap)
         lock.lock()
         if writeGeneration == gen {
-            settings.writeEncoded(data)
+            if settings.writeEncodedIfUnchanged(data, expectedVersion: expectedVersion) {
+                pendingSnapshot = nil
+            } else {
+                resetCacheLocked()
+            }
         }
         lock.unlock()
     }
@@ -550,7 +671,7 @@ public final class BrowserHistoryCache: @unchecked Sendable {
         prefs = BrowserVisitPrefs()
         indexed = []
         indexByURL = [:]
-        settings.removeStoredData()
+        storageVersion = settings.removeStoredDataAuthoritative()
         lock.unlock()
         BrowserHistorySettings.notifyChange(host: host, sender: selfID)
     }
@@ -560,12 +681,8 @@ public final class BrowserHistoryCache: @unchecked Sendable {
         lock.lock()
         pendingWork?.cancel()
         pendingWork = nil
-        pendingSnapshot = nil
         writeGeneration &+= 1
-        loaded = false
-        prefs = BrowserVisitPrefs()
-        indexed = []
-        indexByURL = [:]
+        resetCacheLocked()
         lock.unlock()
     }
 
@@ -575,10 +692,20 @@ public final class BrowserHistoryCache: @unchecked Sendable {
         return prefs.entries
     }
 
+    private func resetCacheLocked() {
+        pendingSnapshot = nil
+        loaded = false
+        prefs = BrowserVisitPrefs()
+        indexed = []
+        indexByURL = [:]
+    }
+
     private func ensureLoadedLocked() {
         guard !loaded else { return }
         decodeCount += 1
-        prefs = settings.visits
+        let stored = settings.readStored()
+        prefs = stored.prefs
+        storageVersion = stored.version
         rebuildIndexLocked()
         loaded = true
     }
@@ -626,14 +753,18 @@ public final class BrowserHistoryCache: @unchecked Sendable {
             lock.unlock()
             return
         }
-        pendingSnapshot = nil
         pendingWork = nil
+        let expectedVersion = storageVersion
         lock.unlock()
 
         let data = try? JSONEncoder().encode(snap)
         lock.lock()
         if writeGeneration == generation {
-            settings.writeEncoded(data)
+            if settings.writeEncodedIfUnchanged(data, expectedVersion: expectedVersion) {
+                pendingSnapshot = nil
+            } else {
+                resetCacheLocked()
+            }
         }
         lock.unlock()
     }
