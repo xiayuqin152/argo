@@ -241,15 +241,38 @@ public enum AttentionQueue {
         }
     }
 
+    private static func rankAndStartedAt(_ a: AttentionAgent, asking: Bool, now: Date) -> (rank: Int, startedAt: Date?) {
+        if asking, a.state == "done", !a.interrupted, a.unread == true, !(a.asking ?? "").isEmpty {
+            return (4, date(a.stateStartedAt))
+        }
+        switch a.state {
+        case "waiting":
+            guard a.unread != false else { return (0, nil) }
+            return (4, date(a.stateStartedAt))
+        case "error":
+            return (3, date(a.stateStartedAt))
+        case "working":
+            guard a.stuckSince?.isEmpty == false else { return (0, nil) }
+            return (2, date(a.stateStartedAt))
+        case "done":
+            guard a.unread == true, let at = date(a.stateStartedAt), now.timeIntervalSince(at) < unreadFor else {
+                return (0, nil)
+            }
+            return (1, at)
+        default:
+            return (0, nil)
+        }
+    }
+
     public static func order(_ hosts: [(host: UUID, asking: Bool, agents: [AttentionAgent])], now: Date) -> [AttentionTarget] {
         var rows: [(target: AttentionTarget, rank: Int, expiry: Date, at: Date, i: Int)] = []
         for (host, asking, agents) in hosts {
             for a in agents where !a.terminal.isEmpty {
-                let r = rank(a, asking: asking, now: now)
+                let (r, startedAt) = rankAndStartedAt(a, asking: asking, now: now)
                 guard r > 0 else { continue }
                 rows.append((AttentionTarget(host: host, ws: a.ws, run: a.run, terminal: a.terminal), r,
                              CacheSoon.date(a.cacheExpiresAt).flatMap { $0 > now ? $0 : nil } ?? .distantFuture,
-                             date(a.stateStartedAt) ?? .distantFuture, rows.count))
+                             startedAt ?? .distantFuture, rows.count))
             }
         }
         return rows.sorted { x, y in
@@ -260,11 +283,120 @@ public enum AttentionQueue {
         }.map(\.target)
     }
 
+    /// Zero-allocation, thread-safe RFC 3339 parser (`YYYY-MM-DD[T|t]HH:MM:SS[.frac](Z|z|[+-]HH:?MM)`).
+    /// Rejects Go's zero time and anything at or before `2000-01-01T00:00:00Z`.
+    internal static func parseRFC3339(_ iso: String, keepFraction: Bool) -> Date? {
+        let utf8 = iso.utf8
+        var idx = utf8.startIndex
+        let end = utf8.endIndex
+
+        @inline(__always)
+        func readDigit() -> Int64? {
+            guard idx < end else { return nil }
+            let b = utf8[idx]
+            guard b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9") else { return nil }
+            utf8.formIndex(after: &idx)
+            return Int64(b - UInt8(ascii: "0"))
+        }
+
+        @inline(__always)
+        func readTwo() -> Int64? {
+            guard let d1 = readDigit(), let d2 = readDigit() else { return nil }
+            return d1 * 10 + d2
+        }
+
+        @inline(__always)
+        func readFour() -> Int64? {
+            guard let d1 = readDigit(), let d2 = readDigit(),
+                  let d3 = readDigit(), let d4 = readDigit() else { return nil }
+            return d1 * 1000 + d2 * 100 + d3 * 10 + d4
+        }
+
+        @inline(__always)
+        func consume(_ expected: UInt8) -> Bool {
+            guard idx < end, utf8[idx] == expected else { return false }
+            utf8.formIndex(after: &idx)
+            return true
+        }
+
+        guard let year = readFour(), consume(UInt8(ascii: "-")),
+              let month = readTwo(), consume(UInt8(ascii: "-")),
+              let day = readTwo() else { return nil }
+        guard idx < end, utf8[idx] == UInt8(ascii: "T") || utf8[idx] == UInt8(ascii: "t") else { return nil }
+        utf8.formIndex(after: &idx)
+        guard let hour = readTwo(), consume(UInt8(ascii: ":")),
+              let minute = readTwo(), consume(UInt8(ascii: ":")),
+              let second = readTwo() else { return nil }
+
+        guard month >= 1 && month <= 12 else { return nil }
+        let isLeap = (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0)
+        let maxDay: Int64
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: maxDay = 31
+        case 4, 6, 9, 11: maxDay = 30
+        case 2: maxDay = isLeap ? 29 : 28
+        default: return nil
+        }
+        guard day >= 1 && day <= maxDay else { return nil }
+        guard hour <= 23 && minute <= 59 && second <= 59 else { return nil }
+
+        var fraction: Double = 0
+        if idx < end, utf8[idx] == UInt8(ascii: ".") {
+            utf8.formIndex(after: &idx)
+            var digits = 0
+            var fracVal: Int64 = 0
+            var scale: Double = 1
+            while idx < end {
+                let b = utf8[idx]
+                guard b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9") else { break }
+                utf8.formIndex(after: &idx)
+                if digits < 9 && keepFraction {
+                    fracVal = fracVal * 10 + Int64(b - UInt8(ascii: "0"))
+                    scale *= 10
+                }
+                digits += 1
+            }
+            guard digits >= 1 else { return nil }
+            if keepFraction {
+                fraction = Double(fracVal) / scale
+            }
+        }
+
+        guard idx < end else { return nil }
+        let tzByte = utf8[idx]
+        utf8.formIndex(after: &idx)
+        let offsetSeconds: Int64
+        if tzByte == UInt8(ascii: "Z") || tzByte == UInt8(ascii: "z") {
+            offsetSeconds = 0
+        } else if tzByte == UInt8(ascii: "+") || tzByte == UInt8(ascii: "-") {
+            guard let tzHour = readTwo() else { return nil }
+            if idx < end, utf8[idx] == UInt8(ascii: ":") {
+                utf8.formIndex(after: &idx)
+            }
+            guard let tzMin = readTwo(), tzHour <= 23, tzMin <= 59 else { return nil }
+            let mag = tzHour * 3_600 + tzMin * 60
+            offsetSeconds = tzByte == UInt8(ascii: "+") ? mag : -mag
+        } else {
+            return nil
+        }
+        guard idx == end else { return nil }
+
+        // Howard Hinnant civil-days formula (days since 1970-01-01).
+        let y = month <= 2 ? year - 1 : year
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = era * 146_097 + doe - 719_468
+
+        let utcSeconds = days * 86_400 + hour * 3_600 + minute * 60 + second - offsetSeconds
+        guard utcSeconds > 946_684_800 else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(utcSeconds) + fraction)
+    }
+
     /// RFC 3339 with up to nine fractional digits; nil for Go's zero time.
     static func date(_ iso: String) -> Date? {
-        let whole = iso.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression)
-        guard let d = ISO8601DateFormatter().date(from: whole), d > Date(timeIntervalSince1970: 946_684_800) else { return nil }
-        return d
+        parseRFC3339(iso, keepFraction: false)
     }
 }
 

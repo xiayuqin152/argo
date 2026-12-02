@@ -33,7 +33,7 @@ public enum GatewayOp: String, Codable, Sendable {
     case pair, http, token, connect, control, attach, upgrade
 }
 
-/// The first line of every stream.
+/// The first line of every stream. Keep `line()` in sync if adding fields.
 public struct GatewayHeader: Encodable, Equatable, Sendable {
     public var v = 1
     public var op: GatewayOp
@@ -100,15 +100,92 @@ public struct GatewayHeader: Encodable, Equatable, Sendable {
 
     private init(op: GatewayOp) { self.op = op }
 
-    /// The JSON line, newline included. JSONEncoder escapes control
-    /// characters, so a value can never end the line early.
+    /// The JSON line, newline included. Escapes control characters per RFC 8259,
+    /// so a value can never end the line early.
     public func line() throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        var data = try encoder.encode(self)
-        guard data.count < Self.maxLine else { throw GatewayError.protocolError("请求头过长") }
-        data.append(0x0A)
-        return data
+        var out: [UInt8] = []
+        out.reserveCapacity(256)
+        out.append(0x7B) // '{'
+        var first = true
+
+        @inline(__always)
+        func appendKey(_ key: StaticString) {
+            if !first { out.append(0x2C) } // ','
+            first = false
+            out.append(0x22) // '"'
+            key.withUTF8Buffer { out.append(contentsOf: $0) }
+            out.append(0x22) // '"'
+            out.append(0x3A) // ':'
+        }
+
+        func appendString(_ key: StaticString, _ value: String) throws {
+            appendKey(key)
+            out.append(0x22) // '"'
+            for b in value.utf8 {
+                if out.count >= Self.maxLine {
+                    throw GatewayError.protocolError("请求头过长")
+                }
+                switch b {
+                case 0x22: out.append(0x5C); out.append(0x22) // \"
+                case 0x5C: out.append(0x5C); out.append(0x5C) // \\
+                case 0x08: out.append(0x5C); out.append(0x62) // \b
+                case 0x09: out.append(0x5C); out.append(0x74) // \t
+                case 0x0A: out.append(0x5C); out.append(0x6E) // \n
+                case 0x0C: out.append(0x5C); out.append(0x66) // \f
+                case 0x0D: out.append(0x5C); out.append(0x72) // \r
+                case 0x00..<0x20:
+                    let hi = b >> 4
+                    let lo = b & 0x0F
+                    out.append(0x5C) // \
+                    out.append(0x75) // u
+                    out.append(0x30) // 0
+                    out.append(0x30) // 0
+                    out.append(hi < 10 ? 0x30 + hi : 0x57 + hi)
+                    out.append(lo < 10 ? 0x30 + lo : 0x57 + lo)
+                default:
+                    out.append(b)
+                }
+            }
+            out.append(0x22) // '"'
+        }
+
+        @inline(__always)
+        func appendBool(_ key: StaticString, _ value: Bool) {
+            appendKey(key)
+            if value {
+                out.append(contentsOf: [0x74, 0x72, 0x75, 0x65]) // true
+            } else {
+                out.append(contentsOf: [0x66, 0x61, 0x6C, 0x73, 0x65]) // false
+            }
+        }
+
+        @inline(__always)
+        func appendInt<T: BinaryInteger>(_ key: StaticString, _ value: T) {
+            appendKey(key)
+            out.append(contentsOf: String(value).utf8)
+        }
+
+        if let allowDowngrade { appendBool("allowDowngrade", allowDowngrade) }
+        if let confirmTerminals { try appendString("confirmTerminals", confirmTerminals) }
+        if let device { try appendString("device", device) }
+        if let force { appendBool("force", force) }
+        if let host { try appendString("host", host) }
+        if let name { try appendString("name", name) }
+        try appendString("op", op.rawValue)
+        if let port { appendInt("port", port) }
+        if let replaceCommit { try appendString("replaceCommit", replaceCommit) }
+        if let secret { try appendString("secret", secret) }
+        if let sha256 { try appendString("sha256", sha256) }
+        if let size { appendInt("size", size) }
+        if let stream { try appendString("stream", stream) }
+        if let token { try appendString("token", token) }
+        appendInt("v", v)
+        if let warm { appendBool("warm", warm) }
+
+        out.append(0x7D) // '}'
+        guard out.count < Self.maxLine else { throw GatewayError.protocolError("请求头过长") }
+        out.append(0x0A)
+        return Data(out)
     }
 }
 
@@ -122,14 +199,20 @@ public struct GatewayCredential: Equatable, Sendable {
         self.token = token
     }
 
+    fileprivate static func isTokenByte(_ b: UInt8) -> Bool {
+        (0x41...0x5A).contains(b) || (0x61...0x7A).contains(b) || (0x30...0x39).contains(b) || b == 0x5F || b == 0x2D
+    }
+
     /// Device ids and tokens are opaque base64url / hex words from the
     /// gateway; anything else is refused before it is stored or sent.
     public static func validDevice(_ s: String) -> Bool {
-        s.range(of: "^[A-Za-z0-9_-]{1,64}\\z", options: .regularExpression) != nil
+        let utf8 = s.utf8
+        return (1...64).contains(utf8.count) && utf8.allSatisfy(Self.isTokenByte)
     }
 
     public static func validToken(_ s: String) -> Bool {
-        s.range(of: "^[A-Za-z0-9_-]{32,128}\\z", options: .regularExpression) != nil
+        let utf8 = s.utf8
+        return (32...128).contains(utf8.count) && utf8.allSatisfy(Self.isTokenByte)
     }
 }
 
@@ -347,13 +430,19 @@ public enum ControlMessage: Equatable, Sendable {
         }
     }
 
+    private static func isNameByte(_ b: UInt8) -> Bool {
+        GatewayCredential.isTokenByte(b) || b == 0x2E
+    }
+
     public static func validName(_ s: String, max: Int) -> Bool {
-        !s.isEmpty && s.count <= max && s.range(of: "^[A-Za-z0-9._-]+\\z", options: .regularExpression) != nil
+        let utf8 = s.utf8
+        let count = utf8.count
+        return count > 0 && count <= max && utf8.allSatisfy(Self.isNameByte)
     }
 
     /// Lines the client sends.
-    public static func ping(id: Int64) -> Data { line(["type": "ping", "t": id]) }
-    public static func pong(id: Int64) -> Data { line(["type": "pong", "t": id]) }
+    public static func ping(id: Int64) -> Data { Data("{\"t\":\(id),\"type\":\"ping\"}\n".utf8) }
+    public static func pong(id: Int64) -> Data { Data("{\"t\":\(id),\"type\":\"pong\"}\n".utf8) }
     /// A reverse stream this Mac will not attach; the gateway fails the
     /// waiting `loomd channel` connection with `error` at once.
     public static func refuse(stream: String, reason: String) -> Data {
@@ -379,6 +468,8 @@ public enum ControlMessage: Equatable, Sendable {
 public struct LineBuffer: Sendable {
     public let max: Int
     private var pending = Data()
+    private var readOffset = 0
+    private var scannedOffset = 0
 
     public init(max: Int) { self.max = max }
 
@@ -388,23 +479,64 @@ public struct LineBuffer: Sendable {
         case tooLong
     }
 
-    public mutating func append(_ data: Data) { pending.append(data) }
+    public mutating func append(_ data: Data) {
+        guard !data.isEmpty else { return }
+        pending.append(data)
+    }
 
     /// The next complete line (without "\n"), if any.
     public mutating func next() -> Next {
-        if let nl = pending.firstIndex(of: 0x0A) {
-            let line = Data(pending[pending.startIndex..<nl])
-            pending = Data(pending[pending.index(after: nl)...])
-            if line.count > max { return .tooLong }
+        if readOffset >= pending.endIndex {
+            return 0 > max ? .tooLong : .needMore
+        }
+        if let nl = pending[scannedOffset..<pending.endIndex].firstIndex(of: 0x0A) {
+            let length = nl - readOffset
+            if length > max {
+                readOffset = nl + 1
+                scannedOffset = readOffset
+                compactIfNeeded()
+                return .tooLong
+            }
+            let line = Data(pending[readOffset..<nl])
+            readOffset = nl + 1
+            scannedOffset = readOffset
+            compactIfNeeded()
             return .line(line)
         }
-        return pending.count > max ? .tooLong : .needMore
+        scannedOffset = pending.endIndex
+        return (pending.endIndex - readOffset) > max ? .tooLong : .needMore
+    }
+
+    private mutating func compactIfNeeded() {
+        if readOffset >= pending.count {
+            if pending.count <= 64 * 1024 {
+                pending.removeAll(keepingCapacity: true)
+            } else {
+                pending = Data()
+            }
+            readOffset = 0
+            scannedOffset = 0
+        } else if readOffset >= 4096 && readOffset * 2 >= pending.count {
+            pending = Data(pending[readOffset...])
+            scannedOffset -= readOffset
+            readOffset = 0
+        }
     }
 
     /// Bytes after the last returned line (the start of a raw stream).
     public mutating func takeRest() -> Data {
-        defer { pending = Data() }
-        return pending
+        let rest: Data
+        if readOffset == 0 {
+            rest = pending
+        } else if readOffset < pending.count {
+            rest = Data(pending[readOffset...])
+        } else {
+            rest = Data()
+        }
+        pending = Data()
+        readOffset = 0
+        scannedOffset = 0
+        return rest
     }
 }
 

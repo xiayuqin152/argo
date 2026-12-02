@@ -37,6 +37,29 @@ private struct StaticHasher: LocalRuntimeFileHashing {
     func sha256(_ file: URL) async throws -> String { hash }
 }
 
+private final class CountingHasher: LocalRuntimeFileHashing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _calls = 0
+    let hash: String
+
+    init(hash: String) { self.hash = hash }
+
+    var calls: Int {
+        lock.lock(); defer { lock.unlock() }
+        return _calls
+    }
+
+    func sha256(_ file: URL) async throws -> String {
+        lock.lock(); _calls += 1; lock.unlock()
+        return hash
+    }
+}
+
+private actor IntCounter {
+    private(set) var count = 0
+    func increment() { count += 1 }
+}
+
 private actor RuntimeTransition {
     private var installed = false, stopped = false, started = false
     var snapshot: (installed: Bool, stopped: Bool, started: Bool) { (installed, stopped, started) }
@@ -667,6 +690,319 @@ final class LocalRuntimeStarterTests: XCTestCase {
         XCTAssertEqual(env["XDG_STATE_HOME"], "/tmp/argo-runtime/state")
         XCTAssertEqual(env["XDG_CACHE_HOME"], "/tmp/argo-runtime/cache")
         XCTAssertEqual(env["XDG_RUNTIME_DIR"], "/tmp/argo-runtime/run")
+    }
+
+    func testWarmReuseSkipsSHA256AndResolveStartEnvironment() async throws {
+        let fixture = try RuntimeFixture()
+        let paths = fixture.paths()
+        try fixture.makeToken(paths)
+        try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data().write(to: paths.link)
+        let bundle = try LocalRuntimeBundle.loadManifest(resources: fixture.resources, arch: .arm64)
+        XCTAssertFalse(bundle.isHashVerified)
+        let hasher = CountingHasher(hash: fixture.hash)
+        let resolveCounter = IntCounter()
+        let runner = RecordingRunner { call in
+            if call.arguments == ["version", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
+            }
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0,
+                    stdout: statusJSON(running: true, verified: true, port: 34567), stderr: "")
+            }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "unexpected \(call.arguments)")
+        }
+        let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
+                                          healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                                          portChooser: { _ in 34567 },
+                                          hasher: hasher)
+        let endpoint = try await starter.start(
+            preferredPort: 9999,
+            baseEnvironment: ["PATH": "/usr/bin"],
+            resolveStartEnvironment: {
+                await resolveCounter.increment()
+                return ["PATH": "/opt/hydrated/bin"]
+            })
+        XCTAssertEqual(endpoint.port, 34567)
+        XCTAssertEqual(hasher.calls, 0, "warm reuse must skip SHA-256 verification")
+        let resolveCalls = await resolveCounter.count
+        XCTAssertEqual(resolveCalls, 0, "warm reuse must not invoke resolveStartEnvironment")
+    }
+
+    func testInstallVerifiesSHA256BeforeExecutingBinaryAndRejectsTampered() async throws {
+        let fixture = try RuntimeFixture()
+        let paths = fixture.paths()
+        try fixture.makeToken(paths)
+        let bundle = try LocalRuntimeBundle.loadManifest(resources: fixture.resources, arch: .arm64)
+        let badHasher = CountingHasher(hash: String(repeating: "f", count: 64))
+        let badRunner = RecordingRunner { _ in
+            XCTFail("tampered bundle.binary must never be executed")
+            return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let badStarter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: badRunner,
+                                             healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                                             portChooser: { _ in 34567 },
+                                             hasher: badHasher)
+        do {
+            _ = try await badStarter.start(preferredPort: 34567, baseEnvironment: [:])
+            XCTFail("tampered binary must fail before install")
+        } catch let error as LocalRuntimeError {
+            if case .manifest(let msg) = error {
+                XCTAssertTrue(msg.contains("SHA-256"))
+            } else {
+                XCTFail("expected manifest error, got \(error)")
+            }
+        }
+        XCTAssertEqual(badHasher.calls, 1)
+        XCTAssertTrue(badRunner.snapshot.isEmpty, "bundle.binary must not run when hash verification fails")
+
+        let goodHasher = CountingHasher(hash: fixture.hash)
+        let link = paths.link
+        let transition = RuntimeTransition()
+        let goodRunner = RecordingRunner { call in
+            let state = await transition.snapshot
+            if call.executable == bundle.binary.path, call.arguments.starts(with: ["install"]) {
+                XCTAssertEqual(goodHasher.calls, 1, "SHA-256 must run before executing bundle.binary")
+                try FileManager.default.createDirectory(at: link.deletingLastPathComponent(),
+                                                        withIntermediateDirectories: true)
+                try Data().write(to: link)
+                await transition.didInstall()
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: "ok", stderr: "")
+            }
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0,
+                    stdout: state.started
+                        ? statusJSON(running: true, verified: true, port: 34567)
+                        : statusJSON(running: false, verified: false, port: nil, reason: "process_gone"),
+                    stderr: "")
+            }
+            if call.arguments.starts(with: ["serve", "--local", "--daemon"]) {
+                await transition.didStart()
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "unexpected \(call.arguments)")
+        }
+        let goodStarter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: goodRunner,
+                                              healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                                              portChooser: { _ in 34567 },
+                                              hasher: goodHasher)
+        let endpoint = try await goodStarter.start(preferredPort: 34567, baseEnvironment: [:])
+        XCTAssertEqual(endpoint.port, 34567)
+        XCTAssertEqual(goodHasher.calls, 1)
+    }
+
+    func testResolveStartEnvironmentAppliesOnlyOnColdOrUpgradeDaemonStart() async throws {
+        // Cold start: resolveStartEnvironment is called once for startDaemon with XDG paths applied.
+        do {
+            let fixture = try RuntimeFixture()
+            let paths = fixture.paths()
+            try fixture.makeToken(paths)
+            try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try Data().write(to: paths.link)
+            let bundle = try LocalRuntimeBundle.loadManifest(resources: fixture.resources, arch: .arm64)
+            let resolveCounter = IntCounter()
+            let transition = RuntimeTransition()
+            let runner = RecordingRunner { call in
+                let state = await transition.snapshot
+                if call.arguments == ["version", "--json"] {
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
+                }
+                if call.arguments == ["status", "--json"] {
+                    return LocalRuntimeCommandResult(exitCode: 0,
+                        stdout: state.started
+                            ? statusJSON(running: true, verified: true, port: 34567)
+                            : statusJSON(running: false, verified: false, port: nil, reason: "process_gone"),
+                        stderr: "")
+                }
+                if call.arguments.starts(with: ["serve", "--local", "--daemon"]) {
+                    await transition.didStart()
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+                return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "unexpected")
+            }
+            let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
+                                              healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                                              portChooser: { _ in 34567 })
+            _ = try await starter.start(
+                preferredPort: 34567,
+                baseEnvironment: ["PATH": "/usr/bin"],
+                resolveStartEnvironment: {
+                    await resolveCounter.increment()
+                    return ["PATH": "/opt/hydrated/bin:/usr/bin"]
+                })
+            let resolveCalls = await resolveCounter.count
+            XCTAssertEqual(resolveCalls, 1)
+            let serveCall = try XCTUnwrap(runner.snapshot.first { $0.arguments.first == "serve" })
+            XCTAssertEqual(serveCall.environment["PATH"], "/opt/hydrated/bin:/usr/bin")
+            XCTAssertEqual(serveCall.environment["XDG_STATE_HOME"], paths.state.path)
+            let statusCalls = runner.snapshot.filter { $0.arguments == ["status", "--json"] }
+            XCTAssertTrue(statusCalls.allSatisfy { $0.environment["PATH"] == "/usr/bin" })
+        }
+
+        // Upgrade start: resolveStartEnvironment is called once on daemon restart.
+        do {
+            let fixture = try RuntimeFixture(build: 3701)
+            let paths = fixture.paths()
+            try fixture.makeToken(paths)
+            try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try Data().write(to: paths.link)
+            let bundle = try LocalRuntimeBundle.loadManifest(resources: fixture.resources, arch: .arm64)
+            let resolveCounter = IntCounter()
+            let transition = RuntimeTransition()
+            let runner = RecordingRunner { call in
+                let state = await transition.snapshot
+                if call.arguments == ["version", "--json"] {
+                    return LocalRuntimeCommandResult(exitCode: 0,
+                        stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1,"build":3701}"#, stderr: "")
+                }
+                if call.arguments == ["status", "--json"] {
+                    return LocalRuntimeCommandResult(exitCode: 0,
+                        stdout: statusJSON(running: true, verified: true, port: 34567,
+                                           build: state.started ? 3701 : 3699), stderr: "")
+                }
+                if call.arguments == ["stop"] {
+                    await transition.didStop()
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+                if call.arguments.starts(with: ["serve", "--local", "--daemon"]) {
+                    await transition.didStart()
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+                return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "unexpected")
+            }
+            let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
+                                              healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                                              portChooser: { _ in 9999 })
+            _ = try await starter.start(
+                preferredPort: nil,
+                baseEnvironment: ["PATH": "/usr/bin"],
+                resolveStartEnvironment: {
+                    await resolveCounter.increment()
+                    return ["PATH": "/opt/upgrade/bin"]
+                })
+            let resolveCalls = await resolveCounter.count
+            XCTAssertEqual(resolveCalls, 1)
+            let serveCall = try XCTUnwrap(runner.snapshot.first { $0.arguments.first == "serve" })
+            XCTAssertEqual(serveCall.environment["PATH"], "/opt/upgrade/bin")
+            XCTAssertEqual(serveCall.environment["XDG_CONFIG_HOME"], paths.config.path)
+        }
+    }
+
+    func testProbeWarmClassifiesReadyNeedsStartAndStaticProbeWorksWithoutBundle() async throws {
+        let fixture = try RuntimeFixture(build: 10)
+        let paths = fixture.paths()
+        try fixture.makeToken(paths)
+        let bundle = try LocalRuntimeBundle.loadManifest(resources: fixture.resources, arch: .arm64)
+
+        // Missing link -> likelyNeedsDaemonStart: true
+        let emptyRunner = RecordingRunner { _ in LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "") }
+        let missingLink = await LocalRuntimeStarter.probeWarm(
+            paths: paths, bundle: bundle, runner: emptyRunner,
+            healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+            baseEnvironment: [:])
+        XCTAssertEqual(missingLink, .needsStart(likelyNeedsDaemonStart: true))
+
+        // Create link for subsequent cases.
+        try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data().write(to: paths.link)
+
+        // Matching link + matching running daemon + healthy -> .ready(ep)
+        let readyRunner = RecordingRunner { call in
+            if call.arguments == ["version", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0,
+                    stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1,"build":10}"#, stderr: "")
+            }
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0,
+                    stdout: statusJSON(running: true, verified: true, port: 34567, build: 10), stderr: "")
+            }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "")
+        }
+        let ready = await LocalRuntimeStarter.probeWarm(
+            paths: paths, bundle: bundle, runner: readyRunner,
+            healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+            baseEnvironment: [:])
+        if case .ready(let ep) = ready {
+            XCTAssertEqual(ep.port, 34567)
+            XCTAssertEqual(ep.token, "tok-secret")
+        } else {
+            XCTFail("expected .ready, got \(ready)")
+        }
+
+        // Static probe works without loading a bundle.
+        let staticProbed = try await LocalRuntimeStarter.probe(
+            paths: paths, runner: readyRunner,
+            healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+            port: 34567, baseEnvironment: [:])
+        XCTAssertEqual(staticProbed.port, 34567)
+        XCTAssertEqual(staticProbed.token, "tok-secret")
+
+        // Process gone -> likelyNeedsDaemonStart: true
+        let coldRunner = RecordingRunner { call in
+            if call.arguments == ["version", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0,
+                    stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1,"build":10}"#, stderr: "")
+            }
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0,
+                    stdout: statusJSON(running: false, verified: false, port: nil, reason: "process_gone"), stderr: "")
+            }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "")
+        }
+        let cold = await LocalRuntimeStarter.probeWarm(
+            paths: paths, bundle: bundle, runner: coldRunner,
+            healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+            baseEnvironment: [:])
+        XCTAssertEqual(cold, .needsStart(likelyNeedsDaemonStart: true))
+
+        // Link-only update (daemon already current, link old) -> likelyNeedsDaemonStart: false
+        let linkOnlyRunner = RecordingRunner { call in
+            if call.arguments == ["version", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0,
+                    stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1,"build":9}"#, stderr: "")
+            }
+            if call.arguments == ["status", "--json"] {
+                return LocalRuntimeCommandResult(exitCode: 0,
+                    stdout: statusJSON(running: true, verified: true, port: 34567, build: 10), stderr: "")
+            }
+            return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "")
+        }
+        let linkOnly = await LocalRuntimeStarter.probeWarm(
+            paths: paths, bundle: bundle, runner: linkOnlyRunner,
+            healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+            baseEnvironment: [:])
+        XCTAssertEqual(linkOnly, .needsStart(likelyNeedsDaemonStart: false))
+
+        // Wrong mode / unknown owner / health error -> likelyNeedsDaemonStart: false
+        for status in [
+            statusJSON(running: true, verified: true, port: 34567, mode: "default", build: 10),
+            statusJSON(running: false, verified: false, port: 34567, reason: "identity_mismatch", build: 10),
+        ] {
+            let errRunner = RecordingRunner { call in
+                if call.arguments == ["version", "--json"] {
+                    return LocalRuntimeCommandResult(exitCode: 0,
+                        stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1,"build":10}"#, stderr: "")
+                }
+                if call.arguments == ["status", "--json"] {
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: status, stderr: "")
+                }
+                return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "")
+            }
+            let result = await LocalRuntimeStarter.probeWarm(
+                paths: paths, bundle: bundle, runner: errRunner,
+                healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                baseEnvironment: [:])
+            XCTAssertEqual(result, .needsStart(likelyNeedsDaemonStart: false))
+        }
+        let healthFail = await LocalRuntimeStarter.probeWarm(
+            paths: paths, bundle: bundle, runner: readyRunner,
+            healthProbe: { _, _ in nil },
+            baseEnvironment: [:])
+        XCTAssertEqual(healthFail, .needsStart(likelyNeedsDaemonStart: false))
     }
 
 }

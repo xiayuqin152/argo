@@ -120,7 +120,12 @@ public final class MacCapFileService: @unchecked Sendable {
         afterResolve?(dir)
         let fd = MacCapNoFollow.open(dir, O_RDONLY | O_DIRECTORY)
         guard fd >= 0 else { throw posix("打开文件夹", raw) }
-        guard let names = MacCapNoFollow.names(fd)?.sorted() else { throw posix("读取文件夹", raw) }
+        let dirFD = fcntl(fd, F_DUPFD_CLOEXEC, Int32(0))
+        defer { if dirFD >= 0 { close(dirFD) } }
+        guard let names = MacCapNoFollow.names(fd)?.sorted() else {
+            let error = posix("读取文件夹", raw)
+            throw error
+        }
         var entries: [[String: Any]] = []
         var hidden = 0
         for name in names {
@@ -128,7 +133,7 @@ public final class MacCapFileService: @unchecked Sendable {
             // Excluded entries are not even listed by name.
             if policy.excluded(path) != nil { hidden += 1; continue }
             if entries.count >= MacCapLimits.maxListEntries { break }
-            entries.append(entry(name: name, path: path))
+            entries.append(entry(name: name, path: path, stat: statEntry(name: name, path: path, dirFD: dirFD)))
         }
         return ["path": dir, "entries": entries, "truncated": entries.count + hidden < names.count, "hidden": hidden]
     }
@@ -154,12 +159,20 @@ public final class MacCapFileService: @unchecked Sendable {
         guard fd >= 0 else { throw posix("打开", raw) }
         defer { close(fd) }
         let size = try regularSize(fd, raw)
-        guard lseek(fd, off_t(offset), SEEK_SET) >= 0 else { throw posix("定位", raw) }
-        var data = Data(count: want)
+        let remaining = offset < size ? size - offset : 0
+        let toRead = min(want, remaining)
+        if toRead == 0 {
+            return ["path": path, "data": "", "offset": offset, "size": size,
+                    "eof": offset >= size]
+        }
+        if offset > 0 {
+            guard lseek(fd, off_t(offset), SEEK_SET) >= 0 else { throw posix("定位", raw) }
+        }
+        var data = Data(count: toRead)
         var done = 0
-        while done < want {
+        while done < toRead {
             let n = data.withUnsafeMutableBytes { buf in
-                Glue.read(fd, buf.baseAddress!.advanced(by: done), want - done)
+                Glue.read(fd, buf.baseAddress!.advanced(by: done), toRead - done)
             }
             if n < 0 { if errno == EINTR { continue }; throw posix("读取", raw) }
             if n == 0 { break }
@@ -566,28 +579,39 @@ public final class MacCapFileService: @unchecked Sendable {
         let depthLimit = max(0, min(maxDepth, MacCapLimits.maxFindDepth))
         let limit = max(1, min(maxResults, MacCapLimits.maxFindResults))
         let glob = pattern.lowercased()
+        let matchAll = glob == "*"
         var results: [[String: Any]] = []
         var visited = 0
         var truncated = false
         // Breadth first, never following symlinked folders.
         var queue: [(String, Int)] = [(start, 0)]
         var head = 0
-        walk: while head < queue.count {
-            let (dir, depth) = queue[head]
-            head += 1
-            let fd = MacCapNoFollow.open(dir, O_RDONLY | O_DIRECTORY)
-            guard fd >= 0, let names = MacCapNoFollow.names(fd) else { continue }
-            for name in names.sorted() {
-                visited += 1
-                if visited > MacCapLimits.maxFindVisited { truncated = true; break walk }
-                let path = dir == "/" ? "/" + name : dir + "/" + name
-                if policy.excluded(path) != nil { continue }
-                let k = kind(path)
-                if fnmatch(glob, name.lowercased(), 0) == 0 {
-                    results.append(entry(name: name, path: path))
-                    if results.count >= limit { truncated = true; break walk }
+        glob.withCString { globCStr in
+            walk: while head < queue.count {
+                let (dir, depth) = queue[head]
+                head += 1
+                let fd = MacCapNoFollow.open(dir, O_RDONLY | O_DIRECTORY)
+                guard fd >= 0 else { continue }
+                let dirFD = fcntl(fd, F_DUPFD_CLOEXEC, Int32(0))
+                defer { if dirFD >= 0 { close(dirFD) } }
+                guard let names = MacCapNoFollow.names(fd) else { continue }
+                let canDescend = depth < depthLimit
+                for name in names.sorted() {
+                    visited += 1
+                    if visited > MacCapLimits.maxFindVisited { truncated = true; break walk }
+                    let path = dir == "/" ? "/" + name : dir + "/" + name
+                    if policy.excluded(path) != nil { continue }
+                    let matched = matchAll || name.lowercased().withCString { fnmatch(globCStr, $0, 0) == 0 }
+                    if !matched && !canDescend { continue }
+                    let st = statEntry(name: name, path: path, dirFD: dirFD)
+                    if matched {
+                        results.append(entry(name: name, path: path, stat: st))
+                        if results.count >= limit { truncated = true; break walk }
+                    }
+                    if canDescend, let st, (st.st_mode & S_IFMT) == S_IFDIR {
+                        queue.append((path, depth + 1))
+                    }
                 }
-                if k == "dir", depth < depthLimit { queue.append((path, depth + 1)) }
             }
         }
         return ["path": start, "results": results, "truncated": truncated]
@@ -595,10 +619,26 @@ public final class MacCapFileService: @unchecked Sendable {
 
     // MARK: Helpers
 
+    private func statEntry(name: String, path: String, dirFD: Int32) -> Glue.Stat? {
+        var st = Glue.statBuffer()
+        let ok: Bool
+        if dirFD >= 0 {
+            ok = name.withCString { fstatat(dirFD, $0, &st, AT_SYMLINK_NOFOLLOW) == 0 }
+        } else {
+            ok = lstat(path, &st) == 0
+        }
+        return ok ? st : nil
+    }
+
     private func entry(name: String, path: String) -> [String: Any] {
         var st = Glue.statBuffer()
+        let found = lstat(path, &st) == 0 ? st : nil
+        return entry(name: name, path: path, stat: found)
+    }
+
+    private func entry(name: String, path: String, stat st: Glue.Stat?) -> [String: Any] {
         var out: [String: Any] = ["name": name, "path": path]
-        guard lstat(path, &st) == 0 else { out["type"] = "unknown"; return out }
+        guard let st else { out["type"] = "unknown"; return out }
         out["type"] = Self.kind(st.st_mode)
         out["size"] = Int(st.st_size)
         out["mtime"] = Int(Glue.mtime(st))
@@ -642,9 +682,11 @@ public final class MacCapFileService: @unchecked Sendable {
 
 /// Small platform differences between Darwin and Glibc.
 enum Glue {
-    static func statBuffer() -> stat { stat() }
+    typealias Stat = stat
 
-    static func mtime(_ st: stat) -> Int {
+    static func statBuffer() -> Stat { Stat() }
+
+    static func mtime(_ st: Stat) -> Int {
         #if canImport(Darwin)
         return Int(st.st_mtimespec.tv_sec)
         #else

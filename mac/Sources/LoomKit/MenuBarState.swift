@@ -367,16 +367,40 @@ public struct MenuBarState: Equatable {
         }
     }
 
-    public var waiting: Int { hosts.filter(\.connected).reduce(0) { $0 + $1.waiting } }
-    public var errors: Int { hosts.filter(\.connected).reduce(0) { $0 + $1.errors } }
+    public var waiting: Int {
+        var total = 0
+        for host in hosts where host.connected { total += host.waiting }
+        return total
+    }
+    public var errors: Int {
+        var total = 0
+        for host in hosts where host.connected { total += host.errors }
+        return total
+    }
     /// Only a genuinely undeterminable state counts as unknown; a closed
     /// window or a stopped reconnect is a known, actionable state.
-    public var unknown: Int { hosts.filter { if case .unknown = $0.status { return true }; return false }.count }
+    public var unknown: Int {
+        var total = 0
+        for host in hosts {
+            if case .unknown = host.status { total += 1 }
+        }
+        return total
+    }
     /// Hosts whose confirmed counts cannot be trusted right now. A deferred host
     /// was never tried and a local runtime that failed to start runs nothing, so
     /// neither hides anything; the failed start still counts as a fault.
-    public var disconnected: Int { hosts.filter { !$0.connected && $0.status != .deferred && !$0.notRunning }.count }
-    public var hostFaults: Int { hosts.filter { $0.status.needsUserAction }.count }
+    public var disconnected: Int {
+        var total = 0
+        for host in hosts where !host.connected && host.status != .deferred && !host.notRunning {
+            total += 1
+        }
+        return total
+    }
+    public var hostFaults: Int {
+        var total = 0
+        for host in hosts where host.status.needsUserAction { total += 1 }
+        return total
+    }
 
     public var dockBadge: String? {
         let count = waiting + errors
@@ -408,7 +432,7 @@ public struct MenuBarState: Equatable {
     public var needsAttentionBadge: Bool { attentionCount > 0 || waiting + errors > 0 }
 
     /// A second, independent mark for hosts that cannot recover on their own.
-    public var needsHostFaultBadge: Bool { hostFaults > 0 }
+    public var needsHostFaultBadge: Bool { hosts.contains { $0.status.needsUserAction } }
 
     public var tooltip: String {
         let hostStatus: String
@@ -416,8 +440,10 @@ public struct MenuBarState: Equatable {
             hostStatus = "尚未添加主机"
         } else {
             var parts = ["\(waiting) 个 Agent 等你回答", "\(errors) 个出错"]
-            if disconnected > 0 { parts.append("\(disconnected) 台主机未连接") }
-            if hostFaults > 0 { parts.append("\(hostFaults) 台主机需要处理") }
+            let disc = disconnected
+            let faults = hostFaults
+            if disc > 0 { parts.append("\(disc) 台主机未连接") }
+            if faults > 0 { parts.append("\(faults) 台主机需要处理") }
             if !stuck.isEmpty { parts.append("\(stuck.count) 个疑似卡住") }
             hostStatus = parts.joined(separator: " · ")
         }

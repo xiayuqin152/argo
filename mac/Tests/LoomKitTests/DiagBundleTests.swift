@@ -48,6 +48,38 @@ final class DiagBundleTests: XCTestCase {
         XCTAssertEqual(masker.text("  opened /tmp/loom-diagb-R4nd0mSuffix/home/proj\n"), "  opened /tmp/***/home/proj\n")
     }
 
+    func testMaskerEdgeCasesAndLargeInput() {
+        // Trailing "pass: " at EOF must not crash out-of-bounds in valueSpan.
+        XCTAssertEqual(DiagMasker.credentials("pass: "), "pass: ")
+        XCTAssertEqual(DiagMasker.credentials("pass:"), "pass:")
+        // CamelCase "accessKey" must still match "Key" (not skipped by "sK").
+        XCTAssertEqual(DiagMasker.credentials("accessKey=AKxyz12"), "accessKey=***")
+        // Query param ?t= / &T= masks while ordinary "t" words stay intact (whitespace-separated since '&' does not end valueSpan).
+        XCTAssertEqual(DiagMasker.credentials("https://example.com/?t=abc123 https://example.com/a?x=1&T=xyz987 text=hello"),
+                       "https://example.com/?t=*** https://example.com/a?x=1&T=*** text=hello")
+        XCTAssertEqual(DiagMasker.credentials("https://example.com/?t=abc123&T=xyz987&text=hello"),
+                       "https://example.com/?t=***")
+        // Structural rule order + github_pat_ prefilter (contains no "gh").
+        XCTAssertEqual(DiagMasker.credentials("xoxb-123-sk-abcdefghijklmnop"), "xoxb-123-***")
+        XCTAssertEqual(DiagMasker.credentials("github_pat_1234567890abcdefghij12345"), "***")
+        // Unicode Kelvin sign after keyword must not fold into ASCII lookahead.
+        XCTAssertEqual(DiagMasker.credentials("token\u{212A} = s3cr3tVal"), "token\u{212A} = ***")
+        XCTAssertEqual(DiagMasker.credentials("token\u{212A}=s3cr3tVal"), "token***")
+        // Multi-byte CJK / emoji around OTP codes.
+        XCTAssertEqual(DiagMasker.credentials("🔐 你的验证码是：839201，请勿泄露；verification code: AB-9021"),
+                       "🔐 你的验证码是：***，请勿泄露；verification code: ***")
+        // 512 KiB plain log with lots of "t" characters + embedded secrets must complete quickly and accurately.
+        let chunk = "2026-11-06T10:00:00Z [tunnel] heartbeat status ok transfer bytes total latency steady\n"
+        let repeatCount = (512 * 1024) / chunk.utf8.count
+        let big = String(repeating: chunk, count: repeatCount)
+            + "Authorization: Bearer AbCdEf0123456789AbCdEf0123456789\n"
+            + "https://host.example/cb?t=s3cr3t99\n"
+        let masked = DiagMasker(homes: ["/Users/dev"]).text(big)
+        XCTAssertTrue(masked.hasSuffix("Authorization: Bearer ***\nhttps://host.example/cb?t=***\n"))
+        XCTAssertFalse(masked.contains("AbCdEf0123456789AbCdEf0123456789"))
+        XCTAssertFalse(masked.contains("s3cr3t99"))
+    }
+
     private func response(_ status: String, _ body: Data, length: Int? = nil) -> Data {
         Data("HTTP/1.1 \(status)\r\nContent-Type: application/zip\r\nContent-Length: \(length ?? body.count)\r\n\r\n".utf8) + body
     }

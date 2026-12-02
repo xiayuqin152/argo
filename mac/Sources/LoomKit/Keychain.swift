@@ -49,14 +49,21 @@ public enum DeviceTokenStore {
         return validToken(data)
     }
 
+    /// Reads the token without showing any keychain UI, returning both its
+    /// launch access state and the validated token when available.
+    public static func readNonInteractive(_ id: UUID) -> (access: TokenAccess, token: String?) {
+        let (status, data) = fetch(id, interactive: false)
+        if status == errSecItemNotFound { return (.missing, nil) }
+        guard status == errSecSuccess, let data else { return (.unavailable(reason: describe(status)), nil) }
+        guard let token = validToken(data) else { return (.missing, nil) }
+        return (.available, token)
+    }
+
     /// Whether the token is readable right now without any keychain UI. A
     /// locked keychain or an authorization prompt comes back as `unavailable`
     /// instead of showing a dialog, so launch can read every host quietly.
     public static func access(_ id: UUID) -> TokenAccess {
-        let (status, data) = fetch(id, interactive: false)
-        if status == errSecItemNotFound { return .missing }
-        guard status == errSecSuccess, let data else { return .unavailable(reason: describe(status)) }
-        return validToken(data) == nil ? .missing : .available
+        readNonInteractive(id).access
     }
 
     private static func fetch(_ id: UUID, interactive: Bool) -> (OSStatus, Data?) {

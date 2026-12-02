@@ -29,9 +29,10 @@ private final class Rig {
     }
 
     /// Finishes the oldest pending open with a new stream.
-    @discardableResult func succeed() -> Conn {
+    @discardableResult func succeed(alive: Bool = true) -> Conn {
         made += 1
         let c = Conn(made)
+        c.alive = alive
         guard !pending.isEmpty else { XCTFail("no open is in flight"); return c }
         pending.removeFirst()(.success(c))
         return c
@@ -244,5 +245,142 @@ final class WarmPoolTests: XCTestCase {
         rig.advance(5)
         XCTAssertTrue(a.closed)
         XCTAssertEqual(rig.pending.count, 1, "the dead one is replaced without waiting for a request to find it")
+    }
+
+    func testClaimOrWaitDeliversIdleHitSynchronously() {
+        let rig = Rig(target: 2, parallel: 2)
+        rig.pool.start()
+        let first = rig.succeed()
+        let second = rig.succeed()
+        var delivered: Rig.Conn?
+        var called = false
+        rig.pool.claimOrWait(maxWait: 1.0) { stream in
+            called = true
+            delivered = stream
+        }
+        XCTAssertTrue(called, "idle hit must deliver synchronously")
+        XCTAssertTrue(delivered === second)
+        XCTAssertEqual(rig.pool.counters.hits, 1)
+        XCTAssertEqual(rig.pool.counters.misses, 0)
+        XCTAssertEqual(rig.pool.idleCount, 1)
+        XCTAssertEqual(rig.pending.count, 1)
+        _ = first
+    }
+
+    func testClaimOrWaitHandsOffInFlightOpensFIFOAndRejectsExcessImmediately() {
+        let rig = Rig(target: 4, parallel: 2)
+        rig.pool.start()
+        XCTAssertEqual(rig.pending.count, 2)
+
+        var gotA: Rig.Conn?
+        var gotB: Rig.Conn?
+        var gotC: Rig.Conn?
+        var calledA = false, calledB = false, calledC = false
+        rig.pool.claimOrWait(maxWait: 1.0) { calledA = true; gotA = $0 }
+        rig.pool.claimOrWait(maxWait: 1.0) { calledB = true; gotB = $0 }
+        // Third waiter exceeds `opening` (2) -> immediate synchronous miss with 0 ms delay.
+        rig.pool.claimOrWait(maxWait: 1.0) { calledC = true; gotC = $0 }
+        XCTAssertFalse(calledA)
+        XCTAssertFalse(calledB)
+        XCTAssertTrue(calledC, "waiters beyond opening must miss synchronously")
+        XCTAssertNil(gotC)
+        XCTAssertEqual(rig.pool.counters.misses, 1)
+
+        let first = rig.succeed()
+        XCTAssertTrue(calledA)
+        XCTAssertTrue(gotA === first, "oldest waiter gets the first completed open")
+        XCTAssertFalse(calledB)
+        let second = rig.succeed()
+        XCTAssertTrue(calledB)
+        XCTAssertTrue(gotB === second)
+        XCTAssertEqual(rig.pool.counters.hits, 2)
+        XCTAssertEqual(rig.pool.idleCount, 0)
+    }
+
+    func testClaimOrWaitReleasesExcessWaiterOnOpenFailureAndSuspendsAll() {
+        let rig = Rig(target: 3, parallel: 2, maxFailures: 2)
+        rig.pool.start()
+        var firstResult: Rig.Conn?
+        var secondResult: Rig.Conn?
+        var firstCalled = false, secondCalled = false
+        rig.pool.claimOrWait(maxWait: 1.0) { firstCalled = true; firstResult = $0 }
+        rig.pool.claimOrWait(maxWait: 1.0) { secondCalled = true; secondResult = $0 }
+
+        // First open fails: opening drops from 2 to 1, releasing the newest excess waiter immediately.
+        rig.fail("one")
+        XCTAssertFalse(firstCalled)
+        XCTAssertTrue(secondCalled)
+        XCTAssertNil(secondResult)
+        XCTAssertEqual(rig.pool.counters.misses, 1)
+
+        // Second open fails and suspends pool: remaining waiter is released immediately.
+        rig.fail("two")
+        XCTAssertTrue(rig.pool.isSuspended)
+        XCTAssertTrue(firstCalled)
+        XCTAssertNil(firstResult)
+        XCTAssertEqual(rig.pool.counters.misses, 2)
+    }
+
+    func testClaimOrWaitTimesOutAfterMaxWaitAndStopDrainsWithoutCountingMiss() {
+        let rig = Rig(target: 2, parallel: 2)
+        rig.pool.start()
+        var timedOut = false
+        var timedOutStream: Rig.Conn?
+        rig.pool.claimOrWait(maxWait: 1.0) { timedOut = true; timedOutStream = $0 }
+        rig.advance(0.9)
+        XCTAssertFalse(timedOut)
+        rig.advance(0.2)
+        XCTAssertTrue(timedOut)
+        XCTAssertNil(timedOutStream)
+        XCTAssertEqual(rig.pool.counters.misses, 1)
+
+        var stoppedCalled = false
+        var stoppedStream: Rig.Conn?
+        rig.pool.claimOrWait(maxWait: 1.0) { stoppedCalled = true; stoppedStream = $0 }
+        rig.pool.stop()
+        XCTAssertTrue(stoppedCalled)
+        XCTAssertNil(stoppedStream)
+        XCTAssertEqual(rig.pool.counters.misses, 1, "stop() must drain waiters without counting misses")
+    }
+
+    func testClaimOrWaitSkipsUnwantedWaiterAndDiscardsDeadCompletedStream() {
+        let rig = Rig(target: 3, parallel: 2)
+        rig.pool.start()
+        var deadClientWanted = true
+        var deadClientCalled = false
+        var deadClientStream: Rig.Conn?
+        var liveClientCalled = false
+        var liveClientStream: Rig.Conn?
+
+        rig.pool.claimOrWait(maxWait: 1.0, stillWanted: { deadClientWanted }) {
+            deadClientCalled = true
+            deadClientStream = $0
+        }
+        rig.pool.claimOrWait(maxWait: 1.0, stillWanted: { true }) {
+            liveClientCalled = true
+            liveClientStream = $0
+        }
+        deadClientWanted = false
+
+        let live = rig.succeed(alive: true)
+        XCTAssertTrue(deadClientCalled)
+        XCTAssertNil(deadClientStream, "unwanted waiter must not receive a stream")
+        XCTAssertTrue(liveClientCalled)
+        XCTAssertTrue(liveClientStream === live, "next live waiter receives the stream")
+        XCTAssertEqual(rig.pool.counters.hits, 1)
+
+        // Test !isAlive discard for a waiter on a single-slot pool.
+        let deadRig = Rig(target: 1, parallel: 1)
+        deadRig.pool.start()
+        XCTAssertEqual(deadRig.pending.count, 1)
+        var waiterCalled = false
+        var waiterStream: Rig.Conn?
+        deadRig.pool.claimOrWait(maxWait: 1.0) { waiterCalled = true; waiterStream = $0 }
+        let dead = deadRig.succeed(alive: false)
+        XCTAssertTrue(dead.closed, "dead completed stream must be closed")
+        XCTAssertEqual(deadRig.pool.counters.discarded, 1)
+        XCTAssertTrue(waiterCalled, "waiter must be released when its in-flight stream arrives dead")
+        XCTAssertNil(waiterStream)
+        XCTAssertEqual(deadRig.pool.counters.misses, 1)
     }
 }

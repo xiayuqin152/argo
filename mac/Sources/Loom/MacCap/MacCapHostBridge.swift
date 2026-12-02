@@ -9,6 +9,7 @@ import LoomKit
 /// the least disturbing level and audited.
 @MainActor
 final class MacCapHostBridge {
+    private static let iso8601 = ISO8601DateFormatter()
     let hostID: UUID
     /// The name at connect time; the cards and notifications read the saved
     /// host's current 「名称（网关标签）」, so a rename shows at once (D50 Q6).
@@ -272,7 +273,12 @@ final class MacCapHostBridge {
     }
 
     private func send(_ object: [String: Any]) {
-        guard let task, let text = MacCapJSON.encode(object) else { return }
+        guard task != nil, let text = MacCapJSON.encode(object) else { return }
+        sendEncoded(text)
+    }
+
+    private func sendEncoded(_ text: String) {
+        guard let task else { return }
         let gen = generation
         task.send(.string(text)) { [weak self] error in
             guard error != nil else { return }
@@ -351,11 +357,15 @@ final class MacCapHostBridge {
             guard let self else { return }
             // A call cancelled while it waited its turn never starts; one
             // that already ran reports what actually happened.
-            var reply = Task.isCancelled
+            let reply = Task.isCancelled
                 ? MacCapJSON.error(id, MacCapError(.aborted, "操作已中止（Mac 能力已关闭或连接中断）"))
                 : await self.execute(request)
-            if MacCapJSON.encode(reply) == nil { reply = MacCapJSON.error(id, MacCapError(.failed, "结果无法编码为 JSON")) }
-            if gen == self.generation { self.send(reply) }
+            if gen == self.generation, self.task != nil {
+                if let text = MacCapJSON.encode(reply)
+                    ?? MacCapJSON.encode(MacCapJSON.error(id, MacCapError(.failed, "结果无法编码为 JSON"))) {
+                    self.sendEncoded(text)
+                }
+            }
             self.running[id] = nil
             self.runRelays[id] = nil
             self.runningKinds[id] = nil
@@ -449,7 +459,7 @@ final class MacCapHostBridge {
         center.begin()
         defer { center.end() }
         send(["type": "macActivity", "run": r.run ?? "", "terminal": r.terminal ?? "", "op": r.op.name, "target": target,
-              "at": ISO8601DateFormatter().string(from: Date())])
+              "at": Self.iso8601.string(from: Date())])
         do {
             let (result, effect) = try await perform(r, cap: cap, open: openTarget)
             let completedTarget = r.op.name == "channel.open" ? try MacCapChannelSpec(r).completedAuditTarget(result) : target

@@ -134,15 +134,37 @@ public final class HostLayoutStore {
         return HostLayoutSanitizer.javascriptJSON(String(decoding: data, as: UTF8.self))
     }
 
+    public struct BootstrapBundle: Equatable {
+        public let layouts: [UUID: String]
+        public let states: [UUID: FileState]
+
+        public init(layouts: [UUID: String], states: [UUID: FileState]) {
+            self.layouts = layouts
+            self.states = states
+        }
+    }
+
+    /// Reads each unique host's layout file once to collect both its file state
+    /// and sanitized bootstrap JSON for the document-start script.
+    public func bootstrapBundle(hostIDs: [UUID]) -> BootstrapBundle {
+        var layouts: [UUID: String] = [:]
+        var states: [UUID: FileState] = [:]
+        for id in hostIDs where states[id] == nil {
+            let (state, doc) = read(id)
+            states[id] = state
+            if state == .current, let doc,
+               let clean = HostLayoutSanitizer.snapshot(doc, hostID: id.uuidString.lowercased(), lenient: true),
+               let data = try? JSONSerialization.data(withJSONObject: clean, options: [.sortedKeys]) {
+                layouts[id] = HostLayoutSanitizer.javascriptJSON(String(decoding: data, as: UTF8.self))
+            }
+        }
+        return BootstrapBundle(layouts: layouts, states: states)
+    }
+
     /// The bootstrap JSON of every listed host that has a record. The single window
     /// shows all saved hosts, so the page gets each one's mirror at once.
     public func bootstrapJSONs(hostIDs: [UUID]) -> [UUID: String] {
-        var out: [UUID: String] = [:]
-        for id in hostIDs {
-            let json = bootstrapJSON(hostID: id)
-            if json != "null" { out[id] = json }
-        }
-        return out
+        bootstrapBundle(hostIDs: hostIDs).layouts
     }
 }
 

@@ -28,6 +28,7 @@ final class MenuBarCenter: NSObject, NSMenuDelegate {
         menu.autoenablesItems = false
         menu.delegate = self
         item.menu = menu
+        savedHosts = HostStore.shared.hosts
         Overview.shared.onChange = { [weak self] in self?.refresh() }
         AppUpdateCenter.shared.onChange = { [weak self] in self?.refresh() }
         AppUpdateCenter.shared.start()
@@ -36,7 +37,7 @@ final class MenuBarCenter: NSObject, NSMenuDelegate {
         MacCapCenter.shared.onChange = { [weak self] in self?.refresh() }
         PresentationMode.shared.onChange = { [weak self] in self?.refresh() }
         KeepAwakeCenter.shared.onChange = { [weak self] in self?.refresh() }
-        hostObservation = HostStore.shared.$hosts.sink { [weak self] hosts in
+        hostObservation = HostStore.shared.$hosts.dropFirst().sink { [weak self] hosts in
             self?.savedHosts = hosts
             self?.refresh()
         }

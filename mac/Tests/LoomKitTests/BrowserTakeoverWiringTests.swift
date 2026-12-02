@@ -7,12 +7,13 @@ import XCTest
 final class BrowserTakeoverWiringTests: XCTestCase {
     func testEveryPageInputIsRecordedBeforeTheTakeoverDecision() throws {
         let text = try LoomSource.read("BrowserTabs.swift")
-        XCTAssertTrue(text.contains(".keyDown, .scrollWheel,"), "scrolling is watched")
+        XCTAssertTrue(text.contains("matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]"), "discrete input monitor watches clicks and keys")
+        XCTAssertTrue(text.contains("matching: [.scrollWheel, .mouseMoved, .leftMouseDragged, .magnify]"), "pointer monitor watches scrolling, moves, drags, and pinches during takeover")
         let notice = try LoomSource.slice(text, from: "private func noticeUserInput(", to: "// MARK: WKNavigationDelegate")
         let use = try XCTUnwrap(notice.range(of: "noticeTakeoverUse(event, in: window)"))
         let d51 = try XCTUnwrap(notice.range(of: "BrowserTakeover.keyDownTakesOver("))
         XCTAssertTrue(use.lowerBound < d51.lowerBound, "look-only keys count as use too")
-        let scroll = try XCTUnwrap(notice.range(of: "if [.scrollWheel, .mouseMoved, .leftMouseDragged, .magnify].contains(event.type) { return }"))
+        let scroll = try XCTUnwrap(notice.range(of: "case .scrollWheel, .mouseMoved, .leftMouseDragged, .magnify:"))
         XCTAssertTrue(use.lowerBound < scroll.lowerBound && scroll.lowerBound < d51.lowerBound,
                       "scrolling is use but never takes a page over")
         let take = try LoomSource.slice(text, from: "private func setTakeover(", to: "private func releaseTakeover(")
@@ -42,7 +43,7 @@ final class BrowserTakeoverWiringTests: XCTestCase {
         let use = try LoomSource.slice(text, from: "private func noteTabUse(", to: "private func focusedTab(")
         XCTAssertTrue(use.contains("if idleReported.remove(tab) != nil { onTakeoverIdle?(tab, false) }"),
                       "input withdraws the report at once")
-        let apply = try LoomSource.slice(text, from: "func applyCatalog(_ next: BrowserCatalog", to: "for source in next.tabs where catalog.tab(source.id)?.ws")
+        let apply = try LoomSource.slice(text, from: "func applyCatalog(_ next: BrowserCatalog", to: "for source in next.tabs where oldWSByID[source.id]")
         XCTAssertTrue(apply.contains("if epochChanged { idleReported.removeAll() }"), "a new connection gets the reports again")
         XCTAssertTrue(apply.contains("for source in next.tabs where !source.takeover {\n            takeoverIdle.forget(source.id)\n            idleReported.remove(source.id)"),
                       "a server-side release ends the record")
@@ -105,12 +106,18 @@ final class BrowserTakeoverWiringTests: XCTestCase {
     /// UD04-2: moving, dragging and pinching on the page are use too, never takeover.
     func testPointerMovesDragsAndPinchesAreUse() throws {
         let text = try LoomSource.read("BrowserTabs.swift")
-        XCTAssertTrue(text.contains(".keyDown, .scrollWheel, .mouseMoved, .leftMouseDragged, .magnify]"))
+        let arm = try LoomSource.slice(text, from: "private func armTakeoverTimer(", to: "private func releaseIdleTakeovers(")
+        XCTAssertTrue(arm.contains("pointerMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .mouseMoved, .leftMouseDragged, .magnify])"),
+                      "pointer monitor is installed only while a tab is taken over")
+        XCTAssertTrue(arm.contains("if let pointerMonitor { NSEvent.removeMonitor(pointerMonitor) }"))
+        let shutdown = try LoomSource.slice(text, from: "func shutdown() {", to: "// No `closed` frame here")
+        XCTAssertTrue(shutdown.contains("if let pointerMonitor { NSEvent.removeMonitor(pointerMonitor) }"))
         let notice = try LoomSource.slice(text, from: "private func noticeUserInput(", to: "// MARK: WKNavigationDelegate")
-        XCTAssertTrue(notice.contains("if [.scrollWheel, .mouseMoved, .leftMouseDragged, .magnify].contains(event.type) { return }"),
+        XCTAssertTrue(notice.contains("case .scrollWheel, .mouseMoved, .leftMouseDragged, .magnify:\n            return"),
                       "reading the page never takes it over")
         let use = try LoomSource.slice(text, from: "private func noticeTakeoverUse(", to: "private func noteTabUse(")
         XCTAssertTrue(use.contains("guard takeoverTimer != nil else { return }"), "pointer moves cost nothing while no tab is taken over")
+        XCTAssertTrue(use.contains("if idleReported.isEmpty"), "throttle is bypassed when an idle report needs immediate withdrawal")
     }
 
     /// UD04-3, BG1-11: pending releases live in BrowserTakeoverReleases,

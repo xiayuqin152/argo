@@ -24,11 +24,17 @@ struct LocalGatewayChannels: MacCapChannelTransport {
 final class LocalRuntimeCenter {
     static let shared = LocalRuntimeCenter()
 
+    private struct PrewarmOutcome: Sendable {
+        let probe: LocalRuntimeStarter.WarmProbeResult
+        let hydration: Task<LocalShellPathResult, Never>?
+    }
+
     private let fileManager = FileManager.default
     private let runner = DarwinLocalCommandRunner()
     private let hasher = DarwinLocalFileHasher()
     private var hydration: Task<LocalShellPathResult, Never>?
     private var bundleTask: Task<LocalRuntimeBundle, Error>?
+    private var prewarmTask: Task<PrewarmOutcome, Never>?
     private var startTask: Task<LocalRuntimeEndpoint, Error>?
 
     private init() {}
@@ -39,16 +45,77 @@ final class LocalRuntimeCenter {
         LocalRuntimePaths.applicationSupport(fileManager: fileManager)
     }
 
+    private func baseEnvironment() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        if let path = resources?.appendingPathComponent("device-tools/platform-tools/adb").path {
+            env["LOOM_BUNDLED_ADB"] = path
+        }
+        return env
+    }
+
+    private func ensureBundleTask() -> Task<LocalRuntimeBundle, Error>? {
+        if let bundleTask { return bundleTask }
+        guard let arch = Arch.current else { return nil }
+        let resources = self.resources
+        let task = Task.detached(priority: .userInitiated) {
+            try LocalRuntimeBundle.loadManifest(resources: resources, arch: arch)
+        }
+        bundleTask = task
+        return task
+    }
+
+    /// Read-only launch prewarm: loads the local manifest and probes whether
+    /// an existing local daemon is ready for reuse, starting login-shell PATH
+    /// hydration early only when a daemon start is likely needed.
+    func prewarm() {
+        guard prewarmTask == nil, startTask == nil else { return }
+        guard let bundleTask = ensureBundleTask() else { return }
+        let paths = runtimePaths
+        let runner = self.runner
+        let env = baseEnvironment()
+        prewarmTask = Task.detached(priority: .userInitiated) {
+            guard let bundle = try? await bundleTask.value else {
+                return PrewarmOutcome(probe: .needsStart(likelyNeedsDaemonStart: false), hydration: nil)
+            }
+            let probe = await LocalRuntimeStarter.probeWarm(
+                paths: paths,
+                bundle: bundle,
+                runner: runner,
+                healthProbe: { port, token in
+                    await Health.probe(port: port, token: token)?.info
+                },
+                baseEnvironment: env)
+            let hydration: Task<LocalShellPathResult, Never>?
+            if case .needsStart(true) = probe {
+                hydration = Task.detached(priority: .userInitiated) {
+                    await LocalShellPathHydrator(runner: DarwinLocalCommandRunner()).hydrate(baseEnvironment: env)
+                }
+            } else {
+                hydration = nil
+            }
+            return PrewarmOutcome(probe: probe, hydration: hydration)
+        }
+    }
+
     func start(hostID: UUID, preferredPort: Int?,
                confirmUpgrade: (@Sendable (String) async -> Bool)? = nil,
                progress: @escaping @MainActor (String) -> Void,
                pathWarning: @escaping @MainActor (String) -> Void = { _ in }) async throws -> LocalRuntimeEndpoint {
         if let startTask { return try await startTask.value }
+        let prewarm = prewarmTask
+        prewarmTask = nil
         let task = Task { @MainActor in
+            if let prewarm {
+                let outcome = await prewarm.value
+                if hydration == nil, let prewarmedHydration = outcome.hydration {
+                    hydration = prewarmedHydration
+                }
+                if case .ready(let endpoint) = outcome.probe {
+                    return endpoint
+                }
+            }
             let bundle = try await loadBundle()
-            let hydrated = await hydratedEnvironment(progress: progress)
-            if let warning = hydrated.warning { pathWarning(warning) }
-            let environment = hydrated.environment
+            let baseEnv = baseEnvironment()
             let excluded = HostStore.shared.ports(except: hostID)
             let starter = LocalRuntimeStarter(
                 paths: runtimePaths,
@@ -57,9 +124,17 @@ final class LocalRuntimeCenter {
                 healthProbe: { port, token in
                     await Health.probe(port: port, token: token)?.info
                 },
-                excludedPorts: excluded)
-            return try await starter.start(preferredPort: preferredPort, baseEnvironment: environment,
-                                           confirmUpgrade: confirmUpgrade) { text in
+                excludedPorts: excluded,
+                hasher: hasher)
+            return try await starter.start(
+                preferredPort: preferredPort,
+                baseEnvironment: baseEnv,
+                confirmUpgrade: confirmUpgrade,
+                resolveStartEnvironment: { [weak self] in
+                    guard let self else { return baseEnv }
+                    return await self.resolveHydratedEnvironment(progress: progress, pathWarning: pathWarning)
+                }
+            ) { text in
                 Task { @MainActor in progress(text) }
             }
         }
@@ -71,25 +146,18 @@ final class LocalRuntimeCenter {
     /// Read-only viewer health probe. Backend status is verified before any
     /// token/HTTP use; it never starts or stops the daemon.
     func probe(port: Int? = nil) async throws -> LocalRuntimeEndpoint {
-        let bundle = try await loadBundle()
-        let hydrated = await hydratedEnvironment(progress: { _ in })
-        let starter = LocalRuntimeStarter(
-            paths: runtimePaths, bundle: bundle, runner: runner,
-            healthProbe: { p, token in await Health.probe(port: p, token: token)?.info })
-        return try await starter.probe(port: port, baseEnvironment: hydrated.environment)
+        try await LocalRuntimeStarter.probe(
+            paths: runtimePaths,
+            runner: runner,
+            healthProbe: { p, token in await Health.probe(port: p, token: token)?.info },
+            port: port,
+            baseEnvironment: baseEnvironment())
     }
 
     private func loadBundle() async throws -> LocalRuntimeBundle {
-        if let bundleTask { return try await bundleTask.value }
-        guard let arch = Arch.current else {
+        guard let task = ensureBundleTask() else {
             throw LocalRuntimeError.manifest("无法确定当前 Mac 架构")
         }
-        let resources = self.resources
-        let hasher = self.hasher
-        let task = Task.detached(priority: .userInitiated) {
-            try await LocalRuntimeBundle.load(resources: resources, arch: arch, hasher: hasher)
-        }
-        bundleTask = task
         do { return try await task.value }
         catch {
             bundleTask = nil
@@ -97,24 +165,32 @@ final class LocalRuntimeCenter {
         }
     }
 
+    private func resolveHydratedEnvironment(
+        progress: @escaping @MainActor (String) -> Void,
+        pathWarning: @escaping @MainActor (String) -> Void
+    ) async -> [String: String] {
+        let hydrated = await hydratedEnvironment(progress: progress)
+        if let warning = hydrated.warning { pathWarning(warning) }
+        return hydrated.environment
+    }
+
     private func hydratedEnvironment(progress: @escaping @MainActor (String) -> Void)
         async -> (environment: [String: String], warning: String?) {
-        var env = ProcessInfo.processInfo.environment
-        if let path = resources?.appendingPathComponent("device-tools/platform-tools/adb").path {
-            env["LOOM_BUNDLED_ADB"] = path
-        }
+        var env = baseEnvironment()
         let result: LocalShellPathResult
         if let hydration {
+            progress("正在读取登录 shell 的环境…")
             result = await hydration.value
         } else {
             progress("正在读取登录 shell 的环境…")
+            let base = env
             let task = Task.detached(priority: .userInitiated) {
-                await LocalShellPathHydrator(runner: DarwinLocalCommandRunner()).hydrate(baseEnvironment: env)
+                await LocalShellPathHydrator(runner: DarwinLocalCommandRunner()).hydrate(baseEnvironment: base)
             }
             hydration = task
             result = await task.value
-            if !result.ok { hydration = nil }
         }
+        if !result.ok { hydration = nil }
         guard result.ok, let path = result.path, !path.isEmpty else {
             return (env, Self.pathWarning(for: result))
         }

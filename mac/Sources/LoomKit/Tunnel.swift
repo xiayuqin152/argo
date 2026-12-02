@@ -64,6 +64,9 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     public static let maxReverse = 64
     /// Idle streams kept ready for local connections.
     public static let warmStreams = 8
+    /// Maximum wait for an in-flight warm open to hand off to an incoming HTTP
+    /// connection before falling back to a gated direct open.
+    public static let warmWait: TimeInterval = 1.0
     /// Streams opened at once for local connections. With the pool's
     /// `LocalStreamLimits.warmOpens` background opens this is 15 of the
     /// gateway's 16 per address; the sixteenth stays free for control,
@@ -74,8 +77,9 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     private let tailcatAddress: String?
     private lazy var tailcat = TailcatForward(queue: queue)
     private let queue: DispatchQueue
+    private let dataQueue = DispatchQueue(label: "loom.tunnel.data", qos: .userInitiated)
 
-    // Everything below is only touched on `queue`.
+    // Everything below is only touched on `queue` (except thread-safe `splices`).
     private var endpoint: GatewayEndpoint?
     private var stopped = true
     private var haltError: GatewayError?
@@ -91,7 +95,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         let port = Ports.pick(excluding: avoid)
         return port > 0 ? port : nil
     }
-    private var splices = SpliceRegistry()
+    private let splices = SpliceRegistry()
     private var statsPump: ChannelStatsPump?
     private let openGate = OpenGate(limit: Tunnel.maxDirectOpens,
                                     auxiliaryLimit: LocalStreamLimits.auxiliaryRunning)
@@ -144,7 +148,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     private var dropAck: (ping: Int64, at: Int64)?
     private var hello: GatewayHello?
     private let helloWaiters: GatewayHelloWaiters
-    private lazy var channelStreams = TunnelChannels(queue: queue, host: host.id, hostName: host.name, open: { [weak self] op, stream, port, done in
+    private lazy var channelStreams = TunnelChannels(queue: queue, dataQueue: dataQueue, host: host.id, hostName: host.name, open: { [weak self] op, stream, port, done in
         guard let self else { done(.failure(.network("已断开"))); return }
         var header = GatewayHeader(op: op, credential: self.credential)
         if let port { header.host = stream ?? "127.0.0.1"; header.port = port }
@@ -655,8 +659,6 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
             splices.closeAll()
         }
         channelStreams.disconnect()
-        // Every idle stream belongs to the generation that just ended.
-        warmPool.stop()
         connecting = false
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
@@ -670,6 +672,10 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         helloWaiters.disconnected()
         control?.cancel()
         control = nil
+        // Every idle stream belongs to the generation that just ended. Stop
+        // after clearing control so synchronous waiter fallbacks see the
+        // torn-down control state on Tailcat hosts.
+        warmPool.stop()
     }
 
     /// `cause` is this side's name for the drop (UD-08); attempts that never
@@ -846,7 +852,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     private func acceptForward(_ local: NWConnection, remotePort: Int) {
         guard !stopped else { local.cancel(); return }
         forwardTable.opened(remotePort)
-        local.start(queue: queue)
+        local.start(queue: dataQueue)
         var header = GatewayHeader(op: .connect, credential: credential)
         header.host = "127.0.0.1"
         header.port = remotePort
@@ -925,7 +931,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         }
         let g = generation
         let started = Date()
-        StreamOpener.open(endpoint, header: header, queue: queue) { [weak self] result in
+        StreamOpener.open(endpoint, header: header, queue: dataQueue, callbackQueue: queue) { [weak self] result in
             guard let self, !self.stopped, g == self.generation else {
                 if case .success(let opened) = result { opened.connection.cancel() }
                 done(.failure(.network("已断开")))
@@ -949,16 +955,31 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
             onClose?()
             return
         }
-        let splice = Splice(local, remote)
+        let splice = Splice(local, remote, queue: dataQueue)
         splices.add(splice) { [weak splice] in splice?.close() }
         // Traffic after a control drop proves the stream's path still works,
         // in either direction: a download receives and an upload sends.
+        // `notedGen` is confined to `dataQueue` (where `transferred` fires), so
+        // steady-state transfers do zero cross-queue calls and at most one
+        // locked `noteActivity` per outage.
+        var notedGen: UInt64 = 0
         splice.transferred = { [weak self, weak splice] _, _ in
-            if let splice { self?.splices.noteActivity(splice) }
+            guard let self, let splice else { return }
+            let gen = self.splices.activeSuspectGeneration
+            guard gen != 0, gen != notedGen else { return }
+            notedGen = gen
+            self.splices.noteActivity(splice)
         }
         splice.onClose = { [weak self, weak splice] in
-            if let splice { self?.splices.remove(splice) }
-            onClose?()
+            guard let removed = splice else {
+                if let self, let onClose { self.queue.async { onClose() } }
+                return
+            }
+            guard let self else { return }
+            self.queue.async {
+                self.splices.remove(removed)
+                onClose?()
+            }
         }
         splice.start(toA: toLocal, toB: toRemote)
     }
@@ -999,46 +1020,78 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     }
 
     private func serveHTTP(_ local: NWConnection) {
-        local.start(queue: queue)
-        // A stream that is already open and authenticated: the request goes
-        // out at once instead of after three round trips.
-        if let warm = warmPool.takeIdle() {
-            join(local, warm.connection, toLocal: warm.rest)
-            return
-        }
-        openGated(.page, GatewayHeader(op: .http, credential: credential), log: .direct,
-                  stillWanted: { Self.isLive(local) }) { [weak self] result in
-            switch result {
-            case .success(let opened):
-                self?.warmPool.directOpened()
-                self?.join(local, opened.connection, toLocal: opened.rest)
-            case .failure:
+        local.start(queue: dataQueue)
+        // A stream that is already open and authenticated, or an in-flight warm
+        // open that finishes shortly: avoids paying three round trips when
+        // requests arrive right after control hello.
+        warmPool.claimOrWait(maxWait: Self.warmWait, stillWanted: { Self.isLive(local) }) { [weak self] warm in
+            guard let self, !self.stopped else {
+                warm?.connection.cancel()
                 local.cancel()
+                return
+            }
+            if let warm {
+                guard Self.isLive(local) else {
+                    warm.connection.cancel()
+                    local.cancel()
+                    return
+                }
+                self.join(local, warm.connection, toLocal: warm.rest)
+                return
+            }
+            guard Self.isLive(local) else {
+                local.cancel()
+                return
+            }
+            self.openGated(.page, GatewayHeader(op: .http, credential: self.credential), log: .direct,
+                           stillWanted: { Self.isLive(local) }) { [weak self] result in
+                switch result {
+                case .success(let opened):
+                    self?.warmPool.directOpened()
+                    self?.join(local, opened.connection, toLocal: opened.rest)
+                case .failure:
+                    local.cancel()
+                }
             }
         }
     }
 
     private func serveSocks(_ local: NWConnection) {
-        local.start(queue: queue)
-        SocksHandshake(local, queue: queue) { [weak self] request, rest in
+        local.start(queue: dataQueue)
+        SocksHandshake(local, queue: dataQueue) { [weak self] request, rest in
             guard let self else { local.cancel(); return }
-            var header = GatewayHeader(op: .connect, credential: self.credential)
-            header.host = request.host
-            header.port = request.port
-            self.openGated(.auxiliary, header, stillWanted: { Self.isLive(local) }) { [weak self] result in
-                switch result {
-                case .success(let opened):
-                    local.send(content: Socks5.reply(.succeeded), completion: .contentProcessed { error in
-                        if error != nil {
-                            local.cancel()
-                            opened.connection.cancel()
-                        } else {
-                            self?.join(local, opened.connection, toLocal: opened.rest, toRemote: rest)
-                        }
-                    })
-                case .failure(let error):
-                    local.send(content: Socks5.reply(Socks5.reply(for: error)), contentContext: .finalMessage, isComplete: true,
-                               completion: .contentProcessed { _ in local.cancel() })
+            self.queue.async {
+                guard !self.stopped else { local.cancel(); return }
+                var header = GatewayHeader(op: .connect, credential: self.credential)
+                header.host = request.host
+                header.port = request.port
+                self.openGated(.auxiliary, header, stillWanted: { Self.isLive(local) }) { [weak self] result in
+                    guard let self else {
+                        if case .success(let opened) = result { opened.connection.cancel() }
+                        local.cancel()
+                        return
+                    }
+                    switch result {
+                    case .success(let opened):
+                        local.send(content: Socks5.reply(.succeeded), completion: .contentProcessed { [weak self] error in
+                            if error != nil {
+                                local.cancel()
+                                opened.connection.cancel()
+                            } else {
+                                guard let self else {
+                                    local.cancel()
+                                    opened.connection.cancel()
+                                    return
+                                }
+                                self.queue.async {
+                                    self.join(local, opened.connection, toLocal: opened.rest, toRemote: rest)
+                                }
+                            }
+                        })
+                    case .failure(let error):
+                        local.send(content: Socks5.reply(Socks5.reply(for: error)), contentContext: .finalMessage, isComplete: true,
+                                   completion: .contentProcessed { _ in local.cancel() })
+                    }
                 }
             }
         }.start()
@@ -1089,6 +1142,10 @@ final class SocksHandshake: @unchecked Sendable {
     }
 
     func start() {
+        queue.async { [self] in begin() }
+    }
+
+    private func begin() {
         queue.asyncAfter(deadline: .now() + 10) { [self] in fail(Data()) }
         read()
     }

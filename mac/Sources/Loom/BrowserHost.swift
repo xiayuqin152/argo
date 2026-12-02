@@ -44,6 +44,15 @@ final class BrowserHostConnection {
     var onExhausted: (() -> Void)?
 
     static let maxMessage = 16 * 1024 * 1024
+    private static let jsonDecoder = JSONDecoder()
+
+    private struct CatalogEnvelope: Decodable {
+        let catalog: BrowserCatalog
+    }
+
+    private struct AdoptedTabEnvelope: Decodable {
+        let tab: BrowserTab
+    }
 
     private var ready: Bool { handshake.ready }
 
@@ -268,8 +277,8 @@ final class BrowserHostConnection {
     private func handle(_ text: String) {
         guard let object = BrowserFrames.decode(text), let type = object["type"] as? String else { return }
         switch type {
-        case "hello": handleHello(object)
-        case "catalog": handleCatalog(object)
+        case "hello": handleHello(object, raw: text)
+        case "catalog": handleCatalog(object, raw: text)
         case "grantState": handleGrantState(object)
         case "heartbeatAck": handleHeartbeatAck(object)
         case "historyRejected":
@@ -284,7 +293,7 @@ final class BrowserHostConnection {
         case "closedAck": handleClosedAck(object)
         case "uiResult": handleUIResult(object)
         case "rollback": handleRollback(object)
-        case "adopted": handleAdopted(object)
+        case "adopted": handleAdopted(object, raw: text)
         case "adoptError": handleAdoptError(object)
         case "grantRequest":
             // Already allowed everywhere: answer without a card (an older
@@ -307,10 +316,9 @@ final class BrowserHostConnection {
         }
     }
 
-    private func handleHello(_ object: [String: Any]) {
+    private func handleHello(_ object: [String: Any], raw: String) {
         guard let epoch = object["epoch"] as? String, !epoch.isEmpty,
-              let catalogObject = object["catalog"] as? [String: Any],
-              let catalog = decode(BrowserCatalog.self, catalogObject) else { return }
+              let catalog = try? Self.jsonDecoder.decode(CatalogEnvelope.self, from: Data(raw.utf8)).catalog else { return }
         let protocolVersion = (object["protocol"] as? Int) ?? 1
         guard protocolVersion == 1 else { return }
         self.epoch = epoch
@@ -339,10 +347,9 @@ final class BrowserHostConnection {
         reconcileGrant()
     }
 
-    private func handleCatalog(_ object: [String: Any]) {
+    private func handleCatalog(_ object: [String: Any], raw: String) {
         guard let epoch = object["epoch"] as? String, epoch == self.epoch,
-              let catalogObject = object["catalog"] as? [String: Any],
-              let catalog = decode(BrowserCatalog.self, catalogObject),
+              let catalog = try? Self.jsonDecoder.decode(CatalogEnvelope.self, from: Data(raw.utf8)).catalog,
               catalog.revision >= handshake.revision else { return }
         let readyRevision = handshake.catalog(revision: catalog.revision)
         apply(catalog)
@@ -766,11 +773,10 @@ final class BrowserHostConnection {
         send(message)
     }
 
-    private func handleAdopted(_ object: [String: Any]) {
+    private func handleAdopted(_ object: [String: Any], raw: String) {
         guard let provisional = resolveAdoption(object) else { return }
         guard let epoch = object["epoch"] as? String, epoch == self.epoch,
-              let tabObject = object["tab"] as? [String: Any],
-              let tab = decode(BrowserTab.self, tabObject) else {
+              let tab = try? Self.jsonDecoder.decode(AdoptedTabEnvelope.self, from: Data(raw.utf8)).tab else {
             tabs.rejectProvisional(provisional, epoch: self.epoch, code: "epoch",
                                    error: "标签确认来自已经结束的连接")
             return
@@ -834,9 +840,4 @@ private final class BrowserCloseRelay: NSObject, URLSessionWebSocketDelegate {
             owner?.socketClosed(code: code, taskIdentifier: taskIdentifier)
         }
     }
-}
-
-private func decode<T: Decodable>(_ type: T.Type, _ object: [String: Any]) -> T? {
-    guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
-    return try? JSONDecoder().decode(type, from: data)
 }

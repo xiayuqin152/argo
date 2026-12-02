@@ -989,6 +989,93 @@ final class MacCapFileServiceTests: XCTestCase {
         let one = try service.find("~", name: "*", maxDepth: 6, maxResults: 1, policy: policy)
         XCTAssertEqual(one["truncated"] as? Bool, true)
     }
+
+    func testReadBoundaryCases() throws {
+        let box = try Sandbox()
+        try box.write("home/work/empty.txt", "")
+        let service = MacCapFileService()
+        let policy = box.policy()
+
+        let empty = try service.read("~/work/empty.txt", offset: 0, length: nil, policy: policy)
+        XCTAssertEqual(empty["data"] as? String, "")
+        XCTAssertEqual(empty["size"] as? Int, 0)
+        XCTAssertEqual(empty["offset"] as? Int, 0)
+        XCTAssertEqual(empty["eof"] as? Bool, true)
+
+        let atEnd = try service.read("~/work/a.txt", offset: 11, length: 5, policy: policy)
+        XCTAssertEqual(atEnd["data"] as? String, "")
+        XCTAssertEqual(atEnd["size"] as? Int, 11)
+        XCTAssertEqual(atEnd["offset"] as? Int, 11)
+        XCTAssertEqual(atEnd["eof"] as? Bool, true)
+
+        let pastEnd = try service.read("~/work/a.txt", offset: 100, length: 5, policy: policy)
+        XCTAssertEqual(pastEnd["data"] as? String, "")
+        XCTAssertEqual(pastEnd["size"] as? Int, 11)
+        XCTAssertEqual(pastEnd["offset"] as? Int, 100)
+        XCTAssertEqual(pastEnd["eof"] as? Bool, true)
+
+        let zeroLen = try service.read("~/work/a.txt", offset: 0, length: 0, policy: policy)
+        XCTAssertEqual(zeroLen["data"] as? String, "")
+        XCTAssertEqual(zeroLen["size"] as? Int, 11)
+        XCTAssertEqual(zeroLen["offset"] as? Int, 0)
+        XCTAssertEqual(zeroLen["eof"] as? Bool, false)
+
+        let full = try service.read("~/work/a.txt", offset: 0, length: nil, policy: policy)
+        XCTAssertEqual(Data(base64Encoded: full["data"] as! String), Data("hello world".utf8))
+        XCTAssertEqual(full["size"] as? Int, 11)
+        XCTAssertEqual(full["offset"] as? Int, 0)
+        XCTAssertEqual(full["eof"] as? Bool, true)
+
+        let tail = try service.read("~/work/a.txt", offset: 6, length: 100, policy: policy)
+        XCTAssertEqual(Data(base64Encoded: tail["data"] as! String), Data("world".utf8))
+        XCTAssertEqual(tail["size"] as? Int, 11)
+        XCTAssertEqual(tail["offset"] as? Int, 6)
+        XCTAssertEqual(tail["eof"] as? Bool, true)
+    }
+
+    func testFindDepthBoundariesAndSymlinkedDirs() throws {
+        let box = try Sandbox()
+        let fm = FileManager.default
+        try fm.createDirectory(at: box.root.appendingPathComponent("home/work/sub/deep"), withIntermediateDirectories: true)
+        try box.write("home/work/sub/deep/leaf.txt", "nested")
+        try fm.createSymbolicLink(atPath: box.home + "/work/sub-link", withDestinationPath: box.home + "/work/sub")
+        let service = MacCapFileService()
+        let policy = box.policy()
+
+        // maxDepth: 0 lists only direct children and never descends.
+        let depth0All = try service.find("~/work", name: "*", maxDepth: 0, maxResults: 100, policy: policy)
+        let depth0Names = (depth0All["results"] as! [[String: Any]]).map { $0["name"] as! String }
+        XCTAssertTrue(depth0Names.contains("a.txt"))
+        XCTAssertTrue(depth0Names.contains("sub"))
+        XCTAssertFalse(depth0Names.contains("b.md"))
+        XCTAssertFalse(depth0Names.contains("leaf.txt"))
+
+        let depth0Miss = try service.find("~/work", name: "*.md", maxDepth: 0, maxResults: 100, policy: policy)
+        XCTAssertEqual((depth0Miss["results"] as! [[String: Any]]).count, 0)
+
+        // Non-matching ancestor directories ("sub", "deep") are still descended into when depth < depthLimit.
+        let deepHit = try service.find("~/work", name: "leaf.txt", maxDepth: 2, maxResults: 50, policy: policy)
+        let deepResults = deepHit["results"] as! [[String: Any]]
+        XCTAssertEqual(deepResults.count, 1)
+        XCTAssertTrue((deepResults[0]["path"] as? String)?.hasSuffix("/work/sub/deep/leaf.txt") == true)
+        XCTAssertEqual(deepResults[0]["type"] as? String, "file")
+        XCTAssertEqual(deepResults[0]["size"] as? Int, 6)
+
+        let tooShallow = try service.find("~/work", name: "leaf.txt", maxDepth: 1, maxResults: 50, policy: policy)
+        XCTAssertEqual((tooShallow["results"] as! [[String: Any]]).count, 0)
+
+        // Even an in-root symlinked directory is reported as a link and never descended into.
+        let md = try service.find("~/work", name: "b.md", maxDepth: 4, maxResults: 50, policy: policy)
+        let mdPaths = (md["results"] as! [[String: Any]]).map { $0["path"] as! String }
+        XCTAssertEqual(mdPaths.count, 1)
+        XCTAssertTrue(mdPaths[0].hasSuffix("/work/sub/b.md"))
+        XCTAssertFalse(mdPaths.contains { $0.contains("/sub-link/") })
+
+        let linkHit = try service.find("~/work", name: "sub-link", maxDepth: 0, maxResults: 10, policy: policy)
+        let linkResults = linkHit["results"] as! [[String: Any]]
+        XCTAssertEqual(linkResults.count, 1)
+        XCTAssertEqual(linkResults[0]["type"] as? String, "link")
+    }
 }
 
 final class MacCapAuditTests: XCTestCase {

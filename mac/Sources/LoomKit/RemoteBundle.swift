@@ -91,6 +91,8 @@ func isHex64(_ s: String) -> Bool {
 
 /// The loomd binaries shipped in Argo.app/Contents/Resources/remote/.
 public struct RemoteBundle: Sendable {
+    public static let main: RemoteBundle? = RemoteBundle(resources: Bundle.main.resourceURL)
+
     public let root: URL
     public let manifest: Manifest
 

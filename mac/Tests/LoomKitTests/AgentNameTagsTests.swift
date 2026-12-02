@@ -27,6 +27,26 @@ final class AgentNameTagsTests: XCTestCase {
         XCTAssertEqual(AgentNameTags.clock("", zone: shanghai), "")
     }
 
+    func testClockRespectsTimezoneOffsetAndDST() {
+        let newYork = TimeZone(identifier: "America/New_York")!
+        // Summer (EDT, UTC-4) vs winter (EST, UTC-5) and midnight wrap-around.
+        XCTAssertEqual(AgentNameTags.clock("2026-07-01T03:30:00Z", zone: newYork), "23:30")
+        XCTAssertEqual(AgentNameTags.clock("2026-01-15T03:30:00Z", zone: newYork), "22:30")
+        XCTAssertEqual(AgentNameTags.clock("2026-07-01T04:05:00+00:00", zone: newYork), "00:05")
+    }
+
+    func testUniqueTitlesSkipClockAndReturnEmptyTags() {
+        let agents = [
+            AttentionAgent(run: "a", terminal: "t-a", ws: "ws-1", workspace: "支付", title: "登录",
+                           label: "Claude Code", profile: "claude", state: "working", created: "2026-11-06T02:00:00Z"),
+            AttentionAgent(run: "b", terminal: "t-b", ws: "ws-1", workspace: "支付", title: "导出",
+                           label: "Claude Code", profile: "claude", state: "working", created: "2026-11-06T02:05:00Z"),
+            AttentionAgent(run: "c", terminal: "t-c", ws: "ws-2", workspace: "订单", title: "登录",
+                           label: "Claude Code", profile: "claude", state: "working", created: "2026-11-06T02:10:00Z"),
+        ]
+        XCTAssertEqual(AgentNameTags.tags(for: agents, zone: TimeZone(secondsFromGMT: 0)!), [:])
+    }
+
     /// The notification body names the worktree of a same-titled Agent; a
     /// unique title stays as it was.
     func testDoneNoticeBodyCarriesTheSuffix() {

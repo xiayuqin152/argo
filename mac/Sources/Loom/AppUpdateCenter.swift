@@ -28,6 +28,7 @@ final class AppUpdateCenter {
     /// app's signature. A republish with new bytes has a different sha256 and
     /// is therefore a new candidate.
     private var rejectedPackages: Set<AppUpdatePackageKey> = []
+    private var signingTask: Task<Void, Never>?
     private var signingResolved = false
     private var signingReason: String?
     private let panel = AppUpdateProgressPanel()
@@ -52,11 +53,18 @@ final class AppUpdateCenter {
 
     /// D50 Q2: an ad-hoc (or unreadable) current signature cannot prove who
     /// signed a downloaded package, so in-app updates are refused before any
-    /// download. Read once; the running signature does not change.
+    /// download. Resolved off the main thread in `start()`; non-blocking here.
     private var signingUnavailableReason: String? {
+        signingResolved ? signingReason : nil
+    }
+
+    /// Synchronous fallback used only by manual `check(...)` if the startup
+    /// code-signing check has not finished yet.
+    private func ensureSigningResolved() -> String? {
         if !signingResolved {
             signingReason = AppUpdateSigning.unavailableReason()
             signingResolved = true
+            if signingReason != nil { onChange?() }
         }
         return signingReason
     }
@@ -124,11 +132,26 @@ final class AppUpdateCenter {
 
     func start() {
         guard timer == nil else { return }
-        // A killed update could leave `.argo-update-<uuid>` next to the app.
-        // The real bundle has its normal name, so these are always residue.
-        let leftovers = AppUpdateInstaller.removeResidualStaging(
-            in: Bundle.main.bundleURL.deletingLastPathComponent())
-        for path in leftovers { NSLog("Argo: 无法清理残留的更新目录 %@", path) }
+        // A killed update could leave `.argo-update-<uuid>` next to the app, and
+        // SecCode verification can block launch. Run both off the main actor.
+        let appParent = Bundle.main.bundleURL.deletingLastPathComponent()
+        let resolvedAlready = signingResolved
+        signingTask?.cancel()
+        signingTask = Task { [weak self] in
+            let (leftovers, reason) = await Task.detached(priority: .utility) { () -> ([String], String?) in
+                let leftovers = AppUpdateInstaller.removeResidualStaging(in: appParent)
+                let reason = resolvedAlready ? nil : AppUpdateSigning.unavailableReason()
+                return (leftovers, reason)
+            }.value
+            for path in leftovers { NSLog("Argo: 无法清理残留的更新目录 %@", path) }
+            guard !Task.isCancelled, let self else { return }
+            self.signingTask = nil
+            if !self.signingResolved {
+                self.signingReason = reason
+                self.signingResolved = true
+                self.onChange?()
+            }
+        }
         let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
@@ -140,6 +163,8 @@ final class AppUpdateCenter {
     func stop() {
         timer?.invalidate()
         timer = nil
+        signingTask?.cancel()
+        signingTask = nil
         checkTask?.cancel()
         installTask?.cancel()
         publishTask?.cancel()
@@ -152,7 +177,7 @@ final class AppUpdateCenter {
     /// Called when any host session changes: a host that just came online is
     /// checked once immediately, without waiting for the next 30 s tick.
     func connectionStateChanged() {
-        guard unavailableReason == nil, timer != nil, checkTask == nil, installTask == nil,
+        guard signingResolved, unavailableReason == nil, timer != nil, checkTask == nil, installTask == nil,
               !flow.busy, retry.ready(at: Date()) else { return }
         guard let online = onlineSessions().first,
               !checkedHosts.contains(online.host.hostID) else { return }
@@ -162,7 +187,7 @@ final class AppUpdateCenter {
     /// Runs on launch and periodically even when 0 remote hosts are connected
     /// (GitHub Releases is always queried), and also whenever a new host comes online.
     private func tick() {
-        guard unavailableReason == nil, checkTask == nil, installTask == nil, !flow.busy,
+        guard signingResolved, unavailableReason == nil, checkTask == nil, installTask == nil, !flow.busy,
               retry.ready(at: Date()) else { return }
         let now = Date()
         let online = onlineSessions()
@@ -199,7 +224,7 @@ final class AppUpdateCenter {
         // D50 Q2: refuse before downloading anything when this Argo cannot
         // prove the signer. The menu already shows this sentence; a manual
         // check shows the same text without a wrapper.
-        if let reason = signingUnavailableReason {
+        if let reason = ensureSigningResolved() {
             if manual { alert(reason) }
             return
         }

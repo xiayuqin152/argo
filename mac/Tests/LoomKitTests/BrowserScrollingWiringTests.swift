@@ -21,8 +21,10 @@ final class BrowserScrollingWiringTests: XCTestCase {
     func testMonitoringAndPickingForwardTheWholeWheelEvent() throws {
         let tabs = try LoomSource.read("BrowserTabs.swift")
         let monitor = try LoomSource.slice(tabs, from: "inputMonitor = NSEvent.addLocalMonitorForEvents", to: "installLifecycleObservers()")
-        XCTAssertTrue(monitor.contains(".scrollWheel"))
         XCTAssertTrue(monitor.contains("self?.noticeUserInput(event)\n            return event"))
+        let pointer = try LoomSource.slice(tabs, from: "pointerMonitor = NSEvent.addLocalMonitorForEvents", to: "guard takeoverTimer == nil")
+        XCTAssertTrue(pointer.contains(".scrollWheel"))
+        XCTAssertTrue(pointer.contains("self?.noticeUserInput(event)\n                return event"))
         let pick = try LoomSource.read("BrowserPick.swift")
         XCTAssertTrue(pick.contains("view.scrollWheel(with: event)"))
         XCTAssertTrue(pick.contains("override func scrollWheel(with event: NSEvent) { onScroll?(event) }"))

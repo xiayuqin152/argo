@@ -295,7 +295,8 @@ final class StateUpgradeTests: XCTestCase {
         XCTAssertTrue(handler.contains("layoutWriter.savePageState(hostID: id"))
         let boot = try LoomSource.slice(window, from: "private func installBootstrapScript()", to: "injectionTime:")
         XCTAssertTrue(boot.contains("pageStateJSON: pageStateStore.bootstrapJSON(hostID: hostID)"))
-        XCTAssertTrue(boot.contains("layoutState: layoutStore.fileState(hostID: hostID)"))
+        XCTAssertTrue(boot.contains("layoutStore.bootstrapBundle(hostIDs: saved)"))
+        XCTAssertTrue(boot.contains("layoutState: layoutBundle.states[hostID] ?? layoutStore.fileState(hostID: hostID)"))
         XCTAssertTrue(window.contains("HostLayoutWriter(store: layoutStore, pageStates: pageStateStore"))
     }
 

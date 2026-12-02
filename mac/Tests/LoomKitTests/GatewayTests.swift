@@ -133,6 +133,41 @@ final class GatewayProtocolTests: XCTestCase {
         XCTAssertNil(o["secret"])
     }
 
+    func testHeaderLineMatchesJSONEncoderForAllFields() throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        for flag in [false, true] {
+            var h = GatewayHeader(op: .upgrade, credential: credential)
+            h.v = 2
+            h.secret = "sec/ret\"with\\slash"
+            h.name = "Mac\t中文🚀\nLine\rEnd"
+            h.host = "a/b/c.example.com"
+            h.port = 8443
+            h.stream = "s-1/2"
+            h.sha256 = String(repeating: "f", count: 64)
+            h.size = 123_456_789_012
+            h.force = flag
+            h.allowDowngrade = flag
+            h.replaceCommit = "deadbeef"
+            h.confirmTerminals = "t1,t2"
+            h.warm = flag
+            var expected = try encoder.encode(h)
+            expected.append(0x0A)
+            XCTAssertEqual(try h.line(), expected, "flag=\(flag)")
+        }
+
+        // Verify RFC 8259 escaping for all remaining control characters (< 0x20).
+        var ctrl = GatewayHeader(op: .pair, credential: credential)
+        let rawControls = "\u{0000}\u{0008}\u{000B}\u{000C}\u{001F}/ok"
+        ctrl.name = rawControls
+        let encoded = try ctrl.line()
+        let text = String(decoding: encoded.dropLast(), as: UTF8.self)
+        XCTAssertTrue(text.contains("\\u0000\\b\\u000b\\f\\u001f/ok"), text)
+        XCTAssertFalse(encoded.dropLast().contains { $0 < 0x20 })
+        let decoded = try object(encoded)
+        XCTAssertEqual(decoded["name"] as? String, rawControls)
+    }
+
     func testWarmHTTPHeaderAsksForAnIdleStreamAndOtherHeadersDoNot() throws {
         let warm = try object(try GatewayHeader.warmHTTP(credential: credential).line())
         XCTAssertEqual(warm["op"] as? String, "http")
@@ -189,13 +224,26 @@ final class GatewayProtocolTests: XCTestCase {
 
     func testCredentialFormats() {
         XCTAssertTrue(GatewayCredential.validDevice("d-1_A"))
+        XCTAssertTrue(GatewayCredential.validDevice("a"))
+        XCTAssertTrue(GatewayCredential.validDevice(String(repeating: "a", count: 64)))
         XCTAssertFalse(GatewayCredential.validDevice(""))
         XCTAssertFalse(GatewayCredential.validDevice("a b"))
         XCTAssertFalse(GatewayCredential.validDevice(String(repeating: "a", count: 65)))
+        XCTAssertFalse(GatewayCredential.validDevice("e\u{0301}"))
+        XCTAssertFalse(GatewayCredential.validDevice("中文"))
+        XCTAssertFalse(GatewayCredential.validDevice("a\0b"))
+        XCTAssertFalse(GatewayCredential.validDevice("a\r"))
         XCTAssertTrue(GatewayCredential.validToken(Base64URL.encode(Data(repeating: 9, count: 32))))
+        XCTAssertFalse(GatewayCredential.validToken(String(repeating: "a", count: 31)))
+        XCTAssertTrue(GatewayCredential.validToken(String(repeating: "a", count: 32)))
+        XCTAssertTrue(GatewayCredential.validToken(String(repeating: "a", count: 128)))
+        XCTAssertFalse(GatewayCredential.validToken(String(repeating: "a", count: 129)))
         XCTAssertFalse(GatewayCredential.validToken("short"))
         XCTAssertFalse(GatewayCredential.validToken(String(repeating: "a", count: 40) + "\n"))
         XCTAssertFalse(GatewayCredential.validToken(String(repeating: "a", count: 40) + "\"}"))
+        XCTAssertFalse(GatewayCredential.validToken(String(repeating: "a", count: 32) + "\u{0301}"))
+        XCTAssertFalse(GatewayCredential.validToken(String(repeating: "a", count: 31) + "\0"))
+        XCTAssertFalse(GatewayCredential.validToken(String(repeating: "a", count: 31) + "\r"))
     }
 
     /// NSRegularExpression's `$` also matches before a final newline.
@@ -204,6 +252,14 @@ final class GatewayProtocolTests: XCTestCase {
         XCTAssertFalse(PairingCode.validHost("devbox\n"))
         XCTAssertFalse(PairingCode.validHost("fd00::1\n"))
         XCTAssertFalse(ControlMessage.validName("adb\n", max: 64))
+        XCTAssertFalse(ControlMessage.validName("adb\r", max: 64))
+        XCTAssertFalse(ControlMessage.validName("adb\0", max: 64))
+        XCTAssertFalse(ControlMessage.validName("a", max: 0))
+        XCTAssertFalse(ControlMessage.validName("", max: 1))
+        XCTAssertFalse(ControlMessage.validName("e\u{0301}", max: 64))
+        XCTAssertFalse(ControlMessage.validName("中文", max: 64))
+        XCTAssertTrue(ControlMessage.validName("a.b_c-1", max: 7))
+        XCTAssertFalse(ControlMessage.validName("a.b_c-1", max: 6))
         XCTAssertFalse(isHex64(String(repeating: "a", count: 64) + "\n"))
         XCTAssertNil(Base64URL.decode("AAAA\n"))
     }
@@ -247,6 +303,10 @@ final class GatewayProtocolTests: XCTestCase {
     func testClientControlLines() throws {
         XCTAssertEqual(try object(ControlMessage.ping(id: 3))["type"] as? String, "ping")
         XCTAssertEqual(try object(ControlMessage.pong(id: 3))["t"] as? Int, 3)
+        for id: Int64 in [0, 1, 42, -1, Int64.min, Int64.max] {
+            XCTAssertEqual(ControlMessage.ping(id: id), Data("{\"t\":\(id),\"type\":\"ping\"}\n".utf8))
+            XCTAssertEqual(ControlMessage.pong(id: id), Data("{\"t\":\(id),\"type\":\"pong\"}\n".utf8))
+        }
         let refuse = try object(ControlMessage.refuse(stream: "s", reason: "a\nb"))
         XCTAssertEqual(refuse["type"] as? String, "open-failed")
         XCTAssertEqual(refuse["error"] as? String, "a\nb")
@@ -262,13 +322,62 @@ final class GatewayProtocolTests: XCTestCase {
         b.append(Data(":1}\nRAW".utf8))
         XCTAssertEqual(b.next(), .line(Data("{\"a\":1}".utf8)))
         XCTAssertEqual(b.next(), .needMore)
-        XCTAssertEqual(b.takeRest(), Data("RAW".utf8))
+        let restAfterRead = b.takeRest()
+        XCTAssertEqual(restAfterRead.startIndex, 0)
+        XCTAssertEqual(restAfterRead, Data("RAW".utf8))
+        XCTAssertEqual(b.takeRest(), Data())
+
+        // takeRest() when readOffset == 0 returns 0-based Data and resets buffer.
+        var zeroOffset = LineBuffer(max: 10)
+        zeroOffset.append(Data("TAIL".utf8))
+        let restZero = zeroOffset.takeRest()
+        XCTAssertEqual(restZero.startIndex, 0)
+        XCTAssertEqual(restZero, Data("TAIL".utf8))
+        XCTAssertEqual(zeroOffset.takeRest(), Data())
+
+        // Multi-chunk single-line assembly verifying scannedOffset resumes across chunks.
+        var chunked = LineBuffer(max: 32)
+        for part in ["abc", "def", "ghi", "\n"] {
+            chunked.append(Data(part.utf8))
+            if part != "\n" {
+                XCTAssertEqual(chunked.next(), .needMore)
+            }
+        }
+        XCTAssertEqual(chunked.next(), .line(Data("abcdefghi".utf8)))
+        XCTAssertEqual(chunked.next(), .needMore)
+        XCTAssertEqual(chunked.takeRest(), Data())
+
+        // Multi-line single-chunk draining crossing the 4096-byte compaction threshold with a partial tail.
+        var bulk = LineBuffer(max: 2048)
+        let payload = String(repeating: "x", count: 1000)
+        var raw = Data()
+        for i in 0..<8 {
+            raw.append(Data("\(i):\(payload)\n".utf8))
+        }
+        raw.append(Data("partial-tail".utf8))
+        // Also exercise appending a non-zero-based Data slice.
+        let prefixed = Data("PREFIX".utf8) + raw
+        bulk.append(prefixed[6...])
+        for i in 0..<8 {
+            XCTAssertEqual(bulk.next(), .line(Data("\(i):\(payload)".utf8)))
+        }
+        XCTAssertEqual(bulk.next(), .needMore)
+        let tail = bulk.takeRest()
+        XCTAssertEqual(tail.startIndex, 0)
+        XCTAssertEqual(tail, Data("partial-tail".utf8))
+
+        // Oversized line without newline.
         var long = LineBuffer(max: 4)
         long.append(Data("12345".utf8))
         XCTAssertEqual(long.next(), .tooLong)
+
+        // Oversized line with newline is consumed so the following valid line still drains.
         var longLine = LineBuffer(max: 4)
-        longLine.append(Data("12345\n".utf8))
+        longLine.append(Data("12345\nok\n".utf8))
         XCTAssertEqual(longLine.next(), .tooLong)
+        XCTAssertEqual(longLine.next(), .line(Data("ok".utf8)))
+        XCTAssertEqual(longLine.next(), .needMore)
+        XCTAssertEqual(longLine.takeRest(), Data())
     }
 }
 

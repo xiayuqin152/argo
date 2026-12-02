@@ -232,6 +232,23 @@ final class HostLayoutTests: XCTestCase {
         XCTAssertFalse(script.contains("hostLayoutStatus:'newer'"), "a different host must not mark the page host newer")
     }
 
+    func testBootstrapBundleCollectsCurrentAbsentAndNewerInOnePass() throws {
+        let hostAbsent = UUID(uuidString: "33333333-4444-4555-8666-777777777777")!
+        XCTAssertTrue(store.save(hostID: hostA, snapshot: snapshot(host: hostA, ctx: "root:/a")))
+        var newerDoc = snapshot(host: hostB, ctx: "root:/b")
+        newerDoc["version"] = HostLayoutStore.version + 1
+        let newerURL = dir.appendingPathComponent("\(hostB.uuidString.lowercased()).json")
+        try JSONSerialization.data(withJSONObject: newerDoc, options: [.sortedKeys]).write(to: newerURL)
+
+        let bundle = store.bootstrapBundle(hostIDs: [hostA, hostAbsent, hostB, hostA])
+        XCTAssertEqual(bundle.states[hostA], .current)
+        XCTAssertEqual(bundle.states[hostAbsent], .absent)
+        XCTAssertEqual(bundle.states[hostB], .newer)
+        XCTAssertEqual(Set(bundle.layouts.keys), [hostA])
+        XCTAssertEqual(bundle.layouts[hostA], store.bootstrapJSON(hostID: hostA))
+        XCTAssertEqual(store.bootstrapJSONs(hostIDs: [hostA, hostAbsent, hostB]), bundle.layouts)
+    }
+
     /// F9: deleting a saved host also drops its layout, and only its layout.
     func testDeleteForgetsOnlyThatHostsLayout() throws {
         XCTAssertTrue(store.save(hostID: hostA, snapshot: snapshot(host: hostA)))

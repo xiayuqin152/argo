@@ -11,14 +11,7 @@ public enum CacheSoon {
     /// unparsable or the zero time.
     public static func date(_ iso: String?) -> Date? {
         guard let iso, !iso.isEmpty else { return nil }
-        var fraction = 0.0
-        if let r = iso.range(of: #"\.\d+"#, options: .regularExpression) {
-            fraction = Double("0" + iso[r]) ?? 0
-        }
-        let whole = iso.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression)
-        guard let date = ISO8601DateFormatter().date(from: whole),
-              date > Date(timeIntervalSince1970: 946_684_800) else { return nil } // 2000-01-01: zero time
-        return date.addingTimeInterval(fraction)
+        return AttentionQueue.parseRFC3339(iso, keepFraction: true)
     }
 
     /// The pane head's minutes (rounded up) for a waiting Agent whose cache
