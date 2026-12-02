@@ -69,6 +69,15 @@ public struct BrowserDarkModeConfiguration: Equatable, Sendable {
         darkens == other.darkens && excludedSites == other.excludedSites
     }
 
+    /// True when transitioning from `previous` to `self` changes whether `url`
+    /// should be darkened (or when disabling darkening globally on a view whose
+    /// URL is not yet known).
+    public func needsApply(for url: URL?, after previous: BrowserDarkModeConfiguration) -> Bool {
+        if previous.forces(url) != forces(url) { return true }
+        if previous.darkens && !darkens && url == nil { return true }
+        return false
+    }
+
     /// The page's global settings message. Invalid entries reject the whole
     /// update instead of silently dropping one site's persisted exception. A
     /// page from before the light appearance sends no `appearance`: its window

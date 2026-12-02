@@ -148,6 +148,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var grantApproval = BrowserGrantApproval()
     private var activePrompts: [UInt: () -> Void] = [:]
     private var promptSeq: UInt = 0
+    private let sheetPrompts = SheetPromptQueue<NSApplication.ModalResponse>()
     /// Tabs awaiting a server closedAck; the canonical catalog is unchanged
     /// until the server commits.
     private var pendingClose: Set<String> = []
@@ -317,10 +318,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private let cookieSettings: BrowserCookieSettings
     private var cookieState: BrowserCookieState
     /// The zoom levels the user chose, per site, for this host (U148).
-    private let zoomSettings: BrowserZoomSettings
+    private let zoomSettings: BrowserZoomCache
     /// Pages visited with this host for the address bar's completion. Mac-local,
     /// bounded; never uploaded and never logged.
-    private let addressHistory: BrowserHistorySettings
+    private let addressHistory: BrowserHistoryCache
     /// Titles: at most one write per entry per 10 s, with the latest value
     /// written when the interval ends. The visit itself is written at didFinish.
     private var titleThrottle = BrowserTitleWriteThrottle()
@@ -345,8 +346,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         store = dataStore
         let settings = BrowserCookieSettings(host: hostID)
         cookieSettings = settings
-        zoomSettings = BrowserZoomSettings(host: hostID)
-        addressHistory = BrowserHistorySettings(host: hostID)
+        zoomSettings = BrowserZoomCache(host: hostID)
+        addressHistory = BrowserHistoryCache(host: hostID)
         cookieState = BrowserCookies.apply(allowThirdParty: settings.allowThirdParty,
                                            to: WebKitTrackingPrevention(store: dataStore))
         super.init()
@@ -545,6 +546,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         cancelGroupCloses()
         stopDemo()
         closed = true
+        addressHistory.flushSync()
         KeepAwakeCenter.shared.control(.browser, active: false, owner: self)
         _ = grantPrompts.removeAll()
         updateGrantBanner()
@@ -586,6 +588,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// Resolve WKUIDelegate/file-picker continuations on disconnect, revoke or
     /// window teardown. Otherwise WebKit can keep a page's JS blocked forever.
     private func abortNativePrompts() {
+        sheetPrompts.abortAll(closing: closed)
         let abort = activePrompts.values
         activePrompts.removeAll()
         for close in abort { close() }
@@ -2256,11 +2259,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         let tabs = catalog.tabs(ws: ws).map {
             BrowserAddressSuggest.Item(url: $0.url, title: $0.title, source: .tab)
         }
-        let history = addressHistory.visits.entries.map {
-            BrowserAddressSuggest.Item(url: $0.url, title: $0.title, source: .history,
-                                       visits: $0.visits, lastVisited: $0.lastVisited)
-        }
-        let candidates = BrowserAddressSuggest.candidates(query: q, tabs: tabs, history: history)
+        let candidates = addressHistory.suggest(query: q, tabs: tabs)
         pushEvent(["type": "browserHistory", "ws": ws, "query": q,
                    "candidates": candidates.map(\.json)])
     }
@@ -2302,10 +2301,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// A finished main-frame document: remember the sanitized URL and title for
     /// the address bar. The caller decides whether it is a new visit.
     private func recordVisit(_ view: LoomBrowserView) {
-        guard let url = view.url?.absoluteString, BrowserVisitPrefs.accepts(url: url) else { return }
-        var prefs = addressHistory.visits
-        prefs.record(url: url, title: view.title ?? "", at: Date().timeIntervalSince1970)
-        addressHistory.visits = prefs
+        guard let url = view.url?.absoluteString else { return }
+        addressHistory.record(url: url, title: view.title ?? "", at: Date().timeIntervalSince1970)
     }
 
     /// The page title often lands after didFinish. The same entry is written at
@@ -2331,9 +2328,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     private func flushTitle(_ url: String, now: Double) {
         guard let title = pendingTitles.removeValue(forKey: url) else { return }
-        var prefs = addressHistory.visits
-        guard prefs.updateTitle(url: url, title: title) else { return }
-        addressHistory.visits = prefs
+        guard addressHistory.updateTitle(url: url, title: title) else { return }
         titleThrottle.wrote(url: url, now: now)
     }
 
@@ -3323,14 +3318,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.accessoryView = field
         alert.addButton(withTitle: "确定")
         alert.addButton(withTitle: "取消")
-        let token = trackPrompt { [weak alert] in
-            guard let sheet = alert?.window, let parent = sheet.sheetParent else { return }
-            parent.endSheet(sheet, returnCode: .abort)
-        }
-        let response = await withCheckedContinuation { continuation in
-            alert.beginSheetModal(for: window) { continuation.resume(returning: $0) }
-        }
-        untrackPrompt(token)
+        let response = await presentNativeAlert(alert, on: window)
         let accepted = response == .alertFirstButtonReturn
         finishDialog(id, webView: webView, accepted: accepted)
         return accepted ? field.stringValue : nil
@@ -3345,16 +3333,30 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.informativeText = message
         alert.addButton(withTitle: kind == .alert ? "好" : "确定")
         if kind == .confirm { alert.addButton(withTitle: "取消") }
-        let token = trackPrompt { [weak alert] in
-            guard let sheet = alert?.window, let parent = sheet.sheetParent else { return }
-            parent.endSheet(sheet, returnCode: .abort)
-        }
-        let response = await withCheckedContinuation { continuation in
-            alert.beginSheetModal(for: window) { continuation.resume(returning: $0) }
-        }
-        untrackPrompt(token)
+        let response = await presentNativeAlert(alert, on: window)
         finishDialog(notice, webView: webView, accepted: response == .alertFirstButtonReturn)
         return response
+    }
+
+    private func presentNativeAlert(_ alert: NSAlert, on window: NSWindow) async -> NSApplication.ModalResponse {
+        await sheetPrompts.run(
+            cancelledResponse: .abort,
+            present: { [weak self, weak window] handle in
+                guard let self, !self.closed, let window else {
+                    handle.finish(.abort)
+                    return
+                }
+                alert.beginSheetModal(for: window) { response in
+                    MainActor.assumeIsolated { handle.finish(response) }
+                }
+            },
+            dismiss: { [weak window, weak alert] in
+                guard let sheet = alert?.window else { return }
+                if let parent = sheet.sheetParent ?? window {
+                    parent.endSheet(sheet, returnCode: .abort)
+                }
+            }
+        )
     }
 
     private func beginDialog(_ webView: WKWebView, kind: String, message: String,

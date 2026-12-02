@@ -476,6 +476,51 @@ final class AgentNotificationsTests: XCTestCase {
         XCTAssertEqual(store.settings(for: host), .init(), "removing a host releases its switches")
     }
 
+    func testSettingsStoreCachesReadsAndInvalidatesOnSetAndRemove() {
+        let suite = "loom.tests.cache.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AgentNotificationSettingsStore(defaults: defaults)
+        XCTAssertEqual(store.defaultsReads, 0)
+
+        // First read populates memory cache; repeated reads perform zero UserDefaults reads.
+        let first = store.settings(for: host)
+        XCTAssertEqual(first, .init())
+        XCTAssertEqual(store.defaultsReads, 1)
+        for _ in 0..<10 {
+            XCTAssertEqual(store.settings(for: host), first)
+        }
+        XCTAssertEqual(store.defaultsReads, 1)
+
+        // set updates cache in-place with normalized volumes.
+        let updated = AgentNotificationSettings(needsYou: false, done: false, asking: false, reply: false,
+                                                needsYouSound: .glass, needsYouVolume: 150,
+                                                doneSound: .ping, doneVolume: -5)
+        store.set(updated, for: host)
+        let readAfterSet = store.settings(for: host)
+        XCTAssertEqual(readAfterSet.needsYouVolume, 100)
+        XCTAssertEqual(readAfterSet.doneVolume, 0)
+        XCTAssertFalse(readAfterSet.asking)
+        XCTAssertEqual(store.defaultsReads, 1)
+
+        // remove evicts cache entry so the next read reloads defaults.
+        store.remove(host: host)
+        XCTAssertEqual(store.settings(for: host), .init())
+        XCTAssertEqual(store.defaultsReads, 2)
+    }
+
+    func testAttentionSnapshotEquatableDetectsIdenticalAndChangedSnapshots() throws {
+        let json = Data(#"{"waiting":[],"errors":1,"upstream":{"text":"503"},"agents":[],"working":0}"#.utf8)
+        let a = try JSONDecoder().decode(AttentionSnapshot.self, from: json)
+        let b = try JSONDecoder().decode(AttentionSnapshot.self, from: json)
+        XCTAssertEqual(a, b)
+        let changed = try JSONDecoder().decode(
+            AttentionSnapshot.self,
+            from: Data(#"{"waiting":[],"errors":2,"upstream":{"text":"503"},"agents":[],"working":0}"#.utf8)
+        )
+        XCTAssertNotEqual(a, changed)
+    }
+
     // MARK: N-1: host rebuilds keep the state machine
 
     func testRebuildDoesNotSwallowAnUnansweredQuestion() {

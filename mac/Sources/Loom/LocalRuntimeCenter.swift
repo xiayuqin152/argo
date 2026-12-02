@@ -36,6 +36,7 @@ final class LocalRuntimeCenter {
     private var bundleTask: Task<LocalRuntimeBundle, Error>?
     private var prewarmTask: Task<PrewarmOutcome, Never>?
     private var startTask: Task<LocalRuntimeEndpoint, Error>?
+    private var verifiedProbe: LocalRuntimeVerifiedProbe?
 
     private init() {}
 
@@ -140,18 +141,39 @@ final class LocalRuntimeCenter {
         }
         startTask = task
         defer { startTask = nil }
-        return try await task.value
+        let endpoint = try await task.value
+        recordVerified(endpoint)
+        return endpoint
     }
 
-    /// Read-only viewer health probe. Backend status is verified before any
-    /// token/HTTP use; it never starts or stops the daemon.
+    /// Read-only viewer health probe. Uses the in-process steady-state check
+    /// when the previously verified OS process incarnation, token, and health
+    /// still match; falls back to full `argo status --json` on any change.
     func probe(port: Int? = nil) async throws -> LocalRuntimeEndpoint {
-        try await LocalRuntimeStarter.probe(
-            paths: runtimePaths,
-            runner: runner,
-            healthProbe: { p, token in await Health.probe(port: p, token: token)?.info },
-            port: port,
-            baseEnvironment: baseEnvironment())
+        let cached = verifiedProbe
+        do {
+            let outcome = try await LocalRuntimeStarter.probeSteadyState(
+                cached: cached,
+                paths: runtimePaths,
+                runner: runner,
+                healthProbe: { p, token in await Health.probe(port: p, token: token)?.info },
+                port: port,
+                baseEnvironment: baseEnvironment())
+            verifiedProbe = outcome.verified
+            return outcome.endpoint
+        } catch {
+            verifiedProbe = nil
+            throw error
+        }
+    }
+
+    private func recordVerified(_ endpoint: LocalRuntimeEndpoint) {
+        if let pid = endpoint.status.serve?.pid,
+           let incarnation = LocalRuntimeProcessIncarnation.current(pid: pid) {
+            verifiedProbe = LocalRuntimeVerifiedProbe(endpoint: endpoint, incarnation: incarnation)
+        } else {
+            verifiedProbe = nil
+        }
     }
 
     private func loadBundle() async throws -> LocalRuntimeBundle {

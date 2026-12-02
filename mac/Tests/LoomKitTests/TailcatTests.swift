@@ -135,4 +135,39 @@ final class TailcatTests: XCTestCase {
         }
     }
 
+    func testStopThenImmediateRestartSucceedsWithoutSpuriousExit() throws {
+        let (dir, executable) = try script("read config\nprintf '%s\\n' '{\"port\":12345,\"path\":\"relay\"}'\nwhile read line; do :; done\n")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let q = DispatchQueue(label: "test.tailcat.restart")
+        let f = TailcatForward(queue: q, executable: executable)
+        let r1 = expectation(description: "first ready")
+        q.async {
+            f.start(address: self.address, port: 12345, completion: { r in
+                if case .failure(let e) = r { XCTFail(e.localizedDescription) }
+                r1.fulfill()
+            }, exited: { XCTFail("stopped first helper must not fire exited") })
+        }
+        wait(for: [r1], timeout: 3)
+
+        let r2 = expectation(description: "second ready after synchronous stop+start")
+        let noExit = expectation(description: "old helper exit must not fire new exited")
+        noExit.isInverted = true
+        q.sync {
+            f.stop()
+            f.start(address: self.address, port: 12345, completion: { r in
+                switch r {
+                case .success(let ready):
+                    XCTAssertEqual(ready.port, 12345)
+                    XCTAssertEqual(ready.path, "relay")
+                case .failure(let e):
+                    XCTFail("immediate restart failed: \(e.localizedDescription)")
+                }
+                r2.fulfill()
+            }, exited: { noExit.fulfill() })
+        }
+        wait(for: [r2], timeout: 3)
+        wait(for: [noExit], timeout: 0.2)
+        q.sync { f.stop() }
+    }
+
 }

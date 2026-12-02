@@ -140,7 +140,7 @@ public struct AttentionQuestion: Codable, Equatable, Sendable {
     }
 }
 
-public struct AttentionUpstreamBurst: Decodable, Sendable {
+public struct AttentionUpstreamBurst: Decodable, Equatable, Sendable {
     public let text: String
 }
 
@@ -161,7 +161,7 @@ public struct AttentionUpstreamHint: Identifiable, Equatable, Sendable {
     }
 }
 
-public struct AttentionSnapshot: Decodable, Sendable {
+public struct AttentionSnapshot: Decodable, Equatable, Sendable {
     public let waiting: [AttentionQuestion]
     public let errors: Int
     /// One recent multi-session upstream failure burst; nil when there is none

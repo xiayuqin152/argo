@@ -637,10 +637,15 @@ public final class HostSessionCore {
     }
 
     public func localProbeSucceeded() {
+        let hadFailures = localWatch.failures > 0
+        let wasOnline = state == .online
+        let wasLive = link == .live
         _ = localWatch.success(generation: localWatch.generation)
         if state != .online { state = .online }
         link = .live
-        onChange?()
+        if !wasOnline || !wasLive || hadFailures {
+            onChange?()
+        }
     }
 
     public func updateRTT(_ ms: Int) {

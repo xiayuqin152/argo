@@ -6,9 +6,13 @@
   const documents = new Map();
   let editSeq = 0;
   const sensitive = new WeakMap();
+  const FORM_SEL = 'input,textarea,select,[autocomplete]';
   const category = el => {
-    const tokens = String(el.getAttribute?.('autocomplete') || el.autocomplete || '').toLowerCase().split(/\s+/);
-    if (el.type === 'password' || tokens.some(v => v === 'current-password' || v === 'new-password')) return 'password';
+    if (el.type === 'password') return 'password';
+    const raw = el.getAttribute?.('autocomplete') || el.autocomplete;
+    if (!raw) return '';
+    const tokens = String(raw).toLowerCase().split(/\s+/);
+    if (tokens.some(v => v === 'current-password' || v === 'new-password')) return 'password';
     if (tokens.includes('one-time-code')) return 'otp';
     const cc = tokens.find(v => v.startsWith('cc-'));
     return cc ? cc.replace(/-/g, '_') : '';
@@ -34,15 +38,26 @@
     }
   });
   function rememberMetadata(root) {
-    if((root.nodeType===9 || root.nodeType===11) && !roots.has(root)) {roots.add(root);metadata.observe(root,{subtree:true,childList:true,attributes:true,attributeOldValue:true,attributeFilter:['type','autocomplete']});}
-    const scan=el=>{secret(el);if(el.shadowRoot)rememberMetadata(el.shadowRoot);};
-    if(root.nodeType===1)scan(root);
-    for(const el of root.querySelectorAll('*'))scan(el);
+    if (root.nodeType === 9 || root.nodeType === 11) {
+      if (roots.has(root)) return;
+      roots.add(root);
+      metadata.observe(root, { subtree: true, childList: true, attributes: true, attributeOldValue: true, attributeFilter: ['type', 'autocomplete'] });
+      for (const el of root.querySelectorAll(FORM_SEL)) secret(el);
+      const doc = root.nodeType === 9 ? root : root.ownerDocument || document;
+      const walker = doc.createTreeWalker(root, 1);
+      for (let el = walker.nextNode(); el; el = walker.nextNode()) if (el.shadowRoot) rememberMetadata(el.shadowRoot);
+      return;
+    }
+    if (root.nodeType === 1) {
+      if (root.matches?.(FORM_SEL)) secret(root);
+      if (root.shadowRoot) rememberMetadata(root.shadowRoot);
+      if (root.firstElementChild) for (const el of root.querySelectorAll(FORM_SEL)) secret(el);
+    }
   }
   rememberMetadata(document);
   function recorder(document) {
   let session = '', listeners = [], observer = null, pending = null, drag = null, lastClick = null;
-  let editing = null, before = new Map(), caused = false;
+  let editing = null, before = new Map(), caused = false, changesTimer = null;
   const watchedRoots = new WeakSet(), seenEvents = new WeakSet();
   const observeOptions = { subtree: true, childList: true, attributes: true, attributeOldValue: true, characterData: true };
   const remember = root => {
@@ -52,10 +67,16 @@
       if (root !== document) for (const [, name, fn] of listeners.filter(([owner]) => owner === document)) {
         root.addEventListener(name, fn, true); listeners.push([root, name, fn]);
       }
+      for (const el of root.querySelectorAll(FORM_SEL)) secret(el);
+      const walker = document.createTreeWalker(root, 1);
+      for (let el = walker.nextNode(); el; el = walker.nextNode()) if (el.shadowRoot) remember(el.shadowRoot);
+      return;
     }
-    const scan = el => { secret(el); if (el.shadowRoot) remember(el.shadowRoot); };
-    if (root.nodeType === 1) scan(root);
-    for (const el of root.querySelectorAll('*')) scan(el);
+    if (root.nodeType === 1) {
+      if (root.matches?.(FORM_SEL)) secret(root);
+      if (root.shadowRoot) remember(root.shadowRoot);
+      if (root.firstElementChild) for (const el of root.querySelectorAll(FORM_SEL)) secret(el);
+    }
   };
   const target = el => globalThis.__loomAgent.demoTarget(el);
   const element = e => {
@@ -88,11 +109,16 @@
     return out;
   };
   const changes = () => {
+    if (changesTimer !== null) { clearTimeout(changesTimer); changesTimer = null; }
     const after = landmarks();
     if (!caused) { before = after; return; }
     for (const [el, info] of after) if (!before.has(el) || before.get(el).text !== info.text) send({ action: 'wait', ...info, state: 'visible', optional: true });
     for (const [el, info] of before) if (!after.has(el)) send({ action: 'wait', ...info, state: 'hidden', optional: true });
     before = after;
+  };
+  const scheduleChanges = () => {
+    if (changesTimer !== null) return;
+    changesTimer = setTimeout(() => { changesTimer = null; if (session) changes(); }, 16);
   };
   const listen = (name, fn) => {
     const wrapped = e => { if (session && e.isTrusted && !seenEvents.has(e)) { seenEvents.add(e); fn(e); } };
@@ -170,23 +196,29 @@
       listen('drop', e => { if (drag) { const from = drag; drag = null; finishDrag(from, e); } });
       listen('load', e => { if (element(e)?.matches('iframe,frame')) framesChanged(); });
       observer = new MutationObserver(records => {
+        let hasFrame = false;
         for (const r of records) {
-          if (r.type === 'attributes' && ['type', 'autocomplete'].includes(r.attributeName)) {
+          if (r.type === 'attributes' && (r.attributeName === 'type' || r.attributeName === 'autocomplete')) {
             const previous = category({ type: r.attributeName === 'type' ? String(r.oldValue || '').toLowerCase() : r.target.type,
               autocomplete: r.attributeName === 'autocomplete' ? r.oldValue : r.target.getAttribute('autocomplete') });
             if (previous) sensitive.set(r.target, previous);
             secret(r.target);
           }
-          for (const n of r.addedNodes) if (n.nodeType === 1) remember(n);
+          for (const n of r.addedNodes) {
+            if (n.nodeType !== 1) continue;
+            remember(n);
+            if (!hasFrame && (n.localName === 'iframe' || n.localName === 'frame' || (n.firstElementChild && n.querySelector('iframe,frame')))) hasFrame = true;
+          }
         }
-        changes();
-        if (records.some(r => [...r.addedNodes].some(n => n.nodeType === 1 && (n.matches('iframe,frame') || n.querySelector('iframe,frame'))))) framesChanged();
+        scheduleChanges();
+        if (hasFrame) framesChanged();
       });
       remember(document);
       document.defaultView.addEventListener('pagehide', flush, { once: true, capture: true });
     },
     stop() {
       endEdit();
+      if (changesTimer !== null) changes();
       for (const [owner, name, fn] of listeners) owner.removeEventListener(name, fn, true);
       listeners = []; observer?.disconnect(); observer = null;
       session = ''; before.clear(); drag = null; lastClick = null; caused = false;

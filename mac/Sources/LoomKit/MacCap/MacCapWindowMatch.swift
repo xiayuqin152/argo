@@ -12,4 +12,37 @@ public enum MacCapWindowMatch {
         }
         return candidates.count == 1 ? candidates[0] : nil
     }
+
+    public static func frameMatches(_ a: CGRect, _ b: CGRect, tolerance: CGFloat = 2) -> Bool {
+        abs(a.minX - b.minX) <= tolerance && abs(a.minY - b.minY) <= tolerance
+            && abs(a.width - b.width) <= tolerance && abs(a.height - b.height) <= tolerance
+    }
+
+    /// Verifies that a cached single-window CG lookup still represents the exact
+    /// same `(pid, frame, title)` before bypassing a full `.optionAll` scan.
+    public static func matchesHint(pid: Int32, frame: CGRect, title: String?,
+                                   candidatePid: Int32, candidateBounds: CGRect, candidateTitle: String?) -> Bool {
+        guard candidatePid == pid, frameMatches(frame, candidateBounds) else { return false }
+        return title == candidateTitle
+    }
+}
+
+/// Pure decoder for multi-attribute AX results: filters out error sentinels
+/// (`AXValueType.axError` / `kCFNull`) while preserving positional alignment.
+public enum MacCapAXBatchValues {
+    public static func decode<T>(count: Int, expectedCount: Int,
+                                 valueAt: (Int) -> T?,
+                                 isSentinel: (T) -> Bool) -> [T?]? {
+        guard count == expectedCount else { return nil }
+        var out: [T?] = []
+        out.reserveCapacity(count)
+        for i in 0..<count {
+            guard let v = valueAt(i), !isSentinel(v) else {
+                out.append(nil)
+                continue
+            }
+            out.append(v)
+        }
+        return out
+    }
 }

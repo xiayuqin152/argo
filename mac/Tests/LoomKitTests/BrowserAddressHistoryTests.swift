@@ -182,4 +182,51 @@ final class BrowserAddressHistoryTests: XCTestCase {
         XCTAssertEqual(Set(result.prefs.entries.map(\.url)), ["https://notcorp.example/c", "https://example.com/d"])
         XCTAssertEqual(prefs.removing(domains: ["nothing.example"]).removed, 0)
     }
+
+    func testHistoryCacheSuggestsIdenticallyWithoutRepeatedDecodesAndInvalidatesOnExternalChange() {
+        let suite = "loom.browser.history.cache." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let host = UUID()
+        var seeded = BrowserVisitPrefs()
+        for i in 0..<BrowserVisitPrefs.maxEntries {
+            seeded.record(url: "https://app-\(i).example.com/path/\(i)", title: "Service \(i)", at: Double(i + 1))
+        }
+        seeded.record(url: "https://www.console.example.com/dash", title: "Console Home", at: 2000)
+        seeded.record(url: "https://www.console.example.com/dash", title: "Console Home", at: 2001)
+        let settings = BrowserHistorySettings(host: host, defaults: defaults)
+        settings.visits = seeded
+
+        let cache = BrowserHistoryCache(host: host, defaults: defaults, writeDelay: 0.05)
+        let tabs = [BrowserAddressSuggest.Item(url: "https://console.example.com/live", title: "Live Tab", source: .tab)]
+        let rawHistory = seeded.entries.map {
+            BrowserAddressSuggest.Item(url: $0.url, title: $0.title, source: .history, visits: $0.visits, lastVisited: $0.lastVisited)
+        }
+
+        // Multiple queries reuse the single in-memory decode and match BrowserAddressSuggest.candidates identically.
+        for q in ["console", "app-99", "service 500", "example.com"] {
+            let expected = BrowserAddressSuggest.candidates(query: q, tabs: tabs, history: rawHistory)
+            let actual = cache.suggest(query: q, tabs: tabs)
+            XCTAssertEqual(actual, expected, "query \(q)")
+        }
+        XCTAssertEqual(cache.decodeCount, 1, "repeated queries must perform zero additional JSON decodes")
+
+        // record and updateTitle update in-memory state immediately and flush to UserDefaults.
+        cache.record(url: "https://fresh.example.com/run", title: "", at: 3000)
+        XCTAssertTrue(cache.updateTitle(url: "https://fresh.example.com/run", title: "Fresh Page"))
+        XCTAssertEqual(cache.suggest(query: "fresh", tabs: []).first?.title, "Fresh Page")
+        cache.flushSync()
+        XCTAssertTrue(settings.visits.entries.contains { $0.url == "https://fresh.example.com/run" && $0.title == "Fresh Page" })
+
+        // External DomainCleanup mutation invalidates the cache immediately.
+        let filtered = settings.visits.removing(domains: ["fresh.example.com"])
+        settings.visits = filtered.prefs
+        XCTAssertTrue(cache.suggest(query: "fresh", tabs: []).isEmpty, "external purge must invalidate cached history")
+        XCTAssertEqual(cache.decodeCount, 2)
+
+        // External removeAll invalidates the cache too.
+        settings.removeAll()
+        XCTAssertTrue(cache.suggest(query: "console", tabs: []).isEmpty)
+        XCTAssertEqual(cache.decodeCount, 3)
+    }
 }

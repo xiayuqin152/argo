@@ -967,4 +967,32 @@ final class BrowserZoomTests: XCTestCase {
         XCTAssertEqual(sent?["mode"] as? String, "adaptive")
         XCTAssertEqual(BrowserFrames.zoom(tab: "t1", ws: "ws", level: 1, mode: .manual)["mode"] as? String, "manual")
     }
+
+    func testZoomCacheAvoidsRepeatedDecodesAndInvalidatesOnExternalMutation() throws {
+        let suite = "loom.test.zoom.cache.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let host = UUID()
+        var seeded = BrowserZoomPrefs()
+        seeded.set(1.25, for: console)
+        let settings = BrowserZoomSettings(host: host, defaults: defaults)
+        settings.prefs = seeded
+
+        let cache = BrowserZoomCache(host: host, defaults: defaults)
+        XCTAssertEqual(cache.prefs.level(for: console), 1.25)
+        XCTAssertEqual(cache.prefs.level(for: console), 1.25)
+        XCTAssertEqual(cache.decodeCount, 1, "subsequent reads must hit memory cache")
+
+        var updated = cache.prefs
+        updated.set(0.9, for: "docs.example.com")
+        cache.prefs = updated
+        XCTAssertEqual(cache.prefs.level(for: "docs.example.com"), 0.9)
+        XCTAssertEqual(cache.decodeCount, 1)
+        XCTAssertEqual(settings.prefs.level(for: "docs.example.com"), 0.9)
+
+        // External DomainCleanup or host removal invalidates the cache.
+        BrowserZoomSettings.remove(host: host, defaults: defaults)
+        XCTAssertNil(cache.prefs.level(for: console))
+        XCTAssertEqual(cache.decodeCount, 2)
+    }
 }

@@ -1,10 +1,5 @@
 import Dispatch
 import Foundation
-#if canImport(Darwin)
-import Darwin
-#elseif canImport(Glibc)
-import Glibc
-#endif
 
 /// Writes the page's layout saves to the host's snapshot file off the main
 /// thread. The page saves on every sidebar click and every sash drag; the
@@ -49,27 +44,17 @@ public final class HostLayoutWriter: @unchecked Sendable {
 
     // Confined to `queue`.
     private enum FailedSave: Hashable { case workspace(String), replacement }
-    private struct FileStat: Equatable {
-        let dev: Int64
-        let ino: UInt64
-        let size: Int64
-        let mode: UInt32
-        let uid: UInt32
-        let gid: UInt32
-        let mtimeSec: Int64
-        let mtimeNsec: Int64
-        let ctimeSec: Int64
-        let ctimeNsec: Int64
-    }
     private struct Draft {
         var savedAt: Int
         var lastWs: String?
         var workspaces: [String: Any]
+        var validatedStat: RegularFileStat?
 
         init(_ record: [String: Any]?) {
             self.savedAt = max(0, HostLayoutSanitizer.int(record?["savedAt"]) ?? 0)
             self.lastWs = record?["lastWs"] as? String
             self.workspaces = (record?["workspaces"] as? [String: Any]) ?? [:]
+            self.validatedStat = nil
         }
 
         mutating func apply(savedAt: Int, lastWs: String?, changed: [String: Any]) {
@@ -93,7 +78,7 @@ public final class HostLayoutWriter: @unchecked Sendable {
     }
     private struct CachedSnapshot {
         var draft: Draft
-        var stat: FileStat
+        var stat: RegularFileStat
     }
 
     private var failures: [UUID: Set<FailedSave>] = [:]
@@ -159,33 +144,8 @@ public final class HostLayoutWriter: @unchecked Sendable {
         }
     }
 
-    private func fileStat(for host: UUID) -> FileStat? {
-        #if canImport(Darwin) || canImport(Glibc)
-        var st = stat()
-        guard lstat(store.fileURL(host).path, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG else { return nil }
-        #if canImport(Darwin)
-        let mtime = st.st_mtimespec
-        let ctime = st.st_ctimespec
-        #else
-        let mtime = st.st_mtim
-        let ctime = st.st_ctim
-        #endif
-        return FileStat(
-            dev: Int64(truncatingIfNeeded: st.st_dev),
-            ino: UInt64(truncatingIfNeeded: st.st_ino),
-            size: Int64(truncatingIfNeeded: st.st_size),
-            mode: UInt32(truncatingIfNeeded: st.st_mode),
-            uid: UInt32(truncatingIfNeeded: st.st_uid),
-            gid: UInt32(truncatingIfNeeded: st.st_gid),
-            mtimeSec: Int64(truncatingIfNeeded: mtime.tv_sec),
-            mtimeNsec: Int64(truncatingIfNeeded: mtime.tv_nsec),
-            ctimeSec: Int64(truncatingIfNeeded: ctime.tv_sec),
-            ctimeNsec: Int64(truncatingIfNeeded: ctime.tv_nsec)
-        )
-        #else
-        return nil
-        #endif
+    private func fileStat(for host: UUID) -> RegularFileStat? {
+        RegularFileStat.read(path: store.fileURL(host).path)
     }
 
     private static func fits(_ workspaces: [String: Any], adding changed: [String: Any]) -> Bool {
@@ -216,11 +176,12 @@ public final class HostLayoutWriter: @unchecked Sendable {
             }
             pageWrites.removeAll()
             for host in dirty {
-                guard let draft = work.removeValue(forKey: host) else { continue }
+                guard var draft = work.removeValue(forKey: host) else { continue }
                 let merged = draft.snapshot(hostID: host)
-                if store.write(merged, hostID: host) {
+                if store.write(merged, hostID: host, validatedStat: draft.validatedStat) {
                     writes += 1
                     cleared(host, dirtyWorkspaces[host] ?? [])
+                    draft.validatedStat = nil
                     if let stat = fileStat(for: host) {
                         cached[host] = CachedSnapshot(draft: draft, stat: stat)
                     } else {
@@ -277,6 +238,7 @@ public final class HostLayoutWriter: @unchecked Sendable {
                             continue
                         }
                         draft = cached.removeValue(forKey: host)!.draft
+                        draft.validatedStat = currentStat
                     } else {
                         cached[host] = nil
                         let loaded = Draft(store.record(hostID: host))

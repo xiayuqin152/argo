@@ -260,6 +260,28 @@ final class StateUpgradeTests: XCTestCase {
         XCTAssertTrue(store.apply(hostID: host, writes: [("loom.settings", "{}", 1)]))
     }
 
+    func testPageStateStoreStatCacheAndFastPathUnderBudget() throws {
+        let store = pageStore()
+        XCTAssertTrue(store.apply(hostID: host, writes: [("loom.settings", "{\"termFont\":14}", 10)]))
+        XCTAssertEqual(store.compactions, 0, "under-budget apply skips per-key compaction")
+        let readsAfterFirst = store.diskReads
+        let hitsAfterFirst = store.cacheHits
+
+        // Consecutive batches under budget hit the lstat-validated cache and stay on the fast serialization path.
+        for i in 1...5 {
+            XCTAssertTrue(store.apply(hostID: host, writes: [("loom.closed.ws-\(i)", "[]", Int64(10 + i))]))
+        }
+        XCTAssertEqual(store.diskReads, readsAfterFirst, "consecutive applies must hit lstat cache with zero disk reads")
+        XCTAssertEqual(store.cacheHits, hitsAfterFirst + 5)
+        XCTAssertEqual(store.compactions, 0)
+
+        // External v2 replacement misses the cache and blocks overwrite.
+        let newer = Data("{\"version\":2,\"hostID\":\"\(host.uuidString.lowercased())\",\"keys\":{}}".utf8)
+        try newer.write(to: store.fileURL(host), options: [.atomic])
+        XCTAssertFalse(store.apply(hostID: host, writes: [("loom.settings", "{\"termFont\":20}", 99)]))
+        XCTAssertEqual(store.state(hostID: host), .newer)
+    }
+
     func testWriterAppliesPageStateInOrderBeforeABarrier() throws {
         let layouts = HostLayoutStore(directory: dir.appendingPathComponent("Layouts"))
         let pages = pageStore()

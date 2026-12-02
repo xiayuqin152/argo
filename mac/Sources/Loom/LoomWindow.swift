@@ -83,6 +83,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private let userContentController = WKUserContentController()
     private static let bootstrapMarker = "/* loom-host-layout-bootstrap */"
     private let flushCoordinator = LayoutFlushCoordinator()
+    private let sheetPrompts = SheetPromptQueue<NSApplication.ModalResponse>()
     private var closeFlushPending = false
     private var allowClose = false
     private let overlay = NSVisualEffectView()
@@ -513,6 +514,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// next host list.
     func unbind(_ id: UUID) {
         guard id != hostID, let session = bound.removeValue(forKey: id) else { return }
+        sheetPrompts.abort(tag: id)
         retireApprovalClient(id)
         AttentionCenter.shared.clearVisible(host: id, window: ObjectIdentifier(self))
         browsers.removeValue(forKey: id)?.shutdown()
@@ -695,7 +697,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// Asks before pushing a bundled loomd; the session can outlive the window,
     /// in which case no upgrade prompt is shown and the existing daemon is used.
     private func confirmPtydUpgrade(_ text: String, host id: UUID) async -> Bool {
-        guard let window, !closed else { return false }
+        guard window != nil, !closed else { return false }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "升级会结束「\(hostName(id))」上的终端"
@@ -704,9 +706,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         // K-3/U154: Return must not perform the destructive action.
         alert.addButton(withTitle: "暂不升级")
         alert.addButton(withTitle: "升级")
-        return await withCheckedContinuation { continuation in
-            alert.beginSheetModal(for: window) { continuation.resume(returning: $0 == .alertSecondButtonReturn) }
-        }
+        return await showAlert(alert, host: id) { $0 == .alertSecondButtonReturn }
     }
 
     /// S-1: the dev machine already runs a newer loomd. Pushing this Mac's
@@ -715,7 +715,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// IN-05: the same build from another commit gets the same guarded
     /// dialog with its own wording.
     private func confirmDowngrade(_ skew: LoomdSkew, host id: UUID) async -> Bool {
-        guard let window, !closed else { return false }
+        guard window != nil, !closed else { return false }
         let alert = NSAlert()
         alert.alertStyle = .warning
         let action: String
@@ -736,9 +736,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         alert.addButton(withTitle: action)
         alert.buttons[0].keyEquivalent = "\r"
         alert.buttons[1].keyEquivalent = ""
-        return await withCheckedContinuation { continuation in
-            alert.beginSheetModal(for: window) { continuation.resume(returning: $0 == .alertSecondButtonReturn) }
-        }
+        return await showAlert(alert, host: id) { $0 == .alertSecondButtonReturn }
     }
 
     private func load() {
@@ -1018,6 +1016,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// `HostSessionCenter`; the window detaches in `windowWillClose`.
     func forceClose() {
         allowClose = true
+        sheetPrompts.abortAll(closing: true)
         retentionTimer?.invalidate(); retentionTimer = nil
         window?.close()
     }
@@ -2047,11 +2046,31 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         return await showAlert(alert) == .alertFirstButtonReturn ? field.stringValue : nil
     }
 
-    private func showAlert(_ alert: NSAlert) async -> NSApplication.ModalResponse {
-        guard let window, !closed else { return .cancel }
-        return await withCheckedContinuation { continuation in
-            alert.beginSheetModal(for: window) { continuation.resume(returning: $0) }
-        }
+    private func showAlert(_ alert: NSAlert, host: UUID? = nil) async -> NSApplication.ModalResponse {
+        guard let window, !closed else { return .abort }
+        return await sheetPrompts.run(
+            tag: host,
+            cancelledResponse: .abort,
+            present: { [weak self, weak window] handle in
+                guard let self, !self.closed, let window else {
+                    handle.finish(.abort)
+                    return
+                }
+                alert.beginSheetModal(for: window) { response in
+                    MainActor.assumeIsolated { handle.finish(response) }
+                }
+            },
+            dismiss: { [weak window, weak alert] in
+                guard let sheet = alert?.window else { return }
+                if let parent = sheet.sheetParent ?? window {
+                    parent.endSheet(sheet, returnCode: .abort)
+                }
+            }
+        )
+    }
+
+    private func showAlert<T>(_ alert: NSAlert, host: UUID? = nil, transform: (NSApplication.ModalResponse) -> T) async -> T {
+        transform(await showAlert(alert, host: host))
     }
 
     // MARK: NSWindowDelegate
@@ -2123,6 +2142,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     func windowWillClose(_ notification: Notification) {
         closed = true
+        sheetPrompts.abortAll(closing: true)
         retireApprovalDocument()
         KeepAwakeCenter.shared.detach(self)
         retainedHidden = false

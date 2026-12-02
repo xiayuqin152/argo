@@ -106,6 +106,32 @@ final class BrowserDarkModeTests: XCTestCase {
         defaults.set("site", forKey: "loom.browser.dark.mode")
         XCTAssertEqual(BrowserDarkModeSettings(defaults: defaults).configuration.mode, .site)
     }
+
+    func testNeedsApplyTargetsOnlyAffectedTabs() {
+        let a = URL(string: "https://a.example/page")
+        let b = URL(string: "https://b.example/page")
+        let darkAll = BrowserDarkModeConfiguration(mode: .dark, appearance: .dark, excludedSites: [])
+        let darkExceptA = BrowserDarkModeConfiguration(mode: .dark, appearance: .dark, excludedSites: ["a.example"])
+        let lightApp = BrowserDarkModeConfiguration(mode: .app, appearance: .light, excludedSites: [])
+
+        // Adding a single-site exception only affects tabs on that host.
+        XCTAssertTrue(darkExceptA.needsApply(for: a, after: darkAll))
+        XCTAssertFalse(darkExceptA.needsApply(for: b, after: darkAll))
+
+        // Removing that exception only affects tabs on that host.
+        XCTAssertTrue(darkAll.needsApply(for: a, after: darkExceptA))
+        XCTAssertFalse(darkAll.needsApply(for: b, after: darkExceptA))
+
+        // Turning darkening off globally disables previously darkened hosts and nil-URL views, skipping already-excluded hosts.
+        XCTAssertFalse(lightApp.needsApply(for: a, after: darkExceptA))
+        XCTAssertTrue(lightApp.needsApply(for: b, after: darkExceptA))
+        XCTAssertTrue(lightApp.needsApply(for: nil, after: darkExceptA))
+
+        // Turning darkening on globally applies only to non-excluded HTTP(S) hosts.
+        XCTAssertFalse(darkExceptA.needsApply(for: a, after: lightApp))
+        XCTAssertTrue(darkExceptA.needsApply(for: b, after: lightApp))
+        XCTAssertFalse(darkExceptA.needsApply(for: nil, after: lightApp))
+    }
 }
 
 /// AppKit call sites are source-checked on Linux and cross-compiled by tc.sh.
@@ -115,7 +141,8 @@ final class BrowserDarkModeWiringTests: XCTestCase {
         for needle in ["WKContentWorld.world(name: \"loom-dark-mode\")", "injectionTime: .atDocumentStart",
                        "forMainFrameOnly: true", "BrowserResources.darkReader", "BrowserResources.darkDetector",
                        "BrowserResources.darkMode", "globalThis.__argoDarkMode?.set", "if persist { settings.configuration = next }",
-                       "next.rendersAs(configuration)"] {
+                       "next.rendersAs(configuration)", "guard configuration.darkens else",
+                       "private static let libraryScript: WKUserScript?", "next.needsApply(for: view.url, after: previous)"] {
             XCTAssertTrue(dark.contains(needle), needle)
         }
         XCTAssertFalse(dark.contains("agentWorld"))

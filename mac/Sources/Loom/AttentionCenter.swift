@@ -12,7 +12,7 @@ struct AttentionFailedReply: Identifiable {
 /// Menu bar, Dock, notification actions and the fixed global shortcut share
 /// the same host-qualified targets and message-delivery client.
 @MainActor
-final class AttentionCenter: NSObject, ObservableObject {
+final class AttentionCenter: NSObject, ObservableObject, NSPopoverDelegate {
     static let shared = AttentionCenter()
     private(set) var hosts: [UUID: AttentionHost] = [:]
     private var cursor = AttentionCursor()
@@ -25,7 +25,22 @@ final class AttentionCenter: NSObject, ObservableObject {
     private(set) var sending = Set<String>()
     private(set) var notes: [String: String] = [:]
     private(set) var failures: [String: AttentionFailedReply] = [:]
-    @Published var drafts: [String: String] = [:]
+    /// Not `@Published`: typing in AttentionQuestionRow edits row-local `@State`
+    /// while mirroring here so keystrokes never broadcast `objectWillChange`.
+    var drafts: [String: String] = [:]
+    /// Bumped only on external draft updates (`argo://attention` reply link / discard).
+    private(set) var draftRevision: Int = 0
+    // Derived snapshots rebuilt once per `update()` so menu bar and panel reads are O(1).
+    private var cachedOrderedHosts: [AttentionHost]?
+    private var cachedAgentsByHost: [UUID: [String: AttentionAgent]] = [:]
+    private var cachedNameTagsByHost: [UUID: [String: String]] = [:]
+    private var cachedEntries: [AttentionEntry] = []
+    private var cachedWaitingCount = 0
+    private var cachedQueue: [AttentionTarget] = []
+    private var cachedErrors = 0
+    private var cachedUpstream: [AttentionUpstreamHint] = []
+    private var cachedStuck: [StuckAgent] = []
+    private var cachedDetachedFailures: [AttentionFailedReply] = []
     /// Notification state per host, owned here rather than by AttentionHost:
     /// a reconnect, a loomd restart or an exhausted stream rebuilds the host
     /// monitor but must not reset pending/delivered notices (N-1). It is
@@ -54,19 +69,16 @@ final class AttentionCenter: NSObject, ObservableObject {
     /// The panel, 「下一个」 and the counts list hosts in the saved host order,
     /// like the menu bar (review L4).
     var orderedHosts: [AttentionHost] {
-        MenuBarState.ordered(Array(hosts.values), id: \.id, name: \.name,
-                             savedOrder: HostStore.shared.hosts.map(\.id))
+        if let cachedOrderedHosts { return cachedOrderedHosts }
+        return MenuBarState.ordered(Array(hosts.values), id: \.id, name: \.name,
+                                    savedOrder: HostStore.shared.hosts.map(\.id))
     }
     /// FT129-03: a warm prompt cache that expires first comes first, so the
     /// panel and the shortcut reach it before it goes cold.
-    var entries: [AttentionEntry] {
-        let all = orderedHosts.filter(\.online).flatMap { host in
-            (host.snapshot?.waiting ?? []).filter(\.needsReminder).map { AttentionEntry(host: host.id, hostName: host.name, question: $0) }
-        }
-        return CacheSoon.ordered(all, expiry: { CacheSoon.date(self.agent($0)?.cacheExpiresAt) }, now: Date())
-    }
+    var entries: [AttentionEntry] { cachedEntries }
     private func agent(_ entry: AttentionEntry) -> AttentionAgent? {
-        hosts[entry.host]?.snapshot?.agents?.first { $0.run == entry.question.run }
+        cachedAgentsByHost[entry.host]?[entry.question.run]
+            ?? hosts[entry.host]?.snapshot?.agents?.first { $0.run == entry.question.run }
     }
     /// 「缓存 N 分」 while the entry's cache goes cold within five minutes.
     func cacheHint(_ entry: AttentionEntry, now: Date) -> String {
@@ -80,35 +92,82 @@ final class AttentionCenter: NSObject, ObservableObject {
         guard let ttl = agent(entry)?.cacheTTLSeconds else { return "在提示缓存过期前回复，这一问直接读缓存" }
         return "按最后一条 assistant usage 时间 + \(ttl == 3600 ? "1 小时（有 1h 写入）" : "5 分钟（无 1h 写入）")估算；重读量是最近一次输入 token，含缓存读写、不含输出。混合档位、服务端提前清除及未落盘请求可能使实际过期时间不同。"
     }
-    var waiting: Int { Set(entries.map { $0.target.id }).count }
+    var waiting: Int { cachedWaitingCount }
     /// D81: the one queue across every connected host (LoomKit AttentionQueue).
-    var queue: [AttentionTarget] {
-        AttentionQueue.order(orderedHosts.filter(\.online).map {
-            ($0.id, settingsStore.settings(for: $0.id).asking, $0.snapshot?.agents ?? [])
-        }, now: Date())
-    }
+    var queue: [AttentionTarget] { cachedQueue }
     /// FT67-02: the suffix that tells this entry's Agent from a same-titled one
     /// in its workspace ("" when the title is unique).
     func nameTag(_ entry: AttentionEntry) -> String {
-        AgentNameTags.tags(for: hosts[entry.host]?.snapshot?.agents ?? [])[entry.question.run] ?? ""
+        cachedNameTagsByHost[entry.host]?[entry.question.run] ?? ""
     }
-    var errors: Int { orderedHosts.filter(\.online).reduce(0) { $0 + ($1.snapshot?.errors ?? 0) } }
+    var errors: Int { cachedErrors }
     /// One merged upstream-health line per online host, shown above questions.
     /// The host id/name stay attached so identical texts from two hosts remain
     /// distinct rows and name the machine they came from.
-    var upstream: [AttentionUpstreamHint] {
-        orderedHosts.filter(\.online).compactMap { host in
-            guard let text = host.snapshot?.upstream?.text else { return nil }
-            return AttentionUpstreamHint(hostID: host.id, hostName: host.name, text: text)
-        }
-    }
+    var upstream: [AttentionUpstreamHint] { cachedUpstream }
     /// EX1-03: suspected stuck runs of the online hosts, listed only.
-    var stuck: [StuckAgent] {
-        StuckAgents.list(orderedHosts.filter(\.online).map { ($0.id, $0.name, $0.snapshot?.agents ?? []) })
+    var stuck: [StuckAgent] { cachedStuck }
+    var detachedFailures: [AttentionFailedReply] { cachedDetachedFailures }
+
+    private func computeQueue(now: Date) -> [AttentionTarget] {
+        AttentionQueue.order(orderedHosts.filter(\.online).map {
+            ($0.id, settingsStore.settings(for: $0.id).asking, $0.snapshot?.agents ?? [])
+        }, now: now)
     }
-    var detachedFailures: [AttentionFailedReply] {
-        let visible = Set(entries.map(\.id))
-        return failures.values.filter { !visible.contains($0.id) }.sorted { $0.id < $1.id }
+
+    private func rebuildDerived(now: Date = Date()) {
+        cachedOrderedHosts = nil
+        let ordered = orderedHosts
+        cachedOrderedHosts = ordered
+        let onlineHosts = ordered.filter(\.online)
+
+        var agentsByHost: [UUID: [String: AttentionAgent]] = [:]
+        var nameTagsByHost: [UUID: [String: String]] = [:]
+        var allEntries: [AttentionEntry] = []
+        var totalErrors = 0
+        var upstreamHints: [AttentionUpstreamHint] = []
+        var queueInput: [(UUID, Bool, [AttentionAgent])] = []
+        agentsByHost.reserveCapacity(onlineHosts.count)
+        nameTagsByHost.reserveCapacity(onlineHosts.count)
+        queueInput.reserveCapacity(onlineHosts.count)
+
+        for host in onlineHosts {
+            let agents = host.snapshot?.agents ?? []
+            if !agents.isEmpty {
+                var byRun: [String: AttentionAgent] = [:]
+                byRun.reserveCapacity(agents.count)
+                for a in agents where byRun[a.run] == nil { byRun[a.run] = a }
+                agentsByHost[host.id] = byRun
+                nameTagsByHost[host.id] = AgentNameTags.tags(for: agents)
+            }
+            for q in host.snapshot?.waiting ?? [] where q.needsReminder {
+                allEntries.append(AttentionEntry(host: host.id, hostName: host.name, question: q))
+            }
+            totalErrors += host.snapshot?.errors ?? 0
+            if let text = host.snapshot?.upstream?.text {
+                upstreamHints.append(AttentionUpstreamHint(hostID: host.id, hostName: host.name, text: text))
+            }
+            queueInput.append((host.id, settingsStore.settings(for: host.id).asking, agents))
+        }
+
+        cachedAgentsByHost = agentsByHost
+        cachedNameTagsByHost = nameTagsByHost
+        let sortedEntries = CacheSoon.ordered(allEntries, expiry: {
+            CacheSoon.date(agentsByHost[$0.host]?[$0.question.run]?.cacheExpiresAt)
+        }, now: now)
+        cachedEntries = sortedEntries
+        cachedWaitingCount = Set(sortedEntries.map { $0.target.id }).count
+        cachedQueue = AttentionQueue.order(queueInput, now: now)
+        cachedErrors = totalErrors
+        cachedUpstream = upstreamHints
+        cachedStuck = StuckAgents.list(orderedHosts.filter(\.online).map { ($0.id, $0.name, $0.snapshot?.agents ?? []) })
+        let visible = Set(sortedEntries.map(\.id))
+        cachedDetachedFailures = failures.values.filter { !visible.contains($0.id) }.sorted { $0.id < $1.id }
+    }
+
+    func hostsOrderChanged() {
+        rebuildDerived()
+        if popover?.isShown == true { objectWillChange.send() }
     }
 
     func start() {
@@ -126,6 +185,16 @@ final class AttentionCenter: NSObject, ObservableObject {
         tickTasks = [:]
         hosts.values.forEach { $0.stop() }
         hosts = [:]
+        cachedOrderedHosts = nil
+        cachedAgentsByHost = [:]
+        cachedNameTagsByHost = [:]
+        cachedEntries = []
+        cachedWaitingCount = 0
+        cachedQueue = []
+        cachedErrors = 0
+        cachedUpstream = []
+        cachedStuck = []
+        cachedDetachedFailures = []
         visibleByWindow = [:]
         visibleTerminalsByWindow = [:]
         popover?.close(); popover = nil
@@ -173,6 +242,7 @@ final class AttentionCenter: NSObject, ObservableObject {
     func setNotificationSettings(_ settings: AgentNotificationSettings, host: UUID) {
         guard settings != settingsStore.settings(for: host) else { return }
         settingsStore.set(settings, for: host)
+        update()
         // A newly enabled switch applies on the next fresh snapshot; never
         // release suppressed notices from a cached one.
         hosts[host]?.refreshSnapshot()
@@ -231,7 +301,9 @@ final class AttentionCenter: NSObject, ObservableObject {
     /// no stored value adopts them. The shell's value is returned for display.
     @discardableResult
     func adoptNotificationSettings(_ proposed: AgentNotificationSettings, host: UUID) -> AgentNotificationSettings {
+        let had = settingsStore.hasValue(for: host)
         let settings = settingsStore.adopt(proposed, for: host)
+        if !had { update() }
         hosts[host]?.refreshSnapshot()
         return settings
     }
@@ -292,6 +364,7 @@ final class AttentionCenter: NSObject, ObservableObject {
         settingsStore.remove(host: host)
         visibleByWindow.removeValue(forKey: host)
         visibleTerminalsByWindow.removeValue(forKey: host)
+        update()
     }
 
     func disconnect(_ host: UUID) {
@@ -308,12 +381,15 @@ final class AttentionCenter: NSObject, ObservableObject {
     }
 
     func update() {
-        objectWillChange.send()
-        for host in orderedHosts where host.supported {
-            // Questions, turns ending with one and unseen unexpected ends
-            // (FT79-01, FT74-01); errors on their own.
-            let waiting = host.snapshot?.needsYouRuns(asking: settingsStore.settings(for: host.id).asking) ?? 0
-            Overview.shared.update(host.id, waiting: waiting, error: host.snapshot?.errors ?? 0)
+        rebuildDerived()
+        if popover?.isShown == true { objectWillChange.send() }
+        Overview.shared.batch(notify: false) {
+            for host in orderedHosts where host.supported {
+                // Questions, turns ending with one and unseen unexpected ends
+                // (FT79-01, FT74-01); errors on their own.
+                let waiting = host.snapshot?.needsYouRuns(asking: settingsStore.settings(for: host.id).asking) ?? 0
+                Overview.shared.update(host.id, waiting: waiting, error: host.snapshot?.errors ?? 0)
+            }
         }
         Overview.shared.refreshDock()
         let queue = self.queue
@@ -331,10 +407,16 @@ final class AttentionCenter: NSObject, ObservableObject {
     func showPanel() { onShowPanel?() }
 
     private func ensurePopover() -> NSPopover {
-        if let popover { return popover }
+        if let popover {
+            if popover.contentViewController == nil {
+                popover.contentViewController = NSHostingController(rootView: AttentionPanel(center: self))
+            }
+            return popover
+        }
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = false
+        popover.delegate = self
         popover.contentViewController = NSHostingController(rootView: AttentionPanel(center: self))
         self.popover = popover
         return popover
@@ -342,16 +424,24 @@ final class AttentionCenter: NSObject, ObservableObject {
 
     func showPanel(relativeTo button: NSStatusBarButton) {
         guard started else { return }
+        rebuildDerived()
         let popover = ensurePopover()
         NSApp.activate(ignoringOtherApps: true)
         if !popover.isShown { popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
         popover.contentViewController?.view.window?.makeKey()
     }
 
+    func popoverDidClose(_ notification: Notification) {
+        // Release the hosted SwiftUI view tree while closed so TimelineView timers
+        // and ObservableObject observation do not run in the background.
+        popover?.contentViewController = nil
+    }
+
     /// `current` is the target id of the Agent the asking page shows; `from`
     /// that page's host. ⌃⌥Space and the panel pass neither and activate.
     func focusNext(current: String? = nil, from host: UUID? = nil, activate: Bool = true) {
-        let queue = self.queue
+        let queue = computeQueue(now: Date())
+        cachedQueue = queue
         navigationError = nil
         popover?.close()
         // FT62-04: all handled after a walk that started in another App:
@@ -367,7 +457,8 @@ final class AttentionCenter: NSObject, ObservableObject {
     }
 
     private func isWaiting(_ target: AttentionTarget) -> Bool {
-        hosts[target.host]?.snapshot?.agents?.first { $0.run == target.run }?.state == "waiting"
+        if let a = cachedAgentsByHost[target.host]?[target.run] { return a.state == "waiting" }
+        return hosts[target.host]?.snapshot?.agents?.first { $0.run == target.run }?.state == "waiting"
     }
 
     /// The App in front before Argo is brought forward; nil when it is Argo.
@@ -426,7 +517,7 @@ final class AttentionCenter: NSObject, ObservableObject {
                     // BG237-01: read the draft now, after the wait; the user
                     // may have typed in the panel meanwhile.
                     let fill = AttentionShortcuts.fill(draft: drafts[entry.id], linkText: text)
-                    if let draft = fill.draft { drafts[entry.id] = draft }
+                    if let draft = fill.draft { drafts[entry.id] = draft; draftRevision &+= 1 }
                     if let note = fill.note { notes[entry.id] = note }
                     navigationError = nil
                     update()
@@ -438,7 +529,7 @@ final class AttentionCenter: NSObject, ObservableObject {
         }
     }
 
-    func discard(_ id: String) { failures.removeValue(forKey: id); notes.removeValue(forKey: id); drafts.removeValue(forKey: id); update() }
+    func discard(_ id: String) { failures.removeValue(forKey: id); notes.removeValue(forKey: id); drafts.removeValue(forKey: id); draftRevision &+= 1; update() }
 
     /// Text is preserved on failure. Notification replies may launch the app
     /// before the host is ready; allow its normal connection to finish first.

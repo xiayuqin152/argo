@@ -34,8 +34,40 @@ enum AX {
         return value
     }
 
-    static func string(_ element: AXUIElement, _ attribute: String) -> String? {
-        guard let value = raw(element, attribute) else { return nil }
+    /// Reads multiple attributes in ONE cross-process AX Mach IPC.
+    /// Unsupported/missing attributes return `AXValue` sentinels of type `.axError`
+    /// (or `kCFNull`) which are decoded to `nil` while preserving slot positions.
+    static func multiple(_ element: AXUIElement, _ attributes: [String]) -> [CFTypeRef?]? {
+        var rawValues: CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(
+            element,
+            attributes as CFArray,
+            AXCopyMultipleAttributeOptions(rawValue: 0),
+            &rawValues
+        )
+        guard status == .success, let array = rawValues else { return nil }
+        let count = CFArrayGetCount(array)
+        return MacCapAXBatchValues.decode(
+            count: count,
+            expectedCount: attributes.count,
+            valueAt: { i in
+                guard let ptr = CFArrayGetValueAtIndex(array, i) else { return nil }
+                return Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue()
+            },
+            isSentinel: { isErrorSentinel($0) }
+        )
+    }
+
+    static func isErrorSentinel(_ value: CFTypeRef) -> Bool {
+        if CFGetTypeID(value) == CFNullGetTypeID() { return true }
+        if CFGetTypeID(value) == AXValueGetTypeID() {
+            return AXValueGetType(value as! AXValue) == .axError
+        }
+        return false
+    }
+
+    static func decodeString(_ value: CFTypeRef?) -> String? {
+        guard let value else { return nil }
         if CFGetTypeID(value) == CFStringGetTypeID(), let text = value as? String {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
@@ -44,22 +76,56 @@ enum AX {
         return nil
     }
 
-    static func bool(_ element: AXUIElement, _ attribute: String) -> Bool? {
-        raw(element, attribute) as? Bool
+    static func decodeBool(_ value: CFTypeRef?) -> Bool? {
+        value as? Bool
     }
 
-    static func number(_ element: AXUIElement, _ attribute: String) -> NSNumber? {
-        raw(element, attribute) as? NSNumber
+    static func decodeNumber(_ value: CFTypeRef?) -> NSNumber? {
+        value as? NSNumber
     }
 
-    static func element(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
-        guard let value = raw(element, attribute), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    static func decodeElement(_ value: CFTypeRef?) -> AXUIElement? {
+        guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return (value as! AXUIElement)
     }
 
-    static func elements(_ element: AXUIElement, _ attribute: String) -> [AXUIElement] {
-        guard let value = raw(element, attribute), CFGetTypeID(value) == CFArrayGetTypeID() else { return [] }
+    static func decodeElements(_ value: CFTypeRef?) -> [AXUIElement] {
+        guard let value, CFGetTypeID(value) == CFArrayGetTypeID() else { return [] }
         return (value as? [AXUIElement]) ?? []
+    }
+
+    static func decodeFrame(position: CFTypeRef?, size: CFTypeRef?) -> CGRect? {
+        guard let p = position, let s = size,
+              CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+        var point = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(p as! AXValue, .cgPoint, &point), AXValueGetValue(s as! AXValue, .cgSize, &sz) else { return nil }
+        return CGRect(origin: point, size: sz)
+    }
+
+    static func decodeValueText(_ value: CFTypeRef?) -> String? {
+        if let text = decodeString(value) { return text }
+        return decodeNumber(value)?.stringValue
+    }
+
+    static func string(_ element: AXUIElement, _ attribute: String) -> String? {
+        decodeString(raw(element, attribute))
+    }
+
+    static func bool(_ element: AXUIElement, _ attribute: String) -> Bool? {
+        decodeBool(raw(element, attribute))
+    }
+
+    static func number(_ element: AXUIElement, _ attribute: String) -> NSNumber? {
+        decodeNumber(raw(element, attribute))
+    }
+
+    static func element(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+        decodeElement(raw(element, attribute))
+    }
+
+    static func elements(_ element: AXUIElement, _ attribute: String) -> [AXUIElement] {
+        decodeElements(raw(element, attribute))
     }
 
     static func actions(_ element: AXUIElement) -> [String] {
@@ -80,19 +146,20 @@ enum AX {
 
     /// Frame in global screen coordinates (top-left origin, like CGWindow bounds).
     static func frame(_ element: AXUIElement) -> CGRect? {
-        guard let p = raw(element, kAXPositionAttribute), let s = raw(element, kAXSizeAttribute),
-              CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
-        var point = CGPoint.zero
-        var size = CGSize.zero
-        guard AXValueGetValue(p as! AXValue, .cgPoint, &point), AXValueGetValue(s as! AXValue, .cgSize, &size) else { return nil }
-        return CGRect(origin: point, size: size)
+        if let values = multiple(element, [kAXPositionAttribute, kAXSizeAttribute]) {
+            return decodeFrame(position: values[0], size: values[1])
+        }
+        return decodeFrame(position: raw(element, kAXPositionAttribute), size: raw(element, kAXSizeAttribute))
     }
 
     static func role(_ element: AXUIElement) -> String { string(element, kAXRoleAttribute) ?? "AXUnknown" }
 
     /// Password fields: never read, never typed into.
     static func isSecure(_ element: AXUIElement) -> Bool {
-        role(element) == "AXSecureTextField" || string(element, kAXSubroleAttribute) == "AXSecureTextField"
+        if let values = multiple(element, [kAXRoleAttribute, kAXSubroleAttribute]) {
+            return decodeString(values[0]) == "AXSecureTextField" || decodeString(values[1]) == "AXSecureTextField"
+        }
+        return role(element) == "AXSecureTextField" || string(element, kAXSubroleAttribute) == "AXSecureTextField"
     }
 
     static func focused(app pid: pid_t) -> AXUIElement? {
@@ -155,7 +222,7 @@ final class AXRefStore: @unchecked Sendable {
 
 /// Windows and apps, from CGWindowList and NSWorkspace (no focus change).
 enum MacCapWindows {
-    struct Info {
+    struct Info: Sendable {
         let id: CGWindowID
         let pid: pid_t
         let owner: String
@@ -171,26 +238,50 @@ enum MacCapWindows {
         }
     }
 
+    private final class WindowHintCache: @unchecked Sendable {
+        static let shared = WindowHintCache()
+        private let lock = NSLock()
+        private var byPid: [pid_t: Info] = [:]
+
+        func get(pid: pid_t) -> Info? {
+            lock.lock(); defer { lock.unlock() }
+            return byPid[pid]
+        }
+
+        func set(_ info: Info) {
+            lock.lock()
+            byPid[info.pid] = info
+            lock.unlock()
+        }
+    }
+
+    private static func parseWindowInfo(_ info: [String: Any], pids: Set<pid_t>? = nil) -> Info? {
+        guard (info[kCGWindowLayer as String] as? Int) == 0,
+              let id = info[kCGWindowNumber as String] as? Int,
+              let pid = info[kCGWindowOwnerPID as String] as? Int,
+              pids?.contains(pid_t(pid)) ?? true,
+              let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+              bounds.width >= 40, bounds.height >= 40 else { return nil }
+        let title = (info[kCGWindowName as String] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return Info(id: CGWindowID(id), pid: pid_t(pid), owner: info[kCGWindowOwnerName as String] as? String ?? "",
+                    title: title, bounds: bounds, onScreen: (info[kCGWindowIsOnscreen as String] as? Bool) ?? false)
+    }
+
     static func list(all: Bool, pids: Set<pid_t>? = nil) -> [Info] {
         let options: CGWindowListOption = all ? [.optionAll, .excludeDesktopElements] : [.optionOnScreenOnly, .excludeDesktopElements]
         guard let raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return [] }
         // Reading includes Argo's own windows. Self-targeted input is denied
         // separately by MacCapBackgroundPolicy.authorizeTarget.
-        return raw.compactMap { info in
-            guard (info[kCGWindowLayer as String] as? Int) == 0,
-                  let id = info[kCGWindowNumber as String] as? Int,
-                  let pid = info[kCGWindowOwnerPID as String] as? Int,
-                  pids?.contains(pid_t(pid)) ?? true,
-                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-                  bounds.width >= 40, bounds.height >= 40 else { return nil }
-            let title = (info[kCGWindowName as String] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            return Info(id: CGWindowID(id), pid: pid_t(pid), owner: info[kCGWindowOwnerName as String] as? String ?? "",
-                        title: title, bounds: bounds, onScreen: (info[kCGWindowIsOnscreen as String] as? Bool) ?? false)
-        }
+        return raw.compactMap { parseWindowInfo($0, pids: pids) }
     }
 
-    static func window(_ id: CGWindowID) -> Info? { list(all: true).first { $0.id == id } }
+    static func window(_ id: CGWindowID) -> Info? {
+        guard id != kCGNullWindowID,
+              let raw = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]],
+              let first = raw.first else { return nil }
+        return parseWindowInfo(first)
+    }
 
     static func apps() -> [[String: Any]] {
         NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.map { app in
@@ -212,28 +303,52 @@ enum MacCapWindows {
         throw MacCapError(.notFound, "没有正在运行的 App：\(query)")
     }
 
+    private static func windowFrameAndTitle(_ window: AXUIElement) -> (frame: CGRect, title: String?)? {
+        if let values = AX.multiple(window, [kAXPositionAttribute, kAXSizeAttribute, kAXTitleAttribute]) {
+            guard let frame = AX.decodeFrame(position: values[0], size: values[1]) else { return nil }
+            return (frame, AX.decodeString(values[2]))
+        }
+        guard let frame = AX.frame(window) else { return nil }
+        return (frame, AX.string(window, kAXTitleAttribute))
+    }
+
     /// The AX window that is the CG window `info`: same frame (and title when
     /// several match). AX has no public window-number attribute.
     static func axWindow(for info: Info) -> AXUIElement? {
-        let candidates = AX.elements(AX.app(info.pid), kAXWindowsAttribute).filter { window in
-            guard let frame = AX.frame(window) else { return false }
-            return abs(frame.minX - info.bounds.minX) <= 2 && abs(frame.minY - info.bounds.minY) <= 2
-                && abs(frame.width - info.bounds.width) <= 2 && abs(frame.height - info.bounds.height) <= 2
+        let candidates: [(element: AXUIElement, title: String?)] = AX.elements(AX.app(info.pid), kAXWindowsAttribute).compactMap { window in
+            guard let meta = windowFrameAndTitle(window),
+                  MacCapWindowMatch.frameMatches(meta.frame, info.bounds) else { return nil }
+            return (window, meta.title)
         }
-        return MacCapWindowMatch.unique(candidates, expectedTitle: info.title) {
-            AX.string($0, kAXTitleAttribute)
+        guard let matched = MacCapWindowMatch.unique(candidates, expectedTitle: info.title, title: { $0.title }) else {
+            return nil
         }
+        WindowHintCache.shared.set(info)
+        return matched.element
     }
 
-    /// The CG window id of an AX window (by frame), for screenshots.
+    /// The CG window id of an AX window (by frame), for screenshots and focus checks.
     static func cgWindow(for window: AXUIElement, pid: pid_t) -> Info? {
-        guard let frame = AX.frame(window) else { return nil }
-        let title = AX.string(window, kAXTitleAttribute)
-        let matches = list(all: true).filter { info in
-            info.pid == pid && abs(frame.minX - info.bounds.minX) <= 2 && abs(frame.minY - info.bounds.minY) <= 2
-                && abs(frame.width - info.bounds.width) <= 2 && abs(frame.height - info.bounds.height) <= 2
+        guard let meta = windowFrameAndTitle(window) else { return nil }
+        // Fast path: verify the previously uniquely matched CGWindowID for this pid
+        // via a single-window `.optionIncludingWindow` query instead of scanning all macOS windows.
+        if let hint = WindowHintCache.shared.get(pid: pid),
+           MacCapWindowMatch.matchesHint(pid: pid, frame: meta.frame, title: meta.title,
+                                         candidatePid: hint.pid, candidateBounds: hint.bounds, candidateTitle: hint.title),
+           let live = Self.window(hint.id),
+           MacCapWindowMatch.matchesHint(pid: pid, frame: meta.frame, title: meta.title,
+                                         candidatePid: live.pid, candidateBounds: live.bounds, candidateTitle: live.title) {
+            WindowHintCache.shared.set(live)
+            return live
         }
-        return MacCapWindowMatch.unique(matches, expectedTitle: title) { $0.title }
+        let matches = list(all: true, pids: [pid]).filter { info in
+            MacCapWindowMatch.frameMatches(meta.frame, info.bounds)
+        }
+        guard let matched = MacCapWindowMatch.unique(matches, expectedTitle: meta.title, title: { $0.title }) else {
+            return nil
+        }
+        if matches.count == 1 { WindowHintCache.shared.set(matched) }
+        return matched
     }
 }
 
@@ -250,6 +365,18 @@ final class AXTreeRenderer {
     private let origin: CGPoint
 
     static let meaningfulActions: Set<String> = ["AXPress", "AXConfirm", "AXPick", "AXOpen", "AXIncrement", "AXDecrement", "AXShowMenu", "AXCancel"]
+    private static let nodeAttributes: [String] = [
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        kAXTitleAttribute,
+        kAXDescriptionAttribute,
+        kAXValueAttribute,
+        kAXChildrenAttribute,
+        kAXPositionAttribute,
+        kAXSizeAttribute,
+        kAXEnabledAttribute,
+        kAXFocusedAttribute,
+    ]
 
     init(refs: AXRefStore, pid: pid_t, window: CGWindowID?, origin: CGPoint, maxNodes: Int, maxDepth: Int) {
         self.refs = refs
@@ -263,12 +390,41 @@ final class AXTreeRenderer {
     func render(_ element: AXUIElement, depth: Int = 0, ancestors: [AXUIElement] = []) {
         guard count < maxNodes, depth < maxDepth else { truncated = true; return }
         guard !ancestors.contains(where: { CFEqual($0, element) }) else { return }
-        let role = AX.role(element)
-        let children = AX.elements(element, kAXChildrenAttribute)
-        let title = AX.string(element, kAXTitleAttribute)
-        let label = AX.string(element, kAXDescriptionAttribute)
-        let secure = AX.isSecure(element)
-        let value = secure ? "[已隐藏]" : valueText(element)
+
+        let role: String
+        let subrole: String?
+        let title: String?
+        let label: String?
+        let rawValue: CFTypeRef?
+        let children: [AXUIElement]
+        let frame: CGRect?
+        let enabled: Bool?
+        let focused: Bool?
+
+        if let values = AX.multiple(element, Self.nodeAttributes) {
+            role = AX.decodeString(values[0]) ?? "AXUnknown"
+            subrole = AX.decodeString(values[1])
+            title = AX.decodeString(values[2])
+            label = AX.decodeString(values[3])
+            rawValue = values[4]
+            children = AX.decodeElements(values[5])
+            frame = AX.decodeFrame(position: values[6], size: values[7])
+            enabled = AX.decodeBool(values[8])
+            focused = AX.decodeBool(values[9])
+        } else {
+            role = AX.role(element)
+            subrole = AX.string(element, kAXSubroleAttribute)
+            title = AX.string(element, kAXTitleAttribute)
+            label = AX.string(element, kAXDescriptionAttribute)
+            rawValue = AX.raw(element, kAXValueAttribute)
+            children = AX.elements(element, kAXChildrenAttribute)
+            frame = AX.frame(element)
+            enabled = AX.bool(element, kAXEnabledAttribute)
+            focused = AX.bool(element, kAXFocusedAttribute)
+        }
+
+        let secure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
+        let value = secure ? "[已隐藏]" : AX.decodeValueText(rawValue)
         let actions = AX.actions(element).filter { Self.meaningfulActions.contains($0) }
         let settable = !secure && AX.settable(element, kAXValueAttribute)
         let name = title ?? label
@@ -282,22 +438,17 @@ final class AXTreeRenderer {
         var line = String(repeating: "  ", count: depth) + "[\(ref)] \(role)"
         if let name { line += " \"\(clip(name, 120))\"" }
         if let value { line += " value=\"\(clip(value, 200))\"" }
-        if let frame = AX.frame(element) {
+        if let frame {
             line += MacCapAXFrame.windowRelative(frame, origin: origin).map { " " + $0 } ?? " @坐标无效"
         }
         var traits: [String] = actions
         if settable { traits.append("settable") }
         if secure { traits.append("secure") }
-        if AX.bool(element, kAXEnabledAttribute) == false { traits.append("disabled") }
-        if AX.bool(element, kAXFocusedAttribute) == true { traits.append("focused") }
+        if enabled == false { traits.append("disabled") }
+        if focused == true { traits.append("focused") }
         if !traits.isEmpty { line += " (" + traits.joined(separator: ",") + ")" }
         lines.append(line)
         for child in children { render(child, depth: depth + 1, ancestors: ancestors + [element]) }
-    }
-
-    private func valueText(_ element: AXUIElement) -> String? {
-        if let text = AX.string(element, kAXValueAttribute) { return text }
-        return AX.number(element, kAXValueAttribute)?.stringValue
     }
 
     private func clip(_ text: String, _ limit: Int) -> String {

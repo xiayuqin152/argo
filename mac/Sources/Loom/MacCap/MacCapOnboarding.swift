@@ -43,6 +43,8 @@ enum MacCapOnboarding {
 }
 
 enum MacCapPermissions {
+    static let didChangeNotification = Notification.Name("Loom.MacCapPermissions.didChange")
+
     static var accessibility: Bool { AXIsProcessTrusted() }
     static var screenRecording: Bool { CGPreflightScreenCaptureAccess() }
 
@@ -92,8 +94,13 @@ private struct OnboardingView: View {
         .padding(20)
         .frame(width: 520)
         .onReceive(poll) { _ in
-            accessibility = MacCapPermissions.accessibility
-            screen = MacCapPermissions.screenRecording
+            let nextAX = MacCapPermissions.accessibility
+            let nextSR = MacCapPermissions.screenRecording
+            if nextAX != accessibility || nextSR != screen {
+                accessibility = nextAX
+                screen = nextSR
+                NotificationCenter.default.post(name: MacCapPermissions.didChangeNotification, object: nil)
+            }
         }
     }
 

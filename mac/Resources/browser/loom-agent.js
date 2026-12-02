@@ -248,11 +248,12 @@
     return { el, key: info.key, ref: id, s: scriptFor(win) };
   }
 
-  function rememberLocator(ref, el, root, fallback, overwrite = false) {
+  function rememberLocator(ref, el, root, fallback, overwrite = false, knownName) {
     const info = refInfo.get(ref);
     if (!info || (info.locator && !overwrite)) return;
     const s = scriptFor(el.ownerDocument.defaultView);
-    const role = s.utils.getAriaRole(el), name = s.utils.getElementAccessibleName(el, false);
+    const role = s.utils.getAriaRole(el);
+    const name = !role ? '' : knownName !== undefined ? knownName : s.utils.getElementAccessibleName(el, false);
     const query = fallback?.testId ? { testId: fallback.testId }
       : role && name ? { role, name, exact: true }
         : fallback?.text && fallback.exact ? { text: fallback.text, exact: true } : null;
@@ -298,9 +299,20 @@
   // A control the Agent can act on next, with a ref it can use at once.
   function candidateOf(s, el, prefix, key, unique = false) {
     const ref = refFor(el, prefix, key);
-    rememberLocator(ref, el, semanticScope(el, null));
+    const role = s.utils.getAriaRole(el), name = s.utils.getElementAccessibleName(el, false);
+    rememberLocator(ref, el, semanticScope(el, null), undefined, false, name);
     if (unique) markUnique(s, el, ref);
-    return { ref, role: s.utils.getAriaRole(el) || el.localName, name: shortText(s.utils.getElementAccessibleName(el, false), 60) };
+    return { ref, role: role || el.localName, name: shortText(name, 60) };
+  }
+  function collectButtons(s, scope, prefix, key, limit = 4) {
+    const buttons = [];
+    for (const b of visibleAll(scope, BUTTON_SELECTOR, s)) {
+      const c = candidateOf(s, b, prefix, key, true);
+      if (!c.name) continue;
+      buttons.push({ ref: c.ref, name: c.name });
+      if (buttons.length >= limit) break;
+    }
+    return buttons;
   }
   const candidateLine = c => `  - ${c.role}${c.name ? ' ' + JSON.stringify(c.name) : ''} [ref=${c.ref}]`;
 
@@ -418,8 +430,8 @@
       return c;
     });
     if (fields.length) info.fields = fields;
-    const buttons = visibleAll(el, BUTTON_SELECTOR, s).map(b => candidateOf(s, b, prefix, key, true)).filter(c => c.name).slice(0, 4);
-    if (buttons.length) info.buttons = buttons.map(({ ref, name }) => ({ ref, name }));
+    const buttons = collectButtons(s, el, prefix, key, 4);
+    if (buttons.length) info.buttons = buttons;
     return info;
   }
 
@@ -783,7 +795,8 @@
         const el = elements.get(internal);
         if (!el) return all;
         const ref = refFor(el, ctx.prefix, key);
-        rememberLocator(ref, el, semanticScope(el, root));
+        const knownName = el._ariaRef && el._ariaRef.ref === internal && el.nodeName !== 'IFRAME' ? el._ariaRef.name : undefined;
+        rememberLocator(ref, el, semanticScope(el, root), undefined, false, knownName);
         refs.push(ref);
         const editor = el.isContentEditable && !el.parentElement?.isContentEditable;
         if (editor) editors.add(el);
@@ -865,7 +878,7 @@
     const v = new Int32Array(2 * max + 3);
     const trace = [];
     for (let d = 0; d <= Math.min(max, maxD); d++) {
-      trace.push(v.slice());
+      trace.push(v.slice(off - d, off + d + 1));
       for (let k = -d; k <= d; k += 2) {
         let x = (k === -d || (k !== d && v[off + k - 1] < v[off + k + 1])) ? v[off + k + 1] : v[off + k - 1] + 1;
         let y = x - k;
@@ -877,8 +890,8 @@
           for (let dd = d; dd > 0; dd--) {
             const pv = trace[dd];
             const kk = cx - cy;
-            const prevK = (kk === -dd || (kk !== dd && pv[off + kk - 1] < pv[off + kk + 1])) ? kk + 1 : kk - 1;
-            const px = pv[off + prevK], py = px - prevK;
+            const prevK = (kk === -dd || (kk !== dd && pv[kk - 1 + dd] < pv[kk + 1 + dd])) ? kk + 1 : kk - 1;
+            const px = pv[prevK + dd], py = px - prevK;
             while (cx > px && cy > py) { ops.push(['=', a[--cx]]); cy--; }
             if (cx === px) ops.push(['+', b[--cy]]); else ops.push(['-', a[--cx]]);
           }
@@ -1535,8 +1548,8 @@
         // After a failed submit the Agent needs the form's buttons again, and
         // a page that re-rendered the form has new ones.
         const scope = errorEls[0].closest(POPUP_ROLES) || errorEls[0].closest('form');
-        const buttons = scope ? visibleAll(scope, BUTTON_SELECTOR, s).map(btn => candidateOf(s, btn, prefix, key, true)).filter(c => c.name).slice(0, 4) : [];
-        if (buttons.length) out.buttons = buttons.map(({ ref, name }) => ({ ref, name }));
+        const buttons = scope ? collectButtons(s, scope, prefix, key, 4) : [];
+        if (buttons.length) out.buttons = buttons;
       }
       return out;
     },
@@ -1804,11 +1817,15 @@
     // after the first row the shell hides them, then restores them.
     hideFixed() {
       if (hidden.length) return hidden.length;
+      const toHide = [];
       for (const el of document.querySelectorAll('body *')) {
         const pos = getComputedStyle(el).position;
         if (pos !== 'fixed' && pos !== 'sticky') continue;
-        hidden.push([el, el.style.getPropertyValue('visibility'), el.style.getPropertyPriority('visibility')]);
-        el.style.setProperty('visibility', 'hidden', 'important');
+        toHide.push([el, el.style.getPropertyValue('visibility'), el.style.getPropertyPriority('visibility')]);
+      }
+      for (const entry of toHide) {
+        hidden.push(entry);
+        entry[0].style.setProperty('visibility', 'hidden', 'important');
       }
       return hidden.length;
     },

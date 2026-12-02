@@ -358,4 +358,26 @@ final class AgentNotificationWiringTests: XCTestCase {
         XCTAssertTrue(row.contains("if approveDefault { open.keyboardShortcut(.defaultAction) } else { open }"))
         XCTAssertTrue(row.contains("{ center.focus(entry.target) }"), "the same landing as 打开 Agent")
     }
+
+    func testAttentionOverviewMenuBarAvoidRedundantRefreshAndTCCStorms() throws {
+        let host = try LoomSource.read("AttentionHost.swift")
+        let reload = try LoomSource.slice(host, from: "private func reload(_ gen: Int)", to: "private func changed()")
+        XCTAssertTrue(reload.contains("previousSnapshot != snapshot"), "identical reload must skip onChange")
+
+        let overview = try LoomSource.read("Overview.swift")
+        XCTAssertTrue(overview.contains("func batch(notify: Bool = true"))
+        let ovUpdate = try LoomSource.slice(overview, from: "func update(_ id: UUID", to: "func refreshDock()")
+        XCTAssertTrue(ovUpdate.contains("guard next != state else { return }"))
+
+        let center = try LoomSource.read("AttentionCenter.swift")
+        XCTAssertTrue(center.contains("Overview.shared.batch(notify: false)"))
+        XCTAssertFalse(center.contains("@Published var drafts"), "typing drafts must not broadcast objectWillChange")
+        XCTAssertTrue(center.contains("func popoverDidClose(_ notification: Notification)"))
+
+        let menu = try LoomSource.read("MenuBarCenter.swift")
+        let refresh = try LoomSource.slice(menu, from: "private func refresh() {", to: "private func loadPermissions()")
+        XCTAssertFalse(refresh.contains("MacCapPermissions.accessibility"), "refresh must use cached TCC permission state")
+        XCTAssertFalse(refresh.contains("MacCapPermissions.screenRecording"), "refresh must use cached TCC permission state")
+        XCTAssertTrue(refresh.contains("if key != lastRenderedButton"))
+    }
 }
