@@ -13,8 +13,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -30,6 +33,7 @@ import (
 	"loom/internal/statefile"
 	"loom/internal/supervise"
 	"loom/internal/testisolate"
+	"loom/internal/workspace"
 )
 
 func fakeDoctorCLI(t *testing.T, dir, name, version, help string) string {
@@ -628,5 +632,348 @@ func TestDoctorLog(t *testing.T) {
 	}
 	if c := doctorLog(filepath.Join(t.TempDir(), "none"), now); c.Status != "ok" {
 		t.Fatalf("no log: %+v", c)
+	}
+}
+
+func TestDoctorMemoizedLoadCatalogAndLoadRoots(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := setupTestHome(t)
+	bin := filepath.Join(dir, "bin")
+	t.Setenv("LOOM_CLI_PATH", bin)
+	t.Setenv("PATH", testisolate.Path(bin))
+
+	repoA := filepath.Join(dir, "repo-a")
+	repoB := filepath.Join(dir, "repo-b")
+	for _, r := range []string{repoA, repoB} {
+		if err := os.MkdirAll(r, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wsStore := workspace.OpenAt(filepath.Join(dir, "workspaces.json"))
+	projA, _, err := wsStore.CreateProject("repo-a", repoA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := wsStore.CreateProject("repo-b", repoB); err != nil {
+		t.Fatal(err)
+	}
+	// Add a second workspace in projA referencing repoA to verify raw vs deduplicated roots.
+	if _, err := wsStore.Create("ws2", projA.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	rawRoots := doctorWorkspaceRootPaths(wsStore)
+	if len(rawRoots) != 3 {
+		t.Fatalf("doctorWorkspaceRootPaths must keep raw non-deduplicated entries for doctorDisk repos count, got %v", rawRoots)
+	}
+
+	var catalogCalls, rootCalls atomic.Int32
+	loadCatalog := sync.OnceValue(func() doctorCatalog {
+		catalogCalls.Add(1)
+		return doctorCatalog{
+			list: []providers.ProfileInfo{
+				{Profile: model.Profile{Name: "mycc", Command: "mycc", Engine: "other"}, Source: "config"},
+			},
+			config: filepath.Join(dir, "c", "loom", "config.json"),
+		}
+	})
+	loadRoots := sync.OnceValue(func() []string {
+		rootCalls.Add(1)
+		return doctorWorkspaceRootPaths(wsStore)
+	})
+
+	login := sync.OnceValues(func() ([]string, error) {
+		return []string{"HOME=" + dir, "PATH=" + bin}, nil
+	})
+
+	var (
+		wg        sync.WaitGroup
+		clis      []doctorCheck
+		targets   []doctorDiskTarget
+		cliIn     clienvInputResult
+		profileCs []string
+	)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		clis = doctorCLIsWithCatalog(context.Background(), loadCatalog)
+	}()
+	go func() {
+		defer wg.Done()
+		targets = doctorDiskTargets(filepath.Join(dir, "s"), loadRoots)
+	}()
+	go func() {
+		defer wg.Done()
+		in := cliEnvInputWith(login, loadCatalog, loadRoots)
+		cliIn.projectDirs = in.ProjectDirs
+	}()
+	go func() {
+		defer wg.Done()
+		profileCs = doctorProfileCommandsFromCatalog(loadCatalog())
+	}()
+	wg.Wait()
+
+	if got := catalogCalls.Load(); got != 1 {
+		t.Fatalf("loadCatalog called %d times, want 1", got)
+	}
+	if got := rootCalls.Load(); got != 1 {
+		t.Fatalf("loadRoots called %d times, want 1", got)
+	}
+	if !slices.Equal(profileCs, []string{"mycc"}) {
+		t.Fatalf("profile commands = %v, want [mycc]", profileCs)
+	}
+	// doctorDiskTargets receives all 3 raw root entries (state + data + 3 repos = 5).
+	repoTargets := 0
+	for _, tgt := range targets {
+		if tgt.label == "仓库" {
+			repoTargets++
+		}
+	}
+	if repoTargets != 3 {
+		t.Fatalf("doctorDiskTargets repo count = %d, want 3 (raw non-deduplicated)", repoTargets)
+	}
+	// cliEnvInputWith deduplicates ProjectDirs via paths.SameDir.
+	if len(cliIn.projectDirs) != 2 {
+		t.Fatalf("cliEnvInputWith ProjectDirs = %v, want 2 deduplicated entries", cliIn.projectDirs)
+	}
+	if doctorFindCheck(diagnosticReport{Checks: clis}, "skills.argo-cli").ID == "" {
+		t.Fatalf("expected skills.argo-cli check when catalog succeeds: %+v", clis)
+	}
+
+	// Broken catalog must omit skills.argo-cli and append profiles error at the end.
+	broken := doctorCLIsWithCatalog(context.Background(), func() doctorCatalog {
+		return doctorCatalog{config: "/tmp/config.json", err: errors.New("bad profiles")}
+	})
+	if len(broken) == 0 || broken[len(broken)-1].ID != "profiles" || broken[len(broken)-1].Status != "error" {
+		t.Fatalf("broken catalog last check = %+v", broken)
+	}
+	if doctorFindCheck(diagnosticReport{Checks: broken}, "skills.argo-cli").ID != "" {
+		t.Fatalf("broken catalog must not schedule skills.argo-cli: %+v", broken)
+	}
+}
+
+type clienvInputResult struct {
+	projectDirs []string
+}
+
+func TestDoctorCLIConcurrentVersionAndHelpAndCancelReap(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := setupTestHome(t)
+	bin := filepath.Join(dir, "bin")
+	t.Setenv("LOOM_CLI_PATH", bin)
+	t.Setenv("PATH", testisolate.Path(bin))
+
+	// Part 1: --version and --help run concurrently behind a shared barrier.
+	started := filepath.Join(dir, "started")
+	if err := os.MkdirAll(started, 0700); err != nil {
+		t.Fatal(err)
+	}
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watcher.Close()
+	if err := watcher.Add(started); err != nil {
+		t.Fatal(err)
+	}
+	gate := testisolate.NewGate(t)
+	doctorScript(t, bin, "claude", `case "$1" in
+--version)
+  touch `+started+`/version
+  `+gate.Command()+` || exit $?
+  echo '2.1.289 (Claude Code)'
+  ;;
+--help)
+  touch `+started+`/help
+  `+gate.Command()+` || exit $?
+  printf '%s\n' '--plugin-dir' '--session-id' '--append-system-prompt' '--resume' '--fork-session' '  agents' '  attach'
+  ;;
+*) exit 99;;
+esac
+`, 0700)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	var checks []doctorCheck
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		checks = doctorCLI(ctx, "claude")
+	}()
+	defer func() {
+		cancel()
+		if err := gate.Close(); err != nil {
+			t.Error(err)
+		}
+		<-done
+	}()
+
+	pending := map[string]bool{"version": true, "help": true}
+	for len(pending) != 0 {
+		select {
+		case event := <-watcher.Events:
+			if event.Has(fsnotify.Create) {
+				delete(pending, filepath.Base(event.Name))
+			}
+		case err := <-watcher.Errors:
+			t.Fatalf("watcher error: %v", err)
+		case <-done:
+			t.Fatalf("doctorCLI finished before both probes started: pending=%v", pending)
+		case <-ctx.Done():
+			t.Fatalf("probes did not start concurrently: pending=%v", pending)
+		}
+	}
+	gate.Release()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("doctorCLI did not finish after barrier release")
+	}
+	if len(checks) != 4 || checks[0].Status != "ok" || checks[1].Status != "ok" || checks[2].Status != "ok" || checks[3].Status != "ok" {
+		t.Fatalf("concurrent claude checks: %+v", checks)
+	}
+
+	// Part 2: on --version error, --help is cancelled and reaped before doctorCLI returns.
+	secret := filepath.Join(dir, "help.secret")
+	helpReady := filepath.Join(dir, "help.ready")
+	script := "#!/usr/bin/env bash\n" +
+		"if [ \"$1\" = \"--help\" ]; then\n" +
+		"  trap 'rm -f " + secret + "' EXIT\n" +
+		"  echo key > " + secret + "\n" +
+		"  touch " + helpReady + "\n" +
+		"  /bin/sleep 30\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"for _ in $(seq 1 200); do\n" +
+		"  [ -f " + helpReady + " ] && break\n" +
+		"  /bin/sleep 0.01\n" +
+		"done\n" +
+		"exit 2\n"
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	got := doctorCLI(context.Background(), "codex")
+	elapsed := time.Since(start)
+	if len(got) != 1 || got[0].Status != "error" {
+		t.Fatalf("version error result: %+v", got)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("doctorCLI took %v after --version error; cancellation did not stop --help", elapsed)
+	}
+	if _, err := os.Stat(secret); !os.IsNotExist(err) {
+		t.Fatalf("cancelled --help child was not reaped cleanly before return: %v", err)
+	}
+}
+
+func TestDoctorCountInotifyWatchesChunkBoundaries(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	fdinfo := filepath.Join(dir, "fdinfo")
+	content := strings.Join([]string{
+		"pos:\t0",
+		"flags:\t02000000",
+		"inotify wd:1 ino:100 sdev:1 mask:fc6 ignored_mask:0 fhandle-bytes:8",
+		"",
+		"  inotify wd:999 not at start of line",
+		"inotify wd missing colon",
+		"inotify",
+		"wd:2 split across newline",
+		"inotify wd:2 ino:200",
+		"inotify wd:3 ino:300", // no trailing newline on final line
+	}, "\n")
+	if err := os.WriteFile(fdinfo, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int{0, 1, 2, 3, 5, 7, 10, 11, 12, 13, 17, 64, 32 << 10} {
+		var buf []byte
+		if size > 0 {
+			buf = make([]byte, size)
+		}
+		got, err := countInotifyWatches(fdinfo, buf)
+		if err != nil || got != 3 {
+			t.Errorf("buf size %d: got (%d, %v), want (3, nil)", size, got, err)
+		}
+	}
+
+	empty := filepath.Join(dir, "empty")
+	if err := os.WriteFile(empty, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := countInotifyWatches(empty, make([]byte, 8)); err != nil || got != 0 {
+		t.Fatalf("empty file: got (%d, %v), want (0, nil)", got, err)
+	}
+
+	if got, err := countInotifyWatches(filepath.Join(dir, "missing"), make([]byte, 8)); !errors.Is(err, os.ErrNotExist) || got != 0 {
+		t.Fatalf("missing file: got (%d, %v), want (0, ErrNotExist)", got, err)
+	}
+
+	// Reading a directory triggers a non-EOF read error (EISDIR) which must return 0, err.
+	if got, err := countInotifyWatches(dir, make([]byte, 8)); err == nil || got != 0 {
+		t.Fatalf("directory read: got (%d, %v), want (0, non-nil err)", got, err)
+	}
+}
+
+func TestDoctorHasFeatureConcurrent(t *testing.T) {
+	t.Parallel()
+	help := "Options:\n  --plugin-dir <dir>\n  -c, --config=<kv>\nCommands:\n  resume [id]\n  fork\n  agents\n"
+	cases := []struct {
+		feature string
+		want    bool
+	}{
+		{"--plugin-dir", true},
+		{"--config", true},
+		{"--session-id", false},
+		{"resume", true},
+		{"fork", true},
+		{"agents", true},
+		{"attach", false},
+	}
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 50 {
+				tc := cases[(id+i)%len(cases)]
+				if got := doctorHasFeature(help, tc.feature); got != tc.want {
+					t.Errorf("feature %q = %v, want %v", tc.feature, got, tc.want)
+				}
+				dyn := fmt.Sprintf("--dyn-flag-%d", i%10)
+				if doctorHasFeature(help, dyn) {
+					t.Errorf("unexpected dynamic feature %q", dyn)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestDoctorLogEdgeCases(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 6, 12, 0, 0, 0, time.Local)
+	path := filepath.Join(t.TempDir(), "loomd.log")
+	lines := []string{
+		"error: before any timestamp must be ignored",
+		"",
+		"2026-01-01", // shorter than 20 bytes
+		"12345678901234567890 error=not a date",
+		now.Add(-15*time.Minute).Format("2006-01-02T15:04:05.123456789-07:00") + " level=error fractional rfc3339",
+		now.Add(-10*time.Minute).UTC().Format("2006-01-02T15:04:05Z"), // no trailing space: keeps previous timestamp
+		"panic: short",                                                // undated, inherits -15m timestamp
+		now.Add(-5*time.Minute).Format("2006/01/02 15:04:05") + " ",   // exact 20 bytes, sets at to -5m
+		"fatal error: inherits std log time",
+		"2026-99-99T12:00:00Z error=invalid calendar date resets at",
+		"error: after invalid calendar date must be ignored",
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := doctorLog(path, now)
+	if c.Status != "warn" || !strings.HasPrefix(c.Detail, "3 行错误；最后一条（11:55:00）") || !strings.Contains(c.Detail, "fatal error: inherits std log time") {
+		t.Fatalf("edge cases: %+v", c)
 	}
 }

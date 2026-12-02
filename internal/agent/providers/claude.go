@@ -1658,7 +1658,9 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			}
 			if childID != "" {
 				title := toolTitles[str(c["tool_use_id"])]
-				links[childID] = title
+				if links != nil {
+					links[childID] = title
+				}
 				if str(result["status"]) == "async_launched" {
 					if f.asyncAgents == nil {
 						f.asyncAgents = map[string]bool{}

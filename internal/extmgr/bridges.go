@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"loom/internal/agent/model"
@@ -160,20 +161,44 @@ func (m *Manager) httpDomainCleanupEvents(w http.ResponseWriter, r *http.Request
 
 // Capabilities queries every running extension's capabilities endpoint.
 func (m *Manager) Capabilities() []string {
-	var out []string
+	var targets []*Extension
+	for _, ext := range m.Extensions() {
+		if ext.Manifest.Contributes.CapabilitiesEndpoint != "" {
+			targets = append(targets, ext)
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
-	for _, ext := range m.Extensions() {
-		ep := ext.Manifest.Contributes.CapabilitiesEndpoint
-		if ep == "" {
-			continue
-		}
+	if len(targets) == 1 {
 		var resp struct {
 			Capabilities []string `json:"capabilities"`
 		}
-		if err := ext.callJSON(ctx, http.MethodGet, ep, nil, &resp); err == nil {
-			out = append(out, resp.Capabilities...)
+		if err := targets[0].callJSON(ctx, http.MethodGet, targets[0].Manifest.Contributes.CapabilitiesEndpoint, nil, &resp); err == nil {
+			return resp.Capabilities
 		}
+		return nil
+	}
+	results := make([][]string, len(targets))
+	var wg sync.WaitGroup
+	wg.Add(len(targets))
+	for i, ext := range targets {
+		go func(i int, ext *Extension) {
+			defer wg.Done()
+			var resp struct {
+				Capabilities []string `json:"capabilities"`
+			}
+			if err := ext.callJSON(ctx, http.MethodGet, ext.Manifest.Contributes.CapabilitiesEndpoint, nil, &resp); err == nil {
+				results[i] = resp.Capabilities
+			}
+		}(i, ext)
+	}
+	wg.Wait()
+	var out []string
+	for _, caps := range results {
+		out = append(out, caps...)
 	}
 	return out
 }
@@ -263,6 +288,7 @@ func (m *Manager) ScrubTitle(s string) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
+	_ = m.WaitReady(ctx)
 	for _, ext := range m.Extensions() {
 		if !ext.Manifest.Contributes.TitleScrubber {
 			continue
@@ -336,11 +362,13 @@ func (m *Manager) RegisterControl(c *control.Server) {
 		for _, method := range ctrl.TaskReadonlyMethods {
 			meth := method
 			c.Handle(meth, func(ctx context.Context, req control.Request) (any, error) {
+				_ = m.WaitReady(ctx)
 				return e.forwardControl(ctx, req)
 			})
 		}
 		for _, pfx := range ctrl.Prefixes {
 			c.HandlePrefix(pfx, func(ctx context.Context, req control.Request) (any, error) {
+				_ = m.WaitReady(ctx)
 				return e.forwardControl(ctx, req)
 			})
 		}
@@ -380,6 +408,7 @@ func (m *Manager) VSCodeEnv() []string {
 	var env []string
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
+	_ = m.WaitReady(ctx)
 	for _, ext := range m.Extensions() {
 		vs := ext.Manifest.Contributes.VSCode
 		if vs == nil {
@@ -497,6 +526,7 @@ func (m *Manager) BuildSource(ctx context.Context) <-chan []notify.BuildRecord {
 			<-ctx.Done()
 			return
 		}
+		_ = m.WaitReady(ctx)
 		for {
 			if ctx.Err() != nil {
 				return
@@ -595,6 +625,7 @@ func (s extMRCheckFailures) SubscribeFailures(ctx context.Context) (<-chan autom
 			<-ctx.Done()
 			return
 		}
+		_ = s.m.WaitReady(ctx)
 		for {
 			if ctx.Err() != nil {
 				return
@@ -732,6 +763,7 @@ func (s extBuildFailures) SubscribeFailures(ctx context.Context) (<-chan automat
 			<-ctx.Done()
 			return
 		}
+		_ = s.m.WaitReady(ctx)
 		seen := map[string]bool{}
 		for {
 			if ctx.Err() != nil {

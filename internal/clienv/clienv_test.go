@@ -475,3 +475,143 @@ func TestScanBoundsUnreadProjectFilesToo(t *testing.T) {
 		t.Fatalf("unread=%d omitted=%d", len(rep.Unread), rep.Omitted)
 	}
 }
+
+func TestScanPathLossCacheIsolationJSONAndDuplicateTools(t *testing.T) {
+	r := newRig(t, `{"env": {"PATH": "@BIN@:$PATH"}}`)
+	extraBin := filepath.Join(t.TempDir(), "extra")
+	tools(t, extraBin, "customcli")
+	r.in.Login = []string{"HOME=" + t.TempDir(), "PATH=" + r.goBin + ":" + r.bin + ":" + extraBin}
+	r.in.Tools = []string{"go", "customcli", "customcli", "git"}
+
+	// Two projects sharing the same effective absolute PATH (r.bin) via different
+	// unexpanded suffixes, plus two projects whose effective PATH finds every
+	// login tool (so Tools and Missing are empty non-nil slices).
+	p1 := filepath.Join(t.TempDir(), "p1")
+	p2 := filepath.Join(t.TempDir(), "p2")
+	p3 := filepath.Join(t.TempDir(), "p3")
+	p4 := filepath.Join(t.TempDir(), "p4")
+	write(t, filepath.Join(p1, ".claude", "settings.json"), `{"env": {"PATH": "`+r.bin+`:~/rel:$PATH"}}`, 0o644)
+	write(t, filepath.Join(p2, ".claude", "settings.json"), `{"env": {"PATH": "`+r.bin+`:$PATH"}}`, 0o644)
+	allBins := r.goBin + ":" + r.bin + ":" + extraBin
+	write(t, filepath.Join(p3, ".claude", "settings.json"), `{"env": {"PATH": "`+allBins+`:$PATH"}}`, 0o644)
+	write(t, filepath.Join(p4, ".claude", "settings.json"), `{"env": {"PATH": "`+allBins+`:~/x:$PATH"}}`, 0o644)
+	r.in.ProjectDirs = []string{p1, p2, p3, p4}
+
+	rep := Scan(r.in)
+	if len(rep.Files) != 5 {
+		t.Fatalf("files = %d, want 5: %+v", len(rep.Files), rep.Files)
+	}
+	wantTools := []string{"go", "gofmt", "customcli"}
+	wantMissing := []string{r.goBin, extraBin}
+	for _, idx := range []int{0, 1, 2} {
+		loss := rep.Files[idx].PATH
+		if loss == nil || !slices.Equal(loss.Tools, wantTools) || !slices.Equal(loss.Missing, wantMissing) {
+			t.Fatalf("file[%d] pathLoss = %+v, want tools=%v missing=%v", idx, loss, wantTools, wantMissing)
+		}
+	}
+	// Distinct File entries sharing a cached effective PATH must not alias.
+	if rep.Files[0].PATH == rep.Files[1].PATH || rep.Files[1].PATH == rep.Files[2].PATH {
+		t.Fatalf("cached *PathLoss pointer aliased across files")
+	}
+	rep.Files[0].PATH.Tools[0] = "mutated"
+	rep.Files[0].PATH.Missing[0] = "/mutated"
+	if rep.Files[1].PATH.Tools[0] != "go" || rep.Files[1].PATH.Missing[0] != r.goBin {
+		t.Fatalf("mutating file[0].PATH affected file[1].PATH: %+v", rep.Files[1].PATH)
+	}
+
+	// Empty PathLoss slices must remain non-nil so JSON encodes [] (not null),
+	// both on cache miss (p3) and cache hit (p4).
+	for _, idx := range []int{3, 4} {
+		loss := rep.Files[idx].PATH
+		if loss == nil || loss.Tools == nil || loss.Missing == nil || len(loss.Tools) != 0 || len(loss.Missing) != 0 {
+			t.Fatalf("file[%d] empty pathLoss = %#v", idx, loss)
+		}
+		b, err := json.Marshal(loss)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(b) != `{"tools":[],"missing":[]}` {
+			t.Fatalf("file[%d] pathLoss json = %s, want {\"tools\":[],\"missing\":[]}", idx, b)
+		}
+	}
+}
+
+func TestScanSymlinkDedupReadableAndUnreadable(t *testing.T) {
+	r := newRig(t, `{"env": {"PATH": "@BIN@:$PATH"}}`)
+	// Symlink listed before real home still deduplicates to one finding.
+	linkHome := filepath.Join(t.TempDir(), "link-home")
+	if err := os.Symlink(r.home, linkHome); err != nil {
+		t.Fatal(err)
+	}
+	r.in.ClaudeHomes = []string{linkHome, r.home}
+
+	// Unreadable (directory) settings.json reached via two project paths
+	// (real and symlink) must deduplicate to a single Unread entry.
+	pReal := filepath.Join(t.TempDir(), "proj-real")
+	dirAsFile := filepath.Join(pReal, ".claude", "settings.json")
+	if err := os.MkdirAll(dirAsFile, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pLink := filepath.Join(t.TempDir(), "proj-link")
+	if err := os.Symlink(pReal, pLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unreadable chmod-0000 file reached via real path and symlink (when non-root).
+	wantUnread := 1
+	r.in.ProjectDirs = []string{pReal, pLink}
+	if os.Geteuid() != 0 {
+		pNoPerm := filepath.Join(t.TempDir(), "proj-noperm")
+		noPermFile := filepath.Join(pNoPerm, ".claude", "settings.json")
+		write(t, noPermFile, `{"env": {"PATH": "/x:$PATH"}}`, 0o000)
+		t.Cleanup(func() { _ = os.Chmod(noPermFile, 0o600) })
+		pNoPermLink := filepath.Join(t.TempDir(), "proj-noperm-link")
+		if err := os.Symlink(pNoPerm, pNoPermLink); err != nil {
+			t.Fatal(err)
+		}
+		r.in.ProjectDirs = append(r.in.ProjectDirs, pNoPerm, pNoPermLink)
+		wantUnread = 2
+	}
+
+	rep := Scan(r.in)
+	if rep.Checked != 1 || len(rep.Files) != 1 {
+		t.Fatalf("readable symlink dedup failed: checked=%d files=%d", rep.Checked, len(rep.Files))
+	}
+	if len(rep.Unread) != wantUnread {
+		t.Fatalf("unreadable symlink dedup failed: unread=%+v, want %d", rep.Unread, wantUnread)
+	}
+}
+
+func TestScanPostMaxProjectFilesCountsCleanAndMatching(t *testing.T) {
+	r := newRig(t, `{"env": {"PLAIN": "ok"}}`)
+	var dirs []string
+	// Fill exactly MaxProjectFiles project findings.
+	for i := 0; i < MaxProjectFiles; i++ {
+		d := filepath.Join(t.TempDir(), "p")
+		write(t, filepath.Join(d, ".claude", "settings.json"), `{"env": {"PATH": "/a:$PATH"}}`, 0o644)
+		dirs = append(dirs, d)
+	}
+	// Beyond MaxProjectFiles: 2 clean files (Checked++ only, Omitted unchanged),
+	// 2 matching files with PATH (Checked++ and Omitted++), 1 unreadable file (Omitted++ only).
+	for i := 0; i < 2; i++ {
+		d := filepath.Join(t.TempDir(), "clean")
+		write(t, filepath.Join(d, ".claude", "settings.json"), `{"env": {"PLAIN": "value"}}`, 0o644)
+		dirs = append(dirs, d)
+	}
+	for i := 0; i < 2; i++ {
+		d := filepath.Join(t.TempDir(), "over")
+		write(t, filepath.Join(d, ".claude", "settings.json"), `{"env": {"PATH": "/b:$PATH", "TMP": "$HOME/t"}}`, 0o644)
+		dirs = append(dirs, d)
+	}
+	dBad := filepath.Join(t.TempDir(), "bad")
+	write(t, filepath.Join(dBad, ".claude", "settings.json"), "{invalid", 0o644)
+	dirs = append(dirs, dBad)
+
+	r.in.ProjectDirs = dirs
+	rep := Scan(r.in)
+	wantChecked := 1 + MaxProjectFiles + 2 + 2
+	if rep.Checked != wantChecked || len(rep.Files) != MaxProjectFiles || rep.Omitted != 3 || len(rep.Unread) != 0 {
+		t.Fatalf("checked=%d (want %d) files=%d (want %d) omitted=%d (want 3) unread=%d",
+			rep.Checked, wantChecked, len(rep.Files), MaxProjectFiles, rep.Omitted, len(rep.Unread))
+	}
+}

@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -98,5 +99,88 @@ func TestDescribeCommandReadsSSHAndUnknownCLIs(t *testing.T) {
 		if got := describeCommand(command); got != want {
 			t.Errorf("describeCommand(%q) = %q, want %q", command, got, want)
 		}
+	}
+}
+
+func TestCommandShellWordsAndSplitParity(t *testing.T) {
+	t.Parallel()
+	wordCases := []struct {
+		in   string
+		want []string
+	}{
+		{"", nil},
+		{"   \t  ", nil},
+		{`"" ''`, []string{"", ""}},
+		{`a"b"c`, []string{"abc"}},
+		{`a$(echo hi)"b"`, []string{"a$(echo hi)b"}},
+		{`"a"$(echo hi)`, []string{"a$(echo hi)"}},
+		{`abc\`, []string{`abc\`}},
+		{`a\bc\`, []string{`abc\`}},
+		{`"a\"b" 'c\'`, []string{`a"b`, `c\`}},
+		{`T=$(mktemp -d "x y") foo`, []string{`T=$(mktemp -d "x y")`, "foo"}},
+		{`a$(x 'y' z)b`, []string{`a$(x 'y' z)b`}},
+		{`a\ b c`, []string{"a b", "c"}},
+	}
+	for _, tc := range wordCases {
+		got := shellWords(tc.in)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("shellWords(%q) = %#v, want %#v", tc.in, got, tc.want)
+		}
+	}
+
+	splitCases := []struct {
+		in   string
+		want []string
+	}{
+		{"", nil},
+		{";;; && ||", nil},
+		{"cd /a && go test ./... | tail -5; echo done", []string{"cd /a", "go test ./...", "tail -5", "echo done"}},
+		{`echo "a && b" || echo $(c | d); ls`, []string{`echo "a && b"`, `echo $(c | d)`, "ls"}},
+		{`echo a\;b && ls`, []string{`echo a\;b`, "ls"}},
+	}
+	for _, tc := range splitCases {
+		got := splitCommands(tc.in)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("splitCommands(%q) = %#v, want %#v", tc.in, got, tc.want)
+		}
+	}
+
+	// Edge cases in knownCommand: quoted empty args and go test flag ordering.
+	if got := describeCommand(`cp "" dst`); got != "cp ." {
+		t.Fatalf("describeCommand(cp empty) = %q, want %q", got, "cp .")
+	}
+	if got := describeCommand(`git checkout "" a.go`); got != "撤销改动 a.go" {
+		t.Fatalf("describeCommand(git checkout empty a.go) = %q, want %q", got, "撤销改动 a.go")
+	}
+}
+
+func TestCommandZeroAllocFastPaths(t *testing.T) {
+	if allocs := testing.AllocsPerRun(100, func() {
+		if e := commandEffects("cd /repo && go test ./internal/agent/providers"); e.Kind != "" {
+			t.Fatalf("unexpected effect: %+v", e)
+		}
+	}); allocs != 0 {
+		t.Fatalf("commandEffects(single-line) allocs = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if got := describeCommand("cd /repo && go build ./..."); got != "编译" {
+			t.Fatalf("unexpected describeCommand: %q", got)
+		}
+	}); allocs != 0 {
+		t.Fatalf("describeCommand(go build) allocs = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !hasFlag([]string{"--force-with-lease=refs/heads/main"}, "--force-with-lease", 0) {
+			t.Fatal("expected flag match")
+		}
+	}); allocs != 0 {
+		t.Fatalf("hasFlag allocs = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !underTemp("/tmp/scratch/out") {
+			t.Fatal("expected underTemp")
+		}
+	}); allocs != 0 {
+		t.Fatalf("underTemp allocs = %v, want 0", allocs)
 	}
 }

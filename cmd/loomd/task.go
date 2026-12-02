@@ -456,7 +456,15 @@ func readPrompt(file string, args []string) (string, error) {
 			return "", err
 		}
 		defer f.Close()
-		return readPromptStream(f)
+		sizeHint := 0
+		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
+			if size := info.Size(); size > promptLimit {
+				return "", promptTooLarge()
+			} else if size > 0 {
+				sizeHint = int(size)
+			}
+		}
+		return readPromptStreamWithHint(f, sizeHint)
 	}
 	prompt := strings.Join(args, " ")
 	if len(prompt) > promptLimit {
@@ -466,7 +474,14 @@ func readPrompt(file string, args []string) (string, error) {
 }
 
 func readPromptStream(r io.Reader) (string, error) {
+	return readPromptStreamWithHint(r, 0)
+}
+
+func readPromptStreamWithHint(r io.Reader, sizeHint int) (string, error) {
 	var buf strings.Builder
+	if sizeHint > 0 {
+		buf.Grow(sizeHint)
+	}
 	n, err := io.CopyN(&buf, r, promptLimit+1)
 	if errors.Is(err, io.EOF) {
 		return buf.String(), nil // the whole input fits
@@ -792,7 +807,7 @@ func taskWait(args []string) error {
 	if err != nil && !errors.Is(err, providers.ErrWaitTimeout) {
 		return err
 	}
-	if !*active && !*summary {
+	if !*active && *asJSON && !*summary {
 		for i := range tasks { // FT29-05: a dead runner's record reads as an error
 			tasks[i].Mutation = providers.MutationView(tasks[i])
 		}
@@ -827,7 +842,7 @@ func taskWait(args []string) error {
 			if *active {
 				printActiveWaitTask(t)
 			} else {
-				if err := printOutput(t.ID); err != nil {
+				if err := printOutputWithMeta(t.ID, &t); err != nil {
 					return err
 				}
 				printStatus(t)
@@ -879,7 +894,7 @@ func printWaitAny(tasks []providers.TaskMeta, asJSON, summary, processOnly, time
 			if frozen {
 				printActiveWaitTask(t)
 			} else {
-				if err := printOutput(t.ID); err != nil {
+				if err := printOutputWithMeta(t.ID, &t); err != nil {
 					return err
 				}
 				printStatus(t)
@@ -989,20 +1004,14 @@ func taskRead(args []string) error {
 		}
 		offset = next
 	}
-	text := all.String()
-	if *lines > 0 {
-		all := strings.Split(strings.TrimRight(text, "\n"), "\n")
-		if len(all) > *lines {
-			text = strings.Join(all[len(all)-*lines:], "\n") + "\n"
-		}
-	}
-	fmt.Print(text)
+	writeTailLines(os.Stdout, all.String(), *lines)
 	for *follow && !t.Ended() {
 		time.Sleep(500 * time.Millisecond)
 		if t, err = providers.RefreshTask(id); err != nil {
 			return err
 		}
 		var fresh providers.TaskMeta
+		var text string
 		if fresh, text, offset, err = providers.TaskTranscriptSnapshot(id, offset, generation); err != nil {
 			return err
 		}
@@ -1010,7 +1019,7 @@ func taskRead(args []string) error {
 			fmt.Printf("\n[retry generation %d]\n", fresh.Attempts)
 		}
 		t, generation = fresh, fresh.Attempts
-		fmt.Print(text)
+		_, _ = os.Stdout.WriteString(text)
 	}
 	if t.Ended() && (t.Status != providers.TaskDone || *follow) {
 		fmt.Println(taskLine(t))
@@ -1204,7 +1213,39 @@ func oneID(f *flag.FlagSet, args []string) (string, error) {
 	return ids[0], nil
 }
 
+func writeTailLines(w io.StringWriter, text string, lines int) {
+	if lines <= 0 {
+		_, _ = w.WriteString(text)
+		return
+	}
+	trimmed := strings.TrimRight(text, "\n")
+	pos := len(trimmed)
+	found := 0
+	for found < lines {
+		idx := strings.LastIndexByte(trimmed[:pos], '\n')
+		if idx < 0 {
+			break
+		}
+		pos = idx
+		found++
+	}
+	if found < lines {
+		_, _ = w.WriteString(text)
+		return
+	}
+	if len(trimmed) < len(text) {
+		_, _ = w.WriteString(text[pos+1 : len(trimmed)+1])
+		return
+	}
+	_, _ = w.WriteString(trimmed[pos+1:])
+	_, _ = w.WriteString("\n")
+}
+
 func printOutput(id string) error {
+	return printOutputWithMeta(id, nil)
+}
+
+func printOutputWithMeta(id string, meta *providers.TaskMeta) error {
 	path, err := providers.TaskFile(id, "output.md")
 	if err != nil {
 		return err
@@ -1216,12 +1257,20 @@ func printOutput(id string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Print(string(b))
-	if len(b) > 0 && b[len(b)-1] != '\n' {
-		fmt.Println()
+	if len(b) > 0 {
+		_, _ = os.Stdout.Write(b)
+		if b[len(b)-1] != '\n' {
+			_, _ = os.Stdout.WriteString("\n")
+		}
 	}
-	if t, err := providers.ReadTask(id); err == nil && t.EmptySearches > 0 {
-		fmt.Println(providers.EmptySearchNote(t.EmptySearches))
+	emptySearches := 0
+	if meta != nil {
+		emptySearches = meta.EmptySearches
+	} else if t, err := providers.ReadTask(id); err == nil {
+		emptySearches = t.EmptySearches
+	}
+	if emptySearches > 0 {
+		fmt.Println(providers.EmptySearchNote(emptySearches))
 	}
 	return nil
 }

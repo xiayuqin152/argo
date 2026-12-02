@@ -393,3 +393,21 @@ func TestFailedWriteKeepsTheLedgerAndRetries(t *testing.T) {
 		t.Fatalf("retry not on disk: %+v", reread.Items)
 	}
 }
+
+func TestSyncEmptyTurnsReturnsLoadedLedger(t *testing.T) {
+	isolate(t)
+	l, err := Sync("run-empty", nil)
+	if err != nil || l.Run != "run-empty" || len(l.Items) != 0 {
+		t.Fatalf("empty sync on missing ledger = %+v %v", l, err)
+	}
+	if p, _ := Path("run-empty"); fileExists(p) {
+		t.Fatal("empty sync created a ledger file")
+	}
+	if _, err := Sync("run-empty", []model.Entry{turn("u1", "需求一", time.Now())}); err != nil {
+		t.Fatal(err)
+	}
+	l, err = Sync("run-empty", nil)
+	if err != nil || len(l.Items) != 1 || l.Items[0].NativeID != "u1" {
+		t.Fatalf("empty sync on existing ledger = %+v %v", l, err)
+	}
+}

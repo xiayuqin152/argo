@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/usage"
@@ -264,24 +267,157 @@ func newCodexCollector(root model.Agent) *codexCollector {
 // output: the agent that ran it and the runner's CLI.
 type taskCall struct{ parent, cli string }
 
-// codexRecord reports from a record's leading fields whether it can change the
-// collector; tool output, reasoning and most command items are skipped undecoded.
-func codexRecord(prefix []byte) bool {
-	t := append(leadingTypes(prefix, codexDescend), "", "")
-	switch t[0] {
+// codexLeadingTypes mirrors leadingTypes(b, codexDescend) without allocating
+// strings or slices: depth 0 "type" descends "payload" for response_item and
+// event_msg; depth 1 "type" descends "item" for item_completed; depth 2 reads
+// the item's "type". Returned slices alias b.
+func codexLeadingTypes(b []byte) (t0, t1, t2 []byte) {
+	i := skipSpace(b, 0)
+	if i >= len(b) || b[i] != '{' {
+		return nil, nil, nil
+	}
+	i++
+	depth := 0
+	for {
+		i = skipSpace(b, i)
+		if i < len(b) && b[i] == ',' {
+			i = skipSpace(b, i+1)
+		}
+		key, next, ok := plainString(b, i)
+		if !ok {
+			return t0, t1, t2
+		}
+		i = skipSpace(b, next)
+		if i >= len(b) || b[i] != ':' {
+			return t0, t1, t2
+		}
+		i = skipSpace(b, i+1)
+		if i >= len(b) {
+			return t0, t1, t2
+		}
+		switch b[i] {
+		case '"':
+			value, next, ok := plainString(b, i)
+			if !ok {
+				return t0, t1, t2
+			}
+			if string(key) == "type" {
+				switch depth {
+				case 0:
+					t0 = value
+					if string(t0) != "response_item" && string(t0) != "event_msg" {
+						return t0, t1, t2
+					}
+				case 1:
+					t1 = value
+					if string(t1) != "item_completed" {
+						return t0, t1, t2
+					}
+				default:
+					t2 = value
+					return t0, t1, t2
+				}
+			}
+			i = next
+		case '{':
+			switch depth {
+			case 0:
+				if len(t0) == 0 || (string(t0) != "response_item" && string(t0) != "event_msg") || string(key) != "payload" {
+					return t0, t1, t2
+				}
+				depth = 1
+				i++
+			case 1:
+				if len(t1) == 0 || string(t1) != "item_completed" || string(key) != "item" {
+					return t0, t1, t2
+				}
+				depth = 2
+				i++
+			default:
+				return t0, t1, t2
+			}
+		case '[':
+			return t0, t1, t2
+		default: // number, true, false or null
+			j := i
+			for j < len(b) && b[j] != ',' && b[j] != '}' && !isSpace(b[j]) {
+				j++
+			}
+			if j == i || j >= len(b) {
+				return t0, t1, t2
+			}
+			i = j
+		}
+	}
+}
+
+// codexLeadingType returns the leading plain-string "type" field of a JSON
+// object without allocating. ok is false when no leading plain "type" was seen.
+func codexLeadingType(b []byte) ([]byte, bool) {
+	i := skipSpace(b, 0)
+	if i >= len(b) || b[i] != '{' {
+		return nil, false
+	}
+	i++
+	for {
+		i = skipSpace(b, i)
+		if i < len(b) && b[i] == ',' {
+			i = skipSpace(b, i+1)
+		}
+		key, next, ok := plainString(b, i)
+		if !ok {
+			return nil, false
+		}
+		i = skipSpace(b, next)
+		if i >= len(b) || b[i] != ':' {
+			return nil, false
+		}
+		i = skipSpace(b, i+1)
+		if i >= len(b) {
+			return nil, false
+		}
+		switch b[i] {
+		case '"':
+			value, next, ok := plainString(b, i)
+			if !ok {
+				return nil, false
+			}
+			if string(key) == "type" {
+				return value, true
+			}
+			i = next
+		case '{', '[':
+			return nil, false
+		default:
+			j := i
+			for j < len(b) && b[j] != ',' && b[j] != '}' && !isSpace(b[j]) {
+				j++
+			}
+			if j == i || j >= len(b) {
+				return nil, false
+			}
+			i = j
+		}
+	}
+}
+
+// codexRecordTypes reports from pre-classified leading types whether a record
+// can change the collector.
+func codexRecordTypes(t0, t1, t2 []byte) bool {
+	switch string(t0) {
 	case "", "session_meta", "turn_context":
 		return true
 	case "response_item":
-		switch t[1] {
+		switch string(t1) {
 		case "", "function_call", "function_call_output", "message", "agent_message", "custom_tool_call":
 			return true
 		}
 	case "event_msg":
-		switch t[1] {
+		switch string(t1) {
 		case "", "task_started", "task_complete", "turn_aborted", "token_count", "thread_settings_applied":
 			return true
 		case "item_completed":
-			switch t[2] {
+			switch string(t2) {
 			case "", "SubAgentActivity", "CollabAgentToolCall", "AgentMessage", "FileChange", "ContextCompaction":
 				return true
 			case "CommandExecution":
@@ -291,6 +427,13 @@ func codexRecord(prefix []byte) bool {
 		}
 	}
 	return false
+}
+
+// codexRecord reports from a record's leading fields whether it can change the
+// collector; tool output, reasoning and most command items are skipped undecoded.
+func codexRecord(prefix []byte) bool {
+	t0, t1, t2 := codexLeadingTypes(prefix)
+	return codexRecordTypes(t0, t1, t2)
 }
 
 // codexCurrentModel reads the CLI's structured model metadata. A turn_context
@@ -615,33 +758,216 @@ func (c *codexCollector) clone() *codexCollector {
 	return &n
 }
 
-func codexMetaID(path string) string {
-	meta, err := readCodexMeta(path)
-	if err != nil {
-		return ""
-	}
-	return str(meta["id"])
+// codexRawJSON captures a JSON value without copying the underlying slice.
+// Callers must never retain it past a single jsonlFile.readRecords visit.
+type codexRawJSON []byte
+
+func (r *codexRawJSON) UnmarshalJSON(b []byte) error {
+	*r = b
+	return nil
 }
 
-func readCodexMeta(path string) (object, error) {
+func codexTrimObject(raw codexRawJSON) ([]byte, bool) {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '{' {
+		return nil, false
+	}
+	return b, true
+}
+
+func codexNonEmptyObject(raw codexRawJSON) ([]byte, bool) {
+	b, ok := codexTrimObject(raw)
+	if !ok {
+		return nil, false
+	}
+	i := skipSpace(b, 1)
+	if i < len(b) && b[i] == '}' {
+		return nil, false
+	}
+	return b, true
+}
+
+type codexThreadSpawnWire struct {
+	ParentThreadID string `json:"parent_thread_id"`
+	AgentPath      string `json:"agent_path"`
+	AgentRole      string `json:"agent_role"`
+}
+
+type codexSessionMetaWire struct {
+	ID                          string               `json:"id"`
+	CWD                         string               `json:"cwd"`
+	ForkedFromID                string               `json:"forked_from_id"`
+	ParentThreadID              string               `json:"parent_thread_id"`
+	AgentPath                   string               `json:"agent_path"`
+	SubagentHistoryStartOrdinal *float64             `json:"subagent_history_start_ordinal"`
+	Source                      codexRawJSON         `json:"source"`
+	Spawn                       codexThreadSpawnWire `json:"-"`
+	HasSpawn                    bool                 `json:"-"`
+}
+
+func (m *codexSessionMetaWire) decodeSource() error {
+	sb, ok := codexTrimObject(m.Source)
+	if !ok {
+		return nil
+	}
+	var src struct {
+		Subagent codexRawJSON `json:"subagent"`
+	}
+	if err := json.Unmarshal(sb, &src); err != nil {
+		return err
+	}
+	sub, ok := codexTrimObject(src.Subagent)
+	if !ok {
+		return nil
+	}
+	var sa struct {
+		ThreadSpawn codexRawJSON `json:"thread_spawn"`
+	}
+	if err := json.Unmarshal(sub, &sa); err != nil {
+		return err
+	}
+	ts, ok := codexTrimObject(sa.ThreadSpawn)
+	if !ok {
+		return nil
+	}
+	if err := json.Unmarshal(ts, &m.Spawn); err != nil {
+		return err
+	}
+	m.HasSpawn = true
+	return nil
+}
+
+func codexSessionMetaFromObject(p object) codexSessionMetaWire {
+	meta := codexSessionMetaWire{
+		ID:             str(p["id"]),
+		CWD:            str(p["cwd"]),
+		ForkedFromID:   str(p["forked_from_id"]),
+		ParentThreadID: str(p["parent_thread_id"]),
+		AgentPath:      str(p["agent_path"]),
+	}
+	if start, ok := p["subagent_history_start_ordinal"].(float64); ok {
+		meta.SubagentHistoryStartOrdinal = &start
+	}
+	if spawn := obj(nested(p["source"], "subagent", "thread_spawn")); spawn != nil {
+		meta.HasSpawn = true
+		meta.Spawn = codexThreadSpawnWire{
+			ParentThreadID: str(spawn["parent_thread_id"]),
+			AgentPath:      str(spawn["agent_path"]),
+			AgentRole:      str(spawn["agent_role"]),
+		}
+	}
+	return meta
+}
+
+func readCodexMetaWire(path string) (codexSessionMetaWire, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return codexSessionMetaWire{}, err
 	}
 	defer f.Close()
 	r := bufio.NewReaderSize(f, 64*1024)
-	line, err := r.ReadString('\n')
+	line, err := r.ReadBytes('\n')
 	if err != nil && len(line) == 0 {
+		return codexSessionMetaWire{}, err
+	}
+	var env struct {
+		Type    string       `json:"type"`
+		Payload codexRawJSON `json:"payload"`
+	}
+	if err := json.Unmarshal(line, &env); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if !errors.As(err, &typeErr) {
+			return codexSessionMetaWire{}, err
+		}
+		var raw object
+		if err := json.Unmarshal(line, &raw); err != nil {
+			return codexSessionMetaWire{}, err
+		}
+		if str(raw["type"]) != "session_meta" {
+			return codexSessionMetaWire{}, fmt.Errorf("missing session_meta")
+		}
+		return codexSessionMetaFromObject(obj(raw["payload"])), nil
+	}
+	if env.Type != "session_meta" {
+		return codexSessionMetaWire{}, fmt.Errorf("missing session_meta")
+	}
+	var meta codexSessionMetaWire
+	if pb, ok := codexTrimObject(env.Payload); ok {
+		if err := json.Unmarshal(pb, &meta); err != nil {
+			var typeErr *json.UnmarshalTypeError
+			if !errors.As(err, &typeErr) {
+				return codexSessionMetaWire{}, err
+			}
+			var raw object
+			if err := json.Unmarshal(pb, &raw); err != nil {
+				return codexSessionMetaWire{}, err
+			}
+			return codexSessionMetaFromObject(raw), nil
+		}
+		if err := meta.decodeSource(); err != nil {
+			var typeErr *json.UnmarshalTypeError
+			if !errors.As(err, &typeErr) {
+				return codexSessionMetaWire{}, err
+			}
+			var raw object
+			if err := json.Unmarshal(pb, &raw); err != nil {
+				return codexSessionMetaWire{}, err
+			}
+			return codexSessionMetaFromObject(raw), nil
+		}
+		meta.Source = nil
+	}
+	return meta, nil
+}
+
+func codexMetaID(path string) string {
+	meta, err := readCodexMetaWire(path)
+	if err != nil {
+		return ""
+	}
+	return meta.ID
+}
+
+func readCodexMeta(path string) (object, error) {
+	meta, err := readCodexMetaWire(path)
+	if err != nil {
 		return nil, err
 	}
-	var raw object
-	if err := json.Unmarshal([]byte(line), &raw); err != nil {
-		return nil, err
+	out := object{}
+	if meta.ID != "" {
+		out["id"] = meta.ID
 	}
-	if str(raw["type"]) != "session_meta" {
-		return nil, fmt.Errorf("missing session_meta")
+	if meta.CWD != "" {
+		out["cwd"] = meta.CWD
 	}
-	return obj(raw["payload"]), nil
+	if meta.ForkedFromID != "" {
+		out["forked_from_id"] = meta.ForkedFromID
+	}
+	if meta.ParentThreadID != "" {
+		out["parent_thread_id"] = meta.ParentThreadID
+	}
+	if meta.AgentPath != "" {
+		out["agent_path"] = meta.AgentPath
+	}
+	if meta.SubagentHistoryStartOrdinal != nil {
+		out["subagent_history_start_ordinal"] = *meta.SubagentHistoryStartOrdinal
+	}
+	if meta.HasSpawn {
+		spawn := object{}
+		if meta.Spawn.ParentThreadID != "" {
+			spawn["parent_thread_id"] = meta.Spawn.ParentThreadID
+		}
+		if meta.Spawn.AgentPath != "" {
+			spawn["agent_path"] = meta.Spawn.AgentPath
+		}
+		if meta.Spawn.AgentRole != "" {
+			spawn["agent_role"] = meta.Spawn.AgentRole
+		}
+		if len(spawn) > 0 {
+			out["source"] = object{"subagent": object{"thread_spawn": spawn}}
+		}
+	}
+	return out, nil
 }
 
 // codexDirJSONL returns sorted .jsonl file names in dir, caching the listing
@@ -794,6 +1120,259 @@ func (c *codexCollector) addTask(callID, name string, in object, parent, parentT
 	return id
 }
 
+type codexWireRecord struct {
+	Type      string       `json:"type"`
+	Timestamp string       `json:"timestamp"`
+	Ordinal   *float64     `json:"ordinal"`
+	Payload   codexRawJSON `json:"payload"`
+}
+
+type codexContentChunk struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+func codexDecodeChunks(raw codexRawJSON) ([]codexContentChunk, error) {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '[' {
+		return nil, nil
+	}
+	var chunks []codexContentChunk
+	if err := json.Unmarshal(b, &chunks); err != nil {
+		return nil, err
+	}
+	return chunks, nil
+}
+
+func codexContentText(chunks []codexContentChunk) string {
+	var first string
+	var parts []string
+	for _, chunk := range chunks {
+		switch chunk.Type {
+		case "input_text", "output_text", "text", "Text":
+			if chunk.Text == "" {
+				continue
+			}
+			if parts == nil {
+				if first == "" {
+					first = chunk.Text
+					continue
+				}
+				parts = []string{first, chunk.Text}
+			} else {
+				parts = append(parts, chunk.Text)
+			}
+		}
+	}
+	if parts != nil {
+		return strings.Join(parts, "\n")
+	}
+	return first
+}
+
+type codexLazyOutput struct {
+	raw     codexRawJSON
+	strDone bool
+	strVal  string
+	txtDone bool
+	txtVal  string
+}
+
+func (o *codexLazyOutput) str() string {
+	if o.strDone {
+		return o.strVal
+	}
+	o.strDone = true
+	b := bytes.TrimSpace(o.raw)
+	if len(b) > 0 && b[0] == '"' {
+		var s string
+		if json.Unmarshal(b, &s) == nil {
+			o.strVal = s
+		}
+	}
+	return o.strVal
+}
+
+func (o *codexLazyOutput) contentText() string {
+	if o.txtDone {
+		return o.txtVal
+	}
+	o.txtDone = true
+	b := bytes.TrimSpace(o.raw)
+	if len(b) > 0 && b[0] == '[' {
+		var chunks []codexContentChunk
+		if json.Unmarshal(b, &chunks) == nil {
+			o.txtVal = codexContentText(chunks)
+		} else {
+			var raw any
+			if json.Unmarshal(b, &raw) == nil {
+				o.txtVal = contentText(raw)
+			}
+		}
+	}
+	return o.txtVal
+}
+
+func (o *codexLazyOutput) combined() string {
+	return o.str() + "\n" + o.contentText()
+}
+
+type codexTokensWire struct {
+	InputTokens           *float64 `json:"input_tokens"`
+	CachedInputTokens     *float64 `json:"cached_input_tokens"`
+	CacheWriteInputTokens *float64 `json:"cache_write_input_tokens"`
+	OutputTokens          *float64 `json:"output_tokens"`
+	TotalTokens           *float64 `json:"total_tokens"`
+}
+
+func (w *codexTokensWire) tokens() (codexTokens, bool) {
+	if w == nil || w.InputTokens == nil {
+		return codexTokens{}, false
+	}
+	t := codexTokens{Input: int64(*w.InputTokens)}
+	if w.CachedInputTokens != nil {
+		t.Read = int64(*w.CachedInputTokens)
+		t.Cached = true
+	}
+	if w.CacheWriteInputTokens != nil {
+		t.Write = int64(*w.CacheWriteInputTokens)
+	}
+	if w.OutputTokens != nil {
+		t.Output = int64(*w.OutputTokens)
+	}
+	return t, true
+}
+
+type codexDurationWire struct {
+	Secs  *float64 `json:"secs"`
+	Nanos *float64 `json:"nanos"`
+}
+
+func codexDecodeCommand(raw codexRawJSON) (script, cmdText string, err error) {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
+		return "", "", nil
+	}
+	switch b[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return "", "", err
+		}
+		return codexScript(s), s, nil
+	case '[':
+		var parts []string
+		if err := json.Unmarshal(b, &parts); err != nil {
+			return "", "", err
+		}
+		var text string
+		if len(parts) == 3 && (parts[1] == "-lc" || parts[1] == "-c") {
+			text = parts[2]
+		} else {
+			text = strings.Join(parts, " ")
+		}
+		return text, text, nil
+	default:
+		return "", "", nil
+	}
+}
+
+// codexRawOutputSilent mirrors commandSilent(item) on a raw JSON value without
+// allocating: absent key -> false, null/non-string -> true, empty or
+// whitespace-only JSON string (including \n, \r, \t, \f and \uXXXX space
+// escapes) -> true, any non-blank string -> false in O(1).
+func codexRawOutputSilent(raw codexRawJSON) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
+		return false
+	}
+	if b[0] != '"' {
+		return true
+	}
+	if len(b) < 2 || b[len(b)-1] != '"' {
+		return false
+	}
+	inner := b[1 : len(b)-1]
+	for i := 0; i < len(inner); {
+		c := inner[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f':
+			i++
+		case c == '\\':
+			if i+1 >= len(inner) {
+				return false
+			}
+			switch inner[i+1] {
+			case 'n', 'r', 't', 'f':
+				i += 2
+			case 'u':
+				if i+6 > len(inner) {
+					return false
+				}
+				v, ok := codexHex4(inner[i+2 : i+6])
+				if !ok || !unicode.IsSpace(rune(v)) {
+					return false
+				}
+				i += 6
+			default:
+				return false
+			}
+		case c >= 0x80:
+			r, size := utf8.DecodeRune(inner[i:])
+			if !unicode.IsSpace(r) {
+				return false
+			}
+			i += size
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func codexHex4(b []byte) (uint16, bool) {
+	var v uint16
+	for i := 0; i < 4; i++ {
+		var d byte
+		switch c := b[i]; {
+		case c >= '0' && c <= '9':
+			d = c - '0'
+		case c >= 'a' && c <= 'f':
+			d = c - 'a' + 10
+		case c >= 'A' && c <= 'F':
+			d = c - 'A' + 10
+		default:
+			return 0, false
+		}
+		v = v<<4 | uint16(d)
+	}
+	return v, true
+}
+
+func codexWhen(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	t, _ := time.Parse(time.RFC3339Nano, s)
+	return t
+}
+
+func codexPayloadType(pb []byte) (string, error) {
+	if pt, ok := codexLeadingType(pb); ok {
+		return string(pt), nil
+	}
+	var head struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(pb, &head); err != nil {
+		return "", err
+	}
+	return head.Type, nil
+}
+
 // parse applies the records appended to a thread transcript since the last call.
 func (c *codexCollector) parse(path, id string) error {
 	f := c.files[id]
@@ -813,30 +1392,847 @@ func (c *codexCollector) parse(path, id string) error {
 	// Tool output is skipped undecoded, except while a command that starts an
 	// external task waits for the output naming it.
 	keep := func(prefix []byte) bool {
-		if codexRecord(prefix) {
+		t0, t1, t2 := codexLeadingTypes(prefix)
+		if codexRecordTypes(t0, t1, t2) {
 			return true
 		}
-		// A script still running (FT94-02) says so at the start of its output.
-		running := bytes.Contains(prefix[:min(len(prefix), 1024)], scriptRunning)
-		if len(c.launchCalls) == 0 && !running && !f.script.silent() {
+		if string(t0) != "response_item" || string(t1) != "custom_tool_call_output" {
 			return false
 		}
-		t := append(leadingTypes(prefix, codexDescend), "", "")
-		return t[0] == "response_item" && t[1] == "custom_tool_call_output"
+		// A script still running (FT94-02) says so at the start of its output.
+		return len(c.launchCalls) > 0 || f.script.silent() || bytes.Contains(prefix[:min(len(prefix), 1024)], scriptRunning)
 	}
-	return f.jsonl.read(keep, func(o object) { c.apply(f, id, o) })
+	fallback := func(line []byte) error {
+		if f.jsonl.trim != nil {
+			line = f.jsonl.trim(line)
+		}
+		var record object
+		if err := json.Unmarshal(line, &record); err != nil {
+			return err
+		}
+		c.apply(f, id, record)
+		if f.jsonl.mark != nil {
+			f.jsonl.mark()
+		}
+		return nil
+	}
+	return f.jsonl.readRecords(keep, func(line []byte) error {
+		if err := c.codexApplyWire(f, id, line); err != nil {
+			var typeErr *json.UnmarshalTypeError
+			if errors.As(err, &typeErr) {
+				return fallback(line)
+			}
+			return err
+		}
+		if f.jsonl.mark != nil {
+			f.jsonl.mark()
+		}
+		return nil
+	})
 }
 
 func newCodexFile(path, id string) (*codexFile, error) {
-	meta, err := readCodexMeta(path)
+	meta, err := readCodexMetaWire(path)
 	if err != nil {
 		return nil, err
 	}
-	if str(meta["id"]) != id {
+	if meta.ID != id {
 		return nil, fmt.Errorf("记录所属线程与该 Agent 不符")
 	}
-	start, _ := meta["subagent_history_start_ordinal"].(float64)
+	var start float64
+	if meta.SubagentHistoryStartOrdinal != nil {
+		start = *meta.SubagentHistoryStartOrdinal
+	}
 	return &codexFile{jsonl: jsonlFile{path: path, trim: trimCodexCommand}, seen: map[string]bool{}, startOrdinal: start}, nil
+}
+
+// codexApplyWire is the typed fast path for codexCollector.parse. Every
+// json.Unmarshal for a record runs before mutating non-idempotent state so a
+// *json.UnmarshalTypeError can fall back to c.apply cleanly.
+func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) error {
+	var env codexWireRecord
+	if err := json.Unmarshal(line, &env); err != nil {
+		return err
+	}
+	a := c.agents[id]
+	at := codexWhen(env.Timestamp)
+	if id == c.rootID && !at.IsZero() && (c.rootAfter.IsZero() || !at.Before(c.rootAfter)) && (f.created.IsZero() || at.Before(f.created)) {
+		f.created = at
+	}
+	pb, hasPayload := codexTrimObject(env.Payload)
+
+	switch env.Type {
+	case "turn_context":
+		if hasPayload {
+			var tc struct {
+				Model string `json:"model"`
+			}
+			if err := json.Unmarshal(pb, &tc); err != nil {
+				return err
+			}
+			if name := model.Clip(model.OneLine(tc.Model), 120); name != "" {
+				a.Usage.Model = name
+			}
+		}
+		return nil
+	case "session_meta":
+		if f.metadataSeen {
+			return nil
+		}
+		var meta codexSessionMetaWire
+		if hasPayload {
+			if err := json.Unmarshal(pb, &meta); err != nil {
+				return err
+			}
+			if err := meta.decodeSource(); err != nil {
+				return err
+			}
+		}
+		f.metadataSeen = true
+		if meta.ID != id {
+			return nil
+		}
+		parent := meta.ParentThreadID
+		if parent == "" {
+			parent = meta.Spawn.ParentThreadID
+		}
+		if id != c.rootID && parent != "" {
+			a.ParentID = parent
+		}
+		alias := meta.AgentPath
+		if alias == "" {
+			alias = meta.Spawn.AgentPath
+		}
+		if alias != "" {
+			c.aliases[alias] = id
+			if id != c.rootID {
+				a.Name = filepath.Base(alias)
+			}
+		}
+		if meta.Spawn.AgentRole != "" {
+			a.Kind = meta.Spawn.AgentRole
+		}
+		return nil
+	case "event_msg":
+		if hasPayload {
+			pt, err := codexPayloadType(pb)
+			if err != nil {
+				return err
+			}
+			if pt == "thread_settings_applied" {
+				var ts struct {
+					ThreadSettings codexRawJSON `json:"thread_settings"`
+				}
+				if err := json.Unmarshal(pb, &ts); err != nil {
+					return err
+				}
+				if tsb, ok := codexTrimObject(ts.ThreadSettings); ok {
+					var settings struct {
+						Model string `json:"model"`
+					}
+					if err := json.Unmarshal(tsb, &settings); err != nil {
+						return err
+					}
+					if name := model.Clip(model.OneLine(settings.Model), 120); name != "" {
+						a.Usage.Model = name
+					}
+				}
+				return nil
+			}
+		}
+	}
+
+	// Apply startOrdinal and rootAfter cuts before decoding Payload; on cut
+	// records only inspect response_item user messages carrying AGENTS.md rules.
+	cut := false
+	if f.startOrdinal > 0 && (env.Ordinal == nil || *env.Ordinal < f.startOrdinal) {
+		cut = true
+	}
+	if !cut && id == c.rootID && !c.rootAfter.IsZero() && (at.IsZero() || at.Before(c.rootAfter)) {
+		cut = true
+	}
+	if cut {
+		if env.Type == "response_item" && hasPayload && bytes.Contains(pb, codexAgentsHeaderBytes) {
+			var msg struct {
+				Type    string       `json:"type"`
+				Role    string       `json:"role"`
+				Content codexRawJSON `json:"content"`
+			}
+			if err := json.Unmarshal(pb, &msg); err != nil {
+				return err
+			}
+			if msg.Type == "message" && msg.Role == "user" {
+				chunks, err := codexDecodeChunks(msg.Content)
+				if err != nil {
+					return err
+				}
+				if r := codexRulesChunks(chunks, at); r != nil {
+					f.rules = r
+				}
+			}
+		}
+		return nil
+	}
+
+	a.Note(at)
+	if !hasPayload {
+		return nil
+	}
+
+	if env.Type == "response_item" {
+		pt, err := codexPayloadType(pb)
+		if err != nil {
+			return err
+		}
+		switch pt {
+		case "custom_tool_call":
+			var tc struct {
+				CallID string `json:"call_id"`
+				Input  string `json:"input"`
+			}
+			if err := json.Unmarshal(pb, &tc); err != nil {
+				return err
+			}
+			act := codexExecActivity(tc.Input)
+			a.Act(act, at)
+			c.execActs.put(tc.CallID, act)
+			for i, command := range execCommandList(tc.Input) {
+				noteCommandEffect(a, fmt.Sprintf("%s#%d", tc.CallID, i), command, at)
+			}
+			commandStarted(a, tc.CallID, execScriptCommands(tc.Input), at)
+			f.script = codexScriptCall{ID: tc.CallID, Activity: act}
+			if cli := externalTaskCLI(tc.Input); cli != "" {
+				c.launchCalls[tc.CallID] = taskCall{parent: id, cli: cli}
+			}
+		case "custom_tool_call_output":
+			var out struct {
+				CallID string       `json:"call_id"`
+				Output codexRawJSON `json:"output"`
+			}
+			if err := json.Unmarshal(pb, &out); err != nil {
+				return err
+			}
+			lazy := codexLazyOutput{raw: out.Output}
+			commandReturned(a, out.CallID, func() (bool, string) { return codexCommandResult(lazy.combined()) })
+			if bytes.Contains(out.Output, scriptRunning) {
+				if m := scriptRunningID.FindStringSubmatch(lazy.combined()); m != nil {
+					act, _ := c.execActs.get(out.CallID)
+					c.cells.put(m[1], act)
+				}
+			}
+			if call, ok := c.launchCalls[out.CallID]; ok {
+				delete(c.launchCalls, out.CallID)
+				c.launches = append(c.launches, externalLaunches(lazy.combined(), call.cli, call.parent, at)...)
+			}
+			if script := f.script; script.ID == out.CallID {
+				f.script = codexScriptCall{}
+				if script.Commands == 0 {
+					if failed, known := codexScriptStatus(strings.TrimSpace(firstNonEmpty(lazy.str(), lazy.contentText()))); known {
+						a.Result(model.ToolResult{Text: script.Activity, At: at, Failed: failed, Wait: waitActivity(script.Activity)})
+					}
+				}
+			}
+		case "function_call":
+			var fc struct {
+				Name      string `json:"name"`
+				CallID    string `json:"call_id"`
+				Arguments string `json:"arguments"`
+			}
+			if err := json.Unmarshal(pb, &fc); err != nil {
+				return err
+			}
+			name := fc.Name
+			callID := fc.CallID
+			var in object
+			if fc.Arguments != "" {
+				_ = json.Unmarshal([]byte(fc.Arguments), &in)
+			}
+			if i := strings.LastIndexByte(name, '.'); i >= 0 {
+				name = name[i+1:]
+			}
+			if name == "spawn_agent" || name == "followup_task" {
+				parentTurn := f.turn
+				c.addTask(callID, name, in, id, parentTurn, at)
+				a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "delegated · " + str(in["task_name"]), Text: publicAssignment(str(in["message"]))})
+			} else {
+				c.calls[callID] = codexCall{Name: name, Input: in, Time: at, Parent: id}
+			}
+			if name == "update_plan" {
+				if steps, ok := codexPlan(in); ok {
+					a.Plan = model.NewPlan(steps, at)
+				}
+			}
+			if name == "send_message" {
+				a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "message → " + str(in["target"]), Text: publicAssignment(str(in["message"]))})
+			}
+			act := codexCallActivity(name, in)
+			if cell := fmt.Sprint(in["cell_id"]); name == "wait" && in["cell_id"] != nil {
+				act = c.cellWait(cell)
+			}
+			a.Act(act, at)
+			if call, ok := c.calls[callID]; ok {
+				call.Activity = act
+				call.Dispatch = name == "spawn_agent" || name == "followup_task" || name == "send_message"
+				c.calls[callID] = call
+			}
+			if name == "exec_command" || name == "shell" {
+				cmd := firstNonEmpty(str(in["cmd"]), commandText(in["command"]))
+				noteCommandEffect(a, callID, cmd, at)
+				if cli := externalTaskCLI(cmd); cli != "" {
+					c.launchCalls[callID] = taskCall{parent: id, cli: cli}
+				}
+				commandStarted(a, callID, cmd, at)
+				if ops := ephemeralOps(cmd); len(ops) > 0 {
+					c.ephemeralCalls[callID] = ephemeralCall{ops: ops, at: at}
+				}
+			}
+			if name == "request_user_input" || name == "request_user_input_async" {
+				if ask := codexAsk(in, at); ask != nil {
+					ask.ID = callID
+					ask.Async = name == "request_user_input_async"
+					a.Ask = ask
+					delete(c.answered, id)
+					a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "question", Text: ask.Text})
+				}
+			}
+		case "function_call_output":
+			var out struct {
+				CallID string       `json:"call_id"`
+				Output codexRawJSON `json:"output"`
+			}
+			if err := json.Unmarshal(pb, &out); err != nil {
+				return err
+			}
+			lazy := codexLazyOutput{raw: out.Output}
+			commandReturned(a, out.CallID, func() (bool, string) { return codexCommandResult(lazy.combined()) })
+			if call, ok := c.launchCalls[out.CallID]; ok {
+				delete(c.launchCalls, out.CallID)
+				c.launches = append(c.launches, externalLaunches(lazy.str(), call.cli, call.parent, at)...)
+			}
+			if call, ok := c.ephemeralCalls[out.CallID]; ok {
+				delete(c.ephemeralCalls, out.CallID)
+				noteEphemeralEnv(a, call, lazy.combined(), false, at)
+			}
+			call := c.calls[out.CallID]
+			if call.Name == "request_user_input" && a.Ask != nil && !a.Ask.At.After(call.Time) {
+				a.Ask = nil
+			}
+			needToolResult := call.Activity != "" && !codexRunsCommands(call.Name)
+			if needToolResult || call.TaskID != "" {
+				var result object
+				if s := lazy.str(); s != "" {
+					_ = json.Unmarshal([]byte(s), &result)
+				}
+				if needToolResult {
+					failed := result["error"] != nil
+					r := model.ToolResult{Text: call.Activity, At: at, Failed: failed, Wait: waitActivity(call.Activity), Dispatch: call.Dispatch && !failed}
+					if failed {
+						r.Error = fmt.Sprint(result["error"])
+					}
+					a.Result(r)
+				}
+				if call.TaskID != "" && result["error"] != nil {
+					model.SetTaskStatus(c.tasks[call.TaskID], model.Failed, at)
+				}
+				if call.TaskID != "" {
+					childID := str(result["agent_id"])
+					if childID == "" {
+						childID = str(result["id"])
+					}
+					if childID != "" {
+						child := c.ensure(childID, id, str(call.Input["task_name"]))
+						c.bindTask(child, call, at)
+					}
+				}
+			}
+		case "message", "agent_message":
+			var msg struct {
+				ID        string       `json:"id"`
+				Role      string       `json:"role"`
+				Author    string       `json:"author"`
+				Recipient string       `json:"recipient"`
+				Phase     string       `json:"phase"`
+				Content   codexRawJSON `json:"content"`
+			}
+			if err := json.Unmarshal(pb, &msg); err != nil {
+				return err
+			}
+			if pt == "message" && msg.Role != "user" && msg.Role != "assistant" {
+				return nil
+			}
+			if msg.ID != "" && f.seen[msg.ID] {
+				if pt == "message" && msg.Role == "user" && bytes.Contains(msg.Content, codexAgentsHeaderBytes) {
+					chunks, err := codexDecodeChunks(msg.Content)
+					if err != nil {
+						return err
+					}
+					if r := codexRulesChunks(chunks, at); r != nil {
+						f.rules = r
+					}
+				}
+				return nil
+			}
+			chunks, err := codexDecodeChunks(msg.Content)
+			if err != nil {
+				return err
+			}
+			if pt == "message" && msg.Role == "user" {
+				if r := codexRulesChunks(chunks, at); r != nil {
+					f.rules = r
+				}
+			}
+			if msg.ID != "" {
+				f.seen[msg.ID] = true
+			}
+			role := msg.Role
+			if role == "" {
+				role = msg.Author + " → " + msg.Recipient
+			}
+			text := codexContentText(chunks)
+			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: role, Text: text, NativeID: msg.ID})
+			if role == "user" {
+				model.SetAgentStatus(a, model.Active, at)
+				addUserTurn(a, msg.ID, text, at, nil)
+				if id == c.rootID && a.Task == "" {
+					a.Task = promptTitle(text)
+				}
+				switch {
+				case strings.HasPrefix(strings.TrimSpace(text), "<send_user_message_question_reply>"):
+					a.Ask = nil
+				case a.Ask != nil && !at.Before(a.Ask.At):
+					c.answered[id] = true
+				}
+			}
+			if role == "assistant" && (msg.Phase == "final_answer" || msg.Phase == "final") {
+				if !f.turnEvents {
+					model.SetAgentStatus(a, model.Done, at)
+				}
+				c.settle(id, a)
+			}
+		}
+		return nil
+	}
+
+	if env.Type != "event_msg" {
+		return nil
+	}
+	pt, err := codexPayloadType(pb)
+	if err != nil {
+		return err
+	}
+	switch pt {
+	case "task_started":
+		var ts struct {
+			TurnID          string       `json:"turn_id"`
+			TurnAttribution codexRawJSON `json:"turn_attribution"`
+		}
+		if err := json.Unmarshal(pb, &ts); err != nil {
+			return err
+		}
+		var parentTurn string
+		if ab, ok := codexTrimObject(ts.TurnAttribution); ok {
+			var attr struct {
+				ParentTurnID string `json:"parent_turn_id"`
+			}
+			if err := json.Unmarshal(ab, &attr); err != nil {
+				return err
+			}
+			parentTurn = attr.ParentTurnID
+		}
+		f.script = codexScriptCall{}
+		f.turnEvents = true
+		f.turn = ts.TurnID
+		if f.turn != "" {
+			c.turns[id] = append(c.turns[id], codexTurn{ID: f.turn, Parent: parentTurn, At: at})
+		}
+		model.SetAgentStatus(a, model.Active, at)
+	case "task_complete":
+		var tc struct {
+			Error codexRawJSON `json:"error"`
+		}
+		if err := json.Unmarshal(pb, &tc); err != nil {
+			return err
+		}
+		if eb, ok := codexNonEmptyObject(tc.Error); ok {
+			var errObj struct {
+				Message        string `json:"message"`
+				CodexErrorInfo any    `json:"codex_error_info"`
+			}
+			if err := json.Unmarshal(eb, &errObj); err != nil {
+				return err
+			}
+			f.script = codexScriptCall{}
+			message := strings.TrimSpace(errObj.Message)
+			if message == "" {
+				message = "Codex 回合出错"
+			}
+			model.SetAgentStatus(a, model.Failed, at)
+			if !at.Before(a.StatusAt) {
+				fail := classifyCodexError(errObj.CodexErrorInfo, message, at)
+				applyFailure(a, fail)
+			}
+			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "error", Text: message})
+		} else {
+			f.script = codexScriptCall{}
+			model.SetAgentStatus(a, model.Done, at)
+		}
+		c.settle(id, a)
+	case "turn_aborted":
+		f.script = codexScriptCall{}
+		model.SetAgentStatus(a, model.Done, at)
+		if !at.Before(a.StatusAt) {
+			a.Interrupted = true
+		}
+		if a.Ask != nil && !a.Ask.At.After(at) {
+			a.Ask = nil
+			delete(c.answered, id)
+		}
+		c.settle(id, a)
+	case "token_count":
+		var tc struct {
+			Info       codexRawJSON `json:"info"`
+			RateLimits codexRawJSON `json:"rate_limits"`
+		}
+		if err := json.Unmarshal(pb, &tc); err != nil {
+			return err
+		}
+		var (
+			window     *float64
+			totalUsage *codexTokensWire
+			lastUsage  *codexTokensWire
+		)
+		if ib, ok := codexTrimObject(tc.Info); ok {
+			var info struct {
+				ModelContextWindow *float64     `json:"model_context_window"`
+				TotalTokenUsage    codexRawJSON `json:"total_token_usage"`
+				LastTokenUsage     codexRawJSON `json:"last_token_usage"`
+			}
+			if err := json.Unmarshal(ib, &info); err != nil {
+				return err
+			}
+			window = info.ModelContextWindow
+			if tb, ok := codexTrimObject(info.TotalTokenUsage); ok {
+				var tw codexTokensWire
+				if err := json.Unmarshal(tb, &tw); err != nil {
+					return err
+				}
+				totalUsage = &tw
+			}
+			if lb, ok := codexTrimObject(info.LastTokenUsage); ok {
+				var lw codexTokensWire
+				if err := json.Unmarshal(lb, &lw); err != nil {
+					return err
+				}
+				lastUsage = &lw
+			}
+		}
+		var rateLimits any
+		if rlb, ok := codexNonEmptyObject(tc.RateLimits); ok {
+			var rlCheck struct {
+				Primary   codexRawJSON `json:"primary"`
+				Secondary codexRawJSON `json:"secondary"`
+			}
+			if err := json.Unmarshal(rlb, &rlCheck); err != nil {
+				return err
+			}
+			_, hasPrimary := codexNonEmptyObject(rlCheck.Primary)
+			_, hasSecondary := codexNonEmptyObject(rlCheck.Secondary)
+			if hasPrimary || hasSecondary {
+				var rlObj map[string]any
+				if err := json.Unmarshal(rlb, &rlObj); err != nil {
+					return err
+				}
+				rateLimits = rlObj
+			}
+		}
+		if lastUsage != nil && lastUsage.TotalTokens != nil {
+			a.Usage.Context = int(*lastUsage.TotalTokens)
+			a.Usage.At = at
+			a.Usage.Source = "codex"
+		}
+		if window != nil {
+			a.Usage.Window = int(*window)
+		}
+		if total, ok := totalUsage.tokens(); ok && total != f.spend.total {
+			f.spend.total = total
+			f.spend.requests++
+			if last, _ := lastUsage.tokens(); last.miss() {
+				f.spend.misses++
+			}
+			a.Usage.Telemetry = total.telemetry(f.spend.requests)
+			a.Usage.Cache = total.cache(int(f.spend.requests), f.spend.misses)
+		}
+		if rateLimits != nil {
+			if limits := usage.CodexLimits(rateLimits, at); len(limits) > 0 {
+				a.Usage.Limits = limits
+			}
+		}
+	case "item_completed":
+		var ic struct {
+			Item codexRawJSON `json:"item"`
+		}
+		if err := json.Unmarshal(pb, &ic); err != nil {
+			return err
+		}
+		ib, ok := codexTrimObject(ic.Item)
+		if !ok {
+			return nil
+		}
+		it, err := codexPayloadType(ib)
+		if err != nil {
+			return err
+		}
+		switch it {
+		case "FileChange":
+			var fc struct {
+				Status  string       `json:"status"`
+				Changes codexRawJSON `json:"changes"`
+			}
+			if err := json.Unmarshal(ib, &fc); err != nil {
+				return err
+			}
+			if fc.Status != "" && fc.Status != "completed" {
+				return nil
+			}
+			cb, ok := codexNonEmptyObject(fc.Changes)
+			if !ok {
+				return nil
+			}
+			var changes map[string]struct {
+				Type        string `json:"type"`
+				UnifiedDiff string `json:"unified_diff"`
+				Content     string `json:"content"`
+				MovePath    string `json:"move_path"`
+			}
+			if err := json.Unmarshal(cb, &changes); err != nil {
+				return err
+			}
+			paths := make([]string, 0, len(changes))
+			for path := range changes {
+				paths = append(paths, path)
+			}
+			sort.Strings(paths)
+			for _, path := range paths {
+				change := changes[path]
+				edit := model.Change{Path: path, Kind: change.Type, At: at}
+				switch edit.Kind {
+				case "update":
+					edit.Added, edit.Removed = diffCounts(change.UnifiedDiff)
+				case "add":
+					edit.Added = lineCount(change.Content)
+				case "delete":
+					edit.Removed = lineCount(change.Content)
+				}
+				if change.MovePath != "" {
+					edit.Path = change.MovePath
+					a.Changes = model.MoveChange(a.Changes, path, edit)
+					continue
+				}
+				a.Changes = model.AddChange(a.Changes, edit)
+			}
+		case "CommandExecution":
+			var ce struct {
+				ID               string       `json:"id"`
+				Command          codexRawJSON `json:"command"`
+				Cwd              string       `json:"cwd"`
+				Duration         codexRawJSON `json:"duration"`
+				ExitCode         codexRawJSON `json:"exit_code"`
+				Status           string       `json:"status"`
+				AggregatedOutput codexRawJSON `json:"aggregated_output"`
+			}
+			if err := json.Unmarshal(ib, &ce); err != nil {
+				return err
+			}
+			script, cmdText, err := codexDecodeCommand(ce.Command)
+			if err != nil {
+				return err
+			}
+			cwd := ce.Cwd
+			if cwd != "" {
+				if u, err := url.Parse(cwd); err == nil && u.Scheme == "file" {
+					cwd = u.Path
+				}
+			}
+			var dur time.Duration
+			var durSecs float64
+			var hasDurSecs bool
+			if db, ok := codexTrimObject(ce.Duration); ok {
+				var d codexDurationWire
+				if err := json.Unmarshal(db, &d); err != nil {
+					return err
+				}
+				var secs, nanos float64
+				if d.Secs != nil {
+					secs = *d.Secs
+					durSecs = secs
+					hasDurSecs = true
+				}
+				if d.Nanos != nil {
+					nanos = *d.Nanos
+				}
+				dur = time.Duration(secs)*time.Second + time.Duration(nanos)
+			}
+			var exitCode *int
+			eb := bytes.TrimSpace(ce.ExitCode)
+			if len(eb) > 0 && (eb[0] == '-' || (eb[0] >= '0' && eb[0] <= '9')) {
+				var n float64
+				if err := json.Unmarshal(eb, &n); err != nil {
+					return err
+				}
+				code := int(n)
+				exitCode = &code
+			}
+			cmd := model.Command{
+				ID:       ce.ID,
+				Command:  script,
+				Cwd:      cwd,
+				Duration: dur,
+				Started:  at.Add(-dur),
+				At:       at,
+				Done:     true,
+				ExitCode: exitCode,
+				Failed:   exitCode != nil && *exitCode != 0 || ce.Status == "failed",
+			}
+			silent := codexRawOutputSilent(ce.AggregatedOutput)
+			ops := ephemeralOps(cmdText)
+			var agg, codeStr string
+			if len(ops) > 0 {
+				if ab := bytes.TrimSpace(ce.AggregatedOutput); len(ab) > 0 && ab[0] == '"' {
+					_ = json.Unmarshal(ab, &agg)
+				}
+				if len(eb) > 0 {
+					var codeVal any
+					_ = json.Unmarshal(eb, &codeVal)
+					codeStr = fmt.Sprint(codeVal)
+				} else {
+					codeStr = "<nil>"
+				}
+			}
+			a.Commands.Start(cmd)
+			noteCheck(a, cmd)
+			f.script.Commands++
+			reason := "命令失败"
+			if cmd.ExitCode != nil {
+				reason = fmt.Sprintf("退出码 %d", *cmd.ExitCode)
+			}
+			a.Result(commandResult(cmd.Command, at, commandEnd{Cwd: cmd.Cwd, Code: cmd.ExitCode, Failed: cmd.Failed, Silent: silent, Reason: reason}))
+			if len(ops) > 0 {
+				start := at
+				if hasDurSecs {
+					start = at.Add(-time.Duration(durSecs) * time.Second)
+				}
+				noteEphemeralEnv(a, ephemeralCall{ops: ops, at: start}, agg, ce.Status == "failed" || codeStr != "0" && codeStr != "<nil>", at)
+			}
+		case "ContextCompaction":
+			a.Usage.Compactions++
+		case "SubAgentActivity":
+			var sa struct {
+				ID            string `json:"id"`
+				Kind          string `json:"kind"`
+				AgentThreadID string `json:"agent_thread_id"`
+				AgentPath     string `json:"agent_path"`
+			}
+			if err := json.Unmarshal(ib, &sa); err != nil {
+				return err
+			}
+			if sa.AgentThreadID == "" {
+				return nil
+			}
+			child := c.ensure(sa.AgentThreadID, id, sa.AgentPath)
+			call := c.calls[sa.ID]
+			if sa.AgentPath != "" {
+				c.aliases[sa.AgentPath] = sa.AgentThreadID
+				child.Name = filepath.Base(sa.AgentPath)
+			}
+			if call.TaskID != "" {
+				c.bindTask(child, call, at)
+			}
+			switch sa.Kind {
+			case "started":
+				model.SetAgentStatus(child, model.Active, at)
+				if call.TaskID != "" {
+					model.SetTaskStatus(c.tasks[call.TaskID], model.Active, at)
+				}
+			case "completed":
+				model.SetAgentStatus(child, model.Complete, at)
+				if strings.HasPrefix(sa.ID, "subagent-completed-") {
+					c.completions = append(c.completions, codexCompletion{Child: sa.AgentThreadID, Turn: strings.TrimPrefix(sa.ID, "subagent-completed-"), At: at})
+				}
+			}
+		case "CollabAgentToolCall":
+			var col struct {
+				AgentsStates codexRawJSON `json:"agents_states"`
+			}
+			if err := json.Unmarshal(ib, &col); err != nil {
+				return err
+			}
+			asb, ok := codexNonEmptyObject(col.AgentsStates)
+			if !ok {
+				return nil
+			}
+			var states map[string]codexRawJSON
+			if err := json.Unmarshal(asb, &states); err != nil {
+				return err
+			}
+			decoded := make(map[string]string, len(states))
+			for childID, raw := range states {
+				vb := bytes.TrimSpace(raw)
+				var st string
+				switch {
+				case len(vb) > 0 && vb[0] == '"':
+					if err := json.Unmarshal(vb, &st); err != nil {
+						return err
+					}
+				case len(vb) > 0 && vb[0] == '{':
+					var s struct {
+						Status string `json:"status"`
+					}
+					if err := json.Unmarshal(vb, &s); err != nil {
+						return err
+					}
+					st = s.Status
+				}
+				decoded[childID] = st
+			}
+			for childID, st := range decoded {
+				child := c.ensure(childID, id, "")
+				if st == "errored" || st == "failed" {
+					model.SetAgentStatus(child, model.Failed, at)
+				}
+				if st == "completed" {
+					model.SetAgentStatus(child, model.Complete, at)
+				}
+			}
+		case "AgentMessage":
+			var am struct {
+				ID       string       `json:"id"`
+				Delivery string       `json:"delivery"`
+				Phase    string       `json:"phase"`
+				Content  codexRawJSON `json:"content"`
+			}
+			if err := json.Unmarshal(ib, &am); err != nil {
+				return err
+			}
+			if am.ID != "" && f.seen[am.ID] {
+				return nil
+			}
+			if am.Delivery == "async" {
+				return nil
+			}
+			chunks, err := codexDecodeChunks(am.Content)
+			if err != nil {
+				return err
+			}
+			if am.ID != "" {
+				f.seen[am.ID] = true
+			}
+			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "assistant", Text: codexContentText(chunks), NativeID: am.ID})
+			if !f.turnEvents && (am.Phase == "final_answer" || am.Phase == "final") {
+				model.SetAgentStatus(a, model.Done, at)
+			}
+		}
+	}
+	return nil
 }
 
 // apply is one record of thread id's transcript. The read-only session page
@@ -1351,10 +2747,26 @@ func (c *codexCollector) finalize() {
 // files of a directory: the header, then the files' text in <INSTRUCTIONS>.
 const codexAgentsHeader = "# AGENTS.md instructions for "
 
+var codexAgentsHeaderBytes = []byte(codexAgentsHeader)
+
 func codexRules(content any, at time.Time) *model.CodexRules {
 	for _, chunk := range arr(content) {
 		text := str(obj(chunk)["text"])
 		rest, ok := strings.CutPrefix(text, codexAgentsHeader)
+		if !ok {
+			continue
+		}
+		dir, body, _ := strings.Cut(rest, "\n")
+		body = strings.TrimSpace(body)
+		body = strings.TrimSuffix(strings.TrimPrefix(body, "<INSTRUCTIONS>"), "</INSTRUCTIONS>")
+		return &model.CodexRules{Dir: strings.TrimSpace(dir), Bytes: len(strings.TrimSpace(body)), Read: at}
+	}
+	return nil
+}
+
+func codexRulesChunks(chunks []codexContentChunk, at time.Time) *model.CodexRules {
+	for _, chunk := range chunks {
+		rest, ok := strings.CutPrefix(chunk.Text, codexAgentsHeader)
 		if !ok {
 			continue
 		}

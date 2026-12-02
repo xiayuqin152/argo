@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -240,6 +241,26 @@ func Current(target Target, name string) (Package, error) {
 	return p, err
 }
 
+const stagingPrefix = ".staging-"
+
+// checkTargetWritable performs O(1) stat-only safety checks on the skill
+// target directory before any source fetch or staging I/O.
+func checkTargetWritable(target Target, name string) error {
+	if !validName.MatchString(name) {
+		return errors.New("非法技能目录名")
+	}
+	dir := filepath.Join(target.Root, name)
+	if err := NoLinks(target.Root, dir); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+		return errors.New("目标是 Git checkout，请选择独立的技能安装目录")
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 func writableCurrent(target Target, name string) (Package, error) {
 	p, err := Current(target, name)
 	if err != nil {
@@ -312,6 +333,18 @@ func (s Store) History(target Target, name string) ([]Record, error) {
 	return out, nil
 }
 
+type reviewTargetHeader struct {
+	Target struct {
+		Root string `json:"root"`
+	} `json:"target"`
+	Name string `json:"name"`
+}
+
+type reviewExpiryHeader struct {
+	Version int       `json:"version"`
+	Expires time.Time `json:"expires"`
+}
+
 // removeReviewsFor deletes every still-on-disk preview that selected this
 // target root and skill name, regardless of whether it was applied.
 func (s Store) removeReviewsFor(root, name string) {
@@ -328,19 +361,20 @@ func (s Store) removeReviewsFor(root, name string) {
 		if err != nil {
 			continue
 		}
-		var rd reviewDoc
-		if json.Unmarshal(b, &rd) != nil {
+		var rh reviewTargetHeader
+		if json.Unmarshal(b, &rh) != nil {
 			continue
 		}
-		if rd.Target.Root == root && rd.Name == name {
+		if rh.Target.Root == root && rh.Name == name {
 			os.RemoveAll(filepath.Join(dir, e.Name()))
 		}
 	}
 }
 
-// pruneExpiredReviews removes review packages past their 24h expiry. A
-// preview that was already applied is removed by Apply, so only time drives
-// this sweep; unreadable or foreign entries are left alone.
+// pruneExpiredReviews removes review packages past their 24h expiry and
+// orphaned .staging-* directories older than 24h. A preview that was already
+// applied is removed by Apply, so only time drives this sweep; unreadable or
+// foreign entries are left alone.
 func (s Store) pruneExpiredReviews(now time.Time) {
 	root := filepath.Join(s.Dir, "reviews")
 	entries, err := os.ReadDir(root)
@@ -348,10 +382,20 @@ func (s Store) pruneExpiredReviews(now time.Time) {
 		return
 	}
 	for _, e := range entries {
-		if !e.IsDir() || !validID.MatchString(e.Name()) {
+		if !e.IsDir() {
 			continue
 		}
-		dir := filepath.Join(root, e.Name())
+		name := e.Name()
+		dir := filepath.Join(root, name)
+		if strings.HasPrefix(name, stagingPrefix) {
+			if info, err := e.Info(); err == nil && now.Sub(info.ModTime()) > 24*time.Hour {
+				os.RemoveAll(dir)
+			}
+			continue
+		}
+		if !validID.MatchString(name) {
+			continue
+		}
 		b, err := os.ReadFile(filepath.Join(dir, "review.json"))
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
@@ -359,12 +403,12 @@ func (s Store) pruneExpiredReviews(now time.Time) {
 			}
 			continue
 		}
-		var rf reviewDoc
-		if err = json.Unmarshal(b, &rf); err != nil {
-			os.RemoveAll(dir) // corrupt preview; ReadReview would quarantine it anyway
+		var rh reviewExpiryHeader
+		if err = json.Unmarshal(b, &rh); err != nil {
+			os.RemoveAll(dir) // corrupt or legacy v0 preview; ReadReview would quarantine it anyway
 			continue
 		}
-		if now.After(rf.Expires) {
+		if now.After(rh.Expires) {
 			os.RemoveAll(dir)
 		}
 	}
@@ -408,9 +452,96 @@ func (s Store) pruneVersions(history []Record) error {
 // Prepare snapshots source bytes before displaying the runnable-file list.
 // Apply can only write this reviewed snapshot to this one selected target.
 func (s Store) Prepare(ctx context.Context, target Target, name string, source Source, builtin func() (Package, error), rollback bool) (Review, error) {
+	if rollback {
+		return s.prepareRollback(target, name)
+	}
+	if !validName.MatchString(name) {
+		return Review{}, fmt.Errorf("%w：非法技能目录名", ErrInvalid)
+	}
+	resolvedTarget, err := ResolveTarget(target)
+	if err != nil {
+		return Review{}, fmt.Errorf("%w：%s", ErrInvalid, err)
+	}
+	if err = checkTargetWritable(resolvedTarget, name); err != nil {
+		return Review{}, fmt.Errorf("%w：%s", ErrInvalid, err)
+	}
+	var p Package
+	switch source.Kind {
+	case "local":
+		if !filepath.IsAbs(source.Path) {
+			return Review{}, fmt.Errorf("%w：本地来源须为绝对路径", ErrInvalid)
+		}
+		p, err = Inspect(source.Path)
+	case "git":
+		p, err = FromGit(ctx, source.Path, source.Subdir)
+	case "builtin":
+		p, err = builtin()
+	default:
+		return Review{}, fmt.Errorf("%w：来源须为 local、git 或 builtin", ErrInvalid)
+	}
+	if err != nil {
+		return Review{}, fmt.Errorf("%w：%s", ErrInvalid, err)
+	}
+	nonce, err := id()
+	if err != nil {
+		return Review{}, err
+	}
+	p.Name = name
+	p.Source = configxfer.RedactURL(p.Source)
+	// Credentials never reach disk or the API: the persisted source URL is
+	// sanitized at the single write point.
+	source = SanitizeSource(source)
+
+	reviewsDir := filepath.Join(s.Dir, "reviews")
+	stageDir := filepath.Join(reviewsDir, stagingPrefix+nonce)
+	committed := false
+	defer func() {
+		if !committed {
+			os.RemoveAll(stageDir)
+		}
+	}()
+	if err = p.Write(filepath.Join(stageDir, "package")); err != nil {
+		return Review{}, err
+	}
+
 	transactions.Lock()
 	defer transactions.Unlock()
-	s.pruneExpiredReviews(time.Now().UTC())
+	now := time.Now().UTC()
+	s.pruneExpiredReviews(now)
+	finalTarget, err := ResolveTarget(resolvedTarget)
+	if err != nil {
+		return Review{}, fmt.Errorf("%w：%s", ErrInvalid, err)
+	}
+	current, err := writableCurrent(finalTarget, name)
+	if err != nil {
+		return Review{}, fmt.Errorf("%w：%s", ErrInvalid, err)
+	}
+	finalDir := filepath.Join(reviewsDir, nonce)
+	if err = os.Rename(stageDir, finalDir); err != nil {
+		return Review{}, err
+	}
+	committed = true
+	r := Review{
+		Record:   Record{ID: nonce, At: now, Action: "install", Target: finalTarget, Name: name, Source: source, Version: p.Version, Commit: p.Commit, Previous: current.Version},
+		Package:  p,
+		Expected: current.Version,
+		Expires:  now.Add(24 * time.Hour),
+	}
+	if err = reviewKind.Write(filepath.Join(finalDir, "review.json"), newReviewDoc(r)); err != nil {
+		os.RemoveAll(finalDir)
+		return Review{}, err
+	}
+	return r, nil
+}
+
+// prepareRollback runs rollback preview completely inside transactions.Lock so
+// concurrent Apply/Uninstall cannot prune versions/<last.ID>/before or advance
+// the installed target while the rollback snapshot is inspected.
+func (s Store) prepareRollback(target Target, name string) (Review, error) {
+	transactions.Lock()
+	defer transactions.Unlock()
+	now := time.Now().UTC()
+	s.pruneExpiredReviews(now)
 	if !validName.MatchString(name) {
 		return Review{}, fmt.Errorf("%w：非法技能目录名", ErrInvalid)
 	}
@@ -422,35 +553,15 @@ func (s Store) Prepare(ctx context.Context, target Target, name string, source S
 	if err != nil {
 		return Review{}, fmt.Errorf("%w：%s", ErrInvalid, err)
 	}
-	var p Package
-	action := "install"
-	if rollback {
-		history, e := s.History(target, name)
-		if e != nil {
-			return Review{}, e
-		}
-		if len(history) == 0 || history[len(history)-1].Previous == "" {
-			return Review{}, fmt.Errorf("%w：没有可回滚的上一版", ErrInvalid)
-		}
-		last := history[len(history)-1]
-		p, err = Inspect(filepath.Join(s.Dir, "versions", last.ID, "before"))
-		action = "rollback"
-		source = Source{Kind: "history", Path: last.ID}
-	} else {
-		switch source.Kind {
-		case "local":
-			if !filepath.IsAbs(source.Path) {
-				return Review{}, fmt.Errorf("%w：本地来源须为绝对路径", ErrInvalid)
-			}
-			p, err = Inspect(source.Path)
-		case "git":
-			p, err = FromGit(ctx, source.Path, source.Subdir)
-		case "builtin":
-			p, err = builtin()
-		default:
-			return Review{}, fmt.Errorf("%w：来源须为 local、git 或 builtin", ErrInvalid)
-		}
+	history, err := s.History(target, name)
+	if err != nil {
+		return Review{}, err
 	}
+	if len(history) == 0 || history[len(history)-1].Previous == "" {
+		return Review{}, fmt.Errorf("%w：没有可回滚的上一版", ErrInvalid)
+	}
+	last := history[len(history)-1]
+	p, err := Inspect(filepath.Join(s.Dir, "versions", last.ID, "before"))
 	if err != nil {
 		return Review{}, fmt.Errorf("%w：%s", ErrInvalid, err)
 	}
@@ -458,18 +569,22 @@ func (s Store) Prepare(ctx context.Context, target Target, name string, source S
 	if err != nil {
 		return Review{}, err
 	}
-	now := time.Now().UTC()
 	p.Name = name
 	p.Source = configxfer.RedactURL(p.Source)
-	// Credentials never reach disk or the API: the persisted source URL is
-	// sanitized at the single write point.
-	source = SanitizeSource(source)
-	r := Review{Record: Record{ID: nonce, At: now, Action: action, Target: target, Name: name, Source: source, Version: p.Version, Commit: p.Commit, Previous: current.Version}, Package: p, Expected: current.Version, Expires: now.Add(24 * time.Hour)}
+	source := SanitizeSource(Source{Kind: "history", Path: last.ID})
+	r := Review{
+		Record:   Record{ID: nonce, At: now, Action: "rollback", Target: target, Name: name, Source: source, Version: p.Version, Commit: p.Commit, Previous: current.Version},
+		Package:  p,
+		Expected: current.Version,
+		Expires:  now.Add(24 * time.Hour),
+	}
 	dir := filepath.Join(s.Dir, "reviews", nonce)
 	if err = p.Write(filepath.Join(dir, "package")); err != nil {
+		os.RemoveAll(dir)
 		return Review{}, err
 	}
 	if err = reviewKind.Write(filepath.Join(dir, "review.json"), newReviewDoc(r)); err != nil {
+		os.RemoveAll(dir)
 		return Review{}, err
 	}
 	return r, nil

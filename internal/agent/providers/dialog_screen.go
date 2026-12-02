@@ -30,13 +30,7 @@ var codexQuestionHeader = regexp.MustCompile(`^Question (\d+)/(\d+)\b`)
 // dialog for items, or when the question cannot be told apart: a remote
 // answer then sends nothing.
 func QuestionOnScreen(engine string, lines []string, items []model.AskItem) (DialogPosition, bool) {
-	marks := promptMarks(engine)
-	from := 0
-	for i, line := range lines {
-		if promptRow(marks, line) {
-			from = i + 1
-		}
-	}
+	from := lastPromptRow(promptMarks(engine), lines) + 1
 	rows := lines[from:]
 	switch engine {
 	case "claude":
@@ -117,7 +111,7 @@ func codexQuestionOnScreen(rows []string, items []model.AskItem) (DialogPosition
 // choiceRow reports a dialog's option row, highlighted or not: 「❯ 1. api」,
 // 「› 1. api」, 「2. web」.
 func choiceRow(line string) bool {
-	return strings.HasPrefix(line, "❯") || numberedChoice([]rune(strings.TrimLeft(line, "❯› ")))
+	return strings.HasPrefix(line, "❯") || numberedChoice(strings.TrimLeft(line, "❯› "))
 }
 
 // onlyItem is the one question of items whose text is text (spacing and

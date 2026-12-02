@@ -131,6 +131,13 @@ type Session struct {
 	closing       sync.Once
 }
 
+func (s *Session) isManualContext() bool {
+	s.selMu.Lock()
+	manual := s.manualContext
+	s.selMu.Unlock()
+	return manual
+}
+
 // queueSelection replaces any unsent selection with sel.
 func (s *Session) queueSelection(sel Selection) {
 	s.selMu.Lock()
@@ -462,6 +469,19 @@ func (m *Manager) janitor() {
 }
 
 func (m *Manager) reap() {
+	now := time.Now()
+	m.mu.Lock()
+	check := false
+	for _, s := range m.sessions {
+		if now.Sub(s.started) > m.opts.StartGrace {
+			check = true
+			break
+		}
+	}
+	m.mu.Unlock()
+	if !check {
+		return
+	}
 	live, err := m.opts.Live()
 	if err != nil {
 		return
@@ -659,21 +679,56 @@ func (m *Manager) Selection(sel Selection) {
 	if !filepath.IsAbs(sel.Path) || len(sel.Workspaces) == 0 {
 		return
 	}
-	sel.Path = filepath.Clean(sel.Path)
-	ws := map[string]bool{}
-	for _, w := range sel.Workspaces {
-		ws[w] = true
-	}
 	m.mu.Lock()
-	sessions := make([]*Session, 0, len(m.sessions))
-	for _, s := range m.sessions {
-		if ws[s.WS] {
-			sessions = append(sessions, s)
+	if len(m.sessions) == 0 {
+		m.mu.Unlock()
+		return
+	}
+	var sessions []*Session
+	if len(sel.Workspaces) == 1 {
+		wantWS := sel.Workspaces[0]
+		for _, s := range m.sessions {
+			if s.WS == wantWS {
+				sessions = append(sessions, s)
+			}
+		}
+	} else {
+		ws := make(map[string]bool, len(sel.Workspaces))
+		for _, w := range sel.Workspaces {
+			ws[w] = true
+		}
+		for _, s := range m.sessions {
+			if ws[s.WS] {
+				sessions = append(sessions, s)
+			}
 		}
 	}
 	m.mu.Unlock()
+	if len(sessions) == 0 {
+		return
+	}
+	n := 0
 	for _, s := range sessions {
-		if s.contains(sel.Path) {
+		if !s.isManualContext() {
+			sessions[n] = s
+			n++
+		}
+	}
+	sessions = sessions[:n]
+	if len(sessions) == 0 {
+		return
+	}
+	sel.Path = filepath.Clean(sel.Path)
+	real, err := resolveExisting(sel.Path)
+	if err != nil {
+		return
+	}
+	var resolvedRoots map[string]string
+	if len(sessions) > 1 {
+		resolvedRoots = make(map[string]string)
+	}
+	for _, s := range sessions {
+		if s.containsResolved(real, resolvedRoots) {
 			s.queueSelection(sel)
 		}
 	}
@@ -772,9 +827,30 @@ func (s *Session) contains(path string) bool {
 	if err != nil {
 		return false
 	}
+	return s.containsResolved(real, nil)
+}
+
+func (s *Session) containsResolved(real string, resolvedRoots map[string]string) bool {
 	for _, r := range s.Roots {
-		root, err := filepath.EvalSymlinks(filepath.Clean(r.Path))
-		if err != nil {
+		cleaned := filepath.Clean(r.Path)
+		var root string
+		if resolvedRoots != nil {
+			if cached, ok := resolvedRoots[cleaned]; ok {
+				root = cached
+			} else {
+				if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+					root = resolved
+				}
+				resolvedRoots[cleaned] = root
+			}
+		} else {
+			resolved, err := filepath.EvalSymlinks(cleaned)
+			if err != nil {
+				continue
+			}
+			root = resolved
+		}
+		if root == "" {
 			continue
 		}
 		if within(real, root) {

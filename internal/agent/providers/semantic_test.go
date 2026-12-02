@@ -273,3 +273,69 @@ func TestSessionChanges(t *testing.T) {
 		t.Error("an unknown CLI is not an error")
 	}
 }
+
+func TestPatchFilesFindWhatTheirPatternMatches(t *testing.T) {
+	pattern := regexp.MustCompile(`\*\*\* (?:Add|Update|Delete) File: ([^\n\\]+)`)
+	parts := []string{"*** ", "***", "*", "Add File: ", "Update File: ", "Delete File: ", " ", "\n", `\`, "\xff", "a/b.go", "中文.go"}
+	random := rand.New(rand.NewSource(1))
+	for i := 0; i < 50000; i++ {
+		var b strings.Builder
+		for n := random.Intn(10); n >= 0; n-- {
+			b.WriteString(parts[random.Intn(len(parts))])
+		}
+		s := b.String()
+		matches := pattern.FindAllStringSubmatch(s, -1)
+		want := ""
+		if len(matches) > 0 {
+			want = matches[0][1]
+		}
+		if first, n := patchFiles(s); first != want || n != len(matches) {
+			t.Fatalf("patchFiles(%q) = %q, %d; the pattern finds %q, %d", s, first, n, want, len(matches))
+		}
+	}
+	sample := "*** Begin Patch\n*** Update File: /repo/internal/a.go\n@@ -1 +1 @@\n-x\n+y\n*** Add File: /repo/internal/b.go\n+z\n*** Delete File: /repo/internal/c.go\n"
+	if allocs := testing.AllocsPerRun(100, func() {
+		first, n := patchFiles(sample)
+		if first != "/repo/internal/a.go" || n != 3 {
+			t.Fatalf("unexpected patchFiles: %q %d", first, n)
+		}
+	}); allocs != 0 {
+		t.Fatalf("patchFiles allocs = %v, want 0", allocs)
+	}
+	diffSample := "--- a/f.go\n+++ b/f.go\n@@ -1,2 +1,3 @@\n-old\n+new\n++more\n--less\n context\n"
+	if allocs := testing.AllocsPerRun(100, func() {
+		a, r := diffCounts(diffSample)
+		if a != 2 || r != 2 {
+			t.Fatalf("unexpected diffCounts: %d %d", a, r)
+		}
+	}); allocs != 0 {
+		t.Fatalf("diffCounts allocs = %v, want 0", allocs)
+	}
+}
+
+func TestDiffCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		diff      string
+		add, rem  int
+	}{
+		{"empty", "", 0, 0},
+		{"no-trailing-newline", "-old\n+new", 1, 1},
+		{"trailing-newline", "-old\n+new\n", 1, 1},
+		{"headers-ignored", "--- a/x.go\n+++ b/x.go\n@@ -1 +1 @@\n-a\n+b\n", 1, 1},
+		{"double-plus-minus-body", "++body-add\n--body-rem\n+++header\n---header\n", 1, 1},
+		{"blank-lines", "\n\n+a\n\n-b\n\n", 1, 1},
+		{"crlf", "--- a/x.go\r\n+++ b/x.go\r\n-old\r\n+new\r\n+two\r\n", 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			add, rem := diffCounts(tc.diff)
+			if add != tc.add || rem != tc.rem {
+				t.Fatalf("diffCounts(%q) = %d, %d; want %d, %d", tc.diff, add, rem, tc.add, tc.rem)
+			}
+		})
+	}
+	sample := "--- a/x.go\n+++ b/x.go\n-old\n+new\n++body\n--body\n\n context"
+	if allocs := testing.AllocsPerRun(100, func() { _, _ = diffCounts(sample) }); allocs != 0 {
+		t.Fatalf("diffCounts allocs = %v, want 0", allocs)
+	}
+}

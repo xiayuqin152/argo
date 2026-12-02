@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"loom/internal/control"
@@ -55,5 +56,71 @@ func TestPromptLimitIsStreamedAndUsageClass(t *testing.T) {
 	}
 	if _, err := readPrompt("", []string{strings.Repeat("x", promptLimit+1)}); control.ExitCode(err) != control.CodeUsage {
 		t.Fatalf("oversize argument prompt: %v", err)
+	}
+}
+
+func TestPromptLimitRegularBoundarySparseAndNonRegular(t *testing.T) {
+	dir := t.TempDir()
+
+	// Exact promptLimit-sized regular file must succeed.
+	exactPath := filepath.Join(dir, "exact.txt")
+	exactBytes := []byte(strings.Repeat("a", promptLimit))
+	if err := os.WriteFile(exactPath, exactBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readPrompt(exactPath, nil)
+	if err != nil || len(got) != promptLimit || got != string(exactBytes) {
+		t.Fatalf("exact promptLimit file: len=%d err=%v", len(got), err)
+	}
+
+	// Huge sparse file (1 GiB) must be rejected immediately via Stat without reading.
+	sparsePath := filepath.Join(dir, "sparse.txt")
+	sf, err := os.Create(sparsePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sf.Truncate(1 << 30); err != nil {
+		sf.Close()
+		t.Fatal(err)
+	}
+	sf.Close()
+	if _, err := readPrompt(sparsePath, nil); control.ExitCode(err) != control.CodeUsage || !strings.Contains(err.Error(), "16 MiB") {
+		t.Fatalf("huge sparse file: exit=%d err=%v", control.ExitCode(err), err)
+	}
+
+	// Non-regular char device (/dev/null) returns empty string cleanly.
+	if got, err := readPrompt(os.DevNull, nil); err != nil || got != "" {
+		t.Fatalf("/dev/null prompt: %q %v", got, err)
+	}
+
+	// Non-regular FIFO streams cleanly without relying on Stat().Size().
+	fifoPath := filepath.Join(dir, "prompt.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeErr := make(chan error, 1)
+	go func() {
+		f, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+		if err != nil {
+			writeErr <- err
+			return
+		}
+		_, err = f.WriteString("from-fifo")
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		writeErr <- err
+	}()
+	fifoPrompt, err := readPrompt(fifoPath, nil)
+	if werr := <-writeErr; werr != nil {
+		t.Fatalf("fifo writer: %v", werr)
+	}
+	if err != nil || fifoPrompt != "from-fifo" {
+		t.Fatalf("fifo prompt: %q %v", fifoPrompt, err)
+	}
+
+	// Directory is non-regular and still returns a read error (EISDIR).
+	if _, err := readPrompt(dir, nil); err == nil {
+		t.Fatal("reading directory as prompt should fail")
 	}
 }

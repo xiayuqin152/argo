@@ -120,11 +120,7 @@ func worktreeCommand(args []string) error {
 	return suggestSubcommandError("worktree", args[0], nativeSubcommandNames("worktree"))
 }
 
-func worktreeService() (*worktrees.Service, error) {
-	store, err := workspace.Open()
-	if err != nil {
-		return nil, err
-	}
+func worktreeService(store *workspace.Store) *worktrees.Service {
 	return worktrees.New(worktrees.Options{
 		Store:     store,
 		Terminals: cliWorktreeTerminals,
@@ -146,7 +142,7 @@ func worktreeService() (*worktrees.Service, error) {
 				fmt.Fprintf(os.Stderr, "回收 %s 的端口段失败：%v\n", req.Path, err)
 			}
 		},
-	}), nil
+	})
 }
 
 // cliWorktreeTerminals reads ptyd directly. A daemon that is not running has
@@ -182,11 +178,7 @@ func cliWorktreeTerminals() ([]worktrees.Terminal, error) {
 
 // worktreeDefaultProject infers the current Project from the cwd, or uses the
 // only Project. Anything ambiguous asks for --project instead of guessing.
-func worktreeDefaultProject() (string, error) {
-	store, err := workspace.Open()
-	if err != nil {
-		return "", err
-	}
+func worktreeDefaultProject(store *workspace.Store) (string, error) {
 	projects, err := store.Projects()
 	if err != nil {
 		return "", err
@@ -233,17 +225,17 @@ func worktreeList(args []string) error {
 	if f.NArg() != 0 {
 		return usageError(errors.New("usage: argo worktree list [--project ID|all] [--json]"))
 	}
-	id := *project
-	if id == "" {
-		var err error
-		if id, err = worktreeDefaultProject(); err != nil {
-			return usageError(err)
-		}
-	}
-	svc, err := worktreeService()
+	store, err := workspace.Open()
 	if err != nil {
 		return worktreeErr(err)
 	}
+	id := *project
+	if id == "" {
+		if id, err = worktreeDefaultProject(store); err != nil {
+			return usageError(err)
+		}
+	}
+	svc := worktreeService(store)
 	res, err := svc.List(context.Background(), id)
 	if err != nil {
 		return worktreeErr(err)
@@ -354,17 +346,17 @@ func worktreeCheck(args []string) error {
 	if strings.HasPrefix(*base, "-") {
 		return usageError(errors.New("base 不合法"))
 	}
-	id := *project
-	if id == "" {
-		var err error
-		if id, err = worktreeDefaultProject(); err != nil {
-			return usageError(err)
-		}
-	}
-	svc, err := worktreeService()
+	store, err := workspace.Open()
 	if err != nil {
 		return worktreeErr(err)
 	}
+	id := *project
+	if id == "" {
+		if id, err = worktreeDefaultProject(store); err != nil {
+			return usageError(err)
+		}
+	}
+	svc := worktreeService(store)
 	res, err := svc.Precheck(context.Background(), id, *base)
 	if err != nil {
 		return worktreeErr(err)
@@ -545,10 +537,11 @@ func worktreeRemove(args []string) error {
 	if !filepath.IsAbs(path) {
 		return usageError(errors.New("需要一个绝对路径"))
 	}
-	svc, err := worktreeService()
+	store, err := workspace.Open()
 	if err != nil {
 		return worktreeErr(err)
 	}
+	svc := worktreeService(store)
 	id := *project
 	if id == "" {
 		if id, err = svc.FindProject(context.Background(), path); err != nil {
@@ -633,16 +626,15 @@ func worktreePrune(args []string) error {
 	if err := parseCommand(f, args); err != nil {
 		return err
 	}
-	id := *project
-	if id == "" {
-		var err error
-		if id, err = worktreeDefaultProject(); err != nil {
-			return usageError(err)
-		}
-	}
-	svc, err := worktreeService()
+	store, err := workspace.Open()
 	if err != nil {
 		return worktreeErr(err)
+	}
+	id := *project
+	if id == "" {
+		if id, err = worktreeDefaultProject(store); err != nil {
+			return usageError(err)
+		}
 	}
 	paths := make([]string, 0, f.NArg())
 	for _, p := range f.Args() {
@@ -653,16 +645,11 @@ func worktreePrune(args []string) error {
 		paths = append(paths, abs)
 	}
 	if len(paths) == 0 {
-		list, err := svc.List(context.Background(), id)
+		prunable, err := worktrees.New(worktrees.Options{Store: store}).ListPrunable(context.Background(), id)
 		if err != nil {
 			return worktreeErr(err)
 		}
-		n := 0
-		for _, e := range list.Worktrees {
-			if e.Main || !(e.Prunable || e.Missing) {
-				continue
-			}
-			n++
+		for _, e := range prunable {
 			line := "  " + e.Path
 			if e.Branch != "" {
 				line += "（分支 " + e.Branch + "）"
@@ -674,12 +661,13 @@ func worktreePrune(args []string) error {
 			}
 			fmt.Println(line)
 		}
-		if n == 0 {
+		if len(prunable) == 0 {
 			fmt.Println("没有失效的工作树记录")
 			return nil
 		}
-		return fmt.Errorf("以上 %d 个失效记录未清理；确认后把要清理的路径作为参数重新执行（argo worktree prune <路径>…）", n)
+		return fmt.Errorf("以上 %d 个失效记录未清理；确认后把要清理的路径作为参数重新执行（argo worktree prune <路径>…）", len(prunable))
 	}
+	svc := worktreeService(store)
 	req := worktrees.PruneRequest{Project: id, Paths: paths}
 	if *rescue {
 		req.Rescue = paths
@@ -723,22 +711,22 @@ func worktreeExternal(args []string) error {
 	if f.NArg() != 0 {
 		return usageError(errors.New("usage: argo worktree external [--project ID] [--json]"))
 	}
-	id := *project
-	if id == "" {
-		var err error
-		if id, err = worktreeDefaultProject(); err != nil {
-			return usageError(err)
-		}
-	}
-	svc, err := worktreeService()
+	store, err := workspace.Open()
 	if err != nil {
 		return worktreeErr(err)
 	}
+	id := *project
+	if id == "" {
+		if id, err = worktreeDefaultProject(store); err != nil {
+			return usageError(err)
+		}
+	}
+	svc := worktreeService(store)
 	entries, warnings, err := svc.ScanExternal(context.Background(), id)
 	if err != nil {
 		return worktreeErr(err)
 	}
-	roots, err := cliScanRoots(id)
+	roots, err := cliScanRoots(store, id)
 	if err != nil {
 		return worktreeErr(err)
 	}
@@ -798,11 +786,7 @@ func stateMark(state string) string {
 	}
 }
 
-func cliScanRoots(id string) ([]string, error) {
-	store, err := workspace.Open()
-	if err != nil {
-		return nil, err
-	}
+func cliScanRoots(store *workspace.Store, id string) ([]string, error) {
 	p, err := store.GetProject(id)
 	if err != nil {
 		return nil, err
@@ -821,23 +805,22 @@ func worktreeScanRoot(args []string) error {
 	if err := parseCommand(f, args[1:]); err != nil {
 		return err
 	}
-	id := *project
-	if id == "" {
-		var err error
-		if id, err = worktreeDefaultProject(); err != nil {
-			return usageError(err)
-		}
-	}
-	svc, err := worktreeService()
+	store, err := workspace.Open()
 	if err != nil {
 		return worktreeErr(err)
+	}
+	id := *project
+	if id == "" {
+		if id, err = worktreeDefaultProject(store); err != nil {
+			return usageError(err)
+		}
 	}
 	switch action {
 	case "list", "ls":
 		if f.NArg() != 0 {
 			return usageError(errors.New("usage: argo worktree scan-root list [--project ID] [--json]"))
 		}
-		roots, err := cliScanRoots(id)
+		roots, err := cliScanRoots(store, id)
 		if err != nil {
 			return worktreeErr(err)
 		}
@@ -861,6 +844,7 @@ func worktreeScanRoot(args []string) error {
 		if err != nil {
 			return usageError(err)
 		}
+		svc := worktreeService(store)
 		var p workspace.Project
 		if action == "add" {
 			p, err = svc.AddScanRoot(id, path)
@@ -903,10 +887,11 @@ func worktreeExternalSet(args []string, state string) error {
 	if err != nil {
 		return usageError(err)
 	}
-	svc, err := worktreeService()
+	store, err := workspace.Open()
 	if err != nil {
 		return worktreeErr(err)
 	}
+	svc := worktreeService(store)
 	id := *project
 	if id == "" {
 		if id, err = svc.ExternalProject(abs); err != nil {
@@ -993,20 +978,22 @@ func worktreeSetupShow(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	payload := map[string]any{"repo": c.Repo, "portBase": base, "config": cfg, "supported": true}
+	var st worktreesetup.Status
 	if c.Worktree {
-		st, _ := worktreesetup.StatusForDir(c.Path)
-		payload["worktree"] = c.Path
-		payload["status"] = st
+		st, _ = worktreesetup.StatusForDir(c.Path)
 	}
 	if *asJSON {
+		payload := map[string]any{"repo": c.Repo, "portBase": base, "config": cfg, "supported": true}
+		if c.Worktree {
+			payload["worktree"] = c.Path
+			payload["status"] = st
+		}
 		b, _ := json.MarshalIndent(payload, "", "  ")
 		fmt.Fprintln(out, string(b))
 		return nil
 	}
 	fmt.Fprintf(out, "仓库：%s\n", c.Repo)
 	if c.Worktree {
-		st, _ := worktreesetup.StatusForDir(c.Path)
 		fmt.Fprintf(out, "工作树：%s\n", c.Path)
 		fmt.Fprintf(out, "状态：%s\n", st.State)
 		if st.PortRange != "" {

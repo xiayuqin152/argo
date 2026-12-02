@@ -1,7 +1,6 @@
 package model
 
 import (
-	"slices"
 	"time"
 )
 
@@ -56,13 +55,4 @@ func NewPlan(steps []PlanItem, at time.Time) *Plan {
 		return nil
 	}
 	return p
-}
-
-func (p *Plan) clone() *Plan {
-	if p == nil {
-		return nil
-	}
-	c := *p
-	c.Items = slices.Clone(p.Items)
-	return &c
 }

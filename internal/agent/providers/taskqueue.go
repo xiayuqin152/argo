@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -425,6 +427,30 @@ func defaultTaskLimits() TaskLimits {
 		UpstreamErrors: DefaultUpstreamErrors, UpstreamSessions: DefaultUpstreamSessions, UpstreamHold: DefaultUpstreamHold}
 }
 
+const (
+	taskLimitsStatStableAge = 100 * time.Millisecond
+	taskQueueLimitsCacheCap = 64
+)
+
+type taskQueueLimitsEntry struct {
+	stamp  string
+	limits TaskLimits
+}
+
+var taskLimitsCache = struct {
+	sync.Mutex
+	byPath map[string]taskQueueLimitsEntry
+}{byPath: map[string]taskQueueLimitsEntry{}}
+
+func taskQueueCloneLimits(l TaskLimits) TaskLimits {
+	if len(l.Per) == 0 {
+		l.Per = map[string]int{}
+	} else {
+		l.Per = maps.Clone(l.Per)
+	}
+	return l
+}
+
 // LoadTaskLimits reads the "tasks" section; a missing section is the default.
 func LoadTaskLimits() (TaskLimits, error) {
 	out := defaultTaskLimits()
@@ -432,8 +458,37 @@ func LoadTaskLimits() (TaskLimits, error) {
 	if err != nil {
 		return out, err
 	}
+	info, statErr := os.Stat(path)
+	if errors.Is(statErr, os.ErrNotExist) {
+		taskLimitsCache.Lock()
+		delete(taskLimitsCache.byPath, path)
+		taskLimitsCache.Unlock()
+		return out, nil
+	}
+	now := time.Now()
+	stable := statErr == nil && info.Mode().IsRegular() &&
+		now.Sub(info.ModTime()) >= taskLimitsStatStableAge &&
+		now.Sub(taskMetaCtime(info)) >= taskLimitsStatStableAge
+	var stamp string
+	if stable {
+		stamp = taskFileStamp(info)
+		taskLimitsCache.Lock()
+		if ent, ok := taskLimitsCache.byPath[path]; ok && ent.stamp == stamp {
+			cached := taskQueueCloneLimits(ent.limits)
+			taskLimitsCache.Unlock()
+			return cached, nil
+		}
+		taskLimitsCache.Unlock()
+	} else {
+		taskLimitsCache.Lock()
+		delete(taskLimitsCache.byPath, path)
+		taskLimitsCache.Unlock()
+	}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
+		taskLimitsCache.Lock()
+		delete(taskLimitsCache.byPath, path)
+		taskLimitsCache.Unlock()
 		return out, nil
 	}
 	if err != nil {
@@ -447,7 +502,19 @@ func LoadTaskLimits() (TaskLimits, error) {
 			return out, fmt.Errorf("读取 %s 失败：%v", path, err)
 		}
 	}
-	return parseTaskLimits(path, top.Tasks)
+	parsed, err := parseTaskLimits(path, top.Tasks)
+	if err != nil {
+		return parsed, err
+	}
+	if stable {
+		taskLimitsCache.Lock()
+		if len(taskLimitsCache.byPath) >= taskQueueLimitsCacheCap {
+			clear(taskLimitsCache.byPath)
+		}
+		taskLimitsCache.byPath[path] = taskQueueLimitsEntry{stamp: stamp, limits: taskQueueCloneLimits(parsed)}
+		taskLimitsCache.Unlock()
+	}
+	return parsed, nil
 }
 
 // parseTaskLimits reads a raw "tasks" section of the config file at path

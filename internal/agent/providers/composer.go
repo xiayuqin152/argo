@@ -4,7 +4,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"loom/internal/agent/model"
@@ -69,35 +68,28 @@ func ComposerKind(p model.Profile) string {
 // kind is ComposerKind's; lines are the screen rows, x and y the 0-based
 // cursor.
 func ComposerIdle(kind string, lines []string, x, y int) bool {
+	if y < 0 || y >= len(lines) {
+		return false
+	}
 	if kind == "gemini" {
 		text, at, ok := geminiInput(lines)
 		return ok && at == y && strings.HasPrefix(text, geminiPlaceholder)
 	}
-	marker := '❯'
+	var marker rune
+	var markerStr string
 	switch kind {
 	case "claude":
+		marker, markerStr = '❯', "❯"
 	case "codex":
-		marker = '›'
+		marker, markerStr = '›', "›"
 	default:
 		return false
 	}
-	prompt := -1
-	for i, line := range lines {
-		lower := strings.ToLower(line)
-		for _, busy := range busyScreenText {
-			if strings.Contains(lower, busy) {
-				return false
-			}
-		}
-		if promptRow(string(marker), line) {
-			prompt = i
-		}
-	}
-	if prompt < 0 || y != prompt {
+	if !promptRow(markerStr, lines[y]) {
 		return false
 	}
 	col := 0
-	for _, r := range lines[prompt] {
+	for _, r := range lines[y] {
 		if r == marker {
 			break
 		}
@@ -108,11 +100,26 @@ func ComposerIdle(kind string, lines []string, x, y int) bool {
 	}
 	// Moving the caret to Home does not empty a draft. Prove the prompt's
 	// contents and every continuation row empty, up to a known box boundary.
-	_, text, _ := strings.Cut(lines[prompt], string(marker))
+	_, text, _ := strings.Cut(lines[y], markerStr)
 	text = strings.TrimSpace(text)
 	if text != "" && !(kind == "codex" && text == "Ask Codex to do anything") {
 		return false
 	}
+	if !composerIdleTailEmpty(kind, lines, y) {
+		return false
+	}
+	for i, line := range lines {
+		if hasBusyScreenText(line) {
+			return false
+		}
+		if i > y && promptRow(markerStr, line) {
+			return false
+		}
+	}
+	return true
+}
+
+func composerIdleTailEmpty(kind string, lines []string, prompt int) bool {
 	for i := prompt + 1; i < len(lines); i++ {
 		row := strings.TrimSpace(lines[i])
 		if ruleRow(row) || strings.HasPrefix(row, "╰") && strings.HasSuffix(row, "╯") && strings.Trim(row, "╰╯─") == "" {
@@ -141,11 +148,11 @@ func ComposerIdle(kind string, lines []string, x, y int) bool {
 // a dialog moves the cursor onto its menu (BG20-03). A running turn keeps the
 // box. y is the 0-based cursor row.
 func ComposerAtPrompt(engine string, lines []string, y int) bool {
-	marker := '❯'
+	marker := "❯"
 	if engine == "codex" {
-		marker = '›'
+		marker = "›"
 	}
-	return y >= 0 && y < len(lines) && promptRow(string(marker), lines[y])
+	return y >= 0 && y < len(lines) && promptRow(marker, lines[y])
 }
 
 // ComposerInBox reports that the cursor of Claude Code or Codex stands inside
@@ -157,11 +164,11 @@ func ComposerAtPrompt(engine string, lines []string, y int) bool {
 // with indented non-status continuation rows and cursor x >= 2), so a status
 // or footer separator row is rejected.
 func ComposerInBox(engine string, lines []string, x, y int) bool {
-	marker := '❯'
+	marker := "❯"
 	switch engine {
 	case "claude":
 	case "codex":
-		marker = '›'
+		marker = "›"
 	default:
 		return false
 	}
@@ -174,12 +181,7 @@ func ComposerInBox(engine string, lines []string, x, y int) bool {
 	if ComposerAtPrompt(engine, lines, y) {
 		return true
 	}
-	prompt := -1
-	for i, line := range lines {
-		if promptRow(string(marker), line) {
-			prompt = i
-		}
-	}
+	prompt := lastPromptRow(marker, lines)
 	if prompt < 0 || y <= prompt || y-prompt > 10 {
 		return false
 	}
@@ -211,7 +213,7 @@ func ComposerInBox(engine string, lines []string, x, y int) bool {
 	if x < 2 {
 		return false
 	}
-	_, text, _ := strings.Cut(lines[prompt], string(marker))
+	_, text, _ := strings.Cut(lines[prompt], marker)
 	text = strings.TrimSpace(text)
 	if text == "Ask Codex to do anything" {
 		return false
@@ -292,7 +294,87 @@ var (
 )
 
 func isCodexSlashMenuRow(row string) bool {
+	if len(row) < 4 || row[0] != '/' {
+		return false
+	}
 	return codexSlashMenuRe.MatchString(row)
+}
+
+var (
+	composerStatusPrefixes = []string{
+		"working…", "working...", "working (",
+		"thinking…", "thinking...",
+		"starting…", "starting...",
+		"loading…", "loading...",
+		"running…", "running...",
+		"waiting…", "waiting...",
+	}
+	composerStatusEllipsisPrefixes = []string{
+		"working ", "thinking ", "starting ", "loading ", "running ", "waiting ",
+	}
+	composerStatusBulletPrefixes = []string{
+		"ran ", "running ", "edited ", "explored ", "read ", "searched ", "called ", "calling ", "worked for ", "waiting for ",
+	}
+)
+
+func toLowerASCII(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func hasPrefixFoldASCII(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		if toLowerASCII(s[i]) != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func containsFoldASCII(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if len(s) < n {
+		return false
+	}
+	first := lowerNeedle[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		if c := s[i]; c != first && c != firstUpper {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			if toLowerASCII(s[i+j]) != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func lastPromptRow(marks string, lines []string) int {
+	for i := len(lines) - 1; i >= 0; i-- {
+		if promptRow(marks, lines[i]) {
+			return i
+		}
+	}
+	return -1
 }
 
 func isCodexFooterRow(row string) bool {
@@ -302,11 +384,10 @@ func isCodexFooterRow(row string) bool {
 	if row == "? for shortcuts" || strings.Contains(row, "? for shortcuts") {
 		return true
 	}
-	if codexModelFooterRe.MatchString(row) {
+	if c := toLowerASCII(row[0]); (c == 'g' || c == 'o' || c == 'c') && codexModelFooterRe.MatchString(row) {
 		return true
 	}
-	lower := strings.ToLower(row)
-	return strings.Contains(lower, "% left") || strings.Contains(lower, "context left")
+	return containsFoldASCII(row, "% left") || containsFoldASCII(row, "context left")
 }
 
 func isComposerStatusRow(row string) bool {
@@ -317,29 +398,22 @@ func isComposerStatusRow(row string) bool {
 		return true
 	}
 	bulleted := strings.HasPrefix(row, "• ") || strings.HasPrefix(row, "● ")
-	lower := strings.ToLower(strings.TrimLeft(row, "•●✻*⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ "))
-	for _, p := range []string{
-		"working…", "working...", "working (",
-		"thinking…", "thinking...",
-		"starting…", "starting...",
-		"loading…", "loading...",
-		"running…", "running...",
-		"waiting…", "waiting...",
-	} {
-		if strings.HasPrefix(lower, p) {
+	trimmed := strings.TrimLeft(row, "•●✻*⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ")
+	for _, p := range composerStatusPrefixes {
+		if hasPrefixFoldASCII(trimmed, p) {
 			return true
 		}
 	}
-	if strings.HasSuffix(lower, "...") || strings.HasSuffix(lower, "…") {
-		for _, p := range []string{"working ", "thinking ", "starting ", "loading ", "running ", "waiting "} {
-			if strings.HasPrefix(lower, p) {
+	if strings.HasSuffix(trimmed, "...") || strings.HasSuffix(trimmed, "…") {
+		for _, p := range composerStatusEllipsisPrefixes {
+			if hasPrefixFoldASCII(trimmed, p) {
 				return true
 			}
 		}
 	}
 	if bulleted {
-		for _, p := range []string{"ran ", "running ", "edited ", "explored ", "read ", "searched ", "called ", "calling ", "worked for ", "waiting for "} {
-			if strings.HasPrefix(lower, p) {
+		for _, p := range composerStatusBulletPrefixes {
+			if hasPrefixFoldASCII(trimmed, p) {
 				return true
 			}
 		}
@@ -348,9 +422,8 @@ func isComposerStatusRow(row string) bool {
 }
 
 func hasBusyScreenText(line string) bool {
-	lower := strings.ToLower(line)
 	for _, busy := range busyScreenText {
-		if strings.Contains(lower, busy) {
+		if containsFoldASCII(line, busy) {
 			return true
 		}
 	}
@@ -372,9 +445,8 @@ var workflowBannerRe = []*regexp.Regexp{
 }
 
 func isInterruptBanner(line string) bool {
-	lower := strings.ToLower(line)
 	for _, text := range runningScreenText {
-		if strings.Contains(lower, text) {
+		if containsFoldASCII(line, text) {
 			return true
 		}
 	}
@@ -386,6 +458,9 @@ func isWorkflowBanner(line string) bool {
 	if row == "" {
 		return false
 	}
+	if !containsFoldASCII(row, "waiting") && !containsFoldASCII(row, "background") && !containsFoldASCII(row, "workflow") {
+		return false
+	}
 	for _, re := range workflowBannerRe {
 		if re.MatchString(row) {
 			return true
@@ -395,7 +470,11 @@ func isWorkflowBanner(line string) bool {
 }
 
 func isWorkflowProgressRow(line string) bool {
-	return workflowProgressRe.MatchString(strings.TrimSpace(line))
+	row := strings.TrimSpace(line)
+	if strings.IndexByte(row, '/') < 0 || !strings.Contains(row, "·") {
+		return false
+	}
+	return workflowProgressRe.MatchString(row)
 }
 
 // ComposerRunning recognises live running/waiting indicators around the current
@@ -425,29 +504,13 @@ func composerBannerScan(engine string, lines []string, y int, includeInterrupt b
 	}
 	marks := promptMarks(engine)
 	prompt := -1
-	switch {
-	case ComposerAtPrompt(engine, lines, y):
+	if ComposerAtPrompt(engine, lines, y) {
 		prompt = y
-	case ComposerInBox(engine, lines, 2, y):
-		for i := y - 1; i >= 0; i-- {
-			if promptRow(marks, lines[i]) {
-				prompt = i
-				break
-			}
-		}
-	default:
-		for i := len(lines) - 1; i >= 0; i-- {
-			if promptRow(marks, lines[i]) {
-				prompt = i
-				break
-			}
-		}
+	} else {
+		prompt = lastPromptRow(marks, lines)
 		if prompt < 0 || (y >= 0 && y < prompt) {
 			return false
 		}
-	}
-	if prompt < 0 {
-		return false
 	}
 	// Restrict above-prompt banner scanning to the live status band immediately
 	// adjacent to the input box top border (or prompt when borderless): up to 2
@@ -500,22 +563,15 @@ func composerBannerScan(engine string, lines []string, y int, includeInterrupt b
 // dialog takes the box's place, while the Agent's own answer ("Do you want
 // to …", a numbered list) stays above it (BG43-01).
 func DialogShown(engine string, lines []string) bool {
-	marks := promptMarks(engine)
-	from := 0
-	for i, line := range lines {
-		if promptRow(marks, line) {
-			from = i + 1
-		}
-	}
+	from := lastPromptRow(promptMarks(engine), lines) + 1
 	for _, line := range lines[from:] {
-		lower := strings.ToLower(line)
 		for _, text := range dialogScreenText {
-			if strings.Contains(lower, text) {
+			if containsFoldASCII(line, text) {
 				return true
 			}
 		}
-		runes := []rune(strings.TrimLeft(line, " │┃"))
-		if len(runes) > 0 && strings.ContainsRune(selectionMarks, runes[0]) && numberedChoice(runes[1:]) {
+		trimmed := strings.TrimLeft(line, " │┃")
+		if r, size := utf8.DecodeRuneInString(trimmed); size > 0 && strings.ContainsRune(selectionMarks, r) && numberedChoice(trimmed[size:]) {
 			return true
 		}
 	}
@@ -537,8 +593,9 @@ func promptMarks(engine string) string {
 // promptRow reports a row of the CLI's input box: one of marks first, not a
 // menu entry.
 func promptRow(marks, line string) bool {
-	runes := []rune(strings.TrimLeft(line, " │┃"))
-	return len(runes) > 0 && strings.ContainsRune(marks, runes[0]) && !numberedChoice(runes[1:])
+	trimmed := strings.TrimLeft(line, " │┃")
+	r, size := utf8.DecodeRuneInString(trimmed)
+	return size > 0 && strings.ContainsRune(marks, r) && !numberedChoice(trimmed[size:])
 }
 
 // ComposerOpen reports that draft, just pasted, still sits in the CLI's
@@ -618,9 +675,8 @@ func ComposerBlocked(kind string, lines []string) bool {
 		return false
 	}
 	for _, line := range lines {
-		lower := strings.ToLower(line)
 		for _, dialog := range geminiDialogText {
-			if strings.Contains(lower, dialog) {
+			if containsFoldASCII(line, dialog) {
 				return true
 			}
 		}
@@ -633,15 +689,13 @@ func ComposerBlocked(kind string, lines []string) bool {
 // while a dialog or a running turn is on screen, or without such a line.
 func geminiInput(lines []string) (text string, at int, ok bool) {
 	at = -1
+	raw := ""
 	for i, line := range lines {
-		lower := strings.ToLower(line)
-		for _, busy := range busyScreenText {
-			if strings.Contains(lower, busy) {
-				return "", -1, false
-			}
+		if hasBusyScreenText(line) {
+			return "", -1, false
 		}
 		for _, dialog := range geminiDialogText {
-			if strings.Contains(lower, dialog) {
+			if containsFoldASCII(line, dialog) {
 				return "", -1, false
 			}
 		}
@@ -651,20 +705,26 @@ func geminiInput(lines []string) (text string, at int, ok bool) {
 		rest := strings.TrimLeft(line, "│┃")
 		rest = strings.TrimPrefix(rest, " ")
 		if strings.HasPrefix(rest, "> ") || strings.HasPrefix(rest, "* ") {
-			text, at = strings.ToLower(strings.TrimSpace(strings.TrimRight(rest[2:], " │┃"))), i
+			raw, at = rest[2:], i
 		}
 	}
-	return text, at, at >= 0
+	if at < 0 {
+		return "", -1, false
+	}
+	return strings.ToLower(strings.TrimSpace(strings.TrimRight(raw, " │┃"))), at, true
 }
 
 // numberedChoice reports a menu entry such as "❯ 1. Yes".
-func numberedChoice(rest []rune) bool {
-	s := strings.TrimLeft(string(rest), " ")
-	n := 0
-	for n < len(s) && unicode.IsDigit(rune(s[n])) {
-		n++
+func numberedChoice(rest string) bool {
+	i := 0
+	for i < len(rest) && rest[i] == ' ' {
+		i++
 	}
-	return n > 0 && n < len(s) && (s[n] == '.' || s[n] == ')')
+	start := i
+	for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+		i++
+	}
+	return i > start && i < len(rest) && (rest[i] == '.' || rest[i] == ')')
 }
 
 // ComposerDraft reports positive evidence that the CLI's input box holds
@@ -676,30 +736,31 @@ func numberedChoice(rest []rune) bool {
 // keeps the cursor two columns after the marker even when Codex shows its
 // placeholder; a draft's continuation rows are indented under it.
 func ComposerDraft(engine string, lines []string, x, y int) bool {
-	marker := '❯'
-	if engine == "codex" {
-		marker = '›'
-	} else if engine != "claude" {
+	var marker rune
+	var markerStr string
+	switch engine {
+	case "claude":
+		marker, markerStr = '❯', "❯"
+	case "codex":
+		marker, markerStr = '›', "›"
+	default:
 		return false
 	}
-	prompt, col := -1, 0
-	for i, line := range lines {
-		runes := []rune(strings.TrimLeft(line, " │┃"))
-		if len(runes) > 0 && runes[0] == marker && !numberedChoice(runes[1:]) {
-			prompt = i
-			col = 0
-			for _, r := range line {
-				if r == marker {
-					break
-				}
-				col++
-			}
-		}
+	if y < 0 || y >= len(lines) {
+		return false
 	}
-	if prompt < 0 || y < prompt || y >= len(lines) {
+	prompt := lastPromptRow(markerStr, lines)
+	if prompt < 0 || y < prompt {
 		return false
 	}
 	if y == prompt {
+		col := 0
+		for _, r := range lines[prompt] {
+			if r == marker {
+				break
+			}
+			col++
+		}
 		return x > col+2
 	}
 	// Continuation rows: indented text, no rule line, at most 10 rows down.

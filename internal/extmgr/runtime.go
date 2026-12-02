@@ -29,11 +29,14 @@ import (
 // Manager discovers installed extensions, supervises their out-of-process
 // daemons, mounts their HTTP/Web routes, and exposes host bridge interfaces.
 type Manager struct {
-	mu      sync.RWMutex
-	exts    []*Extension
-	byID    map[string]*Extension
-	started bool
-	closed  bool
+	mu          sync.RWMutex
+	exts        []*Extension
+	byID        map[string]*Extension
+	started     bool
+	closed      bool
+	startCancel context.CancelFunc
+	readyCh     chan struct{}
+	wg          sync.WaitGroup
 }
 
 // Extension is one discovered extension and its optional running daemon.
@@ -47,6 +50,7 @@ type Extension struct {
 	client   *http.Client
 	proxy    *httputil.ReverseProxy
 	done     chan struct{}
+	stopped  bool
 }
 
 // New discovers installed extensions without starting daemons yet. Call Start
@@ -98,19 +102,31 @@ func (m *Manager) Extensions() []*Extension {
 	return out
 }
 
-// Start spawns every discovered extension's runtime daemon and registers
-// declarative CLI rules, lead prompt appendices, and default heal rules.
-func (m *Manager) Start(ctx context.Context) error {
+// StartAsync synchronously registers declarative CLI rules, lead prompt
+// appendices, and default heal rules, then spawns every discovered extension's
+// runtime daemon in parallel. Call WaitReady to wait for all daemons to finish
+// booting.
+func (m *Manager) StartAsync(ctx context.Context) {
 	if m == nil {
-		return nil
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	m.mu.Lock()
 	if m.started || m.closed {
 		m.mu.Unlock()
-		return nil
+		return
 	}
 	m.started = true
 	exts := append([]*Extension(nil), m.exts...)
+	startCtx, startCancel := context.WithCancel(ctx)
+	m.startCancel = startCancel
+	readyCh := make(chan struct{})
+	m.readyCh = readyCh
+	if len(exts) > 0 {
+		m.wg.Add(len(exts) + 1)
+	}
 	m.mu.Unlock()
 
 	var loadedCLIRules bool
@@ -138,9 +154,6 @@ func (m *Manager) Start(ctx context.Context) error {
 				}
 			}
 		}
-		if err := ext.start(ctx); err != nil {
-			log.Printf("extmgr: start %s failed: %v", ext.Manifest.ID, err)
-		}
 	}
 	if loadedCLIRules {
 		providers.SetCommandReader(providers.RuleCommandReader{
@@ -150,7 +163,64 @@ func (m *Manager) Start(ctx context.Context) error {
 	if extra := m.LeadPromptExtra(); extra != "" {
 		providers.SetLeadPromptExtra(m.LeadPromptExtra)
 	}
-	return nil
+
+	if len(exts) == 0 {
+		close(readyCh)
+		return
+	}
+
+	var startWG sync.WaitGroup
+	startWG.Add(len(exts))
+	for _, ext := range exts {
+		e := ext
+		go func() {
+			defer m.wg.Done()
+			defer startWG.Done()
+			if err := e.start(startCtx); err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("extmgr: start %s failed: %v", e.Manifest.ID, err)
+			}
+		}()
+	}
+	go func() {
+		defer m.wg.Done()
+		startWG.Wait()
+		close(readyCh)
+	}()
+}
+
+// WaitReady blocks until all extensions started by StartAsync have finished
+// booting (or failed), or until ctx is cancelled.
+func (m *Manager) WaitReady(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	ch := m.readyCh
+	m.mu.RUnlock()
+	if ch == nil {
+		return nil
+	}
+	if ctx == nil {
+		<-ch
+		return nil
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Start spawns every discovered extension's runtime daemon and registers
+// declarative CLI rules, lead prompt appendices, and default heal rules,
+// waiting until all extensions finish booting.
+func (m *Manager) Start(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	m.StartAsync(ctx)
+	return m.WaitReady(ctx)
 }
 
 // Close terminates all supervised extension daemons and removes their sockets.
@@ -164,9 +234,19 @@ func (m *Manager) Close() {
 		return
 	}
 	m.closed = true
+	cancel := m.startCancel
 	exts := append([]*Extension(nil), m.exts...)
 	m.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
+	for _, ext := range exts {
+		ext.mu.Lock()
+		ext.stopped = true
+		ext.mu.Unlock()
+	}
+	m.wg.Wait()
 	for _, ext := range exts {
 		ext.stop()
 	}
@@ -177,6 +257,16 @@ func (e *Extension) start(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	if e.stopped {
+		e.mu.Unlock()
+		return context.Canceled
+	}
+	e.mu.Unlock()
+
 	sockDir := os.TempDir()
 	if rt := os.Getenv("XDG_RUNTIME_DIR"); rt != "" {
 		sockDir = rt
@@ -203,11 +293,22 @@ func (e *Extension) start(ctx context.Context) error {
 	cmd.Env = env
 	var stderr bytes.Buffer
 	cmd.Stderr = &limitedWriter{w: &stderr, max: 4096}
+
+	e.mu.Lock()
+	if e.stopped || ctx.Err() != nil {
+		e.mu.Unlock()
+		return context.Canceled
+	}
 	if err := cmd.Start(); err != nil {
+		e.mu.Unlock()
 		return fmt.Errorf("spawn %s: %w", argv[0], err)
 	}
-
 	done := make(chan struct{})
+	e.cmd = cmd
+	e.sockPath = sockPath
+	e.done = done
+	e.mu.Unlock()
+
 	go func() {
 		_ = cmd.Wait()
 		close(done)
@@ -225,19 +326,12 @@ func (e *Extension) start(ctx context.Context) error {
 	proxy.Transport = tr
 	proxy.FlushInterval = -1 // stream SSE without buffering
 
-	e.mu.Lock()
-	e.cmd = cmd
-	e.sockPath = sockPath
-	e.client = client
-	e.proxy = proxy
-	e.done = done
-	e.mu.Unlock()
-
 	healthPath := e.Manifest.Runtime.HealthPath
 	if healthPath == "" {
 		healthPath = "/_ext/health"
 	}
 	if err := e.waitHealthy(ctx, client, healthPath, done); err != nil {
+		client.CloseIdleConnections()
 		e.stop()
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
@@ -245,12 +339,33 @@ func (e *Extension) start(ctx context.Context) error {
 		}
 		return fmt.Errorf("health check failed: %w", err)
 	}
+
+	e.mu.Lock()
+	if e.stopped {
+		e.mu.Unlock()
+		client.CloseIdleConnections()
+		e.stop()
+		return context.Canceled
+	}
+	e.client = client
+	e.proxy = proxy
+	e.mu.Unlock()
 	return nil
 }
 
 func (e *Extension) waitHealthy(ctx context.Context, client *http.Client, healthPath string, done <-chan struct{}) error {
 	deadline := time.Now().Add(8 * time.Second)
+	backoff := 5 * time.Millisecond
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for {
+		select {
+		case <-done:
+			return errors.New("extension exited before becoming healthy")
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
 		select {
 		case <-done:
 			return errors.New("extension exited before becoming healthy")
@@ -269,23 +384,39 @@ func (e *Extension) waitHealthy(ctx context.Context, client *http.Client, health
 				return nil
 			}
 		}
-		if time.Now().After(deadline) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
 			if err != nil {
 				return err
 			}
 			return errors.New("timed out waiting for healthy response")
 		}
-		time.Sleep(40 * time.Millisecond)
+		wait := backoff
+		if wait > rem {
+			wait = rem
+		}
+		if backoff < 40*time.Millisecond {
+			backoff *= 2
+			if backoff > 40*time.Millisecond {
+				backoff = 40 * time.Millisecond
+			}
+		}
+		timer.Reset(wait)
 	}
 }
 
 func (e *Extension) stop() {
 	e.mu.Lock()
+	e.stopped = true
 	cmd := e.cmd
 	done := e.done
 	sock := e.sockPath
 	client := e.client
 	e.cmd = nil
+	e.sockPath = ""
 	e.client = nil
 	e.proxy = nil
 	e.mu.Unlock()

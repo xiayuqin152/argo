@@ -227,8 +227,12 @@ func portFree(port int) bool {
 var localRestartWait = 5 * time.Second
 
 func waitLocalRestart(o serveOptions, token string, s localStatus) bool {
-	deadline := time.Now().Add(localRestartWait)
-	for time.Now().Before(deadline) {
+	started := time.Now()
+	deadline := started.Add(localRestartWait)
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		<-timer.C
 		if s2, err := readLocalStatus(); err == nil {
 			if err := verifyLocalServe(s2); err == nil && s2.Port == o.port && probe(o.port, token) {
 				return true
@@ -237,9 +241,16 @@ func waitLocalRestart(o serveOptions, token string, s localStatus) bool {
 		if procid.Start(s.Supervisor) == "" {
 			return false
 		}
-		time.Sleep(100 * time.Millisecond)
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false
+		}
+		wait := startupPollInterval(time.Since(started))
+		if wait > rem {
+			wait = rem
+		}
+		timer.Reset(wait)
 	}
-	return false
 }
 
 // resolveLocalRecordForStart decides whether a local daemon may be started
@@ -321,12 +332,15 @@ func resolveLocalRecordForStart(o serveOptions, token string) (bool, error) {
 // of a local serve have been verified. An owned supervisor that is already
 // restarting is waited for, not replaced.
 func startLocalDaemon(o serveOptions, token string) error {
-	needStart, err := resolveLocalRecordForStart(o, token)
-	if err != nil {
-		return err
-	}
-	if !needStart {
-		return nil
+	// Lock-free fast path only when serve-local.json already names a live,
+	// verified, healthy serve on o.port. Cold, stale, and error paths fall
+	// through to the locked resolveLocalRecordForStart without duplicate checks.
+	if s, err := readLocalStatus(); err == nil && s.Port == o.port && verifyLocalServe(s) == nil {
+		if supErr := verifyLocalSupervisor(s); supErr == nil || errors.Is(supErr, errLocalProcessGone) {
+			if probe(o.port, token) {
+				return nil
+			}
+		}
 	}
 	return startLocalSupervisor(o, token)
 }
@@ -385,8 +399,16 @@ func startLocalSupervisor(o serveOptions, token string) error {
 	}
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
+	started := time.Now()
+	deadline := started.Add(20 * time.Second)
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case err := <-exited:
+			return fmt.Errorf("本地 Argo 启动失败（%v）：%s", err, logTail(logPath))
+		case <-timer.C:
+		}
 		select {
 		case err := <-exited:
 			return fmt.Errorf("本地 Argo 启动失败（%v）：%s", err, logTail(logPath))
@@ -405,7 +427,15 @@ func startLocalSupervisor(o serveOptions, token string) error {
 				return fmt.Errorf("本地 Argo 已启动但状态身份无法验证：%w", verr)
 			}
 		}
-		time.Sleep(100 * time.Millisecond)
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		wait := startupPollInterval(time.Since(started))
+		if wait > rem {
+			wait = rem
+		}
+		timer.Reset(wait)
 	}
 	return fmt.Errorf("本地 Argo（看护进程 pid %d）20 秒内没有通过验证；查看 argo logs", cmd.Process.Pid)
 }

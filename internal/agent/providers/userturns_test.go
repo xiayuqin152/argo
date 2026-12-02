@@ -7,12 +7,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"loom/internal/agent/ledger"
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
+	"loom/internal/statefile"
 )
 
 func claudeUserRecord(uuid, text string, second int, extra object) object {
@@ -275,5 +277,267 @@ func TestLoaderReadsANewAutoRecord(t *testing.T) {
 	s, _ := loader.Refresh(m)
 	if turns := s.Agents[0].UserTurns; len(turns) != 2 || turns[1].Auto == nil || turns[1].Auto.Reason != model.AutoPlanContinue {
 		t.Fatalf("turns after a new write = %+v", turns)
+	}
+}
+
+func holdLedgerLock(t *testing.T, run string) func() {
+	t.Helper()
+	path, err := ledger.Path(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockPath := strings.TrimSuffix(path, ".json") + ".lock"
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}
+}
+
+func mustFinishWithoutBlocking(t *testing.T, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("operation blocked on ledger LOCK_EX instead of hitting cache")
+	}
+}
+
+func TestLedgerSyncCacheSteadyStateAndInvalidations(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	writeLines(t, path, claudeUserRecord("u1", "需求一", 1, nil))
+	m := model.Manifest{Version: 1, ID: "cache-lead", Profile: model.Profile{Engine: "claude"}, RootSessionID: "s", Transcript: path, Leader: true, Created: time.Now()}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	var loader Loader
+	if s := loader.Load(m); len(s.Warnings) != 0 {
+		t.Fatalf("initial load warnings: %v", s.Warnings)
+	}
+	// Wait past taskLimitsStatStableAge so the newly created ledger file is cache-stable.
+	time.Sleep(taskLimitsStatStableAge + 25*time.Millisecond)
+	// Second load verifies stable stamp and populates the cache.
+	if s := loader.Load(m); len(s.Warnings) != 0 {
+		t.Fatalf("warm load warnings: %v", s.Warnings)
+	}
+	if !loader.state.ledger.valid || !loader.state.ledger.exists {
+		t.Fatalf("expected populated ledger cache, got %+v", loader.state.ledger)
+	}
+	// Steady-state hit: holding LOCK_EX on <run>.lock must not block Load/Refresh.
+	unlock := holdLedgerLock(t, m.ID)
+	var hitSnap model.Snapshot
+	mustFinishWithoutBlocking(t, func() {
+		hitSnap, _ = loader.Refresh(m)
+	})
+	unlock()
+	if len(hitSnap.Warnings) != 0 {
+		t.Fatalf("cache-hit warnings: %v", hitSnap.Warnings)
+	}
+
+	// Invalidation 1: new turn appended to transcript.
+	appendRaw(t, path, encoded(t, claudeUserRecord("u2", "需求二", 2, nil)))
+	if s, _ := loader.Refresh(m); len(s.Warnings) != 0 {
+		t.Fatalf("new turn warnings: %v", s.Warnings)
+	}
+	l, err := ledger.Load(m.ID)
+	if err != nil || len(l.Items) != 2 || l.Items[1].NativeID != "u2" {
+		t.Fatalf("ledger after new turn = %+v %v", l.Items, err)
+	}
+
+	// Re-warm cache.
+	time.Sleep(taskLimitsStatStableAge + 25*time.Millisecond)
+	loader.Refresh(m)
+	if !loader.state.ledger.valid {
+		t.Fatal("cache did not re-warm after new turn")
+	}
+
+	// Invalidation 2: external delete of ledger file recreates it on next poll.
+	ledgerPath, err := ledger.Path(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(ledgerPath); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loader.Refresh(m); len(s.Warnings) != 0 {
+		t.Fatalf("after delete warnings: %v", s.Warnings)
+	}
+	if l, err := ledger.Load(m.ID); err != nil || len(l.Items) != 2 {
+		t.Fatalf("ledger was not recreated after external delete: %+v %v", l.Items, err)
+	}
+
+	// Re-warm cache.
+	time.Sleep(taskLimitsStatStableAge + 25*time.Millisecond)
+	loader.Refresh(m)
+	if !loader.state.ledger.valid {
+		t.Fatal("cache did not re-warm after delete")
+	}
+
+	// Invalidation 3: in-place edit that drops u2 (same inode via OpenFile O_RDWR).
+	// Even if mtime is restored, ctime changes and invalidates the cache.
+	origInfo, err := os.Stat(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(ledgerPath, os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString(`{"version":2,"run":"cache-lead","next":2,"items":[{"id":"1","native_id":"u1","summary":"需求一","text":"需求一","status":"open"}]}`)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(ledgerPath, origInfo.ModTime(), origInfo.ModTime())
+	if s, _ := loader.Refresh(m); len(s.Warnings) != 0 {
+		t.Fatalf("after in-place edit warnings: %v", s.Warnings)
+	}
+	if l, err := ledger.Load(m.ID); err != nil || len(l.Items) != 2 {
+		t.Fatalf("in-place edit was not re-synced: %+v %v", l.Items, err)
+	}
+
+	// Re-warm cache.
+	time.Sleep(taskLimitsStatStableAge + 25*time.Millisecond)
+	loader.Refresh(m)
+	if !loader.state.ledger.valid {
+		t.Fatal("cache did not re-warm after in-place edit")
+	}
+
+	// Invalidation 4: statefile.TextRewritten() forces re-sync.
+	statefile.TextRewritten()
+	if err := loader.state.syncLedger(m.ID, []model.Entry{{NativeID: "u1", Text: "需求一"}, {NativeID: "u2", Text: "需求二"}}); err != nil {
+		t.Fatalf("sync after TextRewritten: %v", err)
+	}
+	if !loader.state.ledger.valid || loader.state.ledger.epoch != ledgerSyncTextEpoch.Load() {
+		t.Fatalf("epoch was not updated after TextRewritten: %+v", loader.state.ledger)
+	}
+
+	// Invalidation 5: !marked clears cache.
+	dir, _ := store.Dir(m.ID)
+	autoPath := filepath.Join(dir, store.AutoInputsFile)
+	if err := os.WriteFile(autoPath, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loader.Refresh(m); !slices.ContainsFunc(s.Warnings, func(w string) bool { return strings.Contains(w, "需求台账暂停同步") }) {
+		t.Fatalf("expected pause warning, got %v", s.Warnings)
+	}
+	if loader.state.ledger.valid {
+		t.Fatal("cache was not cleared when !marked")
+	}
+	if err := os.Remove(autoPath); err != nil {
+		t.Fatal(err)
+	}
+	loader.Refresh(m)
+	if !loader.state.ledger.valid {
+		t.Fatal("cache did not recover after auto_inputs repair")
+	}
+
+	// Invalidation 6: chmod 0000 invalidates cache immediately and surfaces sync failure.
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(ledgerPath, 0000); err != nil {
+			t.Fatal(err)
+		}
+		s, _ := loader.Refresh(m)
+		_ = os.Chmod(ledgerPath, 0600)
+		if !slices.ContainsFunc(s.Warnings, func(w string) bool { return strings.Contains(w, "需求台账同步失败") }) {
+			t.Fatalf("chmod 0000 did not invalidate cache: warnings=%v", s.Warnings)
+		}
+		if loader.state.ledger.valid {
+			t.Fatal("failed sync left cache valid")
+		}
+	}
+
+	// Invalidation 7: symlink replacing ledger file never caches.
+	target := filepath.Join(t.TempDir(), "real-ledger.json")
+	data, err := os.ReadFile(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(ledgerPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, ledgerPath); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(taskLimitsStatStableAge + 25*time.Millisecond)
+	loader.Refresh(m)
+	if loader.state.ledger.valid {
+		t.Fatal("symlink ledger file must never be cached")
+	}
+}
+
+func TestLedgerSyncCacheEmptyRunAndBlankTurnMerge(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	path := filepath.Join(t.TempDir(), "empty.jsonl")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := model.Manifest{Version: 1, ID: "empty-lead", Profile: model.Profile{Engine: "claude"}, RootSessionID: "s", Transcript: path, Leader: true, Created: time.Now()}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	var loader Loader
+	if s := loader.Load(m); len(s.Warnings) != 0 {
+		t.Fatalf("empty load warnings: %v", s.Warnings)
+	}
+	if !loader.state.ledger.valid || loader.state.ledger.exists {
+		t.Fatalf("expected cached empty-run state, got %+v", loader.state.ledger)
+	}
+	// Empty-run cache hit while LOCK_EX is held.
+	unlock := holdLedgerLock(t, m.ID)
+	mustFinishWithoutBlocking(t, func() {
+		loader.Refresh(m)
+	})
+	unlock()
+
+	// Blank-text turn is skipped on sync and NOT recorded in synced; once text is
+	// merged onto that same NativeID, syncLedger invalidates and persists it.
+	if err := loader.state.syncLedger(m.ID, []model.Entry{{NativeID: "u-blank", Text: "   "}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loader.state.ledger.synced["u-blank"]; ok {
+		t.Fatal("blank-text turn was prematurely added to synced cache")
+	}
+	if err := loader.state.syncLedger(m.ID, []model.Entry{{NativeID: "u-blank", Text: "补充正文"}}); err != nil {
+		t.Fatal(err)
+	}
+	l, err := ledger.Load(m.ID)
+	if err != nil || len(l.Items) != 1 || l.Items[0].NativeID != "u-blank" {
+		t.Fatalf("merged blank turn was not synced: %+v %v", l.Items, err)
+	}
+}
+
+func TestUserTurnsOwnTurnsReturnsNilWhenEmpty(t *testing.T) {
+	t.Parallel()
+	if got := userOwnTurns(nil); got != nil {
+		t.Fatalf("userOwnTurns(nil) = %#v, want nil", got)
+	}
+	if got := userOwnTurns([]model.Entry{{NativeID: "a1", Text: "继续", Auto: &model.AutoInput{Reason: model.AutoErrorResume}}}); got != nil {
+		t.Fatalf("userOwnTurns(all-auto) = %#v, want nil", got)
+	}
+	got := userOwnTurns([]model.Entry{
+		{NativeID: "a1", Text: "继续", Auto: &model.AutoInput{Reason: model.AutoErrorResume}},
+		{NativeID: "u1", Text: "real"},
+	})
+	if len(got) != 1 || got[0].NativeID != "u1" {
+		t.Fatalf("userOwnTurns = %+v", got)
 	}
 }

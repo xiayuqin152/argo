@@ -638,10 +638,9 @@ func agentCommand(args []string) error {
 		_ = tcsetpgrp(0, syscall.Getpgrp())
 		flushTTYInputFD(0)
 	}
-	clearHCTerminalAgentLabels()
-
 	var handoffErr error
 	if !hungUp && terminalID != "" && (!viewerLaunch || nativeStarted) {
+		clearDone := startClearHCTerminalAgentLabels()
 		var shellArgv, shellEnv []string
 		socket, sockErr := ptyd.SocketPath()
 		if sockErr == nil {
@@ -653,6 +652,9 @@ func agentCommand(args []string) error {
 			if fbArgv, fbEnv, ok := readShellHandoffFallback(run); ok {
 				shellArgv, shellEnv, handoffErr = fbArgv, fbEnv, nil
 			}
+		}
+		if clearDone != nil {
+			<-clearDone
 		}
 		if handoffErr == nil && len(shellArgv) > 0 {
 			shellEnv = preserveHCIntoEnv(shellEnv)
@@ -666,6 +668,8 @@ func agentCommand(args []string) error {
 			return nil // syscall.Exec does not return on success
 		}
 		fmt.Fprintf(os.Stderr, "\nargo: Agent 退出后续接 shell 失败：%v\n", handoffErr)
+	} else {
+		clearHCTerminalAgentLabels()
 	}
 	fmt.Printf("\r\n\x1b[38;2;130;144;163mAgent 已退出（代码 %d）。关闭这个终端标签即可结束。\x1b[0m\r\n", code)
 	os.Exit(code)

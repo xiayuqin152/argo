@@ -1,7 +1,10 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +18,71 @@ import (
 // an unchanged rc costs nothing however long serve runs.
 const loginPathEvery = 30 * time.Second
 
+const loginPathCacheVersion = 1
+
+type loginPathCache struct {
+	Version int    `json:"version"`
+	Stamp   string `json:"stamp"`
+	Path    string `json:"path"`
+}
+
+func loginPathCachePath() (string, error) {
+	if xdg := os.Getenv("XDG_CACHE_HOME"); xdg != "" {
+		if !filepath.IsAbs(xdg) {
+			return "", errors.New("XDG_CACHE_HOME must be absolute")
+		}
+		return filepath.Join(xdg, "loom", "loginpath.json"), nil
+	}
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "loom", "loginpath.json"), nil
+}
+
+func readLoginPathCache(path string) (loginPathCache, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return loginPathCache{}, false
+	}
+	var c loginPathCache
+	if err := json.Unmarshal(b, &c); err != nil {
+		return loginPathCache{}, false
+	}
+	if c.Version != loginPathCacheVersion || c.Stamp == "" || c.Path == "" {
+		return loginPathCache{}, false
+	}
+	return c, true
+}
+
+func writeLoginPathCache(path string, c loginPathCache) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	c.Version = loginPathCacheVersion
+	b, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".loginpath-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err := f.Chmod(0600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
 // loginPath gives this process the user's login-shell PATH: the login shell's
 // entries first, then the PATH the process started with, each directory once,
 // with hostenv's tool directories still the fallback (U175). serve starts it in
@@ -24,14 +92,17 @@ const loginPathEvery = 30 * time.Second
 // afterwards sees it: the CLI detection (CLIDirs), checks, and the children
 // the process starts.
 type loginPath struct {
-	snap  *loginenv.Snapshot
-	own   string // PATH before any merge, after hostenv.EnsureToolPath
-	every time.Duration
+	snap      *loginenv.Snapshot
+	own       string // PATH before any merge, after hostenv.EnsureToolPath
+	every     time.Duration
+	cachePath string
 
-	mu   sync.Mutex
-	cur  string
-	stop chan struct{}
-	done chan struct{}
+	mu          sync.Mutex
+	cur         string
+	cachedStamp string
+	cachedPath  string
+	stop        chan struct{}
+	done        chan struct{}
 }
 
 // startLoginPath starts the watcher with the normal refresh interval.
@@ -42,7 +113,23 @@ func startLoginPath(snap *loginenv.Snapshot) *loginPath {
 // startLoginPathEvery is startLoginPath with a shorter interval for tests.
 func startLoginPathEvery(snap *loginenv.Snapshot, every time.Duration) *loginPath {
 	own := os.Getenv("PATH")
-	l := &loginPath{snap: snap, own: own, every: every, cur: own, stop: make(chan struct{}), done: make(chan struct{})}
+	cachePath, _ := loginPathCachePath()
+	l := &loginPath{
+		snap:      snap,
+		own:       own,
+		every:     every,
+		cachePath: cachePath,
+		cur:       own,
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
+	}
+	if cachePath != "" {
+		if cached, ok := readLoginPathCache(cachePath); ok && cached.Stamp == snap.Stamp() {
+			l.cachedStamp = cached.Stamp
+			l.cachedPath = cached.Path
+			l.applyPath(cached.Path)
+		}
+	}
 	// A capture someone else needed anyway (an Agent launch through
 	// s.LoginEnv, a stale fetch.ShellEnv) updates the process PATH too, so
 	// the watcher never starts a shell just to keep PATH fresh.
@@ -82,11 +169,8 @@ func (l *loginPath) check() {
 	}
 }
 
-// apply merges env's PATH into this process's PATH; false when the environment
-// has no PATH, in which case the process keeps its own.
-func (l *loginPath) apply(env []string) bool {
-	login, ok := envPath(env)
-	if !ok {
+func (l *loginPath) applyPath(login string) bool {
+	if login == "" {
 		return false
 	}
 	merged := hostenv.LoginPath(login, l.own)
@@ -98,6 +182,34 @@ func (l *loginPath) apply(env []string) bool {
 	l.cur = merged
 	os.Setenv("PATH", merged)
 	return true
+}
+
+// apply merges env's PATH into this process's PATH; false when the environment
+// has no PATH, in which case the process keeps its own.
+func (l *loginPath) apply(env []string) bool {
+	login, ok := envPath(env)
+	if !ok {
+		return false
+	}
+	changed := l.applyPath(login)
+	if l.cachePath != "" && login != "" {
+		stamp := l.snap.Stamp()
+		if stamp != "" {
+			l.mu.Lock()
+			if stamp != l.cachedStamp || login != l.cachedPath {
+				if writeLoginPathCache(l.cachePath, loginPathCache{
+					Version: loginPathCacheVersion,
+					Stamp:   stamp,
+					Path:    login,
+				}) == nil {
+					l.cachedStamp = stamp
+					l.cachedPath = login
+				}
+			}
+			l.mu.Unlock()
+		}
+	}
+	return changed
 }
 
 // close stops the watcher and waits for a running capture to end.

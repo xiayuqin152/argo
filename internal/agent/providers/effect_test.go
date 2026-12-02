@@ -231,3 +231,105 @@ func effectsOf(a model.Agent) []string {
 	}
 	return out
 }
+
+func TestEffectsUnderTempDynamicAndHeredoc(t *testing.T) {
+	customTmp := t.TempDir()
+	t.Setenv("TMPDIR", customTmp)
+	if !underTemp(filepath.Join(customTmp, "sub")) {
+		t.Fatalf("underTemp did not pick up dynamic TMPDIR %q", customTmp)
+	}
+	// Multi-line script with <<-EOF tab-indented closing delimiter and early destructive stop.
+	script := "cat <<-EOF\n\tgit push --force\n\tEOF\ngit push --force origin main\ncat <<EOF\nignored\nEOF"
+	if e := commandEffects(script); e.Kind != effectDestructive || e.What != "强制推送" {
+		t.Fatalf("commandEffects(heredoc) = %+v, want destructive 强制推送", e)
+	}
+	// redactCommand short strings without ':', '://', '@' stay unchanged.
+	if got := redactCommand("go test ./internal/agent/providers"); got != "go test ./internal/agent/providers" {
+		t.Fatalf("redactCommand changed benign command: %q", got)
+	}
+}
+
+func TestEffectIsGitDirAndProjectRelative(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+
+	// Non-existent .git.
+	if isGitDir(filepath.Join(base, "missing", ".git")) {
+		t.Fatal("non-existent .git reported true")
+	}
+	// Empty .git directory.
+	emptyGit := filepath.Join(base, "empty", ".git")
+	if err := os.MkdirAll(emptyGit, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if isGitDir(emptyGit) {
+		t.Fatal("empty .git dir reported true")
+	}
+	// Repo .git directory with HEAD.
+	repo := filepath.Join(base, "repo")
+	repoGit := filepath.Join(repo, ".git")
+	if err := os.MkdirAll(repoGit, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoGit, "HEAD"), []byte("ref: refs/heads/main\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !isGitDir(repoGit) {
+		t.Fatal("repo .git dir with HEAD reported false")
+	}
+	// Linked worktree .git regular file.
+	wt := filepath.Join(base, "wt")
+	if err := os.MkdirAll(wt, 0700); err != nil {
+		t.Fatal(err)
+	}
+	wtGit := filepath.Join(wt, ".git")
+	if err := os.WriteFile(wtGit, []byte("gitdir: /some/repo/.git/worktrees/wt\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !isGitDir(wtGit) {
+		t.Fatal("linked worktree .git file reported false")
+	}
+	// Short <7-byte .git file.
+	shortGit := filepath.Join(base, "short-git")
+	if err := os.WriteFile(shortGit, []byte("gitdir"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if isGitDir(shortGit) {
+		t.Fatal("short <7-byte .git file reported true")
+	}
+	// Symlink to .git directory and symlink to .git regular file.
+	symDir := filepath.Join(base, "sym-dir-git")
+	if err := os.Symlink(repoGit, symDir); err != nil {
+		t.Fatal(err)
+	}
+	if !isGitDir(symDir) {
+		t.Fatal("symlink to .git dir reported false")
+	}
+	symFile := filepath.Join(base, "sym-file-git")
+	if err := os.Symlink(wtGit, symFile); err != nil {
+		t.Fatal(err)
+	}
+	if !isGitDir(symFile) {
+		t.Fatal("symlink to .git file reported false")
+	}
+
+	// projectRelative: lexical path inside root vs via symlink.
+	sub := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if rel, ok := projectRelative(filepath.Join(repo, "pkg", "a.go"), sub); !ok || rel != filepath.Join("pkg", "a.go") {
+		t.Fatalf("lexical inside root = %q, %v", rel, ok)
+	}
+	repoLink := filepath.Join(base, "repo-link")
+	if err := os.Symlink(repo, repoLink); err != nil {
+		t.Fatal(err)
+	}
+	if rel, ok := projectRelative(filepath.Join(repo, "pkg", "a.go"), filepath.Join(repoLink, "sub")); !ok || rel != filepath.Join("pkg", "a.go") {
+		t.Fatalf("via symlink = %q, %v", rel, ok)
+	}
+	outside := filepath.Join(base, "outside.go")
+	if rel, ok := projectRelative(outside, sub); ok || rel != outside {
+		t.Fatalf("outside root = %q, %v", rel, ok)
+	}
+}

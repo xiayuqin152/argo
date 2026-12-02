@@ -27,20 +27,175 @@ import (
 )
 
 const (
-	wrapperChainMax = 2 // wrappers between the named command and the real CLI
-	wrapperDepthMax = wrapperChainMax
+	wrapperChainMax  = 2 // wrappers between the named command and the real CLI
+	wrapperDepthMax  = wrapperChainMax
+	shebangHeaderMax = 512
 )
+
+// readScriptRest reads the remainder of an open script file after prefix has
+// already been read, bounding total length to scriptMax. Returns (nil, false)
+// on read error or when the file exceeds scriptMax.
+func readScriptRest(f *os.File, prefix []byte, knownSize int64) ([]byte, bool) {
+	if len(prefix) > scriptMax {
+		return nil, false
+	}
+	initCap := len(prefix) + 512
+	if knownSize > int64(len(prefix)) && knownSize <= scriptMax {
+		initCap = int(knownSize) + 1
+	}
+	if initCap > scriptMax+1 {
+		initCap = scriptMax + 1
+	}
+	buf := make([]byte, len(prefix), initCap)
+	copy(buf, prefix)
+	for {
+		if len(buf) == cap(buf) {
+			if cap(buf) >= scriptMax+1 {
+				return nil, false
+			}
+			nextCap := min(cap(buf)*2, scriptMax+1)
+			nb := make([]byte, len(buf), nextCap)
+			copy(nb, buf)
+			buf = nb
+		}
+		n, err := f.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if len(buf) > scriptMax {
+			return nil, false
+		}
+		if err == io.EOF {
+			return buf, true
+		}
+		if err != nil {
+			return nil, false
+		}
+	}
+}
+
+// readScriptCandidate reads a #! script candidate without reading binary bodies
+// or scripts whose shebang is rejected by checkShebang. knownSize < 0 means
+// the caller has not stat'd path yet. When the whole script fits in hdr, full
+// aliases hdr[:n] with zero heap allocation.
+func readScriptCandidate(path string, knownSize int64, hdr *[shebangHeaderMax]byte, checkShebang func([]byte) bool) (shebang, full []byte, isScript, keep bool) {
+	if knownSize > scriptMax {
+		return nil, nil, false, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, false, false
+	}
+	defer f.Close()
+
+	n, err := io.ReadFull(f, hdr[:])
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return nil, nil, false, false
+	}
+	if n < 2 || hdr[0] != '#' || hdr[1] != '!' {
+		return nil, nil, false, false
+	}
+	atEOF := err == io.EOF || err == io.ErrUnexpectedEOF
+	prefix := hdr[:n]
+
+	if atEOF {
+		shebang, _, _ = bytes.Cut(prefix, []byte("\n"))
+		if checkShebang != nil && !checkShebang(shebang) {
+			return shebang, nil, true, false
+		}
+		return shebang, prefix, true, true
+	}
+
+	if nl := bytes.IndexByte(prefix, '\n'); nl >= 0 {
+		shebang = prefix[:nl]
+		if checkShebang != nil && !checkShebang(shebang) {
+			return shebang, nil, true, false
+		}
+		if knownSize < 0 {
+			if info, serr := f.Stat(); serr == nil {
+				if info.Size() > scriptMax {
+					return nil, nil, false, false
+				}
+				knownSize = info.Size()
+			}
+		}
+		full, ok := readScriptRest(f, prefix, knownSize)
+		if !ok {
+			return nil, nil, false, false
+		}
+		return full[:nl], full, true, true
+	}
+
+	// Shebang exceeds shebangHeaderMax bytes: read up to scriptMax to find '\n'.
+	if knownSize < 0 {
+		if info, serr := f.Stat(); serr == nil {
+			if info.Size() > scriptMax {
+				return nil, nil, false, false
+			}
+			knownSize = info.Size()
+		}
+	}
+	full, ok := readScriptRest(f, prefix, knownSize)
+	if !ok {
+		return nil, nil, false, false
+	}
+	shebang, _, _ = bytes.Cut(full, []byte("\n"))
+	if checkShebang != nil && !checkShebang(shebang) {
+		return shebang, nil, true, false
+	}
+	return shebang, full, true, true
+}
 
 // analyzeWrapper reads path (a #! script) and returns the engine it hands over
 // to. source is "direct", "package" or "chain" for the finding, for the UI's
 // source label.
 func analyzeWrapper(path string, dirs []string, depth int, seen map[string]bool) (engine, source string, ok bool) {
+	return analyzeWrapperWithCache(path, dirs, depth, seen, nil)
+}
+
+func analyzeWrapperWithCache(path string, dirs []string, depth int, seen map[string]bool, nonWrapper map[string]bool) (engine, source string, ok bool) {
 	if depth > wrapperDepthMax {
+		return "", "", false
+	}
+	if nonWrapper != nil && nonWrapper[path] {
+		return "", "", false
+	}
+	// A wrapper may invoke any binary on PATH. Peek only the header first so
+	// binaries and non-shell scripts are rejected without reading their bodies.
+	var hdr [shebangHeaderMax]byte
+	_, head, isScript, keep := readScriptCandidate(path, -1, &hdr, shellOrNodeShebang)
+	if !isScript || !keep {
+		if nonWrapper != nil {
+			nonWrapper[path] = true
+		}
+		return "", "", false
+	}
+	return analyzeWrapperBytes(path, head, dirs, depth, seen, nonWrapper)
+}
+
+func analyzeWrapperBytes(path string, head []byte, dirs []string, depth int, seen map[string]bool, nonWrapper map[string]bool) (engine, source string, ok bool) {
+	if depth > wrapperDepthMax || !bytes.HasPrefix(head, []byte("#!")) {
+		return "", "", false
+	}
+	// The shebang is not shell text for the purposes of this scan.
+	shebang, body := head, []byte(nil)
+	if i := bytes.IndexByte(head, '\n'); i >= 0 {
+		shebang, body = head[:i], head[i+1:]
+	}
+	// Only interpreters whose syntax this analyzer understands can hand over to
+	// another command in a way we can prove. Perl/Python/Ruby helpers in PATH
+	// are neither wrappers nor cheap to parse (a full PATH scan must stay
+	// bounded). Check both before calling EvalSymlinks.
+	if !shellOrNodeShebang(shebang) || !possibleWrapper(body) {
+		if nonWrapper != nil {
+			nonWrapper[path] = true
+		}
 		return "", "", false
 	}
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		real = path
+	}
+	if seen == nil {
+		seen = map[string]bool{}
 	}
 	if seen[real] {
 		return "", "", false
@@ -48,43 +203,18 @@ func analyzeWrapper(path string, dirs []string, depth int, seen map[string]bool)
 	seen[real] = true
 	defer delete(seen, real)
 
-	// A wrapper may invoke any binary on PATH. Bound the read itself, not just
-	// the parsed size: os.ReadFile would allocate that entire executable first.
-	f, err := os.Open(path)
-	if err != nil {
-		return "", "", false
-	}
-	info, err := f.Stat()
-	if err != nil || info.Size() > scriptMax {
-		f.Close()
-		return "", "", false
-	}
-	head, err := io.ReadAll(io.LimitReader(f, scriptMax+1))
-	f.Close()
-	if err != nil || len(head) > scriptMax || !bytes.HasPrefix(head, []byte("#!")) {
-		return "", "", false
-	}
-	// The shebang is not shell text for the purposes of this scan.
-	shebang := head
-	if i := bytes.IndexByte(head, '\n'); i >= 0 {
-		shebang, head = head[:i], head[i+1:]
-	}
-	// Only interpreters whose syntax this analyzer understands can hand over to
-	// another command in a way we can prove. Perl/Python/Ruby helpers in PATH
-	// are neither wrappers nor cheap to parse (a full PATH scan must stay
-	// bounded).
-	if !shellOrNodeShebang(shebang) || !possibleWrapper(head) {
-		return "", "", false
-	}
 	vars := newScriptVars()
-	for _, line := range shellLines(string(head)) {
+	for _, line := range shellLines(string(body)) {
 		vars.assign(line)
 		for _, inv := range lineCommands(line) {
 			inv = vars.invocation(inv)
-			if e, s, ok := invocationEngine(inv, path, dirs, depth, seen); ok {
+			if e, s, ok := invocationEngine(inv, path, dirs, depth, seen, nonWrapper); ok {
 				return e, s, true
 			}
 		}
+	}
+	if nonWrapper != nil && depth == 0 && len(seen) == 1 {
+		nonWrapper[path] = true
 	}
 	return "", "", false
 }
@@ -110,25 +240,45 @@ func shellOrNodeShebang(line []byte) bool {
 	return false
 }
 
+var wrapperNeedles = buildWrapperNeedles()
+
+func buildWrapperNeedles() [][]byte {
+	seen := map[string]bool{}
+	var out [][]byte
+	add := func(s string) {
+		s = strings.ToLower(s)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, []byte(s))
+	}
+	for _, s := range agentCatalog {
+		for _, c := range s.Commands {
+			if len(c) >= 3 {
+				add(c)
+			}
+		}
+		for _, p := range s.Packages {
+			add(p)
+		}
+	}
+	for _, launcher := range []string{"exec", "npx", "bunx", "pnpm", "npm", "yarn", "node", "deno", "bun "} {
+		add(launcher)
+	}
+	return out
+}
+
 // possibleWrapper is a cheap pre-scan: without an agent name, an official
 // package or a launcher verb the file cannot hand over to an agent. It keeps
 // a full PATH scan from parsing every unrelated shell script.
 func possibleWrapper(body []byte) bool {
-	text := bytes.ToLower(body)
-	for _, s := range agentCatalog {
-		for _, c := range s.Commands {
-			if len(c) >= 3 && bytes.Contains(text, []byte(c)) {
-				return true
-			}
-		}
-		for _, p := range s.Packages {
-			if bytes.Contains(text, []byte(strings.ToLower(p))) {
-				return true
-			}
-		}
+	if len(body) == 0 {
+		return false
 	}
-	for _, launcher := range []string{"exec", "npx", "bunx", "pnpm", "npm", "yarn", "node", "deno", "bun "} {
-		if bytes.Contains(text, []byte(launcher)) {
+	text := bytes.ToLower(body)
+	for _, needle := range wrapperNeedles {
+		if bytes.Contains(text, needle) {
 			return true
 		}
 	}
@@ -149,7 +299,10 @@ type invocation struct {
 // the separators that start a new command, and leaves anything ambiguous
 // unrecognised.
 func lineCommands(line string) []invocation {
-	toks := shellTokens(line)
+	return lineCommandsFromTokens(shellTokens(line))
+}
+
+func lineCommandsFromTokens(toks []string) []invocation {
 	var out []invocation
 	command := true
 	replaces := false
@@ -267,7 +420,7 @@ func launcherWord(t string) bool {
 }
 
 // invocationEngine maps one command position to an engine.
-func invocationEngine(inv invocation, scriptPath string, dirs []string, depth int, seen map[string]bool) (engine, source string, ok bool) {
+func invocationEngine(inv invocation, scriptPath string, dirs []string, depth int, seen map[string]bool, nonWrapper map[string]bool) (engine, source string, ok bool) {
 	base := filepath.Base(inv.word)
 	switch base {
 	case "npx", "bunx":
@@ -286,7 +439,7 @@ func invocationEngine(inv invocation, scriptPath string, dirs []string, depth in
 	case "node", "nodejs", "deno":
 		return nodeInvocation(inv.args)
 	case "sh", "bash", "dash", "zsh", "ksh":
-		return shellInvocation(inv.args, scriptPath, dirs, depth, seen)
+		return shellInvocation(inv.args, scriptPath, dirs, depth, seen, nonWrapper)
 	}
 	if spec, found := agentCommandSpec(base); found {
 		return spec.Engine, "direct", true
@@ -302,7 +455,7 @@ func invocationEngine(inv invocation, scriptPath string, dirs []string, depth in
 				return spec.Engine, "package", true
 			}
 		}
-		if e, _, found := analyzeWrapper(target, dirs, depth+1, seen); found {
+		if e, _, found := analyzeWrapperWithCache(target, dirs, depth+1, seen, nonWrapper); found {
 			return e, "chain", true
 		}
 	}
@@ -373,14 +526,14 @@ func nodeInvocation(args []string) (engine, source string, ok bool) {
 }
 
 // shellInvocation handles sh -c '<script>' strings.
-func shellInvocation(args []string, scriptPath string, dirs []string, depth int, seen map[string]bool) (engine, source string, ok bool) {
+func shellInvocation(args []string, scriptPath string, dirs []string, depth int, seen map[string]bool, nonWrapper map[string]bool) (engine, source string, ok bool) {
 	for i := 0; i < len(args); i++ {
 		if args[i] != "-c" || i+1 >= len(args) {
 			continue
 		}
 		for _, line := range shellLines(args[i+1]) {
 			for _, inv := range lineCommands(line) {
-				if e, _, found := invocationEngine(inv, scriptPath, dirs, depth, seen); found {
+				if e, _, found := invocationEngine(inv, scriptPath, dirs, depth, seen, nonWrapper); found {
 					return e, "chain", true
 				}
 			}

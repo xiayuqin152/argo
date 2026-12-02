@@ -1,12 +1,14 @@
 package providers
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -1419,6 +1421,317 @@ func BenchmarkClaudeInstanceCommandsCached(b *testing.B) {
 		cmds, _, err := ClaudeInstanceCommands(path)
 		if err != nil || len(cmds) != 1 {
 			b.Fatalf("bench failed: %+v, err=%v", cmds, err)
+		}
+	}
+}
+
+func codexParseReference(c *codexCollector, path, id string) error {
+	f := c.files[id]
+	if f == nil || f.jsonl.path != path {
+		var err error
+		f, err = newCodexFile(path, id)
+		if err != nil {
+			return err
+		}
+		if id == c.rootID {
+			f.jsonl.mark = c.mark
+		}
+		c.files[id] = f
+	}
+	keep := func(prefix []byte) bool {
+		if codexRecord(prefix) {
+			return true
+		}
+		running := bytes.Contains(prefix[:min(len(prefix), 1024)], scriptRunning)
+		if len(c.launchCalls) == 0 && !running && !f.script.silent() {
+			return false
+		}
+		t := append(leadingTypes(prefix, codexDescend), "", "")
+		return t[0] == "response_item" && t[1] == "custom_tool_call_output"
+	}
+	return f.jsonl.read(keep, func(o object) { c.apply(f, id, o) })
+}
+
+func TestCodexTypedWireParity(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	rootPath := filepath.Join(dir, "root.jsonl")
+	childPath := filepath.Join(dir, "child.jsonl")
+	bigImg := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("A"), 16<<10))
+	bigOut := strings.Repeat("line of output\n", 1024)
+	ts := func(sec int) string {
+		return time.Date(2026, 2, 1, 10, 0, sec, 0, time.UTC).Format(time.RFC3339Nano)
+	}
+	rootLines := []string{
+		`{"type":"session_meta","timestamp":"` + ts(0) + `","payload":{"id":"root","cwd":"/repo","forked_from_id":"orig","source":"vscode"}}`,
+		`{"type":"session_meta","timestamp":"` + ts(1) + `","payload":{"id":"ignored-dup","source":"exec"}}`,
+		`{"type":"turn_context","timestamp":"` + ts(2) + `","payload":{"model":"gpt-5.3-codex"}}`,
+		`{"type":"event_msg","timestamp":"` + ts(3) + `","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-5.4-codex"}}}`,
+		// Pre-rootAfter user message with AGENTS.md rules (kept on cut).
+		`{"type":"response_item","timestamp":"` + ts(4) + `","payload":{"type":"message","id":"m-cut-rules","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /repo\n<INSTRUCTIONS>be careful</INSTRUCTIONS>"}]}}`,
+		// Pre-rootAfter non-rules message (skipped on cut).
+		`{"type":"response_item","timestamp":"` + ts(5) + `","payload":{"type":"message","id":"m-cut-skip","role":"user","content":[{"type":"input_text","text":"pre-fork prompt"}]}}`,
+		// Post-cut developer message: updates Agent.Seen without adding an entry.
+		`{"type":"response_item","timestamp":"` + ts(10) + `","payload":{"type":"message","id":"m-dev","role":"developer","content":[{"type":"input_text","text":"system prompt"}]}}`,
+		// Post-cut user message with base64 image blob alongside text.
+		`{"type":"response_item","timestamp":"` + ts(11) + `","payload":{"type":"message","id":"m-u1","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,` + bigImg + `"},{"type":"input_text","text":"Run tests and check child"}]}}`,
+		// Duplicate user message id with updated AGENTS.md rules.
+		`{"type":"response_item","timestamp":"` + ts(12) + `","payload":{"type":"message","id":"m-u1","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /repo/sub\n<INSTRUCTIONS>updated rule body</INSTRUCTIONS>"}]}}`,
+		// agent_message with author/recipient.
+		`{"type":"response_item","timestamp":"` + ts(13) + `","payload":{"type":"agent_message","id":"m-am1","author":"lead","recipient":"worker","content":[{"type":"output_text","text":"coordinate"}]}}`,
+		// task_started with turn_attribution.
+		`{"type":"event_msg","timestamp":"` + ts(14) + `","payload":{"type":"task_started","turn_id":"turn-1","turn_attribution":{"parent_turn_id":"root-parent"}}}`,
+		// function_call: spawn_agent, update_plan, exec_command, request_user_input.
+		`{"type":"response_item","timestamp":"` + ts(15) + `","payload":{"type":"function_call","name":"collaboration.spawn_agent","call_id":"call-spawn","arguments":"{\"task_name\":\"/root/worker\",\"message\":\"check parity\"}"}}`,
+		`{"type":"response_item","timestamp":"` + ts(16) + `","payload":{"type":"function_call_output","call_id":"call-spawn","output":"{\"agent_id\":\"child\"}"}}`,
+		`{"type":"response_item","timestamp":"` + ts(17) + `","payload":{"type":"function_call","name":"update_plan","call_id":"call-plan","arguments":"{\"plan\":[{\"step\":\"build\",\"status\":\"in_progress\"},{\"step\":\"test\",\"status\":\"pending\"}]}"}}`,
+		`{"type":"response_item","timestamp":"` + ts(18) + `","payload":{"type":"function_call","name":"exec_command","call_id":"call-exec","arguments":"{\"cmd\":\"go test ./...\"}"}}`,
+		`{"type":"response_item","timestamp":"` + ts(19) + `","payload":{"type":"function_call_output","call_id":"call-exec","output":` + codexMustJSON(t, bigOut) + `}}`,
+		`{"type":"response_item","timestamp":"` + ts(20) + `","payload":{"type":"function_call","name":"request_user_input","call_id":"call-ask","arguments":"{\"questions\":[{\"question\":\"Proceed?\"}]}"}}`,
+		`{"type":"response_item","timestamp":"` + ts(21) + `","payload":{"type":"function_call_output","call_id":"call-ask","output":"{\"answer\":\"yes\"}"}}`,
+		// custom_tool_call + running output + wait(cell_id) + silent script output.
+		`{"type":"response_item","timestamp":"` + ts(22) + `","payload":{"type":"custom_tool_call","call_id":"ct-1","input":"exec(\"sleep 1\")"}}`,
+		`{"type":"response_item","timestamp":"` + ts(23) + `","payload":{"type":"custom_tool_call_output","call_id":"ct-1","output":"Script running with cell ID cell-9\nwaiting..."}}`,
+		`{"type":"response_item","timestamp":"` + ts(24) + `","payload":{"type":"function_call","name":"wait","call_id":"call-wait","arguments":"{\"cell_id\":\"cell-9\"}"}}`,
+		`{"type":"response_item","timestamp":"` + ts(25) + `","payload":{"type":"custom_tool_call","call_id":"ct-2","input":"apply_patch(\"a.go\")"}}`,
+		`{"type":"response_item","timestamp":"` + ts(26) + `","payload":{"type":"custom_tool_call_output","call_id":"ct-2","output":"Script completed"}}`,
+		// token_count: null info + null limits; uncached; cached 0 (miss); duplicate total; with limits.
+		`{"type":"event_msg","timestamp":"` + ts(27) + `","payload":{"type":"token_count","info":null,"rate_limits":{"primary":null,"secondary":null}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(28) + `","payload":{"type":"token_count","info":{"model_context_window":200000,"total_token_usage":{"input_tokens":10000,"output_tokens":500},"last_token_usage":{"input_tokens":10000,"output_tokens":500,"total_tokens":10500}},"rate_limits":{"primary":null}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(29) + `","payload":{"type":"token_count","info":{"model_context_window":200000,"total_token_usage":{"input_tokens":60000,"cached_input_tokens":0,"output_tokens":1000},"last_token_usage":{"input_tokens":50000,"cached_input_tokens":0,"output_tokens":500,"total_tokens":50500}},"rate_limits":{"primary":{"used_percent":42,"window_minutes":300,"resets_in_seconds":600},"secondary":{"used_percent":12,"window_minutes":10080,"resets_in_seconds":3600}}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(30) + `","payload":{"type":"token_count","info":{"model_context_window":200000,"total_token_usage":{"input_tokens":60000,"cached_input_tokens":0,"output_tokens":1000},"last_token_usage":{"input_tokens":50000,"cached_input_tokens":0,"output_tokens":500,"total_tokens":50500}}}}`,
+		// item_completed: FileChange (declined skipped + completed applied).
+		`{"type":"event_msg","timestamp":"` + ts(31) + `","payload":{"type":"item_completed","item":{"type":"FileChange","status":"declined","changes":{"ignored.go":{"type":"add","content":"a\nb\n"}}}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(32) + `","payload":{"type":"item_completed","item":{"type":"FileChange","status":"completed","changes":{"a.go":{"type":"update","unified_diff":"@@ -1 +1 @@\n-old\n+new\n"},"b.go":{"type":"add","content":"x\ny\n"},"c.go":{"type":"delete","content":"z\n"}}}}}`,
+		// item_completed: CommandExecution variants (string/array command, file:// cwd, silent vs non-silent, exit_code int/string/null).
+		`{"type":"event_msg","timestamp":"` + ts(33) + `","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"cmd-1","command":"/bin/bash -lc 'go test ./...'","cwd":"file:///repo","duration":{"secs":2,"nanos":500000000},"status":"completed","exit_code":0,"aggregated_output":"ok\n"}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(34) + `","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"cmd-2","command":["/bin/bash","-lc","grep foo bar"],"cwd":"/repo","status":"failed","exit_code":1,"aggregated_output":"  \n\t\r "}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(35) + `","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"cmd-3","command":["/bin/bash","-lc","make lint"],"cwd":"/repo","status":"failed","exit_code":1,"aggregated_output":` + codexMustJSON(t, bigOut) + `}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(36) + `","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"cmd-4","command":["/bin/bash","-lc","true"],"cwd":"/repo","status":"completed","exit_code":null,"aggregated_output":null}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(37) + `","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"cmd-5","command":["/bin/bash","-lc","echo hi"],"cwd":"/repo","status":"completed","exit_code":"0"}}}`,
+		// item_completed: ContextCompaction, SubAgentActivity, CollabAgentToolCall (string & object states), AgentMessage (async + normal + dup).
+		`{"type":"event_msg","timestamp":"` + ts(38) + `","payload":{"type":"item_completed","item":{"type":"ContextCompaction"}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(39) + `","payload":{"type":"item_completed","item":{"type":"SubAgentActivity","id":"call-spawn","kind":"started","agent_thread_id":"child","agent_path":"/root/worker"}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(40) + `","payload":{"type":"item_completed","item":{"type":"CollabAgentToolCall","agents_states":{"child":"completed","child2":{"status":"failed"}}}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(41) + `","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"am-async","delivery":"async","content":[{"type":"output_text","text":"skip me"}]}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(42) + `","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"am-1","phase":"final_answer","content":[{"type":"output_text","text":"done text"}]}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(43) + `","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"am-1","content":[{"type":"output_text","text":"dup text"}]}}}`,
+		// task_complete: empty error {} is Done, non-empty error is Failed, then turn_aborted.
+		`{"type":"event_msg","timestamp":"` + ts(44) + `","payload":{"type":"task_complete","error":{}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(45) + `","payload":{"type":"task_complete","error":{"message":"rate limited","codex_error_info":{"rate_limit_exceeded":{"http_status_code":429}}}}}`,
+		`{"type":"event_msg","timestamp":"` + ts(46) + `","payload":{"type":"turn_aborted"}}`,
+		// Type-mismatch record: triggers fallback to c.apply cleanly and still calls mark().
+		`{"type":"event_msg","timestamp":"` + ts(47) + `","payload":{"type":"task_started","turn_id":12345}}`,
+	}
+	if err := os.WriteFile(rootPath, []byte(strings.Join(rootLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Child transcript with subagent_history_start_ordinal and nested object source.
+	childLines := []string{
+		`{"type":"session_meta","timestamp":"` + ts(15) + `","payload":{"id":"child","subagent_history_start_ordinal":5,"source":{"subagent":{"thread_spawn":{"parent_thread_id":"root","agent_path":"/root/worker","agent_role":"explorer"}}}}}`,
+		`{"type":"response_item","ordinal":2,"timestamp":"` + ts(16) + `","payload":{"type":"message","id":"c-pre","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /child\n<INSTRUCTIONS>child rules</INSTRUCTIONS>"}]}}`,
+		`{"type":"response_item","ordinal":3,"timestamp":"` + ts(17) + `","payload":{"type":"message","id":"c-pre2","role":"user","content":[{"type":"input_text","text":"inherited history"}]}}`,
+		`{"type":"event_msg","ordinal":5,"timestamp":"` + ts(18) + `","payload":{"type":"task_started","turn_id":"child-turn-1","turn_attribution":{"parent_turn_id":"turn-1"}}}`,
+		`{"type":"response_item","ordinal":6,"timestamp":"` + ts(19) + `","payload":{"type":"message","id":"c-final","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"child answer"}]}}`,
+		`{"type":"event_msg","ordinal":7,"timestamp":"` + ts(20) + `","payload":{"type":"task_complete"}}`,
+	}
+	if err := os.WriteFile(childPath, []byte(strings.Join(childLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cutAt := time.Date(2026, 2, 1, 10, 0, 8, 0, time.UTC)
+	wireMarks, refMarks := 0, 0
+	wire := newCodexCollector(model.Agent{ID: "root", Name: "Lead"})
+	wire.rootAfter = cutAt
+	wire.mark = func() { wireMarks++ }
+	ref := newCodexCollector(model.Agent{ID: "root", Name: "Lead"})
+	ref.rootAfter = cutAt
+	ref.mark = func() { refMarks++ }
+
+	if err := wire.parse(rootPath, "root"); err != nil {
+		t.Fatalf("wire root: %v", err)
+	}
+	if err := codexParseReference(ref, rootPath, "root"); err != nil {
+		t.Fatalf("ref root: %v", err)
+	}
+	if err := wire.parse(childPath, "child"); err != nil {
+		t.Fatalf("wire child: %v", err)
+	}
+	if err := codexParseReference(ref, childPath, "child"); err != nil {
+		t.Fatalf("ref child: %v", err)
+	}
+	wire.finalize()
+	ref.finalize()
+
+	if wireMarks != refMarks || wireMarks == 0 {
+		t.Fatalf("mark counts differ: wire=%d ref=%d", wireMarks, refMarks)
+	}
+	if !reflect.DeepEqual(wire.order, ref.order) {
+		t.Fatalf("order differs: wire=%v ref=%v", wire.order, ref.order)
+	}
+	for _, id := range wire.order {
+		if !reflect.DeepEqual(wire.agents[id], ref.agents[id]) {
+			wb, _ := json.MarshalIndent(wire.agents[id], "", "  ")
+			rb, _ := json.MarshalIndent(ref.agents[id], "", "  ")
+			t.Fatalf("agent %s differs:\nwire:\n%s\nref:\n%s", id, wb, rb)
+		}
+	}
+	if !reflect.DeepEqual(wire.files["root"].rules, ref.files["root"].rules) {
+		t.Fatalf("root rules differ: wire=%+v ref=%+v", wire.files["root"].rules, ref.files["root"].rules)
+	}
+	if !reflect.DeepEqual(wire.files["child"].rules, ref.files["child"].rules) {
+		t.Fatalf("child rules differ: wire=%+v ref=%+v", wire.files["child"].rules, ref.files["child"].rules)
+	}
+	if !reflect.DeepEqual(wire.files["root"].created, ref.files["root"].created) {
+		t.Fatalf("root created differs: wire=%v ref=%v", wire.files["root"].created, ref.files["root"].created)
+	}
+	if !reflect.DeepEqual(wire.tasks, ref.tasks) {
+		t.Fatalf("tasks differ: wire=%+v ref=%+v", wire.tasks, ref.tasks)
+	}
+
+	// Also verify real testdata fixtures parse identically through wire vs reference.
+	for _, fixture := range []string{"codex-checks.jsonl", "codex-code-mode.jsonl"} {
+		fp := filepath.Join("testdata", fixture)
+		meta, err := readCodexMeta(fp)
+		if err != nil {
+			t.Fatalf("%s meta: %v", fixture, err)
+		}
+		id := str(meta["id"])
+		wc := newCodexCollector(model.Agent{ID: id})
+		rc := newCodexCollector(model.Agent{ID: id})
+		if err := wc.parse(fp, id); err != nil {
+			t.Fatalf("%s wire: %v", fixture, err)
+		}
+		if err := codexParseReference(rc, fp, id); err != nil {
+			t.Fatalf("%s ref: %v", fixture, err)
+		}
+		if !reflect.DeepEqual(wc.agents[id], rc.agents[id]) {
+			t.Fatalf("%s agent mismatch:\nwire=%+v\nref=%+v", fixture, wc.agents[id], rc.agents[id])
+		}
+	}
+
+	// Verify readCodexMeta projection matches for root and subagent files.
+	rm, err := readCodexMeta(rootPath)
+	if err != nil || str(rm["id"]) != "root" || str(rm["cwd"]) != "/repo" || str(rm["forked_from_id"]) != "orig" {
+		t.Fatalf("root readCodexMeta: %+v err=%v", rm, err)
+	}
+	cm, err := readCodexMeta(childPath)
+	if err != nil || str(cm["id"]) != "child" || str(nested(cm["source"], "subagent", "thread_spawn", "parent_thread_id")) != "root" {
+		t.Fatalf("child readCodexMeta: %+v err=%v", cm, err)
+	}
+	if ord, ok := cm["subagent_history_start_ordinal"].(float64); !ok || ord != 5 {
+		t.Fatalf("child start ordinal: %+v", cm)
+	}
+
+	// Direct unit checks for codexRawOutputSilent edge cases.
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"", false},
+		{"null", true},
+		{"123", true},
+		{`""`, true},
+		{`"   \n\r\t\f ` + `\u` + `0020` + `\u` + `00a0` + `\u` + `3000"`, true},
+		{`"a"`, false},
+		{`"   x"`, false},
+		{`"` + `\u` + `0041"`, false},
+		{`"\"quoted\""`, false},
+	} {
+		if got := codexRawOutputSilent(codexRawJSON(tc.raw)); got != tc.want {
+			t.Errorf("codexRawOutputSilent(%s) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func codexMustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestCodexLeadingTypesZeroAlloc(t *testing.T) {
+	cases := []string{
+		`{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"a"}}`,
+		`{"type":"turn_context","payload":{"model":"gpt-5"}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"user"}}`,
+		`{"type":"response_item","payload":{"type":"reasoning","summary":[]}}`,
+		`{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"1","output":"ok"}}`,
+		`{"type":"event_msg","payload":{"type":"token_count","info":{}}}`,
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"1"}}}`,
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"Reasoning","id":"1"}}}`,
+		`{"type":"event_msg","payload":{"type":"agent_reasoning"}}`,
+		`{"payload":{"type":"message"},"type":"response_item"}`,
+		`{"type":"unknown","payload":{"type":"x"}}`,
+		`{"ordinal":12,"flag":true,"empty":null,"type":"event_msg","payload":{"n":1,"type":"item_completed","item":{"type":"FileChange"}}}`,
+		`not json`,
+		`{"type":""}`,
+	}
+	for _, c := range cases {
+		b := []byte(c)
+		want := append(leadingTypes(b, codexDescend), "", "")
+		t0, t1, t2 := codexLeadingTypes(b)
+		if string(t0) != want[0] || string(t1) != want[1] || string(t2) != want[2] {
+			t.Fatalf("codexLeadingTypes(%s) = (%q,%q,%q), want (%q,%q,%q)", c, t0, t1, t2, want[0], want[1], want[2])
+		}
+	}
+	sample := []byte(`{"timestamp":"2026-01-01T00:00:00Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"1","aggregated_output":"hello"}}}`)
+	if allocs := testing.AllocsPerRun(100, func() {
+		t0, t1, t2 := codexLeadingTypes(sample)
+		if !codexRecordTypes(t0, t1, t2) {
+			t.Fatal("expected keep")
+		}
+	}); allocs != 0 {
+		t.Fatalf("codexLeadingTypes+codexRecordTypes allocated %.1f times, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !isCommandRecord(sample) {
+			t.Fatal("expected command record")
+		}
+	}); allocs != 0 {
+		t.Fatalf("isCommandRecord allocated %.1f times, want 0", allocs)
+	}
+	silentSample := codexRawJSON(`"  \n\t "`)
+	nonSilentSample := codexRawJSON(`"` + strings.Repeat("x", 4096) + `"`)
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !codexRawOutputSilent(silentSample) || codexRawOutputSilent(nonSilentSample) {
+			t.Fatal("unexpected silent verdict")
+		}
+	}); allocs != 0 {
+		t.Fatalf("codexRawOutputSilent allocated %.1f times, want 0", allocs)
+	}
+}
+
+func BenchmarkCodexParseTypedWire(b *testing.B) {
+	dir := b.TempDir()
+	path := filepath.Join(dir, "bench-codex.jsonl")
+	bigOut := strings.Repeat("build output line 0123456789abcdef\n", 1024)
+	bigOutJSON, _ := json.Marshal(bigOut)
+	var sb strings.Builder
+	sb.WriteString(`{"type":"session_meta","timestamp":"2026-02-01T10:00:00Z","payload":{"id":"bench-root","cwd":"/repo","source":"cli"}}` + "\n")
+	sb.WriteString(`{"type":"turn_context","timestamp":"2026-02-01T10:00:01Z","payload":{"model":"gpt-5.4-codex"}}` + "\n")
+	sb.WriteString(`{"type":"event_msg","timestamp":"2026-02-01T10:00:02Z","payload":{"type":"task_started","turn_id":"t1"}}` + "\n")
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&sb, `{"type":"response_item","timestamp":"2026-02-01T10:00:%02dZ","payload":{"type":"reasoning","summary":[{"text":"thinking %d"}]}}`+"\n", i%60, i)
+		fmt.Fprintf(&sb, `{"type":"response_item","timestamp":"2026-02-01T10:00:%02dZ","payload":{"type":"function_call","name":"exec_command","call_id":"c-%d","arguments":"{\"cmd\":\"go test ./...\"}"}}`+"\n", i%60, i)
+		fmt.Fprintf(&sb, `{"type":"response_item","timestamp":"2026-02-01T10:00:%02dZ","payload":{"type":"function_call_output","call_id":"c-%d","output":%s}}`+"\n", i%60, i, bigOutJSON)
+		fmt.Fprintf(&sb, `{"type":"event_msg","timestamp":"2026-02-01T10:00:%02dZ","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"cmd-%d","command":["/bin/bash","-lc","go test ./..."],"cwd":"file:///repo","duration":{"secs":1,"nanos":0},"status":"completed","exit_code":0,"aggregated_output":%s}}}`+"\n", i%60, i, bigOutJSON)
+		fmt.Fprintf(&sb, `{"type":"event_msg","timestamp":"2026-02-01T10:00:%02dZ","payload":{"type":"token_count","info":{"model_context_window":200000,"total_token_usage":{"input_tokens":%d,"cached_input_tokens":%d,"output_tokens":%d},"last_token_usage":{"input_tokens":25000,"cached_input_tokens":20000,"output_tokens":200,"total_tokens":25200}},"rate_limits":{"primary":null,"secondary":null}}}`+"\n", i%60, (i+1)*25000, (i+1)*20000, (i+1)*200)
+	}
+	sb.WriteString(`{"type":"event_msg","timestamp":"2026-02-01T10:01:00Z","payload":{"type":"task_complete"}}` + "\n")
+	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c := newCodexCollector(model.Agent{ID: "bench-root"})
+		if err := c.parse(path, "bench-root"); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

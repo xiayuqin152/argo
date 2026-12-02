@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -41,12 +42,40 @@ func TestExtMgrHelperDaemon(t *testing.T) {
 		_ = os.Remove(sock)
 	}()
 
+	startedAt := time.Now()
+	var healthDelay time.Duration
+	if v := os.Getenv("ARGO_EXT_TEST_HEALTH_DELAY_MS"); v != "" {
+		if ms, err := strconv.Atoi(v); err == nil && ms > 0 {
+			healthDelay = time.Duration(ms) * time.Millisecond
+		}
+	}
+	healthGate := os.Getenv("ARGO_EXT_TEST_HEALTH_GATE_FILE")
+	neverHealthy := os.Getenv("ARGO_EXT_TEST_NEVER_HEALTHY") == "1"
+	capName := os.Getenv("ARGO_EXT_TEST_CAP")
+	if capName == "" {
+		capName = "example-corp"
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /_ext/health", func(w http.ResponseWriter, _ *http.Request) {
+		if neverHealthy {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if healthDelay > 0 && time.Since(startedAt) < healthDelay {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if healthGate != "" {
+			if _, err := os.Stat(healthGate); err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
 	mux.HandleFunc("GET /_ext/capabilities", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"capabilities": []string{"example-corp"}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"capabilities": []string{capName}})
 	})
 	mux.HandleFunc("GET /_ext/doctor-tools", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"tools": []string{"example-cli"}})
@@ -583,5 +612,155 @@ func TestExtensionStreamSSEZeroCopy(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("event %d = %+v, want %+v", i, got[i], want[i])
 		}
+	}
+}
+
+func writeHelperExtension(t *testing.T, root, id string, extraEnv []string) {
+	t.Helper()
+	extDir := filepath.Join(root, id)
+	if err := os.MkdirAll(extDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var envLines strings.Builder
+	envLines.WriteString("#!/bin/sh\nexport ARGO_EXT_TEST_HELPER=1\n")
+	for _, kv := range extraEnv {
+		envLines.WriteString("export " + kv + "\n")
+	}
+	envLines.WriteString("exec \"" + os.Args[0] + "\" -test.run=^TestExtMgrHelperDaemon$\n")
+	helperScript := filepath.Join(extDir, "run-helper.sh")
+	if err := os.WriteFile(helperScript, []byte(envLines.String()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := Manifest{
+		ID:      id,
+		Name:    id,
+		Version: "1.0.0",
+		Runtime: RuntimeSpec{
+			Commands: map[string][]string{"default": {helperScript}},
+		},
+		Contributes: Contributes{
+			CapabilitiesEndpoint: "/_ext/capabilities",
+		},
+	}
+	mb, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, ManifestFile), mb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStartAsyncConcurrentAndWaitReady(t *testing.T) {
+	if os.Getenv("ARGO_EXT_TEST_HELPER") == "1" {
+		return
+	}
+	root := t.TempDir()
+	writeHelperExtension(t, root, "ext-a", []string{"ARGO_EXT_TEST_HEALTH_DELAY_MS=250", "ARGO_EXT_TEST_CAP=cap-a"})
+	writeHelperExtension(t, root, "ext-b", []string{"ARGO_EXT_TEST_HEALTH_DELAY_MS=250", "ARGO_EXT_TEST_CAP=cap-b"})
+
+	mgr, err := NewFromDir(root)
+	if err != nil {
+		t.Fatalf("NewFromDir: %v", err)
+	}
+	defer mgr.Close()
+
+	start := time.Now()
+	mgr.StartAsync(context.Background())
+	if d := time.Since(start); d > 150*time.Millisecond {
+		t.Fatalf("StartAsync blocked for %v", d)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := mgr.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+	// Verify both extensions became healthy and capabilities returns both in order.
+	caps := mgr.Capabilities()
+	if len(caps) != 2 || caps[0] != "cap-a" || caps[1] != "cap-b" {
+		t.Fatalf("Capabilities = %v, want [cap-a cap-b]", caps)
+	}
+}
+
+func TestCloseCancelsSlowWaitHealthyPromptly(t *testing.T) {
+	if os.Getenv("ARGO_EXT_TEST_HELPER") == "1" {
+		return
+	}
+	root := t.TempDir()
+	writeHelperExtension(t, root, "ext-slow", []string{"ARGO_EXT_TEST_NEVER_HEALTHY=1"})
+
+	mgr, err := NewFromDir(root)
+	if err != nil {
+		t.Fatalf("NewFromDir: %v", err)
+	}
+	mgr.StartAsync(context.Background())
+
+	// Give the daemon a brief moment to enter waitHealthy.
+	time.Sleep(50 * time.Millisecond)
+
+	closeStart := time.Now()
+	mgr.Close()
+	if d := time.Since(closeStart); d > 2*time.Second {
+		t.Fatalf("Close took %v while extension was in waitHealthy; want prompt cancellation", d)
+	}
+	// WaitReady must already be unblocked after Close.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := mgr.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady after Close: %v", err)
+	}
+}
+
+func TestBootingExtensionReturns503Not502(t *testing.T) {
+	if os.Getenv("ARGO_EXT_TEST_HELPER") == "1" {
+		return
+	}
+	root := t.TempDir()
+	gate := filepath.Join(t.TempDir(), "ready.gate")
+	writeHelperExtension(t, root, "example-corp", []string{"ARGO_EXT_TEST_HEALTH_GATE_FILE=" + gate})
+
+	mgr, err := NewFromDir(root)
+	if err != nil {
+		t.Fatalf("NewFromDir: %v", err)
+	}
+	defer mgr.Close()
+
+	mux := http.NewServeMux()
+	mgr.Register(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	mgr.StartAsync(context.Background())
+
+	// While health gate is closed, requests must get 503 (never 502).
+	for range 5 {
+		resp, err := http.Get(ts.URL + "/api/ext/example-corp/ping")
+		if err != nil {
+			t.Fatalf("GET while booting: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("status while booting = %d, want 503", resp.StatusCode)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Open the health gate; WaitReady finishes and the proxy starts serving 200.
+	if err := os.WriteFile(gate, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := mgr.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+	resp, err := http.Get(ts.URL + "/api/ext/example-corp/ping")
+	if err != nil {
+		t.Fatalf("GET after ready: %v", err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(b), "standard-prefix") {
+		t.Fatalf("GET after ready = %d %q, want 200 standard-prefix", resp.StatusCode, string(b))
 	}
 }

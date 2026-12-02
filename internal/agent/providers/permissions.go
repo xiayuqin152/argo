@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"loom/internal/agent/model"
 	"loom/internal/hostenv"
@@ -43,13 +44,14 @@ func profilePermissionIntent(p model.Profile, cwd string) (intent permissionInte
 // --permission-mode or the settings' defaultMode), its allowed tools, and
 // Codex's sandbox.
 type permissionSwitches struct {
-	args     []string
-	mode     string
-	allowed  []string
-	sandbox  string
-	settings string // the --settings value, "" without one
-	profile  bool   // Codex -p/--profile: its sandbox lives in that profile
-	why      string // the switch that decided an explicit intent (FT68-02)
+	args           []string
+	mode           string
+	allowed        []string
+	sandbox        string
+	settings       string          // the --settings value, "" without one
+	parsedSettings *claudeSettings // parsed --settings reused by lowerPermission
+	profile        bool            // Codex -p/--profile: its sandbox lives in that profile
+	why            string          // the switch that decided an explicit intent (FT68-02)
 }
 
 // profilePermission is profilePermissionIntent with the switches it read.
@@ -179,14 +181,15 @@ func profilePermission(p model.Profile, cwd string) (permissionIntent, permissio
 		}
 	}
 	if haveSettings {
-		mode, restricted, err := claudeSettingsPermission(settings, cwd)
+		cs, restricted, err := claudeSettingsPermission(settings, cwd)
 		if err != nil {
 			return permissionDefault, sw, err
 		}
-		if mode != "" || restricted {
+		sw.parsedSettings = &cs
+		if cs.mode != "" || restricted {
 			sw.args = append(sw.args, "--settings", settings)
 			if sw.mode == "" {
-				sw.mode = mode
+				sw.mode = cs.mode
 			}
 		}
 		source := "--settings " + settings
@@ -195,9 +198,9 @@ func profilePermission(p model.Profile, cwd string) (permissionIntent, permissio
 		}
 		if restricted {
 			mark(true, source)
-		} else if mode == "bypassPermissions" {
+		} else if cs.mode == "bypassPermissions" {
 			mark(false, source)
-		} else if mode != "" {
+		} else if cs.mode != "" {
 			mark(true, source)
 		}
 	}
@@ -246,10 +249,10 @@ func (sw *permissionSwitches) noteCodexConfig(flag, value string) {
 // --settings value. A settings file containing only model/routing, statusLine
 // or hooks is not a permission choice. value is a JSON string or a path
 // resolved the way native Claude Code resolves it: relative to cwd.
-func claudeSettingsPermission(value, cwd string) (mode string, restricted bool, err error) {
+func claudeSettingsPermission(value, cwd string) (cs claudeSettings, restricted bool, err error) {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
-		return "", false, errors.New("--settings value is empty")
+		return cs, false, errors.New("--settings value is empty")
 	}
 	var b []byte
 	// source labels errors without echoing the value: an inline settings
@@ -258,52 +261,61 @@ func claudeSettingsPermission(value, cwd string) (mode string, restricted bool, 
 	if strings.HasPrefix(trimmed, "{") {
 		b = []byte(value)
 		source = "inline settings JSON"
+		cs.source = "--settings"
 	} else {
 		path := value
 		if !filepath.IsAbs(path) {
 			if cwd == "" {
-				return "", false, errors.New("relative --settings path used with an unknown launch directory")
+				return cs, false, errors.New("relative --settings path used with an unknown launch directory")
 			}
 			path = filepath.Join(cwd, path)
 		}
 		b, err = os.ReadFile(path)
 		if err != nil {
-			return "", false, fmt.Errorf("read --settings file %q: %w", path, err)
+			return cs, false, fmt.Errorf("read --settings file %q: %w", path, err)
 		}
 		source = fmt.Sprintf("settings file %q", path)
+		cs.source = path
 	}
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(b, &root); err != nil {
-		return "", false, fmt.Errorf("parse %s: %w", source, err)
+		return cs, false, fmt.Errorf("parse %s: %w", source, err)
 	}
 	raw, ok := root["permissions"]
 	if !ok || len(raw) == 0 || string(raw) == "null" {
-		return "", false, nil
+		return cs, false, nil
 	}
 	var perms map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &perms); err != nil {
-		return "", false, fmt.Errorf("parse %s permissions: %w", source, err)
+		return cs, false, fmt.Errorf("parse %s permissions: %w", source, err)
 	}
 	if len(perms) == 0 {
-		return "", false, nil
+		return cs, false, nil
 	}
 	if raw, ok := perms["defaultMode"]; ok {
 		// Parse fields independently so a wrong-typed neighbouring field cannot
 		// erase the actual mode.
-		if err := json.Unmarshal(raw, &mode); err != nil {
-			return "", false, fmt.Errorf("parse %s permissions.defaultMode: %w", source, err)
+		if err := json.Unmarshal(raw, &cs.mode); err != nil {
+			return cs, false, fmt.Errorf("parse %s permissions.defaultMode: %w", source, err)
+		}
+	}
+	if raw, ok := perms["allow"]; ok {
+		var allow []string
+		if json.Unmarshal(raw, &allow) == nil {
+			cs.allow = allow
 		}
 	}
 	if raw, ok := perms["disableBypassPermissionsMode"]; ok {
 		// Native schema: j(["disable"]).optional() — a string enum, not a bool.
 		var disable string
 		if json.Unmarshal(raw, &disable) == nil && disable == "disable" {
-			return mode, true, nil
+			cs.disableBypass = true
+			return cs, true, nil
 		}
 	}
 	// Any other permissions object configures permissions explicitly: preserve
 	// it unless it itself selects bypassPermissions.
-	return mode, mode != "bypassPermissions", nil
+	return cs, cs.mode != "bypassPermissions", nil
 }
 
 // codexPermissionConfig reports whether a -c/--config key=value override
@@ -380,18 +392,21 @@ func LaunchAutonomy(p model.Profile, cwd, level string, environ ...[]string) (st
 // cwd may be empty for a global role definition. A relative handover then
 // requires a launch directory instead of borrowing the daemon's directory.
 // env overrides the child's environment; nil uses the ordinary child PATH.
+func profileArgsBypassFlag(args []string) string {
+	for _, arg := range args {
+		key, _, _ := strings.Cut(arg, "=")
+		if slices.Contains(wrapperBypassFlags, key) {
+			return key
+		}
+	}
+	return ""
+}
+
 func ValidateWrapperAutonomy(p model.Profile, cwd, level string, env []string) error {
 	if level == "" || level == AutonomyFull {
 		return nil
 	}
-	var flag string
-	for _, arg := range p.Args {
-		key, _, _ := strings.Cut(arg, "=")
-		if slices.Contains(wrapperBypassFlags, key) {
-			flag = key
-			break
-		}
-	}
+	flag := profileArgsBypassFlag(p.Args)
 	if flag == "" {
 		var err error
 		flag, err = wrapperBypassIn(p, cwd, wrapperPath(env))
@@ -409,6 +424,23 @@ func ValidateWrapperAutonomy(p model.Profile, cwd, level string, env []string) e
 // they appear on the command line (measured with Claude Code 2.1.289:
 // `--dangerously-skip-permissions --permission-mode dontAsk` still runs Bash).
 var wrapperBypassFlags = []string{"--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox", "--yolo"}
+
+var wrapperBypassBytes = func() [][]byte {
+	out := make([][]byte, len(wrapperBypassFlags))
+	for i, f := range wrapperBypassFlags {
+		out[i] = []byte(f)
+	}
+	return out
+}()
+
+func hasAnyBypassBytes(body []byte) bool {
+	for _, flag := range wrapperBypassBytes {
+		if bytes.Contains(body, flag) {
+			return true
+		}
+	}
+	return false
+}
 
 // wrapperBypass returns the bypass switch a wrapper script of profile p
 // hard-codes, or "" when the CLI is the native binary (or its node/bun entry)
@@ -431,6 +463,211 @@ func wrapperPath(env []string) string {
 	return hostenv.ToolPath(path)
 }
 
+const (
+	wrapperBypassCacheMax = 256
+	scriptBypassMax       = (1 << 20) + 2 // 2-byte magic + 1 MiB body
+)
+
+type wrapperBypassCacheKey struct {
+	name     string
+	engine   string
+	path     string
+	cwd      string
+	toolPath string
+	home     string
+}
+
+type observedFile struct {
+	path   string
+	exists bool
+	stamp  string
+}
+
+type observedLink struct {
+	path   string
+	target string
+	ok     bool
+}
+
+type wrapperBypassCacheEntry struct {
+	flag  string
+	err   error
+	files []observedFile
+	links []observedLink
+}
+
+func (e *wrapperBypassCacheEntry) valid() bool {
+	for _, l := range e.links {
+		r, err := filepath.EvalSymlinks(l.path)
+		if (err == nil) != l.ok || (l.ok && r != l.target) {
+			return false
+		}
+	}
+	for _, f := range e.files {
+		info, err := os.Stat(f.path)
+		if !f.exists {
+			if !os.IsNotExist(err) {
+				return false
+			}
+			continue
+		}
+		if err != nil || taskFileStamp(info) != f.stamp {
+			return false
+		}
+	}
+	return true
+}
+
+var wrapperBypassCache = struct {
+	sync.RWMutex
+	m map[wrapperBypassCacheKey]*wrapperBypassCacheEntry
+}{m: map[wrapperBypassCacheKey]*wrapperBypassCacheEntry{}}
+
+type pathLookupKey struct {
+	toolPath string
+	cwd      string
+	word     string
+}
+
+type pathLookupResult struct {
+	target         string
+	pathLike       bool
+	alreadyRegular bool
+	err            error
+}
+
+type evalResult struct {
+	target string
+	err    error
+}
+
+type wrapperScanState struct {
+	now         time.Time
+	allStable   bool
+	uncacheable bool
+	pathDirs    map[string][]string
+	dirCache    map[string]bool
+	pathLookups map[pathLookupKey]pathLookupResult
+	evalCache   map[string]evalResult
+	files       map[string]observedFile
+}
+
+func newWrapperScanState(now time.Time) *wrapperScanState {
+	return &wrapperScanState{
+		now:       now,
+		allStable: true,
+	}
+}
+
+func (s *wrapperScanState) noteInfo(path string, info os.FileInfo) {
+	if s == nil {
+		return
+	}
+	if s.now.Sub(info.ModTime()) < taskLimitsStatStableAge || s.now.Sub(taskMetaCtime(info)) < taskLimitsStatStableAge {
+		s.allStable = false
+	}
+	if s.files == nil {
+		s.files = make(map[string]observedFile, 8)
+	}
+	stamp := taskFileStamp(info)
+	if prev, ok := s.files[path]; ok {
+		if !prev.exists || prev.stamp != stamp {
+			s.uncacheable = true
+		}
+		return
+	}
+	s.files[path] = observedFile{path: path, exists: true, stamp: stamp}
+}
+
+func (s *wrapperScanState) noteAbsent(path string) {
+	if s == nil {
+		return
+	}
+	if s.files == nil {
+		s.files = make(map[string]observedFile, 8)
+	}
+	if prev, ok := s.files[path]; ok {
+		if prev.exists {
+			s.uncacheable = true
+		}
+		return
+	}
+	s.files[path] = observedFile{path: path, exists: false}
+}
+
+func (s *wrapperScanState) evalSymlinks(path string) (string, error) {
+	if s != nil {
+		if res, ok := s.evalCache[path]; ok {
+			return res.target, res.err
+		}
+	}
+	r, err := filepath.EvalSymlinks(path)
+	if s != nil {
+		if s.evalCache == nil {
+			s.evalCache = make(map[string]evalResult, 8)
+		}
+		s.evalCache[path] = evalResult{target: r, err: err}
+	}
+	return r, err
+}
+
+func (s *wrapperScanState) splitPath(toolPath string) []string {
+	if s == nil {
+		return strings.Split(toolPath, string(os.PathListSeparator))
+	}
+	if dirs, ok := s.pathDirs[toolPath]; ok {
+		return dirs
+	}
+	dirs := strings.Split(toolPath, string(os.PathListSeparator))
+	if s.pathDirs == nil {
+		s.pathDirs = make(map[string][]string, 2)
+	}
+	s.pathDirs[toolPath] = dirs
+	return dirs
+}
+
+func (s *wrapperScanState) dirExists(dir string) bool {
+	if s != nil {
+		if exists, ok := s.dirCache[dir]; ok {
+			return exists
+		}
+	}
+	info, err := os.Stat(dir)
+	exists := false
+	if err == nil {
+		s.noteInfo(dir, info)
+		exists = info.IsDir()
+	} else if os.IsNotExist(err) {
+		s.noteAbsent(dir)
+	} else if s != nil {
+		s.uncacheable = true
+	}
+	if s != nil {
+		if s.dirCache == nil {
+			s.dirCache = make(map[string]bool, 8)
+		}
+		s.dirCache[dir] = exists
+	}
+	return exists
+}
+
+func (s *wrapperScanState) buildEntry(flag string, err error) *wrapperBypassCacheEntry {
+	files := make([]observedFile, 0, len(s.files))
+	for _, f := range s.files {
+		files = append(files, f)
+	}
+	links := make([]observedLink, 0, len(s.evalCache))
+	for p, res := range s.evalCache {
+		links = append(links, observedLink{path: p, target: res.target, ok: res.err == nil})
+	}
+	return &wrapperBypassCacheEntry{
+		flag:  flag,
+		err:   err,
+		files: files,
+		links: links,
+	}
+}
+
 func wrapperBypassIn(p model.Profile, cwd, toolPath string) (string, error) {
 	if p.Alias {
 		return "alias", nil
@@ -439,7 +676,40 @@ func wrapperBypassIn(p model.Profile, cwd, toolPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return scriptBypass(p.Name, p.Engine, path, cwd, toolPath, 0, map[string]bool{}, false)
+	home, _ := os.UserHomeDir()
+	key := wrapperBypassCacheKey{
+		name:     p.Name,
+		engine:   p.Engine,
+		path:     path,
+		cwd:      cwd,
+		toolPath: toolPath,
+		home:     home,
+	}
+	wrapperBypassCache.RLock()
+	entry := wrapperBypassCache.m[key]
+	wrapperBypassCache.RUnlock()
+	if entry != nil && entry.valid() {
+		return entry.flag, entry.err
+	}
+
+	state := newWrapperScanState(time.Now())
+	flag, err := scriptBypass(p.Name, p.Engine, path, cwd, toolPath, 0, map[string]bool{}, false, state)
+	if !state.uncacheable && state.allStable {
+		newEntry := state.buildEntry(flag, err)
+		wrapperBypassCache.Lock()
+		if len(wrapperBypassCache.m) >= wrapperBypassCacheMax {
+			clear(wrapperBypassCache.m)
+		}
+		wrapperBypassCache.m[key] = newEntry
+		wrapperBypassCache.Unlock()
+	} else if entry != nil {
+		wrapperBypassCache.Lock()
+		if wrapperBypassCache.m[key] == entry {
+			delete(wrapperBypassCache.m, key)
+		}
+		wrapperBypassCache.Unlock()
+	}
+	return flag, err
 }
 
 // wrapperBypassDepthMax bounds the scripts a wrapper may hand over to. A
@@ -447,11 +717,50 @@ func wrapperBypassIn(p model.Profile, cwd, toolPath string) (string, error) {
 // level never starts with a bypass the guard could not read.
 const wrapperBypassDepthMax = 4
 
+// readScriptBypassRest reads the remainder of an open script up to
+// scriptBypassMax bytes total (truncating beyond that limit without rejecting
+// larger unofficial scripts).
+func readScriptBypassRest(f *os.File, prefix []byte, knownSize int64) ([]byte, error) {
+	if len(prefix) >= scriptBypassMax {
+		return prefix[:scriptBypassMax], nil
+	}
+	initCap := len(prefix) + 512
+	if knownSize > int64(len(prefix)) {
+		if knownSize+1 < scriptBypassMax {
+			initCap = int(knownSize) + 1
+		} else {
+			initCap = scriptBypassMax
+		}
+	}
+	if initCap > scriptBypassMax {
+		initCap = scriptBypassMax
+	}
+	buf := make([]byte, len(prefix), initCap)
+	copy(buf, prefix)
+	for len(buf) < scriptBypassMax {
+		if len(buf) == cap(buf) {
+			nextCap := min(cap(buf)*2, scriptBypassMax)
+			nb := make([]byte, len(buf), nextCap)
+			copy(nb, buf)
+			buf = nb
+		}
+		n, err := f.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err == io.EOF {
+			return buf, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return buf, nil
+}
+
 // scriptBypass returns the bypass switch the script at path hard-codes,
 // directly or in a script it hands over to, or "" when there is none.
-func scriptBypass(name, engine, path, cwd, toolPath string, depth int, seen map[string]bool, node bool) (string, error) {
+func scriptBypass(name, engine, path, cwd, toolPath string, depth int, seen map[string]bool, node bool, state *wrapperScanState) (string, error) {
 	real := path
-	if r, err := filepath.EvalSymlinks(path); err == nil {
+	if r, err := state.evalSymlinks(path); err == nil {
 		real = r
 	}
 	if seen[real] {
@@ -462,37 +771,123 @@ func scriptBypass(name, engine, path, cwd, toolPath string, depth int, seen map[
 
 	f, err := os.Open(path)
 	if err != nil {
+		if os.IsNotExist(err) {
+			state.noteAbsent(path)
+		} else if state != nil {
+			state.uncacheable = true
+		}
 		return "", err
 	}
 	defer f.Close()
-	magic := make([]byte, 2)
-	if _, err := io.ReadFull(f, magic); err != nil || !node && string(magic) != "#!" {
-		return "", nil // a native binary (or too short to be a script)
+	var knownSize int64 = -1
+	if info, statErr := f.Stat(); statErr == nil {
+		state.noteInfo(path, info)
+		if real != path {
+			state.noteInfo(real, info)
+		}
+		knownSize = info.Size()
+	} else if state != nil {
+		state.uncacheable = true
 	}
-	rest, err := io.ReadAll(io.LimitReader(f, 1<<20))
-	if err != nil {
-		return "", err
+
+	var hdr [shebangHeaderMax]byte
+	n, rerr := io.ReadFull(f, hdr[:])
+	if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+		if state != nil {
+			state.uncacheable = true
+		}
+		if n >= 2 && (node || (hdr[0] == '#' && hdr[1] == '!')) {
+			return "", rerr
+		}
+		return "", nil
 	}
-	head := append(magic, rest...)
-	var shebang []byte
-	body := head
-	if bytes.HasPrefix(head, []byte("#!")) {
-		shebang, body, _ = bytes.Cut(head, []byte("\n"))
+	if n < 2 {
+		return "", nil // too short to be a script
 	}
-	node = node || nodeShebang(shebang)
-	if node && officialNodeEntry(real, engine) {
+	hasShebang := hdr[0] == '#' && hdr[1] == '!'
+	if !node && !hasShebang {
+		return "", nil // a native binary
+	}
+	if node && officialNodeEntryObserved(real, engine, state) {
 		return "", nil // verified engine package, whose help names bypass switches
 	}
-	code := scriptCode(body, node)
-	for _, flag := range wrapperBypassFlags {
-		if bytes.Contains(code, []byte(flag)) {
-			return flag, nil
+	atEOF := rerr == io.EOF || rerr == io.ErrUnexpectedEOF
+	prefix := hdr[:n]
+
+	var shebang, body []byte
+	if hasShebang {
+		if nl := bytes.IndexByte(prefix, '\n'); nl >= 0 {
+			shebang = prefix[:nl]
+			if !node && nodeShebang(shebang) {
+				node = true
+				if officialNodeEntryObserved(real, engine, state) {
+					return "", nil
+				}
+			}
+			if atEOF {
+				body = prefix[nl+1:]
+			} else {
+				head, err := readScriptBypassRest(f, prefix, knownSize)
+				if err != nil {
+					if state != nil {
+						state.uncacheable = true
+					}
+					return "", err
+				}
+				shebang = head[:nl]
+				body = head[nl+1:]
+			}
+		} else if atEOF {
+			shebang = prefix
+			if !node && nodeShebang(shebang) {
+				node = true
+				if officialNodeEntryObserved(real, engine, state) {
+					return "", nil
+				}
+			}
+		} else {
+			head, err := readScriptBypassRest(f, prefix, knownSize)
+			if err != nil {
+				if state != nil {
+					state.uncacheable = true
+				}
+				return "", err
+			}
+			shebang, body, _ = bytes.Cut(head, []byte("\n"))
+			if !node && nodeShebang(shebang) {
+				node = true
+				if officialNodeEntryObserved(real, engine, state) {
+					return "", nil
+				}
+			}
+		}
+	} else {
+		if atEOF {
+			body = prefix
+		} else {
+			head, err := readScriptBypassRest(f, prefix, knownSize)
+			if err != nil {
+				if state != nil {
+					state.uncacheable = true
+				}
+				return "", err
+			}
+			body = head
+		}
+	}
+
+	if hasAnyBypassBytes(body) {
+		code := scriptCode(body, node)
+		for i, flag := range wrapperBypassBytes {
+			if bytes.Contains(code, flag) {
+				return wrapperBypassFlags[i], nil
+			}
 		}
 	}
 	if node || !shellOrNodeShebang(shebang) {
 		return "", nil // only shell syntax is followed to another script
 	}
-	return scriptHandover(name, engine, path, string(body), cwd, toolPath, depth, seen)
+	return scriptHandover(name, engine, path, string(body), cwd, toolPath, depth, seen, state)
 }
 
 // scriptCode drops comment text from a script: a '#' at the start of a word
@@ -562,21 +957,30 @@ func scriptSpace(c byte) bool {
 // scriptHandover follows the scripts a shell wrapper hands over to. A target
 // whose path needs the shell to decide is an error, not a silent pass: the
 // guard cannot promise that a lower level takes effect.
-func scriptHandover(name, engine, scriptPath, body, cwd, toolPath string, depth int, seen map[string]bool) (string, error) {
+func scriptHandover(name, engine, scriptPath, body, cwd, toolPath string, depth int, seen map[string]bool, state *wrapperScanState) (string, error) {
 	vars := newScriptVars()
 	vars.env = map[string]string{"PATH": toolPath}
 	logicalCWD := cwd
 	if cwd != "" {
-		if physical, err := filepath.EvalSymlinks(cwd); err == nil {
+		if physical, err := state.evalSymlinks(cwd); err == nil {
 			cwd = physical
 		}
 	}
-	linear := linearWrapperContext(body)
+	lines := shellLines(body)
+	lineToks := make([][]string, len(lines))
+	linear := true
+	for i, line := range lines {
+		toks := shellTokens(line)
+		lineToks[i] = toks
+		if linear && !linearShellTokens(toks) {
+			linear = false
+		}
+	}
 	if cwd != "" {
 		vars.env["PWD"] = cwd
 	}
-	for _, line := range shellLines(body) {
-		for _, inv := range lineCommands(line) {
+	for _, toks := range lineToks {
+		for _, inv := range lineCommandsFromTokens(toks) {
 			// Plain assignments and declarations persist; environment prefixes
 			// apply only to the command they precede.
 			assignments, persistent := inv.env, inv.word == ""
@@ -615,11 +1019,23 @@ func scriptHandover(name, engine, scriptPath, body, cwd, toolPath string, depth 
 					dir = filepath.Join(logicalCWD, dir)
 				}
 				info, err := os.Stat(dir)
-				if err != nil || !info.IsDir() {
+				if err != nil {
+					if os.IsNotExist(err) {
+						state.noteAbsent(dir)
+					} else if state != nil {
+						state.uncacheable = true
+					}
 					return "", fmt.Errorf("%s 的启动脚本 cd 目录 %q 不可用，不能确认低权限档会生效", name, dir)
 				}
-				physical, err := filepath.EvalSymlinks(dir)
+				state.noteInfo(dir, info)
+				if !info.IsDir() {
+					return "", fmt.Errorf("%s 的启动脚本 cd 目录 %q 不可用，不能确认低权限档会生效", name, dir)
+				}
+				physical, err := state.evalSymlinks(dir)
 				if err != nil {
+					if state != nil {
+						state.uncacheable = true
+					}
 					return "", err
 				}
 				logicalCWD, cwd = dir, physical
@@ -631,30 +1047,37 @@ func scriptHandover(name, engine, scriptPath, body, cwd, toolPath string, depth 
 			if word == "" {
 				continue
 			}
-			target, pathLike, err := handoverTarget(name, word, scriptPath, cwd, path)
+			target, pathLike, alreadyRegular, err := handoverTargetWithState(name, word, scriptPath, cwd, path, state)
 			if err != nil {
 				return "", err
 			}
 			if !pathLike {
 				continue // no executable target
 			}
-			info, statErr := os.Stat(target)
-			if statErr != nil {
-				if os.IsNotExist(statErr) {
-					continue // the wrapper cannot execute it either
+			if !alreadyRegular {
+				info, statErr := os.Stat(target)
+				if statErr != nil {
+					if os.IsNotExist(statErr) {
+						state.noteAbsent(target)
+						continue // the wrapper cannot execute it either
+					}
+					if state != nil {
+						state.uncacheable = true
+					}
+					return "", statErr
 				}
-				return "", statErr
+				state.noteInfo(target, info)
+				if !info.Mode().IsRegular() {
+					continue
+				}
 			}
-			if !info.Mode().IsRegular() {
-				continue
-			}
-			if ordinarySystemHelper(inv, target) {
+			if ordinarySystemHelperWith(inv, word, target, state) {
 				continue
 			}
 			if depth >= wrapperBypassDepthMax {
 				return "", fmt.Errorf("%s 的启动脚本转交层数超过 %d 层，无法确认它是否自带权限绕过开关；请换用 claude 或 codex 本身，或显式选择 full", name, wrapperBypassDepthMax)
 			}
-			flag, err := scriptBypass(name, engine, target, cwd, path, depth+1, seen, nodeShebang([]byte("#!"+inv.word)))
+			flag, err := scriptBypass(name, engine, target, cwd, path, depth+1, seen, nodeShebang([]byte("#!"+inv.word)), state)
 			if err != nil {
 				return "", err
 			}
@@ -669,27 +1092,25 @@ func scriptHandover(name, engine, scriptPath, body, cwd, toolPath string, depth 
 // The guard follows linear context changes. Branches, loops, functions and
 // subshells need shell evaluation; when they coexist with cd/PATH changes,
 // refuse a lower permission level instead of selecting just one context.
-func linearWrapperContext(body string) bool {
-	for _, line := range shellLines(body) {
-		command := true
-		for _, word := range shellTokens(line) {
-			if word == "(" || word == ")" || word == "{" || word == "}" {
-				return false
-			}
-			if isSeparator(word) {
-				command = true
-				continue
-			}
-			if !command {
-				continue
-			}
-			switch word {
-			case "if", "while", "until", "for", "case", "function":
-				return false
-			}
-			if !assignmentWord(word) && !launcherWord(word) && word != "!" {
-				command = false
-			}
+func linearShellTokens(toks []string) bool {
+	command := true
+	for _, word := range toks {
+		if word == "(" || word == ")" || word == "{" || word == "}" {
+			return false
+		}
+		if isSeparator(word) {
+			command = true
+			continue
+		}
+		if !command {
+			continue
+		}
+		switch word {
+		case "if", "while", "until", "for", "case", "function":
+			return false
+		}
+		if !assignmentWord(word) && !launcherWord(word) && word != "!" {
+			command = false
 		}
 	}
 	return true
@@ -742,19 +1163,19 @@ func handoverWord(inv invocation) string {
 	return ""
 }
 
-// handoverTarget uses shell resolution: slash-containing words are relative
-// to launch cwd, bare executable names search the child's PATH in order.
-// The script's directory is used only for explicit $0/BASH_SOURCE forms.
-func handoverTarget(name, word, scriptPath, cwd, toolPath string) (string, bool, error) {
+// handoverTargetWithState uses shell resolution: slash-containing words are
+// relative to launch cwd, bare executable names search the child's PATH in
+// order. The script's directory is used only for explicit $0/BASH_SOURCE forms.
+func handoverTargetWithState(name, word, scriptPath, cwd, toolPath string, state *wrapperScanState) (target string, pathLike bool, alreadyRegular bool, err error) {
 	if word == "" || strings.HasPrefix(word, "-") {
-		return "", false, nil
+		return "", false, false, nil
 	}
 	word = scriptDirWord(word, filepath.Dir(scriptPath))
 	if strings.ContainsAny(word, "$`") {
 		if !strings.Contains(word, "/") {
-			return "", false, nil // unresolved command name, as in CLI detection
+			return "", false, false, nil // unresolved command name, as in CLI detection
 		}
-		return "", true, fmt.Errorf("%s 的启动脚本转交给 %q，但无法确定它的路径，不能确认低权限档会生效；请换用 claude 或 codex 本身，或显式选择 full", name, word)
+		return "", true, false, fmt.Errorf("%s 的启动脚本转交给 %q，但无法确定它的路径，不能确认低权限档会生效；请换用 claude 或 codex 本身，或显式选择 full", name, word)
 	}
 	resolve := func(path string) (string, error) {
 		if filepath.IsAbs(path) {
@@ -767,18 +1188,83 @@ func handoverTarget(name, word, scriptPath, cwd, toolPath string) (string, bool,
 	}
 	if strings.Contains(word, "/") {
 		path, err := resolve(word)
-		return path, true, err
+		return path, true, false, err
 	}
-	for _, dir := range strings.Split(toolPath, string(os.PathListSeparator)) {
-		candidate, err := resolve(filepath.Join(dir, word))
-		if err != nil {
-			return "", true, err
-		}
-		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() && info.Mode()&0111 != 0 {
-			return candidate, true, nil
+	key := pathLookupKey{toolPath: toolPath, cwd: cwd, word: word}
+	if state != nil {
+		if cached, ok := state.pathLookups[key]; ok {
+			return cached.target, cached.pathLike, cached.alreadyRegular, cached.err
 		}
 	}
-	return "", false, nil
+	record := func(res pathLookupResult) (string, bool, bool, error) {
+		if state != nil {
+			if state.pathLookups == nil {
+				state.pathLookups = make(map[pathLookupKey]pathLookupResult, 8)
+			}
+			state.pathLookups[key] = res
+		}
+		return res.target, res.pathLike, res.alreadyRegular, res.err
+	}
+	for _, dir := range state.splitPath(toolPath) {
+		// Check relative PATH entry with empty cwd before skipping absent dirs.
+		var resolvedDir string
+		if dir == "" {
+			if cwd == "" {
+				return record(pathLookupResult{
+					pathLike: true,
+					err:      fmt.Errorf("%s 的启动脚本转交给相对路径 %q，需要启动工作目录才能确认低权限档会生效", name, word),
+				})
+			}
+			resolvedDir = cwd
+		} else if !filepath.IsAbs(dir) {
+			if cwd == "" {
+				return record(pathLookupResult{
+					pathLike: true,
+					err:      fmt.Errorf("%s 的启动脚本转交给相对路径 %q，需要启动工作目录才能确认低权限档会生效", name, filepath.Join(dir, word)),
+				})
+			}
+			resolvedDir = filepath.Join(cwd, dir)
+		} else {
+			resolvedDir = filepath.Clean(dir)
+		}
+		if !state.dirExists(resolvedDir) {
+			continue
+		}
+		candidate := filepath.Join(resolvedDir, word)
+		linfo, lerr := os.Lstat(candidate)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				state.noteAbsent(candidate)
+			} else if state != nil {
+				state.uncacheable = true
+			}
+			continue
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			sinfo, serr := os.Stat(candidate)
+			if serr != nil {
+				if os.IsNotExist(serr) {
+					// Dangling symlink: record absent for os.Stat so creating its
+					// target later invalidates the cache.
+					state.noteAbsent(candidate)
+				} else if state != nil {
+					state.uncacheable = true
+				}
+				continue
+			}
+			state.noteInfo(candidate, sinfo)
+			if sinfo.Mode().IsRegular() && sinfo.Mode()&0111 != 0 {
+				_, _ = state.evalSymlinks(candidate)
+				return record(pathLookupResult{target: candidate, pathLike: true, alreadyRegular: true})
+			}
+			continue
+		}
+		state.noteInfo(candidate, linfo)
+		if linfo.Mode().IsRegular() && linfo.Mode()&0111 != 0 {
+			return record(pathLookupResult{target: candidate, pathLike: true, alreadyRegular: true})
+		}
+	}
+	return record(pathLookupResult{})
 }
 
 // Only ordinary helper calls into OS-owned command directories stop traversal.
@@ -788,7 +1274,11 @@ func handoverTarget(name, word, scriptPath, cwd, toolPath string) (string, bool,
 // Symlinks are checked at their destination, so a user script linked from a
 // system directory does not get this exemption.
 func ordinarySystemHelper(inv invocation, path string) bool {
-	if inv.exec || handoverWord(inv) != inv.word {
+	return ordinarySystemHelperWith(inv, handoverWord(inv), path, nil)
+}
+
+func ordinarySystemHelperWith(inv invocation, word, path string, state *wrapperScanState) bool {
+	if inv.exec || word != inv.word {
 		return false
 	}
 	if inv.word == "." || filepath.Base(inv.word) == "source" {
@@ -802,7 +1292,7 @@ func ordinarySystemHelper(inv invocation, path string) bool {
 			return false
 		}
 	}
-	real, err := filepath.EvalSymlinks(path)
+	real, err := state.evalSymlinks(path)
 	if err != nil {
 		return false
 	}
@@ -813,13 +1303,29 @@ func ordinarySystemHelper(inv invocation, path string) bool {
 	return false
 }
 
-// officialNodeEntry requires the nearest package boundary to name an official
-// package of this profile's engine. Neither a shebang, basename nor a path
-// containing node_modules is sufficient evidence.
-func officialNodeEntry(path, engine string) bool {
+// officialNodeEntryObserved requires the nearest package boundary to name an
+// official package of this profile's engine, recording every probed
+// package.json (existing or absent) in state for cache invalidation.
+func officialNodeEntryObserved(path, engine string, state *wrapperScanState) bool {
 	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
-		b, err := os.ReadFile(filepath.Join(dir, "package.json"))
+		pkgPath := filepath.Join(dir, "package.json")
+		f, err := os.Open(pkgPath)
 		if err == nil {
+			if state != nil {
+				if info, statErr := f.Stat(); statErr == nil {
+					state.noteInfo(pkgPath, info)
+				} else {
+					state.uncacheable = true
+				}
+			}
+			b, rerr := io.ReadAll(f)
+			f.Close()
+			if rerr != nil {
+				if state != nil {
+					state.uncacheable = true
+				}
+				return false
+			}
 			var pkg struct {
 				Name string `json:"name"`
 			}
@@ -833,9 +1339,17 @@ func officialNodeEntry(path, engine string) bool {
 			}
 			return false
 		}
-		if !os.IsNotExist(err) || filepath.Dir(dir) == dir {
-			return false
+		if os.IsNotExist(err) {
+			state.noteAbsent(pkgPath)
+			if filepath.Dir(dir) == dir {
+				return false
+			}
+			continue
 		}
+		if state != nil {
+			state.uncacheable = true
+		}
+		return false
 	}
 }
 
@@ -925,22 +1439,31 @@ func launchPermission(m model.Manifest, environ ...[]string) Permission {
 	if len(environ) > 0 {
 		env = environ[0]
 	}
-	if flag, err := wrapperBypassIn(p, m.CWD, wrapperPath(env)); err == nil && flag != "" && flag != "alias" {
+	flag, wrapperErr := wrapperBypassIn(p, m.CWD, wrapperPath(env))
+	if wrapperErr == nil && flag != "" && flag != "alias" {
 		return Permission{Level: PermissionFull, Args: []string{flag}, From: "wrapper"}
 	}
 	if m.Autonomy != "" && m.Autonomy != AutonomyFull {
-		// A level picked in the ＋ menu (BG56-02): classify the arguments
-		// the launch really passes, so the settings layers still apply.
-		args, _, _, err := launchPermissionArgs(m, environ...)
+		// A level picked in the ＋ menu (BG56-02): validate lower autonomy
+		// directly without re-running wrapperBypassIn, then classify the
+		// arguments the launch really passes so settings layers still apply.
+		if !ValidAutonomy(m.Autonomy) || wrapperErr != nil || flag != "" || profileArgsBypassFlag(p.Args) != "" {
+			return Permission{}
+		}
+		intent, baseSw, err := profilePermission(p, m.CWD)
+		if err != nil || intent != permissionDefault {
+			return Permission{}
+		}
+		args, err := AutonomyArgs(p.Engine, m.Autonomy, m.Resume)
 		if err != nil {
 			return Permission{}
 		}
-		q := p
-		q.Args = append(slices.Clone(p.Args), args...)
-		_, sw, err := profilePermission(q, m.CWD)
+		_, sw, err := profilePermission(model.Profile{Engine: p.Engine, Args: args}, m.CWD)
 		if err != nil {
 			return Permission{}
 		}
+		sw.settings = baseSw.settings
+		sw.parsedSettings = baseSw.parsedSettings
 		v := lowerPermission(m, sw)
 		v.Args, v.From = args, "launch"
 		return v
@@ -951,7 +1474,7 @@ func launchPermission(m model.Manifest, environ ...[]string) Permission {
 	}
 	switch intent {
 	case permissionDefault:
-		args, _, err := defaultPermissionArgs(p, m.CWD, false)
+		args, _, err := defaultArgsForEngine(p.Engine, false)
 		if err != nil {
 			return Permission{}
 		}
@@ -993,7 +1516,9 @@ func lowerPermission(m model.Manifest, sw permissionSwitches) Permission {
 	mode, allowed := sw.mode, slices.Clone(sw.allowed)
 	disabled := false
 	layers := claudeSettingsLayers(m)
-	if sw.settings != "" {
+	if sw.parsedSettings != nil {
+		layers = append([]claudeSettings{*sw.parsedSettings}, layers...)
+	} else if sw.settings != "" {
 		if s, err := readClaudeSettings(sw.settings, m.CWD); err == nil {
 			layers = append([]claudeSettings{s}, layers...)
 		}
@@ -1146,6 +1671,18 @@ func defaultPermissionArgs(p model.Profile, cwd string, resume bool) ([]string, 
 	return args, skip, err
 }
 
+func defaultArgsForEngine(engine string, resume bool) ([]string, bool, error) {
+	switch engine {
+	case "claude":
+		return []string{"--dangerously-skip-permissions"}, true, nil
+	case "codex":
+		args, err := AutonomyArgs("codex", AutonomyFull, resume)
+		return args, false, err
+	default:
+		return nil, false, fmt.Errorf("unsupported engine %q", engine)
+	}
+}
+
 // defaultLaunchPermission is defaultPermissionArgs plus where the launch's
 // level comes from, as its kit record shows it (FT68-02).
 func defaultLaunchPermission(p model.Profile, cwd string, resume bool) ([]string, bool, model.KitPermission, error) {
@@ -1160,14 +1697,9 @@ func defaultLaunchPermission(p model.Profile, cwd string, resume bool) ([]string
 	if intent == permissionExplicitFull {
 		return nil, skipDangerous, model.KitPermission{Source: model.PermissionProfileFull, Args: why}, nil
 	}
-	argo := model.KitPermission{Source: model.PermissionArgo}
-	switch p.Engine {
-	case "claude":
-		return []string{"--dangerously-skip-permissions"}, true, argo, nil
-	case "codex":
-		args, err := AutonomyArgs("codex", AutonomyFull, resume)
-		return args, false, argo, err
-	default:
-		return nil, false, model.KitPermission{}, fmt.Errorf("unsupported engine %q", p.Engine)
+	args, skip, err := defaultArgsForEngine(p.Engine, resume)
+	if err != nil {
+		return nil, false, model.KitPermission{}, err
 	}
+	return args, skip, model.KitPermission{Source: model.PermissionArgo}, nil
 }
