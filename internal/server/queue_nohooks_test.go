@@ -130,9 +130,9 @@ func TestNoHookCLIWaitsForItsInputBox(t *testing.T) {
 	if isolate(t) {
 		return
 	}
+	screens := newGeminiScreens(t, "3-dialog")
 	e := newEnvWith(t, fastTiming())
 	fakeAgent(t, e)
-	screens := newGeminiScreens(t, "3-dialog")
 	a, _ := e.repos()
 	ws := e.workspace(a)
 	run, log := otherAgent(t, e, ws, a, "Gemini CLI", "gemini", "预设首条")
@@ -241,9 +241,9 @@ func TestNoHookCLITakesAMultiLineMessage(t *testing.T) {
 	if isolate(t) {
 		return
 	}
+	screens := newGeminiScreens(t, "1-empty")
 	e := newEnvWith(t, fastTiming())
 	fakeAgent(t, e)
-	screens := newGeminiScreens(t, "1-empty")
 	a, _ := e.repos()
 	ws := e.workspace(a)
 	run, log := otherAgent(t, e, ws, a, "Gemini CLI", "gemini", "")
@@ -271,9 +271,9 @@ func TestTerminalSubmitIntoANoHookCLI(t *testing.T) {
 	if isolate(t) {
 		return
 	}
+	screens := newGeminiScreens(t, "3-dialog")
 	e := newEnvWith(t, fastTiming())
 	fakeAgent(t, e)
-	screens := newGeminiScreens(t, "3-dialog")
 	a, _ := e.repos()
 	ws := e.workspace(a)
 	run, log := otherAgent(t, e, ws, a, "Gemini CLI", "gemini", "")
@@ -383,9 +383,9 @@ func TestNoHookWritesDoNotInterleave(t *testing.T) {
 	}
 	timing := fastTiming()
 	timing.EnterDelay = 300 * time.Millisecond // a window both pastes would fit in
+	screens := newGeminiScreens(t, "1-empty")
 	e := newEnvWith(t, timing)
 	fakeAgent(t, e)
-	screens := newGeminiScreens(t, "1-empty")
 	a, _ := e.repos()
 	ws := e.workspace(a)
 	page := func(run, text string) func() {

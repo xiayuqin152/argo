@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/drift"
@@ -193,20 +196,135 @@ func (b stackBusy) idle() (bool, string) {
 	return len(busy) == 0, strings.Join(busy, "、")
 }
 
+type driftFileStamp struct {
+	mod       int64
+	size      int64
+	dev       uint64
+	ino       uint64
+	ctimeSec  int64
+	ctimeNsec int64
+	mode      os.FileMode
+	ok        bool
+}
+
+func driftStampFromInfo(info os.FileInfo) driftFileStamp {
+	if info == nil {
+		return driftFileStamp{}
+	}
+	st := driftFileStamp{
+		mod:  info.ModTime().UnixNano(),
+		size: info.Size(),
+		mode: info.Mode(),
+		ok:   true,
+	}
+	fillDriftStat(&st, info)
+	return st
+}
+
+type wrapperCacheEntry struct {
+	stamp   driftFileStamp
+	present bool
+	rt      model.Runtime
+	ok      bool
+}
+
+type wrapperRuntimeCache struct {
+	mu      sync.Mutex
+	entries map[string]wrapperCacheEntry
+}
+
+var (
+	wrapperRuntimes    wrapperRuntimeCache
+	readWrapperRuntime = store.ReadWrapperProcess
+)
+
+func (c *wrapperRuntimeCache) read(id, runDir, runtimePath string) (model.Runtime, bool) {
+	info, err := os.Stat(runtimePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			var dirStamp driftFileStamp
+			if di, derr := os.Stat(runDir); derr == nil {
+				dirStamp = driftStampFromInfo(di)
+			}
+			c.mu.Lock()
+			if c.entries == nil {
+				c.entries = map[string]wrapperCacheEntry{}
+			}
+			c.entries[runtimePath] = wrapperCacheEntry{stamp: dirStamp, present: false}
+			c.mu.Unlock()
+			return model.Runtime{}, false
+		}
+		c.mu.Lock()
+		delete(c.entries, runtimePath)
+		c.mu.Unlock()
+		return model.Runtime{}, false
+	}
+	if info.IsDir() {
+		c.mu.Lock()
+		delete(c.entries, runtimePath)
+		c.mu.Unlock()
+		return model.Runtime{}, false
+	}
+	stamp := driftStampFromInfo(info)
+	c.mu.Lock()
+	if ent, exists := c.entries[runtimePath]; exists && ent.present && ent.stamp == stamp {
+		c.mu.Unlock()
+		return ent.rt, ent.ok
+	}
+	c.mu.Unlock()
+
+	rt, rerr := readWrapperRuntime(id)
+	after, aerr := os.Stat(runtimePath)
+	if aerr == nil && !after.IsDir() && driftStampFromInfo(after) == stamp {
+		c.mu.Lock()
+		if c.entries == nil {
+			c.entries = map[string]wrapperCacheEntry{}
+		}
+		c.entries[runtimePath] = wrapperCacheEntry{stamp: stamp, present: true, rt: rt, ok: rerr == nil}
+		c.mu.Unlock()
+	}
+	return rt, rerr == nil
+}
+
+func (c *wrapperRuntimeCache) prunePrefix(prefix string, keep map[string]struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range c.entries {
+		if strings.HasPrefix(k, prefix) {
+			if _, ok := keep[k]; !ok {
+				delete(c.entries, k)
+			}
+		}
+	}
+}
+
 // liveWrapperPIDs are the `_agent` wrappers of live runs.
 func liveWrapperPIDs() []int {
-	runs, err := store.List()
+	root, err := store.Root()
 	if err != nil {
 		return nil
 	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(entries))
 	var out []int
-	for _, m := range runs {
-		rt, err := store.ReadWrapperProcess(m.ID)
-		if err != nil || rt.Exited != nil || rt.PID <= 0 || rt.ProcessStart == "" || procid.Start(rt.PID) != rt.ProcessStart {
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		id := e.Name()
+		runDir := filepath.Join(root, id)
+		runtimePath := filepath.Join(runDir, "runtime.json")
+		seen[runtimePath] = struct{}{}
+		rt, ok := wrapperRuntimes.read(id, runDir, runtimePath)
+		if !ok || rt.Exited != nil || rt.PID <= 0 || rt.ProcessStart == "" || procid.Start(rt.PID) != rt.ProcessStart {
 			continue
 		}
 		out = append(out, rt.PID)
 	}
+	wrapperRuntimes.prunePrefix(root+string(filepath.Separator), seen)
 	return out
 }
 

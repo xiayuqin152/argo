@@ -125,7 +125,48 @@ func (h *terminalWakes) observeContinue(info ptyd.Info, u *terminalUnmanaged, na
 	return h.observeContinueAt(info, u, native, now, deliveryDestination{})
 }
 
+// needsContinueObserve checks under h.mu (without writeMu or cloning h.items)
+// whether observeContinueAt has any pending discard, new retry, or settlement
+// work for info.
+func (h *terminalWakes) needsContinueObserve(info ptyd.Info, u *terminalUnmanaged, native *unmanagedNative) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.loadErr != nil {
+		return false, h.loadErr
+	}
+	prevIdx := -1
+	for _, idx := range h.byTerminal[info.ID] {
+		it := h.items[idx]
+		if it.Source != terminalContinueSource {
+			continue
+		}
+		if u == nil || !info.Alive || agentOf(info) != nil || !it.Origin.Matches(u.identity) {
+			if it.Status == "pending" {
+				return true, nil
+			}
+			continue
+		}
+		prevIdx = idx
+	}
+	if u != nil && u.identity.Valid() && native != nil && native.Snap != nil && len(native.Snap.Agents) > 0 {
+		a := native.Snap.Agents[0]
+		if u.State == string(state.Error) && a.Status == model.Failed && a.Upstream && !a.Quota && !a.StatusAt.IsZero() {
+			if prevIdx < 0 || !h.items[prevIdx].Retry.ErrorAt.Equal(a.StatusAt) {
+				return true, nil
+			}
+		} else if prevIdx >= 0 && !h.items[prevIdx].Retry.Settled && a.StatusAt.After(h.items[prevIdx].Retry.ErrorAt) &&
+			(u.State == string(state.Done) || u.State == string(state.Waiting) || madeProgressSince(*native.Snap, state.State(u.State), h.items[prevIdx].CreatedAt)) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (h *terminalWakes) observeContinueAt(info ptyd.Info, u *terminalUnmanaged, native *unmanagedNative, now time.Time, destination deliveryDestination) error {
+	need, err := h.needsContinueObserve(info, u, native)
+	if err != nil || !need {
+		return err
+	}
 	h.writeMu.Lock()
 	defer h.writeMu.Unlock()
 	items, err := h.snapshot()
@@ -189,25 +230,49 @@ func (h *terminalWakes) observeContinueAt(info ptyd.Info, u *terminalUnmanaged, 
 	return nil
 }
 
-func (c *continueEngine) observeTerminalErrors(list []ptyd.Info) {
-	c.errorClaims.RLock()
-	defer c.errorClaims.RUnlock()
+// observeLocalTerminalErrors observes local unmanaged terminals for upstream
+// errors using pollOnly=true cached bindings and returns the per-terminal
+// unmanaged observations so agentHub.poll can reuse them on the same tick.
+func (c *continueEngine) observeLocalTerminalErrors(list []ptyd.Info) map[string]*terminalUnmanaged {
 	st, err := c.settingsSnapshot()
 	if err != nil || !st.Errors {
-		return
+		return nil
 	}
 	now := c.now()
+	var polled map[string]*terminalUnmanaged
 	for _, info := range list {
 		var u *terminalUnmanaged
 		var native *unmanagedNative
 		if info.Alive && info.PID > 0 && agentOf(info) == nil {
-			u, native = c.s.unmanagedRead(info, c.s.terminalObservations.foreground(info, providers.ForegroundProcesses))
+			u, native = c.s.unmanagedReadWith(info, c.s.terminalObservations.foreground(info, providers.ForegroundProcesses), true)
+			if polled == nil {
+				polled = make(map[string]*terminalUnmanaged)
+			}
+			polled[info.ID] = u
 		}
-		if err := c.s.wakes.observeContinue(info, u, native, now); err != nil {
+		need, err := c.s.wakes.needsContinueObserve(info, u, native)
+		if err != nil {
 			log.Printf("terminal auto-continue %s: %v", info.ID, err)
+			continue
 		}
+		if !need {
+			continue
+		}
+		c.errorClaims.RLock()
+		st, serr := c.settingsSnapshot()
+		if serr == nil && st.Errors {
+			if err := c.s.wakes.observeContinue(info, u, native, now); err != nil {
+				log.Printf("terminal auto-continue %s: %v", info.ID, err)
+			}
+		}
+		c.errorClaims.RUnlock()
 	}
-	c.observeHostedErrors(now)
+	return polled
+}
+
+func (c *continueEngine) observeTerminalErrors(list []ptyd.Info) {
+	c.observeLocalTerminalErrors(list)
+	c.observeHostedErrors(c.now())
 }
 
 // Switching off and the final delivery check are ordered by errorClaims.

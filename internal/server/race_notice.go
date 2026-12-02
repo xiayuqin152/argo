@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"loom/internal/agent/providers"
+	"loom/internal/ptyd"
+	"loom/internal/workspace"
 )
 
 // FT56-03: the Mac shell posts one 「都做完了，可以对比了」 per race. loomd
@@ -35,26 +37,51 @@ type attentionRace struct {
 }
 
 type raceWatch struct {
-	mu      sync.Mutex
-	scanned bool
-	tallies []providers.RaceTally
-	members map[string]providers.TaskMeta // the last scan's race members by task id
-	subs    map[chan struct{}]struct{}
+	mu       sync.Mutex
+	scanned  bool
+	enabled  bool
+	watching bool
+	stopCh   chan struct{}
+	startFn  func(stop chan struct{})
+	tallies  []providers.RaceTally
+	members  map[string]providers.TaskMeta // the last scan's race members by task id
+	subs     map[chan struct{}]struct{}
 }
 
 // subscribe returns a channel that receives (coalesced) when a race changes.
+// Once StartRaceWatch enabled watching, the background ticker runs only while
+// at least one subscriber is connected.
 func (w *raceWatch) subscribe() (<-chan struct{}, func()) {
 	ch := make(chan struct{}, 1)
+	var startCh chan struct{}
+	var startFn func(chan struct{})
 	w.mu.Lock()
 	if w.subs == nil {
 		w.subs = map[chan struct{}]struct{}{}
 	}
 	w.subs[ch] = struct{}{}
+	if w.enabled && !w.watching && w.startFn != nil {
+		w.watching = true
+		startCh = make(chan struct{})
+		w.stopCh = startCh
+		startFn = w.startFn
+	}
 	w.mu.Unlock()
+	if startCh != nil && startFn != nil {
+		startFn(startCh)
+	}
+	var once sync.Once
 	return ch, func() {
-		w.mu.Lock()
-		delete(w.subs, ch)
-		w.mu.Unlock()
+		once.Do(func() {
+			w.mu.Lock()
+			delete(w.subs, ch)
+			if len(w.subs) == 0 && w.watching {
+				close(w.stopCh)
+				w.stopCh = nil
+				w.watching = false
+			}
+			w.mu.Unlock()
+		})
 	}
 }
 
@@ -151,25 +178,44 @@ func (s *Server) scanRaces() bool {
 	return changed
 }
 
-// StartRaceWatch scans the race members every raceWatchEvery and wakes the
-// unscoped Agent event sockets when a race changes; the shell refetches the
-// snapshot on any message there. Other hub subscribers never see it.
+// StartRaceWatch enables subscriber-driven race polling: the scan ticker runs
+// every raceWatchEvery only while unscoped Agent event sockets are subscribed
+// and wakes them when a race changes; when zero subscribers are connected, no
+// background ticker runs and attentionRaces scans on demand.
 func (s *Server) StartRaceWatch() {
-	s.goBG(func() {
-		s.scanRaces()
-		t := time.NewTicker(raceWatchEvery)
-		defer t.Stop()
-		for {
-			select {
-			case <-s.ctx.Done():
-				return
-			case <-t.C:
-				if s.scanRaces() {
-					s.races.wake()
+	var startCh chan struct{}
+	var startFn func(chan struct{})
+	s.races.mu.Lock()
+	s.races.enabled = true
+	s.races.startFn = func(stop chan struct{}) {
+		s.goBG(func() {
+			s.scanRaces()
+			t := time.NewTicker(raceWatchEvery)
+			defer t.Stop()
+			for {
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-stop:
+					return
+				case <-t.C:
+					if s.scanRaces() {
+						s.races.wake()
+					}
 				}
 			}
-		}
-	})
+		})
+	}
+	if len(s.races.subs) > 0 && !s.races.watching {
+		s.races.watching = true
+		startCh = make(chan struct{})
+		s.races.stopCh = startCh
+		startFn = s.races.startFn
+	}
+	s.races.mu.Unlock()
+	if startCh != nil && startFn != nil {
+		startFn(startCh)
+	}
 }
 
 // attentionRaces is the snapshot's race list: unsettled races, and settled
@@ -178,10 +224,15 @@ func (s *Server) StartRaceWatch() {
 // an empty list would tell the shell every race is gone (BG137-01), while a
 // missing one leaves its race state alone.
 func (s *Server) attentionRaces(now time.Time) *[]attentionRace {
+	return s.attentionRacesWith(now, nil, 0, nil, nil)
+}
+
+func (s *Server) attentionRacesWith(now time.Time, terms map[string]ptyd.Info, pid int, wsList []workspace.Workspace, wsMap map[string]workspace.Workspace) *[]attentionRace {
 	s.races.mu.Lock()
 	scanned := s.races.scanned
+	watching := s.races.watching
 	s.races.mu.Unlock()
-	if !scanned {
+	if !scanned || !watching {
 		s.scanRaces()
 	}
 	s.races.mu.Lock()
@@ -210,16 +261,67 @@ func (s *Server) attentionRaces(now time.Time) *[]attentionRace {
 			}
 		}
 		if r.Run != "" {
-			if a, ok := s.AgentNotice(r.Run); ok {
+			if terms != nil || wsMap != nil {
+				if wsID, wsName, ok := s.raceRunWorkspace(r.Run, terms, pid, wsMap); ok {
+					v.WS, v.Workspace = wsID, wsName
+				}
+			} else if a, ok := s.AgentNotice(r.Run); ok {
 				v.WS, v.Workspace = a.WS, a.WSName
 			}
 		}
 		if v.WS == "" && r.Repo != "" {
-			v.WS, v.Workspace = s.WorkspaceOf(r.Repo)
+			if wsList != nil {
+				for _, ws := range wsList {
+					if p, _, _ := backgroundLocation(ws, r.Repo); p != "" {
+						v.WS, v.Workspace = ws.ID, ws.Name
+						break
+					}
+				}
+			} else {
+				v.WS, v.Workspace = s.WorkspaceOf(r.Repo)
+			}
 		}
 		out = append(out, v)
 	}
 	return &out
+}
+
+func (s *Server) raceRunWorkspace(run string, terms map[string]ptyd.Info, pid int, wsMap map[string]workspace.Workspace) (wsID, wsName string, ok bool) {
+	var info ptyd.Info
+	var infoPtr *ptyd.Info
+	if terms != nil {
+		if found, has := terms[run]; has {
+			info = found
+			infoPtr = &info
+		}
+	} else {
+		fetched, fetchedPID, _ := s.agentCardTerminalsWithPID()
+		if found, has := fetched[run]; has {
+			info = found
+			infoPtr = &info
+			pid = fetchedPID
+		}
+	}
+	v, _, err := s.agents.teamWithInfo(run, info.ID, infoPtr, pid, false)
+	if err != nil {
+		return "", "", false
+	}
+	wsID = info.WS
+	if wsID == "" {
+		wsID = v.WS
+	}
+	if wsID != "" {
+		if wsMap != nil {
+			if ws, exists := wsMap[wsID]; exists {
+				wsName = ws.Name
+			}
+		} else if s.WS != nil {
+			if ws, err := s.WS.Get(wsID); err == nil {
+				wsName = ws.Name
+			}
+		}
+	}
+	return wsID, wsName, true
 }
 
 // WorkspaceOf names the first workspace with a root holding path; "" when none.

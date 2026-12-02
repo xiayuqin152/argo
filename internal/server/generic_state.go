@@ -502,10 +502,14 @@ func (s *Server) silentOther(info ptyd.Info, p model.Profile, gs terminalState) 
 		}
 		return gs
 	}
-	screen, err := resumeScreen(s, info.ID)
+	screen, err := s.manualScreen(info)
 	if err != nil {
 		return gs
 	}
+	return silentOtherFromScreen(kind, gs, screen)
+}
+
+func silentOtherFromScreen(kind string, gs terminalState, screen ptyd.Screen) terminalState {
 	if providers.ComposerBlocked(kind, screen.Lines) {
 		return terminalState{State: state.Waiting, StateText: "等你回答", StateAt: gs.StateAt, Attention: 5}
 	}
@@ -535,6 +539,7 @@ func (s *Server) noHookWaitFor(kind, name, id string, settle, allowDraft bool) s
 		if err != nil {
 			return "读不到终端屏幕，没有写入"
 		}
+		s.terminalObservations.noteLiveScreen(id, screen)
 		if allowDraft {
 			if !providers.ComposerBlocked(kind, screen.Lines) && providers.ComposerInputOpen(kind, screen.Lines, screen.CursorY) {
 				return ""

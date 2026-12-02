@@ -76,6 +76,7 @@ func newRunFiles(m model.Manifest, title string, snap model.Snapshot, start time
 	f := &runFiles{agent: overlapAgent{Run: m.ID, WS: m.WorkspaceID, Title: title}, start: start,
 		at: map[string]time.Time{}, shown: map[string]string{}, rel: map[string]string{}}
 	roots := projectRoots(m.CWD)
+	var resolver symlinkResolver
 	for _, a := range snap.Agents {
 		cwd := a.Cwd
 		if cwd == "" {
@@ -86,14 +87,42 @@ func newRunFiles(m model.Manifest, title string, snap model.Snapshot, start time
 			if !filepath.IsAbs(abs) {
 				continue
 			}
-			f.add(abs, c.At, projectPath(abs, roots))
+			f.addWith(abs, c.At, projectPath(abs, roots), &resolver)
 		}
 	}
 	return f
 }
 
+func sameRunFiles(a, b *runFiles) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.agent != b.agent || !a.start.Equal(b.start) || len(a.at) != len(b.at) {
+		return false
+	}
+	for k, at := range a.at {
+		bt, ok := b.at[k]
+		if !ok || !at.Equal(bt) || a.shown[k] != b.shown[k] || a.rel[k] != b.rel[k] {
+			return false
+		}
+	}
+	return true
+}
+
 func (f *runFiles) add(abs string, at time.Time, rel string) {
-	key := resolvePath(abs)
+	f.addWith(abs, at, rel, nil)
+}
+
+func (f *runFiles) addWith(abs string, at time.Time, rel string, resolver *symlinkResolver) {
+	var key string
+	if resolver != nil {
+		key = resolver.resolveThroughDir(abs)
+	} else {
+		key = resolvePath(abs)
+	}
 	if old, ok := f.at[key]; ok && !at.After(old) {
 		return
 	}
@@ -179,9 +208,10 @@ func (s *Server) FileOverlaps(run string, changed map[string]time.Time) map[stri
 		return out
 	}
 	me := &runFiles{agent: overlapAgent{Run: run}, start: s.runStart(m), at: map[string]time.Time{}, shown: map[string]string{}, rel: map[string]string{}}
+	var resolver symlinkResolver
 	for p, at := range changed {
 		if filepath.IsAbs(p) {
-			me.add(p, at, p)
+			me.addWith(p, at, p, &resolver)
 		}
 	}
 	for _, o := range fileOverlaps(me, s.agents.otherFiles(run)) {

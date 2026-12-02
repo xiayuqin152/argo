@@ -3,11 +3,27 @@ package server
 import (
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"loom/internal/paths"
 	"loom/internal/sessions"
+	"loom/internal/statefile"
 	"loom/internal/workspace"
 )
+
+var vaultTextRev atomic.Uint64
+
+var _ = statefile.OnTextRewritten(func() {
+	vaultTextRev.Add(1)
+})
+
+func workspacesFileStamp() fileStamp {
+	dir, err := paths.ConfigDir()
+	if err != nil {
+		return fileStamp{}
+	}
+	return statStamp(filepath.Join(dir, "workspaces.json"))
+}
 
 // vaultRootEntry is the workspace root reached at one spelled directory.
 type vaultRootEntry struct {
@@ -24,7 +40,10 @@ type vaultRootEntry struct {
 // layout) or a linked-roots refresh advances the revision and the index is
 // rebuilt wholesale, so an attribution can never survive a root change.
 type vaultIndex struct {
-	revision uint64
+	revision  uint64
+	linkedRev uint64
+	textRev   uint64
+	wsStamp   fileStamp
 	// roots maps a cleaned root spelling to its entry. When two workspaces
 	// register the same path, the first one in Store.List order wins, which
 	// matches vaultOwner's first-deepest-match rule.
@@ -47,17 +66,22 @@ type vaultIndex struct {
 // owner returns the deepest workspace whose roots contain cwd, and the
 // "root:<saved path>" context. Both are "" for a cwd no workspace owns.
 func (ix *vaultIndex) owner(cwd string) (workspace.Workspace, string) {
+	ws, ctx, _ := ix.ownerMatchedDir(cwd)
+	return ws, ctx
+}
+
+func (ix *vaultIndex) ownerMatchedDir(cwd string) (workspace.Workspace, string, string) {
 	if cwd == "" {
-		return workspace.Workspace{}, ""
+		return workspace.Workspace{}, "", ""
 	}
 	dir := filepath.Clean(cwd)
 	for {
 		if entry, ok := ix.roots[dir]; ok {
-			return entry.ws, entry.context
+			return entry.ws, entry.context, dir
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return workspace.Workspace{}, ""
+			return workspace.Workspace{}, "", ""
 		}
 		dir = parent
 	}
@@ -127,7 +151,15 @@ func (d *vaultDecorator) index() (*vaultIndex, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	rev := d.s.WS.Revision()
-	if d.cached != nil && d.cached.revision == rev && !d.cached.aliasesChanged() {
+	linkedRev := d.s.linked.Revision()
+	textRev := vaultTextRev.Load()
+	wsStamp := workspacesFileStamp()
+	if d.cached != nil &&
+		d.cached.revision == rev &&
+		d.cached.linkedRev == linkedRev &&
+		d.cached.textRev == textRev &&
+		d.cached.wsStamp == wsStamp &&
+		!d.cached.aliasesChanged() {
 		return d.cached, nil
 	}
 	idx, err := d.s.newVaultIndex()
@@ -165,12 +197,21 @@ func (d *vaultDecorator) storeBodyCache(entry *vaultBodyEntry) {
 // newVaultIndex pins the attribution index to the revision read with its
 // workspace list, even if the Store changes while the index is built.
 func (s *Server) newVaultIndex() (*vaultIndex, error) {
+	// Snapshot external-change stamps BEFORE ListReadOnlyWithRevision so a
+	// concurrent linked refresh or external workspaces.json rewrite can never
+	// pin stale roots to a newer stamp.
+	linkedRev := s.linked.Revision()
+	textRev := vaultTextRev.Load()
+	wsStamp := workspacesFileStamp()
 	list, rev, err := s.WS.ListReadOnlyWithRevision()
 	if err != nil {
 		return nil, err
 	}
 	idx := &vaultIndex{
 		revision:    rev,
+		linkedRev:   linkedRev,
+		textRev:     textRev,
+		wsStamp:     wsStamp,
 		roots:       map[string]vaultRootEntry{},
 		aliases:     map[string]string{},
 		projectName: map[string]string{},

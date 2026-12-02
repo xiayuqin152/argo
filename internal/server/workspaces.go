@@ -7,10 +7,12 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"loom/internal/discover"
+	"loom/internal/gitx"
 	"loom/internal/workspace"
 )
 
@@ -129,6 +131,162 @@ func viewWith(w workspace.Workspace, heads map[string]discover.GitHead, missing 
 	return v
 }
 
+// workspaceGitInfo is discover.GitInfo; replaceable in tests to verify HEAD
+// cache hits without scanning .git/HEAD on every GET /api/workspaces.
+var workspaceGitInfo = discover.GitInfo
+
+const maxGitHeadCache = 2048
+
+type gitHeadEntry struct {
+	gitDir      string
+	dotGitIsDir bool
+	dotGitStamp fileStamp
+	headStamp   fileStamp
+	head        discover.GitHead
+	hasHead     bool
+	missing     bool
+	dirStamp    fileStamp
+}
+
+// gitHeadCache caches per-root HEAD metadata for GET /api/workspaces,
+// stat-validated on <gitDir>/HEAD (and <root>/.git for linked worktrees) and
+// invalidated on watch OnGit and linked-worktree refreshes.
+type gitHeadCache struct {
+	mu      sync.Mutex
+	entries map[string]gitHeadEntry
+}
+
+func newGitHeadCache() *gitHeadCache {
+	return &gitHeadCache{entries: map[string]gitHeadEntry{}}
+}
+
+func (c *gitHeadCache) invalidate(root string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	delete(c.entries, root)
+	delete(c.entries, filepath.Clean(root))
+	c.mu.Unlock()
+}
+
+func (c *gitHeadCache) invalidateAll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
+func (c *gitHeadCache) lookup(paths []string) (map[string]discover.GitHead, map[string]bool) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	if c == nil {
+		heads := workspaceGitInfo(paths)
+		return heads, missingPaths(paths, heads)
+	}
+	heads := make(map[string]discover.GitHead, len(paths))
+	var missing map[string]bool
+	var missed []string
+
+	c.mu.Lock()
+	snap := make([]gitHeadEntry, len(paths))
+	found := make([]bool, len(paths))
+	for i, p := range paths {
+		snap[i], found[i] = c.entries[p]
+	}
+	c.mu.Unlock()
+
+	for i, p := range paths {
+		if !found[i] {
+			missed = append(missed, p)
+			continue
+		}
+		ent := snap[i]
+		switch {
+		case ent.hasHead:
+			curHead := statStamp(filepath.Join(ent.gitDir, "HEAD"))
+			valid := curHead.ok && curHead == ent.headStamp
+			if valid && !ent.dotGitIsDir {
+				valid = statStamp(filepath.Join(p, ".git")) == ent.dotGitStamp
+			}
+			if valid && strings.Contains(p, "..") {
+				valid = statAnyStamp(p).ok
+			}
+			if valid {
+				heads[p] = ent.head
+				continue
+			}
+		case ent.missing:
+			if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
+				if missing == nil {
+					missing = map[string]bool{}
+				}
+				missing[p] = true
+				continue
+			}
+		default:
+			curDir := statAnyStamp(p)
+			if curDir.ok && curDir == ent.dirStamp && !statAnyStamp(filepath.Join(p, ".git")).ok {
+				continue
+			}
+		}
+		missed = append(missed, p)
+	}
+	if len(missed) == 0 {
+		return heads, missing
+	}
+
+	freshHeads := workspaceGitInfo(missed)
+	freshMissing := missingPaths(missed, freshHeads)
+	updates := make(map[string]gitHeadEntry, len(missed))
+	for _, p := range missed {
+		if h, ok := freshHeads[p]; ok {
+			heads[p] = h
+			dotGit := filepath.Join(p, ".git")
+			if fi, err := os.Lstat(dotGit); err == nil {
+				if fi.IsDir() {
+					hs := statStamp(filepath.Join(dotGit, "HEAD"))
+					if hs.ok {
+						updates[p] = gitHeadEntry{gitDir: dotGit, dotGitIsDir: true, headStamp: hs, head: h, hasHead: true}
+					}
+				} else if fi.Mode().IsRegular() {
+					if gitDir, _, ok := gitx.Dirs(p); ok {
+						ds := statStamp(dotGit)
+						hs := statStamp(filepath.Join(gitDir, "HEAD"))
+						if ds.ok && hs.ok {
+							updates[p] = gitHeadEntry{gitDir: gitDir, dotGitIsDir: false, dotGitStamp: ds, headStamp: hs, head: h, hasHead: true}
+						}
+					}
+				}
+			}
+			continue
+		}
+		if freshMissing[p] {
+			if missing == nil {
+				missing = map[string]bool{}
+			}
+			missing[p] = true
+			updates[p] = gitHeadEntry{missing: true}
+			continue
+		}
+		if ds := statAnyStamp(p); ds.ok && !statAnyStamp(filepath.Join(p, ".git")).ok {
+			updates[p] = gitHeadEntry{dirStamp: ds}
+		}
+	}
+	c.mu.Lock()
+	if c.entries == nil || len(c.entries)+len(updates) > maxGitHeadCache {
+		c.entries = make(map[string]gitHeadEntry, len(updates))
+	}
+	for p, ent := range updates {
+		c.entries[p] = ent
+	}
+	c.mu.Unlock()
+	return heads, missing
+}
+
 func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 	list, err := s.WS.List()
 	if err != nil {
@@ -136,11 +294,13 @@ func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(list) == 0 {
-		writeJSON(w, http.StatusOK, []workspaceView{})
+		writeConditionalJSON(w, r, []workspaceView{})
 		return
 	}
 	if len(list) == 1 {
-		writeJSON(w, http.StatusOK, []workspaceView{view(list[0])})
+		paths := list[0].Paths()
+		heads, missing := s.headCache.lookup(paths)
+		writeConditionalJSON(w, r, []workspaceView{viewWith(list[0], heads, missing)})
 		return
 	}
 	seen := make(map[string]struct{})
@@ -156,14 +316,13 @@ func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 	var heads map[string]discover.GitHead
 	var missing map[string]bool
 	if len(unique) > 0 {
-		heads = discover.GitInfo(unique)
-		missing = missingPaths(unique, heads)
+		heads, missing = s.headCache.lookup(unique)
 	}
 	out := make([]workspaceView, len(list))
 	for i, ws := range list {
 		out[i] = viewWith(ws, heads, missing)
 	}
-	writeJSON(w, http.StatusOK, out)
+	writeConditionalJSON(w, r, out)
 }
 
 // maxRoots bounds the explicitly selected repositories of one task request.

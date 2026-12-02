@@ -52,7 +52,7 @@ func (q *runQueue) loadLater(run string) {
 // saveLater persists q.later; q is locked and q.laterErr is empty.
 func (q *runQueue) saveLater(run string) error {
 	items := withoutSession(q.later)
-	return q.saveSession(run, func() error {
+	err := q.saveSession(run, func() error {
 		if len(items) == 0 {
 			dir, err := store.Dir(run)
 			if err != nil {
@@ -65,6 +65,8 @@ func (q *runQueue) saveLater(run string) error {
 		}
 		return store.Write(run, laterFileName, laterDoc{Version: laterVersion, Items: items})
 	})
+	q.invalidateSummary(run)
+	return err
 }
 
 // checkNotBefore validates the time of a scheduled message.

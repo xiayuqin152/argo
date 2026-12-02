@@ -114,6 +114,26 @@ func statStamp(path string) fileStamp {
 	return stampFromInfo(info)
 }
 
+// statAnyStamp is statStamp that also accepts directories (so directory mtime,
+// ctime and inode changes can validate caches keyed on directory contents).
+func statAnyStamp(path string) fileStamp {
+	if path == "" {
+		return fileStamp{}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileStamp{}
+	}
+	st := fileStamp{
+		mod:  info.ModTime().UnixNano(),
+		size: info.Size(),
+		mode: info.Mode(),
+		ok:   true,
+	}
+	fillSysStamp(&st, info)
+	return st
+}
+
 // readFileStamped reads path and stats the open file descriptor afterwards so
 // callers can verify the bytes read still correspond to the expected fileStamp.
 func readFileStamped(path string) ([]byte, fileStamp, error) {
@@ -386,6 +406,24 @@ func (c *gitStatusCache) invalidate(root string) {
 	e := c.entry(root)
 	e.gen++
 	e.meta = gitRootMeta{}
+	c.mu.Unlock()
+}
+
+// invalidateRoots drops cached answers and metadata for the named roots only,
+// keeping cached status, metadata and parsed git configs of unrelated watched
+// repositories intact. Unknown roots are not inserted into c.roots.
+func (c *gitStatusCache) invalidateRoots(roots []string) {
+	if len(roots) == 0 {
+		return
+	}
+	c.mu.Lock()
+	for _, root := range roots {
+		if e := c.roots[root]; e != nil {
+			e.gen++
+			e.cached = nil
+			e.meta = gitRootMeta{}
+		}
+	}
 	c.mu.Unlock()
 }
 

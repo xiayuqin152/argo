@@ -22,7 +22,7 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws := r.URL.Query().Get("ws")
-	terms, err := s.activeAgentCardTerminals()
+	terms, pid, err := s.activeAgentCardTerminalsWithPID()
 	if err != nil {
 		fail(w, err)
 		return
@@ -41,7 +41,7 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 		if !s.agents.ensureLoadedBy(run, wait) {
 			continue // the first read is in flight; an event follows it
 		}
-		v, err := s.agents.team(run, info.ID)
+		v, m, err := s.agents.teamWithInfo(run, info.ID, &info, pid, false)
 		if ctx.Err() != nil {
 			return
 		}
@@ -56,7 +56,7 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 		card.Context = info.Context
 		card.Released = agentOf(info) == nil && endedAgentOf(info) != nil
 		var sched *wakeSummary
-		card.Queued, card.NativeHistory, card.NativeUnknown, sched, err = s.queue.cardSummaryContext(ctx, run)
+		card.Queued, card.NativeHistory, card.NativeUnknown, sched, err = s.queue.cardSummaryContextChecked(ctx, run, true)
 		if ctx.Err() != nil {
 			return
 		}
@@ -64,7 +64,7 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 			queueFail(w, err)
 			return
 		}
-		sources, err := s.queue.nativeHistorySourcesFrom(ctx, run, &historyTeams)
+		sources, err := s.queue.nativeHistorySourcesForManifest(ctx, m, ws, &historyTeams)
 		if ctx.Err() != nil {
 			return
 		}

@@ -45,6 +45,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -274,6 +275,7 @@ type queueView struct {
 }
 
 type runQueue struct {
+	hub    *queueHub  // back-reference for summary/teams cache invalidation on writes
 	mu     sync.Mutex // serializes changes and deliveries of the run
 	users  int        // protected by queueHub.mu, includes callers waiting on mu
 	loaded bool
@@ -295,6 +297,21 @@ type runQueue struct {
 	sessionPending bool               // persisted constrained entries need updating/clearing
 }
 
+type queueSummaryEntry struct {
+	empty    bool
+	dir      string
+	dirStamp fileStamp
+	qStamp   fileStamp
+	lStamp   fileStamp
+	sStamp   fileStamp
+	pending  int
+	history  int
+	unknown  int
+	sched    *wakeSummary
+}
+
+const maxQueueSummaryCache = 2048
+
 type queueHub struct {
 	s      *Server
 	mu     sync.Mutex
@@ -302,14 +319,53 @@ type queueHub struct {
 	kickCh chan string
 	stop   chan struct{}
 	untext func()
+
+	summaryMu   sync.Mutex
+	summaries   map[string]queueSummaryEntry
+	summaryHits atomic.Int64 // test instrumentation
+
+	teamsMu        sync.Mutex
+	teamsCache     map[readOnlyTeamsKey]*cachedReadOnlyTeams
+	teamsCacheHits atomic.Int64 // test instrumentation
 }
 
 func newQueueHub(s *Server) *queueHub {
-	h := &queueHub{s: s, runs: map[string]*runQueue{}, kickCh: make(chan string, 64), stop: make(chan struct{})}
+	h := &queueHub{
+		s:          s,
+		runs:       map[string]*runQueue{},
+		summaries:  map[string]queueSummaryEntry{},
+		teamsCache: map[readOnlyTeamsKey]*cachedReadOnlyTeams{},
+		kickCh:     make(chan string, 64),
+		stop:       make(chan struct{}),
+	}
 	unlock := statefile.LockText(sessionQueueState.Name, h.lockSessionText)
 	unreload := statefile.OnTextRewritten(h.reloadSessionQueues)
 	h.untext = func() { unreload(); unlock() }
 	return h
+}
+
+func (h *queueHub) invalidateSummary(run string) {
+	if h == nil {
+		return
+	}
+	h.summaryMu.Lock()
+	delete(h.summaries, run)
+	h.summaryMu.Unlock()
+}
+
+func (h *queueHub) invalidateAllSummaries() {
+	if h == nil {
+		return
+	}
+	h.summaryMu.Lock()
+	clear(h.summaries)
+	h.summaryMu.Unlock()
+}
+
+func (q *runQueue) invalidateSummary(run string) {
+	if q != nil && q.hub != nil {
+		q.hub.invalidateSummary(run)
+	}
 }
 
 // held reports that 「打断」 holds run's queue: Argo's own automatic
@@ -422,16 +478,22 @@ func (h *queueHub) get(run string) (*runQueue, error) {
 // Mutex waits remain synchronous. Check again after acquiring the lock so a
 // canceled history read does not load a cold queue or continue to other runs.
 func (h *queueHub) getContext(ctx context.Context, run string) (*runQueue, error) {
+	return h.getContextChecked(ctx, run, false)
+}
+
+func (h *queueHub) getContextChecked(ctx context.Context, run string, manifestKnown bool) (*runQueue, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if _, err := store.ManifestReadOnly(run); err != nil {
-		return nil, errNoAgent
+	if !manifestKnown {
+		if _, err := store.ManifestReadOnly(run); err != nil {
+			return nil, errNoAgent
+		}
 	}
 	h.mu.Lock()
 	q := h.runs[run]
 	if q == nil {
-		q = &runQueue{}
+		q = &runQueue{hub: h}
 		h.runs[run] = q
 	}
 	q.users++
@@ -508,7 +570,9 @@ func (q *runQueue) save(run string) error {
 	}
 	doc := q.doc
 	doc.Items = withoutSession(doc.Items)
-	return q.saveSession(run, func() error { return store.Write(run, queueFileName, doc) })
+	err := q.saveSession(run, func() error { return store.Write(run, queueFileName, doc) })
+	q.invalidateSummary(run)
+	return err
 }
 
 // Terminal escape sequences in pasted logs (FT59-05), removed whole so no
@@ -801,6 +865,7 @@ func (h *queueHub) deliverReady(run string, terms map[string]ptyd.Info) (int, er
 
 // changed tells the pages that run's card (its queued count) changed.
 func (h *queueHub) changed(run string, terms map[string]ptyd.Info) {
+	h.invalidateSummary(run)
 	// Bare queue signals must not be deduplicated by an unchanged native
 	// transcript revision: handoffs change before that transcript does.
 	if info, ok := terms[run]; ok {

@@ -15,17 +15,29 @@ import (
 // of page subscriptions. It owns an incremental process observer; the UI
 // source keeps its existing expanded-only lifecycle.
 func (c *continueEngine) observeHostedErrors(now time.Time) {
+	st, err := c.settingsSnapshot()
+	if err != nil || !st.Errors {
+		return
+	}
 	c.hostedMu.Lock()
 	defer c.hostedMu.Unlock()
+	if c.s.ctx.Err() != nil {
+		return
+	}
 	if !c.hostedAt.IsZero() && now.Sub(c.hostedAt) < c.s.timing.ExternalEvery {
 		return
 	}
 	c.hostedAt = now
-	if c.hostedLive == nil {
-		c.hostedLive = sessions.NewLiveInHomes(c.s.sessions)
+	var rep sessions.ExternalReport
+	if c.hostedExternal != nil {
+		rep, err = c.hostedExternal(c.s.ctx, now)
+	} else {
+		if c.hostedLive == nil {
+			c.hostedLive = sessions.NewLiveInHomes(c.s.sessions)
+		}
+		c.s.addProfileHomes()
+		rep, err = c.hostedLive.External(c.s.ctx, nil, now)
 	}
-	c.s.addProfileHomes()
-	rep, err := c.hostedLive.External(c.s.ctx, nil, now)
 	if err != nil {
 		log.Printf("external auto-continue: %v", err)
 		return
@@ -85,9 +97,14 @@ func (c *continueEngine) observeHostedErrors(now time.Time) {
 			u := &terminalUnmanaged{identity: origin, Engine: row.Engine, State: string(st.State)}
 			native := &unmanagedNative{Snap: &model.Snapshot{Agents: []model.Agent{lead}}}
 			info := ptyd.Info{ID: externalRun(row.Engine, row.ID), Alive: true, WS: ws.ID}
-			if err := c.s.wakes.observeContinueAt(info, u, native, now, destination); err != nil {
-				log.Printf("external auto-continue %s: %v", row.ID, err)
+			c.errorClaims.RLock()
+			curSettings, serr := c.settingsSnapshot()
+			if serr == nil && curSettings.Errors {
+				if err := c.s.wakes.observeContinueAt(info, u, native, now, destination); err != nil {
+					log.Printf("external auto-continue %s: %v", row.ID, err)
+				}
 			}
+			c.errorClaims.RUnlock()
 			break
 		}
 	}
