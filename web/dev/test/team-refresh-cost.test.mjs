@@ -238,3 +238,55 @@ test('304 summary event on visible leader pane builds no candidate DOM and clock
   p.dispose();
   assert.equal(intervals.size, 0, 'clock interval stops once last visible pane disposes');
 });
+
+test('r10-web-team-06: unchanged 200ms renderSummary ticks keep .team-selection sibling DOM nodes intact with zero removals and zero reflows', async t => {
+  const members = sampleMembers(2, 0).slice(0, 2), latest = members[0];
+  latest.task = { ...latest.task, taskID: 'first', round: 2, rounds: 2 };
+  members.push({ ...latest, id: 'task:first', task: { ...latest.task, id: 'first', round: 1, state: 'done', outcome: 'reported_done' } });
+  const f = await teamFixture({ members });
+  const saved = storage(f);
+  const p = f.createPane({ teamLayout: 'board' });
+  t.after(() => p.dispose());
+  await flush();
+
+  const selection = byKey(p, 'team-selection');
+  const heading = selection.querySelector('.team-detail-heading');
+  const askSection = selection.querySelector('.team-detail-section');
+  const roundHistory = selection.querySelector('.team-round-history');
+  const content = byKey(p, 'member-content');
+  assert.ok(heading && askSection && roundHistory && content);
+  roundHistory.open = true;
+
+  // Instrument selection mutations and getBoundingClientRect calls.
+  let selectionMutations = 0, rectCalls = 0;
+  const origInsert = selection.insertBefore.bind(selection);
+  selection.insertBefore = (...args) => { selectionMutations++; return origInsert(...args); };
+  const origGetRect = selection.getBoundingClientRect.bind(selection);
+  selection.getBoundingClientRect = (...args) => { rectCalls++; return origGetRect(...args); };
+  const origRemove = heading.remove.bind(heading);
+  let headingRemovals = 0;
+  heading.remove = (...args) => { headingRemovals++; return origRemove(...args); };
+
+  // Repeated unchanged 200ms summary ticks must NOT remove/re-insert .team-selection siblings or force scroll reflows.
+  for (let i = 0; i < 5; i++) p.renderSummary();
+  assert.equal(selectionMutations, 0, 'no .team-selection child insertions on unchanged summary ticks');
+  assert.equal(headingRemovals, 0, 'no .team-detail-heading removals on unchanged summary ticks');
+  assert.equal(rectCalls, 0, 'skips teamReadingPosition/restoreTeamReading getBoundingClientRect when .team-selection did not mutate');
+  assert.equal(selection.querySelector('.team-detail-heading'), heading);
+  assert.equal(selection.querySelector('.team-detail-section'), askSection);
+  assert.equal(selection.querySelector('.team-round-history'), roundHistory);
+  assert.equal(roundHistory.open, true);
+  assert.equal(byKey(p, 'member-content'), content);
+
+  // Under filter='unopened', cached openedResults avoids re-parsing localStorage across unchanged ticks.
+  p.teamStateFilter = 'unopened';
+  saved.seed([['fixture', 'fixture-ws', 'lead', 'other-task', '2026-11-15T01:00:00Z']]);
+  p.renderSummary();
+  let parseCount = 0;
+  const origParse = vm.runInContext('JSON.parse', f.context);
+  vm.runInContext('JSON', f.context).parse = (...args) => { parseCount++; return origParse(...args); };
+  t.after(() => { vm.runInContext('JSON', f.context).parse = origParse; });
+  p.renderSummary();
+  p.renderSummary();
+  assert.equal(parseCount, 0, 'openedResults cache avoids JSON.parse across unchanged unopened ticks');
+});

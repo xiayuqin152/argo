@@ -28,13 +28,28 @@ export function cleanText(text) {
 
 // FT59-02: how big the draft is, measured like loomd measures the queued
 // text (bytes after cleanText). Empty is 0 lines.
-const utf8 = new TextEncoder();
+const NON_ASCII = /[^\x00-\x7f]/;
+function utf8ByteLength(s) {
+  if (!NON_ASCII.test(s)) return s.length;
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { n += 4; i++; }
+      else n += 3;
+    } else n += 3;
+  }
+  return n;
+}
 export function textSize(text) {
   const s = cleanText(text);
   if (!s) return { lines: 0, bytes: 0 };
   let lines = 1;
   for (let i = s.indexOf('\n'); i >= 0; i = s.indexOf('\n', i + 1)) lines++;
-  return { lines, bytes: utf8.encode(s).length };
+  return { lines, bytes: utf8ByteLength(s) };
 }
 // The button row's 「N 行 · X KiB」, only for drafts too big to see at a glance.
 export const sizeLabel = ({ lines, bytes }) => (lines > 20 || bytes > 8 << 10 ? `${lines} 行 · ${fmtBytes(bytes)}` : '');
@@ -415,17 +430,78 @@ function draftOK(e) {
   return e && typeof e.text === 'string' && Number.isFinite(e.at) && Number.isFinite(e.caret) && Array.isArray(e.refs) && e.refs.every(refOK);
 }
 
+// Per-storage in-memory cache (invalidated by raw-string mismatch or storage
+// events) and per-entry storable cache so typing in one draft does not re-parse
+// or re-UTF8-encode the other 49 stored drafts on every save.
+const draftCache = new WeakMap(); // storage -> Map(key -> { raw, map })
+const storableCache = new WeakMap(); // entry -> { text, refs, refsLen, storable }
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (e) => {
+    const storages = [e?.storageArea];
+    try { if (typeof localStorage !== 'undefined') storages.push(localStorage); } catch { /* blocked */ }
+    for (const s of storages) {
+      if (!s || typeof s !== 'object') continue;
+      const byKey = draftCache.get(s);
+      if (!byKey) continue;
+      if (e?.key) byKey.delete(e.key);
+      else byKey.clear();
+    }
+  });
+}
+
+function cloneDraftEntry(e) {
+  const refs = Array.isArray(e.refs) ? e.refs.slice() : [];
+  const copy = { ...e, refs };
+  const cached = storableCache.get(e);
+  if (cached && cached.text === e.text && cached.refs === e.refs && cached.refsLen === refs.length) {
+    storableCache.set(copy, { text: copy.text, refs, refsLen: refs.length, storable: cached.storable === e ? copy : cached.storable });
+  }
+  return copy;
+}
+
 export function loadDrafts(storage, key) {
   if (!key) return new Map();
   try {
-    const v = JSON.parse(storage?.getItem(key) || '{}');
+    const raw = storage?.getItem(key) || '';
+    if (storage && typeof storage === 'object') {
+      const hit = draftCache.get(storage)?.get(key);
+      if (hit && hit.raw === raw) {
+        const out = new Map();
+        for (const [run, e] of hit.map) out.set(run, cloneDraftEntry(e));
+        return out;
+      }
+    }
+    const v = JSON.parse(raw || '{}');
     if (!v || typeof v !== 'object' || Array.isArray(v)) return new Map();
-    return new Map(Object.entries(v).filter(([run, e]) => run && draftOK(e)));
+    const parsed = new Map(Object.entries(v).filter(([run, e]) => run && draftOK(e)));
+    if (storage && typeof storage === 'object') {
+      let byKey = draftCache.get(storage);
+      if (!byKey) { byKey = new Map(); draftCache.set(storage, byKey); }
+      const snap = new Map();
+      for (const [run, e] of parsed) snap.set(run, cloneDraftEntry(e));
+      byKey.set(key, { raw, map: snap });
+    }
+    return parsed;
   } catch { return new Map(); }
 }
 
-const draftUtf8 = new TextEncoder();
-const bytes = (v) => draftUtf8.encode(JSON.stringify(v)).length;
+const DRAFT_NON_ASCII = /[^\x00-\x7f]/;
+const bytes = (v) => {
+  const json = JSON.stringify(v);
+  if (!DRAFT_NON_ASCII.test(json)) return json.length;
+  let n = 0;
+  for (let i = 0; i < json.length; i++) {
+    const c = json.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < json.length) {
+      const next = json.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { n += 4; i++; }
+      else n += 3;
+    } else n += 3;
+  }
+  return n;
+};
 // What of an entry fits into storage: all, the text without its references,
 // or nothing.
 function storable(e) {
@@ -433,12 +509,38 @@ function storable(e) {
   const bare = { ...e, refs: [] };
   return bytes(bare) <= DRAFT_BYTES ? bare : null;
 }
+function cachedStorable(e) {
+  const refs = Array.isArray(e?.refs) ? e.refs : null;
+  const refsLen = refs ? refs.length : 0;
+  const hit = e && typeof e === 'object' ? storableCache.get(e) : null;
+  if (hit && hit.text === e.text && hit.refs === refs && hit.refsLen === refsLen) return hit.storable;
+  const s = storable(e);
+  if (e && typeof e === 'object') storableCache.set(e, { text: e.text, refs, refsLen, storable: s });
+  return s;
+}
 
 function writeDrafts(drafts, storage, key) {
   if (!key) return;
   const out = {};
-  for (const [run, e] of drafts) { const s = storable(e); if (s) out[run] = s; }
-  try { storage?.setItem(key, JSON.stringify(out)); } catch { /* storage full or blocked: the draft still lives in memory */ }
+  for (const [run, e] of drafts) {
+    const s = cachedStorable(e);
+    if (s) out[run] = s;
+  }
+  const json = JSON.stringify(out);
+  try {
+    storage?.setItem(key, json);
+    if (storage && typeof storage === 'object') {
+      let byKey = draftCache.get(storage);
+      if (!byKey) { byKey = new Map(); draftCache.set(storage, byKey); }
+      const snap = new Map();
+      for (const [run, e] of Object.entries(out)) {
+        const copy = cloneDraftEntry(e);
+        storableCache.set(copy, { text: copy.text, refs: copy.refs, refsLen: copy.refs.length, storable: copy });
+        snap.set(run, copy);
+      }
+      byKey.set(key, { raw: json, map: snap });
+    }
+  } catch { /* storage full or blocked: the draft still lives in memory */ }
 }
 
 // setDraft sets run's draft ({text, caret, refs}; an empty text without
@@ -446,7 +548,11 @@ function writeDrafts(drafts, storage, key) {
 // are kept.
 export function setDraft(drafts, storage, key, run, draft, now = Date.now()) {
   drafts.delete(run);
-  if (draft && (draft.text || draft.refs?.length)) drafts.set(run, { at: now, text: draft.text, caret: draft.caret || 0, refs: draft.refs || [], ...(draft.ws ? { ws: draft.ws } : {}) });
+  if (draft && (draft.text || draft.refs?.length)) {
+    const entry = { at: now, text: draft.text, caret: draft.caret || 0, refs: Array.isArray(draft.refs) ? draft.refs.slice() : [], ...(draft.ws ? { ws: draft.ws } : {}) };
+    cachedStorable(entry);
+    drafts.set(run, entry);
+  }
   while (drafts.size > DRAFTS_MAX) drafts.delete(drafts.keys().next().value);
   writeDrafts(drafts, storage, key);
 }

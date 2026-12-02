@@ -5,6 +5,26 @@ import { chatDiffLines } from './agent-chat-model.js';
 import { resolveToolFile } from './agent-chat-tools-model.js';
 import { readRunLabel } from './agent-chat-tools-model.js';
 
+const DIFF_LINE_LIMIT = 200;
+function diffView(diff, saved) {
+  const lines = chatDiffLines(diff);
+  const all = saved?.diffAll || false;
+  const makeNodes = (full) => (full ? lines : lines.slice(0, DIFF_LINE_LIMIT)).map((l) => h('div', { dataset: { kind: l.kind } }, l.text || ' '));
+  const pre = h('pre.chat-diff', { tabindex: '0', 'aria-label': '文件改动 diff', dataset: { chatFocus: 'diff' } }, ...makeNodes(all));
+  if (lines.length <= DIFF_LINE_LIMIT) return pre;
+  const btn = h('button.btn.sm.chat-diff-all', {
+    type: 'button',
+    'aria-expanded': String(all),
+    dataset: { chatFocus: 'all:diff' },
+    onclick: (e) => {
+      const next = e.currentTarget.getAttribute('aria-expanded') !== 'true';
+      pre.replaceChildren(...makeNodes(next));
+      e.currentTarget.setAttribute('aria-expanded', String(next));
+      e.currentTarget.textContent = next ? '收起改动' : `查看全部（${lines.length.toLocaleString()} 行）`;
+    },
+  }, all ? '收起改动' : `查看全部（${lines.length.toLocaleString()} 行）`);
+  return h('div.chat-diff-box', pre, btn);
+}
 function outputView(text, label = '输出', key = 'output', saved) {
   const limit = 4000, all = saved?.all || false;
   const pre = h('pre.chat-tool-text', { tabindex: '0', 'aria-label': label, dataset: { chatFocus: `text:${key}` } }, all ? text : text.slice(0, limit));
@@ -39,7 +59,13 @@ function rememberView(node) {
       const pre = box.querySelector('pre');
       return [box.dataset.output, { all: box.querySelector('.chat-output-all')?.getAttribute('aria-expanded') === 'true', top: pre.scrollTop, left: pre.scrollLeft }];
     }));
-    views.set(tool.dataset.id, { open: tool.open, filled: tool.chatFilled, raw: tool.querySelector('.chat-raw')?.open, outputs });
+    const diffPre = [...tool.querySelectorAll('.chat-diff')].find((el) => el.closest('.chat-tool') === tool) || null;
+    const diffBtn = [...tool.querySelectorAll('.chat-diff-all')].find((el) => el.closest('.chat-tool') === tool) || null;
+    views.set(tool.dataset.id, {
+      open: tool.open, filled: tool.chatFilled, raw: tool.querySelector('.chat-raw')?.open, outputs,
+      diffAll: diffBtn?.getAttribute('aria-expanded') === 'true',
+      diffTop: diffPre?.scrollTop || 0, diffLeft: diffPre?.scrollLeft || 0,
+    });
   }
   const active = document.activeElement;
   return { views, focus: node.contains(active) && active.dataset.chatFocus ? { tool: active.closest('.chat-tool').dataset.id, key: active.dataset.chatFocus } : null };
@@ -52,6 +78,10 @@ export function chatToolNode(it, pane, previous) {
     for (const box of node.querySelectorAll('.chat-output')) {
       const view = saved.views.get(box.closest('.chat-tool').dataset.id)?.outputs.get(box.dataset.output);
       if (view) { const pre = box.querySelector('pre'); pre.scrollTop = view.top; pre.scrollLeft = view.left; }
+    }
+    for (const pre of node.querySelectorAll('.chat-diff')) {
+      const view = saved.views.get(pre.closest('.chat-tool').dataset.id);
+      if (view) { pre.scrollTop = view.diffTop; pre.scrollLeft = view.diffLeft; }
     }
     if (saved.focus) [...node.querySelectorAll('[data-chat-focus]')].find((el) => el.dataset.chatFocus === saved.focus.key && el.closest('.chat-tool').dataset.id === saved.focus.tool)?.focus({ preventScroll: true });
   };
@@ -117,7 +147,7 @@ function toolNode(it, pane, views) {
   else if (it.done) summary.append(h('span.chat-tool-done', '已返回'));
   return lazy(details, () => {
     const body = h('div.chat-tool-body');
-    if (it.diff) body.append(h('pre.chat-diff', { tabindex: '0', 'aria-label': '文件改动 diff', dataset: { chatFocus: 'diff' } }, ...chatDiffLines(it.diff).map((l) => h('div', { dataset: { kind: l.kind } }, l.text || ' '))));
+    if (it.diff) body.append(diffView(it.diff, saved));
     if (it.kind === 'question') for (const q of it.questions) body.append(h('div.chat-question-detail', h('p', q.question || q.title),
       h('ul', ...(q.options || []).map((o) => h('li', typeof o === 'string' ? o : `${o.label}${o.description ? ' · ' + o.description : ''}`)))));
     if (it.kind === 'plan') body.append(h('ul.chat-plan', ...it.steps.map((s) => h('li', { dataset: { status: s.status } },

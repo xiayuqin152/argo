@@ -355,3 +355,26 @@ test('manual process replacement and managed upgrade retain their new question i
   assert.deepEqual(hostAgentSummary(new Map([['other-project', [managed.agent]]]), [manual, managed]).manual, [], 'the managed terminal owns its identity and suppresses the old manual projection');
   assert.deepEqual(hostAgentSummary(new Map(), [{ ...manual, alive: false }]).manual, []);
 });
+
+for (const [name, call, payload, cardOf] of [
+  ['agents', (api) => api.agents('other-project', { conditional: { etag: '' } }), () => [question(['etag-q'])], (d) => d[0]],
+  ['allTerminals', (api) => api.allTerminals({ conditional: { etag: '' } }), () => [terminal(false, ['etag-q'])], (d) => d[0].agent],
+  ['terminals', (api) => api.terminals('other-project', undefined, { conditional: { etag: '' } }), () => [terminal(false, ['etag-q'])], (d) => d[0].agent],
+]) {
+  test(`cross-2: conditional ${name} overlapping waitingSeenReceipt clears pre-seen ETag and clones data`, async (t) => {
+    const old = deferred(), write = deferred();
+    setup(t, (_url, init) => init.method === 'POST' ? write.promise : old.promise);
+    const reading = call(apiFor(A));
+    const seen = markAgentSeen(question(['etag-q']), A);
+    old.resolve(new Response(JSON.stringify(payload()), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json', ETag: '"strong-pre-seen-etag"' },
+    }));
+    const reply = await reading;
+    assert.equal(reply.notModified, false);
+    assert.equal(reply.etag, '', 'pre-seen ETag must be cleared so a failed POST /seen never validates a stale 304');
+    assert.equal(isNeedsYou(cardOf(reply.data)), false, 'optimistic receipt still applies to cloned data');
+    write.resolve(json({ error: 'fixture seen failure' }, 500));
+    await seen;
+  });
+}

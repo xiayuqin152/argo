@@ -3,8 +3,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import vm from 'node:vm';
 import {
-  TEXT_MAX, cleanText, directPayload, editInput, resolveTarget, queueLabel, queueListKey, queuedMessage, sourceLabel, preview,
+  TEXT_MAX, DRAFT_BYTES, DRAFTS_MAX, draftKey, loadDrafts, setDraft, isImageType, cleanText, directPayload, editInput, resolveTarget, queueLabel, queueListKey, queuedMessage, sourceLabel, preview,
   sentPreview, queuedPosition, composerKey, atQuery, applyCompletion, laterChoices, parseLaterTime, laterText, queuedActions, completionList, sessionQuery, sessionItems, dropAtWord, sessionQuote, pastedOutNote, PASTED_OUT_SHOWN_MS, slashQuery, slashMatches, applySlash, slashOf, DISCUSS_PREFIX, discussKey, loadDiscuss, setDiscuss, DISCUSS_MAX, automationOrigin, textSize, sizeLabel, attachmentNote, plainPasteKey,
 } from '../../js/delivery-model.js';
 
@@ -321,4 +322,137 @@ test('UX-19 queueListKey ignores header-only fields and detects semantic list/id
 
 test('UX-21 DISCUSS_PREFIX matches handoff.DiscussPrefix', () => {
   assert.equal(DISCUSS_PREFIX, '只读调查，不修改文件。只回答，不执行修改或会改变外部状态的命令。');
+});
+
+test('r10-web-dlv-04: textSize matches TextEncoder across ASCII/CJK/emoji/lone surrogates and 50-draft cache invalidates on external storage writes', () => {
+  const enc = new TextEncoder();
+  for (const sample of ['plain ascii\nline 2', '中文内容\n😀🎉\nend', 'lone high \uD800 and low \uDC00', '']) {
+    const got = textSize(sample);
+    assert.equal(got.bytes, enc.encode(cleanText(sample)).length, sample);
+  }
+  const backing = new Map();
+  let parseCount = 0;
+  const storage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => { backing.set(k, String(v)); },
+  };
+  const key = draftKey('host-cache-test');
+  const map = new Map();
+  for (let i = 0; i < DRAFTS_MAX; i++) {
+    setDraft(map, storage, key, `run-${i}`, { text: `draft-${i}-${'x'.repeat(200)}`, caret: i, refs: [] }, 1000 + i);
+  }
+  const origParse = JSON.parse;
+  JSON.parse = (...args) => { parseCount++; return origParse(...args); };
+  try {
+    // Cached loadDrafts hits memory without JSON.parse when raw string is unchanged.
+    const loaded1 = loadDrafts(storage, key);
+    const loaded2 = loadDrafts(storage, key);
+    assert.equal(parseCount, 0, 'cached loadDrafts avoids JSON.parse on unchanged storage');
+    assert.equal(loaded1.size, DRAFTS_MAX);
+    assert.equal(loaded2.get('run-0').text.startsWith('draft-0-'), true);
+    // External write (e.g., another tab) changes raw string -> cache misses and parses new state.
+    backing.set(key, JSON.stringify({ ext: { at: 9999, text: 'from other tab', caret: 4, refs: [] } }));
+    const loaded3 = loadDrafts(storage, key);
+    assert.equal(parseCount, 1);
+    assert.equal(loaded3.get('ext')?.text, 'from other tab');
+  } finally {
+    JSON.parse = origParse;
+  }
+  // 20 KiB cap still enforced on mutated entry.
+  const capMap = new Map();
+  setDraft(capMap, storage, key, 'huge', { text: 'a'.repeat(DRAFT_BYTES + 100), caret: 0, refs: [] }, 5000);
+  assert.equal(loadDrafts(storage, key).get('huge'), undefined);
+});
+
+test('BUG-5: non-image composer drop and screenshotToAgent survive concurrent send incrementing owner.generation', async () => {
+  const deliverySrc = fs.readFileSync(new URL('../../js/delivery.js', import.meta.url), 'utf8');
+  const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
+
+  // 1) Non-image drop (.log) while a send increments owner.generation mid-upload:
+  // must still stage @path into the next draft and clear '正在上传文件…'.
+  const dropStart = deliverySrc.indexOf("  el.addEventListener('drop', async (e) => {");
+  const dropEnd = deliverySrc.indexOf('  function hideList()', dropStart);
+  assert.ok(dropStart > 0 && dropEnd > dropStart);
+  const uploadDeferred = deferred();
+  const staged = [];
+  const owner = { id: 't1', hostID: 'h1', generation: 1, pending: 0 };
+  const ownerMap = new Map([['t1', owner]]);
+  const notice = { textContent: '', dataset: { kind: '' } };
+  const focused = [];
+  const composerObj = { el: {}, notice, ta: { focus: () => focused.push(true) } };
+  const composerMap = new Map([['t1', composerObj]]);
+  let dropHandler = null;
+  const dropCtx = vm.createContext({
+    FormData: class { append() {} },
+    el: {
+      classList: { remove() {} },
+      addEventListener(type, fn) { if (type === 'drop') dropHandler = fn; },
+    },
+    dropWanted: () => true,
+    id: 't1', hostID: 'h1', run: 'run-1', p: { ws: 'w1', info: { cwd: '/repo' } },
+    M: { draftKey, isImageType },
+    hostIdentity: () => 'h1',
+    owner,
+    imageOwners: { bound: () => ownerMap },
+    currentImageOwner: (o, gen) => ownerMap.get(o.id) === o && o.generation === gen,
+    composers: { bound: () => composerMap },
+    hasFiles: () => true,
+    checkFiles: () => '',
+    notice,
+    hostApi: { upload: () => uploadDeferred.promise },
+    dropText: (paths) => paths.map((p) => '@' + p).join(' '),
+    stageDropText: (_dropOwner, text) => { staged.push(text); return composerObj; },
+    activeHostID: () => 'h1',
+    document: { contains: () => true },
+    toast: () => {},
+    toastError: () => {},
+    showError: () => {},
+  });
+  vm.runInContext(deliverySrc.slice(dropStart, dropEnd), dropCtx);
+  const dropping = dropHandler({
+    dataTransfer: { types: ['Files'], files: [{ name: 'build.log', type: 'text/plain', size: 120 }] },
+    preventDefault() {}, stopPropagation() {},
+  });
+  assert.equal(notice.textContent, '正在上传文件…');
+  // Simulate concurrent send() incrementing owner.generation while upload is in flight!
+  owner.generation++;
+  uploadDeferred.resolve([{ path: '/repo/build.log' }]);
+  await dropping;
+  assert.deepEqual(staged, ['@/repo/build.log'], 'non-image @path is staged into next draft despite generation bump');
+  assert.notEqual(notice.textContent, '正在上传文件…', 'uploading notice does not get stuck');
+  assert.match(notice.textContent, /已加入/);
+
+  // 2) screenshotToAgent while a send increments owner.generation during screenCapture():
+  // must attach screenshot with fresh generation instead of warning that Agent ended.
+  const shotStart = deliverySrc.indexOf('export async function screenshotToAgent(');
+  const shotEnd = deliverySrc.indexOf("register('agentScreenshot'", shotStart);
+  assert.ok(shotStart > 0 && shotEnd > shotStart);
+  const capDeferred = deferred();
+  const uploadedShots = [], toasts = [];
+  const shotOwner = { id: 't1', hostID: 'h1', generation: 3, pending: 0 };
+  const shotOwners = new Map([['t1', shotOwner]]);
+  const shotCtx = vm.createContext({
+    SHELL_CAP: { screenCapture: 'sc' },
+    shellHas: () => true,
+    shellUpgradeToast: () => '',
+    SCREEN_DENIED_TEXT: 'denied',
+    activeHostID: () => 'h1',
+    imageOwner: () => shotOwner,
+    imageOwners: { bound: () => shotOwners },
+    paneOf: () => ({ agent: { run: 'run-1' }, info: { alive: true } }),
+    screenCapture: () => capDeferred.promise,
+    clipboardImageFile: (png, name) => ({ png, name, type: 'image/png' }),
+    toggleComposer: () => true,
+    uploadImages: async (o, files, _warn, gen) => { uploadedShots.push({ o, files, gen }); },
+    toast: (msg, kind) => { toasts.push({ msg, kind }); },
+  });
+  const screenshotToAgent = vm.runInContext(deliverySrc.slice(shotStart, shotEnd).replace('export ', '') + '\nscreenshotToAgent;', shotCtx);
+  const capturing = screenshotToAgent('t1');
+  // Concurrent send() while framing the screenshot bumps owner.generation!
+  shotOwner.generation++;
+  capDeferred.resolve({ png: 'fake-png-bytes' });
+  await capturing;
+  assert.deepEqual(toasts, [], 'must not emit false Agent-ended toast');
+  assert.equal(uploadedShots.length, 1, 'screenshot uploads cleanly');
+  assert.equal(uploadedShots[0].gen, 4, 'captures latest generation right before uploadImages');
 });

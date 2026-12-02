@@ -328,3 +328,112 @@ test('resizeInput scopes CSS variables, batches layout reads, and restores follo
   f.chat.resizeInput();
   assert.equal(computedStyleCalls, 2);
 });
+
+test('BUG-2: programmatic AgentChat.setActive(false) calls ensureOpen() before flushOutbox() and refit()', async t => {
+  const f = fixture(t);
+  const order = [];
+  f.chat.p.ensureOpen = () => order.push('ensureOpen');
+  f.chat.p.flushOutbox = () => order.push('flushOutbox');
+  f.chat.p.refit = () => order.push('refit');
+  f.chat.p.focus = () => order.push('focus');
+  f.chat.setActive(true, false);
+  f.chat.setActive(false, false);
+  assert.deepEqual(order, ['ensureOpen', 'flushOutbox', 'refit'], 'ensureOpen runs before flushOutbox and refit even when user=false');
+});
+
+test('r10-web-chat-05: chatDiffCounts matches chatDiffLines, large diffs cap at 200 lines with expand toggle, empty tail polls skip renderPending/renderApprovals, and dock ResizeObserver echo is ignored', async t => {
+  const f = fixture(t);
+  const diff = [
+    '*** Update File: src/app.js',
+    '--- a/src/app.js',
+    '+++ b/src/app.js',
+    '@@ -1,3 +1,4 @@',
+    ' const keep = 1;',
+    '-const oldLine = 2;',
+    '+const newLine = 2;',
+    '+--- literal minus inside hunk',
+    '++++ literal plus inside hunk',
+    ...Array.from({ length: 1100 }, (_, i) => `+added line ${i}`),
+  ].join('\n');
+  const lines = receipts.chatDiffLines(diff);
+  const counts = receipts.chatDiffCounts(diff);
+  assert.equal(counts.added, lines.filter(l => l.kind === 'add').length);
+  assert.equal(counts.removed, lines.filter(l => l.kind === 'del').length);
+
+  // Large diff tool card mounts capped 200 lines initially and expands/collapses on button click.
+  const toolItem = tools.toolPresentation({ id: 'tool-1', type: 'tool', name: 'Edit', text: JSON.stringify({ file_path: '/fixture/src/app.js', patch: diff }) }, { output: 'ok' });
+  const node = f.context.chatToolNode(toolItem, f.chat.p);
+  node.open = true;
+  f.dispatch(node, 'toggle');
+  const pre = node.querySelector('.chat-diff');
+  const toggleBtn = node.querySelector('.chat-diff-all');
+  assert.ok(pre && toggleBtn, 'large diff renders expand button');
+  assert.equal(pre.children.length, 200, 'initial diff render caps at 200 DOM lines');
+  assert.equal(toggleBtn.getAttribute('aria-expanded'), 'false');
+  toggleBtn.click();
+  assert.equal(pre.children.length, lines.length, 'clicking expand mounts all diff lines');
+  assert.equal(toggleBtn.getAttribute('aria-expanded'), 'true');
+  // Re-rendering chatToolNode preserves expanded state.
+  const rerendered = f.context.chatToolNode(toolItem, f.chat.p, node);
+  assert.equal(rerendered.querySelector('.chat-diff').children.length, lines.length);
+
+  // Empty tail poll skips renderPending and renderApprovals.
+  f.setPage(rows(3));
+  await f.chat.load('latest');
+  f.chat.setActive(true);
+  await new Promise(setImmediate);
+  f.chat.approvalsLoaded = true;
+  let pendingCalls = 0, approvalCalls = 0;
+  f.chat.renderPending = () => { pendingCalls++; };
+  f.chat.renderApprovals = () => { approvalCalls++; };
+  await f.chat.load('tail');
+  assert.equal(pendingCalls, 0, 'empty tail poll skips renderPending');
+  assert.equal(approvalCalls, 0, 'empty tail poll skips renderApprovals');
+
+  // ResizeObserver self-resize echo on this.dock does not schedule a second resizeInput pass.
+  f.context.getComputedStyle = () => ({ paddingBottom: '0px' });
+  Object.defineProperty(f.chat.el, 'clientWidth', { get: () => 800, configurable: true });
+  Object.defineProperty(f.chat.el, 'clientHeight', { get: () => 600, configurable: true });
+  Object.defineProperty(f.chat.scroller, 'clientHeight', { get: () => 400, configurable: true });
+  Object.defineProperty(f.chat.input, 'offsetHeight', { get: () => 56, configurable: true });
+  Object.defineProperty(f.chat.input, 'clientHeight', { get: () => 56, configurable: true });
+  Object.defineProperty(f.chat.input, 'scrollHeight', { get: () => 92, configurable: true });
+  Object.defineProperty(f.chat.composer, 'scrollHeight', { get: () => 96, configurable: true });
+  Object.defineProperty(f.chat.attention, 'offsetHeight', { get: () => 0, configurable: true });
+  Object.defineProperty(f.chat.navigation.el, 'offsetHeight', { get: () => 0, configurable: true });
+  Object.defineProperty(f.chat.dockStatus, 'scrollHeight', { get: () => 0, configurable: true });
+  f.chat.input.value = 'line1\nline2';
+  f.chat.resizeInput();
+  let scheduled = 0;
+  const origSchedule = f.chat.scheduleResizeInput.bind(f.chat);
+  f.chat.scheduleResizeInput = (...args) => { scheduled++; return origSchedule(...args); };
+  f.chat.resizeObserver.fn([{ target: f.chat.dock }]);
+  assert.equal(scheduled, 0, 'self-triggered dock resize echo does not schedule redundant resizeInput');
+});
+
+test('r10-web-dlv-04: AgentChat gates composer-draft on presence transitions and defers caret-only saves to blur', async t => {
+  const f = fixture(t);
+  f.setPage(rows(2));
+  await f.chat.load('latest');
+  let draftEvents = 0;
+  f.bus.on('composer-draft', () => draftEvents++);
+  f.chat.input.value = 'a';
+  f.dispatch(f.chat.input, 'input', { inputType: 'insertText' });
+  assert.equal(draftEvents, 1, 'empty -> non-empty emits composer-draft once');
+  f.chat.input.value = 'ab';
+  f.dispatch(f.chat.input, 'input', { inputType: 'insertText' });
+  f.chat.input.value = 'abc';
+  f.dispatch(f.chat.input, 'input', { inputType: 'insertText' });
+  assert.equal(draftEvents, 1, 'non-empty -> non-empty keystrokes do not spam composer-draft');
+  f.chat.saveDraft();
+  const timersBeforeSelect = f.timers.size;
+  f.chat.input.selectionStart = 1;
+  f.dispatch(f.chat.input, 'select');
+  assert.equal(f.timers.size, timersBeforeSelect, 'caret-only select does not schedule a 250ms draft write timer');
+  f.dispatch(f.chat.input, 'blur');
+  const saved = delivery.loadDrafts(f.storage, f.chat.draftStoreKey).get(f.chat.draftID);
+  assert.equal(saved?.caret, 1, 'blur flushes dirty caret position');
+  f.chat.input.value = '';
+  f.dispatch(f.chat.input, 'input', { inputType: 'deleteContentBackward' });
+  assert.equal(draftEvents, 2, 'non-empty -> empty emits composer-draft once');
+});
