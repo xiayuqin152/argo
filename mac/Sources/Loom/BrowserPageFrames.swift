@@ -2,6 +2,12 @@ import AppKit
 import LoomKit
 import WebKit
 
+/// Wraps non-Sendable Objective-C / JSON values produced and consumed strictly
+/// on `@MainActor` across `TaskGroup` boundaries.
+private struct MainActorBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
 /// Calls into the agent instances of a tab's frame documents (api.md v1.42).
 /// Every frame document that ran loom-frame.js has its own instance in the
 /// loom-agent content world, reached with callAsyncJavaScript(in: frameInfo);
@@ -11,10 +17,10 @@ import WebKit
 /// LoomKit's BrowserFrameMap; web/dev/browser-frames.mjs is the same
 /// orchestration over CDP for the Chromium tests.
 @MainActor
-struct BrowserPageFrames {
+struct BrowserPageFrames: Sendable {
     let view: LoomBrowserView
     /// Runs before and after each page call (the command's permission gate).
-    var check: () throws -> Void = {}
+    var check: @MainActor () throws -> Void = {}
 
     var map: BrowserFrameMap { view.frames }
 
@@ -55,7 +61,7 @@ struct BrowserPageFrames {
             // Loading is an await: the grant may have changed before this page effect.
             try check()
             do {
-                _ = try await view.evaluateJavaScript(source + "\n;0", in: frame, contentWorld: BrowserTabsController.agentWorld)
+                _ = try await view.evaluateJavaScript(source, in: frame, contentWorld: BrowserTabsController.agentWorld)
             } catch let e as NSError where Self.invalidFrame(e) {
                 throw BrowserFrameStale.removed
             } catch {
@@ -116,20 +122,60 @@ struct BrowserPageFrames {
         return CGRect(x: 0, y: 0, width: view.bounds.width / zoom, height: view.bounds.height / zoom)
     }
 
+    private enum RefreshOutcome: Sendable {
+        case updated(token: String, url: String, path: [Int]?, width: Double, height: Double)
+        case stale(token: String)
+        case unchanged
+    }
+
+    private func fetchFrameInfo(_ doc: BrowserFrameDoc, target: BrowserFrameTarget) async throws -> RefreshOutcome {
+        do {
+            let info = try await call(target, "return globalThis.__loomFrame ? globalThis.__loomFrame.info() : null",
+                                      [:], agent: false) as? [String: Any]
+            guard let info else { return .unchanged }
+            return .updated(
+                token: doc.token,
+                url: info["url"] as? String ?? doc.url,
+                path: (info["path"] as? [NSNumber])?.map(\.intValue),
+                width: (info["width"] as? NSNumber)?.doubleValue ?? 0,
+                height: (info["height"] as? NSNumber)?.doubleValue ?? 0
+            )
+        } catch is BrowserFrameStale {
+            return .stale(token: doc.token)
+        }
+    }
+
+    private func applyRefresh(_ outcome: RefreshOutcome) {
+        switch outcome {
+        case .updated(let token, let url, let path, let width, let height):
+            map.update(token: token, url: url, path: path, width: width, height: height)
+        case .stale(let token):
+            map.markDead(token: token)
+        case .unchanged:
+            break
+        }
+    }
+
     /// Current path and viewport of every live frame document (indexes
     /// shift when a page inserts iframes).
     func refresh() async throws {
-        for d in map.docs.values where d.alive {
-            do {
-                let info = try await call(map.target(d), "return globalThis.__loomFrame ? globalThis.__loomFrame.info() : null",
-                                          [:], agent: false) as? [String: Any]
-                guard let info else { continue }
-                map.update(token: d.token, url: info["url"] as? String ?? d.url,
-                           path: (info["path"] as? [NSNumber])?.map(\.intValue),
-                           width: (info["width"] as? NSNumber)?.doubleValue ?? 0,
-                           height: (info["height"] as? NSNumber)?.doubleValue ?? 0)
-            } catch is BrowserFrameStale {
-                map.markDead(token: d.token)
+        let live: [(doc: BrowserFrameDoc, target: BrowserFrameTarget)] = map.docs.values.compactMap { d in
+            d.alive ? (d, map.target(d)) : nil
+        }
+        if live.count <= 1 {
+            if let item = live.first {
+                applyRefresh(try await fetchFrameInfo(item.doc, target: item.target))
+            }
+            return
+        }
+        try await withThrowingTaskGroup(of: RefreshOutcome.self) { group in
+            for item in live {
+                group.addTask { @MainActor in
+                    try await self.fetchFrameInfo(item.doc, target: item.target)
+                }
+            }
+            for try await outcome in group {
+                applyRefresh(outcome)
             }
         }
     }
@@ -264,6 +310,16 @@ struct BrowserPageFrames {
 
     // MARK: Whole page
 
+    /// Local iframe keys of one target, or nil when the target document went away.
+    private func localFrameKeys(_ t: BrowserFrameTarget, remote: [String]) async throws -> [String]? {
+        do {
+            let frames = try await agent(t, "return __loomAgent.localFrames(ctx)", ["ctx": ["key": t.key, "remote": remote]]) as? [[String: Any]] ?? []
+            return frames.compactMap { $0["key"] as? String }
+        } catch is BrowserFrameStale {
+            return nil
+        }
+    }
+
     /// A target and its local frames.
     func expand(_ t: BrowserFrameTarget, remote: [String]) async throws -> [BrowserFrameTarget] {
         var out = [t]
@@ -278,9 +334,33 @@ struct BrowserPageFrames {
     /// its local frames. A frame that went away is skipped.
     func allTargets() async throws -> [BrowserFrameTarget] {
         let remote = map.remotePaths()
+        let roots = [BrowserFrameTarget.main] + map.liveFrames.map(map.target)
+        if roots.count <= 1 {
+            guard let root = roots.first else { return [] }
+            guard let keys = try await localFrameKeys(root, remote: remote) else { return [] }
+            var out = [root]
+            for key in keys { out.append(map.local(of: root, key: key)) }
+            return out
+        }
+        var keysByIndex = Array<[String]?>(repeating: nil, count: roots.count)
+        try await withThrowingTaskGroup(of: (Int, [String]?).self) { group in
+            for (index, root) in roots.enumerated() {
+                group.addTask { @MainActor in
+                    let keys = try await self.localFrameKeys(root, remote: remote)
+                    return (index, keys)
+                }
+            }
+            for try await (index, keys) in group {
+                keysByIndex[index] = keys
+            }
+        }
+        // Assign local fN IDs sequentially on @MainActor in deterministic root order.
         var out: [BrowserFrameTarget] = []
-        for root in [BrowserFrameTarget.main] + map.liveFrames.map(map.target) {
-            do { out += try await expand(root, remote: remote) } catch is BrowserFrameStale { continue }
+        for index in 0..<roots.count {
+            guard let keys = keysByIndex[index] else { continue }
+            let root = roots[index]
+            out.append(root)
+            for key in keys { out.append(map.local(of: root, key: key)) }
         }
         return out
     }
@@ -389,27 +469,71 @@ struct BrowserPageFrames {
         return out
     }
 
-    struct FeedbackMark {
+    struct FeedbackMark: Sendable {
         let target: BrowserFrameTarget
         let token: String
     }
 
+    private enum FeedbackStartOutcome: Sendable {
+        case mark(Int, FeedbackMark)
+        case skipped
+        case failed(Error)
+    }
+
     func feedbackStart() async throws -> [FeedbackMark] {
         try await refresh()
-        var marks: [FeedbackMark] = []
-        do {
-            for t in try await allTargets() {
-                do {
-                    if let token = try await agent(t, "return __loomAgent.feedbackStart(key)", ["key": t.key]) as? String {
-                        marks.append(FeedbackMark(target: t, token: token))
-                    }
-                } catch is BrowserFrameStale { try check() }
+        let targets = try await allTargets()
+        if targets.count <= 1 {
+            guard let t = targets.first else { return [] }
+            do {
+                if let token = try await agent(t, "return __loomAgent.feedbackStart(key)", ["key": t.key]) as? String {
+                    return [FeedbackMark(target: t, token: token)]
+                }
+                return []
+            } catch is BrowserFrameStale {
+                try check()
+                return []
             }
-            return marks
-        } catch {
-            await feedbackCancel(marks)
-            throw error
         }
+        var indexed: [(Int, FeedbackMark)] = []
+        var firstError: Error?
+        await withTaskGroup(of: FeedbackStartOutcome.self) { group in
+            for (index, t) in targets.enumerated() {
+                group.addTask { @MainActor in
+                    do {
+                        if let token = try await self.agent(t, "return __loomAgent.feedbackStart(key)", ["key": t.key]) as? String {
+                            return .mark(index, FeedbackMark(target: t, token: token))
+                        }
+                        return .skipped
+                    } catch is BrowserFrameStale {
+                        do {
+                            try self.check()
+                            return .skipped
+                        } catch {
+                            return .failed(error)
+                        }
+                    } catch {
+                        return .failed(error)
+                    }
+                }
+            }
+            for await outcome in group {
+                switch outcome {
+                case .mark(let index, let mark):
+                    indexed.append((index, mark))
+                case .skipped:
+                    break
+                case .failed(let error):
+                    if firstError == nil { firstError = error }
+                }
+            }
+        }
+        let marks = indexed.sorted { $0.0 < $1.0 }.map(\.1)
+        if let firstError {
+            await feedbackCancel(marks)
+            throw firstError
+        }
+        return marks
     }
 
     /// What the action changed in each frame, compared with feedbackStart (the
@@ -417,29 +541,79 @@ struct BrowserPageFrames {
     /// the baseline.
     /// `skipRef`: the control a `fill` wrote to (its own reply states the value).
     func effectsFinish(_ marks: [FeedbackMark], skipRef: String = "") async throws -> [String: Any] {
-        var parts: [[String: Any]] = []
-        for mark in marks {
-            do {
-                if let part = try await agent(mark.target, "return __loomAgent.effectsFinish(token, prefix, skipRef)",
-                                              ["token": mark.token, "prefix": mark.target.prefix, "skipRef": skipRef]) as? [String: Any] {
-                    parts.append(part)
-                }
-            } catch is BrowserFrameStale { try check() }
+        if marks.count <= 1 {
+            var parts: [[String: Any]] = []
+            if let mark = marks.first {
+                do {
+                    if let part = try await agent(mark.target, "return __loomAgent.effectsFinish(token, prefix, skipRef)",
+                                                  ["token": mark.token, "prefix": mark.target.prefix, "skipRef": skipRef]) as? [String: Any] {
+                        parts.append(part)
+                    }
+                } catch is BrowserFrameStale { try check() }
+            }
+            return BrowserFeedback.effect(parts, redact: BrowserRedact.text)
         }
-        return BrowserFeedback.effect(parts, redact: BrowserRedact.text)
+        var byIndex = Array<[String: Any]?>(repeating: nil, count: marks.count)
+        try await withThrowingTaskGroup(of: (Int, MainActorBox<[String: Any]?>).self) { group in
+            for (index, mark) in marks.enumerated() {
+                group.addTask { @MainActor in
+                    do {
+                        let part = try await self.agent(mark.target, "return __loomAgent.effectsFinish(token, prefix, skipRef)",
+                                                        ["token": mark.token, "prefix": mark.target.prefix, "skipRef": skipRef]) as? [String: Any]
+                        return (index, MainActorBox(value: part))
+                    } catch is BrowserFrameStale {
+                        try self.check()
+                        return (index, MainActorBox(value: nil))
+                    }
+                }
+            }
+            for try await (index, boxed) in group {
+                byIndex[index] = boxed.value
+            }
+        }
+        return BrowserFeedback.effect(byIndex.compactMap { $0 }, redact: BrowserRedact.text)
     }
 
     func feedbackFinish(_ marks: [FeedbackMark]) async throws -> [[String: Any]] {
-        var messages: [[String: Any]] = []
-        for mark in marks {
-            do {
-                let rows = try await agent(mark.target, "return __loomAgent.feedbackFinish(token)", ["token": mark.token]) as? [[String: Any]] ?? []
-                for var row in rows where messages.count < 20 {
-                    row["text"] = BrowserRedact.text(row["text"] as? String ?? "")
-                    if !mark.target.prefix.isEmpty { row["frame"] = mark.target.prefix }
-                    messages.append(row)
+        if marks.count <= 1 {
+            var messages: [[String: Any]] = []
+            if let mark = marks.first {
+                do {
+                    let rows = try await agent(mark.target, "return __loomAgent.feedbackFinish(token)", ["token": mark.token]) as? [[String: Any]] ?? []
+                    for var row in rows where messages.count < 20 {
+                        row["text"] = BrowserRedact.text(row["text"] as? String ?? "")
+                        if !mark.target.prefix.isEmpty { row["frame"] = mark.target.prefix }
+                        messages.append(row)
+                    }
+                } catch is BrowserFrameStale { try check() }
+            }
+            return messages
+        }
+        var rowsByIndex = Array<[[String: Any]]>(repeating: [], count: marks.count)
+        try await withThrowingTaskGroup(of: (Int, MainActorBox<[[String: Any]]>).self) { group in
+            for (index, mark) in marks.enumerated() {
+                group.addTask { @MainActor in
+                    do {
+                        let rows = try await self.agent(mark.target, "return __loomAgent.feedbackFinish(token)", ["token": mark.token]) as? [[String: Any]] ?? []
+                        return (index, MainActorBox(value: rows))
+                    } catch is BrowserFrameStale {
+                        try self.check()
+                        return (index, MainActorBox(value: []))
+                    }
                 }
-            } catch is BrowserFrameStale { try check() }
+            }
+            for try await (index, boxed) in group {
+                rowsByIndex[index] = boxed.value
+            }
+        }
+        var messages: [[String: Any]] = []
+        for index in 0..<marks.count {
+            let prefix = marks[index].target.prefix
+            for var row in rowsByIndex[index] where messages.count < 20 {
+                row["text"] = BrowserRedact.text(row["text"] as? String ?? "")
+                if !prefix.isEmpty { row["frame"] = prefix }
+                messages.append(row)
+            }
         }
         return messages
     }
@@ -447,12 +621,26 @@ struct BrowserPageFrames {
     /// Permission-independent cleanup only: disconnect our own observers and
     /// discard their memory after revoke/timeout. It cannot read page data.
     func feedbackCancel(_ marks: [FeedbackMark]) async {
-        for mark in marks {
-            let frame = mark.target.token.flatMap { view.frameInfos[$0] }
-            if mark.target.token != nil && frame == nil { continue }
-            _ = try? await view.callAsyncJavaScript("globalThis.__loomAgent?.feedbackCancel(token); return null",
-                                                  arguments: ["token": mark.token], in: frame,
-                                                  contentWorld: BrowserTabsController.agentWorld)
+        if marks.count <= 1 {
+            if let mark = marks.first {
+                let frame = mark.target.token.flatMap { view.frameInfos[$0] }
+                if mark.target.token != nil && frame == nil { return }
+                _ = try? await view.callAsyncJavaScript("globalThis.__loomAgent?.feedbackCancel(token); return null",
+                                                        arguments: ["token": mark.token], in: frame,
+                                                        contentWorld: BrowserTabsController.agentWorld)
+            }
+            return
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for mark in marks {
+                group.addTask { @MainActor in
+                    let frame = mark.target.token.flatMap { self.view.frameInfos[$0] }
+                    if mark.target.token != nil && frame == nil { return }
+                    _ = try? await self.view.callAsyncJavaScript("globalThis.__loomAgent?.feedbackCancel(token); return null",
+                                                                 arguments: ["token": mark.token], in: frame,
+                                                                 contentWorld: BrowserTabsController.agentWorld)
+                }
+            }
         }
     }
 
@@ -478,14 +666,33 @@ struct BrowserPageFrames {
     /// text: the main document, then each frame under a "[fN]" line.
     func text() async throws -> String {
         try await refresh()
-        var parts: [String] = []
-        for t in try await allTargets() {
+        let targets = try await allTargets()
+        if targets.count <= 1 {
+            guard let t = targets.first else { return "" }
             do {
                 let text = try await agent(t, "return __loomAgent.text(key)", ["key": t.key]) as? String ?? ""
-                parts.append(t.prefix.isEmpty ? text : "[\(t.prefix)]\n" + text)
-            } catch is BrowserFrameStale { continue }
+                return t.prefix.isEmpty ? text : "[\(t.prefix)]\n" + text
+            } catch is BrowserFrameStale {
+                return ""
+            }
         }
-        return parts.joined(separator: "\n\n")
+        var parts = Array<String?>(repeating: nil, count: targets.count)
+        try await withThrowingTaskGroup(of: (Int, String?).self) { group in
+            for (index, t) in targets.enumerated() {
+                group.addTask { @MainActor in
+                    do {
+                        let text = try await self.agent(t, "return __loomAgent.text(key)", ["key": t.key]) as? String ?? ""
+                        return (index, t.prefix.isEmpty ? text : "[\(t.prefix)]\n" + text)
+                    } catch is BrowserFrameStale {
+                        return (index, nil)
+                    }
+                }
+            }
+            for try await (index, part) in group {
+                parts[index] = part
+            }
+        }
+        return parts.compactMap { $0 }.joined(separator: "\n\n")
     }
 
     func hasText(_ text: String) async throws -> Bool {

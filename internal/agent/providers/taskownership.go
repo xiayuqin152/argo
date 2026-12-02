@@ -281,6 +281,21 @@ var ErrInteractiveWriter = errors.New("write_conflict")
 // checkout whose runtime cannot be read counts as possibly alive. Everything
 // else that cannot be read is left out. A run created in the checkout less
 // than StartTimeout ago without a process record yet is starting and counts.
+type ownershipResolvedPath struct {
+	dir string
+	ok  bool
+}
+
+func ownershipEvalSymlinks(cache map[string]ownershipResolvedPath, path string) (string, bool) {
+	if hit, ok := cache[path]; ok {
+		return hit.dir, hit.ok
+	}
+	dir, err := filepath.EvalSymlinks(path)
+	res := ownershipResolvedPath{dir: dir, ok: err == nil}
+	cache[path] = res
+	return res.dir, res.ok
+}
+
 func checkInteractiveWriters(next TaskMeta) error {
 	if next.WriteRoot == "" {
 		return nil
@@ -288,10 +303,12 @@ func checkInteractiveWriters(next TaskMeta) error {
 	// Only extend the exemption when a readable recorded run establishes
 	// the team. Historical exact-run exemptions keep their old contract.
 	team := map[string]bool{next.Run: true}
-	if m, err := store.Manifest(next.Run); err == nil {
-		team, err = teamRuns(m)
-		if err != nil {
-			return err
+	if next.Run != "" {
+		if m, err := store.Manifest(next.Run); err == nil {
+			team, err = teamRuns(m)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	// StartTaskSpec has authorized the caller in recordTaskParent before
@@ -306,14 +323,21 @@ func checkInteractiveWriters(next TaskMeta) error {
 		}
 		continuing = orig.Ended() && orig.Run == next.Run && FamilyID(orig) == FamilyID(next)
 	}
-	ancestors := map[int]string{}
-	for pid, n := os.Getpid(), 0; pid > 1 && n < maxAncestors; n++ {
-		ancestors[pid] = ProcessStart(pid)
-		info, ok := procid.Stat(pid)
-		if !ok || info.PPID == pid {
-			break
+	var ancestors map[int]string
+	callerAncestors := func() map[int]string {
+		if ancestors != nil {
+			return ancestors
 		}
-		pid = info.PPID
+		ancestors = map[int]string{}
+		for pid, n := os.Getpid(), 0; pid > 1 && n < maxAncestors; n++ {
+			ancestors[pid] = ProcessStart(pid)
+			info, ok := procid.Stat(pid)
+			if !ok || info.PPID == pid {
+				break
+			}
+			pid = info.PPID
+		}
+		return ancestors
 	}
 	runs, broken, err := store.ListChecked()
 	if err != nil {
@@ -326,19 +350,21 @@ func checkInteractiveWriters(next TaskMeta) error {
 			agents = append(agents, fmt.Sprintf("记录读不出的 Agent %s（%s，无法确认它的工作目录）", c.Run, c.Path))
 		}
 	}
+	evalCache := make(map[string]ownershipResolvedPath, len(runs))
 	for _, m := range runs {
 		if m.Demo || m.CWD == "" {
 			continue
 		}
-		dir, err := filepath.EvalSymlinks(m.CWD)
-		if err != nil || !within(next.WriteRoot, dir) {
+		dir, ok := ownershipEvalSymlinks(evalCache, m.CWD)
+		if !ok || !within(next.WriteRoot, dir) {
 			continue // outside the checkout, or its directory is gone
 		}
 		name := firstNonEmpty(m.Title, m.Profile.Name, m.Profile.Command)
-		rt, err := store.ReadWrapperProcess(m.ID)
-		if err == nil && team[m.ID] && wrapperProcessAlive(rt) {
+		rt, err := readWrapperProcessCached(m.ID)
+		alive := err == nil && rt.alive()
+		if alive && team[m.ID] {
 			teamWriters++
-			if m.ID != next.Run && (continuing || ancestors[rt.PID] == rt.ProcessStart) {
+			if m.ID != next.Run && (continuing || callerAncestors()[rt.PID] == rt.ProcessStart) {
 				exempt = len(agents)
 			}
 		}
@@ -349,7 +375,7 @@ func checkInteractiveWriters(next TaskMeta) error {
 		switch {
 		case errors.As(err, &corrupt):
 			agents = append(agents, fmt.Sprintf("%s（%s，进程记录 %s 读不出，无法确认是否还在运行）", name, m.ID, corrupt.Path))
-		case err == nil && wrapperProcessAlive(rt):
+		case alive:
 			agents = append(agents, fmt.Sprintf("%s（%s）", name, m.ID))
 		case errors.Is(err, os.ErrNotExist) && time.Since(m.Created) < StartTimeout:
 			// Created in this checkout and about to write there: its wrapper
@@ -452,11 +478,11 @@ func observeSessionBusy(ctx context.Context, engine, home, session string, readO
 		if m.Profile.Engine != engine || (m.RootSessionID != session && BindExplicit(m).SessionID != session) {
 			continue
 		}
-		rt, err := store.ReadWrapperProcess(m.ID)
+		rt, err := readWrapperProcessCached(m.ID)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return ownerUnreadable(m.ID, err)
 		}
-		if !wrapperProcessAlive(rt) {
+		if err != nil || !rt.alive() {
 			continue
 		}
 		// Another home with the same session id is another conversation;
@@ -507,7 +533,10 @@ func checkTaskSessionBusy(ctx context.Context, engine, home, session string, rea
 		return err
 	}
 	for _, t := range tasks {
-		if !readOnly && !t.Ended() && t.Status != TaskQueued {
+		if t.Ended() || t.Engine != engine || (t.SessionID != "" && t.SessionID != session) || !mayShareHome(home, t.NativeHome) {
+			continue
+		}
+		if !readOnly && t.Status != TaskQueued {
 			t, err = RefreshTask(t.ID)
 			if err != nil {
 				return err
@@ -554,12 +583,12 @@ func checkInteractiveSession(engine, home, session string) error {
 		if m.Profile.Engine != engine || (m.RootSessionID != session && BindExplicit(m).SessionID != session) {
 			continue
 		}
-		rt, err := store.ReadWrapperProcess(m.ID)
+		rt, err := readWrapperProcessCached(m.ID)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return ownerUnreadable(m.ID, err)
 		}
 		starting := errors.Is(err, os.ErrNotExist) && time.Since(m.Created) < StartTimeout
-		alive := wrapperProcessAlive(rt)
+		alive := err == nil && rt.alive()
 		if starting || alive {
 			matches, err := MatchesNativeSession(m, engine, home, session)
 			if err != nil {
@@ -592,12 +621,12 @@ func ArgoSessions() ([]ArgoSession, error) {
 	}
 	var out []ArgoSession
 	for _, m := range runs {
-		rt, err := store.ReadWrapperProcess(m.ID)
+		rt, err := readWrapperProcessCached(m.ID)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("read session owner %s: %w", m.ID, err)
 		}
 		starting := errors.Is(err, os.ErrNotExist) && time.Since(m.Created) < StartTimeout
-		active := starting || wrapperProcessAlive(rt)
+		active := starting || (err == nil && rt.alive())
 		root, bound := m.RootSessionID, BindExplicit(m).SessionID
 		if root != "" {
 			out = append(out, ArgoSession{Engine: m.Profile.Engine, ID: root, Active: active})
@@ -624,8 +653,9 @@ func ArgoSessions() ([]ArgoSession, error) {
 // caller about to change the checkout must skip rather than guess nobody is
 // writing (WF-FF reads it before fast-forwarding a local branch).
 func LiveWritersIn(path string) ([]string, error) {
+	evalCache := map[string]ownershipResolvedPath{}
 	root := path
-	if real, err := filepath.EvalSymlinks(path); err == nil {
+	if real, ok := ownershipEvalSymlinks(evalCache, path); ok {
 		root = real
 	}
 	seen := map[string]bool{}
@@ -649,17 +679,17 @@ func LiveWritersIn(path string) ([]string, error) {
 		if m.Demo || m.CWD == "" {
 			continue
 		}
-		dir, err := filepath.EvalSymlinks(m.CWD)
-		if err != nil || !within(root, dir) {
+		dir, ok := ownershipEvalSymlinks(evalCache, m.CWD)
+		if !ok || !within(root, dir) {
 			continue
 		}
 		name := firstNonEmpty(m.Title, m.Profile.Name, m.Profile.Command)
-		rt, err := store.ReadWrapperProcess(m.ID)
+		rt, err := readWrapperProcessCached(m.ID)
 		var corrupt *store.CorruptError
 		switch {
 		case errors.As(err, &corrupt):
 			add(fmt.Sprintf("%s（%s，进程记录读不出）", name, m.ID))
-		case err == nil && wrapperProcessAlive(rt):
+		case err == nil && rt.alive():
 			add(fmt.Sprintf("%s（%s）", name, m.ID))
 		case errors.Is(err, os.ErrNotExist) && time.Since(m.Created) < StartTimeout:
 			add(fmt.Sprintf("%s（%s，刚启动）", name, m.ID))
@@ -673,8 +703,8 @@ func LiveWritersIn(path string) ([]string, error) {
 		if t.Ended() || !TaskWorking(t) || t.Workdir == "" {
 			continue
 		}
-		dir, err := filepath.EvalSymlinks(t.Workdir)
-		if err != nil || !within(root, dir) {
+		dir, ok := ownershipEvalSymlinks(evalCache, t.Workdir)
+		if !ok || !within(root, dir) {
 			continue
 		}
 		add(firstNonEmpty(t.Name, t.ID))

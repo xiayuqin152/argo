@@ -165,12 +165,13 @@ type checkoutWatch struct {
 	notices map[string][]checkoutNotice // run → oldest first
 	// steps: the newest discard step seen per run (BG67-02); a run seen
 	// for the first time starts at its newest step, older ones are history.
-	steps map[string]time.Time
+	steps   map[string]time.Time
+	stepRev map[string]string
 }
 
 func (w *checkoutWatch) init() {
 	if w.dirs == nil {
-		w.dirs, w.tails, w.notices, w.steps = map[string]checkoutDirs{}, map[string]int64{}, map[string][]checkoutNotice{}, map[string]time.Time{}
+		w.dirs, w.tails, w.notices, w.steps, w.stepRev = map[string]checkoutDirs{}, map[string]int64{}, map[string][]checkoutNotice{}, map[string]time.Time{}, map[string]string{}
 	}
 }
 
@@ -217,6 +218,11 @@ func (w *checkoutWatch) forget(keep map[string]bool) {
 			delete(w.steps, run)
 		}
 	}
+	for run := range w.stepRev {
+		if !keep[run] {
+			delete(w.stepRev, run)
+		}
+	}
 }
 
 // newDiscards are the run's discard steps after the last call (git checkout
@@ -225,16 +231,41 @@ func (w *checkoutWatch) newDiscards(run string, agents []model.Agent) []model.En
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.init()
+	delete(w.stepRev, run)
+	return w.newDiscardsLocked(run, agents)
+}
+
+// newDiscardsRev skips scanning when rev matches the last scanned snapshot
+// revision for run. An empty rev always scans and clears any cached revision.
+func (w *checkoutWatch) newDiscardsRev(run, rev string, agents []model.Agent) []model.Entry {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.init()
+	if rev != "" && w.stepRev[run] == rev {
+		return nil
+	}
+	out := w.newDiscardsLocked(run, agents)
+	if rev != "" {
+		w.stepRev[run] = rev
+	} else {
+		delete(w.stepRev, run)
+	}
+	return out
+}
+
+func (w *checkoutWatch) newDiscardsLocked(run string, agents []model.Agent) []model.Entry {
 	mark, seen := w.steps[run]
 	newest := mark
 	var out []model.Entry
-	for _, a := range agents {
-		for _, st := range a.Steps {
+	for i := range agents {
+		steps := agents[i].Steps
+		for j := range steps {
+			st := &steps[j]
 			if st.Time.After(newest) {
 				newest = st.Time
 			}
 			if seen && st.Time.After(mark) && strings.HasPrefix(st.Text, providers.DiscardStep) {
-				out = append(out, st)
+				out = append(out, *st)
 			}
 		}
 	}
@@ -411,7 +442,7 @@ func (h *agentHub) watchCheckouts(keep map[string]bool) {
 		if len(e.snap.Agents) > 0 && e.snap.Agents[0].Cwd != "" {
 			cwd = e.snap.Agents[0].Cwd
 		}
-		discards := w.newDiscards(run, e.snap.Agents)
+		discards := w.newDiscardsRev(run, e.snap.Revision, e.snap.Agents)
 		e.mu.Unlock()
 		d, ok := w.dirsOf(cwd)
 		if !ok {
@@ -485,7 +516,11 @@ func (h *agentHub) watchCheckouts(keep map[string]bool) {
 	if len(events) == 0 {
 		return
 	}
+	runsByTop := map[string][]checkoutRun{}
 	runsOf := func(top string) []checkoutRun {
+		if cached, ok := runsByTop[top]; ok {
+			return cached
+		}
 		var out []checkoutRun
 		for _, run := range groups[top] {
 			v, err := h.s.agentSnapshot(run)
@@ -501,15 +536,21 @@ func (h *agentHub) watchCheckouts(keep map[string]bool) {
 			out = append(out, checkoutRun{m: v.Manifest, snap: v.Snapshot, agent: overlapAgent{Run: run, WS: v.Manifest.WorkspaceID, Title: title}, files: f})
 		}
 		sort.Slice(out, func(i, j int) bool { return out[i].m.ID < out[j].m.ID })
+		runsByTop[top] = out
 		return out
 	}
-	commits := []event{} // and discards: both read git
+	type bgEvent struct {
+		ev   event
+		runs []checkoutRun
+		by   *checkoutRun
+	}
+	commits := []bgEvent{} // and discards: both read git
 	for _, ev := range events {
-		runs := runsOf(ev.top)
 		if ev.kind == "discard" {
-			commits = append(commits, ev)
+			commits = append(commits, bgEvent{ev: ev})
 			continue
 		}
+		runs := runsOf(ev.top)
 		by := executor(runs, ev.entry.at)
 		var byAgent *overlapAgent
 		if by != nil {
@@ -519,7 +560,7 @@ func (h *agentHub) watchCheckouts(keep map[string]bool) {
 		switch ev.kind {
 		case "commit":
 			if by != nil {
-				commits = append(commits, ev)
+				commits = append(commits, bgEvent{ev: ev, runs: runs, by: by})
 			}
 		default:
 			n := checkoutNotice{ID: fmt.Sprintf("%s-%d-%s", ev.kind, ev.entry.at.Unix(), shortSHA(ev.entry.new)), Kind: ev.kind, At: ev.entry.at, Repo: ev.top, By: byAgent}
@@ -548,8 +589,12 @@ func (h *agentHub) watchCheckouts(keep map[string]bool) {
 	}
 	// Reading a commit's files runs git: off the poll.
 	h.s.goBG(func() {
-		for _, ev := range commits {
-			runs := runsOf(ev.top)
+		for _, item := range commits {
+			ev := item.ev
+			runs := item.runs
+			if runs == nil {
+				runs = runsOf(ev.top)
+			}
 			if ev.kind == "discard" {
 				for i := range runs {
 					if runs[i].m.ID == ev.run {
@@ -558,7 +603,7 @@ func (h *agentHub) watchCheckouts(keep map[string]bool) {
 				}
 				continue
 			}
-			by := executor(runs, ev.entry.at)
+			by := item.by
 			if by == nil {
 				continue
 			}
@@ -742,34 +787,76 @@ func discardState(ctx context.Context, top string, since time.Time, files []stri
 	for i, f := range files {
 		specs[i] = ":(literal)" + f
 	}
-	out, err := gitx.Run(ctx, top, nil, append([]string{"status", "--porcelain=v1", "-z", "--untracked-files=all", "--"}, specs...)...)
-	if err != nil {
-		return nil, nil, nil, err
+	qctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+	fail := func(e error) {
+		errOnce.Do(func() {
+			firstErr = e
+			cancel()
+		})
 	}
-	dirty = map[string]bool{}
-	toks := strings.Split(string(out), "\x00")
-	for i := 0; i < len(toks); i++ {
-		t := toks[i]
-		if len(t) < 4 {
-			continue
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		args := make([]string, 0, 5+len(specs))
+		args = append(args, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--")
+		args = append(args, specs...)
+		out, e := gitx.Run(qctx, top, nil, args...)
+		if e != nil {
+			fail(e)
+			return
 		}
-		dirty[t[3:]] = true
-		if t[0] == 'R' || t[0] == 'C' {
-			i++ // the source path follows
+		m := map[string]bool{}
+		toks := strings.Split(string(out), "\x00")
+		for i := 0; i < len(toks); i++ {
+			t := toks[i]
+			if len(t) < 4 {
+				continue
+			}
+			m[t[3:]] = true
+			if t[0] == 'R' || t[0] == 'C' {
+				i++ // the source path follows
+			}
 		}
-	}
-	out, err = gitx.Run(ctx, top, nil, append([]string{"ls-tree", "-r", "-z", "--name-only", "HEAD", "--"}, specs...)...)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	tracked = map[string]bool{}
-	for _, f := range strings.Split(string(out), "\x00") {
-		if f != "" {
-			tracked[f] = true
+		dirty = m
+	}()
+	go func() {
+		defer wg.Done()
+		args := make([]string, 0, 6+len(specs))
+		args = append(args, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--")
+		args = append(args, specs...)
+		out, e := gitx.Run(qctx, top, nil, args...)
+		if e != nil {
+			fail(e)
+			return
 		}
+		m := map[string]bool{}
+		for _, f := range strings.Split(string(out), "\x00") {
+			if f != "" {
+				m[f] = true
+			}
+		}
+		tracked = m
+	}()
+	go func() {
+		defer wg.Done()
+		c, e := committedSince(qctx, top, "HEAD", since, files)
+		if e != nil {
+			fail(e)
+			return
+		}
+		committed = c
+	}()
+	wg.Wait()
+	if firstErr != nil {
+		return nil, nil, nil, firstErr
 	}
-	committed, err = committedSince(ctx, top, "HEAD", since, files)
-	return dirty, tracked, committed, err
+	return dirty, tracked, committed, nil
 }
 
 func shortSHA(s string) string {

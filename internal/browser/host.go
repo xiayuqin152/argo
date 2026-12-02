@@ -227,13 +227,17 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	old := h.host
+	dlDirty := false
 	if old != nil {
 		old.replaced = true
-		h.detachLocked(old, "replaced", "client_unavailable")
+		dlDirty = h.detachLocked(old, "replaced", "client_unavailable")
 	}
 	h.host = hs
 	hello := h.helloLocked(hs)
 	h.mu.Unlock()
+	if dlDirty {
+		h.flushDownloads()
+	}
 	if old != nil {
 		_ = old.send(context.Background(), map[string]string{"type": "replaced", "reason": "replaced"})
 		old.conn.Close(4000, "replaced")
@@ -372,20 +376,25 @@ func (h *Hub) broadcastCatalog() {
 func (h *Hub) detachHost(hs *host, reason string) {
 	h.mu.Lock()
 	current := h.host == hs
+	dlDirty := false
 	if current {
-		h.detachLocked(hs, reason, "client_unavailable")
+		dlDirty = h.detachLocked(hs, reason, "client_unavailable")
 		h.host = nil
 	}
 	h.mu.Unlock()
+	if dlDirty {
+		h.flushDownloads()
+	}
 	if current {
 		h.publishHost()
 	}
 }
 
 // detachLocked clears the host grant and fails every owned request. The caller
-// holds h.mu; it does not send on the dead socket.
-func (h *Hub) detachLocked(hs *host, reason, code string) {
-	h.grantEndingLocked(hs)
+// holds h.mu; it does not send on the dead socket. Returns true if downloads.json
+// needs flushing outside h.mu.
+func (h *Hub) detachLocked(hs *host, reason, code string) bool {
+	dlDirty := h.grantEndingLocked(hs)
 	if hs.grant != nil {
 		hs.grant = nil
 		if hs.expiry != nil {
@@ -407,6 +416,7 @@ func (h *Hub) detachLocked(hs *host, reason, code string) {
 	default:
 		close(hs.done)
 	}
+	return dlDirty
 }
 
 func failPendingLocked(hs *host, code, msg string) {
@@ -440,9 +450,12 @@ func (h *Hub) readyTimeout(hs *host) {
 		h.mu.Unlock()
 		return
 	}
-	h.detachLocked(hs, "ready_timeout", "host_not_ready")
+	dlDirty := h.detachLocked(hs, "ready_timeout", "host_not_ready")
 	h.host = nil
 	h.mu.Unlock()
+	if dlDirty {
+		h.flushDownloads()
+	}
 	h.publishHost()
 	_ = hs.conn.Close(websocket.StatusPolicyViolation, "ready timeout")
 }
@@ -523,9 +536,10 @@ func (h *Hub) handleHost(hs *host, m hostMessage) {
 			_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": false, "token": nil, "workspace": "", "expiresAt": nil, "reason": "host_not_ready"})
 			return
 		}
+		dlDirty := false
 		if hs.grant != nil {
 			if hs.grant.workspace != m.Workspace {
-				h.grantEndingLocked(hs)
+				dlDirty = h.grantEndingLocked(hs)
 			}
 			failPendingLocked(hs, "control_revoked", "浏览器操作授权已切换")
 			if hs.expiry != nil {
@@ -540,6 +554,9 @@ func (h *Hub) handleHost(hs *host, m hostMessage) {
 		hs.expiry = h.after(grantTTL, func() { h.expireGrant(hs, token) })
 		allowed := h.endGrantRequestsLocked(func(r *grantRequest) bool { return r.host == hs && hs.grant.covers(r.ws) }, nil)
 		h.mu.Unlock()
+		if dlDirty {
+			h.flushDownloads()
+		}
 		_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": true, "token": m.Token, "workspace": m.Workspace, "expiresAt": expires.UTC().Format(time.RFC3339Nano), "reason": ""})
 		for _, r := range allowed {
 			h.cancelGrantPrompt(r, "granted")
@@ -553,10 +570,13 @@ func (h *Hub) handleHost(hs *host, m hostMessage) {
 			return
 		}
 		if !h.now().Before(hs.grant.expiresAt) {
-			h.grantEndingLocked(hs)
+			dlDirty := h.grantEndingLocked(hs)
 			clearGrantLocked(hs, "control_revoked")
 			hs.reason = "expired"
 			h.mu.Unlock()
+			if dlDirty {
+				h.flushDownloads()
+			}
 			_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": false, "token": nil, "workspace": "", "expiresAt": nil, "reason": "expired"})
 			h.publishHost()
 			return
@@ -576,10 +596,13 @@ func (h *Hub) handleHost(hs *host, m hostMessage) {
 			h.mu.Unlock()
 			return
 		}
-		h.grantEndingLocked(hs)
+		dlDirty := h.grantEndingLocked(hs)
 		clearGrantLocked(hs, "control_revoked")
 		hs.reason = m.Reason
 		h.mu.Unlock()
+		if dlDirty {
+			h.flushDownloads()
+		}
 		_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": false, "token": nil, "workspace": "", "expiresAt": nil, "reason": m.Reason})
 		h.publishHost()
 	case "state":
@@ -613,10 +636,13 @@ func (h *Hub) expireGrant(hs *host, token string) {
 		h.mu.Unlock()
 		return
 	}
-	h.grantEndingLocked(hs)
+	dlDirty := h.grantEndingLocked(hs)
 	clearGrantLocked(hs, "control_revoked")
 	hs.reason = "expired"
 	h.mu.Unlock()
+	if dlDirty {
+		h.flushDownloads()
+	}
 	_ = hs.send(context.Background(), map[string]any{"type": "grantState", "epoch": hs.epoch, "active": false, "token": nil, "workspace": "", "expiresAt": nil, "reason": "expired"})
 	h.publishHost()
 }
@@ -972,13 +998,17 @@ func (h *Hub) handleEvent(hs *host, m hostMessage) {
 		return
 	}
 	ws := t.WS
+	dlDirty := false
 	if m.Type == "download" {
 		h.auditDownloadLocked(hs, t, m)
 	}
 	if m.Type == "download" && m.Agent {
-		h.downloadEventLocked(hs, ws, id, t, m)
+		dlDirty = h.downloadEventLocked(hs, ws, id, t, m)
 	}
 	h.mu.Unlock()
+	if dlDirty {
+		h.flushDownloads()
+	}
 	out := map[string]any{"type": m.Type, "tab": id}
 	switch m.Type {
 	case "dialog":

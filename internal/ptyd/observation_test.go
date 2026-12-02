@@ -784,3 +784,130 @@ func TestObservationDoesNotReplayMutations(t *testing.T) {
 		t.Fatalf("mutation consumed observation: %v hellos=%d", err, hellos.Load())
 	}
 }
+
+func TestPrepareObserveSingleHelloAdoption(t *testing.T) {
+	var hellos atomic.Int32
+	c := observationWire(t, func(conn net.Conn) {
+		pid := 300 + int(hellos.Add(1))
+		if observationHello(conn, pid) {
+			observationReplies(conn, pid)
+		}
+	})
+	cancelWarm := c.PrepareObserve()
+	defer cancelWarm()
+
+	closeObs, err := c.Observe()
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	defer closeObs()
+
+	// Calling cancelWarm after adoption must be a no-op.
+	cancelWarm()
+
+	list, pid, err := c.ListWithPID()
+	if err != nil || pid != 301 || len(list) != 1 || list[0].ID != "301" {
+		t.Fatalf("ListWithPID after PrepareObserve: list=%v pid=%d err=%v", list, pid, err)
+	}
+	if n := hellos.Load(); n != 1 {
+		t.Fatalf("PrepareObserve + Observe sent %d hellos, want 1", n)
+	}
+}
+
+func TestPrepareObserveUnusedCleanup(t *testing.T) {
+	accepted := make(chan struct{})
+	closed := make(chan struct{})
+	c := observationWire(t, func(conn net.Conn) {
+		defer close(closed)
+		if !observationHello(conn, 401) {
+			return
+		}
+		close(accepted)
+		ReadFrame(conn)
+	})
+	cancelWarm := c.PrepareObserve()
+	select {
+	case <-accepted:
+	case <-time.After(time.Second):
+		cancelWarm()
+		t.Fatal("PrepareObserve did not connect")
+	}
+	cancelWarm()
+	cancelWarm() // idempotent
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("unused warm connection was not closed by cancel")
+	}
+}
+
+func TestPrepareObserveEagerErrorPropagation(t *testing.T) {
+	wantErr := errors.New("spawn boom")
+	var spawns atomic.Int32
+	c := &Client{
+		Socket: filepath.Join(shortTemp(t), "missing.sock"),
+		Spawn: func() error {
+			spawns.Add(1)
+			return wantErr
+		},
+	}
+	cancelWarm := c.PrepareObserve()
+	defer cancelWarm()
+
+	closeObs, err := c.Observe()
+	if err == nil || !errors.Is(err, wantErr) {
+		if closeObs != nil {
+			closeObs()
+		}
+		t.Fatalf("Observe err = %v, want %v", err, wantErr)
+	}
+	if n := spawns.Load(); n != 1 {
+		t.Fatalf("spawns = %d, want 1 (error should propagate without retry)", n)
+	}
+	if c.observationSession() != nil {
+		t.Fatal("failed Observe retained observation owner")
+	}
+}
+
+func TestPrepareObserveSocketMutationFallback(t *testing.T) {
+	acceptedA := make(chan struct{})
+	closedA := make(chan struct{})
+	a := observationWire(t, func(conn net.Conn) {
+		defer close(closedA)
+		if !observationHello(conn, 501) {
+			return
+		}
+		close(acceptedA)
+		ReadFrame(conn)
+	})
+	b := observationWire(t, func(conn net.Conn) {
+		if observationHello(conn, 502) {
+			observationReplies(conn, 502)
+		}
+	})
+
+	cancelWarm := a.PrepareObserve()
+	defer cancelWarm()
+	select {
+	case <-acceptedA:
+	case <-time.After(time.Second):
+		t.Fatal("PrepareObserve did not connect to original socket")
+	}
+
+	a.Socket = b.Socket
+	closeObs, err := a.Observe()
+	if err != nil {
+		t.Fatalf("Observe on mutated socket: %v", err)
+	}
+	defer closeObs()
+
+	select {
+	case <-closedA:
+	case <-time.After(time.Second):
+		t.Fatal("stale warm connection on old socket was not closed")
+	}
+	list, pid, err := a.ListWithPID()
+	if err != nil || pid != 502 || len(list) != 1 || list[0].ID != "502" {
+		t.Fatalf("Observe did not fall back to new socket: list=%v pid=%d err=%v", list, pid, err)
+	}
+}

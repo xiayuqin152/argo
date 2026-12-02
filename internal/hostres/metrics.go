@@ -2,10 +2,12 @@ package hostres
 
 import (
 	"log"
+	"math"
 	"net/http"
 	"runtime"
 	"strconv"
 	"time"
+	"unsafe"
 )
 
 // Machine monitor (U164/D71): CPU busy and I/O wait, load, memory, the root
@@ -133,26 +135,27 @@ func (r *ring) after(since time.Time) []Point {
 	return out
 }
 
-// sampleAt reads counters and gauges once and computes rates against base
-// (nil: no rates).
-func (m *Module) sampleAt(now time.Time, base *counters) (Point, counters, error) {
+// sampleAtWithDisks reads counters and gauges once, returning the disks and
+// disk problems read during the sample so callers do not re-stat them on fresh
+// readings.
+func (m *Module) sampleAtWithDisks(now time.Time, base *counters) (Point, counters, []Disk, []string, error) {
 	load, err := readLoad(m.o.Proc)
 	if err != nil {
-		return Point{}, counters{}, err
+		return Point{}, counters{}, nil, nil, err
 	}
 	load.CPUs = m.o.CPUs()
 	mem, err := readMemory(m.o.Proc)
 	if err != nil {
-		return Point{}, counters{}, err
+		return Point{}, counters{}, nil, nil, err
 	}
-	disks, _, err := m.disks()
+	disks, problems, err := m.disks()
 	if err != nil {
-		return Point{}, counters{}, err
+		return Point{}, counters{}, nil, nil, err
 	}
 	disk := disks[0] // the history follows the disk with the least room
 	c, err := m.read()
 	if err != nil {
-		return Point{}, counters{}, err
+		return Point{}, counters{}, nil, nil, err
 	}
 	c.at = now
 	p := Point{
@@ -163,7 +166,14 @@ func (m *Module) sampleAt(now time.Time, base *counters) (Point, counters, error
 	if base != nil {
 		fillRates(&p, *base, c)
 	}
-	return p, c, nil
+	return p, c, disks, problems, nil
+}
+
+// sampleAt reads counters and gauges once and computes rates against base
+// (nil: no rates).
+func (m *Module) sampleAt(now time.Time, base *counters) (Point, counters, error) {
+	p, c, _, _, err := m.sampleAtWithDisks(now, base)
+	return p, c, err
 }
 
 // fillRates sets every rate both readings support. A counter that went
@@ -212,8 +222,27 @@ func clamp(v float64) float64 {
 }
 
 func round(v float64, digits int) float64 {
-	s := strconv.FormatFloat(v, 'f', digits, 64)
-	r, _ := strconv.ParseFloat(s, 64)
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return v
+	}
+	var scale float64
+	switch digits {
+	case 0:
+		scale = 1
+	case 1:
+		scale = 10
+	case 2:
+		scale = 100
+	}
+	if scale != 0 && math.Abs(v) < (1<<52)/scale {
+		if scale == 1 {
+			return math.RoundToEven(v)
+		}
+		return math.RoundToEven(v*scale) / scale
+	}
+	var buf [64]byte
+	b := strconv.AppendFloat(buf[:0], v, 'f', digits, 64)
+	r, _ := strconv.ParseFloat(unsafe.String(unsafe.SliceData(b), len(b)), 64)
 	return r
 }
 
@@ -244,17 +273,17 @@ func (m *Module) rememberLocked(c counters) {
 	m.recent[0], m.recent[1] = m.recent[1], &c
 }
 
-// Current returns the reading of right now, reusing one taken within
-// currentReuse. Its rates are measured since the newest earlier reading that
-// is at least minSpan old (the previous poll, or the minute point).
-func (m *Module) Current() (Point, error) {
+// currentWithDisks returns the reading of right now along with the disks read
+// on a fresh sample. On a currentReuse hit, disks is nil so callers fetch disks
+// independently without sharing mutable slices across concurrent callers.
+func (m *Module) currentWithDisks() (Point, []Disk, []string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.o.Now()
 	// A reading without rates (no baseline yet) is never reused: the next
 	// request a second later can already measure them.
 	if c := m.current; c != nil && c.SpanSec > 0 && now.Sub(c.At) >= 0 && now.Sub(c.At) < currentReuse {
-		return *c, nil
+		return *c, nil, nil, nil
 	}
 	var base *counters
 	for i := len(m.recent) - 1; i >= 0; i-- {
@@ -263,26 +292,36 @@ func (m *Module) Current() (Point, error) {
 			break
 		}
 	}
-	p, c, err := m.sampleAt(now, base)
+	p, c, disks, problems, err := m.sampleAtWithDisks(now, base)
 	if err != nil {
-		return Point{}, err
+		return Point{}, nil, nil, err
 	}
 	m.current = &p
 	m.rememberLocked(c)
-	return p, nil
+	return p, disks, problems, nil
+}
+
+// Current returns the reading of right now, reusing one taken within
+// currentReuse. Its rates are measured since the newest earlier reading that
+// is at least minSpan old (the previous poll, or the minute point).
+func (m *Module) Current() (Point, error) {
+	p, _, _, err := m.currentWithDisks()
+	return p, err
 }
 
 // Metrics returns the current reading and the history points after since
 // (the zero time: all of them), one per step (the interval: the points as
 // taken; longer: bucket means with the bucket's largest readings in Max).
 func (m *Module) Metrics(since time.Time, step time.Duration) (Metrics, error) {
-	cur, err := m.Current()
+	cur, disks, problems, err := m.currentWithDisks()
 	if err != nil {
 		return Metrics{}, err
 	}
-	disks, problems, err := m.disks()
-	if err != nil {
-		return Metrics{}, err
+	if disks == nil {
+		disks, problems, err = m.disks()
+		if err != nil {
+			return Metrics{}, err
+		}
 	}
 	host, _ := m.o.Hostname()
 	m.mu.Lock()
@@ -393,79 +432,149 @@ func aggregate(points []Point, step, interval time.Duration) []Point {
 	if step <= interval || len(points) == 0 {
 		return points
 	}
-	out := []Point{}
-	var bucket []Point
-	var end time.Time
-	emit := func() {
-		if len(bucket) > 0 {
-			out = append(out, mergeBucket(bucket, end))
+	capHint := len(points)
+	if interval > 0 {
+		if perBucket := int(step / interval); perBucket > 1 {
+			capHint = len(points)/perBucket + 1
 		}
-		bucket = nil
 	}
-	for _, p := range points {
-		e := p.At.Add(-time.Nanosecond).Truncate(step).Add(step)
+	out := make([]Point, 0, capHint)
+	bucketStart := 0
+	end := points[0].At.Add(-time.Nanosecond).Truncate(step).Add(step)
+	for i := 1; i < len(points); i++ {
+		e := points[i].At.Add(-time.Nanosecond).Truncate(step).Add(step)
 		if !e.Equal(end) {
-			emit()
+			out = append(out, mergeBucket(points[bucketStart:i], end))
+			bucketStart = i
 			end = e
 		}
-		bucket = append(bucket, p)
 	}
-	emit()
+	out = append(out, mergeBucket(points[bucketStart:], end))
 	return out
 }
 
 func mergeBucket(ps []Point, end time.Time) Point {
-	mean := func(get func(Point) *float64) *float64 {
-		var sum float64
-		n := 0
-		for _, p := range ps {
-			if v := get(p); v != nil {
-				sum += *v
-				n++
+	var (
+		cpuSum, ioWaitSum                       float64
+		cpuN, ioWaitN                           int
+		loadOneSum, loadFiveSum, loadFifteenSum float64
+		memUsedSum, memPctSum                   float64
+		netInSum, netOutSum                     float64
+		netInN, netOutN                         int
+		diskReadSum, diskWriteSum               float64
+		diskReadN, diskWriteN                   int
+		diskReadOpsSum, diskWriteOpsSum         float64
+		diskReadOpsN, diskWriteOpsN             int
+		maxCPU, maxNetIn, maxNetOut             *float64
+		maxMemUsed                              uint64
+		busiest                                 = -1.0
+		top                                     []TopUse
+	)
+	for i := range ps {
+		p := &ps[i]
+		if p.CPU != nil {
+			v := *p.CPU
+			cpuSum += v
+			cpuN++
+			if maxCPU == nil || v > *maxCPU {
+				maxCPU = p.CPU
+			}
+			// The bucket names the users of its busiest minute.
+			if v > busiest && len(p.Top) > 0 {
+				busiest, top = v, p.Top
 			}
 		}
-		if n == 0 {
-			return nil
+		if p.IOWait != nil {
+			ioWaitSum += *p.IOWait
+			ioWaitN++
 		}
-		return ptr(round(sum/float64(n), 1))
-	}
-	top := func(get func(Point) *float64) *float64 {
-		var best *float64
-		for _, p := range ps {
-			if v := get(p); v != nil && (best == nil || *v > *best) {
-				best = v
+		loadOneSum += p.Load.One
+		loadFiveSum += p.Load.Five
+		loadFifteenSum += p.Load.Fifteen
+		memUsedSum += float64(p.MemUsed)
+		memPctSum += p.MemPercent
+		if p.MemUsed > maxMemUsed {
+			maxMemUsed = p.MemUsed
+		}
+		if p.NetIn != nil {
+			netInSum += *p.NetIn
+			netInN++
+			if maxNetIn == nil || *p.NetIn > *maxNetIn {
+				maxNetIn = p.NetIn
 			}
 		}
-		return best
-	}
-	fmean := func(get func(Point) float64) float64 {
-		var sum float64
-		for _, p := range ps {
-			sum += get(p)
+		if p.NetOut != nil {
+			netOutSum += *p.NetOut
+			netOutN++
+			if maxNetOut == nil || *p.NetOut > *maxNetOut {
+				maxNetOut = p.NetOut
+			}
 		}
-		return sum / float64(len(ps))
+		if p.DiskRead != nil {
+			diskReadSum += *p.DiskRead
+			diskReadN++
+		}
+		if p.DiskWrite != nil {
+			diskWriteSum += *p.DiskWrite
+			diskWriteN++
+		}
+		if p.DiskReadOps != nil {
+			diskReadOpsSum += *p.DiskReadOps
+			diskReadOpsN++
+		}
+		if p.DiskWriteOps != nil {
+			diskWriteOpsSum += *p.DiskWriteOps
+			diskWriteOpsN++
+		}
 	}
-	last := ps[len(ps)-1]
+	n := float64(len(ps))
+	last := &ps[len(ps)-1]
 	out := Point{
-		At: end, SpanSec: round(float64(len(ps))*last.SpanSec, 1),
-		CPU: mean(func(p Point) *float64 { return p.CPU }), IOWait: mean(func(p Point) *float64 { return p.IOWait }),
-		Load: Load{One: round(fmean(func(p Point) float64 { return p.Load.One }), 2), Five: round(fmean(func(p Point) float64 { return p.Load.Five }), 2),
-			Fifteen: round(fmean(func(p Point) float64 { return p.Load.Fifteen }), 2), CPUs: last.Load.CPUs},
-		MemUsed: uint64(fmean(func(p Point) float64 { return float64(p.MemUsed) })), MemTotal: last.MemTotal,
-		MemPercent: round(fmean(func(p Point) float64 { return p.MemPercent }), 1),
-		DiskUsed:   last.DiskUsed, DiskTotal: last.DiskTotal, DiskPercent: last.DiskPercent,
-		NetIn: mean(func(p Point) *float64 { return p.NetIn }), NetOut: mean(func(p Point) *float64 { return p.NetOut }),
-		DiskRead: mean(func(p Point) *float64 { return p.DiskRead }), DiskWrite: mean(func(p Point) *float64 { return p.DiskWrite }),
-		DiskReadOps: mean(func(p Point) *float64 { return p.DiskReadOps }), DiskWriteOps: mean(func(p Point) *float64 { return p.DiskWriteOps }),
-		Max: &PointMax{CPU: top(func(p Point) *float64 { return p.CPU }), NetIn: top(func(p Point) *float64 { return p.NetIn }), NetOut: top(func(p Point) *float64 { return p.NetOut })},
+		At:      end,
+		SpanSec: round(n*last.SpanSec, 1),
+		Load: Load{
+			One:     round(loadOneSum/n, 2),
+			Five:    round(loadFiveSum/n, 2),
+			Fifteen: round(loadFifteenSum/n, 2),
+			CPUs:    last.Load.CPUs,
+		},
+		MemUsed:     uint64(memUsedSum / n),
+		MemTotal:    last.MemTotal,
+		MemPercent:  round(memPctSum/n, 1),
+		DiskUsed:    last.DiskUsed,
+		DiskTotal:   last.DiskTotal,
+		DiskPercent: last.DiskPercent,
+		Max: &PointMax{
+			CPU:     maxCPU,
+			MemUsed: maxMemUsed,
+			NetIn:   maxNetIn,
+			NetOut:  maxNetOut,
+		},
+		Top: top,
 	}
-	busiest := -1.0
-	for _, p := range ps {
-		out.Max.MemUsed = max(out.Max.MemUsed, p.MemUsed)
-		// The bucket names the users of its busiest minute.
-		if p.CPU != nil && *p.CPU > busiest && len(p.Top) > 0 {
-			busiest, out.Top = *p.CPU, p.Top
-		}
+	if cpuN > 0 {
+		out.CPU = ptr(round(cpuSum/float64(cpuN), 1))
+	}
+	if ioWaitN > 0 {
+		out.IOWait = ptr(round(ioWaitSum/float64(ioWaitN), 1))
+	}
+	if netInN > 0 {
+		out.NetIn = ptr(round(netInSum/float64(netInN), 1))
+	}
+	if netOutN > 0 {
+		out.NetOut = ptr(round(netOutSum/float64(netOutN), 1))
+	}
+	if diskReadN > 0 {
+		out.DiskRead = ptr(round(diskReadSum/float64(diskReadN), 1))
+	}
+	if diskWriteN > 0 {
+		out.DiskWrite = ptr(round(diskWriteSum/float64(diskWriteN), 1))
+	}
+	if diskReadOpsN > 0 {
+		out.DiskReadOps = ptr(round(diskReadOpsSum/float64(diskReadOpsN), 1))
+	}
+	if diskWriteOpsN > 0 {
+		out.DiskWriteOps = ptr(round(diskWriteOpsSum/float64(diskWriteOpsN), 1))
 	}
 	return out
 }

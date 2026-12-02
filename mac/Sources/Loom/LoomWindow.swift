@@ -167,7 +167,6 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         window.tabbingMode = .disallowed
         artifacts = ArtifactPreviewController(page: webView)
         super.init(window: window)
-        installBootstrapScript()
 
         userContentController.add(WeakMessageHandler(self), name: "loom")
         userContentController.addScriptMessageHandler(WeakApprovalMessageHandler(self), contentWorld: .page, name: "loomApproval")
@@ -966,19 +965,20 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         // knows go in before the page's first script, so the first paint already
         // lists every host with its state.
         let saved = HostStore.shared.hosts.map(\.id)
+        let layoutBundle = layoutStore.bootstrapBundle(hostIDs: saved)
         let script = WKUserScript(
             source: HostLayoutBootstrap.script(
                 hostID: hostID,
-                hostLayouts: layoutStore.bootstrapJSONs(hostIDs: saved),
+                hostLayouts: layoutBundle.layouts,
                 hostsJSON: NativeBridge.hostsJSON(HostSessionCenter.shared.hostRows()),
                 linksJSON: NativeBridge.linksJSON(bound.values.map(\.linkSnapshot)),
                 titlebarHeight: Int(Self.titlebarHeight),
                 titlebarLeftInset: Int(Self.titlebarLeftInset),
                 build: Self.shellBuild,
                 caps: ShellCapability.all,
-                layoutState: layoutStore.fileState(hostID: hostID),
+                layoutState: layoutBundle.states[hostID] ?? layoutStore.fileState(hostID: hostID),
                 pageStateJSON: pageStateStore.bootstrapJSON(hostID: hostID),
-                layoutStates: Dictionary(uniqueKeysWithValues: saved.map { ($0, layoutStore.fileState(hostID: $0)) })),
+                layoutStates: layoutBundle.states),
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true)
         userContentController.addUserScript(script)
@@ -1186,7 +1186,26 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         guard !closed else { return }
         // Wait for the page's own boot (workspace and context read) before a
         // command that needs a context; bounded so a broken page answers.
-        let boot = "for (let i = 0; i < 150 && document.documentElement.dataset.ready !== '1'; i++) await new Promise((r) => setTimeout(r, 100));"
+        let boot = """
+        if (document.documentElement.dataset.ready !== '1') {
+            await new Promise((resolve) => {
+                let done = false;
+                const finish = () => {
+                    if (done) return;
+                    done = true;
+                    clearTimeout(timer);
+                    observer.disconnect();
+                    resolve();
+                };
+                const observer = new MutationObserver(() => {
+                    if (document.documentElement.dataset.ready === '1') finish();
+                });
+                const timer = setTimeout(finish, 15000);
+                observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-ready'] });
+                if (document.documentElement.dataset.ready === '1') finish();
+            });
+        }
+        """
         let js: String
         let args: [String: Any]
         switch call {

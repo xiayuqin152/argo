@@ -4,11 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	pathpkg "path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 	"unicode"
 
 	"loom/internal/agent/model"
@@ -131,26 +134,104 @@ func ProfilesFromCatalog(list []ProfileInfo) []model.Profile {
 	return out
 }
 
+var configuredProfilesCache struct {
+	sync.RWMutex
+	path     string
+	stamp    string
+	profiles []model.Profile
+}
+
+func cloneProfiles(src []model.Profile) []model.Profile {
+	if src == nil {
+		return nil
+	}
+	out := make([]model.Profile, len(src))
+	for i, p := range src {
+		p.Args = slices.Clone(p.Args)
+		p.Models = slices.Clone(p.Models)
+		p.FallbackModels = slices.Clone(p.FallbackModels)
+		out[i] = p
+	}
+	return out
+}
+
+func profileClearConfiguredCache(path string) {
+	configuredProfilesCache.Lock()
+	if configuredProfilesCache.path == path {
+		configuredProfilesCache.path = ""
+		configuredProfilesCache.stamp = ""
+		configuredProfilesCache.profiles = nil
+	}
+	configuredProfilesCache.Unlock()
+}
+
+func profileConfigStable(info os.FileInfo, now time.Time) bool {
+	return info.Mode().IsRegular() &&
+		now.Sub(info.ModTime()) >= taskLimitsStatStableAge &&
+		now.Sub(taskMetaCtime(info)) >= taskLimitsStatStableAge
+}
+
 func configuredProfiles() ([]model.Profile, error) {
 	path, err := ConfigPath()
 	if err != nil {
 		return nil, err
 	}
-	b, err := os.ReadFile(path)
+	info, statErr := os.Stat(path)
+	if os.IsNotExist(statErr) {
+		profileClearConfiguredCache(path)
+		return nil, nil
+	}
+	now := time.Now()
+	if statErr == nil && profileConfigStable(info, now) {
+		stamp := taskFileStamp(info)
+		configuredProfilesCache.RLock()
+		if configuredProfilesCache.path == path && configuredProfilesCache.stamp == stamp {
+			cloned := cloneProfiles(configuredProfilesCache.profiles)
+			configuredProfilesCache.RUnlock()
+			return cloned, nil
+		}
+		configuredProfilesCache.RUnlock()
+	} else {
+		profileClearConfiguredCache(path)
+	}
+
+	f, err := os.Open(path)
 	if os.IsNotExist(err) {
+		profileClearConfiguredCache(path)
 		return nil, nil
 	}
 	if err != nil {
+		profileClearConfiguredCache(path)
 		return nil, err
+	}
+	fdInfo, fdStatErr := f.Stat()
+	fdNow := time.Now()
+	b, readErr := io.ReadAll(f)
+	f.Close()
+	if readErr != nil {
+		profileClearConfiguredCache(path)
+		return nil, readErr
 	}
 	var cfg struct {
 		Profiles []model.Profile `json:"profiles"`
 	}
 	if err := json.Unmarshal(b, &cfg); err != nil {
+		profileClearConfiguredCache(path)
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
 	if err := validateProfiles(cfg.Profiles); err != nil {
+		profileClearConfiguredCache(path)
 		return nil, err
+	}
+	if fdStatErr == nil && profileConfigStable(fdInfo, fdNow) {
+		stamp := taskFileStamp(fdInfo)
+		configuredProfilesCache.Lock()
+		configuredProfilesCache.path = path
+		configuredProfilesCache.stamp = stamp
+		configuredProfilesCache.profiles = cloneProfiles(cfg.Profiles)
+		configuredProfilesCache.Unlock()
+	} else {
+		profileClearConfiguredCache(path)
 	}
 	return cfg.Profiles, nil
 }
@@ -550,16 +631,40 @@ func profileIndex(list []model.Profile, p model.Profile) int {
 // matchCLI finds the unused detected CLI a configured command names: its
 // file name, its path, or a path resolving to the same file.
 func matchCLI(detected []CLI, used []bool, command string) int {
-	real := ""
-	if path, err := resolveCommand(command); err == nil {
-		real, _ = filepath.EvalSymlinks(path)
-	}
+	direct := -1
+	hasEarlierReal := false
 	for i, d := range detected {
-		if !used[i] && (d.Command == command || d.Path == command || real != "" && d.real == real) {
-			return i
+		if used[i] {
+			continue
+		}
+		if d.Command == command || d.Path == command {
+			if d.real != "" || !hasEarlierReal {
+				return i
+			}
+			direct = i
+			break
+		}
+		if d.real != "" {
+			hasEarlierReal = true
 		}
 	}
-	return -1
+	if !hasEarlierReal {
+		return direct
+	}
+	limit := len(detected)
+	if direct >= 0 {
+		limit = direct
+	}
+	if path, err := resolveCommand(command); err == nil {
+		if real, err := filepath.EvalSymlinks(path); err == nil && real != "" {
+			for i := 0; i < limit; i++ {
+				if !used[i] && detected[i].real == real {
+					return i
+				}
+			}
+		}
+	}
+	return direct
 }
 
 // Executable is the file a profile starts: its detected path while it is

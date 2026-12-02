@@ -57,4 +57,12 @@ final class CacheSoonTests: XCTestCase {
         XCTAssertEqual(agent.cacheTTLSeconds, 300)
     }
 
+    func testDateHandlesTimezoneOffsetsAndCutoffWithFraction() throws {
+        let utc = try XCTUnwrap(CacheSoon.date("2026-11-06T10:00:00.250Z"))
+        let offset = try XCTUnwrap(CacheSoon.date("2026-11-06T18:00:00.250+08:00"))
+        XCTAssertEqual(utc.timeIntervalSince1970, offset.timeIntervalSince1970, accuracy: 1e-6)
+        XCTAssertNil(CacheSoon.date("2000-01-01T00:00:00.500Z"))
+        XCTAssertNotNil(CacheSoon.date("1999-12-31T23:59:59-01:00"))
+    }
+
 }

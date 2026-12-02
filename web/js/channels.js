@@ -234,7 +234,8 @@ export function channelsItem() {
 // popover and the settings renderer on the same current state.
 export function channelStatus() {
   combinedIndicator = true;
-  channelsItem();
+  if (!item) channelsItem();
+  else if (host !== activeHostID()) void refresh();
   return channelSummaryOf();
 }
 export function channelPanel() {

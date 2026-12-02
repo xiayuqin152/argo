@@ -135,3 +135,72 @@ test('the viewer module exports the one entry both runtimes mount', () => {
   assert.equal(typeof view.createImageDiff, 'function');
   assert.equal(typeof coreExt.sniffMime, 'function');
 });
+
+test('diffRows matches reference compositing across all 256 alpha values, white parity, partial alpha, and buffer aliasing', () => {
+  const refComposite = (data, i) => {
+    const alpha = data[i + 3] / 255;
+    return [
+      Math.round(data[i] * alpha + 255 * (1 - alpha)),
+      Math.round(data[i + 1] * alpha + 255 * (1 - alpha)),
+      Math.round(data[i + 2] * alpha + 255 * (1 - alpha)),
+    ];
+  };
+  const refDiffRows = (before, after, out) => {
+    let changed = 0;
+    for (let i = 0; i < out.length; i += 4) {
+      const a = refComposite(before, i), b = refComposite(after, i);
+      if (a[0] !== b[0] || a[1] !== b[1] || a[2] !== b[2]) {
+        out[i] = 255; out[i + 1] = 77; out[i + 2] = 109; out[i + 3] = 255;
+        changed++;
+      } else {
+        const grey = Math.round(b[0] * 0.2126 + b[1] * 0.7152 + b[2] * 0.0722);
+        out[i] = grey; out[i + 1] = grey; out[i + 2] = grey; out[i + 3] = 80;
+      }
+    }
+    return changed;
+  };
+
+  // 1. All 256 alpha values 0..255 with varying RGB channels (unchanged and changed).
+  const count = 256 * 2;
+  const before = new Uint8ClampedArray(count * 4);
+  const after = new Uint8ClampedArray(count * 4);
+  for (let a = 0; a < 256; a++) {
+    const r = (a * 37) & 255, g = (a * 73 + 11) & 255, b = (a * 131 + 29) & 255;
+    const sameIdx = a * 4;
+    before[sameIdx] = r; before[sameIdx + 1] = g; before[sameIdx + 2] = b; before[sameIdx + 3] = a;
+    after[sameIdx] = r; after[sameIdx + 1] = g; after[sameIdx + 2] = b; after[sameIdx + 3] = a;
+
+    const diffIdx = (256 + a) * 4;
+    before[diffIdx] = r; before[diffIdx + 1] = g; before[diffIdx + 2] = b; before[diffIdx + 3] = a;
+    after[diffIdx] = (r + 17) & 255; after[diffIdx + 1] = (g + 41) & 255; after[diffIdx + 2] = (b + 89) & 255; after[diffIdx + 3] = 255 - a;
+  }
+  const actual = new Uint8ClampedArray(before.length);
+  const expected = new Uint8ClampedArray(before.length);
+  assert.equal(core.diffRows(before, after, actual), refDiffRows(before, after, expected));
+  assert.deepEqual(actual, expected);
+
+  // 2. Transparent (alpha=0) vs opaque white ([255, 255, 255, 255]) treated as unchanged white grey.
+  const tVsWBefore = new Uint8ClampedArray([12, 34, 56, 0, 255, 255, 255, 255]);
+  const tVsWAfter = new Uint8ClampedArray([255, 255, 255, 255, 98, 76, 54, 0]);
+  const tVsWOut = new Uint8ClampedArray(8);
+  assert.equal(core.diffRows(tVsWBefore, tVsWAfter, tVsWOut), 0);
+  assert.deepEqual([...tVsWOut], [255, 255, 255, 80, 255, 255, 255, 80]);
+
+  // 3. Partial-alpha pixels compositing to the same white-backed RGB vs different RGB.
+  // [0, 0, 0, 128] over white => round(0 + 255 * 127/255) = 127; opaque [127, 127, 127, 255] => 127.
+  const partialBefore = new Uint8ClampedArray([0, 0, 0, 128, 0, 0, 0, 128]);
+  const partialAfter = new Uint8ClampedArray([127, 127, 127, 255, 128, 127, 127, 255]);
+  const partialOut = new Uint8ClampedArray(8);
+  const partialRef = new Uint8ClampedArray(8);
+  assert.equal(core.diffRows(partialBefore, partialAfter, partialOut), 1);
+  assert.equal(refDiffRows(partialBefore, partialAfter, partialRef), 1);
+  assert.deepEqual(partialOut, partialRef);
+
+  // 4. Buffer aliasing: out === before and out === after produce exact results.
+  const aliasA = new Uint8ClampedArray(before);
+  const aliasB = new Uint8ClampedArray(after);
+  assert.equal(core.diffRows(aliasA, after, aliasA), refDiffRows(before, after, expected));
+  assert.deepEqual(aliasA, expected);
+  assert.equal(core.diffRows(before, aliasB, aliasB), refDiffRows(before, after, expected));
+  assert.deepEqual(aliasB, expected);
+});

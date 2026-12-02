@@ -80,6 +80,17 @@ struct BrowserDownloadNotice {
 @MainActor
 final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate {
     static let agentWorld = WKContentWorld.world(name: "loom-agent")
+    private static let isoFormatter = ISO8601DateFormatter()
+
+    private struct HostPushKey: Equatable {
+        let ws: String
+        let connected: Bool
+        let ready: Bool
+        let available: Bool
+        let leaseActive: Bool
+        let leaseWorkspace: String
+        let reason: String
+    }
 
     let hostID: UUID
     private unowned let page: WKWebView
@@ -146,6 +157,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var downloads: BrowserDownloads?
     private var inputMonitor: Any?
+    private var pointerMonitor: Any?
+    private var lastPointerMoveUse: Double = 0
+    private var lastScrollUse: Double = 0
     /// UD-04: how long the user has left the tabs they took over alone, and
     /// the check that hands them back (runs only while a tab is taken over).
     private var takeoverIdle = BrowserTakeoverIdle()
@@ -213,8 +227,13 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var sleepCovers: [String: BrowserSnapshotView] = [:]
     private let sleepSettings = BrowserSleepSettings()
     private let darkMode = BrowserDarkModeController()
+    private var lastHostPushed: HostPushKey?
+    private var lastSleepingPushed: (ws: String, ids: [String])?
 
     private var visibleWorkspace: String { panes.visibleWorkspace ?? "" }
+    private var effectiveWorkspace: String {
+        visibleWorkspace.isEmpty ? (catalog.active.keys.sorted().first ?? catalog.tabs.first?.ws ?? "") : visibleWorkspace
+    }
 
     var onState: ((String, BrowserTabState) -> Void)?
     var onUserClose: ((String, String) -> Void)?
@@ -451,7 +470,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             try await upload(notice, file, tab.ws)
         })
         guard inputMonitor == nil else { return }
-        inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .scrollWheel, .mouseMoved, .leftMouseDragged, .magnify]) { [weak self] event in
+        inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) { [weak self] event in
             self?.noticeUserInput(event)
             return event
         }
@@ -533,6 +552,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         _ = pendingOpens.abandonAll()
         if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
         inputMonitor = nil
+        if let pointerMonitor { NSEvent.removeMonitor(pointerMonitor) }
+        pointerMonitor = nil
+        lastSleepingPushed = nil
+        lastHostPushed = nil
         takeoverTimer?.invalidate(); takeoverTimer = nil
         sleepTimer?.invalidate(); sleepTimer = nil
         for observer in lifecycleObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
@@ -605,7 +628,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             takeoverIdle.forget(source.id)
             idleReported.remove(source.id)
         }
-        for source in next.tabs where catalog.tab(source.id)?.ws != nil && catalog.tab(source.id)?.ws != source.ws {
+        var oldWSByID: [String: String] = [:]
+        oldWSByID.reserveCapacity(catalog.tabs.count)
+        for t in catalog.tabs { oldWSByID[t.id] = t.ws }
+        for source in next.tabs where oldWSByID[source.id] != nil && oldWSByID[source.id] != source.ws {
             history.clear(source.id)
         }
         let incoming = Set(next.tabs.map(\.id))
@@ -616,8 +642,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             catalogSeeded = true
             restoredTabs = incoming
         }
+        var droppedView = false
         for id in Array(views.keys) where !incoming.contains(id) && !pendingOpens.contains(id) || groupClosures.contains(id) {
-            if let view = views.removeValue(forKey: id) { drop(view) }
+            if let view = views.removeValue(forKey: id) {
+                drop(view)
+                droppedView = true
+            }
             lastState[id] = nil
             stateSeq[id] = nil
             pendingClose.remove(id)
@@ -639,6 +669,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             stateCoalescer.forget(tab: id)
         }
         var merged: [BrowserTab] = []
+        merged.reserveCapacity(next.tabs.count)
         for source in next.tabs {
             var tab = source
             if let live = lastState[tab.id] {
@@ -657,11 +688,14 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             }
             merged.append(tab)
         }
+        let membershipChanged = oldWSByID.count != merged.count || merged.contains { oldWSByID[$0.id] != $0.ws }
         catalog = BrowserCatalog(revision: next.revision, tabs: merged, active: next.active, current: next.current, groups: next.groups)
         for tab in merged { _ = pendingOpens.commit(tab.id) }
         pushTabs()
-        for tab in merged where !history.list(tab.id).isEmpty { pushHistory(tab.id) }
-        layout()
+        for tab in merged where (epochChanged || oldWSByID[tab.id] != tab.ws) && !history.list(tab.id).isEmpty {
+            pushHistory(tab.id)
+        }
+        if epochChanged || droppedView || membershipChanged { layout() }
         return true
     }
 
@@ -671,6 +705,29 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     func setHostState(connected: Bool, ready: Bool, grant: BrowserGrant?, reason: String) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let oldGrant = self.grant
+        let oldLeaseActive = oldGrant?.isActive(epoch: epoch, workspace: oldGrant?.workspace ?? "", now: now) ?? false
+        let newLeaseActive = grant?.isActive(epoch: epoch, workspace: grant?.workspace ?? "", now: now) ?? false
+        let grantUnchanged = oldGrant?.epoch == grant?.epoch
+            && oldGrant?.token == grant?.token
+            && oldGrant?.workspace == grant?.workspace
+            && oldLeaseActive == newLeaseActive
+        if connected == hostConnected && ready == hostReady && grantUnchanged {
+            // Always update self.grant so expiresAtUptime stays fresh on 5s heartbeat acks.
+            self.grant = grant
+            let ws = effectiveWorkspace
+            if !ws.isEmpty {
+                let availability = BrowserHostAvailability(displayedWorkspace: ws, grant: grant, epoch: epoch, now: now)
+                let key = HostPushKey(
+                    ws: ws, connected: connected, ready: ready,
+                    available: availability.available, leaseActive: availability.leaseActive,
+                    leaseWorkspace: availability.leaseWorkspace, reason: reason
+                )
+                if key != lastHostPushed { pushHost(reason: reason) }
+            }
+            return
+        }
         let becameReady = ready && !hostReady
         let revoked = self.grant != nil && grant == nil
         hostConnected = connected
@@ -701,9 +758,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     private func pushHost(reason: String) {
-        let ws = visibleWorkspace.isEmpty
-            ? (catalog.active.keys.sorted().first ?? catalog.tabs.first?.ws ?? "")
-            : visibleWorkspace
+        let ws = effectiveWorkspace
         guard !ws.isEmpty else { return }
         let now = DispatchTime.now().uptimeNanoseconds
         let availability = BrowserHostAvailability(displayedWorkspace: ws, grant: grant,
@@ -711,8 +766,13 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         var leaseExpiresAt: Any = NSNull()
         if availability.leaseActive, let grant {
             let seconds = Double(grant.expiresAtUptime > now ? grant.expiresAtUptime - now : 0) / 1_000_000_000
-            leaseExpiresAt = ISO8601DateFormatter().string(from: Date().addingTimeInterval(seconds))
+            leaseExpiresAt = Self.isoFormatter.string(from: Date().addingTimeInterval(seconds))
         }
+        lastHostPushed = HostPushKey(
+            ws: ws, connected: hostConnected, ready: hostReady,
+            available: availability.available, leaseActive: availability.leaseActive,
+            leaseWorkspace: availability.leaseWorkspace, reason: reason
+        )
         let event: [String: Any] = [
             "type": "host", "ws": ws,
             "host": [
@@ -729,9 +789,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         KeepAwakeCenter.shared.control(.browser,
             active: catalog.tabs.contains { $0.takeover && $0.isAgent }, owner: self)
         armTakeoverTimer()
-        let ws = visibleWorkspace.isEmpty
-            ? (catalog.active.keys.sorted().first ?? catalog.tabs.first?.ws ?? "")
-            : visibleWorkspace
+        let ws = effectiveWorkspace
         guard !ws.isEmpty else { return }
         let tabs = catalog.tabs(ws: ws)
         var event = BrowserFrames.tabs(tabs, ws: ws, revision: catalog.revision, active: catalog.active[ws])
@@ -775,6 +833,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         pendingClose.removeAll()
         pendingUI.removeAll()
         takeoverReleases.clear()
+        lastSleepingPushed = nil
+        lastHostPushed = nil
         pushHost(reason: reason)
         pushTabs()
         layout()
@@ -794,6 +854,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     /// Public push used after the page first loads; no catalog authority changes.
     func push() {
+        lastSleepingPushed = nil
+        lastHostPushed = nil
         pushCookies()
         pushDownloadSettings()
         pushSleepSettings()
@@ -813,9 +875,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             reportLoopbackRefusal(refusal, url: url)
             return
         }
-        let ws = visibleWorkspace.isEmpty
-            ? (catalog.active.keys.sorted().first ?? catalog.tabs.first?.ws ?? "")
-            : visibleWorkspace
+        let ws = effectiveWorkspace
         guard onAdopt != nil, !ws.isEmpty,
               let request = openProvisional(url: url, opener: nil, ws: ws, user: true) else {
             showNativeError("本地浏览器尚未连接，未打开新标签。")
@@ -1070,8 +1130,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             t.canGoBack = state.canGoBack; t.canGoForward = state.canGoForward
         }
         onState?(id, state)
-        pushTabs()
-        layout()
+        if tab.ws == effectiveWorkspace { pushTabs() }
     }
 
     func recordRejectedHistory(tab: String, ws: String, op: String, ref: String, error: String) {
@@ -1436,8 +1495,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 content.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
             }
             // The current documents start recording now.
+            let evalSource = BrowserResources.observeEval ?? (source + "\n;0")
             for frame in [nil] + subframes(view) {
-                view.evaluateJavaScript(source + "\n;0", in: frame, in: .page, completionHandler: nil)
+                view.evaluateJavaScript(evalSource, in: frame, in: .page, completionHandler: nil)
             }
             pushProblems(view.tabID)
         } else {
@@ -1720,6 +1780,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         for id in Array(remoteChoosers.keys) { finishRemoteChooser(id, nil) }
         panes.reset()
         overlayRects = []
+        lastSleepingPushed = nil
+        lastHostPushed = nil
         for view in views.values { park(view) }
         for view in provisional.values { park(view) }
         layout()
@@ -1814,7 +1876,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     private func pushSleeping(_ ws: String) {
         guard !ws.isEmpty else { return }
+        if !visibleWorkspace.isEmpty, ws != visibleWorkspace { return }
         let ids = catalog.tabs(ws: ws).map(\.id).filter { sleepBook.isAsleep($0) }
+        if let last = lastSleepingPushed, last.ws == ws, last.ids == ids { return }
+        lastSleepingPushed = (ws, ids)
         pushEvent(["type": "sleeping", "ws": ws, "tabs": ids])
     }
 
@@ -1881,6 +1946,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         // tabs, prompts and zoom levels re-sent.
         let changed = panes.apply(body) == .changed
         let workspaceMoved = oldWorkspace != ws
+        if workspaceMoved {
+            lastSleepingPushed = nil
+            lastHostPushed = nil
+        }
         // A sleeping tab wakes only when a pane shows it (FT65-02); a hidden
         // pane that still names it must not reload it on every re-render.
         if let tab = body["tab"] as? String, let t = catalog.tab(tab),
@@ -2601,6 +2670,20 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private func noticeTakeoverUse(_ event: NSEvent, in window: NSWindow) {
         // Pointer moves are frequent; with no tab taken over there is nothing to time.
         guard takeoverTimer != nil else { return }
+        if idleReported.isEmpty {
+            switch event.type {
+            case .mouseMoved, .leftMouseDragged:
+                let now = Self.uptimeSeconds()
+                guard now - lastPointerMoveUse >= 1.0 else { return }
+                lastPointerMoveUse = now
+            case .scrollWheel, .magnify:
+                let now = Self.uptimeSeconds()
+                guard now - lastScrollUse >= 0.5 else { return }
+                lastScrollUse = now
+            default:
+                break
+            }
+        }
         let target: String?
         if event.type == .keyDown {
             target = (window.firstResponder as? NSView).flatMap(viewTab)
@@ -2640,7 +2723,17 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         let needed = !closed && catalog.tabs.contains { $0.takeover }
         if !needed {
             takeoverTimer?.invalidate(); takeoverTimer = nil
+            if let pointerMonitor { NSEvent.removeMonitor(pointerMonitor) }
+            pointerMonitor = nil
+            lastPointerMoveUse = 0
+            lastScrollUse = 0
             return
+        }
+        if pointerMonitor == nil {
+            pointerMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .mouseMoved, .leftMouseDragged, .magnify]) { [weak self] event in
+                self?.noticeUserInput(event)
+                return event
+            }
         }
         guard takeoverTimer == nil else { return }
         let timer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
@@ -2745,7 +2838,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         guard let window = event.window, window === page.window else { return }
         noticeTakeoverUse(event, in: window)
         // Scrolling, pointing and pinching read the page; they never take it over.
-        if [.scrollWheel, .mouseMoved, .leftMouseDragged, .magnify].contains(event.type) { return }
+        switch event.type {
+        case .scrollWheel, .mouseMoved, .leftMouseDragged, .magnify:
+            return
+        default:
+            break
+        }
         // D51: find, zoom and copy only look at the page. They must not take
         // it over from the Agent (a bare modifier is not page input either).
         if event.type == .keyDown,
@@ -3726,6 +3824,7 @@ enum BrowserResources {
     }
     static let netIdle: String? = read("netidle")
     static let observe: String? = read("loom-observe")
+    static let observeEval: String? = observe.map { $0 + "\n;0" }
     static let frame: String? = read("loom-frame")
     static let sleepProbe: String? = read("loom-sleep")
     static let darkReader: String? = read("darkreader")
@@ -3738,7 +3837,7 @@ enum BrowserResources {
         let task = Task.detached(priority: .userInitiated) { () -> String? in
             guard let injected = read("playwright-injected"), let glue = read("loom-agent") else { return nil }
             guard let demo = read("loom-demo") else { return nil }
-            return injected + "\n;\n" + glue + "\n;\n" + demo
+            return injected + "\n;\n" + glue + "\n;\n" + demo + "\n;0"
         }
         agentTask = task
         return await task.value

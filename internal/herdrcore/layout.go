@@ -178,9 +178,9 @@ func SyncHerdrAppSpaceName(ctx context.Context, client LayoutClient, folder, new
 				continue
 			}
 			if root, ok := tm["root"].(map[string]any); ok {
-				for _, addr := range collectNodeTerminals(root) {
+				visitNodeTerminals(root, func(addr string) {
 					targets = append(targets, termWhere{addr: addr, where: where})
-				}
+				})
 			}
 		}
 
@@ -305,9 +305,88 @@ func PruneDeadHerdrAppTerminals(ctx context.Context, client LayoutListClient) (i
 	}
 }
 
+type roAppLayout struct {
+	Spaces []roSpace `json:"spaces"`
+}
+
+type roSpace struct {
+	ID     string  `json:"id"`
+	Name   string  `json:"name"`
+	Folder string  `json:"folder"`
+	Tabs   []roTab `json:"tabs"`
+}
+
+type roTab struct {
+	ID   string  `json:"id"`
+	Name string  `json:"name"`
+	Root *roNode `json:"root"`
+}
+
+type roNode struct {
+	Content  roContent `json:"content"`
+	Children []roNode  `json:"children"`
+}
+
+type roContent struct {
+	Terminal string `json:"terminal"`
+}
+
 // ExtractHerdrAppTabTitles returns a map of terminal address -> tab name from
 // raw herdr-app JSON, or nil if the document is empty or unrecognized.
 func ExtractHerdrAppTabTitles(raw json.RawMessage) map[string]string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var doc roAppLayout
+	if err := json.Unmarshal(trimmed, &doc); err != nil {
+		// Fall back to untyped parseAppLayout only on type mismatch (e.g.
+		// non-object content, non-string terminal, non-array children, or
+		// non-object child entries inside root, which parseAppLayout ignores,
+		// or invalid non-string id/name/folder, which parseAppLayout rejects).
+		var ute *json.UnmarshalTypeError
+		if errors.As(err, &ute) {
+			return extractHerdrAppTabTitlesUntyped(trimmed)
+		}
+		return nil
+	}
+	if doc.Spaces == nil {
+		return nil
+	}
+	totalTabs := 0
+	for i := range doc.Spaces {
+		s := &doc.Spaces[i]
+		if s.ID == "" || s.Tabs == nil {
+			return nil
+		}
+		for j := range s.Tabs {
+			t := &s.Tabs[j]
+			if t.ID == "" || t.Root == nil {
+				return nil
+			}
+		}
+		totalTabs += len(s.Tabs)
+	}
+	out := make(map[string]string, totalTabs)
+	for i := range doc.Spaces {
+		tabs := doc.Spaces[i].Tabs
+		for j := range tabs {
+			collectROTabTitles(tabs[j].Root, tabs[j].Name, out)
+		}
+	}
+	return out
+}
+
+func collectROTabTitles(node *roNode, tabName string, out map[string]string) {
+	if node.Content.Terminal != "" {
+		out[node.Content.Terminal] = tabName
+	}
+	for i := range node.Children {
+		collectROTabTitles(&node.Children[i], tabName, out)
+	}
+}
+
+func extractHerdrAppTabTitlesUntyped(raw json.RawMessage) map[string]string {
 	layout, err := parseAppLayout(raw)
 	if err != nil {
 		return nil
@@ -323,9 +402,9 @@ func ExtractHerdrAppTabTitles(raw json.RawMessage) map[string]string {
 			}
 			tabName := layoutString(tm["name"])
 			if root, ok := tm["root"].(map[string]any); ok {
-				for _, addr := range collectNodeTerminals(root) {
+				visitNodeTerminals(root, func(addr string) {
 					out[addr] = tabName
-				}
+				})
 			}
 		}
 	}
@@ -356,12 +435,16 @@ func SyncHerdrAppTitle(ctx context.Context, client LayoutClient, terminalAddr, f
 		if tab == nil {
 			break
 		}
-		tab["name"] = newTitle
 		tabDisplay := newTitle
 		if tabDisplay == "" {
 			tabDisplay = strconv.Itoa(tabIdx + 1)
 		}
 		chosenWhere = formatWhereLabel(spaceTitle(space, fallbackWS), tabDisplay)
+		if curName, hasName := tab["name"].(string); hasName && curName == newTitle {
+			updatedDoc = true
+			break
+		}
+		tab["name"] = newTitle
 		_, err = client.DocSet(ctx, HerdrAppDocName, layout.value(), doc.Version)
 		if err == nil {
 			updatedDoc = true
@@ -417,21 +500,19 @@ func nodeHasTerminal(node map[string]any, addr string) bool {
 	return false
 }
 
-func collectNodeTerminals(node map[string]any) []string {
-	var out []string
+func visitNodeTerminals(node map[string]any, fn func(addr string)) {
 	if content, ok := node["content"].(map[string]any); ok {
 		if addr := layoutString(content["terminal"]); addr != "" {
-			out = append(out, addr)
+			fn(addr)
 		}
 	}
 	if children, ok := node["children"].([]any); ok {
 		for _, child := range children {
 			if cm, ok := child.(map[string]any); ok {
-				out = append(out, collectNodeTerminals(cm)...)
+				visitNodeTerminals(cm, fn)
 			}
 		}
 	}
-	return out
 }
 
 func (l *appLayout) localTerminals() map[string]bool {
@@ -445,11 +526,11 @@ func (l *appLayout) localTerminals() map[string]bool {
 				continue
 			}
 			if root, ok := tm["root"].(map[string]any); ok {
-				for _, addr := range collectNodeTerminals(root) {
+				visitNodeTerminals(root, func(addr string) {
 					if !strings.Contains(addr, "/") {
 						out[addr] = true
 					}
-				}
+				})
 			}
 		}
 	}

@@ -1,16 +1,22 @@
 #if canImport(Network)
 import Foundation
 import Network
+import os
 
-/// All state and callbacks live on Tunnel's serial queue. Each flow is
-/// tracked before dialing, so close also covers pending local/attach opens.
-final class TunnelChannels {
+/// Control state and lifecycle callbacks live on Tunnel's control `queue`;
+/// active data-plane splices run on `dataQueue` so large transfers never block
+/// control heartbeats or channel management.
+final class TunnelChannels: @unchecked Sendable {
     typealias Open = (GatewayOp, String?, Int?, @escaping (Result<OpenedStream, GatewayError>) -> Void) -> Void
-    private final class Entry {
+    private final class Entry: @unchecked Sendable {
+        private struct ByteCounters: Sendable {
+            var bytesIn: Int64 = 0
+            var bytesOut: Int64 = 0
+        }
+
         var spec: MacCapChannelSpec?
         let target: ChannelTarget?
-        var bytesIn: Int64 = 0
-        var bytesOut: Int64 = 0
+        private let counters = OSAllocatedUnfairLock(initialState: ByteCounters())
         var listener: NWListener?
         /// The to-mac port is registered as this host's (only once it is bound).
         var claimed = false
@@ -21,6 +27,17 @@ final class TunnelChannels {
             self.target = target
         }
 
+        func recordBytes(toMac: Bool, count: Int) {
+            let delta = Int64(count)
+            counters.withLock { c in
+                if toMac { c.bytesOut += delta } else { c.bytesIn += delta }
+            }
+        }
+
+        func byteCounts() -> (bytesIn: Int64, bytesOut: Int64) {
+            counters.withLock { ($0.bytesIn, $0.bytesOut) }
+        }
+
         func finish(_ result: Result<MacCapChannelSpec, Error>) {
             let ready = self.ready
             self.ready = nil
@@ -28,25 +45,57 @@ final class TunnelChannels {
         }
     }
 
-    private final class Flow {
+    private final class Flow: @unchecked Sendable {
         let channel: String
         let local: NWConnection
+        let queue: DispatchQueue
+        let dataQueue: DispatchQueue
         var remote: NWConnection?
         var splice: Splice?
         var transferred: ((Bool, Int) -> Void)?
         var closed = false
+        var attached = false
         var filter: MacCapUSBMuxGuard?
-        var consentTask: Task<Void, Never>?
+        private let consentLock = NSLock()
+        private var consentTask: Task<Void, Never>?
+        private var consentCancelled = false
         var authorize: (@Sendable (String) async throws -> Void)?
-        var queue: DispatchQueue?
         var onClose: (() -> Void)?
 
-        init(channel: String, local: NWConnection) { self.channel = channel; self.local = local }
+        init(channel: String, local: NWConnection, queue: DispatchQueue, dataQueue: DispatchQueue) {
+            self.channel = channel
+            self.local = local
+            self.queue = queue
+            self.dataQueue = dataQueue
+        }
+
+        private func isConsentCancelled() -> Bool {
+            consentLock.lock()
+            let cancelled = consentCancelled
+            consentLock.unlock()
+            return cancelled
+        }
+
+        private func installConsentTask(_ task: Task<Void, Never>) {
+            consentLock.lock()
+            if consentCancelled {
+                consentLock.unlock()
+                task.cancel()
+                return
+            }
+            consentTask = task
+            consentLock.unlock()
+        }
 
         func close() {
             guard !closed else { return }
             closed = true
-            consentTask?.cancel()
+            consentLock.lock()
+            consentCancelled = true
+            let task = consentTask
+            consentTask = nil
+            consentLock.unlock()
+            task?.cancel()
             local.cancel()
             remote?.cancel()
             splice?.close()
@@ -59,16 +108,17 @@ final class TunnelChannels {
         func join(_ opened: OpenedStream) {
             guard !closed else { opened.connection.cancel(); return }
             remote = opened.connection
-            let splice = Splice(local, opened.connection)
+            let splice = Splice(local, opened.connection, queue: dataQueue)
             self.splice = splice
             splice.transferred = transferred
-            if let filter, let queue {
+            if let filter {
+                let dataQueue = self.dataQueue
                 splice.filterAtoB = { try filter.receive($0) }
                 splice.filterBtoA = { [weak self] data, done in
-                    guard let self, !self.closed else { done(.failure(CancellationError())); return }
+                    guard let self, !self.isConsentCancelled() else { done(.failure(CancellationError())); return }
                     do {
                         let frames = try filter.ingest(data)
-                        self.consentTask = Task { [weak self] in
+                        let task = Task { [weak self] in
                             do {
                                 var output = Data()
                                 for frame in frames {
@@ -80,21 +130,28 @@ final class TunnelChannels {
                                     output.append(frame.data)
                                 }
                                 let forwarded = output
-                                queue.async { [weak self] in
-                                    guard let self, !self.closed else { done(.failure(CancellationError())); return }
+                                dataQueue.async { [weak self] in
+                                    guard let self, !self.isConsentCancelled() else { done(.failure(CancellationError())); return }
                                     done(.success(forwarded))
                                 }
-                            } catch { queue.async { done(.failure(error)) } }
+                            } catch {
+                                dataQueue.async { done(.failure(error)) }
+                            }
                         }
+                        self.installConsentTask(task)
                     } catch { done(.failure(error)) }
                 }
             }
-            splice.onClose = { [weak self] in self?.close() }
+            let controlQueue = self.queue
+            splice.onClose = { [weak self] in
+                controlQueue.async { self?.close() }
+            }
             splice.start(toA: opened.rest)
         }
     }
 
     private let queue: DispatchQueue
+    private let dataQueue: DispatchQueue
     private let host: UUID
     private let hostName: String
     private let ports: ArgoLocalPorts
@@ -106,9 +163,11 @@ final class TunnelChannels {
     private var entries: [String: Entry] = [:]
     private var flows: [ObjectIdentifier: Flow] = [:]
 
-    init(queue: DispatchQueue, host: UUID, hostName: String, ports: ArgoLocalPorts = .shared,
+    init(queue: DispatchQueue, dataQueue: DispatchQueue? = nil, host: UUID, hostName: String,
+         ports: ArgoLocalPorts = .shared,
          open: @escaping Open, refuse: @escaping (String, String) -> Void) {
         self.queue = queue
+        self.dataQueue = dataQueue ?? queue
         self.host = host
         self.hostName = hostName
         self.ports = ports
@@ -170,7 +229,7 @@ final class TunnelChannels {
                     return
                 }
                 guard let flow = self.track(spec.name, local) else { return }
-                local.start(queue: self.queue)
+                local.start(queue: self.dataQueue)
                 self.openStream(.connect, plan.targetHost, spec.port) { result in
                     switch result {
                     case .success(let opened): flow.join(opened)
@@ -228,8 +287,9 @@ final class TunnelChannels {
 
     func stats() -> [MacCapChannelStats] {
         let active = entries.map { name, entry in
-            MacCapChannelStats(name: name, state: entry.ready == nil ? "ready" : "opening",
-                conns: flows.values.filter { $0.channel == name }.count, bytesIn: entry.bytesIn, bytesOut: entry.bytesOut)
+            let counts = entry.byteCounts()
+            return MacCapChannelStats(name: name, state: entry.ready == nil ? "ready" : "opening",
+                conns: flows.values.filter { $0.channel == name }.count, bytesIn: counts.bytesIn, bytesOut: counts.bytesOut)
         }
         return active + errors.map { name, reason in
             MacCapChannelStats(name: name, state: "error", conns: 0, bytesIn: 0, bytesOut: 0, lastError: reason)
@@ -262,14 +322,14 @@ final class TunnelChannels {
 
     private func track(_ channel: String, _ local: NWConnection) -> Flow? {
         guard flows.count < Tunnel.maxReverse else { local.cancel(); return nil }
-        let flow = Flow(channel: channel, local: local)
+        let flow = Flow(channel: channel, local: local, queue: queue, dataQueue: dataQueue)
         if let entry = entries[channel] {
             flow.transferred = { [weak entry] toMac, count in
-                if toMac { entry?.bytesOut += Int64(count) } else { entry?.bytesIn += Int64(count) }
+                entry?.recordBytes(toMac: toMac, count: count)
             }
         }
         if entries[channel]?.spec?.kind == .usbmux {
-            flow.filter = MacCapUSBMuxGuard(); flow.authorize = authorizePairRecord; flow.queue = queue
+            flow.filter = MacCapUSBMuxGuard(); flow.authorize = authorizePairRecord
         }
         let id = ObjectIdentifier(flow)
         flows[id] = flow
@@ -298,26 +358,31 @@ final class TunnelChannels {
         if let path = target.unixPath { local = NWConnection(to: .unix(path: path), using: params) }
         else { local = NWConnection(host: NWEndpoint.Host(target.host), port: NWEndpoint.Port(rawValue: UInt16(target.port))!, using: params) }
         guard let flow = track(channel, local) else { refuse(stream, "同时打开的通道连接过多"); return }
-        var attached = false
         local.stateUpdateHandler = { [weak self, weak flow] state in
-            guard let self, let flow, !flow.closed else { return }
-            switch state {
-            case .ready where !attached:
-                attached = true
-                self.openStream(.attach, stream, nil) { result in
-                    switch result {
-                    case .success(let opened): flow.join(opened)
-                    case .failure: flow.close()
+            guard let self else { return }
+            self.queue.async {
+                guard let flow, !flow.closed else { return }
+                switch state {
+                case .ready where !flow.attached:
+                    flow.attached = true
+                    self.openStream(.attach, stream, nil) { result in
+                        switch result {
+                        case .success(let opened): flow.join(opened)
+                        case .failure: flow.close()
+                        }
                     }
+                case .waiting(let error), .failed(let error):
+                    let hadSplice = flow.splice != nil
+                    flow.close()
+                    if !hadSplice {
+                        self.refuse(stream, "连不上本地 \(target.host):\(target.port)：\(describe(error))")
+                    }
+                case .cancelled: flow.close()
+                default: break
                 }
-            case .waiting(let error), .failed(let error):
-                flow.close()
-                self.refuse(stream, "连不上本地 \(target.host):\(target.port)：\(describe(error))")
-            case .cancelled: flow.close()
-            default: break
             }
         }
-        local.start(queue: queue)
+        local.start(queue: dataQueue)
     }
 }
 #endif

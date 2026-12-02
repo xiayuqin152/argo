@@ -32,6 +32,151 @@ public struct DiagMasker: Sendable {
         try! NSRegularExpression(pattern: pattern)
     }
 
+    // MARK: zero-bridge UTF-8 prefilters
+
+    private static let sentinelPrivateKey = Array("PRIVATE KEY-----".utf8)
+    private static let sentinelScheme = Array("://".utf8)
+    private static let sentinelFeishuHook = Array("/open-apis/bot/v2/hook/".utf8)
+    private static let sentinelSK = Array("sk-".utf8)
+    private static let sentinelXox = Array("xox".utf8)
+    private static let sentinelGH = Array("gh".utf8)
+    private static let sentinelGitHubPat = Array("github_pat_".utf8)
+    private static let sentinelGLPat = Array("glpat-".utf8)
+    private static let sentinelAKLT = Array("AKLT".utf8)
+    private static let sentinelAKIA = Array("AKIA".utf8)
+    private static let sentinelASIA = Array("ASIA".utf8)
+    private static let sentinelJWT = Array("eyJ".utf8)
+    private static let sentinelDashU = Array("-u".utf8)
+    private static let sentinelDashDashUser = Array("--user".utf8)
+    private static let sentinelDashP = Array("-p".utf8)
+    private static let sentinelDashA = Array("-a".utf8)
+    private static let sentinelMysql = Array("mysql".utf8)
+    private static let sentinelMariadb = Array("mariadb".utf8)
+    private static let sentinelSshpass = Array("sshpass".utf8)
+    private static let sentinelRedisCli = Array("redis-cli".utf8)
+    private static let sentinelDocker = Array("docker".utf8)
+    private static let sentinelLogin = Array("login".utf8)
+    private static let sentinelOTPZh = Array("验证码".utf8)
+    private static let sentinelOTPCode = Array("code".utf8)
+
+    @inline(__always)
+    private static func asciiLower(_ b: UInt8) -> UInt8 {
+        (b >= 65 && b <= 90) ? b &+ 32 : b
+    }
+
+    private static func containsUTF8(_ haystack: String, _ needle: [UInt8]) -> Bool {
+        guard !needle.isEmpty else { return true }
+        if let found = haystack.utf8.withContiguousStorageIfAvailable({ buf -> Bool in
+            let n = needle.count
+            guard buf.count >= n else { return false }
+            let first = needle[0]
+            let limit = buf.count - n
+            var i = 0
+            while i <= limit {
+                if buf[i] == first {
+                    var j = 1
+                    while j < n && buf[i + j] == needle[j] { j += 1 }
+                    if j == n { return true }
+                }
+                i += 1
+            }
+            return false
+        }) {
+            return found
+        }
+        let utf8 = haystack.utf8
+        let n = needle.count
+        let first = needle[0]
+        var i = utf8.startIndex
+        let end = utf8.endIndex
+        while i < end {
+            if utf8[i] == first {
+                var k = utf8.index(after: i)
+                var j = 1
+                while j < n && k < end && utf8[k] == needle[j] {
+                    utf8.formIndex(after: &k)
+                    j += 1
+                }
+                if j == n { return true }
+            }
+            utf8.formIndex(after: &i)
+        }
+        return false
+    }
+
+    private static func containsASCIIFolded(_ haystack: String, _ lowerNeedle: [UInt8]) -> Bool {
+        guard !lowerNeedle.isEmpty else { return true }
+        if let found = haystack.utf8.withContiguousStorageIfAvailable({ buf -> Bool in
+            let n = lowerNeedle.count
+            guard buf.count >= n else { return false }
+            let first = lowerNeedle[0]
+            let limit = buf.count - n
+            var i = 0
+            while i <= limit {
+                if asciiLower(buf[i]) == first {
+                    var j = 1
+                    while j < n && asciiLower(buf[i + j]) == lowerNeedle[j] { j += 1 }
+                    if j == n { return true }
+                }
+                i += 1
+            }
+            return false
+        }) {
+            return found
+        }
+        let utf8 = haystack.utf8
+        let n = lowerNeedle.count
+        let first = lowerNeedle[0]
+        var i = utf8.startIndex
+        let end = utf8.endIndex
+        while i < end {
+            if asciiLower(utf8[i]) == first {
+                var k = utf8.index(after: i)
+                var j = 1
+                while j < n && k < end && asciiLower(utf8[k]) == lowerNeedle[j] {
+                    utf8.formIndex(after: &k)
+                    j += 1
+                }
+                if j == n { return true }
+            }
+            utf8.formIndex(after: &i)
+        }
+        return false
+    }
+
+    @inline(__always)
+    private static func isEntropyByte(_ b: UInt8) -> Bool {
+        (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 95 || b == 43 || b == 61 || b == 46 || b == 47 || b == 45
+    }
+
+    private static func hasEntropyCandidate(_ input: String) -> Bool {
+        if let found = input.utf8.withContiguousStorageIfAvailable({ buf -> Bool in
+            var run = 0
+            for b in buf {
+                if isEntropyByte(b) {
+                    run += 1
+                    if run >= 20 { return true }
+                } else {
+                    run = 0
+                }
+            }
+            return false
+        }) {
+            return found
+        }
+        var run = 0
+        for b in input.utf8 {
+            if isEntropyByte(b) {
+                run += 1
+                if run >= 20 { return true }
+            } else {
+                run = 0
+            }
+        }
+        return false
+    }
+
     // MARK: structural forms
 
     private enum Replace: Sendable {
@@ -39,25 +184,92 @@ public struct DiagMasker: Sendable {
         case rewrite(@Sendable ([String]) -> String)
     }
 
+    private struct StructuralRule: Sendable {
+        let regex: NSRegularExpression
+        let replace: Replace
+        let mightMatch: @Sendable (String) -> Bool
+    }
+
     private static func tool(_ names: [String], _ flag: String) -> NSRegularExpression {
         regex("(\(b)(?:\(names.map(ci).joined(separator: "|")))\(b)[^\\n|&;]*?\(s)\(flag))\(value)")
     }
 
-    private static let structural: [(NSRegularExpression, Replace)] = [
-        (regex("(?i)\(b)([a-z][a-z0-9+.-]*://)([^\(ns)'\"<>]+)"), .rewrite(maskURLPassword)),
-        (regex("(/open-apis/bot/v2/hook/)[A-Za-z0-9_-]+"), .template("$1" + mask)),
-        (regex("\(b)sk-[A-Za-z0-9_-]{16,}"), .template(mask)),
-        (regex("\(b)xox[abprs]-[A-Za-z0-9_-]{10,}"), .template(mask)),
-        (regex("\(b)(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\(w){20,}|glpat-[A-Za-z0-9_-]{20,})"), .template(mask)),
-        (regex("\(b)AKLT[A-Za-z0-9_-]{16,}"), .template(mask)),
-        (regex("\(b)(?:AKIA|ASIA)[0-9A-Z]{16}\(b)"), .template(mask)),
-        (regex("\(b)eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}"), .template(mask)),
-        (regex("(\(s)(?:-u\(s)*|--user(?:\(s)+|=)))\(value)"), .rewrite { $0[1] + maskUserPass($0[2]) }),
-        (tool(["mysql", "mysqldump", "mysqladmin", "mariadb"], "-p"), .rewrite { $0[1] + maskValue($0[2]) }),
-        (tool(["sshpass"], "-p\(s)*"), .rewrite { $0[1] + maskValue($0[2]) }),
-        (tool(["redis-cli"], "-a\(s)*"), .rewrite { $0[1] + maskValue($0[2]) }),
-        (regex("(\(b)\(ci("docker"))\(s)+\(ci("login"))\(b)[^\\n|&;]*?\(s)-p\(s)*)\(value)"), .rewrite { $0[1] + maskValue($0[2]) }),
+    private static let structural: [StructuralRule] = [
+        StructuralRule(
+            regex: regex("(?i)\(b)([a-z][a-z0-9+.-]*://)([^\(ns)'\"<>]+)"),
+            replace: .rewrite(maskURLPassword),
+            mightMatch: { containsUTF8($0, sentinelScheme) }
+        ),
+        StructuralRule(
+            regex: regex("(/open-apis/bot/v2/hook/)[A-Za-z0-9_-]+"),
+            replace: .template("$1" + mask),
+            mightMatch: { containsUTF8($0, sentinelFeishuHook) }
+        ),
+        StructuralRule(
+            regex: regex("\(b)sk-[A-Za-z0-9_-]{16,}"),
+            replace: .template(mask),
+            mightMatch: { containsUTF8($0, sentinelSK) }
+        ),
+        StructuralRule(
+            regex: regex("\(b)xox[abprs]-[A-Za-z0-9_-]{10,}"),
+            replace: .template(mask),
+            mightMatch: { containsUTF8($0, sentinelXox) }
+        ),
+        StructuralRule(
+            regex: regex("\(b)(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\(w){20,}|glpat-[A-Za-z0-9_-]{20,})"),
+            replace: .template(mask),
+            mightMatch: { containsUTF8($0, sentinelGH) || containsUTF8($0, sentinelGitHubPat) || containsUTF8($0, sentinelGLPat) }
+        ),
+        StructuralRule(
+            regex: regex("\(b)AKLT[A-Za-z0-9_-]{16,}"),
+            replace: .template(mask),
+            mightMatch: { containsUTF8($0, sentinelAKLT) }
+        ),
+        StructuralRule(
+            regex: regex("\(b)(?:AKIA|ASIA)[0-9A-Z]{16}\(b)"),
+            replace: .template(mask),
+            mightMatch: { containsUTF8($0, sentinelAKIA) || containsUTF8($0, sentinelASIA) }
+        ),
+        StructuralRule(
+            regex: regex("\(b)eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}"),
+            replace: .template(mask),
+            mightMatch: { containsUTF8($0, sentinelJWT) }
+        ),
+        StructuralRule(
+            regex: regex("(\(s)(?:-u\(s)*|--user(?:\(s)+|=)))\(value)"),
+            replace: .rewrite { $0[1] + maskUserPass($0[2]) },
+            mightMatch: { containsUTF8($0, sentinelDashU) || containsUTF8($0, sentinelDashDashUser) }
+        ),
+        StructuralRule(
+            regex: tool(["mysql", "mysqldump", "mysqladmin", "mariadb"], "-p"),
+            replace: .rewrite { $0[1] + maskValue($0[2]) },
+            mightMatch: { containsUTF8($0, sentinelDashP) && (containsASCIIFolded($0, sentinelMysql) || containsASCIIFolded($0, sentinelMariadb)) }
+        ),
+        StructuralRule(
+            regex: tool(["sshpass"], "-p\(s)*"),
+            replace: .rewrite { $0[1] + maskValue($0[2]) },
+            mightMatch: { containsUTF8($0, sentinelDashP) && containsASCIIFolded($0, sentinelSshpass) }
+        ),
+        StructuralRule(
+            regex: tool(["redis-cli"], "-a\(s)*"),
+            replace: .rewrite { $0[1] + maskValue($0[2]) },
+            mightMatch: { containsUTF8($0, sentinelDashA) && containsASCIIFolded($0, sentinelRedisCli) }
+        ),
+        StructuralRule(
+            regex: regex("(\(b)\(ci("docker"))\(s)+\(ci("login"))\(b)[^\\n|&;]*?\(s)-p\(s)*)\(value)"),
+            replace: .rewrite { $0[1] + maskValue($0[2]) },
+            mightMatch: { containsUTF8($0, sentinelDashP) && containsASCIIFolded($0, sentinelDocker) && containsASCIIFolded($0, sentinelLogin) }
+        ),
     ]
+
+    private static func maskStructural(_ input: String) -> String {
+        var s = input
+        for rule in structural {
+            guard rule.mightMatch(s) else { continue }
+            s = apply(rule.regex, rule.replace, to: s)
+        }
+        return s
+    }
 
     private static func quoted(_ v: String) -> Bool {
         v.count >= 2 && (v.first == "'" || v.first == "\"") && v.last == v.first
@@ -113,13 +325,17 @@ public struct DiagMasker: Sendable {
     }
 
     private static func apply(_ re: NSRegularExpression, _ replace: Replace, to input: String) -> String {
-        let text = input as NSString
+        let all = NSRange(location: 0, length: input.utf16.count)
         switch replace {
         case .template(let t):
-            return re.stringByReplacingMatches(in: input, range: NSRange(location: 0, length: text.length), withTemplate: t)
+            guard re.rangeOfFirstMatch(in: input, range: all).location != NSNotFound else { return input }
+            return re.stringByReplacingMatches(in: input, range: all, withTemplate: t)
         case .rewrite(let fn):
+            let ms = re.matches(in: input, range: all)
+            guard !ms.isEmpty else { return input }
+            let text = input as NSString
             var out = "", cursor = 0
-            for m in re.matches(in: input, range: NSRange(location: 0, length: text.length)) {
+            for m in ms {
                 let groups = (0..<m.numberOfRanges).map { m.range(at: $0).location == NSNotFound ? "" : text.substring(with: m.range(at: $0)) }
                 out += text.substring(with: NSRange(location: cursor, length: m.range.location - cursor)) + fn(groups)
                 cursor = m.range.location + m.range.length
@@ -130,39 +346,62 @@ public struct DiagMasker: Sendable {
 
     // MARK: rule 1: the keyword window
 
+    /// ASCII-only word-continuation negative lookahead so ICU `(?i)` does not
+    /// fold Unicode characters like Kelvin sign `K` or long `ſ` into ASCII letters.
+    private static let wordEnd = "(?!(?-i:[A-Za-z0-9]|[-_][A-Za-z0-9]))"
     private static let keyword = regex("(?i)(密码|口令|密钥|秘钥|私钥|令牌|凭证|凭据|验证码)"
-        + "|(password|passwd|passphrase|token|secret|credentials?|apikey|authorization|signature|cookie|bearer|sessionid|session_id|(?:verification|one-time|device|user)[ \\t]+code)"
-        + "|(pwd|pass|key|auth|ak|sk|sign|jwt|ticket|sid|t)")
+        + "|(password|passwd|passphrase|token|secret|credentials?|apikey|authorization|signature|cookie|bearer|sessionid|session_id|(?:verification|one-time|device|user)[ \\t]+code)\(wordEnd)"
+        + "|(pwd|pass|key|auth|ak|sk|sign|jwt|ticket|sid|(?<=[?&])t(?==))\(wordEnd)")
     private static let connectors = ["设置为", "就是", "改成", "改为", "设为", "换成", "=>", "->", "→", "是", "为", "：", "＝", ":", "="]
+    private static let connectorUnits: [[UInt16]] = connectors.map { Array($0.utf16) }
     private static let stops = "\n\r，。；！？、）】」』"
+    private static let stopUnits: Set<UInt16> = Set(stops.utf16)
+    private static let valueBreakUnits: Set<UInt16> = Set(" \t\"'`<>)：＝（【「『“‘".utf16).union(stopUnits)
+    private static let trimPunctUnits: Set<UInt16> = Set(".,;:!?]}".utf16)
     private static let maxWords = 4
     private static let countWords = ["用量", "输入", "输出", "消耗", "累计", "上下文", "usage", "context", "input", "output"]
+    private static let countWordSet: Set<String> = Set(countWords)
 
     private struct Span { var a: Int, b: Int }
 
     /// The text as UTF-16 units, the offsets NSRegularExpression reports.
     private struct Units {
+        let string: String
         let ns: NSString
         let u: [UInt16]
-        init(_ s: String) { ns = s as NSString; u = Array(s.utf16) }
+        init(_ s: String) { string = s; ns = s as NSString; u = Array(s.utf16) }
         var count: Int { u.count }
         subscript(i: Int) -> UInt16 { u[i] }
         func slice(_ a: Int, _ b: Int) -> String { ns.substring(with: NSRange(location: a, length: b - a)) }
-        /// The character at i and its length in units.
-        func rune(_ i: Int) -> String {
-            let n = (0xD800...0xDBFF).contains(u[i]) && i + 1 < u.count ? 2 : 1
-            return slice(i, i + n)
+        func runeLength(at i: Int) -> Int {
+            (0xD800...0xDBFF).contains(u[i]) && i + 1 < u.count ? 2 : 1
         }
-        func char(_ i: Int) -> Character? { i < u.count ? Character(UnicodeScalar(u[i]) ?? " ") : nil }
-        func starts(_ p: String, at i: Int) -> Bool {
-            let pu = Array(p.utf16)
-            return i + pu.count <= u.count && Array(u[i..<(i + pu.count)]) == pu
+        func starts(_ prefix: [UInt16], at i: Int) -> Bool {
+            let n = prefix.count
+            guard i + n <= u.count else { return false }
+            var j = 0
+            while j < n {
+                if u[i + j] != prefix[j] { return false }
+                j += 1
+            }
+            return true
         }
-        func index(of chars: String, from: Int, to: Int) -> Int? {
-            let set = Set(chars.utf16)
+        func index(of unit: UInt16, from: Int, to: Int) -> Int? {
             var i = from
-            while i < to { if set.contains(u[i]) { return i }; i += 1 }
+            while i < to {
+                if u[i] == unit { return i }
+                i += 1
+            }
             return nil
+        }
+        func lineEnd(from: Int, to: Int) -> Int {
+            var i = from
+            while i < to {
+                let c = u[i]
+                if c == 10 || c == 13 { return i }
+                i += 1
+            }
+            return to
         }
     }
 
@@ -171,27 +410,45 @@ public struct DiagMasker: Sendable {
     }
 
     private static func keywordWindow(_ input: String) -> String {
-        let s = Units(input)
+        let length = input.utf16.count
+        guard length > 0 else { return input }
+        var units: Units?
         var spans: [Span] = []
-        var cursor = 0, pos = 0
-        while pos < s.count {
-            guard let m = keyword.firstMatch(in: input, range: NSRange(location: pos, length: s.count - pos)) else { break }
+        var cursor = 0
+        keyword.enumerateMatches(in: input, options: [], range: NSRange(location: 0, length: length)) { m, _, _ in
+            guard let m else { return }
             let a = m.range.location, b = a + m.range.length
-            if a < cursor || !isKeyword(s, m, a, b) {
-                // A rejected match must not swallow the start of the next one:
-                // "accessKey" first matches "sK".
-                pos = a + s.rune(a).utf16.count
-                continue
+            if a < cursor { return }
+            let s: Units
+            if let existing = units {
+                s = existing
+            } else {
+                let created = Units(input)
+                units = created
+                s = created
             }
-            let found = valueAfter(s, s.slice(a, b).lowercased(), a, b)
-            spans += found
-            pos = b
-            if let last = found.last { cursor = last.b; pos = cursor }
+            let kw: String
+            if m.range(at: 1).location != NSNotFound {
+                kw = ""
+            } else if m.range(at: 2).location != NSNotFound {
+                kw = s.slice(a, b).lowercased()
+            } else {
+                let lower = s.slice(a, b).lowercased()
+                guard isShortKeyword(s, lower, a, b) else { return }
+                kw = lower
+            }
+            let found = valueAfter(s, kw, a, b)
+            if !found.isEmpty {
+                spans.append(contentsOf: found)
+                if let last = found.last { cursor = last.b }
+            }
         }
+        guard let s = units, !spans.isEmpty else { return input }
         return maskSpans(s, spans)
     }
 
     private static func maskSpans(_ s: Units, _ spans: [Span]) -> String {
+        guard !spans.isEmpty else { return s.string }
         var out = "", cursor = 0
         for sp in spans where sp.a >= cursor {
             out += s.slice(cursor, sp.a) + mask
@@ -214,11 +471,7 @@ public struct DiagMasker: Sendable {
         }
     }
 
-    private static func isKeyword(_ s: Units, _ m: NSTextCheckingResult, _ a: Int, _ b: Int) -> Bool {
-        if m.range(at: 1).location != NSNotFound { return true } // Chinese
-        if continuesWord(s, b) { return false }
-        if m.range(at: 2).location != NSNotFound { return true } // long English word or code label
-        let kw = s.slice(a, b).lowercased()
+    private static func isShortKeyword(_ s: Units, _ kw: String, _ a: Int, _ b: Int) -> Bool {
         let prev: UInt16 = a > 0 ? s[a - 1] : 0
         let camel = (97...122).contains(prev) && (65...90).contains(s[a])
         switch kw {
@@ -227,12 +480,6 @@ public struct DiagMasker: Sendable {
         case "t": return (prev == 63 || prev == 38) && b < s.count && s[b] == 61
         default: return !isAlnum(prev) || camel
         }
-    }
-
-    private static func continuesWord(_ s: Units, _ i: Int) -> Bool {
-        guard i < s.count else { return false }
-        if isAlnum(s[i]) { return true }
-        return (s[i] == 45 || s[i] == 95) && i + 1 < s.count && isAlnum(s[i + 1])
     }
 
     private static func valueAfter(_ s: Units, _ kw: String, _ a: Int, _ b: Int) -> [Span] {
@@ -251,9 +498,9 @@ public struct DiagMasker: Sendable {
         var counting = kw.hasSuffix("token") && countContext(s, a)
         for words in 0..<maxWords {
             (pos, explicit) = skipConnectors(s, pos, flag, explicit)
-            if pos >= s.count || stops.contains(s.rune(pos)) { break }
-            let r = s.rune(pos)
-            if r == "(" || r == "（" {
+            if pos >= s.count || stopUnits.contains(s[pos]) { break }
+            let u = s[pos]
+            if u == 40 || u == 0xFF08 {
                 guard let inParen = paren(s, pos) else { break }
                 let (inner, after) = inParen
                 if connectorAt(s, skipSpaces(s, after)) {
@@ -278,7 +525,7 @@ public struct DiagMasker: Sendable {
             } else if secretLike(v) {
                 found.append(Span(a: start, b: end))
             }
-            if next == pos { next = pos + s.rune(pos).utf16.count }
+            if next == pos { next = pos + s.runeLength(at: pos) }
             pos = next
             explicit = false
         }
@@ -286,13 +533,10 @@ public struct DiagMasker: Sendable {
     }
 
     private static func paren(_ s: Units, _ pos: Int) -> (Span, Int)? {
-        let open = s.rune(pos)
-        let closer: UInt16 = open == "（" ? 0xFF09 : 41
-        let from = pos + open.utf16.count
-        let lineEnd = s.index(of: "\r\n", from: from, to: s.count) ?? s.count
-        var e = from
-        while e < lineEnd && s[e] != closer { e += 1 }
-        guard e < lineEnd else { return nil }
+        let closer: UInt16 = s[pos] == 0xFF08 ? 0xFF09 : 41
+        let from = pos + 1
+        let lineEnd = s.lineEnd(from: from, to: s.count)
+        guard let e = s.index(of: closer, from: from, to: lineEnd) else { return nil }
         return (Span(a: from, b: e), e + 1)
     }
 
@@ -306,7 +550,7 @@ public struct DiagMasker: Sendable {
     }
 
     private static func countWord(_ v: String) -> Bool {
-        countWords.contains { $0.lowercased() == v.lowercased() }
+        countWordSet.contains(v.lowercased())
     }
 
     private static func skipSpaces(_ s: Units, _ from: Int) -> Int {
@@ -323,12 +567,15 @@ public struct DiagMasker: Sendable {
                 if flag { explicit = true }
                 continue
             }
-            if let c = connectors.first(where: { s.starts($0, at: pos) }) {
-                pos += c.utf16.count
+            var matchedConnector = false
+            for c in connectorUnits where s.starts(c, at: pos) {
+                pos += c.count
                 explicit = true
-                continue
+                matchedConnector = true
+                break
             }
-            if hasWord(s, pos, "is") {
+            if matchedConnector { continue }
+            if hasIsWord(s, pos) {
                 pos += 2
                 explicit = true
                 continue
@@ -339,12 +586,14 @@ public struct DiagMasker: Sendable {
     }
 
     private static func connectorAt(_ s: Units, _ pos: Int) -> Bool {
-        connectors.contains { s.starts($0, at: pos) } || hasWord(s, pos, "is")
+        for c in connectorUnits where s.starts(c, at: pos) { return true }
+        return hasIsWord(s, pos)
     }
 
-    private static func hasWord(_ s: Units, _ pos: Int, _ w: String) -> Bool {
-        let n = w.utf16.count
-        return s.count > pos + n && s.slice(pos, pos + n).lowercased() == w && (s[pos + n] == 32 || s[pos + n] == 9)
+    private static func hasIsWord(_ s: Units, _ pos: Int) -> Bool {
+        guard s.count > pos + 2 else { return false }
+        let c0 = s[pos], c1 = s[pos + 1], c2 = s[pos + 2]
+        return (c0 == 105 || c0 == 73) && (c1 == 115 || c1 == 83) && (c2 == 32 || c2 == 9)
     }
 
     /// internal/redact headerValue (BG434-01): a known scheme word stays and
@@ -355,7 +604,7 @@ public struct DiagMasker: Sendable {
 
     private static func headerValue(_ s: Units, _ a: Int, _ from: Int) -> [Span] {
         var p = from
-        var end = s.index(of: "\r\n", from: p, to: s.count) ?? s.count
+        var end = s.lineEnd(from: p, to: s.count)
         var n = a
         while n > 0 && (isAlnum(s[n - 1]) || s[n - 1] == 45) { n -= 1 }
         var q: UInt16?
@@ -365,10 +614,10 @@ public struct DiagMasker: Sendable {
         } else if n > 0 && (s[n - 1] == 34 || s[n - 1] == 39) {
             q = s[n - 1]
         }
-        if let q, let i = s.index(of: String(UnicodeScalar(UInt8(q))), from: p, to: end) { end = i }
-        if let m = matches(authScheme, s.slice(p, end)).first, m.length < end - p {
+        if let q, let i = s.index(of: q, from: p, to: end) { end = i }
+        if let m = firstMatchRange(authScheme, s.slice(p, end)), m.length < end - p {
             p += m.length
-            if let m = matches(token68, s.slice(p, end)).first {
+            if let m = firstMatchRange(token68, s.slice(p, end)) {
                 let t = p + m.length
                 if t == end || s[t] == 32 || s[t] == 9 || s[t] >= 0x80 { return [Span(a: p, b: t)] }
             }
@@ -376,25 +625,33 @@ public struct DiagMasker: Sendable {
         return p < end ? [Span(a: p, b: end)] : []
     }
 
-    private static let closers: [String: String] = ["`": "`", "'": "'", "\"": "\"", "「": "」", "『": "』", "“": "”", "‘": "’"]
+    private static let closerUnits: [UInt16: UInt16] = [
+        96: 96,       // ` -> `
+        39: 39,       // ' -> '
+        34: 34,       // " -> "
+        0x300C: 0x300D, // 「 -> 」
+        0x300E: 0x300F, // 『 -> 』
+        0x201C: 0x201D, // “ -> ”
+        0x2018: 0x2019, // ‘ -> ’
+    ]
 
     private static func valueSpan(_ s: Units, _ from: Int) -> (Int, Int, Int) {
+        guard from < s.count else { return (from, from, from) }
         var pos = from
-        let r = s.rune(pos)
-        if let closer = closers[r] {
-            let inner = pos + r.utf16.count
-            let lineEnd = s.index(of: "\r\n", from: inner, to: s.count) ?? s.count
-            if let e = s.index(of: closer, from: inner, to: lineEnd) { return (inner, e, e + closer.utf16.count) }
+        if let closer = closerUnits[s[pos]] {
+            let inner = pos + 1
+            let lineEnd = s.lineEnd(from: inner, to: s.count)
+            if let e = s.index(of: closer, from: inner, to: lineEnd) { return (inner, e, e + 1) }
             pos = inner
         }
         var end = pos
         while end < s.count {
-            let ch = s.rune(end)
-            if [" ", "\t", "\"", "'", "`", "<", ">", ")"].contains(ch) || stops.contains(ch) || "：＝（【「『“‘".contains(ch) { break }
-            end += ch.utf16.count
+            let c = s[end]
+            if valueBreakUnits.contains(c) { break }
+            end += s.runeLength(at: end)
         }
         let next = end
-        while end > pos, let c = s.char(end - 1), ".,;:!?]}".contains(c) { end -= 1 } // sentence punctuation after the value stays
+        while end > pos && trimPunctUnits.contains(s[end - 1]) { end -= 1 } // sentence punctuation after the value stays
         return (pos, end, next)
     }
 
@@ -428,35 +685,47 @@ public struct DiagMasker: Sendable {
     private static let paddedBase64 = regex("^[A-Za-z0-9+/_-]+={1,2}$")
     private static let envName = regex("^(?:[A-Z][A-Z0-9_]*|[a-z][a-z0-9_]*)=$")
 
-    private static func matches(_ re: NSRegularExpression, _ s: String) -> [NSRange] {
-        re.matches(in: s, range: NSRange(location: 0, length: (s as NSString).length)).map(\.range)
+    private static func firstMatchRange(_ re: NSRegularExpression, _ s: String) -> NSRange? {
+        let r = re.rangeOfFirstMatch(in: s, range: NSRange(location: 0, length: s.utf16.count))
+        return r.location == NSNotFound ? nil : r
     }
 
     private static func nameLike(_ seg: String) -> Bool {
-        if !matches(uuid, seg).isEmpty { return true }
-        guard !matches(nameSegment, seg).isEmpty else { return false }
+        if seg.utf8.count == 36, firstMatchRange(uuid, seg) != nil { return true }
+        guard firstMatchRange(nameSegment, seg) != nil else { return false }
         let head = String(seg.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
-        let humps = matches(hump, head)
-        let short = humps.filter { $0.length <= 2 }.count
+        let humps = hump.matches(in: head, range: NSRange(location: 0, length: head.utf16.count))
+        var short = 0
+        for h in humps where h.range.length <= 2 { short += 1 }
         return humps.count < 3 || short * 3 <= humps.count
     }
 
     private static func highEntropy(_ input: String) -> String {
-        let s = Units(input)
+        guard input.utf8.count >= 20 && hasEntropyCandidate(input) else { return input }
+        var units: Units?
         var spans: [Span] = []
-        for m in matches(entropy, input) {
+        entropy.enumerateMatches(in: input, options: [], range: NSRange(location: 0, length: input.utf16.count)) { res, _, _ in
+            guard let m = res?.range else { return }
+            let s: Units
+            if let existing = units {
+                s = existing
+            } else {
+                let created = Units(input)
+                units = created
+                s = created
+            }
             var (a, b) = trimRun(s, m.location, m.location + m.length)
             // internal/redact assignment (BG427-01): a key-length value after
             // a leading NAME= is judged alone.
-            if let n = matches(assignment, s.slice(a, b)).first {
+            if let n = firstMatchRange(assignment, s.slice(a, b)) {
                 let (va, vb) = trimRun(s, a + n.length, b)
                 if vb - va >= 20 { (a, b) = (va, vb) }
             }
-            if b - a < 20 { continue }
+            if b - a < 20 { return }
             let run = s.slice(a, b)
             if !run.contains("/") {
                 if random(run) { spans.append(Span(a: a, b: b)) }
-                continue
+                return
             }
             var segs: [Span] = []
             // long: a 20+ segment that is not random (a long name) makes the
@@ -464,7 +733,7 @@ public struct DiagMasker: Sendable {
             var names = true, long = false
             var i = a
             while i <= b {
-                let e = (s.index(of: "/", from: i, to: b) ?? b) - i
+                let e = (s.index(of: 47, from: i, to: b) ?? b) - i
                 let seg = s.slice(i, i + e)
                 let name = nameLike(seg)
                 if e >= 20 && !name {
@@ -473,29 +742,35 @@ public struct DiagMasker: Sendable {
                 if !name { names = false }
                 i += e + 1
             }
-            let url = a >= 3 && s.slice(a - 3, a) == "://"
+            let url = a >= 3 && s[a - 3] == 58 && s[a - 2] == 47 && s[a - 1] == 47
             if !segs.isEmpty {
-                spans += segs
+                spans.append(contentsOf: segs)
             } else if !names && !url && !long && random(run) {
                 spans.append(Span(a: a, b: b))
             }
         }
+        guard let s = units, !spans.isEmpty else { return input }
         return maskSpans(s, spans)
     }
 
     private static let assignment = regex("^[A-Za-z_][A-Za-z0-9_.-]*=")
 
+    @inline(__always)
+    private static func isRunTrimUnit(_ c: UInt16) -> Bool {
+        c == 46 || c == 95 || c == 45 || c == 47
+    }
+
     private static func trimRun(_ s: Units, _ from: Int, _ to: Int) -> (Int, Int) {
         var (a, b) = (from, to)
-        while a < b && "._-/".utf16.contains(s[a]) { a += 1 }
-        while b > a && "._-/".utf16.contains(s[b - 1]) { b -= 1 }
+        while a < b && isRunTrimUnit(s[a]) { a += 1 }
+        while b > a && isRunTrimUnit(s[b - 1]) { b -= 1 }
         return (a, b)
     }
 
     private static func isHex(_ c: String) -> Bool { c.allSatisfy { $0.isHexDigit && $0.isASCII } }
 
     private static func random(_ c: String) -> Bool {
-        if let p = matches(shortPrefix, c).first {
+        if let p = firstMatchRange(shortPrefix, c) {
             let rest = String(c.dropFirst(p.length))
             if rest.count >= 32 && isHex(rest) { return true }
         }
@@ -513,7 +788,7 @@ public struct DiagMasker: Sendable {
         if lower == 0 && other == 0 && upper > 0 && digit > 0 { return true } // base32 / AWS-style keys
         // Padded base64 or base64url; a one-case name before a single = is an
         // assignment (NAME_TOKEN=***), not padding (BG403-01).
-        return upper + lower > 0 && !matches(paddedBase64, c).isEmpty && matches(envName, c).isEmpty
+        return upper + lower > 0 && firstMatchRange(paddedBase64, c) != nil && firstMatchRange(envName, c) == nil
     }
 
     // MARK: one-time codes
@@ -529,20 +804,42 @@ public struct DiagMasker: Sendable {
         + "([A-Za-z0-9_]+(?:-[A-Za-z0-9_]+){0,2})(-?)")
 
     private static func maskOneTimeCodes(_ input: String) -> String {
+        guard containsUTF8(input, sentinelOTPZh) || containsASCIIFolded(input, sentinelOTPCode) else { return input }
+        let ms = oneTimeCode.matches(in: input, range: NSRange(location: 0, length: input.utf16.count))
+        guard !ms.isEmpty else { return input }
         let s = input as NSString
-        var out = input
-        for m in oneTimeCode.matches(in: input, range: NSRange(location: 0, length: s.length)).reversed() {
-            let value = s.substring(with: m.range(at: 3))
-            let n = value.count - value.filter { $0 == "-" || $0 == "_" }.count
-            let hasDigit = value.contains { $0.isASCII && $0.isNumber }
-            guard m.range(at: 4).length == 0, (4...12).contains(n), hasDigit || value.uppercased() == value,
-                  let range = Range(m.range(at: 3), in: out) else { continue }
-            out.replaceSubrange(range, with: mask)
+        var out = ""
+        var cursor = 0
+        var changed = false
+        for m in ms {
+            guard m.range(at: 4).length == 0 else { continue }
+            let r3 = m.range(at: 3)
+            guard r3.location != NSNotFound, r3.location >= cursor else { continue }
+            let value = s.substring(with: r3)
+            var n = 0
+            var hasDigit = false
+            var noLower = true
+            for b in value.utf8 {
+                if b == 45 || b == 95 { continue }
+                n += 1
+                if b >= 48 && b <= 57 { hasDigit = true }
+                else if b >= 97 && b <= 122 { noLower = false }
+            }
+            guard (4...12).contains(n), hasDigit || noLower else { continue }
+            out += s.substring(with: NSRange(location: cursor, length: r3.location - cursor)) + mask
+            cursor = r3.location + r3.length
+            changed = true
         }
-        return out
+        guard changed else { return input }
+        return out + s.substring(from: cursor)
     }
 
-    private let homes: [NSRegularExpression]
+    private struct HomeRule: Sendable {
+        let bytes: [UInt8]
+        let regex: NSRegularExpression
+    }
+
+    private let homes: [HomeRule]
 
     /// Each home and its symlink target; empty and "/" are ignored.
     public init(homes: [String]) {
@@ -557,18 +854,22 @@ public struct DiagMasker: Sendable {
             add(URL(fileURLWithPath: home).resolvingSymlinksInPath().path)
         }
         // Longest first, and only the whole name: /Users/dev2 is not under /Users/dev.
-        self.homes = list.sorted { $0.count > $1.count }.map {
-            try! NSRegularExpression(pattern: NSRegularExpression.escapedPattern(for: $0) + "([^A-Za-z0-9_.-]|\\z)")
+        self.homes = list.sorted { $0.count > $1.count }.map { path in
+            HomeRule(
+                bytes: Array(path.utf8),
+                regex: try! NSRegularExpression(pattern: NSRegularExpression.escapedPattern(for: path) + "([^A-Za-z0-9_.-]|\\z)")
+            )
         }
     }
 
     /// The credential rules alone, as `redact.Text` (no home rule).
     public static func credentials(_ input: String) -> String {
         guard !input.isEmpty else { return input }
-        var s = PEMRedact.text(input) // BG263-01: redact.go maskPEM, before the structural forms
-        for (re, replace) in structural { s = apply(re, replace, to: s) }
+        // BG263-01: redact.go maskPEM, before the structural forms.
+        let afterPEM = containsUTF8(input, sentinelPrivateKey) ? PEMRedact.text(input) : input
+        let afterStructural = maskStructural(afterPEM)
         // One-time codes last, as redact.Text does.
-        return maskOneTimeCodes(highEntropy(keywordWindow(s)))
+        return maskOneTimeCodes(highEntropy(keywordWindow(afterStructural)))
     }
 
     /// The home directory is replaced first, as internal/diag Masker.Text: a
@@ -577,9 +878,11 @@ public struct DiagMasker: Sendable {
     /// and the home rule would no longer match. The credential rules still
     /// run afterwards, so a home path never bypasses them.
     public func text(_ input: String) -> String {
+        guard !input.isEmpty else { return input }
         var s = input
-        for re in homes {
-            s = re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "~$1")
+        for home in homes {
+            guard Self.containsUTF8(s, home.bytes) else { continue }
+            s = home.regex.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: s.utf16.count), withTemplate: "~$1")
         }
         return Self.credentials(s)
     }

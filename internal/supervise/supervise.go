@@ -492,7 +492,15 @@ func (s *supervisor) runChild(ctx context.Context, exe string, m mode) result {
 	probeCtx, stopProbe := context.WithCancel(ctx)
 	defer stopProbe()
 	go func() {
+		probeStart := time.Now()
+		timer := time.NewTimer(0)
+		defer timer.Stop()
 		for {
+			select {
+			case <-probeCtx.Done():
+				return
+			case <-timer.C:
+			}
 			hc, cancel := context.WithTimeout(probeCtx, 2*time.Second)
 			err := o.Health(hc)
 			cancel()
@@ -500,11 +508,11 @@ func (s *supervisor) runChild(ctx context.Context, exe string, m mode) result {
 				close(healthy)
 				return
 			}
-			select {
-			case <-probeCtx.Done():
-				return
-			case <-time.After(o.HealthEvery):
+			wait := o.HealthEvery
+			if time.Since(probeStart) < time.Second {
+				wait = min(20*time.Millisecond, wait)
 			}
+			timer.Reset(wait)
 		}
 	}()
 	var deadline <-chan time.Time

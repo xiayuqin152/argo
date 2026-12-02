@@ -6,12 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"loom/internal/rgdist/rgtest"
 )
@@ -512,5 +517,211 @@ func TestRGMatchPath(t *testing.T) {
 		if got != c.path || ok != c.ok {
 			t.Errorf("rgMatchPath(%s) = %q, %v; want %q, %v", c.input, got, ok, c.path, c.ok)
 		}
+	}
+}
+
+func TestReadRGLineIntoEdgeCases(t *testing.T) {
+	// Single-chunk limit < reader buffer size must still flag tooLong.
+	r := bufio.NewReaderSize(strings.NewReader("0123456789abcdef\nok\n"), 4096)
+	var scratch []byte
+	line, scratch, tooLong, err := readRGLineInto(r, 8, scratch)
+	if err != nil || !tooLong || len(line) != 0 {
+		t.Fatalf("single-chunk oversize: line=%q tooLong=%v err=%v", line, tooLong, err)
+	}
+	line, scratch, tooLong, err = readRGLineInto(r, 8, scratch)
+	if err != nil || tooLong || string(line) != "ok\n" {
+		t.Fatalf("next line after oversize: line=%q tooLong=%v err=%v", line, tooLong, err)
+	}
+
+	// Multi-chunk lines within limit reuse scratch backing capacity.
+	r2 := bufio.NewReaderSize(strings.NewReader(strings.Repeat("a", 100)+"\n"+strings.Repeat("b", 120)+"\ntail"), 32)
+	line, scratch, tooLong, err = readRGLineInto(r2, 200, nil)
+	if err != nil || tooLong || string(line) != strings.Repeat("a", 100)+"\n" {
+		t.Fatalf("multi-chunk 1: len=%d tooLong=%v err=%v", len(line), tooLong, err)
+	}
+	cap1 := cap(scratch)
+	line, scratch, tooLong, err = readRGLineInto(r2, 200, scratch)
+	if err != nil || tooLong || string(line) != strings.Repeat("b", 120)+"\n" {
+		t.Fatalf("multi-chunk 2: len=%d tooLong=%v err=%v", len(line), tooLong, err)
+	}
+	if cap(scratch) < cap1 {
+		t.Fatalf("scratch capacity shrank from %d to %d", cap1, cap(scratch))
+	}
+	// EOF without trailing newline.
+	line, _, tooLong, err = readRGLineInto(r2, 200, scratch)
+	if !errors.Is(err, io.EOF) || tooLong || string(line) != "tail" {
+		t.Fatalf("eof tail: line=%q tooLong=%v err=%v", line, tooLong, err)
+	}
+}
+
+func TestRGMatchPathBytesParityAndAllocs(t *testing.T) {
+	cases := []struct {
+		name  string
+		input []byte
+	}{
+		{"ascii match", []byte(`{"type":"match","data":{"path":{"text":"/tmp/a/b.jsonl"},"lines":{"text":"hello"}}}`)},
+		{"utf8 match", []byte(`{"type":"match","data":{"path":{"text":"/tmp/目录/会话.jsonl"},"lines":{"text":"hello"}}}`)},
+		{"begin", []byte(`{"type":"begin","data":{"path":{"text":"/tmp/a.jsonl"}}}`)},
+		{"end", []byte(`{"type":"end","data":{"path":{"text":"/tmp/a.jsonl"}}}`)},
+		{"summary", []byte(`{"type":"summary","data":{"elapsed_total":{"secs":0}}}`)},
+		{"context", []byte(`{"type":"context","data":{"path":{"text":"/tmp/a.jsonl"}}}`)},
+		{"reordered summary", []byte(`{"data":{"elapsed_total":{"secs":0}},"type":"summary"}`)},
+		{"reordered match", []byte(`{"data":{"lines":{"text":"first"},"path":{"text":"/later"}},"type":"match"}`)},
+		{"escaped quote", []byte(`{"type":"match","data":{"path":{"text":"/a/quoted\"name"},"lines":{"text":"large"}}}`)},
+		{"escaped backslash", []byte(`{"type":"match","data":{"path":{"text":"/a/back\\slash"},"lines":{"text":"large"}}}`)},
+		{"control byte", []byte("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"/a/\x01b\"},\"lines\":{\"text\":\"x\"}}}")},
+		{"invalid utf8", []byte("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"/a/\xffb\"},\"lines\":{\"text\":\"x\"}}}")},
+		{"extra key in path object", []byte(`{"type":"match","data":{"path":{"text":"/a/b","bytes":"Lw=="},"lines":{"text":"x"}}}`)},
+		{"truncated path", []byte(`{"type":"match","data":{"path":{"text":"/a/b`)},
+		{"malformed after quote", []byte(`{"type":"match","data":{"path":{"text":"/a/b"junk}}}`)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantPath, wantOK := rgMatchPathDecode(tc.input)
+			gotBytes, gotOK := rgMatchPathBytes(tc.input)
+			if gotOK != wantOK || string(gotBytes) != wantPath {
+				t.Fatalf("rgMatchPathBytes = (%q, %v), want (%q, %v)", gotBytes, gotOK, wantPath, wantOK)
+			}
+			gotStr, gotStrOK := rgMatchPath(tc.input)
+			if gotStrOK != wantOK || gotStr != wantPath {
+				t.Fatalf("rgMatchPath = (%q, %v), want (%q, %v)", gotStr, gotStrOK, wantPath, wantOK)
+			}
+		})
+	}
+
+	for _, sample := range [][]byte{
+		[]byte(`{"type":"match","data":{"path":{"text":"/tmp/a/b.jsonl"},"lines":{"text":"hello"}}}`),
+		[]byte(`{"type":"match","data":{"path":{"text":"/tmp/目录/会话.jsonl"},"lines":{"text":"hello"}}}`),
+		[]byte(`{"type":"begin","data":{"path":{"text":"/tmp/a.jsonl"}}}`),
+		[]byte(`{"type":"end","data":{"path":{"text":"/tmp/a.jsonl"}}}`),
+		[]byte(`{"type":"summary","data":{"elapsed_total":{"secs":0}}}`),
+		[]byte(`{"type":"context","data":{"path":{"text":"/tmp/a.jsonl"}}}`),
+	} {
+		allocs := testing.AllocsPerRun(100, func() {
+			_, _ = rgMatchPathBytes(sample)
+		})
+		if allocs != 0 {
+			t.Fatalf("rgMatchPathBytes(%s) allocated %v times, want 0", sample, allocs)
+		}
+	}
+}
+
+// legacySearchSnippet is the reference rune-slice implementation for parity checks.
+func legacySearchSnippet(text string, re *regexp.Regexp) (string, [][2]int) {
+	runes := []rune(text)
+	for i, r := range runes {
+		if unicode.IsControl(r) {
+			runes[i] = ' '
+		}
+	}
+	clean := string(runes)
+	byteMatches := re.FindAllStringIndex(clean, -1)
+	if len(byteMatches) == 0 {
+		return "", nil
+	}
+	locations := make([][2]int, 0, len(byteMatches))
+	lastByte, lastRune := 0, 0
+	for _, m := range byteMatches {
+		startRune := lastRune + utf8.RuneCountInString(clean[lastByte:m[0]])
+		endRune := startRune + utf8.RuneCountInString(clean[m[0]:m[1]])
+		locations = append(locations, [2]int{startRune, endRune})
+		lastByte, lastRune = m[0], startRune
+	}
+	hit := locations[0]
+	size := SearchSnippetRunes
+	if hit[1]-hit[0] > size {
+		size = hit[1] - hit[0]
+	}
+	start := hit[0] - (size-(hit[1]-hit[0]))/2
+	if start < 0 {
+		start = 0
+	}
+	end := start + size
+	if end > len(runes) {
+		end = len(runes)
+		start = end - size
+		if start < 0 {
+			start = 0
+		}
+	}
+	shift := 0
+	prefix, suffix := "", ""
+	if start > 0 {
+		prefix, shift = "…", 1
+	}
+	if end < len(runes) {
+		suffix = "…"
+	}
+	ranges := make([][2]int, 0, len(locations))
+	for _, loc := range locations {
+		if loc[0] < start || loc[1] > end {
+			continue
+		}
+		ranges = append(ranges, [2]int{loc[0] - start + shift, loc[1] - start + shift})
+	}
+	return prefix + string(runes[start:end]) + suffix, ranges
+}
+
+func TestSearchSnippetParity(t *testing.T) {
+	// cleanSearchSnippetText must be zero-alloc on clean ASCII and UTF-8 text.
+	for _, clean := range []string{
+		"plain ascii sentence with spaces",
+		"包含中文和 emoji 的干净文本 🚀",
+	} {
+		allocs := testing.AllocsPerRun(100, func() {
+			if got := cleanSearchSnippetText(clean); got != clean {
+				t.Fatalf("cleanSearchSnippetText modified clean text: %q", got)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("cleanSearchSnippetText(%q) allocated %v, want 0", clean, allocs)
+		}
+	}
+
+	// Build a straddling literal test where "abcdef" straddles endByte so "abc" must NOT match.
+	// First hit "abc" at rune 100 (len 3): wantBefore=(160-3)/2=78, start=22, end=182.
+	// Put "abcdef" starting at rune 179 (179..185 straddles 182; "abc" alone would be 179..182 <= 182!).
+	straddle := strings.Repeat("x", 100) + "abc" + strings.Repeat("y", 76) + "abcdef" + strings.Repeat("z", 50)
+	// Same setup with Unicode (?i) case-folding: Kelvin sign K (U+212A, 3 bytes) folds to 'k'.
+	// Put "abKdef" straddling endByte when searching literal "abkdef abk".
+	kelvinStraddle := strings.Repeat("x", 100) + "abk" + strings.Repeat("y", 76) + "abKdef" + strings.Repeat("z", 50)
+
+	cases := []struct {
+		name  string
+		text  string
+		query string
+		regex bool
+	}{
+		{"c0 controls", "a\x00b\tc\nd\re\x1ff\x7fg needle h\ni", "needle", false},
+		{"c1 controls", "pre\u0080mid\u0085end\u009f needle tail\u0090", "needle", false},
+		{"invalid utf8", "bad\xffbyte\xfe" + strings.Repeat("甲", 90) + "needle" + strings.Repeat("乙", 90) + "\xff", "needle", false},
+		{"hit near start", "abc needle " + strings.Repeat("z", 300), "needle", false},
+		{"hit near end", strings.Repeat("甲", 250) + "needle" + "尾尾", "needle", false},
+		{"hit longer than snippet", strings.Repeat("a", 20) + strings.Repeat("N", 200) + strings.Repeat("b", 20), strings.Repeat("N", 200), false},
+		{"straddling literal overlap", straddle, "abcdef abc", false},
+		{"unicode case-folding straddle", kelvinStraddle, "abkdef abk", false},
+		{"multi literal hits cjk", strings.Repeat("甲", 100) + "限流" + "中" + "根因" + strings.Repeat("乙", 100), "限流 根因", false},
+		{"regex start anchor", "prefix foo " + strings.Repeat("x", 200) + " foo", `^prefix foo`, true},
+		{"regex end anchor", strings.Repeat("x", 200) + " endtoken", `endtoken$`, true},
+		{"regex word boundary", strings.Repeat("a", 90) + " foo foobar foo " + strings.Repeat("b", 90), `\bfoo\b`, true},
+		{"regex zero-length a*", strings.Repeat("b", 300), `a*`, true},
+		{"regex zero-length a? mixed", strings.Repeat("ba", 150), `a?`, true},
+		{"regex zero-length short", "bbbb", `a*`, true},
+		{"regex no match", "hello world", `zzz`, true},
+		{"literal no match", "hello world", "zzz", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			q, err := compileSearch(SearchOptions{Query: tc.query, Regex: tc.regex})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantSnip, wantRanges := legacySearchSnippet(tc.text, q.any)
+			gotSnip, gotRanges := searchSnippet(tc.text, q.any, q.maxLiteralRunes)
+			if gotSnip != wantSnip || !slices.Equal(gotRanges, wantRanges) {
+				t.Fatalf("searchSnippet mismatch:\n got: %q %v\nwant: %q %v", gotSnip, gotRanges, wantSnip, wantRanges)
+			}
+		})
 	}
 }

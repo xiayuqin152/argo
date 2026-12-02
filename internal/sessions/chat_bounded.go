@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
@@ -24,6 +26,27 @@ const BoundedChatBytes = 1 << 20
 const boundedChatStringBytes = 64 << 10
 
 var errChatIdentityTooLarge = errors.New("原生会话身份超出聊天响应字节上限")
+
+var boundedChunkPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, pageChunk)
+		return &b
+	},
+}
+
+type jsonByteCounter int
+
+func (c *jsonByteCounter) Write(p []byte) (int, error) {
+	*c += jsonByteCounter(len(p))
+	return len(p), nil
+}
+
+func boolJSONBytes(v bool) int {
+	if v {
+		return 4
+	}
+	return 5
+}
 
 // BoundedChatItem keeps the ordinary projection, with an independent identity
 // for every block even when an unusually large native ID needs shortening.
@@ -83,18 +106,35 @@ func openBoundedTranscript(ctx context.Context, path string) (*os.File, int64, e
 		return nil, 0, err
 	}
 	size := info.Size()
-	buf := make([]byte, pageChunk)
+	if size == 0 {
+		return f, 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		f.Close()
+		return nil, 0, err
+	}
+	var last [1]byte
+	if n, err := f.ReadAt(last[:], size-1); err != nil && !errors.Is(err, io.EOF) {
+		f.Close()
+		return nil, 0, err
+	} else if n == 1 && last[0] == '\n' {
+		return f, size, nil
+	}
+	bufPtr := boundedChunkPool.Get().(*[]byte)
+	defer boundedChunkPool.Put(bufPtr)
+	buf := *bufPtr
 	for size > 0 {
 		if err := ctx.Err(); err != nil {
 			f.Close()
 			return nil, 0, err
 		}
 		n := min(int64(len(buf)), size)
-		if _, err := f.ReadAt(buf[:n], size-n); err != nil && !errors.Is(err, io.EOF) {
+		read, err := f.ReadAt(buf[:n], size-n)
+		if err != nil && !errors.Is(err, io.EOF) {
 			f.Close()
 			return nil, 0, err
 		}
-		if i := bytes.LastIndexByte(buf[:n], '\n'); i >= 0 {
+		if i := bytes.LastIndexByte(buf[:read], '\n'); i >= 0 {
 			return f, size - n + int64(i) + 1, nil
 		}
 		size -= n
@@ -128,7 +168,8 @@ func ReadBoundedChatPage(ctx context.Context, engine, path, raw, direction strin
 	if err := checkCursor(f, cursor.offset, size); err != nil {
 		return BoundedChatPage{}, err
 	}
-	reader := boundedChatReader{ctx: ctx, f: f, size: size, engine: engine, buf: make([]byte, pageChunk), recordStart: -1}
+	reader := boundedChatReader{ctx: ctx, f: f, size: size, engine: engine, recordStart: -1}
+	defer reader.release()
 	if cursor.block > 0 {
 		if cursor.offset == size {
 			return BoundedChatPage{}, ErrBadCursor
@@ -149,6 +190,14 @@ func ReadBoundedChatPage(ctx context.Context, engine, path, raw, direction strin
 	p := BoundedChatPage{Bounded: true, ByteLimit: BoundedChatBytes, Identity: identity, Items: []BoundedChatItem{}, Size: size}
 	p.move(cursor, true)
 	p.move(cursor, false)
+	baseWire, err := json.Marshal(p)
+	if err != nil {
+		return BoundedChatPage{}, err
+	}
+	baseEnvelope := len(baseWire) + 1 - len(p.Start) - len(p.End) - boolJSONBytes(p.Older) - boolJSONBytes(p.Newer)
+	encodedBytes := len(baseWire) + 1
+	var itemCounter jsonByteCounter
+	itemEnc := json.NewEncoder(&itemCounter)
 	items := []BoundedChatItem{}
 	itemBytes := 0
 	scanned := int64(0)
@@ -200,22 +249,21 @@ func ReadBoundedChatPage(ctx context.Context, engine, path, raw, direction strin
 			// further instead of dropping it or returning an oversized page.
 			for cap := boundedChatStringBytes; ; cap /= 2 {
 				item := boundedChatItem(rawItem, at, cap)
-				encoded, err := json.Marshal(item)
-				if err != nil {
+				itemCounter = 0
+				if err := itemEnc.Encode(&item); err != nil {
 					return BoundedChatPage{}, err
 				}
-				n, err := candidate.encodedSize(itemBytes+len(encoded), len(items)+1)
-				if err != nil {
-					return BoundedChatPage{}, err
-				}
+				encodedLen := int(itemCounter) - 1
+				n := candidate.encodedSize(baseEnvelope, itemBytes+encodedLen, len(items)+1)
 				if n <= BoundedChatBytes {
 					items = append(items, item)
-					itemBytes += len(encoded)
+					itemBytes += encodedLen
+					encodedBytes = n
 					p, cursor = candidate, next
 					break
 				}
 				if len(items) > 0 {
-					return p.finish(items, forward)
+					return p.finish(items, forward, encodedBytes)
 				}
 				if cap <= 8 {
 					return BoundedChatPage{}, errChatIdentityTooLarge
@@ -235,22 +283,20 @@ func ReadBoundedChatPage(ctx context.Context, engine, path, raw, direction strin
 		candidate.move(cursor, forward)
 		// An empty record can still grow a cursor's decimal encoding. Keep
 		// the earlier span if that last byte would overflow a full page.
-		n, err := candidate.encodedSize(itemBytes, len(items))
-		if err != nil {
-			return BoundedChatPage{}, err
-		}
+		n := candidate.encodedSize(baseEnvelope, itemBytes, len(items))
 		if n > BoundedChatBytes {
 			if len(items) == 0 {
 				return BoundedChatPage{}, errChatIdentityTooLarge
 			}
-			return p.finish(items, forward)
+			return p.finish(items, forward, encodedBytes)
 		}
 		p = candidate
+		encodedBytes = n
 		if scanned >= pageScanBytes {
 			break
 		}
 	}
-	return p.finish(items, forward)
+	return p.finish(items, forward, encodedBytes)
 }
 
 func (p *BoundedChatPage) move(c chatCursor, forward bool) {
@@ -262,22 +308,18 @@ func (p *BoundedChatPage) move(c chatCursor, forward bool) {
 }
 
 // Items is empty while collecting. Its encoded [] is replaced by the sum of
-// each actual item encoding and its commas; envelope escaping is counted too.
-func (p BoundedChatPage) encodedSize(itemBytes, count int) (int, error) {
-	b, err := json.Marshal(p)
-	return len(b) + 1 + itemBytes + max(0, count-1), err
+// each actual item encoding and its commas; envelope escaping is counted once
+// in baseEnvelope.
+func (p BoundedChatPage) encodedSize(baseEnvelope, itemBytes, count int) int {
+	return baseEnvelope + len(p.Start) + len(p.End) + boolJSONBytes(p.Older) + boolJSONBytes(p.Newer) + itemBytes + max(0, count-1)
 }
 
-func (p BoundedChatPage) finish(items []BoundedChatItem, forward bool) (BoundedChatPage, error) {
+func (p BoundedChatPage) finish(items []BoundedChatItem, forward bool, encodedBytes int) (BoundedChatPage, error) {
 	if !forward {
 		slices.Reverse(items)
 	}
 	p.Items = items
-	encoded, err := json.Marshal(p)
-	if err != nil {
-		return BoundedChatPage{}, err
-	}
-	if len(encoded)+1 > BoundedChatBytes {
+	if encodedBytes > BoundedChatBytes {
 		return BoundedChatPage{}, errChatIdentityTooLarge
 	}
 	return p, nil
@@ -287,10 +329,13 @@ func boundedChatItem(raw BoundedChatItem, at chatCursor, cap int) BoundedChatIte
 	item := raw
 	item.Cursor = at.String()
 	item.TruncatedFields = slices.Clone(raw.TruncatedFields)
-	if raw.referenceSources != nil {
+	item.FileRefs = nil
+	if item.Type == "message" && raw.referenceSources != nil && len(raw.referenceSources.spans) > 0 {
 		source := *raw.referenceSources
 		source.spans = slices.Clone(source.spans)
 		item.referenceSources = &source
+	} else {
+		item.referenceSources = nil
 	}
 	for _, field := range []struct {
 		name  string
@@ -314,30 +359,28 @@ func boundedChatItem(raw BoundedChatItem, at chatCursor, cap int) BoundedChatIte
 			}
 		}
 	}
-	// References share the text field's encoded budget. Derive them again
-	// after every cut: a hidden suffix or half a path must never become a card.
-	for textCap := cap; ; textCap /= 2 {
-		item.FileRefs = nil
-		if item.Type == "message" {
+	if item.Type == "message" && item.referenceSources != nil {
+		var refCounter jsonByteCounter
+		refEnc := json.NewEncoder(&refCounter)
+		// References share the text field's encoded budget. Derive them again
+		// after every cut: a hidden suffix or half a path must never become a card.
+		for textCap := cap; ; textCap /= 2 {
 			item.FileRefs = item.referenceSources.visible(item.Text, slices.Contains(item.TruncatedFields, "text"))
-		}
-		textJSON, _ := json.Marshal(item.Text)
-		refBytes := 0
-		if len(item.FileRefs) > 0 {
-			refsJSON, _ := json.Marshal(item.FileRefs)
-			refBytes = len(`,"fileRefs":`) + len(refsJSON)
-		}
-		if len(textJSON)+refBytes <= cap {
-			break
-		}
-		if item.referenceSources != nil {
+			textBytes, _ := jsonStringBytes(context.Background(), item.Text)
+			refBytes := 0
+			if len(item.FileRefs) > 0 {
+				refCounter = 0
+				_ = refEnc.Encode(item.FileRefs)
+				refBytes = len(`,"fileRefs":`) + int(refCounter) - 1
+			}
+			if textBytes+refBytes <= cap {
+				break
+			}
 			item.Text, _, item.referenceSources.spans = boundedChatStringWithSpans(item.Text, textCap/2, item.referenceSources.spans)
-		} else {
-			item.Text, _ = boundedChatString(item.Text, textCap/2)
-		}
-		item.Truncated = true
-		if !slices.Contains(item.TruncatedFields, "text") {
-			item.TruncatedFields = append(item.TruncatedFields, "text")
+			item.Truncated = true
+			if !slices.Contains(item.TruncatedFields, "text") {
+				item.TruncatedFields = append(item.TruncatedFields, "text")
+			}
 		}
 	}
 	item.referenceSources = nil
@@ -345,18 +388,35 @@ func boundedChatItem(raw BoundedChatItem, at chatCursor, cap int) BoundedChatIte
 }
 
 // A single cached chunk finds adjacent JSONL boundaries in either direction.
-// Decoding the record uses ReadAt through a SectionReader, so it doesn't disturb
-// the boundary scan or read any other history into memory.
+// Decoding the record slices directly from the cached chunk when it fits, or
+// falls back to ReadAt through a SectionReader so it doesn't disturb the
+// boundary scan or read any other history into memory.
 type boundedChatReader struct {
 	ctx                    context.Context
 	f                      *os.File
 	size                   int64
 	engine                 string
+	bufPtr                 *[]byte
 	buf                    []byte
+	headBuf                []byte
+	br                     *bufio.Reader
 	base                   int64
 	used                   int
 	recordStart, recordEnd int64
 	projection             *boundedChatRecord
+}
+
+func (r *boundedChatReader) release() {
+	if r.bufPtr != nil {
+		boundedChunkPool.Put(r.bufPtr)
+		r.bufPtr = nil
+		r.buf = nil
+	}
+	if r.br != nil {
+		r.br.Reset(nil)
+		consumeReaderPool.Put(r.br)
+		r.br = nil
+	}
 }
 
 func (r *boundedChatReader) boundary(at int64, forward bool) (int64, error) {
@@ -369,13 +429,17 @@ func (r *boundedChatReader) boundary(at int64, forward bool) (int64, error) {
 			return 0, err
 		}
 		if r.used == 0 || forward && (pos < r.base || pos >= r.base+int64(r.used)) || !forward && (pos <= r.base || pos > r.base+int64(r.used)) {
+			if r.bufPtr == nil {
+				r.bufPtr = boundedChunkPool.Get().(*[]byte)
+				r.buf = *r.bufPtr
+			}
 			r.base = pos
 			if !forward {
-				r.base = max(0, pos-int64(len(r.buf)))
+				r.base = max(0, pos+1-int64(len(r.buf)))
 			}
 			n := min(int64(len(r.buf)), r.size-r.base)
 			if !forward {
-				n = pos - r.base
+				n = min(pos+1-r.base, r.size-r.base)
 			}
 			var err error
 			r.used, err = r.f.ReadAt(r.buf[:n], r.base)
@@ -410,38 +474,65 @@ func (r *boundedChatReader) record(start, end int64) (*boundedChatRecord, error)
 	if end-start <= 1 {
 		return r.projection, nil
 	}
-	head := make([]byte, min(end-start, pageHead))
-	if _, err := r.f.ReadAt(head, start); err != nil {
-		return nil, err
+	headLen := min(end-start, pageHead)
+	var head []byte
+	if r.used > 0 && start >= r.base && start+headLen <= r.base+int64(r.used) {
+		head = r.buf[start-r.base : start-r.base+headLen]
+	} else {
+		if r.headBuf == nil {
+			r.headBuf = make([]byte, pageHead)
+		}
+		head = r.headBuf[:headLen]
+		if _, err := r.f.ReadAt(head, start); err != nil {
+			return nil, err
+		}
 	}
 	if !providers.ChatRecordWanted(r.engine, head) {
 		return r.projection, nil
 	}
 	// Unlike pageRecord, this opt-in reader does not discard records over
 	// maxRecord. It decodes one record, then bounds every outgoing field.
-	decoder := json.NewDecoder(chatContextReader{r.ctx, io.NewSectionReader(r.f, start, end-start)})
 	var object map[string]any
-	if err := decoder.Decode(&object); err != nil {
-		if r.ctx.Err() != nil {
-			return nil, r.ctx.Err()
-		}
-		var syntax *json.SyntaxError
-		var valueType *json.UnmarshalTypeError
-		if !errors.As(err, &syntax) && !errors.As(err, &valueType) && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+	if r.used > 0 && start >= r.base && end <= r.base+int64(r.used) {
+		if err := r.ctx.Err(); err != nil {
 			return nil, err
 		}
-		return r.projection, nil // malformed native lines follow the legacy filtering
-	}
-	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
-		if r.ctx.Err() != nil {
-			return nil, r.ctx.Err()
+		if err := json.Unmarshal(r.buf[start-r.base:end-r.base], &object); err != nil {
+			var syntax *json.SyntaxError
+			var valueType *json.UnmarshalTypeError
+			if !errors.As(err, &syntax) && !errors.As(err, &valueType) {
+				return nil, err
+			}
+			return r.projection, nil // malformed native lines follow the legacy filtering
 		}
-		var syntax *json.SyntaxError
-		if err != nil && !errors.As(err, &syntax) && !errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil, err
+	} else {
+		if r.br == nil {
+			r.br = consumeReaderPool.Get().(*bufio.Reader)
 		}
-		return r.projection, nil
+		r.br.Reset(chatContextReader{r.ctx, io.NewSectionReader(r.f, start, end-start)})
+		decoder := json.NewDecoder(r.br)
+		if err := decoder.Decode(&object); err != nil {
+			if r.ctx.Err() != nil {
+				return nil, r.ctx.Err()
+			}
+			var syntax *json.SyntaxError
+			var valueType *json.UnmarshalTypeError
+			if !errors.As(err, &syntax) && !errors.As(err, &valueType) && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, err
+			}
+			return r.projection, nil // malformed native lines follow the legacy filtering
+		}
+		var extra any
+		if err := decoder.Decode(&extra); err != io.EOF {
+			if r.ctx.Err() != nil {
+				return nil, r.ctx.Err()
+			}
+			var syntax *json.SyntaxError
+			if err != nil && !errors.As(err, &syntax) && !errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, err
+			}
+			return r.projection, nil
+		}
 	}
 	projection, err := newBoundedChatRecord(r.ctx, r.engine, object)
 	r.projection = projection

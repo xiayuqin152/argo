@@ -44,10 +44,39 @@ export function openTabSearch(anchor, rows) {
   let query = '';
   let sel = -1;            // index into the currently rendered items
   let items = [];          // filtered rows in render order
+  let optionEls = [];      // live li[role="option"] nodes matching items
+  let markedSel = -1;      // index currently marked aria-selected="true"
+  let renderedSnap = null; // primitive row snapshots for last painted list, 'empty', or null
   let closed = false;
   const offEvents = [];
 
-  const options = () => [...ul.querySelectorAll('li[role="option"]')];
+  const eventTargetEl = (target) => (typeof target?.closest === 'function' ? target : target?.parentElement || null);
+  function logoKey(logo) {
+    if (logo == null || logo === false) return '';
+    if (typeof logo !== 'object') return 't:' + logo;
+    if (logo._childrenSignature) {
+      return 'sig:' + logo.tagName + '\0' + (logo.getAttribute?.('class') || '') + '\0' + logo._childrenSignature;
+    }
+    if (logo.tagName === 'IMG') {
+      return 'img:' + (logo.getAttribute?.('class') || '') + '\0' + (logo.getAttribute?.('src') || '');
+    }
+    if (logo.tagName === 'SPAN' && logo.classList?.contains?.('st')) {
+      const kids = logo.childNodes;
+      let childSig = null;
+      if (!kids || kids.length === 0) childSig = '';
+      else if (kids.length === 1 && kids[0]?._childrenSignature) childSig = kids[0]._childrenSignature;
+      if (childSig !== null) {
+        return 'st:' + (logo.getAttribute?.('class') || '') + '\0' + (logo.getAttribute?.('aria-label') || '') + '\0' + childSig;
+      }
+    }
+    if (typeof logo.outerHTML === 'string') return 'html:' + logo.outerHTML;
+    return null;
+  }
+  function samePos(a, b) {
+    if (a.length !== b.length) return false;
+    for (let k = 0; k < a.length; k++) if (a[k] !== b[k]) return false;
+    return true;
+  }
   const currentRows = () => {
     try { return rows() || []; } catch { return []; }
   };
@@ -60,68 +89,114 @@ export function openTabSearch(anchor, rows) {
     // the selection at the first result.
     const prevSelId = resetSel ? null : items[sel]?.row.id ?? null;
     const fresh = currentRows();
-    const result = filterTabRows(fresh, query);
-    items = result.items;
-    ul.textContent = '';
     if (!fresh.length) {
       // Every tab went away (the last one was closed): nothing to list.
       close(true);
       return;
     }
-    if (!items.length) {
+    const result = filterTabRows(fresh, query);
+    const nextItems = result.items;
+    const nextStatus = query ? (nextItems.length ? `${nextItems.length} 个匹配` : '没有匹配的标签') : `${fresh.length} 个标签`;
+    if (!nextItems.length) {
+      items = nextItems;
       sel = -1;
-      ul.append(h('li.tbs-none', { role: 'presentation' }, '没有匹配的标签'));
+      optionEls = [];
+      markedSel = -1;
+      if (renderedSnap !== 'empty') {
+        renderedSnap = 'empty';
+        ul.replaceChildren(h('li.tbs-none', { role: 'presentation' }, '没有匹配的标签'));
+      }
       input.removeAttribute('aria-activedescendant');
       // A live refresh removed the focused result. Keep the keyboard in the
       // overlay so the query can be edited or Escape can dismiss it.
       if (restoreRowFocus) input.focus({ preventScroll: true });
-    } else {
-      items.forEach((entry, i) => {
-        const { row, pos } = entry;
-        const name = `${row.tag ? `${row.title} · ${row.tag}` : row.title}，标签 ${i + 1}`;
-        const li = h('li', {
-          role: 'option', id: 'tbs-opt-' + i, tabindex: '-1',
-          'aria-selected': i === sel ? 'true' : 'false',
-          dataset: { tab: row.id },
-          'aria-label': row.words ? `${name}，${row.words}${row.active ? '，当前' : ''}` : `${name}${row.active ? '，当前' : ''}`,
-          onmousemove: (e) => { if (sel !== i && e.target.closest('button') === null) setSel(i, false); },
-          onclick: (e) => { if (!e.target.closest('button.tbs-close')) choose(row); },
-        },
-          h('span.tbs-logo', row.logo || null),
-          h('span.tbs-name', highlight(row.title, pos), row.tag ? h('span.tbs-tag', ' · ' + row.tag) : null),
-          row.words ? h('span.tbs-words', row.words) : null,
-          row.active ? h('span.tbs-cur', '当前') : null,
-          h('button.tbs-close', {
-            type: 'button', tabindex: '-1', 'aria-label': `关闭标签 ${name}`, title: '关闭标签（Delete）',
-            onclick: (e) => { e.stopPropagation(); row.onDelete(); },
-          }, icon('x')));
-        ul.append(li);
-      });
-      // Follow the same logical tab across the rebuild; otherwise the first
-      // row. A query change resets sel before paint() is called.
-      const kept = prevSelId !== null ? items.findIndex((it) => it.row.id === prevSelId) : -1;
-      sel = kept >= 0 ? kept : 0;
-      mark(restoreRowFocus);
+      if (status.textContent !== nextStatus) status.textContent = nextStatus;
+      return;
     }
-    status.textContent = query ? (items.length ? `${items.length} 个匹配` : '没有匹配的标签') : `${fresh.length} 个标签`;
+    // Follow the same logical tab across the rebuild; otherwise the first
+    // row. A query change resets sel before paint() is called.
+    const kept = prevSelId !== null ? nextItems.findIndex((it) => it.row.id === prevSelId) : -1;
+    const nextSel = kept >= 0 ? kept : 0;
+    let same = Array.isArray(renderedSnap) && renderedSnap.length === nextItems.length;
+    let cacheable = true;
+    const nextSnap = new Array(nextItems.length);
+    for (let i = 0; i < nextItems.length; i++) {
+      const { row, pos } = nextItems[i];
+      const id = row.id, title = row.title, tag = row.tag || '', words = row.words || '', active = !!row.active;
+      const logo = logoKey(row.logo);
+      if (logo === null) {
+        cacheable = false;
+        same = false;
+      } else if (same) {
+        const prev = renderedSnap[i];
+        if (prev.id !== id || prev.title !== title || prev.tag !== tag || prev.words !== words
+          || prev.active !== active || prev.logo !== logo || !samePos(prev.pos, pos)) {
+          same = false;
+        }
+      }
+      if (cacheable) nextSnap[i] = { id, title, tag, words, active, pos, logo };
+    }
+    items = nextItems;
+    if (same) {
+      if (sel !== nextSel || markedSel !== nextSel) {
+        sel = nextSel;
+        mark();
+      }
+      if (status.textContent !== nextStatus) status.textContent = nextStatus;
+      return;
+    }
+    sel = nextSel;
+    renderedSnap = cacheable ? nextSnap : null;
+    const frag = typeof document.createDocumentFragment === 'function' ? document.createDocumentFragment() : null;
+    const nextOptions = new Array(items.length);
+    for (let i = 0; i < items.length; i++) {
+      const { row, pos } = items[i];
+      const name = `${row.tag ? `${row.title} · ${row.tag}` : row.title}，标签 ${i + 1}`;
+      const li = h('li', {
+        role: 'option', id: 'tbs-opt-' + i, tabindex: '-1',
+        'aria-selected': i === sel ? 'true' : 'false',
+        dataset: { tab: row.id, index: String(i) },
+        'aria-label': row.words ? `${name}，${row.words}${row.active ? '，当前' : ''}` : `${name}${row.active ? '，当前' : ''}`,
+      },
+        h('span.tbs-logo', row.logo || null),
+        h('span.tbs-name', highlight(row.title, pos), row.tag ? h('span.tbs-tag', ' · ' + row.tag) : null),
+        row.words ? h('span.tbs-words', row.words) : null,
+        row.active ? h('span.tbs-cur', '当前') : null,
+        h('button.tbs-close', {
+          type: 'button', tabindex: '-1', 'aria-label': `关闭标签 ${name}`, title: '关闭标签（Delete）',
+        }, icon('x')));
+      nextOptions[i] = li;
+      if (frag) frag.append(li);
+    }
+    if (frag) ul.replaceChildren(frag);
+    else ul.replaceChildren(...nextOptions);
+    optionEls = nextOptions;
+    markedSel = sel;
+    mark(restoreRowFocus);
+    if (status.textContent !== nextStatus) status.textContent = nextStatus;
   }
   function focusWasRowFocusId() {
     if (!focusWasRow()) return null;
     return document.activeElement?.closest?.('li[role="option"]')?.dataset?.tab || null;
   }
   function mark(restoreRowFocusId = null) {
-    const opts = options();
-    opts.forEach((li, i) => li.setAttribute('aria-selected', i === sel ? 'true' : 'false'));
+    if (markedSel !== sel) {
+      optionEls[markedSel]?.setAttribute('aria-selected', 'false');
+      optionEls[sel]?.setAttribute('aria-selected', 'true');
+      markedSel = sel >= 0 && sel < optionEls.length ? sel : -1;
+    }
     if (sel < 0) {
       input.removeAttribute('aria-activedescendant');
       return;
     }
     input.setAttribute('aria-activedescendant', 'tbs-opt-' + sel);
-    opts[sel]?.scrollIntoView({ block: 'nearest' });
+    optionEls[sel]?.scrollIntoView({ block: 'nearest' });
     // Rebuilds replace the focused row node: put the keyboard back on the
     // same logical tab (or the new selection when that tab is gone).
     if (restoreRowFocusId) {
-      const target = opts.find((li) => li.dataset.tab === restoreRowFocusId) || opts[sel];
+      const target = optionEls[sel]?.dataset.tab === restoreRowFocusId
+        ? optionEls[sel]
+        : (optionEls.find((li) => li.dataset.tab === restoreRowFocusId) || optionEls[sel]);
       target?.focus({ preventScroll: true });
     }
   }
@@ -131,7 +206,7 @@ export function openTabSearch(anchor, rows) {
     if (i < 0 || i >= items.length) return;
     sel = i;
     mark();
-    if (moveFocus) options()[i]?.focus({ preventScroll: true });
+    if (moveFocus) optionEls[i]?.focus({ preventScroll: true });
   }
   function choose(row) {
     if (!row) return;
@@ -142,6 +217,10 @@ export function openTabSearch(anchor, rows) {
     if (closed) return;
     closed = true;
     open = null;
+    optionEls = [];
+    markedSel = -1;
+    renderedSnap = null;
+    items = [];
     while (offEvents.length) offEvents.pop()();
     box.remove();
     anchor?.setAttribute('aria-expanded', 'false');
@@ -174,11 +253,37 @@ export function openTabSearch(anchor, rows) {
     query = input.value.trim();
     paint({ resetSel: true });
   });
-  ul.addEventListener('focusin', (e) => {
-    const li = e.target.closest?.('li[role="option"]');
+  ul.addEventListener('mousemove', (e) => {
+    const target = eventTargetEl(e.target);
+    const li = target?.closest?.('li[role="option"]');
+    if (!li || target.closest?.('button') !== null) return;
+    const i = Number(li.dataset.index);
+    if (i >= 0 && i < optionEls.length && optionEls[i] === li && i !== sel) setSel(i, false);
+  });
+  ul.addEventListener('click', (e) => {
+    const target = eventTargetEl(e.target);
+    const li = target?.closest?.('li[role="option"]');
     if (!li) return;
-    const i = options().indexOf(li);
-    if (i >= 0 && i !== sel) { sel = i; mark(); }
+    const i = Number(li.dataset.index);
+    if (i < 0 || i >= optionEls.length || optionEls[i] !== li) return;
+    const row = items[i]?.row;
+    if (!row) return;
+    if (target.closest?.('button.tbs-close')) {
+      e.stopPropagation();
+      row.onDelete();
+    } else {
+      choose(row);
+    }
+  });
+  ul.addEventListener('focusin', (e) => {
+    const target = eventTargetEl(e.target);
+    const li = target?.closest?.('li[role="option"]');
+    if (!li) return;
+    const i = Number(li.dataset.index);
+    if (i >= 0 && i < optionEls.length && optionEls[i] === li && i !== sel) {
+      sel = i;
+      mark();
+    }
   });
   box.addEventListener('keydown', (e) => {
     // The guard tracks the input's composition only; a row is not editable.

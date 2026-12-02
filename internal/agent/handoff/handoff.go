@@ -282,20 +282,23 @@ func Turns(msgs []Message) []string {
 // past the last turn keeps the last one: the conversation may have been
 // cleared since the user previewed it. It returns the turn actually used.
 func FromTurn(msgs []Message, from int) ([]Message, int) {
-	n := len(Turns(msgs))
-	if from <= 1 || n == 0 {
+	if from <= 1 {
 		return msgs, 1
 	}
-	from = min(from, n)
-	seen := 0
-	for i, m := range msgs {
-		if m.Role == "user" && strings.TrimSpace(m.Text) != "" {
-			if seen++; seen == from {
+	seen, last := 0, -1
+	for i := range msgs {
+		if msgs[i].Role == "user" && strings.TrimSpace(msgs[i].Text) != "" {
+			seen++
+			last = i
+			if seen == from {
 				return msgs[i:], from
 			}
 		}
 	}
-	return msgs, 1
+	if seen == 0 {
+		return msgs, 1
+	}
+	return msgs[last:], seen
 }
 
 var stepMark = map[string]string{"done": "[完成]", "in_progress": "[进行中]", "pending": "[未开始]"}
@@ -452,17 +455,41 @@ func Sanitize(s string) string {
 // line), a carriage return without a line feed rewrites the line, repeated
 // redraws of the same line are kept once and blank runs are collapsed.
 func TerminalTail(raw []byte, n int) string {
+	if n <= 0 {
+		return ""
+	}
 	lines := terminalOutput(raw, -1)
-	out := make([]string, len(lines))
-	for i, l := range lines {
-		out[i] = l.text
+	if len(lines) == 0 {
+		return ""
+	}
+	total := len(lines) - 1
+	for i := range lines {
+		total += len(lines[i].text)
+	}
+	var b strings.Builder
+	b.Grow(total)
+	for i := range lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(lines[i].text)
 	}
 	// Mask before a cap could discard a credential's identifying header.
-	out = strings.Split(redact.Text(strings.Join(out, "\n")), "\n")
-	if len(out) > n {
-		out = out[len(out)-n:]
+	masked := redact.Text(b.String())
+	if n >= len(lines) {
+		return masked
 	}
-	return strings.Join(out, "\n")
+	// Scan backward n times for '\n'; redact.Text can collapse multi-line
+	// blocks (such as PEM keys) to fewer than n lines.
+	end := len(masked)
+	for range n {
+		pos := strings.LastIndexByte(masked[:end], '\n')
+		if pos < 0 {
+			return masked
+		}
+		end = pos
+	}
+	return strings.Clone(masked[end+1:])
 }
 
 // TerminalAfter renders only characters emitted at/after a raw byte boundary.
@@ -470,29 +497,59 @@ func TerminalTail(raw []byte, n int) string {
 // protects a value emitted after registration. Rewrites retain provenance.
 // A completed last line retains its newline for incremental multi-line waits.
 func TerminalAfter(raw []byte, start int) string {
+	if start < 0 || start >= len(raw) {
+		return ""
+	}
 	lines := terminalOutput(raw, start)
+	total := 0
+	for i := range lines {
+		total += len(lines[i].text)
+		if i < len(lines)-1 || lines[i].newline {
+			total++
+		}
+	}
 	var plain strings.Builder
-	var fresh []bool
-	for i, l := range lines {
+	plain.Grow(total)
+	fresh := make([]bool, 0, total)
+	freshBytes := 0
+	for i := range lines {
+		l := &lines[i]
 		plain.WriteString(l.text)
-		for j, r := range []rune(l.text) {
-			for range len(string(r)) {
-				fresh = append(fresh, l.fresh[j])
+		j := 0
+		for _, r := range l.text {
+			yes := l.fresh[j]
+			j++
+			n := utf8.RuneLen(r)
+			if yes {
+				freshBytes += n
+			}
+			for range n {
+				fresh = append(fresh, yes)
 			}
 		}
 		if i < len(lines)-1 || l.newline {
 			plain.WriteByte('\n')
+			if l.newline {
+				freshBytes++
+			}
 			fresh = append(fresh, l.newline)
 		}
+	}
+	if freshBytes == 0 {
+		return ""
 	}
 	text := plain.String()
 	spans := redact.Spans(text)
 	var out strings.Builder
+	out.Grow(freshBytes)
 	for i, k := 0, 0; i < len(text); {
 		if k < len(spans) && i == spans[k][0] {
 			end, include := spans[k][1], false
 			for _, yes := range fresh[i:end] {
-				include = include || yes
+				if yes {
+					include = true
+					break
+				}
 			}
 			if include {
 				out.WriteString(redact.Mask)
@@ -516,85 +573,143 @@ type terminalOutputLine struct {
 
 // The terminal rendering shared by handoff and incremental event conditions.
 func terminalOutput(raw []byte, start int) []terminalOutputLine {
-	s := strings.ToValidUTF8(string(raw), "�")
-	after := -1
-	if start >= 0 {
-		after = utf8.RuneCountInString(strings.ToValidUTF8(string(raw[:min(start, len(raw))]), "�"))
+	trackFresh := start >= 0
+	// nextRune decodes one rune starting at pos, collapsing a maximal run of
+	// invalid UTF-8 bytes into a single U+FFFD to match strings.ToValidUTF8.
+	// Valid 3-byte U+FFFD sequences (size == 3) stay distinct.
+	nextRune := func(pos int) (rune, int) {
+		b := raw[pos]
+		if b < utf8.RuneSelf {
+			return rune(b), pos + 1
+		}
+		r, size := utf8.DecodeRune(raw[pos:])
+		if r == utf8.RuneError && size == 1 {
+			next := pos + 1
+			for next < len(raw) {
+				if raw[next] < utf8.RuneSelf {
+					break
+				}
+				r2, size2 := utf8.DecodeRune(raw[next:])
+				if r2 != utf8.RuneError || size2 != 1 {
+					break
+				}
+				next++
+			}
+			return utf8.RuneError, next
+		}
+		return r, pos + size
 	}
+
 	var lines []terminalOutputLine
 	var line []rune
 	var fresh []bool
 	flush := func(newline bool) {
-		text := strings.TrimRight(string(line), " \t")
-		marks := append([]bool(nil), fresh[:utf8.RuneCountInString(text)]...)
+		end := len(line)
+		for end > 0 && (line[end-1] == ' ' || line[end-1] == '\t') {
+			end--
+		}
+		text := string(line[:end])
+		var marks []bool
+		if trackFresh && end > 0 {
+			marks = make([]bool, end)
+			copy(marks, fresh[:end])
+		}
 		lines = append(lines, terminalOutputLine{text, marks, newline})
-		line, fresh = line[:0], fresh[:0]
+		line = line[:0]
+		if trackFresh {
+			fresh = fresh[:0]
+		}
 	}
-	rs := []rune(s)
-	for i := 0; i < len(rs); i++ {
-		c, yes := rs[i], after >= 0 && i >= after
+
+	for pos := 0; pos < len(raw); {
+		runeStart := pos
+		c, next := nextRune(pos)
+		pos = next
+		yes := trackFresh && runeStart >= start
 		switch {
 		case c == 0x1b:
-			if i+1 >= len(rs) {
+			if pos >= len(raw) {
 				continue
 			}
-			i++
-			switch rs[i] {
+			var c2 rune
+			c2, pos = nextRune(pos)
+			switch c2 {
 			case '[':
-				j := i + 1
-				for j < len(rs) && (rs[j] < 0x40 || rs[j] > 0x7e) {
-					j++
+				for pos < len(raw) && (raw[pos] < 0x40 || raw[pos] > 0x7e) {
+					pos++
 				}
-				if j < len(rs) && strings.ContainsRune("HfABEFJd", rs[j]) && len(line) > 0 {
-					flush(yes)
+				if pos < len(raw) {
+					switch raw[pos] {
+					case 'H', 'f', 'A', 'B', 'E', 'F', 'J', 'd':
+						if len(line) > 0 {
+							flush(yes)
+						}
+					}
+					pos++
 				}
-				i = j
 			case ']', 'P', 'X', '^', '_':
-				j := i + 1
-				for j < len(rs) && rs[j] != 0x07 && !(rs[j] == 0x1b && j+1 < len(rs) && rs[j+1] == '\\') {
-					j++
+				for pos < len(raw) && raw[pos] != 0x07 && !(raw[pos] == 0x1b && pos+1 < len(raw) && raw[pos+1] == '\\') {
+					pos++
 				}
-				if j < len(rs) && rs[j] == 0x1b {
-					j++
+				if pos < len(raw) {
+					if raw[pos] == 0x1b {
+						pos += 2
+					} else {
+						pos++
+					}
 				}
-				i = j
 			case '(', ')', '*', '+', '#', '%':
-				i++
+				if pos < len(raw) {
+					_, pos = nextRune(pos)
+				}
 			}
 		case c == '\n':
 			flush(yes)
 		case c == '\r':
 			// A cooked PTY can turn CRLF into CR CRLF. Repeated carriage
 			// returns before LF move the cursor; they do not erase the line.
-			j := i + 1
-			for j < len(rs) && rs[j] == '\r' {
+			j := pos
+			for j < len(raw) && raw[j] == '\r' {
 				j++
 			}
-			if j < len(rs) && rs[j] == '\n' {
-				i = j - 1
+			if j < len(raw) && raw[j] == '\n' {
+				pos = j
 				continue
 			}
-			line, fresh = line[:0], fresh[:0]
+			line = line[:0]
+			if trackFresh {
+				fresh = fresh[:0]
+			}
 		case c == '\b':
 			if len(line) > 0 {
-				line, fresh = line[:len(line)-1], fresh[:len(fresh)-1]
+				line = line[:len(line)-1]
+				if trackFresh {
+					fresh = fresh[:len(fresh)-1]
+				}
 			}
 		case c == '\t':
-			line, fresh = append(line, ' '), append(fresh, yes)
+			line = append(line, ' ')
+			if trackFresh {
+				fresh = append(fresh, yes)
+			}
 		case c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f):
 		default:
-			line, fresh = append(line, c), append(fresh, yes)
+			line = append(line, c)
+			if trackFresh {
+				fresh = append(fresh, yes)
+			}
 		}
 	}
 	if len(line) > 0 {
 		flush(false)
 	}
-	var out []terminalOutputLine
-	for _, l := range lines {
+	out := lines[:0]
+	for i := range lines {
+		l := lines[i]
 		if len(out) > 0 && out[len(out)-1].text == l.text {
 			prev := &out[len(out)-1]
-			for i := range l.fresh {
-				prev.fresh[i] = prev.fresh[i] || l.fresh[i]
+			for j := range l.fresh {
+				prev.fresh[j] = prev.fresh[j] || l.fresh[j]
 			}
 			prev.newline = prev.newline || l.newline
 			continue

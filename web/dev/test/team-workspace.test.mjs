@@ -263,3 +263,63 @@ test('shared pane keeps the ordinary nonleader member view and failure handling'
   assert.match(p.body.textContent, /ordinary failure/);
   p.dispose();
 });
+
+test('deep lineage ancestor retention, component priority ordering, history label and ended edge cases', async () => {
+  const members = [
+    // Deep tree where root and mid are done (unmatched by search), while two leaf descendants match.
+    { id: 'task:anc-root', parentId: 'root', name: '顶层历史根', cli: 'Codex', ended: '2026-11-10T00:00:00Z',
+      task: { id: 'anc-root', state: 'done', outcome: 'reported_done', round: 1, rounds: 1, latest: 'anc-root', cli: 'Codex' } },
+    { id: 'task:anc-mid', parentId: 'task:anc-root', name: '中间历史节点', cli: 'Codex', ended: '2026-11-10T00:01:00Z',
+      task: { id: 'anc-mid', state: 'done', outcome: 'reported_done', round: 1, rounds: 1, latest: 'anc-mid', cli: 'Codex' } },
+    { id: 'task:leaf-a', parentId: 'task:anc-mid', name: '深层命中A', cli: 'Codex', ended: '0001-01-01T00:00:00Z',
+      task: { id: 'leaf-a', state: 'running', round: 1, rounds: 1, latest: 'leaf-a', cli: 'Codex' } },
+    { id: 'task:leaf-b', parentId: 'task:anc-mid', name: '深层命中B', cli: 'Codex', ended: '',
+      task: { id: 'leaf-b', state: 'running', round: 1, rounds: 1, latest: 'leaf-b', cli: 'Codex' } },
+    // Unrelated root that must not be pulled into ancestors.
+    { id: 'task:unrelated', parentId: 'root', name: '无关历史根', cli: 'Codex', ended: '2026-11-10T00:02:00Z',
+      task: { id: 'unrelated', state: 'done', outcome: 'reported_done', round: 1, rounds: 1, latest: 'unrelated', cli: 'Codex' } },
+    // Native active member with numeric ended=0 (Date.parse(0) > 0 => treated as ended).
+    { id: 'native-zero', parentId: 'root', name: '数值零结束', status: 'active', cli: 'Claude', ended: 0 },
+    // Waiting root to check component priority sorting (waiting before running before history).
+    { id: 'task:wait-root', parentId: 'root', name: '等待人工根', cli: 'Claude', ended: null,
+      task: { id: 'wait-root', state: 'running', round: 1, rounds: 1, latest: 'wait-root', cli: 'Claude', blockers: ['需要确认'] } },
+  ];
+  const f = await teamFixture({ members });
+  const p = f.createPane({ teamLayout: 'list' });
+  await settle(); await settle();
+
+  // Waiting root sorts first, then the tree containing running leaves (with its history ancestors retained).
+  const initialKeys = p.body.querySelectorAll('.team-task').map((el) => el.dataset.key);
+  assert.deepEqual(initialKeys, [
+    'team-lead', 'member:task:wait-root',
+    'member:task:anc-root', 'member:task:anc-mid', 'member:task:leaf-a', 'member:task:leaf-b',
+  ]);
+  assert.equal(byKey(p, 'member:task:unrelated'), null, 'unrelated ended root stays folded');
+  assert.equal(byKey(p, 'member:native-zero'), null, 'ended: 0 preserves Date.parse(0) > 0 ended parity');
+
+  // Expand history: history label appears exactly once right before the pure-history components.
+  f.dispatch(button(p, '展开已完成历史'), 'click');
+  const labels = p.body.querySelectorAll('.team-outline-label').map((el) => el.textContent);
+  assert.deepEqual(labels, ['当前任务', '历史任务']);
+  const expandedKeys = p.body.querySelectorAll('.team-task').map((el) => el.dataset.key);
+  assert.ok(expandedKeys.indexOf('member:task:unrelated') > expandedKeys.indexOf('member:task:leaf-b'));
+  assert.ok(expandedKeys.includes('member:native-zero'));
+
+  // Search for deep leaf text retains both ancestors and excludes unrelated root.
+  const search = byKey(p, 'team-search');
+  search.value = '深层命中';
+  f.dispatch(search, 'input');
+  assert.deepEqual(p.body.querySelectorAll('.team-task').map((el) => el.dataset.key), [
+    'team-lead', 'member:task:anc-root', 'member:task:anc-mid', 'member:task:leaf-a', 'member:task:leaf-b',
+  ]);
+  search.value = '';
+  f.dispatch(search, 'input');
+
+  // Switch to board layout and verify single-pass lane bucketing places cards in the right lanes.
+  f.dispatch(byKey(p, 'team-layout-board'), 'click');
+  assert.equal(byKey(p, 'member:task:wait-root').dataset.lane, 'waiting');
+  assert.equal(byKey(p, 'member:task:leaf-a').dataset.lane, 'running');
+  assert.equal(byKey(p, 'member:task:unrelated').dataset.lane, 'reported');
+  assert.equal(byKey(p, 'member:native-zero').dataset.lane, 'ended');
+  p.dispose();
+});

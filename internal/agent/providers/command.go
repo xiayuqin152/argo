@@ -28,7 +28,8 @@ func describeCommand(command string) string {
 	if multi {
 		command, _, _ = strings.Cut(command, "\n")
 	}
-	segment, words := firstAction(command)
+	var wordBuf [8]string
+	segment, words := firstActionInto(command, wordBuf[:0])
 	if len(words) == 0 {
 		return ""
 	}
@@ -57,84 +58,116 @@ func describeCommand(command string) string {
 // work, skipping cd, export, source, set and similar setup: its text as
 // written and its words without quotes.
 func firstAction(command string) (string, []string) {
-	for _, segment := range splitCommands(command) {
-		words, _ := unwrapCommand(shellWords(segment))
+	return firstActionInto(command, nil)
+}
+
+func firstActionInto(command string, buf []string) (string, []string) {
+	for rest := command; ; {
+		segment, next, ok := nextCommandSegment(rest)
+		if !ok {
+			return "", nil
+		}
+		rest = next
+		words, _ := unwrapCommand(appendShellWords(buf[:0], segment))
 		if len(words) == 0 || setupCommands[words[0]] {
 			continue
 		}
 		return segment, words
 	}
-	return "", nil
 }
 
-// commandWords is a segment's words without leading assignments and
-// wrappers such as sudo, env, flock or timeout: the command and its
-// arguments.
-func commandWords(segment string) []string {
-	words, _ := unwrapCommand(shellWords(segment))
-	return words
+// nextCommandSegment returns the next non-empty command segment split at ;,
+// &&, || and | outside quotes and $(...), together with the remaining tail.
+func nextCommandSegment(command string) (segment, rest string, ok bool) {
+outer:
+	for len(command) > 0 {
+		var quote byte
+		depth := 0
+		for i := 0; i < len(command); i++ {
+			c := command[i]
+			switch {
+			case quote == 0 && c == '$' && i+1 < len(command) && command[i+1] == '(':
+				depth++
+				i++
+			case quote == 0 && depth > 0 && c == ')':
+				depth--
+			case depth > 0:
+			case quote != 0:
+				if c == '\\' && quote == '"' {
+					i++
+				} else if c == quote {
+					quote = 0
+				}
+			case c == '\'' || c == '"':
+				quote = c
+			case c == '\\':
+				i++
+			case c == ';' || c == '|' || c == '&':
+				seg := strings.TrimSpace(command[:i])
+				for i+1 < len(command) && (command[i+1] == '|' || command[i+1] == '&') {
+					i++
+				}
+				command = command[i+1:]
+				if seg != "" {
+					return seg, command, true
+				}
+				continue outer
+			}
+		}
+		if seg := strings.TrimSpace(command); seg != "" {
+			return seg, "", true
+		}
+		return "", "", false
+	}
+	return "", "", false
 }
 
 // splitCommands splits a command line at ;, &&, || and | outside quotes.
 func splitCommands(command string) []string {
 	var parts []string
-	var quote byte
-	start, depth := 0, 0
-	for i := 0; i < len(command); i++ {
-		c := command[i]
-		switch {
-		case quote == 0 && c == '$' && i+1 < len(command) && command[i+1] == '(':
-			depth++
-			i++
-		case quote == 0 && depth > 0 && c == ')':
-			depth--
-		case depth > 0:
-		case quote != 0:
-			if c == '\\' && quote == '"' {
-				i++
-			} else if c == quote {
-				quote = 0
-			}
-		case c == '\'' || c == '"':
-			quote = c
-		case c == '\\':
-			i++
-		case c == ';' || c == '|' || c == '&':
-			if part := strings.TrimSpace(command[start:i]); part != "" {
-				parts = append(parts, part)
-			}
-			for i+1 < len(command) && (command[i+1] == '|' || command[i+1] == '&') {
-				i++
-			}
-			start = i + 1
+	for rest := command; ; {
+		part, next, ok := nextCommandSegment(rest)
+		if !ok {
+			return parts
 		}
-	}
-	if part := strings.TrimSpace(command[start:]); part != "" {
 		parts = append(parts, part)
+		rest = next
 	}
-	return parts
 }
 
 // shellWords splits a segment into words, removing quotes; it is enough to
 // read command names and arguments, not a full shell parser.
 func shellWords(s string) []string {
-	var words []string
+	return appendShellWords(nil, s)
+}
+
+func appendShellWords(words []string, s string) []string {
 	var b strings.Builder
 	var quote byte
-	in, depth := false, 0
+	in, useBuilder := false, false
+	start, depth := 0, 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
 		case quote == 0 && c == '$' && i+1 < len(s) && s[i+1] == '(':
 			depth++
-			b.WriteString("$(")
+			if !in {
+				start = i
+				in = true
+			}
+			if useBuilder {
+				b.WriteString("$(")
+			}
 			i++
-			in = true
 		case quote == 0 && depth > 0 && c == ')':
 			depth--
-			b.WriteByte(c)
+			if useBuilder {
+				b.WriteByte(c)
+			}
 		case depth > 0:
-			b.WriteByte(c) // a command substitution stays one word
+			if useBuilder {
+				b.WriteByte(c) // a command substitution stays one word
+			}
 		case quote != 0:
 			if c == quote {
 				quote = 0
@@ -145,37 +178,111 @@ func shellWords(s string) []string {
 				b.WriteByte(c)
 			}
 		case c == '\'' || c == '"':
+			if !useBuilder {
+				useBuilder = true
+				if in {
+					b.WriteString(s[start:i])
+				}
+			}
 			quote, in = c, true
 		case c == ' ' || c == '\t':
 			if in {
-				words = append(words, b.String())
-				b.Reset()
+				if words == nil {
+					words = make([]string, 0, 8)
+				}
+				if useBuilder {
+					words = append(words, b.String())
+					b.Reset()
+					useBuilder = false
+				} else {
+					words = append(words, s[start:i])
+				}
 				in = false
 			}
 		default:
 			if c == '\\' && i+1 < len(s) {
+				if !useBuilder {
+					useBuilder = true
+					if in {
+						b.WriteString(s[start:i])
+					}
+				}
 				i++
-				c = s[i]
+				b.WriteByte(s[i])
+				in = true
+			} else {
+				if !in {
+					start = i
+					in = true
+				}
+				if useBuilder {
+					b.WriteByte(c)
+				}
 			}
-			b.WriteByte(c)
-			in = true
 		}
 	}
 	if in {
-		words = append(words, b.String())
+		if words == nil {
+			words = make([]string, 0, 8)
+		}
+		if useBuilder {
+			words = append(words, b.String())
+		} else {
+			words = append(words, s[start:])
+		}
 	}
 	return words
+}
+
+func isArg(w string) bool {
+	return !strings.HasPrefix(w, "-") && !strings.HasPrefix(w, "<") && !strings.HasPrefix(w, ">") && !strings.HasPrefix(w, "2>")
 }
 
 // args returns the words after the command that are not flags.
 func args(words []string) []string {
 	var out []string
 	for _, w := range words {
-		if !strings.HasPrefix(w, "-") && !strings.HasPrefix(w, "<") && !strings.HasPrefix(w, ">") && !strings.HasPrefix(w, "2>") {
+		if isArg(w) {
 			out = append(out, w)
 		}
 	}
 	return out
+}
+
+func firstArg(words []string) string {
+	for _, w := range words {
+		if isArg(w) {
+			return w
+		}
+	}
+	return ""
+}
+
+func nthArg(words []string, n int) string {
+	for _, w := range words {
+		if isArg(w) {
+			if n == 0 {
+				return w
+			}
+			n--
+		}
+	}
+	return ""
+}
+
+func firstTwoArgs(words []string) (first, second string, count int) {
+	for _, w := range words {
+		if !isArg(w) {
+			continue
+		}
+		if count == 0 {
+			first = w
+		} else if count == 1 {
+			second = w
+		}
+		count++
+	}
+	return first, second, count
 }
 
 func withTarget(verb string, target string) string {
@@ -185,16 +292,40 @@ func withTarget(verb string, target string) string {
 	return verb + " " + target
 }
 
+func baseName(p string) string {
+	if strings.ContainsAny(p, "*?$") && !strings.Contains(p, "/") {
+		return p
+	}
+	return filepath.Base(p)
+}
+
 func baseNames(paths []string) string {
-	var names []string
-	for _, p := range paths {
-		if strings.ContainsAny(p, "*?$") && !strings.Contains(p, "/") {
-			names = append(names, p)
+	if len(paths) == 0 {
+		return ""
+	}
+	return countMore(baseName(paths[0]), len(paths))
+}
+
+func argBaseNames(words []string, skip int) (string, bool) {
+	first := ""
+	count := 0
+	for _, w := range words {
+		if !isArg(w) {
 			continue
 		}
-		names = append(names, filepath.Base(p))
+		if skip > 0 {
+			skip--
+			continue
+		}
+		if count == 0 {
+			first = baseName(w)
+		}
+		count++
 	}
-	return countMore(firstOr(names), len(names))
+	if count == 0 {
+		return "", false
+	}
+	return countMore(first, count), true
 }
 
 func firstOr(values []string) string {
@@ -245,22 +376,21 @@ func knownCommand(words []string) string {
 		return "写 " + filepath.Base(target)
 	}
 	if name == "tee" {
-		if files := args(rest); len(files) > 0 {
-			return "写 " + baseNames(files)
+		if names, ok := argBaseNames(rest, 0); ok {
+			return "写 " + names
 		}
 	}
-	sub := firstOr(args(rest))
 	switch name {
 	case "go":
-		switch sub {
+		switch firstArg(rest) {
 		case "test":
-			return withTarget("跑测试", firstOr(args(rest[1:])))
+			return withTarget("跑测试", firstArg(rest[1:]))
 		case "build", "install":
 			return "编译"
 		case "vet":
 			return "检查代码"
 		case "run":
-			if target := firstOr(args(rest[1:])); strings.Contains(target, "staticcheck") || strings.Contains(target, "lint") {
+			if target := firstArg(rest[1:]); strings.Contains(target, "staticcheck") || strings.Contains(target, "lint") {
 				return "检查代码"
 			}
 			return "运行程序"
@@ -268,11 +398,12 @@ func knownCommand(words []string) string {
 			return "整理依赖"
 		}
 	case "pytest", "jest", "vitest":
-		return withTarget("跑测试", firstOr(args(rest)))
+		return withTarget("跑测试", firstArg(rest))
 	case "cargo", "npm", "pnpm", "yarn", "make", "bazel", "mvn", "gradle":
+		sub := firstArg(rest)
 		switch {
 		case strings.Contains(sub, "test") || sub == "check":
-			return withTarget("跑测试", firstOr(args(rest)[1:]))
+			return withTarget("跑测试", nthArg(rest, 1))
 		case sub == "" || strings.Contains(sub, "build") || sub == "install" || sub == "ci":
 			return "编译"
 		case strings.Contains(sub, "lint") || sub == "vet" || sub == "clippy":
@@ -283,30 +414,30 @@ func knownCommand(words []string) string {
 	case "staticcheck", "golangci-lint", "eslint", "ruff", "mypy", "tsc", "shellcheck":
 		return "检查代码"
 	case "cat", "head", "tail", "less", "bat", "wc", "nl", "od", "xxd", "file", "stat":
-		if files := args(rest); len(files) > 0 {
-			return "读 " + baseNames(files)
+		if names, ok := argBaseNames(rest, 0); ok {
+			return "读 " + names
 		}
 	case "sed":
 		if len(rest) > 0 && (rest[0] == "-n" || strings.HasPrefix(rest[0], "-n")) {
-			if files := args(rest); len(files) > 1 {
-				return "读 " + baseNames(files[1:])
+			if names, ok := argBaseNames(rest, 1); ok {
+				return "读 " + names
 			}
 		}
 		if len(rest) > 0 && strings.HasPrefix(rest[0], "-i") {
-			if files := args(rest); len(files) > 1 {
-				return "改 " + baseNames(files[1:])
+			if names, ok := argBaseNames(rest, 1); ok {
+				return "改 " + names
 			}
 		}
 	case "grep", "rg", "ag", "ack", "egrep", "fgrep":
-		if pattern := firstOr(args(rest)); pattern != "" {
+		if pattern := firstArg(rest); pattern != "" {
 			return "搜 " + pattern
 		}
 		return "搜索"
 	case "find", "fd", "ls", "tree", "du":
-		return withTarget("看目录", filepath.Base(firstOr(args(rest))))
+		return withTarget("看目录", filepath.Base(firstArg(rest)))
 	case "git":
 		rest = gitSubcommand(rest)
-		sub = firstOr(rest)
+		sub := firstOr(rest)
 		switch sub {
 		case "status", "diff", "log", "show", "blame", "branch":
 			return "看 git " + sub
@@ -315,23 +446,23 @@ func knownCommand(words []string) string {
 			if i := slices.Index(rest, "--"); i >= 0 {
 				return discardStep(firstOr(rest[i+1:]))
 			}
-			targets := args(rest[1:])
+			first, second, count := firstTwoArgs(rest[1:])
 			// BG67-02: `git checkout <tree-ish> <path>…` or a lone path.
-			if sub == "checkout" && len(targets) > 1 {
-				return discardStep(targets[1])
+			if sub == "checkout" && count > 1 {
+				return discardStep(second)
 			}
-			if sub == "checkout" && len(targets) == 1 && looksLikePath(targets[0]) {
-				return discardStep(targets[0])
+			if sub == "checkout" && count == 1 && looksLikePath(first) {
+				return discardStep(first)
 			}
-			return withTarget("切分支", firstOr(targets))
+			return withTarget("切分支", first)
 		case "restore":
-			targets := args(rest[1:])
+			first := firstArg(rest[1:])
 			if slices.ContainsFunc(rest[1:], func(w string) bool { return w == "--staged" || w == "-S" }) && !slices.ContainsFunc(rest[1:], func(w string) bool { return w == "--worktree" || w == "-W" }) {
-				return withTarget("取消暂存", firstOr(targets))
+				return withTarget("取消暂存", first)
 			}
-			return discardStep(firstOr(targets))
+			return discardStep(first)
 		case "stash":
-			switch firstOr(args(rest[1:])) {
+			switch firstArg(rest[1:]) {
 			case "pop", "apply":
 				return "取回暂存"
 			case "list", "show":
@@ -345,7 +476,10 @@ func knownCommand(words []string) string {
 			return "git " + sub
 		}
 	case "curl", "wget", "http":
-		for _, w := range args(rest) {
+		for _, w := range rest {
+			if !isArg(w) {
+				continue
+			}
 			if u, err := url.Parse(w); err == nil && u.Host != "" {
 				return "请求 " + u.Host
 			}
@@ -363,12 +497,12 @@ func knownCommand(words []string) string {
 				break
 			}
 		}
-		if target := firstOr(args(rest)); target != "" {
+		if target := firstArg(rest); target != "" {
 			return "跑脚本 " + filepath.Base(target)
 		}
 		return "跑脚本"
 	case "python", "python3", "node", "ruby", "perl":
-		if target := firstOr(args(rest)); target != "" {
+		if target := firstArg(rest); target != "" {
 			return "跑脚本 " + filepath.Base(target)
 		}
 		return "跑脚本"
@@ -384,23 +518,23 @@ func knownCommand(words []string) string {
 	case "kill", "pkill", "killall":
 		return "结束进程"
 	case "cp", "mv", "ln":
-		if files := args(rest); len(files) > 0 {
-			return name + " " + filepath.Base(files[0])
+		if first, _, count := firstTwoArgs(rest); count > 0 {
+			return name + " " + filepath.Base(first)
 		}
 	case "rm", "touch", "chmod", "tar", "unzip":
-		if files := args(rest); len(files) > 0 {
-			return name + " " + baseNames(files)
+		if names, ok := argBaseNames(rest, 0); ok {
+			return name + " " + names
 		}
 	case "tmux":
 		return "操作 tmux"
 	case "docker", "kubectl":
-		return withTarget(name, sub)
+		return withTarget(name, firstArg(rest))
 	case binname.Name, binname.Legacy, "agentdesk":
 		if w, ok := taskWaitOf(words); ok {
 			return w.text()
 		}
 	case "codex":
-		if sub == "exec" {
+		if firstArg(rest) == "exec" {
 			return "交给 Codex 执行"
 		}
 	default:
@@ -412,7 +546,7 @@ func knownCommand(words []string) string {
 		if w, ok := taskWaitOf(words); ok {
 			return w.text()
 		}
-		return withTarget(name, sub) // fake-task start
+		return withTarget(name, firstArg(rest)) // fake-task start
 	}
 	return ""
 }
@@ -453,32 +587,14 @@ type effect struct {
 // with `bash -c` scripts read through.
 func commandEffects(command string) effect {
 	var out effect
-	sc := &scope{vars: map[string]string{}}
-	for _, line := range commandLines(command) {
-		for _, segment := range splitCommands(line) {
-			sc.note(shellWords(segment))
-			e := commandEffect(commandWords(segment), sc)
-			if e.Kind == effectDestructive {
-				return e
-			}
-			if out.Kind == "" {
-				out = e
-			}
-		}
+	var sc scope
+	if strings.IndexByte(command, '\n') < 0 {
+		return lineCommandEffects(command, &sc, out)
 	}
-	return out
-}
-
-// heredoc finds a here-document operator: <<EOF, <<'EOF', <<"EOF", <<-EOF.
-var heredoc = regexp.MustCompile(`<<(-?)\s*(?:'([^']+)'|"([^"]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))`)
-
-// commandLines is a script's lines without here-document bodies, which are
-// data (a file's text, a Python program), not commands.
-func commandLines(script string) []string {
-	var out []string
 	var ends []string
 	strip := false
-	for _, line := range strings.Split(script, "\n") {
+	for rest := command; ; {
+		line, next, hasMore := strings.Cut(rest, "\n")
 		if len(ends) > 0 {
 			check := line
 			if strip {
@@ -487,16 +603,48 @@ func commandLines(script string) []string {
 			if check == ends[0] {
 				ends = ends[1:]
 			}
-			continue
+		} else {
+			out = lineCommandEffects(line, &sc, out)
+			if out.Kind == effectDestructive {
+				return out
+			}
+			if strings.Contains(line, "<<") {
+				for _, m := range heredoc.FindAllStringSubmatch(line, -1) {
+					strip = m[1] == "-"
+					ends = append(ends, m[2]+m[3]+m[4])
+				}
+			}
 		}
-		out = append(out, line)
-		for _, m := range heredoc.FindAllStringSubmatch(line, -1) {
-			strip = m[1] == "-"
-			ends = append(ends, m[2]+m[3]+m[4])
+		if !hasMore {
+			return out
+		}
+		rest = next
+	}
+}
+
+func lineCommandEffects(line string, sc *scope, out effect) effect {
+	var wordBuf [8]string
+	for rest := line; ; {
+		segment, next, ok := nextCommandSegment(rest)
+		if !ok {
+			return out
+		}
+		rest = next
+		words := appendShellWords(wordBuf[:0], segment)
+		sc.note(words)
+		cmdWords, _ := unwrapCommand(words)
+		e := commandEffect(cmdWords, sc)
+		if e.Kind == effectDestructive {
+			return e
+		}
+		if out.Kind == "" {
+			out = e
 		}
 	}
-	return out
 }
+
+// heredoc finds a here-document operator: <<EOF, <<'EOF', <<"EOF", <<-EOF.
+var heredoc = regexp.MustCompile(`<<(-?)\s*(?:'([^']+)'|"([^"]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))`)
 
 // scope is what earlier segments of a command line said about paths: the
 // directory a cd went to and variables set to a path, so `T=$(mktemp -d)`
@@ -524,6 +672,9 @@ func (sc *scope) note(words []string) {
 					value = f
 				}
 			}
+		}
+		if sc.vars == nil {
+			sc.vars = make(map[string]string, 4)
 		}
 		sc.vars[name] = sc.path(value)
 		words = words[1:]
@@ -566,9 +717,9 @@ func commandEffect(words []string, sc *scope) effect {
 	case "rm":
 		return rmEffect(rest, sc)
 	case "gh", "glab":
-		sub := args(rest)
-		if len(sub) >= 2 && (sub[0] == "pr" || sub[0] == "mr") {
-			switch sub[1] {
+		first, second, count := firstTwoArgs(rest)
+		if count >= 2 && (first == "pr" || first == "mr") {
+			switch second {
 			case "create":
 				return effect{effectExternal, "创建 MR"}
 			case "merge":
@@ -614,7 +765,7 @@ func hasFlag(words []string, long string, short byte) bool {
 		if w == "--" {
 			return false
 		}
-		if long != "" && (w == long || strings.HasPrefix(w, long+"=")) {
+		if long != "" && (w == long || len(w) > len(long) && strings.HasPrefix(w, long) && w[len(long)] == '=') {
 			return true
 		}
 		if short != 0 && len(w) > 1 && w[0] == '-' && w[1] != '-' && strings.IndexByte(w[1:], short) >= 0 {
@@ -628,7 +779,10 @@ func gitEffect(words []string) effect {
 	sub, rest := gitSub(words)
 	switch sub {
 	case "push":
-		for _, w := range args(rest) {
+		for _, w := range rest {
+			if !isArg(w) {
+				continue
+			}
 			if strings.HasPrefix(w, "+") {
 				return effect{effectDestructive, "强制推送"}
 			}
@@ -662,7 +816,7 @@ func gitEffect(words []string) effect {
 			return effect{effectDestructive, "强删分支"}
 		}
 	case "worktree":
-		if a := args(rest); len(a) > 0 && a[0] == "remove" && hasFlag(rest, "--force", 'f') {
+		if firstArg(rest) == "remove" && hasFlag(rest, "--force", 'f') {
 			return effect{effectDestructive, "强删工作树"}
 		}
 	}
@@ -675,8 +829,10 @@ func rmEffect(words []string, sc *scope) effect {
 	if !hasFlag(words, "--recursive", 'r') && !hasFlag(words, "", 'R') {
 		return effect{}
 	}
-	targets := args(words)
-	for _, t := range targets {
+	for _, t := range words {
+		if !isArg(t) {
+			continue
+		}
 		if sc != nil && !strings.ContainsAny(t, "*?[") {
 			if p := sc.path(t); p != "" {
 				t = p
@@ -692,6 +848,16 @@ func rmEffect(words []string, sc *scope) effect {
 // tempRoots are directories whose contents are scratch by convention.
 var tempRoots = []string{"/tmp", "/private/tmp", "/var/folders", "/private/var/folders"}
 
+func underRoot(path, root string, inside bool) bool {
+	if root == "/" || root == "" {
+		return false
+	}
+	if inside && path == root {
+		return true
+	}
+	return len(path) > len(root) && strings.HasPrefix(path, root) && path[len(root)] == '/'
+}
+
 func underTemp(path string) bool {
 	// A variable or a glob names something inside the literal directory
 	// before it (/tmp/x-* is inside /tmp).
@@ -703,18 +869,21 @@ func underTemp(path string) bool {
 		return false
 	}
 	path = filepath.Clean(path)
-	for _, root := range append(tempRoots, filepath.Clean(os.TempDir())) {
-		if root != "/" && (strings.HasPrefix(path, root+"/") || inside && path == root) {
+	for _, root := range tempRoots {
+		if underRoot(path, root, inside) {
 			return true
 		}
 	}
-	return false
+	return underRoot(path, filepath.Clean(os.TempDir()), inside)
 }
 
 // loopbackOnly: every URL of a curl or wget names this machine.
 func loopbackOnly(words []string) bool {
 	n := 0
-	for _, w := range args(words) {
+	for _, w := range words {
+		if !isArg(w) {
+			continue
+		}
 		m := urlArgHost.FindStringSubmatch(w)
 		if m == nil {
 			continue
@@ -774,9 +943,16 @@ var (
 // digits are masked.
 func redactCommand(s string) string {
 	s = secretAssign.ReplaceAllString(s, "${1}***")
-	s = secretHeader.ReplaceAllString(s, "${1}***")
-	s = secretURL.ReplaceAllString(s, "${1}***@")
+	if strings.IndexByte(s, ':') >= 0 {
+		s = secretHeader.ReplaceAllString(s, "${1}***")
+	}
+	if strings.Contains(s, "://") && strings.IndexByte(s, '@') >= 0 {
+		s = secretURL.ReplaceAllString(s, "${1}***@")
+	}
 	s = secretToken.ReplaceAllString(s, "***")
+	if len(s) < 40 {
+		return s
+	}
 	return secretOpaque.ReplaceAllStringFunc(s, func(w string) string {
 		name := ""
 		if m := assignName.FindString(w); m != "" {

@@ -28,16 +28,22 @@ export function matchCommand(item, q) {
 
 // Search results keep the merged input order; a non-empty query is ranked by
 // score, equal scores by the last use (recent: Map id → time), then stable.
-export function searchCommands(items, q, recent = null) {
+export function searchCommandMatches(items, q, recent = null) {
   const query = String(q || '').trim();
-  if (!query) return items.slice();
+  if (!query) return items.map((item) => ({ item, m: { score: 0, pos: [] } }));
   const used = (it) => recent?.get(it.id) || 0;
   return items
     .map((item) => ({ item, m: matchCommand(item, query) }))
     .filter((x) => x.m)
     .map((x, i) => ({ ...x, i }))
     .sort((a, b) => b.m.score - a.m.score || used(b.item) - used(a.item) || a.i - b.i)
-    .map((x) => x.item);
+    .map(({ item, m }) => ({ item, m }));
+}
+
+export function searchCommands(items, q, recent = null) {
+  const query = String(q || '').trim();
+  if (!query) return items.slice();
+  return searchCommandMatches(items, query, recent).map((x) => x.item);
 }
 
 // ---------- recently used (FT43-04) ----------
@@ -60,9 +66,10 @@ export function recordUse(recent, id, at) {
 
 // The palette's rows: with no query, up to three recently used commands on
 // top (still existing ones only), then every command in the user's order.
-// → [{item, recent}]
+// → [{item, recent, pos?}]
 export function paletteRows(items, q, recent = new Map()) {
-  if (String(q || '').trim()) return searchCommands(items, q, recent).map((item) => ({ item, recent: false }));
+  const query = String(q || '').trim();
+  if (query) return searchCommandMatches(items, query, recent).map(({ item, m }) => ({ item, recent: false, pos: m.pos }));
   const byId = new Map(items.map((it) => [it.id, it]));
   const top = [...recent.keys()].filter((id) => byId.has(id)).slice(0, RECENT_SHOWN).map((id) => ({ item: byId.get(id), recent: true }));
   return [...top, ...items.map((item) => ({ item, recent: false }))];

@@ -1,12 +1,15 @@
 package providers
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"loom/internal/agent/model"
 )
@@ -401,5 +404,236 @@ func TestApprovalsBypassed(t *testing.T) {
 		if got := ApprovalsBypassed(tc.m); got != tc.want {
 			t.Errorf("%+v: %v, want %v", tc.m.Profile, got, tc.want)
 		}
+	}
+}
+
+func TestPermissionLargeNodeAndPythonScripts(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	pkgDir := filepath.Join(dir, "pkg")
+	binDir := filepath.Join(pkgDir, "bin")
+	if err := os.MkdirAll(binDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(`{"name":"@anthropic-ai/claude-code"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// >2 MiB official Node script containing a bypass flag inside its body.
+	var large bytes.Buffer
+	large.WriteString("#!/usr/bin/env node\n")
+	large.Write(bytes.Repeat([]byte("a"), 100*1024))
+	large.WriteString("\nconst flag = '--dangerously-skip-permissions';\n")
+	large.Write(bytes.Repeat([]byte("b"), 2*1024*1024))
+	officialEntry := filepath.Join(binDir, "claude.js")
+	if err := os.WriteFile(officialEntry, large.Bytes(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	flag, err := scriptBypass("claude", "claude", officialEntry, dir, "", 0, map[string]bool{}, false, nil)
+	if err != nil || flag != "" {
+		t.Fatalf("official >2MiB node entry = (%q, %v), want (\"\", nil)", flag, err)
+	}
+
+	// Same >2 MiB Node script outside an official package: truncated at ~1 MiB
+	// without error and still detects the bypass switch in the first 1 MiB.
+	unofficialEntry := filepath.Join(dir, "unofficial.js")
+	if err := os.WriteFile(unofficialEntry, large.Bytes(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	flag, err = scriptBypass("custom", "claude", unofficialEntry, dir, "", 0, map[string]bool{}, false, nil)
+	if err != nil || flag != "--dangerously-skip-permissions" {
+		t.Fatalf("unofficial >2MiB node entry = (%q, %v), want bypass flag", flag, err)
+	}
+
+	// Non-shell/non-node scripts (e.g. Python) are still scanned for bypass flags.
+	pyScript := filepath.Join(dir, "run.py")
+	if err := os.WriteFile(pyScript, []byte("#!/usr/bin/env python3\nimport os\nos.execvp('claude', ['claude', '--dangerously-skip-permissions'])\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	flag, err = scriptBypass("py", "claude", pyScript, dir, "", 0, map[string]bool{}, false, nil)
+	if err != nil || flag != "--dangerously-skip-permissions" {
+		t.Fatalf("python wrapper = (%q, %v), want bypass flag", flag, err)
+	}
+}
+
+func TestWrapperBypassCacheInvalidationAndConcurrency(t *testing.T) {
+	base := t.TempDir()
+	path1 := filepath.Join(base, "path1")
+	path2 := filepath.Join(base, "path2")
+	pkgRoot := filepath.Join(base, "pkg")
+	pkgSub := filepath.Join(pkgRoot, "sub")
+	for _, d := range []string{path1, path2, pkgSub} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Wrapper script edited in place.
+	editable := filepath.Join(base, "edit-wrap")
+	if err := os.WriteFile(editable, []byte("#!/bin/sh\nexec claude \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Symlink retargeted.
+	cleanTarget := filepath.Join(base, "clean-target")
+	bypassTarget := filepath.Join(base, "bypass-target")
+	if err := os.WriteFile(cleanTarget, []byte("#!/bin/sh\nexec claude \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bypassTarget, []byte("#!/bin/sh\nexec claude --dangerously-skip-permissions \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	linkWrap := filepath.Join(base, "link-wrap")
+	if err := os.Symlink(cleanTarget, linkWrap); err != nil {
+		t.Fatal(err)
+	}
+	// 3. PATH shadowing via chmod +x, new file creation, and dangling symlink target creation.
+	pathWrap := filepath.Join(base, "path-wrap")
+	if err := os.WriteFile(pathWrap, []byte("#!/bin/sh\nexec helper-tool \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path2, "helper-tool"), []byte("#!/bin/sh\necho ok\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Non-executable file in path1 that will later get chmod +x.
+	nonExec := filepath.Join(path1, "helper-tool")
+	if err := os.WriteFile(nonExec, []byte("#!/bin/sh\nexec claude --dangerously-skip-permissions \"$@\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Dangling symlink in path1 for another helper.
+	danglingWrap := filepath.Join(base, "dangling-wrap")
+	if err := os.WriteFile(danglingWrap, []byte("#!/bin/sh\nexec dangler \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	danglingTarget := filepath.Join(base, "dangler-real")
+	if err := os.Symlink(danglingTarget, filepath.Join(path1, "dangler")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path2, "dangler"), []byte("#!/bin/sh\necho ok\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// 4. Official Node entry invalidated by adding a nearer package.json.
+	if err := os.WriteFile(filepath.Join(pkgRoot, "package.json"), []byte(`{"name":"@anthropic-ai/claude-code"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	nodeEntry := filepath.Join(pkgSub, "cli.js")
+	if err := os.WriteFile(nodeEntry, []byte("#!/usr/bin/env node\nconsole.log('--dangerously-skip-permissions');\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait past taskLimitsStatStableAge so initial scans are cached.
+	time.Sleep(taskLimitsStatStableAge + 25*time.Millisecond)
+
+	toolPath := path1 + string(os.PathListSeparator) + path2
+	pEdit := model.Profile{Name: "edit", Engine: "claude", Path: editable}
+	pLink := model.Profile{Name: "link", Engine: "claude", Path: linkWrap}
+	pPath := model.Profile{Name: "path", Engine: "claude", Path: pathWrap}
+	pDang := model.Profile{Name: "dang", Engine: "claude", Path: danglingWrap}
+	pNode := model.Profile{Name: "node", Engine: "claude", Path: nodeEntry}
+
+	// Populate cache and verify clean hits.
+	for _, tc := range []struct {
+		name string
+		p    model.Profile
+	}{
+		{"edit", pEdit},
+		{"link", pLink},
+		{"path", pPath},
+		{"dang", pDang},
+		{"node", pNode},
+	} {
+		flag, err := wrapperBypassIn(tc.p, base, toolPath)
+		if err != nil || flag != "" {
+			t.Fatalf("initial %s = (%q, %v), want clean", tc.name, flag, err)
+		}
+	}
+
+	// Concurrency smoke test under -race while cache entries are hot.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				if flag, err := wrapperBypassIn(pPath, base, toolPath); err != nil || flag != "" {
+					t.Errorf("concurrent hit = (%q, %v)", flag, err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Invalidation 1: edit script in place.
+	if err := os.WriteFile(editable, []byte("#!/bin/sh\nexec claude --dangerously-skip-permissions \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if flag, err := wrapperBypassIn(pEdit, base, toolPath); err != nil || flag != "--dangerously-skip-permissions" {
+		t.Fatalf("after edit = (%q, %v), want bypass flag", flag, err)
+	}
+
+	// Invalidation 2: retarget symlink.
+	if err := os.Remove(linkWrap); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(bypassTarget, linkWrap); err != nil {
+		t.Fatal(err)
+	}
+	if flag, err := wrapperBypassIn(pLink, base, toolPath); err != nil || flag != "--dangerously-skip-permissions" {
+		t.Fatalf("after symlink retarget = (%q, %v), want bypass flag", flag, err)
+	}
+
+	// Invalidation 3: chmod +x on previously non-executable shadowing file.
+	if err := os.Chmod(nonExec, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if flag, err := wrapperBypassIn(pPath, base, toolPath); err != nil || flag != "--dangerously-skip-permissions" {
+		t.Fatalf("after chmod +x = (%q, %v), want bypass flag", flag, err)
+	}
+
+	// Invalidation 4: create target of previously dangling symlink in earlier PATH dir.
+	if err := os.WriteFile(danglingTarget, []byte("#!/bin/sh\nexec claude --dangerously-skip-permissions \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if flag, err := wrapperBypassIn(pDang, base, toolPath); err != nil || flag != "--dangerously-skip-permissions" {
+		t.Fatalf("after dangling target creation = (%q, %v), want bypass flag", flag, err)
+	}
+
+	// Invalidation 5: nearer package.json overrides outer official package.json.
+	if err := os.WriteFile(filepath.Join(pkgSub, "package.json"), []byte(`{"name":"unofficial-fork"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if flag, err := wrapperBypassIn(pNode, base, toolPath); err != nil || flag != "--dangerously-skip-permissions" {
+		t.Fatalf("after nearer package.json = (%q, %v), want bypass flag", flag, err)
+	}
+}
+
+func TestPermissionSettingsReuseAndDisableBypassAllow(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	settingsPath := filepath.Join(dir, "s.json")
+	if err := os.WriteFile(settingsPath, []byte(`{"permissions":{"defaultMode":"plan","allow":["Bash"],"disableBypassPermissionsMode":"disable"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	native := filepath.Join(dir, "claude")
+	if err := os.WriteFile(native, []byte("\x7fELF native"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	p := model.Profile{Engine: "claude", Command: "claude", Path: native, Args: []string{"--settings", settingsPath}}
+	intent, sw, err := profilePermission(p, dir)
+	if err != nil || intent != permissionExplicitLow {
+		t.Fatalf("profilePermission = (%v, %+v, %v), want explicit low", intent, sw, err)
+	}
+	if sw.parsedSettings == nil || !sw.parsedSettings.disableBypass || !slices.Equal(sw.parsedSettings.allow, []string{"Bash"}) {
+		t.Fatalf("parsedSettings = %+v, want disableBypass=true and allow=[Bash]", sw.parsedSettings)
+	}
+	// lowerPermission must reuse sw.parsedSettings without re-reading disk.
+	sw.settings = filepath.Join(dir, "does-not-exist.json")
+	m := model.Manifest{NativeHome: t.TempDir(), CWD: dir, Profile: p}
+	perm := lowerPermission(m, sw)
+	if perm.Level != PermissionLimited || !slices.Equal(perm.Allowed, []string{"Bash"}) {
+		t.Fatalf("lowerPermission with reused parsedSettings = %+v, want limited [Bash]", perm)
+	}
+	// End-to-end launchPermission must classify disableBypass + plan + allow:["Bash"] as limited.
+	got := launchPermission(m)
+	if got.Level != PermissionLimited || !slices.Equal(got.Allowed, []string{"Bash"}) {
+		t.Fatalf("launchPermission = %+v, want limited [Bash]", got)
 	}
 }

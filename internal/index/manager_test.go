@@ -1105,3 +1105,208 @@ func TestStatsCountsEveryLoadedRoot(t *testing.T) {
 		t.Fatalf("after release: %+v (before %+v)", after, st)
 	}
 }
+
+func refEstimatedBytes(m *Manager, roots ...string) uint64 {
+	var total uint64
+	for _, root := range roots {
+		r, _ := m.runner(root, false)
+		if r == nil {
+			continue
+		}
+		snap := r.idx.snap.Load()
+		if snap == nil {
+			continue
+		}
+		for _, f := range snap.files {
+			total += uint64(len(f.path)) + fileEstimateBytes
+			for _, e := range f.syms {
+				total += uint64(len(e.name)+len(e.container)) + symbolEstimateBytes
+			}
+		}
+	}
+	return total
+}
+
+func TestStatsEstimatedBytesExactParity(t *testing.T) {
+	needGit(t)
+	dir := t.TempDir()
+	mainRoot := filepath.Join(dir, "main")
+	writeFiles(t, mainRoot, map[string]string{
+		"a.go":      "package a\ntype Server struct{}\nfunc (Server) Start() {}\nfunc Stop() {}\n",
+		"sub/b.go":  "package sub\nfunc Helper() {}\n",
+		"empty.bin": "\x00\x01",
+	})
+	git(t, mainRoot, "init", "-q")
+	git(t, mainRoot, "add", ".")
+	git(t, mainRoot, "commit", "-q", "-m", "init")
+
+	wtRoot := filepath.Join(dir, "wt")
+	git(t, mainRoot, "worktree", "add", "-q", "-b", "task", wtRoot)
+
+	cache := t.TempDir()
+	m := newTestManager(t, cache)
+
+	// 1. Fresh build.
+	build(t, m, mainRoot)
+	if got, want := m.Stats().EstimatedBytes, refEstimatedBytes(m, mainRoot); got != want || got == 0 {
+		t.Fatalf("after build: EstimatedBytes=%d, want %d", got, want)
+	}
+
+	// 2. Worktree blob-oid symbol reuse.
+	build(t, m, wtRoot)
+	if got, want := m.Stats().EstimatedBytes, refEstimatedBytes(m, mainRoot, wtRoot); got != want {
+		t.Fatalf("after worktree reuse: EstimatedBytes=%d, want %d", got, want)
+	}
+
+	// 3. Incremental update (modify, add, delete).
+	writeFiles(t, wtRoot, map[string]string{
+		"a.go": "package a\ntype Server struct{}\nfunc (Server) StartV2() {}\nfunc NewFunc() {}\n",
+		"c.go": "package a\nfunc Extra() {}\n",
+	})
+	if err := os.Remove(filepath.Join(wtRoot, "sub/b.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Update(wtRoot, []string{"a.go", "c.go", "sub/b.go"}); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, wtRoot)
+	if got, want := m.Stats().EstimatedBytes, refEstimatedBytes(m, mainRoot, wtRoot); got != want {
+		t.Fatalf("after incremental update: EstimatedBytes=%d, want %d", got, want)
+	}
+
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Reload from disk cache.
+	m2 := newTestManager(t, cache)
+	build(t, m2, mainRoot, wtRoot)
+	if got, want := m2.Stats().EstimatedBytes, refEstimatedBytes(m2, mainRoot, wtRoot); got != want || got == 0 {
+		t.Fatalf("after cache reload: EstimatedBytes=%d, want %d", got, want)
+	}
+}
+
+func TestHeadCheckOffloadedAndConcurrentWait(t *testing.T) {
+	needGit(t)
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{"main.go": "package p\nfunc OnMain() {}\n"})
+	git(t, root, "init", "-q")
+	git(t, root, "add", ".")
+	git(t, root, "commit", "-q", "-m", "main")
+	git(t, root, "checkout", "-q", "-b", "feature")
+	git(t, root, "rm", "-q", "main.go")
+	writeFiles(t, root, map[string]string{"feature.go": "package p\nfunc OnFeature() {}\n"})
+	git(t, root, "add", ".")
+	git(t, root, "commit", "-q", "-m", "feature")
+	git(t, root, "checkout", "-q", "main")
+
+	m := newTestManager(t, "")
+	build(t, m, root)
+
+	// Unchanged HEAD checks under rapid concurrent Ensure/Symbols must not starve Wait
+	// or flash StateIndexing.
+	stop := make(chan struct{})
+	var queryWG sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		queryWG.Add(1)
+		go func() {
+			defer queryWG.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := m.Symbols(context.Background(), "On", []string{root}, 10); err != nil {
+					t.Errorf("Symbols: %v", err)
+					return
+				}
+				if st := m.Status([]string{root})[0]; st.State == StateIndexing {
+					t.Errorf("unchanged head check flashed StateIndexing: %+v", st)
+					return
+				}
+			}
+		}()
+	}
+	time.Sleep(15 * time.Millisecond)
+	waitRoots(t, m, root)
+	close(stop)
+	queryWG.Wait()
+
+	// Switch branch: concurrent Ensure + Wait callers all observe the new branch.
+	git(t, root, "checkout", "-q", "feature")
+	time.Sleep(5 * time.Millisecond) // > HeadCheckInterval
+	if err := m.Ensure(root); err != nil {
+		t.Fatal(err)
+	}
+	var waitWG sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		waitWG.Add(1)
+		go func() {
+			defer waitWG.Done()
+			waitRoots(t, m, root)
+			if got := names(m, root); has(got, "OnMain") || !has(got, "OnFeature") {
+				t.Errorf("after branch switch wait: %v", got)
+			}
+		}()
+	}
+	waitWG.Wait()
+}
+
+func TestCloseConcurrentDirtyRoots(t *testing.T) {
+	cache := t.TempDir()
+	m, err := NewManager(Options{
+		CacheDir:          cache,
+		Workers:           2,
+		SaveDelay:         time.Hour, // keep incremental updates dirty until Close
+		HeadCheckInterval: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const nRoots = 6
+	roots := make([]string, nRoots)
+	for i := 0; i < nRoots; i++ {
+		r := t.TempDir()
+		roots[i] = r
+		writeFiles(t, r, map[string]string{
+			"a.go": fmt.Sprintf("package p\nfunc Initial%d() {}\n", i),
+		})
+	}
+	build(t, m, roots...)
+
+	// Dirty every root via incremental Update (debounced by SaveDelay=1h).
+	for i, r := range roots {
+		writeFiles(t, r, map[string]string{
+			"a.go": fmt.Sprintf("package p\nfunc Updated%d() {}\n", i),
+		})
+		if err := m.Update(r, []string{"a.go"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitRoots(t, m, roots...)
+
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Verify every root's dirty cache was flushed by Close.
+	for i, r := range roots {
+		data, err := os.ReadFile(cachePath(cache, r))
+		if err != nil {
+			t.Fatalf("root %d cache missing: %v", i, err)
+		}
+		decoded, err := decodeIndex(r, data)
+		if err != nil {
+			t.Fatalf("root %d decodeIndex: %v", i, err)
+		}
+		fd := decoded["a.go"]
+		if fd == nil || len(fd.syms) != 1 || fd.syms[0].name != fmt.Sprintf("Updated%d", i) {
+			t.Fatalf("root %d decoded %+v, want Updated%d", i, fd, i)
+		}
+		if fd.symBytes != sumSymbolBytes(fd.syms) {
+			t.Fatalf("root %d symBytes=%d, want %d", i, fd.symBytes, sumSymbolBytes(fd.syms))
+		}
+	}
+}

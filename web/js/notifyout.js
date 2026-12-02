@@ -3,7 +3,7 @@
 // edit that leaves the secret field empty keeps the saved one.
 import { h, icon, bus, asset, ensureStylesheet } from './util.js';
 import { whenText } from './time-text.js';
-import { api } from './api.js';
+import { api, onLinkRecovery } from './api.js';
 import { modal, toast, keyboardFocusIn } from './ui.js';
 import { showError } from './error-detail.js';
 import { digestSettings } from './digest.js';
@@ -13,12 +13,20 @@ const KIND = { lark: '飞书机器人', json: '通用 Webhook' };
 
 let cache = { publicUrl: '', targets: [] };
 let activeReload = null;
+let activeSync = null;
 let visibilityBound = false;
 let connBound = false;
+let settingsBound = false;
 // These listeners outlive every settings group. Define their closures at
 // module scope so a shared activation context cannot retain the first list.
 const reloadOnVisible = () => { if (document.visibilityState === 'visible') activeReload?.(); };
-const reloadOnConnect = (state) => { if (state === 'ok') activeReload?.(); };
+const reloadOnConnect = () => { activeReload?.(); };
+const syncOnSettings = () => { activeSync?.(); };
+function panelVisible(el) {
+  if (!el?.isConnected) return false;
+  for (let p = el; p; p = p.parentElement) if (p.hidden) return false;
+  return true;
+}
 // One ordered reload stream for the whole page: a settings re-render or a
 // visibility change can start a newer read while an older one is still in
 // flight, and only the newest answer may replace the cache/list.
@@ -45,38 +53,46 @@ export function notifyOutSettings() {
   });
 
   let digestEl = null;
+  let loaded = false, loading = false, dirty = false;
 
   async function reload() {
+    const initial = !loaded;
     const seq = ++reloadSeq;
     reloadCtl?.abort();
     const ctl = reloadCtl = new AbortController();
+    loading = true;
+    dirty = false;
     try {
       const [v, st] = await Promise.all([api.notifyTargets({ signal: ctl.signal }), api.notifyStatus({ signal: ctl.signal })]);
-      if (seq !== reloadSeq) return; // a newer reload/adopt owns the page now
+      if (seq !== reloadSeq || !group.isConnected) return; // a newer reload/adopt owns the page now
       if (reloadCtl === ctl) reloadCtl = null;
       status.clear();
       for (const s of st?.targets || []) status.set(s.id, s);
-      adopt(v);
+      loaded = true;
+      adopt(v, { refreshDigest: !initial });
       err.textContent = '';
     } catch (e) {
-      if (seq !== reloadSeq || e?.name === 'AbortError') return;
+      if (seq !== reloadSeq || e?.name === 'AbortError' || !group.isConnected) return;
       if (reloadCtl === ctl) reloadCtl = null;
       showError(err, e, '读取通知目标失败：');
       list.textContent = '';
       list.append(h('div.nw-empty', '暂时读不到通知目标。'));
+    } finally {
+      if (seq === reloadSeq) loading = false;
     }
   }
 
-  function adopt(v) {
+  function adopt(v, { refreshDigest = true } = {}) {
     // A save or test result is authoritative over any read started earlier.
     reloadSeq += 1;
     reloadCtl?.abort();
     reloadCtl = null;
+    loading = false;
     cache = { publicUrl: v?.publicUrl || '', targets: Array.isArray(v?.targets) ? v.targets : [] };
     base.value = cache.publicUrl;
     render();
     // 每日回顾 selects from these same targets; refresh it in place.
-    digestEl?.dispatchEvent(new Event('digest-refresh'));
+    if (refreshDigest) digestEl?.dispatchEvent(new Event('digest-refresh'));
   }
 
   function render() {
@@ -394,10 +410,18 @@ export function notifyOutSettings() {
     list, err);
   const digest = digestSettings();
   if (digest) { digestEl = digest; group.append(digest); }
-  reload();
+  function requestReload() {
+    if (!panelVisible(group)) { dirty = true; return; }
+    reload();
+  }
+  function sync() {
+    if (!panelVisible(group)) return;
+    if ((!loaded && !loading) || dirty) reload();
+  }
   // Keep the list in step when the page becomes visible again; never a
   // resident poller. One module-level listener serves every page open.
-  activeReload = reload;
+  activeReload = requestReload;
+  activeSync = sync;
   if (!visibilityBound && typeof document !== 'undefined') {
     visibilityBound = true;
     document.addEventListener('visibilitychange', reloadOnVisible);
@@ -406,7 +430,13 @@ export function notifyOutSettings() {
   // Keep the settings group honest without a resident poller.
   if (!connBound) {
     connBound = true;
-    bus.on('conn', reloadOnConnect);
+    onLinkRecovery(reloadOnConnect);
   }
+  if (!settingsBound) {
+    settingsBound = true;
+    bus.on('settings-visibility', syncOnSettings);
+    bus.on('settings-category', syncOnSettings);
+  }
+  sync();
   return group;
 }

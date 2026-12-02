@@ -89,6 +89,7 @@ type rootRunner struct {
 	mu        sync.Mutex
 	loaded    bool // cache load attempted
 	refresh   bool // full re-listing pending
+	headCheck bool // background git HEAD fingerprint check pending
 	paths     map[string]struct{}
 	running   bool
 	waiters   []chan struct{}
@@ -169,27 +170,30 @@ func checkRoot(root string) error {
 
 // Ensure starts indexing root in the background if it is not indexed yet:
 // the cached index is loaded (queries can use it at once) and then compared
-// with the current file list. For a root already known it re-lists the
-// files when git HEAD moved (branch switch), checked at most every
-// HeadCheckInterval. It never blocks on indexing.
+// with the current file list. For a root already known it schedules a
+// background check of git HEAD (branch switch) at most every
+// HeadCheckInterval. It never blocks on indexing or disk I/O.
 func (m *Manager) Ensure(root string) error {
+	_, err := m.ensure(root)
+	return err
+}
+
+func (m *Manager) ensure(root string) (*rootRunner, error) {
 	r, err := m.runner(root, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	r.mu.Lock()
-	check := r.loaded && !r.running && !r.refresh && time.Since(r.headAt) >= m.headEvery
+	check := r.loaded && !r.running && !r.refresh && !r.headCheck && time.Since(r.headAt) >= m.headEvery
 	if check {
 		r.headAt = time.Now()
+		r.headCheck = true
 	}
-	head := r.head
 	r.mu.Unlock()
 	if check {
-		if h := gitHeadFingerprint(root); h != head {
-			m.Refresh(root)
-		}
+		r.signal()
 	}
-	return nil
+	return r, nil
 }
 
 func (m *Manager) runner(root string, create bool) (*rootRunner, error) {
@@ -284,12 +288,17 @@ func (m *Manager) loop(ctx context.Context, r *rootRunner) {
 			return
 		case <-r.wake:
 		}
+		checkedHead := false
 		for ctx.Err() == nil {
 			r.mu.Lock()
+			if checkedHead {
+				r.headAt = time.Now()
+				checkedHead = false
+			}
 			needLoad := !r.loaded
-			refresh, paths := r.refresh, r.paths
-			r.refresh, r.paths = false, nil
-			if !needLoad && !refresh && len(paths) == 0 {
+			refresh, headCheck, prevHead, paths := r.refresh, r.headCheck, r.head, r.paths
+			r.refresh, r.headCheck, r.paths = false, false, nil
+			if !needLoad && !refresh && !headCheck && len(paths) == 0 {
 				r.running = false
 				r.notifyLocked()
 				r.mu.Unlock()
@@ -308,14 +317,32 @@ func (m *Manager) loop(ctx context.Context, r *rootRunner) {
 				}
 				refresh = true
 			}
+			var (
+				head     string
+				haveHead bool
+			)
+			if headCheck && !refresh {
+				head = gitHeadFingerprint(r.idx.root)
+				if head != prevHead {
+					refresh = true
+					haveHead = true
+				} else {
+					checkedHead = true
+				}
+			}
 			if refresh {
-				head := gitHeadFingerprint(r.idx.root)
+				if !haveHead {
+					head = gitHeadFingerprint(r.idx.root)
+				}
 				if err := r.idx.sync(ctx, nil); err == nil {
 					r.mu.Lock()
 					r.head, r.headAt = head, time.Now()
 					r.mu.Unlock()
 				}
 				_ = r.idx.save() // a failed save only costs a rebuild later
+				continue
+			}
+			if len(paths) == 0 {
 				continue
 			}
 			list := make([]string, 0, len(paths))
@@ -371,7 +398,7 @@ func (m *Manager) Wait(ctx context.Context, roots ...string) error {
 		}
 		for {
 			r.mu.Lock()
-			if !r.running && r.loaded && !r.refresh && len(r.paths) == 0 {
+			if !r.running && r.loaded && !r.refresh && !r.headCheck && len(r.paths) == 0 {
 				r.mu.Unlock()
 				break
 			}
@@ -429,10 +456,24 @@ func (m *Manager) Close() error {
 	m.mu.Unlock()
 	m.cancel()
 	var errs []error
-	for _, root := range roots {
-		if err := m.release(root, time.Time{}); err != nil {
-			errs = append(errs, err)
+	if len(roots) == 1 {
+		if err := m.release(roots[0], time.Time{}); err != nil {
+			errs = []error{err}
 		}
+	} else if len(roots) > 1 {
+		errs = make([]error, len(roots))
+		sem := make(chan struct{}, min(len(roots), max(4, m.cfg.workers)))
+		var wg sync.WaitGroup
+		for i, root := range roots {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(i int, root string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				errs[i] = m.release(root, time.Time{})
+			}(i, root)
+		}
+		wg.Wait()
 	}
 	m.wg.Wait()
 	return errors.Join(errs...)
@@ -480,9 +521,9 @@ const (
 	symbolEstimateBytes = 64 // entry + its slice slot
 )
 
-// Stats walks the immutable snapshots, so it needs no lock held per file and
-// never blocks indexing. It runs once per host-resources request (30 s from
-// the page), not on the index hot path.
+// Stats sums the precomputed metadata of each immutable root snapshot in
+// O(Roots), never walking per-file or per-symbol slices and never blocking
+// indexing.
 func (m *Manager) Stats() Stats {
 	m.mu.Lock()
 	runners := make([]*rootRunner, 0, len(m.roots))
@@ -499,12 +540,7 @@ func (m *Manager) Stats() Stats {
 		st.Roots++
 		st.Files += len(snap.files)
 		st.Symbols += snap.symbols
-		for _, f := range snap.files {
-			st.EstimatedBytes += uint64(len(f.path)) + fileEstimateBytes
-			for _, e := range f.syms {
-				st.EstimatedBytes += uint64(len(e.name)+len(e.container)) + symbolEstimateBytes
-			}
-		}
+		st.EstimatedBytes += snap.estBytes
 	}
 	return st
 }
@@ -513,10 +549,7 @@ func (m *Manager) Stats() Stats {
 func (m *Manager) snapshots(roots []string) ([]rootSnap, error) {
 	snaps := make([]rootSnap, 0, len(roots))
 	for _, root := range roots {
-		if err := m.Ensure(root); err != nil {
-			return nil, err
-		}
-		r, err := m.runner(root, false)
+		r, err := m.ensure(root)
 		if err != nil {
 			return nil, err
 		}

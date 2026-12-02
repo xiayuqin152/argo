@@ -10,6 +10,13 @@ const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
 const RULE = /^ {0,3}([-*_])(\s*\1){2,}\s*$/;
 const QUOTE = /^ {0,3}>\s?(.*)$/;
 const TABLE_RULE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+const ESCAPABLE = /[\\`*_[\]()#|>-]/;
+const DEST_ESCAPABLE = /[ !"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/;
+const URL_BEFORE = /[\s(（:：,，]/;
+const BARE_URL = /https?:\/\/[^\s<>"'`）)，。]+/y;
+const TRAILING_PUNCT = /[.,;:!?]+$/;
+const INLINE_TRIGGER = /[\\`*\[]|https?:\/\//g;
+const INLINE_TRIGGER_IMG = /[\\`*\[]|!\[|https?:\/\//g;
 
 const tableCells = (line, options) => {
   let s = line.trim();
@@ -29,7 +36,8 @@ const tableCells = (line, options) => {
 //   images:        ![alt](img/a.png) becomes an image node, never a link;
 //   safeURL:       an optional filter for remote image/link destinations.
 export function parseMarkdown(text, options = {}) {
-  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  const raw = String(text || '');
+  const lines = (raw.includes('\r') ? raw.replace(/\r\n?/g, '\n') : raw).split('\n');
   const blocks = [];
   let para = [];
   const flush = () => {
@@ -44,7 +52,7 @@ export function parseMarkdown(text, options = {}) {
       const mark = fence[1];
       const body = [];
       i++;
-      while (i < lines.length && !lines[i].trimStart().startsWith(mark[0].repeat(mark.length))) body.push(lines[i++]);
+      while (i < lines.length && !lines[i].trimStart().startsWith(mark)) body.push(lines[i++]);
       blocks.push({ type: 'code', lang: fence[2] || '', text: body.join('\n') });
       continue;
     }
@@ -52,10 +60,12 @@ export function parseMarkdown(text, options = {}) {
     const heading = HEADING.exec(line);
     if (heading) { flush(); blocks.push({ type: 'heading', level: heading[1].length, inline: parseInline(heading[2], options) }); continue; }
     if (RULE.test(line)) { flush(); blocks.push({ type: 'rule' }); continue; }
-    if (QUOTE.test(line)) {
+    let quote = QUOTE.exec(line);
+    if (quote) {
       flush();
-      const body = [];
-      while (i < lines.length && QUOTE.test(lines[i])) body.push(QUOTE.exec(lines[i++])[1]);
+      const body = [quote[1]];
+      i++;
+      while (i < lines.length && (quote = QUOTE.exec(lines[i]))) { body.push(quote[1]); i++; }
       i--;
       blocks.push({ type: 'quote', blocks: parseMarkdown(body.join('\n'), options) });
       continue;
@@ -125,75 +135,213 @@ export function relativeDest(dest) {
 // Read a Markdown destination without treating an escaped ')' as its end.
 // Angle brackets preserve spaces; backslash escapes also preserve a space
 // or punctuation in a bare destination. No HTML or URI scheme is enabled.
-function markdownLink(text) {
-  const label = /^\[((?:\\.|[^\]\\\n])*)\]\([ \t]*/.exec(text);
-  if (!label) return null;
-  let i = label[0].length, destination = '', depth = 0;
-  const angle = text[i] === '<';
+function scanMarkdownLink(s, start) {
+  const n = s.length;
+  let j = start + 1;
+  while (j < n) {
+    const c = s[j];
+    if (c === ']') break;
+    if (c === '\n') return { failUntil: j };
+    if (c === '\\') {
+      if (j + 1 >= n) return { failUntil: j };
+      const cc = s.charCodeAt(j + 1);
+      if (cc === 10 || cc === 13 || cc === 0x2028 || cc === 0x2029) return { failUntil: j };
+      j += 2;
+      continue;
+    }
+    j++;
+  }
+  if (j >= n) return { failUntil: n };
+  const closeBracket = j;
+  if (s[closeBracket + 1] !== '(') return { failUntil: closeBracket };
+  let i = closeBracket + 2;
+  while (i < n && (s[i] === ' ' || s[i] === '\t')) i++;
+  const angle = s[i] === '<';
   if (angle) i++;
-  for (; i < text.length; i++) {
-    const c = text[i];
-    if (c === '\n' || c === '\r') return null;
-    if (c === '\\' && /[ !"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/.test(text[i + 1] || '')) { destination += text[++i]; continue; }
-    if (angle && c === '>') { i++; break; }
+  let destination = '';
+  let segStart = i;
+  let depth = 0;
+  for (; i < n; i++) {
+    const c = s[i];
+    if (c === '\n' || c === '\r') return { failUntil: closeBracket };
+    if (c === '\\' && i + 1 < n && DEST_ESCAPABLE.test(s[i + 1])) {
+      if (i > segStart) destination += s.slice(segStart, i);
+      destination += s[++i];
+      segStart = i + 1;
+      continue;
+    }
+    if (angle && c === '>') {
+      if (i > segStart) destination += s.slice(segStart, i);
+      segStart = ++i;
+      break;
+    }
     if (!angle) {
       if (c === '(') depth++;
-      if (c === ')') { if (!depth) break; depth--; }
-      if (/\s/.test(c)) break;
+      if (c === ')') {
+        if (!depth) {
+          if (i > segStart) destination += s.slice(segStart, i);
+          segStart = i;
+          break;
+        }
+        depth--;
+      }
+      if (/\s/.test(c)) {
+        if (i > segStart) destination += s.slice(segStart, i);
+        segStart = i;
+        break;
+      }
     }
-    destination += c;
   }
-  while (/[ \t]/.test(text[i] || '') && i < text.length) i++;
-  if (text[i] !== ')' || !destination) return null;
-  return { label: label[1], destination, length: i + 1 };
+  if (i > segStart) destination += s.slice(segStart, i);
+  while (i < n && (s[i] === ' ' || s[i] === '\t')) i++;
+  if (s[i] !== ')' || !destination) return { failUntil: closeBracket };
+  return { from: start, closeBracket, destination, end: i + 1 };
 }
 
 // parseInline: text, code, strong, em, link, and (file previews only) image
 // nodes. A marker without its closing half is text.
 export function parseInline(text, options = {}) {
   const s = String(text || '');
+  const n = s.length;
+  if (!n) return [];
   const out = [];
   let buf = '';
-  const push = (node) => { if (buf) out.push({ type: 'text', text: buf }); buf = ''; out.push(node); };
-  for (let i = 0; i < s.length;) {
+  let textStart = 0;
+  const flushText = (end) => {
+    if (end > textStart) {
+      const slice = textStart === 0 && end === n ? s : s.slice(textStart, end);
+      buf = buf ? buf + slice : slice;
+    }
+    textStart = end;
+  };
+  const push = (node, at) => {
+    flushText(at);
+    if (buf) { out.push({ type: 'text', text: buf }); buf = ''; }
+    out.push(node);
+  };
+  const trigger = options.images ? INLINE_TRIGGER_IMG : INLINE_TRIGGER;
+  let maxTickMiss = Infinity;
+  let noDoubleStar = false;
+  let badBracketEnd = -1;
+  let linkSpan = null;
+  let rejectedLinkClose = -1;
+  let rejectedImgClose = -1;
+  const getLinkSpan = (pos) => {
+    if (pos < badBracketEnd) return null;
+    if (linkSpan && pos >= linkSpan.from && pos < linkSpan.closeBracket) return linkSpan;
+    const m = scanMarkdownLink(s, pos);
+    if (m.failUntil !== undefined) {
+      if (m.failUntil > badBracketEnd) badBracketEnd = m.failUntil;
+      return null;
+    }
+    return linkSpan = m;
+  };
+  let i = 0;
+  while (i < n) {
+    trigger.lastIndex = i;
+    const hit = trigger.exec(s);
+    if (!hit) break;
+    i = hit.index;
     const c = s[i];
-    if (c === '\\' && i + 1 < s.length && /[\\`*_[\]()#|>-]/.test(s[i + 1])) { buf += s[i + 1]; i += 2; continue; }
+    if (c === '\\') {
+      if (i + 1 < n && ESCAPABLE.test(s[i + 1])) {
+        flushText(i);
+        buf += s[i + 1];
+        i += 2;
+        textStart = i;
+        continue;
+      }
+      i++;
+      continue;
+    }
     if (c === '`') {
-      let n = 1;
-      while (s[i + n] === '`') n++;
-      const tick = '`'.repeat(n);
-      const end = s.indexOf(tick, i + n);
-      if (end > i + n - 1) { push({ type: 'code', text: s.slice(i + n, end).replace(/^ (.*) $/, '$1') }); i = end + n; continue; }
-      buf += tick; i += n; continue;
+      let len = 1;
+      while (i + len < n && s[i + len] === '`') len++;
+      if (len < maxTickMiss) {
+        const tick = len === 1 ? '`' : '`'.repeat(len);
+        const end = s.indexOf(tick, i + len);
+        if (end !== -1) {
+          push({ type: 'code', text: s.slice(i + len, end).replace(/^ (.*) $/, '$1') }, i);
+          i = textStart = end + len;
+          continue;
+        }
+        maxTickMiss = len;
+      }
+      i += len;
+      continue;
     }
-    if (c === '!' && s[i + 1] === '[' && options.images) {
-      const m = markdownLink(s.slice(i + 1));
-      const src = m && relativeDest(m.destination);
-      if (src) { push({ type: 'image', alt: m.label, src }); i += m.length + 1; continue; }
+    if (c === '!' && i + 1 < n && s[i + 1] === '[' && options.images) {
+      const pos = i + 1;
+      if (pos >= rejectedImgClose) {
+        const m = getLinkSpan(pos);
+        if (m) {
+          const src = relativeDest(m.destination);
+          if (src) {
+            push({ type: 'image', alt: s.slice(pos + 1, m.closeBracket), src }, i);
+            i = textStart = m.end;
+            continue;
+          }
+          if (m.closeBracket > rejectedImgClose) rejectedImgClose = m.closeBracket;
+        }
+      }
+      i++;
+      continue;
     }
-    if (c === '*' && s[i + 1] === '*') {
-      const end = s.indexOf('**', i + 2);
-      if (end > i + 2) { push({ type: 'strong', children: parseInline(s.slice(i + 2, end), options) }); i = end + 2; continue; }
-    } else if (c === '*' && s[i + 1] && s[i + 1] !== ' ') {
-      const end = s.indexOf('*', i + 1);
-      if (end > i + 1 && s[end - 1] !== ' ') { push({ type: 'em', children: parseInline(s.slice(i + 1, end), options) }); i = end + 1; continue; }
+    if (c === '*') {
+      if (s[i + 1] === '*') {
+        if (!noDoubleStar) {
+          const end = s.indexOf('**', i + 2);
+          if (end > i + 2) {
+            push({ type: 'strong', children: parseInline(s.slice(i + 2, end), options) }, i);
+            i = textStart = end + 2;
+            continue;
+          }
+          if (end === -1) noDoubleStar = true;
+        }
+      } else if (i + 1 < n && s[i + 1] !== ' ') {
+        const end = s.indexOf('*', i + 1);
+        if (end > i + 1 && s[end - 1] !== ' ') {
+          push({ type: 'em', children: parseInline(s.slice(i + 1, end), options) }, i);
+          i = textStart = end + 1;
+          continue;
+        }
+      }
+      i++;
+      continue;
     }
     if (c === '[') {
-      const m = markdownLink(s.slice(i));
-      if (m?.label) {
-        const href = safeHref(m.destination);
-        const relative = href ? '' : (options.relativeLinks ? relativeDest(m.destination) : '');
-        if (href || relative) { push({ type: 'link', href: href || relative, relative: !!relative, children: parseInline(m.label, options) }); i += m.length; continue; }
+      if (i >= rejectedLinkClose) {
+        const m = getLinkSpan(i);
+        if (m && m.closeBracket > i + 1) {
+          const href = safeHref(m.destination);
+          const relative = href ? '' : (options.relativeLinks ? relativeDest(m.destination) : '');
+          if (href || relative) {
+            push({ type: 'link', href: href || relative, relative: !!relative, children: parseInline(s.slice(i + 1, m.closeBracket), options) }, i);
+            i = textStart = m.end;
+            continue;
+          }
+          if (m.closeBracket > rejectedLinkClose) rejectedLinkClose = m.closeBracket;
+        }
+      }
+      i++;
+      continue;
+    }
+    if (c === 'h' && (i === 0 || URL_BEFORE.test(s[i - 1]))) {
+      BARE_URL.lastIndex = i;
+      const m = BARE_URL.exec(s);
+      if (m) {
+        const raw = m[0].replace(TRAILING_PUNCT, '');
+        const href = safeHref(raw);
+        if (href) {
+          push({ type: 'link', href, children: [{ type: 'text', text: raw }] }, i);
+          i = textStart = i + raw.length;
+          continue;
+        }
       }
     }
-    if (c === 'h' && (s.startsWith('http://', i) || s.startsWith('https://', i)) && (i === 0 || /[\s(（:：,，]/.test(s[i - 1]))) {
-      const m = /^https?:\/\/[^\s<>"'`）)，。]+/.exec(s.slice(i));
-      const href = m && safeHref(m[0].replace(/[.,;:!?]+$/, ''));
-      if (href) { const raw = m[0].replace(/[.,;:!?]+$/, ''); push({ type: 'link', href, children: [{ type: 'text', text: raw }] }); i += raw.length; continue; }
-    }
-    buf += c;
     i++;
   }
+  flushText(n);
   if (buf) out.push({ type: 'text', text: buf });
   return out;
 }

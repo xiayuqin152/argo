@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BOOT_SNAPSHOT_VERSION, BOOT_SNAPSHOT_FIELDS, BOOT_SNAPSHOT_MAX, BOOT_SNAPSHOT_DELAY_MS, BOOT_SNAPSHOT_TYPING_MS,
-  bootSnapshotKey, makeBootSnapshot, parseBootSnapshot, confirmedSnapshotInput, createBootSnapshotWriter,
+  bootSnapshotKey, makeBootSnapshot, parseBootSnapshot, bootSnapshotTerminals, confirmedSnapshotInput, createBootSnapshotWriter,
 } from '../../js/boot-snapshot-model.js';
 
 const SECRET = 'ARGO_SECRET_MARK_7f3a';
@@ -213,4 +213,72 @@ test('prune deletes a record of another version or workspace and keeps a matchin
   store.setItem('loom.boot.devbox', JSON.stringify({ ...JSON.parse(makeBootSnapshot(input())), v: 99 }));
   assert.equal(w.prune('devbox', 'w1'), true, 'old version');
   assert.equal(w.prune('', 'w1'), false, 'no host: nothing to look at');
+});
+
+test('writer.read returns a valid snapshot in one storage read and removes invalid ones', () => {
+  let gets = 0;
+  const m = new Map();
+  const storage = {
+    getItem: (k) => { gets++; return m.has(k) ? m.get(k) : null; },
+    setItem: (k, v) => { m.set(k, v); },
+    removeItem: (k) => { m.delete(k); },
+  };
+  const { w } = harness({ storage });
+  assert.equal(w.read('devbox', 'w1'), null, 'missing key does not count as removed');
+  assert.equal(w.stats().removed, 0);
+  w.mark(); w.flush();
+  gets = 0;
+  const parsed = w.read('devbox', 'w1');
+  assert.equal(gets, 1, 'read reads localStorage once');
+  assert.equal(parsed?.wsId, 'w1');
+  assert.equal(parsed?.terminals.length, 2);
+  assert.equal(m.has('loom.boot.devbox'), true);
+  assert.equal(w.read('devbox', 'w2'), null, 'workspace mismatch removes record');
+  assert.equal(m.has('loom.boot.devbox'), false);
+  assert.equal(w.stats().removed, 1);
+  m.set('loom.boot.devbox', JSON.stringify({ ...JSON.parse(makeBootSnapshot(input())), v: 99 }));
+  assert.equal(w.read('devbox', 'w1'), null, 'version mismatch removes record');
+  assert.equal(m.has('loom.boot.devbox'), false);
+  assert.equal(w.stats().removed, 2);
+  assert.equal(w.read('', 'w1'), null, 'empty hostID returns null');
+});
+
+test('bootSnapshotTerminals maps live-shaped terminals and refuses incomplete layout coverage', () => {
+  const snap = parseBootSnapshot(makeBootSnapshot(input()), { hostID: 'devbox', wsId: 'w1' });
+  const uiComplete = {
+    contexts: {
+      'root:/home/u/loom': {
+        tabs: [
+          { id: 'tab1', tree: { d: 'h', r: 0.5, a: { k: 'terminal', id: 't1' }, b: { k: 'terminal', id: 't2' } } },
+          { id: 'tab2', tree: { k: 'browser', id: 'b1' } },
+        ],
+      },
+    },
+  };
+  const hydrated = bootSnapshotTerminals(snap, uiComplete);
+  assert.deepEqual(hydrated, [
+    { id: 't1', ws: 'w1', context: 'root:/home/u/loom', cwd: '/home/u/loom', alive: true, unmanaged: { engine: 'codex' } },
+    { id: 't2', ws: 'w1', context: 'root:/home/u/loom', cwd: '/home/u/loom', alive: true, pinned: true, title: '我的构建', agent: { run: 'r1', profile: 'Claude', engine: 'claude' } },
+  ]);
+  // Agent object is cloned so mutating hydrated output cannot mutate the snapshot.
+  hydrated[1].agent.profile = 'Mutated';
+  assert.equal(snap.terminals[1].agent.profile, 'Claude');
+  // Missing leaf in saved layout returns null so reconcile never prunes layout.
+  const uiMissing = {
+    contexts: {
+      'root:/home/u/loom': {
+        tabs: [{ id: 'tab1', tree: { d: 'h', r: 0.5, a: { k: 'terminal', id: 't1' }, b: { k: 'terminal', id: 't99' } } }],
+      },
+    },
+  };
+  assert.equal(bootSnapshotTerminals(snap, uiMissing), null);
+  // Legacy { t } leaf format is checked too.
+  assert.equal(bootSnapshotTerminals(snap, { contexts: { c: { tabs: [{ tree: { t: 't99' } }] } } }), null);
+  // Empty / null snapshot returns null.
+  assert.equal(bootSnapshotTerminals(null, uiComplete), null);
+  assert.equal(bootSnapshotTerminals({ ...snap, terminals: [] }, uiComplete), null);
+  assert.equal(bootSnapshotTerminals({ ...snap, wsId: '' }, uiComplete), null);
+  // An agent terminal that also had an engine field keeps agent only, not unmanaged.
+  const both = bootSnapshotTerminals({ wsId: 'w1', terminals: [{ id: 't3', agent: { run: 'r2', profile: 'Claude', engine: 'claude' }, engine: 'claude' }] }, {});
+  assert.deepEqual(both, [{ id: 't3', ws: 'w1', context: '', cwd: '', alive: true, agent: { run: 'r2', profile: 'Claude', engine: 'claude' } }]);
 });

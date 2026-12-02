@@ -9,7 +9,7 @@ import { beginNavigation } from './navigation.js';
 // does the fork and types the instruction in once the new CLI is ready. Forks
 // show under their source in the sidebar and the drawer; forks an agent
 // started itself (`loomd agent fork`) are put next to their source here.
-import { h, icon, bus, store, cliLogo, cliLabel, isMac, modKey, asset, debounce } from './util.js';
+import { h, icon, bus, store, cliLogo, cliLabel, isMac, modKey, asset, ensureStylesheet, debounce } from './util.js';
 import { apiFor, api } from './api.js';
 import { app, loadProfiles, focusRef, stillFocused } from './state.js';
 import { HostScopedSet } from './host-client.js';
@@ -29,8 +29,6 @@ import { openDrawer, drawerExtras, drawerSections, drawerRelated } from './agent
 import { groupProfiles, defaultTarget, otherTarget, contextChoices, slimWorthy, previewQuery, previewSummary, handOffOffered, modeLabel, forkBody, pushRecent, forkLabel, forksOf, pushAsked, retryBody, PLACEMENTS, CONTEXT_NOTE, HANDOFF_CONTEXTS } from './fork-model.js';
 
 const searchSuffix = (p) => { const hint = webSearchHint(p, app.settings.webSearchHint); return hint ? ' · ' + hint : ''; };
-
-if (!document.querySelector('link[data-loom="fork"]')) document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/fork.css'), dataset: { loom: 'fork' } }));
 
 // The CLIs forked to last, under the dialog's host even when the fork returns
 // after a host switch.
@@ -60,6 +58,7 @@ function currentRun() {
 
 // openForkDialog forks a run; mode 'handoff' preselects the summary (精简重开).
 export async function openForkDialog(run = currentRun(), { mode = '', target = null, valid = () => true, intent = beginNavigation() } = {}) {
+  ensureStylesheet('fork', asset('/css/fork.css'));
   const focus = focusRef();
   if (!intent() || !valid()) return false;
   if (target && (!stillFocused({ hostID: target.hostID, wsID: target.ws }) || target.run !== run)) return false;
@@ -123,6 +122,7 @@ async function retryHandOff(run, to, error) {
 // same dialog; another CLI gets a handoff text made from the transcript.
 // launch(body) starts it (sessions.js owns the history request and panes).
 export function openSessionFork(s, launch, ws = app.wsId) {
+  ensureStylesheet('fork', asset('/css/fork.css'));
   const hostApi = apiFor(activeHostID());
   return forkDialog({ title: s.title || s.id, engine: s.engine, profile: '', other: true, launch, draftId: `session:${s.engine}:${s.id}${s.source ? ':' + s.source : ''}`,
     preview: (q, signal) => hostApi.sessionHandoff(s.id, { ws, engine: s.engine, source: s.source }, q, signal) });
@@ -339,7 +339,10 @@ term.paneActions.push((pane) => (pane.agent ? h('button.icon-btn.fork-btn', {
 }, icon('branch')) : null));
 
 // drawer: the button, where this agent came from, and its forks
-drawerExtras.push((a) => h('button.btn.sm.fork-drawer-btn', { type: 'button', title: '带上下文开另一个 Agent', onclick: () => openForkDialog(a.run) }, icon('branch'), '分叉…'));
+drawerExtras.push((a) => {
+  ensureStylesheet('fork', asset('/css/fork.css'));
+  return h('button.btn.sm.fork-drawer-btn', { type: 'button', title: '带上下文开另一个 Agent', onclick: () => openForkDialog(a.run) }, icon('branch'), '分叉…');
+});
 // FT36-02: a long session restarts on the same CLI with only the summary.
 drawerExtras.push((a) => (slimWorthy(a.usage) ? h('button.btn.sm.fork-slim-btn', {
   type: 'button', title: '上下文已很长：用同一个 CLI 开新会话，原记录按需读取', onclick: () => openForkDialog(a.run, { mode: 'handoff' }),
@@ -348,6 +351,7 @@ drawerRelated.push((a) => [a.fork?.run, ...forksOf(app.agents.values(), a.run).m
 drawerSections.push((a) => {
   const kids = forksOf(app.agents.values(), a.run);
   if (!a.fork && !kids.length) return null;
+  ensureStylesheet('fork', asset('/css/fork.css'));
   const box = h('div.fork-sec');
   if (a.fork) {
     const src = app.agents.get(a.fork.run);

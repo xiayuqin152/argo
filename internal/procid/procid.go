@@ -97,3 +97,31 @@ func pidPath(_ uintptr, errno syscall.Errno, buf []byte) string {
 	}
 	return filepath.Clean(path)
 }
+
+// Darwin <sys/proc_info.h> ABI constants for PROC_PIDVNODEPATHINFO.
+// sizeof(struct proc_vnodepathinfo) == 2352, with pvi_cdir.vip_path (MAXPATHLEN
+// == 1024 bytes) at offset 152 (sizeof(struct vnode_info) == 152).
+const (
+	procPIDVnodePathInfoSize = 2352
+	vnodePathOffset          = 152
+	vnodePathMaxLen          = 1024
+)
+
+// vnodeCwd parses the NUL-terminated current working directory from a
+// proc_info(PROC_PIDVNODEPATHINFO) buffer. Unlike PROC_PIDPATHINFO, xnu's
+// PROC_PIDVNODEPATHINFO returns sizeof(struct proc_vnodepathinfo) (2352) on
+// success.
+func vnodeCwd(ret uintptr, errno syscall.Errno, buf []byte) string {
+	if errno != 0 || ret != procPIDVnodePathInfoSize || len(buf) < vnodePathOffset+vnodePathMaxLen {
+		return ""
+	}
+	raw := buf[vnodePathOffset : vnodePathOffset+vnodePathMaxLen]
+	if i := bytes.IndexByte(raw, 0); i >= 0 {
+		raw = raw[:i]
+	}
+	path := string(raw)
+	if !filepath.IsAbs(path) {
+		return ""
+	}
+	return filepath.Clean(path)
+}

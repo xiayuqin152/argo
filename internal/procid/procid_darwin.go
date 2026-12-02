@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -24,9 +24,16 @@ import (
 // Supported reports that this platform can observe processes.
 func Supported() bool { return true }
 
-// Darwin's <sys/proc.h> status. A process in SZOMB has exited but its parent
-// has not reaped it yet; it must not count as alive.
-const statZombie = 5
+// Darwin's <sys/proc.h> status and <sys/proc_info.h> syscall constants.
+// A process in SZOMB has exited but its parent has not reaped it yet; it must
+// not count as alive.
+const (
+	statZombie           = 5
+	procInfoCallPIDInfo  = 2    // PROC_INFO_CALL_PIDINFO
+	procPIDVnodePathInfo = 9    // PROC_PIDVNODEPATHINFO
+	procPIDPathInfo      = 11   // PROC_PIDPATHINFO
+	pathMax              = 4096 // PROC_PIDPATHINFO_MAXSIZE
+)
 
 func kinfo(pid int) (*unix.KinfoProc, bool) {
 	if pid <= 0 {
@@ -81,13 +88,19 @@ func UID(pid int) (uint32, bool) {
 }
 
 // procargs2 returns the kernel executable path, argv and the remaining raw
-// environment buffer. Only Env selects environment keys; Args and Executable
-// discard the buffer. Other users' processes are refused.
-func procargs2(pid int) (string, []string, []byte) {
+// environment buffer for a same-user process. Only the requested parts are
+// allocated. Other users' processes are refused.
+func procargs2(pid int, wantExec, wantArgv, wantEnv bool) (string, []string, []byte) {
 	k, ok := kinfo(pid)
 	if !ok || !sameUserKinfo(k) {
 		return "", nil, nil
 	}
+	return procargs2Verified(pid, wantExec, wantArgv, wantEnv)
+}
+
+// procargs2Verified parses KERN_PROCARGS2 for a pid already verified as
+// belonging to the current user.
+func procargs2Verified(pid int, wantExec, wantArgv, wantEnv bool) (string, []string, []byte) {
 	b, err := unix.SysctlRaw("kern.procargs2", pid)
 	if err != nil || len(b) < 4 || len(b) > 1<<20 {
 		return "", nil, nil
@@ -102,45 +115,64 @@ func procargs2(pid int) (string, []string, []byte) {
 	if n < 0 {
 		return "", nil, nil
 	}
-	exec := string(rest[:n])
+	var execPath string
+	if wantExec {
+		execPath = string(rest[:n])
+	}
+	if !wantArgv && !wantEnv {
+		return execPath, nil, nil
+	}
 	rest = rest[n+1:]
 	for len(rest) > 0 && rest[0] == 0 {
 		rest = rest[1:]
 	}
-	argv := make([]string, 0, argc)
-	for len(argv) < argc && len(rest) > 0 {
+	var argv []string
+	if wantArgv {
+		argv = make([]string, 0, argc)
+	}
+	parsed := 0
+	for parsed < argc && len(rest) > 0 {
 		n := bytes.IndexByte(rest, 0)
 		if n < 0 {
 			return "", nil, nil
 		}
-		argv = append(argv, string(rest[:n]))
+		if wantArgv {
+			argv = append(argv, string(rest[:n]))
+		}
 		rest = rest[n+1:]
+		parsed++
 	}
-	if len(argv) != argc {
+	if parsed != argc {
 		return "", nil, nil
 	}
-	return exec, argv, rest
+	var env []byte
+	if wantEnv {
+		// rest is sliced from non-nil b, preserving a non-nil empty slice when
+		// no environment bytes follow argv.
+		env = rest
+	}
+	return execPath, argv, env
 }
 
 func readEnvironment(pid int) ([]byte, bool) {
-	_, _, raw := procargs2(pid)
+	_, _, raw := procargs2(pid, false, false, true)
 	return raw, raw != nil
 }
 
 // Args returns argv without the environment.
 func Args(pid int) []string {
-	_, argv, _ := procargs2(pid)
+	_, argv, _ := procargs2(pid, false, true, false)
 	return argv
 }
 
 // Executable returns the kernel executable path from KERN_PROCARGS2,
 // independent of argv[0].
 func Executable(pid int) string {
-	exec, _, _ := procargs2(pid)
-	if !filepath.IsAbs(exec) {
+	execPath, _, _ := procargs2(pid, true, false, false)
+	if !filepath.IsAbs(execPath) {
 		return ""
 	}
-	return filepath.Clean(exec)
+	return filepath.Clean(execPath)
 }
 
 // Stat reads one same-user process. Session is unavailable as a number on
@@ -151,27 +183,36 @@ func Stat(pid int) (Info, bool) {
 		return Info{}, false
 	}
 	st := Info{
-		PID:   pid,
-		PPID:  int(k.Eproc.Ppid),
-		PGID:  int(k.Eproc.Pgid),
-		TPGID: int(k.Eproc.Tpgid),
-		UID:   k.Eproc.Ucred.Uid,
-		Start: startFromKinfo(k),
-		Name:  comm(k),
-		Argv:  Args(pid),
+		PID:      pid,
+		PPID:     int(k.Eproc.Ppid),
+		PGID:     int(k.Eproc.Pgid),
+		TPGID:    int(k.Eproc.Tpgid),
+		UID:      k.Eproc.Ucred.Uid,
+		Start:    startFromKinfo(k),
+		Name:     comm(k),
+		CPUTicks: k.Proc.P_uticks + k.Proc.P_sticks,
+		Zombie:   k.Proc.P_stat == statZombie,
 	}
 	if k.Eproc.Tdev != -1 {
 		st.TTY = uint64(uint32(k.Eproc.Tdev))
 	}
-	st.CPUTicks = k.Proc.P_uticks + k.Proc.P_sticks
-	st.Zombie = k.Proc.P_stat == statZombie
-	return st, st.Start != ""
+	if st.Start == "" {
+		return st, false
+	}
+	_, st.Argv, _ = procargs2Verified(pid, false, true, false)
+	return st, true
 }
 
-// SnapshotProcesses combines one process-table snapshot with one bounded lsof
-// listing of every current-user cwd. Reading a cwd per process would start one
-// lsof per pid; here it is a single process with one deadline, and each cwd is
-// tied to the start identity read before it.
+type procStartStamp struct {
+	sec  int64
+	usec int64
+	str  string
+}
+
+// SnapshotProcesses combines one process-table snapshot with direct
+// proc_info(PROC_PIDVNODEPATHINFO) cwd reads for every current-user process,
+// verified against a single post-read kern.proc.all snapshot so a reused pid
+// cannot inherit another process's directory.
 func SnapshotProcesses(ctx context.Context) (Snapshot, error) {
 	all, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
@@ -179,7 +220,7 @@ func SnapshotProcesses(ctx context.Context) (Snapshot, error) {
 	}
 	uid := uint32(os.Getuid())
 	snap := Snapshot{Processes: make([]Info, 0, len(all)), Cwds: map[int]string{}}
-	var scanErr error
+	beforeStarts := make(map[int]procStartStamp, len(all))
 	for i := range all {
 		if err := ctx.Err(); err != nil {
 			return snap, err
@@ -189,81 +230,85 @@ func SnapshotProcesses(ctx context.Context) (Snapshot, error) {
 			continue
 		}
 		pid := int(k.Proc.P_pid)
+		start := startFromKinfo(k)
+		if pid <= 0 || start == "" {
+			continue
+		}
 		info := Info{
 			PID: pid, PPID: int(k.Eproc.Ppid), PGID: int(k.Eproc.Pgid), TPGID: int(k.Eproc.Tpgid),
-			UID: uid, Start: startFromKinfo(k), Name: comm(k),
+			UID: uid, Start: start, Name: comm(k),
 			TTY: uint64(uint32(k.Eproc.Tdev)), CPUTicks: k.Proc.P_uticks + k.Proc.P_sticks,
 		}
 		if k.Eproc.Tdev == -1 {
 			info.TTY = 0
 		}
-		if pid <= 0 || info.Start == "" {
-			continue
-		}
 		snap.Processes = append(snap.Processes, info)
+		beforeStarts[pid] = procStartStamp{
+			sec:  int64(k.Proc.P_starttime.Sec),
+			usec: int64(k.Proc.P_starttime.Usec),
+			str:  start,
+		}
 	}
-	cwds, cwdErr := allCwds(ctx)
-	// A partial lsof read keeps the cwds it did return: a known Agent stays
-	// visible (and refuses removal) while the error still marks the rest of
-	// the table unknown. Returning an empty Snapshot here would hide it.
-	scanErr = errors.Join(scanErr, mergeCwds(&snap, cwds, Start, cwdErr))
-	return snap, scanErr
+	cwds, cwdErr := allCwds(ctx, snap.Processes)
+	startOf := Start
+	if afterAll, err := unix.SysctlKinfoProcSlice("kern.proc.all"); err == nil {
+		afterStarts := make(map[int]procStartStamp, len(afterAll))
+		for i := range afterAll {
+			k := &afterAll[i]
+			if k.Proc.P_stat == statZombie || k.Eproc.Ucred.Uid != uid {
+				continue
+			}
+			pid := int(k.Proc.P_pid)
+			if pid <= 0 {
+				continue
+			}
+			afterStarts[pid] = procStartStamp{
+				sec:  int64(k.Proc.P_starttime.Sec),
+				usec: int64(k.Proc.P_starttime.Usec),
+			}
+		}
+		startOf = func(pid int) string {
+			after, ok := afterStarts[pid]
+			if !ok {
+				return ""
+			}
+			if before, ok := beforeStarts[pid]; ok && before.sec == after.sec && before.usec == after.usec {
+				return before.str
+			}
+			return fmt.Sprintf("%d.%06d", after.sec, after.usec)
+		}
+	}
+	return snap, mergeCwds(&snap, cwds, startOf, cwdErr)
 }
 
-// allCwds reads every current-user process's working directory with one
-// bounded lsof invocation (-d cwd selects the directory handle).
-func allCwds(ctx context.Context) (map[int]string, error) {
-	lsof := lsofPath()
-	if lsof == "" {
-		return nil, fmt.Errorf("找不到 lsof，无法读取进程的工作目录")
-	}
-	ctx, cancel := context.WithTimeout(ctx, lsofTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, lsof, "-nP", "-a", "-d", "cwd", "-u", strconv.Itoa(os.Getuid()), "-Fpn")
-	cmd.WaitDelay = time.Second
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	b, readErr := io.ReadAll(io.LimitReader(stdout, maxLsofBytes+1))
-	truncated := len(b) > maxLsofBytes
-	if truncated {
-		// Stop lsof instead of letting it block on a full pipe, but keep the
-		// complete records already read.
-		b = b[:maxLsofBytes]
-		cancel()
-	}
-	if truncated || readErr != nil {
-		// We stopped reading mid-line; a truncated path must not be guessed.
-		if i := bytes.LastIndexByte(b, '\n'); i >= 0 {
-			b = b[:i+1]
-		} else {
-			b = nil
+// allCwds reads the working directory of each already-filtered same-user
+// process via proc_info(PROC_PIDVNODEPATHINFO), reusing one stack buffer and
+// deduplicating directory stat validation across processes sharing a cwd.
+func allCwds(ctx context.Context, procs []Info) (map[int]string, error) {
+	out := make(map[int]string, len(procs))
+	validDirs := make(map[string]bool, 32)
+	var buf [procPIDVnodePathInfoSize]byte
+	for i := range procs {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		pid := procs[i].PID
+		clear(buf[vnodePathOffset : vnodePathOffset+vnodePathMaxLen])
+		ret, errno := procInfo(procInfoCallPIDInfo, pid, procPIDVnodePathInfo, buf[:])
+		dir := vnodeCwd(ret, errno, buf[:])
+		if dir == "" {
+			continue
+		}
+		ok, seen := validDirs[dir]
+		if !seen {
+			ok = validCwd(dir) != ""
+			validDirs[dir] = ok
+		}
+		if ok {
+			out[pid] = dir
 		}
 	}
-	var errs []error
-	if truncated {
-		errs = append(errs, fmt.Errorf("lsof 输出过大，只读取了前面能读到的进程"))
-	}
-	if waitErr := cmd.Wait(); waitErr != nil {
-		errs = append(errs, waitErr)
-	}
-	if readErr != nil {
-		errs = append(errs, readErr)
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		errs = append(errs, ctxErr)
-	}
-	out := map[int]string{}
-	for pid, dir := range parseLsofCwds(b) {
-		if cwd := validCwd(dir); cwd != "" {
-			out[pid] = cwd
-		}
-	}
-	return out, errors.Join(errs...)
+	return out, nil
 }
 
 // StartedAt is when the process started.
@@ -315,12 +360,26 @@ func Tree(pid int) []int {
 	return out
 }
 
-// Cwd returns the process's current working directory. Darwin has no
-// /proc/<pid>/cwd; lsof is used only after the pid has been confirmed as a
-// same-user candidate.
+// Cwd returns the process's current working directory via
+// proc_info(PROC_PIDVNODEPATHINFO), fenced before and after by Start(pid) so
+// other users' processes are refused and a reused pid cannot inherit an older
+// process's directory.
 func Cwd(pid int) string {
-	_, _, cwd, ok := observe(pid)
-	if !ok {
+	start := Start(pid)
+	if start == "" {
+		return ""
+	}
+	var buf [procPIDVnodePathInfoSize]byte
+	ret, errno := procInfo(procInfoCallPIDInfo, pid, procPIDVnodePathInfo, buf[:])
+	cwd := vnodeCwd(ret, errno, buf[:])
+	if cwd == "" {
+		return ""
+	}
+	cwd = validCwd(cwd)
+	if cwd == "" {
+		return ""
+	}
+	if Start(pid) != start {
 		return ""
 	}
 	return cwd
@@ -358,10 +417,6 @@ func observe(pid int) (start string, fds []string, cwd string, ok bool) {
 	if start == "" {
 		return "", nil, "", false
 	}
-	k, found := kinfo(pid)
-	if !found || !sameUserKinfo(k) {
-		return "", nil, "", false
-	}
 	fds, cwd, err := readLsof(pid)
 	if err != nil {
 		return "", nil, "", false
@@ -379,12 +434,20 @@ func Observe(pid int) (start, cwd string, fds []string, ok bool) {
 	return start, cwd, fds, ok
 }
 
+var (
+	lsofPathOnce sync.Once
+	lsofPathVal  string
+)
+
 func lsofPath() string {
-	if info, err := os.Stat("/usr/sbin/lsof"); err == nil && !info.IsDir() {
-		return "/usr/sbin/lsof"
-	}
-	path, _ := exec.LookPath("lsof")
-	return path
+	lsofPathOnce.Do(func() {
+		if info, err := os.Stat("/usr/sbin/lsof"); err == nil && !info.IsDir() {
+			lsofPathVal = "/usr/sbin/lsof"
+			return
+		}
+		lsofPathVal, _ = exec.LookPath("lsof")
+	})
+	return lsofPathVal
 }
 
 // readLsof parses lsof's -Ffn output: f<cwd or fd> followed by n<name>.
@@ -442,11 +505,13 @@ func readLsof(pid int) (fds []string, cwd string, err error) {
 	return fds, validCwd(cwd), nil
 }
 
+var statCwd = os.Stat
+
 func validCwd(dir string) string {
 	if !filepath.IsAbs(dir) {
 		return ""
 	}
-	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+	if info, err := statCwd(dir); err != nil || !info.IsDir() {
 		return ""
 	}
 	return dir
@@ -462,11 +527,6 @@ func ImagePath(pid int) string {
 	if k, ok := kinfo(pid); !ok || !sameUserKinfo(k) {
 		return ""
 	}
-	const (
-		procInfoCallPIDInfo = 2    // PROC_INFO_CALL_PIDINFO
-		procPIDPathInfo     = 11   // PROC_PIDPATHINFO
-		pathMax             = 4096 // PROC_PIDPATHINFO_MAXSIZE
-	)
 	buf := make([]byte, pathMax)
 	ret, errno := procInfo(procInfoCallPIDInfo, pid, procPIDPathInfo, buf)
 	return pidPath(ret, errno, buf)

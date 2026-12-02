@@ -381,6 +381,32 @@ final class AgentNotificationsTests: XCTestCase {
         XCTAssertEqual(AgentNotifier.errorKey("req 6f1c2b7a-1d2e-4f00-9abc-0123456789ab failed 12:01:02"),
                        AgentNotifier.errorKey("req 0e0e0e0e-1111-2222-3333-444444444444 failed 23:59:59"))
         XCTAssertNil(AgentNotifier.errorKey("  \n "))
+        // UTF-16 safety: CJK + surrogate-pair emoji before UUID/timestamp must not truncate.
+        XCTAssertEqual(AgentNotifier.errorKey("⚠️ 接口超时 6f1c2b7a-1d2e-4f00-9abc-0123456789ab 发生在 2026-11-06T08:00:01Z"),
+                       AgentNotifier.errorKey("⚠️ 接口超时 0e0e0e0e-1111-2222-3333-444444444444 发生在 2026-11-06T09:15:30Z"))
+    }
+
+    func testGroupedQuestionsAndLazyNameTagsAcrossMultipleRuns() {
+        var n = AgentNotifier(host: host)
+        let a1 = AttentionAgent(run: "r1", terminal: "t1", ws: "ws-1", workspace: "支付", title: "修复",
+                                label: "Claude Code", profile: "claude", state: "working", context: "task:feat-a")
+        let a2 = AttentionAgent(run: "r2", terminal: "t2", ws: "ws-1", workspace: "支付", title: "修复",
+                                label: "Claude Code", profile: "claude", state: "working", context: "task:feat-b")
+        update(&n, [a1, a2])
+
+        let w1 = AttentionAgent(run: "r1", terminal: "t1", ws: "ws-1", workspace: "支付", title: "修复",
+                                label: "Claude Code", profile: "claude", state: "waiting", context: "task:feat-a")
+        let w2 = AttentionAgent(run: "r2", terminal: "t2", ws: "ws-1", workspace: "支付", title: "修复",
+                                label: "Claude Code", profile: "claude", state: "waiting", context: "task:feat-b")
+        let qs = [question(run: "r1", id: "q1"), question(run: "r2", id: "q2")]
+        let posted = posts(update(&n, [w1, w2], questions: qs))
+        XCTAssertEqual(posted.count, 2)
+        XCTAssertTrue(posted.contains { $0.target?.run == "r1" && $0.body.contains("feat-a") })
+        XCTAssertTrue(posted.contains { $0.target?.run == "r2" && $0.body.contains("feat-b") })
+
+        // Answering only r1's question withdraws only r1 while r2 remains delivered.
+        let withdrawOnlyR1 = update(&n, [w1, w2], questions: [question(run: "r2", id: "q2")])
+        XCTAssertEqual(withdrawn(withdrawOnlyR1), ["loom.waiting.\(host.uuidString).r1..q1"])
     }
 
     func testAttentionAgentDecodesTheLevel() throws {

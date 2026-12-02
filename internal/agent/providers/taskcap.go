@@ -225,18 +225,18 @@ func agentRunFromPeer(peer int, readOnly bool) (string, error) {
 		}
 	}
 	for _, c := range broken {
-		rt, err := store.ReadWrapperProcess(c.Run)
-		if distance, owned := byPID[rt.PID]; err == nil && owned && wrapperProcessAlive(rt) && ancestors[distance].Start == rt.ProcessStart {
+		rt, err := readWrapperProcessCached(c.Run)
+		if distance, owned := byPID[rt.PID]; err == nil && owned && rt.alive() && ancestors[distance].Start == rt.ProcessStart {
 			refuse(distance, c)
 		}
 	}
 	for _, m := range runs {
-		rt, err := store.ReadWrapperProcess(m.ID)
+		rt, err := readWrapperProcessCached(m.ID)
 		if err != nil {
 			continue // checked below if this run is named by an ancestor wrapper
 		}
 		distance, owned := byPID[rt.PID]
-		if !owned || !wrapperProcessAlive(rt) || ancestors[distance].Start != rt.ProcessStart {
+		if !owned || !rt.alive() || ancestors[distance].Start != rt.ProcessStart {
 			continue
 		}
 		if distance < nearest {
@@ -251,10 +251,10 @@ func agentRunFromPeer(peer int, readOnly bool) (string, error) {
 			refuse(distance, fmt.Errorf("读取 Agent caller %s：%w", run, err))
 			continue
 		}
-		rt, err := store.ReadWrapperProcess(run)
+		rt, err := readWrapperProcessCached(run)
 		if err != nil {
 			refuse(distance, fmt.Errorf("读取 Agent caller %s：%w", run, err))
-		} else if rt.PID != ancestors[distance].PID || rt.ProcessStart != ancestors[distance].Start || !wrapperProcessAlive(rt) {
+		} else if rt.PID != ancestors[distance].PID || rt.ProcessStart != ancestors[distance].Start || !rt.alive() {
 			refuse(distance, fmt.Errorf("Agent caller %s 的进程身份无法确认", run))
 		} else if distance < nearest {
 			matched, nearest = run, distance

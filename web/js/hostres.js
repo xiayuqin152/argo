@@ -84,7 +84,7 @@ export function createHostres({
 // monitor.js read the latest snapshot from here.
 let singleton = null;
 
-export function initHostres({ load, onUpdate } = {}) {
+export function initHostres({ load, onUpdate, start = true } = {}) {
   if (singleton) return singleton;
   if (typeof load !== 'function') throw new TypeError('initHostres 需要 load 函数');
   const doc = typeof document === 'undefined' ? null : document;
@@ -97,7 +97,7 @@ export function initHostres({ load, onUpdate } = {}) {
     if (doc.visibilityState === 'hidden') singleton.pause();
     else singleton.resume();
   });
-  singleton.start();
+  if (start) singleton.start();
   return singleton;
 }
 

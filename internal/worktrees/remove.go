@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 
 	"loom/internal/agent/providers"
 	"loom/internal/apierr"
@@ -304,8 +306,9 @@ func (s *Service) recheckTerminals(path string) error {
 	if err != nil {
 		return fmt.Errorf("%w：%v", ErrTerminalsFail, err)
 	}
+	canon := paths.Canonical(path)
 	for _, t := range terms {
-		if t.Alive && covers(t, path) {
+		if t.Alive && coversCanon(t, canon) {
 			return ErrRunning
 		}
 	}
@@ -375,7 +378,7 @@ func (s *Service) RemoveSafe(ctx context.Context, project string, o BatchOptions
 			return BatchResult{}, fmt.Errorf("%w：expectedHead 的路径不在确认清单里：%q", ErrInvalid, p)
 		}
 	}
-	list, err := s.List(ctx, project)
+	list, err := s.list(ctx, project, listOptions{onlyPaths: wanted, skipExtras: true, skipMeasure: true})
 	if err != nil {
 		return BatchResult{}, err
 	}
@@ -471,6 +474,18 @@ func (s *Service) Prune(ctx context.Context, req PruneRequest) (PruneResult, err
 	}
 	out := PruneResult{Repos: []PruneRepo{}, Failed: []FailedItem{}, Rescued: []RescuedRef{}}
 	done := map[string]bool{}
+	tasks, tasksErr := providers.ListTasks()
+	tasksByRepo := map[string][]providers.TaskMeta{}
+	if tasksErr == nil {
+		for _, t := range tasks {
+			w := t.Worktree
+			if w == nil || w.RemovedAt != nil || w.Repo == "" {
+				continue
+			}
+			repoKey := paths.Canonical(w.Repo)
+			tasksByRepo[repoKey] = append(tasksByRepo[repoKey], t)
+		}
+	}
 	for _, repo := range repos {
 		item := PruneRepo{Repo: repo.Path, Name: repo.Name, Removed: []string{}}
 		raws, err := listRaw(ctx, repo.Path)
@@ -501,16 +516,12 @@ func (s *Service) Prune(ctx context.Context, req PruneRequest) (PruneResult, err
 		// registration, but its task record still points at a path that no
 		// longer exists. Mark those too so send/--again no longer dead-ends.
 		// This only writes Argo's task metadata, never Git state.
-		tasks, tasksErr := providers.ListTasks()
 		if tasksErr != nil {
 			item.Error = strings.TrimSpace(item.Error + "；读取任务记录失败，未补记 removed_at：" + tasksErr.Error())
 		} else {
 			repoKey := paths.Canonical(repo.Path)
-			for _, t := range tasks {
+			for _, t := range tasksByRepo[repoKey] {
 				w := t.Worktree
-				if w == nil || w.RemovedAt != nil || paths.Canonical(w.Repo) != repoKey {
-					continue
-				}
 				key := paths.Canonical(w.Path)
 				if registered[key] || done[key] {
 					continue
@@ -554,9 +565,10 @@ func (s *Service) pruneOne(ctx context.Context, project string, repo repoRef, pa
 	if err != nil {
 		return nil, err
 	}
+	want := paths.Canonical(path)
 	var raw *rawWorktree
 	for i := range raws {
-		if paths.Canonical(raws[i].Path) == paths.Canonical(path) {
+		if paths.Canonical(raws[i].Path) == want {
 			raw = &raws[i]
 		}
 	}
@@ -567,7 +579,7 @@ func (s *Service) pruneOne(ctx context.Context, project string, repo repoRef, pa
 		return nil, ErrMainCheckout
 	case raw.Locked:
 		return nil, ErrLocked
-	case adopted[paths.Canonical(raw.Path)]:
+	case adopted[want]:
 		return nil, ErrAdopted
 	}
 	// Only a record whose directory is gone is cleared. git also calls a
@@ -685,23 +697,113 @@ func (s *Service) FindProject(ctx context.Context, path string) (string, error) 
 	}
 }
 
+// ListPrunable returns the prunable or missing non-main worktrees of the
+// selected Project(s) without reading status, sizes, occupants, terminals or
+// protections. Results are sorted stably by (Repo, Path).
+func (s *Service) ListPrunable(ctx context.Context, projectID string) ([]Entry, error) {
+	if s.opts.Store == nil {
+		return nil, errors.New("worktrees: Store 未配置")
+	}
+	list, err := s.selectedProjects(projectID)
+	if err != nil {
+		return nil, err
+	}
+	_, repos, _ := s.projectRepos(list)
+	type candidate struct {
+		repo    repoRef
+		raw     rawWorktree
+		stat    os.FileInfo
+		statErr error
+		missing bool
+	}
+	var jobs []candidate
+	for _, repo := range repos {
+		raws, err := listRaw(ctx, repo.Path)
+		if err != nil {
+			continue
+		}
+		for _, raw := range raws {
+			if raw.Main {
+				continue
+			}
+			st, statErr := os.Stat(raw.Path)
+			missing := errors.Is(statErr, os.ErrNotExist)
+			if !raw.Prunable && !missing {
+				continue
+			}
+			jobs = append(jobs, candidate{
+				repo:    repo,
+				raw:     raw,
+				stat:    st,
+				statErr: statErr,
+				missing: missing,
+			})
+		}
+	}
+	entries := make([]Entry, len(jobs))
+	sem := make(chan struct{}, describeWorkers)
+	var wg sync.WaitGroup
+	for i, j := range jobs {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			e := Entry{
+				Repo:         j.repo.Path,
+				RepoName:     j.repo.Name,
+				ProjectIDs:   j.repo.ProjectIDs,
+				ProjectNames: j.repo.ProjectNames,
+				Path:         filepath.Clean(j.raw.Path),
+				Branch:       j.raw.Branch,
+				Head:         j.raw.Head,
+				Main:         j.raw.Main,
+				Detached:     j.raw.Detached,
+				Bare:         j.raw.Bare,
+				Locked:       j.raw.Locked,
+				LockReason:   j.raw.LockReason,
+				Prunable:     j.raw.Prunable,
+				PruneReason:  j.raw.PruneReason,
+				Missing:      j.missing,
+				Associations: []Association{},
+			}
+			if j.statErr == nil && j.stat != nil {
+				e.DirModified = j.stat.ModTime().UTC()
+			} else if j.statErr != nil && !j.missing {
+				e.Error = j.statErr.Error()
+			}
+			if j.raw.Head != "" {
+				if ok, err := headReachable(ctx, j.repo.Path, j.raw.Head); err != nil || !ok {
+					e.Unreferenced = true
+				}
+			}
+			entries[i] = e
+		}()
+	}
+	wg.Wait()
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].Repo != entries[j].Repo {
+			return entries[i].Repo < entries[j].Repo
+		}
+		return entries[i].Path < entries[j].Path
+	})
+	return entries, nil
+}
+
 // lookup finds path among the Project's repositories. It never resolves
 // arbitrary directories: the path must be one of git's own worktree entries.
 func (s *Service) lookup(ctx context.Context, projectID, path string) (repoRef, rawWorktree, Entry, error) {
 	if s.opts.Store == nil {
 		return repoRef{}, rawWorktree{}, Entry{}, errors.New("worktrees: Store 未配置")
 	}
-	if _, err := s.opts.Store.GetProject(projectID); err != nil {
-		return repoRef{}, rawWorktree{}, Entry{}, err
-	}
-	list, err := s.selectedProjects(projectID)
+	p, err := s.opts.Store.GetProject(projectID)
 	if err != nil {
 		return repoRef{}, rawWorktree{}, Entry{}, err
 	}
-	_, repos, saved := s.projectRepos(list)
+	_, repos, saved := s.projectRepos([]workspace.Project{p})
 	tasks, tasksErr := providers.ListTasks()
 	tasksByPath := tasksForPath(tasks)
 	terminals, terr := s.terminals()
+	aliveTerms := canonicalTerminals(terminals)
 	adopted, err := s.opts.Store.AdoptedWorktreePaths()
 	if err != nil {
 		return repoRef{}, rawWorktree{}, Entry{}, err
@@ -712,18 +814,18 @@ func (s *Service) lookup(ctx context.Context, projectID, path string) (repoRef, 
 		if err != nil {
 			continue
 		}
-		baseName, baseCommit, _ := s.repoBase(ctx, repo.Path)
 		for _, raw := range raws {
 			if paths.Canonical(raw.Path) != want {
 				continue
 			}
+			baseName, baseCommit, _ := s.repoBase(ctx, repo.Path)
 			protection := Protection{}
 			if s.opts.Protect != nil {
 				key := protectionKey(raw.Path)
 				protection = s.opts.Protect(ctx, []string{key})[key]
 			}
 			occ := s.scanOccupants(ctx, []string{filepath.Clean(raw.Path)}, terminals, tasks)
-			entry := s.describe(ctx, repo, raw, baseName, baseCommit, tasksByPath, terminals, terr, tasksErr != nil, occ, protection, adopted, saved)
+			entry := s.describe(ctx, repo, raw, baseName, baseCommit, tasksByPath, aliveTerms, terr, tasksErr != nil, occ, protection, adopted, saved, nil, nil)
 			if terr != nil && !raw.Main {
 				return repo, raw, entry, fmt.Errorf("%w：%v", ErrTerminalsFail, terr)
 			}

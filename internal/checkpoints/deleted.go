@@ -62,6 +62,10 @@ func (s *Service) Summary(ctx context.Context, wsID string) (wsdata.Summary, err
 	}
 	u, err := s.usage(ctx, wsID)
 	if err != nil {
+		if ctx.Err() != nil {
+			sum.Bytes = -1
+			return sum, nil
+		}
 		return wsdata.Summary{}, err
 	}
 	sum.Bytes = u.Bytes
@@ -188,9 +192,16 @@ func readBackupManifest(dir string) (backupManifest, error) {
 
 // present drops the moves of repositories that no longer exist.
 func present(moves []movedRef) []movedRef {
+	seen := map[string]bool{}
 	var out []movedRef
 	for _, m := range moves {
-		if _, err := os.Stat(m.Dir); err == nil {
+		ok, cached := seen[m.Dir]
+		if !cached {
+			_, err := os.Stat(m.Dir)
+			ok = err == nil
+			seen[m.Dir] = ok
+		}
+		if ok {
 			out = append(out, m)
 		}
 	}
@@ -243,10 +254,18 @@ func (s *Service) PurgeData(_ string, dir string) error {
 	if err != nil {
 		return err
 	}
-	var errs []error
+	byDir := map[string][]string{}
+	var dirs []string
 	for _, m := range present(man.Refs) {
-		if err := s.deleteRef(context.Background(), m.Dir, m.Backup); err != nil {
-			errs = append(errs, err)
+		if _, ok := byDir[m.Dir]; !ok {
+			dirs = append(dirs, m.Dir)
+		}
+		byDir[m.Dir] = append(byDir[m.Dir], m.Backup)
+	}
+	var errs []error
+	for _, d := range dirs {
+		for _, de := range s.deleteRefs(context.Background(), d, byDir[d]) {
+			errs = append(errs, de.err)
 		}
 	}
 	return errors.Join(errs...)

@@ -580,3 +580,91 @@ func byRunOf(list []attentionAgent) map[string]attentionAgent {
 	}
 	return out
 }
+
+func TestBackgroundFeedSharedPollerCachedSwitchRetryAndCleanup(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	old := backgroundEvery
+	backgroundEvery = time.Hour
+	t.Cleanup(func() { backgroundEvery = old })
+
+	e := newEnv(t)
+	native, _ := e.backgroundCLIs()
+	rootA, rootB := filepath.Join(e.home, "ws-a"), filepath.Join(e.home, "ws-b")
+	for _, dir := range []string{rootA, rootB} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wsA, wsB := e.workspace(rootA), e.workspace(rootB)
+	backgroundFixture(t, native, bgJob("jobA", rootA), bgJob("jobB", rootB))
+	listings := func() int {
+		b, _ := os.ReadFile(os.Getenv("BG_CALLS"))
+		return strings.Count(string(b), "\nagents\n")
+	}
+
+	// 1. Two workspaces watching the same profile share one CLI invocation, and
+	// the second subscriber receives an instant cached projection.
+	params := map[string]any{"profile": "Claude Code"}
+	connA := e.feed(t, "background", wsA, params)
+	var listA backgroundList
+	readJSON(t, connA, &listA)
+	if listA.Error != "" || len(listA.Sessions) != 1 || listA.Sessions[0].ID != "jobA" {
+		t.Fatalf("wsA initial: %+v", listA)
+	}
+	if got := listings(); got != 1 {
+		t.Fatalf("expected 1 CLI call after wsA, got %d", got)
+	}
+
+	connB := e.feed(t, "background", wsB, params)
+	var listB backgroundList
+	readJSON(t, connB, &listB)
+	if listB.Error != "" || len(listB.Sessions) != 1 || listB.Sessions[0].ID != "jobB" {
+		t.Fatalf("wsB cached projection: %+v", listB)
+	}
+	if got := listings(); got != 1 {
+		t.Fatalf("expected shared cached projection (still 1 CLI call), got %d", got)
+	}
+
+	// Closing both subscribers removes the poller and stops its goroutine.
+	connA.CloseNow()
+	connB.CloseNow()
+	eventually(t, "poller removed after last subscriber closed", func() bool {
+		e.s.bgFeed.mu.Lock()
+		defer e.s.bgFeed.mu.Unlock()
+		return len(e.s.bgFeed.pollers) == 0
+	})
+
+	// 2. Retry after error (1 -> 2 -> 1 replacement sub) must trigger immediate
+	// re-poll instead of replaying stale error.
+	write(t, native+".json", "not JSON")
+	connErr := e.feed(t, "background", wsA, params)
+	var errList backgroundList
+	readJSON(t, connErr, &errList)
+	if errList.Error == "" || errList.Sessions == nil || len(errList.Sessions) != 0 {
+		t.Fatalf("expected error frame with non-nil empty sessions: %+v", errList)
+	}
+	callsAtErr := listings()
+
+	// Recover the CLI output, then open replacement sub BEFORE closing connErr.
+	backgroundFixture(t, native, bgJob("jobA", rootA))
+	connRetry := e.feed(t, "background", wsA, params)
+	connErr.CloseNow()
+	var recovered backgroundList
+	readJSON(t, connRetry, &recovered)
+	if recovered.Error != "" || len(recovered.Sessions) != 1 || recovered.Sessions[0].ID != "jobA" {
+		t.Fatalf("retry did not re-poll immediately after error: %+v", recovered)
+	}
+	if listings() != callsAtErr+1 {
+		t.Fatalf("expected 1 retry CLI call, got %d -> %d", callsAtErr, listings())
+	}
+
+	// 3. Zero goroutine leak on close.
+	connRetry.CloseNow()
+	eventually(t, "retry poller cleaned up", func() bool {
+		e.s.bgFeed.mu.Lock()
+		defer e.s.bgFeed.mu.Unlock()
+		return len(e.s.bgFeed.pollers) == 0
+	})
+}

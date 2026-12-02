@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -388,5 +390,188 @@ func TestDownloadBackupRefusesWhileWriting(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatalf("downloads moved: %v", err)
+	}
+}
+
+// Concurrent downloads near the 1 GiB per-workspace cap retry treeSize when
+// completedGen advances and never exceed MaxDownloadTotalBytes.
+func TestAgentDownloadConcurrentQuotaRetry(t *testing.T) {
+	e, f, tab, dir := downloadEnv(t)
+	if err := paths.PrivateDir(filepath.Join(dir, "t9")); err != nil {
+		t.Fatal(err)
+	}
+	base, err := os.Create(filepath.Join(dir, "t9", "base.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := base.Truncate(MaxDownloadTotalBytes - 10); err != nil {
+		t.Fatal(err)
+	}
+	base.Close()
+
+	// Wave 1: 8 concurrent 6-byte downloads compete for 10 remaining bytes.
+	// Strictly 1 must succeed (200) and 7 must be rejected (507).
+	const workers = 8
+	var okCount, fullCount atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			status, _ := e.postDownload(t, f.epoch, tab.ID, fmt.Sprintf("d%d", i+1), fmt.Sprintf("f%d.txt", i+1), "123456", nil)
+			switch status {
+			case http.StatusOK:
+				okCount.Add(1)
+			case http.StatusInsufficientStorage:
+				fullCount.Add(1)
+			default:
+				t.Errorf("worker %d: unexpected status %d", i, status)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if okCount.Load() != 1 || fullCount.Load() != workers-1 {
+		t.Fatalf("quota enforcement: ok=%d full=%d, want 1 and %d", okCount.Load(), fullCount.Load(), workers-1)
+	}
+	total, err := treeSize(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != MaxDownloadTotalBytes-4 {
+		t.Fatalf("disk usage = %d, want %d", total, MaxDownloadTotalBytes-4)
+	}
+	e.h.mu.Lock()
+	res := e.h.dl.reserved["w1"]
+	gen := e.h.dl.completedGen["w1"]
+	e.h.mu.Unlock()
+	if res != 0 {
+		t.Fatalf("reserved = %d, want 0", res)
+	}
+	if gen == 0 {
+		t.Fatalf("completedGen was not incremented")
+	}
+
+	// Wave 2: 4 remaining bytes still fit, 5 bytes rejected.
+	if status, _ := e.postDownload(t, f.epoch, tab.ID, "d99", "fit.txt", "1234", nil); status != http.StatusOK {
+		t.Fatalf("exact remaining 4 bytes: status=%d, want 200", status)
+	}
+	if status, _ := e.postDownload(t, f.epoch, tab.ID, "d100", "over.txt", "1", nil); status != http.StatusInsufficientStorage {
+		t.Fatalf("over cap by 1 byte: status=%d, want 507", status)
+	}
+}
+
+// Revoking an AllWorkspaces grant marks running downloads failed across all
+// workspaces in a single dirtySeq increment and single downloads.json write.
+func TestAllWorkspacesRevokeSingleDownloadsWrite(t *testing.T) {
+	e, f, _, _ := downloadEnv(t)
+	f.send(map[string]any{"type": "grant", "token": "g_all", "workspace": AllWorkspaces})
+	f.readType("grantState")
+
+	e.h.mu.Lock()
+	e.h.noteDownloadLocked("w1", "t1", f.epoch+"/d1", "r1", "a.csv")
+	e.h.noteDownloadLocked("w2", "t2", f.epoch+"/d2", "r2", "b.csv")
+	e.h.noteDownloadLocked("w3", "t3", f.epoch+"/d3", "r3", "c.csv")
+	e.h.mu.Unlock()
+	e.h.flushDownloads()
+
+	e.h.mu.Lock()
+	dirtyBefore := e.h.dl.dirtySeq
+	e.h.mu.Unlock()
+
+	f.send(map[string]any{"type": "revoke", "token": "g_all", "reason": "user"})
+	f.readType("grantState")
+
+	e.h.dlSaveMu.Lock()
+	savedAfter := e.h.dlSavedSeq
+	e.h.dlSaveMu.Unlock()
+
+	e.h.mu.Lock()
+	dirtyAfter := e.h.dl.dirtySeq
+	for _, ws := range []string{"w1", "w2", "w3"} {
+		list := e.h.dl.list[ws]
+		if len(list) != 1 || list[0].State != "failed" || !strings.Contains(list[0].Error, "授权已撤销") {
+			e.h.mu.Unlock()
+			t.Fatalf("ws %s downloads after AllWorkspaces revoke: %+v", ws, list)
+		}
+	}
+	e.h.mu.Unlock()
+
+	if dirtyAfter != dirtyBefore+1 {
+		t.Fatalf("dirtySeq advanced by %d, want 1 (single batch dirty bump)", dirtyAfter-dirtyBefore)
+	}
+	if savedAfter != dirtyAfter {
+		t.Fatalf("dlSavedSeq=%d != dirtySeq=%d", savedAfter, dirtyAfter)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(e.dir, "downloads.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st downloadState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatal(err)
+	}
+	for _, ws := range []string{"w1", "w2", "w3"} {
+		w := st.Workspaces[ws]
+		if w == nil || len(w.Records) != 1 || w.Records[0].State != "failed" {
+			t.Fatalf("persisted ws %s: %+v", ws, w)
+		}
+	}
+}
+
+// Verify Hub.mu is unlocked during sweepDownloadsAndSize/treeSize and during
+// flushDownloads/WriteRaw so Hub operations never stall behind disk I/O.
+func TestHubMutexUnlockedDuringDownloadDiskIO(t *testing.T) {
+	e, f, tab, dir := downloadEnv(t)
+
+	// 1. sweepDownloadsAndSize must not touch h.mu (holding h.mu must not deadlock).
+	e.h.mu.Lock()
+	used, err := e.h.sweepDownloadsAndSize(dir)
+	e.h.mu.Unlock()
+	if err != nil || used != 0 {
+		t.Fatalf("sweepDownloadsAndSize while holding h.mu: used=%d err=%v", used, err)
+	}
+
+	// 2. While dlSaveMu blocks flushDownloads inside receiveDownload, h.mu remains
+	// unlocked and Hub.Do("tabs") completes without blocking.
+	e.h.dlSaveMu.Lock()
+	done := make(chan int, 1)
+	go func() {
+		status, _ := e.postDownload(t, f.epoch, tab.ID, "d1", "io.txt", "payload", nil)
+		done <- status
+	}()
+
+	// Wait until receiveDownload has noted the download under h.mu and released h.mu
+	// to enter flushDownloads (which blocks on dlSaveMu).
+	waitFor(t, func() bool {
+		e.h.mu.Lock()
+		defer e.h.mu.Unlock()
+		return len(e.h.dl.list["w1"]) == 1 && e.h.dl.reserved["w1"] == int64(len("payload"))
+	})
+
+	// While flushDownloads is blocked on dlSaveMu, Hub.mu must be free.
+	if _, err := e.h.Do(context.Background(), mustCaller("w1", "r1"), Params{Op: "tabs"}); err != nil {
+		e.h.dlSaveMu.Unlock()
+		t.Fatalf("tabs blocked or failed while flushDownloads waited on dlSaveMu: %v", err)
+	}
+	select {
+	case st := <-done:
+		e.h.dlSaveMu.Unlock()
+		t.Fatalf("receiveDownload finished unexpectedly while dlSaveMu held: %d", st)
+	default:
+	}
+
+	e.h.dlSaveMu.Unlock()
+	select {
+	case st := <-done:
+		if st != http.StatusOK {
+			t.Fatalf("receiveDownload status = %d, want 200", st)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("receiveDownload did not finish after dlSaveMu released")
 	}
 }

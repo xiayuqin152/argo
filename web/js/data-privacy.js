@@ -8,7 +8,7 @@ import { activeHostID } from './host-client.js';
 // Nothing here deletes on its own. The checkpoint and worktree dialogs are
 // imported on click: settings.js loads this file, and their import chains
 // (review, editor) do not belong in the settings page's.
-import { h, asset, morph } from './util.js';
+import { h, asset, ensureStylesheet, morph } from './util.js';
 import { api } from './api.js';
 import { app } from './state.js';
 import { toast, toastError } from './ui.js';
@@ -17,10 +17,6 @@ import { inNativeShell, post, shellHas, shellUpgradeToast, SHELL_CAP } from './b
 import { openSettings } from './settings.js';
 import { rows, outbound, cleanedText } from './data-privacy-model.js';
 
-if (!document.querySelector('link[data-loom="data-privacy"]')) {
-  document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/data-privacy.css'), dataset: { loom: 'data-privacy' } }));
-}
-
 register('dataPrivacy', { title: '数据与隐私…', category: '视图', icon: 'folder', run: () => openSettings('privacy') });
 
 const CLI_NOTE = 'Agent 自己的会话记录在各 CLI 的目录里（~/.claude/projects、~/.codex/sessions 等），不归 Argo 管理，这里不统计也不清理。';
@@ -28,6 +24,7 @@ const CLI_NOTE = 'Agent 自己的会话记录在各 CLI 的目录里（~/.claude
 // The page's category body; rendered once per settings page (keep: true).
 // The summary is read when the panel first shows, not on every settings open.
 export function dataPrivacySettings(box) {
+  ensureStylesheet('data-privacy', asset('/css/data-privacy.css'));
   const status = h('p.hint', { role: 'status' }, '正在统计…');
   const local = h('div.dp-local');
   const away = h('div.dp-list');

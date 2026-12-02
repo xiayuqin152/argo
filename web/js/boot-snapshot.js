@@ -27,6 +27,7 @@ const writer = createBootSnapshotWriter({
 function confirmLists() { confirmed.lists = true; writer.mark(); }
 export function confirmTerminals(wsId) { if (wsId === app.wsId) { confirmed.terminals = wsId; writer.mark(); } }
 export function confirmAgents(wsId) { if (wsId === app.wsId) { confirmed.agents = wsId; writer.mark(); } }
+export const readBootSnapshot = (wsId) => writer.read(hostIdentity(), wsId);
 export const pruneBootSnapshot = (wsId) => writer.prune(hostIdentity(), wsId);
 export const bootSnapshotStats = () => writer.stats();
 export const flushBootSnapshot = () => writer.flush();

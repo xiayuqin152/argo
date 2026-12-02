@@ -66,7 +66,7 @@ func writeShellHandoffFallback(run string, terminalID string) {
 	if len(cmd) == 0 {
 		return
 	}
-	_ = store.Write(run, shellHandoffFile, shellHandoffRecord{Command: cmd, Env: env})
+	_ = store.WriteCache(run, shellHandoffFile, shellHandoffRecord{Command: cmd, Env: env})
 }
 
 func readShellHandoffFallback(run string) ([]string, []string, bool) {
@@ -87,6 +87,18 @@ func preserveHCIntoEnv(env []string) []string {
 		out = replaceOrAppendEnv(out, key, val)
 	}
 	return out
+}
+
+func startClearHCTerminalAgentLabels() <-chan struct{} {
+	if strings.TrimSpace(os.Getenv("HC_TERMINAL_SOCKET")) == "" || strings.TrimSpace(os.Getenv("HC_TERMINAL_ID")) == "" {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		clearHCTerminalAgentLabels()
+	}()
+	return done
 }
 
 func clearHCTerminalAgentLabels() {
@@ -133,13 +145,26 @@ func prepareForegroundShim(run, engine, directArgv0 string, env []string) ([]str
 	}
 	stableExe := install.StablePath(exe)
 	fgDir := filepath.Join(runDir, fgBinSubdir)
-	if err := os.MkdirAll(fgDir, 0700); err != nil {
-		return env, "", err
+	fgDirExisted := false
+	if err := os.Mkdir(fgDir, 0700); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			fgDirExisted = true
+		}
+		if err := os.MkdirAll(fgDir, 0700); err != nil {
+			return env, "", err
+		}
 	}
 
 	writeShim := func(name, modeName string) error {
 		shimPath := filepath.Join(fgDir, name)
 		body := "#!/bin/sh\nexec " + shellQuoteSingle(stableExe) + " _fg " + shellQuoteSingle(runDir) + " " + shellQuoteSingle(modeName) + " \"$@\"\n"
+		if fgDirExisted {
+			if st, err := os.Lstat(shimPath); err == nil && st.Mode().IsRegular() && st.Mode().Perm() == 0700 && st.Size() == int64(len(body)) {
+				if existing, err := os.ReadFile(shimPath); err == nil && string(existing) == body {
+					return nil
+				}
+			}
+		}
 		tmp := shimPath + ".tmp"
 		if err := os.WriteFile(tmp, []byte(body), 0700); err != nil {
 			return err

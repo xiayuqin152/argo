@@ -95,7 +95,7 @@ function fixture(t) {
   const setPage = (items, more = {}) => {
     page = { identity: { engine: 'claude', session: 'session' }, source: 'source', items, start: items[0]?.offset || 0, end: (items.at(-1)?.offset || 0) + 100, newer: false, ...more };
   };
-  return { ...dom, chat, counts, timers, observers, requests, copied, opened, bus: context.bus, setPage,
+  return { ...dom, context, chat, counts, timers, observers, requests, copied, opened, bus: context.bus, setPage,
     resetCounts() { counts.markdown = counts.nodes = 0; },
     messages: () => chat.list.querySelectorAll('.chat-message'),
   };
@@ -203,4 +203,128 @@ test('view toggles and empty polls keep Markdown nodes, subscriptions and timers
   assert.equal(subscriptions(), 0); assert.equal(f.timers.size, 0); assert.equal(f.observers.size, 0);
   assert.equal([...f.document.listeners.values(), ...f.window.listeners.values()].flat().length, 0);
   assert.equal(f.chat.el.isConnected, false);
+});
+
+test('reads group updates in place without tearing down the container or unchanged sibling tools', async t => {
+  const f = fixture(t);
+  const makeRead = (i, failed = false) => [
+    { id: `call:${i}`, call: `call:${i}`, type: 'tool', name: 'Read', text: JSON.stringify({ file_path: `${i}.js` }), offset: 100 + i * 200 },
+    { id: `result:${i}`, call: `call:${i}`, type: 'result', text: `content ${i}`, failed, offset: 200 + i * 200 },
+  ];
+  const initial = [rows(1)[0], ...makeRead(0), ...makeRead(1)];
+  f.setPage(initial); await f.chat.load('latest');
+  const activity = f.chat.list.querySelector('.chat-activity');
+  const readsDetails = activity.querySelector('.chat-tool');
+  assert.equal(readsDetails.dataset.tool, 'reads');
+  assert.equal(readsDetails.chatFilled, undefined);
+  assert.equal(readsDetails.querySelector('.chat-tool-failure'), null);
+
+  // Growing a collapsed reads group updates summary and failure badge in place without mounting children.
+  const grown = [...initial, ...makeRead(2, true)];
+  f.setPage(grown); await f.chat.load('latest');
+  assert.equal(activity.querySelector('.chat-tool'), readsDetails, 'collapsed reads group container is reused in place');
+  assert.equal(readsDetails.chatFilled, undefined);
+  assert.ok(readsDetails.querySelector('.chat-tool-failure'), 'failure badge added on failed read');
+
+  // Opening now lazily mounts all 3 current children (not the stale 2).
+  readsDetails.open = true; f.dispatch(readsDetails, 'toggle');
+  const run = readsDetails.querySelector('.chat-read-run');
+  assert.equal(run.children.length, 3);
+  const [child0, child1, child2] = [...run.children];
+
+  // Appending a 4th read and clearing the failure updates summary/badge and keeps children 0 and 1 untouched.
+  const fixed = [...initial, ...makeRead(2, false), ...makeRead(3, false)];
+  f.setPage(fixed); await f.chat.load('latest');
+  assert.equal(activity.querySelector('.chat-tool'), readsDetails, 'expanded reads group container stays mounted');
+  assert.equal(readsDetails.querySelector('.chat-tool-failure'), null, 'failure badge removed when no children fail');
+  assert.equal(run.children.length, 4);
+  assert.equal(run.children[0], child0, 'unchanged sibling 0 is preserved');
+  assert.equal(run.children[1], child1, 'unchanged sibling 1 is preserved');
+  assert.notEqual(run.children[2], child2, 'revised sibling 2 is updated');
+});
+
+test('empty tail polls skip item rebuild, renderItems, and bottom() reflow', async t => {
+  const f = fixture(t);
+  f.setPage(rows(5));
+  await f.chat.load('latest');
+  f.chat.setActive(true);
+  const itemsRef = f.chat.items;
+  let renders = 0, bottoms = 0;
+  const origRenderItems = f.chat.renderItems.bind(f.chat);
+  const origBottom = f.chat.bottom.bind(f.chat);
+  f.chat.renderItems = (...args) => { renders++; return origRenderItems(...args); };
+  f.chat.bottom = (...args) => { bottoms++; return origBottom(...args); };
+
+  await f.chat.load('tail');
+  assert.equal(f.chat.items, itemsRef, 'empty tail poll does not rebuild items Map');
+  assert.equal(renders, 0, 'empty tail poll skips renderItems');
+  assert.equal(bottoms, 0, 'empty tail poll skips bottom() reflow');
+  assert.equal(f.chat.jump.hidden, true);
+});
+
+test('resizeInput scopes CSS variables, batches layout reads, and restores follow-bottom on scroller height change', async t => {
+  const f = fixture(t);
+  f.setPage(rows(5));
+  await f.chat.load('latest');
+  f.chat.active = true;
+  let computedStyleCalls = 0;
+  f.context.getComputedStyle = () => { computedStyleCalls++; return { paddingBottom: '12px' }; };
+  // Give the chat container and child boxes deterministic geometry.
+  let elWidth = 800, elHeight = 700, scrollerHeight = 500;
+  Object.defineProperty(f.chat.el, 'clientWidth', { get: () => elWidth, configurable: true });
+  Object.defineProperty(f.chat.el, 'clientHeight', { get: () => elHeight, configurable: true });
+  Object.defineProperty(f.chat.scroller, 'clientHeight', { get: () => scrollerHeight, configurable: true });
+  Object.defineProperty(f.chat.input, 'offsetHeight', { get: () => 56, configurable: true });
+  Object.defineProperty(f.chat.input, 'clientHeight', { get: () => 56, configurable: true });
+  Object.defineProperty(f.chat.input, 'scrollHeight', { get: () => 56, configurable: true });
+  Object.defineProperty(f.chat.composer, 'scrollHeight', { get: () => 96, configurable: true });
+  Object.defineProperty(f.chat.attention, 'offsetHeight', { get: () => 0, configurable: true });
+  Object.defineProperty(f.chat.navigation.el, 'offsetHeight', { get: () => 0, configurable: true });
+  Object.defineProperty(f.chat.dockStatus, 'scrollHeight', { get: () => 0, configurable: true });
+
+  const cssWrites = new Map();
+  const trackStyle = (el, name) => {
+    const map = new Map();
+    cssWrites.set(name, map);
+    el.style.setProperty = (k, v) => map.set(k, { value: v, count: (map.get(k)?.count || 0) + 1 });
+  };
+  trackStyle(f.chat.el, 'el');
+  trackStyle(f.chat.receiptList, 'receiptList');
+  trackStyle(f.chat.attention, 'attention');
+  trackStyle(f.chat.navigation.el, 'navigation');
+
+  let bottoms = 0;
+  const origBottom = f.chat.bottom.bind(f.chat);
+  f.chat.bottom = () => { bottoms++; origBottom(); };
+
+  f.chat.resizeInput();
+  assert.equal(computedStyleCalls, 1);
+  assert.equal(bottoms, 1, 'initial layout measurement snaps stuck latest view to bottom');
+  // CSS variables are scoped onto their target elements, not root this.el.
+  assert.equal(cssWrites.get('el').size, 0);
+  assert.ok(cssWrites.get('receiptList').get('--chat-receipts-max')?.value.endsWith('px'));
+  assert.ok(cssWrites.get('attention').get('--chat-attention-max')?.value.endsWith('px'));
+  assert.ok(cssWrites.get('navigation').get('--chat-navigation-max')?.value.endsWith('px'));
+
+  // Repeating resizeInput at the same geometry does not re-call getComputedStyle, setProperty, or bottom().
+  f.chat.resizeInput();
+  assert.equal(computedStyleCalls, 1);
+  assert.equal(bottoms, 1);
+  assert.equal(cssWrites.get('receiptList').get('--chat-receipts-max').count, 1);
+
+  // Shrinking scroller (e.g. viewport or composer growth) follows bottom when stuck.
+  scrollerHeight = 420;
+  f.chat.resizeInput();
+  assert.equal(bottoms, 2);
+
+  // Hiding and reactivating resets lastScrollerHeight so returning to Chat restores follow-bottom.
+  f.chat.setActive(false);
+  assert.equal(f.chat.lastScrollerHeight, undefined);
+  f.chat.setActive(true);
+  assert.equal(bottoms, 3);
+
+  // Crossing the 560px narrow breakpoint refreshes dockPaddingBottom once.
+  elWidth = 500;
+  f.chat.resizeInput();
+  assert.equal(computedStyleCalls, 2);
 });

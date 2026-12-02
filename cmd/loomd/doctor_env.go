@@ -225,15 +225,14 @@ func doctorAgentPath(login func() ([]string, error)) (path, source string) {
 	return hostenv.ToolPath(path), source
 }
 
-// doctorProfileCommands are the configured profiles' commands (aliases only
-// exist in the login shell and are left out).
-func doctorProfileCommands(serving bool) []string {
-	list, _, err := doctorProfileList(serving)
-	if err != nil {
+// doctorProfileCommandsFromCatalog returns the configured profiles' commands
+// (aliases only exist in the login shell and are left out).
+func doctorProfileCommandsFromCatalog(cat doctorCatalog) []string {
+	if cat.err != nil {
 		return nil // the profiles check reports it
 	}
 	var out []string
-	for _, p := range list {
+	for _, p := range visibleDoctorProfiles(cat.list) {
 		if p.Source == "config" && !p.Alias && p.Command != "" {
 			out = append(out, p.Command)
 		}

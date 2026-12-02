@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 type wsTaskView struct {
@@ -361,4 +363,208 @@ func retiredTask(v wsView, name string) bool {
 		}
 	}
 	return false
+}
+
+func TestTaskKeyedLocksRefCountAndOrdering(t *testing.T) {
+	var kl keyedLocks
+
+	// Single lock + idempotent double unlock + ref-count cleanup.
+	unlock := kl.lock("p:1", "p:1") // duplicates compact cleanly
+	if !kl.has("p:1") {
+		t.Fatal("expected p:1 to be tracked while locked")
+	}
+	waiterAcquired := make(chan struct{})
+	waiterRelease := make(chan struct{})
+	go func() {
+		u := kl.lock("p:1")
+		close(waiterAcquired)
+		<-waiterRelease
+		u()
+	}()
+	// Give waiter time to increment refs and block on e.mu.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		kl.mu.Lock()
+		refs := 0
+		if e := kl.locks["p:1"]; e != nil {
+			refs = e.refs
+		}
+		kl.mu.Unlock()
+		if refs == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("waiter did not queue on p:1")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	unlock()
+	unlock() // sync.Once: second call must not double-decrement refs or panic
+	<-waiterAcquired
+	if !kl.has("p:1") {
+		t.Fatal("entry evicted while waiter still holds lock")
+	}
+	close(waiterRelease)
+	deadline = time.Now().Add(2 * time.Second)
+	for kl.has("p:1") {
+		if time.Now().After(deadline) {
+			t.Fatal("entry leaked after refs reached 0")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Sorted acquisition prevents deadlock across reversed multi-key orders.
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			if n%2 == 0 {
+				u := kl.lock("r:b", "r:a")
+				u()
+			} else {
+				u := kl.lock("r:a", "r:b")
+				u()
+			}
+		}(i)
+	}
+	wg.Wait()
+	if kl.has("r:a") || kl.has("r:b") {
+		t.Fatal("multi-key lock entries leaked after release")
+	}
+}
+
+func TestTaskLocksConcurrencyAndIsolation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	a1, a2 := e.repos()
+	ws1ID := e.workspace(a1)
+	ws2ID := e.workspace(a2)
+	ws1, err := e.s.WS.Get(ws1ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := e.s.WS.Get(ws2ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws1.ProjectID == ws2.ProjectID {
+		t.Fatalf("expected distinct projects for ws1 and ws2")
+	}
+
+	// 1. Holding project 1's lock does NOT block unrelated project 2's createTask.
+	unlockP1 := e.s.taskLocks.lock("p:" + ws1.ProjectID)
+	p2Done := make(chan int, 1)
+	go func() {
+		w := e.do(http.MethodPost, "/api/workspaces/"+ws2ID+"/tasks", map[string]any{"name": "p2-task", "repos": []string{a2}}, bearer)
+		p2Done <- w.Code
+	}()
+	select {
+	case code := <-p2Done:
+		if code != http.StatusOK {
+			unlockP1()
+			t.Fatalf("unrelated project createTask failed: %d", code)
+		}
+	case <-time.After(5 * time.Second):
+		unlockP1()
+		t.Fatal("unrelated project createTask blocked on project 1's lock")
+	}
+
+	// 2. Sibling workspace sharing ProjectID DOES serialize on "p:"+ws1.ProjectID.
+	sibling, err := e.s.WS.Create("sibling-ws", ws1.ProjectID)
+	if err != nil {
+		unlockP1()
+		t.Fatal(err)
+	}
+	sibDone := make(chan int, 1)
+	go func() {
+		w := e.do(http.MethodPost, "/api/workspaces/"+sibling.ID+"/tasks", map[string]any{"name": "sib-task", "repos": []string{a1}}, bearer)
+		sibDone <- w.Code
+	}()
+	select {
+	case code := <-sibDone:
+		unlockP1()
+		t.Fatalf("sibling workspace bypassed project lock (code %d)", code)
+	case <-time.After(80 * time.Millisecond):
+	}
+	unlockP1()
+	if code := <-sibDone; code != http.StatusOK {
+		t.Fatalf("sibling createTask after unlock: %d", code)
+	}
+
+	// 3. Concurrent same-name createTask across two distinct projects yields one 200 and one 409.
+	codes := make(chan int, 2)
+	start := make(chan struct{})
+	for _, tc := range []struct{ wsID, repo string }{
+		{ws1ID, a1},
+		{ws2ID, a2},
+	} {
+		go func(wsID, repo string) {
+			<-start
+			w := e.do(http.MethodPost, "/api/workspaces/"+wsID+"/tasks", map[string]any{"name": "same-name", "repos": []string{repo}}, bearer)
+			codes <- w.Code
+		}(tc.wsID, tc.repo)
+	}
+	close(start)
+	c1, c2 := <-codes, <-codes
+	if !((c1 == http.StatusOK && c2 == http.StatusConflict) || (c1 == http.StatusConflict && c2 == http.StatusOK)) {
+		t.Fatalf("concurrent same-name createTask: got %d and %d, want one 200 and one 409", c1, c2)
+	}
+
+	// 4. Shared-repo cross-project createTask serializes on repoLockKey ("r:...").
+	ws3ID := e.workspace(a1)
+	ws3, err := e.s.WS.Get(ws3ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws3.ProjectID == ws1.ProjectID {
+		t.Fatalf("expected distinct project for ws3")
+	}
+	rKey := repoLockKey(a1)
+	if !strings.HasPrefix(rKey, "r:") {
+		t.Fatalf("repoLockKey = %q", rKey)
+	}
+	unlockRepo := e.s.taskLocks.lock(rKey)
+	repoBlocked := make(chan int, 1)
+	go func() {
+		w := e.do(http.MethodPost, "/api/workspaces/"+ws3ID+"/tasks", map[string]any{"name": "shared-repo-a", "repos": []string{a1}}, bearer)
+		repoBlocked <- w.Code
+	}()
+	select {
+	case code := <-repoBlocked:
+		unlockRepo()
+		t.Fatalf("createTask bypassed repo lock (code %d)", code)
+	case <-time.After(80 * time.Millisecond):
+	}
+	unlockRepo()
+	if code := <-repoBlocked; code != http.StatusOK {
+		t.Fatalf("shared-repo createTask after repo unlock: %d", code)
+	}
+
+	// Concurrent createTask on two distinct projects sharing a1 with distinct names both succeed.
+	both := make(chan int, 2)
+	goBoth := make(chan struct{})
+	for _, tc := range []struct{ wsID, name string }{
+		{ws1ID, "shared-repo-p1"},
+		{ws3ID, "shared-repo-p3"},
+	} {
+		go func(wsID, name string) {
+			<-goBoth
+			w := e.do(http.MethodPost, "/api/workspaces/"+wsID+"/tasks", map[string]any{"name": name, "repos": []string{a1}}, bearer)
+			both <- w.Code
+		}(tc.wsID, tc.name)
+	}
+	close(goBoth)
+	if r1, r2 := <-both, <-both; r1 != http.StatusOK || r2 != http.StatusOK {
+		t.Fatalf("concurrent shared-repo distinct-name createTask: %d, %d", r1, r2)
+	}
+
+	// Verify all task locks were ref-count cleaned up.
+	for _, key := range []string{"p:" + ws1.ProjectID, "p:" + ws2.ProjectID, "p:" + ws3.ProjectID, rKey, "n:same-name", "n:shared-repo-p1", "n:shared-repo-p3"} {
+		if e.s.taskLocks.has(key) {
+			t.Fatalf("lock key %q leaked after requests completed", key)
+		}
+	}
 }

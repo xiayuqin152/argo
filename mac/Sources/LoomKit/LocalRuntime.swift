@@ -101,12 +101,12 @@ public struct LocalRuntimeBundle: Sendable {
     public let manifest: Manifest
     public let binary: URL
     public let arch: Arch
+    public let isHashVerified: Bool
 
     public static func key(arch: Arch) -> String { "darwin-\(arch.rawValue)/argo" }
 
-    public static func load(resources: URL?, arch: Arch,
-                            hasher: any LocalRuntimeFileHashing,
-                            fileManager: FileManager = .default) async throws -> LocalRuntimeBundle {
+    public static func loadManifest(resources: URL?, arch: Arch,
+                                    fileManager: FileManager = .default) throws -> LocalRuntimeBundle {
         guard let resources else { throw LocalRuntimeError.manifest("Argo.app 缺少 Resources 目录") }
         let root = resources.appendingPathComponent("local", isDirectory: true)
         let manifestURL = root.appendingPathComponent("manifest.json", isDirectory: false)
@@ -127,15 +127,23 @@ public struct LocalRuntimeBundle: Sendable {
         }
         let binary = root.appendingPathComponent(key, isDirectory: false)
         var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: binary.path, isDirectory: &isDir), !isDir.boolValue else {
+        guard fileManager.fileExists(atPath: binary.path, isDirectory: &isDir), !isDir.boolValue else {
             throw LocalRuntimeError.manifest("安装包缺少本地 Argo：\(key)")
         }
         guard let declaredSize = declared.size else {
             throw LocalRuntimeError.manifest("本地 manifest 缺少 argo size")
         }
-        let attrs = try? FileManager.default.attributesOfItem(atPath: binary.path)
+        let attrs = try? fileManager.attributesOfItem(atPath: binary.path)
         guard let actual = (attrs?[.size] as? NSNumber)?.int64Value, actual == declaredSize else {
             throw LocalRuntimeError.manifest("本地 Argo 大小不符（\((attrs?[.size] as? NSNumber)?.int64Value ?? -1) != \(declaredSize)）")
+        }
+        return LocalRuntimeBundle(root: root, manifest: manifest, binary: binary, arch: arch, isHashVerified: false)
+    }
+
+    public func verifyHash(using hasher: any LocalRuntimeFileHashing) async throws {
+        let key = Self.key(arch: arch)
+        guard let declared = manifest.file(key) else {
+            throw LocalRuntimeError.manifest("本地 manifest 没有当前架构（darwin-\(arch.rawValue)）的 Argo")
         }
         let hash: String
         do { hash = try await hasher.sha256(binary) }
@@ -143,7 +151,15 @@ public struct LocalRuntimeBundle: Sendable {
         guard hash.lowercased() == declared.sha256.lowercased() else {
             throw LocalRuntimeError.manifest("本地 argo SHA-256 与 manifest 不符")
         }
-        return LocalRuntimeBundle(root: root, manifest: manifest, binary: binary, arch: arch)
+    }
+
+    public static func load(resources: URL?, arch: Arch,
+                            hasher: any LocalRuntimeFileHashing,
+                            fileManager: FileManager = .default) async throws -> LocalRuntimeBundle {
+        let bundle = try loadManifest(resources: resources, arch: arch, fileManager: fileManager)
+        try await bundle.verifyHash(using: hasher)
+        return LocalRuntimeBundle(root: bundle.root, manifest: bundle.manifest, binary: bundle.binary,
+                                  arch: bundle.arch, isHashVerified: true)
     }
 
     public var version: String? { manifest.loomd?.version }
@@ -338,6 +354,11 @@ public actor LocalRuntimeStarter {
     public typealias HealthProbe = @Sendable (Int, String) async -> Health.Info?
     public typealias PortChooser = @Sendable (_ preferred: Int?) -> Int
 
+    public enum WarmProbeResult: Sendable, Equatable {
+        case ready(LocalRuntimeEndpoint)
+        case needsStart(likelyNeedsDaemonStart: Bool)
+    }
+
     private let paths: LocalRuntimePaths
     private let bundle: LocalRuntimeBundle
     private let runner: any LocalRuntimeCommandRunning
@@ -346,6 +367,8 @@ public actor LocalRuntimeStarter {
     private let excludedPorts: [Int]
     private let commandTimeout: TimeInterval
     private let startTimeout: TimeInterval
+    private let hasher: (any LocalRuntimeFileHashing)?
+    private var hashVerified: Bool
 
     public init(paths: LocalRuntimePaths, bundle: LocalRuntimeBundle,
                 runner: any LocalRuntimeCommandRunning,
@@ -356,7 +379,8 @@ public actor LocalRuntimeStarter {
                     return Ports.pick(excluding: preferred.map { [$0] } ?? [])
                 },
                 commandTimeout: TimeInterval = 60,
-                startTimeout: TimeInterval = 25) {
+                startTimeout: TimeInterval = 25,
+                hasher: (any LocalRuntimeFileHashing)? = nil) {
         self.paths = paths
         self.bundle = bundle
         self.runner = runner
@@ -365,16 +389,33 @@ public actor LocalRuntimeStarter {
         self.excludedPorts = excludedPorts
         self.commandTimeout = commandTimeout
         self.startTimeout = startTimeout
+        self.hasher = hasher
+        self.hashVerified = bundle.isHashVerified
     }
 
     public func start(preferredPort: Int?, baseEnvironment: [String: String],
                       confirmUpgrade: (@Sendable (String) async -> Bool)? = nil,
+                      resolveStartEnvironment: (@Sendable () async -> [String: String])? = nil,
                       progress: (@Sendable (String) -> Void)? = nil) async throws -> LocalRuntimeEndpoint {
         try paths.ensure(fileManager: .default)
         let env = paths.environment(base: baseEnvironment)
         progress?("正在检查本地运行组件…")
-        try await ensureInstalled(environment: env, confirmUpgrade: confirmUpgrade, progress: progress)
-        var status = try await readStatus(environment: env)
+        var status: LoomdStatus
+        if FileManager.default.fileExists(atPath: paths.link.path) {
+            async let installedVersion = self.linkVersionOptional(environment: env)
+            async let prefetchedStatus = self.readStatusResult(environment: env)
+            let (version, prefetched) = await (installedVersion, prefetchedStatus)
+            try Task.checkCancellation()
+            if let version, linkMatchesBundle(version) {
+                status = try prefetched.get()
+            } else {
+                try await installLink(environment: env, confirmUpgrade: confirmUpgrade, progress: progress)
+                status = try await readStatus(environment: env)
+            }
+        } else {
+            try await installLink(environment: env, confirmUpgrade: confirmUpgrade, progress: progress)
+            status = try await readStatus(environment: env)
+        }
 
         if status.verifiedLocal {
             if versionMatches(status) {
@@ -383,14 +424,18 @@ public actor LocalRuntimeStarter {
             progress?("正在升级本地运行环境…")
             try await stop(environment: env)
             let port = status.serve?.port ?? portChooser(preferredPort)
-            try await startDaemon(port: port, environment: env, progress: progress)
+            try await startDaemon(port: port, environment: env,
+                                  resolveStartEnvironment: resolveStartEnvironment,
+                                  progress: progress)
             status = try await waitForStatus(port: port, environment: env)
             return try await endpoint(status, environment: env)
         }
 
         guard let serve = status.serve else {
             return try await startFresh(preferredPort: preferredPort, forcePort: false,
-                                        environment: env, progress: progress)
+                                        environment: env,
+                                        resolveStartEnvironment: resolveStartEnvironment,
+                                        progress: progress)
         }
         if serve.verified == true, serve.mode != "local" {
             throw LocalRuntimeError.wrongMode("检测到非本地模式的 Argo（端口 \(serve.port.map(String.init) ?? "未知")）；拒绝把它当作 Argo 本地运行时，也不会发送访问口令。")
@@ -400,14 +445,18 @@ public actor LocalRuntimeStarter {
             if reason.isEmpty || reason == "process_gone" {
                 return try await startFresh(preferredPort: serve.port ?? preferredPort,
                                             forcePort: status.supervisor?.running == true,
-                                            environment: env, progress: progress)
+                                            environment: env,
+                                            resolveStartEnvironment: resolveStartEnvironment,
+                                            progress: progress)
             }
             throw LocalRuntimeError.unknownOwner("本地 Argo 状态无法验证（\(reason)）；拒绝探测口令、结束未知进程或回退到远程。请检查后重试。")
         }
         if serve.running != true {
             return try await startFresh(preferredPort: serve.port ?? preferredPort,
                                         forcePort: status.supervisor?.running == true,
-                                        environment: env, progress: progress)
+                                        environment: env,
+                                        resolveStartEnvironment: resolveStartEnvironment,
+                                        progress: progress)
         }
         throw LocalRuntimeError.unknownOwner("本地 Argo 状态不完整；拒绝复用未知监听者。")
     }
@@ -426,13 +475,77 @@ public actor LocalRuntimeStarter {
     /// Read-only monitor probe: verified local status first, then token/health.
     /// It never installs, starts, stops, or kills anything.
     public func probe(port: Int? = nil, baseEnvironment: [String: String]) async throws -> LocalRuntimeEndpoint {
+        try await Self.probe(paths: paths, runner: runner, healthProbe: healthProbe,
+                             port: port, baseEnvironment: baseEnvironment)
+    }
+
+    public static func probe(paths: LocalRuntimePaths, runner: any LocalRuntimeCommandRunning,
+                             healthProbe: HealthProbe, port: Int? = nil,
+                             baseEnvironment: [String: String]) async throws -> LocalRuntimeEndpoint {
         try paths.ensure(fileManager: .default)
         let env = paths.environment(base: baseEnvironment)
-        let status = try await readStatus(environment: env)
+        let status = try await readStatus(paths: paths, runner: runner, environment: env)
         guard status.verifiedLocal, port == nil || status.serve?.port == port else {
             throw LocalRuntimeError.invalidStatus("本地 Argo 状态未通过 role/start/port 验证")
         }
-        return try await endpoint(status, environment: env)
+        return try await endpoint(status, paths: paths, healthProbe: healthProbe)
+    }
+
+    /// Read-only launch prewarm probe: checks whether the already-installed
+    /// local daemon is ready for reuse without hashing the bundled binary or
+    /// spawning a login shell.
+    public static func probeWarm(paths: LocalRuntimePaths, bundle: LocalRuntimeBundle,
+                                 runner: any LocalRuntimeCommandRunning,
+                                 healthProbe: @escaping HealthProbe,
+                                 baseEnvironment: [String: String]) async -> WarmProbeResult {
+        do {
+            try paths.ensure(fileManager: .default)
+        } catch {
+            return .needsStart(likelyNeedsDaemonStart: false)
+        }
+        guard FileManager.default.fileExists(atPath: paths.link.path) else {
+            return .needsStart(likelyNeedsDaemonStart: true)
+        }
+        let env = paths.environment(base: baseEnvironment)
+        async let installedVersion = Self.linkVersionOptional(paths: paths, runner: runner, environment: env)
+        async let statusResult = Self.readStatusOptional(paths: paths, runner: runner, environment: env)
+        let (version, status) = await (installedVersion, statusResult)
+        guard !Task.isCancelled else {
+            return .needsStart(likelyNeedsDaemonStart: false)
+        }
+        let linkMatches = version.map { Self.linkMatchesBundle($0, bundle: bundle) } ?? false
+        guard let status else {
+            return .needsStart(likelyNeedsDaemonStart: false)
+        }
+        if status.verifiedLocal {
+            if !Self.versionMatches(status, bundle: bundle) {
+                return .needsStart(likelyNeedsDaemonStart: true)
+            }
+            if !linkMatches {
+                return .needsStart(likelyNeedsDaemonStart: false)
+            }
+            if let ep = try? await Self.endpoint(status, paths: paths, healthProbe: healthProbe) {
+                return .ready(ep)
+            }
+            return .needsStart(likelyNeedsDaemonStart: false)
+        }
+        guard let serve = status.serve else {
+            return .needsStart(likelyNeedsDaemonStart: true)
+        }
+        if serve.verified == true, serve.mode != "local" {
+            return .needsStart(likelyNeedsDaemonStart: false)
+        }
+        if serve.verified == false {
+            let reason = serve.reason ?? ""
+            if reason.isEmpty || reason == "process_gone" {
+                return .needsStart(likelyNeedsDaemonStart: true)
+            }
+            return .needsStart(likelyNeedsDaemonStart: false)
+        }
+        if serve.running != true {
+            return .needsStart(likelyNeedsDaemonStart: true)
+        }
+        return .needsStart(likelyNeedsDaemonStart: false)
     }
 
     // MARK: internals
@@ -445,21 +558,52 @@ public actor LocalRuntimeStarter {
         let confirm: String?
     }
 
-    private func ensureInstalled(environment: [String: String],
-                                 confirmUpgrade: (@Sendable (String) async -> Bool)?,
-                                 progress: (@Sendable (String) -> Void)?) async throws {
-        var needInstall = !FileManager.default.fileExists(atPath: paths.link.path)
-        if !needInstall {
-            if let version = try? await linkVersion(environment: environment) {
-                needInstall = version.version != bundle.version
-                    || version.commit != bundle.commit
-                    || version.ptyd != bundle.ptyd
-                    || version.buildNumber != bundle.buildNumber
-            } else {
-                needInstall = true
-            }
+    private func linkMatchesBundle(_ version: LoomdVersion) -> Bool {
+        Self.linkMatchesBundle(version, bundle: bundle)
+    }
+
+    private static func linkMatchesBundle(_ version: LoomdVersion, bundle: LocalRuntimeBundle) -> Bool {
+        version.version == bundle.version
+            && version.commit == bundle.commit
+            && version.ptyd == bundle.ptyd
+            && version.buildNumber == bundle.buildNumber
+    }
+
+    private func linkVersionOptional(environment: [String: String]) async -> LoomdVersion? {
+        await Self.linkVersionOptional(paths: paths, runner: runner, environment: environment)
+    }
+
+    private static func linkVersionOptional(paths: LocalRuntimePaths,
+                                            runner: any LocalRuntimeCommandRunning,
+                                            environment: [String: String]) async -> LoomdVersion? {
+        try? await linkVersion(paths: paths, runner: runner, environment: environment)
+    }
+
+    private func readStatusResult(environment: [String: String]) async -> Result<LoomdStatus, Error> {
+        do {
+            return .success(try await readStatus(environment: environment))
+        } catch {
+            return .failure(error)
         }
-        guard needInstall else { return }
+    }
+
+    private static func readStatusOptional(paths: LocalRuntimePaths,
+                                           runner: any LocalRuntimeCommandRunning,
+                                           environment: [String: String]) async -> LoomdStatus? {
+        try? await readStatus(paths: paths, runner: runner, environment: environment)
+    }
+
+    private func installLink(environment: [String: String],
+                             confirmUpgrade: (@Sendable (String) async -> Bool)?,
+                             progress: (@Sendable (String) -> Void)?) async throws {
+        if !hashVerified {
+            guard let hasher else {
+                throw LocalRuntimeError.manifest("无法校验本地 Argo：缺少 SHA-256 校验器")
+            }
+            progress?("正在校验本地 Argo…")
+            try await bundle.verifyHash(using: hasher)
+            hashVerified = true
+        }
         progress?("正在安装本地 Argo…")
         var confirmTerminals: String?
         for _ in 0..<2 {
@@ -497,7 +641,13 @@ public actor LocalRuntimeStarter {
     }
 
     private func linkVersion(environment: [String: String]) async throws -> LoomdVersion {
-        let result = try await run(paths.link, ["version", "--json"], environment, timeout: 10)
+        try await Self.linkVersion(paths: paths, runner: runner, environment: environment)
+    }
+
+    private static func linkVersion(paths: LocalRuntimePaths,
+                                    runner: any LocalRuntimeCommandRunning,
+                                    environment: [String: String]) async throws -> LoomdVersion {
+        let result = try await run(paths.link, ["version", "--json"], environment, runner: runner, timeout: 10)
         guard result.exitCode == 0, let data = result.stdout.data(using: .utf8),
               let version = try? JSONDecoder().decode(LoomdVersion.self, from: data) else {
             throw LocalRuntimeError.invalidStatus("无法读取本地 Argo 版本")
@@ -507,6 +657,7 @@ public actor LocalRuntimeStarter {
 
     private func startFresh(preferredPort: Int?, forcePort: Bool = false,
                             environment: [String: String],
+                            resolveStartEnvironment: (@Sendable () async -> [String: String])?,
                             progress: (@Sendable (String) -> Void)?) async throws -> LocalRuntimeEndpoint {
         let forced = forcePort ? preferredPort : nil
         var port = forced ?? portChooser(preferredPort)
@@ -516,18 +667,27 @@ public actor LocalRuntimeStarter {
         guard (1...65535).contains(port) else {
             throw LocalRuntimeError.path("没有可用的本地回环端口")
         }
-        try await startDaemon(port: port, environment: environment, progress: progress)
+        try await startDaemon(port: port, environment: environment,
+                              resolveStartEnvironment: resolveStartEnvironment,
+                              progress: progress)
         let status = try await waitForStatus(port: port, environment: environment)
         return try await endpoint(status, environment: environment)
     }
 
     private func startDaemon(port: Int, environment: [String: String],
+                             resolveStartEnvironment: (@Sendable () async -> [String: String])?,
                              progress: (@Sendable (String) -> Void)?) async throws {
+        let daemonEnv: [String: String]
+        if let resolveStartEnvironment {
+            daemonEnv = paths.environment(base: await resolveStartEnvironment())
+        } else {
+            daemonEnv = environment
+        }
         progress?("正在启动本地运行环境（端口 \(port)）…")
         let result = try await run(paths.link,
                                    ["serve", "--local", "--daemon", "--port", String(port),
                                     "--link", paths.link.path],
-                                   environment, timeout: commandTimeout)
+                                   daemonEnv, timeout: commandTimeout)
         guard result.exitCode == 0 else {
             throw LocalRuntimeError.commandFailed(command: "argo serve --local --daemon",
                                                   status: result.exitCode, stderr: result.stderr)
@@ -536,6 +696,8 @@ public actor LocalRuntimeStarter {
 
     private func waitForStatus(port: Int, environment: [String: String]) async throws -> LoomdStatus {
         let deadline = Date().addingTimeInterval(startTimeout)
+        let delaysMs: [UInt64] = [25, 50, 100, 150, 250]
+        var attempt = 0
         var lastReason: String?
         while Date() < deadline, !Task.isCancelled {
             let status = try await readStatus(environment: environment)
@@ -554,14 +716,23 @@ public actor LocalRuntimeStarter {
                     throw LocalRuntimeError.unknownOwner("本地 Argo 已在端口 \(actual) 运行（请求 \(port)）；未确认身份前不发送口令。")
                 }
             }
-            try await Task.sleep(nanoseconds: 250_000_000)
+            guard Date() < deadline else { break }
+            let delayMs = delaysMs[min(attempt, delaysMs.count - 1)]
+            attempt += 1
+            try await Task.sleep(nanoseconds: delayMs * 1_000_000)
         }
         throw LocalRuntimeError.invalidStatus("本地 Argo 在 \(Int(startTimeout)) 秒内没有通过状态验证"
             + (lastReason.map { "（\($0)）" } ?? ""))
     }
 
     private func readStatus(environment: [String: String]) async throws -> LoomdStatus {
-        let result = try await run(paths.link, ["status", "--json"], environment, timeout: 10)
+        try await Self.readStatus(paths: paths, runner: runner, environment: environment)
+    }
+
+    private static func readStatus(paths: LocalRuntimePaths,
+                                   runner: any LocalRuntimeCommandRunning,
+                                   environment: [String: String]) async throws -> LoomdStatus {
+        let result = try await run(paths.link, ["status", "--json"], environment, runner: runner, timeout: 10)
         guard result.exitCode == 0 else {
             throw LocalRuntimeError.commandFailed(command: "argo status --json",
                                                   status: result.exitCode, stderr: result.stderr)
@@ -577,10 +748,15 @@ public actor LocalRuntimeStarter {
     }
 
     private func endpoint(_ status: LoomdStatus, environment: [String: String]) async throws -> LocalRuntimeEndpoint {
+        try await Self.endpoint(status, paths: paths, healthProbe: healthProbe)
+    }
+
+    private static func endpoint(_ status: LoomdStatus, paths: LocalRuntimePaths,
+                                 healthProbe: HealthProbe) async throws -> LocalRuntimeEndpoint {
         guard status.verifiedLocal, let serve = status.serve, let port = serve.port else {
             throw LocalRuntimeError.invalidStatus("本地 Argo 未通过 role/start/port 验证")
         }
-        let token = try readToken()
+        let token = try readToken(paths: paths)
         guard let health = await healthProbe(port, token),
               health.has("serve.local") else {
             throw LocalRuntimeError.health("本地 Argo 健康检查没有证明 serve.local 能力；拒绝把它当作 Argo 本地运行时。")
@@ -589,7 +765,7 @@ public actor LocalRuntimeStarter {
                                     version: serve.version, commit: serve.commit)
     }
 
-    private func readToken() throws -> String {
+    private static func readToken(paths: LocalRuntimePaths) throws -> String {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: paths.tokenFile.path),
               let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue else {
             throw LocalRuntimeError.token("本地访问口令文件不存在或无法读取")
@@ -613,6 +789,10 @@ public actor LocalRuntimeStarter {
     }
 
     private func versionMatches(_ status: LoomdStatus) -> Bool {
+        Self.versionMatches(status, bundle: bundle)
+    }
+
+    private static func versionMatches(_ status: LoomdStatus, bundle: LocalRuntimeBundle) -> Bool {
         guard let serve = status.serve else { return false }
         return serve.version == bundle.version && serve.commit == bundle.commit
             && (serve.build ?? 0) == bundle.buildNumber
@@ -620,6 +800,18 @@ public actor LocalRuntimeStarter {
 
     private func run(_ executable: URL, _ arguments: [String], _ environment: [String: String],
                      timeout: TimeInterval) async throws -> LocalRuntimeCommandResult {
+        try await Self.executeCommand(executable, arguments, environment, runner: runner, timeout: timeout)
+    }
+
+    private static func run(_ executable: URL, _ arguments: [String], _ environment: [String: String],
+                            runner: any LocalRuntimeCommandRunning,
+                            timeout: TimeInterval) async throws -> LocalRuntimeCommandResult {
+        try await executeCommand(executable, arguments, environment, runner: runner, timeout: timeout)
+    }
+
+    private static func executeCommand(_ executable: URL, _ arguments: [String], _ environment: [String: String],
+                                       runner: any LocalRuntimeCommandRunning,
+                                       timeout: TimeInterval) async throws -> LocalRuntimeCommandResult {
         do {
             return try await runner.run(executable: executable, arguments: arguments,
                                         environment: environment, timeout: timeout)

@@ -36,6 +36,12 @@ const (
 	approvalFailed   = "failed"
 )
 
+type approvalDetailsCache struct {
+	ready bool      // when true, val is immutable and safe to read without once
+	once  sync.Once // synchronizes lazy one-time computation when ready == false
+	val   string
+}
+
 // agentApproval is both the pending request and its audit trail. Body is kept
 // private in the state file; API views never return the request body.
 type agentApproval struct {
@@ -61,6 +67,20 @@ type agentApproval struct {
 	HTTPStatus    int                   `json:"httpStatus,omitempty"`
 	Result        json.RawMessage       `json:"result,omitempty"`
 	Error         string                `json:"error,omitempty"`
+	detailsCache  *approvalDetailsCache
+}
+
+func (a agentApproval) cachedDetails() string {
+	if c := a.detailsCache; c != nil {
+		if c.ready {
+			return c.val
+		}
+		c.once.Do(func() {
+			c.val = approvalDetails(a)
+		})
+		return c.val
+	}
+	return approvalDetails(a)
 }
 
 type agentApprovalView struct {
@@ -85,7 +105,7 @@ type agentApprovalView struct {
 }
 
 func approvalView(a agentApproval) agentApprovalView {
-	return agentApprovalView{ID: a.ID, Run: a.Run, Terminal: a.Terminal, Workspace: a.Workspace, Method: a.Method, Path: a.Path, Pattern: a.Pattern, Capability: a.Capability, Summary: a.Summary, Details: approvalDetails(a), Status: a.Status, CreatedAt: a.CreatedAt, DecidedAt: a.DecidedAt, FinishedAt: a.FinishedAt, HTTPStatus: a.HTTPStatus, Result: a.Result, Error: a.Error, FeedbackError: a.FeedbackError}
+	return agentApprovalView{ID: a.ID, Run: a.Run, Terminal: a.Terminal, Workspace: a.Workspace, Method: a.Method, Path: a.Path, Pattern: a.Pattern, Capability: a.Capability, Summary: a.Summary, Details: a.cachedDetails(), Status: a.Status, CreatedAt: a.CreatedAt, DecidedAt: a.DecidedAt, FinishedAt: a.FinishedAt, HTTPStatus: a.HTTPStatus, Result: a.Result, Error: a.Error, FeedbackError: a.FeedbackError}
 }
 
 const approvalDetailsLimit = 1200
@@ -207,11 +227,13 @@ type agentApprovals struct {
 	path   string
 	now    func() time.Time
 
-	mu      sync.Mutex
-	items   []*agentApproval
-	subs    map[*approvalSubscription]bool
-	loadErr error
-	untext  func()
+	mu           sync.RWMutex
+	items        []*agentApproval
+	byID         map[string]*agentApproval
+	pendingItems []*agentApproval
+	subs         map[*approvalSubscription]bool
+	loadErr      error
+	untext       func()
 }
 
 func openAgentApprovals(server *Server) (*agentApprovals, error) {
@@ -237,6 +259,46 @@ func (a *agentApprovals) reload() {
 	_ = a.reloadLocked()
 }
 
+func (a *agentApprovals) rebuildIndexesLocked() {
+	if len(a.items) == 0 {
+		a.byID = nil
+		a.pendingItems = nil
+		return
+	}
+	a.byID = make(map[string]*agentApproval, len(a.items))
+	var pending []*agentApproval
+	for _, item := range a.items {
+		if item == nil {
+			continue
+		}
+		if item.detailsCache == nil {
+			if item.Status == approvalPending {
+				item.detailsCache = &approvalDetailsCache{ready: true, val: approvalDetails(*item)}
+			} else {
+				item.detailsCache = &approvalDetailsCache{}
+			}
+		}
+		if _, exists := a.byID[item.ID]; !exists {
+			a.byID[item.ID] = item
+		}
+		if item.Status == approvalPending {
+			pending = append(pending, item)
+		}
+	}
+	a.pendingItems = pending
+}
+
+func (a *agentApprovals) removePendingLocked(target *agentApproval) {
+	for i, item := range a.pendingItems {
+		if item == target {
+			copy(a.pendingItems[i:], a.pendingItems[i+1:])
+			a.pendingItems[len(a.pendingItems)-1] = nil
+			a.pendingItems = a.pendingItems[:len(a.pendingItems)-1]
+			return
+		}
+	}
+}
+
 func (a *agentApprovals) reloadLocked() error {
 	doc, err := approvalState.Load(a.path)
 	if err == nil && doc.ReadOnly {
@@ -254,6 +316,7 @@ func (a *agentApprovals) reloadLocked() error {
 	if err != nil {
 		a.items = nil
 	}
+	a.rebuildIndexesLocked()
 	return err
 }
 
@@ -295,16 +358,27 @@ func (a *agentApprovals) create(p argocli.Request, route argocli.Route, caller c
 	if err != nil {
 		return agentApproval{}, err
 	}
+	body := append(json.RawMessage(nil), p.Body...)
+	summary := a.server.approvalSummary(p, route)
+	details := approvalDetails(agentApproval{Method: p.Method, Path: p.Path, Body: body})
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	item := &agentApproval{ID: id, Run: caller.Run, Terminal: caller.Terminal, Origin: origin, Creator: caller.Creator, FeedbackError: feedbackError, Workspace: caller.Workspace, Method: p.Method, Path: p.Path, Pattern: route.Pattern, Capability: route.Capability, Summary: a.server.approvalSummary(p, route), Status: approvalPending, Body: append(json.RawMessage(nil), p.Body...), IfMatch: p.IfMatch, CreatedAt: a.now().UTC()}
+	item := &agentApproval{ID: id, Run: caller.Run, Terminal: caller.Terminal, Origin: origin, Creator: caller.Creator, FeedbackError: feedbackError, Workspace: caller.Workspace, Method: p.Method, Path: p.Path, Pattern: route.Pattern, Capability: route.Capability, Summary: summary, Status: approvalPending, Body: body, IfMatch: p.IfMatch, CreatedAt: a.now().UTC(), detailsCache: &approvalDetailsCache{ready: true, val: details}}
 	a.items = append(a.items, item)
 	if err := a.saveLocked(); err != nil {
 		a.items = a.items[:len(a.items)-1]
 		return agentApproval{}, err
 	}
-	a.publishLocked(*item)
-	return *item, nil
+	if a.byID == nil {
+		a.byID = make(map[string]*agentApproval)
+	}
+	if _, exists := a.byID[item.ID]; !exists {
+		a.byID[item.ID] = item
+	}
+	a.pendingItems = append(a.pendingItems, item)
+	out := *item
+	a.publishLocked(out)
+	return out, nil
 }
 
 func (s *Server) approvalSummary(p argocli.Request, route argocli.Route) string {
@@ -408,19 +482,10 @@ func (s *Server) approvalSummary(p argocli.Request, route argocli.Route) string 
 	}
 }
 
-func (a *agentApprovals) findLocked(id string) (*agentApproval, int) {
-	for i, item := range a.items {
-		if item.ID == id {
-			return item, i
-		}
-	}
-	return nil, -1
-}
-
 func (a *agentApprovals) get(id string) (agentApproval, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	item, _ := a.findLocked(id)
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	item := a.byID[id]
 	if item == nil {
 		return agentApproval{}, os.ErrNotExist
 	}
@@ -428,13 +493,11 @@ func (a *agentApprovals) get(id string) (agentApproval, error) {
 }
 
 func (a *agentApprovals) pending() []agentApprovalView {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	out := []agentApprovalView{}
-	for _, item := range a.items {
-		if item.Status == approvalPending {
-			out = append(out, approvalView(*item))
-		}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	out := make([]agentApprovalView, 0, len(a.pendingItems))
+	for _, item := range a.pendingItems {
+		out = append(out, approvalView(*item))
 	}
 	return out
 }
@@ -444,24 +507,34 @@ func (a *agentApprovals) pending() []agentApprovalView {
 // so this is an on-demand read of existing records, not new collection. It
 // powers the cross-Agent activity timeline (feat/activity-timeline).
 func (a *agentApprovals) inWindow(from, to time.Time) []agentApprovalView {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	out := []agentApprovalView{}
+	a.mu.RLock()
+	var matched []agentApproval
 	for _, item := range a.items {
+		if item == nil {
+			continue
+		}
 		if !from.IsZero() && item.CreatedAt.Before(from) {
 			continue
 		}
 		if !to.IsZero() && !item.CreatedAt.Before(to) {
 			continue
 		}
-		out = append(out, approvalView(*item))
+		matched = append(matched, *item)
+	}
+	a.mu.RUnlock()
+	if len(matched) == 0 {
+		return []agentApprovalView{}
+	}
+	out := make([]agentApprovalView, len(matched))
+	for i, item := range matched {
+		out[i] = approvalView(item)
 	}
 	return out
 }
 
 func (a *agentApprovals) decide(id string, approve bool) (agentApproval, error) {
 	a.mu.Lock()
-	item, _ := a.findLocked(id)
+	item := a.byID[id]
 	if item == nil {
 		a.mu.Unlock()
 		return agentApproval{}, os.ErrNotExist
@@ -485,6 +558,7 @@ func (a *agentApprovals) decide(id string, approve bool) (agentApproval, error) 
 		a.mu.Unlock()
 		return agentApproval{}, err
 	}
+	a.removePendingLocked(item)
 	out := *item
 	a.publishLocked(out)
 	a.mu.Unlock()
@@ -494,7 +568,7 @@ func (a *agentApprovals) decide(id string, approve bool) (agentApproval, error) 
 
 func (a *agentApprovals) finish(item agentApproval, response argocli.Response, executeErr error) (agentApproval, error) {
 	a.mu.Lock()
-	stored, _ := a.findLocked(item.ID)
+	stored := a.byID[item.ID]
 	if stored == nil {
 		a.mu.Unlock()
 		return agentApproval{}, os.ErrNotExist
@@ -517,6 +591,9 @@ func (a *agentApprovals) finish(item agentApproval, response argocli.Response, e
 		a.mu.Unlock()
 		return agentApproval{}, fmt.Errorf("操作已执行，保存审批结果失败：%w", err)
 	}
+	if before.Status == approvalPending && stored.Status != approvalPending {
+		a.removePendingLocked(stored)
+	}
 	out := *stored
 	a.publishLocked(out)
 	a.mu.Unlock()
@@ -529,17 +606,15 @@ func (a *agentApprovals) finish(item agentApproval, response argocli.Response, e
 func (a *agentApprovals) stopFeedback(id string, reason error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for _, it := range a.items {
-		if it.ID != id || it.FeedbackError != "" {
-			continue
-		}
-		it.FeedbackError = "结果不自动回传：" + reason.Error()
-		if err := a.saveLocked(); err != nil {
-			log.Printf("approval %s: save feedback disposition: %v", id, err)
-		}
-		a.publishLocked(*it)
+	it := a.byID[id]
+	if it == nil || it.FeedbackError != "" {
 		return
 	}
+	it.FeedbackError = "结果不自动回传：" + reason.Error()
+	if err := a.saveLocked(); err != nil {
+		log.Printf("approval %s: save feedback disposition: %v", id, err)
+	}
+	a.publishLocked(*it)
 }
 
 // approvalFeedback uses only the server-generated summary and a fixed status.
@@ -648,17 +723,18 @@ func (f approvalFeed) Open(req events.Request, sink events.Sink) (events.Subscri
 	sub := &approvalSubscription{owner: f.owner, sink: sink}
 	f.owner.mu.Lock()
 	f.owner.subs[sub] = true
-	for _, item := range f.owner.items {
-		if item.Status == approvalPending {
-			b, _ := json.Marshal(approvalView(*item))
-			sink.Send(b)
-		}
+	for _, item := range f.owner.pendingItems {
+		b, _ := json.Marshal(approvalView(*item))
+		sink.Send(b)
 	}
 	f.owner.mu.Unlock()
 	return sub, nil
 }
 
 func (a *agentApprovals) publishLocked(item agentApproval) {
+	if len(a.subs) == 0 {
+		return
+	}
 	b, _ := json.Marshal(approvalView(item))
 	for sub := range a.subs {
 		sub.sink.Send(b)

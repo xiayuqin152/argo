@@ -485,3 +485,221 @@ func TestRestoreNamesCopiesThatAreThemselvesBroken(t *testing.T) {
 		}
 	}
 }
+
+func TestTakeSnapshotUnchangedCompletenessAndCorruptManifestSkip(t *testing.T) {
+	d := testDirs(t)
+	conf := filepath.Join(d.Config, "tconf.json")
+	r1 := filepath.Join(d.State, "runs", "r1", "m.json")
+	write(t, conf, `{"version":1,"k":"v"}`)
+	write(t, r1, `{"version":2,"run":"r1"}`)
+
+	snap, err := TakeSnapshot(d, ReasonHourly, "b1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := TakeSnapshot(d, ReasonHourly, "b1", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.ID != snap.ID || again.Dir != snap.Dir || again.Build != "b1" || len(again.Files) != len(snap.Files) {
+		t.Fatalf("unchanged snapshot incomplete: got %+v, want %+v", again, snap)
+	}
+	for i := range snap.Files {
+		if again.Files[i] != snap.Files[i] {
+			t.Fatalf("unchanged snapshot file[%d] = %+v, want %+v", i, again.Files[i], snap.Files[i])
+		}
+	}
+
+	// Create a newer same-reason dir whose header parses cleanly, but "files" is corrupt.
+	// skipUnchanged must skip it via readFullSnapshot and match snap instead.
+	badID := time.Now().UTC().Add(time.Minute).Format("20060102T150405.000000000Z") + "-" + ReasonHourly
+	badDir := filepath.Join(d.BackupRoot(), badID)
+	if err := os.MkdirAll(badDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(badDir, "manifest.json"), fmt.Sprintf(
+		`{"version":1,"id":%q,"created":%q,"reason":%q,"files":"corrupt"}`,
+		badID, time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano), ReasonHourly,
+	))
+
+	again2, err := TakeSnapshot(d, ReasonHourly, "b1", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again2.ID != snap.ID || len(again2.Files) != len(snap.Files) {
+		t.Fatalf("skipUnchanged failed to skip corrupt-files manifest: got %+v, want %s", again2, snap.ID)
+	}
+}
+
+func TestDirsFilesNonGlobFastPath(t *testing.T) {
+	d := testDirs(t)
+	literal := &Kind{Name: "t-lit", Class: "tlit", Label: "lit", Root: ConfigRoot, Glob: "tconf.json", Text: NoText}
+
+	// Missing file -> empty.
+	if got, err := d.files(literal); err != nil || len(got) != 0 {
+		t.Fatalf("missing literal = %v %v, want empty", got, err)
+	}
+
+	// Directory at literal path -> skipped (not regular).
+	confPath := filepath.Join(d.Config, "tconf.json")
+	if err := os.Mkdir(confPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := d.files(literal); err != nil || len(got) != 0 {
+		t.Fatalf("dir at literal = %v %v, want empty", got, err)
+	}
+	if err := os.Remove(confPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink to regular file -> skipped (Lstat is not regular).
+	realTarget := filepath.Join(d.Config, "real.json")
+	write(t, realTarget, `{"version":1}`)
+	if err := os.Symlink(realTarget, confPath); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := d.files(literal); err != nil || len(got) != 0 {
+		t.Fatalf("symlink at literal = %v %v, want empty", got, err)
+	}
+	if err := os.Remove(confPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Regular file -> returned directly.
+	write(t, confPath, `{"version":1}`)
+	got, err := d.files(literal)
+	if err != nil || len(got) != 1 || got[0] != confPath {
+		t.Fatalf("regular literal = %v %v, want [%s]", got, err, confPath)
+	}
+
+	// Backslash in Glob must fall back to filepath.Glob rather than literal Lstat.
+	escaped := &Kind{Name: "t-esc", Class: "tesc", Label: "esc", Root: ConfigRoot, Glob: `tconf\.json`, Text: NoText}
+	gotEsc, err := d.files(escaped)
+	if err != nil || len(gotEsc) != 1 || gotEsc[0] != confPath {
+		t.Fatalf("escaped backslash glob = %v %v, want [%s]", gotEsc, err, confPath)
+	}
+}
+
+var (
+	testSharedConfig = Register(Kind{Text: NoText, Name: "t-shared-config", Class: "tshared", Label: "共享配置", Root: ConfigRoot, Glob: "shared.json", Current: 1, Legacy: 1})
+	testSharedState  = Register(Kind{Text: NoText, Name: "t-shared-state", Class: "tshared", Label: "共享状态", Root: StateRoot, Glob: "shared.json", Current: 1, Legacy: 1})
+)
+
+func TestRestoreOnlySharedRelAcrossRootsUsesDistinctBytes(t *testing.T) {
+	_ = testSharedConfig
+	_ = testSharedState
+	d := testDirs(t)
+	cfgPath := filepath.Join(d.Config, "shared.json")
+	stPath := filepath.Join(d.State, "shared.json")
+	write(t, cfgPath, `{"version":1,"root":"config"}`)
+	write(t, stPath, `{"version":1,"root":"state"}`)
+
+	snap, err := TakeSnapshot(d, ReasonHourly, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, cfgPath, `{"version":1,"root":"corrupted-cfg"}`)
+	write(t, stPath, `{"version":1,"root":"corrupted-state"}`)
+
+	res, err := Restore(d, "tshared", time.Time{}, "", RestoreOptions{Only: "shared.json"})
+	if err != nil {
+		t.Fatalf("Restore shared.json: %v", err)
+	}
+	if res.From.ID != snap.ID || len(res.Files) != 2 {
+		t.Fatalf("unexpected restore result: %+v", res)
+	}
+	if got := read(t, cfgPath); got != `{"version":1,"root":"config"}` {
+		t.Fatalf("config shared.json = %s, want config bytes", got)
+	}
+	if got := read(t, stPath); got != `{"version":1,"root":"state"}` {
+		t.Fatalf("state shared.json = %s, want state bytes", got)
+	}
+}
+
+func TestScrubBackupsReportsUnreadableManifestsBG8602(t *testing.T) {
+	d := testDirs(t)
+	conf := filepath.Join(d.Config, "tconf.json")
+	write(t, conf, `{"version":1,"secret":"x"}`)
+	if _, err := TakeSnapshot(d, ReasonHourly, "", false); err != nil {
+		t.Fatal(err)
+	}
+
+	missingDir := filepath.Join(d.BackupRoot(), "20260101T000000.000000000Z-hourly")
+	corruptDir := filepath.Join(d.BackupRoot(), "20260102T000000.000000000Z-hourly")
+	mismatchDir := filepath.Join(d.BackupRoot(), "20260103T000000.000000000Z-hourly")
+	dotDir := filepath.Join(d.BackupRoot(), ".tmp-in-flight")
+	for _, dir := range []string{missingDir, corruptDir, mismatchDir, dotDir} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(corruptDir, "manifest.json"), `{not-json`)
+	write(t, filepath.Join(mismatchDir, "manifest.json"), `{"version":1,"id":"wrong-id","created":"2026-01-03T00:00:00Z","reason":"hourly","files":[]}`)
+
+	_, err := ScrubBackups(d, nil, func(_ Root, _ string, b []byte) ([]byte, error) {
+		return b, nil
+	})
+	if err == nil {
+		t.Fatal("expected error for unreadable backup directories, got nil")
+	}
+	msg := err.Error()
+	for _, dir := range []string{missingDir, corruptDir, mismatchDir} {
+		if !strings.Contains(msg, dir) {
+			t.Errorf("ScrubBackups error missing unreadable dir %s: %v", dir, err)
+		}
+	}
+	if strings.Contains(msg, dotDir) {
+		t.Errorf("ScrubBackups erroneously reported hidden dot dir %s: %v", dotDir, err)
+	}
+}
+
+func TestPruneWithListPreservesConcurrentPinAndDoesNotMutateCallerSlice(t *testing.T) {
+	d := testDirs(t)
+	conf := filepath.Join(d.Config, "tconf.json")
+	var snaps []Snapshot
+	for i := range Keep {
+		write(t, conf, fmt.Sprintf(`{"version":1,"i":%d}`, i))
+		s, err := TakeSnapshot(d, ReasonHourly, "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snaps = append(snaps, s)
+		time.Sleep(2 * time.Millisecond)
+	}
+	oldest := snaps[0]
+
+	// Capture preloaded list BEFORE the concurrent pin is created.
+	preloaded, err := Snapshots(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origOrder := make([]string, len(preloaded))
+	for i, s := range preloaded {
+		origOrder[i] = s.ID
+	}
+
+	// Simulate concurrent pin written during snapshot creation while file is broken.
+	write(t, conf, "{")
+	pin(d, oldest, ConfigRoot, "tconf.json")
+
+	// Take one more hourly snapshot passing the stale preloaded slice (where oldest.Pinned == false).
+	time.Sleep(2 * time.Millisecond)
+	if _, err := takeSnapshot(d, ReasonHourly, "", false, preloaded, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Caller's preloaded slice must remain completely unmutated.
+	for i, id := range origOrder {
+		if preloaded[i].ID != id {
+			t.Fatalf("caller preloaded slice mutated at %d: got %s, want %s", i, preloaded[i].ID, id)
+		}
+	}
+
+	// Concurrently pinned oldest snapshot must still exist and remain pinned (BG81-01).
+	if _, err := os.Stat(oldest.Dir); err != nil {
+		t.Fatalf("concurrently pinned oldest snapshot %s was deleted: %v", oldest.ID, err)
+	}
+	if !snapshotPinned(t, d, oldest.ID) {
+		t.Fatalf("concurrently pinned oldest snapshot %s lost its pin", oldest.ID)
+	}
+}

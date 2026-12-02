@@ -237,4 +237,33 @@ final class AttentionTests: XCTestCase {
         XCTAssertEqual(delivery.ready(), newer)
         XCTAssertNil(delivery.ready())
     }
+
+    func testParseRFC3339HandlesOffsetsFractionsLeapYearsAndCutoff() throws {
+        // Cutoff is strictly greater than 2000-01-01T00:00:00Z in UTC.
+        XCTAssertNil(AttentionQueue.parseRFC3339("2000-01-01T00:00:00Z", keepFraction: false))
+        XCTAssertNil(AttentionQueue.parseRFC3339("2000-01-01T00:00:00.500Z", keepFraction: true))
+        XCTAssertNil(AttentionQueue.parseRFC3339("2000-01-01T08:00:00+08:00", keepFraction: false))
+        let afterCutoff = try XCTUnwrap(AttentionQueue.parseRFC3339("1999-12-31T23:59:59-01:00", keepFraction: false))
+        XCTAssertEqual(afterCutoff.timeIntervalSince1970, 946_688_399, accuracy: 1e-6)
+
+        // Offset signs (+ subtracts, - adds) and lowercase t/z plus compact offsets.
+        let utc = try XCTUnwrap(AttentionQueue.parseRFC3339("2026-11-06T02:02:07Z", keepFraction: false))
+        let plus8 = try XCTUnwrap(AttentionQueue.parseRFC3339("2026-11-06t10:02:07+08:00", keepFraction: false))
+        let plus8Compact = try XCTUnwrap(AttentionQueue.parseRFC3339("2026-11-06T10:02:07+0800", keepFraction: false))
+        let minus5 = try XCTUnwrap(AttentionQueue.parseRFC3339("2026-11-05T21:02:07-05:00", keepFraction: false))
+        XCTAssertEqual(plus8, utc)
+        XCTAssertEqual(plus8Compact, utc)
+        XCTAssertEqual(minus5, utc)
+
+        // Leap years and invalid calendar bounds / syntax.
+        XCTAssertNotNil(AttentionQueue.parseRFC3339("2024-02-29T12:00:00z", keepFraction: false))
+        XCTAssertNil(AttentionQueue.parseRFC3339("2025-02-29T12:00:00Z", keepFraction: false))
+        XCTAssertNil(AttentionQueue.parseRFC3339("2100-02-29T12:00:00Z", keepFraction: false))
+        XCTAssertNil(AttentionQueue.parseRFC3339("2026-04-31T00:00:00Z", keepFraction: false))
+        XCTAssertNil(AttentionQueue.parseRFC3339("2026-13-01T00:00:00Z", keepFraction: false))
+        XCTAssertNil(AttentionQueue.parseRFC3339("2026-11-06T24:00:00Z", keepFraction: false))
+        XCTAssertNil(AttentionQueue.parseRFC3339("2026-11-06T10:00:00.Z", keepFraction: true))
+        XCTAssertNil(AttentionQueue.parseRFC3339("2026-11-06T10:00:00Zextra", keepFraction: false))
+        XCTAssertNil(AttentionQueue.parseRFC3339("2026-11-06 10:00:00Z", keepFraction: false))
+    }
 }

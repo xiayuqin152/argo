@@ -221,7 +221,11 @@ func Sync(run string, turns []model.Entry) (Ledger, error) {
 		if err != nil {
 			return err
 		}
-		seen := map[string]bool{}
+		if len(turns) == 0 {
+			out = l
+			return nil
+		}
+		seen := make(map[string]bool, len(l.Items))
 		for _, it := range l.Items {
 			if it.NativeID != "" {
 				seen[it.NativeID] = true

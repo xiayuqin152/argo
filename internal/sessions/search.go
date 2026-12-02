@@ -286,6 +286,8 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 		base = append(base, "-e", p)
 	}
 	base = append(base, "--")
+	var headBuf [4096]byte
+	var lineBuf []byte
 	handle := func(ev rgEvent) {
 		target := targets[ev.Data.Path.Text]
 		if target == nil || target.done() {
@@ -302,8 +304,8 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 		// Snippets prefer Agent answers (S5), so a transcript is read past
 		// its first user hits; a record that cannot add a snippet any more is
 		// not decoded (tool output is most of the matching lines).
-		head := line[:min(len(line), 4096)]
-		switch providers.SearchRecordRole(target.session.Engine, []byte(head)) {
+		head := line[:min(len(line), len(headBuf))]
+		switch providers.SearchRecordRole(target.session.Engine, headBuf[:copy(headBuf[:], head)]) {
 		case "":
 			return
 		case "user":
@@ -311,11 +313,8 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 				return
 			}
 		}
-		var record map[string]any
-		if json.Unmarshal([]byte(line), &record) != nil {
-			return
-		}
-		message, ok := providers.SearchMessageOf(target.session.Engine, record)
+		lineBuf = append(lineBuf[:0], line...)
+		message, ok := providers.SearchMessageFromJSON(target.session.Engine, lineBuf)
 		if !ok {
 			return
 		}
@@ -336,7 +335,7 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 		if message.Role != "assistant" && len(target.user) >= maxSearchMatches {
 			return
 		}
-		snippet, ranges := searchSnippet(message.Text, q.any)
+		snippet, ranges := searchSnippet(message.Text, q.any, q.maxLiteralRunes)
 		if snippet == "" || len(ranges) == 0 {
 			return
 		}
@@ -356,8 +355,8 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 			break
 		}
 		args := append(append([]string{}, base...), batch...)
-		tooLong, matches, waitErr, stderr, err := runRGBatch(ctx, opt.RG, args, func(path string) bool {
-			t := targets[path]
+		tooLong, matches, waitErr, stderr, err := runRGBatchBytes(ctx, opt.RG, args, func(path []byte) bool {
+			t := targets[string(path)]
 			return t != nil && !t.done()
 		}, handle)
 		result.Skipped += tooLong
@@ -417,6 +416,12 @@ func rgBatches(paths []string) [][]string {
 
 // runRGBatch runs one rg invocation and feeds every match event to handle.
 func runRGBatch(ctx context.Context, rg string, args []string, want func(string) bool, handle func(rgEvent)) (tooLongCount, matches int, waitErr error, stderrText string, err error) {
+	return runRGBatchBytes(ctx, rg, args, func(path []byte) bool {
+		return want(string(path))
+	}, handle)
+}
+
+func runRGBatchBytes(ctx context.Context, rg string, args []string, want func([]byte) bool, handle func(rgEvent)) (tooLongCount, matches int, waitErr error, stderrText string, err error) {
 	cmd := exec.CommandContext(ctx, rg, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -432,8 +437,12 @@ func runRGBatch(ctx context.Context, rg string, args []string, want func(string)
 	// before checking maxSearchLine would let a single record allocate its
 	// full size in loomd.
 	r := bufio.NewReaderSize(stdout, 256*1024)
+	var scratch []byte
 	for {
-		raw, tooLong, readErr := readRGLine(r, maxSearchLine+64<<10)
+		var raw []byte
+		var tooLong bool
+		var readErr error
+		raw, scratch, tooLong, readErr = readRGLineInto(r, maxSearchLine+64<<10, scratch)
 		if ctx.Err() != nil {
 			break
 		}
@@ -441,7 +450,7 @@ func runRGBatch(ctx context.Context, rg string, args []string, want func(string)
 			tooLongCount++
 		} else if len(raw) > 0 {
 			// Read just type and path before considering the much larger line.
-			if path, ok := rgMatchPath(raw); ok {
+			if path, ok := rgMatchPathBytes(raw); ok {
 				matches++
 				if want(path) {
 					var ev rgEvent
@@ -488,11 +497,78 @@ func (e *rgError) Summary() string {
 // Code is the error response's machine code.
 func (e *rgError) Code() string { return "rg_failed" }
 
+var (
+	rgMatchPathPrefix = []byte(`{"type":"match","data":{"path":{"text":"`)
+	rgBeginPrefix     = []byte(`{"type":"begin",`)
+	rgEndPrefix       = []byte(`{"type":"end",`)
+	rgSummaryPrefix   = []byte(`{"type":"summary",`)
+	rgContextPrefix   = []byte(`{"type":"context",`)
+)
+
+// rgMatchPathFast handles ripgrep's standard JSON field ordering without
+// allocating or creating a json.Decoder. Any escaped path, control byte,
+// invalid UTF-8, unexpected closing token, or reordered JSON falls back to
+// rgMatchPathDecode.
+func rgMatchPathFast(raw []byte) (path []byte, decided, ok bool) {
+	if bytes.HasPrefix(raw, rgMatchPathPrefix) {
+		rest := raw[len(rgMatchPathPrefix):]
+		hasNonASCII := false
+		for i := 0; i < len(rest); i++ {
+			c := rest[i]
+			if c == '"' {
+				if i+1 < len(rest) && rest[i+1] == '}' {
+					p := rest[:i]
+					if hasNonASCII && !utf8.Valid(p) {
+						return nil, false, false
+					}
+					return p, true, true
+				}
+				return nil, false, false
+			}
+			if c == '\\' || c < 0x20 {
+				return nil, false, false
+			}
+			if c >= utf8.RuneSelf {
+				hasNonASCII = true
+			}
+		}
+		return nil, false, false
+	}
+	if bytes.HasPrefix(raw, rgBeginPrefix) ||
+		bytes.HasPrefix(raw, rgEndPrefix) ||
+		bytes.HasPrefix(raw, rgSummaryPrefix) ||
+		bytes.HasPrefix(raw, rgContextPrefix) {
+		return nil, true, false
+	}
+	return nil, false, false
+}
+
+func rgMatchPathBytes(raw []byte) ([]byte, bool) {
+	if path, decided, ok := rgMatchPathFast(raw); decided {
+		return path, ok
+	}
+	path, ok := rgMatchPathDecode(raw)
+	if !ok {
+		return nil, false
+	}
+	return []byte(path), true
+}
+
 // rgMatchPath reads the event envelope without decoding a match's lines.
 // The decoder handles escaped paths and arbitrary JSON field ordering. If path
 // appears after lines it skips those values normally; ripgrep normally emits
 // type and path first, allowing us to stop before scanning the message.
 func rgMatchPath(raw []byte) (string, bool) {
+	if path, decided, ok := rgMatchPathFast(raw); decided {
+		if !ok {
+			return "", false
+		}
+		return string(path), true
+	}
+	return rgMatchPathDecode(raw)
+}
+
+func rgMatchPathDecode(raw []byte) (string, bool) {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	if t, err := d.Token(); err != nil || t != json.Delim('{') {
 		return "", false
@@ -564,17 +640,42 @@ func rgMatchPath(raw []byte) (string, bool) {
 // bytes. A longer line is consumed and discarded; tooLong reports it so the
 // caller can count it as skipped without ever holding the whole line.
 func readRGLine(r *bufio.Reader, limit int) (line []byte, tooLong bool, err error) {
+	line, _, tooLong, err = readRGLineInto(r, limit, nil)
+	return line, tooLong, err
+}
+
+// readRGLineInto reads one '\n'-terminated line from r. When the line fits in
+// a single bufio.Reader slice and within limit, it returns that slice directly
+// without copying. Multi-chunk lines reuse scratch.
+func readRGLineInto(r *bufio.Reader, limit int, scratch []byte) (line, nextScratch []byte, tooLong bool, err error) {
+	chunk, readErr := r.ReadSlice('\n')
+	if !errors.Is(readErr, bufio.ErrBufferFull) {
+		if len(chunk) > limit {
+			return nil, scratch, true, readErr
+		}
+		return chunk, scratch, false, readErr
+	}
+	buf := scratch[:0]
+	if len(chunk) <= limit {
+		buf = append(buf, chunk...)
+	} else {
+		tooLong = true
+	}
 	for {
-		chunk, readErr := r.ReadSlice('\n')
-		if !tooLong && len(line)+len(chunk) <= limit {
-			line = append(line, chunk...)
+		chunk, readErr = r.ReadSlice('\n')
+		if !tooLong && len(buf)+len(chunk) <= limit {
+			buf = append(buf, chunk...)
 		} else {
-			tooLong, line = true, line[:0]
+			tooLong = true
+			buf = buf[:0]
 		}
 		if errors.Is(readErr, bufio.ErrBufferFull) {
 			continue
 		}
-		return line, tooLong, readErr
+		if tooLong {
+			return nil, buf[:0], true, readErr
+		}
+		return buf, buf, false, readErr
 	}
 }
 
@@ -582,9 +683,10 @@ func readRGLine(r *bufio.Reader, limit int) (line []byte, tooLong bool, err erro
 // finds every hit for the snippet, terms[i] tells whether a message has
 // term i.
 type searchQuery struct {
-	patterns []string
-	any      *regexp.Regexp
-	terms    []*regexp.Regexp
+	patterns        []string
+	any             *regexp.Regexp
+	terms           []*regexp.Regexp
+	maxLiteralRunes int
 }
 
 // compileSearch validates the query before ripgrep runs, so an invalid
@@ -603,6 +705,9 @@ func compileSearch(opt SearchOptions) (searchQuery, error) {
 	} else {
 		q.patterns = searchTerms(opt.Query)
 		for _, t := range q.patterns {
+			if n := utf8.RuneCountInString(t); n > q.maxLiteralRunes {
+				q.maxLiteralRunes = n
+			}
 			exprs = append(exprs, regexp.QuoteMeta(t))
 		}
 	}
@@ -740,59 +845,143 @@ func collectSearch(result SearchResult, targets map[string]*searchTarget, limit 
 	return result
 }
 
+// cleanSearchSnippetText replaces C0/C1 control characters with spaces and
+// normalizes invalid UTF-8 bytes to U+FFFD, matching []rune(text) + IsControl
+// without allocating when text is already clean.
+func cleanSearchSnippetText(text string) string {
+	for i := 0; i < len(text); {
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if b >= 0x20 && b != 0x7f {
+				i++
+				continue
+			}
+		} else {
+			r, size := utf8.DecodeRuneInString(text[i:])
+			if !(r == utf8.RuneError && size == 1) && !unicode.IsControl(r) {
+				i += size
+				continue
+			}
+		}
+		var sb strings.Builder
+		sb.Grow(len(text))
+		sb.WriteString(text[:i])
+		for i < len(text) {
+			b := text[i]
+			if b < utf8.RuneSelf {
+				if b < 0x20 || b == 0x7f {
+					sb.WriteByte(' ')
+				} else {
+					sb.WriteByte(b)
+				}
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(text[i:])
+			if r == utf8.RuneError && size == 1 {
+				sb.WriteRune(utf8.RuneError)
+			} else if unicode.IsControl(r) {
+				sb.WriteByte(' ')
+			} else {
+				sb.WriteString(text[i : i+size])
+			}
+			i += size
+		}
+		return sb.String()
+	}
+	return text
+}
+
 // searchSnippet cleans control characters, centres the first hit in about
 // 160 runes and returns the rune ranges of every hit still visible.
-func searchSnippet(text string, re *regexp.Regexp) (string, [][2]int) {
-	runes := []rune(text)
-	for i, r := range runes {
-		if unicode.IsControl(r) {
-			runes[i] = ' '
+func searchSnippet(text string, re *regexp.Regexp, maxLiteralRunes int) (string, [][2]int) {
+	clean := cleanSearchSnippetText(text)
+	var first []int
+	var byteMatches [][]int
+	if maxLiteralRunes > 0 {
+		first = re.FindStringIndex(clean)
+		if first == nil {
+			return "", nil
 		}
+	} else {
+		byteMatches = re.FindAllStringIndex(clean, SearchSnippetRunes+2)
+		if len(byteMatches) == 0 {
+			return "", nil
+		}
+		first = byteMatches[0]
 	}
-	clean := string(runes)
-	byteMatches := re.FindAllStringIndex(clean, -1)
-	if len(byteMatches) == 0 {
-		return "", nil
-	}
-	locations := make([][2]int, 0, len(byteMatches))
-	lastByte, lastRune := 0, 0
-	for _, m := range byteMatches {
-		startRune := lastRune + utf8.RuneCountInString(clean[lastByte:m[0]])
-		endRune := startRune + utf8.RuneCountInString(clean[m[0]:m[1]])
-		locations = append(locations, [2]int{startRune, endRune})
-		lastByte, lastRune = m[0], startRune
-	}
-	hit := locations[0]
+
+	hitRunes := utf8.RuneCountInString(clean[first[0]:first[1]])
 	size := SearchSnippetRunes
-	if hit[1]-hit[0] > size {
-		size = hit[1] - hit[0]
+	if hitRunes > size {
+		size = hitRunes
 	}
-	start := hit[0] - (size-(hit[1]-hit[0]))/2
-	if start < 0 {
-		start = 0
+	wantBefore := (size - hitRunes) / 2
+	startByte, before := first[0], 0
+	for before < wantBefore && startByte > 0 {
+		_, w := utf8.DecodeLastRuneInString(clean[:startByte])
+		startByte -= w
+		before++
 	}
-	end := start + size
-	if end > len(runes) {
-		end = len(runes)
-		start = end - size
-		if start < 0 {
-			start = 0
+	wantAfter := size - before - hitRunes
+	endByte, after := first[1], 0
+	for after < wantAfter && endByte < len(clean) {
+		_, w := utf8.DecodeRuneInString(clean[endByte:])
+		endByte += w
+		after++
+	}
+	if extra := wantAfter - after; extra > 0 && startByte > 0 {
+		for extra > 0 && startByte > 0 {
+			_, w := utf8.DecodeLastRuneInString(clean[:startByte])
+			startByte -= w
+			before++
+			extra--
 		}
 	}
+
 	shift := 0
 	prefix, suffix := "", ""
-	if start > 0 {
+	if startByte > 0 {
 		prefix, shift = "…", 1
 	}
-	if end < len(runes) {
+	if endByte < len(clean) {
 		suffix = "…"
 	}
-	ranges := make([][2]int, 0, len(locations))
-	for _, loc := range locations {
-		if loc[0] < start || loc[1] > end {
-			continue
+
+	ranges := make([][2]int, 1, 4)
+	ranges[0] = [2]int{before + shift, before + hitRunes + shift}
+
+	if maxLiteralRunes > 0 {
+		if first[1] < endByte {
+			limitByte := endByte
+			for rem := maxLiteralRunes; rem > 0 && limitByte < len(clean); rem-- {
+				_, w := utf8.DecodeRuneInString(clean[limitByte:])
+				limitByte += w
+			}
+			tail := clean[first[1]:limitByte]
+			lastByte, lastRune := 0, before+hitRunes
+			for _, m := range re.FindAllStringIndex(tail, -1) {
+				if first[1]+m[1] > endByte {
+					break
+				}
+				startRune := lastRune + utf8.RuneCountInString(tail[lastByte:m[0]])
+				endRune := startRune + utf8.RuneCountInString(tail[m[0]:m[1]])
+				ranges = append(ranges, [2]int{startRune + shift, endRune + shift})
+				lastByte, lastRune = m[1], endRune
+			}
 		}
-		ranges = append(ranges, [2]int{loc[0] - start + shift, loc[1] - start + shift})
+	} else {
+		lastByte, lastRune := first[1], before+hitRunes
+		for _, m := range byteMatches[1:] {
+			if m[1] > endByte {
+				break
+			}
+			startRune := lastRune + utf8.RuneCountInString(clean[lastByte:m[0]])
+			endRune := startRune + utf8.RuneCountInString(clean[m[0]:m[1]])
+			ranges = append(ranges, [2]int{startRune + shift, endRune + shift})
+			lastByte, lastRune = m[1], endRune
+		}
 	}
-	return prefix + string(runes[start:end]) + suffix, ranges
+
+	return prefix + clean[startByte:endByte] + suffix, ranges
 }

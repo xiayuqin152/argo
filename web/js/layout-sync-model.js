@@ -44,7 +44,13 @@ function localTree(n) {
 }
 
 const leafKey = (n) => `${n.k}:${n.id}`;
-const leaves = (n) => (!n ? [] : n.k ? [n] : [...leaves(n.a), ...leaves(n.b)]);
+function collectLeafKeys(n, out = []) {
+  if (!n) return out;
+  if (n.k) { out.push(leafKey(n)); return out; }
+  collectLeafKeys(n.a, out);
+  collectLeafKeys(n.b, out);
+  return out;
+}
 
 // The synced part of a page UI record (or of another device's copy):
 // {ctx, contexts: {key: {tabs: [{id, tree, focus}], active}}}.
@@ -56,13 +62,20 @@ export function syncLayout(ui) {
     if (n >= MAX_CONTEXTS) break;
     if (!goodId(key) || !plain(c) || !Array.isArray(c.tabs)) continue;
     const tabs = [], ids = new Set(), seen = new Set();
-    for (const t of c.tabs.slice(0, MAX_TABS)) {
+    const limit = Math.min(c.tabs.length, MAX_TABS);
+    for (let i = 0; i < limit; i++) {
+      const t = c.tabs[i];
       if (!plain(t) || !goodId(t.id) || ids.has(t.id)) continue;
       const tree = syncTree(t.tree);
+      if (!tree) continue;
+      const keys = collectLeafKeys(tree);
       // A leaf in two tabs would be two panes for one terminal.
-      if (!tree || leaves(tree).some((l) => seen.has(leafKey(l)))) continue;
-      for (const l of leaves(tree)) seen.add(leafKey(l));
-      const keys = leaves(tree).map(leafKey);
+      let dup = false;
+      for (let j = 0; j < keys.length; j++) {
+        if (seen.has(keys[j])) { dup = true; break; }
+      }
+      if (dup) continue;
+      for (let j = 0; j < keys.length; j++) seen.add(keys[j]);
       ids.add(t.id);
       tabs.push({ id: t.id, tree, focus: keys.includes(t.focus) ? t.focus : keys[0] });
     }
@@ -74,10 +87,21 @@ export function syncLayout(ui) {
 }
 
 // Only terminals in `live` (a Set of ids) stay; null live keeps them all.
-function liveTree(n, live) {
+function liveTree(n, live, keys = null, stats = null) {
   if (!n) return null;
-  if (n.k) return n.k !== 'terminal' || !live || live.has(n.id) ? n : null;
-  const a = liveTree(n.a, live), b = liveTree(n.b, live);
+  if (!live) {
+    if (keys) collectLeafKeys(n, keys);
+    return n;
+  }
+  if (n.k) {
+    if (n.k === 'terminal' && !live.has(n.id)) {
+      if (stats) stats.skipped += 1;
+      return null;
+    }
+    if (keys) keys.push(leafKey(n));
+    return n;
+  }
+  const a = liveTree(n.a, live, keys, stats), b = liveTree(n.b, live, keys, stats);
   if (!a || !b) return a || b;
   return { ...n, a, b };
 }
@@ -86,21 +110,41 @@ function liveTree(n, live) {
 export function syncFingerprint(snap, live = null) {
   if (!snap) return '';
   const out = [];
-  for (const key of Object.keys(snap.contexts).sort()) {
-    const tabs = snap.contexts[key].tabs.map((t) => [t.id, liveTree(t.tree, live)]).filter(([, tree]) => tree);
+  const contextKeys = Object.keys(snap.contexts).sort();
+  for (let i = 0; i < contextKeys.length; i++) {
+    const key = contextKeys[i];
+    const srcTabs = snap.contexts[key].tabs;
+    const tabs = [];
+    for (let j = 0; j < srcTabs.length; j++) {
+      const t = srcTabs[j];
+      const tree = liveTree(t.tree, live);
+      if (tree) tabs.push([t.id, tree]);
+    }
     if (tabs.length) out.push([key, tabs]);
   }
   return JSON.stringify(out);
 }
 
-const countTerminals = (snap, live) => {
-  let total = 0, alive = 0;
-  for (const c of Object.values(snap.contexts)) for (const t of c.tabs) for (const l of leaves(t.tree)) {
-    if (l.k !== 'terminal') continue;
-    total += 1;
-    if (live.has(l.id)) alive += 1;
+function countTreeTerminals(n, live, counts) {
+  if (!n) return;
+  if (n.k) {
+    if (n.k !== 'terminal') return;
+    counts.total += 1;
+    if (live.has(n.id)) counts.alive += 1;
+    return;
   }
-  return { total, alive };
+  countTreeTerminals(n.a, live, counts);
+  countTreeTerminals(n.b, live, counts);
+}
+
+const countTerminals = (snap, live) => {
+  const counts = { total: 0, alive: 0 };
+  for (const key in snap.contexts) {
+    if (!Object.hasOwn(snap.contexts, key)) continue;
+    const tabs = snap.contexts[key].tabs;
+    for (let i = 0; i < tabs.length; i++) countTreeTerminals(tabs[i].tree, live, counts);
+  }
+  return counts;
 };
 
 export const offerKey = (o) => `${o.device}@${o.savedAt}`;
@@ -134,14 +178,13 @@ export function pickOffer({ devices, self, since = 0, offered = '', live, ui }) 
 // Contexts it does not name and every other field are unchanged.
 export function applySyncLayout(ui, layout, live) {
   const contexts = { ...(plain(ui?.contexts) ? ui.contexts : {}) };
-  let skipped = 0;
+  const stats = { skipped: 0 };
   for (const [key, c] of Object.entries(layout.contexts)) {
     const tabs = [], ids = new Set();
     for (const t of c.tabs) {
-      skipped += leaves(t.tree).filter((l) => l.k === 'terminal' && !live.has(l.id)).length;
-      const tree = liveTree(t.tree, live);
+      const keys = [];
+      const tree = liveTree(t.tree, live, keys, stats);
       if (!tree) continue;
-      const keys = leaves(tree).map(leafKey);
       ids.add(t.id);
       tabs.push({ id: t.id, tree, focus: keys.includes(t.focus) ? t.focus : keys[0] });
     }
@@ -150,14 +193,14 @@ export function applySyncLayout(ui, layout, live) {
       const tree = localTree(t?.tree);
       if (!tree) continue;
       const id = ids.has(t.id) ? `${t.id}-local` : t.id;
-      const keys = leaves(tree).map(leafKey);
+      const keys = collectLeafKeys(tree);
       ids.add(id);
       tabs.push({ ...t, id, tree, focus: keys.includes(t.focus) ? t.focus : keys[0] });
     }
     contexts[key] = { ...local, tabs, active: ids.has(c.active) ? c.active : tabs[0]?.id || null };
   }
   const ctx = layout.ctx && contexts[layout.ctx]?.tabs?.length ? layout.ctx : ui?.ctx ?? null;
-  return { ui: { ...ui, contexts, ctx }, skipped };
+  return { ui: { ...ui, contexts, ctx }, skipped: stats.skipped };
 }
 
 // Sends this Mac's copy of each workspace (one per page). Until a

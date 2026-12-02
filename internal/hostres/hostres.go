@@ -280,7 +280,7 @@ func ReadLoad() (Load, error) { return readLoad("/proc") }
 // Snapshot reads the current host state. CPU comes from the same current
 // reading the monitor uses (Current), so the bar and the monitor agree.
 func (m *Module) Snapshot() (Snapshot, error) {
-	cur, err := m.Current()
+	cur, disks, problems, err := m.currentWithDisks()
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -288,9 +288,11 @@ func (m *Module) Snapshot() (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	disks, problems, err := m.disks()
-	if err != nil {
-		return Snapshot{}, err
+	if disks == nil {
+		disks, problems, err = m.disks()
+		if err != nil {
+			return Snapshot{}, err
+		}
 	}
 	host, _ := m.o.Hostname()
 	s := Snapshot{Host: host, At: m.o.Now().UTC(), Load: cur.Load, Memory: mem, Disk: disks[0], Disks: disks, DiskProblems: problems, Levels: m.levels()}

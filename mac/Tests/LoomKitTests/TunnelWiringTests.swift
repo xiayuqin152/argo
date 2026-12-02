@@ -266,4 +266,31 @@ extension TunnelWiringTests {
         XCTAssertTrue(monitor.contains("lastLoggedSatisfied"), "path updates must be deduplicated")
         XCTAssertTrue(source.contains("Argo 恢复[%@]: armed 认领"))
     }
+
+    /// MAC-TUNNEL-02: data-plane splices and stream opens run on `dataQueue`,
+    /// `StreamOpener` hops results back onto `callbackQueue`, `Splice` uses
+    /// 256 KiB / 512 KiB pipelining for unfiltered streams only, and
+    /// `TunnelChannels` decouples data I/O with lock-guarded counters/consent.
+    func testDataPlaneDecouplingAndPipelinedSpliceWiring() {
+        XCTAssertTrue(source.contains("private let dataQueue = DispatchQueue(label: \"loom.tunnel.data\""))
+        XCTAssertTrue(source.contains("private let splices = SpliceRegistry()"))
+        XCTAssertTrue(source.contains("StreamOpener.open(endpoint, header: header, queue: dataQueue, callbackQueue: queue)"))
+        XCTAssertTrue(source.contains("Splice(local, remote, queue: dataQueue)"))
+        XCTAssertTrue(source.contains("self.splices.activeSuspectGeneration"))
+        XCTAssertTrue(source.contains("guard let removed = splice"))
+        XCTAssertTrue(source.contains("TunnelChannels(queue: queue, dataQueue: dataQueue"))
+
+        let conn = read("GatewayConnection.swift")
+        XCTAssertTrue(conn.contains("callbackQueue: DispatchQueue? = nil"))
+        XCTAssertTrue(conn.contains("queue.async { opener.start(timeout: timeout) }"))
+        XCTAssertTrue(conn.contains("private static let chunkSize = 256 * 1024"))
+        XCTAssertTrue(conn.contains("private static let maxInFlight = 512 * 1024"))
+        XCTAssertTrue(conn.contains("if filterAtoB == nil && filterBtoA == nil"))
+
+        let channels = read("TunnelChannels.swift")
+        XCTAssertTrue(channels.contains("OSAllocatedUnfairLock"))
+        XCTAssertTrue(channels.contains("consentLock"))
+        XCTAssertTrue(channels.contains("local.start(queue: self.dataQueue)") && channels.contains("local.start(queue: dataQueue)"))
+        XCTAssertTrue(channels.contains("let hadSplice = flow.splice != nil"))
+    }
 }

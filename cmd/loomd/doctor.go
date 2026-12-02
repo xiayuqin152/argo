@@ -124,6 +124,30 @@ func (d doctorFeature) Register(mux *http.ServeMux) {
 	registerCLIEnv(mux, d.login)
 }
 
+type doctorCatalog struct {
+	list   []providers.ProfileInfo
+	config string
+	err    error
+}
+
+func doctorWorkspaceRootPaths(store *workspace.Store) []string {
+	if store == nil {
+		var err error
+		store, err = workspace.Open()
+		if err != nil {
+			return nil
+		}
+	}
+	list, _ := store.List() // an unreadable store is reported by its own pages
+	var roots []string
+	for _, w := range list {
+		for _, r := range w.Roots {
+			roots = append(roots, r.Path)
+		}
+	}
+	return roots
+}
+
 func collectDoctor(ctx context.Context, f *features) diagnosticReport {
 	host, err := os.Hostname()
 	if err != nil {
@@ -131,25 +155,84 @@ func collectDoctor(ctx context.Context, f *features) diagnosticReport {
 	}
 	r := diagnosticReport{Schema: 1, Version: server.Version, Commit: server.Commit, Host: host,
 		Platform: runtime.GOOS + "/" + runtime.GOARCH, GeneratedAt: time.Now().UTC().Format(time.RFC3339)}
-	address, err := gateway.ListenAddress()
-	c := doctorCheck{ID: "gateway", Label: "网关端口", Status: "unknown", Detail: "配置监听 " + address + "；连通性由 Mac 体检页从 Mac 实测"}
-	if err != nil {
-		c.Status, c.Detail = "error", err.Error()
+
+	serving := f != nil
+	var (
+		warnings []statefile.Warning
+		loginFn  func() ([]string, error)
+		wsStore  *workspace.Store
+	)
+	if f != nil {
+		if s := f.srv.Load(); s != nil {
+			warnings = s.StartupWarnings
+			loginFn = s.LoginEnv // serve's shared snapshot
+			wsStore = s.WS
+		}
 	}
-	r.Checks = append(r.Checks, c)
+	if loginFn == nil {
+		loginFn = doctorLogin
+	}
+	// Construct memoized loaders before spawning goroutines so every concurrent
+	// check shares one login-shell run, one catalog scan, and one workspace read.
+	login := sync.OnceValues(loginFn)
+	loadCatalog := sync.OnceValue(func() doctorCatalog {
+		list, config, err := doctorProfileCatalog(serving)
+		return doctorCatalog{list: list, config: config, err: err}
+	})
+	loadRoots := sync.OnceValue(func() []string {
+		return doctorWorkspaceRootPaths(wsStore)
+	})
+
+	var (
+		inotify   doctorCheck
+		procs     []doctorCheck
+		clis      []doctorCheck
+		envChecks []doctorCheck
+		wg        sync.WaitGroup
+	)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		inotify = doctorInotify("/proc", os.Getuid())
+	}()
+	go func() {
+		defer wg.Done()
+		procs = doctorProcesses(serving, warnings, loadRoots)
+	}()
+	go func() {
+		defer wg.Done()
+		clis = doctorCLIsWithCatalog(ctx, loadCatalog)
+	}()
+	go func() {
+		defer wg.Done()
+		processEnv := os.Environ()
+		agentPath, pathSource := doctorAgentPath(login)
+		cliEnv := cliEnvInputWith(login, loadCatalog, loadRoots)
+		envChecks = []doctorCheck{
+			doctorEnv(nil, login),
+			doctorProxyEnv(processEnv, login),
+			doctorLocale(processEnv, providers.UTF8LocaleName()),
+			doctorToolCLIs(agentPath, pathSource, doctorTools(), doctorProfileCommandsFromCatalog(loadCatalog())),
+			doctorCLIEnv(clienv.Scan(cliEnv), cliEnv.Login != nil),
+		}
+	}()
+
+	address, err := gateway.ListenAddress()
+	gw := doctorCheck{ID: "gateway", Label: "网关端口", Status: "unknown", Detail: "配置监听 " + address + "；连通性由 Mac 体检页从 Mac 实测"}
+	if err != nil {
+		gw.Status, gw.Detail = "error", err.Error()
+	}
 	cert := doctorCertificate()
 	if f != nil {
 		if g := f.gateway.Load(); g != nil {
-			r.Checks[0].Detail = "运行中，监听 " + g.Addr().String() + "；连通性由 Mac 实测"
+			gw.Detail = "运行中，监听 " + g.Addr().String() + "；连通性由 Mac 实测"
 			cert.Detail += "；运行中网关 SHA-256 (base64url) " + g.Fingerprint()
 		}
 	}
-	r.Checks = append(r.Checks, cert, doctorInotify("/proc", os.Getuid()))
 	rg := doctorCheck{ID: "rg", Label: "ripgrep", Status: "ok", Detail: server.FindRG()}
 	if rg.Detail == "" {
 		rg.Status, rg.Detail, rg.Remedy = "error", "未安装", "argo rg install 或 argo setup"
 	}
-	r.Checks = append(r.Checks, rg)
 	vs := doctorCheck{ID: "vscode", Label: "VS Code", Status: "ok"}
 	if runtime.GOOS == "darwin" {
 		vs.Detail = "本地模式不提供内置编辑器（D39）；远程模式会自动安装"
@@ -164,34 +247,12 @@ func collectDoctor(ctx context.Context, f *features) diagnosticReport {
 			}
 		}
 	}
-	r.Checks = append(r.Checks, vs)
-	// The CLI probes are the slow part (up to doctorProbeTimeout each); they run
-	// beside each other and beside the process checks below.
-	clis := make(chan []doctorCheck, 1)
-	go func() { clis <- doctorCLIs(ctx, f != nil) }()
-	var warnings []statefile.Warning
-	if f != nil {
-		if s := f.srv.Load(); s != nil {
-			warnings = s.StartupWarnings
-		}
-	}
-	r.Checks = append(r.Checks, doctorProcesses(f != nil, warnings)...)
-	r.Checks = append(r.Checks, <-clis...)
-	var login func() ([]string, error)
-	if f != nil {
-		if srv := f.srv.Load(); srv != nil && srv.LoginEnv != nil {
-			login = srv.LoginEnv // serve's shared snapshot
-		}
-	}
-	if login == nil {
-		login = doctorLogin
-	}
-	login = sync.OnceValues(login) // one shell run for every check
-	agentPath, pathSource := doctorAgentPath(login)
-	cliEnv := cliEnvInput(f != nil, login)
-	r.Checks = append(r.Checks, doctorEnv(nil, login), doctorProxyEnv(os.Environ(), login), doctorLocale(os.Environ(), providers.UTF8LocaleName()),
-		doctorToolCLIs(agentPath, pathSource, doctorTools(), doctorProfileCommands(f != nil)),
-		doctorCLIEnv(clienv.Scan(cliEnv), cliEnv.Login != nil))
+
+	wg.Wait()
+	r.Checks = append(r.Checks, gw, cert, inotify, rg, vs)
+	r.Checks = append(r.Checks, procs...)
+	r.Checks = append(r.Checks, clis...)
+	r.Checks = append(r.Checks, envChecks...)
 	return r
 }
 
@@ -225,6 +286,68 @@ func doctorCertificate() doctorCheck {
 	return c
 }
 
+const inotifyWatchPrefix = "inotify wd:"
+
+func readDirNames(path string) ([]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	names, err := f.Readdirnames(-1)
+	_ = f.Close()
+	if err != nil {
+		return nil, err
+	}
+	return names, nil
+}
+
+func countInotifyWatches(path string, buf []byte) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	if len(buf) == 0 {
+		buf = make([]byte, 32<<10)
+	}
+	var watches int64
+	match := 0 // 0..len(inotifyWatchPrefix)-1 while matching line start; -1 while skipping to '\n'
+	for {
+		n, rerr := f.Read(buf)
+		chunk := buf[:n]
+		for len(chunk) > 0 {
+			if match < 0 {
+				nl := bytes.IndexByte(chunk, '\n')
+				if nl < 0 {
+					break
+				}
+				chunk = chunk[nl+1:]
+				match = 0
+				continue
+			}
+			b := chunk[0]
+			chunk = chunk[1:]
+			if b == '\n' {
+				match = 0
+			} else if b == inotifyWatchPrefix[match] {
+				match++
+				if match == len(inotifyWatchPrefix) {
+					watches++
+					match = -1
+				}
+			} else {
+				match = -1
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return watches, nil
+			}
+			return 0, rerr
+		}
+	}
+}
+
 // Count the inotify descriptors visible for this uid, rather than reporting
 // max_user_watches alone as free capacity. Duplicated/inherited descriptors
 // can overcount: the result is explicitly an estimate. Unreadable processes
@@ -244,30 +367,34 @@ func doctorInotify(proc string, uid int) doctorCheck {
 			return c
 		}
 	}
-	processes, err := os.ReadDir(proc)
+	names, err := readDirNames(proc)
 	if err != nil {
 		c.Detail = err.Error()
 		return c
 	}
 	var watches, instances int64
 	var unreadable int
-	for _, p := range processes {
-		if _, err := strconv.Atoi(p.Name()); err != nil || !p.IsDir() {
+	buf := make([]byte, 32<<10)
+	for _, name := range names {
+		if _, err := strconv.Atoi(name); err != nil {
 			continue
 		}
-		info, err := p.Info()
+		base := filepath.Join(proc, name)
+		info, err := os.Lstat(base)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				unreadable++
 			}
 			continue
 		}
+		if !info.IsDir() {
+			continue
+		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
 		if !ok || int(stat.Uid) != uid {
 			continue
 		}
-		base := filepath.Join(proc, p.Name())
-		fds, err := os.ReadDir(filepath.Join(base, "fd"))
+		fds, err := readDirNames(filepath.Join(base, "fd"))
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				unreadable++
@@ -275,7 +402,7 @@ func doctorInotify(proc string, uid int) doctorCheck {
 			continue
 		}
 		for _, fd := range fds {
-			target, err := os.Readlink(filepath.Join(base, "fd", fd.Name()))
+			target, err := os.Readlink(filepath.Join(base, "fd", fd))
 			if err != nil {
 				if !errors.Is(err, os.ErrNotExist) {
 					unreadable++
@@ -285,7 +412,7 @@ func doctorInotify(proc string, uid int) doctorCheck {
 			if target != "anon_inode:inotify" && target != "anon_inode:[inotify]" {
 				continue
 			}
-			b, err := os.ReadFile(filepath.Join(base, "fdinfo", fd.Name()))
+			n, err := countInotifyWatches(filepath.Join(base, "fdinfo", fd), buf)
 			if err != nil {
 				if !errors.Is(err, os.ErrNotExist) {
 					unreadable++
@@ -293,11 +420,7 @@ func doctorInotify(proc string, uid int) doctorCheck {
 				continue
 			}
 			instances++
-			for _, line := range strings.Split(string(b), "\n") {
-				if strings.HasPrefix(line, "inotify wd:") {
-					watches++
-				}
-			}
+			watches += n
 		}
 	}
 	c.Detail = fmt.Sprintf("本 UID 可读 fd：watches %d/%d，instances %d/%d", watches, limits[0], instances, limits[1])
@@ -324,8 +447,21 @@ func doctorCLI(ctx context.Context, name string) []doctorCheck {
 		}
 		return []doctorCheck{c}
 	}
+	type probeResult struct {
+		out string
+		err error
+	}
+	helpCtx, cancelHelp := context.WithCancel(ctx)
+	defer cancelHelp()
+	helpCh := make(chan probeResult, 1)
+	go func() {
+		out, err := doctorCLIOutput(helpCtx, path, "--help")
+		helpCh <- probeResult{out: out, err: err}
+	}()
 	version, err := doctorCLIOutput(ctx, path, "--version")
 	if err != nil {
+		cancelHelp()
+		<-helpCh
 		c.Status, c.Detail, c.Remedy = "error", path+"："+err.Error(), "检查该 CLI 的 --version 输出或超时原因"
 		return []doctorCheck{c}
 	}
@@ -334,7 +470,8 @@ func doctorCLI(ctx context.Context, name string) []doctorCheck {
 		c.Status, c.Detail = "warn", path+"：--version 未返回版本"
 	}
 	checks := []doctorCheck{c}
-	help, err := doctorCLIOutput(ctx, path, "--help")
+	helpRes := <-helpCh
+	help, err := helpRes.out, helpRes.err
 	features := doctorCheck{ID: name + ".features", Label: name + " 所需特性", Status: "ok"}
 	if err != nil {
 		features.Status, features.Detail = "unknown", "--help 检查失败："+err.Error()
@@ -376,12 +513,21 @@ func doctorCLI(ctx context.Context, name string) []doctorCheck {
 	return checks
 }
 
+var doctorFeatureRegexes sync.Map
+
 func doctorHasFeature(help, feature string) bool {
-	pattern := `(?m)^\s*` + regexp.QuoteMeta(feature) + `(?:[\s,\[]|$)`
-	if strings.HasPrefix(feature, "--") {
-		pattern = `(?:^|[\s,])` + regexp.QuoteMeta(feature) + `(?:[\s=,\[]|$)`
+	var re *regexp.Regexp
+	if v, ok := doctorFeatureRegexes.Load(feature); ok {
+		re = v.(*regexp.Regexp)
+	} else {
+		pattern := `(?m)^\s*` + regexp.QuoteMeta(feature) + `(?:[\s,\[]|$)`
+		if strings.HasPrefix(feature, "--") {
+			pattern = `(?:^|[\s,])` + regexp.QuoteMeta(feature) + `(?:[\s=,\[]|$)`
+		}
+		v, _ := doctorFeatureRegexes.LoadOrStore(feature, regexp.MustCompile(pattern))
+		re = v.(*regexp.Regexp)
 	}
-	return regexp.MustCompile(pattern).MatchString(help)
+	return re.MatchString(help)
 }
 
 type doctorOutput struct{ bytes.Buffer }
@@ -460,8 +606,15 @@ func doctorFind(command string) (path, problem string) {
 // doctorCLIs checks claude and codex in depth and every other Agent profile
 // once, all at the same time; the order of the report stays fixed.
 func doctorCLIs(ctx context.Context, serving bool) []doctorCheck {
-	catalog, config, err := doctorProfileCatalog(serving)
-	profiles := visibleDoctorProfiles(catalog)
+	return doctorCLIsWithCatalog(ctx, func() doctorCatalog {
+		list, config, err := doctorProfileCatalog(serving)
+		return doctorCatalog{list: list, config: config, err: err}
+	})
+}
+
+func doctorCLIsWithCatalog(ctx context.Context, loadCatalog func() doctorCatalog) []doctorCheck {
+	cat := loadCatalog()
+	profiles := visibleDoctorProfiles(cat.list)
 	groups := make([][]doctorCheck, 2+len(profiles))
 	var wg sync.WaitGroup
 	run := func(i int, check func() []doctorCheck) {
@@ -475,24 +628,31 @@ func doctorCLIs(ctx context.Context, serving bool) []doctorCheck {
 		run(i, func() []doctorCheck { return doctorCLI(ctx, name) })
 	}
 	for i, p := range profiles {
-		run(2+i, func() []doctorCheck { return []doctorCheck{doctorProfile(ctx, p, config)} })
+		run(2+i, func() []doctorCheck { return []doctorCheck{doctorProfile(ctx, p, cat.config)} })
+	}
+	var skillsCheck doctorCheck
+	if cat.err == nil {
+		skillProfiles := make([]model.Profile, 0, len(cat.list))
+		for _, p := range cat.list {
+			if !p.Hidden {
+				skillProfiles = append(skillProfiles, p.Profile)
+			}
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			skillsCheck = doctorArgoCLISkills(skillProfiles)
+		}()
 	}
 	wg.Wait()
 	var out []doctorCheck
 	for _, g := range groups {
 		out = append(out, g...)
 	}
-	if err == nil {
-		skillProfiles := make([]model.Profile, 0, len(catalog))
-		for _, p := range catalog {
-			if !p.Hidden {
-				skillProfiles = append(skillProfiles, p.Profile)
-			}
-		}
-		out = append(out, doctorArgoCLISkills(skillProfiles))
-	}
-	if err != nil {
-		out = append(out, doctorCheck{ID: "profiles", Label: "Agent CLI 配置", Status: "error", Detail: err.Error(), Remedy: "修正 " + config + " 的 profiles 后重检"})
+	if cat.err == nil {
+		out = append(out, skillsCheck)
+	} else {
+		out = append(out, doctorCheck{ID: "profiles", Label: "Agent CLI 配置", Status: "error", Detail: cat.err.Error(), Remedy: "修正 " + cat.config + " 的 profiles 后重检"})
 	}
 	return out
 }
@@ -530,13 +690,6 @@ func doctorArgoCLISkills(profiles []model.Profile) doctorCheck {
 	}
 	c.Detail = fmt.Sprintf("已检测的 %d 个 CLI 技能目录均已安装 argo-cli", len(targets))
 	return c
-}
-
-// doctorProfileList is the Agent profiles to check besides claude and codex
-// (checked above in depth), hidden ones left out.
-func doctorProfileList(serving bool) ([]providers.ProfileInfo, string, error) {
-	list, config, err := doctorProfileCatalog(serving)
-	return visibleDoctorProfiles(list), config, err
 }
 
 func visibleDoctorProfiles(list []providers.ProfileInfo) []providers.ProfileInfo {
@@ -670,25 +823,62 @@ func doctorProfile(ctx context.Context, p providers.ProfileInfo, config string) 
 // doctorProcesses is the health of Argo's own processes and their state:
 // ptyd, the supervisor, free disk, quarantined state files and loomd.log.
 // It only reads; nothing here starts ptyd or creates the state directory.
-func doctorProcesses(serving bool, warnings []statefile.Warning) []doctorCheck {
+func doctorProcesses(serving bool, warnings []statefile.Warning, loadRoots func() []string) []doctorCheck {
 	state, err := paths.StateDir()
 	if err != nil {
 		return []doctorCheck{{ID: "state", Label: "状态目录", Status: "error", Detail: err.Error()}}
 	}
-	ptydCheck := doctorCheck{ID: "ptyd", Label: "终端服务 ptyd", Status: "error"}
-	if socket, err := paths.ResolveSocketPath(filepath.Join(state, ptyd.SocketName)); err != nil {
-		ptydCheck.Detail = err.Error()
-	} else {
-		ptydCheck = doctorPTYD(socket, "/proc", "/proc/self/exe")
-	}
+	now := time.Now()
+	var (
+		ptydCheck      doctorCheck
+		herdrCheck     doctorCheck
+		superviseCheck doctorCheck
+		diskCheck      doctorCheck
+		logCheck       doctorCheck
+		freezeChecks   []doctorCheck
+		wg             sync.WaitGroup
+	)
+	wg.Add(6)
+	go func() {
+		defer wg.Done()
+		c := doctorCheck{ID: "ptyd", Label: "终端服务 ptyd", Status: "error"}
+		if socket, err := paths.ResolveSocketPath(filepath.Join(state, ptyd.SocketName)); err != nil {
+			c.Detail = err.Error()
+		} else {
+			c = doctorPTYD(socket, "/proc", "/proc/self/exe")
+		}
+		ptydCheck = c
+	}()
+	go func() {
+		defer wg.Done()
+		herdrCheck = doctorHerdrCore()
+	}()
+	go func() {
+		defer wg.Done()
+		superviseCheck = doctorSupervise(filepath.Join(state, "supervise"), now)
+	}()
+	go func() {
+		defer wg.Done()
+		diskCheck = doctorDisk(doctorDiskTargets(state, loadRoots), doctorStatfs)
+	}()
+	go func() {
+		defer wg.Done()
+		logCheck = doctorLog(filepath.Join(state, "loomd.log"), now)
+	}()
+	go func() {
+		defer wg.Done()
+		freezeChecks = doctorFreezes(filepath.Join(state, "diag"), now)
+	}()
+	stateCheck := doctorStateWarnings(serving, warnings)
+	wg.Wait()
 	return append([]doctorCheck{
 		ptydCheck,
-		doctorHerdrCore(),
-		doctorSupervise(filepath.Join(state, "supervise"), time.Now()),
-		doctorDisk(doctorDiskTargets(state), doctorStatfs),
-		doctorStateWarnings(serving, warnings),
-		doctorLog(filepath.Join(state, "loomd.log"), time.Now()),
-	}, doctorFreezes(filepath.Join(state, "diag"), time.Now())...)
+		herdrCheck,
+		superviseCheck,
+		diskCheck,
+		stateCheck,
+		logCheck,
+	}, freezeChecks...)
 }
 
 // doctorHerdrCore reports the resolved herdr-core binary/seed version and live
@@ -856,17 +1046,14 @@ type doctorDiskTarget struct{ label, path string }
 // doctorDiskTargets are the state directory, the data directory (task
 // worktrees by default) and every workspace root. A directory that does not
 // exist yet is measured where it would be created.
-func doctorDiskTargets(state string) []doctorDiskTarget {
+func doctorDiskTargets(state string, loadRoots func() []string) []doctorDiskTarget {
 	targets := []doctorDiskTarget{{"状态目录", state}}
 	if data, err := paths.DataDir(); err == nil {
 		targets = append(targets, doctorDiskTarget{"数据目录", data})
 	}
-	if store, err := workspace.Open(); err == nil {
-		list, _ := store.List() // an unreadable store is reported by its own pages
-		for _, w := range list {
-			for _, r := range w.Roots {
-				targets = append(targets, doctorDiskTarget{"仓库", r.Path})
-			}
+	if loadRoots != nil {
+		for _, r := range loadRoots() {
+			targets = append(targets, doctorDiskTarget{"仓库", r})
 		}
 	}
 	return targets
@@ -1013,10 +1200,19 @@ func doctorLog(path string, now time.Time) doctorCheck {
 	var lastAt time.Time
 	reachedHourAgo := len(lines) < doctorLogLines
 	for _, line := range lines {
-		if m := doctorLogRFC3339.FindStringSubmatch(line); m != nil {
-			at, _ = time.Parse(time.RFC3339Nano, m[1])
-		} else if m := doctorLogStd.FindStringSubmatch(line); m != nil {
-			at, _ = time.ParseInLocation("2006/01/02 15:04:05", m[1], time.Local)
+		if len(line) >= 20 && line[0] >= '0' && line[0] <= '9' {
+			switch line[4] {
+			case '-':
+				if doctorLogRFC3339.MatchString(line) {
+					if sp := strings.IndexByte(line, ' '); sp > 0 {
+						at, _ = time.Parse(time.RFC3339Nano, line[:sp])
+					}
+				}
+			case '/':
+				if doctorLogStd.MatchString(line) {
+					at, _ = time.ParseInLocation("2006/01/02 15:04:05", line[:19], time.Local)
+				}
+			}
 		}
 		if at.IsZero() {
 			continue

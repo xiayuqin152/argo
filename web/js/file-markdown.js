@@ -9,6 +9,8 @@ import { copyText } from './clipboard.js';
 import { parseMarkdown, extractFrontmatter, frontmatterRows, headingSlug } from './markdown-model.js';
 import { highlight } from './highlight-model.js';
 
+const HL_CLASS = { kw: 'hl-kw', str: 'hl-str', num: 'hl-num', com: 'hl-com', tag: 'hl-tag', attr: 'hl-attr' };
+
 const inlineText = (nodes) => (nodes || []).map((n) => {
   if (n.type === 'text' || n.type === 'code') return n.text;
   if (n.children) return inlineText(n.children);
@@ -66,9 +68,21 @@ function renderBlocks(blocks, opts) {
 
 function codeBlock(b) {
   const copy = h('button.icon-btn.fmd-copy', { type: 'button', title: '复制代码', 'aria-label': '复制代码', onclick: () => copyText(b.text, '已复制代码') }, icon('copy'));
-  const code = h('code');
-  for (const tok of highlight(b.text, b.lang)) {
-    code.append(tok.c ? h('span', { class: 'hl-' + tok.c }, tok.t) : document.createTextNode(tok.t));
+  const code = document.createElement('code');
+  const useAppendChild = typeof code.appendChild === 'function';
+  const tokens = highlight(b.text, b.lang);
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    let node;
+    if (tok.c) {
+      node = document.createElement('span');
+      node.className = HL_CLASS[tok.c] || ('hl-' + tok.c);
+      node.textContent = tok.t;
+    } else {
+      node = document.createTextNode(tok.t);
+    }
+    if (useAppendChild) code.appendChild(node);
+    else code.append(node);
   }
   return h('div.fmd-code', h('div.fmd-code-head', h('span.fmd-lang', b.lang || '代码'), copy), h('pre', code));
 }

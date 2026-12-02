@@ -75,11 +75,13 @@ function fill(el) {
   el.replaceChildren(toggle, items || '');
 }
 
+export const refreshToolDrift = () => refresh();
+
 // toolDriftRow is the line under the switch of tool (an MCP server name).
-export function toolDriftRow(tool) {
+export function toolDriftRow(tool, { fetch = true } = {}) {
   const el = h('div.drift-row', { dataset: { tool }, hidden: true, role: 'group', 'aria-label': '按旧设置启动的 Agent' });
   rows.add(el);
   fill(el);
-  refresh();
+  if (fetch) refresh();
   return el;
 }

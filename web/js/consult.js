@@ -2,7 +2,7 @@
 // picked live Agents, then a regular main-area tab of their native answers.
 // The workspace record is written before delivery; reopening resumes reads,
 // never resends. No worktree, winner, automatic adoption or semantic comparison.
-import { h, icon, bus, cliLabel, morph } from './util.js';
+import { h, icon, bus, cliLabel, morph, memoChildren } from './util.js';
 import { apiFor } from './api.js';
 import { app, focusRef, stillFocused } from './state.js';
 import { registerPaneType, addPane, allPanes, revealPane, notePaneFocus, addPaneMenuItem, focusTerminal, closePane } from './terminals.js';
@@ -219,12 +219,37 @@ function createConsultPane(leaf, ctx) {
     return renderFileMarkdown(text, { linkTarget: () => null, onExternal: (href) => openExternal(href) });
   }
 
-  function replyAnswer(reply, heading = '') {
-    return h('div.consult-answer', { key: reply.id },
+  function existingAnswers() {
+    const map = new Map();
+    for (const recEl of mainEl.children) {
+      if (!recEl.classList?.contains('consult-record')) continue;
+      for (const part of recEl.children) {
+        if (!part.classList?.contains('consult-columns')) continue;
+        for (const col of part.children) {
+          for (const child of col.children || []) {
+            if (child.dataset?.answerKey) map.set(child.dataset.answerKey, child);
+            else if (child.classList?.contains('consult-previous')) {
+              for (const prev of child.children) {
+                if (prev.dataset?.answerKey) map.set(prev.dataset.answerKey, prev);
+              }
+            }
+          }
+        }
+      }
+    }
+    return map;
+  }
+
+  function replyAnswer(record, target, reply, heading = '', previousAnswers = null) {
+    const answerKey = JSON.stringify([record.id, target.run, reply.id]);
+    const waiting = !reply.answer && !reply.error ? (REPLY_LABEL[reply.status] || '等待回答') : '';
+    const signature = JSON.stringify([heading, reply.answer || '', reply.error || '', waiting]);
+    return memoChildren(h('div.consult-answer', { key: reply.id, dataset: { answerKey } }), previousAnswers?.get(answerKey), signature, () => [
       heading ? h('h4', heading) : null,
       reply.answer ? h('div.consult-markdown.md', ...answerNodes(reply.answer)) : null,
       reply.error ? h('p.consult-error', { role: 'alert' }, reply.error) : null,
-      !reply.answer && !reply.error ? h('p.consult-waiting', REPLY_LABEL[reply.status] || '等待回答') : null);
+      waiting ? h('p.consult-waiting', waiting) : null,
+    ]);
   }
 
   function followupNode(target) {
@@ -242,16 +267,16 @@ function createConsultPane(leaf, ctx) {
       confirmNode('followup', confirm?.agents || [], target.run));
   }
 
-  function columnNode(record, target) {
+  function columnNode(record, target, previousAnswers = null) {
     const latest = M.latestReply(target), previous = target.replies.slice(0, -1);
     const terminal = M.replyTerminal(latest.status);
     const card = agentOf(target.run);
     return h('article.consult-column', { key: target.run, dataset: { run: target.run, status: latest.status }, 'aria-label': `${target.name} 的会诊回答` },
       h('header.consult-column-head', h('div.consult-agent', h('strong', target.name), h('span.sub', `${cliLabel(card?.profile || target.engine)} · ${autonomyLabel(target.autonomy || '')}`)),
         h('span.consult-agent-reply-state', { dataset: { status: latest.status }, role: 'status' }, REPLY_LABEL[latest.status] || latest.status)),
-      previous.length ? h('details.consult-previous', { key: `previous-${target.run}` }, h('summary', `此前的回答与追问（${previous.length}）`), previous.map((r, i) => replyAnswer(r, r.question ? `追问：${r.question}` : `第 ${i + 1} 次回答`))) : null,
+      previous.length ? h('details.consult-previous', { key: `previous-${target.run}` }, h('summary', `此前的回答与追问（${previous.length}）`), previous.map((r, i) => replyAnswer(record, target, r, r.question ? `追问：${r.question}` : `第 ${i + 1} 次回答`, previousAnswers))) : null,
       latest.question ? h('div.consult-follow-question', `本次追问：${latest.question}`) : null,
-      replyAnswer(latest, previous.length ? '最新回答' : ''),
+      replyAnswer(record, target, latest, previous.length ? '最新回答' : '', previousAnswers),
       latest.status === 'queued' && card ? h('button.btn.sm', { type: 'button', onclick: () => openQueue(target.run) }, '查看排队') : null,
       (latest.status === 'timeout' || (latest.status === 'error' && !latest.answer)) ? h('button.btn.sm.consult-retry-read', { type: 'button', disabled: busy, onclick: () => retryRead(record, target, latest) }, '重试收集') : null,
       h('div.consult-column-actions',
@@ -262,13 +287,14 @@ function createConsultPane(leaf, ctx) {
 
   function recordNode(record) {
     const p = M.consultProgress(record);
+    const previousAnswers = existingAnswers();
     return h('div.consult-record', { key: record.id, dataset: { consult: record.id } },
       h('div.consult-record-head', h('div', h('h2', record.question), h('p.sub', `${whenText(record.created)} · ${record.targets.length} 位 Agent`)),
         h('button.btn.sm.consult-copy', { type: 'button', onclick: () => copyText(M.consultMarkdown(record), '已复制会诊结论') }, icon('copy'), '复制结论')),
       record.evidence ? h('details.consult-evidence-view', h('summary', '查看随问题发送的引用 / 证据'), h('pre', record.evidence)) : null,
       h('div.consult-progress', `已回答 ${p.answered}/${p.total}${p.pending ? ` · 等待 ${p.pending}` : ''}${p.failed ? ` · 失败/超时 ${p.failed}` : ''}`),
       h('p.consult-judgement', '结论原文并排展示；共识与分歧由你判断。首版不做自动语义比对，不选“胜者”，不自动采纳。'),
-      h('div.consult-columns', record.targets.map((t) => columnNode(record, t))));
+      h('div.consult-columns', record.targets.map((t) => columnNode(record, t, previousAnswers))));
   }
 
   function render() {

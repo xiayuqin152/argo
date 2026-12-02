@@ -267,9 +267,8 @@ func serve(o serveOptions, token string, supervisor int) error {
 	if err != nil {
 		return err
 	}
-	if err := pty.Ensure(); err != nil {
-		return err
-	}
+	cancelPTY := pty.PrepareObserve()
+	defer cancelPTY()
 	store, err := workspace.Open()
 	if err != nil {
 		return err
@@ -364,6 +363,9 @@ func serve(o serveOptions, token string, supervisor int) error {
 	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	defer cancelWait()
 	next := make(chan restartServe, 1)
 	go func() {
 		select {
@@ -371,20 +373,34 @@ func serve(o serveOptions, token string, supervisor int) error {
 		case r := <-upgraded:
 			next <- r
 		}
+		cancelWait()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		srv.Shutdown(ctx)
 		srv.Close() // WebSockets do not end on their own
 	}()
-	fmt.Printf("%s argo %s pid %d on http://127.0.0.1:%d (token in %s)\n", time.Now().Format(time.RFC3339), server.Version, os.Getpid(), o.port, o.tokenFile)
-	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
-		return err
+	if err := feats.ext.WaitReady(waitCtx); err == nil && waitCtx.Err() == nil {
+		fmt.Printf("%s argo %s pid %d on http://127.0.0.1:%d (token in %s)\n", time.Now().Format(time.RFC3339), server.Version, os.Getpid(), o.port, o.tokenFile)
+		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
 	}
 	select {
 	case r := <-next:
 		return &r // deferred cleanup runs, then serveCommand execs
 	default:
 		return nil
+	}
+}
+
+func startupPollInterval(elapsed time.Duration) time.Duration {
+	switch {
+	case elapsed < 500*time.Millisecond:
+		return 15 * time.Millisecond
+	case elapsed < 1500*time.Millisecond:
+		return 30 * time.Millisecond
+	default:
+		return 100 * time.Millisecond
 	}
 }
 
@@ -485,7 +501,16 @@ func startDaemon(o serveOptions, token string) error {
 	go func() { exited <- cmd.Wait() }()
 	// The supervisor gives serve's first start 15 s and then exits with
 	// the reason.
-	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+	started := time.Now()
+	deadline := started.Add(20 * time.Second)
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case err := <-exited:
+			return fmt.Errorf("argo serve 启动失败（%v）：%s", err, logTail(logPath))
+		case <-timer.C:
+		}
 		select {
 		case err := <-exited:
 			return fmt.Errorf("argo serve 启动失败（%v）：%s", err, logTail(logPath))
@@ -496,6 +521,15 @@ func startDaemon(o serveOptions, token string) error {
 			fmt.Printf("argo serve 已在后台运行（pid %d，端口 %d，看护进程 pid %d）\n", pid, o.port, cmd.Process.Pid)
 			return nil
 		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		wait := startupPollInterval(time.Since(started))
+		if wait > rem {
+			wait = rem
+		}
+		timer.Reset(wait)
 	}
 	return fmt.Errorf("argo serve（看护进程 pid %d）20 秒内没有响应；查看 argo logs", cmd.Process.Pid)
 }

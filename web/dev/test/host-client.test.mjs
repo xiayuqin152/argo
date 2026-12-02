@@ -437,3 +437,64 @@ test('a remote editor session is asked from the local router, never through a ho
   setHostDirectory([entry(B)]);
   await assert.rejects(client(A).editor(), (e) => e instanceof HostError && e.code === 'host_unknown');
 });
+
+test('HostScopedMap/HostScopedSet cache bound views while keeping live data and validating host IDs', () => {
+  reset();
+  const m = new HostScopedMap();
+  const mA1 = m.bound(A);
+  const mA2 = m.bound(A);
+  const mARef = m.bound({ hostID: A });
+  const mAChained = mA1.bound(A);
+  assert.equal(mA1, mA2);
+  assert.equal(mA1, mARef);
+  assert.equal(mA1, mAChained);
+  assert.equal(mA1.bound(B), m.bound(B));
+  assert.notEqual(mA1, m.bound(B));
+
+  mA1.set('k', 1);
+  assert.equal(mA2.get('k'), 1);
+  setActiveHost(A);
+  assert.equal(m.get('k'), 1);
+  m.delete('k');
+  assert.equal(mA1.has('k'), false);
+  mA1.set('k2', 2);
+  mA2.clear();
+  assert.equal(m.size, 0);
+  assert.throws(() => m.bound('bad/host'), code('host_missing'));
+  assert.throws(() => m.bound(null), code('host_missing'));
+
+  const s = new HostScopedSet();
+  const sA1 = s.bound(A);
+  const sA2 = s.bound(A);
+  assert.equal(sA1, sA2);
+  assert.equal(sA1, s.bound({ hostID: A }));
+  assert.equal(sA1.bound(B), s.bound(B));
+  sA1.add('v1');
+  assert.equal(sA2.has('v1'), true);
+  assert.equal(s.has('v1'), true);
+  s.clear();
+  assert.equal(sA1.size, 0);
+  assert.throws(() => s.bound(''), code('host_missing'));
+});
+
+test('HostClient route singletons, fragment registry blocking, and route-before-leaf error precedence', () => {
+  reset();
+  const cSelf = client(SELF_HOST);
+  const cRemote = client(A);
+  assert.equal(client(SELF_HOST), cSelf);
+  assert.equal(client(A), cRemote);
+  assert.equal(cSelf.route, client(MAC).route);
+  assert.ok(Object.isFrozen(cSelf.route));
+  assert.ok(Object.isFrozen(cRemote.route));
+  assert.equal(cRemote.route, client(B).route);
+  assert.throws(() => cSelf.path('/api/hosts#frag'), code('host_missing'));
+  assert.throws(() => cRemote.leafPath('/api/hosts#frag'), code('host_missing'));
+  assert.equal(cRemote.leafPath('/api/hostsfoo'), '/api/hostsfoo');
+
+  const ghost = '00000000-0000-0000-0000-0000000000fe';
+  assert.throws(() => client(ghost).path('/not-api'), code('host_unknown'));
+  assert.throws(() => client(ghost).leafPath('/api/hosts'), code('host_unknown'));
+  setHostDirectory([entry(A, { state: 'offline' })]);
+  assert.throws(() => client(A).path('/not-api'), code('host_offline'));
+  assert.throws(() => client(A).leafPath('/api/hosts'), code('host_offline'));
+});

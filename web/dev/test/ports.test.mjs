@@ -226,3 +226,26 @@ test('portItemModel faults render a bang segment instead of the count wording', 
   const queryError = portItemModel({ ports: [], channels: ch({ count: 0, visible: true, error: '读取失败', fault: true }) });
   assert.deepEqual(queryError.segments, [{ kind: 'channels', value: '!', fault: true }]);
 });
+
+test('length-prefixed signatures stay collision-free with delimiters and newlines', () => {
+  // Delimiters inside adjacent fields must not collide across field boundaries.
+  const a = portSignature([item({ process: 'a,b', terminal: 'c' })], null);
+  const b = portSignature([item({ process: 'a', terminal: 'b,c' })], null);
+  assert.notEqual(a, b);
+
+  // Delimiters and newlines in titles/errors must not collide with extra rows.
+  const oneWithDelim = portSignature([item({ title: 'dev|1:x;2,3\nnext' })], 'err:1|2');
+  const otherDelim = portSignature([item({ title: 'dev|1:x' })], 'err:1|2;2,3\nnext');
+  assert.notEqual(oneWithDelim, otherDelim);
+
+  // Channel fault names with delimiters must not collide with multiple faults.
+  const singleFault = portItemModel({
+    ports: [],
+    channels: ch({ count: 1, visible: true, faults: [{ name: 'a,ready;b', state: 'error' }] }),
+  }).signature;
+  const twoFaults = portItemModel({
+    ports: [],
+    channels: ch({ count: 1, visible: true, faults: [{ name: 'a', state: 'ready' }, { name: 'b', state: 'error' }] }),
+  }).signature;
+  assert.notEqual(singleFault, twoFaults);
+});

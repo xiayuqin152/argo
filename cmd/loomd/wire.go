@@ -120,7 +120,7 @@ type features struct {
 	drift *drift.Board
 }
 
-func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Service) (*features, error) {
+func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Service) (feats *features, retErr error) {
 	rv, err := review.New(store, exe)
 	if err != nil {
 		return nil, err
@@ -129,6 +129,12 @@ func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Servic
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if retErr != nil && ext != nil {
+			ext.Close()
+		}
+	}()
+	ext.StartAsync(context.Background())
 	activeExtMgr.Store(ext)
 	f := &features{control: control.NewServer(), ui: uibus.New(store), review: rv, heal: heal.New(), ext: ext, health: health.New()}
 	f.ui.Snapshot = f.health.Snapshot
@@ -226,9 +232,8 @@ func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Servic
 	}
 	// External extensions back MR review, domain cleanup, and optional routes;
 	// absent or disabled extensions leave every optional route returning 404.
-	if err := f.ext.Start(context.Background()); err != nil {
-		log.Printf("extmgr: start: %v", err)
-	}
+	// Daemons boot in parallel via ext.StartAsync above and are awaited before
+	// srv.Serve(ln) and by early host bridges.
 	rv.MR = f.ext.MRBackend()
 	f.ext.RegisterControl(f.control)
 	server.AddCapabilities(f.ext.Capabilities)
@@ -280,7 +285,7 @@ func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Servic
 	}
 	f.ide = ideSrv
 	if runtime.GOOS != "darwin" {
-		vs, err := vscode.New(vscode.Options{Roots: f.vscodeRoots, Index: lazyIndex{f}, Review: reviewMux, ExtCall: f.ext.VSCodeCall, ImagePath: f.images.CheckImage, Env: f.ext.VSCodeEnv(), OnSelection: f.onSelection,
+		vs, err := vscode.New(vscode.Options{Roots: f.vscodeRoots, Index: lazyIndex{f}, Review: reviewMux, ExtCall: f.ext.VSCodeCall, ImagePath: f.images.CheckImage, ExtraEnv: f.ext.VSCodeEnv, OnSelection: f.onSelection,
 			// WF-06: the review view refreshes from the server's one watch
 			// hub, and editor saves tell the Agent attribution what the user
 			// wrote.
@@ -562,12 +567,13 @@ func usageRuns(ws *workspace.Store) ([]usagestats.Run, error) {
 		if m.Demo || m.Profile.Engine == "" {
 			continue
 		}
-		sessions := []string{agentstore.CurrentSession(m)}
+		binding := providers.BindExplicit(m)
+		sessions := []string{binding.SessionID}
 		if m.RootSessionID != "" && m.RootSessionID != sessions[0] {
 			sessions = append(sessions, m.RootSessionID)
 		}
 		out = append(out, usagestats.Run{ID: m.ID, Workspace: m.WorkspaceID, CLI: m.Profile.Name, Engine: m.Profile.Engine, Sessions: sessions,
-			Title: model.OneLine(m.Title), Transcript: providers.BindExplicit(m).Transcript,
+			Title: model.OneLine(m.Title), Transcript: binding.Transcript,
 			Place: nametags.Place(rootsOf(m.WorkspaceID), m.CWD), Started: m.Created})
 	}
 	return out, nil
@@ -637,6 +643,22 @@ func (f *features) start(s *server.Server) error {
 	}
 	f.health.SetBase(s.BaseWarnings)
 	s.Health = f.health
+	if exe, err := paths.Executable(); err == nil {
+		snap := &loginenv.Snapshot{Shell: ptyd.LoginShell(), Exe: install.StablePath(exe)}
+		// The same snapshot gives serve's own process the login shell's PATH
+		// (loginpath.go): what it runs itself — CLI detection, checks, the
+		// children it starts — sees the rc directories without a restart. A
+		// snapshot an Agent launch or fetch.ShellEnv takes anyway updates the
+		// process PATH too, so the watcher only stats the rc files. Before
+		// auto/sched/usage start and before LoginEnv/ShellEnv are published:
+		// cached login PATH seeds synchronously and every capture applies.
+		startLoginPath(snap)
+		s.LoginEnv, s.LoginEnvLast = snap.Get, snap.Last
+		s.LoginEnvPeek = snap.Peek
+		// 「跟随开发机环境」 reads the login shell's proxies (FT158-02); the
+		// first snapshot is taken now instead of at the first Agent launch.
+		fetch.ShellEnv = snap.Last
+	}
 	f.auto.Start()
 	s.Sched = f.sched
 	s.TPS = f.tps
@@ -665,21 +687,6 @@ func (f *features) start(s *server.Server) error {
 			return filepath.Dir(adb)
 		}
 		return ""
-	}
-	if exe, err := paths.Executable(); err == nil {
-		snap := &loginenv.Snapshot{Shell: ptyd.LoginShell(), Exe: install.StablePath(exe)}
-		// The same snapshot gives serve's own process the login shell's PATH
-		// (loginpath.go): what it runs itself — CLI detection, checks, the
-		// children it starts — sees the rc directories without a restart. A
-		// snapshot an Agent launch or fetch.ShellEnv takes anyway updates the
-		// process PATH too, so the watcher only stats the rc files. Before
-		// LoginEnv/ShellEnv are published: every capture from here on applies.
-		startLoginPath(snap)
-		s.LoginEnv, s.LoginEnvLast = snap.Get, snap.Last
-		s.LoginEnvPeek = snap.Peek
-		// 「跟随开发机环境」 reads the login shell's proxies (FT158-02); the
-		// first snapshot is taken now instead of at the first Agent launch.
-		fetch.ShellEnv = snap.Last
 	}
 	s.TerminalEnv = func() []string {
 		env := f.channels.ManagedTerminalEnv()

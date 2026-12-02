@@ -206,6 +206,7 @@ func decodeIndex(root string, data []byte) (map[string]*fileData, error) {
 				d.err = errIncompatible
 			}
 			f.syms[k] = newEntry(name, cont, kind, int(line), int(col))
+			f.symBytes += uint64(len(name)+len(cont)) + symbolEstimateBytes
 		}
 		files[f.path] = f
 	}

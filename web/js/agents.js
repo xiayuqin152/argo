@@ -316,7 +316,13 @@ async function readWorkspaceAgents(wsId, runs, hostID) {
     return true;
   }
   cache.set(wsId, list);
-  for (const a of before) if (!list.some((x) => x.run === a.run)) autoLimitNotified.bound(hostID).delete(a.run);
+  if (before.length) {
+    const notified = autoLimitNotified.bound(hostID);
+    if (notified.size) {
+      const nextRuns = new Set(list.map((x) => x.run));
+      for (const a of before) if (!nextRuns.has(a.run)) notified.delete(a.run);
+    }
+  }
   for (const a of list) noteAutoResume(a);
   if (wsId === app.wsId) {
     app.agents = new HostScopedMap(undefined, list.map((a) => [a.run, a]));
@@ -539,7 +545,7 @@ function durationNode(m, siblings) {
   const d = memberDuration(m, siblings);
   if (!d) return null;
   const node = h('span.sub.member-dur' + (d.warn ? '.warn' : ''), { title: d.warn ? '比同一主 Agent 下已完成成员的中位用时长 3 倍以上' : '' }, d.text);
-  return d.since ? liveStatus(node, d.since, (t) => memberDuration(m, siblings, t)?.text || d.text) : node;
+  return d.since ? liveStatus(node, d.since, (t) => memberDuration(m, null, t)?.text || d.text) : node;
 }
 // foldText: a long plain text (a task's description) folded to TASK_LINES,
 // with 「展开全部」 and 「复制」; the open state stays with the pane (FT70-02).
@@ -770,13 +776,24 @@ function hasTextProgress(before = '', after = '') {
 }
 
 function hasNewProcessText(before, after) {
-  const retained = [...before];
-  for (const text of after) {
+  let k = 0;
+  while (k < before.length && k < after.length && before[k] === after[k]) k++;
+  if (k === after.length) return false;
+  const retained = before.slice(k);
+  for (let i = k; i < after.length; i++) {
+    const text = after[i];
     if (!text) continue;
     // 每个保留下来的旧步骤只消耗一次，避免删除/重排后的索引平移误报。
-    const index = retained.findIndex(old => old === text || old.includes(text));
-    if (index >= 0) retained.splice(index, 1);
-    else return true;
+    let matched = false;
+    for (let j = 0; j < retained.length; j++) {
+      const old = retained[j];
+      if (old && (old === text || old.includes(text))) {
+        retained[j] = null;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return true;
   }
   return false;
 }
@@ -1694,7 +1711,22 @@ function renderSessionView(p, body, { leadOnly = false, retainMember = false } =
     const list = h('div.agent-list', { key: 'member-list', role: 'list', 'aria-label': title, tabindex: '-1', dataset: { key: 'member-list' } });
     list._x = []; // fresh plan chips/member extensions, excluded from reuse
     let box = list, boxKey = null;
-    const siblings = ordered.slice(1);
+    let cachedDurationSiblings = null;
+    const durationSiblings = () => {
+      if (cachedDurationSiblings) return cachedDurationSiblings;
+      const done = [];
+      for (let i = 1; i < ordered.length; i++) {
+        const x = ordered[i];
+        if (x.status !== 'complete') continue;
+        const start = Date.parse(x.started || '');
+        const end = Date.parse(x.ended || '');
+        if (start > 0 && end > 0) done.push({ m: x, ms: end - start });
+      }
+      if (!done.length) return (cachedDurationSiblings = []);
+      done.sort((a, b) => a.ms - b.ms);
+      const mid = done.length >> 1;
+      return (cachedDurationSiblings = done.length % 2 ? [done[mid].m] : [done[mid - 1].m, done[mid].m]);
+    };
     ordered.forEach((m, idx) => {
       const group = idx > 0 ? memberGroups.map((fn) => fn(m, ordered, a, p)).find(Boolean) : null;
       if (!group) { box = list; boxKey = null; }
@@ -1716,7 +1748,7 @@ function renderSessionView(p, body, { leadOnly = false, retainMember = false } =
         onclick: () => p.openMember(m.id), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); p.openMember(m.id); } },
       }, statusEl(m.status, { sm: true, label: statusText(m.status) }), cliLogo(m.cli || a?.profile), h('span.nm', name),
         depthUnknown ? h('span.sub', '层级未记录') : null, h('span.sub', m.now || ''),
-        idx > 0 ? durationNode(m, siblings) : null,
+        idx > 0 ? durationNode(m, m.status === 'active' ? durationSiblings() : null) : null,
         pct === null ? null : h('span.sub.usage' + (mm.contextWarn ? '.warn' : ''), { style: { flex: 'none' }, title: usageText(m.usage) }, `上下文 ${pct}%`),
         isStuck(m) ? h('span.stuck', { title: m.stuck?.suspected ? stuckText(m.stuck, Date.now(), m.busy) : m.busy ? busyText(m.busy) : '' }, stuckLabel(m)) : null,
         changeCount(m) ? h('span.sub', { style: { flex: 'none' } }, `${changeCount(m)} 改动`) : null,

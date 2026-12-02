@@ -1,11 +1,15 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -451,5 +455,227 @@ func TestConditionalWakeSharedTarget(t *testing.T) {
 	items := e.s.wakes.list(source.ID)
 	if items[0].ID != exit.ID || items[0].Status != "observing" || items[1].ID != idle.ID || items[1].Condition.Outcome != "met" {
 		t.Fatalf("mixed conditions on one subscription: %+v", items)
+	}
+}
+
+func TestConditionWakeIdleFastPath(t *testing.T) {
+	// With nil PTY, any IPC call inside advanceConditions would panic.
+	// Idle fast-path returns nil immediately when there are no pending conditions.
+	h := &terminalWakes{s: &Server{}, path: filepath.Join(t.TempDir(), "wakes.json")}
+	if got := h.advanceConditions(time.Now()); got != nil {
+		t.Fatalf("empty store: got %v, want nil", got)
+	}
+	now := time.Now().UTC()
+	h.mu.Lock()
+	h.setItemsLocked([]terminalWake{
+		{ID: "w1", Terminal: "t1", Source: "wake", Status: "pending", NotBefore: now.Add(time.Hour)},
+		{ID: "c1", Terminal: "t1", Source: conditionSource, Status: "delivered", FinishedAt: now},
+		{ID: "c2", Terminal: "t1", Source: conditionSource, Status: "cancelled", FinishedAt: now},
+	}, false, now)
+	h.mu.Unlock()
+	if h.hasPendingCondition {
+		t.Fatalf("hasPendingCondition = true for non-pending items")
+	}
+	if got := h.advanceConditions(now); got != nil {
+		t.Fatalf("non-pending conditions: got %v, want nil", got)
+	}
+}
+
+func TestConditionWakeConcurrentCancelAndAddRace(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e, source, _, _ := conditionalFixture(t)
+	target1 := readTerm(t, e, source.WS, "echo R1; read x; exit 0")
+	waitScreen(t, e, target1, "R1")
+	target2 := readTerm(t, e, source.WS, "echo R2; read x; exit 0")
+	waitScreen(t, e, target2, "R2")
+
+	w1 := postCondition(t, e, source, target1, "exit", 3600000)
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for range 8 {
+			e.s.wakes.advanceConditions(time.Now())
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_ = e.s.wakes.cancel(source.ID, w1.ID)
+	}()
+	var w2 terminalWake
+	go func() {
+		defer wg.Done()
+		w2 = postCondition(t, e, source, target2, "exit", 3600000)
+	}()
+	wg.Wait()
+
+	// Cancelled wake must remain cancelled; concurrently added wake must still observe and resolve.
+	if err := e.s.PTY.Input(target2, []byte("done\n")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		e.s.wakes.advanceConditions(time.Now())
+		items := e.s.wakes.list(source.ID)
+		var got1, got2 terminalWake
+		for _, it := range items {
+			if it.ID == w1.ID {
+				got1 = it
+			}
+			if it.ID == w2.ID {
+				got2 = it
+			}
+		}
+		if got1.Status != "cancelled" {
+			t.Fatalf("cancelled wake resurrected: %+v", got1)
+		}
+		if got2.Status == "pending" && got2.Condition.Outcome == "met" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("concurrently added wake did not resolve: %+v", got2)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestConditionHubFiltersUnrelatedEventsAndReconnects(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "ptyd.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var (
+		subCount      atomic.Int32
+		targetGets    atomic.Int32
+		titleGets     atomic.Int32
+		unrelatedGets atomic.Int32
+		eventConn     = make(chan net.Conn, 4)
+		wg            sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer c.Close()
+				for {
+					_, data, err := ptyd.ReadFrame(c)
+					if err != nil {
+						return
+					}
+					var req ptyd.Request
+					if err := json.Unmarshal(data, &req); err != nil {
+						return
+					}
+					switch req.Op {
+					case "hello":
+						b, _ := json.Marshal(ptyd.Response{OK: true, Version: ptyd.Version, PID: os.Getpid(), DocEvents: true})
+						_ = ptyd.WriteFrame(c, ptyd.FrameJSON, b)
+					case "get":
+						switch req.ID {
+						case "tgt-1":
+							targetGets.Add(1)
+						case "title-term":
+							titleGets.Add(1)
+						default:
+							unrelatedGets.Add(1)
+						}
+						b, _ := json.Marshal(ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: req.ID, WS: "ws1", Alive: true}})
+						_ = ptyd.WriteFrame(c, ptyd.FrameJSON, b)
+					case "subscribe":
+						b, _ := json.Marshal(ptyd.Response{OK: true})
+						if err := ptyd.WriteFrame(c, ptyd.FrameJSON, b); err != nil {
+							return
+						}
+						subCount.Add(1)
+						eventConn <- c
+						// Hold connection open until test closes it or client disconnects.
+						buf := make([]byte, 1)
+						_, _ = c.Read(buf)
+						return
+					default:
+						b, _ := json.Marshal(ptyd.Response{OK: true})
+						_ = ptyd.WriteFrame(c, ptyd.FrameJSON, b)
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	client := &ptyd.Client{Socket: sock}
+	closeObs, err := client.Observe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeObs()
+	if !client.SupportsDocEvents() {
+		t.Fatal("fake ptyd did not advertise DocEvents")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Server{ctx: ctx, cancel: cancel, PTY: client}
+	s.agents = newAgentHub(s)
+	s.wakes = &terminalWakes{s: s, path: filepath.Join(t.TempDir(), "wakes.json")}
+	s.conditions = newConditionHub(s)
+
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		s.conditions.loop()
+	}()
+	t.Cleanup(func() {
+		cancel()
+		ln.Close()
+		<-loopDone
+		wg.Wait()
+	})
+
+	// 1. Wait for first subscribe connection even with !hasPending (DocEvents).
+	var conn1 net.Conn
+	select {
+	case conn1 = <-eventConn:
+	case <-time.After(2 * time.Second):
+		t.Fatal("conditionHub did not subscribe")
+	}
+
+	// Send herdr-app title event and unrelated PTY events while !hasPending.
+	for _, ev := range []ptyd.Event{
+		{Type: "title", Source: "herdr-app", ID: "title-term", Title: "New Title"},
+		{Type: "exit", ID: "unrelated-1"},
+		{Type: "exit", ID: "unrelated-2"},
+	} {
+		b, _ := json.Marshal(ev)
+		if err := ptyd.WriteFrame(conn1, ptyd.FrameJSON, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, "herdr-app title event applied", func() bool { return titleGets.Load() == 1 })
+	time.Sleep(50 * time.Millisecond)
+	if got := targetGets.Load() + unrelatedGets.Load(); got != 0 {
+		t.Fatalf("unrelated events triggered %d unexpected PTY Get probes", got)
+	}
+
+	// 2. Close events stream while !hasPending: inner loop MUST break so outer
+	// loop arms the 250ms subRetryAfter timer and reconnects.
+	_ = conn1.Close()
+	select {
+	case conn2 := <-eventConn:
+		defer conn2.Close()
+		if subCount.Load() < 2 {
+			t.Fatalf("expected reconnect subCount >= 2, got %d", subCount.Load())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("conditionHub did not reconnect after closed events channel with !hasPending")
 	}
 }

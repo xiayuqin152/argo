@@ -693,3 +693,57 @@ test('scheduleExpiry pauses while hidden and emits agents on visibility restore'
   assert.equal(timers.size, 1, 'reschedules expiry when page becomes visible');
   assert.deepEqual(emitted, [['agents', undefined]], 're-emits agents on visibility restore after paused expiry');
 });
+
+test('readWorkspaceAgents prunes only removed runs from autoLimitNotified', async () => {
+  const h = harness();
+  const notified = new Set(['keep', 'gone']);
+  h.context.autoLimitNotified = { bound: () => notified };
+  const first = h.refresh('w1');
+  h.requests.at(-1).resolve([{ run: 'keep', state: 'working' }, { run: 'gone', state: 'working' }]);
+  await first;
+  assert.deepEqual([...notified].sort(), ['gone', 'keep']);
+  const second = h.refresh('w1');
+  h.requests.at(-1).resolve([{ run: 'keep', state: 'done' }]);
+  await second;
+  assert.deepEqual([...notified], ['keep']);
+});
+
+test('hasNewProcessText preserves greedy prefix and tombstone matching', () => {
+  const start = source.indexOf('function hasNewProcessText(');
+  const end = source.indexOf('function memberContentMark(', start);
+  const fn = vm.runInNewContext(source.slice(start, end) + '\nhasNewProcessText', {});
+  assert.equal(fn(['a', 'b'], ['a', 'b']), false);
+  assert.equal(fn(['a', 'b', 'c'], ['a', 'b']), false);
+  assert.equal(fn(['a', 'b'], ['a', 'b', 'c']), true);
+  assert.equal(fn(['', 'alpha-beta', ''], ['', 'alpha', '']), false);
+  assert.equal(fn(['foo bar', 'baz'], ['baz', 'foo']), false);
+  assert.equal(fn(['dup'], ['dup', 'dup']), true, 'a single retained entry can only be consumed once');
+  assert.equal(fn(['dup', 'dup'], ['dup', 'dup']), false);
+  assert.equal(fn(['prefix', 'ab', 'a'], ['prefix', 'a', 'ab']), true, 'tombstoning preserves greedy first-match consumption order');
+  assert.equal(fn(['prefix', 'a', 'ab'], ['prefix', 'ab', 'a']), false);
+});
+
+test('durationNode ticks with null siblings without re-sorting', async () => {
+  const { memberDuration } = await import('../../js/agent-insight-model.js');
+  const calls = [];
+  const durationStart = source.indexOf('// FT70-01:');
+  const durationEnd = source.indexOf('// foldText:', durationStart);
+  const liveStart = source.indexOf('function liveStatus(');
+  const liveEnd = source.indexOf('\n}\n', liveStart) + 3;
+  const ctx = vm.createContext({
+    h: (_sel, _attrs, text) => ({ dataset: {}, textContent: text }),
+    memberDuration: (m, siblings, now) => { calls.push(siblings); return memberDuration(m, siblings, now); },
+  });
+  const durationNode = vm.runInContext(
+    source.slice(durationStart, durationEnd) + '\n' + source.slice(liveStart, liveEnd) + '\ndurationNode',
+    ctx,
+  );
+  const started = new Date(Date.now() - 10 * 60e3).toISOString();
+  const sibling = { status: 'complete', started: '2026-01-01T00:00:00Z', ended: '2026-01-01T00:01:00Z' };
+  const node = durationNode({ status: 'active', started }, [sibling]);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], [sibling]);
+  node._tick(Date.now() + 60e3);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1], null, '1s tick callback passes null siblings');
+});

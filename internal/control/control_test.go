@@ -1,6 +1,7 @@
 package control
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -473,5 +475,318 @@ func TestGateRequiresTheSameLiveProcess(t *testing.T) {
 	s.SetGate(func(int, *Request) error { child.Process.Kill(); child.Wait(); return nil })
 	if r := s.call(context.Background(), p, Request{Method: "mac.open"}); r.Code != CodeFailed || handled {
 		t.Fatalf("peer exited during gate: %+v, handled %v", r, handled)
+	}
+}
+
+func TestWireParityFalsyAndEmptyResultsAndParams(t *testing.T) {
+	s := startServer(t)
+	resultCases := []struct {
+		name string
+		val  any
+		want string
+	}{
+		{"nil", nil, `{"id":1,"result":null}`},
+		{"empty-string", "", `{"id":1,"result":""}`},
+		{"zero", 0, `{"id":1,"result":0}`},
+		{"false", false, `{"id":1,"result":false}`},
+		{"empty-slice", []string{}, `{"id":1,"result":[]}`},
+		{"empty-map", map[string]any{}, `{"id":1,"result":{}}`},
+	}
+	for _, tc := range resultCases {
+		tc := tc
+		s.Handle("res."+tc.name, func(context.Context, Request) (any, error) {
+			return tc.val, nil
+		})
+	}
+	path, err := SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	sc := bufio.NewScanner(conn)
+	for _, tc := range resultCases {
+		if _, err := fmt.Fprintf(conn, `{"id":1,"method":"res.%s"}`+"\n", tc.name); err != nil {
+			t.Fatal(err)
+		}
+		if !sc.Scan() {
+			t.Fatalf("%s: scan failed: %v", tc.name, sc.Err())
+		}
+		if got := sc.Text(); got != tc.want {
+			t.Errorf("result %s wire = %s, want %s", tc.name, got, tc.want)
+		}
+	}
+
+	// Verify CallStream client params wire parity (including falsy/empty values).
+	var gotParams string
+	s.Handle("rawparams", func(_ context.Context, req Request) (any, error) {
+		gotParams = string(req.Params)
+		return "ok", nil
+	})
+	paramCases := []struct {
+		name   string
+		params any
+		want   string
+	}{
+		{"nil", nil, ""},
+		{"empty-map", map[string]any{}, "{}"},
+		{"empty-slice", []int{}, "[]"},
+		{"empty-string", "", `""`},
+		{"zero", 0, "0"},
+		{"false", false, "false"},
+	}
+	for _, tc := range paramCases {
+		gotParams = "<unset>"
+		if err := Call(context.Background(), "rawparams", tc.params, nil); err != nil {
+			t.Fatalf("params %s: %v", tc.name, err)
+		}
+		if gotParams != tc.want {
+			t.Errorf("params %s received %q, want %q", tc.name, gotParams, tc.want)
+		}
+	}
+}
+
+func TestUnmarshalableResultRecoversOnSameConn(t *testing.T) {
+	s := startServer(t)
+	s.Handle("badres", func(context.Context, Request) (any, error) {
+		return func() {}, nil
+	})
+	path, err := SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	sc := bufio.NewScanner(conn)
+
+	// Request 1: unmarshalable result produces CodeFailed fallback without closing conn.
+	if _, err := conn.Write([]byte(`{"id":1,"method":"badres"}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !sc.Scan() {
+		t.Fatalf("scan 1: %v", sc.Err())
+	}
+	var resp1 Response
+	if err := json.Unmarshal(sc.Bytes(), &resp1); err != nil {
+		t.Fatal(err)
+	}
+	if resp1.ID != 1 || resp1.Code != CodeFailed || !strings.Contains(resp1.Error, "结果无法编码：") {
+		t.Fatalf("badres response = %+v", resp1)
+	}
+
+	// Request 2 on the SAME connection still succeeds.
+	if _, err := conn.Write([]byte(`{"id":2,"method":"echo","params":{"ok":true}}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !sc.Scan() {
+		t.Fatalf("scan 2 (connection closed prematurely?): %v", sc.Err())
+	}
+	var resp2 Response
+	if err := json.Unmarshal(sc.Bytes(), &resp2); err != nil {
+		t.Fatal(err)
+	}
+	if resp2.ID != 2 || resp2.Error != "" || len(resp2.Result) == 0 {
+		t.Fatalf("second call on same conn = %+v", resp2)
+	}
+}
+
+func TestUnmarshalableClientParams(t *testing.T) {
+	startServer(t)
+	err := Call(context.Background(), "echo", make(chan int), nil)
+	if err == nil {
+		t.Fatal("expected marshal error for chan params")
+	}
+	// Server remains healthy for subsequent calls.
+	var out map[string]any
+	if err := Call(context.Background(), "echo", map[string]any{"x": 1}, &out); err != nil {
+		t.Fatalf("subsequent call failed: %v", err)
+	}
+}
+
+func TestLargePayloadRoundTrip(t *testing.T) {
+	s := startServer(t)
+	s.Handle("big", func(_ context.Context, req Request) (any, error) {
+		var in struct {
+			Blob string `json:"blob"`
+		}
+		if err := json.Unmarshal(req.Params, &in); err != nil {
+			return nil, err
+		}
+		return map[string]string{"blob": in.Blob}, nil
+	})
+	blob := strings.Repeat("abcdefgh", 16<<10) // 128 KiB > 64 KiB
+	var out struct {
+		Blob string `json:"blob"`
+	}
+	if err := Call(context.Background(), "big", map[string]string{"blob": blob}, &out); err != nil {
+		t.Fatalf("large payload call: %v", err)
+	}
+	if out.Blob != blob {
+		t.Fatalf("large payload mismatch: len=%d want=%d", len(out.Blob), len(blob))
+	}
+}
+
+func TestCallStream100ChunksWithDerivedTimeoutRace(t *testing.T) {
+	s := startServer(t)
+	s.Handle("stream100", func(ctx context.Context, req Request) (any, error) {
+		for i := range 100 {
+			stream := "stdout"
+			if i%2 == 1 {
+				stream = "stderr"
+			}
+			// Derived timeout context exercises the context.AfterFunc branch under -race.
+			emitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := Emit(emitCtx, stream, []byte(fmt.Sprintf("chunk-%03d", i)))
+			cancel()
+			if err != nil {
+				return nil, err
+			}
+		}
+		return map[string]int{"count": 100}, nil
+	})
+
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			var received []Chunk
+			var out struct {
+				Count int `json:"count"`
+			}
+			err := CallStream(context.Background(), "stream100", nil, &out, func(c Chunk) error {
+				received = append(received, c)
+				return nil
+			})
+			if err != nil {
+				t.Errorf("worker %d: CallStream error: %v", worker, err)
+				return
+			}
+			if out.Count != 100 || len(received) != 100 {
+				t.Errorf("worker %d: count=%d received=%d, want 100", worker, out.Count, len(received))
+				return
+			}
+			for i, c := range received {
+				wantStream := "stdout"
+				if i%2 == 1 {
+					wantStream = "stderr"
+				}
+				if c.Seq != int64(i+1) || c.Stream != wantStream || string(c.Data) != fmt.Sprintf("chunk-%03d", i) {
+					t.Errorf("worker %d chunk %d: got %+v", worker, i, c)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestForgedIgnoredFieldsRejectedOnWire(t *testing.T) {
+	s := startServer(t)
+	type seen struct {
+		Peer    int    `json:"peer"`
+		Session string `json:"session"`
+		Agent   bool   `json:"agent"`
+		TaskRun string `json:"taskRun"`
+	}
+	s.Handle("inspect", func(_ context.Context, req Request) (any, error) {
+		return seen{
+			Peer:    req.Peer,
+			Session: req.Session,
+			Agent:   req.Agent,
+			TaskRun: req.TaskRun,
+		}, nil
+	})
+	path, err := SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte(`{"id":1,"method":"inspect","peer":999,"Peer":999,"session":"evil","Session":"evil","agent":true,"Agent":true,"taskRun":"evil","TaskRun":"evil"}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	sc := bufio.NewScanner(conn)
+	if !sc.Scan() {
+		t.Fatalf("scan: %v", sc.Err())
+	}
+	var resp Response
+	if err := json.Unmarshal(sc.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	var got seen
+	if err := json.Unmarshal(resp.Result, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Peer != os.Getpid() || got.Session != "" || got.Agent || got.TaskRun != "" {
+		t.Fatalf("forged json:\"-\" fields leaked through: %+v", got)
+	}
+}
+
+func BenchmarkCallRoundTrip(b *testing.B) {
+	state := b.TempDir()
+	b.Setenv("XDG_STATE_HOME", state)
+	s := NewServer()
+	s.Handle("ping", func(_ context.Context, req Request) (any, error) {
+		return map[string]any{"ok": true, "n": 1}, nil
+	})
+	path, err := SocketPath()
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := s.Listen(path); err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { s.Close() })
+	ctx := context.Background()
+	params := map[string]any{"a": 1}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		var out map[string]any
+		if err := Call(ctx, "ping", params, &out); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCallStream100Chunks(b *testing.B) {
+	state := b.TempDir()
+	b.Setenv("XDG_STATE_HOME", state)
+	s := NewServer()
+	payload := []byte(strings.Repeat("x", 256))
+	s.Handle("stream", func(ctx context.Context, req Request) (any, error) {
+		for range 100 {
+			if err := Emit(ctx, "stdout", payload); err != nil {
+				return nil, err
+			}
+		}
+		return "done", nil
+	})
+	path, err := SocketPath()
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := s.Listen(path); err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { s.Close() })
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		var out string
+		if err := CallStream(ctx, "stream", nil, &out, func(Chunk) error { return nil }); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

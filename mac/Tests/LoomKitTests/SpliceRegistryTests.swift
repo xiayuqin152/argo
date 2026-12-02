@@ -115,4 +115,75 @@ final class SpliceRegistryTests: XCTestCase {
         XCTAssertEqual(done.closed, 0, "a removed stream is not closed by the registry")
         XCTAssertEqual(registry.count, 0)
     }
+
+    func testSuspectGenerationTracksMonotonicOutagesAndResetsToZero() {
+        let registry = SpliceRegistry()
+        XCTAssertEqual(registry.activeSuspectGeneration, 0)
+        registry.markSuspect()
+        let gen1 = registry.activeSuspectGeneration
+        XCTAssertGreaterThan(gen1, 0)
+        registry.markSuspect()
+        XCTAssertEqual(registry.activeSuspectGeneration, gen1, "repeated drops in one outage keep the same generation")
+        registry.closeSuspect()
+        XCTAssertEqual(registry.activeSuspectGeneration, 0)
+
+        registry.markSuspect()
+        let gen2 = registry.activeSuspectGeneration
+        XCTAssertGreaterThan(gen2, gen1, "each new outage advances activeSuspectGeneration")
+        registry.closeAll()
+        XCTAssertEqual(registry.activeSuspectGeneration, 0)
+    }
+
+    func testCloseCallbacksRunUnlockedAndReentrantRemoveDoesNotDeadlock() {
+        let registry = SpliceRegistry()
+        let s1 = Stream(), s2 = Stream()
+        registry.add(s1) {
+            s1.close()
+            registry.remove(s1)
+        }
+        registry.add(s2) {
+            s2.close()
+            registry.remove(s2)
+        }
+        registry.markSuspect()
+        XCTAssertEqual(registry.closeSuspect(), 2)
+        XCTAssertEqual(s1.closed, 1)
+        XCTAssertEqual(s2.closed, 1)
+        XCTAssertEqual(registry.count, 0)
+    }
+
+    func testConcurrentActivityAndLifecycleAreThreadSafe() {
+        let registry = SpliceRegistry()
+        let streams = (0..<64).map { _ in Stream() }
+        let group = DispatchGroup()
+        let q1 = DispatchQueue(label: "test.splice.control")
+        let q2 = DispatchQueue(label: "test.splice.data", attributes: .concurrent)
+
+        for s in streams {
+            registry.add(s) { s.close() }
+        }
+        for round in 0..<20 {
+            group.enter()
+            q1.async {
+                registry.markSuspect()
+                if round % 2 == 1 {
+                    _ = registry.closeSuspect()
+                }
+                group.leave()
+            }
+            for s in streams {
+                group.enter()
+                q2.async {
+                    if registry.activeSuspectGeneration != 0 {
+                        registry.noteActivity(s)
+                    }
+                    group.leave()
+                }
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
+        registry.closeAll()
+        XCTAssertEqual(registry.count, 0)
+        XCTAssertEqual(registry.activeSuspectGeneration, 0)
+    }
 }

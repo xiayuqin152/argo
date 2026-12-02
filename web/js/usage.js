@@ -1,7 +1,8 @@
 // v1.22 Agent usage and 卡住检测 formatting. Pure functions only: no DOM, no
 // browser globals, so the web tests can load it under node.
 
-import { whenText } from './time-text.js';
+import * as timeText from './time-text.js';
+const whenText = (at, now) => timeText.whenText(at, now);
 
 // StuckAfter is the backend threshold for 「疑似卡住」 (10 minutes).
 export const STUCK_AFTER_SECONDS = 10 * 60;
@@ -57,8 +58,30 @@ export function limitOf(u, kind = 'five_hour') {
   return (u?.limits || []).find((l) => l.kind === kind) || null;
 }
 
+const DAY_CLOCK_CACHE_MAX = 256;
+let dayClockBucket = NaN;
+let dayClockZone = '';
+const dayClockCache = new Map();
+
 // dayClock is whenText with a ms now (「14:05」, 「明天 00:05」, 「11 月 9 日 08:03」).
-export const dayClock = (at, now = Date.now()) => whenText(at, new Date(now));
+export function dayClock(at, now = Date.now()) {
+  if (!Number.isFinite(now)) return whenText(at, new Date(now));
+  const key = typeof at === 'string' ? 's:' + at : typeof at === 'number' && Number.isFinite(at) ? 'n:' + at : null;
+  if (key === null) return whenText(at, new Date(now));
+  const bucket = Math.floor(now / 60_000);
+  const z = typeof timeText.userZone === 'function' ? timeText.userZone() : '';
+  if (bucket !== dayClockBucket || z !== dayClockZone) {
+    dayClockCache.clear();
+    dayClockBucket = bucket;
+    dayClockZone = z;
+  }
+  const cached = dayClockCache.get(key);
+  if (cached !== undefined) return cached;
+  const value = whenText(at, new Date(now));
+  if (dayClockCache.size >= DAY_CLOCK_CACHE_MAX) dayClockCache.clear();
+  dayClockCache.set(key, value);
+  return value;
+}
 
 export function limitResetText(limit, now = Date.now()) {
   const at = limit?.resetsAt ? dayClock(limit.resetsAt, now) : '';
@@ -213,8 +236,24 @@ export function quotaResetAt(u, now = Date.now()) {
 
 export function limitText(limit, { tooltip = false, now = Date.now() } = {}) {
   const percent = Number.isFinite(limit?.percent) ? `${Math.round(limit.percent)}%` : '—';
+  if (!tooltip && !(limit?.percent >= 100)) return percent;
   const reset = limitResetText(limit, now);
-  return percent + (reset && (tooltip || limit.percent >= 100) ? ` · ${reset}` : '');
+  return reset ? `${percent} · ${reset}` : percent;
+}
+
+function limitPair(limit, now) {
+  const percent = Number.isFinite(limit?.percent) ? `${Math.round(limit.percent)}%` : '—';
+  const reset = limitResetText(limit, now);
+  const title = reset ? `${percent} · ${reset}` : percent;
+  return { text: reset && limit.percent >= 100 ? title : percent, title };
+}
+
+function contextLevelOf(u, percent) {
+  // The backend compares exactly (level 1 over 80%, 2 from 95%: compaction is
+  // close); a rounded 80% may still be over 80. An older server without a
+  // level gets the same lines from the rounded percentage.
+  return (u?.level >= 2) || (percent !== null && percent >= 95) ? 'bad'
+    : (u?.level > 0) || (percent !== null && percent > 80) ? 'warn' : '';
 }
 
 const knownCount = (n) => (Number.isFinite(n) && n >= 0 ? n : null);
@@ -223,10 +262,14 @@ const knownCount = (n) => (Number.isFinite(n) && n >= 0 ? n : null);
 // context or compaction data: 「上下文 — · 压缩 —」 looked like a read failure
 // and squeezed the title (OR-020). Fields still unknown are omitted, not dashed.
 export function usageHead(u) {
-  const m = usageMetrics(u);
-  const context = m.context ? `${m.context}${m.window ? ' / ' + m.window : ''}` : '';
-  const parts = [context ? `上下文 ${context}` : '', m.compactions === null ? '' : `压缩 ${m.compactions}`].filter(Boolean);
-  return { text: parts.join(' · '), known: parts.length > 0, percent: m.percent, warn: m.contextWarn, level: m.contextLevel };
+  const percent = usagePercent(u);
+  const ctx = formatTokens(u?.context);
+  const win = formatTokens(u?.window);
+  const compactions = u ? knownCount(u.compactions) : null;
+  const level = contextLevelOf(u, percent);
+  const context = ctx ? `${ctx}${win ? ' / ' + win : ''}` : '';
+  const parts = [context ? `上下文 ${context}` : '', compactions === null ? '' : `压缩 ${compactions}`].filter(Boolean);
+  return { text: parts.join(' · '), known: parts.length > 0, percent, warn: !!level, level };
 }
 
 // usageMetrics fills every field the card shows; null means "not reported",
@@ -234,18 +277,17 @@ export function usageHead(u) {
 // occupancy; telemetry counters describe accumulated consumption since the
 // session started and are kept separate.
 export function usageMetrics(u) {
+  const now = Date.now();
   const percent = usagePercent(u);
   const cache = u?.cache || null;
   const five = limitOf(u, 'five_hour');
   const seven = limitOf(u, 'seven_day');
+  const fivePair = limitPair(five, now);
+  const sevenPair = limitPair(seven, now);
   const tel = u?.telemetry && typeof u.telemetry === 'object' ? u.telemetry : null;
   // Codex fills both from its token_count totals and reports no cache expiry (FT48-01).
   const codex = u?.source === 'codex';
-  // The backend compares exactly (level 1 over 80%, 2 from 95%: compaction is
-  // close); a rounded 80% may still be over 80. An older server without a
-  // level gets the same lines from the rounded percentage.
-  const contextLevel = (u?.level >= 2) || (percent !== null && percent >= 95) ? 'bad'
-    : (u?.level > 0) || (percent !== null && percent > 80) ? 'warn' : '';
+  const contextLevel = contextLevelOf(u, percent);
   return {
     // The current native model as the CLI names it; null when not reported.
     model: typeof u?.model === 'string' && u.model ? u.model : null,
@@ -271,12 +313,12 @@ export function usageMetrics(u) {
     missingWhy: codex ? 'Codex 的会话记录里没有这一项' : '还没有收到这一项的数据',
     fiveHour: five && Number.isFinite(five.percent) ? Math.round(five.percent) : null,
     fiveHourWarn: !!five && Number.isFinite(five.percent) && five.percent > 80,
-    fiveHourText: limitText(five),
-    fiveHourTitle: limitText(five, { tooltip: true }),
+    fiveHourText: fivePair.text,
+    fiveHourTitle: fivePair.title,
     sevenDay: seven && Number.isFinite(seven.percent) ? Math.round(seven.percent) : null,
     sevenDayWarn: !!seven && Number.isFinite(seven.percent) && seven.percent > 80,
-    sevenDayText: limitText(seven),
-    sevenDayTitle: limitText(seven, { tooltip: true }),
+    sevenDayText: sevenPair.text,
+    sevenDayTitle: sevenPair.title,
     consumption: tel ? {
       requests: knownCount(tel.requests),
       input: knownCount(tel.inputTokens),
@@ -292,12 +334,18 @@ export const countText = (n) => (n === null || n === undefined ? '—' : n === 0
 // usageText is the one-line summary used in titles and labels. It names the
 // context occupancy explicitly so it is not confused with cumulative spend.
 export function usageText(u) {
-  const m = usageMetrics(u);
+  const percent = usagePercent(u);
+  const context = formatTokens(u?.context);
+  const window = formatTokens(u?.window);
+  const compactions = u ? knownCount(u.compactions) : null;
+  const cache = u?.cache || null;
+  const cacheHit = cache && Number.isFinite(cache.hitRatio) && cache.hitRatio >= 0 ? Math.round(cache.hitRatio * 100) : null;
+  const fiveHourText = limitText(limitOf(u, 'five_hour'));
   const parts = [
-    m.percent !== null ? `上下文占用 ${m.context || '—'}/${m.window || '—'}（${m.percent}%）` : m.context ? `上下文占用 ${m.context}` : '上下文占用 —',
-    `压缩 ${m.compactions === null ? '—' : m.compactions} 次`,
-    `缓存命中 ${m.cacheHit === null ? '—' : m.cacheHit + '%'}`,
-    `5 小时额度 ${m.fiveHourText}`,
+    percent !== null ? `上下文占用 ${context || '—'}/${window || '—'}（${percent}%）` : context ? `上下文占用 ${context}` : '上下文占用 —',
+    `压缩 ${compactions === null ? '—' : compactions} 次`,
+    `缓存命中 ${cacheHit === null ? '—' : cacheHit + '%'}`,
+    `5 小时额度 ${fiveHourText}`,
   ];
   return parts.join(' · ');
 }

@@ -196,6 +196,10 @@ func Scan(in Input) Report {
 	r := Report{Files: []File{}}
 	seen := map[string]bool{}
 	projects := 0
+	var lossCache pathLossCache
+	if login != nil {
+		lossCache = pathLossCache{loginPath: login["PATH"], extraTools: in.Tools}
+	}
 	// admit counts a project file that goes into the report: a machine with many
 	// worktrees of one repository has the same file in each.
 	admit := func(scope string) bool {
@@ -209,19 +213,32 @@ func Scan(in Input) Report {
 		return true
 	}
 	read := func(f format, path, scope string) {
+		if seen[path] {
+			return
+		}
+		fp, err := os.Open(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			seen[path] = true
+			return
+		}
+		if fp != nil {
+			defer fp.Close()
+		}
 		key := path
-		if real, err := filepath.EvalSymlinks(path); err == nil {
+		if real, symErr := filepath.EvalSymlinks(path); symErr == nil {
 			key = real
 		}
 		if seen[key] {
+			seen[path] = true
 			return
 		}
+		seen[path] = true
 		seen[key] = true
-		env, err := readEnv(f, path)
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			return
-		case err != nil:
+		var env map[string]string
+		if err == nil {
+			env, err = readEnvFile(f, fp)
+		}
+		if err != nil {
 			if admit(scope) {
 				r.Unread = append(r.Unread, Unread{Path: path, Tool: f.tool, Reason: err.Error()})
 			}
@@ -231,16 +248,23 @@ func Scan(in Input) Report {
 		var keys []string
 		for k, v := range env {
 			if refSyntax.MatchString(v) {
+				if scope == "project" && projects >= MaxProjectFiles {
+					admit(scope)
+					return
+				}
 				keys = append(keys, k)
 			}
 		}
 		if len(keys) == 0 {
 			return
 		}
+		if !admit(scope) {
+			return
+		}
 		slices.Sort(keys)
 		file := File{Path: path, Tool: f.tool, Scope: scope, Keys: keys}
 		if value, ok := env["PATH"]; ok && refSyntax.MatchString(value) && login != nil {
-			file.PATH = pathLoss(value, login["PATH"], slices.Concat(CommonTools, in.Tools))
+			file.PATH = lossCache.compute(value)
 			if scope == "user" {
 				if _, err := expand(value, login); err != nil {
 					file.Why = err.Error()
@@ -251,9 +275,7 @@ func Scan(in Input) Report {
 		} else if ok && scope == "user" && refSyntax.MatchString(value) {
 			file.Why = "读不到登录 shell 的环境，无法展开"
 		}
-		if admit(scope) {
-			r.Files = append(r.Files, file)
-		}
+		r.Files = append(r.Files, file)
 	}
 	for _, f := range formats {
 		for _, home := range in.homes(f) {
@@ -284,11 +306,11 @@ func environ(env []string) map[string]string {
 	return m
 }
 
-// readEnv returns the string values of the file's env table. A missing file
-// is fs.ErrNotExist; a file that does not parse is an error (Claude Code
-// ignores it as a whole, Codex refuses to start).
-func readEnv(f format, path string) (map[string]string, error) {
-	b, err := readFile(path)
+// readEnvFile returns the string values of the file's env table. A file that
+// does not parse is an error (Claude Code ignores it as a whole, Codex refuses
+// to start).
+func readEnvFile(f format, fp *os.File) (map[string]string, error) {
+	b, err := readOpenFile(fp)
 	if err != nil {
 		return nil, err
 	}
@@ -339,6 +361,10 @@ func readFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+	return readOpenFile(f)
+}
+
+func readOpenFile(f *os.File) ([]byte, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -352,10 +378,54 @@ func readFile(path string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(f, maxFile+1))
 }
 
-// pathLoss lists the tools the login PATH finds and the literal value does
-// not. Only absolute entries count: a "$PATH" or "~/bin" entry is a relative
-// path for Claude Code's process, whichever directory it runs in.
-func pathLoss(value, loginPath string, tools []string) *PathLoss {
+type loginTool struct {
+	name string
+	dir  string
+}
+
+// pathLossCache deduplicates CommonTools + Input.Tools once per Scan, resolves
+// each tool against loginPath lazily on the first PATH finding, and memoizes
+// PathLoss by effective absolute PATH string.
+type pathLossCache struct {
+	loginPath   string
+	extraTools  []string
+	init        bool
+	loginTools  []loginTool
+	byEffective map[string]*PathLoss
+}
+
+func (c *pathLossCache) ensureInit() {
+	if c.init {
+		return
+	}
+	c.init = true
+	seen := make(map[string]struct{}, len(CommonTools)+len(c.extraTools))
+	add := func(tools []string) {
+		for _, t := range tools {
+			if _, dup := seen[t]; dup {
+				continue
+			}
+			seen[t] = struct{}{}
+			if at := hostenv.LookPath(t, c.loginPath); at != "" {
+				c.loginTools = append(c.loginTools, loginTool{name: t, dir: filepath.Dir(at)})
+			}
+		}
+	}
+	add(CommonTools)
+	add(c.extraTools)
+}
+
+func clonePathLoss(loss *PathLoss) *PathLoss {
+	return &PathLoss{
+		Tools:   slices.Clone(loss.Tools),
+		Missing: slices.Clone(loss.Missing),
+	}
+}
+
+// compute lists the tools the login PATH finds and the literal value does not.
+// Only absolute entries count: a "$PATH" or "~/bin" entry is a relative path
+// for Claude Code's process, whichever directory it runs in.
+func (c *pathLossCache) compute(value string) *PathLoss {
 	var abs []string
 	for _, d := range filepath.SplitList(value) {
 		if filepath.IsAbs(d) {
@@ -363,21 +433,25 @@ func pathLoss(value, loginPath string, tools []string) *PathLoss {
 		}
 	}
 	effective := strings.Join(abs, string(filepath.ListSeparator))
+	if cached, ok := c.byEffective[effective]; ok {
+		return clonePathLoss(cached)
+	}
+	c.ensureInit()
 	loss := &PathLoss{Tools: []string{}, Missing: []string{}}
-	for _, t := range tools {
-		if slices.Contains(loss.Tools, t) {
+	for _, lt := range c.loginTools {
+		if hostenv.LookPath(lt.name, effective) != "" {
 			continue
 		}
-		at := hostenv.LookPath(t, loginPath)
-		if at == "" || hostenv.LookPath(t, effective) != "" {
-			continue
-		}
-		loss.Tools = append(loss.Tools, t)
-		if dir := filepath.Dir(at); !slices.Contains(loss.Missing, dir) {
-			loss.Missing = append(loss.Missing, dir)
+		loss.Tools = append(loss.Tools, lt.name)
+		if !slices.Contains(loss.Missing, lt.dir) {
+			loss.Missing = append(loss.Missing, lt.dir)
 		}
 	}
-	return loss
+	if c.byEffective == nil {
+		c.byEffective = map[string]*PathLoss{}
+	}
+	c.byEffective[effective] = loss
+	return clonePathLoss(loss)
 }
 
 // expand replaces the $NAME and ${NAME} references and the leading "~" of a

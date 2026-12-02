@@ -23,4 +23,50 @@ final class BrowserScreenshotWiringTests: XCTestCase {
         let reply = try XCTUnwrap(after.range(of: "BrowserScreenshotEncoding.reply("))
         XCTAssertTrue(gate.lowerBound < reply.lowerBound, "the gate is checked again before the reply is built or anything is copied")
     }
+
+    func testFocusedTargetDefersAllTargetsAndExcludesMain() throws {
+        let source = try LoomSource.read("BrowserAutomation.swift")
+        let body = try LoomSource.slice(source, from: "private func focusedTarget(", to: "private func commitWrite(")
+        let focus = try XCTUnwrap(body.range(of: "historyFocus(key)"), "historyFocus runs before allTargets")
+        let all = try XCTUnwrap(body.range(of: "f.allTargets()"))
+        XCTAssertTrue(focus.lowerBound < all.lowerBound, "allTargets is deferred until a child frame is focused")
+        XCTAssertTrue(body.contains("$0 != .main"), "exclude .main without dropping same-origin local iframes")
+        XCTAssertFalse(body.contains("!$0.isMain"), "same-origin local iframes also have isMain == true")
+        XCTAssertTrue(body.contains("candidatesByPath"))
+        XCTAssertTrue(body.contains("withThrowingTaskGroup"))
+        XCTAssertTrue(body.contains("catch is BrowserFrameStale"))
+    }
+
+    func testPDFRepagesAndEncodesOffTheMainActorAndChecksTheGate() throws {
+        let source = try LoomSource.read("BrowserAutomation.swift")
+        let body = try LoomSource.slice(source, from: "private func pdf(", to: "private func paperSize(")
+        XCTAssertTrue(body.contains("\"%PDF-\".utf8"))
+        XCTAssertFalse(body.contains("Array(\"%PDF-\".utf8)"))
+        let webPDF = try XCTUnwrap(body.range(of: "view.pdf(configuration: config)"))
+        let detached = try XCTUnwrap(body.range(of: "Task.detached"), "PDF repage and base64 run in a detached task")
+        let value = try XCTUnwrap(body.range(of: "}.value", range: detached.upperBound..<body.endIndex))
+        let midGate = try XCTUnwrap(body.range(of: "try check(view)", range: webPDF.upperBound..<detached.lowerBound),
+                                    "check gate after view.pdf before spawning detached work")
+        XCTAssertTrue(webPDF.upperBound <= midGate.lowerBound && midGate.upperBound <= detached.lowerBound)
+        let inside = body[detached.lowerBound..<value.lowerBound]
+        XCTAssertTrue(inside.contains("BrowserAutomation.repage("))
+        XCTAssertTrue(inside.contains("BrowserFrames.maxScreenshot"))
+        XCTAssertTrue(inside.contains("base64EncodedString()"))
+        let after = String(body[value.upperBound...])
+        let postGate = try XCTUnwrap(after.range(of: "try check(view)"), "recheck gate after detached PDF work")
+        let ret = try XCTUnwrap(after.range(of: "return ["))
+        XCTAssertTrue(postGate.lowerBound < ret.lowerBound)
+        XCTAssertTrue(source.contains("nonisolated private static func repage("),
+                      "repage must be nonisolated so Task.detached runs off @MainActor")
+    }
+
+    func testClickGuardsLoopbackRefusalPolling() throws {
+        let source = try LoomSource.read("BrowserAutomation.swift")
+        XCTAssertTrue(source.contains("private static let loopbackProbeURL = URL(string: \"http://127.0.0.1\")!"))
+        let body = try LoomSource.slice(source, from: "case \"click\", \"hover\":", to: "case \"fill\":")
+        let mark = try XCTUnwrap(body.range(of: "let mark = tabs.loopbackRefusalMark"))
+        let guardPoll = try XCTUnwrap(body.range(of: "if tabs.loopbackRefusalMessage(for: Self.loopbackProbeURL) != nil"))
+        let take = try XCTUnwrap(body.range(of: "tabs.takeLoopbackRefusal(after: mark)"))
+        XCTAssertTrue(mark.lowerBound < guardPoll.lowerBound && guardPoll.lowerBound < take.lowerBound)
+    }
 }

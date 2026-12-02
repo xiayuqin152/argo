@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
+        LocalRuntimeCenter.shared.prewarm()
         // feat/custom-shortcuts: the menu reads the persisted user overrides
         // so its key equivalents match the page before the page re-sends them.
         NSApp.mainMenu = MainMenu.build(overrides: ShortcutOverrideStore.shared.overrides)

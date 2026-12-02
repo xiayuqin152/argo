@@ -615,3 +615,97 @@ func TestNewDiscardsSkipsHistory(t *testing.T) {
 		t.Fatalf("reported twice: %v", got)
 	}
 }
+
+func TestCheckoutWatchNewDiscardsRevGate(t *testing.T) {
+	var w checkoutWatch
+	now := time.Now()
+	step := func(d time.Duration, text string) model.Entry {
+		return model.Entry{Time: now.Add(d), Role: "step", Text: text}
+	}
+	agents := []model.Agent{{Steps: []model.Entry{step(-time.Hour, "撤销改动 ."), step(-time.Minute, "跑测试")}}}
+	if got := w.newDiscardsRev("r", "rev1", agents); len(got) != 0 {
+		t.Fatalf("history reported: %v", got)
+	}
+	// Append a discard step, but keep the same revision: stepRev gate must skip scanning.
+	agents[0].Steps = append(agents[0].Steps, step(0, "撤销改动 a.go"))
+	if got := w.newDiscardsRev("r", "rev1", agents); len(got) != 0 {
+		t.Fatalf("unchanged revision should skip scan, got: %v", got)
+	}
+	// Revision change re-scans and reports the new discard step.
+	if got := w.newDiscardsRev("r", "rev2", agents); len(got) != 1 || got[0].Text != "撤销改动 a.go" {
+		t.Fatalf("revision change scan = %v, want 1 discard step", got)
+	}
+	// Empty revision always scans and clears cached stepRev.
+	agents[0].Steps = append(agents[0].Steps, step(time.Second, "撤销改动 b.go"))
+	if got := w.newDiscardsRev("r", "", agents); len(got) != 1 || got[0].Text != "撤销改动 b.go" {
+		t.Fatalf("empty revision scan = %v, want 1 discard step", got)
+	}
+	w.mu.Lock()
+	_, hasRev := w.stepRev["r"]
+	w.mu.Unlock()
+	if hasRev {
+		t.Fatal("empty revision must clear w.stepRev[run]")
+	}
+	// Since stepRev was cleared, passing "rev2" again re-scans and sees a new step.
+	agents[0].Steps = append(agents[0].Steps, step(2*time.Second, "撤销改动 c.go"))
+	if got := w.newDiscardsRev("r", "rev2", agents); len(got) != 1 || got[0].Text != "撤销改动 c.go" {
+		t.Fatalf("post-empty rev2 scan = %v, want 1 discard step", got)
+	}
+	// forget prunes stepRev.
+	w.forget(map[string]bool{})
+	w.mu.Lock()
+	remaining := len(w.stepRev)
+	w.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("forget left %d stepRev entries", remaining)
+	}
+}
+
+func TestDiscardStateConcurrentAndErrorPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	gitAt(t, dir, now.Add(-time.Hour), "init", "-q", "-b", "main")
+	for _, f := range []string{"clean.go", "dirty.go", "committed.go"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("base\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitAt(t, dir, now.Add(-time.Hour), "add", "-A")
+	gitAt(t, dir, now.Add(-time.Hour), "commit", "-qm", "base")
+	if err := os.WriteFile(filepath.Join(dir, "committed.go"), []byte("newer\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitAt(t, dir, now.Add(-5*time.Minute), "commit", "-qm", "touch committed", "--", "committed.go")
+	if err := os.WriteFile(filepath.Join(dir, "dirty.go"), []byte("modified\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "untracked.go"), []byte("new\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	dirty, tracked, committed, err := discardState(context.Background(), dir, now.Add(-10*time.Minute), []string{"clean.go", "dirty.go", "committed.go", "untracked.go"})
+	if err != nil {
+		t.Fatalf("discardState: %v", err)
+	}
+	if dirty["clean.go"] || !dirty["dirty.go"] || !dirty["untracked.go"] || dirty["committed.go"] {
+		t.Fatalf("dirty = %+v", dirty)
+	}
+	if !tracked["clean.go"] || !tracked["dirty.go"] || !tracked["committed.go"] || tracked["untracked.go"] {
+		t.Fatalf("tracked = %+v", tracked)
+	}
+	if committed["committed.go"].IsZero() || !committed["clean.go"].IsZero() {
+		t.Fatalf("committed = %+v", committed)
+	}
+
+	// Error precedence: root-cause error from committedSince must not be masked by sibling cancellation.
+	real := committedSince
+	rootErr := errors.New("root cause git log failure")
+	committedSince = func(ctx context.Context, top, sha string, since time.Time, files []string) (map[string]time.Time, error) {
+		return nil, rootErr
+	}
+	t.Cleanup(func() { committedSince = real })
+	_, _, _, err = discardState(context.Background(), dir, now.Add(-10*time.Minute), []string{"clean.go"})
+	if !errors.Is(err, rootErr) {
+		t.Fatalf("discardState error = %v, want %v", err, rootErr)
+	}
+}

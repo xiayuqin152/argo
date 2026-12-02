@@ -86,6 +86,8 @@ const MAX_WORKSPACES = 200;
 const MAX_DEPTH = 24;
 const MAX_ARRAY = 10000;
 const MAX_STRING = 8192;
+const WS_ID_RE = /^[A-Za-z0-9_-]{1,200}$/;
+const utf8Encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
 const UI_KEYS = new Set([
   'ctx', 'contexts', 'sizes', 'codeHidden', 'codeFocused', 'codeFocusRestore', 'sidebarHidden', 'selected', 'moreOpen',
   'moreTouched', 'collapsed', 'follow', 'browser', 'wsCollapsed', 'editorState', 'editorTabs', 'floatingTerminal',
@@ -171,7 +173,7 @@ export function sanitizeEditorTabs(raw) {
   const tabs = [], ids = new Set();
   for (const t of raw.tabs) {
     if (tabs.length >= MAX_EDITOR_TABS) break;
-    if (!t || typeof t.id !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(t.id) || ids.has(t.id)
+    if (!t || typeof t.id !== 'string' || !WS_ID_RE.test(t.id) || ids.has(t.id)
       || typeof t.title !== 'string' || !t.title.trim() || t.title.length > 200 || /[\x00-\x1f\x7f]/.test(t.title)
       || typeof t.context !== 'string' || !t.context || t.context.length > MAX_STRING || /[\x00-\x1f\x7f]/.test(t.context)
       || !Array.isArray(t.roots) || !t.roots.length || t.roots.length > MAX_ARRAY
@@ -206,19 +208,20 @@ function cloneValue(value, depth = 0) {
   if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
   if (typeof value === 'string') return value.length <= MAX_STRING ? value : undefined;
   if (Array.isArray(value)) {
-    if (value.length > MAX_ARRAY) return undefined;
+    const len = value.length;
+    if (len > MAX_ARRAY) return undefined;
     const out = [];
-    for (const v of value) {
-      const c = cloneValue(v, depth + 1);
+    for (let i = 0; i < len; i++) {
+      const c = cloneValue(value[i], depth + 1);
       if (c !== undefined) out.push(c);
     }
     return out;
   }
   if (typeof value === 'object') {
     const out = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (typeof k !== 'string' || SENSITIVE.has(k.toLowerCase())) continue;
-      const c = cloneValue(v, depth + 1);
+    for (const k in value) {
+      if (!Object.hasOwn(value, k) || SENSITIVE.has(k.toLowerCase())) continue;
+      const c = cloneValue(value[k], depth + 1);
       if (c !== undefined) out[k] = c;
     }
     return out;
@@ -280,7 +283,7 @@ export function parseNativeLayout(raw, hostID) {
   let count = 0;
   for (const [ws, rec] of Object.entries(input)) {
     if (count >= MAX_WORKSPACES) break;
-    if (typeof ws !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(ws) || !rec || typeof rec !== 'object' || Array.isArray(rec)) continue;
+    if (typeof ws !== 'string' || !WS_ID_RE.test(ws) || !rec || typeof rec !== 'object' || Array.isArray(rec)) continue;
     if (!Number.isFinite(rec.savedAt)) continue;
     const ui = sanitizeUi(rec.ui);
     if (!ui) continue;
@@ -296,12 +299,26 @@ export function parseNativeLayout(raw, hostID) {
   };
 }
 
+function snapshotFitsBytes(snapshot) {
+  let json;
+  try { json = JSON.stringify(snapshot); } catch { return false; }
+  if (typeof json !== 'string') return true;
+  if (json.length * 3 <= MAX_LAYOUT_BYTES) return true;
+  if (json.length > MAX_LAYOUT_BYTES) return false;
+  if (!utf8Encoder) return false;
+  return utf8Encoder.encode(json).length <= MAX_LAYOUT_BYTES;
+}
+
 export function makeNativeLayout({ hostID, lastWs, workspaces, savedAt }) {
   const records = {};
-  for (const [ws, rec] of Object.entries(workspaces || {})) {
-    if (!/^[A-Za-z0-9_-]{1,200}$/.test(ws)) return null;
-    const one = snapshotWorkspace(rec?.ui, rec?.savedAt);
-    if (one) records[ws] = one;
+  if (workspaces && typeof workspaces === 'object') {
+    for (const ws in workspaces) {
+      if (!Object.hasOwn(workspaces, ws)) continue;
+      if (!WS_ID_RE.test(ws)) return null;
+      const rec = workspaces[ws];
+      const one = snapshotWorkspace(rec?.ui, rec?.savedAt);
+      if (one) records[ws] = one;
+    }
   }
   const snapshot = {
     version: LAYOUT_VERSION,
@@ -310,11 +327,15 @@ export function makeNativeLayout({ hostID, lastWs, workspaces, savedAt }) {
     lastWs: typeof lastWs === 'string' && lastWs ? lastWs : null,
     workspaces: records,
   };
-  return snapshotJsonBytes(snapshot) <= MAX_LAYOUT_BYTES ? snapshot : null;
+  return snapshotFitsBytes(snapshot) ? snapshot : null;
 }
 
 export function snapshotJsonBytes(snapshot) {
-  try { return new TextEncoder().encode(JSON.stringify(snapshot)).length; } catch { return Infinity; }
+  let json;
+  try { json = JSON.stringify(snapshot); } catch { return Infinity; }
+  if (typeof json !== 'string') return 0;
+  if (!utf8Encoder) return Infinity;
+  return utf8Encoder.encode(json).length;
 }
 
 // Newer record wins; an older injected snapshot never overwrites the layout

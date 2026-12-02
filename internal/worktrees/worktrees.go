@@ -424,9 +424,19 @@ type repoRef struct {
 	ProjectNames []string
 }
 
+type listOptions struct {
+	onlyPaths   map[string]bool
+	skipExtras  bool
+	skipMeasure bool
+}
+
 // List returns every worktree of every repository in the selected Project.
 // projectID "all" (or "") covers every Project; otherwise it must exist.
 func (s *Service) List(ctx context.Context, projectID string) (ListResult, error) {
+	return s.list(ctx, projectID, listOptions{})
+}
+
+func (s *Service) list(ctx context.Context, projectID string, opts listOptions) (ListResult, error) {
 	if s.opts.Store == nil {
 		return ListResult{}, errors.New("worktrees: Store 未配置")
 	}
@@ -449,11 +459,12 @@ func (s *Service) List(ctx context.Context, projectID string) (ListResult, error
 	if terr != nil {
 		warnings = append(warnings, "读取运行中的终端失败："+terr.Error()+"; 不会把工作树当作空闲")
 	}
+	aliveTerms := canonicalTerminals(terminals)
 	// External worktrees exist only in one Project's scan roots: the "all"
 	// view reads no directories and offers no actions there. Judge by the
 	// requested id, not the project count — with a single Project, "all" would
 	// otherwise resolve to one list and leak its external worktrees.
-	if projectID != "" && projectID != "all" {
+	if !opts.skipExtras && projectID != "" && projectID != "all" {
 		ext, extWarnings := s.externalEntries(ctx, list[0], repos, saved, tasks)
 		res.ScanRoots = append([]string{}, list[0].ScanRoots...)
 		res.External = ext
@@ -468,6 +479,8 @@ func (s *Service) List(ctx context.Context, projectID string) (ListResult, error
 		repo                 repoRef
 		raw                  rawWorktree
 		baseName, baseCommit string
+		commitTimes          map[string]time.Time
+		baseCommits          map[string]string
 	}
 	var jobs []job
 	for _, repo := range repos {
@@ -479,39 +492,86 @@ func (s *Service) List(ctx context.Context, projectID string) (ListResult, error
 			warnings = append(warnings, fmt.Sprintf("仓库 %s 读取失败：%v", repo.Path, err))
 			continue
 		}
+		if opts.onlyPaths != nil {
+			filtered := raws[:0]
+			for _, raw := range raws {
+				if opts.onlyPaths[paths.Canonical(raw.Path)] {
+					filtered = append(filtered, raw)
+				}
+			}
+			raws = filtered
+			if len(raws) == 0 {
+				res.Repos = append(res.Repos, info)
+				continue
+			}
+		}
 		baseName, baseCommit, _ := s.repoBase(ctx, repo.Path)
 		info.Base = baseName
 		res.Repos = append(res.Repos, info)
-		if saved, err := rescued(ctx, repo, baseName, baseCommit); err != nil {
-			warnings = append(warnings, fmt.Sprintf("仓库 %s 的保存提交读取失败：%v", repo.Path, err))
-		} else {
-			res.Rescued = append(res.Rescued, saved...)
+		if !opts.skipExtras {
+			if saved, err := rescued(ctx, repo, baseName, baseCommit); err != nil {
+				warnings = append(warnings, fmt.Sprintf("仓库 %s 的保存提交读取失败：%v", repo.Path, err))
+			} else {
+				res.Rescued = append(res.Rescued, saved...)
+			}
 		}
+		heads := make([]string, 0, len(raws))
+		baseCommits := map[string]string{}
 		for _, raw := range raws {
-			jobs = append(jobs, job{repo, raw, baseName, baseCommit})
+			if raw.Head != "" {
+				heads = append(heads, raw.Head)
+			}
+			for _, t := range tasksByPath[paths.Canonical(raw.Path)] {
+				if t.Worktree != nil && t.Worktree.Base != "" {
+					b := t.Worktree.Base
+					if !(b == baseName && baseCommit != "") {
+						if _, ok := baseCommits[b]; !ok {
+							if commit, err := gitTrim(ctx, repo.Path, "rev-parse", "--verify", "--quiet", b+"^{commit}"); err == nil && commit != "" {
+								baseCommits[b] = commit
+							} else {
+								baseCommits[b] = ""
+							}
+						}
+					}
+					break
+				}
+			}
+		}
+		commitTimes := batchCommitTimes(ctx, repo.Path, heads)
+		for _, raw := range raws {
+			jobs = append(jobs, job{
+				repo:        repo,
+				raw:         raw,
+				baseName:    baseName,
+				baseCommit:  baseCommit,
+				commitTimes: commitTimes,
+				baseCommits: baseCommits,
+			})
 		}
 	}
 
 	protections := map[string]Protection{}
 	if s.opts.Protect != nil && len(jobs) > 0 {
-		paths := make([]string, 0, len(jobs))
+		protectPaths := make([]string, 0, len(jobs))
 		for _, j := range jobs {
 			if !j.raw.Main && !j.raw.Bare {
-				paths = append(paths, protectionKey(j.raw.Path))
+				protectPaths = append(protectPaths, protectionKey(j.raw.Path))
 			}
 		}
-		protections = s.opts.Protect(ctx, paths)
+		if len(protectPaths) > 0 {
+			protections = s.opts.Protect(ctx, protectPaths)
+		}
 	}
 
 	// Every worktree of every repository shares one bounded pool, so a Project
 	// with one huge repository and many small ones loads at the same pace.
-	paths := make([]string, len(jobs))
+	worktreePaths := make([]string, len(jobs))
 	for i, j := range jobs {
-		paths[i] = filepath.Clean(j.raw.Path)
+		worktreePaths[i] = filepath.Clean(j.raw.Path)
 	}
 	// One process scan answers every row; a second scan per row would read
 	// /proc hundreds of times. Argo's own terminals' processes are excluded.
-	occ := s.scanOccupants(ctx, paths, terminals, tasks)
+	occ := s.scanOccupants(ctx, worktreePaths, terminals, tasks)
 	if occ.err != nil {
 		warnings = append(warnings, "无法读取工作树里的进程："+occ.err.Error()+"；占用者显示为「无法判断」，不会当作没有进程")
 	}
@@ -523,11 +583,13 @@ func (s *Service) List(ctx context.Context, projectID string) (ListResult, error
 		sem <- struct{}{}
 		go func() {
 			defer func() { <-sem; wg.Done() }()
-			entries[i] = s.describe(ctx, j.repo, j.raw, j.baseName, j.baseCommit, tasksByPath, terminals, terr, tasksUnknown, occ, protections[protectionKey(j.raw.Path)], adopted, saved)
+			entries[i] = s.describe(ctx, j.repo, j.raw, j.baseName, j.baseCommit, tasksByPath, aliveTerms, terr, tasksUnknown, occ, protections[protectionKey(j.raw.Path)], adopted, saved, j.commitTimes, j.baseCommits)
 		}()
 	}
 	wg.Wait()
-	measureAll(ctx, entries, s.opts.SizeTimeout, s.opts.Measure)
+	if !opts.skipMeasure {
+		measureAll(ctx, entries, s.opts.SizeTimeout, s.opts.Measure)
+	}
 	for _, e := range entries {
 		if e.Safe {
 			res.SafeCount++
@@ -724,29 +786,105 @@ func (s *Service) repoBase(ctx context.Context, repo string) (string, string, er
 // RepoBase resolves a repository's default base branch (origin/HEAD, then
 // main, then master) and its commit.
 func RepoBase(ctx context.Context, repo string) (string, string, error) {
-	var name string
 	if target, err := gitTrim(ctx, repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD"); err == nil && target != "" {
 		candidate := strings.TrimPrefix(target, "refs/remotes/")
-		if _, err := gitTrim(ctx, repo, "rev-parse", "--verify", "--quiet", target+"^{commit}"); err == nil {
-			name = candidate
+		if commit, err := gitTrim(ctx, repo, "rev-parse", "--verify", "--quiet", target+"^{commit}"); err == nil && commit != "" {
+			return candidate, commit, nil
 		}
 	}
-	if name == "" {
-		for _, b := range []string{"main", "master"} {
-			if _, err := gitTrim(ctx, repo, "show-ref", "--verify", "--quiet", "refs/heads/"+b); err == nil {
-				name = b
-				break
-			}
+	for _, b := range []string{"main", "master"} {
+		if commit, err := gitTrim(ctx, repo, "rev-parse", "--verify", "--quiet", "refs/heads/"+b+"^{commit}"); err == nil && commit != "" {
+			return b, commit, nil
 		}
 	}
-	if name == "" {
-		return "", "", errors.New("找不到默认基准分支（origin/HEAD、main、master 都不存在）")
+	return "", "", errors.New("找不到默认基准分支（origin/HEAD、main、master 都不存在）")
+}
+
+func isZeroHash(s string) bool {
+	if s == "" {
+		return false
 	}
-	commit, err := gitTrim(ctx, repo, "rev-parse", "--verify", "--quiet", name+"^{commit}")
-	if err != nil || commit == "" {
-		return name, "", fmt.Errorf("无法解析 base %s", name)
+	for i := 0; i < len(s); i++ {
+		if s[i] != '0' {
+			return false
+		}
 	}
-	return name, commit, nil
+	return true
+}
+
+// batchCommitTimes reads committer timestamps for all distinct valid heads in
+// one `git log --no-walk --ignore-missing --stdin` call. Returns nil on git
+// failure so describe can fall back to per-commit `git show`.
+func batchCommitTimes(ctx context.Context, repo string, heads []string) map[string]time.Time {
+	seen := make(map[string]bool, len(heads))
+	var in strings.Builder
+	count := 0
+	for _, h := range heads {
+		if h == "" || isZeroHash(h) || seen[h] {
+			continue
+		}
+		seen[h] = true
+		in.WriteString(h)
+		in.WriteByte('\n')
+		count++
+	}
+	if count == 0 {
+		return map[string]time.Time{}
+	}
+	out, err := gitx.Run(ctx, repo, []byte(in.String()), "log", "--no-walk", "--ignore-missing", "--format=%H %cI", "--stdin")
+	if err != nil {
+		return nil
+	}
+	times := make(map[string]time.Time, count)
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		sha, stamp, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(stamp)); err == nil {
+			times[sha] = ts.UTC()
+		}
+	}
+	return times
+}
+
+type aliveTerminal struct {
+	term   Terminal
+	cwdNow string
+	cwd    string
+}
+
+func canonicalTerminals(terminals []Terminal) []aliveTerminal {
+	out := make([]aliveTerminal, 0, len(terminals))
+	for _, t := range terminals {
+		if !t.Alive {
+			continue
+		}
+		at := aliveTerminal{term: t}
+		if t.CwdNow != "" {
+			at.cwdNow = paths.Canonical(t.CwdNow)
+		}
+		if t.CWD != "" {
+			at.cwd = paths.Canonical(t.CWD)
+		}
+		out = append(out, at)
+	}
+	return out
+}
+
+func (t aliveTerminal) coversCanon(root string) bool {
+	prefix := root + string(filepath.Separator)
+	if t.cwdNow != "" && (t.cwdNow == root || strings.HasPrefix(t.cwdNow, prefix)) {
+		return true
+	}
+	if t.cwd != "" && (t.cwd == root || strings.HasPrefix(t.cwd, prefix)) {
+		return true
+	}
+	return false
 }
 
 // describe builds one Entry. Adopted has a single flag with two sources: a
@@ -754,7 +892,7 @@ func RepoBase(ctx context.Context, repo string) (string, string, error) {
 // set e.Adopted, so every delete path refuses through the one ErrAdopted
 // guard. `saved` marks the Project's own root paths (everything else that is
 // not a task checkout is an external, view-only worktree).
-func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, baseName, baseCommit string, tasksByPath map[string][]providers.TaskMeta, terminals []Terminal, terminalsErr error, tasksUnknown bool, occ occupancy, protection Protection, adopted, saved map[string]bool) Entry {
+func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, baseName, baseCommit string, tasksByPath map[string][]providers.TaskMeta, terminals []aliveTerminal, terminalsErr error, tasksUnknown bool, occ occupancy, protection Protection, adopted, saved map[string]bool, commitTimes map[string]time.Time, baseCommits map[string]string) Entry {
 	if s.onDescribe != nil {
 		s.onDescribe()
 	}
@@ -781,7 +919,13 @@ func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, b
 		// Prefer the base a task actually branched from; `task worktree remove`
 		// judges merged against that ref, not only the repository default.
 		if !baseResolved && t.Worktree != nil && t.Worktree.Base != "" {
-			if commit, err := gitTrim(ctx, repo.Path, "rev-parse", "--verify", "--quiet", t.Worktree.Base+"^{commit}"); err == nil && commit != "" {
+			if t.Worktree.Base == baseName && baseCommit != "" {
+				// Already matches repository default base.
+			} else if baseCommits != nil {
+				if commit := baseCommits[t.Worktree.Base]; commit != "" {
+					e.Base, e.BaseCommit = t.Worktree.Base, commit
+				}
+			} else if commit, err := gitTrim(ctx, repo.Path, "rev-parse", "--verify", "--quiet", t.Worktree.Base+"^{commit}"); err == nil && commit != "" {
 				e.Base, e.BaseCommit = t.Worktree.Base, commit
 			}
 			baseResolved = true
@@ -797,23 +941,36 @@ func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, b
 	}
 
 	if e.BaseCommit != "" && raw.Head != "" {
-		if _, err := gitTrim(ctx, repo.Path, "merge-base", "--is-ancestor", raw.Head, e.BaseCommit); err == nil {
+		if raw.Head == e.BaseCommit {
 			e.Merged = true
-		} else if raw.Head == e.BaseCommit {
-			e.Merged = true
-		}
-		if out, err := gitTrim(ctx, repo.Path, "rev-list", "--left-right", "--count", e.BaseCommit+"..."+raw.Head); err == nil {
-			fmt.Sscanf(out, "%d %d", &e.Behind, &e.Ahead)
-		}
-		if !e.Merged && e.Ahead > 0 {
-			e.SquashMerged = squashMerged(ctx, repo.Path, raw.Head, e.BaseCommit)
+		} else {
+			out, err := gitTrim(ctx, repo.Path, "rev-list", "--left-right", "--count", e.BaseCommit+"..."+raw.Head)
+			var behind, ahead int
+			var n int
+			var scanErr error
+			if err == nil {
+				n, scanErr = fmt.Sscanf(out, "%d %d", &behind, &ahead)
+			}
+			if err == nil && scanErr == nil && n == 2 {
+				e.Behind, e.Ahead = behind, ahead
+				e.Merged = e.Ahead == 0
+			} else if _, ancErr := gitTrim(ctx, repo.Path, "merge-base", "--is-ancestor", raw.Head, e.BaseCommit); ancErr == nil {
+				e.Merged = true
+			}
+			if !e.Merged && e.Ahead > 0 {
+				e.SquashMerged = squashMerged(ctx, repo.Path, raw.Head, e.BaseCommit)
+			}
 		}
 	} else if e.BaseCommit == "" {
 		e.MergeNote = "没有默认基准分支，未判断是否已合入"
 	}
 
 	if raw.Head != "" {
-		if out, err := gitTrim(ctx, repo.Path, "show", "-s", "--format=%cI", raw.Head); err == nil {
+		if commitTimes != nil {
+			if ts, ok := commitTimes[raw.Head]; ok {
+				e.LastCommit = ts
+			}
+		} else if out, err := gitTrim(ctx, repo.Path, "show", "-s", "--format=%cI", raw.Head); err == nil {
 			if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(out)); err == nil {
 				e.LastCommit = ts.UTC()
 			}
@@ -886,10 +1043,11 @@ func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, b
 		e.External = true
 	}
 	if terminalsErr == nil {
-		for _, term := range terminals {
-			if !term.Alive || !coversCanon(term, canon) {
+		for _, at := range terminals {
+			if !at.coversCanon(canon) {
 				continue
 			}
+			term := at.term
 			kind := "terminal"
 			label := term.Title
 			if label == "" {

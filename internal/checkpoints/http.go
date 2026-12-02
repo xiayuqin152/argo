@@ -2,6 +2,7 @@ package checkpoints
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,7 +69,7 @@ func fail(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "plan_changed"})
 		return
 	}
-	if status == http.StatusInternalServerError {
+	if status == http.StatusInternalServerError && !errors.Is(err, context.Canceled) {
 		log.Printf("checkpoints: %v", err)
 	}
 	writeError(w, status, err)
@@ -228,7 +229,7 @@ func (s *Service) httpDiff(w http.ResponseWriter, r *http.Request) {
 		fail(w, fmtInvalid(errors.New("请提供 path")))
 		return
 	}
-	d, err := s.DiffFile(ws, r.PathValue("id"), body.Repo, body.Path)
+	d, err := s.DiffFileContext(r.Context(), ws, r.PathValue("id"), body.Repo, body.Path)
 	if err != nil {
 		fail(w, err)
 		return
@@ -246,7 +247,7 @@ func (s *Service) httpImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	f, err := s.ImageFileBytes(ws, r.PathValue("id"), q.Get("repo"), q.Get("path"), q.Get("side"))
+	f, err := s.ImageFileBytesContext(r.Context(), ws, r.PathValue("id"), q.Get("repo"), q.Get("path"), q.Get("side"))
 	if err != nil {
 		fail(w, err)
 		return
@@ -369,7 +370,7 @@ func (s *Service) httpUsage(w http.ResponseWriter, r *http.Request) {
 		fail(w, workspace.ErrNotFound)
 		return
 	}
-	u, err := s.Usage(ws)
+	u, err := s.UsageContext(r.Context(), ws)
 	if err != nil {
 		fail(w, err)
 		return
@@ -401,7 +402,7 @@ func (s *Service) httpPrune(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Preview {
-		plan, err := s.PlanPrune(ws, *body.Keep)
+		plan, err := s.PlanPruneContext(r.Context(), ws, *body.Keep)
 		if err != nil {
 			fail(w, err)
 			return
@@ -441,7 +442,7 @@ func (s *Service) httpPlan(w http.ResponseWriter, r *http.Request) {
 		fail(w, fmtInvalid(errors.New("没有选择任何文件")))
 		return
 	}
-	plan, err := s.PlanRestore(ws, r.PathValue("id"), body.Repo, body.Paths)
+	plan, err := s.PlanRestoreContext(r.Context(), ws, r.PathValue("id"), body.Repo, body.Paths)
 	if err != nil {
 		fail(w, err)
 		return

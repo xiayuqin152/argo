@@ -18,7 +18,15 @@ function outputView(text, label = '输出', key = 'output', saved) {
   return box;
 }
 function lazy(details, fill, saved) {
-  const mount = () => { if (!details.chatFilled) { details.chatFilled = true; fill(); } };
+  let pending = fill;
+  const mount = () => {
+    if (!details.chatFilled) {
+      details.chatFilled = true;
+      const fn = pending;
+      pending = null;
+      fn?.();
+    }
+  };
   details.addEventListener('toggle', () => { if (details.open) mount(); });
   if (saved?.open) details.open = true;
   if (saved?.filled || saved?.open) mount();
@@ -53,10 +61,29 @@ function toolNode(it, pane, views) {
   const saved = views?.get(it.id), output = (text, label, key = 'output') => outputView(text, label, key, saved?.outputs.get(key));
   const summary = h('summary', { dataset: { chatFocus: 'summary' } });
   const details = h('details.chat-tool', { dataset: { type: it.type || it.kind, tool: it.kind, id: it.id } }, summary);
+  details.chatItem = it;
   if (it.kind === 'reads') {
-    summary.append(h('span.chat-tool-label', readRunLabel(it.children)));
-    if (it.children.some((c) => c.failed)) summary.append(h('span.chat-tool-failure', '有失败'));
-    return lazy(details, () => details.append(h('div.chat-read-run', ...it.children.map((c) => toolNode(c, pane, views)))), saved);
+    const label = h('span.chat-tool-label', readRunLabel(it.children));
+    summary.append(label);
+    let failure = null;
+    if (it.children.some((c) => c.failed)) {
+      failure = h('span.chat-tool-failure', '有失败');
+      summary.append(failure);
+    }
+    details.chatUpdateSummary = (next) => {
+      details.chatItem = next;
+      const text = readRunLabel(next.children);
+      if (label.textContent !== text) label.textContent = text;
+      const hasFailure = next.children.some((c) => c.failed);
+      if (hasFailure && !failure) {
+        failure = h('span.chat-tool-failure', '有失败');
+        summary.append(failure);
+      } else if (!hasFailure && failure) {
+        failure.remove();
+        failure = null;
+      }
+    };
+    return lazy(details, () => details.append(h('div.chat-read-run', ...details.chatItem.children.map((c) => toolNode(c, pane, views)))), saved);
   }
   if (it.type === 'thinking') {
     summary.append('思考');

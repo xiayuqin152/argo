@@ -18,6 +18,7 @@ final class AttentionCenter: NSObject, ObservableObject {
     private var cursor = AttentionCursor()
     /// FT62-04 「回到刚才」: the jumped-to question and the App the user left.
     private var back = AttentionReturn()
+    private var started = false
     private var popover: NSPopover?
     private(set) var hotKeyError: String?
     private(set) var navigationError: String?
@@ -111,18 +112,15 @@ final class AttentionCenter: NSObject, ObservableObject {
     }
 
     func start() {
-        guard popover == nil else { return }
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.animates = false
-        popover.contentViewController = NSHostingController(rootView: AttentionPanel(center: self))
-        self.popover = popover
+        guard !started else { return }
+        started = true
         let status = AttentionHotKey.register { [weak self] in self?.focusNext() }
         if status != 0 { hotKeyError = "\(AttentionHotKey.display) 注册失败（\(status)），请检查其他 App 是否占用" }
         update()
     }
 
     func stop() {
+        started = false
         AttentionHotKey.unregister()
         tickTasks.values.forEach { $0.cancel() }
         tickTasks = [:]
@@ -332,8 +330,19 @@ final class AttentionCenter: NSObject, ObservableObject {
     /// including when a status menu is currently tracking.
     func showPanel() { onShowPanel?() }
 
+    private func ensurePopover() -> NSPopover {
+        if let popover { return popover }
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = false
+        popover.contentViewController = NSHostingController(rootView: AttentionPanel(center: self))
+        self.popover = popover
+        return popover
+    }
+
     func showPanel(relativeTo button: NSStatusBarButton) {
-        guard let popover else { return }
+        guard started else { return }
+        let popover = ensurePopover()
         NSApp.activate(ignoringOtherApps: true)
         if !popover.isShown { popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
         popover.contentViewController?.view.window?.makeKey()

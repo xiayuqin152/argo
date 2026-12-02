@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -980,6 +981,43 @@ func reuses(prev, cp Checkpoint) bool {
 	return true
 }
 
+// maxRepoWorkers bounds concurrent git walks across repositories in one call.
+const maxRepoWorkers = 4
+
+// runRepoWorkers runs fn(0..n-1) inline when n <= 1 or across up to
+// maxRepoWorkers goroutines otherwise, stopping early when ctx ends.
+func runRepoWorkers(ctx context.Context, n int, fn func(i int)) {
+	if n <= 0 {
+		return
+	}
+	if n == 1 {
+		if ctx.Err() == nil {
+			fn(0)
+		}
+		return
+	}
+	workers := min(n, maxRepoWorkers)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				i := int(next.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				fn(i)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 // deltas fills cp's per-repository and total changes against the newest
 // recorded checkpoint: what the user sees as 「相对上一个检查点 +a ~m -d」.
 // A repository the previous checkpoint did not record gets no delta; a
@@ -992,17 +1030,44 @@ func (s *Service) deltas(ctx context.Context, st stateFile, cp *Checkpoint) {
 	for _, r := range st.Checkpoints[0].Repos {
 		prev[r.Path] = r.Tree
 	}
+	type deltaJob struct {
+		repoIdx int
+		path    string
+		oldTree string
+		newTree string
+	}
+	type deltaRes struct {
+		delta Delta
+		ok    bool
+	}
+	results := make([]deltaRes, len(cp.Repos))
+	var jobs []deltaJob
 	for i := range cp.Repos {
 		r := &cp.Repos[i]
 		old, ok := prev[r.Path]
 		if !ok {
 			continue
 		}
-		d, err := s.treeDelta(ctx, r.Path, old, r.Tree)
-		if err != nil {
+		if old == r.Tree {
+			results[i] = deltaRes{ok: true}
 			continue
 		}
-		r.Delta = &d
+		jobs = append(jobs, deltaJob{repoIdx: i, path: r.Path, oldTree: old, newTree: r.Tree})
+	}
+	runRepoWorkers(ctx, len(jobs), func(j int) {
+		job := jobs[j]
+		d, err := s.treeDelta(ctx, job.path, job.oldTree, job.newTree)
+		if err != nil {
+			return
+		}
+		results[job.repoIdx] = deltaRes{delta: d, ok: true}
+	})
+	for i, res := range results {
+		if !res.ok {
+			continue
+		}
+		d := res.delta
+		cp.Repos[i].Delta = &d
 		if cp.Delta == nil {
 			cp.Delta = &Delta{}
 		}
@@ -1159,39 +1224,83 @@ func (s *Service) pruneKeep(wsID string, st *stateFile, keep int, explicit bool,
 			retained[repoRef(wsID, cp.ID, r)] = true
 		}
 	}
-	var errs []string
+	type refDirKey struct {
+		commonDir string
+		path      string
+	}
+	dirCache := map[refDirKey]string{}
+	resolveDir := func(r Repo) string {
+		k := refDirKey{commonDir: r.CommonDir, path: r.Path}
+		if d, ok := dirCache[k]; ok {
+			return d
+		}
+		d := refDir(r)
+		dirCache[k] = d
+		return d
+	}
+	type dirBatch struct {
+		dir       string
+		name      string
+		refs      []string
+		seen      map[string]bool
+		repoNames map[string]string
+	}
+	var batches []*dirBatch
+	byDir := map[string]*dirBatch{}
+	addRef := func(dir, repoName, ref string) {
+		b := byDir[dir]
+		if b == nil {
+			b = &dirBatch{dir: dir, name: repoName, seen: map[string]bool{}, repoNames: map[string]string{}}
+			byDir[dir] = b
+			batches = append(batches, b)
+		}
+		if !b.seen[ref] {
+			b.seen[ref] = true
+			b.refs = append(b.refs, ref)
+			b.repoNames[ref] = repoName
+		}
+	}
 	for _, cp := range drop {
 		for _, r := range cp.Repos {
-			dir := refDir(r)
+			dir := resolveDir(r)
 			if dir == "" {
 				continue
 			}
-			if err := s.deleteRef(context.Background(), dir, repoRef(wsID, cp.ID, r)); err != nil {
-				errs = append(errs, fmt.Sprintf("%s：%v", r.Name, err))
-			}
+			addRef(dir, r.Name, repoRef(wsID, cp.ID, r))
 		}
 	}
 	// Remove refs that metadata already forgot (for example after a crash
 	// between ref creation and the metadata write).
+	listed := map[string]bool{}
+	comparePrefix := refPrefix(wsID) + "compare/"
 	for _, r := range latestRepos(*st, drop) {
-		dir := refDir(r)
-		if dir == "" {
+		dir := resolveDir(r)
+		if dir == "" || listed[dir] {
 			continue
 		}
+		listed[dir] = true
 		names, err := s.listRefs(context.Background(), dir, wsID)
 		if err != nil {
 			continue
 		}
 		for _, name := range names {
-			if strings.HasPrefix(name, refPrefix(wsID)+"compare/") && !dropCompare {
+			if strings.HasPrefix(name, comparePrefix) && !dropCompare {
 				continue
 			}
 			if retained[name] {
 				continue
 			}
-			if err := s.deleteRef(context.Background(), dir, name); err != nil {
-				errs = append(errs, fmt.Sprintf("%s：%v", r.Name, err))
+			addRef(dir, r.Name, name)
+		}
+	}
+	var errs []string
+	for _, b := range batches {
+		for _, de := range s.deleteRefs(context.Background(), b.dir, b.refs) {
+			name := b.repoNames[de.ref]
+			if name == "" {
+				name = b.name
 			}
+			errs = append(errs, fmt.Sprintf("%s：%v", name, de.err))
 		}
 	}
 	if len(errs) > 0 {
@@ -1213,7 +1322,10 @@ func latestRepos(st stateFile, drop []Checkpoint) []Repo {
 			}
 		}
 	}
-	for _, cp := range append(append([]Checkpoint{}, st.Checkpoints...), drop...) {
+	for _, cp := range st.Checkpoints {
+		add(cp.Repos)
+	}
+	for _, cp := range drop {
 		add(cp.Repos)
 	}
 	return out
@@ -1233,6 +1345,7 @@ func (s *Service) CleanupWorkspace(wsID string) error {
 		return err
 	}
 	var errs []string
+	seen := map[string]bool{}
 	for _, r := range latestRepos(st, nil) {
 		// The shared git directory: a removed linked worktree's refs live in
 		// its main repository and must still be deleted.
@@ -1241,15 +1354,17 @@ func (s *Service) CleanupWorkspace(wsID string) error {
 			errs = append(errs, fmt.Sprintf("%s：仓库目录不可用（%s）", r.Name, r.Path))
 			continue
 		}
+		if seen[dir] {
+			continue
+		}
+		seen[dir] = true
 		names, err := s.listRefs(context.Background(), dir, wsID)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s：%v", r.Name, err))
 			continue
 		}
-		for _, name := range names {
-			if err := s.deleteRef(context.Background(), dir, name); err != nil {
-				errs = append(errs, fmt.Sprintf("%s：%v", r.Name, err))
-			}
+		for _, de := range s.deleteRefs(context.Background(), dir, names) {
+			errs = append(errs, fmt.Sprintf("%s：%v", r.Name, de.err))
 		}
 	}
 	if path, perr := s.statePath(wsID); perr == nil && len(errs) == 0 {
@@ -1312,10 +1427,18 @@ func (s *Service) exclusiveSize(ctx context.Context, dir string, want, keep []st
 // walks run after it is released, so a slow measurement does not hold up a
 // snapshot.
 func (s *Service) Usage(wsID string) (Usage, error) {
-	return s.usage(context.Background(), wsID)
+	return s.UsageContext(context.Background(), wsID)
+}
+
+// UsageContext is Usage with a caller-provided context.
+func (s *Service) UsageContext(ctx context.Context, wsID string) (Usage, error) {
+	return s.usage(ctx, wsID)
 }
 
 func (s *Service) usage(ctx context.Context, wsID string) (Usage, error) {
+	if err := ctx.Err(); err != nil {
+		return Usage{}, err
+	}
 	if _, err := s.ws.Get(wsID); err != nil {
 		return Usage{}, err
 	}
@@ -1325,7 +1448,14 @@ func (s *Service) usage(ctx context.Context, wsID string) (Usage, error) {
 	if err != nil {
 		return Usage{}, err
 	}
-	u := Usage{Repos: []RepoUsage{}}
+	if err := ctx.Err(); err != nil {
+		return Usage{}, err
+	}
+	type dirTarget struct {
+		name string
+		dir  string
+	}
+	var targets []dirTarget
 	seen := map[string]bool{}
 	for _, r := range latestRepos(st, nil) {
 		dir := refDir(r)
@@ -1333,22 +1463,35 @@ func (s *Service) usage(ctx context.Context, wsID string) (Usage, error) {
 			continue
 		}
 		seen[dir] = true
-		ru := RepoUsage{Name: r.Name, Dir: dir}
-		names, err := s.listRefs(ctx, dir, wsID)
+		targets = append(targets, dirTarget{name: r.Name, dir: dir})
+	}
+	results := make([]RepoUsage, len(targets))
+	globArg := "--glob=" + refPrefix(wsID) + "*"
+	runRepoWorkers(ctx, len(targets), func(i int) {
+		t := targets[i]
+		ru := RepoUsage{Name: t.name, Dir: t.dir}
+		names, err := s.listRefs(ctx, t.dir, wsID)
 		if err != nil {
 			ru.Error = err.Error()
-			u.Repos = append(u.Repos, ru)
-			continue
+			results[i] = ru
+			return
 		}
 		ru.Refs = len(names)
 		if len(names) > 0 {
-			n, err := s.exclusiveSize(ctx, dir, []string{"--glob=" + refPrefix(wsID) + "*"}, nil)
+			n, err := s.exclusiveSize(ctx, t.dir, []string{globArg}, nil)
 			if err != nil {
 				ru.Error = err.Error()
 			} else {
 				ru.Bytes = n
 			}
 		}
+		results[i] = ru
+	})
+	if err := ctx.Err(); err != nil {
+		return Usage{}, err
+	}
+	u := Usage{Repos: make([]RepoUsage, 0, len(results))}
+	for _, ru := range results {
 		u.Bytes += ru.Bytes
 		u.Refs += ru.Refs
 		u.Repos = append(u.Repos, ru)
@@ -1384,6 +1527,14 @@ type PrunePlan struct {
 // PlanPrune previews a cleanup that keeps the newest keep checkpoints of
 // each kind. Like Usage, the git walks run after the lock is released.
 func (s *Service) PlanPrune(wsID string, keep int) (PrunePlan, error) {
+	return s.PlanPruneContext(context.Background(), wsID, keep)
+}
+
+// PlanPruneContext is PlanPrune with a caller-provided context.
+func (s *Service) PlanPruneContext(ctx context.Context, wsID string, keep int) (PrunePlan, error) {
+	if err := ctx.Err(); err != nil {
+		return PrunePlan{}, err
+	}
 	if keep < 0 || keep > 200 {
 		return PrunePlan{}, fmt.Errorf("%w：保留数量只能是 0–200", ErrInvalid)
 	}
@@ -1394,6 +1545,9 @@ func (s *Service) PlanPrune(wsID string, keep int) (PrunePlan, error) {
 	st, err := s.readState(wsID)
 	unlock()
 	if err != nil {
+		return PrunePlan{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return PrunePlan{}, err
 	}
 	retained, drop := pruneSelect(st, keep, true)
@@ -1420,6 +1574,7 @@ func (s *Service) PlanPrune(wsID string, keep int) (PrunePlan, error) {
 			dropRefs[repoRef(wsID, cp.ID, r)] = true
 		}
 	}
+	var dirs []string
 	seen := map[string]bool{}
 	for _, r := range latestRepos(st, nil) {
 		dir := refDir(r)
@@ -1427,11 +1582,21 @@ func (s *Service) PlanPrune(wsID string, keep int) (PrunePlan, error) {
 			continue
 		}
 		seen[dir] = true
-		names, err := s.listRefs(context.Background(), dir, wsID)
+		dirs = append(dirs, dir)
+	}
+	type dirRes struct {
+		otherRefs int
+		bytes     int64
+	}
+	results := make([]dirRes, len(dirs))
+	runRepoWorkers(ctx, len(dirs), func(i int) {
+		dir := dirs[i]
+		names, err := s.listRefs(ctx, dir, wsID)
 		if err != nil {
-			continue
+			return
 		}
 		var del, kept []string
+		var other int
 		for _, name := range names {
 			switch {
 			case keptRefs[name]:
@@ -1440,15 +1605,23 @@ func (s *Service) PlanPrune(wsID string, keep int) (PrunePlan, error) {
 				del = append(del, name)
 			default:
 				del = append(del, name)
-				p.OtherRefs++
+				other++
 			}
 		}
+		results[i].otherRefs = other
 		if len(del) == 0 {
-			continue
+			return
 		}
-		if n, err := s.exclusiveSize(context.Background(), dir, del, kept); err == nil {
-			p.Bytes += n
+		if n, err := s.exclusiveSize(ctx, dir, del, kept); err == nil {
+			results[i].bytes = n
 		}
+	})
+	if err := ctx.Err(); err != nil {
+		return PrunePlan{}, err
+	}
+	for _, r := range results {
+		p.OtherRefs += r.otherRefs
+		p.Bytes += r.bytes
 	}
 	return p, nil
 }

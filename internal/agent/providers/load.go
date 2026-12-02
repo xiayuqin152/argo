@@ -9,13 +9,34 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"loom/internal/agent/ledger"
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
 	"loom/internal/agent/usage"
+	"loom/internal/statefile"
 )
+
+var ledgerSyncTextEpoch atomic.Uint64
+
+var _ = statefile.OnTextRewritten(func() {
+	ledgerSyncTextEpoch.Add(1)
+})
+
+// ledgerSyncCache caches a verified ledger file identity and the NativeIDs
+// already persisted in it, so steady-state polls skip LOCK_EX flock and JSON
+// unmarshal when neither the ledger file nor the lead's user turns changed.
+type ledgerSyncCache struct {
+	valid  bool
+	epoch  uint64
+	run    string
+	path   string
+	exists bool
+	stamp  string
+	synced map[string]struct{}
+}
 
 // runState keeps one run's parsed native state between polls, so each poll
 // reads only the records appended since the previous one.
@@ -31,6 +52,7 @@ type runState struct {
 	tasks      taskMembers
 	telemetry  telemetryLog
 	autoInputs autoInputCache
+	ledger     ledgerSyncCache
 	rebound    time.Time // last Codex process re-check for a /new
 	// keep makes a load refuse to discard the parsed transcript: when the file
 	// was replaced, truncated or the run rebound to another session, it sets
@@ -294,8 +316,9 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 	// when it can).
 	if m.Leader && len(s.Agents) > 0 {
 		if !marked {
+			state.ledger = ledgerSyncCache{}
 			s.Warnings = append(s.Warnings, "需求台账暂停同步：分不清哪些「继续」是 Argo 自动发的")
-		} else if _, err := ledger.Sync(m.ID, userOwnTurns(s.Agents[0].UserTurns)); err != nil {
+		} else if err := state.syncLedger(m.ID, s.Agents[0].UserTurns); err != nil {
 			s.Warnings = append(s.Warnings, "需求台账同步失败："+model.OneLine(err.Error()))
 		}
 	}
@@ -453,12 +476,103 @@ func (st *runState) markAutoInputs(m model.Manifest, s *model.Snapshot) bool {
 // userOwnTurns drops the turns Argo typed itself.
 func userOwnTurns(turns []model.Entry) []model.Entry {
 	var out []model.Entry
-	for _, t := range turns {
-		if t.Auto == nil {
-			out = append(out, t)
+	for i := range turns {
+		if turns[i].Auto != nil {
+			continue
 		}
+		if out == nil {
+			out = make([]model.Entry, 0, len(turns)-i)
+		}
+		out = append(out, turns[i])
 	}
 	return out
+}
+
+type ledgerFileState struct {
+	exists    bool
+	cacheable bool
+	stamp     string
+}
+
+func statLedgerFile(path string, now time.Time) ledgerFileState {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return ledgerFileState{exists: false, cacheable: true}
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return ledgerFileState{}
+	}
+	if now.Sub(info.ModTime()) < taskLimitsStatStableAge || now.Sub(taskMetaCtime(info)) < taskLimitsStatStableAge {
+		return ledgerFileState{exists: true, cacheable: false, stamp: taskFileStamp(info)}
+	}
+	return ledgerFileState{exists: true, cacheable: true, stamp: taskFileStamp(info)}
+}
+
+func hasUnsyncedUserTurn(turns []model.Entry, synced map[string]struct{}) bool {
+	for i := range turns {
+		t := &turns[i]
+		if t.Auto != nil || t.NativeID == "" || strings.TrimSpace(t.Text) == "" {
+			continue
+		}
+		if _, ok := synced[t.NativeID]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (st *runState) syncLedger(run string, turns []model.Entry) error {
+	path, err := ledger.Path(run)
+	if err != nil {
+		st.ledger = ledgerSyncCache{}
+		_, err = ledger.Sync(run, userOwnTurns(turns))
+		return err
+	}
+	epoch := ledgerSyncTextEpoch.Load()
+	before := statLedgerFile(path, time.Now())
+	if st.ledger.valid &&
+		before.cacheable &&
+		st.ledger.epoch == epoch &&
+		st.ledger.run == run &&
+		st.ledger.path == path &&
+		st.ledger.exists == before.exists &&
+		st.ledger.stamp == before.stamp &&
+		!hasUnsyncedUserTurn(turns, st.ledger.synced) {
+		return nil
+	}
+	st.ledger = ledgerSyncCache{}
+	l, err := ledger.Sync(run, userOwnTurns(turns))
+	if err != nil {
+		return err
+	}
+	after := statLedgerFile(path, time.Now())
+	afterEpoch := ledgerSyncTextEpoch.Load()
+	if !before.cacheable || !after.cacheable ||
+		afterEpoch != epoch ||
+		before.exists != after.exists ||
+		before.stamp != after.stamp ||
+		(!after.exists && len(l.Items) > 0) {
+		return nil
+	}
+	var synced map[string]struct{}
+	if len(l.Items) > 0 {
+		synced = make(map[string]struct{}, len(l.Items))
+		for i := range l.Items {
+			if id := l.Items[i].NativeID; id != "" {
+				synced[id] = struct{}{}
+			}
+		}
+	}
+	st.ledger = ledgerSyncCache{
+		valid:  true,
+		epoch:  afterEpoch,
+		run:    run,
+		path:   path,
+		exists: after.exists,
+		stamp:  after.stamp,
+		synced: synced,
+	}
+	return nil
 }
 
 // autoInputCache is the last parsed auto_inputs.jsonl, keyed by its size and

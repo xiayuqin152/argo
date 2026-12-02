@@ -55,17 +55,19 @@ type entry struct {
 // fileData is the immutable per-file record. A snapshot shares fileData
 // values with the next snapshot; updates replace whole records.
 type fileData struct {
-	path  string // root-relative, forward slashes
-	lang  Lang
-	mtime int64 // UnixNano
-	size  int64
-	blob  string // verified Git blob oid of the extracted content; empty for dirty/untracked files
-	syms  []entry
+	path     string // root-relative, forward slashes
+	lang     Lang
+	mtime    int64 // UnixNano
+	size     int64
+	blob     string // verified Git blob oid of the extracted content; empty for dirty/untracked files
+	syms     []entry
+	symBytes uint64 // precomputed symbol estimate for O(Roots) Manager.Stats
 }
 
 type snapshot struct {
-	files   []*fileData // sorted by path
-	symbols int
+	files    []*fileData // sorted by path
+	symbols  int
+	estBytes uint64
 }
 
 // config is shared by all indexes of a Manager.
@@ -143,12 +145,14 @@ func (x *rootIndex) setState(s State, err error) {
 func (x *rootIndex) publish() {
 	files := make([]*fileData, 0, len(x.files))
 	n := 0
+	var est uint64
 	for _, f := range x.files {
 		files = append(files, f)
 		n += len(f.syms)
+		est += uint64(len(f.path)) + fileEstimateBytes + f.symBytes
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
-	x.snap.Store(&snapshot{files: files, symbols: n})
+	x.snap.Store(&snapshot{files: files, symbols: n, estBytes: est})
 }
 
 type syncJob struct {
@@ -417,13 +421,23 @@ func (x *rootIndex) examine(j syncJob) syncResult {
 		}
 		if fd.blob != "" && j.base != nil {
 			fd.syms = j.base.syms
+			fd.symBytes = j.base.symBytes
 		} else {
 			fd.syms = toEntries(extractLang(lang, content))
+			fd.symBytes = sumSymbolBytes(fd.syms)
 		}
 	}
 	// Skipped files (too large, binary, unreadable) are kept with no symbols
 	// so they are not read again until they change.
 	return syncResult{path: j.path, fd: fd, changed: true}
+}
+
+func sumSymbolBytes(syms []entry) uint64 {
+	var sum uint64
+	for _, e := range syms {
+		sum += uint64(len(e.name)+len(e.container)) + symbolEstimateBytes
+	}
+	return sum
 }
 
 // toEntries converts extracted symbols; all names of the file share one

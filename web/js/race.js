@@ -4,7 +4,7 @@
 // header with a 「对比」 button, the comparison is a dialog with one line per
 // member, and 「同题对比…」 in the command palette starts a race. Every action
 // calls the same API the CLI uses (POST/GET /api/tasks/race…).
-import { h, icon, store, basename, cliLogo, asset, debounce, morph } from './util.js';
+import { h, icon, store, basename, cliLogo, asset, ensureStylesheet, debounce, morph } from './util.js';
 import { apiFor, api } from './api.js';
 import { activeHostID } from './host-client.js';
 import { app, loadProfiles, focusRef, stillFocused } from './state.js';
@@ -21,8 +21,6 @@ import { errorLine } from './error-model.js';
 import { rememberValue, recentFor } from './taskflow-model.js';
 import { recentChips, recentBasesFor, rememberBase } from './tasks.js';
 import { createVisiblePoller, bindPageVisibility } from './polling.js';
-
-if (!document.querySelector('link[data-loom="race"]')) document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/race.css'), dataset: { loom: 'race' } }));
 
 const RECENT_KEY = () => activeSlot('loom.race.recent');
 const rememberRace = (id) => {
@@ -132,6 +130,7 @@ function raceRow(view, m, openPick, pair) {
 // `hostID`: the host the race runs on (the page's focused host by default); the
 // dialog's reads and its pick go there even after the page shows another host (S9).
 export function openRaceCompare(id, hostID = activeHostID()) {
+  ensureStylesheet('race', asset('/css/race.css'));
   const raceApi = apiFor(hostID);
   rememberRace(id);
   let view = null, error = '', closed = false;
@@ -261,6 +260,7 @@ const startedText = (v) => `已启动同题对比 ${v.id}：${v.members.length} 
 let starting = false;
 let cachedRoles = null; // GET /api/roles, refreshed at every open
 export async function openRaceStart() {
+  ensureStylesheet('race', asset('/css/race.css'));
   const hostApi = apiFor(activeHostID());
   if (starting) return;
   if (!app.ws) { toast('先打开一个工作区', 'warn'); return; }
@@ -394,6 +394,7 @@ memberOrder.push((records) => R.groupRaceMembers(records));
 memberGroups.push((m, records) => {
   const g = R.raceGroupOf(records, m);
   if (!g) return null;
+  ensureStylesheet('race', asset('/css/race.css'));
   const header = h('div.race-group-head',
     h('span.race-title', icon('branch'), g.label), h('span.sub', `${g.count} 个成员`),
     h('button.btn.sm', { type: 'button', title: '对比这几个成员的结果', 'aria-label': `对比 ${g.id}`, onclick: (e) => { e.stopPropagation(); openRaceCompare(g.id); } }, '对比'));

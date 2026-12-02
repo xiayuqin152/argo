@@ -141,6 +141,12 @@ func (s *Snapshot) Changed() bool {
 	return s.key == "" || key != s.key
 }
 
+// Stamp returns the current startup-file fingerprint used to validate cached
+// login-shell PATH metadata without persisting raw environment variables.
+func (s *Snapshot) Stamp() string {
+	return s.stamp()
+}
+
 // stamp identifies the startup files' current versions.
 func (s *Snapshot) stamp() string {
 	var b strings.Builder

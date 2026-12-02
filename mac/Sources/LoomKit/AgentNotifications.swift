@@ -358,8 +358,11 @@ public struct AgentNotifier: Sendable {
         /// Runs that ended the same way (FT74-01), not failed the same way.
         var exit = false
     }
-    /// run → the suffix of a same-titled Agent (FT67-02), from the latest snapshot.
-    private var nameTags: [String: String] = [:]
+    /// Snapshot agents kept for lazy same-title suffix resolution (FT67-02):
+    /// computed at most once per snapshot, and skipped completely when no notice
+    /// is posted for that snapshot.
+    private var lastAgents: [AttentionAgent] = []
+    private var cachedNameTags: [String: String]? = nil
 
     public init(host: UUID) { self.host = host }
 
@@ -382,7 +385,9 @@ public struct AgentNotifier: Sendable {
         if fresh { receivedSnapshot = true }
         self.visible = visible
         self.visibleTerminals = visibleTerminals
-        nameTags = AgentNameTags.tags(for: agents)
+        lastAgents = agents
+        cachedNameTags = nil
+        let questionsByRun = Dictionary(grouping: questions, by: \.run)
         let runs = Set(agents.map(\.run))
         if complete {
             // An unreadable run is missing from agents for a reason that is
@@ -398,6 +403,7 @@ public struct AgentNotifier: Sendable {
         let hostSettings = settings
         for agent in agents {
             let run = agent.run
+            let runQuestions = questionsByRun[run] ?? []
             let settings = hostSettings.applying(agent.notify)
             let before = previousState[run]
             previousState[run] = agent.state
@@ -414,14 +420,14 @@ public struct AgentNotifier: Sendable {
             // question acknowledges its reminder, even if it remains waiting.
             guard let before else {
                 if agent.state == "waiting", agent.notifyNewWaiting == true, fresh, !firstSnapshot {
-                    effects += waitingEffects(agent, questions: questions, watching: watching, settings: settings)
+                    effects += waitingEffects(agent, questions: runQuestions, watching: watching, settings: settings)
                     continue
                 }
                 // An old budget notice is history, not news: the first sight
                 // of a run records it without posting.
                 if let at = agent.budgetAt, !at.isEmpty { budgetPosted[run] = at }
                 if agent.state == "waiting" {
-                    for question in questions where question.run == run {
+                    for question in runQuestions {
                         handledWaiting[run, default: []].insert(waitingIdentifier(agent, question))
                     }
                 }
@@ -466,8 +472,8 @@ public struct AgentNotifier: Sendable {
                     pendingDone[run] = pending
                 }
                 if agent.state == "waiting", fresh || watching { // another member may have asked
-                    effects += withdrawAnswered(agent, questions: questions)
-                    effects += waitingEffects(agent, questions: questions, watching: watching, settings: settings)
+                    effects += withdrawAnswered(agent, questions: runQuestions)
+                    effects += waitingEffects(agent, questions: runQuestions, watching: watching, settings: settings)
                 }
                 if agent.state == "error", fresh, settings.needsYou, !watching, !agent.unexpectedEnd {
                     // R2-6: an error that arrived while watched is delivered
@@ -489,7 +495,7 @@ public struct AgentNotifier: Sendable {
 
             switch agent.state {
             case "waiting":
-                effects += waitingEffects(agent, questions: questions, watching: watching, settings: settings)
+                effects += waitingEffects(agent, questions: runQuestions, watching: watching, settings: settings)
             case "error":
                 // An error because the CLI ended is told as that end (FT74-01).
                 if settings.needsYou, !agent.unexpectedEnd {
@@ -610,10 +616,11 @@ public struct AgentNotifier: Sendable {
         guard !build.isEmpty, ok ? settings.done : settings.needsYou, !visible.contains(agent.run),
               !(scmPosted[agent.run]?.contains(build) ?? false) else { return [] }
         scmPosted[agent.run, default: []].insert(build)
+        let p = place(agent)
         let notice = AgentNotification(
             identifier: "loom.scm.\(host.uuidString).\(agent.run).\(build)",
             kind: ok ? .done : .error, title: String(title.prefix(200)),
-            body: "\(place(agent))\n\(String(body.prefix(1000)))",
+            body: "\(p)\n\(String(body.prefix(1000)))",
             host: host, target: target(of: agent), threadIdentifier: "\(host.uuidString).\(agent.run)")
         delivered[agent.run, default: []].insert(notice.identifier)
         return [.post(notice)]
@@ -673,6 +680,14 @@ public struct AgentNotifier: Sendable {
 
     // MARK: Grouped errors (FT47-03)
 
+    private static let errorKeyRegexes: [NSRegularExpression] = [
+        #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"#,
+        #"\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}(:\d{2})?(\.\d+)?(z|[+-]\d{2}:?\d{2})?"#,
+        #"\b\d{1,2}:\d{2}(:\d{2})?(\.\d+)?\b"#,
+        #"\b(?=[0-9a-f]*\d)[0-9a-f]{8,}\b"#,
+        #"\d{5,}"#,
+    ].map { try! NSRegularExpression(pattern: $0) }
+
     /// The identity of an error's cause: its first line without the parts
     /// that differ per request (UUIDs, long hex or digit runs, times and
     /// dates). Short numbers such as HTTP status codes stay. nil: no text to
@@ -681,11 +696,8 @@ public struct AgentNotifier: Sendable {
         let first = (error ?? "").split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? ""
         guard !first.isEmpty else { return nil }
         var key = first.lowercased()
-        for pattern in [#"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"#,
-                        #"\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}(:\d{2})?(\.\d+)?(z|[+-]\d{2}:?\d{2})?"#,
-                        #"\b\d{1,2}:\d{2}(:\d{2})?(\.\d+)?\b"#,
-                        #"\b(?=[0-9a-f]*\d)[0-9a-f]{8,}\b"#, #"\d{5,}"#] {
-            key = key.replacingOccurrences(of: pattern, with: "#", options: .regularExpression)
+        for regex in errorKeyRegexes {
+            key = regex.stringByReplacingMatches(in: key, options: [], range: NSRange(location: 0, length: key.utf16.count), withTemplate: "#")
         }
         return key.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
@@ -694,8 +706,9 @@ public struct AgentNotifier: Sendable {
     /// the window turns the singles into one group notice; while the group is
     /// fresh, later runs only update its count, without a sound.
     private mutating func errorEffects(_ agent: AttentionAgent, now: Date) -> [AgentNotificationEffect] {
-        grouped(agent, key: Self.errorKey(agent.error), firstLine: Self.firstLine(agent.error),
-                single: errorNotice(agent), exit: false, now: now)
+        let single = errorNotice(agent)
+        return grouped(agent, key: Self.errorKey(agent.error), firstLine: Self.firstLine(agent.error),
+                       single: single, exit: false, now: now)
     }
 
     /// FT74-01: an unexpected end, grouped by FT47-03's rule with the runs
@@ -705,7 +718,8 @@ public struct AgentNotifier: Sendable {
     private mutating func exitEffects(_ agent: AttentionAgent, now: Date) -> [AgentNotificationEffect] {
         let headline = Self.exitHeadline(agent)
         let key = agent.endReason == "ptyd_lost" || headline.isEmpty ? nil : "exit\u{1}" + headline
-        return grouped(agent, key: key, firstLine: headline, single: exitNotice(agent), exit: true, now: now)
+        let single = exitNotice(agent)
+        return grouped(agent, key: key, firstLine: headline, single: single, exit: true, now: now)
     }
 
     private mutating func grouped(_ agent: AttentionAgent, key: String?, firstLine: String,
@@ -799,13 +813,13 @@ public struct AgentNotifier: Sendable {
                                          watching: Bool,
                                          settings: AgentNotificationSettings) -> [AgentNotificationEffect] {
         guard settings.needsYou else {
-            for question in questions where question.run == agent.run {
+            for question in questions {
                 handledWaiting[agent.run, default: []].insert(waitingIdentifier(agent, question))
             }
             return []
         }
         var effects: [AgentNotificationEffect] = []
-        for question in questions where question.run == agent.run {
+        for question in questions {
             let id = waitingIdentifier(agent, question)
             if watching || !question.needsReminder {
                 handledWaiting[agent.run, default: []].insert(id)
@@ -829,7 +843,7 @@ public struct AgentNotifier: Sendable {
         return effects
     }
 
-    private func doneNotice(_ agent: AttentionAgent, reply: Bool) -> AgentNotification {
+    private mutating func doneNotice(_ agent: AttentionAgent, reply: Bool) -> AgentNotification {
         var body = place(agent)
         // FT74-02: what the turn's last reply says (loomd masks and cuts it).
         if reply, let text = agent.lastReply, !text.isEmpty { body += "\n" + text }
@@ -842,21 +856,23 @@ public struct AgentNotifier: Sendable {
             host: host, target: target(of: agent), threadIdentifier: "\(host.uuidString).\(agent.run)")
     }
 
-    private func errorNotice(_ agent: AttentionAgent) -> AgentNotification {
+    private mutating func errorNotice(_ agent: AttentionAgent) -> AgentNotification {
+        let p = place(agent)
         let text = [agent.stateText.isEmpty ? "出错" : agent.stateText, Self.firstLine(agent.error)]
             .filter { !$0.isEmpty }.joined(separator: "：")
         return AgentNotification(
             identifier: errorIdentifier(agent.run), kind: .error,
-            title: "\(agent.displayName) 出错了", body: "\(place(agent))\n\(text)",
+            title: "\(agent.displayName) 出错了", body: "\(p)\n\(text)",
             host: host, target: target(of: agent), threadIdentifier: "\(host.uuidString).\(agent.run)")
     }
 
     /// FT74-01: 「意外退出了」 with loomd's sentence and what to do next. A run
     /// lost on another ptyd still runs there: it 「失联了」, and its click goes
     /// to the session library, where it can be forked.
-    private func exitNotice(_ agent: AttentionAgent) -> AgentNotification {
+    private mutating func exitNotice(_ agent: AttentionAgent) -> AgentNotification {
         let lost = agent.endReason == "ptyd_lost"
-        let lines = [place(agent), agent.endText ?? "", lost ? "可以在历史会话里分叉接着做" : "可以续接"]
+        let p = place(agent)
+        let lines = [p, agent.endText ?? "", lost ? "可以在历史会话里分叉接着做" : "可以续接"]
         return AgentNotification(
             identifier: exitIdentifier(agent.run), kind: .error,
             title: lost ? "\(agent.displayName) 与 Argo 失联了" : "\(agent.displayName) 意外退出了",
@@ -869,16 +885,25 @@ public struct AgentNotifier: Sendable {
     /// FT79-01: 「在问你」, quoting the question. There is no native question,
     /// so no reply buttons; the click opens the Agent.
     private mutating func postAsking(_ agent: AttentionAgent, _ question: String) -> AgentNotificationEffect {
+        let p = place(agent)
         let notice = AgentNotification(
             identifier: askingIdentifier(agent.run), kind: .waiting, title: "\(agent.displayName) 在问你",
-            body: [place(agent), question].filter { !$0.isEmpty }.joined(separator: "\n"),
+            body: [p, question].filter { !$0.isEmpty }.joined(separator: "\n"),
             host: host, target: target(of: agent), threadIdentifier: "\(host.uuidString).\(agent.run)")
         delivered[agent.run, default: []].insert(notice.identifier)
         return .post(notice)
     }
 
-    private func place(_ agent: AttentionAgent) -> String {
-        [agent.workspace, agent.title.isEmpty ? agent.displayName : agent.title, nameTags[agent.run] ?? ""]
+    private mutating func resolvedNameTags() -> [String: String] {
+        if let cached = cachedNameTags { return cached }
+        let tags = AgentNameTags.tags(for: lastAgents)
+        cachedNameTags = tags
+        return tags
+    }
+
+    private mutating func place(_ agent: AttentionAgent) -> String {
+        let tags = resolvedNameTags()
+        return [agent.workspace, agent.title.isEmpty ? agent.displayName : agent.title, tags[agent.run] ?? ""]
             .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
@@ -975,7 +1000,7 @@ public struct AgentNotifier: Sendable {
                                            questions: [AttentionQuestion]) -> [AgentNotificationEffect] {
         guard var ids = delivered[agent.run], !ids.isEmpty else { return [] }
         let prefix = "loom.waiting.\(host.uuidString).\(agent.run)."
-        let current = Set(questions.filter { $0.run == agent.run }.map { waitingIdentifier(agent, $0) })
+        let current = Set(questions.map { waitingIdentifier(agent, $0) })
         let gone = ids.filter { $0.hasPrefix(prefix) && !current.contains($0) }
         guard !gone.isEmpty else { return [] }
         ids.subtract(gone)

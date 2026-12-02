@@ -3,10 +3,10 @@ package providers
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -17,13 +17,11 @@ import (
 // Activity lines are what the team view shows an agent doing right now. They
 // come from the agent's own native tool calls, never from its terminal screen.
 
-var patchFile = regexp.MustCompile(`\*\*\* (?:Add|Update|Delete) File: ([^\n\\]+)`)
-
 // codexExecActivity summarizes a Codex code-mode exec call, whose input is a
 // script calling tools such as exec_command and apply_patch.
 func codexExecActivity(input string) string {
-	if files := patchFile.FindAllStringSubmatch(input, -1); len(files) > 0 {
-		return "改 " + countMore(filepath.Base(strings.TrimSpace(files[0][1])), len(files))
+	if first, n := patchFiles(input); n > 0 {
+		return "改 " + countMore(filepath.Base(strings.TrimSpace(first)), n)
 	}
 	if quoted, n := execCommands(input); n > 0 {
 		var command string
@@ -43,6 +41,45 @@ func codexExecActivity(input string) string {
 		return "查看图片"
 	}
 	return "运行脚本"
+}
+
+// patchFiles finds the filenames in apply_patch headers (`*** Add File: ...`,
+// `*** Update File: ...`, `*** Delete File: ...`) and returns the first raw
+// capture and total match count. It matches
+// `\*\*\* (?:Add|Update|Delete) File: ([^\n\\]+)` without regexp overhead or
+// slice allocations.
+func patchFiles(input string) (first string, n int) {
+	for rest := input; ; {
+		i := strings.Index(rest, "*** ")
+		if i < 0 {
+			return first, n
+		}
+		rest = rest[i+len("*** "):]
+		var after string
+		switch {
+		case strings.HasPrefix(rest, "Update File: "):
+			after = rest[len("Update File: "):]
+		case strings.HasPrefix(rest, "Add File: "):
+			after = rest[len("Add File: "):]
+		case strings.HasPrefix(rest, "Delete File: "):
+			after = rest[len("Delete File: "):]
+		default:
+			continue
+		}
+		end := 0
+		for end < len(after) && after[end] != '\n' && after[end] != '\\' {
+			end++
+		}
+		if end == 0 {
+			rest = after
+			continue
+		}
+		if n == 0 {
+			first = after[:end]
+		}
+		n++
+		rest = after[end:]
+	}
 }
 
 // execCommands finds the `cmd: "…"` arguments of an exec script and returns
@@ -292,10 +329,11 @@ func projectRelative(path, cwd string) (string, bool) {
 		return path, false
 	}
 	root := projectRoot(filepath.Clean(cwd))
-	for _, pair := range [][2]string{{root, path}, {resolved(root), resolved(path)}} {
-		if rel, err := filepath.Rel(pair[0], pair[1]); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
-			return rel, true
-		}
+	if rel, err := filepath.Rel(root, path); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+		return rel, true
+	}
+	if rel, err := filepath.Rel(resolved(root), resolved(path)); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+		return rel, true
 	}
 	return path, false
 }
@@ -314,11 +352,25 @@ func projectRoot(dir string) string {
 // isGitDir reports a repository's .git: a directory with HEAD, or a linked
 // worktree's "gitdir:" file. A stray empty .git (seen in /tmp) is not one.
 func isGitDir(path string) bool {
-	if _, err := os.Stat(filepath.Join(path, "HEAD")); err == nil {
-		return true
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
 	}
-	b, err := os.ReadFile(path)
-	return err == nil && strings.HasPrefix(string(b), "gitdir:")
+	if info.IsDir() {
+		_, err := os.Stat(filepath.Join(path, "HEAD"))
+		return err == nil
+	}
+	if !info.Mode().IsRegular() {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var buf [len("gitdir:")]byte
+	_, err = io.ReadFull(f, buf[:])
+	return err == nil && string(buf[:]) == "gitdir:"
 }
 
 // resolved is path with symbolic links resolved; a part that does not exist
@@ -432,13 +484,26 @@ func claudeChanges(name string, in object, at time.Time) []model.Change {
 
 // diffCounts counts added and removed lines of a unified diff body.
 func diffCounts(diff string) (added, removed int) {
-	for _, line := range strings.Split(diff, "\n") {
-		switch {
-		case strings.HasPrefix(line, "+++"), strings.HasPrefix(line, "---"):
-		case strings.HasPrefix(line, "+"):
-			added++
-		case strings.HasPrefix(line, "-"):
-			removed++
+	for len(diff) > 0 {
+		line := diff
+		if i := strings.IndexByte(diff, '\n'); i >= 0 {
+			line = diff[:i]
+			diff = diff[i+1:]
+		} else {
+			diff = ""
+		}
+		if len(line) == 0 {
+			continue
+		}
+		switch line[0] {
+		case '+':
+			if !strings.HasPrefix(line, "+++") {
+				added++
+			}
+		case '-':
+			if !strings.HasPrefix(line, "---") {
+				removed++
+			}
 		}
 	}
 	return added, removed

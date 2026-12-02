@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -334,4 +335,91 @@ func TestLoginPathDoesNotWaitForAHangingShell(t *testing.T) {
 	waitForPath(t, "the fixed rc", func(p string) bool {
 		return strings.HasPrefix(p, filepath.Join(home, "late", "bin")+":")
 	})
+}
+
+func TestLoginPathDiskCacheSyncSeedAndNoOpApply(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	snap, home := loginPathCountingFixture(t)
+	cacheDir := filepath.Join(home, "cache")
+	t.Setenv("XDG_CACHE_HOME", cacheDir)
+	one := filepath.Join(home, "one", "bin")
+
+	l1 := startLoginPathEvery(snap, time.Hour)
+	waitForPath(t, "initial capture", func(p string) bool { return strings.HasPrefix(p, one+":") })
+	l1.close()
+
+	cachePath, err := loginPathCachePath()
+	if err != nil {
+		t.Fatalf("loginPathCachePath: %v", err)
+	}
+	info, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatalf("loginpath.json missing: %v", err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("loginpath.json perm = %#o, want 0600", info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("unmarshal loginpath.json: %v", err)
+	}
+	if len(fields) != 3 {
+		t.Fatalf("loginpath.json must persist only version/stamp/path, got %v", fields)
+	}
+	if fields["path"] != one || fields["stamp"] != snap.Stamp() {
+		t.Fatalf("unexpected loginpath.json content: %v", fields)
+	}
+
+	// Simulate restart: reset PATH to own, start watcher with a fresh Snapshot
+	// whose shell blocks briefly; PATH must be seeded synchronously before watch()
+	// finishes its background capture.
+	own := testisolate.Path()
+	t.Setenv("PATH", own)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap2 := &loginenv.Snapshot{Shell: snap.Shell, Exe: exe, Timeout: 3 * time.Second}
+	l2 := startLoginPathEvery(snap2, time.Hour)
+	defer l2.close()
+
+	// Synchronous seed must already be visible immediately after startLoginPathEvery.
+	if got := os.Getenv("PATH"); !strings.HasPrefix(got, one+":") {
+		t.Fatalf("PATH not synchronously seeded from loginpath.json: %q", got)
+	}
+
+	// Applying the same PATH must be a no-op (does not rewrite PATH or return true).
+	if l2.apply([]string{"PATH=" + one, "SECRET_TOKEN=must-not-be-persisted"}) {
+		t.Fatal("apply with unchanged PATH returned true, want no-op false")
+	}
+
+	// Background snap.Get() still runs once (snapshot was not marked captured).
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if _, ok := snap2.Peek(); ok {
+			break
+		}
+	}
+	if _, ok := snap2.Peek(); !ok {
+		t.Fatal("background snap.Get() did not populate snapshot after sync seed")
+	}
+	// Verify no secrets leaked into loginpath.json.
+	raw2, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw2), "SECRET_TOKEN") {
+		t.Fatalf("secret leaked into loginpath.json: %s", string(raw2))
+	}
+
+	// Relative XDG_CACHE_HOME must be rejected.
+	t.Setenv("XDG_CACHE_HOME", "disabled-relative-cache")
+	if p, err := loginPathCachePath(); err == nil {
+		t.Fatalf("relative XDG_CACHE_HOME accepted: %q", p)
+	}
 }

@@ -111,7 +111,7 @@ function applyShell(list) {
 // successful read (L4); the old directory stays usable meanwhile.
 let routerIssue = '';
 export const routerProblem = () => routerIssue;
-export async function readRouter() {
+export async function readRouter({ skipCatalog = null } = {}) {
   try {
     const list = await discoverHosts();
     router = new HostDirectory(list).list();
@@ -122,7 +122,7 @@ export async function readRouter() {
     bus.emit('hosts-catalog');
     return false;
   } finally {
-    rebuild();
+    rebuild(skipCatalog);
   }
 }
 let routerTimer = 0;
@@ -132,7 +132,7 @@ function scheduleRouterRead() {
   routerTimer = setTimeout(() => { routerTimer = 0; void readRouter(); }, 120);
 }
 
-function rebuild() {
+function rebuild(skipCatalog = null) {
   const next = mergeHosts({ shell, router, pageHost: pageHostID() });
   const prev = views;
   const same = sameViews(prev, next);
@@ -148,7 +148,7 @@ function rebuild() {
   // A host that just became usable starts a new read cycle.
   for (const v of next) {
     const was = prev.find((p) => p.id === v.id);
-    if (v.online && (!was || !was.online)) { cycleOf(v.id).reset(); void loadCatalog(v.id); }
+    if (v.online && (!was || !was.online)) { cycleOf(v.id).reset(); if (v.id !== skipCatalog) void loadCatalog(v.id); }
   }
   // A host that left the list is gone from memory. Its saved snapshot is only
   // removed when the shell's own list says so: the shell's saved hosts are
@@ -240,7 +240,7 @@ export function hostAction(op, hostID = '') {
 
 // `router`: the page's own daemon is the desktop router (its health says so), so
 // the host directory is worth reading; otherwise nothing is requested.
-export async function initHosts({ router: isRouter = false } = {}) {
+export async function initHosts({ router: isRouter = false, skipCatalog = null } = {}) {
   if (started) return;
   started = true;
   routerOn = !!isRouter;
@@ -255,8 +255,8 @@ export async function initHosts({ router: isRouter = false } = {}) {
       else if (m?.type === 'openSettings') bus.emit('open-settings', typeof m.section === 'string' && m.section ? m.section : undefined);
     });
   }
-  rebuild();
-  if (routerOn) await readRouter();
+  rebuild(skipCatalog);
+  if (routerOn) await readRouter({ skipCatalog });
   setInterval(refreshAll, CATALOG_REFRESH_MS);
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', () => {

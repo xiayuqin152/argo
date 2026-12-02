@@ -5,7 +5,7 @@
 // HEAD or the branch, and the confirmation says so when they moved since. The
 // UI is on-demand: two palette commands, entries in the existing workspace
 // menu, and popup dialogs. There is no permanent panel or sidebar.
-import { h, icon, asset, bus } from './util.js';
+import { h, icon, asset, ensureStylesheet, bus } from './util.js';
 import { apiFor, api } from './api.js';
 import { activeHostID, clientFor } from './host-client.js';
 import { fileURL } from './images-model.js';
@@ -27,13 +27,6 @@ import { openCheckpointComparison, snapshotPicker } from './checkpoint-compare.j
 import { hasCap, CAP } from './caps.js';
 import { originText, sizeText, driftLines, agentMessage, stagedRefs, pruneSummary, timeText, deltaText, restoreLabel, userNote, costText, groupByDir, restorePaths, skippedDirsText, autoHintRun, untrackedText, confirmedFiles, unconfirmedReason } from './checkpoints-model.js';
 import { isDeliveryUnknown, queuedMessage, nativeLabel } from './delivery-model.js';
-
-if (!document.querySelector('link[data-loom="checkpoints"]')) {
-  document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/checkpoints.css'), dataset: { loom: 'checkpoints' } }));
-}
-if (!document.querySelector('link[data-loom="image-diff"]')) {
-  document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/image-diff.css'), dataset: { loom: 'image-diff' } }));
-}
 
 const TRIGGER = { manual: '手动', auto: '自动', restore: '恢复前' };
 const triggerText = (t) => TRIGGER[t] || t;
@@ -93,6 +86,7 @@ export async function createManualCheckpoint(ws = app.ws) {
 }
 
 export async function openCheckpoints(ws = app.ws) {
+  ensureStylesheet('checkpoints', asset('/css/checkpoints.css'));
   const hostID = ws?.hostID || activeHostID(), hostApi = apiFor(hostID);
   if (!ws) { toast('先选择一个工作区', 'warn'); return; }
   const list = h('div.ck-list');
@@ -415,6 +409,7 @@ function driftEl(plan) {
 const DIFF_LINES = 400;
 
 function imageDiffEl(d, { ws, cpId, repo, path, views }) {
+  ensureStylesheet('image-diff', asset('/css/image-diff.css'));
   const hostID = ws.hostID || activeHostID();
   const client = clientFor(hostID);
   // The checkpoint side comes from its own commit; the working side reuses
@@ -497,6 +492,8 @@ function skippedList(items) {
 // note {text, warn} is an extra line from the caller (「撤回这一轮的改动」
 // says which turn the checkpoint is from).
 export async function openPlan(ws, cp, { repo = '', paths = null, resetIndex = false, note = null } = {}) {
+  ensureStylesheet('checkpoints', asset('/css/checkpoints.css'));
+  ensureStylesheet('image-diff', asset('/css/image-diff.css'));
   let plan;
   try {
     plan = await wsApi(ws).checkpointPlan(ws.id, cp.id, { ...(repo ? { repo } : {}), ...(paths ? { paths } : {}) });

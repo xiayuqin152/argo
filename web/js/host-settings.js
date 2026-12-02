@@ -70,11 +70,11 @@ export function restoreHostSettings() {
   const host = hostState();
   for (const [src, state] of host.sources) showHostSource(src, state);
 }
-function refreshHostSource(src, state, id) {
+function refreshHostSource(src, state, id, { batch = false } = {}) {
   if (id !== activeHostID()) return;
   showHostSource(src, state);
   saveSettings();
-  bus.emit('host-settings');
+  bus.emit('host-settings', { batch });
 }
 
 // All callers, including checkpoint hint writes, use this same resource tail.
@@ -122,7 +122,7 @@ export function writeHost(src, body, { hostID: id = activeHostID(), onError } = 
 // confirmed fields or metadata. Reads from before leaving a host are retired.
 // Retired GETs also cannot feed API dedupe
 // when a caller explicitly asks for a fresh read after returning to a host.
-export function readHost(src, id = activeHostID(), ws = app.wsId) {
+export function readHost(src, id = activeHostID(), ws = app.wsId, { batch = false } = {}) {
   const host = hostState(id), state = sourceState(src, host), a = apiFor(id);
   const version = host.readVersion, previous = state.reading;
   const run = async () => {
@@ -145,7 +145,7 @@ export function readHost(src, id = activeHostID(), ws = app.wsId) {
       applied = true;
       throw err;
     } finally {
-      if (sameVisit() && applied) refreshHostSource(src, state, id);
+      if (sameVisit() && applied) refreshHostSource(src, state, id, { batch });
     }
   };
   const reading = run().finally(() => { if (state.reading === reading) state.reading = null; });
@@ -156,7 +156,7 @@ export function syncHost({ fresh = false } = {}) {
   const id = activeHostID(), host = hostState(id);
   if (host.sync || (!fresh && Date.now() - host.syncAt < 10000)) return host.sync;
   host.syncAt = Date.now();
-  const sync = Promise.all(HOST.map((src) => readHost(src, id).catch(() => false))).finally(() => { if (host.sync === sync) host.sync = null; });
+  const sync = Promise.all(HOST.map((src) => readHost(src, id, app.wsId, { batch: true }).catch(() => false))).finally(() => { if (host.sync === sync) host.sync = null; });
   host.sync = sync;
   return sync;
 }

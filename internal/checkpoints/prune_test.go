@@ -1,10 +1,13 @@
 package checkpoints
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -109,5 +112,143 @@ func TestUsageExcludesObjectsCommittedAfterTheCheckpoint(t *testing.T) {
 	}
 	if u.Bytes > 16<<10 {
 		t.Fatalf("已提交到分支的对象不应计入检查点占用：%+v", u)
+	}
+}
+
+func TestDeleteRefsBatchedLooseAndPacked(t *testing.T) {
+	f := newFixture(t, Options{})
+	repo := f.repos[0]
+	head := gitRun(t, repo, "rev-parse", "HEAD")
+
+	// Create 4 refs: pack the first 2, leave the last 2 loose.
+	refs := []string{
+		refName(f.ws.ID, "packed-1"),
+		refName(f.ws.ID, "packed-2"),
+		refName(f.ws.ID, "loose-1"),
+		refName(f.ws.ID, "loose-2"),
+	}
+	for _, r := range refs[:2] {
+		gitRun(t, repo, "update-ref", r, head)
+	}
+	gitRun(t, repo, "pack-refs", "--all")
+	for _, r := range refs[2:] {
+		gitRun(t, repo, "update-ref", r, head)
+	}
+
+	// Pass duplicates as well: deleteRefs must deduplicate before update-ref --stdin -z.
+	withDups := []string{refs[0], refs[1], refs[0], refs[2], refs[3], refs[2]}
+	if errs := f.svc.deleteRefs(context.Background(), repo, withDups); len(errs) != 0 {
+		t.Fatalf("batched deleteRefs failed: %+v", errs)
+	}
+	left, err := f.svc.listRefs(context.Background(), repo, f.ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Fatalf("expected all refs deleted, remaining: %v", left)
+	}
+}
+
+func TestDeleteRefsPartialLockFallback(t *testing.T) {
+	f := newFixture(t, Options{})
+	repo := f.repos[0]
+	head := gitRun(t, repo, "rev-parse", "HEAD")
+
+	r1 := refName(f.ws.ID, "ref-1")
+	r2 := refName(f.ws.ID, "ref-2")
+	r3 := refName(f.ws.ID, "ref-3")
+	for _, r := range []string{r1, r2, r3} {
+		gitRun(t, repo, "update-ref", r, head)
+	}
+	lockPath := filepath.Join(repo, ".git", filepath.FromSlash(r2)+".lock")
+	if err := os.WriteFile(lockPath, []byte("lock"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(lockPath) })
+
+	errs := f.svc.deleteRefs(context.Background(), repo, []string{r1, r2, r3})
+	if len(errs) != 1 || errs[0].ref != r2 {
+		t.Fatalf("expected only locked ref %s to fail, got: %+v", r2, errs)
+	}
+	var ge *gitError
+	if !errors.As(errs[0].err, &ge) {
+		t.Fatalf("expected *gitError on fallback failure, got %T: %v", errs[0].err, errs[0].err)
+	}
+	// Unlocked refs r1 and r3 must still have been deleted by the fallback.
+	if _, err := gitTry(t, repo, "rev-parse", "--verify", r1); err == nil {
+		t.Fatalf("expected %s to be deleted", r1)
+	}
+	if _, err := gitTry(t, repo, "rev-parse", "--verify", r3); err == nil {
+		t.Fatalf("expected %s to be deleted", r3)
+	}
+	if _, err := gitTry(t, repo, "rev-parse", "--verify", r2); err != nil {
+		t.Fatalf("expected locked ref %s to remain: %v", r2, err)
+	}
+}
+
+func TestPruneAndCleanupCommonDirDedup(t *testing.T) {
+	f := newFixture(t, Options{})
+	repo := f.repos[0]
+	wt := filepath.Join(f.base, "api-wt")
+	gitRun(t, repo, "worktree", "add", "-q", "-b", "wt-dedup", wt)
+	t.Cleanup(func() { _, _ = gitTry(t, repo, "worktree", "remove", "--force", wt) })
+
+	if _, _, err := f.store.AddProjectRoot(f.ws.ProjectID, wt); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		writeFile(t, filepath.Join(repo, "a.txt"), fmt.Sprintf("v%d\n", i))
+		writeFile(t, filepath.Join(wt, "a.txt"), fmt.Sprintf("w%d\n", i))
+		f.create(TriggerManual)
+	}
+	plan, err := f.svc.PlanPrune(f.ws.ID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Remove) != 2 {
+		t.Fatalf("expected 2 checkpoints to prune, got %d", len(plan.Remove))
+	}
+	ids := []string{plan.Remove[0].ID, plan.Remove[1].ID}
+	if _, err := f.svc.Prune(f.ws.ID, 1, ids, false); err != nil {
+		t.Fatalf("Prune with shared CommonDir failed: %v", err)
+	}
+	// Only the 1 retained checkpoint's 2 refs (main + wt) should remain in the shared git dir.
+	left, err := f.svc.listRefs(context.Background(), repo, f.ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 2 {
+		t.Fatalf("expected 2 remaining refs in shared CommonDir, got %v", left)
+	}
+	// CleanupWorkspace deletes all remaining refs from the shared CommonDir in one batch.
+	if err := f.svc.CleanupWorkspace(f.ws.ID); err != nil {
+		t.Fatalf("CleanupWorkspace failed: %v", err)
+	}
+	left, err = f.svc.listRefs(context.Background(), repo, f.ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Fatalf("expected 0 refs after CleanupWorkspace, got %v", left)
+	}
+
+	// Verify CleanupWorkspace does NOT deduplicate unreachable (dir == "") repos.
+	ws2 := f.ws.ID
+	st := stateFile{
+		Version: stateVersion,
+		Checkpoints: []Checkpoint{{
+			ID: "cp-gone",
+			Repos: []Repo{
+				{Name: "gone-a", Path: filepath.Join(f.base, "missing-a")},
+				{Name: "gone-b", Path: filepath.Join(f.base, "missing-b")},
+			},
+		}},
+	}
+	if err := f.svc.writeState(ws2, st); err != nil {
+		t.Fatal(err)
+	}
+	err = f.svc.CleanupWorkspace(ws2)
+	if err == nil || !strings.Contains(err.Error(), "gone-a") || !strings.Contains(err.Error(), "gone-b") {
+		t.Fatalf("expected both unreachable repos in CleanupWorkspace error, got: %v", err)
 	}
 }

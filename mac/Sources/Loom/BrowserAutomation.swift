@@ -8,6 +8,7 @@ import WebKit
 /// tab's WKWebView, so the page sees trusted input.
 @MainActor
 final class BrowserAutomation {
+    private static let loopbackProbeURL = URL(string: "http://127.0.0.1")!
     private unowned let tabs: BrowserTabsController
     /// The host connection's loomd endpoint, for `upload` downloads.
     private let transfer: FileTransferEndpoint?
@@ -96,15 +97,48 @@ final class BrowserAutomation {
 
     private func focusedTarget(_ f: BrowserPageFrames) async throws -> BrowserFrameTarget {
         var focused = BrowserFrameTarget.main
-        let candidates = try await f.allTargets()
+        var candidatesByPath: [String: BrowserFrameTarget]?
         for _ in 0..<BrowserFrameCompose.maxDepth {
             let info = try await f.agent(focused, "return __loomAgent.historyFocus(key)", ["key": focused.key]) as? [String: Any]
-            guard let child = info?["child"] as? String else { break }
-            var next: BrowserFrameTarget?
-            for candidate in candidates {
-                if try await f.agent(candidate, "return __loomAgent.demoFramePath(key)", ["key": candidate.key]) as? String == child { next = candidate; break }
+            guard let child = info?["child"] as? String, !child.isEmpty else { break }
+            if candidatesByPath == nil {
+                let candidates = try await f.allTargets().filter { $0 != .main }
+                var paths = Array<String?>(repeating: nil, count: candidates.count)
+                if candidates.count == 1 {
+                    let candidate = candidates[0]
+                    do {
+                        paths[0] = try await f.agent(candidate, "return __loomAgent.demoFramePath(key)", ["key": candidate.key]) as? String
+                    } catch is BrowserFrameStale {
+                        paths[0] = nil
+                    }
+                } else if candidates.count > 1 {
+                    try await withThrowingTaskGroup(of: (Int, String?).self) { group in
+                        for (index, candidate) in candidates.enumerated() {
+                            group.addTask { @MainActor in
+                                do {
+                                    let path = try await f.agent(candidate, "return __loomAgent.demoFramePath(key)", ["key": candidate.key]) as? String
+                                    return (index, path)
+                                } catch is BrowserFrameStale {
+                                    return (index, nil)
+                                }
+                            }
+                        }
+                        for try await (index, path) in group {
+                            paths[index] = path
+                        }
+                    }
+                }
+                var map: [String: BrowserFrameTarget] = [:]
+                for (index, candidate) in candidates.enumerated() {
+                    if let path = paths[index], map[path] == nil {
+                        map[path] = candidate
+                    }
+                }
+                candidatesByPath = map
             }
-            guard let next else { throw BrowserError("not_found", "焦点所在 frame 不可用") }
+            guard let next = candidatesByPath?[child] else {
+                throw BrowserError("not_found", "焦点所在 frame 不可用")
+            }
             focused = next
         }
         return focused
@@ -438,11 +472,13 @@ final class BrowserAutomation {
                 // of returning success with the old page.
                 let mark = tabs.loopbackRefusalMark
                 try click(view, p, count: count, right: button == "right")
-                for _ in 0..<5 {
-                    if let refusal = tabs.takeLoopbackRefusal(after: mark) {
-                        throw BrowserError("blocked_egress", refusal)
+                if tabs.loopbackRefusalMessage(for: Self.loopbackProbeURL) != nil {
+                    for _ in 0..<5 {
+                        if let refusal = tabs.takeLoopbackRefusal(after: mark) {
+                            throw BrowserError("blocked_egress", refusal)
+                        }
+                        try await sleep(view, 20_000_000)
                     }
-                    try await sleep(view, 20_000_000)
                 }
             } else {
                 try mouse(view, .mouseMoved, p, count: 0)
@@ -1521,7 +1557,8 @@ final class BrowserAutomation {
     /// sheet, which is cut onto A4/Letter pages scaled to the paper width.
     private func pdf(_ view: LoomBrowserView, _ r: BrowserRequest) async throws -> Any {
         try check(view)
-        let paper = try paperSize(r.string("paper"), landscape: r.bool("landscape"))
+        let landscape = r.bool("landscape")
+        let paper = try paperSize(r.string("paper"), landscape: landscape)
         try check(view)
         _ = try await waitLoad(view, timeout: 15)
         let config = WKPDFConfiguration()
@@ -1533,13 +1570,19 @@ final class BrowserAutomation {
             if error is CancellationError { throw BrowserError.cancelled }
             throw BrowserError("pdf_failed", "生成 PDF 失败：\(error.localizedDescription)")
         }
-        guard data.starts(with: Array("%PDF-".utf8)) else { throw BrowserError("pdf_failed", "WebKit 返回的不是 PDF") }
-        let out = try Self.repage(data, paper: paper.size)
-        guard out.data.count <= BrowserFrames.maxScreenshot else {
-            throw BrowserError("too_large", "PDF \(out.data.count / 1024 / 1024) MiB，超过 8 MiB 上限；改用 screenshot --clip 分段截图")
-        }
-        return ["pdf": out.data.base64EncodedString(), "bytes": out.data.count, "pages": out.pages, "paper": paper.name,
-                "landscape": r.bool("landscape")]
+        try check(view)
+        guard data.starts(with: "%PDF-".utf8) else { throw BrowserError("pdf_failed", "WebKit 返回的不是 PDF") }
+        let paperSize = paper.size
+        let encoded = try await Task.detached(priority: .userInitiated) { () throws -> (base64: String, bytes: Int, pages: Int) in
+            let out = try BrowserAutomation.repage(data, paper: paperSize)
+            guard out.data.count <= BrowserFrames.maxScreenshot else {
+                throw BrowserError("too_large", "PDF \(out.data.count / 1024 / 1024) MiB，超过 8 MiB 上限；改用 screenshot --clip 分段截图")
+            }
+            return (out.data.base64EncodedString(), out.data.count, out.pages)
+        }.value
+        try check(view)
+        return ["pdf": encoded.base64, "bytes": encoded.bytes, "pages": encoded.pages, "paper": paper.name,
+                "landscape": landscape]
     }
 
     private func paperSize(_ raw: String?, landscape: Bool) throws -> Paper {
@@ -1556,7 +1599,7 @@ final class BrowserAutomation {
 
     /// Cuts createPDF's single tall page onto paper-sized pages, scaled to the
     /// paper width. A document WebKit already paginated is kept as it is.
-    private static func repage(_ data: Data, paper: CGSize) throws -> (data: Data, pages: Int) {
+    nonisolated private static func repage(_ data: Data, paper: CGSize) throws -> (data: Data, pages: Int) {
         guard let provider = CGDataProvider(data: data as CFData), let doc = CGPDFDocument(provider) else {
             throw BrowserError("pdf_failed", "WebKit 返回的 PDF 无法解析")
         }

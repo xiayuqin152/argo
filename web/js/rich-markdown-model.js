@@ -36,9 +36,25 @@ export const richSchema = new Schema({
 
 const parse = (text) => fromMarkdown(text, { extensions: [gfm(), math(), frontmatter(['yaml', 'toml'])], mdastExtensions: [gfmFromMarkdown(), mathFromMarkdown(), frontmatterFromMarkdown(['yaml', 'toml'])] });
 const children = (node) => Array.from({ length: node.childCount }, (_, i) => node.child(i));
-const attrs = (node) => JSON.stringify(Object.fromEntries(Object.entries(node.attrs).filter(([k]) => k !== 'origin')));
+function sameNonOriginAttrs(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  for (const k in a) {
+    if (k === 'origin') continue;
+    const av = a[k], bv = b[k];
+    if (av === bv) continue;
+    if (av && bv && typeof av === 'object' && typeof bv === 'object') {
+      if (JSON.stringify(av) !== JSON.stringify(bv)) return false;
+    } else return false;
+  }
+  for (const k in b) {
+    if (k !== 'origin' && !(k in a) && b[k] !== undefined) return false;
+  }
+  return true;
+}
 const rawHandler = (n) => n.value;
-const print = (ast, options = {}) => toMarkdown(ast, { extensions: [gfmToMarkdown(), mathToMarkdown()], handlers: { rawSource: rawHandler }, bullet: '-', fences: true, listItemIndent: 'one', ...options }).replace(/\n$/, '');
+const printExtensions = [gfmToMarkdown(), mathToMarkdown()];
+const print = (ast, options = {}) => toMarkdown(ast, { extensions: printExtensions, handlers: { rawSource: rawHandler }, bullet: '-', fences: true, listItemIndent: 'one', ...options }).replace(/\n$/, '');
 const inlineSize = (a) => a.children ? a.children.reduce((n, c) => n + inlineSize(c), 0) : ['text', 'inlineCode'].includes(a.type) ? a.value.length : 1;
 const offsetInRaw = (raw, index) => {
   let at = 0;
@@ -103,6 +119,9 @@ export class MarkdownDocument {
       shift(ast);
     }
     this.ast = ast;
+    this._patchCache = new WeakMap();
+    this._canonicalCache = new WeakMap();
+    this._hasSourceBlock = new WeakSet();
     const nodes = ast.children.map((n) => this.convert(n));
     this.doc = richSchema.node('doc', null, nodes.length ? nodes : [richSchema.node('paragraph')]);
     let end = this.bom.length;
@@ -112,6 +131,9 @@ export class MarkdownDocument {
   remember(ast, type, extra = {}, content = null) {
     const id = ++this.nextID;
     const node = richSchema.node(type, { ...extra, origin: id }, content);
+    if (type === 'source_block' || (Array.isArray(content) && content.some((c) => this._hasSourceBlock.has(c)))) {
+      this._hasSourceBlock.add(node);
+    }
     const r = { start: ast.position.start.offset, end: ast.position.end.offset, ast, node };
     this.records.set(id, r);
     if (['paragraph', 'heading', 'table_header', 'table_cell'].includes(type)) {
@@ -164,8 +186,8 @@ export class MarkdownDocument {
         case 'heading': return this.remember(a, 'heading', { level: a.depth }, this.inline(a.children));
         case 'blockquote': return this.remember(a, 'blockquote', {}, blocks());
         case 'list': {
-          const content = blocks(); let unsupported = false;
-          for (const n of content) { if (n.type.name === 'source_block') unsupported = true; n.descendants((c) => { if (c.type.name === 'source_block') unsupported = true; }); }
+          const content = blocks();
+          const unsupported = content.some((n) => this._hasSourceBlock.has(n));
           return unsupported ? raw() : this.remember(a, a.ordered ? 'ordered_list' : 'bullet_list', a.ordered ? { order: a.start || 1 } : {}, content);
         }
         case 'listItem': {
@@ -202,6 +224,8 @@ export class MarkdownDocument {
     }
   }
   canonical(node) {
+    const cached = this._canonicalCache.get(node);
+    if (cached !== undefined) return cached;
     const ast = asAST(node);
     let text;
     if (node.type.name === 'list_item') {
@@ -214,7 +238,9 @@ export class MarkdownDocument {
         if (marker[0].length > width) text = text.replace(/\n/g, '\n' + ' '.repeat(marker[0].length - width));
       }
     } else text = print(ast);
-    return node.type.name === 'source_block' ? text : text.replace(/\r?\n/g, this.eol);
+    const out = node.type.name === 'source_block' ? text : text.replace(/\r?\n/g, this.eol);
+    this._canonicalCache.set(node, out);
+    return out;
   }
   patchList(node, r) {
     const old = children(r.node), positions = new Map(old.map((n, i) => [n.attrs.origin, i]));
@@ -254,8 +280,9 @@ export class MarkdownDocument {
     const right = /^\s*$/.test(parts.at(-1)) ? '|' + parts.pop() : '';
     const columns = new Map(), cellRows = new Map();
     for (const row of oldRows) children(row).forEach((cell, i) => { columns.set(cell.attrs.origin, i); cellRows.set(cell.attrs.origin, row); });
+    const rows = children(node);
     const mapping = children(node.firstChild).map((cell, i) => {
-      for (const row of children(node)) { const oldColumn = columns.get(row.child(i).attrs.origin); if (oldColumn !== undefined) return oldColumn; }
+      for (const row of rows) { const oldColumn = columns.get(row.child(i).attrs.origin); if (oldColumn !== undefined) return oldColumn; }
       return null;
     });
     const sameColumns = mapping.length === parts.length && mapping.every((n, i) => n === i);
@@ -277,7 +304,6 @@ export class MarkdownDocument {
         return body;
       }).join('|') + suffix;
     };
-    const rows = children(node);
     return rowText(rows[0]) + match[1] + rule + (rows.length > 1 ? (match[3] || this.eol) + rows.slice(1).map(rowText).join(this.eol) : '');
   }
   patchInline(node, r) {
@@ -326,12 +352,19 @@ export class MarkdownDocument {
     return this.source.slice(r.start, r.inlineStart) + value.replace(/\r?\n/g, this.eol) + this.source.slice(r.inlineEnd, r.end);
   }
   patch(node) {
+    const cached = this._patchCache.get(node);
+    if (cached !== undefined) return cached;
+    const out = this._patch(node);
+    this._patchCache.set(node, out);
+    return out;
+  }
+  _patch(node) {
     const r = this.records.get(node.attrs.origin);
     if (!r || node.type !== r.node.type) return this.canonical(node);
     const original = this.source.slice(r.start, r.end);
     if (node.eq(r.node)) return original;
     if (node.type.name === 'source_block') return node.textContent;
-    const sameAttrs = attrs(node) === attrs(r.node);
+    const sameAttrs = sameNonOriginAttrs(node.attrs, r.node.attrs);
     if (sameAttrs && node.type.name === 'table') return this.patchTable(node, r);
     if (sameAttrs && ['bullet_list', 'ordered_list'].includes(node.type.name) && (node.childCount !== r.node.childCount || children(node).some((n, i) => n.attrs.origin !== r.node.child(i).attrs.origin))) return this.patchList(node, r);
     if (sameAttrs && (node.type.name === 'code_block' || node.type.name === 'math_block')) {
@@ -339,7 +372,7 @@ export class MarkdownDocument {
       if (opening) {
         const close = original.lastIndexOf('\n');
         const marker = opening[2];
-        const collision = node.textContent.split('\n').some((l) => new RegExp(`^ {0,3}\\${marker[0]}{${marker.length},}[ \\t]*$`).test(l));
+        const collision = new RegExp(`^ {0,3}\\${marker[0]}{${marker.length},}[ \\t]*$`, 'm').test(node.textContent);
         if (!collision && close >= opening[0].length - 1) {
           const rawBody = original.slice(opening[0].length, close + 1), ending = /(?:\r\n|\n|\r)$/.exec(rawBody)?.[0] || this.eol;
           const body = rawBody.replace(/(?:\r\n|\n|\r)$/, '');

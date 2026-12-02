@@ -120,8 +120,13 @@ const landingOn = () => (landing && landing.seq === navSeq && landing.ws === app
 // order held under the pointer (OR-006). A press that ends without that click
 // (a drag, a release elsewhere, a cancel) puts the marks and the pane back.
 let pressed = null; // { row, was: [[row, aria-selected]], undo }
+function ownerAgentRow(target) {
+  const sub = target?.closest?.('.subagent-row') ? target.closest('.agent-sublist') : null;
+  if (!sub?.dataset?.sublistFor || !treeEl) return null;
+  return treeEl.querySelector(`[data-id="${CSS.escape('agent:' + sub.dataset.sublistFor)}"]`);
+}
 function pressSelect(e) {
-  const r = e.target.closest('.t-row');
+  const r = e.target.closest('.t-row') || ownerAgentRow(e.target);
   if (!r || !r.matches('.agent-row, .ws-row') || !selectsOnPress(e) || e.target.closest('.row-actions, button, input, a, .tw')) return;
   if (r.classList.contains('ws-row') && r.dataset.ws === app.wsId) return; // its click changes no current row
   unpress();
@@ -256,8 +261,8 @@ export function initSidebar(node, hk) {
     if (r) startRowDrag(e, r, r.dataset.id.slice('agent:'.length), { onDrag: unpress });
   });
   treeEl.addEventListener('click', (e) => {
-    // The pressed row's own click keeps what the press showed.
-    if (pressed?.row.contains(e.target)) pressed = null; else unpress();
+    // The pressed row's own click (or its nested subagent row) keeps what the press showed.
+    if (pressed && (pressed.row.contains(e.target) || ownerAgentRow(e.target) === pressed.row)) pressed = null; else unpress();
     if (rowDragEnded()) { e.stopPropagation(); e.preventDefault(); }
   }, true);
   // A click follows its pointerup in the same task; still pressed after that
@@ -269,11 +274,11 @@ export function initSidebar(node, hk) {
   // (main.js). Moving between a row's own children is not leaving it.
   treeEl.addEventListener('pointerover', (e) => {
     if (e.pointerType === 'touch') return;
-    const t = prefetchTarget(e.target.closest?.('.t-row'));
+    const t = prefetchTarget(e.target.closest?.('.t-row') || ownerAgentRow(e.target));
     if (t) hooks.prefetch?.(t); else hooks.prefetchLeave?.();
   });
   treeEl.addEventListener('pointerout', (e) => {
-    const to = e.relatedTarget?.closest?.('.t-row');
+    const to = e.relatedTarget?.closest?.('.t-row') || ownerAgentRow(e.relatedTarget);
     if (!to || !treeEl.contains(to)) hooks.prefetchLeave?.();
   });
   treeEl.addEventListener('focusin', (e) => {
@@ -385,7 +390,7 @@ export function focusTree() {
   target.focus();
   return true;
 }
-export function setLoadError(message, retry = null) { loadError = message ? { message, retry } : null; render(); }
+export function setLoadError(message, retry = null, { silent = false } = {}) { loadError = message ? { message, retry } : null; if (!silent) render(); }
 
 // GET /api/terminals without ws returns every workspace's terminal, including
 // managed agent metadata and recognised unmanaged CLIs. A failed read keeps
@@ -1160,6 +1165,22 @@ function agentSublistEl(ws, item, previous = null) {
     role: 'group',
     'aria-label': `${ownerTitle} 子 Agent 与工作流`,
     dataset: { sublistFor: item.terminalId },
+    onclick: (e) => {
+      if (!e.target?.closest?.('.subagent-row') || rowDragEnded()) return;
+      navSeq++;
+      if (!app.settings.sidebarFollowOnPress && e?.detail === 1) {
+        pickedAgent = { host: activeHostID(), ws: ws.id, id: item.terminalId };
+        render();
+        return;
+      }
+      pickedAgent = null;
+      openAgentRow(ws, item);
+    },
+    oncontextmenu: (e) => {
+      if (!e.target?.closest?.('.subagent-row')) return;
+      e.preventDefault();
+      agentMenu(e.clientX, e.clientY, ws, item, ownerTitle);
+    },
   }, ...children), ws.id, item.terminalId, item.run, item.context, key);
   node._sidebarKey = key;
   return node;

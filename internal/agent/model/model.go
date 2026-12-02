@@ -604,13 +604,35 @@ type LaneUse struct{ PSM, Env string }
 
 const maxLanes = 5
 
+// appendBounded appends x to s and keeps at most the latest max elements,
+// shifting in place when full and clearing evicted tail slots so steady-state
+// appends allocate nothing and release evicted references immediately.
+func appendBounded[T any](s []T, x T, max int) []T {
+	if max <= 0 {
+		clear(s)
+		return s[:0]
+	}
+	if len(s) < max {
+		return append(s, x)
+	}
+	drop := len(s) - max + 1
+	copy(s, s[drop:])
+	s[max-1] = x
+	clear(s[max:])
+	return s[:max]
+}
+
 // AddLanes records lanes; one used again moves to the end.
 func (a *Agent) AddLanes(uses []LaneUse) {
 	for _, u := range uses {
-		a.Lanes = append(slices.DeleteFunc(a.Lanes, func(x LaneUse) bool { return x == u }), u)
+		a.Lanes = slices.DeleteFunc(a.Lanes, func(x LaneUse) bool { return x == u })
+		a.Lanes = appendBounded(a.Lanes, u, maxLanes)
 	}
 	if len(a.Lanes) > maxLanes {
-		a.Lanes = a.Lanes[len(a.Lanes)-maxLanes:]
+		drop := len(a.Lanes) - maxLanes
+		copy(a.Lanes, a.Lanes[drop:])
+		clear(a.Lanes[maxLanes:])
+		a.Lanes = a.Lanes[:maxLanes]
 	}
 }
 
@@ -648,10 +670,13 @@ func (a *Agent) AddSCMBuilds(call string, at time.Time, builds []SCMBuild) {
 		if slices.ContainsFunc(a.SCMBuilds, b.sameCommand) {
 			continue
 		}
-		a.SCMBuilds = append(a.SCMBuilds, b)
+		a.SCMBuilds = appendBounded(a.SCMBuilds, b, maxSCMBuilds)
 	}
 	if len(a.SCMBuilds) > maxSCMBuilds {
-		a.SCMBuilds = a.SCMBuilds[len(a.SCMBuilds)-maxSCMBuilds:]
+		drop := len(a.SCMBuilds) - maxSCMBuilds
+		copy(a.SCMBuilds, a.SCMBuilds[drop:])
+		clear(a.SCMBuilds[maxSCMBuilds:])
+		a.SCMBuilds = a.SCMBuilds[:maxSCMBuilds]
 	}
 }
 
@@ -683,10 +708,7 @@ func (l *Commands) Start(c Command) {
 	if c.At.IsZero() {
 		c.At = c.Started
 	}
-	*l = append(*l, c)
-	if len(*l) > maxCommands {
-		*l = (*l)[len(*l)-maxCommands:]
-	}
+	*l = appendBounded(*l, c, maxCommands)
 }
 
 // End records the result of the started command with that id and returns
@@ -791,10 +813,7 @@ func (a *Agent) NoteSearch(id, text string, callAt, at time.Time, ran bool) {
 		}
 	}
 	a.WebSearch.Known++
-	a.WebSearch.Recent = append(a.WebSearch.Recent, Search{ID: id, At: at, Ran: ran})
-	if len(a.WebSearch.Recent) > maxSearches {
-		a.WebSearch.Recent = a.WebSearch.Recent[len(a.WebSearch.Recent)-maxSearches:]
-	}
+	a.WebSearch.Recent = appendBounded(a.WebSearch.Recent, Search{ID: id, At: at, Ran: ran}, maxSearches)
 	if ran {
 		return
 	}
@@ -845,10 +864,7 @@ func (a *Agent) OpenTool(c ToolCall) {
 		}
 	}
 	c.Activity = ClipMasked(OneLine(c.Activity), 160)
-	a.Open = append(a.Open, c)
-	if len(a.Open) > maxOpen {
-		a.Open = a.Open[len(a.Open)-maxOpen:]
-	}
+	a.Open = appendBounded(a.Open, c, maxOpen)
 }
 
 // CloseTool records that a tool call returned; without an id it closes the
@@ -856,7 +872,9 @@ func (a *Agent) OpenTool(c ToolCall) {
 func (a *Agent) CloseTool(id, name string) {
 	for i, o := range a.Open {
 		if id != "" && o.ID == id || id == "" && o.Name == name {
-			a.Open = append(a.Open[:i:i], a.Open[i+1:]...)
+			copy(a.Open[i:], a.Open[i+1:])
+			a.Open[len(a.Open)-1] = ToolCall{}
+			a.Open = a.Open[:len(a.Open)-1]
 			return
 		}
 	}
@@ -865,13 +883,18 @@ func (a *Agent) CloseTool(id, name string) {
 // SettleTools drops the calls started up to at: the turn they belong to is
 // over (it ended, or a new prompt started the next one).
 func (a *Agent) SettleTools(at time.Time) {
-	kept := a.Open[:0:0]
+	if len(a.Open) == 0 {
+		return
+	}
+	n := 0
 	for _, o := range a.Open {
 		if o.At.After(at) {
-			kept = append(kept, o)
+			a.Open[n] = o
+			n++
 		}
 	}
-	a.Open = kept
+	clear(a.Open[n:])
+	a.Open = a.Open[:n]
 }
 
 const maxOpen = 32
@@ -1009,15 +1032,21 @@ func AddChange(changes []Change, c Change) []Change {
 		if c.At.After(merged.At) {
 			merged.At = c.At
 		}
-		changes = append(changes[:i], changes[i+1:]...)
-		return append([]Change{merged}, changes...)
+		copy(changes[1:i+1], changes[:i])
+		changes[0] = merged
+		return changes
 	}
 	c.Edits = 1
-	changes = append([]Change{c}, changes...)
-	if len(changes) > maxChanges {
-		changes = changes[:maxChanges]
+	if len(changes) < maxChanges {
+		changes = append(changes, Change{})
+		copy(changes[1:], changes[:len(changes)-1])
+		changes[0] = c
+		return changes
 	}
-	return changes
+	copy(changes[1:maxChanges], changes[:maxChanges-1])
+	changes[0] = c
+	clear(changes[maxChanges:])
+	return changes[:maxChanges]
 }
 
 // MoveChange records a file the agent renamed from one path to c.Path: its
@@ -1029,7 +1058,9 @@ func MoveChange(changes []Change, from string, c Change) []Change {
 		if changes[i].Path == from {
 			old := changes[i]
 			before = &old
-			changes = append(changes[:i:i], changes[i+1:]...)
+			copy(changes[i:], changes[i+1:])
+			changes[len(changes)-1] = Change{}
+			changes = changes[:len(changes)-1]
 			break
 		}
 	}
@@ -1072,10 +1103,7 @@ func (a *Agent) Act(text string, at time.Time) {
 	if n := len(a.Steps); n > 0 && a.Steps[n-1].Text == a.Activity {
 		return // polling the same action again is not a new step
 	}
-	a.Steps = append(a.Steps, Entry{Time: at, Role: "step", Text: a.Activity})
-	if len(a.Steps) > MaxSteps {
-		a.Steps = a.Steps[len(a.Steps)-MaxSteps:]
-	}
+	a.Steps = appendBounded(a.Steps, Entry{Time: at, Role: "step", Text: a.Activity}, MaxSteps)
 }
 
 // MaxSteps bounds the actions each agent keeps; the snapshot holds every
@@ -1103,10 +1131,7 @@ func (a *Agent) AddEffect(e Effect) {
 			return
 		}
 	}
-	a.Effects = append(a.Effects, e)
-	if len(a.Effects) > maxEffects {
-		a.Effects = a.Effects[len(a.Effects)-maxEffects:]
-	}
+	a.Effects = appendBounded(a.Effects, e, maxEffects)
 }
 
 // FailEffect marks the effect of call id as failed.
@@ -1159,10 +1184,7 @@ func (a *Agent) Result(r ToolResult) {
 		return
 	}
 	text, failed := r.Text, r.Failed
-	a.Results = append(a.Results, r)
-	if len(a.Results) > MaxResults {
-		a.Results = a.Results[len(a.Results)-MaxResults:]
-	}
+	a.Results = appendBounded(a.Results, r, MaxResults)
 	for i := len(a.Steps) - 1; i >= 0; i-- {
 		if a.Steps[i].Text == text {
 			a.Steps[i].Failed, a.Steps[i].Ended = failed, true
@@ -1177,7 +1199,9 @@ const MaxResults = 64
 
 // Clone copies an agent so later native records cannot change the copy.
 func (a Agent) Clone() Agent {
-	if a.Background != nil {
+	if len(a.Background) == 0 {
+		a.Background = nil
+	} else {
 		background := make(map[string]BackgroundTask, len(a.Background))
 		for id, task := range a.Background {
 			background[id] = task
@@ -1187,10 +1211,14 @@ func (a Agent) Clone() Agent {
 	a.Entries = slices.Clone(a.Entries)
 	a.UserTurns = slices.Clone(a.UserTurns)
 	for i := range a.Entries {
-		a.Entries[i].Images = slices.Clone(a.Entries[i].Images)
+		if len(a.Entries[i].Images) > 0 {
+			a.Entries[i].Images = slices.Clone(a.Entries[i].Images)
+		}
 	}
 	for i := range a.UserTurns {
-		a.UserTurns[i].Images = slices.Clone(a.UserTurns[i].Images)
+		if len(a.UserTurns[i].Images) > 0 {
+			a.UserTurns[i].Images = slices.Clone(a.UserTurns[i].Images)
+		}
 	}
 	a.Steps = slices.Clone(a.Steps)
 	a.Effects = slices.Clone(a.Effects)
@@ -1201,17 +1229,7 @@ func (a Agent) Clone() Agent {
 	a.Lanes = slices.Clone(a.Lanes)
 	a.WebSearch.Recent = slices.Clone(a.WebSearch.Recent)
 	a.EphemeralEnvs = slices.Clone(a.EphemeralEnvs)
-	a.Plan = a.Plan.clone()
 	a.Commands = slices.Clone(a.Commands)
-	if a.LastCheck != nil {
-		c := *a.LastCheck
-		a.LastCheck = &c
-	}
-	a.Usage.Limits = slices.Clone(a.Usage.Limits)
-	if a.Usage.Cache != nil {
-		c := *a.Usage.Cache
-		a.Usage.Cache = &c
-	}
 	if a.Ask != nil {
 		ask := *a.Ask
 		ask.Options = slices.Clone(ask.Options)
@@ -1224,10 +1242,6 @@ func (a Agent) Clone() Agent {
 			}
 		}
 		a.Ask = &ask
-	}
-	if a.Permission != nil {
-		p := *a.Permission
-		a.Permission = &p
 	}
 	return a
 }
@@ -1366,11 +1380,7 @@ func CleanWithSpans(s string, spans [][2]int) (string, [][2]int) {
 		mapped[index][1] -= removed
 		index++
 	}
-	text := stripObserved(s, func(at int, runes []rune) {
-		n := 0
-		for _, r := range runes {
-			n += utf8.RuneLen(r)
-		}
+	text := stripObserved(s, func(at, n int) {
 		start, end := at+removed, at+removed+n
 		for index < len(spans) && spans[index][1] <= start {
 			shift()
@@ -1392,45 +1402,90 @@ func strip(s string) string {
 	return stripObserved(s, nil)
 }
 
-func stripObserved(s string, removed func(int, []rune)) string {
+// nextValidRune decodes the next rune in s matching strings.ToValidUTF8(s, "\uFFFD"):
+// consecutive invalid UTF-8 bytes collapse into a single U+FFFD, while literal
+// 3-byte U+FFFD stays distinct.
+func nextValidRune(s string, i int) (rune, int) {
+	if b := s[i]; b < utf8.RuneSelf {
+		return rune(b), i + 1
+	}
+	r, size := utf8.DecodeRuneInString(s[i:])
+	if r != utf8.RuneError || size != 1 {
+		return r, i + size
+	}
+	j := i + 1
+	for j < len(s) {
+		if s[j] < utf8.RuneSelf {
+			break
+		}
+		nr, nsize := utf8.DecodeRuneInString(s[j:])
+		if nr != utf8.RuneError || nsize != 1 {
+			break
+		}
+		j++
+	}
+	return utf8.RuneError, j
+}
+
+func stripObserved(s string, removed func(at, n int)) string {
 	var out strings.Builder
-	r := []rune(strings.ToValidUTF8(s, "�"))
-	for i := 0; i < len(r); i++ {
-		c := r[i]
+	out.Grow(len(s))
+	for i := 0; i < len(s); {
+		c, next := nextValidRune(s, i)
+		i = next
 		if c == 0x1b {
-			start := i
-			if i+1 < len(r) && r[i+1] == '[' {
-				i += 2
-				for i < len(r) && !(r[i] >= 0x40 && r[i] <= 0x7e) {
-					i++
-				}
-			} else if i+1 < len(r) && (r[i+1] == ']' || r[i+1] == 'P' || r[i+1] == '_' || r[i+1] == '^') {
-				i += 2
-				for i < len(r) {
-					if r[i] == 7 {
-						break
+			n := 1
+			if i < len(s) {
+				c2, next2 := nextValidRune(s, i)
+				i = next2
+				n += utf8.RuneLen(c2)
+				if c2 == '[' {
+					for i < len(s) {
+						cr, nr := nextValidRune(s, i)
+						i = nr
+						n += utf8.RuneLen(cr)
+						if cr >= 0x40 && cr <= 0x7e {
+							break
+						}
 					}
-					if r[i] == 0x1b && i+1 < len(r) && r[i+1] == '\\' {
-						i++
-						break
+				} else if c2 == ']' || c2 == 'P' || c2 == '_' || c2 == '^' {
+					for i < len(s) {
+						cr, nr := nextValidRune(s, i)
+						i = nr
+						n += utf8.RuneLen(cr)
+						if cr == 7 {
+							break
+						}
+						if cr == 0x1b && i < len(s) && s[i] == '\\' {
+							i++
+							n++
+							break
+						}
 					}
-					i++
 				}
-			} else if i+1 < len(r) {
-				i++
 			}
 			if removed != nil {
-				removed(out.Len(), r[start:min(i+1, len(r))])
+				removed(out.Len(), n)
 			}
 			continue
 		}
 		if c == '\n' || c == '\t' {
-			out.WriteRune(c)
+			out.WriteByte(byte(c))
+			continue
+		}
+		if c < utf8.RuneSelf {
+			if c < 0x20 || c == 0x7f {
+				if removed != nil {
+					removed(out.Len(), 1)
+				}
+				continue
+			}
+			out.WriteByte(byte(c))
 			continue
 		}
 		if unicode.IsControl(c) || unicode.Is(unicode.Cf, c) {
 			if removed != nil {
-				removed(out.Len(), r[i:i+1])
+				removed(out.Len(), utf8.RuneLen(c))
 			}
 			continue
 		}
@@ -1439,7 +1494,144 @@ func stripObserved(s string, removed func(int, []rune)) string {
 	return out.String()
 }
 
-func OneLine(s string) string { return strings.Join(strings.Fields(Clean(s)), " ") }
+// isOneLineClean reports whether s is already valid UTF-8, free of terminal
+// controls/Cf characters and non-ASCII spaces, and has no leading, trailing,
+// or consecutive spaces — so OneLine(s) == s with zero allocations.
+func isOneLineClean(s string) bool {
+	if s == "" {
+		return true
+	}
+	if s[0] == ' ' || s[len(s)-1] == ' ' {
+		return false
+	}
+	prevSpace := false
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			if b < 0x20 || b == 0x7f {
+				return false
+			}
+			if b == ' ' {
+				if prevSpace {
+					return false
+				}
+				prevSpace = true
+			} else {
+				prevSpace = false
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if (r == utf8.RuneError && size == 1) || unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return false
+		}
+		prevSpace = false
+		i += size
+	}
+	return true
+}
+
+func OneLine(s string) string {
+	if isOneLineClean(s) {
+		return s
+	}
+	clean := Clean(s)
+	trimmed := strings.TrimFunc(clean, unicode.IsSpace)
+	if trimmed == "" {
+		return ""
+	}
+	outLen := 0
+	needBuild := false
+	inSpace := false
+	for i := 0; i < len(trimmed); {
+		if b := trimmed[i]; b < utf8.RuneSelf {
+			if b == ' ' {
+				if inSpace {
+					needBuild = true
+				} else {
+					inSpace = true
+					outLen++
+				}
+				i++
+				continue
+			}
+			if b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r' {
+				needBuild = true
+				if !inSpace {
+					inSpace = true
+					outLen++
+				}
+				i++
+				continue
+			}
+			inSpace = false
+			outLen++
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(trimmed[i:])
+		if unicode.IsSpace(r) {
+			needBuild = true
+			if !inSpace {
+				inSpace = true
+				outLen++
+			}
+		} else {
+			inSpace = false
+			outLen += size
+		}
+		i += size
+	}
+	if !needBuild {
+		if len(s)-len(trimmed) > 256 && len(trimmed)*2 < len(s) {
+			return strings.Clone(trimmed)
+		}
+		return trimmed
+	}
+	var b strings.Builder
+	b.Grow(outLen)
+	start := -1
+	for i := 0; i < len(trimmed); {
+		if c := trimmed[i]; c < utf8.RuneSelf {
+			if c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r' {
+				if start >= 0 {
+					if b.Len() > 0 {
+						b.WriteByte(' ')
+					}
+					b.WriteString(trimmed[start:i])
+					start = -1
+				}
+				i++
+				continue
+			}
+			if start < 0 {
+				start = i
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(trimmed[i:])
+		if unicode.IsSpace(r) {
+			if start >= 0 {
+				if b.Len() > 0 {
+					b.WriteByte(' ')
+				}
+				b.WriteString(trimmed[start:i])
+				start = -1
+			}
+		} else if start < 0 {
+			start = i
+		}
+		i += size
+	}
+	if start >= 0 {
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(trimmed[start:])
+	}
+	return b.String()
+}
 
 // OneLineBounded is OneLine(s) clipped to max runes, but it stops scanning the
 // cleaned text once the joined prefix reaches the clip budget. A native
@@ -1586,11 +1778,7 @@ func AddUserTurn(turns []Entry, e Entry) []Entry {
 			return turns
 		}
 	}
-	turns = append(turns, e)
-	if len(turns) > 100 {
-		turns = turns[len(turns)-100:]
-	}
-	return turns
+	return appendBounded(turns, e, 100)
 }
 
 func AddEntry(entries []Entry, e Entry) []Entry {
@@ -1599,11 +1787,7 @@ func AddEntry(entries []Entry, e Entry) []Entry {
 	if strings.TrimSpace(e.Text) == "" && len(e.Images) == 0 {
 		return entries
 	}
-	entries = append(entries, e)
-	if len(entries) > 100 {
-		entries = entries[len(entries)-100:]
-	}
-	return entries
+	return appendBounded(entries, e, 100)
 }
 
 func clipEntry(e Entry) Entry {

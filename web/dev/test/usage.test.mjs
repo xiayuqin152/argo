@@ -4,10 +4,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
   formatTokens, usagePercent, usageMetrics, usageText, loopNudge, loopRecent, usageTooltip, usageHead, elapsed, busyText, stuckText, stuckLabel, isStuck, STUCK_AFTER_SECONDS, STUCK_GRACE_SECONDS, clock,
-  AUTO_RESUME_DEFAULT, resumeRefusal, errorIdentity, memberResumeCard, limitResetText, limitText, cacheChip, nextCacheChange, CACHE_COLD_FOR, fallbackText,
+  AUTO_RESUME_DEFAULT, resumeRefusal, errorIdentity, memberResumeCard, limitResetText, limitText, dayClock, cacheChip, nextCacheChange, CACHE_COLD_FOR, fallbackText,
   quotaNote, quotaResetAt,
   patrolOf, patrolText, nextPatrolChange, coldSend, nextColdSend, recacheNote, consumptionRows,
 } from '../../js/usage.js';
+import { setUserZone, userZone } from '../../js/time-text.js';
 
 const NOW = Date.UTC(2026, 9, 31, 12, 0, 0);
 const ago = (seconds) => new Date(NOW - seconds * 1000).toISOString();
@@ -424,4 +425,94 @@ test('FT149-03 the resume line says what this resume re-caches', () => {
   assert.equal(recacheNote({ at: ago(1), tokens: 480240 }), '这次恢复带回约 48万 token 上下文', 'an older CLI without the expiry');
   assert.equal(recacheNote({ at: ago(1) }), '');
   assert.equal(recacheNote(null), '');
+});
+
+test('dayClock caches per minute-bucket and zone, isolates 0 vs "0", and usageHead/usageText/usageMetrics avoid redundant formatToParts', () => {
+  const prevZone = userZone();
+  const origFormatToParts = Intl.DateTimeFormat.prototype.formatToParts;
+  let formatCalls = 0;
+  Intl.DateTimeFormat.prototype.formatToParts = function (...args) {
+    formatCalls++;
+    return origFormatToParts.apply(this, args);
+  };
+  try {
+    setUserZone('Asia/Shanghai');
+    const at = '2026-11-06T00:05:00+08:00';
+    const beforeMidnight = Date.parse('2026-11-05T23:59:10+08:00');
+    const sameMinute = Date.parse('2026-11-05T23:59:50+08:00');
+    const afterMidnight = Date.parse('2026-11-06T00:00:00+08:00');
+
+    // First call formats; second call within same minute bucket hits cache.
+    formatCalls = 0;
+    assert.equal(dayClock(at, beforeMidnight), '明天 00:05');
+    assert.equal(formatCalls, 2);
+    assert.equal(dayClock(at, sameMinute), '明天 00:05');
+    assert.equal(formatCalls, 2, 'same minute bucket reuses cached value');
+
+    // Crossing midnight invalidates bucket and produces today clock.
+    assert.equal(dayClock(at, afterMidnight), '00:05');
+    assert.equal(formatCalls, 4, 'minute transition refreshes cache');
+
+    // setUserZone invalidates immediately at the same timestamp.
+    setUserZone('UTC');
+    assert.equal(dayClock(at, afterMidnight), '16:05');
+    assert.equal(formatCalls, 6, 'zone change invalidates cache');
+
+    // Numeric 0 vs string '0' do not collide in cache.
+    const numZero = dayClock(0, afterMidnight);
+    const strZero = dayClock('0', afterMidnight);
+    assert.equal(numZero, '1970-01-01');
+    assert.notEqual(strZero, numZero, '0 and "0" use distinct type-prefixed cache keys');
+    // Non-finite now or invalid at bypasses cache safely.
+    assert.equal(dayClock(at, NaN), dayClock(at, Date.now()));
+    assert.equal(dayClock(null, afterMidnight), '');
+
+    // usageHead and usageText (<100% quota) perform 0 formatToParts calls.
+    const sample = {
+      context: 152_000, window: 200_000, percent: 76, compactions: 2,
+      cache: { hitRatio: 0.82, warm: true },
+      limits: [
+        { kind: 'five_hour', percent: 45, resetsAt: '2026-11-06T05:00:00Z' },
+        { kind: 'seven_day', percent: 30, resetsAt: '2026-11-12T05:00:00Z' },
+      ],
+    };
+    formatCalls = 0;
+    const head = usageHead(sample);
+    assert.deepEqual(head, { text: '上下文 15.2万 / 20万 · 压缩 2', known: true, percent: 76, warn: false, level: '' });
+    assert.equal(formatCalls, 0, 'usageHead incurs 0 formatToParts calls');
+
+    const text = usageText(sample);
+    assert.equal(text, '上下文占用 15.2万/20万（76%） · 压缩 2 次 · 缓存命中 82% · 5 小时额度 45%');
+    assert.equal(formatCalls, 0, 'usageText with <100% quota incurs 0 formatToParts calls');
+
+    // usageMetrics computes both text and title with at most 1 limitResetText call per limit,
+    // and repeated calls in the same minute hit dayClock cache (0 additional formatToParts calls).
+    formatCalls = 0;
+    const m1 = usageMetrics(sample);
+    const firstCalls = formatCalls;
+    assert.equal(firstCalls, 4, 'cold usageMetrics formats five_hour + seven_day once each (2 parts each)');
+    assert.equal(m1.fiveHourText, '45%');
+    assert.match(m1.fiveHourTitle, /^45% · .* 重置$/);
+    assert.equal(m1.sevenDayText, '30%');
+    assert.match(m1.sevenDayTitle, /^30% · .* 重置$/);
+    assert.equal(usageHead(sample).text, '上下文 15.2万 / 20万 · 压缩 2');
+    assert.equal(usageText(sample), '上下文占用 15.2万/20万（76%） · 压缩 2 次 · 缓存命中 82% · 5 小时额度 45%');
+
+    const m2 = usageMetrics(sample);
+    assert.deepEqual(m2, m1);
+    assert.equal(formatCalls, firstCalls, 'warm usageMetrics hits dayClock cache with 0 extra formatToParts calls');
+
+    // Exhausted quota (>=100%) still renders reset time in both usageText and usageMetrics.
+    const exhausted = {
+      ...sample,
+      limits: [{ kind: 'five_hour', percent: 100, resetsAt: '2026-11-06T05:00:00Z' }],
+    };
+    const mEx = usageMetrics(exhausted);
+    assert.equal(mEx.fiveHourText, mEx.fiveHourTitle);
+    assert.match(mEx.fiveHourText, /^100% · .* 重置$/);
+    assert.equal(usageText(exhausted), `上下文占用 15.2万/20万（76%） · 压缩 2 次 · 缓存命中 82% · 5 小时额度 ${mEx.fiveHourText}`);
+  } finally {
+    Intl.DateTimeFormat.prototype.formatToParts = origFormatToParts;
+    setUserZone(prevZone);
+  }
 });

@@ -11,6 +11,7 @@ import (
 
 	"loom/internal/discover"
 	"loom/internal/gitx"
+	"loom/internal/paths"
 	"loom/internal/workspace"
 	"loom/internal/worktrees"
 	"loom/internal/worktreesetup"
@@ -18,12 +19,113 @@ import (
 
 // Multi-repo tasks (docs/api.md v1.10 「多仓库任务」). A task is the set of
 // worktrees sharing one directory name across the workspace's repos.
+//
+// 4-tier deadlock-free lock order:
+//   Tier 1: "n:"+dir (createTask only)
+//   Tier 2: "p:"+projectID (all task mutation handlers)
+//   Tier 3: sorted deduplicated "r:"+canonicalCommonDir (around AddRepoWorktreesSparse only)
+//   Tier 4: leaf s.retiredMu / s.WS.mu
 
-var (
-	// taskMu serialises task changes: each one runs git in several repos
-	// before it saves the workspace.
-	taskMu sync.Mutex
-)
+type keyedLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// keyedLocks serializes operations per string key without holding a global lock
+// across unrelated projects or repositories. Zero-value safe.
+type keyedLocks struct {
+	mu    sync.Mutex
+	locks map[string]*keyedLockEntry
+}
+
+func (k *keyedLocks) lock(keys ...string) func() {
+	if len(keys) == 0 {
+		return func() {}
+	}
+	sorted := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if key != "" {
+			sorted = append(sorted, key)
+		}
+	}
+	if len(sorted) == 0 {
+		return func() {}
+	}
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+
+	entries := make([]*keyedLockEntry, len(sorted))
+	k.mu.Lock()
+	if k.locks == nil {
+		k.locks = make(map[string]*keyedLockEntry)
+	}
+	for i, key := range sorted {
+		e := k.locks[key]
+		if e == nil {
+			e = &keyedLockEntry{}
+			k.locks[key] = e
+		}
+		e.refs++
+		entries[i] = e
+	}
+	k.mu.Unlock()
+
+	for _, e := range entries {
+		e.mu.Lock()
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			for i := len(entries) - 1; i >= 0; i-- {
+				entries[i].mu.Unlock()
+			}
+			k.mu.Lock()
+			for i, key := range sorted {
+				e := entries[i]
+				e.refs--
+				if e.refs == 0 && k.locks[key] == e {
+					delete(k.locks, key)
+				}
+			}
+			k.mu.Unlock()
+		})
+	}
+}
+
+func (k *keyedLocks) has(key string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	_, ok := k.locks[key]
+	return ok
+}
+
+func repoLockKey(p string) string {
+	if _, common, ok := gitx.Dirs(p); ok && common != "" {
+		return "r:" + paths.Canonical(common)
+	}
+	return "r:" + paths.Canonical(p)
+}
+
+func (s *Server) hasRetiredTaskName(name string) (bool, error) {
+	s.retiredMu.Lock()
+	defer s.retiredMu.Unlock()
+	retired, err := workspace.OpenRetired()
+	if err != nil {
+		return false, err
+	}
+	return retired.Has(name)
+}
+
+func (s *Server) addRetiredTaskName(name string) error {
+	s.retiredMu.Lock()
+	defer s.retiredMu.Unlock()
+	retired, err := workspace.OpenRetired()
+	if err != nil {
+		return err
+	}
+	return retired.Add(name)
+}
 
 type taskResult struct {
 	Name      string        `json:"name"`
@@ -110,29 +212,32 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("仓库过多"))
 		return
 	}
-	taskMu.Lock()
-	defer taskMu.Unlock()
-	ws, err := s.WS.Get(r.PathValue("id"))
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	repos, err := ws.RepoRoots(body.Repos)
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	retired, err := workspace.OpenRetired()
+	id := r.PathValue("id")
+	ws, err := s.WS.Get(id)
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	dir := workspace.TaskDir(body.Name)
+	unlock := s.taskLocks.lock("n:"+dir, "p:"+ws.ProjectID)
+	defer unlock()
+	ws, err = s.WS.Get(id)
+	if err != nil {
+		unlock()
+		fail(w, err)
+		return
+	}
+	repos, err := ws.RepoRoots(body.Repos)
+	if err != nil {
+		unlock()
+		fail(w, err)
+		return
+	}
 	taken := func(name string) bool {
 		if len(ws.TaskRoots(name)) > 0 {
 			return true
 		}
-		if used, err := retired.Has(name); err != nil || used {
+		if used, err := s.hasRetiredTaskName(name); err != nil || used {
 			return true
 		}
 		for _, repo := range repos {
@@ -143,32 +248,41 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		return false
 	}
 	if len(ws.TaskRoots(dir)) > 0 && !ws.TaskRetired(dir) {
-		conflictName(w, fmt.Sprintf("任务 %s 已存在，请用「追加仓库」", dir), workspace.Suggest(body.Name, taken))
+		sug := workspace.Suggest(body.Name, taken)
+		unlock()
+		conflictName(w, fmt.Sprintf("任务 %s 已存在，请用「追加仓库」", dir), sug)
 		return
 	}
-	used, err := retired.Has(dir)
+	used, err := s.hasRetiredTaskName(dir)
 	if err != nil {
+		unlock()
 		fail(w, err)
 		return
 	}
 	if used || ws.TaskRetired(dir) {
-		conflictName(w, fmt.Sprintf("任务名 %s 用过（Agent 会话历史会串到新任务），请换一个名字", dir), workspace.Suggest(body.Name, taken))
+		sug := workspace.Suggest(body.Name, taken)
+		unlock()
+		conflictName(w, fmt.Sprintf("任务名 %s 用过（Agent 会话历史会串到新任务），请换一个名字", dir), sug)
 		return
 	}
-	paths := make([]string, len(repos))
+	repoPaths := make([]string, len(repos))
 	bases := make([]string, len(repos))
+	repoKeys := make([]string, len(repos))
 	for i, repo := range repos {
-		paths[i], bases[i] = repo.Path, body.Base
+		repoPaths[i], bases[i] = repo.Path, body.Base
+		repoKeys[i] = repoLockKey(repo.Path)
 	}
-	for id, base := range body.Bases {
-		one, err := ws.RepoRoots([]string{id})
+	for rid, base := range body.Bases {
+		one, err := ws.RepoRoots([]string{rid})
 		if err != nil {
+			unlock()
 			fail(w, err)
 			return
 		}
 		i := slices.IndexFunc(repos, func(r workspace.Root) bool { return r.Path == one[0].Path })
 		if i < 0 {
-			fail(w, invalid("bases 里的仓库 %q 不在 repos 里", id))
+			unlock()
+			fail(w, invalid("bases 里的仓库 %q 不在 repos 里", rid))
 			return
 		}
 		bases[i] = base
@@ -177,21 +291,33 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	for i, repo := range repos {
 		dirs, err := sparseFor(repo.Path, body.Sparse)
 		if err != nil {
+			unlock()
 			fail(w, err)
 			return
 		}
 		sparseSets[i] = dirs
 	}
-	created, err := workspace.AddRepoWorktreesSparse(paths, body.Name, bases, sparseSets)
+	unlockRepos := s.taskLocks.lock(repoKeys...)
+	defer unlockRepos()
+	created, err := workspace.AddRepoWorktreesSparse(repoPaths, body.Name, bases, sparseSets)
+	unlockRepos()
+	if err != nil {
+		unlock()
+		fail(w, err)
+		return
+	}
+	if err := s.addRetiredTaskName(dir); err != nil {
+		unlock()
+		fail(w, fmt.Errorf("worktree 已创建，但记录任务名失败：%w", err))
+		return
+	}
+	out, err := s.finishTask(ws, dir, repos, created, true, body.Requirement, body.Nonce)
+	unlock()
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	if err := retired.Add(dir); err != nil {
-		fail(w, fmt.Errorf("worktree 已创建，但记录任务名失败：%w", err))
-		return
-	}
-	s.finishTask(w, ws, dir, repos, created, true, body.Requirement, body.Nonce)
+	writeJSON(w, http.StatusOK, out)
 }
 
 // validNonce: empty (none) or 1–64 of [A-Za-z0-9_-].
@@ -208,26 +334,24 @@ func validNonce(n string) bool {
 }
 
 // finishTask adds exactly the worktrees explicitly created by this request.
-func (s *Server) finishTask(w http.ResponseWriter, ws workspace.Workspace, dir string, repos []workspace.Root, created []workspace.Created, create bool, req *workspace.Requirement, nonce string) {
+func (s *Server) finishTask(ws workspace.Workspace, dir string, repos []workspace.Root, created []workspace.Created, create bool, req *workspace.Requirement, nonce string) (taskResult, error) {
 	var newRoots []workspace.Root
 	for _, c := range created {
 		root, err := workspace.MakeRoot(c.Path)
 		if err != nil {
-			fail(w, fmt.Errorf("worktree 已创建，但无法加入工作区：%w", err))
-			return
+			return taskResult{}, fmt.Errorf("worktree 已创建，但无法加入工作区：%w", err)
 		}
 		newRoots = append(newRoots, root)
 	}
 	saved, err := s.WS.FinishTask(ws.ID, dir, newRoots, create, req, nonce)
 	if err != nil {
-		fail(w, fmt.Errorf("worktree 已创建，但保存工作区失败：%w", err))
-		return
+		return taskResult{}, fmt.Errorf("worktree 已创建，但保存工作区失败：%w", err)
 	}
 	out := taskResult{Name: dir, Repos: make([]taskRepo, len(created)), Workspace: view(saved)}
 	for i, c := range created {
 		out.Repos[i] = taskRepo{Name: strings.TrimSuffix(newRoots[i].Name, " · "+newRoots[i].Worktree), Repo: repos[i].Repo, Created: c}
 	}
-	writeJSON(w, http.StatusOK, out)
+	return out, nil
 }
 
 func (s *Server) addTaskRepo(w http.ResponseWriter, r *http.Request) {
@@ -240,41 +364,62 @@ func (s *Server) addTaskRepo(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	taskMu.Lock()
-	defer taskMu.Unlock()
-	ws, err := s.WS.Get(r.PathValue("id"))
+	id := r.PathValue("id")
+	ws, err := s.WS.Get(id)
 	if err != nil {
+		fail(w, err)
+		return
+	}
+	unlock := s.taskLocks.lock("p:" + ws.ProjectID)
+	defer unlock()
+	ws, err = s.WS.Get(id)
+	if err != nil {
+		unlock()
 		fail(w, err)
 		return
 	}
 	name := r.PathValue("name")
 	existing := ws.TaskRoots(name)
 	if len(existing) == 0 || ws.TaskRetired(name) {
+		unlock()
 		taskNotFound(w, name)
 		return
 	}
 	repos, err := ws.RepoRoots([]string{body.Repo})
 	if err != nil {
+		unlock()
 		fail(w, err)
 		return
 	}
 	for _, t := range existing {
 		if workspace.SameRepo(t.Path, repos[0].Path) {
+			unlock()
 			fail(w, fmt.Errorf("%w：任务 %s 已包含仓库 %s", workspace.ErrConflict, name, t.Repo))
 			return
 		}
 	}
 	sparseDirs, err := sparseFor(repos[0].Path, body.Sparse)
 	if err != nil {
+		unlock()
 		fail(w, err)
 		return
 	}
+	unlockRepo := s.taskLocks.lock(repoLockKey(repos[0].Path))
+	defer unlockRepo()
 	created, err := workspace.AddRepoWorktreesSparse([]string{repos[0].Path}, taskBranch(existing, name), []string{body.Base}, [][]string{sparseDirs})
+	unlockRepo()
+	if err != nil {
+		unlock()
+		fail(w, err)
+		return
+	}
+	out, err := s.finishTask(ws, name, repos, created, false, nil, "")
+	unlock()
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	s.finishTask(w, ws, name, repos, created, false, nil, "")
+	writeJSON(w, http.StatusOK, out)
 }
 
 // taskBranch is the branch a task's worktrees have checked out ("fix/x" for
@@ -339,9 +484,16 @@ func (s *Server) setTaskOf(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	taskMu.Lock()
-	defer taskMu.Unlock()
-	saved, err := s.WS.SetTaskOf(r.PathValue("id"), body.Path, body.Task)
+	id := r.PathValue("id")
+	ws, err := s.WS.Get(id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	unlock := s.taskLocks.lock("p:" + ws.ProjectID)
+	defer unlock()
+	saved, err := s.WS.SetTaskOf(id, body.Path, body.Task)
+	unlock()
 	if err != nil {
 		fail(w, err)
 		return
@@ -461,18 +613,23 @@ func (s *Server) taskChanges(w http.ResponseWriter, r *http.Request) {
 // deleteTask retires the Project's task group. Every root and context remains
 // authorized; no Git worktree, branch, file, editor or terminal is removed.
 func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request) {
-	taskMu.Lock()
-	defer taskMu.Unlock()
+	id := r.PathValue("id")
 	name := r.PathValue("name")
-	saved, err := s.WS.RetireTask(r.PathValue("id"), name)
+	ws, err := s.WS.Get(id)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	retired, err := workspace.OpenRetired()
-	if err == nil {
-		err = retired.Add(name)
+	unlock := s.taskLocks.lock("p:" + ws.ProjectID)
+	defer unlock()
+	saved, err := s.WS.RetireTask(id, name)
+	if err != nil {
+		unlock()
+		fail(w, err)
+		return
 	}
+	err = s.addRetiredTaskName(name)
+	unlock()
 	if err != nil {
 		fail(w, fmt.Errorf("任务已退役，目录与会话保留，但记录已用任务名失败：%w", err))
 		return
@@ -484,10 +641,21 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request) {
 // retirement (FT46-04). missing names the worktrees no longer on disk; the
 // rest come back as they were.
 func (s *Server) restoreTask(w http.ResponseWriter, r *http.Request) {
-	taskMu.Lock()
-	defer taskMu.Unlock()
+	id := r.PathValue("id")
 	name := r.PathValue("name")
-	saved, missing, err := s.WS.UnretireTask(r.PathValue("id"), name)
+	ws, err := s.WS.Get(id)
+	if errors.Is(err, workspace.ErrNotFound) {
+		writeError(w, http.StatusNotFound, fmt.Errorf("没有已退役的任务 %s", name))
+		return
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	unlock := s.taskLocks.lock("p:" + ws.ProjectID)
+	defer unlock()
+	saved, missing, err := s.WS.UnretireTask(id, name)
+	unlock()
 	if errors.Is(err, workspace.ErrNotFound) {
 		writeError(w, http.StatusNotFound, fmt.Errorf("没有已退役的任务 %s", name))
 		return
@@ -502,12 +670,20 @@ func (s *Server) restoreTask(w http.ResponseWriter, r *http.Request) {
 	// FT139-01: a missing worktree whose commit the prune saved can be built
 	// again from it; name those commits (read-only, nothing is created here).
 	rescued := map[string][]worktrees.Rescued{}
-	for _, p := range missing {
+	if len(missing) > 0 {
+		repoByPath := make(map[string]string, len(saved.Roots))
 		for _, root := range saved.Roots {
-			if root.Path != p || root.Repo == "" {
+			if root.Repo != "" {
+				repoByPath[root.Path] = root.Repo
+			}
+		}
+		svc := s.worktreeService()
+		for _, p := range missing {
+			repo := repoByPath[p]
+			if repo == "" {
 				continue
 			}
-			if list, err := s.worktreeService().RescuedFor(r.Context(), saved.ProjectID, root.Repo, p); err == nil && len(list) > 0 {
+			if list, err := svc.RescuedFor(r.Context(), saved.ProjectID, repo, p); err == nil && len(list) > 0 {
 				rescued[p] = list
 			}
 		}

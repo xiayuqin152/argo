@@ -50,9 +50,16 @@ func (h *terminalWakes) continueView(id string, origin terminalAgentIdentity) *t
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for i := len(h.items) - 1; i >= 0; i-- {
-		it := h.items[i]
-		if it.Terminal == id && it.Source == terminalContinueSource && it.Origin.Matches(origin) {
+	if len(h.items) == 0 {
+		return nil
+	}
+	idxs := h.byTerminal[id]
+	if len(idxs) == 0 {
+		return nil
+	}
+	for k := len(idxs) - 1; k >= 0; k-- {
+		it := h.items[idxs[k]]
+		if it.Source == terminalContinueSource && it.Origin.Matches(origin) {
 			if it.Retry.Settled {
 				return nil
 			}

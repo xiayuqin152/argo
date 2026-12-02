@@ -613,3 +613,175 @@ func TestMCPRefusesBrowserOrigins(t *testing.T) {
 	}
 	dial(t, s, s.Token) // the CLI's own handshake still opens
 }
+
+func TestReapSkipsLiveWhenIdleOrWithinStartGrace(t *testing.T) {
+	_, root := testEnv(t)
+	var liveCalls atomic.Int32
+	m, err := New(Options{
+		Bridge:     &fakeBridge{},
+		StartGrace: time.Hour,
+		Live: func() (map[string]bool, error) {
+			liveCalls.Add(1)
+			return map[string]bool{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+
+	// No active sessions: reap must not invoke Live.
+	m.reap()
+	if got := liveCalls.Load(); got != 0 {
+		t.Fatalf("idle reap called Live %d times, want 0", got)
+	}
+
+	// Session within StartGrace: reap must still skip Live.
+	s := startTestSession(t, m, root)
+	m.reap()
+	if got := liveCalls.Load(); got != 0 {
+		t.Fatalf("within-grace reap called Live %d times, want 0", got)
+	}
+	m.mu.Lock()
+	present := m.sessions["run1"] != nil
+	m.mu.Unlock()
+	if !present {
+		t.Fatal("within-grace session was reaped")
+	}
+
+	// Past StartGrace: reap invokes Live once and reaps the missing session.
+	m.mu.Lock()
+	s.started = time.Now().Add(-2 * time.Hour)
+	m.mu.Unlock()
+	m.reap()
+	if got := liveCalls.Load(); got != 1 {
+		t.Fatalf("past-grace reap called Live %d times, want 1", got)
+	}
+	m.mu.Lock()
+	present = m.sessions["run1"] != nil
+	m.mu.Unlock()
+	if present {
+		t.Fatal("past-grace missing session was not reaped")
+	}
+
+	// Idle again after reaping: Live must not be called again.
+	m.reap()
+	if got := liveCalls.Load(); got != 1 {
+		t.Fatalf("post-reap idle call invoked Live %d times, want 1", got)
+	}
+}
+
+func TestSelectionMultiSessionManualContextAndSymlinkRetarget(t *testing.T) {
+	_, base := testEnv(t)
+	rootA := filepath.Join(base, "rootA")
+	rootB := filepath.Join(base, "rootB")
+	missingRoot := filepath.Join(base, "does-not-exist")
+	linkRoot := filepath.Join(base, "active-root")
+	if err := os.MkdirAll(rootA, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rootB, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fileA := filepath.Join(rootA, "a.go")
+	fileB := filepath.Join(rootB, "b.go")
+	if err := os.WriteFile(fileA, []byte("package a\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileB, []byte("package b\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(rootA, linkRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	m := newTestManager(t, &fakeBridge{}, nil)
+	// Fast-path with zero sessions should be a safe no-op.
+	m.Selection(Selection{Workspaces: []string{"w1"}, Path: fileA, StartLine: 1, EndLine: 1, Text: "noop"})
+
+	startRun := func(run string, roots []Root) *Session {
+		t.Helper()
+		if _, err := m.StartSession(run, SessionInfo{
+			WorkspaceID: "w1", Context: "root:" + linkRoot, CWD: linkRoot, Roots: roots,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		s := m.sessions[run]
+		m.mu.Unlock()
+		return s
+	}
+
+	s1 := startRun("run1", []Root{{Path: missingRoot}, {Path: linkRoot}})
+	s2 := startRun("run2", []Root{{Path: missingRoot}, {Path: linkRoot}})
+	s3 := startRun("run3", []Root{{Path: linkRoot}})
+
+	c1 := dialInitialized(t, s1, s1.Token)
+	c2 := dialInitialized(t, s2, s2.Token)
+	c3 := dialInitialized(t, s3, s3.Token)
+
+	// Put run2 into manualContext and drain its clearing notification.
+	if err := s2.useManualContext(fileA); err != nil {
+		t.Fatal(err)
+	}
+	if msg := read(t, c2); msg["method"] != "selection_changed" {
+		t.Fatalf("manualContext clear = %v", msg)
+	}
+
+	// Single-workspace selection with uncleaned path reaches s1 and s3 with cleaned path.
+	uncleanA := filepath.Join(rootA, "sub", "..", "a.go")
+	m.Selection(Selection{Workspaces: []string{"w1"}, Path: uncleanA, StartLine: 1, EndLine: 1, Text: "selA"})
+	for _, tc := range []struct {
+		name string
+		c    *websocket.Conn
+	}{{"run1", c1}, {"run3", c3}} {
+		msg := read(t, tc.c)
+		params := msg["params"].(map[string]any)
+		if msg["method"] != "selection_changed" || params["filePath"] != fileA || params["text"] != "selA" {
+			t.Fatalf("%s selection = %v, want filePath=%s text=selA", tc.name, msg, fileA)
+		}
+	}
+
+	// Multi-workspace selection also reaches s1 and s3, never s2.
+	m.Selection(Selection{Workspaces: []string{"other", "w1"}, Path: fileA, StartLine: 2, EndLine: 2, Text: "multiWS"})
+	for _, tc := range []struct {
+		name string
+		c    *websocket.Conn
+	}{{"run1", c1}, {"run3", c3}} {
+		msg := read(t, tc.c)
+		params := msg["params"].(map[string]any)
+		if params["text"] != "multiWS" {
+			t.Fatalf("%s multi-ws selection = %v", tc.name, msg)
+		}
+	}
+
+	// Retarget symlink linkRoot -> rootB: next Selection call must observe the
+	// new target immediately (no cross-call root cache staleness).
+	if err := os.Remove(linkRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(rootB, linkRoot); err != nil {
+		t.Fatal(err)
+	}
+	// Selection inside old rootA must not be delivered; selection inside rootB must be.
+	m.Selection(Selection{Workspaces: []string{"w1"}, Path: fileA, StartLine: 1, EndLine: 1, Text: "staleA"})
+	time.Sleep(50 * time.Millisecond)
+	m.Selection(Selection{Workspaces: []string{"w1"}, Path: fileB, StartLine: 1, EndLine: 1, Text: "freshB"})
+	for _, tc := range []struct {
+		name string
+		c    *websocket.Conn
+	}{{"run1", c1}, {"run3", c3}} {
+		msg := read(t, tc.c)
+		params := msg["params"].(map[string]any)
+		if params["filePath"] != fileB || params["text"] != "freshB" {
+			t.Fatalf("%s after symlink retarget = %v, want filePath=%s text=freshB", tc.name, msg, fileB)
+		}
+	}
+
+	// Confirm manualContext session s2 never received any native selection.
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	if _, b, err := c2.Read(ctx); err == nil {
+		t.Fatalf("manualContext session received native selection: %s", b)
+	}
+}

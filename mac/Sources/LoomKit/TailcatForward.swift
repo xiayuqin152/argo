@@ -160,18 +160,87 @@ public final class TailcatForward: @unchecked Sendable {
         #endif
         guard let resources = Bundle.main.resourceURL else { throw LoomError.message("Argo 缺少 Tailcat helper，请重新安装") }
         let root = resources.appendingPathComponent("tailcat")
-        let url = root.appendingPathComponent("darwin-\(arch)/argo-tailcat")
-        guard let raw = try? Data(contentsOf: root.appendingPathComponent("manifest.json")),
-              let entries = try? JSONDecoder().decode([String: Entry].self, from: raw),
-              let entry = entries["darwin-\(arch)/argo-tailcat"],
-              let binary = try? Data(contentsOf: url, options: .mappedIfSafe), binary.count == entry.size,
-              SHA256.hash(data: binary).map({ String(format: "%02x", $0) }).joined() == entry.sha256,
-              FileManager.default.isExecutableFile(atPath: url.path) else {
-            throw LoomError.message("Argo 的 Tailcat helper 缺失或校验失败，请重新安装完整安装包")
+        let key = "darwin-\(arch)/argo-tailcat"
+        let url = root.appendingPathComponent(key)
+        let manifestURL = root.appendingPathComponent("manifest.json")
+        return try VerifiedHelperCache.shared.verifiedURL(binary: url, manifest: manifestURL) {
+            guard let raw = try? Data(contentsOf: manifestURL),
+                  let entries = try? JSONDecoder().decode([String: Entry].self, from: raw),
+                  let entry = entries[key],
+                  let binary = try? Data(contentsOf: url, options: .mappedIfSafe), binary.count == entry.size,
+                  SHA256.hash(data: binary).map({ String(format: "%02x", $0) }).joined() == entry.sha256,
+                  FileManager.default.isExecutableFile(atPath: url.path) else {
+                throw LoomError.message("Argo 的 Tailcat helper 缺失或校验失败，请重新安装完整安装包")
+            }
         }
-        return url
         #else
         throw LoomError.message("此平台没有打包 Tailcat helper")
         #endif
     }
 }
+
+#if canImport(CryptoKit)
+/// Coalesces and caches SHA-256 verification of the bundled Tailcat helper
+/// across concurrent Tailcat tunnel startups. Invalidates automatically if the
+/// binary or manifest path, size, mtime, inode, or executable bit changes;
+/// verification failures are never cached.
+private final class VerifiedHelperCache: @unchecked Sendable {
+    static let shared = VerifiedHelperCache()
+
+    private struct Stamp: Equatable {
+        let path: String
+        let size: UInt64
+        let mtime: TimeInterval
+        let inode: UInt64
+
+        static func read(_ url: URL) -> Stamp? {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let size = (attrs[.size] as? NSNumber)?.uint64Value,
+                  let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate,
+                  let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value else {
+                return nil
+            }
+            return Stamp(path: url.path, size: size, mtime: mtime, inode: inode)
+        }
+    }
+
+    private struct Entry {
+        let url: URL
+        let binaryStamp: Stamp
+        let manifestStamp: Stamp
+    }
+
+    private let lock = NSLock()
+    private var cached: Entry?
+
+    func verifiedURL(binary url: URL, manifest manifestURL: URL, verify: () throws -> Void) throws -> URL {
+        lock.lock()
+        defer { lock.unlock() }
+        let currentBinary = Stamp.read(url)
+        let currentManifest = Stamp.read(manifestURL)
+        if let cached,
+           cached.url == url,
+           let currentBinary, let currentManifest,
+           cached.binaryStamp == currentBinary,
+           cached.manifestStamp == currentManifest,
+           FileManager.default.isExecutableFile(atPath: url.path) {
+            return cached.url
+        }
+        do {
+            try verify()
+        } catch {
+            cached = nil
+            throw error
+        }
+        if let currentBinary, let currentManifest,
+           let binaryStamp = Stamp.read(url), let manifestStamp = Stamp.read(manifestURL),
+           binaryStamp == currentBinary, manifestStamp == currentManifest,
+           FileManager.default.isExecutableFile(atPath: url.path) {
+            cached = Entry(url: url, binaryStamp: binaryStamp, manifestStamp: manifestStamp)
+        } else {
+            cached = nil
+        }
+        return url
+    }
+}
+#endif

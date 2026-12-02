@@ -203,19 +203,29 @@ func readPageAround(ctx context.Context, engine, path string, offset int64, chat
 	if offset == 0 {
 		return readPageAfter(ctx, engine, path, 0, PageMessages, chat)
 	}
-	before, err := readPage(ctx, engine, path, offset, 6, chat)
+	f, size, err := openTranscript(path)
 	if err != nil {
 		return Page{}, err
 	}
+	defer f.Close()
+	if err := checkCursor(f, offset, size); err != nil {
+		return Page{}, err
+	}
+	before := Page{Start: offset, End: offset, Size: size, chat: chat, scanLimit: pageScanBytes}
+	if err := readBackward(ctx, f, engine, &before, 6); err != nil {
+		return Page{}, err
+	}
 	if offset == before.Size {
+		before.dedupChatUserPrompts()
 		return before, nil
 	}
-	after, err := readPageAfter(ctx, engine, path, offset, PageMessages, chat)
-	if err != nil {
+	after := Page{Start: offset, End: offset, Size: size, chat: chat, scanLimit: pageScanBytes}
+	if err := readForward(ctx, f, engine, &after, PageMessages); err != nil {
 		return Page{}, err
 	}
 	before.Records = append(before.Records, after.Records...)
 	before.End = after.End
+	before.Size = after.Size
 	before.Skipped += after.Skipped
 	before.SkippedEnd = max(before.SkippedEnd, after.SkippedEnd)
 	before.dedupChatUserPrompts()
@@ -235,21 +245,36 @@ func openTranscript(path string) (*os.File, int64, error) {
 		return nil, 0, err
 	}
 	size := info.Size()
-	buf := make([]byte, pageChunk)
-	for size > 0 {
+	if size <= 0 {
+		return f, 0, nil
+	}
+	var tail [1]byte
+	if _, err := f.ReadAt(tail[:], size-1); err != nil {
+		f.Close()
+		return nil, 0, err
+	}
+	if tail[0] == '\n' {
+		return f, size, nil
+	}
+	rem := size - 1
+	if rem == 0 {
+		return f, 0, nil
+	}
+	buf := make([]byte, min(rem, pageChunk))
+	for rem > 0 {
 		n := int64(len(buf))
-		if n > size {
-			n = size
+		if n > rem {
+			n = rem
 		}
-		read, err := f.ReadAt(buf[:n], size-n)
+		read, err := f.ReadAt(buf[:n], rem-n)
 		if err != nil {
 			f.Close()
 			return nil, 0, err
 		}
 		if i := bytes.LastIndexByte(buf[:read], '\n'); i >= 0 {
-			return f, size - n + int64(i) + 1, nil
+			return f, rem - n + int64(i) + 1, nil
 		}
-		size -= n
+		rem -= n
 	}
 	return f, 0, nil
 }
@@ -263,59 +288,21 @@ func checkCursor(f *os.File, at, size int64) error {
 	if at == 0 || at == size {
 		return nil
 	}
-	b := make([]byte, 1)
-	if _, err := f.ReadAt(b, at-1); err != nil || b[0] != '\n' {
+	var b [1]byte
+	if _, err := f.ReadAt(b[:], at-1); err != nil || b[0] != '\n' {
 		return ErrBadCursor
 	}
 	return nil
 }
 
-// pageRecord classifies and decodes the record [start, end). It reads the head
-// first, so tool output is never read in full.
-func pageRecord(f *os.File, engine string, start, end int64, p *Page) (PageRecord, bool, error) {
-	n := end - start
-	if n <= 0 {
-		return PageRecord{}, false, nil
+func recordWanted(engine string, chat bool, head []byte) bool {
+	if chat {
+		return providers.ChatRecordWanted(engine, head)
 	}
-	head := make([]byte, min(n, pageHead))
-	read, err := f.ReadAt(head, start)
-	if err != nil {
-		return PageRecord{}, false, err
-	}
-	head = head[:read]
-	last := head[len(head)-1]
-	if int64(len(head)) < n {
-		// Even an undecoded tool/oversized record must still end at a real LF.
-		var tail [1]byte
-		read, err := f.ReadAt(tail[:], end-1)
-		if err != nil {
-			return PageRecord{}, false, err
-		}
-		last = tail[read-1]
-	}
-	if last != '\n' {
-		return PageRecord{}, false, io.ErrUnexpectedEOF
-	}
-	if (!p.chat && !providers.SessionRecordWanted(engine, head)) || (p.chat && !providers.ChatRecordWanted(engine, head)) {
-		return PageRecord{}, false, nil
-	}
-	if n > maxRecord {
-		p.Skipped++
-		p.SkippedEnd = max(p.SkippedEnd, end)
-		return PageRecord{}, false, nil
-	}
-	line := head
-	if int64(len(head)) < n {
-		line = make([]byte, n)
-		read, err := f.ReadAt(line, start)
-		if err != nil {
-			return PageRecord{}, false, err
-		}
-		line = line[:read]
-		if line[len(line)-1] != '\n' {
-			return PageRecord{}, false, io.ErrUnexpectedEOF
-		}
-	}
+	return providers.SessionRecordWanted(engine, head)
+}
+
+func decodePageRecord(engine string, start int64, line []byte, p *Page) (PageRecord, bool, error) {
 	var o map[string]any
 	if json.Unmarshal(line, &o) != nil {
 		return PageRecord{}, false, nil
@@ -343,6 +330,85 @@ func pageRecord(f *os.File, engine string, start, end int64, p *Page) (PageRecor
 	return PageRecord{Offset: start, Entries: entries, Steps: steps}, true, nil
 }
 
+// pageRecordBytes classifies and decodes one complete record already in memory.
+func pageRecordBytes(engine string, start int64, line []byte, p *Page) (PageRecord, bool, error) {
+	n := int64(len(line))
+	if n <= 0 {
+		return PageRecord{}, false, nil
+	}
+	if line[len(line)-1] != '\n' {
+		return PageRecord{}, false, io.ErrUnexpectedEOF
+	}
+	head := line[:min(len(line), pageHead)]
+	if !recordWanted(engine, p.chat, head) {
+		return PageRecord{}, false, nil
+	}
+	if n > maxRecord {
+		p.Skipped++
+		p.SkippedEnd = max(p.SkippedEnd, start+n)
+		return PageRecord{}, false, nil
+	}
+	return decodePageRecord(engine, start, line, p)
+}
+
+// pageRecord classifies and decodes the record [start, end). It reads the head
+// first, so tool output is never read in full.
+func pageRecord(f *os.File, engine string, start, end int64, p *Page) (PageRecord, bool, error) {
+	n := end - start
+	if n <= 0 {
+		return PageRecord{}, false, nil
+	}
+	var headBuf [pageHead]byte
+	head := headBuf[:min(n, pageHead)]
+	read, err := f.ReadAt(head, start)
+	if err != nil {
+		return PageRecord{}, false, err
+	}
+	head = head[:read]
+	if int64(len(head)) == n {
+		if head[len(head)-1] != '\n' {
+			return PageRecord{}, false, io.ErrUnexpectedEOF
+		}
+		if !recordWanted(engine, p.chat, head) {
+			return PageRecord{}, false, nil
+		}
+		if n > maxRecord {
+			p.Skipped++
+			p.SkippedEnd = max(p.SkippedEnd, end)
+			return PageRecord{}, false, nil
+		}
+		line := make([]byte, n)
+		copy(line, head)
+		return decodePageRecord(engine, start, line, p)
+	}
+	wanted := recordWanted(engine, p.chat, head)
+	if !wanted || n > maxRecord {
+		// Even an undecoded tool/oversized record must still end at a real LF.
+		var tail [1]byte
+		if _, err := f.ReadAt(tail[:], end-1); err != nil {
+			return PageRecord{}, false, err
+		}
+		if tail[0] != '\n' {
+			return PageRecord{}, false, io.ErrUnexpectedEOF
+		}
+		if !wanted {
+			return PageRecord{}, false, nil
+		}
+		p.Skipped++
+		p.SkippedEnd = max(p.SkippedEnd, end)
+		return PageRecord{}, false, nil
+	}
+	line := make([]byte, n)
+	copy(line, head)
+	if _, err := f.ReadAt(line[len(head):], start+int64(len(head))); err != nil {
+		return PageRecord{}, false, err
+	}
+	if line[len(line)-1] != '\n' {
+		return PageRecord{}, false, io.ErrUnexpectedEOF
+	}
+	return decodePageRecord(engine, start, line, p)
+}
+
 func pageFull(found, steps, messages int, scanned, budget int64) bool {
 	return found >= messages || steps >= pageSteps || scanned >= budget
 }
@@ -354,10 +420,22 @@ func readBackward(ctx context.Context, f *os.File, engine string, p *Page, messa
 	var rev []PageRecord
 	found, steps := 0, 0
 	end := p.Start // the record being looked for ends here
-	pos := end - 1 // its own newline is at end-1; search [lo, pos)
+	pos := p.Start // unread tail ends here; first chunk includes the final LF
+	if pos <= 0 {
+		return nil
+	}
 	full := func() bool { return end < p.Start && pageFull(found, steps, messages, p.End-end, p.scanLimit) }
+	var chunkLo int64
+	var fullChunk []byte
 	take := func(start int64) error {
-		r, ok, err := pageRecord(f, engine, start, end, p)
+		var r PageRecord
+		var ok bool
+		var err error
+		if start >= chunkLo && end <= chunkLo+int64(len(fullChunk)) {
+			r, ok, err = pageRecordBytes(engine, start, fullChunk[start-chunkLo:end-chunkLo], p)
+		} else {
+			r, ok, err = pageRecord(f, engine, start, end, p)
+		}
 		if err != nil {
 			return err
 		}
@@ -370,7 +448,7 @@ func readBackward(ctx context.Context, f *os.File, engine string, p *Page, messa
 		end = start
 		return nil
 	}
-	buf := make([]byte, pageChunk)
+	buf := make([]byte, min(pos, pageChunk))
 	for end > 0 && !full() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -379,25 +457,33 @@ func readBackward(ctx context.Context, f *os.File, engine string, p *Page, messa
 		// Do not repeatedly prefetch a whole chunk when navigation has only
 		// a small budget left. A record crossing the budget is still finished.
 		if remaining := p.scanLimit - (p.End - pos) + 1; remaining > 0 {
+			if pos == p.Start {
+				remaining++
+			}
 			n = min(n, remaining)
 		}
 		lo := max(pos-n, 0)
-		chunk := buf[:pos-lo]
-		read, err := f.ReadAt(chunk, lo)
+		fullChunk = buf[:pos-lo]
+		read, err := f.ReadAt(fullChunk, lo)
 		if err != nil {
 			return err
 		}
-		chunk = chunk[:read]
+		fullChunk = fullChunk[:read]
+		chunkLo = lo
+		search := fullChunk
+		if pos == p.Start && len(search) > 0 {
+			search = search[:len(search)-1]
+		}
 		pos = lo
 		for !full() {
-			i := bytes.LastIndexByte(chunk, '\n')
+			i := bytes.LastIndexByte(search, '\n')
 			if i < 0 {
 				break
 			}
 			if err := take(lo + int64(i) + 1); err != nil {
 				return err
 			}
-			chunk = chunk[:i]
+			search = search[:i]
 		}
 		if lo == 0 && !full() {
 			if err := take(0); err != nil { // the first record has no newline before it
@@ -427,31 +513,54 @@ func readRecordLength(r *bufio.Reader) (int64, error) {
 
 // readForward walks the records from p.End on.
 func readForward(ctx context.Context, f *os.File, engine string, p *Page, messages int) error {
+	found, steps := 0, 0
+	if p.End >= p.Size || pageFull(found, steps, messages, p.End-p.Start, p.scanLimit) {
+		return nil
+	}
 	if _, err := f.Seek(p.End, io.SeekStart); err != nil {
 		return err
 	}
-	r := bufio.NewReaderSize(f, pageChunk)
-	found, steps := 0, 0
+	r := bufio.NewReaderSize(f, int(min(p.Size-p.End, pageChunk)))
 	for p.End < p.Size && !pageFull(found, steps, messages, p.End-p.Start, p.scanLimit) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// Find the record's end without keeping its bytes; pageRecord reads
-		// what it needs by offset.
-		n, err := readRecordLength(r)
-		if errors.Is(err, io.EOF) {
+		first, err := r.ReadSlice('\n')
+		var rec PageRecord
+		var ok bool
+		var n int64
+		if err == nil {
+			n = int64(len(first))
+			if n == 0 || p.End+n > p.Size {
+				break
+			}
+			rec, ok, err = pageRecordBytes(engine, p.End, first, p)
+			if err != nil {
+				return err
+			}
+		} else if errors.Is(err, bufio.ErrBufferFull) {
+			rest, restErr := readRecordLength(r)
+			n = int64(len(first)) + rest
+			if errors.Is(restErr, io.EOF) {
+				// A truncated or still-incomplete tail is outside the complete page.
+				p.Size = p.End
+				return nil
+			}
+			if restErr != nil {
+				return restErr
+			}
+			if n == 0 || p.End+n > p.Size {
+				break
+			}
+			rec, ok, err = pageRecord(f, engine, p.End, p.End+n, p)
+			if err != nil {
+				return err
+			}
+		} else if errors.Is(err, io.EOF) {
 			// A truncated or still-incomplete tail is outside the complete page.
 			p.Size = p.End
 			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if n == 0 || p.End+n > p.Size {
-			break
-		}
-		rec, ok, err := pageRecord(f, engine, p.End, p.End+n, p)
-		if err != nil {
+		} else {
 			return err
 		}
 		if ok {

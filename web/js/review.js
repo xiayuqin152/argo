@@ -10,7 +10,7 @@
 // Message and data formats: review-format.js and web/docs/review.md.
 // MR (v1.11) is site-specific: its 「打开 MR…」 entry lives in the optional
 // site module (docs/api.md v1.16), which calls openReview(ctx, {mode:"mr", mr}).
-import { h, icon, bus, cliLabel, store, asset, stamp } from './util.js';
+import { h, icon, bus, cliLabel, store, asset, ensureStylesheet, stamp } from './util.js';
 import { api, apiFor } from './api.js';
 import { app, loadProfiles, focusRef, stillFocused } from './state.js';
 import { activeSlot } from './host-storage.js';
@@ -29,8 +29,6 @@ import { sinceOf } from './agentstate.js';
 import { deliver, draftInsert } from './delivery.js'; // v1.22 #6: terminal delivery and unsent composer drafts
 import { contextRoots, contextLabel, contextOf, contextExists, parseKey, editorRoots } from './contexts.js';
 import * as F from './review-format.js';
-
-if (!document.querySelector('link[data-loom="review"]')) document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/review.css'), dataset: { loom: 'review' } }));
 
 const enc = encodeURIComponent;
 const rootOf = (path) => app.ws?.roots.find((r) => r.path === path) || null;
@@ -62,6 +60,7 @@ function reviewScope(fields) {
 
 // ---------- entries → bridge {type:"review"} ----------
 export async function openReview(ctx, fields) {
+  ensureStylesheet('review', asset('/css/review.css'));
   if (!hasCap(CAP.editor)) return false;
   if (!ctx || !contextExists(app.ws, ctx)) { toast('先在左侧选一个仓库或任务', 'warn'); return false; }
   let msg;
@@ -107,6 +106,7 @@ async function touchedRepos(run) {
   try { return (await api.reviewAgentRepos(app.wsId, run))?.repos || []; } catch { return null; }
 }
 async function chooseTouchedRepo(list) {
+  ensureStylesheet('review', asset('/css/review.css'));
   const sel = h('select.text', { id: 'rv-agent-repo', 'aria-label': '审阅仓库' },
     list.map((r, i) => h('option', { value: r.repo, selected: i === 0 ? true : undefined }, F.agentRepoLabel(r))));
   const picked = await modal({
@@ -122,6 +122,7 @@ async function chooseTouchedRepo(list) {
   return picked || null;
 }
 async function chooseReviewRepo(ctx) {
+  ensureStylesheet('review', asset('/css/review.css'));
   const candidates = (editorRoots(app.ws, ctx) || []).filter(isGitRoot);
   if (!candidates.length) { toast('这个上下文没有 Git 仓库可以审阅', 'warn'); return null; }
   const sel = h('select.text', { id: 'rv-agent-repo', 'aria-label': '审阅仓库' },
@@ -227,6 +228,7 @@ function repoSelect(ctx, id) {
     roots.map((p) => h('option', { value: p }, rootName(p))));
 }
 export async function compareDialog(ctx = app.ui.ctx) {
+  ensureStylesheet('review', asset('/css/review.css'));
   if (!ctx || !gitRoots(ctx).length) { noRepoToast('这个上下文没有 git 仓库'); return false; }
   const last = store.get(LAST(), {}) || {};
   let mode = last.mode === 'refs' ? 'refs' : 'branch';
@@ -342,7 +344,11 @@ extendSidebar({
 });
 
 // ---------- sendNote: write a note into the chosen agent terminal ----------
-drawerExtras.push((a) => hasCap(CAP.editor) ? h('button.btn.sm.rv-agent', { type: 'button', title: '在 VS Code 里审阅这个 Agent 的改动（开始工作时的提交 → 工作区）', onclick: () => reviewAgent(a.run) }, icon('diff'), '审阅改动') : h('span', { hidden: true }));
+drawerExtras.push((a) => {
+  if (!hasCap(CAP.editor)) return h('span', { hidden: true });
+  ensureStylesheet('review', asset('/css/review.css'));
+  return h('button.btn.sm.rv-agent', { type: 'button', title: '在 VS Code 里审阅这个 Agent 的改动（开始工作时的提交 → 工作区）', onclick: () => reviewAgent(a.run) }, icon('diff'), '审阅改动');
+});
 // FT71-03: once an Agent the user sent comments to fix is done, its session
 // pane says how many of them had their code changed since; 「未改」 opens
 // its review filtered to the others (is:untouched). The last answer per run
@@ -374,6 +380,7 @@ function loadSent(scope, run) {
 }
 function sentSection(a) {
   if (!hasCap(CAP.editor) || a.state !== 'done') return null;
+  ensureStylesheet('review', asset('/css/review.css'));
   const scope = focusRef();
   const key = reviewScopeKey(scope, a.run);
   const box = h('div.dr-now.rv-sent', { role: 'status' });
@@ -504,7 +511,11 @@ async function removeLoose(a, list, f) {
 drawerSections.push(looseSection);
 // RV-10: the session pane of an Agent whose terminal was closed still
 // offers its changes (loomd reads them from the run's records).
-endedExtras.push((p) => hasCap(CAP.editor) ? h('p', h('button.btn.sm.rv-agent', { type: 'button', title: '在 VS Code 里审阅这个已结束 Agent 的改动（开始工作时的提交 → 工作区）', onclick: () => reviewAgent(p.run, p.ctx || app.ui.ctx) }, icon('diff'), '审阅改动')) : null);
+endedExtras.push((p) => {
+  if (!hasCap(CAP.editor)) return null;
+  ensureStylesheet('review', asset('/css/review.css'));
+  return h('p', h('button.btn.sm.rv-agent', { type: 'button', title: '在 VS Code 里审阅这个已结束 Agent 的改动（开始工作时的提交 → 工作区）', onclick: () => reviewAgent(p.run, p.ctx || app.ui.ctx) }, icon('diff'), '审阅改动'));
+});
 
 // ---------- WF-08: an Agent answered a review note ----------
 // loomd posts {op:"review.replied"} once per answer (uievents.js). The Agent's
@@ -577,6 +588,7 @@ onBridge('pickAgent', async (m) => {
   reply(F.pickedTarget(choice));
 });
 async function pickAgentDialog(ctx, { existingOnly = false, repo = '', purpose = '', prev = null, scope = {} } = {}) {
+  ensureStylesheet('review', asset('/css/review.css'));
   const mine = {};
   picking = mine;
   const candidate = agentOfContext(ctx);
@@ -666,6 +678,7 @@ async function answerHandoff(m) {
     folders: Array.isArray(m.folders) ? m.folders : undefined, target: F.handoffTarget(choice) });
 }
 async function handoffDialog(repo, scope) {
+  ensureStylesheet('review', asset('/css/review.css'));
   const mine = {};
   picking = mine;
   const live = (a) => app.terms.get(a.terminal)?.alive !== false && app.terms.has(a.terminal);

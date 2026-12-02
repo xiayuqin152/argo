@@ -22,6 +22,8 @@ final class HostSession {
 
     private var tunnel: Tunnel?
     private var connectTask: Task<Void, Never>?
+    private var launchTask: Task<Void, Never>?
+    private var pendingDeviceToken: (seq: Int, token: String)?
     /// FT63-02: the running pass's overlay text and its once-a-second repaint.
     private var progress = ConnectProgress()
     private var progressTicker: Task<Void, Never>?
@@ -140,7 +142,7 @@ final class HostSession {
     var isOnline: Bool { core.state == .online }
     /// A connection pass is running. A second reconnect click is ignored until
     /// it ends, so repeated clicks are one connection task.
-    var isConnecting: Bool { connectTask != nil }
+    var isConnecting: Bool { connectTask != nil || launchTask != nil }
     var lastRTT: Int? { core.rtt }
     var capabilities: [String] { core.capabilities }
     /// The host exposes native attention/reply streams; the page's badge
@@ -276,9 +278,37 @@ final class HostSession {
     /// asking the user anything. A host that would need the user (not paired,
     /// locked keychain) only records why it is waiting.
     func launchInBackground() {
-        guard !stopped, core.state == .idle else { return }
-        let outcome = HostLaunch.outcome(for: host) { DeviceTokenStore.access(host.id) }
-        if core.launch(outcome) { connect(manual: false) }
+        guard !stopped, core.state == .idle, launchTask == nil else { return }
+        if host.isLocal {
+            let outcome = HostLaunch.outcome(for: host) { .missing }
+            if core.launch(outcome) { connect(manual: false) }
+            return
+        }
+        let snapshot = host
+        launchTask = Task { @MainActor [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { () -> (outcome: HostLaunchOutcome, token: String?) in
+                var readToken: String?
+                let outcome = HostLaunch.outcome(for: snapshot) {
+                    let read = DeviceTokenStore.readNonInteractive(snapshot.id)
+                    readToken = read.token
+                    return read.access
+                }
+                return (outcome, readToken)
+            }.value
+            guard let self else { return }
+            self.launchTask = nil
+            guard !Task.isCancelled, !self.stopped, self.core.state == .idle else { return }
+            if self.host != snapshot {
+                self.launchInBackground()
+                return
+            }
+            if self.core.launch(result.outcome) {
+                self.connect(manual: false)
+                if let token = result.token {
+                    self.pendingDeviceToken = (self.connectSeq, token)
+                }
+            }
+        }
     }
 
     /// The page host's window attached, or the user clicked a deferred host's
@@ -326,6 +356,8 @@ final class HostSession {
             onStatus?("自动重连已停止（\(attempts.attempt)/\(attempts.max)）。点「重新连接」继续；合盖唤醒或网络恢复时会再自动尝试。", false, true)
             return
         }
+        launchTask?.cancel(); launchTask = nil
+        pendingDeviceToken = nil
         pendingExternalRound = false
         cancelBackgroundUpgrade()
         onBeginConnect?()
@@ -400,31 +432,44 @@ final class HostSession {
                 onStatus?(error.localizedDescription, false, true)
                 return
             }
-            guard let deviceToken = try DeviceTokenStore.read(host.id) else {
+            let prefetched = pendingDeviceToken
+            pendingDeviceToken = nil
+            let hostID = host.id
+            let resolvedToken: String?
+            if let prefetched, prefetched.seq == seq {
+                resolvedToken = prefetched.token
+            } else {
+                resolvedToken = try await Task.detached(priority: .userInitiated) {
+                    try DeviceTokenStore.read(hostID)
+                }.value
+            }
+            try checkOpen(seq)
+            guard let deviceToken = resolvedToken else {
                 core.connectFailed(reason: HostLaunch.missingTokenReason, pairingRequired: true)
                 onStatus?(HostLaunch.missingTokenReason, false, true)
                 return
             }
 
-            let taken = HostStore.shared.ports(except: host.id)
-            let saved = HostStore.shared.host(host.id) ?? host
-            let ports = await Task.detached(priority: .userInitiated) { () -> (Int, Int) in
+            let taken = HostStore.shared.ports(except: hostID)
+            let saved = HostStore.shared.host(hostID) ?? host
+            let needsTailcat = host.transport == .tailcat
+            let (ports, tailcatAddress) = try await Task.detached(priority: .userInitiated) { () throws -> ((Int, Int), String?) in
                 func keep(_ p: Int, _ avoid: [Int]) -> Int {
                     if p != 0, !avoid.contains(p), Ports.isFree(p) { return p }
                     return Ports.pick(excluding: avoid + [p])
                 }
                 let local = keep(saved.localPort, taken)
-                return (local, keep(saved.socksPort, taken + [local]))
+                let tailcat = needsTailcat ? try TailcatCredentialStore.read(hostID) : nil
+                return ((local, keep(saved.socksPort, taken + [local])), tailcat)
             }.value
             try checkOpen(seq)
             activePort = ports.0
             activeSocksPort = ports.1
-            HostStore.shared.setPorts(local: ports.0, socks: ports.1, for: host.id)
+            HostStore.shared.setPorts(local: ports.0, socks: ports.1, for: hostID)
             let egress = BrowserEgress.socksPort(for: host, reserved: ports.1)
             tabs?.configureNetwork(socksPort: egress)
             recordAppliedEgress(egress)
 
-            let tailcatAddress = host.transport == .tailcat ? try TailcatCredentialStore.read(host.id) : nil
             let tunnel = startTunnel(host, deviceToken: deviceToken, tailcatAddress: tailcatAddress, port: ports.0)
             var hello = try await tunnel.waitHello()
             // The 15 s of the control attempt that said hello also cover the token
@@ -435,7 +480,7 @@ final class HostSession {
             // the small window before that MainActor task runs.
             refreshLoomdSkew(hello)
 
-            let bundle = RemoteBundle(resources: Bundle.main.resourceURL)
+            let bundle = RemoteBundle.main
             let plan = UpgradePlan(hello: hello, manifest: bundle?.manifest, autoInstall: host.autoInstall || forceUpgrade)
             forceUpgrade = false
             ready.setNotes(plan.notes)
@@ -750,7 +795,7 @@ final class HostSession {
     /// Mac pushing a newer loomd or a supervisor rollback changes the notice
     /// while the session stays connected.
     private func refreshLoomdSkew(_ hello: GatewayHello) {
-        let bundle = RemoteBundle(resources: Bundle.main.resourceURL)
+        let bundle = RemoteBundle.main
         loomdNotice = LoomdSkew.notice(hello: hello, manifest: bundle?.manifest, autoInstall: host.autoInstall)
         guard let bundled = bundle?.manifest.loomd else { currentSkew = nil; return }
         currentSkew = LoomdSkew(hello: hello, bundled: bundled)
@@ -1222,6 +1267,8 @@ final class HostSession {
     /// connect task must not touch a newer tunnel, so the generation moves on.
     private func disconnect() {
         stopLocalMonitor()
+        launchTask?.cancel(); launchTask = nil
+        pendingDeviceToken = nil
         connectSeq += 1
         connectTask?.cancel()
         endProgress()
@@ -1253,6 +1300,8 @@ final class HostSession {
     /// registration WebSocket closing already revokes every server-side route.
     func shutdown() {
         stopped = true
+        launchTask?.cancel(); launchTask = nil
+        pendingDeviceToken = nil
         connectSeq += 1
         connectTask?.cancel()
         endProgress()
@@ -1267,6 +1316,8 @@ final class HostSession {
     /// The saved host was removed: send `unregister` before dropping it.
     func remove() {
         stopped = true
+        launchTask?.cancel(); launchTask = nil
+        pendingDeviceToken = nil
         connectSeq += 1
         connectTask?.cancel()
         endProgress()

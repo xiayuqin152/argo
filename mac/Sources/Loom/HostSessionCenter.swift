@@ -13,6 +13,7 @@ final class HostSessionCenter {
     private var sessions: [UUID: HostSession] = [:]
     private var started = false
     private var launched = false
+    private var batchingPublish = false
     /// Why the router refused each host's last registration. Cleared when the
     /// host goes offline, is removed, or registers successfully.
     private var rejections: [UUID: String] = [:]
@@ -83,7 +84,22 @@ final class HostSessionCenter {
             self.editorOrigins[credentials.hostID] = credentials.origin
             self.onEditor?(credentials)
         }
-        hostObservation = HostStore.shared.$hosts.sink { [weak self] hosts in
+        // Wake and network recovery must reach the registration channel and
+        // every host even when its tunnel was torn down after the third
+        // failure; a Tunnel's own observer dies with it. A wake while the
+        // network is down is held by `ExternalEventPolicy` until the path
+        // comes back, so the allowed round is not spent before there is a
+        // network at all.
+        let monitor = ExternalRecoveryMonitor(queue: .main, onRecovered: { [weak self] in
+            Task { @MainActor in self?.externalRecoveryEvent() }
+        }, onPathChanged: { [weak self] in
+            Task { @MainActor in self?.pathChangedEvent() }
+        })
+        monitor.start()
+        externalRecovery = monitor
+        batchingPublish = true
+        for host in HostStore.shared.hosts { _ = session(for: host) }
+        hostObservation = HostStore.shared.$hosts.dropFirst().sink { [weak self] hosts in
             guard let self else { return }
             for host in hosts {
                 if let existing = self.sessions[host.id] {
@@ -98,20 +114,8 @@ final class HostSessionCenter {
             }
             self.publish()
         }
-        // Wake and network recovery must reach the registration channel and
-        // every host even when its tunnel was torn down after the third
-        // failure; a Tunnel's own observer dies with it. A wake while the
-        // network is down is held by `ExternalEventPolicy` until the path
-        // comes back, so the allowed round is not spent before there is a
-        // network at all.
-        let monitor = ExternalRecoveryMonitor(queue: .main, onRecovered: { [weak self] in
-            Task { @MainActor in self?.externalRecoveryEvent() }
-        }, onPathChanged: { [weak self] in
-            Task { @MainActor in self?.pathChangedEvent() }
-        })
-        monitor.start()
-        externalRecovery = monitor
-        for host in HostStore.shared.hosts { _ = session(for: host) }
+        batchingPublish = false
+        publish()
     }
 
     /// Every saved host connects in the background, all at once and each under its
@@ -246,6 +250,7 @@ final class HostSessionCenter {
     }
 
     private func publish() {
+        guard !batchingPublish else { return }
         // An origin is valid only while its host session is online. This also
         // covers a disconnect whose registration event did not reach us.
         for id in Array(editorOrigins.keys) where sessions[id]?.isOnline != true {

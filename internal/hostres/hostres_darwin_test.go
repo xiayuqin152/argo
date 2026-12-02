@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 // TestHostresDarwinHelperProcess is started by the real Darwin test below. It
@@ -142,5 +144,75 @@ func TestDarwinSnapshotAndHandler(t *testing.T) {
 	}
 	if len(got.Processes) != 3 || !got.Processes[0].Running || !got.Processes[1].Running {
 		t.Fatalf("HTTP processes: %+v", got.Processes)
+	}
+}
+
+func TestDarwinTopUsersSkipsProcessScan(t *testing.T) {
+	var ownersCalls int
+	m := New(Options{
+		DiskPath: t.TempDir(),
+		LoomdPID: os.Getpid(),
+		Owners: func() (ProcOwners, error) {
+			ownersCalls++
+			return ProcOwners{}, nil
+		},
+	})
+	now := time.Now()
+	if got := m.topUsers(now); got != nil {
+		t.Fatalf("first topUsers = %+v, want nil", got)
+	}
+	if got := m.topUsers(now.Add(30 * time.Second)); got != nil {
+		t.Fatalf("second topUsers = %+v, want nil", got)
+	}
+	if ownersCalls != 0 {
+		t.Fatalf("Owners called %d times on Darwin without processCPU, want 0", ownersCalls)
+	}
+	m.topMu.Lock()
+	hasPrev := m.topPrev != nil
+	m.topMu.Unlock()
+	if hasPrev {
+		t.Fatal("topPrev should remain nil when processCPU is unsupported")
+	}
+}
+
+func TestDarwinLazyProcTreeReadsOnlyClaimedPIDs(t *testing.T) {
+	mk := func(pid, ppid int32, uid uint32, stat int8, sec int64, usec int32) unix.KinfoProc {
+		var k unix.KinfoProc
+		k.Proc.P_pid = pid
+		k.Proc.P_stat = stat
+		k.Proc.P_starttime.Sec = sec
+		k.Proc.P_starttime.Usec = usec
+		k.Eproc.Ppid = ppid
+		k.Eproc.Ucred.Uid = uid
+		return k
+	}
+	uid := uint32(501)
+	list := []unix.KinfoProc{
+		mk(10, 1, uid, 2, 100, 5),         // terminal shell (claimed)
+		mk(11, 10, uid, 2, 101, 6),        // child of terminal (claimed)
+		mk(11, 10, uid, 2, 101, 6),        // duplicate entry from kern.proc.all must be deduplicated
+		mk(12, 10, uid+1, 2, 102, 7),      // other user child (claimed, RSS 0, readRSS not called)
+		mk(13, 10, uid, statZombie, 103, 8), // zombie child (excluded)
+		mk(200, 1, uid, 2, 200, 9),        // unrelated host process (never queried)
+		mk(201, 200, uid, 2, 201, 10),     // unrelated child (never queried)
+	}
+	rssCalls := map[int]int{}
+	tr := buildDarwinLazyTree(list, uid, func(pid int) (uint64, error) {
+		rssCalls[pid]++
+		return uint64(pid) * 1024, nil
+	})
+	claimed := map[int]bool{}
+	got := tr.claim(10, "100.000005", claimed)
+	if len(got) != 3 || got[0] != 10 || got[1] != 11 || got[2] != 12 {
+		t.Fatalf("claimed = %v, want [10 11 12]", got)
+	}
+	if rssCalls[10] != 1 || rssCalls[11] != 1 || len(rssCalls) != 2 {
+		t.Fatalf("rssCalls = %v, want only claimed same-user pids 10 and 11", rssCalls)
+	}
+	if tr.procs[10].rss != 10*1024 || tr.procs[11].rss != 11*1024 || tr.procs[12].rss != 0 {
+		t.Fatalf("procs RSS mismatch: %+v", tr.procs)
+	}
+	if _, loaded := tr.procs[200]; loaded {
+		t.Fatal("unrelated pid 200 should not be materialized")
 	}
 }

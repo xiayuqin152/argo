@@ -1,7 +1,9 @@
 package model
 
 import (
+	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -115,5 +117,200 @@ func TestRecordClipMasksBeforeCutting(t *testing.T) {
 		if short := "git push " + token; !strings.Contains(f.got(short), token) {
 			t.Fatalf("%s changed uncut text: %q", f.name, f.got(short))
 		}
+	}
+}
+
+func TestOneLineParityAndAllocs(t *testing.T) {
+	parts := []string{
+		"a", "word", "正常", "测试", " ", "  ", "\t", "\n", "\r", "\v", "\f",
+		"\u0085", "\u00a0", "\u2003", "\u3000", "\x00", "\x7f",
+		"\x1b[31m", "\x1b]52;c;x\a", "\x1bPp\x1b\\", "\u200d", "\u202e", "\ufeff",
+		"\ufffd", "\xff", "\xe6\xad",
+	}
+	random := rand.New(rand.NewSource(42))
+	for i := 0; i < 10000; i++ {
+		var b strings.Builder
+		for n := random.Intn(8); n >= 0; n-- {
+			b.WriteString(parts[random.Intn(len(parts))])
+		}
+		s := b.String()
+		got := OneLine(s)
+		want := strings.Join(strings.Fields(Clean(s)), " ")
+		if got != want {
+			t.Fatalf("OneLine(%q) = %q, want %q", s, got, want)
+		}
+	}
+	// Clean-before-whitespace ordering: \r / \v / \f / \u0085 / ANSI / Cf are
+	// removed by Clean without inserting spaces.
+	for _, tc := range [][2]string{
+		{"a\rb", "ab"},
+		{"a\vb", "ab"},
+		{"a\fb", "ab"},
+		{"a\u0085b", "ab"},
+		{"a\x1b[31mb", "ab"},
+		{"a\u200db", "ab"},
+		{"a\u00a0b", "a b"},
+		{"  hello world  ", "hello world"},
+		{strings.Repeat(" ", 400) + "hi" + strings.Repeat(" ", 400), "hi"},
+	} {
+		if got := OneLine(tc[0]); got != tc[1] {
+			t.Fatalf("OneLine(%q) = %q, want %q", tc[0], got, tc[1])
+		}
+	}
+
+	for _, clean := range []string{"", "go test ./...", "跑测试 internal/agent/model"} {
+		if allocs := testing.AllocsPerRun(100, func() {
+			if OneLine(clean) != clean {
+				t.Fatal("changed clean string")
+			}
+		}); allocs != 0 {
+			t.Fatalf("OneLine(%q) allocs = %v, want 0", clean, allocs)
+		}
+	}
+	dirty := "  go   test\n\t./internal/agent/model  "
+	if allocs := testing.AllocsPerRun(100, func() {
+		if OneLine(dirty) != "go test ./internal/agent/model" {
+			t.Fatal("unexpected collapse")
+		}
+	}); allocs > 1 {
+		t.Fatalf("OneLine(dirty) allocs = %v, want <= 1", allocs)
+	}
+}
+
+func TestCleanWithSpansParityAndAllocs(t *testing.T) {
+	// Invalid UTF-8 runs collapse like strings.ToValidUTF8(s, "\ufffd") while
+	// keeping literal U+FFFD distinct, and span offsets stay byte-aligned.
+	inputs := []string{
+		"prefix \x1b[31m/tmp/a\x1b[0m middle /tmp/b\r\n/tmp/c",
+		"\xff\xfe\x1b[31m/tmp/ok\x1b[0m \xff\ufffd/tmp/end",
+		"before \x1b]0;title\a/tmp/after",
+		"x\x1bP\xff\xfe\x1b\\/tmp/dcs",
+		"a\u202e/tmp/hidden\x00 /tmp/clean",
+	}
+	for _, s := range inputs {
+		norm := strings.ToValidUTF8(s, "\ufffd")
+		var spans [][2]int
+		for _, needle := range []string{"/tmp/a", "/tmp/b", "/tmp/c", "/tmp/ok", "/tmp/end", "/tmp/after", "/tmp/dcs", "/tmp/hidden", "/tmp/clean"} {
+			if idx := strings.Index(norm, needle); idx >= 0 {
+				spans = append(spans, [2]int{idx, idx + len(needle)})
+			}
+		}
+		slices.SortFunc(spans, func(a, b [2]int) int { return a[0] - b[0] })
+		gotText, gotSpans := CleanWithSpans(s, spans)
+		if gotText != Clean(s) {
+			t.Fatalf("CleanWithSpans text mismatch: %q vs %q", gotText, Clean(s))
+		}
+		for i, sp := range gotSpans {
+			if sp[0] < 0 {
+				continue
+			}
+			orig := norm[spans[i][0]:spans[i][1]]
+			mapped := gotText[sp[0]:sp[1]]
+			if orig != mapped {
+				t.Fatalf("span %d mismatch for %q: orig=%q mapped=%q (%v -> %v)", i, s, orig, mapped, spans[i], sp)
+			}
+		}
+	}
+	ansi := "hello \x1b[31mworld\x1b[0m!"
+	if allocs := testing.AllocsPerRun(100, func() {
+		if Clean(ansi) != "hello world!" {
+			t.Fatal("unexpected Clean")
+		}
+	}); allocs > 1 {
+		t.Fatalf("Clean(ansi) allocs = %v, want <= 1", allocs)
+	}
+}
+
+func TestAddChangeMoveChangeAndBoundedBuffers(t *testing.T) {
+	base := time.Unix(1000, 0)
+	var changes []Change
+	for i := 0; i < maxChanges+20; i++ {
+		changes = AddChange(changes, Change{Path: fmt.Sprintf("f%03d.go", i), Kind: "update", Added: 1, At: base.Add(time.Duration(i) * time.Second)})
+	}
+	if len(changes) != maxChanges || changes[0].Path != fmt.Sprintf("f%03d.go", maxChanges+19) {
+		t.Fatalf("changes len=%d head=%+v", len(changes), changes[0])
+	}
+	// Pre-oversized slice is truncated and cleared cleanly.
+	oversized := make([]Change, maxChanges+5)
+	for i := range oversized {
+		oversized[i] = Change{Path: fmt.Sprintf("pre%03d.go", i), Kind: "update"}
+	}
+	oversized = AddChange(oversized, Change{Path: "brandnew.go", Kind: "add"})
+	if len(oversized) != maxChanges || oversized[0].Path != "brandnew.go" {
+		t.Fatalf("oversized len=%d head=%+v", len(oversized), oversized[0])
+	}
+	full := oversized[:maxChanges+5]
+	for i := maxChanges; i < len(full); i++ {
+		if full[i] != (Change{}) {
+			t.Fatalf("evicted slot %d not cleared: %+v", i, full[i])
+		}
+	}
+
+	// Steady-state AddChange allocates 0 for both existing update and new prepend.
+	existingPath := changes[maxChanges/2].Path
+	if allocs := testing.AllocsPerRun(50, func() {
+		changes = AddChange(changes, Change{Path: existingPath, Kind: "update", Added: 1, At: base})
+	}); allocs != 0 {
+		t.Fatalf("AddChange(existing) allocs = %v, want 0", allocs)
+	}
+	newChange := Change{Path: "evictor.go", Kind: "update", Added: 1, At: base}
+	if allocs := testing.AllocsPerRun(50, func() {
+		changes = AddChange(changes, newChange)
+		// Rotate path back out so next iteration also prepends a fresh path.
+		changes[0].Path = "rotated.go"
+	}); allocs != 0 {
+		t.Fatalf("AddChange(new at cap) allocs = %v, want 0", allocs)
+	}
+
+	// MoveChange preserves add kind and accumulated edits.
+	var mv []Change
+	mv = AddChange(mv, Change{Path: "a.go", Kind: "add", Added: 5, At: base})
+	mv = AddChange(mv, Change{Path: "a.go", Kind: "update", Added: 3, Removed: 1, At: base.Add(time.Second)})
+	mv = MoveChange(mv, "a.go", Change{Path: "b.go", Added: 2, At: base.Add(2 * time.Second)})
+	if len(mv) != 1 || mv[0].Path != "b.go" || mv[0].Kind != "add" || mv[0].Added != 10 || mv[0].Removed != 1 || mv[0].Edits != 3 {
+		t.Fatalf("MoveChange = %+v", mv)
+	}
+
+	// Bounded append steady-state 0 allocs (Commands.Start, Act, AddEffect, Result, OpenTool).
+	var cmds Commands
+	for i := 0; i < maxCommands; i++ {
+		cmds.Start(Command{ID: "init", Command: "echo", Started: base})
+	}
+	cmd := Command{ID: "steady", Command: "echo", Started: base}
+	if allocs := testing.AllocsPerRun(50, func() {
+		cmds.Start(cmd)
+	}); allocs != 0 {
+		t.Fatalf("Commands.Start steady allocs = %v, want 0", allocs)
+	}
+
+	// SettleTools nil parity when Open is nil.
+	var empty Agent
+	empty.SettleTools(base)
+	if empty.Open != nil {
+		t.Fatalf("SettleTools on nil Open changed nil to %#v", empty.Open)
+	}
+}
+
+func TestAgentCloneIsolationAndEmptyBackground(t *testing.T) {
+	a := Agent{
+		Background: map[string]BackgroundTask{},
+		Entries:    []Entry{{Role: "user", Text: "hi", Images: []Image{{Type: "image/png", Data: "abc"}}}},
+		UserTurns:  []Entry{{NativeID: "u1", Role: "user", Text: "hi", Images: []Image{{Type: "image/png", Data: "xyz"}}}},
+		Plan:       &Plan{Total: 1, Items: []PlanItem{{Text: "step 1", Status: PlanPending}}},
+		LastCheck:  &CheckRun{Label: "go test", OK: true},
+		Usage:      Usage{Cache: &PromptCache{Warm: true}, Limits: []Limit{{Kind: "five_hour", Percent: 10}}},
+		Permission: &Ask{ID: "p1", Kind: "permission"},
+	}
+	c := a.Clone()
+	if c.Background != nil {
+		t.Fatalf("empty Background was not nilled on Clone: %#v", c.Background)
+	}
+	a.Entries[0].Images[0].Data = "mutated"
+	a.UserTurns[0].Images[0].Data = "mutated"
+	if c.Entries[0].Images[0].Data != "abc" || c.UserTurns[0].Images[0].Data != "xyz" {
+		t.Fatal("Clone shared mutable Images slices")
+	}
+	if c.Plan != a.Plan || c.LastCheck != a.LastCheck || c.Usage.Cache != a.Usage.Cache || c.Permission != a.Permission {
+		t.Fatal("Clone unexpectedly deep-copied immutable pointers")
 	}
 }

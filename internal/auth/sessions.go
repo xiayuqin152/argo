@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -58,12 +59,14 @@ func SessionsFile(tokenFile string) string {
 type Sessions struct {
 	path string // "" keeps the sessions in memory only
 	key  []byte
+	uid  int
 	now  func() time.Time
 
-	mu    sync.Mutex
-	used  map[string]int64 // stored key → last use, unix seconds
-	stamp fileStamp        // of the file as last read or written
-	bad   error            // the file cannot be trusted: no session is valid
+	mu    sync.RWMutex
+	used  map[string]int64       // stored key → last use, unix seconds
+	cache map[string]sessionKeys // session id → derived keys for live sessions
+	stamp fileStamp              // of the file as last read or written
+	bad   error                  // the file cannot be trusted: no session is valid
 
 	beforeSave func() // tests: runs between reading the table and writing it
 
@@ -71,10 +74,19 @@ type Sessions struct {
 	sweeping bool
 }
 
+type sessionKeys struct {
+	stored      string
+	page        string
+	pageBytes   []byte
+	editor      string
+	editorBytes []byte
+}
+
 type fileStamp struct {
-	ino   uint64
-	size  int64
-	mtime int64
+	exists bool
+	ino    uint64
+	size   int64
+	mtime  int64
 }
 
 type sessionFile struct {
@@ -84,14 +96,27 @@ type sessionFile struct {
 // MemorySessions keeps the sessions of token in memory (tests, and guards
 // that never outlive their process).
 func MemorySessions(token string) *Sessions {
-	return &Sessions{key: []byte(token), now: time.Now, used: map[string]int64{}}
+	return &Sessions{
+		key:   []byte(token),
+		uid:   os.Getuid(),
+		now:   time.Now,
+		used:  map[string]int64{},
+		cache: map[string]sessionKeys{},
+	}
 }
 
 // OpenSessions reads the sessions file at path for token. A missing file is
 // an empty one. Like the token file, one other users can read or one owned
 // by someone else is refused.
 func OpenSessions(path, token string) (*Sessions, error) {
-	s := &Sessions{path: path, key: []byte(token), now: time.Now, used: map[string]int64{}}
+	s := &Sessions{
+		path:  path,
+		key:   []byte(token),
+		uid:   os.Getuid(),
+		now:   time.Now,
+		used:  map[string]int64{},
+		cache: map[string]sessionKeys{},
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reload()
@@ -101,11 +126,86 @@ func OpenSessions(path, token string) (*Sessions, error) {
 	return s, nil
 }
 
-func (s *Sessions) storedKey(id string) string {
+func (s *Sessions) computeStoredKey(id string) string {
 	m := hmac.New(sha256.New, s.key)
 	m.Write([]byte("loom web session\x00"))
 	m.Write([]byte(id))
 	return hex.EncodeToString(m.Sum(nil))
+}
+
+func (s *Sessions) computePageKey(id string) string {
+	m := hmac.New(sha256.New, s.key)
+	m.Write([]byte("loom page key\x00"))
+	m.Write([]byte(id))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+func (s *Sessions) computeEditorKey(id string) string {
+	m := hmac.New(sha256.New, s.key)
+	m.Write([]byte("loom editor key\x00"))
+	m.Write([]byte(id))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+func (s *Sessions) deriveKeys(id string) sessionKeys {
+	stored := s.computeStoredKey(id)
+	page := s.computePageKey(id)
+	editor := s.computeEditorKey(id)
+	return sessionKeys{
+		stored:      stored,
+		page:        page,
+		pageBytes:   []byte(page),
+		editor:      editor,
+		editorBytes: []byte(editor),
+	}
+}
+
+func (s *Sessions) cachedKeys(id string) (sessionKeys, bool) {
+	s.mu.RLock()
+	c, ok := s.cache[id]
+	s.mu.RUnlock()
+	return c, ok
+}
+
+// pruneCache drops cached ids whose stored key is no longer in s.used; s.mu is
+// held.
+func (s *Sessions) pruneCache() {
+	for id, c := range s.cache {
+		if _, ok := s.used[c.stored]; !ok {
+			delete(s.cache, id)
+		}
+	}
+}
+
+// putCacheLocked stores derived keys for id when its stored key is live in
+// s.used, enforcing len(s.cache) <= maxSessions; s.mu is held.
+func (s *Sessions) putCacheLocked(id string, keys sessionKeys) {
+	if _, ok := s.used[keys.stored]; !ok {
+		return
+	}
+	if s.cache == nil {
+		s.cache = map[string]sessionKeys{}
+	}
+	if _, exists := s.cache[id]; !exists && len(s.cache) >= maxSessions {
+		s.pruneCache()
+		for k := range s.cache {
+			if len(s.cache) < maxSessions {
+				break
+			}
+			delete(s.cache, k)
+		}
+	}
+	s.cache[id] = keys
+}
+
+func (s *Sessions) statValid(info os.FileInfo) bool {
+	if info.Mode().Perm()&0077 != 0 {
+		return false
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != s.uid {
+		return false
+	}
+	return true
 }
 
 // Issue returns a new session id.
@@ -115,6 +215,7 @@ func (s *Sessions) Issue() (string, error) {
 		return "", err
 	}
 	id := hex.EncodeToString(raw)
+	keys := s.deriveKeys(id)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	err := s.update(func() bool {
@@ -129,13 +230,16 @@ func (s *Sessions) Issue() (string, error) {
 			}
 			delete(s.used, oldest)
 		}
-		s.used[s.storedKey(id)] = now
+		s.used[keys.stored] = now
 		return true
 	})
 	if err != nil {
-		delete(s.used, s.storedKey(id))
+		delete(s.used, keys.stored)
+		delete(s.cache, id)
 		return "", err
 	}
+	s.pruneCache()
+	s.putCacheLocked(id, keys)
 	return id, nil
 }
 
@@ -144,15 +248,69 @@ func (s *Sessions) Valid(id string) bool {
 	if !ValidToken(id) {
 		return false
 	}
+	var st fileStamp
+	statOK := true
+	if s.path != "" {
+		info, err := os.Stat(s.path)
+		if errors.Is(err, os.ErrNotExist) {
+			st = fileStamp{}
+		} else if err != nil || !s.statValid(info) {
+			statOK = false
+		} else {
+			st = stampOf(info)
+		}
+	}
+
+	if statOK {
+		s.mu.RLock()
+		if s.bad == nil && (s.path == "" || st == s.stamp) {
+			if c, ok := s.cache[id]; ok {
+				if last, live := s.used[c.stored]; live {
+					now := s.now().Unix()
+					if now-last < int64(sessionTouch/time.Second) {
+						s.mu.RUnlock()
+						return true
+					}
+					stored := c.stored
+					s.mu.RUnlock()
+					return s.validSlow(id, stored)
+				}
+			}
+			s.mu.RUnlock()
+			k := s.computeStoredKey(id)
+			s.mu.RLock()
+			if s.bad == nil && (s.path == "" || st == s.stamp) {
+				if _, live := s.used[k]; !live {
+					s.mu.RUnlock()
+					return false
+				}
+			}
+			s.mu.RUnlock()
+			return s.validSlow(id, k)
+		}
+		s.mu.RUnlock()
+	}
+
+	return s.validSlow(id, "")
+}
+
+func (s *Sessions) validSlow(id, k string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reload()
 	if s.bad != nil {
 		return false
 	}
-	k := s.storedKey(id)
+	if k == "" {
+		if c, ok := s.cache[id]; ok {
+			k = c.stored
+		} else {
+			k = s.computeStoredKey(id)
+		}
+	}
 	last, ok := s.used[k]
 	if !ok {
+		delete(s.cache, id)
 		return false
 	}
 	now := s.now().Unix()
@@ -160,12 +318,31 @@ func (s *Sessions) Valid(id string) bool {
 		if err := s.update(func() bool { s.expire(now); return true }); err != nil {
 			log.Printf("auth: saving expired browser sessions: %v", err)
 		}
+		delete(s.cache, id)
 		return false
 	}
 	if now-last >= int64(sessionTouch/time.Second) {
 		if err := s.update(func() bool { return s.touch(k, now) }); err != nil {
 			log.Printf("auth: recording browser session use: %v", err)
 		}
+	}
+	if s.bad != nil {
+		return false
+	}
+	if _, live := s.used[k]; !live {
+		delete(s.cache, id)
+		return false
+	}
+	if _, cached := s.cache[id]; !cached {
+		page := s.computePageKey(id)
+		editor := s.computeEditorKey(id)
+		s.putCacheLocked(id, sessionKeys{
+			stored:      k,
+			page:        page,
+			pageBytes:   []byte(page),
+			editor:      editor,
+			editorBytes: []byte(editor),
+		})
 	}
 	return true
 }
@@ -186,6 +363,7 @@ func (s *Sessions) RevokeAll() error {
 	defer s.mu.Unlock()
 	err := s.update(func() bool {
 		s.used = map[string]int64{}
+		clear(s.cache)
 		return true
 	})
 	s.closeEnded()
@@ -195,10 +373,10 @@ func (s *Sessions) RevokeAll() error {
 // PageKey is the page key of session id: HMAC(token, id), so it survives a
 // restart of serve like the session, and cannot be derived from the cookie.
 func (s *Sessions) PageKey(id string) string {
-	m := hmac.New(sha256.New, s.key)
-	m.Write([]byte("loom page key\x00"))
-	m.Write([]byte(id))
-	return hex.EncodeToString(m.Sum(nil))
+	if c, ok := s.cachedKeys(id); ok {
+		return c.page
+	}
+	return s.computePageKey(id)
 }
 
 // EditorKey is the key the embedded editor's path carries (/vscode/~<editor
@@ -206,20 +384,32 @@ func (s *Sessions) PageKey(id string) string {
 // in it, can read its own URL, and that must not open the API's changes and
 // WebSockets (SEC-L5). HMAC(token, id) like the page key.
 func (s *Sessions) EditorKey(id string) string {
-	m := hmac.New(sha256.New, s.key)
-	m.Write([]byte("loom editor key\x00"))
-	m.Write([]byte(id))
-	return hex.EncodeToString(m.Sum(nil))
+	if c, ok := s.cachedKeys(id); ok {
+		return c.editor
+	}
+	return s.computeEditorKey(id)
 }
 
 // editorKeyOK reports whether key is the editor key of session id.
 func (s *Sessions) editorKeyOK(id, key string) bool {
-	return key != "" && hmac.Equal([]byte(key), []byte(s.EditorKey(id)))
+	if key == "" {
+		return false
+	}
+	if c, ok := s.cachedKeys(id); ok {
+		return subtle.ConstantTimeCompare([]byte(key), c.editorBytes) == 1
+	}
+	return subtle.ConstantTimeCompare([]byte(key), []byte(s.computeEditorKey(id))) == 1
 }
 
 // pageKeyOK reports whether key is the page key of session id.
 func (s *Sessions) pageKeyOK(id, key string) bool {
-	return key != "" && hmac.Equal([]byte(key), []byte(s.PageKey(id)))
+	if key == "" {
+		return false
+	}
+	if c, ok := s.cachedKeys(id); ok {
+		return subtle.ConstantTimeCompare([]byte(key), c.pageBytes) == 1
+	}
+	return subtle.ConstantTimeCompare([]byte(key), []byte(s.computePageKey(id))) == 1
 }
 
 // update runs change on the table under the cross-process file lock, after
@@ -257,7 +447,12 @@ func (s *Sessions) update(change func() bool) error {
 // WebSockets closed within sweepEvery; while one is open it counts as a use
 // of the session.
 func (s *Sessions) track(id string, conn net.Conn) net.Conn {
-	k := s.storedKey(id)
+	var k string
+	if c, ok := s.cachedKeys(id); ok {
+		k = c.stored
+	} else {
+		k = s.computeStoredKey(id)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.conns == nil {
@@ -287,6 +482,9 @@ func (s *Sessions) track(id string, conn net.Conn) net.Conn {
 func (s *Sessions) sweep() {
 	for {
 		time.Sleep(sweepEvery)
+		if s.sweepSteady() {
+			continue
+		}
 		s.mu.Lock()
 		if len(s.conns) == 0 {
 			s.sweeping = false
@@ -305,6 +503,36 @@ func (s *Sessions) sweep() {
 		s.closeEnded()
 		s.mu.Unlock()
 	}
+}
+
+func (s *Sessions) sweepSteady() bool {
+	var st fileStamp
+	if s.path != "" {
+		info, err := os.Stat(s.path)
+		if errors.Is(err, os.ErrNotExist) {
+			st = fileStamp{}
+		} else if err != nil || !s.statValid(info) {
+			return false
+		} else {
+			st = stampOf(info)
+		}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.conns) == 0 || s.bad != nil {
+		return false
+	}
+	if s.path != "" && st != s.stamp {
+		return false
+	}
+	now := s.now().Unix()
+	for k := range s.conns {
+		last, ok := s.used[k]
+		if !ok || now-last >= int64(sessionTouch/time.Second) {
+			return false
+		}
+	}
+	return true
 }
 
 // closeEnded closes every tracked WebSocket whose session is gone; s.mu is
@@ -341,15 +569,20 @@ func (s *Sessions) Len() int {
 
 // expire drops idle sessions; s.mu is held.
 func (s *Sessions) expire(now int64) {
+	dropped := false
 	for k, t := range s.used {
 		if now-t > int64(sessionIdle/time.Second) {
 			delete(s.used, k)
+			dropped = true
 		}
+	}
+	if dropped {
+		s.pruneCache()
 	}
 }
 
 func stampOf(info os.FileInfo) fileStamp {
-	st := fileStamp{size: info.Size(), mtime: info.ModTime().UnixNano()}
+	st := fileStamp{exists: true, size: info.Size(), mtime: info.ModTime().UnixNano()}
 	if sys, ok := info.Sys().(*syscall.Stat_t); ok {
 		st.ino = uint64(sys.Ino)
 	}
@@ -367,19 +600,23 @@ func (s *Sessions) reload() {
 	info, err := os.Stat(s.path)
 	if errors.Is(err, os.ErrNotExist) {
 		s.used, s.stamp, s.bad = map[string]int64{}, fileStamp{}, nil
+		clear(s.cache)
 		return
 	}
 	if err != nil {
 		s.bad = err
+		clear(s.cache)
 		return
 	}
 	// chmod/chown do not change the stamp: check them on every look.
 	if info.Mode().Perm()&0077 != 0 {
 		s.bad = fmt.Errorf("会话文件 %s 对其他用户可读（权限 %v）；请执行 chmod 600", s.path, info.Mode().Perm())
+		clear(s.cache)
 		return
 	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != s.uid {
 		s.bad = fmt.Errorf("会话文件 %s 属于其他用户", s.path)
+		clear(s.cache)
 		return
 	}
 	if st := stampOf(info); st == s.stamp && s.bad == nil {
@@ -388,6 +625,7 @@ func (s *Sessions) reload() {
 	b, err := os.ReadFile(s.path)
 	if err != nil {
 		s.bad = err
+		clear(s.cache)
 		return
 	}
 	var f sessionFile
@@ -401,6 +639,7 @@ func (s *Sessions) reload() {
 			s.used[k] = t
 		}
 	}
+	s.pruneCache()
 	s.stamp, s.bad = stampOf(info), nil
 }
 

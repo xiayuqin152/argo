@@ -430,3 +430,148 @@ func initGitRepo(t *testing.T, repo string) {
 	run("-C", repo, "add", ".")
 	run("-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture")
 }
+
+func TestSkillsPrepareDoesNotBlockConcurrentTransactions(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "source")
+	fixture(t, source, "v1")
+	s := Store{Dir: filepath.Join(base, "state")}
+	target := Target{Scope: "global", CLI: "codex", Root: filepath.Join(base, "selected")}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	type prepResult struct {
+		review Review
+		err    error
+	}
+	done := make(chan prepResult, 1)
+	go func() {
+		r, err := s.Prepare(context.Background(), target, "slow", Source{Kind: "builtin", Path: "builtin:slow"}, func() (Package, error) {
+			close(entered)
+			<-release
+			return Inspect(source)
+		}, false)
+		done <- prepResult{review: r, err: err}
+	}()
+
+	<-entered
+
+	// While slow Prepare is inside its fetch callback, another Prepare, Apply,
+	// and Uninstall on the same store must proceed without blocking on transactions.Lock.
+	otherDone := make(chan error, 1)
+	go func() {
+		r, err := s.Prepare(context.Background(), target, "fast", Source{Kind: "local", Path: source}, nil, false)
+		if err != nil {
+			otherDone <- err
+			return
+		}
+		if _, err := s.Apply(r.ID); err != nil {
+			otherDone <- err
+			return
+		}
+		if _, err := s.Uninstall(target, "fast"); err != nil {
+			otherDone <- err
+			return
+		}
+		otherDone <- nil
+	}()
+
+	select {
+	case err := <-otherDone:
+		if err != nil {
+			close(release)
+			t.Fatalf("concurrent Prepare/Apply/Uninstall failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("concurrent Prepare/Apply/Uninstall blocked while slow Prepare was fetching")
+	}
+
+	close(release)
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("slow Prepare failed: %v", res.err)
+	}
+	if _, err := s.Apply(res.review.ID); err != nil {
+		t.Fatalf("Apply of slow Prepare review failed: %v", err)
+	}
+}
+
+func TestSkillsStagingDirProtectedAndStaleStagingSwept(t *testing.T) {
+	base := t.TempDir()
+	s := Store{Dir: filepath.Join(base, "state")}
+	reviewsDir := filepath.Join(s.Dir, "reviews")
+
+	freshStage := filepath.Join(reviewsDir, stagingPrefix+"0123456789abcdef0123456789abcdef")
+	staleStage := filepath.Join(reviewsDir, stagingPrefix+"fedcba9876543210fedcba9876543210")
+	legacyV0 := filepath.Join(reviewsDir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	for _, d := range []string{
+		filepath.Join(freshStage, "package"),
+		filepath.Join(staleStage, "package"),
+		filepath.Join(legacyV0, "package"),
+	} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTime := time.Now().UTC().Add(-25 * time.Hour)
+	if err := os.Chtimes(staleStage, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy v0 review has string "version" instead of integer version.
+	legacyJSON := `{"version":"sha256:legacy","expires":"2099-01-01T00:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(legacyV0, "review.json"), []byte(legacyJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	s.pruneExpiredReviews(time.Now().UTC())
+
+	if _, err := os.Stat(freshStage); err != nil {
+		t.Fatalf("in-flight staging dir was removed by pruneExpiredReviews: %v", err)
+	}
+	if _, err := os.Stat(staleStage); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("stale >24h staging dir was not swept: %v", err)
+	}
+	if _, err := os.Stat(legacyV0); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("legacy v0 review dir was not swept: %v", err)
+	}
+}
+
+func TestSkillsPrepareRejectsMidFetchSymlinkRedirectAndCleansStage(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "source")
+	fixture(t, source, "v1")
+	oldRoot := filepath.Join(base, "old")
+	newRoot := filepath.Join(base, "new")
+	alias := filepath.Join(base, "selected")
+	if err := os.MkdirAll(oldRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(newRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(oldRoot, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	s := Store{Dir: filepath.Join(base, "state")}
+	_, err := s.Prepare(context.Background(), Target{Root: alias}, "demo", Source{Kind: "builtin", Path: "builtin:demo"}, func() (Package, error) {
+		if rmErr := os.Remove(alias); rmErr != nil {
+			return Package{}, rmErr
+		}
+		if symErr := os.Symlink(newRoot, alias); symErr != nil {
+			return Package{}, symErr
+		}
+		return Inspect(source)
+	}, false)
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "真实路径已变更") {
+		t.Fatalf("mid-fetch symlink redirect err = %v, want ErrInvalid with 真实路径已变更", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(s.Dir, "reviews"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("staging or review dirs left behind after rejected Prepare: %v", entries)
+	}
+}

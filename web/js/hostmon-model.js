@@ -149,14 +149,35 @@ function sum(a, b) {
   return Number.isFinite(a) && Number.isFinite(b) ? a + b : null;
 }
 
+const parsedAt = new WeakMap();
+function pointTime(p) {
+  if (!p || typeof p !== 'object') return NaN;
+  const cached = parsedAt.get(p);
+  if (cached && cached.at === p.at) return cached.ts;
+  const ts = Date.parse(p.at);
+  parsedAt.set(p, { at: p.at, ts });
+  return ts;
+}
+
+function windowWithTimes(history, ms) {
+  if (!history.length) return { points: [], xs: [] };
+  const end = pointTime(history[history.length - 1]);
+  const cutoff = end - ms;
+  const points = [], xs = [];
+  for (let i = 0; i < history.length; i++) {
+    const p = history[i];
+    const t = pointTime(p);
+    if (t > cutoff) { points.push(p); xs.push(t); }
+  }
+  return { points, xs };
+}
+
 // window keeps the points of the last hour that ends at the newest point.
 export function lastHour(history) { return lastWindow(history, WINDOW_MS); }
 
 // lastWindow keeps the points of the `ms` that end at the newest point.
 export function lastWindow(history, ms) {
-  if (!history.length) return [];
-  const end = Date.parse(history[history.length - 1].at);
-  return history.filter((p) => Date.parse(p.at) > end - ms);
+  return windowWithTimes(history, ms).points;
 }
 
 // kpis are the six cards: label, big value, secondary line, level, and the
@@ -164,17 +185,16 @@ export function lastWindow(history, ms) {
 // WOW-07: sub and extra are one short line each at the 1440 px six-column
 // width; what does not fit (the three load averages, what is on the disk,
 // the other disks) is in `title`, the card's hover and accessible name.
-export function kpis(metrics, history) {
+export function kpis(metrics, history, { spark: includeSpark = true } = {}) {
   const c = metrics?.current || {};
   const disks = metrics?.disks || [];
   const lv = metrics?.levels;
   const no = new Set(metrics?.unsupported || []);
-  const h = lastHour(history);
-  const xs = h.map((p) => Date.parse(p.at));
-  const spark = (key, unit, color, yMax) => ({ x: xs, unit, yMax, series: [{ key, label: key, color, area: true, values: h.map((p) => p[key] ?? null) }] });
+  const { points: h, xs } = (includeSpark || !no.has('net')) ? windowWithTimes(history, WINDOW_MS) : { points: [], xs: [] };
+  const spark = (key, unit, color, yMax) => (includeSpark ? { x: xs, unit, yMax, series: [{ key, label: key, color, area: true, values: h.map((p) => p[key] ?? null) }] } : undefined);
   const cpus = metrics?.cpus || c.load?.cpus;
   const unsupported = '本平台不提供此计数';
-  const ioSum = h.map((p) => sum(p.diskRead, p.diskWrite));
+  const ioSum = includeSpark ? h.map((p) => sum(p.diskRead, p.diskWrite)) : null;
   const iops = sum(c.diskReadOps, c.diskWriteOps);
   const mount = metrics?.diskPath || disks[0]?.path || '';
   const diskTitle = [
@@ -218,7 +238,7 @@ export function kpis(metrics, history) {
         sub: `读 ${pair(c.diskRead, c.diskWrite, 'rate', ' · 写 ')}`,
         extra: `${Number.isFinite(iops) ? Math.round(iops) : '—'}\u00a0IOPS`,
         title: `读 ${rate(c.diskRead)} · 写 ${rate(c.diskWrite)}`,
-        spark: { x: xs, unit: 'rate', series: [{ key: 'diskio', label: '读写', color: 'var(--data-1)', area: true, values: ioSum }] },
+        spark: includeSpark ? { x: xs, unit: 'rate', series: [{ key: 'diskio', label: '读写', color: 'var(--data-1)', area: true, values: ioSum }] } : undefined,
       },
   ];
 }
@@ -226,11 +246,10 @@ export function kpis(metrics, history) {
 // charts are the 2×2 time series of the last hour, one point a minute.
 export function charts(metrics, history, range = RANGES[0]) {
   const span = range.hours * 3600_000;
-  const h = lastWindow(history, span);
+  const { points: h, xs } = windowWithTimes(history, span);
   // Aggregated buckets also carry the highest reading of each bucket.
   const agg = h.some((p) => p.max);
   const maxCol = (key) => h.map((p) => p.max?.[key] ?? null);
-  const xs = h.map((p) => Date.parse(p.at));
   const end = xs.length ? xs[xs.length - 1] : Date.parse(metrics?.current?.at || '') || 0;
   const from = end - span;
   const gap = (metrics?.stepSec || metrics?.intervalSec || 60) * 1000 * 1.5;

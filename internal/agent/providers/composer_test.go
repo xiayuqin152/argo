@@ -553,3 +553,118 @@ func TestSlashCommandOf(t *testing.T) {
 		}
 	}
 }
+
+func TestComposerFoldASCIIAndEdgeCases(t *testing.T) {
+	t.Parallel()
+	// ASCII folding must not corrupt punctuation like '%' (0x25 | 0x20 == 0x25,
+	// while 0x05 | 0x20 == 0x25; explicit 'A'..'Z' range check rejects 0x05).
+	if containsFoldASCII("\x05 left", "% left") {
+		t.Fatal("containsFoldASCII matched control byte against '%'")
+	}
+	if !containsFoldASCII("92% LEFT", "% left") || !containsFoldASCII("ESC to INTERRUPT", "esc to interrupt") {
+		t.Fatal("containsFoldASCII failed case-insensitive ASCII match")
+	}
+	if !hasPrefixFoldASCII("WORKING…", "working…") || hasPrefixFoldASCII("work", "working…") {
+		t.Fatal("hasPrefixFoldASCII mismatch")
+	}
+	// ComposerIdle must NOT return early on lines[y+1:] rule before checking
+	// busy text below the rule or a later prompt row.
+	rule := strings.Repeat("─", 40)
+	if ComposerIdle("claude", []string{"done", rule, "❯ ", rule, "esc to interrupt"}, 2, 2) {
+		t.Fatal("ComposerIdle missed busy text below closing rule")
+	}
+	if ComposerIdle("claude", []string{"done", rule, "❯ ", rule, "❯ later"}, 2, 2) {
+		t.Fatal("ComposerIdle missed later prompt row below closing rule")
+	}
+	if ComposerIdle("gemini", []string{" > Type your message or @path/to/file"}, 3, -1) ||
+		ComposerIdle("gemini", []string{" > Type your message or @path/to/file"}, 3, 5) {
+		t.Fatal("ComposerIdle(gemini) accepted out-of-bounds y")
+	}
+	// ComposerAtPrompt preserves default "❯" for engines other than "codex".
+	if !ComposerAtPrompt("other", []string{"❯ hello"}, 0) {
+		t.Fatal("ComposerAtPrompt(other) did not preserve default ❯ marker")
+	}
+}
+
+func TestComposerZeroAllocsOnLargeCJKScreen(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	lines := make([]string, 140)
+	for i := range 134 {
+		if i%3 == 0 {
+			lines[i] = "│ 编译与测试进展正常：已完成核心路径优化并验证并发安全 0 error(s) │"
+		} else {
+			lines[i] = "  ● Checked internal/agent/providers/composer.go (80x140 box-drawing 文本)"
+		}
+	}
+	lines[134] = "  ◐ medium · /effort"
+	lines[135] = rule
+	lines[136] = "❯ "
+	lines[137] = rule
+	lines[138] = "  ⏵⏵ auto mode on · ? for shortcuts"
+	lines[139] = ""
+
+	draftLines := append([]string(nil), lines...)
+	draftLines[135] = rule
+	draftLines[136] = "❯ 第一行草稿"
+	draftLines[137] = "  第二行继续输入"
+	draftLines[138] = rule
+	draftLines[139] = "  ? for shortcuts"
+
+	codexLines := append([]string(nil), lines...)
+	codexLines[135] = rule
+	codexLines[136] = "› 第一行草稿"
+	codexLines[137] = "  第二行继续输入"
+	codexLines[138] = rule
+	codexLines[139] = "  ? for shortcuts"
+
+	checks := []struct {
+		name string
+		fn   func()
+	}{
+		{"ComposerIdle(claude)", func() {
+			if !ComposerIdle("claude", lines, 2, 136) {
+				t.Fatal("expected idle")
+			}
+		}},
+		{"ComposerAtPrompt(claude)", func() {
+			if !ComposerAtPrompt("claude", lines, 136) {
+				t.Fatal("expected at prompt")
+			}
+		}},
+		{"ComposerInBox(codex)", func() {
+			if !ComposerInBox("codex", codexLines, 10, 137) {
+				t.Fatal("expected in box")
+			}
+		}},
+		{"ComposerDraft(claude)", func() {
+			if !ComposerDraft("claude", draftLines, 10, 137) {
+				t.Fatal("expected draft")
+			}
+		}},
+		{"DialogShown(claude)", func() {
+			if DialogShown("claude", lines) {
+				t.Fatal("expected no dialog")
+			}
+		}},
+		{"ComposerRunning(codex)", func() {
+			if ComposerRunning("codex", codexLines, 137) {
+				t.Fatal("expected not running")
+			}
+		}},
+		{"ComposerWorkflowBanner(codex)", func() {
+			if ComposerWorkflowBanner("codex", codexLines, 137) {
+				t.Fatal("expected no workflow banner")
+			}
+		}},
+		{"ComposerBlocked(gemini)", func() {
+			if ComposerBlocked("gemini", lines) {
+				t.Fatal("expected not blocked")
+			}
+		}},
+	}
+	for _, tc := range checks {
+		if allocs := testing.AllocsPerRun(50, tc.fn); allocs != 0 {
+			t.Errorf("%s on 80x140 CJK screen: allocs = %v, want 0", tc.name, allocs)
+		}
+	}
+}

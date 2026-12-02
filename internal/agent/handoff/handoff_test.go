@@ -2,6 +2,7 @@ package handoff
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -353,5 +354,124 @@ func TestTerminalAfterRegistration(t *testing.T) {
 				t.Fatalf("got %q; want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestFromTurnEdgeCasesAndZeroAlloc(t *testing.T) {
+	msgs := []Message{
+		{Role: "assistant", Text: "intro"},
+		{Role: "user", Text: "   "},
+		{Role: "user", Text: "first"},
+		{Role: "assistant", Text: "reply1"},
+		{Role: "user", Text: "second"},
+		{Role: "assistant", Text: "reply2"},
+	}
+	for _, tc := range []struct {
+		name     string
+		in       []Message
+		from     int
+		wantLen  int
+		wantTurn int
+		wantHead string
+	}{
+		{"from<=0", msgs, 0, len(msgs), 1, "intro"},
+		{"from=1", msgs, 1, len(msgs), 1, "intro"},
+		{"from=2", msgs, 2, 2, 2, "second"},
+		{"from>len", msgs, 99, 2, 2, "second"},
+		{"only-one-turn-after-assistant", msgs[:4], 5, 2, 1, "first"},
+		{"no-user-turns", []Message{{Role: "assistant", Text: "only"}, {Role: "user", Text: " \t\n "}}, 2, 2, 1, "only"},
+		{"empty", nil, 3, 0, 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, turn := FromTurn(tc.in, tc.from)
+			if len(got) != tc.wantLen || turn != tc.wantTurn {
+				t.Fatalf("FromTurn(from=%d) = len %d turn %d; want len %d turn %d", tc.from, len(got), turn, tc.wantLen, tc.wantTurn)
+			}
+			if tc.wantHead != "" && got[0].Text != tc.wantHead {
+				t.Fatalf("head = %q; want %q", got[0].Text, tc.wantHead)
+			}
+		})
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _ = FromTurn(msgs, 2)
+		_, _ = FromTurn(msgs, 9)
+		_, _ = FromTurn(msgs, 1)
+	}); allocs != 0 {
+		t.Fatalf("FromTurn allocs = %v, want 0", allocs)
+	}
+}
+
+func TestTerminalTailEdgeCases(t *testing.T) {
+	raw := []byte("l1\nl2\nl3\nl4\n")
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+		n    int
+		want string
+	}{
+		{"negative", raw, -5, ""},
+		{"zero", raw, 0, ""},
+		{"less", raw, 2, "l3\nl4"},
+		{"equal", raw, 4, "l1\nl2\nl3\nl4"},
+		{"greater", raw, 10, "l1\nl2\nl3\nl4"},
+		{"maxint", raw, math.MaxInt, "l1\nl2\nl3\nl4"},
+		{"empty", nil, 5, ""},
+		{"multiline-pem-collapse-fewer-than-n",
+			[]byte("a\n-----BEGIN PRIVATE KEY-----\n" + strings.Repeat("a", 64) + "\n" + strings.Repeat("b", 64) + "\n-----END PRIVATE KEY-----\nb\n"),
+			4,
+			"a\n-----BEGIN PRIVATE KEY----- " + redact.Mask + "\nb"},
+		{"multiline-pem-collapse-exact-tail",
+			[]byte("a\nb\n-----BEGIN PRIVATE KEY-----\n" + strings.Repeat("a", 64) + "\n" + strings.Repeat("b", 64) + "\n-----END PRIVATE KEY-----\nc\n"),
+			2,
+			"-----BEGIN PRIVATE KEY----- " + redact.Mask + "\nc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := TerminalTail(tc.raw, tc.n); got != tc.want {
+				t.Fatalf("TerminalTail(%d) = %q; want %q", tc.n, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTerminalAfterEdgeCases(t *testing.T) {
+	// Out-of-bounds start values fast-return empty.
+	if got := TerminalAfter([]byte("hello\n"), -1); got != "" {
+		t.Fatalf("start=-1: got %q", got)
+	}
+	if got := TerminalAfter([]byte("hello\n"), 6); got != "" {
+		t.Fatalf("start==len: got %q", got)
+	}
+	if got := TerminalAfter([]byte("hello\n"), 100); got != "" {
+		t.Fatalf("start>len: got %q", got)
+	}
+	// freshBytes == 0 (only non-emitting escape/control bytes after start).
+	if got := TerminalAfter([]byte("hello\x1b[32m\x1b[0m"), 5); got != "" {
+		t.Fatalf("freshBytes==0: got %q", got)
+	}
+	// Mid-rune start inside a 3-byte UTF-8 rune ("中" = e4 b8 ad):
+	// runeStart=0 < start=1, so "中" is old and only "文\n" is fresh.
+	if got := TerminalAfter([]byte("中文\n"), 1); got != "文\n" {
+		t.Fatalf("mid-rune start=1: got %q, want %q", got, "文\n")
+	}
+	// Invalid UTF-8 run collapses to one U+FFFD, while valid 3-byte U+FFFD
+	// (\xef\xbf\xbd) stays distinct and must not collapse with adjacent invalid bytes.
+	validFFFD := "\xef\xbf\xbd"
+	raw := []byte("a\xff\xfe" + validFFFD + "\x80\x81b\n")
+	if got := TerminalTail(raw, 10); got != "a"+validFFFD+validFFFD+validFFFD+"b" {
+		t.Fatalf("invalid+valid U+FFFD tail = %q", got)
+	}
+	// Start inside the first invalid run (at \xfe): the collapsed U+FFFD starts at index 1 < 2,
+	// so it is old; the valid U+FFFD at index 3 and second invalid run at index 6 are fresh.
+	if got := TerminalAfter(raw, 2); got != validFFFD+validFFFD+"b\n" {
+		t.Fatalf("invalid+valid U+FFFD after(2) = %q, want %q", got, validFFFD+validFFFD+"b\n")
+	}
+	// Multi-byte UTF-8 and invalid UTF-8 run after ESC and after ESC ( charset designator:
+	// each must be consumed as a single rune without corrupting following text.
+	escRaw := []byte("x\x1b中y\x1b(中z\x1b\xff\xfew\x1b(\xff\xfev\n")
+	if got := TerminalTail(escRaw, 10); got != "xyzwv" {
+		t.Fatalf("multi-byte/invalid after ESC = %q, want %q", got, "xyzwv")
+	}
+	if got := TerminalAfter(escRaw, len("x\x1b中")); got != "yzwv\n" {
+		t.Fatalf("TerminalAfter multi-byte after ESC = %q, want %q", got, "yzwv\n")
 	}
 }

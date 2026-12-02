@@ -1,4 +1,4 @@
-import { h, icon, bus, basename, debounce } from './util.js';
+import { h, icon, bus, basename, debounce, morph, memoChildren } from './util.js';
 import { app, saveSettings } from './state.js';
 import { activeHostID } from './host-client.js';
 import { apiFor } from './api.js';
@@ -15,13 +15,14 @@ export function setRightPanel(mode) {
 }
 
 let el, rootSelect, search, list, hint, nameBtn, contentBtn;
-let root = '', scope = '', mode = 'name', selected = '', generation = 0, directoryEpoch = 0, ctl = null, refreshNeeded = false, rootRefreshNeeded = false;
+let root = '', scope = '', mode = 'name', selected = '', generation = 0, directoryEpoch = 0, paintSeq = 0, lastRootsKey = null, ctl = null, refreshNeeded = false, rootRefreshNeeded = false;
 const directories = new Map(), expanded = new Set(), loading = new Map();
 const inRoot = (p, r) => p === r || p.startsWith(r.endsWith('/') ? r : r + '/');
 const file = (entry) => ({ ...entry, ws: app.wsId, ctx: app.ui.ctx, hostID: activeHostID() });
 
 export function initFileExplorer(node) {
   el = node;
+  lastRootsKey = null;
   const searchIme = createImeGuard();
   const searchLater = debounce((seq) => { if (seq === generation) refreshFiles(); }, 200);
   rootSelect = h('select.files-root', { 'aria-label': '文件搜索范围', onchange: () => { root = rootSelect.value; reset(); refreshFiles(); } });
@@ -83,12 +84,12 @@ export function initFileExplorer(node) {
     if (!targetRoot) { hint.textContent = '请先切换到这个文件夹所在的仓库'; return; }
     root = targetRoot; rootSelect.value = root; search.value = ''; reset();
     const epoch = directoryEpoch;
-    await readDirectory(root);
+    await readDirectory(root, scope, false, false);
     const parts = path.slice(root.length).split('/').filter(Boolean);
     let current = root;
     for (const part of parts) {
       if (epoch !== directoryEpoch) return;
-      current = current.replace(/\/$/, '') + '/' + part; expanded.add(current); await readDirectory(current);
+      current = current.replace(/\/$/, '') + '/' + part; expanded.add(current); await readDirectory(current, scope, false, false);
     }
     if (epoch === directoryEpoch) { paintTree(); list.querySelector(`[data-path="${CSS.escape(path)}"]`)?.scrollIntoView({ block: 'nearest' }); }
   });
@@ -123,10 +124,16 @@ export function renderFiles() {
     if (loading.size) { directoryEpoch++; abortDirectoryReads(); if (!search.value.trim()) refreshNeeded = true; }
     return;
   }
-  rootSelect.replaceChildren(...roots.map((r) => h('option', { value: r }, basename(r)))); rootSelect.value = root; rootSelect.title = root;
+  const rootsKey = roots.join('\0');
+  if (rootsKey !== lastRootsKey) {
+    lastRootsKey = rootsKey;
+    rootSelect.replaceChildren(...roots.map((r) => h('option', { value: r }, basename(r))));
+  }
+  if (rootSelect.value !== root) rootSelect.value = root;
+  if (rootSelect.title !== root) rootSelect.title = root;
   if (refreshNeeded) refreshFiles();
 }
-async function readDirectory(path, scopeAt = scope, reload = false) {
+async function readDirectory(path, scopeAt = scope, reload = false, paint = true) {
   if (rightPanel() !== 'files' || loading.has(path) || !reload && directories.has(path)) return;
   const epoch = directoryEpoch, c = new AbortController();
   loading.set(path, c);
@@ -145,19 +152,29 @@ async function readDirectory(path, scopeAt = scope, reload = false) {
     if (scopeAt === scope && epoch === directoryEpoch) {
       loading.delete(path);
       if (path === root) rootRefreshNeeded = false;
-      if (!search.value.trim()) paintTree();
+      if (paint && !search.value.trim()) paintTree();
     }
   }
 }
 function paintTree() {
   if (!el || rightPanel() !== 'files' || search.value.trim()) return;
-  const focusPath = list.contains(document.activeElement) ? document.activeElement.closest('.files-row')?.dataset.path : '';
-  const focusRetry = list.contains(document.activeElement) ? document.activeElement.closest('.files-retry')?.dataset.retry : '';
-  list.setAttribute('role', 'tree'); list.replaceChildren();
-  if (!root) { hint.textContent = '选择工作目录后浏览文件'; return; }
-  const epoch = directoryEpoch, scopeAt = scope;
+  const active = list.contains(document.activeElement) ? document.activeElement : null;
+  const focusPath = active?.closest('.files-row')?.dataset.path || '';
+  const focusRetry = active?.closest('.files-retry')?.dataset.retry || '';
+  const canMorph = typeof list.insertBefore === 'function' && 'attributes' in list;
+  const wasTree = list.getAttribute('role') === 'tree';
+  list.setAttribute('role', 'tree');
+  if (!root) { list.replaceChildren(); hint.textContent = '选择工作目录后浏览文件'; return; }
+  const useMorph = canMorph && wasTree && list.childNodes.length > 0;
+  let existing = null;
+  if (useMorph) {
+    existing = new Map();
+    for (const child of list.childNodes) if (child._key !== undefined) existing.set(child._key, child);
+  }
+  const seq = ++paintSeq, epoch = directoryEpoch, scopeAt = scope;
+  const rows = [];
   const appendError = (path, error, level) => {
-    const retry = h('button.files-row.files-retry', { type: 'button', role: 'treeitem', 'aria-level': String(level + 1), 'aria-label': '重试读取文件夹 ' + path,
+    const retry = h('button.files-row.files-retry', { key: `retry:${seq}:${path}`, type: 'button', role: 'treeitem', 'aria-level': String(level + 1), 'aria-label': '重试读取文件夹 ' + path,
       style: { paddingLeft: (10 + level * 16) + 'px' }, dataset: { retry: path },
       onclick: () => {
         if (scopeAt !== scope || epoch !== directoryEpoch || rightPanel() !== 'files' || search.value.trim() || !list.contains(retry) || retry.offsetParent === null || loading.has(path) || !directories.get(path)?.error || path !== root && !expanded.has(path)) return;
@@ -166,29 +183,48 @@ function paintTree() {
         (list.querySelector(`.files-row[data-path="${CSS.escape(path)}"]`) || search).focus({ preventScroll: true });
         directories.delete(path); readDirectory(path, scopeAt); paintTree();
       } }, icon('refresh'), '重试');
-    list.append(h('div.files-message.error-text', { style: { paddingLeft: (10 + level * 16) + 'px' } }, error), retry);
+    rows.push(h('div.files-message.error-text', { key: 'err:' + path, style: { paddingLeft: (10 + level * 16) + 'px' } }, error), retry);
   };
   const append = (entry, level) => {
     const open = expanded.has(entry.path), target = file(entry);
-    const row = h('button.files-row', { type: 'button', role: 'treeitem', 'aria-level': String(level + 1), 'aria-selected': String(selected === entry.path), 'aria-expanded': entry.dir ? String(open) : undefined,
+    const rowKey = 'row:' + entry.path;
+    const childSig = `${entry.dir ? (open ? 'd1' : 'd0') : 'f'}\0${entry.name}`;
+    const row = h('button.files-row', { key: rowKey, type: 'button', role: 'treeitem', 'aria-level': String(level + 1), 'aria-selected': String(selected === entry.path), 'aria-expanded': entry.dir ? String(open) : undefined,
       style: { paddingLeft: (10 + level * 16) + 'px' }, dataset: { path: entry.path }, title: entry.path,
       onclick: () => { if (epoch !== directoryEpoch || search.value.trim()) return; if (entry.dir) { open ? expanded.delete(entry.path) : expanded.add(entry.path); paintTree(); } else openFileView(target); },
-      oncontextmenu: (e) => { e.preventDefault(); if (epoch === directoryEpoch && !search.value.trim()) openPathMenu(target, e, entry.dir ? 'dir' : 'code'); } },
-    entry.dir ? icon(open ? 'chevronDown' : 'chevron') : h('span.files-indent'), icon(entry.dir ? 'folder' : 'file'), h('span.files-name', entry.name));
-    list.append(row);
+      oncontextmenu: (e) => { e.preventDefault(); if (epoch === directoryEpoch && !search.value.trim()) openPathMenu(target, e, entry.dir ? 'dir' : 'code'); } });
+    memoChildren(row, existing?.get(rowKey), childSig, () => [
+      entry.dir ? icon(open ? 'chevronDown' : 'chevron') : h('span.files-indent'),
+      icon(entry.dir ? 'folder' : 'file'),
+      h('span.files-name', entry.name),
+    ]);
+    rows.push(row);
     if (!entry.dir || !open) return;
     const children = directories.get(entry.path);
-    if (!children) { readDirectory(entry.path); list.append(h('div.files-message', { style: { paddingLeft: (26 + level * 16) + 'px' } }, '读取中…')); return; }
+    if (!children) { readDirectory(entry.path); rows.push(h('div.files-message', { key: 'load:' + entry.path, style: { paddingLeft: (26 + level * 16) + 'px' } }, '读取中…')); return; }
     if (children.error) { appendError(entry.path, children.error, level + 1); return; }
     for (const child of children.items) append(child, level + 1);
-    if (!children.items.length) list.append(h('div.files-message', { style: { paddingLeft: (26 + level * 16) + 'px' } }, '空文件夹'));
+    if (!children.items.length) rows.push(h('div.files-message', { key: 'empty:' + entry.path, style: { paddingLeft: (26 + level * 16) + 'px' } }, '空文件夹'));
   };
   const loaded = directories.get(root);
-  if (!loaded) { list.append(h('div.files-message', '读取中…')); return; }
-  if (loaded.error) appendError(root, loaded.error, 0);
+  if (!loaded) rows.push(h('div.files-message', { key: 'load:' + root }, '读取中…'));
+  else if (loaded.error) appendError(root, loaded.error, 0);
   else for (const entry of loaded.items) append(entry, 0);
-  if (focusPath) list.querySelector(`.files-row[data-path="${CSS.escape(focusPath)}"]`)?.focus({ preventScroll: true });
-  if (focusRetry) list.querySelector(`.files-retry[data-retry="${CSS.escape(focusRetry)}"]`)?.focus({ preventScroll: true });
+  if (useMorph) {
+    morph(list, rows, { hold: 'none' });
+  } else if (canMorph) {
+    const frag = document.createDocumentFragment();
+    for (const r of rows) frag.append(r);
+    list.replaceChildren(frag);
+  } else {
+    list.replaceChildren(...rows);
+  }
+  if (focusPath && (!list.contains(document.activeElement) || document.activeElement.closest('.files-row')?.dataset.path !== focusPath)) {
+    list.querySelector(`.files-row[data-path="${CSS.escape(focusPath)}"]`)?.focus({ preventScroll: true });
+  }
+  if (focusRetry && (!list.contains(document.activeElement) || document.activeElement.closest('.files-retry')?.dataset.retry !== focusRetry)) {
+    list.querySelector(`.files-retry[data-retry="${CSS.escape(focusRetry)}"]`)?.focus({ preventScroll: true });
+  }
 }
 async function refreshFiles(reload = false) {
   refreshNeeded = true;
@@ -202,7 +238,6 @@ async function refreshFiles(reload = false) {
     // A canceled explicit refresh still needs a read, even with cached rows.
     rootRefreshNeeded ||= reload;
     paintTree(); await readDirectory(root, scopeAt, rootRefreshNeeded);
-    if (seq === generation && scopeAt === scope) paintTree();
     return;
   }
   if (mode === 'content' && [...query].length < 2) { hint.textContent = '输入至少 2 个字符搜索内容'; list.replaceChildren(); return; }

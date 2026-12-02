@@ -109,4 +109,21 @@ final class MacCapWiringTests: XCTestCase {
         XCTAssertTrue(control.contains("MacCapBackgroundPolicy.authorizeRequest(r)"))
         XCTAssertTrue(control.contains("MacCapBackgroundInput.post("))
     }
+
+    func testReplyEncodesOnceAndReusesISO8601Formatter() throws {
+        let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
+        XCTAssertTrue(bridge.contains("private static let iso8601 = ISO8601DateFormatter()"))
+        let send = try LoomSource.slice(bridge, from: "private func send(", to: "// MARK: Requests")
+        XCTAssertTrue(send.contains("guard task != nil, let text = MacCapJSON.encode(object) else { return }"))
+        XCTAssertTrue(send.contains("sendEncoded(text)"))
+        XCTAssertTrue(send.contains("private func sendEncoded(_ text: String)"))
+        let handle = try LoomSource.slice(bridge, from: "private func handle(", to: "private func execute(")
+        XCTAssertTrue(handle.contains("if gen == self.generation, self.task != nil"))
+        XCTAssertTrue(handle.contains("MacCapJSON.encode(reply)"))
+        XCTAssertTrue(handle.contains("self.sendEncoded(text)"))
+        XCTAssertFalse(handle.contains("self.send(reply)"), "reply must not be encoded twice")
+        let execute = try LoomSource.slice(bridge, from: "private func execute(", to: "private func copyBrowserScreenshot(")
+        XCTAssertTrue(execute.contains("Self.iso8601.string(from: Date())"))
+        XCTAssertFalse(execute.contains("ISO8601DateFormatter()"), "reuse shared @MainActor formatter")
+    }
 }

@@ -91,6 +91,7 @@ function page({ showTab = async () => false, attachBackground = async () => fals
   const focusAttention = vm.runInNewContext(cut(source('attention.js'), 'export async function focusAttention(', '// 「下一个等你处理的 Agent」') + '\nfocusAttention;');
   const openForkDialog = vm.runInNewContext(cut(source('fork.js'), 'export async function openForkDialog(', '// The fork runs;') + '\nopenForkDialog;', {
     app, beginNavigation, focusRef, stillFocused, apiFor, placedAll: { bound: () => new Set() }, term,
+    ensureStylesheet: () => {}, asset: (p) => p,
     cliLabel: (value) => value, toast: (...args) => warnings.push(args),
     forkDialog: async (info) => { dialogs.push({ ...focusRef(), run: info.draftId, title: info.title, mode: info.mode }); return true; },
   });
@@ -336,6 +337,7 @@ for (const change of ['deleted', 'terminal']) test(`fork profiles wait revalidat
   const openForkDialog = vm.runInNewContext(cut(forkSource, 'export async function openForkDialog(', '// The fork runs;')
     + '\n' + dialogPrefix + '\nopenForkDialog;', {
     app, beginNavigation, focusRef, stillFocused, placedAll: { bound: () => new Set() }, term: { paneOf: () => null },
+    ensureStylesheet: () => {}, asset: (p) => p,
     cliLabel: (value) => value, toast: (...args) => warnings.push(args),
     apiFor: () => ({ profiles: async () => { started.resolve(); await profiles.promise; return [{ name: 'Codex', engine: 'codex' }]; } }),
   });
@@ -521,6 +523,7 @@ for (const change of ['none', 'workspace ABA', 'host ABA', 'workspace replaced',
   const prefix = cut(forkSource, 'let open = false;', '  const recent =') + '\n return { reachedDialogBody: true, src };\n}\n';
   const open = vm.runInNewContext(cut(forkSource, 'export async function openForkDialog(', '// The fork runs;') + '\n' + prefix + '\nopenForkDialog;', {
     app, beginNavigation, focusRef, stillFocused, placedAll: { bound: () => new Set() }, term: { paneOf: () => null },
+    ensureStylesheet: () => {}, asset: (p) => p,
     cliLabel: value => value, toast: (...args) => warnings.push(args),
     apiFor: hostID => ({ profiles: async () => { assert.equal(hostID, A); started.resolve(); await profiles.promise; return [{ name: 'Codex', engine: 'codex' }]; } }),
   });

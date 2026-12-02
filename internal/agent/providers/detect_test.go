@@ -1,9 +1,12 @@
 package providers
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -386,5 +389,199 @@ func TestRescanSeesCLIInstalledDuringScan(t *testing.T) {
 	}
 	if !slices.Contains(names, "opencode") || !slices.Contains(names, "codex") {
 		t.Fatalf("after RescanCLIs: %v", names)
+	}
+}
+
+func TestAliasCacheZeroSpawnsDirsReuseAndRescanForce(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newCLIFixture(t)
+	home := filepath.Dir(f.dir)
+	t.Setenv("HOME", home)
+	if err := os.WriteFile(filepath.Join(home, ".profile"), []byte("# stable\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Reset in-memory shellDefsCache so this test starts clean.
+	shellDefsCache.mu.Lock()
+	shellDefsCache.valid = false
+	shellDefsCache.stamp = ""
+	shellDefsCache.mu.Unlock()
+
+	shellRunsFile := filepath.Join(home, "alias-shell-runs")
+	aliasSourceFile := filepath.Join(home, "sourced-aliases")
+	if err := os.WriteFile(aliasSourceFile, []byte("alias cc='claude --model fast'\nalias wrapalias='laterwrap'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.shell(`printf 'run\n' >> '` + shellRunsFile + `'` + "\n" + `cat '` + aliasSourceFile + `'`)
+
+	countRuns := func() int {
+		b, err := os.ReadFile(shellRunsFile)
+		if err != nil {
+			return 0
+		}
+		return strings.Count(string(b), "run")
+	}
+	hasCmd := func(list []CLI, cmd string) bool {
+		return slices.ContainsFunc(list, func(c CLI) bool { return c.Command == cmd && c.Alias && c.Source == "alias" })
+	}
+
+	cache, err := cliCachePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. First refresh spawns shell once and caches aliases to disk.
+	clis, err := RefreshCLIs(CLIDirs(), cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasCmd(clis, "cc") || hasCmd(clis, "wrapalias") {
+		t.Fatalf("first refresh aliases unexpected: %+v", clis)
+	}
+	if n := countRuns(); n != 1 {
+		t.Fatalf("first refresh spawned shell %d times, want 1", n)
+	}
+
+	// 2. Second refresh with unchanged rc files spawns ZERO shells.
+	clis2, err := RefreshCLIs(CLIDirs(), cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasCmd(clis2, "cc") {
+		t.Fatalf("second refresh lost cached alias: %+v", clis2)
+	}
+	if n := countRuns(); n != 1 {
+		t.Fatalf("second refresh with unchanged rc spawned shell (%d total), want 1", n)
+	}
+
+	// 3. Read-only cachedCLIs serves cached alias with zero spawns.
+	cached := cachedCLIs(cache)
+	if !hasCmd(cached, "cc") {
+		t.Fatalf("cachedCLIs did not serve alias: %+v", cached)
+	}
+	if n := countRuns(); n != 1 {
+		t.Fatalf("cachedCLIs spawned shell (%d total), want 1", n)
+	}
+
+	// 4. Changing dirs (adding a dir containing laterwrap) invalidates disk
+	// alias_stamp, but reuses in-memory shellDefinitions with ZERO shell spawns!
+	dir2 := filepath.Join(home, "bin2")
+	if err := os.MkdirAll(dir2, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, "laterwrap"), []byte("#!/bin/sh\nexec claude \"$@\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_CLI_PATH", f.dir+string(filepath.ListSeparator)+dir2)
+	clis3, err := RefreshCLIs(CLIDirs(), cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasCmd(clis3, "cc") || !hasCmd(clis3, "wrapalias") {
+		t.Fatalf("dirs change did not re-evaluate cached shellDefinitions: %+v", clis3)
+	}
+	if n := countRuns(); n != 1 {
+		t.Fatalf("dirs change spawned shell (%d total), want 1 (reused in-memory shellDefinitions)", n)
+	}
+
+	// 5. RescanCLIs() forces alias refresh even when rc files are unchanged
+	// (picking up edits to sourced files).
+	if err := os.WriteFile(aliasSourceFile, []byte("alias cc='claude'\nalias fresh='codex'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	RescanCLIs()
+	afterRescan := DetectedCLIs()
+	if !hasCmd(afterRescan, "fresh") {
+		t.Fatalf("RescanCLIs did not force-refresh sourced alias: %+v", afterRescan)
+	}
+	if n := countRuns(); n != 2 {
+		t.Fatalf("RescanCLIs shell runs = %d, want 2", n)
+	}
+
+	// 6. Relative XDG_CACHE_HOME must be rejected by cliCachePath().
+	t.Setenv("XDG_CACHE_HOME", "disabled-relative-cache")
+	if p, err := cliCachePath(); err == nil {
+		t.Fatalf("relative XDG_CACHE_HOME accepted: %q", p)
+	}
+}
+
+func TestScreenCLIsFastScreeningAndEdgeCases(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newCLIFixture(t)
+
+	// Populate 40 x 200 KiB ELF-like binaries + 20 x 200 KiB Python/Perl scripts
+	// (~12 MiB total <= scriptMax). Fast screening must reject them from the
+	// 512-byte stack header without reading or allocating their bodies.
+	binPayload := append([]byte("\x7fELF\x02\x01\x01\x00"), bytes.Repeat([]byte{0x90}, 200<<10)...)
+	for i := range 40 {
+		p := filepath.Join(f.dir, fmt.Sprintf("bin-%02d", i))
+		if err := os.WriteFile(p, binPayload, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pyPayload := append([]byte("#!/usr/bin/env python3\n# "), bytes.Repeat([]byte("a"), 200<<10)...)
+	for i := range 20 {
+		p := filepath.Join(f.dir, fmt.Sprintf("py-%02d", i))
+		if err := os.WriteFile(p, pyPayload, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Edge cases:
+	// 1. claude with `#!/usr/bin/env -S node` -> Native: true
+	if err := os.WriteFile(filepath.Join(f.dir, "claude"), []byte("#!/usr/bin/env -S node\nconsole.log('ok')\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// 2. aider (known non-shell catalog CLI) with `#!/usr/bin/env python3`
+	if err := os.WriteFile(filepath.Join(f.dir, "aider"), pyPayload, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// 3. 1-line script without trailing newline
+	if err := os.WriteFile(filepath.Join(f.dir, "oneline"), []byte("#!/bin/sh"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// 4. >512-byte shebang wrapper around claude
+	longShebang := "#!/bin/sh " + strings.Repeat(" ", shebangHeaderMax+32) + "\nexec claude \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(f.dir, "longshebang"), []byte(longShebang), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	cands := ScreenCLIs([]string{f.dir})
+	runtime.ReadMemStats(&after)
+
+	if delta := after.TotalAlloc - before.TotalAlloc; delta >= 4<<20 {
+		t.Fatalf("ScreenCLIs allocated %.1f MiB across 12 MiB of binaries/python scripts; expected bounded header-only reads", float64(delta)/(1<<20))
+	}
+
+	byCmd := map[string]Candidate{}
+	for _, c := range cands {
+		byCmd[c.Command] = c
+	}
+	if c, ok := byCmd["claude"]; !ok || !c.Native || c.Hint != "claude" {
+		t.Fatalf("env -S node claude = %+v (ok=%v), want Native=true Hint=claude", c, ok)
+	}
+	if c, ok := byCmd["aider"]; !ok || c.Native || c.Hint != "other" || c.Source != "path" {
+		t.Fatalf("python aider = %+v (ok=%v), want Native=false Hint=other Source=path", c, ok)
+	}
+	if _, ok := byCmd["oneline"]; ok {
+		t.Fatal("1-line #!/bin/sh unexpectedly detected as agent")
+	}
+	if c, ok := byCmd["longshebang"]; !ok || c.Hint != "claude" || c.Source != "wrapper" {
+		t.Fatalf(">512B shebang wrapper = %+v (ok=%v), want Hint=claude Source=wrapper", c, ok)
+	}
+
+	// In-place overwrite invalidation: overwrite longshebang with non-wrapper
+	// content without changing directory mtime, and verify ScreenCLIs sees it.
+	if err := os.WriteFile(filepath.Join(f.dir, "longshebang"), []byte("#!/bin/sh\necho nothing\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cands2 := ScreenCLIs([]string{f.dir})
+	if slices.ContainsFunc(cands2, func(c Candidate) bool { return c.Command == "longshebang" }) {
+		t.Fatal("in-place overwrite of wrapper was not invalidated on next ScreenCLIs")
 	}
 }

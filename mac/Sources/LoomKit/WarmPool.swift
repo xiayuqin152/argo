@@ -60,6 +60,17 @@ public final class WarmPool<Stream> {
 
     public typealias Completion = (Result<Stream, Error>) -> Void
 
+    private final class Waiter {
+        let stillWanted: () -> Bool
+        let deliver: (Stream?) -> Void
+        var resolved = false
+
+        init(stillWanted: @escaping () -> Bool, deliver: @escaping (Stream?) -> Void) {
+            self.stillWanted = stillWanted
+            self.deliver = deliver
+        }
+    }
+
     private let config: Config
     private let open: (@escaping Completion) -> Void
     private let close: (Stream) -> Void
@@ -68,6 +79,7 @@ public final class WarmPool<Stream> {
     private let after: (TimeInterval, @escaping () -> Void) -> Void
 
     private var idle: [(stream: Stream, born: Date)] = []
+    private var waiters: [Waiter] = []
     private var opening = 0
     private var failures = 0
     private var running = false
@@ -124,6 +136,19 @@ public final class WarmPool<Stream> {
         idle = []
         counters.discarded += flushed.count
         for entry in flushed { close(entry.stream) }
+        failAllWaiters(countMiss: false)
+    }
+
+    private func popLiveIdle() -> Stream? {
+        while let entry = idle.popLast() {
+            if expired(entry.born) || !isAlive(entry.stream) {
+                counters.discarded += 1
+                close(entry.stream)
+                continue
+            }
+            return entry.stream
+        }
+        return nil
     }
 
     /// (Not called `take`: on an optional pool that would be Optional.take().)
@@ -131,19 +156,48 @@ public final class WarmPool<Stream> {
     /// then opens its own.
     public func takeIdle() -> Stream? {
         guard running else { return nil }
-        var taken: Stream?
-        while let entry = idle.popLast() {
-            if expired(entry.born) || !isAlive(entry.stream) {
-                counters.discarded += 1
-                close(entry.stream)
-                continue
-            }
-            taken = entry.stream
-            break
-        }
+        let taken = popLiveIdle()
         if taken == nil { counters.misses += 1 } else { counters.hits += 1 }
         refill()
         return taken
+    }
+
+    /// Hands out a live idle stream synchronously when available, or waits up
+    /// to `maxWait` for an in-flight background open to complete. Excess burst
+    /// callers beyond currently in-flight opens fall back immediately with 0 ms
+    /// delay.
+    public func claimOrWait(maxWait: TimeInterval,
+                            stillWanted: @escaping () -> Bool = { true },
+                            deliver: @escaping (Stream?) -> Void) {
+        guard running else {
+            deliver(nil)
+            return
+        }
+        if let stream = popLiveIdle() {
+            counters.hits += 1
+            refill()
+            deliver(stream)
+            return
+        }
+        guard maxWait > 0, !suspended, waiters.count < opening else {
+            counters.misses += 1
+            refill()
+            deliver(nil)
+            return
+        }
+        let waiter = Waiter(stillWanted: stillWanted, deliver: deliver)
+        waiters.append(waiter)
+        let run = epoch
+        after(maxWait) { [self, weak waiter] in
+            guard let waiter, !waiter.resolved, run == epoch, running else { return }
+            waiter.resolved = true
+            if let index = waiters.firstIndex(where: { $0 === waiter }) {
+                waiters.remove(at: index)
+            }
+            counters.misses += 1
+            waiter.deliver(nil)
+        }
+        refill()
     }
 
     /// A stream opened the ordinary way worked: the path is fine, so a
@@ -165,6 +219,28 @@ public final class WarmPool<Stream> {
         }
     }
 
+    private func failExcessWaiters() {
+        var dropped: [Waiter] = []
+        while waiters.count > opening {
+            let waiter = waiters.removeLast()
+            guard !waiter.resolved else { continue }
+            waiter.resolved = true
+            counters.misses += 1
+            dropped.append(waiter)
+        }
+        for waiter in dropped { waiter.deliver(nil) }
+    }
+
+    private func failAllWaiters(countMiss: Bool) {
+        let pending = waiters
+        waiters = []
+        for waiter in pending where !waiter.resolved {
+            waiter.resolved = true
+            if countMiss { counters.misses += 1 }
+            waiter.deliver(nil)
+        }
+    }
+
     private func opened(_ result: Result<Stream, Error>, run: Int) {
         guard run == epoch, running else {
             if case .success(let stream) = result { close(stream) }
@@ -175,6 +251,38 @@ public final class WarmPool<Stream> {
         case .success(let stream):
             failures = 0
             counters.opened += 1
+            if !waiters.isEmpty {
+                guard isAlive(stream) else {
+                    counters.discarded += 1
+                    close(stream)
+                    failExcessWaiters()
+                    refill()
+                    return
+                }
+                var skipped: [Waiter] = []
+                var target: Waiter?
+                while !waiters.isEmpty {
+                    let waiter = waiters.removeFirst()
+                    guard !waiter.resolved else { continue }
+                    waiter.resolved = true
+                    if waiter.stillWanted() {
+                        target = waiter
+                        break
+                    }
+                    skipped.append(waiter)
+                }
+                if let target {
+                    counters.hits += 1
+                    refill()
+                    for waiter in skipped { waiter.deliver(nil) }
+                    target.deliver(stream)
+                    return
+                }
+                idle.append((stream, now()))
+                refill()
+                for waiter in skipped { waiter.deliver(nil) }
+                return
+            }
             idle.append((stream, now()))
             refill()
         case .failure(let error):
@@ -183,8 +291,10 @@ public final class WarmPool<Stream> {
             lastError = error
             if failures >= config.maxFailures {
                 suspended = true
+                failAllWaiters(countMiss: true)
                 return
             }
+            failExcessWaiters()
             let delay = config.retryDelay * Double(1 << min(failures - 1, 3))
             after(delay) { [self] in
                 if run == epoch, running { refill() }

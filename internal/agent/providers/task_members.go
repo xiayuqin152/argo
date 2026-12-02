@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -34,10 +35,11 @@ type taskMembers struct {
 }
 
 type taskMember struct {
-	meta         TaskMeta
-	metaRead     bool   // this refresh verified meta under the generation lock
-	stamp        string // successfully read meta.json identity, size, mtime and ctime
-	promptRead   bool
+	meta            TaskMeta
+	metaRead        bool   // this refresh verified meta under the generation lock
+	stamp           string // successfully read meta.json identity, size, mtime and ctime
+	outputReadStamp string // meta.json stamp when output.md was already probed
+	promptRead      bool
 	prompt       string
 	claude       *claudeFile // a Claude-engine task's own transcript
 	events       *jsonlFile  // this execution only, for either engine
@@ -102,7 +104,7 @@ func loadTasks(m model.Manifest, s *model.Snapshot, members *taskMembers) {
 		s.Warnings = append(s.Warnings, "后台任务团队："+err.Error())
 		return
 	}
-	if !reflect.DeepEqual(members.runs, runs) {
+	if !maps.Equal(members.runs, runs) {
 		members.runs, members.others = runs, map[string]bool{}
 	}
 	indices := make(map[string]int, len(s.Agents)+len(members.ids))
@@ -165,30 +167,71 @@ func taskStatus(status string) model.Status {
 	return model.Unknown
 }
 
+var (
+	thinkingPrefix   = []byte(`{"type":"system","subtype":"thinking_tokens","estimated_tokens":`)
+	thinkingDeltaSep = []byte(`,"estimated_tokens_delta":`)
+	thinkingSessSep  = []byte(`,"session_id":"`)
+	thinkingUUIDSep  = []byte(`","uuid":"`)
+	thinkingSuffix   = []byte("\"}\n")
+)
+
+func isThinkingNumber(b []byte) bool {
+	if len(b) == 0 || len(b) > 18 || (len(b) > 1 && b[0] == '0') {
+		return false
+	}
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isThinkingID(b []byte) bool {
+	if len(b) != 36 {
+		return false
+	}
+	for _, c := range b {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func cutThinkingNumber(b, sep []byte) ([]byte, bool) {
+	i := 0
+	for i < len(b) && i <= 18 && b[i] >= '0' && b[i] <= '9' {
+		i++
+	}
+	if !isThinkingNumber(b[:i]) {
+		return nil, false
+	}
+	return bytes.CutPrefix(b[i:], sep)
+}
+
 // taskThinkingTelemetry matches one exact, bounded native wire shape.
 // Every match is valid JSON with finite numbers and has neither a timestamp
 // nor parent scope; applyRecord has no state to update. Different encodings,
 // added fields and malformed records still use the full JSON/size checks.
 func taskThinkingTelemetry(line []byte) bool {
-	rest, ok := bytes.CutPrefix(line, []byte(`{"type":"system","subtype":"thinking_tokens","estimated_tokens":`))
+	rest, ok := bytes.CutPrefix(line, thinkingPrefix)
 	if !ok {
 		return false
 	}
-	for _, next := range []string{`,"estimated_tokens_delta":`, `,"session_id":"`} {
-		n, tail, ok := bytes.Cut(rest, []byte(next))
-		if !ok || len(n) == 0 || len(n) > 18 || len(n) > 1 && n[0] == '0' || len(bytes.Trim(n, "0123456789")) != 0 {
-			return false
-		}
-		rest = tail
+	rest, ok = cutThinkingNumber(rest, thinkingDeltaSep)
+	if !ok {
+		return false
 	}
-	for _, next := range []string{`","uuid":"`, "\"}\n"} {
-		id, tail, ok := bytes.Cut(rest, []byte(next))
-		if !ok || len(id) != 36 || len(bytes.Trim(id, "0123456789abcdef-")) != 0 {
-			return false
-		}
-		rest = tail
+	rest, ok = cutThinkingNumber(rest, thinkingSessSep)
+	if !ok {
+		return false
 	}
-	return len(rest) == 0
+	return len(rest) == 85 &&
+		isThinkingID(rest[:36]) &&
+		bytes.Equal(rest[36:46], thinkingUUIDSep) &&
+		isThinkingID(rest[46:82]) &&
+		bytes.Equal(rest[82:], thinkingSuffix)
 }
 
 func (t *taskMember) refresh(id, parent string) error {
@@ -234,41 +277,31 @@ func (t *taskMember) refreshContents(ctx context.Context, id, parent string, det
 	if err != nil {
 		return err
 	}
-	if err := t.readMeta(id, path); err != nil {
-		return err
-	}
-	meta := t.meta
-	if !t.readOnly {
-		if meta, err = reconcileTaskContext(taskCtx, t.meta, &t.missingSince); err != nil {
+	if !t.readOnly || t.stamp == "" {
+		if err := t.readMeta(id, path); err != nil {
 			return err
 		}
 	}
-	if !reflect.DeepEqual(meta, t.meta) {
-		t.meta = meta
-		// The next poll must read again: a newer mtime could belong to a
-		// concurrent write rather than the metadata we just reconciled.
-		t.stamp = ""
-	}
-	a := &t.agent
-	if a.ID == "" {
-		*a = model.Agent{ID: TaskMemberID(id), ParentID: parent, Kind: "task:" + t.meta.CLI, Status: model.Active, Started: t.meta.Created, StatusAt: t.meta.Created}
-	}
-	if detail && !t.promptRead {
-		t.promptRead = true
-		if b, err := os.ReadFile(filepath.Join(filepath.Dir(path), "prompt.md")); err == nil {
-			t.prompt = strings.TrimSpace(string(b))
+	if !t.readOnly {
+		if err := taskCtx.Err(); err != nil {
+			return err
+		}
+		if t.meta.Ended() || t.meta.Status == TaskQueued {
+			t.missingSince = time.Time{}
+		} else {
+			meta, err := reconcileTaskContext(taskCtx, t.meta, &t.missingSince)
+			if err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(meta, t.meta) {
+				t.meta = meta
+				// The next poll must read again: a newer mtime could belong to a
+				// concurrent write rather than the metadata we just reconciled.
+				t.stamp = ""
+			}
 		}
 	}
-	a.ParentID, a.ParentUnrecorded = parent, t.meta.ParentTaskID == nil
-	if t.meta.ParentTaskID != nil && *t.meta.ParentTaskID != "" {
-		a.ParentID = TaskMemberID(*t.meta.ParentTaskID)
-	}
-	a.Name = t.meta.Name + " · " + t.meta.CLI
-	a.Profile = t.meta.Profile
-	if t.meta.Role != "" {
-		a.Name = t.meta.Name + " · " + t.meta.Role + " · " + t.meta.CLI
-	}
-	a.Task = t.prompt
+	a := &t.agent
 	parseErr := withTaskReadLockContext(taskCtx, id, func() error {
 		if ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
@@ -279,6 +312,18 @@ func (t *taskMember) refreshContents(ctx context.Context, id, parent string, det
 			return err
 		}
 		t.metaRead = true
+		if a.ID == "" {
+			*a = model.Agent{ID: TaskMemberID(id), ParentID: parent, Kind: "task:" + t.meta.CLI, Status: model.Active, Started: t.meta.Created, StatusAt: t.meta.Created}
+		}
+		a.ParentID, a.ParentUnrecorded = parent, t.meta.ParentTaskID == nil
+		if t.meta.ParentTaskID != nil && *t.meta.ParentTaskID != "" {
+			a.ParentID = TaskMemberID(*t.meta.ParentTaskID)
+		}
+		a.Name = t.meta.Name + " · " + t.meta.CLI
+		a.Profile = t.meta.Profile
+		if t.meta.Role != "" {
+			a.Name = t.meta.Name + " · " + t.meta.Role + " · " + t.meta.CLI
+		}
 		// The runner record determines known task lifecycles, including the
 		// ended-member retention order. Unknown legacy states still need their
 		// native records; never guess a state to avoid reading them.
@@ -295,6 +340,7 @@ func (t *taskMember) refreshContents(ctx context.Context, id, parent string, det
 				a.Open = nil
 				a.Ask = nil
 			}
+			t.outputReadStamp = ""
 			events, _ := TaskFile(id, "events.jsonl")
 			t.events = &jsonlFile{path: events, maxSize: 32 << 20}
 			t.claude = newClaudeFile(events)
@@ -332,7 +378,7 @@ func (t *taskMember) refreshContents(ctx context.Context, id, parent string, det
 					return nil
 				}
 				o["uuid"] = recordID
-				t.claude.applyRecord(o, a, nil, map[string]string{}, time.Time{})
+				t.claude.applyRecord(o, a, nil, nil, time.Time{})
 			} else if t.meta.Engine == "codex" {
 				if item := obj(o["item"]); str(item["type"]) == "agent_message" {
 					item["id"] = recordID
@@ -346,6 +392,17 @@ func (t *taskMember) refreshContents(ctx context.Context, id, parent string, det
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if !t.metaRead {
+		t.stamp = ""
+		return parseErr
+	}
+	if detail && !t.promptRead {
+		t.promptRead = true
+		if b, err := os.ReadFile(filepath.Join(filepath.Dir(path), "prompt.md")); err == nil {
+			t.prompt = strings.TrimSpace(string(b))
+		}
+	}
+	a.Task = t.prompt
 	if errors.Is(parseErr, os.ErrNotExist) {
 		parseErr = nil
 	}
@@ -364,9 +421,13 @@ func (t *taskMember) refreshContents(ctx context.Context, id, parent string, det
 			a.Ask = nil
 		}
 	}
-	if detail && t.meta.Ended() && lastAssistant(*a) == "" {
+	if detail && t.meta.Ended() && lastAssistant(*a) == "" && (t.stamp == "" || t.outputReadStamp != t.stamp) {
 		// A transcript-less answer: the runner saved what the CLI printed.
-		if b, err := os.ReadFile(filepath.Join(filepath.Dir(path), "output.md")); err == nil && strings.TrimSpace(string(b)) != "" {
+		b, err := os.ReadFile(filepath.Join(filepath.Dir(path), "output.md"))
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			t.outputReadStamp = t.stamp
+		}
+		if err == nil && strings.TrimSpace(string(b)) != "" {
 			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: a.StatusAt, Role: "assistant", Text: string(b)})
 		}
 	}
@@ -386,8 +447,17 @@ func lastAssistant(a model.Agent) string {
 }
 
 func hasEntry(a model.Agent, role, text string) bool {
-	for _, e := range a.Entries {
-		if e.Role == role && e.Text == model.ClipMasked(model.Clean(text), 12000) {
+	var want string
+	computed := false
+	for i := range a.Entries {
+		if a.Entries[i].Role != role {
+			continue
+		}
+		if !computed {
+			want = model.ClipMasked(model.Clean(text), 12000)
+			computed = true
+		}
+		if a.Entries[i].Text == want {
 			return true
 		}
 	}

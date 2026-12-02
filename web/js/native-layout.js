@@ -18,7 +18,7 @@
 import { post, shellHas, SHELL_CAP } from './bridge.js';
 import {
   makeNativeLayout,
-  UI_VERSION, nativeLayoutVersion, nativeRecordWins, parseNativeLayout, snapshotWorkspace,
+  UI_VERSION, nativeLayoutVersion, nativeRecordWins, parseNativeLayout,
 } from './layout-model.js';
 import {
   HOST_CATALOG_PREFIX, LAYOUT_LAST_WS, LAYOUT_LAST_WS_SAVED_AT, LAYOUT_OWNER_KEY, LAYOUT_SAVED_AT, LAYOUT_WS,
@@ -39,6 +39,7 @@ const numberAt = (store, key) => {
   try { const n = Number(store?.getItem(key)); return Number.isFinite(n) ? n : 0; } catch { return 0; }
 };
 const parseJSON = (text) => { try { return JSON.parse(text); } catch { return null; } };
+const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 // A local record a newer Argo wrote is never replaced by a copy (D68).
 const newerRecord = (text) => { const v = parseJSON(text)?.editorState; return Number.isInteger(v) && v > UI_VERSION; };
 const readStrict = (store, key) => { try { return { ok: true, value: store.getItem(key) }; } catch { return { ok: false, value: null }; } };
@@ -79,10 +80,11 @@ function canonicalLayout(store, host) {
     if (!hit || hit.hostID !== host) return;
     const raw = readStrict(store, key);
     if (!raw.ok) { readFailed = true; return; }
-    const one = snapshotWorkspace(parseJSON(raw.value), numberAt(store, savedAtKey(host, hit.id)));
-    if (!one) return;
-    workspaces[hit.id] = one;
-    maxAt = Math.max(maxAt, one.savedAt);
+    const ui = parseJSON(raw.value);
+    if (!isPlainObject(ui)) return;
+    const savedAt = Math.max(0, Math.trunc(numberAt(store, savedAtKey(host, hit.id))));
+    workspaces[hit.id] = { ui, savedAt };
+    maxAt = Math.max(maxAt, savedAt);
   });
   const lastRaw = readStrict(store, lastKey(host));
   if (!lastRaw.ok) readFailed = true;
@@ -151,9 +153,10 @@ function archiveOwner(store, owner) {
   if (!Object.keys(current.workspaces).length && !current.lastWs) return true;
   const oldRaw = readStrict(store, LAYOUT_STASH_PREFIX + owner);
   if (!oldRaw.ok) return false;
+  const oldParsed = parseJSON(oldRaw.value);
   // A stash a newer Argo wrote is not merged into (that would replace it).
-  if (nativeLayoutVersion(parseJSON(oldRaw.value)) === 'newer') return false;
-  const old = parseNativeLayout(parseJSON(oldRaw.value), owner);
+  if (nativeLayoutVersion(oldParsed) === 'newer') return false;
+  const old = parseNativeLayout(oldParsed, owner);
   const workspaces = {};
   if (old) for (const [id, rec] of Object.entries(old.workspaces)) workspaces[id] = rec;
   for (const [id, rec] of Object.entries(current.workspaces)) {
@@ -312,21 +315,19 @@ export function publishNativeLayout({ hostID: layoutHost = hostID(), wsId, ui, s
     const hit = parseSlot(key, LAYOUT_WS);
     if (!hit || hit.hostID !== host) return;
     if (hit.id === wsId) {
-      const one = snapshotWorkspace(ui, savedAt);
-      if (one) workspaces[hit.id] = one;
+      if (isPlainObject(ui)) workspaces[hit.id] = { ui, savedAt };
       return;
     }
     const raw = readStrict(store, key);
     if (!raw.ok) { readFailed = true; return; }
-    const one = snapshotWorkspace(parseJSON(raw.value), numberAt(store, savedAtKey(host, hit.id)));
-    if (one) workspaces[hit.id] = one;
+    const parsed = parseJSON(raw.value);
+    if (isPlainObject(parsed)) workspaces[hit.id] = { ui: parsed, savedAt: numberAt(store, savedAtKey(host, hit.id)) };
   });
   if (!enumerated || readFailed) return false;
   // The current workspace may not be in localStorage yet (first save on this
   // origin): include it explicitly.
-  if (!workspaces[wsId]) {
-    const one = snapshotWorkspace(ui, savedAt);
-    if (one) workspaces[wsId] = one;
+  if (!Object.hasOwn(workspaces, wsId) && isPlainObject(ui)) {
+    workspaces[wsId] = { ui, savedAt };
   }
   const snapshot = makeNativeLayout({ hostID: host, lastWs, workspaces, savedAt });
   if (!snapshot) return false;

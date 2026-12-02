@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -48,13 +50,25 @@ type repoStatus struct {
 // gitStatusParallel bounds the git status processes of one request.
 const gitStatusParallel = 8
 
-// fileStamp is one file's cheap identity: mtime, size and presence. A ref
-// updated by git is renamed into place, so its mtime changes; a missing file
-// and an empty one must compare differently (ok).
+// maxGitConfigCache bounds the number of parsed <common>/config entries kept
+// across repositories in gitStatusCache.
+const maxGitConfigCache = 128
+
+// fileStamp is one file's cheap identity: mtime, size, inode/device, ctime,
+// permissions, ownership and presence. Including dev/ino/ctime/mode catches
+// coarse-clock atomic renames, symlink retargets and chmod transitions; a
+// missing file and an empty one compare differently (ok).
 type fileStamp struct {
-	mod  int64
-	size int64
-	ok   bool
+	mod       int64
+	size      int64
+	dev       uint64
+	ino       uint64
+	ctimeSec  int64
+	ctimeNsec int64
+	mode      os.FileMode
+	uid       uint32
+	gid       uint32
+	ok        bool
 }
 
 // gitStamp covers every place git status' answer can change without a working
@@ -75,15 +89,146 @@ type gitStamp struct {
 	known bool
 }
 
+func stampFromInfo(info os.FileInfo) fileStamp {
+	if info == nil || info.IsDir() {
+		return fileStamp{}
+	}
+	st := fileStamp{
+		mod:  info.ModTime().UnixNano(),
+		size: info.Size(),
+		mode: info.Mode(),
+		ok:   true,
+	}
+	fillSysStamp(&st, info)
+	return st
+}
+
 func statStamp(path string) fileStamp {
 	if path == "" {
 		return fileStamp{}
 	}
 	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
+	if err != nil {
 		return fileStamp{}
 	}
-	return fileStamp{mod: info.ModTime().UnixNano(), size: info.Size(), ok: true}
+	return stampFromInfo(info)
+}
+
+// readFileStamped reads path and stats the open file descriptor afterwards so
+// callers can verify the bytes read still correspond to the expected fileStamp.
+func readFileStamped(path string) ([]byte, fileStamp, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fileStamp{}, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, fileStamp{}, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fileStamp{}, err
+	}
+	st := stampFromInfo(info)
+	if !st.ok {
+		return nil, fileStamp{}, errors.New("not a regular file")
+	}
+	return raw, st, nil
+}
+
+// parseConfigUpstreams parses every [branch "<name>"] section in raw git config
+// bytes and returns a map of branch name → upstream ref path. Split or repeated
+// sections accumulate remote/merge across the entire file (including empty-value
+// overrides and remote = .).
+func parseConfigUpstreams(raw []byte) map[string]string {
+	type branchTrack struct {
+		remote string
+		merge  string
+	}
+	var branches map[string]branchTrack
+	var curBranch string
+	inBranch := false
+
+	for len(raw) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(raw, '\n'); nl >= 0 {
+			line = raw[:nl]
+			raw = raw[nl+1:]
+		} else {
+			line = raw
+			raw = nil
+		}
+		t := bytes.TrimSpace(line)
+		if len(t) == 0 || t[0] == '#' || t[0] == ';' {
+			continue
+		}
+		if t[0] == '[' {
+			section := t[1:]
+			if len(section) > 0 && section[len(section)-1] == ']' {
+				section = section[:len(section)-1]
+			}
+			name, sub, hasSub := bytes.Cut(section, []byte{' '})
+			if hasSub && bytes.EqualFold(name, []byte("branch")) {
+				curBranch = string(bytes.Trim(sub, `"`))
+				inBranch = true
+			} else {
+				inBranch = false
+			}
+			continue
+		}
+		if !inBranch {
+			continue
+		}
+		key, value, found := bytes.Cut(t, []byte{'='})
+		if !found {
+			continue
+		}
+		k := bytes.TrimSpace(key)
+		var isRemote, isMerge bool
+		if bytes.Equal(k, []byte("remote")) {
+			isRemote = true
+		} else if bytes.Equal(k, []byte("merge")) {
+			isMerge = true
+		} else {
+			continue
+		}
+		if branches == nil {
+			branches = make(map[string]branchTrack)
+		}
+		bt := branches[curBranch]
+		val := string(bytes.TrimSpace(value))
+		if isRemote {
+			bt.remote = val
+		} else if isMerge {
+			bt.merge = val
+		}
+		branches[curBranch] = bt
+	}
+
+	if len(branches) == 0 {
+		return nil
+	}
+	const heads = "refs/heads/"
+	var out map[string]string
+	for br, bt := range branches {
+		if bt.remote == "" || bt.merge == "" {
+			continue
+		}
+		var up string
+		if bt.remote == "." {
+			up = bt.merge // a local upstream branch
+		} else if suffix, ok := strings.CutPrefix(bt.merge, heads); ok {
+			up = "refs/remotes/" + bt.remote + "/" + suffix
+		}
+		if up != "" {
+			if out == nil {
+				out = make(map[string]string, len(branches))
+			}
+			out[br] = up
+		}
+	}
+	return out
 }
 
 // upstreamRefPath parses branch.<name>.remote/merge from the repository
@@ -99,43 +244,7 @@ func upstreamRefPath(commonDir, branchRef string) string {
 	if err != nil {
 		return ""
 	}
-	inBranch := false
-	remote, merge := "", ""
-	for _, line := range strings.Split(string(raw), "\n") {
-		t := strings.TrimSpace(line)
-		if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, ";") {
-			continue
-		}
-		if strings.HasPrefix(t, "[") {
-			section := strings.TrimSuffix(strings.TrimPrefix(t, "["), "]")
-			name, sub, hasSub := strings.Cut(section, " ")
-			inBranch = strings.EqualFold(name, "branch") && hasSub && strings.Trim(sub, `"`) == branch
-			continue
-		}
-		if !inBranch {
-			continue
-		}
-		key, value, found := strings.Cut(t, "=")
-		if !found {
-			continue
-		}
-		switch strings.TrimSpace(key) {
-		case "remote":
-			remote = strings.TrimSpace(value)
-		case "merge":
-			merge = strings.TrimSpace(value)
-		}
-	}
-	if remote == "" || merge == "" {
-		return ""
-	}
-	if remote == "." {
-		return merge // a local upstream branch
-	}
-	if strings.HasPrefix(merge, heads) {
-		return "refs/remotes/" + remote + "/" + strings.TrimPrefix(merge, heads)
-	}
-	return ""
+	return parseConfigUpstreams(raw)[branch]
 }
 
 // stampOf reads the fingerprint of the work tree at root. A root that is not
@@ -171,6 +280,40 @@ func stampOf(root string) gitStamp {
 	return st
 }
 
+// gitRootMeta caches stat-validated metadata for one work tree root so repeat
+// stampOf calls skip re-reading .git, commondir, HEAD, and config when their
+// file stamps are unchanged.
+type gitRootMeta struct {
+	valid          bool
+	dotGitDir      bool      // true when <root>/.git is a directory
+	dotGitStamp    fileStamp // when !dotGitDir: stamp of <root>/.git file
+	gitDir         string
+	commonDirStamp fileStamp // stamp of <gitDir>/commondir (ok=false when absent)
+	common         string
+
+	headValid bool
+	headStamp fileStamp
+	headRef   string // symbolic ref from HEAD ("refs/heads/..."), "" if detached
+
+	upValid      bool
+	upCommon     string
+	upConfig     fileStamp
+	upRef        string
+	upstreamPath string
+}
+
+type gitConfigEntry struct {
+	stamp     fileStamp
+	upstreams map[string]string // branch -> upstream ref path (immutable after publish)
+}
+
+type gitConfigFlight struct {
+	done      chan struct{}
+	stamp     fileStamp
+	upstreams map[string]string
+	ok        bool
+}
+
 // gitStatusResult is what one root's status read answers. found is false when
 // the root is not in a git work tree (a cacheable negative answer).
 type gitStatusResult struct {
@@ -185,6 +328,7 @@ type gitStatusEntry struct {
 	gen    uint64
 	cached *gitStatusCached
 	flight *gitFlight // non-nil while one compute runs for this root
+	meta   gitRootMeta
 }
 
 // gitFlight is one in-progress read. Every caller that joined it receives its
@@ -211,12 +355,19 @@ type gitStatusCached struct {
 // with submodules) are coalesced but never cached: a stale answer is worse
 // than a git process.
 type gitStatusCache struct {
-	mu    sync.Mutex
-	roots map[string]*gitStatusEntry
+	mu            sync.Mutex
+	roots         map[string]*gitStatusEntry
+	configs       map[string]gitConfigEntry
+	configFlights map[string]*gitConfigFlight
+	configGen     uint64
 }
 
 func newGitStatusCache() *gitStatusCache {
-	return &gitStatusCache{roots: map[string]*gitStatusEntry{}}
+	return &gitStatusCache{
+		roots:         map[string]*gitStatusEntry{},
+		configs:       map[string]gitConfigEntry{},
+		configFlights: map[string]*gitConfigFlight{},
+	}
 }
 
 func (c *gitStatusCache) entry(root string) *gitStatusEntry {
@@ -232,7 +383,9 @@ func (c *gitStatusCache) entry(root string) *gitStatusEntry {
 // watcher (git HEAD/index events and working-tree file events).
 func (c *gitStatusCache) invalidate(root string) {
 	c.mu.Lock()
-	c.entry(root).gen++
+	e := c.entry(root)
+	e.gen++
+	e.meta = gitRootMeta{}
 	c.mu.Unlock()
 }
 
@@ -243,8 +396,253 @@ func (c *gitStatusCache) invalidateAll() {
 	for _, e := range c.roots {
 		e.gen++
 		e.cached = nil
+		e.meta = gitRootMeta{}
+	}
+	clear(c.configs)
+	c.configGen++
+	c.mu.Unlock()
+}
+
+// upstreamRef returns the upstream ref path for branch under commonDir's config
+// at configStamp, coalescing concurrent cold reads across sibling worktrees.
+// ok is true only when the answer is backed by a verified read matching
+// configStamp (never caching read errors or TOCTOU mismatches).
+func (c *gitStatusCache) upstreamRef(common string, configStamp fileStamp, branch string) (string, bool) {
+	if !configStamp.ok {
+		return "", true
+	}
+	for {
+		c.mu.Lock()
+		if ent, ok := c.configs[common]; ok && ent.stamp == configStamp {
+			up := ent.upstreams[branch]
+			c.mu.Unlock()
+			return up, true
+		}
+		if f := c.configFlights[common]; f != nil {
+			c.mu.Unlock()
+			<-f.done
+			if f.ok && f.stamp == configStamp {
+				return f.upstreams[branch], true
+			}
+			if f.stamp == configStamp {
+				return f.upstreams[branch], false
+			}
+			continue
+		}
+		genBefore := c.configGen
+		if c.configFlights == nil {
+			c.configFlights = map[string]*gitConfigFlight{}
+		}
+		f := &gitConfigFlight{done: make(chan struct{}), stamp: configStamp}
+		c.configFlights[common] = f
+		c.mu.Unlock()
+
+		var upstreams map[string]string
+		var cacheOK bool
+		func() {
+			defer func() {
+				c.mu.Lock()
+				if c.configFlights[common] == f {
+					delete(c.configFlights, common)
+				}
+				f.upstreams = upstreams
+				f.ok = cacheOK
+				if cacheOK && c.configGen == genBefore {
+					if c.configs == nil {
+						c.configs = map[string]gitConfigEntry{}
+					}
+					if _, exists := c.configs[common]; !exists && len(c.configs) >= maxGitConfigCache {
+						clear(c.configs)
+					}
+					c.configs[common] = gitConfigEntry{
+						stamp:     configStamp,
+						upstreams: upstreams,
+					}
+				}
+				close(f.done)
+				c.mu.Unlock()
+			}()
+			raw, readStamp, err := readFileStamped(filepath.Join(common, "config"))
+			if err != nil {
+				return
+			}
+			upstreams = parseConfigUpstreams(raw)
+			if readStamp == configStamp {
+				cacheOK = true
+			}
+		}()
+		return upstreams[branch], cacheOK
+	}
+}
+
+// stampOf reads the fingerprint of the work tree at root using stat-validated
+// per-root metadata and a shared, bounded <common>/config cache. All filesystem
+// I/O runs outside c.mu, and non-git roots never insert entries into c.roots.
+func (c *gitStatusCache) stampOf(root string) gitStamp {
+	var meta gitRootMeta
+	var genBefore uint64
+	c.mu.Lock()
+	allGen := c.configGen
+	if e := c.roots[root]; e != nil {
+		meta = e.meta
+		genBefore = e.gen
 	}
 	c.mu.Unlock()
+
+	dotGitPath := filepath.Join(root, ".git")
+	dotGitInfo, err := os.Stat(dotGitPath)
+	if err != nil {
+		return gitStamp{}
+	}
+
+	var gitDir string
+	var dotGitDir bool
+	var dotGitStamp fileStamp
+	var dirsCacheable bool
+
+	if dotGitInfo.IsDir() {
+		dotGitDir = true
+		gitDir = dotGitPath
+		dirsCacheable = true
+	} else {
+		dotGitStamp = stampFromInfo(dotGitInfo)
+		if !dotGitStamp.ok {
+			return gitStamp{}
+		}
+		if meta.valid && !meta.dotGitDir && meta.dotGitStamp == dotGitStamp && meta.gitDir != "" {
+			gitDir = meta.gitDir
+			dirsCacheable = true
+		} else {
+			raw, readStamp, err := readFileStamped(dotGitPath)
+			if err != nil {
+				return gitStamp{}
+			}
+			target, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "gitdir:")
+			if !ok {
+				return gitStamp{}
+			}
+			target = strings.TrimSpace(target)
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(root, target)
+			}
+			gitDir = filepath.Clean(target)
+			dirsCacheable = readStamp == dotGitStamp
+		}
+	}
+
+	commonDirPath := filepath.Join(gitDir, "commondir")
+	commonDirStamp := statStamp(commonDirPath)
+	common := gitDir
+	commonCacheable := dirsCacheable
+	if commonDirStamp.ok {
+		if meta.valid && meta.dotGitDir == dotGitDir && (dotGitDir || meta.dotGitStamp == dotGitStamp) &&
+			meta.gitDir == gitDir && meta.commonDirStamp == commonDirStamp && meta.common != "" {
+			common = meta.common
+		} else {
+			raw, readStamp, err := readFileStamped(commonDirPath)
+			if err != nil {
+				commonCacheable = false
+			} else {
+				cd := strings.TrimSpace(string(raw))
+				if !filepath.IsAbs(cd) {
+					cd = filepath.Join(gitDir, cd)
+				}
+				common = filepath.Clean(cd)
+				if readStamp != commonDirStamp {
+					commonCacheable = false
+				}
+			}
+		}
+	}
+
+	var st gitStamp
+	headPath := filepath.Join(gitDir, "HEAD")
+	st.head = statStamp(headPath)
+	if !st.head.ok {
+		return gitStamp{}
+	}
+	st.index = statStamp(filepath.Join(gitDir, "index"))
+	st.config = statStamp(filepath.Join(common, "config"))
+	st.packedRefs = statStamp(filepath.Join(common, "packed-refs"))
+	st.fetchHead = statStamp(filepath.Join(gitDir, "FETCH_HEAD"))
+	if op := gitx.ReadOperation(gitDir); op != nil {
+		st.op = *op
+	}
+
+	var headRef string
+	var headCacheable bool
+	if meta.headValid && meta.gitDir == gitDir && meta.headStamp == st.head {
+		headRef = meta.headRef
+		headCacheable = true
+	} else {
+		if raw, readStamp, err := readFileStamped(headPath); err == nil {
+			if ref, found := strings.CutPrefix(strings.TrimSpace(string(raw)), "ref: "); found {
+				headRef = strings.TrimSpace(ref)
+			}
+			if readStamp == st.head {
+				headCacheable = true
+			}
+		}
+	}
+
+	var upstreamPath string
+	var upCacheable bool
+	if headRef != "" {
+		st.branchRef = statStamp(filepath.Join(common, filepath.FromSlash(headRef)))
+		if branch, ok := strings.CutPrefix(headRef, "refs/heads/"); ok {
+			if meta.upValid && meta.upCommon == common && meta.upConfig == st.config && meta.upRef == headRef {
+				upstreamPath = meta.upstreamPath
+				upCacheable = true
+			} else {
+				upstreamPath, upCacheable = c.upstreamRef(common, st.config, branch)
+			}
+			if upstreamPath != "" {
+				st.upstream = statStamp(filepath.Join(common, filepath.FromSlash(upstreamPath)))
+			}
+		} else {
+			upCacheable = true
+		}
+	}
+	st.known = true
+
+	var nextMeta gitRootMeta
+	if commonCacheable {
+		nextMeta.valid = true
+		nextMeta.dotGitDir = dotGitDir
+		nextMeta.dotGitStamp = dotGitStamp
+		nextMeta.gitDir = gitDir
+		nextMeta.commonDirStamp = commonDirStamp
+		nextMeta.common = common
+		if headCacheable {
+			nextMeta.headValid = true
+			nextMeta.headStamp = st.head
+			nextMeta.headRef = headRef
+		}
+	}
+	if upCacheable && headRef != "" {
+		nextMeta.upValid = true
+		nextMeta.upCommon = common
+		nextMeta.upConfig = st.config
+		nextMeta.upRef = headRef
+		nextMeta.upstreamPath = upstreamPath
+	}
+
+	if nextMeta != meta {
+		c.mu.Lock()
+		if c.configGen == allGen {
+			e := c.roots[root]
+			if e == nil && genBefore == 0 {
+				e = &gitStatusEntry{}
+				c.roots[root] = e
+			}
+			if e != nil && e.gen == genBefore {
+				e.meta = nextMeta
+			}
+		}
+		c.mu.Unlock()
+	}
+
+	return st
 }
 
 // leave stops the shared read only when its last caller leaves. In particular,
@@ -292,7 +690,7 @@ func (c *gitStatusCache) get(ctx context.Context, root string, cacheable bool, c
 		}
 		var stamp gitStamp
 		if cacheable {
-			stamp = stampOf(root)
+			stamp = c.stampOf(root)
 			// A root that is not itself a work tree root has no stamp; never
 			// cache an answer we cannot prove current.
 			cacheable = stamp.known
@@ -332,7 +730,7 @@ func (c *gitStatusCache) get(ctx context.Context, root string, cacheable bool, c
 			// change has no event (it is caught by the stamp), so a cacheable
 			// waiter must also re-check the stamp: otherwise a push landing
 			// while the flight ran would hand it the pre-push ahead/behind.
-			if cacheable && stampOf(root) != joined {
+			if cacheable && c.stampOf(root) != joined {
 				continue
 			}
 			c.mu.Lock()

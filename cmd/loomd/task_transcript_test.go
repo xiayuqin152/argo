@@ -63,3 +63,42 @@ func TestTaskReadLargeClaudeRecord(t *testing.T) {
 		t.Fatal("CLI changed raw event details")
 	}
 }
+
+func legacyTailLines(text string, lines int) string {
+	if lines > 0 {
+		all := strings.Split(strings.TrimRight(text, "\n"), "\n")
+		if len(all) > lines {
+			return strings.Join(all[len(all)-lines:], "\n") + "\n"
+		}
+	}
+	return text
+}
+
+func TestTaskTailLinesParity(t *testing.T) {
+	inputs := []string{
+		"",
+		"\n",
+		"\n\n",
+		"a",
+		"a\nb",
+		"a\nb\n",
+		"a\nb\n\n",
+		"\na\nb\n",
+		"a\n\nb\n",
+		"\n\n\na",
+		"第一行\n第二行 \U00020000\n第三行\n",
+		"第一行\n第二行\n第三行",
+		"a\nb\nc\nd\ne\n",
+	}
+	lineCounts := []int{-1, 0, 1, 2, 3, 4, 5, 10}
+	for _, text := range inputs {
+		for _, lines := range lineCounts {
+			var got strings.Builder
+			writeTailLines(&got, text, lines)
+			want := legacyTailLines(text, lines)
+			if got.String() != want {
+				t.Errorf("writeTailLines(%q, %d) = %q, want %q", text, lines, got.String(), want)
+			}
+		}
+	}
+}

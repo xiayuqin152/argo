@@ -2,6 +2,7 @@ package hostres
 
 import (
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -27,6 +28,9 @@ type TopUse struct {
 // topUsers runs once per minute tick. It keeps the previous scan's ticks;
 // the first scan, or a platform without process CPU, names nobody.
 func (m *Module) topUsers(now time.Time) []TopUse {
+	if slices.Contains(procUnsupported, "processCPU") {
+		return nil
+	}
 	procs, err := scanProcs(m.o.Proc)
 	if err != nil {
 		return nil

@@ -14,7 +14,6 @@ import (
 	"loom/internal/apierr"
 	"loom/internal/clienv"
 	"loom/internal/paths"
-	"loom/internal/workspace"
 )
 
 // cliEnvCLIs names each checked CLI for the doctor: its settings file, the
@@ -136,6 +135,15 @@ func doctorShort(p string) string {
 // script-set directory of a wrapper), the roots of the workspaces, the login
 // shell's environment and the tools enabled extensions ask for.
 func cliEnvInput(serving bool, login func() ([]string, error)) clienv.Input {
+	return cliEnvInputWith(login, func() doctorCatalog {
+		list, config, err := doctorProfileCatalog(serving)
+		return doctorCatalog{list: list, config: config, err: err}
+	}, func() []string {
+		return doctorWorkspaceRootPaths(nil)
+	})
+}
+
+func cliEnvInputWith(login func() ([]string, error), loadCatalog func() doctorCatalog, loadRoots func() []string) clienv.Input {
 	env, err := login()
 	if err != nil {
 		env = nil
@@ -148,30 +156,29 @@ func cliEnvInput(serving bool, login func() ([]string, error)) clienv.Input {
 	}
 	add(&in.ClaudeHomes, defaultCLIHome(env, "CLAUDE_CONFIG_DIR", ".claude"))
 	add(&in.CodexHomes, defaultCLIHome(env, "CODEX_HOME", ".codex"))
-	if profiles, _, err := doctorProfileCatalog(serving); err == nil {
-		for _, p := range profiles {
-			var homes *[]string
-			switch p.Engine {
-			case "claude":
-				homes = &in.ClaudeHomes
-			case "codex":
-				homes = &in.CodexHomes
-			default:
-				continue
-			}
-			if p.NativeHome != "" {
-				add(homes, p.NativeHome)
-			} else if kind, dir := providers.WrapperUsageHome(p.Profile); kind == providers.WrapperOwnHome {
-				add(homes, dir)
+	if loadCatalog != nil {
+		if cat := loadCatalog(); cat.err == nil {
+			for _, p := range cat.list {
+				var homes *[]string
+				switch p.Engine {
+				case "claude":
+					homes = &in.ClaudeHomes
+				case "codex":
+					homes = &in.CodexHomes
+				default:
+					continue
+				}
+				if p.NativeHome != "" {
+					add(homes, p.NativeHome)
+				} else if kind, dir := providers.WrapperUsageHome(p.Profile); kind == providers.WrapperOwnHome {
+					add(homes, dir)
+				}
 			}
 		}
 	}
-	if store, err := workspace.Open(); err == nil {
-		list, _ := store.List() // an unreadable store is reported by its own pages
-		for _, w := range list {
-			for _, r := range w.Roots {
-				add(&in.ProjectDirs, r.Path)
-			}
+	if loadRoots != nil {
+		for _, r := range loadRoots() {
+			add(&in.ProjectDirs, r)
 		}
 	}
 	return in

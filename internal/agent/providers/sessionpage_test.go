@@ -421,3 +421,119 @@ func TestSessionReaderCommandsLazyAndReuse(t *testing.T) {
 		t.Fatalf("codex namespaced shell: steps=%+v cmds=%v", steps, cmds)
 	}
 }
+
+func TestSearchRecordRoleFlagsAndAllocs(t *testing.T) {
+	for _, tc := range []struct {
+		name, engine, record, want string
+	}{
+		{"claude isSidechain user", "claude", `{"isSidechain":true,"type":"user","message":{"content":"hi"}}`, ""},
+		{"claude isSidechain assistant", "claude", `{"type":"assistant","isSidechain":true,"message":{"content":"hi"}}`, ""},
+		{"claude isSidechain attachment", "claude", `{"isSidechain":true,"type":"attachment","attachment":{"type":"queued_command"}}`, ""},
+		{"claude isCompactSummary user before type", "claude", `{"isCompactSummary":true,"type":"user","message":{"content":"hi"}}`, ""},
+		{"claude isCompactSummary user after type", "claude", `{"type":"user","isCompactSummary":true,"message":{"content":"hi"}}`, ""},
+		{"claude isCompactSummary attachment", "claude", `{"isCompactSummary":true,"type":"attachment","attachment":{"type":"queued_command"}}`, ""},
+		{"claude isCompactSummary assistant allowed", "claude", `{"isCompactSummary":true,"type":"assistant","message":{"content":"hi"}}`, "assistant"},
+		{"claude isApiErrorMessage assistant before type", "claude", `{"isApiErrorMessage":true,"type":"assistant","message":{"content":"hi"}}`, ""},
+		{"claude isApiErrorMessage assistant after type", "claude", `{"type":"assistant","isApiErrorMessage":true,"message":{"content":"hi"}}`, ""},
+		{"claude isApiErrorMessage user allowed", "claude", `{"isApiErrorMessage":true,"type":"user","message":{"content":"hi"}}`, "user"},
+		{"claude isMeta never rejected", "claude", `{"isMeta":true,"type":"user","origin":{"kind":"peer"},"message":{"content":"hi"}}`, "user"},
+		{"claude attachment queued_command", "claude", `{"type":"attachment","attachment":{"type":"queued_command","prompt":"hi"}}`, "user"},
+		{"claude attachment instructions", "claude", `{"type":"attachment","attachment":{"type":"instructions"}}`, ""},
+		{"claude attachment before type stays unknown", "claude", `{"attachment":{"type":"instructions"},"type":"attachment"}`, "?"},
+		{"claude attachment nested before type", "claude", `{"type":"attachment","attachment":{"origin":{"kind":"peer"},"type":"queued_command"}}`, "?"},
+		{"codex response_item agent_message assistant", "codex", `{"type":"response_item","payload":{"type":"agent_message","role":"assistant","content":[]}}`, "assistant"},
+		{"codex truncated event_msg item", "codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"id":"1"`, "?"},
+		{"unknown engine", "other", `{"type":"user"}`, "?"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SearchRecordRole(tc.engine, []byte(tc.record)); got != tc.want {
+				t.Fatalf("SearchRecordRole(%q, %s) = %q, want %q", tc.engine, tc.record, got, tc.want)
+			}
+		})
+	}
+
+	samples := []struct {
+		engine string
+		prefix []byte
+	}{
+		{"claude", []byte(`{"parentUuid":null,"isSidechain":false,"promptId":"p","type":"user","message":{"role":"user","content":"hi"}}`)},
+		{"claude", []byte(`{"type":"assistant","uuid":"a1","message":{"content":[{"type":"text","text":"ok"}]}}`)},
+		{"claude", []byte(`{"type":"attachment","attachment":{"type":"queued_command","prompt":"hi"}}`)},
+		{"claude", []byte(`{"type":"attachment","attachment":{"type":"instructions"}}`)},
+		{"claude", []byte(`{"isSidechain":true,"type":"user","message":{"content":"hi"}}`)},
+		{"claude", []byte(`{"type":"system","subtype":"turn_duration"}`)},
+		{"codex", []byte(`{"timestamp":"t","type":"response_item","payload":{"type":"message","id":"m","role":"assistant","content":[]}}`)},
+		{"codex", []byte(`{"timestamp":"t","type":"response_item","payload":{"type":"function_call_output","call_id":"c"}}`)},
+		{"codex", []byte(`{"timestamp":"t","type":"event_msg","payload":{"type":"item_completed","thread_id":"x","item":{"type":"AgentMessage","id":"a"}}}`)},
+		{"codex", []byte(`{"timestamp":"t","type":"event_msg","payload":{"type":"item_completed","thread_id":"x","item":{"type":"FileChange"}}}`)},
+	}
+	for _, s := range samples {
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = SearchRecordRole(s.engine, s.prefix)
+		})
+		if allocs != 0 {
+			t.Fatalf("SearchRecordRole(%q, %s) allocated %v times, want 0", s.engine, s.prefix, allocs)
+		}
+	}
+}
+
+func TestSearchMessageFromJSONParity(t *testing.T) {
+	stamp := "2026-11-29T10:00:00Z"
+	peerIdle := personaIdleUserJSON(t, "peer-idle-1", stamp, "/work/repo", "root", "来自 Argo 的任务：", "请检查超时")
+	peerQueued := personaMidTurnNativeJSON(t, "peer-q-1", "src-peer-q-1", stamp, "/work/repo", "root", "prompt", "来自 Argo 的任务：", "请检查排队任务")
+
+	cases := []struct {
+		name, engine, raw string
+	}{
+		{"claude user string", "claude", `{"type":"user","uuid":"u1","timestamp":"2026-11-29T10:00:00Z","message":{"role":"user","content":"hello world"}}`},
+		{"claude user blocks multi", "claude", `{"type":"user","uuid":"u2","timestamp":"2026-11-29T10:00:01Z","message":{"role":"user","content":[{"type":"tool_result","content":"ignored"},{"type":"text","text":"<system-reminder>skip</system-reminder>"},{"type":"text","text":"first line"},{"type":"image","source":{}},{"type":"text","text":"second line"}]}}`},
+		{"claude user injected string", "claude", `{"type":"user","uuid":"u3","timestamp":"2026-11-29T10:00:02Z","message":{"role":"user","content":"<system-reminder>injected</system-reminder>"}}`},
+		{"claude user isMeta normal rejected", "claude", `{"type":"user","uuid":"u4","isMeta":true,"message":{"role":"user","content":"meta text"}}`},
+		{"claude user isCompactSummary rejected", "claude", `{"type":"user","uuid":"u5","isCompactSummary":true,"message":{"role":"user","content":"summary"}}`},
+		{"claude user isSidechain rejected", "claude", `{"type":"user","uuid":"u6","isSidechain":true,"message":{"role":"user","content":"side"}}`},
+		{"claude user task-notification rejected", "claude", `{"type":"user","uuid":"u7","promptSource":"system","turnOrigin":"task_notification","origin":{"kind":"task-notification"},"message":{"role":"user","content":"task done"}}`},
+		{"claude user peer with isMeta accepted", "claude", peerIdle},
+		{"claude attachment peer queued accepted", "claude", peerQueued},
+		{"claude attachment human queued", "claude", `{"type":"attachment","uuid":"att1","timestamp":"2026-11-29T10:00:03Z","attachment":{"type":"queued_command","commandMode":"prompt","source_uuid":"src1","origin":{"kind":"human"},"prompt":"queued hello"}}`},
+		{"claude attachment non-queued rejected", "claude", `{"type":"attachment","uuid":"att2","attachment":{"type":"instructions","prompt":"ignored"}}`},
+		{"claude assistant blocks", "claude", `{"type":"assistant","uuid":"a1","timestamp":"2026-11-29T10:00:04Z","message":{"content":[{"type":"thinking","thinking":"secret"},{"type":"text","text":"part 1"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}},{"type":"text","text":"part 2"}]}}`},
+		{"claude assistant string", "claude", `{"type":"assistant","uuid":"a2","timestamp":"2026-11-29T10:00:05Z","message":{"content":"plain answer"}}`},
+		{"claude assistant apiError rejected", "claude", `{"type":"assistant","uuid":"a3","isApiErrorMessage":true,"message":{"content":"500 error"}}`},
+		{"claude content hint miss string before array", "claude", `{"type":"user","uuid":"u8","message":{"note":"\"content\":\"decoy\"","content":[{"type":"text","text":"real array"}]}}`},
+		{"claude content hint miss array before string", "claude", `{"type":"assistant","uuid":"a4","message":{"note":"\"content\":[1]","content":"real string"}}`},
+		{"claude non-content type mismatch fallback", "claude", `{"type":"assistant","uuid":"a5","timestamp":12345,"message":{"content":"fallback answer"}}`},
+		{"claude block text non-string fallback", "claude", `{"type":"assistant","uuid":"a6","message":{"content":[{"type":"text","text":123},{"type":"text","text":"ok"}]}}`},
+		{"claude content invalid type number", "claude", `{"type":"assistant","uuid":"a7","message":{"content":123}}`},
+		{"codex response_item user blocks", "codex", `{"type":"response_item","timestamp":"2026-11-29T10:00:00Z","payload":{"type":"message","id":"cu1","role":"user","content":[{"type":"input_text","text":"codex question"}]}}`},
+		{"codex response_item user injected", "codex", `{"type":"response_item","timestamp":"2026-11-29T10:00:01Z","payload":{"type":"message","id":"cu2","role":"user","content":[{"type":"input_text","text":"<environment_context>skip</environment_context>"}]}}`},
+		{"codex response_item assistant string", "codex", `{"type":"response_item","timestamp":"2026-11-29T10:00:02Z","payload":{"type":"agent_message","id":"ca1","role":"assistant","content":"codex answer"}}`},
+		{"codex response_item developer rejected", "codex", `{"type":"response_item","timestamp":"2026-11-29T10:00:03Z","payload":{"type":"message","id":"cd1","role":"developer","content":"dev prompt"}}`},
+		{"codex event_msg AgentMessage blocks", "codex", `{"type":"event_msg","timestamp":"2026-11-29T10:00:04Z","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"ea1","content":[{"type":"output_text","text":"event answer"}]}}}`},
+		{"codex event_msg AgentMessage string", "codex", `{"type":"event_msg","timestamp":"2026-11-29T10:00:05Z","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"ea2","content":"event string"}}}`},
+		{"codex event_msg FileChange rejected", "codex", `{"type":"event_msg","timestamp":"2026-11-29T10:00:06Z","payload":{"type":"item_completed","item":{"type":"FileChange","id":"fc1","content":"diff"}}}`},
+		{"codex content hint miss", "codex", `{"type":"response_item","timestamp":"2026-11-29T10:00:07Z","payload":{"note":"\"content\":\"x\"","type":"message","id":"cm1","role":"assistant","content":[{"type":"Text","text":"from blocks"}]}}`},
+		{"codex non-content type mismatch fallback", "codex", `{"type":"response_item","timestamp":999,"payload":{"type":"message","id":"cm2","role":"assistant","content":"ok"}}`},
+		{"unknown engine", "other", `{"type":"user","message":{"content":"hi"}}`},
+		{"json null", "claude", `null`},
+		{"json array", "claude", `[1,2,3]`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var obj map[string]any
+			_ = json.Unmarshal([]byte(tc.raw), &obj)
+			want, wantOK := SearchMessageOf(tc.engine, obj)
+			got, gotOK := SearchMessageFromJSON(tc.engine, []byte(tc.raw))
+			if gotOK != wantOK || got.Role != want.Role || got.Text != want.Text || got.ID != want.ID || !got.At.Equal(want.At) {
+				t.Fatalf("SearchMessageFromJSON = (%+v, %v), want (%+v, %v)", got, gotOK, want, wantOK)
+			}
+		})
+	}
+
+	// Syntax error must return false without panicking.
+	for _, engine := range []string{"claude", "codex"} {
+		if msg, ok := SearchMessageFromJSON(engine, []byte(`{"type":"user","message":`)); ok {
+			t.Fatalf("%s syntax error returned (%+v, true)", engine, msg)
+		}
+	}
+}

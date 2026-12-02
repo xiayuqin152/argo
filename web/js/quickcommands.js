@@ -9,7 +9,7 @@
 //
 // This module is imported by main.js for its command and by settings.js for
 // its 「常用命令」 section.
-import { h, icon, cliLabel, cliLogo, highlight, asset, store, bus } from './util.js';
+import { h, icon, cliLabel, cliLogo, highlight, asset, ensureStylesheet, store, bus } from './util.js';
 import { apiFor, api, writesPaused } from './api.js';
 import { activeHostID, HostScopedMap } from './host-client.js';
 import { hostView } from './hosts.js';
@@ -28,10 +28,6 @@ import { taskBrief, briefPrompt } from './taskflow-model.js';
 import { uiStatus } from './agentstate.js';
 import { loadHistory, historyKey, messageSuggestions, messageDraft } from './multisend-model.js';
 import { commandBlockSaveReason } from './cmdblocks.js';
-
-if (!document.querySelector('link[data-loom="quickcommands"]')) {
-  document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/quickcommands.css'), dataset: { loom: 'quickcommands' } }));
-}
 
 const cache = new HostScopedMap(); // projectId ("" for global) -> {global, project}, per host
 
@@ -238,6 +234,7 @@ async function resolveRecipePrompt(item, cwd, valid) {
     toast(missingRecipeText(missing) + ' 无法填充，已取消启动（不会用空值代替）', 'err');
     return null;
   }
+  ensureStylesheet('quickcommands', asset('/css/quickcommands.css'));
   const go = await modal({
     title: `确认配方「${item.name}」`,
     body: h('div.qc-recipe-preview',
@@ -396,6 +393,7 @@ const shortTarget = (text, max = 24) => {
 };
 
 export function openQuickCommandPalette({ recipesOnly = false } = {}) {
+  ensureStylesheet('quickcommands', asset('/css/quickcommands.css'));
   if (palette) { palette.input.focus(); return true; }
   const scope = focusRef();
   const shell = focusedTerminal();
@@ -420,6 +418,8 @@ export function openQuickCommandPalette({ recipesOnly = false } = {}) {
   const me = { input, items: [], all: [], sel: 0, closed: false };
   palette = me;
   let seq = 0;
+  let optionEls = [];
+  let markedSel = -1;
   const offScope = [];
 
   function close(restore = true) {
@@ -438,7 +438,7 @@ export function openQuickCommandPalette({ recipesOnly = false } = {}) {
   const head = (text) => h('li.qc-sec', { role: 'presentation' }, text);
   function option(row, i) {
     const attrs = { role: 'option', id: 'qc-pal-' + i, 'aria-selected': i === me.sel ? 'true' : 'false',
-      onmousemove: () => { if (me.sel !== i) { me.sel = i; mark(); } }, onclick: () => choose(i) };
+      onmousemove: () => { if (me.sel !== i) { me.sel = i; mark({ scroll: false }); } }, onclick: () => choose(i) };
     if (row.message) {
       const s = row.message;
       return h('li', { ...attrs, 'aria-label': `${messageLabel(s)}，${messageDetail(s)}`, title: s.text },
@@ -451,39 +451,53 @@ export function openQuickCommandPalette({ recipesOnly = false } = {}) {
     }
     if (row.create) return h('li', { ...attrs, 'aria-label': '新建常用命令…' }, icon('plus'), h('span.base', '新建常用命令…'));
     const item = row.item;
-    const m = M.matchCommand(item, input.value.trim());
-    return h('li', { ...attrs, 'aria-label': `${row.recent ? '最近用过，' : ''}${item.name}，${item.scope === 'global' ? '全局' : '项目'}，${M.commandDetail(item)}` },
+    const detail = M.commandDetail(item);
+    return h('li', { ...attrs, 'aria-label': `${row.recent ? '最近用过，' : ''}${item.name}，${item.scope === 'global' ? '全局' : '项目'}，${detail}` },
       kindIcon(item),
-      h('span.base', highlight(item.name, m?.pos || [])),
-      h('span.dir', M.commandDetail(item)),
+      h('span.base', highlight(item.name, row.pos || [])),
+      h('span.dir', detail),
       h('span.qc-scope', item.scope === 'global' ? '全局' : '项目'));
   }
   function paint() {
     ul.textContent = '';
+    optionEls = [];
+    markedSel = -1;
     if (!me.items.length) {
       ul.append(h('li.none', { role: 'presentation' }, recipesOnly ? '还没有 Agent 配方；在设置「常用命令」里新建启动 Agent 并在开场 prompt 插入变量' : '没有匹配的常用命令'));
       input.removeAttribute('aria-activedescendant');
       return;
     }
+    const frag = typeof document.createDocumentFragment === 'function' ? document.createDocumentFragment() : null;
+    const nodes = [];
+    const push = (el) => (frag ? frag.append(el) : nodes.push(el));
     let section = null;
     me.items.forEach((row, i) => {
       const kind = row.recent ? 'recent' : row.item ? 'all' : row.suggest || row.message ? 'suggest' : 'create';
       if (kind !== section) {
-        if (kind === 'recent') ul.append(head('最近用过'));
-        else if (kind === 'all' && section === 'recent') ul.append(head('全部常用命令'));
-        else if (kind === 'suggest') ul.append(head('这几天常运行的命令'));
-        else if (kind === 'create' && !section) ul.append(head('还没有常用命令'));
+        if (kind === 'recent') push(head('最近用过'));
+        else if (kind === 'all' && section === 'recent') push(head('全部常用命令'));
+        else if (kind === 'suggest') push(head('这几天常运行的命令'));
+        else if (kind === 'create' && !section) push(head('还没有常用命令'));
         section = kind;
       }
-      ul.append(option(row, i));
+      const el = option(row, i);
+      optionEls.push(el);
+      push(el);
     });
+    if (frag) ul.append(frag);
+    else if (nodes.length) ul.append(...nodes);
     mark();
   }
-  const options = () => [...ul.querySelectorAll('[role=option]')];
-  function mark() {
-    options().forEach((li, i) => li.setAttribute('aria-selected', i === me.sel ? 'true' : 'false'));
+  function mark({ scroll = true } = {}) {
+    const nextSel = me.sel >= 0 && me.sel < optionEls.length ? me.sel : -1;
+    if (markedSel !== nextSel) {
+      if (markedSel >= 0 && optionEls[markedSel]) optionEls[markedSel].setAttribute('aria-selected', 'false');
+      if (nextSel >= 0 && optionEls[nextSel]) optionEls[nextSel].setAttribute('aria-selected', 'true');
+      markedSel = nextSel;
+    }
     if (me.items[me.sel]) input.setAttribute('aria-activedescendant', 'qc-pal-' + me.sel);
-    options()[me.sel]?.scrollIntoView({ block: 'nearest' });
+    else input.removeAttribute('aria-activedescendant');
+    if (scroll) optionEls[me.sel]?.scrollIntoView({ block: 'nearest' });
   }
   function choose(i) {
     const row = me.items[i];
@@ -519,7 +533,8 @@ export function openQuickCommandPalette({ recipesOnly = false } = {}) {
     else if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); choose(me.sel); }
     else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
   }
-  input.addEventListener('input', filter);
+  input.addEventListener('input', (e) => { if (!e.isComposing && !ime.composing) filter(); });
+  input.addEventListener('compositionend', () => filter());
   const dialog = registerDialog({ close: () => close(), onShortcut: (id, event) => {
     if (id === 'closeTab') close();
     // Match the main palette: window capture already consumed the shortcut,
@@ -545,8 +560,9 @@ export function openQuickCommandPalette({ recipesOnly = false } = {}) {
   const cached = cache.get(projectId || '');
   const show = (data) => {
     const items = M.mergeCommands(data.global, data.project);
-    if (me.shown === JSON.stringify(items)) return;
-    me.shown = JSON.stringify(items);
+    const sig = JSON.stringify(items);
+    if (me.shown === sig) return;
+    me.shown = sig;
     const was = rowKey(me.items[me.sel]);
     me.all = items;
     filter();
@@ -583,10 +599,40 @@ register('agentRecipes', {
 // ---------- settings section ----------
 // Layout of the settings page: one group per scope (global first, then each
 // Project), with explicit up/down ordering and a dialog for everything else.
+let activeQuickSync = null;
+let quickSyncBound = false;
+function panelVisible(el) {
+  if (!el?.isConnected) return false;
+  for (let n = el; n; n = n.parentNode) {
+    if (n.hidden) return false;
+  }
+  return true;
+}
+function bindQuickSync() {
+  if (quickSyncBound) return;
+  quickSyncBound = true;
+  const run = () => activeQuickSync?.();
+  bus.on('settings-visibility', run);
+  bus.on('settings-category', run);
+}
+
 export function quickCommandSettings(box) {
+  ensureStylesheet('quickcommands', asset('/css/quickcommands.css'));
   const err = h('div.error-text', { role: 'alert' });
-  const list = h('div.qc-list');
-  const reload = () => renderGroups(box, list, err, reload);
+  const list = h('div.qc-list', h('div.qc-empty', '正在读取…'));
+  let loaded = false;
+  let loading = false;
+  let loadSeq = 0;
+  const reload = async () => {
+    const my = ++loadSeq;
+    loading = true;
+    try {
+      const ok = await renderGroups(box, list, err, reload, () => my === loadSeq);
+      if (my === loadSeq && ok) loaded = true;
+    } finally {
+      if (my === loadSeq) loading = false;
+    }
+  };
   box.append(
     h('h2.settings-h', '常用命令'),
     h('p.settings-desc', '在命令面板（运行常用命令…）、终端 ＋ 菜单里直接运行；「发给当前 Agent」的话也能在 Agent 输入框里输入 ; 选用，任何 CLI 都能用。项目命令由该项目的所有工作区共用；数据存放在 Argo 状态目录，不写入仓库。'),
@@ -594,7 +640,17 @@ export function quickCommandSettings(box) {
       h('button.btn.primary', { type: 'button', onclick: () => editDialog(null, app.ws?.projectId || '', reload) }, icon('plus'), '新建常用命令'),
       err),
     list);
-  reload();
+  const sync = () => {
+    if (!box.isConnected) {
+      if (activeQuickSync === sync) activeQuickSync = null;
+      return;
+    }
+    if (loaded || loading || !panelVisible(box)) return;
+    reload();
+  };
+  activeQuickSync = sync;
+  bindQuickSync();
+  sync();
 }
 
 async function loadGroups() {
@@ -612,7 +668,7 @@ async function loadGroups() {
   return groups;
 }
 
-async function renderGroups(box, list, err, reload) {
+async function renderGroups(box, list, err, reload, isCurrent = () => true) {
   // The list's reorder and delete go to the host it was read from (L1).
   const hostApi = apiFor(activeHostID());
   list.textContent = '';
@@ -620,13 +676,15 @@ async function renderGroups(box, list, err, reload) {
   let groups;
   try {
     groups = await loadGroups();
+    if (!isCurrent()) return false;
     err.textContent = '';
   } catch (e) {
+    if (!isCurrent()) return false;
     list.textContent = '';
     showError(err, e, '读取常用命令失败：');
-    return;
+    return false;
   }
-  if (!box.isConnected) return;
+  if (!box.isConnected || !isCurrent()) return false;
   list.textContent = '';
   if (!groups.some((g) => g.items.length)) list.append(h('div.qc-empty', '还没有常用命令。新建一条后可以从命令面板或终端 ＋ 菜单运行。'));
   // FT32-04: the current Project's own list decides; the rows only open the form.
@@ -645,6 +703,7 @@ async function renderGroups(box, list, err, reload) {
     list.append(h('div.qc-scope-head', h('span', group.name), h('span.count-pill', String(group.items.length))));
     group.items.forEach((item, i) => list.append(row(group, item, i)));
   }
+  return true;
   async function reorder(group, from, to) {
     if (to < 0 || to >= group.items.length) return;
     const ids = group.items.map((x) => x.id);
@@ -694,6 +753,7 @@ async function renderGroups(box, list, err, reload) {
 // ---------- edit dialog ----------
 // item edits a stored command; draft (no item) only fills the new form.
 async function editDialog(item, preferredProjectId, done, draft = null) {
+  ensureStylesheet('quickcommands', asset('/css/quickcommands.css'));
   const v = item || draft;
   let profiles = app.profiles;
   const focus = focusRef();

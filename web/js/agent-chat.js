@@ -130,10 +130,12 @@ export class AgentChat {
     this.bindAttachments();
     this.scroller.addEventListener('scroll', () => {
       this.stuck = nearChatBottom(this.scroller);
-      this.jump.hidden = this.stuck && this.mode === 'latest';
+      const jumpHidden = this.stuck && this.mode === 'latest';
+      if (this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
     }, { passive: true });
     this.observer = new IntersectionObserver((entries) => {
       this.visible = entries.at(-1).isIntersecting;
+      this.lastScrollerHeight = undefined;
       if (this.visible) { this.renderQuestion(); this.renderApprovals(); this.poll(); this.navigation.resume(); } else { this.cancelRead(); this.navigation.pause(); }
     });
     this.observer.observe(pane.el);
@@ -213,9 +215,15 @@ export class AgentChat {
   }
   updateComposer() {
     const ready = !!this.identity && !this.waiting && !this.input.disabled && !this.modelSwitching;
-    this.sendBtn.disabled = !ready || !!this.uploading || !this.input.value.trim() && !this.attachments.length;
-    this.attachBtn.disabled = !ready || !!this.uploading;
-    this.attachBtn.setAttribute('aria-busy', String(!!this.uploading));
+    const sendDisabled = !ready || !!this.uploading || !this.input.value.trim() && !this.attachments.length;
+    const attachDisabled = !ready || !!this.uploading;
+    const attachBusy = String(!!this.uploading);
+    if (this.sendBtn.disabled !== sendDisabled) this.sendBtn.disabled = sendDisabled;
+    if (this.attachBtn.disabled !== attachDisabled) this.attachBtn.disabled = attachDisabled;
+    if (this.lastAttachBusy !== attachBusy) {
+      this.lastAttachBusy = attachBusy;
+      this.attachBtn.setAttribute('aria-busy', attachBusy);
+    }
     this.navigation?.updateReady(ready);
   }
   scheduleResizeInput(e = null) {
@@ -235,31 +243,55 @@ export class AgentChat {
   }
   resizeInput() {
     const width = this.el.clientWidth;
-    if (!this.active || !width) return;
+    if (!this.active || !width) { this.lastScrollerHeight = undefined; return; }
     const height = this.el.clientHeight, compact = height < 500, navigating = !this.navigation.panel.hidden;
-    const layoutKey = `${height}:${compact ? 1 : 0}:${navigating ? 1 : 0}`;
-    if (this.lastLayoutKey !== layoutKey) {
-      this.lastLayoutKey = layoutKey;
-      this.el.classList.toggle('chat-compact', compact);
-      this.el.classList.toggle('chat-navigating', navigating);
-      this.el.style.setProperty('--chat-receipts-max', `${Math.max(36, Math.min(180, Math.floor(height * (compact ? .12 : .18))))}px`);
-      this.el.style.setProperty('--chat-attention-max', `${Math.min(220, Math.floor(height * (compact ? navigating ? .08 : .18 : .25)))}px`);
-      this.el.style.setProperty('--chat-navigation-max', `${Math.max(128, Math.min(260, Math.floor(height * (compact ? .4 : .34))))}px`);
-    }
-    const paddingKey = `${width <= 560 ? 1 : 0}:${compact ? 1 : 0}`;
-    if (this.dockPaddingKey !== paddingKey) {
-      this.dockPaddingKey = paddingKey;
+    const narrow = width <= 560;
+    if (this.dockPaddingNarrow !== narrow) {
+      this.dockPaddingNarrow = narrow;
       this.dockPaddingBottom = parseFloat(getComputedStyle(this.dock).paddingBottom) || 0;
     }
     const padding = this.dockPaddingBottom;
+    const layoutKey = `${height}:${compact ? 1 : 0}:${navigating ? 1 : 0}`;
+    if (this.lastLayoutKey !== layoutKey) {
+      this.lastLayoutKey = layoutKey;
+      if (this.lastCompact !== compact) {
+        this.lastCompact = compact;
+        this.el.classList.toggle('chat-compact', compact);
+      }
+      if (this.lastNavigating !== navigating) {
+        this.lastNavigating = navigating;
+        this.el.classList.toggle('chat-navigating', navigating);
+      }
+      const receiptsMax = `${Math.max(36, Math.min(180, Math.floor(height * (compact ? .12 : .18))))}px`;
+      if (this.lastReceiptsMax !== receiptsMax) {
+        this.lastReceiptsMax = receiptsMax;
+        this.receiptList.style.setProperty('--chat-receipts-max', receiptsMax);
+      }
+      const attentionMax = `${Math.min(220, Math.floor(height * (compact ? navigating ? .08 : .18 : .25)))}px`;
+      if (this.lastAttentionMax !== attentionMax) {
+        this.lastAttentionMax = attentionMax;
+        this.attention.style.setProperty('--chat-attention-max', attentionMax);
+      }
+      const navigationMax = `${Math.max(128, Math.min(260, Math.floor(height * (compact ? .4 : .34))))}px`;
+      if (this.lastNavigationMax !== navigationMax) {
+        this.lastNavigationMax = navigationMax;
+        this.navigation.el.style.setProperty('--chat-navigation-max', navigationMax);
+      }
+    }
     const prevInputOffset = this.input.offsetHeight;
     const prevInputClient = this.input.clientHeight;
+    const inputScrollHeight = this.input.scrollHeight;
+    const composerScrollHeight = this.composer.scrollHeight;
+    const attentionOffset = this.attention.offsetHeight;
+    const navOffset = this.navigation.el.offsetHeight;
+    const jumpOffset = this.jump.hidden ? 0 : this.jump.offsetHeight;
+    const dockStatusScroll = this.dockStatus.scrollHeight;
+    const scrollerHeight = this.scroller.clientHeight;
     const inputBoxDelta = Math.max(0, prevInputOffset - prevInputClient);
-    const fixed = this.composer.scrollHeight - prevInputOffset + this.attention.offsetHeight + this.navigation.el.offsetHeight + (compact && navigating ? 44 : 60) + padding + (this.jump.hidden ? 0 : this.jump.offsetHeight);
-    const status = Math.min(this.dockStatus.scrollHeight, compact ? 32 : 100);
+    const fixed = composerScrollHeight - prevInputOffset + attentionOffset + navOffset + (compact && navigating ? 44 : 60) + padding + jumpOffset;
+    const status = Math.min(dockStatusScroll, compact ? 32 : 100);
     const max = Math.max(52, Math.min(216, Math.floor(height * .32), height - fixed - status));
     const maxStr = `${max}px`;
-    if (this.input.style.maxHeight !== maxStr) this.input.style.maxHeight = maxStr;
     const val = this.input.value;
     const sameVal = val === this.lastInputValue;
     const newlines = sameVal ? (this.lastInputLines || 0) : countNewlines(val);
@@ -277,25 +309,37 @@ export class AgentChat {
     let nextInputHeight;
     const currentHeight = this.input.style.height;
     if (!val) {
-      if (currentHeight !== 'auto') this.input.style.height = 'auto';
-      nextInputHeight = Math.min(this.input.scrollHeight, max);
-    } else if (currentHeight === 'auto' || this.input.scrollHeight > prevInputClient) {
-      nextInputHeight = Math.min(this.input.scrollHeight, max);
-      if (currentHeight !== 'auto' || this.input.scrollHeight > prevInputClient) {
+      if (currentHeight !== 'auto') {
+        this.input.style.height = 'auto';
+        if (this.input.style.maxHeight !== maxStr) this.input.style.maxHeight = maxStr;
+        nextInputHeight = Math.min(this.input.scrollHeight, max);
+      } else {
+        nextInputHeight = Math.min(inputScrollHeight, max);
+        if (this.input.style.maxHeight !== maxStr) this.input.style.maxHeight = maxStr;
+      }
+    } else if (currentHeight === 'auto' || inputScrollHeight > prevInputClient) {
+      nextInputHeight = Math.min(inputScrollHeight, max);
+      if (this.input.style.maxHeight !== maxStr) this.input.style.maxHeight = maxStr;
+      if (currentHeight !== 'auto' || inputScrollHeight > prevInputClient) {
         const heightStr = `${nextInputHeight}px`;
         if (currentHeight !== heightStr) this.input.style.height = heightStr;
       }
     } else if (!widthChanged && currentHeight && currentHeight.endsWith('px') && (sameVal || (!mayShrink && pureGrow && val.length >= prevLen && newlines >= prevLines))) {
       nextInputHeight = Math.min(parseFloat(currentHeight), max);
+      if (this.input.style.maxHeight !== maxStr) this.input.style.maxHeight = maxStr;
       const heightStr = `${nextInputHeight}px`;
       if (currentHeight !== heightStr) this.input.style.height = heightStr;
     } else {
       this.input.style.height = 'auto';
+      if (this.input.style.maxHeight !== maxStr) this.input.style.maxHeight = maxStr;
       nextInputHeight = Math.min(this.input.scrollHeight, max);
       this.input.style.height = `${nextInputHeight}px`;
     }
     const statusMax = `${Math.max(0, height - fixed - (nextInputHeight + inputBoxDelta))}px`;
     if (this.dockStatus.style.maxHeight !== statusMax) this.dockStatus.style.maxHeight = statusMax;
+    const scrollerChanged = this.lastScrollerHeight !== scrollerHeight;
+    this.lastScrollerHeight = scrollerHeight;
+    if (scrollerChanged && this.stuck && this.mode === 'latest') this.bottom();
   }
   scheduleSaveDraft() {
     if (!this.identity) return;
@@ -377,6 +421,7 @@ export class AgentChat {
   }
   setActive(active, user = false) {
     this.active = active;
+    this.lastScrollerHeight = undefined;
     if (user) {
       this.preferred = active;
       try { store?.setItem(this.scope, active ? 'chat' : 'terminal'); } catch { /* selection still lives in this pane */ }
@@ -457,9 +502,11 @@ export class AgentChat {
         this.resetWindow(); this.restoreDraft();
         dir = 'latest';
       }
-      this.waiting = false; this.input.disabled = false; this.updateComposer();
+      this.waiting = false;
+      if (this.input.disabled !== false) this.input.disabled = false;
+      this.updateComposer();
       const readNote = page.skipped ? `有 ${page.skipped} 条超大记录已略过，请到终端查看` : '';
-      if (!this.notice.textContent || this.notice.textContent === this.readNote) this.notice.textContent = readNote;
+      if ((!this.notice.textContent || this.notice.textContent === this.readNote) && this.notice.textContent !== readNote) this.notice.textContent = readNote;
       this.readNote = readNote;
       if (dir === 'latest' && !this.stuck) {
         // Latest is not a sequential page from the displayed cursor. Keep that
@@ -477,12 +524,13 @@ export class AgentChat {
         this.tailEnd = page.end; return;
       }
       const replace = dir !== 'tail';
+      let changed = true;
       if (dir === 'around') {
         const located = new ChatWindow(); located.read(page, dir);
         if (!located.seek(location.id, location.offset)) throw Error('原消息位置已变化，请重新查找');
         this.windowPage = located; this.mode = 'history';
-      } else this.windowPage.read(page, dir);
-      this.showWindow(dir, replace);
+      } else changed = this.windowPage.read(page, dir);
+      this.showWindow(dir, replace, changed);
       if (location) {
         const node = [...this.list.querySelectorAll('.chat-message')].find(el => el.dataset.id === location.id);
         if (node) {
@@ -517,8 +565,18 @@ export class AgentChat {
     this.schedulePoll();
   }
   async locateMessage(item, query = '') { await this.load('around', { id: item.id, offset: item.offset, query }); }
-  showWindow(dir, replace) {
+  showWindow(dir, replace, changed = true) {
     this.tailEnd = undefined;
+    if (dir === 'tail' && !changed) {
+      this.end = this.windowPage.end;
+      const nextHidden = !this.windowPage.later;
+      if (this.next.hidden !== nextHidden) this.next.hidden = nextHidden;
+      this.renderPending(); this.renderQuestion(); this.renderApprovals();
+      if (!this.approvalItems) this.loadApprovals();
+      const jumpHidden = this.stuck && this.mode === 'latest';
+      if (this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
+      return;
+    }
     this.items = new Map(this.windowPage.visible.map(it => [it.id, it]));
     this.start = this.windowPage.start; this.end = this.windowPage.end;
     this.earlier.hidden = !this.windowPage.older;
@@ -553,10 +611,17 @@ export class AgentChat {
     }, true);
   }
   projection() {
-    const rows = [...this.items.values()];
+    const prev = this.projectedRows;
     // ChatWindow retains raw row objects on an empty tail poll. Reuse their
     // projection for rendering and status updates without serializing history.
-    if (this.projectedRows?.length === rows.length && rows.every((row, i) => row === this.projectedRows[i])) return this.projected;
+    if (prev && prev.length === this.items.size) {
+      let i = 0, same = true;
+      for (const row of this.items.values()) {
+        if (row !== prev[i++]) { same = false; break; }
+      }
+      if (same) return this.projected;
+    }
+    const rows = [...this.items.values()];
     this.projectedRows = rows;
     const projected = { ...projectChat(rows, this.projected), lastUser: rows.findLast(it => it.type === 'message' && it.role === 'user') };
     const leading = projected.groups[0];
@@ -588,8 +653,16 @@ export class AgentChat {
       const failure = node.querySelector('.chat-activity-failure'), failureText = failed ? `${failed} 项失败` : '';
       if (label.textContent !== text) label.textContent = text;
       if (failure.textContent !== failureText) failure.textContent = failureText;
-      node.dataset.failed = String(!!failed);
-      this.syncNodes(node.querySelector('.chat-activity-body'), it.children, (child, previous) => this.itemNode(child, previous), null, true);
+      const failedStr = String(!!failed);
+      if (node.dataset.failed !== failedStr) node.dataset.failed = failedStr;
+      this.syncNodes(node.querySelector('.chat-activity-body'), it.children, (child, previous) => this.itemNode(child, previous), (childNode, child) => {
+        if (child.kind !== 'reads' || typeof childNode.chatUpdateSummary !== 'function') return false;
+        childNode.chatUpdateSummary(child);
+        if (childNode.chatFilled) {
+          const run = childNode.querySelector('.chat-read-run');
+          if (run) this.syncNodes(run, child.children, (c, prev) => this.itemNode(c, prev), null, true);
+        }
+      }, true);
     }, true);
   }
   syncNodes(parent, items, make, update, transcript = false) {
@@ -600,14 +673,19 @@ export class AgentChat {
       const container = transcript && !!update && Array.isArray(it.children);
       // Native rows are replaced, never mutated. Receipts remain mutable and
       // continue using the content comparison below.
-      if (transcript && (node?.chatItem === it || container && node?.chatItem?.children?.length === it.children.length && it.children.every((child, i) => child === node.chatItem.children[i]))) { ordered.push(node); existing.delete(it.id); continue; }
-      const content = container ? undefined : JSON.stringify(it);
-      if (!container && node?.chatContent === content) { if (transcript) node.chatItem = it; ordered.push(node); existing.delete(it.id); continue; }
-      if (node && update && update(node, it) !== false) { node.chatContent = content; if (transcript) node.chatItem = it; ordered.push(node); existing.delete(it.id); continue; }
+      if (transcript && (node?.chatItem === it || container && node?.chatItem?.kind === it.kind && node?.chatItem?.children?.length === it.children.length && it.children.every((child, i) => child === node.chatItem.children[i]))) { ordered.push(node); existing.delete(it.id); continue; }
+      const content = transcript ? undefined : JSON.stringify(it);
+      if (transcript ? (!container && node && this.sameTranscriptValue(node.chatItem, it)) : (node?.chatContent === content)) {
+        if (transcript) node.chatItem = it;
+        ordered.push(node); existing.delete(it.id); continue;
+      }
+      if (node && update && update(node, it) !== false) {
+        if (transcript) node.chatItem = it; else node.chatContent = content;
+        ordered.push(node); existing.delete(it.id); continue;
+      }
       const fresh = make(it, node);
       fresh.dataset.id = it.id;
-      fresh.chatContent = content;
-      if (transcript) fresh.chatItem = it;
+      if (transcript) fresh.chatItem = it; else fresh.chatContent = content;
       if (update) update(fresh, it);
       if (node) {
         if (!fresh.chatRestoreFocus) {
@@ -622,6 +700,27 @@ export class AgentChat {
     }
     for (const el of existing.values()) el.remove();
     for (const [i, node] of ordered.entries()) if (parent.children[i] !== node) parent.insertBefore(node, parent.children[i] || null);
+  }
+  sameTranscriptValue(a, b) {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+    if (Array.isArray(a)) {
+      if (!Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (!this.sameTranscriptValue(a[i], b[i])) return false;
+      return true;
+    }
+    if (Array.isArray(b)) return false;
+    let countA = 0;
+    for (const k in a) {
+      if (!Object.hasOwn(a, k) || a[k] === undefined) continue;
+      countA++;
+      if (!Object.hasOwn(b, k) || !this.sameTranscriptValue(a[k], b[k])) return false;
+    }
+    let countB = 0;
+    for (const k in b) {
+      if (Object.hasOwn(b, k) && b[k] !== undefined) countB++;
+    }
+    return countA === countB;
   }
   itemNode(it, previous) {
     if (it.type === 'message') {
@@ -764,8 +863,12 @@ export class AgentChat {
       && ['engine', 'session', 'pid', 'start', 'started'].every(key => owner[key] === identity[key]);
     const observed = (launch && card.id === identity.session || manual) ? card?.usage?.model : '';
     const selected = launch ? card?.modelSelection : '';
+    const disabled = !!this.modelSwitching && !this.modelSwitching.dialog;
+    if (this.modelBtn.disabled !== disabled) this.modelBtn.disabled = disabled;
+    const modelKey = `${observed || ''}\0${selected || ''}`;
+    if (this.lastModelKey === modelKey) return;
+    this.lastModelKey = modelKey;
     this.modelBtn.textContent = `模型：${observed || 'CLI 尚未报告'}${selected && selected !== observed ? ` · 启动选择 ${selected}` : ''}`;
-    this.modelBtn.disabled = !!this.modelSwitching && !this.modelSwitching.dialog;
     this.modelBtn.title = `CLI 最近报告的模型${observed ? '：' + observed : '尚未读取到'}${selected ? `；启动选择：${selected}` : ''}；点击选择后续请求的模型`;
     this.modelBtn.setAttribute('aria-label', this.modelBtn.title);
   }
@@ -881,9 +984,13 @@ export class AgentChat {
   renderRun(card) {
     const working = card?.state === 'working';
     const restore = !working && (this.stopFocus || this.holdControlFocus(this.stopBtn));
-    this.runStatus.hidden = !working;
-    this.sendBtn.title = working ? '发送消息 · 运行时由现有投递规则处理' : '发送消息 · Enter';
-    if (!working) { this.stopFocus = null; restore(this.input); return; }
+    if (!working) {
+      if (!this.runStatus.hidden) this.runStatus.hidden = true;
+      if (this.sendBtn.title !== '发送消息 · Enter') this.sendBtn.title = '发送消息 · Enter';
+      this.stopFocus = null; restore(this.input); return;
+    }
+    this.runStatus.hidden = false;
+    this.sendBtn.title = '发送消息 · 运行时由现有投递规则处理';
     const { groups, lastUser } = this.projection();
     const turn = groups.at(-1);
     const tools = (turn?.children || []).flatMap((it) => it.kind === 'reads' ? it.children : [it]).filter((it) => it.type === 'tool');
@@ -1049,7 +1156,7 @@ export class AgentChat {
     const key = JSON.stringify([...ids]);
     if (key !== this.approvalKey) { this.approvalKey = key; this.approvals.replaceChildren(...nodes); }
   }
-  bottom() { this.scroller.scrollTop = this.scroller.scrollHeight; this.stuck = true; this.jump.hidden = true; }
+  bottom() { this.scroller.scrollTop = this.scroller.scrollHeight; this.stuck = true; if (!this.jump.hidden) this.jump.hidden = true; }
   async latest() {
     this.jumpFocus?.();
     const restore = this.jumpFocus = this.holdControlFocus(this.jump);

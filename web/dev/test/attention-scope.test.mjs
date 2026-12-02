@@ -76,6 +76,7 @@ function page({ beforeHostOpen = async () => {}, afterHostOpen = async () => {} 
   const focusAttention = vm.runInNewContext(cut(source('attention.js'), 'export async function focusAttention(', '// 「下一个等你处理的 Agent」') + '\nfocusAttention;');
   const openForkDialog = vm.runInNewContext(cut(source('fork.js'), 'export async function openForkDialog(', '// The fork runs;') + '\nopenForkDialog;', {
     app, beginNavigation, focusRef, stillFocused, apiFor, placedAll: { bound: () => new Set() }, term,
+    ensureStylesheet: () => {}, asset: (p) => p,
     cliLabel: (v) => v, toast: (...args) => warnings.push(args),
     forkDialog: async (info) => { dialogs.push({ ...focusRef(), run: info.draftId, title: info.title, mode: info.mode }); return true; },
   });

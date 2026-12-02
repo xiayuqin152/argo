@@ -67,6 +67,9 @@ type Options struct {
 	// Env adds environment variables to the supervisor (and so to the
 	// server and its extensions), e.g. ARGO_VSCODE_EXTENSIONS.
 	Env []string
+	// ExtraEnv, when set, is evaluated lazily in spawn() to append dynamic
+	// environment variables without blocking Manager construction.
+	ExtraEnv func() []string
 }
 
 // Manager runs Loom's VS Code: it starts the supervisor on demand, proxies
@@ -592,6 +595,9 @@ func (m *Manager) spawn() error {
 	cmd := exec.Command(m.opts.Command[0], m.opts.Command[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, logFile, logFile
 	cmd.Env = append(os.Environ(), m.opts.Env...)
+	if m.opts.ExtraEnv != nil {
+		cmd.Env = append(cmd.Env, m.opts.ExtraEnv()...)
+	}
 	if home, err := os.UserHomeDir(); err == nil {
 		cmd.Dir = home
 	}

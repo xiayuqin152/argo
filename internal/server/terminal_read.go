@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -251,7 +252,9 @@ func (s *Server) terminalRead(ctx context.Context, req control.Request, p Termin
 		for i := range sc.Lines {
 			sc.Lines[i] = strings.TrimRight(sc.Lines[i], " ")
 		}
-		text = strings.TrimRight(strings.Join(sc.Lines, "\n"), "\n")
+		// Mask the whole screen before keeping its tail: a cut would hide the
+		// start of a secret (a PEM header) from the rules.
+		text = redact.Text(strings.TrimRight(strings.Join(sc.Lines, "\n"), "\n"))
 	} else {
 		r, _, err := s.readReplay(ctx, info.ID, p.Since, true)
 		if err != nil {
@@ -259,9 +262,7 @@ func (s *Server) terminalRead(ctx context.Context, req control.Request, p Termin
 		}
 		text, out.Mark, out.Gap = r.text(), &r.mark, p.Since != nil && r.from > *p.Since
 	}
-	// Mask the whole text before keeping its tail: a cut would hide the
-	// start of a secret (a PEM header) from the rules.
-	out.Text, out.Lines, out.Truncated = lastLines(redact.Text(text), n, readMaxBytes)
+	out.Text, out.Lines, out.Truncated = lastLines(text, n, readMaxBytes)
 	return out, nil
 }
 
@@ -270,20 +271,26 @@ func lastLines(text string, n, max int) (string, int, bool) {
 	if text == "" {
 		return "", 0, false
 	}
-	lines := strings.Split(text, "\n")
-	cut := len(lines) > n
-	if cut {
-		lines = lines[len(lines)-n:]
+	if n <= 0 {
+		return "", 0, true
 	}
-	size := 0
-	for i := len(lines) - 1; i >= 0; i-- {
-		size += len(lines[i]) + 1
-		if size > max {
-			lines, cut = lines[i+1:], true
-			break
+	end := len(text)
+	start := len(text)
+	count := 0
+	for count < n {
+		nl := strings.LastIndexByte(text[:end], '\n')
+		lineStart := nl + 1
+		if len(text)-lineStart+1 > max {
+			return text[start:], count, true
 		}
+		start = lineStart
+		count++
+		if nl < 0 {
+			return text[start:], count, false
+		}
+		end = nl
 	}
-	return strings.Join(lines, "\n"), len(lines), cut
+	return text[start:], count, true
 }
 
 // replay is a terminal's buffered output from offset from. The output up to
@@ -360,6 +367,7 @@ func (s *Server) readReplay(ctx context.Context, id string, since *int64, holdPe
 				if r.from >= end {
 					break
 				}
+				r.raw = make([]byte, 0, min(end-r.from, int64(ptyd.ReplaySize)))
 			}
 			continue
 		}
@@ -482,7 +490,7 @@ func (s *Server) terminalWait(ctx context.Context, req control.Request, p Termin
 			if err != nil {
 				return TerminalWaitResult{}, err
 			}
-			w.pos, w.initial = r.mark, r.pending()
+			w.pos, w.initial = r.mark, append([]byte(nil), r.pending()...)
 		}
 	}
 	deadline := time.NewTimer(timeout)
@@ -490,7 +498,7 @@ func (s *Server) terminalWait(ctx context.Context, req control.Request, p Termin
 	tick := time.NewTicker(waitPoll)
 	defer tick.Stop()
 	for {
-		res, done, err := s.waitCheck(ctx, info.ID, p.For, w)
+		res, lastInfo, done, err := s.waitCheckInfo(ctx, info.ID, p.For, w)
 		if err != nil || done {
 			return res, err
 		}
@@ -498,6 +506,13 @@ func (s *Server) terminalWait(ctx context.Context, req control.Request, p Termin
 		case <-ctx.Done():
 			return res, ctx.Err()
 		case <-deadline.C:
+			if res.State == "" {
+				if !lastInfo.Alive {
+					res.State = "exited"
+				} else {
+					res.State, _, _ = terminalIdle(s.terminalView(lastInfo))
+				}
+			}
 			res.Reason = "timeout"
 			return res, nil
 		case <-tick.C:
@@ -508,18 +523,24 @@ func (s *Server) terminalWait(ctx context.Context, req control.Request, p Termin
 // waitCheck looks once; done means the wait is over (met or impossible).
 // w is the text being waited for, nil for exit and idle.
 func (s *Server) waitCheck(ctx context.Context, id, what string, w *textWatch) (TerminalWaitResult, bool, error) {
-	info, err := s.PTY.GetContext(ctx, id)
-	if ctx.Err() != nil {
-		return TerminalWaitResult{}, false, ctx.Err()
-	}
-	if err != nil {
-		return TerminalWaitResult{}, false, errNoTerminal(id)
-	}
-	res := TerminalWaitResult{ID: id, ExitCode: info.ExitCode}
+	res, _, done, err := s.waitCheckInfo(ctx, id, what, w)
+	return res, done, err
+}
+
+func (s *Server) waitCheckInfo(ctx context.Context, id, what string, w *textWatch) (TerminalWaitResult, ptyd.Info, bool, error) {
+	var info ptyd.Info
+	res := TerminalWaitResult{ID: id}
 	if w != nil {
 		r, current, err := s.readReplay(ctx, id, &w.pos, true)
+		if ctx.Err() != nil {
+			return res, ptyd.Info{}, false, ctx.Err()
+		}
 		if err != nil {
-			return res, false, err
+			var remote *ptyd.RemoteError
+			if errors.As(err, &remote) && remote.Code() == "terminal_not_found" {
+				return TerminalWaitResult{}, ptyd.Info{}, false, errNoTerminal(id)
+			}
+			return res, ptyd.Info{}, false, err
 		}
 		info = current
 		res.ExitCode = info.ExitCode
@@ -527,10 +548,24 @@ func (s *Server) waitCheck(ctx context.Context, id, what string, w *textWatch) (
 			res.Met, res.Reason, res.Match = true, "text", m
 		}
 		res.Mark = &r.mark
+	} else {
+		var err error
+		info, err = s.PTY.GetContext(ctx, id)
+		if ctx.Err() != nil {
+			return TerminalWaitResult{}, ptyd.Info{}, false, ctx.Err()
+		}
+		if err != nil {
+			return TerminalWaitResult{}, ptyd.Info{}, false, errNoTerminal(id)
+		}
+		res.ExitCode = info.ExitCode
 	}
-	v := s.terminalView(info)
-	state, idle, _ := terminalIdle(v)
-	res.State = state
+	var idle bool
+	if !info.Alive {
+		res.State = "exited"
+	} else if what == "idle" {
+		res.State, idle, _ = terminalIdle(s.terminalView(info))
+	}
+	done := true
 	switch {
 	case res.Met:
 	case !info.Alive && what == "exit":
@@ -540,9 +575,12 @@ func (s *Server) waitCheck(ctx context.Context, id, what string, w *textWatch) (
 	case what == "idle" && idle:
 		res.Met, res.Reason = true, "idle"
 	default:
-		return res, false, nil
+		done = false
 	}
-	return res, true, nil
+	if done && info.Alive && res.State == "" {
+		res.State, _, _ = terminalIdle(s.terminalView(info))
+	}
+	return res, info, done, nil
 }
 
 // textWatch is a --for text wait between its looks (BG223-02). A look reads
@@ -560,26 +598,59 @@ type textWatch struct {
 	// is looked at too; initial, the one there when the wait started, is
 	// not new output and only counts once it changes.
 	pending, initial []byte
+	checkedPending   bool
 }
 
 // look matches the pattern in r, the output after w.pos, and moves w on.
 // The match is in the masked text, so the wait never confirms a secret.
 func (w *textWatch) look(r replay) string {
-	if r.from != w.pos {
+	pending := r.pending()
+	if r.from == w.pos && r.mark == r.from {
+		if len(pending) == 0 {
+			w.pending = nil
+			w.checkedPending = false
+			return ""
+		}
+		if !bytes.Equal(pending, w.pending) {
+			w.pending = append([]byte(nil), pending...)
+			w.checkedPending = false
+			return ""
+		}
+		if bytes.Equal(pending, w.initial) || w.checkedPending {
+			return ""
+		}
+	}
+	gap := r.from != w.pos
+	if gap {
 		w.context = nil // a gap: the lines before are not next to these
 	}
-	text := append(append([]byte{}, w.context...), r.done()...)
-	whole := len(text)
-	pending := r.pending()
+	done := r.done()
 	if r.mark > r.from {
 		w.initial = nil
 	}
-	if len(pending) > 0 && bytes.Equal(pending, w.pending) && !bytes.Equal(pending, w.initial) {
+	includePending := len(pending) > 0 && bytes.Equal(pending, w.pending) && !bytes.Equal(pending, w.initial)
+	size := len(w.context) + len(done)
+	if includePending {
+		size += len(pending)
+	}
+	text := make([]byte, 0, size)
+	text = append(text, w.context...)
+	text = append(text, done...)
+	whole := len(text)
+	if includePending {
 		text = append(text, pending...)
 	}
-	m := w.re.FindString(redact.Text(handoff.TerminalTail(text, math.MaxInt)))
-	w.context = lastWholeLines(text[:whole], waitContext)
-	w.pos, w.pending = r.mark, append([]byte{}, pending...)
+	m := w.re.FindString(handoff.TerminalTail(text, math.MaxInt))
+	if gap || r.mark > r.from {
+		w.context = lastWholeLines(text[:whole], waitContext)
+	}
+	w.pos = r.mark
+	w.checkedPending = includePending
+	if len(pending) == 0 {
+		w.pending = nil
+	} else if !bytes.Equal(w.pending, pending) {
+		w.pending = append([]byte(nil), pending...)
+	}
 	return m
 }
 

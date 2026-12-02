@@ -1,13 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +16,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/events"
+	"loom/internal/paths"
 	"loom/internal/ptyd"
 	"loom/internal/workspace"
 )
@@ -74,27 +75,95 @@ func backgroundProfile(name string) (model.Profile, error) {
 	return model.Profile{}, invalid("未发现可用的 Claude 系 CLI")
 }
 
+type resolvedRoot struct {
+	path string
+	real string
+}
+
+func resolveBackgroundCWD(ctx context.Context, cwd string) (string, bool) {
+	if cwd == "" || !filepath.IsAbs(cwd) {
+		return "", false
+	}
+	cleaned := filepath.Clean(cwd)
+	if err := paths.ValidatePath(cleaned); err != nil {
+		return "", false
+	}
+	real, err := paths.EvalSymlinksContext(ctx, cleaned)
+	if err != nil {
+		return "", false
+	}
+	return real, true
+}
+
+func resolveWorkspaceRoots(ws workspace.Workspace, cache map[string]string) []resolvedRoot {
+	if len(ws.Roots) == 0 {
+		return nil
+	}
+	out := make([]resolvedRoot, 0, len(ws.Roots))
+	for _, root := range ws.Roots {
+		r, ok := cache[root.Path]
+		if !ok {
+			var err error
+			r, err = filepath.EvalSymlinks(root.Path)
+			if err != nil {
+				r = ""
+			}
+			if cache != nil {
+				cache[root.Path] = r
+			}
+		}
+		if r == "" {
+			continue
+		}
+		out = append(out, resolvedRoot{path: root.Path, real: r})
+	}
+	return out
+}
+
+func matchBackgroundLocation(realCWD string, roots []resolvedRoot) (string, string, int) {
+	if realCWD == "" {
+		return "", "", -1
+	}
+	best, path, key := -1, "", ""
+	for _, root := range roots {
+		rel, err := filepath.Rel(root.real, realCWD)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || len(root.real) <= best {
+			continue
+		}
+		best, path, key = len(root.real), filepath.Join(root.path, rel), "root:"+root.path
+	}
+	return path, key, best
+}
+
+func projectBackgroundSessions(ws workspace.Workspace, list []providers.BackgroundSession, realCWDs []string, rootCache map[string]string) []backgroundAgent {
+	out := []backgroundAgent{}
+	if len(list) == 0 {
+		return out
+	}
+	roots := resolveWorkspaceRoots(ws, rootCache)
+	if len(roots) == 0 {
+		return out
+	}
+	for i, session := range list {
+		path, key, _ := matchBackgroundLocation(realCWDs[i], roots)
+		if key == "" {
+			continue
+		}
+		session.CWD = path
+		out = append(out, backgroundAgent{BackgroundSession: session, Context: key})
+	}
+	return out
+}
+
 // Resolve before matching: symlinks cannot bring foreign sessions into a
 // workspace. Return the deepest root, using its displayed path even when the
 // CLI reports a realpath or a different symlink to the same checkout.
 func backgroundLocation(ws workspace.Workspace, cwd string) (string, string, int) {
-	res, err := ws.Resolve(cwd)
-	if err != nil {
+	realCWD, ok := resolveBackgroundCWD(context.Background(), cwd)
+	if !ok {
 		return "", "", -1
 	}
-	best, path, key := -1, "", ""
-	for _, root := range ws.Roots {
-		r, err := filepath.EvalSymlinks(root.Path)
-		if err != nil {
-			continue
-		}
-		rel, err := filepath.Rel(r, res.Real)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || len(r) <= best {
-			continue
-		}
-		best, path, key = len(r), filepath.Join(root.Path, rel), "root:"+root.Path
-	}
-	return path, key, best
+	return matchBackgroundLocation(realCWD, resolveWorkspaceRoots(ws, nil))
 }
 
 func (s *Server) loadBackground(ctx context.Context, wsID, profile, cwd string) (backgroundList, model.Profile, error) {
@@ -119,14 +188,14 @@ func (s *Server) loadBackground(ctx context.Context, wsID, profile, cwd string) 
 	if err != nil {
 		return out, p, err
 	}
-	for _, session := range list {
-		path, key, _ := backgroundLocation(ws, session.CWD)
-		if key == "" {
-			continue
-		}
-		session.CWD = path
-		out.Sessions = append(out.Sessions, backgroundAgent{BackgroundSession: session, Context: key})
+	if len(list) == 0 {
+		return out, p, nil
 	}
+	realCWDs := make([]string, len(list))
+	for i, session := range list {
+		realCWDs[i], _ = resolveBackgroundCWD(ctx, session.CWD)
+	}
+	out.Sessions = projectBackgroundSessions(ws, list, realCWDs, nil)
 	return out, p, nil
 }
 
@@ -143,6 +212,236 @@ func (s *Server) backgroundAgents(w http.ResponseWriter, r *http.Request) {
 // backgroundQueue bounds the lists waiting for one page; a list is only sent
 // when it changed.
 const backgroundQueue = 16
+
+// backgroundHub fans out one per-profile background poller across all open
+// windows watching that profile. Removing the last subscriber cancels the
+// poller and deletes it from pollers.
+type backgroundHub struct {
+	s       *Server
+	mu      sync.Mutex
+	pollers map[string]*backgroundPoller
+}
+
+func newBackgroundHub(s *Server) *backgroundHub {
+	return &backgroundHub{s: s, pollers: map[string]*backgroundPoller{}}
+}
+
+type backgroundFeedSub struct {
+	hub    *backgroundHub
+	poller *backgroundPoller
+	wsID   string
+	sink   events.Sink
+	once   sync.Once
+	// Owned exclusively by poller.run().
+	last      []byte
+	delivered bool
+}
+
+func (sub *backgroundFeedSub) Close() {
+	sub.once.Do(func() {
+		sub.hub.unsubscribe(sub)
+	})
+}
+
+// Inbound: the page sends nothing on this feed.
+func (*backgroundFeedSub) Inbound(json.RawMessage) {}
+
+type backgroundPoller struct {
+	hub        *backgroundHub
+	reqProfile string
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wake       chan struct{}
+
+	// Guarded by hub.mu.
+	subs map[*backgroundFeedSub]struct{}
+}
+
+func (h *backgroundHub) subscribe(wsID, reqProfile string, sink events.Sink) (*backgroundFeedSub, error) {
+	h.mu.Lock()
+	p := h.pollers[reqProfile]
+	sub := &backgroundFeedSub{hub: h, wsID: wsID, sink: sink}
+	if p == nil {
+		ctx, cancel := context.WithCancel(h.s.ctx)
+		p = &backgroundPoller{
+			hub:        h,
+			reqProfile: reqProfile,
+			ctx:        ctx,
+			cancel:     cancel,
+			wake:       make(chan struct{}, 1),
+			subs:       map[*backgroundFeedSub]struct{}{sub: {}},
+		}
+		sub.poller = p
+		h.pollers[reqProfile] = p
+		if !h.s.goBG(p.run) {
+			delete(h.pollers, reqProfile)
+			cancel()
+			h.mu.Unlock()
+			return nil, events.Errorf(events.CodeUnavailable, "Argo 正在停止")
+		}
+		h.mu.Unlock()
+		return sub, nil
+	}
+	sub.poller = p
+	p.subs[sub] = struct{}{}
+	h.mu.Unlock()
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+	return sub, nil
+}
+
+func (h *backgroundHub) unsubscribe(sub *backgroundFeedSub) {
+	h.mu.Lock()
+	p := sub.poller
+	if p != nil {
+		delete(p.subs, sub)
+		if len(p.subs) == 0 {
+			if h.pollers[p.reqProfile] == p {
+				delete(h.pollers, p.reqProfile)
+			}
+			p.cancel()
+		}
+	}
+	h.mu.Unlock()
+}
+
+func (p *backgroundPoller) snapshotSubs() []*backgroundFeedSub {
+	p.hub.mu.Lock()
+	subs := make([]*backgroundFeedSub, 0, len(p.subs))
+	for sub := range p.subs {
+		subs = append(subs, sub)
+	}
+	p.hub.mu.Unlock()
+	return subs
+}
+
+func hasUndeliveredSubs(subs []*backgroundFeedSub) bool {
+	for _, sub := range subs {
+		if !sub.delivered {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *backgroundPoller) deliver(subs []*backgroundFeedSub, onlyUndelivered bool, profName string, list []providers.BackgroundSession, realCWDs []string, pollErr error) {
+	if len(subs) == 0 {
+		return
+	}
+	var payloads map[string][]byte
+	var rootCache map[string]string
+	for _, sub := range subs {
+		if onlyUndelivered && sub.delivered {
+			continue
+		}
+		data, ok := payloads[sub.wsID]
+		if !ok {
+			out := backgroundList{Profile: profName, Sessions: []backgroundAgent{}}
+			if pollErr != nil {
+				out.Error = pollErr.Error()
+			} else if ws, err := p.hub.s.workspaceOf(sub.wsID); err != nil {
+				out.Error = err.Error()
+			} else {
+				if rootCache == nil {
+					rootCache = make(map[string]string)
+				}
+				out.Sessions = projectBackgroundSessions(ws, list, realCWDs, rootCache)
+			}
+			var err error
+			data, err = json.Marshal(out)
+			if err != nil {
+				continue
+			}
+			if payloads == nil {
+				payloads = make(map[string][]byte)
+			}
+			payloads[sub.wsID] = data
+		}
+		if !sub.delivered || !bytes.Equal(data, sub.last) {
+			if !sub.sink.Send(data) {
+				sub.Close()
+				continue
+			}
+			sub.last = data
+			sub.delivered = true
+		}
+	}
+}
+
+func (p *backgroundPoller) run() {
+	defer p.cancel()
+	tick := time.NewTicker(backgroundEvery)
+	defer tick.Stop()
+
+	var (
+		hasResult    bool
+		lastProfile  string
+		lastList     []providers.BackgroundSession
+		lastRealCWDs []string
+		lastErr      error
+	)
+
+	poll := func() bool {
+		profName := p.reqProfile
+		prof, err := backgroundProfile(p.reqProfile)
+		var list []providers.BackgroundSession
+		var realCWDs []string
+		if err == nil {
+			profName = prof.Name
+			list, err = providers.ListBackground(p.ctx, prof, "")
+		}
+		if p.ctx.Err() != nil {
+			return false
+		}
+		if err == nil && len(list) > 0 {
+			realCWDs = make([]string, len(list))
+			for i, session := range list {
+				realCWDs[i], _ = resolveBackgroundCWD(p.ctx, session.CWD)
+			}
+			if p.ctx.Err() != nil {
+				return false
+			}
+		}
+		hasResult = true
+		lastProfile = profName
+		lastList = list
+		lastRealCWDs = realCWDs
+		lastErr = err
+		return true
+	}
+
+	for {
+		if !poll() {
+			return
+		}
+		p.deliver(p.snapshotSubs(), false, lastProfile, lastList, lastRealCWDs, lastErr)
+	wait:
+		for {
+			select {
+			case <-p.ctx.Done():
+				return
+			case <-p.wake:
+				if !hasResult {
+					continue
+				}
+				subs := p.snapshotSubs()
+				if !hasUndeliveredSubs(subs) {
+					continue
+				}
+				if lastErr != nil {
+					// Retry after error: re-poll immediately instead of replaying stale error.
+					tick.Reset(backgroundEvery)
+					break wait
+				}
+				p.deliver(subs, true, lastProfile, lastList, lastRealCWDs, lastErr)
+			case <-tick.C:
+				break wait
+			}
+		}
+	}
+}
 
 // backgroundFeed is the "background" feed of the window socket. It queries
 // only while a page is subscribed, then pushes changes; the web page has no
@@ -161,38 +460,7 @@ func (f backgroundFeed) Open(req events.Request, sink events.Sink) (events.Subsc
 	if _, err := s.workspaceOf(req.WS); err != nil {
 		return nil, feedError(err)
 	}
-	ctx, cancel := context.WithCancel(s.ctx)
-	if !s.goBG(func() {
-		defer cancel()
-		tick := time.NewTicker(backgroundEvery)
-		defer tick.Stop()
-		var last string
-		for {
-			out, _, err := s.loadBackground(ctx, req.WS, p.Profile, "")
-			if err != nil {
-				out.Error = err.Error()
-			}
-			data, err := json.Marshal(out)
-			if err != nil {
-				return
-			}
-			if string(data) != last {
-				if !sink.Send(data) {
-					return
-				}
-				last = string(data)
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-			}
-		}
-	}) {
-		cancel()
-		return nil, events.Errorf(events.CodeUnavailable, "Argo 正在停止")
-	}
-	return backgroundSub{cancel}, nil
+	return s.bgFeed.subscribe(req.WS, p.Profile, sink)
 }
 
 type backgroundSub struct{ cancel context.CancelFunc }
@@ -420,10 +688,12 @@ func (b *backgroundWatch) loop(stop chan struct{}) {
 		rows   []backgroundSeen
 	}
 	homes := map[string]*homeState{}
+	var prevOrder []string
 	tick := time.NewTicker(backgroundStatEvery)
 	defer tick.Stop()
 	for {
 		var order []string
+		changed := false
 		for _, h := range backgroundHomes() {
 			st := homes[h.Path]
 			if st == nil {
@@ -433,6 +703,9 @@ func (b *backgroundWatch) loop(stop chan struct{}) {
 			order = append(order, h.Path)
 			stamp := providers.BackgroundJobsStamp(h.Path)
 			if stamp == "" {
+				if len(st.rows) > 0 {
+					changed = true
+				}
 				st.stamp, st.rows = "", nil
 				continue
 			}
@@ -453,18 +726,46 @@ func (b *backgroundWatch) loop(stop chan struct{}) {
 				continue
 			}
 			st.rows = b.place(h.Profile.Name, list)
+			changed = true
 		}
-		var rows []backgroundSeen
-		seen := map[string]bool{}
-		for _, path := range order {
-			for _, row := range homes[path].rows {
-				if !seen[row.Session.ID] {
-					seen[row.Session.ID] = true
-					rows = append(rows, row)
+		if !slices.Equal(order, prevOrder) {
+			if len(homes) > len(order) {
+				keep := make(map[string]struct{}, len(order))
+				for _, p := range order {
+					keep[p] = struct{}{}
+				}
+				for p, st := range homes {
+					if _, ok := keep[p]; !ok {
+						if len(st.rows) > 0 {
+							changed = true
+						}
+						delete(homes, p)
+					}
 				}
 			}
+			if !changed && len(prevOrder) > 0 {
+				for _, p := range order {
+					if len(homes[p].rows) > 0 {
+						changed = true
+						break
+					}
+				}
+			}
+			prevOrder = order
 		}
-		b.publish(stop, rows)
+		if changed {
+			var rows []backgroundSeen
+			seen := map[string]bool{}
+			for _, path := range order {
+				for _, row := range homes[path].rows {
+					if !seen[row.Session.ID] {
+						seen[row.Session.ID] = true
+						rows = append(rows, row)
+					}
+				}
+			}
+			b.publish(stop, rows)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -492,16 +793,34 @@ func backgroundHomes() []providers.BackgroundHome {
 // place maps each job to the workspace whose root holds its cwd most deeply.
 // A job outside every workspace has no place to be opened and is left out.
 func (b *backgroundWatch) place(profile string, list []providers.BackgroundSession) []backgroundSeen {
+	if len(list) == 0 {
+		return nil
+	}
 	var all []workspace.Workspace
 	if b.s.WS != nil {
 		all, _ = b.s.WS.List()
 	}
+	if len(all) == 0 {
+		return nil
+	}
+	realCWDs := make([]string, len(list))
+	for i, session := range list {
+		realCWDs[i], _ = resolveBackgroundCWD(context.Background(), session.CWD)
+	}
+	rootCache := make(map[string]string)
+	wsRoots := make([][]resolvedRoot, len(all))
+	for i, ws := range all {
+		wsRoots[i] = resolveWorkspaceRoots(ws, rootCache)
+	}
 	var out []backgroundSeen
-	for _, session := range list {
+	for i, session := range list {
+		if realCWDs[i] == "" {
+			continue
+		}
 		best := backgroundSeen{Profile: profile, Session: session}
 		depth := -1
-		for _, ws := range all {
-			path, key, d := backgroundLocation(ws, session.CWD)
+		for j, ws := range all {
+			path, key, d := matchBackgroundLocation(realCWDs[i], wsRoots[j])
 			if key != "" && d > depth {
 				depth, best.WS, best.Workspace, best.Context = d, ws.ID, ws.Name, key
 				best.Session.CWD = path
@@ -514,6 +833,12 @@ func (b *backgroundWatch) place(profile string, list []providers.BackgroundSessi
 	return out
 }
 
+type bgRowKey struct {
+	profile string
+	id      string
+	state   string
+}
+
 // publish keeps each job's At while its state is unchanged and signals the
 // subscribers when anything they show changed.
 func (b *backgroundWatch) publish(stop chan struct{}, rows []backgroundSeen) {
@@ -522,16 +847,22 @@ func (b *backgroundWatch) publish(stop chan struct{}, rows []backgroundSeen) {
 	if b.stop != stop {
 		return // the last subscriber left; this loop is ending
 	}
-	now := time.Now()
-	for i := range rows {
-		rows[i].At = now
+	var prevAt map[bgRowKey]time.Time
+	if len(rows) > 0 && len(b.rows) > 0 {
+		prevAt = make(map[bgRowKey]time.Time, len(b.rows))
 		for _, old := range b.rows {
-			if old.Profile == rows[i].Profile && old.Session.ID == rows[i].Session.ID && old.Session.State == rows[i].Session.State {
-				rows[i].At = old.At
-			}
+			prevAt[bgRowKey{old.Profile, old.Session.ID, old.Session.State}] = old.At
 		}
 	}
-	if reflect.DeepEqual(rows, b.rows) || len(rows) == 0 && len(b.rows) == 0 {
+	now := time.Now()
+	for i := range rows {
+		if at, ok := prevAt[bgRowKey{rows[i].Profile, rows[i].Session.ID, rows[i].Session.State}]; ok {
+			rows[i].At = at
+		} else {
+			rows[i].At = now
+		}
+	}
+	if slices.Equal(rows, b.rows) {
 		return
 	}
 	b.rows = rows

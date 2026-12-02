@@ -236,34 +236,198 @@ func conditionResolved(it *terminalWake, outcome string, now time.Time) {
 	it.Status, it.NotBefore, it.Reason = "pending", now.UTC(), ""
 }
 
-func (h *terminalWakes) advanceConditions(now time.Time) {
-	h.writeMu.Lock()
-	defer h.writeMu.Unlock()
-	items, err := h.snapshot()
+func conditionTargetReplaced(c wakeCondition, info ptyd.Info, start string, identity terminalAgentIdentity) bool {
+	return info.WS != c.Workspace || !info.Created.Equal(c.Created) ||
+		(info.Alive && (info.PID != c.PID || c.Start != "" && start != "" && start != c.Start)) ||
+		(info.Alive && c.Agent.Valid() && !c.Agent.Matches(identity))
+}
+
+func (h *terminalWakes) advanceConditions(now time.Time) []terminalWake {
+	h.mu.Lock()
+	idle := h.loadErr != nil || len(h.items) == 0 || !h.hasPendingCondition
+	h.mu.Unlock()
+	if idle {
+		return nil
+	}
+
+	h.advanceMu.Lock()
+	defer h.advanceMu.Unlock()
+
+	snap, err := h.snapshot()
 	if err != nil {
-		return
+		return nil
 	}
-	// One target read/state reconstruction per pass, shared by all its waits.
-	type observed struct {
-		info     ptyd.Info
+
+	// Phase 1 (under advanceMu only, zero writeMu hold): deduplicate source and
+	// target probes across all pending condition wakes in snap.
+	type termWSKey struct {
+		terminal  string
+		workspace string
+	}
+	type sourceProbe struct {
+		alive    bool
+		ws       string
 		identity terminalAgentIdentity
-		start    string
-		idle     bool
-		err      error
-		text     *conditionReplay
-		textErr  error
 	}
-	targets := map[string]observed{}
-	textFrom := map[string]int64{}
-	for _, it := range items {
-		c := it.Condition
-		if it.Source == conditionSource && it.Status == "observing" && c.Kind == "text" {
-			if from, ok := textFrom[c.Terminal]; !ok || c.Offset < from {
-				textFrom[c.Terminal] = c.Offset
+	type observedTarget struct {
+		info           ptyd.Info
+		identity       terminalAgentIdentity
+		start          string
+		idle           bool
+		idleProbed     bool
+		identityProbed bool
+		err            error
+		text           *conditionReplay
+		textErr        error
+		textFrom       int64
+	}
+
+	var sources map[termWSKey]sourceProbe
+	hasPendingCond := false
+	for i := range snap {
+		it := &snap[i]
+		if it.Source != conditionSource || !conditionPending(*it) {
+			continue
+		}
+		hasPendingCond = true
+		// Never evaluate "dispatching" outside writeMu; only check TTL and
+		// immutable content digest here to avoid unnecessary probes.
+		if !it.Condition.ResolvedAt.IsZero() && !now.Before(it.Condition.ResolvedAt.Add(terminalWakeHistoryTTL)) {
+			continue
+		}
+		if it.Condition.Content != conditionContent(*it) {
+			continue
+		}
+		sk := termWSKey{terminal: it.Terminal, workspace: it.Condition.Workspace}
+		if sources == nil {
+			sources = map[termWSKey]sourceProbe{}
+		}
+		if _, ok := sources[sk]; !ok {
+			var sp sourceProbe
+			if info, err := h.s.PTY.Get(sk.terminal); err == nil && info.Alive {
+				info = h.s.resolveExternalTerminal(info, sk.workspace)
+				sp = sourceProbe{
+					alive:    true,
+					ws:       info.WS,
+					identity: h.s.conditionIdentity(info),
+				}
 			}
+			sources[sk] = sp
 		}
 	}
-	changed := map[string]bool{}
+	if !hasPendingCond {
+		return snap
+	}
+
+	sourceValid := func(sp sourceProbe, it terminalWake) bool {
+		return sp.alive && sp.ws == it.Condition.Workspace && it.Origin.Matches(sp.identity)
+	}
+
+	var (
+		needTarget   map[termWSKey]bool
+		needIdle     map[termWSKey]bool
+		needIdentity map[termWSKey]bool
+		textFrom     map[termWSKey]int64
+		textConds    map[termWSKey][]wakeCondition
+	)
+	for i := range snap {
+		it := &snap[i]
+		if it.Source != conditionSource || it.Status != "observing" {
+			continue
+		}
+		if !it.Condition.ResolvedAt.IsZero() && !now.Before(it.Condition.ResolvedAt.Add(terminalWakeHistoryTTL)) {
+			continue
+		}
+		if it.Condition.Content != conditionContent(*it) {
+			continue
+		}
+		sk := termWSKey{terminal: it.Terminal, workspace: it.Condition.Workspace}
+		if !sourceValid(sources[sk], *it) {
+			continue
+		}
+		if !now.Before(it.Condition.Deadline) {
+			continue
+		}
+		c := it.Condition
+		tk := termWSKey{terminal: c.Terminal, workspace: c.Workspace}
+		if needTarget == nil {
+			needTarget = map[termWSKey]bool{}
+		}
+		needTarget[tk] = true
+		if c.Kind == "idle" {
+			if needIdle == nil {
+				needIdle = map[termWSKey]bool{}
+			}
+			needIdle[tk] = true
+		}
+		if c.Kind == "idle" || c.Agent.Valid() {
+			if needIdentity == nil {
+				needIdentity = map[termWSKey]bool{}
+			}
+			needIdentity[tk] = true
+		}
+		if c.Kind == "text" {
+			if textFrom == nil {
+				textFrom = map[termWSKey]int64{}
+				textConds = map[termWSKey][]wakeCondition{}
+			}
+			if from, ok := textFrom[tk]; !ok || c.Offset < from {
+				textFrom[tk] = c.Offset
+			}
+			textConds[tk] = append(textConds[tk], c)
+		}
+	}
+
+	var targets map[termWSKey]observedTarget
+	if len(needTarget) > 0 {
+		targets = make(map[termWSKey]observedTarget, len(needTarget))
+		for tk := range needTarget {
+			o := observedTarget{
+				idleProbed:     needIdle[tk],
+				identityProbed: needIdentity[tk],
+			}
+			o.info, o.err = h.s.PTY.Get(tk.terminal)
+			if o.err == nil {
+				o.info = h.s.resolveExternalTerminal(o.info, tk.workspace)
+				if o.info.Alive {
+					o.start = providers.ProcessStart(o.info.PID)
+					if o.identityProbed {
+						o.identity = h.s.conditionIdentity(o.info)
+					}
+					if o.idleProbed && o.identity.Valid() {
+						v := h.s.terminalView(o.info)
+						st, idle, _ := terminalIdle(v)
+						o.idle = idle && st != "waiting" && st != "error" && (v.Agent == nil || v.Agent.Ask == nil && v.Agent.View.State == state.Done) && (v.Unmanaged == nil || v.Unmanaged.Ask == nil)
+					}
+				}
+				if from, ok := textFrom[tk]; ok {
+					needReplay := false
+					for _, c := range textConds[tk] {
+						if !conditionTargetReplaced(c, o.info, o.start, o.identity) {
+							needReplay = true
+							break
+						}
+					}
+					if needReplay {
+						r, rerr := h.s.readConditionReplay(tk.terminal, from, readMaxBytes)
+						o.text, o.textErr, o.textFrom = &r, rerr, from
+					}
+				}
+			}
+			targets[tk] = o
+		}
+	}
+
+	// Phase 2 (under writeMu only, zero blocking IPC/OS calls): apply probed
+	// results against the latest committed snapshot.
+	h.writeMu.Lock()
+	items, err := h.snapshot()
+	if err != nil {
+		h.writeMu.Unlock()
+		return nil
+	}
+	var changed map[string]bool
+	skippedUnprobed := false
 	for i := range items {
 		it := &items[i]
 		if it.Source != conditionSource || !conditionPending(*it) {
@@ -278,79 +442,88 @@ func (h *terminalWakes) advanceConditions(now time.Time) {
 		case it.Condition.Content != conditionContent(*it):
 			it.Status, it.FinishedAt, it.Reason = "cancelled", now.UTC(), errConditionContent.Error()
 			it.Condition.Context = ""
-		case h.s.conditionSource(*it, false) != nil:
-			it.Status, it.FinishedAt, it.Reason = "discarded", now.UTC(), errWakeOrigin.Error()
-		case it.Status != "observing":
-		case !now.Before(it.Condition.Deadline):
-			conditionResolved(it, "timeout", now)
 		default:
-			c := it.Condition
-			o, ok := targets[c.Terminal]
+			sk := termWSKey{terminal: it.Terminal, workspace: it.Condition.Workspace}
+			sp, ok := sources[sk]
 			if !ok {
-				o.info, o.err = h.s.PTY.Get(c.Terminal)
-				if o.err == nil {
-					o.info = h.s.resolveExternalTerminal(o.info, c.Workspace)
-					if o.info.Alive {
-						o.identity = h.s.conditionIdentity(o.info)
-						o.start = providers.ProcessStart(o.info.PID)
-					}
-					if o.info.Alive && o.identity.Valid() {
-						v := h.s.terminalView(o.info)
-						st, idle, _ := terminalIdle(v)
-						o.idle = idle && st != "waiting" && st != "error" && (v.Agent == nil || v.Agent.Ask == nil && v.Agent.View.State == state.Done) && (v.Unmanaged == nil || v.Unmanaged.Ask == nil)
-					}
-				}
-				targets[c.Terminal] = o
+				skippedUnprobed = true
+				continue
 			}
 			switch {
-			case o.err != nil:
-				if ptyd.NotFound(o.err) {
-					conditionResolved(it, "removed", now)
-				} // transient reads remain bounded by deadline
-			case o.info.WS != c.Workspace || !o.info.Created.Equal(c.Created) || (o.info.Alive && (o.info.PID != c.PID || c.Start != "" && o.start != "" && o.start != c.Start)) || o.info.Alive && c.Agent.Valid() && !c.Agent.Matches(o.identity):
-				conditionResolved(it, "replaced", now)
-			case c.Kind == "text":
-				if o.text == nil {
-					r, err := h.s.readConditionReplay(c.Terminal, textFrom[c.Terminal], readMaxBytes)
-					o.text, o.textErr = &r, err
-					targets[c.Terminal] = o
+			case !sourceValid(sp, *it):
+				it.Status, it.FinishedAt, it.Reason = "discarded", now.UTC(), errWakeOrigin.Error()
+			case it.Status != "observing":
+			case !now.Before(it.Condition.Deadline):
+				conditionResolved(it, "timeout", now)
+			default:
+				c := it.Condition
+				tk := termWSKey{terminal: c.Terminal, workspace: c.Workspace}
+				o, ok := targets[tk]
+				if !ok || (c.Kind == "idle" && !o.idleProbed) || ((c.Kind == "idle" || c.Agent.Valid()) && !o.identityProbed) {
+					skippedUnprobed = true
+					continue
 				}
-				if errors.Is(o.textErr, errConditionGap) {
-					conditionResolved(it, "gap", now)
-				} else if o.textErr == nil {
-					if outcome := scanConditionText(&it.Condition, *o.text, now); outcome != "" {
-						conditionResolved(it, outcome, now)
-					} else if !o.info.Alive && !o.text.more {
+				switch {
+				case o.err != nil:
+					if ptyd.NotFound(o.err) {
+						conditionResolved(it, "removed", now)
+					} // transient reads remain bounded by deadline
+				case conditionTargetReplaced(c, o.info, o.start, o.identity):
+					conditionResolved(it, "replaced", now)
+				case c.Kind == "text":
+					if o.text == nil || c.Offset < o.textFrom {
+						skippedUnprobed = true
+						continue
+					}
+					if errors.Is(o.textErr, errConditionGap) {
+						conditionResolved(it, "gap", now)
+					} else if o.textErr == nil {
+						if outcome := scanConditionText(&it.Condition, *o.text, now); outcome != "" {
+							conditionResolved(it, outcome, now)
+						} else if !o.info.Alive && !o.text.more {
+							conditionResolved(it, "exited", now)
+						}
+					}
+				case !o.info.Alive:
+					if c.Kind == "exit" {
+						conditionResolved(it, "met", now)
+					} else {
 						conditionResolved(it, "exited", now)
 					}
-				}
-			case !o.info.Alive:
-				if c.Kind == "exit" {
+				case c.Kind == "idle" && o.idle:
 					conditionResolved(it, "met", now)
-				} else {
-					conditionResolved(it, "exited", now)
 				}
-			case c.Kind == "idle" && o.idle:
-				conditionResolved(it, "met", now)
 			}
 		}
-		if it.Status == "observing" {
-			it.Condition.Content = conditionContent(*it)
-		}
 		if *it != before {
+			if it.Status == "observing" {
+				it.Condition.Content = conditionContent(*it)
+			}
+			if changed == nil {
+				changed = map[string]bool{}
+			}
 			changed[it.Terminal] = true
 		}
 	}
-	if len(changed) == 0 {
-		return
+	var out []terminalWake
+	if len(changed) > 0 {
+		if err := h.save(items, now); err != nil {
+			log.Printf("condition wakes: %v", err)
+			changed = nil
+		}
+		out, _ = h.snapshot()
+	} else {
+		out = items
 	}
-	if err := h.save(items, now); err != nil {
-		log.Printf("condition wakes: %v", err)
-		return
-	}
+	h.writeMu.Unlock()
+
 	for id := range changed {
 		h.changed(id)
 	}
+	if skippedUnprobed && h.s != nil && h.s.conditions != nil {
+		h.s.conditions.kick()
+	}
+	return out
 }
 
 func conditionMessage(it terminalWake) string {
@@ -376,6 +549,7 @@ func (c *conditionHub) kick() {
 }
 func (c *conditionHub) loop() {
 	streams := map[string]*conditionOutput{}
+	watched := map[string]struct{}{}
 	var events <-chan ptyd.Event
 	var stopPTY context.CancelFunc
 	var stopAgents func()
@@ -392,18 +566,21 @@ func (c *conditionHub) loop() {
 		}
 	}()
 	for {
-		c.s.wakes.advanceConditions(time.Now())
-		items, _ := c.s.wakes.snapshot()
+		items := c.s.wakes.advanceConditions(time.Now())
 		c.syncText(items, streams)
-		observing := false
+		hasPending, observing := false, false
+		clear(watched)
 		var next time.Time
 		for _, it := range items {
 			if it.Source != conditionSource || !conditionPending(it) {
 				continue
 			}
+			hasPending = true
+			watched[it.Terminal] = struct{}{}
 			at := it.Condition.ResolvedAt.Add(terminalWakeHistoryTTL)
 			if it.Status == "observing" {
 				observing = true
+				watched[it.Condition.Terminal] = struct{}{}
 				at = it.Condition.Deadline
 			}
 			if next.IsZero() || at.Before(next) {
@@ -455,25 +632,42 @@ func (c *conditionHub) loop() {
 			timer = time.NewTimer(d)
 			alarm = timer.C
 		}
-		select {
-		case <-c.s.ctx.Done():
-			if timer != nil {
-				timer.Stop()
-			}
-			return
-		case <-c.kickCh:
-		case ev, ok := <-events:
-			if !ok {
-				if stopPTY != nil {
-					stopPTY()
+	wait:
+		for {
+			select {
+			case <-c.s.ctx.Done():
+				if timer != nil {
+					timer.Stop()
 				}
-				stopPTY = nil
-				events = nil
-				subRetryAfter = time.Now().Add(250 * time.Millisecond)
-			} else if ev.Type == "title" && ev.Source == "herdr-app" {
-				c.s.applyHerdrAppTitleEvent(ev)
+				return
+			case <-c.kickCh:
+				break wait
+			case ev, ok := <-events:
+				if !ok {
+					if stopPTY != nil {
+						stopPTY()
+					}
+					stopPTY = nil
+					events = nil
+					subRetryAfter = time.Now().Add(250 * time.Millisecond)
+					break wait
+				}
+				if ev.Type == "title" && ev.Source == "herdr-app" {
+					c.s.applyHerdrAppTitleEvent(ev)
+					continue
+				}
+				if !hasPending {
+					continue
+				}
+				if ev.ID != "" {
+					if _, ok := watched[ev.ID]; !ok {
+						continue
+					}
+				}
+				break wait
+			case <-alarm:
+				break wait
 			}
-		case <-alarm:
 		}
 		if timer != nil {
 			timer.Stop()

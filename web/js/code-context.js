@@ -1,5 +1,5 @@
 import { activeHostID } from './host-client.js';
-import { h, icon, bus, basename, cliLabel, soon, asset } from './util.js';
+import { h, icon, bus, basename, cliLabel, soon, asset, ensureStylesheet } from './util.js';
 import { apiFor } from './api.js';
 import { app } from './state.js';
 import { toast, toastError, contextMenu } from './ui.js';
@@ -10,8 +10,6 @@ import { onBridge } from './vsbridge.js';
 import { CodeContexts, contextReference, matchesCodeSelection, hasRealSelection, MAX_CODE_CONTEXTS, needsCodeText } from './code-context-model.js';
 import { codeMention } from './linkage.js';
 import { grantPageTo } from './browser-page-grant.js';
-
-if (!document.querySelector('link[data-loom="code-context"]')) document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/code-context.css'), dataset: { loom: 'code-context' } }));
 
 const contexts = new CodeContexts();
 const updates = new Map(), adopted = new Map(), busy = new Map();
@@ -84,6 +82,7 @@ export async function stageCodeContext(msg, explicit = false) {
   const stamp = source, key = JSON.stringify([ws, source.tabID]);
   updates.set(key, stamp);
   if (!msg.path) { contexts.invalidate(ws); renderCodeContexts(); return; }
+  ensureStylesheet('code-context', asset('/css/code-context.css'));
   const bound = !explicit && contexts.bound(source, msg);
   const p = bound ? paneOf(bound.terminal) : codeReferenceTarget();
   if (!validPane(p)) { if (!bound) { contexts.invalidate(ws); renderCodeContexts(); } return; }
@@ -160,6 +159,7 @@ export async function preparePins(pins) {
 export function addQuote(termId, quote) {
   const p = paneOf(termId);
   if (!validPane(p)) { toast('引用要放进一个可见的 Agent 输入框', 'warn'); return false; }
+  ensureStylesheet('code-context', asset('/css/code-context.css'));
   if (!contexts.addQuote(scopeOf(p), quote)) { toast(`一条消息最多带 ${MAX_CODE_CONTEXTS} 段引用，先发送或删掉一些`, 'warn'); return false; }
   ensureComposer?.(termId);
   renderCodeContexts();
@@ -321,6 +321,7 @@ export function renderCodeContexts() {
     const p = paneOf(list[0]?.terminal);
     if (!p?.agent || p.agent.run !== list[0].run || p.ws !== list[0].ws || p.ctx !== list[0].context || p.info.alive === false) contexts.pins.delete(key);
   }
+  if (contexts.entries.size || contexts.pins.size) ensureStylesheet('code-context', asset('/css/code-context.css'));
   for (const p of allPanes()) {
     if (p.kind !== 'terminal') continue;
     const entry = codeContextFor(p.id);

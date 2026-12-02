@@ -106,10 +106,13 @@ type Server struct {
 	ledgerDispatchMu sync.Mutex                                                   // one selection's start + association, not a task queue
 	startLedgerTask  func(providers.TaskSpec, string) (providers.TaskMeta, error) // nil: native task engine
 	wsDeleteMu       sync.Mutex                                                   // one workspace deletion or restore at a time
+	taskLocks        keyedLocks                                                   // per-project/name/repo task locks (tasks.go)
+	retiredMu        sync.Mutex                                                   // serializes retired task name file access (tasks.go)
 	tasks            taskIndex                                                    // GET /api/tasks record cache
 	races            raceWatch                                                    // FT56-03: race settle state for /api/attention
 	taskAgents       providers.TaskAgents                                         // task.stuck transcripts (FT129-02)
 	quickFiles       quickListCache                                               // mode=quick file lists, per workspace root
+	completeCache    completeListCache                                            // @ autocomplete file lists, bounded short-TTL cache
 	uploadSweeper    sync.Once
 	StartupWarnings  []statefile.Warning
 	// RaceUsage reads a race member's session usage (FT56-04); nil leaves
@@ -272,6 +275,7 @@ type Server struct {
 	gitCache   *gitStatusCache
 	agents     *agentHub
 	bgWatch    *backgroundWatch // FT149-02 host-wide Claude --bg jobs (background.go)
+	bgFeed     *backgroundHub   // shared per-profile background feed pollers (background.go)
 	queue      *queueHub        // v1.22 #6 message queue (queue.go)
 	conditions *conditionHub
 	wakes      *terminalWakes // host-local deferred messages to hand-started CLIs
@@ -541,6 +545,7 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 	s.sessionSearchSlots = make(chan struct{}, 2)
 	s.agents = newAgentHub(s)
 	s.bgWatch = newBackgroundWatch(s)
+	s.bgFeed = newBackgroundHub(s)
 	unreload, unlock := statefile.OnTextRewritten(s.agents.reloadManifests), statefile.LockText("run-manifest", s.agents.lockManifest)
 	s.untext = func() { unreload(); unlock() }
 	s.continues = newContinueEngine(s)

@@ -232,3 +232,87 @@ test('F1: a canceled explicit refresh waits behind a completed search and preser
   assert.equal(trees(f).length, 3, 'the successful resumed read clears the pending intent even under a search');
   assert.deepEqual(rows(f).map(row => row.dataset.path), ['/fixture/repo-a/current.txt']);
 });
+
+test('PERF-03: refreshFiles does not duplicate tree paints on fetch or cache hit', async () => {
+  const f = await fixture();
+  let paints = 0;
+  const orig = f.list.replaceChildren.bind(f.list);
+  f.list.replaceChildren = (...nodes) => {
+    if (nodes.length) paints++;
+    return orig(...nodes);
+  };
+  f.explorer.renderFiles();
+  assert.equal(paints, 1, 'initial loading state paints once');
+  trees(f)[0].resolve({ items: [entry('/fixture/repo-a/a.txt')] });
+  await flush();
+  assert.equal(paints, 2, 'completed root fetch paints once in finally, with no post-await duplicate');
+  // Switching search mode with empty query calls refreshFiles() on a cached root.
+  f.root.querySelector('.files-mode').querySelectorAll('button')[1].click();
+  await flush();
+  assert.equal(paints, 3, 'cached refreshFiles paints once, with no post-await duplicate');
+});
+
+test('PERF-03: multi-level files-reveal paints the tree once after all directories resolve', async () => {
+  const f = await fixture();
+  await initialTree(f, [entry('/fixture/repo-a/a', { dir: true })]);
+  let treePaints = 0;
+  const orig = f.list.replaceChildren.bind(f.list);
+  f.list.replaceChildren = (...nodes) => {
+    if (nodes.length) treePaints++;
+    return orig(...nodes);
+  };
+  const target = '/fixture/repo-a/a/b/c.txt';
+  f.bus.emit('files-reveal', { hostID: 'host-a', ws: 'ws-a', ctx: f.app.ui.ctx, path: target });
+  // root read
+  trees(f).at(-1).resolve({ items: [entry('/fixture/repo-a/a', { dir: true })] });
+  await flush();
+  assert.equal(treePaints, 0, 'root read during files-reveal does not paint yet');
+  // /a read
+  trees(f).at(-1).resolve({ items: [entry('/fixture/repo-a/a/b', { dir: true })] });
+  await flush();
+  assert.equal(treePaints, 0, 'intermediate directory /a does not paint yet');
+  // /a/b read
+  trees(f).at(-1).resolve({ items: [entry(target)] });
+  await flush();
+  assert.equal(treePaints, 0, 'intermediate directory /a/b does not paint yet');
+  // /a/b/c.txt (file segment treated as readDirectory in reveal loop)
+  trees(f).at(-1).resolve({ items: [] });
+  await flush();
+  assert.equal(treePaints, 1, 'files-reveal paints the tree exactly once at the end');
+  const leaf = f.list.querySelector(`[data-path="${target}"]`);
+  assert.ok(leaf);
+  assert.equal(leaf.scrolledIntoView, true);
+});
+
+test('PERF-03: renderFiles caches rootSelect options and handles empty roots on first render', async () => {
+  const f = await fixture();
+  const select = f.root.querySelector('.files-root');
+  let rebuilds = 0;
+  const orig = select.replaceChildren.bind(select);
+  select.replaceChildren = (...nodes) => { rebuilds++; return orig(...nodes); };
+
+  f.explorer.renderFiles();
+  assert.equal(rebuilds, 1);
+  for (let i = 0; i < 5; i++) f.explorer.renderFiles();
+  assert.equal(rebuilds, 1, 'unchanged roots do not rebuild rootSelect options');
+
+  f.app.ws.roots.push({ path: '/fixture/repo-b' });
+  f.app.ws.tasks = [{ name: 'both', roots: ['/fixture/repo-a', '/fixture/repo-b'] }];
+  f.app.ui.ctx = 'task:both';
+  f.explorer.renderFiles();
+  assert.equal(rebuilds, 2, 'changed roots rebuild rootSelect options once');
+  assert.equal(select.querySelectorAll('option').length, 2);
+
+  // Empty roots on a fresh explorer still clears rootSelect (lastRootsKey initialized to null).
+  const fEmpty = await fixture();
+  const emptySelect = fEmpty.root.querySelector('.files-root');
+  let emptyRebuilds = 0;
+  const origEmpty = emptySelect.replaceChildren.bind(emptySelect);
+  emptySelect.replaceChildren = (...nodes) => { emptyRebuilds++; return origEmpty(...nodes); };
+  fEmpty.app.ws.roots = [];
+  fEmpty.app.ui.ctx = null;
+  fEmpty.explorer.renderFiles();
+  assert.equal(emptyRebuilds, 1);
+  fEmpty.explorer.renderFiles();
+  assert.equal(emptyRebuilds, 1);
+});

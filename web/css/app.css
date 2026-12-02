@@ -358,7 +358,8 @@ textarea.text.leave-text { box-sizing: border-box; width: calc(100% - 22px); hei
 .ws-card > .agent-sublist { display: flex; flex-direction: column; gap: 1px; margin: 1px 2px 3px calc(29px + var(--lineage-depth, 0) * 12px); padding-left: 8px; border-left: 1px solid color-mix(in srgb, var(--border) 90%, transparent); }
 .ws-card > .agent-sublist:last-child { margin-bottom: 2px; }
 .ws-card > .agent-sublist + .t-row.agent-row { margin-top: 2px; }
-.subagent-row { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; min-height: 22px; height: auto; padding: 1px 4px 1px calc(4px + var(--sub-indent, 0) * 10px); border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--muted-foreground); font: var(--fs-xs)/max(15px, 1.4em) var(--app-font-family); text-align: left; cursor: default; user-select: none; }
+.subagent-row { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; min-height: 22px; height: auto; padding: 1px 4px 1px calc(4px + var(--sub-indent, 0) * 10px); border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--muted-foreground); font: var(--fs-xs)/max(15px, 1.4em) var(--app-font-family); text-align: left; cursor: pointer; user-select: none; }
+.subagent-row:hover { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--foreground); }
 .subagent-row > .st { flex: none; align-self: center; }
 .subagent-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .subagent-desc { color: var(--muted-foreground); }

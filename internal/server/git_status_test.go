@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -670,4 +671,556 @@ func TestGitAbortBacksUpUnrelatedStagedChanges(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(real, "notes.txt")); string(b) != "keep\nnote\n" || git(t, real, "status", "--porcelain") != "M notes.txt" {
 		t.Fatalf("restored notes.txt %q, status %q", b, git(t, real, "status", "--porcelain"))
 	}
+}
+
+func TestGitStatusParseConfigUpstreamsSplitAndOverrides(t *testing.T) {
+	cfg := strings.Join([]string{
+		"# comment",
+		"; semicolon comment",
+		`[core]`,
+		"\tbare = false",
+		`[branch "main"]`,
+		"\tremote = origin",
+		"\tmerge = refs/heads/main",
+		`[branch "split"]`,
+		"\tremote = origin",
+		`[remote "origin"]`,
+		"\turl = https://example.com/repo.git",
+		`[branch "split"]`,
+		"\tmerge = refs/heads/split-target",
+		`[branch "override"]`,
+		"\tremote = origin",
+		"\tmerge = refs/heads/old",
+		`[branch "override"]`,
+		"\tremote = upstream",
+		"\tmerge = refs/heads/new",
+		`[branch "cleared"]`,
+		"\tremote = origin",
+		"\tmerge = refs/heads/cleared",
+		`[branch "cleared"]`,
+		"\tremote = ",
+		`[branch "local"]`,
+		"\tremote = .",
+		"\tmerge = refs/heads/base",
+		`[BRANCH "upper"]`,
+		"\tremote = origin",
+		"\tmerge = refs/heads/upper",
+		`[branch "nonhead"]`,
+		"\tremote = origin",
+		"\tmerge = refs/tags/v1",
+		"",
+	}, "\n")
+
+	got := parseConfigUpstreams([]byte(cfg))
+	want := map[string]string{
+		"main":     "refs/remotes/origin/main",
+		"split":    "refs/remotes/origin/split-target",
+		"override": "refs/remotes/upstream/new",
+		"local":    "refs/heads/base",
+		"upper":    "refs/remotes/origin/upper",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("parseConfigUpstreams len=%d got=%v want=%v", len(got), got, want)
+	}
+	for k, w := range want {
+		if got[k] != w {
+			t.Errorf("branch %q = %q, want %q", k, got[k], w)
+		}
+	}
+	if _, ok := got["cleared"]; ok {
+		t.Fatalf("cleared branch should have no upstream: %v", got)
+	}
+	if _, ok := got["nonhead"]; ok {
+		t.Fatalf("non-refs/heads merge with non-local remote should have no upstream: %v", got)
+	}
+}
+
+// Shared-commonDir sibling worktrees share one parsed config entry, coalesce
+// concurrent cold reads via configFlights, and match stateless stampOf.
+func TestGitStatusStampSharedCommonDirWorktreesAndCoalescing(t *testing.T) {
+	base := t.TempDir()
+	mainDir := filepath.Join(base, "main")
+	if err := os.MkdirAll(mainDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, mainDir, "init", "-q", "-b", "main")
+	gitIn(t, mainDir, "commit", "-q", "--allow-empty", "-m", "init")
+
+	worktrees := []string{mainDir}
+	branches := []string{"main"}
+	for _, br := range []string{"feat1", "feat2", "feat3"} {
+		wt := filepath.Join(base, br)
+		gitIn(t, mainDir, "worktree", "add", "-q", "-b", br, wt)
+		worktrees = append(worktrees, wt)
+		branches = append(branches, br)
+	}
+
+	commonDir := filepath.Join(mainDir, ".git")
+	var cfgBuf strings.Builder
+	cfgBuf.WriteString("[core]\n\trepositoryformatversion = 0\n")
+	for _, br := range branches {
+		fmt.Fprintf(&cfgBuf, "[branch %q]\n\tremote = origin\n\tmerge = refs/heads/%s\n", br, br)
+		upPath := filepath.Join(commonDir, "refs", "remotes", "origin", br)
+		if err := os.MkdirAll(filepath.Dir(upPath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(upPath, []byte("0123456789abcdef0123456789abcdef01234567\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(commonDir, "config"), []byte(cfgBuf.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	c := newGitStatusCache()
+	// Hammer all sibling worktrees concurrently on a cold cache.
+	var wg sync.WaitGroup
+	stamps := make([]gitStamp, len(worktrees))
+	for i, wt := range worktrees {
+		wg.Add(1)
+		go func(i int, wt string) {
+			defer wg.Done()
+			stamps[i] = c.stampOf(wt)
+		}(i, wt)
+	}
+	wg.Wait()
+
+	for i, wt := range worktrees {
+		want := stampOf(wt)
+		if stamps[i] != want {
+			t.Fatalf("wt %s stamp mismatch:\ngot:  %+v\nwant: %+v", wt, stamps[i], want)
+		}
+		if !stamps[i].known || !stamps[i].upstream.ok {
+			t.Fatalf("wt %s missing upstream stamp: %+v", wt, stamps[i])
+		}
+		// Warm hit must return identical stamp.
+		if warm := c.stampOf(wt); warm != want {
+			t.Fatalf("wt %s warm stamp mismatch: %+v != %+v", wt, warm, want)
+		}
+	}
+
+	c.mu.Lock()
+	cfgCount := len(c.configs)
+	flightCount := len(c.configFlights)
+	c.mu.Unlock()
+	if cfgCount != 1 || flightCount != 0 {
+		t.Fatalf("shared commonDir should keep 1 config entry and 0 active flights: configs=%d flights=%d", cfgCount, flightCount)
+	}
+
+	// Deterministic coalescing check: waiters join an in-flight config read for
+	// the same commonDir + stamp and wake up with its parsed map.
+	c2 := newGitStatusCache()
+	cfgStamp := statStamp(filepath.Join(commonDir, "config"))
+	flight := &gitConfigFlight{done: make(chan struct{}), stamp: cfgStamp}
+	c2.mu.Lock()
+	c2.configFlights[commonDir] = flight
+	c2.mu.Unlock()
+
+	results := make(chan string, 4)
+	for _, br := range branches {
+		go func(br string) {
+			up, ok := c2.upstreamRef(commonDir, cfgStamp, br)
+			if !ok {
+				results <- "ERR:" + br
+				return
+			}
+			results <- br + "=" + up
+		}(br)
+	}
+	select {
+	case got := <-results:
+		t.Fatalf("waiter returned before in-flight config read finished: %s", got)
+	case <-time.After(20 * time.Millisecond):
+	}
+	c2.mu.Lock()
+	delete(c2.configFlights, commonDir)
+	flight.upstreams = map[string]string{
+		"main":  "refs/remotes/origin/main",
+		"feat1": "refs/remotes/origin/feat1",
+		"feat2": "refs/remotes/origin/feat2",
+		"feat3": "refs/remotes/origin/feat3",
+	}
+	flight.ok = true
+	close(flight.done)
+	c2.mu.Unlock()
+
+	gotSet := map[string]bool{}
+	for range branches {
+		gotSet[<-results] = true
+	}
+	for _, br := range branches {
+		key := br + "=refs/remotes/origin/" + br
+		if !gotSet[key] {
+			t.Fatalf("missing coalesced result %q in %v", key, gotSet)
+		}
+	}
+}
+
+// Branch switch, config atomic rename (same size & same mtime), and detached HEAD.
+func TestGitStatusStampBranchSwitchAndConfigAtomicRename(t *testing.T) {
+	root := fakeWorkTree(t)
+	gitDir := filepath.Join(root, ".git")
+	// Prepare two branch refs and two upstream refs.
+	for _, p := range []string{
+		filepath.Join(gitDir, "refs", "heads", "main"),
+		filepath.Join(gitDir, "refs", "heads", "dev"),
+		filepath.Join(gitDir, "refs", "remotes", "origin", "a1"),
+		filepath.Join(gitDir, "refs", "remotes", "origin", "b2"),
+		filepath.Join(gitDir, "refs", "remotes", "origin", "dev"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("sha-"+filepath.Base(p)+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfgPath := filepath.Join(gitDir, "config")
+	cfg1 := "[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/a1\n[branch \"dev\"]\n\tremote = origin\n\tmerge = refs/heads/dev\n"
+	cfg2 := "[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/b2\n[branch \"dev\"]\n\tremote = origin\n\tmerge = refs/heads/dev\n"
+	if len(cfg1) != len(cfg2) {
+		t.Fatalf("test setup error: cfg lengths differ (%d vs %d)", len(cfg1), len(cfg2))
+	}
+	if err := os.WriteFile(cfgPath, []byte(cfg1), 0644); err != nil {
+		t.Fatal(err)
+	}
+	fixedTime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := os.Chtimes(cfgPath, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+
+	c := newGitStatusCache()
+	stMainA1 := c.stampOf(root)
+	if stMainA1 != stampOf(root) || !stMainA1.upstream.ok {
+		t.Fatalf("initial stamp: %+v", stMainA1)
+	}
+	if stMainA1.upstream != statStamp(filepath.Join(gitDir, "refs", "remotes", "origin", "a1")) {
+		t.Fatalf("expected upstream a1, got %+v", stMainA1.upstream)
+	}
+
+	// Atomic rename of config with the EXACT SAME size and EXACT SAME mtime
+	// (different inode/ctime) must invalidate config cache and pick up b2.
+	tmpCfg := filepath.Join(gitDir, "config.tmp")
+	if err := os.WriteFile(tmpCfg, []byte(cfg2), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmpCfg, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpCfg, cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	stMainB2 := c.stampOf(root)
+	if stMainB2 == stMainA1 {
+		t.Fatal("atomic config rename with identical size & mtime did not change stamp")
+	}
+	if stMainB2.upstream != statStamp(filepath.Join(gitDir, "refs", "remotes", "origin", "b2")) {
+		t.Fatalf("expected upstream b2 after config rename, got %+v", stMainB2.upstream)
+	}
+
+	// Branch switch to dev updates headRef and upstream from the warm config cache.
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/dev\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	stDev := c.stampOf(root)
+	if stDev != stampOf(root) {
+		t.Fatalf("after branch switch:\ngot:  %+v\nwant: %+v", stDev, stampOf(root))
+	}
+	if stDev.upstream != statStamp(filepath.Join(gitDir, "refs", "remotes", "origin", "dev")) {
+		t.Fatalf("expected upstream dev after branch switch, got %+v", stDev.upstream)
+	}
+
+	// Switch to detached HEAD clears branchRef and upstream.
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("0123456789abcdef0123456789abcdef01234567\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	stDetached := c.stampOf(root)
+	if stDetached != stampOf(root) || stDetached.branchRef.ok || stDetached.upstream.ok {
+		t.Fatalf("detached HEAD stamp: %+v", stDetached)
+	}
+}
+
+// Retargeting a .git symlink (both symlink-to-gitdir-file and symlink-to-dir)
+// must be detected and update cached metadata.
+func TestGitStatusStampDotGitSymlinkRetarget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses symlinks")
+	}
+	t.Run("gitdir file symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		repoA := fakeWorkTree(t)
+		repoB := fakeWorkTree(t)
+		if err := os.WriteFile(filepath.Join(repoB, ".git", "HEAD"), []byte("ref: refs/heads/other\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoB, ".git", "refs", "heads", "other"), []byte("b\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		ptrA := filepath.Join(dir, "ptrA")
+		ptrB := filepath.Join(dir, "ptrB")
+		if err := os.WriteFile(ptrA, []byte("gitdir: "+filepath.Join(repoA, ".git")+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ptrB, []byte("gitdir: "+filepath.Join(repoB, ".git")+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		wt := filepath.Join(dir, "wt")
+		if err := os.MkdirAll(wt, 0755); err != nil {
+			t.Fatal(err)
+		}
+		dotGit := filepath.Join(wt, ".git")
+		if err := os.Symlink(ptrA, dotGit); err != nil {
+			t.Fatal(err)
+		}
+
+		c := newGitStatusCache()
+		stA := c.stampOf(wt)
+		if !stA.known || stA != stampOf(wt) {
+			t.Fatalf("stA: %+v", stA)
+		}
+
+		// Retarget .git symlink atomically from ptrA to ptrB.
+		tmpLink := filepath.Join(wt, ".git.new")
+		if err := os.Symlink(ptrB, tmpLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmpLink, dotGit); err != nil {
+			t.Fatal(err)
+		}
+		stB := c.stampOf(wt)
+		if !stB.known || stB == stA || stB != stampOf(wt) {
+			t.Fatalf("after file-symlink retarget:\nstA=%+v\nstB=%+v\nwant=%+v", stA, stB, stampOf(wt))
+		}
+		c.mu.Lock()
+		gotGitDir := c.roots[wt].meta.gitDir
+		c.mu.Unlock()
+		if gotGitDir != filepath.Join(repoB, ".git") {
+			t.Fatalf("cached gitDir = %q, want %q", gotGitDir, filepath.Join(repoB, ".git"))
+		}
+	})
+
+	t.Run("git directory symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		repoA := fakeWorkTree(t)
+		repoB := fakeWorkTree(t)
+		if err := os.WriteFile(filepath.Join(repoB, ".git", "HEAD"), []byte("ref: refs/heads/dev\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoB, ".git", "refs", "heads", "dev"), []byte("dev\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		wt := filepath.Join(dir, "wt")
+		if err := os.MkdirAll(wt, 0755); err != nil {
+			t.Fatal(err)
+		}
+		dotGit := filepath.Join(wt, ".git")
+		if err := os.Symlink(filepath.Join(repoA, ".git"), dotGit); err != nil {
+			t.Fatal(err)
+		}
+
+		c := newGitStatusCache()
+		stA := c.stampOf(wt)
+		if !stA.known || stA != stampOf(wt) {
+			t.Fatalf("stA: %+v", stA)
+		}
+
+		tmpLink := filepath.Join(wt, ".git.new")
+		if err := os.Symlink(filepath.Join(repoB, ".git"), tmpLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmpLink, dotGit); err != nil {
+			t.Fatal(err)
+		}
+		stB := c.stampOf(wt)
+		if !stB.known || stB == stA || stB != stampOf(wt) {
+			t.Fatalf("after dir-symlink retarget:\nstA=%+v\nstB=%+v\nwant=%+v", stA, stB, stampOf(wt))
+		}
+	})
+}
+
+// Unreadable config or HEAD (chmod 000) must never cache a negative/error result
+// and must recover automatically once permissions are restored.
+func TestGitStatusStampChmod000Recovery(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 000 test requires non-root POSIX user")
+	}
+	root := fakeWorkTree(t)
+	gitDir := filepath.Join(root, ".git")
+	cfgPath := filepath.Join(gitDir, "config")
+	if err := os.WriteFile(cfgPath, []byte("[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	upPath := filepath.Join(gitDir, "refs", "remotes", "origin", "main")
+	if err := os.MkdirAll(filepath.Dir(upPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(upPath, []byte("abc\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(cfgPath, 0644)
+		_ = os.Chmod(filepath.Join(gitDir, "HEAD"), 0644)
+	})
+
+	c := newGitStatusCache()
+	// Make config unreadable before first read.
+	if err := os.Chmod(cfgPath, 0000); err != nil {
+		t.Fatal(err)
+	}
+	stDenied := c.stampOf(root)
+	if !stDenied.known || stDenied.upstream.ok {
+		t.Fatalf("chmod 000 config: expected known=true upstream.ok=false, got %+v", stDenied)
+	}
+	c.mu.Lock()
+	_, cfgCached := c.configs[gitDir]
+	upValid := c.roots[root].meta.upValid
+	c.mu.Unlock()
+	if cfgCached || upValid {
+		t.Fatalf("read error on chmod 000 config was cached: cfgCached=%v upValid=%v", cfgCached, upValid)
+	}
+
+	// Restore read permission: next stampOf must recover upstream.
+	if err := os.Chmod(cfgPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	stRecovered := c.stampOf(root)
+	if !stRecovered.known || !stRecovered.upstream.ok || stRecovered != stampOf(root) {
+		t.Fatalf("after chmod 644 config recovery: got %+v want %+v", stRecovered, stampOf(root))
+	}
+
+	// Same check for HEAD chmod 000 -> chmod 644.
+	headPath := filepath.Join(gitDir, "HEAD")
+	if err := os.Chmod(headPath, 0000); err != nil {
+		t.Fatal(err)
+	}
+	stHeadDenied := c.stampOf(root)
+	if !stHeadDenied.known || stHeadDenied.upstream.ok {
+		t.Fatalf("chmod 000 HEAD: %+v", stHeadDenied)
+	}
+	c.mu.Lock()
+	headValid := c.roots[root].meta.headValid
+	c.mu.Unlock()
+	if headValid {
+		t.Fatal("read error on chmod 000 HEAD was cached")
+	}
+	if err := os.Chmod(headPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	stHeadRecovered := c.stampOf(root)
+	if !stHeadRecovered.known || !stHeadRecovered.upstream.ok || stHeadRecovered != stampOf(root) {
+		t.Fatalf("after chmod 644 HEAD recovery: got %+v want %+v", stHeadRecovered, stampOf(root))
+	}
+}
+
+// invalidate resets only that root's meta; invalidateAll resets all roots' meta,
+// clears configs, and bumps configGen; non-git roots never enter c.roots; config
+// cache stays bounded at maxGitConfigCache; concurrent invalidations are race-free.
+func TestGitStatusStampInvalidateBoundsAndConcurrency(t *testing.T) {
+	c := newGitStatusCache()
+	r1 := fakeWorkTree(t)
+	r2 := fakeWorkTree(t)
+	for _, r := range []string{r1, r2} {
+		if err := os.WriteFile(filepath.Join(r, ".git", "config"), []byte("[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Non-git root must never insert into c.roots inside stampOf.
+	plain := t.TempDir()
+	if st := c.stampOf(plain); st.known {
+		t.Fatalf("non-git root got known stamp: %+v", st)
+	}
+	c.mu.Lock()
+	_, plainInserted := c.roots[plain]
+	c.mu.Unlock()
+	if plainInserted {
+		t.Fatal("non-git root was inserted into c.roots by stampOf")
+	}
+
+	if st := c.stampOf(r1); !st.known {
+		t.Fatal("r1 not known")
+	}
+	if st := c.stampOf(r2); !st.known {
+		t.Fatal("r2 not known")
+	}
+
+	// invalidate(r1) resets r1.meta only.
+	c.invalidate(r1)
+	c.mu.Lock()
+	r1Valid := c.roots[r1].meta.valid
+	r2Valid := c.roots[r2].meta.valid
+	c.mu.Unlock()
+	if r1Valid || !r2Valid {
+		t.Fatalf("invalidate(r1) meta state: r1Valid=%v r2Valid=%v", r1Valid, r2Valid)
+	}
+
+	// invalidateAll resets every root's meta, clears c.configs, and bumps c.configGen.
+	c.mu.Lock()
+	genBefore := c.configGen
+	c.mu.Unlock()
+	c.invalidateAll()
+	c.mu.Lock()
+	r2ValidAfterAll := c.roots[r2].meta.valid
+	cfgLenAfterAll := len(c.configs)
+	genAfterAll := c.configGen
+	c.mu.Unlock()
+	if r2ValidAfterAll || cfgLenAfterAll != 0 || genAfterAll != genBefore+1 {
+		t.Fatalf("invalidateAll state: r2Valid=%v configs=%d gen=%d->%d", r2ValidAfterAll, cfgLenAfterAll, genBefore, genAfterAll)
+	}
+
+	// Config cache stays bounded at maxGitConfigCache.
+	cBound := newGitStatusCache()
+	for i := 0; i < maxGitConfigCache+20; i++ {
+		rt := fakeWorkTree(t)
+		if err := os.WriteFile(filepath.Join(rt, ".git", "config"), []byte("[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if st := cBound.stampOf(rt); !st.known {
+			t.Fatalf("root %d not known", i)
+		}
+	}
+	cBound.mu.Lock()
+	gotConfigs := len(cBound.configs)
+	cBound.mu.Unlock()
+	if gotConfigs > maxGitConfigCache {
+		t.Fatalf("config cache exceeded cap: %d > %d", gotConfigs, maxGitConfigCache)
+	}
+
+	// Concurrent stampOf + invalidate + invalidateAll race test.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for _, r := range []string{r1, r2} {
+		wg.Add(1)
+		go func(root string) {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if st := c.stampOf(root); !st.known {
+						t.Errorf("concurrent stampOf(%s) not known", root)
+						return
+					}
+				}
+			}
+		}(r)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 60; i++ {
+			if i%5 == 0 {
+				c.invalidateAll()
+			} else {
+				c.invalidate(r1)
+			}
+			runtime.Gosched()
+		}
+		close(stop)
+	}()
+	wg.Wait()
 }

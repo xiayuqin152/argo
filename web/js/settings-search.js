@@ -97,11 +97,13 @@ export function settingItems(cats) {
 }
 
 function unmark(root) {
+  const parents = new Set();
   for (const m of root.querySelectorAll('mark.' + MARK)) {
     const parent = m.parentNode;
     m.replaceWith(document.createTextNode(m.textContent));
-    parent.normalize();
+    if (parent) parents.add(parent);
   }
+  for (const parent of parents) parent.normalize();
 }
 function mark(item, words) {
   // A group's own text: rows and nested groups mark themselves.
@@ -174,11 +176,17 @@ export function createSettingsSearch(page, status) {
     if (!words.length) { status.textContent = ''; status.className = 'set-search-status'; return; }
     const cats = page.cats();
     const items = settingItems(cats);
+    const byCat = new Map();
+    for (const it of items) {
+      let list = byCat.get(it.cat);
+      if (!list) { list = []; byCat.set(it.cat, list); }
+      list.push(it);
+    }
     let total = 0, first = null, named = null;
     const counts = new Map();
     for (const c of cats) {
       if (c.tab.hidden) continue;
-      const mine = items.filter((it) => it.cat === c.id);
+      const mine = byCat.get(c.id) || [];
       const hits = mine.filter((it) => matchesAll(words, it.title, it.desc, it.keywords));
       const whole = hits.some((it) => it.kind === 'cat');
       const n = whole ? Math.max(1, mine.filter((it) => it.kind !== 'cat').length) : hits.length;

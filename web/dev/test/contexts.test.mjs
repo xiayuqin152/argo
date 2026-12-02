@@ -313,3 +313,37 @@ test('a view-only external context is labelled 外部 in its detail line', () =>
   assert.equal(item.external, true);
   assert.match(contextDetail(item), /^外部/);
 });
+
+test('buildTree search merges matching tasks and earlier tasks without dropping child-only matches', () => {
+  const roots = [
+    { path: C + '/repos/api/worktrees/old-task', name: 'api · old-task', repo: 'api', kind: 'worktree', worktree: 'old-task', idle: '14d', git: { branch: 'old-branch', dirty: false } },
+    { path: C + '/repos/web/worktrees/old-task', name: 'web · old-task', repo: 'web', kind: 'worktree', worktree: 'old-task', idle: '14d', git: { branch: 'special-ui', dirty: false } },
+  ];
+  const w = { id: 'w2', roots, tasks: [{ name: 'old-task', roots: roots.map((r) => r.path) }] };
+  const plain = buildTree(w, { focus: allFocus(w) });
+  assert.equal(plain.tasks.length, 0);
+  assert.equal(plain.earlier.length, 1);
+  // Query matching only one child of an earlier task brings it into tasks with only that child.
+  const childMatch = buildTree(w, { q: 'special-ui', focus: allFocus(w) });
+  assert.equal(childMatch.earlier.length, 0);
+  assert.equal(childMatch.tasks.length, 1);
+  assert.deepEqual(childMatch.tasks[0].children.map((c) => c.name), ['web']);
+  // Query matching the earlier task name itself keeps all its children.
+  const taskMatch = buildTree(w, { q: 'old-task', focus: allFocus(w) });
+  assert.equal(taskMatch.tasks.length, 1);
+  assert.equal(taskMatch.tasks[0].children.length, 2);
+  // contextRoots handles 0, 1, and multiple roots consistently.
+  const multi = {
+    roots: [{ path: '/r1' }, { path: '/r2' }],
+    tasks: [
+      { name: 'zero', roots: [] },
+      { name: 'one', roots: ['/r1'] },
+      { name: 'one-missing', roots: ['/gone'] },
+      { name: 'two', roots: ['/r1', '/gone', '/r2'] },
+    ],
+  };
+  assert.deepEqual(contextRoots(multi, taskKey('zero')), []);
+  assert.deepEqual(contextRoots(multi, taskKey('one')), ['/r1']);
+  assert.deepEqual(contextRoots(multi, taskKey('one-missing')), []);
+  assert.deepEqual(contextRoots(multi, taskKey('two')), ['/r1', '/r2']);
+});

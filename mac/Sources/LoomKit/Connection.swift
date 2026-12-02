@@ -109,6 +109,7 @@ public enum Health {
     public static func waitDetailed(port: Int, token: String, timeout: TimeInterval = 20,
                                     onAttempt: (@Sendable (Int) -> Void)? = nil) async -> Wait {
         let deadline = Date().addingTimeInterval(timeout)
+        let delaysMs: [UInt64] = [25, 50, 100, 200, 300]
         var result = Wait(info: nil, attempts: 0, lastFailure: nil)
         while Date() < deadline, !Task.isCancelled {
             result.attempts += 1
@@ -120,7 +121,9 @@ public enum Health {
             case .failure(let failure):
                 result.lastFailure = failure.reason
             }
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard Date() < deadline, !Task.isCancelled else { break }
+            let delayMs = delaysMs[min(result.attempts - 1, delaysMs.count - 1)]
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
         }
         return result
     }

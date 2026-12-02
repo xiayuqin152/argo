@@ -187,13 +187,15 @@ try {
   ok(startRec.terminals.find((t) => t.id === t2.id)?.title === '退出前改名', '2 s 窗口内的改动在页面卸载时随布局一起落盘');
   await settled('reload live');
 
-  // 4. Nothing reads the record for display; a planted record is replaced.
+  // 4. N1 step 2: the planted record hydrates the first screen before live
+  // lists settle, and live lists replace both the screen and the stored record.
   const planted = { ...r, terminals: [...r.terminals, { id: 'tPLANTED', context: ctx, cwd: ws.path, pinned: true, title: 'PLANTED_ONLY_IN_SNAPSHOT' }],
     workspaces: r.workspaces.map((w) => ({ ...w, name: 'PLANTED_ONLY_IN_SNAPSHOT' })) };
   await ev(`localStorage.setItem(${JSON.stringify(rec.key)}, ${JSON.stringify(JSON.stringify(planted))})`);
   await reload();
   await settled('planted reload live');
-  ok(!(await ev('__bs.planted')), '启动全程屏幕上从未出现快照里的内容（本步不读快照）');
+  ok(await ev('__bs.planted'), '启动首屏从快照水合了工作区和终端结构（N1 step 2）');
+  ok(await ev("!document.body.innerText.includes('PLANTED_ONLY_IN_SNAPSHOT')"), '实时列表到达后屏幕上的快照占位已被实时数据替换');
   const after = JSON.parse((await record()).raw);
   ok(!after.terminals.some((t) => t.id === 'tPLANTED') && after.workspaces.every((w) => w.name !== 'PLANTED_ONLY_IN_SNAPSHOT'), '实时数据确认后记录被实时结构覆盖');
 

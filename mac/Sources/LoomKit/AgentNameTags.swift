@@ -66,24 +66,44 @@ public enum AgentNameTags {
     /// run → suffix for one host's attention agents, as the 「等你回答」 panel and
     /// the notifications show them next to the title.
     public static func tags(for agents: [AttentionAgent], zone: TimeZone = .current) -> [String: String] {
-        tags(agents.map { a in
-            AgentNameItem(key: a.run, group: a.ws, title: a.title.isEmpty ? a.displayName : a.title,
-                          place: contextName(a.context ?? ""),
-                          cli: a.label?.isEmpty == false ? a.label ?? "" : a.profile,
-                          time: clock(a.created ?? "", zone: zone))
-        })
+        struct GroupKey: Hashable {
+            let ws: String
+            let title: String
+        }
+        var counts: [GroupKey: Int] = [:]
+        counts.reserveCapacity(agents.count)
+        var hasCollision = false
+        for a in agents {
+            let title = a.title.isEmpty ? a.displayName : a.title
+            guard !title.isEmpty else { continue }
+            let key = GroupKey(ws: a.ws, title: title)
+            let count = (counts[key] ?? 0) + 1
+            counts[key] = count
+            if count > 1 { hasCollision = true }
+        }
+        guard hasCollision else { return [:] }
+        var colliding: [AgentNameItem] = []
+        for a in agents {
+            let title = a.title.isEmpty ? a.displayName : a.title
+            guard !title.isEmpty, (counts[GroupKey(ws: a.ws, title: title)] ?? 0) > 1 else { continue }
+            colliding.append(AgentNameItem(
+                key: a.run, group: a.ws, title: title,
+                place: contextName(a.context ?? ""),
+                cli: a.label?.isEmpty == false ? a.label ?? "" : a.profile,
+                time: clock(a.created ?? "", zone: zone)
+            ))
+        }
+        return tags(colliding)
     }
 
     /// An RFC 3339 instant as HH:MM in `zone`; "" when absent or unparsable.
     public static func clock(_ iso: String, zone: TimeZone = .current) -> String {
-        // Go writes up to nine fractional digits; the minute does not need them.
-        let whole = iso.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression)
-        guard let date = ISO8601DateFormatter().date(from: whole),
-              date > Date(timeIntervalSince1970: 946_684_800) else { return "" } // 2000-01-01: zero time
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = zone
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        guard let date = AttentionQueue.date(iso) else { return "" }
+        let localSeconds = Int64(date.timeIntervalSince1970) + Int64(zone.secondsFromGMT(for: date))
+        var daySeconds = localSeconds % 86_400
+        if daySeconds < 0 { daySeconds += 86_400 }
+        let hour = Int(daySeconds / 3_600)
+        let minute = Int((daySeconds % 3_600) / 60)
+        return "\(hour < 10 ? "0" : "")\(hour):\(minute < 10 ? "0" : "")\(minute)"
     }
 }

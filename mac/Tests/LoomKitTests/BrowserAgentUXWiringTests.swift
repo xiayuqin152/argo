@@ -96,7 +96,7 @@ final class BrowserDialogOwnerWiringTests: XCTestCase {
     func testUserInputAndAgentCommandsFeedTheRoute() throws {
         let tabs = try LoomSource.read("BrowserTabs.swift")
         let input = try LoomSource.slice(tabs, from: "private func noticeUserInput(", to: "// MARK: WKNavigationDelegate")
-        let early = try XCTUnwrap(input.range(of: "if [.scrollWheel, .mouseMoved, .leftMouseDragged, .magnify].contains(event.type) { return }"))
+        let early = try XCTUnwrap(input.range(of: "case .scrollWheel, .mouseMoved, .leftMouseDragged, .magnify:"))
         let used = try XCTUnwrap(input.range(of: "actors.userUsed(id, now: DispatchTime.now().uptimeNanoseconds)"))
         XCTAssertLessThan(early.lowerBound, used.lowerBound, "pointing and scrolling do not claim what follows")
         let page = try LoomSource.slice(tabs, from: "private func pageCommand(", to: "switch op {")

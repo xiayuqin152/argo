@@ -213,6 +213,6 @@ func blankOutput(s []byte) bool {
 // isCommandRecord reports a rollout CommandExecution record from its
 // leading fields.
 func isCommandRecord(prefix []byte) bool {
-	t := append(leadingTypes(prefix, codexDescend), "", "", "")
-	return strings.HasPrefix(t[0], "event_msg") && t[1] == "item_completed" && t[2] == "CommandExecution"
+	t0, t1, t2 := codexLeadingTypes(prefix)
+	return string(t0) == "event_msg" && string(t1) == "item_completed" && string(t2) == "CommandExecution"
 }

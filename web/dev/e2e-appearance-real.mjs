@@ -192,11 +192,14 @@ try {
   const served = await fetch(`${url}/`, { headers: { Authorization: `Bearer ${token}` } });
   const html = await served.text();
   const csp = served.headers.get('content-security-policy') || '';
-  assert.match(html, /<script src="\/js\/appearance-boot\.js\?v=[0-9a-f]+"><\/script>/, `页面引用带内容哈希的阻塞脚本：${html.slice(0, 700)}`);
-  assert.ok(html.indexOf('appearance-boot.js') < html.indexOf('rel="stylesheet"'), '阻塞脚本在所有样式表之前');
+  const bootMatch = html.match(/<script>([\s\S]*?data-theme[\s\S]*?)<\/script>/);
+  assert.ok(bootMatch, `页面内联外观启动脚本：${html.slice(0, 900)}`);
+  assert.doesNotMatch(html, /<script src="\/js\/appearance-boot\.js/, '外观启动脚本不再发外部请求');
+  assert.ok(html.indexOf(bootMatch[0]) < html.indexOf('rel="stylesheet"'), '内联启动脚本在所有样式表之前');
   assert.match(csp, /script-src[^;]*'self'/, 'CSP 放行同源脚本');
-  assert.doesNotMatch(csp, /script-src[^;]*unsafe-inline/, 'CSP 不放行内联脚本');
-  console.log('  ✓ 页面引用带哈希的阻塞脚本，CSP 只放行同源脚本');
+  assert.ok((csp.match(/'sha256-[A-Za-z0-9+/=]+'/g) || []).length >= 2, `CSP 用 sha256 哈希放行内联启动脚本和 importmap：${csp}`);
+  assert.doesNotMatch(csp, /script-src[^;]*unsafe-inline/, 'CSP 不放行 unsafe-inline');
+  console.log('  ✓ 页面内联外观启动脚本，CSP 用 sha256 哈希精确放行');
 
   await open();
   assert.equal(await theme(), 'dark', '没有设置时是暗色');

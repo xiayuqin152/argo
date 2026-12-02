@@ -9,29 +9,240 @@ package server
 // cut ends with {note}. Read-only.
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/gitx"
 	"loom/internal/sessions"
 	"loom/internal/workspace"
 )
 
 var completeMaxFiles = 50000 // a var for tests
+
+const (
+	completeListTimeout  = 3 * time.Second
+	completeCacheTTL     = 2 * time.Second
+	completeCacheEntries = 8
+	completeRepoWorkers  = 4
+)
+
+type completeCacheKey struct {
+	realCWD  string
+	shallow  bool
+	maxFiles int
+}
+
+type watchedPath struct {
+	path  string
+	stamp fileStamp
+}
+
+type completeCacheEntry struct {
+	files   []string
+	partial bool
+	watched []watchedPath
+	at      time.Time
+}
+
+type completeCall struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	files   []string
+	partial bool
+	err     error
+}
+
+// completeListCache caches bounded completion file lists for a short TTL with
+// stamp validation and ref-counted singleflight coalescing. Zero-value safe.
+// Cached []string slices are strictly read-only.
+type completeListCache struct {
+	mu       sync.Mutex
+	entries  map[completeCacheKey]completeCacheEntry
+	inflight map[completeCacheKey]*completeCall
+}
+
+// pathStamp captures a path's cheap identity without rejecting directories
+// (unlike stampFromInfo) so directory mtime/ctime/mode changes invalidate.
+func pathStamp(path string) fileStamp {
+	if path == "" {
+		return fileStamp{}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileStamp{}
+	}
+	st := fileStamp{
+		mod:  info.ModTime().UnixNano(),
+		size: info.Size(),
+		mode: info.Mode(),
+		ok:   true,
+	}
+	fillSysStamp(&st, info)
+	return st
+}
+
+func appendGitWatchStamps(dst []watchedPath, root string) []watchedPath {
+	dst = append(dst,
+		watchedPath{path: filepath.Join(root, ".gitignore"), stamp: pathStamp(filepath.Join(root, ".gitignore"))},
+		watchedPath{path: filepath.Join(root, ".git"), stamp: pathStamp(filepath.Join(root, ".git"))},
+	)
+	if gitDir, _, ok := gitx.Dirs(root); ok {
+		for _, p := range []string{
+			filepath.Join(gitDir, "index"),
+			filepath.Join(gitDir, "HEAD"),
+			filepath.Join(gitDir, "info", "sparse-checkout"),
+		} {
+			dst = append(dst, watchedPath{path: p, stamp: pathStamp(p)})
+		}
+	}
+	return dst
+}
+
+func captureCompleteStamps(realCWD string, shallow bool) []watchedPath {
+	watched := make([]watchedPath, 0, 8)
+	watched = append(watched, watchedPath{path: realCWD, stamp: pathStamp(realCWD)})
+	if wt := gitx.WorkTreeOf(realCWD); wt != "" {
+		if wt != realCWD {
+			ig := filepath.Join(realCWD, ".gitignore")
+			watched = append(watched,
+				watchedPath{path: ig, stamp: pathStamp(ig)},
+				watchedPath{path: wt, stamp: pathStamp(wt)},
+			)
+		}
+		watched = appendGitWatchStamps(watched, wt)
+		return watched
+	}
+	if shallow {
+		return watched
+	}
+	reposDir := filepath.Join(realCWD, "repos")
+	watched = append(watched, watchedPath{path: reposDir, stamp: pathStamp(reposDir)})
+	repos, _ := filepath.Glob(filepath.Join(realCWD, "repos", "*", "main"))
+	for _, repo := range repos {
+		watched = append(watched, watchedPath{path: repo, stamp: pathStamp(repo)})
+		watched = appendGitWatchStamps(watched, repo)
+	}
+	return watched
+}
+
+func stampsMatch(watched []watchedPath) bool {
+	for _, w := range watched {
+		if pathStamp(w.path) != w.stamp {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *completeListCache) list(ctx context.Context, cwd string, shallow bool) ([]string, bool, error) {
+	return c.listWith(ctx, cwd, shallow, listCompletionsWithMax)
+}
+
+func (c *completeListCache) listWith(ctx context.Context, cwd string, shallow bool, fn func(context.Context, string, bool, int) ([]string, bool, error)) ([]string, bool, error) {
+	maxFiles := completeMaxFiles
+	if os.Getenv("GIT_DIR") != "" {
+		return fn(ctx, cwd, shallow, maxFiles)
+	}
+	realCWD := gitx.RealPath(cwd)
+	key := completeCacheKey{realCWD: realCWD, shallow: shallow, maxFiles: maxFiles}
+
+	c.mu.Lock()
+	entry, ok := c.entries[key]
+	if ok && time.Since(entry.at) >= completeCacheTTL {
+		ok = false
+	}
+	c.mu.Unlock()
+	if ok && stampsMatch(entry.watched) {
+		return entry.files, entry.partial, nil
+	}
+
+	c.mu.Lock()
+	call := c.inflight[key]
+	if call != nil {
+		call.waiters++
+		c.mu.Unlock()
+	} else {
+		if c.inflight == nil {
+			c.inflight = make(map[completeCacheKey]*completeCall)
+		}
+		workCtx, cancel := context.WithTimeout(context.Background(), completeListTimeout)
+		call = &completeCall{done: make(chan struct{}), cancel: cancel, waiters: 1}
+		c.inflight[key] = call
+		c.mu.Unlock()
+
+		go func() {
+			defer cancel()
+			watched := captureCompleteStamps(realCWD, shallow)
+			files, partial, err := fn(workCtx, realCWD, shallow, maxFiles)
+			call.files, call.partial, call.err = files, partial, err
+			c.mu.Lock()
+			if err == nil && workCtx.Err() == nil {
+				if c.entries == nil {
+					c.entries = make(map[completeCacheKey]completeCacheEntry)
+				}
+				if _, exists := c.entries[key]; !exists && len(c.entries) >= completeCacheEntries {
+					var oldestKey completeCacheKey
+					var oldestAt time.Time
+					first := true
+					for k, e := range c.entries {
+						if first || e.at.Before(oldestAt) {
+							oldestKey, oldestAt, first = k, e.at, false
+						}
+					}
+					delete(c.entries, oldestKey)
+				}
+				c.entries[key] = completeCacheEntry{
+					files:   files,
+					partial: partial,
+					watched: watched,
+					at:      time.Now(),
+				}
+			}
+			if c.inflight[key] == call {
+				delete(c.inflight, key)
+			}
+			close(call.done)
+			c.mu.Unlock()
+		}()
+	}
+
+	select {
+	case <-call.done:
+		return call.files, call.partial, call.err
+	case <-ctx.Done():
+		c.mu.Lock()
+		call.waiters--
+		if call.waiters == 0 {
+			if c.inflight[key] == call {
+				delete(c.inflight, key)
+			}
+			call.cancel()
+		}
+		c.mu.Unlock()
+		return nil, false, ctx.Err()
+	}
+}
 
 type completion struct {
 	Path string `json:"path"`
@@ -56,7 +267,7 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = min(n, 200)
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), completeListTimeout)
 	defer cancel()
 	// FT121-01: a typed directory is listed on its own (its git files, or
 	// one level outside git), not looked for in the whole list.
@@ -70,7 +281,7 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request) {
 			cwd, prefix, query = dir, query[:i+1], query[i+1:]
 		}
 	}
-	files, partial, err := listCompletions(ctx, cwd, prefix != "")
+	files, partial, err := s.completeCache.list(ctx, cwd, prefix != "")
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("列文件失败：%w", err))
 		return
@@ -150,51 +361,170 @@ const completePartial = "只列出了部分文件，输入更完整的路径"
 // with shallow. partial says the cap cut the list. A failing git or a walk
 // cut short by the deadline is an error, not "no files".
 func listCompletions(ctx context.Context, cwd string, shallow bool) (files []string, partial bool, err error) {
-	files, partial, inGit, err := gitFiles(ctx, cwd, completeMaxFiles)
+	return listCompletionsWithMax(ctx, cwd, shallow, completeMaxFiles)
+}
+
+func listCompletionsWithMax(ctx context.Context, cwd string, shallow bool, maxFiles int) (files []string, partial bool, err error) {
+	files, partial, inGit, err := gitFiles(ctx, cwd, maxFiles)
 	switch {
 	case err != nil:
 		return nil, false, err
 	case inGit:
 	case shallow:
-		return levelFiles(cwd, completeMaxFiles) // directories marked already
+		return levelFiles(cwd, maxFiles) // directories marked already
 	default:
 		repos, _ := filepath.Glob(filepath.Join(cwd, "repos", "*", "main"))
-		share := completeMaxFiles / (len(repos) + 1)
+		share := maxFiles / (len(repos) + 1)
 		var skip string
 		if len(repos) > 0 {
 			skip = "repos"
 		}
-		files, partial, err = walkFiles(ctx, cwd, share, skip)
-		for _, repo := range repos {
+		if len(repos) == 0 {
+			files, partial, err = walkFiles(ctx, cwd, share, skip)
+		} else {
+			type repoResult struct {
+				rel     string
+				files   []string
+				partial bool
+				inGit   bool
+				err     error
+			}
+			results := make([]repoResult, len(repos))
+			workers := min(len(repos), completeRepoWorkers)
+			repoCtx, cancelRepos := context.WithCancel(ctx)
+			defer cancelRepos()
+			var nextIdx atomic.Int64
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for range workers {
+				go func() {
+					defer wg.Done()
+					for {
+						i := int(nextIdx.Add(1) - 1)
+						if i >= len(repos) {
+							return
+						}
+						repo := repos[i]
+						got, cut, repoInGit, gerr := gitFiles(repoCtx, repo, share)
+						rel, _ := filepath.Rel(cwd, repo)
+						results[i] = repoResult{
+							rel:     filepath.ToSlash(rel),
+							files:   got,
+							partial: cut,
+							inGit:   repoInGit,
+							err:     gerr,
+						}
+					}
+				}()
+			}
+			files, partial, err = walkFiles(ctx, cwd, share, skip)
 			if err != nil {
-				break
+				cancelRepos()
 			}
-			got, cut, inGit, gerr := gitFiles(ctx, repo, share)
-			if gerr != nil || !inGit {
-				// One broken checkout leaves the others listed, and says so.
-				partial = true
-				continue
+			wg.Wait()
+			if err == nil {
+				extra := 0
+				for _, r := range results {
+					if r.err == nil && r.inGit {
+						extra += len(r.files)
+					}
+				}
+				files = slices.Grow(files, extra)
+				for _, r := range results {
+					if r.err != nil || !r.inGit {
+						// One broken checkout leaves the others listed, and says so.
+						partial = true
+						continue
+					}
+					prefix := r.rel + "/"
+					for _, f := range r.files {
+						files = append(files, prefix+filepath.ToSlash(f))
+					}
+					partial = partial || r.partial
+				}
 			}
-			rel, _ := filepath.Rel(cwd, repo)
-			for _, f := range got {
-				files = append(files, filepath.Join(rel, f))
-			}
-			partial = partial || cut
 		}
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	dirs := map[string]bool{}
+	dirs := make(map[string]struct{})
 	for _, f := range files {
-		for d := filepath.Dir(f); d != "." && d != "/" && !dirs[d]; d = filepath.Dir(d) {
-			dirs[d] = true
+		for d := f; ; {
+			i := strings.LastIndexByte(d, '/')
+			if i <= 0 {
+				break
+			}
+			d = d[:i]
+			if _, ok := dirs[d]; ok {
+				break
+			}
+			dirs[d] = struct{}{}
 		}
 	}
+	files = slices.Grow(files, len(dirs))
 	for d := range dirs {
 		files = append(files, d+"/")
 	}
 	return files, partial, nil
+}
+
+// maybeInGitWorkTree avoids fork+exec of `git` for directories outside any git
+// work tree. Stray empty .git directories (e.g. /tmp/.git) are skipped using
+// gitx.Dirs + gitx.IsGitDir; non-dir .git files, EACCES, and GIT_DIR return
+// true so git itself handles worktree files, corrupt .git files, and overrides.
+func maybeInGitWorkTree(dir string) bool {
+	if os.Getenv("GIT_DIR") != "" {
+		return true
+	}
+	realDir := gitx.RealPath(dir)
+	for d := realDir; ; {
+		dotGit := filepath.Join(d, ".git")
+		info, err := os.Stat(dotGit)
+		if err == nil {
+			if !info.IsDir() {
+				return true
+			}
+			if gitDir, common, ok := gitx.Dirs(d); ok && gitx.IsGitDir(gitDir, common) {
+				return true
+			}
+			if _, headErr := os.Stat(filepath.Join(dotGit, "HEAD")); errors.Is(headErr, fs.ErrPermission) || errors.Is(headErr, syscall.EACCES) {
+				return true
+			}
+		} else if errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EACCES) {
+			return true
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			return false
+		}
+		d = parent
+	}
+}
+
+func readNulRecord(r *bufio.Reader, scratch *[]byte) ([]byte, error) {
+	line, err := r.ReadSlice(0)
+	if err == nil {
+		return line[:len(line)-1], nil
+	}
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		if len(line) > 0 && errors.Is(err, io.EOF) {
+			return line, nil
+		}
+		return nil, err
+	}
+	*scratch = append((*scratch)[:0], line...)
+	for errors.Is(err, bufio.ErrBufferFull) {
+		line, err = r.ReadSlice(0)
+		*scratch = append(*scratch, line...)
+	}
+	if err == nil {
+		return (*scratch)[:len(*scratch)-1], nil
+	}
+	if errors.Is(err, io.EOF) {
+		return *scratch, nil
+	}
+	return nil, err
 }
 
 // gitFiles is `git ls-files` (tracked plus untracked, not ignored) under
@@ -202,22 +532,38 @@ func listCompletions(ctx context.Context, cwd string, shallow bool) (files []str
 // partial (sparse) checkout's directory set are skipped: they are in the
 // index but not on disk, so they cannot be attached to a prompt.
 func gitFiles(ctx context.Context, dir string, max int) (files []string, partial, inGit bool, err error) {
-	cmd := exec.CommandContext(ctx, "git", "-c", "core.quotepath=off", "ls-files", "-t", "-z", "--cached", "--others", "--exclude-standard")
+	if !maybeInGitWorkTree(dir) {
+		return nil, false, false, nil
+	}
+	cmdCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, "git", "-c", "core.quotepath=off", "ls-files", "-t", "-z", "--cached", "--others", "--exclude-standard")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "LC_ALL=C") // the "not a git repository" check reads stderr
+	cmd.WaitDelay = 500 * time.Millisecond
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	switch {
-	case err == nil:
-	case ctx.Err() != nil:
-		return nil, false, false, ctx.Err()
-	case strings.Contains(stderr.String(), "not a git repository"):
-		return nil, false, false, nil
-	default:
-		return nil, false, false, fmt.Errorf("git ls-files: %v %s", err, strings.TrimSpace(stderr.String()))
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, false, false, err
 	}
-	for _, f := range bytes.Split(out, []byte{0}) {
+	if err := cmd.Start(); err != nil {
+		return nil, false, false, err
+	}
+	br := bufio.NewReaderSize(stdout, 32*1024)
+	if max > 0 {
+		files = make([]string, 0, min(max, 256))
+	}
+	var scratch []byte
+	var readErr error
+	for {
+		f, rerr := readNulRecord(br, &scratch)
+		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) {
+				readErr = rerr
+			}
+			break
+		}
 		if len(f) == 0 {
 			continue
 		}
@@ -230,11 +576,33 @@ func gitFiles(ctx context.Context, dir string, max int) (files []string, partial
 			f = f[2:]
 		}
 		if len(files) >= max {
-			return files, true, true, nil
+			partial = true
+			cancel()
+			break
 		}
 		files = append(files, string(f))
 	}
-	return files, false, true, nil
+	if partial {
+		_ = stdout.Close()
+	}
+	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return nil, false, false, ctx.Err()
+	}
+	if partial {
+		return files, true, true, nil
+	}
+	if readErr != nil {
+		return nil, false, false, fmt.Errorf("git ls-files: %w", readErr)
+	}
+	switch {
+	case waitErr == nil:
+		return files, false, true, nil
+	case strings.Contains(stderr.String(), "not a git repository"):
+		return nil, false, false, nil
+	default:
+		return nil, false, false, fmt.Errorf("git ls-files: %v %s", waitErr, strings.TrimSpace(stderr.String()))
+	}
 }
 
 // walkFiles walks dir for at most max files, hidden directories,
@@ -289,50 +657,242 @@ func levelFiles(dir string, max int) ([]string, bool, error) {
 	return files, false, nil
 }
 
+type scoredCompletion struct {
+	path  string
+	score int
+}
+
+// betterCompletion reports whether a ranks strictly ahead of b:
+// score DESC, len(path) ASC, path ASC.
+func betterCompletion(a, b scoredCompletion) bool {
+	if a.score != b.score {
+		return a.score > b.score
+	}
+	if len(a.path) != len(b.path) {
+		return len(a.path) < len(b.path)
+	}
+	return a.path < b.path
+}
+
+func compareScoredCompletion(a, b scoredCompletion) int {
+	if a.score != b.score {
+		if a.score > b.score {
+			return -1
+		}
+		return 1
+	}
+	if len(a.path) != len(b.path) {
+		if len(a.path) < len(b.path) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a.path, b.path)
+}
+
+func completionHeapPush(h []scoredCompletion, limit int, cand scoredCompletion) []scoredCompletion {
+	if len(h) < limit {
+		h = append(h, cand)
+		// Sift up: worst element stays at root (h[0]).
+		for i := len(h) - 1; i > 0; {
+			p := (i - 1) / 2
+			if !betterCompletion(h[p], h[i]) {
+				break
+			}
+			h[p], h[i] = h[i], h[p]
+			i = p
+		}
+		return h
+	}
+	if !betterCompletion(cand, h[0]) {
+		return h
+	}
+	h[0] = cand
+	// Sift down: move better elements down so worst remains at root.
+	for i := 0; ; {
+		left := 2*i + 1
+		if left >= len(h) {
+			break
+		}
+		worst := left
+		if right := left + 1; right < len(h) && betterCompletion(h[worst], h[right]) {
+			worst = right
+		}
+		if !betterCompletion(h[i], h[worst]) {
+			break
+		}
+		h[i], h[worst] = h[worst], h[i]
+		i = worst
+	}
+	return h
+}
+
+// completionBase matches Unix filepath.Base(strings.TrimSuffix(f, "/"))
+// without allocating.
+func completionBase(f string) string {
+	s := strings.TrimSuffix(f, "/")
+	if s == "" {
+		return "."
+	}
+	for len(s) > 0 && s[len(s)-1] == '/' {
+		s = s[:len(s)-1]
+	}
+	if s == "" {
+		return "/"
+	}
+	if i := strings.LastIndexByte(s, '/'); i >= 0 {
+		return s[i+1:]
+	}
+	return s
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func lowerASCIIByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func hasPrefixFoldASCII(s, q string) bool {
+	if len(s) < len(q) {
+		return false
+	}
+	for i := 0; i < len(q); i++ {
+		if lowerASCIIByte(s[i]) != q[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func containsFoldASCII(s, q string) bool {
+	if len(q) == 0 {
+		return true
+	}
+	if len(s) < len(q) {
+		return false
+	}
+	first := q[0]
+	last := len(s) - len(q)
+	for i := 0; i <= last; i++ {
+		if lowerASCIIByte(s[i]) != first {
+			continue
+		}
+		match := true
+		for j := 1; j < len(q); j++ {
+			if lowerASCIIByte(s[i+j]) != q[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func subsequenceFoldASCII(s, q string) bool {
+	qi := 0
+	for i := 0; i < len(s) && qi < len(q); i++ {
+		if lowerASCIIByte(s[i]) == q[qi] {
+			qi++
+		}
+	}
+	return qi == len(q)
+}
+
 // rankCompletions keeps the entries matching q (case-insensitive, all
 // characters in order) and sorts them: base name prefix, then base name
 // substring, then path substring, then the rest; shorter paths first.
 func rankCompletions(files []string, q string, limit int) []completion {
-	q = strings.ToLower(strings.TrimPrefix(q, "@"))
-	type scored struct {
-		path  string
-		score int
+	if limit <= 0 || len(files) == 0 {
+		return []completion{}
 	}
-	var out []scored
-	for _, f := range files {
-		lower := strings.ToLower(f)
-		base := strings.ToLower(filepath.Base(strings.TrimSuffix(f, "/")))
-		score := 0
-		switch {
-		case q == "":
-			score = 1
-		case strings.HasPrefix(base, q):
-			score = 4
-		case strings.Contains(base, q):
-			score = 3
-		case strings.Contains(lower, q):
-			score = 2
-		case subsequence(lower, q):
-			score = 1
+	q = strings.TrimPrefix(q, "@")
+	capK := min(limit, len(files))
+	h := make([]scoredCompletion, 0, capK)
+
+	if q == "" {
+		for _, f := range files {
+			if len(h) == limit {
+				root := h[0]
+				if len(f) > len(root.path) || (len(f) == len(root.path) && f >= root.path) {
+					continue
+				}
+			}
+			h = completionHeapPush(h, limit, scoredCompletion{path: f, score: 1})
 		}
-		if score > 0 {
-			out = append(out, scored{f, score})
+	} else {
+		q = strings.ToLower(q)
+		qASCII := isASCII(q)
+		for _, f := range files {
+			needScore := 1
+			if len(h) == limit {
+				root := h[0]
+				if len(f) < len(root.path) || (len(f) == len(root.path) && f < root.path) {
+					needScore = root.score
+				} else {
+					needScore = root.score + 1
+				}
+				if needScore > 4 {
+					continue
+				}
+			}
+			base := completionBase(f)
+			score := 0
+			if qASCII && isASCII(base) {
+				switch {
+				case hasPrefixFoldASCII(base, q):
+					score = 4
+				case needScore <= 3 && containsFoldASCII(base, q):
+					score = 3
+				}
+			} else {
+				lowerBase := strings.ToLower(base)
+				switch {
+				case strings.HasPrefix(lowerBase, q):
+					score = 4
+				case needScore <= 3 && strings.Contains(lowerBase, q):
+					score = 3
+				}
+			}
+			if score == 0 && needScore <= 2 {
+				if qASCII && isASCII(f) {
+					switch {
+					case containsFoldASCII(f, q):
+						score = 2
+					case needScore <= 1 && subsequenceFoldASCII(f, q):
+						score = 1
+					}
+				} else {
+					lower := strings.ToLower(f)
+					switch {
+					case strings.Contains(lower, q):
+						score = 2
+					case needScore <= 1 && subsequence(lower, q):
+						score = 1
+					}
+				}
+			}
+			if score >= needScore {
+				h = completionHeapPush(h, limit, scoredCompletion{path: f, score: score})
+			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].score != out[j].score {
-			return out[i].score > out[j].score
-		}
-		if len(out[i].path) != len(out[j].path) {
-			return len(out[i].path) < len(out[j].path)
-		}
-		return out[i].path < out[j].path
-	})
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	res := make([]completion, len(out))
-	for i, x := range out {
+
+	slices.SortFunc(h, compareScoredCompletion)
+	res := make([]completion, len(h))
+	for i, x := range h {
 		res[i] = completion{Path: strings.TrimSuffix(x.path, "/"), Dir: strings.HasSuffix(x.path, "/")}
 	}
 	return res
@@ -344,7 +904,7 @@ func subsequence(s, q string) bool {
 		if i < 0 {
 			return false
 		}
-		s = s[i+len(string(r)):]
+		s = s[i+utf8.RuneLen(r):]
 	}
 	return true
 }

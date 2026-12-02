@@ -120,7 +120,8 @@ import { checkDigestHint, recheckDigestHint } from './digest.js'; // v1.46 每�
 import './term-time-hints.js'; // zoned ISO times: hover hint in the user's zone (FT91-01)
 import { focusAttention, attentionQueue, nextInQueue, jumpOrigin, handledNotice } from './attention.js';
 import { openSessionView } from './session-view.js';
-import { confirmTerminals, pruneBootSnapshot, bootSnapshotStats, flushBootSnapshot } from './boot-snapshot.js';
+import { confirmTerminals, readBootSnapshot, bootSnapshotStats, flushBootSnapshot } from './boot-snapshot.js';
+import { bootSnapshotTerminals } from './boot-snapshot-model.js';
 import { editorBootGate } from './editor-boot-gate.js';
 import { attachBackgroundSession } from './background.js';
 import { installRegionKeys, nextRegion, regionOf } from './regions.js';
@@ -197,14 +198,10 @@ function applyLayout() {
   // workspace/host layouts no longer choose the window's sidebar width.
   if (app.wsId && !Number.isFinite(app.settings.sidebarWidth)) setSidebarWidth(u.sizes.sidebar);
   const editorOn = hasCap(CAP.editor);
-  if (!editorOn) {
-    u.codeHidden = true;
-    u.codeFocused = false;
-  }
   document.body.classList.toggle('no-editor', !editorOn);
   const projects = app.projects?.length || 0;
   const panelMode = files.rightPanel();
-  const codeVisible = codeColumnVisible(u, projects) && panelMode === 'editor';
+  const codeVisible = editorOn && codeColumnVisible(u, projects) && panelMode === 'editor';
   const fileVisible = (panelMode === 'files' && projects > 0) || (panelMode === 'history' && !!app.wsId);
   fileEl.hidden = !fileVisible; sashFiles.hidden = !fileVisible;
   filesPane.hidden = panelMode !== 'files';
@@ -338,6 +335,12 @@ setFocusStealCheck(() => { reclaimFocus(); return Date.now() - stolenAt < 500; }
 
 // ---------- workspaces and contexts ----------
 let wsSeq = 0;
+let initializedCtx = null;
+bus.on('context', (ctx) => { initializedCtx = ctx ? { hostID: activeHostID(), wsId: app.wsId, ctx } : null; });
+bus.on('workspace', () => { initializedCtx = null; });
+bus.on('host', () => { initializedCtx = null; });
+const bootSettled = () => document.documentElement.dataset.ready === '1' && editorBootGate.opened;
+const afterFirstTerminalPaint = (fn) => (bootSettled() ? Promise.resolve() : ready.then(() => editorBootGate.wait())).then(fn);
 let listRead = null; // the terminal list read the last workspace switch started: {id, done}
 // Boot-only: the terminal list for the workspace we are about to enter, read
 // in parallel with health and the workspace list (W5). Consumed exactly once
@@ -387,7 +390,7 @@ function initEditorStates(ws) {
   if (hasCap(CAP.editor)) ensureEditorTabs(ws);
 }
 
-async function loadWorkspaceTerminals(id, my, { announce = true, resetCycle = false, revisit = false, keep = false, prefetched = null } = {}) {
+async function loadWorkspaceTerminals(id, my, { announce = true, resetCycle = false, revisit = false, keep = false, prefetched = null, savePrefetched = true } = {}) {
   if (!id || my !== wsSeq || app.wsId !== id) return false;
   // The list belongs to the host the switch began on: bind the request so a
   // host move while it waits cannot read another host's terminals.
@@ -399,7 +402,7 @@ async function loadWorkspaceTerminals(id, my, { announce = true, resetCycle = fa
   // hover prefetch read (N5). FT63-01: a re-read of the workspace on screen
   // (`keep`) leaves its live panes in place the same way. Otherwise the area
   // says it is confirming the list.
-  if (!(revisit && (term.showVisited(id) || (prefetched && term.showPrefetched(prefetched)))) && !(keep && term.holdWorkspace())) term.beginWorkspace({
+  if (!(revisit && (term.showVisited(id) || (prefetched && term.showPrefetched(prefetched, { save: savePrefetched })))) && !(keep && term.holdWorkspace())) term.beginWorkspace({
     state: 'loading',
     message: linkUnknown()
       ? '等待远程连接恢复。终端不会因为这个页面关闭或连接断开而结束。'
@@ -477,11 +480,20 @@ async function loadWorkspaceTerminals(id, my, { announce = true, resetCycle = fa
     // not reconstructed. Reload the hidden team boards once so they carry the
     // freshly read state instead of what the disconnect cleared.
     agents.reloadHiddenSessionPanes();
-  }
-  else if (app.ui.ctx) switchContext(app.ui.ctx, { force: true, passive: true });
-  else { term.showContext(null); sidebar.render(); }
-  refreshGit();
-  void offerOtherMacLayout(id, my);
+  } else if (app.ui.ctx) {
+    if (initializedCtx?.hostID === hostID && initializedCtx?.wsId === id && initializedCtx?.ctx === app.ui.ctx) {
+      term.showContext(app.ui.ctx);
+      sidebar.render();
+      bus.emit('terminals-changed', { terminalListChanged: false, sidebarRendered: true });
+    } else switchContext(app.ui.ctx, { force: true, passive: true });
+  } else { term.showContext(null); sidebar.render(); }
+  const runDeferred = () => {
+    if (my !== wsSeq || app.wsId !== id) return;
+    refreshGit();
+    void offerOtherMacLayout(id, my);
+  };
+  if (bootSettled()) runDeferred();
+  else void afterFirstTerminalPaint(runDeferred);
   // A deep-linked terminal may arrive after the first list attempt failed
   // (D-reconnect keeps retrying). Focus it once, as soon as it exists.
   if (!deepTerminalFocused) {
@@ -574,7 +586,7 @@ const prefetch = new WsPrefetch({
 });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { prefetch.leave(); prefetch.cancel(); } });
 
-async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNavigation(), valid = () => true } = {}) {
+async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNavigation(), valid = () => true, bootPrefetched = null } = {}) {
   if (!intent() || !valid()) return false;
   sidebar.revealWorkspace(id);
   closeMenu();
@@ -609,7 +621,7 @@ async function switchWorkspace(id, ctx = null, { focus = false, intent = beginNa
   // this request waits for a free connection (a whole round trip) and focus,
   // which follows the list, waits with it. It is the switch's critical path.
   let terminalsLoading = null;
-  if (id) terminalsLoading = loadWorkspaceTerminals(id, my, { resetCycle: true, revisit: !linkUnknown(), prefetched });
+  if (id) terminalsLoading = loadWorkspaceTerminals(id, my, { resetCycle: true, revisit: !linkUnknown(), prefetched: prefetched || bootPrefetched, savePrefetched: !bootPrefetched || !!prefetched });
   const revisit = term.workspaceSettling();
   listRead = id ? { id, done: terminalsLoading } : null;
   bus.emit('workspace');
@@ -681,10 +693,10 @@ function cycleContext(d) {
 let watched = null; // the running subscription: {key, state}
 function watchContext(ctx) {
   const roots = contextRoots(app.ws, ctx);
-  const key = JSON.stringify([app.wsId, ctx, roots]);
+  const key = JSON.stringify([activeHostID(), app.wsId, ctx, roots]);
   // A redraw of the same context (the terminal list arrived) keeps the running
   // subscription; subscribing again would only make loomd compare every file once more.
-  if (roots.length && watched?.key === key && watched.state === 'open') return;
+  if (roots.length && watched?.key === key && (watched.state === 'open' || watched.state === 'connecting')) return;
   bus.emit('watch-issue', null);
   if (!roots.length) { watched = null; unsubscribeFeed('watch'); return; }
   const mine = watched = { key, state: 'connecting' };
@@ -769,6 +781,9 @@ function refreshIndex(ctx) {
     return Promise.resolve();
   }
   indexNext = { my, ctx, roots, wsID: app.wsId, focus: focusRef() };
+  if (!bootSettled()) {
+    return afterFirstTerminalPaint(() => (indexNext?.my === my && stillFocused(indexNext.focus) && app.ui.ctx === ctx ? indexPoller.refresh() : undefined));
+  }
   return indexPoller.refresh();
 }
 bindPageVisibility(indexPoller);
@@ -886,7 +901,7 @@ bus.on('choose-focus', (id) => {
 bus.on('run', (id) => runCommand(id));
 const refreshAgentStateSoon = soon(() => term.refreshAgentState());
 bus.on('agents', (d) => { if (!d?.wsID || d.wsID === app.wsId) refreshAgentStateSoon(); sidebar.renderSoon(); });
-bus.on('terminals-changed', () => sidebar.renderSoon());
+bus.on('terminals-changed', (change) => { if (!change?.sidebarRendered) sidebar.renderSoon(); });
 // restore.js has already remapped the saved tab/split ids: correct the panes
 // from a validated list (in place when they are live). A failed read is shown
 // as unknown, not as empty.
@@ -1509,15 +1524,6 @@ setMrProvider((root) => {
 // opens the existing MR detail through the same adapter boundary.
 initWorkspaceNotes({ mr: workspaceNoteMR });
 initWorktreeProtection({ mr: overviewMrSource });
-loadExtensions({
-  pick: (wsId, ctx) => switchWorkspace(wsId, ctx, { focus: true }),
-  notify: (msg, kind) => toast(msg, kind === 'error' ? 'err' : 'warn'),
-  openRef: async (wsId, ctx) => {
-    await switchWorkspace(wsId, ctx, { focus: true });
-    const a = ctx && (app.agentsByWs.get(wsId) || []).find((x) => x.context === ctx && x.terminal);
-    if (a) term.focusTerminal(a.terminal);
-  },
-});
 // OR-026 / D81: one key walks the Agents that need the user (waiting, error,
 // stuck, finished unseen; attention.js). Inside a Mac shell that owns the
 // queue (attention.next) the shell picks the target across every connected
@@ -1654,8 +1660,12 @@ async function readWorkspaces({ manual = false, background = false } = {}) {
         bus.emit('workspace-lists');
         // Boot/offline recovery may have opened the Agent feed on an empty list.
         agents.syncWorkspaces();
-        applyLayout();
-        sidebar.setLoadError(null);
+        if (document.documentElement.dataset.ready === '1' || !list.length) {
+          applyLayout();
+          sidebar.setLoadError(null);
+        } else {
+          sidebar.setLoadError(null, null, { silent: true });
+        }
         // Another client may have deleted the workspace this page is on. Do
         // not keep rendering it against a server that no longer knows it.
         if (app.wsId && !list.some((w) => w.id === app.wsId)) {
@@ -2004,12 +2014,13 @@ function maybeAutoOpen() {
   void openWorkspace(target.wsID, null, target.hostID, { auto: true });
 }
 
+let bootHostres = null;
 const ready = (async () => {
   // W5: a host's workspace list, the terminal list for the workspace the page
   // is about to enter and its health have no data dependency on each other, so
   // they share one round trip instead of running in series. The page's own
-  // capabilities are already inline; restoring another host still waits for
-  // that host's health before drawing capability-dependent controls.
+  // capabilities are already inline; restoring another host updates capability
+  // layout asynchronously when that host's health responds.
   const params = new URLSearchParams(location.search);
   const deepWs = params.get('ws'); // a deep link names a workspace of the page's own host
   let wsListRead = null;
@@ -2049,7 +2060,8 @@ const ready = (async () => {
   if (!Array.isArray(pageCaps)) {
     try { pageCaps = (await pageHealth)?.capabilities; } catch { /* the status bar shows it */ }
   }
-  await initHosts({ router: Array.isArray(pageCaps) && pageCaps.includes(CAP.desktopRouter) });
+  const skipCatalog = !pageFirst ? bootLast?.hostID || null : null;
+  await initHosts({ router: Array.isArray(pageCaps) && pageCaps.includes(CAP.desktopRouter), skipCatalog });
   const restore = (() => {
     const last = bootLast;
     if (!last || last.hostID === pageHostID() || !hostView(last.hostID)) return null;
@@ -2061,22 +2073,33 @@ const ready = (async () => {
     const cat = catalogOf(restore.hostID);
     Object.assign(app, { projects: [...cat.projects], workspaces: [...cat.workspaces], projectLayout: { groups: [], pinnedWorkspaces: [] } });
     wantWs = { hostID: restore.hostID, wsID: restore.wsID, ctx: null };
-    void loadCatalog(pageHostID()); // the page's own host is listed too
+  } else if (skipCatalog) {
+    void loadCatalog(skipCatalog);
   }
   activeWasOnline = !!hostView(activeHostID())?.online;
   const bootHost = activeHostID();
-  apiFor(bootHost).timezone().catch(() => {});
+  if (bootHost !== pageHostID()) setCaps(hostView(bootHost)?.capabilities || []);
   // A host that is down is waited for, not blocked on: the page is ready with
   // its cached projects and fills in when the host answers.
   const bootDown = !hostView(bootHost)?.online && hostView(bootHost)?.kind === 'remote';
   const want = restore && restore.hostID === bootHost ? restore.wsID : null;
   if (!wsListRead) last = bootDown ? store.get(storageSlot(LAYOUT_LAST_WS, bootHost), null) : startReads(bootHost, want);
   if (!wsListRead) wsListRead = readWorkspaces({ background: true });
+  if (restore) void loadCatalog(pageHostID()); // the page's own host is listed too
   const health = (bootHost === pageHostID() ? pageHealth : apiFor(bootHost).health()).then((hl) => {
     if (activeHostID() !== bootHost) return;
     if (typeof hl?.home === 'string') app.home = hl.home;
     if (bootHost === pageHostID() && typeof hl?.host === 'string' && hl.host) app.pageHostName = hl.host;
     setCaps(hl?.capabilities); code.setEditorHealth(hl);
+    if (bootHost !== pageHostID()) {
+      if (app.ws) {
+        initEditorStates(app.ws);
+        collapseEditorWhenNarrow(app.ui, window.innerWidth, app.editorChosen);
+      }
+      applyLayout();
+      if (app.ws) code.show();
+      sidebar.render();
+    }
     // Browser recovery is shown when its pane first opens, not on every boot.
     // A persistent warning stays in the status bar as ⚠ N; the toast is
     // deduplicated for this tab session so a reload cannot repeat it (OR-012).
@@ -2084,15 +2107,34 @@ const ready = (async () => {
     showHealthWarnings(warnings);
     for (const w of freshWarnings(warnings)) toast(w.message, 'warn');
   }, () => { if (activeHostID() === bootHost) setCaps(hostView(bootHost)?.capabilities || []); /* status bar shows it */ });
-  if (bootHost !== pageHostID() || !Array.isArray(boot.capabilities)) await health;
-  pruneBootSnapshot(last);
+  if (bootHost === pageHostID() && !Array.isArray(boot.capabilities)) await health;
+  const bootWs = (bootHost === pageHostID() ? deepWs : null) || want || last;
+  const bootSnap = readBootSnapshot(bootWs);
+  let bootOpening = null;
+  if (bootWs && bootSnap && !bootDown && !linkUnknown(bootHost)) {
+    let hydrated = false;
+    if (!listsRead.has(bootHost) && !restore) {
+      app.projects = stampHost(bootSnap.projects, bootHost);
+      app.workspaces = stampHost(bootSnap.workspaces, bootHost);
+      hydrated = true;
+    }
+    if (bootSnap.agents.length && !app.agentsByWs.has(bootWs)) {
+      app.agentsByWs.set(bootWs, stampHost(bootSnap.agents.map((a) => ({ ...a, ws: bootWs })), bootHost));
+      hydrated = true;
+    }
+    if (app.workspaces.some((w) => w.id === bootWs)) {
+      const snapTerms = bootSnapshotTerminals(bootSnap, loadUi(bootWs, bootHost));
+      if (snapTerms) bootOpening = switchWorkspace(bootWs, null, { intent: navigationIntent(), bootPrefetched: snapTerms });
+      else if (hydrated) sidebar.render();
+    } else if (hydrated) sidebar.render();
+  }
   initDiskBanner();
   // v1.26 host resource bar: visible-only 30 s refresh, no background polling.
   // In the Mac shell the page reads its own host through the shell's
   // aggregation, which also covers every other open host (loom:native push).
   // The same push carries the Mac's local sample.
   const native = inNativeShell();
-  const hostres = initHostres({
+  const hostres = bootHostres = initHostres({
     load: native ? () => {
       post({ type: 'hostResources' });
       // A local-project window: its levels are its own loomd's (FT25-02).
@@ -2102,6 +2144,7 @@ const ready = (async () => {
       return null;
     } : () => { const hostID = activeHostID(); return apiFor(hostID).hostResources().then((s) => hostFocused(hostID) ? s : null); },
     onUpdate: () => bus.emit('hostres'),
+    start: false,
   });
   // After a host change the numbers shown are the old host's: read again once
   // any request already on its way (the old host's, now dropped) is done. The
@@ -2124,20 +2167,41 @@ const ready = (async () => {
       applyHostResources(initial);
     }
   }
-  if (!bootDown) await wsListRead;
-  agents.syncWorkspaces();
+  const bootCached = !!restore;
+  const listsLoaded = !bootDown && !bootCached && await wsListRead;
+  if (!bootCached && !listsLoaded) agents.syncWorkspaces();
+  if (bootOpening && activeHostID() === bootHost && app.ws) {
+    if (!contextExists(app.ws, app.ui.ctx)) {
+      const nextCtx = firstContext(app.ws);
+      if (nextCtx) switchContext(nextCtx, { force: true, passive: true });
+      else { app.ui.ctx = null; term.showContext(null); }
+    } else if (app.ui.ctx) {
+      const { name, sub } = contextLabel(app.ws, app.ui.ctx);
+      const title = `${name}${sub ? ' · ' + sub : ''} — ${app.ws.name}`;
+      setTitle(`${title} — Argo`);
+      titlebar.textContent = title;
+      watchContext(app.ui.ctx);
+    }
+    if (listsLoaded) sidebar.render();
+  }
   // v1.39: a notification link opens its workspace and focuses the Agent's
   // terminal. Without the parameters the previous workspace is restored.
   if (want) wantWs = null;
-  const first = app.workspaces.find((w) => w.id === (bootHost === pageHostID() ? deepWs : null)) || app.workspaces.find((w) => w.id === want) || app.workspaces.find((w) => w.id === last) || app.workspaces[0];
+  const first = (userMoved || activeHostID() !== bootHost) && app.ws
+    ? app.ws
+    : app.workspaces.find((w) => w.id === (bootHost === pageHostID() ? deepWs : null))
+      || app.workspaces.find((w) => w.id === want)
+      || app.workspaces.find((w) => w.id === last)
+      || app.workspaces[0];
   // An unreachable terminal list returns after one attempt and schedules the
   // next (D-reconnect), so boot becomes ready instead of hanging. A deep-linked
   // terminal is focused by the terminal-list success path above.
   const opening = switchWorkspace(first?.id || null, null, { intent: navigationIntent() });
   if (bootDown) void opening; else await opening;
+  if (!bootDown && bootOpening) await bootOpening;
+  if (bootCached) agents.syncWorkspaces();
   bootTerminals = null;
   closeBootEarly(); // the list never landed (or boot went elsewhere): nothing waits for them
-  sidebar.render();
   document.documentElement.dataset.ready = '1';
   // feat/custom-shortcuts: every module-level register() has run, so the
   // stored override layer can now be validated against the real command ids
@@ -2152,6 +2216,19 @@ const ready = (async () => {
   if (deepRace) void openRaceCompare(deepRace);
   maybeAutoOpen();
 })();
+afterFirstTerminalPaint(() => {
+  loadExtensions({
+    pick: (wsId, ctx) => switchWorkspace(wsId, ctx, { focus: true }),
+    notify: (msg, kind) => toast(msg, kind === 'error' ? 'err' : 'warn'),
+    openRef: async (wsId, ctx) => {
+      await switchWorkspace(wsId, ctx, { focus: true });
+      const a = ctx && (app.agentsByWs.get(wsId) || []).find((x) => x.context === ctx && x.terminal);
+      if (a) term.focusTerminal(a.terminal);
+    },
+  });
+  apiFor(activeHostID()).timezone().catch(() => {});
+  bootHostres?.start();
+});
 // WF-19: the once-a-day 「昨天没做完」 read waits until boot is done and the
 // first screen has settled, so it never competes with the startup reads.
 ready.then(() => setTimeout(() => { void checkDigestHint(); }, 5000));

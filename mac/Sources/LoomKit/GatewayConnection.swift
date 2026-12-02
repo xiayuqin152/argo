@@ -256,29 +256,35 @@ final class StreamOpener: @unchecked Sendable {
     private let endpoint: GatewayEndpoint
     private let headerLine: Data
     private let queue: DispatchQueue
+    private let callbackQueue: DispatchQueue
     private let completion: (Result<OpenedStream, GatewayError>) -> Void
     private var connector: GatewayConnector?
     private var connection: NWConnection?
     private var finished = false
     private var timer: DispatchWorkItem?
 
-    /// Opens a stream; `completion` runs once on `queue`. On failure the
-    /// connection is cancelled; on success the caller owns it.
-    static func open(_ endpoint: GatewayEndpoint, header: GatewayHeader, queue: DispatchQueue, timeout: TimeInterval = 10,
+    /// Opens a stream on `queue`; `completion` runs once on `callbackQueue ?? queue`.
+    /// On failure the connection is cancelled; on success the caller owns it.
+    static func open(_ endpoint: GatewayEndpoint, header: GatewayHeader, queue: DispatchQueue,
+                     callbackQueue: DispatchQueue? = nil, timeout: TimeInterval = 10,
                      completion: @escaping (Result<OpenedStream, GatewayError>) -> Void) {
+        let replyQueue = callbackQueue ?? queue
         let line: Data
         do { line = try header.line() } catch {
-            queue.async { completion(.failure(.protocolError("请求头无法编码"))) }
+            replyQueue.async { completion(.failure(.protocolError("请求头无法编码"))) }
             return
         }
-        StreamOpener(endpoint, line, queue, completion).start(timeout: timeout)
+        let opener = StreamOpener(endpoint, line, queue, replyQueue, completion)
+        queue.async { opener.start(timeout: timeout) }
     }
 
     private init(_ endpoint: GatewayEndpoint, _ headerLine: Data, _ queue: DispatchQueue,
+                 _ callbackQueue: DispatchQueue,
                  _ completion: @escaping (Result<OpenedStream, GatewayError>) -> Void) {
         self.endpoint = endpoint
         self.headerLine = headerLine
         self.queue = queue
+        self.callbackQueue = callbackQueue
         self.completion = completion
     }
 
@@ -334,68 +340,163 @@ final class StreamOpener: @unchecked Sendable {
         guard !finished else { return }
         finished = true
         timer?.cancel()
+        timer = nil
         connector?.cancel(); connector = nil
         if case .failure = result { connection?.cancel() }
         connection = nil
-        completion(result)
+        let completion = self.completion
+        if callbackQueue === queue {
+            completion(result)
+        } else {
+            callbackQueue.async { completion(result) }
+        }
     }
 }
 
-/// Copies bytes both ways between two connections on the same queue, with
-/// backpressure (the next read waits for the previous write), forwarding
-/// end-of-stream, and closing both when either fails or both ends finished.
+/// Copies bytes both ways between two connections on `queue`, with bounded
+/// pipelining for unfiltered streams and strict sequential backpressure for
+/// filtered streams, forwarding end-of-stream and closing both when either
+/// fails or both ends finish.
 final class Splice: @unchecked Sendable {
+    private static let chunkSize = 256 * 1024
+    private static let maxInFlight = 512 * 1024
+
+    private final class PipeState {
+        var inFlightBytes = 0
+        var inFlightSends = 0
+        var reading = false
+        var eofReceived = false
+        var pendingError = false
+    }
+
     let a: NWConnection
     let b: NWConnection
+    private let queue: DispatchQueue
     private var open = 2
     private var closed = false
+    private let pipeBtoA = PipeState()
+    private let pipeAtoB = PipeState()
     var onClose: (() -> Void)?
     var transferred: ((Bool, Int) -> Void)?
     var filterAtoB: ((Data) throws -> Data)?
     var filterBtoA: ((Data, @escaping (Result<Data, Error>) -> Void) -> Void)?
 
-    init(_ a: NWConnection, _ b: NWConnection) {
+    init(_ a: NWConnection, _ b: NWConnection, queue: DispatchQueue) {
         self.a = a
         self.b = b
+        self.queue = queue
     }
 
     /// `toA` / `toB` are bytes already read that belong to the other side.
     func start(toA: Data = Data(), toB: Data = Data()) {
+        queue.async { [self] in startOnQueue(toA: toA, toB: toB) }
+    }
+
+    private func startOnQueue(toA: Data, toB: Data) {
+        guard !closed else { return }
         for c in [a, b] {
             switch c.state {
             case .failed, .cancelled:
-                close()
+                closeOnQueue()
                 return
             default:
                 break
             }
             c.stateUpdateHandler = { [self] state in
                 switch state {
-                case .failed, .cancelled: close()
+                case .failed, .cancelled: closeOnQueue()
                 default: break
                 }
             }
         }
-        filteredSend(toA, from: b, to: a) { [self] in pump(b, a) }
-        filteredSend(toB, from: a, to: b) { [self] in pump(a, b) }
+        if filterAtoB == nil && filterBtoA == nil {
+            if !toA.isEmpty { pipelinedSend(toA, from: b, to: a, state: pipeBtoA) }
+            if pipeBtoA.inFlightBytes < Self.maxInFlight { pipelinedRead(from: b, to: a, state: pipeBtoA) }
+            if !toB.isEmpty { pipelinedSend(toB, from: a, to: b, state: pipeAtoB) }
+            if pipeAtoB.inFlightBytes < Self.maxInFlight { pipelinedRead(from: a, to: b, state: pipeAtoB) }
+        } else {
+            filteredSend(toA, from: b, to: a) { [self] in pump(b, a) }
+            filteredSend(toB, from: a, to: b) { [self] in pump(a, b) }
+        }
+    }
+
+    private func pipelinedRead(from: NWConnection, to: NWConnection, state: PipeState) {
+        guard !closed, !state.reading, !state.eofReceived, !state.pendingError else { return }
+        guard state.inFlightBytes < Self.maxInFlight else { return }
+        state.reading = true
+        from.receive(minimumIncompleteLength: 1, maximumLength: Self.chunkSize) { [self] data, _, isComplete, error in
+            state.reading = false
+            guard !closed else { return }
+            if let data, !data.isEmpty {
+                pipelinedSend(data, from: from, to: to, state: state)
+            }
+            if isComplete {
+                state.eofReceived = true
+                if state.inFlightSends == 0 {
+                    finishDirection(to)
+                }
+                return
+            }
+            if error != nil {
+                state.pendingError = true
+                if state.inFlightSends == 0 {
+                    closeOnQueue()
+                }
+                return
+            }
+            if state.inFlightBytes < Self.maxInFlight {
+                pipelinedRead(from: from, to: to, state: state)
+            }
+        }
+    }
+
+    private func pipelinedSend(_ data: Data, from: NWConnection, to: NWConnection, state: PipeState) {
+        guard !closed else { return }
+        let count = data.count
+        state.inFlightBytes += count
+        state.inFlightSends += 1
+        let toA = (to === a)
+        to.send(content: data, completion: .contentProcessed { [self] error in
+            state.inFlightBytes -= count
+            state.inFlightSends -= 1
+            guard !closed else { return }
+            if error != nil {
+                closeOnQueue()
+                return
+            }
+            transferred?(toA, count)
+            if state.inFlightSends == 0 {
+                if state.eofReceived {
+                    finishDirection(to)
+                    return
+                }
+                if state.pendingError {
+                    closeOnQueue()
+                    return
+                }
+            }
+            if !state.eofReceived && !state.pendingError && !state.reading && state.inFlightBytes < Self.maxInFlight {
+                pipelinedRead(from: from, to: to, state: state)
+            }
+        })
     }
 
     private func send(_ data: Data, to: NWConnection, then: @escaping () -> Void) {
         guard !data.isEmpty else { then(); return }
         to.send(content: data, completion: .contentProcessed { [self] error in
-            if error != nil { close() } else { transferred?(to === a, data.count); then() }
+            if error != nil { closeOnQueue() } else { transferred?(to === a, data.count); then() }
         })
     }
 
     private func pump(_ from: NWConnection, _ to: NWConnection) {
         guard !closed else { return }
-        from.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [self] data, _, isComplete, error in
+        from.receive(minimumIncompleteLength: 1, maximumLength: Self.chunkSize) { [self] data, _, isComplete, error in
             guard !closed else { return }
             let next = { [self] in
                 if isComplete {
                     finishDirection(to)
                 } else if error != nil {
-                    close()
+                    closeOnQueue()
                 } else {
                     pump(from, to)
                 }
@@ -414,23 +515,31 @@ final class Splice: @unchecked Sendable {
                 guard !closed else { return }
                 switch result {
                 case .success(let safe): send(safe, to: to, then: then)
-                case .failure: close()
+                case .failure: closeOnQueue()
                 }
             }
         } else if from === a, let filterAtoB, !data.isEmpty {
-            do { send(try filterAtoB(data), to: to, then: then) } catch { close() }
+            do { send(try filterAtoB(data), to: to, then: then) } catch { closeOnQueue() }
         } else { send(data, to: to, then: then) }
     }
 
     private func finishDirection(_ to: NWConnection) {
         to.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
         open -= 1
-        if open == 0 { close() }
+        if open == 0 { closeOnQueue() }
     }
 
     func close() {
+        a.cancel()
+        b.cancel()
+        queue.async { [self] in closeOnQueue() }
+    }
+
+    private func closeOnQueue() {
         guard !closed else { return }
         closed = true
+        a.stateUpdateHandler = nil
+        b.stateUpdateHandler = nil
         a.cancel()
         b.cancel()
         let onClose = self.onClose
