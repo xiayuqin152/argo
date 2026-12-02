@@ -1070,12 +1070,7 @@ class TerminalPane {
     // TM-08: one comparison per parsed write; the DOM changes only when the
     // button's state does.
     const scrolledUp = () => { const b = term.buffer.active; return b.type === 'normal' && b.viewportY < b.baseY; };
-    term.onWriteParsed(() => {
-      this.parsedVersion = (this.parsedVersion || 0) + 1;
-      this._linkBlockCache = null;
-      if (!this.syncing && scrolledUp()) this.setNewOutput(true);
-      this.mask.output();
-    });
+    term.onWriteParsed(() => { if (!this.syncing && scrolledUp()) this.setNewOutput(true); this.parsedVersion = (this.parsedVersion || 0) + 1; this._linkBlockCache = null; this.mask.output(); });
     // onScroll also fires for every output line; hints need the frame's final viewport.
     term.onScroll(() => {
       this.mask.scroll();
@@ -1091,11 +1086,7 @@ class TerminalPane {
         this.setTopNote(normal && b.viewportY === 0 && b.baseY > 0 && b.length >= term.rows + term.options.scrollback);
       });
     });
-    term.buffer.onBufferChange(() => {
-      this.parsedVersion = (this.parsedVersion || 0) + 1;
-      this._linkBlockCache = null;
-      this.setNewOutput(false); this.setTopNote(false); this.mask.restart();
-    });
+    term.buffer.onBufferChange(() => { this.setNewOutput(false); this.setTopNote(false); this.parsedVersion = (this.parsedVersion || 0) + 1; this._linkBlockCache = null; this.mask.restart(); });
     // FT124-03: covers for credentials while presenting, for this xterm.
     (this.mask ||= new TermMask(this)).restart();
     // stream bytes go through the command blocks (v1.22), which interleave their marks
