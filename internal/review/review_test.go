@@ -78,6 +78,7 @@ func TestIsTest(t *testing.T) {
 		"a_test.go": true, "web/x.spec.ts": true, "pkg/test_y.py": true, "testdata/z": true,
 		"src/latest.go": false, "x/tests/a.go": true, "x/__tests__/a.js": true, "test/a.c": true,
 		"contest/a.go": false, "test_y.go": false, "a.test.js": true, "attest.go": false, "foo_test": false,
+		"test": false, "a/test": false, "tests": false, "a/tests": false,
 	}
 	for p, want := range cases {
 		if got := IsTest(p); got != want {
@@ -153,13 +154,178 @@ func TestFilesSplitAndModes(t *testing.T) {
 }
 
 func TestParseNumstatNames(t *testing.T) {
-	ns := parseNameStatus([]byte("M\x00a b\x00R100\x00old\x00new\nline\x00D\x00中文\x00"))
-	if len(ns) != 3 || ns[0].Path != "a b" || ns[1].OldPath != "old" || ns[1].Path != "new\nline" || ns[2].Path != "中文" {
-		t.Fatalf("%+v", ns)
+	if empty := parseRawNumstat(nil); empty == nil || len(empty) != 0 {
+		t.Fatalf("empty parseRawNumstat = %#v, want non-nil empty slice", empty)
 	}
-	st := parseNumstat([]byte("1\t2\ta b\x003\t0\t\x00old\x00new\nline\x00-\t-\tbin\x00"))
-	if st["a b"].Added != 1 || st["new\nline"].Added != 3 || !st["bin"].Binary {
-		t.Fatalf("%+v", st)
+	// Mix SHA-1 (40 hex) and SHA-256 (64 hex) OIDs, spaces, newlines, Unicode,
+	// binary, and filenames starting with ':'.
+	oid1 := strings.Repeat("a", 40)
+	oid2 := strings.Repeat("b", 40)
+	oid256a := strings.Repeat("c", 64)
+	oid256b := strings.Repeat("d", 64)
+	raw := strings.Join([]string{
+		":100644 100644 " + oid1 + " " + oid2 + " M\x00a b\x00",
+		":100644 100644 " + oid256a + " " + oid256b + " R100\x00old\x00new\nline\x00",
+		":100644 000000 " + oid1 + " " + strings.Repeat("0", 40) + " D\x00中文\x00",
+		":000000 100644 " + strings.Repeat("0", 40) + " " + oid2 + " A\x00bin\x00",
+		":000000 100644 " + strings.Repeat("0", 40) + " " + oid2 + " A\x00:new.txt\x00",
+		":100644 100644 " + oid1 + " " + oid2 + " R095\x00:old\x00:new\x00",
+		"1\t2\ta b\x00",
+		"3\t0\t\x00old\x00new\nline\x00",
+		"0\t5\t中文\x00",
+		"-\t-\tbin\x00",
+		"4\t0\t:new.txt\x00",
+		"2\t1\t\x00:old\x00:new\x00",
+	}, "")
+	got := parseRawNumstat([]byte(raw))
+	if len(got) != 6 {
+		t.Fatalf("len=%d: %+v", len(got), got)
+	}
+	if got[0].Status != "M" || got[0].Path != "a b" || got[0].Added != 1 || got[0].Removed != 2 {
+		t.Fatalf("got[0]: %+v", got[0])
+	}
+	if got[1].Status != "R" || got[1].OldPath != "old" || got[1].Path != "new\nline" || got[1].Added != 3 || got[1].Removed != 0 {
+		t.Fatalf("got[1]: %+v", got[1])
+	}
+	if got[2].Status != "D" || got[2].Path != "中文" || got[2].Removed != 5 {
+		t.Fatalf("got[2]: %+v", got[2])
+	}
+	if got[3].Status != "A" || got[3].Path != "bin" || !got[3].Binary {
+		t.Fatalf("got[3]: %+v", got[3])
+	}
+	if got[4].Status != "A" || got[4].Path != ":new.txt" || got[4].Added != 4 {
+		t.Fatalf("got[4]: %+v", got[4])
+	}
+	if got[5].Status != "R" || got[5].OldPath != ":old" || got[5].Path != ":new" || got[5].Added != 2 || got[5].Removed != 1 {
+		t.Fatalf("got[5]: %+v", got[5])
+	}
+}
+
+func TestCountLinesStreaming(t *testing.T) {
+	dir := t.TempDir()
+	// Small buffer forces multiple Read() calls to exercise cross-read binary probe and last-byte tracking.
+	smallBuf := make([]byte, 128)
+
+	// Empty file.
+	pEmpty := filepath.Join(dir, "empty.txt")
+	write(t, pEmpty, "")
+	if n, bin := countLines(pEmpty, smallBuf); n != 0 || bin {
+		t.Fatalf("empty = (%d, %v), want (0, false)", n, bin)
+	}
+
+	// Trailing newline vs no trailing newline across chunk boundary.
+	pTrail := filepath.Join(dir, "trail.txt")
+	write(t, pTrail, strings.Repeat("abcd\n", 100))
+	if n, bin := countLines(pTrail, smallBuf); n != 100 || bin {
+		t.Fatalf("trail = (%d, %v), want (100, false)", n, bin)
+	}
+	pNoTrail := filepath.Join(dir, "notrail.txt")
+	write(t, pNoTrail, strings.Repeat("abcd\n", 100)+"tail")
+	if n, bin := countLines(pNoTrail, smallBuf); n != 101 || bin {
+		t.Fatalf("notrail = (%d, %v), want (101, false)", n, bin)
+	}
+
+	// NUL byte at index 7999 (inside 8000-byte binary probe across multiple 128-byte reads).
+	pBinEdge := filepath.Join(dir, "bin_edge.dat")
+	bEdge := bytes.Repeat([]byte("a"), 8000)
+	bEdge[7999] = 0
+	if err := os.WriteFile(pBinEdge, bEdge, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if n, bin := countLines(pBinEdge, smallBuf); n != 0 || !bin {
+		t.Fatalf("nul at 7999 = (%d, %v), want (0, true)", n, bin)
+	}
+
+	// NUL byte at index 8000 (outside 8000-byte probe): treated as text.
+	pAfterProbe := filepath.Join(dir, "after_probe.txt")
+	bAfter := bytes.Repeat([]byte("a"), 8001)
+	bAfter[8000] = 0
+	if err := os.WriteFile(pAfterProbe, bAfter, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if n, bin := countLines(pAfterProbe, smallBuf); n != 1 || bin {
+		t.Fatalf("nul at 8000 = (%d, %v), want (1, false)", n, bin)
+	}
+
+	// File exceeding maxCountBytes counts 0 and not binary.
+	pLarge := filepath.Join(dir, "large.txt")
+	if err := os.WriteFile(pLarge, bytes.Repeat([]byte("a"), maxCountBytes+1), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if n, bin := countLines(pLarge, smallBuf); n != 0 || bin {
+		t.Fatalf("large = (%d, %v), want (0, false)", n, bin)
+	}
+
+	// Symlink is never followed.
+	pLink := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(pTrail, pLink); err != nil {
+		t.Fatal(err)
+	}
+	if n, bin := countLines(pLink, smallBuf); n != 0 || bin {
+		t.Fatalf("symlink = (%d, %v), want (0, false)", n, bin)
+	}
+}
+
+func TestFilesUsesSingleGitDiff(t *testing.T) {
+	base := isolate(t)
+	repo := newRepo(t, filepath.Join(base, "home/r"))
+	run(t, repo, "checkout", "-q", "-b", "feature")
+	write(t, filepath.Join(repo, "src/app.go"), "package app\n\nfunc A() {}\nfunc B() {}\n")
+	write(t, filepath.Join(repo, ":colon.txt"), "hello\n")
+	run(t, repo, "add", "-A")
+	run(t, repo, "commit", "-q", "-m", "feature")
+	write(t, filepath.Join(repo, "untracked.txt"), "u1\nu2\n")
+
+	ctx := context.Background()
+	cRefs, err := Resolve(ctx, repo, Spec{Kind: KindRefs, Base: "main", Head: "feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cWT, err := Resolve(ctx, repo, Spec{Kind: KindWorktree})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	count := gitCounter(t, base)
+	gitLog := filepath.Join(base, "git.log")
+	countDiffs := func() int {
+		b, _ := os.ReadFile(gitLog)
+		n := 0
+		for _, line := range strings.Split(string(b), "\n") {
+			if strings.Contains(line, " diff ") {
+				n++
+			}
+		}
+		return n
+	}
+
+	files, _, err := Files(ctx, cRefs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 2 {
+		t.Fatalf("refs files: %+v", files)
+	}
+	if total := count(); total == 0 {
+		t.Fatal("gitCounter recorded 0 git invocations")
+	}
+	if diffs := countDiffs(); diffs != 1 {
+		b, _ := os.ReadFile(gitLog)
+		t.Fatalf("refs Files() executed %d git diff processes, want 1:\n%s", diffs, b)
+	}
+
+	// Worktree compare runs 1 git diff + 1 git ls-files concurrently.
+	_ = os.WriteFile(gitLog, nil, 0644)
+	files, _, err = Files(ctx, cWT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].Path != "untracked.txt" || files[0].Added != 2 {
+		t.Fatalf("worktree files: %+v", files)
+	}
+	if diffs := countDiffs(); diffs != 1 {
+		b, _ := os.ReadFile(gitLog)
+		t.Fatalf("worktree Files() executed %d git diff processes, want 1:\n%s", diffs, b)
 	}
 }
 

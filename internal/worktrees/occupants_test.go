@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/paths"
 	"loom/internal/procid"
 )
 
@@ -623,5 +624,232 @@ func TestAgentAppearingDuringDeleteIsRefused(t *testing.T) {
 	}
 	if _, statErr := os.Stat(path); statErr != nil {
 		t.Fatalf("工作树应保留：%v", statErr)
+	}
+}
+
+func TestExcludedDescendantsSemantics(t *testing.T) {
+	// Chain of 66 nodes: 1000 (depth 0) -> 1001 (depth 1) -> ... -> 1065 (depth 65).
+	byPID := make(map[int]*procid.Info, 100)
+	byPID[1000] = &procid.Info{PID: 1000, PPID: 1}
+	for i := 1; i <= 65; i++ {
+		byPID[1000+i] = &procid.Info{PID: 1000 + i, PPID: 1000 + i - 1}
+	}
+	// Missing root (2000 not in byPID), child 2001 -> 2002.
+	byPID[2001] = &procid.Info{PID: 2001, PPID: 2000}
+	byPID[2002] = &procid.Info{PID: 2002, PPID: 2001}
+	// Overlapping root: 3000 -> ... -> 3010 (also excluded) -> ... -> 3070 (depth 60 from 3010, 70 from 3000).
+	byPID[3000] = &procid.Info{PID: 3000, PPID: 1}
+	for i := 1; i <= 70; i++ {
+		byPID[3000+i] = &procid.Info{PID: 3000 + i, PPID: 3000 + i - 1}
+	}
+	// Cycle: 4001 -> 4002 -> 4003 -> 4001 (root 4001 excluded).
+	byPID[4001] = &procid.Info{PID: 4001, PPID: 4003}
+	byPID[4002] = &procid.Info{PID: 4002, PPID: 4001}
+	byPID[4003] = &procid.Info{PID: 4003, PPID: 4002}
+	// Unrelated cycle: 5001 <-> 5002 (neither excluded).
+	byPID[5001] = &procid.Info{PID: 5001, PPID: 5002}
+	byPID[5002] = &procid.Info{PID: 5002, PPID: 5001}
+
+	own := excludedDescendants(byPID, 1000, []int{2000, 3000, 3010, 4001, 0, -5, 1000})
+
+	// Depth 0..63 excluded, 64..65 kept.
+	for d := 0; d <= 63; d++ {
+		if !own[1000+d] {
+			t.Fatalf("depth %d should be excluded", d)
+		}
+	}
+	if own[1064] || own[1065] {
+		t.Fatalf("depth 64/65 should not be excluded: 64=%v 65=%v", own[1064], own[1065])
+	}
+	// Missing root's descendants excluded.
+	if !own[2001] || !own[2002] {
+		t.Fatalf("descendants of missing root 2000 should be excluded: 2001=%v 2002=%v", own[2001], own[2002])
+	}
+	// Overlapping root resets depth at 3010 -> 3070 (distance 60 from 3010) excluded.
+	if !own[3070] {
+		t.Fatal("overlapping root descendant 3070 (depth 60 from 3010) should be excluded")
+	}
+	// Cycles terminate and mark only reachable cycle members.
+	if !own[4001] || !own[4002] || !own[4003] {
+		t.Fatalf("cycle members under 4001 should be excluded: %v %v %v", own[4001], own[4002], own[4003])
+	}
+	if own[5001] || own[5002] {
+		t.Fatalf("unrelated cycle should not be excluded: %v %v", own[5001], own[5002])
+	}
+}
+
+func TestPathCanonicalizerParity(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real", "nested")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	regularFile := filepath.Join(realDir, "file.txt")
+	if err := os.WriteFile(regularFile, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dirLink := filepath.Join(base, "dir-link")
+	if err := os.Symlink(realDir, dirLink); err != nil {
+		t.Fatal(err)
+	}
+	fileLink := filepath.Join(base, "file-link")
+	if err := os.Symlink(regularFile, fileLink); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(base, "dangling")
+	if err := os.Symlink(filepath.Join(base, "does-not-exist"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	loopA := filepath.Join(base, "loop-a")
+	loopB := filepath.Join(base, "loop-b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+
+	canon := newPathCanonicalizer()
+	inputs := []string{
+		"",
+		"/",
+		base,
+		realDir,
+		filepath.Join(realDir, "missing", "deep"),
+		regularFile,
+		filepath.Join(regularFile, "child", "leaf"),
+		dirLink,
+		filepath.Join(dirLink, "file.txt"),
+		filepath.Join(dirLink, "missing", "child"),
+		filepath.Join(dirLink, "..", "nested"),
+		fileLink,
+		filepath.Join(fileLink, "child"),
+		dangling,
+		filepath.Join(dangling, "child"),
+		loopA,
+		filepath.Join(loopA, "child"),
+		"relative/sub/dir",
+	}
+	for _, in := range inputs {
+		got := canon.Canonical(in)
+		want := paths.Canonical(in)
+		if got != want {
+			t.Errorf("Canonical(%q) = %q, want %q", in, got, want)
+		}
+		// Second call exercises memoized cache hit and must return identical result.
+		if got2 := canon.Canonical(in); got2 != want {
+			t.Errorf("cached Canonical(%q) = %q, want %q", in, got2, want)
+		}
+	}
+}
+
+func TestOccupantScanDefersEnvPastDroppedHosts(t *testing.T) {
+	base := t.TempDir()
+	outer := filepath.Join(base, "outer")
+	inner := filepath.Join(outer, "inner")
+	if err := os.MkdirAll(inner, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	uid := uint32(os.Getuid())
+	scanner := newTestOccupantScanner(t)
+	envCalls := map[int]int{}
+	scanner.env = func(pid int, start string, keys ...string) (map[string]string, bool) {
+		envCalls[pid]++
+		return map[string]string{"TERM_PROGRAM": "vscode"}, true
+	}
+	scanner.startOf = func(int) string { return "s" }
+	scanner.args = func(int) []string { return nil }
+	shellPID := fakePIDBase + 201
+	agentPID := fakePIDBase + 202
+	scanner.snapshot = func(context.Context) (procid.Snapshot, error) {
+		return procid.Snapshot{
+			Processes: []procid.Info{
+				// shell above agent will be dropped by dropHostsAboveAgents
+				{PID: shellPID, PPID: 1, UID: uid, Start: "s", Name: "bash", TTY: 1},
+				// agent inside nested inner worktree appears in both outer and inner
+				{PID: agentPID, PPID: shellPID, UID: uid, Start: "s", Name: "claude", TTY: 1},
+			},
+			Cwds: map[int]string{
+				shellPID: inner,
+				agentPID: inner,
+			},
+		}, nil
+	}
+
+	got, err := scanner.Scan(context.Background(), []string{outer, inner}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if envCalls[shellPID] != 0 {
+		t.Fatalf("dropped shell pid %d invoked envOf %d times, want 0", shellPID, envCalls[shellPID])
+	}
+	if envCalls[agentPID] != 1 {
+		t.Fatalf("nested agent pid %d invoked envOf %d times, want 1 (cached across roots)", agentPID, envCalls[agentPID])
+	}
+	if len(got[outer]) != 1 || got[outer][0].Host != "vscode" || len(got[inner]) != 1 || got[inner][0].Host != "vscode" {
+		t.Fatalf("unexpected hosts: outer=%+v inner=%+v", got[outer], got[inner])
+	}
+
+	// Context cancellation during main loop populates non-empty fallback Host
+	// without calling envOf and without pruning existing seen entries.
+	ctx, cancel := context.WithCancel(context.Background())
+	p1 := fakePIDBase + 203
+	p2 := fakePIDBase + 204
+	envCalls = map[int]int{}
+	scanner.seen[procKey{pid: fakePIDBase + 299, start: "old"}] = cpuSample{ticks: 1}
+	scanner.snapshot = func(context.Context) (procid.Snapshot, error) {
+		return procid.Snapshot{
+			Processes: []procid.Info{
+				{PID: p1, PPID: 1, UID: uid, Start: "s", Name: "sleep", TTY: 1},
+				{PID: p2, PPID: 1, UID: uid, Start: "s", Name: "sleep", TTY: 0},
+			},
+			Cwds: map[int]string{p1: outer, p2: outer},
+		}, nil
+	}
+	scanner.now = func() time.Time {
+		cancel()
+		return time.Now()
+	}
+	partial, err := scanner.scan(ctx, ctx, []string{outer}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if len(partial[outer]) != 1 || partial[outer][0].Host != "terminal" {
+		t.Fatalf("canceled partial occupant should have fallback Host: %+v", partial[outer])
+	}
+	if len(envCalls) != 0 {
+		t.Fatalf("canceled scan should not call envOf: %v", envCalls)
+	}
+	if _, ok := scanner.seen[procKey{pid: fakePIDBase + 299, start: "old"}]; !ok {
+		t.Fatal("canceled scan should not prune o.seen")
+	}
+}
+
+func TestScriptInterpreterMatches(t *testing.T) {
+	for name, want := range map[string]bool{
+		"python":     true,
+		"PYTHON3":    true,
+		"python3.12": true,
+		"python2.7":  true,
+		"python-3":   true,
+		"node":       true,
+		"nodejs":     true,
+		"node-20":    true,
+		"ruby":       true,
+		"perl":       true,
+		"php":        true,
+		"bun":        true,
+		"deno":       true,
+		"java":       true,
+		"  Node  ":   true,
+		"pythonx":    false,
+		"nodes":      false,
+		"bash":       false,
+		"zsh":        false,
+		"":           false,
+	} {
+		if got := scriptInterpreter(name); got != want {
+			t.Errorf("scriptInterpreter(%q) = %v, want %v", name, got, want)
+		}
 	}
 }

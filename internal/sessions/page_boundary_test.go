@@ -160,3 +160,125 @@ func TestReadPageBudgetProgress(t *testing.T) {
 		t.Fatalf("bounded continuation lost progress: %+v %v", next, err)
 	}
 }
+
+func TestReadChatPageAfterNoOpPollAllocGuard(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "poll.jsonl")
+	pageTranscript(t, path, 10, "")
+	ctx := context.Background()
+	initial, err := ReadChatPage(ctx, "claude", path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			got, err := ReadChatPageAfter(ctx, "claude", path, initial.Size)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if got.Start != initial.Size || got.End != initial.Size || len(got.Records) != 0 {
+				b.Fatalf("unexpected no-op poll result: %+v", got)
+			}
+		}
+	})
+	if bytesPerOp := res.AllocedBytesPerOp(); bytesPerOp >= 4096 {
+		t.Fatalf("no-op ReadChatPageAfter allocated %d B/op (%d allocs/op), want < 4096 B/op", bytesPerOp, res.AllocsPerOp())
+	}
+}
+
+func TestOpenTranscriptEdgeFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data string
+		want int64
+	}{
+		{"empty", "", 0},
+		{"single-LF", "\n", 1},
+		{"single-non-LF", "x", 0},
+		{"complete", "a\nb\n", 4},
+		{"incomplete-short", "a\nb\npartial", 4},
+		{"incomplete-over-chunk", "first\n" + strings.Repeat("x", pageChunk+123), 6},
+		{"no-LF-over-chunk", strings.Repeat("x", pageChunk+123), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "t.jsonl")
+			writeFile(t, path, tc.data)
+			f, size, err := openTranscript(path)
+			if err != nil {
+				t.Fatalf("openTranscript: %v", err)
+			}
+			f.Close()
+			if size != tc.want {
+				t.Fatalf("openTranscript(%s) size = %d, want %d", tc.name, size, tc.want)
+			}
+		})
+	}
+}
+
+func TestReadPageRecordSizeRangesAndChunkBoundaries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mixed.jsonl")
+	small := claudeJSONL(t, claudeRecord("user", "SMALL_MSG", "2026-11-17T00:00:00Z"))
+	mediumText := "MEDIUM_" + strings.Repeat("m", 16<<10) // between 4 KiB and 256 KiB
+	medium := claudeJSONL(t, claudeRecord("assistant", mediumText, "2026-11-17T00:00:01Z"))
+	toolMid := claudeJSONL(t, claudeBlocks("user", "2026-11-17T00:00:02Z", map[string]any{
+		"type": "tool_result", "tool_use_id": "t1", "content": strings.Repeat("r", 8<<10),
+	}))
+	largeText := "LARGE_" + strings.Repeat("L", pageChunk+4096) // > 256 KiB
+	large := claudeJSONL(t, claudeRecord("user", largeText, "2026-11-17T00:00:03Z"))
+	toolHuge := claudeJSONL(t, claudeBlocks("user", "2026-11-17T00:00:04Z", map[string]any{
+		"type": "tool_result", "tool_use_id": "t2", "content": strings.Repeat("z", pageChunk+2048),
+	}))
+	// Place a record ending exactly on a pageChunk boundary relative to EOF.
+	tail := claudeJSONL(t, claudeRecord("assistant", "TAIL_MSG", "2026-11-17T00:00:06Z"))
+	padLen := pageChunk - len(tail)
+	// Pad an exact-chunk-boundary record before tail.
+	boundaryProbe := claudeJSONL(t, claudeRecord("user", "BOUNDARY_", "2026-11-17T00:00:05Z"))
+	if padLen > len(boundaryProbe) {
+		boundaryProbe = claudeJSONL(t, claudeRecord("user", "BOUNDARY_"+strings.Repeat("b", padLen-len(boundaryProbe)), "2026-11-17T00:00:05Z"))
+	}
+
+	content := small + medium + toolMid + large + toolHuge + boundaryProbe + tail
+	writeFile(t, path, content)
+	ctx := context.Background()
+
+	// Forward full read.
+	fwd, err := ReadPageAfter(ctx, "claude", path, 0, 40)
+	if err != nil {
+		t.Fatalf("ReadPageAfter: %v", err)
+	}
+	// Backward full read.
+	back, err := ReadPage(ctx, "claude", path, 0, 40)
+	if err != nil {
+		t.Fatalf("ReadPage: %v", err)
+	}
+	fwdTexts := pageTexts(fwd)
+	backTexts := pageTexts(back)
+	if len(fwdTexts) != 5 || strings.Join(fwdTexts, "\n") != strings.Join(backTexts, "\n") {
+		t.Fatalf("forward/backward mismatch: fwd=%d back=%d", len(fwdTexts), len(backTexts))
+	}
+	if fwdTexts[0] != "SMALL_MSG" || !strings.HasPrefix(fwdTexts[1], "MEDIUM_") || !strings.HasPrefix(fwdTexts[2], "LARGE_") || !strings.HasPrefix(fwdTexts[3], "BOUNDARY_") || fwdTexts[4] != "TAIL_MSG" {
+		t.Fatalf("unexpected decoded messages: %q %q %q %q %q", fwdTexts[0], fwdTexts[1][:min(16, len(fwdTexts[1]))], fwdTexts[2][:min(16, len(fwdTexts[2]))], fwdTexts[3][:min(16, len(fwdTexts[3]))], fwdTexts[4])
+	}
+
+	// Chat mode forward & backward parity.
+	chatFwd, err := ReadChatPageAfter(ctx, "claude", path, 0)
+	if err != nil {
+		t.Fatalf("ReadChatPageAfter: %v", err)
+	}
+	chatBack, err := ReadChatPage(ctx, "claude", path, 0)
+	if err != nil {
+		t.Fatalf("ReadChatPage: %v", err)
+	}
+	if len(chatFwd.Records) != len(chatBack.Records) || chatFwd.End != int64(len(content)) || chatBack.Start != 0 {
+		t.Fatalf("chat forward/backward mismatch: fwd=%d [%d,%d) back=%d [%d,%d)", len(chatFwd.Records), chatFwd.Start, chatFwd.End, len(chatBack.Records), chatBack.Start, chatBack.End)
+	}
+
+	// ReadPageAround at the medium record offset (single openTranscript + checkCursor).
+	around, err := ReadPageAround(ctx, "claude", path, int64(len(small)))
+	if err != nil {
+		t.Fatalf("ReadPageAround: %v", err)
+	}
+	if strings.Join(pageTexts(around), "\n") != strings.Join(fwdTexts, "\n") || around.Start != 0 || around.End != int64(len(content)) || around.Size != int64(len(content)) {
+		t.Fatalf("ReadPageAround mismatch: [%d,%d) size=%d count=%d", around.Start, around.End, around.Size, len(pageTexts(around)))
+	}
+}

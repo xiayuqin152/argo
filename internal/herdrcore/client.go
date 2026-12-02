@@ -68,6 +68,13 @@ const (
 	defaultStartTimeout = 20 * time.Second
 	heartbeatGap        = 45 * time.Second
 	maxPlainLine        = 64 << 20
+	plainReaderBufSize  = 64 << 10
+	maxPooledReqBufCap  = 64 << 10
+)
+
+var (
+	requiredGenerationVal = uint32(RequiredGeneration)
+	emptyStringMap        = map[string]string{}
 )
 
 // CoreInfo identifies a herdr-core instance.
@@ -541,8 +548,7 @@ func (c *Client) performHello(ctx context.Context, conn net.Conn, wantFramed boo
 		_ = conn.SetDeadline(time.Time{})
 	}()
 
-	gen := uint32(RequiredGeneration)
-	params := HelloParams{Framed: wantFramed, Generation: &gen}
+	params := HelloParams{Framed: wantFramed, Generation: &requiredGenerationVal}
 	id := c.seq.Add(1)
 	idStr := strconv.FormatInt(id, 10)
 	if err := writePlainRequest(conn, id, "hello", params); err != nil {
@@ -558,7 +564,20 @@ func (c *Client) performHello(ctx context.Context, conn net.Conn, wantFramed boo
 	// CRITICAL wire rule (a): keep this exact *bufio.Reader across the transition
 	// to binary framed reading so any bytes read past '\n' of the hello JSON line
 	// remain buffered and are read first as the initial 9-byte frame header!
-	br := bufio.NewReaderSize(conn, 64<<10)
+	// Pool ONLY plain (!wantFramed) readers; framed connections keep a dedicated
+	// unpooled reader owned by framedConn.readLoop.
+	var br *bufio.Reader
+	keepReader := wantFramed
+	if wantFramed {
+		br = bufio.NewReaderSize(conn, plainReaderBufSize)
+	} else {
+		br = getPlainReader(conn)
+		defer func() {
+			if !keepReader {
+				putPlainReader(br)
+			}
+		}()
+	}
 	for {
 		line, err := readPlainLine(br, maxPlainLine)
 		if err != nil {
@@ -591,6 +610,7 @@ func (c *Client) performHello(ctx context.Context, conn net.Conn, wantFramed boo
 		if err := env.decode(&out); err != nil {
 			return nil, nil, err
 		}
+		keepReader = true
 		return br, &out, nil
 	}
 }
@@ -599,11 +619,12 @@ func (c *Client) performHello(ctx context.Context, conn net.Conn, wantFramed boo
 // Returns (*HelloResult, nil) when alive, ErrNoSocket when ENOENT/ECONNREFUSED,
 // and ErrBusy when net.Dial succeeds or stalls without completing hello.
 func (c *Client) Probe(ctx context.Context) (*HelloResult, error) {
-	conn, _, res, err := c.dialAndHandshake(ctx, false, false)
+	conn, br, res, err := c.dialAndHandshake(ctx, false, false)
 	if err != nil {
 		return nil, err
 	}
 	_ = conn.Close()
+	putPlainReader(br)
 	return res, nil
 }
 
@@ -962,6 +983,7 @@ func (c *Client) callWithAutoStart(ctx context.Context, timeout time.Duration, a
 	if err != nil {
 		return err
 	}
+	defer putPlainReader(br)
 	defer conn.Close()
 
 	if method == "hello" {
@@ -1031,12 +1053,8 @@ func (c *Client) ServerStatus(ctx context.Context) (*StatusResult, error) {
 // and live terminals running for the next core to adopt). See HotRestart to
 // both send server.restart and launch the replacement core immediately.
 func (c *Client) ServerRestart(ctx context.Context, environment map[string]string) (*StopResult, error) {
-	var params any = struct{}{}
-	if len(environment) > 0 {
-		params = map[string]any{"environment": environment}
-	}
 	var out StopResult
-	if err := c.Call(ctx, defaultCallTimeout, "server.restart", params, &out); err != nil {
+	if err := c.Call(ctx, defaultCallTimeout, "server.restart", serverRestartParam{Environment: environment}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -1141,7 +1159,7 @@ func (c *Client) TerminalList(ctx context.Context, params ListParams) (*ListResu
 // TerminalGet calls terminal.get.
 func (c *Client) TerminalGet(ctx context.Context, terminal string) (*Terminal, error) {
 	var out Terminal
-	if err := c.Call(ctx, defaultCallTimeout, "terminal.get", map[string]any{"terminal": terminal}, &out); err != nil {
+	if err := c.Call(ctx, defaultCallTimeout, "terminal.get", terminalParam{Terminal: terminal}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -1154,7 +1172,7 @@ func (c *Client) TerminalRead(ctx context.Context, terminal string, lines int) (
 		lines = 0
 	}
 	var out ReadResult
-	if err := c.Call(ctx, defaultCallTimeout, "terminal.read", map[string]any{"terminal": terminal, "lines": lines}, &out); err != nil {
+	if err := c.Call(ctx, defaultCallTimeout, "terminal.read", terminalReadParam{Terminal: terminal, Lines: lines}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -1163,10 +1181,10 @@ func (c *Client) TerminalRead(ctx context.Context, terminal string, lines int) (
 // TerminalLabel calls terminal.label.
 func (c *Client) TerminalLabel(ctx context.Context, terminal string, labels map[string]string) (*Terminal, error) {
 	if labels == nil {
-		labels = map[string]string{}
+		labels = emptyStringMap
 	}
 	var out Terminal
-	if err := c.Call(ctx, defaultCallTimeout, "terminal.label", map[string]any{"terminal": terminal, "labels": labels}, &out); err != nil {
+	if err := c.Call(ctx, defaultCallTimeout, "terminal.label", terminalLabelParam{Terminal: terminal, Labels: labels}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -1175,7 +1193,7 @@ func (c *Client) TerminalLabel(ctx context.Context, terminal string, labels map[
 // TerminalKill calls terminal.kill.
 func (c *Client) TerminalKill(ctx context.Context, terminal string) (*Terminal, error) {
 	var out Terminal
-	if err := c.Call(ctx, defaultKillTimeout, "terminal.kill", map[string]any{"terminal": terminal}, &out); err != nil {
+	if err := c.Call(ctx, defaultKillTimeout, "terminal.kill", terminalParam{Terminal: terminal}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -1184,7 +1202,7 @@ func (c *Client) TerminalKill(ctx context.Context, terminal string) (*Terminal, 
 // TerminalRm calls terminal.rm to remove a finished terminal.
 func (c *Client) TerminalRm(ctx context.Context, terminal string) (*RemoveResult, error) {
 	var out RemoveResult
-	if err := c.Call(ctx, defaultCallTimeout, "terminal.rm", map[string]any{"terminal": terminal}, &out); err != nil {
+	if err := c.Call(ctx, defaultCallTimeout, "terminal.rm", terminalParam{Terminal: terminal}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -1193,7 +1211,7 @@ func (c *Client) TerminalRm(ctx context.Context, terminal string) (*RemoveResult
 // DocGet calls doc.get.
 func (c *Client) DocGet(ctx context.Context, name string) (*DocGetResult, error) {
 	var out DocGetResult
-	if err := c.Call(ctx, defaultListTimeout, "doc.get", map[string]any{"name": name}, &out); err != nil {
+	if err := c.Call(ctx, defaultListTimeout, "doc.get", docGetParam{Name: name}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -1202,7 +1220,7 @@ func (c *Client) DocGet(ctx context.Context, name string) (*DocGetResult, error)
 // DocSet calls doc.set with optimistic concurrency control at version.
 func (c *Client) DocSet(ctx context.Context, name string, value any, version uint64) (*DocSetResult, error) {
 	var out DocSetResult
-	if err := c.Call(ctx, defaultCallTimeout, "doc.set", map[string]any{"name": name, "value": value, "version": version}, &out); err != nil {
+	if err := c.Call(ctx, defaultCallTimeout, "doc.set", docSetParam{Name: name, Value: value, Version: version}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -1216,6 +1234,7 @@ func (c *Client) Subscribe(ctx context.Context, params SubscribeParams, onReady 
 	if err != nil {
 		return err
 	}
+	defer putPlainReader(br)
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
@@ -1231,6 +1250,7 @@ func (c *Client) Subscribe(ctx context.Context, params SubscribeParams, onReady 
 	}
 
 	live := false
+	var lastDeadlineRefresh time.Time
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1265,14 +1285,19 @@ func (c *Client) Subscribe(ctx context.Context, params SubscribeParams, onReady 
 				return err
 			}
 			_ = conn.SetWriteDeadline(time.Time{})
-			_ = conn.SetReadDeadline(time.Now().Add(heartbeatGap))
+			now := time.Now()
+			_ = conn.SetReadDeadline(now.Add(heartbeatGap))
+			lastDeadlineRefresh = now
 			live = true
 			if onReady != nil {
 				onReady(sub)
 			}
 			continue
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(heartbeatGap))
+		if now := time.Now(); now.Sub(lastDeadlineRefresh) >= time.Second {
+			_ = conn.SetReadDeadline(now.Add(heartbeatGap))
+			lastDeadlineRefresh = now
+		}
 		if onEvent != nil {
 			if ev, ok := decodeNotificationEvent(env); ok {
 				onEvent(ev)
@@ -1335,35 +1360,159 @@ func (r rpcEnvelope) decode(out any) error {
 	return json.Unmarshal(r.Result, out)
 }
 
+type rpcRequest struct {
+	JSONRPC string `json:"jsonrpc"`
+	ID      int64  `json:"id"`
+	Method  string `json:"method"`
+	Params  any    `json:"params"`
+}
+
+type serverRestartParam struct {
+	Environment map[string]string `json:"environment,omitempty"`
+}
+
+type terminalParam struct {
+	Terminal string `json:"terminal"`
+}
+
+type terminalReadParam struct {
+	Terminal string `json:"terminal"`
+	Lines    int    `json:"lines"`
+}
+
+type terminalLabelParam struct {
+	Terminal string            `json:"terminal"`
+	Labels   map[string]string `json:"labels"`
+}
+
+type docGetParam struct {
+	Name string `json:"name"`
+}
+
+type docSetParam struct {
+	Name    string `json:"name"`
+	Value   any    `json:"value"`
+	Version uint64 `json:"version"`
+}
+
+type reqEncoder struct {
+	buf bytes.Buffer
+	enc *json.Encoder
+	req rpcRequest
+}
+
+var reqEncoderPool = sync.Pool{
+	New: func() any {
+		e := &reqEncoder{}
+		e.buf.Grow(512)
+		e.enc = json.NewEncoder(&e.buf)
+		return e
+	},
+}
+
+func encodeRequest(id int64, method string, params any, trailingNewline bool) ([]byte, *reqEncoder, error) {
+	if params == nil {
+		params = struct{}{}
+	}
+	e := reqEncoderPool.Get().(*reqEncoder)
+	e.buf.Reset()
+	e.req = rpcRequest{
+		JSONRPC: "2.0",
+		ID:      id,
+		Method:  method,
+		Params:  params,
+	}
+	if err := e.enc.Encode(&e.req); err != nil {
+		e.req = rpcRequest{}
+		return nil, nil, err
+	}
+	b := e.buf.Bytes()
+	if !trailingNewline && len(b) > 0 && b[len(b)-1] == '\n' {
+		b = b[:len(b)-1]
+	}
+	return b, e, nil
+}
+
+func putReqEncoder(e *reqEncoder) {
+	if e == nil {
+		return
+	}
+	e.req = rpcRequest{}
+	if e.buf.Cap() > maxPooledReqBufCap {
+		return
+	}
+	e.buf.Reset()
+	reqEncoderPool.Put(e)
+}
+
+var plainReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, plainReaderBufSize)
+	},
+}
+
+func getPlainReader(r io.Reader) *bufio.Reader {
+	br := plainReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br
+}
+
+func putPlainReader(br *bufio.Reader) {
+	if br == nil {
+		return
+	}
+	br.Reset(nil)
+	plainReaderPool.Put(br)
+}
+
 func marshalRequest(id int64, method string, params any) ([]byte, error) {
 	if params == nil {
 		params = struct{}{}
 	}
-	return json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      id,
-		"method":  method,
-		"params":  params,
+	return json.Marshal(rpcRequest{
+		JSONRPC: "2.0",
+		ID:      id,
+		Method:  method,
+		Params:  params,
 	})
 }
 
 func writePlainRequest(w io.Writer, id int64, method string, params any) error {
-	req, err := marshalRequest(id, method, params)
+	req, enc, err := encodeRequest(id, method, params, true)
 	if err != nil {
 		return err
 	}
-	_, err = w.Write(append(req, '\n'))
+	_, err = w.Write(req)
+	putReqEncoder(enc)
 	return err
 }
 
 func readPlainLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
-	var buf []byte
+	chunk, err := r.ReadSlice('\n')
+	if len(chunk) > maxBytes {
+		return nil, fmt.Errorf("herdr-core line exceeds %d bytes", maxBytes)
+	}
+	switch {
+	case err == nil:
+		return bytes.TrimRight(chunk, "\r\n"), nil
+	case len(chunk) > 0 && errors.Is(err, io.EOF):
+		return bytes.TrimRight(chunk, "\r\n"), nil
+	case !errors.Is(err, bufio.ErrBufferFull):
+		return nil, err
+	}
+
+	capHint := len(chunk) * 2
+	if capHint > maxBytes || capHint < len(chunk) {
+		capHint = maxBytes
+	}
+	buf := make([]byte, len(chunk), capHint)
+	copy(buf, chunk)
 	for {
-		chunk, err := r.ReadSlice('\n')
-		buf = append(buf, chunk...)
-		if len(buf) > maxBytes {
+		chunk, err = r.ReadSlice('\n')
+		if len(buf)+len(chunk) > maxBytes {
 			return nil, fmt.Errorf("herdr-core line exceeds %d bytes", maxBytes)
 		}
+		buf = append(buf, chunk...)
 		switch {
 		case err == nil:
 			return bytes.TrimRight(buf, "\r\n"), nil

@@ -3,6 +3,8 @@ package review
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -392,8 +394,15 @@ func (t *Totals) add(f File) {
 // *.spec.* or test_*.py. Everything else is production code.
 func IsTest(p string) bool {
 	p = filepath.ToSlash(p)
-	dirs := strings.Split(path.Dir(p), "/")
-	for _, d := range dirs {
+	for rem := path.Dir(p); len(rem) > 0; {
+		var d string
+		if i := strings.IndexByte(rem, '/'); i >= 0 {
+			d = rem[:i]
+			rem = rem[i+1:]
+		} else {
+			d = rem
+			rem = ""
+		}
 		switch d {
 		case "test", "tests", "__tests__", "testdata":
 			return true
@@ -415,8 +424,8 @@ func IsTest(p string) bool {
 	return false
 }
 
-// Files lists the changed files of c (one numstat and one name-status run,
-// plus the untracked files when the working tree is compared).
+// Files lists the changed files of c (one raw+numstat diff run, plus the
+// untracked files concurrently when the working tree is compared).
 func Files(ctx context.Context, c Compare) ([]File, Totals, error) {
 	rng := []string{c.Base}
 	if c.Head != "" {
@@ -431,26 +440,35 @@ func Files(ctx context.Context, c Compare) ([]File, Totals, error) {
 		return nil, Totals{}, err
 	}
 	defer done()
-	num, err := gitEnv(ctx, c.Repo, env, append(append([]string{"diff", "-M", "--numstat", "-z"}, rng...), tail...)...)
-	if err != nil {
-		return nil, Totals{}, err
-	}
-	ns, err := gitEnv(ctx, c.Repo, env, append(append([]string{"diff", "-M", "--name-status", "-z"}, rng...), tail...)...)
-	if err != nil {
-		return nil, Totals{}, err
-	}
-	files := parseNameStatus(ns)
-	stats := parseNumstat(num)
-	for i := range files {
-		if s, ok := stats[files[i].Path]; ok {
-			files[i].Added, files[i].Removed, files[i].Binary = s.Added, s.Removed, s.Binary
-		}
-		files[i].Test = IsTest(files[i].Path)
-	}
+	var (
+		uDone           chan struct{}
+		cancelUntracked context.CancelFunc
+		untracked       []File
+		uErr            error
+	)
 	if c.Head == "" && !c.snapshotBase {
-		untracked, err := untrackedFiles(ctx, c.Repo, c.Paths)
-		if err != nil {
-			return nil, Totals{}, err
+		var uCtx context.Context
+		uCtx, cancelUntracked = context.WithCancel(ctx)
+		defer cancelUntracked()
+		uDone = make(chan struct{})
+		go func() {
+			defer close(uDone)
+			untracked, uErr = untrackedFiles(uCtx, c.Repo, c.Paths)
+		}()
+	}
+	raw, diffErr := gitEnv(ctx, c.Repo, env, append(append([]string{"diff", "-M", "--raw", "--numstat", "-z"}, rng...), tail...)...)
+	if diffErr != nil {
+		if uDone != nil {
+			cancelUntracked()
+			<-uDone
+		}
+		return nil, Totals{}, diffErr
+	}
+	files := parseRawNumstat(raw)
+	if uDone != nil {
+		<-uDone
+		if uErr != nil {
+			return nil, Totals{}, uErr
 		}
 		files = append(files, untracked...)
 	}
@@ -493,62 +511,101 @@ func Files(ctx context.Context, c Compare) ([]File, Totals, error) {
 	return files, t, nil
 }
 
-// parseNameStatus reads `git diff --name-status -z`: "M\0path\0" or
-// "R100\0old\0new\0".
-func parseNameStatus(b []byte) []File {
-	f := strings.Split(strings.TrimSuffix(string(b), "\x00"), "\x00")
-	out := []File{}
-	for i := 0; i < len(f); {
-		st := f[i]
-		if st == "" {
-			i++
-			continue
-		}
-		code := st[:1]
-		if (code == "R" || code == "C") && i+2 < len(f) {
-			out = append(out, File{Status: code, OldPath: f[i+1], Path: f[i+2]})
-			i += 3
-			continue
-		}
-		if i+1 >= len(f) {
-			break
-		}
-		out = append(out, File{Status: code, Path: f[i+1]})
-		i += 2
-	}
-	return out
-}
-
 type lineStat struct {
 	Added, Removed int
 	Binary         bool
 }
 
-// parseNumstat reads `git diff --numstat -z`: "a\tr\tpath\0", or
-// "a\tr\t\0old\0new\0" for a rename; "-\t-" marks a binary file.
-func parseNumstat(b []byte) map[string]lineStat {
-	f := strings.Split(strings.TrimSuffix(string(b), "\x00"), "\x00")
-	out := map[string]lineStat{}
-	for i := 0; i < len(f); i++ {
-		parts := strings.SplitN(f[i], "\t", 3)
-		if len(parts) != 3 {
+// parseRawNumstat reads `git diff --raw --numstat -z`: leading raw records
+// (":<m1> <m2> <o1> <o2> <status>\0path\0", or "\0old\0new\0" for R/C),
+// followed by numstat records ("a\tr\tpath\0", or "a\tr\t\0old\0new\0" for
+// renames; "-\t-" marks a binary file).
+func parseRawNumstat(b []byte) []File {
+	if len(b) == 0 {
+		return []File{}
+	}
+	rem := string(b)
+	nextTok := func() (string, bool) {
+		if len(rem) == 0 {
+			return "", false
+		}
+		if i := strings.IndexByte(rem, 0); i >= 0 {
+			tok := rem[:i]
+			rem = rem[i+1:]
+			return tok, true
+		}
+		tok := rem
+		rem = ""
+		return tok, true
+	}
+	files := []File{}
+	for len(rem) > 0 && rem[0] == ':' {
+		hdr, ok := nextTok()
+		if !ok {
+			break
+		}
+		sp := strings.LastIndexByte(hdr, ' ')
+		if sp < 0 || sp+1 >= len(hdr) {
 			continue
 		}
-		var s lineStat
-		if parts[0] == "-" && parts[1] == "-" {
-			s.Binary = true
+		code := hdr[sp+1 : sp+2]
+		if code == "R" || code == "C" {
+			oldPath, ok1 := nextTok()
+			newPath, ok2 := nextTok()
+			if !ok1 || !ok2 {
+				break
+			}
+			files = append(files, File{Status: code, OldPath: oldPath, Path: newPath})
 		} else {
-			s.Added, _ = strconv.Atoi(parts[0])
-			s.Removed, _ = strconv.Atoi(parts[1])
+			p, ok := nextTok()
+			if !ok {
+				break
+			}
+			files = append(files, File{Status: code, Path: p})
 		}
-		p := parts[2]
-		if p == "" && i+2 < len(f) {
-			p = f[i+2]
-			i += 2
-		}
-		out[p] = s
 	}
-	return out
+	stats := make(map[string]lineStat, len(files))
+	for len(rem) > 0 {
+		rec, ok := nextTok()
+		if !ok {
+			break
+		}
+		t1 := strings.IndexByte(rec, '\t')
+		if t1 < 0 {
+			continue
+		}
+		rest := rec[t1+1:]
+		t2 := strings.IndexByte(rest, '\t')
+		if t2 < 0 {
+			continue
+		}
+		addStr := rec[:t1]
+		remStr := rest[:t2]
+		p := rest[t2+1:]
+		var st lineStat
+		if addStr == "-" && remStr == "-" {
+			st.Binary = true
+		} else {
+			st.Added, _ = strconv.Atoi(addStr)
+			st.Removed, _ = strconv.Atoi(remStr)
+		}
+		if p == "" {
+			_, ok1 := nextTok()
+			newPath, ok2 := nextTok()
+			if !ok1 || !ok2 {
+				break
+			}
+			p = newPath
+		}
+		stats[p] = st
+	}
+	for i := range files {
+		if st, ok := stats[files[i].Path]; ok {
+			files[i].Added, files[i].Removed, files[i].Binary = st.Added, st.Removed, st.Binary
+		}
+		files[i].Test = IsTest(files[i].Path)
+	}
+	return files
 }
 
 // maxCountBytes bounds the untracked files whose lines are counted.
@@ -560,13 +617,26 @@ func untrackedFiles(ctx context.Context, repo string, only []string) ([]File, er
 	if err != nil {
 		return nil, err
 	}
-	files := []File{}
-	for _, p := range strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00") {
+	if len(out) == 0 {
+		return []File{}, nil
+	}
+	s := string(out)
+	files := make([]File, 0, strings.Count(s, "\x00"))
+	buf := make([]byte, 32<<10)
+	for rem := s; len(rem) > 0; {
+		var p string
+		if i := strings.IndexByte(rem, 0); i >= 0 {
+			p = rem[:i]
+			rem = rem[i+1:]
+		} else {
+			p = rem
+			rem = ""
+		}
 		if p == "" {
 			continue
 		}
 		f := File{Path: p, Status: "?", Test: IsTest(p)}
-		f.Added, f.Binary = countLines(filepath.Join(repo, p))
+		f.Added, f.Binary = countLines(filepath.Join(repo, p), buf)
 		files = append(files, f)
 	}
 	return files, nil
@@ -574,23 +644,56 @@ func untrackedFiles(ctx context.Context, repo string, only []string) ([]File, er
 
 // countLines counts the lines of a regular file (never following a
 // symlink); binary or large files count 0.
-func countLines(p string) (int, bool) {
+func countLines(p string, buf []byte) (int, bool) {
 	info, err := os.Lstat(p)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxCountBytes {
 		return 0, false
 	}
-	b, err := os.ReadFile(p)
+	f, err := os.Open(p)
 	if err != nil {
 		return 0, false
 	}
-	if bytes.IndexByte(b[:min(len(b), 8000)], 0) >= 0 {
-		return 0, true
+	defer f.Close()
+	if len(buf) == 0 {
+		buf = make([]byte, 32<<10)
 	}
-	n := bytes.Count(b, []byte{'\n'})
-	if len(b) > 0 && b[len(b)-1] != '\n' {
-		n++
+	const binaryProbeBytes = 8000
+	nl := []byte{'\n'}
+	var (
+		total   int64
+		checked int
+		lines   int
+		last    byte
+	)
+	for {
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			if checked < binaryProbeBytes {
+				probe := min(n, binaryProbeBytes-checked)
+				if bytes.IndexByte(chunk[:probe], 0) >= 0 {
+					return 0, true
+				}
+				checked += probe
+			}
+			total += int64(n)
+			if total > maxCountBytes {
+				return 0, false
+			}
+			lines += bytes.Count(chunk, nl)
+			last = chunk[n-1]
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return 0, false
+		}
 	}
-	return n, false
+	if total > 0 && last != '\n' {
+		lines++
+	}
+	return lines, false
 }
 
 // Unchanged lists the files of the compared head that did not change (the
@@ -606,14 +709,28 @@ func Unchanged(ctx context.Context, c Compare, changed []File) ([]string, error)
 	if err != nil {
 		return nil, err
 	}
-	skip := map[string]bool{}
-	for _, f := range changed {
-		skip[f.Path] = true
+	if len(out) == 0 {
+		return []string{}, nil
 	}
-	list := []string{}
-	for _, p := range strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00") {
-		if p != "" && !skip[p] {
-			list = append(list, p)
+	skip := make(map[string]struct{}, len(changed))
+	for _, f := range changed {
+		skip[f.Path] = struct{}{}
+	}
+	s := string(out)
+	list := make([]string, 0, strings.Count(s, "\x00"))
+	for rem := s; len(rem) > 0; {
+		var p string
+		if i := strings.IndexByte(rem, 0); i >= 0 {
+			p = rem[:i]
+			rem = rem[i+1:]
+		} else {
+			p = rem
+			rem = ""
+		}
+		if p != "" {
+			if _, ok := skip[p]; !ok {
+				list = append(list, p)
+			}
 		}
 	}
 	return list, nil

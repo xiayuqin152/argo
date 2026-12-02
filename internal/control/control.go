@@ -12,9 +12,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -122,6 +124,72 @@ func SocketPath() (string, error) {
 
 // MaxLine bounds one request or response line.
 const MaxLine = 16 << 20
+
+var scannerBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 4<<10)
+		return &b
+	},
+}
+
+type incomingMessage struct {
+	Request
+	StreamAck int64 `json:"streamAck"`
+}
+
+type parsedRequest struct {
+	req Request
+	err error
+}
+
+type okWireResponse struct {
+	ID     int64 `json:"id"`
+	Result any   `json:"result"`
+}
+
+type chunkWireResponse struct {
+	ID    int64  `json:"id"`
+	Chunk *Chunk `json:"chunk"`
+}
+
+type wireRequestWithParams struct {
+	ID       int64  `json:"id"`
+	Method   string `json:"method"`
+	Params   any    `json:"params"`
+	Run      string `json:"run,omitempty"`
+	Terminal string `json:"terminal,omitempty"`
+	Task     string `json:"task,omitempty"`
+}
+
+type wireRequestNoParams struct {
+	ID       int64  `json:"id"`
+	Method   string `json:"method"`
+	Run      string `json:"run,omitempty"`
+	Terminal string `json:"terminal,omitempty"`
+	Task     string `json:"task,omitempty"`
+}
+
+type writeTracker struct {
+	w       io.Writer
+	written bool
+	err     error
+}
+
+func (t *writeTracker) reset() {
+	t.written = false
+	t.err = nil
+}
+
+func (t *writeTracker) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		t.written = true
+	}
+	n, err := t.w.Write(p)
+	if err != nil {
+		t.err = err
+	}
+	return n, err
+}
 
 type Server struct {
 	mu       sync.RWMutex
@@ -239,23 +307,23 @@ func (s *Server) serve(conn *net.UnixConn, peer peercred.Process) {
 	defer stop()
 	// Read independently of the handler so closing the CLI cancels in-flight
 	// work immediately. A bounded queue preserves ordered calls on one socket.
-	lines := make(chan []byte)
+	requests := make(chan parsedRequest)
 	acknowledgements := make(chan int64, 1)
 	var emitMu sync.Mutex
 	var sequence int64
 	go func() {
 		defer cancel()
-		defer close(lines)
+		defer close(requests)
+		bufPtr := scannerBufPool.Get().(*[]byte)
+		defer scannerBufPool.Put(bufPtr)
 		sc := bufio.NewScanner(conn)
-		sc.Buffer(make([]byte, 64<<10), MaxLine)
+		sc.Buffer(*bufPtr, MaxLine)
 		for sc.Scan() {
-			line := append([]byte(nil), sc.Bytes()...)
-			var ack struct {
-				Seq int64 `json:"streamAck"`
-			}
-			if json.Unmarshal(line, &ack) == nil && ack.Seq != 0 {
+			var msg incomingMessage
+			err := json.Unmarshal(sc.Bytes(), &msg)
+			if err == nil && msg.StreamAck != 0 {
 				select {
-				case acknowledgements <- ack.Seq:
+				case acknowledgements <- msg.StreamAck:
 				default:
 					cancel()
 					return
@@ -263,60 +331,104 @@ func (s *Server) serve(conn *net.UnixConn, peer peercred.Process) {
 				continue
 			}
 			select {
-			case lines <- line:
+			case requests <- parsedRequest{req: msg.Request, err: err}:
 			case <-ctx.Done():
 				return
 			}
 		}
 	}()
-	enc := json.NewEncoder(conn)
-	for line := range lines {
-		var req Request
-		resp := Response{}
-		if err := json.Unmarshal(line, &req); err != nil {
-			resp.Error, resp.Code = "请求不是合法的 JSON", CodeUsage
-		} else {
-			emit := emitFunc(func(writeCtx context.Context, chunk Chunk) error {
-				emitMu.Lock()
-				defer emitMu.Unlock()
-				sequence++
-				chunk.Seq = sequence
-				deadline := time.Now().Add(30 * time.Second)
-				if d, ok := writeCtx.Deadline(); ok && d.Before(deadline) {
-					deadline = d
-				}
-				conn.SetWriteDeadline(deadline)
-				stopWrite := context.AfterFunc(writeCtx, func() { conn.SetWriteDeadline(time.Now()) })
-				err := enc.Encode(Response{ID: req.ID, Chunk: &chunk})
-				stopWrite()
-				conn.SetWriteDeadline(time.Time{})
-				if err != nil {
-					return err
-				}
-				timer := time.NewTimer(30 * time.Second)
-				defer timer.Stop()
-				select {
-				case seq := <-acknowledgements:
-					if seq != chunk.Seq {
-						return fmt.Errorf("流式输出确认序号无效")
-					}
-					return nil
-				case <-writeCtx.Done():
-					return writeCtx.Err()
-				case <-timer.C:
-					return fmt.Errorf("流式输出接收端 30 秒未确认，已取消")
-				}
-			})
-			resp = s.call(context.WithValue(ctx, emitKey{}, emit), peer, req)
+	wt := writeTracker{w: conn}
+	enc := json.NewEncoder(&wt)
+	var ackTimer *time.Timer
+	var chunkResp chunkWireResponse
+	defer func() {
+		emitMu.Lock()
+		if ackTimer != nil {
+			ackTimer.Stop()
 		}
+		emitMu.Unlock()
+	}()
+	for pr := range requests {
+		if pr.err != nil {
+			emitMu.Lock()
+			conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			wt.reset()
+			err := enc.Encode(Response{Error: "请求不是合法的 JSON", Code: CodeUsage})
+			conn.SetWriteDeadline(time.Time{})
+			emitMu.Unlock()
+			if err != nil {
+				return
+			}
+			continue
+		}
+		req := pr.req
+		reqID := req.ID
+		emit := emitFunc(func(writeCtx context.Context, chunk Chunk) error {
+			emitMu.Lock()
+			defer emitMu.Unlock()
+			sequence++
+			chunk.Seq = sequence
+			deadline := time.Now().Add(30 * time.Second)
+			if d, ok := writeCtx.Deadline(); ok && d.Before(deadline) {
+				deadline = d
+			}
+			conn.SetWriteDeadline(deadline)
+			var stopWrite func() bool
+			if writeCtx.Done() != nil && writeCtx.Done() != ctx.Done() {
+				stopWrite = context.AfterFunc(writeCtx, func() { conn.SetWriteDeadline(time.Now()) })
+			}
+			chunkResp.ID = reqID
+			chunkResp.Chunk = &chunk
+			wt.reset()
+			err := enc.Encode(&chunkResp)
+			if stopWrite != nil {
+				stopWrite()
+			}
+			conn.SetWriteDeadline(time.Time{})
+			if err != nil {
+				return err
+			}
+			if ackTimer == nil {
+				ackTimer = time.NewTimer(30 * time.Second)
+			} else {
+				ackTimer.Reset(30 * time.Second)
+			}
+			defer ackTimer.Stop()
+			select {
+			case seq := <-acknowledgements:
+				if seq != chunk.Seq {
+					return fmt.Errorf("流式输出确认序号无效")
+				}
+				return nil
+			case <-writeCtx.Done():
+				return writeCtx.Err()
+			case <-ackTimer.C:
+				return fmt.Errorf("流式输出接收端 30 秒未确认，已取消")
+			}
+		})
+		result, errResp, ok := s.dispatch(context.WithValue(ctx, emitKey{}, emit), peer, req)
+		emitMu.Lock()
 		conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
-		if err := enc.Encode(resp); err != nil {
+		wt.reset()
+		var encodeErr error
+		if ok {
+			encodeErr = enc.Encode(okWireResponse{ID: reqID, Result: result})
+			if encodeErr != nil && !wt.written && wt.err == nil {
+				wt.reset()
+				encodeErr = enc.Encode(Response{ID: reqID, Error: "结果无法编码：" + encodeErr.Error(), Code: CodeFailed})
+			}
+		} else {
+			encodeErr = enc.Encode(errResp)
+		}
+		conn.SetWriteDeadline(time.Time{})
+		emitMu.Unlock()
+		if encodeErr != nil {
 			return
 		}
 	}
 }
 
-func (s *Server) call(ctx context.Context, peer peercred.Process, req Request) Response {
+func (s *Server) dispatch(ctx context.Context, peer peercred.Process, req Request) (any, Response, bool) {
 	resp := Response{ID: req.ID}
 	s.mu.RLock()
 	h, gate := s.handlers[req.Method], s.gate
@@ -331,7 +443,7 @@ func (s *Server) call(ctx context.Context, peer peercred.Process, req Request) R
 	s.mu.RUnlock()
 	if h == nil {
 		resp.Error, resp.Code = fmt.Sprintf("未知方法 %q（Argo 版本可能不匹配）", req.Method), CodeUsage
-		return resp
+		return nil, resp, false
 	}
 	var err error
 	if gate != nil {
@@ -356,8 +468,17 @@ func (s *Server) call(ctx context.Context, peer peercred.Process, req Request) R
 		} else {
 			resp.Error, resp.Code = err.Error(), CodeFailed
 		}
-		return resp
+		return nil, resp, false
 	}
+	return v, Response{}, true
+}
+
+func (s *Server) call(ctx context.Context, peer peercred.Process, req Request) Response {
+	v, errResp, ok := s.dispatch(ctx, peer, req)
+	if !ok {
+		return errResp
+	}
+	resp := Response{ID: req.ID}
 	b, err := json.Marshal(v)
 	if err != nil {
 		resp.Error, resp.Code = "结果无法编码："+err.Error(), CodeFailed
@@ -427,18 +548,36 @@ func CallStream(ctx context.Context, method string, params, out any, chunk func(
 	} else {
 		conn.SetDeadline(time.Now().Add(10 * time.Minute))
 	}
-	req := Request{ID: 1, Method: method, Run: os.Getenv("LOOM_RUN_ID"), Terminal: os.Getenv("LOOM_TERMINAL_ID"), Task: os.Getenv("LOOM_TASK_ID")}
+	run := os.Getenv("LOOM_RUN_ID")
+	terminal := os.Getenv("LOOM_TERMINAL_ID")
+	task := os.Getenv("LOOM_TASK_ID")
 	if params != nil {
-		if req.Params, err = json.Marshal(params); err != nil {
-			return err
-		}
+		err = json.NewEncoder(conn).Encode(wireRequestWithParams{
+			ID:       1,
+			Method:   method,
+			Params:   params,
+			Run:      run,
+			Terminal: terminal,
+			Task:     task,
+		})
+	} else {
+		err = json.NewEncoder(conn).Encode(wireRequestNoParams{
+			ID:       1,
+			Method:   method,
+			Run:      run,
+			Terminal: terminal,
+			Task:     task,
+		})
 	}
-	if err := json.NewEncoder(conn).Encode(req); err != nil {
+	if err != nil {
 		return err
 	}
+	bufPtr := scannerBufPool.Get().(*[]byte)
+	defer scannerBufPool.Put(bufPtr)
 	sc := bufio.NewScanner(conn)
-	sc.Buffer(make([]byte, 64<<10), MaxLine)
+	sc.Buffer(*bufPtr, MaxLine)
 	var resp Response
+	var ackBuf []byte
 	for {
 		if !sc.Scan() {
 			if err := ctx.Err(); err != nil {
@@ -465,7 +604,13 @@ func CallStream(ctx context.Context, method string, params, out any, chunk func(
 		if err := chunk(*resp.Chunk); err != nil {
 			return err
 		}
-		if err := json.NewEncoder(conn).Encode(map[string]int64{"streamAck": resp.Chunk.Seq}); err != nil {
+		if ackBuf == nil {
+			ackBuf = make([]byte, 0, 40)
+		}
+		ackBuf = append(ackBuf[:0], `{"streamAck":`...)
+		ackBuf = strconv.AppendInt(ackBuf, resp.Chunk.Seq, 10)
+		ackBuf = append(ackBuf, '}', '\n')
+		if _, err := conn.Write(ackBuf); err != nil {
 			return err
 		}
 	}

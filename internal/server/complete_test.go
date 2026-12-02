@@ -1,14 +1,18 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -263,6 +267,441 @@ func TestSessionCLIFallsBackToTheEngineLabel(t *testing.T) {
 		v.Engine = c.engine
 		if got := sessionCLI(v); got != c.want {
 			t.Fatalf("sessionCLI(%q, %q) = %q, want %q", c.profile, c.engine, got, c.want)
+		}
+	}
+}
+
+func TestCompleteGitFilesStreamingBoundaryAndSkipWorktree(t *testing.T) {
+	repo := t.TempDir()
+	for _, name := range []string{"a.txt", "b.txt", "c.txt", "z_skip.txt"} {
+		write(t, filepath.Join(repo, name), "x")
+	}
+	git(t, repo, "init", "-q")
+	git(t, repo, "add", ".")
+	git(t, repo, "commit", "-qm", "init")
+	git(t, repo, "update-index", "--skip-worktree", "z_skip.txt")
+
+	// Exactly 3 kept entries + 1 'S' entry with max=3 => NOT partial.
+	files, partial, inGit, err := gitFiles(context.Background(), repo, 3)
+	if err != nil || !inGit || partial || len(files) != 3 {
+		t.Fatalf("exact max with skip-worktree: files=%q partial=%v inGit=%v err=%v", files, partial, inGit, err)
+	}
+	if slices.Contains(files, "z_skip.txt") {
+		t.Fatalf("skip-worktree entry leaked: %q", files)
+	}
+
+	// max=2 with 3 kept entries => partial == true and len == 2.
+	files, partial, inGit, err = gitFiles(context.Background(), repo, 2)
+	if err != nil || !inGit || !partial || len(files) != 2 {
+		t.Fatalf("max+1 boundary: files=%q partial=%v inGit=%v err=%v", files, partial, inGit, err)
+	}
+
+	// Already-cancelled parent ctx must return ctx.Err(), never partial==true.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, partial, _, err = gitFiles(canceled, repo, 1)
+	if !errors.Is(err, context.Canceled) || partial {
+		t.Fatalf("canceled ctx: partial=%v err=%v", partial, err)
+	}
+}
+
+func TestCompleteMaybeInGitWorkTreeAndCorruptGit(t *testing.T) {
+	// Non-git directory.
+	plain := t.TempDir()
+	write(t, filepath.Join(plain, "f.txt"), "x")
+	if maybeInGitWorkTree(plain) {
+		t.Fatalf("plain dir detected as git worktree")
+	}
+	files, partial, inGit, err := gitFiles(context.Background(), plain, 10)
+	if err != nil || inGit || partial || len(files) != 0 {
+		t.Fatalf("plain dir gitFiles: files=%v partial=%v inGit=%v err=%v", files, partial, inGit, err)
+	}
+
+	// Stray empty .git dir (e.g. /tmp/.git).
+	stray := t.TempDir()
+	if err := os.Mkdir(filepath.Join(stray, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if maybeInGitWorkTree(stray) {
+		t.Fatalf("stray empty .git dir detected as git worktree")
+	}
+
+	// Symlink to a real git worktree.
+	repo := t.TempDir()
+	write(t, filepath.Join(repo, "ok.go"), "x")
+	git(t, repo, "init", "-q")
+	git(t, repo, "add", ".")
+	git(t, repo, "commit", "-qm", "init")
+	linkParent := t.TempDir()
+	link := filepath.Join(linkParent, "repo-link")
+	if err := os.Symlink(repo, link); err != nil {
+		t.Fatal(err)
+	}
+	if !maybeInGitWorkTree(link) {
+		t.Fatalf("symlink to git worktree not detected")
+	}
+	files, _, inGit, err = gitFiles(context.Background(), link, 10)
+	if err != nil || !inGit || !slices.Equal(files, []string{"ok.go"}) {
+		t.Fatalf("symlink gitFiles: files=%q inGit=%v err=%v", files, inGit, err)
+	}
+
+	// Corrupt .git file must return true from maybeInGitWorkTree so git reports the error.
+	corrupt := t.TempDir()
+	write(t, filepath.Join(corrupt, ".git"), "not a gitdir pointer\n")
+	if !maybeInGitWorkTree(corrupt) {
+		t.Fatalf("corrupt .git file should delegate to git")
+	}
+	if _, _, _, err := gitFiles(context.Background(), corrupt, 10); err == nil {
+		t.Fatalf("corrupt .git file unexpectedly succeeded")
+	}
+
+	// GIT_DIR override forces maybeInGitWorkTree to return true.
+	t.Setenv("GIT_DIR", filepath.Join(repo, ".git"))
+	if !maybeInGitWorkTree(plain) {
+		t.Fatalf("GIT_DIR override should return true")
+	}
+}
+
+func TestCompleteCacheHitAndInvalidation(t *testing.T) {
+	var cache completeListCache
+	var calls atomic.Int32
+	listFn := func(ctx context.Context, cwd string, shallow bool, maxFiles int) ([]string, bool, error) {
+		calls.Add(1)
+		return listCompletionsWithMax(ctx, cwd, shallow, maxFiles)
+	}
+
+	repo := t.TempDir()
+	write(t, filepath.Join(repo, "a.go"), "x")
+	git(t, repo, "init", "-q")
+	git(t, repo, "add", ".")
+	git(t, repo, "commit", "-qm", "init")
+
+	// First call populates cache; second hits cache without listing again.
+	f1, _, err := cache.listWith(context.Background(), repo, false, listFn)
+	if err != nil || !slices.Contains(f1, "a.go") {
+		t.Fatalf("first list: %v %v", f1, err)
+	}
+	f2, _, err := cache.listWith(context.Background(), repo, false, listFn)
+	if err != nil || calls.Load() != 1 || !slices.Equal(f1, f2) {
+		t.Fatalf("expected cache hit: calls=%d err=%v", calls.Load(), err)
+	}
+
+	// Creating a new file in cwd invalidates via cwd directory stamp.
+	write(t, filepath.Join(repo, "b.go"), "x")
+	f3, _, err := cache.listWith(context.Background(), repo, false, listFn)
+	if err != nil || calls.Load() != 2 || !slices.Contains(f3, "b.go") {
+		t.Fatalf("cwd mutation should invalidate: calls=%d files=%q err=%v", calls.Load(), f3, err)
+	}
+
+	// Staging updates .git/index and invalidates.
+	git(t, repo, "add", "b.go")
+	if _, _, err := cache.listWith(context.Background(), repo, false, listFn); err != nil || calls.Load() != 3 {
+		t.Fatalf(".git/index mutation should invalidate: calls=%d err=%v", calls.Load(), err)
+	}
+
+	// chmod on cwd updates mode/ctime and invalidates.
+	if err := os.Chmod(repo, 0750); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(repo, 0700) })
+	if _, _, err := cache.listWith(context.Background(), repo, false, listFn); err != nil || calls.Load() != 4 {
+		t.Fatalf("chmod should invalidate: calls=%d err=%v", calls.Load(), err)
+	}
+
+	// completeMaxFiles mutation changes cache key and invalidates.
+	oldMax := completeMaxFiles
+	t.Cleanup(func() { completeMaxFiles = oldMax })
+	completeMaxFiles = 1
+	_, partial, err := cache.listWith(context.Background(), repo, false, listFn)
+	if err != nil || !partial || calls.Load() != 5 {
+		t.Fatalf("completeMaxFiles change should miss cache: calls=%d partial=%v err=%v", calls.Load(), partial, err)
+	}
+	completeMaxFiles = oldMax
+
+	// Symlink retarget invalidates immediately via gitx.RealPath(cwd) in key.
+	other := t.TempDir()
+	write(t, filepath.Join(other, "other.go"), "x")
+	linkDir := t.TempDir()
+	link := filepath.Join(linkDir, "cur")
+	if err := os.Symlink(repo, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cache.listWith(context.Background(), link, false, listFn); err != nil {
+		t.Fatal(err)
+	}
+	beforeRetarget := calls.Load()
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, link); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := cache.listWith(context.Background(), link, false, listFn)
+	if err != nil || calls.Load() != beforeRetarget+1 || !slices.Contains(got, "other.go") {
+		t.Fatalf("symlink retarget should miss cache: calls=%d got=%q err=%v", calls.Load(), got, err)
+	}
+
+	// GIT_DIR set bypasses cache completely.
+	t.Setenv("GIT_DIR", filepath.Join(repo, ".git"))
+	beforeGitDir := calls.Load()
+	if _, _, err := cache.listWith(context.Background(), repo, false, listFn); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cache.listWith(context.Background(), repo, false, listFn); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != beforeGitDir+2 {
+		t.Fatalf("GIT_DIR should bypass cache: got %d calls, want %d", calls.Load(), beforeGitDir+2)
+	}
+}
+
+func TestCompleteCacheSingleflightWaiterCancel(t *testing.T) {
+	var cache completeListCache
+	dir := t.TempDir()
+
+	// Case 1: two waiters coalesce; cancelling waiter 1 does NOT abort waiter 2.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	fn := func(ctx context.Context, cwd string, shallow bool, maxFiles int) ([]string, bool, error) {
+		calls.Add(1)
+		close(started)
+		select {
+		case <-release:
+			return []string{"ok.go"}, false, nil
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, _, err := cache.listWith(ctx1, dir, false, fn)
+		err1Ch <- err
+	}()
+	<-started
+
+	res2Ch := make(chan []string, 1)
+	err2Ch := make(chan error, 1)
+	go func() {
+		files, _, err := cache.listWith(context.Background(), dir, false, fn)
+		res2Ch <- files
+		err2Ch <- err
+	}()
+	// Wait until waiter 2 has joined the inflight call.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		cache.mu.Lock()
+		n := 0
+		for _, c := range cache.inflight {
+			n = c.waiters
+		}
+		cache.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("waiter 2 never joined singleflight")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	cancel1()
+	if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiter 1 err = %v, want context.Canceled", err)
+	}
+	close(release)
+	if err := <-err2Ch; err != nil {
+		t.Fatalf("waiter 2 aborted by waiter 1 cancel: %v", err)
+	}
+	if files := <-res2Ch; !slices.Equal(files, []string{"ok.go"}) {
+		t.Fatalf("waiter 2 files = %q", files)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 coalesced call, got %d", calls.Load())
+	}
+
+	// Case 2: sole waiter cancels -> workCtx is cancelled immediately and result is not cached.
+	dir2 := t.TempDir()
+	started2 := make(chan struct{})
+	workCanceled := make(chan struct{})
+	fn2 := func(ctx context.Context, cwd string, shallow bool, maxFiles int) ([]string, bool, error) {
+		close(started2)
+		<-ctx.Done()
+		close(workCanceled)
+		return nil, false, ctx.Err()
+	}
+	ctxSole, cancelSole := context.WithCancel(context.Background())
+	soleDone := make(chan error, 1)
+	go func() {
+		_, _, err := cache.listWith(ctxSole, dir2, false, fn2)
+		soleDone <- err
+	}()
+	<-started2
+	cancelSole()
+	select {
+	case <-workCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("workCtx was not cancelled when last waiter left")
+	}
+	if err := <-soleDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("sole waiter err = %v", err)
+	}
+	cache.mu.Lock()
+	for k := range cache.entries {
+		if k.realCWD == dir2 {
+			t.Fatalf("cancelled work was cached for %s", dir2)
+		}
+	}
+	cache.mu.Unlock()
+}
+
+func TestCompleteMultiRepoDeterministicMerge(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "ROOT.md"), "x")
+	names := []string{"r1", "r2", "r3", "r4", "r5", "r6"}
+	for _, name := range names {
+		main := filepath.Join(root, "repos", name, "main")
+		write(t, filepath.Join(main, "pkg", name+".go"), "x")
+		git(t, main, "init", "-q")
+		git(t, main, "add", ".")
+		git(t, main, "commit", "-qm", "init")
+	}
+	files, partial, err := listCompletionsWithMax(context.Background(), root, false, 1000)
+	if err != nil || partial {
+		t.Fatalf("multi-repo list: partial=%v err=%v", partial, err)
+	}
+	// Verify repo files appear in deterministic r1..r6 order (before ancestor dirs).
+	var repoOrder []string
+	for _, f := range files {
+		if strings.HasPrefix(f, "repos/") && strings.HasSuffix(f, ".go") {
+			repoOrder = append(repoOrder, f)
+		}
+	}
+	want := []string{
+		"repos/r1/main/pkg/r1.go",
+		"repos/r2/main/pkg/r2.go",
+		"repos/r3/main/pkg/r3.go",
+		"repos/r4/main/pkg/r4.go",
+		"repos/r5/main/pkg/r5.go",
+		"repos/r6/main/pkg/r6.go",
+	}
+	if !slices.Equal(repoOrder, want) {
+		t.Fatalf("repo merge order = %q, want %q", repoOrder, want)
+	}
+	for _, dir := range []string{"repos/", "repos/r1/", "repos/r1/main/", "repos/r1/main/pkg/"} {
+		if !slices.Contains(files, dir) {
+			t.Fatalf("missing ancestor dir %q in %q", dir, files)
+		}
+	}
+}
+
+func refRankCompletions(files []string, q string, limit int) []completion {
+	if limit <= 0 {
+		return []completion{}
+	}
+	q = strings.ToLower(strings.TrimPrefix(q, "@"))
+	type scored struct {
+		path  string
+		score int
+	}
+	var out []scored
+	for _, f := range files {
+		lower := strings.ToLower(f)
+		base := strings.ToLower(filepath.Base(strings.TrimSuffix(f, "/")))
+		score := 0
+		switch {
+		case q == "":
+			score = 1
+		case strings.HasPrefix(base, q):
+			score = 4
+		case strings.Contains(base, q):
+			score = 3
+		case strings.Contains(lower, q):
+			score = 2
+		case subsequence(lower, q):
+			score = 1
+		}
+		if score > 0 {
+			out = append(out, scored{f, score})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].score != out[j].score {
+			return out[i].score > out[j].score
+		}
+		if len(out[i].path) != len(out[j].path) {
+			return len(out[i].path) < len(out[j].path)
+		}
+		return out[i].path < out[j].path
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	res := make([]completion, len(out))
+	for i, x := range out {
+		res[i] = completion{Path: strings.TrimSuffix(x.path, "/"), Dir: strings.HasSuffix(x.path, "/")}
+	}
+	return res
+}
+
+func TestRankCompletionsParity(t *testing.T) {
+	// Verify completionBase matches filepath.Base(TrimSuffix(f, "/")) on edge inputs.
+	for _, f := range []string{"", "/", "//", "///", "a//", "a/", "a", "a/b/", "a/b//", "dir/file.go"} {
+		want := filepath.Base(strings.TrimSuffix(f, "/"))
+		if got := completionBase(f); got != want {
+			t.Errorf("completionBase(%q) = %q, want %q", f, got, want)
+		}
+	}
+
+	files := []string{
+		"", "/", "//", "a//",
+		"README.md", "readme/", "dir/README.md", "dir/sub/my_readme.txt",
+		"src/Main.go", "src/main_test.go", "src/domain/item.go", "src/a/b/c/m_a_i_n.go",
+		"İndex.go", "Kelvin.go", "中文/测试文件.go", "dir/İtem/file.go", "dir/Key/sub.go",
+		"foo", "foo/", "bar/foo", "bar/foo/",
+	}
+	queries := []string{"", "@", "main", "@MAIN", "read", "i", "k", "测试", "item", "foo", ".", "/", "zzz-no-match"}
+	limits := []int{-1, 0, 1, 2, 5, 20, 100}
+	for _, q := range queries {
+		for _, limit := range limits {
+			got := rankCompletions(files, q, limit)
+			want := refRankCompletions(files, q, limit)
+			if got == nil {
+				t.Fatalf("rankCompletions(%q, %d) returned nil, want non-nil", q, limit)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("q=%q limit=%d:\ngot:  %+v\nwant: %+v", q, limit, got, want)
+			}
+		}
+	}
+}
+
+func TestRankCompletionsLargeHeapPruning(t *testing.T) {
+	files := make([]string, 0, 6000)
+	for i := range 2000 {
+		files = append(files,
+			fmt.Sprintf("pkg/mod%04d/other_file_%04d.go", i, i),
+			fmt.Sprintf("pkg/mod%04d/sub/mid_target_%04d.go", i, i),
+			fmt.Sprintf("pkg/mod%04d/target_%04d.go", i, i),
+		)
+	}
+	for _, tc := range []struct {
+		q     string
+		limit int
+	}{
+		{"", 20},
+		{"target", 20},
+		{"target", 5},
+		{"mod001", 15},
+		{"pt00", 10},
+		{"nonexistent", 20},
+	} {
+		got := rankCompletions(files, tc.q, tc.limit)
+		want := refRankCompletions(files, tc.q, tc.limit)
+		if !slices.Equal(got, want) {
+			t.Fatalf("large parity q=%q limit=%d:\ngot:  %+v\nwant: %+v", tc.q, tc.limit, got, want)
 		}
 	}
 }

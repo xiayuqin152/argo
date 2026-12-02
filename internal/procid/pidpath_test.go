@@ -29,3 +29,43 @@ func TestPIDPathReadsTheKernelAnswer(t *testing.T) {
 		}
 	}
 }
+
+func TestVnodeCwdReadsTheKernelAnswer(t *testing.T) {
+	vbuf := func(s string) []byte {
+		b := make([]byte, procPIDVnodePathInfoSize)
+		copy(b[vnodePathOffset:vnodePathOffset+vnodePathMaxLen], s)
+		return b
+	}
+	nonNUL := make([]byte, procPIDVnodePathInfoSize)
+	for i := vnodePathOffset; i < vnodePathOffset+vnodePathMaxLen; i++ {
+		nonNUL[i] = 'a'
+	}
+	nonNUL[vnodePathOffset] = '/'
+	wantFull := string(nonNUL[vnodePathOffset : vnodePathOffset+vnodePathMaxLen])
+
+	trailingJunk := vbuf("/Users/u/work")
+	trailingJunk[vnodePathOffset+len("/Users/u/work")] = 0
+	copy(trailingJunk[vnodePathOffset+len("/Users/u/work")+1:], "stale-tail")
+
+	for name, tc := range map[string]struct {
+		ret   uintptr
+		errno syscall.Errno
+		buf   []byte
+		want  string
+	}{
+		"success returns struct size": {procPIDVnodePathInfoSize, 0, vbuf("/Users/u/repo"), "/Users/u/repo"},
+		"zero ret rejected":           {0, 0, vbuf("/Users/u/repo"), ""},
+		"short ret rejected":          {procPIDVnodePathInfoSize - 1, 0, vbuf("/Users/u/repo"), ""},
+		"errno failure":               {procPIDVnodePathInfoSize, syscall.ESRCH, vbuf("/Users/u/repo"), ""},
+		"short buffer rejected":       {procPIDVnodePathInfoSize, 0, make([]byte, vnodePathOffset+vnodePathMaxLen-1), ""},
+		"empty path":                  {procPIDVnodePathInfoSize, 0, make([]byte, procPIDVnodePathInfoSize), ""},
+		"relative path rejected":      {procPIDVnodePathInfoSize, 0, vbuf("relative/path"), ""},
+		"NUL stops before junk":       {procPIDVnodePathInfoSize, 0, trailingJunk, "/Users/u/work"},
+		"cleaned multibyte path":      {procPIDVnodePathInfoSize, 0, vbuf("/Users/用户/./work/.."), "/Users/用户"},
+		"max len without NUL":         {procPIDVnodePathInfoSize, 0, nonNUL, wantFull},
+	} {
+		if got := vnodeCwd(tc.ret, tc.errno, tc.buf); got != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
+	}
+}

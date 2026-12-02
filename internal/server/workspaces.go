@@ -76,22 +76,47 @@ func detailsOf(w workspace.Workspace) workspaceDetails {
 	return workspaceDetails{Notes: w.Notes != "", Links: len(w.Links)}
 }
 
+// missingPaths returns the subset of paths that do not exist on disk. A path
+// whose Git HEAD was already read via filepath.Join(p, ".git") is known to
+// exist unless p is empty or contains ".." (where filepath.Join cleans p
+// differently from os.Stat(p)).
+func missingPaths(paths []string, heads map[string]discover.GitHead) map[string]bool {
+	var missing map[string]bool
+	for _, p := range paths {
+		if _, ok := heads[p]; ok && p != "" && !strings.Contains(p, "..") {
+			continue
+		}
+		if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
+			if missing == nil {
+				missing = make(map[string]bool)
+			}
+			missing[p] = true
+		}
+	}
+	return missing
+}
+
 // view adds each root's branch, read from its HEAD file without starting
 // git; dirtiness is left to GET /api/git/status (a Project can hold
 // hundreds of checkouts).
 func view(w workspace.Workspace) workspaceView {
-	heads := discover.GitInfo(w.Paths())
+	if len(w.Roots) == 0 {
+		return viewWith(w, nil, nil)
+	}
+	paths := w.Paths()
+	heads := discover.GitInfo(paths)
+	return viewWith(w, heads, missingPaths(paths, heads))
+}
+
+func viewWith(w workspace.Workspace, heads map[string]discover.GitHead, missing map[string]bool) workspaceView {
 	v := workspaceView{ID: w.ID, ProjectID: w.ProjectID, Name: w.Name, Path: w.Path, Focus: append([]string{}, w.Focus...), Roots: make([]rootView, len(w.Roots)), Tasks: w.Tasks(), TaskOf: w.TaskOf, Updated: w.Updated, Notify: w.Notify, Status: w.Status, ParentID: w.ParentID, Details: detailsOf(w)}
 	if v.Focus == nil {
 		v.Focus = []string{}
 	}
 	for i, r := range w.Roots {
-		v.Roots[i] = rootView{Path: r.Path, Name: r.Name, Repo: r.Repo, Kind: r.Kind, Worktree: r.Worktree, Linked: r.Linked, Idle: r.Idle, External: r.External}
+		v.Roots[i] = rootView{Path: r.Path, Name: r.Name, Repo: r.Repo, Kind: r.Kind, Worktree: r.Worktree, Linked: r.Linked, Idle: r.Idle, Missing: missing[r.Path], External: r.External}
 		if !r.Activity.IsZero() {
 			v.Roots[i].Activity = r.Activity.UnixMilli()
-		}
-		if _, err := os.Stat(r.Path); errors.Is(err, os.ErrNotExist) {
-			v.Roots[i].Missing = true
 		}
 		if h, ok := heads[r.Path]; ok {
 			branch := h.Branch
@@ -110,9 +135,33 @@ func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if len(list) == 0 {
+		writeJSON(w, http.StatusOK, []workspaceView{})
+		return
+	}
+	if len(list) == 1 {
+		writeJSON(w, http.StatusOK, []workspaceView{view(list[0])})
+		return
+	}
+	seen := make(map[string]struct{})
+	var unique []string
+	for _, ws := range list {
+		for _, root := range ws.Roots {
+			if _, ok := seen[root.Path]; !ok {
+				seen[root.Path] = struct{}{}
+				unique = append(unique, root.Path)
+			}
+		}
+	}
+	var heads map[string]discover.GitHead
+	var missing map[string]bool
+	if len(unique) > 0 {
+		heads = discover.GitInfo(unique)
+		missing = missingPaths(unique, heads)
+	}
 	out := make([]workspaceView, len(list))
 	for i, ws := range list {
-		out[i] = view(ws)
+		out[i] = viewWith(ws, heads, missing)
 	}
 	writeJSON(w, http.StatusOK, out)
 }

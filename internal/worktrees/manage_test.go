@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/gitx"
 	"loom/internal/paths"
 )
 
@@ -528,5 +529,221 @@ func TestRescuedCommitsListCheckoutDelete(t *testing.T) {
 	}
 	if left := f.listed(t).Rescued; len(left) != 1 || left[0].Worktree != "other" {
 		t.Fatalf("after delete: %+v", left)
+	}
+}
+
+func TestListPrunableParityAndNoProbes(t *testing.T) {
+	f := newFixture(t)
+	_ = f.add("alive-wt")
+	goneBranch := f.add("gone-branch")
+	goneDetached := filepath.Join(f.wts, "gone-detached")
+	git(t, f.repo, "worktree", "add", "-q", "--detach", goneDetached)
+	if err := os.WriteFile(filepath.Join(goneDetached, "orphan.txt"), []byte("x\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git(t, goneDetached, "add", "orphan.txt")
+	git(t, goneDetached, "commit", "-qm", "unreferenced")
+	if err := os.RemoveAll(goneBranch); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(goneDetached); err != nil {
+		t.Fatal(err)
+	}
+
+	listed, err := f.service().List(context.Background(), f.project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []Entry
+	for _, e := range listed.Worktrees {
+		if !e.Main && (e.Prunable || e.Missing) {
+			want = append(want, e)
+		}
+	}
+
+	var probesCalled atomic.Int32
+	strict := New(Options{
+		Store: f.store,
+		Terminals: func() ([]Terminal, error) {
+			probesCalled.Add(1)
+			return nil, errors.New("Terminals should not be called by ListPrunable")
+		},
+		Occupants: func(context.Context, []string, []int) (map[string][]Occupant, error) {
+			probesCalled.Add(1)
+			return nil, errors.New("Occupants should not be called by ListPrunable")
+		},
+		Protect: func(context.Context, []string) map[string]Protection {
+			probesCalled.Add(1)
+			return nil
+		},
+		SetupBusy: func(string) (bool, error) {
+			probesCalled.Add(1)
+			return false, nil
+		},
+		ReadStatus: func(context.Context, string, int, int) (gitx.WorkTreeStatus, error) {
+			probesCalled.Add(1)
+			return gitx.WorkTreeStatus{}, nil
+		},
+		Measure: func(context.Context, string) (int64, error) {
+			probesCalled.Add(1)
+			return 0, nil
+		},
+	})
+	got, err := strict.ListPrunable(context.Background(), f.project.ID)
+	if err != nil {
+		t.Fatalf("ListPrunable failed: %v", err)
+	}
+	if probesCalled.Load() != 0 {
+		t.Fatalf("ListPrunable invoked %d probe/measure callbacks, want 0", probesCalled.Load())
+	}
+	if len(got) != len(want) || len(got) != 2 {
+		t.Fatalf("ListPrunable count = %d, want %d (got=%+v want=%+v)", len(got), len(want), got, want)
+	}
+	for i := range want {
+		if got[i].Repo != want[i].Repo ||
+			got[i].Path != want[i].Path ||
+			got[i].Branch != want[i].Branch ||
+			got[i].Head != want[i].Head ||
+			got[i].Missing != want[i].Missing ||
+			got[i].Prunable != want[i].Prunable ||
+			got[i].Unreferenced != want[i].Unreferenced {
+			t.Fatalf("entry[%d] mismatch:\n got=%+v\nwant=%+v", i, got[i], want[i])
+		}
+	}
+	// Verify goneDetached is marked Unreferenced while goneBranch is not.
+	for _, e := range got {
+		switch paths.Canonical(e.Path) {
+		case paths.Canonical(goneDetached):
+			if !e.Unreferenced {
+				t.Fatalf("expected detached missing worktree to be Unreferenced: %+v", e)
+			}
+		case paths.Canonical(goneBranch):
+			if e.Unreferenced {
+				t.Fatalf("expected branch missing worktree to be referenced: %+v", e)
+			}
+		}
+	}
+}
+
+func TestRemoveSafeSkipsMeasureAndNonWantedProtect(t *testing.T) {
+	f := newFixture(t)
+	wt1 := f.add("safe-one")
+	wt2 := f.add("safe-two")
+	head1 := git(t, wt1, "rev-parse", "HEAD")
+
+	var measureCalls atomic.Int32
+	f.measure = func(context.Context, string) (int64, error) {
+		measureCalls.Add(1)
+		return 123, nil
+	}
+	var mu sync.Mutex
+	var protectedSeen []string
+	f.protect = func(_ context.Context, list []string) map[string]Protection {
+		mu.Lock()
+		protectedSeen = append(protectedSeen, list...)
+		mu.Unlock()
+		return map[string]Protection{}
+	}
+
+	batch, err := f.service().RemoveSafe(context.Background(), f.project.ID, BatchOptions{
+		Paths:         []string{wt1},
+		ExpectedHeads: map[string]string{wt1: head1},
+	})
+	if err != nil {
+		t.Fatalf("RemoveSafe failed: %v", err)
+	}
+	if len(batch.Removed) != 1 || len(batch.Failed) != 0 {
+		t.Fatalf("unexpected batch result: %+v", batch)
+	}
+	if measureCalls.Load() != 0 {
+		t.Fatalf("RemoveSafe must skip Measure, got %d calls", measureCalls.Load())
+	}
+	wantKey := protectionKey(wt1)
+	unwantedKey := protectionKey(wt2)
+	for _, p := range protectedSeen {
+		if p == unwantedKey {
+			t.Fatalf("Protect was called for non-wanted path %q: %v", unwantedKey, protectedSeen)
+		}
+		if p != wantKey {
+			t.Fatalf("unexpected Protect path %q, want only %q", p, wantKey)
+		}
+	}
+	if len(protectedSeen) == 0 {
+		t.Fatal("expected Protect to be called for wanted path")
+	}
+	if _, err := os.Stat(wt2); err != nil {
+		t.Fatalf("non-wanted worktree wt2 must remain: %v", err)
+	}
+}
+
+func TestListOrphanUnbornHeadsAndRepoBase(t *testing.T) {
+	// Test RepoBase across origin/HEAD, main, master, and none.
+	base := t.TempDir()
+	// 1. Only master.
+	masterRepo := filepath.Join(base, "master-only")
+	if err := os.MkdirAll(masterRepo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	git(t, masterRepo, "init", "-q", "-b", "master")
+	git(t, masterRepo, "commit", "-q", "--allow-empty", "-m", "m")
+	wantMaster := git(t, masterRepo, "rev-parse", "HEAD")
+	name, sha, err := RepoBase(context.Background(), masterRepo)
+	if err != nil || name != "master" || sha != wantMaster {
+		t.Fatalf("RepoBase(master-only) = (%q, %q, %v), want (master, %s, nil)", name, sha, err, wantMaster)
+	}
+
+	// 2. origin/HEAD pointing to origin/develop.
+	originRepo := filepath.Join(base, "origin-head")
+	if err := os.MkdirAll(originRepo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	git(t, originRepo, "init", "-q", "-b", "develop")
+	git(t, originRepo, "commit", "-q", "--allow-empty", "-m", "d")
+	wantDev := git(t, originRepo, "rev-parse", "HEAD")
+	git(t, originRepo, "update-ref", "refs/remotes/origin/develop", wantDev)
+	git(t, originRepo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop")
+	name, sha, err = RepoBase(context.Background(), originRepo)
+	if err != nil || name != "origin/develop" || sha != wantDev {
+		t.Fatalf("RepoBase(origin/HEAD) = (%q, %q, %v), want (origin/develop, %s, nil)", name, sha, err, wantDev)
+	}
+
+	// 3. No default base (only custom branch).
+	customRepo := filepath.Join(base, "custom")
+	if err := os.MkdirAll(customRepo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	git(t, customRepo, "init", "-q", "-b", "custom")
+	git(t, customRepo, "commit", "-q", "--allow-empty", "-m", "c")
+	if _, _, err := RepoBase(context.Background(), customRepo); err == nil {
+		t.Fatal("RepoBase(custom) expected error when no origin/HEAD, main, or master")
+	}
+
+	// 4. List with an orphan-history branch and an unborn worktree (all-zero HEAD).
+	f := newFixture(t)
+	orphanCommit := filepath.Join(f.wts, "orphan-commit")
+	git(t, f.repo, "worktree", "add", "-q", "--detach", orphanCommit)
+	git(t, orphanCommit, "checkout", "-q", "--orphan", "orphan-committed")
+	if err := os.WriteFile(filepath.Join(orphanCommit, "o.txt"), []byte("o\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git(t, orphanCommit, "add", "o.txt")
+	git(t, orphanCommit, "commit", "-qm", "orphan root")
+
+	unborn := filepath.Join(f.wts, "unborn-wt")
+	git(t, f.repo, "worktree", "add", "-q", "--detach", unborn)
+	git(t, unborn, "checkout", "-q", "--orphan", "orphan-unborn")
+
+	res := f.listed(t)
+	eOrphan := entryOf(t, res, orphanCommit)
+	if eOrphan.Merged || eOrphan.Ahead == 0 || eOrphan.LastCommit.IsZero() {
+		t.Fatalf("orphan committed worktree: want unmerged, ahead>0, LastCommit set, got %+v", eOrphan)
+	}
+	eUnborn := entryOf(t, res, unborn)
+	if eUnborn.Merged || !eUnborn.LastCommit.IsZero() {
+		t.Fatalf("unborn worktree: want unmerged and zero LastCommit, got %+v", eUnborn)
+	}
+	// batchCommitTimes with empty/zero/missing inputs returns empty non-nil map or handles cleanly.
+	if m := batchCommitTimes(context.Background(), f.repo, []string{"", "0000000000000000000000000000000000000000"}); m == nil || len(m) != 0 {
+		t.Fatalf("batchCommitTimes(zero/empty) = %v, want empty non-nil map", m)
 	}
 }

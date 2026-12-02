@@ -1039,3 +1039,138 @@ func TestPruneLockedIndependentRetention(t *testing.T) {
 		t.Fatalf("manual checkpoint lost: %+v", st.Checkpoints)
 	}
 }
+
+func TestDropUnrecordedSpecialFilenamesGitlinkAndDirReplacement(t *testing.T) {
+	f := newFixture(t, Options{})
+	repo := f.repos[0]
+
+	// Create special pathspec-magic filenames and a directory with a child.
+	specials := []string{":colon.txt", ":(bad)file.txt", ":!excl.txt"}
+	for _, name := range specials {
+		writeFile(t, filepath.Join(repo, name), "recorded\n")
+	}
+	writeFile(t, filepath.Join(repo, "sub/inside.txt"), "inside\n")
+
+	// Create an embedded git repository (gitlink, mode 160000, IsDir() == true on disk).
+	submod := filepath.Join(repo, "submod")
+	initRepo(t, submod, map[string]string{"m.txt": "mod\n"})
+	gitRun(t, repo, "add", "submod")
+	gitRun(t, repo, "commit", "-qm", "add submod")
+
+	pre := f.create(TriggerManual)
+	var preRepo Repo
+	for _, r := range pre.Repos {
+		if r.Path == realPath(t, repo) {
+			preRepo = r
+		}
+	}
+
+	// Add an unrecorded special filename that is NOT in pre.Tree.
+	writeFile(t, filepath.Join(repo, ":unrecorded.txt"), "later\n")
+
+	plans := []RepoPlan{{
+		Root: f.repos[0], Path: preRepo.Path, Name: preRepo.Name,
+		Rewrite: []FileChange{
+			{Path: filepath.Join(repo, ":colon.txt"), Rel: ":colon.txt", Status: "M"},
+			{Path: filepath.Join(repo, ":(bad)file.txt"), Rel: ":(bad)file.txt", Status: "M"},
+			{Path: filepath.Join(repo, ":!excl.txt"), Rel: ":!excl.txt", Status: "M"},
+			{Path: filepath.Join(repo, "submod"), Rel: "submod", Status: "M"},
+			// Directory in tree (`040000 tree`): must NOT count as a recorded file.
+			{Path: filepath.Join(repo, "sub"), Rel: "sub", Status: "T"},
+			// Invalid/synthetic path: must not cause git ls-tree exit 128.
+			{Path: filepath.Join(repo, "a.txt"), Rel: "../synthetic", Status: "M"},
+		},
+		Delete: []FileChange{
+			{Path: filepath.Join(repo, ":unrecorded.txt"), Rel: ":unrecorded.txt", Status: "A"},
+			// Already missing on disk: dropped cleanly from Delete.
+			{Path: filepath.Join(repo, "already-gone.txt"), Rel: "already-gone.txt", Status: "A"},
+		},
+	}}
+	if err := f.svc.dropUnrecorded(context.Background(), plans, pre); err != nil {
+		t.Fatalf("dropUnrecorded failed: %v", err)
+	}
+	kept := map[string]bool{}
+	for _, c := range plans[0].Rewrite {
+		kept[c.Rel] = true
+	}
+	for _, want := range append(specials, "submod") {
+		if !kept[want] {
+			t.Fatalf("expected %q to stay in Rewrite, got %+v", want, plans[0].Rewrite)
+		}
+	}
+	if kept["sub"] {
+		t.Fatalf("040000 tree entry 'sub' must be skipped, not kept: %+v", plans[0].Rewrite)
+	}
+	if kept["../synthetic"] {
+		t.Fatalf("invalid synthetic path must be skipped, not kept: %+v", plans[0].Rewrite)
+	}
+	if len(plans[0].Delete) != 0 {
+		t.Fatalf("expected Delete to be empty, got %+v", plans[0].Delete)
+	}
+	skipped := map[string]bool{}
+	for _, s := range plans[0].Skipped {
+		skipped[s.Rel] = true
+	}
+	for _, want := range []string{"sub", "../synthetic", ":unrecorded.txt"} {
+		if !skipped[want] {
+			t.Fatalf("expected %q in Skipped, got %+v", want, plans[0].Skipped)
+		}
+	}
+
+	// Empty-need path: files absent on disk skip git ls-tree but still run compaction and sortSkipped.
+	emptyPlans := []RepoPlan{{
+		Root: f.repos[0], Path: preRepo.Path, Name: preRepo.Name,
+		Rewrite: []FileChange{{Path: filepath.Join(repo, "absent-rw.txt"), Rel: "absent-rw.txt", Status: "D"}},
+		Delete:  []FileChange{{Path: filepath.Join(repo, "absent-del.txt"), Rel: "absent-del.txt", Status: "A"}},
+		Skipped: []SkippedFile{{Rel: "z.txt"}, {Rel: "a.txt"}},
+	}}
+	if err := f.svc.dropUnrecorded(context.Background(), emptyPlans, pre); err != nil {
+		t.Fatalf("dropUnrecorded empty-need failed: %v", err)
+	}
+	if len(emptyPlans[0].Rewrite) != 1 || len(emptyPlans[0].Delete) != 0 {
+		t.Fatalf("empty-need compaction mismatch: %+v", emptyPlans[0])
+	}
+	if emptyPlans[0].Skipped[0].Rel != "a.txt" || emptyPlans[0].Skipped[1].Rel != "z.txt" {
+		t.Fatalf("empty-need did not sort Skipped: %+v", emptyPlans[0].Skipped)
+	}
+}
+
+func TestDropUnrecordedStreamingFallback(t *testing.T) {
+	f := newFixture(t, Options{})
+	repo := f.repos[0]
+	const total = maxScopedLsTreePaths + 10
+	for i := 0; i < total; i++ {
+		writeFile(t, filepath.Join(repo, fmt.Sprintf("bulk/f-%03d.txt", i)), fmt.Sprintf("%d\n", i))
+	}
+	pre := f.create(TriggerManual)
+	var preRepo Repo
+	for _, r := range pre.Repos {
+		if r.Path == realPath(t, repo) {
+			preRepo = r
+		}
+	}
+	// Add 2 unrecorded files after the pre-restore checkpoint.
+	writeFile(t, filepath.Join(repo, "bulk/unrec-1.txt"), "x\n")
+	writeFile(t, filepath.Join(repo, "bulk/unrec-2.txt"), "y\n")
+
+	rewrite := make([]FileChange, 0, total+1)
+	for i := 0; i < total; i++ {
+		rel := fmt.Sprintf("bulk/f-%03d.txt", i)
+		rewrite = append(rewrite, FileChange{Path: filepath.Join(repo, filepath.FromSlash(rel)), Rel: rel, Status: "M"})
+	}
+	rewrite = append(rewrite, FileChange{Path: filepath.Join(repo, "bulk/unrec-1.txt"), Rel: "bulk/unrec-1.txt", Status: "M"})
+	plans := []RepoPlan{{
+		Root: f.repos[0], Path: preRepo.Path, Name: preRepo.Name,
+		Rewrite: rewrite,
+		Delete:  []FileChange{{Path: filepath.Join(repo, "bulk/unrec-2.txt"), Rel: "bulk/unrec-2.txt", Status: "A"}},
+	}}
+	if err := f.svc.dropUnrecorded(context.Background(), plans, pre); err != nil {
+		t.Fatalf("streaming fallback dropUnrecorded failed: %v", err)
+	}
+	if len(plans[0].Rewrite) != total || len(plans[0].Delete) != 0 {
+		t.Fatalf("expected %d kept rewrites and 0 deletes, got %d / %d", total, len(plans[0].Rewrite), len(plans[0].Delete))
+	}
+	if len(plans[0].Skipped) != 2 || plans[0].Skipped[0].Rel != "bulk/unrec-1.txt" || plans[0].Skipped[1].Rel != "bulk/unrec-2.txt" {
+		t.Fatalf("expected 2 unrecorded files skipped, got %+v", plans[0].Skipped)
+	}
+}

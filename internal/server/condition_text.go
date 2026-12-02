@@ -189,9 +189,12 @@ type conditionOutput struct {
 }
 
 func (c *conditionHub) syncText(items []terminalWake, streams map[string]*conditionOutput) {
-	want := map[string]int64{}
+	var want map[string]int64
 	for _, it := range items {
 		if it.Source == conditionSource && it.Status == "observing" && it.Condition.Kind == "text" {
+			if want == nil {
+				want = map[string]int64{}
+			}
 			id := it.Condition.Terminal
 			if old, ok := want[id]; !ok || it.Condition.Offset < old {
 				want[id] = it.Condition.Offset

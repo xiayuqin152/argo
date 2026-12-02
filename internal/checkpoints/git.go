@@ -72,10 +72,10 @@ func (s *Service) git(ctx context.Context, dir string, env []string, stdin []byt
 
 // runGit also lets bounded readers drain a large diff without retaining it.
 func (s *Service) runGit(ctx context.Context, dir string, env []string, stdin []byte, stdout io.Writer, args ...string) error {
-	ctx, cancel := context.WithTimeout(ctx, s.gitTimeout)
+	runCtx, cancel := context.WithTimeout(ctx, s.gitTimeout)
 	defer cancel()
 	full := append([]string{"--no-optional-locks"}, args...)
-	cmd := exec.CommandContext(ctx, "git", full...)
+	cmd := exec.CommandContext(runCtx, "git", full...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
 	cmd.Env = append(cmd.Env, env...)
@@ -86,6 +86,11 @@ func (s *Service) runGit(ctx context.Context, dir string, env []string, stdin []
 	cmd.Stdout = stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			err = cerr
+		} else if cerr := runCtx.Err(); cerr != nil {
+			err = cerr
+		}
 		return &gitError{args: args, dir: dir, env: env, err: err, stderr: strings.TrimSpace(stderr.String())}
 	}
 	return nil
@@ -134,6 +139,9 @@ func (s *Service) snapshotWith(ctx context.Context, repo string, allowBusy, copy
 	var snap snapshot
 	metaOut, err := s.git(ctx, repo, nil, nil, "rev-parse", "--show-toplevel", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
+		if ctx.Err() != nil {
+			return snap, ctx.Err()
+		}
 		return snap, fmt.Errorf("不是 Git 工作区：%s", repo)
 	}
 	lines := strings.Split(strings.TrimSuffix(string(metaOut), "\n"), "\n")
@@ -159,8 +167,13 @@ func (s *Service) snapshotWith(ctx context.Context, repo string, allowBusy, copy
 	}
 	if head, err := s.gitText(ctx, top, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
 		snap.Head = head
+	} else if ctx.Err() != nil {
+		return snap, ctx.Err()
 	}
 	snap.Branch = s.readHeadBranch(ctx, top, gitDir)
+	if ctx.Err() != nil {
+		return snap, ctx.Err()
+	}
 	idx, err := s.tempIndex()
 	if err != nil {
 		return snap, err
@@ -177,6 +190,8 @@ func (s *Service) snapshotWith(ctx context.Context, repo string, allowBusy, copy
 		case seedCopied, seedMissing:
 			if tree, err := s.gitTextEnv(ctx, top, env, "write-tree"); err == nil {
 				snap.Index = tree
+			} else if ctx.Err() != nil {
+				return snap, ctx.Err()
 			}
 		}
 	}
@@ -625,9 +640,65 @@ func isGitDir(dir string) bool {
 	return err == nil
 }
 
+type refDeleteError struct {
+	ref string
+	err error
+}
+
 func (s *Service) deleteRef(ctx context.Context, dir, ref string) error {
 	_, err := s.refGit(ctx, dir, "update-ref", "-d", ref)
 	return err
+}
+
+// deleteRefs deletes refs in dir using a single `git update-ref --stdin -z`
+// transaction when possible. Duplicate refs are collapsed preserving order;
+// a single ref goes straight to deleteRef; on any batch failure (such as a
+// locked ref) it falls back to per-ref deleteRef so every unlocked ref is
+// still deleted and exact per-ref errors are returned.
+func (s *Service) deleteRefs(ctx context.Context, dir string, refs []string) []refDeleteError {
+	if len(refs) == 0 {
+		return nil
+	}
+	unique := make([]string, 0, len(refs))
+	seen := make(map[string]bool, len(refs))
+	canBatch := true
+	for _, ref := range refs {
+		if seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		unique = append(unique, ref)
+		if ref == "" || strings.IndexByte(ref, 0) >= 0 {
+			canBatch = false
+		}
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+	if len(unique) == 1 {
+		if err := s.deleteRef(ctx, dir, unique[0]); err != nil {
+			return []refDeleteError{{ref: unique[0], err: err}}
+		}
+		return nil
+	}
+	if canBatch {
+		var buf bytes.Buffer
+		for _, ref := range unique {
+			buf.WriteString("delete ")
+			buf.WriteString(ref)
+			buf.WriteString("\x00\x00")
+		}
+		if _, err := s.gitAt(ctx, dir, nil, buf.Bytes(), "update-ref", "--stdin", "-z"); err == nil {
+			return nil
+		}
+	}
+	var errs []refDeleteError
+	for _, ref := range unique {
+		if err := s.deleteRef(ctx, dir, ref); err != nil {
+			errs = append(errs, refDeleteError{ref: ref, err: err})
+		}
+	}
+	return errs
 }
 
 func (s *Service) listRefs(ctx context.Context, dir, wsID string) ([]string, error) {

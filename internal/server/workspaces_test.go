@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"testing"
 
+	"loom/internal/discover"
 	"loom/internal/workspace"
 )
 
@@ -692,5 +693,190 @@ func TestWorkspaceDetailsRevisionAPI(t *testing.T) {
 	detailsAPI(t, e, http.MethodDelete, linksURL+"/"+linkID, nil, &final, final.Revision)
 	if len(final.Links) != 0 {
 		t.Fatalf("forced removal left links: %+v", final.Links)
+	}
+}
+
+func TestWorkspaceListEmptyJSONAndSharedProjectDedup(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+
+	// Empty workspace list must serialize as JSON [] (not null).
+	w := e.do(http.MethodGet, "/api/workspaces", nil, bearer)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/workspaces empty: %d %s", w.Code, w.Body)
+	}
+	if strings.TrimSpace(w.Body.String()) != "[]" {
+		t.Fatalf("empty workspace list JSON = %q, want []", strings.TrimSpace(w.Body.String()))
+	}
+
+	// Build diverse roots: normal git repo, linked worktree, detached HEAD repo,
+	// plain non-git folder, symlink to a separate git repo, and a root removed later.
+	repoA, repoDetached := e.repos()
+	git(t, repoDetached, "checkout", "-q", "--detach", "HEAD")
+	detachedSHA := git(t, repoDetached, "rev-parse", "--short=8", "HEAD")
+
+	wt := filepath.Join(e.home, "wt-topic")
+	git(t, repoA, "worktree", "add", "-qb", "topic", wt)
+
+	plain := filepath.Join(e.home, "plain")
+	if err := os.MkdirAll(plain, 0755); err != nil {
+		t.Fatal(err)
+	}
+	symTarget := filepath.Join(e.home, "sym-target")
+	write(t, filepath.Join(symTarget, "f.txt"), "ok\n")
+	git(t, symTarget, "init", "-q")
+	git(t, symTarget, "add", ".")
+	git(t, symTarget, "commit", "-qm", "init")
+	git(t, symTarget, "checkout", "-qb", "symbranch")
+	linkRepo := filepath.Join(e.home, "link-sym")
+	if err := os.Symlink(symTarget, linkRepo); err != nil {
+		t.Fatal(err)
+	}
+	vanish := filepath.Join(e.home, "vanish")
+	if err := os.MkdirAll(vanish, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	var first wsView
+	e.createProject("共享项目", []string{repoA, wt, repoDetached, plain, linkRepo, vanish}, &first)
+	var second, third wsView
+	e.api(http.MethodPost, "/api/workspaces", map[string]any{"projectId": first.ProjectID, "name": "需求二"}, &second)
+	e.api(http.MethodPost, "/api/workspaces", map[string]any{"projectId": first.ProjectID, "name": "需求三"}, &third)
+
+	// Remove vanish after registration so Missing is true on list.
+	if err := os.RemoveAll(vanish); err != nil {
+		t.Fatal(err)
+	}
+
+	var list []workspaceView
+	e.api(http.MethodGet, "/api/workspaces", nil, &list)
+	if len(list) != 3 {
+		t.Fatalf("list len = %d, want 3", len(list))
+	}
+
+	// Each workspace view in the deduplicated list must match single-workspace view().
+	rawList, err := e.s.WS.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, ws := range rawList {
+		want := view(ws)
+		wantJSON, _ := json.Marshal(want)
+		gotJSON, _ := json.Marshal(list[i])
+		if string(gotJSON) != string(wantJSON) {
+			t.Fatalf("workspace %d mismatch:\ngot:  %s\nwant: %s", i, gotJSON, wantJSON)
+		}
+		byPath := map[string]rootView{}
+		for _, r := range list[i].Roots {
+			byPath[r.Path] = r
+		}
+		if r := byPath[repoA]; r.Missing || r.Git == nil || r.Git.Branch != "master" {
+			t.Fatalf("repoA: %+v %+v", r, r.Git)
+		}
+		if r := byPath[wt]; r.Missing || r.Git == nil || r.Git.Branch != "topic" {
+			t.Fatalf("wt: %+v %+v", r, r.Git)
+		}
+		if r := byPath[repoDetached]; r.Missing || r.Git == nil || r.Git.Branch != detachedSHA {
+			t.Fatalf("detached: %+v %+v (want %s)", r, r.Git, detachedSHA)
+		}
+		if r := byPath[plain]; r.Missing || r.Git != nil {
+			t.Fatalf("plain: %+v %+v", r, r.Git)
+		}
+		// createProject may resolve symlink paths to symTarget or keep linkRepo.
+		symRoot, ok := byPath[linkRepo]
+		if !ok {
+			symRoot = byPath[symTarget]
+		}
+		if symRoot.Path == "" || symRoot.Missing || symRoot.Git == nil || symRoot.Git.Branch != "symbranch" {
+			t.Fatalf("symlink root: %+v %+v", symRoot, symRoot.Git)
+		}
+		if r := byPath[vanish]; !r.Missing || r.Git != nil {
+			t.Fatalf("vanish: %+v %+v", r, r.Git)
+		}
+	}
+}
+
+func TestWorkspaceMissingPathsEdgeCasesAndNoAliasing(t *testing.T) {
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "repo")
+	write(t, filepath.Join(repo, "README.md"), "hi\n")
+	git(t, repo, "init", "-q")
+	git(t, repo, "add", ".")
+	git(t, repo, "commit", "-qm", "init")
+
+	plain := filepath.Join(dir, "plain")
+	if err := os.MkdirAll(plain, 0755); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(dir, "dangling")
+	if err := os.Symlink(filepath.Join(dir, "does-not-exist"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	symRepo := filepath.Join(dir, "sym-repo")
+	if err := os.Symlink(repo, symRepo); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(dir, "gone")
+	// A path containing ".." where filepath.Join(p, ".git") cleans to repo/.git
+	// even though os.Stat(p) fails with ENOENT because "ghost" does not exist.
+	dotDotPath := filepath.Join(dir, "ghost") + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "repo"
+
+	// When all paths exist and are valid git roots in heads, missingPaths returns nil.
+	headsOnlyValid := discover.GitInfo([]string{repo, symRepo})
+	if m := missingPaths([]string{repo, symRepo}, headsOnlyValid); m != nil {
+		t.Fatalf("valid git root/symlink returned non-nil missing map: %v", m)
+	}
+
+	// Empty path "" and ".." paths must still call os.Stat even if present in heads.
+	headsWithEdge := map[string]discover.GitHead{
+		repo:       {Branch: "master"},
+		"":         {Branch: "cwd"},
+		dotDotPath: {Branch: "master"},
+	}
+	missing := missingPaths([]string{repo, "", dotDotPath, plain, dangling, gone}, headsWithEdge)
+	if missing[repo] {
+		t.Fatal("existing repo marked missing")
+	}
+	if missing[plain] {
+		t.Fatal("existing plain dir marked missing")
+	}
+	for _, wantMissing := range []string{"", dotDotPath, dangling, gone} {
+		if !missing[wantMissing] {
+			t.Fatalf("path %q was not marked missing: %v", wantMissing, missing)
+		}
+	}
+
+	// viewWith must allocate fresh Git, Roots, and Focus per workspace with zero aliasing.
+	sharedFocus := []string{repo}
+	w1 := workspace.Workspace{
+		ID:    "w1",
+		Focus: sharedFocus,
+		Roots: []workspace.Root{{Path: repo, Name: "repo"}},
+	}
+	w2 := workspace.Workspace{
+		ID:    "w2",
+		Focus: sharedFocus,
+		Roots: []workspace.Root{{Path: repo, Name: "repo"}},
+	}
+	v1 := viewWith(w1, headsOnlyValid, nil)
+	v2 := viewWith(w2, headsOnlyValid, nil)
+	v1.Focus[0] = "mutated-focus"
+	v1.Roots[0].Name = "mutated-name"
+	v1.Roots[0].Git.Branch = "mutated-branch"
+	if v2.Focus[0] != repo {
+		t.Fatalf("Focus aliased across workspaces: %v", v2.Focus)
+	}
+	if v2.Roots[0].Name != "repo" {
+		t.Fatalf("Roots aliased across workspaces: %+v", v2.Roots)
+	}
+	if v2.Roots[0].Git.Branch != "master" {
+		t.Fatalf("Git pointer aliased across workspaces: %+v", v2.Roots[0].Git)
+	}
+	// Empty roots fast-path in view() returns non-nil Focus slice.
+	emptyView := view(workspace.Workspace{ID: "empty"})
+	if emptyView.Focus == nil || len(emptyView.Focus) != 0 || len(emptyView.Roots) != 0 {
+		t.Fatalf("empty workspace view: %+v", emptyView)
 	}
 }

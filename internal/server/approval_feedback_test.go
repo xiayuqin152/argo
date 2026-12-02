@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -384,5 +385,97 @@ func TestApprovalWithoutIdentityNeverBindsLaterSession(t *testing.T) {
 			}
 			assertWakeAbsent(t, log, "审批 "+receipt.ID)
 		})
+	}
+}
+
+func TestApprovalIndexesCacheAndConcurrentReads(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agent-approvals.json")
+	a := &agentApprovals{path: path, now: time.Now, subs: map[*approvalSubscription]bool{}}
+
+	// Empty store returns non-nil empty slices.
+	if p := a.pending(); p == nil || len(p) != 0 {
+		t.Fatalf("empty pending() = %#v, want non-nil empty", p)
+	}
+	if w := a.inWindow(time.Time{}, time.Time{}); w == nil || len(w) != 0 {
+		t.Fatalf("empty inWindow() = %#v, want non-nil empty", w)
+	}
+
+	// Literal agentApproval with nil detailsCache falls back cleanly.
+	lit := agentApproval{Method: "POST", Path: "/api/test?token=sk-secret12345678901234567890", Body: json.RawMessage(`{"k":"v"}`)}
+	if got := approvalView(lit).Details; got != approvalDetails(lit) || !strings.Contains(got, "POST /api/test") {
+		t.Fatalf("literal cachedDetails mismatch: %q", got)
+	}
+
+	// Reload state file containing nil entry, duplicate ID, pending items, and historical items.
+	now := time.Now().UTC().Truncate(time.Second)
+	raw, err := json.Marshal(approvalFile{
+		Version: approvalState.Current,
+		Items: []*agentApproval{
+			nil,
+			{ID: "p1", Method: "POST", Path: "/api/one", Status: approvalPending, Body: json.RawMessage(`{"a":1}`), CreatedAt: now},
+			{ID: "p2", Method: "POST", Path: "/api/two", Status: approvalPending, Body: json.RawMessage(`{"b":2}`), CreatedAt: now.Add(time.Second)},
+			{ID: "p3", Method: "POST", Path: "/api/three", Status: approvalPending, Body: json.RawMessage(`{"c":3}`), CreatedAt: now.Add(2 * time.Second)},
+			{ID: "h1", Method: "DELETE", Path: "/api/old", Status: approvalExecuted, Body: json.RawMessage(`{"old":true}`), CreatedAt: now.Add(-time.Hour)},
+			{ID: "p1", Method: "POST", Path: "/api/dup-ignored", Status: approvalExecuted, CreatedAt: now.Add(3 * time.Second)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, string(raw))
+
+	a.mu.Lock()
+	err = a.reloadLocked()
+	a.mu.Unlock()
+	if err != nil {
+		t.Fatalf("reloadLocked: %v", err)
+	}
+
+	// Verify first-match byID, eager pending detailsCache, lazy historical detailsCache.
+	a.mu.RLock()
+	if a.byID["p1"] == nil || a.byID["p1"].Path != "/api/one" {
+		t.Fatalf("first-match byID broken: %+v", a.byID["p1"])
+	}
+	if a.byID["p1"].detailsCache == nil || !a.byID["p1"].detailsCache.ready {
+		t.Fatalf("pending item should have eager ready detailsCache")
+	}
+	if a.byID["h1"].detailsCache == nil || a.byID["h1"].detailsCache.ready {
+		t.Fatalf("historical item should have lazy non-ready detailsCache")
+	}
+	a.mu.RUnlock()
+
+	// Concurrent reads under -race exercise lazy sync.Once initialization and RLock.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				it, err := a.get("h1")
+				if err != nil {
+					t.Errorf("get(h1): %v", err)
+					return
+				}
+				if approvalView(it).Details != approvalDetails(it) {
+					t.Errorf("cached details mismatch for h1")
+				}
+				if p := a.pending(); len(p) != 3 || p[0].ID != "p1" || p[1].ID != "p2" || p[2].ID != "p3" {
+					t.Errorf("pending order mismatch: %+v", p)
+				}
+				if w := a.inWindow(now.Add(-2*time.Hour), now.Add(time.Hour)); len(w) != 5 {
+					t.Errorf("inWindow count = %d, want 5", len(w))
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Order-preserving removal from pendingItems on removePendingLocked.
+	a.mu.Lock()
+	a.removePendingLocked(a.byID["p2"])
+	a.mu.Unlock()
+	p := a.pending()
+	if len(p) != 2 || p[0].ID != "p1" || p[1].ID != "p3" {
+		t.Fatalf("pending order after removing middle item: %+v", p)
 	}
 }

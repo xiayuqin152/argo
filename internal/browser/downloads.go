@@ -95,20 +95,37 @@ type downloadWorkspace struct {
 
 // downloadBook is guarded by Hub.mu.
 type downloadBook struct {
-	seq      map[string]int64
-	list     map[string][]*Download
-	byKey    map[string]*Download // epoch + "/" + Mac download id
-	reserved map[string]int64     // bytes being written, per workspace
-	changed  chan struct{}        // closed on every change
+	seq          map[string]int64
+	list         map[string][]*Download
+	byKey        map[string]*Download // epoch + "/" + Mac download id
+	reserved     map[string]int64     // bytes being written, per workspace
+	changed      chan struct{}        // closed on every change
+	dirtySeq     uint64
+	completedGen map[string]uint64
 }
 
 func newDownloadBook() downloadBook {
-	return downloadBook{seq: map[string]int64{}, list: map[string][]*Download{}, byKey: map[string]*Download{},
-		reserved: map[string]int64{}, changed: make(chan struct{})}
+	return downloadBook{
+		seq:          map[string]int64{},
+		list:         map[string][]*Download{},
+		byKey:        map[string]*Download{},
+		reserved:     map[string]int64{},
+		changed:      make(chan struct{}),
+		completedGen: map[string]uint64{},
+	}
+}
+
+func (h *Hub) bumpDownloadGenLocked(ws string) {
+	if h.dl.completedGen == nil {
+		h.dl.completedGen = map[string]uint64{}
+	}
+	h.dl.completedGen[ws]++
 }
 
 func (h *Hub) changedDownloadsLocked() {
-	close(h.dl.changed)
+	if h.dl.changed != nil {
+		close(h.dl.changed)
+	}
 	h.dl.changed = make(chan struct{})
 }
 
@@ -128,7 +145,7 @@ func (h *Hub) noteDownloadLocked(ws, tab, key, run, name string) *Download {
 	}
 	h.dl.list[ws] = list
 	h.dl.byKey[key] = d
-	h.saveDownloadsLocked()
+	h.dl.dirtySeq++
 	return d
 }
 
@@ -140,13 +157,11 @@ func (h *Hub) finishDownloadLocked(d *Download, state, path, reason string, size
 	if size > 0 {
 		d.Size = size
 	}
-	h.saveDownloadsLocked()
+	h.dl.dirtySeq++
 	h.changedDownloadsLocked()
 }
 
-// failDownloadsLocked ends the downloads still running in ws when its grant
-// ends: the Mac cancels them and the server accepts none of their files.
-func (h *Hub) failDownloadsLocked(ws, reason string) {
+func (h *Hub) markFailedDownloadsLocked(ws, reason string) bool {
 	changed := false
 	for _, d := range h.dl.list[ws] {
 		if d.State == "downloading" {
@@ -154,10 +169,18 @@ func (h *Hub) failDownloadsLocked(ws, reason string) {
 			changed = true
 		}
 	}
-	if changed {
-		h.saveDownloadsLocked()
-		h.changedDownloadsLocked()
+	return changed
+}
+
+// failDownloadsLocked ends the downloads still running in ws when its grant
+// ends: the Mac cancels them and the server accepts none of their files.
+func (h *Hub) failDownloadsLocked(ws, reason string) bool {
+	if !h.markFailedDownloadsLocked(ws, reason) {
+		return false
 	}
+	h.dl.dirtySeq++
+	h.changedDownloadsLocked()
+	return true
 }
 
 // tabRunLocked is the Agent run a tab belongs to, if any: its group's session
@@ -179,10 +202,9 @@ func (h *Hub) tabRunLocked(t *Tab) string {
 	return ""
 }
 
-// saveDownloadsLocked writes every workspace's records to downloads.json. A
-// failure keeps the in-memory records (their files already landed) and is
-// reported as a health warning; the next save writes the full list again.
-func (h *Hub) saveDownloadsLocked() {
+// snapshotDownloadsLocked copies every workspace's records into a detached
+// downloadState while h.mu is held.
+func (h *Hub) snapshotDownloadsLocked() downloadState {
 	st := downloadState{Version: downloadsKind.Current, Workspaces: map[string]*downloadWorkspace{}}
 	for ws, list := range h.dl.list {
 		if len(list) == 0 && h.dl.seq[ws] == 0 {
@@ -196,13 +218,41 @@ func (h *Hub) saveDownloadsLocked() {
 		}
 		st.Workspaces[ws] = w
 	}
+	return st
+}
+
+// flushDownloads writes every workspace's records to downloads.json outside
+// h.mu, serialized by dlSaveMu. Lock order is strictly dlSaveMu -> h.mu.
+// A failure keeps the in-memory records (their files already landed) and is
+// reported as a health warning; the next flush writes the full list again.
+func (h *Hub) flushDownloads() {
+	h.dlSaveMu.Lock()
+	defer h.dlSaveMu.Unlock()
+
+	h.mu.Lock()
+	seq := h.dl.dirtySeq
+	if seq <= h.dlSavedSeq {
+		h.mu.Unlock()
+		return
+	}
+	st := h.snapshotDownloadsLocked()
+	stateDir := h.layout.State
+	h.mu.Unlock()
+
+	if stateDir == "" {
+		return
+	}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err == nil {
-		err = downloadsKind.WriteRaw(filepath.Join(h.layout.State, "downloads.json"), b)
+		err = downloadsKind.WriteRaw(filepath.Join(stateDir, "downloads.json"), b)
 	}
-	if err != nil && statefile.Report(statefile.Warning{Component: downloadsKind.Name, Reason: "persist-failed", Message: err.Error()}) {
-		log.Printf("browser: 保存 Agent 下载记录失败：%v", err)
+	if err != nil {
+		if statefile.Report(statefile.Warning{Component: downloadsKind.Name, Reason: "persist-failed", Message: err.Error()}) {
+			log.Printf("browser: 保存 Agent 下载记录失败：%v", err)
+		}
+		return
 	}
+	h.dlSavedSeq = seq
 }
 
 // loadDownloadsLocked loads downloads.json and reconciles it with the disk:
@@ -301,7 +351,7 @@ func (h *Hub) loadDownloadsLocked() {
 		}
 	}
 	if changed && !doc.ReadOnly {
-		h.saveDownloadsLocked()
+		h.dl.dirtySeq++
 	}
 }
 
@@ -432,41 +482,51 @@ func (h *Hub) downloadPageRowsLocked(ws string) []map[string]any {
 }
 
 // grantEndingLocked runs before a host's grant is cleared or replaced.
-func (h *Hub) grantEndingLocked(hs *host) {
+// Returns true if any download record changed and needs flushing outside h.mu.
+func (h *Hub) grantEndingLocked(hs *host) bool {
 	if hs.grant == nil {
-		return
+		return false
 	}
 	h.auditLocked(hs, Caller{WS: hs.grant.workspace}, "", "revoke", "")
 	if hs.grant.workspace != AllWorkspaces {
-		h.failDownloadsLocked(hs.grant.workspace, "授权已撤销或已切换 workspace，下载已取消")
-		return
+		return h.failDownloadsLocked(hs.grant.workspace, "授权已撤销或已切换 workspace，下载已取消")
 	}
+	changed := false
 	for ws := range h.dl.list {
-		h.failDownloadsLocked(ws, "授权已撤销，下载已取消")
+		if h.markFailedDownloadsLocked(ws, "授权已撤销，下载已取消") {
+			changed = true
+		}
 	}
+	if changed {
+		h.dl.dirtySeq++
+		h.changedDownloadsLocked()
+	}
+	return changed
 }
 
 // downloadEventLocked records the progress or failure the Mac reports for
 // an Agent download (`download` with agent:true; a download refused before
 // it started, say over the size limit, reports only its failure). A new
 // record needs the grant for the tab's workspace; an existing one is always
-// updated.
-func (h *Hub) downloadEventLocked(hs *host, ws, tab string, t *Tab, m hostMessage) {
+// updated. Returns true if downloads.json needs flushing outside h.mu.
+func (h *Hub) downloadEventLocked(hs *host, ws, tab string, t *Tab, m hostMessage) bool {
 	id := stringID(m.ID)
 	if !downloadID.MatchString(id) || len(m.Name) > maxDownloadNameBytes {
-		return
+		return false
 	}
 	key := hs.epoch + "/" + id
 	d := h.dl.byKey[key]
+	dirty := false
 	if d == nil {
 		if !hs.grant.covers(ws) || !h.now().Before(hs.grant.expiresAt) ||
 			m.State != "inProgress" && m.State != "failed" && m.State != "canceled" {
-			return
+			return false
 		}
 		d = h.noteDownloadLocked(ws, tab, key, h.tabRunLocked(t), paths.FileName(m.Name))
+		dirty = true
 	}
 	if d.State != "downloading" {
-		return
+		return dirty
 	}
 	switch m.State {
 	case "inProgress":
@@ -478,7 +538,9 @@ func (h *Hub) downloadEventLocked(hs *host, ws, tab string, t *Tab, m hostMessag
 			reason = "下载已取消"
 		}
 		h.finishDownloadLocked(d, "failed", "", reason, 0)
+		dirty = true
 	}
+	return dirty
 }
 
 // receiveDownload is POST /api/browser/downloads?ws=&tab=&id=&epoch=&name=:
@@ -509,56 +571,79 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 		writeFault(w, &Fault{Message: "Agent 下载需要 Content-Length", Code: "usage", Status: http.StatusLengthRequired, Exit: 2})
 		return
 	}
-	h.SweepDownloads()
 
 	h.mu.Lock()
-	hs := h.host
-	if hs == nil || hs.epoch != epoch {
-		h.mu.Unlock()
-		writeFault(w, fault(409, "control_revoked", "本地浏览器连接已变化，不再接收这个下载"))
-		return
-	}
-	if _, _, err := h.requireGrantLocked(ws); err != nil {
-		h.failDownloadsLocked(ws, "授权已撤销或已切换 workspace，下载已取消")
-		h.mu.Unlock()
-		writeFault(w, fault(403, "control_required", "授权已撤销或已切换 workspace，不再接收 Agent 下载"))
-		return
-	}
-	t := h.findLocked(tab)
-	if t == nil || t.WS != ws {
-		h.mu.Unlock()
-		writeFault(w, fault(404, "tab_not_found", "找不到本 workspace 的标签 "+tab))
-		return
-	}
-	d := h.noteDownloadLocked(ws, tab, epoch+"/"+id, h.tabRunLocked(t), name)
-	if d.State != "downloading" {
-		h.mu.Unlock()
-		writeFault(w, fault(409, "cancelled", "这个下载已经结束："+d.Error))
-		return
-	}
-	if size > MaxDownloadFileBytes {
-		h.finishDownloadLocked(d, "failed", "", "超过 200 MiB", 0)
-		h.mu.Unlock()
-		writeFault(w, &Fault{Message: name + " 超过 200 MiB", Code: "too_large", Status: http.StatusRequestEntityTooLarge, Exit: 1})
-		return
-	}
-	used, err := treeSize(dir)
-	if err == nil && used+h.dl.reserved[ws]+size > MaxDownloadTotalBytes {
-		err = fmt.Errorf("Agent 下载目录已满（每个 workspace 上限 1 GiB，%d 天后自动清理）", int(DownloadKeep.Hours()/24))
-		h.finishDownloadLocked(d, "failed", "", err.Error(), 0)
-		h.mu.Unlock()
-		writeFault(w, &Fault{Message: err.Error(), Code: "too_large", Status: http.StatusInsufficientStorage, Exit: 1})
-		return
-	}
-	if err != nil {
-		h.finishDownloadLocked(d, "failed", "", "读取下载目录失败", 0)
-		h.mu.Unlock()
-		writeFault(w, failed("读取 Agent 下载目录失败：%v", err))
-		return
-	}
-	h.dl.reserved[ws] += size
-	d.Received, d.Total = size, size
+	gen := h.dl.completedGen[ws]
 	h.mu.Unlock()
+	used, sizeErr := h.sweepDownloadsAndSize(dir)
+
+	var (
+		hs *host
+		d  *Download
+	)
+	for {
+		h.mu.Lock()
+		hs = h.host
+		if hs == nil || hs.epoch != epoch {
+			h.mu.Unlock()
+			writeFault(w, fault(409, "control_revoked", "本地浏览器连接已变化，不再接收这个下载"))
+			return
+		}
+		if _, _, err := h.requireGrantLocked(ws); err != nil {
+			dirty := h.failDownloadsLocked(ws, "授权已撤销或已切换 workspace，下载已取消")
+			h.mu.Unlock()
+			if dirty {
+				h.flushDownloads()
+			}
+			writeFault(w, fault(403, "control_required", "授权已撤销或已切换 workspace，不再接收 Agent 下载"))
+			return
+		}
+		t := h.findLocked(tab)
+		if t == nil || t.WS != ws {
+			h.mu.Unlock()
+			writeFault(w, fault(404, "tab_not_found", "找不到本 workspace 的标签 "+tab))
+			return
+		}
+		if curGen := h.dl.completedGen[ws]; curGen != gen {
+			gen = curGen
+			h.mu.Unlock()
+			used, sizeErr = treeSize(dir)
+			continue
+		}
+		d = h.noteDownloadLocked(ws, tab, epoch+"/"+id, h.tabRunLocked(t), name)
+		if d.State != "downloading" {
+			h.mu.Unlock()
+			writeFault(w, fault(409, "cancelled", "这个下载已经结束："+d.Error))
+			return
+		}
+		if size > MaxDownloadFileBytes {
+			h.finishDownloadLocked(d, "failed", "", "超过 200 MiB", 0)
+			h.mu.Unlock()
+			h.flushDownloads()
+			writeFault(w, &Fault{Message: name + " 超过 200 MiB", Code: "too_large", Status: http.StatusRequestEntityTooLarge, Exit: 1})
+			return
+		}
+		if sizeErr == nil && used+h.dl.reserved[ws]+size > MaxDownloadTotalBytes {
+			qerr := fmt.Errorf("Agent 下载目录已满（每个 workspace 上限 1 GiB，%d 天后自动清理）", int(DownloadKeep.Hours()/24))
+			h.finishDownloadLocked(d, "failed", "", qerr.Error(), 0)
+			h.mu.Unlock()
+			h.flushDownloads()
+			writeFault(w, &Fault{Message: qerr.Error(), Code: "too_large", Status: http.StatusInsufficientStorage, Exit: 1})
+			return
+		}
+		if sizeErr != nil {
+			h.finishDownloadLocked(d, "failed", "", "读取下载目录失败", 0)
+			h.mu.Unlock()
+			h.flushDownloads()
+			writeFault(w, failed("读取 Agent 下载目录失败：%v", sizeErr))
+			return
+		}
+		h.dl.reserved[ws] += size
+		d.Received, d.Total = size, size
+		h.mu.Unlock()
+		break
+	}
+	h.flushDownloads()
 
 	path, err := storeDownload(filepath.Join(dir, tab), name, r.Body, size, func() error {
 		h.mu.Lock()
@@ -573,6 +658,7 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 	})
 	h.mu.Lock()
 	h.dl.reserved[ws] -= size
+	h.bumpDownloadGenLocked(ws)
 	if err != nil {
 		h.finishDownloadLocked(d, "failed", "", downloadReason(err), 0)
 	} else {
@@ -580,6 +666,7 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	out := *d
 	h.mu.Unlock()
+	h.flushDownloads()
 	if err != nil {
 		writeFault(w, err)
 		return
@@ -672,6 +759,9 @@ func treeSize(dir string) (int64, error) {
 		if e.Type().IsRegular() {
 			info, err := e.Info()
 			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					return nil
+				}
 				return err
 			}
 			total += info.Size()
@@ -679,6 +769,55 @@ func treeSize(dir string) (int64, error) {
 		return nil
 	})
 	return total, err
+}
+
+// sweepDownloadsAndSize removes expired Agent downloads across all workspaces
+// and sums the remaining regular file sizes under targetDir in a single walk.
+// If walking the shared root aborts (for instance due to another workspace's
+// permission error), it falls back to treeSize(targetDir).
+func (h *Hub) sweepDownloadsAndSize(targetDir string) (int64, error) {
+	targetDir = filepath.Clean(targetDir)
+	targetPrefix := targetDir + string(filepath.Separator)
+	root, err := paths.BrowserDownloadsRoot()
+	if err != nil {
+		log.Printf("browser: 清理 Agent 下载失败：%v", err)
+		return treeSize(targetDir)
+	}
+	cutoff := h.now().Add(-DownloadKeep)
+	var total int64
+	err = filepath.WalkDir(root, func(p string, e fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if !e.Type().IsRegular() {
+			return nil
+		}
+		info, err := e.Info()
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if info.ModTime().Before(cutoff) {
+			if rerr := os.Remove(p); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+				return rerr
+			}
+			return nil
+		}
+		if strings.HasPrefix(p, targetPrefix) {
+			total += info.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		log.Printf("browser: 清理 Agent 下载失败：%v", err)
+		return treeSize(targetDir)
+	}
+	return total, nil
 }
 
 // SweepDownloads removes Agent downloads older than DownloadKeep (by
@@ -701,7 +840,9 @@ func (h *Hub) SweepDownloads() error {
 			return nil
 		}
 		if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
-			return os.Remove(p)
+			if rerr := os.Remove(p); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+				return rerr
+			}
 		}
 		return nil
 	})
@@ -755,19 +896,23 @@ func (h *Hub) BackupData(ws, dir, _ string) error {
 		return err
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.dl.reserved[ws] > 0 {
+		h.mu.Unlock()
 		return errors.New("还有 Agent 下载没有完成，等它完成后再删除")
 	}
 	if err := os.Rename(src, filepath.Join(dir, backupDownloads)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		h.mu.Unlock()
 		return err
 	}
 	for _, d := range h.dl.list[ws] {
 		delete(h.dl.byKey, d.key)
 	}
 	delete(h.dl.list, ws)
-	h.saveDownloadsLocked()
+	h.bumpDownloadGenLocked(ws)
+	h.dl.dirtySeq++
 	h.changedDownloadsLocked()
+	h.mu.Unlock()
+	h.flushDownloads()
 	return nil
 }
 
@@ -788,7 +933,13 @@ func (h *Hub) RestoreData(ws, dir string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 		return err
 	}
-	return os.Rename(src, dst)
+	if err := os.Rename(src, dst); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	h.bumpDownloadGenLocked(ws)
+	h.mu.Unlock()
+	return nil
 }
 
 // PurgeData has nothing outside the backup directory to delete.

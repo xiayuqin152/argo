@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"loom/internal/gitx"
 	"loom/internal/imageinfo"
@@ -127,16 +128,27 @@ func (r RestoreResult) Failures() bool { return len(r.Failed) > 0 }
 // it), absolute or relative to the one selected repository. Nothing is
 // modified.
 func (s *Service) PlanRestore(wsID, cpID, repo string, paths []string) (Plan, error) {
+	return s.PlanRestoreContext(context.Background(), wsID, cpID, repo, paths)
+}
+
+// PlanRestoreContext is PlanRestore with a caller-provided context.
+func (s *Service) PlanRestoreContext(ctx context.Context, wsID, cpID, repo string, paths []string) (Plan, error) {
+	if err := ctx.Err(); err != nil {
+		return Plan{}, err
+	}
 	w, err := s.ws.Get(wsID)
 	if err != nil {
 		return Plan{}, err
 	}
 	unlock := s.lock(wsID)
 	defer unlock()
-	return s.planLocked(w, cpID, repo, paths, true)
+	if err := ctx.Err(); err != nil {
+		return Plan{}, err
+	}
+	return s.planLocked(ctx, w, cpID, repo, paths, true)
 }
 
-func (s *Service) planLocked(w workspace.Workspace, cpID, repo string, paths []string, withWarnings bool) (Plan, error) {
+func (s *Service) planLocked(ctx context.Context, w workspace.Workspace, cpID, repo string, paths []string, withWarnings bool) (Plan, error) {
 	cp, err := s.getLocked(w.ID, cpID)
 	if err != nil {
 		return Plan{}, err
@@ -149,7 +161,7 @@ func (s *Service) planLocked(w workspace.Workspace, cpID, repo string, paths []s
 	if err != nil {
 		return Plan{}, err
 	}
-	plans, err := s.planRepos(context.Background(), cp, repos, scopes)
+	plans, err := s.planRepos(ctx, cp, repos, scopes)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -161,6 +173,9 @@ func (s *Service) planLocked(w workspace.Workspace, cpID, repo string, paths []s
 		p.HeadMoved = p.HeadMoved || rp.Head != nil
 	}
 	if withWarnings {
+		if err := ctx.Err(); err != nil {
+			return Plan{}, err
+		}
 		if p.Warnings, err = s.agentWarnings(w, repos); err != nil {
 			return Plan{}, err
 		}
@@ -297,130 +312,179 @@ func scopeRepos(repos []Repo, paths []string) ([]Repo, map[string]scope, error) 
 
 // planRepos computes rewrite/delete lists for the selected repositories.
 func (s *Service) planRepos(ctx context.Context, cp Checkpoint, repos []Repo, scopes map[string]scope) ([]RepoPlan, error) {
-	plans := make([]RepoPlan, 0, len(repos))
+	if len(repos) == 0 {
+		return []RepoPlan{}, nil
+	}
 	for _, r := range repos {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if _, err := os.Stat(r.Path); err != nil {
 			return nil, fmt.Errorf("%w：仓库目录不可用：%s（%v）", ErrBusy, r.Root, err)
 		}
-		sc := scopes[r.Path]
-		snap, err := s.snapshot(ctx, r.Path, false)
+	}
+	if len(repos) == 1 {
+		rp, err := s.planRepo(ctx, repos[0], scopes[repos[0].Path])
 		if err != nil {
-			var busy *busyError
-			if errors.As(err, &busy) {
-				return nil, fmt.Errorf("%w：%s：%s", ErrBusy, r.Name, busy.Reason)
-			}
-			return nil, fmt.Errorf("%s：%w", r.Name, err)
+			return nil, err
 		}
-		out, err := s.git(ctx, r.Path, nil, nil, "diff-tree", "-r", "-z", "--name-status", "--no-renames", r.Tree, snap.Tree)
+		return []RepoPlan{rp}, nil
+	}
+	subCtx, subCancel := context.WithCancel(ctx)
+	defer subCancel()
+	plans := make([]RepoPlan, len(repos))
+	errs := make([]error, len(repos))
+	var errMu sync.Mutex
+	var triggered bool
+	runRepoWorkers(subCtx, len(repos), func(i int) {
+		r := repos[i]
+		rp, err := s.planRepo(subCtx, r, scopes[r.Path])
 		if err != nil {
-			return nil, fmt.Errorf("%s：%w", r.Name, err)
-		}
-		fields := splitZ(out)
-		rp := RepoPlan{Root: r.Root, Path: r.Path, Name: r.Name, Rewrite: []FileChange{}, Delete: []FileChange{}, Skipped: []SkippedFile{}}
-		currentOversize := map[string]bool{}
-		for _, name := range snap.Oversize {
-			currentOversize[name] = true
-		}
-		checkpointSkipped := map[string]bool{}
-		for _, name := range r.SkippedFiles {
-			checkpointSkipped[name] = true
-		}
-		skipped := map[string]SkippedFile{}
-		skip := func(name, reason string) {
-			name = filepath.ToSlash(name)
-			if !sc.has(name) {
-				return
+			errMu.Lock()
+			if !(triggered && ctx.Err() == nil && errors.Is(err, context.Canceled)) {
+				errs[i] = err
+				if !triggered {
+					triggered = true
+					subCancel()
+				}
 			}
-			if prev, ok := skipped[name]; ok {
-				prev.Reason += "；" + reason
-				skipped[name] = prev
-				return
-			}
-			skipped[name] = SkippedFile{Repo: r.Name, Path: filepath.Join(r.Path, filepath.FromSlash(name)), Rel: name, Reason: reason}
+			errMu.Unlock()
+			return
 		}
-		for _, name := range snap.Oversize {
-			skip(name, fmt.Sprintf("当前文件超过 %s，未被记录，恢复不会改动它", sizeLabel(s.maxFileSize)))
+		plans[i] = rp
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
 		}
-		for _, name := range r.SkippedFiles {
-			skip(name, "创建检查点时文件超过上限，未被记录，无法恢复")
-		}
-		for _, name := range snap.Secrets {
-			skip(name, "疑似密钥文件，检查点不记录它，恢复不会改动它")
-		}
-		for _, name := range r.SkippedSecrets {
-			checkpointSkipped[name] = true
-			skip(name, "创建检查点时是疑似密钥文件，未被记录，无法恢复，也不会被删除")
-		}
-		// A skipped untracked directory is one entry, not one per file.
-		skipDir := func(d SkippedDir, reason string) {
-			if !sc.overlapsUnit(d) {
-				return
-			}
-			name := d.Dir + "/"
-			if d.Dir == "" {
-				name = "./"
-			}
-			what := "未跟踪目录"
-			if d.Loose {
-				what = "目录里直接的未跟踪文件"
-			}
-			skipped["\x00"+name] = SkippedFile{Repo: r.Name, Path: filepath.Join(r.Path, filepath.FromSlash(d.Dir)), Rel: name,
-				Reason: fmt.Sprintf("%s共 %s、%d 个文件，%s；建议加入 .gitignore", what, sizeLabelApprox(d.Bytes), d.Files, reason)}
-		}
-		for _, d := range snap.SkippedDirs {
-			skipDir(d, "当前超过未跟踪总量上限，未被记录，恢复不会改动它们")
-		}
-		for _, d := range r.SkippedDirs {
-			skipDir(d, "创建检查点时超过未跟踪总量上限，未被记录，无法恢复，也不会被删除")
-		}
-		for i := 0; i+1 < len(fields); i += 2 {
-			status, name := fields[i], fields[i+1]
-			if !sc.has(name) {
-				continue
-			}
-			// The invariant: a restore may only touch paths whose current
-			// content the pre-restore checkpoint fully recorded, and may only
-			// delete paths the target checkpoint definitely did not contain.
-			// The oversize and skipped-directory sets violate one of those.
-			if currentOversize[name] || snap.Excluded[name] {
-				continue
-			}
-			if status == "A" && checkpointSkipped[name] {
-				continue
-			}
-			if _, ok := inSkippedUnit(name, r.SkippedDirs); ok && status == "A" {
-				continue
-			}
-			change := FileChange{Path: filepath.Join(r.Path, filepath.FromSlash(name)), Rel: name, Status: status}
-			switch status {
-			case "A":
-				rp.Delete = append(rp.Delete, change)
-			default: // M, D, T, C
-				rp.Rewrite = append(rp.Rewrite, change)
-			}
-		}
-		for _, s := range skipped {
-			rp.Skipped = append(rp.Skipped, s)
-		}
-		sortChanges(rp.Rewrite)
-		sortChanges(rp.Delete)
-		sortSkipped(rp.Skipped)
-		if rp.Head = headDrift(r, snap); rp.Head != nil {
-			rp.Head.Ahead = s.commitsAhead(ctx, r.Path, rp.Head.From, rp.Head.To)
-		}
-		rp.Staged = []StagedChange{}
-		if r.Index == "" || snap.Index == "" {
-			rp.IndexUnknown = true
-		} else if r.Index != snap.Index {
-			staged, err := s.stagedChanges(ctx, r.Path, r.Index, snap.Index, snap.Head, sc)
-			if err != nil {
-				return nil, fmt.Errorf("%s：%w", r.Name, err)
-			}
-			rp.Staged = staged
-		}
-		plans = append(plans, rp)
 	}
 	return plans, nil
+}
+
+func (s *Service) planRepo(ctx context.Context, r Repo, sc scope) (RepoPlan, error) {
+	snap, err := s.snapshot(ctx, r.Path, false)
+	if err != nil {
+		var busy *busyError
+		if errors.As(err, &busy) {
+			return RepoPlan{}, fmt.Errorf("%w：%s：%s", ErrBusy, r.Name, busy.Reason)
+		}
+		return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
+	}
+	out, err := s.git(ctx, r.Path, nil, nil, "diff-tree", "-r", "-z", "--name-status", "--no-renames", r.Tree, snap.Tree)
+	if err != nil {
+		return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
+	}
+	fields := splitZ(out)
+	rp := RepoPlan{Root: r.Root, Path: r.Path, Name: r.Name, Rewrite: []FileChange{}, Delete: []FileChange{}, Skipped: []SkippedFile{}}
+	currentOversize := map[string]bool{}
+	for _, name := range snap.Oversize {
+		currentOversize[name] = true
+	}
+	checkpointSkipped := map[string]bool{}
+	for _, name := range r.SkippedFiles {
+		checkpointSkipped[name] = true
+	}
+	skipped := map[string]SkippedFile{}
+	skip := func(name, reason string) {
+		name = filepath.ToSlash(name)
+		if !sc.has(name) {
+			return
+		}
+		if prev, ok := skipped[name]; ok {
+			prev.Reason += "；" + reason
+			skipped[name] = prev
+			return
+		}
+		skipped[name] = SkippedFile{Repo: r.Name, Path: filepath.Join(r.Path, filepath.FromSlash(name)), Rel: name, Reason: reason}
+	}
+	for _, name := range snap.Oversize {
+		skip(name, fmt.Sprintf("当前文件超过 %s，未被记录，恢复不会改动它", sizeLabel(s.maxFileSize)))
+	}
+	for _, name := range r.SkippedFiles {
+		skip(name, "创建检查点时文件超过上限，未被记录，无法恢复")
+	}
+	for _, name := range snap.Secrets {
+		skip(name, "疑似密钥文件，检查点不记录它，恢复不会改动它")
+	}
+	for _, name := range r.SkippedSecrets {
+		checkpointSkipped[name] = true
+		skip(name, "创建检查点时是疑似密钥文件，未被记录，无法恢复，也不会被删除")
+	}
+	// A skipped untracked directory is one entry, not one per file.
+	skipDir := func(d SkippedDir, reason string) {
+		if !sc.overlapsUnit(d) {
+			return
+		}
+		name := d.Dir + "/"
+		if d.Dir == "" {
+			name = "./"
+		}
+		what := "未跟踪目录"
+		if d.Loose {
+			what = "目录里直接的未跟踪文件"
+		}
+		skipped["\x00"+name] = SkippedFile{Repo: r.Name, Path: filepath.Join(r.Path, filepath.FromSlash(d.Dir)), Rel: name,
+			Reason: fmt.Sprintf("%s共 %s、%d 个文件，%s；建议加入 .gitignore", what, sizeLabelApprox(d.Bytes), d.Files, reason)}
+	}
+	for _, d := range snap.SkippedDirs {
+		skipDir(d, "当前超过未跟踪总量上限，未被记录，恢复不会改动它们")
+	}
+	for _, d := range r.SkippedDirs {
+		skipDir(d, "创建检查点时超过未跟踪总量上限，未被记录，无法恢复，也不会被删除")
+	}
+	for i := 0; i+1 < len(fields); i += 2 {
+		status, name := fields[i], fields[i+1]
+		if !sc.has(name) {
+			continue
+		}
+		// The invariant: a restore may only touch paths whose current
+		// content the pre-restore checkpoint fully recorded, and may only
+		// delete paths the target checkpoint definitely did not contain.
+		// The oversize and skipped-directory sets violate one of those.
+		if currentOversize[name] || snap.Excluded[name] {
+			continue
+		}
+		if status == "A" && checkpointSkipped[name] {
+			continue
+		}
+		if _, ok := inSkippedUnit(name, r.SkippedDirs); ok && status == "A" {
+			continue
+		}
+		change := FileChange{Path: filepath.Join(r.Path, filepath.FromSlash(name)), Rel: name, Status: status}
+		switch status {
+		case "A":
+			rp.Delete = append(rp.Delete, change)
+		default: // M, D, T, C
+			rp.Rewrite = append(rp.Rewrite, change)
+		}
+	}
+	for _, s := range skipped {
+		rp.Skipped = append(rp.Skipped, s)
+	}
+	sortChanges(rp.Rewrite)
+	sortChanges(rp.Delete)
+	sortSkipped(rp.Skipped)
+	if rp.Head = headDrift(r, snap); rp.Head != nil {
+		ahead, err := s.commitsAhead(ctx, r.Path, rp.Head.From, rp.Head.To)
+		if err != nil {
+			return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
+		}
+		rp.Head.Ahead = ahead
+	}
+	rp.Staged = []StagedChange{}
+	if r.Index == "" || snap.Index == "" {
+		rp.IndexUnknown = true
+	} else if r.Index != snap.Index {
+		staged, err := s.stagedChanges(ctx, r.Path, r.Index, snap.Index, snap.Head, sc)
+		if err != nil {
+			return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
+		}
+		rp.Staged = staged
+	}
+	return rp, nil
 }
 
 // headDrift compares the checkpoint's HEAD and branch with the current ones.
@@ -433,22 +497,28 @@ func headDrift(r Repo, now snapshot) *HeadDrift {
 }
 
 // commitsAhead counts from..to when from is an ancestor of to, else -1.
-func (s *Service) commitsAhead(ctx context.Context, repo, from, to string) int {
+func (s *Service) commitsAhead(ctx context.Context, repo, from, to string) (int, error) {
 	if from == "" || to == "" || from == to {
-		return -1
+		return -1, nil
 	}
 	if _, err := s.git(ctx, repo, nil, nil, "merge-base", "--is-ancestor", from, to); err != nil {
-		return -1
+		if ctx.Err() != nil {
+			return -1, ctx.Err()
+		}
+		return -1, nil
 	}
 	n, err := s.gitText(ctx, repo, "rev-list", "--count", from+".."+to)
 	if err != nil {
-		return -1
+		if ctx.Err() != nil {
+			return -1, ctx.Err()
+		}
+		return -1, nil
 	}
 	count, err := strconv.Atoi(n)
 	if err != nil {
-		return -1
+		return -1, nil
 	}
-	return count
+	return count, nil
 }
 
 // stagedChanges lists the index entries that differ between tree from (the
@@ -676,7 +746,7 @@ func (s *Service) Restore(wsID, cpID, repo string, paths []string, opts RestoreO
 	}
 	unlock := s.lock(wsID)
 	defer unlock()
-	plan, err := s.planLocked(w, cpID, repo, paths, false)
+	plan, err := s.planLocked(context.Background(), w, cpID, repo, paths, false)
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -878,6 +948,106 @@ func (s *Service) resetIndex(ctx context.Context, plan Plan, unstage map[string]
 	return done, failures
 }
 
+const (
+	maxScopedLsTreePaths = 256
+	maxScopedLsTreeBytes = 32 << 10
+)
+
+func isTreeRelPath(rel string) bool {
+	if rel == "" || strings.HasPrefix(rel, "/") || strings.HasSuffix(rel, "/") || strings.IndexByte(rel, 0) >= 0 {
+		return false
+	}
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// lsTreeMatchWriter streams NUL-terminated `git ls-tree -z` records and
+// retains only paths present in need. When withMeta is true, records have the
+// `<mode> <type> <oid>\t<path>` form and `040000 tree` entries are ignored so
+// a file replaced by a directory never counts as a recorded file.
+type lsTreeMatchWriter struct {
+	withMeta bool
+	need     map[string]bool
+	found    map[string]bool
+	buf      []byte
+}
+
+func (w *lsTreeMatchWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		idx := bytes.IndexByte(p, 0)
+		if idx < 0 {
+			w.buf = append(w.buf, p...)
+			break
+		}
+		var rec []byte
+		if len(w.buf) > 0 {
+			w.buf = append(w.buf, p[:idx]...)
+			rec = w.buf
+		} else {
+			rec = p[:idx]
+		}
+		w.handle(rec)
+		w.buf = w.buf[:0]
+		p = p[idx+1:]
+	}
+	return n, nil
+}
+
+func (w *lsTreeMatchWriter) flush() {
+	if len(w.buf) > 0 {
+		w.handle(w.buf)
+		w.buf = w.buf[:0]
+	}
+}
+
+func (w *lsTreeMatchWriter) handle(rec []byte) {
+	if len(rec) == 0 {
+		return
+	}
+	name := rec
+	if w.withMeta {
+		meta, rest, ok := bytes.Cut(rec, []byte{'\t'})
+		if !ok || bytes.HasPrefix(meta, []byte("040000 tree ")) {
+			return
+		}
+		name = rest
+	}
+	if w.need[string(name)] {
+		w.found[string(name)] = true
+	}
+}
+
+func (s *Service) recordedPaths(ctx context.Context, repo, tree string, need []string, needSet map[string]bool) (map[string]bool, error) {
+	totalSpecBytes := 0
+	for _, rel := range need {
+		totalSpecBytes += len(":(literal)") + len(rel) + 1
+	}
+	if len(need) <= maxScopedLsTreePaths && totalSpecBytes <= maxScopedLsTreeBytes {
+		args := make([]string, 0, 5+len(need))
+		args = append(args, "ls-tree", "-z", "--full-tree", tree, "--")
+		for _, rel := range need {
+			args = append(args, literalSpec(rel))
+		}
+		w := lsTreeMatchWriter{withMeta: true, need: needSet, found: make(map[string]bool, len(need))}
+		if err := s.runGit(ctx, repo, nil, nil, &w, args...); err != nil {
+			return nil, err
+		}
+		w.flush()
+		return w.found, nil
+	}
+	w := lsTreeMatchWriter{withMeta: false, need: needSet, found: make(map[string]bool, len(need))}
+	if err := s.runGit(ctx, repo, nil, nil, &w, "ls-tree", "-r", "-z", "--name-only", tree); err != nil {
+		return nil, err
+	}
+	w.flush()
+	return w.found, nil
+}
+
 // dropUnrecorded filters a plan against the tree the pre-restore checkpoint
 // actually recorded. A path whose current content is missing from that tree
 // (for example because it grew past the size limit after the plan was
@@ -891,21 +1061,49 @@ func (s *Service) dropUnrecorded(ctx context.Context, plans []RepoPlan, pre Chec
 	const reason = "恢复前检查点未记录当前内容，恢复不会改动它"
 	for i := range plans {
 		rp := &plans[i]
+		if len(rp.Rewrite) == 0 && len(rp.Delete) == 0 {
+			continue
+		}
 		preRepo, ok := byPath[rp.Path]
 		if !ok {
 			continue
 		}
-		out, err := s.git(ctx, rp.Path, nil, nil, "ls-tree", "-r", "-z", "--name-only", preRepo.Tree)
-		if err != nil {
-			return err
+		rewriteErrs := make([]error, len(rp.Rewrite))
+		deleteErrs := make([]error, len(rp.Delete))
+		var need []string
+		needSet := map[string]bool{}
+		addNeed := func(rel string) {
+			if !isTreeRelPath(rel) || needSet[rel] {
+				return
+			}
+			needSet[rel] = true
+			need = append(need, rel)
 		}
-		recorded := map[string]bool{}
-		for _, p := range splitZ(out) {
-			recorded[p] = true
+		for j, f := range rp.Rewrite {
+			_, err := os.Lstat(f.Path)
+			rewriteErrs[j] = err
+			if err == nil {
+				addNeed(f.Rel)
+			}
+		}
+		for j, f := range rp.Delete {
+			_, err := os.Lstat(f.Path)
+			deleteErrs[j] = err
+			if err == nil {
+				addNeed(f.Rel)
+			}
+		}
+		var recorded map[string]bool
+		if len(need) > 0 {
+			var err error
+			recorded, err = s.recordedPaths(ctx, rp.Path, preRepo.Tree, need, needSet)
+			if err != nil {
+				return err
+			}
 		}
 		keep := rp.Rewrite[:0]
-		for _, f := range rp.Rewrite {
-			_, statErr := os.Lstat(f.Path)
+		for j, f := range rp.Rewrite {
+			statErr := rewriteErrs[j]
 			switch {
 			case statErr == nil && !recorded[f.Rel]:
 				rp.Skipped = append(rp.Skipped, SkippedFile{Repo: rp.Name, Path: f.Path, Rel: f.Rel, Reason: reason})
@@ -917,8 +1115,8 @@ func (s *Service) dropUnrecorded(ctx context.Context, plans []RepoPlan, pre Chec
 		}
 		rp.Rewrite = keep
 		keep = rp.Delete[:0]
-		for _, f := range rp.Delete {
-			_, statErr := os.Lstat(f.Path)
+		for j, f := range rp.Delete {
+			statErr := deleteErrs[j]
 			switch {
 			case errors.Is(statErr, os.ErrNotExist):
 				// Already gone: nothing to delete.
@@ -1070,6 +1268,8 @@ func (s *Service) imageFileDiff(ctx context.Context, r Repo, rel string) (FileDi
 			}
 			beforeMime, _ = imageMime(blob)
 		}
+	} else if ctx.Err() != nil {
+		return FileDiff{}, false, ctx.Err()
 	}
 	current := filepath.Join(r.Path, filepath.FromSlash(rel))
 	if info, err := os.Lstat(current); err == nil {
@@ -1121,6 +1321,14 @@ type ImageFile struct {
 // repository checks as DiffFile. Only content-verified images are served; the
 // checkpoint side comes from its commit, the working side from the checkout.
 func (s *Service) ImageFileBytes(wsID, cpID, repo, path, side string) (*ImageFile, error) {
+	return s.ImageFileBytesContext(context.Background(), wsID, cpID, repo, path, side)
+}
+
+// ImageFileBytesContext is ImageFileBytes with a caller-provided context.
+func (s *Service) ImageFileBytesContext(ctx context.Context, wsID, cpID, repo, path, side string) (*ImageFile, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if side != "before" && side != "after" {
 		return nil, fmt.Errorf("%w：side 只能是 before 或 after", ErrInvalid)
 	}
@@ -1131,6 +1339,9 @@ func (s *Service) ImageFileBytes(wsID, cpID, repo, path, side string) (*ImageFil
 	cp, err := s.getLocked(wsID, cpID)
 	unlock()
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	repos, err := findRepo(cp, repo)
@@ -1153,12 +1364,14 @@ func (s *Service) ImageFileBytes(wsID, cpID, repo, path, side string) (*ImageFil
 			return nil, fmt.Errorf("%w：路径经过符号链接：%s", ErrInvalid, rel)
 		}
 	}
-	ctx := context.Background()
 	var data []byte
 	switch side {
 	case "before":
 		size, err := s.gitText(ctx, r.Path, "cat-file", "-s", r.Commit+":"+rel)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, fmt.Errorf("%w：检查点里没有这个文件", ErrNotFound)
 		}
 		if n, _ := strconv.ParseInt(size, 10, 64); n > MaxImageBytes {
@@ -1203,6 +1416,14 @@ func (s *Service) ImageFileBytes(wsID, cpID, repo, path, side string) (*ImageFil
 // repository. A path whose parent is a symlink is refused so the diff cannot
 // read outside the repository.
 func (s *Service) DiffFile(wsID, cpID, repo, path string) (FileDiff, error) {
+	return s.DiffFileContext(context.Background(), wsID, cpID, repo, path)
+}
+
+// DiffFileContext is DiffFile with a caller-provided context.
+func (s *Service) DiffFileContext(ctx context.Context, wsID, cpID, repo, path string) (FileDiff, error) {
+	if err := ctx.Err(); err != nil {
+		return FileDiff{}, err
+	}
 	if _, err := s.ws.Get(wsID); err != nil {
 		return FileDiff{}, err
 	}
@@ -1210,6 +1431,9 @@ func (s *Service) DiffFile(wsID, cpID, repo, path string) (FileDiff, error) {
 	cp, err := s.getLocked(wsID, cpID)
 	unlock()
 	if err != nil {
+		return FileDiff{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return FileDiff{}, err
 	}
 	repos, err := findRepo(cp, repo)
@@ -1225,7 +1449,6 @@ func (s *Service) DiffFile(wsID, cpID, repo, path string) (FileDiff, error) {
 	if rel == "" {
 		return FileDiff{}, fmt.Errorf("%w：请指定一个文件", ErrInvalid)
 	}
-	ctx := context.Background()
 	out := FileDiff{Rel: rel}
 	dir := r.Path
 	for _, part := range strings.Split(rel, "/")[:strings.Count(rel, "/")] {
@@ -1274,6 +1497,8 @@ func (s *Service) DiffFile(wsID, cpID, repo, path string) (FileDiff, error) {
 			}
 			before = f.Name()
 		}
+	} else if ctx.Err() != nil {
+		return FileDiff{}, ctx.Err()
 	}
 	after := os.DevNull
 	current := filepath.Join(r.Path, filepath.FromSlash(rel))

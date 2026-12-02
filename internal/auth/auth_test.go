@@ -277,3 +277,111 @@ func TestEmbeddedPrefixesMayBeFramedBySameOrigin(t *testing.T) {
 		t.Errorf("embedded without token: %d", w.Code)
 	}
 }
+
+func TestValidTokenBoundaries(t *testing.T) {
+	valid := []string{
+		strings.Repeat("0", 64),
+		strings.Repeat("9", 64),
+		strings.Repeat("a", 64),
+		strings.Repeat("f", 64),
+		strings.Repeat("A", 64),
+		strings.Repeat("F", 64),
+		"0123456789abcdefABCDEF0123456789abcdefABCDEF0123456789abcdef0123",
+	}
+	for _, s := range valid {
+		if !ValidToken(s) {
+			t.Errorf("ValidToken(%q) = false, want true", s)
+		}
+	}
+	invalid := []string{
+		"",
+		strings.Repeat("a", 63),
+		strings.Repeat("a", 65),
+		strings.Repeat("a", 63) + "/",
+		strings.Repeat("a", 63) + ":",
+		strings.Repeat("a", 63) + "@",
+		strings.Repeat("a", 63) + "G",
+		strings.Repeat("a", 63) + "`",
+		strings.Repeat("a", 63) + "g",
+		strings.Repeat("a", 63) + " ",
+		strings.Repeat("a", 63) + "\n",
+		strings.Repeat("a", 63) + "\x00",
+		strings.Repeat("a", 63) + "\x7f",
+		strings.Repeat("中", 21) + "a", // 64 bytes with non-ASCII UTF-8
+	}
+	for _, s := range invalid {
+		if ValidToken(s) {
+			t.Errorf("ValidToken(%q) = true, want false", s)
+		}
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !ValidToken(guardToken) {
+			t.Fatal("guardToken invalid")
+		}
+	}); allocs != 0 {
+		t.Errorf("ValidToken allocs = %v, want 0", allocs)
+	}
+}
+
+func TestQueryTokenEncodingAndAPIParity(t *testing.T) {
+	// Percent-encoded ?%74=<token> works identically to ?t=<token> without session.
+	r := httptest.NewRequest(http.MethodGet, "/?ws=a&%74="+guardToken, nil)
+	r.Host = "127.0.0.1:3430"
+	w := guarded(r)
+	cookies := w.Result().Cookies()
+	if w.Code != http.StatusSeeOther || len(cookies) != 1 || cookies[0].Name != "loom_3430" {
+		t.Fatalf("/?%%74=<token>: code=%d cookies=%+v", w.Code, cookies)
+	}
+	id := cookies[0].Value
+	wantLoc := "/?ws=a#loom-key=" + guardSessions.PageKey(id) + "&loom-editor=" + guardSessions.EditorKey(id)
+	if loc := w.Header().Get("Location"); loc != wantLoc {
+		t.Fatalf("/?%%74=<token> Location = %q, want %q", loc, wantLoc)
+	}
+
+	// Percent-encoded ?%74=<token> with an existing live session keeps it and redirects.
+	r = httptest.NewRequest(http.MethodGet, "/?%74="+guardToken, nil)
+	r.Host = "127.0.0.1:3430"
+	r.Header.Set("Sec-Fetch-Site", "none")
+	r.AddCookie(&http.Cookie{Name: "loom_3430", Value: id})
+	w = guarded(r)
+	if w.Code != http.StatusSeeOther || len(w.Result().Cookies()) != 0 {
+		t.Fatalf("/?%%74=<token> with live session: code=%d cookies=%+v", w.Code, w.Result().Cookies())
+	}
+
+	// /api/health?t=<token> without session is refused with the API/WS hint.
+	for _, path := range []string{"/api/health?t=" + guardToken, "/api/health?%74=" + guardToken} {
+		r = httptest.NewRequest(http.MethodGet, path, nil)
+		r.Host = "127.0.0.1:3430"
+		w = guarded(r)
+		if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), "接口和 WebSocket") {
+			t.Fatalf("%s without session: code=%d body=%q", path, w.Code, w.Body.String())
+		}
+	}
+
+	// /api/health?t=<token> with a live session passes through (200 OK).
+	r = httptest.NewRequest(http.MethodGet, "/api/health?t="+guardToken, nil)
+	r.Host = "127.0.0.1:3430"
+	r.Header.Set("Sec-Fetch-Site", "same-origin")
+	r.AddCookie(&http.Cookie{Name: "loom_3430", Value: id})
+	if w = guarded(r); w.Code != http.StatusOK {
+		t.Fatalf("/api/health?t=<token> with live session: code=%d, want 200", w.Code)
+	}
+
+	// Multi-line Cookie headers (with a leading empty Cookie header) still authenticate.
+	r = httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	r.Host = "127.0.0.1:3430"
+	r.Header.Set("Sec-Fetch-Site", "same-origin")
+	r.Header["Cookie"] = []string{"", "loom_3430=" + id}
+	if w = guarded(r); w.Code != http.StatusOK {
+		t.Fatalf("multi-line Cookie header: code=%d, want 200", w.Code)
+	}
+
+	// Non-API query without t= or % with a live session passes through.
+	r = httptest.NewRequest(http.MethodGet, "/?ws=a", nil)
+	r.Host = "127.0.0.1:3430"
+	r.Header.Set("Sec-Fetch-Site", "same-origin")
+	r.AddCookie(&http.Cookie{Name: "loom_3430", Value: id})
+	if w = guarded(r); w.Code != http.StatusOK {
+		t.Fatalf("/?ws=a with live session: code=%d, want 200", w.Code)
+	}
+}

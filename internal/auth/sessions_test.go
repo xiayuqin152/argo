@@ -290,3 +290,257 @@ func TestSessionsExpireAndAreBounded(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionsRestartWarmCacheAndChmodRevokeRecovery(t *testing.T) {
+	path := SessionsFile(filepath.Join(t.TempDir(), "state", "token"))
+	a, err := OpenSessions(path, guardToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := a.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPage, wantEditor := a.PageKey(id), a.EditorKey(id)
+
+	// Simulate daemon restart: fresh Sessions has an empty cache.
+	b, err := OpenSessions(path, guardToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.mu.RLock()
+	initialCache := len(b.cache)
+	b.mu.RUnlock()
+	if initialCache != 0 {
+		t.Fatalf("fresh OpenSessions cache len = %d, want 0", initialCache)
+	}
+
+	// Invalid cookie flood must not populate cache.
+	for i := range 8 {
+		bogus := strings.Repeat(string(rune('a'+i)), 64)
+		if b.Valid(bogus) {
+			t.Fatalf("bogus id %q accepted", bogus)
+		}
+	}
+	b.mu.RLock()
+	afterFlood := len(b.cache)
+	b.mu.RUnlock()
+	if afterFlood != 0 {
+		t.Fatalf("invalid ids cached: %d", afterFlood)
+	}
+
+	// First Valid warms cache and serves matching keys.
+	if !b.Valid(id) {
+		t.Fatal("restarted session rejected")
+	}
+	b.mu.RLock()
+	_, warmed := b.cache[id]
+	b.mu.RUnlock()
+	if !warmed {
+		t.Fatal("Valid did not warm session cache after restart")
+	}
+	if b.PageKey(id) != wantPage || b.EditorKey(id) != wantEditor || !b.pageKeyOK(id, wantPage) || !b.editorKeyOK(id, wantEditor) {
+		t.Fatal("cached derived keys do not match")
+	}
+
+	// Unsafe mode must fail closed even when cached, and chmod 0600 must recover.
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if b.Valid(id) {
+		t.Fatal("world-readable file accepted via cache")
+	}
+	b.mu.RLock()
+	afterBad := len(b.cache)
+	b.mu.RUnlock()
+	if afterBad != 0 {
+		t.Fatalf("cache not cleared on unsafe mode: %d", afterBad)
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !b.Valid(id) {
+		t.Fatal("session did not recover after chmod 0600")
+	}
+
+	// External RevokeAll invalidates cached session.
+	if err := a.RevokeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if b.Valid(id) {
+		t.Fatal("externally revoked session accepted via cache")
+	}
+	b.mu.RLock()
+	afterRevoke := len(b.cache)
+	b.mu.RUnlock()
+	if afterRevoke != 0 {
+		t.Fatalf("cache not pruned after external revoke: %d", afterRevoke)
+	}
+
+	// Re-issue, warm cache, then delete file externally: must fail closed and clear cache.
+	id2, err := a.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !b.Valid(id2) {
+		t.Fatal("re-issued session rejected")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if b.Valid(id2) {
+		t.Fatal("removed file session accepted via cache")
+	}
+}
+
+func TestSessionsConcurrentValidIssueRevokeRace(t *testing.T) {
+	path := SessionsFile(filepath.Join(t.TempDir(), "state", "token"))
+	s, err := OpenSessions(path, guardToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed, err := s.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := s.PageKey(seed)
+	editor := s.EditorKey(seed)
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	// Concurrent readers (valid + invalid).
+	for r := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			invalid := strings.Repeat("f", 63) + string(rune('0'+idx%10))
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = s.Valid(seed)
+					_ = s.Valid(invalid)
+					_ = s.pageKeyOK(seed, page)
+					_ = s.editorKeyOK(seed, editor)
+					_ = s.PageKey(seed)
+					_ = s.EditorKey(seed)
+				}
+			}
+		}(r)
+	}
+	// Concurrent writers (Issue + RevokeAll + Len).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			if _, err := s.Issue(); err != nil {
+				t.Errorf("Issue %d: %v", i, err)
+			}
+			_ = s.Len()
+			if i%7 == 0 {
+				if err := s.RevokeAll(); err != nil {
+					t.Errorf("RevokeAll %d: %v", i, err)
+				}
+			}
+		}
+		close(stop)
+	}()
+	wg.Wait()
+
+	s.mu.RLock()
+	cacheLen := len(s.cache)
+	s.mu.RUnlock()
+	if cacheLen > maxSessions {
+		t.Fatalf("cache exceeded maxSessions: %d > %d", cacheLen, maxSessions)
+	}
+}
+
+func BenchmarkSessionsValidParallel(b *testing.B) {
+	path := SessionsFile(filepath.Join(b.TempDir(), "state", "token"))
+	s, err := OpenSessions(path, guardToken)
+	if err != nil {
+		b.Fatal(err)
+	}
+	id, err := s.Issue()
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if !s.Valid(id) {
+				b.Fatal("session invalid")
+			}
+		}
+	})
+}
+
+func BenchmarkGuardWrapSessionAPIParallel(b *testing.B) {
+	path := SessionsFile(filepath.Join(b.TempDir(), "state", "token"))
+	s, err := OpenSessions(path, guardToken)
+	if err != nil {
+		b.Fatal(err)
+	}
+	id, err := s.Issue()
+	if err != nil {
+		b.Fatal(err)
+	}
+	pageKey := s.PageKey(id)
+	h := New(guardToken, s).Embed("/vscode/").Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	b.Run("GET-session-api", func(b *testing.B) {
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+			req.Host = "127.0.0.1:3430"
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			req.AddCookie(&http.Cookie{Name: "loom_3430", Value: id})
+			for pb.Next() {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				if w.Code != http.StatusOK {
+					b.Fatalf("code=%d", w.Code)
+				}
+			}
+		})
+	})
+
+	b.Run("POST-session-keyed", func(b *testing.B) {
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			req := httptest.NewRequest(http.MethodPost, "/api/projects", nil)
+			req.Host = "127.0.0.1:3430"
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			req.Header.Set("Origin", "http://127.0.0.1:3430")
+			req.Header.Set(PageKeyHeader, pageKey)
+			req.AddCookie(&http.Cookie{Name: "loom_3430", Value: id})
+			for pb.Next() {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				if w.Code != http.StatusOK {
+					b.Fatalf("code=%d", w.Code)
+				}
+			}
+		})
+	})
+
+	b.Run("GET-bearer-api", func(b *testing.B) {
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+			req.Host = "127.0.0.1:3430"
+			req.Header.Set("Authorization", "Bearer "+guardToken)
+			for pb.Next() {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				if w.Code != http.StatusOK {
+					b.Fatalf("code=%d", w.Code)
+				}
+			}
+		})
+	})
+}

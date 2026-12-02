@@ -5,10 +5,13 @@ package hostres
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -523,5 +526,216 @@ func TestLevelsComeFromTheDispatchLimits(t *testing.T) {
 		if s.Levels == nil || *s.Levels != c.want || mt.Levels == nil || *mt.Levels != c.want {
 			t.Errorf("%v/%v: snapshot %+v metrics %+v, want %+v", c.cpu, c.mem, s.Levels, mt.Levels, c.want)
 		}
+	}
+}
+
+func TestFreshSampleCallsDiskUsesOnce(t *testing.T) {
+	m, proc, clk := metricsModule(t, 10)
+	dir := t.TempDir()
+	var diskCalls int
+	m.o.DiskUses = func() []DiskUse {
+		diskCalls++
+		return []DiskUse{{Path: dir, Role: "test"}}
+	}
+
+	// Fresh Metrics() sample (no reuse) should call DiskUses once, not twice.
+	mt, err := m.Metrics(time.Time{}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diskCalls != 1 || len(mt.Disks) != 1 {
+		t.Fatalf("first Metrics: diskCalls=%d disks=%d, want 1/1", diskCalls, len(mt.Disks))
+	}
+
+	// Advance past minSpan so second sample produces rates and becomes reusable.
+	clk.add(2 * time.Second)
+	c := baseCounters()
+	c.user += 100
+	c.idle += 900
+	c.write(t, proc)
+
+	diskCalls = 0
+	s, err := m.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diskCalls != 1 || len(s.Disks) != 1 {
+		t.Fatalf("fresh Snapshot: diskCalls=%d disks=%d, want 1/1", diskCalls, len(s.Disks))
+	}
+
+	// Within currentReuse: current point is reused, m.disks() is called once
+	// freshly (never sharing cached slices across callers).
+	clk.add(500 * time.Millisecond)
+	diskCalls = 0
+	mt2, err := m.Metrics(time.Time{}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diskCalls != 1 || len(mt2.Disks) != 1 {
+		t.Fatalf("reused Metrics: diskCalls=%d disks=%d, want 1/1", diskCalls, len(mt2.Disks))
+	}
+}
+
+func TestAggregateMergeBucketFullFieldParity(t *testing.T) {
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	p1 := Point{
+		At:           base.Add(1 * time.Minute),
+		SpanSec:      60,
+		CPU:          ptr(10.0),
+		IOWait:       ptr(2.0),
+		Load:         Load{One: 1.11, Five: 2.22, Fifteen: 3.33, CPUs: 8},
+		MemUsed:      1000,
+		MemTotal:     4000,
+		MemPercent:   25.0,
+		DiskUsed:     500,
+		DiskTotal:    2000,
+		DiskPercent:  25.0,
+		NetIn:        ptr(100.0),
+		NetOut:       ptr(200.0),
+		DiskRead:     ptr(300.0),
+		DiskWrite:    ptr(400.0),
+		DiskReadOps:  ptr(10.0),
+		DiskWriteOps: ptr(20.0),
+		Top:          []TopUse{{Name: "a", CPU: 10}},
+	}
+	p2 := Point{
+		At:           base.Add(2 * time.Minute),
+		SpanSec:      60,
+		CPU:          ptr(40.0),
+		IOWait:       nil, // nil optional field in same bucket
+		Load:         Load{One: 2.22, Five: 3.33, Fifteen: 4.44, CPUs: 8},
+		MemUsed:      3000,
+		MemTotal:     4000,
+		MemPercent:   75.0,
+		DiskUsed:     600,
+		DiskTotal:    2000,
+		DiskPercent:  30.0,
+		NetIn:        ptr(500.0),
+		NetOut:       ptr(100.0),
+		DiskRead:     nil,
+		DiskWrite:    ptr(800.0),
+		DiskReadOps:  ptr(30.0),
+		DiskWriteOps: nil,
+		Top:          []TopUse{{Name: "busiest", CPU: 40}},
+	}
+	p3 := Point{
+		At:           base.Add(3 * time.Minute),
+		SpanSec:      60,
+		CPU:          ptr(70.0), // highest CPU, but empty Top -> must keep p2's Top
+		IOWait:       ptr(6.0),
+		Load:         Load{One: 3.33, Five: 4.44, Fifteen: 5.55, CPUs: 16},
+		MemUsed:      2000,
+		MemTotal:     8000,
+		MemPercent:   50.0,
+		DiskUsed:     700,
+		DiskTotal:    2000,
+		DiskPercent:  35.0,
+		NetIn:        nil,
+		NetOut:       ptr(600.0),
+		DiskRead:     ptr(900.0),
+		DiskWrite:    ptr(600.0),
+		DiskReadOps:  ptr(50.0),
+		DiskWriteOps: ptr(40.0),
+	}
+	// Second bucket (single point with all optional pointers nil)
+	p4 := Point{
+		At:          base.Add(6 * time.Minute),
+		SpanSec:     60,
+		Load:        Load{One: 0.5, Five: 0.6, Fifteen: 0.7, CPUs: 16},
+		MemUsed:     1500,
+		MemTotal:    8000,
+		MemPercent:  18.8,
+		DiskUsed:    800,
+		DiskTotal:   2000,
+		DiskPercent: 40.0,
+	}
+
+	got := aggregate([]Point{p1, p2, p3, p4}, 5*time.Minute, time.Minute)
+	if len(got) != 2 {
+		t.Fatalf("len(got) = %d, want 2", len(got))
+	}
+
+	b0 := got[0]
+	if !b0.At.Equal(base.Add(5*time.Minute)) || b0.SpanSec != 180 {
+		t.Fatalf("b0 time/span = %v / %v", b0.At, b0.SpanSec)
+	}
+	if deref(b0.CPU) != 40.0 || deref(b0.IOWait) != 4.0 {
+		t.Fatalf("b0 cpu/iowait = %v / %v", b0.CPU, b0.IOWait)
+	}
+	if b0.Load != (Load{One: 2.22, Five: 3.33, Fifteen: 4.44, CPUs: 16}) {
+		t.Fatalf("b0 load = %+v", b0.Load)
+	}
+	if b0.MemUsed != 2000 || b0.MemTotal != 8000 || b0.MemPercent != 50.0 {
+		t.Fatalf("b0 mem = %d/%d %.1f", b0.MemUsed, b0.MemTotal, b0.MemPercent)
+	}
+	if b0.DiskUsed != 700 || b0.DiskTotal != 2000 || b0.DiskPercent != 35.0 {
+		t.Fatalf("b0 disk = %d/%d %.1f", b0.DiskUsed, b0.DiskTotal, b0.DiskPercent)
+	}
+	if deref(b0.NetIn) != 300.0 || deref(b0.NetOut) != 300.0 ||
+		deref(b0.DiskRead) != 600.0 || deref(b0.DiskWrite) != 600.0 ||
+		deref(b0.DiskReadOps) != 30.0 || deref(b0.DiskWriteOps) != 30.0 {
+		t.Fatalf("b0 rates = %+v", b0)
+	}
+	if b0.Max == nil || deref(b0.Max.CPU) != 70.0 || b0.Max.MemUsed != 3000 ||
+		deref(b0.Max.NetIn) != 500.0 || deref(b0.Max.NetOut) != 600.0 {
+		t.Fatalf("b0 max = %+v", b0.Max)
+	}
+	if !reflect.DeepEqual(b0.Top, p2.Top) {
+		t.Fatalf("b0 top = %+v, want %+v", b0.Top, p2.Top)
+	}
+
+	b1 := got[1]
+	if !b1.At.Equal(base.Add(10*time.Minute)) || b1.CPU != nil || b1.IOWait != nil ||
+		b1.NetIn != nil || b1.NetOut != nil || b1.DiskRead != nil || b1.DiskWrite != nil ||
+		b1.DiskReadOps != nil || b1.DiskWriteOps != nil || b1.Max == nil ||
+		b1.Max.CPU != nil || b1.Max.NetIn != nil || b1.Max.NetOut != nil ||
+		b1.Max.MemUsed != 1500 || len(b1.Top) != 0 {
+		t.Fatalf("b1 = %+v (max=%+v)", b1, b1.Max)
+	}
+}
+
+func TestRoundZeroAllocAndEdgeCases(t *testing.T) {
+	cases := []struct {
+		v      float64
+		digits int
+		want   float64
+	}{
+		{0, 0, 0}, {0, 1, 0}, {0, 2, 0},
+		{1.25, 1, 1.2}, {1.35, 1, 1.4}, {2.5, 0, 2}, {3.5, 0, 4}, {-2.5, 0, -2}, {-3.5, 0, -4},
+		{12.344, 2, 12.34}, {12.346, 2, 12.35}, {12.345, 2, 12.34}, {12.355, 2, 12.36},
+		{99.996, 2, 100.0}, {-0.001, 1, 0},
+		{1234.5678, 3, 1234.568}, {1234.5678, 4, 1234.5678},
+	}
+	for _, tc := range cases {
+		if got := round(tc.v, tc.digits); got != tc.want {
+			t.Errorf("round(%v, %d) = %v, want %v", tc.v, tc.digits, got, tc.want)
+		}
+	}
+	// Fallback cases (|v| >= (1<<52)/scale or digits outside {0,1,2}) match FormatFloat+ParseFloat.
+	for _, tc := range []struct {
+		v      float64
+		digits int
+	}{
+		{1234.5678, 3}, {1234.5678, 4},
+		{1e15 + 0.5, 1}, {1e16, 2}, {-1e16, 2},
+	} {
+		s := strconv.FormatFloat(tc.v, 'f', tc.digits, 64)
+		want, _ := strconv.ParseFloat(s, 64)
+		if got := round(tc.v, tc.digits); got != want {
+			t.Errorf("fallback round(%v, %d) = %v, want %v", tc.v, tc.digits, got, want)
+		}
+	}
+	if !math.IsNaN(round(math.NaN(), 1)) {
+		t.Fatal("round(NaN) should be NaN")
+	}
+	if !math.IsInf(round(math.Inf(1), 1), 1) || !math.IsInf(round(math.Inf(-1), 2), -1) {
+		t.Fatal("round(Inf) should preserve sign")
+	}
+
+	var sink float64
+	if allocs := testing.AllocsPerRun(1000, func() {
+		sink = round(12.345, 0) + round(12.345, 1) + round(12.345, 2) + round(12.345, 3) + round(1e15, 2)
+	}); allocs != 0 {
+		t.Fatalf("round allocates %v times, want 0 (sink=%v)", allocs, sink)
 	}
 }

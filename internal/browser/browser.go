@@ -221,7 +221,11 @@ type Hub struct {
 	// describes the page again).
 	pageSeen map[string]pageSeen
 	dl       downloadBook
-	warning  *statefile.Warning
+	// dlSaveMu serializes downloads.json persistence outside mu.
+	// Lock order is strictly dlSaveMu -> mu.
+	dlSaveMu   sync.Mutex
+	dlSavedSeq uint64 // guarded by dlSaveMu
+	warning    *statefile.Warning
 	// unhookGuides stops writing demo.md again after the purge (Close).
 	unhookGuides func()
 	// stopReap cancels the pending reapSessions timer (agent_tabs.go).
@@ -280,6 +284,7 @@ func New(opts Options) (*Hub, error) {
 	}
 	h.dl = newDownloadBook()
 	h.loadDownloadsLocked()
+	h.flushDownloads()
 	h.unhookGuides = statefile.OnTextRewritten(func() { syncDemoGuides(l) })
 	h.scheduleReap()
 	return h, nil
@@ -929,6 +934,7 @@ func (h *Hub) Close() {
 	}
 	h.subs = map[*subscription]struct{}{}
 	h.mu.Unlock()
+	h.flushDownloads()
 	if dead != nil {
 		_ = dead.conn.Close(websocket.StatusGoingAway, "argo stopping")
 	}

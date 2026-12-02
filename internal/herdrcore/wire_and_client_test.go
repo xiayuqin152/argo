@@ -11,7 +11,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -601,5 +603,346 @@ func TestFrameDataPoolAllocs(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("pool get/release allocs = %.1f, want 0", allocs)
+	}
+}
+
+func TestRPCWireJSONParityAndReqEncoderPool(t *testing.T) {
+	cases := []struct {
+		name   string
+		method string
+		params any
+		legacy map[string]any
+	}{
+		{
+			name:   "nil params defaults to empty object",
+			method: "server.status",
+			params: nil,
+			legacy: map[string]any{"jsonrpc": "2.0", "id": int64(1), "method": "server.status", "params": struct{}{}},
+		},
+		{
+			name:   "server.restart empty env omits environment",
+			method: "server.restart",
+			params: serverRestartParam{},
+			legacy: map[string]any{"jsonrpc": "2.0", "id": int64(1), "method": "server.restart", "params": struct{}{}},
+		},
+		{
+			name:   "server.restart non-empty env",
+			method: "server.restart",
+			params: serverRestartParam{Environment: map[string]string{"FOO": "bar"}},
+			legacy: map[string]any{"jsonrpc": "2.0", "id": int64(1), "method": "server.restart", "params": map[string]any{"environment": map[string]string{"FOO": "bar"}}},
+		},
+		{
+			name:   "terminal.get",
+			method: "terminal.get",
+			params: terminalParam{Terminal: "t7"},
+			legacy: map[string]any{"jsonrpc": "2.0", "id": int64(1), "method": "terminal.get", "params": map[string]any{"terminal": "t7"}},
+		},
+		{
+			name:   "terminal.read zero lines kept",
+			method: "terminal.read",
+			params: terminalReadParam{Terminal: "t7", Lines: 0},
+			legacy: map[string]any{"jsonrpc": "2.0", "id": int64(1), "method": "terminal.read", "params": map[string]any{"terminal": "t7", "lines": 0}},
+		},
+		{
+			name:   "terminal.label emptyStringMap marshals as {}",
+			method: "terminal.label",
+			params: terminalLabelParam{Terminal: "t7", Labels: emptyStringMap},
+			legacy: map[string]any{"jsonrpc": "2.0", "id": int64(1), "method": "terminal.label", "params": map[string]any{"terminal": "t7", "labels": map[string]string{}}},
+		},
+		{
+			name:   "terminal.label populated",
+			method: "terminal.label",
+			params: terminalLabelParam{Terminal: "t7", Labels: map[string]string{"where": "a / b"}},
+			legacy: map[string]any{"jsonrpc": "2.0", "id": int64(1), "method": "terminal.label", "params": map[string]any{"terminal": "t7", "labels": map[string]string{"where": "a / b"}}},
+		},
+		{
+			name:   "doc.get",
+			method: "doc.get",
+			params: docGetParam{Name: "herdr-app"},
+			legacy: map[string]any{"jsonrpc": "2.0", "id": int64(1), "method": "doc.get", "params": map[string]any{"name": "herdr-app"}},
+		},
+		{
+			name:   "doc.set zero version and nil value kept",
+			method: "doc.set",
+			params: docSetParam{Name: "herdr-app", Value: nil, Version: 0},
+			legacy: map[string]any{"jsonrpc": "2.0", "id": int64(1), "method": "doc.set", "params": map[string]any{"name": "herdr-app", "value": nil, "version": uint64(0)}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantBytes, err := json.Marshal(tc.legacy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotMarshal, err := marshalRequest(1, tc.method, tc.params)
+			if err != nil {
+				t.Fatalf("marshalRequest: %v", err)
+			}
+			gotNoNL, enc1, err := encodeRequest(1, tc.method, tc.params, false)
+			if err != nil {
+				t.Fatalf("encodeRequest(false): %v", err)
+			}
+			gotNoNLCopy := append([]byte(nil), gotNoNL...)
+			putReqEncoder(enc1)
+
+			gotWithNL, enc2, err := encodeRequest(1, tc.method, tc.params, true)
+			if err != nil {
+				t.Fatalf("encodeRequest(true): %v", err)
+			}
+			gotWithNLCopy := append([]byte(nil), gotWithNL...)
+			putReqEncoder(enc2)
+
+			if len(gotWithNLCopy) == 0 || gotWithNLCopy[len(gotWithNLCopy)-1] != '\n' {
+				t.Fatalf("encodeRequest(true) missing trailing newline: %q", gotWithNLCopy)
+			}
+			if !bytes.Equal(gotNoNLCopy, gotMarshal) || !bytes.Equal(gotWithNLCopy[:len(gotWithNLCopy)-1], gotMarshal) {
+				t.Fatalf("encodeRequest mismatch: marshal=%s noNL=%s withNL=%s", gotMarshal, gotNoNLCopy, gotWithNLCopy)
+			}
+
+			var wantObj, gotObj map[string]any
+			if err := json.Unmarshal(wantBytes, &wantObj); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(gotMarshal, &gotObj); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(gotObj, wantObj) {
+				t.Fatalf("wire JSON mismatch:\n got: %s\nwant: %s", gotMarshal, wantBytes)
+			}
+		})
+	}
+
+	// Oversize payload (>64 KiB) must not be pooled back, and Params must be cleared.
+	big := strings.Repeat("A", maxPooledReqBufCap+1024)
+	req, enc, err := encodeRequest(2, "doc.set", docSetParam{Name: "big", Value: big, Version: 1}, false)
+	if err != nil || len(req) <= maxPooledReqBufCap {
+		t.Fatalf("big encodeRequest: len=%d err=%v", len(req), err)
+	}
+	putReqEncoder(enc)
+	if enc.req.Params != nil {
+		t.Fatal("putReqEncoder did not clear req.Params")
+	}
+
+	// Unmarshalable payload (chan) returns error and discards encoder cleanly.
+	if _, encErr, err := encodeRequest(3, "doc.set", docSetParam{Name: "bad", Value: make(chan int)}, false); err == nil || encErr != nil {
+		t.Fatalf("expected error and nil encoder for chan param, got enc=%v err=%v", encErr, err)
+	}
+}
+
+func TestReadPlainLineFastAndMultiChunkPaths(t *testing.T) {
+	// 1. Single-chunk LF, CRLF, and non-empty EOF.
+	br := bufio.NewReaderSize(strings.NewReader("{\"a\":1}\n{\"b\":2}\r\n{\"c\":3}"), 64)
+	line1, err := readPlainLine(br, 1024)
+	if err != nil || string(line1) != `{"a":1}` {
+		t.Fatalf("line1 = %q, err=%v", line1, err)
+	}
+	line2, err := readPlainLine(br, 1024)
+	if err != nil || string(line2) != `{"b":2}` {
+		t.Fatalf("line2 = %q, err=%v", line2, err)
+	}
+	line3, err := readPlainLine(br, 1024)
+	if err != nil || string(line3) != `{"c":3}` {
+		t.Fatalf("line3 = %q, err=%v", line3, err)
+	}
+	if _, err := readPlainLine(br, 1024); !errors.Is(err, io.EOF) {
+		t.Fatalf("after EOF = %v, want io.EOF", err)
+	}
+
+	// 2. Multi-chunk ErrBufferFull with small reader buffer.
+	longLine := strings.Repeat("x", 100)
+	brSmall := bufio.NewReaderSize(strings.NewReader(longLine+"\r\n"+longLine), 16)
+	got1, err := readPlainLine(brSmall, 200)
+	if err != nil || string(got1) != longLine {
+		t.Fatalf("multi-chunk LF: len=%d err=%v", len(got1), err)
+	}
+	got2, err := readPlainLine(brSmall, 200)
+	if err != nil || string(got2) != longLine {
+		t.Fatalf("multi-chunk EOF: len=%d err=%v", len(got2), err)
+	}
+
+	// 3. Exceeding maxBytes on single chunk and on multi-chunk.
+	brOver1 := bufio.NewReaderSize(strings.NewReader("123456\n"), 64)
+	if _, err := readPlainLine(brOver1, 5); err == nil || !strings.Contains(err.Error(), "exceeds 5") {
+		t.Fatalf("single-chunk over maxBytes: %v", err)
+	}
+	brOver2 := bufio.NewReaderSize(strings.NewReader(strings.Repeat("y", 40)+"\n"), 16)
+	if _, err := readPlainLine(brOver2, 30); err == nil || !strings.Contains(err.Error(), "exceeds 30") {
+		t.Fatalf("multi-chunk over maxBytes: %v", err)
+	}
+
+	// 4. Zero-alloc single-chunk fast path.
+	payload := `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}` + "\n"
+	sr := strings.NewReader(payload)
+	brFast := bufio.NewReaderSize(sr, 4096)
+	allocs := testing.AllocsPerRun(100, func() {
+		sr.Reset(payload)
+		brFast.Reset(sr)
+		line, err := readPlainLine(brFast, 4096)
+		if err != nil || len(line) == 0 {
+			t.Fatalf("readPlainLine fast path: %q %v", line, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("readPlainLine single-chunk allocs = %.1f, want 0", allocs)
+	}
+}
+
+func TestPlainPoolsConcurrentRaceAndSubscribeThrottle(t *testing.T) {
+	// Concurrent stress on reqEncoderPool and plainReaderPool under -race.
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 200 {
+				req, enc, err := encodeRequest(int64(id*1000+i), "terminal.get", terminalParam{Terminal: "t1"}, i%2 == 0)
+				if err != nil || len(req) == 0 {
+					t.Errorf("encodeRequest failed: %v", err)
+					return
+				}
+				var env map[string]any
+				if err := json.Unmarshal(req, &env); err != nil {
+					t.Errorf("invalid json from pool: %v", err)
+					return
+				}
+				putReqEncoder(enc)
+
+				br := getPlainReader(strings.NewReader("{\"ok\":true}\n"))
+				line, err := readPlainLine(br, 1024)
+				if err != nil || string(line) != `{"ok":true}` {
+					t.Errorf("pooled reader failed: %q %v", line, err)
+					putPlainReader(br)
+					return
+				}
+				putPlainReader(br)
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+type countingDeadlineConn struct {
+	net.Conn
+	readDeadlines atomic.Int32
+}
+
+func (c *countingDeadlineConn) SetReadDeadline(t time.Time) error {
+	c.readDeadlines.Add(1)
+	return c.Conn.SetReadDeadline(t)
+}
+
+func TestPlainClientSubscribeDeadlineThrottleAndPoolRelease(t *testing.T) {
+	cClient, cServer := net.Pipe()
+	wrapped := &countingDeadlineConn{Conn: cClient}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := NewClient(ClientOptions{
+		Socket: "/tmp/unused-subscribe-test.sock",
+		DialFunc: func(_ context.Context, _ string) (net.Conn, error) {
+			return wrapped, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serverDone := make(chan error, 1)
+	go func() {
+		defer cServer.Close()
+		br := bufio.NewReader(cServer)
+		// 1. hello
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if err := json.Unmarshal(line, &req); err != nil {
+			serverDone <- err
+			return
+		}
+		_, err = cServer.Write([]byte(`{"jsonrpc":"2.0","id":` + string(bytes.TrimSpace(req.ID)) + `,"result":{"generation":1,"version":"0.1.22","core":{"id":"c1","name":"m"},"framed":false}}` + "\n"))
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		// 2. events.subscribe
+		line, err = br.ReadBytes('\n')
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		if err := json.Unmarshal(line, &req); err != nil {
+			serverDone <- err
+			return
+		}
+		_, err = cServer.Write([]byte(`{"jsonrpc":"2.0","id":` + string(bytes.TrimSpace(req.ID)) + `,"result":{"seq":1,"terminals":[]}}` + "\n"))
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		// 3. Rapid burst of 50 events within milliseconds.
+		evLine := []byte(`{"jsonrpc":"2.0","method":"event","params":{"seq":2,"type":"title","terminal":"t1"}}` + "\n")
+		for range 50 {
+			if _, err := cServer.Write(evLine); err != nil {
+				serverDone <- err
+				return
+			}
+		}
+		serverDone <- nil
+	}()
+
+	var gotEvents int
+	err = client.Subscribe(ctx, SubscribeParams{}, func(SubscribeResult) {}, func(Event) {
+		gotEvents++
+	})
+	if !errors.Is(err, ErrDisconnected) {
+		t.Fatalf("Subscribe err = %v, want ErrDisconnected", err)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatalf("mock server: %v", err)
+	}
+	if gotEvents != 50 {
+		t.Fatalf("gotEvents = %d, want 50", gotEvents)
+	}
+	// Only 1 initial SetReadDeadline on live=true (possibly +1 if scheduler delayed >1s), never 51.
+	if calls := wrapped.readDeadlines.Load(); calls > 3 {
+		t.Fatalf("SetReadDeadline called %d times for 50 rapid events, want throttled <= 3", calls)
+	}
+}
+
+func TestPlainPoolsSteadyStateAllocs(t *testing.T) {
+	// Warm pools.
+	br := getPlainReader(nil)
+	putPlainReader(br)
+	_, enc, err := encodeRequest(1, "terminal.get", terminalParam{Terminal: "t1"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putReqEncoder(enc)
+
+	readerAllocs := testing.AllocsPerRun(100, func() {
+		r := getPlainReader(nil)
+		putPlainReader(r)
+	})
+	if readerAllocs != 0 {
+		t.Fatalf("plainReaderPool get/put allocs = %.1f, want 0", readerAllocs)
+	}
+
+	var p any = terminalParam{Terminal: "t1"}
+	encAllocs := testing.AllocsPerRun(100, func() {
+		b, e, err := encodeRequest(42, "terminal.get", p, true)
+		if err != nil || len(b) == 0 {
+			t.Fatal(err)
+		}
+		putReqEncoder(e)
+	})
+	if encAllocs > 2 {
+		t.Fatalf("reqEncoderPool steady-state allocs = %.1f, want <= 2", encAllocs)
 	}
 }

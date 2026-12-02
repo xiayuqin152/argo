@@ -20,7 +20,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
+	"sync/atomic"
+	"syscall"
 
 	"loom/internal/paths"
 	"loom/internal/statefile"
@@ -86,6 +89,50 @@ type file struct {
 	Projects map[string][]Item `json:"projects,omitempty"`
 }
 
+type fileStatStamp struct {
+	exists    bool
+	dev       uint64
+	ino       uint64
+	size      int64
+	mtime     int64
+	ctimeSec  int64
+	ctimeNsec int64
+	mode      os.FileMode
+	uid       uint32
+	gid       uint32
+}
+
+func statFileStamp(path string) (fileStatStamp, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fileStatStamp{exists: false}, nil
+		}
+		return fileStatStamp{}, err
+	}
+	stamp := fileStatStamp{
+		exists: true,
+		size:   info.Size(),
+		mtime:  info.ModTime().UnixNano(),
+		mode:   info.Mode(),
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		stamp.dev = uint64(st.Dev)
+		stamp.ino = uint64(st.Ino)
+		stamp.uid = st.Uid
+		stamp.gid = st.Gid
+		stamp.ctimeSec, stamp.ctimeNsec = fileCtime(st)
+	}
+	return stamp, nil
+}
+
+type fileCache struct {
+	valid   bool
+	textGen uint64
+	stamp   fileStatStamp
+	file    file
+}
+
 // Store is one quick-commands.json. There is one Store per process.
 type Store struct {
 	mu   sync.Mutex
@@ -93,6 +140,7 @@ type Store struct {
 	// readOnly is why mutations are refused (the pre-upgrade backup failed,
 	// or a newer build wrote the file), from the last read.
 	readOnly error
+	cache    fileCache
 }
 
 // Open returns the store at the default state location and upgrades an older
@@ -124,6 +172,18 @@ func empty() file {
 	return file{Version: Version, Global: []Item{}, Projects: map[string][]Item{}}
 }
 
+func cloneFile(f file) file {
+	global := make([]Item, len(f.Global))
+	copy(global, f.Global)
+	projects := make(map[string][]Item, len(f.Projects))
+	for id, list := range f.Projects {
+		cp := make([]Item, len(list))
+		copy(cp, list)
+		projects[id] = cp
+	}
+	return file{Version: f.Version, Global: global, Projects: projects}
+}
+
 // stateKind is quick-commands.json (D68).
 var stateKind = statefile.Register(statefile.Kind{
 	Text: statefile.UserText,
@@ -135,18 +195,49 @@ var stateKind = statefile.Register(statefile.Kind{
 	Steps: []statefile.Step{{From: 1, Up: statefile.SameShape}, {From: 2, Up: statefile.SameShape}},
 })
 
+var textRewrittenGen atomic.Uint64
+
+var _ = statefile.OnTextRewritten(func() {
+	textRewrittenGen.Add(1)
+})
+
+var _ = statefile.LockText(stateKind.Name, func(_ string, fn func() error) error {
+	defer textRewrittenGen.Add(1)
+	return fn()
+})
+
 func (s *Store) read() (file, error) {
+	gen := textRewrittenGen.Load()
+	stamp, statErr := statFileStamp(s.path)
+	if statErr == nil && s.cache.valid && s.cache.textGen == gen && s.cache.stamp == stamp && (!stamp.exists || stamp.mode.IsRegular()) {
+		s.readOnly = nil
+		return s.cache.file, nil
+	}
 	doc, err := stateKind.Load(s.path)
 	s.readOnly = nil
 	if doc.ReadOnly && doc.Warning != nil {
 		// Writes are refused by the framework too; this says why.
 		s.readOnly = errors.New(doc.Warning.Message)
 	}
-	if err != nil || doc.Data == nil {
+	if err != nil {
+		s.cache = fileCache{}
 		return empty(), err
+	}
+	if doc.Data == nil {
+		if statErr == nil && !stamp.exists && !doc.ReadOnly && doc.Warning == nil {
+			if after, err := statFileStamp(s.path); err == nil && after == stamp && textRewrittenGen.Load() == gen {
+				s.cache = fileCache{valid: true, textGen: gen, stamp: stamp, file: empty()}
+			} else {
+				s.cache = fileCache{}
+			}
+		} else {
+			s.cache = fileCache{}
+		}
+		return empty(), nil
 	}
 	var f file
 	if err := json.Unmarshal(doc.Data, &f); err != nil {
+		s.cache = fileCache{}
 		_, err = stateKind.Reject(s.path, doc, err)
 		return empty(), err
 	}
@@ -156,16 +247,38 @@ func (s *Store) read() (file, error) {
 	if f.Projects == nil {
 		f.Projects = map[string][]Item{}
 	}
+	if statErr == nil && stamp.exists && stamp.mode.IsRegular() && doc.From == Version && !doc.ReadOnly && doc.Warning == nil {
+		if after, err := statFileStamp(s.path); err == nil && after == stamp && textRewrittenGen.Load() == gen {
+			s.cache = fileCache{valid: true, textGen: gen, stamp: stamp, file: cloneFile(f)}
+		} else {
+			s.cache = fileCache{}
+		}
+	} else {
+		s.cache = fileCache{}
+	}
 	return f, nil
+}
+
+func (s *Store) readMutable() (file, error) {
+	f, err := s.read()
+	if err != nil {
+		return empty(), err
+	}
+	return cloneFile(f), nil
 }
 
 // write replaces the document atomically (0600).
 func (s *Store) write(f file) error {
+	s.cache = fileCache{}
 	f.Version = Version
 	if f.Global == nil {
 		f.Global = []Item{}
 	}
-	return stateKind.Write(s.path, f)
+	if err := stateKind.Write(s.path, f); err != nil {
+		return err
+	}
+	s.readOnly = nil
+	return nil
 }
 
 func newID() string {
@@ -200,7 +313,7 @@ func (s *Store) List(projectID string) ([]Item, []Item, error) {
 func (s *Store) Create(projectID string, it Item) (Item, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, err := s.read()
+	f, err := s.readMutable()
 	if err != nil {
 		return Item{}, err
 	}
@@ -257,7 +370,7 @@ func (s *Store) Get(id string) (Item, string, error) {
 func (s *Store) Update(id, targetProjectID string, it Item) (Item, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, err := s.read()
+	f, err := s.readMutable()
 	if err != nil {
 		return Item{}, err
 	}
@@ -302,7 +415,7 @@ func (s *Store) Update(id, targetProjectID string, it Item) (Item, error) {
 func (s *Store) Delete(id string) (Item, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, err := s.read()
+	f, err := s.readMutable()
 	if err != nil {
 		return Item{}, err
 	}
@@ -341,7 +454,7 @@ func (s *Store) Restore(projectID string, index int, it Item) (Item, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, err := s.read()
+	f, err := s.readMutable()
 	if err != nil {
 		return Item{}, err
 	}
@@ -383,7 +496,7 @@ func validID(id string) bool {
 func (s *Store) Reorder(projectID string, ids []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, err := s.read()
+	f, err := s.readMutable()
 	if err != nil {
 		return err
 	}
@@ -448,7 +561,7 @@ type Imported struct {
 func (s *Store) Import(list []Imported) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, err := s.read()
+	f, err := s.readMutable()
 	if err != nil {
 		return err
 	}

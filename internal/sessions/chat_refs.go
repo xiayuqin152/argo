@@ -126,7 +126,7 @@ func chatFileReferenceSources(text string) *chatReferenceSources {
 }
 
 func (s *chatReferenceSources) visible(text string, cut bool) []ChatFileReference {
-	if s == nil {
+	if s == nil || len(s.spans) == 0 {
 		return nil
 	}
 	allowed := make(map[[2]int]string, len(s.spans))

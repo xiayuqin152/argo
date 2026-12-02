@@ -319,7 +319,7 @@ func (fc *framedConn) callOpeningChannel(
 
 	id := fc.seq.Add(1)
 	idStr := strconv.FormatInt(id, 10)
-	req, err := marshalRequest(id, method, params)
+	req, enc, err := encodeRequest(id, method, params, false)
 	if err != nil {
 		return nil, err
 	}
@@ -329,6 +329,7 @@ func (fc *framedConn) callOpeningChannel(
 	if fc.closed.Load() {
 		err := fc.closeErr
 		fc.mu.Unlock()
+		putReqEncoder(enc)
 		if err == nil {
 			err = ErrDisconnected
 		}
@@ -352,7 +353,9 @@ func (fc *framedConn) callOpeningChannel(
 		fc.mu.Unlock()
 	}
 
-	if err := fc.writeFrame(0, FrameData, req); err != nil {
+	err = fc.writeFrame(0, FrameData, req)
+	putReqEncoder(enc)
+	if err != nil {
 		cleanupPending()
 		return nil, err
 	}
@@ -693,12 +696,8 @@ func (fc *FramedClient) ServerStatus(ctx context.Context) (*StatusResult, error)
 
 // ServerRestart calls server.restart on channel 0.
 func (fc *FramedClient) ServerRestart(ctx context.Context, environment map[string]string) (*StopResult, error) {
-	var params any = struct{}{}
-	if len(environment) > 0 {
-		params = map[string]any{"environment": environment}
-	}
 	var out StopResult
-	if err := fc.Call(ctx, defaultCallTimeout, "server.restart", params, &out); err != nil {
+	if err := fc.Call(ctx, defaultCallTimeout, "server.restart", serverRestartParam{Environment: environment}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -744,7 +743,7 @@ func (fc *FramedClient) TerminalList(ctx context.Context, params ListParams) (*L
 // TerminalGet calls terminal.get on channel 0.
 func (fc *FramedClient) TerminalGet(ctx context.Context, terminal string) (*Terminal, error) {
 	var out Terminal
-	if err := fc.Call(ctx, defaultCallTimeout, "terminal.get", map[string]any{"terminal": terminal}, &out); err != nil {
+	if err := fc.Call(ctx, defaultCallTimeout, "terminal.get", terminalParam{Terminal: terminal}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -756,7 +755,7 @@ func (fc *FramedClient) TerminalRead(ctx context.Context, terminal string, lines
 		lines = 0
 	}
 	var out ReadResult
-	if err := fc.Call(ctx, defaultCallTimeout, "terminal.read", map[string]any{"terminal": terminal, "lines": lines}, &out); err != nil {
+	if err := fc.Call(ctx, defaultCallTimeout, "terminal.read", terminalReadParam{Terminal: terminal, Lines: lines}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -765,10 +764,10 @@ func (fc *FramedClient) TerminalRead(ctx context.Context, terminal string, lines
 // TerminalLabel calls terminal.label on channel 0.
 func (fc *FramedClient) TerminalLabel(ctx context.Context, terminal string, labels map[string]string) (*Terminal, error) {
 	if labels == nil {
-		labels = map[string]string{}
+		labels = emptyStringMap
 	}
 	var out Terminal
-	if err := fc.Call(ctx, defaultCallTimeout, "terminal.label", map[string]any{"terminal": terminal, "labels": labels}, &out); err != nil {
+	if err := fc.Call(ctx, defaultCallTimeout, "terminal.label", terminalLabelParam{Terminal: terminal, Labels: labels}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -777,7 +776,7 @@ func (fc *FramedClient) TerminalLabel(ctx context.Context, terminal string, labe
 // TerminalKill calls terminal.kill on channel 0.
 func (fc *FramedClient) TerminalKill(ctx context.Context, terminal string) (*Terminal, error) {
 	var out Terminal
-	if err := fc.Call(ctx, defaultKillTimeout, "terminal.kill", map[string]any{"terminal": terminal}, &out); err != nil {
+	if err := fc.Call(ctx, defaultKillTimeout, "terminal.kill", terminalParam{Terminal: terminal}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -786,7 +785,7 @@ func (fc *FramedClient) TerminalKill(ctx context.Context, terminal string) (*Ter
 // TerminalRm calls terminal.rm on channel 0.
 func (fc *FramedClient) TerminalRm(ctx context.Context, terminal string) (*RemoveResult, error) {
 	var out RemoveResult
-	if err := fc.Call(ctx, defaultCallTimeout, "terminal.rm", map[string]any{"terminal": terminal}, &out); err != nil {
+	if err := fc.Call(ctx, defaultCallTimeout, "terminal.rm", terminalParam{Terminal: terminal}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -795,7 +794,7 @@ func (fc *FramedClient) TerminalRm(ctx context.Context, terminal string) (*Remov
 // DocGet calls doc.get on channel 0.
 func (fc *FramedClient) DocGet(ctx context.Context, name string) (*DocGetResult, error) {
 	var out DocGetResult
-	if err := fc.Call(ctx, defaultListTimeout, "doc.get", map[string]any{"name": name}, &out); err != nil {
+	if err := fc.Call(ctx, defaultListTimeout, "doc.get", docGetParam{Name: name}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -804,7 +803,7 @@ func (fc *FramedClient) DocGet(ctx context.Context, name string) (*DocGetResult,
 // DocSet calls doc.set on channel 0.
 func (fc *FramedClient) DocSet(ctx context.Context, name string, value any, version uint64) (*DocSetResult, error) {
 	var out DocSetResult
-	if err := fc.Call(ctx, defaultCallTimeout, "doc.set", map[string]any{"name": name, "value": value, "version": version}, &out); err != nil {
+	if err := fc.Call(ctx, defaultCallTimeout, "doc.set", docSetParam{Name: name, Value: value, Version: version}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

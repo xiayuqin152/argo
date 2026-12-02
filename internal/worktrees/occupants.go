@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"loom/internal/agent/providers"
-	"loom/internal/paths"
 	"loom/internal/procid"
 )
 
@@ -172,9 +171,10 @@ func (o *OccupantScanner) scan(ctx, readCtx context.Context, roots []string, exc
 		startOf = procid.Start
 	}
 
+	canon := newPathCanonicalizer()
 	byRoot := make(map[string]string, len(roots))
 	for _, root := range roots {
-		if key := paths.Canonical(root); key != "" {
+		if key := canon.Canonical(root); key != "" {
 			if _, seen := byRoot[key]; !seen {
 				byRoot[key] = root
 			}
@@ -183,8 +183,9 @@ func (o *OccupantScanner) scan(ctx, readCtx context.Context, roots []string, exc
 	if len(byRoot) == 0 {
 		return out, nil
 	}
-	byPID := make(map[int]procid.Info, len(snap.Processes))
-	for _, p := range snap.Processes {
+	byPID := make(map[int]*procid.Info, len(snap.Processes))
+	for i := range snap.Processes {
+		p := &snap.Processes[i]
 		byPID[p.PID] = p
 	}
 	// Argo's own helpers (git status, the setup command, ptyd's terminals)
@@ -192,25 +193,7 @@ func (o *OccupantScanner) scan(ctx, readCtx context.Context, roots []string, exc
 	// callers' named roots; nothing here may report them as outside
 	// occupants. The parent chain comes from this one snapshot, so no extra
 	// process-table read is needed.
-	rootsExcluded := append([]int{os.Getpid()}, exclude...)
-	own := map[int]bool{}
-	for pid := range byPID {
-		for p, depth := pid, 0; p > 0 && depth < 64; depth++ {
-			for _, root := range rootsExcluded {
-				if p == root {
-					own[pid] = true
-				}
-			}
-			if own[pid] {
-				break
-			}
-			parent, ok := byPID[p]
-			if !ok || parent.PPID == p {
-				break
-			}
-			p = parent.PPID
-		}
-	}
+	own := excludedDescendants(byPID, os.Getpid(), exclude)
 
 	uid := uint32(os.Getuid())
 	classify := providers.NewProcessClassifier()
@@ -222,6 +205,7 @@ func (o *OccupantScanner) scan(ctx, readCtx context.Context, roots []string, exc
 	}
 	for i := range snap.Processes {
 		if err := ctx.Err(); err != nil {
+			fillOccupantHosts(out, byPID, ctx, nil)
 			return out, errors.Join(scanErr, err)
 		}
 		p := &snap.Processes[i]
@@ -234,7 +218,7 @@ func (o *OccupantScanner) scan(ctx, readCtx context.Context, roots []string, exc
 		}
 		matched, cached := matchCache[cwd]
 		if !cached {
-			matched = worktreeRootsOf(cwd, byRoot)
+			matched = worktreeRootsOf(cwd, byRoot, canon)
 			matchCache[cwd] = matched
 		}
 		if len(matched) == 0 {
@@ -284,8 +268,7 @@ func (o *OccupantScanner) scan(ctx, readCtx context.Context, roots []string, exc
 			}
 		}
 
-		host := occupantHost(p, byPID[p.PPID].Name, envOf)
-		occupant := Occupant{PID: p.PID, start: p.Start, Command: command, Agent: agent, Engine: engine, Host: host, IdleSeconds: idle}
+		occupant := Occupant{PID: p.PID, start: p.Start, Command: command, Agent: agent, Engine: engine, IdleSeconds: idle}
 		// A process inside a nested worktree is an occupant of every worktree
 		// that contains it: deleting the outer checkout would remove the inner
 		// directory too. Each root gets the pid once; the process itself is
@@ -300,6 +283,7 @@ func (o *OccupantScanner) scan(ctx, readCtx context.Context, roots []string, exc
 		}
 	}
 	dropHostsAboveAgents(out, byPID)
+	fillOccupantHosts(out, byPID, ctx, envOf)
 
 	for root := range out {
 		rows := out[root]
@@ -315,6 +299,171 @@ func (o *OccupantScanner) scan(ctx, readCtx context.Context, roots []string, exc
 		out[root] = rows
 	}
 	return out, scanErr
+}
+
+// excludedDescendants returns every pid reachable within depth < 64 (0..63)
+// from selfPID or any positive exclude root using one O(P) multi-source BFS.
+func excludedDescendants(byPID map[int]*procid.Info, selfPID int, exclude []int) map[int]bool {
+	children := make(map[int][]int, len(byPID))
+	for pid, info := range byPID {
+		if info != nil && info.PPID > 0 && info.PPID != pid {
+			children[info.PPID] = append(children[info.PPID], pid)
+		}
+	}
+	type node struct {
+		pid   int
+		depth int
+	}
+	own := make(map[int]bool, len(exclude)+1)
+	queue := make([]node, 0, len(exclude)+1)
+	seed := func(pid int) {
+		if pid <= 0 || own[pid] {
+			return
+		}
+		own[pid] = true
+		queue = append(queue, node{pid: pid, depth: 0})
+	}
+	seed(selfPID)
+	for _, pid := range exclude {
+		seed(pid)
+	}
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		if cur.depth >= 63 {
+			continue
+		}
+		for _, child := range children[cur.pid] {
+			if !own[child] {
+				own[child] = true
+				queue = append(queue, node{pid: child, depth: cur.depth + 1})
+			}
+		}
+	}
+	return own
+}
+
+func fillOccupantHosts(out map[string][]Occupant, byPID map[int]*procid.Info, ctx context.Context, envOf func(int, string, ...string) (map[string]string, bool)) {
+	hostByPID := make(map[int]string)
+	for root, rows := range out {
+		for i := range rows {
+			pid := rows[i].PID
+			host, cached := hostByPID[pid]
+			if !cached {
+				p := byPID[pid]
+				if p == nil {
+					host = "terminal"
+				} else {
+					var parentName string
+					if parent := byPID[p.PPID]; parent != nil {
+						parentName = parent.Name
+					}
+					lookup := envOf
+					if ctx != nil && ctx.Err() != nil {
+						lookup = nil
+					}
+					host = occupantHost(p, parentName, lookup)
+				}
+				hostByPID[pid] = host
+			}
+			rows[i].Host = host
+		}
+		out[root] = rows
+	}
+}
+
+type canonEntry struct {
+	path   string
+	exists bool
+	isDir  bool
+}
+
+// pathCanonicalizer memoizes prefix resolution for a single scan so shared
+// parent directories are lstat'd once and filepath.EvalSymlinks is only called
+// when a component is actually a symlink. It is strictly scan-local.
+type pathCanonicalizer struct {
+	entries map[string]canonEntry
+}
+
+func newPathCanonicalizer() *pathCanonicalizer {
+	return &pathCanonicalizer{entries: make(map[string]canonEntry, 32)}
+}
+
+func (c *pathCanonicalizer) Canonical(path string) string {
+	if path == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	return c.resolve(filepath.Clean(path)).path
+}
+
+func (c *pathCanonicalizer) resolve(clean string) canonEntry {
+	if e, ok := c.entries[clean]; ok {
+		return e
+	}
+	parent := filepath.Dir(clean)
+	if parent == clean {
+		e := c.resolveRoot(clean)
+		c.entries[clean] = e
+		return e
+	}
+	pe := c.resolve(parent)
+	base := filepath.Base(clean)
+	if !pe.exists || !pe.isDir {
+		e := canonEntry{path: filepath.Join(pe.path, base)}
+		c.entries[clean] = e
+		return e
+	}
+	candidate := filepath.Join(pe.path, base)
+	if candidate != clean {
+		if e, ok := c.entries[candidate]; ok {
+			c.entries[clean] = e
+			return e
+		}
+	}
+	info, err := os.Lstat(candidate)
+	if err != nil {
+		e := canonEntry{path: candidate}
+		c.entries[candidate] = e
+		c.entries[clean] = e
+		return e
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		e := canonEntry{path: candidate, exists: true, isDir: info.IsDir()}
+		c.entries[candidate] = e
+		c.entries[clean] = e
+		return e
+	}
+	real, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		e := canonEntry{path: candidate}
+		c.entries[candidate] = e
+		c.entries[clean] = e
+		return e
+	}
+	targetInfo, statErr := os.Lstat(real)
+	e := canonEntry{path: real, exists: true, isDir: statErr == nil && targetInfo.IsDir()}
+	c.entries[candidate] = e
+	c.entries[clean] = e
+	c.entries[real] = e
+	return e
+}
+
+func (c *pathCanonicalizer) resolveRoot(root string) canonEntry {
+	info, err := os.Lstat(root)
+	if err != nil {
+		return canonEntry{path: root}
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return canonEntry{path: root, exists: true, isDir: info.IsDir()}
+	}
+	real, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return canonEntry{path: root}
+	}
+	targetInfo, statErr := os.Lstat(real)
+	return canonEntry{path: real, exists: true, isDir: statErr == nil && targetInfo.IsDir()}
 }
 
 // Only identity and Agent classification affect confirmation. Idle time and
@@ -334,7 +483,7 @@ func occupancyRevision(list []Occupant, unknown bool) string {
 // is what the user has running; listing its shell adds noise, not information.
 // A shell with no Agent below it stays, because it is the thing occupying the
 // directory.
-func dropHostsAboveAgents(byRoot map[string][]Occupant, byPID map[int]procid.Info) {
+func dropHostsAboveAgents(byRoot map[string][]Occupant, byPID map[int]*procid.Info) {
 	drop := map[int]bool{}
 	for _, rows := range byRoot {
 		inRoot := make(map[int]Occupant, len(rows))
@@ -342,7 +491,11 @@ func dropHostsAboveAgents(byRoot map[string][]Occupant, byPID map[int]procid.Inf
 			inRoot[o.PID] = o
 		}
 		for _, o := range rows {
-			for p, depth := byPID[o.PID].PPID, 0; p > 0 && depth < 64; depth++ {
+			info := byPID[o.PID]
+			if info == nil {
+				continue
+			}
+			for p, depth := info.PPID, 0; p > 0 && depth < 64; depth++ {
 				if ancestor, ok := inRoot[p]; ok {
 					// The shell or wrapper above an Agent, and a pure wrapper
 					// above anything, is not what the user has running.
@@ -350,8 +503,8 @@ func dropHostsAboveAgents(byRoot map[string][]Occupant, byPID map[int]procid.Inf
 						drop[ancestor.PID] = true
 					}
 				}
-				parent, ok := byPID[p]
-				if !ok || parent.PPID == p {
+				parent := byPID[p]
+				if parent == nil || parent.PPID == p {
 					break
 				}
 				p = parent.PPID
@@ -382,8 +535,8 @@ func wrapperHost(command string) bool {
 // worktreeRootsOf returns every worktree path containing cwd, deepest first.
 // The outer worktrees are included because deleting one removes a nested
 // checkout below it; a sibling worktree is never matched.
-func worktreeRootsOf(cwd string, byRoot map[string]string) []string {
-	p := paths.Canonical(cwd)
+func worktreeRootsOf(cwd string, byRoot map[string]string, canon *pathCanonicalizer) []string {
+	p := canon.Canonical(cwd)
 	if p == "" {
 		return nil
 	}
@@ -403,7 +556,10 @@ func worktreeRootsOf(cwd string, byRoot map[string]string) []string {
 // occupantHost names where a process was started when its own environment
 // does not name a multiplexer or a terminal program.
 func occupantHost(p *procid.Info, parentName string, envOf func(int, string, ...string) (map[string]string, bool)) string {
-	env, _ := envOf(p.PID, p.Start, "TMUX", "STY", "TERM_PROGRAM")
+	var env map[string]string
+	if envOf != nil {
+		env, _ = envOf(p.PID, p.Start, "TMUX", "STY", "TERM_PROGRAM")
+	}
 	switch {
 	case env["TMUX"] != "":
 		return "tmux"
@@ -450,12 +606,21 @@ func termProgramHost(program string) string {
 	return "terminal"
 }
 
+var scriptInterpreterHosts = [...]string{"python", "node", "nodejs", "ruby", "perl", "php", "bun", "deno", "java"}
+
 // scriptInterpreter reports a process started by a script host rather than by
 // an interactive shell.
 func scriptInterpreter(name string) bool {
 	name = strings.ToLower(strings.TrimSpace(name))
-	for _, host := range []string{"python", "node", "nodejs", "ruby", "perl", "php", "bun", "deno", "java"} {
-		if name == host || strings.HasPrefix(name, host+"3") || strings.HasPrefix(name, host+"2") || strings.HasPrefix(name, host+"-") {
+	for _, host := range scriptInterpreterHosts {
+		if !strings.HasPrefix(name, host) {
+			continue
+		}
+		if len(name) == len(host) {
+			return true
+		}
+		switch name[len(host)] {
+		case '3', '2', '-':
 			return true
 		}
 	}

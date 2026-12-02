@@ -30,16 +30,20 @@ import (
 // and every change is pushed as {type:"worktrees"} on the "watch" feed so pages
 // re-read their workspaces. A view read never runs git.
 type linkedWorktrees struct {
-	store *workspace.Store
-	hub   *watch.Hub
-	now   func() time.Time
-	kick  chan struct{}
+	store        *workspace.Store
+	hub          *watch.Hub
+	now          func() time.Time
+	inspectFn    func(string) (discover.Checkout, error)
+	evalSymlinks func(string) (string, error)
+	kick         chan struct{}
 
-	mu       sync.Mutex
-	repos    map[string]*linkedRepo     // by git common directory
-	projects map[string][]linkedSource  // Project ID → its repositories
-	saved    map[string]map[string]bool // Project ID → canonical saved root paths
-	byPath   map[string]string          // checkout path (canonical and saved spelling) → common
+	mu        sync.Mutex
+	repos     map[string]*linkedRepo     // by git common directory
+	projects  map[string][]linkedSource  // Project ID → its repositories
+	saved     map[string]map[string]bool // Project ID → canonical saved root paths
+	external  map[string]map[string]bool // Project ID → canonical external worktree paths
+	byPath    map[string]string          // checkout path (canonical and saved spelling) → common
+	canonical map[string]canonicalEntry  // raw path → canonical path resolution cache
 	// activity is one debounced timer per repository: relist asks for a
 	// re-read of the linked checkout list (a commit, checkout or reset), and
 	// signal asks for a {type:"worktrees"} frame afterwards (the merge
@@ -47,7 +51,19 @@ type linkedWorktrees struct {
 	// working-tree edits). One timer keeps the invariant that a frame is sent
 	// only after the owner's own state is current.
 	activity map[string]*pendingActivity
-	inspect  map[string]workspace.Root // labels by canonical path; checkouts keep their kind
+	inspect  map[string]inspectEntry // labels by canonical path; checkouts keep their kind
+}
+
+type canonicalEntry struct {
+	path      string
+	ok        bool
+	checkedAt time.Time
+}
+
+type inspectEntry struct {
+	root      workspace.Root
+	ok        bool
+	checkedAt time.Time
 }
 
 // pendingActivity is one repository's coalesced refresh.
@@ -79,14 +95,28 @@ const (
 	idleAfter       = 14 * 24 * time.Hour // no activity: inactive
 	mergedIdleAfter = 24 * time.Hour      // merged, and not touched for a day
 	activityDelay   = 2 * time.Second     // coalesces activity refreshes of one repository
+	inspectMissTTL  = 5 * time.Second     // negative-cache TTL for vanished external worktrees / broken paths
 	gitListTimeout  = 10 * time.Second
 	syncWorkers     = 4
 )
 
 func newLinkedWorktrees(store *workspace.Store, hub *watch.Hub) *linkedWorktrees {
-	return &linkedWorktrees{store: store, hub: hub, now: time.Now, kick: make(chan struct{}, 1),
-		repos: map[string]*linkedRepo{}, projects: map[string][]linkedSource{}, saved: map[string]map[string]bool{},
-		byPath: map[string]string{}, activity: map[string]*pendingActivity{}, inspect: map[string]workspace.Root{}}
+	return &linkedWorktrees{
+		store:        store,
+		hub:          hub,
+		now:          time.Now,
+		inspectFn:    discover.Inspect,
+		evalSymlinks: filepath.EvalSymlinks,
+		kick:         make(chan struct{}, 1),
+		repos:        map[string]*linkedRepo{},
+		projects:     map[string][]linkedSource{},
+		saved:        map[string]map[string]bool{},
+		external:     map[string]map[string]bool{},
+		byPath:       map[string]string{},
+		canonical:    map[string]canonicalEntry{},
+		activity:     map[string]*pendingActivity{},
+		inspect:      map[string]inspectEntry{},
+	}
 }
 
 // Kick asks for a resync of the repositories (a Project's directories
@@ -119,12 +149,106 @@ func (l *linkedWorktrees) run(ctx context.Context) {
 	}
 }
 
-func canonicalPath(p string) string {
-	p = filepath.Clean(p)
-	if real, err := filepath.EvalSymlinks(p); err == nil {
-		return real
+func (l *linkedWorktrees) resolveCanonical(p string) (string, bool) {
+	clean := filepath.Clean(p)
+	if real, err := l.evalSymlinks(clean); err == nil {
+		return real, true
 	}
-	return p
+	return clean, false
+}
+
+func (l *linkedWorktrees) inspectRoot(path string) (workspace.Root, bool) {
+	c, err := l.inspectFn(path)
+	if err != nil {
+		return workspace.Root{}, false
+	}
+	d := c.Root()
+	return workspace.Root{Path: path, Name: d.Name, Repo: d.Repo, Kind: d.Kind, Worktree: d.Worktree}, true
+}
+
+func (l *linkedWorktrees) hasCanonicalLocked(raw string, now time.Time) (canonicalEntry, bool) {
+	ent, ok := l.canonical[raw]
+	if !ok {
+		return canonicalEntry{}, false
+	}
+	if !ent.ok && now.Sub(ent.checkedAt) >= inspectMissTTL {
+		return canonicalEntry{}, false
+	}
+	return ent, true
+}
+
+func (l *linkedWorktrees) hasInspectLocked(path string, now time.Time) (inspectEntry, bool) {
+	ent, ok := l.inspect[path]
+	if !ok {
+		return inspectEntry{}, false
+	}
+	if !ent.ok && now.Sub(ent.checkedAt) >= inspectMissTTL {
+		return inspectEntry{}, false
+	}
+	return ent, true
+}
+
+func (l *linkedWorktrees) invalidateExternal(projectID, rawPath string) {
+	if l == nil || rawPath == "" {
+		return
+	}
+	clean := filepath.Clean(rawPath)
+	resolved, _ := l.resolveCanonical(clean)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	targets := map[string]bool{
+		rawPath: true,
+		clean:   true,
+	}
+	if resolved != "" {
+		targets[resolved] = true
+	}
+	if ent, ok := l.canonical[rawPath]; ok && ent.path != "" {
+		targets[ent.path] = true
+	}
+	if ent, ok := l.canonical[clean]; ok && ent.path != "" {
+		targets[ent.path] = true
+	}
+	for k, ent := range l.canonical {
+		if targets[k] || (ent.path != "" && targets[ent.path]) {
+			delete(l.canonical, k)
+		}
+	}
+	ext := l.external[projectID]
+	for p := range targets {
+		delete(l.inspect, p)
+		if ext != nil {
+			delete(ext, p)
+		}
+	}
+	if ext != nil && len(ext) == 0 {
+		delete(l.external, projectID)
+	}
+}
+
+func (l *linkedWorktrees) evictDroppedCheckoutsLocked(prev, next *linkedRepo) {
+	if prev == nil {
+		return
+	}
+	kept := make(map[string]bool, len(next.checkouts))
+	for _, co := range next.checkouts {
+		kept[co.root.Path] = true
+	}
+	dropped := map[string]bool{}
+	for _, co := range prev.checkouts {
+		if !kept[co.root.Path] {
+			dropped[co.root.Path] = true
+			delete(l.inspect, co.root.Path)
+		}
+	}
+	if len(dropped) == 0 {
+		return
+	}
+	for k, ent := range l.canonical {
+		if dropped[k] || (ent.path != "" && dropped[ent.path]) {
+			delete(l.canonical, k)
+		}
+	}
 }
 
 // sync derives the repositories from the Projects' saved directories (each
@@ -132,6 +256,7 @@ func canonicalPath(p string) string {
 // scanned), lists every repository and points the hub's worktree list
 // watches at exactly this set.
 func (l *linkedWorktrees) sync(ctx context.Context) {
+	syncStart := l.now()
 	projects, err := l.store.Projects()
 	if err != nil {
 		log.Printf("linked worktrees: %v", err)
@@ -139,17 +264,21 @@ func (l *linkedWorktrees) sync(ctx context.Context) {
 	}
 	byProject := map[string][]linkedSource{}
 	saved := map[string]map[string]bool{}
+	canonical := map[string]canonicalEntry{}
+	external := map[string]map[string]bool{}
+	extToInspect := map[string]bool{}
 	commons := map[string]bool{}
 	for _, p := range projects {
 		saved[p.ID] = map[string]bool{}
 		seen := map[string]bool{}
 		for _, r := range p.Roots {
-			real := canonicalPath(r.Path)
+			real, ok := l.resolveCanonical(r.Path)
+			canonical[r.Path] = canonicalEntry{path: real, ok: ok, checkedAt: l.now()}
 			saved[p.ID][real] = true
 			if r.Kind == workspace.KindFolder {
 				continue
 			}
-			c, err := discover.Inspect(real)
+			c, err := l.inspectFn(real)
 			if err != nil || c.Common == "" || seen[c.Common] {
 				continue
 			}
@@ -157,6 +286,24 @@ func (l *linkedWorktrees) sync(ctx context.Context) {
 			commons[c.Common] = true
 			byProject[p.ID] = append(byProject[p.ID], linkedSource{common: c.Common, root: r.Path})
 		}
+		if len(p.ExternalWorktrees) > 0 {
+			extSet := map[string]bool{}
+			for _, ext := range p.ExternalWorktrees {
+				real, ok := l.resolveCanonical(ext.Path)
+				canonical[ext.Path] = canonicalEntry{path: real, ok: ok, checkedAt: l.now()}
+				extSet[real] = true
+				extToInspect[real] = true
+			}
+			external[p.ID] = extSet
+		}
+	}
+	extInspected := map[string]inspectEntry{}
+	for path := range extToInspect {
+		if ctx.Err() != nil {
+			return
+		}
+		r, ok := l.inspectRoot(path)
+		extInspected[path] = inspectEntry{root: r, ok: ok, checkedAt: l.now()}
 	}
 	// A few repositories at a time: each is three or four short git processes.
 	listed := map[string]*linkedRepo{}
@@ -200,6 +347,18 @@ func (l *linkedWorktrees) sync(ctx context.Context) {
 	l.repos = listed
 	l.projects = byProject
 	l.saved = saved
+	l.external = external
+	for k, ent := range l.canonical {
+		if _, keep := canonical[k]; !keep && ent.checkedAt.Before(syncStart) {
+			delete(l.canonical, k)
+		}
+	}
+	for k, ent := range canonical {
+		l.canonical[k] = ent
+	}
+	for path, ent := range extInspected {
+		l.inspect[path] = ent
+	}
 	l.reindexLocked()
 	watched := make([]string, 0, len(listed))
 	for c := range listed {
@@ -229,7 +388,8 @@ func (l *linkedWorktrees) refresh(common string) {
 		return
 	}
 	l.mu.Lock()
-	if l.repos[common] != nil {
+	if prev := l.repos[common]; prev != nil {
+		l.evictDroppedCheckoutsLocked(prev, repo)
 		l.repos[common] = repo
 		l.reindexLocked()
 	}
@@ -247,10 +407,31 @@ func (l *linkedWorktrees) removed(path string) {
 	if l == nil {
 		return
 	}
+	common := l.commonOf(path)
+	clean := filepath.Clean(path)
+	var real string
 	l.mu.Lock()
-	common := l.byPath[path]
-	if common == "" {
-		common = l.byPath[canonicalPath(path)]
+	if ent, ok := l.canonical[path]; ok && ent.path != "" {
+		real = ent.path
+	} else if ent, ok := l.canonical[clean]; ok && ent.path != "" {
+		real = ent.path
+	}
+	l.mu.Unlock()
+	if real == "" {
+		real, _ = l.resolveCanonical(clean)
+	}
+	l.mu.Lock()
+	targets := map[string]bool{path: true, clean: true}
+	if real != "" {
+		targets[real] = true
+	}
+	for p := range targets {
+		delete(l.inspect, p)
+	}
+	for k, ent := range l.canonical {
+		if targets[k] || (ent.path != "" && targets[ent.path]) {
+			delete(l.canonical, k)
+		}
 	}
 	l.mu.Unlock()
 	if common == "" {
@@ -323,6 +504,7 @@ func (l *linkedWorktrees) relist(common string) {
 	if l.repos[common] != before {
 		return
 	}
+	l.evictDroppedCheckoutsLocked(before, repo)
 	l.repos[common] = repo
 	l.reindexLocked()
 }
@@ -334,12 +516,24 @@ func (l *linkedWorktrees) known(common string) bool {
 }
 
 func (l *linkedWorktrees) commonOf(root string) string {
+	now := l.now()
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if common := l.byPath[root]; common != "" {
+		l.mu.Unlock()
 		return common
 	}
-	return l.byPath[canonicalPath(root)]
+	if ent, ok := l.hasCanonicalLocked(root, now); ok {
+		common := l.byPath[ent.path]
+		l.mu.Unlock()
+		return common
+	}
+	l.mu.Unlock()
+	real, ok := l.resolveCanonical(root)
+	l.mu.Lock()
+	l.canonical[root] = canonicalEntry{path: real, ok: ok, checkedAt: now}
+	common := l.byPath[real]
+	l.mu.Unlock()
+	return common
 }
 
 // filesChanged is told that working-tree files of a watched root changed
@@ -372,8 +566,14 @@ func (l *linkedWorktrees) reindexLocked() {
 			l.byPath[src.root] = src.common
 		}
 	}
+	extActive := map[string]bool{}
+	for _, set := range l.external {
+		for path := range set {
+			extActive[path] = true
+		}
+	}
 	for path := range l.inspect {
-		if l.byPath[path] == "" {
+		if l.byPath[path] == "" && !extActive[path] {
 			delete(l.inspect, path)
 		}
 	}
@@ -418,7 +618,7 @@ func (l *linkedWorktrees) list(ctx context.Context, common string) (*linkedRepo,
 		if raw.Bare || raw.Prunable {
 			continue
 		}
-		path := canonicalPath(raw.Path)
+		path, _ := l.resolveCanonical(raw.Path)
 		root, ok := l.label(path)
 		if !ok {
 			continue
@@ -440,23 +640,19 @@ func (l *linkedWorktrees) list(ctx context.Context, common string) (*linkedRepo,
 // label returns the checkout's root from its own git metadata, once per path.
 func (l *linkedWorktrees) label(path string) (workspace.Root, bool) {
 	l.mu.Lock()
-	r, ok := l.labelLocked(path)
-	l.mu.Unlock()
-	return r, ok
-}
-
-// labelLocked is label for a caller that already holds l.mu.
-func (l *linkedWorktrees) labelLocked(path string) (workspace.Root, bool) {
-	if r, ok := l.inspect[path]; ok {
-		return r, true
+	if ent, ok := l.inspect[path]; ok && ent.ok {
+		l.mu.Unlock()
+		return ent.root, true
 	}
-	c, err := discover.Inspect(path)
-	if err != nil {
+	l.mu.Unlock()
+	r, ok := l.inspectRoot(path)
+	if !ok {
 		return workspace.Root{}, false
 	}
-	d := c.Root()
-	r := workspace.Root{Path: path, Name: d.Name, Repo: d.Repo, Kind: d.Kind, Worktree: d.Worktree}
-	l.inspect[path] = r
+	now := l.now()
+	l.mu.Lock()
+	l.inspect[path] = inspectEntry{root: r, ok: true, checkedAt: now}
+	l.mu.Unlock()
 	return r, true
 }
 
@@ -521,12 +717,59 @@ func sameCheckouts(a, b *linkedRepo, now time.Time) bool {
 
 // roots is the Store's LinkedFunc: saved directories (with Idle when they are
 // worktrees the cache knows), then every other checkout of their
-// repositories. No git and no directory reads; idleness is computed from the
-// cached reflog times now, so it changes with time without polling.
+// repositories. No git and no directory reads on steady state; idleness is
+// computed from the cached reflog times now, so it changes with time without
+// polling.
 func (l *linkedWorktrees) roots(p workspace.Project) []workspace.Root {
 	now := l.now()
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	// Phase 1: canonical paths for saved roots and external worktrees.
+	var missCanon []string
+	var missCanonSeen map[string]bool
+	canonFor := make(map[string]string, len(p.Roots)+len(p.ExternalWorktrees))
+	for _, r := range p.Roots {
+		if ent, ok := l.hasCanonicalLocked(r.Path, now); ok {
+			canonFor[r.Path] = ent.path
+		} else {
+			if missCanonSeen == nil {
+				missCanonSeen = map[string]bool{}
+			}
+			if !missCanonSeen[r.Path] {
+				missCanonSeen[r.Path] = true
+				missCanon = append(missCanon, r.Path)
+			}
+		}
+	}
+	for _, ext := range p.ExternalWorktrees {
+		if _, ok := canonFor[ext.Path]; ok {
+			continue
+		}
+		if ent, ok := l.hasCanonicalLocked(ext.Path, now); ok {
+			canonFor[ext.Path] = ent.path
+		} else {
+			if missCanonSeen == nil {
+				missCanonSeen = map[string]bool{}
+			}
+			if !missCanonSeen[ext.Path] {
+				missCanonSeen[ext.Path] = true
+				missCanon = append(missCanon, ext.Path)
+			}
+		}
+	}
+	if len(missCanon) > 0 {
+		l.mu.Unlock()
+		resolved := make(map[string]canonicalEntry, len(missCanon))
+		for _, raw := range missCanon {
+			real, ok := l.resolveCanonical(raw)
+			resolved[raw] = canonicalEntry{path: real, ok: ok, checkedAt: now}
+		}
+		l.mu.Lock()
+		for raw, ent := range resolved {
+			l.canonical[raw] = ent
+			canonFor[raw] = ent.path
+		}
+	}
+
 	idle, branch := map[string]string{}, map[string]string{}
 	activity := map[string]time.Time{}
 	for _, src := range l.projects[p.ID] {
@@ -541,10 +784,10 @@ func (l *linkedWorktrees) roots(p workspace.Project) []workspace.Root {
 		}
 	}
 	out := make([]workspace.Root, 0, len(p.Roots))
-	have := map[string]bool{}
+	have := make(map[string]bool, len(p.Roots)*2)
 	for _, r := range p.Roots {
 		have[r.Path] = true
-		have[canonicalPath(r.Path)] = true
+		have[canonFor[r.Path]] = true
 		if r.Kind == discover.KindWorktree {
 			if v, ok := idle[r.Path]; ok {
 				r.Idle = v
@@ -572,24 +815,111 @@ func (l *linkedWorktrees) roots(p workspace.Project) []workspace.Root {
 			out = append(out, r)
 		}
 	}
-	// External worktrees the user showed or adopted (2026-11-10): view-only
-	// roots selected one by one on the worktree page. Showing one never
-	// enables its repository's other worktrees — they stay hidden until
+	if len(p.ExternalWorktrees) == 0 {
+		if _, ok := l.external[p.ID]; ok {
+			delete(l.external, p.ID)
+		}
+		l.mu.Unlock()
+		return out
+	}
+
+	// Phase 2: external worktrees the user showed or adopted (2026-11-10):
+	// view-only roots selected one by one on the worktree page. Showing one
+	// never enables its repository's other worktrees — they stay hidden until
 	// selected themselves. A vanished checkout is not shown; its record stays
 	// on the page so it can be released there.
+	var missInspect []string
+	var missInspectSeen map[string]bool
 	for _, ext := range p.ExternalWorktrees {
-		path := canonicalPath(ext.Path)
+		path := canonFor[ext.Path]
 		if have[path] {
 			continue
 		}
-		r, ok := l.labelLocked(path)
-		if !ok {
+		if _, ok := l.hasInspectLocked(path, now); !ok {
+			if missInspectSeen == nil {
+				missInspectSeen = map[string]bool{}
+			}
+			if !missInspectSeen[path] {
+				missInspectSeen[path] = true
+				missInspect = append(missInspect, path)
+			}
+		}
+	}
+	var probed map[string]inspectEntry
+	if len(missInspect) > 0 {
+		probed = make(map[string]inspectEntry, len(p.ExternalWorktrees))
+		for _, ext := range p.ExternalWorktrees {
+			path := canonFor[ext.Path]
+			if have[path] {
+				continue
+			}
+			if ent, ok := l.hasInspectLocked(path, now); ok {
+				probed[path] = ent
+			}
+		}
+		l.mu.Unlock()
+		for _, path := range missInspect {
+			r, ok := l.inspectRoot(path)
+			probed[path] = inspectEntry{root: r, ok: ok, checkedAt: now}
+		}
+		l.mu.Lock()
+		for _, path := range missInspect {
+			l.inspect[path] = probed[path]
+		}
+	}
+
+	// Reconcile l.external[p.ID] with zero allocation when unchanged.
+	cur := l.external[p.ID]
+	same := cur != nil && len(cur) <= len(p.ExternalWorktrees)
+	if same {
+		unique := 0
+		for i, ext := range p.ExternalWorktrees {
+			path := canonFor[ext.Path]
+			if !cur[path] {
+				same = false
+				break
+			}
+			dup := false
+			for j := 0; j < i; j++ {
+				if canonFor[p.ExternalWorktrees[j].Path] == path {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				unique++
+			}
+		}
+		if unique != len(cur) {
+			same = false
+		}
+	}
+	if !same {
+		next := make(map[string]bool, len(p.ExternalWorktrees))
+		for _, ext := range p.ExternalWorktrees {
+			next[canonFor[ext.Path]] = true
+		}
+		l.external[p.ID] = next
+	}
+
+	for _, ext := range p.ExternalWorktrees {
+		path := canonFor[ext.Path]
+		if have[path] {
+			continue
+		}
+		ent, ok := l.hasInspectLocked(path, now)
+		if !ok && probed != nil {
+			ent, ok = probed[path]
+		}
+		if !ok || !ent.ok {
 			continue
 		}
 		have[path] = true
+		r := ent.root
 		r.External = true
 		out = append(out, r)
 	}
+	l.mu.Unlock()
 	return out
 }
 

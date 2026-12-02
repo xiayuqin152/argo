@@ -321,3 +321,194 @@ func TestDeferredOriginNewerStateBoot(t *testing.T) {
 		})
 	}
 }
+
+func TestTerminalWakesIdleFastPath(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	assertIdleSkipsWriteMu := func(t *testing.T, h *terminalWakes, now time.Time) {
+		t.Helper()
+		h.writeMu.Lock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.deliverDue(now)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			h.writeMu.Unlock()
+			t.Fatal("deliverDue blocked on writeMu instead of taking idle fast path")
+		}
+		h.writeMu.Unlock()
+	}
+
+	t.Run("exact-ttl-boundary-and-needsPrune-clear", func(t *testing.T) {
+		e := newEnvWith(t, Timing{QueueEvery: time.Hour})
+		h := e.s.wakes
+		t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		items := []terminalWake{
+			{ID: "fin", Terminal: "t", Status: "discarded", FinishedAt: t0},
+		}
+		installWakeHistory(t, h, items)
+		// First tick clears needsPrune without rewriting.
+		h.deliverDue(t0.Add(time.Hour))
+		// Subsequent tick before TTL must take O(1) idle fast path.
+		assertIdleSkipsWriteMu(t, h, t0.Add(terminalWakeHistoryTTL-time.Nanosecond))
+		// Exact TTL boundary: slow path runs once and keeps the item.
+		h.deliverDue(t0.Add(terminalWakeHistoryTTL))
+		if got := h.list("t"); len(got) != 1 || got[0].ID != "fin" {
+			t.Fatalf("exact TTL boundary dropped item prematurely: %+v", got)
+		}
+		// One nanosecond past TTL: drops the item.
+		h.deliverDue(t0.Add(terminalWakeHistoryTTL + time.Nanosecond))
+		if got := h.list("t"); len(got) != 0 {
+			t.Fatalf("past TTL boundary kept expired item: %+v", got)
+		}
+		if got := readWakeFile(t, h.path); len(got) != 0 {
+			t.Fatalf("persisted file still has expired item: %+v", got)
+		}
+	})
+
+	t.Run("queueSettle-cooldown-and-unsettled-retry-no-spin", func(t *testing.T) {
+		e := newEnvWith(t, Timing{QueueEvery: time.Hour})
+		h := e.s.wakes
+		t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		var items []terminalWake
+		for i := 0; i < terminalWakeHistoryMax+2; i++ {
+			items = append(items, terminalWake{
+				ID:         fmt.Sprintf("d-%d", i),
+				Terminal:   fmt.Sprintf("term-%d", i),
+				Status:     "delivered",
+				Source:     "approval",
+				FinishedAt: t0,
+			})
+		}
+		installWakeHistory(t, h, items)
+		h.deliverDue(t0.Add(time.Nanosecond))
+		// Before queueSettle expires, idle fast path skips writeMu.
+		assertIdleSkipsWriteMu(t, h, t0.Add(queueSettle-time.Nanosecond))
+		// At queueSettle, excess receipts drop to cap.
+		h.deliverDue(t0.Add(queueSettle))
+		if got := readWakeFile(t, h.path); len(got) != terminalWakeHistoryMax {
+			t.Fatalf("expected %d retained after queueSettle, got %d", terminalWakeHistoryMax, len(got))
+		}
+
+		// Now test >1000 finished items kept alive by unsettled auto-continue receipts:
+		// nextPrune must not stay stuck in the past after queueSettle passes.
+		var retryItems []terminalWake
+		for i := 0; i < terminalWakeHistoryMax+2; i++ {
+			retryItems = append(retryItems, terminalWake{
+				ID:         fmt.Sprintf("r-%d", i),
+				Terminal:   fmt.Sprintf("rterm-%d", i),
+				Status:     "delivered",
+				Source:     terminalContinueSource,
+				FinishedAt: t0,
+				Retry:      terminalRetry{ErrorAt: t0.Add(-time.Second), AutoRound: 1, AutoLimit: 3, Settled: false},
+			})
+		}
+		installWakeHistory(t, h, retryItems)
+		// Tick past queueSettle: items are retained because Retry.Settled is false,
+		// and nextPrune must advance to TTL so subsequent ticks take the fast path.
+		h.deliverDue(t0.Add(queueSettle + time.Second))
+		if got := readWakeFile(t, h.path); len(got) != terminalWakeHistoryMax+2 {
+			t.Fatalf("unsettled retry receipts were evicted: got %d", len(got))
+		}
+		assertIdleSkipsWriteMu(t, h, t0.Add(queueSettle+2*time.Second))
+	})
+
+	t.Run("zero-notBefore-pending-delivers", func(t *testing.T) {
+		e := newEnvWith(t, Timing{QueueEvery: time.Hour})
+		h := e.s.wakes
+		now := time.Now().UTC()
+		items := []terminalWake{
+			{ID: "zero-nb", Terminal: "missing-term", Origin: storedWakeOrigin(), Text: "hi", Source: "wake", Status: "pending", CreatedAt: now},
+		}
+		installWakeHistory(t, h, items)
+		// Clear needsPrune explicitly via save so fast path relies on hasPending + zero NotBefore.
+		h.writeMu.Lock()
+		if err := h.save(items, now); err != nil {
+			h.writeMu.Unlock()
+			t.Fatal(err)
+		}
+		h.writeMu.Unlock()
+		h.deliverDue(now)
+		got := h.list("missing-term")
+		if len(got) != 1 || got[0].Status != "discarded" {
+			t.Fatalf("zero NotBefore pending wake was not processed: %+v", got)
+		}
+	})
+}
+
+func TestTerminalWakesIndexParity(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{QueueEvery: time.Hour})
+	h := e.s.wakes
+	now := time.Now().UTC()
+	originA := storedWakeOrigin()
+	originB := terminalAgentIdentity{Engine: "claude", PID: 99, Start: "other", Started: time.Unix(2000, 0).UTC(), Session: "sess-b"}
+
+	// Empty store invariants.
+	if got := h.list("t1"); got == nil || len(got) != 0 {
+		t.Fatalf("empty list must return non-nil empty slice: %#v", got)
+	}
+	if got := h.summary("t1"); got != nil {
+		t.Fatalf("empty summary must be nil: %+v", got)
+	}
+	if got := h.continueView("t1", originA); got != nil {
+		t.Fatalf("empty continueView must be nil: %+v", got)
+	}
+
+	items := []terminalWake{
+		{ID: "w1", Terminal: "t1", Origin: originA, Text: "later", Source: "wake", Status: "pending", NotBefore: now.Add(2 * time.Hour)},
+		{ID: "w2", Terminal: "t1", Origin: originA, Text: "earlier", Source: "wake", Status: "pending", NotBefore: now.Add(time.Hour)},
+		{ID: "c1", Terminal: "t1", Origin: originA, Text: "cond", Source: conditionSource, Status: "observing"},
+		{ID: "r1", Terminal: "t1", Origin: originA, Text: "retry1", Source: terminalContinueSource, Status: "discarded", Retry: terminalRetry{AutoRound: 1, AutoLimit: 3}},
+		{ID: "r2", Terminal: "t1", Origin: originA, Text: "retry2", Source: terminalContinueSource, Status: "pending", NotBefore: now.Add(30 * time.Minute), Retry: terminalRetry{AutoRound: 2, AutoLimit: 3}},
+		{ID: "r3", Terminal: "t1", Origin: originB, Text: "settled", Source: terminalContinueSource, Status: "delivered", Retry: terminalRetry{AutoRound: 1, AutoLimit: 3, Settled: true}},
+		{ID: "o1", Terminal: "t2", Origin: originB, Text: "other", Source: "wake", Status: "pending", NotBefore: now.Add(3 * time.Hour)},
+	}
+	installWakeHistory(t, h, items)
+
+	if got := h.list("t1"); len(got) != 6 || got[0].ID != "w1" || got[5].ID != "r3" {
+		t.Fatalf("list(t1) mismatch: %+v", got)
+	}
+	if got := h.list("t2"); len(got) != 1 || got[0].ID != "o1" {
+		t.Fatalf("list(t2) mismatch: %+v", got)
+	}
+	if got := h.list("absent"); got == nil || len(got) != 0 {
+		t.Fatalf("list(absent) must be non-nil empty slice: %#v", got)
+	}
+
+	sum := h.summary("t1")
+	if sum == nil || sum.Count != 3 || sum.Conditions != 1 || !sum.Next.Equal(now.Add(time.Hour)) {
+		t.Fatalf("summary(t1) mismatch: %+v", sum)
+	}
+	if got := h.summary("absent"); got != nil {
+		t.Fatalf("summary(absent) must be nil: %+v", got)
+	}
+
+	cvA := h.continueView("t1", originA)
+	if cvA == nil || cvA.ID != "r2" || cvA.AutoRound != 2 || !cvA.WakeAt.Equal(now.Add(30*time.Minute)) {
+		t.Fatalf("continueView(t1, originA) mismatch: %+v", cvA)
+	}
+	if cvB := h.continueView("t1", originB); cvB != nil {
+		t.Fatalf("settled continueView(t1, originB) must be nil: %+v", cvB)
+	}
+
+	// White-box guard when h.items is cleared directly.
+	h.mu.Lock()
+	h.items = nil
+	h.mu.Unlock()
+	if got := h.list("t1"); got == nil || len(got) != 0 {
+		t.Fatalf("cleared h.items list must return non-nil empty slice: %#v", got)
+	}
+	if got := h.summary("t1"); got != nil {
+		t.Fatalf("cleared h.items summary must be nil: %+v", got)
+	}
+	if got := h.continueView("t1", originA); got != nil {
+		t.Fatalf("cleared h.items continueView must be nil: %+v", got)
+	}
+}

@@ -488,3 +488,235 @@ func TestSyncHerdrAppSpaceNameUpdatesDocAndLabels(t *testing.T) {
 		t.Fatalf("t10 where after basename = %q, want %q", got, "alpha / Shell A")
 	}
 }
+
+func TestExtractHerdrAppTabTitlesParity(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     json.RawMessage
+		wantNil bool
+		want    map[string]string
+	}{
+		{
+			name: "nested split tree with unknown fields and big numbers",
+			raw: json.RawMessage(`{
+				"activeSpaceId": "sp1",
+				"exactBigInt": 9007199254740993,
+				"spaces": [
+					{
+						"id": "sp1",
+						"name": "WS",
+						"folder": "/work/ws",
+						"extra": {"ratio": 0.33333333333333337},
+						"tabs": [
+							{
+								"id": "tb1",
+								"name": "Split Tab",
+								"extraTab": 42,
+								"root": {
+									"id": "tb1",
+									"type": "row",
+									"children": [
+										{"id": "p1", "type": "block", "content": {"terminal": "t1", "extra": true}},
+										{
+											"id": "col1",
+											"type": "column",
+											"children": [
+												{"id": "p2", "type": "block", "content": {"terminal": "t2"}},
+												{"id": "p3", "type": "block", "content": {"terminal": "mac/t3"}}
+											]
+										}
+									]
+								}
+							},
+							{
+								"id": "tb2",
+								"name": "",
+								"root": {
+									"id": "tb2",
+									"type": "row",
+									"children": [
+										{"id": "p4", "type": "block", "content": {"terminal": "t4"}}
+									]
+								}
+							}
+						]
+					}
+				]
+			}`),
+			want: map[string]string{
+				"t1":     "Split Tab",
+				"t2":     "Split Tab",
+				"mac/t3": "Split Tab",
+				"t4":     "",
+			},
+		},
+		{
+			name: "empty spaces returns non-nil empty map",
+			raw:  json.RawMessage(`{"spaces":[]}`),
+			want: map[string]string{},
+		},
+		{
+			name: "empty root object accepted",
+			raw:  json.RawMessage(`{"spaces":[{"id":"sp1","name":null,"folder":null,"tabs":[{"id":"tb1","name":null,"root":{}}]}]}`),
+			want: map[string]string{},
+		},
+		{name: "nil raw", raw: nil, wantNil: true},
+		{name: "empty string", raw: json.RawMessage(``), wantNil: true},
+		{name: "whitespace", raw: json.RawMessage(`   `), wantNil: true},
+		{name: "json null", raw: json.RawMessage(`null`), wantNil: true},
+		{name: "non-object array", raw: json.RawMessage(`[]`), wantNil: true},
+		{name: "non-object string", raw: json.RawMessage(`"hello"`), wantNil: true},
+		{name: "trailing token", raw: json.RawMessage(`{"spaces":[]} {}`), wantNil: true},
+		{name: "missing spaces", raw: json.RawMessage(`{}`), wantNil: true},
+		{name: "null spaces", raw: json.RawMessage(`{"spaces":null}`), wantNil: true},
+		{name: "null space entry", raw: json.RawMessage(`{"spaces":[null]}`), wantNil: true},
+		{name: "empty space id", raw: json.RawMessage(`{"spaces":[{"id":"","tabs":[]}]}`), wantNil: true},
+		{name: "null space id", raw: json.RawMessage(`{"spaces":[{"id":null,"tabs":[]}]}`), wantNil: true},
+		{name: "non-string space id", raw: json.RawMessage(`{"spaces":[{"id":123,"tabs":[]}]}`), wantNil: true},
+		{name: "non-string space name", raw: json.RawMessage(`{"spaces":[{"id":"sp1","name":123,"tabs":[]}]}`), wantNil: true},
+		{name: "non-string space folder", raw: json.RawMessage(`{"spaces":[{"id":"sp1","folder":true,"tabs":[]}]}`), wantNil: true},
+		{name: "missing tabs", raw: json.RawMessage(`{"spaces":[{"id":"sp1"}]}`), wantNil: true},
+		{name: "null tabs", raw: json.RawMessage(`{"spaces":[{"id":"sp1","tabs":null}]}`), wantNil: true},
+		{name: "null tab entry", raw: json.RawMessage(`{"spaces":[{"id":"sp1","tabs":[null]}]}`), wantNil: true},
+		{name: "empty tab id", raw: json.RawMessage(`{"spaces":[{"id":"sp1","tabs":[{"id":"","root":{}}]}]}`), wantNil: true},
+		{name: "null tab id", raw: json.RawMessage(`{"spaces":[{"id":"sp1","tabs":[{"id":null,"root":{}}]}]}`), wantNil: true},
+		{name: "non-string tab id", raw: json.RawMessage(`{"spaces":[{"id":"sp1","tabs":[{"id":7,"root":{}}]}]}`), wantNil: true},
+		{name: "non-string tab name", raw: json.RawMessage(`{"spaces":[{"id":"sp1","tabs":[{"id":"tb1","name":99,"root":{}}]}]}`), wantNil: true},
+		{name: "missing root", raw: json.RawMessage(`{"spaces":[{"id":"sp1","tabs":[{"id":"tb1"}]}]}`), wantNil: true},
+		{name: "null root", raw: json.RawMessage(`{"spaces":[{"id":"sp1","tabs":[{"id":"tb1","root":null}]}]}`), wantNil: true},
+		{
+			name: "root tolerates non-object content",
+			raw: json.RawMessage(`{"spaces":[{"id":"sp1","tabs":[{"id":"tb1","name":"T","root":{"content":"plain","children":[{"content":{"terminal":"t1"}}]}}]}]}`),
+			want: map[string]string{"t1": "T"},
+		},
+		{
+			name: "root tolerates non-string content.terminal",
+			raw: json.RawMessage(`{"spaces":[{"id":"sp1","tabs":[{"id":"tb1","name":"T","root":{"children":[{"content":{"terminal":123}},{"content":{"terminal":"t2"}}]}}]}]}`),
+			want: map[string]string{"t2": "T"},
+		},
+		{
+			name: "root tolerates non-array children",
+			raw: json.RawMessage(`{"spaces":[{"id":"sp1","tabs":[{"id":"tb1","name":"T","root":{"content":{"terminal":"t3"},"children":{}}}]}]}`),
+			want: map[string]string{"t3": "T"},
+		},
+		{
+			name: "root tolerates non-object and null elements in children",
+			raw: json.RawMessage(`{"spaces":[{"id":"sp1","tabs":[{"id":"tb1","name":"T","root":{"children":[null,"str",42,{"content":{"terminal":"t4"}}]}}]}]}`),
+			want: map[string]string{"t4": "T"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ExtractHerdrAppTabTitles(tc.raw)
+			wantUntyped := extractHerdrAppTabTitlesUntyped(tc.raw)
+			if tc.wantNil {
+				if got != nil {
+					t.Fatalf("ExtractHerdrAppTabTitles = %#v, want nil", got)
+				}
+				if wantUntyped != nil {
+					t.Fatalf("untyped reference = %#v, want nil", wantUntyped)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("ExtractHerdrAppTabTitles = nil, want non-nil %#v", tc.want)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %#v, want %#v", got, tc.want)
+			}
+			for k, v := range tc.want {
+				if gv, ok := got[k]; !ok || gv != v {
+					t.Fatalf("got[%q]=%q (ok=%v), want %q", k, gv, ok, v)
+				}
+			}
+			if (got == nil) != (wantUntyped == nil) || len(got) != len(wantUntyped) {
+				t.Fatalf("typed %#v != untyped %#v", got, wantUntyped)
+			}
+			for k, v := range wantUntyped {
+				if got[k] != v {
+					t.Fatalf("typed[%q]=%q != untyped[%q]=%q", k, got[k], k, v)
+				}
+			}
+		})
+	}
+}
+
+func TestSyncHerdrAppTitleNoopSkipsDocSet(t *testing.T) {
+	ctx := context.Background()
+	initial := `{
+		"spaces": [
+			{
+				"id": "sp1",
+				"name": "My Space",
+				"folder": "/work/proj",
+				"tabs": [
+					{
+						"id": "tb1",
+						"name": "Existing Title",
+						"root": {"id": "tb1", "type": "row", "children": [{"id": "p1", "type": "block", "content": {"terminal": "t1"}}]}
+					},
+					{
+						"id": "tb2",
+						"name": "",
+						"root": {"id": "tb2", "type": "row", "children": [{"id": "p2", "type": "block", "content": {"terminal": "t2"}}]}
+					},
+					{
+						"id": "tb3",
+						"root": {"id": "tb3", "type": "row", "children": [{"id": "p3", "type": "block", "content": {"terminal": "t3"}}]}
+					},
+					{
+						"id": "tb4",
+						"name": null,
+						"root": {"id": "tb4", "type": "row", "children": [{"id": "p4", "type": "block", "content": {"terminal": "t4"}}]}
+					}
+				]
+			}
+		]
+	}`
+	store := &mockLayoutStore{raw: json.RawMessage(initial), version: 7}
+
+	// 1. Non-empty matching title: skips DocSet, preserves version, still updates LabelWhere.
+	if err := SyncHerdrAppTitle(ctx, store, "t1", "Fallback", "  Existing Title  "); err != nil {
+		t.Fatalf("SyncHerdrAppTitle non-empty noop: %v", err)
+	}
+	if store.setCalls != 0 || store.version != 7 {
+		t.Fatalf("non-empty noop called DocSet: setCalls=%d version=%d", store.setCalls, store.version)
+	}
+	if got := store.labelsByTrm["t1"][LabelWhere]; got != "My Space / Existing Title" {
+		t.Fatalf("t1 where = %q, want %q", got, "My Space / Existing Title")
+	}
+
+	// 2. Empty string matching "": skips DocSet, preserves version, updates LabelWhere with 1-based tab index.
+	if err := SyncHerdrAppTitle(ctx, store, "t2", "Fallback", ""); err != nil {
+		t.Fatalf("SyncHerdrAppTitle empty noop: %v", err)
+	}
+	if store.setCalls != 0 || store.version != 7 {
+		t.Fatalf("empty noop called DocSet: setCalls=%d version=%d", store.setCalls, store.version)
+	}
+	if got := store.labelsByTrm["t2"][LabelWhere]; got != "My Space / 2" {
+		t.Fatalf("t2 where = %q, want %q", got, "My Space / 2")
+	}
+
+	// 3. Absent tab["name"] with newTitle == "": hasName is false, so DocSet MUST execute.
+	if err := SyncHerdrAppTitle(ctx, store, "t3", "Fallback", ""); err != nil {
+		t.Fatalf("SyncHerdrAppTitle absent name: %v", err)
+	}
+	if store.setCalls != 1 || store.version != 8 {
+		t.Fatalf("absent name should call DocSet: setCalls=%d version=%d", store.setCalls, store.version)
+	}
+	if got := store.labelsByTrm["t3"][LabelWhere]; got != "My Space / 3" {
+		t.Fatalf("t3 where = %q, want %q", got, "My Space / 3")
+	}
+
+	// 4. Null tab["name"] with newTitle == "": hasName is false, so DocSet MUST execute.
+	if err := SyncHerdrAppTitle(ctx, store, "t4", "Fallback", ""); err != nil {
+		t.Fatalf("SyncHerdrAppTitle null name: %v", err)
+	}
+	if store.setCalls != 2 || store.version != 9 {
+		t.Fatalf("null name should call DocSet: setCalls=%d version=%d", store.setCalls, store.version)
+	}
+	if got := store.labelsByTrm["t4"][LabelWhere]; got != "My Space / 4" {
+		t.Fatalf("t4 where = %q, want %q", got, "My Space / 4")
+	}
+}

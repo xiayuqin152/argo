@@ -355,6 +355,7 @@ func (s *Server) setExternalWorktree(w http.ResponseWriter, r *http.Request) {
 		failWorktree(w, err)
 		return
 	}
+	s.linked.invalidateExternal(p.ID, body.Path)
 	s.watches.NotifyWorktrees("")
 	writeJSON(w, http.StatusOK, p)
 }

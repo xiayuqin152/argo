@@ -112,9 +112,17 @@ var reasonPattern = regexp.MustCompile(`^[a-z][a-z-]{0,31}$`)
 
 // files lists the regular files of k under d.
 func (d Dirs) files(k *Kind) ([]string, error) {
+	root := d.root(k.Root)
+	if !strings.ContainsAny(k.Glob, "*?[\\") {
+		p := filepath.Join(root, k.Glob)
+		if info, err := os.Lstat(p); err == nil && info.Mode().IsRegular() {
+			return []string{p}, nil
+		}
+		return nil, nil
+	}
 	// The root is a literal path (a home may contain * ? [); only the
 	// kind's own pattern is a glob.
-	matches, err := filepath.Glob(filepath.Join(escapeGlob(d.root(k.Root)), k.Glob))
+	matches, err := filepath.Glob(filepath.Join(escapeGlob(root), k.Glob))
 	if err != nil {
 		return nil, err
 	}
@@ -143,16 +151,16 @@ func escapeGlob(path string) string {
 // snapshot whose files equal the newest one of the same reason is not taken
 // and that one is returned instead (the hourly timer uses it).
 func TakeSnapshot(d Dirs, reason, build string, skipUnchanged bool) (Snapshot, error) {
+	return takeSnapshot(d, reason, build, skipUnchanged, nil, false)
+}
+
+func takeSnapshot(d Dirs, reason, build string, skipUnchanged bool, preloaded []Snapshot, hasPreloaded bool) (Snapshot, error) {
 	if !reasonPattern.MatchString(reason) {
 		return Snapshot{}, fmt.Errorf("statefile: invalid snapshot reason %q", reason)
 	}
 	now := time.Now().UTC()
 	snap := Snapshot{Version: 1, Created: now, Reason: reason, Build: build, Files: []SnapFile{}}
-	type pending struct {
-		src string
-		b   []byte
-	}
-	var data []pending
+	var data [][]byte
 	for _, k := range Kinds() {
 		if k.Cache {
 			continue
@@ -173,23 +181,41 @@ func TakeSnapshot(d Dirs, reason, build string, skipUnchanged bool) (Snapshot, e
 			if err != nil {
 				return Snapshot{}, err
 			}
-			v, _ := versionOf(bytes.TrimSpace(b))
 			sum := sha256.Sum256(b)
-			snap.Files = append(snap.Files, SnapFile{Class: k.Class, Kind: k.Name, Root: k.Root, Rel: filepath.ToSlash(rel), Version: v, Size: int64(len(b)), SHA256: hex.EncodeToString(sum[:])})
-			data = append(data, pending{p, b})
+			snap.Files = append(snap.Files, SnapFile{Class: k.Class, Kind: k.Name, Root: k.Root, Rel: filepath.ToSlash(rel), Size: int64(len(b)), SHA256: hex.EncodeToString(sum[:])})
+			data = append(data, b)
 		}
 	}
 	if skipUnchanged {
-		if list, err := Snapshots(d); err == nil {
-			for _, s := range list {
-				if s.Reason == reason {
-					if sameFiles(s.Files, snap.Files) {
-						return s, nil
-					}
-					break
-				}
+		preloadedFull := hasPreloaded
+		if !hasPreloaded {
+			if list, _, err := scanSnapshots(d, false); err == nil {
+				preloaded = list
+				hasPreloaded = true
 			}
 		}
+		if hasPreloaded {
+			for _, s := range preloaded {
+				if s.Reason != reason {
+					continue
+				}
+				full := s
+				if !preloadedFull {
+					var ok bool
+					full, ok = readFullSnapshot(s.Dir, s.ID)
+					if !ok {
+						continue
+					}
+				}
+				if sameFiles(full.Files, snap.Files) {
+					return full, nil
+				}
+				break
+			}
+		}
+	}
+	for i := range snap.Files {
+		snap.Files[i].Version, _ = versionOf(bytes.TrimSpace(data[i]))
 	}
 	root := d.BackupRoot()
 	if err := paths.PrivateDir(root); err != nil {
@@ -200,12 +226,17 @@ func TakeSnapshot(d Dirs, reason, build string, skipUnchanged bool) (Snapshot, e
 		return Snapshot{}, err
 	}
 	defer os.RemoveAll(tmp)
+	madeDirs := make(map[string]bool)
 	for i, f := range snap.Files {
 		dst := filepath.Join(tmp, string(f.Root), filepath.FromSlash(f.Rel))
-		if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
-			return Snapshot{}, err
+		dir := filepath.Dir(dst)
+		if !madeDirs[dir] {
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				return Snapshot{}, err
+			}
+			madeDirs[dir] = true
 		}
-		if err := os.WriteFile(dst, data[i].b, 0600); err != nil {
+		if err := os.WriteFile(dst, data[i], 0600); err != nil {
 			return Snapshot{}, err
 		}
 	}
@@ -222,7 +253,7 @@ func TakeSnapshot(d Dirs, reason, build string, skipUnchanged bool) (Snapshot, e
 		return Snapshot{}, err
 	}
 	snap.Dir = final
-	prune(d, reason)
+	pruneWithList(d, reason, snap, preloaded, hasPreloaded)
 	return snap, nil
 }
 
@@ -238,16 +269,32 @@ func sameFiles(a, b []SnapFile) bool {
 	return true
 }
 
-// prune keeps the newest Keep snapshots of reason, and every pinned one.
-func prune(d Dirs, reason string) {
-	releasePins(d)
-	list, err := Snapshots(d)
-	if err != nil {
-		return
+// pruneWithList keeps the newest Keep snapshots of reason, and every pinned one.
+func pruneWithList(d Dirs, reason string, newest Snapshot, existing []Snapshot, hasExisting bool) {
+	var list []Snapshot
+	if hasExisting {
+		list = make([]Snapshot, 0, len(existing)+1)
+		list = append(list, newest)
+		list = append(list, existing...)
+		sort.SliceStable(list, func(i, j int) bool { return list[i].Created.After(list[j].Created) })
+	} else {
+		var err error
+		list, _, err = scanSnapshots(d, false)
+		if err != nil {
+			return
+		}
 	}
+	releasePinsInPlace(d, list)
 	n := 0
-	for _, s := range list {
+	for i := range list {
+		s := &list[i]
 		if s.Reason != reason || s.Pinned {
+			continue
+		}
+		// Re-stat pinFile for same-reason unpinned snapshots before deleting
+		// so a pin created concurrently during snapshot write is preserved (BG81-01).
+		if _, err := os.Lstat(filepath.Join(s.Dir, pinFile)); err == nil {
+			s.Pinned = true
 			continue
 		}
 		if n++; n > Keep {
@@ -256,29 +303,54 @@ func prune(d Dirs, reason string) {
 	}
 }
 
-// Snapshots lists the snapshots newest first. A directory without a
-// readable manifest is not a snapshot (an interrupted one is still .tmp-*).
-func Snapshots(d Dirs) ([]Snapshot, error) {
-	entries, err := os.ReadDir(d.BackupRoot())
+type snapshotHeader struct {
+	Version int       `json:"version"`
+	ID      string    `json:"id"`
+	Created time.Time `json:"created"`
+	Reason  string    `json:"reason"`
+	Build   string    `json:"build,omitempty"`
+}
+
+func scanSnapshots(d Dirs, includeFiles bool) ([]Snapshot, []string, error) {
+	root := d.BackupRoot()
+	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var out []Snapshot
+	var unreadable []string
 	for _, e := range entries {
 		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		dir := filepath.Join(d.BackupRoot(), e.Name())
+		dir := filepath.Join(root, e.Name())
 		b, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
 		if err != nil {
+			unreadable = append(unreadable, dir)
 			continue
 		}
 		var s Snapshot
-		if json.Unmarshal(b, &s) != nil || s.ID != e.Name() {
-			continue
+		if includeFiles {
+			if json.Unmarshal(b, &s) != nil || s.ID != e.Name() {
+				unreadable = append(unreadable, dir)
+				continue
+			}
+		} else {
+			var h snapshotHeader
+			if json.Unmarshal(b, &h) != nil || h.ID != e.Name() {
+				unreadable = append(unreadable, dir)
+				continue
+			}
+			s = Snapshot{
+				Version: h.Version,
+				ID:      h.ID,
+				Created: h.Created,
+				Reason:  h.Reason,
+				Build:   h.Build,
+			}
 		}
 		s.Dir = dir
 		_, err = os.Lstat(filepath.Join(dir, pinFile))
@@ -286,7 +358,29 @@ func Snapshots(d Dirs) ([]Snapshot, error) {
 		out = append(out, s)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Created.After(out[j].Created) })
-	return out, nil
+	return out, unreadable, nil
+}
+
+func readFullSnapshot(dir, id string) (Snapshot, bool) {
+	b, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		return Snapshot{}, false
+	}
+	var s Snapshot
+	if json.Unmarshal(b, &s) != nil || s.ID != id {
+		return Snapshot{}, false
+	}
+	s.Dir = dir
+	_, err = os.Lstat(filepath.Join(dir, pinFile))
+	s.Pinned = err == nil
+	return s, true
+}
+
+// Snapshots lists the snapshots newest first. A directory without a
+// readable manifest is not a snapshot (an interrupted one is still .tmp-*).
+func Snapshots(d Dirs) ([]Snapshot, error) {
+	out, _, err := scanSnapshots(d, true)
+	return out, err
 }
 
 var hints struct {
@@ -445,29 +539,38 @@ func pin(d Dirs, s Snapshot, root Root, rel string) {
 	}
 }
 
-// releasePins drops the pins whose files all read again (restored or
-// rewritten). A pin that names no file (written before pins named theirs)
-// is kept.
-func releasePins(d Dirs) {
-	list, err := Snapshots(d)
-	if err != nil {
-		return
-	}
-	for _, s := range list {
-		if !s.Pinned {
+// releasePinsInPlace drops the pins whose files all read again (restored or
+// rewritten), updating list[i].Pinned in place. A pin that names no file
+// (written before pins named theirs) is kept.
+func releasePinsInPlace(d Dirs, list []Snapshot) {
+	var okCache map[pinRef]bool
+	for i := range list {
+		if !list[i].Pinned {
 			continue
 		}
-		refs := readPins(s.Dir)
+		refs := readPins(list[i].Dir)
 		fixed := len(refs) > 0
 		for _, r := range refs {
-			b, err := os.ReadFile(filepath.Join(d.root(r.Root), filepath.FromSlash(r.Rel)))
-			b = bytes.TrimSpace(b)
-			if _, verr := versionOf(b); err != nil || verr != nil || len(b) == 0 {
+			ok, cached := okCache[r]
+			if !cached {
+				b, err := os.ReadFile(filepath.Join(d.root(r.Root), filepath.FromSlash(r.Rel)))
+				b = bytes.TrimSpace(b)
+				_, verr := versionOf(b)
+				ok = err == nil && verr == nil && len(b) > 0
+				if okCache == nil {
+					okCache = make(map[pinRef]bool)
+				}
+				okCache[r] = ok
+			}
+			if !ok {
 				fixed = false
+				break
 			}
 		}
 		if fixed {
-			os.Remove(filepath.Join(s.Dir, pinFile))
+			if err := os.Remove(filepath.Join(list[i].Dir, pinFile)); err == nil || errors.Is(err, os.ErrNotExist) {
+				list[i].Pinned = false
+			}
 		}
 	}
 }
@@ -486,18 +589,31 @@ func Classes() []string {
 	return out
 }
 
+// usableCopyBytes returns a snapshot file's bytes when they match their
+// checksum and its kind reads them as a document.
+func usableCopyBytes(s Snapshot, f SnapFile) ([]byte, bool) {
+	k := kindNamed(f.Kind)
+	if k == nil {
+		return nil, false
+	}
+	b, err := os.ReadFile(filepath.Join(s.Dir, string(f.Root), filepath.FromSlash(f.Rel)))
+	if err != nil {
+		return nil, false
+	}
+	if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != f.SHA256 {
+		return nil, false
+	}
+	if !k.readable(bytes.TrimSpace(b)) {
+		return nil, false
+	}
+	return b, true
+}
+
 // usableCopy reports a snapshot file whose bytes match their checksum and
 // that its kind reads as a document.
 func usableCopy(s Snapshot, f SnapFile) bool {
-	k := kindNamed(f.Kind)
-	b, err := os.ReadFile(filepath.Join(s.Dir, string(f.Root), filepath.FromSlash(f.Rel)))
-	if k == nil || err != nil {
-		return false
-	}
-	if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != f.SHA256 {
-		return false
-	}
-	return k.readable(bytes.TrimSpace(b))
+	_, ok := usableCopyBytes(s, f)
+	return ok
 }
 
 // Restored is the outcome of Restore.
@@ -561,18 +677,25 @@ func Restore(d Dirs, class string, at time.Time, build string, opts ...RestoreOp
 		return Restored{}, err
 	}
 	var from *Snapshot
+	var verifiedBytes []byte
+	verifiedIdx := -1
 	for i := range list {
 		if !at.IsZero() && list[i].Created.After(at) {
 			continue
 		}
-		for _, f := range list[i].Files {
+		for fi, f := range list[i].Files {
 			if f.Class != class || o.Only != "" && f.Rel != o.Only {
 				continue
 			}
 			// One record without --at: the newest copy that would help, not
 			// the hourly backup of the damage or a tampered one (BG103-05).
-			if o.Only != "" && at.IsZero() && !usableCopy(list[i], f) {
-				continue
+			if o.Only != "" && at.IsZero() {
+				b, ok := usableCopyBytes(list[i], f)
+				if !ok {
+					continue
+				}
+				verifiedBytes = b
+				verifiedIdx = fi
 			}
 			from = &list[i]
 			break
@@ -599,7 +722,7 @@ func Restore(d Dirs, class string, at time.Time, build string, opts ...RestoreOp
 	}
 	var puts []put
 	var skipped, broken []string
-	for _, f := range from.Files {
+	for fi, f := range from.Files {
 		if f.Class != class || o.Only != "" && f.Rel != o.Only {
 			continue
 		}
@@ -611,12 +734,20 @@ func Restore(d Dirs, class string, at time.Time, build string, opts ...RestoreOp
 		if ok, _ := filepath.Match(k.Glob, rel); !ok || !filepath.IsLocal(rel) {
 			return Restored{}, fmt.Errorf("备份 %s 的路径 %q 不合法", from.ID, f.Rel)
 		}
-		b, err := os.ReadFile(filepath.Join(from.Dir, string(f.Root), rel))
-		if err != nil {
-			return Restored{}, fmt.Errorf("读取备份 %s：%w", from.ID, err)
-		}
-		if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != f.SHA256 {
-			return Restored{}, fmt.Errorf("备份 %s 的 %s 校验不符，未恢复任何文件", from.ID, f.Rel)
+		var b []byte
+		readableVerified := false
+		if fi == verifiedIdx {
+			b = verifiedBytes
+			readableVerified = true
+		} else {
+			var err error
+			b, err = os.ReadFile(filepath.Join(from.Dir, string(f.Root), rel))
+			if err != nil {
+				return Restored{}, fmt.Errorf("读取备份 %s：%w", from.ID, err)
+			}
+			if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) != f.SHA256 {
+				return Restored{}, fmt.Errorf("备份 %s 的 %s 校验不符，未恢复任何文件", from.ID, f.Rel)
+			}
 		}
 		dst := filepath.Join(d.root(f.Root), rel)
 		if o.Only == "" && !o.IncludeDeleted && deleted(k, dst) {
@@ -624,11 +755,11 @@ func Restore(d Dirs, class string, at time.Time, build string, opts ...RestoreOp
 			continue
 		}
 		puts = append(puts, put{dst, b})
-		if !k.readable(bytes.TrimSpace(b)) {
+		if !readableVerified && !k.readable(bytes.TrimSpace(b)) {
 			broken = append(broken, dst)
 		}
 	}
-	saved, err := TakeSnapshot(d, ReasonPreRestore, build, false)
+	saved, err := takeSnapshot(d, ReasonPreRestore, build, false, list, true)
 	if err != nil {
 		return Restored{}, fmt.Errorf("恢复前备份当前状态失败，未恢复：%w", err)
 	}
@@ -661,7 +792,7 @@ type ScrubFunc func(root Root, rel string, b []byte) ([]byte, error)
 func ScrubBackups(d Dirs, trees []string, fn ScrubFunc) (int, error) {
 	n := 0
 	var errs []error
-	snaps, err := Snapshots(d)
+	snaps, unreadable, err := scanSnapshots(d, true)
 	if err != nil {
 		return 0, err
 	}
@@ -709,18 +840,8 @@ func ScrubBackups(d Dirs, trees []string, fn ScrubFunc) (int, error) {
 	}
 	// A backup directory that cannot be read may still hold what fn must
 	// remove: it is an error, not "nothing there" (BG86-02).
-	if entries, err := os.ReadDir(d.BackupRoot()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		errs = append(errs, fmt.Errorf("读取备份目录 %s：%w", d.BackupRoot(), err))
-	} else {
-		seen := map[string]bool{}
-		for _, s := range snaps {
-			seen[filepath.Base(s.Dir)] = true
-		}
-		for _, e := range entries {
-			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") && !seen[e.Name()] {
-				errs = append(errs, fmt.Errorf("备份 %s 的清单读不了，没有处理", filepath.Join(d.BackupRoot(), e.Name())))
-			}
-		}
+	for _, dir := range unreadable {
+		errs = append(errs, fmt.Errorf("备份 %s 的清单读不了，没有处理", dir))
 	}
 	for _, tree := range trees {
 		for _, r := range []Root{ConfigRoot, StateRoot} {

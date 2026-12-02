@@ -471,3 +471,199 @@ func TestBoundedChatSharedProjectionCancellation(t *testing.T) {
 		t.Fatalf("shared projection cancellation took %s", elapsed)
 	}
 }
+
+func TestBoundedChatIdlePollAvoidsChunkAllocation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "idle.jsonl")
+	writeFile(t, path, claudeJSONL(t,
+		claudeRecord("user", "hello", "2026-11-15T00:00:00Z"),
+		claudeRecord("assistant", "world", "2026-11-15T00:00:01Z"),
+	))
+	tail := boundedPage(t, "claude", path, "", "before")
+	id := boundedIdentity()
+	// Warm up any one-time initialization.
+	if _, err := ReadBoundedChatPage(context.Background(), "claude", path, tail.End, "after", id); err != nil {
+		t.Fatal(err)
+	}
+	const iters = 20
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range iters {
+		p, err := ReadBoundedChatPage(context.Background(), "claude", path, tail.End, "after", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(p.Items) != 0 || p.Newer || p.Start != tail.End || p.End != tail.End {
+			t.Fatalf("idle poll unexpected page: %+v", p)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	bytesPerPoll := (after.TotalAlloc - before.TotalAlloc) / iters
+	// Idle EOF poll must not allocate the 256 KiB open/reader chunk buffers.
+	if bytesPerPoll >= 64<<10 {
+		t.Fatalf("idle poll allocated %d bytes/op, want < 64 KiB", bytesPerPoll)
+	}
+}
+
+func TestBoundedChatChunkBoundaryMultiChunkAndTrailingGarbage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chunks.jsonl")
+	// Pad first record so it ends at the exact pageChunk boundary.
+	rec1Prefix := `{"type":"user","uuid":"exact-chunk","timestamp":"2026-11-15T00:00:00Z","message":{"role":"user","content":"`
+	rec1Suffix := "\"}}" + "\n"
+	padLen := pageChunk - len(rec1Prefix) - len(rec1Suffix)
+	if padLen <= 0 {
+		t.Fatalf("unexpected padLen %d", padLen)
+	}
+	rec1 := rec1Prefix + strings.Repeat("a", padLen) + rec1Suffix
+	if len(rec1) != pageChunk {
+		t.Fatalf("rec1 len = %d, want %d", len(rec1), pageChunk)
+	}
+	// Multi-chunk valid record (> pageChunk).
+	rec2 := claudeJSONL(t, claudeRecord("assistant", strings.Repeat("b", pageChunk+1024), "2026-11-15T00:00:01Z"))
+	// Small valid record + small malformed lines (in-buffer json.Unmarshal path).
+	rec3 := claudeJSONL(t, claudeRecord("user", "small-valid", "2026-11-15T00:00:02Z"))
+	badSmall := strings.Join([]string{
+		`{"type":"user","uuid":"bad1","message":{"content":"x"}} trailing`,
+		`{"type":"user","uuid":"bad2","message":{"content":"x"}}{"type":"user"}`,
+		`   `,
+		`[1,2,3]`,
+		`null`,
+	}, "\n") + "\n"
+	// Oversized malformed line with trailing garbage (streaming r.br decoder path).
+	badLarge := `{"type":"user","uuid":"bad-large","message":{"content":"` + strings.Repeat("c", pageChunk+512) + `"}} extra` + "\n"
+	rec4 := claudeJSONL(t, claudeRecord("assistant", "final-valid", "2026-11-15T00:00:03Z"))
+
+	writeFile(t, path, rec1+rec2+rec3+badSmall+badLarge+rec4)
+
+	wantIDs := []string{"exact-chunk", "uuid-assistant-2026-11-15T000001Z", "uuid-user-2026-11-15T000002Z", "uuid-assistant-2026-11-15T000003Z"}
+	for _, forward := range []bool{false, true} {
+		items, _ := walkBounded(t, "claude", path, forward)
+		gotIDs := make([]string, len(items))
+		for i, it := range items {
+			gotIDs[i] = it.ID
+		}
+		if !slices.Equal(gotIDs, wantIDs) {
+			t.Fatalf("forward=%v ids=%v, want %v", forward, gotIDs, wantIDs)
+		}
+	}
+}
+
+func TestBoundedChatEncodedSizeExactParityAndZeroIterIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "parity.jsonl")
+	writeFile(t, path, claudeJSONL(t,
+		claudeRecord("user", "first <tag> & \"quote\"", "2026-11-15T00:00:00Z"),
+		claudeRecord("assistant", "second [ref](/tmp/example.txt)", "2026-11-15T00:00:01Z"),
+		claudeRecord("user", strings.Repeat("界", 500), "2026-11-15T00:00:02Z"),
+	))
+	identity := model.TerminalAgentIdentity{
+		Engine:  "claude",
+		Run:     "run<&>1",
+		Session: "sess<>\"&",
+		Start:   "2026-11-15",
+	}
+
+	// Verify encodedSize matches len(json.Marshal(p))+1 identically across cursor/bool transitions.
+	for _, tc := range []struct {
+		cursor, dir string
+	}{
+		{"0:0", "after"},
+		{"", "before"},
+		{"0:0", "before"},
+	} {
+		p, err := ReadBoundedChatPage(context.Background(), "claude", path, tc.cursor, tc.dir, identity)
+		if err != nil {
+			t.Fatalf("cursor=%q dir=%q: %v", tc.cursor, tc.dir, err)
+		}
+		if p.Items == nil {
+			t.Fatalf("cursor=%q dir=%q: Items is nil, want non-nil slice", tc.cursor, tc.dir)
+		}
+		base := p
+		base.Items = []BoundedChatItem{}
+		baseWire, err := json.Marshal(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		baseEnv := len(baseWire) + 1 - len(base.Start) - len(base.End) - boolJSONBytes(base.Older) - boolJSONBytes(base.Newer)
+		itemBytes := 0
+		for _, it := range p.Items {
+			b, err := json.Marshal(it)
+			if err != nil {
+				t.Fatal(err)
+			}
+			itemBytes += len(b)
+		}
+		gotSize := p.encodedSize(baseEnv, itemBytes, len(p.Items))
+		fullWire, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantSize := len(fullWire) + 1
+		if gotSize != wantSize {
+			t.Fatalf("cursor=%q dir=%q: encodedSize=%d, want %d", tc.cursor, tc.dir, gotSize, wantSize)
+		}
+	}
+
+	// Oversized identity on 0-iteration reads (before=0:0 and after=EOF) must fail with errChatIdentityTooLarge.
+	tail := boundedPage(t, "claude", path, "", "before")
+	oversized := boundedIdentity()
+	oversized.Session = strings.Repeat("s", BoundedChatBytes)
+	for _, tc := range []struct{ cursor, dir string }{
+		{"0:0", "before"},
+		{tail.End, "after"},
+	} {
+		if _, err := ReadBoundedChatPage(context.Background(), "claude", path, tc.cursor, tc.dir, oversized); !errors.Is(err, errChatIdentityTooLarge) {
+			t.Fatalf("0-iter oversized (%s %s): err=%v, want errChatIdentityTooLarge", tc.dir, tc.cursor, err)
+		}
+	}
+
+	// Unmarshalable time.Time in Identity must still propagate on 0-iteration reads.
+	badTime := boundedIdentity()
+	badTime.Started = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := ReadBoundedChatPage(context.Background(), "claude", path, tail.End, "after", badTime); err == nil {
+		t.Fatal("0-iter unmarshalable Identity.Started succeeded, want error")
+	}
+
+	// boundedChatItem edge cases: cap==8 with minimal markdown link [](/a) + invalid UTF-8,
+	// and unconditional FileRefs clearing on non-message / span-less items.
+	mdText := "[](/a)"
+	mdItem := BoundedChatItem{
+		ChatItem:         providers.ChatItem{Type: "message", Role: "user", Text: mdText},
+		referenceSources: chatFileReferenceSources(mdText),
+	}
+	cutMD := boundedChatItem(mdItem, chatCursor{0, 0}, 8)
+	textWire, _ := json.Marshal(cutMD.Text)
+	if len(textWire) > 8 || len(cutMD.FileRefs) != 0 || !cutMD.Truncated {
+		t.Fatalf("cap=8 markdown link: text=%q bytes=%d refs=%v truncated=%v", cutMD.Text, len(textWire), cutMD.FileRefs, cutMD.Truncated)
+	}
+
+	invalidText := "hi\xff[](/a)"
+	invalidItem := BoundedChatItem{
+		ChatItem:         providers.ChatItem{Type: "message", Role: "user", Text: invalidText},
+		referenceSources: chatFileReferenceSources(invalidText),
+	}
+	cutInv := boundedChatItem(invalidItem, chatCursor{0, 0}, 16)
+	invTextWire, _ := json.Marshal(cutInv.Text)
+	invRefBytes := 0
+	if len(cutInv.FileRefs) > 0 {
+		rb, _ := json.Marshal(cutInv.FileRefs)
+		invRefBytes = len(`,"fileRefs":`) + len(rb)
+	}
+	if len(invTextWire)+invRefBytes > 16 {
+		t.Fatalf("invalid UTF-8 item exceeded cap 16: textBytes=%d refBytes=%d", len(invTextWire), invRefBytes)
+	}
+
+	staleTool := BoundedChatItem{
+		ChatItem: providers.ChatItem{Type: "tool", Text: "run"},
+		FileRefs: []ChatFileReference{{Path: "/stale", Name: "stale", Origin: "text-reference"}},
+	}
+	if cleaned := boundedChatItem(staleTool, chatCursor{0, 0}, 64); cleaned.FileRefs != nil {
+		t.Fatalf("stale FileRefs not cleared on tool item: %+v", cleaned.FileRefs)
+	}
+	staleMsg := BoundedChatItem{
+		ChatItem:         providers.ChatItem{Type: "message", Role: "user", Text: "no refs"},
+		FileRefs:         []ChatFileReference{{Path: "/stale", Name: "stale", Origin: "text-reference"}},
+		referenceSources: chatFileReferenceSources("no refs"),
+	}
+	if cleaned := boundedChatItem(staleMsg, chatCursor{0, 0}, 64); cleaned.FileRefs != nil {
+		t.Fatalf("stale FileRefs not cleared on span-less message item: %+v", cleaned.FileRefs)
+	}
+}

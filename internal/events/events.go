@@ -68,8 +68,9 @@ const (
 	CodeInternal    = "internal"    // the feed failed to start for a server-side reason
 )
 
+var writeTimeout = 10 * time.Second
+
 const (
-	writeTimeout = 10 * time.Second
 	// control bounds the error frames waiting for the writer; a page that
 	// floods bad frames then waits for its own reads instead of growing memory.
 	control = 32
@@ -77,6 +78,9 @@ const (
 	frameSlack = 4 << 10
 	// maxSubscribe bounds a subscribe frame (a watch scope names every root).
 	maxSubscribe = 64 << 10
+	// maxRetainBuf bounds the reusable envelope buffer kept per connection so an
+	// occasional multi-MB snapshot does not pin heap for the socket's lifetime.
+	maxRetainBuf = 64 << 10
 	// DefaultQueue and DefaultInbound apply when Options leaves them zero.
 	DefaultQueue   = 64
 	DefaultInbound = 4 << 10
@@ -247,24 +251,28 @@ func (m *Mux) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	m.conns[c] = struct{}{}
 	m.mu.Unlock()
+	c.stopClose = context.AfterFunc(ctx, func() { ws.CloseNow() })
 	go c.writeLoop()
 	c.readLoop()
 	c.shutdown()
 }
 
 type conn struct {
-	m      *Mux
-	ws     *websocket.Conn
-	ctx    context.Context
-	cancel context.CancelFunc
-	wake   chan struct{} // capacity 1: something is queued
-	ctl    chan []byte   // error frames, written before feed messages
-	done   chan struct{} // closed when the writer has returned
+	m          *Mux
+	ws         *websocket.Conn
+	ctx        context.Context
+	cancel     context.CancelFunc
+	stopClose  func() bool
+	wake       chan struct{} // capacity 1: something is queued
+	ctl        chan []byte   // error frames, written before feed messages
+	done       chan struct{} // closed when the writer has returned
+	writeTimer *time.Timer   // owned exclusively by writeLoop
+	writeArmed *atomic.Bool  // paired 1:1 with writeTimer; owned by writeLoop
 
 	mu     sync.Mutex
 	closed bool
-	subs   map[string]*sub // by feed name
-	list   []*sub          // the same subs as a slice, for the writer's rounds
+	subs   map[string]*sub       // by feed name
+	list   atomic.Pointer[[]*sub] // copy-on-write snapshot of subs for lock-free writeLoop rounds
 }
 
 // sub is one subscription and its Sink.
@@ -449,10 +457,15 @@ func (c *conn) inbound(f frame) {
 }
 
 func (c *conn) rebuildLocked() {
-	c.list = c.list[:0]
-	for _, s := range c.subs {
-		c.list = append(c.list, s)
+	if len(c.subs) == 0 {
+		c.list.Store(nil)
+		return
 	}
+	next := make([]*sub, 0, len(c.subs))
+	for _, s := range c.subs {
+		next = append(next, s)
+	}
+	c.list.Store(&next)
 }
 
 // fail queues an error frame for a subscribe. src, ws and sub are echoed when
@@ -485,21 +498,69 @@ func (c *conn) failFrame(src, ws string, sub, id uint64, code, msg string) {
 }
 
 func (c *conn) write(b []byte) bool {
-	ctx, cancel := context.WithTimeout(c.ctx, writeTimeout)
-	defer cancel()
-	if err := c.ws.Write(ctx, websocket.MessageText, b); err != nil {
+	select {
+	case <-c.ctx.Done():
+		return false
+	default:
+	}
+	if c.writeTimer == nil {
+		armed := new(atomic.Bool)
+		armed.Store(true)
+		c.writeArmed = armed
+		c.writeTimer = time.AfterFunc(writeTimeout, func() {
+			if armed.Load() {
+				c.cancel()
+			}
+		})
+	} else {
+		c.writeArmed.Store(true)
+		c.writeTimer.Reset(writeTimeout)
+	}
+	err := c.ws.Write(context.Background(), websocket.MessageText, b)
+	c.writeArmed.Store(false)
+	if !c.writeTimer.Stop() {
+		// The timer already fired (or its callback is running); discard both
+		// timer and flag so the stale callback can never cancel a future write.
+		c.writeTimer = nil
+		c.writeArmed = nil
+	}
+	if err != nil {
 		c.cancel() // a stalled page is gone for every feed
 		return false
 	}
 	return true
 }
 
+func assembleFrame(buf, prefix, data []byte) (retained, frame []byte) {
+	need := len(prefix) + len(data) + 1
+	if need > maxRetainBuf {
+		frame = make([]byte, 0, need)
+		retained = buf
+	} else {
+		if cap(buf) < need {
+			newCap := min(max(cap(buf)*2, need), maxRetainBuf)
+			buf = make([]byte, 0, newCap)
+		}
+		retained = buf
+		frame = buf[:0]
+	}
+	frame = append(append(append(frame, prefix...), data...), '}')
+	return retained, frame
+}
+
 // writeLoop is the connection's only writer. Each round it sends the waiting
 // error frames, then at most one message from every subscription, so no feed
 // can make another wait for more than one write.
 func (c *conn) writeLoop() {
-	defer close(c.done)
-	var round []*sub
+	defer func() {
+		if c.writeTimer != nil {
+			c.writeArmed.Store(false)
+			c.writeTimer.Stop()
+			c.writeTimer = nil
+			c.writeArmed = nil
+		}
+		close(c.done)
+	}()
 	var buf []byte
 	for {
 		select {
@@ -521,10 +582,11 @@ func (c *conn) writeLoop() {
 					break drain
 				}
 			}
-			c.mu.Lock()
-			round = append(round[:0], c.list...)
-			c.mu.Unlock()
-			for _, s := range round {
+			p := c.list.Load()
+			if p == nil {
+				continue
+			}
+			for _, s := range *p {
 				if reason := s.end.Load(); reason != nil {
 					c.finish(s, reason)
 					progress = true
@@ -535,8 +597,9 @@ func (c *conn) writeLoop() {
 					if s.dead.Load() {
 						continue
 					}
-					buf = append(append(append(buf[:0], s.prefix...), data...), '}')
-					if !c.write(buf) {
+					var frame []byte
+					buf, frame = assembleFrame(buf, s.prefix, data)
+					if !c.write(frame) {
 						return
 					}
 					progress = true
@@ -574,6 +637,9 @@ func (c *conn) finish(s *sub, r *endReason) {
 // shutdown runs once the read loop has ended: stop the writer, close every
 // subscription and forget the connection.
 func (c *conn) shutdown() {
+	if c.stopClose != nil {
+		c.stopClose()
+	}
 	c.cancel()
 	c.ws.CloseNow()
 	<-c.done
@@ -584,7 +650,7 @@ func (c *conn) shutdown() {
 		subs = append(subs, s)
 	}
 	c.subs = map[string]*sub{}
-	c.list = nil
+	c.list.Store(nil)
 	c.mu.Unlock()
 	for _, s := range subs {
 		if !s.dead.Swap(true) {

@@ -81,13 +81,90 @@ func (v *wakeSummary) add(at time.Time) {
 }
 
 type terminalWakes struct {
-	s       *Server
-	path    string
-	writeMu sync.Mutex // serializes mutations, disk writes and reloads
-	mu      sync.Mutex
-	items   []terminalWake
-	loadErr error
-	untext  func()
+	s                   *Server
+	path                string
+	advanceMu           sync.Mutex // serializes advanceConditions (lock order: advanceMu -> writeMu -> mu)
+	writeMu             sync.Mutex // serializes mutations, disk writes and reloads
+	mu                  sync.Mutex
+	items               []terminalWake
+	byTerminal          map[string][]int
+	hasPending          bool
+	hasPendingCondition bool
+	nextDue             time.Time
+	needsPrune          bool
+	nextPrune           time.Time
+	loadErr             error
+	untext              func()
+}
+
+func minNonZeroTime(a, b time.Time) time.Time {
+	if a.IsZero() {
+		return b
+	}
+	if b.IsZero() {
+		return a
+	}
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
+func computeNextPrune(items []terminalWake, prunedAt time.Time) time.Time {
+	var next time.Time
+	finishedCount := 0
+	for i := range items {
+		it := &items[i]
+		switch it.Status {
+		case "delivered", "discarded", "cancelled":
+			finishedCount++
+			if !it.FinishedAt.IsZero() {
+				next = minNonZeroTime(next, it.FinishedAt.Add(terminalWakeHistoryTTL))
+			}
+		}
+	}
+	if finishedCount > terminalWakeHistoryMax {
+		for i := range items {
+			it := &items[i]
+			if it.Status == "delivered" && !it.FinishedAt.IsZero() {
+				settle := it.FinishedAt.Add(queueSettle)
+				if prunedAt.IsZero() || settle.After(prunedAt) {
+					next = minNonZeroTime(next, settle)
+				}
+			}
+		}
+	}
+	return next
+}
+
+func (h *terminalWakes) setItemsLocked(items []terminalWake, needsPrune bool, prunedAt time.Time) {
+	h.items = items
+	h.needsPrune = needsPrune
+	var byTerminal map[string][]int
+	var hasPending bool
+	var hasPendingCondition bool
+	var nextDue time.Time
+	if len(items) > 0 {
+		byTerminal = make(map[string][]int)
+		for i := range items {
+			it := &items[i]
+			byTerminal[it.Terminal] = append(byTerminal[it.Terminal], i)
+			if it.Status == "pending" {
+				if !hasPending || it.NotBefore.Before(nextDue) {
+					hasPending = true
+					nextDue = it.NotBefore
+				}
+			}
+			if it.Source == conditionSource && conditionPending(*it) {
+				hasPendingCondition = true
+			}
+		}
+	}
+	h.byTerminal = byTerminal
+	h.hasPending = hasPending
+	h.hasPendingCondition = hasPendingCondition
+	h.nextDue = nextDue
+	h.nextPrune = computeNextPrune(items, prunedAt)
 }
 
 func openTerminalWakes(s *Server) (*terminalWakes, error) {
@@ -145,8 +222,8 @@ func (h *terminalWakes) reloadLocked() {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.items = items
 	h.loadErr = err
+	h.setItemsLocked(items, len(items) > 0, time.Time{})
 }
 
 func (it terminalWake) historyAt() time.Time {
@@ -237,18 +314,21 @@ func (h *terminalWakes) snapshot() ([]terminalWake, error) {
 // The caller holds writeMu. Readers see the last committed snapshot while
 // serialization/fsync runs, and a failed mutation leaves that snapshot intact.
 func (h *terminalWakes) save(items []terminalWake, now time.Time) error {
+	return h.saveRetained(retainTerminalWakes(items, now), now)
+}
+
+func (h *terminalWakes) saveRetained(items []terminalWake, now time.Time) error {
 	h.mu.Lock()
 	err := h.loadErr
 	h.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	items = retainTerminalWakes(items, now)
 	if err := terminalWakesState.Write(h.path, terminalWakesFile{Version: terminalWakesState.Current, Items: items}); err != nil {
 		return err
 	}
 	h.mu.Lock()
-	h.items = items
+	h.setItemsLocked(items, false, now)
 	h.mu.Unlock()
 	return nil
 }
@@ -256,11 +336,13 @@ func (h *terminalWakes) save(items []terminalWake, now time.Time) error {
 func (h *terminalWakes) list(id string) []terminalWake {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	out := []terminalWake{}
-	for _, it := range h.items {
-		if it.Terminal == id {
-			out = append(out, it)
-		}
+	if len(h.items) == 0 {
+		return []terminalWake{}
+	}
+	idxs := h.byTerminal[id]
+	out := make([]terminalWake, 0, len(idxs))
+	for _, i := range idxs {
+		out = append(out, h.items[i])
 	}
 	return out
 }
@@ -271,9 +353,17 @@ func (h *terminalWakes) summary(id string) *wakeSummary {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if len(h.items) == 0 {
+		return nil
+	}
+	idxs := h.byTerminal[id]
+	if len(idxs) == 0 {
+		return nil
+	}
 	v := &wakeSummary{}
-	for _, it := range h.items {
-		if it.Terminal == id && conditionPending(it) {
+	for _, i := range idxs {
+		it := h.items[i]
+		if conditionPending(it) {
 			if it.Source == "wake" {
 				v.add(it.NotBefore)
 			}
@@ -380,6 +470,13 @@ func (h *terminalWakes) deliverDue(now time.Time) {
 // An explicit continue-now request can only dispatch its own terminal. The
 // daemon uses an empty id, sharing the same host cooldown and input guards.
 func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
+	h.mu.Lock()
+	idle := h.loadErr != nil || len(h.items) == 0 ||
+		(!(h.hasPending && !now.Before(h.nextDue)) && !h.needsPrune && (h.nextPrune.IsZero() || now.Before(h.nextPrune)))
+	h.mu.Unlock()
+	if idle {
+		return
+	}
 	if h.s != nil && h.s.continues != nil {
 		h.s.continues.errorClaims.RLock()
 		defer h.s.continues.errorClaims.RUnlock()
@@ -487,7 +584,7 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 				// A terminal side effect cannot be rolled back: retain the
 				// receipt in memory so the next tick never pastes it again.
 				h.mu.Lock()
-				h.items = slices.Clone(items)
+				h.setItemsLocked(slices.Clone(items), true, time.Time{})
 				h.mu.Unlock()
 				log.Printf("terminal wake %s: save delivery receipt: %v", it.ID, err)
 			}
@@ -496,9 +593,22 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 	}
 	// Expire history even when no pending message is due or its hold reason
 	// has not changed. Read-only documents returned before any pruning.
-	if !changed && len(retainTerminalWakes(items, now)) != len(items) {
-		if err := h.save(items, now); err != nil {
-			log.Printf("terminal wakes: save retained history: %v", err)
+	if !changed {
+		h.mu.Lock()
+		shouldPrune := h.needsPrune || (!h.nextPrune.IsZero() && !now.Before(h.nextPrune))
+		h.mu.Unlock()
+		if shouldPrune {
+			retained := retainTerminalWakes(items, now)
+			if len(retained) != len(items) {
+				if err := h.saveRetained(retained, now); err != nil {
+					log.Printf("terminal wakes: save retained history: %v", err)
+				}
+			} else {
+				h.mu.Lock()
+				h.needsPrune = false
+				h.nextPrune = computeNextPrune(h.items, now)
+				h.mu.Unlock()
+			}
 		}
 	}
 }

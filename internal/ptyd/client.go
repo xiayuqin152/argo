@@ -33,6 +33,26 @@ type Client struct {
 	gate          sync.RWMutex
 	observationMu sync.Mutex
 	observation   *observation
+	warmMu        sync.Mutex
+	warm          *warmConn
+}
+
+type warmConn struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	socket string
+	conn   net.Conn
+	hello  Response
+	err    error
+}
+
+func (w *warmConn) discard() {
+	w.cancel()
+	<-w.done
+	if w.conn != nil {
+		w.conn.Close()
+		w.conn = nil
+	}
 }
 
 // ErrUnavailable means no daemon answers on the socket.
@@ -125,7 +145,16 @@ func (c *Client) dialDaemonContext(ctx context.Context) (net.Conn, Response, err
 		return nil, Response{}, fmt.Errorf("启动 ptyd 失败：%w", err)
 	}
 	var last error
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+	started := time.Now()
+	deadline := started.Add(5 * time.Second)
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, Response{}, ctx.Err()
+		case <-timer.C:
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, Response{}, err
 		}
@@ -133,7 +162,22 @@ func (c *Client) dialDaemonContext(ctx context.Context) (net.Conn, Response, err
 		if err == nil {
 			return conn, hello, nil
 		}
+		if ctx.Err() != nil {
+			return nil, Response{}, ctx.Err()
+		}
 		last = err
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		wait := 50 * time.Millisecond
+		if time.Since(started) < 500*time.Millisecond {
+			wait = 10 * time.Millisecond
+		}
+		if wait > rem {
+			wait = rem
+		}
+		timer.Reset(wait)
 	}
 	return nil, Response{}, fmt.Errorf("%w: %v", ErrUnavailable, last)
 }
@@ -232,6 +276,63 @@ type observation struct {
 	docEvents bool
 }
 
+// PrepareObserve begins spawning/dialing ptyd in the background so Observe can
+// adopt the already-handshaked connection directly. The caller must invoke the
+// returned cancel function (e.g. via defer) to clean up if Observe is never
+// called.
+func (c *Client) PrepareObserve() func() {
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &warmConn{
+		done:   make(chan struct{}),
+		cancel: cancel,
+		socket: c.Socket,
+	}
+	c.warmMu.Lock()
+	prev := c.warm
+	c.warm = w
+	c.warmMu.Unlock()
+	if prev != nil {
+		prev.discard()
+	}
+	go func() {
+		defer close(w.done)
+		w.conn, w.hello, w.err = c.dialDaemonContext(ctx)
+	}()
+	return func() {
+		c.warmMu.Lock()
+		owned := c.warm == w
+		if owned {
+			c.warm = nil
+		}
+		c.warmMu.Unlock()
+		if owned {
+			w.discard()
+		}
+	}
+}
+
+func (c *Client) takeWarm(ctx context.Context, socket string) (net.Conn, Response, error, bool) {
+	c.warmMu.Lock()
+	w := c.warm
+	c.warm = nil
+	c.warmMu.Unlock()
+	if w == nil {
+		return nil, Response{}, nil, false
+	}
+	if w.socket != socket {
+		w.discard()
+		return nil, Response{}, nil, false
+	}
+	select {
+	case <-w.done:
+		w.cancel()
+		return w.conn, w.hello, w.err, true
+	case <-ctx.Done():
+		w.discard()
+		return nil, Response{}, ctx.Err(), true
+	}
+}
+
 // Observe eagerly opens the API Server's sole read-only session. The owner
 // must call the returned close function. Closing it leaves this shared
 // Client's independent calls usable (notably the test daemon's cleanup).
@@ -299,7 +400,10 @@ func (o *observation) connect(ctx context.Context, c *Client) (net.Conn, int, er
 	stop := context.AfterFunc(o.ctx, cancel)
 	defer stop()
 	defer cancel()
-	conn, hello, err := c.dialDaemonContext(dialCtx)
+	conn, hello, err, usedWarm := c.takeWarm(dialCtx, socket)
+	if !usedWarm {
+		conn, hello, err = c.dialDaemonContext(dialCtx)
+	}
 	if err != nil {
 		return nil, 0, err
 	}

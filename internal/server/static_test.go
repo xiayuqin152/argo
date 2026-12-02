@@ -212,7 +212,7 @@ func TestTheEmbeddedPageBinds(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := string(s.files["/index.html"].data)
-	_, imports := importMap(t, page)
+	rawMap, imports := importMap(t, page)
 	hashed := 0
 	for p, f := range s.files {
 		if !hashedPath(p) {
@@ -228,6 +228,80 @@ func TestTheEmbeddedPageBinds(t *testing.T) {
 	}
 	if hashed < 100 || len(imports) != hashed {
 		t.Errorf("%d hashed files, %d import map entries", hashed, len(imports))
+	}
+	// Bundled /css/boot.css replaces the unconditional head stylesheets while
+	// keeping every individual CSS file in s.files and the import map.
+	bootCSS := s.files["/css/boot.css"]
+	if bootCSS == nil || bootCSS.hash == "" || imports["/css/boot.css"] != "/css/boot.css?v="+bootCSS.hash {
+		t.Fatalf("missing or unbound /css/boot.css: %+v", bootCSS)
+	}
+	wantBootCSSLink := `<link rel="stylesheet" href="` + imports["/css/boot.css"] + `">`
+	if !strings.Contains(page, wantBootCSSLink) {
+		t.Errorf("page lacks bundled stylesheet %s", wantBootCSSLink)
+	}
+	if strings.Contains(page, `<link rel="stylesheet" href="/css/app.css`) {
+		t.Errorf("page still includes individual /css/app.css link alongside boot.css")
+	}
+	if s.files["/css/app.css"] == nil || imports["/css/app.css"] == "" {
+		t.Errorf("individual /css/app.css must remain in s.files and import map")
+	}
+	// appearance-boot.js is inlined before stylesheets with dual CSP sha256 hashes.
+	if strings.Contains(page, `src="/js/appearance-boot.js`) {
+		t.Errorf("page still references appearance-boot.js externally")
+	}
+	bootSrc := strings.ReplaceAll(strings.ReplaceAll(string(s.files["/js/appearance-boot.js"].data), "\r\n", "\n"), "\r", "\n")
+	inlineBoot := "<script>" + bootSrc + "</script>"
+	bootPos := strings.Index(page, inlineBoot)
+	cssPos := strings.Index(page, `rel="stylesheet"`)
+	if bootPos < 0 {
+		t.Errorf("page lacks inlined appearance-boot.js script")
+	} else if cssPos >= 0 && bootPos > cssPos {
+		t.Errorf("inlined appearance-boot.js must appear before stylesheets")
+	}
+	bootSum := sha256.Sum256([]byte(bootSrc))
+	mapSum := sha256.Sum256([]byte(rawMap))
+	wantScriptSrc := "'sha256-" + base64.StdEncoding.EncodeToString(bootSum[:]) + "' 'sha256-" + base64.StdEncoding.EncodeToString(mapSum[:]) + "'"
+	if got := s.files["/index.html"].scriptSrc; got != wantScriptSrc {
+		t.Errorf("page scriptSrc = %q, want %q", got, wantScriptSrc)
+	}
+	// Font preload carries its hashed URL.
+	wantFontPreload := `<link rel="preload" href="` + imports["/vendor/fonts/Geist-Variable.woff2"] + `" as="font" type="font/woff2" crossorigin>`
+	if !strings.Contains(page, wantFontPreload) {
+		t.Errorf("page lacks hashed font preload %s", wantFontPreload)
+	}
+	// ES modulepreload links start with /js/main.js, omit crossorigin, appear
+	// after stylesheets and importmap, and exclude lazy/classic scripts.
+	if len(s.modulePreloads) < 50 || s.modulePreloads[0] != "/js/main.js" {
+		t.Errorf("unexpected modulePreloads: len=%d first=%q", len(s.modulePreloads), func() string {
+			if len(s.modulePreloads) > 0 {
+				return s.modulePreloads[0]
+			}
+			return ""
+		}())
+	}
+	mainPreload := `<link rel="modulepreload" href="` + imports["/js/main.js"] + `">`
+	preloadPos := strings.Index(page, mainPreload)
+	mapPos := strings.Index(page, `<script type="importmap">`)
+	if preloadPos < 0 {
+		t.Errorf("page lacks modulepreload for /js/main.js")
+	} else {
+		if preloadPos < cssPos {
+			t.Errorf("modulepreload must appear after stylesheets")
+		}
+		if preloadPos < mapPos {
+			t.Errorf("modulepreload must appear after importmap")
+		}
+	}
+	for _, m := range regexp.MustCompile(`<link rel="modulepreload"[^>]*>`).FindAllString(page, -1) {
+		if strings.Contains(m, "crossorigin") {
+			t.Errorf("modulepreload must not set crossorigin: %s", m)
+		}
+		if strings.Contains(m, "rich-markdown.mjs") {
+			t.Errorf("lazy rich-markdown.mjs must not be modulepreloaded: %s", m)
+		}
+		if strings.Contains(m, "appearance-boot.js") {
+			t.Errorf("classic appearance-boot.js must not be modulepreloaded: %s", m)
+		}
 	}
 	// CSS assets must carry their actual content hash and be downloadable at
 	// that URL. The server binds bundled fonts/images before hashing the CSS.
@@ -283,8 +357,8 @@ func TestAcceptsGzip(t *testing.T) {
 	}
 }
 
-// S3: the embedded tree is gzipped once at startup and served by
-// Accept-Encoding, without changing the hashed URLs, the ETag rules or CSP.
+// S3: compressible embedded files are gzipped lazily on the first gzip request
+// and served by Accept-Encoding, without changing hashed URLs, ETag rules or CSP.
 func TestStaticIsServedGzipped(t *testing.T) {
 	body := strings.Repeat("export const value = 'compress me';\n", 200)
 	files := fstest.MapFS{
@@ -296,12 +370,12 @@ func TestStaticIsServedGzipped(t *testing.T) {
 	}
 	s := loadFrom(t, files)
 	f := s.files["/js/app.js"]
-	if len(f.gz) == 0 || f.gzEtag == "" || f.gzEtag == f.etag {
-		t.Fatalf("no distinct gzip representation: %d bytes, etag %q/%q", len(f.gz), f.etag, f.gzEtag)
+	if f.gz != nil || f.gzEtag != "" {
+		t.Fatalf("lazy gzip: expected f.gz == nil at startup, got %d bytes", len(f.gz))
 	}
 	url := "/js/app.js?v=" + f.hash
-	getAs := func(method string, header http.Header) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(method, url, nil)
+	getPath := func(method, target string, header http.Header) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, target, nil)
 		r.Host = "127.0.0.1:1"
 		for k, v := range header {
 			r.Header[k] = v
@@ -310,11 +384,34 @@ func TestStaticIsServedGzipped(t *testing.T) {
 		s.ServeHTTP(w, r)
 		return w
 	}
+	getAs := func(method string, header http.Header) *httptest.ResponseRecorder {
+		return getPath(method, url, header)
+	}
 	get := func(header http.Header) *httptest.ResponseRecorder { return getAs(http.MethodGet, header) }
 
+	// Identity request before any gzip request must vary on Accept-Encoding
+	// without triggering compression.
+	identity := get(nil)
+	if identity.Header().Get("Content-Length") != strconv.Itoa(len(body)) {
+		t.Errorf("identity Content-Length = %q, want %d", identity.Header().Get("Content-Length"), len(body))
+	}
+	if identity.Header().Get("Content-Encoding") != "" || identity.Header().Get("ETag") != f.etag || identity.Body.String() != body {
+		t.Errorf("identity response: encoding %q etag %q", identity.Header().Get("Content-Encoding"), identity.Header().Get("ETag"))
+	}
+	if identity.Header().Get("Vary") != "Accept-Encoding" {
+		t.Errorf("identity response must vary too: %q", identity.Header().Get("Vary"))
+	}
+	if f.gz != nil || f.gzEtag != "" {
+		t.Fatalf("identity request unexpectedly triggered gzip compression")
+	}
+
+	// First gzip request populates f.gz lazily.
 	gz := get(http.Header{"Accept-Encoding": {"gzip, deflate"}})
 	if gz.Code != http.StatusOK || gz.Header().Get("Content-Encoding") != "gzip" {
 		t.Fatalf("gzip request: %d %q", gz.Code, gz.Header().Get("Content-Encoding"))
+	}
+	if len(f.gz) == 0 || f.gzEtag == "" || f.gzEtag == f.etag {
+		t.Fatalf("no distinct gzip representation after gzip request: %d bytes, etag %q/%q", len(f.gz), f.etag, f.gzEtag)
 	}
 	if gz.Header().Get("Vary") != "Accept-Encoding" {
 		t.Errorf("gzip response must vary on Accept-Encoding: %q", gz.Header().Get("Vary"))
@@ -323,7 +420,7 @@ func TestStaticIsServedGzipped(t *testing.T) {
 		t.Errorf("gzip validator: etag %q, want %q", gz.Header().Get("ETag"), f.gzEtag)
 	}
 	if gz.Body.Len() != len(f.gz) {
-		t.Errorf("gzip body is %d bytes, want the precompressed %d", gz.Body.Len(), len(f.gz))
+		t.Errorf("gzip body is %d bytes, want the compressed %d", gz.Body.Len(), len(f.gz))
 	}
 	// F7: a gzip response must carry its length (HEAD too), even though
 	// ServeContent skips it for encoded responses.
@@ -351,16 +448,6 @@ func TestStaticIsServedGzipped(t *testing.T) {
 		t.Fatalf("gzip body does not decode to the file: %v", err)
 	}
 
-	identity := get(nil)
-	if identity.Header().Get("Content-Length") != strconv.Itoa(len(body)) {
-		t.Errorf("identity Content-Length = %q, want %d", identity.Header().Get("Content-Length"), len(body))
-	}
-	if identity.Header().Get("Content-Encoding") != "" || identity.Header().Get("ETag") != f.etag || identity.Body.String() != body {
-		t.Errorf("identity response: encoding %q etag %q", identity.Header().Get("Content-Encoding"), identity.Header().Get("ETag"))
-	}
-	if identity.Header().Get("Vary") != "Accept-Encoding" {
-		t.Errorf("identity response must vary too: %q", identity.Header().Get("Vary"))
-	}
 	if refused := get(http.Header{"Accept-Encoding": {"gzip;q=0"}}); refused.Header().Get("Content-Encoding") != "" {
 		t.Error("gzip;q=0 was ignored")
 	}
@@ -375,12 +462,86 @@ func TestStaticIsServedGzipped(t *testing.T) {
 		t.Errorf("stale hash with gzip: %d %q", w.Code, w.Header().Get("Content-Encoding"))
 	}
 
-	// Binary kinds are served as-is, with no Vary.
-	woff := get(nil)
-	if s.files["/vendor/font.woff2"].gz != nil {
-		t.Error("a font was compressed")
+	// Binary kinds and tiny files are served as-is, with no Vary.
+	font := s.files["/vendor/font.woff2"]
+	woff := getPath(http.MethodGet, "/vendor/font.woff2?v="+font.hash, http.Header{"Accept-Encoding": {"gzip"}})
+	if woff.Header().Get("Vary") != "" || woff.Header().Get("Content-Encoding") != "" || font.gz != nil {
+		t.Errorf("a font must not be compressed or vary: vary=%q ce=%q gz=%d", woff.Header().Get("Vary"), woff.Header().Get("Content-Encoding"), len(font.gz))
 	}
-	_ = woff
+	small := s.files["/css/app.css"]
+	smallRes := getPath(http.MethodGet, "/css/app.css?v="+small.hash, http.Header{"Accept-Encoding": {"gzip"}})
+	if smallRes.Header().Get("Vary") != "" || smallRes.Header().Get("Content-Encoding") != "" || small.gz != nil {
+		t.Errorf("small file (<512B) must not vary or compress: vary=%q ce=%q", smallRes.Header().Get("Vary"), smallRes.Header().Get("Content-Encoding"))
+	}
+}
+
+func TestStaticConcurrentLazyGzip(t *testing.T) {
+	body := strings.Repeat("export const concurrent = 'gzip-race-check';\n", 200)
+	s := loadFrom(t, fstest.MapFS{
+		"index.html":  {Data: []byte(testPageWithHead + strings.Repeat("<!--pad-->", 80))},
+		"favicon.svg": {Data: []byte("<svg/>")},
+		"js/app.js":   {Data: []byte(body)},
+		"css/app.css": {Data: []byte("body{}")},
+	})
+	jsURL := "/js/app.js?v=" + s.files["/js/app.js"].hash
+	const goroutines = 16
+	const iters = 20
+	var wg sync.WaitGroup
+	errCh := make(chan error, goroutines*iters)
+	for g := 0; g < goroutines; g++ {
+		g := g
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				target := jsURL
+				if (g+i)%2 == 0 {
+					target = "/"
+				}
+				r := httptest.NewRequest(http.MethodGet, target, nil)
+				r.Host = "127.0.0.1:1"
+				wantGzip := (g+i)%3 != 0
+				if wantGzip {
+					r.Header.Set("Accept-Encoding", "gzip")
+				}
+				w := httptest.NewRecorder()
+				s.ServeHTTP(w, r)
+				if w.Code != http.StatusOK {
+					errCh <- fmt.Errorf("%s status %d", target, w.Code)
+					return
+				}
+				if wantGzip {
+					if w.Header().Get("Content-Encoding") != "gzip" {
+						errCh <- fmt.Errorf("%s missing gzip header", target)
+						return
+					}
+					zr, err := gzip.NewReader(w.Body)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					dec, err := io.ReadAll(zr)
+					zr.Close()
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if target == jsURL && string(dec) != body {
+						errCh <- fmt.Errorf("decoded js body mismatch")
+						return
+					}
+				} else if target == jsURL && w.Body.String() != body {
+					errCh <- fmt.Errorf("identity js body mismatch")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
 }
 
 // BenchmarkLoadStatic measures startup work: reading the embedded tree, hashing
@@ -569,7 +730,7 @@ func TestSetExtensionWebConcurrentServeHTTP(t *testing.T) {
 		t.Fatal("cssBound was cleared")
 	}
 	cssAfter := e.s.static.files["/css/app.css"]
-	if cssAfter.etag != cssBefore.etag || string(cssAfter.data) != string(cssBefore.data) {
+	if cssAfter != cssBefore || cssAfter.etag != cssBefore.etag || string(cssAfter.data) != string(cssBefore.data) {
 		t.Fatal("setExtensions unexpectedly modified bound CSS")
 	}
 }
@@ -647,6 +808,156 @@ func TestStaticSetExtensionWebErrorRollback(t *testing.T) {
 	}
 	if _, ok := e.s.pageBoot()["extensions"]; ok {
 		t.Fatalf("after clear: pageBoot still has extensions: %v", e.s.pageBoot()["extensions"])
+	}
+}
+
+func TestStaticSetExtensionWebNoOpAndClear(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWithHeadPage(t)
+	initialPage := e.s.static.files["/index.html"]
+
+	// Calling with nil/empty when already empty is a no-op (keeps pointer).
+	if err := e.s.SetExtensionWeb(nil, nil, nil); err != nil {
+		t.Fatalf("initial empty SetExtensionWeb: %v", err)
+	}
+	if e.s.static.files["/index.html"] != initialPage {
+		t.Fatal("empty no-op SetExtensionWeb unexpectedly rebound /index.html")
+	}
+
+	imports := map[string]string{"/ext/a.js": "/ext/a.js?v=1"}
+	styles := []ExtWebStyle{{Href: "/ext/a.css"}}
+	boot := []ExtBootEntry{{ID: "a", Entry: "/ext/a.js"}}
+	if err := e.s.SetExtensionWeb(imports, styles, boot); err != nil {
+		t.Fatalf("SetExtensionWeb(a): %v", err)
+	}
+	pageWithExt := e.s.static.files["/index.html"]
+	if pageWithExt == initialPage {
+		t.Fatal("SetExtensionWeb(a) did not publish a new /index.html")
+	}
+
+	// Identical inputs short-circuit without rebinding.
+	if err := e.s.SetExtensionWeb(
+		map[string]string{"/ext/a.js": "/ext/a.js?v=1"},
+		[]ExtWebStyle{{Href: "/ext/a.css"}},
+		[]ExtBootEntry{{ID: "a", Entry: "/ext/a.js"}},
+	); err != nil {
+		t.Fatalf("identical SetExtensionWeb: %v", err)
+	}
+	if e.s.static.files["/index.html"] != pageWithExt {
+		t.Fatal("identical SetExtensionWeb unexpectedly rebound /index.html")
+	}
+
+	// Clearing after non-empty extensions must NOT short-circuit.
+	if err := e.s.SetExtensionWeb(nil, nil, nil); err != nil {
+		t.Fatalf("clear SetExtensionWeb: %v", err)
+	}
+	pageCleared := e.s.static.files["/index.html"]
+	if pageCleared == pageWithExt {
+		t.Fatal("SetExtensionWeb(nil, nil, nil) failed to clear extensions")
+	}
+	if strings.Contains(string(pageCleared.data), "/ext/a.") {
+		t.Fatalf("cleared /index.html still contains extension references")
+	}
+}
+
+func TestParseStaticJSImportsAndModulePreload(t *testing.T) {
+	src := `
+// import './commented.js';
+/* export * from './block-commented.js'; */
+import './bare.js';
+import def from "./default.js";
+import * as ns from './ns.js';
+import {
+  a,
+  // from './fake-inside-import.js'
+  b as c,
+} from './multiline.js';
+import d, { e } from './mixed.js';
+import{min1 as m1}from"./min1.mjs";import*as m2 from'./min2.mjs';
+export * from './reexport-all.js';
+export * as rens from './reexport-ns.js';
+export { x, y as z } from './reexport-named.js';
+export { localOnly }
+import './after-asi.js';
+
+const tpl = ` + "`import './in-template.js'; ${(() => { const o = { a: 1 }; return o.a; })()} export * from './in-template-tail.js';`" + `;
+const str = "import './in-string.js'";
+const re = /import '\/in-regex.js'["` + "`" + `]/g;
+const div = (10) / (2) / 5;
+const meta = import.meta.url;
+const obj = { import: 1 };
+obj.import('./method-call.js');
+function lazy() { return import('./dynamic.js'); }
+import('./top-dynamic.js');
+export const v = 1;
+export default function () {}
+`
+	got := parseStaticJSImports([]byte(src))
+	want := []string{
+		"./bare.js",
+		"./default.js",
+		"./ns.js",
+		"./multiline.js",
+		"./mixed.js",
+		"./min1.mjs",
+		"./min2.mjs",
+		"./reexport-all.js",
+		"./reexport-ns.js",
+		"./reexport-named.js",
+		"./after-asi.js",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("parseStaticJSImports mismatch:\n got: %v\nwant: %v", got, want)
+	}
+
+	// Verify BFS order, relative/root resolution, lazy exclusion, and HTML emission.
+	pageHTML := `<!doctype html><head><title>Test</title>
+<script src="/js/appearance-boot.js"></script>
+<!--loom:boot-->
+<!--loom:importmap-->
+<link rel="stylesheet" href="/css/a.css">
+<link rel="stylesheet" href="/css/b.css">
+</head><body><script type="module" src="/js/main.js"></script></body>`
+	s := loadFrom(t, fstest.MapFS{
+		"index.html":          {Data: []byte(pageHTML)},
+		"css/a.css":           {Data: []byte("body{color:red}")},
+		"css/b.css":           {Data: []byte("p{margin:0}")},
+		"js/appearance-boot.js": {Data: []byte("console.log('boot');\r\n")},
+		"js/main.js":          {Data: []byte("import './sub/b.js';\nimport '/vendor/v.mjs';\nconst lazy = () => import('./lazy.js');\n")},
+		"js/sub/b.js":         {Data: []byte("export * from '../c.js';\n")},
+		"js/c.js":             {Data: []byte("export const c = 1;\n")},
+		"js/lazy.js":          {Data: []byte("export const lazy = 1;\n")},
+		"vendor/v.mjs":        {Data: []byte("export const v = 1;\n")},
+	})
+	wantOrder := []string{"/js/main.js", "/js/sub/b.js", "/vendor/v.mjs", "/js/c.js"}
+	if !slices.Equal(s.modulePreloads, wantOrder) {
+		t.Fatalf("modulePreloads = %v, want %v", s.modulePreloads, wantOrder)
+	}
+	out := string(s.files["/index.html"].data)
+	for _, p := range wantOrder {
+		wantTag := `<link rel="modulepreload" href="` + p + `?v=` + s.files[p].hash + `">`
+		if !strings.Contains(out, wantTag) {
+			t.Errorf("page missing %s", wantTag)
+		}
+	}
+	if strings.Contains(out, `modulepreload" href="/js/lazy.js`) {
+		t.Errorf("dynamic import /js/lazy.js must not be modulepreloaded")
+	}
+	if strings.Contains(out, `modulepreload" href="/js/appearance-boot.js`) {
+		t.Errorf("classic script /js/appearance-boot.js must not be modulepreloaded")
+	}
+	// Reject </script inside appearance-boot.js.
+	_, err := loadStatic(fstest.MapFS{
+		"index.html":            {Data: []byte(pageHTML)},
+		"css/a.css":             {Data: []byte("a{}")},
+		"css/b.css":             {Data: []byte("b{}")},
+		"js/appearance-boot.js": {Data: []byte("var x = '</script>';")},
+		"js/main.js":            {Data: []byte("export {};")},
+	})
+	if err == nil {
+		t.Fatal("expected error when appearance-boot.js contains </script")
 	}
 }
 
