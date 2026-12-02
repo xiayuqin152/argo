@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"log"
+	"path/filepath"
 
 	"loom/internal/events"
 	"loom/internal/watch"
@@ -42,11 +43,13 @@ func (f watchFeed) Open(req events.Request, sink events.Sink) (events.Subscripti
 	if err != nil {
 		return nil, feedError(err)
 	}
-	// Track which roots are already continuously watched so we only invalidate
-	// git status cache entries for cold roots that may have missed edits.
+	// Track which roots are already continuously watched with full coverage so
+	// we invalidate git status cache entries for cold, truncated, or errored
+	// roots that may have missed edits.
 	wasWatching := make([]bool, len(roots))
 	for i, root := range roots {
-		wasWatching[i] = s.watches.Watching(root)
+		st := s.watches.Status(filepath.Clean(root))
+		wasWatching[i] = s.watches.Watching(root) && !st.Truncated && st.Error == ""
 	}
 	sub, err := s.watches.SubscribeContext(roots)
 	if err != nil {
@@ -55,13 +58,15 @@ func (f watchFeed) Open(req events.Request, sink events.Sink) (events.Subscripti
 	}
 	var cold []string
 	for i, root := range roots {
-		if !wasWatching[i] || !s.watches.Watching(root) {
+		st := s.watches.Status(filepath.Clean(root))
+		if !wasWatching[i] || !s.watches.Watching(root) || st.Truncated || st.Error != "" {
 			cold = append(cold, root)
 		}
 	}
-	// Edits made while no client watched a root produced no event. Drop cached
-	// git status only for newly watched roots so unrelated continuously watched
-	// repositories keep their cached status and parsed config upstreams.
+	// Edits made while no client watched a root, or under directories left
+	// unwatched when recursive watch coverage is truncated or errored, produced
+	// no event. Drop cached git status for those roots while keeping unrelated
+	// fully watched repositories intact.
 	s.gitCache.invalidateRoots(cold)
 	for _, root := range roots {
 		s.index.Refresh(root)

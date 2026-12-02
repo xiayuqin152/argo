@@ -192,12 +192,14 @@ func WorktreeIndex(ctx context.Context, repo string, maxFileSize int64) (index s
 	}
 	s := &Service{maxFileSize: maxFileSize, gitTimeout: time.Minute, now: time.Now}
 	var gitDir string
-	if canon := paths.Canonical(repo); canon != "" {
-		if top := gitx.WorkTreeOf(canon); top != "" {
-			dotgit := filepath.Join(top, ".git")
-			if canon != dotgit && !strings.HasPrefix(canon, dotgit+string(filepath.Separator)) {
-				if gd, common, ok := gitx.Dirs(top); ok && gitx.IsGitDir(gd, common) {
-					gitDir = gd
+	if info, err := os.Stat(repo); err == nil && info.IsDir() {
+		if canon := paths.Canonical(repo); canon != "" {
+			if top := gitx.WorkTreeOf(canon); top != "" {
+				dotgit := filepath.Join(top, ".git")
+				if canon != dotgit && !strings.HasPrefix(canon, dotgit+string(filepath.Separator)) {
+					if gd, common, ok := gitx.Dirs(top); ok && gitx.IsGitDir(gd, common) {
+						gitDir = gd
+					}
 				}
 			}
 		}

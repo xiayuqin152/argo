@@ -184,8 +184,15 @@ func changedHunksBatch(ctx context.Context, repo string, env []string, commit st
 		chunk := paths[start:end]
 		start = end
 
-		args := make([]string, 0, 11+len(chunk))
-		args = append(args, "-c", "core.quotepath=off", "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", commit, "--")
+		args := make([]string, 0, 17+len(chunk))
+		args = append(args,
+			"-c", "core.quotepath=off",
+			"-c", "diff.noprefix=false",
+			"-c", "diff.mnemonicPrefix=false",
+			"diff",
+			"--src-prefix=a/", "--dst-prefix=b/",
+			"--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", commit, "--",
+		)
 		args = append(args, chunk...)
 		out, err := gitEnv(ctx, repo, env, args...)
 		if err != nil {

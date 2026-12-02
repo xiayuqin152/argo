@@ -467,6 +467,11 @@ func cloneFileRaw(f file) file {
 		}
 		f.Groups = groups
 	}
+	if f.PinnedProjects != nil {
+		pinned := make([]string, len(f.PinnedProjects))
+		copy(pinned, f.PinnedProjects)
+		f.PinnedProjects = pinned
+	}
 	if f.PinnedWorkspaces != nil {
 		pinned := make([]string, len(f.PinnedWorkspaces))
 		copy(pinned, f.PinnedWorkspaces)

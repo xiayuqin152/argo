@@ -142,14 +142,16 @@ func (s *Service) snapshotWith(ctx context.Context, repo string, allowBusy, copy
 		return snap, err
 	}
 	var top, gitDir, commonDir string
-	if canon := paths.Canonical(repo); canon != "" {
-		if wt := gitx.WorkTreeOf(canon); wt != "" {
-			dotgit := filepath.Join(wt, ".git")
-			if canon != dotgit && !strings.HasPrefix(canon, dotgit+string(filepath.Separator)) {
-				if gd, cd, ok := gitx.Dirs(wt); ok && gitx.IsGitDir(gd, cd) {
-					top = filepath.Clean(wt)
-					gitDir = filepath.Clean(paths.Canonical(gd))
-					commonDir = filepath.Clean(paths.Canonical(cd))
+	if info, err := os.Stat(repo); err == nil && info.IsDir() {
+		if canon := paths.Canonical(repo); canon != "" {
+			if wt := gitx.WorkTreeOf(canon); wt != "" {
+				dotgit := filepath.Join(wt, ".git")
+				if canon != dotgit && !strings.HasPrefix(canon, dotgit+string(filepath.Separator)) {
+					if gd, cd, ok := gitx.Dirs(wt); ok && gitx.IsGitDir(gd, cd) {
+						top = filepath.Clean(wt)
+						gitDir = filepath.Clean(paths.Canonical(gd))
+						commonDir = filepath.Clean(paths.Canonical(cd))
+					}
 				}
 			}
 		}

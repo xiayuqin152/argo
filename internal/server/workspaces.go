@@ -153,6 +153,7 @@ type gitHeadEntry struct {
 // invalidated on watch OnGit and linked-worktree refreshes.
 type gitHeadCache struct {
 	mu      sync.Mutex
+	gen     uint64
 	entries map[string]gitHeadEntry
 }
 
@@ -165,6 +166,7 @@ func (c *gitHeadCache) invalidate(root string) {
 		return
 	}
 	c.mu.Lock()
+	c.gen++
 	delete(c.entries, root)
 	delete(c.entries, filepath.Clean(root))
 	c.mu.Unlock()
@@ -175,8 +177,49 @@ func (c *gitHeadCache) invalidateAll() {
 		return
 	}
 	c.mu.Lock()
+	c.gen++
 	clear(c.entries)
 	c.mu.Unlock()
+}
+
+type gitHeadProbe struct {
+	gitDir      string
+	dotGitIsDir bool
+	dotGitStamp fileStamp
+	headStamp   fileStamp
+	hasGit      bool
+	missing     bool
+	dirStamp    fileStamp
+}
+
+func probeGitHeadStamp(p string) gitHeadProbe {
+	dotGit := filepath.Join(p, ".git")
+	if fi, err := os.Lstat(dotGit); err == nil {
+		if fi.IsDir() {
+			hs := statStamp(filepath.Join(dotGit, "HEAD"))
+			if hs.ok {
+				return gitHeadProbe{gitDir: dotGit, dotGitIsDir: true, headStamp: hs, hasGit: true}
+			}
+			return gitHeadProbe{}
+		}
+		if fi.Mode().IsRegular() {
+			ds := statStamp(dotGit)
+			if gitDir, _, ok := gitx.Dirs(p); ok {
+				hs := statStamp(filepath.Join(gitDir, "HEAD"))
+				if ds.ok && hs.ok {
+					return gitHeadProbe{gitDir: gitDir, dotGitIsDir: false, dotGitStamp: ds, headStamp: hs, hasGit: true}
+				}
+			}
+			return gitHeadProbe{}
+		}
+	}
+	if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
+		return gitHeadProbe{missing: true}
+	}
+	if ds := statAnyStamp(p); ds.ok && !statAnyStamp(dotGit).ok {
+		return gitHeadProbe{dirStamp: ds}
+	}
+	return gitHeadProbe{}
 }
 
 func (c *gitHeadCache) lookup(paths []string) (map[string]discover.GitHead, map[string]bool) {
@@ -197,6 +240,7 @@ func (c *gitHeadCache) lookup(paths []string) (map[string]discover.GitHead, map[
 	for i, p := range paths {
 		snap[i], found[i] = c.entries[p]
 	}
+	gen := c.gen
 	c.mu.Unlock()
 
 	for i, p := range paths {
@@ -239,27 +283,25 @@ func (c *gitHeadCache) lookup(paths []string) (map[string]discover.GitHead, map[
 		return heads, missing
 	}
 
+	pre := make([]gitHeadProbe, len(missed))
+	for i, p := range missed {
+		pre[i] = probeGitHeadStamp(p)
+	}
 	freshHeads := workspaceGitInfo(missed)
 	freshMissing := missingPaths(missed, freshHeads)
 	updates := make(map[string]gitHeadEntry, len(missed))
-	for _, p := range missed {
+	for i, p := range missed {
+		post := probeGitHeadStamp(p)
 		if h, ok := freshHeads[p]; ok {
 			heads[p] = h
-			dotGit := filepath.Join(p, ".git")
-			if fi, err := os.Lstat(dotGit); err == nil {
-				if fi.IsDir() {
-					hs := statStamp(filepath.Join(dotGit, "HEAD"))
-					if hs.ok {
-						updates[p] = gitHeadEntry{gitDir: dotGit, dotGitIsDir: true, headStamp: hs, head: h, hasHead: true}
-					}
-				} else if fi.Mode().IsRegular() {
-					if gitDir, _, ok := gitx.Dirs(p); ok {
-						ds := statStamp(dotGit)
-						hs := statStamp(filepath.Join(gitDir, "HEAD"))
-						if ds.ok && hs.ok {
-							updates[p] = gitHeadEntry{gitDir: gitDir, dotGitIsDir: false, dotGitStamp: ds, headStamp: hs, head: h, hasHead: true}
-						}
-					}
+			if pre[i].hasGit && post == pre[i] {
+				updates[p] = gitHeadEntry{
+					gitDir:      post.gitDir,
+					dotGitIsDir: post.dotGitIsDir,
+					dotGitStamp: post.dotGitStamp,
+					headStamp:   post.headStamp,
+					head:        h,
+					hasHead:     true,
 				}
 			}
 			continue
@@ -269,19 +311,26 @@ func (c *gitHeadCache) lookup(paths []string) (map[string]discover.GitHead, map[
 				missing = map[string]bool{}
 			}
 			missing[p] = true
-			updates[p] = gitHeadEntry{missing: true}
+			if pre[i].missing && post.missing {
+				updates[p] = gitHeadEntry{missing: true}
+			}
 			continue
 		}
-		if ds := statAnyStamp(p); ds.ok && !statAnyStamp(filepath.Join(p, ".git")).ok {
-			updates[p] = gitHeadEntry{dirStamp: ds}
+		if !pre[i].hasGit && !pre[i].missing && pre[i].dirStamp.ok && post == pre[i] {
+			updates[p] = gitHeadEntry{dirStamp: post.dirStamp}
 		}
 	}
-	c.mu.Lock()
-	if c.entries == nil || len(c.entries)+len(updates) > maxGitHeadCache {
-		c.entries = make(map[string]gitHeadEntry, len(updates))
+	if len(updates) == 0 {
+		return heads, missing
 	}
-	for p, ent := range updates {
-		c.entries[p] = ent
+	c.mu.Lock()
+	if c.gen == gen {
+		if c.entries == nil || len(c.entries)+len(updates) > maxGitHeadCache {
+			c.entries = make(map[string]gitHeadEntry, len(updates))
+		}
+		for p, ent := range updates {
+			c.entries[p] = ent
+		}
 	}
 	c.mu.Unlock()
 	return heads, missing

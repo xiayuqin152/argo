@@ -138,9 +138,45 @@ type notesFile struct {
 
 var notesTextGen atomic.Uint64
 
+// openNotes lists the Notes stores opened in this process: the purge of
+// internal data rewrites notes/<key>.json holding the lock of every store on
+// its directory, so none of their read-modify-writes interleaves with it
+// (BG212-02) and their cached entries are invalidated under lock.
+var openNotes struct {
+	mu     sync.Mutex
+	stores []*Notes
+}
+
 func init() {
 	statefile.OnTextRewritten(func() {
 		notesTextGen.Add(1)
+	})
+	statefile.LockText(notesKind.Name, func(path string, fn func() error) error {
+		dir := filepath.Clean(filepath.Dir(path))
+		key, isNoteFile := strings.CutSuffix(filepath.Base(path), ".json")
+		openNotes.mu.Lock()
+		var held []*Notes
+		for _, n := range openNotes.stores {
+			if filepath.Clean(n.dir) == dir {
+				held = append(held, n)
+			}
+		}
+		openNotes.mu.Unlock()
+		for _, n := range held {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+		}
+		defer func() {
+			for _, n := range held {
+				if isNoteFile {
+					delete(n.cache, key)
+				} else {
+					clear(n.cache)
+				}
+			}
+			notesTextGen.Add(1)
+		}()
+		return fn()
 	})
 }
 
@@ -158,13 +194,21 @@ type Notes struct {
 	cache map[string]cachedNotesFile
 }
 
+func openNotesAt(dir string) *Notes {
+	n := &Notes{dir: filepath.Clean(dir), now: time.Now}
+	openNotes.mu.Lock()
+	openNotes.stores = append(openNotes.stores, n)
+	openNotes.mu.Unlock()
+	return n
+}
+
 // OpenNotes uses $XDG_STATE_HOME/loom/notes.
 func OpenNotes() (*Notes, error) {
 	dir, err := paths.StateDir()
 	if err != nil {
 		return nil, err
 	}
-	return &Notes{dir: filepath.Join(dir, "notes"), now: time.Now}, nil
+	return openNotesAt(filepath.Join(dir, "notes")), nil
 }
 
 // RepoKey names a repository's notes file: 16 hex of sha256(top level).
@@ -267,7 +311,7 @@ func (n *Notes) readView(key string) (notesFile, error) {
 		delete(n.cache, key)
 		return notesFile{}, nil
 	}
-	if statErr == nil && n.cache != nil {
+	if statErr == nil && info.Mode().IsRegular() && n.cache != nil {
 		if e, ok := n.cache[key]; ok && e.gen == gen && sameNotesFile(e.info, info) {
 			return e.doc, nil
 		}
@@ -283,11 +327,15 @@ func (n *Notes) readView(key string) (notesFile, error) {
 		_, err = notesKind.Reject(path, doc, err)
 		return notesFile{}, err
 	}
-	if after, err := os.Stat(path); err == nil {
-		if n.cache == nil {
-			n.cache = map[string]cachedNotesFile{}
+	if statErr == nil && info.Mode().IsRegular() && doc.From == notesKind.Current && !doc.ReadOnly && doc.Warning == nil {
+		if after, err := os.Stat(path); err == nil && sameNotesFile(info, after) && notesTextGen.Load() == gen {
+			if n.cache == nil {
+				n.cache = map[string]cachedNotesFile{}
+			}
+			n.cache[key] = cachedNotesFile{info: info, gen: gen, doc: f}
+		} else {
+			delete(n.cache, key)
 		}
-		n.cache[key] = cachedNotesFile{info: after, gen: notesTextGen.Load(), doc: f}
 	} else {
 		delete(n.cache, key)
 	}
@@ -323,14 +371,15 @@ func (n *Notes) write(key string, f notesFile) error {
 	if old, err := os.ReadFile(path); err == nil && bytes.Equal(bytes.TrimRight(old, "\n"), b) {
 		return nil
 	}
+	gen := notesTextGen.Load()
 	if err := notesKind.WriteRaw(path, b); err != nil {
 		return err
 	}
-	if after, err := os.Stat(path); err == nil {
+	if after, err := os.Stat(path); err == nil && after.Mode().IsRegular() && after.Size() == int64(len(b)+1) && notesTextGen.Load() == gen {
 		if n.cache == nil {
 			n.cache = map[string]cachedNotesFile{}
 		}
-		n.cache[key] = cachedNotesFile{info: after, gen: notesTextGen.Load(), doc: cloneNotesFile(f)}
+		n.cache[key] = cachedNotesFile{info: after, gen: gen, doc: cloneNotesFile(f)}
 	}
 	return nil
 }

@@ -484,3 +484,68 @@ func TestHttpFilesAgentReusesWorktreeIndexOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchedChangedHunksIgnoresMnemonicAndNoPrefixGitConfig(t *testing.T) {
+	cases := []struct {
+		name   string
+		config [][2]string
+	}{
+		{name: "mnemonicPrefix", config: [][2]string{{"diff.mnemonicPrefix", "true"}}},
+		{name: "noprefix", config: [][2]string{{"diff.noprefix", "true"}}},
+		{name: "both", config: [][2]string{{"diff.mnemonicPrefix", "true"}, {"diff.noprefix", "true"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t)
+			files := []string{"first.go", "second.go", "untouched.go"}
+			for _, f := range files {
+				write(t, filepath.Join(e.repo, f), numbered(6, nil))
+			}
+			run(t, e.repo, "add", "first.go", "second.go", "untouched.go")
+			run(t, e.repo, "commit", "-qm", "prefix-test")
+			for _, kv := range tc.config {
+				run(t, e.repo, "config", kv[0], kv[1])
+			}
+
+			ids := map[string]string{}
+			var allIDs []string
+			for _, f := range files {
+				var n Note
+				if code := e.do(t, "POST", "/api/review/notes", map[string]any{
+					"ws": e.ws.ID, "repo": e.repo, "path": f,
+					"startLine": 3, "endLine": 3, "body": "fix " + f,
+				}, &n); code != http.StatusCreated {
+					t.Fatalf("create note %s: %d", f, code)
+				}
+				ids[f] = n.ID
+				allIDs = append(allIDs, n.ID)
+			}
+			if code := e.do(t, "POST", "/api/review/notes/send", map[string]any{
+				"ws": e.ws.ID, "ids": allIDs, "mode": "fix", "requestId": "prefix-" + tc.name,
+				"to": map[string]any{"run": "run-prefix"},
+			}, nil); code != 200 {
+				t.Fatalf("send: %d", code)
+			}
+			if code := e.do(t, "POST", "/api/review/notes/send/confirm", map[string]any{
+				"ws": e.ws.ID, "requestId": "prefix-" + tc.name,
+			}, nil); code != 200 {
+				t.Fatalf("confirm: %d", code)
+			}
+
+			write(t, filepath.Join(e.repo, "first.go"), numbered(6, map[int]string{3: "line 3 edited"}))
+			write(t, filepath.Join(e.repo, "second.go"), numbered(6, map[int]string{3: "line 3 edited"}))
+
+			var list []Note
+			if code := e.do(t, "GET", "/api/review/notes?"+q("ws", e.ws.ID, "repo", e.repo), nil, &list); code != 200 {
+				t.Fatalf("list: %d", code)
+			}
+			got := map[string]string{}
+			for _, n := range list {
+				got[n.Path] = n.Touched
+			}
+			if got["first.go"] != TouchedYes || got["second.go"] != TouchedYes || got["untouched.go"] != TouchedNo {
+				t.Fatalf("touched under %s = %v, want first=changed second=changed untouched=unchanged", tc.name, got)
+			}
+		})
+	}
+}

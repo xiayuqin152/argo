@@ -336,6 +336,7 @@ func TestStoreCacheConcurrentMutationIsolation(t *testing.T) {
 			},
 		},
 		Groups:           []ProjectGroup{{ID: "g1", Name: "Group1", ProjectIDs: []string{"p1"}}},
+		PinnedProjects:   []string{"p1"},
 		PinnedWorkspaces: []string{"w1"},
 	}
 	raw, err := json.Marshal(doc)
@@ -410,6 +411,7 @@ func TestStoreCacheConcurrentMutationIsolation(t *testing.T) {
 					return
 				}
 				layout.Groups[0].ProjectIDs[0] = "mutated"
+				layout.PinnedProjects[0] = "mutated"
 				layout.PinnedWorkspaces[0] = "mutated"
 			}
 		}()
@@ -441,8 +443,91 @@ func TestStoreCacheConcurrentMutationIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if layout.Groups[0].ProjectIDs[0] != "p1" || layout.PinnedWorkspaces[0] != "w1" {
+	if layout.Groups[0].ProjectIDs[0] != "p1" || layout.PinnedProjects[0] != "p1" || layout.PinnedWorkspaces[0] != "w1" {
 		t.Fatalf("layout cache mutated by caller: %+v", layout)
+	}
+}
+
+func TestDeleteProjectWriteFailurePreservesPinnedProjectsCache(t *testing.T) {
+	// 1. cloneFileRaw must deep-copy PinnedProjects.
+	orig := file{
+		PinnedProjects:   []string{"p1", "p2"},
+		PinnedWorkspaces: []string{"w1"},
+	}
+	cloned := cloneFileRaw(orig)
+	cloned.PinnedProjects[0] = "mutated"
+	if orig.PinnedProjects[0] != "p1" {
+		t.Fatalf("cloneFileRaw aliased PinnedProjects: orig=%v", orig.PinnedProjects)
+	}
+
+	// 2. unpinID must allocate a fresh slice instead of mutating its input backing array.
+	in := []string{"p1", "p2", "p3"}
+	out := unpinID(in, "p1")
+	if len(out) != 2 || out[0] != "p2" || out[1] != "p3" {
+		t.Fatalf("unpinID = %v, want [p2 p3]", out)
+	}
+	if in[0] != "p1" || in[1] != "p2" || in[2] != "p3" {
+		t.Fatalf("unpinID mutated input slice in place: %v", in)
+	}
+	sole := []string{"only"}
+	if got := unpinID(sole, "only"); got != nil || sole[0] != "only" {
+		t.Fatalf("unpinID sole: got=%v sole=%v", got, sole)
+	}
+
+	// 3. Failed DeleteProject write must not corrupt cached PinnedProjects.
+	stateDir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root1 := t.TempDir()
+	root2 := t.TempDir()
+	s := OpenAt(filepath.Join(stateDir, "workspaces.json"))
+	p1, w1, err := s.CreateProject("P1", root1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, _, err := s.CreateProject("P2", root2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(w1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetProjectPinned(p1.ID, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetProjectPinned(p2.ID, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	layout, err := s.ProjectLayout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(layout.PinnedProjects) != 2 || layout.PinnedProjects[0] != p1.ID || layout.PinnedProjects[1] != p2.ID {
+		t.Fatalf("initial PinnedProjects = %v, want [%s %s]", layout.PinnedProjects, p1.ID, p2.ID)
+	}
+	if !s.wsCache.valid {
+		t.Fatal("expected ProjectLayout to populate wsCache")
+	}
+
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0500 does not block root writes")
+	}
+	if err := os.Chmod(stateDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(stateDir, 0o700) })
+
+	if err := s.DeleteProject(p1.ID); err == nil {
+		t.Fatal("DeleteProject into read-only state dir unexpectedly succeeded")
+	}
+	// Subsequent ProjectLayout hits wsCache and must still see [p1, p2].
+	after, err := s.ProjectLayout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.PinnedProjects) != 2 || after.PinnedProjects[0] != p1.ID || after.PinnedProjects[1] != p2.ID {
+		t.Fatalf("PinnedProjects corrupted after failed DeleteProject: got %v, want [%s %s]", after.PinnedProjects, p1.ID, p2.ID)
 	}
 }
 

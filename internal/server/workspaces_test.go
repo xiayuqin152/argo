@@ -880,3 +880,121 @@ func TestWorkspaceMissingPathsEdgeCasesAndNoAliasing(t *testing.T) {
 		t.Fatalf("empty workspace view: %+v", emptyView)
 	}
 }
+
+func TestWorkspaceGitHeadCacheRejectsStaleStoreOnConcurrentCheckoutAndInvalidate(t *testing.T) {
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "repo")
+	write(t, filepath.Join(repo, "README.md"), "hi\n")
+	git(t, repo, "init", "-q", "-b", "main")
+	git(t, repo, "add", ".")
+	git(t, repo, "commit", "-qm", "init")
+
+	wt := filepath.Join(dir, "wt")
+	git(t, repo, "worktree", "add", "-q", "-b", "wt-old", wt)
+
+	cache := newGitHeadCache()
+	origGitInfo := workspaceGitInfo
+	t.Cleanup(func() { workspaceGitInfo = origGitInfo })
+
+	// Case 1: concurrent git checkout + OnGit invalidate(repo) happens after
+	// workspaceGitInfo reads "main" and before lookup acquires c.mu to store.
+	var calls int
+	workspaceGitInfo = func(paths []string) map[string]discover.GitHead {
+		calls++
+		heads := origGitInfo(paths)
+		if calls == 1 {
+			git(t, repo, "checkout", "-qb", "feature")
+			cache.invalidate(repo)
+		}
+		return heads
+	}
+	h1, _ := cache.lookup([]string{repo})
+	if h1[repo].Branch != "main" {
+		t.Fatalf("first in-flight lookup = %q, want main", h1[repo].Branch)
+	}
+	cache.mu.Lock()
+	_, poisoned := cache.entries[repo]
+	cache.mu.Unlock()
+	if poisoned {
+		t.Fatal("stale branch main was pinned into headCache after concurrent checkout + invalidate")
+	}
+	h2, _ := cache.lookup([]string{repo})
+	if h2[repo].Branch != "feature" {
+		t.Fatalf("second lookup = %q, want feature", h2[repo].Branch)
+	}
+	// Third lookup must hit the now-clean cache without calling workspaceGitInfo.
+	callsBefore := calls
+	h3, _ := cache.lookup([]string{repo})
+	if h3[repo].Branch != "feature" || calls != callsBefore {
+		t.Fatalf("third lookup = %q calls=%d (before %d), want cached feature", h3[repo].Branch, calls, callsBefore)
+	}
+
+	// Case 2: concurrent git checkout WITHOUT invalidate (caught by pre != post stamp check).
+	cache.invalidate(repo)
+	switched := false
+	workspaceGitInfo = func(paths []string) map[string]discover.GitHead {
+		heads := origGitInfo(paths)
+		if !switched {
+			switched = true
+			git(t, repo, "checkout", "-qb", "feature2")
+		}
+		return heads
+	}
+	_, _ = cache.lookup([]string{repo})
+	cache.mu.Lock()
+	_, poisonedNoInv := cache.entries[repo]
+	cache.mu.Unlock()
+	if poisonedNoInv {
+		t.Fatal("stale branch was pinned into headCache when HEAD changed between pre and post stat")
+	}
+	h4, _ := cache.lookup([]string{repo})
+	if h4[repo].Branch != "feature2" {
+		t.Fatalf("lookup after unnotified checkout = %q, want feature2", h4[repo].Branch)
+	}
+
+	// Case 3: concurrent invalidate without HEAD stat change (caught by gen check).
+	cache.invalidate(repo)
+	invOnce := false
+	workspaceGitInfo = func(paths []string) map[string]discover.GitHead {
+		if !invOnce {
+			invOnce = true
+			cache.invalidate(repo)
+			return map[string]discover.GitHead{repo: {Branch: "synthetic-stale"}}
+		}
+		return origGitInfo(paths)
+	}
+	_, _ = cache.lookup([]string{repo})
+	cache.mu.Lock()
+	_, poisonedGen := cache.entries[repo]
+	cache.mu.Unlock()
+	if poisonedGen {
+		t.Fatal("stale branch was pinned into headCache despite generation bump")
+	}
+	h5, _ := cache.lookup([]string{repo})
+	if h5[repo].Branch != "feature2" {
+		t.Fatalf("lookup after gen-guarded miss = %q, want feature2", h5[repo].Branch)
+	}
+
+	// Case 4: linked worktree concurrent checkout + invalidate is also guarded.
+	wtSwitched := false
+	workspaceGitInfo = func(paths []string) map[string]discover.GitHead {
+		heads := origGitInfo(paths)
+		if !wtSwitched {
+			wtSwitched = true
+			git(t, wt, "checkout", "-qb", "wt-new")
+			cache.invalidate(wt)
+		}
+		return heads
+	}
+	_, _ = cache.lookup([]string{wt})
+	cache.mu.Lock()
+	_, poisonedWT := cache.entries[wt]
+	cache.mu.Unlock()
+	if poisonedWT {
+		t.Fatal("linked worktree stale branch was pinned into headCache")
+	}
+	hWT, _ := cache.lookup([]string{wt})
+	if hWT[wt].Branch != "wt-new" {
+		t.Fatalf("linked worktree lookup = %q, want wt-new", hWT[wt].Branch)
+	}
+}
