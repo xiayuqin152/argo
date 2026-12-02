@@ -37,15 +37,15 @@ function flatten(value, out = []) {
 }
 
 // Runs the real channels module with only its DOM/network edges replaced.
-function channelsSandbox({ reply, failure = null, deferRender: defer = () => false }) {
+function channelsSandbox({ reply, failure = null, deferRender: defer = () => false, activeHostID = () => 'dev', onFetch = null }) {
   const morphs = [], events = [], commands = {};
   let modalCalls = 0;
   const source = read('channels.js').replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
   const sandbox = {
     h: node, icon: () => node('icon'),
     bus: { on() {}, emit(name) { events.push(name); } }, morph: (view, kids) => morphs.push({ view, kids }),
-    activeHostID: () => 'dev', inNativeShell: () => false,
-    apiFor: () => ({ channels: async () => { if (failure) throw failure; return reply; } }),
+    activeHostID, inNativeShell: () => false,
+    apiFor: (target) => ({ channels: async () => { onFetch?.(target); if (failure) throw failure; return reply; } }),
     channelRows, channelState, channelBytes, channelRefused, channelSummary,
     window: { addEventListener() {} }, document: { visibilityState: 'visible', addEventListener() {} },
     onLinkRecovery() {}, register(id, def) { commands[id] = def; }, modal: async () => { modalCalls++; }, toastError() {}, deferRender: defer,
@@ -183,4 +183,69 @@ test('three faults are named, more are counted without listing every one', () =>
   const rows = ['a', 'b', 'c', 'd'].map((name) => ({ name, state: 'disconnected' }));
   assert.equal(channelSummary({ rows }).faultText, '通道故障：a（Mac 已断开）、b（Mac 已断开）、c（Mac 已断开） 等 4 个');
   assert.equal(portItemModel({ ports: [], channels: channelSummary({ rows }) }).fault, true);
+});
+
+test('channelStatus does not re-enter morphView once initialized and refreshes on host switch', async () => {
+  let host = 'dev-a';
+  const fetches = [];
+  const { sandbox, morphs } = channelsSandbox({
+    reply: { channels: [{ name: 'adb', state: 'ready', bytesIn: 0, bytesOut: 0 }], bridges: [] },
+    activeHostID: () => host,
+    onFetch: (target) => fetches.push(target),
+  });
+  sandbox.channelStatus();
+  sandbox.channelSettings();
+  await tick();
+  const morphsAfterInit = morphs.length;
+  const fetchesAfterInit = fetches.length;
+  // Repeated read-only queries on the same host must not re-morph mounted views.
+  for (let i = 0; i < 6; i++) {
+    const s = sandbox.channelStatus();
+    assert.equal(s.count, 1);
+  }
+  assert.equal(morphs.length, morphsAfterInit, 'channelStatus must not trigger morphView storms');
+  assert.equal(fetches.length, fetchesAfterInit, 'same host does not trigger extra fetches');
+  // Switching activeHostID triggers a refresh for the new host.
+  host = 'dev-b';
+  sandbox.channelStatus();
+  await tick();
+  assert.equal(fetches.at(-1), 'dev-b');
+});
+
+test('ports renderItem memoizes unchanged state and repaints on state change', () => {
+  let summary = channelSummary({ rows: connected(), error: '', local: 0, native: false });
+  const source = read('ports.js');
+  const start = source.indexOf('function renderItem()');
+  const stop = source.indexOf('function hostSignature()', start);
+  let iconCalls = 0, patchCalls = 0, attrCalls = 0;
+  const item = node('button');
+  const origSetAttr = item.setAttribute.bind(item);
+  item.setAttribute = (k, v) => { attrCalls++; origSetAttr(k, v); };
+  const ctx = {
+    app: { wsId: 'workspace' },
+    item, ports: [], lastError: null, unowned: { rows: [], total: 0 }, h: node,
+    icon: () => { iconCalls++; return node('icon'); },
+    patchChildren: (parent, kids) => { patchCalls++; parent.replaceChildren(...kids); },
+    inert: (kids) => kids.filter(Boolean),
+    indicatorHidden, portItemModel, portSignature,
+    channelStatus: () => summary,
+  };
+  vm.runInNewContext(source.slice(start, stop) + '\nthis.renderItem = renderItem; this.signature = signature;', ctx);
+  ctx.renderItem();
+  assert.equal(iconCalls, 1);
+  assert.equal(patchCalls, 1);
+  assert.equal(attrCalls, 1);
+  // Identical state is a no-op.
+  ctx.renderItem();
+  ctx.renderItem();
+  assert.equal(iconCalls, 1, 'unchanged renderItem skips icon cloning');
+  assert.equal(patchCalls, 1, 'unchanged renderItem skips patchChildren');
+  assert.equal(attrCalls, 1, 'unchanged renderItem skips aria-label writes');
+  // Channel state change invalidates the memo and repaints.
+  summary = channelSummary({ rows: disconnected(), error: '', local: 0, native: false });
+  ctx.renderItem();
+  assert.equal(iconCalls, 2);
+  assert.equal(patchCalls, 2);
+  assert.equal(attrCalls, 2);
+  assert.equal(item.classList['channel-fault'], true);
 });

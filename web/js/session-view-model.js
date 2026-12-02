@@ -6,7 +6,13 @@
 // FOLD_LINES: a longer message starts folded with an 「展开」 button.
 export const FOLD_LINES = 40;
 
-export const lineCount = (text) => (text ? String(text).split('\n').length : 0);
+export function lineCount(text) {
+  if (!text) return 0;
+  const s = String(text);
+  let n = 1;
+  for (let i = s.indexOf('\n'); i >= 0; i = s.indexOf('\n', i + 1)) n++;
+  return n;
+}
 
 const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)/;
 const HEADING = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
@@ -14,6 +20,11 @@ const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
 const RULE = /^ {0,3}([-*_])(\s*\1){2,}\s*$/;
 const QUOTE = /^ {0,3}>\s?(.*)$/;
 const TABLE_RULE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+const ESCAPABLE = /[\\`*_[\]()#|>-]/;
+const URL_BEFORE = /[\s(（:：,，]/;
+const BARE_URL = /https?:\/\/[^\s<>"'`）)，。]+/y;
+const TRAILING_PUNCT = /[.,;:!?]+$/;
+const INLINE_TRIGGER = /[\\`*\[]|https?:\/\//g;
 
 const tableCells = (line) => {
   let s = line.trim();
@@ -26,7 +37,8 @@ const tableCells = (line) => {
 // para {inline}, list {ordered,items:[inline]}, quote {blocks}, table
 // {head,rows}, rule. Unknown syntax stays text.
 export function parseMarkdown(text) {
-  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  const raw = String(text || '');
+  const lines = (raw.includes('\r') ? raw.replace(/\r\n?/g, '\n') : raw).split('\n');
   const blocks = [];
   let para = [];
   const flush = () => {
@@ -41,7 +53,7 @@ export function parseMarkdown(text) {
       const mark = fence[1];
       const body = [];
       i++;
-      while (i < lines.length && !lines[i].trimStart().startsWith(mark[0].repeat(mark.length))) body.push(lines[i++]);
+      while (i < lines.length && !lines[i].trimStart().startsWith(mark)) body.push(lines[i++]);
       blocks.push({ type: 'code', lang: fence[2] || '', text: body.join('\n') });
       continue;
     }
@@ -49,10 +61,12 @@ export function parseMarkdown(text) {
     const heading = HEADING.exec(line);
     if (heading) { flush(); blocks.push({ type: 'heading', level: heading[1].length, inline: parseInline(heading[2]) }); continue; }
     if (RULE.test(line)) { flush(); blocks.push({ type: 'rule' }); continue; }
-    if (QUOTE.test(line)) {
+    let quote = QUOTE.exec(line);
+    if (quote) {
       flush();
-      const body = [];
-      while (i < lines.length && QUOTE.test(lines[i])) body.push(QUOTE.exec(lines[i++])[1]);
+      const body = [quote[1]];
+      i++;
+      while (i < lines.length && (quote = QUOTE.exec(lines[i]))) { body.push(quote[1]); i++; }
       i--;
       blocks.push({ type: 'quote', blocks: parseMarkdown(body.join('\n')) });
       continue;
@@ -104,44 +118,141 @@ export function safeHref(url) {
   } catch { return ''; }
 }
 
+function scanSimpleLink(s, start) {
+  const n = s.length;
+  let j = start + 1;
+  while (j < n && s[j] !== ']' && s[j] !== '\n') j++;
+  if (j >= n || s[j] === '\n') return { failUntil: j };
+  const closeBracket = j;
+  if (closeBracket === start + 1 || s[closeBracket + 1] !== '(') return { failUntil: closeBracket };
+  let k = closeBracket + 2;
+  while (k < n && s[k] !== ')' && !/\s/.test(s[k])) k++;
+  if (k === closeBracket + 2 || k >= n || s[k] !== ')') return { failUntil: closeBracket };
+  return { from: start, closeBracket, destStart: closeBracket + 2, destEnd: k, end: k + 1 };
+}
+
 // parseInline: text, code, strong, em and link nodes. A marker without its
 // closing half is text.
 export function parseInline(text) {
   const s = String(text || '');
+  const n = s.length;
+  if (!n) return [];
   const out = [];
   let buf = '';
-  const push = (node) => { if (buf) out.push({ type: 'text', text: buf }); buf = ''; out.push(node); };
-  for (let i = 0; i < s.length;) {
-    const c = s[i];
-    if (c === '\\' && i + 1 < s.length && /[\\`*_[\]()#|>-]/.test(s[i + 1])) { buf += s[i + 1]; i += 2; continue; }
-    if (c === '`') {
-      let n = 1;
-      while (s[i + n] === '`') n++;
-      const tick = '`'.repeat(n);
-      const end = s.indexOf(tick, i + n);
-      if (end > i + n - 1) { push({ type: 'code', text: s.slice(i + n, end).replace(/^ (.*) $/, '$1') }); i = end + n; continue; }
-      buf += tick; i += n; continue;
+  let textStart = 0;
+  const flushText = (end) => {
+    if (end > textStart) {
+      const slice = textStart === 0 && end === n ? s : s.slice(textStart, end);
+      buf = buf ? buf + slice : slice;
     }
-    if (c === '*' && s[i + 1] === '*') {
-      const end = s.indexOf('**', i + 2);
-      if (end > i + 2) { push({ type: 'strong', children: parseInline(s.slice(i + 2, end)) }); i = end + 2; continue; }
-    } else if (c === '*' && s[i + 1] && s[i + 1] !== ' ') {
-      const end = s.indexOf('*', i + 1);
-      if (end > i + 1 && s[end - 1] !== ' ') { push({ type: 'em', children: parseInline(s.slice(i + 1, end)) }); i = end + 1; continue; }
+    textStart = end;
+  };
+  const push = (node, at) => {
+    flushText(at);
+    if (buf) { out.push({ type: 'text', text: buf }); buf = ''; }
+    out.push(node);
+  };
+  let maxTickMiss = Infinity;
+  let noDoubleStar = false;
+  let badBracketEnd = -1;
+  let linkSpan = null;
+  let rejectedLinkClose = -1;
+  let i = 0;
+  while (i < n) {
+    INLINE_TRIGGER.lastIndex = i;
+    const hit = INLINE_TRIGGER.exec(s);
+    if (!hit) break;
+    i = hit.index;
+    const c = s[i];
+    if (c === '\\') {
+      if (i + 1 < n && ESCAPABLE.test(s[i + 1])) {
+        flushText(i);
+        buf += s[i + 1];
+        i += 2;
+        textStart = i;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (c === '`') {
+      let len = 1;
+      while (i + len < n && s[i + len] === '`') len++;
+      if (len < maxTickMiss) {
+        const tick = len === 1 ? '`' : '`'.repeat(len);
+        const end = s.indexOf(tick, i + len);
+        if (end !== -1) {
+          push({ type: 'code', text: s.slice(i + len, end).replace(/^ (.*) $/, '$1') }, i);
+          i = textStart = end + len;
+          continue;
+        }
+        maxTickMiss = len;
+      }
+      i += len;
+      continue;
+    }
+    if (c === '*') {
+      if (s[i + 1] === '*') {
+        if (!noDoubleStar) {
+          const end = s.indexOf('**', i + 2);
+          if (end > i + 2) {
+            push({ type: 'strong', children: parseInline(s.slice(i + 2, end)) }, i);
+            i = textStart = end + 2;
+            continue;
+          }
+          if (end === -1) noDoubleStar = true;
+        }
+      } else if (i + 1 < n && s[i + 1] !== ' ') {
+        const end = s.indexOf('*', i + 1);
+        if (end > i + 1 && s[end - 1] !== ' ') {
+          push({ type: 'em', children: parseInline(s.slice(i + 1, end)) }, i);
+          i = textStart = end + 1;
+          continue;
+        }
+      }
+      i++;
+      continue;
     }
     if (c === '[') {
-      const m = /^\[([^\]\n]+)\]\(([^)\s]+)\)/.exec(s.slice(i));
-      const href = m && safeHref(m[2]);
-      if (href) { push({ type: 'link', href, children: parseInline(m[1]) }); i += m[0].length; continue; }
+      if (i >= badBracketEnd && i >= rejectedLinkClose) {
+        let m;
+        if (linkSpan && i >= linkSpan.from && i < linkSpan.closeBracket) m = linkSpan;
+        else {
+          m = scanSimpleLink(s, i);
+          if (m.failUntil !== undefined) {
+            if (m.failUntil > badBracketEnd) badBracketEnd = m.failUntil;
+            m = null;
+          } else linkSpan = m;
+        }
+        if (m && m.closeBracket > i + 1) {
+          const href = safeHref(s.slice(m.destStart, m.destEnd));
+          if (href) {
+            push({ type: 'link', href, children: parseInline(s.slice(i + 1, m.closeBracket)) }, i);
+            i = textStart = m.end;
+            continue;
+          }
+          if (m.closeBracket > rejectedLinkClose) rejectedLinkClose = m.closeBracket;
+        }
+      }
+      i++;
+      continue;
     }
-    if (c === 'h' && (s.startsWith('http://', i) || s.startsWith('https://', i)) && (i === 0 || /[\s(（:：,，]/.test(s[i - 1]))) {
-      const m = /^https?:\/\/[^\s<>"'`）)，。]+/.exec(s.slice(i));
-      const href = m && safeHref(m[0].replace(/[.,;:!?]+$/, ''));
-      if (href) { const raw = m[0].replace(/[.,;:!?]+$/, ''); push({ type: 'link', href, children: [{ type: 'text', text: raw }] }); i += raw.length; continue; }
+    if (c === 'h' && (i === 0 || URL_BEFORE.test(s[i - 1]))) {
+      BARE_URL.lastIndex = i;
+      const m = BARE_URL.exec(s);
+      if (m) {
+        const raw = m[0].replace(TRAILING_PUNCT, '');
+        const href = safeHref(raw);
+        if (href) {
+          push({ type: 'link', href, children: [{ type: 'text', text: raw }] }, i);
+          i = textStart = i + raw.length;
+          continue;
+        }
+      }
     }
-    buf += c;
     i++;
   }
+  flushText(n);
   if (buf) out.push({ type: 'text', text: buf });
   return out;
 }

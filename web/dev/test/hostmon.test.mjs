@@ -5,7 +5,7 @@
 // node --test web/dev/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { barReading, kpis, charts, processDetails, localDetails, hostChoices, hostChoicesForPage, hostChoiceFor, lastHour, level, levelsNote, needsOwnLevels, RANGES } from '../../js/hostmon-model.js';
+import { barReading, kpis, charts, processDetails, localDetails, hostChoices, hostChoicesForPage, hostChoiceFor, lastHour, lastWindow, level, levelsNote, needsOwnLevels, RANGES } from '../../js/hostmon-model.js';
 import { createMetricsFeed, createRangeFeed, mergeHistory, subscribeHostMetrics, subscribeHostProcesses } from '../../js/hostmetrics.js';
 import { activeHostID, pageHostID, hostDirectory, setPageHost, setHostDirectory, setActiveHost } from '../../js/host-client.js';
 
@@ -495,4 +495,56 @@ test('a reply that lands after stop is dropped', async () => {
   await flush();
   assert.equal(states.length, 1, 'only the initial loading state');
   assert.equal(clock.count(), 0);
+});
+
+test('PERF-05: pointTime / lastWindow cache is safe under point.at mutation and in-place array push', () => {
+  const p0 = pt(0), p1 = pt(30), p2 = pt(59);
+  const history = [p0, p1, p2];
+  assert.deepEqual(lastWindow(history, 60 * 60_000).map((p) => p.at), [p0.at, p1.at, p2.at]);
+
+  // Mutate an array in place with a newer point 90 minutes after p0.
+  const p3 = pt(90);
+  history.push(p3);
+  assert.deepEqual(lastWindow(history, 60 * 60_000), [p2, p3], 'in-place push updates cutoff and excludes expired points');
+
+  // Mutate p0.at in place so it now falls inside the last hour before p3.
+  p0.at = new Date(T0 + 85 * 60_000).toISOString();
+  assert.deepEqual(lastWindow(history, 60 * 60_000), [p0, p2, p3], 'mutating point.at invalidates cached timestamp');
+});
+
+test('PERF-05: kpis with { spark: false } preserves all non-spark fields and peaks while omitting spark', () => {
+  const history = Array.from({ length: 80 }, (_, i) => pt(i, i === 50 ? { netIn: 9 * MB, netOut: 7 * MB } : {}));
+  const m = metrics();
+  const full = kpis(m, history);
+  const noSpark = kpis(m, history, { spark: false });
+  assert.equal(noSpark.length, full.length);
+  for (let i = 0; i < full.length; i++) {
+    assert.equal(noSpark[i].spark, undefined, `${noSpark[i].key} omits spark`);
+    const { spark: _a, ...wantRest } = full[i];
+    const { spark: _b, ...gotRest } = noSpark[i];
+    assert.deepEqual(gotRest, wantRest, `${noSpark[i].key} preserves all non-spark fields including net peaks`);
+  }
+  // When net is unsupported and spark: false, windowing is skipped cleanly.
+  const noNet = kpis(metrics({ unsupported: ['net', 'diskio'] }), history, { spark: false });
+  assert.equal(noNet.find((c) => c.key === 'netIn').unsupported, true);
+  assert.equal(noNet.find((c) => c.key === 'cpu').spark, undefined);
+});
+
+test('PERF-05: lastHour and charts parity on 1440-point history and empty history', () => {
+  const fullDay = Array.from({ length: 1440 }, (_, i) => pt(i));
+  const hour = lastHour(fullDay);
+  assert.equal(hour.length, 60);
+  assert.equal(hour[0].at, fullDay[1380].at);
+  assert.equal(hour[59].at, fullDay[1439].at);
+
+  const dayCharts = charts(metrics({ current: pt(1439) }), fullDay, RANGES[2]);
+  assert.equal(dayCharts[0].x.length, 1440);
+  assert.equal(dayCharts[0].to, Date.parse(fullDay[1439].at));
+  assert.equal(dayCharts[0].from, Date.parse(fullDay[1439].at) - 24 * 3600_000);
+
+  const curAt = new Date(T0 + 500 * 60_000).toISOString();
+  const emptyCharts = charts(metrics({ current: pt(500, { at: curAt }) }), []);
+  assert.equal(emptyCharts[0].x.length, 0);
+  assert.equal(emptyCharts[0].to, Date.parse(curAt));
+  assert.equal(emptyCharts[0].from, Date.parse(curAt) - 3600_000);
 });

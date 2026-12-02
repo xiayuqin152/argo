@@ -64,23 +64,60 @@ export function diffSize(width, height, maxSide = 2048, maxPixels = 4 * 1024 * 1
   return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)), scaled: scale < 1 };
 }
 
-function composite(data, i) {
-  const alpha = data[i + 3] / 255;
-  return [Math.round(data[i] * alpha + 255 * (1 - alpha)), Math.round(data[i + 1] * alpha + 255 * (1 - alpha)), Math.round(data[i + 2] * alpha + 255 * (1 - alpha))];
-}
-
 // One chunk of rows: unchanged pixels become a quiet grayscale of the
 // modified image; changed pixels are opaque red. RGB behind full alpha is
 // ignored by compositing first, so invisible bytes do not create changes.
 export function diffRows(before, after, out) {
   if (before.length !== after.length || after.length !== out.length || out.length % 4) throw new Error('差异像素缓冲区尺寸不一致');
   let changed = 0;
-  for (let i = 0; i < out.length; i += 4) {
-    const a = composite(before, i), b = composite(after, i);
-    if (a[0] !== b[0] || a[1] !== b[1] || a[2] !== b[2]) {
-      out[i] = 255; out[i + 1] = 77; out[i + 2] = 109; out[i + 3] = 255; changed++;
+  const len = out.length;
+  for (let i = 0; i < len; i += 4) {
+    const ba = before[i + 3];
+    const aa = after[i + 3];
+    if (ba === 255 && aa === 255) {
+      const ar = after[i], ag = after[i + 1], ab = after[i + 2];
+      if (before[i] !== ar || before[i + 1] !== ag || before[i + 2] !== ab) {
+        out[i] = 255; out[i + 1] = 77; out[i + 2] = 109; out[i + 3] = 255;
+        changed++;
+      } else {
+        const grey = Math.round(ar * 0.2126 + ag * 0.7152 + ab * 0.0722);
+        out[i] = grey; out[i + 1] = grey; out[i + 2] = grey; out[i + 3] = 80;
+      }
+      continue;
+    }
+    if (ba === 0 && aa === 0) {
+      out[i] = 255; out[i + 1] = 255; out[i + 2] = 255; out[i + 3] = 80;
+      continue;
+    }
+    let br, bg, bb;
+    if (ba === 255) {
+      br = before[i]; bg = before[i + 1]; bb = before[i + 2];
+    } else if (ba === 0) {
+      br = 255; bg = 255; bb = 255;
     } else {
-      const grey = Math.round(b[0] * 0.2126 + b[1] * 0.7152 + b[2] * 0.0722);
+      const alpha = ba / 255;
+      const inv = 255 * (1 - alpha);
+      br = Math.round(before[i] * alpha + inv);
+      bg = Math.round(before[i + 1] * alpha + inv);
+      bb = Math.round(before[i + 2] * alpha + inv);
+    }
+    let ar, ag, ab;
+    if (aa === 255) {
+      ar = after[i]; ag = after[i + 1]; ab = after[i + 2];
+    } else if (aa === 0) {
+      ar = 255; ag = 255; ab = 255;
+    } else {
+      const alpha = aa / 255;
+      const inv = 255 * (1 - alpha);
+      ar = Math.round(after[i] * alpha + inv);
+      ag = Math.round(after[i + 1] * alpha + inv);
+      ab = Math.round(after[i + 2] * alpha + inv);
+    }
+    if (br !== ar || bg !== ag || bb !== ab) {
+      out[i] = 255; out[i + 1] = 77; out[i + 2] = 109; out[i + 3] = 255;
+      changed++;
+    } else {
+      const grey = Math.round(ar * 0.2126 + ag * 0.7152 + ab * 0.0722);
       out[i] = grey; out[i + 1] = grey; out[i + 2] = grey; out[i + 3] = 80;
     }
   }

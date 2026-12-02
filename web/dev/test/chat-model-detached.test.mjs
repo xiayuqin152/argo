@@ -119,7 +119,7 @@ for (const alreadyMounted of [false, true]) test(`terminal-list removal retry fo
     h: element, icon: () => element(), visiblePane: () => true,
     toast: (...args) => { toasts.push(args); return element(); },
   });
-  const helpers = ['const cur =', 'const T =', 'const poolKey =', 'const termKey =', 'const withHost =', 'const paneKey =', 'const leaves =', 'const leafKeys =', 'const tabOf ='].map(start => {
+  const helpers = ['const cur =', 'const T =', 'const poolKey =', 'const termKey =', 'const withHost =', 'const paneKey =', 'const leaves =', 'const leafKeys =', 'const treeHasKey =', 'const tabOf ='].map(start => {
     const from = terminalSource.indexOf(start), to = terminalSource.indexOf('\n', from);
     assert.ok(from >= 0 && to > from, start);
     return terminalSource.slice(from, to + 1);

@@ -60,3 +60,57 @@ test('links: only http(s); a javascript: link stays text', () => {
   const good = parseInline('看 [文档](https://example.com/d) 和 https://example.com/x。');
   assert.deepEqual(good.filter((n) => n.type === 'link').map((n) => n.href), ['https://example.com/d', 'https://example.com/x']);
 });
+
+test('inline edge cases: unclosed destination, mixed image/link nesting, ****a**, backslash line terminators, and escape merging', () => {
+  // Unclosed angle destination must not poison subsequent valid links.
+  assert.deepEqual(parseInline('[a](<foo [b](https://a.com)'), [
+    { type: 'text', text: '[a](<foo ' },
+    { type: 'link', href: 'https://a.com/', relative: false, children: [{ type: 'text', text: 'b' }] },
+  ]);
+
+  // Image vs link rejection tracking must stay independent.
+  assert.deepEqual(parseInline('![foo [bar](https://a.com)', { images: true }), [
+    { type: 'text', text: '!' },
+    { type: 'link', href: 'https://a.com/', relative: false, children: [{ type: 'text', text: 'foo [bar' }] },
+  ]);
+  assert.deepEqual(parseInline('[foo ![alt](img.png)', { images: true }), [
+    { type: 'text', text: '[foo ' },
+    { type: 'image', alt: 'alt', src: 'img.png' },
+  ]);
+  assert.deepEqual(parseInline('![a](https://a.com)', { images: true }), [
+    { type: 'text', text: '!' },
+    { type: 'link', href: 'https://a.com/', relative: false, children: [{ type: 'text', text: 'a' }] },
+  ]);
+
+  // ****a** preserves empty-match fallback (noDoubleStar only set on indexOf === -1).
+  assert.deepEqual(parseInline('****a**'), [
+    { type: 'text', text: '*' },
+    { type: 'strong', children: [{ type: 'text', text: '*a' }] },
+  ]);
+
+  // Backslash before CR, U+2028, U+2029, or EOF fails link label match.
+  for (const term of ['\r', String.fromCharCode(0x2028), String.fromCharCode(0x2029)]) {
+    const src = `[a\\${term}b](https://a.com)`;
+    const out = parseInline(src);
+    assert.ok(out.every((n) => n.type === 'text' || n.href === 'https://a.com/'), 'does not parse broken label as [a...] link');
+    assert.ok(!out.some((n) => n.type === 'link' && n.children[0]?.text?.startsWith('a')));
+  }
+  assert.deepEqual(parseInline('[unterminated\\'), [{ type: 'text', text: '[unterminated\\' }]);
+
+  // Adjacent text merges across backslash escapes and unmatched backtick runs.
+  assert.deepEqual(parseInline('a\\*b\\`c``d\\#e'), [{ type: 'text', text: 'a*b`c``d#e' }]);
+
+  // Adversarial repeated brackets and unmatched markers finish in linear time.
+  const t0 = performance.now();
+  const brackets = '['.repeat(5000) + 'tail](javascript:x) ' + '[ok](https://example.com)';
+  const res = parseInline(brackets);
+  const stars = '**' + ' * '.repeat(5000) + 'end';
+  const starRes = parseInline(stars);
+  const ticks = '`````' + ' a'.repeat(5000) + ' ```` end';
+  const tickRes = parseInline(ticks);
+  assert.ok(performance.now() - t0 < 2000, 'adversarial inline inputs must stay linear');
+  assert.equal(res.at(-1).type, 'link');
+  assert.equal(res.at(-1).href, 'https://example.com/');
+  assert.deepEqual(starRes, [{ type: 'text', text: stars }]);
+  assert.deepEqual(tickRes, [{ type: 'text', text: ticks }]);
+});

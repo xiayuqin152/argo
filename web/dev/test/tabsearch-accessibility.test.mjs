@@ -483,3 +483,117 @@ test('same-title tagless team panes use menu ordinals while activation keeps pan
   assert.equal(JSON.stringify([...panes]), storedNames, 'stored custom names and run associations are unchanged');
   page.tabs.closeTabSearch(false);
 });
+
+test('unchanged live refreshes preserve li DOM nodes while updating callbacks, and in-place mutations repaint', async () => {
+  const page = await tabSearchPage();
+  const anchor = page.document.createElement('button');
+  page.document.body.append(anchor);
+  let generation = 0;
+  const activated = [], deleted = [];
+  const state = [
+    { id: 'a', title: 'alpha', tag: 'main', words: '思考中', active: true, statusKind: 'working' },
+    { id: 'b', title: 'beta', tag: 'feat', words: '', active: false, statusKind: 'done' },
+  ];
+  const makeStatusLogo = (kind) => {
+    const sp = page.document.createElement('span');
+    sp.classList.add('st', 'sm', kind === 'working' ? 'working' : 'complete');
+    sp.setAttribute('aria-label', kind);
+    const svg = page.document.createElement('svg');
+    svg._childrenSignature = kind === 'done' ? 'check' : kind === 'background' ? 'clock' : 'dot';
+    sp.append(svg);
+    return sp;
+  };
+  let currentRows = [];
+  const buildRows = () => {
+    const gen = ++generation;
+    currentRows = state.map((s) => ({
+      id: s.id, title: s.title, tag: s.tag, words: s.words, active: s.active,
+      logo: makeStatusLogo(s.statusKind),
+      onActivate: () => activated.push(`${s.id}@${gen}`),
+      onDelete: () => deleted.push(`${s.id}@${gen}`),
+    }));
+    return currentRows;
+  };
+  page.tabs.openTabSearch(anchor, buildRows);
+  const initialLis = [...page.document.querySelectorAll('li[role="option"]')];
+  assert.equal(initialLis.length, 2);
+
+  // Unchanged live refreshes keep exact <li> DOM nodes while updating callbacks.
+  page.bus.emit('agents-changed');
+  page.bus.emit('terminal-title');
+  const afterUnchanged = [...page.document.querySelectorAll('li[role="option"]')];
+  assert.equal(afterUnchanged[0], initialLis[0], 'first li node preserved across unchanged refreshes');
+  assert.equal(afterUnchanged[1], initialLis[1], 'second li node preserved across unchanged refreshes');
+
+  // Delegated close button invokes the latest generation's onDelete callback.
+  page.dispatch(afterUnchanged[1].querySelector('.tbs-close'), 'click');
+  assert.deepEqual(deleted, [`b@${generation}`]);
+
+  // Logo icon change with same CSS class (.complete: done -> background) triggers rebuild.
+  state[1].statusKind = 'background';
+  page.bus.emit('agents-changed');
+  const afterLogoChange = [...page.document.querySelectorAll('li[role="option"]')];
+  assert.notEqual(afterLogoChange[1], initialLis[1], 'status child icon change triggers rebuild');
+
+  // In-place mutations on the same returned row object still trigger repaints.
+  const sameObjRows = [
+    { id: 'x', title: 'orig', tag: '', words: '', active: false, logo: null,
+      onActivate: () => activated.push('x'), onDelete: () => deleted.push('x') },
+  ];
+  page.tabs.closeTabSearch(false);
+  page.tabs.openTabSearch(anchor, () => sameObjRows);
+  const li0 = page.document.querySelector('li[role="option"]');
+  sameObjRows[0].title = 'mutated-title';
+  page.bus.emit('terminal-title');
+  assert.notEqual(page.document.querySelector('li[role="option"]'), li0);
+  assert.equal(page.document.querySelector('.tbs-name').textContent, 'mutated-title');
+  sameObjRows[0].words = '等你回答';
+  page.bus.emit('agents-changed');
+  assert.equal(page.document.querySelector('.tbs-words').textContent, '等你回答');
+  sameObjRows[0].active = true;
+  page.bus.emit('terminals-changed');
+  assert.equal(page.document.querySelector('.tbs-cur').textContent, '当前');
+  page.tabs.closeTabSearch(false);
+});
+
+test('delegated mousemove selects hovered row (ignoring close button) and click activates or deletes', async () => {
+  const page = await tabSearchPage();
+  const anchor = page.document.createElement('button');
+  page.document.body.append(anchor);
+  const activated = [], deleted = [];
+  const rows = [
+    { id: 'r1', title: 'first', tag: '', words: '', active: true, logo: null,
+      onActivate: () => activated.push('r1'), onDelete: () => deleted.push('r1') },
+    { id: 'r2', title: 'second', tag: '', words: '', active: false, logo: null,
+      onActivate: () => activated.push('r2'), onDelete: () => deleted.push('r2') },
+  ];
+  page.tabs.openTabSearch(anchor, () => rows);
+  const input = page.document.querySelector('.tbs-input');
+  const lis = [...page.document.querySelectorAll('li[role="option"]')];
+  assert.equal(lis[0].getAttribute('aria-selected'), 'true');
+  assert.equal(lis[1].getAttribute('aria-selected'), 'false');
+
+  // Hovering over the second row's close button must not change selection.
+  page.dispatch(lis[1].querySelector('.tbs-close'), 'mousemove');
+  assert.equal(lis[0].getAttribute('aria-selected'), 'true');
+  assert.equal(lis[1].getAttribute('aria-selected'), 'false');
+  assert.equal(input.getAttribute('aria-activedescendant'), 'tbs-opt-0');
+
+  // Hovering over the second row's name selects it without stealing focus from input.
+  page.dispatch(lis[1].querySelector('.tbs-name'), 'mousemove');
+  assert.equal(lis[0].getAttribute('aria-selected'), 'false');
+  assert.equal(lis[1].getAttribute('aria-selected'), 'true');
+  assert.equal(input.getAttribute('aria-activedescendant'), 'tbs-opt-1');
+  assert.equal(page.document.activeElement, input);
+
+  // Clicking the close button deletes without activating or closing the overlay.
+  page.dispatch(lis[1].querySelector('.tbs-close'), 'click');
+  assert.deepEqual(deleted, ['r2']);
+  assert.deepEqual(activated, []);
+  assert.equal(page.tabs.tabSearchOpen(), true);
+
+  // Clicking a row child activates the row and closes the overlay.
+  page.dispatch(lis[0].querySelector('.tbs-name'), 'click');
+  assert.deepEqual(activated, ['r1']);
+  assert.equal(page.tabs.tabSearchOpen(), false);
+});

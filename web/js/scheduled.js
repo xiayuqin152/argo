@@ -68,8 +68,17 @@ function showPrecheckMenu(anchor, result, { retry = null, recheck = null } = {})
 // loaded its targets. liveDraft opens it right away when the section is up.
 let pendingDraft = null;
 let liveDraft = null;
+let activeScheduledSync = null;
+let scheduledVisBound = false;
+const syncScheduledOnShow = () => { activeScheduledSync?.(); };
+function panelVisible(el) {
+  if (!el?.isConnected) return false;
+  for (let p = el; p; p = p.parentElement) if (p.hidden) return false;
+  return true;
+}
 
 export function scheduledSection(box) {
+  liveDraft = null;
   ensureStylesheet('scheduled', asset('/css/scheduled.css'));
   // The section reads and edits the host it was opened for, even when a
   // request is still on its way after the page moved to another host (L1).
@@ -88,28 +97,36 @@ export function scheduledSection(box) {
 
   let data = { items: [], timezone: '' };
   let projects = [], workspaces = [], roles = [], profiles = [];
+  let loaded = false, loading = false, loadSeq = 0;
 
   const showLoadError = (e) => { err.hidden = !e; err.textContent = e ? '读取或保存失败：' + e : ''; };
 
   async function load() {
+    const seq = ++loadSeq;
+    loading = true;
     try {
       const [snap, projs, wss, r, p] = await Promise.all([
         hostApi.scheduledTasks(), hostApi.projects(), hostApi.workspaces(), hostApi.roles().catch(() => ({ roles: [] })), hostApi.profiles().catch(() => []),
       ]);
+      if (seq !== loadSeq || !box.isConnected) return;
       data = snap || { items: [] };
       projects = projs || [];
       workspaces = wss || [];
       roles = (r?.roles || []).filter((x) => x.available !== false);
       profiles = (p || []).filter((x) => (x.engine === 'claude' || x.engine === 'codex') && x.available !== false);
+      loaded = true;
       create.disabled = false;
       showLoadError('');
       paused.textContent = readOnlyText(data);
       paused.hidden = !paused.textContent;
       renderList();
-      liveDraft = (draft) => { if (!box.isConnected) return false; openEditor(null, draft); return true; };
-      if (pendingDraft) { const d = pendingDraft; pendingDraft = null; openEditor(null, d); }
+      liveDraft = (draft) => { if (!panelVisible(box)) return false; openEditor(null, draft); return true; };
+      if (pendingDraft && panelVisible(box)) { const d = pendingDraft; pendingDraft = null; openEditor(null, d); }
     } catch (e) {
+      if (seq !== loadSeq || !box.isConnected) return;
       showLoadError(e.message || String(e));
+    } finally {
+      if (seq === loadSeq) loading = false;
     }
   }
 
@@ -292,11 +309,10 @@ export function scheduledSection(box) {
     };
     const paintTargets = (reset = false) => {
       targetProject.replaceChildren(...projectOptions());
-      targetWs.replaceChildren(...wsOptions());
       if (reset || !workspaces.some((w) => w.id === f.workspaceId && w.projectId === f.projectId)) {
         f.workspaceId = workspaces.find((w) => w.projectId === f.projectId)?.id || '';
-        targetWs.replaceChildren(...wsOptions());
       }
+      targetWs.replaceChildren(...wsOptions());
       if (!f.dir) f.dir = defaultDir();
       dir.value = f.dir;
     };
@@ -616,7 +632,18 @@ export function scheduledSection(box) {
     });
   }
 
-  load();
+  function sync() {
+    if (!panelVisible(box)) return;
+    if (!loaded && !loading) { load(); return; }
+    if (loaded && pendingDraft) { const d = pendingDraft; pendingDraft = null; openEditor(null, d); }
+  }
+  activeScheduledSync = sync;
+  if (!scheduledVisBound) {
+    scheduledVisBound = true;
+    bus.on('settings-visibility', syncScheduledOnShow);
+    bus.on('settings-category', syncScheduledOnShow);
+  }
+  sync();
   return box;
 }
 

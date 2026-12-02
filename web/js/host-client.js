@@ -24,6 +24,10 @@ export const HOST_UNREACHABLE = 'host_unreachable';
 const SEP = '\u0000';
 const HOST_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const API_ROOT = '/api/';
+const API_HOSTS_END = API_ROOT.length + 5;
+const ROUTE_LEAF = Object.freeze({ leaf: true });
+const ROUTE_REMOTE = Object.freeze({ leaf: false });
+const APPROVAL_RE = /^\/api\/agent-approvals\/([A-Za-z0-9_-]{1,128})\/(approve|reject)$/;
 
 // A page-local computation worker, independent of terminal host routing.
 // Keep the only Worker constructor here and use the page's content URLs.
@@ -160,6 +164,10 @@ export function setActiveHost(id) {
 // An immutable client for one host. Routing is decided per call from the
 // current directory, never from a "current host".
 export function client(hostRef) {
+  if (typeof hostRef === 'string') {
+    const cached = clients.get(hostRef);
+    if (cached) return cached;
+  }
   const id = hostOf(hostRef);
   let c = clients.get(id);
   if (!c) { c = new HostClient(id); clients.set(id, c); }
@@ -177,14 +185,16 @@ export const activeClient = () => client(active);
 // that started under another host and finishes after the page moved.
 const EMPTY = new Map();
 export class HostScopedMap {
-  constructor(host = activeHostID, entries = [], byHost = new Map()) {
-    this._host = typeof host === 'function' ? host : () => host;
+  constructor(host = activeHostID, entries = null, byHost = new Map(), boundCache = new Map()) {
+    this._hostFn = typeof host === 'function' ? host : null;
+    this._hostId = this._hostFn ? null : host;
     this._byHost = byHost;
-    for (const [k, v] of entries) this.set(k, v);
+    this._bound = boundCache;
+    if (entries) for (const [k, v] of entries) this.set(k, v);
   }
-  _read() { return this._byHost.get(this._host()) || EMPTY; }
+  _read() { return this._byHost.get(this._hostFn ? this._hostFn() : this._hostId) || EMPTY; }
   _write() {
-    const id = this._host();
+    const id = this._hostFn ? this._hostFn() : this._hostId;
     let m = this._byHost.get(id);
     if (!m) { m = new Map(); this._byHost.set(id, m); }
     return m;
@@ -200,19 +210,33 @@ export class HostScopedMap {
   entries() { return this._read().entries(); }
   forEach(fn, thisArg) { this._read().forEach((v, k) => fn.call(thisArg, v, k, this)); }
   [Symbol.iterator]() { return this._read().entries(); }
-  bound(hostID) { const id = hostOf(hostID); return new HostScopedMap(() => id, [], this._byHost); }
+  bound(hostID) {
+    if (typeof hostID === 'string') {
+      const cached = this._bound.get(hostID);
+      if (cached) return cached;
+    }
+    const id = hostOf(hostID);
+    let view = this._bound.get(id);
+    if (!view) {
+      view = new HostScopedMap(id, null, this._byHost, this._bound);
+      this._bound.set(id, view);
+    }
+    return view;
+  }
   hosts() { return [...this._byHost.keys()]; }
 }
 
 export class HostScopedSet {
-  constructor(host = activeHostID, values = [], byHost = new Map()) {
-    this._host = typeof host === 'function' ? host : () => host;
+  constructor(host = activeHostID, values = null, byHost = new Map(), boundCache = new Map()) {
+    this._hostFn = typeof host === 'function' ? host : null;
+    this._hostId = this._hostFn ? null : host;
     this._byHost = byHost;
-    for (const v of values) this.add(v);
+    this._bound = boundCache;
+    if (values) for (const v of values) this.add(v);
   }
-  _read() { return this._byHost.get(this._host()) || EMPTY; }
+  _read() { return this._byHost.get(this._hostFn ? this._hostFn() : this._hostId) || EMPTY; }
   _write() {
-    const id = this._host();
+    const id = this._hostFn ? this._hostFn() : this._hostId;
     let s = this._byHost.get(id);
     if (!s) { s = new Set(); this._byHost.set(id, s); }
     return s;
@@ -225,7 +249,19 @@ export class HostScopedSet {
   values() { return this._read().keys(); }
   keys() { return this._read().keys(); }
   [Symbol.iterator]() { return this._read().keys(); }
-  bound(hostID) { const id = hostOf(hostID); return new HostScopedSet(() => id, [], this._byHost); }
+  bound(hostID) {
+    if (typeof hostID === 'string') {
+      const cached = this._bound.get(hostID);
+      if (cached) return cached;
+    }
+    const id = hostOf(hostID);
+    let view = this._bound.get(id);
+    if (!view) {
+      view = new HostScopedSet(id, null, this._byHost, this._bound);
+      this._bound.set(id, view);
+    }
+    return view;
+  }
   hosts() { return [...this._byHost.keys()]; }
 }
 
@@ -240,20 +276,33 @@ export class HostClient {
   // names); a remote host must be known and online. Throws, never guesses.
   get route() {
     const id = this.hostID;
-    if (id === pageHost) return { leaf: true };
+    if (id === pageHost) return ROUTE_LEAF;
     const entry = directory.get(id);
     if (!entry) throw new HostError(HOST_UNKNOWN, `未知宿主：${id}；重新读取远程目录后再试`, id, 404);
-    if (entry.kind === 'local') return { leaf: true };
+    if (entry.kind === 'local') return ROUTE_LEAF;
     if (entry.state === 'offline') throw new HostError(HOST_OFFLINE, `宿主离线：${entry.name}；在侧栏该宿主行点「重连」`, id, 503);
-    return { leaf: false };
+    return ROUTE_REMOTE;
   }
   get leaf() { return this.route.leaf; }
+
+  _validateLeaf(leaf) {
+    if (typeof leaf !== 'string' || !leaf.startsWith(API_ROOT)) {
+      throw new HostError(HOST_MISSING, `只接受 /api/ 路径：${String(leaf)}`, this.hostID, 400);
+    }
+    if (leaf.startsWith('hosts', API_ROOT.length)) {
+      const ch = leaf.length === API_HOSTS_END ? 0 : leaf.charCodeAt(API_HOSTS_END);
+      if (ch === 0 || ch === 47 || ch === 63 || ch === 35) { // end, '/', '?', '#'
+        throw new HostError(HOST_MISSING, '宿主登记路由不能通过宿主客户端访问', this.hostID, 400);
+      }
+    }
+    return leaf;
+  }
 
   // The URL path for an `/api/...` leaf path on this host. The daemon's own
   // host registry (`/api/hosts…`) is never reachable through a host client.
   path(leaf) {
-    const direct = this.leafPath(leaf);
     const { leaf: leafRoute } = this.route;
+    const direct = this._validateLeaf(leaf);
     if (leafRoute) return direct;
     const rest = direct.slice(API_ROOT.length - 1); // keeps the leading slash
     return `/api/hosts/${this.hostID}${rest}`;
@@ -267,14 +316,7 @@ export class HostClient {
     // The same routing decision as `path()`: an unknown or offline host must
     // fail here, not be handed to the shell and time out after 8 s (N9).
     this.route;
-    if (typeof leaf !== 'string' || !leaf.startsWith(API_ROOT)) {
-      throw new HostError(HOST_MISSING, `只接受 /api/ 路径：${String(leaf)}`, this.hostID, 400);
-    }
-    const rest = leaf.slice(API_ROOT.length - 1); // keeps the leading slash
-    if (/^\/hosts(?:[/?#]|$)/.test(rest)) {
-      throw new HostError(HOST_MISSING, '宿主登记路由不能通过宿主客户端访问', this.hostID, 400);
-    }
-    return leaf;
+    return this._validateLeaf(leaf);
   }
 
   // A remote host's editor lives on its own loopback origin (E_host). Asking
@@ -303,19 +345,21 @@ export class HostClient {
   fetch(leaf, init) {
     let url;
     try { url = this.path(leaf); } catch (e) { return Promise.reject(Object.assign(e, { notSent: true })); }
-    const approval = /^\/api\/agent-approvals\/([A-Za-z0-9_-]{1,128})\/(approve|reject)$/.exec(leaf);
-    const native = globalThis.window?.webkit?.messageHandlers?.loomApproval;
-    if (init?.method === 'POST' && approval && native) {
-      if (init.signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
-      // WebKit binds the reply to this message/document. The native handler
-      // validates the actual main-frame origin and resolves this exact host;
-      // no HTTP-token-derived session can enter that channel.
-      return Promise.resolve().then(() => native.postMessage({ hostID: this.hostID, approvalID: approval[1], action: approval[2] })).then((reply) => {
-        if (!Number.isInteger(reply?.status) || reply.status < 200 || reply.status > 599 || typeof reply.text !== 'string') {
-          throw new HostError(HOST_UNREACHABLE, '原生审批响应无效，请回读审批状态', this.hostID, 502);
-        }
-        return new Response(reply.text, { status: reply.status, headers: { 'Content-Type': 'application/json', ...(reply.status === 401 ? { 'X-Loom-Remote-Host': this.hostID } : {}) } });
-      });
+    if (init?.method === 'POST') {
+      const native = globalThis.window?.webkit?.messageHandlers?.loomApproval;
+      const approval = native ? APPROVAL_RE.exec(leaf) : null;
+      if (approval) {
+        if (init.signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+        // WebKit binds the reply to this message/document. The native handler
+        // validates the actual main-frame origin and resolves this exact host;
+        // no HTTP-token-derived session can enter that channel.
+        return Promise.resolve().then(() => native.postMessage({ hostID: this.hostID, approvalID: approval[1], action: approval[2] })).then((reply) => {
+          if (!Number.isInteger(reply?.status) || reply.status < 200 || reply.status > 599 || typeof reply.text !== 'string') {
+            throw new HostError(HOST_UNREACHABLE, '原生审批响应无效，请回读审批状态', this.hostID, 502);
+          }
+          return new Response(reply.text, { status: reply.status, headers: { 'Content-Type': 'application/json', ...(reply.status === 401 ? { 'X-Loom-Remote-Host': this.hostID } : {}) } });
+        });
+      }
     }
     return globalThis.fetch(url, init);
   }
@@ -325,8 +369,9 @@ export class HostClient {
   // another host, the host registry, or a hand-built one is rejected, never
   // redirected. Used for resources whose URL is an <img> source as well.
   fetchRouted(url, init) {
-    const prefix = this.leaf ? API_ROOT : `/api/hosts/${this.hostID}/`;
-    if (typeof url !== 'string' || !url.startsWith(prefix) || (this.leaf && url.startsWith('/api/hosts'))) {
+    const isLeaf = this.leaf;
+    const prefix = isLeaf ? API_ROOT : `/api/hosts/${this.hostID}/`;
+    if (typeof url !== 'string' || !url.startsWith(prefix) || (isLeaf && url.startsWith('/api/hosts'))) {
       return Promise.reject(new HostError(HOST_MISSING, `不是这个宿主的资源：${String(url)}`, this.hostID, 400));
     }
     return globalThis.fetch(url, init);

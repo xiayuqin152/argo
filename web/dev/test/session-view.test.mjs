@@ -135,3 +135,37 @@ test('S11/S6/FT32-02 library helpers', () => {
   ]);
   assert.deepEqual(sourcesNotice({ error: 'boom' }), ['读取会话目录失败：boom']);
 });
+
+test('session-view-model inline edge cases and zero-alloc lineCount', () => {
+  assert.equal(lineCount(''), 0);
+  assert.equal(lineCount(null), 0);
+  assert.equal(lineCount('single'), 1);
+  assert.equal(lineCount('\n'), 2);
+  assert.equal(lineCount('a\nb\nc\n'), 4);
+
+  // Unclosed destination must not block later valid link.
+  assert.deepEqual(parseInline('[a](bad [b](https://a.com)'), [
+    { type: 'text', text: '[a](bad ' },
+    { type: 'link', href: 'https://a.com/', children: [{ type: 'text', text: 'b' }] },
+  ]);
+
+  // AST shape stays standalone (no link.relative or table.source).
+  const link = parseInline('[doc](https://example.com/a)')[0];
+  assert.equal(Object.hasOwn(link, 'relative'), false);
+  const table = parseMarkdown('| a | b |\n|---|---|\n| 1 | 2 |')[0];
+  assert.equal(Object.hasOwn(table, 'source'), false);
+
+  // ****a** and escape/unmatched-tick text merging.
+  assert.deepEqual(parseInline('****a**'), [
+    { type: 'text', text: '*' },
+    { type: 'strong', children: [{ type: 'text', text: '*a' }] },
+  ]);
+  assert.deepEqual(parseInline('a\\*b``c\\#d'), [{ type: 'text', text: 'a*b``c#d' }]);
+
+  // Adversarial brackets stay linear.
+  const t0 = performance.now();
+  const out = parseInline('['.repeat(5000) + 'x](javascript:1) [ok](https://example.com)');
+  assert.ok(performance.now() - t0 < 2000);
+  assert.equal(out.at(-1).type, 'link');
+  assert.equal(out.at(-1).href, 'https://example.com/');
+});

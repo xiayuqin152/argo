@@ -4,7 +4,7 @@
 // dialog. The note renders through file-markdown.js; an internal MR link
 // shows the sidebar's state badge and opens the existing MR detail. Reads
 // happen once per open; MR states are cached per page (no polling).
-import { h, icon, bus } from './util.js';
+import { h, icon, bus, morph } from './util.js';
 import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { app } from './state.js';
@@ -32,6 +32,21 @@ export function initWorkspaceNotes({ mr } = {}) {
 }
 
 const validLink = (l) => !!l && typeof l.id === 'string' && typeof l.kind === 'string' && typeof l.title === 'string' && typeof l.url === 'string';
+function sameLinks(a, b) {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i], y = b[i];
+    if (x.id !== y.id || x.kind !== y.kind || x.title !== y.title || x.url !== y.url) return false;
+  }
+  return true;
+}
+function setLinks(mine, raw) {
+  const next = Array.isArray(raw) ? raw.filter(validLink) : [];
+  if (sameLinks(mine.links, next)) return;
+  mine.links = next;
+  mine.linksVersion++;
+}
 const focusedHost = (hostID) => hostID === activeHostID();
 
 // openWorkspaceDetails shows ws's details. {x, y} is where the opening menu
@@ -47,6 +62,7 @@ export function openWorkspaceDetails(ws, { x = 0, y = 0, anchor = null } = {}) {
     statusBusy: false,
     adding: false, addKind: LINK_KINDS[0], addTitle: '', addUrl: '', addError: '', addingBusy: false,
     removing: '', facts: new Map(), dead: false,
+    renderedNotes: null, linksVersion: 0, renderedLinksVersion: 0, placed: false,
   };
   build();
   return true;
@@ -164,9 +180,8 @@ function build() {
   document.addEventListener('keydown', onKey, true);
   window.addEventListener('resize', place);
 
-  paint();
-  pop.focus({ preventScroll: true });
   void load();
+  pop.focus({ preventScroll: true });
 }
 
 function focusables() {
@@ -193,7 +208,7 @@ async function load() {
   const mine = st;
   if (stale(mine)) return;
   mine.loading = true; mine.error = '';
-  clearConflict(mine);
+  mine.conflict = null;
   paint();
   try {
     const api = apiFor(mine.hostID);
@@ -203,7 +218,7 @@ async function load() {
       throw new Error('读取期间备注或链接有更新，请重试');
     }
     mine.text = typeof note?.text === 'string' ? note.text : '';
-    mine.links = Array.isArray(links?.links) ? links.links.filter(validLink) : [];
+    setLinks(mine, links?.links);
     mine.revision = typeof note?.revision === 'string' ? note.revision : '';
     mine.loading = false;
   } catch (e) {
@@ -222,23 +237,31 @@ async function loadFacts() {
   if (stale(mine) || !mrSource?.facts) return;
   const todo = mine.links.filter((l) => l.kind === 'mr' && !mine.facts.has(l.id)).map((l) => ({ id: l.id, url: l.url }));
   if (!todo.length) return;
+  let changed = false;
   await Promise.all(todo.map(async ({ id, url }) => {
     const facts = await factsCache.get(url, (u) => mrSource.facts(u));
     if (stale(mine)) return;
+    const prev = mine.facts.get(id) || null;
     mine.facts.set(id, facts);
+    if (prev !== (facts || null)) changed = true;
   }));
-  if (!stale(mine)) paintLinks();
+  if (!stale(mine) && changed) { mine.linksVersion++; paintLinks(); }
 }
 
 function paint() {
   if (!pop || !st) return;
-  nodes.title.textContent = st.name ? `工作区详情 · ${st.name}` : '工作区详情';
-  pop.setAttribute('aria-label', `工作区详情：${st.name}`);
-  paintConflict();
+  const nextTitle = st.name ? `工作区详情 · ${st.name}` : '工作区详情';
+  if (nodes.title.textContent !== nextTitle) nodes.title.textContent = nextTitle;
+  const nextLabel = `工作区详情：${st.name}`;
+  if (pop.getAttribute('aria-label') !== nextLabel) pop.setAttribute('aria-label', nextLabel);
+  const conflictChanged = paintConflict();
   paintStatus();
-  paintNotes();
-  paintLinks();
-  place();
+  const notesChanged = paintNotes();
+  const linksChanged = paintLinks();
+  if (!st.placed || conflictChanged || notesChanged || linksChanged) {
+    st.placed = true;
+    place();
+  }
 }
 
 function paintStatus() {
@@ -260,26 +283,37 @@ async function changeStatus() {
 }
 
 function paintNotes() {
-  nodes.notesView.hidden = st.editing;
-  nodes.notesEdit.hidden = !st.editing;
+  const viewHidden = st.editing;
+  const editHidden = !st.editing;
+  const geomChanged = nodes.notesView.hidden !== viewHidden || nodes.notesEdit.hidden !== editHidden;
+  nodes.notesView.hidden = viewHidden;
+  nodes.notesEdit.hidden = editHidden;
   nodes.editBtn.hidden = st.editing || st.loading || !!st.error;
   nodes.saveBtn.disabled = st.saving;
   nodes.cancelBtn.disabled = st.saving;
-  if (st.editing) return;
-  if (st.loading) { nodes.notesView.replaceChildren(h('p.ws-details-hint', '正在读取…')); return; }
-  if (st.error) {
+  if (st.editing) return geomChanged;
+  const mode = st.loading ? 'loading' : st.error ? 'error' : !st.text.trim() ? 'empty' : 'md';
+  const value = mode === 'error' ? st.error : mode === 'md' ? st.text : '';
+  if (st.renderedNotes && st.renderedNotes.mode === mode && st.renderedNotes.value === value) return geomChanged;
+  st.renderedNotes = { mode, value };
+  if (mode === 'loading') {
+    nodes.notesView.replaceChildren(h('p.ws-details-hint', '正在读取…'));
+    return true;
+  }
+  if (mode === 'error') {
     nodes.notesView.replaceChildren(h('div.ws-details-error', { role: 'alert' }, `读取失败：${st.error}`,
       h('button.btn.sm', { type: 'button', onclick: () => load() }, '重试')));
-    return;
+    return true;
   }
-  if (!st.text.trim()) {
+  if (mode === 'empty') {
     nodes.notesView.replaceChildren(h('p.ws-details-hint', '还没有备注。写清楚为什么建这个工作区、对应哪个需求、现在卡在哪；支持 Markdown。'));
-    return;
+    return true;
   }
   nodes.notesView.replaceChildren(h('div.ws-notes-md', ...renderFileMarkdown(st.text, {
     linkTarget: () => null,
     onExternal: (href) => openExternal(href),
   })));
+  return true;
 }
 
 function clearConflict(mine) {
@@ -289,15 +323,22 @@ function clearConflict(mine) {
 }
 
 function paintConflict() {
-  if (!nodes || !st) return;
+  if (!nodes || !st) return false;
   const conflict = st.conflict;
-  nodes.conflict.hidden = !conflict;
-  if (!conflict) { nodes.conflict.replaceChildren(); return; }
+  const nextHidden = !conflict;
+  const changed = nodes.conflict.hidden !== nextHidden;
+  nodes.conflict.hidden = nextHidden;
+  if (!conflict) {
+    if (nodes.conflict.childNodes.length > 0) nodes.conflict.replaceChildren();
+    return changed;
+  }
+  if (nodes.conflict.childNodes.length > 0) return changed;
   nodes.conflict.replaceChildren(
     h('p', '工作区备注或链接已被其他修改更新。你的本次修改还未保存；可载入最新（放弃本次修改），或明确覆盖。'),
     h('div.ws-details-actions',
       h('button.btn.sm.ws-conflict-latest', { type: 'button', onclick: loadLatestConflict }, '载入最新'),
       h('button.btn.sm.primary.ws-conflict-overwrite', { type: 'button', onclick: overwriteConflict }, '覆盖')));
+  return true;
 }
 
 function showConflict(mine, current, retry) {
@@ -403,7 +444,7 @@ async function saveNotes(force = false) {
 function applySaved(mine, res) {
   if (!res || typeof res !== 'object') return;
   if (typeof res.text === 'string') mine.text = res.text;
-  if (Array.isArray(res.links)) mine.links = res.links.filter(validLink);
+  if (Array.isArray(res.links)) setLinks(mine, res.links);
   if (typeof res.revision === 'string') mine.revision = res.revision;
   applyDetails(mine, res.details);
   void loadFacts();
@@ -420,18 +461,36 @@ function applyDetails(mine, details) {
   bus.emit('workspace-details', { hostID: mine.hostID, wsId: mine.wsId });
 }
 
-function paintLinks() {
-  if (!nodes || !st) return;
-  nodes.addToggle.hidden = st.adding || st.links.length >= LINK_MAX;
-  nodes.addForm.hidden = !st.adding;
-  nodes.linksEmpty.hidden = st.loading || !!st.error || st.links.length > 0;
-  nodes.linkList.hidden = st.links.length === 0;
-  nodes.linkList.replaceChildren(...st.links.map(linkRow));
+function paintLinkControls() {
+  if (!nodes || !st) return false;
+  const addToggleHidden = st.adding || st.links.length >= LINK_MAX;
+  const addFormHidden = !st.adding;
+  const linksEmptyHidden = st.loading || !!st.error || st.links.length > 0;
+  const linkListHidden = st.links.length === 0;
+  const geomChanged = nodes.addToggle.hidden !== addToggleHidden
+    || nodes.addForm.hidden !== addFormHidden
+    || nodes.linksEmpty.hidden !== linksEmptyHidden
+    || nodes.linkList.hidden !== linkListHidden;
+  nodes.addToggle.hidden = addToggleHidden;
+  nodes.addForm.hidden = addFormHidden;
+  nodes.linksEmpty.hidden = linksEmptyHidden;
+  nodes.linkList.hidden = linkListHidden;
   nodes.addKind.disabled = st.addingBusy;
   nodes.addTitle.disabled = st.addingBusy;
   nodes.addUrl.disabled = st.addingBusy;
   nodes.addSubmit.disabled = st.addingBusy;
-  nodes.addSubmit.textContent = st.addingBusy ? '添加中…' : '添加';
+  const nextSubmitText = st.addingBusy ? '添加中…' : '添加';
+  if (nodes.addSubmit.textContent !== nextSubmitText) nodes.addSubmit.textContent = nextSubmitText;
+  return geomChanged;
+}
+
+function paintLinks() {
+  if (!nodes || !st) return false;
+  const controlsChanged = paintLinkControls();
+  if (st.renderedLinksVersion === st.linksVersion) return controlsChanged;
+  st.renderedLinksVersion = st.linksVersion;
+  morph(nodes.linkList, st.links.map(linkRow));
+  return true;
 }
 
 function linkRow(l) {
@@ -439,7 +498,7 @@ function linkRow(l) {
   const badge = l.kind === 'mr' && facts
     ? h('span.bd-state.ws-link-state', { dataset: { tone: facts.tone }, title: facts.label }, (facts.draft ? '草稿 · ' : '') + facts.state)
     : null;
-  return h('li.ws-link', { dataset: { kind: l.kind } },
+  return h('li.ws-link', { key: l.id, dataset: { kind: l.kind } },
     h('button.ws-link-open', { type: 'button', title: l.url, 'aria-label': `${linkKindLabel(l.kind)}：${l.title}`, onclick: () => openLink(l) },
       h('span.ws-link-kind', { dataset: { kind: l.kind } }, linkKindLabel(l.kind)),
       h('span.ws-link-title', l.title),
@@ -461,12 +520,13 @@ async function removeLink(l, force = false) {
   const mine = st;
   if (stale(mine) || mine.removing) return;
   mine.removing = l.id;
+  mine.linksVersion++;
   clearConflict(mine);
   paintLinks();
   try {
     const res = await apiFor(mine.hostID).removeWorkspaceLink(mine.wsId, l.id, force ? '*' : mine.revision);
     if (stale(mine)) return;
-    mine.facts.delete(l.id);
+    if (mine.facts.delete(l.id)) mine.linksVersion++;
     applySaved(mine, res);
     paint();
     (nodes.addToggle.hidden ? pop : nodes.addToggle).focus({ preventScroll: true });
@@ -477,8 +537,12 @@ async function removeLink(l, force = false) {
     else toastError('移除链接失败：', e);
   } finally {
     if (stale(mine)) return;
+    const wasRemoving = mine.removing;
     mine.removing = '';
-    paintLinks();
+    if (wasRemoving && mine.links.some((x) => x.id === wasRemoving)) {
+      mine.linksVersion++;
+      paintLinks();
+    }
   }
 }
 
@@ -490,10 +554,10 @@ function toggleAdd() {
     nodes.addKind.value = st.addKind;
     nodes.addTitle.value = st.addTitle;
     nodes.addUrl.value = st.addUrl;
-    paintLinks();
+    paintLinkControls();
     nodes.addTitle.focus();
   } else {
-    paintLinks();
+    paintLinkControls();
     (nodes.addToggle.hidden ? pop : nodes.addToggle).focus({ preventScroll: true });
   }
 }
@@ -510,7 +574,7 @@ async function submitLink(e, force = false) {
   const got = cleanLinkDraft({ kind: mine.addKind, title: mine.addTitle, url: mine.addUrl });
   if (got.error) { nodes.addError.textContent = got.error; return; }
   mine.addingBusy = true;
-  paintLinks();
+  paintLinkControls();
   try {
     const res = await apiFor(mine.hostID).addWorkspaceLink(mine.wsId, got.link, force ? '*' : mine.revision);
     if (stale(mine)) return;
@@ -531,7 +595,7 @@ async function submitLink(e, force = false) {
   } finally {
     if (stale(mine)) return;
     mine.addingBusy = false;
-    paintLinks();
+    paintLinkControls();
   }
 }
 

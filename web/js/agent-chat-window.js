@@ -7,6 +7,8 @@ export class ChatWindow {
   constructor() { this.clear(); }
   clear() {
     this.items = [];
+    this.byId = new Map();
+    this.base = 0;
     this.start = this.end = this.from = this.to = 0;
     this.newer = false;
   }
@@ -34,11 +36,21 @@ export class ChatWindow {
     const tail = dir === 'tail';
     if (tail && !page.items.length) {
       this.end = page.end; this.newer = page.newer;
-      return;
+      return false;
     }
-    const items = new Map((tail ? this.items : []).map(it => [it.id, it]));
-    for (const it of page.items) items.set(it.id, it);
-    this.items = [...items.values()];
+    if (!tail) {
+      this.items = [];
+      this.byId.clear();
+      this.base = 0;
+    }
+    for (const it of page.items) {
+      const idx = this.byId.get(it.id);
+      if (idx !== undefined) this.items[idx - this.base] = it;
+      else {
+        this.byId.set(it.id, this.base + this.items.length);
+        this.items.push(it);
+      }
+    }
     if (!tail) this.start = page.start;
     this.end = page.end;
     this.newer = page.newer;
@@ -51,11 +63,14 @@ export class ChatWindow {
       const offset = this.items[this.from].offset;
       const cut = this.items.findIndex(it => it.offset === offset);
       if (cut > 0) {
+        for (let i = 0; i < cut; i++) this.byId.delete(this.items[i].id);
         this.items = this.items.slice(cut);
+        this.base += cut;
         this.start = offset;
         this.from -= cut;
         this.to -= cut;
       }
     }
+    return true;
   }
 }

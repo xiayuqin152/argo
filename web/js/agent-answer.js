@@ -11,7 +11,7 @@ import { app } from './state.js';
 import { displayName } from './agent-name.js';
 import { modal, toast, toastError } from './ui.js';
 import { openExternal } from './bridge.js';
-import { openLocalPath, pathRoute } from './file-links.js';
+import { openLocalPath, pathRoutes } from './file-links.js';
 import { parseMarkdown } from './markdown-model.js';
 import { autoLabel } from './agentrail-model.js';
 import { answerable, pathSegments, processSummary, answerTables, turnCache, locateHit } from './agent-answer-model.js';
@@ -273,10 +273,10 @@ async function probePaths(texts, cwd, src) {
   const routes = new Map();
   const files = new Set();
   for (const text of texts) for (const seg of pathSegments(text, cwd, app.home)) if (seg.abs) files.add(seg.abs);
-  await Promise.all([...files].slice(0, MAX_PROBES).map(async (path) => {
-    const route = await pathRoute({ ws: src.ws, terminal: src.terminal, path });
-    if (route) routes.set(path, route);
-  }));
+  const list = [...files].slice(0, MAX_PROBES);
+  if (!list.length) return routes;
+  const found = await pathRoutes(list.map((path) => ({ ws: src.ws, terminal: src.terminal, path })));
+  list.forEach((path, i) => { if (found[i]) routes.set(path, found[i]); });
   return routes;
 }
 

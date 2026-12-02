@@ -311,29 +311,64 @@ export function closeMenu(reason = 'programmatic') { if (menuEl) { const m = men
 // A row's identity across updates: its id when two rows may read the same
 // (two Agents with one name), else its label.
 const itemKey = (it) => String(it.id ?? it.label);
-function sameMenuItem(node, it) {
-  if (!node) return false;
-  if (it === '-') return node.tagName === 'HR';
-  if (it.header) return node.classList?.contains('mh') && node.textContent === String(it.header);
-  return node.tagName === 'BUTTON' && node.dataset.itemKey === itemKey(it);
+function menuSlotSig(slot) {
+  if (!slot) return '';
+  if (typeof slot !== 'object') return null;
+  const cls = typeof slot.className === 'string'
+    ? slot.className
+    : (typeof slot.getAttribute === 'function' ? slot.getAttribute('class') : null) || slot.className?.baseVal || '';
+  const sig = slot._childrenSignature;
+  if (typeof sig === 'string' && (sig.startsWith('icon:') || sig.startsWith('brand:'))) {
+    return sig + '\0' + cls;
+  }
+  if (slot.tagName === 'IMG' && (!slot.childNodes || slot.childNodes.length === 0)) {
+    const src = typeof slot.getAttribute === 'function' ? slot.getAttribute('src') : slot.src;
+    return 'img:' + (src || '') + '\0' + cls;
+  }
+  return null;
+}
+function sameMenuSig(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] === null || b[i] === null || a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function fillMenuItem(node, it) {
-  if (it === '-') return;
+  if (it === '-') return false;
   if (it.header) {
+    const text = String(it.header);
+    const sig = ['h', text, !!it.url, it.title || ''];
+    if (sameMenuSig(node._menuSig, sig)) return false;
     node.className = 'mh' + (it.url ? ' url' : '');
     node.title = it.title || '';
-    node.textContent = String(it.header);
-    return;
+    node.textContent = text;
+    node._menuSig = sig;
+    return true;
   }
+  // Always refresh handlers first so closure-only changes take effect even when
+  // the row's visual signature is unchanged (quickcommands-menu-refresh.vm.mjs).
+  node.onclick = () => { if (it.disabled) return; if (!it.keep) closeMenu('action'); it.onClick?.(); };
+  node._onDelete = it.onDelete || null;
   const radio = it.checked !== undefined;
+  const label = String(it.label);
+  const key = itemKey(it);
+  const subSig = typeof it.sub === 'object' && it.sub !== null ? null : (it.sub ? String(it.sub) : '');
+  const sig = [
+    'b', label, key, !!it.danger, radio, !!it.checkbox, radio ? !!it.checked : false,
+    !!it.disabled, it.title || '', it.icon || '',
+    menuSlotSig(it.logo), menuSlotSig(it.mark),
+    it.key ? String(it.key) : '', subSig, !!it.warn,
+  ];
+  if (sameMenuSig(node._menuSig, sig)) return false;
   node.className = it.danger ? 'danger' : '';
   node.setAttribute('role', radio ? (it.checkbox ? 'menuitemcheckbox' : 'menuitemradio') : 'menuitem');
   if (it.disabled) node.setAttribute('aria-disabled', 'true'); else node.removeAttribute('aria-disabled');
   if (radio) node.setAttribute('aria-checked', String(!!it.checked)); else node.removeAttribute('aria-checked');
   node.title = it.title || '';
-  node.dataset.itemLabel = String(it.label);
-  node.dataset.itemKey = itemKey(it);
+  node.dataset.itemLabel = label;
+  node.dataset.itemKey = key;
   // replaceChildren, unlike the h() helper, turns null into the text "null":
   // filter absent slots out.
   node.replaceChildren(...[
@@ -344,8 +379,8 @@ function fillMenuItem(node, it) {
     // .sub is ellipsized at 45% of the row: its own hover shows all of it.
     it.key ? h('span.k', it.key) : it.sub ? h('span.sub' + (it.warn ? '.warn' : ''), { title: String(it.sub) }, it.sub) : null,
   ].filter((child) => child != null));
-  node.onclick = () => { if (it.disabled) return; if (!it.keep) closeMenu('action'); it.onClick?.(); };
-  node._onDelete = it.onDelete || null;
+  node._menuSig = sig;
+  return true;
 }
 
 function makeMenuItem(it) {
@@ -367,22 +402,46 @@ export function contextMenu(x, y, items, { wide = false, anchor = null, label = 
     const hadFocus = el.contains(document.activeElement);
     const focusLabel = hadFocus ? (document.activeElement?.dataset?.itemKey || null) : null;
     const old = [...el.children];
+    const buckets = new Map();
+    for (const n of old) {
+      const k = n.tagName === 'HR' ? '-'
+        : n.classList?.contains('mh') ? 'h\0' + n.textContent
+          : n.tagName === 'BUTTON' && n.dataset?.itemKey !== undefined ? 'b\0' + n.dataset.itemKey
+            : null;
+      if (k === null) continue;
+      let q = buckets.get(k);
+      if (!q) { q = []; buckets.set(k, q); }
+      q.push(n);
+    }
+    const heads = new Map();
     const used = new Set();
     const final = [];
+    let changed = false;
     for (const it of next) {
-      let node = old.find((n) => !used.has(n) && sameMenuItem(n, it));
-      if (node) { used.add(node); fillMenuItem(node, it); }
-      else node = makeMenuItem(it);
+      const k = it === '-' ? '-' : it.header ? 'h\0' + String(it.header) : 'b\0' + itemKey(it);
+      const q = buckets.get(k);
+      const idx = heads.get(k) || 0;
+      let node = q && idx < q.length ? q[idx] : null;
+      if (node) {
+        heads.set(k, idx + 1);
+        used.add(node);
+        if (fillMenuItem(node, it)) changed = true;
+      } else {
+        node = makeMenuItem(it);
+        changed = true;
+      }
       final.push(node);
     }
-    for (const n of old) if (!used.has(n) && n.parentNode === el) n.remove();
+    for (const n of old) if (!used.has(n) && n.parentNode === el) { n.remove(); changed = true; }
     for (let i = 0; i < final.length; i++) {
-      if (el.children[i] !== final[i]) el.insertBefore(final[i], el.children[i] || null);
+      if (el.children[i] !== final[i]) { el.insertBefore(final[i], el.children[i] || null); changed = true; }
     }
     // New rows may make the menu taller than the space below its anchor; keep
     // every row on screen without touching focus.
-    const box = el.getBoundingClientRect();
-    if (box.bottom > innerHeight - 6) el.style.top = Math.max(4, innerHeight - box.height - 6) + 'px';
+    if (changed) {
+      const box = el.getBoundingClientRect();
+      if (box.bottom > innerHeight - 6) el.style.top = Math.max(4, innerHeight - box.height - 6) + 'px';
+    }
     if (!hadFocus) return;
     const active = document.activeElement;
     if (active && active !== el && el.contains(active)) return; // same node still focused
@@ -681,15 +740,19 @@ export function pickFolder({ title = '选择文件夹', start, multi = false, ho
   let current = null;
   let sel = 0;
   let picked = false; // the user chose a row in this directory
+  let optionEls = [];
+  let markedSel = -1;
   const checked = new Set(); // multi: repositories checked here
+  const repoBoxes = new Map();
   const crumbs = h('div.browse-path');
   const list = h('div.browse-list', { role: 'listbox', tabindex: '0', 'aria-label': '子文件夹' });
   const err = h('div.error-text', { role: 'alert' });
   const warn = h('div.browse-warn', { role: 'status', 'aria-live': 'polite' });
   const repoList = h('div.browse-repos', { role: 'group', 'aria-label': '这里的仓库' });
-  const allRepos = h('button.btn.sm', { type: 'button', onclick: () => { for (const r of current?.repos || []) checked.add(r.path); paintRepos(); } });
-  const none = h('button.btn.sm', { type: 'button', onclick: () => { checked.clear(); paintRepos(); } }, '清空');
-  const repoHead = h('div.browse-tools', h('span.browse-repos-title'), h('span.fill'), allRepos, none);
+  const repoTitle = h('span.browse-repos-title');
+  const allRepos = h('button.btn.sm', { type: 'button', onclick: () => { for (const r of current?.repos || []) checked.add(r.path); syncRepos(true); } });
+  const none = h('button.btn.sm', { type: 'button', onclick: () => { checked.clear(); syncRepos(true); } }, '清空');
+  const repoHead = h('div.browse-tools', repoTitle, h('span.fill'), allRepos, none);
   let choose = null; // footer button (multi relabels it)
   const pathInput = h('input.text.code', { dataset: { localEnter: '1', draft: 'off' }, 'aria-label': '路径', placeholder: '/path/to/folder', spellcheck: 'false' });
   const render = () => {
@@ -701,48 +764,77 @@ export function pickFolder({ title = '选择文件夹', start, multi = false, ho
     });
     pathInput.value = current.path;
     list.textContent = '';
+    optionEls = [];
+    markedSel = -1;
     const rows = [];
     if (current.parent) rows.push({ name: '..', path: current.parent, up: true });
     rows.push(...current.entries);
-    if (!current.entries.length) list.append(h('div.none', { style: { padding: '10px', color: 'var(--muted)' } }, '没有子文件夹'));
+    const frag = typeof document.createDocumentFragment === 'function' ? document.createDocumentFragment() : null;
+    const nodes = [];
+    const push = (el) => (frag ? frag.append(el) : nodes.push(el));
+    if (!current.entries.length) push(h('div.none', { style: { padding: '10px', color: 'var(--muted)' } }, '没有子文件夹'));
     rows.forEach((e, i) => {
-      list.append(h('div', {
+      const opt = h('div', {
         role: 'option', id: 'bo-' + i, 'aria-selected': 'false', class: e.name.startsWith('.') && !e.up ? 'hidden-dir' : '',
         onclick: () => { sel = i; picked = true; mark(); }, ondblclick: () => go(e.path),
       }, icon(e.up ? 'back' : 'folder'), h('span.browse-name', e.name),
       e.worktree ? h('span.browse-git', { title: '这是 worktree：加入它的仓库后自动出现' }, 'worktree')
-        : e.git ? h('span.browse-git', { title: '这是 git 检出' }, 'git') : null));
+        : e.git ? h('span.browse-git', { title: '这是 git 检出' }, 'git') : null);
+      optionEls.push(opt);
+      push(opt);
     });
+    if (frag) list.append(frag);
+    else if (nodes.length) list.append(...nodes);
     list._rows = rows;
     mark();
-    paintRepos();
+    buildRepos();
   };
   const name = (p) => p.split('/').filter(Boolean).pop() || '/';
   // The candidate list and the warning. A plain directory still joins (with
   // nothing checked); only task and worktree views need a git checkout.
-  const paintRepos = () => {
+  const buildRepos = () => {
     if (!multi || !current) return;
     const repos = current.repos || [];
-    repoHead.querySelector('.browse-repos-title').textContent = repos.length ? `这里的仓库（${repos.length}）` : '';
+    repoBoxes.clear();
+    const frag = typeof document.createDocumentFragment === 'function' ? document.createDocumentFragment() : null;
+    const nodes = [];
+    const push = (el) => (frag ? frag.append(el) : nodes.push(el));
+    for (const r of repos) {
+      const box = h('input', { type: 'checkbox', checked: checked.has(r.path) || undefined, 'aria-label': `选择仓库 ${r.name}` });
+      box.addEventListener('change', () => { if (box.checked) checked.add(r.path); else checked.delete(r.path); syncRepos(false); });
+      repoBoxes.set(r.path, box);
+      push(h('label.browse-repo', { dataset: { path: r.path }, title: r.path }, box, icon('repo'), h('span.browse-name', r.name)));
+    }
+    if (current.reposTruncated) push(h('div.hint', '这里的文件夹太多，只列出了一部分；可以进入子文件夹再选。'));
+    if (frag) repoList.replaceChildren(frag);
+    else repoList.replaceChildren(...nodes);
+    syncRepos(false);
+  };
+  const syncRepos = (syncChecks = true) => {
+    if (!multi || !current) return;
+    const repos = current.repos || [];
+    repoTitle.textContent = repos.length ? `这里的仓库（${repos.length}）` : '';
     repoHead.hidden = !repos.length;
     repoList.hidden = !repos.length;
     allRepos.textContent = `勾选全部仓库（${repos.length}）`;
     allRepos.disabled = !repos.length || checked.size === repos.length;
     none.disabled = !checked.size;
-    repoList.replaceChildren(...repos.map((r) => {
-      const box = h('input', { type: 'checkbox', checked: checked.has(r.path) || undefined, 'aria-label': `选择仓库 ${r.name}` });
-      box.addEventListener('change', () => { if (box.checked) checked.add(r.path); else checked.delete(r.path); paintRepos(); });
-      return h('label.browse-repo', { dataset: { path: r.path }, title: r.path }, box, icon('repo'), h('span.browse-name', r.name));
-    }));
-    if (current.reposTruncated) repoList.append(h('div.hint', '这里的文件夹太多，只列出了一部分；可以进入子文件夹再选。'));
+    if (syncChecks) {
+      for (const [path, box] of repoBoxes) box.checked = checked.has(path);
+    }
     if (choose) choose.textContent = checked.size ? `加入所选（${checked.size}）` : '选择此文件夹';
     warn.textContent = checked.size || current.git ? ''
       : `「${name(current.path)}」不是 git 检出，任务和工作树管理不会生效。${repos.length ? `这里有 ${repos.length} 个仓库，可勾选后一次加入；它们的 worktree 会一起出现。` : ''}`;
   };
   const mark = () => {
-    $$('[role="option"]', list).forEach((o, i) => o.setAttribute('aria-selected', picked && i === sel ? 'true' : 'false'));
+    const nextSel = picked && sel >= 0 && sel < optionEls.length ? sel : -1;
+    if (markedSel !== nextSel) {
+      if (markedSel >= 0 && optionEls[markedSel]) optionEls[markedSel].setAttribute('aria-selected', 'false');
+      if (nextSel >= 0 && optionEls[nextSel]) optionEls[nextSel].setAttribute('aria-selected', 'true');
+      markedSel = nextSel;
+    }
     list.setAttribute('aria-activedescendant', 'bo-' + sel);
-    document.getElementById('bo-' + sel)?.scrollIntoView({ block: 'nearest' });
+    optionEls[sel]?.scrollIntoView({ block: 'nearest' });
   };
   const go = async (p) => {
     try { current = await api.browse(p, { repos: multi }); sel = 0; picked = false; checked.clear(); err.textContent = ''; render(); }
@@ -765,7 +857,7 @@ export function pickFolder({ title = '选择文件夹', start, multi = false, ho
       h('p.hint', multi
         ? '双击或回车进入文件夹。勾选「这里的仓库」可一次加入多个，仓库的 worktree 会自动出现；未勾选时选用当前目录。不会扫描更深的目录。'
         : '双击或回车进入文件夹；「选择此文件夹」选用列表中选中的文件夹，未选中时选用当前目录。')),
-    init: (ctl) => { choose = ctl.box.querySelector('footer .btn.primary'); paintRepos(); },
+    init: (ctl) => { choose = ctl.box.querySelector('footer .btn.primary'); syncRepos(false); },
     buttons: [
       { label: '取消', value: null },
       { label: '选择此文件夹', primary: true, onClick: () => {

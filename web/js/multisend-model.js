@@ -30,12 +30,27 @@ const live = (a, terms) => !!a?.terminal && terms.get(a.terminal)?.alive !== fal
 export function candidates({ ws, agents, terms, run }) {
   const list = [...(agents || [])];
   const ctxOf = (a) => a.context || contextOf(ws, a.cwd || '') || '';
+  let rootToTask = null;
+  const taskOfFast = (ctx) => {
+    const k = parseKey(ctx);
+    if (!k) return null;
+    if (k.type === 'task') return k.name;
+    if (!rootToTask) {
+      rootToTask = new Map();
+      for (const t of ws?.tasks || []) {
+        for (const r of t.roots || []) {
+          if (!rootToTask.has(r)) rootToTask.set(r, t.name || null);
+        }
+      }
+    }
+    return rootToTask.get(k.path) ?? null;
+  };
   const self = list.find((a) => a.run === run);
-  const task = self ? taskOf(ws, ctxOf(self)) : null;
+  const task = self ? taskOfFast(ctxOf(self)) : null;
   const sameTask = [], others = [];
   for (const a of list) {
     if (a.run === run || !live(a, terms)) continue;
-    (task && taskOf(ws, ctxOf(a)) === task ? sameTask : others).push(a);
+    (task && taskOfFast(ctxOf(a)) === task ? sameTask : others).push(a);
   }
   return { task, sameTask, others };
 }

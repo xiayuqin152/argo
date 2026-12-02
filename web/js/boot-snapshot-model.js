@@ -15,6 +15,8 @@
 //   * only data confirmed by a live read is written, coalesced into one write
 //     per 2 s, pushed back while the user is typing, and flushed with the
 //     layout on unload.
+import { terminalLeaves } from './revisit-model.js';
+
 export const BOOT_SNAPSHOT_VERSION = 1;
 export const BOOT_SNAPSHOT_PREFIX = 'loom.boot.';
 export const BOOT_SNAPSHOT_MAX = 64 << 10; // serialized length (UTF-16 code units, what localStorage counts)
@@ -105,6 +107,31 @@ export function parseBootSnapshot(raw, { hostID, wsId } = {}) {
   return r;
 }
 
+// Convert a parsed boot snapshot's terminal entries into live-shaped terminal
+// descriptors for showPrefetched({ save: false }), only when every terminal
+// leaf referenced by the saved layout `ui.contexts` is present in the snapshot.
+export function bootSnapshotTerminals(snapshot, ui) {
+  if (!snapshot || !Array.isArray(snapshot.terminals) || !snapshot.terminals.length || !snapshot.wsId) return null;
+  const list = snapshot.terminals.filter((t) => isObj(t) && typeof t.id === 'string' && t.id);
+  if (!list.length) return null;
+  const ids = new Set(list.map((t) => t.id));
+  for (const c of Object.values(ui?.contexts || {})) {
+    for (const tab of Array.isArray(c?.tabs) ? c.tabs : []) {
+      if (terminalLeaves(tab?.tree).some((id) => !ids.has(id))) return null;
+    }
+  }
+  return list.map((t) => ({
+    id: t.id,
+    ws: snapshot.wsId,
+    context: t.context || '',
+    cwd: t.cwd || '',
+    alive: true,
+    ...(t.pinned === true && t.title ? { pinned: true, title: t.title } : {}),
+    ...(t.agent ? { agent: { ...t.agent } } : {}),
+    ...(t.engine && !t.agent ? { unmanaged: { engine: t.engine } } : {}),
+  }));
+}
+
 // What may be written now: the page's data for workspace `wsId`, or null
 // while a section has not been confirmed by a live read for that workspace
 // (or the layout record is blocked, or the host is unknown). `confirmed`
@@ -169,6 +196,19 @@ export function createBootSnapshotWriter({ storage, collect, now = () => Date.no
     // Confirmed data changed. Coalesced: the first change starts the 2 s window.
     mark() { dirty = true; if (!timer) schedule(BOOT_SNAPSHOT_DELAY_MS); },
     flush,
+    // Read a stored record for this host/workspace; remove an invalid one.
+    read(hostID, wsId) {
+      const key = bootSnapshotKey(hostID);
+      if (!key) return null;
+      let raw = null;
+      try { raw = storage.getItem(key); } catch { return null; }
+      if (raw === null) return null;
+      const parsed = parseBootSnapshot(raw, { hostID, wsId });
+      if (parsed) return parsed;
+      try { storage.removeItem(key); } catch { /* storage unusable */ }
+      stats.removed++;
+      return null;
+    },
     // Remove a stored record that is not usable for this host/workspace.
     prune(hostID, wsId) {
       const key = bootSnapshotKey(hostID);

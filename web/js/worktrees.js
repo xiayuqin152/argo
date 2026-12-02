@@ -2,7 +2,7 @@
 // panel: a compact table of every Git worktree of a Project's repositories,
 // filters, safe batch deletion, a confirmation that lists exactly what a
 // forced delete loses, and stale-record pruning.
-import { h, icon, basename, asset, bus, timeTag, store, morph } from './util.js';
+import { h, icon, basename, asset, ensureStylesheet, bus, timeTag, store, morph } from './util.js';
 import { apiFor, api } from './api.js';
 import { activeHostID } from './host-client.js';
 import { app, hostFocused, whileRemovingRoots, refreshProjectViews } from './state.js';
@@ -18,10 +18,6 @@ import { rootKey, contextRoots, contextLabel } from './contexts.js';
 import { storageSlot, LAYOUT_WS } from './host-storage.js';
 import { upgradeUi } from './layout-model.js';
 import { hasCap, CAP } from './caps.js';
-
-if (!document.querySelector('link[data-loom="worktrees"]')) {
-  document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/worktrees.css'), dataset: { loom: 'worktrees' } }));
-}
 
 function projectOptions() {
   return [...(app.projects || []).map((p) => ({ id: p.id, label: p.name })), { id: 'all', label: '全部项目' }];
@@ -123,6 +119,7 @@ function localChanged(entry, protect = localProtection()) {
 // `filter` opens on one of M.FILTERS (the monitor's 「清理工作区」 opens
 // 「陈旧可删」, U166); anything else is 「全部」.
 export async function openWorktrees({ projectId, filter } = {}) {
+  ensureStylesheet('worktrees', asset('/css/worktrees.css'));
   if (!app.projects?.length) { toast('先添加一个项目', 'warn'); return false; }
   const state = {
     project: projectId || app.ws?.projectId || app.projects[0].id,

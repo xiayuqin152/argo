@@ -11,7 +11,7 @@
 // (settings-search.js): a `.set-row` with its `.lbl` title and <small> notes,
 // a `.set-group` with an <h3>, an aria-labelled radiogroup; `data-keywords`
 // adds words a title does not say.
-import { h, icon, isMac, bus } from './util.js';
+import { h, icon, isMac, bus, debounce } from './util.js';
 import { app, saveSettings, DEFAULT_SETTINGS } from './state.js';
 import { inNativeShell, shellHas, shellUpgradeToast, SHELL_CAP, post, previewNotificationSound, sendTestNotification, canOpenInApp } from './bridge.js';
 import { api } from './api.js';
@@ -43,7 +43,7 @@ import { marks as newMarks, newDot } from './whats-new.js';
 import { dataPrivacySettings } from './data-privacy.js';
 import { settingItems, createSettingsSearch, firstControl } from './settings-search.js';
 import { columnSelectNote } from './term-select.js';
-import { toolDriftRow } from './tool-drift.js';
+import { toolDriftRow, refreshToolDrift } from './tool-drift.js';
 import { cliEnvSettings, cliEnvFound } from './cli-env.js';
 import { configTransferFooter } from './config-transfer.js';
 import { NOTIFY_SOUND_OPTIONS, normalizeNotifySound, normalizeNotifyVolume } from './notify-bridge-model.js';
@@ -83,7 +83,16 @@ let activeCat = 'terminal';
 // A closed page built before a capability change is rebuilt before the
 // palette reads it (settingCommands).
 let stale = false;
-bus.on('caps', () => { if (!open) stale = true; });
+let hostDirty = false;
+let hostRenderFrame = 0;
+let paletteRelistFrame = 0;
+function cancelHostRender() {
+  if (hostRenderFrame) { cancelAnimationFrame(hostRenderFrame); hostRenderFrame = 0; }
+}
+bus.on('caps', () => {
+  if (!open) stale = true;
+  else page?.invalidateIndex?.();
+});
 // 「正在使用」 follows the appearance actually on screen: with 「跟随系统」 the
 // OS can flip it while the page is open.
 let shownMode = null;
@@ -160,6 +169,8 @@ export function openSettings(cat) {
 
 export function closeSettings({ focus = true } = {}) {
   if (!open) return false;
+  cancelHostRender();
+  page?.cancelSearch?.();
   page?.resetFocus?.cancel();
   open = false;
   if (hostEl) hostEl.hidden = true;
@@ -224,6 +235,10 @@ export const SETTINGS_INDEX = [
 // so its tabs start no 「新」 mark's clock (IA-06).
 function buildPage({ quiet = false } = {}) {
   const s = app.settings;
+  cancelHostRender();
+  page?.resetFocus?.cancel();
+  page?.dispose?.();
+  hostDirty = false;
   stale = false;
   shownMode = effectiveAppearance();
   hostEl.textContent = '';
@@ -239,6 +254,7 @@ function buildPage({ quiet = false } = {}) {
     const secs = h('div.settings-ext-sections');
     const box = h('div.settings-section-body', own, secs);
     const panel = h('section.settings-panel', { role: 'tabpanel', id: panelId, 'aria-labelledby': tabId }, box);
+    panel.hidden = true;
     const tab = h('button.settings-tab', { type: 'button', role: 'tab', id: tabId, 'aria-controls': panelId, 'aria-selected': 'false', tabindex: '-1',
       dataset: { cat: id }, onclick: () => show(id) }, icon(iconName), h('span', label), quiet ? null : newDot('set:' + id));
     const def = { id, label, keep, optional, own, secs, box, panel, tab, render };
@@ -319,9 +335,10 @@ function buildPage({ quiet = false } = {}) {
       h('p.settings-desc', 'Argo 右侧的内嵌编辑器，编辑器、快捷键、主题和插件都在它自己的设置里。编辑器标签独立于左侧终端：切换标签或工作区会保留未保存内容，关闭标签时由 VS Code 确认保存，最多保留 12 个编辑器窗口。'))) });
 
   // v1.30: shell lines and Agent launch presets, global or per Project.
-  add('quick', '常用命令', 'terminal', { render: (box) => quickCommandSettings(box) });
+  add('quick', '常用命令', 'terminal', { keep: true, render: (box) => quickCommandSettings(box) });
 
   // Team roles and Agent CLI are added by team.js.
+  const cliEnvGroup = cliEnvSettings();
   add('agent', 'Agent', 'agents', { render: (box) => box.append(
     h('h2.settings-h', 'Agent'),
     h('p.settings-desc', 'Agent 改文件的方式、团队角色和可用的 Agent CLI。'),
@@ -338,7 +355,7 @@ function buildPage({ quiet = false } = {}) {
       h('div.set-row', h('div.lbl', '侧栏点击跟随', h('small', '默认关：单击 Agent 只选中，双击或按 Enter 打开；开启后单击直接跳到该 Agent 的终端')),
         sw('sidebarFollowOnPress', '侧栏点击跟随', s)),
       keepAwakeRow()),
-    cliEnvSettings()) });
+    cliEnvGroup) });
 
   // WF-FF: what creating a task worktree may do to the repository's Git
   // state. Off by default: a fast-forward moves the user's branch and working
@@ -424,6 +441,10 @@ function buildPage({ quiet = false } = {}) {
     }
   } });
 
+  const browserDrift = toolDriftRow('argo_browser', { fetch: !quiet });
+  const phoneDrift = toolDriftRow('argo_phone', { fetch: false });
+  const phoneChannel = phoneChannelRow();
+  const deviceTools = deviceToolsGroup();
   add('browser', '浏览器与手机', 'open', { render: (box) => box.append(
     h('h2.settings-h', '浏览器与手机'),
     h('p.settings-desc', 'Agent 使用浏览器和手机时的窗格与工具，以及终端链接的打开方式。'),
@@ -432,7 +453,7 @@ function buildPage({ quiet = false } = {}) {
         sw('browserAutoOpen', 'Agent 使用浏览器时在它的终端旁自动打开', s)),
       h('div.set-row', h('div.lbl', '为 Agent 自动注册浏览器工具', h('small', hostScopeNote() + 'Argo 启动的 Claude/Codex 可直接调用 browser_click 等工具；只对该会话生效，不改你的 Claude/Codex 配置；新启动的 Agent 生效，已在运行的列在下方，可重启并接原会话')),
         sw('browserAgentTools', '为 Agent 自动注册浏览器工具', s)),
-      toolDriftRow('argo_browser'),
+      browserDrift,
       h('div.set-row', h('div.lbl', '每个 Agent 最多开几个标签', h('small', hostScopeNote() + 'Agent 默认在自己当前的标签里跳转，只有明确要求新开才多开一个；达到上限后改用它最久没用、且你没接管的标签，不会动你的或别的 Agent 的标签。1–20')),
         agentTabLimitInput(s)),
       h('div.set-row', h('div.lbl', '终端链接打开方式对调', h('small', s.browserLinkSwap ? `${isMac ? '⌘' : 'Ctrl'}+点击用系统浏览器，${isMac ? '⇧⌘' : 'Shift+Ctrl'}+点击用 Argo 浏览器` : `${isMac ? '⌘' : 'Ctrl'}+点击用 Argo 浏览器，${isMac ? '⇧⌘' : 'Shift+Ctrl'}+点击用系统浏览器`)),
@@ -447,9 +468,9 @@ function buildPage({ quiet = false } = {}) {
       h('p.settings-desc', 'Android 支持 Agent 截图、点按和输入；iOS 支持设备发现和按需截图。手机插在 Mac 上，ADB 随 App 内置；首次使用请在 Mac 能力中允许手机，iPhone 需解锁并信任 Mac。'),
       h('div.set-row', h('div.lbl', '为 Agent 自动注册手机工具', h('small', hostScopeNote() + 'Argo 启动的 Claude/Codex 可直接调用 phone_screenshot、phone_ui_tree、phone_tap 等工具；只对该会话生效，不改你的 Claude/Codex 配置；新启动的 Agent 生效，已在运行的列在下方，可重启并接原会话')),
         sw('phoneAgentTools', '为 Agent 自动注册手机工具', s)),
-      toolDriftRow('argo_phone'),
-      phoneChannelRow(),
-      deviceToolsGroup())) });
+      phoneDrift,
+      phoneChannel,
+      deviceTools)) });
 
   // R9: managed device-bridge tools (Android adb + built-in iOS usbmux), with
   // an in-settings self-update button for the downloadable adb binary.
@@ -515,11 +536,14 @@ function buildPage({ quiet = false } = {}) {
     bus.emit('settings-category', activeCat);
   };
 
+  let cmdCache = null;
+  const invalidateIndex = () => { cmdCache = null; };
   const visibleTabs = () => defs.filter((d) => !d.tab.hidden).map((d) => d.tab);
   const render = () => {
     const claim = page?.content === content ? page.resetFocus : null;
     claim?.beforePaint();
     try {
+      invalidateIndex();
       const active = document.activeElement;
       const focusKey = active && content.contains(active) ? active.dataset.key || active.id || null : null;
       for (const d of defs) {
@@ -564,22 +588,31 @@ function buildPage({ quiet = false } = {}) {
     title: `搜索设置 (${isMac ? '⌘F' : 'Ctrl+Shift+F'})` });
   const status = h('p.set-search-status', { role: 'status' });
   const search = createSettingsSearch({ content, cats, show, active: () => activeCat }, status);
-  query.addEventListener('input', (e) => { if (!e.isComposing) search.set(query.value); });
-  query.addEventListener('compositionend', () => search.set(query.value));
+  const runSearch = debounce(() => search.set(query.value), 60);
+  const cancelSearch = () => runSearch.cancel();
+  const flushSearch = () => { runSearch.cancel(); search.set(query.value); };
+  query.addEventListener('input', (e) => {
+    if (e.isComposing) return;
+    if (!query.value) { cancelSearch(); search.set(''); return; }
+    runSearch();
+  });
+  query.addEventListener('compositionend', () => { cancelSearch(); search.set(query.value); });
   query.addEventListener('keydown', (e) => {
     if (isImeOwned(e)) return;
     if (e.key === 'Escape' && query.value) {
       // The first Esc clears the query; the next one leaves the page.
       e.preventDefault();
+      cancelSearch();
       query.value = '';
       search.set('');
     } else if (e.key === 'Enter' && query.value.trim()) {
       e.preventDefault();
+      flushSearch();
       const c = search.firstControl();
       if (c) { c.scrollIntoView({ block: 'nearest' }); c.focus(); }
     }
   });
-  const clearSearch = () => { if (query.value) { query.value = ''; search.set(''); } };
+  const clearSearch = () => { cancelSearch(); if (query.value) { query.value = ''; search.set(''); } };
   const reveal = (key) => {
     const it = settingItems(cats()).find((x) => x.key === key);
     if (!it) return false;
@@ -609,19 +642,33 @@ function buildPage({ quiet = false } = {}) {
   // the one reading it: re-run its query (an input event on the palette's
   // own field) so a late row is listed without another keystroke.
   let relist = 0;
-  new MutationObserver(() => {
+  const mo = new MutationObserver(() => {
+    cmdCache = null;
     if (open || relist || !document.querySelector('.palette input')) return;
     relist = requestAnimationFrame(() => {
       relist = 0;
       const input = document.querySelector('.palette input');
       if (!open && page?.content === content && input?.value.startsWith('>')) input.dispatchEvent(new Event('input'));
     });
-  }).observe(content, { childList: true, subtree: true });
+  });
+  const dispose = () => {
+    mo.disconnect();
+    if (relist) { cancelAnimationFrame(relist); relist = 0; }
+    cancelSearch();
+  };
 
   // tabs must expose the same order the nav renders
-  page = { shell, nav, content, tabs: defs.map((d) => ({ id: d.id, el: d.tab })), render, show, cats, query, clearSearch, reveal };
+  page = {
+    shell, nav, content, tabs: defs.map((d) => ({ id: d.id, el: d.tab })),
+    render, show, cats, query, clearSearch, reveal,
+    invalidateIndex, cancelSearch,
+    getCmdCache: () => cmdCache,
+    setCmdCache: (v) => { cmdCache = v; },
+    dispose,
+  };
   render();
   show(defs.find((d) => d.id === activeCat && !d.tab.hidden)?.id || 'terminal');
+  mo.observe(content, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'data-keywords'], characterData: true });
 }
 
 // ⌘F while the page is open (the `find` command asks first).
@@ -630,6 +677,36 @@ export function focusSettingsSearch() {
   page.query.focus();
   page.query.select();
   return true;
+}
+
+function buildCommandIndex(p) {
+  const items = settingItems(p.cats());
+  const byCat = new Map();
+  const matched = new Map();
+  for (const it of items) {
+    let list = byCat.get(it.cat);
+    if (!list) { list = []; byCat.set(it.cat, list); }
+    list.push(it);
+    matched.set(it, []);
+  }
+  const unmatched = [];
+  for (const e of SETTINGS_INDEX) {
+    const el = p.content.querySelector(`#settings-panel-${e.cat} ${e.sel}`);
+    const list = el && byCat.get(e.cat);
+    const at = list ? list.findLast((it) => it.el.contains(el)) : null;
+    if (at) matched.get(at).push(e);
+    else unmatched.push(e);
+  }
+  const rows = items.map((it) => ({
+    id: 'setting:' + it.key,
+    key: it.key,
+    title: '设置：' + it.title,
+    category: it.kind === 'cat' ? '设置' : '设置 · ' + it.catLabel,
+    baseKeywords: [it.desc, it.keywords].filter(Boolean).join(' '),
+    switchKey: it.kind === 'row' ? (it.el.querySelector('[role="switch"][data-key]')?.dataset.key || '') : '',
+    indexEntries: matched.get(it),
+  }));
+  return { indexLen: SETTINGS_INDEX.length, rows, unmatched };
 }
 
 // Command palette entries 「设置：〈标题〉」 (FT52-01), read from the page
@@ -644,35 +721,48 @@ export function settingCommands() {
     }
     buildPage({ quiet: true });
   }
-  const items = settingItems(page.cats());
-  // IA-01 words go to the innermost item holding the entry's element (items
-  // are in document order, rows last); an entry the page does not show is
-  // listed with its reason, or not at all.
-  const extra = new Map(), missing = [];
-  for (const e of SETTINGS_INDEX) {
-    if (e.hidden?.()) continue;
-    const el = page.content.querySelector(`#settings-panel-${e.cat} ${e.sel}`);
-    const at = el && items.findLast((it) => it.cat === e.cat && it.el.contains(el));
-    if (at) extra.set(at, [extra.get(at), e.k].filter(Boolean).join(' '));
-    else if (e.why?.()) missing.push(e);
+  if (!open && hostDirty && page) {
+    hostDirty = false;
+    decorate(page.content);
+  }
+  let cache = page.getCmdCache();
+  if (!cache || cache.indexLen !== SETTINGS_INDEX.length) {
+    cache = buildCommandIndex(page);
+    page.setCmdCache(cache);
   }
   // The listed switch states come from loomd, not only from this page's cache.
   syncHost();
-  return [
-    ...items.map((it) => {
-      const cmd = {
-        id: 'setting:' + it.key, title: '设置：' + it.title, category: it.kind === 'cat' ? '设置' : '设置 · ' + it.catLabel,
-        icon: 'settings', keys: [], keywords: [it.desc, it.keywords, extra.get(it)].filter(Boolean).join(' '), setting: true,
-        run: () => revealSetting(it.key),
-      };
-      // FT154-04: a switch of this page flips right here, with its state shown.
-      const key = it.kind === 'row' && it.el.querySelector('[role="switch"][data-key]')?.dataset.key;
-      if (!key || !(key in labels)) return cmd;
-  const state = hostState().errors[key] ? '未能读取' : onOff(app.settings[key]);
-      return { ...cmd, title: `${cmd.title} · ${state}`, run: () => flipFromPalette(key) };
-    }),
-    ...missing.map((e) => ({ id: 'setting-off:' + e.label, title: '设置：' + e.label, category: '设置', icon: 'settings', keys: [], keywords: e.k, setting: true, why: e.why(), run: () => {} })),
-  ];
+  const errors = hostState().errors;
+  const out = [];
+  for (const r of cache.rows) {
+    let keywords = r.baseKeywords;
+    if (r.indexEntries.length) {
+      const extra = r.indexEntries.filter((e) => !e.hidden?.()).map((e) => e.k).filter(Boolean).join(' ');
+      if (extra) keywords = keywords ? `${keywords} ${extra}` : extra;
+    }
+    // FT154-04: a switch of this page flips right here, with its state shown.
+    const key = r.switchKey;
+    if (key && key in labels) {
+      const state = errors[key] ? '未能读取' : onOff(app.settings[key]);
+      out.push({
+        id: r.id, title: `${r.title} · ${state}`, category: r.category,
+        icon: 'settings', keys: [], keywords, setting: true,
+        run: () => flipFromPalette(key),
+      });
+    } else {
+      out.push({
+        id: r.id, title: r.title, category: r.category,
+        icon: 'settings', keys: [], keywords, setting: true,
+        run: () => revealSetting(r.key),
+      });
+    }
+  }
+  for (const e of cache.unmatched) {
+    if (e.hidden?.()) continue;
+    const why = e.why?.();
+    if (why) out.push({ id: 'setting-off:' + e.label, title: '设置：' + e.label, category: '设置', icon: 'settings', keys: [], keywords: e.k, setting: true, why, run: () => {} });
+  }
+  return out;
 }
 
 // Opens the setting's category with the search cleared, scrolls the item
@@ -695,12 +785,40 @@ function hostWrite(key, value, message) {
   const src = sourceOf(key);
   return writeHost(src, { [src.fields[key]]: value }, {
     onError: (err) => toastError(message, err, { kind: 'warn' }),
-  }).then(() => true, () => false);
+  }).then(() => {
+    if (open && (key === 'browserAgentTools' || key === 'phoneAgentTools')) refreshToolDrift();
+    return true;
+  }, () => false);
 }
-bus.on('host-settings', () => { page?.render(); });
+bus.on('host-settings', (detail) => {
+  if (!open) {
+    hostDirty = true;
+    const input = document.querySelector('.palette input');
+    if (!paletteRelistFrame && input?.value.startsWith('>')) {
+      paletteRelistFrame = requestAnimationFrame(() => {
+        paletteRelistFrame = 0;
+        const cur = document.querySelector('.palette input');
+        if (!open && cur?.value.startsWith('>')) cur.dispatchEvent(new Event('input'));
+      });
+    }
+    return;
+  }
+  if (detail?.batch) {
+    if (!hostRenderFrame) {
+      hostRenderFrame = requestAnimationFrame(() => {
+        hostRenderFrame = 0;
+        if (open) page?.render();
+      });
+    }
+    return;
+  }
+  cancelHostRender();
+  page?.render();
+});
 bus.on('host', () => {
   stale = true;
-  if (open) { page?.render(); syncHost({ fresh: true }); }
+  cancelHostRender();
+  if (open) { buildPage(); syncHost({ fresh: true }); }
 });
 
 // ---- changed marks, reset, unread notes (FT154-02/03) ----
@@ -715,7 +833,8 @@ const defaultOf = (key) => (sourceOf(key) ? hostState().defaults[key] : DEFAULT_
 // render and after a change that does not re-render.
 function decorate(root) {
   const s = app.settings;
-  for (const row of root.querySelectorAll('.set-row')) {
+  const rows = root.classList?.contains('set-row') ? [root] : root.querySelectorAll('.set-row');
+  for (const row of rows) {
     const control = row.querySelector('[data-key]:not(.set-reset)');
     const key = control?.dataset.key;
     if (!key || !(key in labels)) continue;
@@ -745,6 +864,11 @@ function decorate(root) {
     if (words.length) row.dataset.keywords = words.join(' ');
     else delete row.dataset.keywords;
   }
+  if (page) page.invalidateIndex();
+}
+function decorateRow(el) {
+  if (!page) return;
+  decorate(el?.closest?.('.set-row') || page.content);
 }
 
 function resetSetting(key) {
@@ -840,7 +964,7 @@ function num(key, min, max, label, s, step = 1) {
     onchange: (e) => {
       const v = Math.max(min, Math.min(max, Number.isFinite(e.target.valueAsNumber) ? e.target.valueAsNumber : s[key]));
       s[key] = v; e.target.value = v; saveSettings();
-      if (page) decorate(page.content);
+      decorateRow(e.target);
     } });
 }
 // A switch kept by the focused host's loomd (Agent tools): with several hosts
@@ -872,7 +996,7 @@ function fontFamilyInput(s) {
       const v = normalizeFontFamily(e.target.value);
       if (v === null) { toast('这不是字体名列表（不能含 ; { } < > 或控制字符，最长 200 字）', 'warn'); e.target.value = s.termFontFamily || ''; return; }
       s.termFontFamily = v; e.target.value = v; saveSettings();
-      if (page) decorate(page.content);
+      decorateRow(e.target);
     } });
   return h('span.set-font', input, list);
 }
@@ -917,7 +1041,7 @@ function notificationSoundRows(kind, s) {
       e.target.value = String(s[volumeKey]);
       output.value = `${s[volumeKey]}%`;
       saveSettings();
-      if (page) decorate(page.content);
+      decorateRow(e.target);
     } });
   return [
     h('div.set-row.set-sub.notify-sound-settings', h('div.lbl', '提示音', h('small', `${category}通知使用 macOS 内置声音；选择静音只关闭声音，保留系统通知`)), select, preview),
@@ -1007,9 +1131,10 @@ function toggle(key, s) {
   else {
     s[key] = !s[key];
     saveSettings();
-    page?.render();
+    if (open) page?.render();
+    else hostDirty = true;
     wrote = Promise.resolve(true);
   }
-  pick(page?.content || document).find((x) => x.dataset.key === key)?.focus();
+  if (open) pick(page?.content || document).find((x) => x.dataset.key === key)?.focus();
   return wrote;
 }

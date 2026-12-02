@@ -20,6 +20,7 @@ export class TermMask {
     this.pane = pane;
     this.decos = new Set(); // covers on screen; their markers follow the buffer
     this.rowDecos = new WeakMap(); // native BufferLine identity follows scroll/trim
+    this.cleanLine = new WeakMap(); // native BufferLine identity -> last clean full text
     this.done = 0;          // rows below this were asked about (absolute buffer rows)
     this.epoch = 0;
     this.reflow = 0;
@@ -49,6 +50,7 @@ export class TermMask {
     for (const d of this.decos) d.dispose();
     this.decos.clear();
     this.rowDecos = new WeakMap();
+    this.cleanLine = new WeakMap();
     this.done = 0;
     this.again = false;
     this.fails = 0;
@@ -95,15 +97,94 @@ export class TermMask {
       // character back to its physical cell for decorations. Capacity padding
       // and the wide-character wrap pad are not part of a credential.
       let span = b.type === 'normal' ? lineSpan(b, line) : t.cols;
-      const next = y + 1 < b.length ? b.getLine(y + 1) : null, last = line.getCell(span - 1);
-      if (next?.isWrapped && next.getCell(0)?.getWidth() === 2 && last?.getWidth() === 1 && !last.getChars()) span--;
+      if (span > 0 && y + 1 < b.length) {
+        const next = b.getLine(y + 1);
+        if (next?.isWrapped && next.getCell(0, cell)?.getWidth() === 2) {
+          const last = line.getCell(span - 1, cell);
+          if (last?.getWidth() === 1 && !last.getChars()) span--;
+        }
+      }
       const partial = !complete && span > t.cols;
       if (!complete) span = Math.min(span, t.cols);
       const cells = [];
-      for (let x = 0; x < span; x++) { const c = line.getCell(x, cell); cells.push({ chars: c?.getChars() || '', width: c ? c.getWidth() : 1 }); }
+      for (let x = 0; x < span; ) {
+        const c = line.getCell(x, cell);
+        const step = c?.getWidth() || 1;
+        cells.push({ chars: c?.getChars() || '', width: step });
+        for (let i = 1; i < step && x + i < span; i++) cells.push({ chars: '', width: 0 });
+        x += step;
+      }
       return { cells, wrapped: line.isWrapped, partial };
     };
     return logicalLines(getRow, start, end, complete);
+  }
+  readLineTexts(t, start, end, complete = true, maxLines = Infinity) {
+    if (maxLines <= 0) return [];
+    const b = t.buffer.active;
+    const limit = Math.min(end, b.length);
+    let y = Math.max(0, start);
+    if (y >= limit) return [];
+    let line = b.getLine(y);
+    if (complete) {
+      while (y > 0 && line?.isWrapped) {
+        y--;
+        line = b.getLine(y);
+      }
+    }
+    const cell = b.getNullCell();
+    const normal = b.type === 'normal';
+    const out = [];
+    let cur = null;
+    const appendRow = (row, next) => {
+      let span = normal ? lineSpan(b, row) : t.cols;
+      if (span > 0 && next?.isWrapped && next.getCell(0, cell)?.getWidth() === 2) {
+        const last = row.getCell(span - 1, cell);
+        if (last?.getWidth() === 1 && !last.getChars()) span--;
+      }
+      if (!complete && span > t.cols) {
+        cur.partial = true;
+        span = t.cols;
+      }
+      if (span <= 0) return;
+      if (typeof row.translateToString === 'function') {
+        cur.text += row.translateToString(false, 0, span);
+      } else {
+        for (let x = 0; x < span; ) {
+          const c = row.getCell(x, cell);
+          cur.text += c?.getChars() || ' ';
+          x += c?.getWidth() || 1;
+        }
+      }
+    };
+    while (y < limit) {
+      if (!line) {
+        y++;
+        line = y < b.length ? b.getLine(y) : null;
+        continue;
+      }
+      if (!line.isWrapped || !cur) {
+        if (cur && out.length >= maxLines) break;
+        cur = { y, lastY: y, text: '', partial: !complete && !!line.isWrapped, key: line._line ?? line };
+        out.push(cur);
+      }
+      const next = y + 1 < b.length ? b.getLine(y + 1) : null;
+      appendRow(line, next);
+      cur.lastY = y;
+      line = next;
+      y++;
+    }
+    if (!complete) {
+      if (cur && line?.isWrapped) cur.partial = true;
+      return out;
+    }
+    while (cur && y < b.length && line?.isWrapped) {
+      const next = y + 1 < b.length ? b.getLine(y + 1) : null;
+      appendRow(line, next);
+      cur.lastY = y;
+      line = next;
+      y++;
+    }
+    return out;
   }
   // Restart/scroll protects the reading viewport; output covers the cursor's
   // screen. Incomplete wrapped context is covered conservatively; only the
@@ -112,26 +193,43 @@ export class TermMask {
     const t = this.term;
     if (!t) return;
     const b = t.buffer.active;
+    const from = viewport ? b.viewportY : Infinity;
     const end = viewport ? Math.min(b.length, b.viewportY + t.rows) : b.length;
-    for (const l of this.touched(t, viewport ? b.viewportY : Infinity, end, false).lines) {
-      if (!l.partial && redactText(l.text) === l.text) continue;
-      const last = l.at.length ? l.at[l.at.length - 1].y : l.y;
+    const start = Math.max(0, Math.min(from, b.baseY + b.cursorY - t.rows + 1));
+    for (const l of this.readLineTexts(t, start, end, false)) {
+      if (!l.partial) {
+        if (this.cleanLine.get(l.key) === l.text) continue;
+        if (redactText(l.text) === l.text) {
+          this.cleanLine.set(l.key, l.text);
+          continue;
+        }
+        // Covered already for this very text (loomd's answer or an earlier pass).
+        let covered = false;
+        for (const d of this.covers(t, l.y, l.lastY)) {
+          if (d.text !== l.text || d.marker.line < l.y || d.marker.line > l.lastY) continue;
+          covered = true; break;
+        }
+        if (covered) continue;
+        const full = this.readLines(t, l.y, l.lastY + 1, false)[0];
+        if (full) this.cover(t, full, [[0, full.text.trimEnd().length]], 0, true);
+        continue;
+      }
+      const full = this.readLines(t, l.y, l.lastY + 1, false)[0];
+      if (!full) continue;
       // Covered already for this very text (loomd's answer or an earlier pass).
       let covered = false;
-      const missing = l.partial ? new Map(coverRanges(l, [[0, l.text.trimEnd().length]]).map(r => [r.y, r])) : null;
-      for (const d of this.covers(t, l.y, last)) {
-        if (d.text !== l.text || d.marker.line < l.y || d.marker.line > last) continue;
+      const missing = new Map(coverRanges(full, [[0, full.text.trimEnd().length]]).map(r => [r.y, r]));
+      for (const d of this.covers(t, l.y, l.lastY)) {
+        if (d.text !== full.text || d.marker.line < l.y || d.marker.line > l.lastY) continue;
         // Two overlapping windows may have identical text. A partial window
         // needs every row opaque, including the newly revealed edge row.
-        if (missing) {
-          const r = missing.get(d.marker.line);
-          if (r && d.options.x <= r.x && d.options.x + d.options.width >= r.x + r.width) missing.delete(r.y);
-          if (missing.size) continue;
-        }
+        const r = missing.get(d.marker.line);
+        if (r && d.options.x <= r.x && d.options.x + d.options.width >= r.x + r.width) missing.delete(r.y);
+        if (missing.size) continue;
         covered = true; break;
       }
       if (covered) continue;
-      this.cover(t, l, [[0, l.text.trimEnd().length]], 0, true);
+      this.cover(t, full, [[0, full.text.trimEnd().length]], 0, true);
     }
   }
   async scan() {
@@ -142,45 +240,67 @@ export class TermMask {
     // Rough covers wait for loomd's answer however far they scrolled.
     let from = this.done;
     for (const d of this.decos) if (d.rough && d.marker.line >= 0) from = Math.min(from, d.marker.line);
-    const { end, lines } = this.touched(t, from);
     const b = t.buffer.active;
-    if (!lines.length) { this.done = end; return; }
+    const end = b.length;
+    const start = Math.max(0, Math.min(from, b.baseY + b.cursorY - t.rows + 1));
+    let part = this.readLineTexts(t, start, end, true, MASK_BATCH);
+    if (!part.length) { this.done = end; return; }
     // Rows move up when a full scrollback drops its oldest lines while loomd
     // answers; a marker on the first row says by how much.
-    const anchor = t.registerMarker(lines[0].y - (b.baseY + b.cursorY));
+    const anchorStart = part[0].y;
+    const anchor = t.registerMarker(anchorStart - (b.baseY + b.cursorY));
     const epoch = this.epoch;
     this.busy = epoch;
-    let failed = false, shift = 0;
+    let failed = false, shift = 0, batchShift = 0;
     try {
-      for (let i = 0; i < lines.length; i += MASK_BATCH) {
-        const part = lines.slice(i, i + MASK_BATCH);
+      while (part.length) {
         let res;
         try { res = await api.redactSpans(part.map((l) => l.text)); } catch { failed = true; }
         if (epoch !== this.epoch || this.term !== t || !presenting()) return;
         if (this.refreshReflow()) return;
         if (!anchor || anchor.isDisposed) { this.soon(true); return; } // its rows are gone: start over
-        shift = anchor.line - lines[0].y;
+        shift = anchor.line - anchorStart;
+        const delta = shift - batchShift;
         const last = part[part.length - 1];
-        const current = this.readLines(t, part[0].y + shift,
-          failed ? b.length : (last.at.length ? last.at[last.at.length - 1].y : last.y) + shift + 1);
+        const curStart = part[0].y + delta;
         if (failed) {
           // BG238-01: unknown means covered: every line not asked about yet
           // is covered using its current text, not a stale request's cell map.
+          const current = this.readLines(t, Math.max(0, curStart), b.length);
           for (const l of current) this.cover(t, l, [[0, l.text.trimEnd().length]], 0, true);
-          this.done = Math.max(0, Math.min(this.done, lines[i].y + shift));
+          this.done = Math.max(0, Math.min(this.done, curStart));
           break;
         }
+        const current = curStart < 0 ? [] : this.readLineTexts(t, curStart, last.lastY + delta + 1, true);
         // CR/erase can replace text without a resize or marker movement. An
         // answer only owns the corresponding current logical line's text.
         if (current.length !== part.length || part.some((l, k) =>
-          current[k].y !== l.y + shift || current[k].text !== l.text)) {
-          this.done = Math.max(0, Math.min(this.done, part[0].y + shift));
+          current[k].y !== l.y + delta || current[k].text !== l.text)) {
+          this.done = Math.max(0, Math.min(this.done, curStart));
           this.rough(true); // keep existing covers and protect the current viewport
           this.again = false;
           this.soon(false);
           return;
         }
-        current.forEach((l, k) => this.cover(t, l, res?.spans?.[k] || [], 0));
+        for (let k = 0; k < current.length; k++) {
+          const spans = res?.spans?.[k] || [];
+          const l = current[k];
+          if (!spans.length) {
+            if (this.decos.size > 0) {
+              for (const d of this.covers(t, l.y, l.lastY)) d.dispose();
+            }
+            continue;
+          }
+          const full = this.readLines(t, l.y, l.lastY + 1, true)[0];
+          if (full) this.cover(t, full, spans, 0);
+        }
+        const nextCursor = last.lastY + 1 - batchShift;
+        if (nextCursor >= end) break;
+        batchShift = shift;
+        const batchStart = nextCursor + batchShift;
+        const batchEnd = end + batchShift;
+        if (batchStart >= batchEnd || batchEnd <= 0) break;
+        part = this.readLineTexts(t, batchStart, batchEnd, true, MASK_BATCH);
       }
     } finally {
       anchor?.dispose();

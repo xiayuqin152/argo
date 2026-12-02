@@ -47,23 +47,23 @@ export function taskAsk(t) {
 // failed or self-continuing round never waits; only then do an ask, a
 // question or blockers make a member wait (loomd's TaskWaitsOnUser).
 // running | starting | queued | waiting, or null for an ended member.
+const hasEnded = (ended) => ended != null && ended !== '' && ended !== '0001-01-01T00:00:00Z' && Date.parse(ended) > 0;
 export function memberLifecycle(member) {
   const task = member?.task;
   // Native waiting/pending members carry their last state time in ended;
   // only active members require a zero ended timestamp to count as running.
-  const ended = Date.parse(member?.ended) > 0;
   if (task) {
     if (stateEnded(task.state)) {
       return task.state === 'done' && task.outcome === 'blocked' && !task.autoPending && !task.autoNext && taskAsk(task) ? 'waiting' : null;
     }
     if (task.state === 'queued') return 'queued';
     if (task.state === 'starting') return 'starting';
-    if (task.state === 'running' && !ended) return member.ask || taskAsk(task) ? 'waiting' : 'running';
+    if (task.state === 'running' && !hasEnded(member.ended)) return member.ask || taskAsk(task) ? 'waiting' : 'running';
     return null;
   }
   if (member?.status === 'waiting') return 'waiting';
   if (member?.status === 'pending') return 'queued';
-  if (member?.status === 'active' && !ended) return member.ask ? 'waiting' : 'running';
+  if (member?.status === 'active' && !hasEnded(member.ended)) return member.ask ? 'waiting' : 'running';
   return null;
 }
 

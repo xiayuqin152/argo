@@ -26,6 +26,7 @@ const within = (p, root) => p === root || p.startsWith(root.endsWith('/') ? root
 // editor; a manual folder starts terminal-only
 // and ask for a directory the first time the user opens the editor.
 const REPO_KINDS = new Set(['main', 'worktree', 'repo']);
+const TRUNK_KINDS = new Set(['main', 'repo', 'folder']);
 export function contextKind(ws, key) {
   const k = parseKey(key);
   if (!k) return null;
@@ -74,7 +75,13 @@ export function contextRoots(ws, key) {
   if (!ws || !k) return [];
   if (k.type === 'root') return ws.roots.some((r) => r.path === k.path) ? [k.path] : [];
   const t = (ws.tasks || []).find((x) => x.name === k.name);
-  return t ? t.roots.filter((p) => ws.roots.some((r) => r.path === p)) : [];
+  if (!t || !t.roots.length) return [];
+  if (t.roots.length === 1) {
+    const p = t.roots[0];
+    return ws.roots.some((r) => r.path === p) ? [p] : [];
+  }
+  const rootSet = new Set(ws.roots.map((r) => r.path));
+  return t.roots.filter((p) => rootSet.has(p));
 }
 export const contextExists = (ws, key) => contextRoots(ws, key).length > 0;
 
@@ -88,12 +95,20 @@ export const contextExists = (ws, key) => contextRoots(ws, key).length > 0;
 export function editorTabForPath(ws, tabs, active, ctx, path) {
   const root = contextOf(ws, path);
   if (!root) return null;
-  const repo = root.slice(5), authorized = (t) => t.roots.every((p) => ws.roots.some((r) => r.path === p));
+  const repo = root.slice(5);
+  let rootSet = null;
+  const authorized = (t) => {
+    if (!rootSet) rootSet = new Set((ws.roots || []).map((r) => r.path));
+    return t.roots.every((p) => rootSet.has(p));
+  };
   const score = (t) => [t.id === active, t.context === ctx, t.roots.length];
   const best = (tabs || []).filter((t) => t.roots.includes(repo) && authorized(t))
     .sort((a, b) => { const x = score(a), y = score(b); return (y[0] - x[0]) || (y[1] - x[1]) || (y[2] - x[2]); })[0];
   if (best) return { context: best.context, roots: [...best.roots] };
-  if (editorUsesAllRoots(ws, ctx) && contextRoots(ws, ctx).includes(repo)) return { context: ctx, roots: contextRoots(ws, ctx) };
+  if (editorUsesAllRoots(ws, ctx)) {
+    const roots = contextRoots(ws, ctx);
+    if (roots.includes(repo)) return { context: ctx, roots };
+  }
   return { context: root, roots: [repo] };
 }
 
@@ -122,18 +137,21 @@ export function agentContext(ws, cwd, terminalCtx) {
   return byCwd;
 }
 
+function rootLabel(r) {
+  if (kindOf(r) === 'worktree') {
+    const suffix = ' · ' + r.worktree;
+    return { name: r.name?.endsWith(suffix) ? r.name.slice(0, -suffix.length) : r.repo || r.name, sub: r.worktree || '' };
+  }
+  return { name: r.name, sub: '' };
+}
+
 export function contextLabel(ws, key) {
   const k = parseKey(key);
   if (!ws || !k) return { name: '', sub: '' };
   if (k.type === 'task') return { name: k.name, sub: '任务' };
   const r = ws.roots.find((x) => x.path === k.path);
   if (!r) return { name: k.path.split('/').pop(), sub: '' };
-  const kind = kindOf(r);
-  if (kind === 'worktree') {
-    const suffix = ' · ' + r.worktree;
-    return { name: r.name?.endsWith(suffix) ? r.name.slice(0, -suffix.length) : r.repo || r.name, sub: r.worktree || '' };
-  }
-  return { name: r.name, sub: '' };
+  return rootLabel(r);
 }
 
 // v1.10 attention (agentstate.js): waiting > error > done unseen < 30 min >
@@ -147,12 +165,12 @@ export function sortItems(items) {
   return items.map((it, i) => [it, i]).sort((a, b) => ((b[0].fresh || 0) - (a[0].fresh || 0)) || (rank(b[0]) - rank(a[0])) || (a[1] - b[1])).map((x) => x[0]);
 }
 
-function item(ws, r, info) {
+function item(r, info) {
   const key = rootKey(r.path);
   const kind = kindOf(r);
   const g = info.git?.get(r.path) || r.git || {};
   const agents = info.agents?.get(key) || [];
-  const label = contextLabel(ws, key);
+  const label = rootLabel(r);
   return {
     key, kind, path: r.path, roots: [r.path], repo: r.repo || '', name: label.name, sub: label.sub, idle: r.idle || '', activity: r.activity || 0,
     branch: g.branch || '', dirty: g.dirty ?? null, op: g.op || null, agents, status: topStatus(agents), need: needsYou(agents),
@@ -192,28 +210,38 @@ const isEarlier = (t) => t.children.length > 0 && t.children.every((c) => c.idle
 export function buildTree(ws, info = {}) {
   const roots = ws?.roots || [];
   const focus = info.focus || new Set();
-  const linkedOf = new Map(roots.filter((r) => r.linked).map((r) => [r.path, r.linked]));
+  const linkedOf = new Map();
   // An external worktree the user showed/adopted on the worktree page is a
   // view-only root selected on its own, so it bypasses the workspace focus
   // filter instead of waiting to be picked in 「管理关注仓库」.
-  const externalPaths = new Set(roots.filter((r) => r.external).map((r) => r.path));
+  const externalPaths = new Set();
+  const byPath = new Map();
+  for (const r of roots) {
+    byPath.set(r.path, r);
+    if (r.linked) linkedOf.set(r.path, r.linked);
+    if (r.external) externalPaths.add(r.path);
+  }
   const inFocus = (p) => focus.has(p) || (linkedOf.has(p) && focus.has(linkedOf.get(p))) || externalPaths.has(p);
-  const trunk = roots.filter((r) => ['main', 'repo', 'folder'].includes(kindOf(r)) && inFocus(r.path)).map((r) => item(ws, r, info));
+  const trunk = [];
+  for (const r of roots) if (TRUNK_KINDS.has(kindOf(r)) && inFocus(r.path)) trunk.push(item(r, info));
   // manual workspaces: v1.1 worktree roots that belong to no task stay in the trunk list
-  const inTask = new Set((ws?.tasks || []).flatMap((t) => t.roots));
-  for (const r of roots) if (kindOf(r) === 'worktree' && !inTask.has(r.path) && inFocus(r.path)) trunk.push(item(ws, r, info));
+  const inTask = new Set();
+  for (const t of ws?.tasks || []) for (const p of t.roots) inTask.add(p);
+  for (const r of roots) if (kindOf(r) === 'worktree' && !inTask.has(r.path) && inFocus(r.path)) trunk.push(item(r, info));
   const selected = info.selected || new Set();
   let main, more;
   if (trunk.length <= MORE_THRESHOLD) { main = trunk; more = []; }
   else {
-    const front = (it) => selected.has(it.path) || it.busy || it.need || it.fresh || it.agents.length > 0;
-    main = trunk.filter(front);
-    more = trunk.filter((it) => !front(it));
+    main = [];
+    more = [];
+    for (const it of trunk) {
+      if (selected.has(it.path) || it.busy || it.need || it.fresh || it.agents.length > 0) main.push(it);
+      else more.push(it);
+    }
   }
-  const byPath = new Map(roots.map((r) => [r.path, r]));
   let tasks = (ws?.tasks || []).filter(t => info.includeRetired || !t.retired).map((t) => {
     const key = taskKey(t.name);
-    const children = t.roots.filter((p) => byPath.has(p) && inFocus(p)).map((p) => item(ws, byPath.get(p), info));
+    const children = t.roots.filter((p) => byPath.has(p) && inFocus(p)).map((p) => item(byPath.get(p), info));
     // W-05: two worktrees of one repository in one task (the same name in
     // two parent directories) are told apart by the parent's name.
     const seen = new Map();
@@ -237,11 +265,24 @@ export function buildTree(ws, info = {}) {
   if (earlier.length) tasks = tasks.filter((t) => !t.earlier);
   const q = (info.q || '').trim();
   if (q) {
-    const hit = (it) => [it.name, it.branch, it.repo, it.sub].some((s) => s && fuzzy(q, s));
-    main = [...main, ...more].filter(hit);
-    more = [];
-    tasks = [...tasks, ...earlier].map((t) => (hit(t) ? t : { ...t, children: t.children.filter(hit) })).filter((t) => hit(t) || t.children.length);
-    return { main: sortItems(main), more, tasks: sortItems(tasks), earlier: [] };
+    const hit = (it) => !!(
+      (it.name && fuzzy(q, it.name)) ||
+      (it.branch && fuzzy(q, it.branch)) ||
+      (it.repo && fuzzy(q, it.repo)) ||
+      (it.sub && fuzzy(q, it.sub))
+    );
+    const matchedMain = [];
+    for (const it of main) if (hit(it)) matchedMain.push(it);
+    for (const it of more) if (hit(it)) matchedMain.push(it);
+    const matchedTasks = [];
+    for (const list of [tasks, earlier]) {
+      for (const t of list) {
+        if (hit(t)) { matchedTasks.push(t); continue; }
+        const children = t.children.filter(hit);
+        if (children.length) matchedTasks.push({ ...t, children });
+      }
+    }
+    return { main: sortItems(matchedMain), more: [], tasks: sortItems(matchedTasks), earlier: [] };
   }
   return { main: sortItems(main), more: sortItems(more), tasks: sortItems(tasks), earlier: earlier.sort((a, b) => a.name.localeCompare(b.name)) };
 }
@@ -346,7 +387,11 @@ export function searchContexts(list, q) {
 // plain folders, then directories that no longer exist (root.missing).
 export function directoryRows(roots, q = '') {
   const terms = String(q).toLowerCase().split(/\s+/).filter(Boolean);
-  const hit = (r) => !terms.length || terms.every((t) => `${r.name || ''}\n${r.path}`.toLowerCase().includes(t));
+  const hit = (r) => {
+    if (!terms.length) return true;
+    const hay = `${r.name || ''}\n${r.path}`.toLowerCase();
+    return terms.every((t) => hay.includes(t));
+  };
   const repoName = new Map((roots || []).filter((r) => kindOf(r) !== 'worktree' && kindOf(r) !== 'folder').map((r) => [r.repo || r.path, r.name || '']));
   const key = (r) => {
     const k = kindOf(r);

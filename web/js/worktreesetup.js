@@ -2,7 +2,7 @@
 // v1.43). Entry points stay on demand: the Project directory menu, the command
 // palette, the pane banner and the pending-launch placeholder (launches.js).
 // No new sidebar or permanent panel.
-import { h, basename } from './util.js';
+import { h, basename, asset, ensureStylesheet } from './util.js';
 import { api } from './api.js';
 import { app } from './state.js';
 import { register } from './commands.js';
@@ -60,6 +60,7 @@ export async function openWorktreeSetup(repoPath, { worktree, hint } = {}) {
   try { view = await api.worktreeSetup(repoPath); }
   catch (e) { toastError('读取工作树初始化配置失败：', e); return false; }
   if (view.supported === false) { toast(view.message || '这个目录不是 Git 仓库，无需工作树初始化设置。'); return false; }
+  ensureStylesheet('worktrees', asset('/css/worktrees.css'));
   const cfg = view.config || {};
   // FT128-03: settings saved since the hint was shown win over its suggestion.
   const pre = setupPrefill(cfg, hint);

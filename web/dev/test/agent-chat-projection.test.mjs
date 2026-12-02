@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { projectChat } from '../../js/agent-chat-tools-model.js';
+import { ChatWindow } from '../../js/agent-chat-window.js';
 
 const source = fs.readFileSync(new URL('../../js/agent-chat.js', import.meta.url), 'utf8');
 const from = source.indexOf('  renderItems(replace) {'), to = source.indexOf('  renderTurn(', from);
@@ -252,4 +253,77 @@ test('user-message projection caches unchanged references, invalidates same-id r
   f.chat.resetWindow();
   const afterReset = f.project(rows);
   assert.notEqual(afterReset.users.get(u1), returnedProj.users.get(u1), 'resetWindow discards cached user views');
+});
+
+test('transcript syncNodes uses zero JSON.stringify via sameTranscriptValue and guards container kind transitions', () => {
+  const f = measuredProjection();
+  const rows = toolRows(3);
+  const first = toolsOf(f.project(rows));
+  f.sync(first);
+  assert.equal(f.counts.serializedChars, 0, 'initial transcript sync never calls JSON.stringify');
+  f.reset();
+
+  // Deep-cloned identical objects skip DOM replacement with zero JSON.stringify.
+  const cloned = structuredClone(first);
+  f.sync(cloned);
+  assert.deepEqual(f.counts, { parses: 0, serializedChars: 0, built: 0, replaced: 0 });
+
+  // Single modified item replaces only itself with zero JSON.stringify.
+  const revised = structuredClone(first);
+  revised[1].output = 'updated output';
+  f.sync(revised);
+  assert.equal(f.counts.serializedChars, 0);
+  assert.equal(f.counts.replaced, 1);
+
+  // Container fast-path requires matching kind so same-id kind transitions rebuild cleanly.
+  const a = source.indexOf('  syncNodes('), b = source.indexOf('  itemNode(', a);
+  const Sync = vm.runInNewContext(`class Sync {${source.slice(a, b)}}; Sync`), sync = new Sync();
+  const parent = { children: [], append(node) { this.children.push(node); } };
+  let built = 0;
+  const make = (item) => ({ dataset: {}, kind: item.kind, built: ++built, querySelectorAll: () => [],
+    replaceWith(node) { parent.children.splice(parent.children.indexOf(this), 1, node); },
+    remove() { parent.children.splice(parent.children.indexOf(this), 1); } });
+  const single = { id: 'r1', kind: 'read', type: 'tool', label: '读 a.js' };
+  const grouped = { id: 'r1', kind: 'reads', children: [single, { id: 'r2', kind: 'read', type: 'tool', label: '读 b.js' }] };
+  const update = (node, it) => (node.kind === 'reads' && it.kind === 'reads' ? true : false);
+  sync.syncNodes(parent, [single], make, update, true);
+  assert.equal(parent.children[0].kind, 'read');
+  sync.syncNodes(parent, [grouped], make, update, true);
+  assert.equal(parent.children[0].kind, 'reads');
+  assert.equal(built, 2);
+  // Same kind + same children references hits fast-path without calling update/make.
+  sync.syncNodes(parent, [{ id: 'r1', kind: 'reads', children: [...grouped.children] }], make, () => { throw Error('should hit fast-path'); }, true);
+  assert.equal(built, 2);
+  // Shrinking back from reads group to single tool rebuilds cleanly.
+  sync.syncNodes(parent, [single], make, update, true);
+  assert.equal(parent.children[0].kind, 'read');
+  assert.equal(built, 3);
+  // Undefined vs omitted property equivalence matches JSON.stringify semantics.
+  assert.equal(sync.sameTranscriptValue({ id: 'x', a: 1, b: undefined }, { id: 'x', a: 1 }), true);
+  assert.equal(sync.sameTranscriptValue({ id: 'x', a: [1, { k: 'v' }] }, { id: 'x', a: [1, { k: 'v' }] }), true);
+  assert.equal(sync.sameTranscriptValue({ id: 'x', a: [1, { k: 'v' }] }, { id: 'x', a: [1, { k: 'w' }] }), false);
+});
+
+test('ChatWindow incremental read tracks byId/base across empty tails, in-place updates, and eviction', () => {
+  const w = new ChatWindow();
+  const makeItems = (n, offset = 0, prefix = 'm') => Array.from({ length: n }, (_, i) => ({ id: `${prefix}:${i}`, offset, text: `${prefix}:${i}` }));
+  assert.equal(w.read({ items: makeItems(300, 0), start: 0, end: 100, newer: false }, 'latest'), true);
+  const beforeItems = w.items;
+  // Empty tail returns false and keeps existing items array untouched.
+  assert.equal(w.read({ items: [], start: 100, end: 120, newer: false }, 'tail'), false);
+  assert.equal(w.items, beforeItems);
+  assert.equal(w.end, 120);
+  // Tail eviction shifts base and deletes evicted keys from byId while preserving surviving lookups.
+  assert.equal(w.read({ items: makeItems(5, 100, 'n'), start: 100, end: 200, newer: false }, 'tail'), true);
+  assert.equal(w.read({ items: makeItems(300, 200, 'p'), start: 200, end: 300, newer: false }, 'tail'), true);
+  assert.equal(w.start, 200);
+  assert.equal(w.byId.has('m:0'), false);
+  assert.equal(w.byId.has('p:0'), true);
+  assert.ok(w.base > 0);
+  // Updating an existing surviving item after base shifted updates in place without duplicating.
+  const updated = { id: 'p:10', offset: 200, text: 'revised-p10' };
+  assert.equal(w.read({ items: [updated], start: 300, end: 310, newer: false }, 'tail'), true);
+  assert.equal(w.items.length, 300);
+  assert.equal(w.items[10], updated);
+  assert.equal(w.byId.get('p:10') - w.base, 10);
 });

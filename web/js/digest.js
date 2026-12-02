@@ -399,6 +399,7 @@ export function openDigest({ range = 'today', custom = null } = {}) {
   let unticked = new Set();
   const copyText = () => markdownWithout(markdown, [...unticked]);
   let loadSeq = 0;
+  let cachedZone = '';
   const body = h('div.dg-body');
   const status = h('div.dg-status', '正在读取…');
   const toolbar = h('div.dg-toolbar');
@@ -433,9 +434,17 @@ export function openDigest({ range = 'today', custom = null } = {}) {
     try {
       // Days start in the user's zone (US-07), which Settings may pin to
       // another zone than this browser's.
-      const zone = (await hostApi.timezone()).timezone;
-      if (seq !== loadSeq) return;
-      const { from, to } = selected === 'custom' ? custom : digestRange(selected, zone);
+      let from, to;
+      if (selected === 'custom') {
+        ({ from, to } = custom);
+      } else {
+        if (!cachedZone) {
+          const tz = (await hostApi.timezone()).timezone;
+          if (seq !== loadSeq) return;
+          cachedZone = tz || '';
+        }
+        ({ from, to } = digestRange(selected, cachedZone));
+      }
       const data = await hostApi.digest(from, to);
       if (seq !== loadSeq) return; // a newer range/reload owns the dialog
       report = data;
@@ -542,6 +551,15 @@ register('dailyDigest', {
   title: '每日回顾…', run: () => openDigest(), icon: 'clock', category: '视图',
 });
 
+let activeDigestSync = null;
+let digestSettingsBound = false;
+const syncDigestOnShow = () => { activeDigestSync?.(); };
+function panelVisible(el) {
+  if (!el?.isConnected) return false;
+  for (let p = el; p; p = p.parentElement) if (p.hidden) return false;
+  return true;
+}
+
 // digestSettings is the settings group under 通知外发.
 export function digestSettings() {
   ensureStylesheet('digest', asset('/css/digest.css'));
@@ -578,10 +596,16 @@ export function digestSettings() {
   const err = h('div.error-text', { role: 'alert' });
   const save = h('button.btn.sm', { type: 'button' }, '保存');
   let targetList = [];
+  let loaded = false, loading = false, dirty = false, loadSeq = 0;
 
   async function load() {
+    const seq = ++loadSeq;
+    loading = true;
+    dirty = false;
     try {
       const [s, n, z] = await Promise.all([hostApi.digestSettings(), hostApi.notifyTargets(), hostApi.timezone()]);
+      if (seq !== loadSeq || !group.isConnected) return;
+      loaded = true;
       renderZone(z);
       enabled.checked = !!s.enabled;
       time.value = s.time || '19:00';
@@ -592,8 +616,11 @@ export function digestSettings() {
       renderStatus(s);
       err.textContent = '';
     } catch (e) {
+      if (seq !== loadSeq || !group.isConnected) return;
       showError(err, e, '读取每日回顾设置失败：');
       targetsBox.textContent = '';
+    } finally {
+      if (seq === loadSeq && group.isConnected) loading = false;
     }
   }
 
@@ -636,7 +663,6 @@ export function digestSettings() {
     }
   });
 
-  load();
   const group = h('div.dg-settings',
     h('div.dg-settings-head',
       h('div', h('h3', '每日回顾'),
@@ -651,9 +677,27 @@ export function digestSettings() {
     h('div.dg-field', h('label', '发送到'), h('div', targetsBox,
       h('p.hint', '勾了「附带摘要」的目标收到完整回顾，包含当天所有 Agent 的标题；没勾的只收到计数。'))),
     status, err);
+  function sync() {
+    if (!panelVisible(group)) return;
+    if ((!loaded && !loading) || dirty) load();
+  }
   // The target list lives in the same 通知 category. After 通知外发 creates,
   // edits or deletes a target, this group must re-read it immediately instead
   // of showing the list captured when the settings page opened.
-  group.addEventListener('digest-refresh', () => { load(); });
+  group.addEventListener('digest-refresh', () => {
+    if (!panelVisible(group)) {
+      if (loaded) dirty = true;
+      return;
+    }
+    dirty = false;
+    load();
+  });
+  activeDigestSync = sync;
+  if (!digestSettingsBound) {
+    digestSettingsBound = true;
+    bus.on('settings-visibility', syncDigestOnShow);
+    bus.on('settings-category', syncDigestOnShow);
+  }
+  sync();
   return group;
 }

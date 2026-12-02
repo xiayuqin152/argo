@@ -65,11 +65,34 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
   const setPicked = (set) => { if (set.size === 1 && set.has(run)) ownPicks.delete(pickKey); else ownPicks.set(pickKey, set); };
 
   // ---------- targets ----------
-  const chip = h('button.btn.sm.ms-to', { type: 'button', id: `ms-to-${n}`, 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => openPicker() });
+  const chipLabel = h('span');
+  const chip = h('button.btn.sm.ms-to', { type: 'button', id: `ms-to-${n}`, 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => openPicker() }, icon('agents'), chipLabel);
   // Managed Agents and hand-started CLIs alike: a pick is a targetKey.
   const cands = () => M.candidates({ ws: app.ws, agents: deliverableAgents(app.terms, app.agents.values(), app.wsId), terms: app.terms, run });
+  // Allocation-free presence check matching deliverableAgents + M.candidates.
+  function hasOtherTarget() {
+    const terms = app.terms;
+    for (const a of app.agents.values()) {
+      if (a && a.run !== run && a.terminal && terms.has(a.terminal) && terms.get(a.terminal)?.alive !== false && a.exitCode == null && !a.endReason) {
+        return true;
+      }
+    }
+    if (run === '') return false;
+    const curWs = app.wsId;
+    for (const t of terms?.values?.() || []) {
+      if (!t || !t.id || !t.alive || t.agent || !t.unmanaged?.engine) continue;
+      if (curWs && t.ws && t.ws !== curWs) continue;
+      if (!terms.has(t.id) || terms.get(t.id)?.alive === false) continue;
+      let claimed = false;
+      for (const a of app.agents.values()) {
+        if (a && a.terminal === t.id) { claimed = true; break; }
+      }
+      if (!claimed) return true;
+    }
+    return false;
+  }
   const clear = h('button.icon-btn.ms-clear', { type: 'button', hidden: true, title: '只发给本 Agent', 'aria-label': '清除发送对象，只发给本 Agent', onclick: () => { update(new Set([run])); ta.focus(); } }, icon('x'));
-  let sendBtn = null, sendAria = '';
+  let sendBtn = null, sendBtnSpan = null, sendAria = '';
   // FT136-01: with other targets, each reads the draft's file references from
   // its own directory; the hover lists what each one gets.
   const refNote = h('span.ms-refnote', { hidden: true, tabindex: '0' }, '引用按各自目录换算');
@@ -84,25 +107,31 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
   };
   refNote.addEventListener('mouseenter', describeRefs);
   refNote.addEventListener('focus', describeRefs);
+  let lastChipHidden, lastClearHidden, lastRefHidden, lastSendText, lastSendAria, lastChipText, lastChipMany, lastChipTitle, lastChipAria;
   function paintChip() {
     const set = picked();
-    const c = cands();
-    const others = c.sameTask.length + c.others.length;
-    chip.hidden = !others && set.size === 1 && set.has(run);
     const only = set.size === 1 && set.has(run);
-    clear.hidden = only;
-    refNote.hidden = only || !set.size;
+    const chipHidden = only && !hasOtherTarget();
+    if (chipHidden !== lastChipHidden) { chip.hidden = chipHidden; lastChipHidden = chipHidden; }
+    if (only !== lastClearHidden) { clear.hidden = only; lastClearHidden = only; }
+    const refHidden = only || !set.size;
+    if (refHidden !== lastRefHidden) { refNote.hidden = refHidden; lastRefHidden = refHidden; }
     // FT102-01: the send button says who gets it before Enter is pressed.
     if (sendBtn) {
       const label = M.sendLabel(set, run, displayName);
-      sendBtn.querySelector('span').textContent = label || '发送';
-      sendBtn.setAttribute('aria-label', label || sendAria);
+      const nextSendText = label || '发送';
+      if (sendBtnSpan && nextSendText !== lastSendText) { sendBtnSpan.textContent = nextSendText; lastSendText = nextSendText; }
+      const nextSendAria = label || sendAria;
+      if (nextSendAria !== lastSendAria) { sendBtn.setAttribute('aria-label', nextSendAria); lastSendAria = nextSendAria; }
     }
     const text = only ? '多发' : set.size === 1 ? `发给 ${displayName([...set][0])}` : `发给 ${set.size} 个`;
-    chip.replaceChildren(icon('agents'), h('span', text));
-    chip.classList.toggle('ms-many', !only);
-    chip.title = only ? '同一条消息也发给其他 Agent' : `发送对象：${[...set].map(displayName).join('、')}`;
-    chip.setAttribute('aria-label', only ? '选择更多发送对象' : `发送对象：${set.size} 个，点击修改`);
+    if (text !== lastChipText) { chipLabel.textContent = text; lastChipText = text; }
+    const many = !only;
+    if (many !== lastChipMany) { chip.classList.toggle('ms-many', many); lastChipMany = many; }
+    const title = only ? '同一条消息也发给其他 Agent' : `发送对象：${[...set].map(displayName).join('、')}`;
+    if (title !== lastChipTitle) { chip.title = title; lastChipTitle = title; }
+    const aria = only ? '选择更多发送对象' : `发送对象：${set.size} 个，点击修改`;
+    if (aria !== lastChipAria) { chip.setAttribute('aria-label', aria); lastChipAria = aria; }
   }
   let menu = null;
   function items() {
@@ -141,17 +170,34 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
     menu.style.top = Math.max(4, r.top - menu.getBoundingClientRect().height - 4) + 'px';
   }
   // A hand-started CLI comes and goes with the terminal list, not the cards.
+  let repaintTimer = 0;
+  const scheduleRepaint = () => {
+    if (repaintTimer) return;
+    repaintTimer = setTimeout(() => { repaintTimer = 0; repaint(); }, 16);
+  };
   const repaint = () => {
     if (!ta.isConnected && !document.contains(chip)) { offAgents(); offTerminals(); return; }
     paintChip();
     if (menu?.isConnected) menu._setItems(items());
   };
-  const offAgents = bus.on('agents', repaint);
-  const offTerminals = bus.on('terminals-changed', repaint);
+  const onAgents = (d) => {
+    if (!ta.isConnected && !document.contains(chip)) { offAgents(); offTerminals(); return; }
+    if (typeof app !== 'undefined' && d?.wsID && d.wsID !== app.wsId) return;
+    if (typeof scheduleRepaint === 'function') scheduleRepaint();
+    else repaint();
+  };
+  const onTerminals = () => {
+    if (!ta.isConnected && !document.contains(chip)) { offAgents(); offTerminals(); return; }
+    if (typeof scheduleRepaint === 'function') scheduleRepaint();
+    else repaint();
+  };
+  const offAgents = bus.on('agents', onAgents);
+  const offTerminals = bus.on('terminals-changed', onTerminals);
   place(refNote);
   place(chip);
   place(clear);
   sendBtn = chip.parentElement?.querySelector('.dq-send') || null;
+  sendBtnSpan = sendBtn?.querySelector('span') || null;
   sendAria = sendBtn?.getAttribute('aria-label') || '';
   sendBtn?.setAttribute('aria-describedby', chip.id);
   paintChip();
@@ -221,23 +267,33 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
   // ---------- ; snippets ----------
   const list = h('ul.dq-complete.ms-snippets', { role: 'listbox', id: `ms-sn-${n}`, hidden: true, 'aria-label': '常用话术' });
   ta.closest('.dq-composer')?.prepend(list);
-  let shown = [], sel = 0, query = null;
+  let shown = [], optionEls = [], sel = 0, query = null;
   const projectId = () => app.ws?.projectId || '';
   // The cached list answers at once; this read brings commands added elsewhere.
   loadMessageCommands(projectId()).catch(() => {});
   function hideList() {
     if (list.hidden) return;
-    shown = []; query = null; list.hidden = true;
+    shown = []; optionEls = []; query = null; list.hidden = true;
     ta.setAttribute('aria-controls', `dq-lb-${id}`);
     ta.setAttribute('aria-expanded', 'false');
     ta.removeAttribute('aria-activedescendant');
   }
+  function updateSelection(prevSel, nextSel) {
+    if (prevSel !== nextSel && optionEls[prevSel]) optionEls[prevSel].setAttribute('aria-selected', 'false');
+    const nextEl = optionEls[nextSel];
+    if (nextEl) {
+      nextEl.setAttribute('aria-selected', 'true');
+      nextEl.scrollIntoView?.({ block: 'nearest' });
+    }
+    ta.setAttribute('aria-activedescendant', `${list.id}-${nextSel}`);
+  }
   function showList() {
     if (!shown.length) { hideList(); return; }
-    list.replaceChildren(...shown.map((c, i) => h('li', { role: 'option', id: `${list.id}-${i}`, 'aria-selected': i === sel ? 'true' : 'false',
+    optionEls = shown.map((c, i) => h('li', { role: 'option', id: `${list.id}-${i}`, 'aria-selected': i === sel ? 'true' : 'false',
       onmousedown: (e) => { e.preventDefault(); pick(i); } }, icon(c.suggested ? 'plus' : 'send'),
       h('span.ms-sn-name', c.suggested ? '存为常用话术' : c.name),
-      h('span.ms-sn-text', c.suggested ? `${preview(c.text)}（近 7 天 ${c.count} 次）` : preview(c.text)))));
+      h('span.ms-sn-text', c.suggested ? `${preview(c.text)}（近 7 天 ${c.count} 次）` : preview(c.text))));
+    list.replaceChildren(...optionEls);
     list.hidden = false;
     ta.setAttribute('aria-controls', list.id);
     ta.setAttribute('aria-expanded', 'true');
@@ -284,7 +340,7 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
   return {
     keydown(e) {
       if (!list.hidden && shown.length) {
-        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); sel = (sel + (e.key === 'ArrowDown' ? 1 : -1) + shown.length) % shown.length; showList(); return true; }
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); const prevSel = sel; sel = (sel + (e.key === 'ArrowDown' ? 1 : -1) + shown.length) % shown.length; updateSelection(prevSel, sel); return true; }
         if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') { e.preventDefault(); pick(sel); return true; }
         if (e.key === 'Escape') { e.preventDefault(); hideList(); return true; }
       }

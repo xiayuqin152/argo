@@ -73,8 +73,21 @@ export function portsItem() {
 function renderItem() {
   if (!item) return;
   const channels = channelStatus();
-  const model = portItemModel({ ports, lastError, channels });
-  item.hidden = !app.wsId && indicatorHidden(ports, lastError) && !channels.visible;
+  renderItemWith(channels, portItemModel({ ports, lastError, channels }));
+}
+
+function renderItemWith(channels, model) {
+  if (!item) return;
+  const hidden = !app.wsId && indicatorHidden(ports, lastError) && !channels.visible;
+  let itemSig = `${hidden ? '1' : '0'}|${model.fault ? '1' : '0'}|${model.segments.length}|`;
+  for (let i = 0; i < model.segments.length; i++) {
+    const seg = model.segments[i];
+    itemSig += `${seg.kind}:${seg.value}:${seg.fault ? '1' : '0'},`;
+  }
+  itemSig += `|${model.text}`;
+  if (item._itemSig === itemSig) return;
+  item._itemSig = itemSig;
+  item.hidden = hidden;
   const kids = [icon('arrowsRightLeft')];
   for (const seg of model.segments) {
     kids.push(h('span.sb-count' + (seg.fault ? '.fault' : '') + (seg.kind === 'channels' ? '.channels' : ''), String(seg.value)));
@@ -86,7 +99,11 @@ function renderItem() {
 }
 
 function signature() {
-  return portSignature(ports, lastError, unowned) + '|' + portItemModel({ ports, lastError, channels: channelStatus() }).signature;
+  return signatureWith(portItemModel({ ports, lastError, channels: channelStatus() }));
+}
+
+function signatureWith(model) {
+  return portSignature(ports, lastError, unowned) + '|' + model.signature;
 }
 
 function hostSignature() {
@@ -101,7 +118,7 @@ function openModel() {
 // keyboard on its button (A-03) and a press on it until the click.
 // One popover, both groups at once: workspace ports on top and the Mac's
 // channels below; no second click to expand the device channels.
-function renderPop() {
+function renderPop(itemModel, channels) {
   if (!pop) return;
   // The popover is bottom-anchored and now carries both groups (ports and the
   // channel panel). A repaint landing between pointerdown and pointerup could
@@ -109,7 +126,9 @@ function renderPop() {
   // frozen morphs cannot hold every shared subtree, so queue the whole paint
   // until the click lands, like the other live surfaces.
   if (deferRender(renderPop)) return;
-  const sig = signature() + '|' + hostSignature();
+  const ch = channels || channelStatus();
+  const im = itemModel || portItemModel({ ports, lastError, channels: ch });
+  const sig = signatureWith(im) + '|' + hostSignature();
   if (sig === lastSignature) return;
   lastSignature = sig;
   const had = pop.contains(document.activeElement) && document.activeElement !== pop;
@@ -157,18 +176,25 @@ function renderPop() {
   // Group 2: the Mac side — device channels, local listeners and forwards.
   // The same channel summary as the status-bar entry names a fault here too.
   channelBody ||= channelPanel();
-  const channels = channelStatus();
   kids.push(h('section.channels-group', { key: 'channels-group' },
     h('div.ports-group-head',
       h('span', 'Mac 端口与设备通道'),
       h('button.ports-refresh', { type: 'button', onclick: () => { void refreshChannels(); } }, '刷新')),
-    channels.faultText || channels.error ? h('div.ports-err', { role: 'alert' }, channels.faultText || `通道查询失败：${channels.error}`) : null,
+    ch.faultText || ch.error ? h('div.ports-err', { role: 'alert' }, ch.faultText || `通道查询失败：${ch.error}`) : null,
     channelBody));
   pop.setAttribute('aria-label', '监听端口与设备通道');
   morph(pop, kids, { freeze: 'all' }); // the popover grows upwards from the status bar
   // The focused row went away with the data: stay inside the popover.
   if (had && !pop.contains(document.activeElement)) focusFirst();
   position();
+}
+
+function syncViews() {
+  if (!item && !pop) return;
+  const channels = channelStatus();
+  const model = portItemModel({ ports, lastError, channels });
+  if (item) renderItemWith(channels, model);
+  if (pop) renderPop(model, channels);
 }
 
 function position() {
@@ -323,6 +349,15 @@ function schedule() {
 
 async function refresh({ manual = false } = {}) {
   const focus = focusRef(), ws = focus.wsID;
+  if (!manual && !visible()) {
+    if (refreshing && (refreshing.focus.hostID !== focus.hostID || refreshing.focus.wsID !== ws)) {
+      refreshing.controller.abort();
+      refreshing = null;
+    }
+    clearTimeout(timer);
+    timer = 0;
+    return;
+  }
   if (refreshing?.focus.hostID === focus.hostID && refreshing.focus.wsID === ws) {
     refreshing.pending = true;
     return;
@@ -337,8 +372,7 @@ async function refresh({ manual = false } = {}) {
     ports = [];
     unowned = { rows: [], total: 0 };
     lastError = null;
-    renderItem();
-    if (pop) renderPop();
+    syncViews();
     schedule();
     return;
   }
@@ -358,8 +392,7 @@ async function refresh({ manual = false } = {}) {
   } finally {
     if (refreshing !== read) return;
     refreshing = null;
-    renderItem();
-    if (pop) renderPop();
+    syncViews();
     if (read.pending) void refresh(); else schedule();
   }
 }
@@ -367,7 +400,7 @@ async function refresh({ manual = false } = {}) {
 export function initPorts() {
   portsItem();
   bus.on('open-channels', () => openPop());
-  bus.on('channel-status', () => { renderItem(); if (pop) renderPop(); });
+  bus.on('channel-status', syncViews);
   // A dev machine loopback navigation the shell refused (N2). Non-modal, and
   // the same host+URL within 3 s merges into one notice with a count.
   const refusals = new Map();
@@ -392,20 +425,21 @@ export function initPorts() {
     refusals.set(key, entry);
     setTimeout(() => { el.remove(); if (refusals.get(key) === entry) refusals.delete(key); }, 6000);
   }
+  let soon = 0;
+  const clearSoon = () => { clearTimeout(soon); soon = 0; };
   bus.on('workspace', () => {
+    clearSoon();
     ports = [];
     unowned = { rows: [], total: 0 };
     lastError = null;
     lastSignature = '';
-    renderItem();
-    if (pop) renderPop();
+    syncViews();
     void refresh();
   });
-  let soon = 0;
   bus.on('terminals-changed', () => {
     if (!visible()) return;
     clearTimeout(soon);
-    soon = setTimeout(() => { void refresh(); }, 800);
+    soon = setTimeout(() => { soon = 0; void refresh(); }, 800);
   });
   // D-reconnect: ports may have opened/closed while the page was offline.
   // A live loomd is a new authoritative read even when the window never lost
@@ -417,11 +451,12 @@ export function initPorts() {
     if (!visible()) {
       clearTimeout(timer);
       timer = 0;
+      clearSoon();
       return;
     }
     void refresh();
   });
-  window.addEventListener('pagehide', () => { clearTimeout(timer); timer = 0; });
+  window.addEventListener('pagehide', () => { clearTimeout(timer); timer = 0; clearSoon(); });
   window.addEventListener('pageshow', (e) => { if (e.persisted) void refresh(); });
   window.addEventListener('loom:native', (e) => {
     if (e.detail?.type === 'portsError') toast(e.detail.message || '系统浏览器打开端口失败', 'err');

@@ -313,6 +313,7 @@ class SessionPane {
       h('div.sv-meta', h('span.sv-role', roleLabel(it)), timeTag(it.at, { cls: '.sv-time' })),
       body);
     const lines = lineCount(text);
+    node._lines = lines;
     if (lines > FOLD_LINES) {
       node.classList.add('folded');
       const btn = h('button.btn.sm.sv-unfold', { type: 'button', 'aria-expanded': 'false', onclick: () => (node.classList.contains('folded') ? this.unfold(node) : this.fold(node)) }, `展开全文（${lines} 行）`);
@@ -331,7 +332,7 @@ class SessionPane {
   fold(node) {
     node.classList.add('folded');
     const btn = node.querySelector('.sv-unfold');
-    if (btn) { btn.textContent = `展开全文（${lineCount(node.querySelector('.sv-text')?.textContent || '')} 行）`; btn.setAttribute('aria-expanded', 'false'); }
+    if (btn) { btn.textContent = `展开全文（${node._lines ?? lineCount(node.querySelector('.sv-text')?.textContent || '')} 行）`; btn.setAttribute('aria-expanded', 'false'); }
     if (node.offsetTop < this.body.scrollTop) this.scrollTo(node, 'start');
   }
 

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { runNodeTests } from './support/node-test-child.mjs';
 import {
-  MENU_MAX, mergeCommands, matchCommand, searchCommands, resolveCwd,
+  MENU_MAX, mergeCommands, matchCommand, searchCommandMatches, searchCommands, resolveCwd,
   needsAgentConfirm, runningCommand, shellInput, menuSlice, commandDetail, isMessage, launchCommands,
   suggestCommands, wantsSuggestions, suggestionDraft, parseRecent, recordUse, paletteRows, RECENT_MAX,
   blockedNotice, blockedText, isRecipe, recipeVarNames,
@@ -230,4 +230,204 @@ test('recipeVarNames / isRecipe / commandDetail identify templated agent prompts
   const detail = commandDetail(recipe);
   assert.ok(detail.includes('配方 {mr} {selection}'), detail);
   assert.ok(commandDetail(agent('普通', { prompt: 'go' })).includes('带开场 prompt'));
+});
+
+test('searchCommandMatches and paletteRows pass fuzzy match positions through while searchCommands returns items', () => {
+  const list = [shell('alpha-run', { command: 'echo 1' }), shell('beta-test', { command: 'echo 2' })];
+  const matches = searchCommandMatches(list, 'bt');
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].item.id, 'beta-test');
+  assert.deepEqual(matches[0].m.pos, [0, 2]);
+  assert.deepEqual(searchCommands(list, 'bt'), [list[1]]);
+  const rows = paletteRows(list, 'bt', new Map());
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].item.id, 'beta-test');
+  assert.equal(rows[0].recent, false);
+  assert.deepEqual(rows[0].pos, [0, 2]);
+  assert.equal(paletteRows(list, '', new Map()).every((r) => !('pos' in r)), true);
+});
+
+test('quickCommandSettings defers fetches until panel is visible and binds bus listeners once', async () => {
+  const fs = await import('node:fs');
+  const vm = await import('node:vm');
+  const { createDOM } = await import('./support/overlay-dom.mjs');
+  const src = fs.readFileSync(new URL('../../js/quickcommands.js', import.meta.url), 'utf8');
+  const start = src.indexOf('// ---------- settings section ----------');
+  const end = src.indexOf('// ---------- edit dialog ----------', start);
+  assert.ok(start >= 0 && end > start);
+  const dom = createDOM();
+  dom.document.head = dom.document.createElement('head');
+  dom.document.prepend(dom.document.head);
+  const listeners = new Map();
+  const bus = {
+    on(name, fn) { if (!listeners.has(name)) listeners.set(name, []); listeners.get(name).push(fn); },
+    emit(name, val) { for (const fn of listeners.get(name) || []) fn(val); },
+  };
+  let fetches = 0;
+  let ensureCount = 0;
+  const ctx = vm.createContext({
+    h: (sel, attrs, ...kids) => {
+      const m = sel.match(/^([a-z0-9-]+)?((?:[.#][\w-]+)*)$/i);
+      const el = dom.document.createElement(m?.[1] || 'div');
+      for (const part of (m?.[2] || '').match(/[.#][\w-]+/g) || []) {
+        if (part[0] === '.') el.classList.add(part.slice(1));
+        else el.id = part.slice(1);
+      }
+      if (attrs && (typeof attrs !== 'object' || attrs.nodeType || Array.isArray(attrs))) { kids.unshift(attrs); attrs = null; }
+      if (attrs) for (const [k, v] of Object.entries(attrs)) {
+        if (v == null || v === false) continue;
+        if (k.startsWith('on')) el[k] = v;
+        else el.setAttribute(k, v === true ? '' : v);
+      }
+      for (const k of kids.flat()) if (k != null && k !== false) el.append(k);
+      return el;
+    },
+    icon: () => dom.document.createElement('span'),
+    kindIcon: () => dom.document.createElement('span'),
+    asset: (p) => p,
+    ensureStylesheet: () => { ensureCount++; },
+    bus,
+    app: { projects: [], ws: { projectId: '' } },
+    activeHostID: () => 'self',
+    apiFor: () => ({}),
+    M: { mergeCommands, isMessage, isRecipe, commandDetail, resolveCwd },
+    suggestionsFor: () => [],
+    suggestionDetail: () => '',
+    suggestionLabel: () => '',
+    taskRoots: () => [],
+    invalidateQuickCommands: () => {},
+    editDialog: () => {},
+    showError: () => {},
+    keyboardFocusIn: () => false,
+    toast: () => {},
+    toastError: () => {},
+    fetchList: async () => { fetches++; return { global: [shell('hello')], project: [] }; },
+  });
+  const quickCommandSettings = vm.runInContext(src.slice(start, end).replace(/^export /gm, '') + '\nquickCommandSettings;', ctx);
+
+  const settingsHost = dom.document.createElement('div');
+  settingsHost.hidden = true;
+  const panel = dom.document.createElement('section');
+  panel.hidden = true;
+  const box = dom.document.createElement('div');
+  panel.append(box);
+  settingsHost.append(panel);
+  dom.document.body.append(settingsHost);
+
+  quickCommandSettings(box);
+  assert.equal(ensureCount, 1);
+  assert.equal(fetches, 0, 'hidden panel must not fetch eagerly');
+  assert.match(box.textContent, /正在读取/);
+
+  // Opening settings on another tab keeps quick panel hidden -> still 0 fetches.
+  settingsHost.hidden = false;
+  bus.emit('settings-visibility', true);
+  assert.equal(fetches, 0, 'inactive category must not fetch');
+
+  // Switching to quick tab makes panel visible -> fetches once.
+  panel.hidden = false;
+  bus.emit('settings-category', 'quick');
+  await new Promise(setImmediate);
+  assert.equal(fetches, 1, 'visible panel fetches once');
+  assert.match(box.textContent, /hello/);
+
+  // Re-emitting events while already loaded does not refetch.
+  bus.emit('settings-category', 'quick');
+  bus.emit('settings-visibility', true);
+  assert.equal(fetches, 1, 'already loaded panel does not refetch');
+
+  // Re-mounting into a new box reuses the single bus subscription slot.
+  const box2 = dom.document.createElement('div');
+  panel.replaceChildren(box2);
+  quickCommandSettings(box2);
+  await new Promise(setImmediate);
+  assert.equal(fetches, 2);
+  assert.equal(listeners.get('settings-visibility').length, 1);
+  assert.equal(listeners.get('settings-category').length, 1);
+});
+
+test('contextMenu._setItems skips DOM/layout work on unchanged signature, refreshes handlers, and rebuilds custom slots', async () => {
+  const { overlayPage } = await import('./support/overlay-page.mjs');
+  const p = await overlayPage();
+  const clicks = [];
+  const deletes = [];
+  const logo1 = p.util.icon('terminal');
+  const menu = p.ui.contextMenu(10, 10, [
+    { header: '常用命令' },
+    { id: 'a', label: 'A', logo: logo1, sub: 'run a', onClick: () => clicks.push('v1'), onDelete: () => deletes.push('d1') },
+    '-',
+    { id: 'b', label: 'B', icon: 'plus', onClick: () => clicks.push('b1') },
+  ]);
+  let rectCalls = 0;
+  const origRect = menu.getBoundingClientRect.bind(menu);
+  menu.getBoundingClientRect = () => { rectCalls++; return origRect(); };
+  const btnA = menu.querySelectorAll('button')[0];
+  const origLbl = btnA.querySelector('.lbl');
+
+  // Same visual signature with new handlers: no replaceChildren, no getBoundingClientRect, new handlers active.
+  menu._setItems([
+    { header: '常用命令' },
+    { id: 'a', label: 'A', logo: p.util.icon('terminal'), sub: 'run a', onClick: () => clicks.push('v2'), onDelete: () => deletes.push('d2') },
+    '-',
+    { id: 'b', label: 'B', icon: 'plus', onClick: () => clicks.push('b2') },
+  ]);
+  assert.equal(rectCalls, 0, 'unchanged menu must skip getBoundingClientRect');
+  assert.equal(btnA.querySelector('.lbl'), origLbl, 'unchanged menu row must not rebuild children');
+  btnA.onclick();
+  btnA._onDelete();
+  assert.deepEqual(clicks, ['v2']);
+  assert.deepEqual(deletes, ['d2']);
+
+  // Custom mark node (unrecognized slot) must trigger rebuild and layout check.
+  const customMark = p.document.createElement('span');
+  customMark.textContent = '新';
+  menu._setItems([
+    { header: '常用命令' },
+    { id: 'a', label: 'A', logo: p.util.icon('terminal'), sub: 'run a', mark: customMark, onClick: () => clicks.push('v3') },
+    '-',
+    { id: 'b', label: 'B', icon: 'plus', onClick: () => clicks.push('b3') },
+  ]);
+  assert.equal(rectCalls, 1, 'changed menu row triggers layout check');
+  assert.ok(btnA.contains(customMark), 'custom mark node must be inserted');
+});
+
+test('contextMenu._setItems detects SVG className changes when className is SVGAnimatedString ({ baseVal })', async () => {
+  const { overlayPage } = await import('./support/overlay-page.mjs');
+  const p = await overlayPage();
+  const svgIcon = (name, cls) => {
+    const el = p.util.icon(name, cls);
+    Object.defineProperty(el, 'className', {
+      configurable: true,
+      get() { return { baseVal: el.getAttribute('class') || '' }; },
+    });
+    el.classList = {
+      contains: (c) => (el.getAttribute('class') || '').split(/\s+/).includes(c),
+    };
+    return el;
+  };
+  const logo1 = svgIcon('terminal', 'cls-a');
+  const menu = p.ui.contextMenu(10, 10, [
+    { id: 'a', label: 'A', logo: logo1, onClick: () => {} },
+  ]);
+  let rectCalls = 0;
+  const origRect = menu.getBoundingClientRect.bind(menu);
+  menu.getBoundingClientRect = () => { rectCalls++; return origRect(); };
+  const btnA = menu.querySelectorAll('button')[0];
+  const origLbl = btnA.querySelector('.lbl');
+
+  // Same SVG class -> skip DOM rebuild and layout check.
+  menu._setItems([
+    { id: 'a', label: 'A', logo: svgIcon('terminal', 'cls-a'), onClick: () => {} },
+  ]);
+  assert.equal(rectCalls, 0, 'unchanged SVGAnimatedString class skips layout check');
+  assert.equal(btnA.querySelector('.lbl'), origLbl, 'unchanged SVGAnimatedString class skips DOM rebuild');
+
+  // Changed SVG class -> must force DOM update despite object className coercion.
+  const logo2 = svgIcon('terminal', 'cls-b');
+  menu._setItems([
+    { id: 'a', label: 'A', logo: logo2, onClick: () => {} },
+  ]);
+  assert.equal(rectCalls, 1, 'changed SVGAnimatedString class must trigger layout check');
+  assert.ok(btnA.contains(logo2), 'updated SVG logo must replace previous node');
+  assert.equal(btnA.querySelector('svg').getAttribute('class'), 'i cls-b');
 });

@@ -151,11 +151,15 @@ try {
       assert.deepEqual(failedImports, []);
       await sleep(500);
       const links = await page.evaluate(() => [...document.querySelectorAll('link[rel="stylesheet"]')].map((l) => ({ href: l.getAttribute('href'), loaded: !!l.sheet })));
-      assert.ok(links.length >= 20, `only ${links.length} stylesheets`);
+      assert.ok(links.some((l) => /^\/css\/boot\.css\?v=[0-9a-f]{24}$/.test(l.href) && l.loaded), `missing bundled /css/boot.css in ${JSON.stringify(links)}`);
+      assert.ok(links.length >= 5, `only ${links.length} stylesheets`);
       assert.deepEqual(links.filter((l) => !/\?v=[0-9a-f]{24}$/.test(l.href)).map((l) => l.href), [], 'a stylesheet at a plain path');
       assert.deepEqual(links.filter((l) => !l.loaded).map((l) => l.href), [], 'a stylesheet that did not load');
       const dynamic = await page.evaluate(() => [...document.querySelectorAll('link[data-loom]')].map((l) => l.dataset.loom));
-      assert.ok(dynamic.length >= 5, `only ${dynamic.length} script-added stylesheets: ${dynamic}`);
+      assert.ok(dynamic.length >= 4, `only ${dynamic.length} script-added stylesheets: ${dynamic}`);
+      for (const deferred of ['review', 'checkpoints', 'fork', 'worktrees', 'race', 'code-context', 'quickcommands']) {
+        assert.ok(!dynamic.includes(deferred), `deferred stylesheet ${deferred} should not load on bare module import`);
+      }
     });
 
     await check('the Claude brand logo draws as an inline SVG (A2)', async () => {

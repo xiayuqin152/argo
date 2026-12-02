@@ -214,3 +214,77 @@ test('production resize rebuilds precise masks before drawing and drops pre-resi
   t.mock.timers.tick(1); requests.shift()(); await flush();
   assert.deepEqual(shown(mask), [[0, 36, 4], [1, 0, 4]]);
 });
+
+test('multi-batch scan (>500 lines) tracks per-batch delta across mid-scan scrollback trims', async t => {
+  const { term, mask, write } = fixture(t, { cols: 40, rows: 10, scrollback: 750 });
+  const totalCap = 760; // rows + scrollback
+  const requests = [];
+  t.mock.method(api, 'redactSpans', lines => new Promise(resolve => {
+    requests.push(() => resolve({
+      spans: lines.map(line => {
+        const at = line.indexOf('TOKEN=');
+        return at < 0 ? [] : [[at + 6, at + 14]];
+      }),
+    }));
+  }));
+  // Fill scrollback to exact capacity with secrets in batch 1 (row 150) and batch 2 (row 650).
+  const initialLines = Array.from({ length: totalCap }, (_, i) =>
+    i === 150 ? 'TOKEN=aaaa1111' : i === 650 ? 'TOKEN=bbbb2222' : `line-${i}`);
+  // Suppress synchronous auto-scan during initial fill so we control scan start precisely.
+  globalThis.window.loomNative.presentation = false;
+  await write(initialLines.join('\r\n'));
+  assert.equal(term.buffer.active.length, totalCap);
+  globalThis.window.loomNative.presentation = true;
+  mask.done = 100; // anchor at row 100; 660 lines to scan -> 2 batches (500 + 160)
+  const scanning = mask.scan();
+  assert.equal(requests.length, 1, 'first batch of 500 lines sent');
+  // Mid-batch-1 trim: push 15 new lines so scrollback trims 15 lines off the top (shift = -15).
+  await write('\r\n' + Array.from({ length: 15 }, (_, i) => `trim1-${i}`).join('\r\n'));
+  requests.shift()();
+  await flush();
+  assert.equal(requests.length, 1, 'batch 1 verified without rescan and batch 2 started');
+  // Mid-batch-2 trim: push 10 more lines so scrollback trims 10 more lines (shift = -25, delta = -10).
+  await write('\r\n' + Array.from({ length: 10 }, (_, i) => `trim2-${i}`).join('\r\n'));
+  requests.shift()();
+  await scanning;
+  assert.equal(requests.length, 0, 'both batches completed without mismatch rescan');
+  // Secret 1 moved from 150 -> 125; secret 2 moved from 650 -> 625.
+  assert.deepEqual(shown(mask), [[125, 6, 8], [625, 6, 8]]);
+  assert.equal(mask.done, totalCap - 25);
+});
+
+test('rough() caches clean lines and immediately invalidates on carriage-return secret overwrite', async t => {
+  const { term, mask, write } = fixture(t);
+  t.mock.method(api, 'redactSpans', () => new Promise(() => {}));
+  await write('status: building...');
+  const row0 = term.buffer.active.getLine(0);
+  const key = row0._line ?? row0;
+  assert.equal(mask.decos.size, 0, 'clean line is not covered');
+  assert.equal(mask.cleanLine.get(key), row0.translateToString(false, 0, term.cols), 'clean line recorded in cleanLine cache');
+  const readLinesSpy = t.mock.method(mask, 'readLines');
+  for (let i = 0; i < 5; i++) mask.output();
+  assert.equal(readLinesSpy.mock.callCount(), 0, 'cached clean line skips cell extraction');
+  // Overwrite the same physical row in place with a secret via CR.
+  await write('\rTOKEN=abcd1234     ');
+  assert.deepEqual(shown(mask), [[0, 0, 14]], 'CR overwrite invalidates cleanLine cache and covers synchronously');
+  mask.clear();
+  assert.equal(mask.cleanLine.has(key), false, 'clear() resets cleanLine WeakMap');
+});
+
+test('standalone zero-width combining mark at column 0 keeps exact secret column alignment', async t => {
+  const { term, mask, write } = fixture(t);
+  const requests = [];
+  t.mock.method(api, 'redactSpans', lines => new Promise(resolve => requests.push(() => resolve({
+    spans: lines.map(line => {
+      const at = line.indexOf('TOKEN=abcd1234');
+      return at < 0 ? [] : [[at + 6, at + 14]];
+    }),
+  }))));
+  await write('́TOKEN=abcd1234');
+  t.mock.timers.tick(120);
+  requests.shift()();
+  await flush();
+  // Column 0 holds standalone combining mark '́', 'TOKEN=' is columns 1..6, secret 'abcd1234' is columns 7..14.
+  assert.deepEqual(shown(mask), [[0, 7, 8]]);
+});
+

@@ -117,13 +117,26 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
   // loadMember owns this cache, including valid data retained after a failed
   // same-scope refresh. Only that selected execution may fill a pruned summary.
   const scope = `${workspaceKey(activeHostID(), app.wsId)}\0${p.run}`;
-  const previousRows = new Map([...p.body.querySelectorAll('.team-task, .team-worker-card')].map((el) => [el.dataset.key, el]));
+  const findChild = (parent, match) => {
+    for (const el of parent?.children || []) if (match(el)) return el;
+    return null;
+  };
+  const prevWorkspace = findChild(p.body, (el) => el.classList?.contains('team-workspace'));
+  const prevColumns = findChild(prevWorkspace, (el) => el.classList?.contains('team-columns'));
+  const prevOutline = findChild(prevColumns, (el) => el.dataset?.key === 'team-outline');
+  const previousRows = new Map(prevOutline ? [...prevOutline.querySelectorAll('.team-task, .team-worker-card')].map((el) => [el.dataset.key, el]) : []);
   const member = p.member?.scope === scope && String(p.member.id) === String(p.selected)
     && (!p.member.data || String(p.member.data.id) === String(p.selected)) ? p.member : null;
   const modelOf = (m) => memberModel(String(member?.id) === String(m.id) ? member?.data : null, m, details.get(String(m.id)));
   // Count the same latest families before applying folds or filters.
   const { running, starting, waiting } = workerCounts({ run: p.run, members });
-  const history = allRows.filter((m) => !memberLifecycle(m));
+  const lifeById = new Map();
+  let historyCount = 0;
+  for (const m of allRows) {
+    const life = memberLifecycle(m);
+    lifeById.set(m.id, life);
+    if (!life) historyCount++;
+  }
   const query = (p.teamQuery || '').trim().toLocaleLowerCase();
   const filter = p.teamStateFilter || 'all', filtering = !!query || filter !== 'all';
   const openedRecords = filter === 'unopened' ? openedResults() : null;
@@ -133,12 +146,13 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
     toast('浏览记录未保存，结果仍会列在“待看结果”。', 'warn');
   }
   const matchesState = (m) => {
-    const life = memberLifecycle(m);
+    if (filter === 'all') return true;
+    const life = lifeById.get(m.id);
     // Reuse the failure filter's lifecycle boundary: running protocol warnings
     // stay running; ended failures and actionable checks join pending replies.
     const failed = m.task ? ['failed', 'crashed'].includes(m.task.state)
       || m.task.state === 'done' && ['failed', 'protocol_error'].includes(m.task.outcome) : m.status === 'error';
-    return filter === 'all' || filter === 'active' && ['running', 'starting'].includes(life)
+    return filter === 'active' && ['running', 'starting'].includes(life)
       || filter === 'attention' && (life === 'waiting' || failed || reviewStateOf(m) || board && teamBoardLane(m) === 'attention')
       || filter === 'unopened' && normalTeamResult(m) && !opened?.has(JSON.stringify(teamResultKey(activeHostID(), app.wsId, p.run, m)))
       || filter === 'waiting' && life === 'waiting' || filter === 'queued' && life === 'queued'
@@ -153,17 +167,23 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
   const focused = filter === 'unopened' && p.body.contains(document.activeElement) ? document.activeElement : null;
   const focusedRow = focused?.closest('.team-task, .team-worker-card')?.dataset.key
     || focused?.closest('.team-model-group')?.dataset.heldRow;
-  allRows.forEach((m, i) => {
+  const lineage = [];
+  for (const m of allRows) {
+    lineage.length = Math.max(0, m.treeDepth - 1);
+    lineage[m.treeDepth - 1] = m;
     const search = query ? teamMemberMatch(m, query, modelOf(m)) : { askMatch: '' };
-    const match = search && matchesState(m) && (board || memberLifecycle(m) || p.teamHistoryOpen || filtering);
-    if (!match && focusedRow !== 'member:' + m.id) return;
+    const match = search && matchesState(m) && (board || lifeById.get(m.id) || p.teamHistoryOpen || filtering);
+    if (!match && focusedRow !== 'member:' + m.id) continue;
     if (match) matched.add(m.id);
     if (match && search.askMatch) askMatches.set(m.id, search.askMatch);
-    if (byModel || board) return;
+    if (byModel || board) continue;
     kept.add(m.id);
-    let depth = m.treeDepth;
-    for (let j = i - 1; j >= 0 && depth > 1; j--) if (allRows[j].treeDepth < depth) { kept.add(allRows[j].id); depth = allRows[j].treeDepth; }
-  });
+    for (let d = m.treeDepth - 2; d >= 0; d--) {
+      const ancestor = lineage[d];
+      if (!ancestor || kept.has(ancestor.id)) break;
+      kept.add(ancestor.id);
+    }
+  }
   const collapsed = filtering ? new Set() : p.teamCollapsed;
   // The resolved tree already has the ancestry needed to hide folded branches.
   let hiddenBelow = collapsed.has(teamRootKey(p.run)) ? 0 : Infinity;
@@ -322,8 +342,10 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
       parentById.set(String(m.id), lineage.at(-1) || null);
       lineage[m.treeDepth - 1] = m;
     }
-    const lanes = TEAM_BOARD_LANES.map((lane) => ({ ...lane, members: rows.filter((m) => teamBoardLane(m) === lane.key) }));
-    const firstCard = lanes.flatMap((lane) => lane.members)[0] || null;
+    const byLane = new Map(TEAM_BOARD_LANES.map((lane) => [lane.key, []]));
+    for (const m of rows) byLane.get(teamBoardLane(m))?.push(m);
+    const lanes = TEAM_BOARD_LANES.map((lane) => ({ ...lane, members: byLane.get(lane.key) }));
+    const firstCard = lanes.find((lane) => lane.members.length)?.members[0] || null;
     const navigateBoard = (e, m) => {
       const laneIndex = lanes.findIndex((lane) => lane.members.includes(m));
       if (laneIndex < 0) return false;
@@ -422,25 +444,36 @@ export function renderTeamWorkspace(p, body, { name, renderLead, renderMember, r
     } else {
       let historyLabel = false;
       // Keep each tree component together; waiting/executing roots come first.
+      const PRIO = { waiting: 0, running: 1, starting: 2, queued: 3 };
       const components = [];
-      for (const m of rows) { if (m.treeDepth === 1 || !components.length) components.push([]); components.at(-1).push(m); }
-      const priority = (component) => Math.min(...component.map((m) => ({ waiting: 0, running: 1, starting: 2, queued: 3 }[memberLifecycle(m)] ?? 4)));
-      components.sort((a, b) => priority(a) - priority(b));
-      const displayRows = components.flat();
-      // Navigation and visual order must agree after prioritizing current roots.
-      rows.splice(0, rows.length, ...displayRows);
-      navigation.push(...rows);
-      rows.forEach((m) => {
-        if (!historyLabel && !memberLifecycle(m) && m.treeDepth === 1 && !components.find((c) => c[0] === m)?.some(memberLifecycle)) {
-          list.append(h('div.team-outline-label', '历史任务')); historyLabel = true;
+      for (const m of rows) {
+        const prio = PRIO[lifeById.get(m.id)] ?? 4;
+        if (m.treeDepth === 1 || !components.length) components.push({ members: [m], prio });
+        else {
+          const comp = components.at(-1);
+          comp.members.push(m);
+          if (prio < comp.prio) comp.prio = prio;
         }
-        list.append(row(m));
-      });
+      }
+      components.sort((a, b) => a.prio - b.prio);
+      // Navigation and visual order must agree after prioritizing current roots.
+      rows.length = 0;
+      for (const comp of components) {
+        if (!historyLabel && comp.prio === 4 && comp.members[0].treeDepth === 1) {
+          list.append(h('div.team-outline-label', '历史任务'));
+          historyLabel = true;
+        }
+        for (const m of comp.members) {
+          rows.push(m);
+          navigation.push(m);
+          list.append(row(m));
+        }
+      }
     }
     if (!rows.length) list.append(emptyRows());
-    if (history.length && !filtering) list.append(h('button.team-history-toggle', { type: 'button', 'aria-expanded': String(!!p.teamHistoryOpen),
+    if (historyCount && !filtering) list.append(h('button.team-history-toggle', { type: 'button', 'aria-expanded': String(!!p.teamHistoryOpen),
       dataset: { key: 'team-history' }, onclick: () => { p.teamHistoryOpen = !p.teamHistoryOpen; p.renderSummary(); } },
-    `${p.teamHistoryOpen ? '收起' : '展开'}已完成历史 · ${history.length}`));
+    `${p.teamHistoryOpen ? '收起' : '展开'}已完成历史 · ${historyCount}`));
   }
   const detail = h('section.team-selection', { role: 'region', tabindex: '-1', 'aria-label': '选中成员详情', dataset: { key: 'team-selection' } });
   if (p.selected === null && p.detailError) detail.append(h('div.team-load-error', { role: 'status' }, '会话详情读取失败：' + p.detailError,

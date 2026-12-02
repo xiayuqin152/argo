@@ -4,15 +4,11 @@
 // remote host to the user's ssh config alias and launches the app with an
 // argument array. This module only shapes the menus, the settings form and the
 // bridge messages (docs/api.md).
-import { h, put, bus, asset } from './util.js';
+import { h, put, bus, asset, ensureStylesheet } from './util.js';
 import { canOpenInApp, queryOpenInApps, saveOpenInApps, openInApp } from './bridge.js';
 import { hostView } from './hosts.js';
 import { toast } from './ui.js';
 import { cleanCatalog, menuItems, saveProblem, savePayload, openMessage, MAX_CUSTOM, remoteLabel } from './open-in-app-model.js';
-
-if (typeof document !== 'undefined' && !document.querySelector('link[data-loom="open-in-app"]')) {
-  document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/open-in-app.css'), dataset: { loom: 'open-in-app' } }));
-}
 
 let apps = [];
 let ready = false;
@@ -107,6 +103,7 @@ let state = null;
 let saving = false;
 
 export function openInAppSettings() {
+  ensureStylesheet('open-in-app', asset('/css/open-in-app.css'));
   initOpenInApps();
   if (!state) state = { draft: [], dirty: false, error: '' };
   const box = h('div.oi-settings');

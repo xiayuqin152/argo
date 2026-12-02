@@ -3,7 +3,7 @@
 // and transcript one click away, and 「依次打开改动」 for the selected rows.
 // No permanent panel: a 「审阅台」 button next to the team title opens a
 // dialog; the queue continues from the command palette (「审阅台：打开下一个改动」).
-import { h, icon, asset, store } from './util.js';
+import { h, icon, asset, ensureStylesheet, store, morph } from './util.js';
 import { api } from './api.js';
 import { app } from './state.js';
 import { register, shortcutOf } from './commands.js';
@@ -17,8 +17,6 @@ import { deferRender } from './press.js';
 import { previewArtifact } from './images.js';
 import * as B from './board-model.js';
 import { createVisiblePoller, bindPageVisibility } from './polling.js';
-
-if (!document.querySelector('link[data-loom="race"]')) document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/race.css'), dataset: { loom: 'race' } }));
 
 // ---------- 依次打开改动 ----------
 let queue = null; // {ctx, q: reviewQueue}
@@ -87,7 +85,8 @@ function boardRow(row, { selected, onSelect, actions, merge }) {
     onchange: (e) => onSelect(row.family, e.target.checked),
   });
   const w = row.worktree;
-  return h('tr', { dataset: { family: row.family } },
+  const summary = B.summaryText(row);
+  return h('tr', { key: row.family, dataset: { family: row.family } },
     h('td', box),
     h('td.nm', { title: `${row.name} · ${row.cli}\n任务族 ${row.family}，最新 ${row.latest}${w ? `\n分支 ${w.branch}（base ${w.base}）${w.adopted ? '，接管的已有工作树' : ''}` : ''}` },
       h('b', row.name), h('span.rc', row.cli)),
@@ -98,51 +97,90 @@ function boardRow(row, { selected, onSelect, actions, merge }) {
     h('td.num' + (w ? '' : '.dim'), w && !row.statsError ? String(w.total.files) : '—'),
     h('td.num' + (w ? '' : '.dim'), { title: '相对 base 的全部改动（含未提交）' }, B.changesText(row)),
     h('td.num' + (w?.uncommitted?.files ? '' : '.dim'), B.uncommittedText(row)),
-    h('td.sum', { title: B.summaryText(row) }, B.summaryText(row)),
+    h('td.sum', { title: summary }, summary),
     h('td.board-review',
       (({ text, tone, title }) => h('span.tc-badge.' + tone, { title }, text))(B.reviewCell(row)),
       row.review && !row.reviewError ? [
         row.review.head ? h('div.board-review-meta', h('code', { title: '记录 head：' + row.review.head }, 'head ' + row.review.head.slice(0, 8))) : null,
         row.review.at ? h('div.board-review-meta', h('time', { datetime: row.review.at, title: row.review.at }, fullText(row.review.at))) : null,
       ] : null),
-    merge ? h('td', h('span.tc-badge.' + merge.tone, { title: merge.title }, merge.text)) : null,
-    h('td', h('div.acts', actions(row))));
+    merge ? h('td', { key: 'merge' }, h('span.tc-badge.' + merge.tone, { title: merge.title }, merge.text)) : null,
+    h('td', { key: 'acts' }, h('div.acts', actions(row))));
 }
 
 export function openBoard(p) {
+  ensureStylesheet('race', asset('/css/race.css'));
   const run = p.run;
   const ctx = contextOfRun(run);
   let rows = null, unreadable = [], error = '', closed = false, ctl = null;
   let selected = null; // families; filled with every reviewable row on the first read
   let preflight = null, checking = false, preflightError = '';
   let reviewFilter = 'all';
+  let visibleReviewable = [];
+  let lastPairsKey = '';
+  let lastPollSig = '';
   const visibleRows = () => B.reviewRows(rows, reviewFilter);
   const filter = h('select', { 'aria-label': 'LD 审查记录筛选',
     onchange: (e) => { reviewFilter = e.target.value; draw(); },
   }, B.REVIEW_FILTERS.map(([value, text]) => h('option', { value, selected: value === reviewFilter }, text)));
-  const body = h('div.race-body', h('div.team-msg', '正在读取…'));
+  const filterCount = h('span.hint', { role: 'status', 'aria-live': 'polite' });
+  const filterBar = h('div.board-foot.board-filter', { key: 'filter' }, h('label', 'LD 审查记录 ', filter), filterCount);
+  const note = h('p.team-note', { key: 'note' }, '记录按任务族保存；适用版本见记录 head，最新轮次与当前分支的审查范围请查看原报告。');
+  const allBox = h('input', {
+    type: 'checkbox', 'aria-label': '全选可对比的任务',
+    onchange: (e) => {
+      for (const r of visibleReviewable) {
+        if (e.target.checked) selected.add(r.family);
+        else selected.delete(r.family);
+      }
+      draw();
+    },
+  });
+  const th = (t, title) => h('th', { scope: 'col', title }, t);
+  const mergeTh = th('合并', '合并预检：与目标分支、与其他任务分支（只看已提交）');
+  const viewTh = th('查看');
+  const theadRow = h('tr',
+    h('th', { scope: 'col' }, allBox),
+    th('任务'), th('轮次'), th('状态'), th('用时', '所有轮次的运行时间'),
+    th('提交'), th('文件'), th('+/−'), th('未提交'),
+    th('汇报', '最新一轮的 worker 汇报'),
+    th('LD 审查记录', '任务族的记录；适用版本见记录 head，审查范围见原报告'),
+    viewTh);
+  const tbody = h('tbody');
+  const scrollWrap = h('div.race-scroll', { key: 'scroll' },
+    h('table.race-table.board-table',
+      h('caption.sr-only', '审阅台：每个任务一行'),
+      h('thead', theadRow),
+      tbody));
+  const emptyFilterMsg = h('p.team-msg', { key: 'empty-filter', role: 'status' }, '没有匹配的 LD 审查记录。');
+  const statusMsg = h('div.team-msg', { key: 'msg' }, '正在读取…');
+  const body = h('div.race-body', statusMsg);
   const actions = (row) => [
-    h('button.btn.sm', { type: 'button', title: '在团队里打开最新一轮的状态与汇报', 'aria-label': `${row.name} 的汇报`,
+    h('button.btn.sm', { key: 'report', type: 'button', title: '在团队里打开最新一轮的状态与汇报', 'aria-label': `${row.name} 的汇报`,
       onclick: () => { ctl?.close(null); p.openMember('task:' + row.latest); } }, '汇报'),
-    hasCap(CAP.editor) && B.reviewable(row) ? h('button.btn.sm', { type: 'button', title: '用分支对比在 VS Code 打开 base 到分支的改动', 'aria-label': `查看 ${row.name} 的改动`,
+    hasCap(CAP.editor) && B.reviewable(row) ? h('button.btn.sm', { key: 'diff', type: 'button', title: '用分支对比在 VS Code 打开 base 到分支的改动', 'aria-label': `查看 ${row.name} 的改动`,
       onclick: () => { ctl?.close(null); openTarget(ctx, B.reviewTarget(row)); } }, icon('diff'), '改动') : null,
-    B.mergeable(row) ? h('button.btn.sm', { type: 'button', title: '把这个任务的分支合并到一个集成工作树', 'aria-label': `合并 ${row.name}`,
+    B.mergeable(row) ? h('button.btn.sm', { key: 'merge', type: 'button', title: '把这个任务的分支合并到一个集成工作树', 'aria-label': `合并 ${row.name}`,
       onclick: async () => { const res = await mergeDialog(row); if (res?.commit) { toast(`已把 ${res.branch} 合并到 ${res.target}（${res.commit.slice(0, 8)}）`); load(); } } }, '合并到…') : null,
-    row.reportFile ? h('button.btn.sm', { type: 'button', title: row.reportFile + '\nworker 写的长报告', 'aria-label': `${row.name} 的报告文件`,
+    row.reportFile ? h('button.btn.sm', { key: 'artifact', type: 'button', title: row.reportFile + '\nworker 写的长报告', 'aria-label': `${row.name} 的报告文件`,
       onclick: () => { ctl?.close(null); previewArtifact({ ctx, path: row.reportFile, terminal: p.agent?.terminal }).catch((err) => toastError('', err)); } }, '报告') : null,
-    h('button.btn.sm', { type: 'button', title: '在 Lead 终端旁用只读窗格滚动最新一轮的过程', 'aria-label': `${row.name} 的过程`,
+    h('button.btn.sm', { key: 'transcript', type: 'button', title: '在 Lead 终端旁用只读窗格滚动最新一轮的过程', 'aria-label': `${row.name} 的过程`,
       onclick: () => { ctl?.close(null); if (p.agent) openTranscript(row.latest, p.agent); } }, '过程'),
   ];
+  const queueLabel = document.createTextNode('依次打开改动（0）');
   const queueButton = h('button.btn.sm.primary', { type: 'button', onclick: () => {
     const items = B.queueOf(visibleRows(), selected);
     if (!items.length) return;
     queue = { ctx, q: B.reviewQueue(items) };
     ctl?.close(null);
     openNext();
-  } });
+  } }, icon('diff'), queueLabel);
+  const queueFoot = h('div.board-foot', { key: 'queue-foot' }, queueButton,
+    h('span.hint', `按顺序在 VS Code 打开选中任务的分支改动；之后用 ${shortcutOf('commandPalette')}「审阅台：打开下一个改动」继续。`));
   // FT30-02: on demand only — a preflight runs one git merge-tree per
   // branch and per pair of branches.
   const into = h('input.text.board-into', { type: 'text', spellcheck: 'false', placeholder: '目标分支（默认各自的 base）', 'aria-label': '合并预检的目标分支' });
+  const preflightLabel = document.createTextNode('合并预检');
   const preflightButton = h('button.btn.sm', { type: 'button', title: '用 git merge-tree 预算每个已结束任务的分支与目标分支、以及分支之间是否冲突；只读，不动任何检出',
     onclick: async () => {
       if (checking) return;
@@ -153,54 +191,121 @@ export function openBoard(p) {
         p.render?.();
       } catch (e) { preflightError = '合并预检失败：' + errorLine(e); }
       checking = false; draw();
-    } });
+    } }, icon('branch'), preflightLabel);
+  const preflightFoot = h('div.board-foot', { key: 'preflight-foot' }, preflightButton, into);
+  const unsupportedMsg = h('div.team-msg', { key: 'unsupported', role: 'status' });
+  const pairsList = h('ul.race-plan');
+  const pairsBox = h('div.board-pairs', { key: 'pairs' }, h('div.team-msg', '任务分支之间互相冲突：'), pairsList);
+  const preflightErrEl = h('div.error-text', { key: 'pf-err', role: 'alert' });
+  const unreadableEl = h('div.team-msg.err', { key: 'unreadable' });
+  const errorEl = h('div.error-text', { key: 'error', role: 'alert' });
+  const onRowSelect = (fam, on) => { if (on) selected.add(fam); else selected.delete(fam); draw(); };
   const draw = () => {
     if (closed) return;
     if (deferRender(draw)) return;
-    if (!rows) { body.replaceChildren(h('div.team-msg' + (error ? '.err' : ''), error || '正在读取…')); return; }
-    if (!rows.length) { body.replaceChildren(h('div.team-msg', '这个团队还没有后台任务。')); return; }
+    if (!rows) {
+      statusMsg.classList.toggle('err', !!error);
+      statusMsg.textContent = error || '正在读取…';
+      morph(body, [statusMsg], { hold: 'none' });
+      return;
+    }
+    if (!rows.length) {
+      statusMsg.classList.toggle('err', false);
+      statusMsg.textContent = '这个团队还没有后台任务。';
+      morph(body, [statusMsg], { hold: 'none' });
+      return;
+    }
     const filterFocused = document.activeElement === filter;
     const visible = visibleRows();
-    const n = B.queueOf(visible, selected).length;
-    queueButton.disabled = !n || !hasCap(CAP.editor) || undefined;
-    queueButton.replaceChildren(icon('diff'), `依次打开改动（${n}）`);
-    const th = (t, title) => h('th', { scope: 'col', title }, t);
-    const all = visible.filter(B.reviewable);
-    const allBox = h('input', { type: 'checkbox', 'aria-label': '全选可对比的任务', checked: all.length > 0 && all.every((r) => selected.has(r.family)), disabled: !all.length || undefined,
-      onchange: (e) => { for (const r of all) { if (e.target.checked) selected.add(r.family); else selected.delete(r.family); } draw(); } });
-    allBox.indeterminate = all.some((r) => selected.has(r.family)) && !all.every((r) => selected.has(r.family));
-    const names = new Map(rows.map((r) => [r.family, r.name]));
-    const table = h('table.race-table.board-table', h('caption.sr-only', '审阅台：每个任务一行'),
-      h('thead', h('tr', h('th', { scope: 'col' }, allBox), th('任务'), th('轮次'), th('状态'), th('用时', '所有轮次的运行时间'), th('提交'), th('文件'), th('+/−'), th('未提交'), th('汇报', '最新一轮的 worker 汇报'), th('LD 审查记录', '任务族的记录；适用版本见记录 head，审查范围见原报告'),
-        preflight ? th('合并', '合并预检：与目标分支、与其他任务分支（只看已提交）') : null, th('查看'))),
-      h('tbody', visible.map((row) => boardRow(row, { selected, actions, merge: B.preflightCell(row.family, preflight, names), onSelect: (fam, on) => { if (on) selected.add(fam); else selected.delete(fam); draw(); } }))));
-    preflightButton.disabled = checking || undefined;
-    preflightButton.replaceChildren(icon('branch'), checking ? '预检中…' : '合并预检');
-    const pairs = (preflight?.pairs || []).map((x) => h('li', `「${names.get(x.a) || x.a}」×「${names.get(x.b) || x.b}」：${x.error ? '无法预检：' + x.error : x.files.join('、')}`));
-    body.replaceChildren(...[
-      h('div.board-foot.board-filter', h('label', 'LD 审查记录 ', filter),
-        h('span.hint', { role: 'status', 'aria-live': 'polite' }, `显示 ${visible.length}/${rows.length} 个任务族 · 已选 ${n} 个可对比任务`)),
-      h('p.team-note', '记录按任务族保存；适用版本见记录 head，最新轮次与当前分支的审查范围请查看原报告。'),
-      h('div.race-scroll', table),
-      !visible.length ? h('p.team-msg', { role: 'status' }, '没有匹配的 LD 审查记录。') : null,
-      h('div.board-foot', queueButton, h('span.hint', `按顺序在 VS Code 打开选中任务的分支改动；之后用 ${shortcutOf('commandPalette')}「审阅台：打开下一个改动」继续。`)),
-      h('div.board-foot', preflightButton, into),
-      preflight && !preflight.supported ? h('div.team-msg', { role: 'status' }, `这台主机的 git 太旧（需要 2.38+，现在 ${preflight.git || '未知'}），无法预检`) : null,
-      pairs.length ? h('div.board-pairs', h('div.team-msg', '任务分支之间互相冲突：'), h('ul.race-plan', pairs)) : null,
-      preflightError ? h('div.error-text', { role: 'alert' }, preflightError) : null,
-      unreadable.length ? h('div.team-msg.err', { title: unreadable.join('\n') }, `跳过 ${unreadable.length} 条损坏的任务记录`) : null,
-      error ? h('div.error-text', { role: 'alert' }, error) : null,
-    ].filter(Boolean));
+    visibleReviewable = [];
+    const reviewableSet = new Set();
+    let selectedCount = 0;
+    for (let i = 0; i < visible.length; i++) {
+      const r = visible[i];
+      if (B.reviewable(r)) {
+        visibleReviewable.push(r);
+        reviewableSet.add(r.family);
+        if (selected.has(r.family)) selectedCount++;
+      }
+    }
+    filterCount.textContent = `显示 ${visible.length}/${rows.length} 个任务族 · 已选 ${selectedCount} 个可对比任务`;
+    queueButton.disabled = !selectedCount || !hasCap(CAP.editor);
+    queueLabel.nodeValue = `依次打开改动（${selectedCount}）`;
+    const allDisabled = !visibleReviewable.length;
+    allBox.checked = visibleReviewable.length > 0 && selectedCount === visibleReviewable.length;
+    allBox.indeterminate = selectedCount > 0 && selectedCount < visibleReviewable.length;
+    allBox.disabled = allDisabled;
+    if (allDisabled) allBox.setAttribute('disabled', '');
+    else allBox.removeAttribute('disabled');
+    if (preflight) {
+      if (mergeTh.parentNode !== theadRow) theadRow.insertBefore(mergeTh, viewTh);
+    } else if (mergeTh.parentNode === theadRow) {
+      mergeTh.remove();
+    }
+    const names = new Map();
+    for (let i = 0; i < rows.length; i++) names.set(rows[i].family, rows[i].name);
+    morph(tbody, visible.map((row) => boardRow(row, {
+      selected, actions, merge: B.preflightCell(row.family, preflight, names), onSelect: onRowSelect,
+    })), { freeze: 'all' });
+    for (const tr of tbody.childNodes) {
+      if (tr.getAttribute?.('aria-hidden') === 'true') continue;
+      const fam = tr.dataset?.family;
+      if (!fam) continue;
+      const box = tr.childNodes?.[0]?.childNodes?.[0];
+      if (!box) continue;
+      const can = reviewableSet.has(fam);
+      box.checked = can && selected.has(fam);
+      box.disabled = !can;
+    }
+    preflightButton.disabled = checking;
+    preflightLabel.nodeValue = checking ? '预检中…' : '合并预检';
+    const rawPairs = preflight?.pairs || [];
+    let pairsKey = '';
+    if (rawPairs.length) {
+      for (let i = 0; i < rawPairs.length; i++) {
+        const x = rawPairs[i];
+        pairsKey += `${names.get(x.a) || x.a}\0${names.get(x.b) || x.b}\0${x.error || ''}\0${(x.files || []).join('、')}\n`;
+      }
+      if (pairsKey !== lastPairsKey) {
+        lastPairsKey = pairsKey;
+        pairsList.replaceChildren(...rawPairs.map((x) =>
+          h('li', `「${names.get(x.a) || x.a}」×「${names.get(x.b) || x.b}」：${x.error ? '无法预检：' + x.error : x.files.join('、')}`)));
+      }
+    } else if (lastPairsKey) {
+      lastPairsKey = '';
+      pairsList.replaceChildren();
+    }
+    const kids = [filterBar, note, scrollWrap];
+    if (!visible.length) kids.push(emptyFilterMsg);
+    kids.push(queueFoot, preflightFoot);
+    if (preflight && !preflight.supported) {
+      unsupportedMsg.textContent = `这台主机的 git 太旧（需要 2.38+，现在 ${preflight.git || '未知'}），无法预检`;
+      kids.push(unsupportedMsg);
+    }
+    if (rawPairs.length) kids.push(pairsBox);
+    if (preflightError) { preflightErrEl.textContent = preflightError; kids.push(preflightErrEl); }
+    if (unreadable.length) {
+      unreadableEl.title = unreadable.join('\n');
+      unreadableEl.textContent = `跳过 ${unreadable.length} 条损坏的任务记录`;
+      kids.push(unreadableEl);
+    }
+    if (error) { errorEl.textContent = error; kids.push(errorEl); }
+    morph(body, kids, { hold: 'none' });
     if (filterFocused) filter.focus({ preventScroll: true });
   };
   const poller = createVisiblePoller({
     load: () => api.taskBoard(run),
     onData: (r) => {
-      rows = r.rows || [];
-      unreadable = r.unreadable || [];
+      const nextRows = r.rows || [];
+      const nextUnreadable = r.unreadable || [];
+      const nextSig = JSON.stringify([nextRows, nextUnreadable]);
+      const unchanged = rows !== null && !error && nextSig === lastPollSig;
+      lastPollSig = nextSig;
+      rows = nextRows;
+      unreadable = nextUnreadable;
       error = '';
       if (!selected) selected = new Set(rows.filter(B.reviewable).map((x) => x.family));
-      draw();
+      if (!unchanged) draw();
       return B.boardSettled(rows) ? null : 5000;
     },
     onError: (e) => { error = '读取失败：' + errorLine(e); draw(); return 5000; },

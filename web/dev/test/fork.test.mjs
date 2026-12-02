@@ -177,6 +177,7 @@ test('a fork reply after a host switch files UD-09 and the recent CLIs under the
     modal: (opts) => { dialog = opts; return new Promise((r) => { closeDialog = r; }); },
     createImeGuard: () => ({}), bindImeGuard() {}, debounce: (fn) => fn, searchSuffix: () => '', modKey: '⌘', isMac: true,
     placedAll: { bound: () => new Set() }, term: { paneOf: () => null, adoptTerminal: () => { adopted++; } },
+    ensureStylesheet: () => {}, asset: (p) => p,
     toast() {}, toastError: (_, e) => { throw e; }, showError: (_, e) => { throw e; }, cliLabel: (x) => x, bus: { emit() {} },
   };
   const f = vm.runInNewContext(`${code}\n({ openForkDialog, retryFork })`, page);

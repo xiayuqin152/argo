@@ -18,7 +18,7 @@ import {
 } from './activity-timeline-model.js';
 
 const PAGE_SIZE = 200; // 一次渲染的最大行数，超出本地分页，避免长列表卡顿
-let overlay = null, headEl = null, listEl = null, moreLocalBtn = null, summaryEl = null;
+let overlay = null, headEl = null, listEl = null, moreLocalBtn = null, moreRemoteBtn = null, summaryEl = null;
 let wsSelEl = null, runSelEl = null;
 let open = false, loading = false, loadSeq = 0, abortCtl = null;
 let prevTarget = null;
@@ -27,41 +27,76 @@ let nextCursor = '';
 let shown = PAGE_SIZE; // 本地已展开的渲染窗口
 let openAgentFn = null, switchWorkspaceFn = null;
 
+let lastSources = null, lastSourcesHost = '';
+let syncedWsItems = null, syncedWsIds = new Set();
+let syncedAgentsItems = null, cachedAgents = [];
+let syncedRunItems = null, syncedRunWs = '', syncedRunIds = new Set();
+let cachedFilteredItems = null, cachedFilterSig = '', cachedFiltered = [];
+let renderedItemsRef = null, renderedFilterSig = '', renderedWorkspacesRef = null, renderedCount = 0;
+
+function resetCaches() {
+  lastSources = null;
+  lastSourcesHost = '';
+  syncedWsItems = null;
+  syncedWsIds = new Set();
+  syncedAgentsItems = null;
+  cachedAgents = [];
+  syncedRunItems = null;
+  syncedRunWs = '';
+  syncedRunIds = new Set();
+  cachedFilteredItems = null;
+  cachedFilterSig = '';
+  cachedFiltered = [];
+  renderedItemsRef = null;
+  renderedFilterSig = '';
+  renderedWorkspacesRef = null;
+  renderedCount = 0;
+}
+
 // 面板自己的过滤状态；每次改动都重新请求（服务端过滤+分页是权威结果）。
 const state = {
   preset: '2h', customFrom: '', customTo: '',
   ws: '', run: '', types: new Set(), q: '',
 };
 
-function api() { return apiFor(activeHostID()); }
-
 async function load() {
   const seq = ++loadSeq;
   abortCtl?.abort();
-  abortCtl = new AbortController();
+  const ctl = new AbortController();
+  abortCtl = ctl;
   loading = true;
   renderChrome();
   const win = timeWindow(state.preset, new Date(), { from: state.customFrom, to: state.customTo });
   if (state.preset === 'custom' && !win.from) {
-    items = []; nextCursor = ''; loading = false; render();
+    items = []; nextCursor = ''; loading = false;
+    if (abortCtl === ctl) abortCtl = null;
+    if (open) render();
     return;
   }
+  const hostID = activeHostID();
   try {
-    const res = await api().activity(buildQuery({
+    const res = await apiFor(hostID).activity(buildQuery({
       from: win.from, to: win.to, ws: state.ws, run: state.run,
       types: [...state.types], q: state.q, limit: 500,
-    }), { signal: abortCtl.signal });
-    if (seq !== loadSeq) return; // 一次更新的请求作废
+    }), { signal: ctl.signal });
+    if (seq !== loadSeq || !open) return; // 一次更新的请求作废
+    if (res.sources && hostID === activeHostID()) {
+      lastSources = res.sources;
+      lastSourcesHost = hostID;
+    }
     items = mergeEvents([res]);
     nextCursor = res.nextCursor || '';
     shown = PAGE_SIZE;
   } catch (e) {
-    if (seq !== loadSeq || e?.name === 'AbortError') return;
+    if (seq !== loadSeq || !open || e?.name === 'AbortError') return;
     items = []; nextCursor = '';
     toast('读取活动时间线失败：' + (e?.message || e), 'err');
   } finally {
-    if (seq === loadSeq) loading = false;
-    render();
+    if (seq === loadSeq) {
+      loading = false;
+      if (abortCtl === ctl) abortCtl = null;
+      if (open) render();
+    }
   }
 }
 
@@ -74,29 +109,29 @@ async function loadEarlier() {
   loading = true;
   renderChrome();
   const win = timeWindow(state.preset, new Date(), { from: state.customFrom, to: state.customTo });
+  const hostID = activeHostID();
   try {
-    const res = await api().activity(buildQuery({
+    const res = await apiFor(hostID).activity(buildQuery({
       from: win.from, to: win.to, ws: state.ws, run: state.run,
       types: [...state.types], q: state.q, limit: 500, cursor: nextCursor,
     }), { signal: ctl.signal });
-    if (seq !== loadSeq) return;
+    if (seq !== loadSeq || !open) return;
+    if (res.sources && hostID === activeHostID()) {
+      lastSources = res.sources;
+      lastSourcesHost = hostID;
+    }
     items = mergeEvents([{ items }, res]);
     nextCursor = res.nextCursor || '';
   } catch (e) {
-    if (seq !== loadSeq || e?.name === 'AbortError') return;
+    if (seq !== loadSeq || !open || e?.name === 'AbortError') return;
     toast('读取更早活动失败：' + (e?.message || e), 'err');
   } finally {
-    if (seq === loadSeq) loading = false;
-    render();
+    if (seq === loadSeq) {
+      loading = false;
+      if (abortCtl === ctl) abortCtl = null;
+      if (open) render();
+    }
   }
-}
-
-function visibleEvents() {
-  // 服务端已按相同语义过滤；这里再跑一遍纯函数，保证状态与渲染一致。
-  const all = filterEvents(items, {
-    ws: state.ws, run: state.run, types: state.types, q: state.q,
-  });
-  return pageOf(all, shown, 0);
 }
 
 function typeChip(key) {
@@ -149,12 +184,13 @@ function buildChrome() {
     ...EVENT_TYPES.map(([key]) => typeChip(key)),
     h('button.at-clear', { type: 'button', hidden: state.types.size === 0, onclick: () => { state.types.clear(); scheduleReload(); } }, '清除类型'));
   moreLocalBtn = h('button.btn.sm.at-more-local', { type: 'button', hidden: true, onclick: () => { shown += PAGE_SIZE; render(); } }, '显示更多');
+  moreRemoteBtn = h('button.btn.sm.at-more-remote', { type: 'button', hidden: true, onclick: () => loadEarlier() }, '加载更早的活动');
   listEl = h('div.at-body', { tabindex: '0', 'aria-label': '活动事件列表', role: 'log' });
   overlay = h('section#activity-timeline', { 'data-native-overlay': true, hidden: true, role: 'region', 'aria-label': '活动时间线', tabindex: '-1' },
     headEl, filters, q, listEl,
     h('div.at-foot',
       h('button.btn.sm.at-sources-btn', { type: 'button', onclick: () => showSources() }, '数据口径与未覆盖项'),
-      h('button.btn.sm.at-more-remote', { type: 'button', hidden: true, onclick: () => loadEarlier() }, '加载更早的活动'),
+      moreRemoteBtn,
       moreLocalBtn));
   document.body.append(overlay);
   document.addEventListener('keydown', onKey, true);
@@ -164,19 +200,39 @@ function buildChrome() {
 // 工作区/Agent 若仍在事件流里就不被重置）。
 function syncSelects() {
   if (!wsSelEl || !runSelEl) return;
-  const workspaces = workspaceOptions(items);
-  wsSelEl.replaceChildren(h('option', { value: '' }, '全部工作区'),
-    ...workspaces.map((w) => h('option', { value: w.ws }, w.label)));
-  wsSelEl.value = workspaces.some((w) => w.ws === state.ws) ? state.ws : '';
-  if (wsSelEl.value !== state.ws) state.ws = '';
-  const agents = agentOptions(items).filter((a) => !state.ws || a.ws === state.ws);
-  runSelEl.replaceChildren(h('option', { value: '' }, '全部 Agent'),
-    ...agents.map((a) => h('option', { value: a.run }, `${a.label}（${a.ws}）`)));
-  runSelEl.value = agents.some((a) => a.run === state.run) ? state.run : '';
-  if (runSelEl.value !== state.run) state.run = '';
+  if (syncedWsItems !== items) {
+    const workspaces = workspaceOptions(items);
+    syncedWsIds = new Set(workspaces.map((w) => w.ws));
+    const frag = document.createDocumentFragment();
+    frag.append(h('option', { value: '' }, '全部工作区'));
+    for (const w of workspaces) frag.append(h('option', { value: w.ws }, w.label));
+    wsSelEl.replaceChildren(frag);
+    syncedWsItems = items;
+  }
+  const validWs = syncedWsIds.has(state.ws) ? state.ws : '';
+  if (wsSelEl.value !== validWs) wsSelEl.value = validWs;
+  if (state.ws !== validWs) state.ws = validWs;
+
+  if (syncedAgentsItems !== items) {
+    cachedAgents = agentOptions(items);
+    syncedAgentsItems = items;
+  }
+  if (syncedRunItems !== items || syncedRunWs !== state.ws) {
+    const agents = state.ws ? cachedAgents.filter((a) => a.ws === state.ws) : cachedAgents;
+    syncedRunIds = new Set(agents.map((a) => a.run));
+    const frag = document.createDocumentFragment();
+    frag.append(h('option', { value: '' }, '全部 Agent'));
+    for (const a of agents) frag.append(h('option', { value: a.run }, `${a.label}（${a.ws}）`));
+    runSelEl.replaceChildren(frag);
+    syncedRunItems = items;
+    syncedRunWs = state.ws;
+  }
+  const validRun = syncedRunIds.has(state.run) ? state.run : '';
+  if (runSelEl.value !== validRun) runSelEl.value = validRun;
+  if (state.run !== validRun) state.run = validRun;
 }
 
-const scheduleReload = debounce(() => { shown = PAGE_SIZE; load(); }, 120);
+const scheduleReload = debounce(() => { if (!open) return; shown = PAGE_SIZE; load(); }, 120);
 
 function onKey(e) {
   if (!open || e.key !== 'Escape' || e.isComposing) return;
@@ -184,8 +240,14 @@ function onKey(e) {
   closeTimeline();
 }
 
-function row(ev) {
-  const target = resolveTarget(ev, { contextOf: (ws, path) => contextOf(app.workspaces.find((w) => w.id === ws), path) });
+function workspaceMap() {
+  const map = new Map();
+  for (const w of app.workspaces || []) if (w && !map.has(w.id)) map.set(w.id, w);
+  return map;
+}
+
+function row(ev, wsById) {
+  const target = resolveTarget(ev, { contextOf: (ws, path) => contextOf(wsById.get(ws), path) });
   const hasTarget = target.kind === 'file' || !!(target.run || target.terminal);
   const click = () => openTarget(ev, target);
   return h('button.at-row', {
@@ -231,24 +293,50 @@ function renderChrome() {
 function render() {
   if (!overlay) return;
   syncSelects();
-  const { items: visible, hasMore } = visibleEvents();
-  listEl.replaceChildren();
-  if (loading && !items.length) {
-    listEl.append(h('div.at-empty', '正在读取活动…'));
-  } else if (!items.length) {
-    listEl.append(h('div.at-empty', '这个时间窗内没有匹配的活动。'));
-  } else {
-    for (const ev of visible) listEl.append(row(ev));
+  const filterSig = `${state.ws}\0${state.run}\0${state.q}\0${[...state.types].sort().join(',')}`;
+  if (cachedFilteredItems !== items || cachedFilterSig !== filterSig) {
+    cachedFiltered = filterEvents(items, { ws: state.ws, run: state.run, types: state.types, q: state.q });
+    cachedFilteredItems = items;
+    cachedFilterSig = filterSig;
   }
-  const total = filterEvents(items, { ws: state.ws, run: state.run, types: state.types, q: state.q }).length;
+  const { items: visible, hasMore } = pageOf(cachedFiltered, shown, 0);
+  const total = cachedFiltered.length;
+  if (loading && !items.length) {
+    listEl.replaceChildren(h('div.at-empty', '正在读取活动…'));
+    renderedItemsRef = null; renderedFilterSig = ''; renderedWorkspacesRef = null; renderedCount = 0;
+  } else if (!items.length) {
+    listEl.replaceChildren(h('div.at-empty', '这个时间窗内没有匹配的活动。'));
+    renderedItemsRef = null; renderedFilterSig = ''; renderedWorkspacesRef = null; renderedCount = 0;
+  } else {
+    const canAppend = renderedItemsRef === items && renderedFilterSig === filterSig && renderedWorkspacesRef === app.workspaces && renderedCount > 0 && visible.length >= renderedCount;
+    if (canAppend) {
+      if (visible.length > renderedCount) {
+        const wsById = workspaceMap();
+        const frag = document.createDocumentFragment();
+        for (let i = renderedCount; i < visible.length; i++) frag.append(row(visible[i], wsById));
+        listEl.append(frag);
+        renderedCount = visible.length;
+      }
+    } else {
+      const frag = document.createDocumentFragment();
+      if (visible.length) {
+        const wsById = workspaceMap();
+        for (let i = 0; i < visible.length; i++) frag.append(row(visible[i], wsById));
+      }
+      listEl.replaceChildren(frag);
+      renderedItemsRef = items;
+      renderedFilterSig = filterSig;
+      renderedWorkspacesRef = app.workspaces;
+      renderedCount = visible.length;
+    }
+  }
   if (!loading) summaryEl.textContent = `共 ${total} 条${nextCursor ? '，更早活动可继续加载' : ''}`;
   moreLocalBtn.hidden = !hasMore;
   moreLocalBtn.textContent = `显示更多（已显示 ${visible.length}/${total}）`;
-  const remoteBtn = overlay.querySelector('.at-more-remote');
-  if (remoteBtn) {
-    remoteBtn.hidden = !nextCursor || loading;
-    remoteBtn.disabled = loading;
-    remoteBtn.textContent = loading ? '读取中…' : '加载更早的活动';
+  if (moreRemoteBtn) {
+    moreRemoteBtn.hidden = !nextCursor || loading;
+    moreRemoteBtn.disabled = loading;
+    moreRemoteBtn.textContent = loading ? '读取中…' : '加载更早的活动';
   }
 }
 
@@ -273,10 +361,12 @@ export function openTimeline() {
 export function closeTimeline({ restore = true } = {}) {
   if (!open) return false;
   open = false;
+  loading = false;
   loadSeq++; // 作废一切在途响应
   abortCtl?.abort();
   abortCtl = null;
   items = []; nextCursor = ''; shown = PAGE_SIZE; // 关闭即释放
+  resetCaches();
   overlay.hidden = true;
   listEl.replaceChildren();
   if (restore) restoreFocus(prevTarget);
@@ -292,13 +382,22 @@ export function toggleTimeline() {
 // 数据口径说明：展示各类来源和明确的采集范围。
 export async function showSources() {
   try {
-    const res = await api().activity(buildQuery({ limit: 1 }));
-    const missing = res.sources?.missing || [];
+    const hostID = activeHostID();
+    let sources = lastSources && lastSourcesHost === hostID ? lastSources : null;
+    if (!sources) {
+      const res = await apiFor(hostID).activity(buildQuery({ limit: 1 }));
+      sources = res.sources || {};
+      if (res.sources && activeHostID() === hostID) {
+        lastSources = res.sources;
+        lastSourcesHost = hostID;
+      }
+    }
+    const missing = sources.missing || [];
     await modal({
       title: '时间线数据口径',
       body: h('div.at-sources',
         h('p', '按需读取会话记录、审批与浏览器审计：'),
-        h('ul', Object.entries(res.sources || {}).filter(([k]) => k !== 'missing').map(([k, v]) =>
+        h('ul', Object.entries(sources).filter(([k]) => k !== 'missing').map(([k, v]) =>
           h('li', h('strong', TYPE_LABEL.get(k) || k), '：', String(v)))),
         missing.length ? h('div', h('h4', '未覆盖'), h('ul', missing.map((m) => h('li', String(m))))) : null),
       buttons: [{ label: '知道了', value: true, primary: true }],

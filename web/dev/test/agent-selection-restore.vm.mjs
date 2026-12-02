@@ -23,6 +23,7 @@ function realPaneLeafWriter(context) {
     line(/^export const paneKey = .*$/m),
     line(/^const leaves = .*$/m),
     line(/^const leafKeys = .*$/m),
+    line(/^const treeHasKey = .*$/m),
     line(/^const tabOf = .*$/m),
     terminalsSource.slice(start, end).replace('export ', ''),
   ].join('\n');

@@ -436,15 +436,35 @@ test('sidebar renders independently cached sublists, background icon on unmanage
   p.app.agentsByWs.get('w0')[0].title = 'Managed Lead';
   p.render();
 
-  // 6. Passive subagent/workflow rows do not trigger navigation when clicked
+  // 6. Clicking any subagent/workflow/overflow row behaves identically to clicking its parent Agent row (jumps to parent terminal, never opens a subagent detail view)
+  const plainCalls = () => p.calls.map((c) => [...c]);
   p.events.length = 0; p.calls.length = 0;
   p.sublist('t-lead').querySelector('[data-member-id="m1"]').click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(p.events.length, 0, 'never opens a subagent/team detail view');
+  assert.deepEqual(plainCalls(), [['pick', 'w0', null, 'host'], ['openTerminal', 't-lead', 'w0']]);
+
+  p.calls.length = 0;
   p.sublist('t-lead').querySelector('[data-sub-kind="workflow"]').click();
-  p.sublist('t-lead').querySelector('[data-sub-kind="overflow"]').click();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(plainCalls(), [['pick', 'w0', null, 'host'], ['openTerminal', 't-lead', 'w0']]);
+
+  p.calls.length = 0;
   p.sublist('t-unmanaged-sub').querySelector('.subagent-row').click();
   await new Promise((r) => setImmediate(r));
-  assert.equal(p.events.length, 0);
-  assert.equal(p.calls.length, 0);
+  assert.deepEqual(plainCalls(), [['pick', 'w0', null, 'host'], ['openTerminal', 't-unmanaged-sub', 'w0']]);
+
+  // Also honors sidebarFollowOnPress=false (detail===1 selects row, detail===2 opens parent terminal)
+  p.app.settings.sidebarFollowOnPress = false;
+  p.calls.length = 0;
+  p.dispatch(p.sublist('t-lead').querySelector('[data-member-id="m1"]'), 'click', { detail: 1 });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(p.calls.length, 0, 'detail===1 with sidebarFollowOnPress=false selects parent row without jumping');
+  assert.equal(p.row('t-lead').getAttribute('aria-selected'), 'true');
+  p.dispatch(p.sublist('t-lead').querySelector('[data-member-id="m1"]'), 'click', { detail: 2 });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(plainCalls(), [['pick', 'w0', null, 'host'], ['openTerminal', 't-lead', 'w0']]);
+  p.app.settings.sidebarFollowOnPress = true;
 
   // 6d. Completed-only subagents render no sublist DOM (hidden when 0 active)
   assert.equal(p.sublist('t-done'), null);

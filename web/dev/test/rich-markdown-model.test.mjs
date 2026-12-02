@@ -180,4 +180,75 @@ test('Markdown round trips and local editing', async (t) => {
     assert.match(text, /\| x \|  \| y \|/);
     assert.equal(parseRichMarkdown(text).doc.firstChild.firstChild.childCount, 3);
   });
+  await t.test('memoized patch/canonical stay exact across multi-block edits, undo/redo, duplicate origins, colwidth arrays, CRLF fences, and nested source blocks', () => {
+    // 1. Repeated multi-block edits + undo/redo preserve untouched blocks and exact bytes.
+    const multi = '# First ##\n\n* alpha\n* beta\n\nSecond paragraph.\n\n```js\nconst x = 1;\n```\n';
+    const model = parseRichMarkdown(multi);
+    const s0 = EditorState.create({ doc: model.doc });
+    const d1 = replaceText({ doc: s0.doc }, 'First', 'First!');
+    const d2 = replaceText({ doc: d1 }, 'Second', 'Second!');
+    const d3 = replaceText({ doc: d2 }, 'const x = 1;', 'const x = 2;');
+    const out1 = model.serialize(d1);
+    const out2 = model.serialize(d2);
+    const out3 = model.serialize(d3);
+    assert.equal(out1, multi.replace('First', 'First!'));
+    assert.equal(out2, multi.replace('First', 'First!').replace('Second', 'Second!'));
+    assert.equal(out3, multi.replace('First', 'First!').replace('Second', 'Second!').replace('const x = 1;', 'const x = 2;'));
+    // Undo back to d2, d1, s0.doc and redo to d3 (exercising WeakMap cache hits).
+    assert.equal(model.serialize(d2), out2);
+    assert.equal(model.serialize(d1), out1);
+    assert.equal(model.serialize(s0.doc), multi);
+    assert.equal(model.serialize(d3), out3);
+
+    // 2. Duplicate-origin blocks and list items keep separate patch vs canonical caches.
+    const dupBlockSource = '# Title ##\n\nBody\n';
+    const dupBlockModel = parseRichMarkdown(dupBlockSource);
+    const headingNode = dupBlockModel.doc.firstChild;
+    const dupBlockDoc = dupBlockModel.doc.copy(Fragment.fromArray([headingNode, headingNode, dupBlockModel.doc.lastChild]));
+    assert.equal(dupBlockModel.serialize(dupBlockDoc), '# Title ##\n\n# Title\n\nBody\n');
+    // Second serialize hits both _patchCache (first occurrence) and _canonicalCache (second occurrence).
+    assert.equal(dupBlockModel.serialize(dupBlockDoc), '# Title ##\n\n# Title\n\nBody\n');
+
+    const dupListSource = '7) one\n9) two\n';
+    const dupListModel = parseRichMarkdown(dupListSource);
+    const listNode = dupListModel.doc.firstChild;
+    const dupList = listNode.copy(Fragment.fromArray([listNode.firstChild, listNode.firstChild, listNode.lastChild]));
+    const dupListDoc = dupListModel.doc.copy(Fragment.from(dupList));
+    assert.equal(dupListModel.serialize(dupListDoc), '7) one\n8) one\n9) two\n');
+    assert.equal(dupListModel.serialize(dupListDoc), '7) one\n8) one\n9) two\n');
+
+    // 3. Distinct equal/unequal colwidth arrays on table cells.
+    const tblSource = '| A   | B |\n|:----|--:|\n| x | y |\n';
+    const tblModel = parseRichMarkdown(tblSource);
+    const origCell = tblModel.doc.firstChild.child(1).child(0);
+    const r = tblModel.records.get(origCell.attrs.origin);
+    // Simulate a table cell whose original record had colwidth [120], comparing distinct equal array [120] vs [200].
+    r.node = origCell.type.create({ ...origCell.attrs, colwidth: [120] }, origCell.content);
+    const sameWidthEdited = origCell.type.create({ ...origCell.attrs, colwidth: [120] }, richSchema.node('paragraph', null, richSchema.text('x!')));
+    const diffWidthEdited = origCell.type.create({ ...origCell.attrs, colwidth: [200] }, richSchema.node('paragraph', null, richSchema.text('x!')));
+    const patchedSame = tblModel.patch(sameWidthEdited);
+    assert.equal(patchedSame, '| x! ', 'distinct equal colwidth arrays take the sameAttrs inline patch path');
+    const patchedDiff = tblModel.patch(diffWidthEdited);
+    assert.notEqual(patchedDiff, patchedSame, 'different colwidth arrays fall back to canonical serialization');
+
+    // 4. CRLF fence collision grows the fence and reparses cleanly.
+    const crlfCode = '```js\r\na\r\n```\r\n\r\n# Keep\r\n';
+    const crlfModel = parseRichMarkdown(crlfCode);
+    const crlfOut = crlfModel.serialize(replaceText(crlfModel, 'a', 'a\r\n```\r\nb'));
+    assert.match(crlfOut, /^````js/);
+    const crlfReparsed = parseRichMarkdown(crlfOut);
+    assert.equal(crlfReparsed.doc.firstChild.type.name, 'code_block');
+    assert.equal(crlfReparsed.doc.firstChild.textContent, 'a\r\n```\r\nb');
+    assert.ok(crlfOut.endsWith('\r\n\r\n# Keep\r\n'));
+
+    // 5. Nested lists containing a source_block collapse the outer list into a source_block.
+    const nestedSource = '- outer\n  - inner\n    - <div>raw html</div>\n';
+    const nestedModel = parseRichMarkdown(nestedSource);
+    assert.equal(nestedModel.doc.firstChild.type.name, 'source_block');
+    assert.equal(nestedModel.serialize(), nestedSource);
+    const deepQuoteSource = '- outer\n  > - item\n  >   - <script>x</script>\n';
+    const deepQuoteModel = parseRichMarkdown(deepQuoteSource);
+    assert.equal(deepQuoteModel.doc.firstChild.type.name, 'source_block');
+    assert.equal(deepQuoteModel.serialize(), deepQuoteSource);
+  });
 });

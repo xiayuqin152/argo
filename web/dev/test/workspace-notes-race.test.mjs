@@ -37,6 +37,7 @@ class FakeElement extends FakeNode {
     this.childNodes = []; this.append(...nodes);
   }
   insertBefore(node, before) {
+    if (node.parentNode) node.parentNode.childNodes = node.parentNode.childNodes.filter((n) => n !== node);
     const i = this.childNodes.indexOf(before);
     if (i < 0) this.append(node);
     else { this._adopt(node); this.childNodes.splice(i, 0, node); }
@@ -72,6 +73,10 @@ class FakeElement extends FakeNode {
     this.attrs[k] = String(v);
     if (k === 'hidden' || k === 'disabled') this[k] = true;
     if (k === 'value') this.value = String(v);
+  }
+  removeAttribute(k) {
+    delete this.attrs[k];
+    if (k === 'hidden' || k === 'disabled') this[k] = false;
   }
   getAttribute(k) { return this.attrs[k] ?? null; }
   getBoundingClientRect() { return { left: 0, right: 300, top: 0, width: 300, height: 200 }; }
@@ -200,6 +205,7 @@ test.afterEach(() => {
   assert.equal(keydownListeners.size, 0, 'closing removes the document keyboard handler');
   assert.equal(keydownCapture.size, 0, 'closing removes the capture listener');
   nestedOverlays.clear(); globalThis.__wnApis = {}; globalThis.__wnApp.workspaces = []; globalThis.__wnToasts = [];
+  globalThis.__wnMarkdownCalls = 0; globalThis.__wnRenderMarkdown = null;
 });
 
 for (const modifier of ['ctrlKey', 'metaKey']) {
@@ -773,7 +779,8 @@ for (const destination of ['link', 'external', 'external-then-body', 'window-blu
     const f = await pendingSave(t);
     const outside = new FakeElement('input'); body.append(outside);
     t.after(() => outside.remove());
-    if (destination === 'link') one('ws-link-open').focus();
+    const linkBtn = destination === 'link' ? one('ws-link-open') : null;
+    if (destination === 'link') linkBtn.focus();
     else if (destination.startsWith('external')) {
       outside.focus();
       if (destination === 'external-then-body') outside.remove();
@@ -782,7 +789,8 @@ for (const destination of ['link', 'external', 'external-then-body', 'window-blu
     assert.equal(documentEvents.get('focusin')?.size || 0, 0, 'new owner immediately retires the old handoff');
     await f.finish();
     assert.equal(f.editor.hidden, true);
-    assert.equal(document.activeElement, destination === 'external' ? outside : document.body, 'a newer focus owner must win, including after its node disappears');
+    const expected = destination === 'link' ? linkBtn : destination === 'external' ? outside : document.body;
+    assert.equal(document.activeElement, expected, 'a newer focus owner must win, including after its node disappears');
   });
 }
 
@@ -816,3 +824,181 @@ for (const error of [new Error('offline'), conflict({ text: 'other note', revisi
     assert.equal(windowEvents.get('blur')?.size || 0, 0);
   });
 }
+
+test('memoization: single initial place() on open before fetch completes and skipped on title-only workspace-updated', async () => {
+  const noteReq = defer(), linksReq = defer();
+  globalThis.__wnApis = { local: { workspaceNote: () => noteReq.promise, workspaceLinks: () => linksReq.promise } };
+  let rectCalls = 0;
+  const origRect = FakeElement.prototype.getBoundingClientRect;
+  FakeElement.prototype.getBoundingClientRect = function () {
+    if (this.classList?.contains('ws-details-pop')) rectCalls++;
+    return origRect.call(this);
+  };
+  try {
+    open('w1', 'First name', 'local');
+    assert.equal(rectCalls, 1, 'initial open paints and places exactly once before fetch resolves');
+    noteReq.resolve({ text: 'hello', revision: 'r1' });
+    linksReq.resolve({ links: [], revision: 'r1' });
+    await flush();
+    const afterLoad = rectCalls;
+    assert.equal(afterLoad, 2, 'resolving content updates geometry once');
+    globalThis.__wnBus.emit('workspace-updated', { ws: { id: 'w1', name: 'Renamed', hostID: 'local' } });
+    assert.equal(one('ws-details-title').textContent, '工作区详情 · Renamed');
+    assert.equal(rectCalls, afterLoad, 'title-only workspace-updated skips place()');
+  } finally {
+    FakeElement.prototype.getBoundingClientRect = origRect;
+  }
+});
+
+test('memoization: renderFileMarkdown skips unchanged repaints and invalidates on real note changes', async () => {
+  const api = staticAPI({ text: '# Notes', revision: 'r1', links: [link('l1', 'Doc 1')] });
+  globalThis.__wnApis = { local: api };
+  open('w1', 'Workspace 1', 'local'); await flush();
+  assert.equal(globalThis.__wnMarkdownCalls, 1);
+  const mdNode = one('ws-notes-md');
+  assert.ok(mdNode);
+
+  // Non-note mutations keep markdown calls at 1 and preserve .ws-notes-md identity.
+  globalThis.__wnBus.emit('workspace-updated', { ws: { id: 'w1', name: 'Workspace 1 Renamed', hostID: 'local' } });
+  await one('ws-link-add-toggle').click();
+  const inputs = all(pop(), 'text').filter((n) => n.tagName === 'INPUT');
+  inputs[0].input('Doc 2'); inputs[1].input('https://example.com/2');
+  await one('ws-link-form').submit(); await flush();
+  await all(pop(), 'ws-link-remove')[0].click(); await flush();
+  await one('ws-notes-edit-btn').click();
+  one('ws-notes-edit').childNodes.find((n) => n.classList?.contains('ws-details-actions')).childNodes[0].click(); // cancelEdit
+  await one('ws-notes-edit-btn').click();
+  await one('primary').click(); await flush(); // unchanged saveNotes
+  assert.equal(globalThis.__wnMarkdownCalls, 1, 'zero extra renderFileMarkdown calls across unchanged interactions');
+  assert.equal(one('ws-notes-md'), mdNode, '.ws-notes-md DOM node identity preserved');
+
+  // In-flight save that updates st.text while later typing keeps st.editing === true
+  // must re-render the saved text on a subsequent cancelEdit().
+  const pending = defer();
+  api.setWorkspaceNote = () => pending.promise;
+  await one('ws-notes-edit-btn').click();
+  one('ws-notes-input').input('saved while editing');
+  const req = one('primary').click();
+  one('ws-notes-input').input('unsaved later edit');
+  pending.resolve(snapshot('saved while editing', 'r9', api.state.links));
+  await req;
+  assert.equal(one('ws-notes-edit').hidden, false);
+  assert.equal(globalThis.__wnMarkdownCalls, 1, 'still editing: markdown not rendered yet');
+  one('ws-notes-edit').childNodes.find((n) => n.classList?.contains('ws-details-actions')).childNodes[0].click(); // cancelEdit
+  assert.equal(globalThis.__wnMarkdownCalls, 2, 'cancelEdit renders the newly saved text');
+  assert.equal(one('ws-notes-view').textContent, 'saved while editing');
+
+  // loadLatestConflict re-renders markdown.
+  api.setWorkspaceNote = async () => { throw conflict({ text: 'remote conflict text', revision: 'r10', links: api.state.links }); };
+  await one('ws-notes-edit-btn').click();
+  one('ws-notes-input').input('local edit');
+  await one('primary').click();
+  await one('ws-conflict-latest').click();
+  assert.equal(globalThis.__wnMarkdownCalls, 3);
+  assert.equal(one('ws-notes-view').textContent, 'remote conflict text');
+
+  // Error followed by retry re-renders markdown.
+  let failOnce = true;
+  globalThis.__wnApis.errhost = {
+    workspaceNote: async () => {
+      if (failOnce) { failOnce = false; throw new Error('boom'); }
+      return { text: 'recovered note', revision: 'r1' };
+    },
+    workspaceLinks: async () => ({ links: [], revision: 'r1' }),
+  };
+  open('w2', 'Err WS', 'errhost'); await flush();
+  assert.match(one('ws-notes-view').textContent, /读取失败：boom/);
+  const callsBeforeRetry = globalThis.__wnMarkdownCalls;
+  await all(one('ws-notes-view'), 'btn')[0].click(); await flush();
+  assert.equal(globalThis.__wnMarkdownCalls, callsBeforeRetry + 1);
+  assert.equal(one('ws-notes-view').textContent, 'recovered note');
+});
+
+test('memoization: link DOM nodes survive non-link updates, patch MR badges and remove state in place, and keep siblings', async () => {
+  const mrFacts = defer();
+  const api = staticAPI({
+    text: 'note',
+    revision: 'r1',
+    links: [
+      { id: 'mr1', kind: 'mr', title: 'MR One', url: 'https://example.com/mr/1' },
+      { id: 'doc1', kind: 'doc', title: 'Doc One', url: 'https://example.com/doc/1' },
+    ],
+  });
+  let factsReturnsNull = true;
+  wn.initWorkspaceNotes({ mr: { facts: (url) => url.endsWith('/mr/1') ? (factsReturnsNull ? Promise.resolve(null) : mrFacts.promise) : Promise.resolve(null) } });
+  globalThis.__wnApis = { local: api };
+  open('w1', 'WS', 'local'); await flush();
+
+  const liMr = all(pop(), 'ws-link')[0];
+  const liDoc = all(pop(), 'ws-link')[1];
+  const openMrBtn = all(liMr, 'ws-link-open')[0];
+  const removeMrBtn = all(liMr, 'ws-link-remove')[0];
+
+  // toggleAdd, submitLink busy/finally on error, unchanged saveNotes, workspace-updated preserve exact link DOM nodes.
+  await one('ws-link-add-toggle').click();
+  assert.equal(all(pop(), 'ws-link')[0], liMr);
+  assert.equal(all(pop(), 'ws-link')[1], liDoc);
+  const addPending = defer();
+  const origAdd = api.addWorkspaceLink;
+  api.addWorkspaceLink = () => addPending.promise;
+  const inputs = all(pop(), 'text').filter((n) => n.tagName === 'INPUT');
+  inputs[0].input('Bad Link'); inputs[1].input('https://example.com/bad');
+  const addReq = one('ws-link-form').submit();
+  assert.equal(all(pop(), 'ws-link')[0], liMr, 'submitLink busy preserves link DOM');
+  addPending.reject(new Error('add failed'));
+  await addReq;
+  assert.equal(all(pop(), 'ws-link')[0], liMr, 'submitLink finally preserves link DOM');
+  api.addWorkspaceLink = origAdd;
+  await one('ws-link-add-toggle').click(); // close form
+
+  await one('ws-notes-edit-btn').click();
+  one('ws-notes-input').input('note v2');
+  await one('primary').click(); await flush();
+  assert.equal(all(pop(), 'ws-link')[0], liMr, 'saveNotes with unchanged links preserves link DOM');
+  assert.equal(all(pop(), 'ws-link')[1], liDoc);
+
+  globalThis.__wnBus.emit('workspace-updated', { ws: { id: 'w1', name: 'WS2', hostID: 'local' } });
+  assert.equal(all(pop(), 'ws-link')[0], liMr, 'workspace-updated preserves link DOM');
+
+  // Reopen with real deferred MR facts to verify in-place badge patching preserves <li> and .ws-link-open.
+  factsReturnsNull = false;
+  const api2 = staticAPI({
+    text: 'note',
+    revision: 'r1',
+    links: [
+      { id: 'mr2', kind: 'mr', title: 'MR Two', url: 'https://example.com/mr/2' },
+      { id: 'doc2', kind: 'doc', title: 'Doc Two', url: 'https://example.com/doc/2' },
+    ],
+  });
+  wn.initWorkspaceNotes({ mr: { facts: () => mrFacts.promise } });
+  globalThis.__wnApis = { local: api2 };
+  open('w2', 'WS2', 'local'); await flush();
+  const liMr2 = all(pop(), 'ws-link')[0];
+  const liDoc2 = all(pop(), 'ws-link')[1];
+  const openMr2Btn = all(liMr2, 'ws-link-open')[0];
+  mrFacts.resolve({ label: '已通过', state: '通过', tone: 'success' });
+  await flush();
+  assert.equal(all(pop(), 'ws-link')[0], liMr2, 'loadFacts patches MR badge in place on same <li>');
+  assert.equal(all(liMr2, 'ws-link-open')[0], openMr2Btn, 'loadFacts preserves .ws-link-open identity');
+  assert.equal(one('ws-link-state').textContent, '通过');
+
+  // removeLink failure disables and re-enables remove button in place without replacing <li>.
+  const rmFail = defer();
+  const origRemove = api2.removeWorkspaceLink;
+  api2.removeWorkspaceLink = () => rmFail.promise;
+  const rmBtn2 = all(liMr2, 'ws-link-remove')[0];
+  const rmReq = rmBtn2.click();
+  assert.equal(all(pop(), 'ws-link')[0], liMr2);
+  assert.equal(rmBtn2.disabled, true);
+  rmFail.reject(new Error('network error'));
+  await rmReq;
+  assert.equal(all(pop(), 'ws-link')[0], liMr2, 'failed removeLink keeps <li> identity');
+  assert.equal(rmBtn2.disabled, false, 'failed removeLink re-enables remove button in place');
+
+  // removeLink success removes target and preserves sibling <li> identity.
+  api2.removeWorkspaceLink = origRemove;
+  await rmBtn2.click(); await flush();
+  assert.deepEqual(all(pop(), 'ws-link'), [liDoc2], 'removing one link preserves sibling <li> node');
+  assert.notEqual(openMrBtn, openMr2Btn);
+  assert.notEqual(removeMrBtn, rmBtn2);
+});

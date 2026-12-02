@@ -81,27 +81,36 @@ function mountMachine(container, initialHost) {
     },
   }, r.label)));
   // FT37-03: the link's round trip, only inside the Mac shell (it measures).
+  const isHidden = () => typeof document !== 'undefined' && (document.hidden || document.visibilityState === 'hidden');
   const rttChart = createChart();
   const rttNote = h('div.hm-rtt-note');
   const rttCard = h('section.hm-rtt', { hidden: true, dataset: { key: 'rtt' } }, h('h3', '链路往返（Mac 壳测量，近 10 分钟，毫秒）'), rttChart.el, rttNote);
-  function renderRtt() {
+  function renderRtt(e) {
+    if (isHidden()) return;
+    if (e?.hostID && !sameHostID(e.hostID, activeHostID())) return;
     const pts = rttPoints();
     rttCard.hidden = !pts.length;
     if (!pts.length) return;
-    const st = rttStats(pts.map((p) => p[1]));
+    const vals = pts.map((p) => p[1]);
+    const st = rttStats(vals);
     rttChart.update({
       title: '链路往返', unit: 'number', x: pts.map((p) => p[0]), gap: 10_000,
-      series: [{ key: 'rtt', label: '往返', color: 'var(--data-1)', area: true, values: pts.map((p) => p[1]) }],
+      series: [{ key: 'rtt', label: '往返', color: 'var(--data-1)', area: true, values: vals }],
       refs: [{ value: st.median, label: `中位 ${st.median} ms` }],
     });
     rttNote.textContent = `${rttSummary(st)}${st.jitter ? ' · 常见原因：Wi-Fi 信号、代理软件的 TUN 模式' : ''}`;
     rttNote.classList.toggle('warn', st.jitter);
   }
   const offRtt = bus.on('rtt', renderRtt);
+  const offHostRtt = bus.on('host', () => renderRtt());
+  const onVisibility = () => { if (!isHidden()) renderRtt(); };
+  document.addEventListener('visibilitychange', onVisibility);
   container.append(h('div.hm-statusbar', status, rangeBar), kpiGrid, chartGrid, rttCard, details);
   renderRtt();
   const chartObjs = new Map();
   const sparkObjs = new Map();
+  let lastSparkHistory = null, lastSparkKey = '';
+  let lastChartHistory = null, lastChartKey = '';
   let off = null;
   let host = initialHost;
 
@@ -109,8 +118,16 @@ function mountMachine(container, initialHost) {
   // with the cards and empty chart boxes only, and the curves come with the
   // data one round trip later.
   function renderKpis(metrics, history, draw) {
-    for (const k of kpis(metrics, history)) {
+    const unsupportedKey = (metrics?.unsupported || []).join(',');
+    const sparkKey = `${draw ? 1 : 0}|${metrics?.current?.memTotal || 0}|${metrics?.current?.diskTotal || 0}|${unsupportedKey}`;
+    const updateSparks = !kpiEls.size || history !== lastSparkHistory || sparkKey !== lastSparkKey;
+    if (updateSparks) {
+      lastSparkHistory = history;
+      lastSparkKey = sparkKey;
+    }
+    for (const k of kpis(metrics, history, { spark: updateSparks })) {
       let card = kpiEls.get(k.key);
+      const created = !card;
       if (!card) {
         const spark = createChart({ mini: true });
         sparkObjs.set(k.key, spark);
@@ -132,12 +149,21 @@ function mountMachine(container, initialHost) {
       card.root.setAttribute('aria-label', `${k.label} ${k.value}，${k.sub}${k.extra ? `，${k.extra}` : ''}${k.title ? `；${k.title.replace(/\n/g, '；')}` : ''}${k.level === 'bad' ? '，过高' : k.level === 'warn' ? '，偏高' : ''}`);
       // A host change starts without metrics; discard the previous host's
       // curve immediately, including when the new request fails.
-      if (draw && k.spark) card.spark.update(k.spark);
-      else card.spark.update({ x: [], unit: 'number', series: [] });
+      if (updateSparks || created) {
+        if (draw && k.spark) card.spark.update(k.spark);
+        else card.spark.update({ x: [], unit: 'number', series: [] });
+      }
     }
   }
 
   function renderCharts(metrics, history, draw) {
+    const lv = metrics?.levels;
+    const unsupportedKey = (metrics?.unsupported || []).join(',');
+    const emptyAt = history.length ? '' : (metrics?.current?.at || '');
+    const chartKey = `${range.hours}|${draw ? 1 : 0}|${metrics?.cpus || 0}|${metrics?.current?.memTotal || 0}|${metrics?.intervalSec || 0}|${metrics?.stepSec || 0}|${unsupportedKey}|${lv?.cpu?.warn ?? ''}|${lv?.maxLoad ?? ''}|${lv?.mem?.warn ?? ''}|${emptyAt}`;
+    if (chartObjs.size && history === lastChartHistory && chartKey === lastChartKey) return;
+    lastChartHistory = history;
+    lastChartKey = chartKey;
     const list = charts(metrics, history, range);
     const keep = new Set(list.map((c) => c.key));
     for (const [key, c] of chartObjs) if (!keep.has(key)) { c.chart.destroy(); c.card.remove(); chartObjs.delete(key); }
@@ -189,7 +215,6 @@ function mountMachine(container, initialHost) {
 
   function subscribe() {
     off?.();
-    render({ metrics: null, history: [], error: '', loading: true });
     // Every choice carries its own endpoint. The local Mac is read through
     // its app-owned loomd, relayed by the shell when this is a remote page.
     off = subscribeHostMetrics(host.source, render, range);
@@ -198,11 +223,20 @@ function mountMachine(container, initialHost) {
   const offRes = bus.on('hostres', () => renderDetails());
 
   return {
-    setHost(next) { host = next; for (const c of chartObjs.values()) { c.chart.destroy(); c.card.remove(); } chartObjs.clear(); subscribe(); },
+    setHost(next) {
+      host = next;
+      lastChartHistory = null; lastChartKey = '';
+      lastSparkHistory = null; lastSparkKey = '';
+      for (const c of chartObjs.values()) { c.chart.destroy(); c.card.remove(); }
+      chartObjs.clear();
+      subscribe();
+    },
     destroy() {
       off?.(); off = null;
       offRes();
       offRtt();
+      offHostRtt();
+      document.removeEventListener('visibilitychange', onVisibility);
       rttChart.destroy();
       for (const c of chartObjs.values()) c.chart.destroy();
       for (const s of sparkObjs.values()) s.destroy();

@@ -66,15 +66,52 @@ export function reviewQueue(items) {
 // ---- merge preflight (FT30-02, GET /api/tasks/preflight) ----
 const files = (list) => list.slice(0, 3).join('、') + (list.length > 3 ? ` 等 ${list.length} 个` : '');
 
+const preflightCache = new WeakMap();
+function preflightIndex(pf) {
+  if (!pf || typeof pf !== 'object') return { rowByFamily: new Map(), pairsByFamily: new Map() };
+  const rowsRef = pf.rows;
+  const rowsLen = Array.isArray(rowsRef) ? rowsRef.length : -1;
+  const pairsRef = pf.pairs;
+  const pairsLen = Array.isArray(pairsRef) ? pairsRef.length : -1;
+  const cached = preflightCache.get(pf);
+  if (cached && cached.rowsRef === rowsRef && cached.rowsLen === rowsLen
+    && cached.pairsRef === pairsRef && cached.pairsLen === pairsLen) {
+    return cached;
+  }
+  const rowByFamily = new Map();
+  if (Array.isArray(rowsRef)) {
+    for (const r of rowsRef) {
+      if (r && !rowByFamily.has(r.family)) rowByFamily.set(r.family, r);
+    }
+  }
+  const pairsByFamily = new Map();
+  const pushPair = (fam, p) => {
+    let list = pairsByFamily.get(fam);
+    if (!list) pairsByFamily.set(fam, list = []);
+    list.push(p);
+  };
+  if (Array.isArray(pairsRef)) {
+    for (const p of pairsRef) {
+      if (!p) continue;
+      pushPair(p.a, p);
+      if (p.b !== p.a) pushPair(p.b, p);
+    }
+  }
+  const entry = { rowsRef, rowsLen, pairsRef, pairsLen, rowByFamily, pairsByFamily };
+  preflightCache.set(pf, entry);
+  return entry;
+}
+
 // The 「合并」 cell of a row after a preflight: against its target, plus the
 // other families it conflicts with.
 export function preflightCell(family, pf, names = new Map()) {
   if (!pf) return null;
   if (!pf.supported) return { text: '无法预检', tone: 'idle', title: `这台主机的 git 太旧（需要 2.38+）：${pf.git || ''}` };
-  const r = (pf.rows || []).find((x) => x.family === family);
+  const { rowByFamily, pairsByFamily } = preflightIndex(pf);
+  const r = rowByFamily.get(family);
   if (!r) return { text: '—', tone: 'idle', title: '还没结束或没有工作树，不预检' };
   if (r.error) return { text: '无法预检', tone: 'bad', title: r.error };
-  const others = (pf.pairs || []).filter((p) => p.a === family || p.b === family);
+  const others = pairsByFamily.get(family) || [];
   const parts = [], lines = [];
   if (r.conflicts.length) { parts.push(`与 ${r.into} 冲突 ${r.conflicts.length}`); lines.push(`与 ${r.into} 冲突：${r.conflicts.join('、')}`); }
   for (const p of others) {
@@ -92,9 +129,15 @@ const lastPreflight = new Map();
 export function rememberPreflight(pf, rows) {
   if (!pf?.supported) return;
   const names = new Map((rows || []).map((r) => [r.family, r.name]));
+  const { pairsByFamily } = preflightIndex(pf);
   for (const r of pf.rows || []) {
-    const pairs = (pf.pairs || []).filter((p) => !p.error && (p.a === r.family || p.b === r.family))
-      .map((p) => ({ other: names.get(p.a === r.family ? p.b : p.a) || (p.a === r.family ? p.b : p.a), files: p.files }));
+    const list = pairsByFamily.get(r.family) || [];
+    const pairs = [];
+    for (const p of list) {
+      if (p.error) continue;
+      const otherId = p.a === r.family ? p.b : p.a;
+      pairs.push({ other: names.get(otherId) || otherId, files: p.files });
+    }
     lastPreflight.set(r.family, { head: r.head, into: r.into, error: r.error, conflicts: r.conflicts, pairs });
   }
 }

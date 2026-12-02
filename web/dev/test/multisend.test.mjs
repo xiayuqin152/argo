@@ -48,6 +48,38 @@ test('candidates: hand-started CLIs are targets too, by the same task / workspac
   assert.deepEqual([...old.sameTask, ...old.others], []);
 });
 
+test('candidates: multiple tasks index roots with first-match semantics matching taskOf', () => {
+  const ws = {
+    roots: [{ path: '/r/a' }, { path: '/wt/t1' }, { path: '/wt/t2' }, { path: '/wt/shared' }, { path: '/wt/nameless' }],
+    tasks: [
+      { name: '', roots: ['/wt/nameless'] },
+      { name: 'alpha', roots: ['/wt/t1', '/wt/shared'] },
+      { name: 'beta', roots: ['/wt/t2', '/wt/shared', '/wt/nameless'] },
+    ],
+  };
+  const terms = new Map(['t1', 't2', 't3', 't4', 't5', 't6'].map((t) => [t, { alive: true }]));
+  const agents = [
+    { run: 'a1', terminal: 't1', context: 'root:/wt/t1' },
+    { run: 'a2', terminal: 't2', context: 'root:/wt/shared' },
+    { run: 'a3', terminal: 't3', context: 'task:alpha' },
+    { run: 'b1', terminal: 't4', context: 'root:/wt/t2' },
+    { run: 'b2', terminal: 't5', context: 'task:beta' },
+    { run: 'n1', terminal: 't6', cwd: '/wt/nameless/sub' },
+  ];
+  const fromAlpha = candidates({ ws, agents, terms, run: 'a1' });
+  assert.equal(fromAlpha.task, 'alpha');
+  assert.deepEqual(fromAlpha.sameTask.map((a) => a.run), ['a2', 'a3'], 'shared root belongs to first matching task alpha');
+  assert.deepEqual(fromAlpha.others.map((a) => a.run), ['b1', 'b2', 'n1']);
+  const fromBeta = candidates({ ws, agents, terms, run: 'b1' });
+  assert.equal(fromBeta.task, 'beta');
+  assert.deepEqual(fromBeta.sameTask.map((a) => a.run), ['b2'], 'shared and nameless-first roots do not match beta');
+  assert.deepEqual(fromBeta.others.map((a) => a.run), ['a1', 'a2', 'a3', 'n1']);
+  const fromNameless = candidates({ ws, agents, terms, run: 'n1' });
+  assert.equal(fromNameless.task, null, 'first-match task with empty name resolves to null');
+  assert.deepEqual(fromNameless.sameTask, []);
+  assert.deepEqual(fromNameless.others.map((a) => a.run), ['a1', 'a2', 'a3', 'b1', 'b2']);
+});
+
 test('sendTargets: own Agent and a hand-started CLI by terminal, other Agents by run', () => {
   assert.deepEqual(sendTargets(['me', 'r2', 'terminal:t7'], { run: 'me', terminal: 't1' }), [
     { key: 'me', terminal: 't1' }, { key: 'r2', run: 'r2' }, { key: 'terminal:t7', terminal: 't7' },

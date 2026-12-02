@@ -51,8 +51,24 @@ export function portLabel(p) {
   return `:${p.port}${p.process ? ' ' + p.process : ''}${p.title ? ' · ' + p.title : ''}${wt}`;
 }
 
+const sigPart = (v) => {
+  const s = v == null ? '' : String(v);
+  return `${s.length}:${s}`;
+};
+
 export function portSignature(ports, error, unowned = { rows: [], total: 0 }) {
-  return JSON.stringify([error || '', ports.map((p) => [p.port, p.address, p.process, p.terminal, p.title, p.worktree]), unowned.total, unowned.rows.map((u) => [u.port, u.process])]);
+  let out = `${sigPart(error || '')}|${ports.length}|`;
+  for (let i = 0; i < ports.length; i++) {
+    const p = ports[i];
+    out += `${sigPart(p.port)},${sigPart(p.address)},${sigPart(p.process)},${sigPart(p.terminal)},${sigPart(p.title)},${sigPart(p.worktree)};`;
+  }
+  const rows = unowned?.rows || [];
+  out += `${sigPart(unowned?.total ?? 0)}|${rows.length}|`;
+  for (let i = 0; i < rows.length; i++) {
+    const u = rows[i];
+    out += `${sigPart(u.port)},${sigPart(u.process)};`;
+  }
+  return out;
 }
 
 export function indicatorText(ports, error) {
@@ -84,11 +100,16 @@ export function portItemModel({ ports = [], lastError = null, channels = null } 
     channelLine,
     '点击查看端口与通道',
   ].join('\n');
+  let chSig = `${sigPart(c.count)},${sigPart(c.local)},${sigPart(c.error)},${c.visible ? '1' : '0'}|${faults.length}|`;
+  for (let i = 0; i < faults.length; i++) {
+    const f = faults[i];
+    chSig += `${sigPart(f.name)},${sigPart(f.state)};`;
+  }
   return {
     segments,
     text,
     fault: !!lastError || channelFaulted,
-    signature: JSON.stringify([c.count, c.local, c.error, c.visible, faults.map((f) => [f.name, f.state])]),
+    signature: chSig,
   };
 }
 

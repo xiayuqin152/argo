@@ -63,9 +63,43 @@ test('CSS properties, at-rules and hex colours are coloured', () => {
 });
 
 test('an unterminated string or comment still round-trips and does not hang', () => {
-  for (const src of ['"abc', '/* never closed', '`x', "'''open", '<!-- open', '<div attr="x']) {
+  for (const src of ['"abc', '"abc\\', '/* never closed', '`x', "'''open", '<!-- open', '<div attr="x']) {
     for (const lang of ['js', 'go', 'py', 'html', 'css']) {
       assert.equal(text(highlight(src, lang)), src, lang + ' ' + src);
     }
   }
+});
+
+test('plain runs are coalesced with no adjacent plain tokens across all sample languages', () => {
+  for (const [lang, src] of Object.entries(samples)) {
+    const tokens = highlight(src, lang);
+    for (let i = 1; i < tokens.length; i++) {
+      assert.ok(!(tokens[i - 1].c === '' && tokens[i].c === ''), `${lang}: adjacent plain tokens at ${i - 1}..${i}`);
+    }
+  }
+});
+
+test('Unicode whitespace before # starts comments in Python and Shell while mid-word # stays plain', () => {
+  for (const lang of ['py', 'sh']) {
+    for (const sp of ['　', ' ']) {
+      const src = `x${sp}# note\nfoo#bar\n`;
+      const tokens = highlight(src, lang);
+      assert.equal(text(tokens), src, lang);
+      assert.ok(tokens.some((t) => t.c === 'com' && t.t === '# note'), `${lang} U+${sp.charCodeAt(0).toString(16)}`);
+      assert.ok(!tokens.some((t) => t.c === 'com' && t.t.includes('#bar')), `${lang} mid-word #`);
+    }
+  }
+});
+
+test('CSS pseudo-elements and negative lengths stay plain while properties and custom properties become attr', () => {
+  const src = '.a::before { color: red; --x: -10px; }';
+  const css = highlight(src, 'css');
+  assert.equal(text(css), src);
+  assert.ok(css.some((t) => t.c === 'attr' && t.t === 'color'));
+  assert.ok(css.some((t) => t.c === 'attr' && t.t === '--x'));
+  assert.ok(!css.some((t) => t.c === 'attr' && t.t === 'a'));
+  assert.ok(!css.some((t) => t.c === 'attr' && t.t === 'before'));
+  assert.ok(!css.some((t) => t.c === 'num' && t.t.includes('10px')));
+  assert.ok(css.some((t) => t.c === '' && t.t.includes('::before')));
+  assert.ok(css.some((t) => t.c === '' && t.t.includes('-10px')));
 });

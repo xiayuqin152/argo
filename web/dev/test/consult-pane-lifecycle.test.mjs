@@ -357,3 +357,80 @@ test('visible consult form drafts and explicit record refresh remain interactive
   assert.match(f.pane.el.textContent, /Refreshed persisted question/);
   assert.equal(f.counts().reads, before + 1, 'selecting the record resumes one collector');
 });
+
+test('unchanged consult answers skip renderFileMarkdown across agent updates, follow-up toggle, sibling settlement, and follow-up promotion', async t => {
+  const f = await fixture(t);
+  // Initial render parsed column A's existing answer once.
+  assert.equal(f.counts().parses, 1);
+  const colA = () => f.pane.el.querySelectorAll('.consult-column').find(el => el.dataset.run === 'a');
+  const colB = () => f.pane.el.querySelectorAll('.consult-column').find(el => el.dataset.run === 'b');
+  const answerAEl = colA().querySelector('.consult-answer');
+  const markdownAEl = colA().querySelector('.consult-markdown');
+
+  // 1. bus.emit('agents') with metadata change re-renders without re-parsing column A.
+  f.app.agents.set('a', { run: 'a', state: 'done', profile: 'Claude', terminal: 'term-a' });
+  f.util.bus.emit('agents'); await f.clock.advance(0);
+  assert.equal(f.counts().parses, 1, 'agent metadata update incurs 0 extra parses for unchanged answer');
+  assert.equal(colA().querySelector('.consult-answer'), answerAEl);
+  assert.equal(colA().querySelector('.consult-markdown'), markdownAEl);
+
+  // 2. Opening and closing the follow-up form on column A incurs 0 extra parses.
+  await f.dispatch(colA().querySelector('.consult-follow'), 'click');
+  assert.ok(colA().querySelector('.consult-follow-input'), 'follow-up form opens');
+  assert.equal(f.counts().parses, 1, 'opening follow-up form incurs 0 extra parses');
+  await f.dispatch(colA().querySelector('.consult-follow'), 'click');
+  assert.equal(colA().querySelector('.consult-follow-input'), null, 'follow-up form closes');
+  assert.equal(f.counts().parses, 1, 'closing follow-up form incurs 0 extra parses');
+
+  // 3. Column B error -> manual retry (waiting) -> settlement (answered) updates B in place
+  //    while leaving unchanged column A at 0 extra parses throughout.
+  f.state.answer = () => { throw Error('read fail'); };
+  f.util.bus.emit('agents'); await f.clock.advance(2000);
+  assert.equal(f.counts().parses, 1, 'sibling error transition incurs 0 extra parses');
+  assert.match(colB().querySelector('.consult-error').textContent, /读取回答失败：read fail/);
+  assert.equal(colA().querySelector('.consult-markdown'), markdownAEl);
+
+  f.state.answer = null;
+  await f.dispatch(colB().querySelector('.consult-retry-read'), 'click'); await f.clock.advance(0);
+  assert.equal(f.counts().parses, 1, 'sibling waiting transition incurs 0 extra parses');
+  assert.match(colB().querySelector('.consult-waiting').textContent, /等待回答/);
+  assert.equal(colA().querySelector('.consult-markdown'), markdownAEl);
+
+  f.app.agents.set('b', { run: 'b', state: 'done' });
+  f.state.answer = () => ({ ...f.answer(), final: true, text: '# Sibling B answer\n\nDetails.' });
+  f.util.bus.emit('agents'); await f.clock.advance(0);
+  assert.equal(f.counts().parses, 2, 'sibling settlement parses only the newly answered column');
+  assert.match(colB().textContent, /Sibling B answer/);
+  assert.equal(colA().querySelector('.consult-markdown'), markdownAEl);
+
+  // 4. Follow-up promotion moves A's original reply into .consult-previous and renders both accurately.
+  const created = f.record().created;
+  f.state.answer = () => ({ turn: 1, turns: 1, final: false, text: '',
+    prompt: { nativeId: 'prompt-a-2', text: '【只读会诊 consult-1/reply-a-2】' } });
+  f.record().targets[0].replies.push({
+    id: 'reply-a-2', question: '请展开依据', status: 'waiting', prompt: 'prompt-a-2', created, updated: created,
+  });
+  await f.dispatch(f.pane.el.querySelector('.consult-refresh'), 'click'); await f.clock.advance(0);
+  const prevBox = colA().querySelector('.consult-previous');
+  assert.ok(prevBox, 'previous reply is promoted into .consult-previous');
+  assert.match(prevBox.textContent, /第 1 次回答/);
+  assert.match(prevBox.textContent, /Existing answer/);
+  assert.match(colA().textContent, /最新回答/);
+  assert.match(colA().textContent, /等待回答/);
+  assert.match(colB().textContent, /Sibling B answer/);
+  const parsesAfterPromo = f.counts().parses;
+
+  // 5. Subsequent re-render keeps both .consult-previous and column B memoized (0 extra parses),
+  //    and settling A's follow-up parses only the new follow-up reply (+1 parse).
+  f.app.agents.set('a', { run: 'a', state: 'working', profile: 'Claude', terminal: 'term-a' });
+  f.util.bus.emit('agents'); await f.clock.advance(0);
+  assert.equal(f.counts().parses, parsesAfterPromo, 'memoized answers in .consult-previous and sibling columns incur 0 extra parses');
+
+  f.app.agents.set('a', { run: 'a', state: 'done', profile: 'Claude', terminal: 'term-a' });
+  f.state.answer = () => ({ turn: 2, turns: 2, final: true, text: '# Follow-up answer',
+    prompt: { nativeId: 'prompt-a-2', text: '【只读会诊 consult-1/reply-a-2】' } });
+  f.util.bus.emit('agents'); await f.clock.advance(0);
+  assert.equal(f.counts().parses, parsesAfterPromo + 1, 'settling follow-up parses only the new reply');
+  assert.match(colA().textContent, /Follow-up answer/);
+  assert.match(colA().querySelector('.consult-previous').textContent, /Existing answer/);
+});
