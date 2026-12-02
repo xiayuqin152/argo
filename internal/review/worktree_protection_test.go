@@ -69,3 +69,75 @@ func TestWorktreeProtectionListsOpenUnsentAndLinkedNotesWithoutWriting(t *testin
 		t.Fatalf("missing review/link reasons: %+v", protection.Reasons)
 	}
 }
+
+func TestWorktreeProtectionFollowsSymlinkedWorktreePath(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+	notes, err := OpenNotes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	realParent := filepath.Join(root, "real")
+	realRepo := filepath.Join(realParent, "wt")
+	if err := os.MkdirAll(realRepo, 0755); err != nil {
+		t.Fatal(err)
+	}
+	aliasParent := filepath.Join(root, "alias")
+	if err := os.Symlink(realParent, aliasParent); err != nil {
+		t.Fatal(err)
+	}
+	symlinkRepo := filepath.Join(aliasParent, "wt")
+	realCanon, err := filepath.EvalSymlinks(realRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Notes created via Service.createNote are stored under the canonical real path.
+	if _, err := notes.Create(realCanon, NewNote{
+		Path: "a.go", StartLine: 5, EndLine: 5, Body: "未解决评论",
+		MR: "https://code.example.com/demo/repo/merge_requests/42", MRHead: "deadbeef",
+	}, AuthorUser, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	got := (&Service{Notes: notes}).WorktreeProtection(context.Background(), []string{symlinkRepo})
+	protection, ok := got[symlinkRepo]
+	if !ok {
+		t.Fatalf("result not keyed by caller-provided symlink path %q: %+v", symlinkRepo, got)
+	}
+	if protection.Error != "" {
+		t.Fatalf("unexpected error: %s", protection.Error)
+	}
+	var hasReview, hasLink bool
+	for _, r := range protection.Reasons {
+		switch r.Kind {
+		case "review":
+			hasReview = true
+			if len(r.Items) != 1 || !strings.Contains(r.Items[0].Label, "a.go:5") {
+				t.Fatalf("unexpected review reason: %+v", r)
+			}
+		case "link":
+			hasLink = true
+			if len(r.Items) != 1 || !strings.Contains(r.Items[0].Label, "/merge_requests/42") {
+				t.Fatalf("unexpected link reason: %+v", r)
+			}
+		}
+	}
+	if !hasReview || !hasLink {
+		t.Fatalf("symlinked worktree path missed protection reasons: %+v", protection.Reasons)
+	}
+
+	// A second note persisted directly under the raw symlink spelling is also
+	// included without losing or duplicating the canonical note.
+	if _, err := notes.Create(symlinkRepo, NewNote{
+		Path: "b.go", StartLine: 2, EndLine: 2, Body: "raw spelling note",
+	}, AuthorUser, ""); err != nil {
+		t.Fatal(err)
+	}
+	got2 := (&Service{Notes: notes}).WorktreeProtection(context.Background(), []string{symlinkRepo})[symlinkRepo]
+	for _, r := range got2.Reasons {
+		if r.Kind == "review" && len(r.Items) != 2 {
+			t.Fatalf("expected 2 merged review items across canonical+raw spellings, got %+v", r.Items)
+		}
+	}
+}

@@ -673,7 +673,9 @@ func StatusForPath(path string) (Status, bool) {
 	if err != nil {
 		return Status{State: StateNone}, false
 	}
-	keys := []string{filepath.Clean(abs)}
+	rawKey := filepath.Clean(abs)
+	canonKey := paths.Canonical(abs)
+	keys := []string{rawKey}
 	prependUnique := func(p string) {
 		p = filepath.Clean(p)
 		for _, existing := range keys {
@@ -683,12 +685,12 @@ func StatusForPath(path string) (Status, bool) {
 		}
 		keys = append([]string{p}, keys...)
 	}
-	if real, err := filepath.EvalSymlinks(abs); err == nil {
-		prependUnique(real)
+	if canonKey != "" {
+		prependUnique(canonKey)
 	}
 	if info, err := os.Stat(abs); err == nil && info.IsDir() {
 		if c, err := checkoutRoot(abs); err == nil {
-			if real, err := filepath.EvalSymlinks(c); err == nil {
+			if real := paths.Canonical(c); real != "" {
 				prependUnique(real)
 			}
 		}
@@ -704,6 +706,14 @@ func StatusForPath(path string) (Status, bool) {
 			if a, ok := f.Allocations[key]; ok {
 				matchedKey, matchedAlloc, found = key, a, true
 				return nil
+			}
+		}
+		if canonKey != "" {
+			for k, a := range f.Allocations {
+				if paths.Canonical(k) == canonKey {
+					matchedKey, matchedAlloc, found = k, a, true
+					return nil
+				}
 			}
 		}
 		return nil

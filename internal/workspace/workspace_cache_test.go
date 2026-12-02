@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -482,7 +483,8 @@ func TestResolveContextLazyMatchingRoot(t *testing.T) {
 	roots = append(roots, Root{Path: lastRoot})
 	w := Workspace{Roots: roots}
 
-	// Matching root 0 stops immediately without evaluating roots 1..41.
+	// Both root 0 and root 41 resolve in O(1) via clean-prefix hint-then-verify,
+	// avoiding the O(R) full scan needed only when no root matches.
 	ctxFirst := &countingErrContext{Context: context.Background()}
 	res, err := w.ResolveContext(ctxFirst, target)
 	if err != nil || res.Root == "" {
@@ -493,11 +495,20 @@ func TestResolveContextLazyMatchingRoot(t *testing.T) {
 	if err != nil || resLast.Root == "" {
 		t.Fatalf("ResolveContext(last) = %+v, %v", resLast, err)
 	}
-	if ctxFirst.checks.Load() >= ctxLast.checks.Load()/2 {
-		t.Fatalf("expected lazy root resolution to short-circuit: firstChecks=%d lastChecks=%d", ctxFirst.checks.Load(), ctxLast.checks.Load())
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outside, []byte("no"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctxOutside := &countingErrContext{Context: context.Background()}
+	if _, err := w.ResolveContext(ctxOutside, outside); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("ResolveContext(outside) = %v, want ErrForbidden", err)
+	}
+	if ctxFirst.checks.Load() >= ctxOutside.checks.Load()/2 || ctxLast.checks.Load() >= ctxOutside.checks.Load()/2 {
+		t.Fatalf("expected O(1) hint-then-verify root resolution: firstChecks=%d lastChecks=%d outsideChecks=%d",
+			ctxFirst.checks.Load(), ctxLast.checks.Load(), ctxOutside.checks.Load())
 	}
 
-	// Missing file under root 0 also short-circuits lazily.
+	// Missing files under both root 0 and root 41 also resolve in O(1).
 	ctxMissingFirst := &countingErrContext{Context: context.Background()}
 	if _, err := w.ResolveContext(ctxMissingFirst, filepath.Join(firstRoot, "missing.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing under first root = %v, want os.ErrNotExist", err)
@@ -506,8 +517,9 @@ func TestResolveContextLazyMatchingRoot(t *testing.T) {
 	if _, err := w.ResolveContext(ctxMissingLast, filepath.Join(lastRoot, "missing.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing under last root = %v, want os.ErrNotExist", err)
 	}
-	if ctxMissingFirst.checks.Load() >= ctxMissingLast.checks.Load()/2 {
-		t.Fatalf("expected lazy missing-root resolution to short-circuit: firstChecks=%d lastChecks=%d", ctxMissingFirst.checks.Load(), ctxMissingLast.checks.Load())
+	if ctxMissingFirst.checks.Load() >= ctxOutside.checks.Load()/2 || ctxMissingLast.checks.Load() >= ctxOutside.checks.Load()/2 {
+		t.Fatalf("expected O(1) missing-root resolution: firstChecks=%d lastChecks=%d outsideChecks=%d",
+			ctxMissingFirst.checks.Load(), ctxMissingLast.checks.Load(), ctxOutside.checks.Load())
 	}
 
 	// Deleted root must NOT match lexically.
@@ -523,4 +535,164 @@ func TestResolveContextLazyMatchingRoot(t *testing.T) {
 	if _, err := w.ResolveContext(canceled, target); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled ResolveContext = %v, want context.Canceled", err)
 	}
+}
+
+func TestResolveSymlinkRepointInvalidatesHintAndBlocksEscape(t *testing.T) {
+	base := t.TempDir()
+	dirA := filepath.Join(base, "dirA")
+	dirB := filepath.Join(base, "dirB")
+	for _, d := range []string{dirA, dirB} {
+		if err := os.Mkdir(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fileA := filepath.Join(dirA, "a.txt")
+	fileB := filepath.Join(dirB, "b.txt")
+	if err := os.WriteFile(fileA, []byte("a"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileB, []byte("b"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "root-link")
+	if err := os.Symlink(dirA, alias); err != nil {
+		t.Fatal(err)
+	}
+	w := Workspace{Roots: []Root{{Path: alias}}}
+
+	// Warm the root hint pointing alias -> dirA.
+	if res, err := w.Resolve(fileA); err != nil || res.Root == "" {
+		t.Fatalf("initial resolve(fileA): %+v %v", res, err)
+	}
+	if _, err := w.Resolve(fileB); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("initial resolve(fileB) = %v, want ErrForbidden", err)
+	}
+
+	// Atomically repoint alias -> dirB.
+	tmpLink := filepath.Join(base, "root-link-tmp")
+	if err := os.Symlink(dirB, tmpLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpLink, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stale hint must NEVER admit old dirA, and fallback must immediately find dirB.
+	if _, err := w.Resolve(fileA); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("after repoint resolve(fileA) = %v, want ErrForbidden", err)
+	}
+	if res, err := w.Resolve(fileB); err != nil || res.Root == "" {
+		t.Fatalf("after repoint resolve(fileB) = %+v %v", res, err)
+	}
+}
+
+func TestStoreConcurrentReadsAndWritesRaceFree(t *testing.T) {
+	base := t.TempDir()
+	root1 := filepath.Join(base, "r1")
+	root2 := filepath.Join(base, "r2")
+	for _, r := range []string{root1, root2} {
+		if err := os.Mkdir(r, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := OpenAt(filepath.Join(base, "workspaces.json"))
+	p, w, err := s.CreateProject("concurrent", root1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AddProjectRoot(p.ID, root2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get(w.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 64)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 25 {
+				if _, err := s.Get(w.ID); err != nil {
+					errs <- err
+					return
+				}
+				if _, _, err := s.ListWithRevision(); err != nil {
+					errs <- err
+					return
+				}
+				if _, err := s.GetProject(p.ID); err != nil {
+					errs <- err
+					return
+				}
+				if _, err := s.Projects(); err != nil {
+					errs <- err
+					return
+				}
+				_ = s.ProjectName(w.ID)
+				_, _ = s.ExistsReadOnly(w.ID)
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 10 {
+			name := fmt.Sprintf("ws-%d", i)
+			if _, err := s.Update(w.ID, &name, nil); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkStoreGetAndResolve200Roots(b *testing.B) {
+	base := b.TempDir()
+	roots := make([]string, 200)
+	for i := range roots {
+		roots[i] = filepath.Join(base, fmt.Sprintf("repo-%03d", i))
+		if err := os.Mkdir(roots[i], 0700); err != nil {
+			b.Fatal(err)
+		}
+	}
+	target := filepath.Join(roots[199], "main.go")
+	if err := os.WriteFile(target, []byte("package main\n"), 0600); err != nil {
+		b.Fatal(err)
+	}
+	s := OpenAt(filepath.Join(base, "workspaces.json"))
+	p, w, err := s.CreateProject("bench", roots[0])
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, _, err := s.AddProjectRoots(p.ID, roots[1:]); err != nil {
+		b.Fatal(err)
+	}
+	ws, err := s.Get(w.ID)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("StoreGet", func(b *testing.B) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := s.Get(w.ID); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("WorkspaceResolve", func(b *testing.B) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := ws.Resolve(target); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

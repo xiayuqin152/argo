@@ -56,6 +56,9 @@ const pemLine = 16
 // anything but key lines (BG263-01: a grep hit, a doc) is no open block. b's
 // last line may be unfinished; an END there does not end the block yet.
 func OpenBlock(b []byte) int {
+	if !bytes.Contains(b, []byte("-----BEGIN ")) {
+		return -1
+	}
 	loc := pemBegin.FindAllIndex(b, -1)
 	if len(loc) == 0 {
 		return -1
@@ -183,6 +186,18 @@ func (r rule) edits(s string) []edit {
 			return nil
 		}
 	}
+	if len(r.needFold) > 0 {
+		found := false
+		for _, lit := range r.needFold {
+			if containsFoldASCII(s, lit) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil
+		}
+	}
 	var out []edit
 	for _, m := range r.re.FindAllStringSubmatchIndex(s, -1) {
 		var repl string
@@ -229,44 +244,126 @@ func apply(s string, edits []edit) string {
 	return out.String()
 }
 
+// spanSeg maps a contiguous range [curA, curB) of the current pass's text back
+// to original s0 bytes. When identity is true, current byte curA+k stands for
+// original byte [origA+k, origA+k+1); when false (text inserted by an earlier
+// replacement), every byte in [curA, curB) stands for [origA, origB).
+type spanSeg struct {
+	curA, curB   int
+	origA, origB int
+	identity     bool
+}
+
+func (g spanSeg) loAt(pos int) int {
+	if g.identity {
+		return g.origA + (pos - g.curA)
+	}
+	return g.origA
+}
+
+func (g spanSeg) hiAt(pos int) int {
+	if g.identity {
+		return g.origA + (pos - g.curA) + 1
+	}
+	return g.origB
+}
+
 // Spans returns the byte ranges of s that Text masks, sorted, overlaps
 // merged (FT124-03: the page covers them on screen while presenting). It
 // runs Text's own passes and maps each change back to the text it replaced,
 // so a later pass that masks what an earlier one left is counted too.
 func Spans(s string) [][2]int {
-	s0 := s
-	// lo[i], hi[i]: the bytes of s that byte i of the current text stands for.
-	lo, hi := make([]int, len(s)), make([]int, len(s))
-	for i := 0; i < len(s); i++ { // every byte: range over a string visits runes (BG415-01)
-		lo[i], hi[i] = i, i+1
-	}
+	s0Len := len(s)
+	var segs []spanSeg
 	var out [][2]int
 	for _, p := range passes {
 		edits := p(s)
 		if len(edits) == 0 {
 			continue
 		}
-		var nlo, nhi []int
+		if segs == nil {
+			if s0Len > 0 {
+				segs = []spanSeg{{curA: 0, curB: s0Len, origA: 0, origB: s0Len, identity: true}}
+			} else {
+				segs = []spanSeg{}
+			}
+		}
+		next := make([]spanSeg, 0, len(segs)+2*len(edits))
+		si := 0
+		outCur := 0
 		cursor := 0
+		// advanceTo copies untouched segments covering [cursor, limit) into next.
+		advanceTo := func(limit int) {
+			if cursor >= limit {
+				return
+			}
+			for si < len(segs) && segs[si].curB <= cursor {
+				si++
+			}
+			for si < len(segs) && segs[si].curA < limit {
+				g := segs[si]
+				a := max(g.curA, cursor)
+				b := min(g.curB, limit)
+				if b > a {
+					origA, origB := g.origA, g.origB
+					if g.identity {
+						origA = g.origA + (a - g.curA)
+						origB = g.origA + (b - g.curA)
+					}
+					next = append(next, spanSeg{
+						curA:     outCur,
+						curB:     outCur + (b - a),
+						origA:    origA,
+						origB:    origB,
+						identity: g.identity,
+					})
+					outCur += b - a
+				}
+				if g.curB <= limit {
+					si++
+				} else {
+					break
+				}
+			}
+			cursor = limit
+		}
+		// findSeg returns the segment containing current-text byte index pos.
+		findSeg := func(pos int) spanSeg {
+			for si < len(segs) && segs[si].curB <= pos {
+				si++
+			}
+			return segs[si]
+		}
 		for _, e := range edits {
-			nlo, nhi = append(nlo, lo[cursor:e.a]...), append(nhi, hi[cursor:e.a]...)
-			// The bytes of s the edit replaces; an insertion stands where it is.
-			oa := len(s0)
-			if e.a < len(lo) {
-				oa = lo[e.a]
+			advanceTo(e.a)
+			// The bytes of s0 the edit replaces; an insertion stands where it is.
+			oa := s0Len
+			if e.a < len(s) {
+				oa = findSeg(e.a).loAt(e.a)
 			}
 			ob := oa
 			if e.b > e.a {
-				ob = hi[e.b-1]
+				ob = findSeg(e.b - 1).hiAt(e.b - 1)
 				out = append(out, [2]int{oa, ob})
 			}
-			for range len(e.repl) {
-				nlo, nhi = append(nlo, oa), append(nhi, ob)
+			if len(e.repl) > 0 {
+				next = append(next, spanSeg{
+					curA:     outCur,
+					curB:     outCur + len(e.repl),
+					origA:    oa,
+					origB:    ob,
+					identity: false,
+				})
+				outCur += len(e.repl)
 			}
 			cursor = e.b
 		}
-		lo, hi = append(nlo, lo[cursor:]...), append(nhi, hi[cursor:]...)
+		advanceTo(len(s))
+		segs = next
 		s = apply(s, edits)
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i][0] < out[j][0] })
 	merged := out[:0]
@@ -295,8 +392,6 @@ func Contains(s string) bool { return Text(s) != s }
 var keywordRe = regexp.MustCompile(`(?i)(密码|口令|密钥|秘钥|私钥|令牌|凭证|凭据|验证码)` +
 	`|(password|passwd|passphrase|token|secret|credentials?|apikey|authorization|signature|cookie|bearer|sessionid|session_id|(?:verification|one-time|device|user)[ \t]+code)` +
 	`|(pwd|pass|key|auth|ak|sk|sign|jwt|ticket|sid)`)
-
-var anchoredKeywordRe = regexp.MustCompile("^(?:" + keywordRe.String() + ")")
 
 // A keyword cannot match text containing none of its regexp's alphabet, and can
 // only start at a rune (or 2-byte ASCII pair) that begins one of keywordRe's
@@ -466,6 +561,213 @@ var countWords = []string{"用量", "输入", "输出", "消耗", "累计", "上
 
 type span struct{ a, b int }
 
+// matchFoldPrefix reports whether s[pos:] begins with lowercase ASCII literal
+// lit under Unicode simple case-folding (ASCII A-Z -> a-z, U+017F 'ſ' -> 's',
+// U+212A 'K' -> 'k'), returning the ending byte offset in s.
+func matchFoldPrefix(s string, pos int, lit string) (int, bool) {
+	i := pos
+	for j := 0; j < len(lit); j++ {
+		if i >= len(s) {
+			return 0, false
+		}
+		c := s[i]
+		if c < 128 {
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lit[j] {
+				return 0, false
+			}
+			i++
+			continue
+		}
+		if lit[j] == 's' && i+1 < len(s) && c == 0xc5 && s[i+1] == 0xbf {
+			i += 2
+			continue
+		}
+		if lit[j] == 'k' && i+2 < len(s) && c == 0xe2 && s[i+1] == 0x84 && s[i+2] == 0xaa {
+			i += 3
+			continue
+		}
+		return 0, false
+	}
+	return i, true
+}
+
+// containsFoldASCII reports whether lowercase ASCII literal sub appears in s
+// under Unicode simple case-folding (matching RE2's (?i:...) semantics).
+func containsFoldASCII(s, sub string) bool {
+	if len(sub) == 0 {
+		return true
+	}
+	first := sub[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == first || c == firstUpper {
+			if _, ok := matchFoldPrefix(s, i, sub); ok {
+				return true
+			}
+			continue
+		}
+		if first == 's' && c == 0xc5 && i+1 < len(s) && s[i+1] == 0xbf {
+			if _, ok := matchFoldPrefix(s, i, sub); ok {
+				return true
+			}
+		} else if first == 'k' && c == 0xe2 && i+2 < len(s) && s[i+1] == 0x84 && s[i+2] == 0xaa {
+			if _, ok := matchFoldPrefix(s, i, sub); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func matchWordSpaceCode(s string, pos int, word string) (int, bool) {
+	i, ok := matchFoldPrefix(s, pos, word)
+	if !ok || i >= len(s) || (s[i] != ' ' && s[i] != '\t') {
+		return 0, false
+	}
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	return matchFoldPrefix(s, i, "code")
+}
+
+// matchKeywordAt is a deterministic zero-alloc equivalent of
+// anchoredKeywordRe.FindStringSubmatchIndex(s[pos:]), returning the end offset
+// in s and the matching group (1=Chinese, 2=long English/code label, 3=short
+// English, 0=no match).
+func matchKeywordAt(s string, pos int) (end int, group int) {
+	if pos >= len(s) {
+		return 0, 0
+	}
+	c := s[pos]
+	var b0 byte
+	if c < 128 {
+		b0 = c
+		if b0 >= 'A' && b0 <= 'Z' {
+			b0 += 'a' - 'A'
+		}
+	} else if c == 0xc5 && pos+1 < len(s) && s[pos+1] == 0xbf {
+		b0 = 's'
+	} else if c == 0xe2 && pos+2 < len(s) && s[pos+1] == 0x84 && s[pos+2] == 0xaa {
+		b0 = 'k'
+	} else {
+		rest := s[pos:]
+		for _, lit := range chineseKeywords {
+			if strings.HasPrefix(rest, lit) {
+				return pos + len(lit), 1
+			}
+		}
+		return 0, 0
+	}
+	switch b0 {
+	case 'p':
+		if e, ok := matchFoldPrefix(s, pos, "password"); ok {
+			return e, 2
+		}
+		if e, ok := matchFoldPrefix(s, pos, "passwd"); ok {
+			return e, 2
+		}
+		if e, ok := matchFoldPrefix(s, pos, "passphrase"); ok {
+			return e, 2
+		}
+		if e, ok := matchFoldPrefix(s, pos, "pwd"); ok {
+			return e, 3
+		}
+		if e, ok := matchFoldPrefix(s, pos, "pass"); ok {
+			return e, 3
+		}
+	case 't':
+		if e, ok := matchFoldPrefix(s, pos, "token"); ok {
+			return e, 2
+		}
+		if e, ok := matchFoldPrefix(s, pos, "ticket"); ok {
+			return e, 3
+		}
+	case 's':
+		if e, ok := matchFoldPrefix(s, pos, "secret"); ok {
+			return e, 2
+		}
+		if e, ok := matchFoldPrefix(s, pos, "signature"); ok {
+			return e, 2
+		}
+		if e, ok := matchFoldPrefix(s, pos, "sessionid"); ok {
+			return e, 2
+		}
+		if e, ok := matchFoldPrefix(s, pos, "session_id"); ok {
+			return e, 2
+		}
+		if e, ok := matchFoldPrefix(s, pos, "sk"); ok {
+			return e, 3
+		}
+		if e, ok := matchFoldPrefix(s, pos, "sign"); ok {
+			return e, 3
+		}
+		if e, ok := matchFoldPrefix(s, pos, "sid"); ok {
+			return e, 3
+		}
+	case 'c':
+		if e, ok := matchFoldPrefix(s, pos, "credentials"); ok {
+			return e, 2
+		}
+		if e, ok := matchFoldPrefix(s, pos, "credential"); ok {
+			return e, 2
+		}
+		if e, ok := matchFoldPrefix(s, pos, "cookie"); ok {
+			return e, 2
+		}
+	case 'a':
+		if e, ok := matchFoldPrefix(s, pos, "apikey"); ok {
+			return e, 2
+		}
+		if e, ok := matchFoldPrefix(s, pos, "authorization"); ok {
+			return e, 2
+		}
+		if e, ok := matchFoldPrefix(s, pos, "auth"); ok {
+			return e, 3
+		}
+		if e, ok := matchFoldPrefix(s, pos, "ak"); ok {
+			return e, 3
+		}
+	case 'b':
+		if e, ok := matchFoldPrefix(s, pos, "bearer"); ok {
+			return e, 2
+		}
+	case 'k':
+		if e, ok := matchFoldPrefix(s, pos, "key"); ok {
+			return e, 3
+		}
+	case 'j':
+		if e, ok := matchFoldPrefix(s, pos, "jwt"); ok {
+			return e, 3
+		}
+	case 'v':
+		if e, ok := matchWordSpaceCode(s, pos, "verification"); ok {
+			return e, 2
+		}
+	case 'o':
+		if e, ok := matchWordSpaceCode(s, pos, "one-time"); ok {
+			return e, 2
+		}
+	case 'd':
+		if e, ok := matchWordSpaceCode(s, pos, "device"); ok {
+			return e, 2
+		}
+	case 'u':
+		if e, ok := matchWordSpaceCode(s, pos, "user"); ok {
+			return e, 2
+		}
+	}
+	return 0, 0
+}
+
+var chineseKeywords = [...]string{"密码", "口令", "密钥", "秘钥", "私钥", "令牌", "凭证", "凭据", "验证码"}
+
 func keywordSpans(s string) []span {
 	var spans []span
 	cursor, pos := 0, 0
@@ -504,23 +806,26 @@ func keywordSpans(s string) []span {
 				continue
 			}
 		}
-		m := anchoredKeywordRe.FindStringSubmatchIndex(s[pos:])
-		if m == nil {
-			_, size := utf8.DecodeRuneInString(s[pos:])
-			pos += size
+		b, group := matchKeywordAt(s, pos)
+		if group == 0 {
+			if c < 128 {
+				pos++
+			} else {
+				_, size := utf8.DecodeRuneInString(s[pos:])
+				pos += size
+			}
 			continue
 		}
-		for k := range m {
-			if m[k] >= 0 {
-				m[k] += pos
-			}
-		}
-		a, b := m[0], m[1]
-		if a < cursor || !isKeyword(s, m) {
+		a := pos
+		if a < cursor || !isKeywordGroup(s, a, b, group) {
 			// A rejected match must not swallow the start of the next one:
 			// "accessKey" first matches "sK".
-			_, size := utf8.DecodeRuneInString(s[a:])
-			pos = a + size
+			if c < 128 {
+				pos = a + 1
+			} else {
+				_, size := utf8.DecodeRuneInString(s[a:])
+				pos = a + size
+			}
 			continue
 		}
 		found := valueAfter(s, strings.ToLower(s[a:b]), a, b)
@@ -534,31 +839,57 @@ func keywordSpans(s string) []span {
 	return spans
 }
 
-// isKeyword applies the boundary rules of the match's group.
-func isKeyword(s string, m []int) bool {
-	a, b := m[0], m[1]
-	if m[2] >= 0 { // Chinese
+// isKeywordGroup applies the boundary rules of the match's group.
+func isKeywordGroup(s string, a, b, group int) bool {
+	if group == 1 { // Chinese
 		return true
 	}
 	if continuesWord(s, b) {
 		return false
 	}
-	if m[4] >= 0 { // long English word or code label
+	if group == 2 { // long English word or code label
 		return true
 	}
-	kw := strings.ToLower(s[a:b])
 	prev := byte(0)
 	if a > 0 {
 		prev = s[a-1]
 	}
 	camel := prev >= 'a' && prev <= 'z' && s[a] >= 'A' && s[a] <= 'Z'
-	switch kw {
-	case "pass", "ak", "sk":
+	if isPassAkSk(s[a:b]) {
 		// Also as a config key of its own: pass=x, sk = x (BG440-01), not
 		// inside a word (mask=, task:) or as a verb (pass the test).
 		return prev == '_' || prev == '-' || camel || !isAlnum(prev) && keyAssign(s, b)
 	}
 	return !isAlnum(prev) || camel
+}
+
+// isPassAkSk reports whether strings.ToLower(w) is "pass", "ak", or "sk"
+// without allocating (matching isKeyword's exact behavior, including U+212A
+// 'K' lowercasing to 'k').
+func isPassAkSk(w string) bool {
+	switch len(w) {
+	case 2:
+		c0, c1 := w[0], w[1]
+		if c0 >= 'A' && c0 <= 'Z' {
+			c0 += 'a' - 'A'
+		}
+		if c1 >= 'A' && c1 <= 'Z' {
+			c1 += 'a' - 'A'
+		}
+		return (c0 == 'a' || c0 == 's') && c1 == 'k'
+	case 4:
+		if (w[0] == 'p' || w[0] == 'P') && (w[1] == 'a' || w[1] == 'A') &&
+			(w[2] == 's' || w[2] == 'S') && (w[3] == 's' || w[3] == 'S') {
+			return true
+		}
+		// 'a' or 's' followed by 3-byte U+212A 'K' (ToLower -> "ak" / "sk").
+		c0 := w[0]
+		if c0 >= 'A' && c0 <= 'Z' {
+			c0 += 'a' - 'A'
+		}
+		return (c0 == 'a' || c0 == 's') && w[1] == 0xe2 && w[2] == 0x84 && w[3] == 0xaa
+	}
+	return false
 }
 
 // keyAssign reports a value assigned to the key ending at b: "=" (either
@@ -914,37 +1245,184 @@ var entropyChar = func() [256]bool {
 	return t
 }()
 
-// nameSegment is one path segment that reads as a name: lower-case words,
-// camel/Pascal humps with a short acronym, a short upper-case id, a number.
-var nameSegment = regexp.MustCompile(`^(?:[a-z0-9._-]+|[A-Z]?[a-z][a-z0-9]*(?:[A-Z][a-z0-9]+)*[A-Z]{0,4}(?:\.[a-z0-9]+)?|[A-Z0-9_]{1,12}(?:\.[A-Za-z0-9]+)?|)$`)
+func isHexByte(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
 
-// uuidRe is a UUID path segment: macOS writes them in upper case
-// (Library/Containers/<UUID>), which mixes with the path's lower-case words
-// into a run that is random as a whole.
-var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+func isLowerOrDigit(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+}
 
-// humpRe splits a camel/Pascal name into its humps.
-var humpRe = regexp.MustCompile(`[A-Z]?[a-z0-9]+|[A-Z]+`)
+func isUpperByte(c byte) bool {
+	return c >= 'A' && c <= 'Z'
+}
+
+// isUUID matches ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$
+// without regex overhead (macOS writes them in upper case: Library/Containers/<UUID>).
+func isUUID(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		if !isHexByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// matchesNameSegment is a zero-alloc deterministic equivalent of:
+// ^(?:[a-z0-9._-]+|[A-Z]?[a-z][a-z0-9]*(?:[A-Z][a-z0-9]+)*[A-Z]{0,4}(?:\.[a-z0-9]+)?|[A-Z0-9_]{1,12}(?:\.[A-Za-z0-9]+)?|)$
+func matchesNameSegment(seg string) bool {
+	n := len(seg)
+	if n == 0 {
+		return true
+	}
+	// Alt 1: ^[a-z0-9._-]+$
+	alt1 := true
+	for i := 0; i < n; i++ {
+		c := seg[i]
+		if !(isLowerOrDigit(c) || c == '.' || c == '_' || c == '-') {
+			alt1 = false
+			break
+		}
+	}
+	if alt1 {
+		return true
+	}
+	// Alt 2: ^[A-Z]?[a-z][a-z0-9]*(?:[A-Z][a-z0-9]+)*[A-Z]{0,4}(?:\.[a-z0-9]+)?$
+	{
+		i := 0
+		if i < n && isUpperByte(seg[i]) {
+			i++
+		}
+		if i < n && seg[i] >= 'a' && seg[i] <= 'z' {
+			i++
+			for i < n && isLowerOrDigit(seg[i]) {
+				i++
+			}
+			for i < n && isUpperByte(seg[i]) {
+				if i+1 < n && isLowerOrDigit(seg[i+1]) {
+					i += 2
+					for i < n && isLowerOrDigit(seg[i]) {
+						i++
+					}
+					continue
+				}
+				break
+			}
+			trailUpper := 0
+			for i < n && isUpperByte(seg[i]) {
+				trailUpper++
+				i++
+			}
+			if trailUpper <= 4 {
+				if i == n {
+					return true
+				}
+				if seg[i] == '.' && i+1 < n {
+					i++
+					ok := true
+					for ; i < n; i++ {
+						if !isLowerOrDigit(seg[i]) {
+							ok = false
+							break
+						}
+					}
+					if ok {
+						return true
+					}
+				}
+			}
+		}
+	}
+	// Alt 3: ^[A-Z0-9_]{1,12}(?:\.[A-Za-z0-9]+)?$
+	dot := strings.IndexByte(seg, '.')
+	stem := seg
+	if dot >= 0 {
+		stem = seg[:dot]
+	}
+	if len(stem) >= 1 && len(stem) <= 12 {
+		ok := true
+		for i := 0; i < len(stem); i++ {
+			c := stem[i]
+			if !(isUpperByte(c) || (c >= '0' && c <= '9') || c == '_') {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			if dot < 0 {
+				return true
+			}
+			ext := seg[dot+1:]
+			if len(ext) > 0 {
+				for i := 0; i < len(ext); i++ {
+					if !isAlnum(ext[i]) {
+						return false
+					}
+				}
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // nameLike: a segment written as words. Random base62 also fits the
 // camel pattern, but its humps are one or two letters ("AbCdEf…"); a name
 // of three or more humps has at most a third of such short humps
 // ("LoginPageV2Container"). Short names ("v2", "Ad") are names.
 func nameLike(seg string) bool {
-	if uuidRe.MatchString(seg) {
+	if isUUID(seg) {
 		return true
 	}
-	if !nameSegment.MatchString(seg) {
+	if !matchesNameSegment(seg) {
 		return false
 	}
-	humps := humpRe.FindAllString(strings.SplitN(seg, ".", 2)[0], -1)
-	short := 0
-	for _, h := range humps {
-		if len(h) <= 2 {
-			short++
+	stem := seg
+	if dot := strings.IndexByte(seg, '.'); dot >= 0 {
+		stem = seg[:dot]
+	}
+	// Count humps matching `[A-Z]?[a-z0-9]+|[A-Z]+` without allocating.
+	humps, short := 0, 0
+	for i := 0; i < len(stem); {
+		c := stem[i]
+		if isLowerOrDigit(c) {
+			start := i
+			i++
+			for i < len(stem) && isLowerOrDigit(stem[i]) {
+				i++
+			}
+			humps++
+			if i-start <= 2 {
+				short++
+			}
+		} else if isUpperByte(c) {
+			start := i
+			if i+1 < len(stem) && isLowerOrDigit(stem[i+1]) {
+				i += 2
+				for i < len(stem) && isLowerOrDigit(stem[i]) {
+					i++
+				}
+			} else {
+				i++
+				for i < len(stem) && isUpperByte(stem[i]) {
+					i++
+				}
+			}
+			humps++
+			if i-start <= 2 {
+				short++
+			}
+		} else {
+			i++
 		}
 	}
-	return len(humps) < 3 || short*3 <= len(humps)
+	return humps < 3 || short*3 <= humps
 }
 
 // entropySpans are the random-looking runs. A run with "/" is a path when
@@ -1082,9 +1560,10 @@ func random(c string) bool {
 // ---------- structural forms ----------
 
 type rule struct {
-	re   *regexp.Regexp
-	need []string // fast literal prefilter: skip regex when none of these appear in s
-	repl string
+	re       *regexp.Regexp
+	need     []string // fast literal prefilter: skip regex when none of these appear in s
+	needFold []string // fast case-insensitive prefilter: when set, at least one must appear in s
+	repl     string
 	// fn, when set, rewrites each match instead of repl; sub holds the
 	// submatches of that match.
 	fn func(sub []string) string
@@ -1184,7 +1663,7 @@ var structural = []rule{
 	// GitHub/GitLab tokens, cloud access keys AKLT…, AWS AKIA/ASIA…, a JWT.
 	{re: regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}`), need: []string{"sk-"}, repl: Mask},
 	{re: regexp.MustCompile(`\bxox[abprs]-[\w-]{10,}`), need: []string{"xox"}, repl: Mask},
-	{re: regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,})`), need: []string{"gh", "github_pat_", "glpat-"}, repl: Mask},
+	{re: regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,})`), need: []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-"}, repl: Mask},
 	{re: regexp.MustCompile(`\bAKLT[A-Za-z0-9_-]{16,}`), need: []string{"AKLT"}, repl: Mask},
 	{re: regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`), need: []string{"AKIA", "ASIA"}, repl: Mask},
 	{re: regexp.MustCompile(`\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}`), need: []string{"eyJ"}, repl: Mask},
@@ -1193,10 +1672,10 @@ var structural = []rule{
 	// -pPASSWORD / -a PASSWORD of the tools where that flag is the password.
 	// Only there, and only within that one command (not past | & ;): -p is a
 	// prompt or a port elsewhere (claude -p, ssh -p).
-	{re: regexp.MustCompile(`((?i:\b(?:mysql|mysqldump|mysqladmin|mariadb)\b)[^\n|&;]*?\s-p)` + value), need: []string{"-p"}, fn: keepPrefix},
-	{re: regexp.MustCompile(`((?i:\bsshpass\b)[^\n|&;]*?\s-p\s*)` + value), need: []string{"-p"}, fn: keepPrefix},
-	{re: regexp.MustCompile(`((?i:\bredis-cli\b)[^\n|&;]*?\s-a\s*)` + value), need: []string{"-a"}, fn: keepPrefix},
-	{re: regexp.MustCompile(`((?i:\bdocker\s+login\b)[^\n|&;]*?\s-p\s*)` + value), need: []string{"-p"}, fn: keepPrefix},
+	{re: regexp.MustCompile(`((?i:\b(?:mysql|mysqldump|mysqladmin|mariadb)\b)[^\n|&;]*?\s-p)` + value), need: []string{"-p"}, needFold: []string{"mysql", "mariadb"}, fn: keepPrefix},
+	{re: regexp.MustCompile(`((?i:\bsshpass\b)[^\n|&;]*?\s-p\s*)` + value), need: []string{"-p"}, needFold: []string{"sshpass"}, fn: keepPrefix},
+	{re: regexp.MustCompile(`((?i:\bredis-cli\b)[^\n|&;]*?\s-a\s*)` + value), need: []string{"-a"}, needFold: []string{"redis-cli"}, fn: keepPrefix},
+	{re: regexp.MustCompile(`((?i:\bdocker\s+login\b)[^\n|&;]*?\s-p\s*)` + value), need: []string{"-p"}, needFold: []string{"docker"}, fn: keepPrefix},
 }
 
 // ---------- PEM private keys (BG263-01) ----------

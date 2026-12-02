@@ -11,6 +11,9 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"loom/internal/gitx"
+	"loom/internal/paths"
 )
 
 // WorktreeCommit records repo's working tree the way a checkpoint does
@@ -188,9 +191,22 @@ func WorktreeIndex(ctx context.Context, repo string, maxFileSize int64) (index s
 		maxFileSize = DefaultMaxFileSize
 	}
 	s := &Service{maxFileSize: maxFileSize, gitTimeout: time.Minute, now: time.Now}
-	gitDir, err := s.gitText(ctx, repo, "rev-parse", "--absolute-git-dir")
-	if err != nil {
-		return "", nil, err
+	var gitDir string
+	if canon := paths.Canonical(repo); canon != "" {
+		if top := gitx.WorkTreeOf(canon); top != "" {
+			dotgit := filepath.Join(top, ".git")
+			if canon != dotgit && !strings.HasPrefix(canon, dotgit+string(filepath.Separator)) {
+				if gd, common, ok := gitx.Dirs(top); ok && gitx.IsGitDir(gd, common) {
+					gitDir = gd
+				}
+			}
+		}
+	}
+	if gitDir == "" {
+		gitDir, err = s.gitText(ctx, repo, "rev-parse", "--absolute-git-dir")
+		if err != nil {
+			return "", nil, err
+		}
 	}
 	idx, err := s.tempIndex()
 	if err != nil {

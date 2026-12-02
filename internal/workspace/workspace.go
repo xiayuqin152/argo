@@ -252,7 +252,7 @@ type tgFileCache struct {
 // Store is workspaces.json in the config directory. All access goes through
 // one Store per process; writes replace the file atomically.
 type Store struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	path     string
 	kind     *statefile.Kind // nil: stateKind (tests add a sample step)
 	linked   LinkedFunc
@@ -271,8 +271,8 @@ func (s *Store) invalidateCacheLocked() {
 // write). Read-only derived caches use it to rebuild instead of watching
 // individual fields.
 func (s *Store) Revision() uint64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.revision
 }
 
@@ -643,43 +643,126 @@ func (s *Store) ListReadOnlyWithRevision() ([]Workspace, uint64, error) {
 	return s.listWithRevision(true)
 }
 
+// wsCacheHitRLocked reports whether s.wsCache matches the current file on disk.
+// The caller holds at least s.mu.RLock().
+func (s *Store) wsCacheHitRLocked() (file, bool) {
+	if !s.wsCache.valid {
+		return file{}, false
+	}
+	stamp, err := statFileStamp(s.path)
+	if err == nil && stamp.exists && stamp.mode.IsRegular() && s.wsCache.stamp == stamp {
+		return s.wsCache.file, true
+	}
+	return file{}, false
+}
+
+// tgCacheHitRLocked reports whether s.tgCache matches task-groups.json on disk.
+// The caller holds at least s.mu.RLock().
+func (s *Store) tgCacheHitRLocked() (taskGroups, bool) {
+	if !s.tgCache.valid {
+		return nil, false
+	}
+	stamp, err := statFileStamp(s.taskGroupsPath())
+	if err == nil && s.tgCache.stamp == stamp && (!stamp.exists || stamp.mode.IsRegular()) {
+		return s.tgCache.groups, true
+	}
+	return nil, false
+}
+
 func (s *Store) listWithRevision(readOnly bool) ([]Workspace, uint64, error) {
+	type listSnap struct {
+		present    bool
+		workspaces []Workspace
+		projects   map[string]Project
+		tg         taskGroups
+		linked     LinkedFunc
+		rev        uint64
+	}
+	buildSnap := func(f file, present bool, tg taskGroups, linked LinkedFunc, rev uint64) (listSnap, error) {
+		if !present {
+			return listSnap{present: false, rev: rev}, nil
+		}
+		projIdx := make(map[string]int, len(f.Projects))
+		for i := range f.Projects {
+			projIdx[f.Projects[i].ID] = i
+		}
+		projects := make(map[string]Project, len(f.Projects))
+		workspaces := make([]Workspace, len(f.Workspaces))
+		for i, w := range f.Workspaces {
+			if _, ok := projects[w.ProjectID]; !ok {
+				idx, exists := projIdx[w.ProjectID]
+				if !exists {
+					return listSnap{}, fmt.Errorf("%w：所属项目 %s", ErrNotFound, w.ProjectID)
+				}
+				p := cloneProject(f.Projects[idx])
+				p.Roots = p.Roots[:len(p.Roots):len(p.Roots)]
+				projects[w.ProjectID] = p
+			}
+			workspaces[i] = cloneWorkspaceRecord(w)
+		}
+		tgClone := make(taskGroups, len(projects))
+		for pid := range projects {
+			if m := tg[pid]; m != nil {
+				tgClone[pid] = maps.Clone(m)
+			}
+		}
+		return listSnap{present: true, workspaces: workspaces, projects: projects, tg: tgClone, linked: linked, rev: rev}, nil
+	}
+
+	var snap listSnap
+	var err error
+	s.mu.RLock()
+	if f, ok := s.wsCacheHitRLocked(); ok {
+		if tg, tgOK := s.tgCacheHitRLocked(); tgOK {
+			snap, err = buildSnap(f, true, tg, s.linked, s.revision)
+			s.mu.RUnlock()
+			goto materialize
+		}
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, present, err := s.loadWorkspaces(readOnly)
+	{
+		f, present, loadErr := s.loadWorkspaces(readOnly)
+		if loadErr != nil {
+			s.mu.Unlock()
+			return nil, 0, loadErr
+		}
+		if !present {
+			rev := s.revision
+			s.mu.Unlock()
+			return []Workspace{}, rev, nil
+		}
+		tg, tgErr := s.loadTaskGroups(readOnly)
+		if readOnly && tgErr != nil {
+			s.mu.Unlock()
+			return nil, 0, tgErr
+		}
+		snap, err = buildSnap(f, true, tg, s.linked, s.revision)
+	}
+	s.mu.Unlock()
+
+materialize:
 	if err != nil {
 		return nil, 0, err
 	}
-	if !present {
-		return []Workspace{}, s.revision, nil
+	if !snap.present {
+		return []Workspace{}, snap.rev, nil
 	}
-	tg, tgErr := s.loadTaskGroups(readOnly)
-	if readOnly && tgErr != nil {
-		return nil, 0, tgErr
-	}
-	projIdx := make(map[string]int, len(f.Projects))
-	for i := range f.Projects {
-		projIdx[f.Projects[i].ID] = i
-	}
-	prepared := make(map[string]Project, len(f.Projects))
-	out := make([]Workspace, len(f.Workspaces))
-	for i, w := range f.Workspaces {
-		p, ok := prepared[w.ProjectID]
-		if !ok {
-			idx, exists := projIdx[w.ProjectID]
-			if !exists {
-				return nil, 0, fmt.Errorf("%w：所属项目 %s", ErrNotFound, w.ProjectID)
-			}
-			p = cloneProject(f.Projects[idx])
-			p.Roots = p.Roots[:len(p.Roots):len(p.Roots)]
-			if !readOnly {
-				labelRootNames(p.Roots)
-			}
-			prepared[w.ProjectID] = p
+	// Run labelRootNames and workspaceFromProject outside Store.mu so O(R)
+	// filesystem inspection never blocks concurrent Store readers or writers.
+	if !readOnly {
+		for pid, p := range snap.projects {
+			labelRootNames(p.Roots)
+			snap.projects[pid] = p
 		}
-		out[i] = workspaceFromProject(w, p, tg[p.ID], s.linked)
 	}
-	return out, s.revision, nil
+	out := make([]Workspace, len(snap.workspaces))
+	for i, w := range snap.workspaces {
+		p := snap.projects[w.ProjectID]
+		out[i] = workspaceFromProject(w, p, snap.tg[p.ID], snap.linked)
+	}
+	return out, snap.rev, nil
 }
 
 // Get returns one workspace.
@@ -688,36 +771,68 @@ func (s *Store) Get(id string) (Workspace, error) {
 }
 
 func (s *Store) get(id string, readOnly bool) (Workspace, error) {
+	extract := func(f file, tg taskGroups, linked LinkedFunc) (Workspace, Project, map[string]string, LinkedFunc, error) {
+		for _, w := range f.Workspaces {
+			if w.ID != id {
+				continue
+			}
+			for _, p := range f.Projects {
+				if p.ID == w.ProjectID {
+					pc := cloneProject(p)
+					pc.Roots = pc.Roots[:len(pc.Roots):len(pc.Roots)]
+					return cloneWorkspaceRecord(w), pc, maps.Clone(tg[pc.ID]), linked, nil
+				}
+			}
+			return Workspace{}, Project{}, nil, nil, fmt.Errorf("%w：所属项目 %s", ErrNotFound, w.ProjectID)
+		}
+		return Workspace{}, Project{}, nil, nil, ErrNotFound
+	}
+
+	var (
+		w      Workspace
+		pc     Project
+		taskOf map[string]string
+		linked LinkedFunc
+		err    error
+	)
+	s.mu.RLock()
+	if f, ok := s.wsCacheHitRLocked(); ok {
+		if tg, tgOK := s.tgCacheHitRLocked(); tgOK {
+			w, pc, taskOf, linked, err = extract(f, tg, s.linked)
+			s.mu.RUnlock()
+			goto materialize
+		}
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, present, err := s.loadWorkspaces(readOnly)
+	{
+		f, present, loadErr := s.loadWorkspaces(readOnly)
+		if loadErr != nil {
+			s.mu.Unlock()
+			return Workspace{}, loadErr
+		}
+		if !present {
+			s.mu.Unlock()
+			return Workspace{}, ErrNotFound
+		}
+		tg, tgErr := s.loadTaskGroups(readOnly)
+		if readOnly && tgErr != nil {
+			s.mu.Unlock()
+			return Workspace{}, tgErr
+		}
+		w, pc, taskOf, linked, err = extract(f, tg, s.linked)
+	}
+	s.mu.Unlock()
+
+materialize:
 	if err != nil {
 		return Workspace{}, err
 	}
-	if !present {
-		return Workspace{}, ErrNotFound
+	if !readOnly {
+		labelRootNames(pc.Roots)
 	}
-	tg, tgErr := s.loadTaskGroups(readOnly)
-	if readOnly && tgErr != nil {
-		return Workspace{}, tgErr
-	}
-	for _, w := range f.Workspaces {
-		if w.ID != id {
-			continue
-		}
-		for _, p := range f.Projects {
-			if p.ID == w.ProjectID {
-				pc := cloneProject(p)
-				pc.Roots = pc.Roots[:len(pc.Roots):len(pc.Roots)]
-				if !readOnly {
-					labelRootNames(pc.Roots)
-				}
-				return workspaceFromProject(w, pc, tg[pc.ID], s.linked), nil
-			}
-		}
-		return Workspace{}, fmt.Errorf("%w：所属项目 %s", ErrNotFound, w.ProjectID)
-	}
-	return Workspace{}, ErrNotFound
+	return workspaceFromProject(w, pc, taskOf, linked), nil
 }
 
 // ProjectName returns the trimmed explicit project name for wsID in a single
@@ -726,28 +841,39 @@ func (s *Store) ProjectName(wsID string) string {
 	if wsID == "" {
 		return ""
 	}
+	lookup := func(f file) string {
+		projectID := ""
+		for _, w := range f.Workspaces {
+			if w.ID == wsID {
+				projectID = w.ProjectID
+				break
+			}
+		}
+		if projectID == "" {
+			return ""
+		}
+		for _, p := range f.Projects {
+			if p.ID == projectID {
+				return strings.TrimSpace(p.Name)
+			}
+		}
+		return ""
+	}
+	s.mu.RLock()
+	if f, ok := s.wsCacheHitRLocked(); ok {
+		name := lookup(f)
+		s.mu.RUnlock()
+		return name
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f, present, err := s.loadWorkspaces(false)
 	if err != nil || !present {
 		return ""
 	}
-	projectID := ""
-	for _, w := range f.Workspaces {
-		if w.ID == wsID {
-			projectID = w.ProjectID
-			break
-		}
-	}
-	if projectID == "" {
-		return ""
-	}
-	for _, p := range f.Projects {
-		if p.ID == projectID {
-			return strings.TrimSpace(p.Name)
-		}
-	}
-	return ""
+	return lookup(f)
 }
 
 // GetReadOnly resolves a workspace using saved configuration and the existing
@@ -781,18 +907,29 @@ func (s *Store) readOnly() (file, error) {
 // ExistsReadOnly checks a diagnostic's scope without migrating or quarantining
 // workspace state, reading task groups, or resolving linked repository roots.
 func (s *Store) ExistsReadOnly(id string) (bool, error) {
+	has := func(f file) bool {
+		for _, w := range f.Workspaces {
+			if w.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	s.mu.RLock()
+	if f, ok := s.wsCacheHitRLocked(); ok {
+		found := has(f)
+		s.mu.RUnlock()
+		return found, nil
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f, present, err := s.loadWorkspaces(true)
 	if err != nil || !present {
 		return false, err
 	}
-	for _, w := range f.Workspaces {
-		if w.ID == id {
-			return true, nil
-		}
-	}
-	return false, nil
+	return has(f), nil
 }
 
 func newID() string {
@@ -1133,18 +1270,101 @@ func within(path, root string) bool {
 	return strings.HasPrefix(path, root+string(filepath.Separator))
 }
 
+var (
+	rootHintMu sync.RWMutex
+	rootHints  = map[string]string{}
+)
+
+const maxRootHints = 10000
+
+func setRootHint(rawPath, resolved string) {
+	rootHintMu.RLock()
+	cur, ok := rootHints[rawPath]
+	rootHintMu.RUnlock()
+	if ok && cur == resolved {
+		return
+	}
+	rootHintMu.Lock()
+	if len(rootHints) >= maxRootHints {
+		rootHints = map[string]string{}
+	}
+	rootHints[rawPath] = resolved
+	rootHintMu.Unlock()
+}
+
 // matchingRoot resolves each root lazily until one contains real.
+// It uses a two-phase hint-then-verify lookup: clean-prefix and cached-target
+// hints narrow candidate roots with zero syscalls, and every candidate is
+// ALWAYS verified via fresh paths.EvalSymlinksContext before matching. If no
+// hint matches (or a hint became stale after a symlink repoint), it falls back
+// to evaluating every remaining root.
 func (w Workspace) matchingRoot(ctx context.Context, real string) (string, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return "", false, err
 	}
-	for _, r := range w.Roots {
-		root, err := paths.EvalSymlinksContext(ctx, r.Path)
+	n := len(w.Roots)
+	if n == 0 {
+		return "", false, nil
+	}
+	var checked []bool
+	markChecked := func(i int) {
+		if checked == nil {
+			checked = make([]bool, n)
+		}
+		checked[i] = true
+	}
+	verify := func(i int) (string, bool, error) {
+		rawPath := w.Roots[i].Path
+		root, err := paths.EvalSymlinksContext(ctx, rawPath)
 		if canceled := ctx.Err(); canceled != nil {
 			return "", false, canceled
 		}
-		if err == nil && within(real, root) {
-			return root, true, nil
+		if err == nil {
+			setRootHint(rawPath, root)
+			if within(real, root) {
+				return root, true, nil
+			}
+		}
+		markChecked(i)
+		return "", false, nil
+	}
+
+	// Phase 1a: zero-syscall clean-prefix candidates.
+	for i, r := range w.Roots {
+		if within(real, filepath.Clean(r.Path)) {
+			if root, ok, err := verify(i); ok || err != nil {
+				return root, ok, err
+			}
+		}
+	}
+
+	// Phase 1b: cached symlink-target hints (single RLock scan).
+	var hinted []int
+	rootHintMu.RLock()
+	if len(rootHints) > 0 {
+		for i, r := range w.Roots {
+			if checked != nil && checked[i] {
+				continue
+			}
+			if h, ok := rootHints[r.Path]; ok && within(real, h) {
+				hinted = append(hinted, i)
+			}
+		}
+	}
+	rootHintMu.RUnlock()
+	for _, i := range hinted {
+		if root, ok, err := verify(i); ok || err != nil {
+			return root, ok, err
+		}
+	}
+
+	// Phase 2: fallback scan over every remaining unchecked root.
+	for i := range w.Roots {
+		if checked != nil && checked[i] {
+			continue
+		}
+		if root, ok, err := verify(i); ok || err != nil {
+			return root, ok, err
 		}
 	}
 	return "", false, nil

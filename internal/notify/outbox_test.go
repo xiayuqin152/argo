@@ -1089,3 +1089,94 @@ func TestTrimOutboxFastPathAndCaps(t *testing.T) {
 		t.Fatalf("trimmed records = %v, want [a-3 b-5 b-6]", st.Records)
 	}
 }
+
+func TestStatusAndHealthWarningsRaceWithTargetDeletionNoZombie(t *testing.T) {
+	f := newFake(t)
+	o := Options{
+		ConfigFile: filepath.Join(t.TempDir(), "notify.json"),
+		OutboxFile: filepath.Join(t.TempDir(), "outbox.json"),
+		Client:     f.client,
+		OutboxPoll: 5 * time.Millisecond,
+	}
+	s, err := New(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	const targetID = "reused-target-id"
+	req := target(f.url, KindJSON, EventAgentQuestion)
+	req.ID = targetID
+	if _, err := s.SetTargets(nil, []TargetRequest{req}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Race Status() and HealthWarnings() concurrently with target deletion.
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = s.Status()
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = s.HealthWarnings()
+			}
+		}
+	}()
+	for i := 0; i < 30; i++ {
+		if _, err := s.SetTargets(nil, []TargetRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.SetTargets(nil, []TargetRequest{req}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.SetTargets(nil, []TargetRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	close(stop)
+	wg.Wait()
+
+	// After deletion, Status() and HealthWarnings() must not recreate a zombie runtime.
+	_ = s.Status()
+	_ = s.HealthWarnings()
+	s.mu.RLock()
+	_, zombie := s.runtime[targetID]
+	s.mu.RUnlock()
+	if zombie {
+		t.Fatalf("zombie runtime entry recreated for deleted target %s", targetID)
+	}
+
+	// Even if a workerless entry existed, re-adding targetID via SetTargets must start a worker.
+	s.mu.Lock()
+	s.runtime[targetID] = &targetRuntime{}
+	s.mu.Unlock()
+	if _, err := s.SetTargets(nil, []TargetRequest{req}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.dispatch(Message{Event: EventAgentQuestion, Title: "hello", Short: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if f.count() > 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("notification stranded after re-adding target with same ID")
+}

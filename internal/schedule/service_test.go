@@ -723,3 +723,57 @@ func TestShellTerminalDisappearingFailsTheRound(t *testing.T) {
 		t.Fatalf("run = %+v", runs[0])
 	}
 }
+
+func TestStartAndRunNowRaceWithClose(t *testing.T) {
+	for i := 0; i < 40; i++ {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "scheduled_tasks.json")
+		at := time.Date(2026, 11, 2, 10, 30, 0, 0, time.UTC)
+		clk := &clock{t: at}
+		svc, err := New(Options{
+			StateFile:    path,
+			Now:          clk.Now,
+			TickInterval: time.Millisecond,
+			PollInterval: time.Millisecond,
+			Validate:     fakeValidator{},
+			Agent:        newFakeAgent(),
+			Shell:        newFakeShell(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var item Item
+		if i%2 == 0 {
+			item, err = svc.Create(agentItem("并发代理"))
+		} else {
+			item, err = svc.Create(Item{
+				Name: "并发终端", Cron: "* * * * *", ProjectID: "p", WorkspaceID: "w",
+				Dir: "/tmp/x", Mode: ModeShell, Command: "echo ok",
+			})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		gate := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-gate
+			svc.Start()
+		}()
+		go func() {
+			defer wg.Done()
+			<-gate
+			_, _ = svc.RunNow(item.ID)
+		}()
+		go func() {
+			defer wg.Done()
+			<-gate
+			svc.Close()
+		}()
+		close(gate)
+		wg.Wait()
+		svc.Close()
+	}
+}

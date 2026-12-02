@@ -39,47 +39,98 @@ func (s *Store) GetProjectReadOnly(id string) (Project, error) {
 }
 
 func (s *Store) getProject(id string, readOnly bool) (Project, error) {
+	find := func(f file) (Project, bool) {
+		for _, p := range f.Projects {
+			if p.ID == id {
+				return cloneProject(p), true
+			}
+		}
+		return Project{}, false
+	}
+
+	var pc Project
+	var found bool
+	s.mu.RLock()
+	if f, ok := s.wsCacheHitRLocked(); ok {
+		tgOK := !readOnly
+		if readOnly {
+			_, tgOK = s.tgCacheHitRLocked()
+		}
+		if tgOK {
+			pc, found = find(f)
+			s.mu.RUnlock()
+			goto materialize
+		}
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, present, err := s.loadWorkspaces(readOnly)
-	if err != nil {
-		return Project{}, err
-	}
-	if !present {
-		return Project{}, ErrNotFound
-	}
-	if readOnly {
-		if _, err := s.loadTaskGroups(true); err != nil {
+	{
+		f, present, err := s.loadWorkspaces(readOnly)
+		if err != nil {
+			s.mu.Unlock()
 			return Project{}, err
 		}
-	}
-	for _, p := range f.Projects {
-		if p.ID == id {
-			pc := cloneProject(p)
-			if !readOnly {
-				labelRootNames(pc.Roots)
-			}
-			return pc, nil
+		if !present {
+			s.mu.Unlock()
+			return Project{}, ErrNotFound
 		}
+		if readOnly {
+			if _, err := s.loadTaskGroups(true); err != nil {
+				s.mu.Unlock()
+				return Project{}, err
+			}
+		}
+		pc, found = find(f)
 	}
-	return Project{}, ErrNotFound
+	s.mu.Unlock()
+
+materialize:
+	if !found {
+		return Project{}, ErrNotFound
+	}
+	if !readOnly {
+		labelRootNames(pc.Roots)
+	}
+	return pc, nil
 }
 
 func (s *Store) Projects() ([]Project, error) {
+	cloneAll := func(f file) []Project {
+		out := make([]Project, len(f.Projects))
+		for i, p := range f.Projects {
+			out[i] = cloneProject(p)
+		}
+		return out
+	}
+
+	var out []Project
+	s.mu.RLock()
+	if f, ok := s.wsCacheHitRLocked(); ok {
+		out = cloneAll(f)
+		s.mu.RUnlock()
+		goto label
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, present, err := s.loadWorkspaces(false)
-	if err != nil {
-		return nil, err
+	{
+		f, present, err := s.loadWorkspaces(false)
+		if err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		if !present {
+			s.mu.Unlock()
+			return []Project{}, nil
+		}
+		out = cloneAll(f)
 	}
-	if !present {
-		return []Project{}, nil
-	}
-	out := make([]Project, len(f.Projects))
-	for i, p := range f.Projects {
-		pc := cloneProject(p)
-		labelRootNames(pc.Roots)
-		out[i] = pc
+	s.mu.Unlock()
+
+label:
+	for i := range out {
+		labelRootNames(out[i].Roots)
 	}
 	return out, nil
 }

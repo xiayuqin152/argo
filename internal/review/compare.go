@@ -96,11 +96,18 @@ type Compare struct {
 	// Agent comparison's, for File.AlsoBy.
 	run       string
 	changedAt map[string]time.Time
+	// sharedIdx, when set by httpFiles, reuses one prepared WorktreeIndex
+	// across resolve/changedFiles and Files within the same HTTP request.
+	sharedIdx *worktreeIndexCache
 }
 
 // Resolve turns a Spec into commits.
 func Resolve(ctx context.Context, repo string, s Spec) (Compare, error) {
-	c := Compare{Kind: s.Kind, Repo: repo, Branch: currentBranch(ctx, repo)}
+	return resolveCompare(ctx, repo, s, nil)
+}
+
+func resolveCompare(ctx context.Context, repo string, s Spec, sharedIdx *worktreeIndexCache) (Compare, error) {
+	c := Compare{Kind: s.Kind, Repo: repo, Branch: currentBranch(ctx, repo), sharedIdx: sharedIdx}
 	if c.Kind == "" {
 		c.Kind = KindWorktree
 	}
@@ -240,8 +247,8 @@ func agentCompare(ctx context.Context, c *Compare, run, head string) error {
 		return invalid("找不到 Agent %s", run)
 	}
 	start := m.Created
-	var rt model.Runtime
-	hasRT := store.Read(run, "runtime.json", &rt) == nil
+	rt, rtErr := store.ReadWrapperProcess(run)
+	hasRT := rtErr == nil
 	if hasRT && !rt.Started.IsZero() {
 		start = rt.Started
 	}

@@ -52,11 +52,13 @@ func (h *Hub) refreshGitWatches(r *root) {
 			h.own(true, path, r)
 		}
 	}
+	var toRemove []string
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	for path, owners := range h.gitDirs {
-		if owners[r] && !want[path] {
-			h.unownLocked(h.gitDirs, path, r)
+	for path := range r.gitDirs {
+		if !want[path] {
+			h.unownLocked(true, path, r, &toRemove)
 		}
 	}
+	h.mu.Unlock()
+	h.removeWatches(toRemove)
 }

@@ -26,7 +26,10 @@ func (s *Service) HealthWarnings() []health.Warning {
 		if !t.Enabled || isPush(t) {
 			continue
 		}
-		rt := s.runtimeFor(t.ID)
+		rt := s.runtimeIfPresent(t.ID)
+		if rt == nil {
+			continue
+		}
 		rt.mu.Lock()
 		fails, key, last := rt.fails, rt.failKey, rt.lastError
 		rt.mu.Unlock()

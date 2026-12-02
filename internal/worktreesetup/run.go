@@ -609,26 +609,40 @@ func Release(worktreePath string) error {
 	if err != nil {
 		return err
 	}
-	key := filepath.Clean(abs)
-	if real, err := filepath.EvalSymlinks(abs); err == nil {
-		key = filepath.Clean(real)
+	rawKey := filepath.Clean(abs)
+	canonKey := paths.Canonical(abs)
+	keys := []string{canonKey}
+	if rawKey != canonKey {
+		keys = append(keys, rawKey)
 	}
 	runMu.Lock()
-	if cancel := activeRuns[key]; cancel != nil {
-		cancel(nil)
+	for _, k := range keys {
+		if cancel := activeRuns[k]; cancel != nil {
+			cancel(nil)
+		}
+	}
+	for k, cancel := range activeRuns {
+		if paths.Canonical(k) == canonKey {
+			cancel(nil)
+		}
 	}
 	runMu.Unlock()
 	var lp string
+	var matchedKey string
 	err = withLock(func(f *file) error {
-		if a, ok := f.Allocations[key]; ok {
-			lp = a.Log
-			delete(f.Allocations, key)
-			return nil
+		for _, k := range keys {
+			if a, ok := f.Allocations[k]; ok {
+				lp = a.Log
+				matchedKey = k
+				delete(f.Allocations, k)
+				return nil
+			}
 		}
 		// A symlink/path spelling difference must not leak the segment.
 		for k, a := range f.Allocations {
-			if filepath.Clean(k) == key {
+			if ck := filepath.Clean(k); ck == canonKey || ck == rawKey || paths.Canonical(k) == canonKey {
 				lp = a.Log
+				matchedKey = k
 				delete(f.Allocations, k)
 				return nil
 			}
@@ -638,14 +652,20 @@ func Release(worktreePath string) error {
 	if err != nil {
 		return err
 	}
-	if lp == "" {
-		lp, _ = logPath(key, "init")
+	logKeys := keys
+	if matchedKey != "" && matchedKey != canonKey && matchedKey != rawKey {
+		logKeys = append(logKeys, matchedKey)
 	}
 	if lp != "" {
 		_ = os.Remove(lp)
 	}
-	if al, _ := logPath(key, "archive"); al != "" {
-		_ = os.Remove(al)
+	for _, k := range logKeys {
+		if il, _ := logPath(k, "init"); il != "" && il != lp {
+			_ = os.Remove(il)
+		}
+		if al, _ := logPath(k, "archive"); al != "" {
+			_ = os.Remove(al)
+		}
 	}
 	return nil
 }

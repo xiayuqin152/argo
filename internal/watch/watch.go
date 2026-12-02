@@ -58,18 +58,29 @@ type Hub struct {
 	OnWorktrees func(common string)
 
 	mu          sync.Mutex
+	fsMu        sync.Mutex // serializes h.fs.Add/Remove outside h.mu (lock order: fsMu -> h.mu)
 	fs          *fsnotify.Watcher
 	roots       map[string]*root               // by path as subscribed
 	dirs        map[string]map[*root]bool      // watched directory → roots owning it
 	dirChildren map[string]map[string]struct{} // parent directory → watched child directories in dirs
 	gitDirs     map[string]map[*root]bool      // watched git directory → roots
-	wt       map[string]*wtWatch       // worktree list watches by common directory
-	wtDirs   map[string]*wtWatch       // their watched directory → watch
-	subs     map[*Sub]struct{}
-	recent   []*Sub // closed context subscriptions, most recently used first
-	sequence uint64
-	closed   bool
-	done     chan struct{}
+	wt          map[string]*wtWatch            // worktree list watches by common directory
+	wtDirs      map[string]*wtWatch            // their watched directory → watch
+	subs        map[*Sub]struct{}
+	recent      []*Sub // closed context subscriptions, most recently used first
+	sequence    uint64
+	closed      bool
+	done        chan struct{}
+
+	dirQMu     sync.Mutex
+	dirQ       []dirCreateJob
+	dirQSeen   map[dirCreateJob]struct{}
+	dirQNotify chan struct{}
+}
+
+type dirCreateJob struct {
+	r   *root
+	dir string
 }
 
 type root struct {
@@ -79,8 +90,10 @@ type root struct {
 	gitDir    string
 	truncated bool
 	watchErr  string
-	ignored   map[string]bool // resolved ignored directories
-	ready     chan struct{}   // closed once the initial watches are in place
+	ignored   map[string]bool     // resolved ignored directories (immutable after activate)
+	dirs      map[string]struct{} // directories owned by this root in h.dirs
+	gitDirs   map[string]struct{} // directories owned by this root in h.gitDirs
+	ready     chan struct{}       // closed once the initial watches are in place
 
 	files     map[string]struct{} // pending changed paths (resolved)
 	fileSubs  int                 // live file subscriptions naming this root
@@ -108,7 +121,18 @@ type Sub struct {
 
 // NewHub returns a hub; the fsnotify instance is created on first use.
 func NewHub() *Hub {
-	return &Hub{roots: map[string]*root{}, dirs: map[string]map[*root]bool{}, dirChildren: map[string]map[string]struct{}{}, gitDirs: map[string]map[*root]bool{}, wt: map[string]*wtWatch{}, wtDirs: map[string]*wtWatch{}, subs: map[*Sub]struct{}{}, done: make(chan struct{})}
+	return &Hub{
+		roots:       map[string]*root{},
+		dirs:        map[string]map[*root]bool{},
+		dirChildren: map[string]map[string]struct{}{},
+		gitDirs:     map[string]map[*root]bool{},
+		wt:          map[string]*wtWatch{},
+		wtDirs:      map[string]*wtWatch{},
+		subs:        map[*Sub]struct{}{},
+		done:        make(chan struct{}),
+		dirQSeen:    map[dirCreateJob]struct{}{},
+		dirQNotify:  make(chan struct{}, 1),
+	}
 }
 
 var errClosed = errors.New("watch hub is closed")
@@ -136,12 +160,14 @@ func (h *Hub) SubscribePaths(roots []string, fn func(root string, paths []string
 }
 
 func (h *Hub) subscribe(roots []string, keep, files bool, paths func(string, []string)) (*Sub, error) {
+	var toRemove []string
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return nil, errClosed
 	}
 	if err := h.ensureFSLocked(); err != nil {
+		h.mu.Unlock()
 		return nil, err
 	}
 	c := make(chan Event, 64)
@@ -154,7 +180,14 @@ func (h *Hub) subscribe(roots []string, keep, files bool, paths func(string, []s
 		}
 		r := h.roots[p]
 		if r == nil {
-			r = &root{path: p, ignored: map[string]bool{}, ready: make(chan struct{}), files: map[string]struct{}{}}
+			r = &root{
+				path:    p,
+				ignored: map[string]bool{},
+				dirs:    map[string]struct{}{},
+				gitDirs: map[string]struct{}{},
+				ready:   make(chan struct{}),
+				files:   map[string]struct{}{},
+			}
 			h.roots[p] = r
 			go h.activate(r)
 		}
@@ -170,7 +203,9 @@ func (h *Hub) subscribe(roots []string, keep, files bool, paths func(string, []s
 			other.used = s.used
 		}
 	}
-	h.forgetRecentLocked(s)
+	h.forgetRecentLocked(s, &toRemove)
+	h.mu.Unlock()
+	h.removeWatches(toRemove)
 	return s, nil
 }
 
@@ -192,15 +227,18 @@ func (s *Sub) Ready(ctx context.Context) error {
 // is a no-op.
 func (s *Sub) Close() {
 	h := s.hub
+	var toRemove []string
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if s.closed {
+		h.mu.Unlock()
 		return
 	}
 	s.closed = true
 	delete(h.subs, s)
 	close(s.c)
-	h.closeSubLocked(s)
+	h.closeSubLocked(s, &toRemove)
+	h.mu.Unlock()
+	h.removeWatches(toRemove)
 }
 
 // Close stops the hub and its watcher.
@@ -284,21 +322,19 @@ func (h *Hub) activeLocked(r *root) bool {
 	return !h.closed && h.roots[r.path] == r
 }
 
-func (h *Hub) releaseLocked(r *root) {
+func (h *Hub) releaseLocked(r *root, toRemove *[]string) {
 	if h.roots[r.path] == r {
 		delete(h.roots, r.path)
 	}
 	stopTimers(r)
-	for dir, owners := range h.dirs {
-		if owners[r] {
-			h.unownLocked(h.dirs, dir, r)
-		}
+	for dir := range r.dirs {
+		h.unownLocked(false, dir, r, toRemove)
 	}
-	for dir, owners := range h.gitDirs {
-		if owners[r] {
-			h.unownLocked(h.gitDirs, dir, r)
-		}
+	for dir := range r.gitDirs {
+		h.unownLocked(true, dir, r, toRemove)
 	}
+	clear(r.dirs)
+	clear(r.gitDirs)
 }
 
 func (h *Hub) trackDirChildLocked(dir string) {
@@ -324,7 +360,14 @@ func (h *Hub) untrackDirChildLocked(dir string) {
 	}
 }
 
-func (h *Hub) unownLocked(m map[string]map[*root]bool, dir string, r *root) {
+func (h *Hub) unownLocked(git bool, dir string, r *root, toRemove *[]string) {
+	m := h.dirs
+	if git {
+		m = h.gitDirs
+		delete(r.gitDirs, dir)
+	} else {
+		delete(r.dirs, dir)
+	}
 	owners := m[dir]
 	delete(owners, r)
 	if len(owners) == 0 {
@@ -333,46 +376,131 @@ func (h *Hub) unownLocked(m map[string]map[*root]bool, dir string, r *root) {
 			h.untrackDirChildLocked(dir)
 		}
 		if !h.sharedLocked(dir) && h.wtDirs[dir] == nil {
-			h.fs.Remove(dir) // fails harmlessly for directories already gone
+			*toRemove = append(*toRemove, dir)
 		}
 	}
 }
 
-// own adds a watch on dir for r; false when the watch limit is reached or
-// the hub stopped watching r. git selects h.gitDirs instead of h.dirs. The
-// map is resolved under h.mu: Close replaces both maps, and a caller that
-// passed the field value in would read it without the lock.
-func (h *Hub) own(git bool, dir string, r *root) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if !h.activeLocked(r) {
-		return false
+// removeWatches removes unshared kernel watches outside h.mu. fsMu serializes
+// Add/Remove with own() so a delayed Remove can never drop a watch that a
+// concurrent Subscribe/own just re-added.
+func (h *Hub) removeWatches(dirs []string) {
+	if len(dirs) == 0 {
+		return
 	}
+	h.fsMu.Lock()
+	defer h.fsMu.Unlock()
+	for _, dir := range dirs {
+		h.mu.Lock()
+		if h.closed || h.fs == nil {
+			h.mu.Unlock()
+			return
+		}
+		shouldRemove := !h.sharedLocked(dir) && h.wtDirs[dir] == nil
+		w := h.fs
+		h.mu.Unlock()
+		if shouldRemove {
+			_ = w.Remove(dir) // fails harmlessly for directories already gone
+		}
+	}
+}
+
+func (h *Hub) attachOwnerLocked(git bool, dir string, r *root) {
 	m := h.dirs
 	if git {
 		m = h.gitDirs
+		if r.gitDirs == nil {
+			r.gitDirs = map[string]struct{}{}
+		}
+		r.gitDirs[dir] = struct{}{}
+	} else {
+		if r.dirs == nil {
+			r.dirs = map[string]struct{}{}
+		}
+		r.dirs[dir] = struct{}{}
 	}
 	if owners := m[dir]; owners != nil {
 		owners[r] = true
-		return true
-	}
-	if !h.sharedLocked(dir) && h.wtDirs[dir] == nil {
-		if h.watchedLocked() >= MaxWatches {
-			h.truncateLocked(r, "目录监听数量已达上限")
-			return false
-		}
-		if err := h.fs.Add(dir); err != nil {
-			if !errors.Is(err, fsnotify.ErrClosed) && !errors.Is(err, os.ErrNotExist) {
-				log.Printf("watch %s: %v", dir, err)
-				h.truncateLocked(r, err.Error())
-			}
-			return false
-		}
+		return
 	}
 	m[dir] = map[*root]bool{r: true}
 	if !git {
 		h.trackDirChildLocked(dir)
 	}
+}
+
+// own adds a watch on dir for r; false when the watch limit is reached or
+// the hub stopped watching r. git selects h.gitDirs instead of h.dirs. Kernel
+// fs.Add runs under fsMu outside h.mu so event handling and status reads never
+// stall behind inotify syscalls.
+func (h *Hub) own(git bool, dir string, r *root) bool {
+	h.mu.Lock()
+	if !h.activeLocked(r) {
+		h.mu.Unlock()
+		return false
+	}
+	if h.sharedLocked(dir) || h.wtDirs[dir] != nil {
+		h.attachOwnerLocked(git, dir, r)
+		h.mu.Unlock()
+		return true
+	}
+	if h.watchedLocked() >= MaxWatches {
+		h.truncateLocked(r, "目录监听数量已达上限")
+		h.mu.Unlock()
+		return false
+	}
+	h.mu.Unlock()
+
+	h.fsMu.Lock()
+	defer h.fsMu.Unlock()
+
+	h.mu.Lock()
+	if !h.activeLocked(r) || h.fs == nil {
+		h.mu.Unlock()
+		return false
+	}
+	if h.sharedLocked(dir) || h.wtDirs[dir] != nil {
+		h.attachOwnerLocked(git, dir, r)
+		h.mu.Unlock()
+		return true
+	}
+	if h.watchedLocked() >= MaxWatches {
+		h.truncateLocked(r, "目录监听数量已达上限")
+		h.mu.Unlock()
+		return false
+	}
+	w := h.fs
+	h.mu.Unlock()
+
+	if err := w.Add(dir); err != nil {
+		if !errors.Is(err, fsnotify.ErrClosed) && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("watch %s: %v", dir, err)
+			h.mu.Lock()
+			if h.activeLocked(r) {
+				h.truncateLocked(r, err.Error())
+			}
+			h.mu.Unlock()
+		}
+		return false
+	}
+
+	h.mu.Lock()
+	if !h.activeLocked(r) {
+		shouldRemove := !h.closed && !h.sharedLocked(dir) && h.wtDirs[dir] == nil
+		h.mu.Unlock()
+		if shouldRemove {
+			_ = w.Remove(dir)
+		}
+		return false
+	}
+	if !h.sharedLocked(dir) && h.wtDirs[dir] == nil && h.watchedLocked() >= MaxWatches {
+		h.truncateLocked(r, "目录监听数量已达上限")
+		h.mu.Unlock()
+		_ = w.Remove(dir)
+		return false
+	}
+	h.attachOwnerLocked(git, dir, r)
+	h.mu.Unlock()
 	return true
 }
 
@@ -412,7 +540,7 @@ func (h *Hub) activate(r *root) {
 	if gitDir != "" {
 		h.refreshGitWatches(r)
 	}
-	h.addTree(r, real)
+	h.addTree(r, real, false)
 }
 
 func isCheckout(dir string) bool {
@@ -424,8 +552,22 @@ func skipName(name string) bool { return name == ".git" || name == "node_modules
 
 // addTree watches dir and its subdirectories for r, skipping .git,
 // node_modules, ignored directories and nested git checkouts (roots of
-// their own, like the code index does).
-func (h *Hub) addTree(r *root, dir string) {
+// their own, like the code index does). When reportExisting is true (for a
+// newly created directory handled asynchronously), any files already present
+// inside the newly watched subtree are reported via fileChangedLocked so rapid
+// mkdir+write sequences are never missed.
+func (h *Hub) addTree(r *root, dir string, reportExisting bool) {
+	// Snapshot immutable root fields once instead of locking h.mu per dir.
+	h.mu.Lock()
+	if !h.activeLocked(r) {
+		h.mu.Unlock()
+		return
+	}
+	realRoot := r.real
+	ignored := r.ignored
+	h.mu.Unlock()
+
+	var existing []string
 	filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
@@ -437,9 +579,12 @@ func (h *Hub) addTree(r *root, dir string) {
 			return nil
 		}
 		if !d.IsDir() {
+			if reportExisting && !skipName(d.Name()) {
+				existing = append(existing, path)
+			}
 			return nil
 		}
-		if path != r.real && (skipName(d.Name()) || h.isIgnored(r, path) || isCheckout(path)) {
+		if path != realRoot && (skipName(d.Name()) || ignored[path] || isCheckout(path)) {
 			return filepath.SkipDir
 		}
 		if !h.own(false, path, r) {
@@ -451,23 +596,182 @@ func (h *Hub) addTree(r *root, dir string) {
 			}
 			return filepath.SkipDir
 		}
+		if reportExisting && path != dir {
+			existing = append(existing, path)
+		}
 		return nil
 	})
-}
-
-func (h *Hub) isIgnored(r *root, path string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return r.ignored[path]
-}
-
-// newDirIgnored asks git whether a directory created after the start is
-// ignored in r.
-func newDirIgnored(r *root, path string) bool {
-	if !isCheckout(r.real) {
-		return false
+	if reportExisting && len(existing) > 0 {
+		h.mu.Lock()
+		if h.activeLocked(r) && (h.OnFiles != nil || r.fileSubs > 0) {
+			for _, p := range existing {
+				h.fileChangedLocked(r, p)
+			}
+		}
+		h.mu.Unlock()
 	}
-	return len(gitx.Ignored(context.Background(), filepath.Dir(path), []string{filepath.Base(path) + "/"})) > 0
+}
+
+func (h *Hub) enqueueDirCreates(roots []*root, dir string) {
+	h.dirQMu.Lock()
+	if h.dirQSeen == nil {
+		h.dirQSeen = map[dirCreateJob]struct{}{}
+	}
+	for _, r := range roots {
+		job := dirCreateJob{r: r, dir: dir}
+		if _, dup := h.dirQSeen[job]; dup {
+			continue
+		}
+		h.dirQSeen[job] = struct{}{}
+		h.dirQ = append(h.dirQ, job)
+	}
+	h.dirQMu.Unlock()
+	select {
+	case h.dirQNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (h *Hub) drainDirCreates() []dirCreateJob {
+	h.dirQMu.Lock()
+	defer h.dirQMu.Unlock()
+	if len(h.dirQ) == 0 {
+		return nil
+	}
+	batch := h.dirQ
+	h.dirQ = nil
+	clear(h.dirQSeen)
+	return batch
+}
+
+// dirWorker handles newly created directories off the fsnotify event loop so
+// git check-ignore subprocesses and WalkDir never stall w.Events draining.
+// When idle it processes the first arriving directory immediately; during
+// bursts (git checkout, npm install, tar extract) it drains and batches queued
+// directories per root into a single `git check-ignore -z --stdin` call.
+func (h *Hub) dirWorker() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-h.done
+		cancel()
+	}()
+	for {
+		select {
+		case <-h.done:
+			return
+		case <-h.dirQNotify:
+		}
+		for {
+			select {
+			case <-h.done:
+				return
+			default:
+			}
+			batch := h.drainDirCreates()
+			if len(batch) == 0 {
+				break
+			}
+			h.processDirCreateBatch(ctx, batch)
+		}
+	}
+}
+
+func (h *Hub) processDirCreateBatch(ctx context.Context, batch []dirCreateJob) {
+	byRoot := map[*root][]string{}
+	rootOrder := make([]*root, 0, 4)
+	for _, job := range batch {
+		if _, exists := byRoot[job.r]; !exists {
+			rootOrder = append(rootOrder, job.r)
+		}
+		byRoot[job.r] = append(byRoot[job.r], job.dir)
+	}
+	for _, r := range rootOrder {
+		if ctx.Err() != nil {
+			return
+		}
+		h.mu.Lock()
+		active := h.activeLocked(r)
+		realRoot := r.real
+		h.mu.Unlock()
+		if !active || realRoot == "" {
+			continue
+		}
+		rawDirs := byRoot[r]
+		sort.Slice(rawDirs, func(i, j int) bool {
+			if len(rawDirs[i]) != len(rawDirs[j]) {
+				return len(rawDirs[i]) < len(rawDirs[j])
+			}
+			return rawDirs[i] < rawDirs[j]
+		})
+		// Filter out directories that vanished, are no longer dirs, or are nested checkouts.
+		dirs := make([]string, 0, len(rawDirs))
+		for _, d := range rawDirs {
+			if skipName(filepath.Base(d)) {
+				continue
+			}
+			if info, err := os.Lstat(d); err != nil || !info.IsDir() || isCheckout(d) {
+				continue
+			}
+			dirs = append(dirs, d)
+		}
+		if len(dirs) == 0 {
+			continue
+		}
+		var ignoredSet map[string]bool
+		if isCheckout(realRoot) {
+			relNames := make([]string, 0, len(dirs))
+			relByDir := make(map[string]string, len(dirs))
+			for _, d := range dirs {
+				rel, err := filepath.Rel(realRoot, d)
+				if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					continue
+				}
+				name := filepath.ToSlash(rel) + "/"
+				relNames = append(relNames, name)
+				relByDir[d] = name
+			}
+			if len(relNames) > 0 {
+				res := gitx.Ignored(ctx, realRoot, relNames)
+				if len(res) > 0 {
+					ignoredSet = make(map[string]bool, len(res))
+					for d, name := range relByDir {
+						if res[name] {
+							ignoredSet[d] = true
+						}
+					}
+				}
+			}
+		}
+		// Skip dirs already covered by an ancestor walked in this batch (sorted
+		// shortest-first so parents are processed before children).
+		walked := make([]string, 0, len(dirs))
+		addedAny := false
+		for _, d := range dirs {
+			if ctx.Err() != nil {
+				return
+			}
+			if ignoredSet[d] {
+				continue
+			}
+			covered := false
+			for _, anc := range walked {
+				if d == anc || strings.HasPrefix(d, anc+string(filepath.Separator)) {
+					covered = true
+					break
+				}
+			}
+			if covered {
+				continue
+			}
+			h.addTree(r, d, true)
+			walked = append(walked, d)
+			addedAny = true
+		}
+		if addedAny {
+			h.notify(r)
+		}
+	}
 }
 
 func (h *Hub) loop(w *fsnotify.Watcher) {
@@ -498,7 +802,7 @@ func (h *Hub) handle(ev fsnotify.Event) {
 	dir := filepath.Dir(ev.Name)
 	base := filepath.Base(ev.Name)
 	h.mu.Lock()
-	h.handleWorktreesLocked(ev, dir, base)
+	reattachWT := h.handleWorktreesLocked(ev, dir, base)
 	if owners := h.gitDirs[dir]; owners != nil {
 		for r := range owners {
 			// An operation's MERGE_HEAD or rebase-merge appearing or going
@@ -511,12 +815,14 @@ func (h *Hub) handle(ev fsnotify.Event) {
 	owners := h.dirs[dir]
 	if owners == nil || base == ".git" {
 		h.mu.Unlock()
+		h.reattachWorktrees(reattachWT)
 		return
 	}
 	list := make([]*root, 0, len(owners))
 	for r := range owners {
 		list = append(list, r)
 	}
+	var toRemove []string
 	if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
 		if h.dirs[ev.Name] != nil || len(h.dirChildren[ev.Name]) > 0 {
 			// BFS only the removed directory's watched subtree instead of
@@ -531,7 +837,7 @@ func (h *Hub) handle(ev fsnotify.Event) {
 			for _, d := range queue {
 				if o := h.dirs[d]; o != nil {
 					for r := range o {
-						h.unownLocked(h.dirs, d, r)
+						h.unownLocked(false, d, r, &toRemove)
 					}
 				}
 			}
@@ -545,14 +851,11 @@ func (h *Hub) handle(ev fsnotify.Event) {
 		}
 	}
 	h.mu.Unlock()
+	h.reattachWorktrees(reattachWT)
+	h.removeWatches(toRemove)
 	if ev.Has(fsnotify.Create) && !skipName(base) {
-		if info, err := os.Lstat(ev.Name); err == nil && info.IsDir() && !isCheckout(ev.Name) {
-			for _, r := range list {
-				if !newDirIgnored(r, ev.Name) {
-					h.addTree(r, ev.Name)
-					h.notify(r)
-				}
-			}
+		if info, err := os.Lstat(ev.Name); err == nil && info.IsDir() {
+			h.enqueueDirCreates(list, ev.Name)
 		}
 	}
 }

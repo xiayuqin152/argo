@@ -92,29 +92,141 @@ var hunkHeader = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@`)
 
 // changedHunks are the hunks of path between commit and the working tree,
 // read through env's private index. A binary change is one hunk over the
-// whole file.
+// whole file. (gitEnv already passes --literal-pathspecs globally.)
 func changedHunks(ctx context.Context, repo string, env []string, commit, path string) ([]hunk, error) {
-	out, err := gitEnv(ctx, repo, env, "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", commit, "--", path)
+	out, err := gitEnv(ctx, repo, env, "-c", "core.quotepath=off", "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", commit, "--", path)
 	if err != nil {
 		return nil, err
 	}
 	var hs []hunk
 	for _, line := range strings.Split(string(out), "\n") {
-		m := hunkHeader.FindStringSubmatch(line)
-		if m == nil {
-			continue
+		if h, ok := parseHunkLine(line); ok {
+			hs = append(hs, h)
 		}
-		h := hunk{count: 1}
-		h.start, _ = strconv.Atoi(m[1])
-		if m[2] != "" {
-			h.count, _ = strconv.Atoi(m[2])
-		}
-		hs = append(hs, h)
 	}
 	if len(hs) == 0 && len(out) > 0 {
 		hs = []hunk{{start: 1, count: int(^uint(0) >> 1)}}
 	}
 	return hs, nil
+}
+
+func parseHunkLine(line string) (hunk, bool) {
+	m := hunkHeader.FindStringSubmatch(line)
+	if m == nil {
+		return hunk{}, false
+	}
+	h := hunk{count: 1}
+	h.start, _ = strconv.Atoi(m[1])
+	if m[2] != "" {
+		h.count, _ = strconv.Atoi(m[2])
+	}
+	return h, true
+}
+
+// parseDiffHeaderPath extracts the repo-relative path from a `--no-renames`
+// `diff --git a/<p> b/<p>` or C-quoted `diff --git "a/<p>" "b/<p>"` header.
+func parseDiffHeaderPath(line string) (string, bool) {
+	rest, ok := strings.CutPrefix(line, "diff --git ")
+	if !ok || len(rest) < 5 || len(rest)%2 == 0 {
+		return "", false
+	}
+	half := len(rest) / 2
+	if rest[half] != ' ' {
+		return "", false
+	}
+	left, right := rest[:half], rest[half+1:]
+	if strings.HasPrefix(left, "a/") && strings.HasPrefix(right, "b/") && left[2:] == right[2:] {
+		return left[2:], true
+	}
+	if strings.HasPrefix(left, `"a/`) && strings.HasSuffix(left, `"`) &&
+		strings.HasPrefix(right, `"b/`) && strings.HasSuffix(right, `"`) &&
+		left[3:] == right[3:] {
+		unquoted, err := strconv.Unquote(left)
+		if err != nil {
+			return "", false
+		}
+		if p, ok := strings.CutPrefix(unquoted, "a/"); ok {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+// changedHunksBatch runs one batched `git diff` per chunk of paths (instead of
+// one subprocess per path) and parses per-file hunks identically to
+// changedHunks, falling back to per-path diffs only if a batch fails.
+func changedHunksBatch(ctx context.Context, repo string, env []string, commit string, paths []string) map[string][]hunk {
+	result := make(map[string][]hunk, len(paths))
+	if len(paths) == 0 {
+		return result
+	}
+	if len(paths) == 1 {
+		if hs, err := changedHunks(ctx, repo, env, commit, paths[0]); err == nil {
+			result[paths[0]] = hs
+		}
+		return result
+	}
+	const (
+		maxBatchPaths = 500
+		maxBatchBytes = 64 << 10
+	)
+	for start := 0; start < len(paths); {
+		end := start
+		argBytes := 0
+		for end < len(paths) && end-start < maxBatchPaths {
+			specLen := len(paths[end]) + 1
+			if end > start && argBytes+specLen > maxBatchBytes {
+				break
+			}
+			argBytes += specLen
+			end++
+		}
+		chunk := paths[start:end]
+		start = end
+
+		args := make([]string, 0, 11+len(chunk))
+		args = append(args, "-c", "core.quotepath=off", "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", commit, "--")
+		args = append(args, chunk...)
+		out, err := gitEnv(ctx, repo, env, args...)
+		if err != nil {
+			for _, p := range chunk {
+				if hs, perr := changedHunks(ctx, repo, env, commit, p); perr == nil {
+					result[p] = hs
+				}
+			}
+			continue
+		}
+		chunkSet := make(map[string]bool, len(chunk))
+		for _, p := range chunk {
+			chunkSet[p] = true
+			result[p] = nil
+		}
+		hadSection := make(map[string]bool, len(chunk))
+		var curPath string
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.HasPrefix(line, "diff --git ") {
+				if p, ok := parseDiffHeaderPath(line); ok && chunkSet[p] {
+					curPath = p
+					hadSection[p] = true
+				} else {
+					curPath = ""
+				}
+				continue
+			}
+			if curPath == "" {
+				continue
+			}
+			if h, ok := parseHunkLine(line); ok {
+				result[curPath] = append(result[curPath], h)
+			}
+		}
+		for p := range hadSection {
+			if len(result[p]) == 0 {
+				result[p] = []hunk{{start: 1, count: int(^uint(0) >> 1)}}
+			}
+		}
+	}
+	return result
 }
 
 // sentIndex is a private index holding only paths, as commit has them: the
@@ -140,8 +252,8 @@ func sentIndex(ctx context.Context, repo, commit string, paths []string) (env []
 }
 
 // markTouched sets Touched on repo's open threads sent with 让 Agent 改:
-// one private index per send snapshot, one diff per file. A snapshot git
-// has pruned leaves the mark unknown ("").
+// one private index per send snapshot, batched diff per snapshot. A snapshot
+// git has pruned leaves the mark unknown ("").
 func markTouched(ctx context.Context, repo string, notes []Note) {
 	byBase := map[string][]int{}
 	for i, n := range notes {
@@ -162,12 +274,7 @@ func markTouched(ctx context.Context, repo string, notes []Note) {
 		if err != nil {
 			continue // pruned
 		}
-		hunks := map[string][]hunk{}
-		for _, p := range paths {
-			if hs, err := changedHunks(ctx, repo, env, base, p); err == nil {
-				hunks[p] = hs
-			}
-		}
+		hunks := changedHunksBatch(ctx, repo, env, base, paths)
 		done()
 		for _, i := range idx {
 			n := &notes[i]
@@ -254,7 +361,16 @@ func (s *Service) httpSent(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("run 不合法"))
 		return
 	}
-	sum, err := s.sentSummary(r.Context(), func(n Note) bool { return noteInWS(ws, n) == nil }, run)
+	inRepo := map[string]bool{}
+	inWS := func(n Note) bool {
+		if ok, cached := inRepo[n.Repo]; cached {
+			return ok
+		}
+		ok := noteInWS(ws, n) == nil
+		inRepo[n.Repo] = ok
+		return ok
+	}
+	sum, err := s.sentSummary(r.Context(), inWS, run)
 	if err != nil {
 		fail(w, err)
 		return

@@ -251,9 +251,8 @@ func nativeRecords(m model.Manifest) bool {
 // engine without native records: its own comparison takes every file changed
 // while it ran, minus the other Agents' work.
 func runSpans(m model.Manifest, snap model.Snapshot, ok bool, now time.Time) []span {
-	var rt model.Runtime
-	hasRT := store.Read(m.ID, "runtime.json", &rt) == nil
-	return runSpansWithRuntime(m, rt, hasRT, snap, ok, now)
+	rt, rtErr := store.ReadWrapperProcess(m.ID)
+	return runSpansWithRuntime(m, rt, rtErr == nil, snap, ok, now)
 }
 
 func runSpansWithRuntime(m model.Manifest, rt model.Runtime, hasRT bool, snap model.Snapshot, ok bool, now time.Time) []span {
@@ -457,8 +456,8 @@ func commandChanges(ctx context.Context, c *Compare, m model.Manifest, rt model.
 			// files for its whole run (its own review lists them instead).
 			continue
 		}
-		var ort model.Runtime
-		hasORT := store.Read(o.ID, "runtime.json", &ort) == nil
+		ort, ortErr := store.ReadWrapperProcess(o.ID)
+		hasORT := ortErr == nil
 		if hasORT && ort.Exited != nil && ort.Exited.Add(busySlack).Before(earliest) {
 			continue // ended before any candidate was written
 		}

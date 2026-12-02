@@ -370,10 +370,14 @@ func (s *Service) setTargetsLocked(publicURL *string, reqs []TargetRequest) (Tar
 				rt.mu.Unlock()
 			}
 		}
-		if s.runtime[t.ID] == nil {
-			s.runtime[t.ID] = &targetRuntime{}
+		rt := s.runtime[t.ID]
+		if rt == nil {
+			rt = &targetRuntime{}
+			s.runtime[t.ID] = rt
+		}
+		if rt.stop == nil || rt.wake == nil {
 			s.startWorkerLocked(t.ID)
-		} else if rt := s.runtime[t.ID]; rt != nil && rt.wake != nil {
+		} else {
 			select {
 			case rt.wake <- struct{}{}:
 			default:
