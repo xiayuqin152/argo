@@ -211,6 +211,7 @@ func (s *Store) DeleteProject(id string) error {
 		}
 		f.Projects = append(f.Projects[:i], f.Projects[i+1:]...)
 		detachProject(f.Groups, id)
+		f.PinnedProjects = unpinID(f.PinnedProjects, id)
 		return s.write(f)
 	}
 	return ErrNotFound

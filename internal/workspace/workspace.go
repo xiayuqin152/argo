@@ -173,6 +173,8 @@ type file struct {
 	// Groups and PinnedWorkspaces are user-owned display choices. Version 5
 	// prevents a 1.0.11 writer from silently dropping them.
 	Groups           []ProjectGroup `json:"groups,omitempty"`
+	// statefile:discard-safe workspaces: 旧版本丢弃此字段是安全的：只是侧栏项目置顶顺序，项目与工作区记录完整保留，用户在新版重新置顶即可。
+	PinnedProjects   []string       `json:"pinnedProjects,omitempty"`
 	PinnedWorkspaces []string       `json:"pinnedWorkspaces,omitempty"`
 
 	linked    LinkedFunc // the Store's, for views

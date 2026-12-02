@@ -70,7 +70,7 @@ import { openInAppItems } from './open-in-app.js';
 import { workspaceLineage, visibleLineage } from './workspace-lineage-model.js';
 import { initWorkspaceLineage, workspaceLineageItems } from './workspace-lineage.js';
 import { orderedProjects, pinnedItems } from './project-layout-model.js';
-import { workspacePinItems } from './project-layout.js';
+import { workspacePinItems, projectPinItems, toggleProjectPin } from './project-layout.js';
 import { repoImportPanel } from './repo-import.js';
 import { externalSessionsGroup } from './external-sessions.js';
 
@@ -239,9 +239,11 @@ export function initSidebar(node, hk) {
       if (renaming === draft) { renaming = null; render(); }
     });
   }, true); // row actions stop bubbling; repaint after their click is delivered
+  const searchIme = typeof createImeGuard === 'function' ? createImeGuard() : null;
   searchEl = h('input', { type: 'search', placeholder: '筛选项目、工作区与 Agent', 'aria-label': '筛选项目、工作区与 Agent', spellcheck: 'false',
     oninput: () => { q = searchEl.value.trim(); render(); },
     onkeydown: (e) => {
+      if (searchIme?.ownsKeyDown(e)) return;
       if (e.key === 'Escape' && searchEl.value) { e.preventDefault(); e.stopPropagation(); searchEl.value = ''; q = ''; render(); }
       if (e.key === 'ArrowDown') { e.preventDefault(); rows()[0]?.focus(); }
       if (e.key === 'Enter') {
@@ -251,8 +253,19 @@ export function initSidebar(node, hk) {
         rs[enterTarget(rs.map((r) => ({ kind: r.classList.contains('agent-row') ? 'agent' : r.classList.contains('ws-row') ? 'ws' : '', nameHit: r.classList.contains('name-hit') })))]?.click();
       }
     } });
+  if (searchIme && typeof bindImeGuard === 'function') bindImeGuard(searchEl, searchIme);
   treeEl = h('div.sb-tree', { role: 'tree', 'aria-label': '项目、工作区与 Agent' });
   treeEl.addEventListener('keydown', onTreeKey);
+  treeEl.addEventListener('wheel', () => {
+    hold ||= startHold();
+    clearTimeout(holdTimer);
+    holdTimer = setTimeout(releaseHold, HOLD_IDLE);
+  }, { passive: true });
+  treeEl.addEventListener('scroll', () => {
+    if (!hold) return;
+    clearTimeout(holdTimer);
+    holdTimer = setTimeout(releaseHold, HOLD_IDLE);
+  }, { passive: true });
   // FT31-03: an Agent row of this workspace and context drags its pane into
   // the layout; the click that follows the drag's release opens nothing.
   treeEl.addEventListener('pointerdown', (e) => {
@@ -548,6 +561,95 @@ function scheduleWordTick(items) {
   const t = nextRowTick(items);
   if (t !== null) wordTimer = setTimeout(render, Math.max(1000, t - Date.now() + 50));
 }
+let lastLineageInput = null;
+let lastLineageValue = null;
+function cachedWorkspaceLineage(workspaces) {
+  if (!Array.isArray(workspaces)) return workspaceLineage(workspaces);
+  if (lastLineageInput && lastLineageInput.length === workspaces.length) {
+    let same = true;
+    for (let i = 0; i < workspaces.length; i++) {
+      const w = workspaces[i], p = lastLineageInput[i];
+      if (!w || w.id !== p.id || (w.parentId || '') !== p.parentId || (w.projectId || '') !== p.projectId) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return lastLineageValue;
+  }
+  const built = workspaceLineage(workspaces);
+  lastLineageInput = workspaces.map((w) => ({ id: w?.id, parentId: w?.parentId || '', projectId: w?.projectId || '' }));
+  lastLineageValue = built;
+  return built;
+}
+
+// Preserve sidebar scroll position across background re-renders:
+// 1) WebKit has no CSS overflow-anchor;
+// 2) inner ws-card patching mutates height before treeEl is patched, which can
+//    clamp scrollTop upward when the user is scrolled to the bottom.
+function captureTreeScroll(scroller) {
+  if (!scroller || !(scroller.scrollTop > 0)) return null;
+  const scrollTop = scroller.scrollTop;
+  const scrollHeight = scroller.scrollHeight || 0;
+  const clientHeight = scroller.clientHeight || 0;
+  const maxScroll = Math.max(0, scrollHeight - clientHeight);
+  const atBottom = clientHeight > 0 && maxScroll > 0 && (maxScroll - scrollTop <= 4);
+  if (typeof scroller.getBoundingClientRect !== 'function') {
+    return { scroller, scrollTop, atBottom, anchorId: null, anchorCard: null, top: 0 };
+  }
+  const box = scroller.getBoundingClientRect();
+  if (!box || !(box.height > 0)) {
+    return { scroller, scrollTop, atBottom, anchorId: null, anchorCard: null, top: 0 };
+  }
+  for (const child of scroller.children || []) {
+    if (typeof child.getBoundingClientRect !== 'function') continue;
+    const cr = child.getBoundingClientRect();
+    if (cr.bottom <= box.top || cr.top >= box.bottom) continue;
+    if (child.dataset?.wsCard) {
+      for (const inner of child.children || []) {
+        if (typeof inner.getBoundingClientRect !== 'function') continue;
+        const ir = inner.getBoundingClientRect();
+        if (ir.bottom > box.top && ir.top < box.bottom && inner.dataset?.id) {
+          return { scroller, scrollTop, atBottom, anchorId: inner.dataset.id, anchorCard: null, top: ir.top };
+        }
+      }
+      return { scroller, scrollTop, atBottom, anchorId: null, anchorCard: `${child.dataset.wsCardHost || ''}|${child.dataset.wsCard}`, top: cr.top };
+    }
+    if (child.dataset?.id) {
+      return { scroller, scrollTop, atBottom, anchorId: child.dataset.id, anchorCard: null, top: cr.top };
+    }
+  }
+  return { scroller, scrollTop, atBottom, anchorId: null, anchorCard: null, top: 0 };
+}
+
+function restoreTreeScroll(saved) {
+  if (!saved) return;
+  const { scroller, scrollTop, atBottom, anchorId, anchorCard, top } = saved;
+  const clientHeight = scroller.clientHeight || 0;
+  const maxScroll = Math.max(0, (scroller.scrollHeight || 0) - clientHeight);
+  if (atBottom && clientHeight > 0) {
+    if (scroller.scrollTop !== maxScroll) scroller.scrollTop = maxScroll;
+    return;
+  }
+  let node = null;
+  if (anchorId) {
+    node = scroller.querySelector(`[data-id="${CSS.escape(anchorId)}"]`);
+  } else if (anchorCard) {
+    const sep = anchorCard.indexOf('|');
+    const host = anchorCard.slice(0, sep), ws = anchorCard.slice(sep + 1);
+    for (const child of scroller.children || []) {
+      if (child.dataset?.wsCard === ws && (child.dataset?.wsCardHost || '') === host) { node = child; break; }
+    }
+  }
+  if (node && typeof node.getBoundingClientRect === 'function') {
+    const moved = node.getBoundingClientRect().top - top;
+    if (moved) scroller.scrollTop += moved;
+    return;
+  }
+  if (clientHeight > 0 && scroller.scrollTop < scrollTop) {
+    scroller.scrollTop = Math.min(scrollTop, maxScroll);
+  }
+}
+
 export function render() {
   if (!treeEl) return;
   // Never replace the row under a pressed pointer: the browser would then
@@ -556,6 +658,7 @@ export function render() {
   count('render.sidebar');
   if (renaming?.composing || renaming?.cancelOnBlur) { renameRenderPending = true; return; }
   renameRenderPending = false;
+  const savedScroll = captureTreeScroll(treeEl);
   const active = document.activeElement;
   const renameFocus = active?.matches('.ws-rename') ? { id: active.dataset.renameWs, start: active.selectionStart, end: active.selectionEnd } : null;
   const hadFocus = treeEl.contains(document.activeElement);
@@ -637,8 +740,11 @@ export function render() {
     // A terminal focus is on its way (the user just clicked an Agent row): it
     // runs only if nobody else took focus since the request, and a freshly
     // focused new row would count as someone else. Leave focus loose instead.
-    (findFocusTarget(innerFocus, treeEl) || keep)?.focus();
+    // Passive focus restoration on re-render must NEVER yank treeEl's scrollTop
+    // back to an off-screen focused row when the user has scrolled elsewhere.
+    (findFocusTarget(innerFocus, treeEl) || keep)?.focus({ preventScroll: true });
   }
+  restoreTreeScroll(savedScroll);
   if (renaming) renaming.rendering = false;
 }
 // A remote host that is not up, whose projects could not be read, or that has
@@ -682,11 +788,12 @@ function hostStatusRow({ view, cat, focused, projects }) {
 // an extra row here. Pinned descendants still indent and collapse by lineage.
 function renderPinned({ view, focused, projects, workspaces }, { multi, needle, out, activityOf, wsSigOf, liveWs }) {
   if (!focused) return;
-  const projectOf = (id) => projects.find((p) => p.id === id);
+  const projectMap = new Map(projects.map((p) => [p.id, p]));
+  const projectOf = (id) => projectMap.get(id);
   const items = pinnedItems(workspaces, app.projectLayout.pinnedWorkspaces).filter((ws) => !needle || ws.name.toLocaleLowerCase().includes(needle) || (projectOf(ws.projectId)?.name || '').toLocaleLowerCase().includes(needle));
   if (!items.length) return;
-  const shown = visibleLineage(workspaceLineage(items), collapsedWorkspaces(view.id), !!needle);
-  out.push(h('div.pinned-head', { 'aria-hidden': 'true' }, icon('pin'), h('span', '已固定'), h('span.count-pill', String(items.length))));
+  const shown = visibleLineage(cachedWorkspaceLineage(items), collapsedWorkspaces(view.id), !!needle);
+  out.push(stamp(h('div.pinned-head', { 'aria-hidden': 'true' }, icon('pin'), h('span', '已固定'), h('span.count-pill', String(items.length))), items.length));
   for (const entry of shown) {
     const ws = entry.ws, project = projectOf(ws.projectId), a = activityOf(ws);
     const status = a.waiting ? 'waiting' : a.errors ? 'error' : a.active ? 'working' : a.queued ? 'queued' : null;
@@ -758,15 +865,17 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     }
     return sig;
   };
+  const pinnedProjects = new Set(focused ? (app.projectLayout.pinnedProjects || []) : []);
   const projectSigOf = (project) => [
     project.id, project.name || '', project.path || '',
+    pinnedProjects.has(project.id),
     repoHints.get(project.id)?.repos.length ? repoHintFolders(project).length : 0,
   ];
   const liveWs = (ws) => app.workspaces.find((w) => w.id === ws.id) || ws;
   const liveProject = (project) => app.projects.find((p) => p.id === project.id) || project;
   renderPinned({ view, focused, projects, workspaces }, { multi, needle, out, activityOf, wsSigOf, liveWs });
   const pinned = new Set(focused ? app.projectLayout.pinnedWorkspaces : []);
-  const lineage = workspaceLineage(workspaces);
+  const lineage = cachedWorkspaceLineage(workspaces);
   const ownByProject = new Map(), lineageByProject = new Map();
   for (const ws of workspaces) {
     const list = ownByProject.get(ws.projectId);
@@ -776,21 +885,63 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     const list = lineageByProject.get(entry.rootProjectId);
     if (list) list.push(entry); else lineageByProject.set(entry.rootProjectId, [entry]);
   }
-  // Keep the saved display order while removing the old group layer entirely.
-  for (const project of orderedProjects(projects, focused ? app.projectLayout.groups : [])) {
+  // Keep pinned projects first, then saved display order while removing the old group layer entirely.
+  for (const project of orderedProjects(projects, focused ? app.projectLayout.groups : [], focused ? app.projectLayout.pinnedProjects : [])) {
     const ownMembers = ownByProject.get(project.id) || [];
     const members = lineageByProject.get(project.id) || [];
-    const projectHit = !!needle && project.name.toLocaleLowerCase().includes(needle);
+    const isProjectPinned = pinnedProjects.has(project.id);
+    const open = !collapsedProjects(hostID).has(project.id) || !!needle;
     const hostSig = [multi, view.kind, view.name, tagged.has(project.name.trim().toLocaleLowerCase())];
+    const renderProjectRow = (containsActive, summary) => row({
+      sig: [hostID, focused, projectSigOf(project)],
+      id: rid('project', project.id), host: multi ? hostID : null, lvl: 0, cls: 'project-row' + (containsActive ? ' contains-active' : '') + (isProjectPinned ? ' is-pinned' : ''), expanded: open,
+      label: [project.name, isProjectPinned && '已置顶', `${ownMembers.length} 个工作区`, containsActive && '包含当前工作区', summary.waiting && `${summary.waiting} 等你回答`, summary.active && `${summary.active} 运行中`, summary.errors && `${summary.errors} 出错`, summary.queued && `${summary.queued} 排队`].filter(Boolean).join('，'),
+      title: `${project.name}${isProjectPinned ? '\n已置顶项目' : ''}\n${project.path}`, onClick: () => toggleProject(project.id, hostID), onToggle: () => toggleProject(project.id, hostID),
+      kids: [h('span.project-ico', { 'aria-hidden': 'true' }, icon('folder')), h('span.nm', project.name),
+        isProjectPinned ? h('span.project-pin', { title: '已置顶项目', role: 'img', 'aria-label': '已置顶项目' }, icon('pin')) : null,
+        tagged.has(project.name.trim().toLocaleLowerCase()) ? h('span.host-tag', { title: `位于 ${view.name}` }, view.name) : null,
+        projectBadge(summary)],
+      menu: focused ? (x, y) => projectMenu(x, y, liveProject(project)) : null,
+      actions: focused ? h('div.row-actions',
+        typeof toggleProjectPin === 'function' ? h('button.icon-btn.project-pin-btn' + (isProjectPinned ? '.active' : ''), {
+          type: 'button', tabindex: '-1',
+          title: isProjectPinned ? '取消置顶项目' : '置顶项目',
+          'aria-label': `${project.name}：${isProjectPinned ? '取消置顶项目' : '置顶项目'}`,
+          onclick: (e) => { e.stopPropagation(); toggleProjectPin(liveProject(project)); },
+        }, icon('pin')) : null,
+        h('button.icon-btn.project-add', { type: 'button', tabindex: '-1', title: `新建工作区（项目菜单 ${MENU_KEY}）`, 'aria-label': `在 ${project.name} 中新建工作区`, onclick: (e) => { e.stopPropagation(); newWorkspace(project.id); } }, icon('plus')),
+        h('button.icon-btn.row-more', { type: 'button', tabindex: '-1', title: `项目操作 (${MENU_KEY})`, 'aria-label': `${project.name}：项目操作`, 'aria-haspopup': 'menu', onclick: (e) => { e.stopPropagation(); const b = e.currentTarget.getBoundingClientRect(); projectMenu(b.left, b.bottom, liveProject(project)); } }, icon('more'))) : null,
+    });
+    // Fast path for collapsed projects when no search filter is active: skip
+    // building/sorting/stringifying every descendant Workspace and Agent row.
+    if (!open && !needle) {
+      const containsActive = focused && members.some((entry) => entry.ws.id === app.wsId);
+      const summary = { waiting: 0, active: 0, errors: 0, queued: 0 };
+      for (const entry of members) {
+        const a = activityOf(entry.ws);
+        summary.waiting += a.waiting; summary.active += a.active; summary.errors += a.errors; summary.queued += a.queued;
+      }
+      const collapsedKey = !focused ? null : 'collapsed\0' + groupSig([projectSigOf(project), ownMembers.length, containsActive, summary, hostSig]);
+      const cached = collapsedKey !== null && groups.get(`${hostID}|${project.id}`);
+      if (cached && cached.key === collapsedKey) {
+        nextGroups.set(`${hostID}|${project.id}`, { key: collapsedKey, start: out.length, end: out.push(...cached.nodes) });
+        count('patch.sidebarGroupKept');
+        continue;
+      }
+      const groupStart = out.length;
+      out.push(renderProjectRow(containsActive, summary));
+      if (collapsedKey !== null) nextGroups.set(`${hostID}|${project.id}`, { key: collapsedKey, start: groupStart, end: out.length });
+      continue;
+    }
+    const projectHit = !!needle && project.name.toLocaleLowerCase().includes(needle);
     const decorated = members.map((entry) => {
       const ws = entry.ws;
       const items = focused ? holdRows(ws.id, agentItems(ws, terminalsByWs.get(ws.id) || [])) : [];
       const wsHit = !needle || ws.name.toLocaleLowerCase().includes(needle);
       const hits = needle && !projectHit && !wsHit ? items.filter((it) => matchesAgent(it, needle)) : items;
-      return { entry, ws, items, wsHit, hits };
+      return { entry, ws, items, wsHit, hits, rowMeta: null };
     });
     const matched = needle && !projectHit ? decorated.filter((d) => d.wsHit || d.hits.length) : decorated;
-    const open = !collapsedProjects(hostID).has(project.id) || !!needle;
     // Finish automatic expansion before deriving visibility or cache keys:
     // both the project and its cards must describe the state actually drawn.
     const current = focused && open && matched.find((d) => d.ws.id === app.wsId);
@@ -820,8 +971,26 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     // managed Agents without a terminal, which have no item of their own.
     for (const d of decorated) {
       const { entry, ws, items, wsHit, hits } = d;
-      d.key = !focused || renaming?.id === ws.id ? null : groupSig([needle, projectHit, navigationSig, hostSig,
-        wsSigOf(ws), pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), items.map(sidebarGroupItem), navExtraSig(items), items.map(rowCacheText), items.map((it) => [rowWord(it)?.text || '', rowAge(it), rowModel(it), subagentAgeSig(it, expandedSublists.has(sublistToggleKey(it)))]), wsHit, hits.length, collapsedWorkspaces(hostID).has(ws.id), activityOf(ws),
+      if (!focused || renaming?.id === ws.id) { d.key = null; continue; }
+      const rowMeta = new Map();
+      const groupItems = new Array(items.length);
+      const cacheTexts = new Array(items.length);
+      const itemWords = new Array(items.length);
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const gi = sidebarGroupItem(it);
+        const ct = rowCacheText(it);
+        const wd = rowWord(it);
+        const ag = rowAge(it);
+        const nx = navExtraSig([it]);
+        rowMeta.set(it, { gi, ct, wd, ag, nx });
+        groupItems[i] = gi;
+        cacheTexts[i] = ct;
+        itemWords[i] = [wd?.text || '', ag, rowModel(it), subagentAgeSig(it, expandedSublists.has(sublistToggleKey(it)))];
+      }
+      d.rowMeta = rowMeta;
+      d.key = groupSig([needle, projectHit, navigationSig, hostSig,
+        wsSigOf(ws), pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), groupItems, navExtraSig(items), cacheTexts, itemWords, wsHit, hits.length, collapsedWorkspaces(hostID).has(ws.id), activityOf(ws),
         focused && ws.id === app.wsId && !needle ? sshDrops() : null,
         // FT30-01: the row's operation badge (git status, current workspace only).
         focused && ws.id === app.wsId ? opsOf(app.git, ws.roots.map((r) => r.path)).map((x) => [x.root, opText(x.op)]) : null,
@@ -846,23 +1015,12 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     }
     const groupStart = out.length;
     const summary = members.map((entry) => activityOf(entry.ws)).reduce((a, b) => ({ waiting: a.waiting + b.waiting, active: a.active + b.active, errors: a.errors + b.errors, queued: a.queued + b.queued }), { waiting: 0, active: 0, errors: 0, queued: 0 });
-    out.push(row({
-      sig: [hostID, focused, projectSigOf(project)],
-      id: rid('project', project.id), host: multi ? hostID : null, lvl: 0, cls: 'project-row' + (containsActive ? ' contains-active' : ''), expanded: open,
-      label: [project.name, `${ownMembers.length} 个工作区`, containsActive && '包含当前工作区', summary.waiting && `${summary.waiting} 等你回答`, summary.active && `${summary.active} 运行中`, summary.errors && `${summary.errors} 出错`, summary.queued && `${summary.queued} 排队`].filter(Boolean).join('，'),
-      title: `${project.name}\n${project.path}`, onClick: () => toggleProject(project.id, hostID), onToggle: () => toggleProject(project.id, hostID),
-      kids: [h('span.project-ico', { 'aria-hidden': 'true' }, icon('folder')), h('span.nm', project.name), tagged.has(project.name.trim().toLocaleLowerCase()) ? h('span.host-tag', { title: `位于 ${view.name}` }, view.name) : null,
-        projectBadge(summary)],
-      menu: focused ? (x, y) => projectMenu(x, y, liveProject(project)) : null,
-      actions: focused ? h('div.row-actions',
-        h('button.icon-btn.project-add', { type: 'button', tabindex: '-1', title: `新建工作区（项目菜单 ${MENU_KEY}）`, 'aria-label': `在 ${project.name} 中新建工作区`, onclick: (e) => { e.stopPropagation(); newWorkspace(project.id); } }, icon('plus')),
-        h('button.icon-btn.row-more', { type: 'button', tabindex: '-1', title: `项目操作 (${MENU_KEY})`, 'aria-label': `${project.name}：项目操作`, 'aria-haspopup': 'menu', onclick: (e) => { e.stopPropagation(); const b = e.currentTarget.getBoundingClientRect(); projectMenu(b.left, b.bottom, liveProject(project)); } }, icon('more'))) : null,
-    }));
+    out.push(renderProjectRow(containsActive, summary));
     if (!open) { if (groupKey !== null) nextGroups.set(`${hostID}|${project.id}`, { key: groupKey, start: groupStart, end: out.length }); continue; }
     const hint = focused ? repoHintRow(project) : null;
     if (hint) out.push(hint);
     if (!ownMembers.length && focused) out.push(h('div.project-empty', h('button.btn.sm', { type: 'button', onclick: () => newWorkspace(project.id) }, icon('plus'), '添加工作区')));
-    for (const { entry, ws, items, wsHit, hits, key } of shown) {
+    for (const { entry, ws, items, wsHit, hits, key, rowMeta } of shown) {
       const a = activityOf(ws);
       // Focus only narrows requirement/editor navigation; an empty focus is
       // shown as one compact "add repository" action on the selected row.
@@ -929,7 +1087,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       if (agentOpen) for (const item of visible) {
         drawnItems.push(item);
         const selected = focused && (pickedAgent?.ws === ws.id || ws.id === app.wsId) && item.terminalId === currentAgent;
-        cardRows.push(agentRowEl(ws, item, 2 + entry.depth, selected, previousRows.get(`agent:${item.terminalId}`)));
+        cardRows.push(agentRowEl(ws, item, 2 + entry.depth, selected, previousRows.get(`agent:${item.terminalId}`), rowMeta?.get(item)));
         const sublist = agentSublistEl(ws, item, previousSublists.get(item.terminalId));
         if (sublist) cardRows.push(sublist);
       }
@@ -1040,8 +1198,13 @@ const SIDEBAR_MODELS = {
   'claude-sonnet-4-6': 'sonnet 4.6', 'claude-sonnet-5-5': 'sonnet 5.5',
   'claude-haiku-4-5': 'haiku 4.5',
 };
-function agentRowEl(ws, item, lvl, selected = false, previous = null) {
-  const key = groupSig([ws.id, ws.hostID || '', sidebarGroupItem(item), lvl, selected, rowCacheText(item), rowWord(item)?.text || '', rowAge(item), navExtraSig([item])]);
+function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null) {
+  const gi = pre ? pre.gi : sidebarGroupItem(item);
+  const cache = pre ? pre.ct : rowCacheText(item);
+  const word = pre ? pre.wd : rowWord(item);
+  const age = pre ? pre.ag : rowAge(item);
+  const nx = pre ? pre.nx : navExtraSig([item]);
+  const key = groupSig([ws.id, ws.hostID || '', gi, lvl, selected, cache, word?.text || '', age, nx]);
   if (key !== null && previous?._sidebarKey === key) { count('patch.sidebarAgentKept'); return previous; }
   const title = agentTitle(item);
   const parts = titleParts(title);
@@ -1062,12 +1225,9 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null) {
   const run = runningWorkflows(managed ? item.agent?.workflows : item.workflows)[0] || null;
   const bgCount = managed ? (item.agent?.backgroundCommands || 0) : (item.backgroundCommands || 0);
   const tag = item.nameTag || '';
-  const word = rowWord(item);
-  const cache = rowCacheText(item);
   const model = item.model || '';
   const modelText = Object.hasOwn(SIDEBAR_MODELS, model) ? SIDEBAR_MODELS[model] : model || 'unknown';
   const engine = cliLabel(item.engine || item.profile) || 'Agent';
-  const age = rowAge(item);
   const plan = planOf({ plan: item.agent?.plan });
   const lead = leadBadge(item.agent);
   const workers = lead ? workerCounts(item.agent) : null;
@@ -1385,6 +1545,7 @@ async function copy(text, done = '已复制路径') {
 function projectMenu(x, y, p) {
   const members = app.workspaces.filter((w) => w.projectId === p.id).length;
   const empty = !members;
+  const pins = typeof projectPinItems === 'function' ? projectPinItems(p) : [];
   contextMenu(x, y, [
     { header: p.name },
     { label: '新建工作区…', icon: 'plus', onClick: () => newWorkspace(p.id) },
@@ -1392,6 +1553,7 @@ function projectMenu(x, y, p) {
     { label: '编辑项目…', icon: 'edit', onClick: () => editProject(p) },
     { label: collapsedProjects().has(p.id) ? '展开项目' : '折叠项目', icon: 'chevron', onClick: () => toggleProject(p.id) },
     { label: '复制默认路径', icon: 'copy', onClick: () => copy(p.path) },
+    ...(pins.length ? ['-', ...pins] : []),
     '-',
     // ST-18: a disabled entry says why.
     { label: '删除空项目…', icon: 'trash', danger: true, disabled: !empty, title: empty ? undefined : `先删除项目里的 ${members} 个工作区`, sub: empty ? undefined : `${members} 个工作区`, onClick: async () => {
@@ -1586,7 +1748,7 @@ export async function openActivities(ws) {
       list.append(entry);
     }
     if (!unique.length) list.append(h('div.none', '当前没有活动会话'));
-    if (focus) [...list.children].find(e => e.dataset.run === focus.run)?.querySelectorAll('button, a, [role="button"]')[focus.index]?.focus();
+    if (focus) [...list.children].find(e => e.dataset.run === focus.run)?.querySelectorAll('button, a, [role="button"]')[focus.index]?.focus({ preventScroll: true });
   };
   const body = h('div', controls, list, h('button.btn.sm', { type: 'button', onclick: () => { ctl.close(null); bus.emit('run', 'overview'); } }, '查看所有 Agent'));
   paint();
@@ -1702,8 +1864,11 @@ export async function openDirectories(ws, { retired = false } = {}) {
   };
   // A picker: 「显示已退役任务」 and the filter only steer the list, so closing
   // it never asks 「放弃已填的内容？」 (FT54-01).
+  const dirIme = typeof createImeGuard === 'function' ? createImeGuard() : null;
+  const unbindDirIme = dirIme && typeof bindImeGuard === 'function' ? bindImeGuard(input, dirIme) : () => {};
   const body = h('div', { dataset: { draft: 'off' } }, head, ...(emptyFocus ? [] : [h('label.directory-retired', history, ' 显示已退役任务'), input]), list);
   body.addEventListener('keydown', (e) => {
+    if (dirIme?.ownsKeyDown(e)) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       const opts = $$('.directory-option', list), i = opts.indexOf(document.activeElement);
       const next = e.key === 'ArrowDown' ? opts[Math.min(i + 1, opts.length - 1)] : i <= 0 ? (emptyFocus ? null : input) : opts[i - 1];
@@ -1717,7 +1882,7 @@ export async function openDirectories(ws, { retired = false } = {}) {
   const offNotes = bus.on('self-notes', paint); // a task note's mark (FT44-04)
   try {
     await modal({ title: `选择工作目录 · ${ws.name}`, body, buttons: [{ label: '关闭', value: null }], init: (c) => { ctl = c; } });
-  } finally { offUpdated(); offNotes(); }
+  } finally { unbindDirIme?.(); offUpdated(); offNotes(); }
 }
 
 // Persist one workspace's focused Project directories. Other workspaces keep

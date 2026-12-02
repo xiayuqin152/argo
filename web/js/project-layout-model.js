@@ -1,8 +1,12 @@
-// Legacy group/member order is the existing user display order. Read it as a
-// flat project list; collapsed groups never hide projects and no state is written.
-export function orderedProjects(projects = [], groups = []) {
+// Pinned projects appear first in their saved pin order; remaining projects
+// follow legacy group/member display order and then catalog order.
+export function orderedProjects(projects = [], groups = [], pinnedProjects = []) {
   const byID = new Map(projects.map((p) => [p.id, p]));
   const claimed = new Set(), seenGroups = new Set(), ordered = [];
+  for (const id of pinnedProjects || []) {
+    const project = byID.get(id);
+    if (project && !claimed.has(id)) { claimed.add(id); ordered.push(project); }
+  }
   for (const group of groups || []) {
     if (!group || !group.id || seenGroups.has(group.id)) continue;
     seenGroups.add(group.id);

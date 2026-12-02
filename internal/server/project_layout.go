@@ -108,3 +108,24 @@ func (s *Server) setWorkspacePinned(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, layout)
 }
+
+func (s *Server) setProjectPinned(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Pinned   *bool  `json:"pinned"`
+		BeforeID string `json:"beforeId"`
+	}
+	if err := decodeStrict(r, 1<<20, &body); err != nil {
+		fail(w, err)
+		return
+	}
+	if body.Pinned == nil {
+		fail(w, invalid("需要 pinned"))
+		return
+	}
+	layout, err := s.WS.SetProjectPinned(r.PathValue("id"), *body.Pinned, body.BeforeID)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, layout)
+}

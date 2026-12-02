@@ -23,6 +23,7 @@ import { askText, unmanagedAgents } from '../../js/manual-agents.js';
 import { captureFocusTarget, findFocusTarget } from '../../js/focus.js';
 import { sparseRoots, sparseLabel, sparseTitle } from '../../js/sparse-model.js';
 import { hasDetails, detailsText } from '../../js/workspace-notes-model.js';
+import { createImeGuard, bindImeGuard } from '../../js/ime.js';
 import { createDOM } from './support/overlay-dom.mjs';
 
 const read = name => fs.readFileSync(new URL(`../../js/${name}`, import.meta.url), 'utf8');
@@ -86,6 +87,9 @@ function page({ workspaces = 4, sessions = 6 } = {}) {
     workspaceLineage, visibleLineage, orderedProjects, pinnedItems, leadBadge, workerCounts,
     cliIcon, CLI_BRAND_PATHS, statusShape, startClock, cacheSoonText, riskyTip, terminalContinueText, earlyEnd, endReason,
     askText, unmanagedAgents, captureFocusTarget, findFocusTarget,
+    createImeGuard, bindImeGuard,
+    toggleProjectPin: (proj) => { calls.push(['pin-project', proj.id]); },
+    projectPinItems: (proj) => [{ label: '置顶项目', onClick: () => calls.push(['menu-pin-project', proj.id]) }],
     count: key => { counts[key] = (counts[key] || 0) + 1; },
     hydratePageState: noop, mirrorWrite: noop, deferRender: () => false,
     setTimeout: (fn, ms) => { const id = ++nextTimer; timers.set(id, { fn, ms }); return id; }, clearTimeout: id => timers.delete(id),
@@ -107,8 +111,8 @@ function page({ workspaces = 4, sessions = 6 } = {}) {
   vm.runInContext(script(read('util.js')) + '\n' + script(statusSource) + '\n' + script(read('sidebar.js')) + `
     this.fixture = {
       init: () => { const node = h('aside'); document.body.append(node); initSidebar(node, { pick: (...args) => calls.push(args) }); },
-      render, getTree: () => treeEl, bus,
-      collapse: id => toggleWorkspace(id), setQuery: value => { q = value; render(); },
+      render, getTree: () => treeEl, getSearch: () => searchEl, bus,
+      collapse: id => toggleWorkspace(id), toggleProj: id => toggleProject(id), setQuery: value => { q = value; render(); },
       terminals: rows => agentTerminalCache.set('all', rows),
     };
   `, Object.assign(context, { calls }), { filename: 'sidebar-render.fixture.js' });
@@ -296,4 +300,78 @@ test('workspace and project sigs stay valid JSON and orphan unmanaged terminals 
   p.terminals([{ id: 'orphan-1', ws: '', alive: true, unmanaged: { engine: 'codex', state: 'waiting', unread: true } }]);
   p.render();
   assert.match(p.card('w0').querySelector('.ws-row').getAttribute('aria-label'), /1 等你回答/);
+});
+
+test('scrolled-to-bottom sidebar does not jump back up when an off-screen focused row is replaced', () => {
+  const p = page({ workspaces: 6, sessions: 3 });
+  const tree = p.getTree();
+  tree.clientHeight = 200;
+  tree.scrollHeight = 900;
+  tree.scrollTop = 700; // scrolled all the way to the bottom
+  const topRow = p.row('term-0-0');
+  const focusOpts = [];
+  const origFocus = topRow.constructor.prototype.focus;
+  topRow.constructor.prototype.focus = function (opts) {
+    focusOpts.push(opts);
+    // Simulate real browser behavior: bare focus() without preventScroll scrolls back to top (0).
+    if (!opts?.preventScroll && tree.contains(this)) tree.scrollTop = 0;
+    return origFocus.call(this, opts);
+  };
+  try {
+    topRow.focus({ preventScroll: true });
+    focusOpts.length = 0;
+    // Simulate transient scrollHeight clamp during DOM replacement while replacing the focused top row.
+    p.app.agentsByWs.get('w0')[0] = { ...p.app.agentsByWs.get('w0')[0], run: 'run-0-0-next', state: 'waiting' };
+    tree.scrollTop = 640; // simulate browser clamping scrollTop if height dipped mid-patch, starting from 700 before render
+    tree.scrollTop = 700;
+    p.render();
+    assert.equal(tree.scrollTop, 700, 'scrollTop stays pinned at bottom after background re-render');
+    assert.ok(focusOpts.length >= 1 && focusOpts.every((o) => o?.preventScroll === true),
+      `passive focus restore must pass preventScroll:true, got ${JSON.stringify(focusOpts)}`);
+  } finally {
+    topRow.constructor.prototype.focus = origFocus;
+  }
+});
+
+test('pinned projects render at top with pin indicator, quick toggle button and collapsed fast-path cache', () => {
+  const p = page({ workspaces: 2, sessions: 2 });
+  p.app.projects = [
+    { id: 'p', name: 'Alpha', path: '/alpha' },
+    { id: 'p2', name: 'Beta', path: '/beta' },
+    { id: 'p3', name: 'Gamma', path: '/gamma' },
+  ];
+  p.app.workspaces.push({ id: 'w-beta', projectId: 'p2', name: 'Beta WS', path: '/beta/w', roots: [] });
+  p.app.workspaces.push({ id: 'w-gamma', projectId: 'p3', name: 'Gamma WS', path: '/gamma/w', roots: [] });
+  p.app.projectLayout = { groups: [], pinnedProjects: ['p3'], pinnedWorkspaces: [] };
+  p.render();
+  const projRows = p.getTree().querySelectorAll('.project-row');
+  assert.deepEqual(projRows.map((r) => r.dataset.id), ['project:p3', 'project:p', 'project:p2']);
+  assert.ok(projRows[0].classList.contains('is-pinned'));
+  assert.ok(projRows[0].querySelector('.project-pin'));
+  assert.equal(projRows[1].querySelector('.project-pin'), null);
+  projRows[1].querySelector('.project-pin-btn').click();
+  assert.deepEqual(p.calls.at(-1), ['pin-project', 'p']);
+
+  // Collapse p2 and verify repeated renders hit collapsed fast-path with 0 element creations.
+  p.toggleProj('p2');
+  p.reset();
+  p.render();
+  assert.equal(p.created, 0);
+  assert.ok((p.counts['patch.sidebarGroupKept'] || 0) >= 3);
+});
+
+test('sidebar filter input guards CJK IME composition keys from hijacking focus or clearing query', () => {
+  const p = page({ workspaces: 2, sessions: 1 });
+  const search = p.getSearch();
+  search.focus();
+  search.value = '测试';
+  p.dispatch(search, 'input');
+  p.dispatch(search, 'compositionstart');
+  const enterEv = p.dispatch(search, 'keydown', { key: 'Enter', isComposing: true, keyCode: 229 });
+  assert.equal(enterEv.defaultPrevented, false);
+  assert.equal(p.calls.length, 0, 'IME Enter must not click first row');
+  const escEv = p.dispatch(search, 'keydown', { key: 'Escape', isComposing: true, keyCode: 229 });
+  assert.equal(escEv.defaultPrevented, false);
+  assert.equal(search.value, '测试', 'IME Escape must not wipe filter input');
+  p.dispatch(search, 'compositionend');
 });

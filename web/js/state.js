@@ -79,7 +79,7 @@ const settingsValue = { ...DEFAULT_SETTINGS, ...savedSettings };
 export const app = {
   projects: [],
   workspaces: [],
-  projectLayout: { groups: [], pinnedWorkspaces: [] },
+  projectLayout: { groups: [], pinnedProjects: [], pinnedWorkspaces: [] },
   // The focused workspace is {host, wsId}. The host is the one host-client
   // focus; projects/workspaces/terms/agents below always belong to it.
   get hostId() { return activeHostID(); },

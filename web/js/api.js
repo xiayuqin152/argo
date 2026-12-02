@@ -471,6 +471,7 @@ export function createApi(hostClient) {
   perfDiag: (report) => req('POST', '/api/diag/perf', report), // 性能诊断 (perfdiag.js)
   projects: () => req('GET', '/api/projects'),
   projectLayout: () => req('GET', '/api/project-layout'),
+  setProjectPinned: (id, pinned, beforeId = '') => req('PUT', `/api/projects/${enc(id)}/pin`, { pinned, beforeId }),
   setWorkspacePinned: (id, pinned, beforeId = '') => req('PUT', `/api/workspaces/${enc(id)}/pin`, { pinned, beforeId }),
   createProject: (body) => req('POST', '/api/projects', body),
   importRepositories: (body) => req('POST', '/api/projects/import', body),

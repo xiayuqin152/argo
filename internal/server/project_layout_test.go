@@ -43,6 +43,15 @@ func TestProjectLayoutHTTPGroupsPinsAndValidation(t *testing.T) {
 	if layout.Groups[0].ID != g2 || layout.Groups[1].ID != g1 {
 		t.Fatalf("order: %+v", layout)
 	}
+	layoutCall(http.MethodPut, "/api/projects/"+second.ProjectID+"/pin", map[string]any{"pinned": true})
+	layoutCall(http.MethodPut, "/api/projects/"+first.ProjectID+"/pin", map[string]any{"pinned": true, "beforeId": second.ProjectID})
+	if !reflect.DeepEqual(layout.PinnedProjects, []string{first.ProjectID, second.ProjectID}) {
+		t.Fatalf("project pins: %+v", layout)
+	}
+	layoutCall(http.MethodPut, "/api/projects/"+second.ProjectID+"/pin", map[string]any{"pinned": false})
+	if !reflect.DeepEqual(layout.PinnedProjects, []string{first.ProjectID}) {
+		t.Fatalf("project unpin: %+v", layout)
+	}
 	layoutCall(http.MethodPut, "/api/workspaces/"+second.ID+"/pin", map[string]any{"pinned": true})
 	layoutCall(http.MethodPut, "/api/workspaces/"+first.ID+"/pin", map[string]any{"pinned": true})
 	layoutCall(http.MethodPut, "/api/workspaces/"+first.ID+"/pin", map[string]any{"pinned": true, "beforeId": second.ID})
@@ -70,6 +79,8 @@ func TestProjectLayoutHTTPGroupsPinsAndValidation(t *testing.T) {
 		{http.MethodPost, "/api/project-groups", map[string]any{"name": "bad", "path": "/outside"}, http.StatusBadRequest},
 		{http.MethodPut, "/api/project-groups/order", map[string]any{"ids": []string{g1, g1}}, http.StatusBadRequest},
 		{http.MethodPut, "/api/projects/missing/group", map[string]any{"groupId": g1}, http.StatusNotFound},
+		{http.MethodPut, "/api/projects/missing/pin", map[string]any{"pinned": true}, http.StatusNotFound},
+		{http.MethodPut, "/api/projects/" + first.ProjectID + "/pin", map[string]any{}, http.StatusBadRequest},
 		{http.MethodPut, "/api/workspaces/" + first.ID + "/pin", map[string]any{}, http.StatusBadRequest},
 		{http.MethodPut, "/api/workspaces/" + first.ID + "/pin", map[string]any{"pinned": true, "roots": []string{"/outside"}}, http.StatusBadRequest},
 	} {

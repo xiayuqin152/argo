@@ -58,6 +58,7 @@ func (s *Server) registerWorkspaceRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/project-groups/{id}", s.updateProjectGroup)
 	mux.HandleFunc("DELETE /api/project-groups/{id}", s.deleteProjectGroup)
 	mux.HandleFunc("PUT /api/projects/{id}/group", s.setProjectGroup)
+	mux.HandleFunc("PUT /api/projects/{id}/pin", s.setProjectPinned)
 	mux.HandleFunc("PUT /api/workspaces/{id}/pin", s.setWorkspacePinned)
 	mux.HandleFunc("POST /api/projects", s.createProject)
 	mux.HandleFunc("POST /api/projects/import", s.importRepositories)
