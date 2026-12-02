@@ -298,12 +298,7 @@ func (t *taskMember) refreshContents(ctx context.Context, id, parent string, det
 		t.settledStamp = ""
 		t.settledDetail = false
 	}
-	// Skip the pre-lock meta.json stat when we already hold a cached ended
-	// state: the locked pass below revalidates meta.json under the generation
-	// lock in a single stat (avoiding double-statting ended tasks while
-	// preserving generation-lock synchronization for detail reads).
-	skippedPreLock := t.stamp != "" && t.meta.Ended()
-	if !skippedPreLock && (!t.readOnly || t.stamp == "") {
+	if !t.readOnly || t.stamp == "" {
 		if err := t.readMeta(id, path); err != nil {
 			return err
 		}

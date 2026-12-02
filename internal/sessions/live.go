@@ -722,6 +722,15 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 		l.mu.Unlock()
 		locked = false
 	}
+	var cold []touchTask
+	coldDone := 0
+	// Register cold cleanup before defer unlock() so unlock runs first (LIFO)
+	// and l.mu is never held when finishTouch acquires it.
+	defer func() {
+		for _, pending := range cold[coldDone:] {
+			l.finishTouch(pending, Session{}, false, false)
+		}
+	}()
 	defer unlock()
 	for _, home := range claudeHomes {
 		entries, bad := readClaudeRegistry(home, l.registry, registryNow, l.turn)
@@ -751,7 +760,6 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 		}
 	}
 
-	var cold []touchTask
 	type hostTask struct {
 		row        int
 		proc       procid.Info
@@ -966,7 +974,7 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 	if len(publish) > 0 && publish[0] != nil {
 		publish[0](cloneExternalReport(rep))
 	}
-	for i, task := range cold {
+	for _, task := range cold {
 		s, ok, err := ix.Touch(ctx, task.engine, task.home, task.path)
 		if err == nil {
 			err = ctx.Err()
@@ -975,12 +983,10 @@ func (l *Live) External(ctx context.Context, owned []providers.ArgoSession, now 
 			err = l.ctx.Err()
 		}
 		if err != nil {
-			for _, pending := range cold[i:] {
-				l.finishTouch(pending, Session{}, false, false)
-			}
 			return rep, err
 		}
 		l.finishTouch(task, s, ok, true)
+		coldDone++
 		if ok && s.ID == task.id {
 			for row := range rep.Sessions {
 				if e := &rep.Sessions[row]; e.Engine == task.engine && e.ID == task.id {

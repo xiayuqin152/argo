@@ -1081,7 +1081,9 @@ type hookAgentFold struct {
 	latestCwd          string
 	compactingSet      bool
 	compacting         bool
+	latestPlanCallSet  bool
 	latestPlanCall     string
+	latestSettleTools  time.Time
 	closedCalls        map[string]struct{}
 	latestAskToolClose time.Time
 	failureEntries     []model.Entry
@@ -1102,6 +1104,12 @@ func (f *hookAgentFold) noteActive(at time.Time) {
 func (f *hookAgentFold) noteToolSeen(at time.Time) {
 	if at.After(f.latestToolSeen) {
 		f.latestToolSeen = at
+	}
+}
+
+func (f *hookAgentFold) noteSettleTools(at time.Time) {
+	if at.After(f.latestSettleTools) {
+		f.latestSettleTools = at
 	}
 }
 
@@ -1128,6 +1136,17 @@ func cloneRecache(r *HookRecache, at time.Time) *model.Recache {
 	return &model.Recache{At: at, Idle: r.Idle, Tokens: r.Tokens, Expired: r.Expired, USD: r.USD}
 }
 
+// hookSegment holds compacted fold state and uncompacted tail events between
+// SessionEnd / loom:interrupted barriers so replay preserves strict chronology.
+type hookSegment struct {
+	fold         map[string]*hookAgentFold
+	foldOrder    []string
+	clearedAt    map[string]time.Time
+	hasLeadStart bool
+	leadRecache  *model.Recache
+	tail         []HookEvent
+}
+
 // hookLog is the run's hook events read so far; each poll decodes only the
 // events appended since the previous one.
 type hookLog struct {
@@ -1143,17 +1162,15 @@ type hookLog struct {
 	latestEnd         time.Time
 	lastNonLoomHookAt time.Time
 
-	// Compacted replay state: O(A + active_tail) per poll with exact equivalence
-	// to replaying h.events. Falls back to h.events if out-of-order timestamps arrive.
+	// Compacted replay state: O(S + A + active_tail) per poll with exact equivalence
+	// to replaying h.events. Each SessionEnd/interruptedEvent seals the current
+	// segment into sealed so post-barrier folds never run before pre-barrier tails.
+	// Falls back to h.events if out-of-order timestamps arrive.
 	lastReceived    time.Time
 	replayUnordered bool
-	fold            map[string]*hookAgentFold
-	foldOrder       []string
-	clearedAt       map[string]time.Time
-	hasLeadStart    bool
-	leadRecache     *model.Recache
-	tail          []HookEvent
-	tailStart     int // index in tail right after the last SessionEnd/interruptedEvent (0 if none)
+	sealed          []hookSegment
+	sealedSubagents map[string]bool
+	hookSegment
 }
 
 func (h *hookLog) reset(path string) {
@@ -1229,32 +1246,30 @@ func isHookActiveEvent(e HookEvent) bool {
 	return false
 }
 
-func (h *hookLog) foldOneEvent(f *hookAgentFold, e HookEvent, foldCompacting bool) {
+func (h *hookLog) foldOneEvent(f *hookAgentFold, e HookEvent) {
 	f.noteHook(e.Received)
 	switch e.Event {
 	case "UserPromptSubmit", "PreToolUse", hookActiveMarker, "SubagentStart":
 		f.noteActive(e.Received)
+		if e.Event == "UserPromptSubmit" {
+			f.noteSettleTools(e.Received)
+		}
 		if e.Event == "PreToolUse" && e.Tool == "ExitPlanMode" {
+			f.latestPlanCallSet = true
 			f.latestPlanCall = e.ToolUseID
 		}
 	case "PostToolUse", "PostToolUseFailure", "PermissionDenied":
 		f.noteToolSeen(e.Received)
 		f.closeCall(e.ToolUseID, e.Tool, e.Received)
 	case "PreCompact":
-		if foldCompacting {
-			f.compactingSet = true
-			f.compacting = true
-		}
+		f.compactingSet = true
+		f.compacting = true
 	case "PostCompact", "Stop":
-		if foldCompacting {
-			f.compactingSet = true
-			f.compacting = false
-		}
+		f.compactingSet = true
+		f.compacting = false
 	case "StopFailure":
-		if foldCompacting {
-			f.compactingSet = true
-			f.compacting = false
-		}
+		f.compactingSet = true
+		f.compacting = false
 		f.addFailureEntry(e)
 	case "CwdChanged":
 		if e.NewCwd != "" && filepath.IsAbs(e.NewCwd) {
@@ -1274,10 +1289,10 @@ func (h *hookLog) foldOneEvent(f *hookAgentFold, e HookEvent, foldCompacting boo
 	}
 }
 
-func (h *hookLog) dropEarlierActiveMarkers(key string, start, end int) int {
-	// Drop earlier hookActiveMarker events for key in h.tail[start:end] if no
+func (h *hookLog) dropEarlierActiveMarkers(key string, end int) int {
+	// Drop earlier hookActiveMarker events for key in h.tail[:end] if no
 	// status barrier or ask producer for key occurred after them before end.
-	for i := end - 1; i >= start; i-- {
+	for i := end - 1; i >= 0; i-- {
 		ev := h.tail[i]
 		if ev.AgentID != key {
 			continue
@@ -1336,9 +1351,7 @@ func (h *hookLog) appendEvent(e HookEvent) {
 
 func (h *hookLog) appendCompact(e HookEvent) {
 	k := e.AgentID
-	start := h.tailStart
-	hasGlobal := start > 0
-	ready := k == "" || (h.fold[k] != nil && h.fold[k].subagentStarted)
+	ready := k == "" || h.sealedSubagents[k] || (h.fold[k] != nil && h.fold[k].subagentStarted)
 
 	if isHookNoOp(e) {
 		if ready {
@@ -1352,7 +1365,24 @@ func (h *hookLog) appendCompact(e HookEvent) {
 	switch e.Event {
 	case "SessionEnd", interruptedEvent:
 		h.tail = append(h.tail, e)
-		h.tailStart = len(h.tail)
+		for key, f := range h.fold {
+			if key != "" && f.subagentStarted {
+				if h.sealedSubagents == nil {
+					h.sealedSubagents = map[string]bool{}
+				}
+				h.sealedSubagents[key] = true
+			}
+		}
+		for _, ev := range h.tail {
+			if ev.Event == "SubagentStart" && ev.AgentID != "" {
+				if h.sealedSubagents == nil {
+					h.sealedSubagents = map[string]bool{}
+				}
+				h.sealedSubagents[ev.AgentID] = true
+			}
+		}
+		h.sealed = append(h.sealed, h.hookSegment)
+		h.hookSegment = hookSegment{}
 		return
 
 	case "CwdChanged":
@@ -1366,7 +1396,7 @@ func (h *hookLog) appendCompact(e HookEvent) {
 		}
 
 	case "SubagentStart":
-		if k != "" && !ready && !hasGlobal {
+		if k != "" && !ready {
 			seenEarlier := false
 			for _, ev := range h.tail {
 				if ev.AgentID == k {
@@ -1388,28 +1418,14 @@ func (h *hookLog) appendCompact(e HookEvent) {
 	case "UserPromptSubmit":
 		if ready {
 			f := h.agentFold(k)
-			foldCompacting := !hasGlobal
-			var lastPreCompact *HookEvent
-			out := h.tail[:start]
-			for i := start; i < len(h.tail); i++ {
+			out := h.tail[:0]
+			for i := 0; i < len(h.tail); i++ {
 				ev := h.tail[i]
 				if ev.AgentID != k {
 					out = append(out, ev)
 					continue
 				}
-				if !foldCompacting {
-					switch ev.Event {
-					case "PreCompact":
-						cp := ev
-						lastPreCompact = &cp
-					case "PostCompact", "Stop", "StopFailure":
-						lastPreCompact = nil
-					}
-				}
-				h.foldOneEvent(f, ev, foldCompacting)
-			}
-			if lastPreCompact != nil {
-				out = append(out, *lastPreCompact)
+				h.foldOneEvent(f, ev)
 			}
 			h.tail = append(out, e)
 			if len(f.closedCalls) > 4096 {
@@ -1421,7 +1437,7 @@ func (h *hookLog) appendCompact(e HookEvent) {
 	case "PreToolUse":
 		if ready {
 			if e.Tool != "AskUserQuestion" {
-				h.dropEarlierActiveMarkers(k, start, len(h.tail))
+				h.dropEarlierActiveMarkers(k, len(h.tail))
 			}
 			h.tail = append(h.tail, e)
 			return
@@ -1434,7 +1450,9 @@ func (h *hookLog) appendCompact(e HookEvent) {
 			hasAsk := false
 			hasBarrierAfter := false
 			hasActiveAfter := false
-			for i := start; i < len(h.tail); i++ {
+			sawExitPlan := false
+			hasEarlierExitPlan := false
+			for i := 0; i < len(h.tail); i++ {
 				ev := h.tail[i]
 				if ev.AgentID != k {
 					continue
@@ -1448,8 +1466,12 @@ func (h *hookLog) appendCompact(e HookEvent) {
 						preIdx = i
 						hasBarrierAfter = false
 						hasActiveAfter = false
+						hasEarlierExitPlan = sawExitPlan
 					} else if preIdx >= 0 {
 						hasActiveAfter = true
+					}
+					if ev.Tool == "ExitPlanMode" {
+						sawExitPlan = true
 					}
 				} else if preIdx >= 0 {
 					if isHookStatusBarrier(ev) {
@@ -1460,7 +1482,7 @@ func (h *hookLog) appendCompact(e HookEvent) {
 					}
 				}
 			}
-			if preIdx >= 0 && openCount < 32 && !hasAsk && !hasBarrierAfter && h.tail[preIdx].Tool != "AskUserQuestion" {
+			if preIdx >= 0 && openCount < 32 && !hasAsk && !hasBarrierAfter && h.tail[preIdx].Tool != "AskUserQuestion" && (h.tail[preIdx].Tool != "ExitPlanMode" || !hasEarlierExitPlan) {
 				pre := h.tail[preIdx]
 				f := h.agentFold(k)
 				f.noteActive(pre.Received)
@@ -1468,13 +1490,14 @@ func (h *hookLog) appendCompact(e HookEvent) {
 				f.noteToolSeen(e.Received)
 				f.closeCall(e.ToolUseID, pre.Tool, e.Received)
 				if pre.Tool == "ExitPlanMode" {
+					f.latestPlanCallSet = true
 					f.latestPlanCall = pre.ToolUseID
 				}
 				if hasActiveAfter {
 					h.tail = append(h.tail[:preIdx], h.tail[preIdx+1:]...)
 				} else {
 					h.tail[preIdx] = HookEvent{Event: hookActiveMarker, AgentID: k, Received: pre.Received}
-					h.dropEarlierActiveMarkers(k, start, preIdx)
+					h.dropEarlierActiveMarkers(k, preIdx)
 				}
 				return
 			}
@@ -1484,7 +1507,7 @@ func (h *hookLog) appendCompact(e HookEvent) {
 		if ready {
 			lastActIdx := -1
 			hasFailureAfterAct := false
-			for i := start; i < len(h.tail); i++ {
+			for i := 0; i < len(h.tail); i++ {
 				ev := h.tail[i]
 				if ev.AgentID != k {
 					continue
@@ -1497,16 +1520,16 @@ func (h *hookLog) appendCompact(e HookEvent) {
 				}
 			}
 			foldEnd := -1
-			if lastActIdx >= start && !hasFailureAfterAct {
+			if lastActIdx >= 0 && !hasFailureAfterAct {
 				foldEnd = lastActIdx
 			} else if lastActIdx < 0 && !hasFailureAfterAct {
 				foldEnd = len(h.tail)
 			}
-			if foldEnd > start {
-				// Only fold when no unclosed PreToolUse for k sits in [start:foldEnd).
+			if foldEnd > 0 {
+				// Only fold when no unclosed PreToolUse for k sits in [:foldEnd).
 				openPre := map[string]bool{}
 				unclosed := false
-				for i := start; i < foldEnd; i++ {
+				for i := 0; i < foldEnd; i++ {
 					ev := h.tail[i]
 					if ev.AgentID != k {
 						continue
@@ -1526,30 +1549,14 @@ func (h *hookLog) appendCompact(e HookEvent) {
 				}
 				if !unclosed && len(openPre) == 0 {
 					f := h.agentFold(k)
-					// Stop itself clears Compacting; SubagentStop does not, so keep
-					// any active PreCompact after a global event intact.
-					foldCompacting := !hasGlobal || e.Event == "Stop"
-					var lastPreCompact *HookEvent
-					out := h.tail[:start]
-					for i := start; i < foldEnd; i++ {
+					out := h.tail[:0]
+					for i := 0; i < foldEnd; i++ {
 						ev := h.tail[i]
 						if ev.AgentID != k {
 							out = append(out, ev)
 							continue
 						}
-						if !foldCompacting {
-							switch ev.Event {
-							case "PreCompact":
-								cp := ev
-								lastPreCompact = &cp
-							case "PostCompact", "Stop", "StopFailure":
-								lastPreCompact = nil
-							}
-						}
-						h.foldOneEvent(f, ev, foldCompacting)
-					}
-					if lastPreCompact != nil {
-						out = append(out, *lastPreCompact)
+						h.foldOneEvent(f, ev)
 					}
 					out = append(out, h.tail[foldEnd:]...)
 					h.tail = append(out, e)
@@ -1562,7 +1569,7 @@ func (h *hookLog) appendCompact(e HookEvent) {
 		if ready {
 			openPre := map[string]bool{}
 			unclosed := false
-			for i := start; i < len(h.tail); i++ {
+			for i := 0; i < len(h.tail); i++ {
 				ev := h.tail[i]
 				if ev.AgentID != k {
 					continue
@@ -1582,14 +1589,14 @@ func (h *hookLog) appendCompact(e HookEvent) {
 			}
 			if !unclosed && len(openPre) == 0 {
 				f := h.agentFold(k)
-				out := h.tail[:start]
-				for i := start; i < len(h.tail); i++ {
+				out := h.tail[:0]
+				for i := 0; i < len(h.tail); i++ {
 					ev := h.tail[i]
 					if ev.AgentID != k {
 						out = append(out, ev)
 						continue
 					}
-					h.foldOneEvent(f, ev, true)
+					h.foldOneEvent(f, ev)
 				}
 				h.tail = append(out, e)
 				return
@@ -1711,24 +1718,22 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 	planCalls := map[string]string{}
 	current := BindExplicit(m).SessionID
 
-	replayEvents := h.events
-	if !h.replayUnordered {
-		replayEvents = h.tail
+	applyFold := func(seg *hookSegment) {
 		if current != "" {
-			if at, ok := h.clearedAt[current]; ok {
+			if at, ok := seg.clearedAt[current]; ok {
 				s.Cleared = at
 			}
 		}
-		if h.hasLeadStart {
-			if h.leadRecache != nil {
-				cp := *h.leadRecache
+		if seg.hasLeadStart {
+			if seg.leadRecache != nil {
+				cp := *seg.leadRecache
 				s.Agents[0].Usage.Recache = &cp
 			} else {
 				s.Agents[0].Usage.Recache = nil
 			}
 		}
-		for _, key := range h.foldOrder {
-			f := h.fold[key]
+		for _, key := range seg.foldOrder {
+			f := seg.fold[key]
 			target := lookupAgent(key)
 			if target == nil && key != "" && f.subagentStarted {
 				s.Agents = append(s.Agents, model.Agent{ID: key, ParentID: s.Agents[0].ID, Name: f.subagentType, Kind: f.subagentType})
@@ -1754,8 +1759,11 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 			if f.compactingSet {
 				target.Compacting = f.compacting
 			}
-			if f.latestPlanCall != "" {
+			if f.latestPlanCallSet {
 				planCalls[key] = f.latestPlanCall
+			}
+			if !f.latestSettleTools.IsZero() {
+				target.SettleTools(f.latestSettleTools)
 			}
 			if len(f.closedCalls) > 0 && len(target.Open) > 0 {
 				n := 0
@@ -1795,291 +1803,303 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 		}
 	}
 
-	for _, e := range replayEvents {
-		root := &s.Agents[0]
-		target := lookupAgent(e.AgentID)
-		if target != nil {
-			target.NoteHook(e.Received)
-		}
-		switch e.Event {
-		case hookActiveMarker:
+	replayTail := func(events []HookEvent) {
+		for _, e := range events {
+			root := &s.Agents[0]
+			target := lookupAgent(e.AgentID)
 			if target != nil {
+				target.NoteHook(e.Received)
+			}
+			switch e.Event {
+			case hookActiveMarker:
+				if target != nil {
+					model.SetAgentStatus(target, model.Active, e.Received)
+				}
+			case "UserPromptSubmit":
+				clearHookAsksBefore(asks, e.AgentID, e.Received)
+				clearHookAsksBefore(perms, e.AgentID, e.Received)
+				if target == nil {
+					continue
+				}
+				clearSyncAsk(target, e.Received)
 				model.SetAgentStatus(target, model.Active, e.Received)
-			}
-		case "UserPromptSubmit":
-			clearHookAsksBefore(asks, e.AgentID, e.Received)
-			clearHookAsksBefore(perms, e.AgentID, e.Received)
-			if target == nil {
-				continue
-			}
-			clearSyncAsk(target, e.Received)
-			model.SetAgentStatus(target, model.Active, e.Received)
-			target.SettleTools(e.Received) // a new prompt: the previous turn's calls are over
-		case "PreToolUse":
-			// Clear older hook-originated asks/perms only; preserve active parallel
-			// sibling calls confirmed still open in the transcript and worker_permission_prompt.
-			clearHookAsksForPreToolUse(asks, e.AgentID, e.ToolUseID, e.Received, openCalls[e.AgentID])
-			clearHookAsksForPreToolUse(perms, e.AgentID, e.ToolUseID, e.Received, openCalls[e.AgentID])
-			if target == nil {
-				continue
-			}
-			model.SetAgentStatus(target, model.Active, e.Received)
-			if e.Tool != "" {
-				if e.Tool == "ExitPlanMode" {
-					planCalls[e.AgentID] = e.ToolUseID
+				target.SettleTools(e.Received) // a new prompt: the previous turn's calls are over
+			case "PreToolUse":
+				// Clear older hook-originated asks/perms only; preserve active parallel
+				// sibling calls confirmed still open in the transcript and worker_permission_prompt.
+				clearHookAsksForPreToolUse(asks, e.AgentID, e.ToolUseID, e.Received, openCalls[e.AgentID])
+				clearHookAsksForPreToolUse(perms, e.AgentID, e.ToolUseID, e.Received, openCalls[e.AgentID])
+				if target == nil {
+					continue
 				}
-				target.OpenTool(model.ToolCall{ID: e.ToolUseID, Name: e.Tool, Activity: e.Activity, At: e.Received, Untimed: untimedTools[e.Tool],
-					Expect: time.Duration(e.Expect) * time.Second, Sleep: time.Duration(e.Sleep) * time.Second})
-			}
-			if e.Tool == "AskUserQuestion" && e.Message != "" && target.Ask == nil {
-				upsertHookAsk(asks, e.AgentID, hookAsk{
-					ask:    &model.Ask{ID: e.ToolUseID, Kind: "question", Text: e.Message, Options: e.Options, OptionNotes: e.OptionNotes, Multi: e.Multi, Preview: e.Preview, Questions: e.Questions, Items: e.Items, At: e.Received},
-					tool:   e.Tool,
-					callID: e.ToolUseID,
-				})
-			}
-		case "PreCompact":
-			if target != nil {
-				target.Compacting = true
-			}
-		case "PostCompact":
-			if target != nil {
-				target.Compacting = false
-			}
-		case "SessionStart":
-			clearHookAsksBefore(asks, e.AgentID, e.Received)
-			clearHookAsksBefore(perms, e.AgentID, e.Received)
-			clearSyncAsk(target, e.Received)
-			// FT118-04: the lead's current session began with /clear.
-			if e.AgentID == "" && e.Source == "clear" && e.SessionID != "" && e.SessionID == current {
-				s.Cleared = e.Received
-			}
-			// FT149-03: the latest start of the lead's session decides: a
-			// resume says what it re-caches, any other start brings nothing back.
-			if e.AgentID == "" {
-				root.Usage.Recache = nil
-				if r := e.Recache; r != nil {
-					root.Usage.Recache = &model.Recache{At: e.Received, Idle: r.Idle, Tokens: r.Tokens, Expired: r.Expired, USD: r.USD}
+				model.SetAgentStatus(target, model.Active, e.Received)
+				if e.Tool != "" {
+					if e.Tool == "ExitPlanMode" {
+						planCalls[e.AgentID] = e.ToolUseID
+					}
+					target.OpenTool(model.ToolCall{ID: e.ToolUseID, Name: e.Tool, Activity: e.Activity, At: e.Received, Untimed: untimedTools[e.Tool],
+						Expect: time.Duration(e.Expect) * time.Second, Sleep: time.Duration(e.Sleep) * time.Second})
 				}
-			}
-		case "CwdChanged":
-			// The agent changed directory; later paths and links use the new one.
-			if target != nil && e.NewCwd != "" && filepath.IsAbs(e.NewCwd) {
-				target.Cwd = e.NewCwd
-			}
-		case "SessionEnd":
-			for k := range asks {
-				clearHookAsksBefore(asks, k, e.Received)
-			}
-			for k := range perms {
-				clearHookAsksBefore(perms, k, e.Received)
-			}
-			// The native session ended: every unfinished member, the lead
-			// included, is done. Unlike an interruption this is a clean end.
-			for i := range s.Agents {
-				a := &s.Agents[i]
-				a.Compacting = false
-				if a.Permission != nil && !a.Permission.At.After(e.Received) {
-					a.Permission = nil
+				if e.Tool == "AskUserQuestion" && e.Message != "" && target.Ask == nil {
+					upsertHookAsk(asks, e.AgentID, hookAsk{
+						ask:    &model.Ask{ID: e.ToolUseID, Kind: "question", Text: e.Message, Options: e.Options, OptionNotes: e.OptionNotes, Multi: e.Multi, Preview: e.Preview, Questions: e.Questions, Items: e.Items, At: e.Received},
+						tool:   e.Tool,
+						callID: e.ToolUseID,
+					})
 				}
-				if a.Status.Ended() || a.Status == model.Done || a.StatusAt.After(e.Received) {
-					if a.Status == model.Done && !a.StatusAt.After(e.Received) {
-						clearSyncAsk(a, e.Received)
+			case "PreCompact":
+				if target != nil {
+					target.Compacting = true
+				}
+			case "PostCompact":
+				if target != nil {
+					target.Compacting = false
+				}
+			case "SessionStart":
+				clearHookAsksBefore(asks, e.AgentID, e.Received)
+				clearHookAsksBefore(perms, e.AgentID, e.Received)
+				clearSyncAsk(target, e.Received)
+				// FT118-04: the lead's current session began with /clear.
+				if e.AgentID == "" && e.Source == "clear" && e.SessionID != "" && e.SessionID == current {
+					s.Cleared = e.Received
+				}
+				// FT149-03: the latest start of the lead's session decides: a
+				// resume says what it re-caches, any other start brings nothing back.
+				if e.AgentID == "" {
+					root.Usage.Recache = nil
+					if r := e.Recache; r != nil {
+						root.Usage.Recache = &model.Recache{At: e.Received, Idle: r.Idle, Tokens: r.Tokens, Expired: r.Expired, USD: r.USD}
+					}
+				}
+			case "CwdChanged":
+				// The agent changed directory; later paths and links use the new one.
+				if target != nil && e.NewCwd != "" && filepath.IsAbs(e.NewCwd) {
+					target.Cwd = e.NewCwd
+				}
+			case "SessionEnd":
+				for k := range asks {
+					clearHookAsksBefore(asks, k, e.Received)
+				}
+				for k := range perms {
+					clearHookAsksBefore(perms, k, e.Received)
+				}
+				// The native session ended: every unfinished member, the lead
+				// included, is done. Unlike an interruption this is a clean end.
+				for i := range s.Agents {
+					a := &s.Agents[i]
+					a.Compacting = false
+					if a.Permission != nil && !a.Permission.At.After(e.Received) {
+						a.Permission = nil
+					}
+					if a.Status.Ended() || a.Status == model.Done || a.StatusAt.After(e.Received) {
+						if a.Status == model.Done && !a.StatusAt.After(e.Received) {
+							clearSyncAsk(a, e.Received)
+						}
+						continue
+					}
+					model.SetAgentStatus(a, model.Done, e.Received)
+					if a.Ask != nil && !a.Ask.At.After(e.Received) {
+						a.Ask = nil
+					}
+				}
+			case "PostToolUse", "PostToolUseFailure", "PermissionDenied":
+				if target != nil {
+					target.Note(e.Received)
+					target.CloseTool(e.ToolUseID, e.Tool)
+					clearToolAsk(target, e.Tool, e.ToolUseID, e.Received)
+				}
+				clearHookAsksForTool(asks, e.AgentID, e.Tool, e.ToolUseID, e.Received)
+				clearHookAsksForTool(perms, e.AgentID, e.Tool, e.ToolUseID, e.Received)
+			case "Stop":
+				clearHookAsksBefore(asks, e.AgentID, e.Received)
+				clearHookAsksBefore(perms, e.AgentID, e.Received)
+				// A new turn passes through 运行中 (prompt or tool), so a failure
+				// still current is this turn's: Stop must not hide it.
+				if target != nil {
+					target.Compacting = false
+					clearSyncAsk(target, e.Received)
+					if target.Status != model.Failed {
+						model.SetAgentStatus(target, model.Done, e.Received)
+					}
+				}
+			case "StopFailure":
+				clearHookAsksBefore(asks, e.AgentID, e.Received)
+				clearHookAsksBefore(perms, e.AgentID, e.Received)
+				// The turn ended on an API error. Only model-service kinds that
+				// may clear up on their own are 「上游出错」 and eligible for
+				// automatic continuation; authentication, billing and request
+				// errors need the user, so they are a plain error with the reason.
+				if target != nil {
+					target.Compacting = false
+					clearSyncAsk(target, e.Received)
+					model.SetAgentStatus(target, model.Failed, e.Received)
+					if target.StatusAt.Equal(e.Received) {
+						// The kind alone calls a 400 "unknown" and a quota
+						// "rate_limit"; the message (Claude's last assistant
+						// text, the same as the transcript's) tells them apart.
+						applyFailure(target, classifyAPIError(e.Error, e.Message, e.Received, false))
+					}
+					// Claude's own text, the same as the transcript's error
+					// entry (the 续跑 sentence quotes its first line, FT100-04);
+					// the kind only when there is none. The state label says
+					// 「上游出错」 already.
+					text := firstNonEmpty(strings.TrimSpace(e.Message), e.Error, "Claude 回合出错")
+					target.Entries = model.AddEntry(target.Entries, model.Entry{Time: e.Received, Role: "error", Text: text})
+				}
+			case "PermissionRequest", "Notification":
+				// Claude Code sends idle_prompt after its prompt sat empty for a
+				// while. A lead still 运行中 then with nothing newer, no open tool
+				// and no pending question/permission has no turn running: a prompt
+				// cancelled before any reply, or a /compact. Its turn is over.
+				if target == root && e.Event == "Notification" && e.NotificationType == "idle_prompt" {
+					if target.Status == model.Active && len(target.Open) == 0 && target.Ask == nil && !hasLiveAsk(target, nativeSeen[""], openCalls[""], asks[""]) && !hasLiveAsk(target, nativeSeen[""], openCalls[""], perms[""]) && !nativeSeen[""].After(e.Received) && !latest[""].After(e.Received) {
+						model.SetAgentStatus(target, model.Done, e.Received)
 					}
 					continue
 				}
-				model.SetAgentStatus(a, model.Done, e.Received)
-				if a.Ask != nil && !a.Ask.At.After(e.Received) {
-					a.Ask = nil
+				// A permission prompt blocks the agent until the user answers.
+				// Claude shows its own questions through the same dialog, so a
+				// pending question keeps its text and options.
+				if target == nil || e.Event == "Notification" && !waitsForUser(e) || e.Tool == "AskUserQuestion" {
+					continue // Claude's own question dialog is the question
 				}
-			}
-		case "PostToolUse", "PostToolUseFailure", "PermissionDenied":
-			if target != nil {
-				target.Note(e.Received)
-				target.CloseTool(e.ToolUseID, e.Tool)
-				clearToolAsk(target, e.Tool, e.ToolUseID, e.Received)
-			}
-			clearHookAsksForTool(asks, e.AgentID, e.Tool, e.ToolUseID, e.Received)
-			clearHookAsksForTool(perms, e.AgentID, e.Tool, e.ToolUseID, e.Received)
-		case "Stop":
-			clearHookAsksBefore(asks, e.AgentID, e.Received)
-			clearHookAsksBefore(perms, e.AgentID, e.Received)
-			// A new turn passes through 运行中 (prompt or tool), so a failure
-			// still current is this turn's: Stop must not hide it.
-			if target != nil {
-				target.Compacting = false
-				clearSyncAsk(target, e.Received)
-				if target.Status != model.Failed {
-					model.SetAgentStatus(target, model.Done, e.Received)
-				}
-			}
-		case "StopFailure":
-			clearHookAsksBefore(asks, e.AgentID, e.Received)
-			clearHookAsksBefore(perms, e.AgentID, e.Received)
-			// The turn ended on an API error. Only model-service kinds that
-			// may clear up on their own are 「上游出错」 and eligible for
-			// automatic continuation; authentication, billing and request
-			// errors need the user, so they are a plain error with the reason.
-			if target != nil {
-				target.Compacting = false
-				clearSyncAsk(target, e.Received)
-				model.SetAgentStatus(target, model.Failed, e.Received)
-				if target.StatusAt.Equal(e.Received) {
-					// The kind alone calls a 400 "unknown" and a quota
-					// "rate_limit"; the message (Claude's last assistant
-					// text, the same as the transcript's) tells them apart.
-					applyFailure(target, classifyAPIError(e.Error, e.Message, e.Received, false))
-				}
-				// Claude's own text, the same as the transcript's error
-				// entry (the 续跑 sentence quotes its first line, FT100-04);
-				// the kind only when there is none. The state label says
-				// 「上游出错」 already.
-				text := firstNonEmpty(strings.TrimSpace(e.Message), e.Error, "Claude 回合出错")
-				target.Entries = model.AddEntry(target.Entries, model.Entry{Time: e.Received, Role: "error", Text: text})
-			}
-		case "PermissionRequest", "Notification":
-			// Claude Code sends idle_prompt after its prompt sat empty for a
-			// while. A lead still 运行中 then with nothing newer, no open tool
-			// and no pending question/permission has no turn running: a prompt
-			// cancelled before any reply, or a /compact. Its turn is over.
-			if target == root && e.Event == "Notification" && e.NotificationType == "idle_prompt" {
-				if target.Status == model.Active && len(target.Open) == 0 && target.Ask == nil && !hasLiveAsk(target, nativeSeen[""], openCalls[""], asks[""]) && !hasLiveAsk(target, nativeSeen[""], openCalls[""], perms[""]) && !nativeSeen[""].After(e.Received) && !latest[""].After(e.Received) {
-					model.SetAgentStatus(target, model.Done, e.Received)
-				}
-				continue
-			}
-			// A permission prompt blocks the agent until the user answers.
-			// Claude shows its own questions through the same dialog, so a
-			// pending question keeps its text and options.
-			if target == nil || e.Event == "Notification" && !waitsForUser(e) || e.Tool == "AskUserQuestion" {
-				continue // Claude's own question dialog is the question
-			}
-			seen := nativeSeen[e.AgentID]
-			open := openCalls[e.AgentID]
-			questionOpen := hasPendingQuestion(target, seen, open, asks[e.AgentID])
-			switch {
-			case e.Event == "PermissionRequest":
-				callID := e.ToolUseID
-				if callID == "" && e.Tool == "ExitPlanMode" {
-					callID = planCalls[e.AgentID]
-				}
-				if callID == "" {
-					callID, _ = matchOpenCall(target, e.Tool)
-				}
-				ask := &model.Ask{ID: e.ToolUseID, Kind: "permission", Text: e.Message, Risk: e.Risk, At: e.Received}
-				if e.Tool == "ExitPlanMode" {
-					ask.Plan = planCalls[e.AgentID]
-				}
-				item := hookAsk{ask: ask, tool: e.Tool, callID: callID}
-				if questionOpen && besideQuestion(e) {
-					upsertHookAsk(perms, e.AgentID, item)
-				} else {
-					upsertHookAsk(asks, e.AgentID, item)
-				}
-			case e.Event == "Notification":
-				workerPerm := e.NotificationType == "worker_permission_prompt"
-				if questionOpen && besideQuestion(e) {
-					if !hasLiveAsk(target, seen, open, perms[e.AgentID]) {
-						perms[e.AgentID] = append(perms[e.AgentID], hookAsk{
-							ask:        &model.Ask{ID: e.ToolUseID, Kind: "permission", Text: e.Message, Risk: e.Risk, At: e.Received},
+				seen := nativeSeen[e.AgentID]
+				open := openCalls[e.AgentID]
+				questionOpen := hasPendingQuestion(target, seen, open, asks[e.AgentID])
+				switch {
+				case e.Event == "PermissionRequest":
+					callID := e.ToolUseID
+					if callID == "" && e.Tool == "ExitPlanMode" {
+						callID = planCalls[e.AgentID]
+					}
+					if callID == "" {
+						callID, _ = matchOpenCall(target, e.Tool)
+					}
+					ask := &model.Ask{ID: e.ToolUseID, Kind: "permission", Text: e.Message, Risk: e.Risk, At: e.Received}
+					if e.Tool == "ExitPlanMode" {
+						ask.Plan = planCalls[e.AgentID]
+					}
+					item := hookAsk{ask: ask, tool: e.Tool, callID: callID}
+					if questionOpen && besideQuestion(e) {
+						upsertHookAsk(perms, e.AgentID, item)
+					} else {
+						upsertHookAsk(asks, e.AgentID, item)
+					}
+				case e.Event == "Notification":
+					workerPerm := e.NotificationType == "worker_permission_prompt"
+					if questionOpen && besideQuestion(e) {
+						if !hasLiveAsk(target, seen, open, perms[e.AgentID]) {
+							perms[e.AgentID] = append(perms[e.AgentID], hookAsk{
+								ask:        &model.Ask{ID: e.ToolUseID, Kind: "permission", Text: e.Message, Risk: e.Risk, At: e.Received},
+								workerPerm: workerPerm,
+							})
+						}
+					} else if target.Ask == nil && !hasLiveAsk(target, seen, open, asks[e.AgentID]) {
+						// A permission notification follows its PermissionRequest
+						// seconds later without saying what it is for; it only opens a
+						// request no hook described (older Claude Code).
+						callID, tool := matchOpenCall(target, "")
+						if e.ToolUseID != "" {
+							callID = e.ToolUseID
+						}
+						asks[e.AgentID] = append(asks[e.AgentID], hookAsk{
+							ask:        &model.Ask{ID: e.ToolUseID, Kind: "permission", Text: notificationText(target, e.Message), At: e.Received},
+							tool:       tool,
+							callID:     callID,
 							workerPerm: workerPerm,
 						})
 					}
-				} else if target.Ask == nil && !hasLiveAsk(target, seen, open, asks[e.AgentID]) {
-					// A permission notification follows its PermissionRequest
-					// seconds later without saying what it is for; it only opens a
-					// request no hook described (older Claude Code).
-					callID, tool := matchOpenCall(target, "")
-					if e.ToolUseID != "" {
-						callID = e.ToolUseID
-					}
-					asks[e.AgentID] = append(asks[e.AgentID], hookAsk{
-						ask:        &model.Ask{ID: e.ToolUseID, Kind: "permission", Text: notificationText(target, e.Message), At: e.Received},
-						tool:       tool,
-						callID:     callID,
-						workerPerm: workerPerm,
-					})
 				}
-			}
-		case "Elicitation":
-			// An MCP server asks the user for input: waiting, like a question.
-			if target == nil {
-				continue
-			}
-			text := e.Message
-			if text == "" {
-				text = "MCP 请求输入"
-			}
-			callID, tool := matchOpenMCPCall(target, e.MCPServer)
-			if e.ToolUseID != "" {
-				callID = e.ToolUseID
-			}
-			upsertHookAsk(asks, e.AgentID, hookAsk{
-				ask:    &model.Ask{ID: e.ToolUseID, Kind: "question", Text: text, At: e.Received},
-				tool:   tool,
-				callID: callID,
-			})
-		case interruptedEvent:
-			for k := range asks {
-				clearHookAsksBefore(asks, k, e.Received)
-			}
-			for k := range perms {
-				clearHookAsksBefore(perms, k, e.Received)
-			}
-			// Evidence that nothing runs any more (the PTY exited or its
-			// foreground went back to the shell): every unfinished member of
-			// the run, the lead included, is done(interrupted).
-			for i := range s.Agents {
-				a := &s.Agents[i]
-				a.Compacting = false
-				if a.Permission != nil && !a.Permission.At.After(e.Received) {
-					a.Permission = nil
-				}
-				if a.Status.Ended() || a.Status == model.Done || a.StatusAt.After(e.Received) {
-					if a.Status == model.Done && !a.StatusAt.After(e.Received) {
-						clearSyncAsk(a, e.Received)
-					}
+			case "Elicitation":
+				// An MCP server asks the user for input: waiting, like a question.
+				if target == nil {
 					continue
 				}
-				model.SetAgentStatus(a, model.Done, e.Received)
-				if a.Status == model.Done && a.StatusAt.Equal(e.Received) {
-					a.Interrupted = true
-					a.PTYInterrupted = true
+				text := e.Message
+				if text == "" {
+					text = "MCP 请求输入"
 				}
-				if a.Ask != nil && !a.Ask.At.After(e.Received) {
-					a.Ask = nil
+				callID, tool := matchOpenMCPCall(target, e.MCPServer)
+				if e.ToolUseID != "" {
+					callID = e.ToolUseID
 				}
-			}
-		case "SubagentStart", "SubagentStop":
-			if e.AgentID == "" {
-				continue
-			}
-			a := target
-			if a == nil && e.Event == "SubagentStop" {
-				// Claude Code also stops internal side agents (prompt
-				// suggestions, titles) that never started as team members.
-				clearHookAsksBefore(asks, e.AgentID, e.Received)
-				clearHookAsksBefore(perms, e.AgentID, e.Received)
-				continue
-			}
-			if a == nil {
-				s.Agents = append(s.Agents, model.Agent{ID: e.AgentID, ParentID: s.Agents[0].ID, Name: e.AgentType, Kind: e.AgentType})
-				idx := len(s.Agents) - 1
-				agentIdx[e.AgentID] = idx
-				a = &s.Agents[idx]
-			}
-			a.NoteHook(e.Received)
-			if e.Event == "SubagentStart" {
-				model.SetAgentStatus(a, model.Active, e.Received)
-			} else {
-				clearHookAsksBefore(asks, e.AgentID, e.Received)
-				clearHookAsksBefore(perms, e.AgentID, e.Received)
-				clearSyncAsk(a, e.Received)
-				// A member's turn stop; a parent's completed tool result
-				// confirms completion of its assignment.
-				model.SetAgentStatus(a, model.Done, e.Received)
+				upsertHookAsk(asks, e.AgentID, hookAsk{
+					ask:    &model.Ask{ID: e.ToolUseID, Kind: "question", Text: text, At: e.Received},
+					tool:   tool,
+					callID: callID,
+				})
+			case interruptedEvent:
+				for k := range asks {
+					clearHookAsksBefore(asks, k, e.Received)
+				}
+				for k := range perms {
+					clearHookAsksBefore(perms, k, e.Received)
+				}
+				// Evidence that nothing runs any more (the PTY exited or its
+				// foreground went back to the shell): every unfinished member of
+				// the run, the lead included, is done(interrupted).
+				for i := range s.Agents {
+					a := &s.Agents[i]
+					a.Compacting = false
+					if a.Permission != nil && !a.Permission.At.After(e.Received) {
+						a.Permission = nil
+					}
+					if a.Status.Ended() || a.Status == model.Done || a.StatusAt.After(e.Received) {
+						if a.Status == model.Done && !a.StatusAt.After(e.Received) {
+							clearSyncAsk(a, e.Received)
+						}
+						continue
+					}
+					model.SetAgentStatus(a, model.Done, e.Received)
+					if a.Status == model.Done && a.StatusAt.Equal(e.Received) {
+						a.Interrupted = true
+						a.PTYInterrupted = true
+					}
+					if a.Ask != nil && !a.Ask.At.After(e.Received) {
+						a.Ask = nil
+					}
+				}
+			case "SubagentStart", "SubagentStop":
+				if e.AgentID == "" {
+					continue
+				}
+				a := target
+				if a == nil && e.Event == "SubagentStop" {
+					// Claude Code also stops internal side agents (prompt
+					// suggestions, titles) that never started as team members.
+					clearHookAsksBefore(asks, e.AgentID, e.Received)
+					clearHookAsksBefore(perms, e.AgentID, e.Received)
+					continue
+				}
+				if a == nil {
+					s.Agents = append(s.Agents, model.Agent{ID: e.AgentID, ParentID: s.Agents[0].ID, Name: e.AgentType, Kind: e.AgentType})
+					idx := len(s.Agents) - 1
+					agentIdx[e.AgentID] = idx
+					a = &s.Agents[idx]
+				}
+				a.NoteHook(e.Received)
+				if e.Event == "SubagentStart" {
+					model.SetAgentStatus(a, model.Active, e.Received)
+				} else {
+					clearHookAsksBefore(asks, e.AgentID, e.Received)
+					clearHookAsksBefore(perms, e.AgentID, e.Received)
+					clearSyncAsk(a, e.Received)
+					// A member's turn stop; a parent's completed tool result
+					// confirms completion of its assignment.
+					model.SetAgentStatus(a, model.Done, e.Received)
+				}
 			}
 		}
+	}
+	if h.replayUnordered {
+		replayTail(h.events)
+	} else {
+		for i := range h.sealed {
+			applyFold(&h.sealed[i])
+			replayTail(h.sealed[i].tail)
+		}
+		applyFold(&h.hookSegment)
+		replayTail(h.tail)
 	}
 	// Post-loop: settle pre-existing sync asks/permissions against settled
 	// agent status, then apply surviving hook-originated asks/permissions.

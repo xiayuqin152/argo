@@ -3,6 +3,7 @@ package sessions
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -344,6 +345,209 @@ func BenchmarkIndexScan500Transcripts(b *testing.B) {
 			if err := ix.Scan(context.Background()); err != nil {
 				b.Fatal(err)
 			}
+		}
+	})
+}
+
+type checkpointScanCtx struct {
+	context.Context
+	ix       *Index
+	cancel   context.CancelFunc
+	sawMid   bool
+	cancelAt int
+	midPoint int
+}
+
+func (c *checkpointScanCtx) Err() error {
+	_, status := c.ix.Snapshot()
+	if status.Scanning && status.Scanned == c.midPoint {
+		c.sawMid = true
+	}
+	if status.Scanned >= c.cancelAt {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestIndexParallelScanHonorsPerFileCtxCheckpoints(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	claudeDir := filepath.Join(home, ".claude", "projects", "-work-ckpt")
+	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const count = 40
+	for i := 0; i < count; i++ {
+		cid := fmt.Sprintf("ckpt-%03d", i)
+		ts := time.Date(2026, 11, 10, 10, 0, i, 0, time.UTC).Format(time.RFC3339)
+		writeFile(t, filepath.Join(claudeDir, cid+".jsonl"),
+			fmt.Sprintf(`{"type":"user","sessionId":%q,"cwd":"/work/ckpt","entrypoint":"cli","uuid":"u1","timestamp":%q,"message":{"role":"user","content":"prompt %d"}}`+"\n", cid, ts, i),
+		)
+	}
+
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cctx := &checkpointScanCtx{Context: base, ix: ix, cancel: cancel, midPoint: 17, cancelAt: 32}
+	err := ix.Scan(cctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Scan error = %v, want context.Canceled", err)
+	}
+	_, status := ix.Snapshot()
+	if !cctx.sawMid {
+		t.Fatalf("custom ctx.Err() missed intermediate checkpoint Scanned=%d", cctx.midPoint)
+	}
+	if status.Scanned != 32 || status.Scanning {
+		t.Fatalf("scan stopped at Scanned=%d Scanning=%v, want exact Scanned=32 Scanning=false", status.Scanned, status.Scanning)
+	}
+
+	if err := ix.Scan(context.Background()); err != nil {
+		t.Fatalf("resumed full scan failed: %v", err)
+	}
+	list, final := ix.Snapshot()
+	if len(list) != count || final.Scanned != count || final.Total != count {
+		t.Fatalf("final scan: len=%d status=%+v", len(list), final)
+	}
+}
+
+func TestLiveExternalCanceledDuringLockFreePhasesReleasesColdTouch(t *testing.T) {
+	t.Run("needHosts", func(t *testing.T) {
+		ix, home, _ := newIndex(t)
+		claude := filepath.Join(home, ".claude")
+		sid1 := "66666666-0000-4000-8000-000000000001"
+		sid2 := "66666666-0000-4000-8000-000000000002"
+		register(t, claude, 701, map[string]any{"sessionId": sid1, "cwd": "/work/h1", "procStart": "s701"})
+		register(t, claude, 702, map[string]any{"sessionId": sid2, "cwd": "/work/h2", "procStart": "s702"})
+		ts := time.Date(2026, 11, 15, 11, 0, 0, 0, time.UTC).Format(time.RFC3339)
+		path1 := filepath.Join(claude, "projects", providers.ClaudeProjectPath("/work/h1"), sid1+".jsonl")
+		path2 := filepath.Join(claude, "projects", providers.ClaudeProjectPath("/work/h2"), sid2+".jsonl")
+		writeFile(t, path1, fmt.Sprintf(`{"type":"user","sessionId":%q,"cwd":"/work/h1","timestamp":%q,"message":{"role":"user","content":"cold title one"}}`+"\n", sid1, ts))
+		writeFile(t, path2, fmt.Sprintf(`{"type":"user","sessionId":%q,"cwd":"/work/h2","timestamp":%q,"message":{"role":"user","content":"cold title two"}}`+"\n", sid2, ts))
+		fakeProcesses(t,
+			procid.Info{PID: 700, PPID: 1, PGID: 700, Session: 700, TPGID: 701, Name: "zsh", Start: "s700"},
+			procid.Info{PID: 701, PPID: 700, PGID: 701, Session: 700, TPGID: 701, Name: "claude", Argv: []string{"claude"}, Start: "s701"},
+			procid.Info{PID: 702, PPID: 700, PGID: 702, Session: 700, TPGID: 702, Name: "claude", Argv: []string{"claude"}, Start: "s702"},
+		)
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		var canceledOnce atomic.Bool
+		oldEnv := processEnv
+		t.Cleanup(func() { processEnv = oldEnv })
+		processEnv = func(pid int, _ string, keys ...string) (map[string]string, bool) {
+			for _, k := range keys {
+				if k == "TERM_PROGRAM" {
+					// Cancel during the first session's host lookup so the next
+					// needHosts iteration hits ctx.Err() and returns early.
+					if canceledOnce.CompareAndSwap(false, true) {
+						cancel1()
+					}
+					return map[string]string{"TERM_PROGRAM": "orca"}, true
+				}
+			}
+			return map[string]string{}, true
+		}
+
+		src := NewLive(ix)
+		t.Cleanup(src.Close)
+		now := time.Now()
+
+		if _, err := src.External(ctx1, nil, now); !errors.Is(err, context.Canceled) {
+			t.Fatalf("External 1 error = %v, want context.Canceled", err)
+		}
+		src.mu.Lock()
+		for _, p := range []string{path1, path2} {
+			if rec, ok := src.touched[p]; ok && rec.loading {
+				src.mu.Unlock()
+				t.Fatalf("cold touch entry stranded with loading=true for %s", p)
+			}
+		}
+		src.mu.Unlock()
+
+		// Subsequent External must load both cold transcripts' metadata cleanly.
+		rep, err := src.External(context.Background(), nil, now.Add(time.Second))
+		if err != nil {
+			t.Fatalf("External 2 error: %v", err)
+		}
+		rows := byID(rep)
+		if rows[sid1].Title != "cold title one" || rows[sid2].Title != "cold title two" {
+			t.Fatalf("cold titles not loaded after cancellation: s1=%+v s2=%+v", rows[sid1], rows[sid2])
+		}
+
+		// After processes exit, touched entries must be prunable (no leak).
+		fakeProcesses(t)
+		if _, err := src.External(context.Background(), nil, now.Add(2*time.Second)); err != nil {
+			t.Fatalf("External 3 error: %v", err)
+		}
+		src.mu.Lock()
+		remaining := len(src.touched)
+		src.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("touched leaked %d entries after process exit", remaining)
+		}
+	})
+
+	t.Run("codexStates", func(t *testing.T) {
+		ix, home, _ := newIndex(t)
+		codexHome := filepath.Join(home, ".codex")
+		dayDir := filepath.Join(codexHome, "sessions", "2026", "11", "15")
+		if err := os.MkdirAll(dayDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cid := "019c0000-0000-7000-8000-000000000099"
+		cpath := filepath.Join(dayDir, "rollout-2026-11-15T11-00-00-"+cid+".jsonl")
+		ts := time.Date(2026, 11, 15, 11, 0, 0, 0, time.UTC).Format(time.RFC3339)
+		writeFile(t, cpath,
+			fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"id":%q,"cwd":"/work/cx","source":"cli"}}`+"\n", ts, cid)+
+				fmt.Sprintf(`{"type":"response_item","timestamp":%q,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"cold codex prompt"}]}}`+"\n", ts),
+		)
+		fakeProcesses(t,
+			procid.Info{PID: 710, PPID: 1, PGID: 710, Session: 710, TPGID: 710, Name: "codex", Argv: []string{"codex"}, Start: "cx710"},
+		)
+		oldBind := bindSession
+		bindSession = func(engine string, fg []providers.ForegroundProcess) (providers.ManualSession, bool) {
+			if engine == "codex" {
+				return providers.ManualSession{Engine: "codex", ID: cid, CWD: "/work/cx", Transcript: cpath, Binding: "process-fd"}, true
+			}
+			return providers.ManualSession{}, false
+		}
+		t.Cleanup(func() { bindSession = oldBind })
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		var canceledOnce atomic.Bool
+		oldEnv := processEnv
+		t.Cleanup(func() { processEnv = oldEnv })
+		processEnv = func(pid int, _ string, keys ...string) (map[string]string, bool) {
+			for _, k := range keys {
+				if k == "TERM_PROGRAM" {
+					// Cancel during the sole needHosts call so the codexStates loop
+					// immediately observes ctx.Err() and returns early.
+					if canceledOnce.CompareAndSwap(false, true) {
+						cancel1()
+					}
+					return map[string]string{"TERM_PROGRAM": "orca"}, true
+				}
+			}
+			return map[string]string{}, true
+		}
+
+		src := NewLive(ix)
+		t.Cleanup(src.Close)
+		now := time.Now()
+
+		if _, err := src.External(ctx1, nil, now); !errors.Is(err, context.Canceled) {
+			t.Fatalf("External 1 error = %v, want context.Canceled", err)
+		}
+		src.mu.Lock()
+		if rec, ok := src.touched[cpath]; ok && rec.loading {
+			src.mu.Unlock()
+			t.Fatalf("cold codex touch entry stranded with loading=true")
+		}
+		src.mu.Unlock()
+
+		rep, err := src.External(context.Background(), nil, now.Add(time.Second))
+		if err != nil {
+			t.Fatalf("External 2 error: %v", err)
+		}
+		if row := byID(rep)[cid]; row.Title != "cold codex prompt" {
+			t.Fatalf("cold codex title not loaded after cancellation: %+v", row)
 		}
 	})
 }

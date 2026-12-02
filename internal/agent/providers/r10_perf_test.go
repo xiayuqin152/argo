@@ -833,4 +833,268 @@ func BenchmarkReadHooks5000EventsUnchangedPoll(b *testing.B) {
 	}
 }
 
+func assertHookCompactMatchesFull(t *testing.T, m model.Manifest, eventsPath string, events []HookEvent, makeSnap func() model.Snapshot, openCalls map[string]map[string]bool) model.Snapshot {
+	t.Helper()
+	var buf bytes.Buffer
+	for _, ev := range events {
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf.Write(raw)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(eventsPath, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var live hookLog
+	sCompact := makeSnap()
+	readHooksWith(m, &sCompact, &live, openCalls)
+
+	full := hookLog{
+		file:            live.file,
+		events:          live.events,
+		rotated:         true,
+		latestProgress:  live.latestProgress,
+		replayUnordered: true,
+	}
+	sFull := makeSnap()
+	readHooksWith(m, &sFull, &full, openCalls)
+
+	if !reflect.DeepEqual(sCompact, sFull) {
+		b1, _ := json.MarshalIndent(sCompact, "", "  ")
+		b2, _ := json.MarshalIndent(sFull, "", "  ")
+		t.Fatalf("compacted hook replay diverged from full replay:\ncompact=%s\nfull=%s", b1, b2)
+	}
+	return sCompact
+}
+
+func TestHookLogCompactionPreservesBarrierChronology(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "hook-barrier-chronology")
+	dir, err := store.Dir(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventsPath := filepath.Join(dir, "events.jsonl")
+	base := time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)
+	at := func(sec int) time.Time { return base.Add(time.Duration(sec) * time.Second) }
+
+	makeSnap := func() model.Snapshot {
+		return model.Snapshot{Agents: []model.Agent{{ID: "root", Kind: "claude", Status: model.Active, StatusAt: base}}}
+	}
+
+	usd1, usd3 := 1.5, 0.25
+	// Launch 1 emits recache, clear, ExitPlanMode(plan-1), StopFailure("launch 1"), then SessionEnd.
+	// Launch 2 clears recache to nil, advances Cleared, folds ExitPlanMode(plan-2) and StopFailure("launch 2"),
+	// and raises PermissionRequest(ExitPlanMode).
+	launch1And2 := []HookEvent{
+		{Received: at(1), Event: "SessionStart", SessionID: "root", Source: "resume", Recache: &HookRecache{Tokens: 50000, USD: &usd1}},
+		{Received: at(2), Event: "SessionStart", SessionID: "root", Source: "clear"},
+		{Received: at(3), Event: "PreToolUse", SessionID: "root", Tool: "ExitPlanMode", ToolUseID: "plan-1"},
+		{Received: at(4), Event: "StopFailure", SessionID: "root", Error: "rate_limit", Message: "launch 1 error"},
+		{Received: at(5), Event: "SessionEnd", SessionID: "root"},
+		{Received: at(6), Event: "SessionStart", SessionID: "root", Source: "startup", Recache: nil},
+		{Received: at(7), Event: "SessionStart", SessionID: "root", Source: "clear"},
+		{Received: at(8), Event: "UserPromptSubmit", SessionID: "root"},
+		{Received: at(9), Event: "PreToolUse", SessionID: "root", Tool: "ExitPlanMode", ToolUseID: "plan-2"},
+		{Received: at(10), Event: "PostToolUse", SessionID: "root", Tool: "ExitPlanMode", ToolUseID: "plan-2"},
+		{Received: at(11), Event: "StopFailure", SessionID: "root", Error: "overloaded", Message: "launch 2 error"},
+		{Received: at(12), Event: "UserPromptSubmit", SessionID: "root"},
+		{Received: at(13), Event: "PermissionRequest", SessionID: "root", Tool: "ExitPlanMode", Message: "Approve plan 2"},
+	}
+
+	got2 := assertHookCompactMatchesFull(t, m, eventsPath, launch1And2, makeSnap, nil)
+	if got2.Agents[0].Usage.Recache != nil {
+		t.Fatalf("launch 2 Recache resurrected stale launch 1 Recache: %+v", got2.Agents[0].Usage.Recache)
+	}
+	if !got2.Cleared.Equal(at(7)) {
+		t.Fatalf("launch 2 Cleared = %v, want %v", got2.Cleared, at(7))
+	}
+	if got2.Agents[0].Ask == nil || got2.Agents[0].Ask.Plan != "plan-2" {
+		t.Fatalf("launch 2 ExitPlanMode ask = %+v, want plan-2", got2.Agents[0].Ask)
+	}
+	if len(got2.Agents[0].Entries) != 2 || got2.Agents[0].Entries[0].Text != "launch 1 error" || got2.Agents[0].Entries[1].Text != "launch 2 error" {
+		t.Fatalf("launch 2 StopFailure entry chronology wrong: %+v", got2.Agents[0].Entries)
+	}
+
+	// Launch 3 across a second barrier (loom:interrupted) verifies multi-segment ordering too.
+	launch3 := append(append([]HookEvent(nil), launch1And2...),
+		HookEvent{Received: at(14), Event: interruptedEvent, SessionID: "root"},
+		HookEvent{Received: at(15), Event: "SessionStart", SessionID: "root", Source: "resume", Recache: &HookRecache{Tokens: 1234, USD: &usd3}},
+		HookEvent{Received: at(16), Event: "UserPromptSubmit", SessionID: "root"},
+		HookEvent{Received: at(17), Event: "StopFailure", SessionID: "root", Error: "api_error", Message: "launch 3 error"},
+		HookEvent{Received: at(18), Event: "UserPromptSubmit", SessionID: "root"},
+		HookEvent{Received: at(19), Event: "PreToolUse", SessionID: "root", Tool: "ExitPlanMode", ToolUseID: "plan-3"},
+		HookEvent{Received: at(20), Event: "PostToolUse", SessionID: "root", Tool: "ExitPlanMode", ToolUseID: "plan-3"},
+		HookEvent{Received: at(21), Event: "PermissionRequest", SessionID: "root", Tool: "ExitPlanMode", Message: "Approve plan 3"},
+	)
+
+	got3 := assertHookCompactMatchesFull(t, m, eventsPath, launch3, makeSnap, nil)
+	if got3.Agents[0].Usage.Recache == nil || got3.Agents[0].Usage.Recache.Tokens != 1234 {
+		t.Fatalf("launch 3 Recache = %+v, want tokens=1234", got3.Agents[0].Usage.Recache)
+	}
+	if got3.Agents[0].Ask == nil || got3.Agents[0].Ask.Plan != "plan-3" {
+		t.Fatalf("launch 3 ExitPlanMode ask = %+v, want plan-3", got3.Agents[0].Ask)
+	}
+	if len(got3.Agents[0].Entries) != 3 || got3.Agents[0].Entries[2].Text != "launch 3 error" {
+		t.Fatalf("launch 3 StopFailure entry chronology wrong: %+v", got3.Agents[0].Entries)
+	}
+}
+
+func TestHookLogCompactionPreservesSettleToolsAndOutOfOrderExitPlanMode(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m := hookRun(t, "hook-settle-and-plan")
+	dir, err := store.Dir(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventsPath := filepath.Join(dir, "events.jsonl")
+	base := time.Date(2026, 11, 12, 11, 0, 0, 0, time.UTC)
+	at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+
+	t.Run("foldedUserPromptSubmitSettlesPriorTurnTools", func(t *testing.T) {
+		makeSnap := func() model.Snapshot {
+			return model.Snapshot{Agents: []model.Agent{
+				{
+					ID:       "root",
+					Kind:     "claude",
+					Status:   model.Active,
+					StatusAt: at(5000),
+					Open:     []model.ToolCall{{ID: "c0", Name: "Bash", At: at(500)}},
+				},
+				{
+					ID:       "sub-1",
+					ParentID: "root",
+					Kind:     "worker",
+					Status:   model.Active,
+					StatusAt: at(5000),
+					Open:     []model.ToolCall{{ID: "sc0", Name: "Read", At: at(500)}},
+				},
+			}}
+		}
+		events := []HookEvent{
+			{Received: at(800), Event: "SubagentStart", SessionID: "root", AgentID: "sub-1", AgentType: "worker"},
+			{Received: at(1000), Event: "UserPromptSubmit", SessionID: "root"},
+			{Received: at(1000), Event: "UserPromptSubmit", SessionID: "root", AgentID: "sub-1"},
+			{Received: at(2000), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "c1"},
+			{Received: at(2000), Event: "PreToolUse", SessionID: "root", AgentID: "sub-1", Tool: "Grep", ToolUseID: "sc1"},
+			{Received: at(3000), Event: "PostToolUse", SessionID: "root", Tool: "Read", ToolUseID: "c1"},
+			{Received: at(3000), Event: "PostToolUse", SessionID: "root", AgentID: "sub-1", Tool: "Grep", ToolUseID: "sc1"},
+			{Received: at(4000), Event: "Stop", SessionID: "root"},
+			{Received: at(4000), Event: "SubagentStop", SessionID: "root", AgentID: "sub-1"},
+		}
+		got := assertHookCompactMatchesFull(t, m, eventsPath, events, makeSnap, nil)
+		if len(got.Agents[0].Open) != 0 {
+			t.Fatalf("lead stale native tool not settled after folded UserPromptSubmit: %+v", got.Agents[0].Open)
+		}
+		if len(got.Agents[1].Open) != 0 {
+			t.Fatalf("subagent stale native tool not settled after folded UserPromptSubmit: %+v", got.Agents[1].Open)
+		}
+	})
+
+	t.Run("outOfOrderPostToolUseExitPlanModePreservesLatestPlanID", func(t *testing.T) {
+		makeSnap := func() model.Snapshot {
+			return model.Snapshot{Agents: []model.Agent{{ID: "root", Kind: "claude", Status: model.Active, StatusAt: base}}}
+		}
+		events := []HookEvent{
+			{Received: at(1000), Event: "PreToolUse", SessionID: "root", Tool: "ExitPlanMode", ToolUseID: "plan-1"},
+			{Received: at(2000), Event: "PreToolUse", SessionID: "root", Tool: "ExitPlanMode", ToolUseID: "plan-2"},
+			{Received: at(3000), Event: "PostToolUse", SessionID: "root", Tool: "ExitPlanMode", ToolUseID: "plan-2"},
+			{Received: at(4000), Event: "PermissionRequest", SessionID: "root", Tool: "ExitPlanMode", Message: "Approve plan 2"},
+		}
+		got := assertHookCompactMatchesFull(t, m, eventsPath, events, makeSnap, nil)
+		if got.Agents[0].Ask == nil || got.Agents[0].Ask.Plan != "plan-2" {
+			t.Fatalf("out-of-order ExitPlanMode ask = %+v, want plan-2", got.Agents[0].Ask)
+		}
+	})
+}
+
+func TestTaskMemberRetryAfterEndedReconcilesOnFirstPoll(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, detail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("detail=%v", detail), func(t *testing.T) {
+			dir := taskTestEnvironment(t)
+			old := time.Now().UTC().Add(-StartTimeout - 2*time.Minute)
+			meta := TaskMeta{
+				ID:       fmt.Sprintf("retry-reconcile-%v", detail),
+				CLI:      "claude",
+				Engine:   "claude",
+				Workdir:  dir,
+				Status:   TaskDone,
+				Attempts: 1,
+				Created:  old,
+			}
+			taskDir := writeTaskFixture(t, meta, "do work")
+
+			// Poll 1: non-readOnly member caches ended state and settledStamp.
+			member := &taskMember{readOnly: false}
+			if err := member.refreshContents(context.Background(), meta.ID, "lead-1", detail); err != nil {
+				t.Fatal(err)
+			}
+			if member.stamp == "" || !member.meta.Ended() {
+				t.Fatalf("after poll 1: stamp=%q status=%q", member.stamp, member.meta.Status)
+			}
+
+			// Simulate a retry whose attempt is stuck past StartTimeout (reconciles to TaskCrashed immediately).
+			staleDispatched := time.Now().UTC().Add(-StartTimeout - time.Minute)
+			retried := meta
+			retried.Status = TaskStarting
+			retried.Attempts = 2
+			retried.Dispatched = &staleDispatched
+			retried.Finished = nil
+			raw, err := json.Marshal(retried)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tmp := filepath.Join(taskDir, "meta.json.tmp")
+			if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(tmp, filepath.Join(taskDir, "meta.json")); err != nil {
+				t.Fatal(err)
+			}
+
+			// Single poll after retry must read the changed meta.json pre-lock and reconcile immediately.
+			if err := member.refreshContents(context.Background(), meta.ID, "lead-1", detail); err != nil {
+				t.Fatal(err)
+			}
+			if member.meta.Status != TaskCrashed || member.agent.Status != model.Failed {
+				t.Fatalf("first poll after retry did not reconcile: meta.Status=%q agent.Status=%v", member.meta.Status, member.agent.Status)
+			}
+
+			// Also verify a retry to TaskRunning with a dead runner begins missingSince tracking on poll 1.
+			running := retried
+			running.Status = TaskRunning
+			running.Attempts = 3
+			running.RunnerPID = 999999999
+			running.Finished = nil
+			running.Error = ""
+			raw2, err := json.Marshal(running)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tmp2 := filepath.Join(taskDir, "meta.json.tmp2")
+			if err := os.WriteFile(tmp2, raw2, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(tmp2, filepath.Join(taskDir, "meta.json")); err != nil {
+				t.Fatal(err)
+			}
+			if err := member.refreshContents(context.Background(), meta.ID, "lead-1", detail); err != nil {
+				t.Fatal(err)
+			}
+			if member.missingSince.IsZero() {
+				t.Fatalf("first poll after retry to TaskRunning skipped reconcileTaskContext (missingSince is zero)")
+			}
+		})
+	}
+}
+
 var _ = io.EOF

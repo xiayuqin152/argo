@@ -553,7 +553,7 @@ func (ix *Index) scanHomeFiles(ctx context.Context, engine, home string, files [
 
 	for nextEmit < len(files) {
 		for nextSend < len(files) && inFlight < maxInFlight {
-			if err := scanCtx.Err(); err != nil {
+			if err := ctx.Err(); err != nil {
 				finish()
 				return err
 			}
@@ -564,13 +564,16 @@ func (ix *Index) scanHomeFiles(ctx context.Context, engine, home string, files [
 		var res scanFileResult
 		select {
 		case <-scanCtx.Done():
-			err := scanCtx.Err()
+			err := ctx.Err()
+			if err == nil {
+				err = scanCtx.Err()
+			}
 			finish()
 			return err
 		case res = <-results:
 			inFlight--
 		}
-		if err := scanCtx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			finish()
 			return err
 		}
@@ -583,6 +586,10 @@ func (ix *Index) scanHomeFiles(ctx context.Context, engine, home string, files [
 			delete(pending, nextEmit)
 			ix.applyScannedFile(engine, home, files[nextEmit], titles, prevStates, next, dirty, r.st, r.changed, r.err)
 			nextEmit++
+			if err := ctx.Err(); err != nil {
+				finish()
+				return err
+			}
 		}
 	}
 	finish()
