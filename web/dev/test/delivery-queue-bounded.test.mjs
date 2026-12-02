@@ -58,14 +58,25 @@ function fullView(it, later = false) {
 }
 
 async function fixture({ native = null, later = false, pending = false } = {}) {
-  const closed = deferred(), loaded = deferred(), listeners = new Map(), calls = [], copies = [], errors = [];
-  let host = 'host-a', view = queueView(previewItem(native), later);
+  const closed = deferred(), loaded = deferred(), listeners = new Map(), calls = [], copies = [], errors = [], toasts = [];
+  let host = 'host-a', view = queueView(previewItem(native), later), buttons = [], failEdit = false, failQueue = false;
   const app = { wsId: 'ws-a', agents: new Map() };
   let readResult = fullView(later ? view.later[0] : view.items[0], later), body;
   const hostApi = {
-    queue: async run => { calls.push(['queue', run]); return structuredClone(view); },
+    queue: async run => { calls.push(['queue', run]); if (failQueue) throw new Error('fixture read err'); return structuredClone(view); },
     queueItem: async (...args) => { calls.push(['read', ...args]); return pending ? loaded.promise : structuredClone(readResult); },
-    editQueued: async (run, id, value) => { calls.push(['edit', run, id, structuredClone(value)]); return structuredClone(view); },
+    editQueued: async (run, id, value) => {
+      calls.push(['edit', run, id, structuredClone(value)]);
+      if (failEdit) { failEdit = false; throw new Error('fixture edit refused'); }
+      const item = view.items.find(x => x.id === id);
+      if (item) {
+        item.text = value.text; item.submit = value.submit; item.updated = '2026-11-16T00:05:00Z';
+        readResult = fullView(item, false);
+        readResult.item.text = value.text;
+      }
+      return structuredClone(view);
+    },
+    clearQueue: async (...args) => { calls.push(['clear', ...args]); view.items = []; return structuredClone(view); },
     hideNativeQueued: async (...args) => { calls.push(['hide', ...args]); return structuredClone(view); },
     sendQueued: async (...args) => { calls.push(['send', ...args]); return structuredClone(view); },
   };
@@ -74,28 +85,40 @@ async function fixture({ native = null, later = false, pending = false } = {}) {
     apiFor: id => { assert.equal(id, 'host-a'); return hostApi; },
     modal: options => {
       body = options.body;
+      buttons = options.buttons || [];
       options.init({ box: { querySelectorAll: () => [] }, close: () => closed.resolve() });
       return closed.promise;
     },
     bus: { on: (name, fn) => { listeners.set(name, fn); return () => listeners.delete(name); } },
     deferRender: () => false, setQueued() {}, agentName: () => 'Codex',
-    toast() {}, toastError: (label, e) => errors.push(label + e.message),
+    toast: msg => toasts.push(msg), toastError: (label, e) => errors.push(label + e.message),
     confirmDialog: async () => true,
     copyLater: async (promise, text) => { const value = await promise; copies.push(text(value)); return value; },
-    errorView: e => e.message,
+    errorView: e => e.message, errorLine: e => e.message,
   });
   const done = openQueue('run-a');
   await tick();
   const row = () => find(body, n => n.selector.startsWith('li.dq-item'));
   return {
-    app, calls, copies, errors, row, body,
+    app, calls, copies, errors, toasts, row, body,
+    setView: fn => fn(view),
+    failNextEdit: () => { failEdit = true; },
+    failReads: v => { failQueue = v; },
+    modalButton: label => buttons.find(b => b.label === label),
     setFull: value => { readResult = value; },
     full: () => structuredClone(readResult),
     resolve: value => loaded.resolve(value || structuredClone(readResult)),
     switchHost: () => { host = 'host-b'; listeners.get('host')?.(); },
     roundTripHost: () => { listeners.get('host')?.(); host = 'host-a'; },
     roundTripWorkspace: () => { listeners.get('workspace')?.(); app.wsId = 'ws-a'; },
-    refresh: async () => { listeners.get('agents')?.(); await tick(); },
+    emitAgents: async payload => { listeners.get('agents')?.(payload); await tick(); },
+    refresh: async ({ mutate = true } = {}) => {
+      if (mutate) {
+        const target = later ? view.later[0] : view.items[0];
+        if (target) target.updated = '2026-11-16T00:01:00Z';
+      }
+      listeners.get('agents')?.(); await tick();
+    },
     close: async () => { closed.resolve(); await done; },
   };
 }
@@ -194,8 +217,11 @@ test('every desktop queue/receipt call opts into previews; full item reads retai
   const api = vm.runInNewContext(`({${table}})`, { enc: encodeURIComponent, req: (...args) => { calls.push(args); return { delivered: true }; } });
   api.queue('run/a'); api.enqueue('run/a', { text: original }, { attempt: 'one-attempt' });
   api.reorderQueue('run/a', ['id']); api.clearQueue('run/a', ['id']); api.editQueued('run/a', 'id/b', { text: original });
-  api.withdrawQueued('run/a', 'id/b'); api.sendQueued('run/a', 'id/b'); api.hideNativeQueued('run/a', 'id/b'); api.flushQueue('run/a');
+  api.withdrawQueued('run/a', 'id/b'); api.sendQueued('run/a', 'id/b'); api.hideNativeQueued('run/a', 'id/b'); api.hideNativeAccepted('run/a', ['id/a', 'id/b']); api.flushQueue('run/a');
   for (const call of calls) assert.match(call[1], /^\/api\/agents\/run%2Fa\/queue.*\?bounded=1$/);
+  const bulk = calls.find(c => c[0] === 'DELETE' && c[1] === '/api/agents/run%2Fa/queue/native?bounded=1');
+  assert.ok(bulk, 'hideNativeAccepted uses DELETE /queue/native?bounded=1');
+  assert.deepEqual(JSON.parse(JSON.stringify(bulk[2])), { ids: ['id/a', 'id/b'] });
   assert.equal(calls[1][3].attempt, 'one-attempt');
   api.queueItem('run/a', 'id/b');
   assert.equal(calls.at(-1)[0], 'GET');
@@ -205,4 +231,58 @@ test('every desktop queue/receipt call opts into previews; full item reads retai
   assert.equal(calls.at(-1)[3].signal, reads.signal);
   api.queueItem('run/a', 'id/b', { signal: reads.signal });
   assert.equal(calls.at(-1)[3].signal, reads.signal);
+});
+
+test('UX-19: active edit survives background refreshes, failed saves, read errors; cancel applies deferred view and clear warns', async () => {
+  const f = await fixture();
+  try {
+    const row = f.row();
+    await button(row, '编辑').props.onclick();
+    const ta = find(row, n => n.selector === 'textarea.text.dq-edit');
+    assert.ok(ta);
+    ta.value = 'in-progress user edit';
+
+    // Foreign host/ws agents events are ignored completely (0 extra GETs).
+    const beforeForeign = f.calls.filter(x => x[0] === 'queue').length;
+    await f.emitAgents({ hostID: 'other-host', wsID: 'ws-a' });
+    await f.emitAgents({ hostID: 'host-a', wsID: 'other-ws' });
+    assert.equal(f.calls.filter(x => x[0] === 'queue').length, beforeForeign);
+
+    // Same-host refresh with mutated queue defers DOM replacement instead of destroying textarea.
+    f.setView(v => { v.items.push({ id: 'item-b', text: 'added during edit', submit: true, target: { ...identity } }); });
+    await f.emitAgents({ hostID: 'host-a', wsID: 'ws-a' });
+    assert.equal(find(f.body, n => n.selector === 'textarea.text.dq-edit'), ta, 'textarea survives background queue change');
+    assert.equal(ta.value, 'in-progress user edit');
+
+    // Read error during active edit does NOT tear down the list.
+    f.failReads(true);
+    await f.emitAgents();
+    assert.equal(find(f.body, n => n.selector === 'textarea.text.dq-edit'), ta, 'read error does not destroy active edit');
+    f.failReads(false);
+
+    // 清空 refuses and warns while deferredView is pending.
+    await f.modalButton('清空').onClick();
+    assert.equal(f.calls.some(x => x[0] === 'clear'), false);
+    assert.ok(f.toasts.some(t => /编辑|未应用/.test(t)));
+
+    // Failed editQueued preserves textarea and lets user retry 保存.
+    f.failNextEdit();
+    button(row, '保存').props.onclick();
+    await tick();
+    assert.equal(find(f.body, n => n.selector === 'textarea.text.dq-edit'), ta, 'failed save preserves textarea');
+    button(row, '保存').props.onclick();
+    await tick();
+    assert.equal(f.calls.filter(x => x[0] === 'edit').length, 2, 'retry save works after failed save');
+    assert.equal(find(f.body, n => n.selector === 'textarea.text.dq-edit'), null, 'successful save exits edit mode');
+
+    // Test 取消 restores deferredView without extra network read.
+    const row2 = f.row();
+    await button(row2, '编辑').props.onclick();
+    f.setView(v => { v.items.push({ id: 'item-c', text: 'deferred third item', submit: true, target: { ...identity } }); });
+    await f.emitAgents();
+    const getsBeforeCancel = f.calls.filter(x => x[0] === 'queue').length;
+    button(row2, '取消').props.onclick();
+    assert.equal(f.calls.filter(x => x[0] === 'queue').length, getsBeforeCancel, 'cancel applies deferredView locally');
+    assert.match(f.body.textContent, /deferred third item/);
+  } finally { await f.close(); }
 });

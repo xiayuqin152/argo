@@ -13,7 +13,22 @@ let sourceGeneration;
 let modelModule;
 let modelURL;
 
+class VirtualCell {
+  constructor(chars, width, empty) {
+    this._chars = chars;
+    this._width = width;
+    this._empty = empty;
+  }
+  getChars() { return this._chars; }
+  getWidth() { return this._width; }
+  getCode() { return this._empty ? 0 : (this._chars.codePointAt(0) || 0); }
+}
+
 function bufferLine(row, span) {
+  const cells = row.cells;
+  let cursorCol = 0;
+  let cursorIdx = 0;
+  let cursorDelta = 0;
   return {
     isWrapped: row.isWrapped,
     length: span,
@@ -23,16 +38,27 @@ function bufferLine(row, span) {
       let offset = col;
       let chars;
       let width = 1;
-      for (let i = 0; i < row.cells.length && row.cells[i] <= col; i += 3) {
-        const at = row.cells[i], value = row.cells[i + 1], cellWidth = row.cells[i + 2];
-        if (at === col) { chars = value; width = cellWidth; break; }
-        offset += cellWidth === 0 ? -1 : (value.length || 1) - 1;
+      if (cells.length > 0) {
+        if (col < cursorCol) {
+          cursorIdx = 0;
+          cursorDelta = 0;
+        }
+        while (cursorIdx < cells.length && cells[cursorIdx] < col) {
+          const value = cells[cursorIdx + 1], cellWidth = cells[cursorIdx + 2];
+          cursorDelta += cellWidth === 0 ? -1 : (value.length || 1) - 1;
+          cursorIdx += 3;
+        }
+        cursorCol = col;
+        if (cursorIdx < cells.length && cells[cursorIdx] === col) {
+          chars = cells[cursorIdx + 1];
+          width = cells[cursorIdx + 2];
+        }
+        offset = col + cursorDelta;
       }
       chars ??= row.text[offset] || ' ';
       // Map only the cell the engine actually asks about. Wrapped megabyte
       // lines must not materialize a second per-character object graph here.
-      return { getChars: () => chars, getWidth: () => width,
-        getCode: () => col === span - 1 && row.empty ? 0 : (chars.codePointAt(0) || 0) };
+      return new VirtualCell(chars, width, col === span - 1 && row.empty);
     },
   };
 }

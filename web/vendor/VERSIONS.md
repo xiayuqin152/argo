@@ -157,6 +157,30 @@ does not defer parsing or acknowledgements, or change reading anchors.
 Revalidate with `web/dev/test/xterm-viewport.test.mjs` (real parser, Viewport,
 scrollbar and RenderService, controlled DOM/frame delivery).
 
+`xterm/xterm.mjs` also patches four scroll/dimension sync gaps in 6.0.0:
+1. `InputHandler.eraseInDisplay` case 3 (CSI 3 J): after trimming scrollback and
+   clamping `ybase`/`ydisp`, reconciles `_bufferService.isUserScrolling` when
+   the active buffer is the normal buffer (preserving alt-screen isolation),
+   marks `0..rows-1` dirty when the viewport was previously scrolled above
+   `ybase` (including under DECSTBM scroll regions), and emits
+   `_bufferService._onScroll` instead of `_inputHandler._onScroll` so public
+   `onScroll`, `Viewport.queueSync()`, and overview ruler updates run once
+   without freezing auto-scroll or leaving stale "新输出"/"更早的输出" hints.
+2. `CoreBrowserTerminal.clear()`: resets `_bufferService.isUserScrolling` when
+   clearing the normal buffer and emits `_bufferService._onScroll` instead of
+   bypassing `BufferService` with `this._onScroll`.
+3. `RenderService.handleDevicePixelRatioChange()`: calls
+   `_fireOnCanvasResize()` after `renderer.handleDevicePixelRatioChange()` and
+   before `refreshRows(0, _rowCount - 1)` so cell-height changes across
+   Retina/non-Retina displays at unchanged cols×rows queue a viewport sync for
+   the same frame (and stay DOM-write-free while paused until reveal).
+4. `RenderService.handleCharSizeChanged()`: when `_renderer.value` is present,
+   calls `_fireOnCanvasResize()` after `renderer.handleCharSizeChanged()` so
+   recovering from an initial 0×0 char measurement syncs viewport dimensions
+   immediately without waiting for a resize.
+Revalidate these four patches with `web/dev/test/xterm-viewport.test.mjs` and
+`web/dev/test/terminal-reading-position.test.mjs`.
+
 `RenderService.refreshRows` also flushes a completed synchronized-output block
 while paused. DEC2026 END requests this refresh after clearing the mode; the
 old early return left its timer alive, allowing that deadline to terminate a

@@ -210,3 +210,38 @@ test('reset drops a composition and its carry', () => {
 test('Quick Open respects the modal IME guard across real event propagation', () => {
   execFileSync(process.execPath, ['--experimental-vm-modules', fileURLToPath(new URL('./quick-open-ime.vm.mjs', import.meta.url))], { timeout: 10000, stdio: 'pipe' });
 });
+
+test('UX-05: non-Enter Process/229 keys (Space/Digit1/punctuation) do not arm pending Enter', () => {
+  for (const code of ['Space', 'Digit1', 'Comma', 'Period']) {
+    const { g } = guard();
+    g.start();
+    assert.equal(g.ownsKeyDown(ev({ key: 'Process', code, keyCode: 229, isComposing: true })), true);
+    assert.equal(g.pending(), false, `${code} must not arm Enter carry`);
+    g.end();
+    const enter = ev({ key: 'Enter', code: 'Enter', keyCode: 13 });
+    assert.equal(g.ownsKeyDown(enter), false, `immediate Enter after ${code} commit must submit`);
+    assert.equal(enter.prevented, false);
+  }
+});
+
+test('UX-05: non-composing Process/229 punctuation does not arm carry while Enter/229 and composing Enter/NumpadEnter still do', () => {
+  const { g: direct } = guard();
+  assert.equal(direct.ownsKeyDown(ev({ key: 'Process', code: 'Comma', keyCode: 229, isComposing: false })), true);
+  assert.equal(direct.pending(), false);
+  assert.equal(direct.ownsKeyDown(ev({ key: 'Enter', code: 'Enter', keyCode: 13 })), false);
+
+  for (const code of ['Enter', 'NumpadEnter', undefined]) {
+    const { g } = guard();
+    g.start();
+    assert.equal(g.ownsKeyDown(ev({ key: 'Process', code, keyCode: 229, isComposing: true })), true);
+    assert.equal(g.pending(), true, `composing Process/229 with code=${code} arms carry`);
+    g.end();
+    const redispatch = ev({ key: 'Enter', code: 'Enter', keyCode: 13 });
+    assert.equal(g.ownsKeyDown(redispatch), true);
+    assert.equal(redispatch.prevented, true);
+  }
+
+  const { g: late } = guard();
+  assert.equal(late.ownsKeyDown(ev({ key: 'Enter', code: 'Enter', keyCode: 229, isComposing: false })), true);
+  assert.equal(late.pending(), true, 'late Safari Enter/229 still arms carry');
+});

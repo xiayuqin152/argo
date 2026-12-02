@@ -101,7 +101,7 @@ window.addEventListener('drop', (e) => {
 
 // ---------- insert ----------
 async function insert(t, paths, uploaded) {
-  const { hostID, terminal, target, valid, cwd, agent } = t.context;
+  const { hostID, terminal, run, target, valid, cwd, agent } = t.context;
   const changed = () => toast(`页面或终端会话已切换，没有插入路径${uploaded ? `；文件已上传到原主机 ${hostID}：${paths.join('、')}` : ''}`, 'warn');
   if (!valid()) { changed(); return false; }
   const p = paneOf(terminal, hostID);
@@ -113,7 +113,7 @@ async function insert(t, paths, uploaded) {
   // while the Agent works, a bracketed paste without Enter otherwise; a CLI
   // started by hand gets loomd's dialog check (BG196-03).
   const sent = p.isAgentPane
-    ? (await deliver({ terminal, hostID, target, text, source: 'drop', valid, focus: false })).ok
+    ? (await deliver({ terminal, run, hostID, target, text, source: 'drop', valid, focus: false })).ok
     : await writeTo(terminal, dropPaste(text, { agent: false, bracketedMode: p.bracketedMode }), hostID, valid);
   if (!valid()) { if (!sent) changed(); return sent; }
   if (sent) focusTerminal(terminal);

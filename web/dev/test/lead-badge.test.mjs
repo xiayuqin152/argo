@@ -180,6 +180,7 @@ function tabPage(initial, createPane = null) {
     stamp: (node) => node, patchChildren: (parent, children) => { parent.children = children; },
     scrollIntoStrip: noop, fadeTabs: noop, syncRenameLatest: noop, tabsSignature: '',
     leafKeys, stateLabel, statusText, terminalCreatorLines, linkUnknown: () => false,
+    terminalFocusPending: () => false,
   };
   if (!createPane) {
     const method = terminalSource.match(/^  card\(\) \{[^\n]+/m)?.[0];

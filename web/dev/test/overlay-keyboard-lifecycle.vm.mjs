@@ -599,3 +599,116 @@ test('control/K05: danger confirmation keeps the safe button; explicit primary a
   assert.equal(await form, 'submitted');
   assert.equal(p.document.activeElement === p.terminal, true);
 });
+
+test('UX-25: contextMenu blur and outside click close without stealing focus from editor or native panes', async () => {
+  const p = await overlayPage();
+  const { h } = p.util;
+  const anchor = h('button', { type: 'button', 'aria-expanded': 'false' }, 'more');
+  const editorFrame = h('iframe', { 'aria-label': 'editor' });
+  p.document.body.append(anchor, editorFrame);
+
+  // 1. Window blur after focus moved to an iframe (VS Code editor) keeps iframe focus.
+  p.terminal.focus();
+  let terminalFocuses = 0;
+  p.terminal.addEventListener('focusin', () => terminalFocuses++);
+  p.ui.contextMenu(10, 10, [{ label: 'item 1', onClick: () => {} }], { anchor });
+  assert.equal(p.ui.menuOpen(), true);
+  assert.equal(anchor.getAttribute('aria-expanded'), 'true');
+  editorFrame.focus();
+  p.dispatch(p.window, 'blur');
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(p.ui.menuOpen(), false);
+  assert.equal(anchor.getAttribute('aria-expanded'), 'false');
+  assert.equal(p.document.activeElement === editorFrame, true, 'blur into editor iframe keeps editor focus');
+  assert.equal(terminalFocuses, 0, 'blur never bounces focus back to the previous terminal');
+
+  // 2. WKWebView / OS window blur where document.activeElement stays inside the menu.
+  p.terminal.focus();
+  terminalFocuses = 0;
+  const wkMenu = p.ui.contextMenu(10, 10, [{ label: 'item 1', onClick: () => {} }], { anchor });
+  assert.equal(wkMenu.contains(p.document.activeElement), true);
+  p.dispatch(p.window, 'blur');
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(p.ui.menuOpen(), false);
+  assert.equal(anchor.getAttribute('aria-expanded'), 'false');
+  assert.equal(terminalFocuses, 0, 'OS window blur does not restore focus to the previous terminal');
+
+  // 3. Outside click closes without restoring focus to the previous terminal.
+  p.terminal.focus();
+  terminalFocuses = 0;
+  p.ui.contextMenu(10, 10, [{ label: 'item 1', onClick: () => {} }], { anchor });
+  p.dispatch(p.destination, 'mousedown');
+  p.destination.focus();
+  assert.equal(p.ui.menuOpen(), false);
+  assert.equal(anchor.getAttribute('aria-expanded'), 'false');
+  assert.equal(p.document.activeElement === p.destination, true);
+  assert.equal(terminalFocuses, 0, 'outside mousedown never steals focus back to opener');
+
+  // 4. Programmatic closeMenu() (workspace/host switch) also suppresses focus theft.
+  p.terminal.focus();
+  terminalFocuses = 0;
+  p.ui.contextMenu(10, 10, [{ label: 'item 1', onClick: () => {} }], { anchor });
+  p.destination.focus();
+  p.ui.closeMenu();
+  assert.equal(p.ui.menuOpen(), false);
+  assert.equal(anchor.getAttribute('aria-expanded'), 'false');
+  assert.equal(p.document.activeElement === p.destination, true);
+  assert.equal(terminalFocuses, 0);
+});
+
+test('UX-25: contextMenu Escape, action, dialog handoff, and replace preserve opener return without focus bounce', async () => {
+  const p = await overlayPage();
+  const { h } = p.util;
+  const anchor1 = h('button', { type: 'button' }, 'menu-1');
+  const anchor2 = h('button', { type: 'button' }, 'menu-2');
+  p.document.body.append(anchor1, anchor2);
+
+  // 1. Escape returns focus to the opener.
+  p.terminal.focus();
+  p.ui.contextMenu(10, 10, [{ label: 'first', onClick: () => {} }], { anchor: anchor1 });
+  escape(p);
+  assert.equal(p.ui.menuOpen(), false);
+  assert.equal(anchor1.getAttribute('aria-expanded'), 'false');
+  assert.equal(p.document.activeElement === p.terminal, true);
+
+  // 2. Menu item action returns focus to the opener.
+  let clicked = 0;
+  p.ui.contextMenu(10, 10, [{ label: 'run', onClick: () => { clicked++; } }], { anchor: anchor1 });
+  p.document.activeElement.onclick();
+  assert.equal(clicked, 1);
+  assert.equal(p.ui.menuOpen(), false);
+  assert.equal(p.document.activeElement === p.terminal, true);
+
+  // 3. keep: true dialog handoff with custom reason ('codex-context') returns opener before modal captures it.
+  let modalPending;
+  p.ui.contextMenu(10, 10, [{
+    label: 'open dialog',
+    keep: true,
+    onClick: () => {
+      p.ui.closeMenu('codex-context');
+      modalPending = p.ui.modal({ title: 'handoff', body: h('input') });
+    },
+  }], { anchor: anchor1 });
+  p.document.activeElement.onclick();
+  assert.equal(p.ui.menuOpen(), false);
+  assert.equal(p.ui.dialogOpen(), true);
+  escape(p);
+  assert.equal(await modalPending, null);
+  assert.equal(p.document.activeElement === p.terminal, true, 'dialog opened from keep:true menu restores original opener');
+
+  // 4. Replacing an open menu carries its original opener without bouncing focus onto prev.
+  p.terminal.focus();
+  let focusBounces = 0;
+  p.terminal.addEventListener('focusin', () => focusBounces++);
+  const firstMenu = p.ui.contextMenu(10, 10, [{ label: 'm1', onClick: () => {} }], { anchor: anchor1 });
+  assert.equal(firstMenu.contains(p.document.activeElement), true);
+  const secondMenu = p.ui.contextMenu(20, 20, [{ label: 'm2', onClick: () => {} }], { anchor: anchor2 });
+  assert.equal(anchor1.getAttribute('aria-expanded'), 'false');
+  assert.equal(anchor2.getAttribute('aria-expanded'), 'true');
+  assert.equal(focusBounces, 0, 'closeMenu("replace") does not bounce focusin onto the previous opener');
+  assert.equal(secondMenu.contains(p.document.activeElement), true);
+  escape(p);
+  assert.equal(p.ui.menuOpen(), false);
+  assert.equal(anchor2.getAttribute('aria-expanded'), 'false');
+  assert.equal(p.document.activeElement === p.terminal, true, 'Escape on replacement menu still restores original opener');
+});

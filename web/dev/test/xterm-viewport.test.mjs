@@ -308,3 +308,169 @@ test('pre-populated buffer opened into a fresh Viewport syncs scrollHeight witho
   assert.ok(fresh._scrollableElement.getScrollPosition().scrollTop > 0, 'scrollTop starts at bottom of pre-populated buffer');
   assert.ok(ev);
 });
+
+test('CSI 3 J while scrolled up reconciles isUserScrolling, marks dirty under DECSTBM, and resumes auto-scroll', async t => {
+  const f = viewportFixture(t, { visible: true, cols: 20, rows: 6 });
+  await write(f.term, lines(120)); f.frame();
+  f.term.scrollToLine(40); f.frame(); f.aligned(40);
+  assert.equal(f.term._core._bufferService.isUserScrolling, true);
+
+  // Set a narrow DECSTBM scroll region before standalone CSI 3 J.
+  await write(f.term, '\x1b[2;5r');
+  const publicScrolls = [];
+  const off = f.term.onScroll(y => publicScrolls.push(y));
+  t.after(() => off.dispose());
+  const dirty = f.term._core._inputHandler._dirtyRowTracker;
+  const dirtyRanges = [];
+  const origMarkRange = dirty.markRangeDirty.bind(dirty);
+  dirty.markRangeDirty = (start, end) => { dirtyRanges.push([start, end]); return origMarkRange(start, end); };
+  f.resetStats();
+
+  await write(f.term, '\x1b[3J');
+  assert.equal(f.term.buffer.active.baseY, 0);
+  assert.equal(f.term.buffer.active.viewportY, 0);
+  assert.equal(f.term._core._bufferService.isUserScrolling, false, 'CSI 3 J clears stale isUserScrolling on normal buffer');
+  assert.deepEqual(publicScrolls, [0], 'CSI 3 J fires public onScroll once with ydisp=0');
+  assert.equal(f.stats.bufferScrollEvents, 1, 'CSI 3 J emits _bufferService._onScroll once');
+  assert.ok(dirtyRanges.some(([s, e]) => s === 0 && e === 5), 'CSI 3 J marks full viewport dirty even under DECSTBM');
+  f.frame(); f.aligned(0);
+  assert.equal(f.viewport._scrollableElement.getScrollDimensions().scrollHeight, 6 * 18);
+
+  // Subsequent output must auto-scroll instead of freezing at line 0.
+  await write(f.term, '\x1b[r' + lines(20, 200)); f.frame();
+  assert.ok(f.term.buffer.active.baseY > 0);
+  assert.equal(f.term.buffer.active.viewportY, f.term.buffer.active.baseY);
+  f.aligned(f.term.buffer.active.baseY);
+});
+
+test('Terminal.clear() while scrolled up resets isUserScrolling, emits buffer scroll, and resumes auto-scroll', async t => {
+  const f = viewportFixture(t, { visible: true, cols: 20, rows: 6 });
+  await write(f.term, lines(120)); f.frame();
+  f.term.scrollToLine(40); f.frame(); f.aligned(40);
+  assert.equal(f.term._core._bufferService.isUserScrolling, true);
+
+  const publicScrolls = [];
+  const off = f.term.onScroll(y => publicScrolls.push(y));
+  t.after(() => off.dispose());
+  f.resetStats();
+
+  f.term.clear();
+  assert.equal(f.term.buffer.active.baseY, 0);
+  assert.equal(f.term.buffer.active.viewportY, 0);
+  assert.equal(f.term._core._bufferService.isUserScrolling, false);
+  assert.deepEqual(publicScrolls, [0]);
+  assert.equal(f.stats.bufferScrollEvents, 1);
+  f.frame(); f.aligned(0);
+
+  await write(f.term, lines(20, 200)); f.frame();
+  assert.ok(f.term.buffer.active.baseY > 0);
+  assert.equal(f.term.buffer.active.viewportY, f.term.buffer.active.baseY);
+  f.aligned(f.term.buffer.active.baseY);
+});
+
+test('CSI 3 J and clear() on alternate screen preserve scrolled-up normal buffer state', async t => {
+  const f = viewportFixture(t, { visible: true, cols: 20, rows: 6 });
+  await write(f.term, lines(120)); f.frame();
+  f.term.scrollToLine(40); f.frame(); f.aligned(40);
+  const before = top(f.term);
+  assert.equal(f.term._core._bufferService.isUserScrolling, true);
+
+  await write(f.term, '\x1b[?1049hALT-1\r\nALT-2\r\n'); f.frame();
+  assert.equal(f.term.buffer.active.type, 'alternate');
+  await write(f.term, '\x1b[3J');
+  f.term.clear();
+  assert.equal(f.term._core._bufferService.isUserScrolling, true, 'alt-screen erase/clear never clobbers normal isUserScrolling');
+
+  await write(f.term, '\x1b[?1049l'); f.frame();
+  assert.equal(f.term.buffer.active.type, 'normal');
+  assert.equal(f.term.buffer.active.viewportY, 40);
+  assert.equal(top(f.term), before);
+  f.aligned(40);
+  await write(f.term, lines(5, 200)); f.frame();
+  assert.equal(f.term.buffer.active.viewportY, 40, 'normal buffer stays anchored instead of jumping to bottom');
+});
+
+test('handleCharSizeChanged recovers from 0x0 initial measurement without a resize and guards null renderer', async t => {
+  const f = viewportFixture(t, { visible: true, cols: 20, rows: 6 });
+  await write(f.term, lines(120)); f.frame();
+  let dimEvents = 0;
+  const off = f.render.onDimensionsChange(() => dimEvents++);
+  t.after(() => off.dispose());
+
+  // Early Terminal.open(): renderer may be null when char size fires.
+  const prevRenderer = f.render._renderer.value;
+  f.render._renderer.value = null;
+  assert.doesNotThrow(() => f.render.handleCharSizeChanged());
+  assert.equal(dimEvents, 0);
+
+  // Start at 0x0 (hidden/unmeasured open): _fireOnCanvasResize suppresses 0x0.
+  const dims = { css: { cell: { width: 0, height: 0 }, canvas: { width: 0, height: 0 } } };
+  f.render.setRenderer({
+    dimensions: dims,
+    onRequestRedraw: () => ({ dispose() {} }),
+    dispose() {}, clear() {}, handleSelectionChanged() {},
+    handleResize(c, r) { dims.css.canvas = { width: c * dims.css.cell.width, height: r * dims.css.cell.height }; },
+    handleCharSizeChanged() { dims.css.cell = { width: 10, height: 18 }; dims.css.canvas = { width: 20 * 10, height: 6 * 18 }; },
+    renderRows() { f.stats.renderRows++; },
+  });
+  assert.equal(dimEvents, 0, '0x0 dimensions are suppressed');
+  f.frame();
+
+  // Char size measurement completes with valid metrics at the same cols x rows.
+  f.render.handleCharSizeChanged();
+  assert.equal(dimEvents, 1, 'handleCharSizeChanged fires onDimensionsChange once');
+  assert.equal(f.viewport._syncPending, true);
+  f.frame();
+  assert.equal(f.viewport._scrollableElement.getScrollDimensions().scrollHeight, f.term.buffer.active.length * 18);
+  assert.equal(f.viewport._scrollableElement.getScrollDimensions().height, 6 * 18);
+  assert.equal(f.viewport._scrollableElement.getScrollPosition().scrollTop, f.term.buffer.active.viewportY * 18);
+  f.render._renderer.value = prevRenderer;
+});
+
+test('DPR change at unchanged cols x rows fires onDimensionsChange before refreshRows and syncs viewport', async t => {
+  const f = viewportFixture(t, { visible: true, cols: 20, rows: 6 });
+  await write(f.term, lines(120)); f.frame(); f.aligned();
+  const order = [];
+  const origRefresh = f.render.refreshRows.bind(f.render);
+  f.render.refreshRows = (...args) => { order.push(['refreshRows', f.viewport._syncPending]); return origRefresh(...args); };
+  const off = f.render.onDimensionsChange(() => order.push(['onDimensionsChange', f.dimensions.css.cell.height]));
+  t.after(() => off.dispose());
+  f.render._renderer.value.handleDevicePixelRatioChange = () => {
+    order.push(['renderer.handleDevicePixelRatioChange']);
+    f.dimensions.css.cell.height = 19;
+    f.dimensions.css.canvas.height = 6 * 19;
+  };
+
+  f.render.handleDevicePixelRatioChange();
+  assert.deepEqual(order, [
+    ['renderer.handleDevicePixelRatioChange'],
+    ['onDimensionsChange', 19],
+    ['refreshRows', true],
+  ], '_fireOnCanvasResize runs after renderer DPR update and before refreshRows');
+  assert.equal(f.viewport._syncPending, true);
+  f.frame();
+  f.aligned();
+  assert.equal(f.viewport._scrollableElement.getScrollDimensions().scrollHeight, f.term.buffer.active.length * 19);
+  assert.equal(f.viewport._scrollableElement.getScrollDimensions().height, 6 * 19);
+});
+
+test('DPR change while paused performs zero DOM writes and syncs once on reveal', async t => {
+  const f = viewportFixture(t, { visible: false, cols: 20, rows: 6 });
+  await write(f.term, lines(120)); f.frame();
+  f.resetStats();
+  f.render._renderer.value.handleDevicePixelRatioChange = () => {
+    f.dimensions.css.cell.height = 20;
+    f.dimensions.css.canvas.height = 6 * 20;
+  };
+
+  f.render.handleDevicePixelRatioChange();
+  assert.equal(f.viewport._syncPending, true);
+  assert.equal(f.stats.styleWrites, 0, 'paused DPR change makes zero scrollbar style writes');
+  assert.equal(f.stats.scrollbarDimensions, 0);
+
+  f.visible(true); f.frame();
+  f.aligned();
+  assert.equal(f.stats.scrollbarDimensions, 1);
+  assert.equal(f.viewport._scrollableElement.getScrollDimensions().scrollHeight, f.term.buffer.active.length * 20);
+  assert.equal(f.viewport._scrollableElement.getScrollDimensions().height, 6 * 20);
+});

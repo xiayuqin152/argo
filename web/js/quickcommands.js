@@ -362,6 +362,7 @@ async function typeCommand(id, item, opts, existing = false) {
   const whole = submit ? { attempt: newAttemptID(), waitLink: LINK_WAIT_MS } : {};
   if (submit && writesPaused()) toast(`等连接恢复后发送（最多 ${LINK_WAIT_MS / 1000} 秒）`);
   const r = await term.quickSend(id, data, submit, { ...whole, hostID: opts.hostID, valid: opts.valid });
+  if (r.code === 'dialog_enter' || r.code === 'guard' || (r.code === 'dialog' && !r.unknown)) { blocked(id, item, r, opts); return r.ok; }
   if (r.unknown) { toast('接收结果未知 · 请查看原会话', 'warn'); return true; }
   if (r.code) blocked(id, item, r, opts);
   return r.ok;

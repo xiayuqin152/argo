@@ -6,8 +6,10 @@ import { unmanagedAgents } from './manual-agents.js';
 // Both inputs are the selected host's existing caches. Changing workspace
 // does not change this list; HostScopedMap selects another slot on host moves.
 export function hostAgentSummary(byWs, terminals = [], now = Date.now()) {
-  const cards = [...byWs.values()].flat();
-  const manual = unmanagedAgents(terminals, cards);
+  const rawCards = [...byWs.values()].flat();
+  const manual = unmanagedAgents(terminals, rawCards);
+  const manualTerms = manual.length ? new Set(manual.map((a) => a.terminal)) : null;
+  const cards = manualTerms ? rawCards.filter((a) => !manualTerms.has(a?.terminal)) : rawCards;
   return { ...agentSummary(cards, manual, now), cards, manual };
 }
 

@@ -103,3 +103,19 @@ test('host-wide managed and manual transitions remain available for live announc
   terminals[0].unmanaged.state = 'waiting';
   assert.deepEqual(announce(snapshot(), now + 1), ['build 完成', 'codex 等你回答']);
 });
+
+test('host summary drops superseded released/exited managed cards when a live unmanaged CLI takes the terminal', () => {
+  for (const marker of [{ released: true }, { endReason: 'exit' }, { exitCode: 0 }]) {
+    const superseded = card('old-run', 'error', { ws: 'api', terminal: 't-shared', ...marker });
+    const active = card('live-run', 'working', { ws: 'api', terminal: 't-active' });
+    const byWs = new Map([['api', [superseded, active]]]);
+    const terminals = [
+      { id: 't-shared', ws: 'api', alive: true, unmanaged: { engine: 'claude', state: 'waiting', attention: 5 } },
+      { id: 't-active', ws: 'api', alive: true, unmanaged: { engine: 'codex', state: 'waiting', attention: 5 } },
+    ];
+    const s = hostAgentSummary(byWs, terminals, now);
+    assert.deepEqual(s.cards.map((a) => a.run), ['live-run'], JSON.stringify(marker));
+    assert.deepEqual(s.manual.map((a) => a.terminal), ['t-shared'], JSON.stringify(marker));
+    assert.equal(s.top, 'unmanaged:t-shared');
+  }
+});

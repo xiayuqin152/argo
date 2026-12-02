@@ -530,3 +530,120 @@ test('Terminal target change during origin await retains the uploaded path and f
   assert.equal(x.posts.length, 1, 'cancelled origin wait releases the FIFO turn');
   assert.equal(x.posts[0].body.target.session, 'replacement-session', 'only a new paste may target the replacement');
 });
+
+test('UX-03: brand-new session waiting, Gemini/OpenCode skipping terminalChat, managed run pass-through, and resolvedSession race', async t => {
+  await t.test('brand-new Claude session with empty session + waiting delivers with target: null', async () => {
+    const f = terminal(), delivered = [];
+    f.p.info.unmanaged = { engine: 'claude' };
+    f.context.agentDeliver = async (req) => { delivered.push(req); return { ok: true }; };
+    const origApi = f.context.apiFor;
+    const queries = [];
+    f.context.apiFor = (h) => ({
+      ...origApi(h),
+      terminalChat: async (id, q) => { queries.push({ id, q }); return { waiting: '正在等待原生会话记录' }; },
+    });
+    await f.p.pasteImages([image('first.png')], 'prompt');
+    assert.deepEqual(JSON.parse(JSON.stringify(queries)), [{ id: 'term', q: { session: '', identity: 1 } }]);
+    assert.equal(delivered.length, 2);
+    assert.equal(delivered[0].target, null);
+    assert.equal(delivered[0].text, '/uploads/first.png ');
+    assert.equal(delivered[1].text, 'prompt');
+  });
+
+  await t.test('Gemini and OpenCode skip terminalChat completely and deliver with target: null', async () => {
+    for (const engine of ['gemini', 'opencode']) {
+      const f = terminal(), delivered = [];
+      let chatCalls = 0;
+      f.p.info.unmanaged = { engine };
+      f.context.agentDeliver = async (req) => { delivered.push(req); return { ok: true }; };
+      const origApi = f.context.apiFor;
+      f.context.apiFor = (h) => ({
+        ...origApi(h),
+        terminalChat: async () => { chatCalls++; return { waiting: 'unexpected' }; },
+      });
+      await f.p.pasteImages([image('g.png')]);
+      assert.equal(chatCalls, 0, `${engine} must not call terminalChat`);
+      assert.equal(delivered.length, 1);
+      assert.equal(delivered[0].target, null);
+    }
+  });
+
+  await t.test('managed Agent passes run to agentDeliver even when session is initially empty', async () => {
+    const f = terminal(), delivered = [];
+    f.p.agent = { run: 'run-new', engine: 'claude', session: '' };
+    f.p.info.unmanaged = null;
+    f.context.agentDeliver = async (req) => { delivered.push(req); return { ok: true }; };
+    const origApi = f.context.apiFor;
+    f.context.apiFor = (h) => ({ ...origApi(h), terminalChat: async () => ({ waiting: 'waiting' }) });
+    await f.p.pasteImages([image('m.png')]);
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].run, 'run-new');
+    assert.equal(delivered[0].target, null);
+  });
+
+  await t.test('empty initial session locks resolvedSession from origin: allows empty/matching, rejects switched session', async () => {
+    const f = terminal(), delivered = [], gate = deferred(), entered = deferred();
+    f.p.info.unmanaged = { engine: 'claude' };
+    f.context.agentDeliver = async (req) => {
+      delivered.push({ valid: req.valid(), target: req.target, text: req.text });
+      return { ok: true };
+    };
+    const origApi = f.context.apiFor;
+    f.context.apiFor = (h) => ({
+      ...origApi(h),
+      terminalChat: async () => ({ identity: { engine: 'claude', session: 'one', pid: 42, start: '1', started: '2026-11-20T00:00:00Z' } }),
+      pasteImage: async (file) => { entered.resolve(); await gate.promise; return { path: `/uploads/${file.name}` }; },
+    });
+    const batch = f.p.pasteImages([image('a.png')]);
+    await entered.promise;
+    // Pane still hasn't polled session ('') -> valid() permits !session && !curSession.
+    gate.resolve();
+    await batch;
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].valid, true);
+    assert.equal(delivered[0].target.session, 'one');
+
+    // Now test switching to 'two' while upload is in flight -> rejected!
+    const f2 = terminal(), delivered2 = [], gate2 = deferred(), entered2 = deferred();
+    f2.p.info.unmanaged = { engine: 'claude' };
+    f2.context.agentDeliver = async (req) => { delivered2.push(req); return { ok: true }; };
+    const origApi2 = f2.context.apiFor;
+    f2.context.apiFor = (h) => ({
+      ...origApi2(h),
+      terminalChat: async () => ({ identity: { engine: 'claude', session: 'one', pid: 42, start: '1', started: '2026-11-20T00:00:00Z' } }),
+      pasteImage: async (file) => { entered2.resolve(); await gate2.promise; return { path: `/uploads/${file.name}` }; },
+    });
+    const batch2 = f2.p.pasteImages([image('b.png')]);
+    await entered2.promise;
+    f2.p.info.unmanaged.session = { id: 'two' };
+    gate2.resolve();
+    await batch2;
+    assert.equal(delivered2.length, 0, 'switching from resolved session one to two must abort delivery');
+  });
+});
+
+test('UX-28: plain-shell program_input refusal triggers refreshCwd and copy recovery for image and mixed text without dead-end retry', async () => {
+  const f = terminal({ plain: true });
+  let refreshed = 0;
+  let pastedRaw = 0;
+  f.p.refreshCwd = () => { refreshed++; };
+  f.p.pasteText = () => { pastedRaw++; return false; };
+  f.p.pasteRaw = () => { pastedRaw++; };
+  const origApi = f.context.apiFor;
+  f.context.apiFor = (h) => ({
+    ...origApi(h),
+    terminalWrite: async () => {
+      throw Object.assign(new Error('terminal is running a program'), { code: 'program_input', notSent: true });
+    },
+  });
+  await f.p.pasteImages([image('shot.png')], 'do not leak raw');
+  assert.equal(refreshed, 1, 'must refresh terminal state so pane learns about the newly started Agent');
+  assert.equal(pastedRaw, 0, 'accompanying mixed text must never leak raw into the new Agent');
+  assert.equal(f.toasts.length, 2, 'both image path and mixed text get copy recovery');
+  for (const notice of f.toasts) {
+    assert.match(notice.message, /终端里已启动 Agent，已取消普通终端写入/);
+    assert.equal(notice.opts?.action?.label, '复制待发内容');
+    await notice.opts.action.run();
+  }
+  assert.deepEqual(f.copies, ['/uploads/shot.png ', 'do not leak raw']);
+});

@@ -143,3 +143,58 @@ test('an unresolved sender history identity never falls back to another focused 
   assert.equal(f.history('host-b').size, 0);
   assert.equal(f.storage.length, 0, 'no trusted identity was known for the sender');
 });
+
+test('UX-21: multi-send detail hides 查看队列 for unmanaged terminal:<id> keys while keeping it for exited managed runs', async () => {
+  const fs = await import('node:fs');
+  const vm = await import('node:vm');
+  const { keyTerminal } = await import('../../js/manual-agents.js');
+  const { createDOM } = await import('./support/overlay-dom.mjs');
+  const dom = createDOM(), { document } = dom;
+  const h = (sel, ...parts) => {
+    const props = parts[0] && typeof parts[0] === 'object' && !parts[0].nodeType ? parts.shift() : {};
+    const el = document.createElement(sel.split(/[.#]/)[0] || 'div');
+    for (const m of sel.matchAll(/([.#])([\w-]+)/g)) {
+      if (m[1] === '#') el.id = m[2]; else el.classList.add(m[2]);
+    }
+    for (const [k, v] of Object.entries(props)) {
+      if (k.startsWith('on')) el[k] = v;
+      else if (k === 'dataset') Object.assign(el.dataset, v);
+      else if (v != null && v !== false) el.setAttribute(k, v === true ? '' : v);
+    }
+    for (const p of parts.flat()) if (p != null && p !== false) el.append(p);
+    return el;
+  };
+  const src = fs.readFileSync(new URL('../../js/multisend.js', import.meta.url), 'utf8');
+  const start = src.indexOf('  function renderDetail(sum) {');
+  const end = src.indexOf('\n  // ---------- history ----------', start);
+  assert.ok(start >= 0 && end > start);
+  const detail = h('ul.ms-detail');
+  const detailToggle = h('button');
+  const opened = [];
+  const renderDetail = vm.runInNewContext(`${src.slice(start, end)}; renderDetail`, {
+    h, detail, detailToggle, showDetail() {},
+    app: { agents: new Map() }, // exited-managed is NOT in app.agents
+    keyTerminal,
+    focusTerminal() {},
+    openQueue: run => opened.push(run),
+  });
+  renderDetail({
+    kind: 'unknown',
+    rows: [
+      { kind: 'unknown', run: 'terminal:manual-1', name: 'Manual CLI', text: 'Manual CLI：未知' },
+      { kind: 'unknown', run: 'exited-managed', name: 'Exited Agent', text: 'Exited Agent：未知' },
+      { kind: 'queued', run: '', name: 'No Run', text: 'No Run：排队' },
+    ],
+  });
+  const rows = [...detail.querySelectorAll('li')];
+  assert.equal(rows.length, 3);
+  const manualRow = rows.find(li => li.dataset.run === 'terminal:manual-1');
+  const exitedRow = rows.find(li => li.dataset.run === 'exited-managed');
+  const noRunRow = rows.find(li => li.dataset.run === '');
+  assert.equal([...manualRow.querySelectorAll('button')].some(b => b.textContent === '查看队列'), false, 'unmanaged CLI hides 查看队列');
+  assert.equal([...noRunRow.querySelectorAll('button')].some(b => b.textContent === '查看队列'), false, 'empty run hides 查看队列');
+  const queueBtn = [...exitedRow.querySelectorAll('button')].find(b => b.textContent === '查看队列');
+  assert.ok(queueBtn, 'exited managed run keeps 查看队列');
+  queueBtn.onclick();
+  assert.deepEqual(opened, ['exited-managed']);
+});

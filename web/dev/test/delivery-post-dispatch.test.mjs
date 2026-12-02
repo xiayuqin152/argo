@@ -269,3 +269,38 @@ test('a later local summary error or context change cannot downgrade or replay t
   assert.equal(original.id,'receipt-review-attempt');assert.equal(JSON.stringify(original.targets),targets);
   assert.equal(original.draft,'synthetic receipt/cancellation question');
 });
+
+test('UX-20: frozen unknown queue shows 查看终端 + 已核对移除未知记录并继续 (never bogus 去回答) and unblocks pending', async () => {
+  const ev = evidence('queued-unknown-cancel'), p = queuePage(ev), run = ev.after.run, unknown = ev.after.items[0];
+  const mixed = { ...ev.after, state: 'done', hold: '有接收结果未知的记录', items: [unknown, { id: 'pending-next', text: 'pending after unknown', submit: true }] };
+  p.setQueue('host-a', run, mixed); await p.boot(); await p.open(run);
+  try {
+    assert.equal(p.current().querySelector('.dq-answer'), null, 'non-waiting unknown queue must not show bogus 去回答');
+    assert.ok(p.current().querySelector('.dq-inspect-term'), 'non-waiting unknown queue offers 查看终端');
+    const clearUnknown = p.current().querySelector('.dq-clear-unknown');
+    assert.ok(clearUnknown, 'unknown + pending offers in-banner 已核对，移除未知记录并继续');
+    assert.equal(clearUnknown.textContent, '已核对，移除未知记录并继续');
+    // Native/unknown single-row confirm copy clarifies unblocking remaining items.
+    const rowRemoveBtn = [...p.current().querySelectorAll('.dq-native button')].find(b => b.textContent === '移除 Argo 记录');
+    assert.match(rowRemoveBtn.getAttribute('title') || rowRemoveBtn.title || '', /移除后其余排队消息可继续发送/);
+
+    // Simultaneous waiting + unknown: shows BOTH 去回答 AND 已核对，移除未知记录并继续 (not 查看终端).
+    p.setQueue('host-a', run, { ...mixed, state: 'waiting' }); p.event('host-a', run); await settle();
+    assert.ok(p.current().querySelector('.dq-answer'), 'waiting + unknown keeps 去回答');
+    assert.equal(p.current().querySelector('.dq-inspect-term'), null, 'waiting hides 查看终端');
+    assert.ok(p.current().querySelector('.dq-clear-unknown'), 'waiting + unknown keeps 已核对，移除未知记录并继续');
+
+    // Back to done + unknown, confirm in-banner recovery removes ONLY unknown and unblocks pending.
+    p.setQueue('host-a', run, mixed); p.event('host-a', run); await settle();
+    p.confirm(true);
+    await p.current().querySelector('.dq-clear-unknown')._on.click();
+    await settle();
+    const deletes = p.calls.filter(x => x.method === 'DELETE');
+    assert.equal(deletes.length, 1);
+    assert.equal(deletes[0].path, `/api/agents/${run}/queue/${unknown.id}`);
+    const after = await p.readQueue(run);
+    assert.deepEqual(Array.from(after.items, x => x.id), ['pending-next'], 'remaining pending message preserved');
+    const flush = [...p.current().querySelectorAll('button')].find(x => x.textContent === '全部立即发送');
+    assert.equal(flush.disabled, false, 'remaining pending message is unblocked after removing unknown record');
+  } finally { p.close(); }
+});

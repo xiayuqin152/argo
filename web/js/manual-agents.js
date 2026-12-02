@@ -6,11 +6,26 @@
 // Unmanaged entries have no run and no team. Their state comes from loomd's
 // generic terminal signals (api.md v1.21) and is 'unknown' until one exists.
 
+// A managed card whose CLI already exited into a released shell must never
+// shadow a live unmanaged CLI later started inside that same PTY.
+export function isSupersededByUnmanaged(card, term) {
+  if (!card || !term || !term.alive || term.agent?.run || !term.unmanaged?.engine) return false;
+  return card.released === true || Boolean(card.endReason) || card.exitCode != null;
+}
+
 export function unmanagedAgents(terminals, managedCards = [], ws = '') {
-  const managed = new Set();
-  for (const a of managedCards || []) if (a && a.terminal) managed.add(a.terminal);
-  const out = [];
+  const terminalById = new Map();
   for (const t of terminals?.values?.() || []) {
+    if (t?.id) terminalById.set(t.id, t);
+  }
+  const managed = new Set();
+  for (const a of managedCards || []) {
+    if (a && a.terminal && !isSupersededByUnmanaged(a, terminalById.get(a.terminal))) {
+      managed.add(a.terminal);
+    }
+  }
+  const out = [];
+  for (const t of terminalById.values()) {
     if (!t || !t.alive || t.agent || !t.unmanaged?.engine || managed.has(t.id)) continue;
     // Never carry another workspace's CLI into the current one while a
     // workspace switch is still loading its terminal list.
@@ -62,7 +77,9 @@ export const keyTerminal = (key) => (typeof key === 'string' && key.startsWith(T
 export function deliverableAgents(terminals, managedCards = [], ws = '') {
   const managed = [...(managedCards || [])]; // may be an iterator: read it once
   const manual = unmanagedAgents(terminals, managed, ws).map((a) => ({ ...a, run: '', profile: a.name || a.engine }));
-  return [...managed, ...manual];
+  const manualTerms = manual.length ? new Set(manual.map((a) => a.terminal)) : null;
+  const activeManaged = manualTerms ? managed.filter((a) => !manualTerms.has(a?.terminal)) : managed;
+  return [...activeManaged, ...manual];
 }
 
 // askText is a hand-started CLI's open question as one readable block: the

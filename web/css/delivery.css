@@ -10,6 +10,7 @@
 .dq-badge svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.8; }
 .dq-badge:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
 .t-row[aria-selected="true"] .dq-badge { color: var(--status-warn); }
+.dq-badge[data-quiet="1"], .t-row[aria-selected="true"] .dq-badge[data-quiet="1"] { color: var(--muted-foreground); }
 .pane-head .dq-badge { height: 16px; padding: 0 4px; }
 
 /* queue dialog */

@@ -44,8 +44,8 @@ export class SearchAddon extends XtermSearchAddon {
 
   canRefresh() {
     const term = this._terminal;
-    if (!term || this.client.disposed || globalThis.document?.hidden || (term.element && term.element.offsetParent === null)) return false;
-    return this.highlightsDirty && !this.navigationTail && !!this.desired?.query && !!this.desired.options?.decorations;
+    if (!term || this.client.disposed || !this.highlightsDirty || this.navigationTail || !this.desired?.query || !this.desired?.options?.decorations || globalThis.document?.hidden) return false;
+    return !(term.element && term.element.offsetParent === null);
   }
 
   refreshVisible() {
@@ -179,9 +179,10 @@ export class SearchAddon extends XtermSearchAddon {
     const manager = this._decorationManager;
     // Markers follow scrollback trims. Retain complete groups at their current
     // rows; any changed match/geometry/theme gets a new group.
-    if (JSON.stringify(theme) !== this.highlightTheme || this.highlightCols !== this._terminal.cols) {
+    const serializedTheme = JSON.stringify(theme);
+    if (serializedTheme !== this.highlightTheme || this.highlightCols !== this._terminal.cols) {
       manager.clearHighlightDecorations();
-      this.highlightTheme = JSON.stringify(theme);
+      this.highlightTheme = serializedTheme;
       this.highlightCols = this._terminal.cols;
     }
     const groups = new Map();

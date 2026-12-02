@@ -333,7 +333,10 @@ async function request(hostClient, method, path, body, { quiet = false, signal =
       else clearAuthFailed(hostClient.hostID);
       if (!quiet) console.debug('api', method, path, res.status, msg);
       e.remoteHost = res.headers?.get?.('X-Loom-Remote-Host') || null;
-      if (!idempotent) e.mayHaveBeenDelivered = true;
+      if (!idempotent) {
+        if (data?.notSent === true) e.notSent = true;
+        else e.mayHaveBeenDelivered = true;
+      }
       throw e;
     }
     clearAuthFailed(hostClient.hostID);
@@ -698,6 +701,7 @@ export function createApi(hostClient) {
   withdrawQueued: (run, id) => req('DELETE', `/api/agents/${enc(run)}/queue/${enc(id)}?bounded=1`),
   sendQueued: (run, id) => req('POST', `/api/agents/${enc(run)}/queue/${enc(id)}/send?bounded=1`),
   hideNativeQueued: (run, id) => req('DELETE', `/api/agents/${enc(run)}/queue/${enc(id)}/native?bounded=1`),
+  hideNativeAccepted: (run, ids) => req('DELETE', `/api/agents/${enc(run)}/queue/native?bounded=1`, { ids }),
   flushQueue: (run) => req('POST', `/api/agents/${enc(run)}/queue/flush?bounded=1`),
   complete: (ws, cwd, q) => req('GET', `/api/complete?${qs({ ws, cwd, q })}`, undefined, { quiet: true }),
   completeSessions: (ws, q, run) => req('GET', `/api/complete/sessions?${qs({ ws, q, run })}`, undefined, { quiet: true }),

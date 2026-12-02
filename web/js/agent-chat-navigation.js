@@ -125,13 +125,13 @@ export class ChatNavigation {
       const page = await this.chat.api.terminalChatNavigation(this.chat.p.id, q, ctl.signal);
       if (ctl.signal.aborted || seq !== this.seq || this.chat.identity !== identity) return;
       if (page.waiting) { this.error = page.waiting; return; }
-      if (JSON.stringify(page.identity) !== this.chat.identityKey) { this.chat.invalidateSession(); this.chat.poll(); return; }
+      if (JSON.stringify(page.identity) !== this.chat.identityKey) { this.chat.invalidateSession('session'); this.chat.poll(); return; }
       this.window.read(page, dir); this.hasPage = true; this.skipped = page.skipped || 0;
       if (!keepSelection) this.selected = null;
       this.loading = false; this.paint(); if (pick) this.select(dir === 'before' ? this.window.visible.at(-1) : this.window.visible[0]);
     } catch (e) {
       if (ctl.signal.aborted || seq !== this.seq) return;
-      if (e.status === 409) { this.chat.invalidateSession(); this.chat.poll(); }
+      if (e.status === 409) { this.chat.invalidateSession(e.code === 'session_changed' ? 'session' : 'cursor'); this.chat.poll(); }
       else { this.error = `导航读取失败：${e.message}`; this.failedRead = reading; }
     } finally { if (seq === this.seq) { this.loading = false; this.reading = null; this.paint(); } }
   }

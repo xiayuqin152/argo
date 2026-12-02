@@ -125,3 +125,26 @@ test('拼音表覆盖所有命令标题和设置项名称里的汉字', () => {
   for (const t of titles) for (const ch of t) if (/\p{Script=Han}/u.test(ch) && !PINYIN[ch]) missing.add(ch);
   assert.deepEqual([...missing], [], `拼音表缺这些字，运行 node web/dev/gen-pinyin.mjs：${[...missing].join('')}`);
 });
+
+test('PINYIN 惰性代理保留全部 3756 条目与多音字并隔离原型/Symbol 键', () => {
+  assert.equal(Object.keys(PINYIN).length, 3756);
+  assert.equal('一' in PINYIN, true);
+  assert.equal(Object.hasOwn(PINYIN, '一'), true);
+  assert.equal(PINYIN['一'], 'yi');
+  const spread = { ...PINYIN };
+  assert.equal(Object.keys(spread).length, 3756);
+  assert.equal(spread['一'], 'yi');
+  assert.equal(PINYIN['重'], 'chong|zhong');
+  assert.equal(PINYIN['行'], 'xing|hang');
+  assert.equal(PINYIN['长'], 'chang|zhang');
+  assert.equal(PINYIN['调'], 'diao|tiao');
+  assert.equal(PINYIN['还'], 'hai|huan');
+  assert.equal(PINYIN['toString'], undefined);
+  assert.equal('toString' in PINYIN, false);
+  assert.equal(PINYIN['__proto__'], undefined);
+  assert.equal(PINYIN['a'], undefined);
+  assert.equal(PINYIN[Symbol.toStringTag], undefined);
+  assert.equal(Symbol.toStringTag in PINYIN, false);
+  assert.equal(Object.getOwnPropertyDescriptor(PINYIN, '一')?.writable, true);
+});
+

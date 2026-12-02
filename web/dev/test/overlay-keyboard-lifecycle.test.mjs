@@ -15,6 +15,8 @@ test('shared overlay keyboard and lifecycle production-module combinations', asy
       'K06: Tab leaves a roving tree through the modal boundary, skipping its pointer-only action',
       'K06: initial focus and reverse Tab skip explicit negative tabindex on native controls',
       'K06: closing a modal still restores a replaced negative-tabindex opener by logical identity',
+      'UX-25: contextMenu blur and outside click close without stealing focus from editor or native panes',
+      'UX-25: contextMenu Escape, action, dialog handoff, and replace preserve opener return without focus bounce',
     ],
   });
 });

@@ -9,7 +9,7 @@ import { uiStatus, attention, isUnread, isNeedsYou, stateLabel, asking } from '.
 import { isStuck, busySeconds, stuckAt } from './usage.js';
 import { nameTags, contextName } from './name-tags.js';
 import { spanText, runningWorkflows, workflowPhaseText } from './agent-insight-model.js';
-import { targetKey } from './manual-agents.js';
+import { targetKey, isSupersededByUnmanaged } from './manual-agents.js';
 import { nativeMembers, memberSnapshotKey } from './agent-members-model.js';
 import { shortAgo, subagentStableKey } from './sidebar-subagents-model.js';
 
@@ -73,6 +73,18 @@ export function agentDisplayStatus(a) {
   if (own === 'working' || childActive(a) || workflowActive(a)) return 'working';
   if (a?.state === 'unknown') return 'unknown';
   return own;
+}
+
+export function unmanagedDisplayStatus(u) {
+  if (!u?.engine) return null;
+  const own = u.state || 'unknown';
+  const promoted = agentDisplayStatus({
+    state: own,
+    stateStartedAt: u.stateAt || '',
+    workflows: Array.isArray(u.workflows) ? u.workflows : null,
+    members: Array.isArray(u.members) ? u.members : null,
+  });
+  return (own === 'unknown' || own === 'done') && promoted === 'idle' ? own : promoted;
 }
 
 // FT70-04: how long each running child has run, longest first, from its
@@ -242,8 +254,7 @@ function unmanagedRow(t, now = Date.now()) {
     workflows,
     members,
   };
-  const promoted = agentDisplayStatus(uLike);
-  const status = (own === 'unknown' || own === 'done') && promoted === 'idle' ? own : promoted;
+  const status = unmanagedDisplayStatus(u) || own;
   const stateText = status !== own ? agentDisplayText(uLike, now) : (u.stateText || '未托管，状态未知');
   return {
     key: 'term:' + t.id, run: '',
@@ -290,7 +301,12 @@ export function agentRows(wsId, managed = [], terminals = [], now = Date.now()) 
       if (!byTerminal.has(t.id)) byTerminal.set(t.id, managedRow({ ...t.agent, terminal: t.id, context: t.context }, t.id, now));
       continue;
     }
-    if (t.unmanaged?.engine && !byTerminal.has(t.id)) byTerminal.set(t.id, unmanagedRow(t, now));
+    if (t.unmanaged?.engine) {
+      const existing = byTerminal.get(t.id);
+      if (!existing || (existing.managed && isSupersededByUnmanaged(existing.agent, t))) {
+        byTerminal.set(t.id, unmanagedRow(t, now));
+      }
+    }
   }
   // Rows stay in the order the user created them (U172): oldest first, a new
   // Agent at the end. No state pins a row to the top; the row's own state mark

@@ -180,3 +180,69 @@ test('queued quickSend preserves the server refusal result', async () => {
     assert.equal(f.notices.length, 0);
   } finally { await f.close(); }
 });
+
+test('UX-03/06/21: deliver() supports floating panes, refuses unsupported modes on unmanaged/plain terminals, and prepends DISCUSS_PREFIX on readonly', async () => {
+  const posts = [], writes = [], toasts = [];
+  const panes = new Map([
+    ['float-unmanaged', { floating: true, isAgentPane: true, info: { cwd: '/work', title: 'Float CLI' } }],
+    ['plain-shell', { isAgentPane: false, bracketedMode: false, info: { cwd: '/work', title: 'Plain Shell' } }],
+  ]);
+  const deliver = vm.runInNewContext(`${select(read('delivery.js'), 'export async function deliver(', '// Where a target Agent')}; deliver`, {
+    M: model,
+    app: { ui: { ctx: 'work' }, terms: new Map([['plain-shell', { cwd: '/work' }]]), agents: new Map() },
+    apiFor: () => ({}),
+    activeHostID: () => 'host-a',
+    paneOf: id => panes.get(id) || null,
+    targetTerminal: () => null,
+    focusTerminal() {},
+    toast: (msg, kind) => toasts.push({ msg, kind }),
+    toastError() {},
+    errorLine: e => e.message,
+    quickSend: async (id, data, submit, opts) => { posts.push({ id, data, submit, opts }); return { ok: true }; },
+    writeTo: async (id, data) => { writes.push({ id, data }); return true; },
+  });
+
+  // Floating unmanaged pane with target: null succeeds (not in app.terms) and prepends DISCUSS_PREFIX on readonly.
+  const okFloat = await deliver({ terminal: 'float-unmanaged', target: null, text: 'check this', submit: true, readonly: true, hostID: 'host-a', focus: false });
+  assert.equal(okFloat.ok, true);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].data, model.directPayload(model.DISCUSS_PREFIX + 'check this', { agent: true }));
+
+  // Unmanaged CLI refuses notBefore, queue, interrupt, steer pre-write with 0 HTTP/PTY writes.
+  for (const opts of [{ notBefore: Date.now() + 60000 }, { when: 'queue' }, { when: 'interrupt' }, { when: 'steer' }]) {
+    const r = await deliver({ terminal: 'float-unmanaged', target: null, text: 'blocked', ...opts, hostID: 'host-a', notify: true });
+    assert.equal(r.ok, false);
+    assert.equal(r.notSent, true);
+    assert.match(r.error, /手动启动的 CLI 不支持/);
+  }
+  assert.equal(posts.length, 1, 'refused modes make zero quickSend calls');
+
+  // Plain shell refuses unsupported modes with plain-terminal wording; normal send still calls writeTo.
+  const plainRefused = await deliver({ terminal: 'plain-shell', text: 'ls', when: 'queue', hostID: 'host-a', notify: false });
+  assert.equal(plainRefused.ok, false);
+  assert.equal(plainRefused.notSent, true);
+  assert.match(plainRefused.error, /普通终端不支持/);
+  assert.equal(writes.length, 0);
+
+  const plainOk = await deliver({ terminal: 'plain-shell', text: 'ls', when: 'auto', submit: true, hostID: 'host-a', focus: false });
+  assert.equal(plainOk.ok, true);
+  assert.equal(writes.length, 1);
+});
+
+test('UX-21: composer renderLast hides lastQueue when queueRun is null and shows it for managed runs', () => {
+  const node = () => ({ hidden: false, textContent: '', title: '', dataset: {}, setAttribute() {} });
+  const elements = Object.fromEntries(['last', 'lastTime', 'status', 'lastText', 'lastRef', 'lastQueue', 'lastWithdraw', 'lastRetry', 'lastCancel'].map(k => [k, node()]));
+  const state = { lastView: null, attempt: null };
+  const renderLast = vm.runInNewContext(`${select(read('delivery.js'), '  function renderLast() {', '\n  function failed(')}; renderLast`, {
+    M: model, state, ...elements, setTime() {},
+  });
+  state.lastView = { at: 1, kind: 'unknown', state: model.UNKNOWN_DELIVERY_MESSAGE, queueRun: null };
+  renderLast();
+  assert.equal(elements.lastQueue.hidden, true, 'unmanaged single-target hides 查看队列');
+  state.lastView = { at: 1, kind: 'unknown', state: model.UNKNOWN_DELIVERY_MESSAGE, queueRun: 'run-managed' };
+  renderLast();
+  assert.equal(elements.lastQueue.hidden, false, 'managed single-target shows 查看队列');
+  state.lastView = { at: 1, kind: 'queued', state: '已排队' };
+  renderLast();
+  assert.equal(elements.lastQueue.hidden, false, 'legacy undefined queueRun stays managed');
+});

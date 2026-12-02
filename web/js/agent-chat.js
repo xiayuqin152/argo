@@ -110,7 +110,7 @@ export class AgentChat {
       this.p.markSeen();
       if (this.ime.ownsKeyDown(e)) return;
       if ((isMac ? e.metaKey : e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') { e.preventDefault(); this.navigation.open('search'); return; }
-      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); this.send(); }
+      if (e.key === 'Enter' && !e.shiftKey && !e.altKey) { e.preventDefault(); this.send(); }
     });
     this.input.addEventListener('pointerdown', () => { this.draftCaret = null; });
     this.input.addEventListener('focus', () => {
@@ -166,11 +166,34 @@ export class AgentChat {
     });
     this.onPageHide = () => this.saveDraft();
     window.addEventListener('pagehide', this.onPageHide);
-    try { this.preferred = store?.getItem(this.scope) === 'chat'; } catch { this.preferred = false; }
+    const token = this.preferenceToken();
+    try { this.preferred = !!token && store?.getItem?.(this.scope) === token; } catch { this.preferred = false; }
+  }
+  static clearStoredPreference(pane) {
+    if (!pane) return;
+    try {
+      const key = chatScope(pane);
+      if (typeof store?.removeItem === 'function') store.removeItem(key);
+      else store?.setItem?.(key, '');
+    } catch { /* storage blocked */ }
+  }
+  preferenceToken() {
+    const run = this.p?.agent?.run || '';
+    if (run) return `chat:run:${run}`;
+    const engine = this.p?.info?.unmanaged?.engine || '';
+    return engine === 'claude' || engine === 'codex' ? `chat:unmanaged:${engine}` : '';
+  }
+  clearPreference() {
+    this.preferred = false;
+    if (!this.scope) return;
+    try {
+      if (typeof store?.removeItem === 'function') store.removeItem(this.scope);
+      else store?.setItem?.(this.scope, '');
+    } catch { /* storage blocked */ }
   }
   get draftStoreKey() { return draftKey(`${this.p.hostID}:chat`); }
   get draftID() { return `${this.p.ws}:${this.p.id}:${this.identity?.session || 'unbound'}`; }
-  get agentLabel() { return (this.identity?.engine || this.p.agent?.engine || this.p.info.unmanaged?.engine) === 'codex' ? 'Codex' : 'Claude'; }
+  get agentLabel() { return (this.identity?.engine || this.p?.agent?.engine || this.p?.info?.unmanaged?.engine) === 'codex' ? 'Codex' : 'Claude'; }
   // Action responses may arrive after a native rebind, even to the same ID.
   sessionContext() { return { identity: this.identity, hostID: this.p.hostID, ws: this.p.ws, run: this.p.agent?.run || '' }; }
   sameSession(context) {
@@ -179,7 +202,7 @@ export class AgentChat {
     return this.identity === context.identity && this.p.hostID === context.hostID && this.p.ws === context.ws && (this.p.agent?.run || '') === context.run;
   }
   syncRun() {
-    if (this.identity && (this.identity.run || '') !== (this.p.agent?.run || '')) this.invalidateSession();
+    if (this.identity && (this.identity.run || '') !== (this.p.agent?.run || '')) this.invalidateSession('session');
   }
   resetSessionActions() {
     this.retryIntent = null;
@@ -412,27 +435,54 @@ export class AgentChat {
   }
   update() {
     this.syncRun();
-    const engine = this.p.agent?.engine || this.p.info.unmanaged?.engine;
+    const engine = this.p.agent?.engine || this.p.info?.unmanaged?.engine;
     const available = engine === 'claude' || engine === 'codex';
     this.toggle.hidden = !available;
-    if (!available && this.active) this.setActive(false);
-    if (available && this.preferred && !this.active) this.setActive(true);
+    if (!available) {
+      this.clearPreference();
+      if (this.active) this.setActive(false);
+      if (this.identity) this.invalidateSession('session');
+      return;
+    }
+    if (this.identity && this.identity.engine !== engine) this.invalidateSession('session');
+    const token = this.preferenceToken();
+    let stored = null;
+    if (this.scope) {
+      try { stored = store?.getItem?.(this.scope) || null; } catch { stored = null; }
+    }
+    if (stored && stored !== token) {
+      this.clearPreference();
+      if (this.active) this.setActive(false);
+    } else if (stored && stored === token) {
+      this.preferred = true;
+    }
+    if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
+    if (this.preferred && !this.active) this.setActive(true);
     if (this.active) { this.renderQuestion(); this.renderApprovals(); }
   }
   setActive(active, user = false) {
     this.active = active;
     this.lastScrollerHeight = undefined;
     if (user) {
-      this.preferred = active;
-      try { store?.setItem(this.scope, active ? 'chat' : 'terminal'); } catch { /* selection still lives in this pane */ }
+      const token = this.preferenceToken();
+      this.preferred = active && !!token;
+      try {
+        if (active && token) store?.setItem?.(this.scope, token);
+        else if (typeof store?.removeItem === 'function') store.removeItem(this.scope);
+        else store?.setItem?.(this.scope, '');
+      } catch { /* selection still lives in this pane */ }
     }
     this.el.hidden = !active;
     this.p.el.classList.toggle('chat-active', active);
     this.p.rail?.applyVisible();
     this.terminalBtn.setAttribute('aria-pressed', String(!active));
     this.chatBtn.setAttribute('aria-pressed', String(active));
-    if (active) { this.p.takeoverToast?.remove(); this.resizeInput(); this.renderQuestion(); this.renderApprovals(); this.poll(); this.navigation.resume(); if (user) this.focus(); }
-    else { this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.saveDraft(); this.cancelRead(); this.navigation.pause(); this.p.flushOutbox(); this.p.refit(); if (user) this.p.focus(); }
+    if (active) {
+      if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
+      this.p.takeoverToast?.remove(); this.resizeInput(); this.renderQuestion(); this.renderApprovals(); this.poll(); this.navigation.resume(); if (user) this.focus();
+    } else {
+      this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.saveDraft(); this.cancelRead(); this.navigation.pause(); this.p.flushOutbox(); this.p.refit(); if (user) this.p.focus();
+    }
   }
   focus() { this.p.markSeen(); this.input.focus({ preventScroll: true }); this.restoreDraftCaret(); }
   // A control can lose focus when it is disabled or hidden. Keep its keyboard
@@ -488,20 +538,51 @@ export class AgentChat {
     const after = dir === 'tail' && !this.stuck ? this.tailEnd ?? this.end : this.end;
     let q = dir === 'around' ? { around: location.offset } : dir === 'before' ? { before: this.start } : dir === 'after' || dir === 'tail' ? { after } : {};
     if (this.identity && dir !== 'latest') q.session = this.identity.session;
+    let identityChanged = false;
     try {
-      const page = await this.api.terminalChat(this.p.id, q, ctl.signal);
+      let page = await this.api.terminalChat(this.p.id, q, ctl.signal);
       if (this.disposed || seq !== this.seq) return;
-      if (page.waiting) { this.source = ''; this.renderModel(); this.notice.textContent = this.readNote = page.waiting; this.waiting = true; this.updateComposer(); return; }
-      const source = page.source || '';
-      const identityKey = JSON.stringify(page.identity);
-      if (identityKey !== this.identityKey || source !== (this.source || '')) {
+      if (page.waiting) {
+        if (this.identity) this.invalidateSession('session');
+        else { this.source = ''; this.renderModel(); }
+        if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
+        this.notice.textContent = this.readNote = page.waiting; this.waiting = true; this.updateComposer(); return;
+      }
+      let source = page.source || '';
+      let identityKey = JSON.stringify(page.identity);
+      const cursored = q.after !== undefined || q.before !== undefined || q.around !== undefined;
+      identityChanged = identityKey !== this.identityKey || source !== (this.source || '');
+      if (identityChanged && cursored) {
+        page = await this.api.terminalChat(this.p.id, {}, ctl.signal);
+        if (this.disposed || seq !== this.seq) return;
+        if (page.waiting) {
+          if (this.identity) this.invalidateSession('session');
+          else { this.source = ''; this.renderModel(); }
+          if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
+          this.notice.textContent = this.readNote = page.waiting; this.waiting = true; this.updateComposer(); return;
+        }
+        source = page.source || '';
+        identityKey = JSON.stringify(page.identity);
+        identityChanged = identityKey !== this.identityKey || source !== (this.source || '');
+        dir = 'latest';
+        location = null;
+      }
+      if (identityChanged) {
         this.saveDraft();
         if (this.identity && (JSON.stringify(this.identity) !== identityKey || source !== (this.source || ''))) this.clearUploadState();
-        if (this.identity) for (const it of this.pending) it.failed = '会话已切换，请检查原终端中的送达情况';
+        if (this.identity) {
+          for (const it of this.pending) {
+            if (this.sending?.has(it) && !it.failed && !it.status && it.context?.identity === this.identity) {
+              it.failed = '会话已切换，请检查原终端中的送达情况';
+            }
+          }
+        }
         this.identity = page.identity; this.identityKey = identityKey; this.source = source; this.resetSessionActions();
         this.resetWindow(); this.restoreDraft();
         dir = 'latest';
+        location = null;
       }
+      if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
       this.waiting = false;
       if (this.input.disabled !== false) this.input.disabled = false;
       this.updateComposer();
@@ -540,11 +621,11 @@ export class AgentChat {
       }
     } catch (e) {
       if (ctl.signal.aborted || this.disposed || seq !== this.seq) return;
+      if (e.status === 409 || identityChanged) {
+        this.invalidateSession(e.code === 'session_changed' || identityChanged ? 'session' : 'cursor');
+      }
       this.notice.textContent = e.status === 409 ? '会话或记录已变化，正在重新读取…' : `读取失败：${e.message}`;
       this.readNote = this.notice.textContent;
-      if (e.status === 409) {
-        this.invalidateSession();
-      }
     } finally { if (seq === this.seq) { this.loading = false; this.schedulePoll(); } }
   }
   resetWindow() {
@@ -556,9 +637,19 @@ export class AgentChat {
     this.earlier.hidden = this.next.hidden = true;
   }
   invalidateSession() {
+    const reason = arguments[0] ?? 'cursor';
     this.saveDraft(); this.cancelRead();
-    for (const it of this.pending) it.failed = '会话或记录已变化，请检查终端中的送达情况';
-    this.renderPending(); this.identityKey = null; this.identity = null; this.source = '';
+    const prevIdentity = this.identity;
+    if (prevIdentity) {
+      for (const it of this.pending) {
+        if (it.context?.identity !== prevIdentity) continue;
+        const inFlight = !!this.sending?.has(it) && !it.failed && !it.status;
+        const unconfirmed = reason !== 'session' && !it.failed && !it.confirmed && !it.unknown && !it.notSent;
+        if (inFlight || unconfirmed) it.failed = '会话或记录已变化，请检查终端中的送达情况';
+      }
+    }
+    this.identityKey = null; this.identity = null; this.source = '';
+    this.renderPending();
     this.renderModel();
     this.resetSessionActions(); this.clearUploadState();
     this.resetWindow(); this.renderItems(true); this.input.disabled = true; this.updateComposer();
@@ -665,7 +756,7 @@ export class AgentChat {
       }, true);
     }, true);
   }
-  syncNodes(parent, items, make, update, transcript = false) {
+  syncNodes(parent, items, make, update, transcript = false, keyOf = null) {
     const existing = new Map([...parent.children].map((el) => [el.dataset.id, el]));
     const ordered = [];
     for (const it of items) {
@@ -674,7 +765,7 @@ export class AgentChat {
       // Native rows are replaced, never mutated. Receipts remain mutable and
       // continue using the content comparison below.
       if (transcript && (node?.chatItem === it || container && node?.chatItem?.kind === it.kind && node?.chatItem?.children?.length === it.children.length && it.children.every((child, i) => child === node.chatItem.children[i]))) { ordered.push(node); existing.delete(it.id); continue; }
-      const content = transcript ? undefined : JSON.stringify(it);
+      const content = transcript ? undefined : JSON.stringify(keyOf ? keyOf(it) : it);
       if (transcript ? (!container && node && this.sameTranscriptValue(node.chatItem, it)) : (node?.chatContent === content)) {
         if (transcript) node.chatItem = it;
         ordered.push(node); existing.delete(it.id); continue;
@@ -768,9 +859,18 @@ export class AgentChat {
     return !!c && !this.disposed && this.identity === c.identity && this.p.hostID === c.hostID
       && this.p.ws === c.ws && this.p.id === c.terminal && (this.p.agent?.run || '') === c.run;
   }
+  canCopyDraft(it) {
+    const c = it.context;
+    const engine = this.identity?.engine || this.p?.agent?.engine || this.p?.info?.unmanaged?.engine || '';
+    const origEngine = c?.identity?.engine || '';
+    return !!c && !this.disposed && !!this.identity && !this.waiting && !this.input?.disabled && !this.modelSwitching
+      && activeHostID() === this.p.hostID
+      && this.p.hostID === c.hostID && this.p.ws === c.ws && this.p.id === c.terminal
+      && (!origEngine || engine === origEngine);
+  }
   renderPending() {
     this.pending = capChatReceipts(this.pending);
-    const key = JSON.stringify(this.pending);
+    const key = JSON.stringify(this.pending.map((it) => [it, this.canRetry(it), this.canCopyDraft(it)]));
     if (key === this.pendingKey) return;
     this.pendingKey = key;
     this.receipts.hidden = !this.pending.length;
@@ -781,23 +881,46 @@ export class AgentChat {
     this.receiptCount.textContent = `${this.pending.length} 条发送记录`;
     if (failed.some((it) => !this.failedReceipts?.has(it.id))) this.receipts.open = true;
     this.failedReceipts = new Set(failed.map((it) => it.id));
-    this.syncNodes(this.receiptList, this.pending, (it) => h('div.chat-pending-item', { dataset: { attempt: it.id, failed: String(!!it.failed) } },
-      h('details.chat-receipt-message', h('summary', it.text.replace(/\s+/g, ' ').slice(0, 100)), h('pre', it.text)),
-      h('small', it.failed || it.status || '正在发送…'),
-      h('div.chat-receipt-actions', it.failed ? h('button.btn.sm', { type: 'button', onclick: () => {
-        if (!it.failed || !it.notSent || it.unknown) return;
-        if (!this.canRetry(it) || activeHostID() !== this.p.hostID) {
-          this.notice.textContent = '消息所属主机或会话已切换；请检查原终端中的送达情况'; return;
-        }
-        const text = it.draft ?? it.text, refs = it.attachments || [];
-        if ((this.input.value || this.attachments.length) && (this.input.value !== text || JSON.stringify(this.attachments) !== JSON.stringify(refs))) {
-          this.notice.textContent = '输入框已有新草稿；请先发送或清空，再恢复这条消息'; this.focus(); return;
-        }
-        this.editDraft(); this.retryIntent = it;
-        this.draftCaret = null; this.input.value = text; this.attachments = [...refs]; this.renderAttachments(); this.resizeInput(); this.saveDraft(); this.focus();
-        this.notice.textContent = '已恢复原消息；直接发送重试，编辑后作为新消息发送';
-      } }, '放回输入框') : null,
-      h('button.btn.sm', { type: 'button', onclick: () => { this.pending = this.pending.filter((p) => p !== it); this.renderPending(); } }, '移除提示'))));
+    this.syncNodes(this.receiptList, this.pending, (it) => {
+      const recoverable = !!(it.failed && it.notSent && !it.unknown);
+      const canRetry = recoverable && this.canRetry(it);
+      const canCopy = recoverable && !canRetry && this.canCopyDraft(it);
+      return h('div.chat-pending-item', { dataset: { attempt: it.id, failed: String(!!it.failed) } },
+        h('details.chat-receipt-message', h('summary', it.text.replace(/\s+/g, ' ').slice(0, 100)), h('pre', it.text)),
+        h('small', it.failed || it.status || '正在发送…'),
+        h('div.chat-receipt-actions',
+          canRetry ? h('button.btn.sm', { type: 'button', onclick: () => {
+            if (!it.failed || !it.notSent || it.unknown) return;
+            if (!this.canRetry(it) || activeHostID() !== this.p.hostID) {
+              this.notice.textContent = '消息所属主机或会话已切换；请检查原终端中的送达情况'; return;
+            }
+            const text = it.draft ?? it.text, refs = it.attachments || [];
+            if ((this.input.value || this.attachments.length) && (this.input.value !== text || JSON.stringify(this.attachments) !== JSON.stringify(refs))) {
+              this.notice.textContent = '输入框已有新草稿；请先发送或清空，再恢复这条消息'; this.focus(); return;
+            }
+            this.editDraft(); this.retryIntent = it;
+            this.draftCaret = null; this.input.value = text; this.attachments = [...refs]; this.renderAttachments(); this.resizeInput(); this.saveDraft(); this.focus();
+            this.notice.textContent = '已恢复原消息；直接发送重试，编辑后作为新消息发送';
+          } }, '放回输入框') : null,
+          canCopy ? h('button.btn.sm', { type: 'button', onclick: () => {
+            if (!it.failed || !it.notSent || it.unknown) return;
+            if (!this.canCopyDraft(it)) {
+              this.notice.textContent = '当前输入框不可用或会话类型已变化；可以复制待发内容后手动粘贴'; return;
+            }
+            const text = it.draft ?? it.text, refs = it.attachments || [];
+            if ((this.input.value || this.attachments.length) && (this.input.value !== text || JSON.stringify(this.attachments) !== JSON.stringify(refs))) {
+              this.notice.textContent = '输入框已有新草稿；请先发送或清空，再放入这条消息'; this.focus(); return;
+            }
+            this.editDraft(); this.retryIntent = null;
+            this.draftCaret = null; this.input.value = text; this.attachments = [...refs]; this.renderAttachments(); this.resizeInput(); this.saveDraft(); this.focus();
+            this.notice.textContent = '已放入当前会话输入框；发送将作为新消息投递';
+          } }, '放入当前输入框') : null,
+          recoverable && !canRetry ? h('button.btn.sm', { type: 'button', onclick: () => {
+            if (!it.failed || !it.notSent || it.unknown) return;
+            copyText(it.text, '已复制待发内容');
+          } }, '复制待发内容') : null,
+          h('button.btn.sm', { type: 'button', onclick: () => { this.pending = this.pending.filter((p) => p !== it); this.renderPending(); } }, '移除提示')));
+    }, null, false, (it) => [it, this.canRetry(it), this.canCopyDraft(it)]);
   }
   renderQuestion() {
     this.syncRun();
@@ -949,7 +1072,7 @@ export class AgentChat {
     try {
       // Read the native EOF at the send boundary. A last painted page may lag
       // behind a same-text user record already written by the CLI.
-      const boundary = await this.api.terminalChat(this.p.id);
+      const boundary = await this.api.terminalChat(this.p.id, { identity: 1 });
       if (!this.canRetry(pending) || JSON.stringify(boundary.identity) !== JSON.stringify(identity)) throw Error('当前会话已切换，消息未发送');
       result = await deliverMessage({ terminal: this.p.id, run: identity.run, hostID, target: identity, text, submit: true, source: 'chat', focus: false, notify: false, attempt: pending.id, waitLink: LINK_WAIT_MS, valid: () => this.canRetry(pending), onDispatch: () => { dispatched = true; } });
     } catch (e) { result = dispatched && !e.notSent ? { ok: true, unknown: true } : { ok: false, notSent: true, error: e.message }; }
@@ -958,6 +1081,8 @@ export class AgentChat {
     pending.notSent = !!result.notSent; pending.unknown = !!result.unknown;
     if (draftSends.get(slot) === draftSend) draftSends.delete(slot);
     if (result.ok) {
+      delete pending.failed;
+      pending.confirmed = result.item?.native?.state === 'accepted';
       pending.status = chatReceiptStatus(result);
       if (this.canRetry(pending)) {
         const owned = new Set(ownedFailures);
@@ -975,7 +1100,9 @@ export class AgentChat {
           this.retryIntent = pending;
           this.draftCaret = null; this.input.value = draft; this.attachments = attachments; this.renderAttachments(); this.resizeInput();
           this.saveDraft();
-          this.notice.textContent = '原消息已放回输入框；直接发送重试，编辑后作为新消息发送';
+          this.notice.textContent = result.error
+            ? `${result.error}；原消息已放回输入框，直接发送重试，编辑后作为新消息发送`
+            : '原消息已放回输入框；直接发送重试，编辑后作为新消息发送';
         }
       }
     }
@@ -990,7 +1117,10 @@ export class AgentChat {
       this.stopFocus = null; restore(this.input); return;
     }
     this.runStatus.hidden = false;
-    this.sendBtn.title = '发送消息 · 运行时由现有投递规则处理';
+    const unmanaged = !this.p?.agent?.run && !this.identity?.run;
+    this.sendBtn.title = unmanaged
+      ? '手动启动的 CLI 不支持排队；仅在终端停在空输入框时直接写入，否则发送会被拒绝'
+      : '发送消息 · 运行时由现有投递规则处理';
     const { groups, lastUser } = this.projection();
     const turn = groups.at(-1);
     const tools = (turn?.children || []).flatMap((it) => it.kind === 'reads' ? it.children : [it]).filter((it) => it.type === 'tool');

@@ -15,6 +15,12 @@ const chips = new WeakMap(); // pane -> {btn, notice}
 function paint(pane) {
   const c = chips.get(pane);
   if (!c) return;
+  if (!pane.agent) {
+    c.notice = null;
+    c.btn.hidden = true;
+    c.btn.setAttribute('aria-label', IDLE_LABEL);
+    return;
+  }
   const n = currentNotice(pane.card?.()?.checkout, new Set(store.get(SEEN, []) || []));
   c.notice = n;
   c.btn.hidden = !n;
@@ -30,6 +36,7 @@ function paint(pane) {
 }
 
 function open(pane) {
+  if (!pane.agent?.run) return;
   const n = chips.get(pane)?.notice;
   if (!n) return;
   store.set(SEEN, rememberSeen(store.get(SEEN, []) || [], n.id));
@@ -41,7 +48,9 @@ paneChips.push((pane) => {
   if (!pane.agent) return null;
   const btn = h('button.pane-git-note', { type: 'button', hidden: true, 'aria-label': IDLE_LABEL, onclick: () => open(pane) });
   chips.set(pane, { btn, notice: null });
+  pane.onHeadUpdate?.(() => paint(pane));
   paint(pane);
   return btn;
 });
 bus.on('agents', (d) => { for (const p of allPanes()) if (chips.has(p) && (!d?.wsID || p.ws === d.wsID)) paint(p); });
+bus.on('terminals-changed', () => { for (const p of allPanes()) if (chips.has(p)) paint(p); });

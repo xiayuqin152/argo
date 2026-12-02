@@ -321,3 +321,46 @@ test('zero-height reveal retains a pending font measurement until layout returns
   assert.deepEqual([p.term._core._charSizeService.width, p.term._core._charSizeService.height], [8, 16]);
   assert.deepEqual([p.term.cols, p.term.rows], [17, 5]);
 });
+
+test('UX-40: visible termLineHeight-only change invalidates _gridCache and refits rows', { timeout: 5000 }, async t => {
+  const f = await fixture(t), { p } = f;
+  assert.deepEqual([p.term.cols, p.term.rows], [20, 6]);
+  f.settings({ termLineHeight: 1.5 });
+  await f.settle();
+  assert.deepEqual([p.term.cols, p.term.rows], [20, 4], 'increasing lineHeight shrinks rows from 6 to 4');
+  f.settings({ termLineHeight: 1 });
+  await f.settle();
+  assert.deepEqual([p.term.cols, p.term.rows], [20, 6], 'restoring lineHeight restores 6 rows');
+});
+
+test('UX-40: hidden termLineHeight change updates rows on reveal without extra CharSizeService reads', { timeout: 5000 }, async t => {
+  const f = await fixture(t), { p } = f;
+  p.host.offsetWidth = 0; p.host.offsetHeight = 0;
+  const readsBefore = f.reads();
+  f.settings({ termLineHeight: 1.5 });
+  assert.equal(p.fontMeasurementPending, false, 'lineHeight must not mark fontMeasurementPending');
+  p.host.offsetWidth = 140; p.host.offsetHeight = 84;
+  p.ensureOpen();
+  assert.equal(f.reads(), readsBefore, 'hidden lineHeight reveal must not trigger extra syncFont CharSizeService reads');
+  p.refit();
+  await f.settle();
+  assert.deepEqual([p.term.cols, p.term.rows], [20, 4]);
+});
+
+test('UX-40: unfocused window termLineHeight change refits rows when focus returns', { timeout: 5000 }, async t => {
+  const f = await fixture(t), { p, h } = f;
+  // Populate _gridCache while focused.
+  assert.deepEqual([p.term.cols, p.term.rows], [20, 6]);
+  assert.ok(p._gridCache, '_gridCache is populated');
+  // Window loses focus; settings sync updates lineHeight while unfocused.
+  h.doc.hasFocus = () => false;
+  f.settings({ termLineHeight: 1.5 });
+  assert.equal(p._gridCache, null, 'option listener clears _gridCache even while unfocused');
+  await f.settle();
+  assert.deepEqual([p.term.cols, p.term.rows], [20, 6], 'unfocused window does not claim PTY resize yet');
+  // Window regains focus -> refit recomputes rows without stale _gridCache.
+  h.doc.hasFocus = () => true;
+  p.refit();
+  await f.settle();
+  assert.deepEqual([p.term.cols, p.term.rows], [20, 4], 'returning focus refits to 4 rows');
+});

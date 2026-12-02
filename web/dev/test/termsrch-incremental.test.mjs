@@ -252,3 +252,112 @@ test('shared clear/reset interception rebinds new lines and restores only after 
     assert.notEqual(term.clear, clear); third.dispose(); assert.equal(term.clear, clear);
   } finally { first.dispose(); second.dispose(); term.dispose(); }
 });
+
+test('readSearchBuffer and SearchBufferReader allocate one reusable BufferCell per read with exact Unicode parity', async t => {
+  const acute = String.fromCharCode(0x0301);
+  const diaeresis = String.fromCharCode(0x0308);
+  const tilde = String.fromCharCode(0x0303);
+  const lines = [
+    'plain ASCII line 123',
+    '中文汉字宽字符abc',
+    `e${acute}a${diaeresis}n${tilde} combining`,
+    '😀👨‍👩‍👧‍👦👍',
+    '012345678901234567890123',
+    '',
+  ];
+  const term = terminal({ cols: 24, rows: 8, scrollback: 20 });
+  const refTerm = terminal({ cols: 24, rows: 8, scrollback: 20 });
+  t.after(() => { term.dispose(); refTerm.dispose(); });
+  await write(term, lines.join('\r\n'));
+  await write(refTerm, lines.join('\r\n'));
+
+  const buffer = term.buffer.active;
+  const origGetNullCell = buffer.getNullCell.bind(buffer);
+  const origGetLine = buffer.getLine.bind(buffer);
+  let nullCellCalls = 0;
+  let lastAllocated = null;
+  let passedCells = [];
+  buffer.getNullCell = () => {
+    nullCellCalls++;
+    lastAllocated = origGetNullCell();
+    return lastAllocated;
+  };
+  buffer.getLine = (y) => {
+    const line = origGetLine(y);
+    if (!line) return line;
+    const origGetCell = line.getCell.bind(line);
+    return new Proxy(line, {
+      get(target, prop, receiver) {
+        if (prop === 'getCell') {
+          return (x, cell) => {
+            passedCells.push(cell);
+            return origGetCell(x, cell);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  };
+
+  // Build ground-truth snapshot without reusing any BufferCell (getNullCell disabled)
+  refTerm.buffer.active.getNullCell = undefined;
+  const refSnap = readSearchBuffer(refTerm);
+
+  const snap = readSearchBuffer(term);
+  assert.equal(nullCellCalls, 1, 'readSearchBuffer allocates getNullCell once');
+  assert.ok(passedCells.length > 0, 'getCell was invoked');
+  assert.ok(passedCells.every(c => c === lastAllocated), 'every getCell call reuses the single BufferCell');
+  assert.deepEqual(snap, refSnap, 'reused BufferCell snapshot matches exact parity across ASCII/CJK/combining/ZWJ/trailing-null');
+  assert.equal(snap.empty[0], 1, 'short ASCII line has trailing null cell');
+  assert.equal(snap.empty[4], 0, 'full-width 24-col line has non-null trailing cell');
+  assert.equal(snap.empty[5], 1, 'blank line has trailing null cell');
+
+  // Verify SearchBufferReader.read() allocates once on full read, zero times when clean, once on incremental dirty read
+  const reader = new SearchBufferReader(term, () => {});
+  t.after(() => reader.dispose());
+
+  nullCellCalls = 0;
+  passedCells = [];
+  const initial = reader.read(true);
+  assert.equal(nullCellCalls, 1, 'SearchBufferReader initial full read allocates getNullCell once');
+  assert.ok(passedCells.length > 0 && passedCells.every(c => c === lastAllocated));
+  assert.deepEqual(initial.snapshot, refSnap);
+
+  nullCellCalls = 0;
+  passedCells = [];
+  const clean = reader.read(false);
+  assert.equal(nullCellCalls, 0, 'clean SearchBufferReader read allocates zero BufferCells');
+  assert.equal(clean.patch.rows.length, 0);
+
+  await write(term, `\r\n追加中文😀e${acute}`);
+  await write(refTerm, `\r\n追加中文😀e${acute}`);
+  nullCellCalls = 0;
+  passedCells = [];
+  const delta = reader.read(false);
+  assert.equal(nullCellCalls, 1, 'dirty SearchBufferReader read allocates getNullCell once');
+  assert.ok(passedCells.length > 0 && passedCells.every(c => c === lastAllocated));
+  assert.ok(delta.patch.rows.length > 0);
+  assert.deepEqual(reader.read(true).snapshot, readSearchBuffer(refTerm));
+
+  // Synthetic buffer omitting getNullCell and zero-span line falls back cleanly
+  const syntheticTerm = {
+    cols: 4,
+    rows: 1,
+    buffer: {
+      active: {
+        type: 'alternate',
+        baseY: 0,
+        length: 1,
+        getLine: () => ({
+          isWrapped: false,
+          translateToString: () => 'abcd',
+          getCell: (x, cell) => (x < 0 ? undefined : { getChars: () => 'abcd'[x], getWidth: () => 1, getCode: () => 97 }),
+        }),
+      },
+    },
+  };
+  const synthSnap = readSearchBuffer(syntheticTerm);
+  assert.deepEqual(synthSnap.rows, ['abcd']);
+  assert.equal(synthSnap.empty[0], 0);
+});

@@ -4,8 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
-  TEXT_MAX, cleanText, directPayload, editInput, resolveTarget, queueLabel, queuedMessage, sourceLabel, preview,
-  sentPreview, queuedPosition, composerKey, atQuery, applyCompletion, laterChoices, parseLaterTime, laterText, queuedActions, completionList, sessionQuery, sessionItems, dropAtWord, sessionQuote, pastedOutNote, PASTED_OUT_SHOWN_MS, slashQuery, slashMatches, applySlash, slashOf, discussKey, loadDiscuss, setDiscuss, DISCUSS_MAX, automationOrigin, textSize, sizeLabel, attachmentNote, plainPasteKey,
+  TEXT_MAX, cleanText, directPayload, editInput, resolveTarget, queueLabel, queueListKey, queuedMessage, sourceLabel, preview,
+  sentPreview, queuedPosition, composerKey, atQuery, applyCompletion, laterChoices, parseLaterTime, laterText, queuedActions, completionList, sessionQuery, sessionItems, dropAtWord, sessionQuote, pastedOutNote, PASTED_OUT_SHOWN_MS, slashQuery, slashMatches, applySlash, slashOf, DISCUSS_PREFIX, discussKey, loadDiscuss, setDiscuss, DISCUSS_MAX, automationOrigin, textSize, sizeLabel, attachmentNote, plainPasteKey,
 } from '../../js/delivery-model.js';
 
 // FT59-05: the same cases as loomd's cleanQueueText (queue_test.go).
@@ -309,4 +309,16 @@ test('FT177-01 @ sessions: workers folded behind one row, path queries files onl
   const text = '参考会话：定 PPE 参数（Codex · 2026-11-06 09:30）· 记录 /r.jsonl · 只读，以工作区现状为准\n改过的文件：无';
   assert.deepEqual(sessionQuote({ title: '定 PPE 参数', text }), { kind: 'session', label: '会话 定 PPE 参数', title: text, text });
   assert.equal(sessionQuote({ title: '很'.repeat(30), text }).label, '会话 ' + '很'.repeat(23) + '…');
+});
+
+test('UX-19 queueListKey ignores header-only fields and detects semantic list/identity/moved changes', () => {
+  const base = { run: 'r1', ws: 'w1', identity: { run: 'r1', session: 's1' }, items: [{ id: 'a', text: 'hi' }], later: [], state: 'working', hold: '5 秒后', notice: '', ended: false, pastedOut: null };
+  assert.equal(queueListKey(base), queueListKey({ ...base, state: 'waiting', hold: '4 秒后', notice: 'n', ended: true, pastedOut: { text: 'x', at: 't' } }));
+  assert.notEqual(queueListKey(base), queueListKey({ ...base, items: [{ id: 'a', text: 'edited' }] }));
+  assert.notEqual(queueListKey(base), queueListKey({ ...base, identity: { run: 'r1', session: 's2' } }));
+  assert.notEqual(queueListKey({ ...base, items: [], moved: { count: 1 } }), queueListKey({ ...base, items: [], moved: null }));
+});
+
+test('UX-21 DISCUSS_PREFIX matches handoff.DiscussPrefix', () => {
+  assert.equal(DISCUSS_PREFIX, '只读调查，不修改文件。只回答，不执行修改或会改变外部状态的命令。');
 });

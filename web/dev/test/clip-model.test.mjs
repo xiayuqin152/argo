@@ -108,6 +108,32 @@ test('clipboard image becomes a PNG File for the existing upload', async () => {
   assert.equal(clipboardImageFile(undefined), null);
   assert.equal(clipboardImageFile('@@@'), null);
   assert.equal(clipboardImageFile(' '), null);
+
+  // Verify both Uint8Array.fromBase64 and atob fallback paths behave identically.
+  const origFromBase64 = Uint8Array.fromBase64;
+  try {
+    let usedFromBase64 = false;
+    Uint8Array.fromBase64 = (str) => {
+      usedFromBase64 = true;
+      if (str === ' ') return new Uint8Array(0);
+      if (str === '@@@') throw new SyntaxError('invalid base64');
+      return new Uint8Array(Buffer.from(str, 'base64'));
+    };
+    const fast = clipboardImageFile(png.toString('base64'));
+    assert.equal(usedFromBase64, true);
+    assert.deepEqual(Buffer.from(await fast.arrayBuffer()), png);
+    assert.equal(clipboardImageFile(' '), null);
+    assert.equal(clipboardImageFile('@@@'), null);
+
+    Uint8Array.fromBase64 = undefined;
+    const fallback = clipboardImageFile(png.toString('base64'));
+    assert.deepEqual(Buffer.from(await fallback.arrayBuffer()), png);
+    assert.equal(clipboardImageFile(' '), null);
+    assert.equal(clipboardImageFile('@@@'), null);
+  } finally {
+    if (origFromBase64 === undefined) delete Uint8Array.fromBase64;
+    else Uint8Array.fromBase64 = origFromBase64;
+  }
 });
 
 test('mixed pasted image files expose skipped formats without classifying text as an image', () => {
@@ -227,4 +253,68 @@ test('classified clipboard input: unavailable source events retain fail-closed c
   assert.deepEqual(h.sent, []);
   h.decisions[0]({ none: true }); await turn();
   assert.deepEqual(h.sent, [{ text: '\x16', user: true }, { text: '\x1b[?1;2c', user: true }, { text: '\x1b[1;1R', user: true }]);
+});
+
+test('UX-28: InputHold awaits async settle before flushing queued keys, honors settleTimeoutMs, and cancels cleanly on drop', async () => {
+  const out = [];
+  let finishUpload;
+  const hold = new InputHold({
+    run: (x) => out.push(x),
+    settle: (a) => {
+      out.push('start:' + a);
+      return new Promise((r) => { finishUpload = () => { out.push('done:' + a); r(); }; });
+    },
+    settleTimeoutMs: 5000,
+  });
+  hold.decide(Promise.resolve('img'));
+  hold.push('hello');
+  hold.push('\r');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(out, ['start:img'], 'typed text and Enter stay held while async settle runs');
+  finishUpload();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(out, ['start:img', 'done:img', 'hello', '\r']);
+  assert.equal(hold.holding, false);
+
+  // Timeout unblocks stalled async settle.
+  const timed = [];
+  const holdTimeout = new InputHold({
+    run: (x) => timed.push(x),
+    settle: () => new Promise(() => {}),
+    settleTimeoutMs: 25,
+  });
+  holdTimeout.decide(Promise.resolve('stalled'));
+  holdTimeout.push('\x03');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(timed, ['\x03'], 'stalled async settle releases input after settleTimeoutMs');
+  assert.equal(holdTimeout.holding, false);
+
+  // drop() cancels in-flight async settle and never flushes queued keys.
+  const dropped = [];
+  let finishDropped;
+  const holdDrop = new InputHold({
+    run: (x) => dropped.push(x),
+    settle: () => new Promise((r) => { finishDropped = r; }),
+    settleTimeoutMs: 5000,
+  });
+  holdDrop.decide(Promise.resolve('img'));
+  holdDrop.push('lost');
+  await turn();
+  holdDrop.drop();
+  finishDropped();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(dropped, []);
+  assert.equal(holdDrop.holding, false);
+
+  // Rejected async settle does not wedge subsequent keys.
+  const recovered = [];
+  const holdErr = new InputHold({
+    run: (x) => recovered.push(x),
+    settle: () => Promise.reject(new Error('upload failed')),
+    settleTimeoutMs: 5000,
+  });
+  holdErr.decide(Promise.resolve('img'));
+  holdErr.push('after');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(recovered, ['after']);
 });

@@ -326,6 +326,7 @@ function sidebarFixture({ managed = [], terminals = [] } = {}) {
       },
       render, getTree: () => treeEl, bus,
       setTerminals: (rows) => agentTerminalCache.set('all', rows),
+      activity: (w) => activity(w),
     };
   `, Object.assign(context, { calls }), { filename: 'sidebar-subagents.fixture.js' });
   const fixture = sandbox.fixture;
@@ -477,4 +478,62 @@ test('sidebar renders independently cached sublists, background icon on unmanage
   assert.equal(p.document.activeElement, teamBtn, 'Lead ArrowRight still reaches .agent-team-entry');
   p.dispatch(teamBtn, 'keydown', { key: 'ArrowLeft' });
   assert.equal(p.document.activeElement, curLeadRow, 'ArrowLeft from team button returns focus to parent agent-row');
+});
+
+test('released managed card yields to live unmanaged CLI with workflows/subagents without double-counting activity', () => {
+  const wf = { id: 'wf-live', name: 'deploy-check', status: 'running', phases: ['Build', 'Verify'], phase: 2, agents: 2, done: 1, started: ago(3 * 60e3) };
+  const sub = { id: 'sub-live', name: 'verify-worker', status: 'active', workflow: 'wf-live', phase: 'Verify', started: ago(2 * 60e3), ended: ZERO };
+  const releasedCard = {
+    run: 'run-old', terminal: 't-shared', ws: 'w0', title: 'Old Exited Run',
+    profile: 'claude', engine: 'claude', state: 'error', stateText: '出错',
+    released: true, endReason: 'exit', exitCode: 1,
+    created: ago(30 * 60e3), stateStartedAt: ago(15 * 60e3),
+    workflows: [], members: [],
+  };
+  const liveTerminal = {
+    id: 't-shared', ws: 'w0', alive: true, title: 'manual claude', created: ago(30 * 60e3),
+    unmanaged: {
+      engine: 'claude', name: 'Claude Code', state: 'done', stateText: '已完成', stateAt: ago(4 * 60e3),
+      workflows: [wf], members: [sub],
+    },
+  };
+
+  const rows = agentRows('w0', [releasedCard], [liveTerminal], now);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].managed, false);
+  assert.equal(rows[0].status, 'working');
+  const view = projectSubagents(rows[0], { now });
+  assert.ok(view);
+  assert.equal(view.mode, 'active');
+  assert.deepEqual(view.items.map((x) => [x.kind, x.label]), [
+    ['workflow', 'deploy-check'],
+    ['subagent', 'verify-worker'],
+  ]);
+
+  const p = sidebarFixture({ managed: [releasedCard], terminals: [liveTerminal] });
+  const row = p.row('t-shared');
+  assert.ok(row.classList.contains('unmanaged'), 'rendered row is the live unmanaged CLI');
+  assert.ok(row.querySelector('.st.sm.active'), 'live unmanaged workflow/subagent keeps row spinning');
+  const sublist = p.sublist('t-shared');
+  assert.ok(sublist);
+  assert.equal(sublist.querySelectorAll('.subagent-row').length, 2);
+
+  // Activity counts only the live unmanaged CLI (active=1, errors=0 — old released error card is stripped).
+  const stats = p.activity(p.app.ws);
+  assert.equal(stats.active, 1);
+  assert.equal(stats.errors, 0);
+  assert.equal(stats.waiting, 0);
+});
+
+test('sidebar shows background clock icon and detail text for interrupted managed rows with backgroundCommands > 0', () => {
+  const managed = [{
+    run: 'run-int-bg', terminal: 't-int-bg', ws: 'w0', title: 'Interrupted BG',
+    profile: 'claude', engine: 'claude', state: 'done', interrupted: true,
+    stateText: '回合结束 · 后台 2 个命令运行中', backgroundCommands: 2,
+    created: ago(10 * 60e3), stateStartedAt: ago(2 * 60e3),
+  }];
+  const p = sidebarFixture({ managed, terminals: [] });
+  const row = p.row('t-int-bg');
+  assert.ok(row.querySelector('.st.sm.complete svg'), 'interrupted row with backgroundCommands > 0 renders clock glyph');
+  assert.match(row.getAttribute('title'), /后台 2 个命令/);
 });

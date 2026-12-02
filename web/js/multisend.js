@@ -237,7 +237,7 @@ composerAddons.push(({ pane, run, ta, notice, grow, place, send, refs }) => {
       return h('li', { dataset: { kind: r.kind, run: r.run } },
         h('button.ms-detail-go', { type: 'button', disabled: !term || undefined, title: term ? `切到 ${r.name}` : '这个 Agent 已经不在了',
           onclick: () => { if (term) focusTerminal(term); } }, r.text),
-        ['queued', 'native', 'unknown'].includes(r.kind) ? h('button.dq-last-act', { type: 'button', 'aria-label': `查看 ${r.name} 的消息状态`, onclick: () => openQueue(r.run) }, '查看队列') : null);
+        ['queued', 'native', 'unknown'].includes(r.kind) && r.run && !keyTerminal(r.run) ? h('button.dq-last-act', { type: 'button', 'aria-label': `查看 ${r.name} 的消息状态`, onclick: () => openQueue(r.run) }, '查看队列') : null);
     }));
     detailToggle.hidden = false;
     detailToggle.textContent = `明细（${sum.rows.length}）`;

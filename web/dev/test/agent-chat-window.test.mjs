@@ -354,3 +354,39 @@ test('history location, latest return and around 409 all rearm polling', async (
   assert.equal(c.identity, null); assert.equal(c.mode, 'latest');
   assert.ok(!c.timer._destroyed, '409 schedules a fresh latest read');
 });
+
+test('UX-07 (F-04): same-ID resume on cursored tail re-fetches {} without blanking and handles re-fetch errors cleanly', async () => {
+  const pid1 = { engine: 'claude', session: 'same-id', pid: 101, start: '1', started: '2026-01-01T00:00:01Z' };
+  const pid2 = { engine: 'claude', session: 'same-id', pid: 202, start: '2', started: '2026-01-01T00:00:02Z' };
+  let phase = 'pid1';
+  const c = chat(q => {
+    if (phase === 'pid1') return page(blocks(3, 0, 'Msg'), 0, 100, false, pid1);
+    if (phase === 'pid2') {
+      // Cursored tail after offset 100 returns empty items; un-cursored {} returns full latest history!
+      if ('after' in q) return page([], 100, 100, false, pid2);
+      return page(blocks(3, 0, 'Msg'), 0, 100, false, pid2);
+    }
+    if (phase === 'pid3-err') {
+      if ('after' in q) return page([], 100, 100, false, { ...pid2, pid: 303 });
+      throw Error('network glitch on refetch');
+    }
+    return page(blocks(2, 0, 'Recovered'), 0, 50, false, { ...pid2, pid: 303 });
+  });
+  await c.load('latest');
+  assert.deepEqual(ids(c), ['Msg0', 'Msg1', 'Msg2']);
+  phase = 'pid2';
+  await c.load('tail');
+  assert.deepEqual(ids(c), ['Msg0', 'Msg1', 'Msg2'], 'same-ID resume must not blank chat');
+  assert.equal(c.identity.pid, 202);
+  assert.deepEqual({ ...c.calls.at(-1) }, {}, 're-fetched without cursor');
+
+  // If the un-cursored re-fetch fails, session is invalidated cleanly so next poll requests {} (not after: 0).
+  phase = 'pid3-err';
+  await c.load('tail');
+  assert.equal(c.identity, null);
+  assert.equal(c.end, 0);
+  phase = 'recover';
+  await c.load(c.identity ? 'tail' : 'latest');
+  assert.deepEqual({ ...c.calls.at(-1) }, {});
+  assert.deepEqual(ids(c), ['Recovered0', 'Recovered1']);
+});

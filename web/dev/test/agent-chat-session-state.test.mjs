@@ -811,3 +811,191 @@ test('a native rebind clears old search and history requests even when their tra
   assert.equal(c.items.size, 0); assert.equal(c.input.value, 'new session draft');
   assert.equal(c.input.selectionStart, 3); assert.equal(c.input.selectionEnd, 8);
 });
+
+test('UX-03/UX-21: AgentChat.send() queries terminalChat with { identity: 1 } and includes result.error when restoring notSent draft', async () => {
+  const { c, context } = fixture();
+  const chatQueries = [];
+  c.api.terminalChat = async (id, q) => { chatQueries.push({ id, q }); return { identity: c.identity }; };
+  c.focus = c.poll = () => {};
+  context.setChatDelivery(async () => ({ ok: false, notSent: true, error: '当前有权限弹窗待确认' }));
+  c.input.value = 'test prompt';
+  await c.send();
+  assert.equal(chatQueries.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(chatQueries[0])), { id: 'pane', q: { identity: 1 } });
+  assert.equal(c.input.value, 'test prompt');
+  assert.match(c.notice.textContent, /当前有权限弹窗待确认/);
+  assert.match(c.notice.textContent, /原消息已放回输入框/);
+});
+
+test('UX-07: preference scoping prevents hijacks across plain shell / engine / run changes while preserving same-Agent reload', () => {
+  const { c, context } = fixture();
+  const storage = context.window.localStorage;
+  const values = new Map();
+  storage.getItem = k => values.get(k) ?? null;
+  storage.setItem = (k, v) => values.set(k, v);
+  storage.removeItem = k => values.delete(k);
+  context.chatScope = p => `argo.chat:${p.hostID}:${p.ws}:${p.id}`;
+  c.scope = context.chatScope(c.p);
+  c.emptyTitle = { textContent: '' };
+  let activeCalls = [];
+  c.setActive = (active, user = false) => {
+    activeCalls.push({ active, user });
+    c.active = active;
+    if (user) {
+      const token = c.preferenceToken();
+      c.preferred = active && !!token;
+      if (active && token) storage.setItem(c.scope, token);
+      else storage.removeItem(c.scope);
+    }
+  };
+  // Managed run-1 enters Chat -> stores chat:run:run-1
+  c.p.agent = { run: 'run-1', engine: 'claude' };
+  c.setActive(true, true);
+  assert.equal(values.get(c.scope), 'chat:run:run-1');
+
+  // Exiting to plain shell (!available) clears preference, deactivates Chat, and invalidates session.
+  c.p.agent = null;
+  c.p.info.unmanaged = null;
+  c.update();
+  assert.equal(c.active, false);
+  assert.equal(c.preferred, false);
+  assert.equal(c.identity, null);
+  assert.equal(values.has(c.scope), false);
+
+  // Starting unmanaged claude afterwards does NOT auto-hijack into Chat.
+  c.p.info.unmanaged = { engine: 'claude' };
+  c.update();
+  assert.equal(c.active, false);
+  assert.equal(c.emptyTitle.textContent, '与 Claude 开始对话');
+
+  // Entering Chat on unmanaged claude stores chat:unmanaged:claude; switching to codex clears preference, invalidates & updates title.
+  c.setActive(true, true);
+  assert.equal(values.get(c.scope), 'chat:unmanaged:claude');
+  c.identity = { engine: 'claude', session: 's-claude' };
+  c.p.info.unmanaged = { engine: 'codex' };
+  c.update();
+  assert.equal(c.active, false);
+  assert.equal(c.identity, null);
+  assert.equal(values.has(c.scope), false);
+  assert.equal(c.emptyTitle.textContent, '与 Codex 开始对话');
+
+  // Static clearStoredPreference removes stored scope.
+  storage.setItem(c.scope, 'chat:run:run-2');
+  context.AgentChat.clearStoredPreference(c.p);
+  assert.equal(values.has(c.scope), false);
+});
+
+test('UX-07: session_changed / page.waiting / session invalidation never turn settled receipts red; bad_cursor marks only unconfirmed; recovery buttons follow canRetry/canCopyDraft', async () => {
+  const { c, context } = fixture();
+  const copied = [];
+  context.copyText = (text, msg) => copied.push({ text, msg });
+  context.capChatReceipts = list => list;
+  c.receipts = element(); c.receiptStatus = element(); c.receiptCount = element(); c.receiptList = element();
+  c.emptyTitle = { textContent: '' };
+  c.focus = c.poll = () => {};
+  c.renderPending = context.AgentChat.prototype.renderPending;
+  c.syncNodes = (parent, items, make, _upd, _tr, keyOf) => {
+    parent.children = items.map(it => {
+      const node = make(it);
+      node.chatContent = JSON.stringify(keyOf ? keyOf(it) : it);
+      return node;
+    });
+  };
+
+  const origId = c.identity;
+  const settled = { id: 'r-settled', text: 'already sent', status: '已送达', context: { identity: origId, hostID: 'host', ws: 'workspace', terminal: 'pane', run: '' } };
+  const confirmed = { id: 'r-confirmed', text: 'codex accepted', status: 'Codex 已接收', confirmed: true, context: { identity: origId, hostID: 'host', ws: 'workspace', terminal: 'pane', run: '' } };
+  const unknown = { id: 'r-unknown', text: 'maybe sent', status: '接收结果未知', unknown: true, context: { identity: origId, hostID: 'host', ws: 'workspace', terminal: 'pane', run: '' } };
+  const inFlight = { id: 'r-inflight', text: 'sending now', context: { identity: origId, hostID: 'host', ws: 'workspace', terminal: 'pane', run: '' } };
+  const failedNotSent = { id: 'r-notsent', text: 'failed draft', draft: 'failed draft', attachments: [], failed: '被拒绝', notSent: true, context: { identity: origId, hostID: 'host', ws: 'workspace', terminal: 'pane', run: '' } };
+  c.pending = [settled, confirmed, unknown, inFlight, failedNotSent];
+  c.sending = new Set([inFlight]);
+
+  // 1. 409 session_changed calls invalidateSession('session'): only in-flight unsettled is marked failed; settled/confirmed/unknown stay green!
+  c.api.terminalChat = async () => { throw Object.assign(new Error('changed'), { status: 409, code: 'session_changed' }); };
+  await c.load('tail');
+  assert.equal(c.identity, null);
+  assert.equal(settled.failed, undefined, 'settled receipt must not turn red on session_changed');
+  assert.equal(confirmed.failed, undefined, 'confirmed receipt must not turn red on session_changed');
+  assert.equal(unknown.failed, undefined, 'unknown receipt must not turn red on session_changed');
+  assert.ok(inFlight.failed, 'in-flight unsettled receipt marked failed');
+  assert.equal(failedNotSent.failed, '被拒绝', 'existing notSent failure reason preserved');
+
+  // While identity is null, failedNotSent offers 复制待发内容 (not 放回输入框 or 放入当前输入框).
+  const buttonsOf = id => {
+    const row = c.receiptList.children.find(n => n.dataset?.attempt === id);
+    const acts = row?.children?.find(n => n.selector === 'div.chat-receipt-actions');
+    return (acts?.children || []).filter(Boolean).map(b => ({ label: b.children?.[0], onclick: b.attrs?.onclick }));
+  };
+  assert.deepEqual(buttonsOf('r-notsent').map(b => b.label), ['复制待发内容', '移除提示']);
+  assert.deepEqual(buttonsOf('r-unknown').map(b => b.label), ['移除提示'], 'unknown never shows recovery buttons');
+  assert.deepEqual(buttonsOf('r-inflight').map(b => b.label), ['移除提示'], 'non-notSent failure never shows recovery buttons');
+
+  // 2. New session with same engine (claude) binds: failedNotSent shows 放入当前输入框 + 复制待发内容 (never dead 放回输入框).
+  c.api.terminalChat = async () => ({ identity: { engine: 'claude', session: 'two' }, items: [], start: 0, end: 0 });
+  await c.load('latest');
+  c.input.value = '';
+  c.renderPending();
+  assert.deepEqual(buttonsOf('r-notsent').map(b => b.label), ['放入当前输入框', '复制待发内容', '移除提示']);
+  buttonsOf('r-notsent').find(b => b.label === '放入当前输入框').onclick();
+  assert.equal(c.input.value, 'failed draft');
+  assert.equal(c.retryIntent, null, '放入当前输入框 clears retryIntent so next send is a new message');
+
+  // Existing-draft protection: refuses to clobber non-empty different draft.
+  c.input.value = 'newer user draft';
+  buttonsOf('r-notsent').find(b => b.label === '放入当前输入框').onclick();
+  assert.equal(c.input.value, 'newer user draft');
+  assert.match(c.notice.textContent, /已有新草稿/);
+
+  // 复制待发内容 invokes copyText.
+  buttonsOf('r-notsent').find(b => b.label === '复制待发内容').onclick();
+  assert.equal(copied.length, 1);
+  assert.equal(copied[0].text, 'failed draft');
+
+  // 3. Engine switch to codex hides 放入当前输入框 and keeps 复制待发内容.
+  c.api.terminalChat = async () => ({ identity: { engine: 'codex', session: 'three' }, items: [], start: 0, end: 0 });
+  await c.load('latest');
+  assert.deepEqual(buttonsOf('r-notsent').map(b => b.label), ['复制待发内容', '移除提示']);
+
+  // 4. 409 bad_cursor marks unconfirmed current-session receipt while preserving confirmed native accepted.
+  const curId = c.identity;
+  const curUnconfirmed = { id: 'r-cur-unconf', text: 'sent', status: '已送达', context: { identity: curId, hostID: 'host', ws: 'workspace', terminal: 'pane', run: '' } };
+  const curConfirmed = { id: 'r-cur-conf', text: 'accepted', status: 'Codex 已接收', confirmed: true, context: { identity: curId, hostID: 'host', ws: 'workspace', terminal: 'pane', run: '' } };
+  c.pending = [curUnconfirmed, curConfirmed];
+  c.api.terminalChat = async () => { throw Object.assign(new Error('truncated'), { status: 409, code: 'bad_cursor' }); };
+  await c.load('tail');
+  assert.ok(curUnconfirmed.failed, 'bad_cursor marks unconfirmed current-session receipt');
+  assert.equal(curConfirmed.failed, undefined, 'bad_cursor preserves confirmed native accepted receipt');
+
+  // 5. page.waiting clears active identity via session invalidation without failing settled receipts.
+  c.api.terminalChat = async () => ({ identity: { engine: 'claude', session: 'four' }, items: [], start: 0, end: 0 });
+  await c.load('latest');
+  const s4 = { id: 'r-s4', text: 'done', status: '已送达', context: { identity: c.identity, hostID: 'host', ws: 'workspace', terminal: 'pane', run: '' } };
+  c.pending = [s4];
+  c.api.terminalChat = async () => ({ waiting: '正在等待原生会话记录', items: [] });
+  await c.load('tail');
+  assert.equal(c.identity, null);
+  assert.equal(s4.failed, undefined);
+  assert.equal(c.notice.textContent, '正在等待原生会话记录');
+});
+
+test('UX-07: ChatNavigation passes session vs cursor reason to invalidateSession on identity mismatch and 409', async () => {
+  const { c, n } = navigationFixture();
+  const reasons = [];
+  c.invalidateSession = (reason) => { reasons.push(reason); c.identity = null; };
+  c.poll = () => {};
+
+  c.api.terminalChatNavigation = async () => ({ identity: { engine: 'claude', session: 'other' }, items: [], start: 0, end: 0 });
+  await n.load('latest');
+  assert.deepEqual(reasons, ['session']);
+
+  c.identity = { engine: 'claude', session: 'one' }; c.identityKey = JSON.stringify(c.identity);
+  c.api.terminalChatNavigation = async () => { throw Object.assign(new Error('changed'), { status: 409, code: 'session_changed' }); };
+  await n.load('latest');
+  assert.deepEqual(reasons, ['session', 'session']);
+
+  c.identity = { engine: 'claude', session: 'one' }; c.identityKey = JSON.stringify(c.identity);
+  c.api.terminalChatNavigation = async () => { throw Object.assign(new Error('bad cursor'), { status: 409, code: 'bad_cursor' }); };
+  await n.load('latest');
+  assert.deepEqual(reasons, ['session', 'session', 'cursor']);
+});

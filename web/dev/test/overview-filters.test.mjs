@@ -36,6 +36,17 @@ test('state buckets: five exclusive buckets, questions as waiting, interrupted a
   assert.deepEqual(stateKeys, ['waiting', 'working', 'done', 'idle', 'error']);
 });
 
+test('stateBucket promotes done leads with active workflows or native subagents without touching detached tasks', () => {
+  const ago = new Date(Date.now() - 5 * 60_000).toISOString();
+  const zero = '0001-01-01T00:00:00Z';
+  assert.equal(stateBucket({ state: 'done', stateStartedAt: ago, workflows: [{ id: 'wf1', status: 'running' }] }), 'working');
+  assert.equal(stateBucket({ state: 'done', stateStartedAt: ago, members: [{ id: 'c1', status: 'active', ended: zero }] }), 'working');
+  assert.equal(stateBucket({ state: 'done', stateStartedAt: ago, members: [{ id: 'c1', status: 'waiting', ended: zero }] }), 'waiting');
+  assert.equal(stateBucket({ state: 'done', stateStartedAt: ago, members: [{ id: 'c1', status: 'active', ended: ago }] }), 'done');
+  assert.equal(stateBucket({ state: 'done', stateStartedAt: ago, members: [{ id: 'task:t1', status: 'active', ended: zero, task: { id: 't1', state: 'running' } }] }), 'done');
+  assert.equal(stateBucket({ state: 'error', stateStartedAt: ago, members: [{ id: 'c1', status: 'active', ended: zero }] }), 'error');
+});
+
 test('MR buckets: open/draft/merged/closed/none, unknown is not 「无 MR」', () => {
   const info = (mr, extra = {}) => ({ mr, at: '2026-11-10T10:00:00Z', error: '', ...extra });
   const cases = [

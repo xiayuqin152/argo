@@ -76,7 +76,7 @@ export function openCommitMenu(commit, ev, src, focusBack) {
   const base = el._restore;
   el._restore = (reason) => {
     if ((reason === 'escape' || reason === 'action') && focusBack) { try { focusBack(); return; } catch { /* closed */ } }
-    if (reason === 'outside') base?.();
+    base?.(reason);
   };
 }
 

@@ -31,7 +31,8 @@ function pinsNow() {
 function paint(pane) {
   const c = chips.get(pane);
   if (!c) return;
-  const n = pending.get(pane.agent?.run);
+  if (!pane.agent) { c.box.hidden = true; return; }
+  const n = pending.get(pane.agent.run);
   c.box.hidden = !n;
   if (n) c.text.textContent = recallHint(n);
 }
@@ -43,11 +44,13 @@ paneChips.push((pane) => {
     h('button.pane-link', { type: 'button', title: '列出你对这个 Agent 说过的话，勾选几条作为引用重新发给它（不会自动发送）', onclick: () => openRecall(pane) }, text),
     h('button.icon-btn.pane-recall-x', { type: 'button', title: '不用了', 'aria-label': '关闭压缩提示', onclick: () => dismiss(pane.agent?.run) }, icon('x')));
   chips.set(pane, { box, text });
+  pane.onHeadUpdate?.(() => paint(pane));
   paint(pane);
   return box;
 });
 
 function dismiss(run) {
+  if (!run) return;
   pending.delete(run);
   for (const p of allPanes()) if (p.agent?.run === run) paint(p);
 }
@@ -59,6 +62,7 @@ bus.on('agents', () => {
   for (const { run, n } of compactionsGrown(seen, cards)) pending.set(run, n);
   for (const p of allPanes()) paint(p);
 });
+bus.on('terminals-changed', () => { for (const p of allPanes()) if (chips.has(p)) paint(p); });
 
 export async function openRecall(pane) {
   const run = pane.agent?.run;

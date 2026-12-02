@@ -17,6 +17,7 @@ const chips = new WeakMap(); // pane -> button
 function paint(pane) {
   const b = chips.get(pane);
   if (!b) return;
+  if (!pane.agent) { b.hidden = true; b.title = '目录信任提示'; b.setAttribute('aria-label', '目录信任提示'); return; }
   const t = trustNoticeText(pane.card?.()?.trustNotice);
   b.hidden = !t;
   if (!t) return;
@@ -31,10 +32,12 @@ paneChips.push((pane) => {
   const btn = h('button.pane-link.pane-trust', { type: 'button', hidden: true, title: '目录信任提示', 'aria-label': '目录信任提示', onclick: () => openTrustNotice(pane.agent?.run) },
     icon('warn'), h('span'));
   chips.set(pane, btn);
+  pane.onHeadUpdate?.(() => paint(pane));
   paint(pane);
   return btn;
 });
 bus.on('agents', (d) => { for (const p of allPanes()) if (chips.has(p) && (!d?.wsID || p.ws === d.wsID)) paint(p); });
+bus.on('terminals-changed', () => { for (const p of allPanes()) if (chips.has(p)) paint(p); });
 
 async function openTrustNotice(run) {
   if (!run) return;

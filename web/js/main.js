@@ -244,7 +244,7 @@ function dragColumn(sash, onMove, onEnd) {
     document.body.classList.add('dragging'); // iframes must not swallow the pointer
     trackPointer(sash, e, {
       move: (ev) => { onMove(ev.clientX); applyLayout(); },
-      end: () => { sash.classList.remove('drag'); document.body.classList.remove('dragging'); onEnd?.(); saveUiNow(); },
+      end: () => { sash.classList.remove('drag'); document.body.classList.remove('dragging'); term.endResizeDrag(); onEnd?.(); saveUiNow(); },
     });
   });
 }
@@ -265,7 +265,7 @@ sashLeft.addEventListener('pointerdown', (e) => {
       sideEl.style.setProperty('--sb-w', d.width + 'px');
       sashLeft.setAttribute('aria-valuenow', String(d.width));
     },
-    end: () => { sashLeft.classList.remove('drag'); document.body.classList.remove('dragging'); setSidebarWidth(sideWidth()); applyLayout(); saveUiNow(); },
+    end: () => { sashLeft.classList.remove('drag'); document.body.classList.remove('dragging'); term.endResizeDrag(); setSidebarWidth(sideWidth()); applyLayout(); saveUiNow(); },
   });
 });
 sashLeft.addEventListener('dblclick', () => { setSidebarWidth(SIDEBAR_WIDTH.reset); applyLayout(); saveUiNow(); });
@@ -683,7 +683,7 @@ function cycleContext(d) {
   const list = visibleOrder(t, { moreOpen: !!app.ui.moreOpen, collapsed: new Set(app.ui.collapsed) });
   if (list.length < 2) return false;
   const i = list.findIndex((x) => x.key === app.ui.ctx);
-  return switchContext(list[(i + d + list.length) % list.length].key);
+  return switchContext(list[(i + d + list.length) % list.length].key, { focus: true });
 }
 
 // git: the "watch" feed of the window's event socket for the current context's

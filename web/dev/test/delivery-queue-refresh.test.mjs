@@ -82,6 +82,15 @@ function page() {
         event(hostID, run);
         return response(queue(hostID, run));
       }
+      match = route.match(/^\/api\/agents\/([^/]+)\/queue\/native$/);
+      if (match && init.method === 'DELETE') {
+        const run = decodeURIComponent(match[1]), body = JSON.parse(init.body || '{}'), ids = body.ids || [], old = queue(hostID, run);
+        calls.at(-1).body = body;
+        assert.ok(ids.length > 0 && ids.every(id => old.items.find(x => x.id === id)?.native?.state === 'accepted'), 'bulk native hide only accepts nativeAccepted IDs');
+        setQueue(hostID, run, view(run, old.items.filter(x => !ids.includes(x.id))));
+        event(hostID, run);
+        return response(queue(hostID, run));
+      }
       match = route.match(/^\/api\/agents\/([^/]+)\/queue\/([^/]+)$/);
       if (match && init.method === 'DELETE') {
         const run = decodeURIComponent(match[1]), id = decodeURIComponent(match[2]), old = queue(hostID, run);
@@ -339,6 +348,7 @@ test('a replaced action row rejects a late hide confirmation and reports that no
     const p = page(); p.setQueue('host-a', 'run-a', view('run-a', [pending('keep-entry'), native('same-id', 'unknown')]));
     await p.boot(); await p.open(); const confirm = p.holdConfirm(), action = p.hide(); await settle();
     const replacement = native('same-id', change === 'state' ? 'accepted' : 'unknown');
+    if (change === 'row') replacement.text = 'fixture same-id updated';
     if (change === 'identity') replacement.target.session = 'replacement-thread';
     const v = view('run-a', change === 'removed' ? [pending('keep-entry')] : [pending('keep-entry'), replacement]);
     if (change === 'identity') v.identity.session = 'replacement-thread';
@@ -372,4 +382,55 @@ test('host, run, workspace and close changes cancel owned reads and reject late 
     else assert.equal(p.current(), undefined);
     p.close();
   });
+});
+
+test('UX-04: bulk 清除已接收记录 clears only accepted native rows and preserves unknown/pending', async () => {
+  const p = page();
+  p.setQueue('host-a', 'run-a', view('run-a', [pending('p1'), native('acc-1', 'accepted'), native('unk-1', 'unknown'), native('acc-2', 'accepted')]));
+  await p.boot(); await p.open();
+  const clearBtn = [...p.current().querySelectorAll('button')].find(b => b.textContent === '清除已接收记录');
+  assert.ok(clearBtn);
+  assert.equal(clearBtn.hidden, false);
+  assert.equal(clearBtn.disabled, false);
+  p.confirm(false);
+  await p.click('清除已接收记录');
+  assert.equal(p.calls.filter(x => x.method === 'DELETE').length, 0, 'cancelled bulk hide sends no DELETE');
+  p.confirm(true);
+  await p.click('清除已接收记录');
+  const deletes = p.calls.filter(x => x.method === 'DELETE');
+  assert.equal(deletes.length, 1);
+  assert.equal(deletes[0].path, '/api/agents/run-a/queue/native');
+  assert.deepEqual(deletes[0].body, { ids: ['acc-1', 'acc-2'] });
+  assert.deepEqual(p.queue('host-a', 'run-a').items.map(x => x.id), ['p1', 'unk-1']);
+  assert.equal(clearBtn.hidden, true, 'button hides once no accepted records remain');
+  p.close();
+});
+
+test('UX-19: identical-JSON and header-only refreshes preserve DOM rows/details/confirmations while updating blocked controls in place', async () => {
+  const p = page();
+  p.setQueue('host-a', 'run-a', view('run-a', [pending('p1'), native('acc-1', 'accepted')]));
+  await p.boot(); await p.open();
+  const rowBefore = p.current().querySelector('.dq-item');
+  const nativeRowBefore = p.current().querySelector('.dq-native');
+  const details = rowBefore.querySelector('details');
+  details.open = true;
+  // Header-only state/hold update (e.g. countdown tick or waiting transition) must NOT rebuild list.
+  const waiting = { ...p.queue('host-a', 'run-a'), state: 'waiting', hold: 'Agent 正在等你回答（3 秒后）' };
+  p.setQueue('host-a', 'run-a', waiting);
+  p.event('host-a', 'run-a'); await settle();
+  assert.equal(p.current().querySelector('.dq-item'), rowBefore, 'list row node is preserved across header-only refresh');
+  assert.equal(p.current().querySelector('.dq-native'), nativeRowBefore);
+  assert.equal(details.open, true, 'expanded details stays open');
+  const sendBtn = p.current().querySelector('.dq-send-now');
+  const flushBtn = [...p.current().querySelectorAll('button')].find(b => b.textContent === '全部立即发送');
+  assert.equal(sendBtn.disabled, true, 'AG-03: tracked send-now button disabled in place on waiting state');
+  assert.equal(flushBtn.disabled, true);
+  assert.match(p.current().querySelector('.dq-hold').textContent, /3 秒后/);
+  // Confirming 移除 Argo 记录 survives an identical-JSON background refresh!
+  const confirm = p.holdConfirm(), hiding = p.hide(); await settle();
+  p.event('host-a', 'run-a'); await settle();
+  confirm.resolve(true); await hiding;
+  assert.equal(p.calls.filter(x => x.method === 'DELETE').length, 1, 'hide succeeds after identical-JSON background refresh');
+  assert.equal(p.current().querySelectorAll('.dq-native').length, 0);
+  p.close();
 });

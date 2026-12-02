@@ -3,7 +3,7 @@
 // error, and dead/plain shells never count.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { unmanagedAgents, deliverableAgents, targetKey, keyTerminal } from '../../js/manual-agents.js';
+import { isSupersededByUnmanaged, unmanagedAgents, deliverableAgents, targetKey, keyTerminal } from '../../js/manual-agents.js';
 import { cardClock } from '../../js/overview-model.js';
 
 const term = (id, extra = {}) => [id, { id, ws: 'w1', alive: true, ...extra }];
@@ -140,4 +140,37 @@ test('a hand-started CLI carries its loop and patrol to the card clock', () => {
   assert.deepEqual(cardClock(b, now), { stuck: false, text: '巡视中 · 第 7 次等待 · 已 20 分' });
   assert.equal(c.stuck, null);
   assert.equal(c.patrol, null);
+});
+
+test('superseded released managed cards yield to live unmanaged CLIs without duplicates (Map and Array inputs)', () => {
+  const liveTerm = { id: 't1', ws: 'w1', alive: true, unmanaged: { engine: 'claude', name: 'Claude Code', state: 'working', stateText: '运行中' } };
+  const idleShell = { id: 't2', ws: 'w1', alive: true };
+  const deadTerm = { id: 't3', ws: 'w1', alive: false, unmanaged: { engine: 'claude' } };
+  const activeManagedTerm = { id: 't4', ws: 'w1', alive: true, agent: { run: 'r4' }, unmanaged: { engine: 'claude' } };
+
+  for (const variant of [
+    { run: 'r1', terminal: 't1', state: 'done', released: true },
+    { run: 'r1', terminal: 't1', state: 'done', endReason: 'exit' },
+    { run: 'r1', terminal: 't1', state: 'done', exitCode: 0 },
+  ]) {
+    assert.equal(isSupersededByUnmanaged(variant, liveTerm), true);
+    assert.equal(isSupersededByUnmanaged(variant, idleShell), false);
+    assert.equal(isSupersededByUnmanaged(variant, deadTerm), false);
+    assert.equal(isSupersededByUnmanaged(variant, activeManagedTerm), false);
+
+    const activeCard = managed('r-active', 't-active', 'working');
+    const idleCard = { run: 'r2', terminal: 't2', state: 'done', released: true };
+    const cards = [variant, activeCard, idleCard];
+    const termArray = [liveTerm, idleShell, deadTerm, { id: 't-active', ws: 'w1', alive: true, unmanaged: { engine: 'codex' } }];
+    const termMap = new Map(termArray.map((t) => [t.id, t]));
+
+    for (const input of [termMap, termArray]) {
+      const manual = unmanagedAgents(input, cards, 'w1');
+      assert.deepEqual(manual.map((a) => a.terminal), ['t1']);
+      const delivered = deliverableAgents(input, cards, 'w1');
+      assert.deepEqual(delivered.map(targetKey), ['r-active', 'r2', 'terminal:t1']);
+      assert.equal(delivered.filter((a) => a.terminal === 't1').length, 1, 'superseded terminal must not appear twice');
+    }
+  }
+  assert.equal(isSupersededByUnmanaged(managed('r1', 't1', 'working'), liveTerm), false, 'active managed card still wins');
 });

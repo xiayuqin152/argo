@@ -38,12 +38,17 @@ const PUNCT_KEYS = new Set(PUNCT_CODES.values());
 const isKeyName = (key) => /^[a-z0-9]$/.test(key) || NAMED_KEYS.has(key) || PUNCT_KEYS.has(key) || /^f([1-9]|1[0-2])$/.test(key);
 
 // KeyboardEvent.code → spec 主键名（commands.js 原来的 codeKey，统一到这里）。
+const CODE_KEY_CACHE = new Map();
+const CODE_KEY_CACHE_MAX = 256;
 export function codeKeyName(code) {
-  const c = String(code || '').toLowerCase();
-  if (PUNCT_CODES.has(c)) return PUNCT_CODES.get(c);
-  if (c.startsWith('key')) return c.slice(3);
-  if (c.startsWith('digit')) return c.slice(5);
-  return c;
+  if (!code) return '';
+  const raw = typeof code === 'string' ? code : String(code);
+  const cached = CODE_KEY_CACHE.get(raw);
+  if (cached !== undefined) return cached;
+  const c = raw.toLowerCase();
+  const out = PUNCT_CODES.get(c) ?? (c.startsWith('key') ? c.slice(3) : c.startsWith('digit') ? c.slice(5) : c);
+  if (CODE_KEY_CACHE.size < CODE_KEY_CACHE_MAX) CODE_KEY_CACHE.set(raw, out);
+  return out;
 }
 
 // 'Mod+Shift+P' → {mod,ctrl,alt,shift,key,spec}；语法不合法返回 null。
@@ -69,8 +74,7 @@ export function parseSpec(spec) {
 export function canonicalSpec(spec) {
   const k = parseSpec(spec);
   if (!k) return '';
-  return [['mod', k.mod], ['ctrl', k.ctrl], ['alt', k.alt], ['shift', k.shift]]
-    .filter(([, on]) => on).map(([m]) => m).concat(k.key).join('+');
+  return (k.mod ? 'mod+' : '') + (k.ctrl ? 'ctrl+' : '') + (k.alt ? 'alt+' : '') + (k.shift ? 'shift+' : '') + k.key;
 }
 
 // 校验一个想绑定的 spec。空字符串/null 是合法的「清除」语义，由调用方区分。
@@ -196,10 +200,15 @@ export function planReassign(commands, overrides, targetId, spec, mac, titles = 
   for (const c of commands) {
     if (c.id === targetId) continue;
     const current = effectiveSpecs(c.defaultSpecs || [], next.has(c.id) ? next.get(c.id) : undefined, mac);
-    if (!current.some((s) => canonicalSpec(s) === canon)) continue;
+    let hit = false;
+    let firstLeft = null;
+    for (const s of current) {
+      if (canonicalSpec(s) === canon) hit = true;
+      else if (firstLeft === null) firstLeft = s;
+    }
+    if (!hit) continue;
     conflicts.push({ id: c.id, title: titles.get(c.id) || c.id });
-    const left = current.filter((s) => canonicalSpec(s) !== canon);
-    next.set(c.id, left.length ? left[0] : null);
+    next.set(c.id, firstLeft);
   }
   next.set(targetId, spec);
   return { conflicts, next };

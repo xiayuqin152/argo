@@ -62,10 +62,12 @@ export const HOST_LABELS = {
   tabby: 'Tabby', ghostty: 'Ghostty', kitty: 'kitty', alacritty: 'Alacritty',
 };
 export const hostLabel = (host) => HOST_LABELS[host] || (host ? String(host) : '');
-export const occupantsOf = (e) => (Array.isArray(e?.occupants) ? e.occupants.filter((o) => o && typeof o.pid === 'number') : []);
-export const agentOccupants = (e) => occupantsOf(e).filter((o) => o.agent);
-export const otherOccupants = (e) => occupantsOf(e).filter((o) => !o.agent);
-export const hasOccupants = (e) => occupantsOf(e).length > 0;
+const isOccupant = (o) => !!o && typeof o.pid === 'number';
+export const occupantsOf = (e) => (Array.isArray(e?.occupants) ? e.occupants.filter(isOccupant) : []);
+export const agentOccupants = (e) => (Array.isArray(e?.occupants) ? e.occupants.filter((o) => isOccupant(o) && o.agent) : []);
+export const otherOccupants = (e) => (Array.isArray(e?.occupants) ? e.occupants.filter((o) => isOccupant(o) && !o.agent) : []);
+export const hasOccupants = (e) => Array.isArray(e?.occupants) && e.occupants.some(isOccupant);
+const hasAgentOccupant = (e) => Array.isArray(e?.occupants) && e.occupants.some((o) => isOccupant(o) && o.agent);
 
 // idleText renders the server's idle seconds; -1 means the first observation
 // of the process, so its earlier activity is unknown (not "idle 0 seconds").
@@ -118,16 +120,24 @@ export function counts(list) {
   const out = { total: 0, safe: 0, safeIgnored: 0, dirty: 0, unmerged: 0, invalid: 0, running: 0, locked: 0, stale: 0, staleIgnored: 0, mergedDirty: 0 };
   for (const e of list || []) {
     out.total++;
-    if (e.safe) out.safe++;
-    if (e.safe && hasIgnored(e)) out.safeIgnored++;
-    if (isDirty(e)) out.dirty++;
-    if (isUnmerged(e)) out.unmerged++;
-    if (isInvalid(e)) out.invalid++;
+    const ignored = hasIgnored(e);
+    const dirty = isDirty(e);
+    const invalid = isInvalid(e);
+    const stale = isStale(e);
+    if (e.safe) {
+      out.safe++;
+      if (ignored) out.safeIgnored++;
+    }
+    if (dirty) out.dirty++;
+    if (!e.main && !invalid && !!e.baseCommit && !e.merged) out.unmerged++;
+    if (invalid) out.invalid++;
     if (e.running) out.running++;
     if (e.locked) out.locked++;
-    if (isStale(e)) out.stale++;
-    if (isStale(e) && hasIgnored(e)) out.staleIgnored++;
-    if (isMergedDirty(e)) out.mergedDirty++;
+    if (stale) {
+      out.stale++;
+      if (ignored) out.staleIgnored++;
+    }
+    if (!e.main && !invalid && !!e.merged && dirty) out.mergedDirty++;
   }
   return out;
 }
@@ -172,10 +182,15 @@ export function pruneRequest(plan, rescue = new Set()) {
 // Saved commits matching the search (repository, name, subject), newest
 // first; rescueText is the row's second line.
 export function rescuedRows(list, q) {
+  const src = Array.isArray(list) ? list : [];
   const terms = String(q || '').toLowerCase().split(/\s+/).filter(Boolean);
-  return (Array.isArray(list) ? list : [])
-    .filter((r) => terms.every((t) => [r.repoName, r.repo, r.name, r.subject].filter(Boolean).join('\n').toLowerCase().includes(t)))
-    .sort((a, b) => String(b.time || '').localeCompare(String(a.time || '')));
+  const filtered = terms.length
+    ? src.filter((r) => {
+      const hay = [r.repoName, r.repo, r.name, r.subject].filter(Boolean).join('\n').toLowerCase();
+      return terms.every((t) => hay.includes(t));
+    })
+    : src.slice();
+  return filtered.sort((a, b) => String(b.time || '').localeCompare(String(a.time || '')));
 }
 export function rescueText(r, now = Date.now()) {
   const ahead = r.ahead ? `领先 ${r.base || '默认分支'} ${r.ahead} 个提交` : `已在 ${r.base || '默认分支'} 里`;
@@ -204,15 +219,24 @@ const commitMs = (e) => { const t = Date.parse(e?.lastCommit || ''); return Numb
 // Sorting keeps the main checkout first inside its repository; unknown dates
 // and sizes go last whatever the direction.
 export function sortEntries(list, sort) {
-  const rows = (list || []).map((e, i) => [e, i]);
-  const last = (a, b, f) => (a === null ? (b === null ? 0 : 1) : b === null ? -1 : f(a, b));
-  const cmp = {
-    recent: (a, b) => last(commitMs(a), commitMs(b), (x, y) => y - x),
-    oldest: (a, b) => last(commitMs(a), commitMs(b), (x, y) => x - y),
-    size: (a, b) => last(a.sizeBytes ?? null, b.sizeBytes ?? null, (x, y) => y - x),
-  }[sort];
-  if (!cmp) return rows.map((r) => r[0]);
-  return rows.sort((a, b) => (b[0].main - a[0].main) || cmp(a[0], b[0]) || (a[1] - b[1])).map((r) => r[0]);
+  const src = list || [];
+  if (sort !== 'recent' && sort !== 'oldest' && sort !== 'size') return src.slice();
+  const bySize = sort === 'size';
+  const asc = sort === 'oldest';
+  const rows = src.map((e, i) => [e, i, bySize ? (e?.sizeBytes ?? null) : commitMs(e)]);
+  rows.sort((a, b) => {
+    const mainDiff = b[0].main - a[0].main;
+    if (mainDiff) return mainDiff;
+    const ka = a[2], kb = b[2];
+    if (ka !== kb) {
+      if (ka === null) return 1;
+      if (kb === null) return -1;
+      const d = asc ? ka - kb : kb - ka;
+      if (d) return d;
+    }
+    return a[1] - b[1];
+  });
+  return rows.map((r) => r[0]);
 }
 
 // Rows grouped by repository in first-seen order (the server sorts by repo).
@@ -236,7 +260,7 @@ export function statusText(e) {
   if (e.main) return '主检出';
   if (isInvalid(e)) return '失效';
   if (e.locked) return '已锁';
-  if (e.running || agentOccupants(e).length) return '运行中';
+  if (e.running || hasAgentOccupant(e)) return '运行中';
   if (hasOccupants(e)) return '有进程占用';
   if (e.occupantsUnknown) return '占用情况未知';
   if (e.adopted) return '接管保留';
@@ -265,7 +289,16 @@ export function removalPlan(e) {
   if (!e) return { blocked: '没有这条记录', reasons: [], files: [], unmergedCommits: 0, force: false };
   if (e.main) return { blocked: '主检出不能删除', reasons: [], files: [], unmergedCommits: 0, force: false };
   if (e.locked) return { blocked: '工作树被锁定，请先 git worktree unlock', reasons: [], files: [], unmergedCommits: 0, force: false };
-  const agents = agentOccupants(e);
+  const agents = [];
+  const others = [];
+  if (Array.isArray(e.occupants)) {
+    for (let i = 0; i < e.occupants.length; i++) {
+      const o = e.occupants[i];
+      if (!isOccupant(o)) continue;
+      if (o.agent) agents.push(o);
+      else others.push(o);
+    }
+  }
   if (e.running || agents.length) {
     return {
       blocked: agents.length ? `有正在运行的 Agent：${occupantSummary(agents)}，先停止它` : '有运行中的 Agent 或终端，先停止它',
@@ -283,17 +316,34 @@ export function removalPlan(e) {
   if (e.baseCommit && !e.merged) gitReasons.push(`分支未合入 ${e.base || 'base'}${e.squashMerged ? '（可能已 squash 合入）' : ''}`);
   // Processes are shown as their own chips in the row and as a group in the
   // review dialog, so they stay out of the one-line reason list.
-  const others = otherOccupants(e);
   const processReasons = others.length ? [`工作树里有其他进程：${occupantSummary(others)}`] : [];
-  const keepReasons = Array.isArray(e.keepReasons) ? e.keepReasons.filter((r) => r && typeof r.label === 'string') : [];
-  const reasons = [...gitReasons, ...keepReasons.map((r) => r.label)];
+  const keepReasons = [];
+  const reasons = gitReasons.slice();
+  const byKind = new Map();
+  if (Array.isArray(e.keepReasons)) {
+    for (let i = 0; i < e.keepReasons.length; i++) {
+      const r = e.keepReasons[i];
+      if (!r || typeof r.label !== 'string') continue;
+      keepReasons.push(r);
+      reasons.push(r.label);
+      let bucket = byKind.get(r.kind);
+      if (!bucket) {
+        bucket = { reasons: [], items: [] };
+        byKind.set(r.kind, bucket);
+      }
+      bucket.reasons.push(r.label);
+      if (Array.isArray(r.items)) {
+        for (let j = 0; j < r.items.length; j++) bucket.items.push(r.items[j]);
+      }
+    }
+  }
   const unmergedCommits = e.merged ? 0 : (e.ahead || 0);
   const groups = [];
   if (gitReasons.length || files.length || e.ignored) groups.push({ kind: 'git', label: 'Git 与文件', reasons: gitReasons, items: [] });
   if (processReasons.length) groups.push({ kind: 'process', label: '工作树里的进程', reasons: processReasons, items: [] });
   for (const group of KEEP_GROUPS) {
-    const found = keepReasons.filter((r) => r.kind === group.id);
-    if (found.length) groups.push({ kind: group.id, label: group.label, reasons: found.map((r) => r.label), items: found.flatMap((r) => Array.isArray(r.items) ? r.items : []) });
+    const bucket = byKind.get(group.id);
+    if (bucket) groups.push({ kind: group.id, label: group.label, reasons: bucket.reasons, items: bucket.items });
   }
   return {
     blocked: '',
@@ -304,7 +354,7 @@ export function removalPlan(e) {
     files,
     filesMore: !!e.changedFilesTruncated,
     unmergedCommits,
-    force: !isGitSafe(e) || hasOccupants(e) || !!e.occupantsUnknown,
+    force: !isGitSafe(e) || others.length > 0 || !!e.occupantsUnknown,
     protected: hasProtection(e),
     ignored: e.ignored || 0,
     ignoredSample: Array.isArray(e.ignoredSample) ? e.ignoredSample : [],

@@ -71,6 +71,7 @@ test('GET can refresh a row during a write without reopening its hide action', a
   const p = await seed(), gate = p.holdWrite(), first = p.hide(); await settle();
   try {
     const old = p.current().querySelector('.dq-native');
+    p.setQueue('host-a', 'run-a', view('run-a', [{ ...native('retired'), text: 'fixture retired updated' }]));
     p.event('host-a', 'run-a'); await settle();
     assert.notEqual(p.current().querySelector('.dq-native'), old, 'GET has actually replaced the row while the write is pending');
     await p.hide(); assert.equal(deletes(p), 1, 'a new row during the pending write remains blocked');

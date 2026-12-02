@@ -1,7 +1,7 @@
 // Workspace → Agent sidebar rows. node --test web/dev/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agentRows, sidebarGroupItem, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, agentNameTags, tagsByRun, taggedName, rowTitle, selectsOnPress, rowWord, rowAge, rowModel, shortAgo, topicParts, nextRowTick, enterTarget, justStarted } from '../../js/sidebar-model.js';
+import { agentRows, sidebarGroupItem, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, unmanagedDisplayStatus, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, agentNameTags, tagsByRun, taggedName, rowTitle, selectsOnPress, rowWord, rowAge, rowModel, shortAgo, topicParts, nextRowTick, enterTarget, justStarted } from '../../js/sidebar-model.js';
 import { setAskingCounts } from '../../js/agentstate.js';
 import { attentionCounts } from '../../js/overview-model.js';
 
@@ -511,4 +511,60 @@ test('sidebarGroupItem omits volatile telemetry while keeping sidebar-rendered a
   assert.notEqual(keyOf({ ...errQuota, resetsClock: '16:00' }), keyOf(errQuota), 'quota reset clock on error');
   assert.notEqual(keyOf({ ...base, plan: { items: [{ text: 'step1', status: 'in_progress' }], done: 0, total: 2 } }), before, 'plan');
   assert.notEqual(keyOf({ ...base, continue: { plan: { status: 'stopped', reason: 'limit' } } }), before, 'continue.plan');
+});
+
+test('released/exited managed cards yield to live unmanaged CLIs in agentRows while active cards and idle released shells stay', () => {
+  const liveUnmanaged = {
+    id: 't-rel', ws: 'w', alive: true, title: 'manual claude', created: iso(60e3),
+    unmanaged: { engine: 'claude', name: 'Claude Code', state: 'working', stateText: '运行中', title: '手启会话' },
+  };
+  const idleShell = { id: 't-idle', ws: 'w', alive: true, title: 'sh', created: iso(120e3) };
+  const activeTerm = {
+    id: 't-act', ws: 'w', alive: true, title: 'active', created: iso(180e3),
+    unmanaged: { engine: 'codex', state: 'working' },
+  };
+  for (const releasedMarker of [{ released: true }, { endReason: 'exit' }, { exitCode: 0 }]) {
+    const managed = [
+      { run: 'r-rel', terminal: 't-rel', title: '旧托管会话', state: 'done', stateText: '已完成', created: iso(200e3), ...releasedMarker },
+      { run: 'r-idle', terminal: 't-idle', title: '空闲释放壳', state: 'done', stateText: '已完成', created: iso(190e3), ...releasedMarker },
+      { run: 'r-act', terminal: 't-act', title: '活跃托管会话', state: 'working', stateText: '运行中', created: iso(180e3) },
+    ];
+    const rows = agentRows('w', managed, [liveUnmanaged, idleShell, activeTerm], now);
+    assert.equal(rows.length, 3);
+    const relRow = rows.find((r) => r.terminalId === 't-rel');
+    assert.equal(relRow.managed, false, `yields for ${JSON.stringify(releasedMarker)}`);
+    assert.equal(relRow.run, '');
+    assert.equal(relRow.titleSource, '手启会话');
+    assert.equal(relRow.status, 'working');
+
+    const idleRow = rows.find((r) => r.terminalId === 't-idle');
+    assert.equal(idleRow.managed, true, 'idle released shell keeps managed card');
+    assert.equal(idleRow.run, 'r-idle');
+
+    const actRow = rows.find((r) => r.terminalId === 't-act');
+    assert.equal(actRow.managed, true, 'active managed card still wins');
+    assert.equal(actRow.run, 'r-act');
+  }
+});
+
+test('unmanagedDisplayStatus preserves done without stateAt and unknown, and promotes active subagents/workflows', () => {
+  const zero = '0001-01-01T00:00:00Z';
+  assert.equal(unmanagedDisplayStatus(null), null);
+  assert.equal(unmanagedDisplayStatus({}), null);
+  assert.equal(unmanagedDisplayStatus({ engine: 'claude', state: 'done' }), 'done');
+  assert.equal(unmanagedDisplayStatus({ engine: 'claude', state: 'done', stateAt: zero }), 'done');
+  assert.equal(unmanagedDisplayStatus({ engine: 'claude' }), 'unknown');
+  assert.equal(unmanagedDisplayStatus({ engine: 'claude', state: 'unknown' }), 'unknown');
+  assert.equal(unmanagedDisplayStatus({
+    engine: 'claude', state: 'done',
+    workflows: [{ id: 'wf1', status: 'running' }],
+  }), 'working');
+  assert.equal(unmanagedDisplayStatus({
+    engine: 'codex', state: 'done',
+    members: [{ id: 's1', status: 'active', ended: zero }],
+  }), 'working');
+  assert.equal(unmanagedDisplayStatus({
+    engine: 'codex', state: 'done',
+    members: [{ id: 's1', status: 'waiting', ended: zero }],
+  }), 'waiting');
 });

@@ -92,7 +92,10 @@ async function fixture(outcome = 'unknown', { pending = false, changeView = () =
     changeCurrent: fn => fn(current),
     resolve: change => { const value = structuredClone(full); change?.(value); read.resolve(value); },
     switchHost: () => { host = 'other-host'; emit('host'); },
-    refresh: async () => { emit('agents'); await tick(); },
+    refresh: async ({ mutate = false } = {}) => {
+      if (mutate && view.items[0]) view.items[0].updated = '2026-11-16T00:01:00Z';
+      emit('agents'); await tick();
+    },
     close: async () => { for (const ctl of modals) ctl.close(); await root; await tick(); },
   };
 }
@@ -200,7 +203,7 @@ test('source full reads keep existing host/workspace/target/generation guards', 
       let change;
       if (name === 'host') f.switchHost();
       if (name === 'workspace') f.app.wsId = 'other-ws';
-      if (name === 'refresh') await f.refresh();
+      if (name === 'refresh') await f.refresh({ mutate: true });
       if (name === 'target') change = full => { full.item.target.session = 'other-thread'; };
       if (name === 'run') change = full => { full.run = 'restored-run'; };
       f.resolve(change);
