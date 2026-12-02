@@ -60,11 +60,11 @@ func highlightedMenu(lines []string, i int) (end int, ok bool) {
 	return j, options >= 2 && marked
 }
 
-// inputBoxBelow reports Claude's input box (a rule of "─") under a menu: the
-// menu is then part of the transcript or of a draft, not a dialog.
+// inputBoxBelow reports Claude's input box border under a menu: the menu is
+// then part of the transcript or of a draft, not a dialog.
 func inputBoxBelow(rest []string) bool {
 	for _, l := range rest {
-		if r := strings.TrimSpace(l); len(r) >= 3*10 && strings.Trim(r, "─") == "" {
+		if isBoxBorder(l) {
 			return true
 		}
 	}

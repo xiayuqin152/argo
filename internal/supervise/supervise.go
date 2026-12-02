@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"loom/internal/logrotate"
+	"loom/internal/procid"
 )
 
 // ExitUpgrade is serve's exit code after an upgrade installed a new
@@ -255,7 +256,8 @@ func ReadEvents(stateDir string, n int) ([]Event, error) {
 type supervisor struct {
 	o Options
 
-	upgradeAt time.Time // when the running upgrade switched binaries (Run only)
+	upgradeAt time.Time        // when the running upgrade switched binaries (Run only)
+	procStart func(int) string // optional test hook; defaults to procid.Start
 
 	mu      sync.Mutex
 	status  Status
@@ -763,22 +765,58 @@ func switchLink(link, target string) error {
 
 // watchPTYD reports ptyd going away; it never starts or stops ptyd.
 func (s *supervisor) watchPTYD(ctx context.Context) {
+	startOf := s.procStart
+	if startOf == nil {
+		startOf = procid.Start
+	}
 	last := 0
+	lastStart := ""
+	unresponsive := false
 	for {
 		pid, err := s.o.PTYDPing()
 		if err != nil {
 			pid = 0
 		}
-		switch {
-		case last > 0 && pid == 0:
-			s.record(Event{Kind: KindPTYDExit, Message: fmt.Sprintf("ptyd（pid %d）已退出，远程上的终端随之结束", last), PID: last})
-		case last > 0 && pid != last:
-			s.record(Event{Kind: KindPTYDExit, Message: fmt.Sprintf("ptyd（pid %d）已退出，现在运行的是新的 ptyd %d；之前的终端已结束", last, pid), PID: last})
+		if pid <= 0 {
+			if last > 0 && lastStart != "" && startOf(last) == lastStart {
+				if !unresponsive {
+					unresponsive = true
+					if err != nil {
+						s.logf("ptyd（pid %d）暂未响应健康检查，进程仍在运行：%v", last, err)
+					} else {
+						s.logf("ptyd（pid %d）暂未响应健康检查，进程仍在运行", last)
+					}
+				}
+			} else {
+				if last > 0 {
+					s.record(Event{Kind: KindPTYDExit, Message: fmt.Sprintf("ptyd（pid %d）已退出，远程上的终端随之结束", last), PID: last})
+				}
+				last = 0
+				lastStart = ""
+				unresponsive = false
+				s.mu.Lock()
+				s.status.PTYD = 0
+				s.mu.Unlock()
+			}
+		} else {
+			start := startOf(pid)
+			replaced := last > 0 && (pid != last || (lastStart != "" && start != "" && start != lastStart))
+			if replaced {
+				s.record(Event{Kind: KindPTYDExit, Message: fmt.Sprintf("ptyd（pid %d）已退出，现在运行的是新的 ptyd %d；之前的终端已结束", last, pid), PID: last})
+			} else if unresponsive {
+				s.logf("ptyd（pid %d）已恢复响应健康检查", pid)
+			}
+			if pid != last || replaced {
+				lastStart = start
+			} else if lastStart == "" && start != "" {
+				lastStart = start
+			}
+			last = pid
+			unresponsive = false
+			s.mu.Lock()
+			s.status.PTYD = pid
+			s.mu.Unlock()
 		}
-		last = pid
-		s.mu.Lock()
-		s.status.PTYD = pid
-		s.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return

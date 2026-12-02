@@ -229,11 +229,43 @@ func teamsFrom(ctx context.Context, m model.Manifest, listed []model.Manifest, s
 		if c, ok := canonical[path]; ok {
 			return c, nil
 		}
+		clean := filepath.Clean(path)
+		if c, ok := canonical[clean]; ok {
+			canonical[path] = c
+			return c, nil
+		}
+		if filepath.IsAbs(clean) && paths.ValidatePath(clean) == nil {
+			parent := filepath.Dir(clean)
+			base := filepath.Base(clean)
+			if parent != clean && base != "" && base != "." && base != ".." {
+				realParent, ok := canonical[parent]
+				if !ok {
+					var err error
+					realParent, err = paths.CanonicalContext(ctx, parent)
+					if err == nil {
+						canonical[parent] = realParent
+						ok = true
+					} else if ctx.Err() != nil {
+						return "", err
+					}
+				}
+				if ok && realParent != "" {
+					leaf := filepath.Join(realParent, base)
+					info, lerr := os.Lstat(leaf)
+					if (lerr == nil && info.Mode()&os.ModeSymlink == 0) || errors.Is(lerr, os.ErrNotExist) {
+						canonical[path] = leaf
+						canonical[clean] = leaf
+						return leaf, nil
+					}
+				}
+			}
+		}
 		c, err := paths.CanonicalContext(ctx, path)
 		if err != nil {
 			return "", err
 		}
 		canonical[path] = c
+		canonical[clean] = c
 		return c, nil
 	}
 	if sessionOf == nil {
@@ -391,6 +423,13 @@ type ReadOnlyTeams struct {
 // LoadReadOnlyTeams reads all recorded manifests read-only and computes their
 // team relations once.
 func LoadReadOnlyTeams(ctx context.Context) (*ReadOnlyTeams, error) {
+	return LoadReadOnlyTeamsFor(ctx, "", "")
+}
+
+// LoadReadOnlyTeamsFor reads recorded manifests read-only and computes team
+// relations once, restricting the scan to runs matching non-empty workspace
+// and engine filters.
+func LoadReadOnlyTeamsFor(ctx context.Context, workspace, engine string) (*ReadOnlyTeams, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -400,6 +439,19 @@ func LoadReadOnlyTeams(ctx context.Context) (*ReadOnlyTeams, error) {
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if workspace != "" || engine != "" {
+		filtered := make([]model.Manifest, 0, len(listed))
+		for _, m := range listed {
+			if workspace != "" && m.WorkspaceID != workspace {
+				continue
+			}
+			if engine != "" && m.Profile.Engine != engine {
+				continue
+			}
+			filtered = append(filtered, m)
+		}
+		listed = filtered
 	}
 	teams, err := teamsFrom(ctx, model.Manifest{}, listed, nil)
 	if err != nil {

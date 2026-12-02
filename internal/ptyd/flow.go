@@ -102,19 +102,19 @@ func (c *client) queueLocked(off int64, ev Event) {
 			}
 		}
 		if drop < 0 {
-			if ev.Type != "resize" && ev.Type != "exit" && ev.Type != "output-end" && ev.Type != "output-error" {
+			if ev.Type != "resize" && ev.Type != "exit" && ev.Type != "output-end" && ev.Type != "output-error" && ev.Type != "agent-released" {
 				return // a title or block yields to the backlog
 			}
 			// A resize boundary decides how the raw bytes after it are
 			// interpreted; dropping one would corrupt an alternate screen
-			// during replay. Preserve process exit and the final output result,
-			// and restart this client from a snapshot: the
+			// during replay. Preserve process exit, agent release and the final
+			// output result, and restart this client from a snapshot: the
 			// snapshot's Sizes carry every boundary recorded since the replay
 			// point, including the incoming resize.
 			c.resync = true
 			kept := c.events[:0]
 			for _, q := range c.events {
-				if q.ev.Type == "exit" || q.ev.Type == "output-end" || q.ev.Type == "output-error" {
+				if q.ev.Type == "exit" || q.ev.Type == "output-end" || q.ev.Type == "output-error" || q.ev.Type == "agent-released" {
 					kept = append(kept, q)
 				}
 			}

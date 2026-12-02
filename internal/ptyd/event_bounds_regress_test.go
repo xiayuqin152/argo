@@ -248,3 +248,32 @@ func TestReplayGeometryAfterResizeCollapse(t *testing.T) {
 		t.Fatalf("resume geometry: %+v %+v", g, sizes)
 	}
 }
+
+func TestAgentReleasedSurvivesFullResizeBacklog(t *testing.T) {
+	t.Parallel()
+	// Incoming agent-released survives a full resize backlog and triggers resync.
+	term, c := eventBacklogTerminal()
+	resizeBacklog(term, maxEvents)
+	pinned := false
+	term.queueLocked(Event{Type: "agent-released", ID: "t1", Title: "sh", Pinned: &pinned, Command: []string{"/bin/sh", "-l"}})
+	if len(c.events) != 1 || c.events[0].ev.Type != "agent-released" || c.events[0].ev.Title != "sh" {
+		t.Fatalf("incoming agent-released lost on full backlog: %+v", c.events)
+	}
+	if !c.resync {
+		t.Fatal("agent-released on full backlog did not mark resync")
+	}
+
+	// An already-queued agent-released also survives a subsequent resize resync.
+	term2, c2 := eventBacklogTerminal()
+	term2.queueLocked(Event{Type: "agent-released", ID: "t2", Title: "zsh", Pinned: &pinned})
+	resizeBacklog(term2, maxEvents+2)
+	found := false
+	for _, q := range c2.events {
+		if q.ev.Type == "agent-released" && q.ev.ID == "t2" {
+			found = true
+		}
+	}
+	if !found || !c2.resync {
+		t.Fatalf("queued agent-released evicted during resize resync: resync=%v events=%+v", c2.resync, c2.events)
+	}
+}

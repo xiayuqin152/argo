@@ -39,6 +39,35 @@ type VerifiedCrosscheck struct {
 type streamTools struct {
 	Commands model.Commands
 	Tools    int
+	cmdIndex map[string]int // >= 0: latest index in Commands; -1: background sentinel
+}
+
+func (s *streamTools) addClaudeBash(cmd model.Command) {
+	idx := len(s.Commands)
+	s.Commands = append(s.Commands, cmd)
+	if s.cmdIndex == nil {
+		s.cmdIndex = make(map[string]int)
+	}
+	if cmd.Background {
+		s.cmdIndex[cmd.ID] = -1
+		return
+	}
+	if cur, exists := s.cmdIndex[cmd.ID]; exists && cur == -1 {
+		return
+	}
+	s.cmdIndex[cmd.ID] = idx
+}
+
+func (s *streamTools) endClaudeBash(toolUseID string, failed bool, at time.Time) {
+	idx, ok := s.cmdIndex[toolUseID]
+	if !ok || idx < 0 || idx >= len(s.Commands) {
+		return
+	}
+	c := &s.Commands[idx]
+	c.Done, c.Failed, c.ExitCode, c.At = true, failed, nil, at
+	if !c.Started.IsZero() && at.After(c.Started) {
+		c.Duration = at.Sub(c.Started)
+	}
 }
 
 func (s *streamTools) apply(o object, engine string) {
@@ -47,24 +76,42 @@ func (s *streamTools) apply(o object, engine string) {
 	if str(o["parent_tool_use_id"]) != "" {
 		return
 	}
+	typ := str(o["type"])
 	switch engine {
 	case "claude":
-		at := when(o["timestamp"])
+		if typ != "assistant" && typ != "user" {
+			return
+		}
+		var at time.Time
+		atParsed := false
+		getAt := func() time.Time {
+			if !atParsed {
+				at = when(o["timestamp"])
+				atParsed = true
+			}
+			return at
+		}
 		for _, c := range arr(nested(o["message"], "content")) {
 			part := obj(c)
-			switch str(o["type"]) + "/" + str(part["type"]) {
-			case "assistant/tool_use":
+			partType := str(part["type"])
+			if typ == "assistant" && partType == "tool_use" {
 				s.Tools++
-				if cmd, ok := claudeBashCommand(part, at, ""); ok {
-					s.Commands = append(s.Commands, cmd)
+				if str(part["name"]) == "Bash" {
+					if cmd, ok := claudeBashCommand(part, getAt(), ""); ok {
+						s.addClaudeBash(cmd)
+					}
 				}
-			case "user/tool_result":
+			} else if typ == "user" && partType == "tool_result" {
 				s.Tools++
-				claudeBashResult(s.Commands, part, at)
+				id := str(part["tool_use_id"])
+				if idx, ok := s.cmdIndex[id]; ok && idx >= 0 {
+					failed, _ := part["is_error"].(bool)
+					s.endClaudeBash(id, failed, getAt())
+				}
 			}
 		}
 	case "codex":
-		if str(o["type"]) != "item.completed" {
+		if typ != "item.completed" {
 			return
 		}
 		item := obj(o["item"])
@@ -90,13 +137,7 @@ func result(c model.Command) string {
 	return CrossOK
 }
 
-// codexScript is the script of a Codex command: exec --json reports one
-// string, "/bin/bash -lc '<script>'", older streams an argv array.
-func codexScript(v any) string {
-	text := str(v)
-	if text == "" {
-		return commandText(v)
-	}
+func codexScriptString(text string) string {
 	words := shellWords(text)
 	if len(words) == 3 && (words[1] == "-lc" || words[1] == "-c") {
 		switch filepath.Base(words[0]) {
@@ -105,6 +146,16 @@ func codexScript(v any) string {
 		}
 	}
 	return text
+}
+
+// codexScript is the script of a Codex command: exec --json reports one
+// string, "/bin/bash -lc '<script>'", older streams an argv array.
+func codexScript(v any) string {
+	text := str(v)
+	if text == "" {
+		return commandText(v)
+	}
+	return codexScriptString(text)
 }
 
 var leadingCd = regexp.MustCompile(`^cd\s+(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s*&&\s*`)
@@ -267,16 +318,22 @@ func commandCore(unit string) string {
 		words = words[min(n, len(words)):]
 	}
 	for len(words) > 0 {
-		m := redirection.FindStringSubmatch(words[len(words)-1])
-		if m == nil {
-			// `> file` as two words
-			if len(words) > 1 && redirection.MatchString(words[len(words)-2]) && redirection.FindStringSubmatch(words[len(words)-2])[1] == "" {
-				words = words[:len(words)-2]
-				continue
-			}
-			break
+		last := words[len(words)-1]
+		if (strings.IndexByte(last, '>') >= 0 || strings.IndexByte(last, '<') >= 0) && redirection.MatchString(last) {
+			words = words[:len(words)-1]
+			continue
 		}
-		words = words[:len(words)-1]
+		// `> file` as two words
+		if len(words) > 1 {
+			prevWord := words[len(words)-2]
+			if strings.IndexByte(prevWord, '>') >= 0 || strings.IndexByte(prevWord, '<') >= 0 {
+				if prev := redirection.FindStringSubmatch(prevWord); prev != nil && prev[1] == "" {
+					words = words[:len(words)-2]
+					continue
+				}
+			}
+		}
+		break
 	}
 	return normalizeVerifiedCmd(strings.Join(words, " "))
 }
@@ -340,22 +397,205 @@ func cdTarget(unit string) (dir string, ok bool) {
 	return words[1], true
 }
 
+func evalRealPath(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	return filepath.Clean(p)
+}
+
+type workdirMatcher struct {
+	workdir     string
+	realWorkdir string
+	resolved    bool
+	cache       map[string]bool
+}
+
+func (m *workdirMatcher) same(dir string) bool {
+	if dir == "" || m.workdir == "" {
+		return false
+	}
+	if filepath.IsAbs(dir) && dir == m.workdir {
+		return true
+	}
+	if m.cache != nil {
+		if eq, ok := m.cache[dir]; ok {
+			return eq
+		}
+	}
+	if !m.resolved {
+		m.realWorkdir = evalRealPath(m.workdir)
+		m.resolved = true
+	}
+	target := dir
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(m.workdir, target)
+	}
+	eq := evalRealPath(target) == m.realWorkdir
+	if m.cache == nil {
+		m.cache = make(map[string]bool)
+	}
+	m.cache[dir] = eq
+	return eq
+}
+
 // sameDir reports whether dir (relative to workdir when not absolute) is the
 // task's own directory, through symlinks.
 func sameDir(dir, workdir string) bool {
-	if dir == "" || workdir == "" {
-		return false
+	m := workdirMatcher{workdir: workdir}
+	return m.same(dir)
+}
+
+type parsedUnit struct {
+	core       string
+	pipeCores  []string // populated only when len(pipe) > 1
+	background bool
+	elsewhere  bool
+}
+
+type parsedRun struct {
+	line            string
+	hasWhole        bool
+	wholeLine       string
+	parsed          bool
+	innerWholeLines []string
+	redefined       bool
+	normalized      string
+	units           []parsedUnit
+	ops             []string
+}
+
+func wholeLineForm(line string) string {
+	return strings.Join(strings.Fields(strings.TrimSuffix(strings.TrimSpace(line), "2>&1")), " ")
+}
+
+func (p *parsedRun) initWhole() {
+	if p.hasWhole {
+		return
 	}
-	if !filepath.IsAbs(dir) {
-		dir = filepath.Join(workdir, dir)
+	p.wholeLine = wholeLineForm(p.line)
+	p.hasWhole = true
+}
+
+func (p *parsedRun) initDeep(wd *workdirMatcher) {
+	if p.parsed {
+		return
 	}
-	real := func(p string) string {
-		if r, err := filepath.EvalSymlinks(p); err == nil {
-			return r
+	p.parsed = true
+	cur := p.line
+	for {
+		words := shellWords(strings.TrimSpace(cur))
+		if len(words) != 3 || (words[1] != "-c" && words[1] != "-lc") {
+			break
 		}
-		return filepath.Clean(p)
+		switch filepath.Base(words[0]) {
+		case "sh", "bash", "zsh":
+			cur = words[2]
+			p.innerWholeLines = append(p.innerWholeLines, wholeLineForm(cur))
+		default:
+			goto unwrapped
+		}
 	}
-	return real(dir) == real(workdir)
+unwrapped:
+	if redefines(cur) {
+		p.redefined = true
+		p.normalized = normalizeVerifiedCmd(cur)
+		return
+	}
+	units, ops := shellList(cur)
+	for len(units) > 1 && (ops[1] == "&&" || ops[1] == ";") {
+		dir, isCd := cdTarget(units[0])
+		if !isCd || !wd.same(dir) {
+			break
+		}
+		units = units[1:]
+		ops = ops[1:]
+		ops[0] = ""
+	}
+	if _, isCd := cdTarget(units[0]); isCd && len(units) == 1 {
+		return
+	}
+	p.units = make([]parsedUnit, len(units))
+	p.ops = ops
+	elsewhere := false
+	for k, rawUnit := range units {
+		unit, background := strings.CutSuffix(strings.TrimSpace(rawUnit), "&")
+		unit = strings.TrimSpace(unit)
+		u := parsedUnit{
+			core:       commandCore(unit),
+			background: background,
+			elsewhere:  elsewhere,
+		}
+		if strings.IndexByte(unit, '|') >= 0 {
+			if pipe := pipeElements(unit); len(pipe) > 1 {
+				u.pipeCores = make([]string, len(pipe))
+				for i, elem := range pipe {
+					u.pipeCores[i] = commandCore(elem)
+				}
+			}
+		}
+		p.units[k] = u
+		if _, isCd := cdTarget(rawUnit); isCd {
+			elsewhere = true
+		}
+	}
+}
+
+func (p *parsedRun) match(res, want string, wd *workdirMatcher) string {
+	known := res == CrossOK || res == CrossFailed
+	// The whole line is the reported command (only its own cd prefix, which
+	// the report would carry too, is judged below).
+	p.initWhole()
+	if p.wholeLine == want {
+		if known {
+			return res
+		}
+		return CrossUnknown
+	}
+	// sh -c 'SCRIPT' exits with its script's status.
+	p.initDeep(wd)
+	for _, inner := range p.innerWholeLines {
+		if inner == want {
+			if known {
+				return res
+			}
+			return CrossUnknown
+		}
+	}
+	if p.redefined {
+		if strings.Contains(p.normalized, want) {
+			return CrossUnknown
+		}
+		return ""
+	}
+	for k := len(p.units) - 1; k >= 0; k-- {
+		u := &p.units[k]
+		if u.core != want {
+			if len(u.pipeCores) > 0 && slices.Contains(u.pipeCores, want) {
+				return CrossUnknown // a pipeline's status is its last element's
+			}
+			continue
+		}
+		if u.background || !known || u.elsewhere {
+			return CrossUnknown
+		}
+		status := res
+		for i := len(p.units) - 1; i > k; i-- {
+			switch {
+			case p.ops[i] == "&&" && status == CrossOK, p.ops[i] == "||" && status == CrossFailed:
+			default:
+				return CrossUnknown
+			}
+		}
+		switch {
+		case k == 0, p.ops[k] == ";":
+			return status
+		case p.ops[k] == "&&" && status == CrossOK, p.ops[k] == "||" && status == CrossFailed:
+			return status
+		}
+		return CrossUnknown
+	}
+	return ""
 }
 
 // matchRun says what one shell command line tells about reported, given the
@@ -367,73 +607,9 @@ func sameDir(dir, workdir string) bool {
 // `cd <task directory> &&` is transparent; a cd anywhere else means the
 // command ran in another directory, which is unknown (BG55-01).
 func matchRun(line string, result, want, workdir string) string {
-	known := result == CrossOK || result == CrossFailed
-	// The whole line is the reported command (only its own cd prefix, which
-	// the report would carry too, is judged below).
-	if line := strings.Join(strings.Fields(strings.TrimSuffix(strings.TrimSpace(line), "2>&1")), " "); line == want {
-		if known {
-			return result
-		}
-		return CrossUnknown
-	}
-	// sh -c 'SCRIPT' exits with its script's status.
-	if words := shellWords(strings.TrimSpace(line)); len(words) == 3 && (words[1] == "-c" || words[1] == "-lc") {
-		switch filepath.Base(words[0]) {
-		case "sh", "bash", "zsh":
-			return matchRun(words[2], result, want, workdir)
-		}
-	}
-	if redefines(line) {
-		if strings.Contains(normalizeVerifiedCmd(line), want) {
-			return CrossUnknown
-		}
-		return ""
-	}
-	units, ops := shellList(line)
-	for len(units) > 1 && (ops[1] == "&&" || ops[1] == ";") {
-		dir, isCd := cdTarget(units[0])
-		if !isCd || !sameDir(dir, workdir) {
-			break
-		}
-		units, ops = units[1:], append([]string{""}, ops[2:]...)
-	}
-	elsewhere := make([]bool, len(units)) // a cd before unit k left the task directory
-	for k := 1; k < len(units); k++ {
-		_, isCd := cdTarget(units[k-1])
-		elsewhere[k] = elsewhere[k-1] || isCd
-	}
-	if _, isCd := cdTarget(units[0]); isCd && len(units) == 1 {
-		return ""
-	}
-	for k := len(units) - 1; k >= 0; k-- {
-		unit, background := strings.CutSuffix(strings.TrimSpace(units[k]), "&")
-		pipe := pipeElements(unit)
-		if commandCore(unit) != want && !(len(pipe) == 1 && commandCore(pipe[0]) == want) {
-			if len(pipe) > 1 && slices.ContainsFunc(pipe, func(e string) bool { return commandCore(e) == want }) {
-				return CrossUnknown // a pipeline's status is its last element's
-			}
-			continue
-		}
-		if background || !known || elsewhere[k] {
-			return CrossUnknown
-		}
-		status := result
-		for i := len(units) - 1; i > k; i-- {
-			switch {
-			case ops[i] == "&&" && status == CrossOK, ops[i] == "||" && status == CrossFailed:
-			default:
-				return CrossUnknown
-			}
-		}
-		switch {
-		case k == 0, ops[k] == ";":
-			return status
-		case ops[k] == "&&" && status == CrossOK, ops[k] == "||" && status == CrossFailed:
-			return status
-		}
-		return CrossUnknown
-	}
-	return ""
+	wd := workdirMatcher{workdir: workdir}
+	p := parsedRun{line: line}
+	return p.match(result, want, &wd)
 }
 
 // crosscheckVerified looks every reported command up in the stream. The
@@ -446,6 +622,8 @@ func crosscheckVerified(r *TaskReport, tools streamTools, workdir string) []Veri
 		return nil
 	}
 	out := make([]VerifiedCrosscheck, len(r.Verified))
+	wd := workdirMatcher{workdir: workdir}
+	parsed := make([]parsedRun, len(tools.Commands))
 	for i, v := range r.Verified {
 		want := normalizeVerifiedCmd(v.Cmd)
 		x := VerifiedCrosscheck{Cmd: v.Cmd, Found: CrossMissing}
@@ -454,9 +632,14 @@ func crosscheckVerified(r *TaskReport, tools streamTools, workdir string) []Veri
 		}
 		for j := len(tools.Commands) - 1; j >= 0 && want != ""; j-- {
 			c := tools.Commands[j]
-			if found := matchRun(c.Command, result(c), want, workdir); found != "" {
+			p := &parsed[j]
+			if !p.hasWhole {
+				p.line = c.Command
+			}
+			res := result(c)
+			if found := p.match(res, want, &wd); found != "" {
 				x.Found = found
-				if found == result(c) {
+				if found == res {
 					x.ExitCode = c.ExitCode
 				}
 				break

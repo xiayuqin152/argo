@@ -39,6 +39,11 @@ const maxRecord = 8 * 1024 * 1024
 
 var errTruncated = errors.New("原生记录被截断或替换")
 
+// errStopScan lets a visitor stop reading at the current record (e.g. a
+// post-exit cutoff) without counting it as malformed and rewinding offset so
+// the stopped record is never consumed.
+var errStopScan = errors.New("stop scan")
+
 // jsonlFile reads a growing native JSONL file incrementally. Only
 // newline-terminated records are consumed; a partially written tail is read
 // again by the next call. Problems stay reported for the file's lifetime. No
@@ -208,7 +213,11 @@ func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error
 		case oversized:
 			f.oversized++
 		case len(bytes.TrimSpace(line)) > 0:
-			if visit(line) != nil {
+			if err := visit(line); err != nil {
+				if errors.Is(err, errStopScan) {
+					f.offset -= size
+					return f.err()
+				}
 				f.bad++
 			}
 		}

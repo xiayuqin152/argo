@@ -206,3 +206,89 @@ func TestOfSubagentHookAtAndRunningWorkflows(t *testing.T) {
 		t.Fatalf("completed workflow = %+v, want Done", got)
 	}
 }
+
+func TestTextPrioritizesBackgroundCommandsOverInterrupted(t *testing.T) {
+	r := Result{State: Done, Interrupted: true, Background: 2, At: at(1)}
+	if got := Text(r); got != "回合结束 · 后台 2 个命令运行中" {
+		t.Fatalf("Text(%+v) = %q, want %q", r, got, "回合结束 · 后台 2 个命令运行中")
+	}
+	r.Background = 0
+	if got := Text(r); got != "已中断" {
+		t.Fatalf("Text(%+v) = %q, want %q", r, got, "已中断")
+	}
+}
+
+func TestSameStateNewerAtUpdatesNonWorkingTransitions(t *testing.T) {
+	// Done(0) -> Done(T1): idle transitions to completed and unread.
+	var tr Tracker
+	if v := tr.Update(Result{State: Done}, at(0)); v.Text != "空闲" || v.Unread || !v.StateStartedAt.IsZero() {
+		t.Fatalf("initial idle: %+v", v)
+	}
+	if v := tr.Update(Result{State: Done, At: at(5)}, at(5)); v.Text != "已完成" || !v.Unread || !v.StateStartedAt.Equal(at(5)) || v.Attention != 2 {
+		t.Fatalf("fast first turn Done(0)->Done(5): %+v", v)
+	}
+	// Older or zero raw.At does not regress completed back to idle.
+	if v := tr.Update(Result{State: Done}, at(6)); v.Text != "已完成" || !v.StateStartedAt.Equal(at(5)) {
+		t.Fatalf("zero raw.At regressed: %+v", v)
+	}
+	if v := tr.Update(Result{State: Done, At: at(3)}, at(6)); v.Text != "已完成" || !v.StateStartedAt.Equal(at(5)) {
+		t.Fatalf("older raw.At regressed: %+v", v)
+	}
+
+	// Seen(T2) -> Done(T3): fast follow-up turn marks unread again.
+	tr.Seen(at(6))
+	if v := tr.Update(Result{State: Done, At: at(5)}, at(7)); v.Unread {
+		t.Fatalf("expected seen: %+v", v)
+	}
+	if v := tr.Update(Result{State: Done, At: at(8)}, at(8)); !v.Unread || !v.StateStartedAt.Equal(at(8)) || v.Attention != 2 {
+		t.Fatalf("fast follow-up turn Done(8): %+v", v)
+	}
+
+	// Reset(T4) -> Done(T4) stays seen -> Done(T5) marks unread.
+	tr.Reset(at(10))
+	if v := tr.Update(Result{State: Done, At: at(10)}, at(11)); v.Unread || !v.StateStartedAt.Equal(at(10)) {
+		t.Fatalf("same-time after reset: %+v", v)
+	}
+	if v := tr.Update(Result{State: Done, At: at(12)}, at(12)); !v.Unread || !v.StateStartedAt.Equal(at(12)) {
+		t.Fatalf("newer turn after reset: %+v", v)
+	}
+
+	// Working -> Working keeps original StateStartedAt.
+	var work Tracker
+	if v := work.Update(Result{State: Working, At: at(1)}, at(1)); !v.StateStartedAt.Equal(at(1)) {
+		t.Fatalf("working start: %+v", v)
+	}
+	if v := work.Update(Result{State: Working, At: at(5)}, at(5)); !v.StateStartedAt.Equal(at(1)) {
+		t.Fatalf("working->working should preserve StateStartedAt: %+v", v)
+	}
+
+	// Monotonicity when t.since > t.shown.At (debounced Working(10) -> Done(9)).
+	var mono Tracker
+	mono.Update(Result{State: Working, At: at(10)}, at(10))
+	mono.Update(Result{State: Done, At: at(9)}, at(11))
+	v := mono.Update(Result{State: Done, At: at(9)}, at(13))
+	if v.State != Done || !v.StateStartedAt.Equal(at(10)) {
+		t.Fatalf("debounced Working(10)->Done(9): %+v", v)
+	}
+	if v := mono.Update(Result{State: Done, At: at(9.5)}, at(14)); !v.StateStartedAt.Equal(at(10)) {
+		t.Fatalf("monotonicity violated on Done(9.5): %+v", v)
+	}
+	if v := mono.Update(Result{State: Done, At: at(15)}, at(15)); !v.StateStartedAt.Equal(at(15)) {
+		t.Fatalf("expected StateStartedAt advance to 15: %+v", v)
+	}
+
+	// Error -> Error and Waiting -> Waiting advance StateStartedAt and mark unread.
+	var errTr Tracker
+	errTr.Update(Result{State: Error, At: at(1)}, at(1))
+	errTr.Seen(at(2))
+	if v := errTr.Update(Result{State: Error, At: at(3)}, at(3)); !v.StateStartedAt.Equal(at(3)) || !v.Unread {
+		t.Fatalf("Error->Error newer At: %+v", v)
+	}
+	var waitTr Tracker
+	waitTr.Update(Result{State: Waiting, At: at(1)}, at(1))
+	waitTr.Seen(at(2))
+	if v := waitTr.Update(Result{State: Waiting, At: at(4)}, at(4)); !v.StateStartedAt.Equal(at(4)) || !v.Unread || v.Attention != 5 {
+		t.Fatalf("Waiting->Waiting newer At: %+v", v)
+	}
+}
+

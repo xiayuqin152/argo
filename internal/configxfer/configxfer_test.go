@@ -274,4 +274,93 @@ func TestChangesByField(t *testing.T) {
 	if strings.Join(paths, ",") != "gone,item.command,x,y" || string(got[1].Incoming) != `"b"` {
 		t.Fatalf("changes: %+v", got)
 	}
+	// Identical raw JSON fast path yields no changes.
+	same := json.RawMessage(`{"nested":{"a":1,"b":[2,3]},"flag":true}`)
+	if diff := Changes(same, same); len(diff) != 0 {
+		t.Fatalf("identical raw JSON produced changes: %+v", diff)
+	}
+	// Identical sub-object with different sibling yields only the changed sibling.
+	curObj := json.RawMessage(`{"same":{"x":1,"y":2},"diff":"old"}`)
+	incObj := json.RawMessage(`{"same":{"x":1,"y":2},"diff":"new"}`)
+	diff := Changes(curObj, incObj)
+	if len(diff) != 1 || diff[0].Path != "diff" {
+		t.Fatalf("sub-object fast path: %+v", diff)
+	}
+}
+
+func TestPlanWithTokenParity(t *testing.T) {
+	dir := t.TempDir()
+	okPath := filepath.Join(dir, "exists")
+	if err := os.Mkdir(okPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	current := []Entry{
+		entry("dup", `{"k":1}`),
+		entry("dup", `{"k":2}`), // last-wins map semantics
+		entry("same-bytes", `{"a":1,"b":"x"}`, okPath),
+		entry("same-canon", `{"a":1,"b":"x"}`),
+		entry("differs", `{"cmd":"old","keep":{"nested":1}}`),
+		entry("blocked", `1`),
+	}
+	incoming := []Entry{
+		entry("new", `{"cmd":"run"}`),
+		entry("same-bytes", `{"a":1,"b":"x"}`, okPath),
+		entry("same-canon", "{ \"b\": \"x\", \"a\": 1 }"),
+		entry("differs", `{"cmd":"new","keep":{"nested":1}}`),
+		entry("dup", `{"k":2}`),
+		entry("missing", `1`, filepath.Join(dir, "nope")),
+		entry("blocked", `2`),
+	}
+	exists := func(p string) bool { _, err := os.Stat(p); return err == nil }
+	skip := func(e Entry) string {
+		if e.Key == "blocked" {
+			return "已跳过：不行"
+		}
+		return ""
+	}
+	runsCalls := 0
+	runs := func(e Entry) []Run {
+		runsCalls++
+		return []Run{{Label: "cmd", Text: string(e.Value)}}
+	}
+
+	wantItems := Plan(incoming, current, exists, skip, runs)
+	wantToken := Token(current)
+
+	runsCalls = 0
+	gotItems, gotToken := PlanWithToken(incoming, current, exists, skip, runs, true)
+	if gotToken != wantToken {
+		t.Fatalf("token = %q, want %q", gotToken, wantToken)
+	}
+	if !reflect.DeepEqual(gotItems, wantItems) {
+		t.Fatalf("detail=true items mismatch:\n got %+v\nwant %+v", gotItems, wantItems)
+	}
+	if runsCalls == 0 {
+		t.Fatal("detail=true did not invoke runs")
+	}
+
+	// detail=false: identical token, statuses, reasons, current, incoming; omits Changes and Runs.
+	runsCalls = 0
+	briefItems, briefToken := PlanWithToken(incoming, current, exists, skip, runs, false)
+	if briefToken != wantToken {
+		t.Fatalf("brief token = %q, want %q", briefToken, wantToken)
+	}
+	if runsCalls != 0 {
+		t.Fatalf("detail=false invoked runs %d times, want 0", runsCalls)
+	}
+	if len(briefItems) != len(wantItems) {
+		t.Fatalf("brief len = %d, want %d", len(briefItems), len(wantItems))
+	}
+	for i := range wantItems {
+		w := wantItems[i]
+		w.Changes = nil
+		w.Runs = nil
+		if !reflect.DeepEqual(briefItems[i], w) {
+			t.Fatalf("brief[%d] = %+v, want %+v", i, briefItems[i], w)
+		}
+	}
+	if !reflect.DeepEqual(Chosen(briefItems, false), Chosen(wantItems, false)) ||
+		!reflect.DeepEqual(Chosen(briefItems, true), Chosen(wantItems, true)) {
+		t.Fatal("Chosen differs between detail=false and Plan")
+	}
 }

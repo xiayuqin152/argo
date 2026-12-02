@@ -435,3 +435,122 @@ func TestTaskStartWorktreeFastForwardsTheLocalDefaultBranch(t *testing.T) {
 		t.Fatalf("the worktree started at %s, want the fast-forwarded %s", got, newer)
 	}
 }
+
+func TestTaskWorktreeMutationLockKeyParity(t *testing.T) {
+	repo := newGitRepo(t)
+	wt := filepath.Join(t.TempDir(), "linked-wt")
+	gitFixture(t, repo, "worktree", "add", "-q", "-b", "feat/lockkey", wt)
+	sub := filepath.Join(wt, "nested", "dir")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	linkWT := filepath.Join(t.TempDir(), "wt-symlink")
+	if err := os.Symlink(wt, linkWT); err != nil {
+		t.Fatal(err)
+	}
+
+	wantCommon, err := filepath.EvalSymlinks(filepath.Join(repo, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCommon = filepath.Clean(wantCommon)
+
+	for name, dir := range map[string]string{
+		"main":    repo,
+		"linked":  wt,
+		"subdir":  sub,
+		"symlink": linkWT,
+	} {
+		if got := worktreeMutationLockKey(dir); got != wantCommon {
+			t.Errorf("%s (%s): lock key = %q, want %q", name, dir, got, wantCommon)
+		}
+	}
+
+	// Deleted/missing directory skips git spawns and keeps dir as key.
+	missing := filepath.Join(t.TempDir(), "already-deleted")
+	if got := worktreeMutationLockKey(missing); got != missing {
+		t.Errorf("missing dir: lock key = %q, want %q", got, missing)
+	}
+
+	// Nested bare repo inside a worktree must resolve to itself, not the outer worktree.
+	nestedBare := filepath.Join(repo, "sub", "nested.git")
+	if err := os.MkdirAll(nestedBare, 0700); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, nestedBare, "init", "--bare", "-q")
+	wantBare, err := filepath.EvalSymlinks(nestedBare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBare = filepath.Clean(wantBare)
+	if got := worktreeMutationLockKey(nestedBare); got != wantBare {
+		t.Errorf("nested bare repo: lock key = %q, want %q", got, wantBare)
+	}
+
+	// GIT_DIR override disables the fast path and falls back to git.
+	otherRepo := newGitRepo(t)
+	otherGitDir, err := filepath.EvalSymlinks(filepath.Join(otherRepo, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_DIR", otherGitDir)
+	if gitWorktreeEnvClean() {
+		t.Fatal("gitWorktreeEnvClean() must be false when GIT_DIR is set")
+	}
+	if got := worktreeMutationLockKey(wt); got != filepath.Clean(otherGitDir) {
+		t.Errorf("with GIT_DIR override: lock key = %q, want %q", got, filepath.Clean(otherGitDir))
+	}
+}
+
+func TestTaskWorktreeCheckReusableSymlinkAndRelativeGitdir(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	if err := os.MkdirAll(repo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, repo, "init", "-q")
+	gitFixture(t, repo, "commit", "--allow-empty", "-qm", "base")
+
+	wt := filepath.Join(base, "wt-rel")
+	gitFixture(t, repo, "worktree", "add", "-q", "-b", "feat/reuse", wt)
+
+	// Rewrite .git file to use a relative gitdir: path, then access via a symlink
+	// in a different temp directory so resolving symlinks BEFORE gitx.Dirs is essential.
+	gitFile := filepath.Join(wt, ".git")
+	raw, err := os.ReadFile(gitFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(raw)), "gitdir:"))
+	relTarget, err := filepath.Rel(wt, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gitFile, []byte("gitdir: "+relTarget+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	linkDir := filepath.Join(t.TempDir(), "wt-link")
+	if err := os.Symlink(wt, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkReusableWorktree(&TaskWorktree{Path: linkDir}); err != nil {
+		t.Fatalf("symlinked relative-gitdir worktree failed: %v", err)
+	}
+
+	// Subdirectory of worktree must fail with path-changed error.
+	sub := filepath.Join(wt, "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkReusableWorktree(&TaskWorktree{Path: sub}); err == nil || !strings.Contains(err.Error(), "路径已变化") {
+		t.Fatalf("subdir reuse error = %v, want 路径已变化", err)
+	}
+
+	// Non-git directory must fail.
+	nonGit := t.TempDir()
+	if err := checkReusableWorktree(&TaskWorktree{Path: nonGit}); err == nil || !strings.Contains(err.Error(), "不是 git 工作树") {
+		t.Fatalf("non-git reuse error = %v, want 不是 git 工作树", err)
+	}
+}

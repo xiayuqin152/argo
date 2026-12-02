@@ -327,3 +327,211 @@ func TestAgentCompareTagsFilesOtherAgentsChanged(t *testing.T) {
 		t.Fatalf("files %+v", files)
 	}
 }
+
+func TestBusySpansMonotonicCursorEquivalence(t *testing.T) {
+	base := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+	sec := func(n int) time.Time { return base.Add(time.Duration(n) * time.Second) }
+	now := sec(1000)
+
+	// Reference quadratic busySpans for exact semantic comparison.
+	refBusySpans := func(s model.Snapshot, now time.Time) []span {
+		if len(s.Agents) == 0 {
+			return nil
+		}
+		var starts, marks []time.Time
+		for _, ut := range s.Agents[0].UserTurns {
+			if !ut.Time.IsZero() {
+				starts = append(starts, ut.Time)
+			}
+		}
+		working := false
+		var out []span
+		for i, a := range s.Agents {
+			for _, list := range [][]model.Entry{a.Entries, a.Steps} {
+				for _, e := range list {
+					marks = append(marks, e.Time)
+				}
+			}
+			for _, c := range a.Changes {
+				marks = append(marks, c.At)
+			}
+			marks = append(marks, a.Seen, a.StatusAt, a.ActivityAt)
+			live := a.Status == model.Active || a.Status == model.Waiting || len(a.Open) > 0 || len(a.Background) > 0
+			working = working || live
+			if i > 0 && !a.Started.IsZero() {
+				to := a.Seen
+				if live {
+					to = now
+				}
+				if to.After(a.Started) {
+					out = append(out, span{a.Started.Add(-busySlack), to.Add(busySlack)})
+				}
+			}
+		}
+		if len(starts) == 0 && !s.Agents[0].Started.IsZero() {
+			a := s.Agents[0]
+			to := a.Seen
+			if working {
+				to = now
+			}
+			if !to.Before(a.Started) {
+				out = append(out, span{a.Started.Add(-busySlack), to.Add(busySlack)})
+			}
+		}
+		slices.SortFunc(starts, func(a, b time.Time) int { return a.Compare(b) })
+		slices.SortFunc(marks, func(a, b time.Time) int { return a.Compare(b) })
+		for i, from := range starts {
+			to := from
+			last := i == len(starts)-1
+			for _, m := range marks {
+				if m.Before(from) {
+					continue
+				}
+				if !last && !m.Before(starts[i+1]) {
+					break
+				}
+				to = m
+			}
+			if last && working {
+				to = now
+			}
+			out = append(out, span{from.Add(-busySlack), to.Add(busySlack)})
+		}
+		return out
+	}
+
+	cases := []struct {
+		name string
+		snap model.Snapshot
+	}{
+		{
+			name: "duplicate starts and out-of-order marks",
+			snap: model.Snapshot{Agents: []model.Agent{{
+				Status: model.Done,
+				UserTurns: []model.Entry{
+					{Time: sec(200)},
+					{Time: sec(100)},
+					{Time: sec(100)}, // duplicate start
+					{Time: sec(300)},
+					{Time: sec(300)}, // duplicate last start
+				},
+				Entries: []model.Entry{{Time: sec(250)}, {Time: sec(120)}, {Time: sec(50)}},
+				Steps:   []model.Entry{{Time: sec(320)}, {Time: sec(100)}, {Time: sec(150)}},
+				Changes: []model.Change{{At: sec(299)}, {At: sec(350)}},
+			}}},
+		},
+		{
+			name: "empty marks with multiple turns",
+			snap: model.Snapshot{Agents: []model.Agent{{
+				Status:    model.Done,
+				UserTurns: []model.Entry{{Time: sec(300)}, {Time: sec(100)}, {Time: sec(100)}},
+			}}},
+		},
+		{
+			name: "overlapping subagents and active main agent",
+			snap: model.Snapshot{Agents: []model.Agent{
+				{
+					Status:    model.Active,
+					UserTurns: []model.Entry{{Time: sec(400)}, {Time: sec(100)}},
+					Entries:   []model.Entry{{Time: sec(180)}, {Time: sec(420)}},
+				},
+				{Started: sec(150), Seen: sec(260)},
+				{Started: sec(255), Seen: sec(350)},
+				{Started: sec(50), Seen: sec(90)},
+			}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := busySpans(tc.snap, now)
+			want := refBusySpans(tc.snap, now)
+			// Verify merged invariant: strictly sorted, disjoint, non-inverted.
+			for i, s := range got {
+				if s.from.After(s.to) {
+					t.Fatalf("inverted span[%d]: %+v", i, s)
+				}
+				if i > 0 && !s.from.After(got[i-1].to) {
+					t.Fatalf("unmerged/unsorted spans %+v and %+v", got[i-1], s)
+				}
+			}
+			// Sample every second across the whole timeline and verify exact coverage parity.
+			for s := 0; s <= 1010; s++ {
+				pt := sec(s)
+				if coversMerged(got, pt) != covers(want, pt) {
+					t.Fatalf("at +%ds: coversMerged=%v, ref covers=%v (got=%v want=%v)", s, coversMerged(got, pt), covers(want, pt), got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestMergeSpansCoversMergedAndRuntimeClamping(t *testing.T) {
+	base := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+	sec := func(n int) time.Time { return base.Add(time.Duration(n) * time.Second) }
+
+	cases := []struct {
+		name  string
+		input []span
+	}{
+		{"empty", nil},
+		{"single", []span{{sec(10), sec(20)}}},
+		{"adjacent", []span{{sec(20), sec(30)}, {sec(10), sec(20)}}},
+		{"overlapping and unsorted", []span{{sec(40), sec(50)}, {sec(10), sec(25)}, {sec(15), sec(20)}, {sec(22), sec(35)}}},
+		{"inverted dropped", []span{{sec(30), sec(10)}, {sec(15), sec(20)}, {sec(50), sec(40)}}},
+		{"all inverted", []span{{sec(30), sec(10)}, {sec(50), sec(40)}}},
+		{"zero-from unreadableSpan", []span{{sec(50), sec(60)}, {time.Time{}, sec(30)}}},
+	}
+	probes := []time.Time{time.Time{}, sec(0), sec(5), sec(10), sec(15), sec(20), sec(25), sec(30), sec(35), sec(40), sec(45), sec(50), sec(60), sec(70)}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := slices.Clone(tc.input)
+			merged := mergeSpans(slices.Clone(tc.input))
+			for i, s := range merged {
+				if s.from.After(s.to) {
+					t.Fatalf("inverted span in merged: %+v", s)
+				}
+				if i > 0 && !s.from.After(merged[i-1].to) {
+					t.Fatalf("overlapping/unsorted spans in merged: %+v %+v", merged[i-1], s)
+				}
+			}
+			for _, pt := range probes {
+				if coversMerged(merged, pt) != covers(raw, pt) {
+					t.Fatalf("probe %v: coversMerged=%v, covers=%v (merged=%v raw=%v)", pt, coversMerged(merged, pt), covers(raw, pt), merged, raw)
+				}
+			}
+		})
+	}
+
+	// runSpansWithRuntime clamping when spans extend past or start after rt.Exited + busySlack.
+	exited := sec(100)
+	rt := model.Runtime{Started: sec(10), Exited: &exited}
+	m := model.Manifest{ID: "run-clamp", Created: sec(10), Profile: model.Profile{Engine: "claude"}}
+	snap := model.Snapshot{Agents: []model.Agent{{
+		Status: model.Done,
+		UserTurns: []model.Entry{
+			{Time: sec(20)},  // [18, 52] - fully before limit (102)
+			{Time: sec(80)},  // [78, 122] -> clamped to [78, 102]
+			{Time: sec(200)}, // [198, 222] -> starts after limit (102), must be dropped
+		},
+		Entries: []model.Entry{{Time: sec(50)}, {Time: sec(120)}, {Time: sec(220)}},
+	}}}
+	got := runSpansWithRuntime(m, rt, true, snap, true, sec(500))
+	if len(got) != 2 {
+		t.Fatalf("clamped spans = %v, want 2 spans", got)
+	}
+	limit := exited.Add(busySlack)
+	if !got[1].to.Equal(limit) {
+		t.Fatalf("clamped span[1].to = %v, want %v", got[1].to, limit)
+	}
+	if coversMerged(got, sec(103)) || !coversMerged(got, limit) || coversMerged(got, sec(200)) {
+		t.Fatalf("clamped coverage mismatch: %v", got)
+	}
+
+	// Non-native engine where start - busySlack > exited + busySlack returns nil (no inverted span).
+	earlyExit := sec(10)
+	mOther := model.Manifest{ID: "run-other", Created: sec(100), Profile: model.Profile{Engine: "other"}}
+	if spans := runSpansWithRuntime(mOther, model.Runtime{Exited: &earlyExit}, true, model.Snapshot{}, false, sec(500)); len(spans) != 0 {
+		t.Fatalf("inverted non-native span not dropped: %v", spans)
+	}
+}

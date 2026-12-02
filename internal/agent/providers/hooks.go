@@ -208,9 +208,9 @@ const interruptedEvent = "loom:interrupted"
 var observedHooks = []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "PermissionDenied", "PreCompact", "PostCompact", "SessionEnd", "CwdChanged", "Elicitation", "TaskCreated", "TaskCompleted", "TeammateIdle", "SubagentStart", "SubagentStop", "Stop", "StopFailure", "Notification"}
 
 // untimedTools are tool calls that legitimately last as long as the work they
-// hand off (a member's whole assignment, a question to the user); an open
-// call of these is not a sign of a stuck tool.
-var untimedTools = map[string]bool{"Agent": true, "Task": true, "AskUserQuestion": true, "Workflow": true}
+// hand off (a member's whole assignment, a question or plan approval waiting on
+// the user); an open call of these is not a sign of a stuck tool.
+var untimedTools = map[string]bool{"Agent": true, "Task": true, "AskUserQuestion": true, "ExitPlanMode": true, "Workflow": true}
 
 // sessionStartSources are the SessionStart sources that begin a session;
 // "compact" and unknown sources are not a new start.
@@ -608,29 +608,59 @@ func (h *hookLog) readRotated(path string, visit func(object)) {
 	}
 }
 
+type hookAsk struct {
+	ask    *model.Ask
+	tool   string
+	callID string
+}
+
 // readHooks applies the run's hook events to s; log keeps them between polls
 // and may be nil to read the file afresh.
 func readHooks(m model.Manifest, s *model.Snapshot, log ...*hookLog) {
+	var hl *hookLog
+	if len(log) > 0 {
+		hl = log[0]
+	}
+	readHooksWith(m, s, hl, nil)
+}
+
+func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls map[string]map[string]bool) {
+	if len(s.Agents) == 0 {
+		return
+	}
 	dir, err := store.Dir(m.ID)
 	if err != nil {
 		return
 	}
 	h := &hookLog{}
-	if len(log) > 0 && log[0] != nil {
-		h = log[0]
+	if hl != nil {
+		h = hl
 	}
 	err = h.read(filepath.Join(dir, "events.jsonl"))
-	// The latest hook of each agent: a question or permission request is
-	// pending only while nothing newer happened to that agent.
+	// The latest progress hook of each agent: non-progress hooks (notifications,
+	// task/compact/cwd notices, AskUserQuestion's own permission echo) do not
+	// advance latest and cannot cancel a pending wait.
 	latest := map[string]time.Time{}
 	for _, e := range h.events {
-		if dialogEcho(e) {
-			continue // the dialog an earlier event opened, not progress
+		if nonProgressHook(e) {
+			continue
 		}
 		if e.Received.After(latest[e.AgentID]) {
 			latest[e.AgentID] = e.Received
 		}
 	}
+	// Snapshot pre-hook native Seen per agent key before pass 2 mutates Seen via
+	// PostToolUse/PostToolUseFailure hooks.
+	nativeSeen := make(map[string]time.Time, len(s.Agents))
+	nativeSeen[""] = s.Agents[0].Seen
+	for i := 1; i < len(s.Agents); i++ {
+		nativeSeen[s.Agents[i].ID] = s.Agents[i].Seen
+	}
+	// Track hook-originated asks and side permissions chronologically per agent
+	// key ("" for lead, AgentID for subagents) so parallel tool completions and
+	// idle_prompt notifications cannot drop an active permission/plan/elicitation.
+	asks := map[string][]hookAsk{}
+	perms := map[string][]hookAsk{}
 	// planCalls: each agent's latest ExitPlanMode call. Its PermissionRequest
 	// carries no tool_use_id (Claude 2.1.289); the PreToolUse right before it
 	// does.
@@ -646,22 +676,37 @@ func readHooks(m model.Manifest, s *model.Snapshot, log ...*hookLog) {
 			target.NoteHook(e.Received)
 		}
 		switch e.Event {
-		case "UserPromptSubmit", "PreToolUse":
+		case "UserPromptSubmit":
+			clearHookAsksBefore(asks, e.AgentID, e.Received)
+			clearHookAsksBefore(perms, e.AgentID, e.Received)
+			if target == nil {
+				continue
+			}
+			clearSyncAsk(target, e.Received)
+			model.SetAgentStatus(target, model.Active, e.Received)
+			target.SettleTools(e.Received) // a new prompt: the previous turn's calls are over
+		case "PreToolUse":
+			// Clear older hook-originated asks/perms only; never clear a
+			// transcript-originated AskUserQuestion when a sibling tool starts.
+			clearHookAsksBefore(asks, e.AgentID, e.Received)
+			clearHookAsksBefore(perms, e.AgentID, e.Received)
 			if target == nil {
 				continue
 			}
 			model.SetAgentStatus(target, model.Active, e.Received)
-			if e.Event == "UserPromptSubmit" {
-				target.SettleTools(e.Received) // a new prompt: the previous turn's calls are over
-			} else if e.Tool != "" {
+			if e.Tool != "" {
 				if e.Tool == "ExitPlanMode" {
 					planCalls[e.AgentID] = e.ToolUseID
 				}
 				target.OpenTool(model.ToolCall{ID: e.ToolUseID, Name: e.Tool, Activity: e.Activity, At: e.Received, Untimed: untimedTools[e.Tool],
 					Expect: time.Duration(e.Expect) * time.Second, Sleep: time.Duration(e.Sleep) * time.Second})
 			}
-			if e.Event == "PreToolUse" && e.Tool == "AskUserQuestion" && e.Message != "" && pending(target, e, latest) && target.Ask == nil {
-				target.Ask = &model.Ask{ID: e.ToolUseID, Kind: "question", Text: e.Message, Options: e.Options, OptionNotes: e.OptionNotes, Multi: e.Multi, Preview: e.Preview, Questions: e.Questions, Items: e.Items, At: e.Received}
+			if e.Tool == "AskUserQuestion" && e.Message != "" && target.Ask == nil {
+				upsertHookAsk(asks, e.AgentID, hookAsk{
+					ask:    &model.Ask{ID: e.ToolUseID, Kind: "question", Text: e.Message, Options: e.Options, OptionNotes: e.OptionNotes, Multi: e.Multi, Preview: e.Preview, Questions: e.Questions, Items: e.Items, At: e.Received},
+					tool:   e.Tool,
+					callID: e.ToolUseID,
+				})
 			}
 		case "PreCompact":
 			if target != nil {
@@ -672,6 +717,9 @@ func readHooks(m model.Manifest, s *model.Snapshot, log ...*hookLog) {
 				target.Compacting = false
 			}
 		case "SessionStart":
+			clearHookAsksBefore(asks, e.AgentID, e.Received)
+			clearHookAsksBefore(perms, e.AgentID, e.Received)
+			clearSyncAsk(target, e.Received)
 			// FT118-04: the lead's current session began with /clear.
 			if e.AgentID == "" && e.Source == "clear" && e.SessionID != "" && e.SessionID == current {
 				s.Cleared = e.Received
@@ -690,12 +738,24 @@ func readHooks(m model.Manifest, s *model.Snapshot, log ...*hookLog) {
 				target.Cwd = e.NewCwd
 			}
 		case "SessionEnd":
+			for k := range asks {
+				clearHookAsksBefore(asks, k, e.Received)
+			}
+			for k := range perms {
+				clearHookAsksBefore(perms, k, e.Received)
+			}
 			// The native session ended: every unfinished member, the lead
 			// included, is done. Unlike an interruption this is a clean end.
 			for i := range s.Agents {
 				a := &s.Agents[i]
 				a.Compacting = false
+				if a.Permission != nil && !a.Permission.At.After(e.Received) {
+					a.Permission = nil
+				}
 				if a.Status.Ended() || a.Status == model.Done || a.StatusAt.After(e.Received) {
+					if a.Status == model.Done && !a.StatusAt.After(e.Received) {
+						clearSyncAsk(a, e.Received)
+					}
 					continue
 				}
 				model.SetAgentStatus(a, model.Done, e.Received)
@@ -703,27 +763,36 @@ func readHooks(m model.Manifest, s *model.Snapshot, log ...*hookLog) {
 					a.Ask = nil
 				}
 			}
-		case "PostToolUse", "PostToolUseFailure":
+		case "PostToolUse", "PostToolUseFailure", "PermissionDenied":
 			if target != nil {
 				target.Note(e.Received)
 				target.CloseTool(e.ToolUseID, e.Tool)
+				clearToolAsk(target, e.Tool, e.ToolUseID, e.Received)
 			}
+			clearHookAsksForTool(asks, e.AgentID, e.Tool, e.ToolUseID, e.Received)
+			clearHookAsksForTool(perms, e.AgentID, e.Tool, e.ToolUseID, e.Received)
 		case "Stop":
+			clearHookAsksBefore(asks, e.AgentID, e.Received)
+			clearHookAsksBefore(perms, e.AgentID, e.Received)
 			// A new turn passes through 运行中 (prompt or tool), so a failure
 			// still current is this turn's: Stop must not hide it.
 			if target != nil {
 				target.Compacting = false
+				clearSyncAsk(target, e.Received)
 				if target.Status != model.Failed {
 					model.SetAgentStatus(target, model.Done, e.Received)
 				}
 			}
 		case "StopFailure":
+			clearHookAsksBefore(asks, e.AgentID, e.Received)
+			clearHookAsksBefore(perms, e.AgentID, e.Received)
 			// The turn ended on an API error. Only model-service kinds that
 			// may clear up on their own are 「上游出错」 and eligible for
 			// automatic continuation; authentication, billing and request
 			// errors need the user, so they are a plain error with the reason.
 			if target != nil {
 				target.Compacting = false
+				clearSyncAsk(target, e.Received)
 				model.SetAgentStatus(target, model.Failed, e.Received)
 				if target.StatusAt.Equal(e.Received) {
 					// The kind alone calls a 400 "unknown" and a quota
@@ -741,61 +810,109 @@ func readHooks(m model.Manifest, s *model.Snapshot, log ...*hookLog) {
 		case "PermissionRequest", "Notification":
 			// Claude Code sends idle_prompt after its prompt sat empty for a
 			// while. A lead still 运行中 then with nothing newer, no open tool
-			// and no question has no turn running: a prompt cancelled before
-			// any reply, or a /compact. Its turn is over.
+			// and no pending question/permission has no turn running: a prompt
+			// cancelled before any reply, or a /compact. Its turn is over.
 			if target == root && e.Event == "Notification" && e.NotificationType == "idle_prompt" {
-				if target.Status == model.Active && len(target.Open) == 0 && target.Ask == nil && pending(target, e, latest) {
+				if target.Status == model.Active && len(target.Open) == 0 && target.Ask == nil && !hasLiveAsk(target, nativeSeen[""], openCalls[""], asks[""]) && !hasLiveAsk(target, nativeSeen[""], openCalls[""], perms[""]) && !nativeSeen[""].After(e.Received) && !latest[""].After(e.Received) {
 					model.SetAgentStatus(target, model.Done, e.Received)
 				}
 				continue
 			}
-			// A permission prompt blocks the agent until the user answers; any
-			// later native record means it was answered. Claude shows its own
-			// questions through the same dialog, so a pending question keeps
-			// its text and options.
+			// A permission prompt blocks the agent until the user answers.
+			// Claude shows its own questions through the same dialog, so a
+			// pending question keeps its text and options.
 			if target == nil || e.Event == "Notification" && !waitsForUser(e) || e.Tool == "AskUserQuestion" {
 				continue // Claude's own question dialog is the question
 			}
-			if !pending(target, e, latest) {
-				continue
-			}
+			seen := nativeSeen[e.AgentID]
+			open := openCalls[e.AgentID]
+			questionOpen := hasPendingQuestion(target, seen, open, asks[e.AgentID])
 			switch {
-			case e.Event == "PermissionRequest" && (target.Ask == nil || target.Ask.Kind == "permission" && target.Ask.At.Before(e.Received)):
-				target.Ask = &model.Ask{ID: e.ToolUseID, Kind: "permission", Text: e.Message, Risk: e.Risk, At: e.Received}
-				if e.Tool == "ExitPlanMode" {
-					target.Ask.Plan = planCalls[e.AgentID]
+			case e.Event == "PermissionRequest":
+				callID := e.ToolUseID
+				if callID == "" && e.Tool == "ExitPlanMode" {
+					callID = planCalls[e.AgentID]
 				}
-			case e.Event == "Notification" && target.Ask == nil:
-				// A permission notification follows its PermissionRequest
-				// seconds later without saying what it is for; it only opens a
-				// request no hook described (older Claude Code).
-				target.Ask = &model.Ask{ID: e.ToolUseID, Kind: "permission", Text: notificationText(target, e.Message), At: e.Received}
-			case target.Ask != nil && target.Ask.Kind == "question" && besideQuestion(e):
-				// Another dialog queued in the same terminal (BG1-02).
-				target.Permission = &model.Ask{ID: e.ToolUseID, Kind: "permission", Text: e.Message, Risk: e.Risk, At: e.Received}
+				if callID == "" {
+					callID, _ = matchOpenCall(target, e.Tool)
+				}
+				ask := &model.Ask{ID: e.ToolUseID, Kind: "permission", Text: e.Message, Risk: e.Risk, At: e.Received}
+				if e.Tool == "ExitPlanMode" {
+					ask.Plan = planCalls[e.AgentID]
+				}
+				item := hookAsk{ask: ask, tool: e.Tool, callID: callID}
+				if questionOpen && besideQuestion(e) {
+					upsertHookAsk(perms, e.AgentID, item)
+				} else {
+					upsertHookAsk(asks, e.AgentID, item)
+				}
+			case e.Event == "Notification":
+				if questionOpen && besideQuestion(e) {
+					if !hasLiveAsk(target, seen, open, perms[e.AgentID]) {
+						perms[e.AgentID] = append(perms[e.AgentID], hookAsk{
+							ask: &model.Ask{ID: e.ToolUseID, Kind: "permission", Text: e.Message, Risk: e.Risk, At: e.Received},
+						})
+					}
+				} else if target.Ask == nil && !hasLiveAsk(target, seen, open, asks[e.AgentID]) {
+					// A permission notification follows its PermissionRequest
+					// seconds later without saying what it is for; it only opens a
+					// request no hook described (older Claude Code).
+					callID, tool := matchOpenCall(target, "")
+					if e.ToolUseID != "" {
+						callID = e.ToolUseID
+					}
+					asks[e.AgentID] = append(asks[e.AgentID], hookAsk{
+						ask:    &model.Ask{ID: e.ToolUseID, Kind: "permission", Text: notificationText(target, e.Message), At: e.Received},
+						tool:   tool,
+						callID: callID,
+					})
+				}
 			}
 		case "Elicitation":
 			// An MCP server asks the user for input: waiting, like a question.
-			if target == nil || !pending(target, e, latest) {
+			if target == nil {
 				continue
 			}
 			text := e.Message
 			if text == "" {
 				text = "MCP 请求输入"
 			}
-			target.Ask = &model.Ask{Kind: "question", Text: text, At: e.Received}
+			callID, tool := matchOpenMCPCall(target, e.MCPServer)
+			if e.ToolUseID != "" {
+				callID = e.ToolUseID
+			}
+			upsertHookAsk(asks, e.AgentID, hookAsk{
+				ask:    &model.Ask{ID: e.ToolUseID, Kind: "question", Text: text, At: e.Received},
+				tool:   tool,
+				callID: callID,
+			})
 		case interruptedEvent:
+			for k := range asks {
+				clearHookAsksBefore(asks, k, e.Received)
+			}
+			for k := range perms {
+				clearHookAsksBefore(perms, k, e.Received)
+			}
 			// Evidence that nothing runs any more (the PTY exited or its
 			// foreground went back to the shell): every unfinished member of
 			// the run, the lead included, is done(interrupted).
 			for i := range s.Agents {
 				a := &s.Agents[i]
 				a.Compacting = false
+				if a.Permission != nil && !a.Permission.At.After(e.Received) {
+					a.Permission = nil
+				}
 				if a.Status.Ended() || a.Status == model.Done || a.StatusAt.After(e.Received) {
+					if a.Status == model.Done && !a.StatusAt.After(e.Received) {
+						clearSyncAsk(a, e.Received)
+					}
 					continue
 				}
 				model.SetAgentStatus(a, model.Done, e.Received)
-				a.Interrupted = true
+				if a.Status == model.Done && a.StatusAt.Equal(e.Received) {
+					a.Interrupted = true
+					a.PTYInterrupted = true
+				}
 				if a.Ask != nil && !a.Ask.At.After(e.Received) {
 					a.Ask = nil
 				}
@@ -808,6 +925,8 @@ func readHooks(m model.Manifest, s *model.Snapshot, log ...*hookLog) {
 			if a == nil && e.Event == "SubagentStop" {
 				// Claude Code also stops internal side agents (prompt
 				// suggestions, titles) that never started as team members.
+				clearHookAsksBefore(asks, e.AgentID, e.Received)
+				clearHookAsksBefore(perms, e.AgentID, e.Received)
 				continue
 			}
 			if a == nil {
@@ -818,16 +937,57 @@ func readHooks(m model.Manifest, s *model.Snapshot, log ...*hookLog) {
 			if e.Event == "SubagentStart" {
 				model.SetAgentStatus(a, model.Active, e.Received)
 			} else {
+				clearHookAsksBefore(asks, e.AgentID, e.Received)
+				clearHookAsksBefore(perms, e.AgentID, e.Received)
+				clearSyncAsk(a, e.Received)
 				// A member's turn stop; a parent's completed tool result
 				// confirms completion of its assignment.
 				model.SetAgentStatus(a, model.Done, e.Received)
 			}
 		}
 	}
-	// A call that started before its turn ended is over, whether a hook or
-	// the transcript ended the turn (Esc gives no Stop hook).
+	// Post-loop: settle pre-existing sync asks/permissions against settled
+	// agent status, then apply surviving hook-originated asks/permissions.
 	for i := range s.Agents {
-		if a := &s.Agents[i]; a.Status != model.Active {
+		a := &s.Agents[i]
+		key := ""
+		if i > 0 {
+			key = a.ID
+		}
+		if a.Status != model.Unknown && a.Status != model.Active && a.Status != model.Waiting && !a.StatusAt.IsZero() {
+			clearSyncAsk(a, a.StatusAt)
+		}
+		seen := nativeSeen[key]
+		open := openCalls[key]
+		var survivingAsks []hookAsk
+		for _, p := range asks[key] {
+			if !nativeSuperseded(a, seen, open, p) {
+				survivingAsks = append(survivingAsks, p)
+			}
+		}
+		if len(survivingAsks) > 0 {
+			last := survivingAsks[len(survivingAsks)-1]
+			if a.Ask == nil || (a.Ask.Kind == "permission" && last.ask.Kind == "permission" && a.Ask.At.Before(last.ask.At)) {
+				a.Ask = last.ask
+			}
+		}
+		var survivingPerms []hookAsk
+		for _, p := range perms[key] {
+			if !nativeSuperseded(a, seen, open, p) {
+				survivingPerms = append(survivingPerms, p)
+			}
+		}
+		if len(survivingPerms) > 0 {
+			last := survivingPerms[len(survivingPerms)-1]
+			if a.Ask != nil && a.Ask.Kind == "question" {
+				a.Permission = last.ask
+			} else if a.Ask == nil {
+				a.Ask = last.ask
+			}
+		}
+		// A call that started before its turn ended is over, whether a hook or
+		// the transcript ended the turn (Esc gives no Stop hook).
+		if a.Status != model.Active {
 			a.SettleTools(a.StatusAt)
 		}
 	}
@@ -836,10 +996,163 @@ func readHooks(m model.Manifest, s *model.Snapshot, log ...*hookLog) {
 	}
 }
 
-// pending reports that a question or permission request of hook e is still
-// unanswered: nothing newer happened to the agent, natively or by hook.
-func pending(a *model.Agent, e HookEvent, latest map[string]time.Time) bool {
-	return !a.Seen.After(e.Received) && !latest[e.AgentID].After(e.Received)
+func clearSyncAsk(a *model.Agent, at time.Time) {
+	if a == nil {
+		return
+	}
+	if a.Ask != nil && !a.Ask.Async && !a.Ask.At.After(at) {
+		a.Ask = nil
+	}
+	if a.Permission != nil && !a.Permission.Async && !a.Permission.At.After(at) {
+		a.Permission = nil
+	}
+}
+
+func clearToolAsk(a *model.Agent, tool, callID string, at time.Time) {
+	if a == nil {
+		return
+	}
+	matches := func(ask *model.Ask) bool {
+		if ask == nil || ask.Async {
+			return false
+		}
+		if callID != "" && ask.ID != "" {
+			return ask.ID == callID
+		}
+		return tool == "AskUserQuestion" && !ask.At.After(at)
+	}
+	if matches(a.Ask) {
+		a.Ask = nil
+	}
+	if matches(a.Permission) {
+		a.Permission = nil
+	}
+}
+
+func clearHookAsksBefore(m map[string][]hookAsk, key string, at time.Time) {
+	list := m[key]
+	if len(list) == 0 {
+		return
+	}
+	out := list[:0]
+	for _, p := range list {
+		if p.ask.At.After(at) {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		delete(m, key)
+	} else {
+		m[key] = out
+	}
+}
+
+func clearHookAsksForTool(m map[string][]hookAsk, key, tool, callID string, at time.Time) {
+	list := m[key]
+	if len(list) == 0 {
+		return
+	}
+	out := list[:0]
+	for _, p := range list {
+		var matched bool
+		if callID != "" && p.callID != "" {
+			matched = p.callID == callID
+		} else {
+			matched = tool != "" && p.tool == tool && !p.ask.At.After(at)
+		}
+		if !matched {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		delete(m, key)
+	} else {
+		m[key] = out
+	}
+}
+
+func upsertHookAsk(m map[string][]hookAsk, key string, item hookAsk) {
+	list := m[key]
+	for i := range list {
+		if item.callID != "" && list[i].callID == item.callID {
+			list[i] = item
+			return
+		}
+		if item.callID == "" && list[i].callID == "" && list[i].ask.Kind == item.ask.Kind && list[i].tool == item.tool {
+			list[i] = item
+			return
+		}
+	}
+	m[key] = append(list, item)
+}
+
+func hasLiveAsk(a *model.Agent, seen time.Time, open map[string]bool, list []hookAsk) bool {
+	for _, p := range list {
+		if !nativeSuperseded(a, seen, open, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPendingQuestion(a *model.Agent, seen time.Time, open map[string]bool, list []hookAsk) bool {
+	if a != nil && a.Ask != nil && a.Ask.Kind == "question" {
+		return true
+	}
+	for _, p := range list {
+		if p.ask != nil && p.ask.Kind == "question" && !nativeSuperseded(a, seen, open, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchOpenCall(a *model.Agent, tool string) (callID, name string) {
+	if a == nil {
+		return "", tool
+	}
+	for i := len(a.Open) - 1; i >= 0; i-- {
+		tc := a.Open[i]
+		if tool == "" || tc.Name == tool {
+			return tc.ID, tc.Name
+		}
+	}
+	return "", tool
+}
+
+func matchOpenMCPCall(a *model.Agent, server string) (callID, name string) {
+	if a == nil {
+		return "", ""
+	}
+	prefix := "mcp__"
+	if server != "" {
+		prefix = "mcp__" + server + "__"
+	}
+	for i := len(a.Open) - 1; i >= 0; i-- {
+		tc := a.Open[i]
+		if strings.HasPrefix(tc.Name, prefix) {
+			return tc.ID, tc.Name
+		}
+	}
+	return "", ""
+}
+
+func nativeSuperseded(a *model.Agent, seen time.Time, open map[string]bool, p hookAsk) bool {
+	if p.ask == nil {
+		return true
+	}
+	if a.Status != model.Unknown && a.Status != model.Active && a.Status != model.Waiting && !a.StatusAt.IsZero() && !p.ask.At.After(a.StatusAt) {
+		return true
+	}
+	for i := len(a.UserTurns) - 1; i >= 0; i-- {
+		if a.UserTurns[i].Time.After(p.ask.At) {
+			return true
+		}
+	}
+	if seen.After(p.ask.At) && !(p.callID != "" && open[p.callID]) {
+		return true
+	}
+	return false
 }
 
 // besideQuestion: a permission event that is not the waiting question's own
@@ -854,11 +1167,20 @@ func besideQuestion(e HookEvent) bool {
 	return e.NotificationType == "worker_permission_prompt"
 }
 
-// dialogEcho reports a hook that shows a dialog an earlier hook already
-// opened: a permission notification, or the permission request for Claude's
-// own question. It does not make the earlier request answered.
-func dialogEcho(e HookEvent) bool {
-	return e.Event == "Notification" && waitsForUser(e) || e.Event == "PermissionRequest" && e.Tool == "AskUserQuestion"
+// nonProgressHook reports a hook that does not represent turn progress:
+// notifications (idle_prompt, permission_prompt, elicitation_dialog, etc.),
+// AskUserQuestion's own permission echo, task/teammate/cwd/compact notices,
+// and empty-AgentID subagent hooks.
+func nonProgressHook(e HookEvent) bool {
+	switch e.Event {
+	case "Notification", "TaskCreated", "TaskCompleted", "TeammateIdle", "CwdChanged", "PreCompact", "PostCompact":
+		return true
+	case "PermissionRequest":
+		return e.Tool == "AskUserQuestion"
+	case "SubagentStart", "SubagentStop":
+		return e.AgentID == ""
+	}
+	return false
 }
 
 // genericPermission is Claude Code's permission notification text, which

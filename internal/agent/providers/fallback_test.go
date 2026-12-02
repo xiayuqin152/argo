@@ -168,3 +168,25 @@ func TestClaudeModelFallbackRecord(t *testing.T) {
 		t.Fatalf("primary answered but fallback = %+v", a.Fallback)
 	}
 }
+
+func TestClaudeModelFallbackRecoversFailedStatusWithoutBumpingActive(t *testing.T) {
+	t.Parallel()
+	// After an API error marked the lead Failed, model_fallback brings it back
+	// to Active while generating on the fallback model.
+	a, _ := claudeStateOf(t,
+		claudePrompt("2026-11-06T01:10:00Z", "run"),
+		claudeRec("assistant", "2026-11-06T01:10:01Z", object{"role": "assistant", "content": []any{object{"type": "text", "text": "API Error: 529 overloaded"}}}, object{"isApiErrorMessage": true, "error": "overloaded"}),
+		claudeRec("system", "2026-11-06T01:10:02Z", nil, object{"subtype": "model_fallback", "originalModel": "primary-opus", "fallbackModel": "backup-sonnet", "trigger": "overloaded"}),
+	)
+	if a.Status != model.Active || a.Fallback.To != "backup-sonnet" {
+		t.Fatalf("after fallback recovery: status=%s fallback=%+v, want active", a.Status, a.Fallback)
+	}
+	// When already Active, model_fallback must not bump StatusAt.
+	a2, _ := claudeStateOf(t,
+		claudePrompt("2026-11-06T01:10:00Z", "run"),
+		claudeRec("system", "2026-11-06T01:10:05Z", nil, object{"subtype": "model_fallback", "originalModel": "primary-opus", "fallbackModel": "backup-sonnet", "trigger": "overloaded"}),
+	)
+	if a2.Status != model.Active || a2.StatusAt.Format("15:04:05") != "01:10:00" {
+		t.Fatalf("model_fallback bumped Active StatusAt: status=%s at=%v", a2.Status, a2.StatusAt)
+	}
+}

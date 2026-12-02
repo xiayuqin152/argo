@@ -636,6 +636,41 @@ func TestComposerZeroAllocsOnLargeCJKScreen(t *testing.T) {
 				t.Fatal("expected in box")
 			}
 		}},
+		{"ComposerInBox(claude)", func() {
+			if !ComposerInBox("claude", draftLines, 10, 137) {
+				t.Fatal("expected in box")
+			}
+		}},
+		{"ClaudeInputBoxOpen", func() {
+			if !ClaudeInputBoxOpen(draftLines) {
+				t.Fatal("expected open input box")
+			}
+		}},
+		{"ClaudeInputBoxEmpty", func() {
+			if !ClaudeInputBoxEmpty(lines) {
+				t.Fatal("expected empty input box")
+			}
+		}},
+		{"CodexInputBoxOpen", func() {
+			if !CodexInputBoxOpen(codexLines) {
+				t.Fatal("expected open codex input box")
+			}
+		}},
+		{"boxedDraftEnd", func() {
+			if end := boxedDraftEnd("claude", draftLines, 136); end != 138 {
+				t.Fatalf("boxedDraftEnd = %d, want 138", end)
+			}
+		}},
+		{"isIndentedBoxRow", func() {
+			if !isIndentedBoxRow(draftLines[137]) {
+				t.Fatal("expected indented row")
+			}
+		}},
+		{"claudeInputBoxBounds", func() {
+			if p, e, ok := claudeInputBoxBounds(draftLines); !ok || p != 136 || e != 138 {
+				t.Fatalf("bounds = %d,%d,%v", p, e, ok)
+			}
+		}},
 		{"ComposerDraft(claude)", func() {
 			if !ComposerDraft("claude", draftLines, 10, 137) {
 				t.Fatal("expected draft")
@@ -666,5 +701,130 @@ func TestComposerZeroAllocsOnLargeCJKScreen(t *testing.T) {
 		if allocs := testing.AllocsPerRun(50, tc.fn); allocs != 0 {
 			t.Errorf("%s on 80x140 CJK screen: allocs = %v, want 0", tc.name, allocs)
 		}
+	}
+}
+
+func TestComposerClaudeInputBoxOpenAndIndentedRows(t *testing.T) {
+	t.Parallel()
+	rule := "────────────────────────────────────────────────────────────────────────────────"
+	dashed := strings.Repeat("╌", 80)
+
+	deepDraft := []string{rule, "❯ line 1"}
+	for i := 2; i <= 16; i++ {
+		deepDraft = append(deepDraft, fmt.Sprintf("  line %d", i))
+	}
+	deepDraft = append(deepDraft, rule, "  ⏵⏵ auto mode on")
+
+	tooDeepDraft := []string{rule, "❯ line 1"}
+	for i := 2; i <= 33; i++ {
+		tooDeepDraft = append(tooDeepDraft, fmt.Sprintf("  line %d", i))
+	}
+	tooDeepDraft = append(tooDeepDraft, rule)
+
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		want  bool
+	}{
+		{"empty boxed prompt with footer", []string{rule, "❯ ", rule, "  ⏵⏵ auto mode on"}, true},
+		{"NBSP and box-drawing continuation rows", []string{rule, "❯ first line", "  wrapped nbsp", "│ bordered row", "┃ heavy row", rule, "  footer"}, true},
+		{"over 10 wrapped rows", deepDraft, true},
+		{"rounded box borders", []string{"╭────────────────────╮", "❯ draft", "  more", "╰────────────────────╯", "  status"}, true},
+		{"six non-blank footer rows allowed", []string{rule, "❯ draft", rule, "f1", "f2", "f3", "f4", "f5", "f6"}, true},
+		{"more than six statusLine/workflow footer rows allowed", []string{rule, "❯ draft", rule, "  ⏸ manual mode on · esc to interrupt", "  statusLine 1", "  statusLine 2", "  statusLine 3", "  statusLine 4", "  statusLine 5", "  ○ wf 1/3 · 2m10s"}, true},
+		{"draft quoting esc to interrupt or do you want to inside box allowed", []string{rule, "❯ quote:", "  Do you want to proceed?", "  esc to interrupt", rule, "  status"}, true},
+		{"empty lines", nil, false},
+		{"dialog shown", []string{rule, "❯ 1. Yes", "  2. No", "Enter to confirm or Esc to cancel", rule}, false},
+		{"permission prompt shown", []string{rule, "Do you want to proceed?", "❯ 1. Yes", "  2. No", rule}, false},
+		{"dashed dialog border rejected", []string{dashed, "❯ draft", "  more", dashed}, false},
+		{"unindented non-draft row inside box rejected", []string{rule, "❯ first line", "not indented", rule}, false},
+		{"prompt scrolled above transcript output rejected", []string{rule, "❯ old", rule, "● Done.", "  next"}, false},
+		{"prompt above claude tool transcript bullet rejected", []string{rule, "❯ old", rule, "  ⏺ Read(file.go)", "  ⎿  42 lines"}, false},
+		{"prompt above nested border rejected", []string{rule, "❯ old", rule, "  footer", rule}, false},
+		{"prompt above dashed border rejected", []string{rule, "❯ old", rule, dashed}, false},
+		{"prompt above modal overlay hint rejected", []string{rule, "❯ old", rule, "  Enter to select · Esc to close"}, false},
+		{"prompt above vim normal mode rejected", []string{rule, "❯ old", rule, "  -- NORMAL --"}, false},
+		{"no borders rejected", []string{"❯ draft", "  more"}, false},
+		{"missing closing border rejected", []string{rule, "❯ draft", "  more"}, false},
+		{"box deeper than 30 rows rejected", tooDeepDraft, false},
+	} {
+		if got := ClaudeInputBoxOpen(tc.lines); got != tc.want {
+			t.Errorf("ClaudeInputBoxOpen(%s): got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// ClaudeInputBoxEmpty accepts only an empty single-row closed box.
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		want  bool
+	}{
+		{"empty space prompt", []string{rule, "❯ ", rule, "  status"}, true},
+		{"empty nbsp prompt", []string{rule, "❯ ", rule, "  status"}, true},
+		{"single-line draft rejected", []string{rule, "❯ hello", rule, "  status"}, false},
+		{"multi-line blank Shift+Enter draft rejected", []string{rule, "❯ ", "  ", rule, "  status"}, false},
+		{"dialog rejected", []string{rule, "❯ 1. Yes", "  2. No", "Esc to cancel", rule}, false},
+	} {
+		if got := ClaudeInputBoxEmpty(tc.lines); got != tc.want {
+			t.Errorf("ClaudeInputBoxEmpty(%s): got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// DialogShown skips dialog phrases quoted inside a proven closed box,
+	// while still detecting unboxed dialogs and dialogs below a closed box.
+	if DialogShown("claude", []string{rule, "❯ please check:", "  Do you want to proceed?", "  Enter to confirm or Esc to cancel", rule, "  status"}) {
+		t.Fatal("DialogShown(claude) false-triggered on closed boxed draft quoting dialog text")
+	}
+	if !DialogShown("claude", []string{rule, "❯ please check", rule, "Do you want to proceed?"}) {
+		t.Fatal("DialogShown(claude) missed dialog below closed box")
+	}
+	if DialogShown("codex", []string{rule, "› check this:", "  Do you want to proceed?", rule, "  ? for shortcuts"}) {
+		t.Fatal("DialogShown(codex) false-triggered on closed boxed draft quoting dialog text")
+	}
+
+	// CodexInputBoxOpen supports both boxed and borderless Codex composers while
+	// rejecting running status, slash menus, and echoed tool output.
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		want  bool
+	}{
+		{"boxed draft", []string{rule, "› line 1", "  line 2", rule, "  ? for shortcuts"}, true},
+		{"borderless empty with shortcuts", []string{"", "› Ask Codex to do anything", "", "  ? for shortcuts"}, true},
+		{"borderless multi-paragraph with model footer", []string{"› para 1", "", "  para 2", "", "  gpt-5.1-codex-mini default · 92% left"}, true},
+		{"borderless with interrupt footer below", []string{"› draft", "  ? for shortcuts", "  esc to interrupt"}, true},
+		{"working status rejected", []string{"", "› ", "  working…"}, false},
+		{"slash menu inside rejected", []string{"› /mod", "  /model  Choose model", "  ? for shortcuts"}, false},
+		{"slash menu below footer rejected", []string{"› /mod", "  ? for shortcuts", "  /model  Choose model"}, false},
+		{"echoed bullet output below footer rejected", []string{"› run", "  ? for shortcuts", "  • Ran go test"}, false},
+		{"non-footer status below footer rejected", []string{"› run", "  ? for shortcuts", "  working…"}, false},
+		{"modal hint below footer rejected", []string{"› run", "  ? for shortcuts", "  Tab/Arrow keys to navigate"}, false},
+		{"dialog rejected", []string{"› run", "› 1. Yes", "Press enter to confirm or esc to cancel"}, false},
+	} {
+		if got := CodexInputBoxOpen(tc.lines); got != tc.want {
+			t.Errorf("CodexInputBoxOpen(%s): got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// ComposerInBox accepts NBSP / │ / ┃ continuation rows, >10 wrapped rows,
+	// and quoted dialog/interrupt text inside closed boxes for claude, as well
+	// as boxed codex drafts and multi-paragraph codex pastes above model footers.
+	if !ComposerInBox("claude", []string{rule, "❯ first", "  second", "│ third", rule}, 6, 3) {
+		t.Fatal("ComposerInBox(claude) rejected NBSP / │ continuation rows")
+	}
+	if !ComposerInBox("claude", []string{rule, "❯ quote", "  esc to interrupt", "  do you want to", rule}, 6, 2) {
+		t.Fatal("ComposerInBox(claude) rejected draft quoting busy/dialog text inside box")
+	}
+	if !ComposerInBox("claude", deepDraft, 6, 15) {
+		t.Fatal("ComposerInBox(claude) rejected 15-row wrapped draft")
+	}
+	if !ComposerInBox("codex", []string{"› first", "  second", "", "  ? for shortcuts"}, 6, 1) {
+		t.Fatal("ComposerInBox(codex) rejected NBSP continuation row")
+	}
+	if !ComposerInBox("codex", []string{rule, "› para 1", "", "  esc to interrupt", rule}, 6, 3) {
+		t.Fatal("ComposerInBox(codex) rejected boxed draft")
+	}
+	if !ComposerInBox("codex", []string{"› para 1", "", "  para 2", "", "  gpt-5.1-codex-mini default"}, 6, 2) {
+		t.Fatal("ComposerInBox(codex) rejected multi-paragraph draft with interior blank line above model footer")
 	}
 }

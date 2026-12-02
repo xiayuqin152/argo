@@ -66,6 +66,7 @@ type fileData struct {
 
 type snapshot struct {
 	files    []*fileData // sorted by path
+	goMods   []*fileData // LangGoMod files, sorted by path
 	symbols  int
 	estBytes uint64
 }
@@ -144,15 +145,22 @@ func (x *rootIndex) setState(s State, err error) {
 // publish builds a new snapshot from the file map. Caller holds opMu.
 func (x *rootIndex) publish() {
 	files := make([]*fileData, 0, len(x.files))
+	var goMods []*fileData
 	n := 0
 	var est uint64
 	for _, f := range x.files {
 		files = append(files, f)
+		if f.lang == LangGoMod {
+			goMods = append(goMods, f)
+		}
 		n += len(f.syms)
 		est += uint64(len(f.path)) + fileEstimateBytes + f.symBytes
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
-	x.snap.Store(&snapshot{files: files, symbols: n, estBytes: est})
+	if len(goMods) > 1 {
+		sort.Slice(goMods, func(i, j int) bool { return goMods[i].path < goMods[j].path })
+	}
+	x.snap.Store(&snapshot{files: files, goMods: goMods, symbols: n, estBytes: est})
 }
 
 type syncJob struct {

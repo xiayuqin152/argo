@@ -929,9 +929,26 @@ func (s *Server) releaseAgent(req Request, peer peercred.Process) Response {
 	t.meta.Command = argv
 	t.loginShell = true
 	t.inputHandoff++ // cancel the unwritten remainder of every in-flight input
+	auto := ""
+	if len(argv) > 0 {
+		auto = cleanTitle(filepath.Base(argv[0]))
+	}
+	t.autoTitle = auto
+	titleChanged := false
+	if !t.pinned && auto != "" {
+		titleChanged = t.meta.Title != auto
+		t.meta.Title = auto
+		t.titleSig = titleSignature(auto)
+	}
+	releasedTitle := t.meta.Title
+	releasedPinned := t.pinned
+	releasedCmd := append([]string(nil), argv...)
 	t.mu.Unlock()
 	t.inputMu.Unlock()
 	sess.OnReleaseAgent()
+	if titleChanged {
+		go sess.OnRename(releasedTitle)
+	}
 	if t.trust != nil {
 		t.trust.close()
 	}
@@ -941,6 +958,23 @@ func (s *Server) releaseAgent(req Request, peer peercred.Process) Response {
 	if err := s.flushPersist(); err != nil {
 		return errResponse(fmt.Errorf("保存 Agent 退出后的 shell 状态失败：%w", err))
 	}
+	pinned := releasedPinned
+	ev := Event{
+		Type:    "agent-released",
+		ID:      t.meta.ID,
+		Title:   releasedTitle,
+		Pinned:  &pinned,
+		Command: releasedCmd,
+	}
+	t.mu.Lock()
+	if t.meta.Alive {
+		t.queueLocked(ev)
+		if titleChanged {
+			t.queueLocked(Event{Type: "title", Title: releasedTitle})
+		}
+	}
+	t.mu.Unlock()
+	s.publish(ev)
 	return Response{OK: true, Command: command, Env: env}
 }
 
@@ -982,7 +1016,9 @@ func (s *Server) remove(t *terminal) {
 func (s *Server) publish(ev Event) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.changedLocked() // created, removed, title, exit
+	if ev.Type != "command_failed" && ev.Type != "agent-released" {
+		s.changedLocked() // created, removed, title, exit
+	}
 	for ch := range s.subs {
 		select {
 		case ch <- ev:
@@ -1087,6 +1123,7 @@ type terminal struct {
 	viewer       *viewerLaunch // ephemeral; never restored into an existing CLI
 	cwdCache     cwdCache
 	cwd          cwdLookup // foreground-directory lookup; zero value = platform defaults
+	screenState  terminalScreen
 }
 
 var (
@@ -1247,6 +1284,7 @@ func (t *terminal) readLoop() {
 	sess := t.session()
 	if sess == nil {
 		t.finishOutput(os.ErrClosed)
+		t.releaseScreenEmulator()
 		return
 	}
 	buf := make([]byte, frameMax)
@@ -1307,12 +1345,13 @@ func (t *terminal) readLoop() {
 			}
 			if changed {
 				t.server.publish(Event{Type: "title", ID: t.meta.ID, Title: title})
-			} else if cdDone {
+			} else if cdDone && !t.meta.External {
 				t.server.changed()
 			}
 		}
 		if err != nil {
 			t.finishOutput(err)
+			t.releaseScreenEmulator()
 			return
 		}
 	}
@@ -1496,6 +1535,7 @@ func (t *terminal) close() {
 	}
 	t.cond.Broadcast()
 	t.mu.Unlock()
+	t.resetScreen()
 }
 
 // closeGrace bounds how long a removed terminal's clients keep the stream.
@@ -1584,7 +1624,7 @@ func (t *terminal) writeInput(data []byte, user bool, check func() error) error 
 func (t *terminal) writeInputAt(data []byte, user bool, handoff uint64, check func() error) error {
 	sess := t.session()
 	if sess == nil {
-		return os.ErrClosed
+		return errTerminalExited
 	}
 	return sess.WriteInput(t, data, user, handoff, check)
 }

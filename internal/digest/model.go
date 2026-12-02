@@ -325,19 +325,27 @@ func (r Report) Empty() bool {
 			return false
 		}
 	}
-	for _, w := range r.Workspaces {
-		if len(w.Races) > 0 || len(w.Schedules) > 0 || len(w.Requirements) > 0 {
-			return false
-		}
-		for _, a := range append(append([]Agent{}, w.Agents...), w.Tasks...) {
+	hasChange := func(list []Agent) bool {
+		for i := range list {
+			a := &list[i]
 			switch {
 			case len(a.Effects) > 0: // a push or a delete is a change (FT4-05)
-				return false
+				return true
 			case a.State == StateOpen:
 			case a.State == StateRunning && a.Started.Before(r.From):
 			default:
-				return false
+				return true
 			}
+		}
+		return false
+	}
+	for i := range r.Workspaces {
+		w := &r.Workspaces[i]
+		if len(w.Races) > 0 || len(w.Schedules) > 0 || len(w.Requirements) > 0 {
+			return false
+		}
+		if hasChange(w.Agents) || hasChange(w.Tasks) {
+			return false
 		}
 	}
 	return true
@@ -345,19 +353,23 @@ func (r Report) Empty() bool {
 
 // Counts summarizes a workspace for compact headings.
 func (w WorkspaceReport) Counts() (waiting, idle, problems, running, done int) {
-	for _, a := range append(append([]Agent{}, w.Agents...), w.Tasks...) {
-		switch a.State {
-		case StateWaiting:
-			waiting++
-		case StateIdle:
-			idle++
-		case StateError, StateStuck:
-			problems++
-		case StateRunning:
-			running++
-		case StateDone:
-			done++
+	count := func(list []Agent) {
+		for i := range list {
+			switch list[i].State {
+			case StateWaiting:
+				waiting++
+			case StateIdle:
+				idle++
+			case StateError, StateStuck:
+				problems++
+			case StateRunning:
+				running++
+			case StateDone:
+				done++
+			}
 		}
 	}
+	count(w.Agents)
+	count(w.Tasks)
 	return
 }

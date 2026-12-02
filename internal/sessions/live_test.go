@@ -1396,3 +1396,73 @@ func TestLivePreservesCancelledContextError(t *testing.T) {
 		}
 	}
 }
+
+func TestIndexLiveSessionsRegistryAndAgentTrees(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	claudeHome := filepath.Join(home, ".claude")
+	altClaude := filepath.Join(t.TempDir(), ".claude-alt")
+	ix.AddHome("claude", altClaude)
+	codexCustom := filepath.Join(t.TempDir(), ".codex-custom")
+	ix.AddHome("codex", codexCustom)
+
+	const (
+		sidReg    = "55555555-0000-4000-8000-000000000001"
+		sidStale  = "55555555-0000-4000-8000-000000000002"
+		sidAlt    = "55555555-0000-4000-8000-000000000003"
+		sidCodex  = "019a5f00-0000-7000-8000-000000000055"
+		sidCodex2 = "019a5f00-0000-7000-8000-000000000056"
+	)
+
+	// Step A: Claude registries (valid live + mismatched ProcStart + dead PID).
+	register(t, claudeHome, 201, map[string]any{"sessionId": sidReg, "procStart": "s201"})
+	register(t, claudeHome, 202, map[string]any{"sessionId": sidStale, "procStart": "old-start"})
+	register(t, claudeHome, 203, map[string]any{"sessionId": sidStale, "procStart": "s203"})
+	register(t, altClaude, 204, map[string]any{"sessionId": sidAlt, "procStart": "s204"})
+
+	fakeProcesses(t,
+		procid.Info{PID: 201, PPID: 1, PGID: 201, Name: "claude", Start: "s201"},
+		procid.Info{PID: 202, PPID: 1, PGID: 202, Name: "claude", Start: "new-start"},
+		procid.Info{PID: 204, PPID: 1, PGID: 204, Name: "claude", Start: "s204"},
+		procid.Info{PID: 205, PPID: 1, PGID: 205, Name: "codex", Argv: []string{"codex"}, Start: "s205"},
+		procid.Info{PID: 206, PPID: 1, PGID: 206, Name: "codex", Argv: []string{"codex"}, Start: "s206"},
+	)
+
+	rollout := filepath.Join(home, ".codex", "sessions", "2026", "11", "05", "rollout-"+sidCodex+".jsonl")
+	oldBind := bindSession
+	oldEnv := processEnv
+	t.Cleanup(func() { bindSession = oldBind; processEnv = oldEnv })
+	bindSession = func(engine string, procs []providers.ForegroundProcess) (providers.ManualSession, bool) {
+		if len(procs) != 1 {
+			return providers.ManualSession{}, false
+		}
+		switch procs[0].PID {
+		case 205:
+			return providers.ManualSession{Engine: "codex", ID: sidCodex, Transcript: rollout, Binding: "process-fd"}, true
+		case 206:
+			return providers.ManualSession{Engine: "codex", ID: sidCodex2, Binding: "argv-session"}, true
+		}
+		return providers.ManualSession{}, false
+	}
+	processEnv = func(pid int, start string, keys ...string) (map[string]string, bool) {
+		if pid == 206 && start == "s206" {
+			return map[string]string{"CODEX_HOME": codexCustom}, true
+		}
+		return nil, false
+	}
+
+	got := ix.LiveSessions()
+	want := []LiveSession{
+		{Engine: "claude", ID: sidReg, Home: claudeHome},
+		{Engine: "claude", ID: sidAlt, Home: altClaude},
+		{Engine: "codex", ID: sidCodex, Home: filepath.Join(home, ".codex")},
+		{Engine: "codex", ID: sidCodex2, Home: codexCustom},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("LiveSessions() = %+v, want %+v", got, want)
+	}
+	for _, w := range want {
+		if !slices.Contains(got, w) {
+			t.Errorf("LiveSessions() missing %+v in %+v", w, got)
+		}
+	}
+}

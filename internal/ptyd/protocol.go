@@ -361,17 +361,19 @@ type Geometry struct {
 }
 
 type Event struct {
-	Viewer *ViewerReady `json:"viewer,omitempty"` // current snapshot's proof
-	At     time.Time    `json:"at,omitzero"`      // viewer-started: actual cmd.Start succeeded
-	Type   string       `json:"type"`
-	ID     string       `json:"id,omitempty"`
-	Title  string       `json:"title,omitempty"`
-	Source string       `json:"source,omitempty"`
-	Code   *int         `json:"code,omitempty"`
-	User   *bool        `json:"user,omitempty"` // attach input-origin: ordinary user/model input
-	Cols   int          `json:"cols,omitempty"`
-	Rows   int          `json:"rows,omitempty"`
-	N      int          `json:"n,omitempty"` // ack
+	Viewer  *ViewerReady `json:"viewer,omitempty"` // current snapshot's proof
+	At      time.Time    `json:"at,omitzero"`      // viewer-started: actual cmd.Start succeeded
+	Type    string       `json:"type"`
+	ID      string       `json:"id,omitempty"`
+	Title   string       `json:"title,omitempty"`
+	Pinned  *bool        `json:"pinned,omitempty"`
+	Command []string     `json:"command,omitempty"`
+	Source  string       `json:"source,omitempty"`
+	Code    *int         `json:"code,omitempty"`
+	User    *bool        `json:"user,omitempty"` // attach input-origin: ordinary user/model input
+	Cols    int          `json:"cols,omitempty"`
+	Rows    int          `json:"rows,omitempty"`
+	N       int          `json:"n,omitempty"` // ack
 
 	// snapshot and gap
 	Modes   map[string]bool `json:"modes,omitempty"`

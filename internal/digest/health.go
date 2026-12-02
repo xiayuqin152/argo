@@ -52,7 +52,7 @@ func (s *Service) RetryHealth(key string) error {
 		// is settled the way the scheduler settles it.
 		s.mu.Lock()
 		s.state.LastOK, s.state.LastError, s.state.LastResults = true, "", nil
-		err = s.persistLocked()
+		err = s.persistStateLocked()
 		s.mu.Unlock()
 		s.healthChanged()
 		return err

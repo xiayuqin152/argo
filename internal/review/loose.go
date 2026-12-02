@@ -88,7 +88,7 @@ func looseFiles(ctx context.Context, ws workspace.Workspace, run string) (LooseF
 		if !ok {
 			at = info.ModTime()
 		}
-		if covers(mine, at) {
+		if coversMerged(mine, at) {
 			cands = append(cands, LooseFile{Name: e.Name(), Size: info.Size(), At: at.UTC()})
 		}
 	}
@@ -97,7 +97,7 @@ func looseFiles(ctx context.Context, ws workspace.Workspace, run string) (LooseF
 	}
 	others, edited := othersAround(m, dir, now)
 	for _, f := range cands {
-		if !covers(others, f.At) && !edited[f.Name] {
+		if !coversMerged(others, f.At) && !edited[f.Name] {
 			out.Files = append(out.Files, f)
 		}
 	}
@@ -130,7 +130,7 @@ func othersAround(m model.Manifest, dir string, now time.Time) ([]span, map[stri
 			}
 		}
 	}
-	return out, edited
+	return mergeSpans(out), edited
 }
 
 func (s *Service) httpLoose(w http.ResponseWriter, r *http.Request) {

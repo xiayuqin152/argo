@@ -470,3 +470,125 @@ func TestScheduleWeekdaysSkipsTheWeekend(t *testing.T) {
 		t.Fatalf("unknown days: %v", err)
 	}
 }
+
+func TestScheduleFortyDayMissedCatchUpFlushesBeforeSendAndLeavesConfigUntouched(t *testing.T) {
+	startPlan := at(t, "2026-10-01T19:00:00+08:00")
+	now := at(t, "2026-11-10T20:00:00+08:00") // 40+ missed slots, past grace
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "digest.json")
+	statePath := filepath.Join(dir, "state.json")
+	if err := configKind.Write(cfgPath, Config{Version: 1, Enabled: true, Time: "19:00", Targets: []string{"t1"}, OnlyWhenContent: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stateKind.Write(statePath, ScheduleState{Version: 1, NextPlan: timePtr(startPlan)}); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(cfgPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	cfgBefore, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	send := &fakeSender{}
+	svc, err := New(Options{
+		ConfigFile: cfgPath, StateFile: statePath,
+		Now: func() time.Time { return now }, Loc: loc(t),
+		Build: contentBuilder, Send: send,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.tick(now, true)
+	if send.count() != 0 {
+		t.Fatalf("startup missed catch-up sent %d times", send.count())
+	}
+	st, err := readState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Missed) != maxMissedNotes {
+		t.Fatalf("missed count = %d, want %d", len(st.Missed), maxMissedNotes)
+	}
+	if st.NextPlan == nil || !st.NextPlan.Equal(at(t, "2026-11-11T19:00:00+08:00")) {
+		t.Fatalf("nextPlan = %v, want 2026-11-11T19:00:00+08:00", st.NextPlan)
+	}
+	cfgAfter, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(cfgBefore, cfgAfter) || !cfgAfter.ModTime().Equal(oldTime) {
+		t.Fatalf("tick rewrote config file: same=%v mtime=%v want %v", os.SameFile(cfgBefore, cfgAfter), cfgAfter.ModTime(), oldTime)
+	}
+
+	// Verify durability before sending an in-grace slot following 40 missed days:
+	// missed state must already be persisted on disk when Build runs.
+	if err := stateKind.Write(statePath, ScheduleState{Version: 1, NextPlan: timePtr(startPlan)}); err != nil {
+		t.Fatal(err)
+	}
+	inGraceNow := at(t, "2026-11-10T19:05:00+08:00")
+	var persistedMissedBeforeBuild int
+	svc2, err := New(Options{
+		ConfigFile: cfgPath, StateFile: statePath,
+		Now: func() time.Time { return inGraceNow }, Loc: loc(t),
+		Build: func(w Window, ws string, b map[string]string) (Report, error) {
+			diskState, err := readState(statePath)
+			if err != nil {
+				t.Errorf("readState during Build: %v", err)
+			}
+			persistedMissedBeforeBuild = len(diskState.Missed)
+			return contentBuilder(w, ws, b)
+		},
+		Send: send,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc2.Tick(inGraceNow)
+	if send.count() != 1 {
+		t.Fatalf("in-grace send count = %d, want 1", send.count())
+	}
+	if persistedMissedBeforeBuild != maxMissedNotes {
+		t.Fatalf("missed flushed before Build = %d, want %d", persistedMissedBeforeBuild, maxMissedNotes)
+	}
+}
+
+func TestSendNowAndRelocateLeaveConfigFileUntouched(t *testing.T) {
+	now := at(t, "2026-11-02T18:00:00+08:00")
+	send := &fakeSender{}
+	svc := newTestService(t, &now, contentBuilder, send)
+	enable(t, svc, now)
+
+	oldTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(svc.opts.ConfigFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(svc.opts.ConfigFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w := Window{From: at(t, "2026-11-02T00:00:00+08:00"), To: now, Loc: loc(t)}
+	resp, err := svc.SendNow([]string{"t1"}, w, "")
+	if err != nil || send.count() != 1 || resp.Markdown != send.calls[0][1] {
+		t.Fatalf("SendNow err=%v sends=%d", err, send.count())
+	}
+	afterSend, err := os.Stat(svc.opts.ConfigFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, afterSend) || !afterSend.ModTime().Equal(oldTime) {
+		t.Fatalf("SendNow rewrote config file: same=%v mtime=%v want %v", os.SameFile(before, afterSend), afterSend.ModTime(), oldTime)
+	}
+
+	svc.Relocate()
+	afterRelocate, err := os.Stat(svc.opts.ConfigFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, afterRelocate) || !afterRelocate.ModTime().Equal(oldTime) {
+		t.Fatalf("Relocate rewrote config file: same=%v mtime=%v want %v", os.SameFile(before, afterRelocate), afterRelocate.ModTime(), oldTime)
+	}
+}

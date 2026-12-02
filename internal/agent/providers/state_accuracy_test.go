@@ -297,4 +297,30 @@ func TestClaudeIdlePromptEndsATurnWithNoReply(t *testing.T) {
 	if a, _ := managedClaude(t, m, base.Add(2*time.Minute), append(records, claudeRec("assistant", ts(5*time.Second), object{"role": "assistant", "content": []any{object{"type": "text", "text": "API Error: 503"}}}, object{"isApiErrorMessage": true}))...); a.Status != model.Failed {
 		t.Fatalf("idle_prompt after an error → %s, want error", a.Status)
 	}
+	// A pending PermissionRequest (even without PreToolUse) or Elicitation must
+	// stay Waiting when idle_prompt fires 60s later.
+	perm := HookEvent{Received: base.Add(2 * time.Second), Event: "PermissionRequest", SessionID: "root", Tool: "Bash", Message: "要执行：rm -rf tmp"}
+	writeHookEvents(t, m, prompt, perm, idle)
+	if a, r := managedClaude(t, m, base.Add(2*time.Minute), records...); r.State != state.Waiting || a.Ask == nil || a.Ask.Kind != "permission" {
+		t.Fatalf("idle_prompt dropped pending PermissionRequest: status=%s ask=%+v state=%+v", a.Status, a.Ask, r)
+	}
+	elicit := HookEvent{Received: base.Add(2 * time.Second), Event: "Elicitation", SessionID: "root", MCPServer: "db", Message: "Provide token"}
+	writeHookEvents(t, m, prompt, elicit, idle)
+	if a, r := managedClaude(t, m, base.Add(2*time.Minute), records...); r.State != state.Waiting || a.Ask == nil || a.Ask.Text != "Provide token" {
+		t.Fatalf("idle_prompt dropped pending Elicitation: status=%s ask=%+v state=%+v", a.Status, a.Ask, r)
+	}
+	// A live side permission queued in perms[""] while AskUserQuestion was open
+	// must survive idle_prompt after AskUserQuestion finishes.
+	askPre := HookEvent{Received: base.Add(time.Second), Event: "PreToolUse", SessionID: "root", Tool: "AskUserQuestion", ToolUseID: "q1", Message: "Which option?"}
+	askPost := HookEvent{Received: base.Add(3 * time.Second), Event: "PostToolUse", SessionID: "root", Tool: "AskUserQuestion", ToolUseID: "q1"}
+	workerPerm := HookEvent{Received: base.Add(2 * time.Second), Event: "Notification", SessionID: "root", NotificationType: "worker_permission_prompt", Message: "Worker needs Bash"}
+	writeHookEvents(t, m, prompt, askPre, workerPerm, askPost, idle)
+	if a, r := managedClaude(t, m, base.Add(2*time.Minute), records...); r.State != state.Waiting || a.Ask == nil || a.Ask.Kind != "permission" || a.Ask.Text != "Worker needs Bash" {
+		t.Fatalf("idle_prompt dropped live side worker_permission_prompt: status=%s ask=%+v state=%+v", a.Status, a.Ask, r)
+	}
+	sidePermReq := HookEvent{Received: base.Add(2 * time.Second), Event: "PermissionRequest", SessionID: "root", Tool: "Bash", ToolUseID: "b2", Message: "要执行：make test"}
+	writeHookEvents(t, m, prompt, askPre, sidePermReq, askPost, idle)
+	if a, r := managedClaude(t, m, base.Add(2*time.Minute), records...); r.State != state.Waiting || a.Ask == nil || a.Ask.Kind != "permission" || a.Ask.Text != "要执行：make test" {
+		t.Fatalf("idle_prompt dropped live side PermissionRequest: status=%s ask=%+v state=%+v", a.Status, a.Ask, r)
+	}
 }

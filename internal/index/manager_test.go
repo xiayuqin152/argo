@@ -1310,3 +1310,373 @@ func TestCloseConcurrentDirtyRoots(t *testing.T) {
 		}
 	}
 }
+
+func TestLineAtParity(t *testing.T) {
+	inputs := []string{
+		"",
+		"\n",
+		"\n\n",
+		"single",
+		"single\n",
+		"a\nb\nc",
+		"a\nb\nc\n",
+		"first\r\nsecond\r\n",
+		"line1\n\nline3\n",
+	}
+	for _, s := range inputs {
+		b := []byte(s)
+		ls, starts := lines(b)
+		if _, _, ok := lineAt(b, 0); ok {
+			t.Errorf("lineAt(%q, 0) = ok, want false", s)
+		}
+		if _, _, ok := lineAt(b, -1); ok {
+			t.Errorf("lineAt(%q, -1) = ok, want false", s)
+		}
+		for i := range ls {
+			got, off, ok := lineAt(b, i+1)
+			if !ok || !bytes.Equal(got, ls[i]) || off != starts[i] {
+				t.Errorf("lineAt(%q, %d) = (%q, %d, %v), want (%q, %d, true)", s, i+1, got, off, ok, ls[i], starts[i])
+			}
+		}
+		if _, _, ok := lineAt(b, len(ls)+1); ok {
+			t.Errorf("lineAt(%q, %d) = ok, want false", s, len(ls)+1)
+		}
+	}
+}
+
+func TestCommonDirsParity(t *testing.T) {
+	ref := func(a, b string) int {
+		as := strings.Split(a, string(filepath.Separator))
+		bs := strings.Split(b, string(filepath.Separator))
+		n := 0
+		for n < len(as) && n < len(bs) && as[n] == bs[n] {
+			n++
+		}
+		return n
+	}
+	sep := string(filepath.Separator)
+	paths := []string{
+		"",
+		sep,
+		sep + "a",
+		sep + "a" + sep,
+		sep + "a" + sep + "b",
+		sep + "a" + sep + "bc",
+		sep + "a" + sep + "b" + sep + "c",
+		sep + "x" + sep + "b",
+		"a",
+		"a" + sep + "b",
+	}
+	for _, a := range paths {
+		for _, b := range paths {
+			if got, want := commonDirs(a, b), ref(a, b); got != want {
+				t.Errorf("commonDirs(%q, %q) = %d, want %d", a, b, got, want)
+			}
+		}
+	}
+}
+
+func TestLastContainerSegmentParity(t *testing.T) {
+	ref := func(s string) string {
+		return lastSegment(strings.ReplaceAll(s, ".", "::"))
+	}
+	// Exhaustive check over all strings of length 0..6 from {'.', ':', 'a'}.
+	const alpha = ".:a"
+	var walk func(buf []byte, maxLen int)
+	walk = func(buf []byte, maxLen int) {
+		s := string(buf)
+		if got, want := lastContainerSegment(s), ref(s); got != want {
+			t.Fatalf("lastContainerSegment(%q) = %q, want %q", s, got, want)
+		}
+		if len(buf) == maxLen {
+			return
+		}
+		for i := 0; i < len(alpha); i++ {
+			walk(append(buf, alpha[i]), maxLen)
+		}
+	}
+	walk(make([]byte, 0, 6), 6)
+	for _, s := range []string{"A::B::C", "pkg.Type", "a.:b", ".:", "a::b.c", "plain", "ns:single"} {
+		if got, want := lastContainerSegment(s), ref(s); got != want {
+			t.Errorf("lastContainerSegment(%q) = %q, want %q", s, got, want)
+		}
+	}
+}
+
+func TestNameLikeNormParity(t *testing.T) {
+	ref := func(recv, typ string) bool {
+		norm := func(s string) string {
+			s = strings.TrimPrefix(s, "m_")
+			return strings.ToLower(strings.ReplaceAll(s, "_", ""))
+		}
+		r, ty := norm(recv), norm(typ)
+		if len(r) < 3 || len(ty) < 3 {
+			return false
+		}
+		return r == ty || strings.HasSuffix(r, ty) || strings.HasSuffix(ty, r)
+	}
+	cases := [][2]string{
+		{"creative_meta_operator_", "CreativeMetaOperator"},
+		{"m_handler", "RequestHandler"},
+		{"M_handler", "Handler"},
+		{"m_ab", "ab"},
+		{"m_abc", "ABC"},
+		{"abc", "m_abc"},
+		{"abc", "M_abc"},
+		{"ab_", "abc"},
+		{"a_b", "a_b"},
+		{"foo", "bar_foo"},
+		{"my_very_long_receiver_" + strings.Repeat("x", 150), "VeryLongReceiver" + strings.Repeat("X", 150)},
+		// Non-ASCII cases including 2-byte UTF-8 İ (U+0130) whose ToLower is 3 bytes (i̇).
+		{"i̇", "İ"},
+		{"m_café", "Café"},
+		{"M_CAFÉ", "m_café"},
+		{"café_srv", "Srv"},
+		{"srv", "café_srv"},
+		{"αβ", "αβ"},
+	}
+	for _, tc := range cases {
+		want := ref(tc[0], tc[1])
+		got := nameLikeNorm(normName(tc[0]), tc[1])
+		if got != want {
+			t.Errorf("nameLikeNorm(norm(%q), %q) = %v, want %v", tc[0], tc[1], got, want)
+		}
+		if got2 := nameLike(tc[0], tc[1]); got2 != want {
+			t.Errorf("nameLike(%q, %q) = %v, want %v", tc[0], tc[1], got2, want)
+		}
+	}
+}
+
+func TestGoDirMatchesParity(t *testing.T) {
+	ref := func(mods []goModule, ri int, dir, imp string) bool {
+		if i := strings.LastIndex("/"+dir+"/", "/vendor/"); i >= 0 {
+			v := ("/" + dir + "/")[i+len("/vendor/"):]
+			if strings.TrimSuffix(v, "/") == imp {
+				return true
+			}
+		}
+		for _, m := range mods {
+			if m.root != ri {
+				continue
+			}
+			if m.dir != "." && dir != m.dir && !strings.HasPrefix(dir, m.dir+"/") {
+				continue
+			}
+			rel := dir
+			if m.dir != "." {
+				rel = strings.TrimPrefix(strings.TrimPrefix(dir, m.dir), "/")
+			} else if dir == "." {
+				rel = ""
+			}
+			full := m.path
+			if rel != "" {
+				full += "/" + rel
+			}
+			return full == imp
+		}
+		return dir == imp || strings.HasSuffix(imp, "/"+dir)
+	}
+	mods := []goModule{
+		{root: 0, dir: "tools/sub", path: "example.com/tools/sub"},
+		{root: 0, dir: "tools", path: "example.com/tools"},
+		{root: 0, dir: ".", path: "example.com/app"},
+		{root: 1, dir: ".", path: "example.com/other"},
+	}
+	dirs := []string{
+		".", "cmd", "tools", "tools/cmd", "tools/sub", "tools/sub/pkg", "tools2/cmd",
+		"vendor", "vendor/github.com/x/y", "a/vendor/b", "a/vendor/b/vendor", "vendor/a/vendor/b",
+		"github.com/x/y",
+	}
+	imps := []string{
+		"", "example.com/app", "example.com/app/cmd", "example.com/tools",
+		"example.com/tools/cmd", "example.com/tools/sub", "example.com/tools/sub/pkg",
+		"example.com/app/tools/cmd", "github.com/x/y", "b", "b/vendor", "example.com/other/cmd",
+		"foo/cmd",
+	}
+	for _, ri := range []int{-1, 0, 1, 2} {
+		for _, dir := range dirs {
+			for _, imp := range imps {
+				if got, want := goDirMatches(mods, ri, dir, imp), ref(mods, ri, dir, imp); got != want {
+					t.Errorf("goDirMatches(ri=%d, dir=%q, imp=%q) = %v, want %v", ri, dir, imp, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestGoModsInvalidation(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"go.mod":         "module example.com/v1\n",
+		"pkg/u.go":       "package pkg\nfunc Helper() {}\n",
+		"main.go":        "package main\n",
+		"sub/go.mod":     "module example.com/sub\n",
+		"sub/inner/i.go": "package inner\nfunc Helper() {}\n",
+	})
+	m := newTestManager(t, "")
+	build(t, m, root)
+
+	srcV1 := []byte("package main\nimport \"example.com/v1/pkg\"\nfunc main() { pkg.Helper() }\n")
+	srcV2 := []byte("package main\nimport \"example.com/v2/pkg\"\nfunc main() { pkg.Helper() }\n")
+	mainPath := filepath.Join(root, "main.go")
+
+	res, err := m.Definition(context.Background(), mainPath, srcV1, 3, 20, []string{root})
+	if err != nil || len(res) != 1 || res[0].Path != filepath.Join(root, "pkg/u.go") {
+		t.Fatalf("v1 before update: %+v %v", res, err)
+	}
+
+	// Update go.mod to a new module path and remove sub/go.mod.
+	writeFiles(t, root, map[string]string{
+		"go.mod": "module example.com/v2\n",
+	})
+	if err := os.Remove(filepath.Join(root, "sub/go.mod")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Update(root, []string{filepath.Join(root, "go.mod"), filepath.Join(root, "sub/go.mod")}); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, root)
+
+	r, _ := m.runner(root, false)
+	if got := len(r.idx.snap.Load().goMods); got != 1 {
+		t.Fatalf("goMods len = %d, want 1 after deleting sub/go.mod", got)
+	}
+	res, err = m.Definition(context.Background(), mainPath, srcV2, 3, 20, []string{root})
+	if err != nil || len(res) != 1 || res[0].Path != filepath.Join(root, "pkg/u.go") {
+		t.Fatalf("v2 after update: %+v %v", res, err)
+	}
+}
+
+func TestFindDefinitionsParallelTieBreakingAndGoFallback(t *testing.T) {
+	// Build a multi-chunk synthetic snapshot (> 4096 files and > 32K symbols) to
+	// exercise parallel workers, deterministic chunk merge order, and single-pass Go fallback.
+	const nFiles = 9000
+	files := make([]*fileData, 0, nFiles+2)
+	for i := 0; i < nFiles; i++ {
+		syms := make([]entry, 0, 6)
+		for j := 0; j < 5; j++ {
+			syms = append(syms, newEntry(fmt.Sprintf("Noise_%d_%d", i, j), "", KindFunction, j+1, 1))
+		}
+		if i%1000 == 0 {
+			// Two symbols on the same line/path would tie on all keys; also test across files.
+			syms = append(syms, newEntry("SharedTarget", "", KindFunction, 10, 1))
+			syms = append(syms, newEntry("SharedTarget", "Alpha", KindMethod, 10, 1))
+		}
+		files = append(files, &fileData{
+			path: fmt.Sprintf("d%02d/f%05d.go", i%10, i),
+			lang: LangGo,
+			syms: syms,
+		})
+	}
+	// Fallback package directory named "mystd" with no matching go.mod import.
+	files = append(files,
+		&fileData{
+			path: "vendor_like/mystd/a.go",
+			lang: LangGo,
+			syms: []entry{newEntry("FallbackFn", "", KindFunction, 5, 1), newEntry("FallbackFn", "T", KindMethod, 9, 1)},
+		},
+		&fileData{
+			path: "go.mod",
+			lang: LangGoMod,
+			syms: []entry{newEntry("example.com/big", "", KindModule, 1, 1)},
+		},
+	)
+	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
+	var goMods []*fileData
+	for _, f := range files {
+		if f.lang == LangGoMod {
+			goMods = append(goMods, f)
+		}
+	}
+	snap := &snapshot{files: files, goMods: goMods}
+	snaps := []rootSnap{{root: "/bigroot", snap: snap}}
+
+	// Non-Go-import parallel lookup: run multiple times and verify exact deterministic order
+	// including stable tie-breaking between symbols sharing path+line.
+	src := []byte("package main\nfunc caller() { SharedTarget() }\n")
+	want, err := findDefinitions(context.Background(), snaps, "/bigroot/caller.go", src, 2, 18)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(want) < 9 {
+		t.Fatalf("got %d matches, want >= 9", len(want))
+	}
+	for iter := 0; iter < 5; iter++ {
+		got, err := findDefinitions(context.Background(), snaps, "/bigroot/caller.go", src, 2, 18)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("iter %d len=%d, want %d", iter, len(got), len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("iter %d [%d] = %+v, want %+v", iter, i, got[i], want[i])
+			}
+		}
+	}
+
+	// Go import fallback across > 4096 files (multiple chunks), including when own file is in fallback dir.
+	fbSrc := []byte("package main\nimport \"example.org/ext/mystd\"\nfunc main() { mystd.FallbackFn() }\n")
+	fbRes, err := findDefinitions(context.Background(), snaps, "/bigroot/vendor_like/mystd/a.go", fbSrc, 3, 22)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fbRes) != 1 || fbRes[0].Path != "/bigroot/vendor_like/mystd/a.go" || fbRes[0].Line != 5 {
+		t.Fatalf("go fallback = %+v, want single package-level match at line 5", fbRes)
+	}
+
+	// Context cancellation before/during parallel scan returns ctx.Err().
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := findDefinitions(canceled, snaps, "/bigroot/caller.go", src, 2, 18); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled err = %v, want context.Canceled", err)
+	}
+}
+
+func BenchmarkFindDefinitions(b *testing.B) {
+	const nFiles = 10000
+	files := make([]*fileData, 0, nFiles+1)
+	for i := 0; i < nFiles; i++ {
+		syms := make([]entry, 10)
+		for j := 0; j < 10; j++ {
+			syms[j] = newEntry(fmt.Sprintf("Sym_%d_%d", i, j), "Holder", KindMethod, j+1, 1)
+		}
+		if i == nFiles/2 {
+			syms[0] = newEntry("TargetFunc", "", KindFunction, 12, 1)
+		}
+		files = append(files, &fileData{
+			path: fmt.Sprintf("pkg%03d/file%05d.go", i/50, i),
+			lang: LangGo,
+			syms: syms,
+		})
+	}
+	goMod := &fileData{
+		path: "go.mod",
+		lang: LangGoMod,
+		syms: []entry{newEntry("example.com/bench", "", KindModule, 1, 1)},
+	}
+	files = append(files, goMod)
+	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
+	snap := &snapshot{files: files, goMods: []*fileData{goMod}}
+	snaps := []rootSnap{{root: "/bench", snap: snap}}
+
+	b.Run("Unqualified", func(b *testing.B) {
+		src := []byte("package main\nfunc main() { TargetFunc() }\n")
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := findDefinitions(context.Background(), snaps, "/bench/main.go", src, 2, 16); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("GoImport", func(b *testing.B) {
+		src := []byte("package main\nimport \"example.com/bench/pkg100\"\nfunc main() { pkg100.TargetFunc() }\n")
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := findDefinitions(context.Background(), snaps, "/bench/main.go", src, 3, 24); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

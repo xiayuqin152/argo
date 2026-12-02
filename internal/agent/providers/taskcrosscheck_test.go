@@ -2,10 +2,13 @@ package providers
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"loom/internal/agent/model"
 )
 
 // claudeBash is one Bash call and its result in Claude stream-json.
@@ -301,5 +304,169 @@ func TestFinishTaskCrosschecksInItsWorkdir(t *testing.T) {
 	finishTask(&meta, nil)
 	if len(meta.Crosscheck) != 1 || meta.Crosscheck[0].Found != CrossFailed {
 		t.Fatalf("crosscheck %+v", meta.Crosscheck)
+	}
+}
+
+func TestCrosscheckDuplicateBackgroundID(t *testing.T) {
+	t.Parallel()
+	// First command with ID "dup" is background; a second non-background command
+	// with the same ID must NOT overwrite the -1 background sentinel.
+	var tools streamTools
+	tools.apply(object{
+		"type": "assistant",
+		"message": object{"content": []any{
+			object{"type": "tool_use", "id": "dup", "name": "Bash", "input": object{"command": "sleep 30", "run_in_background": true}},
+		}},
+	}, "claude")
+	tools.apply(object{
+		"type": "assistant",
+		"message": object{"content": []any{
+			object{"type": "tool_use", "id": "dup", "name": "Bash", "input": object{"command": "go test ./bg"}},
+		}},
+	}, "claude")
+	tools.apply(object{
+		"type": "user",
+		"message": object{"content": []any{
+			object{"type": "tool_result", "tool_use_id": "dup", "is_error": false},
+		}},
+	}, "claude")
+	if tools.Commands[0].Done || tools.Commands[1].Done {
+		t.Fatalf("background sentinel overwritten: %+v", tools.Commands)
+	}
+	report := &TaskReport{Verified: []VerifiedStep{{Cmd: "go test ./bg", OK: true}}}
+	got := crosscheckVerified(report, tools, testWorkdir)
+	if len(got) != 1 || got[0].Found != CrossUnknown {
+		t.Fatalf("expected CrossUnknown for shadowed background ID, got %+v", got)
+	}
+
+	// Non-background duplicate ID updates the latest entry.
+	tools.apply(object{
+		"type": "assistant",
+		"message": object{"content": []any{
+			object{"type": "tool_use", "id": "fg", "name": "Bash", "input": object{"command": "go test ./first"}},
+		}},
+	}, "claude")
+	tools.apply(object{
+		"type": "assistant",
+		"message": object{"content": []any{
+			object{"type": "tool_use", "id": "fg", "name": "Bash", "input": object{"command": "go test ./second"}},
+		}},
+	}, "claude")
+	tools.apply(object{
+		"type": "user",
+		"message": object{"content": []any{
+			object{"type": "tool_result", "tool_use_id": "fg", "is_error": false},
+		}},
+	}, "claude")
+	if tools.Commands[2].Done || !tools.Commands[3].Done || tools.Commands[3].Failed {
+		t.Fatalf("expected latest fg command to be done: %+v", tools.Commands[2:4])
+	}
+}
+
+func TestCrosscheckNestedShellWholeLine(t *testing.T) {
+	t.Parallel()
+	nested := `sh -c "bash -c 'cd /repo && go test ./x'"`
+	for _, tc := range []struct {
+		name, want, expect string
+	}{
+		{"outer whole line", nested, CrossFailed},
+		{"middle whole line", `bash -c 'cd /repo && go test ./x'`, CrossFailed},
+		{"inner whole line", `cd /repo && go test ./x`, CrossFailed},
+		{"unwrapped command", `go test ./x`, CrossFailed},
+		{"unrelated command", `go test ./y`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := matchRun(nested, CrossFailed, tc.want, "/repo"); got != tc.expect {
+				t.Fatalf("matchRun(%q) = %q, want %q", tc.want, got, tc.expect)
+			}
+		})
+	}
+	// Also test via crosscheckVerified reusing parsedRun across multiple verified items.
+	tools := streamTools{
+		Tools: 2,
+		Commands: model.Commands{
+			{ID: "1", Command: nested, Done: true, Failed: true},
+		},
+	}
+	report := &TaskReport{Verified: []VerifiedStep{
+		{Cmd: `go test ./y`, OK: true},
+		{Cmd: `bash -c 'cd /repo && go test ./x'`, OK: true},
+		{Cmd: `go test ./x`, OK: true},
+	}}
+	got := crosscheckVerified(report, tools, "/repo")
+	want := []string{CrossMissing, CrossFailed, CrossFailed}
+	for i := range want {
+		if got[i].Found != want[i] {
+			t.Fatalf("item %d (%q): got %q, want %q", i, report.Verified[i].Cmd, got[i].Found, want[i])
+		}
+	}
+}
+
+func TestCrosscheckSameDirAndWorkdirMatcher(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	otherDir := filepath.Join(base, "other")
+	if err := os.MkdirAll(filepath.Join(realDir, "sub"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(otherDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(realDir, link); err != nil {
+		t.Fatal(err)
+	}
+	// Relative path equal to a relative workdir must NOT shortcut to true.
+	if sameDir("foo", "foo") {
+		t.Fatal("relative dir == relative workdir must not shortcut to true")
+	}
+	// Symlink + ".." must resolve through symlink (not filepath.Clean).
+	subLink := filepath.Join(realDir, "to-other")
+	if err := os.Symlink(otherDir, subLink); err != nil {
+		t.Fatal(err)
+	}
+	// realDir/to-other/.. resolves to base (parent of otherDir), NOT realDir!
+	if sameDir(subLink+"/..", realDir) {
+		t.Fatal("symlink/.. must not shortcut via filepath.Clean")
+	}
+	if !sameDir(realDir, realDir) || !sameDir(link, realDir) || !sameDir(".", realDir) {
+		t.Fatal("expected realDir, symlink, and '.' to match realDir")
+	}
+	// Cached workdirMatcher matches identically across repeated calls.
+	m := workdirMatcher{workdir: link}
+	for range 3 {
+		if !m.same(link) || !m.same(realDir) || !m.same(".") || m.same(otherDir) {
+			t.Fatal("workdirMatcher returned inconsistent result")
+		}
+	}
+}
+
+func BenchmarkCrosscheckVerified(b *testing.B) {
+	workdir := b.TempDir()
+	var cmds model.Commands
+	for i := range 100 {
+		cmds = append(cmds, model.Command{
+			ID:      fmt.Sprintf("c-%d", i),
+			Command: fmt.Sprintf("cd %s && GOFLAGS=-count=1 timeout 60 go test ./pkg%d > out.log 2>&1", workdir, i),
+			Done:    true,
+			Failed:  false,
+		})
+	}
+	tools := streamTools{Commands: cmds, Tools: len(cmds) * 2}
+	report := &TaskReport{}
+	for i := range 20 {
+		report.Verified = append(report.Verified, VerifiedStep{
+			Cmd: fmt.Sprintf("go test ./pkg%d", i*5),
+			OK:  true,
+		})
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		got := crosscheckVerified(report, tools, workdir)
+		if len(got) != 20 || got[0].Found != CrossOK {
+			b.Fatalf("unexpected crosscheck: %+v", got)
+		}
 	}
 }

@@ -296,6 +296,12 @@ func TestManifestCacheModeCtimeAndTextRewritten(t *testing.T) {
 	if err != nil || got.Title != "xyz" {
 		t.Fatalf("ManifestReadOnly after same-size/mtime edit: %+v, %v", got, err)
 	}
+	if runs, broken, err := ListChecked(); err != nil || len(broken) != 0 || len(runs) != 1 || runs[0].Title != "xyz" {
+		t.Fatalf("ListChecked after same-size/mtime edit: runs=%+v broken=%v err=%v", runs, broken, err)
+	}
+	if runs, broken, err := ListReadOnly(); err != nil || len(broken) != 0 || len(runs) != 1 || runs[0].Title != "xyz" {
+		t.Fatalf("ListReadOnly after same-size/mtime edit: runs=%+v broken=%v err=%v", runs, broken, err)
+	}
 
 	// chmod 0000 must invalidate cached hits when running as non-root.
 	if os.Geteuid() != 0 {
@@ -308,6 +314,9 @@ func TestManifestCacheModeCtimeAndTextRewritten(t *testing.T) {
 		}
 		if _, broken, err := ListChecked(); err != nil || len(broken) != 1 {
 			t.Fatalf("ListChecked after chmod 0000: broken=%v err=%v", broken, err)
+		}
+		if _, broken, err := ListReadOnly(); err != nil || len(broken) != 1 {
+			t.Fatalf("ListReadOnly after chmod 0000: broken=%v err=%v", broken, err)
 		}
 		if err := os.Chmod(mf, 0600); err != nil {
 			t.Fatal(err)

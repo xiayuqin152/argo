@@ -189,3 +189,45 @@ func TestReplayResolvesALibraryRef(t *testing.T) {
 		t.Fatalf("resolve: %v %+v", err, a)
 	}
 }
+
+func TestStoreDemoSkipsFullScanUnderMaxDemosAndExcludesSymlinks(t *testing.T) {
+	e := newBrokerEnv(t)
+	root, err := demoRoot(e.h.layout, "w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Plant one matching demo dir with corrupt meta.json: if listDemosLocked runs,
+	// demoEntry quarantines meta.json into meta.json.invalid-*.
+	corruptDir := filepath.Join(root, "d0000corrupt")
+	if err := os.MkdirAll(corruptDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	corruptMeta := filepath.Join(corruptDir, "meta.json")
+	if err := os.WriteFile(corruptMeta, []byte(`{"version":1,"id":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant >maxDemos symlinks whose names match demoIDPattern and non-matching dirs.
+	// d.IsDir() excludes symlinks, so count must stay <= maxDemos and skip listDemosLocked.
+	target := t.TempDir()
+	for i := 0; i < maxDemos+5; i++ {
+		link := filepath.Join(root, fmt.Sprintf("d99%06d", i))
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(root, "not-a-demo-id"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if code, out := e.demoCall(t, "POST", "/api/browser/demos?ws=w1", demoSave("d1234abcd", "ok")); code != 200 {
+		t.Fatalf("save = %d %v", code, out)
+	}
+	// Corrupt meta.json was NOT touched/quarantined because listDemosLocked was skipped.
+	if _, err := os.Stat(corruptMeta); err != nil {
+		t.Fatalf("corrupt meta.json was touched (listDemosLocked ran prematurely): %v", err)
+	}
+	if q, _ := filepath.Glob(corruptMeta + ".invalid-*"); len(q) != 0 {
+		t.Fatalf("unexpected quarantine files (listDemosLocked ran prematurely): %v", q)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -293,5 +294,200 @@ func TestPathsFor(t *testing.T) {
 	p := PathsFor("/s/loom/ptyd-v1.sock")
 	if p.Manifest != "/s/loom/ptyd-v1-terminals.json" || p.Restore != "/s/loom/ptyd-v1-restore.json" || p.Lock != "/s/loom/ptyd-v1-restore.lock" {
 		t.Fatalf("%+v", p)
+	}
+}
+
+func TestWriteManifestSkipsUnchangedAndTieBreaksDeterministically(t *testing.T) {
+	t.Parallel()
+	dir := shortTemp(t)
+	paths := PathsFor(filepath.Join(dir, SocketName))
+	s := NewServer()
+	p := &persister{paths: paths, kick: make(chan struct{}, 1)}
+
+	created := time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC)
+	t1 := &terminal{
+		server: s,
+		meta:   Info{ID: "t-b", WS: "w1", CWD: dir, Title: "one", Alive: true, Created: created},
+		cwd:    cwdLookup{proc: func(int) string { return dir }},
+	}
+	t2 := &terminal{
+		server: s,
+		meta:   Info{ID: "t-a", WS: "w1", CWD: dir, Title: "two", Alive: true, Created: created},
+		cwd:    cwdLookup{proc: func(int) string { return dir }},
+	}
+	s.terms[t1.meta.ID] = t1
+	s.terms[t2.meta.ID] = t2
+
+	if err := s.writeManifest(p); err != nil {
+		t.Fatalf("first writeManifest: %v", err)
+	}
+	f, err := readManifest(paths.Manifest)
+	if err != nil {
+		t.Fatalf("readManifest: %v", err)
+	}
+	if ids(f.Terminals) != "t-a,t-b" {
+		t.Fatalf("order = %s, want t-a,t-b", ids(f.Terminals))
+	}
+
+	oldTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(paths.Manifest, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(paths.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Repeated writes with identical entries (including equal Created timestamps)
+	// must skip writeAtomic completely.
+	for i := 0; i < 20; i++ {
+		if err := s.writeManifest(p); err != nil {
+			t.Fatalf("repeat %d: %v", i, err)
+		}
+	}
+	after, err := os.Stat(paths.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) || !after.ModTime().Equal(oldTime) {
+		t.Fatalf("unchanged manifest was rewritten: same=%v mtime=%v want %v", os.SameFile(before, after), after.ModTime(), oldTime)
+	}
+
+	// Mutating a terminal causes the next writeManifest to rewrite disk.
+	t1.mu.Lock()
+	t1.meta.Title = "updated"
+	t1.mu.Unlock()
+	if err := s.writeManifest(p); err != nil {
+		t.Fatalf("changed writeManifest: %v", err)
+	}
+	rewritten, err := os.Stat(paths.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(before, rewritten) {
+		t.Fatal("changed manifest was not rewritten")
+	}
+	f, err = readManifest(paths.Manifest)
+	if err != nil || len(f.Terminals) != 2 || f.Terminals[1].Title != "updated" {
+		t.Fatalf("rewritten manifest: %+v (%v)", f.Terminals, err)
+	}
+}
+
+func TestLiveEntriesSkipsExternalAndDeadTerminalCwdProbes(t *testing.T) {
+	t.Parallel()
+	dir := shortTemp(t)
+	s := NewServer()
+
+	var skippedProbes atomic.Int32
+	ext := &terminal{
+		server: s,
+		meta:   Info{ID: "ext-1", WS: "w1", CWD: dir, Alive: true, External: true, Created: time.Now().UTC()},
+		cwd: cwdLookup{proc: func(int) string {
+			skippedProbes.Add(1)
+			return dir
+		}},
+	}
+	dead := &terminal{
+		server: s,
+		meta:   Info{ID: "dead-1", WS: "w1", CWD: dir, Alive: false, Created: time.Now().UTC()},
+		cwd: cwdLookup{proc: func(int) string {
+			skippedProbes.Add(1)
+			return dir
+		}},
+	}
+	live := &terminal{
+		server: s,
+		meta:   Info{ID: "live-1", WS: "w1", CWD: dir, Alive: true, Created: time.Now().UTC()},
+		cwd:    cwdLookup{proc: func(int) string { return dir }},
+	}
+	s.terms[ext.meta.ID] = ext
+	s.terms[dead.meta.ID] = dead
+	s.terms[live.meta.ID] = live
+
+	entries, ok := s.liveEntries()
+	if !ok {
+		t.Fatal("liveEntries returned ok=false")
+	}
+	if ids(entries) != "live-1" {
+		t.Fatalf("entries = %s, want live-1", ids(entries))
+	}
+	if n := skippedProbes.Load(); n != 0 {
+		t.Fatalf("external/dead terminals probed cwd %d times, want 0", n)
+	}
+}
+
+func TestWriteManifestErrorResetsDedupAndRetries(t *testing.T) {
+	t.Parallel()
+	dir := shortTemp(t)
+	paths := PathsFor(filepath.Join(dir, SocketName))
+	s := NewServer()
+	p := &persister{paths: paths, kick: make(chan struct{}, 1)}
+
+	term := &terminal{
+		server: s,
+		meta:   Info{ID: "t1", WS: "w1", CWD: dir, Title: "v1", Alive: true, Created: time.Now().UTC()},
+		cwd:    cwdLookup{proc: func(int) string { return dir }},
+	}
+	s.terms[term.meta.ID] = term
+
+	if err := s.writeManifest(p); err != nil {
+		t.Fatalf("initial writeManifest: %v", err)
+	}
+
+	// Block rename by replacing the target path with a directory.
+	if err := os.Remove(paths.Manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(paths.Manifest, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	term.mu.Lock()
+	term.meta.Title = "v2"
+	term.mu.Unlock()
+
+	if err := s.writeManifest(p); err == nil {
+		t.Fatal("expected writeManifest to fail when target is a directory")
+	}
+	if p.written || p.lastEntries != nil {
+		t.Fatalf("failed write must reset dedup state: written=%v lastEntries=%v", p.written, p.lastEntries)
+	}
+
+	// Subsequent retry with unchanged entries must still attempt write and surface error.
+	if err := s.writeManifest(p); err == nil {
+		t.Fatal("expected retry writeManifest to fail while target is still blocked")
+	}
+
+	// Once unblocked, retry with the same entries succeeds and persists v2.
+	if err := os.Remove(paths.Manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writeManifest(p); err != nil {
+		t.Fatalf("retry writeManifest after unblock: %v", err)
+	}
+	f, err := readManifest(paths.Manifest)
+	if err != nil || len(f.Terminals) != 1 || f.Terminals[0].Title != "v2" {
+		t.Fatalf("persisted after retry: %+v (%v)", f.Terminals, err)
+	}
+}
+
+func TestPublishCommandFailedDoesNotKickPersist(t *testing.T) {
+	t.Parallel()
+	s := NewServer()
+	p := &persister{kick: make(chan struct{}, 1)}
+	s.persist = p
+
+	s.publish(Event{Type: "command_failed", ID: "t1"})
+	select {
+	case <-p.kick:
+		t.Fatal("command_failed must not kick manifest persistence")
+	default:
+	}
+
+	s.publish(Event{Type: "title", ID: "t1", Title: "hi"})
+	select {
+	case <-p.kick:
+	default:
+		t.Fatal("title event must kick manifest persistence")
 	}
 }

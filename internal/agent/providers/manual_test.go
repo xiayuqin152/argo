@@ -834,6 +834,15 @@ func TestManualClaudeForkSessionIsNotBoundToItsSource(t *testing.T) {
 	if !ok || s.ID != forked || s.Binding != "new-transcript" {
 		t.Fatalf("fork session = %+v %v", s, ok)
 	}
+	// A later Bash cd updates tail cwd; head cwd still proves the forked session.
+	forkedPath := filepath.Join(config, "projects", ClaudeProjectPath(cwd), forked+".jsonl")
+	writeLines(t, forkedPath,
+		object{"type": "user", "sessionId": src, "cwd": cwd, "message": object{"content": "forked start"}},
+		object{"type": "user", "sessionId": forked, "cwd": filepath.Join(cwd, "repos", "sub"), "message": object{"content": "after cd"}},
+	)
+	if s, ok := DetectManualSession("claude", procs); !ok || s.ID != forked || s.Binding != "new-transcript" {
+		t.Fatalf("fork session after cd = %+v %v", s, ok)
+	}
 	// without --fork-session the same argv is the source's own session
 	procs[0].Argv = []string{"claude", "--resume", src}
 	if s, ok := DetectManualSession("claude", procs); !ok || s.ID != forked {
@@ -876,6 +885,15 @@ func TestManualClaudeFollowsClearToTheNewSession(t *testing.T) {
 	manualTranscript(t, config, cwd, second)
 	if s, ok := DetectManualSession("claude", procs); !ok || s.ID != second || s.Binding != "new-transcript" {
 		t.Fatalf("after /clear = %+v %v", s, ok)
+	}
+	// A later Bash cd inside the post-/clear session keeps it bound via head cwd.
+	secondPath := filepath.Join(config, "projects", ClaudeProjectPath(cwd), second+".jsonl")
+	writeLines(t, secondPath,
+		object{"type": "user", "sessionId": second, "cwd": cwd, "message": object{"content": "after clear"}},
+		object{"type": "user", "sessionId": second, "cwd": filepath.Join(cwd, "repos", "sub"), "message": object{"content": "after cd"}},
+	)
+	if s, ok := DetectManualSession("claude", procs); !ok || s.ID != second || s.Binding != "new-transcript" {
+		t.Fatalf("after /clear + cd = %+v %v", s, ok)
 	}
 	// Starting a managed reviewer in the same cwd creates a second native
 	// transcript too. Proven ownership excludes it from /clear discovery.

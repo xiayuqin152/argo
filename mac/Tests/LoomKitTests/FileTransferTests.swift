@@ -445,6 +445,153 @@ final class FileTransferTests: XCTestCase {
         XCTAssertEqual(live.requests, 8)
     }
 
+    func testMultiMiBTransferUploadLocalAndDownloadPreserveExactBytes() async throws {
+        let size = (2 << 20) + (512 << 10) // 2.5 MiB: crosses 1 MiB buffer boundaries multiple times
+        var payload = Data(count: size)
+        payload.withUnsafeMutableBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            for i in 0..<size { bytes[i] = UInt8((i &* 31 &+ 7) & 0xFF) }
+        }
+
+        // 1. Multi-MiB transfer (direct multipart download -> upload, no double disk copy)
+        let source = try TransferFixture { _, _, _ in TransferReply(body: payload) }
+        defer { source.stop() }
+        var uploadedBody = Data()
+        var uploadBoundary = ""
+        let target = try TransferFixture { path, headers, body in
+            XCTAssertEqual(path, "/api/upload?transfer=1")
+            if let ct = headers["content-type"], let range = ct.range(of: "boundary=") {
+                uploadBoundary = String(ct[range.upperBound...])
+            }
+            uploadedBody = body
+            return TransferReply(body: Data("[{\"path\":\"/target/big.bin\",\"name\":\"big.bin\",\"size\":\(size)}]".utf8))
+        }
+        defer { target.stop() }
+
+        final class ProgressRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var maxBytes: Int64 = 0
+            private var lastTotal: Int64 = 0
+
+            func record(_ p: FileTransferProgress) {
+                guard p.phase == "download" else { return }
+                lock.lock()
+                maxBytes = max(maxBytes, p.bytes)
+                lastTotal = p.total
+                lock.unlock()
+            }
+
+            func snapshot() -> (bytes: Int64, total: Int64) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (maxBytes, lastTotal)
+            }
+        }
+        let recorder = ProgressRecorder()
+        let before = stagingDirectories()
+        let transferred = try await FileTransferRelay.transfer(
+            [RemoteTransferFile(ws: "w1", path: "/w/big.bin")],
+            from: source.endpoint("src-tok"),
+            to: target.endpoint("dst-tok"),
+            stagingRoot: stagingRoot
+        ) { p in
+            recorder.record(p)
+        }
+        let recorded = recorder.snapshot()
+        XCTAssertEqual(transferred, [TransferredFile(path: "/target/big.bin", name: "big.bin", size: Int64(size))])
+        XCTAssertEqual(recorded.bytes, Int64(size), "download progress counts HTTP payload bytes only")
+        XCTAssertEqual(recorded.total, Int64(size))
+        let expectedEnvelope = FileTransferRelay.multipartEnvelope(name: "big.bin", boundary: uploadBoundary)
+        XCTAssertEqual(uploadedBody, expectedEnvelope.header + payload + expectedEnvelope.trailer)
+        XCTAssertEqual(stagingDirectories(), before)
+
+        // 2. Multi-MiB uploadLocal via makeMultipartAsync
+        let srcDir = stagingRoot.appendingPathComponent("local-src-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: false)
+        let localFile = srcDir.appendingPathComponent("big.bin")
+        try payload.write(to: localFile)
+        var localUploadedBody = Data()
+        var localBoundary = ""
+        let uploadServer = try TransferFixture { _, headers, body in
+            if let ct = headers["content-type"], let range = ct.range(of: "boundary=") {
+                localBoundary = String(ct[range.upperBound...])
+            }
+            localUploadedBody = body
+            return TransferReply(body: Data("[{\"path\":\"/up/big.bin\",\"name\":\"big.bin\",\"size\":\(size)}]".utf8))
+        }
+        defer { uploadServer.stop() }
+        let uploaded = try await FileTransferRelay.uploadLocal(localFile, name: "big.bin", to: uploadServer.endpoint("tok"), stagingRoot: stagingRoot)
+        XCTAssertEqual(uploaded, TransferredFile(path: "/up/big.bin", name: "big.bin", size: Int64(size)))
+        let localEnvelope = FileTransferRelay.multipartEnvelope(name: "big.bin", boundary: localBoundary)
+        XCTAssertEqual(localUploadedBody, localEnvelope.header + payload + localEnvelope.trailer)
+
+        // 3. Multi-MiB download
+        let destFile = srcDir.appendingPathComponent("downloaded.bin")
+        let dlSize = try await FileTransferRelay.download(RemoteTransferFile(ws: "w1", path: "/w/big.bin"), from: source.endpoint("src-tok"), to: destFile)
+        XCTAssertEqual(dlSize, Int64(size))
+        XCTAssertEqual(try Data(contentsOf: destFile), payload)
+    }
+
+    func testZeroByteTransferWritesValidMultipartEnvelope() async throws {
+        let source = try TransferFixture { _, _, _ in TransferReply(body: Data()) }
+        defer { source.stop() }
+        var receivedBody = Data()
+        var receivedBoundary = ""
+        let target = try TransferFixture { _, headers, body in
+            if let ct = headers["content-type"], let range = ct.range(of: "boundary=") {
+                receivedBoundary = String(ct[range.upperBound...])
+            }
+            receivedBody = body
+            return TransferReply(body: Data("[{\"path\":\"/target/empty.txt\",\"name\":\"empty.txt\",\"size\":0}]".utf8))
+        }
+        defer { target.stop() }
+
+        let before = stagingDirectories()
+        let result = try await FileTransferRelay.transfer(
+            [RemoteTransferFile(ws: "w1", path: "/w/empty.txt")],
+            from: source.endpoint("src-tok"),
+            to: target.endpoint("dst-tok"),
+            stagingRoot: stagingRoot
+        )
+        XCTAssertEqual(result, [TransferredFile(path: "/target/empty.txt", name: "empty.txt", size: 0)])
+        let envelope = FileTransferRelay.multipartEnvelope(name: "empty.txt", boundary: receivedBoundary)
+        XCTAssertEqual(receivedBody, envelope.header + envelope.trailer)
+        XCTAssertEqual(stagingDirectories(), before)
+    }
+
+    func testMakeMultipartAsyncHonorsCancellation() async throws {
+        let dir = stagingRoot.appendingPathComponent("cancel-multipart-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        let input = dir.appendingPathComponent("input.bin")
+        let output = dir.appendingPathComponent("output.bin")
+        let payload = Data(repeating: 0xAB, count: (2 << 20) + (512 << 10))
+        try payload.write(to: input)
+
+        // Pre-cancelled task throws CancellationError before dispatching copy work.
+        let preCancelled = Task {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            try await FileTransferRelay.makeMultipartAsync(file: input, name: "input.bin", boundary: "loom-cancel", to: output)
+        }
+        preCancelled.cancel()
+        do {
+            try await preCancelled.value
+            XCTFail("pre-cancelled makeMultipartAsync succeeded")
+        } catch is CancellationError {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+
+        // Mid-copy cancellation stops after the first 1 MiB read iteration and closes fds cleanly.
+        var checks = 0
+        XCTAssertThrowsError(try FileTransferRelay.makeMultipart(file: input, name: "input.bin", boundary: "loom-cancel", to: output) {
+            checks += 1
+            return checks >= 2
+        }) { error in
+            XCTAssertTrue(error is CancellationError, "unexpected error: \(error)")
+        }
+        let partialSize = (try? FileManager.default.attributesOfItem(atPath: output.path)[.size] as? NSNumber)?.intValue ?? 0
+        XCTAssertLessThan(partialSize, payload.count, "copy stopped before reading full payload")
+        try FileManager.default.removeItem(at: dir)
+    }
+
     private func relay(_ source: TransferFixture, _ target: TransferFixture) async throws -> [TransferredFile] {
         try await FileTransferRelay.transfer([RemoteTransferFile(ws: "source-ws", path: "/workspace/file.bin")], from: source.endpoint("source-token"), to: target.endpoint("target-token"), stagingRoot: stagingRoot)
     }
@@ -572,7 +719,8 @@ final class TransferFixture: @unchecked Sendable {
             if let colon = line.firstIndex(of: ":") { headers[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces) }
         }
         let length = Int(headers["content-length"] ?? "0") ?? 0
-        guard length >= 0, length < 1 << 20 else { return }
+        guard length >= 0, length < 16 << 20 else { return }
+        all.reserveCapacity(end.upperBound + length)
         while all.count - end.upperBound < length { guard readMore() else { return } }
         let body = Data(all[end.upperBound..<(end.upperBound + length)])
         let path = lines[0].split(separator: " ").dropFirst().first.map(String.init) ?? ""

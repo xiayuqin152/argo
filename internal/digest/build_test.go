@@ -1,6 +1,7 @@
 package digest
 
 import (
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -526,5 +527,49 @@ func TestOutgoingGroupsEffectsUnderTheirAgent(t *testing.T) {
 	in.Window.From = at(t, "2026-11-01T00:00:00+08:00")
 	if md := Build(in, w.To).Markdown(); !strings.Contains(md, "  - 11-01 23:00 推送到远端 · git push yesterday\n") {
 		t.Fatalf("multi-day markdown:\n%s", md)
+	}
+	if emptyOut := (WorkspaceReport{}).Outgoing(); emptyOut == nil || len(emptyOut) != 0 {
+		t.Fatalf("empty Outgoing() = %#v, want non-nil empty slice", emptyOut)
+	}
+}
+
+func TestHumanEdgeValues(t *testing.T) {
+	cases := []struct {
+		in   int64
+		want string
+	}{
+		{0, "0"},
+		{7, "7"},
+		{999, "999"},
+		{1000, "1,000"},
+		{-1, "-1"},
+		{-999, "-999"},
+		{-1000, "-1,000"},
+		{1234567890, "1,234,567,890"},
+		{math.MaxInt64, "9,223,372,036,854,775,807"},
+		{math.MinInt64, "-9,223,372,036,854,775,808"},
+	}
+	for _, tc := range cases {
+		if got := human(tc.in); got != tc.want {
+			t.Errorf("human(%d) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestMdInlineFastPathAndInvalidUTF8(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"", ""},
+		{"普通标题 123 / abc", "普通标题 123 / abc"},
+		{`a\b*c_d` + "`e[f]g<h>i#j|k", `a\\b\*c\_d` + "\\`e\\[f\\]g\\<h\\>i\\#j\\|k"},
+		// Invalid UTF-8 without markdown metacharacters must still normalize to U+FFFD.
+		{"commit \xff\xfe subject", "commit �� subject"},
+		{"*bad\xff*", `\*bad` + "�" + `\*`},
+	}
+	for _, tc := range cases {
+		if got := mdInline(tc.in); got != tc.want {
+			t.Errorf("mdInline(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

@@ -229,7 +229,7 @@ func RunCommits(ctx context.Context, m model.Manifest, mine Busy, repo, gitDir s
 	var hits []reflogEntry
 	var earliest time.Time
 	for _, e := range read.entries {
-		if !covers(mine.spans, e.at) {
+		if !coversMerged(mine.spans, e.at) {
 			continue
 		}
 		hits = append(hits, e)
@@ -256,7 +256,7 @@ func RunCommits(ctx context.Context, m model.Manifest, mine Busy, repo, gitDir s
 			c.Replaced = e.old
 		}
 		for _, o := range others {
-			if covers(o.spans, e.at) {
+			if coversMerged(o.spans, e.at) {
 				c.Others = append(c.Others, o.run)
 			}
 		}
@@ -299,12 +299,13 @@ func otherBusy(m model.Manifest, repo string, since time.Time, busyOf BusyFunc) 
 			continue
 		}
 		var rt model.Runtime
-		if store.Read(o.ID, "runtime.json", &rt) == nil && rt.Exited != nil && rt.Exited.Add(busySlack).Before(since) {
+		hasRT := store.Read(o.ID, "runtime.json", &rt) == nil
+		if hasRT && rt.Exited != nil && rt.Exited.Add(busySlack).Before(since) {
 			continue
 		}
 		b, ok := busyOf(o, max(time.Until(deadline), time.Millisecond))
 		if !ok {
-			b = Busy{runSpans(o, model.Snapshot{}, false, now)}
+			b = Busy{runSpansWithRuntime(o, rt, hasRT, model.Snapshot{}, false, now)}
 		}
 		out = append(out, runBusy{o.ID, b.spans})
 	}

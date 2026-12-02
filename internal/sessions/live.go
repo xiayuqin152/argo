@@ -1327,6 +1327,129 @@ func (t procTable) underSameEngine(pid int, engine string, engineOf map[int]stri
 	return false
 }
 
+// LiveSession identifies a native Claude/Codex session that has a live CLI
+// process running right now. Home is the session's native config directory
+// when known, or "" when unresolved.
+type LiveSession struct {
+	Engine string
+	ID     string
+	Home   string
+}
+
+// LiveSessions returns all native Claude/Codex sessions backed by a live CLI
+// process right now, performing a single fresh process-table refresh without
+// holding ix.mu during /proc reads.
+func (ix *Index) LiveSessions() []LiveSession {
+	if ix == nil {
+		return nil
+	}
+	ix.mu.Lock()
+	claudeHomes, codexHomes := ix.homes()
+	ix.mu.Unlock()
+
+	c := providers.NewProcessClassifier()
+	live := NewLive(ix)
+	defer live.Close()
+	table, ok := live.refresh(time.Now(), nil, c)
+	if !ok {
+		return nil
+	}
+
+	var out []LiveSession
+	seen := map[LiveSession]bool{}
+	add := func(engine, id, home string) {
+		if engine == "" || id == "" {
+			return
+		}
+		ls := LiveSession{Engine: engine, ID: id, Home: home}
+		if seen[ls] {
+			return
+		}
+		seen[ls] = true
+		out = append(out, ls)
+	}
+
+	// Step A: Claude <home>/sessions/<pid>.json registries.
+	registered := map[int]bool{}
+	for _, home := range claudeHomes {
+		entries, _ := readClaudeRegistry(home, nil, nil, func(string) bool { return true })
+		for _, e := range entries {
+			r := e.reg
+			p, alive := table.byPID[*r.PID]
+			if !alive || p.Start != *r.ProcStart {
+				continue
+			}
+			registered[p.PID] = true
+			add("claude", *r.SessionID, home)
+		}
+	}
+
+	// Step B: Every agent CLI process tree, bound via bindSession.
+	spelled := map[string]string{}
+	for _, g := range table.agentTrees() {
+		for _, p := range g.members {
+			if registered[p.PID] {
+				continue
+			}
+			fg := []providers.ForegroundProcess{{PID: p.PID, Name: p.Name, Argv: p.Argv, Start: p.Start}}
+			if m, ok := bindSession(g.engine, fg); ok && safeID(m.ID) {
+				engine := m.Engine
+				if engine == "" {
+					engine = g.engine
+				}
+				m.Engine = engine
+				home := resolveLiveSessionHome(m, p, claudeHomes, codexHomes, spelled)
+				add(engine, m.ID, home)
+			}
+		}
+	}
+	return out
+}
+
+func resolveLiveSessionHome(m providers.ManualSession, p procid.Info, claudeHomes, codexHomes []string, spelled map[string]string) string {
+	if home := recordHome(m.Engine, m.Transcript); home != "" {
+		homes := claudeHomes
+		if m.Engine == "codex" {
+			homes = codexHomes
+		}
+		home, _ = indexedPath(homes, home, m.Transcript, spelled)
+		return home
+	}
+	switch m.Engine {
+	case "claude":
+		cwd := m.CWD
+		if cwd == "" {
+			cwd = procid.Cwd(p.PID)
+		}
+		if home := providers.ClaudeProcessHome(providers.ForegroundProcess{PID: p.PID, Name: p.Name, Argv: p.Argv, Start: p.Start}, cwd); home != "" {
+			return home
+		}
+	case "codex":
+		if env, ok := processEnv(p.PID, p.Start, "CODEX_HOME", "HOME"); ok {
+			if codexHome := env["CODEX_HOME"]; codexHome != "" {
+				if !filepath.IsAbs(codexHome) {
+					cwd := m.CWD
+					if cwd == "" {
+						cwd = procid.Cwd(p.PID)
+					}
+					if cwd != "" {
+						codexHome = filepath.Join(cwd, codexHome)
+					} else {
+						codexHome = ""
+					}
+				}
+				if codexHome != "" {
+					return filepath.Clean(codexHome)
+				}
+			}
+			if homeDir := env["HOME"]; filepath.IsAbs(homeDir) {
+				return filepath.Join(homeDir, ".codex")
+			}
+		}
+	}
+	return ""
+}
+
 // Owner is a live CLI process that runs a native session.
 type Owner struct {
 	PID   int

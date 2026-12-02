@@ -26,6 +26,17 @@ final class BrowserRedactTests: XCTestCase {
         XCTAssertEqual(BrowserRedact.text("key sk-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 used"), "key *** used")
         XCTAssertEqual(BrowserRedact.text("commit 0123456789abcdef0123456789abcdef01234567 ok"), "commit 0123456789abcdef0123456789abcdef01234567 ok")
     }
+
+    func testCombiningMarksDoNotBypassRedaction() {
+        // `=` + U+0301 fuses into a single Swift Character; raw UTF-8 pre-checks and splits must still redact.
+        XCTAssertEqual(BrowserRedact.text("login password=\u{0301}secret user=bob"), "login password=*** user=bob")
+        XCTAssertEqual(BrowserRedact.url("https://u:p@\u{0301}a.test/cb?token=\u{0301}abc&ok=1#secret=\u{0301}xyz"),
+                       "https://\u{0301}a.test/cb?token=***&ok=1#secret=***")
+        XCTAssertEqual(BrowserRedact.text("see https://u:p@\u{0301}a.test/?code=\u{0301}123"),
+                       "see https://\u{0301}a.test/?code=***")
+        XCTAssertEqual(BrowserRedact.text(#"{"password":"\#u{0301}secret"}"#), #"{"password":"***"}"#)
+        XCTAssertEqual(BrowserRedact.text("BASIC dXNlcjpwYXNz"), "BASIC ***")
+    }
 }
 
 final class BrowserObserveBufferTests: XCTestCase {
@@ -204,5 +215,63 @@ final class BrowserObserveBufferTests: XCTestCase {
         let listed = b.networkResult(failedOnly: true, filter: "/api/save", since: nil, limit: 5)["entries"] as? [[String: Any]]
         XCTAssertEqual(listed?.first?["body"] as? String, b.network[0].body)
         XCTAssertNotNil(b.problems().first { ($0["url"] as? String)?.hasSuffix("/api/save") == true }?["body"])
+    }
+
+    func testMethodValidationRejectsTrailingNewlineAndInvalidLengths() {
+        var b = BrowserObserveBuffer()
+        let maxOK = String(repeating: "A", count: 20)
+        let tooLong = String(repeating: "A", count: 21)
+        b.ingest(batch([
+            ["kind": "network", "method": "GET\n", "url": "https://a.test/nl", "status": 200, "ok": true],
+            ["kind": "network", "method": "", "url": "https://a.test/empty", "status": 200, "ok": true],
+            ["kind": "network", "method": "get", "url": "https://a.test/lower", "status": 200, "ok": true],
+            ["kind": "network", "method": tooLong, "url": "https://a.test/long", "status": 200, "ok": true],
+            ["kind": "network", "method": "GET", "url": "https://a.test/ok", "status": 200, "ok": true],
+            ["kind": "network", "method": maxOK, "url": "https://a.test/max", "status": 200, "ok": true],
+        ]))
+        XCTAssertEqual(b.network.map(\.method), ["GET", maxOK])
+        XCTAssertEqual(b.network.map(\.url), ["https://a.test/ok", "https://a.test/max"])
+    }
+
+    func testSteadyStateBatchEvictionMatchesPerItemCapacity() {
+        var b = BrowserObserveBuffer()
+        // Fill both rings to exact capacity (500) using two 250-item batches each.
+        for round in 0..<2 {
+            b.ingest(batch((0..<250).map { ["kind": "console", "level": "log", "text": "c\(round * 250 + $0)"] }))
+            b.ingest(batch((0..<250).map { ["kind": "network", "method": "GET", "url": "https://a.test/n\(round * 250 + $0)", "status": 200, "ok": true] }))
+        }
+        XCTAssertEqual(b.console.count, BrowserObserveBuffer.capacity)
+        XCTAssertEqual(b.network.count, BrowserObserveBuffer.capacity)
+        XCTAssertEqual(b.consoleDropped, 0)
+        XCTAssertEqual(b.networkDropped, 0)
+
+        // Steady-state full batches evict 250 items per batch in one trim.
+        b.ingest(batch((0..<250).map { ["kind": "console", "level": "log", "text": "c\(500 + $0)"] }))
+        b.ingest(batch((0..<250).map { ["kind": "network", "method": "POST", "url": "https://a.test/n\(500 + $0)", "status": 200, "ok": true] }))
+        XCTAssertEqual(b.console.count, BrowserObserveBuffer.capacity)
+        XCTAssertEqual(b.consoleDropped, 250)
+        XCTAssertEqual(b.console.first?.seq, 251)
+        XCTAssertEqual(b.console.last?.seq, 750)
+        XCTAssertEqual(b.network.count, BrowserObserveBuffer.capacity)
+        XCTAssertEqual(b.networkDropped, 250)
+        XCTAssertEqual(b.network.first?.seq, 251)
+        XCTAssertEqual(b.network.last?.seq, 750)
+    }
+
+    func testBodyRuleClipFastPathAndUTF8Boundaries() {
+        XCTAssertEqual(BrowserObserveBodyRule.clip("token=secret"), "token=***")
+        // BrowserRedact.text caps at 2000 characters; 2000 ASCII bytes fit in 2048 without clipping.
+        let ascii2000 = String(repeating: "x", count: 2000)
+        XCTAssertEqual(BrowserObserveBodyRule.clip(ascii2000), ascii2000)
+        // 4-byte emoji characters: floor(2048 / 4) = 512 emojis fit exactly in 2048 bytes.
+        let emojis = String(repeating: "😀", count: 600)
+        let clippedEmoji = BrowserObserveBodyRule.clip(emojis)
+        XCTAssertEqual(clippedEmoji.utf8.count, 2048)
+        XCTAssertEqual(clippedEmoji.count, 512)
+        // 1 ASCII byte + 3-byte CJK chars: 1 + 682 * 3 = 2047 <= 2048, next 3-byte char would be 2050.
+        let mixed = "a" + String(repeating: "错", count: 800)
+        let clippedMixed = BrowserObserveBodyRule.clip(mixed)
+        XCTAssertEqual(clippedMixed.utf8.count, 2047)
+        XCTAssertEqual(clippedMixed.count, 683)
     }
 }

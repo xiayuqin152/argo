@@ -690,17 +690,19 @@ func TestCallStream100ChunksWithDerivedTimeoutRace(t *testing.T) {
 func TestForgedIgnoredFieldsRejectedOnWire(t *testing.T) {
 	s := startServer(t)
 	type seen struct {
-		Peer    int    `json:"peer"`
-		Session string `json:"session"`
-		Agent   bool   `json:"agent"`
-		TaskRun string `json:"taskRun"`
+		Peer        int    `json:"peer"`
+		Session     string `json:"session"`
+		Agent       bool   `json:"agent"`
+		TaskRun     string `json:"taskRun"`
+		TaskUnowned bool   `json:"taskUnowned"`
 	}
 	s.Handle("inspect", func(_ context.Context, req Request) (any, error) {
 		return seen{
-			Peer:    req.Peer,
-			Session: req.Session,
-			Agent:   req.Agent,
-			TaskRun: req.TaskRun,
+			Peer:        req.Peer,
+			Session:     req.Session,
+			Agent:       req.Agent,
+			TaskRun:     req.TaskRun,
+			TaskUnowned: req.TaskUnowned,
 		}, nil
 	})
 	path, err := SocketPath()
@@ -712,7 +714,7 @@ func TestForgedIgnoredFieldsRejectedOnWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, err := conn.Write([]byte(`{"id":1,"method":"inspect","peer":999,"Peer":999,"session":"evil","Session":"evil","agent":true,"Agent":true,"taskRun":"evil","TaskRun":"evil"}` + "\n")); err != nil {
+	if _, err := conn.Write([]byte(`{"id":1,"method":"inspect","peer":999,"Peer":999,"session":"evil","Session":"evil","agent":true,"Agent":true,"taskRun":"evil","TaskRun":"evil","taskUnowned":true,"TaskUnowned":true}` + "\n")); err != nil {
 		t.Fatal(err)
 	}
 	sc := bufio.NewScanner(conn)
@@ -727,7 +729,7 @@ func TestForgedIgnoredFieldsRejectedOnWire(t *testing.T) {
 	if err := json.Unmarshal(resp.Result, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Peer != os.Getpid() || got.Session != "" || got.Agent || got.TaskRun != "" {
+	if got.Peer != os.Getpid() || got.Session != "" || got.Agent || got.TaskRun != "" || got.TaskUnowned {
 		t.Fatalf("forged json:\"-\" fields leaked through: %+v", got)
 	}
 }

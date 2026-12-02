@@ -1,6 +1,7 @@
 package ptyd
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -109,5 +110,152 @@ func TestReleaseAgentOnAnOlderPtyd(t *testing.T) {
 	_, _, err = (&Client{Socket: socket}).ReleaseAgent("t1")
 	if err == nil || !strings.Contains(err.Error(), "旧版 Argo") || strings.Contains(err.Error(), "unknown op") {
 		t.Fatalf("older ptyd: %v", err)
+	}
+}
+
+func TestReleaseAgentUpdatesTitleAndEmitsEvent(t *testing.T) {
+	t.Parallel()
+	dir := shortTemp(t)
+	socket := filepath.Join(dir, "state", SocketName)
+	s := NewServer()
+	s.loginArgv = []string{"/bin/sh", "-l"}
+	if err := s.Listen(socket); err != nil {
+		t.Fatal(err)
+	}
+	go s.Serve()
+	t.Cleanup(s.Close)
+
+	c := &Client{Socket: socket}
+	subCtx, cancelSub := context.WithCancel(context.Background())
+	defer cancelSub()
+	subEvents, err := c.Subscribe(subCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unpinned agent terminal: release resets autoTitle & Title to "sh" and
+	// pushes agent-released + title to attached clients and subscribers.
+	meta := json.RawMessage(`{"run":"run-unpinned","profile":"Claude","engine":"claude"}`)
+	term, err := s.create(CreateSpec{
+		WS: "ws", CWD: dir, Command: []string{"/bin/sleep", "60"},
+		AutoTitle: "Claude Code", Agent: meta,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, _, err := c.Attach(term.meta.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	streamEvents := make(chan Event, 16)
+	go func() {
+		for {
+			kind, payload, err := ReadFrame(stream.br)
+			if err != nil {
+				close(streamEvents)
+				return
+			}
+			if kind != FrameJSON {
+				continue
+			}
+			var ev Event
+			if json.Unmarshal(payload, &ev) == nil {
+				streamEvents <- ev
+			}
+		}
+	}()
+
+	wrapper := peercred.Process{PID: term.meta.PID, Start: procid.Start(term.meta.PID)}
+	resp := s.releaseAgent(Request{Op: "release-agent", ID: term.meta.ID}, wrapper)
+	if !resp.OK {
+		t.Fatalf("release unpinned: %+v", resp)
+	}
+
+	info := term.info()
+	if info.Title != "sh" || info.Pinned {
+		t.Fatalf("unpinned release info: title=%q pinned=%v, want title=\"sh\" pinned=false", info.Title, info.Pinned)
+	}
+
+	var gotReleased, gotTitle bool
+	deadline := time.After(3 * time.Second)
+	for !(gotReleased && gotTitle) {
+		select {
+		case ev, ok := <-streamEvents:
+			if !ok {
+				t.Fatal("attach stream closed before agent-released/title events")
+			}
+			if ev.Type == "agent-released" {
+				if ev.ID != term.meta.ID || ev.Title != "sh" || ev.Pinned == nil || *ev.Pinned || strings.Join(ev.Command, " ") != "/bin/sh -l" {
+					t.Fatalf("bad attach agent-released event: %+v", ev)
+				}
+				gotReleased = true
+			}
+			if ev.Type == "title" && ev.Title == "sh" {
+				gotTitle = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for attach events (released=%v title=%v)", gotReleased, gotTitle)
+		}
+	}
+
+	var subReleased bool
+	subDeadline := time.After(3 * time.Second)
+	for !subReleased {
+		select {
+		case ev, ok := <-subEvents:
+			if !ok {
+				t.Fatal("subscription closed before agent-released")
+			}
+			if ev.Type == "agent-released" && ev.ID == term.meta.ID {
+				if ev.Title != "sh" || ev.Pinned == nil || *ev.Pinned || strings.Join(ev.Command, " ") != "/bin/sh -l" {
+					t.Fatalf("bad subscribe agent-released event: %+v", ev)
+				}
+				subReleased = true
+			}
+		case <-subDeadline:
+			t.Fatal("timed out waiting for subscriber agent-released event")
+		}
+	}
+
+	// User-pinned agent terminal: keeps user Title & Pinned=true, while updating
+	// autoTitle so clearing the rename later restores "sh".
+	pinnedTerm, err := s.create(CreateSpec{
+		WS: "ws", CWD: dir, Command: []string{"/bin/sleep", "60"},
+		Title: "My Custom Tab", AutoTitle: "Claude Code",
+		Agent: json.RawMessage(`{"run":"run-pinned","profile":"Claude","engine":"claude"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pWrap := peercred.Process{PID: pinnedTerm.meta.PID, Start: procid.Start(pinnedTerm.meta.PID)}
+	if resp := s.releaseAgent(Request{Op: "release-agent", ID: pinnedTerm.meta.ID}, pWrap); !resp.OK {
+		t.Fatalf("release pinned: %+v", resp)
+	}
+	pInfo := pinnedTerm.info()
+	if pInfo.Title != "My Custom Tab" || !pInfo.Pinned {
+		t.Fatalf("pinned release changed title: title=%q pinned=%v", pInfo.Title, pInfo.Pinned)
+	}
+	subPinned := false
+	subDeadline = time.After(3 * time.Second)
+	for !subPinned {
+		select {
+		case ev := <-subEvents:
+			if ev.Type == "agent-released" && ev.ID == pinnedTerm.meta.ID {
+				if ev.Title != "My Custom Tab" || ev.Pinned == nil || !*ev.Pinned {
+					t.Fatalf("bad pinned agent-released event: %+v", ev)
+				}
+				subPinned = true
+			}
+		case <-subDeadline:
+			t.Fatal("timed out waiting for pinned subscriber agent-released event")
+		}
+	}
+	// Clearing the manual rename now restores the fallback shell's autoTitle ("sh").
+	if err := c.Rename(pinnedTerm.meta.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if after := pinnedTerm.info(); after.Title != "sh" || after.Pinned {
+		t.Fatalf("cleared rename after release: title=%q pinned=%v, want \"sh\" unpinned", after.Title, after.Pinned)
 	}
 }

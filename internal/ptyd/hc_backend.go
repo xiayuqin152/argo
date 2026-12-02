@@ -105,6 +105,8 @@ type hcBackend struct {
 	selfDocVersions map[uint64]struct{}
 	selfDocOrder    []uint64
 	lastDocTitle    map[string]string
+	titleSyncing    map[string]int
+	titleSyncMinVer map[string]uint64
 
 	docWatchOnce   sync.Once
 	docWatchCancel context.CancelFunc
@@ -133,12 +135,20 @@ func (b *hcBackend) setInstanceID(id string) {
 	b.mu.Unlock()
 }
 
-func (b *hcBackend) noteSelfDocVersion(ver uint64) {
+func (b *hcBackend) noteSelfDocVersion(ver uint64, addr string) {
 	if ver == 0 {
 		return
 	}
 	b.docMu.Lock()
 	defer b.docMu.Unlock()
+	if addr != "" {
+		if b.titleSyncMinVer == nil {
+			b.titleSyncMinVer = map[string]uint64{}
+		}
+		if ver > b.titleSyncMinVer[addr] {
+			b.titleSyncMinVer[addr] = ver
+		}
+	}
 	if b.selfDocVersions == nil {
 		b.selfDocVersions = make(map[uint64]struct{}, maxSelfDocVersions)
 	}
@@ -164,7 +174,7 @@ func (b *hcBackend) isSelfDocVersion(ver uint64) bool {
 	return ok
 }
 
-func (b *hcBackend) setLastDocTitle(addr, title string) {
+func (b *hcBackend) beginTitleSync(addr, title string) {
 	if addr == "" {
 		return
 	}
@@ -172,13 +182,31 @@ func (b *hcBackend) setLastDocTitle(addr, title string) {
 	if b.lastDocTitle == nil {
 		b.lastDocTitle = map[string]string{}
 	}
+	if b.titleSyncing == nil {
+		b.titleSyncing = map[string]int{}
+	}
 	b.lastDocTitle[addr] = title
+	b.titleSyncing[addr]++
+	b.docMu.Unlock()
+}
+
+func (b *hcBackend) endTitleSync(addr string) {
+	if addr == "" {
+		return
+	}
+	b.docMu.Lock()
+	if b.titleSyncing[addr] <= 1 {
+		delete(b.titleSyncing, addr)
+	} else {
+		b.titleSyncing[addr]--
+	}
 	b.docMu.Unlock()
 }
 
 type recordingLayoutClient struct {
 	b      *hcBackend
 	client herdrcore.LayoutClient
+	addr   string
 }
 
 func (r recordingLayoutClient) DocGet(ctx context.Context, name string) (*herdrcore.DocGetResult, error) {
@@ -188,7 +216,7 @@ func (r recordingLayoutClient) DocGet(ctx context.Context, name string) (*herdrc
 func (r recordingLayoutClient) DocSet(ctx context.Context, name string, value any, version uint64) (*herdrcore.DocSetResult, error) {
 	res, err := r.client.DocSet(ctx, name, value, version)
 	if err == nil && res != nil && r.b != nil {
-		r.b.noteSelfDocVersion(res.Version)
+		r.b.noteSelfDocVersion(res.Version, r.addr)
 	}
 	return res, err
 }
@@ -208,6 +236,10 @@ func (r recordingLayoutListClient) TerminalList(ctx context.Context, params herd
 
 func (b *hcBackend) layoutClient(cl herdrcore.LayoutClient) herdrcore.LayoutClient {
 	return recordingLayoutClient{b: b, client: cl}
+}
+
+func (b *hcBackend) layoutClientForAddr(cl herdrcore.LayoutClient, addr string) herdrcore.LayoutClient {
+	return recordingLayoutClient{b: b, client: cl, addr: addr}
 }
 
 func (b *hcBackend) layoutListClient(cl herdrcore.LayoutListClient) herdrcore.LayoutListClient {
@@ -298,6 +330,9 @@ func (b *hcBackend) watchHerdrAppDoc(ctx context.Context, fc *herdrcore.FramedCl
 			ev, err := sub.Next(ctx)
 			if err != nil {
 				_ = sub.Close()
+				b.docMu.Lock()
+				b.titleSyncMinVer = nil
+				b.docMu.Unlock()
 				break
 			}
 			switch ev.Type {
@@ -345,6 +380,15 @@ func (b *hcBackend) applyHerdrAppDocTitles(ctx context.Context, fc *herdrcore.Fr
 		b.lastDocTitle = map[string]string{}
 	}
 	for addr, title := range titles {
+		if b.titleSyncing[addr] > 0 {
+			continue
+		}
+		if minVer := b.titleSyncMinVer[addr]; minVer > 0 {
+			if doc.Version < minVer {
+				continue
+			}
+			delete(b.titleSyncMinVer, addr)
+		}
 		prev, seen := b.lastDocTitle[addr]
 		b.lastDocTitle[addr] = title
 		if !seedOnly && (!seen || prev != title) {
@@ -352,8 +396,9 @@ func (b *hcBackend) applyHerdrAppDocTitles(ctx context.Context, fc *herdrcore.Fr
 		}
 	}
 	for addr := range b.lastDocTitle {
-		if _, ok := titles[addr]; !ok {
+		if _, ok := titles[addr]; !ok && b.titleSyncing[addr] == 0 {
 			delete(b.lastDocTitle, addr)
+			delete(b.titleSyncMinVer, addr)
 		}
 	}
 	b.docMu.Unlock()
@@ -673,14 +718,17 @@ func (b *hcBackend) Start(spec sessionStartSpec) (ptySession, error) {
 	addr := hcTerm.Address
 	cwd, wsName, title := spec.CWD, strings.TrimSpace(spec.WSName), spec.Title
 	sess.SetWSName(wsName)
-	b.setLastDocTitle(addr, title)
+	b.beginTitleSync(addr, strings.TrimSpace(title))
 	placementDone := make(chan struct{})
 	sess.placementDone = placementDone
 	go func() {
-		defer close(placementDone)
+		defer func() {
+			b.endTitleSync(addr)
+			close(placementDone)
+		}()
 		placeCtx, placeCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		defer placeCancel()
-		_ = herdrcore.SyncHerdrAppPlacement(placeCtx, b.layoutClient(fc), cwd, wsName, title, addr)
+		_ = herdrcore.SyncHerdrAppPlacement(placeCtx, b.layoutClientForAddr(fc, addr), cwd, wsName, title, addr)
 	}()
 
 	return sess, nil
@@ -925,15 +973,17 @@ func (s *Server) readoptHCTerminal(b *hcBackend, entry ManifestEntry, ht herdrco
 	}
 	// If _agent finished and cleared argo.run on herdr-core while ptyd was down,
 	// promote Agent -> EndedAgent so the readopted terminal is a plain shell.
+	demoted := false
 	if len(agentMeta) > 0 && ht.Labels["argo.run"] == "" {
 		endedAgent = agentMeta
 		agentMeta = nil
 		cmdArgv = append([]string(nil), s.loginArgv...)
+		demoted = true
 	}
 
-	autoTitle := filepath.Base(cmdArgv[0])
+	autoTitle := cleanTitle(filepath.Base(cmdArgv[0]))
 	title := entry.Title
-	if title == "" {
+	if title == "" || (demoted && !entry.Pinned && autoTitle != "") {
 		title = autoTitle
 	}
 	created := entry.Created
@@ -1913,7 +1963,7 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
 	if s.closed.Load() {
-		return os.ErrClosed
+		return errTerminalExited
 	}
 
 	var at time.Time
@@ -1931,6 +1981,9 @@ func (s *hcSession) WriteInput(t *terminal, data []byte, user bool, handoff uint
 		if s.closed.Load() {
 			t.mu.Unlock()
 			t.inputMu.Unlock()
+			if firstChunk {
+				return errTerminalExited
+			}
 			return os.ErrClosed
 		}
 		if handoff != t.inputHandoff {
@@ -2253,10 +2306,13 @@ func (s *hcSession) OnRename(title string) {
 		case <-ctx.Done():
 		}
 	}
+	var lc herdrcore.LayoutClient = s.fc
 	if s.backend != nil {
-		s.backend.setLastDocTitle(s.addr, strings.TrimSpace(title))
+		s.backend.beginTitleSync(s.addr, strings.TrimSpace(title))
+		defer s.backend.endTitleSync(s.addr)
+		lc = s.backend.layoutClientForAddr(s.fc, s.addr)
 	}
-	_ = herdrcore.SyncHerdrAppTitle(ctx, s.layoutClient(), s.addr, s.getWSName(), title)
+	_ = herdrcore.SyncHerdrAppTitle(ctx, lc, s.addr, s.getWSName(), title)
 }
 
 func (s *hcSession) OnReleaseAgent() {

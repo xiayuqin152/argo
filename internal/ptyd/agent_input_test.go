@@ -418,3 +418,93 @@ func TestStartupConfirmationNeverWaitsForAnInFlightPaste(t *testing.T) {
 		})
 	}
 }
+
+func TestClosedPTYZeroByteWriteClassifiesAsTerminalExited(t *testing.T) {
+	t.Parallel()
+
+	// 1. terminal.writeInputAt with nil session returns errTerminalExited.
+	nilTerm := &terminal{meta: Info{ID: "t-nil", Alive: true}}
+	if err := nilTerm.writeInput([]byte("hello"), true, nil); !errors.Is(err, errTerminalExited) {
+		t.Fatalf("nil session writeInput = %v, want errTerminalExited", err)
+	}
+
+	// 2. pipeSession.WriteInput with nil ptmx returns errTerminalExited.
+	pipeNil := newPipeSession(nil, nil)
+	if err := pipeNil.WriteInput(nilTerm, []byte("hello"), true, 0, nil); !errors.Is(err, errTerminalExited) {
+		t.Fatalf("pipeSession(nil) WriteInput = %v, want errTerminalExited", err)
+	}
+
+	// 3. pipeSession.WriteInput with an already-closed file returns errTerminalExited
+	// (0 bytes written before close).
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	_ = w.Close()
+	pipeClosed := newPipeSession(w, nil)
+	if err := pipeClosed.WriteInput(nilTerm, []byte("hello"), true, 0, nil); !errors.Is(err, errTerminalExited) {
+		t.Fatalf("pipeSession(closed) WriteInput = %v, want errTerminalExited", err)
+	}
+
+	// 3b. pipeSession.WriteInput closed AFTER partial bytes were written must
+	// NOT be mapped to errTerminalExited (partial-write safety).
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+	pipePartial := newPipeSession(pw, nil)
+	partialDone := make(chan error, 1)
+	go func() {
+		partialDone <- pipePartial.WriteInput(nilTerm, make([]byte, 512<<10), true, 0, nil)
+	}()
+	// Wait until the pipe buffer has received at least 1 byte, then close pw.
+	buf := make([]byte, 1)
+	if _, err := pr.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+	_ = pw.Close()
+	select {
+	case err := <-partialDone:
+		if err == nil || errors.Is(err, errTerminalExited) {
+			t.Fatalf("partial write closed pipe = %v, must not be nil or errTerminalExited", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("partial write did not unblock after pipe close")
+	}
+
+	// 4. hcSession.WriteInput when closed before chunk 1 returns errTerminalExited.
+	hc := &hcSession{}
+	hc.closed.Store(true)
+	if err := hc.WriteInput(nilTerm, []byte("hello"), true, 0, nil); !errors.Is(err, errTerminalExited) {
+		t.Fatalf("hcSession(closed) WriteInput = %v, want errTerminalExited", err)
+	}
+
+	// 5. Through the RPC layer, a terminal with a closed session returns
+	// terminal_exited (recognized by TerminalExited(err)), not os.ErrClosed.
+	dir := shortTemp(t)
+	s := NewServer()
+	socket := filepath.Join(dir, "state", SocketName)
+	if err := s.Listen(socket); err != nil {
+		t.Fatal(err)
+	}
+	go s.Serve()
+	t.Cleanup(s.Close)
+	term, err := s.create(CreateSpec{
+		WS: "ws", CWD: dir, Command: []string{"/bin/sleep", "60"},
+		Agent: json.RawMessage(`{"run":"run-closed","launch":"launch-closed","engine":"claude"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close the underlying session before waitLoop marks Alive=false,
+	// reproducing the race where a write hits an already-closed PTY with 0 bytes sent.
+	_ = term.closeSession()
+	c := &Client{Socket: socket}
+	err = c.InputAgent(term.meta.ID, "run-closed", "launch-closed", []byte("ping"), true)
+	var rem *RemoteError
+	if !errors.As(err, &rem) || rem.Msg != errTerminalExited.Error() {
+		t.Fatalf("InputAgent on closed PTY = %v, want RemoteError(%q)", err, errTerminalExited.Error())
+	}
+}

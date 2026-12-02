@@ -173,4 +173,107 @@ final class BrowserFrameMapTests: XCTestCase {
             XCTAssertEqual(e.code, "usage")
         }
     }
+
+    @MainActor func testPruneEvictsLowestIDDeadDocsAndHonorsBFCacheRevival() async {
+        let m = BrowserFrameMap()
+        m.report(token: "main", isMain: true, url: "https://a.example/", path: [], width: 1000, height: 700)
+
+        // Create keepDead + 20 subframes; keep "sub-1" (lowest id) and "sub-5" revived/live,
+        // and kill the rest in reverse order to verify min-heap evicts by lowest id, not death order.
+        let total = BrowserFrameMap.keepDead + 20
+        for i in 1...total {
+            m.report(token: "sub-\(i)", isMain: false, url: "https://a.example/\(i)", path: [i], width: 100, height: 100)
+        }
+        // Repeated bfCache death/revival cycles on sub-1 before final state.
+        for _ in 0..<25 {
+            m.gone(token: "sub-1")
+            m.report(token: "sub-1", isMain: false, url: "https://a.example/1", path: [1], width: 100, height: 100)
+        }
+        // Mark sub-2...sub-total dead in reverse order (sub-1 stays live!).
+        for i in stride(from: total, through: 2, by: -1) {
+            m.gone(token: "sub-\(i)")
+        }
+        // Revive sub-5 via bfCache before prune runs.
+        m.report(token: "sub-5", isMain: false, url: "https://a.example/5", path: [5], width: 100, height: 100)
+        // Now dead non-main count is total - 2 = keepDead + 18, so prune must evict the 18 lowest-id dead docs:
+        // sub-2, sub-3, sub-4, sub-6 ... sub-20.
+        XCTAssertNotNil(m.docs["main"], "main doc is never evicted")
+        XCTAssertNotNil(m.docs["sub-1"], "live revived doc is not evicted")
+        XCTAssertTrue(m.docs["sub-1"]?.alive == true)
+        XCTAssertNotNil(m.docs["sub-5"], "revived doc is not evicted")
+        XCTAssertTrue(m.docs["sub-5"]?.alive == true)
+        for evicted in [2, 3, 4, 6, 7, 20] {
+            XCTAssertNil(m.docs["sub-\(evicted)"], "sub-\(evicted) should be evicted by lowest id")
+        }
+        XCTAssertNotNil(m.docs["sub-21"], "sub-21 is the oldest surviving dead doc")
+        XCTAssertNotNil(m.docs["sub-\(total)"], "newest dead doc survives")
+        let deadRemaining = m.docs.values.filter { !$0.alive && !$0.isMain }.count
+        XCTAssertEqual(deadRemaining, BrowserFrameMap.keepDead)
+    }
+
+    @MainActor func testOwnerAndDocAtPathTieBreakingAndMainPrecedence() async throws {
+        let m = BrowserFrameMap()
+        m.report(token: "main", isMain: true, url: "https://a.example/", path: [], width: 1000, height: 700)
+        // Subframe with empty path [] must never beat main as owner of [0].
+        m.report(token: "emptySub", isMain: false, url: "https://a.example/empty", path: [], width: 100, height: 100)
+        // Two live subframes at the same path [0]: lowest id ("first") must win in both doc(atPath:) and owner(of:).
+        let idFirst = m.report(token: "first", isMain: false, url: "https://a.example/1", path: [0], width: 100, height: 100)
+        let idSecond = m.report(token: "second", isMain: false, url: "https://a.example/2", path: [0], width: 100, height: 100)
+        XCTAssertLessThan(idFirst, idSecond)
+        m.report(token: "child", isMain: false, url: "https://a.example/child", path: [0, 1], width: 50, height: 50)
+
+        XCTAssertEqual(m.doc(atPath: "0")?.token, "first")
+        let firstOwner = try XCTUnwrap(m.owner(of: m.docs["first"]!))
+        XCTAssertEqual(firstOwner.owner.token, "main", "main beats empty-path subframe")
+        XCTAssertEqual(firstOwner.rel, [])
+        XCTAssertEqual(firstOwner.slot, 0)
+
+        let childOwner = try XCTUnwrap(m.owner(of: m.docs["child"]!))
+        XCTAssertEqual(childOwner.owner.token, "first", "lowest-id subframe wins on equal path length")
+        XCTAssertEqual(childOwner.rel, [])
+        XCTAssertEqual(childOwner.slot, 1)
+    }
+
+    @MainActor func testPathMatchesAndRefParsersAndExtractIframeRef() async {
+        // pathMatches canonical acceptance and rejection
+        XCTAssertTrue(BrowserFrameMap.pathMatches([], key: ""))
+        XCTAssertFalse(BrowserFrameMap.pathMatches([], key: "0"))
+        XCTAssertFalse(BrowserFrameMap.pathMatches([0], key: ""))
+        XCTAssertTrue(BrowserFrameMap.pathMatches([0], key: "0"))
+        XCTAssertTrue(BrowserFrameMap.pathMatches([0, 1, 0, 2], key: "0.1.0.2"))
+        XCTAssertTrue(BrowserFrameMap.pathMatches([Int.max], key: String(Int.max)))
+        XCTAssertTrue(BrowserFrameMap.pathMatches([Int.min], key: String(Int.min)))
+        for bad in ["00", "+0", " 0", "-0", "0.", "0..1", "0.01", "0 ", "9223372036854775808", "-9223372036854775809"] {
+            XCTAssertFalse(BrowserFrameMap.pathMatches([0], key: bad), bad)
+        }
+        XCTAssertFalse(BrowserFrameMap.pathMatches([0, 1], key: "0.01"))
+        XCTAssertFalse(BrowserFrameMap.pathMatches([Int.max], key: "9223372036854775808"))
+        XCTAssertFalse(BrowserFrameMap.pathMatches([Int.min], key: "-9223372036854775809"))
+
+        // parseRouteRef
+        XCTAssertEqual(BrowserFrameMap.parseRouteRef("e12"), .some(.none))
+        XCTAssertEqual(BrowserFrameMap.parseRouteRef("e123456789"), .some(.none))
+        XCTAssertEqual(BrowserFrameMap.parseRouteRef("f3e12"), .some(.some(3)))
+        XCTAssertEqual(BrowserFrameMap.parseRouteRef("f999999e1"), .some(.some(999_999)))
+        for bad in ["", "e", "fe1", "f1e", "f1", "e1\n", "f1e1\n", "f1000000e1", "e1234567890", "e1\u{0301}"] {
+            XCTAssertEqual(BrowserFrameMap.parseRouteRef(bad), .none, bad)
+        }
+
+        // parseFrameName
+        XCTAssertEqual(BrowserFrameMap.parseFrameName("f0"), 0)
+        XCTAssertEqual(BrowserFrameMap.parseFrameName("f2"), 2)
+        XCTAssertEqual(BrowserFrameMap.parseFrameName("f999999"), 999_999)
+        for bad in ["", "f", "main", "F1", "f1\n", "f1000000", "f1e2"] {
+            XCTAssertNil(BrowserFrameMap.parseFrameName(bad), bad)
+        }
+
+        // extractIframeRef
+        XCTAssertEqual(BrowserFrameCompose.extractIframeRef("- iframe \"登录\" [ref=e3]"), "e3")
+        XCTAssertEqual(BrowserFrameCompose.extractIframeRef("[ref=] [ref=e3]"), "e3")
+        XCTAssertEqual(BrowserFrameCompose.extractIframeRef("[[ref=e3]"), "e3")
+        XCTAssertEqual(BrowserFrameCompose.extractIframeRef("[r[ref=f2e9]"), "f2e9")
+        XCTAssertNil(BrowserFrameCompose.extractIframeRef("[ref=]"))
+        XCTAssertNil(BrowserFrameCompose.extractIframeRef("[ref=e3"))
+        XCTAssertNil(BrowserFrameCompose.extractIframeRef("- iframe"))
+    }
 }

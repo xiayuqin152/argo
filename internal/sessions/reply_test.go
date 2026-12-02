@@ -218,3 +218,131 @@ func TestRelevantSkipsAssistantRecordsAfterFirstReply(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudePastedContentFirstPromptAndReplyAlignment(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	sid := "5f0c6a7e-0000-4000-8000-000000000051"
+	path := filepath.Join(home, ".claude", "projects", "-p", sid+".jsonl")
+	// Single-turn pasted content with attributes (including closing-tag attrs),
+	// followed by turn #1 reply and turn #2 prompt/reply.
+	writeFile(t, path, ""+
+		`{"parentUuid":null,"isSidechain":false,"type":"user","sessionId":"`+sid+`","cwd":"/p","message":{"role":"user","content":"<pasted_content id=\"ec50\">\n  panic: nil pointer dereference\n</pasted_content id=\"ec50\">\nplease fix"}}`+"\n"+
+		`{"parentUuid":null,"isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"第一轮回复：定位到空指针"}]},"type":"assistant","sessionId":"`+sid+`","cwd":"/p"}`+"\n"+
+		`{"parentUuid":null,"isSidechain":false,"type":"user","sessionId":"`+sid+`","cwd":"/p","message":{"role":"user","content":"第二轮追问"}}`+"\n"+
+		`{"parentUuid":null,"isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"第二轮回复"}]},"type":"assistant","sessionId":"`+sid+`","cwd":"/p"}`+"\n")
+
+	list, err := ix.List(context.Background(), "")
+	if err != nil || len(list) != 1 {
+		t.Fatalf("sessions: %+v err=%v", list, err)
+	}
+	got := list[0]
+	if got.FirstPrompt != "panic: nil pointer dereference please fix" {
+		t.Fatalf("first prompt = %q", got.FirstPrompt)
+	}
+	if got.FirstReply != "第一轮回复：定位到空指针" {
+		t.Fatalf("first reply = %q", got.FirstReply)
+	}
+	if got.Messages != 2 || got.RecentPrompt != "第二轮追问" {
+		t.Fatalf("messages/recent: %+v", got)
+	}
+
+	// Single-turn pasted-content session must not disappear from /api/sessions.
+	sid2 := "5f0c6a7e-0000-4000-8000-000000000052"
+	path2 := filepath.Join(home, ".claude", "projects", "-p", sid2+".jsonl")
+	writeFile(t, path2, ""+
+		`{"parentUuid":null,"isSidechain":false,"type":"user","sessionId":"`+sid2+`","cwd":"/p","message":{"role":"user","content":"<pasted_content id=\"a1\"><system-reminder>user pasted log</system-reminder></pasted_content id=\"a1\">"}}`+"\n"+
+		`{"parentUuid":null,"isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"单轮粘贴回复"}]},"type":"assistant","sessionId":"`+sid2+`","cwd":"/p"}`+"\n")
+
+	list, err = ix.List(context.Background(), "")
+	if err != nil || len(list) != 2 {
+		t.Fatalf("single-turn pasted session missing: %+v err=%v", list, err)
+	}
+	var single Session
+	for _, s := range list {
+		if s.ID == sid2 {
+			single = s
+		}
+	}
+	if single.FirstPrompt != "<system-reminder>user pasted log</system-reminder>" || single.FirstReply != "单轮粘贴回复" || single.Empty {
+		t.Fatalf("single-turn pasted session: %+v", single)
+	}
+}
+
+func TestCodexImageFirstPromptAndCompactionBeforePromptAlignment(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	id := "0199aaaa-0000-7000-8000-000000000051"
+	path := filepath.Join(home, ".codex", "sessions", "2026", "11", "11", "rollout-"+id+".jsonl")
+	writeFile(t, path, ""+
+		`{"type":"session_meta","payload":{"id":"`+id+`","cwd":"/p"}}`+"\n"+
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<permissions instructions>sandbox</permissions instructions>"}]}}`+"\n"+
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"压缩前或无提示时的助理消息"}]}}`+"\n"+
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<image name=\"[Image #1]\">看一下这个报错截图"}]}}`+"\n"+
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"截图里的报错原因是配置缺失"}]}}`+"\n")
+
+	list, err := ix.List(context.Background(), "")
+	if err != nil || len(list) != 1 {
+		t.Fatalf("codex image session: %+v err=%v", list, err)
+	}
+	got := list[0]
+	if got.FirstPrompt != `<image name="[Image #1]">看一下这个报错截图` {
+		t.Fatalf("first prompt = %q", got.FirstPrompt)
+	}
+	if got.FirstReply != "截图里的报错原因是配置缺失" {
+		t.Fatalf("first reply misaligned before first kept prompt: %q", got.FirstReply)
+	}
+
+	// Claude assistant before any kept user prompt must not claim FirstReply either.
+	sid := "5f0c6a7e-0000-4000-8000-000000000053"
+	cpath := filepath.Join(home, ".claude", "projects", "-p", sid+".jsonl")
+	writeFile(t, cpath, ""+
+		`{"parentUuid":null,"isSidechain":false,"type":"user","sessionId":"`+sid+`","cwd":"/p","message":{"role":"user","content":"<local-command-caveat>ignore</local-command-caveat>"}}`+"\n"+
+		`{"parentUuid":null,"isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"早于首个有效提示的回复"}]},"type":"assistant","sessionId":"`+sid+`","cwd":"/p"}`+"\n"+
+		`{"parentUuid":null,"isSidechain":false,"type":"user","sessionId":"`+sid+`","cwd":"/p","message":{"role":"user","content":"真正的第一条问题"}}`+"\n"+
+		`{"parentUuid":null,"isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"真正的第一条回复"}]},"type":"assistant","sessionId":"`+sid+`","cwd":"/p"}`+"\n")
+	list, err = ix.List(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cRow Session
+	for _, s := range list {
+		if s.ID == sid {
+			cRow = s
+		}
+	}
+	if cRow.FirstPrompt != "真正的第一条问题" || cRow.FirstReply != "真正的第一条回复" {
+		t.Fatalf("claude assistant-before-prompt misalignment: %+v", cRow)
+	}
+}
+
+func TestPromptTextHarnessRejectionAndPastedTags(t *testing.T) {
+	rejected := []string{
+		"",
+		"   \n\t ",
+		"<system-reminder>harness</system-reminder>",
+		"<environment_context>env</environment_context>",
+		"<permissions instructions>foo</permissions instructions>",
+		"Caveat: local command output",
+		"# AGENTS.md instructions",
+		"<pasted_content></pasted_content>",
+		"<pasted_content id=\"1\">   \n  </pasted_content id=\"1\">",
+	}
+	for _, raw := range rejected {
+		if text, ok := promptText(raw); ok || text != "" {
+			t.Errorf("promptText(%q) = (%q, %v), want rejected", raw, text, ok)
+		}
+	}
+	accepted := []struct {
+		raw, want string
+	}{
+		{`<pasted_content id="ec50">hello</pasted_content id="ec50">`, "hello"},
+		{`<pasted_content>part1</pasted_content> and <pasted_content id="2">part2</pasted_content id="2">`, "part1 and part2"},
+		{`<pasted_content_extra>keep tag</pasted_content_extra>`, `<pasted_content_extra>keep tag</pasted_content_extra>`},
+		{`<image>screenshot`, `<image>screenshot`},
+		{`<pasted_content># AGENTS.md pasted by user</pasted_content>`, `# AGENTS.md pasted by user`},
+	}
+	for _, tc := range accepted {
+		if text, ok := promptText(tc.raw); !ok || text != tc.want {
+			t.Errorf("promptText(%q) = (%q, %v), want (%q, true)", tc.raw, text, ok, tc.want)
+		}
+	}
+}
