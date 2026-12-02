@@ -193,7 +193,7 @@ func memberNow(s model.Snapshot, a model.Agent, engine string, now time.Time) (s
 		return fmt.Sprintf("%s 无新动作 · %s", duration(now.Sub(a.Seen)), actionText(a.Activity)), toneStall
 	case a.Status == model.Active && a.Activity != "":
 		return actionText(a.Activity), toneActive
-	case a.Status == model.Complete:
+	case a.Status == model.Complete && !a.Interrupted:
 		if reply := lastReply(a); reply != "" {
 			return reply, toneResult
 		}

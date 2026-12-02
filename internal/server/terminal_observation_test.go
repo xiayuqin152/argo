@@ -337,4 +337,34 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 		close(release)
 		<-done
 	})
+
+	t.Run("noteManualSessionAt and clearManualSession guard stale probes", func(t *testing.T) {
+		var c terminalObservations
+		t0 := time.Now()
+		c.noteManualSessionAt(base, "claude", 100, "s1", providers.ManualSession{Engine: "claude", ID: "newer", PID: 100}, t0)
+
+		// A stale probe started BEFORE the newer observation must neither overwrite nor clear it.
+		staleStart := t0.Add(-time.Second)
+		c.noteManualSessionAt(base, "claude", 100, "s1", providers.ManualSession{Engine: "claude", ID: "stale", PID: 100}, staleStart)
+		c.clearManualSession(base.ID, staleStart)
+		got, ok := c.manualSession(base, "claude", 100, "s1", func() (providers.ManualSession, bool) {
+			t.Fatal("stale clear forced a reload")
+			return providers.ManualSession{}, false
+		})
+		if !ok || got.ID != "newer" {
+			t.Fatalf("stale probe clobbered newer session: ok=%v got=%+v", ok, got)
+		}
+
+		// A fresh probe started AFTER sessionChecked clears the cached session.
+		freshStart := time.Now().Add(time.Millisecond)
+		c.clearManualSession(base.ID, freshStart)
+		reloaded := false
+		_, _ = c.manualSession(base, "claude", 100, "s1", func() (providers.ManualSession, bool) {
+			reloaded = true
+			return providers.ManualSession{}, false
+		})
+		if !reloaded {
+			t.Fatal("fresh clearManualSession did not invalidate cached session")
+		}
+	})
 }

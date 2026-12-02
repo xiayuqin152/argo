@@ -679,3 +679,31 @@ func TestConditionHubFiltersUnrelatedEventsAndReconnects(t *testing.T) {
 		t.Fatal("conditionHub did not reconnect after closed events channel with !hasPending")
 	}
 }
+
+func TestConditionWakeAgentReleasedEventAndPageEncoding(t *testing.T) {
+	// pageEvent must emit explicit non-omitempty pinned:false for agent-released.
+	pinnedFalse := false
+	ev := pageEvent(&ptyd.Event{
+		Type:    "agent-released",
+		ID:      "t-rel",
+		Title:   "zsh",
+		Pinned:  &pinnedFalse,
+		Command: []string{"/bin/zsh"},
+	})
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["type"] != "agent-released" || m["title"] != "zsh" {
+		t.Fatalf("agent-released pageEvent = %s", raw)
+	}
+	pinnedVal, hasPinned := m["pinned"]
+	if !hasPinned || pinnedVal != false {
+		t.Fatalf("agent-released must include explicit pinned:false, got %s", raw)
+	}
+}
+

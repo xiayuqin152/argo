@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"loom/internal/agent/providers"
+	"loom/internal/apierr"
 	"loom/internal/ptyd"
 	"loom/internal/sessions"
 	"loom/internal/usagestats"
@@ -24,7 +25,29 @@ func (s *Server) terminalChatNavigation(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, navigation bool) {
-	if values, present := r.URL.Query()["bounded"]; present {
+	query := r.URL.Query()
+	if values, present := query["identity"]; present {
+		if len(values) != 1 || values[0] != "1" || navigation || query.Has("bounded") || query.Has("before") || query.Has("after") || query.Has("around") {
+			fail(w, invalid("仅聊天接口支持 identity=1"))
+			return
+		}
+		origin, err := s.chatOrigin(r.PathValue("id"))
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		if expected := query.Get("session"); expected != "" && expected != origin.Session {
+			apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: errWakeOrigin.Error(), Code: "session_changed"})
+			return
+		}
+		if !origin.Valid() {
+			writeJSON(w, http.StatusOK, map[string]any{"waiting": "正在等待当前 CLI 的原生会话记录"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"identity": origin})
+		return
+	}
+	if values, present := query["bounded"]; present {
 		if len(values) != 1 || values[0] != "1" || navigation {
 			fail(w, invalid("仅聊天分页支持 bounded=1"))
 			return
@@ -37,12 +60,12 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 		fail(w, err)
 		return
 	}
-	if !origin.Valid() || path == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"waiting": "正在等待当前 CLI 的原生会话记录", "items": []providers.ChatItem{}})
+	if expected := query.Get("session"); expected != "" && expected != origin.Session {
+		apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: errWakeOrigin.Error(), Code: "session_changed"})
 		return
 	}
-	if expected := r.URL.Query().Get("session"); expected != "" && expected != origin.Session {
-		writeError(w, http.StatusConflict, errWakeOrigin)
+	if !origin.Valid() || path == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"waiting": "正在等待当前 CLI 的原生会话记录", "items": []providers.ChatItem{}})
 		return
 	}
 	before, after := r.URL.Query().Get("before"), r.URL.Query().Get("after")
@@ -97,7 +120,7 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 		page, err = sessions.ReadChatPage(r.Context(), origin.Engine, path, at)
 	}
 	if errors.Is(err, sessions.ErrBadCursor) {
-		writeError(w, http.StatusConflict, err)
+		apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: err.Error(), Code: "bad_cursor"})
 		return
 	}
 	if errors.Is(err, os.ErrNotExist) {
@@ -143,7 +166,7 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if expected := query.Get("session"); expected != "" && expected != origin.Session {
-		writeError(w, http.StatusConflict, errWakeOrigin)
+		apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: errWakeOrigin.Error(), Code: "session_changed"})
 		return
 	}
 	waiting := func(message string) {
@@ -155,7 +178,7 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 	}
 	page, err := sessions.ReadBoundedChatPage(r.Context(), origin.Engine, path, raw, direction, origin)
 	if errors.Is(err, sessions.ErrBadCursor) {
-		writeError(w, http.StatusConflict, err)
+		apierr.WriteBody(w, http.StatusConflict, apierr.Body{Error: err.Error(), Code: "bad_cursor"})
 		return
 	}
 	if errors.Is(err, os.ErrNotExist) {
@@ -167,6 +190,22 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *Server) chatOrigin(id string) (terminalAgentIdentity, error) {
+	info, err := s.PTY.Get(id)
+	if err != nil {
+		return terminalAgentIdentity{}, err
+	}
+	if a := agentOf(info); a != nil {
+		m, err := s.agents.manifest(a.Run)
+		if err != nil {
+			return terminalAgentIdentity{}, err
+		}
+		return managedOrigin(m), nil
+	}
+	_, _, _, origin, _ := s.unmanagedIdentity(info)
+	return origin, nil
 }
 
 func (s *Server) chatSource(id string) (terminalAgentIdentity, string, error) {
@@ -193,13 +232,7 @@ func (s *Server) chatSource(id string) (terminalAgentIdentity, string, error) {
 			}
 		}
 	} else {
-		u, native := s.unmanagedRead(info, providers.ForegroundProcesses(info.PID))
-		if u != nil {
-			origin = u.identity
-		}
-		if native != nil {
-			path = native.Session.Transcript
-		}
+		_, _, _, origin, path = s.unmanagedIdentity(info)
 	}
 	return origin, path, nil
 }
@@ -221,7 +254,7 @@ func (s *Server) verifyChatTarget(id string, expected terminalAgentIdentity) err
 		if expected.Matches(managedOrigin(m)) {
 			return nil
 		}
-	} else if u := s.unmanagedOf(info); u != nil && expected.Matches(u.identity) {
+	} else if _, _, _, origin, _ := s.unmanagedIdentity(info); origin.Valid() && expected.Matches(origin) {
 		return nil
 	}
 	return errWakeOrigin
@@ -240,10 +273,12 @@ func (s *Server) waitChatDraft(id string, expected terminalAgentIdentity) error 
 		if err != nil {
 			return guardRefusal(errAgentWaiting, "读不到终端画面（"+err.Error()+"）")
 		}
-		if providers.DialogShown(expected.Engine, screen.Lines) {
+		if providers.DialogShown(expected.Engine, screen.Lines) || (expected.Engine == "claude" && providers.ClaudePermissionShown(screen.Lines)) {
 			return dialogRefusal(errAgentWaiting)
 		}
-		if !providers.ComposerDraft(expected.Engine, screen.Lines, screen.CursorX, screen.CursorY) {
+		hasDraft := providers.ComposerDraft(expected.Engine, screen.Lines, screen.CursorX, screen.CursorY) ||
+			(expected.Engine == "claude" && providers.ClaudeInputBoxOpen(screen.Lines) && !providers.ClaudeInputBoxEmpty(screen.Lines))
+		if !hasDraft {
 			return nil
 		}
 		if !time.Now().Before(deadline) {

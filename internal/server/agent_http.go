@@ -22,7 +22,7 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws := r.URL.Query().Get("ws")
-	terms, err := s.agentCardTerminals()
+	terms, err := s.activeAgentCardTerminals()
 	if err != nil {
 		fail(w, err)
 		return
@@ -54,8 +54,9 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 		}
 		card := summarize(v)
 		card.Context = info.Context
+		card.Released = agentOf(info) == nil && endedAgentOf(info) != nil
 		var sched *wakeSummary
-		card.Queued, card.NativeHistory, sched, err = s.queue.cardSummaryContext(ctx, run)
+		card.Queued, card.NativeHistory, card.NativeUnknown, sched, err = s.queue.cardSummaryContext(ctx, run)
 		if ctx.Err() != nil {
 			return
 		}
@@ -118,7 +119,7 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 // of silently dropping it: the page shows the message and the user can repair
 // or delete the run directory.
 func unreadableAgentCard(run string, info ptyd.Info, err error) agentCard {
-	card := agentCard{Run: run, WS: info.WS, Context: info.Context, Terminal: info.ID, Title: info.Title}
+	card := agentCard{Run: run, WS: info.WS, Context: info.Context, Terminal: info.ID, Title: info.Title, Released: agentOf(info) == nil && endedAgentOf(info) != nil}
 	meta := agentOf(info)
 	if meta == nil {
 		meta = endedAgentOf(info)

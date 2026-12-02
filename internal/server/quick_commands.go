@@ -259,6 +259,10 @@ func (s *Server) reorderQuickCommands(w http.ResponseWriter, r *http.Request) {
 // scoped explicit directory must resolve inside that Project's roots; the
 // check is the same symlink-aware Resolve used for terminals and files.
 func (s *Server) validateQuickCommand(it *quickcommands.Item, projectID string) error {
+	return s.validateQuickCommandWithProject(it, projectID, nil)
+}
+
+func (s *Server) validateQuickCommandWithProject(it *quickcommands.Item, projectID string, preloaded *workspace.Project) error {
 	it.Name = strings.TrimSpace(it.Name)
 	if it.Name == "" {
 		return invalid("名称不能为空")
@@ -278,11 +282,15 @@ func (s *Server) validateQuickCommand(it *quickcommands.Item, projectID string) 
 
 	var project workspace.Project
 	if projectID != "" {
-		p, err := s.WS.GetProject(projectID)
-		if err != nil {
-			return err
+		if preloaded != nil {
+			project = *preloaded
+		} else {
+			p, err := s.WS.GetProject(projectID)
+			if err != nil {
+				return err
+			}
+			project = p
 		}
-		project = p
 	}
 
 	switch it.Kind {

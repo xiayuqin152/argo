@@ -45,8 +45,15 @@ func (c *callerTree) agent(script string) int {
 	if err := cmd.Start(); err != nil {
 		c.t.Fatal(err)
 	}
-	c.t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
-	go cmd.Wait()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = cmd.Wait()
+	}()
+	c.t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		<-done
+	})
 	return cmd.Process.Pid
 }
 

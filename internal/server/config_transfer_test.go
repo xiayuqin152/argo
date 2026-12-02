@@ -79,8 +79,8 @@ func newTransferFixture(t *testing.T) *transferFixture {
 			{"name": "Key CC", "engine": "claude", "command": "keycc", "args": []string{"--api-key", "SECRET-ABC"}},
 		},
 		"example.ext": false,
-		"network": map[string]any{"mode": "custom", "proxy": "http://user:pw-XYZ@127.0.0.1:7890"},
-		"tps":     map[string]any{"gatewayMetricsURL": "https://gw.example.com/metrics"},
+		"network":     map[string]any{"mode": "custom", "proxy": "http://user:pw-XYZ@127.0.0.1:7890"},
+		"tps":         map[string]any{"gatewayMetricsURL": "https://gw.example.com/metrics"},
 		"heal": map[string]any{"rules": []map[string]any{
 			{"id": "r1", "match": "x", "command": []string{"echo", "hi"}},
 			{"id": "r2", "match": "y", "command": []string{"login", "--token", "TOK-123"}},
@@ -814,5 +814,135 @@ func TestConfigExportKeepsCleanTPSURL(t *testing.T) {
 		if o.Label == "TPS 网关校准" {
 			t.Fatalf("a clean TPS URL was omitted: %+v", o)
 		}
+	}
+}
+
+func TestConfigImportSkipsUnselectedSectionsAndHandlesNilApply(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	f := newTransferFixture(t)
+	m, _ := f.export()
+	f.becomeOtherHost()
+	plans := f.preview(m)
+	tokens := map[string]string{}
+	for _, p := range plans {
+		tokens[p.ID] = p.Token
+	}
+
+	// Corrupt the unselected quickCommands backing store: importing only roles must still succeed.
+	write(t, f.e.s.quick.Path(), "{corrupt json")
+	var res importResult
+	f.e.api(http.MethodPost, "/api/config/import", map[string]any{
+		"machine": m,
+		"apply":   map[string]any{"roles": map[string]bool{"overwrite": true}},
+		"tokens":  map[string]string{"roles": tokens["roles"]},
+	}, &res)
+	if len(res.Results) != 1 || res.Results[0].ID != "roles" || res.Results[0].Status != "done" {
+		t.Fatalf("selected import failed: %+v", res.Results)
+	}
+	if _, err := providers.FindRole("writer"); err != nil {
+		t.Fatalf("roles not imported: %v", err)
+	}
+
+	// Omitted/nil apply must NOT plan or apply any section (even with corrupt quickCommands).
+	res = importResult{}
+	f.e.api(http.MethodPost, "/api/config/import", map[string]any{
+		"machine": m,
+	}, &res)
+	if len(res.Results) != 0 {
+		t.Fatalf("nil apply ran sections: %+v", res.Results)
+	}
+
+	// Empty apply object also runs zero sections.
+	res = importResult{}
+	f.e.api(http.MethodPost, "/api/config/import", map[string]any{
+		"machine": m,
+		"apply":   map[string]any{},
+	}, &res)
+	if len(res.Results) != 0 {
+		t.Fatalf("empty apply ran sections: %+v", res.Results)
+	}
+
+	// Unknown section ID in m.Sections is still rejected even when not in apply (and before reading host state).
+	mBad := configxfer.Machine{
+		Host:     m.Host,
+		Sections: map[string][]configxfer.Entry{"roles": m.Sections["roles"], "unknownFuture": {{Key: "k", Value: json.RawMessage(`1`)}}},
+	}
+	if w := f.e.do(http.MethodPost, "/api/config/import", map[string]any{
+		"machine": mBad,
+		"apply":   map[string]any{"roles": map[string]bool{"overwrite": true}},
+		"tokens":  map[string]string{"roles": tokens["roles"]},
+	}, bearer); w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown section in import: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestConfigImportQuickCommandsSymlinksAndFirstMatch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	a, _ := e.repos()
+	// Create a symlink alias pointing to the same canonical directory as a.
+	linkA := filepath.Join(e.home, "alias-a")
+	if err := os.Symlink(a, linkA); err != nil {
+		t.Fatal(err)
+	}
+	// Register two projects pointing at the same canonical directory (a first, linkA second)
+	// to verify first-match parity with linear projectAt.
+	firstID := quickTestProject(t, e, a)
+	var second struct{ ID string }
+	e.api(http.MethodPost, "/api/projects", map[string]any{"name": "第二个", "path": linkA}, &second)
+
+	// Export multiple quick commands on the first project + global.
+	e.api(http.MethodPost, "/api/quick-commands", quickBody("", map[string]any{"name": "全局1", "command": "echo g1"}), nil)
+	e.api(http.MethodPost, "/api/quick-commands", quickBody(firstID, map[string]any{"name": "测试1", "command": "go test ./...", "cwd": map[string]any{"kind": "path", "path": a}}), nil)
+	e.api(http.MethodPost, "/api/quick-commands", quickBody(firstID, map[string]any{"name": "测试2", "command": "go vet ./...", "cwd": map[string]any{"kind": "project"}}), nil)
+
+	f := &transferFixture{e: e}
+	m, _ := f.export()
+	// Rewrite project paths in export to go through symlink linkA.
+	raw, _ := json.Marshal(m)
+	raw = []byte(strings.ReplaceAll(string(raw), a, linkA))
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(e.s.quick.Path()); err != nil {
+		t.Fatal(err)
+	}
+
+	plans := f.preview(m)
+	var qPlan *previewSection
+	for i := range plans {
+		if plans[i].ID == "quickCommands" {
+			qPlan = &plans[i]
+			break
+		}
+	}
+	if qPlan == nil || len(qPlan.Items) != 3 {
+		t.Fatalf("quickCommands preview = %+v", qPlan)
+	}
+	for _, it := range qPlan.Items {
+		if it.Status != configxfer.StatusNew {
+			t.Fatalf("item %s status = %s (%s), want new", it.Key, it.Status, it.Reason)
+		}
+	}
+
+	var res importResult
+	e.api(http.MethodPost, "/api/config/import", map[string]any{
+		"machine": m,
+		"apply":   map[string]any{"quickCommands": map[string]bool{"overwrite": true}},
+		"tokens":  map[string]string{"quickCommands": qPlan.Token},
+	}, &res)
+	if len(res.Results) != 1 || res.Results[0].Status != "done" || len(res.Results[0].Applied) != 3 {
+		t.Fatalf("import results = %+v", res.Results)
+	}
+	global, byProj, err := e.s.quick.All()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(global) != 1 || len(byProj[firstID]) != 2 || len(byProj[second.ID]) != 0 {
+		t.Fatalf("first-match parity violated: global=%d first=%d second=%d", len(global), len(byProj[firstID]), len(byProj[second.ID]))
 	}
 }

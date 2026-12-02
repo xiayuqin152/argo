@@ -91,7 +91,37 @@ var liveUploadDirs = struct {
 const (
 	uploadInProgress     = ".uploading"
 	uploadIncompleteKeep = time.Hour
+	uploadSizeCacheTTL   = 60 * time.Second
 )
+
+type uploadSizeEntry struct {
+	valid bool
+	size  int64
+	at    time.Time
+	gen   uint64
+}
+
+var uploadSizeCache = struct {
+	sync.Mutex
+	byRoot map[string]*uploadSizeEntry
+}{byRoot: map[string]*uploadSizeEntry{}}
+
+func uploadSizeEntryLocked(root string) *uploadSizeEntry {
+	e := uploadSizeCache.byRoot[root]
+	if e == nil {
+		e = &uploadSizeEntry{}
+		uploadSizeCache.byRoot[root] = e
+	}
+	return e
+}
+
+func invalidateUploadSizeCache(root string) {
+	uploadSizeCache.Lock()
+	e := uploadSizeEntryLocked(root)
+	e.valid = false
+	e.gen++
+	uploadSizeCache.Unlock()
+}
 
 // newUploadDir creates one protected upload directory and returns its release.
 func newUploadDir(parent, name string) (string, func(), error) {
@@ -279,8 +309,38 @@ func (k *uploadSink) put(rawName, declared string, body io.Reader) (uploaded, er
 		return uploaded{}, &uploadError{http.StatusRequestEntityTooLarge, fmt.Sprintf("「%s」超过 %d MiB", name, k.maxFile>>20)}
 	}
 	// Make room by deleting the oldest uploads; this request's own files stay.
-	if trimUploads(k.root, uploadCap, k.made) > uploadCap {
-		return uploaded{}, &uploadError{http.StatusInsufficientStorage, fmt.Sprintf("上传目录已满（上限 %d MiB）", uploadCap>>20)}
+	capLimit := uploadCap
+	now := time.Now()
+	uploadSizeCache.Lock()
+	entry := uploadSizeEntryLocked(k.root)
+	hit := entry.valid && now.Sub(entry.at) < uploadSizeCacheTTL && n <= capLimit && entry.size <= capLimit-n
+	var genBefore uint64
+	if hit {
+		entry.size += n
+		entry.gen++
+	} else {
+		entry.valid = false
+		entry.gen++
+		genBefore = entry.gen
+	}
+	uploadSizeCache.Unlock()
+	if !hit {
+		rem := trimUploads(k.root, capLimit, k.made)
+		uploadSizeCache.Lock()
+		entry := uploadSizeEntryLocked(k.root)
+		if entry.gen == genBefore {
+			entry.valid = true
+			entry.size = rem
+			entry.at = time.Now()
+			entry.gen++
+		} else {
+			entry.valid = false
+			entry.gen++
+		}
+		uploadSizeCache.Unlock()
+		if rem > capLimit {
+			return uploaded{}, &uploadError{http.StatusInsufficientStorage, fmt.Sprintf("上传目录已满（上限 %d MiB）", capLimit>>20)}
+		}
 	}
 	if kind == "" && n == 0 && (claimsType || claimsExt) {
 		return uploaded{}, &uploadError{http.StatusBadRequest, fmt.Sprintf("「%s」是空文件", name)}
@@ -302,6 +362,7 @@ func (k *uploadSink) undo() error {
 		}
 	}
 	removeEmptyUploadDateDir(k.dateDir)
+	invalidateUploadSizeCache(k.root)
 	return errors.Join(errs...)
 }
 
@@ -450,12 +511,12 @@ func cleanUploads(root string, now time.Time) error {
 		}
 		return err
 	}
-	pinned, err := queuedUploadDirs(root) // BG104-03: still named by a waiting message
-	if err != nil {
-		log.Printf("uploads: not cleaned, a queue file is unreadable: %v", err) // BG129-02
-		return fmt.Errorf("uploads not cleaned, a queue file is unreadable: %w", err)
-	}
-	var errs []error
+	var (
+		pinned       map[string]bool
+		pinnedLoaded bool
+		removedAny   bool
+		errs         []error
+	)
 	for _, d := range days {
 		if !d.IsDir() || !uploadDateDir.MatchString(d.Name()) {
 			continue
@@ -473,19 +534,22 @@ func cleanUploads(root string, now time.Time) error {
 				continue
 			}
 			dirPath := filepath.Join(dayPath, e.Name())
-			func() {
+			tryClean := func() (needPinned bool) {
 				// Check and remove one directory under the registry lock so
 				// newUploadDir cannot claim it between those operations.
 				liveUploadDirs.Lock()
 				defer liveUploadDirs.Unlock()
 				if liveUploadDirs.dirs[dirPath] {
-					return
+					return false
 				}
 				info, err := e.Info()
 				if err != nil {
-					return // removed meanwhile
+					return false // removed meanwhile
 				}
 				age := now.Sub(info.ModTime())
+				if age <= uploadIncompleteKeep {
+					return false
+				}
 				// An unfinished upload is removed after a short grace period; a
 				// completed one follows the seven-day retention. Directories from
 				// older versions have no marker and are never mistaken for partial.
@@ -494,20 +558,43 @@ func cleanUploads(root string, now time.Time) error {
 					keep = uploadIncompleteKeep
 				}
 				if age <= keep {
-					return
+					return false
 				}
-				if pinned[dirPath] && keep == uploadKeep {
-					return // a completed upload a waiting message still names
+				if keep == uploadKeep {
+					if !pinnedLoaded {
+						return true
+					}
+					if pinned[dirPath] {
+						return false // a completed upload a waiting message still names
+					}
 				}
+				removedAny = true
 				if err := os.RemoveAll(dirPath); err != nil {
 					errs = append(errs, err)
 					// What RemoveAll took out of the directory bumped its mtime;
 					// put it back so the next sweep still sees it as expired.
 					os.Chtimes(dirPath, info.ModTime(), info.ModTime())
 				}
-			}()
+				return false
+			}
+			if tryClean() {
+				var qerr error
+				pinned, qerr = queuedUploadDirs(root) // BG104-03: still named by a waiting message
+				pinnedLoaded = true
+				if qerr != nil {
+					log.Printf("uploads: not cleaned, a queue file is unreadable: %v", qerr) // BG129-02
+					if removedAny {
+						invalidateUploadSizeCache(root)
+					}
+					return fmt.Errorf("uploads not cleaned, a queue file is unreadable: %w", qerr)
+				}
+				tryClean()
+			}
 		}
 		removeEmptyUploadDateDir(dayPath)
+	}
+	if removedAny {
+		invalidateUploadSizeCache(root)
 	}
 	return errors.Join(errs...)
 }
@@ -534,13 +621,6 @@ func trimUploads(root string, limit int64, protect []string) int64 {
 		keep[p] = true
 	}
 	liveUploadDirs.Unlock()
-	pinned, err := queuedUploadDirs(root) // BG104-03
-	if err != nil {
-		log.Printf("uploads: not trimmed, a queue file is unreadable: %v", err) // BG129-02
-	}
-	for p := range pinned {
-		keep[p] = true
-	}
 	var total, own int64
 	var old []dir
 	days, _ := os.ReadDir(root)
@@ -576,13 +656,31 @@ func trimUploads(root string, limit int64, protect []string) int64 {
 			}
 		}
 	}
-	if own > limit || err != nil { // cannot fit, or unknown pins: keep the others
+	if total <= limit || own > limit {
 		return total
+	}
+	pinned, err := queuedUploadDirs(root) // BG104-03
+	if err != nil {
+		log.Printf("uploads: not trimmed, a queue file is unreadable: %v", err) // BG129-02
+		return total
+	}
+	if len(pinned) > 0 {
+		for _, d := range old {
+			if pinned[d.path] {
+				own += d.size
+			}
+		}
+		if own > limit {
+			return total
+		}
 	}
 	sort.Slice(old, func(i, j int) bool { return old[i].mod.Before(old[j].mod) })
 	for _, d := range old {
 		if total <= limit {
 			break
+		}
+		if pinned[d.path] {
+			continue
 		}
 		removed := false
 		liveUploadDirs.Lock()

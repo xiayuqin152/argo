@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -598,3 +599,206 @@ func TestQueueBoundedWriteRoutesAndMaxFullHTML(t *testing.T) {
 		t.Fatal("full read rebound a native record to a replacement identity")
 	}
 }
+
+func TestQueueBoundedFastPathBoundaryAndCancellation(t *testing.T) {
+	t.Parallel()
+	for _, capVal := range []int{8, 16, 64, 32 << 10} {
+		limit := (capVal - 2) / 6
+		// Exactly (cap-2)/6 of '<' fits within cap even when every byte escapes to <.
+		preview := newQueuePreviewStrings(context.Background())
+		preview.cap = capVal
+		atLimit := strings.Repeat("<", limit)
+		orig := atLimit
+		var fields []string
+		previewQueueString(&atLimit, "text", &fields, preview)
+		if preview.err != nil || atLimit != orig || len(fields) != 0 {
+			t.Fatalf("cap=%d limit=%d: unexpectedly modified/errored: len=%d fields=%v err=%v", capVal, limit, len(atLimit), fields, preview.err)
+		}
+		if preview.values != nil {
+			t.Fatalf("cap=%d limit=%d: fast path should not allocate preview.values", capVal, limit)
+		}
+
+		// One more '<' exceeds cap and must enter BoundedJSONText, lazily creating values.
+		overLimit := strings.Repeat("<", limit+1)
+		fields = nil
+		previewQueueString(&overLimit, "text", &fields, preview)
+		if preview.err != nil || len(fields) != 1 || fields[0] != "text" {
+			t.Fatalf("cap=%d limit+1=%d: expected truncation, got fields=%v err=%v", capVal, limit+1, fields, preview.err)
+		}
+		if preview.values == nil {
+			t.Fatalf("cap=%d limit+1=%d: slow path should initialize preview.values", capVal, limit+1)
+		}
+	}
+
+	// Shrinking cap pass: string skipped at 32 KiB enters slow path when cap shrinks to 8.
+	preview := newQueuePreviewStrings(context.Background())
+	preview.cap = 32 << 10
+	s := "<<"
+	var fields []string
+	previewQueueString(&s, "text", &fields, preview)
+	if preview.values != nil || len(fields) != 0 || s != "<<" {
+		t.Fatalf("initial large cap did not stay on fast path: values=%v fields=%v s=%q", preview.values, fields, s)
+	}
+	preview.cap = 8
+	previewQueueString(&s, "text", &fields, preview)
+	if preview.values == nil || len(fields) != 1 || fields[0] != "text" {
+		t.Fatalf("shrunk cap did not enter slow path and truncate: values=%v fields=%v s=%q", preview.values, fields, s)
+	}
+
+	// Cancellation parity: canceled context fails even for empty/short strings on fast path.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceledPreview := newQueuePreviewStrings(ctx)
+	canceledPreview.cap = 32 << 10
+	short := "ok"
+	previewQueueString(&short, "text", &fields, canceledPreview)
+	if canceledPreview.err != context.Canceled {
+		t.Fatalf("canceled short string err = %v, want context.Canceled", canceledPreview.err)
+	}
+}
+
+func TestQueueBoundedConcurrentImmutabilityAndPastedOut(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, _, run := boundedQueueFixture(t)
+	longPaste := strings.Repeat("<", 50<<10)
+	v := boundaryQueue("<", 1, 1, 0)
+	v.PastedOut = &pastedOut{ID: "p1", Text: longPaste}
+	before := cloneQueueView(v)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/agents/{run}/queue", boundedQueueResponse(s.idempotent(func(w http.ResponseWriter, r *http.Request) {
+		writeQueueJSON(w, http.StatusOK, DeliverResult{Item: &v.Items[0], Queue: v})
+	})))
+
+	// Prime attempt cache via bounded POST, then race bounded + legacy replays.
+	base := "/api/agents/" + run + "/queue"
+	if w := boundaryRequest(mux, "POST", base+"?bounded=1", nil, "race-pasted-out-01"); w.Code != http.StatusOK {
+		t.Fatalf("initial bounded POST: %d %s", w.Code, w.Body.String())
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		bounded := i%2 == 0
+		go func() {
+			defer wg.Done()
+			path := base
+			if bounded {
+				path += "?bounded=1"
+			}
+			w := boundaryRequest(mux, "POST", path, nil, "race-pasted-out-01")
+			if w.Code != http.StatusOK {
+				t.Errorf("replay bounded=%v status=%d", bounded, w.Code)
+				return
+			}
+			if !bounded {
+				var full DeliverResult
+				if err := json.Unmarshal(w.Body.Bytes(), &full); err != nil || full.Queue.PastedOut == nil || full.Queue.PastedOut.Text != longPaste {
+					t.Errorf("legacy replay PastedOut corrupted: err=%v len=%d", err, len(full.Queue.PastedOut.Text))
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if !reflect.DeepEqual(v, before) {
+		t.Fatal("boundedQueueBody mutated original queueView/PastedOut")
+	}
+}
+
+func TestQueueBoundedManifestDeletionAndCorruption(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, mux, run := boundedQueueFixture(t)
+	v := boundaryQueue("A", 0, 1, 0)
+	q := &runQueue{loaded: true, doc: queueDoc{Items: v.Items}}
+	s.queue.runs[run] = q
+	base := "/api/agents/" + run + "/queue"
+
+	// Prime stat-cached ManifestReadOnly.
+	if w := boundaryRequest(mux, "GET", base+"?bounded=1", nil, ""); w.Code != http.StatusOK {
+		t.Fatalf("initial bounded GET: %d %s", w.Code, w.Body.String())
+	}
+	if w := boundaryRequest(mux, "GET", base+"/"+v.Items[0].ID, nil, ""); w.Code != http.StatusOK {
+		t.Fatalf("initial full item GET: %d %s", w.Code, w.Body.String())
+	}
+
+	dir, err := store.Dir(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(dir, "manifest.json")
+
+	// Corrupt manifest.json: readQueueBinding must detect invalidation via ManifestReadOnly
+	// and boundedQueueResponse must preserve the storage error (500, not queue_response_too_large).
+	if err := os.WriteFile(manifestPath, []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readQueueBinding(run); err == nil {
+		t.Fatal("readQueueBinding returned stale cached manifest after corruption")
+	}
+	directMux := http.NewServeMux()
+	directMux.HandleFunc("GET /api/agents/{run}/queue", boundedQueueResponse(func(w http.ResponseWriter, r *http.Request) {
+		writeQueueJSON(w, http.StatusOK, v)
+	}))
+	if w := boundaryRequest(directMux, "GET", base+"?bounded=1", nil, ""); w.Code != http.StatusInternalServerError || bytes.Contains(w.Body.Bytes(), []byte("queue_response_too_large")) {
+		t.Fatalf("corrupt manifest bounded wrapper: status=%d body=%s", w.Code, w.Body.String())
+	}
+	// Through full mux, queueOf rejects unreadable manifest via ManifestReadOnly as 404.
+	if w := boundaryRequest(mux, "GET", base+"?bounded=1", nil, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("corrupt manifest bounded GET: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := boundaryRequest(mux, "GET", base+"/"+v.Items[0].ID, nil, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("corrupt manifest full item GET: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// Delete manifest.json: readQueueBinding and bounded wrapper must see os.ErrNotExist (404).
+	if err := os.Remove(manifestPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readQueueBinding(run); !os.IsNotExist(err) {
+		t.Fatalf("readQueueBinding after delete = %v, want os.ErrNotExist", err)
+	}
+	if w := boundaryRequest(directMux, "GET", base+"?bounded=1", nil, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("deleted manifest bounded wrapper: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := boundaryRequest(mux, "GET", base+"?bounded=1", nil, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("deleted manifest bounded GET: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := boundaryRequest(mux, "GET", base+"/"+v.Items[0].ID, nil, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("deleted manifest full item GET: status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestQueueBoundedPreservesNotSent(t *testing.T) {
+	ctx := context.Background()
+	raw := []byte(`{"error":"队列已满","notSent":true}` + "\n")
+	out, err := boundedQueueError(ctx, raw)
+	if err != nil {
+		t.Fatalf("boundedQueueError: %v", err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(out, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if fields["notSent"] != true || fields["bounded"] != true {
+		t.Fatalf("boundedQueueError lost notSent: %s", out)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/agents/{run}/queue", boundedQueueResponse(func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusConflict, markNotSent(errHeld{"waiting"}))
+	}))
+	w := boundaryRequest(mux, "POST", "/api/agents/r1/queue?bounded=2", nil, "")
+	var bad map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &bad); err != nil || w.Code != http.StatusBadRequest || bad["notSent"] != true {
+		t.Fatalf("invalid bounded query = %d %s, want 400 with notSent:true", w.Code, w.Body.String())
+	}
+	w2 := boundaryRequest(mux, "POST", "/api/agents/r1/queue?bounded=1", nil, "")
+	var conflict map[string]any
+	if err := json.Unmarshal(w2.Body.Bytes(), &conflict); err != nil || w2.Code != http.StatusConflict || conflict["notSent"] != true || conflict["bounded"] != true {
+		t.Fatalf("bounded 409 notSent = %d %s, want 409 with notSent:true & bounded:true", w2.Code, w2.Body.String())
+	}
+}
+

@@ -11,7 +11,7 @@ import (
 
 func queueFail(w http.ResponseWriter, err error) {
 	var held errHeld
-	if errors.As(err, &held) {
+	if errors.As(err, &held) || errors.Is(err, errWakeOrigin) {
 		writeError(w, http.StatusConflict, err)
 		return
 	}
@@ -74,11 +74,11 @@ func (s *Server) postQueue(w http.ResponseWriter, r *http.Request) {
 	if body.Target != nil {
 		m, err := s.agents.manifest(r.PathValue("run"))
 		if err != nil {
-			queueFail(w, err)
+			queueFail(w, markNotSent(err))
 			return
 		}
 		if !body.Target.Matches(managedOrigin(m)) {
-			writeError(w, http.StatusConflict, errWakeOrigin)
+			queueFail(w, markNotSent(errWakeOrigin))
 			return
 		}
 		origin := managedOrigin(m)
@@ -90,7 +90,7 @@ func (s *Server) postQueue(w http.ResponseWriter, r *http.Request) {
 		// delivery must reject it, never bind it to a later conversation.
 		man, err := s.agents.manifest(r.PathValue("run"))
 		if err != nil {
-			queueFail(w, err)
+			queueFail(w, markNotSent(err))
 			return
 		}
 		origin := managedOrigin(man)
@@ -110,7 +110,7 @@ func (s *Server) editQueue(w http.ResponseWriter, r *http.Request, change func(q
 	run := r.PathValue("run")
 	q, t, terms, err := s.queueOf(run)
 	if err != nil {
-		queueFail(w, err)
+		queueFail(w, markNotSent(err))
 		return
 	}
 	defer s.queue.release(run, q)
@@ -124,13 +124,13 @@ func (s *Server) editQueue(w http.ResponseWriter, r *http.Request, change func(q
 		var held errHeld
 		switch {
 		case errors.Is(err, errDelivered):
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error(), "delivered": true})
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error(), "delivered": true, "notSent": true})
 		case errors.Is(err, errNoItem):
-			writeError(w, http.StatusNotFound, err)
+			writeError(w, http.StatusNotFound, markNotSent(err))
 		case errors.Is(err, errQueueChanged), errors.As(err, &held):
-			writeError(w, http.StatusConflict, err)
+			writeError(w, http.StatusConflict, markNotSent(err))
 		default:
-			fail(w, err)
+			fail(w, markNotSent(err))
 		}
 		return
 	}
@@ -159,7 +159,7 @@ func (s *Server) putQueueItem(w http.ResponseWriter, r *http.Request) {
 		Submit *bool   `json:"submit"`
 	}
 	if err := decode(r, queueMaxBody, &body); err != nil {
-		fail(w, err)
+		fail(w, markNotSent(err))
 		return
 	}
 	id := r.PathValue("id")
@@ -241,12 +241,12 @@ func (s *Server) clearQueue(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.ContentLength != 0 {
 		if err := decode(r, 1<<16, &body); err != nil {
-			fail(w, err)
+			fail(w, markNotSent(err))
 			return
 		}
 	}
 	if body.IDs == nil {
-		fail(w, invalid("缺少 ids：清空只撤回列出的消息"))
+		fail(w, markNotSent(invalid("缺少 ids：清空只撤回列出的消息")))
 		return
 	}
 	gone := func(it queueItem) bool { return slices.Contains(*body.IDs, it.ID) }
@@ -288,7 +288,7 @@ func (s *Server) reorderQueue(w http.ResponseWriter, r *http.Request) {
 		Order []string `json:"order"`
 	}
 	if err := decode(r, 1<<16, &body); err != nil {
-		fail(w, err)
+		fail(w, markNotSent(err))
 		return
 	}
 	s.editQueue(w, r, func(q *runQueue) error {
@@ -328,25 +328,26 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 	run := r.PathValue("run")
 	q, t, terms, err := s.queueOf(run)
 	if err != nil {
-		queueFail(w, err)
+		queueFail(w, markNotSent(err))
 		return
 	}
 	defer s.queue.release(run, q)
 	if hold := nowHold(t); hold != "" {
-		writeError(w, http.StatusConflict, errors.New(hold))
+		writeError(w, http.StatusConflict, markNotSent(errors.New(hold)))
 		return
 	}
 	q.mu.Lock()
 	if q.interrupting {
 		q.mu.Unlock()
-		writeError(w, http.StatusConflict, errors.New("「打断并发送」还在进行，稍后再试"))
+		writeError(w, http.StatusConflict, markNotSent(errors.New("「打断并发送」还在进行，稍后再试")))
 		return
 	}
 	if q.switchingModel {
 		q.mu.Unlock()
-		writeError(w, http.StatusConflict, errors.New(modelSwitchHold))
+		writeError(w, http.StatusConflict, markNotSent(errors.New(modelSwitchHold)))
 		return
 	}
+	handedOff := false
 	n, err := func() (int, error) {
 		if !q.doc.HeldAt.IsZero() {
 			// 「立即发送」 is the user's go-ahead after 「打断」.
@@ -360,7 +361,7 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 			i := 0
 			if id != "" {
 				if i = indexOf(q.doc.Items, id); i < 0 {
-					return n, errNoItem
+					return n, markNotSent(errNoItem)
 				}
 			} else {
 				i = slices.IndexFunc(q.doc.Items, func(it queueItem) bool { return !it.nativeAccepted() })
@@ -370,35 +371,35 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 			}
 			it := q.doc.Items[i]
 			if it.Native != nil {
-				return n, errHeld{nativeReadOnly + ": " + it.Native.Note}
+				return n, markNotSent(errHeld{nativeReadOnly + ": " + it.Native.Note})
 			}
 			if why := q.nativeUnknownHold(); why != "" {
-				return n, errHeld{why}
+				return n, markNotSent(errHeld{why})
 			}
 			if it.DeliveryUnknown != "" {
-				return n, errHeld{unknownDeliveryHold(it)}
+				return n, markNotSent(errHeld{unknownDeliveryHold(it)})
 			}
 			if it.Target != nil {
 				if err := s.queue.checkIdentity(t, it); errors.Is(err, errWakeOrigin) {
 					if err := s.queue.discardSession(run, q, it, err); err != nil {
 						return n, err
 					}
-					return n, errWakeOrigin
+					return n, markNotSent(errWakeOrigin)
 				}
 			}
 			if p := q.pastedHead(); p != nil && p.ID != it.ID {
-				return n, errHeld{pastedHold} // it would join the pasted text
+				return n, markNotSent(errHeld{pastedHold}) // it would join the pasted text
 			}
 			// After a failed native hand-off, 「立即发送」 is the user's way out:
 			// it pastes, as the hold says. A pasted message gets its Enter.
-			var handled bool
+			var handled, changed bool
 			var nativeErr error
 			if it.Pasted != nil {
 				out, err := s.queue.enterPasted(q, t, it)
 				if err != nil {
 					if errors.Is(err, errAgentInputUnknown) {
 						q.markUnknown(it, err)
-						return n, errors.Join(err, q.save(run))
+						return n, markMaybeSent(errors.Join(err, q.save(run)))
 					}
 					return n, err
 				}
@@ -411,7 +412,10 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 				}
 				handled = true
 			} else if f := q.doc.Native; f == nil || f.Item != it.ID {
-				handled, nativeErr = s.queue.native(run, q, t, it)
+				handled, changed, nativeErr = s.queue.nativeDeliver(run, q, t, it)
+				if changed {
+					handedOff = true
+				}
 			}
 			if errors.Is(nativeErr, errWakeOrigin) {
 				if err := s.queue.discardSession(run, q, it, nativeErr); err != nil {
@@ -425,7 +429,8 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 			if f := q.doc.Native; f != nil && f.Item == it.ID {
 				q.doc.Native = nil
 			}
-			if handled && q.doc.Items[i].Native != nil {
+			if idx := indexOf(q.doc.Items, it.ID); handled && idx >= 0 && q.doc.Items[idx].Native != nil {
+				handedOff = true
 				if id != "" {
 					return n, nil
 				}
@@ -436,25 +441,25 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 			} else if err := s.queue.write(q, t, it); err != nil {
 				if errors.Is(err, errWakeOrigin) {
 					if serr := s.queue.discardSession(run, q, it, err); serr != nil {
-						return n, serr
+						return n, markMaybeSent(serr)
 					}
 					return n, err
 				}
 				if errors.Is(err, errAgentInputUnknown) {
 					q.markUnknown(it, err)
-					return n, errors.Join(err, q.save(run))
+					return n, markMaybeSent(errors.Join(err, q.save(run)))
 				}
 				var noEnter errNoEnter
 				if errors.As(err, &noEnter) {
 					// Pasted without its Enter: used up, not sent again.
 					if err := q.completePTY(run, it, false, noEnter.msg); err != nil {
-						return n + 1, err
+						return n + 1, markMaybeSent(err)
 					}
-					return n + 1, errHeld{noEnter.msg}
+					return n + 1, markMaybeSent(errHeld{noEnter.msg})
 				}
 				var notAt errNotAtPrompt
 				if errors.As(err, &notAt) {
-					return n, errHeld{notAt.msg + "，没有写入"}
+					return n, markNotSent(errHeld{notAt.msg + "，没有写入"})
 				}
 				return n, err
 			}
@@ -476,6 +481,9 @@ func (s *Server) sendQueue(w http.ResponseWriter, r *http.Request, id string) {
 	q.mu.Unlock()
 	s.queue.changed(run, terms)
 	if err != nil {
+		if n > 0 || handedOff {
+			err = markMaybeSent(err)
+		}
 		if errors.Is(err, errNoItem) {
 			writeError(w, http.StatusNotFound, err)
 			return
@@ -500,6 +508,7 @@ func (s *Server) registerQueue(mux *http.ServeMux) {
 
 	mux.HandleFunc("PUT /api/agents/{run}/queue", boundedQueueResponse(s.reorderQueue))
 	mux.HandleFunc("DELETE /api/agents/{run}/queue", boundedQueueResponse(s.clearQueue))
+	mux.HandleFunc("DELETE /api/agents/{run}/queue/native", boundedQueueResponse(s.hideAcceptedNativeQueueItems))
 	mux.HandleFunc("POST /api/agents/{run}/queue/flush", boundedQueueResponse(s.flushQueue))
 	mux.HandleFunc("PUT /api/agents/{run}/queue/{id}", boundedQueueResponse(s.putQueueItem))
 	mux.HandleFunc("DELETE /api/agents/{run}/queue/{id}", boundedQueueResponse(s.deleteQueueItem))

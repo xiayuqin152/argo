@@ -210,7 +210,7 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	out, err := s.sessionViews(r.Context(), ws, scopes, r.URL.Query().Get("q"))
+	out, err := s.sessionViewsWith(r.Context(), ws, scopes, r.URL.Query().Get("q"), true)
 	if err != nil {
 		fail(w, err)
 		return
@@ -218,10 +218,203 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// liveSessionSet indexes native sessions that are actively running right now
+// (externally, in an Argo managed terminal/task, or in an unmanaged terminal).
+// Entries are scoped by (engine, id, canonicalHome); an empty home acts as a
+// wildcard only when the live process's home could not be resolved.
+type liveSessionSet struct {
+	byHome   map[string]struct{}
+	anyHome  map[string]struct{}
+	wildcard map[string]struct{}
+	canon    map[string]string
+}
+
+func (l *liveSessionSet) canonical(home string) string {
+	if home == "" {
+		return ""
+	}
+	if l.canon == nil {
+		l.canon = map[string]string{}
+	}
+	if c, ok := l.canon[home]; ok {
+		return c
+	}
+	c := paths.Canonical(home)
+	l.canon[home] = c
+	return c
+}
+
+func (l *liveSessionSet) add(engine, id, home string) {
+	if engine == "" || id == "" {
+		return
+	}
+	base := sessionTitleKey(engine, id)
+	if home == "" {
+		if l.wildcard == nil {
+			l.wildcard = map[string]struct{}{}
+		}
+		l.wildcard[base] = struct{}{}
+		return
+	}
+	if l.byHome == nil {
+		l.byHome = map[string]struct{}{}
+	}
+	if l.anyHome == nil {
+		l.anyHome = map[string]struct{}{}
+	}
+	l.byHome[base+"\x00"+l.canonical(home)] = struct{}{}
+	l.anyHome[base] = struct{}{}
+}
+
+func (l *liveSessionSet) has(sess sessions.Session) bool {
+	if l == nil || sess.Engine == "" || sess.ID == "" {
+		return false
+	}
+	base := sessionTitleKey(sess.Engine, sess.ID)
+	if _, ok := l.wildcard[base]; ok {
+		return true
+	}
+	if sess.Home == "" {
+		_, ok := l.anyHome[base]
+		return ok
+	}
+	if len(l.byHome) == 0 {
+		return false
+	}
+	_, ok := l.byHome[base+"\x00"+l.canonical(sess.Home)]
+	return ok
+}
+
+func manualSessionHome(ms providers.ManualSession) string {
+	if ms.Transcript == "" {
+		return ""
+	}
+	switch ms.Engine {
+	case "claude":
+		// <home>/projects/<dir>/<id>.jsonl
+		projectsDir := filepath.Dir(filepath.Dir(ms.Transcript))
+		if filepath.Base(projectsDir) == "projects" {
+			return filepath.Dir(projectsDir)
+		}
+	case "codex":
+		// <home>/sessions/.../<file>.jsonl
+		for dir := filepath.Dir(ms.Transcript); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+			if filepath.Base(dir) == "sessions" {
+				return filepath.Dir(dir)
+			}
+		}
+	}
+	return ""
+}
+
+// liveSessionSet gathers all live native sessions from process evidence, active
+// or queued background tasks, and read-only ptyd terminals (managed manifests
+// and cached unmanaged terminal observations). It never spawns ptyd or mutates
+// persisted state.
+func (s *Server) liveSessionSet() *liveSessionSet {
+	set := &liveSessionSet{}
+
+	// 1. Live CLI processes (Claude registries + /proc agent trees).
+	if s.sessions != nil {
+		for _, ls := range s.sessions.LiveSessions() {
+			set.add(ls.Engine, ls.ID, ls.Home)
+		}
+	}
+
+	// 2. Active or queued Argo background tasks (read-only).
+	tasks, _ := providers.ListTasksReadOnly()
+	defaultHomes := map[string]string{}
+	defaultHome := func(engine string) string {
+		if h, ok := defaultHomes[engine]; ok {
+			return h
+		}
+		h := providers.NativeHome(model.Manifest{Profile: model.Profile{Engine: engine}})
+		defaultHomes[engine] = h
+		return h
+	}
+	for _, t := range tasks {
+		if t.Ended() || t.SessionID == "" || t.Engine == "" {
+			continue
+		}
+		home := t.NativeHome
+		if home == "" {
+			home = defaultHome(t.Engine)
+		}
+		set.add(t.Engine, t.SessionID, home)
+	}
+
+	// 3. Alive ptyd terminals (read-only, never spawning ptyd): managed
+	// manifests and cached unmanaged terminal observations.
+	if s.PTY != nil && s.PTY.Socket != "" {
+		list, err := (&ptyd.Client{Socket: s.PTY.Socket}).List()
+		if err == nil {
+			for _, info := range list {
+				if !info.Alive {
+					continue
+				}
+				if meta := agentOf(info); meta != nil && meta.Run != "" {
+					var m model.Manifest
+					var found bool
+					if s.agents != nil {
+						s.agents.mu.Lock()
+						e := s.agents.runs[meta.Run]
+						s.agents.mu.Unlock()
+						if e != nil {
+							e.mu.Lock()
+							m = e.manifest
+							e.mu.Unlock()
+							found = true
+						}
+					}
+					if !found {
+						if loaded, _, err := store.ManifestReadOnlyLimited(meta.Run, 1<<20); err == nil {
+							m = loaded
+							found = true
+						}
+					}
+					if found && m.Profile.Engine != "" {
+						b := providers.BindExplicit(m)
+						if b.SessionID != "" {
+							set.add(m.Profile.Engine, b.SessionID, providers.RunSessionHomeFor(m, b))
+						}
+						if m.RootSessionID != "" && m.RootSessionID != b.SessionID {
+							set.add(m.Profile.Engine, m.RootSessionID, providers.NativeHome(m))
+						}
+					}
+					continue
+				}
+				s.terminalObservations.mu.Lock()
+				o := s.terminalObservations.terms[info.ID]
+				s.terminalObservations.mu.Unlock()
+				if o == nil {
+					continue
+				}
+				o.mu.Lock()
+				ok := o.sessionOK && o.sessionPID == info.PID
+				ms := o.session
+				o.mu.Unlock()
+				if !ok || ms.Engine == "" || ms.ID == "" {
+					continue
+				}
+				if ms.ProcessStart != "" && ms.PID > 0 && providers.ProcessStart(ms.PID) != ms.ProcessStart {
+					continue
+				}
+				set.add(ms.Engine, ms.ID, manualSessionHome(ms))
+			}
+		}
+	}
+
+	return set
+}
+
 // sessionViews are the history rows of the native sessions whose cwd is in
 // one of scopes (ws first), matching q in the displayed title or the first
-// prompt; the history library and the composer's @ sessions (FT177-01).
+// prompt; used by the composer's @ sessions (FT177-01) without end metadata.
 func (s *Server) sessionViews(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, q string) ([]sessionView, error) {
+	return s.sessionViewsWith(ctx, ws, scopes, q, false)
+}
+
+func (s *Server) sessionViewsWith(ctx context.Context, ws workspace.Workspace, scopes []workspace.Workspace, q string, includeEnd bool) ([]sessionView, error) {
 	projects := map[string]string{}
 	project := func(w workspace.Workspace) string {
 		if name, ok := projects[w.ID]; ok {
@@ -256,6 +449,7 @@ func (s *Server) sessionViews(ctx context.Context, ws workspace.Workspace, scope
 	// Roots match in their saved and their symlink-resolved spelling
 	// (sessionScope, sessions_ux S3).
 	spelled := vaultScopes(scopes)
+	var live *liveSessionSet
 	for _, sess := range list {
 		owner, context := vaultOwner(sess.CWD, spelled)
 		if context == "" {
@@ -275,8 +469,19 @@ func (s *Server) sessionViews(ctx context.Context, ws workspace.Workspace, scope
 		if owner.ID != ws.ID {
 			v.WSName = workspaceLabel(project(owner), owner.Name)
 		}
-		if end, ok := runs.ended[run.ID]; hasRun && ok {
-			v.Run, v.EndReason, v.ExitCode, v.EndMemory, v.Ended = run.ID, end.reason, end.code, hostres.View(end.memory), end.at
+		if includeEnd {
+			if end, ok := runs.ended[run.ID]; hasRun && ok {
+				suppress := false
+				if end.reason != model.EndPTYDLost {
+					if live == nil {
+						live = s.liveSessionSet()
+					}
+					suppress = live.has(sess)
+				}
+				if !suppress {
+					v.Run, v.EndReason, v.ExitCode, v.EndMemory, v.Ended = run.ID, end.reason, end.code, hostres.View(end.memory), end.at
+				}
+			}
 		}
 		v.Profile, v.ProfileMissing = originProfile(profiles, sess.Engine, sess.Home, run, hasRun)
 		out = append(out, v)

@@ -27,7 +27,7 @@ type queueReadBinding struct {
 }
 
 func readQueueBinding(run string) (queueReadBinding, error) {
-	m, err := store.Manifest(run)
+	m, err := store.ManifestReadOnly(run)
 	if err != nil {
 		return queueReadBinding{}, err
 	}
@@ -80,16 +80,18 @@ func cloneQueueView(v queueView) queueView {
 // the original encoded-body cache. Strings are immutable, so cloning pointer
 // metadata and slices freezes the outcome without encoding a huge full queue.
 func (r *recorder) captureQueueJSON(status int, value any) {
-	switch v := value.(type) {
-	case queueView:
-		value = cloneQueueView(v)
-	case DeliverResult:
-		v.Queue = cloneQueueView(v.Queue)
-		if v.Item != nil {
-			it := cloneQueueItem(*v.Item)
-			v.Item = &it
+	if !r.noQueueClone {
+		switch v := value.(type) {
+		case queueView:
+			value = cloneQueueView(v)
+		case DeliverResult:
+			v.Queue = cloneQueueView(v.Queue)
+			if v.Item != nil {
+				it := cloneQueueItem(*v.Item)
+				v.Item = &it
+			}
+			value = v
 		}
-		value = v
 	}
 	r.Header().Set("Content-Type", "application/json; charset=utf-8")
 	r.WriteHeader(status)
@@ -110,7 +112,7 @@ func boundedQueueResponse(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		query, queryErr := url.ParseQuery(r.URL.RawQuery)
 		if queryErr != nil {
-			fail(w, invalid("队列查询参数格式无效"))
+			fail(w, markNotSent(invalid("队列查询参数格式无效")))
 			return
 		}
 		values, present := query["bounded"]
@@ -119,14 +121,14 @@ func boundedQueueResponse(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if len(values) != 1 || values[0] != "1" {
-			fail(w, invalid("队列预览仅支持一个 bounded=1"))
+			fail(w, markNotSent(invalid("队列预览仅支持一个 bounded=1")))
 			return
 		}
 		ctx := r.Context()
 		if ctx.Err() != nil {
 			return
 		}
-		rec := &recorder{header: http.Header{}}
+		rec := &recorder{header: http.Header{}, noQueueClone: true}
 		next(rec, r)
 		if ctx.Err() != nil {
 			return
@@ -198,7 +200,7 @@ type queuePreviewStrings struct {
 }
 
 func newQueuePreviewStrings(ctx context.Context) *queuePreviewStrings {
-	return &queuePreviewStrings{ctx: ctx, values: map[string]*queuePreviewText{}}
+	return &queuePreviewStrings{ctx: ctx}
 }
 
 func previewQueueString(s *string, field string, fields *[]string, preview *queuePreviewStrings) {
@@ -207,6 +209,13 @@ func previewQueueString(s *string, field string, fields *[]string, preview *queu
 	}
 	if preview.err = preview.ctx.Err(); preview.err != nil {
 		return
+	}
+	// Every byte JSON-encodes to at most 6 bytes (\uXXXX), plus 2 quotes.
+	if preview.cap >= 2 && len(*s) <= (preview.cap-2)/6 {
+		return
+	}
+	if preview.values == nil {
+		preview.values = map[string]*queuePreviewText{}
 	}
 	value, found := preview.values[*s]
 	if !found {
@@ -247,7 +256,13 @@ func previewQueueItem(it queueItem, preview *queuePreviewStrings) queuePreviewIt
 }
 
 func previewQueueView(v queueView, binding queueReadBinding, preview *queuePreviewStrings) queuePreviewView {
-	out := queuePreviewView{queueView: cloneQueueView(v), queueReadBinding: binding,
+	base := v
+	base.Items, base.Later = nil, nil
+	if base.PastedOut != nil {
+		x := *base.PastedOut
+		base.PastedOut = &x
+	}
+	out := queuePreviewView{queueView: base, queueReadBinding: binding,
 		Items: make([]queuePreviewItem, len(v.Items)), Later: make([]queuePreviewItem, len(v.Later))}
 	for i, it := range v.Items {
 		out.Items[i] = previewQueueItem(it, preview)
@@ -372,11 +387,11 @@ type queueItemView struct {
 func (s *Server) getQueueItem(w http.ResponseWriter, r *http.Request) {
 	query, queryErr := url.ParseQuery(r.URL.RawQuery)
 	if queryErr != nil {
-		fail(w, invalid("队列查询参数格式无效"))
+		fail(w, markNotSent(invalid("队列查询参数格式无效")))
 		return
 	}
 	if query.Has("bounded") {
-		fail(w, invalid("单条队列读取始终返回全文，不支持 bounded"))
+		fail(w, markNotSent(invalid("单条队列读取始终返回全文，不支持 bounded")))
 		return
 	}
 	run, id := r.PathValue("run"), r.PathValue("id")
@@ -394,8 +409,8 @@ func (s *Server) getQueueItem(w http.ResponseWriter, r *http.Request) {
 		v.Item, v.Later = cloneQueueItem(q.later[i]), true
 	}
 	laterErr := q.laterErr
-	v.queueReadBinding, err = readQueueBinding(run)
 	q.mu.Unlock()
+	v.queueReadBinding, err = readQueueBinding(run)
 	if err != nil {
 		queueFail(w, err)
 		return

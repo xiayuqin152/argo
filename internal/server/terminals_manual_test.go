@@ -490,3 +490,37 @@ func providersProjectPath(cwd string) string {
 	}
 	return b.String()
 }
+
+func TestTerminalsManualDisplayNameAndFingerprintInvalidation(t *testing.T) {
+	if got := unmanagedDisplayName("claude"); got != "Claude Code" {
+		t.Fatalf("unmanagedDisplayName(claude) = %q, want Claude Code", got)
+	}
+	if got := unmanagedDisplayName("mycc"); got != "mycc" {
+		t.Fatalf("unmanagedDisplayName(mycc) = %q, want mycc", got)
+	}
+	if got := unmanagedDisplayName(" altcc "); got != "altcc" {
+		t.Fatalf("unmanagedDisplayName(altcc) = %q, want altcc", got)
+	}
+
+	// unmanagedFingerprint must invalidate on sessionID, ownerPID, ownerStart, cwd, and title.
+	base := &terminalUnmanaged{
+		Engine: "claude", Process: "mycc", Name: "mycc", CWD: "/repo/a", Title: "标题一",
+		ownerPID: 100, ownerStart: "start-1", State: "done",
+		Session: &unmanagedSession{Engine: "claude", ID: "sess-1"},
+	}
+	fp0 := fingerprintUnmanaged("ws1", base)
+	for name, mutate := range map[string]func(*terminalUnmanaged){
+		"sessionID":  func(u *terminalUnmanaged) { u.Session = &unmanagedSession{Engine: "claude", ID: "sess-2"} },
+		"ownerPID":   func(u *terminalUnmanaged) { u.ownerPID = 200 },
+		"ownerStart": func(u *terminalUnmanaged) { u.ownerStart = "start-2" },
+		"cwd":        func(u *terminalUnmanaged) { u.CWD = "/repo/b" },
+		"title":      func(u *terminalUnmanaged) { u.Title = "标题二" },
+	} {
+		copyU := *base
+		mutate(&copyU)
+		if fp1 := fingerprintUnmanaged("ws1", &copyU); fp1 == fp0 {
+			t.Fatalf("fingerprintUnmanaged ignored change in %s", name)
+		}
+	}
+}
+

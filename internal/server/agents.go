@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -558,6 +559,7 @@ func (h *agentHub) teamWithManifest(run, terminal string, includeProcess bool) (
 	v.observed = raw
 	v.processExited = e.snap.ProcessExited
 	v.Asks = currentAsks(v.Asks, snap, e.track.ResetAt)
+	v.Workflows = currentWorkflows(v.Workflows, snap, e.track.ResetAt)
 	v.Members = currentMembers(v.Members, snap, e.manifest.Profile.Engine, e.track.ResetAt, now)
 	for i := range v.Asks {
 		ask := &v.Asks[i]
@@ -778,7 +780,22 @@ func (h *agentHub) member(ctx context.Context, run, id string) (memberDetail, bo
 		return memberDetail{}, false, err
 	}
 	defer e.mu.Unlock()
-	v, ok := buildMemberWithMetadata(e.manifest, e.snap, id, e.metadata)
+	snap := e.snap
+	if len(snap.Agents) > 1 {
+		now := time.Now()
+		activeWfs := activeWorkflowSet(snap, e.track.ResetAt)
+		for i := 1; i < len(snap.Agents); i++ {
+			if snap.Agents[i].ID == id {
+				if reconciled, changed := reconcileMember(snap, snap.Agents[i], activeWfs, e.track.ResetAt, now); changed {
+					agents := slices.Clone(snap.Agents)
+					agents[i] = reconciled
+					snap.Agents = agents
+				}
+				break
+			}
+		}
+	}
+	v, ok := buildMemberWithMetadata(e.manifest, snap, id, e.metadata)
 	return v, ok, nil
 }
 
@@ -940,17 +957,7 @@ func (s *Server) agentTerminals() (map[string]ptyd.Info, error) {
 	return out, nil
 }
 
-// agentCardTerminals includes released shells' read-only run history. Writes
-// use agentTerminals above, which excludes them even though their PTY is alive.
-func (s *Server) agentCardTerminals() (map[string]ptyd.Info, error) {
-	list, err := s.PTY.List()
-	if err != nil {
-		return nil, err
-	}
-	return s.agentsFromTerminals(list), nil
-}
-
-func (s *Server) agentsFromTerminals(list []ptyd.Info) map[string]ptyd.Info {
+func latestAgentTerminals(list []ptyd.Info) map[string]ptyd.Info {
 	out := map[string]ptyd.Info{}
 	for _, info := range list {
 		m := agentOf(info)
@@ -963,8 +970,56 @@ func (s *Server) agentsFromTerminals(list []ptyd.Info) map[string]ptyd.Info {
 			}
 		}
 	}
+	return out
+}
+
+func (s *Server) releasedShellHasUnmanagedCLI(info ptyd.Info) bool {
+	if agentOf(info) != nil || endedAgentOf(info) == nil || !info.Alive || info.PID <= 0 {
+		return false
+	}
+	engine, _ := providers.UnmanagedProcessEngine(s.terminalObservations.foreground(info, providers.ForegroundProcesses))
+	return engine != ""
+}
+
+// agentCardTerminals includes released shells' read-only run history. Writes
+// use agentTerminals above, which excludes them even though their PTY is alive.
+func (s *Server) agentCardTerminals() (map[string]ptyd.Info, error) {
+	list, err := s.PTY.List()
+	if err != nil {
+		return nil, err
+	}
+	return s.agentsFromTerminals(list), nil
+}
+
+func (s *Server) agentsFromTerminals(list []ptyd.Info) map[string]ptyd.Info {
+	out := latestAgentTerminals(list)
 	// Historical shells must not mark a newer launch as exited.
 	for run, info := range out {
+		if endedAgentOf(info) != nil || !info.Alive {
+			s.agents.ptyExited(run)
+		}
+	}
+	return out
+}
+
+// activeAgentCardTerminals omits released shells currently running a live
+// unmanaged CLI, so listings and event streams yield to the unmanaged CLI
+// while direct read-by-run endpoints keep using agentCardTerminals.
+func (s *Server) activeAgentCardTerminals() (map[string]ptyd.Info, error) {
+	list, err := s.PTY.List()
+	if err != nil {
+		return nil, err
+	}
+	return s.activeAgentsFromTerminals(list), nil
+}
+
+func (s *Server) activeAgentsFromTerminals(list []ptyd.Info) map[string]ptyd.Info {
+	out := latestAgentTerminals(list)
+	for run, info := range out {
+		if s.releasedShellHasUnmanagedCLI(info) {
+			delete(out, run)
+			continue
+		}
 		if endedAgentOf(info) != nil || !info.Alive {
 			s.agents.ptyExited(run)
 		}

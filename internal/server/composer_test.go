@@ -604,3 +604,40 @@ func TestAttemptIDTypesAMessageOnce(t *testing.T) {
 		t.Fatalf("bad attempt id: %d", w.Code)
 	}
 }
+
+func TestComposerNotSentClassificationAndPreWriteRefusals(t *testing.T) {
+	base := errors.New("boom")
+	if isNotSent(base) {
+		t.Fatal("unmarked error reported notSent")
+	}
+	ns := markNotSent(base)
+	if !isNotSent(ns) {
+		t.Fatal("markNotSent did not set notSent")
+	}
+	ms := markMaybeSent(ns)
+	if isNotSent(ms) {
+		t.Fatal("markMaybeSent failed to override markNotSent")
+	}
+	if isNotSent(markNotSent(ms)) {
+		t.Fatal("markNotSent overrode markMaybeSent")
+	}
+	if !errors.Is(markNotSent(errDialog), errDialog) {
+		t.Fatal("markNotSent broke errors.Is(errDialog)")
+	}
+	rec := httptest.NewRecorder()
+	writeError(rec, http.StatusConflict, ns)
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["notSent"] != true {
+		t.Fatalf("writeError(notSent) = %s, want notSent:true", rec.Body.String())
+	}
+	rec2 := httptest.NewRecorder()
+	writeError(rec2, http.StatusConflict, ms)
+	body = map[string]any{}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["notSent"]; ok {
+		t.Fatalf("writeError(maybeSent) unexpectedly set notSent: %s", rec2.Body.String())
+	}
+}
+

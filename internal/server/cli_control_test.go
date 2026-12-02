@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"loom/internal/agent/providers"
 	"loom/internal/argocli"
 	"loom/internal/control"
 )
@@ -102,5 +105,141 @@ func TestCLIControlRouteBoundary(t *testing.T) {
 	var out argocli.Response
 	if err := control.Call(ctx, "cli.request", argocli.Request{Method: "GET", Path: "/api/workspaces"}, &out); err != nil || out.Status != http.StatusOK {
 		t.Fatalf("socket refused an allowed route: %+v %v", out, err)
+	}
+}
+
+func TestCLIControlRouteNeedsExternalPeerAllowlist(t *testing.T) {
+	t.Parallel()
+	if len(cliReadExternalPeerPatterns) != 10 {
+		t.Fatalf("expected 10 read externalPeer patterns, got %d", len(cliReadExternalPeerPatterns))
+	}
+	allow := make(map[string]bool, len(cliReadExternalPeerPatterns))
+	for _, pat := range cliReadExternalPeerPatterns {
+		if allow[pat] {
+			t.Fatalf("duplicate allowlist pattern: %s", pat)
+		}
+		allow[pat] = true
+		route, ok := argocli.LookupRoute(pat)
+		if !ok {
+			t.Fatalf("allowlist pattern %q missing from argocli.JSONRoutes (renamed?)", pat)
+		}
+		if route.Capability != argocli.Read {
+			t.Fatalf("allowlist pattern %q has capability %q, want Read", pat, route.Capability)
+		}
+		if !cliRouteNeedsExternalPeer(route) {
+			t.Fatalf("cliRouteNeedsExternalPeer(%q) = false, want true", pat)
+		}
+	}
+
+	unrestrictedReads := 0
+	for _, route := range argocli.JSONRoutes {
+		got := cliRouteNeedsExternalPeer(route)
+		if route.Capability != argocli.Read {
+			if !got {
+				t.Fatalf("non-Read route %q (%s) must fail closed (need externalPeer)", route.Pattern, route.Capability)
+			}
+			continue
+		}
+		want := allow[route.Pattern]
+		if got != want {
+			t.Fatalf("Read route %q: cliRouteNeedsExternalPeer = %v, want %v", route.Pattern, got, want)
+		}
+		if !want {
+			unrestrictedReads++
+		}
+	}
+	if unrestrictedReads == 0 {
+		t.Fatal("expected unrestricted Read routes to skip externalPeer")
+	}
+}
+
+func TestCLIControlTaskUnownedFailClosed(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	s := &Server{Token: testToken}
+	pid := os.Getpid()
+
+	// 1. No task record for peer: ControlGate sets TaskUnowned = true.
+	req := control.Request{
+		Method: "cli.request",
+		Params: json.RawMessage(`{"method":"GET","path":"/api/workspaces"}`),
+	}
+	if err := s.ControlGate(pid, &req); err != nil {
+		t.Fatalf("ControlGate unowned peer: %v", err)
+	}
+	if !req.TaskUnowned {
+		t.Fatal("expected ControlGate to set req.TaskUnowned = true when TaskCallerOf returns (nil, nil)")
+	}
+	// resolveCLICallerWithOptions propagates taskUnowned and honors needExternal=false.
+	caller, err := s.resolveCLICallerWithOptions(context.Background(), req, false, false)
+	if err != nil {
+		t.Fatalf("resolveCLICallerWithOptions: %v", err)
+	}
+	if !caller.taskUnowned {
+		t.Fatal("resolveCLICallerWithOptions did not propagate req.TaskUnowned")
+	}
+
+	// 2. Corrupted running task record with empty ID owned by peer:
+	// ControlGate MUST leave TaskUnowned == false (never set true when task != nil),
+	// and cliRequest (both default ungated and gated) MUST fail closed via TaskExecutionFromPeer.
+	start := providers.ProcessStart(pid)
+	if start == "" {
+		t.Skip("cannot read process start time for current pid")
+	}
+	metaPath, err := providers.TaskFile("corrupt-empty-id", "meta.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawMeta, err := json.Marshal(providers.TaskMeta{
+		ID:           "",
+		Status:       providers.TaskRunning,
+		Autonomy:     providers.AutonomyFull,
+		PID:          pid,
+		ProcessStart: start,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, metaPath, string(rawMeta))
+
+	reqOwned := control.Request{
+		Method: "cli.request",
+		Params: json.RawMessage(`{"method":"POST","path":"/api/terminals","body":{"ws":"w1"}}`),
+	}
+	if err := s.ControlGate(pid, &reqOwned); err != nil {
+		t.Fatalf("ControlGate with full-autonomy empty-id task: %v", err)
+	}
+	if reqOwned.TaskUnowned {
+		t.Fatal("ControlGate must NOT set TaskUnowned = true when TaskCallerOf returns non-nil task (even with empty ID)")
+	}
+	if !reqOwned.Agent {
+		t.Fatal("ControlGate must mark peer as Agent when task != nil")
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/terminals", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+
+	// Default cliCaller (taskUnowned == false) fails closed on corrupted task record.
+	_, err = s.cliRequest(context.Background(), mux, argocli.Request{
+		Method: "POST",
+		Path:   "/api/terminals",
+		Body:   json.RawMessage(`{"ws":"w1"}`),
+	}, cliCaller{Peer: pid})
+	if err == nil || !strings.Contains(err.Error(), "确认终端创建任务失败") {
+		t.Fatalf("expected fail-closed TaskExecutionFromPeer error when taskUnowned=false, got: %v", err)
+	}
+
+	// Explicitly trusted taskUnowned=true skips the redundant TaskExecutionFromPeer rescan.
+	resp, err := s.cliRequest(context.Background(), mux, argocli.Request{
+		Method: "POST",
+		Path:   "/api/terminals",
+		Body:   json.RawMessage(`{"ws":"w1"}`),
+	}, cliCaller{Peer: pid, taskUnowned: true})
+	if err != nil || resp.Status != http.StatusOK {
+		t.Fatalf("expected taskUnowned=true to skip TaskExecutionFromPeer rescan, got status=%d err=%v", resp.Status, err)
 	}
 }

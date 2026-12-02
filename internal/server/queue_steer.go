@@ -96,7 +96,7 @@ func steerHold(run string, q *runQueue, t target, now time.Time) string {
 func (h *queueHub) steer(run string, q *runQueue, t target, it queueItem) (DeliverResult, error) {
 	m, err := store.Manifest(run)
 	if err != nil {
-		return DeliverResult{}, errNoAgent
+		return DeliverResult{}, markNotSent(errNoAgent)
 	}
 	path := providers.RunTranscript(m)
 	var offset int64
@@ -107,7 +107,7 @@ func (h *queueHub) steer(run string, q *runQueue, t target, it queueItem) (Deliv
 		if err == errPasted {
 			return DeliverResult{Pasted: true, Item: q.pastedHead(), Note: errPasted.msg, Queue: h.view(run, q, t)}, nil
 		}
-		if err == errDialog {
+		if errors.Is(err, errDialog) {
 			// The dialog came up meanwhile: no Enter went out, the message waits.
 			return h.enqueue(run, q, t, it, "没有插话：终端里有权限框还没回答，已排队")
 		}
@@ -119,9 +119,9 @@ func (h *queueHub) steer(run string, q *runQueue, t target, it queueItem) (Deliv
 		if errors.As(err, &noEnter) { // pasted, then a dialog: no Enter, not sent again
 			q.doc.Notice = noEnter.msg
 			if err := q.completePTY(run, it, false, noEnter.msg); err != nil {
-				return DeliverResult{}, err
+				return DeliverResult{}, markMaybeSent(err)
 			}
-			return DeliverResult{}, errHeld{noEnter.msg}
+			return DeliverResult{}, markMaybeSent(errHeld{noEnter.msg})
 		}
 		return DeliverResult{}, err
 	}

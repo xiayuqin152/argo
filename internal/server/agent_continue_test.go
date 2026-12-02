@@ -928,4 +928,27 @@ func TestAgentPollCoalescesPTYPingAndKeepsInterruptedAlive(t *testing.T) {
 	if got := pingCount.Load(); got != 1 {
 		t.Fatalf("PTY.Ping() count for 4 exited/interrupted runs = %d, want 1", got)
 	}
+
+	// Subsequent steady-state poll ticks with unchanged exited/interrupted runs
+	// must emit 0 additional PTY.Ping() calls (UX-09).
+	for i := 0; i < 2; i++ {
+		s.agents.wakeSoon()
+		select {
+		case ready := <-lists:
+			close(ready)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("steady-state poll tick %d never listed", i+1)
+		}
+	}
+	// Wait until the next list call blocks, proving both steady-state ticks completed.
+	s.agents.wakeSoon()
+	select {
+	case ready := <-lists:
+		close(ready)
+	case <-time.After(5 * time.Second):
+		t.Fatal("follow-up poll tick never arrived")
+	}
+	if got := pingCount.Load(); got != 1 {
+		t.Fatalf("steady-state ticks emitted extra PTY.Ping() calls: got %d, want 1", got)
+	}
 }

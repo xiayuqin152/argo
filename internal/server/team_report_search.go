@@ -160,6 +160,16 @@ func reportSearchStop(c *reportSearchCoverage, err error) error {
 	return nil
 }
 
+type latestReportRound struct {
+	row          reportSearchRow
+	rounds       int
+	workdir      string
+	report       *providers.TaskReport
+	reportFile   string
+	coordination *providers.TaskCoordination
+	attempts     int
+}
+
 func scanTeamReports(ctx context.Context, ws workspace.Workspace, team providers.ReportSearchTeam, query string, history bool, budget *providers.ReportSearchBudget) ([]reportSearchRow, reportSearchCoverage, error) {
 	c := reportSearchCoverage{Errors: []string{}, ScopeScanned: reportSearchRecords - budget.RecordsLeft, ScopeUnreadable: team.Unreadable}
 	rows := []reportSearchRow{}
@@ -191,8 +201,16 @@ func scanTeamReports(ctx context.Context, ws workspace.Workspace, team providers
 		reportSearchStop(&c, providers.ErrReportSearchRecords)
 		entries = entries[:budget.RecordsLeft]
 	}
+	qLower := strings.ToLower(query)
+	resolveCache := map[string]error{}
 	// Keep only metadata needed for family ordering and the allowed matches.
-	families := map[string][]reportSearchRow{}
+	var families map[string][]reportSearchRow
+	var latestFamilies map[string]latestReportRound
+	if history {
+		families = map[string][]reportSearchRow{}
+	} else {
+		latestFamilies = map[string]latestReportRound{}
+	}
 	unknownRuns := map[string]bool{}
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
@@ -229,7 +247,7 @@ func scanTeamReports(ctx context.Context, ws workspace.Workspace, team providers
 			}
 			continue
 		}
-		inWorkspace, err := taskInWorkspaceContext(ctx, ws, task)
+		inWorkspace, err := taskInWorkspaceContextCached(ctx, ws, task, resolveCache)
 		if err != nil {
 			if ctx.Err() != nil {
 				if err := reportSearchStop(&c, ctx.Err()); err != nil {
@@ -271,8 +289,34 @@ func scanTeamReports(ctx context.Context, ws workspace.Workspace, team providers
 				row.Check = "checking"
 			}
 		}
-		row.Matches, row.MoreMatches = matchTaskReport(task, query)
-		families[row.Family] = append(families[row.Family], row)
+		if history {
+			row.Matches, row.MoreMatches = matchTaskReportLower(task, qLower)
+			families[row.Family] = append(families[row.Family], row)
+		} else {
+			cur, ok := latestFamilies[row.Family]
+			if !ok {
+				latestFamilies[row.Family] = latestReportRound{
+					row:          row,
+					rounds:       1,
+					workdir:      task.Workdir,
+					report:       task.Report,
+					reportFile:   task.ReportFile,
+					coordination: task.Coordination,
+					attempts:     task.Attempts,
+				}
+			} else {
+				cur.rounds++
+				if row.created.After(cur.row.created) || (row.created.Equal(cur.row.created) && row.ID > cur.row.ID) {
+					cur.row = row
+					cur.workdir = task.Workdir
+					cur.report = task.Report
+					cur.reportFile = task.ReportFile
+					cur.coordination = task.Coordination
+					cur.attempts = task.Attempts
+				}
+				latestFamilies[row.Family] = cur
+			}
+		}
 	}
 	// An unread record could be a newer round. Never present an older readable
 	// round as the family's latest when collection was incomplete.
@@ -290,22 +334,47 @@ func scanTeamReports(ctx context.Context, ws workspace.Workspace, team providers
 	if !history && (c.Truncated || c.Unreadable > 0 || c.ScopeUnreadable > 0) {
 		return rows, c, nil
 	}
-	for _, rounds := range families {
-		sort.Slice(rounds, func(i, j int) bool {
-			if rounds[i].created.Equal(rounds[j].created) {
-				return rounds[i].ID < rounds[j].ID
+	if history {
+		for _, rounds := range families {
+			sort.Slice(rounds, func(i, j int) bool {
+				if rounds[i].created.Equal(rounds[j].created) {
+					return rounds[i].ID < rounds[j].ID
+				}
+				return rounds[i].created.Before(rounds[j].created)
+			})
+			for i, row := range rounds {
+				c.Searched++
+				if len(row.Matches) == 0 {
+					continue
+				}
+				row.Round, row.Rounds, row.Latest = i+1, len(rounds), rounds[len(rounds)-1].ID
+				rows = append(rows, row)
 			}
-			return rounds[i].created.Before(rounds[j].created)
-		})
-		for i, row := range rounds {
-			if !history && i != len(rounds)-1 {
-				continue
+		}
+	} else {
+		for _, fam := range latestFamilies {
+			if err := ctx.Err(); err != nil {
+				if err := reportSearchStop(&c, err); err != nil {
+					return []reportSearchRow{}, c, err
+				}
+				c.Searched = 0
+				return []reportSearchRow{}, c, nil
 			}
 			c.Searched++
-			if len(row.Matches) == 0 {
+			meta := providers.TaskMeta{
+				Workdir:      fam.workdir,
+				Report:       fam.report,
+				ReportFile:   fam.reportFile,
+				Coordination: fam.coordination,
+				Attempts:     fam.attempts,
+			}
+			matches, more := matchTaskReportLower(meta, qLower)
+			if len(matches) == 0 {
 				continue
 			}
-			row.Round, row.Rounds, row.Latest = i+1, len(rounds), rounds[len(rounds)-1].ID
+			row := fam.row
+			row.Matches, row.MoreMatches = matches, more
+			row.Round, row.Rounds, row.Latest = fam.rounds, fam.rounds, row.ID
 			rows = append(rows, row)
 		}
 	}
@@ -322,14 +391,38 @@ func scanTeamReports(ctx context.Context, ws workspace.Workspace, team providers
 // every path lookup. A managed worktree may still belong through its repo;
 // a missing directory alone never grants membership.
 func taskInWorkspaceContext(ctx context.Context, ws workspace.Workspace, task providers.TaskMeta) (bool, error) {
-	locations := []string{task.Workdir}
+	return taskInWorkspaceContextCached(ctx, ws, task, nil)
+}
+
+func taskInWorkspaceContextCached(ctx context.Context, ws workspace.Workspace, task providers.TaskMeta, cache map[string]error) (bool, error) {
+	var locations [2]string
+	n := 1
+	locations[0] = task.Workdir
 	if task.Worktree != nil {
-		locations = append(locations, task.Worktree.Repo)
+		locations[1] = task.Worktree.Repo
+		n = 2
 	}
-	for _, path := range locations {
-		if _, err := ws.ResolveContext(ctx, path); err == nil {
+	for _, path := range locations[:n] {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		var err error
+		if cache != nil {
+			var cached bool
+			err, cached = cache[path]
+			if !cached {
+				_, err = ws.ResolveContext(ctx, path)
+				if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+					cache[path] = err
+				}
+			}
+		} else {
+			_, err = ws.ResolveContext(ctx, path)
+		}
+		if err == nil {
 			return true, nil
-		} else if !errors.Is(err, workspace.ErrForbidden) && !errors.Is(err, os.ErrNotExist) {
+		}
+		if !errors.Is(err, workspace.ErrForbidden) && !errors.Is(err, os.ErrNotExist) {
 			return false, err
 		}
 	}
@@ -344,11 +437,61 @@ func reportSearchError(err error) string {
 }
 
 func matchTaskReport(t providers.TaskMeta, query string) ([]reportSearchMatch, int) {
-	q := strings.ToLower(query) // literal substring, Unicode case-insensitive
+	return matchTaskReportLower(t, strings.ToLower(query))
+}
+
+func reportSearchSnippet(text string, atRune int) string {
+	startRune := max(0, atRune-35)
+	endRune := atRune + 125
+	startByte := 0
+	endByte := len(text)
+	truncatedTail := false
+
+	runeIdx := 0
+	for i := 0; i < len(text); {
+		if runeIdx == startRune {
+			startByte = i
+		}
+		if runeIdx == endRune {
+			endByte = i
+			truncatedTail = true
+			break
+		}
+		if text[i] < utf8.RuneSelf {
+			i++
+		} else {
+			_, size := utf8.DecodeRuneInString(text[i:])
+			i += size
+		}
+		runeIdx++
+	}
+	if startRune > 0 && runeIdx <= startRune {
+		startByte = len(text)
+	}
+	window := text[startByte:endByte]
+	switch {
+	case startRune > 0 && truncatedTail:
+		return "…" + window + "…"
+	case startRune > 0:
+		return "…" + window
+	case truncatedTail:
+		return window + "…"
+	default:
+		return window
+	}
+}
+
+func matchTaskReportLower(t providers.TaskMeta, q string) ([]reportSearchMatch, int) {
 	matches := []reportSearchMatch{}
 	more := 0
-	add := func(field, text, path string) {
+	add := func(field, text, rawPath string, resolvePath bool) {
+		if text == "" && q != "" {
+			return
+		}
 		text = model.Clean(text)
+		if text == "" && q != "" {
+			return
+		}
 		lower := strings.ToLower(text)
 		at := strings.Index(lower, q)
 		if at < 0 {
@@ -358,64 +501,63 @@ func matchTaskReport(t providers.TaskMeta, query string) ([]reportSearchMatch, i
 			more++
 			return
 		}
+		var path string
+		if resolvePath {
+			path = reportSearchPath(t.Workdir, rawPath)
+		}
 		// Match before shortening, including long paths and Chinese text.
-		chars := []rune(text)
 		atRune := utf8.RuneCountInString(lower[:at])
-		prefix, tail := chars[:atRune], chars[atRune:]
-		start := max(0, len(prefix)-35)
-		snippet := string(prefix[start:]) + string(tail[:min(len(tail), 125)])
-		if start > 0 {
-			snippet = "…" + snippet
-		}
-		if len(tail) > 125 {
-			snippet += "…"
-		}
+		snippet := reportSearchSnippet(text, atRune)
 		matches = append(matches, reportSearchMatch{Field: field, Snippet: snippet, Path: path})
 	}
 	if t.Report != nil {
-		add("summary", t.Report.Summary, "")
+		add("summary", t.Report.Summary, "", false)
 		for _, path := range t.Report.Changed {
-			add("changed", path, reportSearchPath(t.Workdir, path))
+			add("changed", path, path, true)
 		}
 	}
-	addReferences := func(m providers.TaskMessage) {
-		add("reportFile", m.ReportFile, reportSearchPath(t.Workdir, m.ReportFile))
-		for _, artifact := range m.Artifacts {
-			path := reportSearchPath(t.Workdir, artifact.Path)
-			add("artifact.label", artifact.Label, path)
-			add("artifact.path", artifact.Path, path)
+	addReferences := func(m *providers.TaskMessage, includeReportFile bool) {
+		if includeReportFile {
+			add("reportFile", m.ReportFile, m.ReportFile, true)
+		}
+		for i := range m.Artifacts {
+			artifact := &m.Artifacts[i]
+			add("artifact.label", artifact.Label, artifact.Path, true)
+			add("artifact.path", artifact.Path, artifact.Path, true)
 		}
 	}
 	// A later protocol error does not revoke a previously accepted result.
 	// Recover its own references from the message matching the accepted
 	// projection. ReportFile and Progress may since hold receipt-only data.
 	if t.Coordination != nil && t.Coordination.Error != "" {
-		for _, m := range t.Coordination.Messages {
+		for i := range t.Coordination.Messages {
+			m := &t.Coordination.Messages[i]
 			if t.Report != nil && m.Kind == "result" && m.Source.Retry == t.Attempts && reflect.DeepEqual(m.Report, t.Report) {
-				addReferences(m)
+				addReferences(m, true)
 				// Progress preceding the accepted result was accepted too.
 				// A later progress may be receipt-only and supplies no proof.
 				if p := t.Coordination.Progress; p != nil && p.Source.Retry == t.Attempts && p.Seq > 0 && p.Seq < m.Seq {
-					addReferences(*p)
+					addReferences(p, true)
 				}
 				break
 			}
 		}
 		return matches, more
 	}
-	add("reportFile", t.ReportFile, reportSearchPath(t.Workdir, t.ReportFile))
+	add("reportFile", t.ReportFile, t.ReportFile, true)
 	if c := t.Coordination; c != nil {
-		messages := append([]providers.TaskMessage{}, c.Messages...)
-		if c.Progress != nil {
-			messages = append(messages, *c.Progress)
-		}
-		for _, m := range messages {
+		for i := range c.Messages {
+			m := &c.Messages[i]
 			if m.Source.Retry != t.Attempts || m.Kind == "result" && t.Report == nil {
 				continue
 			}
 			// The current reportFile projection was added once above.
-			m.ReportFile = ""
-			addReferences(m)
+			addReferences(m, false)
+		}
+		if p := c.Progress; p != nil {
+			if p.Source.Retry == t.Attempts && (p.Kind != "result" || t.Report != nil) {
+				addReferences(p, false)
+			}
 		}
 	}
 	return matches, more

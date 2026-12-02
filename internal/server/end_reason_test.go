@@ -2,9 +2,11 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -286,5 +288,155 @@ func TestSessionLibraryShowsTheNewestRunsEnd(t *testing.T) {
 	e.api(http.MethodGet, "/api/sessions?ws="+ws, nil, &list)
 	if len(list) != 1 || list[0].Run != "" || list[0].EndReason != "" || list[0].ExitCode != nil {
 		t.Fatalf("running newest run still shows an end: %+v", list)
+	}
+}
+
+func writeLiveClaudeRegistry(t *testing.T, claudeHome, cwd, sessionID string) string {
+	t.Helper()
+	pid := os.Getpid()
+	start := providers.ProcessStart(pid)
+	if start == "" {
+		t.Fatal("empty ProcessStart for current test process")
+	}
+	dir := filepath.Join(claudeHome, "sessions")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, fmt.Sprintf("%d.json", pid))
+	body, err := json.Marshal(map[string]any{
+		"pid":       pid,
+		"sessionId": sessionID,
+		"cwd":       cwd,
+		"kind":      "interactive",
+		"procStart": start,
+		"status":    "busy",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// UX-37: a manually resumed live session must not show the ended badge from an
+// earlier managed run on GET /api/sessions, while EndPTYDLost stays visible and
+// live sessions in another native home do not leak across homes.
+func TestSessionLibrarySuppressesEndedBadgeForLiveResumedSession(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	root := sessionRoot(t, e, "resumed-live")
+	ws := e.workspace(root)
+
+	sidLive := "5f0c6a7e-7777-4000-8000-000000000011"
+	sidLost := "5f0c6a7e-7777-4000-8000-000000000012"
+	sidCross := "5f0c6a7e-7777-4000-8000-000000000013"
+
+	writeClaudeSession(t, e.home, root, sidLive, "手动续接会话", "手动续接")
+	writeClaudeSession(t, e.home, root, sidLost, "ptyd丢失会话", "ptyd丢失")
+	writeClaudeSession(t, e.home, root, sidCross, "跨目录会话", "跨目录")
+
+	ended := time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC)
+	zero := 0
+	for _, tc := range []struct {
+		runID, sid string
+		lost       bool
+	}{
+		{"20261102-100000-aaaaaaaa", sidLive, false},
+		{"20261102-100001-bbbbbbbb", sidLost, true},
+		{"20261102-100002-cccccccc", sidCross, false},
+	} {
+		m := model.Manifest{
+			Version: 1, ID: tc.runID, WorkspaceID: ws, CWD: root, LaunchID: "L1",
+			RootSessionID: tc.sid, Created: ended.Add(-time.Hour),
+			Profile: model.Profile{Name: "Claude Code", Engine: "claude"},
+		}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		if tc.lost {
+			if err := store.Write(m.ID, "runtime.json", model.Runtime{LaunchID: "L1", PID: 1, Started: ended.Add(-time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Write(m.ID, "end_note.json", model.EndNote{LaunchID: "L1", LostAt: &ended}); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := store.Write(m.ID, "runtime.json", model.Runtime{LaunchID: "L1", PID: 1, Started: ended.Add(-time.Hour), Exited: &ended, ExitCode: &zero, EndReason: model.EndExit}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Mark sidLive as live via cached unmanaged terminal observation on an alive PTY
+	// (plus Claude registry on Linux).
+	info, err := e.s.PTY.Create(ptyd.CreateSpec{WS: ws, CWD: root, Command: []string{"/bin/sleep", "60"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.terminalObservations.noteManualSession(info, "claude", os.Getpid(), providers.ProcessStart(os.Getpid()), providers.ManualSession{
+		Engine:       "claude",
+		ID:           sidLive,
+		PID:          os.Getpid(),
+		ProcessStart: providers.ProcessStart(os.Getpid()),
+		Transcript:   filepath.Join(e.home, ".claude", "projects", providers.ClaudeProjectPath(root), sidLive+".jsonl"),
+	})
+
+	// Mark sidLost as live via an active background task: EndPTYDLost must STILL be preserved.
+	// Also mark sidCross as live in a DIFFERENT native home: must NOT suppress sidCross in ~/.claude.
+	otherHome := filepath.Join(t.TempDir(), ".claude-other")
+	tasksDir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTask := func(taskID, sid, nativeHome string) {
+		t.Helper()
+		dir := filepath.Join(tasksDir, taskID)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		meta := providers.TaskMeta{
+			ID:         taskID,
+			Name:       taskID,
+			Engine:     "claude",
+			SessionID:  sid,
+			NativeHome: nativeHome,
+			Status:     providers.TaskRunning,
+			Workdir:    root,
+		}
+		b, err := json.Marshal(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "meta.json"), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTask("task-lost", sidLost, filepath.Join(e.home, ".claude"))
+	writeTask("task-cross", sidCross, otherHome)
+
+	if runtime.GOOS == "linux" {
+		// Also verify direct Claude process registry detection works without PTY observation.
+		writeLiveClaudeRegistry(t, filepath.Join(e.home, ".claude"), root, sidLive)
+	}
+
+	var list []sessionView
+	e.api(http.MethodGet, "/api/sessions?ws="+ws, nil, &list)
+	byID := map[string]sessionView{}
+	for _, v := range list {
+		byID[v.ID] = v
+	}
+
+	if v := byID[sidLive]; v.Run != "" || v.EndReason != "" || v.ExitCode != nil || !v.Ended.IsZero() {
+		t.Fatalf("live resumed session still shows ended metadata: %+v", v)
+	}
+	if v := byID[sidLost]; v.EndReason != model.EndPTYDLost || v.Run == "" {
+		t.Fatalf("EndPTYDLost was not preserved: %+v", v)
+	}
+	if v := byID[sidCross]; v.EndReason != model.EndExit || v.Run == "" {
+		t.Fatalf("live session in another native home suppressed ended badge: %+v", v)
 	}
 }

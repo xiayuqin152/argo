@@ -84,6 +84,23 @@ func (h *queueHub) adoptFrom(run string, dst *runQueue, src string) (int, error)
 	defer q.mu.Unlock()
 	dst.mu.Lock()
 	defer dst.mu.Unlock()
+	dstItems, dstLater, dstHidden := slices.Clone(dst.doc.Items), dst.later, slices.Clone(dst.hidden)
+	movableCount := 0
+	for _, it := range q.doc.Items {
+		if movable(it) {
+			movableCount++
+		}
+	}
+	if q.laterErr == "" && dst.laterErr == "" {
+		for _, it := range q.later {
+			if movable(it) {
+				movableCount++
+			}
+		}
+	}
+	if movableCount > 0 {
+		dst.makeRoomFromNativeAccepted(queueMaxItems - len(dst.later) - movableCount)
+	}
 	room := queueMaxItems - len(dst.doc.Items) - len(dst.later)
 	take, keep := split(q.doc.Items, &room)
 	take = slices.Clone(take)
@@ -95,18 +112,18 @@ func (h *queueHub) adoptFrom(run string, dst *runQueue, src string) (int, error)
 		takeLater, keepLater = split(q.later, &room)
 	}
 	if len(take)+len(takeLater) == 0 {
+		dst.doc.Items, dst.hidden = dstItems, dstHidden
 		return 0, nil
 	}
 	// The new run holds them first; the source is written only then, and a
 	// failed source write puts the new run back.
-	dstItems, dstLater := dst.doc.Items, dst.later
 	undoDst := func() {
-		dst.doc.Items, dst.later = dstItems, dstLater
+		dst.doc.Items, dst.later, dst.hidden = dstItems, dstLater, dstHidden
 		if err := errors.Join(dst.save(run), dst.saveLater(run)); err != nil {
 			log.Printf("queue %s: undo of a failed move from %s: %v", run, src, err)
 		}
 	}
-	dst.doc.Items = append(append([]queueItem{}, dstItems...), take...)
+	dst.doc.Items = append(append([]queueItem{}, dst.doc.Items...), take...)
 	dst.later = append(append([]queueItem{}, dstLater...), takeLater...)
 	if err := errors.Join(dst.save(run), dst.saveLater(run)); err != nil {
 		undoDst()

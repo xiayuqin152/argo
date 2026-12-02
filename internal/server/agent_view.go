@@ -633,6 +633,7 @@ type agentCard struct {
 	Created            time.Time    `json:"created"`
 	Updated            time.Time    `json:"updated"`
 	NativeHistory      int          `json:"nativeHistory,omitempty"`
+	NativeUnknown      int          `json:"nativeUnknown,omitempty"`
 	NativeSourcesError string       `json:"nativeSourcesError,omitempty"`
 	Queued             int          `json:"queued"` // v1.22 #6: messages waiting in the run's queue
 	Scheduled          *wakeSummary `json:"scheduled,omitempty"`
@@ -659,6 +660,7 @@ type agentCard struct {
 	// ExitCode, EndReason, EndMemory and EarlyEnd: see teamView.
 	ExitCode  *int                `json:"exitCode,omitempty"`
 	EndReason string              `json:"endReason,omitempty"`
+	Released  bool                `json:"released,omitempty"`
 	EndMemory *hostres.MemoryView `json:"endMemory,omitempty"`
 	EarlyEnd  *earlyEndView       `json:"earlyEnd,omitempty"`
 	// HookFailure: see teamView (FT68-01).
@@ -796,8 +798,27 @@ func memberRecency(a model.Agent) time.Time {
 // unmanaged terminal: all active/waiting members plus up to 20 most recent
 // completed/ended members, preserving hierarchy order.
 func unmanagedMembers(snap model.Snapshot) []memberSummary {
+	return unmanagedMembersAt(snap, time.Time{})
+}
+
+func unmanagedMembersAt(snap model.Snapshot, now time.Time) []memberSummary {
 	if len(snap.Agents) <= 1 {
 		return nil
+	}
+	activeWfs := activeWorkflowSet(snap, time.Time{})
+	agents := snap.Agents
+	cloned := false
+	for i := 1; i < len(agents); i++ {
+		if reconciled, changed := reconcileMember(snap, agents[i], activeWfs, time.Time{}, now); changed {
+			if !cloned {
+				agents = slices.Clone(agents)
+				cloned = true
+			}
+			agents[i] = reconciled
+		}
+	}
+	if cloned {
+		snap.Agents = agents
 	}
 	order, _ := memberOrder(snap)
 	byID := make(map[string]model.Agent, len(snap.Agents))

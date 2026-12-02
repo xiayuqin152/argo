@@ -2,16 +2,19 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/workspace"
 	"loom/internal/workspace/workspacetest"
@@ -300,5 +303,103 @@ func TestVaultEndedFilterCost(t *testing.T) {
 				t.Fatalf("fixture root: %q %v", rootDir, err)
 			}
 		})
+	}
+}
+
+// UX-37: end-filtered vault queries exclude sessions that are live right now
+// (resumed manually or owned by an active task), while unfiltered vault queries
+// still return them and corrupt runtime files still return HTTP 500.
+func TestVaultEndedExcludesLiveResumedSessionAndKeepsErrors(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, home := newVaultBodyCacheServer(t)
+	root := sessionRoot(t, &env{home: home}, "vault-live")
+	zero := 0
+
+	sidEnded := "6f0c6a7e-8888-4000-8000-000000000001"
+	sidLiveTask := "6f0c6a7e-8888-4000-8000-000000000002"
+	sidLiveProc := "6f0c6a7e-8888-4000-8000-000000000003"
+	sidCorrupt := "6f0c6a7e-8888-4000-8000-000000000004"
+
+	for _, id := range []string{sidEnded, sidLiveTask, sidLiveProc} {
+		writeClaudeSession(t, home, root, id, "ENDNEEDLE", id)
+		vaultEndRun(t, id, vaultEndAt, vaultEndedRuntime(model.EndExit, &zero, vaultEndAt))
+	}
+	vaultEndScan(t, s)
+
+	// Mark sidLiveTask active via a queued background task.
+	tasksDir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskDir := filepath.Join(tasksDir, "task-vault-live")
+	if err := os.MkdirAll(taskDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	taskBytes, err := json.Marshal(providers.TaskMeta{
+		ID:         "task-vault-live",
+		Name:       "task-vault-live",
+		Engine:     "claude",
+		SessionID:  sidLiveTask,
+		NativeHome: filepath.Join(home, ".claude"),
+		Status:     providers.TaskQueued,
+		Workdir:    root,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "meta.json"), taskBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// On Linux, also mark sidLiveProc live via Claude's process registry.
+	if runtime.GOOS == "linux" {
+		writeLiveClaudeRegistry(t, filepath.Join(home, ".claude"), root, sidLiveProc)
+	}
+
+	wantEnded := []string{sidEnded}
+	if runtime.GOOS != "linux" {
+		wantEnded = []string{sidEnded, sidLiveProc}
+	}
+
+	for _, filter := range []string{"end=any", "end=exit"} {
+		got := decodeVaultBody(t, vaultBodyRequest(s, "/api/sessions/vault?"+filter))
+		if ids := vaultEndIDs(got.Sessions); !reflect.DeepEqual(ids, wantEnded) || got.Total != len(wantEnded) {
+			t.Fatalf("%s returned ids=%v total=%d, want %v", filter, ids, got.Total, wantEnded)
+		}
+	}
+
+	// Unfiltered /api/sessions/vault still includes all 3 sessions.
+	plain := decodeVaultBody(t, vaultBodyRequest(s, "/api/sessions/vault"))
+	if plain.Total != 3 {
+		t.Fatalf("unfiltered vault total=%d, want 3", plain.Total)
+	}
+
+	// Corrupt runtime.json must still propagate HTTP 500 even if the session is live.
+	writeClaudeSession(t, home, root, sidCorrupt, "ENDNEEDLE", sidCorrupt)
+	corruptRun := vaultEndRun(t, sidCorrupt, vaultEndAt, model.Runtime{})
+	if err := store.WriteFile(corruptRun.ID, "runtime.json", []byte("{broken")); err != nil {
+		t.Fatal(err)
+	}
+	corruptTaskDir := filepath.Join(tasksDir, "task-vault-corrupt")
+	if err := os.MkdirAll(corruptTaskDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	corruptTaskBytes, _ := json.Marshal(providers.TaskMeta{
+		ID:         "task-vault-corrupt",
+		Name:       "task-vault-corrupt",
+		Engine:     "claude",
+		SessionID:  sidCorrupt,
+		NativeHome: filepath.Join(home, ".claude"),
+		Status:     providers.TaskRunning,
+		Workdir:    root,
+	})
+	if err := os.WriteFile(filepath.Join(corruptTaskDir, "meta.json"), corruptTaskBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	vaultEndScan(t, s)
+	if w := vaultBodyRequest(s, "/api/sessions/vault?end=any"); w.Code != http.StatusInternalServerError {
+		t.Fatalf("corrupt runtime hidden by live session: status=%d body=%s", w.Code, w.Body)
 	}
 }

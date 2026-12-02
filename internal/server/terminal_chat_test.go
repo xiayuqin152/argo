@@ -43,10 +43,12 @@ func TestTerminalChatManagedBindingAndGuard(t *testing.T) {
 	if w.Code != http.StatusConflict {
 		t.Fatalf("stale queue accepted: %d %s", w.Code, w.Body)
 	}
+	assertNotSent(t, w, true)
 	w = e.do("POST", "/api/terminals/"+term.ID+"/input", map[string]any{"data": "must not send", "target": old, "submit": true, "guard": true}, bearer)
 	if w.Code != http.StatusConflict {
 		t.Fatalf("stale input accepted: %d %s", w.Code, w.Body)
 	}
+	assertNotSent(t, w, true)
 	w = e.do("GET", "/api/terminals/"+term.ID+"/chat?session=old-session", nil, bearer)
 	if w.Code != http.StatusConflict {
 		t.Fatal("stale read not rejected", w.Code)
@@ -315,3 +317,269 @@ func TestManualAgentPasteOnlyMultiLineAndShiftEnterDrafts(t *testing.T) {
 		})
 	}
 }
+
+func TestTerminalChatIdentityOnlyEndpoint(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: 20 * time.Millisecond, QueueEvery: time.Hour, EnterDelay: time.Millisecond})
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	term, m := notificationAgent(t, e, ws, root)
+	path := providers.ClaudeTranscriptPath(providers.NativeHome(m), root, m.RootSessionID)
+
+	// Plain shell without an agent returns waiting on ?identity=1.
+	var shell terminalView
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws, "cwd": root, "command": []string{"/bin/sh", "-c", "sleep 60"}}, &shell)
+	var shellWaiting map[string]any
+	e.api(http.MethodGet, "/api/terminals/"+shell.ID+"/chat?identity=1", nil, &shellWaiting)
+	if shellWaiting["waiting"] != "正在等待当前 CLI 的原生会话记录" {
+		t.Fatalf("plain shell identity=1 response = %+v", shellWaiting)
+	}
+
+	// Brand-new managed session (before binding or transcript exists on disk)
+	// resolves {"identity": origin} immediately on ?identity=1 while ordinary
+	// /chat still returns waiting until the transcript exists.
+	var got map[string]any
+	e.api(http.MethodGet, "/api/terminals/"+term.ID+"/chat?identity=1", nil, &got)
+	if _, hasItems := got["items"]; hasItems {
+		t.Fatalf("identity=1 unexpectedly returned items: %+v", got)
+	}
+	rawID, _ := json.Marshal(got["identity"])
+	var id terminalAgentIdentity
+	if err := json.Unmarshal(rawID, &id); err != nil || !id.Valid() || id.Session != m.RootSessionID {
+		t.Fatalf("brand-new managed identity=1 returned %+v", got)
+	}
+	var ordinaryWaiting map[string]any
+	e.api(http.MethodGet, "/api/terminals/"+term.ID+"/chat", nil, &ordinaryWaiting)
+	if ordinaryWaiting["waiting"] == nil {
+		t.Fatalf("ordinary /chat without transcript should still wait: %+v", ordinaryWaiting)
+	}
+
+	// When binding names a transcript path that does not exist yet on disk,
+	// ?identity=1 still resolves immediately without gating on os.Stat(path).
+	if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: m.RootSessionID, Transcript: path}); err != nil {
+		t.Fatal(err)
+	}
+	got = map[string]any{}
+	e.api(http.MethodGet, "/api/terminals/"+term.ID+"/chat?identity=1&session="+m.RootSessionID, nil, &got)
+	rawID, _ = json.Marshal(got["identity"])
+	id = terminalAgentIdentity{}
+	if err := json.Unmarshal(rawID, &id); err != nil || !id.Valid() || id.Session != m.RootSessionID {
+		t.Fatalf("missing transcript file identity=1 returned %+v", got)
+	}
+
+	// Session mismatch returns 409 with code="session_changed" on ?identity=1.
+	w := e.do(http.MethodGet, "/api/terminals/"+term.ID+"/chat?identity=1&session=other-session", nil, bearer)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("session mismatch status = %d %s, want 409", w.Code, w.Body)
+	}
+	var mismatch map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &mismatch); err != nil || mismatch["code"] != "session_changed" {
+		t.Fatalf("session mismatch body = %s, want code=session_changed", w.Body)
+	}
+
+	// Once transcript exists, ?identity=1 still returns only {"identity": ...}.
+	write(t, path, `{"type":"user","uuid":"u","message":{"content":"native user"}}`+"\n")
+	got = map[string]any{}
+	e.api(http.MethodGet, "/api/terminals/"+term.ID+"/chat?identity=1&session="+m.RootSessionID, nil, &got)
+	if _, hasItems := got["items"]; hasItems {
+		t.Fatalf("identity=1 unexpectedly returned items: %+v", got)
+	}
+	rawID, _ = json.Marshal(got["identity"])
+	id = terminalAgentIdentity{}
+	if err := json.Unmarshal(rawID, &id); err != nil || !id.Valid() || id.Session != m.RootSessionID {
+		t.Fatalf("identity=1 returned %+v", got)
+	}
+
+	// Invalid identity parameters, cursors, bounded, or navigation endpoint return 400.
+	for _, bad := range []string{
+		"/api/terminals/" + term.ID + "/chat?identity=2",
+		"/api/terminals/" + term.ID + "/chat?identity=1&bounded=1",
+		"/api/terminals/" + term.ID + "/chat?identity=1&before=0",
+		"/api/terminals/" + term.ID + "/chat?identity=1&after=0",
+		"/api/terminals/" + term.ID + "/chat?identity=1&around=0",
+		"/api/terminals/" + term.ID + "/chat/navigation?identity=1",
+	} {
+		if w := e.do(http.MethodGet, bad, nil, bearer); w.Code != http.StatusBadRequest {
+			t.Fatalf("%s status = %d %s, want 400", bad, w.Code, w.Body)
+		}
+	}
+}
+
+func TestTerminalChatUnmanagedClaudePasteOnlyAndNotSent(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	sid := "82111111-2222-4333-8444-777777777777"
+	logPath := filepath.Join(e.home, "claude-paste-open.log")
+	cli := filepath.Join(e.home, "bin", "claude")
+	writeExec(t, cli, "#!/bin/sh\nstty raw -echo\ncat > \""+logPath+"\"\n")
+	write(t, providers.ClaudeTranscriptPath(filepath.Join(e.home, ".claude"), root, sid), `{"type":"user","sessionId":"`+sid+`","cwd":"`+root+`","message":{"content":"hello"}}`+"\n")
+	var term terminalView
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws, "cwd": root}, &term)
+	e.api(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{"data": cli + " --session-id " + sid + "\n"}, nil)
+	waitUnmanaged(t, e, term.ID, func(u *terminalUnmanaged) bool { return u.Session != nil })
+	waitFile(t, logPath)
+
+	var identResp struct {
+		Identity terminalAgentIdentity `json:"identity"`
+	}
+	e.api(http.MethodGet, "/api/terminals/"+term.ID+"/chat?identity=1&session="+sid, nil, &identResp)
+	target := identResp.Identity
+	if !target.Valid() || target.Session != sid {
+		t.Fatalf("unmanaged identity=1: %+v", identResp)
+	}
+
+	rule := "────────────────────────────────────────────────────────────────────────────────"
+	boxedNBSP := []string{rule, "❯ draft line", "  wrapped nbsp", "│ quoted row", rule, "  ⏵⏵ auto mode on"}
+	wantLog := ""
+	for i, sc := range []struct {
+		name   string
+		screen ptyd.Screen
+	}{
+		{"cursor parked on footer", ptyd.Screen{Lines: boxedNBSP, CursorX: 0, CursorY: 5, CursorHidden: true}},
+		{"cursor parked at origin (0,0)", ptyd.Screen{Lines: boxedNBSP, CursorX: 0, CursorY: 0}},
+		{"cursor parked on bottom border", ptyd.Screen{Lines: boxedNBSP, CursorX: 10, CursorY: 4, CursorHidden: true}},
+	} {
+		stubScreen(t, sc.screen, nil)
+		paste := ps + "/tmp/uploads/img-" + string(rune('a'+i)) + ".png " + pe
+		if w := e.do(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{
+			"data": paste, "submit": false, "guard": true, "target": target,
+		}, bearer); w.Code != http.StatusOK {
+			t.Fatalf("%s paste-only failed: %d %s", sc.name, w.Code, w.Body)
+		}
+		wantLog += paste
+		waitLog(t, logPath, wantLog)
+	}
+
+	// submit=true on draft refuses with 409 and notSent: true.
+	stubScreen(t, ptyd.Screen{Lines: []string{rule, "❯ unsent draft", rule}, CursorX: 14, CursorY: 1}, nil)
+	w := e.do(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{
+		"data": ps + "should refuse" + pe, "submit": true, "guard": true, "target": target,
+	}, bearer)
+	var resp map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if w.Code != http.StatusConflict || resp["notSent"] != true {
+		t.Fatalf("pre-write draft refusal = %d %s, want 409 with notSent:true", w.Code, w.Body)
+	}
+
+	// Pre-write stale target refusal includes notSent: true.
+	stale := target
+	stale.Session = "stale-session"
+	w = e.do(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{
+		"data": ps + "stale" + pe, "submit": false, "guard": true, "target": stale,
+	}, bearer)
+	resp = map[string]any{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if w.Code != http.StatusConflict || resp["code"] != "guard" || resp["notSent"] != true {
+		t.Fatalf("stale target refusal = %d %s, want 409 code=guard notSent:true", w.Code, w.Body)
+	}
+
+	// Pre-write permission dialog refuses even paste-only with code="dialog" and notSent: true.
+	stubScreen(t, ptyd.Screen{Lines: []string{rule, "Do you want to proceed?", "❯ 1. Yes", "  2. No", rule}, CursorX: 0, CursorY: 0}, nil)
+	w = e.do(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{
+		"data": ps + "blocked" + pe, "submit": false, "guard": true, "target": target,
+	}, bearer)
+	resp = map[string]any{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if w.Code != http.StatusConflict || resp["code"] != "dialog" || resp["notSent"] != true {
+		t.Fatalf("pre-write dialog refusal = %d %s, want 409 code=dialog notSent:true", w.Code, w.Body)
+	}
+	stayLog(t, logPath, wantLog, 150*time.Millisecond)
+}
+
+func TestTerminalChatStructuredConflictCodes(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: 20 * time.Millisecond, QueueEvery: time.Hour, EnterDelay: time.Millisecond})
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	term, m := notificationAgent(t, e, ws, root)
+	path := providers.ClaudeTranscriptPath(providers.NativeHome(m), root, m.RootSessionID)
+
+	// Session mismatch MUST return 409 code="session_changed" BEFORE waiting
+	// even when the transcript path is missing on disk.
+	for _, endpoint := range []string{
+		"/api/terminals/" + term.ID + "/chat?session=wrong-session",
+		"/api/terminals/" + term.ID + "/chat?bounded=1&session=wrong-session",
+	} {
+		w := e.do(http.MethodGet, endpoint, nil, bearer)
+		var body map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &body)
+		if w.Code != http.StatusConflict || body["code"] != "session_changed" {
+			t.Fatalf("%s = %d %s, want 409 code=session_changed", endpoint, w.Code, w.Body.String())
+		}
+	}
+
+	// Bad cursor on an existing transcript returns 409 code="bad_cursor"
+	// on both ordinary and bounded endpoints.
+	if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: m.RootSessionID, Transcript: path}); err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, `{"type":"user","uuid":"u1","message":{"content":"hello"}}`+"\n")
+	for _, endpoint := range []string{
+		"/api/terminals/" + term.ID + "/chat?after=999999",
+		"/api/terminals/" + term.ID + "/chat?bounded=1&after=999999:0",
+	} {
+		w := e.do(http.MethodGet, endpoint, nil, bearer)
+		var body map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &body)
+		if w.Code != http.StatusConflict || body["code"] != "bad_cursor" {
+			t.Fatalf("%s = %d %s, want 409 code=bad_cursor", endpoint, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestTerminalChatScreenTakesInputAndWaitDraftParity(t *testing.T) {
+	rule := strings.Repeat("─", 40)
+	s := new(Server)
+	orig := resumeScreen
+	t.Cleanup(func() { resumeScreen = orig })
+
+	// 1. Claude parked cursor with EMPTY box: allowed for submit=true Stage 1 (allowParkedEmptyBox).
+	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		return ptyd.Screen{Lines: []string{rule, "❯ ", rule, "status line"}, CursorX: 0, CursorY: 0}, nil
+	}
+	if err := s.screenTakesInputFor("t1", "claude", errAgentWaiting, false, true); err != nil {
+		t.Fatalf("Claude empty parked box rejected for allowParkedEmptyBox: %v", err)
+	}
+	// Automatic (both flags false) must still reject parked cursor.
+	if err := s.screenTakesInputFor("t1", "claude", errAgentWaiting, false, false); err == nil {
+		t.Fatal("automatic send accepted parked cursor")
+	}
+
+	// 2. Claude parked cursor with NON-EMPTY box: allowed for paste-only (allowMultiLineDraft)
+	// and Stage 2 Enter, but REJECTED for submit=true Stage 1 (allowParkedEmptyBox).
+	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		return ptyd.Screen{Lines: []string{rule, "❯ existing draft", rule, "status line"}, CursorX: 0, CursorY: 0}, nil
+	}
+	if err := s.screenTakesInputFor("t1", "claude", errAgentWaiting, false, true); err == nil {
+		t.Fatal("submit=true Stage 1 accepted non-empty parked box")
+	}
+	if err := s.screenTakesInputFor("t1", "claude", errAgentWaiting, true, false); err != nil {
+		t.Fatalf("paste-only rejected non-empty parked box: %v", err)
+	}
+	if err := s.screenTakesInputFor("t1", "claude", errAgentWaitingEnter, false, true); err != nil {
+		t.Fatalf("Stage 2 Enter rejected open Claude box: %v", err)
+	}
+
+	// 3. Codex borderless open box: allowed ONLY for paste-only Stage 1, NOT submit=true or Stage 2 Enter.
+	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		return ptyd.Screen{Lines: []string{"", "› draft text", "  second line", "gpt-5.4 high · 95% left · ~/repo"}, CursorX: 0, CursorY: 0}, nil
+	}
+	if err := s.screenTakesInputFor("t1", "codex", errAgentWaiting, true, false); err != nil {
+		t.Fatalf("Codex paste-only rejected borderless open box: %v", err)
+	}
+	if err := s.screenTakesInputFor("t1", "codex", errAgentWaiting, false, true); err == nil {
+		t.Fatal("Codex submit=true Stage 1 accepted parked cursor")
+	}
+	if err := s.screenTakesInputFor("t1", "codex", errAgentWaitingEnter, false, true); err == nil {
+		t.Fatal("Codex Stage 2 Enter accepted parked cursor")
+	}
+}
+

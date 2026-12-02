@@ -166,11 +166,15 @@ func (s *Server) attentionWSLookup(wsMap map[string]workspace.Workspace, wsID, o
 // The presentation key matches the web overview. Every action must resolve
 // this key back to its terminal; managed run APIs never receive it.
 func (s *Server) manualAttention(info ptyd.Info) (attentionAgent, []attentionQuestion, bool) {
-	return s.manualAttentionWith(info, nil)
+	return s.manualAttentionWithTitles(info, nil, nil)
 }
 
 func (s *Server) manualAttentionWith(info ptyd.Info, wsMap map[string]workspace.Workspace) (attentionAgent, []attentionQuestion, bool) {
-	u, native := s.unmanagedRead(info, s.terminalObservations.foreground(info, providers.ForegroundProcesses))
+	return s.manualAttentionWithTitles(info, wsMap, nil)
+}
+
+func (s *Server) manualAttentionWithTitles(info ptyd.Info, wsMap map[string]workspace.Workspace, runTitles *manualRunTitles) (attentionAgent, []attentionQuestion, bool) {
+	u, native := s.unmanagedReadWithCache(info, s.terminalObservations.foreground(info, providers.ForegroundProcesses), false, runTitles)
 	if u == nil {
 		return attentionAgent{}, nil, false
 	}
@@ -180,6 +184,9 @@ func (s *Server) manualAttentionWith(info ptyd.Info, wsMap map[string]workspace.
 		title = info.Title
 	}
 	profile := u.Name
+	if profile == "" {
+		profile = u.Process
+	}
 	if profile == "" {
 		profile = u.Engine
 	}
@@ -285,49 +292,187 @@ func currentAsks(asks []askView, snap model.Snapshot, reset time.Time) []askView
 	return out
 }
 
-// currentMembers reconciles cached memberView Ask flags against the
-// permission-cleared / reset-filtered snapshot without mutating cached slices.
-func currentMembers(members []memberView, snap model.Snapshot, engine string, reset, now time.Time) []memberView {
-	hasAsk := false
-	for i := range members {
-		if members[i].Ask {
-			hasAsk = true
+func workflowStillRunning(w model.Workflow, leadStopped bool, reset time.Time) bool {
+	if w.Status != model.WorkflowRunning || leadStopped {
+		return false
+	}
+	if !reset.IsZero() {
+		last := w.Started
+		if w.Updated.After(last) {
+			last = w.Updated
+		}
+		if !last.After(reset) {
+			return false
+		}
+	}
+	return true
+}
+
+func activeWorkflowSet(snap model.Snapshot, reset time.Time) map[string]bool {
+	leadStopped := len(snap.Agents) > 0 && snap.Agents[0].Status == model.Stopped
+	var active map[string]bool
+	for _, w := range snap.Workflows {
+		if workflowStillRunning(w, leadStopped, reset) {
+			if active == nil {
+				active = map[string]bool{}
+			}
+			active[w.ID] = true
+		}
+	}
+	return active
+}
+
+func currentWorkflows(workflows []workflowView, snap model.Snapshot, reset time.Time) []workflowView {
+	if len(workflows) == 0 {
+		return workflows
+	}
+	hasRunning := false
+	for i := range workflows {
+		if workflows[i].Status == model.WorkflowRunning {
+			hasRunning = true
 			break
 		}
 	}
-	if !hasAsk {
+	if !hasRunning {
+		return workflows
+	}
+	active := activeWorkflowSet(snap, reset)
+	var out []workflowView
+	for i := range workflows {
+		if workflows[i].Status != model.WorkflowRunning || active[workflows[i].ID] {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(workflows)
+		}
+		out[i].Status = model.WorkflowStopped
+	}
+	if out != nil {
+		return out
+	}
+	return workflows
+}
+
+func memberLastActivity(a model.Agent) time.Time {
+	var last time.Time
+	for _, ts := range []time.Time{a.StatusAt, a.Seen, a.ActivityAt, a.HookAt, a.Started} {
+		if ts.After(last) {
+			last = ts
+		}
+	}
+	if a.Ask != nil && a.Ask.At.After(last) {
+		last = a.Ask.At
+	}
+	return last
+}
+
+func laterTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+// reconcileMember aligns a native non-runner member's status with state.Of:
+// non-askLive Active/Waiting members settle to model.Stopped when the lead
+// stopped, when they precede a user reset, or when an Active non-workflow
+// member exceeded state.ChildTTL. Ended timestamps are deterministic so cached
+// JSON responses stay stable.
+func reconcileMember(snap model.Snapshot, a model.Agent, activeWfs map[string]bool, reset, now time.Time) (model.Agent, bool) {
+	if a.ParentID == "" || a.OwnsRunner() || a.Status.Ended() {
+		return a, false
+	}
+	leadStopped := len(snap.Agents) > 0 && snap.Agents[0].Status == model.Stopped
+	askLive := a.Ask != nil && a.Ask.At.After(reset)
+	last := memberLastActivity(a)
+	preReset := !reset.IsZero() && !last.After(reset)
+	inActiveWf := a.Workflow != "" && activeWfs[a.Workflow]
+	expired := !now.IsZero() && a.Status == model.Active && !inActiveWf && !askLive && !last.IsZero() && now.Sub(last) >= state.ChildTTL
+	if (a.Status == model.Active || a.Status == model.Waiting) && !askLive && (leadStopped || preReset || expired) {
+		var endAt time.Time
+		switch {
+		case preReset:
+			endAt = laterTime(reset, last)
+		case leadStopped:
+			leadAt := time.Time{}
+			if len(snap.Agents) > 0 {
+				leadAt = snap.Agents[0].StatusAt
+			}
+			endAt = laterTime(leadAt, last)
+			if endAt.IsZero() {
+				endAt = now
+			}
+		default:
+			endAt = last.Add(state.ChildTTL)
+		}
+		a.Status = model.Stopped
+		a.StatusAt = endAt
+		a.Ask = nil
+		a.Compacting = false
+		a.Open = nil
+		return a, true
+	}
+	if a.Ask != nil && !askLive {
+		a.Ask = nil
+		return a, true
+	}
+	return a, false
+}
+
+// currentMembers reconciles cached memberView Ask/Active/Waiting flags against
+// the permission-cleared / reset-filtered / ChildTTL-settled snapshot without
+// mutating cached slices.
+func currentMembers(members []memberView, snap model.Snapshot, engine string, reset, now time.Time) []memberView {
+	hasLive := false
+	for i := range members {
+		if members[i].Ask || members[i].Status == model.Active || members[i].Status == model.Waiting {
+			hasLive = true
+			break
+		}
+	}
+	if !hasLive {
 		return members
 	}
 	byID := make(map[string]model.Agent, len(snap.Agents))
 	for _, a := range snap.Agents {
 		byID[a.ID] = a
 	}
+	activeWfs := activeWorkflowSet(snap, reset)
 	var out []memberView
 	for i := range members {
-		if !members[i].Ask {
+		if !members[i].Ask && members[i].Status != model.Active && members[i].Status != model.Waiting {
 			continue
 		}
 		a, ok := byID[members[i].ID]
-		if ok && a.Ask != nil && !a.Status.Ended() && a.Ask.At.After(reset) {
+		if !ok {
+			if !members[i].Ask {
+				continue
+			}
+			if out == nil {
+				out = slices.Clone(members)
+			}
+			out[i].Ask = false
+			continue
+		}
+		reconciled, changed := reconcileMember(snap, a, activeWfs, reset, now)
+		wantAsk := reconciled.Ask != nil && !reconciled.Status.Ended()
+		if !changed && members[i].Ask == wantAsk && members[i].Status == reconciled.Status {
 			continue
 		}
 		if out == nil {
 			out = slices.Clone(members)
 		}
 		m := &out[i]
-		m.Ask = false
-		if ok {
-			m.Status, m.Started, m.Ended = a.Status, a.Started, ended(a)
-			cleared := a
-			cleared.Ask = nil
-			text, tone := memberNow(snap, cleared, engine, now)
-			if m.Task != nil && m.Task.Report != nil && m.Task.Report.Summary != "" && a.Status.Ended() {
-				text = model.OneLine(m.Task.Report.Summary)
-			}
-			m.Now, m.Tone = text, tone
-			m.Busy, m.Stuck = agentBusyStuck(a, now)
-			m.Said = saidLine(a)
+		m.Ask = wantAsk
+		m.Status, m.Started, m.Ended = reconciled.Status, reconciled.Started, ended(reconciled)
+		m.Compacting = reconciled.Compacting
+		text, tone := memberNow(snap, reconciled, engine, now)
+		if m.Task != nil && m.Task.Report != nil && m.Task.Report.Summary != "" && reconciled.Status.Ended() {
+			text = model.OneLine(m.Task.Report.Summary)
 		}
+		m.Now, m.Tone = text, tone
+		m.Busy, m.Stuck = agentBusyStuck(reconciled, now)
+		m.Said = saidLine(reconciled)
 	}
 	if out != nil {
 		return out
@@ -350,7 +495,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	terms := s.agentsFromTerminals(list)
+	allTerms := latestAgentTerminals(list)
 	alive := make(map[string]bool, len(list))
 	for _, info := range list {
 		alive[info.ID] = info.Alive
@@ -403,6 +548,8 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 			matcher = newExternalWorkspaceMatcherFromList(wsList)
 		}
 	}
+	unmanagedTerms := map[string]bool{}
+	var runTitles manualRunTitles
 	for _, info := range list {
 		if !info.Alive || info.PID <= 0 || agentOf(info) != nil {
 			continue
@@ -414,10 +561,11 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		out.ObservingTerminals = true
-		a, questions, ok := s.manualAttentionWith(info, wsMap)
+		a, questions, ok := s.manualAttentionWithTitles(info, wsMap, &runTitles)
 		if !ok {
 			continue
 		}
+		unmanagedTerms[info.ID] = true
 		out.Agents = append(out.Agents, a)
 		if a.State == state.Working || a.BackgroundCommands > 0 {
 			out.Working++
@@ -426,6 +574,16 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 			out.Errors++
 		}
 		out.Waiting = append(out.Waiting, questions...)
+	}
+	terms := make(map[string]ptyd.Info, len(allTerms))
+	for run, info := range allTerms {
+		if agentOf(info) == nil && endedAgentOf(info) != nil && (unmanagedTerms[info.ID] || s.releasedShellHasUnmanagedCLI(info)) {
+			continue
+		}
+		if endedAgentOf(info) != nil || !info.Alive {
+			s.agents.ptyExited(run)
+		}
+		terms[run] = info
 	}
 	wait := time.Now().Add(listLoadWait)
 	for run, info := range terms {
@@ -513,7 +671,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 	// that went missing may be one of them, not a deleted one.
 	out.Scanning = s.agents.polling() && !s.ends.scanned(pid)
 	for run, ws := range s.ends.lostRuns() {
-		if _, here := terms[run]; here {
+		if _, here := allTerms[run]; here {
 			continue
 		}
 		if !s.agents.ensureLoadedBy(run, wait) {

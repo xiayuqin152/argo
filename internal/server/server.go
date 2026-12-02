@@ -770,9 +770,64 @@ func writeConditionalJSON(w http.ResponseWriter, r *http.Request, v any) {
 	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(b))
 }
 
+// errNotSent and errMaybeSent classify whether an error happened strictly
+// before any write or side effect could have reached the CLI/queue.
+// errMaybeSent always overrides errNotSent.
+type errNotSent struct{ err error }
+
+func (e errNotSent) Error() string { return e.err.Error() }
+func (e errNotSent) Unwrap() error { return e.err }
+
+type errMaybeSent struct{ err error }
+
+func (e errMaybeSent) Error() string { return e.err.Error() }
+func (e errMaybeSent) Unwrap() error { return e.err }
+
+func markNotSent(err error) error {
+	if err == nil {
+		return nil
+	}
+	var maybe errMaybeSent
+	if errors.As(err, &maybe) {
+		return err
+	}
+	var already errNotSent
+	if errors.As(err, &already) {
+		return err
+	}
+	return errNotSent{err: err}
+}
+
+func markMaybeSent(err error) error {
+	if err == nil {
+		return nil
+	}
+	var already errMaybeSent
+	if errors.As(err, &already) {
+		return err
+	}
+	return errMaybeSent{err: err}
+}
+
+func isNotSent(err error) bool {
+	if err == nil {
+		return false
+	}
+	var maybe errMaybeSent
+	if errors.As(err, &maybe) {
+		return false
+	}
+	var notSent errNotSent
+	return errors.As(err, &notSent)
+}
+
 // writeError is the one error body of the server package: {error, detail,
 // code} (apierr).
 func writeError(w http.ResponseWriter, status int, err error) {
+	if isNotSent(err) {
+		apierr.WriteBody(w, status, apierr.BodyOf(err), map[string]any{"notSent": true})
+		return
+	}
 	apierr.Write(w, status, err)
 }
 

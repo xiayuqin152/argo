@@ -42,13 +42,29 @@ type terminalState struct {
 	Attention int         `json:"attention,omitempty"`
 }
 
+func freshSecondary(at, now time.Time, maxAge time.Duration) bool {
+	return at.IsZero() || now.Sub(at) < maxAge
+}
+
 // genericTerminalState derives a state from ptyd's read-only signals and
 // what loomd read from the terminal's output (seen; ignored unless seen.ok).
 func genericTerminalState(info ptyd.Info, seen termSignals, now time.Time) terminalState {
 	if seen.ok {
 		if st, ok := programState(seen.status); ok {
+			if st.State == state.Waiting {
+				return st
+			}
+			if at, ok := seen.secondaryBlocked(); ok && freshSecondary(at, now, genericSignalFor) {
+				if at.IsZero() {
+					at = st.StateAt
+					if at.IsZero() {
+						at = info.OutputAt
+					}
+				}
+				return terminalState{State: state.Waiting, StateText: "等你回答", StateAt: at, Attention: 5}
+			}
 			if st.State == state.Done {
-				if at, ok := seen.secondaryWorking(); ok {
+				if at, ok := seen.secondaryWorking(); ok && freshSecondary(at, now, genericSignalFor) {
 					if at.IsZero() {
 						at = st.StateAt
 					}
@@ -57,7 +73,13 @@ func genericTerminalState(info ptyd.Info, seen termSignals, now time.Time) termi
 			}
 			return st
 		}
-		if at, ok := seen.secondaryWorking(); ok {
+		if at, ok := seen.secondaryBlocked(); ok && freshSecondary(at, now, genericSignalFor) {
+			if at.IsZero() {
+				at = info.OutputAt
+			}
+			return terminalState{State: state.Waiting, StateText: "等你回答", StateAt: at, Attention: 5}
+		}
+		if at, ok := seen.secondaryWorking(); ok && freshSecondary(at, now, genericSignalFor) {
 			if at.IsZero() {
 				at = info.OutputAt
 			}
@@ -224,7 +246,10 @@ func (s *Server) settleManualWorkflows(snap model.Snapshot, session providers.Ma
 		return snap
 	}
 	if seen.ok {
-		if _, working := seen.secondaryWorking(); working {
+		if at, working := seen.secondaryWorking(); working && freshSecondary(at, now, manualWorkflowStale) {
+			return snap
+		}
+		if at, blocked := seen.secondaryBlocked(); blocked && freshSecondary(at, now, manualWorkflowStale) {
 			return snap
 		}
 		if st, ok := programState(seen.status); ok && (st.State == state.Working || st.State == state.Waiting) && seen.status.At.After(lead.StatusAt) {
@@ -294,6 +319,10 @@ func manualTerminalState(snap model.Snapshot, session providers.ManualSession, i
 	}
 	lead := snap.Agents[0]
 	native := state.Of(snap, time.Time{}, now)
+	secMaxAge := genericSignalFor
+	if session.ProcessStatus == "idle" {
+		secMaxAge = manualWorkflowStale
+	}
 	switch native.State {
 	case state.Waiting:
 		var ask *unmanagedAsk
@@ -305,17 +334,47 @@ func manualTerminalState(snap model.Snapshot, session providers.ManualSession, i
 		}
 		return terminalState{State: state.Waiting, StateText: state.Text(native), StateAt: native.At, Attention: 5}, ask
 	case state.Working:
-		last := later(later(lead.StatusAt, lead.ActivityAt), lead.Seen)
-		notify := info.NotifyAt
+		leadLast := later(later(lead.StatusAt, lead.ActivityAt), lead.Seen)
 		if seen.ok {
-			notify = seen.notifyAt
+			st, hasProgram := programState(seen.status)
+			if hasProgram && st.State == state.Waiting && seen.status.At.After(leadLast) {
+				return st, nil // the CLI itself reports that it is blocked on the user
+			}
+			if at, ok := seen.secondaryBlocked(); ok && freshSecondary(at, now, secMaxAge) {
+				if at.IsZero() {
+					at = later(info.OutputAt, native.At)
+				}
+				return terminalState{State: state.Waiting, StateText: "等你回答", StateAt: at, Attention: 5}, nil
+			}
+			if hasProgram && st.State != state.Waiting {
+				return terminalState{State: state.Working, StateText: state.Text(native), StateAt: native.At, Attention: 1}, nil
+			}
 		}
-		signal := later(notify, info.BellAt)
-		if st, ok := programState(seen.status); seen.ok && ok && st.State == state.Waiting {
-			return st, nil // the CLI itself reports that it is blocked on the user
-		}
-		if signal.After(last) && signal.After(info.InputAt) && now.Sub(signal) < genericSignalFor {
-			return terminalState{State: state.Waiting, StateText: "等你回答", StateAt: signal, Attention: 5}, nil
+		if lead.Status == model.Active {
+			last := leadLast
+			for _, a := range snap.Agents[1:] {
+				if a.Status != model.Active || a.OwnsRunner() {
+					continue
+				}
+				subLast := later(later(a.StatusAt, a.Seen), later(a.ActivityAt, a.HookAt))
+				if !subLast.IsZero() && now.Sub(subLast) < state.ChildTTL {
+					last = later(last, subLast)
+				}
+			}
+			for _, w := range snap.Workflows {
+				if w.Status != model.WorkflowRunning {
+					continue
+				}
+				last = later(last, manualWorkflowLastActivity(snap, w))
+			}
+			notify := info.NotifyAt
+			if seen.ok {
+				notify = seen.notifyAt
+			}
+			signal := later(notify, info.BellAt)
+			if signal.After(last) && signal.After(info.InputAt) && now.Sub(signal) < genericSignalFor {
+				return terminalState{State: state.Waiting, StateText: "等你回答", StateAt: signal, Attention: 5}, nil
+			}
 		}
 		return terminalState{State: state.Working, StateText: state.Text(native), StateAt: native.At, Attention: 1}, nil
 	case state.Error:
@@ -324,14 +383,26 @@ func manualTerminalState(snap model.Snapshot, session providers.ManualSession, i
 	if native.At.IsZero() {
 		return generic, nil // no turn recorded yet
 	}
-	if st, ok := programState(seen.status); seen.ok && ok && (st.State == state.Working || st.State == state.Waiting) && seen.status.At.After(native.At) {
-		return st, nil
-	}
-	if at, ok := seen.secondaryWorking(); ok {
-		if at.IsZero() {
-			at = later(info.OutputAt, native.At)
+	if seen.ok {
+		st, hasProgram := programState(seen.status)
+		if hasProgram && st.State == state.Waiting && seen.status.At.After(native.At) {
+			return st, nil
 		}
-		return terminalState{State: state.Working, StateText: "运行中", StateAt: at, Attention: 1}, nil
+		if at, ok := seen.secondaryBlocked(); ok && freshSecondary(at, now, secMaxAge) {
+			if at.IsZero() {
+				at = later(info.OutputAt, native.At)
+			}
+			return terminalState{State: state.Waiting, StateText: "等你回答", StateAt: at, Attention: 5}, nil
+		}
+		if hasProgram && st.State == state.Working && seen.status.At.After(native.At) {
+			return st, nil
+		}
+		if at, ok := seen.secondaryWorking(); ok && freshSecondary(at, now, secMaxAge) {
+			if at.IsZero() {
+				at = later(info.OutputAt, native.At)
+			}
+			return terminalState{State: state.Working, StateText: "运行中", StateAt: at, Attention: 1}, nil
+		}
 	}
 	if session.ProcessStatus == "busy" && (session.ProcessStatusAt.After(native.At) || (!info.OutputAt.IsZero() && !info.OutputAt.Before(native.At))) {
 		at := later(session.ProcessStatusAt, info.OutputAt)

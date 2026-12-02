@@ -780,3 +780,288 @@ func TestNativeHandoffHiddenReceiptRetention(t *testing.T) {
 		}
 	}
 }
+
+func TestQueueNativeAcceptedPruningSelfHealAndBulkClear(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	c := startCodexAgent(t, true)
+	c.waitState("done")
+	c.working()
+	c.waitState("working")
+
+	// Seed a legacy queue already full with 100 accepted native items + 1 unknown item check later.
+	q, err := c.e.s.queue.get(c.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	q.doc.Items = make([]queueItem, 0, queueMaxItems)
+	for i := 0; i < queueMaxItems; i++ {
+		q.doc.Items = append(q.doc.Items, queueItem{
+			ID:      fmt.Sprintf("acc-%03d", i),
+			Text:    fmt.Sprintf("accepted body %03d", i),
+			Submit:  true,
+			Created: time.Now().UTC(),
+			Native:  &nativeHandoff{State: nativeAccepted, Note: nativeAcceptedNote},
+		})
+	}
+	if err := q.save(c.run); err != nil {
+		q.mu.Unlock()
+		t.Fatal(err)
+	}
+	q.mu.Unlock()
+	c.e.s.queue.release(c.run, q)
+
+	// Sending a new message self-heals the 100-item legacy queue and trims visible
+	// accepted native records down to nativeAcceptedMax (20), retaining evicted items in q.hidden.
+	w := c.e.do(http.MethodPost, "/api/agents/"+c.run+"/queue", map[string]any{"text": "post-legacy", "submit": true}, bearer)
+	if w.Code != http.StatusOK {
+		t.Fatalf("post after 100 accepted items failed: %d %s", w.Code, w.Body)
+	}
+	var res DeliverResult
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Item == nil || !res.Item.nativeAccepted() {
+		t.Fatalf("expected accepted item, got %+v", res)
+	}
+	if got := len(res.Queue.Items); got != nativeAcceptedMax {
+		t.Fatalf("visible accepted native items = %d, want %d", got, nativeAcceptedMax)
+	}
+	if res.Queue.Pending != 0 || res.Queue.NativeHistory != nativeAcceptedMax {
+		t.Fatalf("counts pending=%d history=%d, want 0/%d", res.Queue.Pending, res.Queue.NativeHistory, nativeAcceptedMax)
+	}
+
+	// Agent MaxPending (3) must NOT be blocked by accepted native records.
+	// Use Submit:false with When:"queue" so it stays as a pending item alongside the accepted rows.
+	if _, err := c.e.s.Deliver(c.run, "agent-wake-1", DeliverOptions{Submit: false, When: "queue", MaxPending: agentPendingMax}); err != nil {
+		t.Fatalf("MaxPending blocked by accepted native items: %v", err)
+	}
+
+	// DELETE /api/agents/{run}/queue/native clears only explicitly listed accepted IDs
+	// and rejects batches containing pending or unknown items with 409.
+	cur := getQueue(t, c.e, c.run)
+	var acceptedIDs []string
+	var pendingID string
+	for _, it := range cur.Items {
+		if it.nativeAccepted() {
+			acceptedIDs = append(acceptedIDs, it.ID)
+		} else {
+			pendingID = it.ID
+		}
+	}
+	if len(acceptedIDs) == 0 || pendingID == "" {
+		t.Fatalf("expected both accepted and pending items: %+v", cur.Items)
+	}
+	// Missing ids -> 400 with notSent:true.
+	w = c.e.do(http.MethodDelete, "/api/agents/"+c.run+"/queue/native?bounded=1", map[string]any{}, bearer)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("missing ids status = %d %s, want 400", w.Code, w.Body)
+	}
+	assertNotSent(t, w, true)
+
+	// Batch containing pending ID -> 409 with notSent:true, nothing removed.
+	w = c.e.do(http.MethodDelete, "/api/agents/"+c.run+"/queue/native?bounded=1", map[string]any{"ids": []string{acceptedIDs[0], pendingID}}, bearer)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("mixed pending batch status = %d %s, want 409", w.Code, w.Body)
+	}
+	assertNotSent(t, w, true)
+
+	// Batch containing only accepted IDs -> 200, removes listed accepted rows, keeps pending row.
+	w = c.e.do(http.MethodDelete, "/api/agents/"+c.run+"/queue/native?bounded=1", map[string]any{"ids": acceptedIDs}, bearer)
+	if w.Code != http.StatusOK {
+		t.Fatalf("clear accepted batch status = %d %s, want 200", w.Code, w.Body)
+	}
+	after := getQueue(t, c.e, c.run)
+	if len(after.Items) != 1 || after.Items[0].ID != pendingID {
+		t.Fatalf("after bulk clear items = %+v, want only %s", after.Items, pendingID)
+	}
+}
+
+func TestQueueNativeUnknownCountAndCompactHiddenAttemptReplay(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	c := startCodexAgent(t, true)
+	c.waitState("done")
+	c.working()
+	c.waitState("working")
+
+	bigText := strings.Repeat("payload-body-", 2000)
+	reqBody := map[string]any{"text": bigText, "submit": true}
+	mux := http.NewServeMux()
+	c.e.s.registerQueue(mux)
+	w := boundaryRequest(mux, "POST", "/api/agents/"+c.run+"/queue", reqBody, "compact-attempt-01")
+	if w.Code != http.StatusOK {
+		t.Fatalf("first attempt status = %d %s", w.Code, w.Body)
+	}
+	var first DeliverResult
+	if err := json.Unmarshal(w.Body.Bytes(), &first); err != nil || first.Item == nil {
+		t.Fatalf("first attempt decode: %v %s", err, w.Body)
+	}
+
+	// Hide the accepted item so it moves into q.hidden; queue-session.json must NOT
+	// rewrite the oversized text body, while replay still reconstructs exact text.
+	w = boundaryRequest(mux, "DELETE", "/api/agents/"+c.run+"/queue/"+first.Item.ID+"/native", nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("hide native status = %d %s", w.Code, w.Body)
+	}
+	path, _ := sessionQueuePath(c.run)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("payload-body-payload-body-")) {
+		t.Fatalf("queue-session.json retained oversized hidden text body (%d bytes)", len(raw))
+	}
+
+	// Drop in-memory attempt cache and replay the same attempt: text must be reconstructed exactly.
+	c.e.s.attempts = newAttemptCache()
+	w = boundaryRequest(mux, "POST", "/api/agents/"+c.run+"/queue", reqBody, "compact-attempt-01")
+	if w.Code != http.StatusOK || w.Header().Get("X-Loom-Duplicate") != "1" {
+		t.Fatalf("compact hidden replay = %d dup=%q %s", w.Code, w.Header().Get("X-Loom-Duplicate"), w.Body)
+	}
+	var replay DeliverResult
+	if err := json.Unmarshal(w.Body.Bytes(), &replay); err != nil || replay.Item == nil || replay.Item.Text != bigText {
+		t.Fatalf("replayed text mismatch: got len=%d want len=%d", len(replay.Item.Text), len(bigText))
+	}
+
+	// Verify unknownCount and card.NativeUnknown reflect unknown native rows.
+	q, err := c.e.s.queue.get(c.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	q.doc.Items = append(q.doc.Items, queueItem{
+		ID: "unk-1", Text: "x", Submit: true,
+		Native:          &nativeHandoff{State: nativeUnknown, Note: nativePreparingNote},
+		DeliveryUnknown: nativePreparingNote,
+	})
+	_ = q.save(c.run)
+	q.mu.Unlock()
+	c.e.s.queue.release(c.run, q)
+	card := cardOf(t, c.e, c.ws, c.run)
+	if card.NativeUnknown != 1 {
+		t.Fatalf("card.NativeUnknown = %d, want 1", card.NativeUnknown)
+	}
+}
+
+func TestQueueFlushNativeHandoffOmitsNotSent(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Run("transport-error-unknown", func(t *testing.T) {
+		c := startCodexAgent(t, true, func(tm *Timing) { tm.QueueEvery = time.Hour })
+		c.working()
+		c.waitState("working")
+
+		q, err := c.e.s.queue.get(c.run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q.mu.Lock()
+		q.doc.Items = []queueItem{{ID: "flush-unk-0", Text: "synthetic flush unknown", Submit: true, Created: time.Now().UTC()}}
+		err = q.save(c.run)
+		q.mu.Unlock()
+		c.e.s.queue.release(c.run, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("QUEUE_FAIL", "synthetic flush transport failure")
+		w := c.e.do(http.MethodPost, "/api/agents/"+c.run+"/queue/flush", nil, bearer)
+		if w.Code != http.StatusConflict {
+			t.Fatalf("flush status = %d %s, want 409", w.Code, w.Body)
+		}
+		assertNotSent(t, w, false)
+		if len(c.nativeCalls()) != 1 {
+			t.Fatalf("native calls = %d, want 1", len(c.nativeCalls()))
+		}
+		cur := getQueue(t, c.e, c.run)
+		if len(cur.Items) != 1 || cur.Items[0].Native == nil || cur.Items[0].Native.State != nativeUnknown {
+			t.Fatalf("queue after unknown flush = %+v, want nativeUnknown item", cur.Items)
+		}
+	})
+
+	t.Run("accepted-then-prewrite-refusal", func(t *testing.T) {
+		c := startCodexAgent(t, true, func(tm *Timing) { tm.QueueEvery = time.Hour })
+		c.working()
+		c.waitState("working")
+
+		q, err := c.e.s.queue.get(c.run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q.mu.Lock()
+		q.doc.Items = []queueItem{
+			{ID: "flush-acc-0", Text: "synthetic flush accepted", Submit: true, Created: time.Now().UTC()},
+			{ID: "flush-blk-1", Text: "synthetic flush blocked", Submit: true, Created: time.Now().UTC(), DeliveryUnknown: "synthetic prior unknown"},
+		}
+		err = q.save(c.run)
+		q.mu.Unlock()
+		c.e.s.queue.release(c.run, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		w := c.e.do(http.MethodPost, "/api/agents/"+c.run+"/queue/flush", nil, bearer)
+		if w.Code != http.StatusConflict {
+			t.Fatalf("flush status = %d %s, want 409", w.Code, w.Body)
+		}
+		assertNotSent(t, w, false)
+		if len(c.nativeCalls()) != 1 {
+			t.Fatalf("native calls = %d, want 1", len(c.nativeCalls()))
+		}
+		cur := getQueue(t, c.e, c.run)
+		if len(cur.Items) != 2 || !cur.Items[0].nativeAccepted() || cur.Items[1].DeliveryUnknown == "" {
+			t.Fatalf("queue after partial flush = %+v, want item 0 accepted and item 1 unknown", cur.Items)
+		}
+	})
+}
+
+func TestQueueChangedSkipsTeamScanWithoutResumedSuccessor(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnv(t)
+	a, _ := e.repos()
+	ws := e.workspace(a)
+	term1, m1 := notificationAgent(t, e, ws, a)
+	term2, m2 := notificationAgent(t, e, ws, a) // non-resumed sibling in same ws
+
+	sub, cancel := e.s.agents.subscribe()
+	defer cancel()
+
+	// Both single-terminal and non-resumed-sibling changed() publish target bare event without scanning teams.
+	e.s.queue.changed(m1.ID, map[string]ptyd.Info{m1.ID: {ID: term1.ID, WS: ws}, m2.ID: {ID: term2.ID, WS: ws}})
+	gotTarget := false
+	deadline := time.After(time.Second)
+	for !gotTarget {
+		select {
+		case ev := <-sub.C:
+			if ev.Revision != "" {
+				continue // ignore initial poll state events
+			}
+			if ev.Run == m1.ID && ev.WS == ws {
+				gotTarget = true
+			} else {
+				t.Fatalf("unexpected bare event: %+v", ev)
+			}
+		case <-deadline:
+			t.Fatal("target run bare event not published")
+		}
+	}
+	timeout := time.After(50 * time.Millisecond)
+	for {
+		select {
+		case ev := <-sub.C:
+			if ev.Revision == "" && ev.Run == m2.ID {
+				t.Fatalf("non-resumed sibling unexpectedly received bare queue event: %+v", ev)
+			}
+		case <-timeout:
+			return
+		}
+	}
+}
+

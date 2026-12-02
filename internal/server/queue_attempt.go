@@ -17,10 +17,11 @@ import (
 )
 
 type queueAttemptMetadata struct {
-	Key         string    `json:"key"`
-	Fingerprint string    `json:"fingerprint"`
-	ItemID      string    `json:"item_id"`
-	ExpiresAt   time.Time `json:"expires_at"`
+	Key            string    `json:"key"`
+	Fingerprint    string    `json:"fingerprint"`
+	ItemID         string    `json:"item_id"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	normalizedText string
 }
 
 type queuePostBody struct {
@@ -96,7 +97,7 @@ func (s *Server) prepareQueueAttempt(r *http.Request, body queuePostBody, id str
 		return nil, invalid("消息投递参数无法规范化：%v", err)
 	}
 	return &queueAttemptRequest{Body: body, LegacyID: nativeAttemptID(id), Metadata: &queueAttemptMetadata{
-		Key: key, Fingerprint: fingerprint, ItemID: queueID(), ExpiresAt: time.Now().UTC().Add(attemptTTL),
+		Key: key, Fingerprint: fingerprint, ItemID: queueID(), ExpiresAt: time.Now().UTC().Add(attemptTTL), normalizedText: text,
 	}}, nil
 }
 
@@ -107,16 +108,16 @@ func (s *Server) queueAttempt(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get(attemptHeader)
 		if id != "" && !attemptPattern.MatchString(id) {
-			fail(w, invalid("%s 只能是 8–64 个字母、数字、- 或 _", attemptHeader))
+			fail(w, markNotSent(invalid("%s 只能是 8–64 个字母、数字、- 或 _", attemptHeader)))
 			return
 		}
 		var body queuePostBody
 		if err := decode(r, queueMaxBody, &body); err != nil {
-			fail(w, err)
+			fail(w, markNotSent(err))
 			return
 		}
 		if body.Text == nil {
-			fail(w, invalid("缺少 text"))
+			fail(w, markNotSent(invalid("缺少 text")))
 			return
 		}
 		req := &queueAttemptRequest{Body: body}
@@ -124,7 +125,7 @@ func (s *Server) queueAttempt(next http.HandlerFunc) http.HandlerFunc {
 			var err error
 			req, err = s.prepareQueueAttempt(r, body, id)
 			if err != nil {
-				queueFail(w, err)
+				queueFail(w, markNotSent(err))
 				return
 			}
 		}
@@ -143,7 +144,7 @@ func (s *Server) replayQueueAttempt(w http.ResponseWriter, r *http.Request) bool
 	run := r.PathValue("run")
 	q, t, _, err := s.queueOf(run)
 	if err != nil {
-		queueFail(w, err)
+		queueFail(w, markNotSent(err))
 		return true
 	}
 	defer s.queue.release(run, q)
@@ -151,7 +152,7 @@ func (s *Server) replayQueueAttempt(w http.ResponseWriter, r *http.Request) bool
 	row, found, err := q.lookupQueueAttempt(req.Metadata, req.LegacyID, time.Now())
 	var res DeliverResult
 	if found && err == nil {
-		res = row.attemptResult(s.queue.view(run, q, t))
+		res = row.attemptResult(s.queue.view(run, q, t), req.Metadata.normalizedText)
 	}
 	q.mu.Unlock()
 	if err != nil {
@@ -182,8 +183,11 @@ func (row sessionQueueItem) restoreItem() queueItem {
 	return it
 }
 
-func (row sessionQueueItem) attemptResult(v queueView) DeliverResult {
+func (row sessionQueueItem) attemptResult(v queueView, requestText string) DeliverResult {
 	it := row.restoreItem()
+	if it.Text == "" && requestText != "" {
+		it.Text = requestText
+	}
 	return DeliverResult{Item: &it, Delivered: row.Delivered, Steered: row.Steered, Pasted: it.Pasted != nil, Note: row.Note, Queue: v}
 }
 
@@ -205,7 +209,7 @@ func (q *runQueue) lookupQueueAttempt(meta *queueAttemptMetadata, legacyID strin
 	check := func(row sessionQueueItem) (sessionQueueItem, bool, error) {
 		if row.Attempt != nil && row.Attempt.Key == meta.Key {
 			if row.Attempt.Fingerprint != meta.Fingerprint {
-				return row, true, errHeld{"同一 X-Loom-Attempt 的消息内容或投递参数已改变，没有写入"}
+				return row, true, markNotSent(errHeld{"同一 X-Loom-Attempt 的消息内容或投递参数已改变，没有写入"})
 			}
 			return row, true, nil
 		}
@@ -259,7 +263,7 @@ func (q *runQueue) queueAttemptRoomFor(key string) error {
 		}
 	}
 	if !keys[key] && len(keys) >= attemptMax {
-		return errHeld{"消息 attempt 保护记录已满，请等待有效期结束后再发送；没有写入"}
+		return markNotSent(errHeld{"消息 attempt 保护记录已满，请等待有效期结束后再发送；没有写入"})
 	}
 	return nil
 }
@@ -271,6 +275,7 @@ func (q *runQueue) retainQueueAttempt(it queueItem, delivered bool, note string)
 		return
 	}
 	row := queueSessionItem(it)
+	row.Item.Text = ""
 	row.Delivered, row.Note, row.HiddenAt = delivered, note, time.Now().UTC()
 	row.Steered = slices.ContainsFunc(q.doc.Steers, func(mark steerMark) bool { return mark.ID == it.ID })
 	q.hidden = slices.DeleteFunc(pruneQueueHidden(q.hidden, time.Now()), func(old sessionQueueItem) bool { return old.Item.ID == it.ID })
