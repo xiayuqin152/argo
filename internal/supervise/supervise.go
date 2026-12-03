@@ -258,11 +258,16 @@ type supervisor struct {
 
 	upgradeAt time.Time        // when the running upgrade switched binaries (Run only)
 	procStart func(int) string // optional test hook; defaults to procid.Start
+	procAlive func(int) bool   // optional test hook; defaults to defaultProcAlive
 
-	mu      sync.Mutex
-	status  Status
-	pending []string // ids of alerts not yet shown on the Mac
-	healthy bool     // the running serve answered
+	flushCh chan struct{}
+	flushWG sync.WaitGroup
+
+	mu       sync.Mutex
+	status   Status
+	pending  []string // ids of alerts not yet shown on the Mac
+	healthy  bool     // the running serve answered
+	flushCtx context.Context
 }
 
 // Run supervises serve until ctx ends (then it stops serve and returns
@@ -285,7 +290,11 @@ func Run(ctx context.Context, o Options) error {
 	// like an upgrade.
 	os.Remove(UpgradeFile(o.StateDir))
 	watch, stopWatch := context.WithCancel(ctx)
-	defer stopWatch()
+	s.startFlushWorker(watch)
+	defer func() {
+		stopWatch()
+		s.flushWG.Wait()
+	}()
 	if o.PTYDPing != nil {
 		go s.watchPTYD(watch)
 	}
@@ -524,6 +533,8 @@ func (s *supervisor) runChild(ctx context.Context, exe string, m mode) result {
 	case modeUpgrade, modeWatch:
 		deadline = time.After(o.UpgradeGrace)
 	}
+	childCtx, cancelChild := context.WithCancel(ctx)
+	defer cancelChild()
 	notify := time.NewTicker(o.NotifyEvery)
 	defer notify.Stop()
 	r := result{pid: pid}
@@ -545,12 +556,19 @@ func (s *supervisor) runChild(ctx context.Context, exe string, m mode) result {
 		s.mu.Lock()
 		s.healthy = false
 		s.status.Serve = 0
+		s.flushCtx = nil
 		s.mu.Unlock()
+		cancelChild()
 		return r
 	}
 	for {
 		select {
 		case <-ctx.Done():
+			s.mu.Lock()
+			s.healthy = false
+			s.flushCtx = nil
+			s.mu.Unlock()
+			cancelChild()
 			s.stop(cmd, done)
 			r.stopped = true
 			return r
@@ -564,9 +582,10 @@ func (s *supervisor) runChild(ctx context.Context, exe string, m mode) result {
 			}
 			s.mu.Lock()
 			s.healthy = true
+			s.flushCtx = childCtx
 			s.mu.Unlock()
 			s.logf("serve %d 健康检查通过", pid)
-			s.flush(ctx)
+			s.triggerFlush()
 		case <-deadline:
 			s.logf("serve %d 在时限内没有通过健康检查，结束它", pid)
 			s.stop(cmd, done)
@@ -574,7 +593,7 @@ func (s *supervisor) runChild(ctx context.Context, exe string, m mode) result {
 			r.code, r.timeout = nil, true
 			return r
 		case <-notify.C:
-			s.flush(ctx)
+			s.triggerFlush()
 		}
 	}
 }
@@ -763,11 +782,28 @@ func switchLink(link, target string) error {
 	return nil
 }
 
+func defaultProcAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if err := syscall.Kill(pid, 0); err != nil {
+		return false
+	}
+	if uid, ok := procid.UID(pid); ok && uid != uint32(os.Getuid()) {
+		return false
+	}
+	return !procid.Zombie(pid)
+}
+
 // watchPTYD reports ptyd going away; it never starts or stops ptyd.
 func (s *supervisor) watchPTYD(ctx context.Context) {
 	startOf := s.procStart
 	if startOf == nil {
 		startOf = procid.Start
+	}
+	aliveOf := s.procAlive
+	if aliveOf == nil {
+		aliveOf = defaultProcAlive
 	}
 	last := 0
 	lastStart := ""
@@ -778,7 +814,14 @@ func (s *supervisor) watchPTYD(ctx context.Context) {
 			pid = 0
 		}
 		if pid <= 0 {
-			if last > 0 && lastStart != "" && startOf(last) == lastStart {
+			stillAlive := false
+			if last > 0 && lastStart != "" {
+				curStart := startOf(last)
+				if curStart == lastStart || (curStart == "" && aliveOf(last)) {
+					stillAlive = true
+				}
+			}
+			if stillAlive {
 				if !unresponsive {
 					unresponsive = true
 					if err != nil {
@@ -840,12 +883,68 @@ func (s *supervisor) record(e Event) {
 	s.mu.Lock()
 	s.status.Events = append(s.status.Events, e)
 	if n := len(s.status.Events); n > MaxEvents {
-		s.status.Events = s.status.Events[n-MaxEvents:]
+		copy(s.status.Events, s.status.Events[n-MaxEvents:])
+		clear(s.status.Events[MaxEvents:])
+		s.status.Events = s.status.Events[:MaxEvents]
+		if len(s.pending) > 0 {
+			kept := s.pending[:0]
+			for _, id := range s.pending {
+				for i := range s.status.Events {
+					if s.status.Events[i].ID == id {
+						kept = append(kept, id)
+						break
+					}
+				}
+			}
+			clear(s.pending[len(kept):])
+			s.pending = kept
+		}
 	}
 	if e.Alert() {
 		s.pending = append(s.pending, e.ID)
 	}
 	s.mu.Unlock()
+}
+
+// startFlushWorker runs status reporting and alert notification on a single
+// background goroutine so runChild never blocks <-done behind control.sock
+// timeouts.
+func (s *supervisor) startFlushWorker(ctx context.Context) {
+	s.flushCh = make(chan struct{}, 1)
+	s.flushWG.Add(1)
+	go func() {
+		defer s.flushWG.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.flushCh:
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			s.mu.Lock()
+			fctx := s.flushCtx
+			healthy := s.healthy
+			s.mu.Unlock()
+			if !healthy || fctx == nil {
+				continue
+			}
+			s.flush(fctx)
+		}
+	}()
+}
+
+// triggerFlush coalesces a flush request for the single-flight background
+// worker without blocking the caller.
+func (s *supervisor) triggerFlush() {
+	if s.flushCh == nil {
+		return
+	}
+	select {
+	case s.flushCh <- struct{}{}:
+	default:
+	}
 }
 
 // flush reports the status to serve and shows pending alerts on the Mac;
@@ -868,15 +967,18 @@ func (s *supervisor) flush(ctx context.Context) {
 	s.mu.Unlock()
 	if s.o.Report != nil {
 		rc, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if err := s.o.Report(rc, st); err != nil {
+		if err := s.o.Report(rc, st); err != nil && ctx.Err() == nil {
 			s.logf("向 serve 报告状态失败：%v", err)
 		}
 		cancel()
 	}
-	if s.o.Notify == nil {
+	if s.o.Notify == nil || ctx.Err() != nil {
 		return
 	}
 	for _, e := range todo {
+		if ctx.Err() != nil {
+			return
+		}
 		nc, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := s.o.Notify(nc, e)
 		cancel()

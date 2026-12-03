@@ -17,23 +17,25 @@ import (
 )
 
 type sessionStartSpec struct {
-	ID         string
-	WS         string
-	WSName     string
-	Context    string
-	CWD        string
-	Title      string
-	OrigArgv0  string
-	Command    []string
-	Env        []string
-	Cols       int
-	Rows       int
-	Agent      json.RawMessage
-	LoginShell bool
+	ID            string
+	WS            string
+	WSName        string
+	Context       string
+	CWD           string
+	Title         string
+	OrigArgv0     string
+	Command       []string
+	Env           []string
+	Cols          int
+	Rows          int
+	Agent         json.RawMessage
+	LoginShell    bool
+	HoldStartGate bool
 }
 
 type ptySession interface {
 	BindTerminal(t *terminal)
+	ReleaseStartGate()
 	HCAddr() string
 	SetWSName(name string)
 	Read(p []byte) (int, error)
@@ -74,6 +76,8 @@ func newPipeSession(ptmx *os.File, cmd *exec.Cmd) *pipeSession {
 }
 
 func (p *pipeSession) BindTerminal(*terminal) {}
+
+func (p *pipeSession) ReleaseStartGate() {}
 
 func (p *pipeSession) HCAddr() string { return "" }
 

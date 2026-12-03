@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/agent/store"
 	"loom/internal/ptyd"
@@ -1202,5 +1203,153 @@ done
 	}
 	if w := e.do(http.MethodPost, "/api/agents/"+run+"/model", map[string]any{"model": "a b"}, bearer); w.Code != http.StatusBadRequest {
 		t.Fatalf("a model name with a space: %d", w.Code)
+	}
+}
+
+func TestClaimResumeRefreshesMetadataAndReleasesLockOnRebuild(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{LoadEvery: time.Hour, PollEvery: time.Hour})
+	fakeAgent(t, e)
+	bin := filepath.Dir(e.s.Exe)
+	write(t, filepath.Join(bin, "fakecc"), "#!/bin/sh\nsleep 30\n")
+	if err := os.Chmod(filepath.Join(bin, "fakecc"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := e.repos()
+	ws := e.workspace(a)
+	var term terminalView
+	e.api(http.MethodPost, "/api/agents", map[string]any{"ws": ws, "cwd": a, "profile": "Fake CC"}, &term)
+	run := term.Agent.Run
+	m, err := store.Manifest(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_RUN_ID", run)
+	t.Setenv("LOOM_LAUNCH_ID", m.LaunchID)
+	transcript := filepath.Join(e.home, ".claude", "projects", "p", m.RootSessionID+".jsonl")
+	at := time.Now().UTC().Add(-time.Minute)
+	longContent := strings.Repeat("x", 8192)
+	write(t, transcript,
+		`{"type":"user","timestamp":"`+at.Format(time.RFC3339Nano)+`","uuid":"u1","message":{"role":"user","content":"`+longContent+`"}}`+"\n"+
+			`{"type":"assistant","timestamp":"`+at.Add(time.Second).Format(time.RFC3339Nano)+`","uuid":"a1","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"API Error: 503 upstream failure"}]}}`+"\n")
+	sendHook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": m.RootSessionID, "source": "startup", "transcript_path": transcript})
+
+	// Prime the entry via load() so e.loaded() == true and e.metadata is initially empty.
+	en, err := e.s.agents.load(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	en.mu.Unlock()
+
+	writeTaskMeta := func(id, name, status string) {
+		t.Helper()
+		tasksDir, err := providers.TasksDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(tasksDir, id)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		parent, level := "", 1
+		meta := providers.TaskMeta{
+			ID: id, TaskID: "family-" + id, ProtocolVersion: providers.TaskProtocolVersion,
+			Profile: "Fake CC", WriteRoot: a, Name: name, CLI: "claude", Engine: "claude",
+			Role: "scout", Autonomy: providers.AutonomyReadonly, Run: run,
+			ParentTaskID: &parent, Level: &level, Workdir: a,
+			Status: status, Created: at,
+		}
+		b, err := json.Marshal(struct {
+			Version int `json:"version"`
+			providers.TaskMeta
+		}{Version: 2, TaskMeta: meta})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "meta.json")
+		if err := os.WriteFile(path+".tmp", b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(path+".tmp", path); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1) Incremental Refresh path: add a task after initial load and invoke claimResume.
+	// Using a mismatched error identity exercises the refresh without typing into the PTY.
+	writeTaskMeta("resume-w1", "initial-name", providers.TaskRunning)
+	res, err := e.s.claimResume(run, resumeClaim{Error: at.Add(-time.Hour).Format(time.RFC3339Nano)})
+	if err != nil || res.Reason != "stale" {
+		t.Fatalf("refresh claimResume = (%+v, %v), want reason=stale", res, err)
+	}
+	en.mu.Lock()
+	gotMeta, ok := en.metadata["resume-w1"]
+	en.mu.Unlock()
+	if !ok || gotMeta.Name != "initial-name" || gotMeta.Status != providers.TaskRunning {
+		t.Fatalf("claimResume Refresh left e.metadata desynchronized: ok=%v meta=%+v", ok, gotMeta)
+	}
+
+	// 2) Fallback full rebuild path: truncate/replace transcript so Loader.Refresh
+	// returns ok=false, update task metadata, and pause wholeLoad to prove e.mu is
+	// NOT held across full transcript parsing.
+	write(t, transcript,
+		`{"type":"user","timestamp":"`+at.Add(2*time.Second).Format(time.RFC3339Nano)+`","uuid":"u2","message":{"role":"user","content":"short"}}`+"\n"+
+			`{"type":"assistant","timestamp":"`+at.Add(3*time.Second).Format(time.RFC3339Nano)+`","uuid":"a2","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"API Error: 503 second failure"}]}}`+"\n")
+	writeTaskMeta("resume-w1", "rebuilt-name", providers.TaskDone)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	oldWhole := wholeLoad.Load()
+	stub := func(l *providers.Loader, man model.Manifest) model.Snapshot {
+		enteredOnce.Do(func() { close(entered) })
+		<-release
+		return (*oldWhole)(l, man)
+	}
+	wholeLoad.Store(&stub)
+	t.Cleanup(func() { wholeLoad.Store(oldWhole) })
+
+	type claimOut struct {
+		res resumeResult
+		err error
+	}
+	outCh := make(chan claimOut, 1)
+	go func() {
+		r, err := e.s.claimResume(run, resumeClaim{Error: at.Add(-time.Hour).Format(time.RFC3339Nano)})
+		outCh <- claimOut{r, err}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("claimResume did not enter fallback wholeLoad on truncated transcript")
+	}
+
+	// e.mu MUST be unlocked while wholeLoad is running.
+	lockDone := make(chan struct{})
+	go func() {
+		en.mu.Lock()
+		en.mu.Unlock()
+		close(lockDone)
+	}()
+	select {
+	case <-lockDone:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("claimResume held e.mu across fallback wholeLoad")
+	}
+
+	close(release)
+	out := <-outCh
+	if out.err != nil || out.res.Reason != "stale" {
+		t.Fatalf("rebuild claimResume = (%+v, %v), want reason=stale", out.res, out.err)
+	}
+	en.mu.Lock()
+	gotMeta, ok = en.metadata["resume-w1"]
+	en.mu.Unlock()
+	if !ok || gotMeta.Name != "rebuilt-name" || gotMeta.Status != providers.TaskDone {
+		t.Fatalf("claimResume rebuild left e.metadata desynchronized: ok=%v meta=%+v", ok, gotMeta)
 	}
 }

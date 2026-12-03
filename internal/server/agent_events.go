@@ -547,6 +547,7 @@ func (tr *unmanagedTracker) flushPending(h *agentHub, now time.Time, throttle ti
 // publishes a run when its revision changes or it goes away.
 func (h *agentHub) poll(stop chan struct{}) {
 	last := map[string]agentEvent{}
+	knownWS := map[string]string{}
 	shells := map[string]bool{}
 	var unmanaged unmanagedTracker
 	ptyPID := 0
@@ -569,6 +570,11 @@ func (h *agentHub) poll(stop chan struct{}) {
 						observed[run] = ptyRunObservation{ws: ev.WS}
 					}
 				}
+				for run, ws := range knownWS {
+					if _, ok := observed[run]; !ok {
+						observed[run] = ptyRunObservation{ws: ws}
+					}
+				}
 				for run, ev := range observed {
 					if ev.working {
 						h.publish(agentEvent{Run: run, WS: ev.ws, ptyRestarted: true, at: time.Now()})
@@ -576,6 +582,7 @@ func (h *agentHub) poll(stop chan struct{}) {
 					h.publish(agentEvent{Run: run, WS: ev.ws, Removed: true})
 				}
 				last = map[string]agentEvent{}
+				knownWS = map[string]string{}
 				shells = map[string]bool{}
 				// A page can restore a run before this poll sees an empty list.
 				// Its new CLI must reload the manifest/launch id and native parser.
@@ -645,6 +652,7 @@ func (h *agentHub) poll(stop chan struct{}) {
 			var needConfirm []pendingConfirm
 			for run, info := range terms {
 				keep[run] = true
+				knownWS[run] = info.WS
 				// A first read of a huge rollout runs in the background; the
 				// poll keeps serving every other run meanwhile.
 				if !h.ensureLoadedBy(run, wait) {
@@ -680,7 +688,14 @@ func (h *agentHub) poll(stop chan struct{}) {
 			for run, ev := range last {
 				if !keep[run] {
 					delete(last, run)
+					delete(knownWS, run)
 					h.publish(agentEvent{Run: run, WS: ev.WS, Removed: true})
+				}
+			}
+			for run, ws := range knownWS {
+				if !keep[run] {
+					delete(knownWS, run)
+					h.publish(agentEvent{Run: run, WS: ws, Removed: true})
 				}
 			}
 			h.forget(keep)

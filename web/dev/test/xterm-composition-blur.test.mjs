@@ -31,15 +31,16 @@ assert.ok(xtermSource.includes('var $t=class{constructor(t,e,i,r,n,o)'));
 const { CompositionHelper } = await import(moduleURL(xtermSource + '\nexport { $t as CompositionHelper };'));
 const noop = () => {};
 
-function inputFixture(t) {
+function inputFixture(t, opts = {}) {
   const f = fixture(t), dom = createDOM(), { p, context } = f;
   dom.Node.prototype.removeChild = function(child) { child.remove(); return child; };
   Object.assign(context, {
     createImeGuard: () => createImeGuard({ schedule: fn => context.requestAnimationFrame(fn) }),
-    bindImeGuard, isMac: false, isShiftEnter: () => false,
+    bindImeGuard, isMac: false, isShiftEnter: opts.isShiftEnter || (() => false),
+    ...(opts.isCtrlEnter ? { isCtrlEnter: opts.isCtrlEnter } : {}),
   });
   vm.runInContext(part(terminalSource, 'const termImeBound = ', '// TM-04:'), context);
-  p.onKey = () => false; // clipboard image lookup is outside this study.
+  p.onKey = opts.onKey || (() => false); // clipboard image lookup is outside this study.
   p.connect = () => { p.sock = { open: true, generation: 1, close: noop, sendJSON: noop }; };
   const attach = () => {
     const core = p.term._core;
@@ -53,7 +54,7 @@ function inputFixture(t) {
     // The production open() registers blur before _bindKeys and bindTerminalIme.
     ta.addEventListener('blur', () => core._handleTextAreaBlur());
     core._bindKeys();
-    context.bindTerminalIme(p.term, () => null, e => p.onKey(e));
+    context.bindTerminalIme(p.term, opts.newline || (() => null), e => p.onKey(e), opts.ctrlEnter || null);
     return { core, ta, el, helper: core._compositionHelper };
   };
   let input = attach();
@@ -333,4 +334,147 @@ test('UX-05: non-composing late WKWebView Enter/229 and Process/229 with Enter c
     f.input.ta.value = '';
   }
   assert.deepEqual(f.wire, [], 'late Enter/229 must never fall through to xterm');
+});
+
+test('bindTerminalIme flushes pending IME composition synchronously before Shift+Enter, Ctrl+Enter, and onKey', async t => {
+  const { isShiftEnter, isCtrlEnter, ESC_CR, CTRL_ENTER } = await import('../../js/shiftenter.js');
+
+  // Ctrl+Enter immediately after compositionend (before 0ms timer) sends CJK before CSI-u Ctrl+Enter.
+  {
+    const f = inputFixture(t, {
+      isShiftEnter, isCtrlEnter,
+      newline: () => ESC_CR,
+      ctrlEnter: () => CTRL_ENTER,
+    });
+    await f.preedit();
+    f.commit('你好');
+    // Bare Control modifier keydown does not flush early.
+    f.key('Control', { code: 'ControlLeft', keyCode: 17, ctrlKey: true });
+    assert.deepEqual(f.wire, [], 'bare Control keydown waits for chord or timer');
+    f.key('Enter', { code: 'Enter', keyCode: 13, ctrlKey: true });
+    await turn(20);
+    assert.deepEqual(f.wire.map(x => x.text), ['你好', CTRL_ENTER], 'committed CJK must precede Ctrl+Enter');
+  }
+
+  // Shift+Enter immediately after compositionend sends CJK before ESC CR.
+  {
+    const f = inputFixture(t, {
+      isShiftEnter, isCtrlEnter,
+      newline: () => ESC_CR,
+      ctrlEnter: () => CTRL_ENTER,
+    });
+    await f.preedit();
+    f.commit('世界');
+    f.key('Enter', { code: 'Enter', keyCode: 13, shiftKey: true });
+    await turn(20);
+    assert.deepEqual(f.wire.map(x => x.text), ['世界', ESC_CR], 'committed CJK must precede Shift+Enter');
+  }
+
+  // onKey handler sees pending composition already flushed before its action runs.
+  {
+    const events = [];
+    const f = inputFixture(t, {
+      onKey(e) {
+        if (e.ctrlKey && e.key === 'v') {
+          events.push({ at: 'onKey', wire: f.wire.map(x => x.text) });
+          return true;
+        }
+        return false;
+      },
+    });
+    await f.preedit();
+    f.commit('测试');
+    f.key('v', { code: 'KeyV', keyCode: 86, ctrlKey: true });
+    await turn(20);
+    assert.deepEqual(events, [{ at: 'onKey', wire: ['测试'] }], 'onKey runs after committed CJK has been flushed');
+    assert.deepEqual(f.wire.map(x => x.text), ['测试']);
+  }
+});
+
+test('bindTerminalIme blocks IME Enter on keypress while preserving ordinary ASCII keypress during pending carry', async t => {
+  // Composing or pending Enter keypress must not leak CR to xterm.
+  {
+    const f = inputFixture(t);
+    await f.preedit();
+    f.event('keypress', { key: 'a', charCode: 97, keyCode: 97, which: 97 });
+    assert.deepEqual(f.wire, [], 'keypress during active guard.composing is blocked');
+    f.key('Process', { code: 'Enter', keyCode: 229, isComposing: true });
+    f.commit('你好');
+    // WebKit may dispatch a keypress for the confirming Enter while guard.pending() is armed.
+    f.event('keypress', { key: 'Enter', charCode: 13, keyCode: 13, which: 13 });
+    f.event('keypress', { key: '', charCode: 13, keyCode: 0, which: 13 });
+    await turn(20);
+    assert.deepEqual(f.wire.map(x => x.text), ['你好'], 'pending IME Enter keypress must not emit CR');
+  }
+
+  // Ordinary ASCII keypress while guard.pending() is armed (before next frame) still reaches xterm.
+  {
+    const f = inputFixture(t);
+    await f.preedit();
+    f.key('Process', { code: 'Enter', keyCode: 229, isComposing: true });
+    f.commit('你好');
+    await turn(20);
+    // Simulate a non-Enter keyup that keeps pending armed until the next animation frame (ime.test.mjs:99-109).
+    f.event('keyup', { key: '1', keyCode: 49 });
+    f.ascii('a');
+    assert.deepEqual(f.wire.map(x => x.text), ['你好', 'a'], 'ordinary ASCII keypress passes through while pending carry waits for frame');
+  }
+});
+
+test('CJK shifted punctuation (Shift+? -> ？, Shift+1 -> ！, Shift+; -> ：) sends on the first press in all WebKit event orders', async t => {
+  // 1. WebKit dispatches Shift keydown (16), then synchronous insertText input (composed: true) BEFORE keydown(229).
+  {
+    const f = inputFixture(t);
+    for (const [char, code] of [['？', 'Slash'], ['！', 'Digit1'], ['：', 'Semicolon']]) {
+      f.key('Shift', { code: 'ShiftLeft', keyCode: 16, shiftKey: true });
+      f.input.ta.value += char;
+      f.event('input', { data: char, inputType: 'insertText', composed: true });
+      f.key('Process', { code, keyCode: 229, shiftKey: true, isComposing: false });
+      f.event('keyup', { key: 'Process', code, keyCode: 229, shiftKey: true });
+      f.event('keyup', { key: 'Shift', code: 'ShiftLeft', keyCode: 16, shiftKey: false });
+      await turn(20);
+    }
+    assert.deepEqual(f.wire.map(x => x.text), ['？', '！', '：'], 'first Shift+punctuation press must never be dropped');
+  }
+
+  // 2. Active Pinyin preedit ("wenhao") committed directly by pressing Shift+? ("问号？") — Order W1 (keydown 229 -> compositionend -> textarea + input).
+  {
+    const f = inputFixture(t);
+    await f.preedit('', 'wenhao');
+    f.key('Shift', { code: 'ShiftLeft', keyCode: 16, shiftKey: true });
+    f.key('Process', { code: 'Slash', keyCode: 229, shiftKey: true, isComposing: true });
+    // compositionend fires while textarea still holds preedit "wenhao", then WebKit writes "问号？".
+    f.event('compositionend', { data: '问号' });
+    f.input.ta.value = '问号？';
+    f.event('input', { data: '？', inputType: 'insertText', composed: true });
+    await turn(20);
+    assert.deepEqual(f.wire.map(x => x.text), ['问号？'], 'Pinyin preedit + Shift+? commits phrase and ？ together on first press (Order W1)');
+  }
+
+  // 3. Active Pinyin preedit ("wenhao") committed directly by pressing Shift+? ("问号？") — Order W2 (compositionend -> textarea + input -> keydown 229).
+  {
+    const f = inputFixture(t);
+    await f.preedit('', 'wenhao');
+    f.key('Shift', { code: 'ShiftLeft', keyCode: 16, shiftKey: true });
+    f.event('compositionend', { data: '问号' });
+    f.input.ta.value = '问号？';
+    f.event('input', { data: '？', inputType: 'insertText', composed: true });
+    f.key('Process', { code: 'Slash', keyCode: 229, shiftKey: true, isComposing: false });
+    await turn(20);
+    assert.deepEqual(f.wire.map(x => x.text), ['问号？'], 'Pinyin preedit + Shift+? commits phrase and ？ in exact order without duplicate (Order W2)');
+  }
+
+  // 4. Standalone keydown(229, isComposing: true) without compositionstart + helper textarea selection replacement.
+  {
+    const f = inputFixture(t);
+    f.input.ta.value = 'selected_old_copy';
+    f.input.ta.selectionStart = 0;
+    f.input.ta.selectionEnd = f.input.ta.value.length;
+    f.key('Process', { code: 'Slash', keyCode: 229, shiftKey: true, isComposing: true });
+    f.input.ta.value = '？';
+    f.input.ta.selectionStart = 1;
+    f.input.ta.selectionEnd = 1;
+    await turn(20);
+    assert.deepEqual(f.wire.map(x => x.text), ['？'], 'replacing selected helper textarea text with ？ must send ？ instead of DEL');
+  }
 });

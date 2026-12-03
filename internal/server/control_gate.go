@@ -4,13 +4,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/control"
+	"loom/internal/paths"
 	"loom/internal/procid"
+	"loom/internal/supervise"
 	"loom/internal/userscope"
 )
 
@@ -65,6 +69,47 @@ func isTaskMethodAllowed(method string) bool {
 const maxGateAncestors = 64
 
 var scopeMembers = userscope.Members
+
+// supervisorParentPID is the parent PID of this serve process; a variable so
+// tests can stand in a verified supervisor peer without spawning a parent.
+var supervisorParentPID = os.Getppid
+
+// isVerifiedSupervisor verifies that peer is the live supervisor process that
+// spawned this serve (same parent PID, held flock on supervisor.pid, matching
+// kernel start token and reported Supervisor PID).
+func (s *Server) isVerifiedSupervisor(peer int, params json.RawMessage) bool {
+	if peer <= 1 || peer != supervisorParentPID() {
+		return false
+	}
+	supervised := false
+	for _, extra := range s.extras {
+		if sv, ok := extra.(*supervise.Service); ok {
+			supervised = sv.View().Supervised
+			break
+		}
+	}
+	if !supervised {
+		return false
+	}
+	var st supervise.Status
+	if json.Unmarshal(params, &st) != nil || st.Supervisor != peer {
+		return false
+	}
+	stateDir, err := paths.StateDir()
+	if err != nil {
+		return false
+	}
+	sdir := filepath.Join(stateDir, "supervise")
+	if supervise.Running(sdir) != peer {
+		return false
+	}
+	wantStart := supervise.Start(sdir)
+	if wantStart == "" {
+		return false
+	}
+	info, ok := procid.StatMeta(peer)
+	return ok && info.Start == wantStart
+}
 
 type cliScopeIdentity struct {
 	run, terminal string
@@ -134,25 +179,31 @@ func (s *Server) cliPeerTerminal(peer int) (cliScopeIdentity, error) {
 
 // ControlGate is the control.Gate of serve's socket.
 func (s *Server) ControlGate(peer int, req *control.Request) error {
+	if req.Method == supervise.MethodReport && req.Run == "" && req.Terminal == "" && req.Task == "" && s.isVerifiedSupervisor(peer, req.Params) {
+		return nil
+	}
 	scope := cliScopeIdentity{}
 	cli := req.Method == "cli.request" || req.Method == "cli.context"
 	terminalCreate := req.Method == "ui.terminal.new" || req.Method == "ui.terminal.split"
 	claimedTask := req.Task
 	ownedTask := false
-	if cli || terminalCreate || strings.HasPrefix(req.Method, "terminal.") || strings.HasPrefix(req.Method, "ui.") {
-		task, err := providers.TaskCallerOf(peer)
-		if err != nil {
-			return err
+	var target struct{ Method, Path string }
+	reportRead := req.Method == "cli.request" && json.Unmarshal(req.Params, &target) == nil && isTaskReportComparison(target.Method, target.Path)
+	readOnlyCap := reportRead || req.Method == "ui.terminal.diagnostics"
+	needCaller := cli || terminalCreate || strings.HasPrefix(req.Method, "terminal.") || strings.HasPrefix(req.Method, "ui.")
+	var peerTask providers.TaskPeerCap
+	if needCaller {
+		peerTask = providers.ResolveTaskPeer(peer, claimedTask, readOnlyCap)
+		if peerTask.CallerErr != nil {
+			return peerTask.CallerErr
 		}
-		if task != nil {
-			req.Task, req.TaskRun, req.Agent = task.ID, task.Run, true
+		if peerTask.HasCaller {
+			req.Task, req.TaskRun, req.Agent = peerTask.CallerID, peerTask.CallerRun, true
 			ownedTask = true
 		} else {
 			req.TaskUnowned = true
 		}
 	}
-	var target struct{ Method, Path string }
-	reportRead := req.Method == "cli.request" && json.Unmarshal(req.Params, &target) == nil && isTaskReportComparison(target.Method, target.Path)
 	if cli || terminalCreate {
 		scope, _ = s.cliScopeIdentity(peer)
 		if !scope.agent && !scope.user {
@@ -223,7 +274,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 					req.Terminal = id
 					break
 				}
-				p, ok := procid.Stat(pid)
+				p, ok := procid.StatMeta(pid)
 				if !ok || p.PPID == pid {
 					break
 				}
@@ -238,11 +289,15 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 			req.Session = key
 		}
 	}
-	taskCap := providers.TaskCapOf
-	if reportRead || req.Method == "ui.terminal.diagnostics" {
-		taskCap = providers.TaskCapOfReadOnly
+	var level, from string
+	var err error
+	if needCaller {
+		level, from, err = peerTask.CapLevel, peerTask.CapFrom, peerTask.CapErr
+	} else if readOnlyCap {
+		level, from, err = providers.TaskCapOfReadOnly(peer, claimedTask)
+	} else {
+		level, from, err = providers.TaskCapOf(peer, claimedTask)
 	}
-	level, from, err := taskCap(peer, claimedTask)
 	if err != nil {
 		return err
 	}
@@ -291,7 +346,7 @@ func processAncestorDistances(pid int) map[int]int {
 	out := map[int]int{}
 	for n := 0; pid > 1 && n < maxGateAncestors; n++ {
 		out[pid] = n
-		info, ok := procid.Stat(pid)
+		info, ok := procid.StatMeta(pid)
 		if !ok || info.PPID == pid {
 			break
 		}

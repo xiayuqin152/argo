@@ -18,7 +18,7 @@ export class SearchAddon extends XtermSearchAddon {
 
   activate(term) {
     super.activate(term);
-    this._register({ dispose: () => { this.cancelNavigation(); this.releaseReader(); this.client.dispose(); } });
+    this._register({ dispose: () => { clearTimeout(this.refreshTimer); this.refreshTimer = null; this.cancelNavigation(); this.releaseReader(); this.client.dispose(); } });
     this._onSearchError = new Set();
     this._register(term.onRender(() => this.refreshVisible()));
   }
@@ -37,8 +37,6 @@ export class SearchAddon extends XtermSearchAddon {
     this.cancelNavigation();
     if (event.reason === 'clear') this.client.cancel();
     this.highlightsDirty = true;
-    clearTimeout(this.refreshTimer);
-    this.refreshTimer = null;
     this.refreshVisible();
   }
 
@@ -113,7 +111,12 @@ export class SearchAddon extends XtermSearchAddon {
     // A rejection propagates through the old queue without retrying the query.
     const job = this.navigationTail ? this.navigationTail.then(run) : run();
     this.navigationTail = job;
-    const settled = () => { if (this.navigationTail === job) this.navigationTail = null; };
+    const settled = () => {
+      if (this.navigationTail === job) {
+        this.navigationTail = null;
+        if (this.highlightsDirty) this.refreshVisible();
+      }
+    };
     job.then(settled, settled);
     return job;
   }

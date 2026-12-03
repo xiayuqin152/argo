@@ -132,6 +132,44 @@ final class BrowserDarkModeTests: XCTestCase {
         XCTAssertTrue(darkExceptA.needsApply(for: b, after: lightApp))
         XCTAssertFalse(darkExceptA.needsApply(for: nil, after: lightApp))
     }
+
+    func testDarkFetchCacheEnforcesEntryCapByteCapOverwriteAccountingAndTTL() {
+        var cache = BrowserDarkFetchCache<String>(ttl: 1_000, maxEntries: 3, maxBytes: 100)
+        cache.store("a", value: "va", byteCount: 40, now: 100)
+        cache.store("b", value: "vb", byteCount: 40, now: 200)
+        XCTAssertEqual(cache.count, 2)
+        XCTAssertEqual(cache.totalBytes, 80)
+        XCTAssertEqual(cache.get("a", now: 250), "va")
+
+        // Storing a 40-byte item exceeds the 100-byte cap and evicts oldest ("a").
+        cache.store("c", value: "vc", byteCount: 40, now: 300)
+        XCTAssertNil(cache.get("a", now: 300))
+        XCTAssertEqual(cache.get("b", now: 300), "vb")
+        XCTAssertEqual(cache.get("c", now: 300), "vc")
+        XCTAssertEqual(cache.totalBytes, 80)
+
+        // Overwriting an existing key adjusts totalBytes accurately.
+        cache.store("b", value: "vb2", byteCount: 10, now: 350)
+        XCTAssertEqual(cache.get("b", now: 350), "vb2")
+        XCTAssertEqual(cache.totalBytes, 50)
+
+        // Entry cap (3) evicts oldest ("c", expiresAt 1300) when a fourth key arrives.
+        cache.store("d", value: "vd", byteCount: 10, now: 400)
+        cache.store("e", value: "ve", byteCount: 10, now: 450)
+        XCTAssertEqual(cache.count, 3)
+        XCTAssertNil(cache.get("c", now: 450))
+        XCTAssertEqual(cache.totalBytes, 30)
+
+        // Oversized single entry (> maxBytes) is never cached, and expired entries drop out.
+        cache.store("huge", value: "vh", byteCount: 101, now: 500)
+        XCTAssertNil(cache.get("huge", now: 500))
+        XCTAssertNil(cache.get("b", now: 1_350))
+        XCTAssertEqual(cache.totalBytes, 20)
+
+        cache.removeAll()
+        XCTAssertEqual(cache.count, 0)
+        XCTAssertEqual(cache.totalBytes, 0)
+    }
 }
 
 /// AppKit call sites are source-checked on Linux and cross-compiled by tc.sh.
@@ -157,6 +195,39 @@ final class BrowserDarkModeWiringTests: XCTestCase {
 
         let window = try LoomSource.read("LoomWindow.swift")
         XCTAssertTrue(window.contains("case \"browserOverlay\", \"browserDark\":"))
+    }
+
+    func testDarkFetchTaskStartsSynchronouslyGuardsShutdownPreservesRedirectFailureAndCapsCache() throws {
+        let dark = try LoomSource.read("BrowserDarkMode.swift")
+        // Synchronous session.dataTask + delegate + resume before suspending off @MainActor.
+        let fetch = try LoomSource.slice(dark, from: "func fetchCrossOriginResource(", to: "private func storeCache(")
+        XCTAssertTrue(fetch.contains("guard !isShutdown else"))
+        let startCall = try XCTUnwrap(fetch.range(of: "let task = fetcher.start(request: request, on: session)"))
+        let waitCall = try XCTUnwrap(fetch.range(of: "let fetched = try await fetcher.wait(for: task)"))
+        XCTAssertLessThan(startCall.lowerBound, waitCall.lowerBound, "task must start synchronously before suspension")
+        XCTAssertTrue(fetch.contains("if !isShutdown && generation == networkGeneration"))
+        XCTAssertFalse(fetch.contains("base64EncodedString()"), "base64 encoding must run off @MainActor")
+
+        let cfg = try LoomSource.slice(dark, from: "func configureNetwork(", to: "func shutdown()")
+        XCTAssertTrue(cfg.contains("isShutdown = false"))
+        XCTAssertTrue(cfg.contains("networkGeneration &+= 1"))
+        let shutdown = try LoomSource.slice(dark, from: "func shutdown()", to: "func update(")
+        XCTAssertTrue(shutdown.contains("isShutdown = true"))
+        XCTAssertTrue(shutdown.contains("networkGeneration &+= 1"))
+
+        let startMethod = try LoomSource.slice(dark, from: "func start(request: URLRequest, on session: URLSession)", to: "func wait(for task:")
+        XCTAssertTrue(startMethod.contains("let task = session.dataTask(with: request)"))
+        XCTAssertTrue(startMethod.contains("task.delegate = self"))
+        XCTAssertTrue(startMethod.contains("task.resume()"))
+
+        let didReceive = try LoomSource.slice(dark, from: "didReceive response: URLResponse", to: "didReceive chunk: Data")
+        let failureCheck = try XCTUnwrap(didReceive.range(of: "let hasFailure = failure != nil"))
+        let statusCheck = try XCTUnwrap(didReceive.range(of: "guard (200...299).contains(http.statusCode)"))
+        XCTAssertLessThan(failureCheck.lowerBound, statusCheck.lowerBound, "blocked redirect failure must not be overwritten by 3xx status")
+
+        let complete = try LoomSource.slice(dark, from: "didCompleteWithError error: Error?", to: "\n}\n")
+        XCTAssertTrue(complete.contains("bytes.base64EncodedString()"), "encoding runs inside DarkFetchTask off @MainActor")
+        XCTAssertTrue(dark.contains("private static let maxCacheBytes = 32 * 1024 * 1024"))
     }
 
     func testOfficialDetectorAndDynamicSwitchStayInTheInjectedGlue() throws {

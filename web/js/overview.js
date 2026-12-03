@@ -50,6 +50,7 @@ import { workspaceStatusItems, workspaceStatusMark, setWorkspaceStatus } from '.
 let overlay = null, bodyEl = null, summaryEl = null, seenEl = null, filterEl = null, filtersEl = null, sortEl = null, hostScopeEl = null, stopAllBtn = null, viewAgentsBtn = null, viewBoardBtn = null;
 let lastShown = []; // the cards the wall shows now (FT51-02)
 let pickFn = null, pickWorkspaceFn = null, mrSource = null, open = false, loading = false, pending = false, pendingForceAll = false, error = '';
+let loadController = null;
 let agents = [], loaded = false;
 // OVF-ALL: one result per host, kept apart so a host that is down or slow
 // never empties the others. `agents` is the merged list of the current scope.
@@ -141,7 +142,8 @@ export function initOverview({ host, pick, pickWorkspace, mr } = {}) {
     // not land in the new view. In 全部主机 the other hosts' data stays; only
     // the focused host's identity changed.
     ++seq;
-    if (hostScope !== HOST_SCOPE_ALL) { hostResults.clear(); loaded = false; error = ''; }
+    loadController?.abort();
+    if (hostScope !== HOST_SCOPE_ALL) { hostResults.clear(); agents = []; loaded = false; error = ''; }
     if (visible()) { render(); load(); }
   });
   // The directory itself changed (a host connected, dropped or was added):
@@ -226,6 +228,7 @@ function pauseOverview() {
   // In-flight replies may finish, but this view no longer owns their queued
   // hosts/secondary reads. Reopening requests one fresh snapshot.
   ++seq;
+  loadController?.abort();
   pending = false;
   pendingForceAll = false;
   clearInterval(clock); clock = 0;
@@ -398,10 +401,20 @@ function refreshScopeOptions() {
   hostScopeEl.value = hostScope;
 }
 
+function hasCachedScope() {
+  if (hostScope !== HOST_SCOPE_ALL) {
+    const r = hostResults.get(activeHostID());
+    return !!r && (r.status === 'ok' || r.status === 'partial');
+  }
+  const entries = hostDirectory().list();
+  return entries.length > 0 && entries.every((e) => hostResults.has(e.id));
+}
+
 function setHostScope(next, { reload = true } = {}) {
   const scope = sanitizeHostScope(next);
   if (scope === hostScope) return;
   ++seq;
+  loadController?.abort();
   pending = false;
   pendingForceAll = false;
   hostScope = scope;
@@ -414,7 +427,7 @@ function setHostScope(next, { reload = true } = {}) {
   }
   agents = [];
   error = '';
-  loaded = true;
+  loaded = hasCachedScope();
   syncAgents();
   render();
   if (reload) load();
@@ -483,24 +496,27 @@ async function load({ forceAll = true } = {}) {
   // Coalesce calls while one read is in flight without bumping `seq`, so an
   // in-flight read for the same host and scope still commits when it lands
   // while `pending` schedules one follow-up refresh. Host/scope/visibility
-  // transitions bump `seq` explicitly to invalidate stale reads.
+  // transitions bump `seq` and abort `loadController` explicitly.
   if (loading) {
     pending = true;
     if (forceAll) pendingForceAll = true;
     return;
   }
   const my = ++seq;
+  const ctl = new AbortController();
+  loadController = ctl;
   loading = true;
   let changed = true;
   try {
-    if (hostScope === HOST_SCOPE_ALL) changed = await loadAllHosts(my, { forceAll });
-    else changed = await loadCurrentHost(my);
+    if (hostScope === HOST_SCOPE_ALL) changed = await loadAllHosts(my, { forceAll, signal: ctl.signal });
+    else changed = await loadCurrentHost(my, ctl.signal);
     if (my === seq && visible() && (changed || !loaded)) {
       syncAgents();
       loaded = true;
       render();
     }
   } finally {
+    if (loadController === ctl) loadController = null;
     loading = false;
     if (pending) {
       const nextForceAll = pendingForceAll;
@@ -511,7 +527,7 @@ async function load({ forceAll = true } = {}) {
   }
 }
 
-async function loadCurrentHost(my) {
+async function loadCurrentHost(my, signal) {
   const hostID = activeHostID(), hostApi = apiFor(hostID);
   const prev = hostResults.get(hostID);
   const prevAgentsEtag = prev && (prev.status === 'ok' || prev.status === 'partial') ? prev.agentsEtag || '' : '';
@@ -519,8 +535,8 @@ async function loadCurrentHost(my) {
   try {
     const envelope = await waitingSeenRead(hostID, async () => {
       const [agentsRes, termsRes] = await Promise.all([
-        hostApi.agents(undefined, { conditional: { etag: prevAgentsEtag } }),
-        hostApi.terminals(undefined, undefined, { conditional: { etag: prevTermsEtag } }),
+        hostApi.agents(undefined, { signal, conditional: { etag: prevAgentsEtag } }),
+        hostApi.terminals(undefined, undefined, { signal, conditional: { etag: prevTermsEtag } }),
       ]);
       const isEnv = (v) => !!v && typeof v === 'object' && 'notModified' in v;
       const agents304 = isEnv(agentsRes) && !!agentsRes.notModified && Array.isArray(prev?.agentsData);
@@ -582,10 +598,15 @@ async function loadCurrentHost(my) {
 // One host of 全部主机. The Agent list is the host's own cards; a failed
 // terminal read only means its hand-started CLIs are unknown, so the managed
 // cards still show and the host gets a partial row saying so.
-async function loadOneHost(entry, my, hostIDs) {
-  if (!visible() || my !== seq) return false;
+async function loadOneHost(entry, my, hostIDs, signal) {
+  if (!visible() || my !== seq || signal?.aborted) return false;
   const hostID = entry.id, hostApi = apiFor(hostID);
   const ctl = new AbortController();
+  const onAbort = () => ctl.abort();
+  if (signal) {
+    if (signal.aborted) ctl.abort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
   const timer = setTimeout(() => ctl.abort(), HOST_TIMEOUT_MS);
   const current = () => hostResultCurrent({ gen: my, loadGen: seq, hostID, scope: HOST_SCOPE_ALL, hosts: hostIDs });
   const prev = hostResults.get(hostID);
@@ -658,10 +679,11 @@ async function loadOneHost(entry, my, hostIDs) {
     return true;
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
   }
 }
 
-async function loadAllHosts(my, { forceAll = true } = {}) {
+async function loadAllHosts(my, { forceAll = true, signal = null } = {}) {
   const entries = hostDirectory().list();
   const hostIDs = entries.map((e) => e.id);
   const active = activeHostID();
@@ -681,7 +703,7 @@ async function loadAllHosts(my, { forceAll = true } = {}) {
     const prev = hostResults.get(e.id);
     return !prev || prev.status !== 'ok' || !Number.isFinite(prev.fetchedAt) || (now - prev.fetchedAt >= REMOTE_REFRESH_MS);
   });
-  const hostChanged = await mapLimit(online, HOST_CONCURRENCY, (e) => loadOneHost(e, my, hostIDs));
+  const hostChanged = await mapLimit(online, HOST_CONCURRENCY, (e) => loadOneHost(e, my, hostIDs, signal));
   if (hostChanged.some(Boolean)) changed = true;
   if (my !== seq) return false;
   // A host removed from the directory no longer belongs to this scope.
@@ -977,6 +999,7 @@ function wall(ctx) {
   if (boardMode()) return [problemBlock, boardWall(ctx)].filter(Boolean);
   if (error) return h('div.ov-empty', icon('warn'), h('h3', '读取 Agent 列表失败'), h('p', error));
   if (!agents.length) {
+    if (!loaded) return problemBlock ? [problemBlock] : [];
     if (!problemBlock) return emptyWall();
     return [problemBlock, h('div.ov-empty', { key: 'host-empty' }, icon('agents'), h('h3', '没有可显示的 Agent'),
       h('p', '读到的主机没有 Agent；读不到的主机见上面一行。'))];

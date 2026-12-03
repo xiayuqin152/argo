@@ -30,7 +30,7 @@ import {
   zoomTerminals, keyboardInTerminal, addClosedSection, addReopenHandler, restoreBorrowedBrowser,
 } from './terminals.js';
 import { createPaneCloseButton } from './pane-close.js';
-import { addAgentRowExtra, render as renderSidebar } from './sidebar.js';
+import { addAgentRowExtra, refreshAgentExtras, render as renderSidebar } from './sidebar.js';
 import * as M from './browser-model.js';
 import { demoDraft, demoMarkdown, stepDescription, canVariable, editDemo, validVarName, defaultDemoName, newDemoId, replayCommand } from './browser-demo.js';
 import { REASON_TEXT, reasonText } from './browser-reasons.js';
@@ -727,6 +727,10 @@ class BrowserPane {
     const sess = this.group()?.session || this.st.session || '';
     const match = sess.match(/\/run\/([^/]+)$/);
     if (match) return match[1];
+    if (!this.st.group) {
+      const cur = this.cur();
+      return cur ? (M.ownerRun(cur.owner) || '') : '';
+    }
     for (const t of this.pageTabs()) {
       const r = M.ownerRun(t.owner);
       if (r) return r;
@@ -1323,7 +1327,7 @@ class BrowserPane {
       for (const t of g.tabs) {
         const busy = live && activity.get(g.run)?.tab === t.id;
         items.push({ label: M.tabLabel(t), logo: agentLogo(g.run), sub: busy ? '操作中' : takenOver(t) ? '已接管' : sleeping.has(t.id) ? '已休眠' : '', checked: this.st.tab === t.id,
-          title: t.url, onClick: () => { this.show(t.id); this.view.focus(); } });
+          title: t.url, onClick: () => { void this.userShow(t.id).then((ok) => ok && this.view.focus()); } });
       }
     }
     if (!items.length) items.push({ label: 'Agent 还没有打开标签', disabled: true });
@@ -1630,7 +1634,7 @@ class BrowserPane {
         this.view.replaceChildren(h('div.bw-start', h('div', globe('bw-big'), h('h3', '新标签页'),
           // Without the native client the banner above already says this once.
           this.native ? h('p', `在上方地址栏输入网址或搜索词，回车在本地浏览器打开。终端里的链接 ${app.settings.browserLinkSwap ? (isMac ? '⇧⌘' : 'Shift+Ctrl') : (isMac ? '⌘' : 'Ctrl')}+点击也会在这里打开。`) : null,
-          recent.length ? h('div.bw-recent', { role: 'list', 'aria-label': '我的标签' }, recent.map((x) => h('button.list-row', { type: 'button', role: 'listitem', onclick: () => this.show(x.id) }, favicon(x), h('span.nm', M.tabLabel(x)), h('span.sub', x.url)))) : null,
+          recent.length ? h('div.bw-recent', { role: 'list', 'aria-label': '我的标签' }, recent.map((x) => h('button.list-row', { type: 'button', role: 'listitem', onclick: () => void this.userShow(x.id) }, favicon(x), h('span.nm', M.tabLabel(x)), h('span.sub', x.url)))) : null,
           !pushed ? h('p.hint', '正在读取浏览器目录…') : null)));
       } else if (nextView.kind === 'web') {
         this.view.replaceChildren(h('div.bw-start', h('div', globe('bw-big'), h('h3', nextView.label),
@@ -1843,7 +1847,14 @@ function onTabs(ev) {
     // An unbound pane is an explicit start page. The workspace's active tab
     // cannot identify its selection; restore only this pane's saved tab/group/run.
     p.started = true;
-    if (p.userLockedTab && p.st.tab !== p.userLockedTab && !nextIds.has(p.userLockedTab)) p.userLockedTab = null;
+    if (p.userLockedTab === '') {
+      if (p.st.tab !== null) {
+        const curTab = tabById(p.st.tab);
+        p.userLockedTab = curTab && !M.ownerRun(curTab.owner) ? p.st.tab : null;
+      }
+    } else if (p.userLockedTab && p.st.tab !== p.userLockedTab && !nextIds.has(p.userLockedTab)) {
+      p.userLockedTab = null;
+    }
     if (p.st.tab !== before) {
       // The directory moved this pane to another tab (or to the start page).
       // Do what a user's tab switch does in show(): the old document's find
@@ -2436,7 +2447,10 @@ function badges(sidebar = true) {
     node.dataset.sig = sig;
     head?.insertBefore(node, head.querySelector('.acts'));
   }
-  if (sidebar) renderSidebar();
+  if (sidebar) {
+    renderSidebar();
+    if (typeof refreshAgentExtras === 'function') refreshAgentExtras();
+  }
 }
 function busyBadge(run, text, { kind = 'busy', title = '点击打开它正在用的标签' } = {}) {
   const cls = kind === 'hidden' ? 'button.bw-busy.idle' : 'button.bw-busy';
@@ -2444,6 +2458,7 @@ function busyBadge(run, text, { kind = 'busy', title = '点击打开它正在用
     onclick: (e) => { e.stopPropagation(); openAgentTab(run); }, onmousedown: (e) => e.stopPropagation() }, globe(), text);
 }
 addAgentRowExtra((a) => {
+  if (a.ws && a.ws !== workspace) return null;
   // B-01: waiting in ask-user is the Agent waiting for you, not using the browser.
   const open = !!findPane((bp) => !bp.disposed && bp.ws === workspace && (bp.agentRun?.() || bp.st?.run) === a.run);
   const model = M.agentBadgeModel({
@@ -2455,7 +2470,7 @@ addAgentRowExtra((a) => {
   if (!model) return null;
   if (model.kind === 'ask') return { node: Object.assign(askBadge(a.run, model.tab), { tabIndex: -1 }), label: '等你在浏览器里操作' };
   return { node: Object.assign(busyBadge(a.run, model.label, { kind: model.kind, title: model.title }), { tabIndex: -1 }), label: model.terminalLabel };
-});
+}, { nav: true });
 function askBadge(run, tab, text = '等你') {
   return h('button.bw-busy.ask', { type: 'button', dataset: { run }, title: '打开它在等你操作的标签', 'aria-label': `${agentName(run)} 在等你在浏览器里操作，打开那个标签`,
     onclick: (e) => { e.stopPropagation(); showTab(tab, { run }); }, onmousedown: (e) => e.stopPropagation() }, globe(), text);
@@ -2670,6 +2685,7 @@ register('browserShowAgent', { title: '打开 Agent 正在用的浏览器标签'
   return openAgentTab(best.run);
 } });
 
+const scheduleBadges = soon(() => badges(false));
 let sock = null;
 let observedAutoBrowsers = new WeakSet();
 function onBrowserState(s) {
@@ -2699,6 +2715,7 @@ function syncWorkspace() {
   clearTimeout(expiryTimer); expiryTimer = 0;
   for (const t of tabs) known.add(t.id);
   closedWeb = [];
+  if (typeof scheduleBadges === 'function') scheduleBadges();
   if (!workspace) return;
   if (inShell() && shellHas(SHELL_CAP.browserReopen)) nativeBrowser('closedTabs');
   problems.clear(); closeProblemsPopover(); problemListWanted = null;
@@ -2849,10 +2866,9 @@ export function initBrowser() {
     scheduleFrames();
   });
   bus.on('workspace', () => { syncWorkspace(); scheduleFrames(); });
-  // An Agent event changes the Agent badges. The panes themselves and the tab
-  // strip are redrawn by main.js (refreshAgentState → pane.update()) for the
-  // same event; a burst of events does the badges once.
-  bus.on('agents', soon(() => badges(false)));
+  // An Agent, terminal, or context change can add, swap, or reveal Agent
+  // terminal panes whose headers carry browser badges; coalesce bursts once.
+  for (const ev of ['agents', 'terminals-changed', 'context']) bus.on(ev, scheduleBadges);
   bus.on('settings', (s, meta) => { publishBrowserDark(meta?.persisted !== false); renderAll(); });
   bus.on('manual-reconnect', () => { sock?.retry(); });
   bus.on('browser-open', ({ url }) => { if (M.isWebUrl(url)) openInLoom(url); });

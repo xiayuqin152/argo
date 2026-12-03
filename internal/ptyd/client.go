@@ -99,7 +99,7 @@ func (c *Client) dialWithinContext(ctx context.Context, dial, hello time.Duratio
 	}
 	if !reply.OK {
 		conn.Close()
-		return nil, reply, fmt.Errorf("ptyd: %s", reply.Error)
+		return nil, reply, &RemoteError{Msg: reply.Error}
 	}
 	if err := ctx.Err(); err != nil {
 		conn.Close()
@@ -107,6 +107,18 @@ func (c *Client) dialWithinContext(ctx context.Context, dial, hello time.Duratio
 	}
 	conn.SetDeadline(time.Time{})
 	return conn, reply, nil
+}
+
+func classifyDialError(err error) error {
+	var busy *busyError
+	if errors.As(err, &busy) {
+		return noAnswer(err)
+	}
+	var remote *RemoteError
+	if errors.As(err, &remote) {
+		return err
+	}
+	return fmt.Errorf("%w: %v", ErrUnavailable, err)
 }
 
 func (c *Client) dial() (net.Conn, error) {
@@ -125,12 +137,19 @@ func (c *Client) dialDaemonContext(ctx context.Context) (net.Conn, Response, err
 	if err != nil && ctx.Err() != nil {
 		return nil, Response{}, ctx.Err()
 	}
-	var busy *busyError
-	if err == nil || c.Spawn == nil || errors.As(err, &busy) {
-		if err != nil {
-			return nil, Response{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
-		}
+	if err == nil {
 		return conn, hello, nil
+	}
+	var busy *busyError
+	var remote *RemoteError
+	if errors.As(err, &busy) {
+		return nil, Response{}, noAnswer(err)
+	}
+	if errors.As(err, &remote) {
+		return nil, Response{}, err
+	}
+	if c.Spawn == nil {
+		return nil, Response{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	c.spawnMu.Lock()
 	defer c.spawnMu.Unlock()
@@ -139,8 +158,12 @@ func (c *Client) dialDaemonContext(ctx context.Context) (net.Conn, Response, err
 	}
 	if conn, hello, err := dial(); err == nil {
 		return conn, hello, nil // another call started it meanwhile
+	} else if ctx.Err() != nil {
+		return nil, Response{}, ctx.Err()
 	} else if errors.As(err, &busy) {
-		return nil, Response{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return nil, Response{}, noAnswer(err)
+	} else if errors.As(err, &remote) {
+		return nil, Response{}, err
 	}
 	if err := c.Spawn(); err != nil {
 		return nil, Response{}, fmt.Errorf("启动 ptyd 失败：%w", err)
@@ -166,6 +189,9 @@ func (c *Client) dialDaemonContext(ctx context.Context) (net.Conn, Response, err
 		if ctx.Err() != nil {
 			return nil, Response{}, ctx.Err()
 		}
+		if errors.As(err, &remote) {
+			return nil, Response{}, err
+		}
 		last = err
 		rem := time.Until(deadline)
 		if rem <= 0 {
@@ -180,7 +206,7 @@ func (c *Client) dialDaemonContext(ctx context.Context) (net.Conn, Response, err
 		}
 		timer.Reset(wait)
 	}
-	return nil, Response{}, fmt.Errorf("%w: %v", ErrUnavailable, last)
+	return nil, Response{}, classifyDialError(last)
 }
 
 // Ping connects without spawning and returns the daemon's pid.

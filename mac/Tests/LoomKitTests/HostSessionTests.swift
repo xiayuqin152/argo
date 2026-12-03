@@ -57,6 +57,7 @@ final class HostSessionTests: XCTestCase {
 
         session.removed()
         XCTAssertEqual(session.attachAction(), .connect)
+        XCTAssertEqual(session.transportQueue.qos, .userInitiated)
     }
 
     func testPortAndTokenChangeDoesNotResetTheBudget() async {

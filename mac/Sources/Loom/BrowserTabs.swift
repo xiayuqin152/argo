@@ -2410,6 +2410,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         let pid = "p\(provisionalSeq)"; provisionalSeq += 1
         let view = makeView(tabID: pid, configuration: configuration)
         view.openerTabID = opener
+        view.openerOpenedAt = opener != nil ? DispatchTime.now().uptimeNanoseconds : 0
         provisional[pid] = view
         if configuration == nil {
             view.loaded = true
@@ -2922,10 +2923,17 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private func handleExternalAppScheme(url: URL, in webView: WKWebView, sourceFrameURL: URL?) {
         guard !closed, BrowserExternalAppPolicy.canOpenExternalScheme(url),
               let view = webView as? LoomBrowserView else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if view.openerTabID != nil,
+           !BrowserExternalAppPolicy.isOpenerFresh(openedAt: view.openerOpenedAt, now: now)
+            || actors.agentActed(view.tabID, since: view.openerOpenedAt) {
+            view.openerTabID = nil
+            view.openerOpenedAt = 0
+        }
         let activeView: LoomBrowserView
         if !view.parked && view.window != nil {
             activeView = view
-        } else if provisional[view.tabID] === view,
+        } else if (provisional[view.tabID] === view || views[view.tabID] === view),
                   let openerID = view.openerTabID,
                   let openerView = views[openerID],
                   !openerView.parked && openerView.window != nil {
@@ -2935,8 +2943,13 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         }
         let actorTabID = activeView.tabID
         let isAgentTab = catalog.tab(actorTabID)?.isAgent ?? false
-        let now = DispatchTime.now().uptimeNanoseconds
-        let openerUserInitiated = view.openerTabID.map { !actors.agentRecent(actorTabID, now: now) && actors.userLast($0) } ?? false
+        let openerUserInitiated = BrowserExternalAppPolicy.isOpenerUserInitiated(
+            openerTabID: view.openerTabID,
+            openerOpenedAt: view.openerOpenedAt,
+            viewTabID: view.tabID,
+            actors: actors,
+            now: now
+        )
         guard openerUserInitiated || BrowserExternalAppPolicy.isUserInitiated(agentTab: isAgentTab, actors: actors,
                                                                               tab: actorTabID, now: now) else { return }
         guard let appURL = NSWorkspace.shared.urlForApplication(toOpen: url),
@@ -3020,6 +3033,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let view = webView as? LoomBrowserView else { return }
+        if view.openerTabID != nil,
+           let scheme = view.url?.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            view.openerTabID = nil
+            view.openerOpenedAt = 0
+        }
         // The load is done: an overflow that didCommit's early measurement judged viewport-bound
         // may have been a loading skeleton. Try once more, then keep the result. A trial still
         // in flight is measured after the layout settles, not against the pre-finish layout.
@@ -3536,7 +3555,13 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     func takeCrashNote(_ tab: String) -> Bool { crashNotes.take(tab) }
 
     /// An Agent command starts or ends on `tab` (BrowserAutomation.run).
-    func agentCommandBegan(_ tab: String) { actors.agentBegan(tab, now: DispatchTime.now().uptimeNanoseconds) }
+    func agentCommandBegan(_ tab: String) {
+        actors.agentBegan(tab, now: DispatchTime.now().uptimeNanoseconds)
+        if let view = views[tab] {
+            view.openerTabID = nil
+            view.openerOpenedAt = 0
+        }
+    }
     func agentCommandEnded(_ tab: String) { actors.agentEnded(tab, now: DispatchTime.now().uptimeNanoseconds) }
 
     /// Waits for the Agent's answer; nil means the user answers natively.
@@ -3720,8 +3745,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
 final class LoomBrowserView: WKWebView {
     var tabID = ""
-    /// Opener tab ID while this view is still provisional (`window.open` popups).
+    /// Opener tab ID while this view is still a freshly opened popup (`window.open`).
     var openerTabID: String?
+    var openerOpenedAt: UInt64 = 0
     var parked = true
     /// The web process crashed while hidden: reload when shown (B-11).
     var crashPending = false

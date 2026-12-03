@@ -145,6 +145,10 @@ func newVT() *vt {
 // one applies to the bytes that follow it, so the history stays bounded.
 func (v *vt) Resize(cols, rows int) {
 	g := Geometry{Offset: v.pos, Cols: cols, Rows: rows}
+	if len(v.sizes) == 0 {
+		v.sizes = append(v.sizes, g)
+		return
+	}
 	last := len(v.sizes) - 1
 	if v.sizes[last].Cols == cols && v.sizes[last].Rows == rows {
 		return
@@ -158,6 +162,9 @@ func (v *vt) Resize(cols, rows int) {
 
 // GeometryFrom returns dimensions at off and the subsequent resize boundaries.
 func (v *vt) GeometryFrom(off int64) (Geometry, []Geometry) {
+	if len(v.sizes) == 0 {
+		return Geometry{}, nil
+	}
 	i := 0
 	for i+1 < len(v.sizes) && v.sizes[i+1].Offset <= off {
 		i++

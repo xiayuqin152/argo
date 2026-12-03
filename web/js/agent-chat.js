@@ -57,7 +57,10 @@ export class AgentChat {
     this.terminalBtn = h('button', { type: 'button', 'aria-pressed': 'true', onclick: () => this.setActive(false, true) }, '终端');
     this.chatBtn = h('button', { type: 'button', 'aria-pressed': 'false', onclick: () => this.setActive(true, true) }, '聊天');
     this.toggle = h('div.agent-chat-toggle', { role: 'group', 'aria-label': 'Agent 视图', hidden: true }, this.terminalBtn, this.chatBtn);
-    pane.head.querySelector('.acts').prepend(this.toggle);
+    const acts = pane.head.querySelector('.acts');
+    if (acts?.before) acts.before(this.toggle);
+    else if (acts && pane.head?.insertBefore) pane.head.insertBefore(this.toggle, acts);
+    else (acts || pane.head)?.prepend?.(this.toggle);
     this.earlier = h('button.btn.sm.chat-earlier', { type: 'button', hidden: true, onclick: () => this.load('before') }, '加载更早的一页');
     this.list = h('div.chat-list', { role: 'log', 'aria-label': '消息', 'aria-live': 'off' });
     this.emptyTitle = h('h3', '正在读取会话');

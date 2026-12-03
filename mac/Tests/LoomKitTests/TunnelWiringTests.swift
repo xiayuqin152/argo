@@ -293,4 +293,43 @@ extension TunnelWiringTests {
         XCTAssertTrue(channels.contains("local.start(queue: self.dataQueue)") && channels.contains("local.start(queue: dataQueue)"))
         XCTAssertTrue(channels.contains("let hadSplice = flow.splice != nil"))
     }
+
+    func testControlQueueQoSUpgradeOffloadMonotonicHeartbeatViabilityAndSocksTimeoutCleanup() throws {
+        let hostSession = read("HostSession.swift")
+        XCTAssertTrue(hostSession.contains("DispatchQueue(label: \"loom.host-session.\\(hostID.uuidString.lowercased())\", qos: .userInitiated)"))
+        XCTAssertTrue(source.contains("DispatchQueue(label: \"loom.tunnel\", qos: .userInitiated)"))
+
+        let upgrade = try LoomSource.slice(source, from: "public func upgrade(", to: "// MARK: Lifecycle")
+        XCTAssertTrue(upgrade.contains("queue: dataQueue, progress: progress"), "50 MB upgrade I/O must run on dataQueue")
+        XCTAssertTrue(upgrade.contains("self.dataQueue.async {"))
+        XCTAssertTrue(upgrade.contains("self.queue.async { self.halt(error) }"), "fatal halt must hop back to control queue")
+        XCTAssertTrue(upgrade.contains("self.dataQueue.async { request.cancel() }"))
+
+        XCTAssertTrue(source.contains("private var upSince: TimeInterval?"))
+        XCTAssertTrue(source.contains("private var lastInbound: TimeInterval = MonotonicClock.now()"))
+        let beat = try LoomSource.slice(source, from: "private func beat(_ g: Int)", to: "/// Closes the control stream")
+        XCTAssertTrue(beat.contains("if MonotonicClock.now() - lastInbound > Self.deadAfter"))
+        XCTAssertFalse(beat.contains("Date()"), "heartbeat timeout must use monotonic clock, not wall-clock Date")
+        let down = try LoomSource.slice(source, from: "private func controlDown(", to: "private var needsExternalRound")
+        XCTAssertTrue(down.contains("if let wasUp, MonotonicClock.now() - wasUp > 30"))
+        XCTAssertFalse(down.contains("Date()"), "stable-link reset must use monotonic clock")
+
+        let controlUp = try LoomSource.slice(source, from: "private func controlUp(", to: "private func readControl(")
+        XCTAssertTrue(controlUp.contains("conn.viabilityUpdateHandler = { [weak self] viable in"))
+        XCTAssertTrue(controlUp.contains("guard let self, !viable, g == self.generation, !self.stopped, self.control != nil else { return }"))
+        XCTAssertTrue(controlUp.contains("self.probeNow(external: false)"))
+        XCTAssertTrue(controlUp.contains("guard let self, let error, g == self.generation, !self.stopped, self.control != nil else { return }"))
+
+        let send = try LoomSource.slice(source, from: "private func send(_ line: Data)", to: "private func sendPing()")
+        XCTAssertTrue(send.contains("guard let self, let error, g == self.generation, !self.stopped, self.control != nil else { return }"))
+        XCTAssertTrue(send.contains("self.controlDown(.network(describe(error)), cause: .networkError)"))
+
+        let socks = try LoomSource.slice(source, from: "final class SocksHandshake:", to: "\n#endif")
+        XCTAssertTrue(socks.contains("private var timeoutWork: DispatchWorkItem?"))
+        XCTAssertTrue(socks.contains("DispatchWorkItem { [weak self] in self?.fail(Data()) }"))
+        let doneCase = try LoomSource.slice(socks, from: "case .done(let request, let consumed):", to: "private func fail(")
+        XCTAssertTrue(doneCase.contains("cancelTimeout()"))
+        let failFn = try LoomSource.slice(socks, from: "private func fail(_ answer: Data)", to: "\n}")
+        XCTAssertTrue(failFn.contains("cancelTimeout()"))
+    }
 }

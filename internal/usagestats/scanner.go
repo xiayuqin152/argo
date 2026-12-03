@@ -96,10 +96,24 @@ type Service struct {
 	dirty         bool
 	lastCacheSave time.Time
 
-	started bool
-	cancel  context.CancelFunc
-	done    chan struct{}
-	wake    chan struct{}
+	started    bool
+	closed     bool
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	ctx        context.Context
+	cancel     context.CancelFunc
+	done       chan struct{}
+	wake       chan struct{}
+	scanWG     sync.WaitGroup
+	// Cache persistence: saveMu serializes disk writes (lock order: saveMu -> mu).
+	// When started, maybeSave dispatches to the background single-flight saveLoop
+	// so HTTP and scan threads never block on cache serialization; Flush/Close
+	// drain any in-flight save and persist synchronously.
+	saveMu        sync.Mutex
+	saveWake      chan struct{}
+	saveDone      chan struct{}
+	saveActive    bool
+	saveCacheHook func() // test hook: runs inside saveCache before writing; nil in production
 	// presentUntil is the last time a consumer (the usage page, or the daily
 	// digest) asked for data plus presentTTL. The periodic scan runs only
 	// while someone is reading, so an idle daemon does not walk every
@@ -164,6 +178,7 @@ func New(opts Options) (*Service, error) {
 	if opts.CacheWriteInterval <= 0 {
 		opts.CacheWriteInterval = cacheWriteInterval
 	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	svc := &Service{
 		opts:       opts,
 		statePath:  opts.StateFile,
@@ -173,7 +188,10 @@ func New(opts Options) (*Service, error) {
 		now:        opts.Now,
 		writeEvery: opts.CacheWriteInterval,
 		files:      map[string]*fileState{},
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
 		wake:       make(chan struct{}, 1),
+		saveWake:   make(chan struct{}, 1),
 		titles:     newTitleCache(opts.StateFile, opts.AgentTitle, opts.ScrubTitle),
 	}
 	return svc, nil
@@ -181,8 +199,9 @@ func New(opts Options) (*Service, error) {
 
 // scanGeneration binds one scan pass's completion signal to its own result.
 type scanGeneration struct {
-	done chan struct{}
-	err  error
+	done  chan struct{}
+	err   error
+	tzGen int
 }
 
 type scanPhase string
@@ -224,9 +243,30 @@ func (s *Service) beginScanRun(request scanRequest) (*scanGeneration, bool) {
 		// the UI's non-blocking contract while it reports scanning.
 		return nil, false
 	}
-	gen := &scanGeneration{done: make(chan struct{})}
+	gen := &scanGeneration{done: make(chan struct{}), tzGen: s.tzGen}
 	s.scanRun, s.scanning = gen, true
 	return gen, true
+}
+
+// beginDetachedScanRun claims a shared singleton scan on behalf of an HTTP
+// handler, registering it with scanWG under mu so Close() joins it cleanly.
+func (s *Service) beginDetachedScanRun() (*scanGeneration, context.Context, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.publishedFreshLocked() || s.scanRun != nil || s.scanning {
+		return nil, nil, false
+	}
+	gen := &scanGeneration{done: make(chan struct{}), tzGen: s.tzGen}
+	s.scanRun, s.scanning = gen, true
+	s.scanWG.Add(1)
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = s.baseCtx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return gen, ctx, true
 }
 
 func (s *Service) finishScanRun(gen *scanGeneration, err error) {
@@ -235,7 +275,13 @@ func (s *Service) finishScanRun(gen *scanGeneration, err error) {
 	gen.err = err
 	s.scanRun = nil
 	if err != nil {
-		s.scanning = false
+		// Preserve SetLocation's scanning=true flag when a newer zone change
+		// queued a rebuild on a still-live background loop; otherwise clear it
+		// so cancelled startup or standalone scans never leave UI scanning=true.
+		keepScanning := s.started && !s.closed && s.ctx != nil && s.ctx.Err() == nil && gen.tzGen != s.tzGen
+		if !keepScanning {
+			s.scanning = false
+		}
 	}
 	close(gen.done)
 }
@@ -257,36 +303,81 @@ func (s *Service) waitScan(ctx context.Context, gen *scanGeneration) error {
 // immediately; the transcript tree is read on its own goroutine.
 func (s *Service) Start(ctx context.Context) {
 	s.mu.Lock()
-	if s.started {
+	if s.started || s.closed {
 		s.mu.Unlock()
 		return
 	}
 	s.started = true
 	s.scanning = true
 	ctx, s.cancel = context.WithCancel(ctx)
+	s.ctx = ctx
 	s.done = make(chan struct{})
-	done := s.done
+	s.saveDone = make(chan struct{})
+	s.saveActive = true
+	done, saveDone := s.done, s.saveDone
 	s.mu.Unlock()
 	go s.loop(ctx, done)
+	go s.saveLoop(ctx, saveDone)
 }
 
-// Close stops the background scanner, waits for a scan in progress and flushes
-// the cache once.
+// Close stops the background scanner, waits for any in-flight scan and
+// background cache save, and flushes the cache synchronously.
 func (s *Service) Close() {
 	s.mu.Lock()
-	cancel, done := s.cancel, s.done
+	s.closed = true
+	s.saveActive = false
+	cancel, baseCancel, done, saveDone := s.cancel, s.baseCancel, s.done, s.saveDone
 	s.mu.Unlock()
+	if baseCancel != nil {
+		baseCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
 	if done != nil {
 		<-done
 	}
+	s.scanWG.Wait()
+	if saveDone != nil {
+		<-saveDone
+	}
 	_ = s.Flush()
 }
 
-func (s *Service) loop(ctx context.Context, done chan struct{}) {
+func (s *Service) serviceContext() context.Context {
+	s.mu.RLock()
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = s.baseCtx
+	}
+	s.mu.RUnlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func (s *Service) saveLoop(ctx context.Context, done chan struct{}) {
 	defer close(done)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.saveWake:
+			_ = s.persistCache(false)
+		}
+	}
+}
+
+func (s *Service) loop(ctx context.Context, done chan struct{}) {
+	defer func() {
+		s.mu.Lock()
+		if s.scanRun == nil {
+			s.scanning = false
+		}
+		s.mu.Unlock()
+		close(done)
+	}()
 	// The first scan also loads the cache a first request would need; it runs
 	// once at start even when nobody is reading yet.
 	_ = s.Scan(ctx)
@@ -341,8 +432,40 @@ const scanFreshWindow = 30 * time.Second
 // re-reads in about a second, with no new loading state.
 func (s *Service) EnsureFresh(ctx context.Context) {
 	s.markPresent()
+	s.ensureFreshOnDemand(ctx)
+}
+
+// ensureFreshOnDemand refreshes a stale index without extending presentUntil,
+// so periodic menu-bar attention polls do not keep the 30 s periodic scanner
+// pinned awake when no usage page is open.
+func (s *Service) ensureFreshOnDemand(ctx context.Context) {
 	if gen, owner := s.beginScanRun(scanUI); owner {
 		_ = s.runScan(ctx, gen)
+	}
+}
+
+// ensureFreshHTTP serves one HTTP reader's demand while running the shared
+// singleton scan under the service lifecycle context rather than the HTTP
+// request context. If the client disconnects mid-scan, the handler returns
+// false promptly while the shared scan continues for concurrent Gate() waiters.
+func (s *Service) ensureFreshHTTP(reqCtx context.Context) bool {
+	if reqCtx.Err() != nil {
+		return false
+	}
+	s.markPresent()
+	gen, scanCtx, owner := s.beginDetachedScanRun()
+	if !owner {
+		return reqCtx.Err() == nil
+	}
+	go func() {
+		defer s.scanWG.Done()
+		_ = s.runScan(scanCtx, gen)
+	}()
+	select {
+	case <-gen.done:
+		return reqCtx.Err() == nil
+	case <-reqCtx.Done():
+		return false
 	}
 }
 
@@ -447,8 +570,19 @@ func (s *Service) Refresh() {
 // Flush writes the cache now when it has changes, regardless of the throttle.
 // Close calls it; tests use it to assert persistence without waiting.
 func (s *Service) Flush() error {
+	return s.persistCache(true)
+}
+
+func (s *Service) persistCache(force bool) error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
 	s.mu.Lock()
 	if !s.dirty || !s.loaded {
+		s.mu.Unlock()
+		return nil
+	}
+	if !force && !s.lastCacheSave.IsZero() && time.Since(s.lastCacheSave) < s.writeEvery {
 		s.mu.Unlock()
 		return nil
 	}
@@ -456,6 +590,7 @@ func (s *Service) Flush() error {
 	s.dirty = false
 	s.lastCacheSave = time.Now()
 	s.mu.Unlock()
+
 	if err := s.saveCache(files, tz); err != nil {
 		s.mu.Lock()
 		s.dirty = true
@@ -466,27 +601,30 @@ func (s *Service) Flush() error {
 	return nil
 }
 
-// maybeSave writes a dirty cache at most once per interval.
+// maybeSave schedules a dirty cache write at most once per interval. When the
+// background persistence worker is active (Start has been called), it triggers
+// the single-flight worker asynchronously instead of blocking HTTP or scan
+// callers; unstarted test instances save synchronously.
 func (s *Service) maybeSave() {
-	s.mu.Lock()
+	s.mu.RLock()
 	if !s.dirty || !s.loaded {
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		return
 	}
 	if !s.lastCacheSave.IsZero() && time.Since(s.lastCacheSave) < s.writeEvery {
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		return
 	}
-	files, tz := s.files, s.tz
-	s.dirty = false
-	s.lastCacheSave = time.Now()
-	s.mu.Unlock()
-	if err := s.saveCache(files, tz); err != nil {
-		s.mu.Lock()
-		s.dirty = true
-		s.warnings = dedupeStrings(append(s.warnings, "保存用量缓存失败："+err.Error()))
-		s.mu.Unlock()
+	async := s.saveActive && s.ctx != nil && s.ctx.Err() == nil
+	s.mu.RUnlock()
+	if async {
+		select {
+		case s.saveWake <- struct{}{}:
+		default:
+		}
+		return
 	}
+	_ = s.persistCache(false)
 }
 
 type fileAction int
@@ -1332,8 +1470,10 @@ func homeKey(h Home) string { return h.Engine + "\x00" + h.Path }
 // zone with other offsets, or written by another scanner version, is dropped
 // whole so the next scan rebuilds both accounting and upstream errors.
 func (s *Service) loadCache(loc *time.Location, tz string) map[string]*fileState {
-	// A killed saveCache leaves a .usage-* temp next to the cache. No other
-	// process writes it, so remove leftovers before reading.
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	// A killed saveCache leaves a .usage-* temp next to the cache. Holding
+	// saveMu ensures we never unlink a temp file owned by an active saveLoop.
 	if entries, err := os.ReadDir(filepath.Dir(s.statePath)); err == nil {
 		for _, e := range entries {
 			if strings.HasPrefix(e.Name(), ".usage-") {
@@ -1375,6 +1515,9 @@ func (s *Service) loadCache(loc *time.Location, tz string) map[string]*fileState
 }
 
 func (s *Service) saveCache(files map[string]*fileState, tz string) error {
+	if s.saveCacheHook != nil {
+		s.saveCacheHook()
+	}
 	dir := filepath.Dir(s.statePath)
 	if err := paths.PrivateDir(dir); err != nil {
 		return err
@@ -1388,7 +1531,7 @@ func (s *Service) saveCache(files map[string]*fileState, tz string) error {
 		f.Close()
 		return err
 	}
-	if err := json.NewEncoder(f).Encode(cacheFile{Version: cacheVersion, TZ: tz, Files: files}); err != nil {
+	if err := writeCacheFile(f, tz, files); err != nil {
 		f.Close()
 		return err
 	}

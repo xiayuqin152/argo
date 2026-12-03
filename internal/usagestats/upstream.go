@@ -1,7 +1,6 @@
 package usagestats
 
 import (
-	"context"
 	"fmt"
 	"sort"
 	"time"
@@ -239,12 +238,13 @@ func (s *Service) upstreamStatus(days int, burstWindow time.Duration, burstError
 func (s *Service) upstreamBurst(window time.Duration, minErrors, minSessions int) *UpstreamBurst {
 	loc, _, _ := s.zone()
 	now := s.now().In(loc)
+	cutoff := now.Add(-window)
 	s.mu.RLock()
 	files := s.files
 	s.mu.RUnlock()
 	bursts := map[string]*upstreamBurstAccum{}
 	for path, st := range files {
-		if st == nil {
+		if st == nil || len(st.Errors) == 0 {
 			continue
 		}
 		session := SessionOf(st.Engine, path)
@@ -253,7 +253,7 @@ func (s *Service) upstreamBurst(window time.Duration, minErrors, minSessions int
 		}
 		for _, e := range st.Errors {
 			at := e.At
-			if at.Before(now.Add(-window)) || at.After(now) {
+			if at.Before(cutoff) || at.After(now) {
 				continue
 			}
 			b := bursts[e.Kind]
@@ -344,9 +344,10 @@ func upstreamKindLabel(kind string) string {
 }
 
 // Attention is the menu-bar snapshot's one merged upstream hint. It refreshes
-// the passive index first (the same demand rule as the usage page) and never
-// changes the opt-in gate's hold/recovery state.
+// the passive index on demand when stale without marking the usage page
+// present (so periodic menu-bar polls do not pin the 30 s background scanner
+// awake) and never changes the opt-in gate's hold/recovery state.
 func (s *Service) Attention() *UpstreamBurst {
-	s.EnsureFresh(context.Background())
-	return s.UpstreamStatus(1).Burst
+	s.ensureFreshOnDemand(s.serviceContext())
+	return s.upstreamBurst(upstreamBurstWindow, upstreamBurstErrors, upstreamBurstSessions)
 }

@@ -41,4 +41,4 @@ export const ESC_OWNERS = '.xterm, input, textarea, select, [contenteditable="tr
 export const ZOOM_HEADS = '.pane-head, .file-bar, .bw-bar';
 // A double-click on a pane header zooms unless it hit something with its own
 // meaning (a button, the pane's actions, a field).
-export const HEAD_SKIP = 'button, a, input, textarea, select, label, [contenteditable="true"], [role="button"], .acts';
+export const HEAD_SKIP = 'button, a, input, textarea, select, label, [contenteditable="true"], [role="button"], .acts, .agent-chat-toggle';

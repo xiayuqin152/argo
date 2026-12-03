@@ -273,6 +273,19 @@ final class MacMoreTests: XCTestCase {
         XCTAssertTrue(occlusion.contains("startWatchdog()"))
     }
 
+    func testHeartbeatAndPollTimersRunInCommonRunLoopMode() throws {
+        for (file, start, end, register) in [
+            ("BrowserHost.swift", "private func startHeartbeat()", "    // MARK: Commands", "RunLoop.main.add(timer, forMode: .common)"),
+            ("AttentionHost.swift", "private func listen(_ gen: Int)", "        do {", "RunLoop.main.add(timer, forMode: .common)"),
+            ("BrowserDownloads.swift", "private func startTimer()", "private func stopTimerIfIdle()", "RunLoop.main.add(pollTimer, forMode: .common)"),
+            ("MacCap/MacCapHostBridge.swift", "private func connect()", "private func ping(_ gen: Int)", "RunLoop.main.add(timer, forMode: .common)"),
+        ] {
+            let body = try LoomSource.slice(try LoomSource.read(file), from: start, to: end)
+            XCTAssertTrue(body.contains(register), "\(file) must add timer to RunLoop.main in .common mode")
+            XCTAssertFalse(body.contains("Timer.scheduledTimer"), "\(file) must not schedule only in .default mode")
+        }
+    }
+
     // MARK: MAC-14 Services
 
     func testServiceTextIsTrimmedAndBounded() {

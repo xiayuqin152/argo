@@ -14,7 +14,10 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/control"
+	"loom/internal/paths"
 	"loom/internal/ptyd"
+	"loom/internal/statefile"
+	"loom/internal/supervise"
 )
 
 // BG9-01: the control socket's caller is decided by loomd from the peer
@@ -145,5 +148,139 @@ func TestControlGate(t *testing.T) {
 	task("worker", providers.AutonomyFull, worker)
 	if err := gate(worker, control.Request{Method: "agent.fork"}); err != nil {
 		t.Errorf("a full task is not limited: %v", err)
+	}
+}
+
+func TestControlGateSuperviseReportFastPath(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0 test requires non-root user")
+	}
+	base := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+
+	stateDir, err := paths.StateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sdir := filepath.Join(stateDir, "supervise")
+	lock, err := supervise.Lock(sdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lock.Close() })
+
+	me := os.Getpid()
+	origPPID := supervisorParentPID
+	supervisorParentPID = func() int { return me }
+	t.Cleanup(func() { supervisorParentPID = origPPID })
+
+	// Make TasksDir unreadable so any TaskCapOf call MUST fail closed.
+	tasksRoot, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(tasksRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tasksRoot, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(tasksRoot, 0700) })
+
+	sv := supervise.NewService(sdir, me)
+	s := &Server{extras: []Registrar{sv}}
+	params, _ := json.Marshal(supervise.Status{Supervisor: me, Serve: me})
+
+	// Verified supervisor peer takes the fast path without touching TasksDir.
+	if err := s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}); err != nil {
+		t.Fatalf("verified supervisor supervise.report did not fast-path: %v", err)
+	}
+
+	// Forged or non-matching peers must NOT fast-path and must fail closed on unreadable TasksDir.
+	child := exec.Command("sleep", "60")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { child.Process.Kill(); child.Wait() })
+
+	for name, tc := range map[string]struct {
+		srv  *Server
+		peer int
+		req  control.Request
+	}{
+		"wrong-peer": {
+			srv:  s,
+			peer: child.Process.Pid,
+			req:  control.Request{Method: supervise.MethodReport, Params: params},
+		},
+		"non-empty-task-claim": {
+			srv:  s,
+			peer: me,
+			req:  control.Request{Method: supervise.MethodReport, Task: "worker", Params: params},
+		},
+		"mismatched-status-supervisor": {
+			srv:  s,
+			peer: me,
+			req:  control.Request{Method: supervise.MethodReport, Params: json.RawMessage(`{"supervisor":1}`)},
+		},
+		"unsupervised-service": {
+			srv:  &Server{extras: []Registrar{supervise.NewService(sdir, 0)}},
+			peer: me,
+			req:  control.Request{Method: supervise.MethodReport, Params: params},
+		},
+		"other-method": {
+			srv:  s,
+			peer: me,
+			req:  control.Request{Method: "browser"},
+		},
+	} {
+		req := tc.req
+		if err := tc.srv.ControlGate(tc.peer, &req); err == nil {
+			t.Fatalf("%s unexpectedly bypassed ControlGate", name)
+		}
+	}
+
+	// Tampered supervisor.start must also disable the fast path and fail closed.
+	if err := os.WriteFile(filepath.Join(sdir, "supervisor.start"), []byte("stale-token\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}); err == nil {
+		t.Fatal("mismatched supervisor.start unexpectedly fast-pathed")
+	}
+}
+
+func TestControlGateDeduplicatesTaskCallerAndCapPrecedence(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	s := &Server{}
+
+	// Unrelated broken task + forged Run on ui.terminal.diagnostics:
+	// forged Run must still fail with CodeUsage (preserving error precedence),
+	// while valid claims fail closed on the broken task without publishing warnings.
+	tasksRoot, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(tasksRoot, "unrelated-broken", "meta.json"), "{truncated")
+	write(t, filepath.Join(tasksRoot, "future-task", "meta.json"), `{"version":999,"id":"future-task","autonomy":"full","status":"done","created":"2026-11-02T00:00:00Z"}`)
+
+	warnsBefore := len(statefile.Warnings())
+	err = s.ControlGate(os.Getpid(), &control.Request{Method: "ui.terminal.diagnostics", Run: "missing"})
+	if control.ExitCode(err) != control.CodeUsage {
+		t.Fatalf("forged Run precedence changed: got %v (code %d), want CodeUsage", err, control.ExitCode(err))
+	}
+	if len(statefile.Warnings()) != warnsBefore {
+		t.Fatalf("ui.terminal.diagnostics published statefile warnings: %d -> %d", warnsBefore, len(statefile.Warnings()))
+	}
+	if err := s.ControlGate(os.Getpid(), &control.Request{Method: "ui.notify"}); err == nil {
+		t.Fatal("ui.notify with broken task did not fail closed")
 	}
 }

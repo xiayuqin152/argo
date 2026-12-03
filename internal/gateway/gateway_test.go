@@ -1274,3 +1274,125 @@ func TestControlIsRegisteredBeforeItsAck(t *testing.T) {
 		ctl.conn.Close()
 	}
 }
+
+// Regression: OpenReverse racing with handleControl after registration must
+// see the control session immediately while its "open" frame is strictly
+// serialized after both {"ok":true} and "hello" on the wire.
+func TestControlOpenReverseOrderedAfterAckAndHello(t *testing.T) {
+	type openRes struct {
+		conn net.Conn
+		err  error
+	}
+	openCh := make(chan openRes, 1)
+	var g *Gateway
+	e := newEnv(t, func(o *Options) {
+		o.beforeControlAck = func() {
+			go func() {
+				conn, err := g.OpenReverse(context.Background(), "early-race")
+				openCh <- openRes{conn, err}
+			}()
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				g.mu.Lock()
+				n := len(g.pending)
+				g.mu.Unlock()
+				if n == 1 {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			// Hold ss.wmu briefly while OpenReverse is already queued in ss.send.
+			time.Sleep(15 * time.Millisecond)
+		}
+	})
+	g = e.g
+	c := e.pair()
+	ctl := c.mustOpen(map[string]any{"op": "control"})
+	defer ctl.conn.Close()
+
+	first := readMsg(t, ctl)
+	if first["type"] != "hello" {
+		t.Fatalf("first control message after ok = %v, want hello", first)
+	}
+	second := readMsg(t, ctl)
+	if second["type"] != "open" || second["channel"] != "early-race" {
+		t.Fatalf("second control message = %v, want open for early-race", second)
+	}
+	streamID, _ := second["stream"].(string)
+	if streamID == "" {
+		t.Fatalf("missing stream id in open message: %v", second)
+	}
+	at := c.mustOpen(map[string]any{"op": "attach", "stream": streamID})
+	defer at.conn.Close()
+	res := <-openCh
+	if res.err != nil {
+		t.Fatalf("OpenReverse failed: %v", res.err)
+	}
+	defer res.conn.Close()
+}
+
+// Regression: if writing {"ok":true} or hello fails during handleControl,
+// ss.wmu must still unlock cleanly so a concurrent OpenReverse unblocks and
+// sees Disconnected instead of deadlocking.
+func TestControlHandshakeWriteErrorUnlocksCleanly(t *testing.T) {
+	log := &logBuf{}
+	conn, peer := net.Pipe()
+	peer.Close()
+
+	openErr := make(chan error, 1)
+	var g *Gateway
+	g = &Gateway{
+		ctx:     context.Background(),
+		o:       Options{Heartbeat: time.Second, Logf: log.Logf, Now: time.Now},
+		drops:   loadDisconnects(t.TempDir(), log.Logf),
+		streams: map[*stream]struct{}{},
+		pending: map[string]*pendingStream{},
+	}
+	g.o.beforeControlAck = func() {
+		go func() {
+			_, err := g.OpenReverse(context.Background(), "fail-race")
+			openErr <- err
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			g.mu.Lock()
+			n := len(g.pending)
+			g.mu.Unlock()
+			if n == 1 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	s := &stream{Conn: conn, r: bufio.NewReader(conn), g: g}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		g.handleControl(s, Device{ID: "dev-1", Name: "Test Mac"})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handleControl did not return after handshake write failure")
+	}
+	select {
+	case err := <-openErr:
+		if err == nil {
+			t.Fatal("expected OpenReverse error on closed handshake")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("OpenReverse deadlocked on ss.wmu after handshake write failure")
+	}
+	g.mu.Lock()
+	remainingControls := len(g.controls)
+	remainingPending := len(g.pending)
+	g.mu.Unlock()
+	if remainingControls != 0 || remainingPending != 0 {
+		t.Fatalf("leaked state after failed handshake: controls=%d pending=%d", remainingControls, remainingPending)
+	}
+	if !strings.Contains(log.String(), "reason=write_error") {
+		t.Fatalf("expected write_error log, got: %s", log.String())
+	}
+}

@@ -116,8 +116,8 @@ const ask = (msg) => new Promise((resolve) => {
   downloads.set(id, resolve);
   if (!post({ ...msg, id })) { downloads.delete(id); resolve(null); }
 });
-export const pastedPathInfo = (path) => ask({ type: 'pastedPath', path });
-export const uploadPastedPath = (path) => ask({ type: 'pastedPathUpload', path });
+export const pastedPathInfo = (path, hostID = activeHostID()) => ask({ type: 'pastedPath', hostID, path });
+export const uploadPastedPath = (path, hostID = activeHostID()) => ask({ type: 'pastedPathUpload', hostID, path });
 
 // Called by the shell's all-frame dragstart script for embedded VS Code.
 window.loomFileTransfer = { decorateDrag, receive };

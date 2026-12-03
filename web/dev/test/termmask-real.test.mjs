@@ -288,3 +288,92 @@ test('standalone zero-width combining mark at column 0 keeps exact secret column
   assert.deepEqual(shown(mask), [[0, 7, 8]]);
 });
 
+test('multi-batch scan commits done progressively and preserves unchanged prefix on spinner mismatch instead of resetting to 0', async t => {
+  const { term, mask, write } = fixture(t, { cols: 40, rows: 10, scrollback: 750 });
+  const totalCap = 760;
+  const requests = [];
+  t.mock.method(api, 'redactSpans', lines => new Promise(resolve => {
+    requests.push({
+      count: lines.length,
+      answer() {
+        resolve({
+          spans: lines.map(line => {
+            const at = line.indexOf('TOKEN=');
+            return at < 0 ? [] : [[at + 6, at + 14]];
+          }),
+        });
+      },
+    });
+  }));
+  // Secrets in batch 1 (row 100) and batch 2 (row 650); spinner on final row (row 759).
+  const initialLines = Array.from({ length: totalCap }, (_, i) =>
+    i === 100 ? 'TOKEN=aaaa1111' : i === 650 ? 'TOKEN=bbbb2222' : i === totalCap - 1 ? 'spinner-1' : `line-${i}`);
+  globalThis.window.loomNative.presentation = false;
+  await write(initialLines.join('\r\n'));
+  assert.equal(term.buffer.active.length, totalCap);
+  globalThis.window.loomNative.presentation = true;
+
+  mask.done = 0;
+  const scanning = mask.scan();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].count, 500, 'batch 1 covers rows 0..499');
+
+  // Complete batch 1 -> done commits progressively to 500 and batch 2 starts.
+  requests.shift().answer();
+  await flush();
+  assert.equal(mask.done, 500, 'batch 1 commits mask.done progressively to 500');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].count, 260, 'batch 2 covers rows 500..759');
+
+  // While batch 2 is in flight, the bottom spinner updates in place via CR.
+  await write('\rspinner-2');
+  requests.shift().answer();
+  await scanning;
+
+  // Unchanged prefix before firstChangedY (row 759) got its spans applied (both secrets covered!)
+  // and mask.done advanced to 759 instead of resetting to 0.
+  assert.deepEqual(shown(mask), [[100, 6, 8], [650, 6, 8]]);
+  assert.equal(mask.done, totalCap - 1, 'mask.done advances to firstChangedY instead of resetting to 0');
+
+  // The rescheduled scan only scans the small viewport window around row 759, NOT rows 0..759!
+  t.mock.timers.tick(120);
+  assert.equal(requests.length, 1);
+  assert.ok(requests[0].count <= 10, `rescheduled scan reads only viewport tail, got ${requests[0].count} lines`);
+  requests.shift().answer();
+  await flush();
+  assert.equal(mask.done, totalCap);
+  assert.deepEqual(shown(mask), [[100, 6, 8], [650, 6, 8]]);
+});
+
+test('partial batch mismatch across scrollback trim shifts done by delta and applies unchanged prefix', async t => {
+  const { term, mask, write } = fixture(t, { cols: 40, rows: 10, scrollback: 750 });
+  const totalCap = 760;
+  const requests = [];
+  t.mock.method(api, 'redactSpans', lines => new Promise(resolve => {
+    requests.push(() => resolve({
+      spans: lines.map(line => {
+        const at = line.indexOf('TOKEN=');
+        return at < 0 ? [] : [[at + 6, at + 14]];
+      }),
+    }));
+  }));
+  const initialLines = Array.from({ length: totalCap }, (_, i) =>
+    i === 650 ? 'TOKEN=cccc3333' : i === totalCap - 1 ? 'spin-a' : `row-${i}`);
+  globalThis.window.loomNative.presentation = false;
+  await write(initialLines.join('\r\n'));
+  globalThis.window.loomNative.presentation = true;
+
+  mask.done = 500;
+  const scanning = mask.scan();
+  assert.equal(requests.length, 1);
+
+  // Overwrite row 759 AND append 5 lines (trimming 5 lines off top -> delta = -5).
+  // Old row 650 moved to 645 (unchanged); old row 759 moved to 754 (changed!).
+  await write('\rspin-b\r\n' + Array.from({ length: 5 }, (_, i) => `tail-${i}`).join('\r\n'));
+  requests.shift()();
+  await scanning;
+
+  // Row 645 (shifted from 650) was applied despite mismatch at 754; done landed at firstChangedY = 754.
+  assert.deepEqual(shown(mask), [[645, 6, 8]]);
+  assert.equal(mask.done, 754);
+});

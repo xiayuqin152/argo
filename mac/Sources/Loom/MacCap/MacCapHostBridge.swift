@@ -221,10 +221,12 @@ final class MacCapHostBridge {
         send(["type": "status", "ops": MacCapOp.hostNames, "state": center.stateJSON(hostID)])
         receive(task, gen)
         pingTimer?.invalidate()
-        pingTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.ping(gen) }
         }
+        pingTimer = timer
         pingTimer?.tolerance = 3 // MAC-12: 10 % of the interval
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func ping(_ gen: Int) {

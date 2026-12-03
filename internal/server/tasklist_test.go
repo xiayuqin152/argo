@@ -472,3 +472,165 @@ func TestListTasksKeepsTasksWaitingOnTheUser(t *testing.T) {
 		t.Fatalf("asked %v, asked-led %v, running-old %v, %d rows, more %d", ids["asked"], ids["asked-led"], ids["running-old"], len(got.Tasks), got.More)
 	}
 }
+
+func TestTaskIndexEvictsOldMetaAndSkipsUnchangedReadDir(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	root := filepath.Join(base, "repo")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	longAgo := now.Add(-48 * time.Hour)
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("old-%02d", i)
+		protocolTaskFixture(t, providers.TaskMeta{
+			ID:              id,
+			ProtocolVersion: providers.TaskProtocolVersion,
+			Engine:          "claude",
+			CLI:             "claude",
+			Autonomy:        providers.AutonomyReadonly,
+			Workdir:         root,
+			Status:          providers.TaskDone,
+			Created:         longAgo,
+			Finished:        &longAgo,
+			Report:          &providers.TaskReport{Status: "done", Summary: strings.Repeat("x", 4096)},
+		}, "")
+	}
+	for i := 0; i < 2; i++ {
+		id := fmt.Sprintf("live-%02d", i)
+		protocolTaskFixture(t, providers.TaskMeta{
+			ID:              id,
+			ProtocolVersion: providers.TaskProtocolVersion,
+			Engine:          "claude",
+			CLI:             "claude",
+			Autonomy:        providers.AutonomyReadonly,
+			Workdir:         root,
+			Status:          providers.TaskRunning,
+			Created:         now,
+		}, "")
+	}
+	tasksDir := mustTasksDir(t)
+	brokenPath := filepath.Join(tasksDir, "broken-00", "meta.json")
+	write(t, brokenPath, "{truncated")
+
+	// Backdate TasksDir mtime past taskListDirMtimeGuard so ReadDir can be skipped on unchanged polls.
+	past := now.Add(-10 * time.Second)
+	if err := os.Chtimes(tasksDir, past, past); err != nil {
+		t.Fatal(err)
+	}
+
+	var readDirCalls, statCalls int
+	heldDuringIO := false
+	origReadDir, origStat := readTaskDir, statTaskMeta
+	t.Cleanup(func() { readTaskDir, statTaskMeta = origReadDir, origStat })
+
+	var idx taskIndex
+	readTaskDir = func(name string) ([]os.DirEntry, error) {
+		readDirCalls++
+		if !idx.mu.TryLock() {
+			heldDuringIO = true
+		} else {
+			idx.mu.Unlock()
+		}
+		return origReadDir(name)
+	}
+	statTaskMeta = func(name string) (os.FileInfo, error) {
+		statCalls++
+		if !idx.mu.TryLock() {
+			heldDuringIO = true
+		} else {
+			idx.mu.Unlock()
+		}
+		return origStat(name)
+	}
+
+	// First scan populates known (2 active), oldIDs (10 evicted), pendingIDs (1 broken).
+	out, broken, err := idx.list()
+	if err != nil || len(out) != 2 || len(broken) != 1 || broken[0] != "broken-00" {
+		t.Fatalf("first list: out=%d broken=%v err=%v", len(out), broken, err)
+	}
+	if readDirCalls != 1 {
+		t.Fatalf("first list readDirCalls = %d, want 1", readDirCalls)
+	}
+	idx.mu.Lock()
+	knownN, oldN, pendingN := len(idx.known), len(idx.oldIDs), len(idx.pendingIDs)
+	idx.mu.Unlock()
+	if knownN != 2 || oldN != 10 || pendingN != 1 {
+		t.Fatalf("after first list: known=%d oldIDs=%d pendingIDs=%d, want 2/10/1", knownN, oldN, pendingN)
+	}
+
+	// Second scan with unchanged TasksDir must skip ReadDir and re-stat ONLY 2 active + 1 broken (0 old).
+	readDirCalls, statCalls = 0, 0
+	out, broken, err = idx.list()
+	if err != nil || len(out) != 2 || len(broken) != 1 {
+		t.Fatalf("second list: out=%d broken=%v err=%v", len(out), broken, err)
+	}
+	if readDirCalls != 0 || statCalls != 3 {
+		t.Fatalf("unchanged list: readDirCalls=%d statCalls=%d, want 0/3", readDirCalls, statCalls)
+	}
+	if heldDuringIO {
+		t.Fatal("taskIndex.list held x.mu across disk I/O")
+	}
+
+	// Recovering the broken task without touching TasksDir mtime must be observed via pendingIDs.
+	protocolTaskFixture(t, providers.TaskMeta{
+		ID:              "broken-00",
+		ProtocolVersion: providers.TaskProtocolVersion,
+		Engine:          "claude",
+		CLI:             "claude",
+		Autonomy:        providers.AutonomyReadonly,
+		Workdir:         root,
+		Status:          providers.TaskRunning,
+		Created:         now,
+	}, "")
+	readDirCalls = 0
+	out, broken, err = idx.list()
+	if err != nil || len(out) != 3 || len(broken) != 0 || readDirCalls != 0 {
+		t.Fatalf("broken recovery: out=%d broken=%v readDirCalls=%d err=%v", len(out), broken, readDirCalls, err)
+	}
+
+	// Aging live-00 past 24h must evict its full TaskMeta from x.known into x.oldIDs.
+	protocolTaskFixture(t, providers.TaskMeta{
+		ID:              "live-00",
+		ProtocolVersion: providers.TaskProtocolVersion,
+		Engine:          "claude",
+		CLI:             "claude",
+		Autonomy:        providers.AutonomyReadonly,
+		Workdir:         root,
+		Status:          providers.TaskDone,
+		Created:         longAgo,
+		Finished:        &longAgo,
+	}, "")
+	out, broken, err = idx.list()
+	if err != nil || len(out) != 2 || len(broken) != 0 {
+		t.Fatalf("after aging live-00: out=%d broken=%v err=%v", len(out), broken, err)
+	}
+	idx.mu.Lock()
+	_, stillKnown := idx.known["live-00"]
+	_, nowOld := idx.oldIDs["live-00"]
+	idx.mu.Unlock()
+	if stillKnown || !nowOld {
+		t.Fatalf("aged task was not evicted from known into oldIDs: known=%v old=%v", stillKnown, nowOld)
+	}
+
+	// Removing an old task directory triggers ReadDir and prunes it from oldIDs.
+	if err := os.RemoveAll(filepath.Join(tasksDir, "old-00")); err != nil {
+		t.Fatal(err)
+	}
+	readDirCalls = 0
+	if _, _, err := idx.list(); err != nil {
+		t.Fatal(err)
+	}
+	idx.mu.Lock()
+	_, deletedOldStillPresent := idx.oldIDs["old-00"]
+	idx.mu.Unlock()
+	if readDirCalls != 1 || deletedOldStillPresent {
+		t.Fatalf("deleted old task: readDirCalls=%d stillInOldIDs=%v, want 1/false", readDirCalls, deletedOldStillPresent)
+	}
+}

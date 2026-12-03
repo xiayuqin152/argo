@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 
@@ -192,11 +193,14 @@ func (s *Server) claimResume(run string, body resumeClaim) (resumeResult, error)
 		e.mu.Unlock()
 		return resumeResult{Reason: "failed", Message: msg}, nil
 	}
-	now := time.Now()
 	// Read the run's files now: the error the client saw must still be the
 	// current one, not a snapshot from before a newer StopFailure.
-	e.snap = e.loader.Load(e.manifest)
-	e.loadedAt = now
+	now := s.agents.refreshFreshLocked(e)
+	if body.Auto && e.marksErr != nil {
+		msg := marksErrorMessage(e.manifest.ID, e.marksErr)
+		e.mu.Unlock()
+		return resumeResult{Reason: "failed", Message: msg}, nil
+	}
 	result := state.Of(e.snap, e.track.ResetAt, now)
 	if result.State != state.Error {
 		e.mu.Unlock()
@@ -596,4 +600,52 @@ func terminalGone(err error) bool {
 		return true
 	}
 	return strings.Contains(err.Error(), "terminal has exited")
+}
+
+func sameManifestReload(a, b model.Manifest) bool {
+	return reflect.DeepEqual(a, b)
+}
+
+// rebuildEntry parses m's full transcript on a fresh Loader without holding
+// e.mu (or any run lock), then installs the new Loader, snapshot, and paired
+// task metadata together when e.manifest still matches m.
+func (h *agentHub) rebuildEntry(e *agentRun, m model.Manifest) {
+	l := h.teams.Loader()
+	snap := (*wholeLoad.Load())(l, m)
+	now := time.Now()
+	e.mu.Lock()
+	if sameManifestReload(e.manifest, m) {
+		e.loader, e.snap, e.metadata, e.loadedAt = l, snap, l.TaskMetadata(), now
+	}
+	e.mu.Unlock()
+}
+
+// refreshFreshLocked refreshes e's snapshot and paired task metadata directly
+// from disk; e.mu is held on entry and on return. When the transcript was
+// replaced, truncated, or rebound (Refresh returns false), it releases e.mu,
+// parses the full transcript on a fresh Loader, reacquires e.mu, and installs
+// the new Loader, snapshot, and metadata atomically.
+func (h *agentHub) refreshFreshLocked(e *agentRun) time.Time {
+	for range 3 {
+		now := time.Now()
+		if snap, ok := e.loader.Refresh(e.manifest); ok {
+			e.snap, e.metadata, e.loadedAt = snap, e.loader.TaskMetadata(), now
+			return now
+		}
+		m := e.manifest
+		e.mu.Unlock()
+		l := h.teams.Loader()
+		_ = (*wholeLoad.Load())(l, m)
+		e.mu.Lock()
+		if sameManifestReload(e.manifest, m) {
+			now = time.Now()
+			if refreshed, ok := l.Refresh(e.manifest); ok {
+				e.loader, e.snap, e.metadata, e.loadedAt = l, refreshed, l.TaskMetadata(), now
+				return now
+			}
+		}
+	}
+	now := time.Now()
+	e.snap, e.metadata, e.loadedAt = e.loader.Load(e.manifest), e.loader.TaskMetadata(), now
+	return now
 }

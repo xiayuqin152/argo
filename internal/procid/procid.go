@@ -47,6 +47,35 @@ type Snapshot struct {
 	Cwds      map[int]string
 }
 
+// TreeSnapshot is one point-in-time parent->children map of processes,
+// allowing multi-root callers to resolve multiple subtrees from one
+// process-table pass.
+type TreeSnapshot struct {
+	ok       bool
+	children map[int][]int
+}
+
+// Tree returns pid and every descendant present in the snapshot.
+func (s TreeSnapshot) Tree(pid int) []int {
+	if !s.ok || pid <= 0 {
+		return nil
+	}
+	seen := map[int]bool{}
+	queue := []int{pid}
+	var out []int
+	for len(queue) > 0 {
+		p := queue[0]
+		queue = queue[1:]
+		if p <= 0 || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+		queue = append(queue, s.children[p]...)
+	}
+	return out
+}
+
 // sameUser reports whether uid is this process's user. Every metadata read
 // that could expose another user's command line, cwd, files or environment
 // must go through this fence.

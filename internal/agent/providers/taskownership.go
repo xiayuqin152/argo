@@ -330,9 +330,13 @@ func checkInteractiveWriters(next TaskMeta) error {
 		}
 		ancestors = map[int]string{}
 		for pid, n := os.Getpid(), 0; pid > 1 && n < maxAncestors; n++ {
-			ancestors[pid] = ProcessStart(pid)
-			info, ok := procid.Stat(pid)
-			if !ok || info.PPID == pid {
+			info, ok := procid.StatMeta(pid)
+			if !ok {
+				ancestors[pid] = ""
+				break
+			}
+			ancestors[pid] = info.Start
+			if info.PPID == pid {
 				break
 			}
 			pid = info.PPID

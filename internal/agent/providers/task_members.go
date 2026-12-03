@@ -6,24 +6,286 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"loom/internal/agent/model"
 )
 
+// taskRunDirIndex indexes background task directories by meta.Run for one
+// TasksDir() so multiple Loaders share a single directory scan instead of
+// repeating full 4,000+ file ReadTask walks per Loader or per team change.
+type taskRunDirIndex struct {
+	mu       sync.Mutex
+	dirStamp string
+	dirValid bool
+	dirGen   uint64
+
+	known   map[string]string              // taskID -> meta.Run
+	byRun   map[string]map[string]struct{} // meta.Run -> set of taskIDs
+	pending map[string]struct{}            // unreadable / mid-creation taskIDs to re-probe
+}
+
+type taskRunIndex struct {
+	mu   sync.Mutex
+	dirs map[string]*taskRunDirIndex
+}
+
+var (
+	taskRunIdx     taskRunIndex
+	readTaskRunDir = os.ReadDir
+)
+
+func (x *taskRunIndex) dir(path string, create bool) *taskRunDirIndex {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if d, ok := x.dirs[path]; ok {
+		return d
+	}
+	if !create {
+		return nil
+	}
+	if x.dirs == nil {
+		x.dirs = map[string]*taskRunDirIndex{}
+	}
+	d := &taskRunDirIndex{
+		known:   map[string]string{},
+		byRun:   map[string]map[string]struct{}{},
+		pending: map[string]struct{}{},
+	}
+	x.dirs[path] = d
+	return d
+}
+
+func (x *taskRunIndex) clear() {
+	x.mu.Lock()
+	clear(x.dirs)
+	x.mu.Unlock()
+}
+
+func (x *taskRunIndex) forgetDir(path string) {
+	x.mu.Lock()
+	delete(x.dirs, path)
+	x.mu.Unlock()
+}
+
+func (d *taskRunDirIndex) setRunLocked(id, run string) {
+	if prev, ok := d.known[id]; ok {
+		if prev == run {
+			delete(d.pending, id)
+			return
+		}
+		if set := d.byRun[prev]; set != nil {
+			delete(set, id)
+			if len(set) == 0 {
+				delete(d.byRun, prev)
+			}
+		}
+	}
+	d.known[id] = run
+	set := d.byRun[run]
+	if set == nil {
+		set = map[string]struct{}{}
+		d.byRun[run] = set
+	}
+	set[id] = struct{}{}
+	delete(d.pending, id)
+}
+
+func (d *taskRunDirIndex) removeLocked(id string) {
+	if prev, ok := d.known[id]; ok {
+		if set := d.byRun[prev]; set != nil {
+			delete(set, id)
+			if len(set) == 0 {
+				delete(d.byRun, prev)
+			}
+		}
+		delete(d.known, id)
+	}
+	delete(d.pending, id)
+}
+
+func (x *taskRunIndex) updateRun(dir, id, run string) {
+	if dir == "" || id == "" {
+		return
+	}
+	d := x.dir(dir, false)
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.setRunLocked(id, run)
+	d.mu.Unlock()
+}
+
+func (x *taskRunIndex) markPending(dir, id string) {
+	if dir == "" || id == "" {
+		return
+	}
+	d := x.dir(dir, false)
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.removeLocked(id)
+	d.pending[id] = struct{}{}
+	d.mu.Unlock()
+}
+
+func (x *taskRunIndex) refreshDir(ctx context.Context, dir string, info os.FileInfo) (*taskRunDirIndex, bool, error) {
+	d := x.dir(dir, true)
+	curDirStamp := taskFileStamp(info)
+	now := time.Now()
+	outsideDirTick := now.Sub(info.ModTime()) >= taskDirMtimeGuard && now.Sub(taskMetaCtime(info)) >= taskDirMtimeGuard
+
+	d.mu.Lock()
+	startGen := d.dirGen
+	needReadDir := !d.dirValid || d.dirStamp != curDirStamp || !outsideDirTick
+	pendingSnap := make([]string, 0, len(d.pending))
+	for id := range d.pending {
+		pendingSnap = append(pendingSnap, id)
+	}
+	var knownSnap map[string]struct{}
+	if needReadDir {
+		knownSnap = make(map[string]struct{}, len(d.known))
+		for id := range d.known {
+			knownSnap[id] = struct{}{}
+		}
+	}
+	d.mu.Unlock()
+
+	var allPresent map[string]struct{}
+	probeSet := make(map[string]struct{}, len(pendingSnap))
+	if needReadDir {
+		entries, err := readTaskRunDir(dir)
+		if err != nil {
+			return nil, false, err
+		}
+		allPresent = make(map[string]struct{}, len(entries))
+		for _, e := range entries {
+			if !e.IsDir() && e.Type()&os.ModeSymlink == 0 {
+				continue
+			}
+			id := e.Name()
+			allPresent[id] = struct{}{}
+			if _, ok := knownSnap[id]; !ok {
+				probeSet[id] = struct{}{}
+			}
+		}
+		for _, id := range pendingSnap {
+			if _, ok := allPresent[id]; ok {
+				probeSet[id] = struct{}{}
+			}
+		}
+	} else {
+		for _, id := range pendingSnap {
+			probeSet[id] = struct{}{}
+		}
+	}
+
+	probedRun := make(map[string]string, len(probeSet))
+	stillPending := map[string]struct{}{}
+	cancelled := false
+	for id := range probeSet {
+		if ctx != nil && ctx.Err() != nil {
+			cancelled = true
+			stillPending[id] = struct{}{}
+			continue
+		}
+		metaPath := filepath.Join(dir, id, "meta.json")
+		meta, err := taskCachedMeta(metaPath, false, nil)
+		if err != nil {
+			stillPending[id] = struct{}{}
+			continue
+		}
+		probedRun[id] = meta.Run
+	}
+
+	d.mu.Lock()
+	if needReadDir && d.dirGen == startGen {
+		for id := range d.known {
+			if _, ok := allPresent[id]; !ok {
+				d.removeLocked(id)
+			}
+		}
+		for id := range d.pending {
+			if _, ok := allPresent[id]; !ok {
+				delete(d.pending, id)
+			}
+		}
+		if !cancelled {
+			if outsideDirTick {
+				d.dirStamp = curDirStamp
+				d.dirValid = true
+			} else {
+				d.dirStamp = ""
+				d.dirValid = false
+			}
+			d.dirGen++
+		}
+	}
+	for id, run := range probedRun {
+		if allPresent != nil {
+			if _, ok := allPresent[id]; !ok {
+				continue
+			}
+		}
+		d.setRunLocked(id, run)
+	}
+	for id := range stillPending {
+		if allPresent != nil {
+			if _, ok := allPresent[id]; !ok {
+				continue
+			}
+		}
+		if _, ok := d.known[id]; !ok {
+			d.pending[id] = struct{}{}
+		}
+	}
+	empty := len(d.known) == 0 && len(d.pending) == 0
+	d.mu.Unlock()
+	return d, empty, nil
+}
+
+func (d *taskRunDirIndex) candidatesFor(runs map[string]bool, existing map[string]*taskMember) ([]string, []string) {
+	d.mu.Lock()
+	candSet := map[string]struct{}{}
+	for r := range runs {
+		for id := range d.byRun[r] {
+			candSet[id] = struct{}{}
+		}
+	}
+	var gone []string
+	for id := range existing {
+		_, inKnown := d.known[id]
+		_, inPending := d.pending[id]
+		if inKnown || inPending {
+			candSet[id] = struct{}{}
+		} else {
+			gone = append(gone, id)
+		}
+	}
+	d.mu.Unlock()
+
+	if len(candSet) == 0 {
+		return nil, gone
+	}
+	out := make([]string, 0, len(candSet))
+	for id := range candSet {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out, gone
+}
+
 // taskMembers keeps the background tasks of one run between polls.
 type taskMembers struct {
-	dirStamp int64           // tasks directory mtime when ids was listed
-	ids      []string        // task directories, as last listed
-	others   map[string]bool // tasks of other teams, not read again while runs holds
-	tasks    map[string]*taskMember
-	runs     map[string]bool // the team others was told apart from
+	tasks map[string]*taskMember
 	// teams, when set, is a reading shared with other runs' loads
 	// (SharedTeams); else each load reads the current records.
 	teams func(model.Manifest) (map[string]bool, error)
@@ -74,27 +336,23 @@ func loadTasks(m model.Manifest, s *model.Snapshot, members *taskMembers) {
 	// only the known tasks' own files can change.
 	info, err := os.Stat(dir)
 	if err != nil {
-		if !os.IsNotExist(err) {
+		if os.IsNotExist(err) {
+			taskRunIdx.forgetDir(dir)
+		} else {
 			s.Warnings = append(s.Warnings, "后台任务："+err.Error())
 		}
 		return
 	}
 	if members.tasks == nil {
-		members.tasks, members.others = map[string]*taskMember{}, map[string]bool{}
+		members.tasks = map[string]*taskMember{}
 	}
-	if stamp := info.ModTime().UnixNano(); stamp != members.dirStamp || members.ids == nil {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			s.Warnings = append(s.Warnings, "后台任务："+err.Error())
-			return
-		}
-		members.ids = make([]string, 0, len(entries))
-		for _, e := range entries {
-			members.ids = append(members.ids, e.Name())
-		}
-		members.dirStamp = stamp
+	dirIdx, empty, err := taskRunIdx.refreshDir(members.ctx, dir, info)
+	if err != nil {
+		s.Warnings = append(s.Warnings, "后台任务："+err.Error())
+		return
 	}
-	if len(members.ids) == 0 {
+	if empty {
+		clear(members.tasks)
 		return
 	}
 	team := teamRuns
@@ -106,28 +364,30 @@ func loadTasks(m model.Manifest, s *model.Snapshot, members *taskMembers) {
 		s.Warnings = append(s.Warnings, "后台任务团队："+err.Error())
 		return
 	}
-	if !maps.Equal(members.runs, runs) {
-		members.runs, members.others = runs, map[string]bool{}
+	candidates, gone := dirIdx.candidatesFor(runs, members.tasks)
+	for _, id := range gone {
+		delete(members.tasks, id)
 	}
-	indices := make(map[string]int, len(s.Agents)+len(members.ids))
+	if len(candidates) == 0 {
+		return
+	}
+	indices := make(map[string]int, len(s.Agents)+len(candidates))
 	for i := range s.Agents {
 		indices[s.Agents[i].ID] = i
 	}
-	for _, id := range members.ids {
+	for _, id := range candidates {
 		if members.ctx != nil && members.ctx.Err() != nil {
 			return
-		}
-		if members.others[id] {
-			continue
 		}
 		t := members.tasks[id]
 		if t == nil {
 			meta, err := ReadTask(id)
 			if err != nil {
+				taskRunIdx.markPending(dir, id)
 				continue // being created
 			}
+			taskRunIdx.updateRun(dir, id, meta.Run)
 			if !runs[meta.Run] {
-				members.others[id] = true
 				continue
 			}
 			t = &taskMember{meta: meta}
@@ -138,6 +398,9 @@ func loadTasks(m model.Manifest, s *model.Snapshot, members *taskMembers) {
 				return
 			}
 			s.Warnings = append(s.Warnings, "后台任务 "+id+"："+err.Error())
+		}
+		if t.metaRead {
+			taskRunIdx.updateRun(dir, id, t.meta.Run)
 		}
 		if !runs[t.meta.Run] {
 			delete(members.tasks, id)

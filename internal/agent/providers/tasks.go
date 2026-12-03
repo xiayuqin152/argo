@@ -439,14 +439,17 @@ func (c *taskMetaCache) clear() {
 	clear(c.tasks)
 }
 
-var (
-	taskListedCache         taskMetaCache
-	taskReadOnlyListedCache taskMetaCache
-)
+// taskListedCache is shared between ListTasks and ListTasksReadOnly for clean
+// records (doc.Warning == nil && !doc.ReadOnly): taskKind is InPlace+Lazy, so
+// clean records produce identical TaskMeta with zero disk writes or warnings.
+// Future-version or warning records are never cached, preserving read-only
+// silence and read-write warning publication.
+var taskListedCache taskMetaCache
 
 var _ = statefile.OnTextRewritten(func() {
 	taskListedCache.clear()
-	taskReadOnlyListedCache.clear()
+	taskCapIdx.clear()
+	taskRunIdx.clear()
 })
 
 func taskFileStamp(info os.FileInfo) string {
@@ -457,23 +460,19 @@ func taskCachedMeta(path string, readOnly bool, seen map[string]bool) (TaskMeta,
 	if seen != nil {
 		seen[path] = true
 	}
-	cache := &taskListedCache
-	if readOnly {
-		cache = &taskReadOnlyListedCache
-	}
 	info, statErr := os.Stat(path)
 	stamp := ""
 	if statErr == nil && info.Mode().IsRegular() {
 		stamp = taskFileStamp(info)
-		if cached, ok := cache.get(path, stamp); ok {
+		if cached, ok := taskListedCache.get(path, stamp); ok {
 			return cached, nil
 		}
 	}
 	t, doc, _, err := taskReadPath(path, readOnly, 0)
 	if err == nil && statErr == nil && info.Mode().IsRegular() && doc.Data != nil && doc.Warning == nil && !doc.ReadOnly {
-		cache.set(path, stamp, t)
+		taskListedCache.set(path, stamp, t)
 	} else {
-		cache.delete(path)
+		taskListedCache.delete(path)
 	}
 	return t, err
 }
@@ -630,7 +629,13 @@ func writeTask(t TaskMeta) error {
 	if _, err := os.Stat(filepath.Dir(path)); err != nil {
 		return err
 	}
-	return taskKind.Write(path, taskFile{Version: taskKind.Current, TaskMeta: t})
+	if err := taskKind.Write(path, taskFile{Version: taskKind.Current, TaskMeta: t}); err != nil {
+		return err
+	}
+	tasksDir := filepath.Dir(filepath.Dir(path))
+	taskCapIdx.invalidateID(tasksDir, t.ID)
+	taskRunIdx.updateRun(tasksDir, t.ID, t.Run)
+	return nil
 }
 
 // The lock file stays in place: locking meta.json would lock the inode that
@@ -837,17 +842,13 @@ func listTasksChecked() ([]TaskMeta, []taskReadProblem, error) {
 }
 
 func listTaskRecords(readOnly bool) ([]TaskMeta, []taskReadProblem, error) {
-	cache := &taskListedCache
-	if readOnly {
-		cache = &taskReadOnlyListedCache
-	}
 	dir, err := TasksDir()
 	if err != nil {
 		return nil, nil, err
 	}
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
-		cache.forget(nil)
+		taskListedCache.forget(nil)
 		return nil, nil, nil
 	}
 	if err != nil {
@@ -871,7 +872,7 @@ func listTaskRecords(readOnly bool) ([]TaskMeta, []taskReadProblem, error) {
 		}
 		tasks = append(tasks, t)
 	}
-	cache.forget(seen)
+	taskListedCache.forget(seen)
 	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Created.After(tasks[j].Created) })
 	return tasks, problems, nil
 }

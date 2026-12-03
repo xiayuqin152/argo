@@ -102,6 +102,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// typing (the last key typed in this window, uptime seconds).
     private var reloadGate = ReloadGate()
     private var reloadTimer: Timer?
+    private var openInAppsTask: Task<Void, Never>?
+    private var openInAppsSeq: UInt64 = 0
     private var lastKeyInput: TimeInterval?
     private var keyMonitor: Any?
     private let hangStore = PageHangStore()
@@ -1414,11 +1416,11 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 self?.evaluate(FileTransferCenter.script(message))
             }
         case "pastedPath":
-            FileTransferCenter.shared.pastedPath(body, host: hostID, isLocal: session.isLocal) { [weak self] message in
+            FileTransferCenter.shared.pastedPath(body, host: target, isLocal: routed?.isLocal ?? true) { [weak self] message in
                 self?.evaluate(FileTransferCenter.script(message))
             }
         case "pastedPathUpload":
-            FileTransferCenter.shared.uploadPastedPath(body, host: hostID, isLocal: session.isLocal, hostName: session.displayName, window: window) { [weak self] message in
+            FileTransferCenter.shared.uploadPastedPath(body, host: target, isLocal: routed?.isLocal ?? true, hostName: routed?.displayName ?? "远程", window: window) { [weak self] message in
                 self?.evaluate(FileTransferCenter.script(message))
             }
         case "notify":
@@ -1554,15 +1556,19 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         case "openInAppsQuery":
             // 「在 Mac 上打开」: which of the preset/custom apps this Mac has.
             guard let id = (body["id"] as? NSNumber)?.intValue else { return }
-            evaluate(OpenInAppMessage.catalog(id: id, apps: OpenInAppService.catalog()))
+            enqueueOpenInApps(id: id) {
+                (OpenInAppService.catalog(), nil)
+            }
         case "openInAppsSave":
             // 设置 › 外部 App: the whole custom list, validated before storing.
             guard let id = (body["id"] as? NSNumber)?.intValue else { return }
-            let rows = (body["apps"] as? [[String: Any]]) ?? []
-            do {
-                evaluate(OpenInAppMessage.catalog(id: id, apps: try OpenInAppService.save(drafts: rows)))
-            } catch {
-                evaluate(OpenInAppMessage.catalog(id: id, apps: OpenInAppService.catalog(), error: error.localizedDescription))
+            let drafts = OpenInAppService.parseDrafts((body["apps"] as? [[String: Any]]) ?? [])
+            enqueueOpenInApps(id: id, allowAfterClose: true) {
+                do {
+                    return (try OpenInAppService.save(drafts: drafts), nil)
+                } catch {
+                    return (OpenInAppService.catalog(), error.localizedDescription)
+                }
             }
         case "openInApp":
             // The path belongs to the named host; a remote host is matched to
@@ -2140,8 +2146,27 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         return false
     }
 
+    private func enqueueOpenInApps(id: Int, allowAfterClose: Bool = false, work: @escaping @Sendable () -> ([OpenInApp], String?)) {
+        let previous = openInAppsTask
+        openInAppsSeq &+= 1
+        let seq = openInAppsSeq
+        openInAppsTask = Task { @MainActor [weak self] in
+            await previous?.value
+            if !allowAfterClose {
+                guard let self, !self.closed else { return }
+            }
+            let (apps, errorText) = await Task.detached(priority: .userInitiated) {
+                work()
+            }.value
+            guard let self, !self.closed else { return }
+            self.evaluate(OpenInAppMessage.catalog(id: id, apps: apps, error: errorText))
+            if self.openInAppsSeq == seq { self.openInAppsTask = nil }
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
         closed = true
+        openInAppsTask = nil
         sheetPrompts.abortAll(closing: true)
         retireApprovalDocument()
         KeepAwakeCenter.shared.detach(self)

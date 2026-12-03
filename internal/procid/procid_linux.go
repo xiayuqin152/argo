@@ -183,7 +183,7 @@ func parseProcStat(b []byte) (procStat, bool) {
 		tok := rest[start:i]
 		switch field {
 		case 0:
-			ps.zombie = len(tok) == 1 && (tok[0] == 'Z' || tok[0] == 'X')
+			ps.zombie = len(tok) == 1 && (tok[0] == 'Z' || tok[0] == 'X' || tok[0] == 'x')
 		case 1:
 			ps.ppid = parseIntBytes(tok)
 		case 2:
@@ -206,29 +206,95 @@ func parseProcStat(b []byte) (procStat, bool) {
 	return ps, true
 }
 
-// readProcStat reads /proc/<pid>/stat into buf on the fast path, falling back
-// to os.ReadFile only if the stat line fills buf.
+// readProcFileRaw reads a procfs file via raw open/read/close syscalls without
+// registering the descriptor with Go's netpoller (avoiding epoll_ctl EPERM).
+// When the file fits in scratch, the returned slice aliases scratch.
+func readProcFileRaw(path string, scratch []byte, maxBytes int) ([]byte, error) {
+	fd, err := openReadOnly(path, syscall.O_RDONLY|syscall.O_CLOEXEC)
+	if err != nil {
+		return nil, err
+	}
+	n, err := readOnce(fd, scratch)
+	if err != nil {
+		syscall.Close(fd)
+		return nil, err
+	}
+	if n < len(scratch) {
+		syscall.Close(fd)
+		return scratch[:n], nil
+	}
+	out := make([]byte, n, n*2)
+	copy(out, scratch[:n])
+	for len(out) < maxBytes {
+		m, rerr := readOnce(fd, scratch)
+		if m > 0 {
+			if len(out)+m > maxBytes {
+				m = maxBytes - len(out)
+			}
+			out = append(out, scratch[:m]...)
+		}
+		if rerr != nil {
+			syscall.Close(fd)
+			return nil, rerr
+		}
+		if m == 0 {
+			break
+		}
+	}
+	syscall.Close(fd)
+	return out, nil
+}
+
+func parseProcPPID(b []byte) (int, bool) {
+	close := bytes.LastIndexByte(b, ')')
+	if close < 0 || close+1 >= len(b) {
+		return 0, false
+	}
+	rest := b[close+1:]
+	i := 0
+	// field 0: state
+	for i < len(rest) && isASCIISpace(rest[i]) {
+		i++
+	}
+	for i < len(rest) && !isASCIISpace(rest[i]) {
+		i++
+	}
+	// field 1: ppid
+	for i < len(rest) && isASCIISpace(rest[i]) {
+		i++
+	}
+	if i >= len(rest) {
+		return 0, false
+	}
+	start := i
+	for i < len(rest) && !isASCIISpace(rest[i]) {
+		i++
+	}
+	return parseIntBytes(rest[start:i]), true
+}
+
+func readProcPPID(pid int, buf *[1024]byte) (int, bool) {
+	if pid <= 0 {
+		return 0, false
+	}
+	b, err := readProcFileRaw("/proc/"+strconv.Itoa(pid)+"/stat", buf[:], 64<<10)
+	if err != nil || len(b) == 0 {
+		return 0, false
+	}
+	return parseProcPPID(b)
+}
+
+// readProcStat reads /proc/<pid>/stat into buf on the fast path via raw
+// open/read/close syscalls (zero epoll_ctl).
 func readProcStat(pid int, buf *[1024]byte) (procStat, bool) {
 	if pid <= 0 {
 		return procStat{}, false
 	}
-	fd, err := openReadOnly("/proc/"+strconv.Itoa(pid)+"/stat", syscall.O_RDONLY|syscall.O_CLOEXEC)
-	if err != nil {
+	b, err := readProcFileRaw("/proc/"+strconv.Itoa(pid)+"/stat", buf[:], 64<<10)
+	if err != nil || len(b) == 0 {
 		return procStat{}, false
 	}
-	n, err := readOnce(fd, buf[:])
-	syscall.Close(fd)
-	if err != nil || n <= 0 {
-		return procStat{}, false
-	}
-	if n == len(buf) {
-		b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-		if err != nil {
-			return procStat{}, false
-		}
-		return parseProcStat(b)
-	}
-	return parseProcStat(buf[:n])
+	return parseProcStat(b)
 }
 
 func startLinux(pid int) (string, bool) {
@@ -251,17 +317,35 @@ func startMatchesLinux(pid int, want string) bool {
 
 // Start returns the kernel start-time token used to distinguish pid reuse.
 func Start(pid int) string {
-	if !owned(pid) {
+	st, ok := StatMeta(pid)
+	if !ok {
 		return ""
 	}
-	s, _ := startLinux(pid)
-	return s
+	return st.Start
 }
 
 // Called only inside Env's same-user/start-identity fence.
 func readEnvironment(pid int) ([]byte, bool) {
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
 	return b, err == nil
+}
+
+// StartedAtToken converts a start-time token (Info.Start / Start) to a
+// wall-clock observation with tick precision using sub-second bootInstant()
+// (never /proc/stat's whole-second btime). USER_HZ is 100 on every Linux ABI.
+func StartedAtToken(start string) (time.Time, bool) {
+	if start == "" {
+		return time.Time{}, false
+	}
+	ticks, err := strconv.ParseInt(start, 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	boot, err := bootInstant()
+	if err != nil {
+		return time.Time{}, false
+	}
+	return boot.Add(time.Duration(ticks) * (time.Second / 100)), true
 }
 
 // StartedAt observes the process start on the wall clock with tick precision,
@@ -273,15 +357,7 @@ func StartedAt(pid int) (time.Time, bool) {
 	if !ok {
 		return time.Time{}, false
 	}
-	ticks, err := strconv.ParseInt(start, 10, 64)
-	if err != nil {
-		return time.Time{}, false
-	}
-	boot, err := bootInstant()
-	if err != nil {
-		return time.Time{}, false
-	}
-	return boot.Add(time.Duration(ticks) * time.Second / 100), true
+	return StartedAtToken(start)
 }
 
 // bootInstant is when the machine booted by the wall clock: now minus the
@@ -363,19 +439,37 @@ func Args(pid int) []string {
 
 func argsOwned(pid int) []string {
 	path := "/proc/" + strconv.Itoa(pid) + "/cmdline"
+	var buf [4096]byte
 	// A freshly exec'd process can expose an empty cmdline for a moment even
 	// though Start has returned: identity checks (loomd serve --local verifies
 	// the pid it just spawned) must not read that as "this is not loomd".
-	// Retry briefly while the pid exists; a gone process returns at once.
+	// Retry briefly while the live process exists; gone, inaccessible, or
+	// zombie/dead processes return immediately without sleeping.
 	for attempt := 0; attempt < 20; attempt++ {
-		b, err := os.ReadFile(path)
+		b, err := readProcFileRaw(path, buf[:], 1<<20)
 		if err == nil {
-			raw := strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
-			if len(raw) > 0 && raw[0] != "" {
-				return raw
+			trimmed := bytes.TrimRight(b, "\x00")
+			if len(trimmed) > 0 {
+				raw := strings.Split(string(trimmed), "\x00")
+				if len(raw) > 0 && raw[0] != "" {
+					return raw
+				}
 			}
-		} else if errors.Is(err, os.ErrNotExist) {
+			var statBuf [1024]byte
+			ps, ok := readProcStat(pid, &statBuf)
+			if !ok || ps.fields <= 0 || ps.zombie {
+				return nil
+			}
+		} else if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) ||
+			errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) ||
+			errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
 			return nil
+		} else {
+			var statBuf [1024]byte
+			ps, ok := readProcStat(pid, &statBuf)
+			if !ok || ps.fields <= 0 || ps.zombie {
+				return nil
+			}
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -456,9 +550,14 @@ func UID(pid int) (uint32, bool) {
 	return 0, false
 }
 
-// Stat reads one process. Other users' command lines are never returned.
-func Stat(pid int) (Info, bool) {
+// StatMeta reads one same-user process's scheduling and identity metadata
+// without reading /proc/<pid>/status or /proc/<pid>/cmdline.
+func StatMeta(pid int) (Info, bool) {
 	if pid <= 0 {
+		return Info{}, false
+	}
+	var dirStat syscall.Stat_t
+	if syscall.Stat("/proc/"+strconv.Itoa(pid), &dirStat) != nil || !sameUser(dirStat.Uid) {
 		return Info{}, false
 	}
 	var buf [1024]byte
@@ -466,14 +565,10 @@ func Stat(pid int) (Info, bool) {
 	if !ok || ps.fields < 6 {
 		return Info{}, false
 	}
-	uid, ok := UID(pid)
-	if !ok || !sameUser(uid) {
-		return Info{}, false
-	}
 	st := Info{
 		PID:      pid,
 		Name:     string(ps.comm),
-		UID:      uid,
+		UID:      dirStat.Uid,
 		PPID:     ps.ppid,
 		PGID:     ps.pgid,
 		Session:  ps.session,
@@ -488,44 +583,47 @@ func Stat(pid int) (Info, bool) {
 	if st.Start == "" {
 		return st, false
 	}
+	return st, true
+}
+
+// Stat reads one process. Other users' command lines are never returned.
+func Stat(pid int) (Info, bool) {
+	st, ok := StatMeta(pid)
+	if !ok {
+		return st, false
+	}
 	st.Argv = argsOwned(pid)
 	return st, true
 }
 
-// Tree returns pid and every descendant. It follows every thread's children
-// file, because a process can be forked by a non-leader thread.
+// TakeTreeSnapshot builds a parent->children map in a single /proc pass via
+// raw open/read/close syscalls on /proc/<pid>/stat (zero /proc/<pid>/task
+// thread directory walks and zero epoll_ctl errors). Linux do_task_stat()
+// reports ppid = task_tgid_nr_ns(real_parent, ns), so children forked by any
+// non-leader thread appear directly under their parent's TGID.
+func TakeTreeSnapshot() TreeSnapshot {
+	listing, ok := PIDs()
+	if !ok {
+		return TreeSnapshot{}
+	}
+	children := make(map[int][]int, len(listing.PIDs)/2)
+	var buf [1024]byte
+	for _, pid := range listing.PIDs {
+		ppid, ok := readProcPPID(pid, &buf)
+		if !ok || ppid <= 0 {
+			continue
+		}
+		children[ppid] = append(children[ppid], pid)
+	}
+	return TreeSnapshot{ok: true, children: children}
+}
+
+// Tree returns pid and every descendant from a fresh /proc snapshot.
 func Tree(pid int) []int {
 	if pid <= 0 {
 		return nil
 	}
-	seen := map[int]bool{}
-	queue := []int{pid}
-	var out []int
-	for len(queue) > 0 {
-		p := queue[0]
-		queue = queue[1:]
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, p)
-		threads, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", p))
-		if err != nil {
-			continue
-		}
-		for _, thread := range threads {
-			b, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/children", p, thread.Name()))
-			if err != nil {
-				continue
-			}
-			for _, field := range strings.Fields(string(b)) {
-				if n, err := strconv.Atoi(field); err == nil {
-					queue = append(queue, n)
-				}
-			}
-		}
-	}
-	return out
+	return TakeTreeSnapshot().Tree(pid)
 }
 
 func owned(pid int) bool {
@@ -773,7 +871,8 @@ func Read(pid int, withArgv func(Info) bool) (Info, bool) {
 	p.TTY = ps.tty
 	p.CPUTicks = ps.cpuTicks
 	if withArgv != nil && withArgv(p) {
-		if b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil {
+		var cmdBuf [4096]byte
+		if b, err := readProcFileRaw("/proc/"+strconv.Itoa(pid)+"/cmdline", cmdBuf[:], 1<<20); err == nil {
 			if raw := strings.TrimRight(string(b), "\x00"); raw != "" {
 				p.Argv = strings.Split(raw, "\x00")
 			}

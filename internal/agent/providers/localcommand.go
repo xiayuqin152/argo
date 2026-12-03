@@ -24,11 +24,7 @@ const localCommandTail = 256 << 10
 // API call — "Set model to `Sonnet 5.5` and saved as your default…" or why
 // it could not. Text typed before that is lost or joins the model name.
 func ClaudeLocalCommandAfter(m model.Manifest, since time.Time) (string, bool) {
-	binding := BindExplicit(m)
-	path := binding.Transcript
-	if path == "" && binding.SessionID != "" {
-		path = ClaudeTranscriptPath(claudeHome(m), m.CWD, binding.SessionID)
-	}
+	path := claudeTranscript(m, BindExplicit(m))
 	f, err := os.Open(path)
 	if path == "" || err != nil {
 		return "", false

@@ -486,7 +486,7 @@ final class BrowserHostConnection {
 
     private func startHeartbeat() {
         heartbeatTimer?.invalidate()
-        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, let grant = self.grant else { return }
                 let now = DispatchTime.now().uptimeNanoseconds
@@ -498,7 +498,9 @@ final class BrowserHostConnection {
                            "workspace": grant.workspace])
             }
         }
+        heartbeatTimer = timer
         heartbeatTimer?.tolerance = 0.5 // MAC-12: 10 % of the interval
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     // MARK: Commands

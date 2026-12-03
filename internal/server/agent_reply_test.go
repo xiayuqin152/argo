@@ -867,3 +867,210 @@ func TestAgentReplyPreWriteRefusalsSetNotSent(t *testing.T) {
 	assertNotSent(t, w, true)
 }
 
+func TestAgentReplyAndWriteUnlessWaitingSyncMetadataAndReleaseLocksOnRebuild(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnv(t)
+	a, _ := e.repos()
+	ws := e.workspace(a)
+	term, m := notificationAgent(t, e, ws, a)
+	transcript := filepath.Join(e.home, ".claude", "projects", "p", m.RootSessionID+".jsonl")
+	at := time.Now().UTC().Add(-time.Minute)
+	write(t, transcript,
+		`{"type":"user","timestamp":"`+at.Format(time.RFC3339Nano)+`","uuid":"u1","message":{"role":"user","content":"`+strings.Repeat("x", 8192)+`"}}`+"\n")
+	notificationHook(t, m, "SessionStart", map[string]any{"source": "startup", "transcript_path": transcript})
+	askQuestion(t, m, "q1")
+	q1 := waitingQuestion(t, e, m.ID)
+
+	// Prevent background/poll refresh from touching e.metadata.
+	e.s.setLoadEvery(time.Hour)
+	en, err := e.s.agents.entry(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeTaskMeta := func(id, name, status string) {
+		t.Helper()
+		tasksDir, err := providers.TasksDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(tasksDir, id)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		parent, level := "", 1
+		meta := providers.TaskMeta{
+			ID: id, TaskID: "family-" + id, ProtocolVersion: providers.TaskProtocolVersion,
+			Profile: m.Profile.Name, WriteRoot: a, Name: name, CLI: "claude", Engine: "claude",
+			Role: "scout", Autonomy: providers.AutonomyReadonly, Run: m.ID,
+			ParentTaskID: &parent, Level: &level, Workdir: a,
+			Status: status, Created: at,
+		}
+		b, err := json.Marshal(struct {
+			Version int `json:"version"`
+			providers.TaskMeta
+		}{Version: 2, TaskMeta: meta})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "meta.json")
+		if err := os.WriteFile(path+".tmp", b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(path+".tmp", path); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1) replyToQuestion fast Refresh path updates e.metadata alongside e.snap.
+	writeTaskMeta("reply-w1", "reply-refresh", providers.TaskRunning)
+	path := "/api/agents/" + m.ID + "/reply"
+	if w := e.do(http.MethodPost, path, map[string]any{
+		"terminal": term.ID, "agent": "", "questionID": "wrong-id", "text": "同意",
+	}, bearer); w.Code != http.StatusConflict {
+		t.Fatalf("stale reply status = %d %s, want 409", w.Code, w.Body)
+	}
+	en.mu.Lock()
+	gotMeta, ok := en.metadata["reply-w1"]
+	en.mu.Unlock()
+	if !ok || gotMeta.Name != "reply-refresh" || gotMeta.Status != providers.TaskRunning {
+		t.Fatalf("replyToQuestion Refresh left e.metadata desynchronized: ok=%v meta=%+v", ok, gotMeta)
+	}
+
+	// 2) replyToQuestion fallback rebuild path releases BOTH e.mu and WithRunLock
+	// across wholeLoad, then installs synchronized e.metadata and answers q1.
+	write(t, transcript,
+		`{"type":"user","timestamp":"`+at.Add(time.Second).Format(time.RFC3339Nano)+`","uuid":"u2","message":{"role":"user","content":"truncated-1"}}`+"\n")
+	writeTaskMeta("reply-w1", "reply-rebuilt", providers.TaskDone)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	oldWhole := wholeLoad.Load()
+	stub := func(l *providers.Loader, man model.Manifest) model.Snapshot {
+		enteredOnce.Do(func() { close(entered) })
+		<-release
+		return (*oldWhole)(l, man)
+	}
+	wholeLoad.Store(&stub)
+	defer wholeLoad.Store(oldWhole)
+
+	replyRec := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		replyRec <- e.do(http.MethodPost, path, replyBody(q1, "同意"), bearer)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replyToQuestion did not enter fallback wholeLoad on truncated transcript")
+	}
+
+	locksFree := make(chan error, 1)
+	go func() {
+		en.mu.Lock()
+		defer en.mu.Unlock()
+		locksFree <- store.WithRunLock(m.ID, func() error { return nil })
+	}()
+	select {
+	case err := <-locksFree:
+		if err != nil {
+			close(release)
+			t.Fatalf("WithRunLock during reply rebuild: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("replyToQuestion held e.mu or WithRunLock across fallback wholeLoad")
+	}
+
+	close(release)
+	w := <-replyRec
+	if w.Code != http.StatusOK {
+		t.Fatalf("replyToQuestion after rebuild status = %d %s, want 200", w.Code, w.Body)
+	}
+	en.mu.Lock()
+	gotMeta, ok = en.metadata["reply-w1"]
+	en.mu.Unlock()
+	if !ok || gotMeta.Name != "reply-rebuilt" || gotMeta.Status != providers.TaskDone {
+		t.Fatalf("replyToQuestion rebuild left e.metadata desynchronized: ok=%v meta=%+v", ok, gotMeta)
+	}
+
+	// 3) writeUnlessWaiting fast Refresh path updates e.metadata alongside e.snap.
+	wholeLoad.Store(oldWhole)
+	notificationHook(t, m, "UserPromptSubmit", nil)
+	writeTaskMeta("reply-w1", "write-refresh", providers.TaskRunning)
+	wrote := false
+	if err := e.s.writeUnlessWaiting(m.ID, term.ID, time.Time{}, errAgentWaiting, func() error {
+		wrote = true
+		return nil
+	}); err != nil || !wrote {
+		t.Fatalf("writeUnlessWaiting Refresh: wrote=%v err=%v", wrote, err)
+	}
+	en.mu.Lock()
+	gotMeta, ok = en.metadata["reply-w1"]
+	en.mu.Unlock()
+	if !ok || gotMeta.Name != "write-refresh" {
+		t.Fatalf("writeUnlessWaiting Refresh left e.metadata desynchronized: ok=%v meta=%+v", ok, gotMeta)
+	}
+
+	// 4) writeUnlessWaiting fallback rebuild path releases BOTH e.mu and WithRunLock
+	// across wholeLoad and updates e.metadata alongside e.snap.
+	write(t, transcript,
+		`{"type":"user","timestamp":"`+at.Add(2*time.Second).Format(time.RFC3339Nano)+`","uuid":"u3","message":{"role":"user","content":"s"}}`+"\n")
+	writeTaskMeta("reply-w1", "write-rebuilt", providers.TaskDone)
+
+	entered2 := make(chan struct{})
+	release2 := make(chan struct{})
+	var enteredOnce2 sync.Once
+	stub2 := func(l *providers.Loader, man model.Manifest) model.Snapshot {
+		enteredOnce2.Do(func() { close(entered2) })
+		<-release2
+		return (*oldWhole)(l, man)
+	}
+	wholeLoad.Store(&stub2)
+
+	writeErrCh := make(chan error, 1)
+	wrote2 := false
+	go func() {
+		writeErrCh <- e.s.writeUnlessWaiting(m.ID, term.ID, time.Time{}, errAgentWaiting, func() error {
+			wrote2 = true
+			return nil
+		})
+	}()
+
+	select {
+	case <-entered2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writeUnlessWaiting did not enter fallback wholeLoad on truncated transcript")
+	}
+
+	locksFree2 := make(chan error, 1)
+	go func() {
+		en.mu.Lock()
+		defer en.mu.Unlock()
+		locksFree2 <- store.WithRunLock(m.ID, func() error { return nil })
+	}()
+	select {
+	case err := <-locksFree2:
+		if err != nil {
+			close(release2)
+			t.Fatalf("WithRunLock during writeUnlessWaiting rebuild: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(release2)
+		t.Fatal("writeUnlessWaiting held e.mu or WithRunLock across fallback wholeLoad")
+	}
+
+	close(release2)
+	if err := <-writeErrCh; err != nil || !wrote2 {
+		t.Fatalf("writeUnlessWaiting after rebuild: wrote=%v err=%v", wrote2, err)
+	}
+	en.mu.Lock()
+	gotMeta, ok = en.metadata["reply-w1"]
+	en.mu.Unlock()
+	if !ok || gotMeta.Name != "write-rebuilt" || gotMeta.Status != providers.TaskDone {
+		t.Fatalf("writeUnlessWaiting rebuild left e.metadata desynchronized: ok=%v meta=%+v", ok, gotMeta)
+	}
+}

@@ -263,6 +263,7 @@ export class TermMask {
         const delta = shift - batchShift;
         const last = part[part.length - 1];
         const curStart = part[0].y + delta;
+        this.done = Math.max(0, Math.min(this.done + delta, b.length));
         if (failed) {
           // BG238-01: unknown means covered: every line not asked about yet
           // is covered using its current text, not a stale request's cell map.
@@ -272,19 +273,21 @@ export class TermMask {
           break;
         }
         const current = curStart < 0 ? [] : this.readLineTexts(t, curStart, last.lastY + delta + 1, true);
+        const byY = new Map(current.map((cur) => [cur.y, cur]));
         // CR/erase can replace text without a resize or marker movement. An
-        // answer only owns the corresponding current logical line's text.
-        if (current.length !== part.length || part.some((l, k) =>
-          current[k].y !== l.y + delta || current[k].text !== l.text)) {
-          this.done = Math.max(0, Math.min(this.done, curStart));
-          this.rough(true); // keep existing covers and protect the current viewport
-          this.again = false;
-          this.soon(false);
-          return;
+        // answer only owns matching logical lines before the first mutation.
+        let firstChanged = -1;
+        for (let k = 0; k < part.length; k++) {
+          const l = part[k], expY = l.y + delta, cur = byY.get(expY);
+          if (!cur || cur.y !== expY || cur.lastY !== l.lastY + delta || cur.text !== l.text) {
+            firstChanged = k;
+            break;
+          }
         }
-        for (let k = 0; k < current.length; k++) {
+        const applyCount = firstChanged < 0 ? part.length : firstChanged;
+        for (let k = 0; k < applyCount; k++) {
           const spans = res?.spans?.[k] || [];
-          const l = current[k];
+          const l = byY.get(part[k].y + delta);
           if (!spans.length) {
             if (this.decos.size > 0) {
               for (const d of this.covers(t, l.y, l.lastY)) d.dispose();
@@ -294,6 +297,17 @@ export class TermMask {
           const full = this.readLines(t, l.y, l.lastY + 1, true)[0];
           if (full) this.cover(t, full, spans, 0);
         }
+        if (firstChanged >= 0) {
+          clearTimeout(this.retry); this.retry = 0;
+          this.fails = 0;
+          const firstChangedY = part[firstChanged].y + delta;
+          this.done = Math.max(0, Math.min(firstChangedY, b.length));
+          this.rough(true); // keep existing covers and protect the current viewport
+          this.again = false;
+          this.soon(false);
+          return;
+        }
+        this.done = Math.max(this.done, Math.min(last.lastY + delta + 1, b.length));
         const nextCursor = last.lastY + 1 - batchShift;
         if (nextCursor >= end) break;
         batchShift = shift;

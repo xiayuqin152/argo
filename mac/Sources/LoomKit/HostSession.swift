@@ -274,7 +274,7 @@ public final class HostSessionCore {
         self.hostID = hostID
         self.kind = kind
         self.name = name
-        let queue = DispatchQueue(label: "loom.host-session.\(hostID.uuidString.lowercased())")
+        let queue = DispatchQueue(label: "loom.host-session.\(hostID.uuidString.lowercased())", qos: .userInitiated)
         let hostTag = String(hostID.uuidString.prefix(8)).lowercased()
         self.transportQueue = queue
         self.transportBudget = ReconnectCycle(maxFailures: HostSessionLimits.maxTransportFailures,

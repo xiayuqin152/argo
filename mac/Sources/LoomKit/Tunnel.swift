@@ -121,8 +121,8 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     private var connecting = false
     private var generation = 0
     private var controlBuffer = LineBuffer(max: 1 << 20)
-    private var upSince: Date?
-    private var lastInbound = Date()
+    private var upSince: TimeInterval?
+    private var lastInbound: TimeInterval = MonotonicClock.now()
     private var heartbeatTimer: DispatchSourceTimer?
     /// MAC-03: the measured spacing of `heartbeatTimer`'s ticks.
     private var cadence = HeartbeatCadence()
@@ -165,7 +165,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     public init(host: LoomHost, localPort: Int, socksPort: Int = 0, token: String,
                 tailcatAddress: String? = nil, queue: DispatchQueue? = nil,
                 recovery: ReconnectCycle? = nil, disconnects: DisconnectTracker? = nil) {
-        let controlQueue = queue ?? DispatchQueue(label: "loom.tunnel")
+        let controlQueue = queue ?? DispatchQueue(label: "loom.tunnel", qos: .userInitiated)
         self.queue = controlQueue
         self.reconnectCycle = recovery ?? ReconnectCycle(maxFailures: Tunnel.maxConnectFailures, queue: controlQueue)
         self.helloWaiters = GatewayHelloWaiters(queue: controlQueue)
@@ -343,7 +343,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
                                            force: force, allowDowngrade: allowDowngrade,
                                            replaceCommit: replaceCommit,
                                            confirmTerminals: confirmTerminals)
-        let request = GatewayUpgradeRequest(header: try header.line(), file: handle, size: size, queue: queue, progress: progress)
+        let request = GatewayUpgradeRequest(header: try header.line(), file: handle, size: size, queue: dataQueue, progress: progress)
         let cancelled = Flag()
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
@@ -353,18 +353,23 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
                     if let error = self.haltError { c.resume(throwing: error); return }
                     guard !self.stopped, self.host.transport != .tailcat || self.control != nil,
                           let endpoint = self.endpoint else { c.resume(throwing: CancellationError()); return }
-                    request.start(endpoint) { result in
-                        if cancelled.value { c.resume(throwing: CancellationError()) }
-                        else {
-                            if case .failure(let error) = result, error.isFatal { self.halt(error) }
-                            c.resume(with: result.map { $0.version }.mapError { $0 as Error })
+                    self.dataQueue.async {
+                        if cancelled.value { c.resume(throwing: CancellationError()); return }
+                        request.start(endpoint) { result in
+                            if cancelled.value { c.resume(throwing: CancellationError()) }
+                            else {
+                                if case .failure(let error) = result, error.isFatal {
+                                    self.queue.async { self.halt(error) }
+                                }
+                                c.resume(with: result.map { $0.version }.mapError { $0 as Error })
+                            }
                         }
                     }
                 }
             }
         } onCancel: {
             cancelled.raise()
-            self.queue.async { request.cancel() }
+            self.dataQueue.async { request.cancel() }
         }
     }
 
@@ -459,6 +464,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
                 switch result {
                 case .success(let r):
                     self.endpoint = GatewayEndpoint(host: "127.0.0.1", port: r.port, fingerprint: endpoint.fingerprint)
+                    self.controlAttempt = ConnectAttemptDeadline()
                     self.openControl(self.endpoint!, g)
                 case .failure(let error): self.controlDown(.network(error.localizedDescription))
                 }
@@ -488,7 +494,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         let conn = opened.connection
         control = conn
         upSince = nil
-        lastInbound = Date()
+        lastInbound = MonotonicClock.now()
         controlBuffer = LineBuffer(max: 1 << 20)
         controlBuffer.append(opened.rest)
         let helloLimit = controlAttempt.limit(10)
@@ -500,7 +506,10 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + helloLimit, execute: helloDeadline)
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
         let owed = drops.report(Self.instant())
-        conn.send(content: ControlMessage.clientHello(version: version, lastDisconnect: owed), completion: .contentProcessed { _ in })
+        conn.send(content: ControlMessage.clientHello(version: version, lastDisconnect: owed), completion: .contentProcessed { [weak self] error in
+            guard let self, let error, g == self.generation, !self.stopped, self.control != nil else { return }
+            self.controlDown(.network(describe(error)), cause: .networkError)
+        })
         if let owed { dropAck = (sendPing(), owed.at) }
         conn.stateUpdateHandler = { [weak self] state in
             guard let self, g == self.generation else { return }
@@ -509,6 +518,10 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
             case .cancelled: self.controlDown(.network("与远程的控制连接已关闭"))
             default: break
             }
+        }
+        conn.viabilityUpdateHandler = { [weak self] viable in
+            guard let self, !viable, g == self.generation, !self.stopped, self.control != nil else { return }
+            self.probeNow(external: false)
         }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + Self.heartbeat, repeating: Self.heartbeat, leeway: .seconds(1))
@@ -525,7 +538,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
             guard let self, g == self.generation, self.control != nil else { return }
             if let data, !data.isEmpty {
-                self.lastInbound = Date()
+                self.lastInbound = MonotonicClock.now()
                 self.drops.alive(Self.instant())
                 self.controlBuffer.append(data)
             }
@@ -562,7 +575,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
             // must not be claimed by a later, unrelated failure.
             externalArm.healthy()
             if hello == nil {
-                upSince = Date()
+                upSince = MonotonicClock.now()
                 drops.connected(Self.instant())
                 // First hello of the new control: close only the streams that
                 // existed at the drop, and among those only the ones that have
@@ -604,7 +617,11 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     }
 
     private func send(_ line: Data) {
-        control?.send(content: line, completion: .contentProcessed { _ in })
+        let g = generation
+        control?.send(content: line, completion: .contentProcessed { [weak self] error in
+            guard let self, let error, g == self.generation, !self.stopped, self.control != nil else { return }
+            self.controlDown(.network(describe(error)), cause: .networkError)
+        })
     }
 
     @discardableResult
@@ -632,7 +649,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         for report in cadence.beat(wall: MonotonicClock.now(), awake: Self.awakeNow()) {
             NSLog("%@", HeartbeatCadence.line(report, label: reconnectCycle.label))
         }
-        if Date().timeIntervalSince(lastInbound) > Self.deadAfter {
+        if MonotonicClock.now() - lastInbound > Self.deadAfter {
             controlDown(.timeout("心跳超时：\(Int(Self.deadAfter)) 秒没有收到远程的消息"), cause: .heartbeatTimeout)
             return
         }
@@ -670,6 +687,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         dropAck = nil
         hello = nil
         helloWaiters.disconnected()
+        control?.viabilityUpdateHandler = nil
         control?.cancel()
         control = nil
         // Every idle stream belongs to the generation that just ended. Stop
@@ -698,7 +716,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         dropControl()
         guard !stopped else { return }
         // A link that stayed up for a while starts a new recovery cycle.
-        if let wasUp, Date().timeIntervalSince(wasUp) > 30 { reconnectCycle.resetAfterStableLink() }
+        if let wasUp, MonotonicClock.now() - wasUp > 30 { reconnectCycle.resetAfterStableLink() }
         let message = error.localizedDescription
         let failure = reconnectCycle.recordFailure()
         if failure.exhausted {
@@ -1134,6 +1152,7 @@ final class SocksHandshake: @unchecked Sendable {
     private var buffer = Data()
     private var greeted = false
     private var finished = false
+    private var timeoutWork: DispatchWorkItem?
 
     init(_ conn: NWConnection, queue: DispatchQueue, done: @escaping (Socks5.Request, Data) -> Void) {
         self.conn = conn
@@ -1146,8 +1165,15 @@ final class SocksHandshake: @unchecked Sendable {
     }
 
     private func begin() {
-        queue.asyncAfter(deadline: .now() + 10) { [self] in fail(Data()) }
+        let work = DispatchWorkItem { [weak self] in self?.fail(Data()) }
+        timeoutWork = work
+        queue.asyncAfter(deadline: .now() + 10, execute: work)
         read()
+    }
+
+    private func cancelTimeout() {
+        timeoutWork?.cancel()
+        timeoutWork = nil
     }
 
     private func read() {
@@ -1177,6 +1203,7 @@ final class SocksHandshake: @unchecked Sendable {
         case .invalid(let answer): fail(answer)
         case .done(let request, let consumed):
             finished = true
+            cancelTimeout()
             done(request, Data(buffer.dropFirst(consumed)))
         }
     }
@@ -1184,6 +1211,7 @@ final class SocksHandshake: @unchecked Sendable {
     private func fail(_ answer: Data) {
         guard !finished else { return }
         finished = true
+        cancelTimeout()
         if answer.isEmpty {
             conn.cancel()
         } else {

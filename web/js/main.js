@@ -590,9 +590,15 @@ async function offerOtherMacLayout(id, my) {
 }
 
 function relayoutWorkspace(id, contexts, ctx) {
+  if (!id || id !== app.wsId) return false;
   app.ui.contexts = contexts;
   if (contextExists(app.ws, ctx)) app.ui.ctx = ctx;
-  return retryWorkspaceTerminals(id, { manual: true });
+  if (term.workspaceStatus() === 'ready' && term.showWorkspace([...app.terms.values()], { save: true, prune: true })) {
+    if (app.ui.ctx && contextExists(app.ws, app.ui.ctx)) switchContext(app.ui.ctx, { force: true, passive: true });
+    else { term.showContext(null); sidebar.render(); }
+    return true;
+  }
+  return retryWorkspaceTerminals(id, { manual: true, keep: false });
 }
 
 function takeOtherMacLayout(ref, offer) {
@@ -613,14 +619,14 @@ function takeOtherMacLayout(ref, offer) {
   });
 }
 
-function retryWorkspaceTerminals(id = app.wsId, { manual = true } = {}) {
+function retryWorkspaceTerminals(id = app.wsId, { manual = true, keep = true } = {}) {
   if (!id || id !== app.wsId) return false;
   if (term.workspaceStatus() === 'loading') return false; // one request sequence at a time
   if (app.wsId) saveUiNow(); // keep the latest local layout before re-reading the list
   const cycle = terminalCycleFor(id, manual);
   if (!manual && cycle.isExhausted) return false;
   const my = ++wsSeq;
-  void loadWorkspaceTerminals(id, my, { resetCycle: manual, keep: true });
+  void loadWorkspaceTerminals(id, my, { resetCycle: manual, keep });
   return true;
 }
 

@@ -54,17 +54,18 @@ var osHostname = os.Hostname
 
 // Options configure a Gateway.
 type Options struct {
-	afterVerify  func() // test hook: runs between Verify and tagging the stream
-	afterClaim   func() // test hook: runs after an attach claimed its pending entry
-	Listen       string // <host>:<port>; DefaultListen when empty
-	Dir          string // cert.pem, key.pem, devices.json
-	API          string // loomd's HTTP address, e.g. 127.0.0.1:3430
-	Token        string // loomd's HTTP token, returned by the token op
-	Version      string
-	Commit       string
-	Build        int      // monotonic build number, 0 for development builds
-	PTYD         int      // ptyd protocol version
-	Capabilities []string // extra capabilities announced on control
+	afterVerify      func() // test hook: runs between Verify and tagging the stream
+	afterClaim       func() // test hook: runs after an attach claimed its pending entry
+	beforeControlAck func() // test hook: runs after registering a control session and before writing ok/hello
+	Listen           string // <host>:<port>; DefaultListen when empty
+	Dir              string // cert.pem, key.pem, devices.json
+	API              string // loomd's HTTP address, e.g. 127.0.0.1:3430
+	Token            string // loomd's HTTP token, returned by the token op
+	Version          string
+	Commit           string
+	Build            int      // monotonic build number, 0 for development builds
+	PTYD             int      // ptyd protocol version
+	Capabilities     []string // extra capabilities announced on control
 	// Upgrade installs into InstallRoot/<version>-<sha8>/loomd and points
 	// Link at it; Restart then runs with the new binary's path.
 	InstallRoot string

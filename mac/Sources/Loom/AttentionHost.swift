@@ -111,7 +111,8 @@ final class AttentionHost {
         let current = client.events()
         socket = current
         current.resume()
-        ping = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+        ping?.invalidate()
+        let timer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
             current.sendPing { [weak self] error in
                 Task { @MainActor in
                     guard let self, gen == self.generation else { return }
@@ -123,7 +124,9 @@ final class AttentionHost {
                 }
             }
         }
+        ping = timer
         ping?.tolerance = 1.5 // MAC-12: 10 % of the interval
+        RunLoop.main.add(timer, forMode: .common)
         do {
             try await reload(gen)
             while !Task.isCancelled, gen == generation {

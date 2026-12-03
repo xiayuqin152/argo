@@ -68,13 +68,27 @@ type taskRowCheck struct {
 }
 
 // taskIndex keeps parsed task records between requests; a record is read
-// again only when its meta.json changed (inode, size, mtime). A record that
-// ended more than recentTasks ago is neither stat'ed nor returned again, and
-// whether a task belongs to a workspace is cached per directory (BG1-19).
+// again only when its meta.json changed (inode, size, mtime). Once a record
+// satisfies old(meta, now), its full TaskMeta is evicted into oldIDs so old
+// history neither consumes permanent heap nor gets stat'ed again, and whether
+// a task belongs to a workspace is cached per directory (BG1-19).
 type taskIndex struct {
-	mu    sync.Mutex
-	known map[string]taskEntry
-	where map[taskWhereKey]bool // workspace roots + task directories → inside
+	mu         sync.Mutex
+	dir        string
+	dirStamp   taskDirStamp
+	dirValid   bool
+	dirGen     uint64
+	known      map[string]taskEntry  // active / recent (!old) readable tasks
+	oldIDs     map[string]struct{}   // ended tasks older than recentTasks (full TaskMeta evicted)
+	pendingIDs map[string]struct{}   // mid-creation or broken task IDs to re-stat even without ReadDir
+	where      map[taskWhereKey]bool // workspace roots + task directories → inside
+}
+
+type taskDirStamp struct {
+	ino  uint64
+	size int64
+	mod  int64
+	mode os.FileMode
 }
 
 type taskMetaStamp struct {
@@ -98,6 +112,10 @@ type taskEntry struct {
 // sidebar's window, web/js/bgtasks-model.js RECENT_MS).
 const recentTasks = 24 * time.Hour
 
+// taskListDirMtimeGuard prevents skipping os.ReadDir while TasksDir's mtime
+// could still sit inside the same filesystem timestamp granularity tick.
+const taskListDirMtimeGuard = 2 * time.Second
+
 // old reports a task that ended longer than recentTasks ago.
 func old(t providers.TaskMeta, now time.Time) bool {
 	// A lead-less task waiting on the user's answer stays until it is
@@ -112,6 +130,14 @@ func old(t providers.TaskMeta, now time.Time) bool {
 	return now.Sub(end) > recentTasks
 }
 
+func taskDirStampOf(info os.FileInfo) taskDirStamp {
+	st := taskDirStamp{size: info.Size(), mod: info.ModTime().UnixNano(), mode: info.Mode()}
+	if sys, ok := info.Sys().(*syscall.Stat_t); ok && sys != nil {
+		st.ino = uint64(sys.Ino)
+	}
+	return st
+}
+
 // list returns the readable task records that are running or ended within
 // recentTasks, and the ones that could not be read.
 func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
@@ -119,32 +145,110 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	entries, err := os.ReadDir(dir)
+	dirInfo, err := os.Stat(dir)
 	if errors.Is(err, os.ErrNotExist) {
+		x.mu.Lock()
+		if x.dir == dir {
+			clear(x.known)
+			clear(x.oldIDs)
+			clear(x.pendingIDs)
+			x.dirValid = false
+			x.dirGen++
+		}
+		x.mu.Unlock()
 		return nil, nil, nil
 	}
 	if err != nil {
 		return nil, nil, err
 	}
+	curDirStamp := taskDirStampOf(dirInfo)
+	now := time.Now()
+	outsideGranularity := now.Sub(dirInfo.ModTime()) >= taskListDirMtimeGuard
+
 	x.mu.Lock()
+	if x.dir != dir {
+		x.dir = dir
+		x.dirValid = false
+		x.dirGen++
+		clear(x.known)
+		clear(x.oldIDs)
+		clear(x.pendingIDs)
+	}
+	startGen := x.dirGen
+	needReadDir := !x.dirValid || x.dirStamp != curDirStamp || !outsideGranularity
 	snapshot := make(map[string]taskEntry, len(x.known))
 	for id, entry := range x.known {
 		snapshot[id] = entry
 	}
+	pendingSnap := make([]string, 0, len(x.pendingIDs))
+	for id := range x.pendingIDs {
+		pendingSnap = append(pendingSnap, id)
+	}
+	var oldSnap map[string]struct{}
+	if needReadDir {
+		oldSnap = make(map[string]struct{}, len(x.oldIDs))
+		for id := range x.oldIDs {
+			oldSnap[id] = struct{}{}
+		}
+	}
 	x.mu.Unlock()
 
-	now := time.Now()
-	seen := make(map[string]struct{}, len(entries))
+	var allPresent map[string]struct{}
+	var toCheck []string
+	if needReadDir {
+		entries, err := readTaskDir(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			x.mu.Lock()
+			if x.dir == dir {
+				clear(x.known)
+				clear(x.oldIDs)
+				clear(x.pendingIDs)
+				x.dirValid = false
+				x.dirGen++
+			}
+			x.mu.Unlock()
+			return nil, nil, nil
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		allPresent = make(map[string]struct{}, len(entries))
+		toCheck = make([]string, 0, len(snapshot)+len(pendingSnap)+8)
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			id := e.Name()
+			allPresent[id] = struct{}{}
+			if _, isOld := oldSnap[id]; isOld {
+				continue // finished long ago: full TaskMeta already evicted, not stat'ed
+			}
+			toCheck = append(toCheck, id)
+		}
+	} else {
+		toCheck = make([]string, 0, len(snapshot)+len(pendingSnap))
+		for id := range snapshot {
+			toCheck = append(toCheck, id)
+		}
+		for _, id := range pendingSnap {
+			if _, ok := snapshot[id]; !ok {
+				toCheck = append(toCheck, id)
+			}
+		}
+	}
+
 	var updated map[string]taskEntry
+	var newlyOld map[string]struct{}
+	var stillPending map[string]struct{}
+	var resolvedPending map[string]struct{}
 	var out []providers.TaskMeta
 	var broken []string
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		id := e.Name()
+	for _, id := range toCheck {
 		if entry, ok := snapshot[id]; ok && old(entry.meta, now) {
-			seen[id] = struct{}{} // finished long ago: not read, not listed
+			if newlyOld == nil {
+				newlyOld = map[string]struct{}{}
+			}
+			newlyOld[id] = struct{}{}
 			continue
 		}
 		path, err := providers.TaskFile(id, "meta.json")
@@ -153,7 +257,11 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 		}
 		info, err := statTaskMeta(path)
 		if err != nil {
-			continue // being created
+			if stillPending == nil {
+				stillPending = map[string]struct{}{}
+			}
+			stillPending[id] = struct{}{}
+			continue // being created or temporarily unreadable
 		}
 		stamp := taskMetaStamp{size: info.Size(), mod: info.ModTime().UnixNano()}
 		if sys, ok := info.Sys().(*syscall.Stat_t); ok && sys != nil {
@@ -164,29 +272,90 @@ func (x *taskIndex) list() ([]providers.TaskMeta, []string, error) {
 			meta, err := providers.ReadTask(id)
 			if err != nil {
 				broken = append(broken, id)
+				if stillPending == nil {
+					stillPending = map[string]struct{}{}
+				}
+				stillPending[id] = struct{}{}
 				continue
 			}
 			entry = taskEntry{stamp: stamp, meta: meta}
+			if old(entry.meta, now) {
+				if newlyOld == nil {
+					newlyOld = map[string]struct{}{}
+				}
+				newlyOld[id] = struct{}{}
+				continue
+			}
 			if updated == nil {
 				updated = map[string]taskEntry{}
 			}
 			updated[id] = entry
+		} else if old(entry.meta, now) {
+			if newlyOld == nil {
+				newlyOld = map[string]struct{}{}
+			}
+			newlyOld[id] = struct{}{}
+			continue
 		}
-		seen[id] = struct{}{}
-		if !old(entry.meta, now) {
-			out = append(out, entry.meta)
+		if resolvedPending == nil {
+			resolvedPending = map[string]struct{}{}
 		}
+		resolvedPending[id] = struct{}{}
+		out = append(out, entry.meta)
 	}
+
 	x.mu.Lock()
-	if x.known == nil && len(updated) > 0 {
-		x.known = make(map[string]taskEntry, len(seen))
-	}
-	for id, entry := range updated {
-		x.known[id] = entry
-	}
-	for id := range x.known {
-		if _, ok := seen[id]; !ok {
+	if x.dir == dir {
+		if x.known == nil && len(updated) > 0 {
+			x.known = make(map[string]taskEntry, len(updated))
+		}
+		if x.oldIDs == nil && len(newlyOld) > 0 {
+			x.oldIDs = make(map[string]struct{}, len(newlyOld))
+		}
+		if x.pendingIDs == nil && len(stillPending) > 0 {
+			x.pendingIDs = make(map[string]struct{}, len(stillPending))
+		}
+		for id, entry := range updated {
+			x.known[id] = entry
+			delete(x.oldIDs, id)
+			delete(x.pendingIDs, id)
+		}
+		for id := range newlyOld {
+			x.oldIDs[id] = struct{}{}
 			delete(x.known, id)
+			delete(x.pendingIDs, id)
+		}
+		for id := range stillPending {
+			x.pendingIDs[id] = struct{}{}
+			delete(x.known, id)
+		}
+		for id := range resolvedPending {
+			delete(x.pendingIDs, id)
+		}
+		if needReadDir && x.dirGen == startGen {
+			for id := range x.known {
+				if _, ok := allPresent[id]; !ok {
+					delete(x.known, id)
+				}
+			}
+			for id := range x.oldIDs {
+				if _, ok := allPresent[id]; !ok {
+					delete(x.oldIDs, id)
+				}
+			}
+			for id := range x.pendingIDs {
+				if _, ok := allPresent[id]; !ok {
+					delete(x.pendingIDs, id)
+				}
+			}
+			if outsideGranularity {
+				x.dirStamp = curDirStamp
+				x.dirValid = true
+			} else {
+				x.dirStamp = taskDirStamp{}
+				x.dirValid = false
+			}
+			x.dirGen++
 		}
 	}
 	x.mu.Unlock()
@@ -227,6 +396,10 @@ func (x *taskIndex) inWorkspaceWithKey(ws workspace.Workspace, wsKey string, t p
 // statTaskMeta is os.Stat of a task's meta.json; a variable so a test can
 // count the reads.
 var statTaskMeta = os.Stat
+
+// readTaskDir is os.ReadDir of TasksDir; a variable so a test can verify
+// unchanged directories skip ReadDir.
+var readTaskDir = os.ReadDir
 
 // taskLocation resolves a task directory against a workspace's roots; a
 // variable so a test can count the resolutions.

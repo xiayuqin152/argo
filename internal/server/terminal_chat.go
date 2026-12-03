@@ -223,7 +223,11 @@ func (s *Server) chatSource(id string) (terminalAgentIdentity, string, error) {
 		origin = managedOrigin(m)
 		b := providers.BindExplicit(m)
 		if b.SessionID == origin.Session {
-			path = b.Transcript
+			if origin.Engine == "claude" {
+				path = providers.ClaudeRunTranscript(m)
+			} else {
+				path = b.Transcript
+			}
 		}
 		if path == "" {
 			files := usagestats.SessionTranscripts(origin.Engine, providers.NativeHome(m), m.CWD, origin.Session)

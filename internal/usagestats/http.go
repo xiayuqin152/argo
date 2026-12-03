@@ -175,7 +175,9 @@ func savePricing(currency string, prices map[string]Price) error {
 }
 
 func (s *Service) handleUpstreamGate(w http.ResponseWriter, r *http.Request) {
-	s.EnsureFresh(r.Context())
+	if !s.ensureFreshHTTP(r.Context()) {
+		return
+	}
 	gate, err := s.Gate()
 	if err != nil {
 		apierr.Write(w, http.StatusInternalServerError, err)
@@ -193,7 +195,9 @@ func (s *Service) handleUpstream(w http.ResponseWriter, r *http.Request) {
 	if s.opts.ObserveTZ != nil {
 		s.opts.ObserveTZ(r.URL.Query().Get("tz"))
 	}
-	s.EnsureFresh(r.Context())
+	if !s.ensureFreshHTTP(r.Context()) {
+		return
+	}
 	if r.URL.Query().Get("refresh") == "1" {
 		s.Refresh()
 	}
@@ -214,7 +218,9 @@ func (s *Service) handleSummary(w http.ResponseWriter, r *http.Request) {
 	// periodic transcript walk). After an idle period this waits for one
 	// incremental scan so the first response is current (F10); if a scan is
 	// already running the page re-reads as soon as Summary says scanning.
-	s.EnsureFresh(r.Context())
+	if !s.ensureFreshHTTP(r.Context()) {
+		return
+	}
 	if r.URL.Query().Get("refresh") == "1" {
 		s.Refresh()
 	}

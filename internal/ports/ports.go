@@ -97,8 +97,12 @@ func Scan(terminals []Terminal, withUnowned bool) (Result, error) {
 	candidates := map[int]bool{}
 	scoped := map[int]Terminal{} // pid -> the terminal whose scope it is in
 	listLoose := withUnowned && scopeUnavailable() != ""
+	var tree procid.TreeSnapshot
+	if len(shells) > 0 || listLoose {
+		tree = procid.TakeTreeSnapshot()
+	}
 	for pid, t := range shells {
-		for _, p := range procid.Tree(pid) {
+		for _, p := range tree.Tree(pid) {
 			candidates[p] = true
 		}
 		unit, members, err := scopeMembers(pid)
@@ -127,7 +131,7 @@ func Scan(terminals []Terminal, withUnowned bool) (Result, error) {
 		if s, ok := stats[pid]; ok {
 			return s, s.PID > 0
 		}
-		s, ok := procid.Stat(pid)
+		s, ok := procid.StatMeta(pid)
 		if !ok || s.UID != uint32(os.Getuid()) {
 			stats[pid] = procid.Info{}
 			return procid.Info{}, false
@@ -138,7 +142,7 @@ func Scan(terminals []Terminal, withUnowned bool) (Result, error) {
 	var loose []Unowned
 	self := map[int]bool{}
 	if listLoose {
-		for _, p := range procid.Tree(selfPID()) {
+		for _, p := range tree.Tree(selfPID()) {
 			self[p] = true
 		}
 	}

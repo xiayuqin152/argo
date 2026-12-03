@@ -179,3 +179,79 @@ public enum BrowserDarkFetchPolicy {
         return mime.isEmpty || mime.hasPrefix("text/") || mime.hasSuffix("+xml")
     }
 }
+
+/// Bounded in-memory cache for cross-origin Dark Reader resources, enforcing
+/// both an entry count limit and a total encoded byte cap so large CDN assets
+/// cannot grow memory unboundedly.
+public struct BrowserDarkFetchCache<Value> {
+    public static var defaultTTL: UInt64 { 60_000_000_000 }
+    public static var defaultMaxEntries: Int { 64 }
+    public static var defaultMaxBytes: Int { 32 * 1024 * 1024 }
+
+    private struct Entry {
+        let value: Value
+        let byteCount: Int
+        let expiresAt: UInt64
+    }
+
+    public let ttl: UInt64
+    public let maxEntries: Int
+    public let maxBytes: Int
+    private var entries: [String: Entry] = [:]
+    public private(set) var totalBytes: Int = 0
+
+    public init(ttl: UInt64 = BrowserDarkFetchCache.defaultTTL,
+                maxEntries: Int = BrowserDarkFetchCache.defaultMaxEntries,
+                maxBytes: Int = BrowserDarkFetchCache.defaultMaxBytes) {
+        self.ttl = ttl
+        self.maxEntries = max(1, maxEntries)
+        self.maxBytes = max(1, maxBytes)
+    }
+
+    public var count: Int { entries.count }
+
+    public mutating func get(_ key: String, now: UInt64) -> Value? {
+        guard let entry = entries[key] else { return nil }
+        guard entry.expiresAt > now else {
+            entries.removeValue(forKey: key)
+            totalBytes -= entry.byteCount
+            return nil
+        }
+        return entry.value
+    }
+
+    public mutating func store(_ key: String, value: Value, byteCount: Int, now: UInt64) {
+        let size = max(0, byteCount)
+        if let existing = entries.removeValue(forKey: key) {
+            totalBytes -= existing.byteCount
+        }
+        pruneExpired(now: now)
+        guard size <= maxBytes else { return }
+        while entries.count >= maxEntries || totalBytes + size > maxBytes {
+            guard let oldest = entries.min(by: {
+                if $0.value.expiresAt != $1.value.expiresAt { return $0.value.expiresAt < $1.value.expiresAt }
+                return $0.key < $1.key
+            })?.key, let removed = entries.removeValue(forKey: oldest) else {
+                break
+            }
+            totalBytes -= removed.byteCount
+        }
+        let (expiresAt, overflow) = now.addingReportingOverflow(ttl)
+        entries[key] = Entry(value: value, byteCount: size, expiresAt: overflow ? .max : expiresAt)
+        totalBytes += size
+    }
+
+    public mutating func removeAll() {
+        entries.removeAll()
+        totalBytes = 0
+    }
+
+    private mutating func pruneExpired(now: UInt64) {
+        let expiredKeys = entries.compactMap { $0.value.expiresAt <= now ? $0.key : nil }
+        for key in expiredKeys {
+            if let removed = entries.removeValue(forKey: key) {
+                totalBytes -= removed.byteCount
+            }
+        }
+    }
+}

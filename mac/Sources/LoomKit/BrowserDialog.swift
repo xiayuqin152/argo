@@ -89,6 +89,13 @@ public struct BrowserTabActors: Sendable {
         guard let end = agentEnd[tab], now >= end else { return false }
         return now - end <= Self.agentGrace
     }
+
+    /// True when an Agent command is running on `tab` or started at or after `since`.
+    public func agentActed(_ tab: String, since: UInt64) -> Bool {
+        if running[tab] != nil { return true }
+        if let start = agentStart[tab], start >= since { return true }
+        return false
+    }
 }
 
 /// Who answers a page dialog (and gets a chooser or download). The Agent does

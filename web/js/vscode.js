@@ -262,11 +262,12 @@ function markHidden(f) { if (f.hiddenAt == null) f.hiddenAt = Date.now(); }
 
 // E-09: loom-bridge reports a file whose disk copy changed under unsaved
 // edits (and when that is over); only the frame owning that connection keeps it.
-onBridge('conflict', (m) => {
+onBridge('conflict', (m, meta) => {
   if (typeof m.path !== 'string' || typeof m.window !== 'string') return;
+  const hostID = meta?.hostID || activeHostID();
   let updated = false;
   for (const f of frames.values()) {
-    if (f.window !== m.window || f.ctx !== m.context) continue;
+    if (f.hostID !== hostID || (meta?.wsId && f.ws !== meta.wsId) || f.window !== m.window || f.ctx !== m.context) continue;
     f.conflicts ||= new Set();
     if (m.on) {
       if (!f.conflicts.has(m.path)) { f.conflicts.add(m.path); updated = true; }
@@ -282,10 +283,11 @@ onBridge('conflict', (m) => {
 // Code shows 「无法重新连接」). Reload the shown one now and the hidden ones
 // when they are shown; E-01 reopens the same workspace, and VS Code restores
 // its editors and unsaved buffers from browser storage.
-onBridge('vscodeServer', (m) => {
+onBridge('vscodeServer', (m, meta) => {
   if (typeof m.server !== 'string' || !m.server) return;
+  const hostID = meta?.hostID || activeHostID();
   for (const [key, f] of frames) {
-    if (!isLive(f) || f.server === m.server) continue;
+    if (f.hostID !== hostID || !isLive(f) || f.server === m.server) continue;
     if (!f.server) { f.server = m.server; continue; } // opened before the server ran: this is the one it loaded from
     f.stale = true;
     if (key === shown && !f.wrap.hidden) { evict(key); show(); }
@@ -403,21 +405,71 @@ function noticeBar(text, actionLabel, action) {
 
 async function reloadHost(hostID) {
   const items = [...frames].filter(([, f]) => f.hostID === hostID);
-  for (const [key, f] of items) {
-    if (frames.get(key) !== f) continue;
-    if (f.url) {
-      let closed = false;
-      try { closed = await closeWindow(f); }
-      catch (e) { toast('无法重新加载编辑器：' + e.message, 'err'); return; }
-      if (!closed) { toast('编辑器还有未保存内容或关闭被取消，已保留窗口', 'warn'); return; }
+  const keys = items.map(([key]) => key);
+  if (keys.some((key) => closing.has(key))) return false;
+  const isShownFrame = (f) => frames.get(shown) === f && f.hostID === activeHostID() && app.wsId === f.ws && !f.wrap.hidden;
+  const bgItems = items.filter(([, f]) => !isShownFrame(f));
+  const shownItems = items.filter(([, f]) => isShownFrame(f));
+  for (const key of keys) closing.add(key);
+  renderBar();
+  try {
+    // Phase 1: read-only status preflight on presented background frames so a
+    // dirty/unreachable background tab or cancelled Save prompt never wipes
+    // open editor tabs in other background workbenches.
+    for (const [key, f] of bgItems) {
+      if (frames.get(key) !== f || !f.url || !f.presented) continue;
+      let clean = false;
+      try { clean = await preflightBackgroundClose(f); }
+      catch (e) { toast('无法重新加载编辑器：' + e.message, 'err'); return false; }
+      if (!clean) { toast('编辑器还有未保存内容或关闭被取消，已保留窗口', 'warn'); return false; }
     }
-    evict(key);
+    const closedFrames = new Set();
+    // Phase 2: close shown frame first (may prompt Save / Don't Save / Cancel).
+    for (const [key, f] of shownItems) {
+      if (frames.get(key) !== f) continue;
+      if (f.url && f.presented) {
+        let closed = false;
+        try { closed = await closeWindow(f, { background: false, hostScoped: true }); }
+        catch (e) { toast('无法重新加载编辑器：' + e.message, 'err'); return false; }
+        if (!closed) { toast('编辑器还有未保存内容或关闭被取消，已保留窗口', 'warn'); return false; }
+        closedFrames.add(f);
+      }
+    }
+    // Phase 3: close presented background frames, verify no concurrent frame
+    // opened/presented on hostID during awaits, and evict atomically.
+    const toEvict = [...shownItems];
+    for (const [key, f] of bgItems) {
+      if (frames.get(key) !== f) continue;
+      if (f.url && f.presented) {
+        let closed = false;
+        try { closed = await closeWindow(f, { background: true, hostScoped: true }); }
+        catch (e) { toast('无法重新加载编辑器：' + e.message, 'err'); return false; }
+        if (!closed) { toast('编辑器还有未保存内容或关闭被取消，已保留窗口', 'warn'); return false; }
+        closedFrames.add(f);
+      }
+      toEvict.push([key, f]);
+    }
+    const planned = new Map(toEvict);
+    for (const [key, f] of frames) {
+      if (f.hostID !== hostID) continue;
+      if (planned.get(key) !== f || (f.presented && !closedFrames.has(f))) {
+        toast('编辑器状态已变化，已取消重新加载并保留窗口', 'warn');
+        return false;
+      }
+    }
+    for (const [key, f] of toEvict) {
+      if (frames.get(key) === f) evict(key);
+    }
+    sessions.forget(hostID);
+    clearRenew(hostID);
+    dismissed.delete(hostID);
+    changed();
+    if (hostID === activeHostID()) await show();
+    return true;
+  } finally {
+    for (const key of keys) closing.delete(key);
+    renderBar();
   }
-  sessions.forget(hostID);
-  clearRenew(hostID);
-  dismissed.delete(hostID);
-  changed();
-  if (hostID === activeHostID()) await show();
 }
 
 function setNotice(f, kind, text, actionLabel, action) {
@@ -985,15 +1037,33 @@ export function focus() { const f = frames.get(shown); f?.iframe.focus(); return
 // closes every editor itself, and only "closed with nothing unsaved" lets
 // the frame go. The shown frame may ask the user (Save / Don't Save); a
 // background one gives up on anything unsaved instead of asking unseen.
-async function closeWindow(f, { background = false } = {}) {
-  if (!f.url) return !background; // closeTab: no workbench loaded yet; background: unknown
-  const window = background ? f.window : expectedWindowID(f.ctx);
+async function preflightBackgroundClose(f) {
+  if (!f.url || !f.presented) return true;
+  const canQueryScope = f.hostID === activeHostID() && app.wsId === f.ws && !!f.scope;
+  const window = f.window || (canQueryScope ? connectionForScope(f.ctx, f.scope, f.roots, f.since, f.host)?.window : null);
+  if (!window) return false;
+  const identity = { ws: f.ws, context: f.ctx, window, folders: f.roots };
+  const still = () => frames.get(frameKeyFor(f)) === f && (frames.get(shown) !== f || f.wrap.hidden);
+  const status = await apiFor(f.hostID).editorWindow({ ...identity, action: 'status' });
+  return still() && status.dirty === 0;
+}
+async function closeWindow(f, { background = false, hostScoped = false } = {}) {
+  if (f.failed && !f.presented) return true; // failed before presentation: never held user edits
+  if (!f.url || !f.presented) return !background || hostScoped; // closeTab/reload/reloadHost: never presented; makeRoom background: keep active opens
+  const canQueryScope = f.hostID === activeHostID() && app.wsId === f.ws && !!f.scope;
+  const window = background
+    ? (f.window || (canQueryScope ? connectionForScope(f.ctx, f.scope, f.roots, f.since, f.host)?.window : null))
+    : expectedWindowID(f.ctx);
   if (!window) {
     if (background) return false;
     throw new Error('编辑器连接未就绪，未保存内容保留，请连接后重试');
   }
   const identity = { ws: f.ws, context: f.ctx, window, folders: f.roots };
-  const still = () => f.hostID === activeHostID() && app.wsId === f.ws && (frames.get(shown) === f) !== background;
+  const still = () => {
+    if (frames.get(frameKeyFor(f)) !== f) return false;
+    if (hostScoped && background) return frames.get(shown) !== f || f.wrap.hidden;
+    return f.hostID === activeHostID() && app.wsId === f.ws && (frames.get(shown) === f) !== background;
+  };
   const status = await apiFor(f.hostID).editorWindow({ ...identity, action: 'status' });
   if (!still() || background && status.dirty !== 0) return false;
   if (status.dirty) focus();
@@ -1065,6 +1135,12 @@ function exitReview(f) {
   reviewPending.set(f.token, { requestId, finish, frame: f }); renderBar();
   sendToCode({ type: 'reviewExit', context: f.ctx, requestId }, ok => { if (!ok) finish('编辑器未连接'); });
 }
-onBridge('reviewExit', m => {
-  for (const p of reviewPending.values()) if (p.requestId === m.requestId && p.frame.ctx === m.context) { p.finish(m.error); break; }
+onBridge('reviewExit', (m, meta) => {
+  const hostID = meta?.hostID || activeHostID();
+  for (const p of reviewPending.values()) {
+    if (p.requestId === m.requestId && p.frame.hostID === hostID && (!meta?.wsId || p.frame.ws === meta.wsId) && p.frame.ctx === m.context) {
+      p.finish(m.error);
+      break;
+    }
+  }
 });
