@@ -228,6 +228,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var sleepCovers: [String: BrowserSnapshotView] = [:]
     private let sleepSettings = BrowserSleepSettings()
     private let darkMode = BrowserDarkModeController()
+    private let externalApps = BrowserExternalAppStore()
+    private var externalAppDeduper = BrowserExternalAppDeduper()
     private var lastHostPushed: HostPushKey?
     private var lastSleepingPushed: (ws: String, ids: [String])?
 
@@ -495,12 +497,14 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             // Required dev-machine egress has no valid reserved SOCKS port.
             // Do not invent a fallback port and do not navigate directly.
             egressViaDevMachine = true
+            darkMode.configureNetwork(socksPort: nil, remote: hostIsRemote, viaDevMachine: true)
             networkSetupError = "浏览器要求经远程 SOCKS 出网，但本地保留端口不可用；网页导航已暂停。请重新连接或检查远程 gateway。"
             if report { reportNetworkSetupError() }
             return
         }
         networkSetupError = nil
         egressViaDevMachine = socksPort > 0
+        darkMode.configureNetwork(socksPort: socksPort, remote: hostIsRemote, viaDevMachine: egressViaDevMachine)
         if socksPort > 0, let port = NWEndpoint.Port(rawValue: UInt16(socksPort)) {
             store.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: .hostPort(host: "127.0.0.1", port: port))]
         } else {
@@ -546,6 +550,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         cancelGroupCloses()
         stopDemo()
         closed = true
+        darkMode.shutdown()
         addressHistory.flushSync()
         KeepAwakeCenter.shared.control(.browser, active: false, owner: self)
         _ = grantPrompts.removeAll()
@@ -2404,6 +2409,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         guard loopbackRefusalMessage(for: url) == nil else { return nil }
         let pid = "p\(provisionalSeq)"; provisionalSeq += 1
         let view = makeView(tabID: pid, configuration: configuration)
+        view.openerTabID = opener
         provisional[pid] = view
         if configuration == nil {
             view.loaded = true
@@ -2905,10 +2911,77 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             }
             return .allow
         }
-        if action.navigationType == .linkActivated, !["file", "javascript"].contains(scheme) {
+        handleExternalAppScheme(url: url, in: webView, sourceFrameURL: action.sourceFrame.request.url)
+        return .cancel
+    }
+
+    /// Hand off a custom URL scheme (`feishu://`, `lark://`, `zoommtg://`, ...)
+    /// to macOS after confirming the page is user-visible, user-initiated, and
+    /// handled by an installed local Mac app. Runs outside WebKit's navigation
+    /// policy continuation so showing the confirmation sheet never stalls loads.
+    private func handleExternalAppScheme(url: URL, in webView: WKWebView, sourceFrameURL: URL?) {
+        guard !closed, BrowserExternalAppPolicy.canOpenExternalScheme(url),
+              let view = webView as? LoomBrowserView else { return }
+        let activeView: LoomBrowserView
+        if !view.parked && view.window != nil {
+            activeView = view
+        } else if provisional[view.tabID] === view,
+                  let openerID = view.openerTabID,
+                  let openerView = views[openerID],
+                  !openerView.parked && openerView.window != nil {
+            activeView = openerView
+        } else {
+            return
+        }
+        let actorTabID = activeView.tabID
+        let isAgentTab = catalog.tab(actorTabID)?.isAgent ?? false
+        let now = DispatchTime.now().uptimeNanoseconds
+        let openerUserInitiated = view.openerTabID.map { !actors.agentRecent(actorTabID, now: now) && actors.userLast($0) } ?? false
+        guard openerUserInitiated || BrowserExternalAppPolicy.isUserInitiated(agentTab: isAgentTab, actors: actors,
+                                                                              tab: actorTabID, now: now) else { return }
+        guard let appURL = NSWorkspace.shared.urlForApplication(toOpen: url),
+              appURL.standardizedFileURL != Bundle.main.bundleURL.standardizedFileURL else { return }
+        let urlString = url.absoluteString
+        guard externalAppDeduper.begin(tab: actorTabID, url: urlString, now: now) else { return }
+        let scheme = url.scheme?.lowercased() ?? ""
+        let originHost = BrowserExternalAppPolicy.originHost(pageURL: activeView.url ?? view.url,
+                                                             sourceFrameURL: sourceFrameURL)
+        if externalApps.isAllowed(originHost: originHost, scheme: scheme) {
+            NSWorkspace.shared.open(url)
+            externalAppDeduper.end(tab: actorTabID, url: urlString, now: DispatchTime.now().uptimeNanoseconds)
+            return
+        }
+        guard let window = activeView.window ?? page.window else {
+            externalAppDeduper.end(tab: actorTabID, url: urlString, now: DispatchTime.now().uptimeNanoseconds)
+            return
+        }
+        let appName = FileManager.default.displayName(atPath: appURL.path)
+        Task { @MainActor [weak self, weak activeView, weak window] in
+            guard let self else { return }
+            defer {
+                self.externalAppDeduper.end(tab: actorTabID, url: urlString,
+                                            now: DispatchTime.now().uptimeNanoseconds)
+            }
+            guard !self.closed, let window else { return }
+            activeView?.modals += 1
+            defer { activeView?.modals -= 1 }
+            let alert = NSAlert()
+            alert.messageText = "允许打开「\(appName)」吗？"
+            let hostLabel = originHost ?? "当前页面"
+            alert.informativeText = "\(hostLabel) 请求打开 Mac 上的「\(appName)」（\(scheme)://…）。"
+            alert.addButton(withTitle: "打开「\(appName)」")
+            alert.addButton(withTitle: "取消")
+            if let originHost {
+                alert.showsSuppressionButton = true
+                alert.suppressionButton?.title = "总是允许 \(originHost) 打开「\(appName)」"
+            }
+            let response = await self.presentNativeAlert(alert, on: window)
+            guard !self.closed, response == .alertFirstButtonReturn else { return }
+            if let originHost, alert.suppressionButton?.state == .on {
+                self.externalApps.allow(originHost: originHost, scheme: scheme)
+            }
             NSWorkspace.shared.open(url)
         }
-        return .cancel
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -3257,9 +3330,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard let opener = webView as? LoomBrowserView, let tab = catalog.tab(opener.tabID),
-              let url = action.request.url,
-              ["http", "https", "about"].contains(url.scheme?.lowercased() ?? "") else { return nil }
-        return adopterForPopup(configuration: configuration, opener: opener.tabID, ws: tab.ws, url: url)
+              let url = action.request.url, let scheme = url.scheme?.lowercased() else { return nil }
+        if ["http", "https", "about"].contains(scheme) {
+            return adopterForPopup(configuration: configuration, opener: opener.tabID, ws: tab.ws, url: url)
+        }
+        handleExternalAppScheme(url: url, in: opener, sourceFrameURL: action.sourceFrame.request.url)
+        return nil
     }
 
     func webViewDidClose(_ webView: WKWebView) {
@@ -3644,6 +3720,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
 final class LoomBrowserView: WKWebView {
     var tabID = ""
+    /// Opener tab ID while this view is still provisional (`window.open` popups).
+    var openerTabID: String?
     var parked = true
     /// The web process crashed while hidden: reload when shown (B-11).
     var crashPending = false

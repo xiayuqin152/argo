@@ -195,6 +195,70 @@ export function activityFrom(msg, now = Date.now()) {
 }
 export const isActive = (act, now = Date.now(), ms = ACTIVE_MS) => !!act && now - act.seen < ms;
 
+// Minimum interval between passive Agent-driven tab switches in the same
+// browser pane so parallel multi-tab tool calls do not strobe/flash the view.
+export const ACTIVITY_FOLLOW_COOLDOWN_MS = 3000;
+
+// Whether an incoming browserActivity event for `targetTab` should switch a
+// browser pane away from `currentTab`. Never hijacks a tab the user explicitly
+// picked, owns, took over, or is actively interacting with.
+export function shouldFollowActivity({
+  currentTab = null,
+  targetTab = null,
+  userLocked = false,
+  interactive = false,
+  lastSwitchAt = 0,
+  now = Date.now(),
+  cooldown = ACTIVITY_FOLLOW_COOLDOWN_MS,
+} = {}) {
+  if (!targetTab || targetTab === currentTab?.id) return false;
+  if (userLocked || interactive) return false;
+  if (currentTab?.takeover) return false;
+  if (currentTab && !ownerRun(currentTab.owner)) return false;
+  if (currentTab && lastSwitchAt > 0 && now - lastSwitchAt < cooldown) return false;
+  return true;
+}
+
+export function agentTabCount(tabs, run) {
+  if (!run || !Array.isArray(tabs)) return 0;
+  let count = 0;
+  for (const t of tabs) if (ownerRun(t?.owner) === run) count++;
+  return count;
+}
+
+// Terminal-header and sidebar badge for an Agent's browser state:
+//   ask    — Agent is waiting for the user in a browser tab (highest priority)
+//   busy   — Agent is actively running browser commands right now
+//   hidden — Agent still has open background tabs while its pane is collapsed
+export function agentBadgeModel({ ask = null, busy = false, tabCount = 0, paneOpen = false } = {}) {
+  if (ask) {
+    return {
+      kind: 'ask',
+      tab: ask.tab,
+      label: '等你',
+      terminalLabel: '等你在浏览器里操作',
+      title: '打开它在等你操作的标签',
+    };
+  }
+  if (busy) {
+    return {
+      kind: 'busy',
+      label: '浏览器',
+      terminalLabel: '正在用浏览器',
+      title: '点击打开它正在用的标签',
+    };
+  }
+  if (tabCount > 0 && !paneOpen) {
+    return {
+      kind: 'hidden',
+      label: tabCount > 1 ? `浏览器 · ${tabCount}` : '浏览器',
+      terminalLabel: tabCount > 1 ? `展开浏览器 (${tabCount})` : '展开浏览器',
+      title: '浏览器已收起（网页在后台继续供 Agent 使用），点击重新展开',
+    };
+  }
+  return null;
+}
+
 // ---- element pick (toolbar 选取元素, api.md 2026-11-02) ----
 // The draft gets the compact @page: reference and the uploaded files; the
 // details (selector, ways to act on it, styles, scrubbed HTML) are a Markdown

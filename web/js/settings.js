@@ -312,8 +312,8 @@ function buildPage({ quiet = false } = {}) {
         num('termFont', 10, 24, '终端字号', s)),
       h('div.set-row', h('div.lbl', '字体', h('small', 'CSS 字体名，多个用逗号分隔，留空用默认；改后已打开的终端立即生效。powerlevel10k、starship 的提示符图标要装 Nerd Font（如 MesloLGS NF）；默认列表末尾已带 Symbols Nerd Font Mono，装了它不用改这里')),
         fontFamilyInput(s)),
-      h('div.set-row', h('div.lbl', '终端行距', h('small', '行高倍数，默认 1，可调 1–3；CLI 自己输出的空行由原程序决定。')),
-        num('termLineHeight', 1, 3, '终端行距（行高倍数）', s, 0.1)),
+      h('div.set-row', h('div.lbl', '终端行距', h('small', '行高倍数，默认 1，可调 0.8–3（macOS SF Mono 行高偏松，调到 0.85–0.95 更接近 Orca/Ghostty 紧凑观感）；CLI 自己输出的空行由原程序决定。')),
+        num('termLineHeight', 0.8, 3, '终端行距（行高倍数）', s, 0.05)),
       h('div.set-row', h('div.lbl', '回看行数', h('small', '普通终端和任务过程窗格的历史按屏幕行计算（不含当前视口），软换行每一行也计入，默认 5000。改后所有存活实例立即生效，包括其他工作区和主机保留的普通终端。每个实例约占 列数×（历史行数＋视口行数）×12 字节：120 列时 5000 行约 7 MB、1 万行约 14 MB、2 万行约 29 MB；普通终端缓存最多 40 个（2 万行时约 1.1 GB），任务过程窗格离开工作区后释放，不计入这 40 个。页面刷新后，普通终端仅回放最近 1 MiB 输出；更早内容可在「在全部终端中搜索」里查找，任务过程窗格另按任务记录读取。')),
         seg('termScrollback', [[5000, '5000'], [10000, '1 万'], [20000, '2 万']], '回看行数', s)),
       isMac ? h('div.set-row', h('div.lbl', 'Option 作为 Meta 键', h('small', '开启后 ⌥B、⌥F、⌥D 等发送 Meta 键（shell 里按词移动、删除）；选「左 Option」时右 Option 仍输入 ™、£ 等特殊字符')),
@@ -962,7 +962,8 @@ function num(key, min, max, label, s, step = 1) {
   labels[key] = label;
   return h('input.num', { type: 'number', min, max, step, value: s[key], 'aria-label': label, dataset: { key },
     onchange: (e) => {
-      const v = Math.max(min, Math.min(max, Number.isFinite(e.target.valueAsNumber) ? e.target.valueAsNumber : s[key]));
+      const raw = Math.max(min, Math.min(max, Number.isFinite(e.target.valueAsNumber) ? e.target.valueAsNumber : s[key]));
+      const v = step < 1 ? Math.round(raw * 100) / 100 : raw;
       s[key] = v; e.target.value = v; saveSettings();
       decorateRow(e.target);
     } });

@@ -6,6 +6,56 @@
   const detector = globalThis.DarkReaderDetector || (typeof DarkReaderDetector !== 'undefined' ? DarkReaderDetector : null);
   if (!DarkReader || !detector) throw new Error('Argo: Dark Reader resources are incomplete');
 
+  const nativeDarkFetch = globalThis.webkit?.messageHandlers?.argoDarkFetch;
+  const inflightFetches = new Map();
+
+  async function fetchAsset(url, responseType = 'text', mimeType = '') {
+    const resolved = new URL(String(url), location.href).href;
+    const key = `${responseType}\0${resolved}`;
+    const existing = inflightFetches.get(key);
+    if (existing) return existing;
+    const task = (async () => {
+      if (nativeDarkFetch && typeof nativeDarkFetch.postMessage === 'function') {
+        const res = await nativeDarkFetch.postMessage({ url: resolved, responseType, mimeType });
+        if (!res || res.ok !== true) throw new Error(res?.error || `dark fetch failed: ${resolved}`);
+        if (responseType === 'data-url') {
+          if (typeof res.dataURL === 'string') return res.dataURL;
+          throw new Error(`missing dataURL for ${resolved}`);
+        }
+        return typeof res.text === 'string' ? res.text : '';
+      }
+      const res = await globalThis.fetch(resolved, { credentials: 'omit' });
+      if (!res.ok) throw new Error(`Unable to load ${resolved} ${res.status}`);
+      if (responseType === 'data-url') {
+        const blob = await res.blob();
+        return await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onloadend = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(reader.error || new Error('FileReader failed'));
+          reader.readAsDataURL(blob);
+        });
+      }
+      return await res.text();
+    })();
+    inflightFetches.set(key, task);
+    try { return await task; } finally { inflightFetches.delete(key); }
+  }
+
+  if (typeof DarkReader.setFetchMethod === 'function') {
+    DarkReader.setFetchMethod(async (url) => {
+      if (nativeDarkFetch && typeof nativeDarkFetch.postMessage === 'function') {
+        const text = await fetchAsset(url, 'text', 'text/css');
+        return new Response(text, { status: 200, headers: { 'Content-Type': 'text/css; charset=utf-8' } });
+      }
+      return globalThis.fetch(url, { credentials: 'omit' });
+    });
+  }
+  try {
+    DarkReader.Plugins = Object.assign({}, DarkReader.Plugins, {
+      fetch: (req) => fetchAsset(req?.url, req?.responseType || 'text', req?.mimeType || ''),
+    });
+  } catch { /* frozen DarkReader export falls back to setFetchMethod */ }
+
   let config = globalThis.__argoDarkConfig || { mode: 'force', exceptions: [] };
   let revision = 0;
   let nativeDark = null;

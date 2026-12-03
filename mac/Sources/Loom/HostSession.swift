@@ -164,9 +164,22 @@ final class HostSession {
     }
 
     func updateHost(_ host: LoomHost) {
+        let previous = self.host
         self.host = host
         tabs?.observeBodies = BrowserObserveBodyRule(projectHosts: [host.address])
         core.updateName(host.displayName)
+        switch BrowserEgress.liveUpdateAction(previous: previous, current: host,
+                                              hasTunnel: tunnel != nil,
+                                              tunnelSocksPort: tunnel?.socksPort ?? 0,
+                                              reserved: activeSocksPort) {
+        case .none:
+            break
+        case .apply(let socksPort, let report):
+            tabs?.configureNetwork(socksPort: socksPort, report: report)
+            recordAppliedEgress(socksPort)
+        case .reconnect:
+            manualReconnect()
+        }
     }
 
     var attempts: (attempt: Int, max: Int, exhausted: Bool) {
