@@ -83,9 +83,11 @@ class TerminalSearchBar {
     this.input.addEventListener('keydown', this.onKeyEvent);
     this.activeSelection = null;
     this.findSequence = 0;
+    this.retryTimer = 0;
     this.off = pane.searchAddon?.onDidChangeResults?.(({ resultIndex, resultCount }) => {
       // Result events fire while the addon's own match is still selected, even
       // when its internal write/resize refresh bypasses TerminalSearchBar.find.
+      this.clearRetry();
       this.activeSelection = this.pane.term?.getSelectionPosition() || null;
       this.state.error = '';
       this.state.setResults(resultIndex, resultCount);
@@ -123,6 +125,7 @@ class TerminalSearchBar {
     this.off?.dispose?.();
     this.off = null;
     this.closed = true;
+    this.clearRetry();
     this.findSequence++;
     this.offError?.dispose();
     this.offScheme?.();
@@ -145,8 +148,14 @@ class TerminalSearchBar {
     if (this.state.query) this.find(0);
   }
 
+  clearRetry() {
+    if (this.retryTimer && typeof clearTimeout === 'function') clearTimeout(this.retryTimer);
+    this.retryTimer = 0;
+  }
+
   onInput() {
     if (!this.state.setQuery(this.input.value)) return;
+    this.clearRetry();
     this.findSequence++;
     this.paint();
     if (!this.state.query) { this.activeSelection = null; this.pane.searchAddon?.clearDecorations?.(); return; }
@@ -169,13 +178,33 @@ class TerminalSearchBar {
 
   async find(dir) {
     if (!this.state.query) return;
+    this.clearRetry();
     const sequence = ++this.findSequence;
     const opts = { regex: this.state.regex, caseSensitive: this.state.caseSensitive, incremental: true, decorations: searchDecorations(currentScheme()) };
     let ok;
     try {
       ok = await (dir < 0 ? this.pane.searchAddon?.findPrevious(this.state.query, opts) : this.pane.searchAddon?.findNext(this.state.query, opts));
     } catch (e) {
-      if (this.closed || sequence !== this.findSequence || e.name === 'SearchCancelled') return;
+      if (this.closed || sequence !== this.findSequence) return;
+      if (e?.name === 'SearchCancelled') {
+        if (this.state.query && this.pane.term && !this.pane.searchAddon?.client?.disposed) {
+          const addon = this.pane.searchAddon;
+          if (typeof addon?.refreshVisible === 'function' && addon.refreshTimer) return;
+          const hidden = (typeof document !== 'undefined' && document.hidden)
+            || (this.pane.term.element && this.pane.term.element.offsetParent === null);
+          if (!hidden && typeof setTimeout === 'function') {
+            this.clearRetry();
+            this.retryTimer = setTimeout(() => {
+              this.retryTimer = 0;
+              if (!this.closed && sequence === this.findSequence && this.state.query) this.find(dir);
+            }, 200);
+          } else if (typeof addon?.refreshVisible === 'function') {
+            addon.highlightsDirty = true;
+            addon.refreshVisible();
+          }
+        }
+        return;
+      }
       this.pane.searchAddon?.clearDecorations();
       this.state.setError(e?.message || '搜索失败');
       this.paint();

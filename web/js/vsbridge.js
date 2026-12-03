@@ -12,7 +12,7 @@
 // connection are rejected. A queued operation keeps its original scope and
 // connection id: it is never reattached to a newer or merely "active" window.
 import { LiveSocket, api } from './api.js';
-import { activeClient } from './host-client.js';
+import { activeClient, activeHostID } from './host-client.js';
 import { subscribeFeed, unsubscribeFeed, sendFeed, feedIsOpen } from './events.js';
 import { toast } from './ui.js';
 
@@ -150,6 +150,8 @@ export function connectBridge(wsId, h) {
   if (!wsId) { active = false; bridgeWs = null; unsubscribeFeed('bridge'); return; }
   active = true;
   bridgeWs = wsId;
+  const subHostID = (typeof activeHostID === 'function' ? activeHostID() : null) || activeClient()?.hostID || activeClient()?.host || null;
+  const subMeta = { hostID: subHostID, wsId };
   subscribeFeed('bridge', wsId, {}, { client: activeClient(),
     onData: (m) => {
       if (own !== generation) return;
@@ -170,8 +172,8 @@ export function connectBridge(wsId, h) {
       } else if (m.type === 'command' && typeof m.id === 'string' && matchesExpected(m, m.context)) handlers.onCommand?.(m);
       else if (m.type === 'error') onError(m);
       else if (m.type === 'pickAgent' || m.type === 'agentText') {
-        if (matchesExpected(m, m.context)) extra.get(m.type)?.(m);
-      } else extra.get(m.type)?.(m);
+        if (matchesExpected(m, m.context)) extra.get(m.type)?.(m, subMeta);
+      } else extra.get(m.type)?.(m, subMeta);
     },
     onStale: (out) => { if (own === generation) resendLater(out); },
     onRejected: (out, why) => { if (own === generation && !passive.has(out)) toast('VS Code：操作没有送达：' + why, 'warn'); },

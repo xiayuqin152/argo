@@ -198,3 +198,42 @@ test('UX-06: captureDropTarget allows fresh sessions, Gemini/OpenCode CLIs, and 
   assert.equal(shellCtx.cwd, '/repo/dir');
   assert.equal(shellCtx.valid(), true);
 });
+
+test('FT59-07: pasteWatchers forwards captured context.hostID to pastedPathInfo and uploadPastedPath', async () => {
+  const dropSource = fs.readFileSync(new URL('../../js/drop.js', import.meta.url), 'utf8');
+  const start = dropSource.indexOf('pasteWatchers.push(async (pane, text) => {');
+  const end = dropSource.indexOf('// ---------- save VS Code', start);
+  assert.ok(start >= 0 && end > start);
+
+  const pasteWatchers = [];
+  const calls = [];
+  const toasts = [];
+  const inserted = [];
+  const sandbox = vm.createContext({
+    pasteWatchers,
+    SHELL_CAP: { pastedPath: 'paste.path' },
+    inNativeShell: () => true,
+    shellHas: () => true,
+    macLocalPath: (t) => t.trim(),
+    captureDropTarget: (pane) => ({ hostID: pane.hostID, terminal: pane.id, valid: () => true }),
+    pastedPathInfo: async (path, hostID) => { calls.push(['info', path, hostID]); return { found: true, name: 'shot.png', size: 100, max: 1024 }; },
+    uploadPastedPath: async (path, hostID) => { calls.push(['upload', path, hostID]); return { phase: 'done', file: { path: '/remote/uploads/shot.png' } }; },
+    nameOf: () => 'Claude Code',
+    fmtBytes: (n) => `${n} B`,
+    toast: (msg, kind, opts) => toasts.push({ msg, kind, opts }),
+    insert: async (t, paths, uploaded) => { inserted.push({ hostID: t.context.hostID, paths, uploaded }); return true; },
+  });
+  vm.runInContext(dropSource.slice(start, end), sandbox, { filename: 'web/js/drop.js#pasteWatcher' });
+  assert.equal(pasteWatchers.length, 1);
+
+  await pasteWatchers[0]({ id: 'term-remote', hostID: 'remote-host-2' }, '/Users/demo/shot.png');
+  assert.deepEqual(calls, [['info', '/Users/demo/shot.png', 'remote-host-2']]);
+  const action = toasts.find((x) => x.opts?.action?.run)?.opts?.action?.run;
+  assert.equal(typeof action, 'function');
+  await action();
+  assert.deepEqual(calls, [
+    ['info', '/Users/demo/shot.png', 'remote-host-2'],
+    ['upload', '/Users/demo/shot.png', 'remote-host-2'],
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(inserted)), [{ hostID: 'remote-host-2', paths: ['/remote/uploads/shot.png'], uploaded: true }]);
+});

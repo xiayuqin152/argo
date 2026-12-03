@@ -5,10 +5,15 @@
 package usagestats
 
 import (
+	"bufio"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"io"
+	"slices"
+	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"loom/internal/agent/providers"
 )
@@ -67,7 +72,7 @@ type aggregate struct {
 // tens of thousands of buckets and a per-bucket object key would multiply its
 // size.
 func (a aggregate) MarshalJSON() ([]byte, error) {
-	return json.Marshal([]any{a.Day, a.Model, a.CWD, a.Input, a.Output, a.CacheRead, a.CacheWrite, a.Requests})
+	return appendAggregate(make([]byte, 0, 64+len(a.Model)+len(a.CWD)), a), nil
 }
 
 func (a *aggregate) UnmarshalJSON(b []byte) error {
@@ -160,11 +165,11 @@ type fileStateWire struct {
 }
 
 func (f *fileState) MarshalJSON() ([]byte, error) {
-	return json.Marshal(fileStateWire{
-		Engine: f.Engine, Label: f.Label, Offset: f.Offset, Size: f.Size,
-		MTimeNS: f.MTime.UnixNano(), Head: f.Head, Model: f.Model, CWD: f.CWD,
-		Buckets: f.Buckets, IDs: encodeIDs(f.IDs), Errors: f.Errors, Codex: f.Codex, Claude: f.Claude,
-	})
+	if f == nil {
+		return []byte("null"), nil
+	}
+	buf, _, err := appendFileState(make([]byte, 0, 256), f, nil)
+	return buf, err
 }
 
 func (f *fileState) UnmarshalJSON(b []byte) error {
@@ -188,6 +193,297 @@ type cacheFile struct {
 	// TZ is the zone that cut the buckets' days; empty means the host zone.
 	TZ    string                `json:"tz,omitempty"`
 	Files map[string]*fileState `json:"files"`
+}
+
+const hexDigits = "0123456789abcdef"
+
+// invalidUTF8Replacement matches the active Go toolchain's encoding/json
+// replacement for invalid UTF-8 bytes ("�" prior to Go 1.26, raw UTF-8
+// U+FFFD on newer toolchains).
+var invalidUTF8Replacement = func() []byte {
+	b, _ := json.Marshal("\xff")
+	if len(b) >= 2 {
+		return b[1 : len(b)-1]
+	}
+	return []byte(`�`)
+}()
+
+// appendJSONString appends s as a JSON string matching encoding/json escaping.
+func appendJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			if b >= 0x20 && b != '\\' && b != '"' && b != '<' && b != '>' && b != '&' {
+				i++
+				continue
+			}
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			switch b {
+			case '\\', '"':
+				dst = append(dst, '\\', b)
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', hexDigits[b>>4], hexDigits[b&0x0f])
+			}
+			i++
+			start = i
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, invalidUTF8Replacement...)
+			i += size
+			start = i
+			continue
+		}
+		if r == 0x2028 || r == 0x2029 {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, '\\', 'u', '2', '0', '2', hexDigits[r&0x0f])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	dst = append(dst, '"')
+	return dst
+}
+
+func appendJSONTime(dst []byte, t time.Time) ([]byte, error) {
+	if y := t.Year(); y < 0 || y >= 10000 {
+		b, err := t.MarshalJSON()
+		if err != nil {
+			return dst, err
+		}
+		return append(dst, b...), nil
+	}
+	dst = append(dst, '"')
+	dst = t.AppendFormat(dst, time.RFC3339Nano)
+	dst = append(dst, '"')
+	return dst, nil
+}
+
+func appendAggregate(dst []byte, a aggregate) []byte {
+	dst = append(dst, '[')
+	dst = strconv.AppendUint(dst, uint64(a.Day), 10)
+	dst = append(dst, ',')
+	dst = appendJSONString(dst, a.Model)
+	dst = append(dst, ',')
+	dst = appendJSONString(dst, a.CWD)
+	dst = append(dst, ',')
+	dst = strconv.AppendInt(dst, a.Input, 10)
+	dst = append(dst, ',')
+	dst = strconv.AppendInt(dst, a.Output, 10)
+	dst = append(dst, ',')
+	dst = strconv.AppendInt(dst, a.CacheRead, 10)
+	dst = append(dst, ',')
+	dst = strconv.AppendInt(dst, a.CacheWrite, 10)
+	dst = append(dst, ',')
+	dst = strconv.AppendInt(dst, a.Requests, 10)
+	dst = append(dst, ']')
+	return dst
+}
+
+func appendFileState(dst []byte, f *fileState, rawIDs []byte) ([]byte, []byte, error) {
+	if f == nil {
+		return append(dst, "null"...), rawIDs, nil
+	}
+	dst = append(dst, `{"e":`...)
+	dst = appendJSONString(dst, f.Engine)
+	if f.Label != "" {
+		dst = append(dst, `,"l":`...)
+		dst = appendJSONString(dst, f.Label)
+	}
+	if f.Offset != 0 {
+		dst = append(dst, `,"o":`...)
+		dst = strconv.AppendInt(dst, f.Offset, 10)
+	}
+	if f.Size != 0 {
+		dst = append(dst, `,"s":`...)
+		dst = strconv.AppendInt(dst, f.Size, 10)
+	}
+	if ns := f.MTime.UnixNano(); ns != 0 {
+		dst = append(dst, `,"t":`...)
+		dst = strconv.AppendInt(dst, ns, 10)
+	}
+	if f.Head != "" {
+		dst = append(dst, `,"h":`...)
+		dst = appendJSONString(dst, f.Head)
+	}
+	if f.Model != "" {
+		dst = append(dst, `,"md":`...)
+		dst = appendJSONString(dst, f.Model)
+	}
+	if f.CWD != "" {
+		dst = append(dst, `,"cw":`...)
+		dst = appendJSONString(dst, f.CWD)
+	}
+	if len(f.Buckets) > 0 {
+		dst = append(dst, `,"b":[`...)
+		for i, b := range f.Buckets {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = appendAggregate(dst, b)
+		}
+		dst = append(dst, ']')
+	}
+	if len(f.IDs) > 0 {
+		rawLen := len(f.IDs) * idRecordSize
+		if cap(rawIDs) < rawLen {
+			rawIDs = make([]byte, rawLen)
+		} else {
+			rawIDs = rawIDs[:rawLen]
+		}
+		for i, id := range f.IDs {
+			off := i * idRecordSize
+			binary.LittleEndian.PutUint32(rawIDs[off:], id.Day)
+			binary.LittleEndian.PutUint64(rawIDs[off+4:], id.Hash)
+		}
+		encLen := base64.RawStdEncoding.EncodedLen(rawLen)
+		dst = append(dst, `,"ids":"`...)
+		start := len(dst)
+		dst = slices.Grow(dst, encLen+1)
+		dst = dst[:start+encLen]
+		base64.RawStdEncoding.Encode(dst[start:], rawIDs)
+		dst = append(dst, '"')
+	}
+	if len(f.Errors) > 0 {
+		dst = append(dst, `,"up":[`...)
+		var err error
+		for i, e := range f.Errors {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = append(dst, `{"at":`...)
+			dst, err = appendJSONTime(dst, e.At)
+			if err != nil {
+				return dst, rawIDs, err
+			}
+			dst = append(dst, `,"kind":`...)
+			dst = appendJSONString(dst, e.Kind)
+			if e.Model != "" {
+				dst = append(dst, `,"model":`...)
+				dst = appendJSONString(dst, e.Model)
+			}
+			if e.Key != "" {
+				dst = append(dst, `,"key":`...)
+				dst = appendJSONString(dst, e.Key)
+			}
+			dst = append(dst, '}')
+		}
+		dst = append(dst, ']')
+	}
+	if f.Codex != nil {
+		dst = append(dst, `,"ct":{"Input":`...)
+		dst = strconv.AppendInt(dst, f.Codex.Input, 10)
+		dst = append(dst, `,"CacheRead":`...)
+		dst = strconv.AppendInt(dst, f.Codex.CacheRead, 10)
+		dst = append(dst, `,"Output":`...)
+		dst = strconv.AppendInt(dst, f.Codex.Output, 10)
+		dst = append(dst, `,"Total":`...)
+		dst = strconv.AppendInt(dst, f.Codex.Total, 10)
+		dst = append(dst, '}')
+	}
+	if f.Claude != nil {
+		var err error
+		dst = append(dst, `,"cl":{"k":`...)
+		dst = appendJSONString(dst, f.Claude.Key)
+		dst = append(dst, `,"at":`...)
+		dst, err = appendJSONTime(dst, f.Claude.At)
+		if err != nil {
+			return dst, rawIDs, err
+		}
+		if f.Claude.Model != "" {
+			dst = append(dst, `,"m":`...)
+			dst = appendJSONString(dst, f.Claude.Model)
+		}
+		if f.Claude.CWD != "" {
+			dst = append(dst, `,"c":`...)
+			dst = appendJSONString(dst, f.Claude.CWD)
+		}
+		if f.Claude.Input != 0 {
+			dst = append(dst, `,"i":`...)
+			dst = strconv.AppendInt(dst, f.Claude.Input, 10)
+		}
+		if f.Claude.Output != 0 {
+			dst = append(dst, `,"o":`...)
+			dst = strconv.AppendInt(dst, f.Claude.Output, 10)
+		}
+		if f.Claude.CacheRead != 0 {
+			dst = append(dst, `,"r":`...)
+			dst = strconv.AppendInt(dst, f.Claude.CacheRead, 10)
+		}
+		if f.Claude.CacheWrite != 0 {
+			dst = append(dst, `,"w":`...)
+			dst = strconv.AppendInt(dst, f.Claude.CacheWrite, 10)
+		}
+		dst = append(dst, '}')
+	}
+	dst = append(dst, '}')
+	return dst, rawIDs, nil
+}
+
+// writeCacheFile streams the usage cache JSON directly through a bufio.Writer
+// and reusable byte scratch buffers instead of allocating nested json.Marshal
+// buffers for every file and aggregate bucket.
+func writeCacheFile(w io.Writer, tz string, files map[string]*fileState) error {
+	bw := bufio.NewWriterSize(w, 64<<10)
+	buf := make([]byte, 0, 32<<10)
+	var rawIDs []byte
+
+	buf = append(buf, `{"version":`...)
+	buf = strconv.AppendInt(buf, cacheVersion, 10)
+	if tz != "" {
+		buf = append(buf, `,"tz":`...)
+		buf = appendJSONString(buf, tz)
+	}
+	buf = append(buf, `,"files":{`...)
+	first := true
+	var err error
+	for path, st := range files {
+		if st == nil {
+			continue
+		}
+		if !first {
+			buf = append(buf, ',')
+		} else {
+			first = false
+		}
+		buf = appendJSONString(buf, path)
+		buf = append(buf, ':')
+		buf, rawIDs, err = appendFileState(buf, st, rawIDs)
+		if err != nil {
+			return err
+		}
+		if len(buf) >= 32<<10 {
+			if _, err := bw.Write(buf); err != nil {
+				return err
+			}
+			buf = buf[:0]
+		}
+	}
+	buf = append(buf, '}', '}', '\n')
+	if _, err := bw.Write(buf); err != nil {
+		return err
+	}
+	return bw.Flush()
 }
 
 func encodeIDs(ids []fileID) string {

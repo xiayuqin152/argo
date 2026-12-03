@@ -35,14 +35,21 @@ func processTree(pid int) []int { return procid.Tree(pid) }
 // whose output the CLI writes only when it ends. Processes that predate since
 // (the CLI itself, its wrappers, MCP servers) do not count.
 func HasChildStartedAfter(pid int, since time.Time) bool {
-	for _, p := range procid.Tree(pid) {
+	return HasChildStartedAfterInTree(pid, since, procid.TakeTreeSnapshot())
+}
+
+// HasChildStartedAfterInTree is HasChildStartedAfter reusing one TreeSnapshot
+// across multiple roots in the same scan.
+func HasChildStartedAfterInTree(pid int, since time.Time, tree procid.TreeSnapshot) bool {
+	for _, p := range tree.Tree(pid) {
 		if p == pid {
 			continue
 		}
-		if info, ok := procid.Stat(p); !ok || info.Zombie {
+		info, ok := procid.StatMeta(p)
+		if !ok || info.Zombie {
 			continue
 		}
-		if at, ok := procid.StartedAt(p); ok && at.After(since) {
+		if at, ok := procid.StartedAtToken(info.Start); ok && at.After(since) {
 			return true
 		}
 	}
@@ -66,7 +73,13 @@ func processExited(pid int) bool { return procid.Zombie(pid) }
 // table was unreadable; at an idle shell the result is the shell itself,
 // which no engine recognises.
 func ForegroundProcesses(pid int) []ForegroundProcess {
-	shell, ok := procid.Stat(pid)
+	return ForegroundProcessesInTree(pid, procid.TakeTreeSnapshot())
+}
+
+// ForegroundProcessesInTree is ForegroundProcesses reusing one TreeSnapshot
+// across multiple terminal shells in the same scan.
+func ForegroundProcessesInTree(pid int, tree procid.TreeSnapshot) []ForegroundProcess {
+	shell, ok := procid.StatMeta(pid)
 	if !ok || shell.TPGID <= 0 {
 		return nil
 	}
@@ -76,11 +89,17 @@ func ForegroundProcesses(pid int) []ForegroundProcess {
 		if p <= 0 || seen[p] {
 			return
 		}
-		st, ok := procid.Stat(p)
-		if !ok {
+		meta, ok := procid.StatMeta(p)
+		if !ok || meta.PGID != shell.TPGID {
 			return
 		}
-		if st.PGID != shell.TPGID {
+		if shell.Session != 0 && meta.Session != 0 && meta.Session != shell.Session {
+			return
+		}
+		// Only read Argv (cmdline / KERN_PROCARGS2) for processes that actually
+		// belong to the terminal's foreground group.
+		st, ok := procid.Stat(p)
+		if !ok || st.PGID != shell.TPGID {
 			return
 		}
 		if shell.Session != 0 && st.Session != 0 && st.Session != shell.Session {
@@ -93,7 +112,7 @@ func ForegroundProcesses(pid int) []ForegroundProcess {
 		}
 		out = append(out, ForegroundProcess{PID: st.PID, PPID: st.PPID, Name: name, Argv: st.Argv, Start: st.Start})
 	}
-	for _, p := range processTree(pid) {
+	for _, p := range tree.Tree(pid) {
 		add(p)
 	}
 	add(shell.TPGID)

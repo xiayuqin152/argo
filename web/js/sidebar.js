@@ -473,7 +473,7 @@ const navExtras = [];
 export const addAgentRowExtra = (fn, { nav = false } = {}) => { agentExtras.push(fn); if (nav) navExtras.push(fn); };
 // What the nav extras show on these rows: an input of the W8 group key, so a
 // badge that comes or goes rebuilds its project's rows.
-const navExtraSig = (items) => navExtras.length ? items.map((it) => it.run ? navExtras.map((fn) => fn({ ...it.agent, run: it.run })?.label ?? null) : null) : null;
+const navExtraSig = (items, wsId = '') => navExtras.length ? items.map((it) => it.run ? navExtras.map((fn) => fn({ ...it.agent, run: it.run, ws: it.agent?.ws || wsId })?.label ?? null) : null) : null;
 // A badge source changed without an Agent event (a Mac/phone operation began
 // or ended): an open activity list repaints its rows.
 export const refreshAgentExtras = () => bus.emit('agent-extras');
@@ -985,21 +985,23 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       const groupItems = new Array(items.length);
       const cacheTexts = new Array(items.length);
       const itemWords = new Array(items.length);
+      const navSigs = navExtras.length ? new Array(items.length) : null;
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
         const gi = sidebarGroupItem(it);
         const ct = rowCacheText(it);
         const wd = rowWord(it);
         const ag = rowAge(it);
-        const nx = navExtraSig([it]);
+        const nx = navExtraSig([it], ws.id);
         rowMeta.set(it, { gi, ct, wd, ag, nx });
+        if (navSigs) navSigs[i] = nx[0];
         groupItems[i] = gi;
         cacheTexts[i] = ct;
         itemWords[i] = [wd?.text || '', ag, rowModel(it), subagentAgeSig(it, expandedSublists.has(sublistToggleKey(it)))];
       }
       d.rowMeta = rowMeta;
       d.key = groupSig([needle, projectHit, navigationSig, hostSig,
-        wsSigOf(ws), pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), groupItems, navExtraSig(items), cacheTexts, itemWords, wsHit, hits.length, collapsedWorkspaces(hostID).has(ws.id), activityOf(ws),
+        wsSigOf(ws), pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), groupItems, navSigs, cacheTexts, itemWords, wsHit, hits.length, collapsedWorkspaces(hostID).has(ws.id), activityOf(ws),
         focused && ws.id === app.wsId && !needle ? sshDrops() : null,
         // FT30-01: the row's operation badge (git status, current workspace only).
         focused && ws.id === app.wsId ? opsOf(app.git, ws.roots.map((r) => r.path)).map((x) => [x.root, opText(x.op)]) : null,
@@ -1212,7 +1214,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   const cache = pre ? pre.ct : rowCacheText(item);
   const word = pre ? pre.wd : rowWord(item);
   const age = pre ? pre.ag : rowAge(item);
-  const nx = pre ? pre.nx : navExtraSig([item]);
+  const nx = pre ? pre.nx : navExtraSig([item], ws.id);
   const key = groupSig([ws.id, ws.hostID || '', gi, lvl, selected, cache, word?.text || '', age, nx]);
   if (key !== null && previous?._sidebarKey === key) { count('patch.sidebarAgentKept'); return previous; }
   const title = agentTitle(item);
@@ -1225,7 +1227,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   // retry with the same context.
   const early = managed ? earlyEnd(item.agent) : null;
   const end = early || (managed ? endReason(item.agent) : null);
-  const extra = item.run ? navExtras.map((fn) => fn({ ...item.agent, run: item.run })).filter(Boolean) : [];
+  const extra = item.run ? navExtras.map((fn) => fn({ ...item.agent, run: item.run, ws: item.agent?.ws || ws.id })).filter(Boolean) : [];
   // FT68-01: the run's own status hook fails, so the state shown may be stale.
   const hook = managed ? item.agent?.hookFailure : null;
   // FT97-01: what it said last this turn, in the tooltip only.
@@ -1270,7 +1272,8 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
       managed && lead ? h('button.agent-team-entry', {
         type: 'button', tabindex: '-1', title: `查看团队：${title}\n${lead.title}\n${status}`, 'aria-label': `查看团队：${title}，${lead.title}，${status}`,
         onclick: (e) => { e.stopPropagation(); openTeam(ws, item); },
-      }, icon('agents'), h('span.agent-team-count', { 'aria-hidden': 'true' }, workers ? workers.running > 99 ? '99+' : workers.running : '?')) : null],
+      }, icon('agents'), h('span.agent-team-count', { 'aria-hidden': 'true' }, workers ? workers.running > 99 ? '99+' : workers.running : '?')) : null,
+      ...extra.map((x) => x.node)],
     onClick: (e) => {
       if (!app.settings.sidebarFollowOnPress && e?.detail === 1) {
         pickedAgent = { host: activeHostID(), ws: ws.id, id: item.terminalId };

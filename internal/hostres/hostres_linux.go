@@ -9,11 +9,54 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
+
+// readProcFileRaw reads a procfs file via raw open/read/close syscalls so the
+// descriptor is never registered with Go's netpoller (avoiding epoll_ctl EPERM).
+func readProcFileRaw(path string) ([]byte, error) {
+	var fd int
+	var err error
+	for {
+		fd, err = syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		if err != syscall.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	defer syscall.Close(fd)
+	var buf [4096]byte
+	var out []byte
+	for {
+		n, rerr := syscall.Read(fd, buf[:])
+		if rerr == syscall.EINTR {
+			continue
+		}
+		if n > 0 {
+			out = append(out, buf[:n]...)
+		}
+		if rerr != nil {
+			return nil, &os.PathError{Op: "read", Path: path, Err: rerr}
+		}
+		if n == 0 {
+			return out, nil
+		}
+	}
+}
+
+// readStatmFile is readProcFileRaw for /proc/<pid>/statm; a variable so tests
+// can inject transient kernel exit errors like syscall.ESRCH.
+var readStatmFile = readProcFileRaw
+
+func isProcGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+}
 
 // readLoad parses /proc/loadavg: "0.50 0.25 0.10 2/345 6789".
 func readLoad(proc string) (Load, error) {
-	b, err := os.ReadFile(filepath.Join(proc, "loadavg"))
+	b, err := readProcFileRaw(filepath.Join(proc, "loadavg"))
 	if err != nil {
 		return Load{}, fmt.Errorf("读取负载失败：%w", err)
 	}
@@ -33,7 +76,7 @@ func readLoad(proc string) (Load, error) {
 
 // readMemory parses /proc/meminfo. Values there are in kB.
 func readMemory(proc string) (Memory, error) {
-	b, err := os.ReadFile(filepath.Join(proc, "meminfo"))
+	b, err := readProcFileRaw(filepath.Join(proc, "meminfo"))
 	if err != nil {
 		return Memory{}, fmt.Errorf("读取内存失败：%w", err)
 	}
@@ -80,7 +123,7 @@ func readTaskChildren(proc string, pid int) []int {
 	tasks, _ := os.ReadDir(taskDir)
 	var kids []int
 	for _, t := range tasks {
-		b, err := os.ReadFile(filepath.Join(taskDir, t.Name(), "children"))
+		b, err := readProcFileRaw(filepath.Join(taskDir, t.Name(), "children"))
 		if err != nil {
 			continue
 		}
@@ -98,7 +141,7 @@ func readTaskChildren(proc string, pid int) []int {
 func readProcessTree(proc string, pid int, tree bool) (rss uint64, count int, running bool, err error) {
 	pages, err := readRSSPages(proc, pid)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if isProcGone(err) {
 			return 0, 0, false, nil
 		}
 		return 0, 0, false, err
@@ -132,7 +175,7 @@ func readProcessTree(proc string, pid int, tree bool) (rss uint64, count int, ru
 			queue = append(queue, child)
 			childPages, err := readRSSPages(proc, child)
 			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
+				if isProcGone(err) {
 					continue // exited while we were walking
 				}
 				return rss, count, running, fmt.Errorf("读取子进程 %d 内存失败：%w", child, err)
@@ -146,7 +189,7 @@ func readProcessTree(proc string, pid int, tree bool) (rss uint64, count int, ru
 
 // readRSSPages reads the resident field of /proc/<pid>/statm (in pages).
 func readRSSPages(proc string, pid int) (uint64, error) {
-	b, err := os.ReadFile(filepath.Join(proc, strconv.Itoa(pid), "statm"))
+	b, err := readStatmFile(filepath.Join(proc, strconv.Itoa(pid), "statm"))
 	if err != nil {
 		return 0, err
 	}
@@ -174,7 +217,7 @@ func readChildren(proc string) (map[int][]int, error) {
 		if err != nil {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(proc, e.Name(), "stat"))
+		b, err := readProcFileRaw(filepath.Join(proc, e.Name(), "stat"))
 		if err != nil {
 			continue
 		}
@@ -235,7 +278,7 @@ func readCounters(proc, sys string) (counters, error) {
 // guest and guest_nice are already counted in user and nice, so the total is
 // the first eight fields. Kernels before 2.5.41 have no iowait column.
 func readCPUStat(proc string, c *counters) error {
-	b, err := os.ReadFile(filepath.Join(proc, "stat"))
+	b, err := readProcFileRaw(filepath.Join(proc, "stat"))
 	if err != nil {
 		return err
 	}
@@ -294,7 +337,7 @@ func physicalNames(dir string) map[string]bool {
 // has no physical interface; then every interface except lo counts, which is
 // that container's own traffic.
 func readNetDev(proc string, physical map[string]bool, c *counters) error {
-	b, err := os.ReadFile(filepath.Join(proc, "net", "dev"))
+	b, err := readProcFileRaw(filepath.Join(proc, "net", "dev"))
 	if err != nil {
 		return err
 	}
@@ -344,7 +387,7 @@ func readDiskStats(proc string, disks map[string]bool, c *counters) error {
 	if disks == nil {
 		return nil
 	}
-	b, err := os.ReadFile(filepath.Join(proc, "diskstats"))
+	b, err := readProcFileRaw(filepath.Join(proc, "diskstats"))
 	if err != nil {
 		return err
 	}
@@ -398,7 +441,7 @@ func procTree(proc string) (*tree, error) {
 // readStat parses one /proc/<pid>/stat (see scanProcs); false for a process
 // that is gone, a zombie, or a line it cannot read.
 func readStat(path string, page uint64) (procSample, bool) {
-	b, err := os.ReadFile(path)
+	b, err := readProcFileRaw(path)
 	if err != nil {
 		return procSample{}, false
 	}

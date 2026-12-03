@@ -175,10 +175,10 @@ final class FileTransferCenter {
     /// stat answers only for the exact path on this Mac's clipboard (a page
     /// cannot probe other paths) and only on a remote host's page; the local
     /// host can read the path itself.
-    func pastedPath(_ body: [String: Any], host: UUID, isLocal: Bool, reply: @escaping ([String: Any]) -> Void) {
+    func pastedPath(_ body: [String: Any], host: UUID?, isLocal: Bool, reply: @escaping ([String: Any]) -> Void) {
         guard let id = (body["id"] as? String).flatMap(UUID.init(uuidString:)), let asked = body["path"] as? String else { return }
         var answer: [String: Any] = ["id": id.uuidString.lowercased(), "phase": "stat", "found": false]
-        if !isLocal, connections[host] != nil,
+        if let host, !isLocal, connections[host] != nil,
            let file = MacPastedPath.resolve(asked, clipboard: NSPasteboard.general.string(forType: .string), home: FileManager.default.homeDirectoryForCurrentUser),
            let stat = MacPastedPath.stat(file) {
             answer["found"] = true
@@ -193,15 +193,19 @@ final class FileTransferCenter {
     /// checked again (it may have changed since the paste) and nothing leaves
     /// the Mac until the user confirms on the Mac: the page alone cannot send
     /// a Mac file (as BG75-01 for downloads).
-    func uploadPastedPath(_ body: [String: Any], host: UUID, isLocal: Bool, hostName: String, window: NSWindow?, reply: @escaping ([String: Any]) -> Void) {
+    func uploadPastedPath(_ body: [String: Any], host: UUID?, isLocal: Bool, hostName: String, window: NSWindow?, reply: @escaping ([String: Any]) -> Void) {
         guard let id = (body["id"] as? String).flatMap(UUID.init(uuidString:)), let asked = body["path"] as? String else { return }
         let send: ([String: Any]) -> Void = { message in
             var message = message
             message["id"] = id.uuidString.lowercased()
             reply(message)
         }
+        guard let host else {
+            send(["phase": "error", "error": "上传缺少有效的目标主机"])
+            return
+        }
         guard !isLocal, let connection = connections[host] else {
-            send(["phase": "error", "error": "这台主机不需要上传 Mac 文件"])
+            send(["phase": "error", "error": isLocal ? "这台主机不需要上传 Mac 文件" : "远程未连接，无法上传 Mac 文件"])
             return
         }
         guard let file = MacPastedPath.resolve(asked, clipboard: NSPasteboard.general.string(forType: .string), home: FileManager.default.homeDirectoryForCurrentUser),

@@ -175,7 +175,7 @@ pasteWatchers.push(async (pane, text) => {
   if (!path) return;
   const context = captureDropTarget(pane);
   if (!context) return;
-  const info = await pastedPathInfo(path);
+  const info = await pastedPathInfo(path, context.hostID);
   if (!info?.found || !context.valid()) return;
   const name = typeof info.name === 'string' ? info.name : path.split('/').pop();
   if (!(info.size <= info.max)) { toast(`Mac 上的「${name}」超过 ${Math.round((info.max || 0) / 1048576)} MiB，不能上传到远程`, 'warn'); return; }
@@ -183,7 +183,7 @@ pasteWatchers.push(async (pane, text) => {
   toast(`这是 Mac 上的文件「${name}」（${fmtBytes(info.size)}），${nameOf(pane)} 读不到`, '', { action: { label: '上传到远程并插入路径', run: async () => {
     if (!context.valid()) { toast('页面或终端会话已切换，请在原终端重新粘贴路径', 'warn'); return; }
     toast(`请在 Mac 上确认上传「${name}」`);
-    const m = await uploadPastedPath(path);
+    const m = await uploadPastedPath(path, context.hostID);
     if (m?.phase === 'done' && typeof m.file?.path === 'string') {
       if (await insert(t, [m.file.path], true)) toast(`已上传并插入远程路径；原来的 Mac 路径还在输入里，不需要可以删掉`);
     } else if (m?.phase === 'cancelled') toast(`已取消上传「${name}」`);

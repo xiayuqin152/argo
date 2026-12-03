@@ -325,10 +325,12 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
 
     private func startTimer() {
         guard timer == nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        let pollTimer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }
         }
+        timer = pollTimer
         timer?.tolerance = 0.05 // MAC-12: 10 % of the interval
+        RunLoop.main.add(pollTimer, forMode: .common)
     }
 
     private func stopTimerIfIdle() {

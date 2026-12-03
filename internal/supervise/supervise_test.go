@@ -1052,4 +1052,236 @@ func TestWatchPTYDEdgeCases(t *testing.T) {
 			t.Fatalf("unexpected alert after late start population: %+v", ev)
 		}
 	})
+
+	runStepsWithAlive := func(t *testing.T, steps []struct {
+		pid   int
+		err   error
+		start map[int]string
+		alive map[int]bool
+	}) []Event {
+		t.Helper()
+		dir := t.TempDir()
+		logFile, err := logrotate.Open(filepath.Join(dir, "sup.log"), logrotate.Options{MaxSize: 1 << 20, Files: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer logFile.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var idx atomic.Int32
+		var mu sync.Mutex
+		curStart := map[int]string{}
+		curAlive := map[int]bool{}
+		s := &supervisor{
+			o: Options{
+				StateDir:  dir,
+				Log:       logFile,
+				PTYDEvery: time.Millisecond,
+				PTYDPing: func() (int, error) {
+					i := int(idx.Add(1)) - 1
+					if i >= len(steps) {
+						cancel()
+						return 0, errors.New("done")
+					}
+					mu.Lock()
+					curStart = steps[i].start
+					curAlive = steps[i].alive
+					mu.Unlock()
+					return steps[i].pid, steps[i].err
+				},
+			},
+			procStart: func(pid int) string {
+				mu.Lock()
+				defer mu.Unlock()
+				return curStart[pid]
+			},
+			procAlive: func(pid int) bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return curAlive[pid]
+			},
+		}
+		done := make(chan struct{})
+		go func() {
+			s.watchPTYD(ctx)
+			close(done)
+		}()
+		<-done
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return append([]Event(nil), s.status.Events...)
+	}
+
+	t.Run("transient empty procStart while PID still alive does not alert", func(t *testing.T) {
+		ev := runStepsWithAlive(t, []struct {
+			pid   int
+			err   error
+			start map[int]string
+			alive map[int]bool
+		}{
+			{100, nil, map[int]string{100: "s1"}, map[int]bool{100: true}},
+			{0, errors.New("timeout"), map[int]string{}, map[int]bool{100: true}},
+			{100, nil, map[int]string{100: "s1"}, map[int]bool{100: true}},
+		})
+		if len(ev) != 0 {
+			t.Fatalf("transient /proc read error emitted false alert: %+v", ev)
+		}
+	})
+
+	t.Run("empty procStart with dead PID alerts", func(t *testing.T) {
+		ev := runStepsWithAlive(t, []struct {
+			pid   int
+			err   error
+			start map[int]string
+			alive map[int]bool
+		}{
+			{100, nil, map[int]string{100: "s1"}, map[int]bool{100: true}},
+			{0, errors.New("timeout"), map[int]string{}, map[int]bool{100: false}},
+		})
+		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 {
+			t.Fatalf("dead PID did not emit KindPTYDExit: %+v", ev)
+		}
+	})
+
+	t.Run("reused PID start mismatch during timeout alerts even if PID alive", func(t *testing.T) {
+		ev := runStepsWithAlive(t, []struct {
+			pid   int
+			err   error
+			start map[int]string
+			alive map[int]bool
+		}{
+			{100, nil, map[int]string{100: "s1"}, map[int]bool{100: true}},
+			{0, errors.New("timeout"), map[int]string{100: "s2"}, map[int]bool{100: true}},
+		})
+		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 {
+			t.Fatalf("PID reuse during timeout did not alert: %+v", ev)
+		}
+	})
+}
+
+func TestRunChildDoesNotBlockExitBehindSlowFlushAndSingleFlight(t *testing.T) {
+	f := newFixture(t, "ok")
+	f.o.NotifyEvery = 20 * time.Millisecond
+	f.o.BackoffMin = 50 * time.Millisecond
+
+	reportEntered := make(chan struct{})
+	reportCanceled := make(chan struct{})
+	var firstReportOnce sync.Once
+	var active atomic.Int32
+	var maxActive atomic.Int32
+
+	f.o.Report = func(ctx context.Context, st Status) error {
+		cur := active.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer active.Add(-1)
+
+		first := false
+		firstReportOnce.Do(func() { first = true })
+		if first {
+			close(reportEntered)
+			// Simulate a stalled control.sock that only unblocks when childCtx
+			// cancels (or after 5s timeout).
+			select {
+			case <-ctx.Done():
+				close(reportCanceled)
+				return ctx.Err()
+			case <-time.After(5 * time.Second):
+				return context.DeadlineExceeded
+			}
+		}
+		f.mu.Lock()
+		f.reports = append(f.reports, st)
+		f.mu.Unlock()
+		return nil
+	}
+
+	f.start()
+	select {
+	case <-reportEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first Report did not start")
+	}
+
+	// Let several NotifyEvery ticks fire while first Report is blocked to prove
+	// the background flush worker stays single-flight.
+	time.Sleep(100 * time.Millisecond)
+	if m := maxActive.Load(); m != 1 {
+		t.Fatalf("concurrent Report calls = %d, want 1 (single-flight)", m)
+	}
+
+	// Kill serve #1 while first Report is still blocked: runChild must observe
+	// <-done and restart serve #2 promptly instead of waiting 5s.
+	pid1 := f.starts()[0]
+	killAt := time.Now()
+	_ = syscall.Kill(pid1, syscall.SIGKILL)
+
+	select {
+	case <-reportCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight Report context was not canceled when serve exited")
+	}
+
+	f.waitFor("fast restart after kill during slow flush", 3*time.Second, func() bool {
+		return f.up(2)
+	})
+	if elapsed := time.Since(killAt); elapsed > 3*time.Second {
+		t.Fatalf("restart blocked behind slow flush: elapsed=%v", elapsed)
+	}
+	if m := maxActive.Load(); m != 1 {
+		t.Fatalf("concurrent Report calls after restart = %d, want 1 (single-flight)", m)
+	}
+	f.stop()
+}
+
+func TestRecordPrunesEvictedPendingAlertIDs(t *testing.T) {
+	f := newFixture(t, "ok")
+	if err := os.MkdirAll(f.state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s := &supervisor{o: f.o}
+	s.o.defaults()
+
+	// Record more alerts than MaxEvents: s.pending must stay bounded to
+	// retained events only.
+	totalAlerts := MaxEvents + 25
+	for i := 0; i < totalAlerts; i++ {
+		s.record(Event{Kind: KindCrash, Message: fmt.Sprintf("crash-%d", i)})
+	}
+
+	s.mu.Lock()
+	if len(s.status.Events) != MaxEvents {
+		s.mu.Unlock()
+		t.Fatalf("len(Events) = %d, want %d", len(s.status.Events), MaxEvents)
+	}
+	if len(s.pending) != MaxEvents {
+		s.mu.Unlock()
+		t.Fatalf("len(pending) = %d, want %d (evicted alert IDs leaked)", len(s.pending), MaxEvents)
+	}
+	retained := make(map[string]bool, len(s.status.Events))
+	for _, ev := range s.status.Events {
+		retained[ev.ID] = true
+	}
+	for _, id := range s.pending {
+		if !retained[id] {
+			s.mu.Unlock()
+			t.Fatalf("pending retained evicted alert ID %q", id)
+		}
+	}
+	s.mu.Unlock()
+
+	// Now push MaxEvents non-alert events so every prior alert is evicted:
+	// s.pending must drain to 0.
+	for i := 0; i < MaxEvents; i++ {
+		s.record(Event{Kind: KindUpgrade, Message: fmt.Sprintf("upgrade-%d", i)})
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.pending) != 0 {
+		t.Fatalf("len(pending) after evicting all alerts = %d, want 0 (%v)", len(s.pending), s.pending)
+	}
 }

@@ -53,9 +53,13 @@ export function finishResize(buffer, state) {
   if (!state) return;
   const pending = deferred.get(buffer), lines = linesOf(buffer), retained = new Set(lines);
   const cursor = lines.indexOf(state.cursor), saved = lines.indexOf(state.saved);
-  if (cursor >= 0) { buffer.y = cursor - buffer.ybase; buffer.x = state.x; }
+  if (cursor >= 0) {
+    buffer.y = Math.max(0, Math.min(buffer._rows - 1, cursor - buffer.ybase));
+    buffer.x = cursor < buffer.ybase ? Math.min(state.x, Math.max(0, buffer._cols - 1)) : state.x;
+  }
   if (saved >= 0 && pending.has(state.saved)) { buffer.savedY = saved; buffer.savedX = state.savedX; }
   for (const line of pending.keys()) if (!retained.has(line)) pending.delete(line);
+  if (cursor < buffer.ybase && pending?.size) flushDeferred(buffer, false);
 }
 
 export function eraseEnd(buffer, line, end, toEnd) {
@@ -105,7 +109,7 @@ export function flushDeferred(buffer, includeCursor = true) {
   const saved = Math.min(buffer.savedY, all.length - 1);
   const points = [{ y: cursor, x: buffer.x }, { y: saved, x: buffer.savedX }, { y: oldDisplay, x: 0 }];
   const cols = buffer._cols;
-  let changed = false;
+  let changed = false, vpGrowth = 0;
   for (let start = 0; start < all.length;) {
     let end = start + 1;
     let touched = pending.has(all[start]);
@@ -192,6 +196,7 @@ export function flushDeferred(buffer, includeCursor = true) {
       buffer.lines.onReflowEmitter.fire({ start, end: spans.length === lengths.length ? end : Infinity });
     }
     source.forEach(line => pending.delete(line));
+    if (start >= oldBase) vpGrowth += dest.length - source.length;
     // A narrow grid can produce more rows than JavaScript's argument limit
     // before the configured history cap trims their prefix.
     for (const line of dest) result.push(line);
@@ -200,9 +205,18 @@ export function flushDeferred(buffer, includeCursor = true) {
   }
   if (!changed) return false;
   // Consume the blank tail below the cursor before adding scrollback, as the
-  // upstream reflow does while the viewport is not yet full.
+  // upstream reflow does while the viewport is not yet full, and for
+  // viewport-originated deferred growth when scrollback already exists.
   if (oldBase === 0) {
     while (result.length > all.length && result.length > mapped[0].y + 1 && !result.at(-1).isWrapped && !result.at(-1).getTrimmedLength()) result.pop();
+  } else if (vpGrowth > 0) {
+    let pop = vpGrowth;
+    while (pop > 0 && result.length > all.length && result.length > mapped[0].y + 1) {
+      const last = result.at(-1);
+      if (!last || last.isWrapped || (last.getNoBgTrimmedLength ? last.getNoBgTrimmedLength() : last.getTrimmedLength()) > 0) break;
+      result.pop();
+      pop--;
+    }
   }
   while (result.length < buffer._rows) result.push(buffer.getBlankLine(buffer.getNullCell()));
   const trim = Math.max(0, result.length - buffer.lines.maxLength);
@@ -211,9 +225,9 @@ export function flushDeferred(buffer, includeCursor = true) {
   for (let i = trim; i < result.length; i++) buffer.lines.set(i - trim, result[i]);
   if (trim) buffer.lines.onTrimEmitter.fire(trim);
   buffer.ybase = Math.max(0, buffer.lines.length - buffer._rows);
-  buffer.y = Math.max(0, mapped[0].y - trim - buffer.ybase);
+  buffer.y = Math.max(0, Math.min(buffer._rows - 1, mapped[0].y - trim - buffer.ybase));
   buffer.x = mapped[0].x;
-  buffer.savedY = Math.max(0, mapped[1].y - trim); buffer.savedX = mapped[1].x;
+  buffer.savedY = Math.max(0, Math.min(buffer.lines.length - 1, mapped[1].y - trim)); buffer.savedX = mapped[1].x;
   buffer.ydisp = oldDisplay === oldBase ? buffer.ybase : Math.min(buffer.ybase, Math.max(0, mapped[2].y - trim));
   revisions.set(buffer, reflowRevision(buffer) + 1);
   if (buffer._bufferService.buffer === buffer) buffer._bufferService._onScroll.fire(buffer.ydisp);

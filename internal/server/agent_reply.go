@@ -78,132 +78,161 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		agentFail(w, markNotSent(err))
 		return
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	if !e.loaded() {
+		s.agents.readAll(e)
+		select {
+		case <-e.ready:
+		case <-r.Context().Done():
+			fail(w, markNotSent(r.Context().Err()))
+			return
+		}
+	}
 	wrote := false
-	err = store.WithRunLock(run, func() error {
-		if now, gerr := s.PTY.Get(info.ID); gerr == nil {
-			if !now.Alive || AgentRunOf(now) != run {
+	for attempt := range 4 {
+		var needRebuild bool
+		var rebuildManifest model.Manifest
+		e.mu.Lock()
+		err = store.WithRunLock(run, func() error {
+			if now, gerr := s.PTY.Get(info.ID); gerr == nil {
+				if !now.Alive || AgentRunOf(now) != run {
+					return errStaleQuestion
+				}
+				info = now
+			} else if ptyd.NotFound(gerr) {
 				return errStaleQuestion
 			}
-			info = now
-		} else if ptyd.NotFound(gerr) {
-			return errStaleQuestion
-		}
-		// Bypass both the polling cache and debounced view. An earlier GET
-		// or Mac snapshot is never authority to answer a waiting question.
-		e.snap = e.loader.Load(e.manifest)
-		e.loadedAt = time.Now()
-		// Run-level refusals come before the display state: a key typed in
-		// the terminal must not hide a permission dialog (BG1-03).
-		if err := remoteRefusal(e.manifest, e.snap, e.track.ResetAt, nil); err != nil {
-			return err
-		}
-		answeredAt := s.agents.permissionAnsweredAt(info.ID, info.InputAt, false) // under e.mu: never wait
-		current := answeredPermissions(e.snap, answeredAt, s.agents.permissionDialogOpen(e, info.ID, answeredAt, 0))
-		raw := state.Of(current, e.track.ResetAt, time.Now())
-		if raw.State != state.Waiting || raw.Interrupted {
-			return errStaleQuestion
-		}
-		base, k := splitItemID(body.QuestionID)
-		var matched *model.Ask
-		for _, a := range e.snap.Agents {
-			if a.Ask == nil || a.Status.Ended() || !a.Ask.At.After(e.track.ResetAt) {
-				continue
+			// Bypass both the polling cache and debounced view. An earlier GET
+			// or Mac snapshot is never authority to answer a waiting question.
+			now := time.Now()
+			if snap, ok := e.loader.Refresh(e.manifest); ok {
+				e.snap, e.metadata, e.loadedAt = snap, e.loader.TaskMetadata(), now
+			} else if attempt < 3 {
+				needRebuild = true
+				rebuildManifest = e.manifest
+				return nil
+			} else {
+				e.snap, e.metadata, e.loadedAt = e.loader.Load(e.manifest), e.loader.TaskMetadata(), now
 			}
-			member := a.ID
-			if a.ParentID == "" {
-				member = ""
-			}
-			if member == body.Agent && questionIdentity(e.manifest, a) == base {
-				matched = a.Ask
-			}
-		}
-		if matched == nil {
-			return errStaleQuestion
-		}
-		// Keep only the latest claim for each member. The native question
-		// can stay visible until its next hook arrives; a second client or
-		// serve restart must not submit it again during that interval.
-		claims := map[string]string{}
-		if err := store.Read(run, "question-replies.json", &claims); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		// Several questions: only the one the screen shows takes an answer,
-		// after a fresh read (BG158-01). The claim then is that question and
-		// the terminal's input time after Argo's keys: the same question
-		// again with no input since is a second click before the dialog
-		// repainted; after the user typed in the terminal it may be answered
-		// again (they went back to it).
-		claim := body.QuestionID
-		target, submit := matched, false
-		if n := len(matched.Items); n > 1 {
-			if k < 0 || k >= n {
-				return errStaleQuestion
-			}
-			pos, ok := s.dialogPosition(info.ID, e.manifest.Profile.Engine, matched.Items)
-			if err := positionRefusal(pos, ok, k); err != nil {
+			// Run-level refusals come before the display state: a key typed in
+			// the terminal must not hide a permission dialog (BG1-03).
+			if err := remoteRefusal(e.manifest, e.snap, e.track.ResetAt, nil); err != nil {
 				return err
 			}
-			now, err := s.PTY.Get(info.ID)
+			answeredAt := s.agents.permissionAnsweredAt(info.ID, info.InputAt, false) // under e.mu: never wait
+			current := answeredPermissions(e.snap, answeredAt, s.agents.permissionDialogOpen(e, info.ID, answeredAt, 0))
+			raw := state.Of(current, e.track.ResetAt, time.Now())
+			if raw.State != state.Waiting || raw.Interrupted {
+				return errStaleQuestion
+			}
+			base, k := splitItemID(body.QuestionID)
+			var matched *model.Ask
+			for _, a := range e.snap.Agents {
+				if a.Ask == nil || a.Status.Ended() || !a.Ask.At.After(e.track.ResetAt) {
+					continue
+				}
+				member := a.ID
+				if a.ParentID == "" {
+					member = ""
+				}
+				if member == body.Agent && questionIdentity(e.manifest, a) == base {
+					matched = a.Ask
+				}
+			}
+			if matched == nil {
+				return errStaleQuestion
+			}
+			// Keep only the latest claim for each member. The native question
+			// can stay visible until its next hook arrives; a second client or
+			// serve restart must not submit it again during that interval.
+			claims := map[string]string{}
+			if err := store.Read(run, "question-replies.json", &claims); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			// Several questions: only the one the screen shows takes an answer,
+			// after a fresh read (BG158-01). The claim then is that question and
+			// the terminal's input time after Argo's keys: the same question
+			// again with no input since is a second click before the dialog
+			// repainted; after the user typed in the terminal it may be answered
+			// again (they went back to it).
+			claim := body.QuestionID
+			target, submit := matched, false
+			if n := len(matched.Items); n > 1 {
+				if k < 0 || k >= n {
+					return errStaleQuestion
+				}
+				pos, ok := s.dialogPosition(info.ID, e.manifest.Profile.Engine, matched.Items)
+				if err := positionRefusal(pos, ok, k); err != nil {
+					return err
+				}
+				now, err := s.PTY.Get(info.ID)
+				if err != nil {
+					return err
+				}
+				// A claim without its input time (that read failed) also stands.
+				if c := claims[body.Agent]; c == claim || c == claim+"@"+now.InputAt.UTC().Format(time.RFC3339Nano) {
+					return errStaleQuestion
+				}
+				target, submit = itemAsk(matched, k), submitsAfter(e.manifest.Profile.Engine, pos, k, n)
+			} else if claims[body.Agent] == claim {
+				return errStaleQuestion
+			} else if k != 0 {
+				return errStaleQuestion
+			} else if engine := e.manifest.Profile.Engine; (engine == "claude" || engine == "codex") && info.InputAt.After(matched.At) {
+				screen, serr := askScreen(s, info.ID)
+				if serr != nil || !(providers.DialogShown(engine, screen.Lines) || (engine == "claude" && providers.ClaudePermissionShown(screen.Lines))) {
+					return errStaleQuestion
+				}
+			}
+			if err := remoteRefusal(e.manifest, e.snap, e.track.ResetAt, target); err != nil {
+				return err
+			}
+			keys, err := answerKeys(e.manifest.Profile.Engine, target, text)
 			if err != nil {
 				return err
 			}
-			// A claim without its input time (that read failed) also stands.
-			if c := claims[body.Agent]; c == claim || c == claim+"@"+now.InputAt.UTC().Format(time.RFC3339Nano) {
-				return errStaleQuestion
+			if submit {
+				keys = append(keys, '1')
 			}
-			target, submit = itemAsk(matched, k), submitsAfter(e.manifest.Profile.Engine, pos, k, n)
-		} else if claims[body.Agent] == claim {
-			return errStaleQuestion
-		} else if k != 0 {
-			return errStaleQuestion
-		} else if engine := e.manifest.Profile.Engine; (engine == "claude" || engine == "codex") && info.InputAt.After(matched.At) {
-			screen, serr := askScreen(s, info.ID)
-			if serr != nil || !(providers.DialogShown(engine, screen.Lines) || (engine == "claude" && providers.ClaudePermissionShown(screen.Lines))) {
-				return errStaleQuestion
+			if err := r.Context().Err(); err != nil {
+				return err
 			}
-		}
-		if err := remoteRefusal(e.manifest, e.snap, e.track.ResetAt, target); err != nil {
-			return err
-		}
-		keys, err := answerKeys(e.manifest.Profile.Engine, target, text)
-		if err != nil {
-			return err
-		}
-		if submit {
-			keys = append(keys, '1')
-		}
-		if err := r.Context().Err(); err != nil {
-			return err
-		}
-		claims[body.Agent] = claim
-		wrote = true
-		if err := store.Write(run, "question-replies.json", claims); err != nil {
-			return err
-		}
-		// Claim before writing: an uncertain/partial PTY failure retains
-		// the reply on the Mac and requires checking the terminal, never
-		// an automatic retry that could answer the next question.
-		if err := s.writeAgentInput(info, keys, true); err != nil {
-			return err
-		}
-		if len(matched.Items) > 1 {
-			// Bind the claim to the input time these keys left.
-			if now, err := s.PTY.Get(info.ID); err == nil {
-				claims[body.Agent] = claim + "@" + now.InputAt.UTC().Format(time.RFC3339Nano)
-				if err := store.Write(run, "question-replies.json", claims); err != nil {
-					return err
+			claims[body.Agent] = claim
+			wrote = true
+			if err := store.Write(run, "question-replies.json", claims); err != nil {
+				return err
+			}
+			// Claim before writing: an uncertain/partial PTY failure retains
+			// the reply on the Mac and requires checking the terminal, never
+			// an automatic retry that could answer the next question.
+			if err := s.writeAgentInput(info, keys, true); err != nil {
+				return err
+			}
+			if len(matched.Items) > 1 {
+				// Bind the claim to the input time these keys left.
+				if now, err := s.PTY.Get(info.ID); err == nil {
+					claims[body.Agent] = claim + "@" + now.InputAt.UTC().Format(time.RFC3339Nano)
+					if err := store.Write(run, "question-replies.json", claims); err != nil {
+						return err
+					}
 				}
 			}
+			// Only a successful PTY write acknowledges this exact question.
+			// A retained dedupe claim after a partial/failed write is not a reply.
+			if !slices.Contains(e.waitingCurrent, body.QuestionID) {
+				e.waitingCurrent = append(e.waitingCurrent, body.QuestionID)
+			}
+			return e.acknowledgeWaiting([]string{body.QuestionID})
+		})
+		e.mu.Unlock()
+		if !needRebuild || err != nil {
+			break
 		}
-		// Only a successful PTY write acknowledges this exact question.
-		// A retained dedupe claim after a partial/failed write is not a reply.
-		if !slices.Contains(e.waitingCurrent, body.QuestionID) {
-			e.waitingCurrent = append(e.waitingCurrent, body.QuestionID)
+		if rerr := r.Context().Err(); rerr != nil {
+			err = rerr
+			break
 		}
-		return e.acknowledgeWaiting([]string{body.QuestionID})
-	})
+		s.agents.rebuildEntry(e, rebuildManifest)
+	}
 	if err != nil {
 		if wrote {
 			err = markMaybeSent(err)
@@ -269,20 +298,41 @@ func (s *Server) writeUnlessWaiting(run, terminal string, inputAt time.Time, wai
 	if err != nil {
 		return err
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return store.WithRunLock(run, func() error {
-		e.snap = e.loader.Load(e.manifest)
-		e.loadedAt = time.Now()
-		// A key on a permission dialog answers nothing until the dialog left
-		// the screen (BG86-01).
-		answeredAt := s.agents.permissionAnsweredAt(terminal, inputAt, false) // under e.mu: never wait
-		open := s.agents.permissionDialogOpen(e, terminal, answeredAt, 0)
-		if state.Of(answeredPermissions(e.snap, answeredAt, open), e.track.ResetAt, time.Now()).State == state.Waiting {
-			return waiting
+	if !e.loaded() {
+		s.agents.readAll(e)
+		<-e.ready
+	}
+	for attempt := range 4 {
+		var needRebuild bool
+		var rebuildManifest model.Manifest
+		e.mu.Lock()
+		err := store.WithRunLock(run, func() error {
+			now := time.Now()
+			if snap, ok := e.loader.Refresh(e.manifest); ok {
+				e.snap, e.metadata, e.loadedAt = snap, e.loader.TaskMetadata(), now
+			} else if attempt < 3 {
+				needRebuild = true
+				rebuildManifest = e.manifest
+				return nil
+			} else {
+				e.snap, e.metadata, e.loadedAt = e.loader.Load(e.manifest), e.loader.TaskMetadata(), now
+			}
+			// A key on a permission dialog answers nothing until the dialog left
+			// the screen (BG86-01).
+			answeredAt := s.agents.permissionAnsweredAt(terminal, inputAt, false) // under e.mu: never wait
+			open := s.agents.permissionDialogOpen(e, terminal, answeredAt, 0)
+			if state.Of(answeredPermissions(e.snap, answeredAt, open), e.track.ResetAt, time.Now()).State == state.Waiting {
+				return waiting
+			}
+			return write()
+		})
+		e.mu.Unlock()
+		if !needRebuild || err != nil {
+			return err
 		}
-		return write()
-	})
+		s.agents.rebuildEntry(e, rebuildManifest)
+	}
+	return nil
 }
 
 // noHookCLI is a CLI without hooks a submit types into, run or typed by

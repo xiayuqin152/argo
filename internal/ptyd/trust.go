@@ -147,7 +147,7 @@ func (t *trustObserver) resizeLocked(cols, rows int) {
 	}
 	if t.phase == trustWaitScreen {
 		t.cols, t.rows = cols, rows
-		t.emu.Resize(cols, rows)
+		t.emu.Resize(max(cols, 1), max(rows, 1))
 		t.feedEnd = -1
 		return
 	}
@@ -207,7 +207,7 @@ func (t *trustObserver) observe(term *terminal, chunk []byte, outputEnd int64) {
 	if t.closed || t.emu == nil {
 		return
 	}
-	if _, err := t.emu.Write(chunk); err != nil {
+	if err := safeEmulatorWrite(t.emu, chunk); err != nil {
 		t.finishLocked(trustRejected, "vt write failed")
 		log.Printf("ptyd: native trust observer stopped: %v", err)
 		return

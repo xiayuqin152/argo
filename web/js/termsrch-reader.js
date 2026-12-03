@@ -191,6 +191,7 @@ export class SearchBufferReader {
       for (const y of this.screen) this.dirty.add(y);
       this.extend(this.term.buffer.active.length);
     }
+    if (this.ops.length > 512) { this.reset(); return; }
   }
 
   read(full) {

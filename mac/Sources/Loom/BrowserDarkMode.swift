@@ -25,11 +25,6 @@ final class BrowserDarkModeController {
         return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: world)
     }()
 
-    private struct CacheEntry {
-        let payload: [String: Any]
-        let expiresAt: UInt64
-    }
-
     private let settings: BrowserDarkModeSettings
     private(set) var configuration: BrowserDarkModeConfiguration
     private var cachedConfig: BrowserDarkModeConfiguration?
@@ -39,9 +34,16 @@ final class BrowserDarkModeController {
     private var viaDevMachine = false
     private var socksPort: Int? = 0
     private var fetchSession: URLSession?
-    private var fetchCache: [String: CacheEntry] = [:]
+    private var fetchCache = BrowserDarkFetchCache<[String: Any]>(
+        ttl: BrowserDarkModeController.cacheTTL,
+        maxEntries: BrowserDarkModeController.maxCacheEntries,
+        maxBytes: BrowserDarkModeController.maxCacheBytes
+    )
+    private var networkGeneration: UInt64 = 0
+    private var isShutdown = false
     private static let cacheTTL: UInt64 = 60_000_000_000
     private static let maxCacheEntries = 64
+    private static let maxCacheBytes = 32 * 1024 * 1024
 
     init(settings: BrowserDarkModeSettings = BrowserDarkModeSettings()) {
         self.settings = settings
@@ -64,9 +66,12 @@ final class BrowserDarkModeController {
     }
 
     func configureNetwork(socksPort: Int?, remote: Bool, viaDevMachine: Bool) {
-        if self.socksPort == socksPort, self.remoteHost == remote, self.viaDevMachine == viaDevMachine {
+        let wasShutdown = isShutdown
+        isShutdown = false
+        if !wasShutdown, self.socksPort == socksPort, self.remoteHost == remote, self.viaDevMachine == viaDevMachine {
             return
         }
+        networkGeneration &+= 1
         self.socksPort = socksPort
         self.remoteHost = remote
         self.viaDevMachine = viaDevMachine
@@ -76,6 +81,8 @@ final class BrowserDarkModeController {
     }
 
     func shutdown() {
+        isShutdown = true
+        networkGeneration &+= 1
         fetchSession?.invalidateAndCancel()
         fetchSession = nil
         fetchCache.removeAll()
@@ -103,6 +110,9 @@ final class BrowserDarkModeController {
     }
 
     func fetchCrossOriginResource(_ body: Any) async -> [String: Any] {
+        guard !isShutdown else {
+            return ["ok": false, "error": "closed"]
+        }
         guard configuration.darkens else {
             return ["ok": false, "error": "dark mode disabled"]
         }
@@ -121,9 +131,10 @@ final class BrowserDarkModeController {
         }
         let cacheKey = "\(responseType)\u{0}\(url.absoluteString)"
         let now = DispatchTime.now().uptimeNanoseconds
-        if let cached = fetchCache[cacheKey], cached.expiresAt > now {
-            return cached.payload
+        if let cached = fetchCache.get(cacheKey, now: now) {
+            return cached
         }
+        let generation = networkGeneration
         let session = activeFetchSession(socksPort: socksPort)
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
@@ -131,40 +142,24 @@ final class BrowserDarkModeController {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpShouldHandleCookies = false
         let fetcher = DarkFetchTask(remote: remote, viaDevMachine: viaDev, responseType: responseType)
+        // Create, bind delegate, and resume synchronously on @MainActor before
+        // suspending so configureNetwork()/shutdown() cannot invalidate `session`
+        // across an actor hop before task creation.
+        let task = fetcher.start(request: request, on: session)
         do {
-            let fetched = try await fetcher.run(request: request, on: session)
-            let mime = BrowserDarkFetchPolicy.normalizedMimeType(fetched.contentType)
-            let payload: [String: Any]
-            if responseType == "data-url" {
-                let effectiveMime = mime.isEmpty ? "application/octet-stream" : mime
-                payload = [
-                    "ok": true,
-                    "status": fetched.statusCode,
-                    "contentType": effectiveMime,
-                    "dataURL": "data:\(effectiveMime);base64,\(fetched.data.base64EncodedString())",
-                ]
-            } else {
-                let text = String(data: fetched.data, encoding: .utf8) ?? String(decoding: fetched.data, as: UTF8.self)
-                payload = [
-                    "ok": true,
-                    "status": fetched.statusCode,
-                    "contentType": mime.isEmpty ? "text/css" : mime,
-                    "text": text,
-                ]
+            let fetched = try await fetcher.wait(for: task)
+            let payload = fetched.payload()
+            if !isShutdown && generation == networkGeneration {
+                storeCache(cacheKey, payload: payload, byteCount: fetched.byteCount, now: DispatchTime.now().uptimeNanoseconds)
             }
-            storeCache(cacheKey, payload: payload, now: DispatchTime.now().uptimeNanoseconds)
             return payload
         } catch {
             return ["ok": false, "error": error.localizedDescription]
         }
     }
 
-    private func storeCache(_ key: String, payload: [String: Any], now: UInt64) {
-        fetchCache = fetchCache.filter { $0.value.expiresAt > now }
-        if fetchCache.count >= Self.maxCacheEntries, let oldest = fetchCache.min(by: { $0.value.expiresAt < $1.value.expiresAt })?.key {
-            fetchCache.removeValue(forKey: oldest)
-        }
-        fetchCache[key] = CacheEntry(payload: payload, expiresAt: now + Self.cacheTTL)
+    private func storeCache(_ key: String, payload: [String: Any], byteCount: Int, now: UInt64) {
+        fetchCache.store(key, value: payload, byteCount: byteCount, now: now)
     }
 
     private func activeFetchSession(socksPort: Int) -> URLSession {
@@ -276,9 +271,34 @@ private final class BrowserDarkFetchRelay: NSObject, WKScriptMessageHandlerWithR
 }
 
 private struct DarkFetchResult: Sendable {
+    enum Body: Sendable {
+        case text(String)
+        case dataURL(String)
+    }
+
     let statusCode: Int
-    let contentType: String?
-    let data: Data
+    let contentType: String
+    let body: Body
+    let byteCount: Int
+
+    func payload() -> [String: Any] {
+        switch body {
+        case .dataURL(let dataURL):
+            return [
+                "ok": true,
+                "status": statusCode,
+                "contentType": contentType,
+                "dataURL": dataURL,
+            ]
+        case .text(let text):
+            return [
+                "ok": true,
+                "status": statusCode,
+                "contentType": contentType,
+                "text": text,
+            ]
+        }
+    }
 }
 
 private struct DarkFetchError: LocalizedError {
@@ -286,9 +306,10 @@ private struct DarkFetchError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-/// Executes one bounded, cookie-less cross-origin resource fetch completely off
-/// the main actor, validating every redirect and aborting immediately if status,
-/// content-type, or size exceeds `BrowserDarkFetchPolicy`.
+/// Executes one bounded, cookie-less cross-origin resource fetch with all
+/// delegate callbacks and payload encoding off the main actor, validating every
+/// redirect and aborting immediately if status, content-type, or size exceeds
+/// `BrowserDarkFetchPolicy`.
 private final class DarkFetchTask: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let remote: Bool
     private let viaDevMachine: Bool
@@ -300,6 +321,7 @@ private final class DarkFetchTask: NSObject, URLSessionDataDelegate, @unchecked 
     private var data = Data()
     private var failure: Error?
     private var cancelled = false
+    private var completedResult: Result<DarkFetchResult, Error>?
     private var continuation: CheckedContinuation<DarkFetchResult, Error>?
 
     init(remote: Bool, viaDevMachine: Bool, responseType: String) {
@@ -308,12 +330,25 @@ private final class DarkFetchTask: NSObject, URLSessionDataDelegate, @unchecked 
         self.responseType = responseType
     }
 
-    func run(request: URLRequest, on session: URLSession) async throws -> DarkFetchResult {
+    /// Creates, attaches delegate to, and resumes the task synchronously on
+    /// the caller's executor so session invalidation cannot interleave before
+    /// task creation.
+    func start(request: URLRequest, on session: URLSession) -> URLSessionDataTask {
         let task = session.dataTask(with: request)
         task.delegate = self
-        return try await withTaskCancellationHandler {
+        task.resume()
+        return task
+    }
+
+    func wait(for task: URLSessionDataTask) async throws -> DarkFetchResult {
+        try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 lock.lock()
+                if let done = completedResult {
+                    lock.unlock()
+                    cont.resume(with: done)
+                    return
+                }
                 if cancelled {
                     lock.unlock()
                     cont.resume(throwing: CancellationError())
@@ -321,21 +356,36 @@ private final class DarkFetchTask: NSObject, URLSessionDataDelegate, @unchecked 
                 }
                 continuation = cont
                 lock.unlock()
-                task.resume()
             }
         } onCancel: {
             lock.lock()
             cancelled = true
             let cont = continuation
             continuation = nil
+            if completedResult == nil {
+                completedResult = .failure(CancellationError())
+            }
             lock.unlock()
             task.cancel()
             cont?.resume(throwing: CancellationError())
         }
     }
 
+    private func recordFailure(_ message: String) {
+        lock.lock()
+        if failure == nil {
+            failure = DarkFetchError(message: message)
+        }
+        lock.unlock()
+    }
+
     private func finish(_ result: Result<DarkFetchResult, Error>) {
         lock.lock()
+        guard completedResult == nil else {
+            lock.unlock()
+            return
+        }
+        completedResult = result
         let cont = continuation
         continuation = nil
         lock.unlock()
@@ -353,9 +403,7 @@ private final class DarkFetchTask: NSObject, URLSessionDataDelegate, @unchecked 
         guard count <= BrowserDarkFetchPolicy.maxRedirects,
               let target = request.url?.absoluteString,
               BrowserDarkFetchPolicy.validatedURL(target, remote: remote, viaDevMachine: viaDevMachine) != nil else {
-            lock.lock()
-            failure = DarkFetchError(message: "blocked redirect")
-            lock.unlock()
+            recordFailure("blocked redirect")
             completionHandler(nil)
             return
         }
@@ -367,28 +415,40 @@ private final class DarkFetchTask: NSObject, URLSessionDataDelegate, @unchecked 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        lock.lock()
+        let hasFailure = failure != nil
+        lock.unlock()
+        if hasFailure {
+            completionHandler(.cancel)
+            return
+        }
         guard let http = response as? HTTPURLResponse else {
-            lock.lock(); failure = DarkFetchError(message: "non-http response"); lock.unlock()
+            recordFailure("non-http response")
             completionHandler(.cancel)
             return
         }
         guard (200...299).contains(http.statusCode) else {
-            lock.lock(); failure = DarkFetchError(message: "http \(http.statusCode)"); lock.unlock()
+            recordFailure("http \(http.statusCode)")
             completionHandler(.cancel)
             return
         }
         let ct = http.value(forHTTPHeaderField: "Content-Type")
         guard BrowserDarkFetchPolicy.isAllowedContentType(ct, responseType: responseType) else {
-            lock.lock(); failure = DarkFetchError(message: "unsupported content-type"); lock.unlock()
+            recordFailure("unsupported content-type")
             completionHandler(.cancel)
             return
         }
         if http.expectedContentLength > Int64(BrowserDarkFetchPolicy.maxResponseBytes) {
-            lock.lock(); failure = DarkFetchError(message: "response too large"); lock.unlock()
+            recordFailure("response too large")
             completionHandler(.cancel)
             return
         }
         lock.lock()
+        if failure != nil {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
         statusCode = http.statusCode
         contentType = ct
         if http.expectedContentLength > 0 {
@@ -400,6 +460,11 @@ private final class DarkFetchTask: NSObject, URLSessionDataDelegate, @unchecked 
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
         lock.lock()
+        if failure != nil {
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
         if data.count + chunk.count > BrowserDarkFetchPolicy.maxResponseBytes {
             failure = DarkFetchError(message: "response too large")
             lock.unlock()
@@ -416,13 +481,33 @@ private final class DarkFetchTask: NSObject, URLSessionDataDelegate, @unchecked 
         let status = statusCode
         let ct = contentType
         let bytes = data
+        data = Data()
         lock.unlock()
         if let explicit {
             finish(.failure(explicit))
         } else if let error {
             finish(.failure(error))
         } else if (200...299).contains(status) {
-            finish(.success(DarkFetchResult(statusCode: status, contentType: ct, data: bytes)))
+            let mime = BrowserDarkFetchPolicy.normalizedMimeType(ct)
+            if responseType == "data-url" {
+                let effectiveMime = mime.isEmpty ? "application/octet-stream" : mime
+                let dataURL = "data:\(effectiveMime);base64,\(bytes.base64EncodedString())"
+                finish(.success(DarkFetchResult(
+                    statusCode: status,
+                    contentType: effectiveMime,
+                    body: .dataURL(dataURL),
+                    byteCount: dataURL.utf8.count
+                )))
+            } else {
+                let effectiveMime = mime.isEmpty ? "text/css" : mime
+                let text = String(data: bytes, encoding: .utf8) ?? String(decoding: bytes, as: UTF8.self)
+                finish(.success(DarkFetchResult(
+                    statusCode: status,
+                    contentType: effectiveMime,
+                    body: .text(text),
+                    byteCount: text.utf8.count
+                )))
+            }
         } else {
             finish(.failure(DarkFetchError(message: "http \(status)")))
         }

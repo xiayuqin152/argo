@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,7 @@ var killGrace = 3 * time.Second
 type Server struct {
 	mu        sync.Mutex
 	terms     map[string]*terminal
+	creating  map[string]chan struct{} // in-flight viewer creates; lookup(id) waits per-ID if FIFO gate falls back
 	subs      map[chan Event]struct{}
 	listener  net.Listener
 	closed    bool
@@ -77,6 +79,7 @@ func NewServer() *Server {
 	hcb := newHCBackend("")
 	s := &Server{
 		terms:     map[string]*terminal{},
+		creating:  map[string]chan struct{}{},
 		subs:      map[chan Event]struct{}{},
 		uid:       os.Getuid(),
 		baseEnv:   append(kept, "TERM_PROGRAM="+hostenv.Program),
@@ -219,6 +222,11 @@ func (s *Server) Serve() error {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("ptyd: recovered panic handling client pid=%d: %v\n%s", peer.PID, r, debug.Stack())
+				}
+			}()
 			s.handle(uc, peer)
 		}()
 	}
@@ -230,6 +238,7 @@ func (s *Server) Close() {
 		s.mu.Lock()
 		s.closed = true
 		ln := s.listener
+		backend := s.backend
 		terms := make([]*terminal, 0, len(s.terms))
 		for _, t := range s.terms {
 			terms = append(terms, t)
@@ -254,8 +263,8 @@ func (s *Server) Close() {
 			}
 			t.close()
 		}
-		if s.backend != nil {
-			s.backend.Close()
+		if backend != nil {
+			backend.Close()
 		}
 		if s.socket != "" {
 			os.Remove(s.socket)
@@ -275,6 +284,7 @@ func (s *Server) CloseDetach() {
 		s.mu.Lock()
 		s.closed = true
 		ln := s.listener
+		backend := s.backend
 		terms := make([]*terminal, 0, len(s.terms))
 		for _, t := range s.terms {
 			terms = append(terms, t)
@@ -288,8 +298,8 @@ func (s *Server) CloseDetach() {
 			t.detaching.Store(true)
 			t.close()
 		}
-		if s.backend != nil {
-			s.backend.CloseDetach()
+		if backend != nil {
+			backend.CloseDetach()
 		}
 		if s.socket != "" {
 			os.Remove(s.socket)
@@ -413,31 +423,38 @@ func (s *Server) handle(conn net.Conn, peer peercred.Process) {
 }
 
 func (s *Server) lookup(id string) (*terminal, error) {
-	s.mu.Lock()
-	t := s.terms[id]
-	if t != nil {
-		removing := t.removing
+	for {
+		s.mu.Lock()
+		t := s.terms[id]
+		if t != nil {
+			removing := t.removing
+			s.mu.Unlock()
+			if removing {
+				return nil, errors.New("terminal not found")
+			}
+			return t, nil
+		}
+		if wait := s.creating[id]; wait != nil {
+			s.mu.Unlock()
+			<-wait
+			continue
+		}
+		backend := s.backend
+		closed := s.closed
+		s.mu.Unlock()
+		if closed || backend == nil || !strings.HasPrefix(id, externalTermIDPrefix) {
+			return nil, errors.New("terminal not found")
+		}
+		backend.SyncExternal(s, id)
+		s.mu.Lock()
+		t = s.terms[id]
+		removing := t == nil || t.removing
 		s.mu.Unlock()
 		if removing {
 			return nil, errors.New("terminal not found")
 		}
 		return t, nil
 	}
-	backend := s.backend
-	closed := s.closed
-	s.mu.Unlock()
-	if closed || backend == nil || !strings.HasPrefix(id, externalTermIDPrefix) {
-		return nil, errors.New("terminal not found")
-	}
-	backend.SyncExternal(s, id)
-	s.mu.Lock()
-	t = s.terms[id]
-	removing := t == nil || t.removing
-	s.mu.Unlock()
-	if removing {
-		return nil, errors.New("terminal not found")
-	}
-	return t, nil
 }
 
 func errResponse(err error) Response { return Response{Error: err.Error()} }
@@ -620,8 +637,11 @@ func (s *Server) request(req Request) Response {
 		}
 		return Response{OK: true}
 	case "sync-ws-name":
-		if s.backend != nil {
-			s.backend.SyncWorkspaceName(s, req.WS, req.Title, req.Folders)
+		s.mu.Lock()
+		backend := s.backend
+		s.mu.Unlock()
+		if backend != nil {
+			backend.SyncWorkspaceName(s, req.WS, req.Title, req.Folders)
 		}
 		return Response{OK: true}
 	case "kill":
@@ -756,37 +776,59 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		displayTitle = auto
 	}
 
-	// Publish this wrapper under the same lookup lock before its first RPC.
-	locked := false
-	if viewer != nil {
-		s.mu.Lock()
-		locked = true
-	}
-	defer func() {
-		if locked {
-			s.mu.Unlock()
+	// Initialize s.backend and register any viewer create barrier under a brief
+	// s.mu critical section, then run backend.Start outside s.mu so slow
+	// herdr-core Start/Attach RPCs never stall concurrent list/get/screen/input
+	// requests. For viewer != nil, HoldStartGate keeps the child paused on the
+	// ahc-gate FIFO until s.terms[id] and readLoop are live; s.creating[id]
+	// synchronizes lookup(id) if FIFO creation falls back.
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		if trust != nil {
+			trust.close()
 		}
-	}()
-
+		return nil, errors.New("ptyd is shutting down")
+	}
 	if s.backend == nil {
 		hcb := newHCBackend("")
 		hcb.BindServer(s)
 		s.backend = hcb
 	}
-	sess, err := s.backend.Start(sessionStartSpec{
-		ID:         id,
-		WS:         spec.WS,
-		WSName:     spec.WSName,
-		Context:    spec.Context,
-		CWD:        spec.CWD,
-		Title:      displayTitle,
-		OrigArgv0:  argv[0],
-		Command:    runArgv,
-		Env:        env,
-		Cols:       cols,
-		Rows:       rows,
-		Agent:      spec.Agent,
-		LoginShell: isLoginShell,
+	backend := s.backend
+	var createDone chan struct{}
+	if viewer != nil {
+		if s.creating == nil {
+			s.creating = map[string]chan struct{}{}
+		}
+		createDone = make(chan struct{})
+		s.creating[id] = createDone
+	}
+	s.mu.Unlock()
+	defer func() {
+		if createDone != nil {
+			s.mu.Lock()
+			delete(s.creating, id)
+			s.mu.Unlock()
+			close(createDone)
+		}
+	}()
+
+	sess, err := backend.Start(sessionStartSpec{
+		ID:            id,
+		WS:            spec.WS,
+		WSName:        spec.WSName,
+		Context:       spec.Context,
+		CWD:           spec.CWD,
+		Title:         displayTitle,
+		OrigArgv0:     argv[0],
+		Command:       runArgv,
+		Env:           env,
+		Cols:          cols,
+		Rows:          rows,
+		Agent:         spec.Agent,
+		LoginShell:    isLoginShell,
+		HoldStartGate: viewer != nil,
 	})
 	if err != nil {
 		if trust != nil {
@@ -794,6 +836,7 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		}
 		return nil, err
 	}
+	defer sess.ReleaseStartGate()
 
 	pid := sess.PID()
 	t := &terminal{
@@ -835,15 +878,19 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 	t.titleSig = titleSignature(t.meta.Title)
 	t.cond = sync.NewCond(&t.mu)
 	sess.BindTerminal(t)
-	if !locked {
-		s.mu.Lock()
-		locked = true
-	}
+	s.mu.Lock()
 	if s.closed {
+		if createDone != nil {
+			delete(s.creating, id)
+		}
 		s.mu.Unlock()
-		locked = false
+		if createDone != nil {
+			close(createDone)
+			createDone = nil
+		}
 		fgDone := t.hangupForeground()
 		<-sess.Hangup(pid, t.exited, fgDone)
+		sess.ReleaseStartGate()
 		_ = sess.Close()
 		if trust != nil {
 			trust.close()
@@ -851,11 +898,18 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		return nil, errors.New("ptyd is shutting down")
 	}
 	s.terms[t.meta.ID] = t
+	if createDone != nil {
+		delete(s.creating, id)
+	}
 	s.mu.Unlock()
-	locked = false
 	go t.readLoop()
 	go t.waitLoop()
 	go t.inputLoop()
+	if createDone != nil {
+		close(createDone)
+		createDone = nil
+	}
+	sess.ReleaseStartGate()
 	s.publish(Event{Type: "created", ID: t.meta.ID})
 	return t, nil
 }
@@ -1537,7 +1591,7 @@ func (t *terminal) hangupForeground() <-chan struct{} {
 	var members []procid.Info
 	if pgid > 0 && pgid != t.meta.PID {
 		for _, pid := range procid.Tree(t.meta.PID) {
-			if p, ok := procid.Stat(pid); ok && !p.Zombie && p.PGID == pgid {
+			if p, ok := procid.StatMeta(pid); ok && !p.Zombie && p.PGID == pgid {
 				members = append(members, p)
 			}
 		}
@@ -1553,7 +1607,7 @@ func (t *terminal) hangupForeground() <-chan struct{} {
 		for {
 			alive := false
 			for _, p := range members {
-				if current, ok := procid.Stat(p.PID); ok && !current.Zombie && current.Start == p.Start && current.PGID == pgid {
+				if current, ok := procid.StatMeta(p.PID); ok && !current.Zombie && current.Start == p.Start && current.PGID == pgid {
 					alive = true
 					break
 				}

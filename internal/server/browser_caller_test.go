@@ -82,6 +82,9 @@ func (c *callerTree) pid(name string) int {
 		if err != nil {
 			c.t.Fatalf("pid file %s: %q", name, b)
 		}
+		if st, ok := procid.StatMeta(pid); ok && st.Name != "sleep" {
+			continue // wait for forked shell child to complete execve("sleep")
+		}
 		c.t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
 		return pid
 	}

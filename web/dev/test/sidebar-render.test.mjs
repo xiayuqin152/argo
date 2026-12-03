@@ -117,6 +117,7 @@ function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null } = 
     this.fixture = {
       init: () => { const node = h('aside'); document.body.append(node); initSidebar(node, { pick: (...args) => calls.push(args) }); },
       render, getTree: () => treeEl, getSearch: () => searchEl, bus,
+      addAgentRowExtra, refreshAgentExtras,
       collapse: id => toggleWorkspace(id), toggleProj: id => toggleProject(id), setQuery: value => { q = value; render(); },
       terminals: rows => agentTerminalCache.set('all', rows),
     };
@@ -440,3 +441,44 @@ test('cachedWorkspaceLineage validates object identity and isolates pinned and m
   assert.equal(multi.lineageCalls, 0, 'multi-host lineage caches stay warm across both hosts');
 });
 
+test('navExtras passes workspace id into callbacks, appends badge nodes to sidebar agent rows, and invalidates row cache on changes', () => {
+  const p = page({ workspaces: 2, sessions: 2 });
+  // Remove explicit a.ws from one agent so ws.id fallback is also exercised.
+  delete p.app.agentsByWs.get('w0')[0].ws;
+  const seenWs = [];
+  let activeBadge = '展开浏览器';
+  p.addAgentRowExtra((a) => {
+    seenWs.push([a.run, a.ws]);
+    if (a.ws !== 'w0' || a.run !== 'run-0-0' || !activeBadge) return null;
+    const btn = p.document.createElement('button');
+    btn.classList.add('bw-busy');
+    btn.textContent = activeBadge;
+    return { node: btn, label: activeBadge };
+  }, { nav: true });
+
+  p.render();
+  const row0 = p.row('term-0-0');
+  const row1 = p.row('term-1-0');
+  assert.ok(seenWs.some(([run, ws]) => run === 'run-0-0' && ws === 'w0'), 'navExtras receives fallback ws.id');
+  assert.ok(seenWs.some(([run, ws]) => run === 'run-1-0' && ws === 'w1'), 'navExtras receives workspace id for other workspaces');
+  const badge = row0.querySelector('.bw-busy');
+  assert.ok(badge, 'agentRowEl appends navExtras badge DOM node');
+  assert.equal(badge.textContent, '展开浏览器');
+  assert.equal(row1.querySelector('.bw-busy'), null, 'workspace guard prevents leaking badge to other workspaces');
+
+  // Changing the navExtra label invalidates cache and updates the row DOM.
+  activeBadge = '正在用浏览器';
+  p.render();
+  assert.equal(p.row('term-0-0').querySelector('.bw-busy')?.textContent, '正在用浏览器');
+
+  // Clearing the navExtra removes the badge DOM node.
+  activeBadge = '';
+  p.render();
+  assert.equal(p.row('term-0-0').querySelector('.bw-busy'), null);
+
+  // refreshAgentExtras emits agent-extras for open activity lists.
+  let extraEvents = 0;
+  p.bus.on('agent-extras', () => { extraEvents++; });
+  p.refreshAgentExtras();
+  assert.equal(extraEvents, 1);
+});

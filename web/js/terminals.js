@@ -180,18 +180,28 @@ function bindTerminalIme(term, newline, onKey, ctrlEnter = null) {
   termImeBound.add(term);
   const guard = createImeGuard();
   bindImeGuard(ta, guard);
+  const flushComposition = () => term._core?._compositionHelper?.flushPendingComposition?.();
   term.attachCustomKeyEventHandler((e) => {
     const meta = isMac ? optionMetaOnKey(app.settings.termOptionMeta, e) : null;
     if (meta !== null && term.options.macOptionIsMeta !== meta) term.options.macOptionIsMeta = meta;
     if (e.type === 'keydown') {
-      if (e.keyCode === 229 && !guard.composing && !e.isComposing && e.key !== 'Enter' && e.code !== 'Enter' && e.code !== 'NumpadEnter') return true;
+      const helperComposing = !!term._core?._compositionHelper?.isComposing;
+      if (e.keyCode === 229 && !guard.composing && !helperComposing && e.key !== 'Enter' && e.code !== 'Enter' && e.code !== 'NumpadEnter' && e.key !== 'Tab' && e.code !== 'Tab') return true;
       if (guard.ownsKeyDown(e)) return false;
-      if (onKey?.(e)) return false;
+      if (onKey) {
+        if (e.keyCode !== 16 && e.keyCode !== 17 && e.keyCode !== 18 && e.keyCode !== 20 && e.keyCode !== 91 && e.keyCode !== 93) flushComposition();
+        if (onKey(e)) return false;
+      }
+    } else if (e.type === 'keypress') {
+      if (guard.composing || e.isComposing === true || e.keyCode === 229
+        || (guard.pending() && (e.key === 'Enter' || e.charCode === 13 || e.keyCode === 13))) {
+        return false;
+      }
     }
     const seq = (isShiftEnter(e) && newline())
       || (typeof isCtrlEnter === 'function' && isCtrlEnter(e) && ctrlEnter?.());
     if (!seq) return true;
-    if (e.type === 'keydown') { e.preventDefault(); term.input(seq, true); }
+    if (e.type === 'keydown') { flushComposition(); e.preventDefault(); term.input(seq, true); }
     return false;
   });
 }
@@ -4854,6 +4864,15 @@ function setZoom(ctx, tab, next, handoffKey = null) {
   // ResizeObserver already does that once; a second refit in the next frame
   // would send the same resize twice.
   if (p && p.ctx === cur() && !el.hidden && !p.el.contains(document.activeElement)) { if (p.term) { p.term.focus(); onFocus(key); } else p.focus?.(); }
+  if (!next && before && ctx === cur() && !el.hidden) {
+    bgPump();
+    requestAnimationFrame(() => {
+      if (el.hidden || zoomKey(tab)) return;
+      const ps = leafKeys(tab.tree).filter((k) => k !== before).map((k) => panes.get(k)).filter(Boolean);
+      for (const s of ps) s.ensureOpen?.({ refit: false });
+      for (const s of ps) s.refit?.(true);
+    });
+  }
   bus.emit('pane-zoom', { tab: tab.id, key: next?.key || null });
   return true;
 }
@@ -5398,7 +5417,10 @@ const bg = { armed: false, timer: 0, at: 0, started: new Set(), deferFrom: 0, la
 const termPane = (p) => p?.kind === 'terminal' && !p.released;
 // a stream that is still opening or replaying its first screen
 const streaming = (p) => { const st = p.sock?.state; return st === 'idle' || st === 'connecting' || st === 'retry' || (st === 'open' && !!p.syncing); };
-const visiblePanes = () => [...new Set([...tabPanes(activeTab()).filter(p => !isFloating(p)), ...(floating?.pane && !floating.state.collapsed ? [floating.pane] : [])])].filter((p) => p && !p.released);
+const visiblePanes = () => {
+  const t = activeTab(), zk = typeof zoomKey === 'function' ? zoomKey(t) : null;
+  return [...new Set([...tabPanes(t).filter((p) => !isFloating(p) && (!zk || p.key === zk)), ...(floating?.pane && !floating.state.collapsed ? [floating.pane] : [])])].filter((p) => p && !p.released);
+};
 const shownPanes = () => visiblePanes().filter(termPane);
 // Panes still without a stream, in the order they should get one: the tabs
 // after the active one (the likeliest next switch), the rest of this
@@ -5770,6 +5792,11 @@ function settleWorkspace(list, { save = true, prune = true, startedAt } = {}) {
     applyBroadcast(tab);
     reconcileBroadcast(tab);
   }
+  for (const [ctx, c] of Object.entries(app.ui.contexts)) for (const tab of c.tabs) for (const leaf of leaves(tab.tree)) {
+    if (leaf.k === 'terminal' || panes.has(paneKey(leaf))) continue;
+    const p = PANE_TYPES.get(leaf.k)?.create(leaf, ctx);
+    if (p) panes.set(p.key, p); else if (prune) tab.tree = removeLeaf(tab.tree, paneKey(leaf));
+  }
   tidyTabs();
   const owner = document.activeElement;
   const ownerInArea = !!owner && !!bodyEl?.contains(owner);
@@ -5792,9 +5819,11 @@ function settleWorkspace(list, { save = true, prune = true, startedAt } = {}) {
     const revealed = (tab) => tab.id === c.active && !hideAll && (was?.active !== c.active || !!s?.tabEls.get(tab.id)?.hidden);
     const redraw = c.tabs.filter((tab) => was?.tabs.get(tab.id) !== sig(tab) || !drawn(tab) || revealed(tab));
     const dropped = [];
-    if (was && was.tabs.size) {
+    if ((was && was.tabs.size) || s?.tabEls?.size) {
       const liveTabIds = new Set(c.tabs.map((tab) => tab.id));
-      for (const id of was.tabs.keys()) if (!liveTabIds.has(id)) dropped.push(id);
+      const seen = new Set();
+      if (was) for (const id of was.tabs.keys()) if (!liveTabIds.has(id) && !seen.has(id)) { seen.add(id); dropped.push(id); }
+      if (s?.tabEls) for (const id of s.tabEls.keys()) if (!liveTabIds.has(id) && !seen.has(id)) { seen.add(id); dropped.push(id); }
     }
     if (!redraw.length && !dropped.length && was?.active === c.active) continue;
     changed = true;

@@ -69,6 +69,16 @@ public enum BrowserExternalAppPolicy {
         return "\(host)|\(normalizedScheme)"
     }
 
+    /// Grace window (10 s) during which a freshly opened popup may inherit its
+    /// visible opener's visibility and user-initiated status for 302 deep links.
+    public static let openerGrace: UInt64 = 10_000_000_000
+
+    /// True while a popup opened at `openedAt` is still within its initial grace window.
+    public static func isOpenerFresh(openedAt: UInt64, now: UInt64,
+                                     grace: UInt64 = BrowserExternalAppPolicy.openerGrace) -> Bool {
+        openedAt > 0 && now >= openedAt && now - openedAt <= grace
+    }
+
     /// True when the user (not an autonomous Agent command) is driving `tab`.
     /// An Agent tab that the user has clicked in (e.g. during `browser_ask_user`
     /// or takeover) sets `actors.userLast(tab) == true` and is permitted.
@@ -77,6 +87,21 @@ public enum BrowserExternalAppPolicy {
         if actors.userLast(tab) { return true }
         if agentTab || actors.agentRecent(tab, now: now) { return false }
         return true
+    }
+
+    /// True when a freshly opened popup may inherit its opener's user-initiated
+    /// authorization: the opener link is non-nil, still within the 10 s initial
+    /// popup grace window, no Agent command has acted on `viewTabID`, and the
+    /// user was the last actor on `openerTabID`.
+    public static func isOpenerUserInitiated(openerTabID: String?, openerOpenedAt: UInt64,
+                                             viewTabID: String, actors: BrowserTabActors,
+                                             now: UInt64,
+                                             grace: UInt64 = BrowserExternalAppPolicy.openerGrace) -> Bool {
+        guard let openerTabID,
+              isOpenerFresh(openedAt: openerOpenedAt, now: now, grace: grace),
+              !actors.agentActed(viewTabID, since: openerOpenedAt),
+              !actors.agentRecent(viewTabID, now: now) else { return false }
+        return actors.userLast(openerTabID)
     }
 }
 

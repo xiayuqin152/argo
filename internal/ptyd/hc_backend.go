@@ -672,25 +672,33 @@ func (b *hcBackend) Start(spec sessionStartSpec) (ptySession, error) {
 			_ = os.RemoveAll(d)
 		}
 	}
+	var gateOnce sync.Once
 	releaseGate := func() {
-		if gateFile == nil && gateDir == "" {
-			return
-		}
-		gf, dir := gateFile, gateDir
-		gateFile, gateDir = nil, ""
-		if gf != nil {
-			_, _ = gf.Write([]byte("\n"))
-		}
-		// Unlink the FIFO path before closing gf so /bin/sh cannot race into
-		// opening the FIFO with zero writers left.
-		if dir != "" {
-			_ = os.RemoveAll(dir)
-		}
-		if gf != nil {
-			_ = gf.Close()
-		}
+		gateOnce.Do(func() {
+			if gateFile == nil && gateDir == "" {
+				return
+			}
+			gf, dir := gateFile, gateDir
+			gateFile, gateDir = nil, ""
+			if gf != nil {
+				_, _ = gf.Write([]byte("\n"))
+			}
+			// Unlink the FIFO path before closing gf so /bin/sh cannot race into
+			// opening the FIFO with zero writers left.
+			if dir != "" {
+				_ = os.RemoveAll(dir)
+			}
+			if gf != nil {
+				_ = gf.Close()
+			}
+		})
 	}
-	defer releaseGate()
+	holdGate := false
+	defer func() {
+		if !holdGate {
+			releaseGate()
+		}
+	}()
 
 	hcTerm, err := fc.TerminalRun(ctx, herdrcore.RunParams{
 		Argv:     runArgv,
@@ -711,9 +719,14 @@ func (b *hcBackend) Start(spec sessionStartSpec) (ptySession, error) {
 	}
 
 	sess, err := b.attachSession(ctx, fc, hcTerm, spec.Cols, spec.Rows, false)
-	releaseGate()
 	if err != nil {
 		return nil, err
+	}
+	if spec.HoldStartGate {
+		sess.releaseGate = releaseGate
+		holdGate = true
+	} else {
+		releaseGate()
 	}
 
 	// Best-effort Herdr App / Persona placement sync in background (non-fatal)
@@ -1099,6 +1112,7 @@ func (b *hcBackend) SyncExternal(s *Server, targetID string) {
 	if fc != nil && fc.ReconnectGeneration() > 0 {
 		res, err := fc.TerminalList(ctx, herdrcore.ListParams{All: false})
 		if err != nil || res == nil {
+			b.lastExternalSync = time.Now()
 			return
 		}
 		terminals = res.Terminals
@@ -1544,6 +1558,7 @@ type hcSession struct {
 	external      bool
 	wsName        string
 	placementDone <-chan struct{}
+	releaseGate   func()
 
 	reattachMu sync.Mutex
 
@@ -1585,6 +1600,12 @@ func (s *hcSession) BindTerminal(t *terminal) {
 	s.attMu.Lock()
 	s.term = t
 	s.attMu.Unlock()
+}
+
+func (s *hcSession) ReleaseStartGate() {
+	if s.releaseGate != nil {
+		s.releaseGate()
+	}
 }
 
 func (s *hcSession) HCAddr() string {
@@ -2220,7 +2241,7 @@ func (s *hcSession) PID() int {
 
 func (s *hcSession) ForegroundPGRP() int {
 	if s.pid > 0 && s.startToken != "" {
-		if st, ok := procid.Stat(s.pid); ok && st.Start == s.startToken && st.TPGID > 0 {
+		if st, ok := procid.StatMeta(s.pid); ok && st.Start == s.startToken && st.TPGID > 0 {
 			return st.TPGID
 		}
 	}
@@ -2386,6 +2407,7 @@ func (s *hcSession) OnReleaseAgent() {
 }
 
 func (s *hcSession) Close() error {
+	s.ReleaseStartGate()
 	if !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}

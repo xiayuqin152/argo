@@ -111,8 +111,23 @@ func (g *Gateway) handleControl(s *stream, dev Device) {
 	ss := &session{g: g, s: s, dev: dev, done: make(chan struct{}), ctx: ctx,
 		info: ClientInfo{Device: dev.ID, Name: dev.Name, Since: g.o.Now()}}
 	defer s.Close()
-	// Register before acking: a client may open a reverse channel as soon as
-	// it reads {"ok":true}, and OpenReverse must see this control session.
+	// Prepare the hello frame before locking so callbacks (RolledBack) and JSON
+	// encoding never run while holding ss.wmu.
+	caps := append(append([]string{}, BaseCapabilities...), g.o.Capabilities...)
+	helloLine, err := json.Marshal(map[string]any{"type": "hello", "proto": Protocol, "api": apiproto.Version, "version": g.o.Version, "commit": g.o.Commit,
+		"build": g.o.Build, "ptyd": g.o.PTYD, "arch": runtime.GOARCH, "heartbeat": int(g.o.Heartbeat / time.Second), "capabilities": caps,
+		"rolledBack": g.rolledBack()})
+	if err != nil {
+		ss.closeControl("write_error", err)
+		return
+	}
+	helloLine = append(helloLine, '\n')
+	// Hold ss.wmu across registration and the initial {"ok":true} + hello
+	// frames (matching ss.send()'s lock order: ss.wmu -> g.mu). A client may
+	// open a reverse channel as soon as it reads {"ok":true}, so OpenReverse
+	// must see this control session immediately while its open frame is
+	// strictly serialized after both handshake frames on the wire.
+	ss.wmu.Lock()
 	g.mu.Lock()
 	g.controls = append(g.controls, ss)
 	g.mu.Unlock()
@@ -129,14 +144,24 @@ func (g *Gateway) handleControl(s *stream, dev Device) {
 		g.mu.Unlock()
 		ss.closeControl("server_close", nil)
 	}()
-	if err := s.replyOK(); err != nil {
-		ss.closeControl("write_error", err)
-		return
+	writeHandshake := func() error {
+		defer ss.wmu.Unlock()
+		if g.o.beforeControlAck != nil {
+			g.o.beforeControlAck()
+		}
+		s.SetWriteDeadline(time.Now().Add(g.o.Heartbeat * 3))
+		defer s.SetWriteDeadline(time.Time{})
+		if _, err := s.Conn.Write(okReplyLine); err != nil {
+			ss.closeControl("write_error", err)
+			return err
+		}
+		if _, err := s.Conn.Write(helloLine); err != nil {
+			ss.closeControl("write_error", err)
+			return err
+		}
+		return nil
 	}
-	caps := append(append([]string{}, BaseCapabilities...), g.o.Capabilities...)
-	if err := ss.send(map[string]any{"type": "hello", "proto": Protocol, "api": apiproto.Version, "version": g.o.Version, "commit": g.o.Commit,
-		"build": g.o.Build, "ptyd": g.o.PTYD, "arch": runtime.GOARCH, "heartbeat": int(g.o.Heartbeat / time.Second), "capabilities": caps,
-		"rolledBack": g.rolledBack()}); err != nil {
+	if err := writeHandshake(); err != nil {
 		return
 	}
 	if err := g.devices.Touch(dev.ID, remoteIP(s.Conn), g.o.Now()); err != nil {

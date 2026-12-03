@@ -44,7 +44,7 @@ test('native drag offers, progress, completion and cancellation preserve the dro
   });
   const { app } = await import('../../js/state.js');
   app.wsId = 'source-ws';
-  const { decorateDrag, transferDrop, downloadToMac } = await import('../../js/xfer.js');
+  const { decorateDrag, transferDrop, downloadToMac, pastedPathInfo, uploadPastedPath } = await import('../../js/xfer.js');
   const data = new Map();
   const dt = { get types() { return [...data.keys()]; }, setData: (k, v) => data.set(k, v), getData: (k) => data.get(k) || '' };
   const row = { dataset: { loomPath: '/source/artifact.zip', loomTerminal: 'source-terminal' } };
@@ -137,4 +137,22 @@ test('native drag offers, progress, completion and cancellation preserve the dro
   assert.deepEqual(downloadRequest.file, { ws: 'source-ws', path: '/remote/source.pdf' });
   window.loomFileTransfer.receive({ id: downloadRequest.id, phase: 'cancelled' });
   await downloading;
+
+  // FT59-07: pastedPathInfo and uploadPastedPath carry the explicit target hostID
+  // even when activeHostID() has moved back to another host.
+  const infoPromise = pastedPathInfo('/Users/demo/shot.png', REMOTE);
+  const infoReq = sent.at(-1);
+  assert.equal(infoReq.type, 'pastedPath');
+  assert.equal(infoReq.hostID, REMOTE);
+  assert.equal(infoReq.path, '/Users/demo/shot.png');
+  window.loomFileTransfer.receive({ id: infoReq.id, found: true, name: 'shot.png', size: 128, max: 1024 });
+  assert.deepEqual(await infoPromise, { id: infoReq.id, found: true, name: 'shot.png', size: 128, max: 1024 });
+
+  const uploadPromise = uploadPastedPath('/Users/demo/shot.png', REMOTE);
+  const uploadReq = sent.at(-1);
+  assert.equal(uploadReq.type, 'pastedPathUpload');
+  assert.equal(uploadReq.hostID, REMOTE);
+  assert.equal(uploadReq.path, '/Users/demo/shot.png');
+  window.loomFileTransfer.receive({ id: uploadReq.id, phase: 'done', file: { path: '/remote/uploads/shot.png' } });
+  assert.deepEqual(await uploadPromise, { id: uploadReq.id, phase: 'done', file: { path: '/remote/uploads/shot.png' } });
 });

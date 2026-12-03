@@ -259,7 +259,8 @@ final class AgentNotificationWiringTests: XCTestCase {
             XCTAssertTrue(pause.contains(cleanup), cleanup)
         }
         XCTAssertTrue(host.contains("func stop() { pause(); client.close() }"))
-        XCTAssertTrue(host.contains("Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in"))
+        XCTAssertTrue(host.contains("Timer(timeInterval: 15, repeats: true) { [weak self] _ in"))
+        XCTAssertTrue(host.contains("RunLoop.main.add(timer, forMode: .common)"))
         XCTAssertTrue(host.contains("stream = Task { [weak self] in await self?.listen(gen) }"))
     }
 

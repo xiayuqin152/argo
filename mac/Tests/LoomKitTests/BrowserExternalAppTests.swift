@@ -144,4 +144,82 @@ final class BrowserExternalAppTests: XCTestCase {
         XCTAssertTrue(BrowserDarkFetchPolicy.isAllowedContentType("image/png", responseType: "data-url"))
         XCTAssertFalse(BrowserDarkFetchPolicy.isAllowedContentType("application/javascript", responseType: "data-url"))
     }
+
+    func testOpenerGraceWindowAndAgentActivityBoundPopupInheritance() {
+        let t0: UInt64 = 10_000_000_000
+        XCTAssertFalse(BrowserExternalAppPolicy.isOpenerFresh(openedAt: 0, now: t0))
+        XCTAssertTrue(BrowserExternalAppPolicy.isOpenerFresh(openedAt: t0, now: t0))
+        XCTAssertTrue(BrowserExternalAppPolicy.isOpenerFresh(openedAt: t0, now: t0 + BrowserExternalAppPolicy.openerGrace))
+        XCTAssertFalse(BrowserExternalAppPolicy.isOpenerFresh(openedAt: t0, now: t0 + BrowserExternalAppPolicy.openerGrace + 1))
+        XCTAssertFalse(BrowserExternalAppPolicy.isOpenerFresh(openedAt: t0 + 100, now: t0))
+
+        var actors = BrowserTabActors()
+        actors.agentBegan("opener", now: t0 - 500)
+        actors.agentEnded("opener", now: t0 - 400)
+        actors.userUsed("opener", now: t0 - 100)
+
+        // Fresh popup from a user-clicked Agent tab inherits user-initiated status.
+        XCTAssertTrue(BrowserExternalAppPolicy.isOpenerUserInitiated(
+            openerTabID: "opener", openerOpenedAt: t0, viewTabID: "popup", actors: actors, now: t0 + 500
+        ))
+        // Nil opener or expired (> 10 s) popup cannot inherit opener authorization.
+        XCTAssertFalse(BrowserExternalAppPolicy.isOpenerUserInitiated(
+            openerTabID: nil, openerOpenedAt: t0, viewTabID: "popup", actors: actors, now: t0 + 500
+        ))
+        XCTAssertFalse(BrowserExternalAppPolicy.isOpenerUserInitiated(
+            openerTabID: "opener", openerOpenedAt: t0, viewTabID: "popup", actors: actors,
+            now: t0 + BrowserExternalAppPolicy.openerGrace + 1
+        ))
+        // Once any Agent command acts on the popup tab, opener inheritance is permanently blocked.
+        actors.agentBegan("popup", now: t0 + 1_000)
+        XCTAssertFalse(BrowserExternalAppPolicy.isOpenerUserInitiated(
+            openerTabID: "opener", openerOpenedAt: t0, viewTabID: "popup", actors: actors, now: t0 + 1_100
+        ))
+        actors.agentEnded("popup", now: t0 + 1_200)
+        XCTAssertFalse(BrowserExternalAppPolicy.isOpenerUserInitiated(
+            openerTabID: "opener", openerOpenedAt: t0, viewTabID: "popup", actors: actors, now: t0 + 5_000_000_000
+        ))
+    }
+
+    func testBrowserTabsTracksOpenerLifetimeAndSupportsFreshlyAdoptedPopups() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let viewDecl = try LoomSource.slice(tabs, from: "final class LoomBrowserView: WKWebView {", to: "var parked = true")
+        XCTAssertTrue(viewDecl.contains("var openerTabID: String?"))
+        XCTAssertTrue(viewDecl.contains("var openerOpenedAt: UInt64 = 0"))
+
+        let openProv = try LoomSource.slice(tabs, from: "private func openProvisional(", to: "func adopterForPopup(")
+        XCTAssertTrue(openProv.contains("view.openerOpenedAt = opener != nil ? DispatchTime.now().uptimeNanoseconds : 0"))
+
+        let agentBegan = try LoomSource.slice(tabs, from: "func agentCommandBegan(", to: "func agentCommandEnded(")
+        XCTAssertTrue(agentBegan.contains("view.openerTabID = nil"))
+        XCTAssertTrue(agentBegan.contains("view.openerOpenedAt = 0"))
+
+        let didFinish = try LoomSource.slice(tabs, from: "func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!)", to: "func webView(_ webView: WKWebView, didFailProvisionalNavigation")
+        XCTAssertTrue(didFinish.contains("scheme == \"http\" || scheme == \"https\""))
+        XCTAssertTrue(didFinish.contains("view.openerTabID = nil"))
+
+        let handle = try LoomSource.slice(tabs, from: "private func handleExternalAppScheme(", to: "func webView(_ webView: WKWebView, didCommit navigation:")
+        XCTAssertTrue(handle.contains("(provisional[view.tabID] === view || views[view.tabID] === view)"))
+        XCTAssertTrue(handle.contains("BrowserExternalAppPolicy.isOpenerFresh(openedAt: view.openerOpenedAt, now: now)"))
+        XCTAssertTrue(handle.contains("BrowserExternalAppPolicy.isOpenerUserInitiated("))
+    }
+
+    func testHostSessionQueuesEgressReconnectDuringActiveConnectAndUsesLiveTunnelSocksPortOnAttach() throws {
+        let session = try LoomSource.read("HostSession.swift")
+        XCTAssertTrue(session.contains("private var pendingEgressReconnect = false"))
+
+        let update = try LoomSource.slice(session, from: "func updateHost(_ host: LoomHost)", to: "var attempts:")
+        XCTAssertTrue(update.contains("case .reconnect:"))
+        XCTAssertTrue(update.contains("if connectTask != nil {"))
+        XCTAssertTrue(update.contains("pendingEgressReconnect = true"))
+
+        let attach = try LoomSource.slice(session, from: "func attach(tabs: BrowserTabsController)", to: "private func recordAppliedEgress(")
+        XCTAssertTrue(attach.contains("let reserved = tunnel != nil ? tunnel!.socksPort : activeSocksPort"))
+        XCTAssertTrue(attach.contains("BrowserEgress.socksPort(for: host, reserved: reserved)"))
+
+        let connect = try LoomSource.slice(session, from: "private func connect(manual: Bool)", to: "private nonisolated static func uptime()")
+        XCTAssertTrue(connect.contains("if self.pendingEgressReconnect {"))
+        XCTAssertTrue(connect.contains("if !self.stopped && !Task.isCancelled {"))
+        XCTAssertTrue(connect.contains("self.manualReconnect()"))
+    }
 }

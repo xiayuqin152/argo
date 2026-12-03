@@ -34,19 +34,34 @@ enum OpenInAppService {
         return apps
     }
 
-    /// Replaces the custom list with the settings page's drafts. The whole list
-    /// is validated before anything is stored: a bad row never half-saves.
-    static func save(drafts: [[String: Any]]) throws -> [OpenInApp] {
-        let rows = drafts.prefix(OpenInAppCustomRules.maxApps + 1).map { row in
+    static func parseDrafts(_ drafts: [[String: Any]]) -> [OpenInAppCustomDraft] {
+        drafts.prefix(OpenInAppCustomRules.maxApps + 1).map { row in
             OpenInAppCustomDraft(label: row["label"] as? String ?? "", command: row["command"] as? String ?? "")
         }
-        let list = try OpenInAppCustomRules.normalize(rows, keeping: loadCustom())
-        let data = try JSONEncoder().encode(list)
-        UserDefaults.standard.set(data, forKey: customDefaultsKey)
+    }
+
+    private static let defaultsLock = NSLock()
+
+    /// Replaces the custom list with the settings page's drafts. The whole list
+    /// is validated before anything is stored: a bad row never half-saves.
+    static func save(drafts: [OpenInAppCustomDraft]) throws -> [OpenInApp] {
+        try defaultsLock.withLock {
+            let list = try OpenInAppCustomRules.normalize(drafts, keeping: loadCustomUnlocked())
+            let data = try JSONEncoder().encode(list)
+            UserDefaults.standard.set(data, forKey: customDefaultsKey)
+        }
         return catalog()
     }
 
+    static func save(drafts: [[String: Any]]) throws -> [OpenInApp] {
+        try save(drafts: parseDrafts(drafts))
+    }
+
     static func loadCustom() -> [OpenInAppCustom] {
+        defaultsLock.withLock { loadCustomUnlocked() }
+    }
+
+    private static func loadCustomUnlocked() -> [OpenInAppCustom] {
         guard let data = UserDefaults.standard.data(forKey: customDefaultsKey),
               let stored = try? JSONDecoder().decode([OpenInAppCustom].self, from: data) else { return [] }
         let drafts = stored.prefix(OpenInAppCustomRules.maxApps).map { OpenInAppCustomDraft(label: $0.label, command: $0.command) }
@@ -190,14 +205,21 @@ enum OpenInAppService {
         process.environment = environment
         let errorPipe = Pipe()
         process.standardError = errorPipe
-        process.standardOutput = Pipe()
+        process.standardOutput = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
         let errors = ErrorCollector()
         errorPipe.fileHandleForReading.readabilityHandler = { handle in
-            errors.append(handle.availableData)
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            errors.append(chunk)
         }
         do {
             try process.run()
         } catch {
+            errorPipe.fileHandleForReading.readabilityHandler = nil
             throw OpenInAppFailure(kind: .failed, message: "无法启动 \(plan.executable)：\(error.localizedDescription)")
         }
         let deadline = Date().addingTimeInterval(8)

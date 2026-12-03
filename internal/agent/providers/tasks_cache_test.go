@@ -18,7 +18,6 @@ func TestTaskListCacheHitInvalidationAndEviction(t *testing.T) {
 	}
 	taskTestEnvironment(t)
 	taskListedCache.clear()
-	taskReadOnlyListedCache.clear()
 
 	now := time.Now().UTC().Truncate(time.Second)
 	t1 := TaskMeta{
@@ -46,11 +45,8 @@ func TestTaskListCacheHitInvalidationAndEviction(t *testing.T) {
 	taskListedCache.mu.Lock()
 	cachedCount := len(taskListedCache.tasks)
 	taskListedCache.mu.Unlock()
-	taskReadOnlyListedCache.mu.Lock()
-	roCount := len(taskReadOnlyListedCache.tasks)
-	taskReadOnlyListedCache.mu.Unlock()
-	if cachedCount != 2 || roCount != 0 {
-		t.Fatalf("cache counts after ListTasks: rw=%d ro=%d, want 2/0", cachedCount, roCount)
+	if cachedCount != 2 {
+		t.Fatalf("cache count after ListTasks = %d, want 2", cachedCount)
 	}
 
 	// Mutating a returned TaskMeta must not mutate the cached copy.
@@ -151,19 +147,16 @@ func TestTaskListCacheHitInvalidationAndEviction(t *testing.T) {
 		t.Fatal("deleted task remained in cache after ListTasks")
 	}
 
-	// statefile.TextRewritten clears both caches.
+	// statefile.TextRewritten clears the shared cache.
 	if _, err := ListTasksReadOnly(); err != nil {
 		t.Fatal(err)
 	}
 	statefile.TextRewritten()
 	taskListedCache.mu.Lock()
-	rwAfter := len(taskListedCache.tasks)
+	afterCount := len(taskListedCache.tasks)
 	taskListedCache.mu.Unlock()
-	taskReadOnlyListedCache.mu.Lock()
-	roAfter := len(taskReadOnlyListedCache.tasks)
-	taskReadOnlyListedCache.mu.Unlock()
-	if rwAfter != 0 || roAfter != 0 {
-		t.Fatalf("TextRewritten did not clear caches: rw=%d ro=%d", rwAfter, roAfter)
+	if afterCount != 0 {
+		t.Fatalf("TextRewritten did not clear cache: %d", afterCount)
 	}
 
 	// Removing TasksDir clears cache on os.ErrNotExist.
@@ -188,13 +181,12 @@ func TestTaskListCacheHitInvalidationAndEviction(t *testing.T) {
 	}
 }
 
-func TestTaskListReadOnlyCacheSeparationAndFutureVersion(t *testing.T) {
+func TestTaskListReadOnlyCacheSharingAndFutureVersion(t *testing.T) {
 	if isolate(t) {
 		return
 	}
 	taskTestEnvironment(t)
 	taskListedCache.clear()
-	taskReadOnlyListedCache.clear()
 
 	now := time.Now().UTC().Truncate(time.Second)
 	cleanDir := writeTaskFixture(t, TaskMeta{ID: "clean", Name: "clean", Status: TaskDone, Created: now}, "clean")
@@ -234,22 +226,18 @@ func TestTaskListReadOnlyCacheSeparationAndFutureVersion(t *testing.T) {
 		t.Fatalf("ListTasksReadOnly published statefile warnings: %+v", statefile.Warnings())
 	}
 
+	// Clean + legacy records populate the single shared cache; future99 is never cached.
 	taskListedCache.mu.Lock()
-	rwCount := len(taskListedCache.tasks)
+	_, hasClean := taskListedCache.tasks[cleanPath]
+	_, hasLegacy := taskListedCache.tasks[legacyPath]
+	_, hasFuture := taskListedCache.tasks[futurePath]
 	taskListedCache.mu.Unlock()
-	taskReadOnlyListedCache.mu.Lock()
-	_, roHasClean := taskReadOnlyListedCache.tasks[cleanPath]
-	_, roHasLegacy := taskReadOnlyListedCache.tasks[legacyPath]
-	_, roHasFuture := taskReadOnlyListedCache.tasks[futurePath]
-	taskReadOnlyListedCache.mu.Unlock()
-	if rwCount != 0 {
-		t.Fatalf("ListTasksReadOnly touched listedTasks: %d entries", rwCount)
-	}
-	if !roHasClean || !roHasLegacy || roHasFuture {
-		t.Fatalf("readOnly cache membership: clean=%v legacy=%v future=%v, want true/true/false", roHasClean, roHasLegacy, roHasFuture)
+	if !hasClean || !hasLegacy || hasFuture {
+		t.Fatalf("shared cache membership after ListTasksReadOnly: clean=%v legacy=%v future=%v, want true/true/false", hasClean, hasLegacy, hasFuture)
 	}
 
-	// Read-write listing publishes the warning for future99 and never caches it.
+	// Read-write listing reuses clean/legacy from the shared cache, publishes the
+	// warning for uncached future99, and still never caches future99.
 	rwTasks, err := ListTasks()
 	if err != nil || len(rwTasks) != 3 {
 		t.Fatalf("ListTasks = %d, %v", len(rwTasks), err)
@@ -263,7 +251,16 @@ func TestTaskListReadOnlyCacheSeparationAndFutureVersion(t *testing.T) {
 	_, rwHasFuture := taskListedCache.tasks[futurePath]
 	taskListedCache.mu.Unlock()
 	if !rwHasClean || !rwHasLegacy || rwHasFuture {
-		t.Fatalf("rw cache membership: clean=%v legacy=%v future=%v, want true/true/false", rwHasClean, rwHasLegacy, rwHasFuture)
+		t.Fatalf("shared cache membership after ListTasks: clean=%v legacy=%v future=%v, want true/true/false", rwHasClean, rwHasLegacy, rwHasFuture)
+	}
+
+	// Subsequent ListTasksReadOnly must STILL publish no additional warnings.
+	warningsAfterRW := len(statefile.Warnings())
+	if roAgain, err := ListTasksReadOnly(); err != nil || len(roAgain) != 3 {
+		t.Fatalf("second ListTasksReadOnly = %d, %v", len(roAgain), err)
+	}
+	if len(statefile.Warnings()) != warningsAfterRW {
+		t.Fatalf("second ListTasksReadOnly published warnings: %d -> %d", warningsAfterRW, len(statefile.Warnings()))
 	}
 
 	// ReadTaskLimited always bypasses cache and enforces the byte bound.

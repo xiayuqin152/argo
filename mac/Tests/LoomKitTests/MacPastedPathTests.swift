@@ -114,17 +114,22 @@ final class MacPastedPathWiringTests: XCTestCase {
     func testTheWindowRoutesBothOperationsWithItsOwnHostAndLocality() throws {
         let text = try LoomSource.read("LoomWindow.swift")
         let route = try LoomSource.slice(text, from: "case \"pastedPath\":", to: "case \"notify\":")
-        XCTAssertTrue(route.contains("FileTransferCenter.shared.pastedPath(body, host: hostID, isLocal: session.isLocal)"))
-        XCTAssertTrue(route.contains("FileTransferCenter.shared.uploadPastedPath(body, host: hostID, isLocal: session.isLocal, hostName: session.displayName, window: window)"))
+        XCTAssertTrue(route.contains("FileTransferCenter.shared.pastedPath(body, host: target, isLocal: routed?.isLocal ?? true)"))
+        XCTAssertTrue(route.contains("FileTransferCenter.shared.uploadPastedPath(body, host: target, isLocal: routed?.isLocal ?? true, hostName: routed?.displayName ?? \"远程\", window: window)"))
+        XCTAssertFalse(route.contains("host: hostID"), "the page host must not shadow the routed host")
+        XCTAssertFalse(route.contains("session.isLocal"), "local page locality must not block remote hosts")
         XCTAssertTrue(ShellCapability.all.contains(ShellCapability.pastedPath))
     }
 
     func testStatAndUploadAnswerOnlyForTheClipboardAndUploadWaitsForTheMacClick() throws {
         let text = try LoomSource.read("FileTransferCenter.swift")
         let stat = try LoomSource.slice(text, from: "func pastedPath(_ body:", to: "func uploadPastedPath(")
+        XCTAssertTrue(stat.contains("host: UUID?"), "nil host replies cleanly with found: false")
         XCTAssertTrue(stat.contains("!isLocal, connections[host] != nil"), "a remote host's own page only")
         XCTAssertTrue(stat.contains("MacPastedPath.resolve(asked, clipboard: NSPasteboard.general.string(forType: .string)"), "only the clipboard's own path")
         let upload = try LoomSource.slice(text, from: "func uploadPastedPath(", to: "static func script(")
+        XCTAssertTrue(upload.contains("host: UUID?"), "nil host replies cleanly with phase: error")
+        XCTAssertTrue(upload.contains("guard let host else {"), "missing routed host resolves the JS promise with an error")
         let resolve = try XCTUnwrap(upload.range(of: "MacPastedPath.resolve(asked, clipboard: NSPasteboard.general.string(forType: .string)"))
         let sheet = try XCTUnwrap(upload.range(of: "alert.beginSheetModal(for: window)"))
         let confirmed = try XCTUnwrap(upload.range(of: "guard answer == .alertFirstButtonReturn else {"))

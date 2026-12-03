@@ -37,6 +37,16 @@ final class ConnectAttemptDeadlineTests: XCTestCase {
         XCTAssertTrue(token.contains("open(GatewayHeader(op: .token, credential: credential), timeout: timeout)"))
     }
 
+    func testTailcatResetsTheControlAttemptDeadlineAfterTransportBootstrap() throws {
+        let tunnel = try LoomSource.read("Tunnel.swift", target: "LoomKit")
+        let connect = try LoomSource.slice(tunnel, from: "private func connectControl()", to: "private func openControl(")
+        let tailcatSuccess = try LoomSource.slice(connect, from: "case .success(let r):", to: "case .failure(let error):")
+        let reset = try XCTUnwrap(tailcatSuccess.range(of: "self.controlAttempt = ConnectAttemptDeadline()"))
+        let open = try XCTUnwrap(tailcatSuccess.range(of: "self.openControl(self.endpoint!, g)"))
+        XCTAssertLessThan(reset.lowerBound, open.lowerBound,
+                          "the 15 s gateway handshake budget must start after Tailcat bootstrap succeeds")
+    }
+
     /// The session spends what is left on the token and the health check; an upgrade (with its
     /// confirmation and re-exec) is outside the attempt and starts a new one.
     func testTheSessionSpendsTheRestOnTokenAndHealthAndAnUpgradeStartsANewOne() throws {

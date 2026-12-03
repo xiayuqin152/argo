@@ -338,3 +338,62 @@ test('r10-web-ov-02: card memoChildren hits across 1s elapsed-time changes, seen
   f.dispatch(f.document, 'keydown', { key: 'a', target: filterEl, metaKey: false, ctrlKey: false, altKey: false, preventDefault() {}, stopPropagation() {} });
   assert.equal(cardScans, 0, 'typing in filterEl skips cards() scan');
 });
+
+test('aborts in-flight hung fetches immediately on host switch, scope switch, and close/reopen without 10-30s freeze or false 还没有 Agent', async t => {
+  const f = await fixture(t, { hosts: 2 });
+  const aborted = [];
+  const hangOnSignal = (hostID, { signal }) => new Promise((_resolve, reject) => {
+    assert.ok(signal, 'load passes AbortSignal to host reads');
+    signal.addEventListener('abort', () => {
+      aborted.push(hostID);
+      reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    }, { once: true });
+  });
+
+  // 1. Hung current-host fetch is aborted immediately on close/reopen (no 10-30s freeze).
+  f.state.read = hangOnSignal;
+  f.overview.openOverview(); await flush();
+  assert.doesNotMatch(f.document.querySelector('#overview').textContent, /还没有 Agent/, 'no false empty state before initial load');
+  f.overview.closeOverview({ restore: false });
+  assert.deepEqual(aborted, ['host-0'], 'pauseOverview aborts in-flight current-host load immediately');
+  f.state.read = (hostID) => [{ ...f.card(hostID), title: `reopened-${hostID}` }];
+  f.overview.openOverview(); await flush();
+  assert.match(f.document.querySelector('.ov-card').textContent, /reopened-host-0/, 'reopen loads immediately without waiting for timeout');
+
+  // 2. Host switch while hung aborts old load and does NOT flash 还没有 Agent before new host loads.
+  aborted.length = 0;
+  f.state.read = hangOnSignal;
+  f.bus.emit('agents');
+  await f.clock.advance(200);
+  const nextHostReply = deferred();
+  f.app.hostID = 'host-1';
+  f.state.read = () => nextHostReply.promise;
+  f.bus.emit('host');
+  await flush();
+  assert.deepEqual(aborted, ['host-0'], 'bus.on("host") aborts hung load immediately');
+  assert.doesNotMatch(f.document.querySelector('#overview').textContent, /还没有 Agent/, 'host switch must not show false 还没有 Agent while loading');
+  nextHostReply.resolve([]);
+  await flush();
+  assert.match(f.document.querySelector('#overview').textContent, /还没有 Agent/, 'empty host shows 还没有 Agent once loaded');
+
+  // 3. Switching scope from empty current host to uncached all-hosts must NOT flash 还没有 Agent, and aborts hung all-hosts read on switch back.
+  const allReply = deferred();
+  f.state.read = (hostID, opts) => (hostID === 'host-0' ? hangOnSignal(hostID, opts) : allReply.promise);
+  const scopeSelect = f.document.querySelector('.ov-scope');
+  const triggerScope = (value) => {
+    scopeSelect.value = value;
+    scopeSelect._on?.change ? scopeSelect._on.change({ currentTarget: scopeSelect }) : scopeSelect.onchange?.({ currentTarget: scopeSelect });
+  };
+  triggerScope('all');
+  await flush();
+  assert.doesNotMatch(f.document.querySelector('#overview').textContent, /还没有 Agent/, 'switching to uncached all-hosts must not flash 还没有 Agent');
+  assert.equal(f.document.querySelectorAll('.ov-card').length, 0);
+
+  aborted.length = 0;
+  f.state.read = (hostID) => [{ ...f.card(hostID), title: `back-${hostID}` }];
+  triggerScope('current');
+  allReply.resolve([]);
+  await flush();
+  assert.deepEqual(aborted, ['host-0'], 'setHostScope aborts hung loadOneHost immediately');
+  assert.match(f.document.querySelector('.ov-card').textContent, /back-host-1/, 'switching back loads immediately without waiting for 10s host timeout');
+});

@@ -16,11 +16,14 @@ func Supported() bool { return false }
 func Start(int) string                   { return "" }
 func readEnvironment(int) ([]byte, bool) { return nil, false }
 func Args(int) []string                  { return nil }
-func UID(int) (uint32, bool)             { return 0, false }
-func Stat(int) (Info, bool)              { return Info{}, false }
-func Tree(int) []int                     { return nil }
-func StartedAt(int) (time.Time, bool)    { return time.Time{}, false }
-func Started(string) (time.Time, bool)   { return time.Time{}, false }
+func UID(int) (uint32, bool)               { return 0, false }
+func StatMeta(int) (Info, bool)            { return Info{}, false }
+func Stat(int) (Info, bool)                { return Info{}, false }
+func TakeTreeSnapshot() TreeSnapshot       { return TreeSnapshot{} }
+func Tree(int) []int                       { return nil }
+func StartedAt(int) (time.Time, bool)      { return time.Time{}, false }
+func StartedAtToken(string) (time.Time, bool) { return time.Time{}, false }
+func Started(string) (time.Time, bool)     { return time.Time{}, false }
 func Cwd(int) string                     { return "" }
 func FDs(int) []string                   { return nil }
 func Zombie(int) bool                    { return false }

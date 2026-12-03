@@ -5,7 +5,14 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"loom/internal/agent/store"
 	"loom/internal/procid"
@@ -39,6 +46,584 @@ const envTaskID = "LOOM_TASK_ID"
 // maxAncestors bounds the parent walk; real chains are a few levels deep.
 const maxAncestors = 64
 
+// Timestamp granularity guards: avoid trusting an unchanged directory or file
+// stat stamp while the mtime/ctime could still sit inside the same filesystem
+// coarse timer tick. Variables so tests can exercise both sides without sleep.
+var (
+	taskDirMtimeGuard  = 2 * time.Second
+	taskMetaMtimeGuard = 50 * time.Millisecond
+	readTaskCapDir     = os.ReadDir
+)
+
+type taskCapEntry struct {
+	dirID             string
+	id                string // meta.ID (may differ from dirID or be "" if corrupt)
+	autonomy          string
+	ended             bool
+	pid               int
+	processStart      string
+	runnerPID         int
+	runnerStart       string
+	processOwnerPID   int
+	processOwnerStart string
+	hasLevel          bool
+	level             int
+	run               string
+	stamp             string
+	warningOrRO       bool
+	absent            bool
+	brokenErr         error
+}
+
+func (e taskCapEntry) toOwnerMeta() TaskMeta {
+	t := TaskMeta{
+		ID:                e.id,
+		Autonomy:          e.autonomy,
+		Run:               e.run,
+		PID:               e.pid,
+		ProcessStart:      e.processStart,
+		RunnerPID:         e.runnerPID,
+		RunnerStart:       e.runnerStart,
+		ProcessOwnerPID:   e.processOwnerPID,
+		ProcessOwnerStart: e.processOwnerStart,
+	}
+	if e.hasLevel {
+		lvl := e.level
+		t.Level = &lvl
+	}
+	return t
+}
+
+type taskCapOwner struct {
+	entry taskCapEntry
+	pid   int
+}
+
+type peerAncestor struct {
+	pid    int
+	start  string
+	cgroup string
+}
+
+type taskCapProbeResult struct {
+	entry       taskCapEntry
+	keepReprobe bool
+	dirMissing  bool
+}
+
+// taskCapIndex maintains an incremental, lightweight identity index over
+// TasksDir() with zero TaskMeta deep clones and zero sorting. Settled ended
+// tasks are never re-statted unless TasksDir changes or a peer's cgroup names
+// them; non-ended, new, mid-creation, and previously unreadable tasks are
+// re-statted on every call outside mu.
+type taskCapIndex struct {
+	mu       sync.Mutex
+	dir      string
+	dirStamp string
+	dirValid bool
+	dirGen   uint64
+	opGen    uint64
+
+	entries     map[string]taskCapEntry
+	entryGen    map[string]uint64
+	reprobe     map[string]struct{}
+	byMetaID    map[string][]string // non-empty meta.ID -> []dirID
+	activeByPID map[int][]string    // non-ended PID/RunnerPID/ProcessOwnerPID -> []dirID
+}
+
+var taskCapIdx taskCapIndex
+
+func (idx *taskCapIndex) clear() {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.resetLocked("")
+}
+
+func (idx *taskCapIndex) resetLocked(dir string) {
+	idx.dir = dir
+	idx.dirStamp = ""
+	idx.dirValid = false
+	idx.dirGen++
+	idx.opGen++
+	clear(idx.entries)
+	clear(idx.entryGen)
+	clear(idx.reprobe)
+	clear(idx.byMetaID)
+	clear(idx.activeByPID)
+}
+
+func (idx *taskCapIndex) invalidateID(dir, id string) {
+	if dir == "" || id == "" {
+		return
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if idx.dir != dir {
+		return
+	}
+	if idx.entryGen == nil {
+		idx.entryGen = map[string]uint64{}
+	}
+	if idx.reprobe == nil {
+		idx.reprobe = map[string]struct{}{}
+	}
+	idx.opGen++
+	idx.entryGen[id] = idx.opGen
+	idx.reprobe[id] = struct{}{}
+}
+
+func appendUniqueStr(list []string, v string) []string {
+	for _, x := range list {
+		if x == v {
+			return list
+		}
+	}
+	return append(list, v)
+}
+
+func removeStr(list []string, v string) []string {
+	for i, x := range list {
+		if x == v {
+			list[i] = list[len(list)-1]
+			list[len(list)-1] = ""
+			return list[:len(list)-1]
+		}
+	}
+	return list
+}
+
+func (idx *taskCapIndex) unindexEntryLocked(e taskCapEntry) {
+	if e.dirID == "" {
+		return
+	}
+	if e.id != "" {
+		if next := removeStr(idx.byMetaID[e.id], e.dirID); len(next) == 0 {
+			delete(idx.byMetaID, e.id)
+		} else {
+			idx.byMetaID[e.id] = next
+		}
+	}
+	if !e.ended && !e.absent && e.brokenErr == nil {
+		for _, p := range [3]int{e.pid, e.runnerPID, e.processOwnerPID} {
+			if p <= 0 {
+				continue
+			}
+			if next := removeStr(idx.activeByPID[p], e.dirID); len(next) == 0 {
+				delete(idx.activeByPID, p)
+			} else {
+				idx.activeByPID[p] = next
+			}
+		}
+	}
+}
+
+func (idx *taskCapIndex) indexEntryLocked(e taskCapEntry) {
+	if e.dirID == "" || e.absent || e.brokenErr != nil {
+		return
+	}
+	if e.id != "" {
+		if idx.byMetaID == nil {
+			idx.byMetaID = map[string][]string{}
+		}
+		idx.byMetaID[e.id] = appendUniqueStr(idx.byMetaID[e.id], e.dirID)
+	}
+	if !e.ended {
+		if idx.activeByPID == nil {
+			idx.activeByPID = map[int][]string{}
+		}
+		if e.pid > 0 && e.processStart != "" {
+			idx.activeByPID[e.pid] = appendUniqueStr(idx.activeByPID[e.pid], e.dirID)
+		}
+		if e.runnerPID > 0 && e.runnerStart != "" && (e.runnerPID != e.pid || e.processStart == "") {
+			idx.activeByPID[e.runnerPID] = appendUniqueStr(idx.activeByPID[e.runnerPID], e.dirID)
+		}
+		if e.processOwnerPID > 0 && e.processOwnerStart != "" {
+			idx.activeByPID[e.processOwnerPID] = appendUniqueStr(idx.activeByPID[e.processOwnerPID], e.dirID)
+		}
+	}
+}
+
+func (idx *taskCapIndex) setEntryLocked(e taskCapEntry, keepReprobe bool) {
+	if idx.entries == nil {
+		idx.entries = map[string]taskCapEntry{}
+	}
+	if idx.reprobe == nil {
+		idx.reprobe = map[string]struct{}{}
+	}
+	if prev, ok := idx.entries[e.dirID]; ok {
+		idx.unindexEntryLocked(prev)
+	}
+	idx.entries[e.dirID] = e
+	idx.indexEntryLocked(e)
+	if keepReprobe {
+		idx.reprobe[e.dirID] = struct{}{}
+	} else {
+		delete(idx.reprobe, e.dirID)
+	}
+}
+
+func (idx *taskCapIndex) deleteEntryLocked(dirID string) {
+	if prev, ok := idx.entries[dirID]; ok {
+		idx.unindexEntryLocked(prev)
+		delete(idx.entries, dirID)
+	}
+	delete(idx.reprobe, dirID)
+}
+
+func collectPeerAncestors(pid int) []peerAncestor {
+	var out []peerAncestor
+	for n := 0; pid > 1 && n < maxAncestors; n++ {
+		cg := cgroupTask(pid)
+		info, ok := procid.StatMeta(pid)
+		start := ""
+		if ok {
+			start = info.Start
+		}
+		out = append(out, peerAncestor{pid: pid, start: start, cgroup: cg})
+		if !ok || info.PPID == pid {
+			break
+		}
+		pid = info.PPID
+	}
+	return out
+}
+
+func validTaskDirID(id string) bool {
+	return id != "" && !strings.ContainsAny(id, `/\`) && id != "." && id != ".."
+}
+
+func probeTaskCapEntry(dir, dirID string, prev taskCapEntry, hasPrev, readOnly bool, now time.Time) taskCapProbeResult {
+	metaPath := filepath.Join(dir, dirID, "meta.json")
+	info, statErr := os.Stat(metaPath)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) || errors.Is(statErr, syscall.ENOTDIR) {
+			// Distinguish missing meta.json inside an existing task dir (mid-creation)
+			// from a non-existent or non-directory path probed speculatively from a cgroup.
+			if dinfo, dirErr := os.Stat(filepath.Join(dir, dirID)); errors.Is(dirErr, os.ErrNotExist) || (dirErr == nil && !dinfo.IsDir()) {
+				return taskCapProbeResult{dirMissing: true}
+			}
+			return taskCapProbeResult{
+				entry:       taskCapEntry{dirID: dirID, absent: true},
+				keepReprobe: true,
+			}
+		}
+		return taskCapProbeResult{
+			entry:       taskCapEntry{dirID: dirID, brokenErr: fmt.Errorf("任务 %s（%s）：%w", dirID, metaPath, statErr)},
+			keepReprobe: true,
+		}
+	}
+
+	regular := info.Mode().IsRegular()
+	stamp := ""
+	outsideTick := false
+	if regular {
+		stamp = taskFileStamp(info)
+		outsideTick = now.Sub(info.ModTime()) >= taskMetaMtimeGuard && now.Sub(taskMetaCtime(info)) >= taskMetaMtimeGuard
+		if hasPrev && !prev.absent && prev.brokenErr == nil && !prev.warningOrRO && prev.stamp != "" && prev.stamp == stamp && outsideTick {
+			return taskCapProbeResult{
+				entry:       prev,
+				keepReprobe: !prev.ended,
+			}
+		}
+	}
+
+	t, doc, _, err := taskReadPath(metaPath, readOnly, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return taskCapProbeResult{
+				entry:       taskCapEntry{dirID: dirID, absent: true},
+				keepReprobe: true,
+			}
+		}
+		return taskCapProbeResult{
+			entry:       taskCapEntry{dirID: dirID, brokenErr: fmt.Errorf("任务 %s（%s）：%w", dirID, metaPath, err)},
+			keepReprobe: true,
+		}
+	}
+
+	ended := t.Ended()
+	warnOrRO := doc.Warning != nil || doc.ReadOnly
+	cachedStamp := ""
+	if regular && outsideTick {
+		cachedStamp = stamp
+	}
+	entry := taskCapEntry{
+		dirID:       dirID,
+		id:          t.ID,
+		autonomy:    t.Autonomy,
+		ended:       ended,
+		run:         t.Run,
+		stamp:       cachedStamp,
+		warningOrRO: warnOrRO,
+	}
+	if !ended {
+		entry.pid = t.PID
+		entry.processStart = t.ProcessStart
+		entry.runnerPID = t.RunnerPID
+		entry.runnerStart = t.RunnerStart
+		entry.processOwnerPID = t.ProcessOwnerPID
+		entry.processOwnerStart = t.ProcessOwnerStart
+	}
+	if t.Level != nil {
+		entry.hasLevel = true
+		entry.level = *t.Level
+	}
+	keepReprobe := !ended || warnOrRO || !regular || !outsideTick
+	return taskCapProbeResult{
+		entry:       entry,
+		keepReprobe: keepReprobe,
+	}
+}
+
+func (idx *taskCapIndex) lookup(peer int, readOnly bool) ([]taskCapOwner, []taskReadProblem, error) {
+	// Walk peer ancestors via StatMeta and cgroupTask first so any matched
+	// cgroup task IDs can be loaded directly without waiting for full scans.
+	ancestors := collectPeerAncestors(peer)
+
+	dir, err := TasksDir()
+	if err != nil {
+		return nil, nil, err
+	}
+	// os.Stat + access check on every call so chmod 0 or ENOTDIR on TasksDir
+	// always fails closed immediately even when ReadDir is otherwise skipped.
+	dirInfo, err := os.Stat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		idx.mu.Lock()
+		if idx.dir == dir {
+			idx.resetLocked(dir)
+		}
+		idx.mu.Unlock()
+		return nil, nil, nil
+	}
+	if err != nil {
+		idx.invalidateDir(dir)
+		return nil, nil, err
+	}
+	if !dirInfo.IsDir() {
+		idx.invalidateDir(dir)
+		return nil, nil, &os.PathError{Op: "open", Path: dir, Err: syscall.ENOTDIR}
+	}
+	if err := unix.Access(dir, unix.R_OK|unix.X_OK); err != nil {
+		idx.invalidateDir(dir)
+		return nil, nil, &os.PathError{Op: "open", Path: dir, Err: err}
+	}
+
+	curDirStamp := taskFileStamp(dirInfo)
+	now := time.Now()
+	outsideDirTick := now.Sub(dirInfo.ModTime()) >= taskDirMtimeGuard && now.Sub(taskMetaCtime(dirInfo)) >= taskDirMtimeGuard
+
+	idx.mu.Lock()
+	if idx.dir != dir {
+		idx.resetLocked(dir)
+	}
+	startGen := idx.dirGen
+	needReadDir := !idx.dirValid || idx.dirStamp != curDirStamp || !outsideDirTick
+
+	prevEntries := map[string]taskCapEntry{}
+	probeSet := map[string]struct{}{}
+	for id := range idx.reprobe {
+		probeSet[id] = struct{}{}
+		if e, ok := idx.entries[id]; ok {
+			prevEntries[id] = e
+		}
+	}
+	for _, a := range ancestors {
+		if a.cgroup == "" {
+			continue
+		}
+		matched := false
+		for _, dirID := range idx.byMetaID[a.cgroup] {
+			probeSet[dirID] = struct{}{}
+			if e, ok := idx.entries[dirID]; ok {
+				prevEntries[dirID] = e
+			}
+			matched = true
+		}
+		if !matched && validTaskDirID(a.cgroup) {
+			probeSet[a.cgroup] = struct{}{}
+			if e, ok := idx.entries[a.cgroup]; ok {
+				prevEntries[a.cgroup] = e
+			}
+		}
+	}
+	var knownIDs map[string]struct{}
+	if needReadDir {
+		knownIDs = make(map[string]struct{}, len(idx.entries))
+		for id := range idx.entries {
+			knownIDs[id] = struct{}{}
+		}
+	}
+	probeGen := make(map[string]uint64, len(probeSet))
+	for id := range probeSet {
+		probeGen[id] = idx.entryGen[id]
+	}
+	idx.mu.Unlock()
+
+	var allPresent map[string]struct{}
+	if needReadDir {
+		entries, err := readTaskCapDir(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			idx.mu.Lock()
+			if idx.dir == dir {
+				idx.resetLocked(dir)
+			}
+			idx.mu.Unlock()
+			return nil, nil, nil
+		}
+		if err != nil {
+			idx.invalidateDir(dir)
+			return nil, nil, err
+		}
+		allPresent = make(map[string]struct{}, len(entries))
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			id := e.Name()
+			allPresent[id] = struct{}{}
+			if _, ok := knownIDs[id]; !ok {
+				probeSet[id] = struct{}{}
+			}
+		}
+		// Avoid probing IDs that ReadDir just showed are gone.
+		for id := range probeSet {
+			if _, ok := allPresent[id]; !ok {
+				delete(probeSet, id)
+			}
+		}
+		idx.mu.Lock()
+		if idx.dir == dir {
+			for id := range probeSet {
+				if _, seen := probeGen[id]; !seen {
+					probeGen[id] = idx.entryGen[id]
+				}
+			}
+		}
+		idx.mu.Unlock()
+	}
+
+	results := make(map[string]taskCapProbeResult, len(probeSet))
+	for dirID := range probeSet {
+		prev, hasPrev := prevEntries[dirID]
+		results[dirID] = probeTaskCapEntry(dir, dirID, prev, hasPrev, readOnly, now)
+	}
+
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if idx.dir != dir {
+		// Directory switched concurrently; re-run matching from local results only.
+		return nil, nil, fmt.Errorf("tasks directory changed during lookup")
+	}
+	if idx.entryGen == nil {
+		idx.entryGen = map[string]uint64{}
+	}
+	if idx.reprobe == nil {
+		idx.reprobe = map[string]struct{}{}
+	}
+	for dirID, res := range results {
+		curGen := idx.entryGen[dirID]
+		snapGen := probeGen[dirID]
+		if res.dirMissing {
+			if idx.dirGen == startGen && curGen == snapGen {
+				idx.deleteEntryLocked(dirID)
+				idx.opGen++
+				idx.entryGen[dirID] = idx.opGen
+			} else if _, exists := idx.entries[dirID]; exists {
+				idx.reprobe[dirID] = struct{}{}
+			}
+			continue
+		}
+		if curGen == snapGen {
+			idx.setEntryLocked(res.entry, res.keepReprobe)
+			idx.opGen++
+			idx.entryGen[dirID] = idx.opGen
+		} else {
+			if _, exists := idx.entries[dirID]; !exists {
+				idx.setEntryLocked(res.entry, true)
+			} else {
+				idx.reprobe[dirID] = struct{}{}
+			}
+		}
+	}
+	if needReadDir && idx.dirGen == startGen {
+		for dirID := range idx.entries {
+			if _, ok := allPresent[dirID]; !ok {
+				idx.deleteEntryLocked(dirID)
+				idx.opGen++
+				idx.entryGen[dirID] = idx.opGen
+			}
+		}
+		for dirID := range idx.reprobe {
+			if _, ok := allPresent[dirID]; !ok {
+				delete(idx.reprobe, dirID)
+			}
+		}
+		if outsideDirTick {
+			idx.dirStamp = curDirStamp
+			idx.dirValid = true
+		} else {
+			idx.dirStamp = ""
+			idx.dirValid = false
+		}
+		idx.dirGen++
+	}
+
+	var broken []taskReadProblem
+	for dirID := range idx.reprobe {
+		if e, ok := idx.entries[dirID]; ok && e.brokenErr != nil {
+			broken = append(broken, taskReadProblem{id: dirID, err: e.brokenErr})
+		}
+	}
+	if len(broken) > 1 {
+		sort.Slice(broken, func(i, j int) bool { return broken[i].id < broken[j].id })
+	}
+
+	var owners []taskCapOwner
+	seen := map[string]bool{}
+	add := func(e taskCapEntry, pid int) {
+		key := e.id
+		if key == "" {
+			key = "\x00" + e.dirID
+		}
+		if !seen[key] {
+			owners = append(owners, taskCapOwner{entry: e, pid: pid})
+			seen[key] = true
+		}
+	}
+	for _, a := range ancestors {
+		if a.cgroup != "" {
+			for _, dirID := range idx.byMetaID[a.cgroup] {
+				if e, ok := idx.entries[dirID]; ok && !e.absent && e.brokenErr == nil {
+					add(e, a.pid)
+				}
+			}
+		}
+		if a.start != "" {
+			for _, dirID := range idx.activeByPID[a.pid] {
+				e, ok := idx.entries[dirID]
+				if !ok || e.ended || e.absent || e.brokenErr != nil {
+					continue
+				}
+				if e.pid == a.pid && e.processStart == a.start ||
+					e.runnerPID == a.pid && e.runnerStart == a.start ||
+					e.processOwnerPID == a.pid && e.processOwnerStart == a.start {
+					add(e, a.pid)
+				}
+			}
+		}
+	}
+	return owners, broken, nil
+}
+
+func (idx *taskCapIndex) invalidateDir(dir string) {
+	idx.mu.Lock()
+	if idx.dir == dir {
+		idx.dirValid = false
+		idx.dirStamp = ""
+	}
+	idx.mu.Unlock()
+}
+
 // callerTaskCap returns the strictest autonomy of the tasks this process was
 // started from, and which task set it; "" when it was not started by a task.
 func callerTaskCap() (level, from string, err error) {
@@ -58,7 +643,7 @@ func TaskCapOfReadOnly(pid int, claimed string) (level, from string, err error) 
 	return taskCapOf(pid, claimed, true)
 }
 
-func taskCapOf(pid int, claimed string, readOnly bool) (level, from string, err error) {
+func taskCapFromOwners(owners []taskCapOwner, claimed string, readOnly bool) (level, from string) {
 	consider := func(l, id string) {
 		if !ValidAutonomy(l) {
 			return
@@ -74,23 +659,70 @@ func taskCapOf(pid int, claimed string, readOnly bool) (level, from string, err 
 			consider(t.Autonomy, t.ID)
 		}
 	}
-	var tasks []TaskMeta
-	if readOnly {
-		var broken []taskReadProblem
-		tasks, broken, err = listTaskRecords(true)
-		if err == nil && len(broken) > 0 {
-			err = broken[0].err // preserve ListTasks' fail-closed caller check
-		}
-	} else {
-		tasks, err = ListTasks()
+	for _, owner := range owners {
+		consider(owner.entry.autonomy, owner.entry.id)
 	}
+	return level, from
+}
+
+func taskCapOf(pid int, claimed string, readOnly bool) (level, from string, err error) {
+	owners, broken, err := taskCapIdx.lookup(pid, readOnly)
 	if err != nil {
 		return "", "", err
 	}
-	for _, owner := range taskProcessOwners(pid, tasks) {
-		consider(owner.task.Autonomy, owner.task.ID)
+	if len(broken) > 0 {
+		return "", "", broken[0].err // preserve ListTasks' fail-closed caller check
 	}
+	level, from = taskCapFromOwners(owners, claimed, readOnly)
 	return level, from, nil
+}
+
+// TaskPeerCap holds the combined caller-identity (TaskCallerOf) and autonomy-cap
+// (TaskCapOf / TaskCapOfReadOnly) resolution from a single incremental lookup.
+type TaskPeerCap struct {
+	HasCaller bool
+	CallerID  string
+	CallerRun string
+	CallerErr error
+	CapLevel  string
+	CapFrom   string
+	CapErr    error
+}
+
+// ResolveTaskPeer resolves both TaskCallerOf and TaskCapOf(ReadOnly) semantics
+// for peer in a single incremental index lookup and ancestor walk.
+func ResolveTaskPeer(peer int, claimed string, readOnly bool) TaskPeerCap {
+	owners, broken, err := taskCapIdx.lookup(peer, readOnly)
+	if err != nil {
+		return TaskPeerCap{CallerErr: err, CapErr: err}
+	}
+	var out TaskPeerCap
+	if len(broken) > 0 {
+		out.CapErr = broken[0].err
+		if cerr := brokenCallerError(peer, broken); cerr != nil {
+			out.CallerErr = cerr
+			return out
+		}
+	} else {
+		out.CapLevel, out.CapFrom = taskCapFromOwners(owners, claimed, readOnly)
+	}
+	if len(owners) == 0 {
+		return out
+	}
+	for _, owner := range owners[1:] {
+		if owner.pid == owners[0].pid && owner.entry.id != owners[0].entry.id {
+			out.CallerErr = fmt.Errorf("ambiguous task caller identity at pid %d", owner.pid)
+			return out
+		}
+		if err := taskRunMatches(TaskMeta{ID: owner.entry.id, Run: owner.entry.run}, owners[0].entry.run); err != nil {
+			out.CallerErr = fmt.Errorf("ambiguous task caller identity: %w", err)
+			return out
+		}
+	}
+	out.HasCaller = true
+	out.CallerID = owners[0].entry.id
+	out.CallerRun = owners[0].entry.run
+	return out
 }
 
 type taskProcessOwner struct {
@@ -105,7 +737,9 @@ func taskProcessOwners(pid int, tasks []TaskMeta) []taskProcessOwner {
 	byID := make(map[string]TaskMeta, len(tasks))
 	byPID := map[int][]TaskMeta{}
 	for _, task := range tasks {
-		byID[task.ID] = task
+		if task.ID != "" {
+			byID[task.ID] = task
+		}
 		if !task.Ended() {
 			if task.PID > 0 && task.ProcessStart != "" {
 				byPID[task.PID] = append(byPID[task.PID], task)
@@ -127,18 +761,20 @@ func taskProcessOwners(pid int, tasks []TaskMeta) []taskProcessOwner {
 		}
 	}
 	for n := 0; pid > 1 && n < maxAncestors; n++ {
-		if task, ok := byID[cgroupTask(pid)]; ok {
-			add(task, pid)
+		if cg := cgroupTask(pid); cg != "" {
+			if task, ok := byID[cg]; ok {
+				add(task, pid)
+			}
 		}
-		if start := ProcessStart(pid); start != "" {
+		info, ok := procid.StatMeta(pid)
+		if ok && info.Start != "" {
 			for _, task := range byPID[pid] {
-				if task.PID == pid && task.ProcessStart == start || task.RunnerPID == pid && task.RunnerStart == start ||
-					task.ProcessOwnerPID == pid && task.ProcessOwnerStart == start {
+				if task.PID == pid && task.ProcessStart == info.Start || task.RunnerPID == pid && task.RunnerStart == info.Start ||
+					task.ProcessOwnerPID == pid && task.ProcessOwnerStart == info.Start {
 					add(task, pid)
 				}
 			}
 		}
-		info, ok := procid.Stat(pid)
 		if !ok || info.PPID == pid {
 			break
 		}
@@ -266,41 +902,49 @@ func agentRunFromPeer(peer int, readOnly bool) (string, error) {
 	return matched, nil
 }
 
-// verifiedTaskProcessOwners returns kernel-backed task owners without letting
+func brokenCallerError(peer int, broken []taskReadProblem) error {
+	if len(broken) == 0 {
+		return nil
+	}
+	ancestors, err := callerAncestors(peer)
+	if err != nil {
+		return err
+	}
+	for _, p := range ancestors {
+		scoped, runner := cgroupTask(p.PID), ""
+		if len(p.Argv) >= 4 && p.Argv[1] == "task" && p.Argv[2] == "_run" {
+			runner = p.Argv[3] // restrictive evidence only, as for _agent above
+		}
+		if len(p.Argv) == 3 && p.Argv[1] == taskProcessOwnerArg {
+			runner = p.Argv[2]
+		}
+		for _, problem := range broken {
+			if problem.id == scoped || problem.id == runner {
+				return problem.err
+			}
+		}
+	}
+	return nil
+}
+
+// verifiedTaskCapOwners returns kernel-backed task owners without letting
 // an environment claim establish identity. A damaged record is fatal only when
 // the caller's scope or runner says it may own that record.
-func verifiedTaskProcessOwners(peer int) ([]taskProcessOwner, error) {
-	tasks, broken, err := listTaskRecords(true)
+func verifiedTaskCapOwners(peer int) ([]taskCapOwner, error) {
+	owners, broken, err := taskCapIdx.lookup(peer, true)
 	if err != nil {
 		return nil, err
 	}
-	if len(broken) != 0 {
-		ancestors, err := callerAncestors(peer)
-		if err != nil {
-			return nil, err
-		}
-		for _, p := range ancestors {
-			scoped, runner := cgroupTask(p.PID), ""
-			if len(p.Argv) >= 4 && p.Argv[1] == "task" && p.Argv[2] == "_run" {
-				runner = p.Argv[3] // restrictive evidence only, as for _agent above
-			}
-			if len(p.Argv) == 3 && p.Argv[1] == taskProcessOwnerArg {
-				runner = p.Argv[2]
-			}
-			for _, problem := range broken {
-				if problem.id == scoped || problem.id == runner {
-					return nil, problem.err
-				}
-			}
-		}
+	if err := brokenCallerError(peer, broken); err != nil {
+		return nil, err
 	}
-	return taskProcessOwners(peer, tasks), nil
+	return owners, nil
 }
 
 // TaskCallerOf returns the nearest kernel-backed task owner. Environment
 // claims can narrow capabilities, but cannot establish a task or workspace.
 func TaskCallerOf(peer int) (*TaskMeta, error) {
-	owners, err := verifiedTaskProcessOwners(peer)
+	owners, err := verifiedTaskCapOwners(peer)
 	if err != nil {
 		return nil, err
 	}
@@ -308,14 +952,18 @@ func TaskCallerOf(peer int) (*TaskMeta, error) {
 		return nil, nil
 	}
 	for _, owner := range owners[1:] {
-		if owner.pid == owners[0].pid && owner.task.ID != owners[0].task.ID {
+		if owner.pid == owners[0].pid && owner.entry.id != owners[0].entry.id {
 			return nil, fmt.Errorf("ambiguous task caller identity at pid %d", owner.pid)
 		}
-		if err := taskRunMatches(owner.task, owners[0].task.Run); err != nil {
+		if err := taskRunMatches(TaskMeta{ID: owner.entry.id, Run: owner.entry.run}, owners[0].entry.run); err != nil {
 			return nil, fmt.Errorf("ambiguous task caller identity: %w", err)
 		}
 	}
-	return &owners[0].task, nil
+	if full, err := ReadTaskReadOnly(owners[0].entry.dirID); err == nil {
+		return &full, nil
+	}
+	meta := owners[0].entry.toOwnerMeta()
+	return &meta, nil
 }
 
 // TaskExecutionFromPeer returns the nearest task execution that owns peer by
@@ -323,7 +971,7 @@ func TaskCallerOf(peer int) (*TaskMeta, error) {
 // a caller can narrow its autonomy with that variable, but cannot use it to
 // attribute a newly created resource to another execution.
 func TaskExecutionFromPeer(peer int) (TaskMeta, bool, error) {
-	owners, err := verifiedTaskProcessOwners(peer)
+	owners, err := verifiedTaskCapOwners(peer)
 	if err != nil {
 		// Creator provenance is display-only. When the whole task store is
 		// unreadable, the capability gates (TaskCapOf/TaskCallerOf) already
@@ -340,15 +988,18 @@ func TaskExecutionFromPeer(peer int) (TaskMeta, bool, error) {
 		return TaskMeta{}, false, nil
 	}
 	nearest := owners[0]
-	if nearest.task.ID == "" {
+	if nearest.entry.id == "" {
 		return TaskMeta{}, false, fmt.Errorf("task creator at pid %d has an empty execution id", nearest.pid)
 	}
 	for _, owner := range owners[1:] {
-		if owner.pid == nearest.pid && owner.task.ID != nearest.task.ID {
+		if owner.pid == nearest.pid && owner.entry.id != nearest.entry.id {
 			return TaskMeta{}, false, fmt.Errorf("ambiguous task creator identity at pid %d", nearest.pid)
 		}
 	}
-	return nearest.task, true, nil
+	if full, err := ReadTaskReadOnly(nearest.entry.dirID); err == nil {
+		return full, true, nil
+	}
+	return nearest.entry.toOwnerMeta(), true, nil
 }
 
 // TaskRunIdentity checks message callers before interpreting the requested
@@ -358,15 +1009,15 @@ func TaskRunIdentity(peer int, explicit, claimed string) (string, error) {
 	if explicit != "" && claimed != "" && explicit != claimed {
 		return "", fmt.Errorf("--run cannot override the current LOOM_RUN_ID")
 	}
-	owners, err := verifiedTaskProcessOwners(peer)
+	owners, err := verifiedTaskCapOwners(peer)
 	if err != nil {
 		return "", err
 	}
 	run, known := "", len(owners) != 0
 	if known {
-		run = owners[0].task.Run
+		run = owners[0].entry.run
 		for _, owner := range owners[1:] {
-			if err := taskRunMatches(owner.task, run); err != nil {
+			if err := taskRunMatches(TaskMeta{ID: owner.entry.id, Run: owner.entry.run}, run); err != nil {
 				return "", fmt.Errorf("ambiguous task caller identity: %w", err)
 			}
 		}

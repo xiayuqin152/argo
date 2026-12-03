@@ -39,6 +39,10 @@ final class HostSession {
     /// Tunnel and kept here, so if the pass tears the Tunnel down and fails,
     /// the failure claims it. A successful pass or a new pass clears it.
     private var pendingExternalRound = false
+    /// A live `browserViaDevMachine` toggle asked for `.reconnect` while a
+    /// connect pass was already in flight; run `manualReconnect()` as soon as
+    /// that pass finishes so the toggle is never dropped.
+    private var pendingEgressReconnect = false
     private var connectSeq = 0
     private var stopped = false
     private var lastTunnelError: String?
@@ -175,10 +179,16 @@ final class HostSession {
         case .none:
             break
         case .apply(let socksPort, let report):
+            pendingEgressReconnect = false
             tabs?.configureNetwork(socksPort: socksPort, report: report)
             recordAppliedEgress(socksPort)
         case .reconnect:
-            manualReconnect()
+            if connectTask != nil {
+                pendingEgressReconnect = true
+            } else {
+                pendingEgressReconnect = false
+                manualReconnect()
+            }
         }
     }
 
@@ -238,7 +248,8 @@ final class HostSession {
         // Every saved host is attached when the window opens, also one that has
         // never connected and so has no reserved SOCKS port yet; that is not an
         // error to show. The connection pass configures the port before any page.
-        let egress = BrowserEgress.socksPort(for: host, reserved: activeSocksPort)
+        let reserved = tunnel != nil ? tunnel!.socksPort : activeSocksPort
+        let egress = BrowserEgress.socksPort(for: host, reserved: reserved)
         tabs.configureNetwork(socksPort: egress, report: false)
         recordAppliedEgress(egress)
         // FT119-02: failed responses from this dev machine keep their body head.
@@ -372,6 +383,7 @@ final class HostSession {
         launchTask?.cancel(); launchTask = nil
         pendingDeviceToken = nil
         pendingExternalRound = false
+        pendingEgressReconnect = false
         cancelBackgroundUpgrade()
         onBeginConnect?()
         stopLocalMonitor()
@@ -400,6 +412,19 @@ final class HostSession {
             guard let self, self.connectSeq == seq else { return }
             self.connectTask = nil
             self.endProgress()
+            if self.pendingEgressReconnect {
+                self.pendingEgressReconnect = false
+                if !self.stopped && !Task.isCancelled {
+                    if !self.host.isLocal, self.host.browserViaDevMachine,
+                       let tunnel = self.tunnel, tunnel.socksPort == 0 {
+                        self.manualReconnect()
+                    } else if !self.host.isLocal, self.tunnel == nil {
+                        let egress = BrowserEgress.socksPort(for: self.host, reserved: self.activeSocksPort)
+                        self.tabs?.configureNetwork(socksPort: egress, report: false)
+                        self.recordAppliedEgress(egress)
+                    }
+                }
+            }
         }
     }
 
@@ -1289,6 +1314,7 @@ final class HostSession {
         stopLocalMonitor()
         launchTask?.cancel(); launchTask = nil
         pendingDeviceToken = nil
+        pendingEgressReconnect = false
         connectSeq += 1
         connectTask?.cancel()
         endProgress()
@@ -1322,6 +1348,7 @@ final class HostSession {
         stopped = true
         launchTask?.cancel(); launchTask = nil
         pendingDeviceToken = nil
+        pendingEgressReconnect = false
         connectSeq += 1
         connectTask?.cancel()
         endProgress()
@@ -1338,6 +1365,7 @@ final class HostSession {
         stopped = true
         launchTask?.cancel(); launchTask = nil
         pendingDeviceToken = nil
+        pendingEgressReconnect = false
         connectSeq += 1
         connectTask?.cancel()
         endProgress()

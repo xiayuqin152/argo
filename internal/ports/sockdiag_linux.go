@@ -42,19 +42,34 @@ func sockDiagListeners() (map[uint64]Listen, error) {
 }
 
 func sockDiagFamily(family uint8, out map[uint64]Listen) error {
+	var lastErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		interrupted, err := sockDiagFamilyOnce(family, out)
+		if err != nil {
+			return err
+		}
+		if !interrupted {
+			return nil
+		}
+		lastErr = errors.New("sock_diag: dump interrupted (NLM_F_DUMP_INTR)")
+	}
+	return lastErr
+}
+
+func sockDiagFamilyOnce(family uint8, out map[uint64]Listen) (interrupted bool, err error) {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_SOCK_DIAG)
 	if err != nil {
-		return fmt.Errorf("sock_diag socket: %w", err)
+		return false, fmt.Errorf("sock_diag socket: %w", err)
 	}
 	defer unix.Close(fd)
 	// A dump that never ends must not hold the request open.
 	tv := unix.Timeval{Sec: 2}
 	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
-		return fmt.Errorf("sock_diag timeout: %w", err)
+		return false, fmt.Errorf("sock_diag timeout: %w", err)
 	}
 	sa := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
 	if err := unix.Bind(fd, sa); err != nil {
-		return fmt.Errorf("sock_diag bind: %w", err)
+		return false, fmt.Errorf("sock_diag bind: %w", err)
 	}
 
 	msg := make([]byte, unix.NLMSG_HDRLEN+inetDiagReqV2Len)
@@ -70,9 +85,10 @@ func sockDiagFamily(family uint8, out map[uint64]Listen) error {
 	// (the overwhelming majority on a busy host) are never sent to us.
 	binary.NativeEndian.PutUint32(req[4:], 1<<tcpListenState)
 	if err := unix.Sendto(fd, msg, 0, sa); err != nil {
-		return fmt.Errorf("sock_diag dump: %w", err)
+		return false, fmt.Errorf("sock_diag dump: %w", err)
 	}
 
+	stage := map[uint64]Listen{}
 	buf := make([]byte, 1<<16)
 	for {
 		n, _, err := unix.Recvfrom(fd, buf, 0)
@@ -80,28 +96,42 @@ func sockDiagFamily(family uint8, out map[uint64]Listen) error {
 			if errors.Is(err, unix.EINTR) {
 				continue
 			}
-			return fmt.Errorf("sock_diag recv: %w", err)
+			return false, fmt.Errorf("sock_diag recv: %w", err)
 		}
 		for off := 0; off+unix.NLMSG_HDRLEN <= n; {
 			length := int(binary.NativeEndian.Uint32(buf[off:]))
 			kind := binary.NativeEndian.Uint16(buf[off+4:])
+			flags := binary.NativeEndian.Uint16(buf[off+6:])
+			if flags&unix.NLM_F_DUMP_INTR != 0 {
+				interrupted = true
+			}
 			if length < unix.NLMSG_HDRLEN || off+length > n {
-				return fmt.Errorf("sock_diag: 无效的 netlink 消息长度 %d", length)
+				return false, fmt.Errorf("sock_diag: 无效的 netlink 消息长度 %d", length)
 			}
 			switch kind {
 			case unix.NLMSG_DONE:
-				return nil
+				if !interrupted {
+					for k, v := range stage {
+						out[k] = v
+					}
+				}
+				return interrupted, nil
 			case unix.NLMSG_ERROR:
 				if length < unix.NLMSG_HDRLEN+4 {
-					return errors.New("sock_diag: 过短的错误消息")
+					return false, errors.New("sock_diag: 过短的错误消息")
 				}
 				code := int32(binary.NativeEndian.Uint32(buf[off+unix.NLMSG_HDRLEN:]))
 				if code == 0 {
-					return nil
+					if !interrupted {
+						for k, v := range stage {
+							out[k] = v
+						}
+					}
+					return interrupted, nil
 				}
-				return fmt.Errorf("sock_diag: %v", unix.Errno(-code))
+				return false, fmt.Errorf("sock_diag: %v", unix.Errno(-code))
 			default:
-				decodeSockDiagMsg(buf[off+unix.NLMSG_HDRLEN:off+length], family, out)
+				decodeSockDiagMsg(buf[off+unix.NLMSG_HDRLEN:off+length], family, stage)
 			}
 			off += (length + 3) &^ 3 // NLMSG_ALIGN to 4 bytes
 		}

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -319,5 +320,68 @@ func TestSnapshotUsesTaskChildrenFastPath(t *testing.T) {
 	}
 	if _, err := m.Snapshot(); err == nil || !strings.Contains(err.Error(), "vscode") || !strings.Contains(err.Error(), "400") {
 		t.Fatalf("corrupt child statm via task/children: got %v, want error containing vscode and 400", err)
+	}
+}
+
+func TestReadProcessTreeTreatsESRCHAsGone(t *testing.T) {
+	m, proc := fixedModule(t)
+	orig := readStatmFile
+	t.Cleanup(func() { readStatmFile = orig })
+
+	mux := http.NewServeMux()
+	m.Register(mux)
+
+	// (a) Root PID returning ESRCH while exiting reports Running=false and HTTP 200 (never 500).
+	ptydStatm := filepath.Join(proc, "200", "statm")
+	readStatmFile = func(path string) ([]byte, error) {
+		if path == ptydStatm {
+			return nil, &os.PathError{Op: "read", Path: path, Err: syscall.ESRCH}
+		}
+		return orig(path)
+	}
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/host/resources", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("root ESRCH returned HTTP %d: %s", rr.Code, rr.Body)
+	}
+	var snap Snapshot
+	if err := json.Unmarshal(rr.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if p := snap.Processes[1]; p.Running || p.PID != 0 || p.RSSBytes != 0 {
+		t.Fatalf("root ESRCH ptyd row = %+v, want not running", p)
+	}
+
+	// (b) Child PID returning ESRCH mid-walk is skipped cleanly and returns HTTP 200.
+	childStatm := filepath.Join(proc, "400", "statm")
+	readStatmFile = func(path string) ([]byte, error) {
+		if path == childStatm {
+			return nil, &os.PathError{Op: "read", Path: path, Err: syscall.ESRCH}
+		}
+		return orig(path)
+	}
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/host/resources", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("child ESRCH returned HTTP %d: %s", rr.Code, rr.Body)
+	}
+	snap = Snapshot{}
+	if err := json.Unmarshal(rr.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	page := uint64(os.Getpagesize())
+	if v := snap.Processes[2]; !v.Running || v.ProcessCount != 2 || v.RSSBytes != (500+30)*page {
+		t.Fatalf("child ESRCH vscode row = %+v, want 2 procs / %d bytes", v, (500+30)*page)
+	}
+
+	// (c) Real non-exit errors (EACCES) must still surface explicitly.
+	readStatmFile = func(path string) ([]byte, error) {
+		if path == childStatm {
+			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EACCES}
+		}
+		return orig(path)
+	}
+	if _, err := m.Snapshot(); err == nil || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("child EACCES was hidden: %v", err)
 	}
 }

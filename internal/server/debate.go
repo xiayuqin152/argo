@@ -29,19 +29,30 @@ type debateHub struct {
 	s     *Server
 	store *debate.Store
 
-	mu     sync.Mutex
-	locks  map[string]*sync.Mutex // one step or user action per debate at a time
-	held   map[string]string      // debate → why the relay waits now (memory only)
-	gone   map[string]time.Time   // debate+role → first time the side was missing
-	tokens map[string]time.Time   // debate → last measurement
-	subs   map[*debateSub]bool
-	stop   chan struct{}
+	mu      sync.Mutex
+	locks   map[string]*sync.Mutex // one step or user action per debate at a time
+	held    map[string]string      // debate → why the relay waits now (memory only)
+	gone    map[string]time.Time   // debate+role → first time the side was missing
+	tokens  map[string]time.Time   // debate → last measurement
+	subs    map[*debateSub]bool
+	ctx     context.Context
+	cancel  context.CancelFunc
+	stop    chan struct{}
+	started bool
+	closed  bool
+	wg      sync.WaitGroup
 }
 
 func newDebateHub(s *Server) (*debateHub, error) {
-	h := &debateHub{s: s, locks: map[string]*sync.Mutex{}, held: map[string]string{}, gone: map[string]time.Time{}, tokens: map[string]time.Time{}, subs: map[*debateSub]bool{}, stop: make(chan struct{})}
+	ctx, cancel := context.WithCancel(s.ctx)
+	h := &debateHub{
+		s: s, locks: map[string]*sync.Mutex{}, held: map[string]string{},
+		gone: map[string]time.Time{}, tokens: map[string]time.Time{},
+		subs: map[*debateSub]bool{}, ctx: ctx, cancel: cancel, stop: make(chan struct{}),
+	}
 	store, err := debate.Open(h.publish)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	h.store = store
@@ -49,11 +60,14 @@ func newDebateHub(s *Server) (*debateHub, error) {
 }
 
 func (h *debateHub) close() {
-	select {
-	case <-h.stop:
-	default:
+	h.mu.Lock()
+	if !h.closed {
+		h.closed = true
 		close(h.stop)
+		h.cancel()
 	}
+	h.mu.Unlock()
+	h.wg.Wait()
 	h.store.Close()
 }
 
@@ -113,37 +127,55 @@ func (s *Server) StartDebates() {
 	if h == nil {
 		return
 	}
-	s.goBG(func() {
+	h.mu.Lock()
+	if h.closed || h.started {
+		h.mu.Unlock()
+		return
+	}
+	h.started = true
+	h.wg.Add(1)
+	h.mu.Unlock()
+	go func() {
+		defer h.wg.Done()
 		tick := time.NewTicker(s.timing.DebateEvery)
 		defer tick.Stop()
 		for {
 			select {
 			case <-h.stop:
 				return
-			case <-s.ctx.Done():
+			case <-h.ctx.Done():
 				return
 			case <-tick.C:
 				h.tick()
 			}
 		}
-	})
+	}()
 }
 
 // tick is one look at every debate that moves.
 func (h *debateHub) tick() {
 	for _, id := range h.store.BusyIDs() {
+		if h.ctx.Err() != nil {
+			return
+		}
 		h.step(id)
 	}
 }
 
 // step advances one debate by at most one action.
 func (h *debateHub) step(id string) {
+	if h.ctx.Err() != nil {
+		return
+	}
 	defer h.lock(id)()
+	if h.ctx.Err() != nil {
+		return
+	}
 	d, ok := h.store.Get(id)
 	if !ok || !d.Busy() {
 		return
 	}
-	ctx, cancel := context.WithTimeout(h.s.ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(h.ctx, 20*time.Second)
 	defer cancel()
 	now := time.Now()
 	err := h.advance(ctx, d, now)

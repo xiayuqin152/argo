@@ -12,8 +12,8 @@ import (
 
 // OR-11 (docs/api.md v1.15): a daemon that accepts the connection but does
 // not answer (busy, stopped, swapping) is alive. The client reports it as
-// unavailable and never starts another ptyd for it; only a socket nobody
-// listens on starts one.
+// ErrNoAnswer (not ErrUnavailable) and never starts another ptyd for it; only
+// a socket nobody listens on starts one.
 //
 // Mutation: treat a hello timeout like a refused connection in Client.dial
 // (remove the busyError check) → red.
@@ -51,8 +51,8 @@ func TestRegressOR11StalledDaemonIsNotRespawned(t *testing.T) {
 	}()
 	start := time.Now()
 	_, err = c.List()
-	if !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("List on a stopped daemon: %v", err)
+	if !errors.Is(err, ErrNoAnswer) || errors.Is(err, ErrUnavailable) {
+		t.Fatalf("List on a stopped daemon: %v (want ErrNoAnswer, not ErrUnavailable)", err)
 	}
 	if n := spawned.Load(); n != 0 {
 		t.Fatalf("a stopped daemon was taken for dead: Spawn called %d times", n)

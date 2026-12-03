@@ -175,9 +175,10 @@ func Executable(pid int) string {
 	return filepath.Clean(execPath)
 }
 
-// Stat reads one same-user process. Session is unavailable as a number on
-// Darwin and stays 0; TPGID is the terminal foreground process group.
-func Stat(pid int) (Info, bool) {
+// StatMeta reads one same-user process without fetching KERN_PROCARGS2.
+// Session is unavailable as a number on Darwin and stays 0; TPGID is the
+// terminal foreground process group.
+func StatMeta(pid int) (Info, bool) {
 	k, ok := kinfo(pid)
 	if !ok || !sameUserKinfo(k) {
 		return Info{}, false
@@ -197,6 +198,16 @@ func Stat(pid int) (Info, bool) {
 		st.TTY = uint64(uint32(k.Eproc.Tdev))
 	}
 	if st.Start == "" {
+		return st, false
+	}
+	return st, true
+}
+
+// Stat reads one same-user process. Session is unavailable as a number on
+// Darwin and stays 0; TPGID is the terminal foreground process group.
+func Stat(pid int) (Info, bool) {
+	st, ok := StatMeta(pid)
+	if !ok {
 		return st, false
 	}
 	_, st.Argv, _ = procargs2Verified(pid, false, true, false)
@@ -323,6 +334,12 @@ func Started(start string) (time.Time, bool) {
 	return time.Unix(s, u*1000), true
 }
 
+// StartedAtToken converts a Darwin start-time token (Start, Info.Start) to a
+// wall-clock observation.
+func StartedAtToken(start string) (time.Time, bool) {
+	return Started(start)
+}
+
 func StartedAt(pid int) (time.Time, bool) {
 	k, ok := kinfo(pid)
 	if !ok || k.Proc.P_stat == statZombie {
@@ -331,33 +348,28 @@ func StartedAt(pid int) (time.Time, bool) {
 	return time.Unix(int64(k.Proc.P_starttime.Sec), int64(k.Proc.P_starttime.Usec)*1000), true
 }
 
+// TakeTreeSnapshot builds a parent->children map using one KERN_PROC_ALL snapshot.
+func TakeTreeSnapshot() TreeSnapshot {
+	all, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil || len(all) == 0 {
+		return TreeSnapshot{}
+	}
+	children := make(map[int][]int, len(all))
+	for i := range all {
+		ppid := int(all[i].Eproc.Ppid)
+		if ppid > 0 {
+			children[ppid] = append(children[ppid], int(all[i].Proc.P_pid))
+		}
+	}
+	return TreeSnapshot{ok: true, children: children}
+}
+
 // Tree returns pid and every descendant, using one KERN_PROC_ALL snapshot.
 func Tree(pid int) []int {
 	if pid <= 0 {
 		return nil
 	}
-	all, err := unix.SysctlKinfoProcSlice("kern.proc.all")
-	if err != nil || len(all) == 0 {
-		return nil
-	}
-	children := make(map[int][]int, len(all))
-	for i := range all {
-		children[int(all[i].Eproc.Ppid)] = append(children[int(all[i].Eproc.Ppid)], int(all[i].Proc.P_pid))
-	}
-	seen := map[int]bool{}
-	queue := []int{pid}
-	var out []int
-	for len(queue) > 0 {
-		p := queue[0]
-		queue = queue[1:]
-		if p <= 0 || seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, p)
-		queue = append(queue, children[p]...)
-	}
-	return out
+	return TakeTreeSnapshot().Tree(pid)
 }
 
 // Cwd returns the process's current working directory via

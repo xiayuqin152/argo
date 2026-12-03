@@ -199,3 +199,21 @@ func TestImagePathIsTheFileNotTheLink(t *testing.T) {
 		t.Fatalf("ImagePath = %q, want the file it runs %q", got, old)
 	}
 }
+
+func TestStatMetaStartedAtTokenAndTreeSnapshot(t *testing.T) {
+	pid := os.Getpid()
+	meta, ok := StatMeta(pid)
+	if !ok || meta.PID != pid || meta.Start == "" || meta.Argv != nil || !sameUser(meta.UID) {
+		t.Fatalf("StatMeta(self) = %+v ok=%v", meta, ok)
+	}
+	if at, ok := StartedAtToken(meta.Start); !ok || at.IsZero() {
+		t.Fatalf("StartedAtToken(%q) = %v %v", meta.Start, at, ok)
+	}
+	snap := TakeTreeSnapshot()
+	if tree := snap.Tree(pid); !containsInt(tree, pid) {
+		t.Fatalf("TakeTreeSnapshot().Tree(self) = %v, missing %d", tree, pid)
+	}
+	if got := snap.Tree(0); got != nil {
+		t.Fatalf("TakeTreeSnapshot().Tree(0) = %v, want nil", got)
+	}
+}

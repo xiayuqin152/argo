@@ -24,7 +24,7 @@ type UpstreamGateResponse struct {
 // with the current thresholds may seed the following recovery window; a burst
 // seen by the usage page or the Mac attention hint never changes gate state.
 func (s *Service) Gate() (UpstreamGateResponse, error) {
-	return s.gate(context.Background())
+	return s.gate(s.serviceContext())
 }
 
 func (s *Service) gate(ctx context.Context) (UpstreamGateResponse, error) {

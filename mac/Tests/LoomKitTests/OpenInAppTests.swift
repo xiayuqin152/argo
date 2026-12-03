@@ -321,4 +321,31 @@ final class OpenInAppTests: XCTestCase {
         XCTAssertFalse(text.contains(#""remote":"""#), "a nil remote is never an empty string")
         XCTAssertTrue(OpenInAppMessage.result(id: 8, ok: false, message: "no alias").contains(#""ok":false"#))
     }
+
+    func testOpenInAppRunDisarmsEOFAndNullsStdioAndWindowOffloadsCatalogAndSave() throws {
+        let service = try LoomSource.read("OpenInAppService.swift")
+        let run = try LoomSource.slice(service, from: "static func run(_ plan: OpenInAppLaunch)", to: "static func openApplication(")
+        XCTAssertTrue(run.contains("process.standardOutput = FileHandle.nullDevice"), "unread stdout pipe must not deadlock")
+        XCTAssertTrue(run.contains("process.standardInput = FileHandle.nullDevice"))
+        XCTAssertFalse(run.contains("process.standardOutput = Pipe()"))
+        XCTAssertTrue(run.contains("if chunk.isEmpty {\n                handle.readabilityHandler = nil\n                return\n            }"),
+                      "EOF must disarm readabilityHandler immediately to prevent 100% CPU spin")
+        let runCatch = try LoomSource.slice(run, from: "} catch {", to: "let deadline =")
+        XCTAssertTrue(runCatch.contains("errorPipe.fileHandleForReading.readabilityHandler = nil"),
+                      "launch failure must disarm readabilityHandler")
+
+        let window = try LoomSource.read("LoomWindow.swift")
+        let query = try LoomSource.slice(window, from: "case \"openInAppsQuery\":", to: "case \"openInAppsSave\":")
+        XCTAssertTrue(query.contains("enqueueOpenInApps(id: id)"))
+        XCTAssertTrue(query.contains("OpenInAppService.catalog()"))
+
+        let save = try LoomSource.slice(window, from: "case \"openInAppsSave\":", to: "case \"openInApp\":")
+        XCTAssertTrue(save.contains("enqueueOpenInApps(id: id, allowAfterClose: true)"))
+        XCTAssertTrue(save.contains("OpenInAppService.save(drafts: drafts)"))
+
+        let enqueue = try LoomSource.slice(window, from: "private func enqueueOpenInApps(", to: "func windowWillClose(")
+        XCTAssertTrue(enqueue.contains("await previous?.value"))
+        XCTAssertTrue(enqueue.contains("Task.detached(priority: .userInitiated)"))
+        XCTAssertTrue(enqueue.contains("guard let self, !self.closed else { return }"))
+    }
 }

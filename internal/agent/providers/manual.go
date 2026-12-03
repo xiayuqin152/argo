@@ -687,7 +687,11 @@ func codexManualSession(procs []ForegroundProcess, enrich bool) map[manualSessio
 				continue
 			}
 			s := ManualSession{Engine: "codex", ID: id, PID: p.PID, ProcessStart: p.Start, CWD: cwd, Transcript: path, Binding: "process-fd"}
-			s.Started, _ = procid.StartedAt(p.PID)
+			if p.Start != "" {
+				s.Started, _ = procid.StartedAtToken(p.Start)
+			} else {
+				s.Started, _ = procid.StartedAt(p.PID)
+			}
 			if enrich {
 				s.Title = codexThreadTitle(codexHomeFor(path), id)
 				u, hasUsage := manualUsage("codex", path)
@@ -713,7 +717,11 @@ func claudeManualSession(procs []ForegroundProcess, enrich bool, managedSessions
 			ProcessStatus:   rec.status,
 			ProcessStatusAt: rec.statusAt,
 		}
-		s.Started, _ = procid.StartedAt(p.PID)
+		if p.Start != "" {
+			s.Started, _ = procid.StartedAtToken(p.Start)
+		} else {
+			s.Started, _ = procid.StartedAt(p.PID)
+		}
 		if enrich {
 			metadata := manualAnalysis("claude", path)
 			s.Title, s.TitleManual = metadata.title, metadata.titleManual
@@ -912,7 +920,13 @@ func claudeForksSession(argv []string) bool {
 // Without the process start time, config, project directory, or file birth times
 // there is no answer.
 func newClaudeTranscript(p ForegroundProcess, cwd, config string, skip []string) (id, path string) {
-	started, ok := procid.StartedAt(p.PID)
+	var started time.Time
+	var ok bool
+	if p.Start != "" {
+		started, ok = procid.StartedAtToken(p.Start)
+	} else {
+		started, ok = procid.StartedAt(p.PID)
+	}
 	if !ok || config == "" || cwd == "" {
 		return "", ""
 	}
