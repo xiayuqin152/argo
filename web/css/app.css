@@ -775,7 +775,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
   overflow: hidden; text-overflow: ellipsis; }
 /* Keep action hit areas intact; the name, directory and usage text yield first. */
 .pane-head .acts { flex: none; display: flex; align-items: center; gap: 2px; opacity: 0; transition: opacity .15s var(--ease); }
-.pane:hover .pane-head .acts, .pane-head .acts:focus-within { opacity: 1; }
+.pane:hover .pane-head .acts, .pane.focused .pane-head .acts, .term-tabview.single .pane-head .acts, .session-view-pane .pane-head .acts, .pane-head .acts:focus-within { opacity: 1; }
 .pane-head .icon-btn { width: 22px; height: 22px; }
 .pane-head .icon-btn svg { width: 13px; height: 13px; }
 /* 拆分窗格头部的小 ×（web/js/pane-close.js）：JS 只在同标签有两个及以上

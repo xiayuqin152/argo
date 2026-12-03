@@ -1015,7 +1015,8 @@ func persistHookEvent(m model.Manifest, dir string, e HookEvent, source string) 
 			// The running CLI moved to another session: it is the run's
 			// session from now on. The write is under the run lock, so
 			// no hook of the old session binds after it.
-			if err := store.Write(m.ID, "binding.json", Binding{SessionID: e.SessionID, Transcript: e.Transcript}); err != nil {
+			tx := claudeTranscript(m, Binding{SessionID: e.SessionID, Transcript: e.Transcript})
+			if err := store.Write(m.ID, "binding.json", Binding{SessionID: e.SessionID, Transcript: tx}); err != nil {
 				return err
 			}
 		case e.Event == "SessionEnd":
@@ -1025,7 +1026,11 @@ func persistHookEvent(m model.Manifest, dir string, e HookEvent, source string) 
 		}
 	}
 	if e.AgentID == "" && e.SessionID != "" && filepath.IsAbs(e.Transcript) {
-		binding := Binding{SessionID: e.SessionID, Transcript: e.Transcript}
+		tx := e.Transcript
+		if m.Profile.Engine == "claude" && claudeTranscriptOf(e.SessionID, tx) {
+			tx = claudeTranscript(m, Binding{SessionID: e.SessionID, Transcript: tx})
+		}
+		binding := Binding{SessionID: e.SessionID, Transcript: tx}
 		if m.Profile.Engine != "codex" || codexRoot(e.Transcript, e.SessionID) {
 			f, err := os.OpenFile(filepath.Join(dir, "binding.json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 			if err == nil {

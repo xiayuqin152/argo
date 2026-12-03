@@ -65,17 +65,20 @@ public enum Health {
         let start = DispatchTime.now().uptimeNanoseconds
         // A hard deadline: timeoutInterval is an idle timeout, and a stalled
         // reply must count as a failed probe after `timeout` seconds.
+        let timeoutReason = "\(Int(timeout.rounded(.up))) 秒内没有回应"
         let once = Once<Result<(Data, URLResponse), Failure>>()
         let outcome: Result<(Data, URLResponse), Failure> = await withCheckedContinuation { continuation in
             let task = session.dataTask(with: request) { data, response, error in
                 if let data, let response {
                     once.resume(continuation, .success((data, response)))
+                } else if (error as? URLError)?.code == .timedOut || (error as NSError?)?.code == NSURLErrorTimedOut {
+                    once.resume(continuation, .failure(Failure(reason: timeoutReason)))
                 } else {
                     once.resume(continuation, .failure(Failure(reason: describe(error))))
                 }
             }
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                once.resume(continuation, .failure(Failure(reason: "\(Int(timeout.rounded(.up))) 秒内没有回应")))
+                once.resume(continuation, .failure(Failure(reason: timeoutReason)))
                 task.cancel()
             }
             task.resume()

@@ -85,3 +85,41 @@ func TestClaudeRunInANonASCIIDirectoryIsObserved(t *testing.T) {
 		t.Fatalf("fork: %+v %v", f, err)
 	}
 }
+
+func TestClaudeResumedInWorktreeResolvesOriginalProjectTranscript(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	home := t.TempDir()
+	id := "c668592e-6f57-4c3b-8b8d-71daadd499f3"
+	origCWD := "/home/user/workspace"
+	worktreeCWD := "/home/user/workspace/repos/app/worktrees/wt-1"
+	realTranscript := filepath.Join(home, "projects", ClaudeProjectPath(origCWD), id+".jsonl")
+	bogusHookTranscript := filepath.Join(home, "projects", ClaudeProjectPath(worktreeCWD), id+".jsonl")
+	writeLines(t, realTranscript, claudePrompt("2026-11-01T10:00:00Z", "resume in worktree"), claudeAssistant("2026-11-01T10:00:02Z", "end_turn", object{"type": "text", "text": "ok"}))
+
+	m := model.Manifest{
+		Version:       2,
+		ID:            "resumed-wt",
+		CWD:           worktreeCWD,
+		NativeHome:    home,
+		Profile:       model.Profile{Engine: "claude"},
+		RootSessionID: id,
+		Transcript:    realTranscript,
+		Resume:        true,
+	}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an existing binding.json written by a hook using the worktree CWD spelling.
+	if err := store.Write(m.ID, "binding.json", Binding{SessionID: id, Transcript: bogusHookTranscript}); err != nil {
+		t.Fatal(err)
+	}
+	if got := ClaudeRunTranscript(m); got != realTranscript {
+		t.Fatalf("ClaudeRunTranscript = %q, want %q", got, realTranscript)
+	}
+	if s := Load(m); s.Source != realTranscript || !s.Observed {
+		t.Fatalf("Load source=%q observed=%v, want %q", s.Source, s.Observed, realTranscript)
+	}
+}

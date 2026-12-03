@@ -293,6 +293,25 @@ func claudeTranscript(m model.Manifest, binding Binding) string {
 	if binding.Transcript == "" && binding.SessionID != "" {
 		return ClaudeTranscriptPath(claudeHome(m), m.CWD, binding.SessionID)
 	}
+	// When Claude Code resumes a session from another directory (such as a git
+	// worktree), its hook payload synthesizes transcript_path from the current
+	// cwd even though Claude keeps appending to the session's existing project
+	// transcript. Fall back to the existing transcript for the same session ID.
+	if binding.SessionID != "" && claudeTranscriptOf(binding.SessionID, binding.Transcript) {
+		if _, err := os.Stat(binding.Transcript); errors.Is(err, os.ErrNotExist) {
+			if binding.SessionID == m.RootSessionID && claudeTranscriptOf(m.RootSessionID, m.Transcript) {
+				if _, merr := os.Stat(m.Transcript); merr == nil {
+					return m.Transcript
+				}
+			}
+			resolved := ClaudeTranscriptPath(claudeHome(m), m.CWD, binding.SessionID)
+			if resolved != "" && resolved != binding.Transcript {
+				if _, rerr := os.Stat(resolved); rerr == nil {
+					return resolved
+				}
+			}
+		}
+	}
 	return binding.Transcript
 }
 
