@@ -12,6 +12,10 @@
 import { isImeOwned } from './ime.js';
 
 export const ESC_CR = '\x1b\r';
+// CSI-u encoding for Ctrl+Enter (codepoint 13, modifier 5 = 1 + 4 ctrl).
+// xterm.js otherwise sends a bare CR for Ctrl+Enter, which prevents Claude Code's
+// "ctrl+enter to send now" (chat:sendNow) and Codex's Ctrl+Enter bindings from working.
+export const CTRL_ENTER = '\x1b[13;5u';
 
 // agent: the managed agent ({engine, profile}); unmanaged: a manually started
 // CLI ({engine, name}). Returns the bytes for Shift+Enter, or null.
@@ -24,6 +28,18 @@ export function agentNewline(agent, unmanaged) {
   return null;
 }
 
+// Returns the CSI-u sequence for Ctrl+Enter in Agent CLIs that understand it
+// (Claude Code `chat:sendNow`, Codex), or null for plain shells.
+export function agentCtrlEnter(agent, unmanaged) {
+  const engine = agent?.engine || unmanaged?.engine || '';
+  if (engine === 'claude' || engine === 'codex') return CTRL_ENTER;
+  return null;
+}
+
 // true for a bare Shift+Enter key event (keydown or keypress) that the
 // terminal must not hand to xterm. IME-owned events are never taken.
 export const isShiftEnter = (e) => !!e && e.key === 'Enter' && e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !isImeOwned(e);
+
+// true for a bare Ctrl+Enter key event (keydown or keypress). IME-owned events
+// are never taken.
+export const isCtrlEnter = (e) => !!e && e.key === 'Enter' && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && !isImeOwned(e);

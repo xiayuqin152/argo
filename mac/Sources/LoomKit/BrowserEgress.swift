@@ -10,10 +10,40 @@ import Glibc
 /// names resolve on the dev machine. Only an explicit saved-host opt-out uses
 /// the Mac's own network. `0` means direct; `nil` means the required reserved
 /// port is unavailable, so no page navigation may start.
+public enum BrowserEgressLiveUpdate: Equatable, Sendable {
+    case none
+    case apply(socksPort: Int?, report: Bool)
+    case reconnect
+}
+
 public enum BrowserEgress {
     public static func socksPort(for host: LoomHost, reserved: Int) -> Int? {
         guard host.browserViaDevMachine else { return 0 }
         return reserved > 0 ? reserved : nil
+    }
+
+    /// How a live `HostSession` applies a change to `browserViaDevMachine` when
+    /// the user edits a remote host:
+    /// - Turning it off applies immediately (`socksPort = 0`), zero disconnect;
+    /// - Turning it on reuses an already-listening tunnel SOCKS port if one is
+    ///   open, or reconnects so the tunnel binds its reserved SOCKS listener;
+    /// - While disconnected, updates the pending network configuration silently.
+    public static func liveUpdateAction(previous: LoomHost, current: LoomHost,
+                                        hasTunnel: Bool, tunnelSocksPort: Int,
+                                        reserved: Int) -> BrowserEgressLiveUpdate {
+        guard !current.isLocal, previous.browserViaDevMachine != current.browserViaDevMachine else {
+            return .none
+        }
+        if !current.browserViaDevMachine {
+            return .apply(socksPort: 0, report: true)
+        }
+        if hasTunnel {
+            if tunnelSocksPort > 0 {
+                return .apply(socksPort: tunnelSocksPort, report: true)
+            }
+            return .reconnect
+        }
+        return .apply(socksPort: socksPort(for: current, reserved: reserved), report: false)
     }
 
     /// A URL whose host only means the machine that resolves it. With direct

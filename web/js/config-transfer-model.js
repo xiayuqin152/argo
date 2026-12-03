@@ -24,7 +24,7 @@ export const MAX_FILE_BYTES = 8 << 20;
 // host's own sections instead, so a page value never overrides them.
 export const PAGE_SETTINGS = Object.freeze({
   termFont: { label: '终端字号', ok: (v) => Number.isFinite(v) && v >= 10 && v <= 24 },
-  termLineHeight: { label: '终端行距', ok: (v) => Number.isFinite(v) && v >= 1 && v <= 3 },
+  termLineHeight: { label: '终端行距', ok: (v) => Number.isFinite(v) && v >= 0.8 && v <= 3 },
   termMinContrast: { label: '自动提亮看不清的文字', ok: (v) => typeof v === 'boolean' },
   uiAppearance: { label: '界面外观', ok: validAppearance },
   termThemeDark: { label: '暗色时的终端配色', ok: (v) => validTermTheme(v, 'dark') },

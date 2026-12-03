@@ -180,7 +180,7 @@ export function markProjectViewsStale() {
 }
 export const projectViewsSettled = () => viewsStale?.promise;
 
-app.settings.termLineHeight = typeof app.settings.termLineHeight === 'number' && Number.isFinite(app.settings.termLineHeight) ? Math.min(3, Math.max(1, app.settings.termLineHeight)) : 1;
+app.settings.termLineHeight = typeof app.settings.termLineHeight === 'number' && Number.isFinite(app.settings.termLineHeight) ? Math.min(3, Math.max(0.8, Math.round(app.settings.termLineHeight * 100) / 100)) : 1;
 // TM-10 / TM-09: only the offered values survive a hand-edited store.
 export const SCROLLBACK_CHOICES = [5000, 10000, 20000];
 export const OPTION_META_CHOICES = ['off', 'left', 'both'];

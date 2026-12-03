@@ -111,7 +111,7 @@ import { takeoverOffer, takeoverHint, takeoverWhenIdle, takeoverConfirmText } fr
 import { createImeGuard, bindImeGuard } from './ime.js';
 import { noteFocus, forget, previousOf, landed } from './lastterm-model.js';
 import { tabIndexForDigit, digitForTab } from './tabkeys-model.js';
-import { agentNewline, isShiftEnter } from './shiftenter.js';
+import { agentNewline, agentCtrlEnter, isShiftEnter, isCtrlEnter } from './shiftenter.js';
 import { stepTab, paneToward } from './panenav-model.js';
 import { createResizeGate } from './ptyresize.js';
 import { optionIsMetaFor, optionMetaOnKey } from './optionmeta.js';
@@ -174,7 +174,7 @@ import('/vendor/xterm/addon-webgl.mjs').then((m) => {
 // On the Mac, with 「左 Option 作为 Meta」, the Option keydown itself decides
 // whether the next Option+key is Meta (optionmeta.js).
 const termImeBound = new WeakSet();
-function bindTerminalIme(term, newline, onKey) {
+function bindTerminalIme(term, newline, onKey, ctrlEnter = null) {
   const ta = term?.textarea;
   if (!ta || termImeBound.has(term)) return;
   termImeBound.add(term);
@@ -188,9 +188,10 @@ function bindTerminalIme(term, newline, onKey) {
       if (guard.ownsKeyDown(e)) return false;
       if (onKey?.(e)) return false;
     }
-    const nl = isShiftEnter(e) && newline();
-    if (!nl) return true;
-    if (e.type === 'keydown') { e.preventDefault(); term.input(nl, true); }
+    const seq = (isShiftEnter(e) && newline())
+      || (typeof isCtrlEnter === 'function' && isCtrlEnter(e) && ctrlEnter?.());
+    if (!seq) return true;
+    if (e.type === 'keydown') { e.preventDefault(); term.input(seq, true); }
     return false;
   });
 }
@@ -2383,7 +2384,7 @@ class TerminalPane {
       this.fontMeasurementPending = !this.host.isConnected || !this.host.offsetWidth || !this.host.offsetHeight || !core._charSizeService.hasValidSize;
     }));
     core._register(core.optionsService.onMultipleOptionChange(['lineHeight', 'letterSpacing'], () => { this._gridCache = null; this.fit?.clearPaddingCache?.(); }));
-    bindTerminalIme(this.term, () => agentNewline(this.agent, this.info?.unmanaged), (e) => this.onKey(e));
+    bindTerminalIme(this.term, () => agentNewline(this.agent, this.info?.unmanaged), (e) => this.onKey(e), () => agentCtrlEnter(this.agent, this.info?.unmanaged));
     this.term.textarea?.addEventListener('focus', () => onFocus(this.key));
     this.term.textarea?.setAttribute('aria-label', `终端：${this.label()}`);
     if (!this.ro) {
@@ -6513,7 +6514,7 @@ async function closePane(key, options = {}) {
   return closing;
 }
 const closingPanes = new WeakMap();
-async function closePaneOnce(p, key, { ask = true, batch = null, focusOwner, emptyBrowser = false } = {}) {
+async function closePaneOnce(p, key, { ask = true, batch = null, focusOwner, emptyBrowser = false, keepBrowser = false } = {}) {
   // Capture the workspace before any await: a switch during the confirmation
   // or the close request rebuilds app.ui, and the stale pane must not edit the
   // new page. The same workspace coming back (A→B→A) takes the normal removal
@@ -6533,7 +6534,10 @@ async function closePaneOnce(p, key, { ask = true, batch = null, focusOwner, emp
   if (!stillFocused(focus) || panes.get(key) !== p) return;
   // A pane kind whose close is an action that can fail (a pending launch's
   // 取消启动, BG98-01) stays open when it does.
-  if (emptyBrowser) {
+  if (keepBrowser && p.kind === 'browser') {
+    // Collapse the browser pane locally without deleting its server tab group,
+    // so the Agent's tabs remain alive in the background and can be reopened.
+  } else if (emptyBrowser) {
     if (p.kind !== 'browser' || !p.canCloseEmpty?.()) return;
   } else if (p.beforeClose && !(await p.beforeClose())) return;
   if (!stillFocused(focus) || panes.get(key) !== p) return;

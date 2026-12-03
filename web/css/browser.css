@@ -32,6 +32,9 @@
 .bw-fav { width: 13px; height: 13px; flex: none; object-fit: contain; color: var(--muted-foreground); }
 .bw-spin { width: 11px; height: 11px; flex: none; border-radius: 9999px; border: 1.5px solid var(--muted-foreground); border-top-color: transparent; animation: spin 1s linear infinite; }
 .bw-new { width: 22px !important; height: 22px !important; }
+.bw-hide-btn { flex: none; width: 22px; height: 22px; }
+.bw-hide-btn svg { width: 13px; height: 13px; }
+.bw-tab .bw-act { width: 6px; height: 6px; }
 
 .bw-agents { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 6px; border-radius: var(--radius-sm); font-size: var(--fs-md); color: var(--muted-foreground);
   border: 1px solid var(--border); flex: none; position: relative; }
@@ -122,6 +125,8 @@
 /* B-01: an Agent waiting for you in a browser tab uses the question colors, like 「等你回答」. */
 .bw-busy.ask { color: var(--agent-question-text); background: color-mix(in srgb, var(--agent-question) 15%, transparent); }
 .bw-busy.ask:hover { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--agent-question) 55%, transparent); }
+.bw-busy.idle { color: var(--muted-foreground); background: var(--secondary); font-weight: 500; }
+.bw-busy.idle:hover { color: var(--foreground); box-shadow: inset 0 0 0 1px var(--border); }
 .bw-busy:hover, button.mc-busy:hover { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--agent-working) 55%, transparent); } /* outline, not a darker wash: keeps the text ≥ 4.5:1 */
 .bw-busy:focus-visible, .mc-busy:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: 1px; }
 

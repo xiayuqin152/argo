@@ -131,3 +131,51 @@ public struct BrowserDarkModeSettings {
         }
     }
 }
+
+/// Validation rules for the privileged Dark Reader cross-origin asset fetcher
+/// (`argoDarkFetch` in the isolated `loom-dark-mode` WKContentWorld).
+/// Cross-origin `<link rel="stylesheet">` from CDNs cannot be read through
+/// `sheet.cssRules` or page-world `fetch` without CORS headers; fetching them
+/// natively without cookies lets Dark Reader darken CDN stylesheets safely.
+public enum BrowserDarkFetchPolicy {
+    public static let maxURLBytes = 4096
+    public static let maxResponseBytes = 4 * 1024 * 1024
+    public static let maxRedirects = 8
+
+    public static func validatedURL(_ raw: String, remote: Bool, viaDevMachine: Bool) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= maxURLBytes,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil else {
+            return nil
+        }
+        if BrowserEgress.refusesLoopback(url: url, remote: remote, viaDevMachine: viaDevMachine) {
+            return nil
+        }
+        return url
+    }
+
+    public static func normalizedMimeType(_ headerValue: String?) -> String {
+        guard let raw = headerValue else { return "" }
+        return raw.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    }
+
+    public static func isAllowedContentType(_ headerValue: String?, responseType: String) -> Bool {
+        let mime = normalizedMimeType(headerValue)
+        if mime.isEmpty { return true }
+        if responseType == "data-url" {
+            return mime.hasPrefix("image/") || mime.hasPrefix("font/") || mime == "application/octet-stream"
+        }
+        return mime == "text/css" || mime == "text/plain" || mime == "application/octet-stream"
+    }
+
+    public static func isTextResponse(_ headerValue: String?, responseType: String) -> Bool {
+        if responseType == "data-url" { return false }
+        let mime = normalizedMimeType(headerValue)
+        return mime.isEmpty || mime.hasPrefix("text/") || mime.hasSuffix("+xml")
+    }
+}
