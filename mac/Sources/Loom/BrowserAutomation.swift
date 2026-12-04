@@ -1443,7 +1443,10 @@ final class BrowserAutomation {
         }
         let config = WKSnapshotConfiguration()
         config.rect = clipped
-        config.afterScreenUpdates = true
+        // While occluded or with the display asleep (allowWhenLocked), WindowServer
+        // emits no presentation commits; false snapshots the live WebContent buffer
+        // directly instead of stalling until CaptureTimeout.
+        config.afterScreenUpdates = view.window?.occlusionState.contains(.visible) == true
         config.snapshotWidth = NSNumber(value: Double(max(1, pixelsWide * clipped.width / rect.width / max(1, screenScale))))
         do { return try await view.takeSnapshot(configuration: config) } catch {
             if error is CancellationError { throw BrowserError.cancelled }

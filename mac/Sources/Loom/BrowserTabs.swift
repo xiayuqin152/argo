@@ -571,6 +571,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         lastHostPushed = nil
         takeoverTimer?.invalidate(); takeoverTimer = nil
         sleepTimer?.invalidate(); sleepTimer = nil
+        BrowserAgentAccess.shared.stopListening(self)
         for observer in lifecycleObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         lifecycleObservers = []
         for view in views.values { drop(view) }
@@ -607,12 +608,18 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     private func installLifecycleObservers() {
+        BrowserAgentAccess.shared.listen(self) { [weak self] in
+            guard let self, !self.closed, let reason = BrowserAgentAccess.shared.suspension else { return }
+            self.invalidateGrantPrompts()
+            self.declineGrantRequests(reason: reason)
+        }
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
                      NSWorkspace.sessionDidResignActiveNotification] {
             let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, !self.closed else { return }
+                    guard name == NSWorkspace.willSleepNotification || !BrowserAgentAccess.shared.allowWhenLocked else { return }
                     // Always invalidate a pending approval and any active
                     // grant; a late ack from before sleep cannot authorize a
                     // new connection epoch.
@@ -874,6 +881,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         pushCookies()
         pushDownloadSettings()
         pushSleepSettings()
+        page.evaluateJavaScript(NativeBridge.browserLockAccess(allowWhenLocked: BrowserAgentAccess.shared.allowWhenLocked), completionHandler: nil)
         pushTabs()
         pushHost(reason: "")
         for tab in catalog.tabs { pushHistory(tab.id); pushAssistance(tab.id) }

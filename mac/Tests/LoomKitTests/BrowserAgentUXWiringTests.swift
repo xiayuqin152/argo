@@ -88,6 +88,21 @@ final class BrowserGlobalGrantWiringTests: XCTestCase {
         let tabs = try LoomSource.read("BrowserTabs.swift")
         let lifecycle = try LoomSource.slice(tabs, from: "private func installLifecycleObservers()", to: "// MARK: Catalog")
         XCTAssertFalse(lifecycle.contains("onGrantRevoke?("), "sleep suspends through BrowserAgentAccess, it does not turn the switch off")
+        XCTAssertTrue(lifecycle.contains("name == NSWorkspace.willSleepNotification || !BrowserAgentAccess.shared.allowWhenLocked"),
+                      "screen sleep / lock keeps prompts alive when allowWhenLocked is enabled")
+        let access = try LoomSource.read("BrowserAgentAccess.swift")
+        XCTAssertTrue(access.contains("state.reason(allowWhenLocked: store.allowWhenLocked)"))
+        XCTAssertTrue(access.contains("com.apple.screenIsLocked") && access.contains("com.apple.screenIsUnlocked"))
+        let window = try LoomSource.read("LoomWindow.swift")
+        let route = try LoomSource.slice(window, from: #"case "browserFrame", "browserOverlay""#, to: #"case "away":"#)
+        XCTAssertTrue(route.contains(#""browserLockAccess""#))
+        let dispatch = try LoomSource.slice(window, from: "private func routeBrowser(", to: "// MARK: WKNavigationDelegate")
+        XCTAssertTrue(dispatch.contains("BrowserAgentAccessStore.requestedAllowWhenLocked(body)"))
+        XCTAssertTrue(dispatch.contains("BrowserAgentAccess.shared.setAllowWhenLocked(allow)"))
+        let automation = try LoomSource.read("BrowserAutomation.swift")
+        let snap = try LoomSource.slice(automation, from: "private func snapshot(_ view: LoomBrowserView", to: "private func waitIdle(")
+        XCTAssertTrue(snap.contains("config.afterScreenUpdates = view.window?.occlusionState.contains(.visible) == true"),
+                      "occluded / screen-asleep snapshots must not wait for WindowServer presentation commits")
     }
 }
 
