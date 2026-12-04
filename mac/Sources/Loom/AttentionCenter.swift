@@ -217,6 +217,11 @@ final class AttentionCenter: NSObject, ObservableObject, NSPopoverDelegate {
     /// The page reports its on-screen, focused runs. A minimal or closed
     /// window reports the empty set (and the shell also clears it itself).
     func setVisible(_ runs: Set<String>, terminals: Set<String>, host: UUID, window: ObjectIdentifier) {
+        if let prevRuns = visibleByWindow[host]?[window],
+           let prevTerms = visibleTerminalsByWindow[host]?[window],
+           prevRuns == runs, prevTerms == terminals {
+            return
+        }
         visibleByWindow[host, default: [:]][window] = runs
         visibleTerminalsByWindow[host, default: [:]][window] = terminals
         // R2-5/R2-6: never release a suppressed question or error from the

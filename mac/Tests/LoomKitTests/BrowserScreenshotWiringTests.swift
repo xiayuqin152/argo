@@ -87,4 +87,32 @@ final class BrowserScreenshotWiringTests: XCTestCase {
         XCTAssertTrue(hold.contains("ObjectIdentifier(preferences)"),
                       "shared WKPreferences across opener and popup tabs must refcount inactiveSchedulingPolicy")
     }
+
+    func testLoopbackProxyBypassScrollRestoreCleanupAndUserDisconnectWiring() throws {
+        let auto = try LoomSource.read("BrowserAutomation.swift")
+        let shot = try LoomSource.slice(auto, from: "private func screenshot(", to: "private func captureMutationAllowed")
+        XCTAssertTrue(shot.contains("scrollTo(view, x: original.x, y: original.y, checkGate: false)"),
+                      "screenshot scroll restoration must run even when capture failed after revoke/timeout")
+        let restore = try LoomSource.slice(auto, from: "private func restoreScroll(", to: "private func restoreFixed(")
+        XCTAssertTrue(restore.contains("checkGate: false"))
+
+        let artifact = try LoomSource.read("ArtifactPreview.swift")
+        let content = try LoomSource.slice(artifact, from: "func content()", to: "private final class ArtifactDownloadDelegate")
+        XCTAssertTrue(content.contains("config.connectionProxyDictionary = [:]"),
+                      "loopback artifact Bearer requests must never traverse the system proxy")
+
+        let diag = try LoomSource.read("DiagExport.swift")
+        let part = try LoomSource.slice(diag, from: "nonisolated private static func part(", to: "nonisolated private static func shellLog(")
+        XCTAssertTrue(part.contains("Health.session.data(for: request)"),
+                      "local diagnostic bundle fetch must use proxy-free loopback session")
+        XCTAssertFalse(part.contains("URLSession.shared"))
+
+        let window = try LoomSource.read("LoomWindow.swift")
+        let ports = try LoomSource.slice(window, from: "case \"localPorts\":", to: "case \"showConnections\":")
+        XCTAssertTrue(ports.contains("routed.disconnectByUser()"))
+
+        let update = try LoomSource.read("AppUpdateCenter.swift")
+        let hosts = try LoomSource.slice(update, from: "private func agentHosts(", to: "private enum WaitingChoice")
+        XCTAssertTrue(hosts.contains("RemoteBundle.main?.manifest.loomd"))
+    }
 }

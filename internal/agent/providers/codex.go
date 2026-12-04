@@ -1115,49 +1115,172 @@ func codexFindTranscriptInDir(dir string, names []string, id string) string {
 	return ""
 }
 
+type codexSubdirCacheEntry struct {
+	checkedAt time.Time
+	modNano   int64
+	entries   []string
+}
+
+var codexFallbackDirCache = struct {
+	mu   sync.Mutex
+	dirs map[string]codexSubdirCacheEntry
+}{}
+
+func codexCachedSubdirs(dir string, now time.Time) []string {
+	codexFallbackDirCache.mu.Lock()
+	if codexFallbackDirCache.dirs != nil {
+		if ent, ok := codexFallbackDirCache.dirs[dir]; ok && now.Sub(ent.checkedAt) < 2*time.Second {
+			res := ent.entries
+			codexFallbackDirCache.mu.Unlock()
+			return res
+		}
+	}
+	codexFallbackDirCache.mu.Unlock()
+
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	fresh := now.Sub(info.ModTime()) <= 5*time.Second
+	modNano := info.ModTime().UnixNano()
+	if !fresh {
+		codexFallbackDirCache.mu.Lock()
+		if codexFallbackDirCache.dirs != nil {
+			if ent, ok := codexFallbackDirCache.dirs[dir]; ok && ent.modNano == modNano {
+				ent.checkedAt = now
+				codexFallbackDirCache.dirs[dir] = ent
+				res := ent.entries
+				codexFallbackDirCache.mu.Unlock()
+				return res
+			}
+		}
+		codexFallbackDirCache.mu.Unlock()
+	}
+
+	raw, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(raw))
+	for _, e := range raw {
+		if e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	if !fresh {
+		codexFallbackDirCache.mu.Lock()
+		if codexFallbackDirCache.dirs == nil {
+			codexFallbackDirCache.dirs = map[string]codexSubdirCacheEntry{}
+		}
+		if len(codexFallbackDirCache.dirs) >= 4096 {
+			clear(codexFallbackDirCache.dirs)
+		}
+		codexFallbackDirCache.dirs[dir] = codexSubdirCacheEntry{checkedAt: now, modNano: modNano, entries: names}
+		codexFallbackDirCache.mu.Unlock()
+	}
+	return names
+}
+
+func codexCachedJSONLFiles(dir string, now time.Time) []string {
+	codexFallbackDirCache.mu.Lock()
+	key := "jsonl:" + dir
+	if codexFallbackDirCache.dirs != nil {
+		if ent, ok := codexFallbackDirCache.dirs[key]; ok && now.Sub(ent.checkedAt) < 2*time.Second {
+			res := ent.entries
+			codexFallbackDirCache.mu.Unlock()
+			return res
+		}
+	}
+	codexFallbackDirCache.mu.Unlock()
+
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	fresh := now.Sub(info.ModTime()) <= 5*time.Second
+	modNano := info.ModTime().UnixNano()
+	if !fresh {
+		codexFallbackDirCache.mu.Lock()
+		if codexFallbackDirCache.dirs != nil {
+			if ent, ok := codexFallbackDirCache.dirs[key]; ok && ent.modNano == modNano {
+				ent.checkedAt = now
+				codexFallbackDirCache.dirs[key] = ent
+				res := ent.entries
+				codexFallbackDirCache.mu.Unlock()
+				return res
+			}
+		}
+		codexFallbackDirCache.mu.Unlock()
+	}
+
+	raw, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	files := make([]string, 0, len(raw))
+	for _, e := range raw {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") {
+			files = append(files, filepath.Join(dir, e.Name()))
+		}
+	}
+	sort.Strings(files)
+	if !fresh {
+		codexFallbackDirCache.mu.Lock()
+		if codexFallbackDirCache.dirs == nil {
+			codexFallbackDirCache.dirs = map[string]codexSubdirCacheEntry{}
+		}
+		if len(codexFallbackDirCache.dirs) >= 4096 {
+			clear(codexFallbackDirCache.dirs)
+		}
+		codexFallbackDirCache.dirs[key] = codexSubdirCacheEntry{checkedAt: now, modNano: modNano, entries: files}
+		codexFallbackDirCache.mu.Unlock()
+	}
+	return files
+}
+
 func codexFindTranscriptFallback(home, id string) string {
 	if id == "" || strings.ContainsAny(id, `/\`) {
 		return ""
 	}
-	filePat := "*" + id + ".jsonl"
-	if strings.ContainsAny(id, `[*?\`) {
-		filePat = "*.jsonl"
+	hasGlobMeta := strings.ContainsAny(id, `[*?\`)
+	suffix := id + ".jsonl"
+	all := codexFallbackTranscripts(home)
+	if hasGlobMeta {
+		return findCodexTranscript(all, id)
 	}
-	for _, pattern := range []string{
-		filepath.Join(home, "sessions", "*", "*", "*", filePat),
-		filepath.Join(home, "archived_sessions", filePat),
-	} {
-		matches, _ := filepath.Glob(pattern)
-		sort.Strings(matches)
-		if found := findCodexTranscript(matches, id); found != "" {
-			return found
+	var matches []string
+	for _, p := range all {
+		if strings.HasSuffix(filepath.Base(p), suffix) {
+			matches = append(matches, p)
 		}
 	}
-	return ""
+	return findCodexTranscript(matches, id)
 }
 
 func codexFallbackTranscripts(home string) []string {
+	now := time.Now()
 	var paths []string
-	for _, pattern := range []string{
-		filepath.Join(home, "sessions", "*", "*", "*", "*.jsonl"),
-		filepath.Join(home, "archived_sessions", "*.jsonl"),
-	} {
-		matches, _ := filepath.Glob(pattern)
-		sort.Strings(matches)
-		paths = append(paths, matches...)
+	sessionsRoot := filepath.Join(home, "sessions")
+	for _, y := range codexCachedSubdirs(sessionsRoot, now) {
+		yDir := filepath.Join(sessionsRoot, y)
+		for _, m := range codexCachedSubdirs(yDir, now) {
+			mDir := filepath.Join(yDir, m)
+			for _, d := range codexCachedSubdirs(mDir, now) {
+				paths = append(paths, codexCachedJSONLFiles(filepath.Join(mDir, d), now)...)
+			}
+		}
 	}
+	paths = append(paths, codexCachedJSONLFiles(filepath.Join(home, "archived_sessions"), now)...)
 	return paths
 }
 
 // codexTranscripts lists candidate transcript paths in lookup order: next to
 // the root transcript, then all sessions, then archived sessions.
 func codexTranscripts(home, rootPath string) []string {
-	var paths []string
-	for _, pattern := range []string{filepath.Join(filepath.Dir(rootPath), "*.jsonl"), filepath.Join(home, "sessions", "*", "*", "*", "*.jsonl"), filepath.Join(home, "archived_sessions", "*.jsonl")} {
-		matches, _ := filepath.Glob(pattern)
-		sort.Strings(matches)
-		paths = append(paths, matches...)
-	}
+	now := time.Now()
+	paths := append([]string(nil), codexCachedJSONLFiles(filepath.Dir(rootPath), now)...)
+	paths = append(paths, codexFallbackTranscripts(home)...)
 	return paths
 }
 
@@ -1852,6 +1975,14 @@ func (c *codexCollector) codexApplyWire(f *codexFile, id string, line []byte) er
 						child := c.ensure(childID, id, str(call.Input["task_name"]))
 						c.bindTask(child, call, at)
 					}
+				}
+			}
+			if out.CallID != "" {
+				if call.TaskID == "" {
+					delete(c.calls, out.CallID)
+				} else if call.Input != nil {
+					call.Input = nil
+					c.calls[out.CallID] = call
 				}
 			}
 		case "message", "agent_message":
@@ -2558,6 +2689,14 @@ func (c *codexCollector) apply(f *codexFile, id string, o object) {
 				if childID != "" {
 					child := c.ensure(childID, id, str(call.Input["task_name"]))
 					c.bindTask(child, call, at)
+				}
+			}
+			if callID := str(p["call_id"]); callID != "" {
+				if call.TaskID == "" {
+					delete(c.calls, callID)
+				} else if call.Input != nil {
+					call.Input = nil
+					c.calls[callID] = call
 				}
 			}
 		case "message", "agent_message":

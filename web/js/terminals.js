@@ -7725,8 +7725,10 @@ window.addEventListener('loom:native', (e) => {
   const level = e.detail.level;
   if (!['normal', 'warning', 'critical'].includes(level)) return;
   const before = pool.live().length;
-  pool.setMax(pressureBudget(level, { shown: shownPanes().length }));
-  if (level !== 'normal') console.info(`memory pressure ${level}: xterm budget ${pool.max}, released ${Math.max(0, before - pool.live().length)}`);
+  const shown = shownPanes().length;
+  pool.setMax(pressureBudget(level, { shown }));
+  webglPool.setMax(level === 'normal' ? WEBGL_MAX : Math.max(shown, level === 'critical' ? Math.ceil(WEBGL_MAX / 4) : Math.ceil(WEBGL_MAX / 2)));
+  if (level !== 'normal') console.info(`memory pressure ${level}: xterm budget ${pool.max}, webgl budget ${webglPool.max}, released ${Math.max(0, before - pool.live().length)}`);
 });
 // A rename of a hand-started CLI made in another window. It arrives on the
 // existing Agent event push, so this window's tab and sidebar apply the same

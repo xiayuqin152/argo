@@ -579,7 +579,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 	}
 	terms := make(map[string]ptyd.Info, len(allTerms))
 	for run, info := range allTerms {
-		if agentOf(info) == nil && endedAgentOf(info) != nil && (unmanagedTerms[info.ID] || s.releasedShellHasUnmanagedCLI(info)) {
+		if agentOf(info) == nil && endedAgentOf(info) != nil && (unmanagedTerms[info.ID] || s.releasedShellHasUnmanagedCLIWith(info, runTitles.foregroundReader())) {
 			continue
 		}
 		if endedAgentOf(info) != nil || !info.Alive {

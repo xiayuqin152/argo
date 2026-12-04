@@ -118,6 +118,19 @@ final class TunnelChannels: @unchecked Sendable {
                     guard let self, !self.isConsentCancelled() else { done(.failure(CancellationError())); return }
                     do {
                         let frames = try filter.ingest(data)
+                        // Steady-state data plane fast path: once Connect is established,
+                        // frames carry no pairRecordID. Forward directly on dataQueue
+                        // without spawning a Task, locking, or copying single-frame chunks.
+                        if !frames.contains(where: { $0.pairRecordID != nil }) {
+                            if frames.count == 1 {
+                                done(.success(frames[0].data))
+                            } else {
+                                var output = Data()
+                                for frame in frames { output.append(frame.data) }
+                                done(.success(output))
+                            }
+                            return
+                        }
                         let task = Task { [weak self] in
                             do {
                                 var output = Data()

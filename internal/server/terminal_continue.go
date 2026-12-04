@@ -234,9 +234,17 @@ func (h *terminalWakes) observeContinueAt(info ptyd.Info, u *terminalUnmanaged, 
 // errors using pollOnly=true cached bindings and returns the per-terminal
 // unmanaged observations so agentHub.poll can reuse them on the same tick.
 func (c *continueEngine) observeLocalTerminalErrors(list []ptyd.Info) map[string]*terminalUnmanaged {
+	return c.observeLocalTerminalErrorsWith(list, nil)
+}
+
+func (c *continueEngine) observeLocalTerminalErrorsWith(list []ptyd.Info, fg func(int) []providers.ForegroundProcess) map[string]*terminalUnmanaged {
 	st, err := c.settingsSnapshot()
 	if err != nil || !st.Errors {
 		return nil
+	}
+	var procScan manualRunTitles
+	if fg == nil {
+		fg = procScan.foregroundReader()
 	}
 	now := c.now()
 	var polled map[string]*terminalUnmanaged
@@ -244,7 +252,7 @@ func (c *continueEngine) observeLocalTerminalErrors(list []ptyd.Info) map[string
 		var u *terminalUnmanaged
 		var native *unmanagedNative
 		if info.Alive && info.PID > 0 && agentOf(info) == nil {
-			u, native = c.s.unmanagedReadWith(info, c.s.terminalObservations.foreground(info, providers.ForegroundProcesses), true)
+			u, native = c.s.unmanagedReadWith(info, c.s.terminalObservations.foreground(info, fg), true)
 			if polled == nil {
 				polled = make(map[string]*terminalUnmanaged)
 			}

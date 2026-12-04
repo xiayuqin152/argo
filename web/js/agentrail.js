@@ -75,6 +75,9 @@ export class AgentRail {
     this.reloadAfterLoad = false;
     this.loadSeq = 0;
     this.loadTimer = null;
+    this.loadCtl = null;
+    this.agentEtag = '';
+    this.agentCached = null;
     this.shown = [];             // visible turn indices in order
     this.located = new Map();    // nativeId -> found in the buffer at the last look (hover/click)
     this.cap = MAX_TICKS;
@@ -177,6 +180,14 @@ export class AgentRail {
       if (!this.turnsLoaded || this.turnsStale) this.loadTurns();
       else this.renderTicks();
     } else {
+      clearTimeout(this.loadTimer);
+      this.loadTimer = null;
+      if (this.loadCtl) {
+        this.loadCtl.abort();
+        this.loadCtl = null;
+        this.loading = false;
+        this.turnsStale = true;
+      }
       this.hideHint();
       this.close();
       this.setHidden(true);
@@ -220,11 +231,23 @@ export class AgentRail {
     this.turnsStale = false;
     this.reloadAfterLoad = false;
     const seq = ++this.loadSeq;
+    const ctl = new AbortController();
+    this.loadCtl = ctl;
     let d = null;
     // The run lives on the host of the terminal this rail belongs to (S9).
-    try { d = await apiFor(this.pane.hostID || activeHostID()).agent(this.run); }
-    catch { /* keep the last honest list; no synthetic entries */ }
-    if (this.disposed || seq !== this.loadSeq) return;
+    try {
+      const conditional = this.agentEtag && this.agentCached ? { etag: this.agentEtag, data: this.agentCached } : null;
+      const reply = await apiFor(this.pane.hostID || activeHostID()).agent(this.run, { signal: ctl.signal, conditional });
+      if (reply && typeof reply === 'object' && 'notModified' in reply) {
+        if (reply.etag) this.agentEtag = reply.etag;
+        if (!reply.notModified && reply.data) this.agentCached = reply.data;
+        d = reply.notModified ? this.agentCached : reply.data;
+      } else {
+        d = reply;
+      }
+    } catch { /* keep the last honest list; no synthetic entries */ }
+    if (this.loadCtl === ctl) this.loadCtl = null;
+    if (this.disposed || ctl.signal.aborted || seq !== this.loadSeq) return;
     this.loading = false;
     const dirty = this.reloadAfterLoad;
     this.reloadAfterLoad = false;
@@ -269,7 +292,8 @@ export class AgentRail {
 
   resizeCap() {
     count('agentrail.resize');
-    if (this.disposed) return;
+    if (this.disposed || !this.visible) return;
+    if ((this.pane.host?.clientHeight || 0) <= 0) return;
     const cap = this.computeCap();
     if (cap === this.cap) return;
     this.cap = cap;
@@ -278,7 +302,7 @@ export class AgentRail {
   }
 
   renderTicks() {
-    if (this.disposed) return;
+    if (this.disposed || !this.visible) return;
     count('render.agentrail');
     this.cap = this.computeCap();
     this.shown = [];
@@ -758,6 +782,8 @@ export class AgentRail {
     if (this.disposed) return;
     this.disposed = true;
     clearTimeout(this.loadTimer);
+    this.loadCtl?.abort();
+    this.loadCtl = null;
     clearTimeout(this.hintCheck);
     this.clearHighlight();
     this.hintEl?.remove();

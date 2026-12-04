@@ -27,6 +27,22 @@ test('private editor defaults use the supported configurationDefaults mechanism'
   // scope 2 is rejected by VS Code's configurationDefaults handler; keep it
   // out rather than adding a key that silently does nothing.
   assert.equal(Object.hasOwn(defaults, 'workbench.welcomePage.walkthroughs.openOnInstall'), false);
+
+  const watchEx = defaults['files.watcherExclude'] || {};
+  for (const key of [
+    '**/.git/objects/**',
+    '**/.git/subtree-cache/**',
+    '**/node_modules/**',
+    '**/.build/**',
+    '**/target/**',
+    '**/dist/**',
+    '**/.venv/**',
+    '**/.claude/projects/**',
+    '**/.codex/sessions/**',
+    'repos/*/worktrees/**',
+  ]) {
+    assert.equal(watchEx[key], true, `files.watcherExclude[${key}]`);
+  }
 });
 
 test('extension does not write shared user settings during activation', () => {

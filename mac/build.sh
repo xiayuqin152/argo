@@ -891,7 +891,20 @@ if [ "$host_os" = Darwin ]; then
 	dmg_stage="$(mktemp -d)"
 	cp -R "$app" "$dmg_stage/"
 	ln -s /Applications "$dmg_stage/Applications"
-	hdiutil create -quiet -volname Argo -srcfolder "$dmg_stage" -ov -format UDZO "$dmg"
+	dmg_ok=0
+	for dmg_try in 1 2 3; do
+		rm -f "$dmg"
+		if hdiutil create -quiet -volname Argo -srcfolder "$dmg_stage" -ov -format UDZO "$dmg"; then
+			dmg_ok=1
+			break
+		fi
+		echo "warning: hdiutil create attempt ${dmg_try}/3 failed; retrying..." >&2
+		sleep $((dmg_try * 2))
+	done
+	if [ "$dmg_ok" -ne 1 ]; then
+		echo "error: hdiutil create failed after 3 attempts" >&2
+		exit 1
+	fi
 	rm -rf "$dmg_stage"
 	dmg_stage=""
 else

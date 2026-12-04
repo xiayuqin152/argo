@@ -1287,7 +1287,7 @@ final class BrowserAutomation {
         // revoke and must run even if the permission gate is now failing.
         if hidFixed { await restoreFixed(view) }
         if scrolledDuringCapture, tabs.catalog.tab(view.tabID)?.takeover != true {
-            _ = try? await scrollTo(view, x: original.x, y: original.y)
+            _ = try? await scrollTo(view, x: original.x, y: original.y, checkGate: false)
         }
         if let failure { throw failure }
         try check(view)
@@ -1341,7 +1341,7 @@ final class BrowserAutomation {
     /// Restore the pre-capture scroll only while the user has not taken over.
     private func restoreScroll(_ view: LoomBrowserView, to point: CGPoint) async {
         guard tabs.catalog.tab(view.tabID)?.takeover != true else { return }
-        _ = try? await scrollTo(view, x: point.x, y: point.y)
+        _ = try? await scrollTo(view, x: point.x, y: point.y, checkGate: false)
     }
 
     /// Restore only styles hidden by this capture. Deliberately no command gate:
@@ -1408,8 +1408,8 @@ final class BrowserAutomation {
     /// Scrolls without smooth-scroll animation, waits two frames so WebKit has
     /// painted the new position, and reports where the page actually is
     /// (clamped at its end).
-    private func scrollTo(_ view: LoomBrowserView, x: CGFloat, y: CGFloat) async throws -> CGPoint {
-        try check(view)
+    private func scrollTo(_ view: LoomBrowserView, x: CGFloat, y: CGFloat, checkGate: Bool = true) async throws -> CGPoint {
+        if checkGate { try check(view) }
         let js = """
         window.scrollTo({left: x, top: y, behavior: 'instant'});
         await new Promise(r => {

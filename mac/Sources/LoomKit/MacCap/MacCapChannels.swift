@@ -156,7 +156,7 @@ public struct MacCapChannelSpec: Codable, Equatable, Sendable {
 }
 
 /// Tunnel implements the Network.framework side; tests use an in-memory peer.
-public struct MacCapChannelStats: Sendable {
+public struct MacCapChannelStats: Sendable, Equatable {
     public let name: String
     public let state: String
     public let conns: Int

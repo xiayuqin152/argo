@@ -1087,11 +1087,38 @@ func manualScanLinesReverse(b []byte, visit func(line []byte) bool) {
 	}
 }
 
+type claudeTranscriptCWDCacheEntry struct {
+	size    int64
+	modNano int64
+	id      string
+	headCWD string
+	tailCWD string
+	ok      bool
+}
+
+var claudeTranscriptCWDCache = struct {
+	mu      sync.Mutex
+	entries map[string]claudeTranscriptCWDCacheEntry
+}{}
+
 // claudeTranscriptCWDs returns both the initial cwd recorded in the head and
 // the latest cwd recorded in the tail. A Bash tool `cd` inside Claude Code
 // updates the virtual shell cwd on tail records while the CLI process's OS cwd
 // and sessions/<pid>.json stay at the launch directory (headCWD).
 func claudeTranscriptCWDs(path string) (id, headCWD, tailCWD string, ok bool) {
+	statInfo, err := os.Stat(path)
+	if err != nil || statInfo.Size() <= 0 {
+		return "", "", "", false
+	}
+	claudeTranscriptCWDCache.mu.Lock()
+	if claudeTranscriptCWDCache.entries != nil {
+		if ent, hit := claudeTranscriptCWDCache.entries[path]; hit && ent.size == statInfo.Size() && ent.modNano == statInfo.ModTime().UnixNano() {
+			claudeTranscriptCWDCache.mu.Unlock()
+			return ent.id, ent.headCWD, ent.tailCWD, ent.ok
+		}
+	}
+	claudeTranscriptCWDCache.mu.Unlock()
+
 	f, err := os.Open(path)
 	if err != nil {
 		return "", "", "", false
@@ -1209,7 +1236,24 @@ func claudeTranscriptCWDs(path string) (id, headCWD, tailCWD string, ok bool) {
 		}
 	}
 
-	return id, headCWD, tailCWD, id != "" && (headCWD != "" || tailCWD != "")
+	resOK := id != "" && (headCWD != "" || tailCWD != "")
+	claudeTranscriptCWDCache.mu.Lock()
+	if claudeTranscriptCWDCache.entries == nil {
+		claudeTranscriptCWDCache.entries = map[string]claudeTranscriptCWDCacheEntry{}
+	}
+	if len(claudeTranscriptCWDCache.entries) >= 4096 {
+		clear(claudeTranscriptCWDCache.entries)
+	}
+	claudeTranscriptCWDCache.entries[path] = claudeTranscriptCWDCacheEntry{
+		size:    size,
+		modNano: info.ModTime().UnixNano(),
+		id:      id,
+		headCWD: headCWD,
+		tailCWD: tailCWD,
+		ok:      resOK,
+	}
+	claudeTranscriptCWDCache.mu.Unlock()
+	return id, headCWD, tailCWD, resOK
 }
 
 func codexHomeFor(transcript string) string {

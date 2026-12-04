@@ -141,6 +141,12 @@ type agentHub struct {
 	manifestMu    sync.Mutex
 	manifestLocks map[string]*runLock
 
+	// forkTitles caches resolved sidebar titles for closed fork-source runs so
+	// active forks do not re-load and evict their closed parent's transcript on
+	// every poll tick.
+	forkTitleMu sync.Mutex
+	forkTitles  map[string]cachedForkTitle
+
 	// follow is the web UI's 「跟随」 per run (v1.22: openDiff previews).
 	// It only lives in loomd's memory.
 	follow map[string]bool
@@ -566,6 +572,7 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 		return teamView{}, model.Manifest{}, err
 	}
 
+	var resolvedForkTitle string
 	refreshViewLocked := func() {
 		revChanged := e.viewRev != e.snap.Revision || e.viewAt.IsZero()
 		if revChanged || time.Since(e.viewAt) >= viewMaxAge {
@@ -580,7 +587,9 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 				e.view.EnvNote = prevEnvNote
 			}
 			e.view.Revision = shortRevision(e.snap.Revision)
-			h.forkTitle(e.view.Fork)
+			if e.view.Fork != nil && resolvedForkTitle != "" && e.view.Fork.Run == e.manifest.ForkRunID {
+				e.view.Fork.Title = resolvedForkTitle
+			}
 			e.viewRev, e.viewAt = e.snap.Revision, time.Now()
 			e.viewProcessDeferred = !includeProcess
 			prevFiles := e.files.Load()
@@ -680,15 +689,27 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 		}
 	}
 
+	var forkRunID string
+	needForkTitle := e.view.Fork != nil && e.view.Fork.Title == ""
+	if needForkTitle {
+		forkRunID = e.view.Fork.Run
+	}
+
 	var fetchedPos map[string]dialogCache
 	var fetchedOtherScreen *ptyd.Screen
-	if needInfoFetch || needPermScreen || len(missedAsks) > 0 || needWorkingChild || needOtherScreen {
+	if needForkTitle || needInfoFetch || needPermScreen || len(missedAsks) > 0 || needWorkingChild || needOtherScreen {
 		// Snapshot current cache headers before releasing e.mu when info had to
 		// be fetched first so we still skip redundant screens/proc scans.
 		curDialog := e.dialog
 		curPos := e.position
 		curWC := e.workingChild
 		e.mu.Unlock()
+
+		if needForkTitle {
+			ref := forkRef{Run: forkRunID}
+			h.forkTitleFor(&ref, manifest.ID)
+			resolvedForkTitle = ref.Title
+		}
 
 		var localInfo ptyd.Info
 		if needInfoFetch {
@@ -790,6 +811,11 @@ func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, 
 			e.workingChild = *wcResult
 		}
 		refreshViewLocked()
+		if needForkTitle && e.view.Fork != nil && e.view.Fork.Run == forkRunID && e.view.Fork.Title == "" {
+			cp := *e.view.Fork
+			cp.Title = resolvedForkTitle
+			e.view.Fork = &cp
+		}
 		snap = e.snap
 		manifest = e.manifest
 	}
@@ -1155,6 +1181,9 @@ func (h *agentHub) rename(run, title string) (model.Manifest, error) {
 // (FT130-04). Called after rename released run's lock: a fork's view takes
 // its own lock, then run's (forkTitle).
 func (h *agentHub) renamedSource(run string) {
+	h.forkTitleMu.Lock()
+	delete(h.forkTitles, run)
+	h.forkTitleMu.Unlock()
 	h.mu.Lock()
 	var forks []*agentRun
 	for _, e := range h.runs {
@@ -1166,6 +1195,11 @@ func (h *agentHub) renamedSource(run string) {
 		e.mu.Lock()
 		if e.manifest.ForkRunID == run {
 			e.viewRev, e.viewAt = "", time.Time{}
+			if e.view.Fork != nil {
+				cp := *e.view.Fork
+				cp.Title = ""
+				e.view.Fork = &cp
+			}
 			events = append(events, agentEvent{Run: e.manifest.ID, WS: e.manifest.WorkspaceID}) // a bare signal: read the card again
 		}
 		e.mu.Unlock()
@@ -1178,20 +1212,22 @@ func (h *agentHub) renamedSource(run string) {
 // handOff records (or, with nil, clears) the fork the run's work went to
 // (FT34-04), like rename: the file and the cached manifest change together.
 func (h *agentHub) handOff(run string, to *model.HandOff) error {
-	e, err := h.entry(run)
+	if _, err := h.entry(run); err != nil {
+		return err
+	}
+	var m model.Manifest
+	err := h.withManifest(run, func() error {
+		cur, err := store.Manifest(run)
+		if err != nil {
+			return err
+		}
+		cur.HandedTo = to
+		m = cur
+		return store.Write(run, "manifest.json", cur)
+	})
 	if err != nil {
 		return err
 	}
-	e.mu.Lock()
-	m := e.manifest
-	m.HandedTo = to
-	if err := store.Write(run, "manifest.json", m); err != nil {
-		e.mu.Unlock()
-		return err
-	}
-	e.manifest = m
-	e.viewRev, e.viewAt = "", time.Time{}
-	e.mu.Unlock()
 	h.publish(agentEvent{Run: run, WS: m.WorkspaceID}) // a bare signal: the page reads the card again
 	return nil
 }
@@ -1199,19 +1235,22 @@ func (h *agentHub) handOff(run string, to *model.HandOff) error {
 // setNotify stores the run's notification level (FT18-01) the way rename
 // stores the title.
 func (h *agentHub) setNotify(run, level string) (model.Manifest, error) {
-	e, err := h.entry(run)
+	if _, err := h.entry(run); err != nil {
+		return model.Manifest{}, err
+	}
+	var m model.Manifest
+	err := h.withManifest(run, func() error {
+		cur, err := store.Manifest(run)
+		if err != nil {
+			return err
+		}
+		cur.Notify = level
+		m = cur
+		return store.Write(run, "manifest.json", cur)
+	})
 	if err != nil {
 		return model.Manifest{}, err
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	m := e.manifest
-	m.Notify = level
-	if err := store.Write(run, "manifest.json", m); err != nil {
-		return model.Manifest{}, err
-	}
-	e.manifest = m
-	e.viewRev, e.viewAt = "", time.Time{}
 	return m, nil
 }
 
@@ -1303,10 +1342,17 @@ func latestAgentTerminals(list []ptyd.Info) map[string]ptyd.Info {
 }
 
 func (s *Server) releasedShellHasUnmanagedCLI(info ptyd.Info) bool {
+	return s.releasedShellHasUnmanagedCLIWith(info, nil)
+}
+
+func (s *Server) releasedShellHasUnmanagedCLIWith(info ptyd.Info, fg func(int) []providers.ForegroundProcess) bool {
 	if agentOf(info) != nil || endedAgentOf(info) == nil || !info.Alive || info.PID <= 0 {
 		return false
 	}
-	engine, _ := providers.UnmanagedProcessEngine(s.terminalObservations.foreground(info, providers.ForegroundProcesses))
+	if fg == nil {
+		fg = providers.ForegroundProcesses
+	}
+	engine, _ := providers.UnmanagedProcessEngine(s.terminalObservations.foreground(info, fg))
 	return engine != ""
 }
 
@@ -1354,8 +1400,10 @@ func (s *Server) activeAgentCardTerminalsWithPID() (map[string]ptyd.Info, int, e
 
 func (s *Server) activeAgentsFromTerminals(list []ptyd.Info) map[string]ptyd.Info {
 	out := latestAgentTerminals(list)
+	var procScan manualRunTitles
+	fg := procScan.foregroundReader()
 	for run, info := range out {
-		if s.releasedShellHasUnmanagedCLI(info) {
+		if s.releasedShellHasUnmanagedCLIWith(info, fg) {
 			delete(out, run)
 			continue
 		}

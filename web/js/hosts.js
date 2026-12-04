@@ -75,11 +75,25 @@ function saveSnapshot(c) {
 
 const stamp = (rows, hostID) => rows.map((row) => ({ ...row, hostID }));
 
+const stripHostStamp = (rows) => rows.map((row) => {
+  if (!row || typeof row !== 'object' || !('hostID' in row)) return row;
+  const { hostID: _ignored, ...rest } = row;
+  return rest;
+});
+
 // The focused host's lists, as main.js has just read or changed them.
 // `fetchedAt` is when they were actually read: leaving a host must not make its
 // cache look fresh (L3). A re-save on the way out also must not clear a read
 // issue the host may still have.
 export function noteCatalog(hostID, projects, workspaces, { persist = true, fetchedAt = Date.now(), clearIssue = true } = {}) {
+  const prev = catalogs.get(hostID);
+  const hadIssue = clearIssue && issues.has(hostID);
+  if (prev && !hadIssue
+    && JSON.stringify(stripHostStamp(prev.projects)) === JSON.stringify(stripHostStamp(projects))
+    && JSON.stringify(stripHostStamp(prev.workspaces)) === JSON.stringify(stripHostStamp(workspaces))) {
+    prev.fetchedAt = fetchedAt;
+    return;
+  }
   const c = { hostID, projects: stamp(projects, hostID), workspaces: stamp(workspaces, hostID), fetchedAt };
   catalogs.set(hostID, c);
   if (clearIssue) issues.delete(hostID);

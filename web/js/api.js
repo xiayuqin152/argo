@@ -588,7 +588,7 @@ export function createApi(hostClient) {
   // FT124-03: which parts of terminal lines internal/redact masks (UTF-16 ranges per line).
   redactSpans: (lines) => req('POST', '/api/redact/spans', { lines }, { quiet: true }),
   stats: (ws, paths) => req('GET', `/api/stats?${qs({ ws, path: paths })}`, undefined, { quiet: true, ...SLOW_READ }),
-  gitStatus: (ws, roots) => req('GET', `/api/git/status?${qs({ ws, roots })}`, undefined, { quiet: true, ...SLOW_READ }),
+  gitStatus: (ws, roots, { signal = null } = {}) => req('GET', `/api/git/status?${qs({ ws, roots })}`, undefined, { quiet: true, signal, ...SLOW_READ }),
   abortPlan: (ws, root, kind) => req('GET', `/api/git/abort?${qs({ ws, root, kind })}`),
   abortGit: (ws, root, kind, backup) => req('POST', '/api/git/abort', { ws, root, kind, backup }),
   restoreAbortBackup: (ws, root, ref) => req('POST', '/api/git/abort/restore', { ws, root, ref }),

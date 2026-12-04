@@ -55,6 +55,7 @@ final class MacCapHostBridge {
     /// Capabilities whose first 「一直允许」 call was announced (PM-07).
     private var firstUse = MacCapFirstUse()
     private var simulatorOwner = UUID().uuidString
+    private var lastSentStats: [MacCapChannelStats]?
 
     init(hostID: UUID, hostName: String, port: Int, token: String,
          transport: any MacCapChannelTransport, recovery: HostStreamRecovery, center: MacCapCenter) {
@@ -96,6 +97,8 @@ final class MacCapHostBridge {
 
     private func pushChannelStats(_ stats: [MacCapChannelStats]) {
         guard !stopped, task != nil else { return }
+        guard stats != lastSentStats else { return }
+        lastSentStats = stats
         send(["type": "channel-stats", "channels": stats.map(\.json)])
     }
 
@@ -217,6 +220,7 @@ final class MacCapHostBridge {
         let task = session.webSocketTask(with: request)
         task.maximumMessageSize = MacCapLimits.maxFrame
         self.task = task
+        self.lastSentStats = nil
         task.resume()
         send(["type": "status", "ops": MacCapOp.hostNames, "state": center.stateJSON(hostID)])
         receive(task, gen)

@@ -1073,8 +1073,8 @@ private final class CommandRunState: @unchecked Sendable {
         let errSource = DispatchSource.makeReadSource(fileDescriptor: errHandle.fileDescriptor,
                                                       queue: ioQueue)
         sources = [outSource, errSource]
-        outSource.setEventHandler { [self] in self.readAvailable(outHandle, isOut: true) }
-        errSource.setEventHandler { [self] in self.readAvailable(errHandle, isOut: false) }
+        outSource.setEventHandler { [self] in self.readAvailable(outHandle, source: outSource, isOut: true) }
+        errSource.setEventHandler { [self] in self.readAvailable(errHandle, source: errSource, isOut: false) }
         outSource.resume(); errSource.resume()
         process.terminationHandler = { [self] exited in
             ioQueue.async { self.processExited(status: exited.terminationStatus) }
@@ -1109,14 +1109,26 @@ private final class CommandRunState: @unchecked Sendable {
     /// for EOF), checks the terminal transition after every chunk, and caps one
     /// dispatch to the existing 1 MiB diagnostic budget. A descendant
     /// continuously writing an inherited FD cannot monopolize the serial queue.
-    private func readAvailable(_ handle: FileHandle, isOut: Bool) {
+    private func readAvailable(_ handle: FileHandle, source: DispatchSourceRead? = nil, isOut: Bool) {
         let limit = 1 << 20
         var total = 0
         var buffer = [UInt8](repeating: 0, count: 1 << 16)
         while total < limit {
             if isFinished { return }
             let count = read(handle.fileDescriptor, &buffer, buffer.count)
-            guard count > 0 else { break }
+            if count == 0 {
+                source?.setEventHandler {}
+                source?.cancel()
+                break
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                if errno != EAGAIN && errno != EWOULDBLOCK {
+                    source?.setEventHandler {}
+                    source?.cancel()
+                }
+                break
+            }
             let data = Data(buffer[0..<count])
             if isOut { appendOut(data) } else { appendErr(data) }
             total += count

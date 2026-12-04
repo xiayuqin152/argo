@@ -174,6 +174,10 @@ struct ArtifactSource: @unchecked Sendable {
         if let inline { return (inline, inlineType ?? "application/octet-stream") }
         guard let request else { throw ArtifactError("缺少产物") }
         let config = URLSessionConfiguration.ephemeral
+        // Straight to the local port, never through a system proxy.
+        config.connectionProxyDictionary = [:]
+        config.httpCookieStorage = nil
+        config.urlCache = nil
         config.httpShouldSetCookies = false
         let delegate = ArtifactDownloadDelegate()
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)

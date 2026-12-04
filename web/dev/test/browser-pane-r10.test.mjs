@@ -183,7 +183,7 @@ test('WPBV-01: mainMo and overlayMo ignore isolated panel subtrees while preserv
   assert.ok(mainMo && overlayMo);
 
   // Isolated subtrees trigger 0 scheduleFrames() and 0 overlay subtree scans.
-  for (const cls of ['chat-list', 'sb-tree', 'files-list', 'file-code', 'file-markdown', 'vault-list', 'sv-list', 'wt-scroll']) {
+  for (const cls of ['tabbar', 'tabs', 'ahp-list', 'chat-list', 'sb-tree', 'files-list', 'file-code', 'file-markdown', 'vault-list', 'sv-list', 'wt-scroll']) {
     const container = new FakeNode([cls]);
     const inner = new FakeNode(['row'], container, { childCount: 3 });
     mainMo.cb([{ type: 'childList', target: container, addedNodes: [inner], removedNodes: [] }]);

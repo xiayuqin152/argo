@@ -828,6 +828,14 @@ const flushWatchIndex = debounce(() => {
 function queueWatchIndex(ctx) { pendingWatchIndexCtx = ctx; flushWatchIndex(); }
 // One re-read for a burst of worktree frames (several repositories at once).
 const rereadWorkspaces = debounce(() => { refreshProjectViews().catch(() => { /* the next frame or switch reads again */ }); }, 150);
+let gitReadSeq = 0;
+const gitAppliedSeq = new Map();
+const activeGitControllers = new Set();
+function abortActiveGitReads() {
+  gitAppliedSeq.clear();
+  for (const ctl of activeGitControllers) ctl.abort();
+  activeGitControllers.clear();
+}
 async function refreshGit(roots) {
   await projectViewsSettled();
   const hostID = activeHostID();
@@ -839,13 +847,27 @@ async function refreshGit(roots) {
   }
   roots = roots.filter((p) => ws.roots.some((r) => r.path === p) && !removingRoot(p));
   if (!roots.length) return;
+  const seq = ++gitReadSeq;
+  const ctl = new AbortController();
+  activeGitControllers.add(ctl);
   try {
-    const res = await apiFor(hostID).gitStatus(ws.id, roots);
-    if (!hostFocused(hostID) || app.ws !== ws) return;
-    for (const e of applyGitStatus(app.git, res)) toastError('', { message: gitErrorText(e), detail: e.detail }, { kind: 'warn' });
-    sidebar.render();
+    const res = await apiFor(hostID).gitStatus(ws.id, roots, { signal: ctl.signal });
+    if (ctl.signal.aborted || !hostFocused(hostID) || app.ws !== ws) return;
+    // Drop per-root entries superseded by a newer refresh that already settled.
+    const fresh = Array.isArray(res)
+      ? res.filter((entry) => {
+          if (!entry?.root) return true;
+          if (seq < (gitAppliedSeq.get(entry.root) ?? 0)) return false;
+          gitAppliedSeq.set(entry.root, seq);
+          return true;
+        })
+      : res;
+    if (Array.isArray(fresh) && !fresh.length) return;
+    for (const e of applyGitStatus(app.git, fresh)) toastError('', { message: gitErrorText(e), detail: e.detail }, { kind: 'warn' });
+    sidebar.renderSoon();
     bus.emit('git');
   } catch { /* the tree keeps the listing's values */ }
+  finally { activeGitControllers.delete(ctl); }
 }
 let indexSeq = 0, indexNext = null, indexRead = null;
 function applyIndex(read, list) {
@@ -885,12 +907,17 @@ indexPoller.start();
 // Retire host-scoped pollers, watch debounces, prefetch sockets, and provisional
 // boot state synchronously when moving to another host so Host A IDs/paths can
 // never leak onto Host B.
+bus.on('workspace', () => {
+  pendingWatchGit.clear();
+  abortActiveGitReads();
+});
 bus.on('host', () => {
   indexSeq++;
   indexNext = null;
   indexRead = null;
   indexPoller.pause();
   pendingWatchGit.clear();
+  abortActiveGitReads();
   pendingWatchIndexCtx = null;
   prefetch.leave();
   prefetch.cancel();

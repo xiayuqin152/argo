@@ -1173,6 +1173,8 @@ type hookLog struct {
 	// Falls back to h.events if out-of-order timestamps arrive.
 	lastReceived    time.Time
 	replayUnordered bool
+	compactOnly     bool // omit raw h.events slice while timestamps remain ordered
+	unorderedLoaded bool // full h.events history reloaded after first out-of-order timestamp
 	sealed          []hookSegment
 	sealedSubagents map[string]bool
 	hookSegment
@@ -1180,7 +1182,8 @@ type hookLog struct {
 
 func (h *hookLog) reset(path string) {
 	*h = hookLog{
-		file: jsonlFile{path: path},
+		file:        jsonlFile{path: path},
+		compactOnly: h.compactOnly,
 	}
 }
 
@@ -1316,7 +1319,9 @@ func (h *hookLog) dropEarlierActiveMarkers(key string, end int) int {
 }
 
 func (h *hookLog) appendEvent(e HookEvent) {
-	h.events = append(h.events, e)
+	if !h.compactOnly || h.replayUnordered {
+		h.events = append(h.events, e)
+	}
 	if !nonProgressHook(e) {
 		if h.latestProgress == nil {
 			h.latestProgress = map[string]time.Time{}
@@ -1636,6 +1641,13 @@ func (h *hookLog) read(path string) error {
 	if errors.Is(err, errTruncated) {
 		// Rotated (or replaced): read the whole history again.
 		h.reset(path)
+		h.readRotated(path, visit)
+		err = h.file.readRecords(nil, visit)
+	}
+	if h.compactOnly && h.replayUnordered && !h.unorderedLoaded {
+		h.reset(path)
+		h.replayUnordered = true
+		h.unorderedLoaded = true
 		h.readRotated(path, visit)
 		err = h.file.readRecords(nil, visit)
 	}

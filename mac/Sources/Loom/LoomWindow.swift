@@ -1711,7 +1711,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         case "localPorts":
             guard let target, let routed else { return }
             if let remotePort = (body["closeForward"] as? NSNumber)?.intValue { routed.closeForwardedPort(remotePort) }
-            if body["disconnect"] as? Bool == true, !routed.isLocal { routed.shutdown() }
+            if body["disconnect"] as? Bool == true, !routed.isLocal { routed.disconnectByUser() }
             let rows: [[String: Any]] = ArgoLocalPorts.shared.listening(host: target).map { entry in
                 var row: [String: Any] = ["port":entry.port,"service":entry.owner.service]
                 if let name=entry.owner.channel {row["channel"]=name}

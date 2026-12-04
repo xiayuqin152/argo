@@ -473,3 +473,32 @@ func TestQuickFileListNonGitSkipsExpandedBuildDirs(t *testing.T) {
 		t.Fatalf("non-git quick list should skip expanded build dirs, got %+v", out.Items)
 	}
 }
+
+func TestSearchContentExpandingUnicodeAndLongASCIISnippets(t *testing.T) {
+	ws, root := searchTestScope(t)
+	// 180 Turkish dotted I ('İ', U+0130) runes expand under strings.ToLower
+	// ("i̇", 2 runes each) and used to slice past len(runes), panicking.
+	expanding := strings.Repeat("İ", 180) + "TARGET_MARKER" + strings.Repeat("尾", 220) + "\n"
+	longASCII := strings.Repeat("a", 500) + "Target_Marker" + strings.Repeat("b", 500) + "\n"
+	if err := os.WriteFile(filepath.Join(root.Real, "unicode.txt"), []byte(expanding), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root.Real, "ascii.txt"), []byte(longASCII), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := searchWorkspaceFilesMode(context.Background(), ws, root, "target_marker", "content")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Items) != 2 {
+		t.Fatalf("expected 2 content hits, got %+v", out.Items)
+	}
+	for _, it := range out.Items {
+		if !strings.Contains(strings.ToLower(it.Text), "target_marker") {
+			t.Fatalf("snippet missing target_marker: %+v", it)
+		}
+		if n := len([]rune(it.Text)); n > 300 {
+			t.Fatalf("snippet exceeded 300 runes (%d): %q", n, it.Text)
+		}
+	}
+}
