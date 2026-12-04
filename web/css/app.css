@@ -566,16 +566,21 @@ button.agent-background-state { background: transparent; cursor: pointer; }
   .t-row.project-row .count-pill { display: none; }
 }
 
-/* ---------- agent status indicator (Orca, md 12px / sm 10px) ---------- */
+/* ---------- agent status indicator (Orca/Persona, md 12px / sm 10px) ---------- */
 .st { width: 12px; height: 12px; flex: none; display: inline-grid; place-items: center; position: relative; contain: strict; }
 .st.sm { width: 10px; height: 10px; }
 .st.active::before { content: ""; width: 8px; height: 8px; box-sizing: border-box; border-radius: 9999px; border: 2px solid var(--agent-working);
-  border-top-color: transparent; animation: spin 1s steps(12, end) infinite; will-change: transform; }
-.st.sm.active::before { width: 6px; height: 6px; }
+  border-top-color: transparent; animation: spin .9s linear infinite; will-change: transform; }
+.st.sm.active::before { width: 7px; height: 7px; border-width: 1.75px; }
 .st.waiting { color: var(--agent-question); }
 .st.complete { color: var(--agent-done); }
+.st.complete.unread-done { filter: drop-shadow(0 0 3px color-mix(in srgb, var(--agent-done) 45%, transparent)); }
+.st.seen { color: color-mix(in srgb, var(--muted-foreground) 65%, transparent); }
 .st.error { color: var(--agent-error); }
-.st.waiting svg, .st.complete svg, .st.error svg { width: 100%; height: 100%; stroke-width: 2; }
+.t-row > .st.waiting { filter: drop-shadow(0 0 2.5px color-mix(in srgb, var(--agent-question) 40%, transparent)); }
+.t-row > .st.error { filter: drop-shadow(0 0 2.5px color-mix(in srgb, var(--agent-error) 35%, transparent)); }
+.st.waiting svg, .st.complete svg, .st.seen svg, .st.error svg { width: 100%; height: 100%; stroke-width: 2; }
+.st.seen svg { stroke-width: 2.2; }
 .st.error svg { stroke-width: 2.6; }
 /* R-04: an error is a triangle, not a red twin of the idle dot, so it does not depend on telling red from grey. */
 .st.sm.idle::before { width: 6px; height: 6px; }

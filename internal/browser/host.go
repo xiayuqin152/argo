@@ -239,8 +239,10 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 		h.flushDownloads()
 	}
 	if old != nil {
-		_ = old.send(context.Background(), map[string]string{"type": "replaced", "reason": "replaced"})
-		old.conn.Close(4000, "replaced")
+		go func(prev *host) {
+			_ = prev.send(context.Background(), map[string]string{"type": "replaced", "reason": "replaced"})
+			prev.conn.Close(4000, "replaced")
+		}(old)
 	}
 	if err := hs.send(context.Background(), hello); err != nil {
 		h.detachHost(hs, "send_hello")

@@ -555,3 +555,48 @@ func BenchmarkSearchTen1MiBTerminals(b *testing.B) {
 		}
 	}
 }
+
+func TestSearchUTF8CaseFoldFastPathAndLongSingleLineWindow(t *testing.T) {
+	t.Parallel()
+	s := NewServer()
+	term := &terminal{
+		server:  s,
+		meta:    Info{ID: "t-utf8", WS: "ws1", Title: "utf8", CWD: "/tmp", Alive: true, Created: time.Now()},
+		replay:  newRing(ReplaySize),
+		vt:      newVT(),
+		clients: map[*client]struct{}{},
+	}
+	longPrefix := strings.Repeat("中", 2000)
+	longSuffix := strings.Repeat("文", 2000)
+	payload := []byte("● 正在运行 Service Usage 统计\r\nKelvin K and long ſ\r\n" + longPrefix + "StatusCheckOK" + longSuffix + "\r\n")
+	term.replay.Write(payload)
+	term.vt.Feed(payload)
+	s.terms["t-utf8"] = term
+
+	// Query with 's' and 'u' on UTF-8 text without ſ/K hits the fast path cleanly.
+	r1 := s.search(context.Background(), Request{Op: "search", WS: "ws1", Query: "statuscheckok", Limit: 20})
+	if !r1.OK || len(r1.Search) != 1 || r1.Search[0].Total != 1 {
+		t.Fatalf("statuscheckok search: %+v", r1)
+	}
+	m := r1.Search[0].Matches[0]
+	if !strings.Contains(m.Text, "StatusCheckOK") || len([]rune(m.Text)) > SearchContextRunes {
+		t.Fatalf("unexpected match window len=%d text=%q", len([]rune(m.Text)), m.Text)
+	}
+	if len(m.Ranges) != 1 {
+		t.Fatalf("expected 1 highlight range, got %+v", m.Ranges)
+	}
+	rRunes := []rune(m.Text)
+	if got := string(rRunes[m.Ranges[0][0]:m.Ranges[0][1]]); got != "StatusCheckOK" {
+		t.Fatalf("highlight slice = %q, want StatusCheckOK", got)
+	}
+
+	// Queries matching U+212A 'K' and U+017F 'ſ' still match under Unicode case-folding.
+	rk := s.search(context.Background(), Request{Op: "search", WS: "ws1", Query: "K", Limit: 20})
+	if !rk.OK || len(rk.Search) != 1 || rk.Search[0].Total < 1 {
+		t.Fatalf("Kelvin sign search failed: %+v", rk)
+	}
+	rs := s.search(context.Background(), Request{Op: "search", WS: "ws1", Query: "long s", Limit: 20})
+	if !rs.OK || len(rs.Search) != 1 || rs.Search[0].Total != 1 {
+		t.Fatalf("long-s fold search failed: %+v", rs)
+	}
+}

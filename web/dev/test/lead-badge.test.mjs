@@ -360,7 +360,7 @@ test('sidebar managed and manual CLI rows retain shipped logos, status and the r
     ['wrapper', 'codex', 'codex'], ['', 'codex', 'codex'], ['custom', 'other', 'terminal'],
   ];
   for (const [index, [profile, engine, expected]] of profiles.entries()) {
-    const [state, shape] = [['working', 'active'], ['waiting', 'waiting'], ['error', 'error'], ['done', 'complete']][index % 4];
+    const [state, shape] = [['working', 'active'], ['waiting', 'waiting'], ['error', 'error'], ['done', 'seen']][index % 4];
     const model = index % 2 ? 'long-unknown-model-kept-exactly' : 'gpt-6-astra';
     const row = sidebarRow(card(0, { leader: false, profile, engine, state,
       stateStartedAt: '2026-11-15T11:00:00Z', usage: { model } }));
@@ -396,6 +396,30 @@ test('sidebar managed and manual CLI rows retain shipped logos, status and the r
     assert.equal(teamEntry(rendered), undefined);
     assert.match(rendered.props['aria-label'], /手动启动/);
   }
+
+  // Persona four-state sidebar distinction: working (.active), needs-you (.waiting
+  // including unseen endsAsking), finished & unseen (.complete.unread-done even past
+  // 30m until actually viewed), and finished & seen (.seen).
+  const unseenOldDone = sidebarRow(card(0, {
+    leader: false, state: 'done', unread: true,
+    stateStartedAt: '2026-11-10T00:00:00Z',
+  }));
+  assert.ok(unseenOldDone.querySelector(':scope > .st.complete.unread-done'), 'unseen done row keeps unread-done icon past 30m');
+  assert.ok(unseenOldDone.classList.contains('unread'));
+
+  const seenDone = sidebarRow(card(0, {
+    leader: false, state: 'done', unread: false,
+    stateStartedAt: '2026-11-15T11:59:00Z',
+  }));
+  assert.ok(seenDone.querySelector(':scope > .st.seen'), 'viewed done row renders calm seen check');
+  assert.ok(!seenDone.classList.contains('unread'));
+
+  const doneAsking = sidebarRow(card(0, {
+    leader: false, state: 'done', unread: true,
+    endsAsking: '需要我现在发包吗？',
+    stateStartedAt: '2026-11-15T11:59:00Z',
+  }));
+  assert.ok(doneAsking.querySelector(':scope > .st.waiting'), 'unseen done-asking row promotes to waiting icon');
 });
 
 test('long Lead names and unknown models stay complete for assistive technology while their visual fields yield', () => {

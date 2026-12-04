@@ -1081,6 +1081,14 @@ func (b *hcBackend) SyncExternal(s *Server, targetID string) {
 	if s == nil {
 		return
 	}
+	wantAddr := ""
+	if targetID != "" {
+		var ok bool
+		wantAddr, ok = strings.CutPrefix(targetID, externalTermIDPrefix)
+		if !ok || wantAddr == "" {
+			return
+		}
+	}
 	b.syncMu.Lock()
 	defer b.syncMu.Unlock()
 
@@ -1148,15 +1156,6 @@ func (b *hcBackend) SyncExternal(s *Server, targetID string) {
 		terminals = res.Terminals
 	}
 	b.lastExternalSync = time.Now()
-
-	wantAddr := ""
-	if targetID != "" {
-		var ok bool
-		wantAddr, ok = strings.CutPrefix(targetID, externalTermIDPrefix)
-		if !ok || wantAddr == "" {
-			return
-		}
-	}
 
 	for _, ht := range terminals {
 		if ht.Address == "" || strings.Contains(ht.Address, "/") || ht.State != "live" || ht.Labels["argo.owned"] != "" {

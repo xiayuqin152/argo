@@ -52,8 +52,24 @@ test('no page code writes a second name for a state', () => {
 // waiting its speech-bubble question mark; idle is a CSS dot (no glyph) and
 // error a warning triangle (R-04); interrupted is its own glyph, never a dot.
 test('each status class has its own shape; interrupted is not a check', () => {
-  const shapes = { complete: statusShape('complete'), interrupted: statusShape('interrupted'), waiting: statusShape('waiting'), error: statusShape('error'), background: statusShape('complete', 'background') };
-  assert.deepEqual(shapes, { complete: 'circleCheck', interrupted: 'pause', waiting: 'messageQuestion', error: 'warn', background: 'clock' });
+  const shapes = {
+    complete: statusShape('complete'),
+    unreadDone: statusShape('complete', 'unread-done'),
+    seen: statusShape('seen'),
+    interrupted: statusShape('interrupted'),
+    waiting: statusShape('waiting'),
+    error: statusShape('error'),
+    background: statusShape('complete', 'background'),
+  };
+  assert.deepEqual(shapes, {
+    complete: 'circleCheck',
+    unreadDone: 'circleCheckFilled',
+    seen: 'check',
+    interrupted: 'pause',
+    waiting: 'messageQuestion',
+    error: 'warn',
+    background: 'clock',
+  });
   for (const dot of ['idle', 'active', 'unknown']) assert.equal(statusShape(dot), '', dot + ' is drawn by CSS');
   assert.equal(new Set(Object.values(shapes)).size, Object.keys(shapes).length);
 });

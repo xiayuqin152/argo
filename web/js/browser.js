@@ -2728,7 +2728,7 @@ function syncWorkspace() {
 export function initBrowser() {
   ensureKeyboardTabWatch();
   publishBrowserDark();
-  const ISOLATED_SUBTREE = '.xterm, .chat-list, .sb-tree, .files-list, .file-code, .file-markdown, .vault-list, .sv-list, .wt-scroll';
+  const ISOLATED_SUBTREE = '.xterm, .term-tabs, .chat-list, .sb-tree, .files-list, .file-code, .file-markdown, .vault-list, .sv-list, .wt-scroll';
   // xterm rewrites its root's class on every pointer move without changing it, so a mutation record is
   // a change only when the attribute's value differs; a pointer over a terminal then costs no frame flush.
   const changed = (records) => records.some((r) => {
@@ -2769,7 +2769,7 @@ export function initBrowser() {
     for (let i = 0; i < list.length; i++) if (isRegistered(list[i])) return true;
     return false;
   };
-  const OVERLAY_ISOLATED_SUBTREE = '.xterm, .chat-list, .sb-tree, .files-list, .file-code, .file-markdown, .vault-list, .sv-list, .wt-scroll';
+  const OVERLAY_ISOLATED_SUBTREE = '.xterm, .term-tabs, .pane-head, #statusbar, .agent-chat, .chat-list, .sb-tree, .files-list, .file-code, .file-markdown, .vault-list, .sv-list, .wt-scroll';
   const hasOverlayMutation = (records) => {
     for (let i = 0; i < records.length; i++) {
       const r = records[i];

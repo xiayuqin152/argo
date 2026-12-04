@@ -190,21 +190,59 @@
     return { x, y, width: Math.max(0, w), height: Math.max(0, h) };
   }
 
+  // Geometric fallback when display sleep / window occlusion suspends WebKit's
+  // VSync rendering ticks and IntersectionObserver does not deliver entries.
+  // Preserves fixed-element escape from scrollports and absolute containing blocks.
+  function fallbackIntersectionRect(el, win) {
+    const doc = el.ownerDocument;
+    const r = el.getBoundingClientRect();
+    let clip = intersect({ x: r.left, y: r.top, width: r.width, height: r.height }, viewRect(win));
+    let pos = win.getComputedStyle(el).position;
+    for (let p = el.parentElement; p && p !== doc.documentElement && p !== doc.body && clip.width > 0 && clip.height > 0; p = p.parentElement) {
+      const cs = win.getComputedStyle(p);
+      const createsFixedCB = (cs.transform && cs.transform !== 'none')
+        || (cs.perspective && cs.perspective !== 'none')
+        || (cs.filter && cs.filter !== 'none')
+        || /\b(paint|layout|strict|content)\b/.test(cs.contain || '');
+      if (pos === 'fixed' && !createsFixedCB) continue;
+      if (pos === 'absolute' && cs.position === 'static' && !createsFixedCB) continue;
+      if (/(hidden|clip|scroll|auto)/.test(`${cs.overflowX} ${cs.overflowY}`)) {
+        const pr = p.getBoundingClientRect();
+        clip = intersect(clip, {
+          x: pr.left + p.clientLeft,
+          y: pr.top + p.clientTop,
+          width: p.clientWidth,
+          height: p.clientHeight,
+        });
+      }
+      pos = cs.position;
+    }
+    return clip;
+  }
+
   // The browser computes scrollport/transform/fixed-position clipping.
   // Hand-built ancestor rectangles wrongly clip fixed descendants that
-  // escape a scrollport (real drawers commonly use this layout).
+  // escape a scrollport (real drawers commonly use this layout); when
+  // WebKit pauses VSync updates (locked/asleep display or occluded window),
+  // fall back after 80 ms instead of failing with a 1 s timeout.
   function intersectionRect(el) {
     const win = el.ownerDocument.defaultView;
-    return new Promise((resolve, reject) => {
+    if (!win) return Promise.resolve({ x: 0, y: 0, width: 0, height: 0 });
+    return new Promise((resolve) => {
+      let settled = false;
       const observer = new win.IntersectionObserver(entries => {
+        if (settled) return;
+        settled = true;
         const r = entries[0].intersectionRect;
         clearTimeout(timer); observer.disconnect();
         resolve({ x: r.x, y: r.y, width: r.width, height: r.height });
       }, { root: el.ownerDocument });
       const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
         observer.disconnect();
-        reject(Object.assign(new Error('页面未提供可见区域；下一步：loomd browser snapshot --viewport，确认标签页面已就绪'), { loomCode: 'timeout' }));
-      }, 1000);
+        resolve(fallbackIntersectionRect(el, win));
+      }, 80);
       observer.observe(el);
     });
   }

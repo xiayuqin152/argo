@@ -30,7 +30,7 @@ import { projectRootRemovalText } from './project-root-model.js';
 import { shortcutOf } from './commands.js';
 import { uiStatus, stateLabel, attention, asking, wakeupOf } from './agentstate.js';
 import { riskyTip } from './effects-model.js';
-import { agentRows, sidebarGroupItem, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, rowTitle, agentNameTags, tagsByRun, taggedName, selectsOnPress, rowWord, rowAge, rowModel, topicParts, nextRowTick, enterTarget, justStarted } from './sidebar-model.js';
+import { agentRows, sidebarGroupItem, sidebarRowIndicator, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, rowTitle, agentNameTags, tagsByRun, taggedName, selectsOnPress, rowWord, rowAge, rowModel, topicParts, nextRowTick, enterTarget, justStarted } from './sidebar-model.js';
 import { projectSubagents, subagentAgeSig } from './sidebar-subagents-model.js';
 import { leadBadge, workerCounts } from './lead-badge-model.js';
 import { setRunTags } from './agent-name.js';
@@ -930,7 +930,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
         const a = activityOf(entry.ws);
         summary.waiting += a.waiting; summary.active += a.active; summary.errors += a.errors; summary.queued += a.queued;
       }
-      const collapsedKey = !focused ? null : 'collapsed\0' + groupSig([projectSigOf(project), ownMembers.length, containsActive, summary, hostSig]);
+      const collapsedKey = 'collapsed\0' + groupSig([focused, projectSigOf(project), ownMembers.length, containsActive, summary, hostSig]);
       const cached = collapsedKey !== null && groups.get(`${hostID}|${project.id}`);
       if (cached && cached.key === collapsedKey) {
         nextGroups.set(`${hostID}|${project.id}`, { key: collapsedKey, start: out.length, end: out.push(...cached.nodes) });
@@ -980,7 +980,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     // managed Agents without a terminal, which have no item of their own.
     for (const d of decorated) {
       const { entry, ws, items, wsHit, hits } = d;
-      if (!focused || renaming?.id === ws.id) { d.key = null; continue; }
+      if (focused && renaming?.id === ws.id) { d.key = null; continue; }
       const rowMeta = new Map();
       const groupItems = new Array(items.length);
       const cacheTexts = new Array(items.length);
@@ -1000,16 +1000,16 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
         itemWords[i] = [wd?.text || '', ag, rowModel(it), subagentAgeSig(it, expandedSublists.has(sublistToggleKey(it)))];
       }
       d.rowMeta = rowMeta;
-      d.key = groupSig([needle, projectHit, navigationSig, hostSig,
+      d.key = groupSig([focused, needle, projectHit, navigationSig, hostSig,
         wsSigOf(ws), pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), groupItems, navSigs, cacheTexts, itemWords, wsHit, hits.length, collapsedWorkspaces(hostID).has(ws.id), activityOf(ws),
         focused && ws.id === app.wsId && !needle ? sshDrops() : null,
         // FT30-01: the row's operation badge (git status, current workspace only).
         focused && ws.id === app.wsId ? opsOf(app.git, ws.roots.map((r) => r.path)).map((x) => [x.root, opText(x.op)]) : null,
         focused && ws.id === app.wsId ? sparseRoots(app.git, ws.roots.map((r) => r.path)) : null, restoreWaiting(ws)]);
     }
-    const headKey = !focused || decorated.some((d) => d.key === null)
+    const headKey = decorated.some((d) => d.key === null)
       ? null
-      : groupSig([projectSigOf(project), open, needle, projectHit, navigationSig, hostSig, hintSig]);
+      : groupSig([focused, projectSigOf(project), open, needle, projectHit, navigationSig, hostSig, hintSig]);
     const groupKey = headKey === null ? null : headKey + '\0' + decorated.map((d) => d.key).join('\0');
     const cached = groupKey !== null && groups.get(`${hostID}|${project.id}`);
     if (cached && cached.key === groupKey) {
@@ -1049,7 +1049,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
         out.push(previous); count('patch.sidebarWorkspaceKept'); continue;
       }
       const agentCurrent = agentOpen && focused && ws.id === app.wsId && !!currentAgent && visible.some((it) => it.terminalId === currentAgent);
-      const wsStatus = a.waiting ? 'waiting' : a.errors ? 'error' : a.active ? 'working' : a.queued ? 'queued' : null;
+      const wsStatus = a.waiting ? 'waiting' : a.errors ? 'error' : a.active ? 'working' : a.queued ? 'queued' : items.some((it) => it.unseenDone) ? 'unread-done' : items.some((it) => it.status === 'done') ? 'seen' : null;
       // FT30-01: git status is read for the current workspace only.
       const opRoots = focused && ws.id === app.wsId ? ws.roots.map((r) => r.path) : [];
       const ops = opsOf(app.git, opRoots);
@@ -1266,7 +1266,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
     selected,
     label: aria,
     title: [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, lead?.title, status, ...details, ...childRunLines(managed ? item.agent : item), said?.text, managed ? '' : askText(item.ask), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean).join('\n'),
-    kids: [statusEl(hasBg ? 'background' : (item.status || 'unknown'), { sm: true, label: status }),
+    kids: [statusEl(sidebarRowIndicator(item), { sm: true, label: status }),
       cliLogo(item.profile || item.engine, item.engine),
       titleNode, h('span.agent-model', { title: model || '模型未知' }, modelText),
       managed && lead ? h('button.agent-team-entry', {

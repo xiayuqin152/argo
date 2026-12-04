@@ -517,10 +517,10 @@ func searchReplayCompiled(raw []byte, start int64, modes []modePoint, m searchMa
 		// Literal case-sensitive search: scan directly with SIMD bytes.Index
 		// and count remaining hits with bytes.Count.
 		spans, total = matchBytesLiteral(text, m.needle, want)
-	case !m.opts.Regex && m.asciiFoldQuery && (!v.hasNonASCII || !m.hasUnicodeFolder):
+	case !m.opts.Regex && m.asciiFoldQuery && (!v.hasNonASCII || !m.hasUnicodeFolder || (!bytes.Contains(text, []byte("ſ")) && !bytes.Contains(text, []byte("K")))):
 		// Case-insensitive literal search where RE2 (?i) is mathematically
-		// identical to ASCII lowercasing (either text is pure ASCII or query
-		// has none of k/K/s/S that fold to non-ASCII runes).
+		// identical to ASCII lowercasing (either text is pure ASCII, query has
+		// none of k/K/s/S, or text contains neither U+017F 'ſ' nor U+212A 'K').
 		bp, lower := getSearchLowerBuf(len(text))
 		toLowerASCII(lower, text)
 		spans, total = matchBytesLiteral(lower, m.lowerNeedle, want)
@@ -631,6 +631,26 @@ func matchAtLine(text []byte, v *visibleText, li, lineStart, lineEnd, start, end
 	if relEnd > len(ctx) {
 		relEnd = len(ctx)
 	}
+	// Bound rune conversion to a byte window around the match so a 1 MiB
+	// single-line JSON/bundle log does not allocate 50 full-line []rune slices.
+	const maxContextWindowBytes = SearchContextRunes * utf8.UTFMax * 2
+	winStart := 0
+	if relStart > maxContextWindowBytes {
+		winStart = relStart - maxContextWindowBytes
+		for winStart < relStart && !utf8.RuneStart(ctx[winStart]) {
+			winStart++
+		}
+	}
+	winEnd := len(ctx)
+	if maxEnd := relEnd + maxContextWindowBytes; maxEnd < winEnd {
+		winEnd = maxEnd
+		for winEnd < len(ctx) && !utf8.RuneStart(ctx[winEnd]) {
+			winEnd++
+		}
+	}
+	ctx = ctx[winStart:winEnd]
+	relStart -= winStart
+	relEnd -= winStart
 	before := utf8.RuneCount(ctx[:relStart])
 	after := before + utf8.RuneCount(ctx[relStart:relEnd])
 	runes := []rune(string(ctx))

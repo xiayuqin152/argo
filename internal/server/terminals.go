@@ -23,6 +23,7 @@ import (
 	"loom/internal/apierr"
 	"loom/internal/control"
 	"loom/internal/paths"
+	"loom/internal/procid"
 	"loom/internal/ptyd"
 	"loom/internal/redact"
 	"loom/internal/workspace"
@@ -214,8 +215,23 @@ func unmanagedDisplayName(process string) string {
 }
 
 type manualRunTitles struct {
-	loaded bool
-	byKey  map[string]model.Manifest
+	loaded    bool
+	byKey     map[string]model.Manifest
+	treeTaken bool
+	tree      procid.TreeSnapshot
+}
+
+func (c *manualRunTitles) foregroundReader() func(int) []providers.ForegroundProcess {
+	if c == nil {
+		return providers.ForegroundProcesses
+	}
+	return func(pid int) []providers.ForegroundProcess {
+		if !c.treeTaken {
+			c.tree = procid.TakeTreeSnapshot()
+			c.treeTaken = true
+		}
+		return providers.ForegroundProcessesInTree(pid, c.tree)
+	}
 }
 
 func (c *manualRunTitles) titleFor(ms providers.ManualSession) string {
@@ -731,11 +747,11 @@ func (s *Server) terminalViewCachedWithPID(info ptyd.Info, pid int, cache *setup
 	} else if info.Alive && info.PID > 0 {
 		// One process-table read serves both: a recognised CLI owns the
 		// keyboard locally, so only a terminal without one can be remote.
-		procs := s.terminalObservations.foreground(info, providers.ForegroundProcesses)
 		var runTitles *manualRunTitles
 		if cache != nil {
 			runTitles = &cache.runTitles
 		}
+		procs := s.terminalObservations.foreground(info, runTitles.foregroundReader())
 		if u, _ := s.unmanagedReadWithCache(info, procs, false, runTitles); u != nil {
 			v.Unmanaged = u
 		} else {
@@ -895,25 +911,27 @@ func (s *Server) searchWorkspaces(ctx context.Context, ids []string, opts ptyd.S
 	opts.Limit = min(opts.Limit, ptyd.SearchMaxLimit)
 
 	var extByWS map[string][]string
-	if list, err := s.PTY.List(); err == nil {
-		var matcher externalWorkspaceMatcher
-		matcherReady := false
-		for _, info := range list {
-			if !info.External || info.WS != "" {
-				continue
+	if opts.ID == "" || strings.HasPrefix(opts.ID, "hc-") {
+		if list, err := s.PTY.List(); err == nil {
+			var matcher externalWorkspaceMatcher
+			matcherReady := false
+			for _, info := range list {
+				if !info.External || info.WS != "" {
+					continue
+				}
+				if !matcherReady {
+					matcher = s.newExternalWorkspaceMatcher()
+					matcherReady = true
+				}
+				resolved := matcher.resolve(info, "")
+				if resolved.WS == "" {
+					continue
+				}
+				if extByWS == nil {
+					extByWS = map[string][]string{}
+				}
+				extByWS[resolved.WS] = append(extByWS[resolved.WS], info.ID)
 			}
-			if !matcherReady {
-				matcher = s.newExternalWorkspaceMatcher()
-				matcherReady = true
-			}
-			resolved := matcher.resolve(info, "")
-			if resolved.WS == "" {
-				continue
-			}
-			if extByWS == nil {
-				extByWS = map[string][]string{}
-			}
-			extByWS[resolved.WS] = append(extByWS[resolved.WS], info.ID)
 		}
 	}
 

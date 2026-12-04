@@ -69,4 +69,22 @@ final class BrowserScreenshotWiringTests: XCTestCase {
         let take = try XCTUnwrap(body.range(of: "tabs.takeLoopbackRefusal(after: mark)"))
         XCTAssertTrue(mark.lowerBound < guardPoll.lowerBound && guardPoll.lowerBound < take.lowerBound)
     }
+
+    func testOccludedScreenshotScrollAndSharedPreferencesDoNotStallOrLeak() throws {
+        let source = try LoomSource.read("BrowserAutomation.swift")
+        let shot = try LoomSource.slice(source, from: "private func screenshot(", to: "private func captureMutationAllowed")
+        XCTAssertTrue(shot.contains("var scrolledDuringCapture = false"))
+        XCTAssertTrue(shot.contains("if scrolledDuringCapture, tabs.catalog.tab(view.tabID)?.takeover != true"),
+                      "viewport-only screenshot must not call scrollTo when no scroll happened")
+        let scroll = try LoomSource.slice(source, from: "private func scrollTo(", to: "private func snapshot(")
+        XCTAssertTrue(scroll.contains("setTimeout(finish, 50)"),
+                      "scrollTo must resolve via setTimeout when rAF is paused while display-asleep or occluded")
+
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let sleep = try LoomSource.slice(tabs, from: "private func putToSleep(", to: "private static func sleepFrame(")
+        XCTAssertTrue(sleep.contains("config.afterScreenUpdates = view.window?.occlusionState.contains(.visible) == true"))
+        let hold = try LoomSource.slice(tabs, from: "func holdAgentRender(", to: "func releaseRender(")
+        XCTAssertTrue(hold.contains("ObjectIdentifier(preferences)"),
+                      "shared WKPreferences across opener and popup tabs must refcount inactiveSchedulingPolicy")
+    }
 }

@@ -12,7 +12,6 @@ import (
 	"github.com/coder/websocket"
 
 	"loom/internal/agent/model"
-	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/events"
 	"loom/internal/ptyd"
@@ -484,6 +483,7 @@ func (tr *unmanagedTracker) observeWith(h *agentHub, list []ptyd.Info, now time.
 		tr.pending = map[string]string{}
 	}
 	var matcher *externalWorkspaceMatcher
+	var procScan manualRunTitles
 	seen := map[string]bool{}
 	changed := map[string]string{}
 	for _, info := range list {
@@ -502,7 +502,7 @@ func (tr *unmanagedTracker) observeWith(h *agentHub, list []ptyd.Info, now time.
 		if cached, ok := polled[info.ID]; ok {
 			u = cached
 		} else {
-			procs := h.s.terminalObservations.foreground(info, providers.ForegroundProcesses)
+			procs := h.s.terminalObservations.foreground(info, procScan.foregroundReader())
 			var proven *unmanagedNative
 			u, proven = h.s.unmanagedReadWith(info, procs, true)
 			if proven != nil {
