@@ -34,6 +34,7 @@ import { aboutSettings } from './about-settings.js';
 import { tpsGatewayRow } from './tps-settings.js';
 import { downloadSettingsRow, onDownloadState } from './browser-downloads.js';
 import { sleepSettingsRow, onSleepState } from './browser-sleep.js';
+import { lockAccessSettingsRow, onLockAccessState, lockAccessState } from './browser-lock-access.js';
 import { keepAwakeRow, onKeepAwake, refreshKeepAwakeRow } from './keep-awake.js';
 import { keepAwakeState } from './keep-awake-model.js';
 import { phoneChannelText } from './phone-model.js';
@@ -120,6 +121,7 @@ export function initSettings(host) {
     onNotifyDropped(notifyDroppedHint);
     onDownloadState(() => { if (open) page?.render(); });
     onSleepState(() => { if (open) page?.render(); });
+    onLockAccessState(() => { if (open) page?.render(); });
     onKeepAwake(() => { if (open && !refreshKeepAwakeRow(hostEl)) page?.render(); });
   }
   host.classList.add('settings-host');
@@ -226,6 +228,7 @@ export const SETTINGS_INDEX = [
   { cat: 'browser', sel: '[data-key="browserDarkMode"]', label: '网页暗色', k: '浏览器 browser 网页 暗色 深色 夜间 dark mode darkreader', why: SHELL_ONLY },
   { cat: 'browser', sel: '[data-key="browserHistory"]', label: '清除这台远程在本地的浏览历史', k: '浏览器 清除 历史 history 地址栏 补全', why: SHELL_ONLY },
   { cat: 'browser', sel: '[data-key="browserCookies"]', label: '允许第三方 Cookie', k: '浏览器 cookie 登录 第三方', why: () => (cookieState() ? '' : '只有 Mac 版 Argo 的浏览器有这一项') },
+  { cat: 'browser', sel: '[data-key="browserLockAccess"]', label: '锁屏或熄屏时仍允许 Agent 使用浏览器', k: '浏览器 锁屏 熄屏 休眠 授权 lock screen display sleep', why: () => (lockAccessState() ? '' : '只有支持此设置的 Mac 版 Argo 有这一项') },
   { cat: 'browser', sel: '[data-key="phoneAgentTools"]', label: '为 Agent 自动注册手机工具', k: '手机 phone android adb 工具 tools' },
   { cat: 'network', sel: '.gw-group', label: '网关：被拒来源与封禁', k: '连不上 连接 配对 封禁 解封 解除封禁 拒绝 gateway ban 手机 Mac 网关' },
   { cat: 'network', sel: '.net-h', label: '出网代理', k: '代理 proxy 网络 no_proxy 外网 下载 连接' },
@@ -463,7 +466,7 @@ function buildPage({ quiet = false } = {}) {
       // The address bar's completion source. It lives only in this Mac's
       // preferences (BrowserHistorySettings), never on the dev machine.
       ...(inNativeShell() ? historySettingsRows(hostViews()) : []),
-      ...cookieSettingsRows(hostViews()), downloadSettingsRow(), sleepSettingsRow()),
+      ...cookieSettingsRows(hostViews()), downloadSettingsRow(), sleepSettingsRow(), lockAccessSettingsRow()),
     h('div.set-group', h('h3', '手机'),
       h('p.settings-desc', 'Android 支持 Agent 截图、点按和输入；iOS 支持设备发现和按需截图。手机插在 Mac 上，ADB 随 App 内置；首次使用请在 Mac 能力中允许手机，iPhone 需解锁并信任 Mac。'),
       h('div.set-row', h('div.lbl', '为 Agent 自动注册手机工具', h('small', hostScopeNote() + 'Argo 启动的 Claude/Codex 可直接调用 phone_screenshot、phone_ui_tree、phone_tap 等工具；只对该会话生效，不改你的 Claude/Codex 配置；新启动的 Agent 生效，已在运行的列在下方，可重启并接原会话')),

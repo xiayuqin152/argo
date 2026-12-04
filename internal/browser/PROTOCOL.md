@@ -920,8 +920,10 @@ caller's workspace, the server asks the native user and waits; any other state
   (persisted, all hosts) sends `grant` with `"workspace":"*"` as soon as the
   connection is ready, and again after every reconnect; that grant covers every
   workspace of this loomd (commands, downloads, host state `available`) with
-  the same heartbeat/TTL. One `revoke` ends it for all workspaces. Sleep and a
-  session switch revoke (`sleep`/`lock`) and the Mac grants again on wake. A
+  the same heartbeat/TTL. One `revoke` ends it for all workspaces. System sleep
+  always revokes (`sleep`) and grants again on wake; screen sleep, lock screen
+  and session switches also revoke (`sleep`/`lock`) only when `loom.browser.allowWhenLocked`
+  (Settings › 浏览器「锁屏或熄屏时仍允许 Agent 使用浏览器」, default true) is off. A
   hello without `grantScopes` is an older loomd: the Mac answers its
   per-workspace `grantRequest`s without a card. quitting ends the connection (waiters fail
   `client_unavailable`). Revocation is unchanged (§3).

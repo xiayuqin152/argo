@@ -305,7 +305,7 @@ test('every palette setting points at a control in its own category', async () =
       labels.add(e.label);
       assert.ok(typeof e.k === 'string' && e.k.length, `${e.label}: keywords`);
       const key = e.sel.match(/^\[data-key="([\w-]+)"\]$/)?.[1];
-      if (key && byCat.has(e.cat) && !['browserHistory', 'browserCookies', 'keepAwake', 'crossReview', 'failureFeedback', 'notifyNeedsYou', 'notifyDone'].includes(key)) {
+      if (key && byCat.has(e.cat) && !['browserHistory', 'browserCookies', 'browserLockAccess', 'keepAwake', 'crossReview', 'failureFeedback', 'notifyNeedsYou', 'notifyDone'].includes(key)) {
         // Rendered synchronously: the control must be in this very panel.
         let found = false;
         walkAll(byCat.get(e.cat), (n) => { if (n.dataset?.key === key) found = true; });
@@ -585,4 +585,31 @@ test('production settings show and view removal release shortcut capture', async
     assert.deepEqual(runs, ['capture-beta']);
     assert.deepEqual(resources(), idleResources);
   });
+});
+
+test('Settings › 浏览器 renders 锁屏或熄屏时仍允许 Agent 使用浏览器 from shell state and posts toggle', () => {
+  const posts = [];
+  const prevNative = globalThis.window.loomNative;
+  const prevWebkit = globalThis.window.webkit;
+  globalThis.window.loomNative = { shell: true, hostID: 'self', browserLockAccess: { allowWhenLocked: true } };
+  globalThis.window.webkit = { messageHandlers: { loom: { postMessage: (msg) => posts.push(msg) } } };
+  const host = new El('section');
+  settings.initSettings(host);
+  settings.openSettings('browser');
+  try {
+    const browserPanel = panels(host).find((p) => p.getAttribute('id') === 'settings-panel-browser');
+    assert.ok(browserPanel, 'browser panel exists');
+    assert.match(browserPanel.textContent, /锁屏或熄屏时仍允许 Agent 使用浏览器/);
+    let sw = null;
+    walkAll(browserPanel, (n) => { if (n.dataset?.key === 'browserLockAccess') sw = n; });
+    assert.ok(sw, 'browserLockAccess switch rendered');
+    assert.equal(sw.getAttribute('aria-checked'), 'true');
+    sw.click();
+    assert.deepEqual(posts.filter((p) => p.type === 'browserLockAccess'),
+      [{ hostID: 'self', type: 'browserLockAccess', allowWhenLocked: false }]);
+  } finally {
+    settings.closeSettings({ focus: false });
+    globalThis.window.loomNative = prevNative;
+    globalThis.window.webkit = prevWebkit;
+  }
 });

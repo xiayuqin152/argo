@@ -232,6 +232,11 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         presentationObserver = NotificationCenter.default.addObserver(forName: .loomPresentationChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.evaluate(NativeBridge.presentation(on: PresentationMode.shared.on)) }
         }
+        browserLockAccessObserver = NotificationCenter.default.addObserver(forName: .loomBrowserLockAccessChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.evaluate(NativeBridge.browserLockAccess(allowWhenLocked: BrowserAgentAccess.shared.allowWhenLocked))
+            }
+        }
         Self.current = self
     }
 
@@ -309,6 +314,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     private var presentationObserver: NSObjectProtocol?
+    private var browserLockAccessObserver: NSObjectProtocol?
     private var appearanceObserver: NSObjectProtocol?
     /// Starts the page host's session if it is not already connected. Reopening
     /// the window for a live session only attaches the page. Other hosts are not
@@ -1407,7 +1413,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         switch type {
         case "artifact":
             if let routed, let token = routed.token { artifacts.handle(body, port: routed.localPort, token: token) }
-        case "browserFrame", "browserOverlay", "browserControl", "browserInspect", "browser", "browserCookies", "browserDownloads", "browserSleep", "browserDark":
+        case "browserFrame", "browserOverlay", "browserControl", "browserInspect", "browser", "browserCookies", "browserDownloads", "browserSleep", "browserDark", "browserLockAccess":
             routeBrowser(type, body, host: target)
         case "away":
             // FT23-01: this page's 「我先走了」 or its return. The hold is per
@@ -1775,6 +1781,11 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// tab views leave the screen. A page overlay covers every host's views.
     private func routeBrowser(_ type: String, _ body: [String: Any], host: UUID?) {
         switch type {
+        case "browserLockAccess":
+            if let allow = BrowserAgentAccessStore.requestedAllowWhenLocked(body) {
+                BrowserAgentAccess.shared.setAllowWhenLocked(allow)
+            }
+            evaluate(NativeBridge.browserLockAccess(allowWhenLocked: BrowserAgentAccess.shared.allowWhenLocked))
         case "browserOverlay", "browserDark":
             // Overlay geometry and the page-owned global dark-mode setting
             // apply to every host's native browser in this window.
@@ -1930,6 +1941,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             HostResourceCenter.shared.request(from: self)
         }
         evaluate(NativeBridge.presentation(on: PresentationMode.shared.on))
+        evaluate(NativeBridge.browserLockAccess(allowWhenLocked: BrowserAgentAccess.shared.allowWhenLocked))
         if let id = pendingPageCommand { pendingPageCommand = nil; runPageCommand(id) }
         pushWindowKey(window?.isKeyWindow == true)
         if let permission = Notifier.permission { pushNotifyAuth(permission) }
@@ -2202,6 +2214,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         screenObserver = nil
         if let presentationObserver { NotificationCenter.default.removeObserver(presentationObserver) }
         presentationObserver = nil
+        if let browserLockAccessObserver { NotificationCenter.default.removeObserver(browserLockAccessObserver) }
+        browserLockAccessObserver = nil
         if let appearanceObserver { NotificationCenter.default.removeObserver(appearanceObserver) }
         appearanceObserver = nil
         clearVisibleAgents()

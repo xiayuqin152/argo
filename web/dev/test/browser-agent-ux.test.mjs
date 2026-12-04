@@ -170,6 +170,14 @@ test('FT65-02: sleeping tabs and the 网页休眠 switch come only from the shel
   assert.equal(sleepState({}), null);
 });
 
+test('browserLockAccess: 锁屏或熄屏时仍允许 Agent 使用浏览器 comes from the shell and toggles via bridge', async () => {
+  const { lockAccessState } = await import('../../js/browser-lock-access.js');
+  assert.deepEqual(lockAccessState({ browserLockAccess: { allowWhenLocked: true } }), { allowWhenLocked: true });
+  assert.deepEqual(lockAccessState({ browserLockAccess: { allowWhenLocked: false } }), { allowWhenLocked: false });
+  assert.equal(lockAccessState({ browserLockAccess: { allowWhenLocked: 1 } }), null);
+  assert.equal(lockAccessState({}), null);
+});
+
 test('FT46-02: closed web tabs from the shell, malformed ones dropped', async () => {
   const { closedTabsFrom, closedAgo } = await import('../../js/browser-model.js');
   const list = closedTabsFrom({ tabs: [{ key: 'c2', url: 'https://a.example/?q=1', title: 'A', closedAt: '2026-11-06T01:00:00Z' },

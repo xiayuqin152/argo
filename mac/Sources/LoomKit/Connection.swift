@@ -410,6 +410,7 @@ public enum NativeBridge {
         if(m.type==="presentation")n.presentation=!!m.on;\
         if(m.type==="browserDownloads")n.browserDownloads={askLocation:m.askLocation};\
         if(m.type==="browserSleep")n.browserSleep={enabled:m.enabled};\
+        if(m.type==="browserLockAccess")n.browserLockAccess={allowWhenLocked:m.allowWhenLocked};\
         if(m.type==="keepAwake")n.keepAwake={mode:m.mode,active:m.active,reason:m.reason};\
         window.dispatchEvent(new CustomEvent("loom:native",{detail:m}));})(\(HostLayoutSanitizer.javascriptJSON(message)));
         """

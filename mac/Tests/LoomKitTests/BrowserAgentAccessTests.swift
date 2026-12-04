@@ -14,6 +14,60 @@ final class BrowserAgentAccessTests: XCTestCase {
         XCTAssertFalse(BrowserAgentAccessStore(defaults: defaults).allowed, "an explicit off is persisted across relaunch")
         BrowserAgentAccessStore(defaults: defaults).allowed = true
         XCTAssertTrue(BrowserAgentAccessStore(defaults: defaults).allowed, "a relaunch keeps the answer")
+
+        // allowWhenLocked 默认开启，显式关闭后跨重启保持关闭。
+        XCTAssertTrue(BrowserAgentAccessStore(defaults: defaults).allowWhenLocked)
+        BrowserAgentAccessStore(defaults: defaults).allowWhenLocked = false
+        XCTAssertFalse(BrowserAgentAccessStore(defaults: defaults).allowWhenLocked)
+        BrowserAgentAccessStore(defaults: defaults).allowWhenLocked = true
+        XCTAssertTrue(BrowserAgentAccessStore(defaults: defaults).allowWhenLocked)
+
+        XCTAssertEqual(BrowserAgentAccessStore.requestedAllowWhenLocked(["allowWhenLocked": false]), false)
+        XCTAssertEqual(BrowserAgentAccessStore.requestedAllowWhenLocked(["allowWhenLocked": true]), true)
+        XCTAssertNil(BrowserAgentAccessStore.requestedAllowWhenLocked(["allowWhenLocked": "yes"]))
+        XCTAssertNil(BrowserAgentAccessStore.requestedAllowWhenLocked([:]))
+
+        let script = NativeBridge.browserLockAccess(allowWhenLocked: true)
+        XCTAssertTrue(script.contains(#""type":"browserLockAccess","allowWhenLocked":true"#), script)
+        XCTAssertTrue(script.contains(#"n.browserLockAccess={allowWhenLocked:m.allowWhenLocked}"#), script)
+    }
+
+    func testSuspensionStateRespectsAllowWhenLockedAndSystemSleep() {
+        // Awake and unlocked: never suspended.
+        XCTAssertNil(BrowserSuspensionState().reason(allowWhenLocked: true))
+        XCTAssertNil(BrowserSuspensionState().reason(allowWhenLocked: false))
+
+        // Screen off, screen locked, or session switched WITHOUT system sleep:
+        // allowed when allowWhenLocked is true, suspended when false.
+        let screenOff = BrowserSuspensionState(screenAsleep: true)
+        XCTAssertNil(screenOff.reason(allowWhenLocked: true))
+        XCTAssertEqual(screenOff.reason(allowWhenLocked: false), "sleep")
+
+        let locked = BrowserSuspensionState(screenLocked: true)
+        XCTAssertNil(locked.reason(allowWhenLocked: true))
+        XCTAssertEqual(locked.reason(allowWhenLocked: false), "lock")
+
+        let switched = BrowserSuspensionState(sessionInactive: true)
+        XCTAssertNil(switched.reason(allowWhenLocked: true))
+        XCTAssertEqual(switched.reason(allowWhenLocked: false), "lock")
+
+        // Screen wakes up while still at the lock screen: stays suspended ("lock") when allowWhenLocked is false.
+        var lockedAndDark = BrowserSuspensionState(screenAsleep: true, screenLocked: true)
+        XCTAssertEqual(lockedAndDark.reason(allowWhenLocked: false), "lock")
+        lockedAndDark.screenAsleep = false
+        XCTAssertEqual(lockedAndDark.reason(allowWhenLocked: false), "lock")
+        lockedAndDark.screenLocked = false
+        XCTAssertNil(lockedAndDark.reason(allowWhenLocked: false))
+
+        // Real system sleep ALWAYS suspends regardless of allowWhenLocked, and
+        // waking the system with allowWhenLocked=true immediately clears suspension
+        // even if the display remains dark or locked.
+        var sleeping = BrowserSuspensionState(systemSleeping: true, screenAsleep: true, screenLocked: true)
+        XCTAssertEqual(sleeping.reason(allowWhenLocked: true), "sleep")
+        XCTAssertEqual(sleeping.reason(allowWhenLocked: false), "sleep")
+        sleeping.systemSleeping = false
+        XCTAssertNil(sleeping.reason(allowWhenLocked: true))
+        XCTAssertEqual(sleeping.reason(allowWhenLocked: false), "lock")
     }
 
     func testReconcileTable() {
