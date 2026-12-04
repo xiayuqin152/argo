@@ -19,9 +19,10 @@ import (
 const maxAltScreenIncrementalBytes = 16 << 20
 
 // maxCachedScreenEmulators bounds how many live terminals simultaneously pin a
-// ~4.2 MiB VT emulator in memory. Evicted terminals keep their cached Screen
-// snapshot so idle cache hits remain O(1) while pinning zero emulator bytes.
-var maxCachedScreenEmulators = 4
+// 1-line-scrollback (~150 KiB) VT emulator in memory. Raising this to 16
+// avoids round-robin eviction/replay thrashing across multi-terminal workspaces
+// while keeping total pinned emulator memory under ~2.5 MiB.
+var maxCachedScreenEmulators = 16
 
 var screenEmuCache struct {
 	mu    sync.Mutex

@@ -656,6 +656,7 @@ function buildPage({ quiet = false } = {}) {
   });
   const dispose = () => {
     mo.disconnect();
+    search.dispose();
     if (relist) { cancelAnimationFrame(relist); relist = 0; }
     cancelSearch();
   };

@@ -227,6 +227,7 @@ export function createSettingsSearch(page, status) {
       const panel = page.content.querySelector('.settings-panel:not([hidden])');
       return panel ? firstControl(panel) : null;
     },
+    dispose() { observer.disconnect(); },
   };
 }
 const CONTROL = '[role="switch"], input, select, textarea, button, [tabindex="0"]';

@@ -257,7 +257,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	if req.Method == "browser" && req.Terminal == "" {
 		// CLI/MCP launched without Argo environment variables still belong to
 		// their actual terminal. Choose the nearest ancestor, never UI focus.
-		ancestors := processAncestors(peer)
+		chain, ancestors := processAncestorChain(peer)
 		if s.PTY != nil {
 			terms, err := s.PTY.List()
 			if err != nil {
@@ -269,16 +269,11 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 					byPID[t.PID] = t.ID
 				}
 			}
-			for pid, n := peer, 0; pid > 1 && n < maxGateAncestors; n++ {
+			for _, pid := range chain {
 				if id := byPID[pid]; id != "" {
 					req.Terminal = id
 					break
 				}
-				p, ok := procid.StatMeta(pid)
-				if !ok || p.PPID == pid {
-					break
-				}
-				pid = p.PPID
 			}
 		}
 		if req.Run == "" && req.Terminal == "" {
@@ -335,11 +330,26 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 
 // processAncestors is pid and its parents, nearest first (empty for 0).
 func processAncestors(pid int) map[int]bool {
-	out := map[int]bool{}
-	for id := range processAncestorDistances(pid) {
-		out[id] = true
+	_, set := processAncestorChain(pid)
+	return set
+}
+
+func processAncestorChain(pid int) ([]int, map[int]bool) {
+	chain := make([]int, 0, 8)
+	set := map[int]bool{}
+	for n := 0; pid > 1 && n < maxGateAncestors; n++ {
+		if set[pid] {
+			break
+		}
+		chain = append(chain, pid)
+		set[pid] = true
+		info, ok := procid.StatMeta(pid)
+		if !ok || info.PPID == pid {
+			break
+		}
+		pid = info.PPID
 	}
-	return out
+	return chain, set
 }
 
 func processAncestorDistances(pid int) map[int]int {

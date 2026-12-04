@@ -2402,9 +2402,11 @@ class TerminalPane {
         const entry = entries?.[entries.length - 1];
         const rect = entry?.contentRect;
         if (rect && rect.width > 0 && rect.height > 0) {
+          if (this._hostRect && this._hostRect.width === rect.width && this._hostRect.height === rect.height) return;
           this._hostRect = { width: rect.width, height: rect.height };
           this.fit?.setMeasuredRect?.(this._hostRect);
         } else {
+          if (!this._hostRect) return;
           this._hostRect = null;
           this.fit?.setMeasuredRect?.(null);
         }
@@ -4992,12 +4994,20 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
   if (!el.hidden) {
     if (ctx === cur()) noteTabSwitch(tab, 'reveal');
     if (ctx === cur()) bgPump(); // connects what is shown now, not on the next frame
-    requestAnimationFrame(() => {
-      const ps = leafKeys(tab.tree).map((k) => panes.get(k)).filter(Boolean);
-      for (const p of ps) p.ensureOpen?.({ refit: false });
-      for (const p of ps) p.refit?.(true);
-    });
+    scheduleTabReveal(ctx, tab);
   }
+}
+function scheduleTabReveal(ctx, tab) {
+  if (!tab) return;
+  if (tab._revealRaf) cancelAnimationFrame(tab._revealRaf);
+  tab._revealRaf = requestAnimationFrame(() => {
+    tab._revealRaf = 0;
+    if (ctx !== cur() || ctxUi(ctx)?.active !== tab.id) return;
+    if (spaces.get(ctx)?.tabEls.get(tab.id)?.hidden) return;
+    const ps = leafKeys(tab.tree).map((k) => panes.get(k)).filter(Boolean);
+    for (const p of ps) p.ensureOpen?.({ refit: false });
+    for (const p of ps) p.refit?.(true);
+  });
 }
 function mountedNode(tab, n, node) {
   if (!n || !node) return false;
@@ -5192,11 +5202,7 @@ function activate(tabId) {
   renderTabs();
   if (tab) {
     bgPump(); // a hidden tab the queue has not reached connects first
-    requestAnimationFrame(() => {
-      const ps = leafKeys(tab.tree).map((k) => panes.get(k)).filter(Boolean);
-      for (const p of ps) p.ensureOpen?.({ refit: false });
-      for (const p of ps) p.refit?.(true);
-    });
+    scheduleTabReveal(cur(), tab);
   }
 }
 // ---------- deferred focus ownership ----------

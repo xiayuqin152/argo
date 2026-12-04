@@ -547,6 +547,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         let id = session.hostID
         session.onChange = { [weak self] in self?.sessionChanged(id) }
         session.onEvaluate = { [weak self] js in self?.evaluate(js) }
+        session.onRTT = { [weak self] ms in self?.pushRTT(ms, hostID: id) }
         session.onBrowserFailure = { [weak self] in self?.showBrowserHostFailure(id) }
         session.onNotes = { [weak self] notes in self?.showNotes(notes, host: id) }
         session.confirmUpgrade = { [weak self] live in await self?.confirmPtydUpgrade(live, host: id) ?? false }
@@ -960,6 +961,22 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private func evaluate(_ script: String) {
         guard pageLoaded, !closed else { return }
         webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    /// Suppresses periodic 15 s RTT JavaScript evaluations while the window is
+    /// hidden, minimized, or fully occluded (e.g. display asleep), preventing
+    /// unnecessary WebContent process wakeups; cached `lastRTT` values flush
+    /// when the window becomes visible again.
+    private func pushRTT(_ ms: Int, hostID: UUID) {
+        guard !retainedHidden, window?.occlusionState.contains(.visible) == true else { return }
+        evaluate(NativeBridge.rtt(ms, hostID: hostID))
+    }
+
+    private func flushBoundRTTs() {
+        guard pageLoaded, !closed, !retainedHidden else { return }
+        for bound in bound.values {
+            if let rtt = bound.lastRTT { evaluate(NativeBridge.rtt(rtt, hostID: bound.hostID)) }
+        }
     }
 
     private func showBrowserHostFailure(_ id: UUID) {
@@ -2150,12 +2167,14 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         revealIfHidden()
         startWatchdog()
         requestDisplayRecovery()
+        flushBoundRTTs()
         evaluate("window.__loomPublishVisible && window.__loomPublishVisible()")
     }
 
     /// Restored from the Dock.
     func windowDidDeminiaturize(_ notification: Notification) {
         requestDisplayRecovery()
+        flushBoundRTTs()
         // The page may have stayed focusable while the window was minimized;
         // ask it to recompute and report which runs are on screen again.
         evaluate("window.__loomPublishVisible && window.__loomPublishVisible()")
