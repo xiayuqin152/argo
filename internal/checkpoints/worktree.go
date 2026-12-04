@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"loom/internal/gitx"
@@ -30,7 +31,15 @@ import (
 // it was marked 已看); a path whose blob is missing keeps the working-tree
 // content. The file mode of the recorded path is kept (100644 for a path the
 // tree does not have).
+// globalGCMu coordinates destructive `git gc --prune=now` / loose-object
+// removal across both Service instances and standalone WorktreeCommit calls so
+// unreferenced intermediate snapshot objects are never pruned mid-write.
+// Lock order: globalGCMu -> Service.gcMu -> opMu -> stateMu.
+var globalGCMu sync.RWMutex
+
 func WorktreeCommit(ctx context.Context, repo string, maxFileSize int64, override map[string]string) (commit string, oversize []string, err error) {
+	globalGCMu.RLock()
+	defer globalGCMu.RUnlock()
 	if maxFileSize <= 0 {
 		maxFileSize = DefaultMaxFileSize
 	}

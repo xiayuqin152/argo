@@ -76,21 +76,30 @@ func (a aggregate) MarshalJSON() ([]byte, error) {
 }
 
 func (a *aggregate) UnmarshalJSON(b []byte) error {
-	var v []any
-	if err := json.Unmarshal(b, &v); err != nil {
+	var raw []json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
 	}
-	if len(v) != 8 {
+	if len(raw) != 8 {
 		return errInvalidAggregate
 	}
-	a.Day = uint32(number(v[0]))
-	a.Model, _ = v[1].(string)
-	a.CWD, _ = v[2].(string)
-	a.Input = int64(number(v[3]))
-	a.Output = int64(number(v[4]))
-	a.CacheRead = int64(number(v[5]))
-	a.CacheWrite = int64(number(v[6]))
-	a.Requests = int64(number(v[7]))
+	var dayF, inF, outF, crF, cwF, reqF float64
+	if json.Unmarshal(raw[0], &dayF) != nil ||
+		json.Unmarshal(raw[3], &inF) != nil ||
+		json.Unmarshal(raw[4], &outF) != nil ||
+		json.Unmarshal(raw[5], &crF) != nil ||
+		json.Unmarshal(raw[6], &cwF) != nil ||
+		json.Unmarshal(raw[7], &reqF) != nil {
+		return errInvalidAggregate
+	}
+	_ = json.Unmarshal(raw[1], &a.Model)
+	_ = json.Unmarshal(raw[2], &a.CWD)
+	a.Day = uint32(dayF)
+	a.Input = int64(inF)
+	a.Output = int64(outF)
+	a.CacheRead = int64(crF)
+	a.CacheWrite = int64(cwF)
+	a.Requests = int64(reqF)
 	return nil
 }
 
@@ -99,11 +108,6 @@ type aggregateError string
 func (e aggregateError) Error() string { return string(e) }
 
 const errInvalidAggregate = aggregateError("invalid usage aggregate")
-
-func number(v any) float64 {
-	f, _ := v.(float64)
-	return f
-}
 
 // fileID is one Claude message identity inside the retention window. Day is
 // the local calendar day so ids can be dropped with the same window as the
@@ -518,9 +522,8 @@ func decodeIDs(s string) []fileID {
 // dayNumber maps an instant to its local calendar day as days since the Unix
 // epoch. Building the date from local components in UTC avoids DST arithmetic.
 func dayNumber(t time.Time, loc *time.Location) uint32 {
-	local := t.In(loc)
-	d := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC)
-	return uint32(d.Unix() / 86400)
+	y, m, d := t.In(loc).Date()
+	return uint32(time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Unix() / 86400)
 }
 
 func dayString(day uint32) string {

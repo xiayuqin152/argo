@@ -159,23 +159,50 @@ func decodeIndex(root string, data []byte) (map[string]*fileData, error) {
 	if d.err != nil || nStr == 0 || nStr > uint64(len(d.b)) {
 		return nil, errIncompatible
 	}
-	// One allocation holds all strings; table entries are substrings of it.
-	type span struct{ off, n int }
-	spans := make([]span, nStr)
-	var blob bytes.Buffer
-	for i := range spans {
+	// Chunk string storage into bounded slabs instead of one giant 50 MiB string
+	// so worktrees sharing a subset of file symbol slices never pin an evicted
+	// root's entire string table in memory.
+	const strSlabBytes = 256 << 10
+	strs := make([]string, nStr)
+	var slab bytes.Buffer
+	type pendingSpan struct {
+		idx int
+		off int
+		len int
+	}
+	var slabSpans []pendingSpan
+	flushSlab := func() {
+		if len(slabSpans) == 0 {
+			return
+		}
+		s := slab.String()
+		for _, sp := range slabSpans {
+			strs[sp.idx] = s[sp.off : sp.off+sp.len]
+		}
+		slab.Reset()
+		slabSpans = slabSpans[:0]
+	}
+	for i := uint64(0); i < nStr; i++ {
 		b := d.bytes(d.uvarint())
-		spans[i] = span{blob.Len(), len(b)}
-		blob.Write(b)
+		if len(b) == 0 {
+			strs[i] = ""
+			continue
+		}
+		if len(b) >= strSlabBytes {
+			strs[i] = string(b)
+			continue
+		}
+		if slab.Len()+len(b) > strSlabBytes && slab.Len() > 0 {
+			flushSlab()
+		}
+		off := slab.Len()
+		slab.Write(b)
+		slabSpans = append(slabSpans, pendingSpan{idx: int(i), off: off, len: len(b)})
 	}
 	if d.err != nil {
 		return nil, d.err
 	}
-	all := blob.String()
-	strs := make([]string, nStr)
-	for i, s := range spans {
-		strs[i] = all[s.off : s.off+s.n]
-	}
+	flushSlab()
 	str := func() string {
 		i := d.uvarint()
 		if i >= nStr {

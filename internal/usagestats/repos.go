@@ -71,6 +71,9 @@ func (c *repoCache) repoOf(cwd string) repoInfo {
 	if c.entries == nil {
 		c.entries = map[string]repoEntry{}
 	}
+	if len(c.entries) >= 4096 {
+		clear(c.entries)
+	}
 	c.entries[key] = fresh
 	c.mu.Unlock()
 	return info

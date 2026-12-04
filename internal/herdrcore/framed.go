@@ -1288,6 +1288,7 @@ func (a *Attachment) Focus(focused bool) error {
 
 // Close detaches this channel by sending CLOSE(kind=2) once.
 func (a *Attachment) Close() error {
+	var release []*[]byte
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
@@ -1295,8 +1296,21 @@ func (a *Attachment) Close() error {
 	}
 	a.closed = true
 	alreadyServerDone := a.serverDone
+	for i := a.queueHead; i < len(a.queue); i++ {
+		if a.queue[i].poolBuf != nil {
+			release = append(release, a.queue[i].poolBuf)
+		}
+	}
+	a.queue = nil
+	a.queueHead = 0
+	a.readBuf = nil
+	a.readOff = 0
 	a.signalLocked()
 	a.mu.Unlock()
+
+	for _, bp := range release {
+		putFrameDataBuf(bp)
+	}
 
 	a.conn.unregisterChannel(a.Result.Channel, a)
 	if alreadyServerDone || a.conn.closed.Load() {
@@ -1489,6 +1503,7 @@ func (s *Subscription) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.buf = bytes.Buffer{}
 	alreadyDone := s.serverDone
 	select {
 	case s.notify <- struct{}{}:

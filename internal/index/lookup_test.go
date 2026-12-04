@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // FT161-01: Lookup is an exact-name definition query over the given roots,
@@ -291,5 +292,38 @@ func BenchmarkLookupLargeSnapshot(b *testing.B) {
 		if hits != 1 {
 			b.Fatalf("hits = %d, want 1", hits)
 		}
+	}
+}
+
+func TestLookupBatchResolvesExactDefinitionsWithoutHeadings(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package p\nfunc AlphaDef() {}\nfunc BetaDef() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("# AlphaDef\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewManager(Options{CacheDir: t.TempDir(), Workers: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := m.Ensure(root); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.Wait(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := m.LookupBatch(ctx, []string{"AlphaDef", "BetaDef", "MissingSym", "AlphaDef"}, []string{root}, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch["AlphaDef"]) != 1 || batch["AlphaDef"][0].Kind != KindFunction {
+		t.Fatalf("AlphaDef batch = %+v, want 1 function (no heading)", batch["AlphaDef"])
+	}
+	if len(batch["BetaDef"]) != 1 || len(batch["MissingSym"]) != 0 {
+		t.Fatalf("unexpected batch result: %+v", batch)
 	}
 }

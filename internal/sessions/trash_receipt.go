@@ -114,6 +114,9 @@ func (r *trashReceipt) source(home *recordRoot) (recordPath, bool, error) {
 		{r.root, filepath.Join(r.dir(), ".moving", "record.jsonl")},
 		{home, nativeTrashClaim(r.entry)},
 	} {
+		if candidate.root == nil {
+			continue
+		}
 		p, err := openRecordPath(candidate.root, candidate.path)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -186,10 +189,12 @@ func (r *trashReceipt) finish(expired bool) error {
 
 func (r *trashReceipt) purge() error {
 	home, err := openRecordRoot(r.entry.Home)
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	defer home.close()
+	if home != nil {
+		defer home.close()
+	}
 	source, claimed, err := r.source(home)
 	if err == nil {
 		source.close()
