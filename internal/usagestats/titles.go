@@ -188,7 +188,11 @@ func (c *titleCache) work() {
 			return
 		}
 		job := c.queue[0]
+		c.queue[0] = titleJob{}
 		c.queue = c.queue[1:]
+		if len(c.queue) == 0 {
+			c.queue = nil
+		}
 		c.mu.Unlock()
 
 		title := c.clean(c.src(job.run))

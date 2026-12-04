@@ -1919,7 +1919,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 if !unsaved {
                     let config = WKSnapshotConfiguration()
                     config.afterScreenUpdates = view.window?.occlusionState.contains(.visible) == true
-                    frame = Self.sleepFrame(try await view.takeSnapshot(configuration: config))
+                    let snap = try await view.takeSnapshot(configuration: config)
+                    if let cg = snap.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                        frame = await Task.detached(priority: .utility) { Self.encodeSleepJPEG(cg) }.value
+                    }
                 }
             } catch {
                 releaseRender(view)
@@ -1944,7 +1947,11 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// The last frame as JPEG: a few hundred KB instead of the bitmap's megabytes.
     private static func sleepFrame(_ image: NSImage) -> Data? {
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
-        return NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [.compressionFactor: 0.6])
+        return encodeSleepJPEG(cg)
+    }
+
+    nonisolated private static func encodeSleepJPEG(_ cg: CGImage) -> Data? {
+        NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [.compressionFactor: 0.6])
     }
 
     private func pushSleeping(_ ws: String) {

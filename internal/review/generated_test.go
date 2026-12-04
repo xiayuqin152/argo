@@ -65,3 +65,24 @@ func TestGeneratedFiles(t *testing.T) {
 	write(t, filepath.Join(e.repo, "gen/out.go"), "package gen // the header is gone in the working tree only\n")
 	check("committed (read from the commit)", Spec{Kind: KindRefs, Base: "HEAD~1", Head: "HEAD"})
 }
+
+func TestStreamGitDropsOversizedRecordsWithoutCorruptingTail(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	write(t, filepath.Join(e.repo, "huge.txt"), "NEEDLE_"+strings.Repeat("x", (1<<20)+300_000)+"_TAIL\n")
+	write(t, filepath.Join(e.repo, "small.txt"), "NEEDLE_ok\n")
+	run(t, e.repo, "add", "-A")
+	run(t, e.repo, "commit", "-qm", "seed")
+
+	var records []string
+	err := streamGit(ctx, e.repo, '\n', func(rec []byte) bool {
+		records = append(records, string(rec))
+		return true
+	}, "grep", "-n", "NEEDLE_", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 1 || !strings.Contains(records[0], "small.txt:1:NEEDLE_ok") {
+		t.Fatalf("expected only small.txt record without huge tail fragment, got %d records: %q", len(records), records)
+	}
+}

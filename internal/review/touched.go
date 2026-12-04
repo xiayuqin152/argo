@@ -56,7 +56,7 @@ func (s *Service) fixPoint(ctx context.Context, repo string, notes []Note) *sent
 		if !ok {
 			// Only what the snapshot holds: an ignored or oversized file
 			// is not in it and its threads get no mark.
-			if b, err := git(ctx, repo, "cat-file", "blob", sent+":"+n.Path); err == nil && len(b) <= maxFileBytes {
+			if b, err := gitLimited(ctx, repo, maxFileBytes, "cat-file", "blob", sent+":"+n.Path); err == nil && len(b) <= maxFileBytes {
 				lines = strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
 			}
 			files[n.Path] = lines

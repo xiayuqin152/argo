@@ -228,7 +228,7 @@ func fileLines(ctx context.Context, ws workspace.Workspace, repo, ref, path stri
 		if err != nil {
 			return nil, err
 		}
-		if b, err = git(ctx, repo, "cat-file", "blob", sha+":"+path); err != nil {
+		if b, err = gitLimited(ctx, repo, maxFileBytes, "cat-file", "blob", sha+":"+path); err != nil {
 			return nil, os.ErrNotExist
 		}
 	}

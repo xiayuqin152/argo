@@ -87,13 +87,12 @@ func (g *Gateway) pipeWarm(s *stream) {
 	s.rmu.Unlock()
 	if !hasBuffered {
 		s.Conn.SetReadDeadline(time.Now().Add(g.o.WarmIdle))
-		var b [1]byte
+		var b [4096]byte
 		for {
 			n, err := s.Conn.Read(b[:])
 			if n > 0 {
 				s.rmu.Lock()
-				s.firstByte = b[0]
-				s.hasFirst = true
+				s.firstBuf = append(s.firstBuf[:0], b[:n]...)
 				s.directRead.Store(false)
 				s.rmu.Unlock()
 				break
