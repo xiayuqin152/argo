@@ -597,19 +597,36 @@ final class AppUpdateCenter {
                                                     attributes: [.posixPermissions: 0o700])
             tempDir = dir
             let zip = dir.appendingPathComponent("Argo-update.zip")
+            final class PercentGate: @unchecked Sendable {
+                private let lock = NSLock()
+                private var lastBucket = -1
+                func shouldReport(written: Int64, total: Int64) -> Double? {
+                    let denom = max(total, 1)
+                    let pct = min(max(Double(written) / Double(denom), 0), 1)
+                    let bucket = Int((pct * 100).rounded())
+                    lock.lock()
+                    let report = bucket != lastBucket || written >= denom
+                    if report { lastBucket = bucket }
+                    lock.unlock()
+                    return report ? pct : nil
+                }
+            }
+            let gate = PercentGate()
             switch target {
             case .host(let endpoint):
                 try await AppUpdateClient.download(from: endpoint, manifest: manifest, to: zip) { [weak self] written, total in
+                    let total = total > 0 ? total : manifest.size
+                    guard let pct = gate.shouldReport(written: written, total: total) else { return }
                     Task { @MainActor in
-                        let total = total > 0 ? total : manifest.size
-                        self?.setProgress(Double(written) / Double(max(total, 1)))
+                        self?.setProgress(pct)
                     }
                 }
             case .github(let downloadURL):
                 try await AppUpdateGitHub.download(from: downloadURL, manifest: manifest, to: zip) { [weak self] written, total in
+                    let total = total > 0 ? total : manifest.size
+                    guard let pct = gate.shouldReport(written: written, total: total) else { return }
                     Task { @MainActor in
-                        let total = total > 0 ? total : manifest.size
-                        self?.setProgress(Double(written) / Double(max(total, 1)))
+                        self?.setProgress(pct)
                     }
                 }
             }

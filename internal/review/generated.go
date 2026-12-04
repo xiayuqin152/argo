@@ -1,15 +1,18 @@
 package review
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"io"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"loom/internal/gitx"
 )
@@ -155,27 +158,52 @@ func headerMarks(ctx context.Context, c Compare, files []File, idx []int) map[in
 	if len(asked) == 0 {
 		return out
 	}
-	blobs, err := gitx.Run(ctx, c.Repo, want.Bytes(), "cat-file", "--batch")
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, "git", "cat-file", "--batch")
+	cmd.Dir = c.Repo
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
+	cmd.Stdin = bytes.NewReader(want.Bytes())
+	cmd.WaitDelay = time.Second
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return out
 	}
-	// "<sha> blob <size>\n<content>\n" each
+	if err := cmd.Start(); err != nil {
+		return out
+	}
+	r := bufio.NewReaderSize(stdout, 64<<10)
+	var headBuf [generatedHead]byte
+	// "<sha> blob <size>\n<content>\n" each — stream only the 512-byte header
+	// prefix and discard the remainder so large changed files are never buffered.
 	for _, i := range asked {
-		nl := bytes.IndexByte(blobs, '\n')
-		if nl < 0 {
+		hdr, rerr := r.ReadString('\n')
+		if rerr != nil && len(hdr) == 0 {
 			break
 		}
-		f := strings.Fields(string(blobs[:nl]))
+		f := strings.Fields(hdr)
 		if len(f) != 3 {
 			break
 		}
-		n, err := strconv.Atoi(f[2])
-		if err != nil || nl+1+n > len(blobs) {
+		n, perr := strconv.Atoi(f[2])
+		if perr != nil || n < 0 {
 			break
 		}
-		body := blobs[nl+1 : nl+1+n]
-		out[i] = generatedMark.Match(body[:min(len(body), generatedHead)])
-		blobs = blobs[min(len(blobs), nl+2+n):]
+		headLen := min(n, generatedHead)
+		if headLen > 0 {
+			if _, rerr = io.ReadFull(r, headBuf[:headLen]); rerr != nil {
+				break
+			}
+			out[i] = generatedMark.Match(headBuf[:headLen])
+		}
+		if _, rerr = io.CopyN(io.Discard, r, int64(n-headLen)+1); rerr != nil {
+			break
+		}
 	}
+	_ = stdout.Close()
+	_ = cmd.Wait()
 	return out
 }

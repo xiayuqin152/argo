@@ -364,8 +364,7 @@ type stream struct {
 	rPooled      bool
 	rmu          sync.Mutex
 	directRead   atomic.Bool
-	firstByte    byte
-	hasFirst     bool
+	firstBuf     []byte
 	g            *Gateway
 	device       string
 	once         sync.Once
@@ -381,7 +380,7 @@ func (s *stream) releaseReaderLocked() {
 		}
 		s.r = nil
 	}
-	if !s.hasFirst {
+	if len(s.firstBuf) == 0 {
 		s.directRead.Store(true)
 	}
 }
@@ -397,18 +396,22 @@ func (s *stream) Read(p []byte) (int, error) {
 		return s.Conn.Read(p)
 	}
 	s.rmu.Lock()
-	if s.hasFirst {
+	if len(s.firstBuf) > 0 {
 		if len(p) == 0 {
 			s.rmu.Unlock()
 			return 0, nil
 		}
-		p[0] = s.firstByte
-		s.hasFirst = false
-		if s.r == nil {
-			s.directRead.Store(true)
+		n := copy(p, s.firstBuf)
+		if n >= len(s.firstBuf) {
+			s.firstBuf = nil
+			if s.r == nil {
+				s.directRead.Store(true)
+			}
+		} else {
+			s.firstBuf = s.firstBuf[n:]
 		}
 		s.rmu.Unlock()
-		return 1, nil
+		return n, nil
 	}
 	if s.r != nil {
 		if s.r.Buffered() > 0 {

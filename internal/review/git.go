@@ -10,10 +10,12 @@
 package review
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -58,6 +60,51 @@ const literalPaths = "--literal-pathspecs"
 
 func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	return gitx.Run(ctx, dir, nil, append([]string{literalPaths}, args...)...)
+}
+
+// gitLimited runs a read-only git command and reads at most maxBytes+1 bytes of
+// stdout, cancelling git immediately if the output exceeds maxBytes so huge
+// blobs never allocate hundreds of megabytes in memory before checking size.
+func gitLimited(ctx context.Context, dir string, maxBytes int64, args ...string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	fullArgs := append([]string{literalPaths}, args...)
+	cmd := exec.CommandContext(cmdCtx, "git", fullArgs...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
+	cmd.WaitDelay = time.Second
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	b, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes+1))
+	exceeded := int64(len(b)) > maxBytes
+	if exceeded {
+		_ = stdout.Close()
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	if exceeded {
+		return b, nil
+	}
+	if readErr != nil {
+		return nil, readErr
+	}
+	if waitErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, &gitx.Error{Args: fullArgs, Err: waitErr, Stderr: strings.TrimSpace(stderr.String())}
+	}
+	return b, nil
 }
 
 // gitEnv is git with env added (a private GIT_INDEX_FILE).
@@ -214,6 +261,7 @@ func streamGit(ctx context.Context, dir string, sep byte, fn func([]byte) bool, 
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", literalPaths}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
+	cmd.WaitDelay = time.Second
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.StdoutPipe()
@@ -223,37 +271,69 @@ func streamGit(ctx context.Context, dir string, sep byte, fn func([]byte) bool, 
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	buf := make([]byte, 0, 64<<10)
-	chunk := make([]byte, 32<<10)
+	const maxRecordBytes = 1 << 20
+	r := bufio.NewReaderSize(out, 64<<10)
+	var rec []byte
+	discarding := false
 	stopped := false
 	for !stopped {
-		n, rerr := out.Read(chunk)
-		buf = append(buf, chunk[:n]...)
-		for {
-			i := bytes.IndexByte(buf, sep)
-			if i < 0 {
+		frag, rerr := r.ReadSlice(sep)
+		if rerr == bufio.ErrBufferFull {
+			if !discarding {
+				if len(rec)+len(frag) > maxRecordBytes {
+					rec = rec[:0]
+					discarding = true
+				} else {
+					rec = append(rec, frag...)
+				}
+			}
+			continue
+		}
+		hasSep := len(frag) > 0 && frag[len(frag)-1] == sep
+		if hasSep {
+			frag = frag[:len(frag)-1]
+		}
+		if discarding {
+			if hasSep {
+				discarding = false
+			}
+			if rerr != nil {
 				break
 			}
-			if !fn(buf[:i]) {
+			continue
+		}
+		var full []byte
+		if len(rec) == 0 {
+			full = frag
+		} else {
+			if len(rec)+len(frag) > maxRecordBytes {
+				rec = rec[:0]
+				if rerr != nil {
+					break
+				}
+				continue
+			}
+			rec = append(rec, frag...)
+			full = rec
+		}
+		if len(full) > maxRecordBytes {
+			rec = rec[:0]
+		} else if hasSep || len(full) > 0 {
+			if !fn(full) {
 				stopped = true
 				break
 			}
-			buf = buf[i+1:]
+			rec = rec[:0]
 		}
 		if rerr != nil {
 			break
 		}
-		if len(buf) > 1<<20 { // one record over 1 MiB: drop it
-			buf = buf[:0]
-		}
 	}
 	if stopped {
+		_ = out.Close()
 		cancel()
-		cmd.Wait()
+		_ = cmd.Wait()
 		return nil
-	}
-	if len(buf) > 0 {
-		fn(buf)
 	}
 	if err := cmd.Wait(); err != nil {
 		var exit *exec.ExitError

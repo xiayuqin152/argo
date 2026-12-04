@@ -208,15 +208,32 @@ type fileState struct {
 	seenPrompts *promptSet `json:"-"`
 }
 
+const maxSeenPrompts = 128
+
 type promptSet struct {
-	seen map[string]bool
+	seen  map[string]bool
+	order []string
 }
 
 func (p *promptSet) clone() *promptSet {
 	if p == nil {
 		return nil
 	}
-	return &promptSet{seen: maps.Clone(p.seen)}
+	return &promptSet{seen: maps.Clone(p.seen), order: append([]string(nil), p.order...)}
+}
+
+func (p *promptSet) add(k string) {
+	if p.seen[k] {
+		return
+	}
+	p.seen[k] = true
+	p.order = append(p.order, k)
+	for len(p.order) > maxSeenPrompts {
+		old := p.order[0]
+		p.order[0] = ""
+		p.order = p.order[1:]
+		delete(p.seen, old)
+	}
 }
 
 type cacheFile struct {
@@ -1450,10 +1467,10 @@ func noteClaudeSessionPromptKeys(st *fileState, uuid, originMsgID string) bool {
 		st.seenPrompts = &promptSet{seen: map[string]bool{}}
 	}
 	if uuid != "" {
-		st.seenPrompts.seen[uuid] = true
+		st.seenPrompts.add(uuid)
 	}
 	if peerKey != "" {
-		st.seenPrompts.seen[peerKey] = true
+		st.seenPrompts.add(peerKey)
 	}
 	return true
 }
@@ -1971,7 +1988,7 @@ func noteClaudeSessionPrompt(st *fileState, o map[string]any) bool {
 		st.seenPrompts = &promptSet{seen: map[string]bool{}}
 	}
 	for _, k := range keys {
-		st.seenPrompts.seen[k] = true
+		st.seenPrompts.add(k)
 	}
 	return true
 }
