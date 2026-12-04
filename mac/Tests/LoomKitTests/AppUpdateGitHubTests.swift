@@ -407,6 +407,7 @@ private final class GitHubLoopbackServer: @unchecked Sendable {
     private let handle: (String, [String: String]) -> GitHubTestReply
 
     init(handle: @escaping (String, [String: String]) -> GitHubTestReply) throws {
+        signal(SIGPIPE, SIG_IGN)
         self.handle = handle
         #if canImport(Darwin)
         fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -453,6 +454,10 @@ private final class GitHubLoopbackServer: @unchecked Sendable {
                     if errno == EINTR || errno == ECONNABORTED { continue }
                     break
                 }
+                #if canImport(Darwin)
+                var noSigPipe: Int32 = 1
+                setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                #endif
                 lock.lock()
                 if stopped { lock.unlock(); close(client); break }
                 clients.insert(client)
