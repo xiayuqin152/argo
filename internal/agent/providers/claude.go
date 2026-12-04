@@ -1969,8 +1969,9 @@ func (f *claudeFile) applyUserOrAssistantWire(
 				}
 				noteEphemeralEnv(agent, call, claudeJoinNonEmpty("\n", claudeToolResultText(lazy), stdout), failed, stamp)
 			}
-			if s != nil {
-				if in := f.taskUpdates[callID]; in != nil && !failed && hasTUR && tur.Success {
+			if in, hasUpdate := f.taskUpdates[callID]; hasUpdate {
+				delete(f.taskUpdates, callID)
+				if s != nil && in != nil && !failed && hasTUR && tur.Success {
 					applyClaudeTaskTool(s, "TaskUpdate", in, stamp)
 				}
 			}
@@ -2942,10 +2943,12 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 				delete(f.ephemeralCalls, callID)
 				noteEphemeralEnv(agent, call, claudeJoinNonEmpty("\n", claudeToolResultText(c["content"]), claudeLazyStr(result["stdout"])), failed, stamp)
 			}
-			if s != nil {
+			tuID := str(c["tool_use_id"])
+			if in, hasUpdate := taskUpdates[tuID]; hasUpdate {
+				delete(taskUpdates, tuID)
 				bad, _ := c["is_error"].(bool)
 				success, _ := result["success"].(bool)
-				if in := taskUpdates[str(c["tool_use_id"])]; in != nil && !bad && success {
+				if s != nil && in != nil && !bad && success {
 					applyClaudeTaskTool(s, "TaskUpdate", in, stamp)
 				}
 			}

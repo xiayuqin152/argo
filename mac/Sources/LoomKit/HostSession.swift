@@ -684,6 +684,16 @@ public final class HostSessionCore {
         onChange?()
     }
 
+    /// Explicit user disconnect while the app stays open: clear local listener
+    /// state and tell the desktop router this remote host is offline.
+    public func disconnectedByUser() {
+        localPort = nil
+        token = nil
+        link = .unknown
+        state = .stopped
+        markOffline()
+    }
+
     private func markOffline() {
         registration = nil
         onRegistration?(.offline(hostID))

@@ -18,6 +18,7 @@ public final class ChannelStatsPump: @unchecked Sendable {
     private let destination: DispatchQueue
     private let compute: () -> Stats
     private var timer: DispatchSourceTimer?
+    private var lastDelivered: Stats?
     /// Called on `destination` with the latest value.
     public var deliver: (@Sendable (Stats) -> Void)?
 
@@ -34,9 +35,11 @@ public final class ChannelStatsPump: @unchecked Sendable {
 
     public func start() {
         guard timer == nil else { return }
+        lastDelivered = nil
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + interval, repeating: interval)
-        timer.setEventHandler { [weak self] in self?.publish() }
+        let leewayMs = max(1, min(250, Int((interval * 100).rounded())))
+        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(leewayMs))
+        timer.setEventHandler { [weak self] in self?.publishIfChanged() }
         timer.resume()
         self.timer = timer
     }
@@ -44,6 +47,15 @@ public final class ChannelStatsPump: @unchecked Sendable {
     public func stop() {
         timer?.cancel()
         timer = nil
+        lastDelivered = nil
+    }
+
+    private func publishIfChanged() {
+        guard let deliver else { return }
+        let stats = compute()
+        guard stats != lastDelivered else { return }
+        lastDelivered = stats
+        destination.async { deliver(stats) }
     }
 
     /// Computes now on the caller's queue and delivers asynchronously, so the
@@ -51,6 +63,7 @@ public final class ChannelStatsPump: @unchecked Sendable {
     public func publish() {
         guard let deliver else { return }
         let stats = compute()
+        lastDelivered = stats
         destination.async { deliver(stats) }
     }
 

@@ -62,4 +62,33 @@ final class ChannelStatsPumpTests: XCTestCase {
         data.sync { pump.start(); pump.stop() }
         wait(for: [delivered], timeout: 0.2)
     }
+
+    func testUnchangedPeriodicTicksDoNotRedeliverUntilStatsChange() {
+        let data = DispatchQueue(label: "pump.dedupe.data")
+        let destination = DispatchQueue(label: "pump.dedupe.destination")
+        var current: [MacCapChannelStats] = []
+        var deliveries: [[MacCapChannelStats]] = []
+        let first = expectation(description: "initial empty stats delivered once")
+        let changed = expectation(description: "changed non-empty stats delivered")
+
+        let pump = ChannelStatsPump(queue: data, interval: 0.015, destination: destination) { current }
+        pump.deliver = { stats in
+            deliveries.append(stats)
+            if deliveries.count == 1 { first.fulfill() }
+            if deliveries.count == 2 { changed.fulfill() }
+        }
+
+        data.sync { pump.start() }
+        wait(for: [first], timeout: 1)
+        // Let multiple periodic ticks run with unchanged [] stats.
+        Thread.sleep(forTimeInterval: 0.08)
+        destination.sync {}
+        XCTAssertEqual(deliveries.count, 1, "unchanged periodic ticks must not wake destination again")
+
+        data.sync { current = self.stats("ssh") }
+        wait(for: [changed], timeout: 1)
+        data.sync { pump.stop() }
+        XCTAssertEqual(deliveries.count, 2)
+        XCTAssertEqual(deliveries[1].first?.name, "ssh")
+    }
 }

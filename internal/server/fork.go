@@ -425,28 +425,114 @@ func handoffManifest(target model.Profile, cwd, ws string, leader bool) (model.M
 	return m, nil
 }
 
+type cachedForkTitle struct {
+	title string
+	stamp string
+}
+
+func forkSourceStamp(m model.Manifest) string {
+	var b strings.Builder
+	if dir, err := store.Dir(m.ID); err == nil {
+		for _, name := range []string{"manifest.json", "binding.json"} {
+			if info, err := os.Stat(filepath.Join(dir, name)); err == nil {
+				fmt.Fprintf(&b, "%s:%d/%d;", name, info.Size(), info.ModTime().UnixNano())
+			}
+		}
+	}
+	transcript := providers.RunTranscript(m)
+	if transcript == "" {
+		transcript = m.Transcript
+	}
+	if transcript != "" {
+		if info, err := os.Stat(transcript); err == nil {
+			fmt.Fprintf(&b, "t:%s:%d/%d;", transcript, info.Size(), info.ModTime().UnixNano())
+		}
+	}
+	return b.String()
+}
+
 // forkTitle names the source of a fork: its title as the sidebar shows it,
 // else its profile.
 func (h *agentHub) forkTitle(f *forkRef) {
+	h.forkTitleFor(f, "")
+}
+
+func (h *agentHub) forkTitleFor(f *forkRef, selfRun string) {
 	if f == nil || f.Title != "" {
 		return
 	}
-	e, err := h.load(f.Run)
+	if f.Run == "" {
+		f.Title = "已结束的 Agent"
+		return
+	}
+	m, err := store.Manifest(f.Run)
 	if err != nil {
 		f.Title = "已结束的 Agent"
 		return
 	}
-	defer e.mu.Unlock()
-	// FT130-04: the sidebar's title (manual rename, the CLI's /rename,
-	// native title, first prompt), not the first task's summary.
+	// FT130-04: manual rename wins immediately without reading any transcript.
+	if title := model.OneLine(m.Title); title != "" {
+		f.Title = title
+		return
+	}
+	if f.Run != selfRun {
+		h.mu.Lock()
+		live := h.runs[f.Run] != nil
+		h.mu.Unlock()
+		if live {
+			if e, lerr := h.load(f.Run); lerr == nil {
+				lead := model.Agent{}
+				if len(e.snap.Agents) > 0 {
+					lead = e.snap.Agents[0]
+				}
+				wsID := e.manifest.WorkspaceID
+				profName := e.manifest.Profile.Name
+				snap := e.snap
+				man := e.manifest
+				e.mu.Unlock()
+				f.Title = agentTitle(man, snap, lead, h.s.projectName(wsID))
+				if f.Title == "" {
+					f.Title = profName
+				}
+				return
+			}
+		}
+	}
+	// Closed source run (not in h.runs): resolve and cache by manifest +
+	// transcript stamp without inserting into h.runs where forget(keep) would
+	// evict and re-parse its entire transcript on every poll tick.
+	stamp := forkSourceStamp(m)
+	h.forkTitleMu.Lock()
+	if cached, ok := h.forkTitles[f.Run]; ok && cached.stamp == stamp && cached.title != "" {
+		f.Title = cached.title
+		h.forkTitleMu.Unlock()
+		return
+	}
+	h.forkTitleMu.Unlock()
+
+	var loader providers.Loader
+	snap := (*wholeLoad.Load())(&loader, m)
 	lead := model.Agent{}
-	if len(e.snap.Agents) > 0 {
-		lead = e.snap.Agents[0]
+	if len(snap.Agents) > 0 {
+		lead = snap.Agents[0]
 	}
-	f.Title = agentTitle(e.manifest, e.snap, lead, h.s.projectName(e.manifest.WorkspaceID))
-	if f.Title == "" {
-		f.Title = e.manifest.Profile.Name
+	title := agentTitle(m, snap, lead, h.s.projectName(m.WorkspaceID))
+	if title == "" {
+		title = m.Profile.Name
 	}
+	if title == "" {
+		title = "已结束的 Agent"
+	}
+	h.forkTitleMu.Lock()
+	if h.forkTitles == nil {
+		h.forkTitles = map[string]cachedForkTitle{}
+	}
+	if len(h.forkTitles) >= 512 {
+		clear(h.forkTitles)
+	}
+	h.forkTitles[f.Run] = cachedForkTitle{title: title, stamp: stamp}
+	h.forkTitleMu.Unlock()
+	f.Title = title
 }
 
 // handoffSource gathers what the handoff text says about the source agent.

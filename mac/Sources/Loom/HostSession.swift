@@ -1368,6 +1368,17 @@ final class HostSession {
         core.shutdown()
     }
 
+    /// Explicit user disconnect (e.g. Local Ports「断开该远程」): stop the
+    /// session, mark its desktop router registration offline, and publish the
+    /// link change to AttentionCenter, MacCapCenter, and the page.
+    func disconnectByUser() {
+        stopped = true
+        disconnect()
+        domainCleanup.stop()
+        core.disconnectedByUser()
+        pushConnection()
+    }
+
     /// The saved host was removed: send `unregister` before dropping it.
     func remove() {
         stopped = true

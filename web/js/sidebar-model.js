@@ -68,7 +68,7 @@ const workflowActive = (a) => runningWorkflows(a?.workflows).length > 0;
 // stays explicit.
 export function agentDisplayStatus(a) {
   const own = uiStatus(a);
-  if (own === 'waiting' || childWaiting(a) || asking(a)) return 'waiting';
+  if (own === 'waiting' || childWaiting(a)) return 'waiting';
   if (own === 'error') return 'error';
   if (own === 'working' || childActive(a) || workflowActive(a)) return 'working';
   if (a?.state === 'unknown') return 'unknown';

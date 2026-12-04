@@ -142,18 +142,13 @@ public struct HostResourceSnapshot: Codable, Sendable, Equatable {
         guard let url = URL(string: "http://127.0.0.1:\(port)/api/host/resources") else { return nil }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let once = Once<(Data, URLResponse)?>()
-        let data: (Data, URLResponse)? = await withCheckedContinuation { continuation in
-            let task = Health.session.dataTask(with: request) { data, response, _ in
-                once.resume(continuation, data.flatMap { d in response.map { (d, $0) } })
-            }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                once.resume(continuation, nil)
-                task.cancel()
-            }
-            task.resume()
-        }
-        guard let (body, response) = data, (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        let outcome = await Health.fetchLoopback(
+            request: request,
+            timeout: timeout,
+            timeoutFailure: Health.Failure(reason: "timeout"),
+            mapError: { _ in Health.Failure(reason: "failed") }
+        )
+        guard case .success(let (body, response)) = outcome, (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return try? JSONDecoder().decode(HostResourceSnapshot.self, from: body)
     }
 }
@@ -186,18 +181,13 @@ public enum HostMetrics {
         guard let url = components.url else { return nil }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let once = Once<(Data, URLResponse)?>()
-        let data: (Data, URLResponse)? = await withCheckedContinuation { continuation in
-            let task = Health.session.dataTask(with: request) { data, response, _ in
-                once.resume(continuation, data.flatMap { d in response.map { (d, $0) } })
-            }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                once.resume(continuation, nil)
-                task.cancel()
-            }
-            task.resume()
-        }
-        guard let (body, response) = data, (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        let outcome = await Health.fetchLoopback(
+            request: request,
+            timeout: timeout,
+            timeoutFailure: Health.Failure(reason: "timeout"),
+            mapError: { _ in Health.Failure(reason: "failed") }
+        )
+        guard case .success(let (body, response)) = outcome, (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return objectJSON(body)
     }
 

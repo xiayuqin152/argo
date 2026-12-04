@@ -460,10 +460,10 @@ type unmanagedTracker struct {
 }
 
 func (tr *unmanagedTracker) observe(h *agentHub, list []ptyd.Info, now time.Time) {
-	tr.observeWith(h, list, now, nil)
+	tr.observeWith(h, list, now, nil, nil)
 }
 
-func (tr *unmanagedTracker) observeWith(h *agentHub, list []ptyd.Info, now time.Time, polled map[string]*terminalUnmanaged) {
+func (tr *unmanagedTracker) observeWith(h *agentHub, list []ptyd.Info, now time.Time, polled map[string]*terminalUnmanaged, procScan *manualRunTitles) {
 	throttle := min(time.Second, h.s.timing.PollEvery)
 	if throttle <= 0 {
 		throttle = time.Second
@@ -483,7 +483,10 @@ func (tr *unmanagedTracker) observeWith(h *agentHub, list []ptyd.Info, now time.
 		tr.pending = map[string]string{}
 	}
 	var matcher *externalWorkspaceMatcher
-	var procScan manualRunTitles
+	var localProcScan manualRunTitles
+	if procScan == nil {
+		procScan = &localProcScan
+	}
 	seen := map[string]bool{}
 	changed := map[string]string{}
 	for _, info := range list {
@@ -587,9 +590,11 @@ func (h *agentHub) poll(stop chan struct{}) {
 	for {
 		list, pid, err := h.s.PTY.ListWithPID()
 		if err == nil {
+			var procScan manualRunTitles
+			fg := procScan.foregroundReader()
 			var polled map[string]*terminalUnmanaged
 			if h.s.continues != nil {
-				polled = h.s.continues.observeLocalTerminalErrors(list)
+				polled = h.s.continues.observeLocalTerminalErrorsWith(list, fg)
 			}
 			if ptyPID != 0 && pid != ptyPID {
 				// Take the final state from the old PTY's last successful
@@ -639,7 +644,7 @@ func (h *agentHub) poll(stop chan struct{}) {
 						h.publish(agentEvent{WS: info.WS, Terminal: info.ID, TerminalState: true})
 						h.s.agentTerminalEnded(info, false)
 					}
-					if h.s.releasedShellHasUnmanagedCLI(info) {
+					if h.s.releasedShellHasUnmanagedCLIWith(info, fg) {
 						continue
 					}
 				} else {
@@ -736,7 +741,7 @@ func (h *agentHub) poll(stop chan struct{}) {
 				// A stale pass would forget the Agents the gone ptyd ended.
 				h.s.ends.observePTYD(pid, alive, time.Now())
 			}
-			unmanaged.observeWith(h, list, time.Now(), polled)
+			unmanaged.observeWith(h, list, time.Now(), polled, &procScan)
 		}
 		select {
 		case <-stop:

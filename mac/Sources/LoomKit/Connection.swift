@@ -24,7 +24,7 @@ public enum Health {
 
     /// A URL session that never goes through a proxy (the tunnel is on
     /// loopback) and keeps no cookies or cache.
-    static let session: URLSession = {
+    public static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
         config.httpCookieStorage = nil
@@ -66,22 +66,8 @@ public enum Health {
         // A hard deadline: timeoutInterval is an idle timeout, and a stalled
         // reply must count as a failed probe after `timeout` seconds.
         let timeoutReason = "\(Int(timeout.rounded(.up))) 秒内没有回应"
-        let once = Once<Result<(Data, URLResponse), Failure>>()
-        let outcome: Result<(Data, URLResponse), Failure> = await withCheckedContinuation { continuation in
-            let task = session.dataTask(with: request) { data, response, error in
-                if let data, let response {
-                    once.resume(continuation, .success((data, response)))
-                } else if (error as? URLError)?.code == .timedOut || (error as NSError?)?.code == NSURLErrorTimedOut {
-                    once.resume(continuation, .failure(Failure(reason: timeoutReason)))
-                } else {
-                    once.resume(continuation, .failure(Failure(reason: describe(error))))
-                }
-            }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                once.resume(continuation, .failure(Failure(reason: timeoutReason)))
-                task.cancel()
-            }
-            task.resume()
+        let outcome = await fetchLoopback(request: request, timeout: timeout, timeoutFailure: Failure(reason: timeoutReason)) { error in
+            Failure(reason: describe(error))
         }
         let body: Data, response: URLResponse
         switch outcome {
@@ -94,6 +80,42 @@ public enum Health {
         }
         let ms = Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
         return .success(((try? JSONDecoder().decode(Info.self, from: body)) ?? Info(), ms))
+    }
+
+    /// Runs one loopback GET with a cancellable hard deadline so completed
+    /// probes cancel their timeout work item immediately and Swift Task
+    /// cancellation aborts the underlying URLSessionDataTask at once.
+    static func fetchLoopback<Failure: Error & Sendable>(
+        request: URLRequest,
+        timeout: TimeInterval,
+        timeoutFailure: Failure,
+        mapError: @escaping @Sendable (Error?) -> Failure
+    ) async -> Result<(Data, URLResponse), Failure> {
+        let once = Once<Result<(Data, URLResponse), Failure>>()
+        let cancelBox = LoopbackCancelBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let timeoutWork = DispatchWorkItem {
+                    once.resume(continuation, .failure(timeoutFailure))
+                    cancelBox.cancelTask()
+                }
+                let task = session.dataTask(with: request) { data, response, error in
+                    timeoutWork.cancel()
+                    if let data, let response {
+                        once.resume(continuation, .success((data, response)))
+                    } else if (error as? URLError)?.code == .timedOut || (error as NSError?)?.code == NSURLErrorTimedOut {
+                        once.resume(continuation, .failure(timeoutFailure))
+                    } else {
+                        once.resume(continuation, .failure(mapError(error)))
+                    }
+                }
+                cancelBox.install(task: task, timeout: timeoutWork)
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
+                task.resume()
+            }
+        } onCancel: {
+            cancelBox.cancelAll()
+        }
     }
 
     private static func describe(_ error: Error?) -> String {
@@ -143,6 +165,50 @@ final class Once<T>: @unchecked Sendable {
         done = true
         lock.unlock()
         if first { c.resume(returning: value) }
+    }
+}
+
+/// Thread-safe handle letting task cancellation or deadline expiry cancel an
+/// in-flight loopback URLSessionDataTask and its timeout work item.
+final class LoopbackCancelBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var task: URLSessionDataTask?
+    private var timeout: DispatchWorkItem?
+
+    func install(task: URLSessionDataTask, timeout: DispatchWorkItem) {
+        lock.lock()
+        let alreadyCancelled = cancelled
+        if !alreadyCancelled {
+            self.task = task
+            self.timeout = timeout
+        }
+        lock.unlock()
+        if alreadyCancelled {
+            timeout.cancel()
+            task.cancel()
+        }
+    }
+
+    func cancelTask() {
+        lock.lock()
+        let t = task
+        task = nil
+        timeout = nil
+        lock.unlock()
+        t?.cancel()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        cancelled = true
+        let t = task
+        let w = timeout
+        task = nil
+        timeout = nil
+        lock.unlock()
+        w?.cancel()
+        t?.cancel()
     }
 }
 

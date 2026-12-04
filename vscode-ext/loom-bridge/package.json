@@ -52,9 +52,32 @@
       "extensions.ignoreRecommendations": true,
       "files.watcherExclude": {
         "**/.git/objects/**": true,
+        "**/.git/subtree-cache/**": true,
+        "**/.hg/store/**": true,
         "**/node_modules/**": true,
         "**/bazel-*/**": true,
-        "**/build/**": true
+        "**/build/**": true,
+        "**/.build/**": true,
+        "**/.build-*/**": true,
+        "**/target/**": true,
+        "**/dist/**": true,
+        "**/DerivedData/**": true,
+        "**/.venv/**": true,
+        "**/venv/**": true,
+        "**/__pycache__/**": true,
+        "**/.pytest_cache/**": true,
+        "**/.mypy_cache/**": true,
+        "**/.ruff_cache/**": true,
+        "**/.next/**": true,
+        "**/.nuxt/**": true,
+        "**/.turbo/**": true,
+        "**/.cache/**": true,
+        "**/.go-cache/**": true,
+        "**/.tmp/**": true,
+        "**/.claude/projects/**": true,
+        "**/.claude/shell-snapshots/**": true,
+        "**/.codex/sessions/**": true,
+        "repos/*/worktrees/**": true
       }
     },
     "configuration": {

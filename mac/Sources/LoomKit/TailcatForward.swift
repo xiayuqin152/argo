@@ -71,6 +71,7 @@ public final class TailcatForward: @unchecked Sendable {
         }
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil }
             self?.queue.async { [weak self] in self?.receive(data, child: p) }
         }
         do {
@@ -101,6 +102,7 @@ public final class TailcatForward: @unchecked Sendable {
             }
             let r = Ready(port: port, path: event.path)
             ready = true; buffer = Data(); timeout?.cancel(); timeout = nil
+            output?.fileHandleForReading.readabilityHandler = nil
             let callback = completion; completion = nil
             callback?(.success(r))
         } else if data.isEmpty { fail("Tailcat helper 在就绪前退出，请重试") }

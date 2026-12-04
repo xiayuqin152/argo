@@ -378,3 +378,101 @@ func TestHandoffManifestRecordsTheCurrentLeadPrompt(t *testing.T) {
 		})
 	}
 }
+
+func TestClosedForkSourceCachesTitleWithoutEvictionReparseAndSelfForkSafe(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	a, _ := e.repos()
+	ws := e.workspace(a)
+
+	closedID := store.NewID()
+	closedMan := model.Manifest{
+		Version:     1,
+		ID:          closedID,
+		Created:     time.Now().UTC(),
+		CWD:         a,
+		WorkspaceID: ws,
+		Profile:     model.Profile{Name: "Claude", Engine: "claude", Command: "claude"},
+		LaunchID:    store.UUID(),
+	}
+	if err := store.Create(closedMan); err != nil {
+		t.Fatal(err)
+	}
+
+	loads := 0
+	prev := wholeLoad.Load()
+	custom := func(l *providers.Loader, m model.Manifest) model.Snapshot {
+		if m.ID == closedID {
+			loads++
+			return model.Snapshot{Title: "缓存父会话标题", Agents: []model.Agent{{ID: "lead", Task: "缓存父会话标题"}}}
+		}
+		return (*prev)(l, m)
+	}
+	wholeLoad.Store(&custom)
+	t.Cleanup(func() { wholeLoad.Store(prev) })
+
+	for i := 0; i < 4; i++ {
+		ref := &forkRef{Run: closedID}
+		e.s.agents.forkTitleFor(ref, "child-run")
+		if ref.Title != "缓存父会话标题" {
+			t.Fatalf("iter %d: got title %q", i, ref.Title)
+		}
+		e.s.agents.forget(map[string]bool{})
+	}
+	if loads != 1 {
+		t.Fatalf("closed fork source loaded %d times across forget cycles, want 1", loads)
+	}
+
+	// Self-referential ForkRunID must never deadlock.
+	selfRef := &forkRef{Run: closedID}
+	e.s.agents.forkTitleFor(selfRef, closedID)
+	if selfRef.Title != "缓存父会话标题" {
+		t.Fatalf("self fork title = %q", selfRef.Title)
+	}
+}
+
+func TestHandOffAndSetNotifyPreserveConcurrentManifestUpdates(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	fakeAgent(t, e)
+	a, _ := e.repos()
+	ws := e.workspace(a)
+	var src terminalView
+	e.api(http.MethodPost, "/api/agents", map[string]any{"ws": ws, "cwd": a, "profile": "Fake CC"}, &src)
+	run := src.Agent.Run
+
+	// Ensure the hub caches an older manifest copy in memory, then update LaunchID on disk.
+	if _, err := e.s.agents.entry(run); err != nil {
+		t.Fatal(err)
+	}
+	updatedLaunch := store.UUID()
+	cur, err := store.Manifest(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur.LaunchID = updatedLaunch
+	if err := store.Write(run, "manifest.json", cur); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.s.agents.handOff(run, &model.HandOff{Run: "child-run", At: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.agents.setNotify(run, "all"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Manifest(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LaunchID != updatedLaunch {
+		t.Fatalf("handOff/setNotify clobbered disk LaunchID: got %q, want %q", got.LaunchID, updatedLaunch)
+	}
+	if got.HandedTo == nil || got.HandedTo.Run != "child-run" || got.Notify != "all" {
+		t.Fatalf("handOff/setNotify fields missing: %+v", got)
+	}
+}

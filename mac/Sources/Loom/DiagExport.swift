@@ -70,7 +70,7 @@ final class DiagExportCenter: ObservableObject {
                 guard let local else { throw LoomError.message("本地 Argo 没有在运行") }
                 var request = URLRequest(url: URL(string: "http://127.0.0.1:\(local.port)\(path)")!, timeoutInterval: 90)
                 request.setValue("Bearer \(local.token)", forHTTPHeaderField: "Authorization")
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let (data, response) = try await Health.session.data(for: request)
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                 guard code == 200 else { throw DiagBundle.failure(code: code, body: data) }
                 return DiagHostPart(name: host.displayName, result: .success(data))

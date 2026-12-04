@@ -665,7 +665,6 @@ export function render() {
   count('render.sidebar');
   if (renaming?.composing || renaming?.cancelOnBlur) { renameRenderPending = true; return; }
   renameRenderPending = false;
-  const savedScroll = captureTreeScroll(treeEl);
   const active = document.activeElement;
   const renameFocus = active?.matches('.ws-rename') ? { id: active.dataset.renameWs, start: active.selectionStart, end: active.selectionEnd } : null;
   const hadFocus = treeEl.contains(document.activeElement);
@@ -717,6 +716,15 @@ export function render() {
   if (needle && !rs.length) out.push(h('div.sb-empty', '没有匹配的项目、工作区或 Agent'));
   const keep = rs.find((r) => r.dataset.id === focusKey) || rs.find((r) => r.getAttribute('aria-selected') === 'true') || rs[0];
   for (const r of rs) r.tabIndex = r === keep ? 0 : -1;
+  // Skip captureTreeScroll / restoreTreeScroll layout reads when every top-level
+  // node is already in place with no pending card/child updates (100% cache hit).
+  const treeUnchanged = out.length === treeEl.childNodes.length && out.every((node, i) => {
+    if (node._sidebarChildren) return false;
+    const card = node.dataset?.wsCard && cards.get(`${node.dataset.wsCardHost}|${node.dataset.wsCard}`);
+    if (card && card !== node) return false;
+    return (card || node) === treeEl.childNodes[i];
+  });
+  const savedScroll = treeUnchanged ? null : captureTreeScroll(treeEl);
   // Cache the nodes that are in the tree now: a row equal to the one shown
   // keeps the shown element, not the one just built.
   const stable = out.map((node) => {
@@ -753,7 +761,7 @@ export function render() {
     // back to an off-screen focused row when the user has scrolled elsewhere.
     (findFocusTarget(innerFocus, treeEl) || keep)?.focus({ preventScroll: true });
   }
-  restoreTreeScroll(savedScroll);
+  if (!treeUnchanged) restoreTreeScroll(savedScroll);
   if (renaming) renaming.rendering = false;
 }
 // A remote host that is not up, whose projects could not be read, or that has
@@ -1892,9 +1900,10 @@ export async function openDirectories(ws, { retired = false } = {}) {
   // under it: the list follows, it does not keep the task as it was.
   const offUpdated = bus.on('workspace-updated', () => { ws = app.workspaces.find((w) => w.id === ws.id) || ws; paint(); });
   const offNotes = bus.on('self-notes', paint); // a task note's mark (FT44-04)
+  const offPrecheck = bus.on('precheck-changed', paint);
   try {
     await modal({ title: `选择工作目录 · ${ws.name}`, body, buttons: [{ label: '关闭', value: null }], init: (c) => { ctl = c; } });
-  } finally { unbindDirIme?.(); offUpdated(); offNotes(); }
+  } finally { unbindDirIme?.(); offUpdated(); offNotes(); offPrecheck(); }
 }
 
 // Persist one workspace's focused Project directories. Other workspaces keep

@@ -56,16 +56,16 @@ public enum ConfigTransfer {
         guard let url = URL(string: "http://127.0.0.1:\(port)/api/config/export") else { return (nil, "地址无效") }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let once = Once<(Data, URLResponse)?>()
-        let reply: (Data, URLResponse)? = await withCheckedContinuation { continuation in
-            let task = Health.session.dataTask(with: request) { data, response, _ in
-                once.resume(continuation, data.flatMap { d in response.map { (d, $0) } })
-            }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                once.resume(continuation, nil)
-                task.cancel()
-            }
-            task.resume()
+        let outcome = await Health.fetchLoopback(
+            request: request,
+            timeout: timeout,
+            timeoutFailure: Health.Failure(reason: "timeout"),
+            mapError: { _ in Health.Failure(reason: "failed") }
+        )
+        let reply: (Data, URLResponse)?
+        switch outcome {
+        case .success(let pair): reply = pair
+        case .failure: reply = nil
         }
         return decode(reply.map { ($0.0, ($0.1 as? HTTPURLResponse)?.statusCode ?? 0) })
     }

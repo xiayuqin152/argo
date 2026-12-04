@@ -393,6 +393,7 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 	state.tasks.detail, state.tasks.ctx = member, ctx
 	defer func() { state.tasks.detail, state.tasks.ctx = "", nil }()
 	state.keep, state.rebuild = keep, false
+	state.hooks.compactOnly = true
 	for _, task := range state.tasks.tasks {
 		task.metaRead = false
 	}

@@ -250,16 +250,84 @@ func (b budgetReader) Read(p []byte) (int, error) {
 }
 
 type searchState struct {
-	ctx        context.Context
-	ws         workspace.Workspace
-	root       workspace.Resolved
-	needle     string
-	mode       string
-	maxItems   int
-	maxVisited int
-	out        explorerResult
-	visited    int
-	bytesRead  int64
+	ctx          context.Context
+	ws           workspace.Workspace
+	root         workspace.Resolved
+	needle       string
+	needleBytes  []byte
+	asciiNeedle  bool
+	mode         string
+	maxItems     int
+	maxVisited   int
+	out          explorerResult
+	visited      int
+	bytesRead    int64
+	reader       *bufio.Reader
+	scanBuf      []byte
+	lowerScratch []byte
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIBytes(b []byte) bool {
+	for _, c := range b {
+		if c >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// extractSearchSnippet slices up to 300 runes of text starting up to 120 runes
+// before the byte offset `at` inside `folded` (`strings.ToLower(text)`), without
+// converting a multi-megabyte line to `[]rune` or panicking when case-folding
+// changes UTF-8 byte or rune lengths (e.g. U+0130 `İ` -> `i̇`).
+func extractSearchSnippet(text string, at int) string {
+	const (
+		beforeRunes = 120
+		windowRunes = 300
+	)
+	var ring [beforeRunes]int // byte start offsets in text of recent runes
+	seen := 0
+	foldedOff := 0
+	matchByte := len(text)
+	for bytePos, r := range text {
+		if foldedOff >= at {
+			matchByte = bytePos
+			break
+		}
+		ring[seen%beforeRunes] = bytePos
+		seen++
+		if r < 0x80 {
+			foldedOff++
+		} else {
+			foldedOff += len(strings.ToLower(string(r)))
+		}
+	}
+	startByte := matchByte
+	if seen > 0 {
+		if seen <= beforeRunes {
+			startByte = ring[0]
+		} else {
+			startByte = ring[seen%beforeRunes]
+		}
+	}
+	endByte := startByte
+	for count := 0; count < windowRunes && endByte < len(text); count++ {
+		_, width := utf8.DecodeRuneInString(text[endByte:])
+		if width <= 0 {
+			break
+		}
+		endByte += width
+	}
+	return text[startByte:endByte]
 }
 
 // stop reports whether the search must end at the next checkpoint.
@@ -292,15 +360,18 @@ func searchWorkspaceFilesCapped(ctx context.Context, ws workspace.Workspace, roo
 			return out, nil
 		}
 	}
+	foldedQuery := strings.ToLower(query)
 	st := searchState{
-		ctx:        ctx,
-		ws:         ws,
-		root:       root,
-		needle:     strings.ToLower(query),
-		mode:       mode,
-		maxItems:   maxItems,
-		maxVisited: maxVisited,
-		out:        explorerResult{Items: []explorerEntry{}},
+		ctx:         ctx,
+		ws:          ws,
+		root:        root,
+		needle:      foldedQuery,
+		needleBytes: []byte(foldedQuery),
+		asciiNeedle: isASCIIString(foldedQuery),
+		mode:        mode,
+		maxItems:    maxItems,
+		maxVisited:  maxVisited,
+		out:         explorerResult{Items: []explorerEntry{}},
 	}
 	err := st.walk(root.Real)
 	if err != nil {
@@ -598,7 +669,13 @@ func (st *searchState) searchFile(root, p string, d fs.DirEntry) error {
 		limit = remaining
 	}
 	const binaryProbeBytes = 8192
-	reader := bufio.NewReaderSize(budgetReader{r: io.LimitReader(f, limit), used: &st.bytesRead}, binaryProbeBytes)
+	limited := budgetReader{r: io.LimitReader(f, limit), used: &st.bytesRead}
+	if st.reader == nil {
+		st.reader = bufio.NewReaderSize(limited, binaryProbeBytes)
+	} else {
+		st.reader.Reset(limited)
+	}
+	reader := st.reader
 	// NUL marks binary input before any content is returned.
 	head, _ := reader.Peek(binaryProbeBytes)
 	if bytes.IndexByte(head, 0) >= 0 {
@@ -611,7 +688,10 @@ func (st *searchState) searchFile(root, p string, d fs.DirEntry) error {
 	// One byte beyond the per-file limit leaves the scanner room to observe
 	// EOF for a final line that fills the file exactly; at 2 MiB it otherwise
 	// reports "token too long" and drops the match.
-	scan.Buffer(make([]byte, 4096), searchMaxFileSize+1)
+	if st.scanBuf == nil {
+		st.scanBuf = make([]byte, 4096)
+	}
+	scan.Buffer(st.scanBuf, searchMaxFileSize+1)
 	line := 0
 	hits := 0
 	for scan.Scan() {
@@ -620,18 +700,43 @@ func (st *searchState) searchFile(root, p string, d fs.DirEntry) error {
 			return nil
 		}
 		line++
-		text := scan.Text()
-		folded := strings.ToLower(text)
-		if strings.Contains(folded, st.needle) {
-			runes := []rune(text)
-			at := strings.Index(folded, st.needle)
-			start := max(0, utf8.RuneCountInString(folded[:at])-120)
-			st.out.Items = append(st.out.Items, explorerEntry{Name: d.Name(), Path: path, Line: line, Text: string(runes[start:min(len(runes), start+300)])})
-			hits++
-			if len(st.out.Items) >= searchMaxHits || hits >= searchMaxFileHits {
-				st.out.Truncated = true
-				break
+		raw := scan.Bytes()
+		if isASCIIBytes(raw) {
+			if !st.asciiNeedle {
+				continue
 			}
+			if cap(st.lowerScratch) < len(raw) {
+				st.lowerScratch = make([]byte, len(raw))
+			} else {
+				st.lowerScratch = st.lowerScratch[:len(raw)]
+			}
+			for i, c := range raw {
+				if c >= 'A' && c <= 'Z' {
+					st.lowerScratch[i] = c | 0x20
+				} else {
+					st.lowerScratch[i] = c
+				}
+			}
+			at := bytes.Index(st.lowerScratch, st.needleBytes)
+			if at < 0 {
+				continue
+			}
+			start := max(0, at-120)
+			end := min(len(raw), start+300)
+			st.out.Items = append(st.out.Items, explorerEntry{Name: d.Name(), Path: path, Line: line, Text: string(raw[start:end])})
+		} else {
+			text := string(raw)
+			folded := strings.ToLower(text)
+			at := strings.Index(folded, st.needle)
+			if at < 0 {
+				continue
+			}
+			st.out.Items = append(st.out.Items, explorerEntry{Name: d.Name(), Path: path, Line: line, Text: extractSearchSnippet(text, at)})
+		}
+		hits++
+		if len(st.out.Items) >= searchMaxHits || hits >= searchMaxFileHits {
+			st.out.Truncated = true
+			break
 		}
 	}
 	if scan.Err() != nil {

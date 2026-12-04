@@ -812,7 +812,7 @@ final class AppUpdateCenter {
     /// loomd: remote from the session's hello against the package's loomd,
     /// local from the loomd this app carries.
     private func agentHosts(next: LoomdVersion?) -> [AppUpdateAgentHost] {
-        let current = RemoteBundle(resources: Bundle.main.resourceURL)?.manifest.loomd
+        let current = RemoteBundle.main?.manifest.loomd
         return HostStore.shared.hosts.map { host in
             let attention = AttentionCenter.shared.hosts[host.id]
             let agents = attention?.online == true ? attention?.snapshot?.agents?.map(AppUpdateAgent.init) : nil

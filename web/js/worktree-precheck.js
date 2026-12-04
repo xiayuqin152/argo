@@ -14,6 +14,7 @@ import { sameFileBadge, mergeBadge, warningsFor } from './worktree-precheck-mode
 // server itself caches merge-tree answers by commit pair.
 const cache = new Map();
 const inflight = new Map();
+const pending = new Set();
 const debouncers = new Map();
 
 function index(result) {
@@ -35,9 +36,10 @@ export function refreshPrecheck(projectId = app.ws?.projectId) {
   if (!projectId || !hostFocused(activeHostID())) return;
   const hostID = activeHostID();
   const key = hostID + '\x00' + projectId;
-  if (inflight.has(key)) return;
+  if (inflight.has(key)) { pending.add(key); return; }
   clearTimeout(debouncers.get(key));
   debouncers.set(key, setTimeout(async () => {
+    debouncers.delete(key);
     inflight.set(key, true);
     try {
       const result = await apiFor(hostID).worktreePrecheck(projectId);
@@ -51,6 +53,7 @@ export function refreshPrecheck(projectId = app.ws?.projectId) {
       // shows the same failure explicitly.
     } finally {
       inflight.delete(key);
+      if (pending.delete(key) && hostFocused(hostID)) refreshPrecheck(projectId);
     }
   }, 400));
 }
@@ -104,3 +107,15 @@ bus.on('workspace-lists', () => refreshPrecheck());
 // main.js turns them into this bus event.
 bus.on('worktrees-changed', () => refreshPrecheck());
 bus.on('workspace', () => refreshPrecheck());
+bus.on('hosts-removed', (ids) => {
+  for (const id of ids || []) {
+    cache.delete(id);
+    for (const key of [...debouncers.keys()]) {
+      if (key.startsWith(id + '\x00')) {
+        clearTimeout(debouncers.get(key));
+        debouncers.delete(key);
+        pending.delete(key);
+      }
+    }
+  }
+});
