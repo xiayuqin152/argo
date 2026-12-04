@@ -1230,6 +1230,7 @@ final class BrowserAutomation {
         var boxes: [[String: Any]] = []
         var seen = Set<String>()
         var hidFixed = false
+        var scrolledDuringCapture = false
         var failure: Error?
         do {
             for row in 0..<rows {
@@ -1248,6 +1249,7 @@ final class BrowserAutomation {
                                        height: min(sliceH, region.maxY - (region.minY + CGFloat(row) * sliceH)))
                     let scroll: CGPoint
                     if mutatingCapture || slice.minX != original.x || slice.minY != original.y {
+                        scrolledDuringCapture = true
                         scroll = try await scrollTo(view, x: slice.minX, y: slice.minY)
                     } else {
                         // Viewport-only read: do not mutate scroll just to take it.
@@ -1284,7 +1286,7 @@ final class BrowserAutomation {
         // styles this capture hid. It never enables navigation/input after a
         // revoke and must run even if the permission gate is now failing.
         if hidFixed { await restoreFixed(view) }
-        if tabs.catalog.tab(view.tabID)?.takeover != true {
+        if scrolledDuringCapture, tabs.catalog.tab(view.tabID)?.takeover != true {
             _ = try? await scrollTo(view, x: original.x, y: original.y)
         }
         if let failure { throw failure }
@@ -1410,7 +1412,12 @@ final class BrowserAutomation {
         try check(view)
         let js = """
         window.scrollTo({left: x, top: y, behavior: 'instant'});
-        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        await new Promise(r => {
+          let done = false;
+          const finish = () => { if (!done) { done = true; r(); } };
+          setTimeout(finish, 50);
+          requestAnimationFrame(() => requestAnimationFrame(finish));
+        });
         return {x: window.scrollX, y: window.scrollY};
         """
         let out: [String: Any]?

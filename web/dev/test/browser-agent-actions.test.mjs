@@ -187,3 +187,36 @@ test('action cues: actionable names its target; cueOf/cueFocused give box and na
   await page.evaluate('document.activeElement.blur()');
   assert.equal(await page.agent('cueFocused'), null);
 });
+
+test('occluded / display-asleep IntersectionObserver stall falls back to geometric intersection without timing out', async () => {
+  await page.evaluate(`
+    window.__realIO = window.IntersectionObserver;
+    window.IntersectionObserver = class {
+      observe() {}
+      disconnect() {}
+    };
+    const wrap = document.createElement('div');
+    wrap.id = 'occluded-clip-wrap';
+    wrap.style.cssText = 'width:1px;height:1px;overflow:hidden;position:relative;';
+    const fixedBtn = document.createElement('button');
+    fixedBtn.id = 'occluded-fixed-btn';
+    fixedBtn.textContent = '锁屏悬浮按钮';
+    fixedBtn.style.cssText = 'position:fixed;left:24px;top:24px;width:120px;height:36px;z-index:9999;';
+    wrap.appendChild(fixedBtn);
+    document.body.appendChild(wrap);
+  `);
+  try {
+    const s = await page.snapshot();
+    const fixedRef = refOf(s.text, /button "锁屏悬浮按钮" \[ref=(e\d+)\]/);
+    const t0 = Date.now();
+    const a = await page.actionable(fixedRef, 'click');
+    const elapsed = Date.now() - t0;
+    assert.equal(a.ok, true, JSON.stringify(a));
+    assert.ok(elapsed < 600, `expected fast geometric fallback when IntersectionObserver is paused, took ${elapsed}ms`);
+  } finally {
+    await page.evaluate(`
+      if (window.__realIO) { window.IntersectionObserver = window.__realIO; delete window.__realIO; }
+      document.getElementById('occluded-clip-wrap')?.remove();
+    `);
+  }
+});

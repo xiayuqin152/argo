@@ -3506,16 +3506,17 @@ registerPaneType('terminal', { create: (leaf, _ctx, opts = {}) => {
 // agent states (v1.10: working|waiting|error|done|interrupted|idle), team
 // member statuses (active|waiting|complete|error|stopped|pending) and pane
 // states (exited, unknown = link to the dev machine unknown) → indicator shape
-const STATUS_CLASS = { working: 'active', done: 'complete', background: 'complete', interrupted: 'interrupted', idle: 'idle',
+const STATUS_CLASS = { working: 'active', done: 'complete', 'unread-done': 'complete', seen: 'seen', background: 'complete', interrupted: 'interrupted', idle: 'idle',
   active: 'active', running: 'active', pending: 'active', queued: 'active', waiting: 'waiting', complete: 'complete', error: 'error', stopped: 'idle', unknown: 'unknown', exited: 'exited' };
 export const stClass = (s) => STATUS_CLASS[s] || 'idle';
 export function stIcon(s) {
   const shape = statusShape(stClass(s), s);
   return shape ? [icon(shape)] : [];
 }
-// One status indicator element (Orca: spinner / question / check / pause / red triangle / grey dot).
+// One status indicator element (Orca/Persona: spinner / question / filled unread check / muted seen check / pause / red triangle / grey dot).
 export function statusEl(s, { sm = false, label } = {}) {
-  return h('span.st' + (sm ? '.sm' : '') + '.' + stClass(s), { role: label ? 'img' : undefined, 'aria-label': label || undefined, 'aria-hidden': label ? undefined : 'true' }, ...stIcon(s));
+  const extra = s === 'unread-done' ? '.unread-done' : '';
+  return h('span.st' + (sm ? '.sm' : '') + '.' + stClass(s) + extra, { role: label ? 'img' : undefined, 'aria-label': label || undefined, 'aria-hidden': label ? undefined : 'true' }, ...stIcon(s));
 }
 export { statusText }; // the one table lives in status-words.js (FT112-01)
 export { stateLabel };
@@ -4212,7 +4213,7 @@ export function initTerminals(area) {
         reconcileBroadcast(tab);
       }
     }
-    if (batch.changed) bus.emit('terminals-changed');
+    if (batch.changed) bus.emit('terminals-changed', { terminalListChanged: false });
   });
   blockMenu = installCommandBlocks({
     register, isMac,

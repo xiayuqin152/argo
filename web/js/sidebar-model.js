@@ -68,7 +68,7 @@ const workflowActive = (a) => runningWorkflows(a?.workflows).length > 0;
 // stays explicit.
 export function agentDisplayStatus(a) {
   const own = uiStatus(a);
-  if (own === 'waiting' || childWaiting(a)) return 'waiting';
+  if (own === 'waiting' || childWaiting(a) || asking(a)) return 'waiting';
   if (own === 'error') return 'error';
   if (own === 'working' || childActive(a) || workflowActive(a)) return 'working';
   if (a?.state === 'unknown') return 'unknown';
@@ -238,7 +238,8 @@ function managedRow(a, terminalId, now = Date.now()) {
     // A waiting child is as actionable as a waiting lead; a busy child keeps
     // a completed lead above ordinary idle rows.
     attention: Math.max(attention(a), status === 'waiting' && a.unread !== false ? 5 : status === 'working' ? 1 : 0),
-    unread: isUnread(a),
+    unseenDone: status === 'done' && a.unread === true,
+    unread: isUnread(a) || (status === 'done' && a.unread === true),
   };
 }
 
@@ -276,8 +277,25 @@ function unmanagedRow(t, now = Date.now()) {
     // cli_more 缺口 3: the bound transcript's open question (read-only).
     ask: u.ask || null,
     stuckAgent: u.stuck ? { state: status, stuck: u.stuck } : null,
+    unseenDone: status === 'done' && u.unread === true,
     attention: status === 'waiting' && u.unread !== false ? 5 : status === 'working' ? 1 : 0, unread: u.unread === true,
   };
+}
+
+// Persona-style four-state sidebar indicator:
+// - working (`working` / `background` when only bg commands remain)
+// - needs you (`waiting` including unseen done-asking / `error`)
+// - finished & unseen (`unread-done`: filled emerald circle-check + glow)
+// - finished & seen (`seen`: calm muted check)
+export function sidebarRowIndicator(row) {
+  if (!row) return 'unknown';
+  const bgCount = row.managed ? (row.agent?.backgroundCommands || 0) : (row.backgroundCommands || 0);
+  if ((row.status === 'done' || row.status === 'interrupted') && bgCount > 0) return 'background';
+  if (row.status === 'waiting' || (row.managed && asking(row.agent))) return 'waiting';
+  if (row.status === 'error') return 'error';
+  if (row.status === 'working') return 'working';
+  if (row.status === 'done') return row.unseenDone ? 'unread-done' : 'seen';
+  return row.status || 'unknown';
 }
 
 // managed: agent summaries for one workspace (GET /api/agents).

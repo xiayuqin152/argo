@@ -1033,8 +1033,15 @@ func findClaudeTranscriptIn(home, id, cwd string) string {
 	if verifyClaudeTranscript(direct, id, cwd) {
 		return direct
 	}
-	matches, _ := filepath.Glob(filepath.Join(home, "projects", "*", id+".jsonl"))
-	for _, path := range matches {
+	if cwd != "" {
+		if realCWD, err := filepath.EvalSymlinks(cwd); err == nil && realCWD != "" && realCWD != cwd {
+			realDirect := filepath.Join(home, "projects", ClaudeProjectPath(realCWD), id+".jsonl")
+			if verifyClaudeTranscript(realDirect, id, cwd) {
+				return realDirect
+			}
+		}
+	}
+	for _, path := range claudeCandidateTranscripts(home, id) {
 		if verifyClaudeTranscript(path, id, cwd) {
 			return path
 		}

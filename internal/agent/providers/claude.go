@@ -55,6 +55,152 @@ func ClaudeProjectPath(cwd string) string {
 	return string(name[:claudeProjectPathMax]) + "-" + strconv.FormatInt(abs, 36)
 }
 
+type claudeProjectDirCacheEntry struct {
+	checkedAt time.Time
+	modNano   int64
+	files     map[string]struct{}
+}
+
+var claudeTranscriptCache struct {
+	mu       sync.Mutex
+	found    map[string]string // home + "\x00" + id -> resolved path
+	projList map[string]struct {
+		checkedAt time.Time
+		modNano   int64
+		dirs      []string
+	}
+	projDirs map[string]claudeProjectDirCacheEntry // full project subdir -> jsonl basenames
+}
+
+func claudeProjectSubdirs(projectsRoot string, now time.Time) []string {
+	info, err := os.Stat(projectsRoot)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	modNano := info.ModTime().UnixNano()
+	claudeTranscriptCache.mu.Lock()
+	if claudeTranscriptCache.projList != nil {
+		if ent, ok := claudeTranscriptCache.projList[projectsRoot]; ok && ent.modNano == modNano && now.Sub(ent.checkedAt) < 2*time.Second {
+			dirs := ent.dirs
+			claudeTranscriptCache.mu.Unlock()
+			return dirs
+		}
+	}
+	claudeTranscriptCache.mu.Unlock()
+
+	entries, err := os.ReadDir(projectsRoot)
+	if err != nil {
+		return nil
+	}
+	dirs := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			dirs = append(dirs, e.Name())
+		}
+	}
+	sort.Strings(dirs)
+
+	claudeTranscriptCache.mu.Lock()
+	if claudeTranscriptCache.projList == nil {
+		claudeTranscriptCache.projList = map[string]struct {
+			checkedAt time.Time
+			modNano   int64
+			dirs      []string
+		}{}
+	}
+	if len(claudeTranscriptCache.projList) >= 64 {
+		clear(claudeTranscriptCache.projList)
+	}
+	claudeTranscriptCache.projList[projectsRoot] = struct {
+		checkedAt time.Time
+		modNano   int64
+		dirs      []string
+	}{checkedAt: now, modNano: modNano, dirs: dirs}
+	claudeTranscriptCache.mu.Unlock()
+	return dirs
+}
+
+func claudeProjectDirHasFile(subDir, fileName string, now time.Time) bool {
+	claudeTranscriptCache.mu.Lock()
+	if claudeTranscriptCache.projDirs != nil {
+		if ent, ok := claudeTranscriptCache.projDirs[subDir]; ok && now.Sub(ent.checkedAt) < 2*time.Second {
+			_, has := ent.files[fileName]
+			claudeTranscriptCache.mu.Unlock()
+			if has {
+				_, err := os.Stat(filepath.Join(subDir, fileName))
+				return err == nil
+			}
+			return false
+		}
+	}
+	claudeTranscriptCache.mu.Unlock()
+
+	info, err := os.Stat(subDir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	// Freshly modified directories (e.g. active sessions or unit tests) are probed
+	// directly without negative caching so sub-second file creations are seen at once.
+	if now.Sub(info.ModTime()) <= 5*time.Second {
+		_, ferr := os.Stat(filepath.Join(subDir, fileName))
+		return ferr == nil
+	}
+
+	modNano := info.ModTime().UnixNano()
+	claudeTranscriptCache.mu.Lock()
+	if claudeTranscriptCache.projDirs != nil {
+		if ent, ok := claudeTranscriptCache.projDirs[subDir]; ok && ent.modNano == modNano {
+			ent.checkedAt = now
+			claudeTranscriptCache.projDirs[subDir] = ent
+			_, has := ent.files[fileName]
+			claudeTranscriptCache.mu.Unlock()
+			return has
+		}
+	}
+	claudeTranscriptCache.mu.Unlock()
+
+	entries, err := os.ReadDir(subDir)
+	if err != nil {
+		_, ferr := os.Stat(filepath.Join(subDir, fileName))
+		return ferr == nil
+	}
+	files := make(map[string]struct{}, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") {
+			files[e.Name()] = struct{}{}
+		}
+	}
+	claudeTranscriptCache.mu.Lock()
+	if claudeTranscriptCache.projDirs == nil {
+		claudeTranscriptCache.projDirs = map[string]claudeProjectDirCacheEntry{}
+	}
+	if len(claudeTranscriptCache.projDirs) >= 4096 {
+		clear(claudeTranscriptCache.projDirs)
+	}
+	claudeTranscriptCache.projDirs[subDir] = claudeProjectDirCacheEntry{checkedAt: now, modNano: modNano, files: files}
+	claudeTranscriptCache.mu.Unlock()
+	_, has := files[fileName]
+	return has
+}
+
+func claudeCandidateTranscripts(home, id string) []string {
+	if home == "" || id == "" {
+		return nil
+	}
+	now := time.Now()
+	projectsRoot := filepath.Join(home, "projects")
+	fileName := id + ".jsonl"
+	dirs := claudeProjectSubdirs(projectsRoot, now)
+	var found []string
+	for _, d := range dirs {
+		subDir := filepath.Join(projectsRoot, d)
+		if claudeProjectDirHasFile(subDir, fileName, now) {
+			found = append(found, filepath.Join(subDir, fileName))
+		}
+	}
+	return found
+}
+
 // ClaudeTranscriptPath is where session id's transcript is: under whichever
 // project directory holds it, else where Claude Code will create it for cwd.
 // The directory name is only a guess for a session not written yet.
@@ -63,8 +209,36 @@ func ClaudeTranscriptPath(home, cwd, id string) string {
 	if _, err := os.Stat(direct); err == nil || id == "" {
 		return direct
 	}
-	if found, _ := filepath.Glob(filepath.Join(home, "projects", "*", id+".jsonl")); len(found) > 0 {
-		sort.Strings(found)
+	if cwd != "" {
+		if realCWD, err := filepath.EvalSymlinks(cwd); err == nil && realCWD != "" && realCWD != cwd {
+			realDirect := filepath.Join(home, "projects", ClaudeProjectPath(realCWD), id+".jsonl")
+			if _, rerr := os.Stat(realDirect); rerr == nil {
+				return realDirect
+			}
+		}
+	}
+	cacheKey := home + "\x00" + id
+	claudeTranscriptCache.mu.Lock()
+	cached := claudeTranscriptCache.found[cacheKey]
+	claudeTranscriptCache.mu.Unlock()
+	if cached != "" {
+		if _, err := os.Stat(cached); err == nil {
+			return cached
+		}
+		claudeTranscriptCache.mu.Lock()
+		delete(claudeTranscriptCache.found, cacheKey)
+		claudeTranscriptCache.mu.Unlock()
+	}
+	if found := claudeCandidateTranscripts(home, id); len(found) > 0 {
+		claudeTranscriptCache.mu.Lock()
+		if claudeTranscriptCache.found == nil {
+			claudeTranscriptCache.found = map[string]string{}
+		}
+		if len(claudeTranscriptCache.found) >= 8192 {
+			clear(claudeTranscriptCache.found)
+		}
+		claudeTranscriptCache.found[cacheKey] = found[0]
+		claudeTranscriptCache.mu.Unlock()
 		return found[0]
 	}
 	return direct

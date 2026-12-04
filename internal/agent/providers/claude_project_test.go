@@ -123,3 +123,29 @@ func TestClaudeResumedInWorktreeResolvesOriginalProjectTranscript(t *testing.T) 
 		t.Fatalf("Load source=%q observed=%v, want %q", s.Source, s.Observed, realTranscript)
 	}
 }
+
+func TestClaudeTranscriptPathResolvesSymlinkedCWDDirectly(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	home := filepath.Join(base, "claude-home")
+	realDir := filepath.Join(base, "volume", "home", "user", "workspace")
+	if err := os.MkdirAll(realDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	linkHome := filepath.Join(base, "home-user")
+	if err := os.Symlink(filepath.Join(base, "volume", "home", "user"), linkHome); err != nil {
+		t.Fatal(err)
+	}
+	symlinkCWD := filepath.Join(linkHome, "workspace")
+	id := "33333333-4444-5555-6666-777777777777"
+	realTranscript := filepath.Join(home, "projects", ClaudeProjectPath(realDir), id+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(realTranscript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(realTranscript, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ClaudeTranscriptPath(home, symlinkCWD, id); got != realTranscript {
+		t.Fatalf("ClaudeTranscriptPath(symlinkCWD) = %q, want %q", got, realTranscript)
+	}
+}

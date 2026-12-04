@@ -237,6 +237,11 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var externalAppDeduper = BrowserExternalAppDeduper()
     private var lastHostPushed: HostPushKey?
     private var lastSleepingPushed: (ws: String, ids: [String])?
+    private final class SharedSchedulingHold {
+        var holds = 0
+        var agentSchedulingPrevious: WKPreferences.InactiveSchedulingPolicy?
+    }
+    private var schedulingHolds: [ObjectIdentifier: SharedSchedulingHold] = [:]
 
     private var visibleWorkspace: String { panes.visibleWorkspace ?? "" }
     private var effectiveWorkspace: String {
@@ -1913,7 +1918,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 scroll = BrowserSleep.scroll(probe)
                 if !unsaved {
                     let config = WKSnapshotConfiguration()
-                    config.afterScreenUpdates = true
+                    config.afterScreenUpdates = view.window?.occlusionState.contains(.visible) == true
                     frame = Self.sleepFrame(try await view.takeSnapshot(configuration: config))
                 }
             } catch {
@@ -3324,14 +3329,22 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     /// Agent control additionally opts this web view out of inactive/occluded
-    /// scheduling. This is WebKit's public macOS 14 API, changed only for the
-    /// nested command hold and restored even when the view is dropped.
+    /// scheduling. This is WebKit's public macOS 14 API, refcounted per shared
+    /// `WKPreferences` (popup tabs share their opener's preferences) and per
+    /// view so dropping a view restores the policy cleanly.
     func holdAgentRender(_ view: LoomBrowserView) {
-        if view.agentSchedulingHolds == 0 {
-            let preferences = view.configuration.preferences
-            view.agentSchedulingPrevious = preferences.inactiveSchedulingPolicy
+        let preferences = view.configuration.preferences
+        let key = ObjectIdentifier(preferences)
+        let entry = schedulingHolds[key] ?? {
+            let created = SharedSchedulingHold()
+            schedulingHolds[key] = created
+            return created
+        }()
+        if entry.holds == 0 {
+            entry.agentSchedulingPrevious = preferences.inactiveSchedulingPolicy
             preferences.inactiveSchedulingPolicy = .none
         }
+        entry.holds += 1
         view.agentSchedulingHolds += 1
         holdRender(view)
     }
@@ -3340,9 +3353,15 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         releaseRender(view)
         guard view.agentSchedulingHolds > 0 else { return }
         view.agentSchedulingHolds -= 1
-        if view.agentSchedulingHolds == 0, let previous = view.agentSchedulingPrevious {
-            view.configuration.preferences.inactiveSchedulingPolicy = previous
-            view.agentSchedulingPrevious = nil
+        let preferences = view.configuration.preferences
+        let key = ObjectIdentifier(preferences)
+        guard let entry = schedulingHolds[key], entry.holds > 0 else { return }
+        entry.holds -= 1
+        if entry.holds == 0 {
+            if let previous = entry.agentSchedulingPrevious {
+                preferences.inactiveSchedulingPolicy = previous
+            }
+            schedulingHolds[key] = nil
         }
     }
 

@@ -211,8 +211,9 @@ func TestBrowserViaDevMachineFieldWiring(t *testing.T) {
 	requireContains(t, hosts, nh, "browserViaDevMachine: Bool = false")
 
 	hs := readMacSource(t, hostSession)
-	attach := sectionFrom(t, hostSession, hs, "func attach(tabs: BrowserTabsController) {", 14)
-	requireContains(t, hostSession, attach, "BrowserEgress.socksPort(for: host, reserved: activeSocksPort)")
+	attach := sectionFrom(t, hostSession, hs, "func attach(tabs: BrowserTabsController) {", 15)
+	requireContains(t, hostSession, attach, "let reserved = tunnel != nil ? tunnel!.socksPort : activeSocksPort")
+	requireContains(t, hostSession, attach, "BrowserEgress.socksPort(for: host, reserved: reserved)")
 	requireContains(t, hostSession, attach, "recordAppliedEgress(egress)")
 	remote := sectionFrom(t, hostSession, hs, "private func runRemote(seq: Int) async {", 80)
 	requireContains(t, hostSession, remote, "BrowserEgress.socksPort(for: host, reserved: ports.1)")

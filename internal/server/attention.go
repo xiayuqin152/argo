@@ -174,7 +174,7 @@ func (s *Server) manualAttentionWith(info ptyd.Info, wsMap map[string]workspace.
 }
 
 func (s *Server) manualAttentionWithTitles(info ptyd.Info, wsMap map[string]workspace.Workspace, runTitles *manualRunTitles) (attentionAgent, []attentionQuestion, bool) {
-	u, native := s.unmanagedReadWithCache(info, s.terminalObservations.foreground(info, providers.ForegroundProcesses), false, runTitles)
+	u, native := s.unmanagedReadWithCache(info, s.terminalObservations.foreground(info, runTitles.foregroundReader()), false, runTitles)
 	if u == nil {
 		return attentionAgent{}, nil, false
 	}

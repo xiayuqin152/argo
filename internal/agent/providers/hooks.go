@@ -2451,7 +2451,7 @@ func bindingReadCached(run string) (Binding, error) {
 	err = store.Read(run, "binding.json", &observed)
 	explicitBindingCache.Lock()
 	if err == nil {
-		if len(explicitBindingCache.byPath) >= 4096 {
+		if len(explicitBindingCache.byPath) >= 32768 {
 			clear(explicitBindingCache.byPath)
 		}
 		explicitBindingCache.byPath[path] = cachedBinding{stamp: stamp, binding: observed}
